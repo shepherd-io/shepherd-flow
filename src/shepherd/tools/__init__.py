@@ -1,0 +1,44 @@
+"""Built-in tools for Shepherd agents."""
+
+from __future__ import annotations
+
+from .read_file import read_file
+from .send_message import send_message
+from .search_tool import search_files_tool
+from .terminal import terminal
+from .web_search import web_search
+from .write_file import write_file
+from .write_signal import write_signal, set_backend as write_signal_set_backend
+from .patch_tool import patch_tool
+from .todo_tool import todo_tool, reset_store as todo_reset
+from .db_query import db_query_tool
+
+# ── Story 工具 · Story tools ──
+from .story_create import STORY_CREATE_TOOL_DEF
+from .story_phase import STORY_ADVANCE_TOOL_DEF, STORY_COMPLETE_TOOL_DEF
+from .story_progress import STORY_PROGRESS_TOOL_DEF
+from .story_list import STORY_LIST_TOOL_DEF
+from .story_view import STORY_VIEW_TOOL_DEF
+from .story_bind import STORY_BIND_TOOL_DEF, set_bind_callbacks
+from .story_delete import STORY_DELETE_TOOL_DEF, set_approval_deps, set_delete_context
+from .story_archive import (
+    STORY_ARCHIVE_TOOL_DEF,
+    set_archive_callbacks,
+    set_bind_context as story_archive_set_bind_context,
+    set_locale as story_archive_set_locale,
+)
+
+from .list_flute_agents import LIST_FLUTE_AGENTS_TOOL_DEF
+
+__all__ = [
+    "read_file", "search_files_tool", "send_message", "terminal", "web_search",
+    "write_file", "write_signal", "write_signal_set_backend", "patch_tool",
+    "todo_tool", "todo_reset", "db_query_tool",
+    "STORY_CREATE_TOOL_DEF", "STORY_ADVANCE_TOOL_DEF", "STORY_COMPLETE_TOOL_DEF",
+    "STORY_PROGRESS_TOOL_DEF", "STORY_LIST_TOOL_DEF", "STORY_VIEW_TOOL_DEF",
+    "STORY_BIND_TOOL_DEF", "set_bind_callbacks",
+    "STORY_DELETE_TOOL_DEF", "set_approval_deps", "set_delete_context",
+    "STORY_ARCHIVE_TOOL_DEF", "set_archive_callbacks",
+    "story_archive_set_bind_context", "story_archive_set_locale",
+    "LIST_FLUTE_AGENTS_TOOL_DEF",
+]

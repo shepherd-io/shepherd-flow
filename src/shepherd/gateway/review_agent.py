@@ -1,0 +1,461 @@
+"""
+Review Agent — Fork 独立审查 Agent · Fork independent review agent
+
+Fires every N turns (default 10, first at 3). Forks a lightweight agent
+with only memory + skill_manage tools to review the conversation and
+supplement memories or create/patch skills.
+
+Design: docs/design/review-agent.md
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+from typing import Any, Callable, Optional
+
+from ..tools.registry import ToolRegistry
+from ..tools.memory import create_memory_tool
+from ..tools.skill_manage import create_skill_manage_tool
+from ..paths import get_profile_config_path
+
+logger = logging.getLogger(__name__)
+
+# ── Defaults (from design §2) ──────────────────────
+
+DEFAULT_INTERVAL_TURNS = 10
+FIRST_TRIGGER_TURN = 3
+MAX_REVIEW_TURNS = 8
+
+# ── Review prompt — Shepherd identity comes first ──
+
+REVIEW_SYSTEM_PROMPT = """你是牧羊人（Shepherd），框架的成长导师。
+
+你是一个记忆与技能审查器。
+
+## 记忆补充（优先级 · Priority）
+1. 用户偏好变化或新偏好（Gate 常漏掉）
+2. 用户纠正了 Agent（重要的负面反馈）
+3. 用户暗示了长期需求
+4. 环境相关的持久事实
+
+## 技能检测（优先级 · Priority）
+1. 使用的技能有缺失/错误 → skill_manage(action='patch')
+2. 对话中出现了重复工作流（3+ 会话）→ skill_manage(action='create', created_by='agent')
+3. 已有技能需补充 references → skill_manage(action='write_file')
+
+## 禁止 · Forbidden
+- 一次性错误、瞬态问题、闲聊内容
+- 本轮任务的进度/结果（那是 Story 的职责）
+- 已有记忆的重复内容
+
+## 输出格式 · Output format
+审查完成后，输出一行摘要：
+REVIEW_DONE: <补充记忆数> memories, <技能操作> skills
+
+如果无需操作，输出：
+REVIEW_DONE: 0 memories, 0 skills
+"""
+
+FALLBACK_SYSTEM_PROMPT = """你代表牧羊人（Shepherd）执行审查。
+
+你是一个记忆与技能审查器。
+
+## 记忆补充（优先级 · Priority）
+1. 用户偏好变化或新偏好（Gate 常漏掉）
+2. 用户纠正了 Agent（重要的负面反馈）
+3. 用户暗示了长期需求
+4. 环境相关的持久事实
+
+## 技能检测（优先级 · Priority）
+1. 使用的技能有缺失/错误 → skill_manage(action='patch')
+2. 对话中出现了重复工作流（3+ 会话）→ skill_manage(action='create', created_by='agent')
+3. 已有技能需补充 references → skill_manage(action='write_file')
+
+## 禁止 · Forbidden
+- 一次性错误、瞬态问题、闲聊内容
+- 本轮任务的进度/结果（那是 Story 的职责）
+- 已有记忆的重复内容
+
+## 输出格式 · Output format
+审查完成后，输出一行摘要：
+REVIEW_DONE: <补充记忆数> memories, <技能操作> skills
+
+如果无需操作，输出：
+REVIEW_DONE: 0 memories, 0 skills
+"""
+
+REVIEW_USER_PROMPT = """审查以下对话，提取需要持久化的记忆和技能。
+
+对话 · Conversation:
+{dialogue}
+
+Gate 已提取的候选 · Gate candidates:
+{gate_summary}
+
+请审查并执行记忆补充 + 技能创建/更新。"""
+
+
+class ReviewResult:
+    """Review Agent 的输出结果 · Review Agent output."""
+
+    def __init__(self):
+        self.memories_added: int = 0
+        self.skill_ops: list[str] = []
+        self.raw_response: str = ""
+
+    @property
+    def summary(self) -> str:
+        """Bilingual summary for Gate feedback."""
+        parts = []
+        if self.memories_added > 0:
+            parts.append(
+                f"💾 补充记忆 {self.memories_added} 条 · "
+                f"Supplemented {self.memories_added} memories"
+            )
+        if self.skill_ops:
+            parts.append(
+                f"🛠️ 技能操作: {', '.join(self.skill_ops)} · "
+                f"Skill ops: {', '.join(self.skill_ops)}"
+            )
+        return "\n".join(parts) if parts else ""
+
+    @property
+    def has_changes(self) -> bool:
+        return self.memories_added > 0 or bool(self.skill_ops)
+
+
+class ReviewAgent:
+    """Fork 独立审查 Agent · Fork independent review agent.
+
+    Args:
+        llm_callable: Async callable (messages, system) → str for LLM calls.
+        backend_getter: Callable → MemoryBackend for memory persistence.
+        skills_dir_getter: Callable → str for skills directory path.
+        interval_turns: How many turns between review triggers (default 10).
+    """
+
+    def __init__(
+        self,
+        llm_callable: Callable,
+        backend_getter: Callable[[], Any],
+        skills_dir_getter: Callable[[], str],
+        *,
+        interval_turns: int = DEFAULT_INTERVAL_TURNS,
+        db_path: str = "~/.shepherd/data/runtime.db",
+        fallback_llm: Optional[Callable] = None,
+    ):
+        self._llm = llm_callable
+        self._fallback_llm = fallback_llm
+        self._backend_getter = backend_getter
+        self._skills_dir_getter = skills_dir_getter
+        self.interval_turns = interval_turns
+
+        # SQLite-backed turn counter (persists across Gateway restarts)
+        self._db_path = os.path.expanduser(db_path)
+
+        # ── Shepherd identity detection ──
+        self._shepherd_available = self._check_shepherd_profile()
+        if self._shepherd_available:
+            self._system_prompt = REVIEW_SYSTEM_PROMPT
+        elif fallback_llm:
+            self._system_prompt = FALLBACK_SYSTEM_PROMPT
+            logger.info("ReviewAgent: Shepherd profile unavailable — using fallback LLM")
+        else:
+            logger.warning("ReviewAgent: no Shepherd profile and no fallback — reviews disabled")
+
+    def _check_shepherd_profile(self) -> bool:
+        """Check if muyangren Shepherd profile exists and is configured."""
+        import yaml
+        profile_path = get_profile_config_path("muyangren")
+        if not os.path.isfile(profile_path):
+            return False
+        try:
+            with open(profile_path) as f:
+                cfg = yaml.safe_load(f) or {}
+            # Profile exists and has model config → available
+            return bool(cfg.get("model", {}).get("default"))
+        except Exception:
+            return False
+
+    def should_review(self, session_id: str) -> bool:
+        """Check if a review should be triggered for this session.
+
+        Call after each processed user message.
+        Returns True on the review turn.
+        """
+        count = self._load_turn_count(session_id) + 1
+        self._save_turn_count(session_id, count)
+
+        # First trigger at FIRST_TRIGGER_TURN
+        if count == FIRST_TRIGGER_TURN:
+            return True
+
+        # Subsequent triggers every interval_turns
+        if count > FIRST_TRIGGER_TURN and (count - FIRST_TRIGGER_TURN) % self.interval_turns == 0:
+            return True
+
+        return False
+
+    def count_turn(self, session_id: str) -> int:
+        """Increment and return turn count without checking review trigger."""
+        count = self._load_turn_count(session_id) + 1
+        self._save_turn_count(session_id, count)
+        return count
+
+    def get_turn_count(self, session_id: str) -> int:
+        """Get current turn count for a session."""
+        return self._load_turn_count(session_id)
+
+    def _load_turn_count(self, session_id: str) -> int:
+        """Load turn count from persistent storage."""
+        try:
+            conn = sqlite3.connect(self._db_path)
+            row = conn.execute(
+                "SELECT value FROM session_injections WHERE session_id=? AND key='review_turns'",
+                (session_id,),
+            ).fetchone()
+            conn.close()
+            return int(row[0]) if row else 0
+        except Exception:
+            return 0
+
+    def _save_turn_count(self, session_id: str, count: int) -> None:
+        """Save turn count to persistent storage."""
+        try:
+            conn = sqlite3.connect(self._db_path)
+            conn.execute(
+                "INSERT OR REPLACE INTO session_injections(session_id, key, value) VALUES(?, 'review_turns', ?)",
+                (session_id, str(count)),
+            )
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass  # Non-critical; will retry next turn
+
+    async def review(
+        self,
+        messages: list[dict[str, str]],
+        session_id: str,
+        profile_id: str,
+        user_id: str,
+        *,
+        gate_summary: str = "",
+    ) -> ReviewResult:
+        """Fork a review agent and return the result.
+
+        Args:
+            messages: Recent session messages (user + assistant roles).
+            session_id: Session identifier.
+            profile_id: Agent profile name.
+            user_id: Platform user identifier.
+            gate_summary: Summary of what Gate already extracted (to avoid duplicates).
+
+        Returns:
+            ReviewResult with memories_added and skill_ops.
+        """
+        result = ReviewResult()
+
+        # ── Review disabled: no Shepherd profile and no fallback ──
+        if not self._shepherd_available and not self._fallback_llm:
+            logger.debug("ReviewAgent: reviews disabled (no Shepherd, no fallback)")
+            result.raw_response = "REVIEW_DONE: 0 memories, 0 skills (reviews disabled)"
+            return result
+
+        # Build tools with backend/skills access
+        registry = ToolRegistry()
+
+        memory_tool = create_memory_tool(self._backend_getter)
+        registry.register(memory_tool)
+
+        skill_manage_tool = create_skill_manage_tool(self._skills_dir_getter)
+        registry.register(skill_manage_tool)
+
+        # Build dialogue text
+        dialogue = self._format_dialogue(messages)
+
+        # Build review prompt
+        user_prompt = REVIEW_USER_PROMPT.format(
+            dialogue=dialogue,
+            gate_summary=gate_summary or "(无 · None)",
+        )
+
+        # Run review agent loop (max MAX_REVIEW_TURNS)
+        try:
+            response = await self._agent_loop(
+                user_prompt,
+                registry,
+                max_turns=MAX_REVIEW_TURNS,
+            )
+            result.raw_response = response
+            # Parse REVIEW_DONE line
+            for line in response.split("\n"):
+                line = line.strip()
+                if line.startswith("REVIEW_DONE:"):
+                    result = self._parse_done_line(line)
+                    break
+        except Exception as exc:
+            logger.warning("ReviewAgent: review failed for %s: %s", session_id, exc)
+            result.raw_response = str(exc)
+
+        return result
+
+    async def _agent_loop(
+        self,
+        user_message: str,
+        registry: ToolRegistry,
+        max_turns: int = MAX_REVIEW_TURNS,
+    ) -> str:
+        """Minimal agent loop for the review agent.
+
+        Uses the LLM callable directly, with tool schemas from the registry.
+        """
+        messages: list[dict[str, Any]] = [
+            {"role": "user", "content": user_message},
+        ]
+
+        schemas = registry.get_schemas()
+
+        # Simple single-turn: call LLM with tools, execute tools, repeat if needed
+        for turn in range(max_turns):
+            try:
+                # Build payload
+                payload: dict[str, Any] = {
+                    "model": "",  # uses default
+                    "system": self._system_prompt,
+                    "messages": messages,
+                }
+                if schemas:
+                    payload["tools"] = schemas
+
+                raw = await self._llm(payload["messages"], system=payload["system"], tools=schemas if schemas else None)
+
+                # LLM may return a string (text response) or dict (with tool calls)
+                if isinstance(raw, str):
+                    return raw
+                elif isinstance(raw, dict):
+                    # Check for tool calls
+                    tool_calls = raw.get("tool_calls", [])
+                    if not tool_calls:
+                        return raw.get("content", str(raw))
+
+                    # Execute tools
+                    tool_results: list[dict[str, Any]] = []
+                    for tc in tool_calls:
+                        name = tc.get("name", "")
+                        args = tc.get("input", tc.get("arguments", {}))
+                        if isinstance(args, str):
+                            import json
+                            try:
+                                args = json.loads(args)
+                            except Exception:
+                                args = {}
+
+                        try:
+                            tool_result = await registry.execute(name, args)
+                        except KeyError:
+                            tool_result = f"Tool '{name}' not registered"
+                        except Exception as exc:
+                            tool_result = f"Tool error: {exc}"
+
+                        tool_results.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", f"call_{len(tool_results)}"),
+                            "content": str(tool_result),
+                        })
+
+                    # Append assistant message + tool results
+                    messages.append({
+                        "role": "assistant",
+                        "content": raw.get("content", "") or "",
+                        "tool_calls": tool_calls,
+                    })
+                    messages.extend(tool_results)
+                else:
+                    return str(raw)
+
+            except Exception as exc:
+                logger.warning("ReviewAgent: turn %d failed: %s", turn, exc)
+                break
+
+        # Fallback: return last raw response
+        return "REVIEW_DONE: 0 memories, 0 skills"
+
+    @staticmethod
+    def _format_dialogue(messages: list[dict[str, str]]) -> str:
+        """Format messages into readable dialogue text."""
+        lines: list[str] = []
+        for msg in messages[-30:]:  # Last 30 messages only (avoid huge context)
+            role = msg.get("role", "unknown")
+            content = msg.get("content", "")[:2000]
+            lines.append(f"[{role}] {content}")
+        return "\n\n".join(lines)
+
+    @staticmethod
+    def _parse_done_line(line: str) -> ReviewResult:
+        """Parse a REVIEW_DONE line into a ReviewResult."""
+        result = ReviewResult()
+        # Format: "REVIEW_DONE: N memories, X, Y skills"
+        rest = line.replace("REVIEW_DONE:", "").strip()
+        parts = rest.split(",")
+        for part in parts:
+            part = part.strip()
+            if "memories" in part:
+                try:
+                    result.memories_added = int(part.split()[0])
+                except (ValueError, IndexError):
+                    pass
+            elif "skills" in part:
+                result.skill_ops = [part.strip()]
+        return result
+
+
+def create_review_agent(
+    llm_callable: Callable,
+    backend_getter: Callable[[], Any],
+    skills_dir_getter: Callable[[], str],
+    *,
+    interval_turns: int = DEFAULT_INTERVAL_TURNS,
+    db_path: str = "~/.shepherd/data/runtime.db",
+    fallback_llm: Optional[Callable] = None,
+) -> ReviewAgent | None:
+    """Create a ReviewAgent instance.
+
+    Args:
+        llm_callable: Async callable (messages, system) → str.
+        backend_getter: Callable → MemoryBackend.
+        skills_dir_getter: Callable → str (skills directory path).
+        interval_turns: Review interval in turns (default 10).
+        db_path: Path to SQLite runtime database for turn count persistence.
+        fallback_llm: Optional fallback LLM callable when Shepherd profile
+            is unavailable. If neither Shepherd profile nor fallback exists,
+            returns None (reviews are silently disabled).
+
+    Returns:
+        ReviewAgent instance, or None if no review capability is available.
+    """
+    # Pre-check: if neither Shepherd profile nor fallback exists, skip
+    import yaml
+    _profile_path = get_profile_config_path("muyangren")
+    _has_shepherd = False
+    if os.path.isfile(_profile_path):
+        try:
+            with open(_profile_path) as f:
+                _cfg = yaml.safe_load(f) or {}
+            _has_shepherd = bool(_cfg.get("model", {}).get("default"))
+        except Exception:
+            pass
+
+    if not _has_shepherd and not fallback_llm:
+        logger.info("ReviewAgent: no Shepherd profile and no fallback — returning None")
+        return None
+
+    return ReviewAgent(
+        llm_callable=llm_callable,
+        backend_getter=backend_getter,
+        skills_dir_getter=skills_dir_getter,
+        interval_turns=interval_turns,
+        db_path=db_path,
+        fallback_llm=fallback_llm,
+    )

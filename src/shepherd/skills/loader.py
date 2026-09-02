@@ -1,0 +1,387 @@
+"""SkillLoader — scan for agentskills.io-compliant skills with contract-based routing.
+
+v1.1: shepherd_category is now a mandatory top-level field that controls
+how each skill is loaded and injected:
+
+    knowledge   → SkillLoader catalog (reference zone, lowest priority)
+    capability  → SkillLoader catalog (enhancement zone)
+    process     → Excluded from LLM catalog, registered to ProcessRegistry
+    meta        → Framework-level injection, excluded from LLM catalog
+
+Progressive disclosure:
+    1. Catalog — name + description + category (~120 tokens per skill)
+    2. Body — full SKILL.md loaded when skill is activated
+    3. Resources — scripts/, references/, assets/ loaded on demand
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .contract_validator import ContractValidator, ValidationReport
+from .flow_validator import FlowSkillValidator
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Skill:
+    """A loaded agentskills.io-compliant skill with Shepherd contract.
+
+    Attributes:
+        name: Unique identifier (must match parent directory name).
+        description: What the skill does and when to use it.
+        shepherd_category: knowledge | capability | process | meta.
+        location: Absolute path to the skill directory.
+        body: Full body content of SKILL.md (loaded on activation).
+        license: Optional license name.
+        compatibility: Optional environment requirements.
+        metadata: Optional key-value map for extra Shepherd properties.
+        contract: Type-specific contract dict (knowledge_contract /
+            capability_contract / process_contract).
+    """
+
+    name: str
+    description: str
+    shepherd_category: str = "knowledge"
+    location: Path = field(default_factory=Path)
+    body: str = ""
+    license: str | None = None
+    compatibility: str | None = None
+    metadata: dict[str, str] = field(default_factory=dict)
+    contract: dict[str, Any] = field(default_factory=dict)
+    created_by: str = "user"  # agent | user — 技能来源 · Skill origin
+    auto_created: bool = False  # 自动创建标记 · Auto-creation marker
+
+    # ── Category helpers ──────────────────────────
+
+    @property
+    def is_knowledge(self) -> bool:
+        return self.shepherd_category == "knowledge"
+
+    @property
+    def is_capability(self) -> bool:
+        return self.shepherd_category == "capability"
+
+    @property
+    def is_process(self) -> bool:
+        return self.shepherd_category == "process"
+
+    @property
+    def is_meta(self) -> bool:
+        return self.shepherd_category == "meta"
+
+    @property
+    def in_llm_catalog(self) -> bool:
+        """Should this skill appear in the LLM-visible catalog?"""
+        return self.shepherd_category in ("knowledge", "capability")
+
+    @property
+    def origin_marker(self) -> str:
+        """返回来源标记 · Return origin marker."""
+        if self.created_by == "agent":
+            return "🤖"
+        if self.created_by == "user":
+            return "👤"
+        return "📖"
+
+    @property
+    def origin_label(self) -> str:
+        """返回来源标签 · Return origin label."""
+        if self.created_by == "agent":
+            return "智能体自动创建 · Agent-created"
+        if self.created_by == "user":
+            return "用户创建 · User-created"
+        if self.created_by == "bundled":
+            return "内置 · Bundled"
+        return ""
+
+    @property
+    def edit_permission(self) -> str:
+        """Agent edit permission for this skill.
+
+        - direct: Agent can modify steps directly (内部工具流程)
+        - reviewed: Agent modifications require human review (默认)
+        - manual: Only humans can edit (高风险流程)
+        """
+        if not self.is_process:
+            return "direct"  # knowledge/capability skills can always be edited
+        return self.contract.get("edit_permission", "reviewed")
+
+    @property
+    def skill_md_path(self) -> Path:
+        return self.location / "SKILL.md"
+
+    @property
+    def injection_zone(self) -> str:
+        """Where this skill is injected in the system prompt."""
+        zone_map = {
+            "knowledge": "reference",
+            "capability": "enhancement",
+            "process": "process",       # injected by ProcessEngine, not catalog
+            "meta": "framework",
+        }
+        return zone_map.get(self.shepherd_category, "reference")
+
+
+class SkillLoader:
+    """Discover and load skills with contract-based routing (v1.1).
+
+    Scans for subdirectories containing ``SKILL.md`` files.
+    Routes each skill by its ``shepherd_category`` frontmatter field:
+
+    - knowledge / capability → LLM catalog (progressive disclosure)
+    - process → excluded from catalog, registered to ProcessRegistry
+    - meta → framework-only, excluded from catalog
+
+    Usage::
+
+        loader = SkillLoader("skills")
+        loader.discover()
+
+        # Only knowledge + capability skills (for LLM catalog)
+        catalog = loader.get_catalog()
+
+        # All skills (including process + meta)
+        all_skills = loader.list_skills()
+
+        # Process skills only (for ProcessRegistry)
+        process_skills = loader.get_process_skills()
+    """
+
+    def __init__(
+        self,
+        skills_dir: str | Path,
+        *,
+        contract_mode: str = "strict",
+        builtin_dirs: list[str | Path] | None = None,
+    ) -> None:
+        self._skills_dir = Path(skills_dir)
+        self._contract_mode = contract_mode
+        self._builtin_dirs = [Path(d) for d in (builtin_dirs or [])]
+
+        # name → Path (catalog entries — not yet loaded)
+        self._catalog: dict[str, Path] = {}
+        # name → Skill (fully loaded)
+        self._skills: dict[str, Skill] = {}
+
+        # Validators
+        self._contract_validator = ContractValidator(contract_mode=contract_mode)
+        self._flow_validator = FlowSkillValidator()
+
+        # Last validation report
+        self._last_report: ValidationReport | None = None
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def discover(self) -> list[Skill]:
+        """Scan ``skills_dir/**/SKILL.md`` and builtin dirs, build the catalog.
+
+        Builtin skills are loaded first and have priority —
+        profile skills with the same name are skipped (builtin wins).
+
+        1. Parse frontmatter for all skills
+        2. Validate contracts (strict mode: reject invalid skills)
+        3. Route by shepherd_category
+
+        Returns the list of skills that passed validation.
+        """
+        if not self._skills_dir.is_dir():
+            return []
+
+        self._catalog.clear()
+        self._skills.clear()
+
+        # ── Phase 0: Scan builtin dirs first (priority) ──
+        for builtin_dir in self._builtin_dirs:
+            if builtin_dir.is_dir():
+                for skill_md in sorted(builtin_dir.rglob("SKILL.md")):
+                    skill = self._parse_frontmatter(skill_md)
+                    if skill is not None:
+                        self._catalog[skill.name] = skill_md.parent
+                        self._skills[skill.name] = skill
+                        logger.debug(
+                            "SkillLoader: loaded builtin skill '%s' from %s",
+                            skill.name, builtin_dir,
+                        )
+
+        # ── Phase 1: Parse all skills from main dir ──
+        for skill_md in sorted(self._skills_dir.rglob("SKILL.md")):
+            # Skip skills that already exist from builtin dirs
+            if skill_md.parent.name in self._skills:
+                logger.debug(
+                    "SkillLoader: skipping '%s' — already loaded from builtin",
+                    skill_md.parent.name,
+                )
+                continue
+            skill = self._parse_frontmatter(skill_md)
+            if skill is not None:
+                self._catalog[skill.name] = skill_md.parent
+                self._skills[skill.name] = skill
+
+        # ── Phase 2: Validate contracts ──────────────
+        report = self._contract_validator.validate_all(
+            self._skills_dir,
+            flow_validator=self._flow_validator,
+        )
+        self._last_report = report
+
+        # Remove skills with errors (strict mode)
+        error_names = {e.skill_name for e in report.errors}
+        for name in list(self._skills):
+            if name in error_names:
+                logger.warning(
+                    "SkillLoader: '%s' failed contract validation — removed", name
+                )
+                self._catalog.pop(name, None)
+                self._skills.pop(name, None)
+
+        # Log summary
+        logger.info("SkillLoader: %s", report.summary())
+        for w in report.warnings:
+            logger.warning("SkillLoader: %s", w)
+
+        return self.list_skills()
+
+    def get_catalog(self) -> list[Skill]:
+        """Return LLM-visible catalog (knowledge + capability only).
+
+        Process and meta skills are excluded — they shouldn't
+        appear in the LLM's tool/skill directory.
+        """
+        return sorted(
+            [s for s in self._skills.values() if s.in_llm_catalog],
+            key=lambda s: (s.shepherd_category, s.name),
+        )
+
+    def get_process_skills(self) -> list[Skill]:
+        """Return process-type skills (for ProcessRegistry)."""
+        return sorted(
+            [s for s in self._skills.values() if s.is_process],
+            key=lambda s: s.name,
+        )
+
+    def get_meta_skills(self) -> list[Skill]:
+        """Return meta-type skills (framework-level)."""
+        return sorted(
+            [s for s in self._skills.values() if s.is_meta],
+            key=lambda s: s.name,
+        )
+
+    def load_skill(self, name: str) -> Skill | None:
+        """Load the full SKILL.md body for a skill (tier 2 activation)."""
+        skill = self._skills.get(name)
+        if skill is None:
+            return None
+        if skill.body:
+            return skill  # cached
+
+        path = skill.skill_md_path
+        if not path.is_file():
+            return None
+
+        raw = path.read_text(encoding="utf-8")
+        _, body = self._split_frontmatter(raw)
+        skill.body = body
+        return skill
+
+    def list_skills(self) -> list[Skill]:
+        """Return all discovered skills (sorted by category then name)."""
+        return sorted(
+            self._skills.values(),
+            key=lambda s: (s.shepherd_category, s.name),
+        )
+
+    @property
+    def last_validation(self) -> ValidationReport | None:
+        """The most recent contract validation report."""
+        return self._last_report
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _parse_frontmatter(self, path: Path) -> Skill | None:
+        """Parse the YAML frontmatter from a SKILL.md file.
+
+        Returns None if required fields are missing or invalid.
+        """
+        raw = path.read_text(encoding="utf-8")
+        fm_dict, _ = self._split_frontmatter(raw)
+        if fm_dict is None or not isinstance(fm_dict, dict):
+            return None
+
+        name = str(fm_dict.get("name", "")).strip()
+        description = str(fm_dict.get("description", "")).strip()
+
+        if not name or not description:
+            return None
+
+        # Validate name matches directory name
+        if name != path.parent.name:
+            return None
+
+        # Validate name format
+        if not self._validate_name(name):
+            return None
+
+        # Extract shepherd_category — from top-level (v1.1) or metadata (v2.x fallback)
+        category = fm_dict.get("shepherd_category", "")
+        if not category and isinstance(fm_dict.get("metadata"), dict):
+            category = fm_dict["metadata"].get("shepherd_category", "")
+        if not category:
+            category = "knowledge"  # lenient default; validator will flag in strict mode
+
+        # Extract type-specific contract
+        contract: dict[str, Any] = {}
+        if category == "knowledge":
+            contract = fm_dict.get("knowledge_contract", {})
+        elif category == "capability":
+            contract = fm_dict.get("capability_contract", {})
+        elif category == "process":
+            contract = fm_dict.get("process_contract", {})
+
+        return Skill(
+            name=name,
+            description=description,
+            shepherd_category=category,
+            location=path.parent,
+            license=fm_dict.get("license"),
+            compatibility=fm_dict.get("compatibility"),
+            metadata=fm_dict.get("metadata", {}),
+            contract=contract,
+            created_by=str(fm_dict.get("created_by", "user")).strip(),
+            auto_created=bool(fm_dict.get("auto_created", False)),
+        )
+
+    @staticmethod
+    def _split_frontmatter(raw: str) -> tuple[dict[str, Any] | None, str]:
+        """Split raw SKILL.md into (frontmatter_dict, body)."""
+        if not raw.startswith("---"):
+            return None, raw
+        parts = raw.split("---", 2)
+        if len(parts) < 3:
+            return None, raw
+        try:
+            fm: dict[str, Any] = yaml.safe_load(parts[1].strip())
+        except yaml.YAMLError:
+            return None, raw
+        return fm, parts[2].strip()
+
+    @staticmethod
+    def _validate_name(name: str) -> bool:
+        if not name or len(name) > 64:
+            return False
+        if name.startswith("-") or name.endswith("-"):
+            return False
+        if "--" in name:
+            return False
+        return bool(re.match(r"^[a-z0-9][a-z0-9-]*[a-z0-9]$", name))

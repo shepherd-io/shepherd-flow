@@ -1,0 +1,1108 @@
+"""
+印记后端 — MemoryBackend 抽象接口 + ImprintBackend SQLite 实现。
+
+用法:
+    backend = ImprintBackend("~/.shepherd/data/memory.db")
+    record = MemoryRecord(scope="user", user_id="ou_xxx", ...)
+    rid = await backend.store(record)
+    results = await backend.retrieve("ou_xxx", "user", limit=5)
+"""
+
+from __future__ import annotations
+
+import json as _json
+import os
+import sqlite3
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
+
+
+# ═══════════════════════════════════════════════
+# Data model
+# ═══════════════════════════════════════════════
+
+@dataclass
+class MemoryRecord:
+    """单条记忆记录 — 三层记忆模型 v1.2。"""
+
+    scope: str              # 'user' | 'agent'
+    user_id: Optional[str]  # NULL when scope='agent'
+    agent_profile: str
+    category: str           # 'fact' | 'preference' | 'lesson' | 'pattern'
+    predicate: str
+    object: str
+    confidence: float = 0.5
+    source: str = "stated"  # 'stated' | 'observed' | 'deduced' | 'curator'
+    evidence_count: int = 1
+    status: str = "active"
+    contradiction_flag: bool = False
+    superseded_by: Optional[int] = None
+    last_accessed: Optional[str] = None
+    # ── Phase 三角-A: 三层记忆模型 ──
+    tier: str = "short_term"        # 'short_term' | 'decay' | 'long_term'
+    decay_started_at: Optional[str] = None
+    decay_stopped_at: Optional[str] = None
+    confirmed_by_user: bool = False
+    confirmed_at: Optional[str] = None
+    is_shared: bool = False         # 跨 Agent 去重检测标记
+    challenged: bool = False        # 矛盾检测标记
+    id: Optional[int] = None
+    created_at: str = ""
+    updated_at: str = ""
+
+
+@dataclass
+class MemoryStats:
+    """记忆容量统计。"""
+
+    total: int = 0
+    active_count: int = 0
+    archived_count: int = 0
+    by_category: dict[str, int] = field(default_factory=dict)
+
+
+# ═══════════════════════════════════════════════
+# Abstract backend
+# ═══════════════════════════════════════════════
+
+class MemoryBackend(ABC):
+    """印记后端抽象接口。"""
+
+    @abstractmethod
+    async def store(self, record: MemoryRecord) -> int:
+        """存储记忆。返回 id。"""
+        ...
+
+    @abstractmethod
+    async def retrieve(
+        self,
+        user_id: Optional[str],
+        scope: str,
+        agent_profile: Optional[str] = None,
+        limit: int = 5,
+    ) -> list[MemoryRecord]:
+        """取出 top-N 记忆，按 confidence DESC, evidence_count DESC, updated_at DESC。"""
+        ...
+
+    @abstractmethod
+    async def search(
+        self,
+        query: str,
+        user_id: Optional[str] = None,
+        limit: int = 5,
+    ) -> list[MemoryRecord]:
+        """关键词搜索记忆。"""
+        ...
+
+    @abstractmethod
+    async def archive(self, record_id: int) -> None:
+        """归档单条记忆（status='archived'）。"""
+        ...
+
+    @abstractmethod
+    async def archive_lowest_confidence(
+        self,
+        user_id: Optional[str],
+        scope: str,
+        limit: int,
+    ) -> int:
+        """归档最低置信度记忆。返回归档数量。"""
+        ...
+
+    @abstractmethod
+    async def stats(self, user_id: Optional[str] = None) -> MemoryStats:
+        """容量统计。"""
+        ...
+
+    @abstractmethod
+    async def export(self, user_id: Optional[str] = None) -> list[MemoryRecord]:
+        """批量导出 active 记忆。"""
+        ...
+
+    @abstractmethod
+    async def update_evidence(
+        self,
+        predicate: str,
+        object: str,
+        user_id: Optional[str] = None,
+    ) -> int:
+        """递增 evidence_count（去重验证）。返回 updated 数量。"""
+        ...
+
+    @abstractmethod
+    async def search_by_predicate(
+        self,
+        predicate: str,
+        user_id: Optional[str] = None,
+        limit: int = 10,
+    ) -> list[MemoryRecord]:
+        """查找相同 predicate 但可能不同 object 的所有 active 记忆。"""
+        ...
+
+    @abstractmethod
+    async def search_by_predicate(
+        self,
+        predicate: str,
+        user_id: Optional[str] = None,
+    ) -> list[MemoryRecord]:
+        """精确 predicate 查找 active 记录。"""
+        ...
+
+    @abstractmethod
+    async def set_contradiction_flag(
+        self, record_id: int, flag: bool = True,
+    ) -> None:
+        """设置 contradiction_flag。"""
+        ...
+
+    @abstractmethod
+    async def set_superseded_by(
+        self, record_id: int, superseded_by_id: int,
+    ) -> None:
+        """设置 superseded_by 外键。"""
+        ...
+
+    # ── Phase 6: 共享信号层 ─────────────────────
+
+    @abstractmethod
+    async def write_signal(self, signal) -> str:
+        """写入共享信号到 memories 表（layer='shared'）。返回 memory_id 字符串。
+
+        Args:
+            signal: ContextSignal 实例
+
+        Returns:
+            memory_id 字符串
+        """
+        ...
+
+    @abstractmethod
+    async def query_signals(
+        self, since: str, profile: str, limit: int = 50,
+    ) -> list:
+        """查询当前 Agent 尚未感知的共享信号。
+
+        Args:
+            since: ISO datetime 字符串，只查此时间之后的信号
+            profile: 当前 Agent profile ID
+            limit: 最大返回条数（默认 50）
+
+        Returns:
+            list[ContextSignal]
+        """
+        ...
+
+    @abstractmethod
+    async def mark_perceived(self, memory_id: str, profile: str) -> None:
+        """将 profile 追加到信号的 perceived_by JSON 数组。
+
+        防止同一 Agent 重复感知同一条信号。
+
+        Args:
+            memory_id: 信号记录在 memories 表中的 id（字符串形式）
+            profile: Agent profile ID
+        """
+        ...
+
+    # ── Phase 三角-A: 三层记忆操作 ──────────────
+
+    @abstractmethod
+    async def retrieve_by_tier(
+        self, user_id: Optional[str], tier: str,
+        agent_profile: Optional[str] = None,
+        limit: int = 5,
+    ) -> list[MemoryRecord]:
+        """按 tier 层级取出 top-N 记忆。
+
+        Args:
+            tier: 'short_term' | 'decay' | 'long_term'
+            agent_profile: 可选，限定 agent（用于自有长期记忆）
+        """
+        ...
+
+    @abstractmethod
+    async def get_decay_candidates(
+        self, days_since: int = 7, limit: int = 100,
+    ) -> list[MemoryRecord]:
+        """获取需要衰减检查的记忆候选。
+
+        Args:
+            days_since: 距上次衰减/创建超过此天数的记忆
+        """
+        ...
+
+    @abstractmethod
+    async def promote_tier(
+        self, record_id: int, new_tier: str, lock_confidence: bool = False,
+    ) -> None:
+        """晋升记忆层级。
+
+        Args:
+            lock_confidence: True 时停止衰减（晋升为 long_term）
+        """
+        ...
+
+    @abstractmethod
+    async def apply_decay(
+        self, record_id: int, multiplier: float,
+    ) -> float:
+        """对单条记忆应用衰减因子。返回新 confidence。"""
+        ...
+
+    @abstractmethod
+    async def archive_to_external(
+        self, record_id: int, reason: str,
+    ) -> None:
+        """将记忆归档到 memory_archive 并从 memories 删除。
+
+        Args:
+            reason: 'decay_bottom' | 'capacity_overflow' | 'manual'
+        """
+        ...
+
+    @abstractmethod
+    async def mark_shared(self, record_id: int) -> None:
+        """标记记忆为 is_shared=1（跨 Agent 去重检测到）。"""
+        ...
+
+    @abstractmethod
+    async def confirm_memory(self, record_id: int) -> None:
+        """人工确认记忆：晋升为长期记忆并锁定衰减。
+
+        UPDATE: tier='long_term', confirmed_by_user=1,
+        confirmed_at=NOW, decay_stopped_at=NOW
+        """
+        ...
+
+    @abstractmethod
+    async def mark_challenged(self, record_id: int, flag: bool = True) -> None:
+        """标记长期记忆为被挑战（矛盾检测触发）。"""
+        ...
+
+    @abstractmethod
+    async def find_by_predicate_object(
+        self, predicate: str, object: str,
+        exclude_agent: Optional[str] = None,
+    ) -> list[MemoryRecord]:
+        """精确查找 predicate+object 匹配（用于跨 Agent 去重）。"""
+        ...
+
+
+# ═══════════════════════════════════════════════
+# SQLite implementation
+# ═══════════════════════════════════════════════
+
+class ImprintBackend(MemoryBackend):
+    """SQLite 印记后端 — 默认实现。"""
+
+    def __init__(self, db_path: str = "~/.shepherd/data/memory.db"):
+        self.db_path: str = os.path.expanduser(db_path)
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        self._init_db()
+
+    # ── 连接 ─────────────────────────────────────
+
+    def _init_db(self) -> None:
+        """确保 memories 表及索引存在（与 Migration 015 保持同步）。"""
+        with self._connect() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS memories (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope           TEXT NOT NULL,
+                    user_id         TEXT,
+                    agent_profile   TEXT NOT NULL,
+                    category        TEXT NOT NULL,
+                    predicate       TEXT NOT NULL,
+                    object          TEXT NOT NULL,
+                    confidence      REAL DEFAULT 0.5,
+                    source          TEXT NOT NULL,
+                    evidence_count  INTEGER DEFAULT 1,
+                    status          TEXT DEFAULT 'active',
+                    contradiction_flag INTEGER DEFAULT 0,
+                    superseded_by   INTEGER REFERENCES memories(id),
+                    last_accessed   TEXT,
+                    -- Phase 三角-A: tiered memory model
+                    tier            TEXT DEFAULT 'short_term',
+                    decay_started_at TEXT,
+                    decay_stopped_at TEXT,
+                    confirmed_by_user INTEGER DEFAULT 0,
+                    confirmed_at    TEXT,
+                    is_shared       INTEGER DEFAULT 0,
+                    challenged      INTEGER DEFAULT 0,
+                    created_at      TEXT DEFAULT (datetime('now', 'localtime')),
+                    updated_at      TEXT DEFAULT (datetime('now', 'localtime'))
+                )
+            """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_user "
+                "ON memories(user_id, scope, status)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_predicate "
+                "ON memories(predicate, object)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_profile "
+                "ON memories(agent_profile)"
+            )
+            # Phase 三角-A: tiered query indexes
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_tier "
+                "ON memories(tier, status)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_shared "
+                "ON memories(is_shared, tier)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_decay "
+                "ON memories(decay_started_at, tier, confidence)"
+            )
+            # Phase 三角-A: 外存 memory_archive 表
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS memory_archive (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    original_id         INTEGER,
+                    scope               TEXT NOT NULL,
+                    user_id             TEXT,
+                    agent_profile       TEXT NOT NULL,
+                    category            TEXT,
+                    predicate           TEXT NOT NULL,
+                    object              TEXT NOT NULL,
+                    confidence          REAL,
+                    source              TEXT,
+                    evidence_count      INTEGER DEFAULT 1,
+                    tier                TEXT DEFAULT 'short_term',
+                    archived_reason     TEXT NOT NULL,
+                    is_shared           INTEGER DEFAULT 0,
+                    created_at          TEXT DEFAULT (datetime('now', 'localtime'))
+                )
+            """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ma_user "
+                "ON memory_archive(user_id, agent_profile)"
+            )
+            conn.commit()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=5.0)  # busy_timeout=5000ms
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    # ── 行解析 ───────────────────────────────────
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> MemoryRecord:
+        d = dict(row)
+        return MemoryRecord(
+            id=d["id"],
+            scope=d["scope"],
+            user_id=d["user_id"],
+            agent_profile=d["agent_profile"],
+            category=d["category"],
+            predicate=d["predicate"],
+            object=d["object"],
+            confidence=d["confidence"],
+            source=d["source"],
+            evidence_count=d.get("evidence_count", 1),
+            status=d.get("status", "active"),
+            contradiction_flag=bool(d.get("contradiction_flag", 0)),
+            superseded_by=d.get("superseded_by"),
+            last_accessed=d.get("last_accessed"),
+            # Phase 三角-A: tiered memory fields
+            tier=d.get("tier", "short_term"),
+            decay_started_at=d.get("decay_started_at"),
+            decay_stopped_at=d.get("decay_stopped_at"),
+            confirmed_by_user=bool(d.get("confirmed_by_user", 0)),
+            confirmed_at=d.get("confirmed_at"),
+            is_shared=bool(d.get("is_shared", 0)),
+            challenged=bool(d.get("challenged", 0)),
+            created_at=d.get("created_at", ""),
+            updated_at=d.get("updated_at", ""),
+        )
+
+    @staticmethod
+    def _rows_to_records(rows: list[sqlite3.Row]) -> list[MemoryRecord]:
+        return [ImprintBackend._row_to_record(r) for r in rows]
+
+    # ── CRUD ─────────────────────────────────────
+
+    def _write_with_retry(self, sql: str, params: tuple, max_retries: int = 3) -> int:
+        """带重试的写入封装，处理 SQLite BUSY 错误。
+
+        Returns: cursor.lastrowid
+        """
+        import time as _time
+        for attempt in range(max_retries):
+            try:
+                with self._connect() as conn:
+                    cur = conn.execute(sql, params)
+                    conn.commit()
+                    return cur.lastrowid
+            except sqlite3.OperationalError as e:
+                if "database is locked" in str(e) and attempt < max_retries - 1:
+                    _time.sleep(0.1 * (attempt + 1))
+                    continue
+                raise
+
+    async def store(self, record: MemoryRecord) -> int:
+        """INSERT INTO memories。返回 id。写入后检查 short_term 配额（50 条上限）。"""
+        now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        record_id = self._write_with_retry(
+            """INSERT INTO memories
+               (scope, user_id, agent_profile, category,
+                predicate, object, confidence, source,
+                evidence_count, contradiction_flag, superseded_by, last_accessed,
+                tier, decay_started_at, decay_stopped_at, confirmed_by_user,
+                confirmed_at, is_shared, challenged)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                record.scope, record.user_id, record.agent_profile,
+                record.category, record.predicate, record.object,
+                record.confidence, record.source,
+                record.evidence_count,
+                1 if record.contradiction_flag else 0,
+                record.superseded_by, record.last_accessed,
+                record.tier,
+                record.decay_started_at,
+                record.decay_stopped_at,
+                1 if record.confirmed_by_user else 0,
+                record.confirmed_at,
+                1 if record.is_shared else 0,
+                1 if record.challenged else 0,
+            ),
+        )
+
+        # P0: 写入后检查 short_term 配额（50 条上限）
+        if record.tier == "short_term" and record.user_id:
+            await self._enforce_short_term_quota(record.user_id)
+
+        return record_id
+
+    # ── P0 配额：short_term 写时检查 ────────────
+
+    async def _count_by_user_tier(self, user_id: str, tier: str) -> int:
+        """统计某用户某 tier 的 active 记忆数。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT COUNT(*) FROM memories
+                   WHERE user_id = ? AND tier = ? AND status = 'active'""",
+                (user_id, tier),
+            ).fetchone()
+            return row[0] if row else 0
+
+    async def _enforce_short_term_quota(self, user_id: str) -> int:
+        """检查 short_term 配额（50）。超限则归档最低 confidence 条目到 memory_archive。
+        返回归档数量。"""
+        count = await self._count_by_user_tier(user_id, "short_term")
+        if count <= 50:
+            return 0
+
+        overflow = count - 50
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT id FROM memories
+                   WHERE user_id = ? AND tier = 'short_term' AND status = 'active'
+                   ORDER BY confidence ASC
+                   LIMIT ?""",
+                (user_id, overflow),
+            ).fetchall()
+
+        archived = 0
+        for row in rows:
+            await self.archive_to_external(row["id"], "capacity_overflow")
+            archived += 1
+        return archived
+
+    async def retrieve(
+        self,
+        user_id: Optional[str],
+        scope: str,
+        agent_profile: Optional[str] = None,
+        limit: int = 5,
+    ) -> list[MemoryRecord]:
+        """取出 top-N 记忆，按置信度+证据数+时间排序。"""
+        with self._connect() as conn:
+            if scope == "user" and user_id:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE scope = 'user' AND user_id = ? AND status = 'active'
+                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                       LIMIT ?""",
+                    (user_id, limit),
+                ).fetchall()
+            elif scope == "agent":
+                profile_filter = agent_profile if agent_profile else "%"
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE scope = 'agent' AND agent_profile LIKE ? AND status = 'active'
+                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                       LIMIT ?""",
+                    (profile_filter, limit),
+                ).fetchall()
+            else:
+                rows = []
+
+        # Touch last_accessed
+        for row in rows:
+            self._touch_accessed(row["id"])
+
+        return self._rows_to_records(rows)
+
+    async def search(
+        self,
+        query: str,
+        user_id: Optional[str] = None,
+        limit: int = 5,
+    ) -> list[MemoryRecord]:
+        """LIKE 关键词搜索（Phase 2 可升级为 FTS5）。"""
+        with self._connect() as conn:
+            if user_id:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE status = 'active'
+                         AND (predicate LIKE ? OR object LIKE ?)
+                         AND (user_id = ? OR scope = 'agent')
+                       ORDER BY confidence DESC
+                       LIMIT ?""",
+                    (f"%{query}%", f"%{query}%", user_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE status = 'active'
+                         AND (predicate LIKE ? OR object LIKE ?)
+                       ORDER BY confidence DESC
+                       LIMIT ?""",
+                    (f"%{query}%", f"%{query}%", limit),
+                ).fetchall()
+        return self._rows_to_records(rows)
+
+    async def archive(self, record_id: int) -> None:
+        """单条归档。"""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE memories SET status = 'archived', updated_at = datetime('now', 'localtime') WHERE id = ?",
+                (record_id,),
+            )
+
+    async def archive_lowest_confidence(
+        self,
+        user_id: Optional[str],
+        scope: str,
+        limit: int,
+    ) -> int:
+        """归档最低置信度的 limit 条记录。返回归档数量。"""
+        with self._connect() as conn:
+            if scope == "user" and user_id:
+                ids_to_archive = conn.execute(
+                    """SELECT id FROM memories
+                       WHERE scope = 'user' AND user_id = ? AND status = 'active'
+                       ORDER BY confidence ASC, last_accessed ASC NULLS FIRST
+                       LIMIT ?""",
+                    (user_id, limit),
+                ).fetchall()
+            elif scope == "agent":
+                ids_to_archive = conn.execute(
+                    """SELECT id FROM memories
+                       WHERE scope = 'agent' AND status = 'active'
+                       ORDER BY confidence ASC, last_accessed ASC NULLS FIRST
+                       LIMIT ?""",
+                    (limit,),
+                ).fetchall()
+            else:
+                return 0
+
+            count = 0
+            for row in ids_to_archive:
+                conn.execute(
+                    "UPDATE memories SET status = 'archived', updated_at = datetime('now', 'localtime') WHERE id = ?",
+                    (row["id"],),
+                )
+                count += 1
+            return count
+
+    async def stats(self, user_id: Optional[str] = None) -> MemoryStats:
+        """容量统计。"""
+        with self._connect() as conn:
+            if user_id:
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE user_id = ?", (user_id,)
+                ).fetchone()[0]
+                active = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE user_id = ? AND status = 'active'",
+                    (user_id,),
+                ).fetchone()[0]
+                archived = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE user_id = ? AND status = 'archived'",
+                    (user_id,),
+                ).fetchone()[0]
+                by_cat_rows = conn.execute(
+                    """SELECT category, COUNT(*) as cnt
+                       FROM memories WHERE user_id = ? AND status = 'active'
+                       GROUP BY category""",
+                    (user_id,),
+                ).fetchall()
+            else:
+                total = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+                active = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE status = 'active'"
+                ).fetchone()[0]
+                archived = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE status = 'archived'"
+                ).fetchone()[0]
+                by_cat_rows = conn.execute(
+                    """SELECT category, COUNT(*) as cnt
+                       FROM memories WHERE status = 'active'
+                       GROUP BY category"""
+                ).fetchall()
+
+        return MemoryStats(
+            total=total,
+            active_count=active,
+            archived_count=archived,
+            by_category={r["category"]: r["cnt"] for r in by_cat_rows},
+        )
+
+    async def export(self, user_id: Optional[str] = None) -> list[MemoryRecord]:
+        """批量导出 active 记忆。"""
+        with self._connect() as conn:
+            if user_id:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE user_id = ? AND status = 'active'
+                       ORDER BY updated_at DESC""",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE status = 'active'
+                       ORDER BY updated_at DESC"""
+                ).fetchall()
+        return self._rows_to_records(rows)
+
+    async def update_evidence(
+        self,
+        predicate: str,
+        object: str,
+        user_id: Optional[str] = None,
+    ) -> int:
+        """递增 evidence_count（已有相同记录时）。返回 updated 数量。"""
+        with self._connect() as conn:
+            if user_id:
+                cur = conn.execute(
+                    """UPDATE memories
+                       SET evidence_count = evidence_count + 1,
+                           updated_at = datetime('now', 'localtime')
+                       WHERE predicate = ? AND object = ?
+                         AND user_id = ? AND scope = 'user' AND status = 'active'""",
+                    (predicate, object, user_id),
+                )
+            else:
+                cur = conn.execute(
+                    """UPDATE memories
+                       SET evidence_count = evidence_count + 1,
+                           updated_at = datetime('now', 'localtime')
+                       WHERE predicate = ? AND object = ?
+                         AND scope = 'agent' AND status = 'active'""",
+                    (predicate, object),
+                )
+            return cur.rowcount
+
+    async def search_by_predicate(
+        self,
+        predicate: str,
+        user_id: Optional[str] = None,
+        limit: int = 10,
+    ) -> list[MemoryRecord]:
+        """查找相同 predicate 的 active 记忆（用于冲突检测）。"""
+        with self._connect() as conn:
+            if user_id:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE predicate = ? AND user_id = ? AND status = 'active'
+                       ORDER BY confidence DESC
+                       LIMIT ?""",
+                    (predicate, user_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE predicate = ? AND status = 'active'
+                       ORDER BY confidence DESC
+                       LIMIT ?""",
+                    (predicate, limit),
+                ).fetchall()
+        return self._rows_to_records(rows)
+
+    # ── Phase 5: predicate search ──────────────
+
+    async def search_by_predicate(
+        self,
+        predicate: str,
+        user_id: Optional[str] = None,
+    ) -> list[MemoryRecord]:
+        """Exact-match search on predicate column, active records only."""
+        with self._connect() as conn:
+            if user_id:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE predicate = ? AND user_id = ?
+                         AND status = 'active'""",
+                    (predicate, user_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE predicate = ? AND status = 'active'""",
+                    (predicate,),
+                ).fetchall()
+        return self._rows_to_records(rows)
+
+    # ── Phase 5: 冲突标记 ─────────────────────
+
+    async def set_contradiction_flag(
+        self, record_id: int, flag: bool = True,
+    ) -> None:
+        """Set contradiction_flag on a memory record.
+        
+        Safe on pre-Phase 5 databases — no-op if column doesn't exist.
+        """
+        with self._connect() as conn:
+            cols = [row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()]
+            if "contradiction_flag" not in cols:
+                return  # Pre-Phase 5 DB, silently skip
+            conn.execute(
+                "UPDATE memories SET contradiction_flag = ?, "
+                "updated_at = datetime('now', 'localtime') WHERE id = ?",
+                (1 if flag else 0, record_id),
+            )
+
+    async def set_superseded_by(
+        self, record_id: int, superseded_by_id: int,
+    ) -> None:
+        """Set superseded_by foreign key.
+        
+        Safe on pre-Phase 5 databases — no-op if column doesn't exist.
+        """
+        with self._connect() as conn:
+            cols = [row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()]
+            if "superseded_by" not in cols:
+                return  # Pre-Phase 5 DB, silently skip
+            conn.execute(
+                "UPDATE memories SET superseded_by = ?, "
+                "updated_at = datetime('now', 'localtime') WHERE id = ?",
+                (superseded_by_id, record_id),
+            )
+
+    # ── 内部辅助 ─────────────────────────────────
+
+    def _touch_accessed(self, record_id: int) -> None:
+        """更新 last_accessed。"""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE memories SET last_accessed = datetime('now', 'localtime') WHERE id = ?",
+                (record_id,),
+            )
+
+    # ── Phase 6: 共享信号层 ─────────────────────
+
+    async def write_signal(self, signal) -> str:
+        """写入共享信号到 memories 表。返回 memory_id 字符串。"""
+        from shepherd.memory.signal_store import ContextSignal
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                """INSERT INTO memories
+                   (scope, user_id, agent_profile, category,
+                    predicate, object, confidence, source,
+                    target_agent, signal_type, layer, perceived_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    "agent",
+                    None,
+                    signal.source_profile,
+                    "signal",
+                    signal.type,
+                    signal.to_memory_payload(),
+                    1.0,
+                    signal.source_profile,
+                    signal.target_profile,
+                    signal.type,
+                    "shared",
+                    "[]",
+                ),
+            )
+            return str(cur.lastrowid)
+
+    async def query_signals(
+        self, since: str, profile: str, limit: int = 50,
+    ) -> list:
+        """查询未感知的共享信号。"""
+        from shepherd.memory.signal_store import ContextSignal
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM memories
+                   WHERE layer = 'shared'
+                     AND created_at > ?
+                     AND (target_agent IS NULL OR target_agent = ?)
+                     AND (perceived_by IS NULL
+                          OR perceived_by = ''
+                          OR perceived_by = '[]'
+                          OR perceived_by NOT LIKE ?)
+                   ORDER BY created_at DESC
+                   LIMIT ?""",
+                (since, profile, f'%"{profile}"%', limit),
+            ).fetchall()
+
+        return [ContextSignal.from_memory_row(dict(r)) for r in rows]
+
+    async def mark_perceived(self, memory_id: str, profile: str) -> None:
+        """将 profile 追加到 perceived_by JSON 数组（去重）。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT perceived_by FROM memories WHERE id = ?",
+                (int(memory_id),),
+            ).fetchone()
+
+            if not row:
+                return  # 记录不存在，静默跳过
+
+            raw = row["perceived_by"] or "[]"
+            try:
+                perceived = _json.loads(raw)
+                if not isinstance(perceived, list):
+                    perceived = []
+            except (_json.JSONDecodeError, TypeError):
+                perceived = []
+
+            if profile not in perceived:
+                perceived.append(profile)
+                conn.execute(
+                    "UPDATE memories SET perceived_by = ?, "
+                    "updated_at = datetime('now', 'localtime') WHERE id = ?",
+                    (_json.dumps(perceived, ensure_ascii=False), int(memory_id)),
+                )
+
+    async def get_perceived_signals(
+        self, profile: str, limit: int = 5,
+    ) -> list:
+        """查询已感知的共享信号（perceived_by 包含 profile）。
+
+        与 query_signals 相反：查询已被感知的信号，用于 ContextBuilder
+        注入已处理的共享上下文。
+
+        Args:
+            profile: Agent profile_id
+            limit: 返回数量上限
+
+        Returns:
+            ContextSignal 列表（按时间倒序）
+        """
+        from shepherd.memory.signal_store import ContextSignal
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM memories
+                   WHERE layer = 'shared'
+                     AND perceived_by LIKE ?
+                   ORDER BY created_at DESC
+                   LIMIT ?""",
+                (f'%"{profile}"%', limit),
+            ).fetchall()
+
+        return [ContextSignal.from_memory_row(dict(r)) for r in rows]
+
+    # ═══════════════════════════════════════════════
+    # Phase 三角-A: 三层记忆操作
+    # ═══════════════════════════════════════════════
+
+    async def retrieve_by_tier(
+        self, user_id: Optional[str], tier: str,
+        agent_profile: Optional[str] = None,
+        limit: int = 5,
+    ) -> list[MemoryRecord]:
+        """按 tier 取出 top-N 记忆，按置信度+证据数+时间排序。"""
+        with self._connect() as conn:
+            if agent_profile:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE tier = ? AND status = 'active'
+                         AND agent_profile = ?
+                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                       LIMIT ?""",
+                    (tier, agent_profile, limit),
+                ).fetchall()
+            elif user_id:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE tier = ? AND status = 'active'
+                         AND (user_id = ? OR scope = 'agent')
+                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                       LIMIT ?""",
+                    (tier, user_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE tier = ? AND status = 'active'
+                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                       LIMIT ?""",
+                    (tier, limit),
+                ).fetchall()
+        return self._rows_to_records(rows)
+
+    async def get_decay_candidates(
+        self, days_since: int = 7, limit: int = 100,
+    ) -> list[MemoryRecord]:
+        """获取需要衰减检查的记忆候选。"""
+        with self._connect() as conn:
+            cutoff = f"datetime('now', 'localtime', '-{days_since} days')"
+            rows = conn.execute(
+                f"""SELECT * FROM memories
+                   WHERE status = 'active'
+                     AND tier IN ('short_term', 'decay')
+                     AND (decay_started_at IS NULL
+                          OR decay_started_at < {cutoff}
+                          OR created_at < {cutoff})
+                   ORDER BY confidence ASC
+                   LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return self._rows_to_records(rows)
+
+    async def promote_tier(
+        self, record_id: int, new_tier: str, lock_confidence: bool = False,
+    ) -> None:
+        """晋升记忆层级。"""
+        now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            if lock_confidence:
+                conn.execute(
+                    """UPDATE memories
+                       SET tier = ?, decay_stopped_at = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (new_tier, now, now, record_id),
+                )
+            else:
+                conn.execute(
+                    """UPDATE memories
+                       SET tier = ?, decay_started_at = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (new_tier, now, now, record_id),
+                )
+            conn.commit()
+
+    async def apply_decay(
+        self, record_id: int, multiplier: float,
+    ) -> float:
+        """对单条记忆应用衰减因子。返回新 confidence。"""
+        now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE memories
+                   SET confidence = ROUND(confidence * ?, 4),
+                       decay_started_at = ?, updated_at = ?
+                   WHERE id = ?""",
+                (multiplier, now, now, record_id),
+            )
+            row = conn.execute(
+                "SELECT confidence FROM memories WHERE id = ?", (record_id,)
+            ).fetchone()
+            conn.commit()
+            return row["confidence"] if row else 0.0
+
+    async def archive_to_external(
+        self, record_id: int, reason: str,
+    ) -> None:
+        """归档到 memory_archive，然后从 memories 删除。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM memories WHERE id = ?", (record_id,)
+            ).fetchone()
+            if not row:
+                return
+
+            d = dict(row)
+            conn.execute(
+                """INSERT INTO memory_archive
+                   (original_id, scope, user_id, agent_profile, category,
+                    predicate, object, confidence, source, evidence_count,
+                    tier, archived_reason, is_shared, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    d["id"], d["scope"], d.get("user_id"), d["agent_profile"],
+                    d["category"], d["predicate"], d["object"],
+                    d["confidence"], d["source"], d.get("evidence_count", 1),
+                    d.get("tier", "short_term"), reason,
+                    d.get("is_shared", 0), d.get("created_at"),
+                ),
+            )
+            conn.execute("DELETE FROM memories WHERE id = ?", (record_id,))
+            conn.commit()
+
+    async def mark_shared(self, record_id: int) -> None:
+        """标记记忆为 is_shared=1。"""
+        now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE memories SET is_shared = 1, updated_at = ? WHERE id = ?",
+                (now, record_id),
+            )
+            conn.commit()
+
+    async def confirm_memory(self, record_id: int) -> None:
+        """人工确认记忆：晋升为长期记忆并锁定衰减。"""
+        now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE memories
+                   SET tier = 'long_term',
+                       confirmed_by_user = 1,
+                       confirmed_at = ?,
+                       decay_stopped_at = ?,
+                       updated_at = ?
+                   WHERE id = ?""",
+                (now, now, now, record_id),
+            )
+            conn.commit()
+
+    async def mark_challenged(self, record_id: int, flag: bool = True) -> None:
+        """标记长期记忆的 challenged 字段（矛盾检测）。"""
+        now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE memories SET challenged = ?, updated_at = ? WHERE id = ?",
+                (1 if flag else 0, now, record_id),
+            )
+            conn.commit()
+
+    async def find_by_predicate_object(
+        self, predicate: str, object: str,
+        exclude_agent: Optional[str] = None,
+    ) -> list[MemoryRecord]:
+        """精确查找 predicate+object 匹配的 active 记忆。"""
+        with self._connect() as conn:
+            if exclude_agent:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE predicate = ? AND object = ? AND status = 'active'
+                         AND agent_profile != ?
+                       ORDER BY confidence DESC""",
+                    (predicate, object, exclude_agent),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE predicate = ? AND object = ? AND status = 'active'
+                       ORDER BY confidence DESC""",
+                    (predicate, object),
+                ).fetchall()
+        return self._rows_to_records(rows)

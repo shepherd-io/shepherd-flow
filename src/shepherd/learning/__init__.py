@@ -1,0 +1,26 @@
+"""Phase 5: 学习闭环 — Agent 自进化。
+
+Modules:
+    conflict_detector — 事实冲突检测 + 裁决
+    skill_autocreator — 技能自动创建（agentskills.io 格式）
+    curator_reflector — Curator 反思增强
+    contradiction_detector — 跨切面矛盾检测
+"""
+
+from .conflict_detector import ConflictDetector, ConflictResolver, Conflict, Resolution
+from .skill_autocreator import SkillAutoCreator, SkillCandidate
+from .curator_reflector import CuratorReflector, ReflectionReport
+from .contradiction_detector import ContradictionDetector, Contradiction
+
+__all__ = [
+    "ConflictDetector",
+    "ConflictResolver",
+    "Conflict",
+    "Resolution",
+    "SkillAutoCreator",
+    "SkillCandidate",
+    "CuratorReflector",
+    "ReflectionReport",
+    "ContradictionDetector",
+    "Contradiction",
+]

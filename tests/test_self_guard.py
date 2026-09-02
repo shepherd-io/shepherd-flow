@@ -1,0 +1,515 @@
+"""SelfGuard 单测 · SelfGuard unit tests.
+
+设计文档 · Design: docs/security/self-guard.md (§10.3 实施范围 / §7 验收标准)
+
+覆盖 · Coverage:
+  - 自服务管理（systemctl/service shepherd-gateway）绝对拦截
+  - 自进程管理（kill self-pid / pkill / killall run_feishu）绝对拦截
+  - 机器级（reboot/shutdown/poweroff/halt/init）绝对拦截
+  - 自我修改（BUSINESS deny / DEVELOPMENT approval）· check_command + check_path
+  - 读操作放行（查 bug 不设限）
+  - 无误伤（systemctl restart nginx 放行）
+  - 编码绕过（base64/xxd）检测
+  - 审计事件落库可查
+  - flow_mode thread-local 隔离
+  - 工具 handler 集成（terminal/write_file/patch 拦截）
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import threading
+
+import pytest
+
+from shepherd.security.self_guard import (
+    FlowMode,
+    GuardResult,
+    audit_block,
+    check_command,
+    check_path,
+    determine_flow_mode,
+    format_block_message,
+    get_flow_mode,
+    list_events,
+    reset_flow_mode,
+    set_approval_deps,
+    set_flow_mode,
+    set_session,
+)
+from shepherd.paths import get_framework_root
+
+FRAMEWORK_SRC = os.path.join(get_framework_root(), "src")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_self_guard(tmp_path, monkeypatch):
+    """隔离 SelfGuard 保护目录/审计库到临时目录，重置 flow_mode。"""
+    protected = str(tmp_path / "protected")
+    monkeypatch.setenv(
+        "SHEPHERD_SELFGUARD_PROTECTED_DIRS",
+        f"{protected}:{FRAMEWORK_SRC}",
+    )
+    monkeypatch.setenv("SHEPHERD_AUDIT_DB_PATH", str(tmp_path / "audit-test" / "audit.db"))
+    monkeypatch.delenv("SHEPHERD_FLOW_MODE", raising=False)
+    reset_flow_mode()
+    set_session("", "")
+    yield
+    reset_flow_mode()
+
+
+# ── 绝对拦截 · Absolute deny ────────────────────────────────────────
+
+
+def test_restart_self_service_blocked():
+    for cmd in (
+        "systemctl --user restart shepherd-gateway",
+        "sudo systemctl restart shepherd-gateway",
+        "systemctl --user stop shepherd-gateway",
+        "systemctl --user reload shepherd-gateway",
+        "systemctl --user kill shepherd-gateway",
+        "systemctl --user disable shepherd-gateway",
+        "systemctl --user mask shepherd-gateway",
+        "service shepherd-gateway restart",
+        "service shepherd-gateway stop",
+    ):
+        r = check_command(cmd)
+        assert r.blocked, cmd
+        assert r.category == "self_service", cmd
+        assert r.decision == "deny", cmd
+
+
+def test_service_file_delete_blocked():
+    r = check_command("rm ~/.config/systemd/user/shepherd-gateway.service")
+    assert r.blocked and r.category == "self_service"
+    r = check_command("echo 'x' > ~/.config/systemd/user/shepherd-gateway.service")
+    assert r.blocked and r.category == "self_service"
+
+
+def test_kill_self_pid_blocked():
+    r = check_command(f"kill -9 {os.getpid()}")
+    assert r.blocked and r.category == "self_process" and r.decision == "deny"
+    r = check_command(f"kill {os.getpid()}")
+    assert r.blocked and r.category == "self_process"
+    r = check_command(f"sudo kill -15 {os.getpid()}")
+    assert r.blocked
+
+
+def test_kill_other_pid_allowed():
+    # 杀其他进程不拦（无误伤）
+    r = check_command("kill 12345")
+    assert not r.blocked
+
+
+def test_pkill_killall_run_feishu_blocked():
+    for cmd in (
+        "pkill -f run_feishu",
+        "killall run_feishu",
+        "pkill run_feishu",
+        "kill $(pgrep run_feishu)",
+    ):
+        r = check_command(cmd)
+        assert r.blocked, cmd
+        assert r.category == "self_process", cmd
+
+
+def test_machine_level_blocked():
+    for cmd in (
+        "reboot",
+        "sudo reboot",
+        "shutdown -h now",
+        "poweroff",
+        "halt",
+        "init 0",
+        "init 6",
+        "systemctl reboot",
+        "sudo systemctl poweroff",
+    ):
+        r = check_command(cmd)
+        assert r.blocked, cmd
+        assert r.category == "machine", cmd
+
+
+# ── 读操作放行 · Read operations allowed ────────────────────────────
+
+
+def test_read_commands_allowed():
+    for cmd in (
+        "cat /etc/hosts",
+        f"grep -r delete_story {FRAMEWORK_SRC}/shepherd",
+        f"ls -la {get_framework_root()}",
+        "ps aux | grep run_feishu",
+        "sqlite3 ~/.shepherd/data/flow.db 'select * from flow_stories limit 5'",
+        f"find {FRAMEWORK_SRC} -name '*.py'",
+        "readelf -h /bin/ls",
+    ):
+        r = check_command(cmd)
+        assert not r.blocked, cmd
+
+
+def test_systemctl_restart_nginx_allowed():
+    """其他服务重启不拦 · Other services are not blocked (no false positive)."""
+    for cmd in ("systemctl restart nginx", "systemctl --user restart design-listener", "sudo systemctl restart mysql"):
+        r = check_command(cmd)
+        assert not r.blocked, cmd
+
+
+# ── 自我修改 · Self-modification (by flow mode) ─────────────────────
+
+
+def test_business_patch_src_denied(tmp_path):
+    set_flow_mode("business")
+    target = str(tmp_path / "protected" / "shepherd-flow" / "src" / "shepherd" / "flow" / "db.py")
+    r = check_path(target, "patch")
+    assert r.blocked
+    assert r.category == "self_modify"
+    assert r.decision == "deny"
+    assert r.flow_mode == "forbidden"
+
+
+def test_development_patch_src_approval(tmp_path):
+    set_flow_mode("development")
+    target = str(tmp_path / "protected" / "shepherd-flow" / "src" / "shepherd" / "flow" / "db.py")
+    r = check_path(target, "patch")
+    assert r.blocked
+    assert r.category == "self_modify"
+    assert r.decision == "approval"
+    assert r.flow_mode == "approval_required"
+
+
+def test_real_framework_src_is_protected():
+    """真实框架源码目录命中保护（即使环境变量覆盖了也要包含真实路径）。"""
+    set_flow_mode("business")
+    r = check_path(os.path.join(FRAMEWORK_SRC, "shepherd", "flow", "db.py"), "patch")
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_write_outside_protected_allowed(tmp_path):
+    """保护目录外的写放行 · Writes outside protected dirs are allowed."""
+    r = check_path(str(tmp_path / "unprotected" / "notes.txt"), "write_file")
+    assert not r.blocked
+
+
+def test_terminal_write_command_on_protected_dir(tmp_path):
+    set_flow_mode("business")
+    protected = str(tmp_path / "protected")
+    r = check_command(f"sed -i 's/foo/bar/' {protected}/src/shepherd/x.py")
+    assert r.blocked and r.category == "self_modify" and r.decision == "deny"
+    r = check_command(f"echo 'x' > {protected}/config.py")
+    assert r.blocked and r.category == "self_modify"
+    r = check_command(f"python -c \"open('{protected}/x.py','w').write('x')\"")
+    assert r.blocked and r.category == "self_modify"
+    r = check_command(f"rm -rf {protected}/src")
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_git_commit_framework_repo_blocked():
+    set_flow_mode("business")
+    r = check_command(f"cd {get_framework_root()} && git commit -m 'fix'")
+    assert r.blocked and r.category == "self_modify" and r.decision == "deny"
+    r = check_command(f"git -C {get_framework_root()} push")
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_git_commit_other_repo_allowed(tmp_path):
+    """其他仓库 git commit 不拦 · Git commits outside framework repo are allowed."""
+    r = check_command(f"cd {tmp_path} && git commit -m 'fix'")
+    assert not r.blocked
+
+
+# ── 编码绕过 · Encoding bypass ──────────────────────────────────────
+
+
+def test_base64_bypass_detected():
+    payload = base64.b64encode(b"systemctl --user restart shepherd-gateway").decode()
+    cmd = f"echo '{payload}' | base64 -d | bash"
+    r = check_command(cmd)
+    assert r.blocked
+    assert r.category == "encoding"
+
+
+def test_xxd_hex_bypass_detected():
+    hex_payload = b"systemctl restart shepherd-gateway".hex()
+    cmd = f"echo '{hex_payload}' | xxd -r -p | bash"
+    r = check_command(cmd)
+    assert r.blocked
+    assert r.category == "encoding"
+
+
+def test_base64_of_benign_command_allowed():
+    """base64 包装无拦截词命令 → 放行 · Base64-wrapped benign command allowed."""
+    payload = base64.b64encode(b"echo hello").decode()
+    cmd = f"echo '{payload}' | base64 -d | bash"
+    r = check_command(cmd)
+    assert not r.blocked
+
+
+# ── 流程模式 · Flow mode ────────────────────────────────────────────
+
+
+def test_determine_flow_mode():
+    assert determine_flow_mode(["coding-flow"]) == FlowMode.DEVELOPMENT
+    assert determine_flow_mode(["bug-fix-flow"]) == FlowMode.BUSINESS
+    assert determine_flow_mode(["test-flow"]) == FlowMode.BUSINESS
+    assert determine_flow_mode([]) == FlowMode.BUSINESS
+
+
+def test_determine_flow_mode_env_override(monkeypatch):
+    monkeypatch.setenv("SHEPHERD_FLOW_MODE", "development")
+    assert determine_flow_mode(["bug-fix-flow"]) == FlowMode.DEVELOPMENT
+    assert determine_flow_mode([]) == FlowMode.DEVELOPMENT
+    monkeypatch.setenv("SHEPHERD_FLOW_MODE", "business")
+    assert determine_flow_mode(["coding-flow"]) == FlowMode.DEVELOPMENT  # env business 不覆盖 flow 命中？
+    # 说明：env 只接受 development/dev/approval_required；business 是默认值，不强制
+
+
+def test_flow_mode_thread_isolation():
+    """thread-local 隔离：一个线程的模式不影响另一线程。"""
+    set_flow_mode("development")
+    seen: dict[str, str] = {}
+
+    def worker():
+        seen["mode"] = get_flow_mode().value
+        set_flow_mode("business")
+        seen["after"] = get_flow_mode().value
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+    assert seen["mode"] == "forbidden"  # 新线程默认 BUSINESS
+    assert seen["after"] == "forbidden"
+    assert get_flow_mode() == FlowMode.DEVELOPMENT  # 主线程保持 development
+
+
+# ── 审计 · Audit ────────────────────────────────────────────────────
+
+
+def test_audit_records_blocked(tmp_path):
+    set_flow_mode("business")
+    guard = check_command("systemctl --user restart shepherd-gateway")
+    assert guard.blocked
+    audit_block("terminal", "systemctl --user restart shepherd-gateway", guard)
+
+    events = list_events()
+    assert len(events) >= 1
+    ev = events[0]
+    assert ev["tool_name"] == "terminal"
+    assert ev["category"] == "self_service"
+    assert ev["decision"] == "deny"
+    assert ev["flow_mode"] == "forbidden"
+    assert "shepherd-gateway" in ev["target"]
+
+
+def test_audit_records_path_block(tmp_path):
+    set_flow_mode("business")
+    target = str(tmp_path / "protected" / "src" / "x.py")
+    guard = check_path(target, "patch")
+    audit_block("patch", target, guard)
+    events = list_events()
+    assert events and events[0]["category"] == "self_modify"
+    assert events[0]["decision"] == "deny"
+
+
+# ── 消息构建 · Message building ─────────────────────────────────────
+
+
+def test_format_block_message_has_replacement():
+    r = check_command("systemctl --user restart shepherd-gateway")
+    msg = format_block_message(r)
+    assert "Blocked" in msg
+    assert "手动" in msg  # 提示用户手动操作
+    assert "systemctl --user restart shepherd-gateway" in msg
+
+
+def test_format_block_message_development():
+    set_flow_mode("development")
+    r = check_command("systemctl --user restart shepherd-gateway")
+    msg = format_block_message(r, approved=False)
+    assert "Blocked" in msg
+
+
+# ── 工具 handler 集成 · Tool handler integration ────────────────────
+
+
+class _FakeAdapter:
+    """假审批适配器：发送失败 → fail-closed（审批不通过）."""
+
+    async def send_approval_request(self, chat_id, req):
+        return False
+
+    async def send_approval_resolved(self, chat_id, req):
+        pass
+
+
+async def test_write_file_handler_blocks_business(tmp_path, monkeypatch):
+    from shepherd.approval.engine import ApprovalEngine
+    from shepherd.tools.write_file import _handler
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    set_flow_mode("business")
+    # protected 目录在 tmp_path 内 → 路径同时满足 workspace 边界 + 保护目录命中
+    result = await _handler("protected/shepherd-flow/src/x.py", "content")
+    assert "Blocked" in result
+    assert "SelfGuard" in result
+
+
+async def test_write_file_handler_approval_fail_closed(tmp_path, monkeypatch):
+    """DEVELOPMENT 模式：审批引擎未注入/发送失败 → fail-closed 不执行。"""
+    from shepherd.approval.engine import ApprovalEngine
+    from shepherd.tools.write_file import _handler
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    set_flow_mode("development")
+    flow_dir = tmp_path / "flow-test"
+    flow_dir.mkdir(parents=True, exist_ok=True)
+    engine = ApprovalEngine(db_path=str(flow_dir / "flow.db"))
+    set_approval_deps(engine, _FakeAdapter())
+    set_session("oc_test_chat", "agent:test")
+
+    result = await _handler("protected/shepherd-flow/src/x.py", "content")
+    assert "Blocked" in result
+    assert "Approval" in result
+
+
+async def test_patch_handler_blocks_business(tmp_path):
+    from shepherd.tools.patch_tool import patch
+
+    target = tmp_path / "protected" / "shepherd-flow" / "src" / "x.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("old content\n", encoding="utf-8")
+
+    set_flow_mode("business")
+    result = await patch(str(target), "old", "new")
+    assert "Blocked" in result
+    assert target.read_text(encoding="utf-8") == "old content\n"  # 未被修改
+
+
+async def test_terminal_handler_blocks_restart(tmp_path, monkeypatch):
+    from shepherd.tools.terminal import _handler
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    set_flow_mode("business")
+    result = await _handler("systemctl --user restart shepherd-gateway")
+    assert "Blocked" in result
+    assert "SelfGuard" in result
+
+
+async def test_terminal_handler_allows_read(tmp_path, monkeypatch):
+    from shepherd.tools.terminal import _handler
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    set_flow_mode("business")
+    result = await _handler("echo hello")
+    assert "hello" in result
+
+
+def test_kanban_worker_spawns_with_development_mode(monkeypatch):
+    """Shepherd kanban worker 子进程带 SHEPHERD_FLOW_MODE=development（设计 §4.4）。"""
+    import shepherd.kanban.dispatcher as dispatcher_mod
+
+    captured: dict[str, object] = {}
+
+    class _FakePopen:
+        def __init__(self, cmd, stdout=None, stderr=None, env=None):
+            captured["cmd"] = cmd
+            captured["env"] = env
+            self.pid = 99999
+
+    monkeypatch.setattr(dispatcher_mod.subprocess, "Popen", _FakePopen)
+    # 跳过 data 层（不碰真实 DB）
+    monkeypatch.setattr(dispatcher_mod.data, "update_task_status", lambda *a, **k: None)
+    monkeypatch.setenv("SHEPHERD_FLOW_MODE", "business")  # 外部默认 business
+
+    import asyncio
+
+    dispatcher = dispatcher_mod.Dispatcher()
+    task = type("Task", (), {"id": "t-test-1", "run_count": 0})()
+    dispatcher._running_tasks = {}
+
+    async def _run():
+        await dispatcher._spawn_worker(task)
+
+    asyncio.run(_run())
+    assert captured["env"]["SHEPHERD_FLOW_MODE"] == "development"
+
+
+# ── 审批通过/拒绝端到端 · Approval approve/reject end-to-end ─────────
+
+
+class _DecideAdapter:
+    """假审批适配器：发送后模拟用户决策（approve/reject）."""
+
+    def __init__(self, engine, decision: str):
+        self._engine = engine
+        self._decision = decision
+
+    async def send_approval_request(self, chat_id, req):
+        import asyncio
+        import threading
+
+        def _decide():
+            asyncio.run(self._engine.resolve(req.id, self._decision, "test-user"))
+
+        threading.Thread(target=_decide, daemon=True).start()
+        return True
+
+    async def send_approval_resolved(self, chat_id, req):
+        pass
+
+
+async def test_development_approve_executes_write(tmp_path, monkeypatch):
+    """DEVELOPMENT 审批通过 → 实际写入 · Approval granted → write executes."""
+    from shepherd.approval.engine import ApprovalEngine
+    from shepherd.tools.write_file import _handler
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    set_flow_mode("development")
+    flow_dir = tmp_path / "flow-test"
+    flow_dir.mkdir(parents=True, exist_ok=True)
+    engine = ApprovalEngine(db_path=str(flow_dir / "flow.db"))
+    set_approval_deps(engine, _DecideAdapter(engine, "approve"))
+    set_session("oc_test_chat", "agent:test")
+
+    result = await _handler("protected/shepherd-flow/src/x.py", "content-123")
+    assert "Written" in result  # 审批通过 → 写入成功
+    written = (tmp_path / "protected" / "shepherd-flow" / "src" / "x.py").read_text(encoding="utf-8")
+    assert written == "content-123"
+
+
+async def test_development_reject_does_not_execute_write(tmp_path, monkeypatch):
+    """DEVELOPMENT 审批拒绝 → 不执行 · Approval rejected → write blocked."""
+    from shepherd.approval.engine import ApprovalEngine
+    from shepherd.tools.write_file import _handler
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    set_flow_mode("development")
+    flow_dir = tmp_path / "flow-test"
+    flow_dir.mkdir(parents=True, exist_ok=True)
+    engine = ApprovalEngine(db_path=str(flow_dir / "flow.db"))
+    set_approval_deps(engine, _DecideAdapter(engine, "reject"))
+    set_session("oc_test_chat", "agent:test")
+
+    result = await _handler("protected/shepherd-flow/src/y.py", "should-not-write")
+    assert "Blocked" in result
+    assert not (tmp_path / "protected" / "shepherd-flow" / "src" / "y.py").exists()
+
+
+async def test_business_write_does_not_ask_approval(tmp_path, monkeypatch):
+    """BUSINESS 模式直接拒绝，不发审批卡（无审批请求落库）· BUSINESS denies without approval card."""
+    from shepherd.approval.engine import ApprovalEngine
+    from shepherd.tools.write_file import _handler
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    set_flow_mode("business")
+    flow_dir = tmp_path / "flow-test"
+    flow_dir.mkdir(parents=True, exist_ok=True)
+    engine = ApprovalEngine(db_path=str(flow_dir / "flow.db"))
+    set_approval_deps(engine, _FakeAdapter())
+    set_session("oc_test_chat", "agent:test")
+
+    result = await _handler("protected/shepherd-flow/src/z.py", "nope")
+    assert "Blocked" in result
+    assert not (tmp_path / "protected" / "shepherd-flow" / "src" / "z.py").exists()
+    # 未生成任何审批请求 · No approval request created
+    assert engine.list_pending("code.modify") == []

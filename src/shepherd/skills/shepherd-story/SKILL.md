@@ -1,0 +1,74 @@
+---
+name: shepherd-story
+description: Flow Story 完整操作 — 创建/查看/绑定/推进/完成流程实例
+shepherd_category: knowledge
+knowledge_contract:
+  edit_permission: reviewed
+injection_zone: reference
+---
+
+# Flow Story 操作
+
+## ⚠️ 主动管理 Story
+
+收到任务类消息时，先检查当前会话是否绑定 Story。如果没绑定，根据情况主动建议：
+
+### 情况 1：全新任务
+用户说「帮我做/写/设计/开发/实现」→ **先调 `story_list()` 确认无重复**，再 `story_create`：
+```
+story_create(entity="story", title="任务简述", flow="coding-flow")
+```
+建完 Story 后系统自动创建 5 个 Phase，按 Phase 逐步推进。
+
+### 情况 2：类似之前的任务
+用户说的和之前某个 Story 相似 → **直接参考那个 Story 的 Flow 模板**创建新 Story：
+```
+story_create(entity="story", title="新任务", flow="coding-flow")
+```
+并在回复中告知用户：「参考了之前的 XXX，用同一个流程模板创建了新 Story」
+
+### 情况 3：未完成的任务
+用户说「继续/还有/没做完/检查任务」→ 按以下步骤，**不要直接绑定**：
+
+1. 调 `story_list()` 获取所有活跃 Story
+2. 向用户列出未完成的 Story（标题 + 状态 + 进度），用清晰格式展示
+3. 询问用户：「你想继续哪个？回复序号或 ID」
+4. 等用户选择后，再调 `story_bind` 或建议 `/continue <id>`
+
+### 自检规则
+收到任何任务类消息后，第一反应不是直接干活，而是：
+1. 当前会话绑定 Story 了吗？→ 没有 → 调 `story_list()` 检查
+2. 有新任务？→ 建议 `story_create`
+3. 有未完成的？→ 建议 `/continue` 或 `story_bind`
+
+---
+
+你有 Story 实例工具和 Flow 模板工具：
+
+## Story（实例）
+- `story_create(entity="story", title="...", flow="coding-flow")` — 从模板创建 Story
+- `story_create(entity="phase", title="...", story_id="...")` — 加 Phase
+- `story_create(entity="task", title="...", story_id="...", phase_id="...")` — 加 Task
+- `story_list()` — 列出 Story
+- `story_view(story_id)` — 查看 Story 详情
+- `story_bind(story_id)` — 绑定当前会话
+
+## 推进
+- `story_progress(story_id, task_id, status, summary, ...)` — 更新 Task 进度
+- `story_advance(story_id)` — Phase 完成 → 推进
+
+## 完成
+- `story_complete(story_id, final_summary)` — L3 门禁检查 → 完成
+
+## Flow（模板）
+- `flow_list()` — 列出可用模板
+- `flow_view(flow_name)` — 查看模板定义
+- `flow_solidify(flow_name, story_id)` — 固化执行优化到模板
+
+## 概念
+Flow = 流程模板（可复用），Story = 流程实例（从 Flow 创建，有自己的状态）。
+
+## 命令
+- `/new` — 解绑当前 Story，不结束 Story（保留进度）
+- `/continue <story_id>` — 重新绑定已存在的 Story
+- `/continue` — 列出所有活跃 Story

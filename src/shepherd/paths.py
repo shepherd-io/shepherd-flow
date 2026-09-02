@@ -1,0 +1,88 @@
+"""路径解析 · Path resolution — 框架根目录与运行时数据目录统一解析。
+
+开源适配：禁止硬编码 `/home/<user>/...` 绝对路径。所有框架路径通过本模块解析。
+
+环境变量（未设置时使用默认值，行为与现有部署完全一致）:
+  SHEPHERD_FLOW_HOME       — 框架根目录（默认: 由代码位置自动推导，即仓库根）
+  SHEPHERD_HOME            — 运行时数据目录（默认 ~/.shepherd）
+  SHEPHERD_DB_PATH         — 记忆库路径（默认 $SHEPHERD_HOME/data/memory.db）
+  SHEPHERD_RUNTIME_DB_PATH — 运行时库路径（默认 $SHEPHERD_HOME/data/runtime.db）
+  SHEPHERD_FLUTE_DB        — 牧笛数据库路径（默认 ~/.shepherd-flute/data/flute.db）
+  SHEPHERD_WORKSPACE       — 默认工作区根路径
+
+原则 · Principles:
+  - 默认值 = 现有部署路径，未设置环境变量时行为不变
+  - 路径解析集中在本模块，调用方禁止拼接硬编码路径
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+# 框架根目录: 本文件位于 <root>/src/shepherd/paths.py → 上三级即仓库根
+_FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def get_framework_root() -> str:
+    """框架根目录 · Framework root (SHEPHERD_FLOW_HOME env override)."""
+    return os.environ.get("SHEPHERD_FLOW_HOME") or str(_FRAMEWORK_ROOT)
+
+
+def get_shepherd_home() -> str:
+    """运行时数据目录 · Runtime data home (SHEPHERD_HOME env override, default ~/.shepherd)."""
+    return os.path.expanduser(os.environ.get("SHEPHERD_HOME", "~/.shepherd"))
+
+
+def get_user_skills_dir() -> str:
+    """用户级技能目录 · User-level skills dir ($SHEPHERD_HOME/skills)."""
+    return os.path.join(get_shepherd_home(), "skills")
+
+
+def get_skills_dir() -> str:
+    """框架内置技能目录 · Framework built-in skills dir."""
+    return os.path.join(get_framework_root(), "src", "shepherd", "skills")
+
+
+def get_builtin_skills_dir() -> str:
+    """框架内置 builtin 技能目录 · Framework builtin skills dir."""
+    return os.path.join(get_skills_dir(), "builtin")
+
+
+def get_data_dir() -> str:
+    """运行时数据目录 · Runtime data dir ($SHEPHERD_HOME/data)."""
+    return os.path.join(get_shepherd_home(), "data")
+
+
+def get_memory_db_path() -> str:
+    """记忆库路径 · Memory DB path (SHEPHERD_DB_PATH env override)."""
+    return os.environ.get("SHEPHERD_DB_PATH", os.path.join(get_data_dir(), "memory.db"))
+
+
+def get_runtime_db_path() -> str:
+    """运行时库路径 · Runtime DB path (SHEPHERD_RUNTIME_DB_PATH env override)."""
+    return os.environ.get("SHEPHERD_RUNTIME_DB_PATH", os.path.join(get_data_dir(), "runtime.db"))
+
+
+def get_profile_dir(profile_id: str) -> str:
+    """Profile 目录 · Profile dir ($SHEPHERD_HOME/profiles/<id>)."""
+    return os.path.join(get_shepherd_home(), "profiles", profile_id)
+
+
+def get_profile_config_path(profile_id: str) -> str:
+    """Profile 配置文件路径 · Profile config path ($SHEPHERD_HOME/profiles/<id>/profile.yaml)."""
+    return os.path.join(get_profile_dir(profile_id), "profile.yaml")
+
+
+def get_flute_db_path() -> str:
+    """牧笛数据库路径 · Flute DB path (SHEPHERD_FLUTE_DB env override, default ~/.shepherd-flute/data/flute.db)."""
+    return os.path.expanduser(
+        os.environ.get("SHEPHERD_FLUTE_DB", "~/.shepherd-flute/data/flute.db")
+    )
+
+
+def get_workspace_path(profile_id: str) -> str:
+    """默认工作区路径 · Default workspace (SHEPHERD_WORKSPACE env override, default $SHEPHERD_HOME/workspaces/<id>)."""
+    return os.environ.get(
+        "SHEPHERD_WORKSPACE", os.path.join(get_shepherd_home(), "workspaces", profile_id)
+    )

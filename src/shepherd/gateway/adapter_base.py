@@ -1,0 +1,180 @@
+"""PlatformAdapter — abstract interface for messaging platforms.
+
+Every platform adapter must implement this contract, enabling the Gateway to
+treat Feishu, CLI, Telegram, Discord, etc. uniformly through a single
+processing pipeline.
+
+Design: docs/design/gateway.md
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Optional
+
+
+# ── shared dataclasses ────────────────────────────────
+
+
+@dataclass
+class InboundMessage:
+    """Canonical inbound message — platform-agnostic.
+
+    This is what the Gateway pipeline operates on.  Every adapter must
+    translate its platform-specific event payload into this shape.
+    """
+
+    platform: str
+    """Platform identifier: ``'feishu'``, ``'cli'``, etc."""
+
+    message_id: str
+    """Globally unique message ID from the platform."""
+
+    user_id: str
+    """Unified user identifier (open_id, username, etc.)."""
+
+    chat_id: str
+    """Conversation / chat identifier."""
+
+    chat_type: str
+    """``'dm'`` for direct messages, ``'group'`` for group chats."""
+
+    content: str
+    """Normalised text content."""
+
+    content_type: str = "text"
+    """``'text'`` | ``'image'`` | ``'file'`` | ``'post'``."""
+
+    mentions: list[str] = field(default_factory=list)
+    """List of user IDs mentioned (``@``-tagged) in the message.
+    Only populated for group chats."""
+
+    reply_to: Optional[str] = None
+    """Message ID this message is replying to, if any."""
+
+    reply_to_text: Optional[str] = None
+    """Text content of the message being replied to, if fetched."""
+
+    raw_payload: dict = field(default_factory=dict)
+    """The raw, unmodified event payload from the platform."""
+
+    timestamp: float = 0.0
+    """Unix timestamp of when the message was received/generated."""
+
+
+@dataclass
+class PlatformUser:
+    """Canonical user representation."""
+
+    user_id: str
+    """Stable, platform-scoped user identifier."""
+
+    display_name: str = ""
+    """Human-readable display name (may be empty)."""
+
+    platform: str = ""
+    """Platform identifier (``'feishu'``, ``'cli'``, etc.)."""
+
+    raw: dict = field(default_factory=dict)
+    """Raw platform user payload."""
+
+
+@dataclass
+class SendResult:
+    """Result of a ``send_message`` call."""
+
+    success: bool
+    message_id: str = ""
+    """Platform-assigned message ID on success."""
+
+    error: Optional[str] = None
+    """Human-readable error description on failure."""
+
+    raw: dict = field(default_factory=dict)
+    """Raw platform response."""
+
+
+# ── abstract adapter ──────────────────────────────────
+
+
+class PlatformAdapter(ABC):
+    """Uniform contract that every messaging-platform adapter fulfills.
+
+    The Gateway calls these methods in a fixed pipeline:
+        ① verify_request  → ② extract_message  → ③ extract_user
+        … (agent processing) …
+        ④ send_message / send_reaction
+    """
+
+    # ── ingress ───────────────────────────────────────
+
+    @abstractmethod
+    async def verify_request(self, raw: dict) -> bool:
+        """Authenticate and validate an inbound request.
+
+        Args:
+            raw: The raw event payload as received from the platform.
+
+        Returns:
+            ``True`` if the request is authentic and should be processed.
+        """
+
+    @abstractmethod
+    async def extract_message(self, raw: dict) -> InboundMessage:
+        """Parse the raw platform payload into a canonical message.
+
+        Args:
+            raw: The raw event payload from the platform.
+
+        Returns:
+            A fully-populated ``InboundMessage``.
+        """
+
+    @abstractmethod
+    async def extract_user(self, raw: dict) -> PlatformUser:
+        """Extract the sender's identity from the raw payload.
+
+        Args:
+            raw: The raw event payload from the platform.
+
+        Returns:
+            A ``PlatformUser`` with at least ``user_id`` populated.
+        """
+
+    # ── egress ────────────────────────────────────────
+
+    @abstractmethod
+    async def send_message(
+        self, target: str, content: str, msg_type: str = "text"
+    ) -> SendResult:
+        """Send a message to a chat or user.
+
+        Args:
+            target: The platform-specific recipient identifier
+                (chat_id, user_id, etc.).
+            content: The message body.
+            msg_type: ``'text'`` | ``'post'`` | ``'interactive'``.
+
+        Returns:
+            A ``SendResult`` indicating success/failure and the
+            platform-assigned message ID.
+        """
+
+    @abstractmethod
+    async def send_reaction(self, message_id: str, emoji: str) -> None:
+        """Attach an emoji reaction to a previously-sent message.
+
+        Args:
+            message_id: The platform message ID to react to.
+            emoji: The emoji character(s) to attach.
+        """
+
+    # ── metadata ──────────────────────────────────────
+
+    @abstractmethod
+    def platform_name(self) -> str:
+        """Return the canonical platform identifier.
+
+        Used by the Gateway for routing and logging.
+        """

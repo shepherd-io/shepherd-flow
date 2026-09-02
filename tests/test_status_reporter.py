@@ -1,0 +1,914 @@
+"""Unit tests for StatusReporter — multi-platform output with i18n.
+
+Coverage targets:
+- LocaleManager: zh/en loading, fallback, interpolation, env vars
+- StatusReporter.create() factory: all 4 platforms
+- CLIStatusReporter: enabled/disabled, color codes, emoji, stderr output
+- FeishuStatusReporter: throttling, only error/response sent
+- JournaldStatusReporter: JSON structure, priority mapping
+- NullStatusReporter: all silence
+- Backward-compatible aliases: .route(), .done(), .error()
+- Legacy get_reporter()
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from shepherd.gateway.status import (
+    StatusReporter,
+    CLIStatusReporter,
+    FeishuStatusReporter,
+    JournaldStatusReporter,
+    NullStatusReporter,
+    LocaleManager,
+    get_reporter,
+    APPROVAL_TOOLS,
+)
+
+
+# ═══════════════════════════════════════════════════════
+# LocaleManager
+# ═══════════════════════════════════════════════════════
+
+class TestLocaleManager:
+
+    def test_en_lookup(self):
+        lm = LocaleManager("en")
+        assert "Gateway" in lm.t("gateway.start", profile="test")
+
+    def test_zh_lookup(self):
+        lm = LocaleManager("zh")
+        assert "网关" in lm.t("gateway.start", profile="test")
+
+    def test_format_interpolation(self):
+        lm = LocaleManager("en")
+        result = lm.t("gateway.start", profile="myprofile")
+        assert "myprofile" in result
+
+    def test_fallback_to_key(self):
+        lm = LocaleManager("en")
+        assert lm.t("nonexistent.key.path") == "nonexistent.key.path"
+
+    def test_partial_path_fallback(self):
+        lm = LocaleManager("en")
+        # gateway.start exists, but gateway.start.extra does not
+        result = lm.t("gateway.start.extra")
+        assert result == "gateway.start.extra"
+
+    def test_env_var_language(self):
+        with patch.dict(os.environ, {"SHEPHERD_LANGUAGE": "zh"}, clear=False):
+            lm = LocaleManager()
+            assert "网关" in lm.t("gateway.start", profile="test")
+
+    def test_default_en_when_no_env(self):
+        with patch.dict(os.environ, {}, clear=True):
+            # Ensure env has no SHEPHERD_LANGUAGE
+            if "SHEPHERD_LANGUAGE" in os.environ:
+                del os.environ["SHEPHERD_LANGUAGE"]
+            lm = LocaleManager()
+            assert "Gateway" in lm.t("gateway.start", profile="test")
+
+    def test_memory_keys(self):
+        lm_zh = LocaleManager("zh")
+        msg = lm_zh.t("memory.injected", user_count=3, agent_count=5)
+        assert "3" in msg and "5" in msg
+        assert "记忆" in msg
+
+    def test_tool_keys(self):
+        lm_en = LocaleManager("en")
+        msg = lm_en.t("tool.called", label="web", arg="python")
+        assert "web" in msg and "python" in msg
+
+    def test_error_key(self):
+        lm_en = LocaleManager("en")
+        msg = lm_en.t("error.occurred", error="timeout")
+        assert "timeout" in msg
+
+    def test_response_key(self):
+        lm_zh = LocaleManager("zh")
+        msg = lm_zh.t("response.ready", chars=847)
+        assert "847" in msg
+        assert "字符" in msg
+
+
+# ═══════════════════════════════════════════════════════
+# Factory
+# ═══════════════════════════════════════════════════════
+
+class TestFactory:
+
+    def test_create_cli(self):
+        r = StatusReporter.create(platform="cli", locale="zh", enabled=False)
+        assert isinstance(r, CLIStatusReporter)
+
+    def test_create_feishu(self):
+        mock_adapter = MagicMock()
+        r = StatusReporter.create(platform="feishu", locale="en",
+                                   adapter=mock_adapter, chat_id="oc_test")
+        assert isinstance(r, FeishuStatusReporter)
+        assert r.chat_id == "oc_test"
+
+    def test_create_journald(self):
+        r = StatusReporter.create(platform="journald", locale="en", enabled=False)
+        assert isinstance(r, JournaldStatusReporter)
+
+    def test_create_null(self):
+        r = StatusReporter.create(platform="null", locale="zh")
+        assert isinstance(r, NullStatusReporter)
+
+    def test_create_unknown_raises(self):
+        with pytest.raises(ValueError, match="Unknown platform"):
+            StatusReporter.create(platform="slack")
+
+
+# ═══════════════════════════════════════════════════════
+# CLIStatusReporter
+# ═══════════════════════════════════════════════════════
+
+class TestCLIStatusReporter:
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    @pytest.fixture
+    def reporter(self, stream):
+        return CLIStatusReporter("en", enabled=True, stream=stream)
+
+    def test_enabled_output(self, reporter, stream):
+        reporter.gateway_start("sheep")
+        output = stream.getvalue()
+        assert "Gateway" in output
+        assert "sheep" in output
+
+    def test_disabled_silent(self, stream):
+        r = CLIStatusReporter("en", enabled=False, stream=stream)
+        r.gateway_start("sheep")
+        assert stream.getvalue() == ""
+
+    def test_emoji_present(self, reporter, stream):
+        reporter.gateway_start("sheep")
+        assert "🔄" in stream.getvalue()
+
+    def test_message_received(self, reporter, stream):
+        reporter.message_received("Hello, how are you doing today?")
+        output = stream.getvalue()
+        assert "🔵" in output
+        assert "Message received" in output
+
+    def test_routing_to(self, reporter, stream):
+        reporter.routing_to("profile-a, profile-b")
+        output = stream.getvalue()
+        assert "🔄" in output
+
+    def test_error_occurred(self, reporter, stream):
+        reporter.error_occurred("connection refused")
+        output = stream.getvalue()
+        assert "❌" in output
+        assert "connection refused" in output
+
+    def test_tool_called(self, reporter, stream):
+        reporter.tool_called("web_search", {"query": "python"})
+        output = stream.getvalue()
+        assert "🔧" in output
+        assert "web" in output  # 2-char label
+        assert "python" in output  # arg preview
+
+    def test_response_ready(self, reporter, stream):
+        reporter.response_ready(chars=1024)
+        output = stream.getvalue()
+        assert "✅" in output
+
+    def test_zh_output(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.gateway_start("test")
+        assert "网关" in stream.getvalue()
+
+    def test_backward_compat_route(self, reporter, stream):
+        reporter.route("test-profile")
+        assert "Routing to" in stream.getvalue()
+
+    def test_backward_compat_done(self, reporter, stream):
+        reporter.done(chars=500)
+        assert "✅" in stream.getvalue()
+
+    def test_backward_compat_error(self, reporter, stream):
+        reporter.error("oops")
+        assert "❌" in stream.getvalue()
+
+
+# ═══════════════════════════════════════════════════════
+# FeishuStatusReporter
+# ═══════════════════════════════════════════════════════
+
+class TestFeishuStatusReporter:
+
+    @pytest.fixture
+    def mock_adapter(self):
+        adapter = MagicMock()
+        adapter.send_message_sync = MagicMock()
+        return adapter
+
+    def test_sends_error(self, mock_adapter):
+        r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=0)
+        r.error_occurred("something broke")
+        mock_adapter.send_message_sync.assert_called_once()
+
+    def test_response_not_sent_by_default(self, mock_adapter):
+        r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=0)
+        r.response_ready(chars=100)
+        # show_response_stats 硬编码为 False（飞书对话场景不显示字符数统计）
+        mock_adapter.send_message_sync.assert_not_called()
+
+    def test_does_not_send_info(self, mock_adapter):
+        r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=0)
+        r.message_received("hello")
+        r.memory_injected(3, 5)
+        r.context_ready(100, 128000)
+        mock_adapter.send_message_sync.assert_not_called()
+
+    def test_throttle(self, mock_adapter):
+        r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=5.0)
+        r.error_occurred("first error")
+        r.error_occurred("second error")
+        # Should only send once (within throttle window)
+        assert mock_adapter.send_message_sync.call_count == 1
+
+    def test_no_adapter_no_crash(self):
+        r = FeishuStatusReporter("en", adapter=None, chat_id="oc_test")
+        r.error_occurred("test")  # should not raise
+
+    def test_no_chat_id_no_crash(self):
+        mock = MagicMock()
+        r = FeishuStatusReporter("en", adapter=mock, chat_id=None)
+        r.error_occurred("test")  # should not raise
+
+    def test_adapter_exception_silent(self, mock_adapter):
+        mock_adapter.send_message_sync.side_effect = RuntimeError("network down")
+        r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=0)
+        r.error_occurred("test")  # should not raise
+
+
+# ═══════════════════════════════════════════════════════
+# JournaldStatusReporter
+# ═══════════════════════════════════════════════════════
+
+class TestJournaldStatusReporter:
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    @pytest.fixture
+    def reporter(self, stream):
+        return JournaldStatusReporter("en", enabled=True, stream=stream)
+
+    def test_json_output(self, reporter, stream):
+        reporter.emit("info", "test message")
+        output = stream.getvalue().strip()
+        entry = json.loads(output)
+        assert entry["MESSAGE"] == "test message"
+        assert entry["LEVEL"] == "info"
+
+    def test_priority_mapping(self, reporter, stream):
+        reporter.emit("error", "critical issue")
+        entry = json.loads(stream.getvalue().strip())
+        assert entry["PRIORITY"] == "3"  # error = 3
+
+    def test_warning_priority(self, reporter, stream):
+        reporter.emit("warn", "heads up")
+        entry = json.loads(stream.getvalue().strip())
+        assert entry["PRIORITY"] == "4"  # warn = 4
+
+    def test_module_field(self, reporter, stream):
+        reporter.emit("info", "test", module="gateway.core")
+        entry = json.loads(stream.getvalue().strip())
+        assert entry["SHEPHERD_MODULE"] == "gateway.core"
+
+    def test_disabled_silent(self, stream):
+        r = JournaldStatusReporter("en", enabled=False, stream=stream)
+        r.emit("info", "should not appear")
+        assert stream.getvalue() == ""
+
+    def test_convenience_methods_produce_json(self, reporter, stream):
+        reporter.gateway_start("test")
+        entry = json.loads(stream.getvalue().strip())
+        assert "Gateway" in entry["MESSAGE"] or "test" in entry["MESSAGE"]
+
+
+# ═══════════════════════════════════════════════════════
+# NullStatusReporter
+# ═══════════════════════════════════════════════════════
+
+class TestNullStatusReporter:
+
+    def test_all_silent(self):
+        r = NullStatusReporter()
+        # All convenience methods should be no-ops
+        r.gateway_start("test")
+        r.message_received("hello")
+        r.routing_to("x")
+        r.context_ready(100, 128000)
+        r.memory_injected(3, 5)
+        r.memory_extract(candidates=5, stored=3)
+        r.memory_retrieval(10)
+        r.tool_called("read_file")
+        r.tool_done("read_file", elapsed_ms=42)
+        r.response_ready(500)
+        r.gate_extracted(3)
+        r.error_occurred("boom")
+        r.warning_issue("hmm")
+        # No assertions needed — these must not raise
+
+    def test_backward_compat_aliases_silent(self):
+        r = NullStatusReporter()
+        r.route("x")
+        r.done(chars=100)
+        r.error("oops")
+        # must not raise
+
+
+# ═══════════════════════════════════════════════════════
+# Legacy get_reporter()
+# ═══════════════════════════════════════════════════════
+
+class TestLegacyGetReporter:
+
+    def test_returns_cli_reporter(self):
+        r = get_reporter(enabled=False)
+        assert isinstance(r, CLIStatusReporter)
+
+    def test_singleton_like(self):
+        r1 = get_reporter(enabled=False)
+        r2 = get_reporter(enabled=False)
+        # Not truly a singleton (no instance tracking in new code)
+        # but both should be CLIStatusReporter instances
+        assert isinstance(r1, CLIStatusReporter)
+        assert isinstance(r2, CLIStatusReporter)
+
+
+# ═══════════════════════════════════════════════════════
+# 状态输出优化（设计 design-status-display-v1.0）
+# force 绕节流 / action 模板 / story 中文化 / label 回退
+# ═══════════════════════════════════════════════════════
+
+class TestApprovalToolsConstant:
+
+    def test_story_delete_in_approval_tools(self):
+        assert "story_delete" in APPROVAL_TOOLS
+
+    def test_approval_tools_are_frozenset(self):
+        assert isinstance(APPROVAL_TOOLS, frozenset)
+
+
+class TestForceBypassThrottle:
+
+    @pytest.fixture
+    def mock_adapter(self):
+        adapter = MagicMock()
+        adapter.send_message_sync = MagicMock()
+        return adapter
+
+    def test_force_bypasses_throttle_window(self, mock_adapter):
+        r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=60.0)
+        # First send updates _last_sent; second within window would be dropped
+        r.emit("tool", "first")
+        assert mock_adapter.send_message_sync.call_count == 1
+        # force=True 绕过 60s 节流窗口直接发送
+        r.emit("tool", "second", force=True)
+        assert mock_adapter.send_message_sync.call_count == 2
+
+    def test_within_window_dropped_without_force(self, mock_adapter):
+        r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=60.0)
+        r.emit("tool", "first")
+        r.emit("tool", "second")
+        assert mock_adapter.send_message_sync.call_count == 1
+
+    def test_tool_called_force_propagates(self, mock_adapter):
+        r = FeishuStatusReporter("zh", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=60.0)
+        r.tool_called("terminal", {"command": "ls"})
+        assert mock_adapter.send_message_sync.call_count == 1
+        # 第二个普通工具在窗口内 → 被节流吞
+        r.tool_called("terminal", {"command": "pwd"})
+        assert mock_adapter.send_message_sync.call_count == 1
+        # story_delete 命中 APPROVAL_TOOLS → force=True → 绕过节流
+        r.tool_called("story_delete", {"story_id": "story-xxx"}, force=True)
+        assert mock_adapter.send_message_sync.call_count == 2
+
+    def test_tool_done_force_propagates(self, mock_adapter):
+        # 审批工具 called+done 连续快速场景：done 也必须 force 绕过节流
+        r = FeishuStatusReporter("zh", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=60.0)
+        r.tool_called("story_delete", {"story_id": "story-xxx"}, force=True)
+        assert mock_adapter.send_message_sync.call_count == 1
+        # <5s 内 done 到达（窗口未过）→ 无 force 会被吞，有 force 必须可见
+        r.tool_done("story_delete", {"story_id": "story-xxx"}, elapsed_ms=876, force=True)
+        assert mock_adapter.send_message_sync.call_count == 2
+
+    def test_tool_done_without_force_still_throttled(self, mock_adapter):
+        # 对照组：普通工具 done 在窗口内仍被节流吞
+        r = FeishuStatusReporter("zh", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=60.0)
+        r.tool_called("terminal", {"command": "ls"})
+        assert mock_adapter.send_message_sync.call_count == 1
+        r.tool_done("terminal", {"command": "ls"}, elapsed_ms=100)  # 无 force
+        assert mock_adapter.send_message_sync.call_count == 1
+
+    def test_error_still_throttled_unless_force(self, mock_adapter):
+        r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
+                                  throttle_sec=60.0)
+        r.error_occurred("first error")
+        r.error_occurred("second error")
+        assert mock_adapter.send_message_sync.call_count == 1
+        r.error_occurred("forced error")  # via emit force
+        r.emit("error", "forced", force=True)
+        assert mock_adapter.send_message_sync.call_count == 2
+
+
+class TestActionTemplate:
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    def test_story_delete_zh_action_template(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_delete", {"story_id": "story-xxx"}, force=True)
+        out = stream.getvalue()
+        assert "⏳ 需求" in out        # 审批工具：⏳ 前缀 + 无图标 label_plain
+        assert "🗑️" not in out        # ⏳ 替代工具图标，符号一个就够
+        assert "删除 story-xxx" in out  # action 模板用 args 格式化
+
+    def test_story_delete_zh_done_shows_target(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done("story_delete", {"story_id": "story-xxx"}, elapsed_ms=8766, force=True)
+        out = stream.getvalue()
+        assert "✅ 需求" in out
+        assert "🗑️" not in out        # done 也无工具图标，简洁一致
+        assert "删除 story-xxx" in out
+        assert "8766ms" not in out  # 耗时已移除
+
+    def test_story_create_zh(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_create", {"entity": "story", "title": "我的需求", "flow": "coding-flow"})
+        out = stream.getvalue()
+        assert "📋 需求" in out
+        # story_create 模板要 story_id，但创建场景没有 → 回退通用字段扫描显示 title
+        assert "我的需求" in out
+
+    def test_story_list_zh_no_args(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_list", {"status": "open"})
+        out = stream.getvalue()
+        assert "📋 需求" in out
+        assert "查看列表" in out  # 无占位符模板直接渲染
+
+    def test_story_complete_en_action_template(self, stream):
+        r = CLIStatusReporter("en", enabled=True, stream=stream)
+        r.tool_called("story_complete", {"story_id": "story-abc"})
+        out = stream.getvalue()
+        assert "complete" in out
+        assert "complete story-abc" in out
+
+    def test_action_template_missing_key_falls_back(self, stream):
+        # story_view 需要 story_id，args 缺 story_id → 回退通用逻辑不崩溃
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_view", {})
+        out = stream.getvalue()
+        assert "👁️ 需求" in out
+
+    def test_action_template_missing_key_with_generic_field(self, stream):
+        # 模板需要 story_id 但 args 有 query → 回退显示 query
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_view", {"query": "needle"})
+        out = stream.getvalue()
+        assert "needle" in out
+
+    def test_story_action_zh_locale_keys_exist(self):
+        lm = LocaleManager("zh")
+        assert lm.t("tool.action.story_delete") == "删除 {story_id}"
+        assert lm.t("tool.action.story_list") == "查看列表"
+        assert lm.t("tool.action.story_progress") == "进度 {story_id}: {summary}"
+        assert lm.t("tool.action.story_create") == "创建 {title}"
+
+    def test_story_action_en_locale_keys_exist(self):
+        lm = LocaleManager("en")
+        assert lm.t("tool.action.story_delete") == "delete {story_id}"
+        assert lm.t("tool.action.story_progress") == "progress {story_id}: {summary}"
+        assert lm.t("tool.action.story_create") == "create {title}"
+
+    def test_story_progress_zh_action_template_with_summary(self, stream):
+        # 进度摘要：LLM 写的一句话进度，信息量最大
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called(
+            "story_progress",
+            {"story_id": "story-abc", "task_id": "task-1", "status": "in_progress",
+             "summary": "正在处理接口联调"},
+        )
+        out = stream.getvalue()
+        assert "📋 需求" in out
+        assert "进度 story-abc: 正在处理接口联调" in out
+
+    def test_story_progress_zh_empty_summary_no_crash(self, stream):
+        # summary 默认 ""（可选参数）→ 显示「进度 story-xxx: 」不报错
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called(
+            "story_progress",
+            {"story_id": "story-abc", "task_id": "task-1", "status": "in_progress", "summary": ""},
+        )
+        out = stream.getvalue()
+        assert "进度 story-abc: " in out
+
+    def test_story_progress_zh_missing_summary_falls_back(self, stream):
+        # LLM 没传 summary → 模板 KeyError → 回退通用字段扫描不崩溃
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_progress", {"story_id": "story-abc", "task_id": "task-1", "status": "done"})
+        out = stream.getvalue()
+        assert "📋 需求" in out
+
+    def test_story_progress_en_action_template_with_summary(self, stream):
+        r = CLIStatusReporter("en", enabled=True, stream=stream)
+        r.tool_called(
+            "story_progress",
+            {"story_id": "story-abc", "task_id": "task-1", "status": "in_progress",
+             "summary": "integrating APIs"},
+        )
+        out = stream.getvalue()
+        assert "progress story-abc: integrating APIs" in out
+
+    def test_story_create_zh_uses_title_template(self, stream):
+        # story_create 模板改为 title：创建 Story/Phase/Task 时都显示实体标题
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_create", {"entity": "phase", "story_id": "story-abc", "title": "接口开发"})
+        out = stream.getvalue()
+        assert "创建 接口开发" in out
+
+
+class TestToolDoneResultPreview:
+    """tool_done result 预览：JSON 提取关键字段 + 普通文本截断."""
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    def test_story_advance_done_advanced_shows_dest(self, stream):
+        # advanced=True → 显示推进到的下一阶段标题
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done(
+            "story_advance",
+            {"story_id": "story-abc"},
+            elapsed_ms=123,
+            result=json.dumps({
+                "advanced": True,
+                "from_phase": {"id": "ph-1", "title": "需求分析", "new_status": "done"},
+                "to_phase": {"id": "ph-2", "title": "开发", "new_status": "in_progress"},
+                "remaining_phases": 1,
+            }, ensure_ascii=False),
+        )
+        out = stream.getvalue()
+        assert "推进 story-abc" in out
+        assert "→ 开发" in out
+
+    def test_story_advance_done_rejected_shows_reason(self, stream):
+        # rejected=True → 显示拒绝原因（门禁未过）
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done(
+            "story_advance",
+            {"story_id": "story-abc"},
+            elapsed_ms=123,
+            result=json.dumps({
+                "rejected": True,
+                "reason": "Phase '开发' (ph-2) has incomplete tasks",
+                "missing_tasks": ["task-1"],
+            }, ensure_ascii=False),
+        )
+        out = stream.getvalue()
+        assert "❌" in out
+        assert "Phase '开发'" in out
+
+    def test_story_advance_done_all_phases_done(self, stream):
+        # advanced=False（所有阶段已完成）→ 显示 not advanced
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done(
+            "story_advance",
+            {"story_id": "story-abc"},
+            result=json.dumps({"advanced": False, "reason": "All phases are already done"}),
+        )
+        out = stream.getvalue()
+        assert "❌ not advanced" in out
+
+    def test_story_complete_done_completed_shows_title(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done(
+            "story_complete",
+            {"story_id": "story-abc"},
+            result=json.dumps({
+                "completed": True, "story_id": "story-abc", "story_title": "牧笛升级",
+                "status": "done",
+            }, ensure_ascii=False),
+        )
+        out = stream.getvalue()
+        assert "✓ 牧笛升级" in out
+
+    def test_story_complete_done_rejected(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done(
+            "story_complete",
+            {"story_id": "story-abc"},
+            result=json.dumps({
+                "rejected": True, "hard_reject": True,
+                "reason": "Tasks without progress logs", "missing_items": ["task-9"],
+            }, ensure_ascii=False),
+        )
+        out = stream.getvalue()
+        assert "❌" in out
+        assert "Tasks without progress logs" in out
+
+    def test_story_progress_done_checkpoint(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done(
+            "story_progress",
+            {"story_id": "story-abc", "task_id": "task-1", "status": "in_progress", "summary": "正在联调"},
+            result=json.dumps({"report_id": "r-1", "task_id": "task-1", "status": "in_progress",
+                               "checkpoint_status": "passed", "task_current_status": "in_progress"}),
+        )
+        out = stream.getvalue()
+        assert "✓ passed" in out
+
+    def test_tool_done_json_error_preview(self, stream):
+        # 任意工具返回 error → ⚠️ 前缀显示错误，不显示原始 JSON
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done(
+            "story_progress",
+            {"story_id": "story-abc", "task_id": "task-1", "status": "done"},
+            result=json.dumps({"error": "Task not found: task-1", "hint": "Use story_create first"}),
+        )
+        out = stream.getvalue()
+        assert "⚠️ Task not found: task-1" in out
+
+    def test_tool_done_json_generic_status_field(self, stream):
+        # 通用 JSON：无 story 专有字段 → 提取 status 字段
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done("story_delete", {"story_id": "story-abc"}, force=True,
+                    result=json.dumps({"status": "deleted", "story_id": "story-abc"}, ensure_ascii=False))
+        out = stream.getvalue()
+        assert "deleted" in out
+
+    def test_tool_done_json_compact_fallback(self, stream):
+        # 无 status/success 等常见字段 → 截断 JSON
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        long_json = json.dumps({"some_odd_field": "x" * 60})
+        r.tool_done("custom_tool", {"path": "/tmp/x"}, result=long_json)
+        out = stream.getvalue()
+        assert "{" in out
+        assert "..." in out
+
+    def test_tool_done_plain_text_truncated_30(self, stream):
+        # 普通文本 >30 字符 → 截断 + …
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        long_text = "abcdefghijklmnopqrstuvwxyz0123456789"
+        r.tool_done("terminal", {"command": "ls"}, result=long_text)
+        out = stream.getvalue()
+        assert long_text[:30] in out
+        assert "…" in out
+        assert long_text not in out  # 未截断的全文不应出现
+
+    def test_tool_done_plain_text_short_no_ellipsis(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done("terminal", {"command": "ls"}, result="ok")
+        out = stream.getvalue()
+        assert "ok" in out
+        assert "…" not in out
+
+    def test_tool_done_empty_result_no_preview(self, stream):
+        # 无 result → 与旧行为一致：不追加内容（消息以 action 模板结尾，无空格+预览）
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done("story_advance", {"story_id": "story-abc"})
+        out = stream.getvalue()
+        assert "推进 story-abc" in out
+        assert "推进 story-abc " not in out  # 无 result 时不追加 " 预览"
+
+    def test_tool_done_unparseable_json_falls_back_to_truncation(self, stream):
+        # 开头是 { 但不是合法 JSON → 按普通文本截断，不崩溃
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done("terminal", {"command": "cat x"}, result="{not really json")
+        out = stream.getvalue()
+        assert "{not really json" in out
+
+
+class TestLabelFallback:
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    def test_unknown_tool_falls_back_to_raw_name(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("some_custom_tool", {"path": "/tmp/x"})
+        out = stream.getvalue()
+        assert "some_custom_tool" in out  # 无 label → 原始名
+        assert "/tmp/x" in out            # 通用字段扫描仍工作
+
+    def test_terminal_still_uses_existing_label(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("terminal", {"command": "ls -la"})
+        out = stream.getvalue()
+        assert "💻 终端" in out
+        assert "ls -la" in out
+
+    def test_unknown_tool_done_no_crash(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done("some_custom_tool", {"path": "/tmp/x"}, elapsed_ms=100, result="ok")
+        out = stream.getvalue()
+        assert "some_custom_tool" in out
+        assert "/tmp/x" in out
+        assert "100ms" not in out  # 耗时已从模板移除
+
+    def test_zh_called_template_no_hourglass_for_normal_tool(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("terminal", {"command": "ls"})
+        out = stream.getvalue()
+        assert "⏳" not in out  # 普通工具不再带 ⏳（只有审批工具带）
+        assert "💻 终端" in out  # 原 label 保留
+
+    def test_zh_done_template_has_checkmark(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done("terminal", {"command": "ls"})
+        out = stream.getvalue()
+        assert "✅" in out  # done 模板 ✅ 前缀
+
+
+class TestApprovalPlainLabel:
+
+    """label_plain 简洁化：⏳ 仅审批工具 + 审批工具去图标。"""
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    def test_normal_tool_called_no_hourglass(self, stream):
+        # read_file → "📖 读取: xxx"，无 ⏳
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("read_file", {"path": "foo.py"})
+        out = stream.getvalue()
+        assert "⏳" not in out
+        assert "📖 读取" in out
+        assert "foo.py" in out
+
+    def test_approval_called_hourglass_plain_label(self, stream):
+        # 审批工具 called → "⏳ 需求: 删除 story-xxx"，⏳ 替代图标
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_delete", {"story_id": "story-xxx"}, force=True)
+        out = stream.getvalue()
+        assert "⏳ 需求: 删除 story-xxx" in out
+        assert "🗑️" not in out
+        assert "📋" not in out
+
+    def test_approval_done_plain_label(self, stream):
+        # 审批工具 done → "✅ 需求: 删除 story-xxx"，无图标
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done("story_delete", {"story_id": "story-xxx"}, elapsed_ms=500, force=True)
+        out = stream.getvalue()
+        assert "✅ 需求: 删除 story-xxx" in out
+        assert "🗑️" not in out
+
+    def test_approval_en_plain_label(self, stream):
+        # en 审批工具 called → "⏳ delete: delete story-xxx"（en label 本身无图标）
+        r = CLIStatusReporter("en", enabled=True, stream=stream)
+        r.tool_called("story_delete", {"story_id": "story-xxx"}, force=True)
+        out = stream.getvalue()
+        assert "⏳ delete: delete story-xxx" in out
+
+    def test_normal_tool_called_still_uses_icon_label(self, stream):
+        # 普通工具（story_create 不在 APPROVAL_TOOLS）仍用带图标 label
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_create", {"title": "我的需求"})
+        out = stream.getvalue()
+        assert "📋 需求" in out  # 原图标 label 保留
+        assert "⏳" not in out
+
+    def test_label_plain_unknown_tool_falls_back_to_raw_name(self, stream):
+        # plain=True 但无 label_plain 也无 label → 原始名
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("some_custom_tool", {"path": "/tmp/x"}, force=True)
+        out = stream.getvalue()
+        assert "⏳ some_custom_tool" in out
+        assert "/tmp/x" in out
+
+    def test_label_plain_missing_falls_back_to_label(self, stream):
+        # plain=True 无 label_plain 条目但 label 存在 → 回退 label（保留图标，不崩溃）
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("terminal", {"command": "ls"}, force=True)
+        out = stream.getvalue()
+        assert "💻 终端" in out
+        assert "⏳" in out
+
+    def test_zh_label_plain_keys_exist(self):
+        lm = LocaleManager("zh")
+        assert lm.t("tool.label_plain.story_delete") == "需求"
+        assert lm.t("tool.label_plain.story_create") == "需求"
+        assert lm.t("tool.label_plain.story_view") == "需求"
+
+    def test_en_label_plain_keys_exist(self):
+        lm = LocaleManager("en")
+        assert lm.t("tool.label_plain.story_delete") == "delete"
+        assert lm.t("tool.label_plain.story_complete") == "complete"
+
+    def test_called_approval_locale_keys_exist(self):
+        lm_zh = LocaleManager("zh")
+        lm_en = LocaleManager("en")
+        assert "⏳" in lm_zh.t("tool.called_approval", label="需求", arg="删除 story-xxx")
+        assert "⏳" in lm_en.t("tool.called_approval", label="delete", arg="delete story-xxx")
+        assert "⏳" not in lm_zh.t("tool.called", label="读取", arg="foo")
+
+
+class TestArgPreviewFriendlyList:
+    """_arg_preview list/dict 参数友好化：不贴 Python repr。
+
+    - list → N 项（tool.arg_list_count locale）
+    - dict → 前 2 个 key=value
+    - 标量 → 截断行为不变
+    """
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    def test_todo_zh_shows_count_not_repr(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        todos = [{"id": "test-range", "content": "编写测试"}, {"id": "t2", "content": "重构"}]
+        r.tool_called("todo", {"todos": todos})
+        out = stream.getvalue()
+        assert "📋 待办: 2 项" in out
+        assert "[{'id'" not in out   # 无 Python repr
+        assert "test-range" not in out  # 不贴原始内容
+
+    def test_todo_en_shows_count(self, stream):
+        r = CLIStatusReporter("en", enabled=True, stream=stream)
+        r.tool_called("todo", {"todos": [{"id": "a"}, {"id": "b"}, {"id": "c"}]})
+        out = stream.getvalue()
+        assert "todo: 3 items" in out
+
+    def test_todo_empty_list(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("todo", {"todos": []})
+        out = stream.getvalue()
+        assert "📋 待办: 0 项" in out
+
+    def test_dict_preview_key_values(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("some_tool", {"items": {"id": "abc", "content": "x"}})
+        out = stream.getvalue()
+        assert "some_tool: id=abc, content=x" in out
+
+    def test_dict_nested_shows_ellipsis(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("some_tool", {"items": {"todos": [1, 2], "id": "abc"}})
+        out = stream.getvalue()
+        assert "todos=..., id=abc" in out
+
+    def test_dict_long_value_truncated(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        long_val = "x" * 50
+        r.tool_called("some_tool", {"items": {"id": long_val}})
+        out = stream.getvalue()
+        assert long_val not in out
+        assert "..." in out
+
+    def test_string_preview_truncation_unchanged(self, stream):
+        # 字符串参数截断行为保持不变（>60 字符才截断）
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("read_file", {"path": "/x" * 31})  # 62 chars > 60
+        out = stream.getvalue()
+        assert "..." in out
+        assert ("/x" * 31) not in out
+
+    def test_arg_list_count_locale_keys_exist(self):
+        lm_zh = LocaleManager("zh")
+        lm_en = LocaleManager("en")
+        assert lm_zh.t("tool.arg_list_count", n=3) == "3 项"
+        assert lm_en.t("tool.arg_list_count", n=3) == "3 items"
+
+    def test_todo_label_locale_keys_exist(self):
+        lm_zh = LocaleManager("zh")
+        lm_en = LocaleManager("en")
+        assert lm_zh.t("tool.label.todo") == "📋 待办"
+        assert lm_en.t("tool.label.todo") == "todo"

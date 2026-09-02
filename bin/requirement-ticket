@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Requirement ticket CLI — create, update, and query requirement tickets.
+
+Usage:
+  requirement-ticket create <title> [--metadata '{"key":"val"}'] [--user-id <id>] [--chat-id <id>]
+  requirement-ticket update <ticket_id> --progress <0-100> [--step <name>] [--conclusions <text>]
+  requirement-ticket close <ticket_id> [--summary <text>]
+  requirement-ticket show <ticket_id>
+  requirement-ticket list-active [--user-id <id>]
+"""
+
+import json
+import os
+import sqlite3
+import sys
+import uuid
+from datetime import datetime
+
+DB_PATH = os.path.expanduser(
+    os.environ.get("SHEPHERD_DB_PATH", "~/.shepherd/data/shepherd.db")
+)
+
+
+def _connect():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def cmd_create(args):
+    title = args[0]
+    metadata = "{}"
+    user_id = ""
+    chat_id = ""
+
+    i = 1
+    while i < len(args):
+        if args[i] == "--metadata" and i + 1 < len(args):
+            metadata = args[i + 1]
+            i += 2
+        elif args[i] == "--user-id" and i + 1 < len(args):
+            user_id = args[i + 1]
+            i += 2
+        elif args[i] == "--chat-id" and i + 1 < len(args):
+            chat_id = args[i + 1]
+            i += 2
+        else:
+            i += 1
+
+    ticket_id = f"rt_{uuid.uuid4().hex[:8]}"
+    conn = _connect()
+    conn.execute(
+        """INSERT INTO requirement_tickets
+           (ticket_id, title, profile_id, chat_id, user_id, status, metadata_json)
+           VALUES (?, ?, ?, ?, ?, 'open', ?)""",
+        (ticket_id, title, "muyangren", chat_id, user_id, metadata),
+    )
+    conn.commit()
+    conn.close()
+    print(json.dumps({"ticket_id": ticket_id, "status": "created"}))
+
+
+def cmd_update(args):
+    ticket_id = args[0]
+    progress = 0.0
+    step = ""
+    conclusions = ""
+
+    i = 1
+    while i < len(args):
+        if args[i] == "--progress" and i + 1 < len(args):
+            progress = float(args[i + 1])
+            i += 2
+        elif args[i] == "--step" and i + 1 < len(args):
+            step = args[i + 1]
+            i += 2
+        elif args[i] == "--conclusions" and i + 1 < len(args):
+            conclusions = args[i + 1]
+            i += 2
+        elif args[i] == "--conclusions-file" and i + 1 < len(args):
+            try:
+                with open(args[i + 1], 'r') as f:
+                    conclusions = f.read()
+            except Exception as e:
+                print(json.dumps({"error": f"cannot read file: {e}"}))
+                sys.exit(1)
+            i += 2
+        else:
+            i += 1
+
+    conn = _connect()
+    conn.row_factory = None
+    # Build dynamic SQL
+    sets = ["updated_at = datetime('now', 'localtime')"]
+    params = []
+    if progress > 0:
+        sets.append("progress = ?")
+        params.append(progress)
+        sets.append("status = 'in_progress'")
+    if step:
+        sets.append("current_step = ?")
+        params.append(step)
+    if conclusions:
+        sets.append("key_conclusions = ?")
+        params.append(conclusions)
+
+    params.append(ticket_id)
+    sql = f"UPDATE requirement_tickets SET {', '.join(sets)} WHERE ticket_id = ?"
+    conn.execute(sql, params)
+    conn.commit()
+    conn.close()
+    print(json.dumps({"ticket_id": ticket_id, "status": "updated"}))
+
+
+def cmd_close(args):
+    ticket_id = args[0]
+    summary = ""
+    i = 1
+    while i < len(args):
+        if args[i] == "--summary" and i + 1 < len(args):
+            summary = args[i + 1]
+            i += 2
+        else:
+            i += 1
+
+    conn = _connect()
+    conn.row_factory = None
+    conn.execute(
+        """UPDATE requirement_tickets
+           SET status='closed', progress=100.0, progress_summary=?,
+               closed_at=datetime('now', 'localtime'),
+               updated_at=datetime('now', 'localtime')
+           WHERE ticket_id=?""",
+        (summary, ticket_id),
+    )
+    conn.commit()
+    conn.close()
+    print(json.dumps({"ticket_id": ticket_id, "status": "closed"}))
+
+
+def cmd_show(args):
+    ticket_id = args[0]
+    conn = _connect()
+    row = conn.execute(
+        "SELECT * FROM requirement_tickets WHERE ticket_id = ?", (ticket_id,)
+    ).fetchone()
+    conn.close()
+
+    if not row:
+        print(json.dumps({"error": "not found"}))
+        sys.exit(1)
+
+    data = dict(row)
+    data["metadata"] = json.loads(data.get("metadata_json", "{}"))
+    del data["metadata_json"]
+    print(json.dumps(data, indent=2, default=str))
+
+
+def cmd_list_active(args):
+    user_id = ""
+    i = 0
+    while i < len(args):
+        if args[i] == "--user-id" and i + 1 < len(args):
+            user_id = args[i + 1]
+            i += 2
+        else:
+            i += 1
+
+    conn = _connect()
+    if user_id:
+        rows = conn.execute(
+            "SELECT * FROM requirement_tickets WHERE user_id=? AND status != 'closed' ORDER BY updated_at DESC",
+            (user_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM requirement_tickets WHERE status != 'closed' ORDER BY updated_at DESC"
+        ).fetchall()
+    conn.close()
+
+    result = []
+    for row in rows:
+        data = dict(row)
+        data["metadata"] = json.loads(data.get("metadata_json", "{}"))
+        del data["metadata_json"]
+        result.append(data)
+
+    print(json.dumps(result, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(1)
+
+    cmd = sys.argv[1]
+    args = sys.argv[2:]
+
+    if cmd == "create":
+        cmd_create(args)
+    elif cmd == "update":
+        cmd_update(args)
+    elif cmd == "close":
+        cmd_close(args)
+    elif cmd == "show":
+        cmd_show(args)
+    elif cmd == "list-active":
+        cmd_list_active(args)
+    else:
+        print(f"Unknown command: {cmd}")
+        print(__doc__)
+        sys.exit(1)

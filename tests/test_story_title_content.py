@@ -1,0 +1,373 @@
+"""Title/Content 分离 + story_list 增强测试。
+
+Title/Content 分离（创建时约束）— story_create 摘要约束 +
+content 落库 + story_list 增强。
+
+覆盖:
+- 迁移：flow_stories 有 content 列；旧表（无 content 列）ensure_schema 后补列
+- db 层：create_story(title=摘要, content=正文) 分开落库；list_stories 排序/总数/不含 content
+- story_create 工具：title 超长截断 + 提示、content 落库、摘要约束
+- story_list 工具：order_by/order_dir 排序、title 截断 40、总数提示、无 content
+- story_view 工具：返回 content
+- 自动创建分流：_ensure_story title 摘要（≤50）+ content 原文
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import src.shepherd.flow.db as flow_db
+from src.shepherd.tools import story_create, story_list, story_view
+
+
+# ── helpers ─────────────────────────────────────
+
+@pytest.fixture
+def flow_env(tmp_path, monkeypatch):
+    """临时 flow.db：隔离 DB_PATH + 建 schema."""
+    db_path = str(tmp_path / "flow.db")
+    monkeypatch.setattr(flow_db, "DB_PATH", db_path)
+    monkeypatch.setattr(flow_db, "FLOW_DB_PATH", db_path)
+    flow_db.ensure_schema()
+
+    def _conn():
+        c = sqlite3.connect(db_path)
+        c.row_factory = sqlite3.Row
+        return c
+
+    return SimpleNamespace(db_path=db_path, conn=_conn)
+
+
+def _run(coro):
+    """同步执行 async handler."""
+    return asyncio.run(coro)
+
+
+def _create(env, title, content="", status="open", user_id="u1", created_at=None):
+    """直接插库（绕过 create_story 以控制 id/status/时间）。"""
+    conn = env.conn()
+    created_at = created_at or "2026-08-24 10:00:00"
+    cur = conn.execute(
+        "INSERT INTO flow_stories (id, title, content, status, user_id, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (f"story-{title[:6]}", title, content, status, user_id, created_at, created_at),
+    )
+    conn.commit()
+    conn.close()
+    return f"story-{title[:6]}"
+
+
+# ── 迁移 · Migration ─────────────────────────────
+
+class TestContentColumnMigration:
+    def test_new_schema_has_content_column(self, flow_env):
+        """新库 ensure_schema → flow_stories 带 content 列。"""
+        conn = flow_env.conn()
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")}
+        conn.close()
+        assert "content" in cols
+
+    def test_old_schema_gets_content_column(self, tmp_path, monkeypatch):
+        """旧库（无 content 列）ensure_schema → 幂等补列，旧数据 content 为空。"""
+        db_path = str(tmp_path / "old-flow.db")
+        monkeypatch.setattr(flow_db, "DB_PATH", db_path)
+        monkeypatch.setattr(flow_db, "FLOW_DB_PATH", db_path)
+
+        # 构造旧库：手工建无 content 列的 flow_stories + 一条旧数据
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE flow_stories ("
+            "id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', "
+            "assignee TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', "
+            "created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')), "
+            "updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))"
+        )
+        conn.execute(
+            "INSERT INTO flow_stories (id, title) VALUES ('story-old-0001', '旧需求全塞标题')"
+        )
+        conn.commit()
+        conn.close()
+
+        # 幂等迁移
+        flow_db.ensure_schema()
+
+        conn = sqlite3.connect(db_path)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")}
+        assert "content" in cols
+        row = conn.execute("SELECT title, content FROM flow_stories WHERE id = 'story-old-0001'").fetchone()
+        conn.close()
+        assert row[0] == "旧需求全塞标题"
+        assert row[1] == ""  # 旧数据 content 默认空
+
+    def test_migration_idempotent(self, flow_env):
+        """重复 ensure_schema 不报错、不重复迁移。"""
+        flow_db.ensure_schema()
+        flow_db.ensure_schema()
+        conn = flow_env.conn()
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")}
+        conn.close()
+        assert "content" in cols
+
+
+# ── db 层 · DB layer ────────────────────────────
+
+class TestDbLayer:
+    def test_create_story_separates_title_content(self, flow_env):
+        """create_story(title=摘要, content=正文) 分开落库。"""
+        s = flow_db.create_story(title="需求摘要", content="这是完整需求描述正文")
+        assert s.title == "需求摘要"
+        assert s.content == "这是完整需求描述正文"
+        conn = flow_env.conn()
+        row = conn.execute("SELECT title, content FROM flow_stories WHERE id = ?", (s.id,)).fetchone()
+        conn.close()
+        assert (row["title"], row["content"]) == ("需求摘要", "这是完整需求描述正文")
+
+    def test_create_story_default_content_empty(self, flow_env):
+        """未传 content → 默认空串。"""
+        s = flow_db.create_story(title="只有摘要")
+        assert s.content == ""
+
+    def test_get_story_returns_content(self, flow_env):
+        s = flow_db.create_story(title="t1", content="c1")
+        got = flow_db.get_story(s.id)
+        assert got.content == "c1"
+
+    def test_truncate_title(self):
+        """truncate_title：>50 截断返回标记；≤50 原样；空串默认。"""
+        short, short_trunc = flow_db.truncate_title("一句话摘要")
+        assert short == "一句话摘要" and short_trunc is False
+
+        long_text = "需" * 60
+        cut, cut_trunc = flow_db.truncate_title(long_text)
+        assert len(cut) == 50 and cut_trunc is True
+
+        empty, empty_trunc = flow_db.truncate_title("   ")
+        assert empty == "未命名需求" and empty_trunc is False
+
+    def test_list_stories_order_by_created_at_asc(self, flow_env):
+        """order_by=created_at + order_dir=asc → 找最老的。"""
+        _create(flow_env, "A", status="open", created_at="2026-08-24 09:00:00")
+        _create(flow_env, "B", status="done", created_at="2026-08-24 10:00:00")
+        _create(flow_env, "C", status="open", created_at="2026-08-24 11:00:00")
+
+        stories, total = flow_db.list_stories(order_by="created_at", order_dir="asc")
+        assert [s.title for s in stories] == ["A", "B", "C"]
+        assert total == 3
+
+        # desc 反转
+        stories, _ = flow_db.list_stories(order_by="created_at", order_dir="desc")
+        assert [s.title for s in stories] == ["C", "B", "A"]
+
+    def test_list_stories_status_filter_total(self, flow_env):
+        """status 过滤 + 总数（COUNT(*)）不受 limit 影响。"""
+        _create(flow_env, "A", status="open")
+        _create(flow_env, "B", status="done")
+        _create(flow_env, "C", status="open")
+
+        stories, total = flow_db.list_stories(status="open", limit=1)
+        assert len(stories) == 1
+        assert total == 2  # 2 条 open，只显示前 1
+
+    def test_list_stories_does_not_include_content(self, flow_env):
+        """list 不含 content（控上下文）。"""
+        _create(flow_env, "A", content="很长的正文不应该出现在列表里")
+        stories, _ = flow_db.list_stories()
+        assert stories[0].content == ""
+
+    def test_list_stories_invalid_params_fallback(self, flow_env):
+        """非法 order_by/order_dir → 回退默认值不报错。"""
+        _create(flow_env, "A")
+        stories, _ = flow_db.list_stories(order_by="bogus", order_dir="sideways")
+        assert len(stories) == 1
+
+
+# ── story_create 工具 · Tool layer ───────────────
+
+class TestStoryCreateTool:
+    def test_title_overlong_truncated_with_hint(self, flow_env):
+        """title 超 50 字 → 截断 + title_truncated 提示（LLM 应提炼）。"""
+        long_title = "这是一个超长的需求标题" * 8  # > 50 字
+        out = json.loads(_run(story_create.handler(
+            entity="story", title=long_title, content="完整需求正文在这里",
+        )))
+        assert out["created"] == "story"
+        assert out["title_truncated"] is True
+        assert "截断" in out["hint_title"]
+        assert out["content"] == "完整需求正文在这里"
+        # DB 验证分开落库
+        s = flow_db.get_story(out["id"])
+        assert len(s.title) == 50
+        assert s.content == "完整需求正文在这里"
+
+    def test_title_within_limit_no_truncation(self, flow_env):
+        """title ≤50 不截断、无 title_truncated 标记。"""
+        out = json.loads(_run(story_create.handler(
+            entity="story", title="一句话需求摘要", content="正文",
+        )))
+        assert "title_truncated" not in out
+        assert out["title"] == "一句话需求摘要"
+
+    def test_content_optional(self, flow_env):
+        """content 可选：不传时 result 无 content 字段、DB content 为空。"""
+        out = json.loads(_run(story_create.handler(entity="story", title="只有摘要")))
+        assert "content" not in out
+        s = flow_db.get_story(out["id"])
+        assert s.content == ""
+
+    def test_phase_task_creation_unchanged(self, flow_env):
+        """phase/task 创建不受 content 参数影响。"""
+        story_out = json.loads(_run(story_create.handler(entity="story", title="需求")))
+        phase_out = json.loads(_run(story_create.handler(
+            entity="phase", title="阶段一", story_id=story_out["id"],
+        )))
+        assert phase_out["created"] == "phase"
+        task_out = json.loads(_run(story_create.handler(
+            entity="task", title="任务一", story_id=story_out["id"], phase_id=phase_out["id"],
+        )))
+        assert task_out["created"] == "task"
+
+    def test_schema_declares_summary_constraint(self):
+        """schema 描述明确 title=摘要、content=完整需求。"""
+        assert "一句话摘要" in story_create.STORY_CREATE_TOOL_DEF["input_schema"]["properties"]["title"]["description"]
+        assert "content" in story_create.STORY_CREATE_TOOL_DEF["input_schema"]["properties"]
+        assert "50" in story_create.STORY_CREATE_TOOL_DEF["input_schema"]["properties"]["title"]["description"]
+
+
+# ── story_list 工具 · Tool layer ─────────────────
+
+class TestStoryListTool:
+    def test_compact_output_truncates_title_no_content(self, flow_env):
+        """精简模式：title 截断 40、无 content 字段、总数提示。"""
+        _create(flow_env, "A" * 60, status="open")
+        _create(flow_env, "B", status="done")
+        out = json.loads(_run(story_list.handler(limit=1)))
+        assert out["count"] == 2
+        assert out["hint"] == "共 2 条，仅显示前 1 条"
+        assert len(out["stories"]) == 1
+        assert len(out["stories"][0]["title"]) == 40
+        assert out["stories"][0]["title_truncated"] is True
+        assert "content" not in out["stories"][0]
+
+    def test_verbose_returns_full_title(self, flow_env):
+        """verbose=true → 完整 title。"""
+        _create(flow_env, "B" * 60, status="open")
+        out = json.loads(_run(story_list.handler(verbose=True)))
+        assert len(out["stories"][0]["title"]) == 60
+        assert out["stories"][0]["title_truncated"] is False
+
+    def test_order_by_created_at_asc(self, flow_env):
+        """order_by=created_at + order_dir=asc → 最老的在前。"""
+        _create(flow_env, "Z", status="open", created_at="2026-08-24 10:00:00")
+        _create(flow_env, "A", status="open", created_at="2026-08-24 11:00:00")
+        out = json.loads(_run(story_list.handler(order_by="created_at", order_dir="asc")))
+        assert [s["title"] for s in out["stories"]] == ["Z", "A"]
+
+    def test_order_dir_desc_default(self, flow_env):
+        """默认 order_dir=desc（updated_at desc）。"""
+        _create(flow_env, "X", status="open", created_at="2026-08-24 10:00:00")
+        _create(flow_env, "Y", status="open", created_at="2026-08-24 11:00:00")
+        out = json.loads(_run(story_list.handler()))
+        assert [s["title"] for s in out["stories"]] == ["Y", "X"]
+
+    def test_status_filter_and_count(self, flow_env):
+        """status 过滤 + count 总数。"""
+        _create(flow_env, "A", status="open")
+        _create(flow_env, "B", status="done")
+        out = json.loads(_run(story_list.handler(status="done")))
+        assert out["count"] == 1
+        assert [s["title"] for s in out["stories"]] == ["B"]
+
+
+# ── story_view 工具 · Tool layer ─────────────────
+
+class TestStoryViewTool:
+    def test_view_returns_content(self, flow_env):
+        """story_view 完整返回 title + content。"""
+        s = flow_db.create_story(title="需求摘要", content="完整需求正文")
+        out = json.loads(_run(story_view.handler(story_id=s.id)))
+        assert out["title"] == "需求摘要"
+        assert out["content"] == "完整需求正文"
+
+    def test_view_content_empty_ok(self, flow_env):
+        """content 为空 → 返回空串不报错。"""
+        s = flow_db.create_story(title="只有摘要")
+        out = json.loads(_run(story_view.handler(story_id=s.id)))
+        assert out["content"] == ""
+
+
+# ── 自动创建分流 · Auto-create flow ───────────────
+
+class TestAutoCreateSeparation:
+    """run_feishu._ensure_story：AST 提取（避免触发网关重依赖 import）。"""
+
+    def _extract_ensure_story(self):
+        RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
+        source = RUN_FEISHU.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        fn = next(
+            (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_ensure_story"),
+            None,
+        )
+        assert fn is not None, "_ensure_story not found"
+        return fn
+
+    def test_ensure_story_title_summary_content_full(self):
+        """自动创建：title 截断为摘要（≤50）+ content 存完整原文。"""
+        fn = self._extract_ensure_story()
+        calls = {}
+
+        class _FakeFlowDB:
+            def ensure_schema(self):
+                pass
+
+            def create_story(self, **kwargs):
+                calls.update(kwargs)
+                return SimpleNamespace(id="story-auto-0001")
+
+        ns = {
+            "flow_db": _FakeFlowDB(),
+            "PROFILE": "test-sheep",
+        }
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<rf:_ensure_story>", "exec"), ns)
+        story_id = ns["_ensure_story"]("这是一个非常长的自动创建需求描述" * 8, "u1", "c1")
+
+        assert story_id == "story-auto-0001"
+        assert len(calls["title"]) == 50
+        assert calls["content"].startswith("这是一个非常长的自动创建需求描述")
+        assert calls["assignee"] == "test-sheep"
+        assert calls["user_id"] == "u1"
+
+    def test_ensure_story_short_text_kept(self):
+        """短文本：title 原文，content 原文。"""
+        fn = self._extract_ensure_story()
+        calls = {}
+
+        class _FakeFlowDB:
+            def ensure_schema(self):
+                pass
+
+            def create_story(self, **kwargs):
+                calls.update(kwargs)
+                return SimpleNamespace(id="story-auto-0002")
+
+        ns = {"flow_db": _FakeFlowDB(), "PROFILE": "test-sheep"}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<rf:_ensure_story>", "exec"), ns)
+        ns["_ensure_story"]("帮我清理一下遗留数据", "u1", "c1")
+
+        assert calls["title"] == "帮我清理一下遗留数据"
+        assert calls["content"] == "帮我清理一下遗留数据"
+
+    def test_resolve_auto_story_passes_full_text(self):
+        """_resolve_auto_story 传完整 text 给 _ensure_story（不再 text[:120] 截断）。"""
+        RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
+        source = RUN_FEISHU.read_text(encoding="utf-8")
+        assert "_ensure_story(text[:120]" not in source
+        # 完整 text 传入（t_xxxxxxxx 起带 flow_name kwarg，前缀匹配保持不脆）
+        assert "_ensure_story(text, user_id, chat_id" in source

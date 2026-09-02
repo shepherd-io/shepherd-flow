@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to Shepherd are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Open-source repository infrastructure: LICENSE (MIT), CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, GitHub issue/PR templates, CI workflows (tests / locales check / lint).
+- Bilingual README (`README.md` + `README.zh-CN.md`).
+
+## [0.1.0] - 2026-07-01
+
+Initial release — the core framework skeleton.
+
+### Added
+
+- **Core agent loop** — `core/loop.py` agent loop with tool execution, turn pairing, and context compression.
+- **Provider layer** — LLM provider registry (`providers.py`), Anthropic / OpenAI-compatible adapters, config merging from `defaults.yaml` + `profile.yaml`.
+- **Gateway** — Feishu WebSocket gateway (`gateway/run_feishu.py`) with 6-step pipeline (verify → extract → session → route → agent_loop → deliver).
+- **Session management** — TTL session reuse, save/load history, compression with head/tail protection.
+- **Memory engine** — three-tier memory (short / decay / long) with engraving (刻印) extraction and Gate feedback.
+- **Skill system** — three-tier contracts (knowledge / capability / process), contract validator, flow validator, ProcessEngine.
+- **Flow Enforcer** — intent-based workflow triggering with domain checklists.
+- **CLI** — `python -m shepherd.cli` interactive chat.
+- **Multi-agent profiles** — per-profile identity (SOUL.md), toolsets, deployment config, shared SQLite substrate.
+
+### Security
+
+- **SelfGuard** — tool-level interception of self-restart / self-modification / protected-directory writes, with `BUSINESS` / `DEVELOPMENT` flow modes.
+- **Approval engine** — P0/P1/P2 risk-graded approval cards through the Feishu approval adapter.
+- **Audit logging** — tool calls and guard events recorded in SQLite.
+
+### i18n
+
+- **Bilingual locales** — `locales/en.yaml` + `locales/zh.yaml` as dual source of truth, `python -m shepherd.locales check` sync verification.
+
+### Fixed
+
+- Gateway message deduplication and fire-and-forget message worker (WS event loop non-blocking).
+- Session save/load ordering (current message injected twice).
+- History load ordering (`ORDER BY id LIMIT` → recent-N).
+- Empty LLM response retry-once fallback.
+
+## Notes
+
+- Commit history before 0.1.0 was squashed into the initial commit `c363a4c`.
+- The project was renamed from the working directory name to `shepherd-flow` in the initial commits; the Python package name is `shepherd`.
+
+[Unreleased]: https://github.com/shepherd-flow/shepherd/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/shepherd-flow/shepherd/releases/tag/v0.1.0

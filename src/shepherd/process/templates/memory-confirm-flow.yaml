@@ -1,0 +1,113 @@
+# memory-confirm-flow — 记忆确认流程 · Memory Confirmation
+#
+# 触发条件 · Trigger：用户说「确认记忆」「记住这个」「锁定」「这条确认」等
+# 核心保证 · Guarantee：Agent 必须先查询目标记忆，更新 tier/lock 状态，
+#   所有步骤 checkpoint 验证通过后才能声称「已确认」
+#
+# 验收标准 · Acceptance：
+#   - 目标记忆 tier='long_term', confirmed_by_user=1, decay_stopped_at=NOW
+#   - 如跨 Agent 印证 → is_shared=1
+#   - Agent 不能在 SQL 未执行的情况下声称「已确认」
+
+name: memory-confirm-flow
+version: "1.0.0"
+type: process
+description: >
+  确认一条记忆为长期记忆，锁定不再衰减。
+  步骤1查询目标记忆，步骤2更新 tier+lock 状态，
+  步骤3检测跨Agent印证，步骤4验证确认结果。
+maturity: stable
+
+parameters:
+  - name: memory_id
+    type: string
+    required: true
+    description: 要确认的记忆 ID（数字或 UUID）
+  - name: source
+    type: string
+    required: false
+    default: "manual"
+    description: 确认来源 — manual（用户主动）| curator（Curator推送）| auto（自动晋升）
+
+steps:
+  - id: step1
+    name: 查询目标记忆 · Lookup
+    assignee: agent:current
+    action: >
+      在 memory.db 的 memories 表中查询目标记忆：
+      SELECT id, predicate, object, tier, evidence_count, is_shared
+      FROM memories WHERE id = params.memory_id。
+      如果记录不存在，中止并告知用户。
+    checkpoint:
+      - "record 不为空"
+      - "id 匹配"
+    output:
+      record: "目标记忆的当前行数据"
+
+  - id: step2
+    name: 晋升锁定 · Promote & Lock
+    assignee: agent:current
+    action: >
+      更新 memories 表：
+      UPDATE memories SET
+        tier = 'long_term',
+        confirmed_by_user = 1,
+        confirmed_at = datetime('now','localtime'),
+        decay_stopped_at = datetime('now','localtime')
+      WHERE id = params.memory_id。
+      确认 UPDATE 返回 rowcount > 0。
+    checkpoint:
+      - "rowcount 大于 0"
+      - "tier 已切换为 long_term"
+    output:
+      rowcount: "受影响的记录数"
+      new_tier: "更新后的 tier 值"
+
+  - id: step3
+    name: 跨Agent印证检测 · Cross-Agent Verification
+    assignee: agent:current
+    action: >
+      检查是否需要标记为共享记忆：
+      SELECT evidence_count FROM memories WHERE id = params.memory_id。
+      如果 evidence_count >= 2（来自不同 Agent 的印证），
+      执行 UPDATE memories SET is_shared = 1 WHERE id = params.memory_id。
+      如果 evidence_count < 2，跳过此步骤。
+    checkpoint:
+      - "evidence_count 已读取"
+      - "is_shared 更新为 1 当 evidence >= 2 时"
+    output:
+      evidence_count: "最终引用计数"
+      is_shared: "是否标记为共享（0 或 1）"
+
+  - id: step4
+    name: 验证确认结果 · Verify
+    assignee: agent:current
+    action: >
+      最终验证：
+      SELECT id, tier, confirmed_by_user, decay_stopped_at, is_shared
+      FROM memories WHERE id = params.memory_id。
+      确认 tier='long_term', confirmed_by_user=1, decay_stopped_at 不为空。
+      向用户报告确认结果，包含 memory_id、predicate、object。
+    checkpoint:
+      - "tier 等于 long_term"
+      - "confirmed_by_user 等于 1"
+      - "decay_stopped_at 不为空"
+    output:
+      verified: "验证通过或失败"
+      summary: "给用户的确认报告文本"
+
+exception_handlers:
+  - on: step1
+    action: abort
+    fallback: "记录不存在，无法确认"
+  - on: step2
+    action: retry
+    max_retries: 2
+    fallback: "数据库更新失败，请稍后重试"
+  - on: step3
+    action: skip
+    fallback: "跨Agent检测跳过"
+  - on: step4
+    action: retry
+    max_retries: 1
+    fallback: "验证查询失败，但更新可能已生效"

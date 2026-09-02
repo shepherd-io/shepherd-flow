@@ -1,0 +1,601 @@
+"""Context Builder — Phase 3 三区框架重构版 · Three-Zone Architecture.
+
+三区注入管线（按稳定度递减）：
+  Zone 1 · Identity（★★★★★）: soul → tool_use_enforcement → output_rules
+  Zone 2 · Environment（★★★☆☆）: skill_index → tool_defs → memories → user_profile → shared_memory
+  Zone 3 · Task（★☆☆☆☆）: perceived_signals → flow_instructions
+
+设计文档 · Design: 三区框架 (Three-Zone Architecture)
+
+Usage:
+    builder = ContextBuilder(backend=backend, db_path=db_path, llm_callable=llm_fn)
+    ctx = await builder.build(
+        soul_md=soul,
+        tool_defs=tools,
+        history=messages,
+        user_id="ou_xxx",
+        agent_profile="<agent-profile>",
+        event=event,
+    )
+"""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional, TYPE_CHECKING
+
+from .budget import TokenBudget, BudgetSnapshot
+from .injector import MemoryInjector
+from .skill_index import SkillIndexBuilder
+from .group_aware import GroupAwareInjector
+from .compressor import _is_tool_result_msg
+from ..memory_backend import MemoryBackend
+
+if TYPE_CHECKING:
+    from ..gateway.tool_use_enforcer import ToolUseEnforcer
+
+
+# ── 边界规则常量（根据 mode 动态注入）──────────────────
+# Boundary rules injected dynamically based on mode
+
+
+PRODUCTION_BOUNDARIES = """## 边界 · Boundaries
+
+以下规则由框架强制执行：
+
+- ❌ 不能修改框架内置技能（`skills/builtin/` 下的技能）
+- ❌ 不能修改自己的 Soul（`souls/` 下的文件）
+- ⚠️ 危险工具调用需要审批（`terminal` 的非只读操作）
+- ✅ 可以自创技能（写入 `profiles/{name}/skills/`）
+- ✅ 可以提取和更新记忆
+"""
+
+DEVELOPER_BOUNDARIES = """## 边界 · Boundaries（开发模式）
+
+⚠️ 你当前处于开发模式，以下限制已放宽：
+
+- ✅ 可以修改框架内置技能
+- ✅ 可以修改自己的 Soul
+- ✅ 危险工具调用可自行决定（需在回复中注明风险）
+- ✅ 可以自创技能
+- ✅ 可以提取和更新记忆
+
+注意：开发模式的放宽权限仅限于此会话。
+      框架更新时会覆盖你的修改，请及时提交到 Git。
+"""
+
+
+# ── context data model ────────────────────────
+
+@dataclass
+class AgentContext:
+    """一次 Agent 调用的完整上下文。"""
+
+    system_parts: list[str] = field(default_factory=list)
+    """system prompt 的各组成部分（soul, rules, tool_defs, skill_index, memories...）"""
+
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    """对话历史（user/assistant/tool 消息）"""
+
+    budget: BudgetSnapshot | None = None
+    """Token 预算快照"""
+
+    # Batch 2 新增
+    loaded_skills: set[str] = field(default_factory=set)
+    """当前会话已加载的技能名（skill_view 去重）"""
+
+    # P1 context-check 新增：压缩结果（供 ContextChecker 记录 compression_batches）
+    compression: Any = None
+    """最近一次压缩的 CompressionResult（未压缩则为 None）。"""
+
+    # ── helpers ─────────────────────────────────
+
+    @property
+    def full_system(self) -> str:
+        return "\n\n".join(p for p in self.system_parts if p)
+
+    def estimate_tokens(self) -> int:
+        """估算当前上下文的总 token 数。"""
+        total = sum(TokenBudget.estimate_tokens(p) for p in self.system_parts)
+        for m in self.messages:
+            content = m.get("content", "")
+            if isinstance(content, list):
+                for b in content:
+                    if isinstance(b, dict) and b.get("type") == "text":
+                        total += TokenBudget.estimate_tokens(b.get("text", ""))
+                    else:
+                        total += TokenBudget.estimate_tokens(str(b))
+            else:
+                total += TokenBudget.estimate_tokens(str(content))
+        return max(1, total)
+
+
+def _keep_head_tail_turns(
+    messages: list[dict[str, Any]],
+    head: int = 3,
+    tail: int = 5,
+) -> list[dict[str, Any]]:
+    """压缩后删旧：按 turn 切分，保留头部 head 轮 + 尾部 tail 轮原文。
+
+    中间轮次被摘要取代（摘要已由 compressor 写入 system prompt）。
+    与 ContextCompressor._split_by_turns 的 turn 切分逻辑一致：
+    每次 user 消息开始一个新 turn。
+    """
+    # 按 turn 切分（tool 结果不算新轮，与 compressor._split_by_turns 一致）
+    turns: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role", "")
+        if role == "user" and current and not _is_tool_result_msg(msg):
+            turns.append(current)
+            current = []
+        current.append(msg)
+    if current:
+        turns.append(current)
+
+    # 轮次不足 head+tail，无需删旧
+    if len(turns) <= head + tail:
+        return messages
+
+    kept: list[dict[str, Any]] = []
+    for turn in turns[:head]:
+        kept.extend(turn)
+    for turn in turns[-tail:]:
+        kept.extend(turn)
+    return kept
+
+
+# ── builder ────────────────────────────────────
+
+class ContextBuilder:
+    """三区框架上下文构建器 · Three-Zone Context Builder (Phase 3).
+
+    按稳定度递减的三区注入管线构建 Agent 上下文。
+
+    Usage::
+
+        builder = ContextBuilder(
+            backend=imprint_backend,
+            db_path="~/.shepherd/data/memory.db",
+            llm_callable=llm_fn,
+        )
+        ctx = await builder.build(
+            soul_md=soul_content,
+            tool_defs=tool_schemas,
+            history=session_messages,
+            user_id="ou_xxx",
+            agent_profile="<agent-profile>",
+            event=event,
+        )
+    """
+
+    def __init__(
+        self,
+        backend: MemoryBackend,
+        *,
+        db_path: str = "~/.shepherd/data/memory.db",
+        llm_callable: Optional[Callable] = None,
+        skills_dir: str = "",
+        builtin_dirs: list[str] | None = None,
+        context_limit: int = 128000,
+        compress_threshold: float = 0.50,
+        tool_use_enforcer: Optional["ToolUseEnforcer"] = None,
+    ):
+        import os
+
+        self.backend = backend
+        self.db_path: str = os.path.expanduser(db_path)
+        self._llm = llm_callable
+        self.skills_dir: str = skills_dir
+        self.builtin_dirs: list[str] = builtin_dirs or []
+
+        # ── 框架层反幻觉注入器 · Framework-level anti-hallucination injector ──
+        self._tool_use_enforcer = tool_use_enforcer
+
+        self.budget = TokenBudget(
+            context_limit=context_limit,
+            threshold=compress_threshold,
+        )
+        self.injector = MemoryInjector(backend)
+        self.group_injector = GroupAwareInjector(backend)
+
+        # ── Perception signals (set by Gateway before each build) ──
+        self._perceived_signals_text: str = ""
+
+        # ── Flow Enforcer instructions (set by Gateway before each build) ──
+        self._flow_instructions_text: str = ""
+
+        # ContextCompressor 需要 llm_callable
+        self._compressor = None
+        if llm_callable:
+            from .compressor import ContextCompressor
+            self._compressor = ContextCompressor(llm_callable)
+
+    def set_perceived_signals(self, text: str) -> None:
+        """Set shared perception signals to inject into next context build.
+
+        Called by Gateway before each message processing.
+        The text is formatted as a system_parts entry describing what
+        other agents have done that this agent should be aware of.
+        """
+        self._perceived_signals_text = text
+
+    def set_flow_instructions(self, text: str) -> None:
+        """Set Flow Enforcer instructions to inject into next context build.
+
+        Called by Gateway before each message processing.
+        These are mandatory process instructions the agent MUST follow,
+        e.g. 'call write_signal before claiming shared memory write'.
+        Appended after soul but before perceived signals.
+        """
+        self._flow_instructions_text = text
+
+    def _inject_shared_signals(self, agent_profile: str) -> str:
+        """Pull unread shared memories for *agent_profile* via cursor.
+
+        Queries BOTH shared_memories table (v1.2 scope model) AND
+        memories table with layer='shared' (Phase 6 write_signal path).
+        Deduplicates by object content.
+        """
+        import logging
+        logger = logging.getLogger("shepherd.context.inject")
+        
+        from ..memory.shared import SharedMemoryManager
+        from ..memory.cursor import UnreadCursor
+
+        mgr = SharedMemoryManager(self.db_path)
+        cursor_mgr = UnreadCursor(self.db_path)
+
+        cursor = cursor_mgr.get(agent_profile)
+        memories = mgr.get_unread(agent_profile, cursor, limit=20)
+
+        # 同时从 memories 表拉取 write_signal 写入的共享信号（Phase 6 兼容）
+        seen_objects = {m.object for m in memories}
+        legacy = self._query_legacy_signals(agent_profile, cursor, seen_objects)
+
+        all_memories = list(memories) + legacy
+        logger.info(f"inject agent={agent_profile} cursor={cursor} v12={len(memories)} legacy={len(legacy)} total={len(all_memories)}")
+
+        if not all_memories:
+            return ""
+
+        lines = ["## 📨 共享记忆（新信号） · Shared Memory (new signals)", ""]
+        for m in all_memories:
+            lines.append(
+                f"- [{m.source_agent}] **{m.predicate}**: {m.object}"
+            )
+
+        # Advance cursor to the latest memory timestamp that was actually read.
+        # This prevents the race condition where a concurrent write between
+        # the query and cursor update gets permanently missed.
+        max_ts = cursor  # fallback: don't go backwards
+        for m in all_memories:
+            if hasattr(m, 'created_at') and m.created_at:
+                if m.created_at > max_ts:
+                    max_ts = m.created_at
+        cursor_mgr.update(agent_profile, ts=max_ts)
+
+        return "\n".join(lines) + "\n"
+
+    def _query_legacy_signals(
+        self, agent_profile: str, cursor: str, seen_objects: set
+    ) -> list:
+        """Query memories table for layer='shared' signals (Phase 6 write_signal path).
+        
+        Returns list of SharedMemory-like objects, deduplicated against seen_objects.
+        """
+        import os, sqlite3, logging
+        from collections import namedtuple
+
+        logger = logging.getLogger("shepherd.context.legacy")
+        LegacySignal = namedtuple("LegacySignal", ["source_agent", "predicate", "object"])
+
+        try:
+            conn = sqlite3.connect(os.path.expanduser(self.db_path))
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT agent_profile, predicate, object, created_at
+                   FROM memories
+                   WHERE layer = 'shared'
+                     AND created_at > ?
+                   ORDER BY created_at ASC
+                   LIMIT 20""",
+                (cursor,),
+            ).fetchall()
+            conn.close()
+            logger.info(f"legacy query: agent={agent_profile} cursor={cursor} found={len(rows)}")
+
+            results = []
+            for row in rows:
+                obj = row["object"]
+                # 解包 JSON 包裹：{"s": "summary", "p": "..."} → summary
+                try:
+                    import json
+                    parsed = json.loads(obj)
+                    if isinstance(parsed, dict) and "s" in parsed:
+                        obj = parsed["s"]
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+                if obj in seen_objects:
+                    continue
+                seen_objects.add(obj)
+                results.append(LegacySignal(
+                    source_agent=row["agent_profile"],
+                    predicate=row["predicate"],
+                    object=obj,
+                ))
+            return results
+        except Exception:
+            return []
+
+    async def build(
+        self,
+        *,
+        soul_md: str = "",
+        output_rules: str = "",
+        tool_defs: list[dict[str, Any]] | None = None,
+        history: list[dict[str, Any]] | None = None,
+        user_id: Optional[str] = None,
+        agent_profile: str = "",
+        skills: str = "",              # 旧版：全文技能（将忽略，改用索引）
+        event: Any = None,              # 飞书事件对象
+        loaded_skills: Optional[set[str]] = None,
+        model_name: str = "",           # 模型名（用于 ToolUseEnforcer 注入决策）
+        language: str = "zh",           # 语言设置（zh=中文, en=英文），从 shared.yaml 读取
+        mode: str = "production",       # 运行模式（production | development），影响边界规则注入
+    ) -> tuple[AgentContext]:
+        """构建完整 Agent 上下文。
+
+        返回 AgentContext。
+
+        三区注入管线（按稳定度递减）：
+        Zone 1 · Identity: soul → tool_use_enforcement → output_rules
+        Zone 2 · Environment: skill_index → tool_defs → memories → user_profile → shared_memory
+        Zone 3 · Task: perceived_signals → flow_instructions
+        非注入区: mode_classify → history → token_budget/compress
+        """
+        ctx = AgentContext()
+        ctx.loaded_skills = loaded_skills or set()
+
+        # ═══════════════════════════════════════════════════════════
+        # Zone 1: 你是谁 · Identity（稳定度 ★★★★★）
+        # ═══════════════════════════════════════════════════════════
+
+        # [0] SOUL — Agent 人格（永不变化）
+        if soul_md:
+            ctx.system_parts.append(soul_md)
+
+        # [1-2] 框架强制边界 + Tool-Use Enforcement
+        #       注入位置：SOUL 之后、output_rules 之前
+        #       不受 SOUL 控制，配置在 profile.yaml 中（永不变化）
+        if self._tool_use_enforcer and model_name:
+            injection = self._tool_use_enforcer.build_injection(model_name)
+            if injection:
+                ctx.system_parts.append(injection)
+
+        # [3] output_rules — 输出格式规范（永不变化）
+        if output_rules:
+            ctx.system_parts.append(output_rules)
+
+        # [3.5] 语言设置（从 shared.yaml 读取，profile.yaml 可覆盖）
+        lang_map = {"zh": "请用中文回复。", "en": "Please reply in English."}
+        ctx.system_parts.append(
+            f"\n## 语言 · Language\n{lang_map.get(language, lang_map['zh'])}\n"
+        )
+
+        # [3.6] 边界规则 — 动态注入，根据 mode 切换 ★
+        #        Boundary rules: production = tight, development = relaxed
+        if mode == "development":
+            ctx.system_parts.append(DEVELOPER_BOUNDARIES)
+        else:
+            ctx.system_parts.append(PRODUCTION_BOUNDARIES)
+
+        # Zone 1→2 分隔 · Identity → Environment
+        ctx.system_parts.append(
+            "\n---\n"
+            "## ═══ Zone 2: 你在什么环境 · Environment ═══\n"
+            "---\n"
+        )
+
+        # ═══════════════════════════════════════════════════════════
+        # Zone 2: 你在什么环境 · Environment（稳定度 ★★★☆☆）
+        # ═══════════════════════════════════════════════════════════
+
+        # [4] 技能索引（按 zone 分区注入）──────────
+        if self.skills_dir and self.skills_dir.strip():
+            try:
+                from ..skills.loader import SkillLoader
+                loader = SkillLoader(self.skills_dir, contract_mode="strict",
+                                      builtin_dirs=self.builtin_dirs)
+                loader.discover()
+                catalog = loader.get_catalog()  # knowledge + capability only, sorted
+
+                if catalog:
+                    # Partition by injection zone
+                    reference_skills = [s for s in catalog if s.injection_zone == "reference"]
+                    enhancement_skills = [s for s in catalog if s.injection_zone == "enhancement"]
+
+                    # reference zone (知识型 — 最先被裁剪)
+                    if reference_skills:
+                        ref_lines = ["## 参考技能 · Reference Skills", ""]
+                        for s in reference_skills:
+                            prefix = "✅" if s.name in ctx.loaded_skills else "📖"
+                            ref_lines.append(f"{prefix} **{s.name}**")
+                            ref_lines.append(f"   {s.description}")
+                            if s.name in ctx.loaded_skills:
+                                ref_lines.append("   *(已加载)*")
+                            ref_lines.append("")
+                        ref_lines.append(
+                            "> 需要时调用 `skill_view(name='<技能名>')` 加载全文。"
+                        )
+                        ctx.system_parts.append("\n".join(ref_lines))
+
+                    # enhancement zone (能力型 — 优先级高于知识型)
+                    if enhancement_skills:
+                        enh_lines = ["## 能力技能 · Capability Skills", ""]
+                        for s in enhancement_skills:
+                            prefix = "✅" if s.name in ctx.loaded_skills else "🛠️"
+                            enh_lines.append(f"{prefix} **{s.name}**")
+                            enh_lines.append(f"   {s.description}")
+                            if s.name in ctx.loaded_skills:
+                                enh_lines.append("   *(已加载)*")
+                            enh_lines.append("")
+                        enh_lines.append(
+                            "> 需要时调用 `skill_view(name='<技能名>')` 加载全文。"
+                        )
+                        ctx.system_parts.append("\n".join(enh_lines))
+            except Exception:
+                # Fallback to old SkillIndexBuilder if SkillLoader unavailable
+                index_builder = SkillIndexBuilder(self.skills_dir)
+                entries = index_builder.build_index()
+                if entries:
+                    skill_index_text = index_builder.format_for_context(
+                        entries, loaded_skills=ctx.loaded_skills
+                    )
+                    ctx.system_parts.append(skill_index_text)
+
+        # [5] 工具定义 ────────────────────────
+        if tool_defs:
+            td_text = "# Tools\n" + "\n".join(
+                f"- **{t.get('name', '?')}**: {t.get('description', '')}"
+                for t in tool_defs
+            )
+            ctx.system_parts.append(td_text)
+
+        # [6] 记忆注入（群聊感知 / 私聊）───────
+        if user_id or (event and getattr(event, "chat_id", None)):
+            is_group = False
+            mentions: list[str] = []
+            if event:
+                is_group = getattr(event, "is_group_chat", False)
+                mentions = getattr(event, "mentions", []) or []
+
+            if is_group:
+                memory_block = await self.group_injector.inject_for_mentions(
+                    mentioned_user_ids=mentions,
+                    agent_profile=agent_profile,
+                )
+            else:
+                memory_block = await self.injector.build_injection(
+                    user_id, agent_profile
+                )
+
+            if memory_block:
+                ctx.system_parts.append(memory_block)
+
+        # [7] C3: 辩证用户画像注入（Phase 三角-C）——————
+        #     Zone 2 位置 7，紧贴 memories 之后
+        if user_id and agent_profile and self._llm:
+            try:
+                from ..memory.profile_builder import ProfileBuilder
+                builder = ProfileBuilder(self._llm, self.backend)
+                profile_block = await builder.get_profile_injection(
+                    user_id, agent_profile,
+                )
+                if profile_block:
+                    ctx.system_parts.append(profile_block)
+            except Exception as e:
+                import logging
+                logging.getLogger("shepherd.context").debug(
+                    f"画像注入跳过 (agent={agent_profile}): {e}"
+                )
+
+        # [8] Flow Enforcer 指令（需求单、coding-flow 等）──
+        #     Zone 2 位置 8，需求确认后相对稳定
+        #     v1.2: 不再消费清空 — Gateway 每次 on_msg 统一 set_flow_instructions()
+        #     Not consumed here: Gateway is responsible for re-setting each message.
+        if self._flow_instructions_text:
+            ctx.system_parts.append(self._flow_instructions_text)
+
+        # [9] 共享记忆游标信号（v1.2）────────────
+        if agent_profile and self.db_path:
+            try:
+                shared_block = self._inject_shared_signals(agent_profile)
+                if shared_block:
+                    ctx.system_parts.append(shared_block)
+            except Exception as e:
+                import logging
+                logging.getLogger("shepherd.context").warning(
+                    f"共享记忆注入失败 (agent={agent_profile}): {e}"
+                )
+
+        # Zone 2→3 分隔 · Environment → Task
+        ctx.system_parts.append(
+            "\n---\n"
+            "## ═══ Zone 3: 你要做什么 · Task ═══\n"
+            "---\n"
+        )
+
+        # ═══════════════════════════════════════════════════════════
+        # Zone 3: 你要做什么 · Task（稳定度 ★☆☆☆☆）
+        # ═══════════════════════════════════════════════════════════
+
+        # [10] 共享感知信号（Phase 6）──────────────
+        if self._perceived_signals_text:
+            ctx.system_parts.append(self._perceived_signals_text)
+            self._perceived_signals_text = ""  # consumed
+
+        # ── 对话历史 ───────────────────────────
+        ctx.messages = list(history) if history else []
+
+        # ── Token 预算 + 关联感知压缩 ───────
+        usage = ctx.estimate_tokens()
+        if self.budget.should_compress(usage) and self._compressor:
+            try:
+                # 获取最新消息用于关联感知
+                latest_msg = ""
+                if event:
+                    latest_msg = getattr(event, "content", "") or ""
+                elif history:
+                    last_user = ""
+                    for m in reversed(history):
+                        if m.get("role") == "user":
+                            last_user = m.get("content", "")
+                            break
+                    latest_msg = last_user
+
+                compress_result = await self._compressor.compress_with_relevance(
+                    messages=ctx.messages,
+                    latest_message=str(latest_msg)[:500],
+                )
+                # 将压缩摘要前置到 system prompt
+                if compress_result.summary and compress_result.summary != "(too short to compress)":
+                    ctx.system_parts.insert(
+                        1,  # 放在 soul 之后
+                        f"## 历史摘要\n{compress_result.summary}",
+                    )
+                    # ② 从 ctx.messages 删除中间轮次，保留头尾原文（中间已由摘要取代）
+                    ctx.messages = _keep_head_tail_turns(ctx.messages, head=3, tail=5)
+                    # ③ 记录压缩结果（P1 context-check 用：checker 会写入 compression_batches）
+                    ctx.compression = compress_result
+            except Exception:
+                pass  # 压缩失败不影响主流程
+
+        # ── 预算快照 ────────────────────────────
+        ctx.budget = self.budget.build_snapshot(
+            session_id="",
+            system_texts=ctx.system_parts,
+            tool_defs=tool_defs,
+            dialogue=ctx.messages,
+            memory_block="",
+            skill_texts=None,
+        )
+
+        # 📐 上下文状态
+        tokens = ctx.estimate_tokens()
+        budget = self.budget.context_limit
+        pct = (tokens / budget * 100) if budget > 0 else 0
+        print(
+            f"[context] 📐 上下文: {tokens:,} tokens ({pct:.1f}% 预算)",
+            file=sys.stderr, flush=True,
+        )
+
+        return ctx
+
+    def estimate_system_tokens(self, ctx: AgentContext) -> int:
+        """估算 system prompt 部分的 token 数。"""
+        return sum(
+            self.budget.estimate_tokens(p) for p in ctx.system_parts
+        )

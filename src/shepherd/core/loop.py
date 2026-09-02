@@ -1,0 +1,481 @@
+"""Agent core loop — builds messages, calls the LLM with tools, returns the response.
+
+Supports optional audit logging via AuditLogger (injected through ToolRegistry).
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+from typing import Any
+
+from ..context.builder import AgentContext
+from ..skills.loader import SkillLoader
+from ..skills.injector import inject_skills
+from ..tools.registry import ToolRegistry
+from ..tools import (
+    read_file, write_file, terminal, web_search, send_message,
+    patch_tool, todo_tool, search_files_tool, write_signal,
+    STORY_CREATE_TOOL_DEF, STORY_ADVANCE_TOOL_DEF, STORY_COMPLETE_TOOL_DEF,
+    STORY_PROGRESS_TOOL_DEF, STORY_LIST_TOOL_DEF, STORY_VIEW_TOOL_DEF,
+    STORY_BIND_TOOL_DEF, STORY_DELETE_TOOL_DEF,
+    STORY_ARCHIVE_TOOL_DEF,
+    LIST_FLUTE_AGENTS_TOOL_DEF,
+)
+from ..tools.db_query import db_query_tool
+from ..tools.skill_view import SKILL_VIEW_TOOL_DEF
+from ..tools.skills_list import SKILLS_LIST_TOOL_DEF
+from .llm import LLM
+from ..gateway.status import APPROVAL_TOOLS, get_reporter
+
+
+def _build_registry() -> ToolRegistry:
+    """构建并注册所有内置工具 · Build a ToolRegistry with all built-in tools."""
+    registry = ToolRegistry()
+    registry.register(read_file)
+    registry.register(write_file)
+    registry.register(terminal)
+    registry.register(web_search)
+    registry.register(send_message)
+    registry.register(patch_tool)
+    registry.register(todo_tool)
+    registry.register(search_files_tool)
+    registry.register(write_signal)
+    registry.register(db_query_tool)
+    registry.register(SKILL_VIEW_TOOL_DEF)
+    registry.register(SKILLS_LIST_TOOL_DEF)
+    # ── Story tools ──
+    registry.register(STORY_CREATE_TOOL_DEF)
+    registry.register(STORY_ADVANCE_TOOL_DEF)
+    registry.register(STORY_COMPLETE_TOOL_DEF)
+    registry.register(STORY_PROGRESS_TOOL_DEF)
+    registry.register(STORY_LIST_TOOL_DEF)
+    registry.register(STORY_VIEW_TOOL_DEF)
+    registry.register(STORY_BIND_TOOL_DEF)
+    registry.register(STORY_DELETE_TOOL_DEF)
+    registry.register(STORY_ARCHIVE_TOOL_DEF)
+    registry.register(LIST_FLUTE_AGENTS_TOOL_DEF)
+    # ── Audit logging (Tier 1-3) ──
+    # 独立 audit.db，与 runtime.db（messages）物理分离；approval engine 保持 None
+    # Independent audit.db, physically separate from runtime.db (messages);
+    # approval engine stays None — audit only, no behavior change.
+    try:
+        from ..security.audit import create_audit_logger
+        registry.set_audit_logger(create_audit_logger())
+    except Exception as exc:  # pragma: no cover - audit must never block the loop
+        print(
+            f"[registry] ⚠️ audit logger init failed: {exc}",
+            file=sys.stderr, flush=True,
+        )
+    return registry
+
+
+async def agent_loop(
+    user_message: str,
+    config: dict[str, Any],
+    registry: ToolRegistry | None = None,
+    *,
+    loader: SkillLoader | None = None,
+    profile: str | None = None,
+    session_history: list[dict[str, str]] | None = None,
+    ctx: AgentContext | None = None,
+    reporter: Any = None,
+    session_id: str = "",
+) -> str:
+    """Run a multi-turn agent interaction with tool calling.
+
+    Registers the built-in tools (read_file, write_file, terminal), then
+    loops up to ``config['max_turns']``, calling the LLM and executing any
+    tool calls the model returns.  When the model emits text without tool
+    calls the loop stops and the text is returned.
+
+    Audit logging (Tier 2 + Tier 3) is performed if an AuditLogger is
+    available through the registry.
+
+    Args:
+        user_message: The user input read from stdin.
+        config: Parsed config.yaml as a dict (model, base_url, max_turns, etc.).
+        registry: Optional ToolRegistry.  If not provided, a new one is
+            created and populated with the built-in tools.
+        loader: Optional SkillLoader pre-loaded with skills.  When provided,
+            matching skills are injected into the system prompt before the
+            first LLM call.
+        session_history: Optional list of previous messages (each with
+            ``role`` and ``content`` keys) to prepend before the current
+            user message, for session resumption.
+        ctx: Optional AgentContext from ContextBuilder.build(). When
+            provided, ``ctx.full_system`` is used as the system prompt
+            (bypassing internal SOUL/skill loading) and ``ctx.messages``
+            is prepended as history.
+
+    Returns:
+        The LLM's final text response.
+    """
+    # Set up tool registry
+    if registry is None:
+        registry = _build_registry()
+    if session_id:
+        registry.set_session_id(session_id)
+
+    llm = LLM.from_merged_config(config, profile)
+
+    # ── ContextBuilder path (memory + group-aware injection) ──
+    if ctx is not None:
+        system_prompt = ctx.full_system if ctx.full_system else None
+        messages: list[dict[str, Any]] = list(ctx.messages) if ctx.messages else []
+        injected_names: set[str] = ctx.loaded_skills
+    else:
+        # ── Legacy path: SOUL + skill injection ──
+        soul_md = _load_soul(profile)
+        if soul_md:
+            print(f"Loaded soul: {len(soul_md)} chars for {profile}")
+
+        # Match and inject skills into the system prompt
+        system_prompt: str | None = None
+        injected_names: set[str] = set()
+        if loader is not None:
+            # With agentskills.io standard, skills are activated by the LLM
+            # (via skill_view tool) rather than trigger-word matching.
+            # Inject the catalog so the agent knows what's available.
+            catalog_skills = loader.list_skills()
+            if catalog_skills:
+                catalog_text = "## 可用技能\n\n"
+                for s in catalog_skills:
+                    catalog_text += f"- **{s.name}**: {s.description}\n"
+                system_prompt = catalog_text
+
+        # SOUL goes FIRST — before skills, so agent knows who it is
+        if soul_md:
+            if system_prompt:
+                system_prompt = soul_md + "\n\n" + system_prompt
+            else:
+                system_prompt = soul_md
+
+        messages: list[dict[str, Any]] = []
+
+        # Prepend previous session messages (if resuming)
+        if session_history:
+            for msg in session_history:
+                messages.append({
+                    "role": msg["role"],
+                    "content": [{"type": "text", "text": msg["content"]}],
+                })
+
+    messages.append(
+        {"role": "user", "content": [{"type": "text", "text": user_message}]},
+    )
+
+    max_turns: int = config.get("runtime", {}).get("max_turns", config.get("max_turns", 10))
+    tool_counts: dict[str, int] = {}
+    empty_input_strikes: dict[str, int] = {}  # 退避：连续空 input 计数
+    empty_retry_used: bool = False  # 空返回一次性重试标记：一轮对话只重试一次
+    content: str = ""  # 防御：max_turns 为 0 时循环不执行，确保 content 有定义
+    audit = getattr(registry, "_audit_logger", None)
+    session_id = getattr(registry, "_session_id", "")
+    # model 在 merged config 里是 dict（{default, provider, ...}），取 default 字符串
+    # model is a dict in merged config — extract the model name string.
+    _model_cfg = config.get("model", "unknown")
+    model_name = (
+        _model_cfg.get("default", "unknown")
+        if isinstance(_model_cfg, dict)
+        else _model_cfg
+    )
+    _reporter = reporter or get_reporter()
+
+    # ── P1 context integrity check (model-visible means logged) ──
+    # 每次 llm.chat() 前捕获模型将看到的上下文并与日志对比（非阻断）
+    # Non-blocking: any failure only prints a warning, never affects the loop.
+    _context_checker = None
+    if audit and session_id:
+        try:
+            from ..context.checker import ContextChecker
+            _context_checker = ContextChecker(audit_logger=audit)
+        except Exception as exc:  # pragma: no cover
+            print(
+                f"[context-check] ⚠️ checker init failed: {exc}",
+                file=sys.stderr, flush=True,
+            )
+    _tool_schemas = registry.get_schemas()
+
+    for _turn in range(max_turns):
+        turn_start = time.time()
+
+        # ── P1 捕获点：llm.chat() 前对比模型上下文与日志 ──
+        # Capture point: compare model-visible context against the log.
+        if _context_checker is not None:
+            try:
+                _context_checker.check_before_chat(
+                    session_id=session_id,
+                    turn=_turn + 1,
+                    messages=messages,
+                    system_prompt=system_prompt,
+                    tools=_tool_schemas,
+                    user_message=user_message,
+                    ctx=ctx,
+                )
+            except Exception as exc:  # pragma: no cover
+                print(
+                    f"[context-check] ⚠️ check failed: {exc}",
+                    file=sys.stderr, flush=True,
+                )
+
+        result = await llm.chat(
+            messages,
+            tools=_tool_schemas,
+            system=system_prompt,
+        )
+        turn_latency_ms = (time.time() - turn_start) * 1000
+
+        content: str = result["content"]
+        tool_calls: list[dict[str, Any]] = result["tool_calls"]
+
+        # 逐轮日志：turn / content 长度 / tool_calls 数量 / 工具名
+        _tool_names = [tc["name"] for tc in tool_calls]
+        print(
+            f"[loop] turn {_turn + 1}: content_len={len(content or '')}, "
+            f"tool_calls={len(tool_calls)}"
+            + (f" ({', '.join(_tool_names)})" if _tool_names else "")
+            + f", latency={turn_latency_ms:.0f}ms",
+            flush=True,
+        )
+
+        # Estimate token counts (Anthropic API returns usage when available)
+        tokens_in = result.get("usage", {}).get("input_tokens", 0)
+        tokens_out = result.get("usage", {}).get("output_tokens", 0)
+
+        # Tier 3: metrics per turn
+        if audit:
+            audit.log_metrics(
+                session_id=session_id,
+                turn_number=_turn + 1,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                latency_ms=turn_latency_ms,
+                tool_calls_count=len(tool_calls),
+                model_name=model_name,
+            )
+
+        if tool_calls:
+            # Tier 2: decision audit — tool choice
+            if audit:
+                tool_names = [tc["name"] for tc in tool_calls]
+                decision_summary = (
+                    f"Turn {_turn + 1}: chose tool(s) {', '.join(tool_names)}"
+                )
+                if content:
+                    decision_summary = f"{content[:200]} | {decision_summary}"
+                audit.log_decision(
+                    session_id=session_id,
+                    turn_number=_turn + 1,
+                    decision_type="tool_choice",
+                    summary=decision_summary,
+                    context_snapshot=content[:2000] if content else "",
+                    model_name=model_name,
+                )
+
+            # Build assistant message with text (if any) and tool-use blocks
+            assistant_blocks: list[dict[str, Any]] = []
+            if content:
+                assistant_blocks.append({"type": "text", "text": content})
+            for tc in tool_calls:
+                assistant_blocks.append({
+                    "type": "tool_use",
+                    "id": tc["id"],
+                    "name": tc["name"],
+                    "input": tc["input"],
+                })
+            messages.append({"role": "assistant", "content": assistant_blocks})
+
+            # Execute each tool and collect results
+            tool_result_blocks: list[dict[str, Any]] = []
+            for tc in tool_calls:
+                tool_start = time.time()
+                tc_input = tc.get("input", {})
+                tc_name = tc["name"]
+                
+                # Guard: DeepSeek 间歇性返回空 input → 退避重试
+                # 但全可选参数的工具（如 story_list）允许 input={}
+                # 只拦截有 required 参数但 input 为空/缺失的情况
+                if not isinstance(tc_input, dict):
+                    # input 完全不是 dict（None、string 等）→ 拦截
+                    empty_input_strikes[tc_name] = empty_input_strikes.get(tc_name, 0) + 1
+                    strike = empty_input_strikes[tc_name]
+                    if strike >= 3:
+                        tool_output = (
+                            f"FATAL: tool '{tc_name}' called with non-dict input {strike} times in a row. "
+                            f"Stop retrying this tool. Use a different approach or ask the user for help."
+                        )
+                        print(f"[tool] 🛑 '{tc_name}' non-dict input ×{strike} — hard stop", flush=True)
+                    else:
+                        tool_output = (
+                            f"Error: tool '{tc_name}' called with invalid input type (expected dict, got {type(tc_input).__name__}). "
+                            f"Please retry with proper parameters."
+                        )
+                        print(f"[tool] ⚠️ '{tc_name}' invalid input type — asking LLM to retry", flush=True)
+                elif not tc_input:
+                    # input 是空 dict {}：检查工具是否有 required 参数
+                    tool_def = registry._tools.get(tc_name, {})
+                    required_params = tool_def.get("input_schema", {}).get("required", [])
+                    if required_params:
+                        # 有必填参数但 input 为空 → 拦截
+                        empty_input_strikes[tc_name] = empty_input_strikes.get(tc_name, 0) + 1
+                        strike = empty_input_strikes[tc_name]
+                        if strike >= 3:
+                            tool_output = (
+                                f"FATAL: tool '{tc_name}' called with empty input {strike} times in a row. "
+                                f"Required: {', '.join(required_params)}. "
+                                f"Stop retrying this tool. Use a different approach or ask the user for help."
+                            )
+                            print(f"[tool] 🛑 '{tc_name}' empty input ×{strike} (required: {required_params}) — hard stop", flush=True)
+                        elif strike >= 2:
+                            tool_output = (
+                                f"WARNING: tool '{tc_name}' called with empty input again (attempt #{strike}). "
+                                f"You MUST provide: {', '.join(required_params)}. Check the tool schema with skill_view."
+                            )
+                            print(f"[tool] ⚠️ '{tc_name}' empty input ×{strike} — escalated warning", flush=True)
+                        else:
+                            tool_output = (
+                                f"Error: tool '{tc_name}' called with empty/missing input. "
+                                f"Required parameters: {', '.join(required_params)}. Please retry with proper parameters."
+                            )
+                            print(f"[tool] ⚠️ '{tc_name}' called with empty input — asking LLM to retry", flush=True)
+                    else:
+                        # 全可选参数工具，{} 是合法调用 → 正常执行
+                        empty_input_strikes[tc_name] = 0
+                        _reporter.tool_called(tc_name, {}, force=tc_name in APPROVAL_TOOLS)
+                        tool_output = await registry.execute(tc_name, {})
+                        tool_elapsed = (time.time() - tool_start) * 1000
+                        tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
+                        _reporter.tool_done(tc_name, {}, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
+                else:
+                    empty_input_strikes[tc_name] = 0  # 成功则重置
+                    _reporter.tool_called(tc_name, tc_input, force=tc_name in APPROVAL_TOOLS)
+                    tool_output = await registry.execute(tc_name, tc_input)
+                    tool_elapsed = (time.time() - tool_start) * 1000
+                    tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
+                    _reporter.tool_done(tc_name, tc_input, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
+                tool_result_blocks.append({
+                    "type": "tool_result",
+                    "tool_use_id": tc["id"],
+                    "content": tool_output,
+                })
+            messages.append({"role": "user", "content": tool_result_blocks})
+            continue
+
+        # No tool calls — return the text response
+        # 空返回重试：DeepSeek 间歇性返回空 content + 无 tool_calls
+        # 一轮对话只重试一次（continue 复用循环体重新调 LLM），避免无限循环
+        if not content and not empty_retry_used:
+            empty_retry_used = True
+            print(
+                f"[loop] 🔁 empty response at turn {_turn + 1} — retrying once",
+                flush=True,
+            )
+            continue
+
+        # Tier 2: final text response
+        if audit and content:
+            audit.log_decision(
+                session_id=session_id,
+                turn_number=_turn + 1,
+                decision_type="text_response",
+                summary=content[:500],
+                model_name=model_name,
+            )
+
+        _print_tool_summary(tool_counts)
+        if not content:
+            print(
+                f"[loop] ⚠️ exit=empty_content at turn {_turn + 1}: "
+                f"LLM returned empty text with no tool calls (after retry)",
+                flush=True,
+            )
+        return content
+
+    # Max turns exhausted — return whatever content we have
+    _print_tool_summary(tool_counts)
+    if not content:
+        print(
+            f"[loop] ⚠️ exit=max_turns_exhausted: "
+            f"{max_turns} turns used, content still empty",
+            flush=True,
+        )
+    return content
+
+
+async def agent_loop_with_audit(
+    user_message: str,
+    config: dict[str, Any],
+    registry: ToolRegistry | None = None,
+    *,
+    loader: SkillLoader | None = None,
+    profile: str | None = None,
+    session_history: list[dict[str, str]] | None = None,
+    ctx: AgentContext | None = None,
+    reporter: Any = None,
+    session_id: str = "",
+) -> tuple[str, list[Any]]:
+    """Run the agent loop and also return the tool call audit trail.
+
+    Same behavior as :func:`agent_loop`, but additionally returns the list of
+    ``ToolCallRecord`` objects collected during this run, so that
+    ``PostLoopGuard`` can cross-validate the response against the flow
+    manifest's required tool calls.
+
+    Returns:
+        (response_text, audit_trail): LLM 回复 + ToolCallRecord 列表
+    """
+    if registry is None:
+        registry = _build_registry()
+    if session_id:
+        registry.set_session_id(session_id)
+
+    content = await agent_loop(
+        user_message,
+        config,
+        registry=registry,
+        loader=loader,
+        profile=profile,
+        session_history=session_history,
+        ctx=ctx,
+        reporter=reporter,
+        session_id=session_id,
+    )
+    return content, registry.get_tool_call_records()
+
+
+def _print_tool_summary(counts: dict[str, int]) -> None:
+    """Print a summary of tool invocations to stderr."""
+    if not counts:
+        print("[shepherd] No tools were used.", file=sys.stderr)
+        return
+    total = sum(counts.values())
+    parts = [f"{name}: {n}" for name, n in sorted(counts.items())]
+    print(
+        f"[shepherd] Tools used ({total} total): " + ", ".join(parts),
+        file=sys.stderr,
+    )
+
+
+def _load_soul(profile: str | None) -> str:
+    """Load soul.md for *profile* from standard locations.
+
+    Search order:
+      1. <cwd>/soul.md
+      2. ~/.shepherd/profiles/<profile>/soul.md
+    """
+    import os
+    candidates = [os.path.join(os.getcwd(), "soul.md")]
+    if profile:
+        candidates.append(
+            os.path.expanduser(f"~/.shepherd/profiles/{profile}/soul.md")
+        )
+
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r") as f:
+                    return f.read().strip()
+            except Exception:
+                pass
+    return ""

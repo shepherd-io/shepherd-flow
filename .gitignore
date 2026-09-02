@@ -1,0 +1,40 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+src/shepherd.egg-info/
+.eggs/
+*.egg
+dist/
+build/
+
+# Testing
+.pytest_cache/
+.pytest-cache/
+
+# Runtime
+*.db
+shepherd.db
+logs/
+
+# Credentials (JSON)
+feishu-creds*.json
+
+# IDE / Editor
+.vscode/
+.idea/
+.cursor/
+.codex/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Hermes runtime state (if agent runs inside this checkout)
+.hermes/
+
+# Backup files (pre-edit safety snapshots)
+*.bak-*

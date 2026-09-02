@@ -1,0 +1,43 @@
+# shared-memory-read-flow — 共享记忆读取流程
+#
+# 触发条件：用户说「从共享层看一下」「其他羊知道吗」等
+# 核心保证：Agent 只能汇报实际读取到的信号，禁止编造
+#
+# 验收标准：
+#   - 从共享感知上下文获取信号
+#   - 只汇报实际存在的数据
+#   - 无信号时如实告知
+
+name: shared-memory-read-flow
+version: "1.0.0"
+type: process
+description: >
+  从共享感知层查询信号并汇报给用户。
+  只能汇报实际读取到的内容，禁止编造不存在的数据。
+maturity: stable
+
+parameters:
+  - name: query
+    type: string
+    required: false
+    default: ""
+    description: 查询关键词（可选）
+
+steps:
+  - id: step1
+    name: 查询共享信号
+    assignee: agent:current
+    action: >
+      从上下文中的 [Shared Context — 来自共享感知] 段落获取已有信号。
+      如果没有相关信号，告知用户「共享层暂无相关信号」。
+      禁止编造不存在的数据。
+    checkpoint:
+      - "reported 不为空"
+    output:
+      reported: "汇报给用户的文本"
+      signal_count: "找到的信号数量"
+
+exception_handlers:
+  - on: step1
+    action: skip
+    fallback: "共享层查询无结果"

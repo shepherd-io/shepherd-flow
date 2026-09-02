@@ -1,0 +1,49 @@
+# shared-memory-write-flow — 共享记忆写入流程
+#
+# 触发条件：用户说「把 XXX 写入共享记忆」「通知某羊」等
+# 核心保证：Agent 必须先成功调用 write_signal 工具，才能声称写入完成
+#
+# 验收标准：
+#   - write_signal 返回值必须以 "✅" 开头
+#   - Agent 不能在工具未执行成功的情况下声称「已写入」
+
+name: shared-memory-write-flow
+version: "1.0.0"
+type: process
+description: >
+  向共享记忆层写入信号，供其他 Agent 通过共享感知发现。
+  步骤1强制调用 write_signal 工具，checkpoint 验证返回值以 "✅" 开头。
+maturity: stable
+
+parameters:
+  - name: content
+    type: string
+    required: true
+    description: 要写入共享记忆的内容
+  - name: target_agent
+    type: string
+    required: false
+    default: ""
+    description: 目标 Agent profile_id，留空则广播
+
+steps:
+  - id: step1
+    name: 写入共享信号
+    assignee: agent:current
+    action: >
+      调用 write_signal 工具：
+      - signal_type 设为 "shared_memory"
+      - summary 描述要共享的内容（从 params.content 获取）
+      - target_agent 从 params.target_agent 获取，空则广播
+    checkpoint:
+      - "status 不为空"
+      - "status 不为 Error"
+    output:
+      memory_id: "信号的 memory_id"
+      status: "ok 或 error"
+
+exception_handlers:
+  - on: step1
+    action: retry
+    max_retries: 2
+    fallback: "告知用户写入失败，请重试"

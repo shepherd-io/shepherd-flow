@@ -1,0 +1,43 @@
+name: Locales Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "locales/**"
+      - "src/shepherd/locales/**"
+      - "pyproject.toml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "locales/**"
+      - "src/shepherd/locales/**"
+      - "pyproject.toml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: locales-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  locales-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Verify i18n sync (en.yaml / zh.yaml)
+        run: python -m shepherd.locales check

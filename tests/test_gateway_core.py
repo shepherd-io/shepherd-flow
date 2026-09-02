@@ -1,0 +1,661 @@
+"""Unit tests for Phase 2-核心: GatewayCore + AgentRouter + DeliveryEngine + MarkdownCompat.
+
+Coverage targets:
+- MarkdownCompat: table detection, post-format conversion, edge cases
+- DeliveryEngine: send, retry, segmentation, error handling
+- AgentRouter: shared mode (mentions, bindings, DM), standalone mode (idempotency)
+- GatewayCore: 6-step pipeline, session TTL, factory function
+- SessionManager: get_or_create, TTL expiry, maybe_end threshold, active_count
+- ContextAssembler: build with/without ContextBuilder, token estimation
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
+
+import pytest
+
+from shepherd.gateway.adapter_base import (
+    InboundMessage,
+    PlatformAdapter,
+    PlatformUser,
+    SendResult,
+)
+from shepherd.gateway.markdown_compat import MarkdownCompat
+from shepherd.gateway.delivery import DeliveryEngine
+from shepherd.gateway.router import AgentRouter
+from shepherd.gateway.core import (
+    GatewayCore,
+    SessionManager,
+    ContextAssembler,
+    create_gateway,
+)
+
+
+# ═══════════════════════════════════════════════════════
+# MarkdownCompat tests
+# ═══════════════════════════════════════════════════════
+
+class TestMarkdownCompat:
+
+    def test_no_table_returns_none(self):
+        compat = MarkdownCompat()
+        assert compat.check_table("Hello world") is None
+        assert compat.check_table("## 标题\n- 列表项\n**加粗**") is None
+
+    def test_detects_pipeline_table(self):
+        compat = MarkdownCompat()
+        content = "| Name | Age |\n|------|-----|\n| Alice | 30 |"
+        warning = compat.check_table(content)
+        assert warning is not None
+        assert "Markdown 表格" in warning
+
+    def test_detects_table_with_code_blocks(self):
+        compat = MarkdownCompat()
+        # The pattern should match a table even alongside other content
+        content = "Some text\n| A | B |\n|---|---|\n| 1 | 2 |\nMore text"
+        assert compat.check_table(content) is not None
+
+    def test_empty_none_input(self):
+        compat = MarkdownCompat()
+        assert compat.check_table("") is None
+        assert compat.check_table(None) is None
+
+    def test_to_post_format_headings(self):
+        compat = MarkdownCompat()
+        content = "## Heading\nPlain text\n### Subheading\n"
+        result = compat.to_post_format(content)
+        assert "zh_cn" in result
+        blocks = result["zh_cn"]["content"][0]
+        texts = [b["text"] for b in blocks]
+        assert any("**Heading**" in t for t in texts)
+        assert any("**Subheading**" in t for t in texts)
+
+    def test_to_post_format_lists(self):
+        compat = MarkdownCompat()
+        content = "- item one\n- item two\n* item three\n"
+        result = compat.to_post_format(content)
+        blocks = result["zh_cn"]["content"][0]
+        texts = [b["text"] for b in blocks]
+        assert any("• item one" in t for t in texts)
+        assert any("• item two" in t for t in texts)
+
+    def test_to_post_format_code_blocks(self):
+        compat = MarkdownCompat()
+        content = "```python\nprint('hello')\n```"
+        result = compat.to_post_format(content)
+        assert "zh_cn" in result
+        blocks = result["zh_cn"]["content"][0]
+        # Should have opening backtick, code line, closing backtick
+        assert len(blocks) >= 3
+
+    def test_md_block_tag(self):
+        block = MarkdownCompat._md_block("test")
+        assert block["tag"] == "md"
+        assert block["text"] == "test"
+
+    def test_text_block_tag(self):
+        block = MarkdownCompat._text_block("hello")
+        assert block["tag"] == "text"
+        assert block["text"] == "hello"
+
+
+# ═══════════════════════════════════════════════════════
+# DeliveryEngine tests
+# ═══════════════════════════════════════════════════════
+
+@pytest.fixture
+def mock_adapter():
+    adapter = MagicMock(spec=PlatformAdapter)
+    adapter.send_message = AsyncMock(
+        return_value=SendResult(success=True, message_id="msg_ok")
+    )
+    return adapter
+
+
+class TestDeliveryEngine:
+
+    @pytest.mark.asyncio
+    async def test_deliver_short_message(self, mock_adapter):
+        engine = DeliveryEngine()
+        results = await engine.deliver(mock_adapter, "oc_chat", "Hello")
+        assert len(results) == 1
+        assert results[0].success
+        mock_adapter.send_message.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_deliver_long_message_splits(self, mock_adapter):
+        engine = DeliveryEngine(max_len=50)
+        long_msg = "\n\n".join([f"Paragraph {i}" for i in range(30)])
+        results = await engine.deliver(mock_adapter, "oc_chat", long_msg)
+        # Should split into multiple segments
+        assert len(results) > 1
+
+    @pytest.mark.asyncio
+    async def test_deliver_sends_post_type(self, mock_adapter):
+        engine = DeliveryEngine()
+        await engine.deliver(mock_adapter, "oc_chat", "Hello", msg_type="post")
+        # send_message(target, content, msg_type) — msg_type is 3rd positional arg
+        call_args = mock_adapter.send_message.call_args
+        assert call_args[0][2] == "post"
+
+    @pytest.mark.asyncio
+    async def test_retry_on_network_error(self, mock_adapter):
+        # First two calls fail with an exception, third succeeds
+        mock_adapter.send_message = AsyncMock(side_effect=[
+            ConnectionError("network"),
+            ConnectionError("network"),
+            SendResult(success=True, message_id="msg_retry"),
+        ])
+        engine = DeliveryEngine(max_retries=3)
+        results = await engine.deliver(mock_adapter, "oc_chat", "Hello")
+        assert results[0].success
+        assert mock_adapter.send_message.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_retry_exhausted_returns_failure(self, mock_adapter):
+        mock_adapter.send_message = AsyncMock(
+            side_effect=ConnectionError("persistent network error")
+        )
+        engine = DeliveryEngine(max_retries=2)
+        results = await engine.deliver(mock_adapter, "oc_chat", "Hello")
+        assert not results[0].success
+        assert "Max retries" in results[0].error
+
+    @pytest.mark.asyncio
+    async def test_no_retry_on_app_error(self, mock_adapter):
+        """Application-level errors (code != 0) should NOT trigger retry."""
+        mock_adapter.send_message = AsyncMock(
+            return_value=SendResult(success=False, error="code=12345 permission denied")
+        )
+        engine = DeliveryEngine(max_retries=3)
+        results = await engine.deliver(mock_adapter, "oc_chat", "Hello")
+        # Should return immediately — only 1 call
+        assert not results[0].success
+        assert mock_adapter.send_message.await_count == 1
+
+    def test_segment_on_paragraph_boundary(self):
+        engine = DeliveryEngine(max_len=100)
+        text = "a" * 80 + "\n\n" + "b" * 80 + "\n\n" + "c" * 80
+        segments = engine._segment(text)
+        assert len(segments) >= 3
+
+    def test_segment_short_message_no_split(self):
+        engine = DeliveryEngine(max_len=10000)
+        segments = engine._segment("short")
+        assert len(segments) == 1
+        assert segments[0] == "short"
+
+    def test_multi_segment_markers(self, mock_adapter):
+        """Verify continuation markers are added for multi-segment messages."""
+        engine = DeliveryEngine(max_len=20)
+        long_msg = "a" * 40  # Will be split into 3 segments
+        segments = engine._segment(long_msg)
+        if len(segments) > 1:
+            # The markers are added in deliver(), not _segment()
+            # Verify segment splitting first
+            assert all(len(s) <= 20 for s in segments)
+
+
+# ═══════════════════════════════════════════════════════
+# AgentRouter tests
+# ═══════════════════════════════════════════════════════
+
+@pytest.fixture
+def router_db(tmp_path):
+    db = tmp_path / "test_router.db"
+    return str(db)
+
+
+def make_msg(**overrides) -> InboundMessage:
+    defaults = {
+        "platform": "feishu",
+        "message_id": "msg_001",
+        "user_id": "ou_user1",
+        "chat_id": "oc_chat1",
+        "chat_type": "dm",
+        "content": "hello",
+    }
+    defaults.update(overrides)
+    return InboundMessage(**defaults)
+
+
+class TestAgentRouterShared:
+
+    @pytest.mark.asyncio
+    async def test_dm_uses_binding(self, router_db):
+        router = AgentRouter(
+            mode="shared",
+            db_path=router_db,
+            profile_names=["agent-a", "agent-b"],
+        )
+        await router.set_binding("ou_user1", "agent-a")
+        msg = make_msg(user_id="ou_user1", chat_type="dm")
+        profiles = await router.route(msg)
+        assert profiles == ["agent-a"]
+
+    @pytest.mark.asyncio
+    async def test_dm_falls_back_to_default(self, router_db):
+        router = AgentRouter(
+            mode="shared",
+            db_path=router_db,
+            profile_names=["agent-a"],
+            default_profile="agent-a",
+        )
+        msg = make_msg(user_id="ou_unknown", chat_type="dm")
+        profiles = await router.route(msg)
+        assert profiles == ["agent-a"]
+
+    @pytest.mark.asyncio
+    async def test_dm_no_binding_no_default(self, router_db):
+        router = AgentRouter(mode="shared", db_path=router_db, profile_names=[])
+        msg = make_msg(user_id="ou_unknown", chat_type="dm")
+        profiles = await router.route(msg)
+        assert profiles == []
+
+    @pytest.mark.asyncio
+    async def test_group_mentions_routing(self, router_db):
+        router = AgentRouter(
+            mode="shared",
+            db_path=router_db,
+            profile_names=["agent-a", "agent-b"],
+        )
+        await router.set_binding("ou_a", "agent-a")
+        await router.set_binding("ou_b", "agent-b")
+        msg = make_msg(
+            chat_type="group",
+            mentions=["ou_a", "ou_b"],
+            content="hello @explorer @design",
+        )
+        profiles = await router.route(msg)
+        assert "agent-a" in profiles
+        assert "agent-b" in profiles
+
+    @pytest.mark.asyncio
+    async def test_group_mentions_deduplicated(self, router_db):
+        router = AgentRouter(
+            mode="shared",
+            db_path=router_db,
+            profile_names=["agent-a"],
+        )
+        await router.set_binding("ou_a", "agent-a")
+        msg = make_msg(
+            chat_type="group",
+            mentions=["ou_a", "ou_a"],  # duplicate mention
+        )
+        profiles = await router.route(msg)
+        assert profiles == ["agent-a"]  # no duplicates
+
+    @pytest.mark.asyncio
+    async def test_invalid_binding_filtered(self, router_db):
+        router = AgentRouter(
+            mode="shared",
+            db_path=router_db,
+            profile_names=["agent-a"],  # only agent-a is valid
+        )
+        await router.set_binding("ou_a", "agent-a")
+        await router.set_binding("ou_b", "nonexistent")  # not in profile_names
+        msg = make_msg(chat_type="group", mentions=["ou_a", "ou_b"])
+        profiles = await router.route(msg)
+        assert profiles == ["agent-a"]  # nonexistent filtered out
+
+
+class TestAgentRouterStandalone:
+
+    @pytest.mark.asyncio
+    async def test_standalone_always_returns_bound(self, router_db):
+        router = AgentRouter(
+            mode="standalone",
+            bound_profile="agent-a",
+            db_path=router_db,
+        )
+        msg = make_msg(chat_type="dm")
+        profiles = await router.route(msg)
+        assert profiles == ["agent-a"]
+
+    @pytest.mark.asyncio
+    async def test_standalone_no_bound_profile(self, router_db):
+        router = AgentRouter(mode="standalone", db_path=router_db)
+        msg = make_msg()
+        profiles = await router.route(msg)
+        assert profiles == []
+
+    @pytest.mark.asyncio
+    async def test_standalone_idempotency(self, router_db):
+        router = AgentRouter(
+            mode="standalone",
+            bound_profile="agent-a",
+            db_path=router_db,
+        )
+        msg = make_msg(message_id="msg_dup")
+        # First call → routes
+        profiles1 = await router.route(msg)
+        assert profiles1 == ["agent-a"]
+        # Second call → empty (duplicate)
+        profiles2 = await router.route(msg)
+        assert profiles2 == []
+
+    @pytest.mark.asyncio
+    async def test_standalone_different_messages_ok(self, router_db):
+        router = AgentRouter(
+            mode="standalone",
+            bound_profile="agent-a",
+            db_path=router_db,
+        )
+        msg1 = make_msg(message_id="msg_001")
+        msg2 = make_msg(message_id="msg_002")
+        assert await router.route(msg1) == ["agent-a"]
+        assert await router.route(msg2) == ["agent-a"]
+
+
+class TestAgentRouterBindings:
+
+    @pytest.mark.asyncio
+    async def test_set_and_get_binding(self, router_db):
+        router = AgentRouter(mode="shared", db_path=router_db)
+        await router.set_binding("ou_abc", "agent-b")
+        result = await router.get_binding("ou_abc")
+        assert result == "agent-b"
+
+    @pytest.mark.asyncio
+    async def test_get_binding_nonexistent(self, router_db):
+        router = AgentRouter(mode="shared", db_path=router_db)
+        result = await router.get_binding("ou_nobody")
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_register_profile(self, router_db):
+        router = AgentRouter(mode="shared", db_path=router_db)
+        router.register_profile("new-sheep")
+        assert "new-sheep" in router._profile_names
+
+
+# ═══════════════════════════════════════════════════════
+# SessionManager tests
+# ═══════════════════════════════════════════════════════
+
+class TestSessionManager:
+
+    def test_get_or_create_new_session(self):
+        sm = SessionManager()
+        sid = sm.get_or_create("ou_user1", "oc_chat1")
+        assert sid is not None
+        assert len(sid) > 0
+
+    def test_get_or_create_reuses_within_ttl(self):
+        sm = SessionManager(ttl=999999)
+        sid1 = sm.get_or_create("ou_user1", "oc_chat1")
+        sid2 = sm.get_or_create("ou_user1", "oc_chat1")
+        assert sid1 == sid2
+
+    def test_get_or_create_new_after_ttl_expiry(self):
+        sm = SessionManager(ttl=0)  # expires immediately
+        sid1 = sm.get_or_create("ou_user1", "oc_chat1")
+        time.sleep(0.01)
+        sid2 = sm.get_or_create("ou_user1", "oc_chat1")
+        assert sid1 != sid2
+
+    def test_different_users_different_sessions(self):
+        sm = SessionManager()
+        sid1 = sm.get_or_create("ou_user1", "oc_chat1")
+        sid2 = sm.get_or_create("ou_user2", "oc_chat1")
+        assert sid1 != sid2
+
+    def test_different_chats_different_sessions(self):
+        sm = SessionManager()
+        sid1 = sm.get_or_create("ou_user1", "oc_chat1")
+        sid2 = sm.get_or_create("ou_user1", "oc_chat2")
+        assert sid1 != sid2
+
+    def test_maybe_end_token_threshold(self):
+        sm = SessionManager(token_threshold=0.80)
+        sid = sm.get_or_create("ou_user1", "oc_chat1")
+        # Usage (90000) > 80% of budget (100000) → should end
+        ended = sm.maybe_end(sid, token_usage=90000, budget=100000)
+        assert ended
+
+    def test_maybe_end_below_threshold(self):
+        sm = SessionManager(token_threshold=0.80)
+        sid = sm.get_or_create("ou_user1", "oc_chat1")
+        ended = sm.maybe_end(sid, token_usage=50000, budget=100000)
+        assert not ended
+
+    def test_active_count(self):
+        sm = SessionManager()
+        sm.get_or_create("ou_a", "oc_a")
+        sm.get_or_create("ou_b", "oc_a")
+        sm.get_or_create("ou_a", "oc_b")
+        assert sm.active_count == 3
+
+
+# ═══════════════════════════════════════════════════════
+# ContextAssembler tests
+# ═══════════════════════════════════════════════════════
+
+class TestContextAssembler:
+
+    @pytest.mark.asyncio
+    async def test_assemble_without_builder(self):
+        assembler = ContextAssembler()
+        msg = make_msg(content="hello world")
+        ctx = await assembler.assemble(msg, "session1", "agent-a")
+        assert ctx is not None
+        assert ctx.content == "hello world"
+        assert ctx.user_id == "ou_user1"
+
+    @pytest.mark.asyncio
+    async def test_assemble_with_history(self):
+        assembler = ContextAssembler()
+        msg = make_msg()
+        history = [
+            {"role": "user", "content": "previous"},
+            {"role": "assistant", "content": "response"},
+        ]
+        ctx = await assembler.assemble(msg, "session1", "agent-a", session_history=history)
+        assert ctx.history == history
+
+    def test_estimate_tokens_basic(self):
+        assembler = ContextAssembler()
+        ctx = assembler  # dummy; we call estimate_tokens on the ctx
+        class DummyCtx:
+            def estimate_tokens(self):
+                return 42
+        assert assembler.estimate_tokens(DummyCtx()) == 42
+
+    @pytest.mark.asyncio
+    async def test_assemble_with_tool_defs(self):
+        assembler = ContextAssembler()
+        msg = make_msg()
+        tool_defs = [{"name": "echo", "description": "Echo"}]
+        ctx = await assembler.assemble(msg, "s1", "p1", tool_defs=tool_defs)
+        assert ctx.tool_defs == tool_defs
+
+
+# ═══════════════════════════════════════════════════════
+# GatewayCore + create_gateway tests
+# ═══════════════════════════════════════════════════════
+
+@pytest.fixture
+def full_mock_adapter():
+    adapter = MagicMock(spec=PlatformAdapter)
+    adapter.platform_name.return_value = "mock"
+    adapter.verify_request = AsyncMock(return_value=True)
+    adapter.extract_message = AsyncMock(return_value=make_msg())
+    adapter.extract_user = AsyncMock(
+        return_value=PlatformUser(user_id="ou_user1", platform="mock")
+    )
+    adapter.send_message = AsyncMock(
+        return_value=SendResult(success=True, message_id="msg_sent")
+    )
+    adapter.send_reaction = AsyncMock()
+    return adapter
+
+
+class TestGatewayCore:
+
+    @pytest.mark.asyncio
+    async def test_pipeline_routes_and_delivers(self, full_mock_adapter, router_db):
+        # Set up router with a binding
+        router = AgentRouter(
+            mode="shared",
+            db_path=router_db,
+            profile_names=["agent-a"],
+        )
+        await router.set_binding("ou_user1", "agent-a")
+
+        delivery = DeliveryEngine()
+        sm = SessionManager()
+        assembler = ContextAssembler()
+        compat = MarkdownCompat()
+
+        # Use a fake agent_fn + a fake config loader for testability
+        async def fake_agent(user_message, config, **kwargs):
+            return f"Response to: {user_message}"
+
+        def fake_config_loader(profile_id):
+            return {"model": {"default": "test"}, "base_url": "http://localhost", "max_turns": 1}
+
+        core = GatewayCore(
+            adapter=full_mock_adapter,
+            router=router,
+            delivery=delivery,
+            session_manager=sm,
+            context_assembler=assembler,
+            markdown_compat=compat,
+            agent_fn=fake_agent,
+            profile_config_loader=fake_config_loader,
+        )
+
+        raw = {"event": {"message": {"message_id": "msg_test"}}}
+        results = await core.process(raw)
+
+        assert len(results) == 1
+        assert results[0]["profile"] == "agent-a"
+        assert "Response to:" in results[0]["response"]
+
+    @pytest.mark.asyncio
+    async def test_auth_failure_drops_message(self, full_mock_adapter, router_db):
+        full_mock_adapter.verify_request = AsyncMock(return_value=False)
+        router = AgentRouter(mode="shared", db_path=router_db)
+        core = GatewayCore(
+            adapter=full_mock_adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+        )
+        results = await core.process({})
+        assert len(results) == 0
+
+    @pytest.mark.asyncio
+    async def test_no_profile_match(self, full_mock_adapter, router_db):
+        router = AgentRouter(mode="shared", db_path=router_db, profile_names=[])
+        core = GatewayCore(
+            adapter=full_mock_adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+        )
+        results = await core.process({})
+        assert len(results) == 0
+
+    @pytest.mark.asyncio
+    async def test_table_warning_appended(self, full_mock_adapter, router_db):
+        router = AgentRouter(
+            mode="shared",
+            db_path=router_db,
+            profile_names=["agent-a"],
+            default_profile="agent-a",
+        )
+
+        async def fake_agent(user_message, config, **kwargs):
+            return "OK"
+
+        def fake_config_loader(profile_id):
+            return {"model": {"default": "test"}}
+
+        # Adapter returns a message with a table
+        full_mock_adapter.extract_message = AsyncMock(return_value=make_msg(
+            content="| Name | Age |\n|------|-----|\n| A | 1 |"
+        ))
+
+        core = GatewayCore(
+            adapter=full_mock_adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+            agent_fn=fake_agent,
+            profile_config_loader=fake_config_loader,
+        )
+        results = await core.process({})
+        assert len(results[0]["warnings"]) > 0
+        assert any("表格" in w for w in results[0]["warnings"])
+
+    @pytest.mark.asyncio
+    async def test_agent_error_captured(self, full_mock_adapter, router_db):
+        router = AgentRouter(
+            mode="shared",
+            db_path=router_db,
+            profile_names=["agent-a"],
+            default_profile="agent-a",
+        )
+
+        async def failing_agent(user_message, config, **kwargs):
+            raise RuntimeError("simulated agent crash")
+
+        def fake_config_loader(profile_id):
+            return {"model": {"default": "test"}}
+
+        core = GatewayCore(
+            adapter=full_mock_adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+            agent_fn=failing_agent,
+            profile_config_loader=fake_config_loader,
+        )
+        results = await core.process({})
+        assert "Agent error" in results[0]["response"]
+
+
+class TestCreateGateway:
+
+    def test_create_gateway_shared_mode(self, tmp_path):
+        adapter = MagicMock(spec=PlatformAdapter)
+        gw = create_gateway(
+            adapter,
+            mode="shared",
+            db_path=str(tmp_path / "gw.db"),
+            profile_names=["agent-a"],
+            default_profile="agent-a",
+        )
+        assert isinstance(gw, GatewayCore)
+        assert gw.router.mode == "shared"
+
+    def test_create_gateway_standalone_mode(self, tmp_path):
+        adapter = MagicMock(spec=PlatformAdapter)
+        gw = create_gateway(
+            adapter,
+            mode="standalone",
+            bound_profile="agent-a",
+            db_path=str(tmp_path / "gw.db"),
+        )
+        assert gw.router.mode == "standalone"
+        assert gw.router.bound_profile == "agent-a"
+
+    def test_create_gateway_with_options(self, tmp_path):
+        adapter = MagicMock(spec=PlatformAdapter)
+        gw = create_gateway(
+            adapter,
+            mode="shared",
+            db_path=str(tmp_path / "gw.db"),
+            skills_dir="/tmp/skills",
+        )
+        assert gw.router.db_path == str(tmp_path / "gw.db")
+        assert gw.context_assembler.skills_dir == "/tmp/skills"

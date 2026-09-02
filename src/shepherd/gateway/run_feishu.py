@@ -1,0 +1,1745 @@
+#!/usr/bin/env python3
+"""Shepherd Gateway — Feishu WebSocket (Phase 2-4 complete pipeline)"""
+import concurrent.futures
+import json, os, sys, asyncio, threading, time, signal, yaml, random, queue
+from pathlib import Path
+
+# 框架 src 目录: SHEPHERD_FLOW_HOME 优先，否则按代码位置推导（开源适配，无硬编码路径）
+# 本文件位于 <root>/src/shepherd/gateway/run_feishu.py → 上溯 4 层即仓库根（paths.py 为 3 层，本文件深一层）
+_framework_root = Path(__file__).resolve().parent.parent.parent.parent
+_src_dir = os.path.join(
+    os.environ.get("SHEPHERD_FLOW_HOME", str(_framework_root)),
+    "src",
+)
+sys.path.append(_src_dir)
+
+from shepherd.paths import (  # noqa: E402
+    get_builtin_skills_dir,
+    get_memory_db_path,
+    get_runtime_db_path,
+    get_shepherd_home,
+    get_skills_dir,
+    get_workspace_path,
+)
+
+PROFILE = os.environ.get("SHEPHERD_PROFILE", "muyangren")
+SHEPHERD_HOME = get_shepherd_home()
+CREDS_FILE = os.path.join(SHEPHERD_HOME, f"feishu-creds-{PROFILE}.json")
+if not os.path.exists(CREDS_FILE):
+    CREDS_FILE = os.path.join(SHEPHERD_HOME, "feishu-creds.json")
+
+with open(CREDS_FILE) as f:
+    creds = json.load(f)
+vals = list(creds.values())
+APP_ID = vals[0]
+APP_SECRET = vals[1]
+
+from lark_oapi.core.const import FEISHU_DOMAIN
+from lark_oapi.core.json import JSON as LarkJSON
+from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
+from lark_oapi.event.callback.model.p2_card_action_trigger import (
+    P2CardActionTrigger,
+    P2CardActionTriggerResponse,
+    CallBackAction,
+    CallBackCard,
+)
+
+# ── SDK 兼容层 · SDK compat layer ──────────────────────────────────
+# 飞书「旧版交互卡片」按钮 value 以 JSON 字符串发送，回调时原样回传字符串；
+# 但 lark_oapi 的 CallBackAction 模型把 value 声明为 Dict[str, Any]，
+# 导致 SDK 反序列化阶段直接抛 UnmarshalException，on_card_action 永远不会被调用
+# （客户端表现为「目标回调服务器超时」+ 200671）。
+# 这里把 value 类型放宽为 Any，交由 _handle_card_action 兼容 dict/str 两种形态。
+from typing import Any
+
+CallBackAction._types["value"] = Any
+from lark_oapi.ws import Client
+
+from shepherd.gateway.feishu_adapter import FeishuAdapter
+from shepherd.gateway.core import create_gateway
+from shepherd.gateway.status import StatusReporter
+from shepherd.memory_backend import ImprintBackend
+from shepherd.context.builder import ContextBuilder
+from shepherd.gateway.tool_use_enforcer import ToolUseEnforcer
+
+from shepherd.memory.gate import MemoryGate
+from shepherd.memory.capacity import CapacityManager
+from shepherd.gateway.review_agent import create_review_agent
+from shepherd.core.llm import LLM
+from shepherd.config_loader import load_profile_config
+
+# ── Create LLM callable for MemoryGate ─────────
+_profile_config = load_profile_config(PROFILE)
+_llm = LLM.from_merged_config(_profile_config, PROFILE)
+
+async def _gate_llm(messages, system=None, tools=None):
+    """Thin async wrapper around LLM.chat for MemoryGate + ReviewAgent."""
+    return await _llm.chat(messages, system=system, tools=tools)
+
+# ── Activity tracker: prevents heartbeat when tools are actively running ──
+_last_activity = time.time()
+
+# ── Session-Story binding ──
+_session_story_map: dict[str, str] = {}  # {"chat_id:user_id": story_id}
+_current_bind_context: dict[str, str] = {"chat_id": "", "user_id": ""}
+
+
+def _bind_session_story(chat_id: str, user_id: str, story_id: str) -> None:
+    """Bind session to Story."""
+    _session_story_map[f"{chat_id}:{user_id}"] = story_id
+
+
+def _get_session_story(chat_id: str, user_id: str) -> str | None:
+    """Get bound Story ID for session."""
+    return _session_story_map.get(f"{chat_id}:{user_id}")
+
+
+def _unbind_session_story(chat_id: str, user_id: str) -> str | None:
+    """Unbind session from Story. Returns old story_id."""
+    return _session_story_map.pop(f"{chat_id}:{user_id}", None)
+
+
+def _bind_fn_wrapper(story_id: str) -> None:
+    """Closure for bind_story callback — reads _current_bind_context."""
+    c = _current_bind_context
+    _bind_session_story(c["chat_id"], c["user_id"], story_id)
+
+
+def _unbind_fn_wrapper() -> str | None:
+    """Closure for bind_story callback — reads _current_bind_context."""
+    c = _current_bind_context
+    return _unbind_session_story(c["chat_id"], c["user_id"])
+
+
+def _build_story_context(story_id: str) -> str | None:
+    """Build context injection text for a bound Story.
+
+    design-story-lifecycle-v1.0：done ≠ archived —— done 焦点保持（可补充/复盘），
+    archived 才真正终结话题。done 焦点注入标注而非返回 None（不再自动解绑）。
+    """
+    from shepherd.flow.db import get_story, get_story_phases, ensure_schema
+    ensure_schema()
+    try:
+        story = get_story(story_id)
+    except Exception:
+        return None
+    if story is None:
+        return None
+
+    # ── done 焦点：状态标注 + 引导（焦点保持，可复盘/补充或归档开新）──
+    if story.status == "done":
+        return (
+            f"【📋 当前需求单 — 已完成 (done)】\n"
+            f"story_id: {story_id}\n"
+            f"状态: {story.status}\n\n"
+            f"## 可执行操作\n"
+            f"- 继续补充/复盘/微调：直接对话即可（焦点保持，上下文完整）\n"
+            f"- 开始新任务：先 story_archive(story_id='{story_id}') 归档当前 Story"
+            f"（解绑焦点），再 story_create 创建新 Story 并 story_bind\n"
+            f"- 回顾详情: story_view(story_id='{story_id}') 或 /continue {story_id}\n"
+        )
+
+    # ── archived 焦点（防御：归档时应已解绑，此处兜底标注）──
+    if story.status == "archived":
+        return (
+            f"【📋 当前需求单 — 已归档 (archived)】\n"
+            f"story_id: {story_id}\n"
+            f"状态: {story.status}\n\n"
+            f"## 可执行操作\n"
+            f"- 继续此话题：/continue {story_id} 重新打开（archived → in_progress）\n"
+            f"- 开始新任务：story_create 创建新 Story 并 story_bind\n"
+        )
+
+    try:
+        phases = get_story_phases(story_id)
+    except Exception:
+        phases = []
+    phase_lines = "\n".join(
+        f"  {p.sequence}. [{p.status}] {p.title}" for p in phases
+    )
+    return (
+        f"【📋 当前需求单 — 继续执行】\n"
+        f"story_id: {story_id}\n"
+        f"状态: {story.status}\n\n"
+        f"## 阶段进度\n{phase_lines}\n\n"
+        f"## 操作\n"
+        f"- 当前 Phase: 找到第一个 status != 'done' 的阶段继续执行\n"
+        f"- 完成任务 → story_progress(story_id='{story_id}', ...)\n"
+        f"- 阶段完成 → story_advance(story_id='{story_id}')\n"
+        f"- 全部完成 → story_complete(story_id='{story_id}')\n"
+        f"- 解绑需求单: /new\n"
+    )
+
+# ── Wire components ────────────────────────────
+adapter = FeishuAdapter(app_id=APP_ID, app_secret=APP_SECRET)
+
+# Wire up story_bind callbacks
+from shepherd.tools.story_bind import set_bind_callbacks
+from shepherd.tools.story_delete import set_approval_deps, set_delete_context, set_locale
+from shepherd.tools.story_phase import (
+    set_advance_callbacks as story_phase_set_advance_callbacks,
+)
+from shepherd.tools.story_archive import (
+    set_archive_callbacks,
+    set_bind_context as story_archive_set_bind_context,
+    set_locale as story_archive_set_locale,
+)
+from shepherd.tools.todo_tool import set_locale as todo_set_locale
+from shepherd.gateway.flow_enforcer import (
+    FlowEnforcer,
+    Action,
+    build_flow_instruction,
+    build_checklist_instruction,
+)
+from shepherd.flow import db as flow_db
+from shepherd.flow.templates import create_phases_for_flow
+set_bind_callbacks(_bind_fn_wrapper, _unbind_fn_wrapper)
+
+# Wire up story_archive callbacks（复用同一会话绑定表 + 增加 getter）
+def _get_story_wrapper() -> str | None:
+    """Closure for story_archive getter — reads _current_bind_context."""
+    c = _current_bind_context
+    return _get_session_story(c["chat_id"], c["user_id"])
+
+set_archive_callbacks(_bind_fn_wrapper, _unbind_fn_wrapper, _get_story_wrapper)
+
+# ── story_phase 推进状态通知 · story_advance/complete status notifications ──
+# story_advance 成功/拒绝 + story_complete 成功后框架层异步发飞书告知用户
+# （不依赖 agent 自觉，参考 _notify_story_auto_created 模式）。
+def _chat_ids_for_story(story_id: str) -> list[str]:
+    """反向查找绑定了该 Story 的会话 chat_id（_session_story_map: chat_id:user_id → story_id）。
+
+    未找到时回退当前消息上下文 _current_bind_context（防漏发）。
+    """
+    chat_ids: list[str] = []
+    for key, sid in _session_story_map.items():
+        if sid == story_id:
+            chat_id = key.split(":", 1)[0]
+            if chat_id and chat_id not in chat_ids:
+                chat_ids.append(chat_id)
+    if not chat_ids:
+        c = _current_bind_context.get("chat_id", "")
+        if c:
+            chat_ids.append(c)
+    return chat_ids
+
+
+def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
+    """Story 推进状态变更通知 · Notify user on story phase/completion changes.
+
+    - advanced          → 「📋 需求 {story_id}：已推进到 Phase N · 标题」（含当前阶段）
+    - advance_rejected  → 「❌ 需求 {story_id}：推进被拒 —— 原因」
+    - completed         → 「✅ 需求 {story_id} 已完成」
+    异步发飞书不阻塞主流程；异常只打印不抛出。
+    """
+    try:
+        if kind == "advanced":
+            if data.get("all_done"):
+                msg = reporter.locales.t("story.advance_all_done", story_id=story_id)
+            else:
+                msg = reporter.locales.t(
+                    "story.advanced",
+                    story_id=story_id,
+                    phase_num=data.get("phase_num", "?"),
+                    phase_title=data.get("phase_title", ""),
+                )
+        elif kind == "advance_rejected":
+            msg = reporter.locales.t(
+                "story.advance_rejected",
+                story_id=story_id,
+                reason=data.get("reason", "unknown"),
+            )
+        elif kind == "completed":
+            msg = reporter.locales.t("story.completed", story_id=story_id)
+        else:
+            print(f"[story-notify] unknown kind: {kind}", flush=True)
+            return
+        for chat_id in _chat_ids_for_story(story_id):
+            _run_async(adapter.send_message(chat_id, msg))
+    except Exception as exc:
+        print(f"[story-notify] failed (kind={kind}, story={story_id}): {exc}", flush=True)
+
+
+story_phase_set_advance_callbacks(_send_story_advance_notify)
+
+# ── 通用审批引擎 + 飞书适配器（阶段一）· Generic approval engine + Feishu adapter ──
+# 引擎管状态机/持久化/等待；适配器管卡片渲染 + 回调翻译。
+# 卡片事件分发：value 含 shepherd_action → 走引擎；否则走旧 Story 删除逻辑（旧卡兼容）。
+from shepherd.approval.engine import ApprovalEngine, migrate_story_approvals
+from shepherd.approval.adapters import FeishuApprovalAdapter
+
+approval_engine = ApprovalEngine()
+# locale 与 reporter 对齐（当前硬编码 zh）· aligned with reporter locale
+feishu_approval_adapter = FeishuApprovalAdapter(adapter.send_message, locale="zh")
+# 幂等迁移：story_approvals → approval_requests（action='story.delete'）
+try:
+    _migrated = migrate_story_approvals()
+    if _migrated:
+        print(f"[approval] migrated {_migrated} story_approvals → approval_requests", flush=True)
+except Exception as _mig_err:
+    print(f"[approval] migration skipped: {_mig_err}", flush=True)
+
+# Wire up story_delete 审批依赖（引擎 + 适配器）· Inject approval engine + adapter
+set_approval_deps(approval_engine, feishu_approval_adapter)
+# Wire up SelfGuard 审批依赖 + 流程模式 · Inject SelfGuard approval deps (design-self-guard v1.1 §10.3)
+from shepherd.security.self_guard import set_approval_deps as self_guard_set_approval_deps, set_flow_mode as self_guard_set_flow_mode
+self_guard_set_approval_deps(approval_engine, feishu_approval_adapter)
+
+# 全局默认流程模式 · Global default flow mode（环境变量 SHEPHERD_FLOW_MODE，kanban worker 等显式指定）
+# 每个消息处理时再根据 Flow Enforcer 命中结果细化（coding-flow → DEVELOPMENT）
+self_guard_set_flow_mode(
+    os.environ.get("SHEPHERD_FLOW_MODE", "business")
+)
+
+enforcer = FlowEnforcer()
+_workspace_path = get_workspace_path(PROFILE)
+
+RUNTIME_DB_PATH = get_runtime_db_path()
+
+backend = ImprintBackend(db_path=get_memory_db_path())
+
+# ── Tool-Use Enforcement ──
+_tool_use_enforcer = ToolUseEnforcer.from_profile_config(_profile_config)
+
+# Read context config from profile
+_ctx_limit = _profile_config.get("model", {}).get("context_length", 128000)
+_compress_pct = _profile_config.get("model", {}).get("compress_threshold", 0.50)
+
+context_builder = ContextBuilder(
+    backend=backend,
+    db_path=get_memory_db_path(),
+    skills_dir=get_skills_dir(),
+    builtin_dirs=[get_builtin_skills_dir()],
+    context_limit=_ctx_limit,
+    compress_threshold=_compress_pct,
+    tool_use_enforcer=_tool_use_enforcer,
+)
+memory_gate = MemoryGate(_gate_llm, backend)
+capacity_manager = CapacityManager(backend)
+reporter = StatusReporter.create(platform="feishu", locale="zh", adapter=adapter)
+# story_delete 返回消息语言与 reporter 对齐 · align story_delete locale with reporter
+set_locale(reporter.locales.lang)
+# story_archive 返回消息语言与 reporter 对齐 · align story_archive locale with reporter
+story_archive_set_locale(reporter.locales.lang)
+# todo 工具输出语言与 reporter 对齐 · align todo tool locale with reporter
+todo_set_locale(reporter.locales.lang)
+
+# ── Review Agent: fork review every N turns ──
+_SKILLS_DIR = get_skills_dir()
+
+def _backend_getter():
+    """Return the current MemoryBackend (factory for Review Agent tools)."""
+    return backend
+
+def _skills_dir_getter():
+    """Return the skills directory path (factory for Review Agent tools)."""
+    return _SKILLS_DIR
+
+review_agent = create_review_agent(
+    llm_callable=_gate_llm,
+    backend_getter=_backend_getter,
+    skills_dir_getter=_skills_dir_getter,
+    db_path=RUNTIME_DB_PATH,
+    fallback_llm=_gate_llm,  # Fall back to current Agent's LLM
+)
+
+# Wrap reporter to track activity for heartbeat suppression
+_orig_emit = reporter.emit
+def _tracked_emit(level, message, **kwargs):
+    global _last_activity
+    _last_activity = time.time()
+    return _orig_emit(level, message, **kwargs)
+reporter.emit = _tracked_emit
+
+gateway = create_gateway(
+    adapter=adapter,
+    mode="standalone",
+    bound_profile=PROFILE,
+    db_path=get_memory_db_path(),
+    runtime_db_path=RUNTIME_DB_PATH,
+    context_builder=context_builder,
+    config_loader=load_profile_config,
+    memory_gate=memory_gate,
+    capacity_manager=capacity_manager,
+    review_agent=review_agent,
+    status_reporter=reporter,
+)
+
+
+def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
+    """Create a Story and (optionally) phases from a Flow template, return story_id.
+
+    Title/Content 分离：title = 一句话摘要（≤50 字，超长截断），
+    完整原文进 content（分开落库）。自动创建的 Story 同样遵守约束。
+
+    flow_name 非空（自动创建命中流程型 Flow，如 test-flow/ops-flow/coding-flow）
+    → 按对应 Flow 模板生成 Phase（Story 创建即有阶段，
+    story_advance 可直接推进，不再依赖 agent 自觉调 story_create(flow=...) 建 Phase）。
+    未知 Flow / 无模板 → 仍为裸 Story（不报错，由调用方兜底）。
+    """
+    flow_db.ensure_schema()
+    title = title_hint.strip() if title_hint.strip() else "未命名需求"
+    title = title[:50]
+    story = flow_db.create_story(title=title, content=title_hint, assignee=PROFILE, user_id=user_id)
+    if flow_name:
+        try:
+            create_phases_for_flow(story.id, flow_name)
+        except Exception as exc:
+            print(f"[ensure-story] phase creation failed for flow={flow_name}: {exc}", flush=True)
+    return story.id
+
+
+# ── 自动创建 Story 的流程型 Flow 集合 · Auto-Story flow set ──────────
+# 所有 RUN_FLOW 流程型技能（有 ProcessEngine 步骤模板）在【唯一命中】时自动创建 Story 并绑定会话；
+# INJECT_SKILL 不在此列；工具型 RUN_FLOW（shared-memory-write-flow / shared-memory-read-flow /
+# memory-confirm-flow / create-feishu-doc-flow / kanban-create-task-flow / code-review-flow /
+# architecture-review-flow）是一次性动作，无 Story 跟踪，不自动建。
+# 修复前只认 coding-flow → ops-flow 唯一命中（如「帮我清理一下遗留数据」）不会自动建 Story。
+AUTO_STORY_FLOWS = {
+    "coding-flow",
+    "ops-flow",
+    "create-flow",
+    "bug-fix-flow",
+    "test-flow",
+    "prototype-flow",
+}
+
+# Flow Selector 可选 Flow 完整列表（含 ops-flow/create-flow，修复遗漏）
+FLOW_SELECTOR_OPTIONS = (
+    "可选 Flow：coding-flow（编程）、ops-flow（运维维护）、create-flow（新建流程）、"
+    "prototype-flow（原型）、architecture-review-flow（架构）、test-flow（测试验证）、bug-fix-flow（修bug）"
+)
+
+
+def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, bool, bool]:
+    """唯一命中流程型 RUN_FLOW → 自动创建/复用会话 Story。返回 (story_id, confirm, is_new)。
+
+    design-story-lifecycle-v1.0（done ≠ archived，确认式切换）：
+    - 仅当 RUN_FLOW 唯一命中且 target ∈ AUTO_STORY_FLOWS 时自动建 Story
+      （所有流程型 Flow 平等：coding-flow / ops-flow / create-flow / bug-fix-flow / test-flow / prototype-flow）
+    - 多命中 → ("", False, False)，由 _build_flow_selection_prompt 反问用户
+    - 会话已有 Story：
+        - 未完成（open/in_progress）→ 复用 (existing, False, False)
+        - 已完成（done）+ 新 Flow 唯一命中 → **不自动建/不复用**，
+          返回 ("", True, False) 确认信号 → 注入反问提示（①归档开新 ②继续讨论）
+        - 已归档（archived，防御：正常已解绑）→ 解绑 + 自动创建新 Story
+    - 无绑定 → 自动创建新 Story 并绑定（现状保持）
+    - 自动创建按 fm0.rule.target 的 Flow 模板建 Phase（
+      不再裸建 — Story 创建即有阶段，story_advance 可直接推进）
+
+    Returns:
+        (story_id, confirm, is_new)：story_id 无则空串；confirm=True 表示焦点 done + 新 Flow
+        命中 → 需 Agent 反问用户确认后再执行（不能直接建/复用）；
+        is_new=True 表示本次【自动新建】了 Story（非复用 existing / 非 confirm），
+        调用方应在框架层第一时间发消息告知用户（story.auto_created）。
+    """
+    if len(run_flow_matches) != 1:
+        return "", False, False
+    fm0 = run_flow_matches[0]
+    if fm0.rule.action != Action.RUN_FLOW or fm0.rule.target not in AUTO_STORY_FLOWS:
+        return "", False, False
+    existing = _get_session_story(chat_id, user_id)
+    if existing:
+        story = flow_db.get_story_opt(existing)
+        if story is None:
+            # 绑定悬空（Story 被删）→ 视为无绑定，自动创建新 Story
+            _unbind_session_story(chat_id, user_id)
+            sid = _ensure_and_bind(text, user_id, chat_id, flow_name=fm0.rule.target)
+            return sid, False, bool(sid)
+        if story.status == "done":
+            # 焦点已完成 + 新 Flow 唯一命中 → 确认信号（不自动建/不复用）
+            return "", True, False
+        if story.status == "archived":
+            # 焦点已归档（防御路径）→ 解绑 + 自动创建新 Story
+            _unbind_session_story(chat_id, user_id)
+            sid = _ensure_and_bind(text, user_id, chat_id, flow_name=fm0.rule.target)
+            return sid, False, bool(sid)
+        return existing, False, False
+    # 无绑定 → 自动创建新 Story（按 Flow 模板建 Phase）
+    sid = _ensure_and_bind(text, user_id, chat_id, flow_name=fm0.rule.target)
+    return sid, False, bool(sid)
+
+
+def _ensure_and_bind(text: str, user_id: str, chat_id: str, flow_name: str = "") -> str:
+    """创建 Story（flow_name 非空时按 Flow 模板建 Phase）并绑定会话焦点。
+
+    传完整文本：_ensure_story 内部 title 截断摘要 + content 存原文；
+    flow_name 透传给 _ensure_story（自动创建即按模板建 Phase）。
+    """
+    story_id = _ensure_story(text, user_id, chat_id, flow_name=flow_name)
+    if story_id:
+        _bind_session_story(chat_id, user_id, story_id)
+    return story_id
+
+
+def _notify_story_auto_created(chat_id: str, story_id: str) -> None:
+    """自动新建 Story 后框架层第一时间发消息告知用户 · Notify user on auto-created story.
+
+    不依赖 agent 自觉；异步发送不阻塞主流程。
+    仅自动新建触发；复用 existing / confirm 场景由调用方控制不调用本函数。
+    """
+    try:
+        story = flow_db.get_story(story_id)
+        title = story.title if story else "未命名需求"
+    except Exception:
+        title = "未命名需求"
+    msg = reporter.locales.t("story.auto_created", title=title, story_id=story_id)
+    _run_async(adapter.send_message(chat_id, msg))
+
+
+def _build_story_confirm_prompt(current_story_id: str, new_flow: str) -> str:
+    """构建 done 焦点 + 新 Flow 唯一命中时的确认提示 · Build confirm prompt.
+
+    Agent 必须反问用户，不自动建/复用 Story（design-story-lifecycle-v1.0 §2.2）。
+    """
+    try:
+        story = flow_db.get_story_opt(current_story_id)
+        story_label = f"{story.title} ({current_story_id})" if story else current_story_id
+    except Exception:
+        story_label = current_story_id
+    return (
+        "【⚠️ 当前 Story 已完成 — 请先确认用户意图】\n"
+        f"当前焦点 Story `{story_label}` 已处于 done 状态，新消息唯一命中了新 Flow。\n"
+        "你不能直接创建新 Story，也不能复用已完成的故事。\n"
+        "请向用户反问：\n"
+        "「当前 Story 已完成。你是要：\n"
+        "  ① 归档当前 Story 并开新任务？\n"
+        "  ② 继续讨论当前 Story（复盘/补充）？」\n"
+        "若用户选 ①：先调 story_archive(story_id='<当前story_id>') 归档并解绑焦点，"
+        "再 story_create(entity='story', title='<新任务一句话摘要>', flow='<new_flow>') 创建新 Story，"
+        "然后 story_bind(story_id='<新story_id>') 绑定会话，最后按流程执行。\n"
+        f"若用户选 ②：保持当前 Story 焦点，继续讨论/复盘/补充，不创建新 Story。\n"
+        f"（本次命中的新 Flow：{new_flow}）"
+    )
+
+
+def _inject_flow_context(instruction, story_id, workspace_path):
+    """Inject Flow Story context into a flow instruction."""
+    phases = flow_db.get_story_phases(story_id)
+    phase_list = "\n".join(f"  {p.sequence}. [{p.status}] {p.title}" for p in phases)
+    return (
+        f"【📋 Flow Story — 已自动创建】\n"
+        f"story_id: {story_id}\n"
+        f"workspace: {workspace_path}\n\n"
+        f"## 阶段列表\n{phase_list}\n\n"
+        f"## 操作方式\n"
+        f"- report_progress / advance_phase / complete_story\n\n"
+        f"{instruction}"
+    )
+
+
+def _build_flow_selection_prompt(run_flow_matches):
+    """多 Flow 命中时生成意图澄清提示，让 Agent 反问用户选择，而非同时执行多个流程。"""
+    lines = [
+        "【⚠️ 检测到多个可能的 Flow — 请先澄清用户意图】",
+        "当前消息同时命中了以下 Flow，你不能同时执行多个流程：",
+        "",
+    ]
+    for i, fm in enumerate(run_flow_matches, 1):
+        desc = fm.rule.description.split("—")[0].strip() if "—" in fm.rule.description else fm.rule.description
+        lines.append(f"{i}. {fm.rule.target} — {desc}")
+    lines.append("")
+    lines.append("请向用户反问，确认用户想执行哪个 Flow。")
+    lines.append("不要擅自开始任何流程，等用户明确选择后再继续。")
+    return "\n".join(lines)
+
+
+def _run_async(coro, timeout=30, heartbeat_chat_id=None, heartbeat_adapter=None):
+    """Run async coroutine in a dedicated thread with fresh event loop.
+
+    lark_oapi calls on_msg from its event-loop thread, so we must create a
+    *separate OS thread* with its own loop.  Using asyncio.run() instead of
+    manual loop management — it correctly handles loop lifecycle in a new
+    thread and avoids Python 3.11's nesting detection.
+
+    If heartbeat_chat_id and heartbeat_adapter are provided, sends a progress
+    message every 3 minutes — but only when no tool activity has occurred
+    recently (tools are already visible to the user).
+    """
+    start_time = time.time()
+    done = threading.Event()
+
+    def _target():
+        return asyncio.run(coro)
+
+    def _heartbeat():
+        while not done.wait(180):
+            # Check again: might have finished while waiting
+            if done.is_set():
+                break
+            # Skip if tool activity happened in last 2 minutes
+            if time.time() - _last_activity < 120:
+                continue
+            elapsed = int((time.time() - start_time) / 60)
+            try:
+                asyncio.run(heartbeat_adapter.send_message(
+                    heartbeat_chat_id,
+                    f"⏳ 处理中… {elapsed} 分钟"
+                ))
+            except Exception:
+                pass
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        if heartbeat_chat_id and heartbeat_adapter:
+            hb = pool.submit(_heartbeat)
+        try:
+            result = pool.submit(_target).result(timeout=timeout)
+        finally:
+            done.set()
+        return result
+
+
+# ── 卡片回调共享后台 executor · Shared card-callback executor ──
+# 对齐 Hermes `_submit_on_loop`（feishu.py L2570）：卡片回调内只做
+# 解析 + 校验 + 调度，resolve 提交后台线程执行（fire-and-forget），
+# 回调立即返回，避免 ws 事件循环被同步等待阻塞（秒级超时 + CLOSE-WAIT 根因）。
+# 模块级单例，替代 `_run_async` 每次新建 ThreadPoolExecutor(2) 的卡片回调路径。
+_CARD_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="card-cb"
+)
+
+# ── Sender name cache: open_id → display name ──────────────────────────
+# 审批卡 decided_by 显示飞书名字（对齐 Hermes `_get_cached_sender_name`）：
+# 消息事件解析 sender 时收集（on_msg / _handle_approval_engine_callback），
+# `_display_name(open_id)` 命中缓存返回名字，否则回退 open_id。
+_sender_name_cache: dict[str, str] = {}
+
+
+def _remember_sender_name(open_id: str, name: str) -> None:
+    """收集 open_id → name 映射（空值忽略）."""
+    if open_id and name:
+        _sender_name_cache[open_id] = name
+
+
+def _display_name(open_id: str) -> str:
+    """open_id → 显示名；未命中缓存回退 open_id."""
+    if not open_id:
+        return open_id
+    return _sender_name_cache.get(open_id, open_id)
+
+
+def _get_allowed_users() -> set[str]:
+    """读取审批操作授权 open_id 集合 · Authorized card-operator open_ids.
+
+    来源 profile.yaml `deployment.feishu.allowed_users`（可选）。
+    未配置 → 空集（默认放行，对齐 Hermes `_is_interactive_operator_authorized`：
+    白名单为空时全部放行）；配置 → 仅白名单内 open_id 可操作（含 "*" 通配）。
+    """
+    try:
+        raw = (
+            _profile_config.get("deployment", {})
+            .get("feishu", {})
+            .get("allowed_users", [])
+        )
+        if not isinstance(raw, (list, tuple, set)):
+            return set()
+        return {str(u).strip() for u in raw if str(u).strip()}
+    except Exception:
+        return set()
+
+
+def _is_operator_authorized(open_id: str) -> bool:
+    """审批卡操作者授权检查 · Check whether card operator is authorized.
+
+    对齐 Hermes `_is_interactive_operator_authorized`（feishu.py L2584）：
+    - 空 open_id → 拒绝
+    - 白名单为空（未配置）→ 放行
+    - 白名单含 "*" → 放行
+    - 否则仅白名单内 open_id 放行
+    """
+    normalized = str(open_id or "").strip()
+    if not normalized:
+        return False
+    allowed = _get_allowed_users()
+    if not allowed:
+        return True
+    return "*" in allowed or normalized in allowed
+
+
+def _extract_callback_chat_id(raw: dict) -> str:
+    """从回调事件提取 chat_id · Extract callback chat_id from raw event.
+
+    飞书 card.action.trigger 回调的 chat 上下文在 `event.context.open_chat_id`；
+    兜底读 `event.chat_id`（旧数据/测试构造）。
+    """
+    event = raw.get("event", {}) or {}
+    ctx = event.get("context", {}) or {}
+    return str(ctx.get("open_chat_id", "") or event.get("chat_id", "") or "")
+
+
+def _run_resolve_background(callback) -> None:
+    """后台线程执行引擎决策 + 回执 · Run approval resolve in background thread.
+
+    fire-and-forget：提交给 _CARD_EXECUTOR，异常只记录不抛出（回调线程已返回）。
+    """
+    try:
+        asyncio.run(_resolve_approval_and_notify(callback))
+    except Exception as exc:
+        print(f"[approval] background resolve failed: {callback.approval_id}: {exc}", flush=True)
+
+def _handle_card_action(raw: dict) -> dict | None:
+    """处理飞书授权卡按钮回调 · Handle Feishu approval card button callback.
+
+    分发规则 · Dispatch:
+    - value 含 `shepherd_action` → 通用审批引擎（approval/engine.py）→ 返回决策信息
+    - 否则 → 旧 Story 删除审批逻辑（阶段二迁移前保持可用）→ 返回 None
+    """
+    action = raw.get("event", {}).get("action", {})
+    value_raw = action.get("value", {})
+    # 归一化 value：兼容 dict / JSON 字符串 / 飞书双重编码（复用适配器循环剥层，
+    # json.loads 一层后可能仍是 str——剥到 dict 为止，不再打印 invalid value type 丢弃）
+    value = FeishuApprovalAdapter._normalize_value(value_raw)
+    if not isinstance(value, dict):
+        print(f"[card_action] invalid value type: {type(value_raw).__name__}", flush=True)
+        return None
+
+    # ── 新分发：shepherd_action → 通用审批引擎 ──
+    shepherd_action = value.get("shepherd_action", "")
+    approval_id = value.get("approval_id", "")
+    if shepherd_action in ("approve", "reject") and approval_id:
+        return _handle_approval_engine_callback(raw, approval_id)
+
+    # ── 旧逻辑：Story 删除审批（阶段二迁移前保持可用） ──
+    button = value.get("button", "")  # "approve" | "reject"
+    chat_id = raw.get("event", {}).get("operator", {}).get("open_id", "")
+
+    if not approval_id or button not in ("approve", "reject"):
+        print(f"[card_action] missing approval_id or invalid button: {button}", flush=True)
+        return None
+
+    from shepherd.flow.db import (
+        get_approval, update_approval_status, delete_story, ensure_schema,
+        get_story,
+    )
+    ensure_schema()
+
+    approval = get_approval(approval_id)
+    if not approval:
+        print(f"[card_action] approval not found: {approval_id}", flush=True)
+        return None
+    if approval.status != "pending":
+        print(f"[card_action] approval already resolved: {approval_id} -> {approval.status}", flush=True)
+        return None
+
+    target_chat = approval.chat_id or chat_id
+
+    if button == "approve":
+        # 执行删除 · Execute deletion
+        story_title = approval.story_id
+        try:
+            story = get_story(approval.story_id)
+            story_title = f"{story.title} ({approval.story_id})"
+            existed = delete_story(approval.story_id)
+        except KeyError:
+            existed = delete_story(approval.story_id)
+        update_approval_status(approval_id, "approved")
+        msg = (
+            f"✅ Story 已删除 · Deleted\n"
+            f"**{story_title}**\n"
+            f"approval_id: `{approval_id}`"
+        )
+    else:
+        # 取消删除 · Cancel deletion
+        try:
+            story = get_story(approval.story_id)
+            story_title = f"{story.title} ({approval.story_id})"
+        except KeyError:
+            story_title = approval.story_id
+        update_approval_status(approval_id, "rejected")
+        msg = (
+            f"❌ 已取消删除 · Canceled\n"
+            f"**{story_title}** 保留未删除 · Story preserved\n"
+            f"approval_id: `{approval_id}`"
+        )
+
+    # Send confirmation message
+    if target_chat:
+        _run_async(adapter.send_message(target_chat, msg, msg_type="markdown"))
+    return None
+
+
+def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None:
+    """通用审批引擎回调 · Handle generic approval engine callback (shepherd_action).
+
+    对齐 Hermes `_on_card_action_trigger`（feishu.py L2528）：回调内只做
+    解析 + 校验 + 调度 + 构建响应，全部同步快速操作；resolve 通过共享
+    `_CARD_EXECUTOR` 后台异步执行（fire-and-forget），回调立即返回。
+
+    返回决策信息 `{"decision": "approve"|"reject", "decided_by": str}`
+    供 `on_card_action` 构建 resolved card；校验失败返回 None（拒绝处理）。
+
+    权限校验 · Permission checks:
+    1. 操作者 open_id 授权（未授权点按钮 → 拒绝并记录）
+    2. 回调 chat 与审批请求 chat 匹配（不匹配 → 拒绝）
+    """
+    callback = feishu_approval_adapter.parse_callback(raw)
+    if callback is None or callback.approval_id != approval_id:
+        print(f"[card_action] approval callback parse failed: {approval_id}", flush=True)
+        return None
+
+    # 收集 operator name → 缓存（卡片回调 operator 若带 name 字段可直接取）
+    operator = raw.get("event", {}).get("operator", {}) or {}
+    _remember_sender_name(
+        operator.get("open_id", "") or operator.get("user_id", ""),
+        operator.get("name", ""),
+    )
+
+    # 权限校验 1：操作者 open_id 授权 · Operator authorization
+    if not _is_operator_authorized(callback.decided_by):
+        print(
+            f"[card_action] unauthorized operator {callback.decided_by!r} for approval {approval_id}",
+            flush=True,
+        )
+        return None
+
+    # 权限校验 2：回调 chat 与审批请求 chat 匹配 · Chat match
+    req = approval_engine.get(approval_id)
+    if req is None:
+        print(f"[approval] approval not found: {approval_id}", flush=True)
+        return None
+    if not req.is_pending():
+        print(f"[approval] approval already resolved: {approval_id} -> {req.status}", flush=True)
+        return None
+    callback_chat = _extract_callback_chat_id(raw)
+    if callback_chat and req.chat_id and callback_chat != req.chat_id:
+        print(
+            f"[card_action] callback chat mismatch for {approval_id} "
+            f"(expected={req.chat_id}, got={callback_chat})",
+            flush=True,
+        )
+        return None
+
+    # fire-and-forget：提交后台线程执行 resolve（不等待结果）· Submit & return
+    _CARD_EXECUTOR.submit(_run_resolve_background, callback)
+    # decided_by 用 _display_name 解析（命中名字缓存显示飞书名字，否则回退 open_id）
+    return {"decision": callback.action, "decided_by": _display_name(callback.decided_by)}
+
+
+async def _resolve_approval_and_notify(callback) -> None:
+    """引擎决策 · Resolve approval via engine (receipt suppressed).
+
+    v2: 决策结果通过卡片回调响应中的 resolved card 直接展示（build_resolved_card），
+    不再发送额外复述消息。story_delete handler 的返回（rejected/deleted）仍会
+    作为工具结果给 agent 汇报 — 那是 agent 层回复，保留。
+    """
+    req = approval_engine.get(callback.approval_id)
+    if req is None:
+        print(f"[approval] approval not found: {callback.approval_id}", flush=True)
+        return
+    if not req.is_pending():
+        print(f"[approval] approval already resolved: {callback.approval_id} -> {req.status}", flush=True)
+        return
+    try:
+        await approval_engine.resolve(
+            callback.approval_id, callback.action, decided_by=callback.decided_by
+        )
+    except Exception as exc:
+        print(f"[approval] resolve failed: {callback.approval_id}: {exc}", flush=True)
+        return
+    fresh = approval_engine.get(callback.approval_id)
+    if fresh:
+        print(
+            f"[approval] resolved {fresh.id} -> {fresh.status} "
+            f"(card updated, receipt suppressed)",
+            flush=True,
+        )
+
+
+def on_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse:
+    """SDK 卡片回调处理器 · Feishu card.action.trigger event handler.
+
+    之前 `card.action.trigger` 只写在 on_msg 的分支里，但 SDK 按事件类型分发，
+    未注册的事件进不来 — 该分支是死代码。这里通过 register_p2_card_action_trigger
+    正式注册，回调内复用 _handle_card_action 的处理逻辑。
+
+    对齐 Hermes `_on_card_action_trigger`（feishu.py L2528）：回调内同步快速
+    返回 `P2CardActionTriggerResponse`；审批分支返回更新后的卡片（resolved card，
+    按钮移除 + 显示决策结果），resolve 已在后台线程 fire-and-forget 执行。
+    """
+    try:
+        raw = json.loads(LarkJSON.marshal(data))
+    except Exception:
+        print("[card_action] failed to marshal card action payload", flush=True)
+        return P2CardActionTriggerResponse()
+    decision = _handle_card_action(raw)
+    response = P2CardActionTriggerResponse()
+    if decision:
+        try:
+            card = CallBackCard()
+            card.type = "raw"
+            card.data = feishu_approval_adapter.build_resolved_card(
+                decision=decision["decision"],
+                decided_by=decision["decided_by"],
+                locale=feishu_approval_adapter.locales.lang,
+            )
+            response.card = card
+        except Exception as exc:
+            print(f"[card_action] failed to build resolved card: {exc}", flush=True)
+    return response
+
+
+# ── Dedup: Feishu WebSocket delivers each message twice for reliability ──
+# Layer 1: memory set (fast, per-process)
+# Layer 2: SQLite persistent (survives restart)
+# Layer 3: 5-min time window filter (catches re-delivery after restart)
+
+import sqlite3 as _sqlite3
+
+_seen_message_ids: set = set()
+_in_flight_message_ids: set = set()  # 处理中消息（内存级，防同一进程内双投/并发）
+_dedup_pending: list = []  # batch write buffer: [(message_id, platform, seen_at), ...]
+_dedup_last_flush: float = time.time()
+_DEDUP_BATCH_SIZE = 50
+_DEDUP_FLUSH_INTERVAL = 30  # seconds
+_DEDUP_TTL_SECONDS = 86400  # 24 hours
+_dedup_ttl_last_clean: float = time.time()
+_DEDUP_TTL_CLEAN_INTERVAL = 3600  # clean expired every hour
+
+def _dedup_load_from_db(db_path: str) -> set:
+    """Load existing message IDs from SQLite into memory set on startup."""
+    try:
+        conn = _sqlite3.connect(db_path)
+        conn.row_factory = _sqlite3.Row
+        rows = conn.execute(
+            "SELECT message_id, platform FROM seen_message_ids"
+        ).fetchall()
+        conn.close()
+        result = {(r["message_id"], r["platform"]) for r in rows}
+        print(f"[dedup] loaded {len(result)} message IDs from {db_path}", flush=True)
+        return result
+    except Exception as e:
+        print(f"[dedup] failed to load from {db_path}: {e}", flush=True)
+        return set()
+
+def _dedup_flush_batch(db_path: str) -> int:
+    """Write pending message IDs to SQLite. Returns count written."""
+    global _dedup_pending
+    if not _dedup_pending:
+        return 0
+    try:
+        conn = _sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executemany(
+            "INSERT OR IGNORE INTO seen_message_ids (message_id, platform, seen_at) VALUES (?, ?, ?)",
+            _dedup_pending,
+        )
+        conn.commit()
+        n = len(_dedup_pending)
+        _dedup_pending = []
+        conn.close()
+        return n
+    except Exception as e:
+        print(f"[dedup] flush error: {e}", flush=True)
+        return 0
+
+def _dedup_clean_ttl(db_path: str) -> int:
+    """Remove message IDs older than TTL. Returns count deleted."""
+    cutoff = time.time() - _DEDUP_TTL_SECONDS
+    try:
+        conn = _sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        cur = conn.execute("DELETE FROM seen_message_ids WHERE seen_at < ?", (cutoff,))
+        conn.commit()
+        deleted = cur.rowcount
+        conn.close()
+        if deleted:
+            print(f"[dedup] TTL cleanup: removed {deleted} old IDs", flush=True)
+        return deleted
+    except Exception as e:
+        print(f"[dedup] TTL cleanup error: {e}", flush=True)
+        return 0
+
+def _dedup_maybe_flush(db_path: str) -> None:
+    """Flush pending batch if buffer is full or interval elapsed."""
+    global _dedup_last_flush, _dedup_ttl_last_clean
+    now = time.time()
+    should_flush = (
+        len(_dedup_pending) >= _DEDUP_BATCH_SIZE
+        or (now - _dedup_last_flush) >= _DEDUP_FLUSH_INTERVAL
+    )
+    if should_flush:
+        n = _dedup_flush_batch(db_path)
+        if n:
+            print(f"[dedup] batch flush: {n} IDs written", flush=True)
+        _dedup_last_flush = now
+
+    # Periodic TTL cleanup
+    if (now - _dedup_ttl_last_clean) >= _DEDUP_TTL_CLEAN_INTERVAL:
+        _dedup_clean_ttl(db_path)
+        _dedup_ttl_last_clean = now
+
+# Load persisted IDs into memory set at startup
+_seen_message_ids = _dedup_load_from_db(RUNTIME_DB_PATH)
+
+
+def _mark_processed(message_id: str, platform: str = "feishu") -> None:
+    """处理完成后标记 seen 并持久化（供飞书重投去重）。
+
+    关键修复（重启后消息接续）：
+    - 旧逻辑：消息【收到时】即写入 seen_message_ids → 处理中断后重启，
+      飞书重投被误判为重复 → 消息丢失。
+    - 新逻辑：只有【处理完成】后才写入 seen_message_ids → 重启时 DB 里
+      只有已处理完的消息，中断的消息重投后会被重新处理，会话接上。
+    """
+    if not message_id:
+        return
+    _dedup_key = (message_id, platform)
+    _in_flight_message_ids.discard(_dedup_key)
+    if _dedup_key in _seen_message_ids:
+        return
+    _seen_message_ids.add(_dedup_key)
+    _dedup_pending.append((message_id, platform, time.time()))
+    # 立即 flush，确保重启前已处理消息的 ID 一定落盘（防止重投重复处理）
+    _dedup_flush_batch(RUNTIME_DB_PATH)
+    # 触发 TTL 清理检查（pending 已空，不会重复 flush；仅按间隔清理过期 ID）
+    _dedup_maybe_flush(RUNTIME_DB_PATH)
+
+
+# ── 消息后台串行执行器 · Serial background message executor ──
+# 对齐 Hermes `_submit_on_loop`（feishu.py L2300）：on_msg 收到消息立即提交
+# 后台执行、立即返回，ws 事件循环（心跳/recv/重连）永不阻塞。
+#
+# 根因（第二轮）：上一轮只把 on_card_action 改 fire-and-forget（_CARD_EXECUTOR），
+# on_msg 仍同步等待 `_run_async(gateway.process, timeout=_gw_timeout)`（最长 300s）。
+# story_delete 审批等待期间整个 ws 事件循环线程被拖死 → ping_loop 停摆 →
+# 飞书判定连接死 → CLOSE-WAIT + 重连失败 → 卡片回调超时。
+#
+# 串行性：单工作线程 + FIFO `queue.Queue`，消息按到达顺序逐条处理
+# （单用户场景后续消息排队可接受；绝不阻塞 ws 事件循环）。
+_MSG_QUEUE: "queue.Queue" = queue.Queue()
+_MSG_WORKER: "threading.Thread | None" = None
+_MSG_WORKER_LOCK = threading.Lock()
+_MSG_SHUTDOWN_SENTINEL = None
+
+
+def _start_msg_worker() -> None:
+    """启动消息后台串行工作线程（幂等）· Start serial message worker (idempotent)."""
+    global _MSG_WORKER
+    with _MSG_WORKER_LOCK:
+        if _MSG_WORKER is not None and _MSG_WORKER.is_alive():
+            return
+        _MSG_WORKER = threading.Thread(
+            target=_msg_worker_loop,
+            daemon=True,
+            name="msg-worker",
+        )
+        _MSG_WORKER.start()
+
+
+def _msg_worker_loop() -> None:
+    """后台串行消费队列 · Consume queued messages serially in background thread.
+
+    单条消息的异常不会杀死 worker：记录 traceback 后继续处理下一条。
+    None sentinel 触发优雅退出（供 _shutdown_handler 调用）。
+    """
+    while True:
+        try:
+            item = _MSG_QUEUE.get()
+        except Exception:
+            break
+        if item is _MSG_SHUTDOWN_SENTINEL:
+            _MSG_QUEUE.task_done()
+            break
+        try:
+            raw, message_id, chat_id, sender = item
+            _process_message(raw, message_id, chat_id, sender)
+        except Exception:
+            print("[msg-worker] unhandled error processing message", flush=True)
+            import traceback
+            traceback.print_exc()
+        finally:
+            _MSG_QUEUE.task_done()
+
+
+def _submit_msg(raw: dict, message_id: str, chat_id: str, sender: dict) -> None:
+    """提交消息到后台串行队列（fire-and-forget）· Enqueue message for background processing.
+
+    ws 事件循环线程只做「收事件 + 入队」；业务处理在后台单工作线程串行执行。
+    """
+    _start_msg_worker()
+    _MSG_QUEUE.put((raw, message_id, chat_id, sender))
+
+
+def _stop_msg_worker() -> None:
+    """优雅停止消息 worker（非阻塞）· Gracefully stop message worker (non-blocking).
+
+    投递 None sentinel；不 join —— 信号 handler 里不能做可能阻塞的操作，
+    3 秒兜底 os._exit(0) 会终止 worker。仅用于关停路径。
+    """
+    try:
+        _MSG_QUEUE.put(_MSG_SHUTDOWN_SENTINEL)
+    except Exception:
+        pass
+
+
+def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> None:
+    """后台串行处理单条飞书消息 · Process one Feishu message in background worker.
+
+    从 on_msg 剥离的完整业务管线（命令分支 + flow enforcer + gateway.process），
+    在后台单工作线程按到达顺序串行执行。dedup 语义与硬超时处理保持原样：
+    - 处理完成 → `_mark_processed`（seen + 落 DB，防重启后飞书重投重复处理）
+    - hard timeout / 异常 → `_in_flight_message_ids.discard`（不标记 seen，
+      飞书重投后重新处理，消息不丢失）
+    """
+    global _last_activity, _shutting_down
+    _dedup_key = (message_id, "feishu")
+
+    # Extract chat_id + text for processing
+    text = ""
+    try:
+        content_str = raw.get("event", {}).get("message", {}).get("content", "")
+        if content_str:
+            parsed = json.loads(content_str)
+            text = parsed.get("text", "")
+    except Exception:
+        pass
+
+    # ── /restart: trigger clean restart ──
+    if text.strip() == "/restart":
+        _shutting_down = True
+        print(f"\n[restart] Gateway restart requested — profile: {PROFILE}", flush=True)
+        try:
+            hc = _profile_config.get('deployment', {}).get('home_channel', {}).get('feishu_chat_id', '')
+            if hc:
+                tok = _r.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+                    json={"app_id": APP_ID, "app_secret": APP_SECRET}, timeout=5).json().get("tenant_access_token","")
+                if tok:
+                    _r.post("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+                        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                        json={"receive_id": hc, "msg_type": "text",
+                              "content": json.dumps({"text": reporter.locales.t("commands.restart_started")})}, timeout=5)
+        except Exception:
+            pass
+        # 延迟退出，给飞书 WS 足够时间 ACK 消息，避免重复投递
+        _mark_processed(message_id)
+        threading.Timer(1.0, lambda: os._exit(0)).start()
+        return
+
+    # ── /new command: force-end current session and unbind Story ──
+    if text.strip() == "/new":
+        user_id = sender.get("sender_id", {}).get("open_id", "")
+        if chat_id and user_id:
+            try:
+                _run_async(gateway.end_session(user_id, chat_id))
+            except Exception:
+                pass
+            old_story = _unbind_session_story(chat_id, user_id)
+
+            # Reset flow instructions and context (prevent stale state from
+            # coding-flow steps, module state, etc. leaking into new session)
+            try:
+                context_builder.set_flow_instructions("")
+            except Exception:
+                pass
+
+            # Build enhanced /new feedback with model info + random tip
+            model_name = _profile_config.get("model", {}).get("default", "unknown")
+            provider = "deepseek"
+            _ctx_raw = _profile_config.get("model", {}).get("context_length", 128000)
+            if _ctx_raw >= 1024:
+                context = f"{_ctx_raw // 1024}K"
+            else:
+                context = f"{_ctx_raw}"
+
+            tip_keys = [f"commands.tip_{i}" for i in range(6)]
+            tip_pool = [reporter.locales.t(k) for k in tip_keys]
+            tip = random.choice(tip_pool)
+
+            t = reporter.locales.t
+            msg_parts = [
+                t("commands.new_session"),
+                t("commands.new_session_model", model=model_name),
+                t("commands.new_session_provider", provider=provider),
+                t("commands.new_session_context", context=context),
+                "",
+                t("commands.new_session_tip", tip=tip),
+            ]
+            if old_story:
+                try:
+                    from shepherd.flow.db import get_story, ensure_schema
+                    ensure_schema()
+                    story = get_story(old_story)
+                    title = story.title if story else old_story
+                except Exception:
+                    title = old_story
+                msg_parts.append("")
+                msg_parts.append(t("commands.new_session_story_unbound", story_id=old_story))
+
+            _run_async(adapter.send_message(chat_id, "\n".join(msg_parts)))
+        _mark_processed(message_id)
+        return
+
+    # ── /continue <story_id>: rebind session to Story（done 回顾 + archived reopen）──
+    if text.strip().startswith("/continue"):
+        user_id = sender.get("sender_id", {}).get("open_id", "")
+        t = reporter.locales.t
+        parts = text.strip().split()
+        if len(parts) >= 2:
+            target_id = parts[1]
+            try:
+                from shepherd.flow.db import get_story_opt, ensure_schema, reopen_story
+                ensure_schema()
+                story = get_story_opt(target_id)
+                if story is None:
+                    _run_async(adapter.send_message(chat_id, t("commands.story_not_found", id=target_id)))
+                elif story.status == "archived":
+                    # archived → reopen（archived → in_progress）+ 重新绑定焦点
+                    reopened = reopen_story(target_id)
+                    if reopened:
+                        _bind_session_story(chat_id, user_id, target_id)
+                        _run_async(adapter.send_message(
+                            chat_id,
+                            t("commands.story_reopened", title=story.title, id=target_id)
+                        ))
+                    else:
+                        _run_async(adapter.send_message(
+                            chat_id,
+                            t("commands.story_invalid", id=target_id, error="reopen failed")
+                        ))
+                elif story.status == "done":
+                    # done → 回顾模式：绑定焦点（可复盘/补充，焦点保持）
+                    _bind_session_story(chat_id, user_id, target_id)
+                    _run_async(adapter.send_message(
+                        chat_id,
+                        t("commands.story_resumed_done", title=story.title, id=target_id)
+                    ))
+                else:
+                    _bind_session_story(chat_id, user_id, target_id)
+                    _run_async(adapter.send_message(
+                        chat_id,
+                        t("commands.story_bound", title=story.title, id=target_id, status=story.status)
+                    ))
+            except Exception as e:
+                _run_async(adapter.send_message(chat_id, t("commands.story_invalid", id=target_id, error=str(e))))
+        else:
+            # List user's active Stories (from DB — excludes done + archived)
+            try:
+                from shepherd.flow.db import ensure_schema, DB_PATH
+                import sqlite3
+                ensure_schema()
+                conn = sqlite3.connect(os.path.expanduser(DB_PATH))
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT id, title, status FROM flow_stories "
+                    "WHERE status NOT IN ('done', 'archived') ORDER BY created_at DESC LIMIT 20"
+                ).fetchall()
+                conn.close()
+                if rows:
+                    lines = [t("commands.story_list_header"), ""]
+                    for r in rows:
+                        lines.append(f"- `{r['id']}` — {r['title']} [{r['status']}]")
+                    _run_async(adapter.send_message(chat_id, "\n".join(lines)))
+                else:
+                    _run_async(adapter.send_message(chat_id, t("commands.story_list_empty")))
+            except Exception as e:
+                _run_async(adapter.send_message(chat_id, t("commands.story_query_failed", error=str(e))))
+        _mark_processed(message_id)
+        return
+
+    # ── /archive [story_id]: 显式归档 Story（done ≠ archived — 归档才终结话题）──
+    if text.strip().startswith("/archive"):
+        user_id = sender.get("sender_id", {}).get("open_id", "")
+        t = reporter.locales.t
+        parts = text.strip().split()
+        target_id = parts[1] if len(parts) >= 2 else _get_session_story(chat_id, user_id)
+        if not target_id:
+            _run_async(adapter.send_message(chat_id, t("commands.archive_no_focus")))
+        else:
+            try:
+                from shepherd.flow.db import get_story_opt, ensure_schema, archive_story
+                ensure_schema()
+                story = get_story_opt(target_id)
+                if story is None:
+                    _run_async(adapter.send_message(chat_id, t("commands.story_not_found", id=target_id)))
+                elif story.status == "archived":
+                    _run_async(adapter.send_message(
+                        chat_id,
+                        t("commands.archive_already", title=story.title, id=target_id)
+                    ))
+                else:
+                    archived = archive_story(target_id)
+                    if archived:
+                        # 若归档的是当前焦点 → 解绑会话焦点
+                        current = _get_session_story(chat_id, user_id)
+                        if current == target_id:
+                            _unbind_session_story(chat_id, user_id)
+                        _run_async(adapter.send_message(
+                            chat_id,
+                            t("commands.archive_done", title=story.title, id=target_id)
+                        ))
+                    else:
+                        _run_async(adapter.send_message(
+                            chat_id,
+                            t("commands.story_invalid", id=target_id, error="archive failed")
+                        ))
+            except Exception as e:
+                _run_async(adapter.send_message(chat_id, t("commands.story_invalid", id=target_id, error=str(e))))
+        _mark_processed(message_id)
+        return
+
+    # ── /tools on|off: toggle tool progress visibility ──
+    if text.strip().startswith("/tools"):
+        if hasattr(reporter, 'show_tools'):
+            t = reporter.locales.t
+            cmd = text.strip().split()
+            if len(cmd) >= 2 and cmd[1] == "off":
+                reporter.show_tools = False
+                _run_async(adapter.send_message(chat_id, t("commands.tools_off")))
+            else:
+                reporter.show_tools = True
+                _run_async(adapter.send_message(chat_id, t("commands.tools_on")))
+        _mark_processed(message_id)
+        return
+
+    # ── /homechannel: set home channel for gateway notifications ──
+    if text.strip() == "/homechannel":
+        if chat_id:
+            profile_path = os.path.expanduser(f"~/.shepherd/profiles/{PROFILE}/profile.yaml")
+            with open(profile_path, "r") as f:
+                cfg = yaml.safe_load(f)
+            cfg.setdefault("deployment", {}).setdefault("home_channel", {})["feishu_chat_id"] = chat_id
+            with open(profile_path, "w") as f:
+                yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
+            # Update in-memory config so shutdown notification uses new home channel immediately
+            _profile_config.setdefault("deployment", {}).setdefault("home_channel", {})["feishu_chat_id"] = chat_id
+            _run_async(adapter.send_message(chat_id, reporter.locales.t("commands.home_channel_set", chat_id=chat_id)))
+            print(f"[homechannel] set to {chat_id} for profile {PROFILE}", flush=True)
+        _mark_processed(message_id)
+        return
+
+    # ── Flow Enforcer: scan for keyword triggers ──
+    user_id = sender.get("sender_id", {}).get("open_id", "")
+    flow_matches, flow_manifests = enforcer.scan_with_manifest(text)
+
+    # 分离 RUN_FLOW 与 INJECT_SKILL 匹配
+    run_flow_matches = [fm for fm in flow_matches if fm.rule.action == Action.RUN_FLOW]
+    inject_skill_matches = [fm for fm in flow_matches if fm.rule.action == Action.INJECT_SKILL]
+
+    # ── SelfGuard 流程模式 + 会话上下文（design-self-guard v1.1 §4.4/§5.1）──
+    # coding-flow/create-flow（开发/新增流程）→ DEVELOPMENT（改框架代码需 code.modify P0 审批）
+    # 其他流程（bug-fix/test/ops/业务）→ BUSINESS（改框架代码直接拒绝）
+    # 环境变量 SHEPHERD_FLOW_MODE 优先级最高（kanban worker / systemd 显式指定）
+    from shepherd.security.self_guard import (
+        determine_flow_mode as sg_determine_flow_mode,
+        set_flow_mode as sg_set_flow_mode,
+        set_session as sg_set_session,
+    )
+    sg_set_flow_mode(sg_determine_flow_mode([fm.rule.target for fm in run_flow_matches]))
+    sg_set_session(chat_id, PROFILE)
+
+    # 自动创建 Flow Story：唯一命中的流程型 RUN_FLOW → 自动建 Story（ops-flow 可达，不只 coding-flow）
+    # design-story-lifecycle-v1.0：done 焦点 + 新 Flow 唯一命中 → story_confirm=True（反问确认，不自动建/复用）
+    story_id, story_confirm, story_is_new = _resolve_auto_story(run_flow_matches, text, user_id, chat_id)
+
+    # 自动新建 Story → 框架层第一时间发消息告知用户（不依赖 agent 自觉；异步发送不阻塞主流程）
+    if story_is_new and story_id:
+        _notify_story_auto_created(chat_id, story_id)
+
+    # 注入 Flow 指令
+    flow_instructions_parts = []
+    inject_skills = [fm.rule.target for fm in inject_skill_matches]
+
+    if story_confirm:
+        # 确认式切换（done 焦点 + 新 Flow 唯一命中）：本轮只反问确认，不注入流程指令。
+        # 清空 manifests，避免 PostLoopGuard 用未确定的 manifest 强制检查（对齐多命中分支）。
+        flow_manifests = []
+    elif len(run_flow_matches) == 1:
+        # 唯一命中 → 直接注入该流程
+        fm = run_flow_matches[0]
+        instr = build_flow_instruction(fm.rule.target, _workspace_path)
+        if instr:
+            if story_id and fm.rule.target in AUTO_STORY_FLOWS:
+                instr = _inject_flow_context(instr, story_id, _workspace_path)
+            flow_instructions_parts.append(instr)
+        # 主从规则链：主规则命中后注入从规则选中的领域清单（design-bug-checklist-domains v1.1 §4.2）
+        for checklist_name in fm.companion_skills:
+            checklist_instr = build_checklist_instruction(
+                checklist_name,
+                note=fm.companion_note,
+                companion_flow=fm.rule.target,
+            )
+            if checklist_instr:
+                flow_instructions_parts.append(checklist_instr)
+    elif len(run_flow_matches) > 1:
+        # 多 Flow 命中 → 反问用户意图，不注入任何具体流程
+        flow_instructions_parts.append(_build_flow_selection_prompt(run_flow_matches))
+        # 多命中时清空 manifests，避免 PostLoopGuard 用第一个 manifest 强制检查未确定的流程
+        flow_manifests = []
+
+    # 裸 Story（无 Flow）→ 注入 flow-selector 指导选 Flow
+    if story_id:
+        phases = flow_db.get_story_phases(story_id)
+        if not phases:
+            story = flow_db.get_story(story_id)
+            story_title = story.title if story else "未命名需求"
+            flow_instructions_parts.insert(0, (
+                f"【🎯 Flow Selector — Story 尚未绑定流程】\n"
+                f"story_id: {story_id}\n"
+                f"当前 Story 没有绑定任何 Flow。\n"
+                f"在 Phase 1（对齐需求）结束时，根据对任务的理解选择合适的 Flow：\n"
+                f"→ story_create(entity=\"story\", title=\"{story_title}\", flow=\"<模板名>\")\n\n"
+                f"{FLOW_SELECTOR_OPTIONS}\n"
+                f"不确定就用 coding-flow。"
+            ))
+
+    if flow_instructions_parts:
+        context_builder.set_flow_instructions("\n\n".join(flow_instructions_parts))
+
+    # 任务类消息未绑定 Story → 硬提示
+    if not story_id and not _get_session_story(chat_id, user_id):
+        for fm in flow_matches:
+            if fm.rule.target == "shepherd-story":
+                try:
+                    content_str = raw.get("event", {}).get("message", {}).get("content", "")
+                    if content_str:
+                        parsed = json.loads(content_str)
+                        user_text = parsed.get("text", "")
+                        parsed["text"] = (
+                            "【⚠️ 当前会话未绑定 Story】\n"
+                            f"你的消息: {user_text[:80]}\n\n"
+                            "建议先调 story_list() 查看现有 Story：\n"
+                            "- 有新任务 → story_create\n"
+                            "- 有未完成的 → 列出并询问用户选哪个，不要直接绑定\n"
+                            "- 临时咨询 → 忽略此提示\n"
+                        )
+                        raw["event"]["message"]["content"] = json.dumps(parsed)
+                except Exception:
+                    pass
+                break
+
+    # Extract chat_id for acknowledgment
+    if chat_id:
+        try:
+            _run_async(adapter.send_message(chat_id, reporter.locales.t("commands.processing")))
+        except Exception:
+            pass
+
+    print("Received message, processing...")
+    _last_activity = time.time()
+    
+    # ── Per-message Story context injection ──
+    # Prepend to user message text so the Agent sees it directly
+    # (set_flow_instructions goes to Zone 2 system prompt, Agent often ignores it)
+    user_id = sender.get("sender_id", {}).get("open_id", "")
+    _current_bind_context["chat_id"] = chat_id
+    _current_bind_context["user_id"] = user_id
+    set_delete_context(chat_id, PROFILE)
+    # story_archive 工具也需要当前会话上下文（默认归档焦点 Story）
+    story_archive_set_bind_context(chat_id, user_id)
+    existing_story = _get_session_story(chat_id, user_id)
+
+    if existing_story:
+        # 确认式切换（done 焦点 + 新 Flow 唯一命中）→ 确认提示最优先
+        prefix_parts = []
+        if story_confirm:
+            new_flow = run_flow_matches[0].rule.target if run_flow_matches else ""
+            prefix_parts.append(_build_story_confirm_prompt(existing_story, new_flow))
+        story_ctx = _build_story_context(existing_story)
+        if story_ctx:
+            prefix_parts.append(story_ctx)
+        if prefix_parts:
+            try:
+                content_str = raw.get("event", {}).get("message", {}).get("content", "")
+                if content_str:
+                    parsed = json.loads(content_str)
+                    user_text = parsed.get("text", "")
+                    parsed["text"] = "\n\n---\n\n".join(prefix_parts) + "\n---\n" + user_text
+                    raw["event"]["message"]["content"] = json.dumps(parsed)
+            except Exception:
+                pass
+    
+    # ── 传递本次消息的 FlowManifest 给 gateway，供 PostLoopGuard 交叉验证 ──
+    # Bug A 修复：scan 出了 flow_manifests，但此前从未传给 gateway，
+    # 导致 _consume_flow_manifests() 永远返回空 → PostLoopGuard 从未生效。
+    gateway.set_flow_manifests(flow_manifests)
+
+    _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
+    try:
+        results = _run_async(gateway.process(raw), timeout=_gw_timeout,
+                            heartbeat_chat_id=chat_id, heartbeat_adapter=adapter)
+        has_response = False
+        for r in results:
+            if r.get("response"):
+                has_response = True
+                print(f"Response: {r['response'][:80]}...")
+        if not has_response and results:
+            # Agent 正常跑完但 response 为空（非时间超时）→ 明确告知，避免与「硬超时」混淆
+            try:
+                _run_async(adapter.send_message(
+                    chat_id,
+                    reporter.locales.t("commands.empty_response")
+                ))
+            except Exception:
+                pass
+        # 处理完成（无论有无 response）→ 标记 seen + 落 DB，防重启后飞书重投重复处理
+        _mark_processed(message_id)
+    except (concurrent.futures.TimeoutError, TimeoutError):
+        # 真正的硬超时：整条 pipeline 跑满 gateway_timeout 被掐断
+        # 不标记 seen + 从 in_flight 移除 → 飞书重投后该消息会被重新处理（消息不丢失）
+        print(f"Gateway hard timeout after {_gw_timeout}s", flush=True)
+        _in_flight_message_ids.discard(_dedup_key)
+        try:
+            _run_async(adapter.send_message(
+                chat_id,
+                reporter.locales.t("commands.hard_timeout", seconds=_gw_timeout)
+            ))
+        except Exception:
+            pass
+    except Exception as e:
+        # 异常：不标记 seen + 从 in_flight 移除 → 飞书重投后重试
+        print(f"Gateway error: {e}")
+        _in_flight_message_ids.discard(_dedup_key)
+        import traceback
+        traceback.print_exc()
+
+def on_msg(data):
+    try:
+        raw = json.loads(LarkJSON.marshal(data))
+    except Exception:
+        return
+
+    event_type = raw.get("event", {}).get("type", "?")
+    sender = raw.get("event", {}).get("sender", {})
+    sender_type = sender.get("sender_type", "?")
+    message_id = raw.get("event", {}).get("message", {}).get("message_id", "")
+
+    print(f"[on_msg] id={message_id[:16]}... type={event_type} sender={sender_type}", flush=True)
+
+    # ── 收集 sender name → 缓存（open_id → name，审批卡 decided_by 显示用）──
+    # 消息事件 sender 若带 name 直接取；mentions 数组里的 name+open_id 也收集
+    sender_id = sender.get("sender_id", {}) or {}
+    _remember_sender_name(
+        sender_id.get("open_id", "") or sender_id.get("user_id", ""),
+        sender.get("name", "") or sender_id.get("name", ""),
+    )
+    for _m in (raw.get("event", {}).get("mentions", []) or []):
+        _m_id = (_m.get("id", {}) or {}).get("open_id", "")
+        _remember_sender_name(_m_id, _m.get("name", ""))
+
+    # ── Card action callback · 卡片按钮回调（快速路径，不入后台队列）──
+    # resolve 已在 _handle_card_action 内通过 _CARD_EXECUTOR fire-and-forget 执行。
+    if event_type == "card.action.trigger":
+        _handle_card_action(raw)
+        return
+
+    if sender_type == "bot":
+        print(f"[on_msg] skipping bot message", flush=True)
+        return
+
+    # Dedup: skip already-processed messages
+    # 收到时只标记 in-flight（内存级，防同一进程内双投/并发），不落 DB。
+    # 处理完成后才调用 _mark_processed() 写入 seen_message_ids（见 _mark_processed 注释）。
+    _dedup_key = (message_id, "feishu")
+    if message_id:
+        if _dedup_key in _in_flight_message_ids:
+            print(f"[on_msg] duplicate in-flight message, skipping", flush=True)
+            return
+        if _dedup_key in _seen_message_ids:
+            print(f"[on_msg] duplicate message_id, skipping", flush=True)
+            return
+        _in_flight_message_ids.add(_dedup_key)
+
+    # ── Shutdown gate: reject messages while shutting down ──
+    if _shutting_down:
+        chat_id = raw.get("event", {}).get("message", {}).get("chat_id", "")
+        if chat_id:
+            _run_async(adapter.send_message(chat_id, reporter.locales.t("commands.busy_shutting_down")))
+        return
+
+    chat_id = raw.get("event", {}).get("message", {}).get("chat_id", "")
+
+    # ── Fire-and-forget: 提交后台串行队列，立即返回 ──
+    # 对齐 Hermes `_submit_on_loop`（feishu.py L2300）：ws 事件循环线程只做
+    # 「收事件 + 入队」，业务处理（gateway.process 最长 _gw_timeout=300s）在
+    # 后台单工作线程串行执行，心跳/recv/重连永不阻塞（CLOSE-WAIT 根因修复）。
+    _submit_msg(raw, message_id, chat_id, sender)
+
+handler = (EventDispatcherHandler.builder("", "")
+    .register_p2_im_message_receive_v1(on_msg)
+    .register_p2_card_action_trigger(on_card_action)
+    .build())
+
+client = Client(app_id=APP_ID, app_secret=APP_SECRET,
+    event_handler=handler, domain=FEISHU_DOMAIN, auto_reconnect=True)
+
+print(f"Shepherd Gateway starting — profile: {PROFILE}")
+
+# ── Shutdown notification ─────────────────────
+import requests as _r
+_shutting_down = False
+_startup_time = time.time()  # 防飞书消息重投导致的双重重启
+
+
+def _notify_shutdown_feishu() -> None:
+    """Fire-and-forget 飞书关停通知（在 daemon 线程执行，绝不阻塞退出）。"""
+    try:
+        hc = _profile_config.get('deployment', {}).get('home_channel', {}).get('feishu_chat_id', '')
+        if hc:
+            tok = _r.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+                json={"app_id": APP_ID, "app_secret": APP_SECRET}, timeout=5).json().get("tenant_access_token","")
+            if tok:
+                _r.post("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                    json={"receive_id": hc, "msg_type": "text",
+                          "content": json.dumps({"text": reporter.locales.t("commands.shutting_down")})}, timeout=5)
+    except Exception:
+        pass
+
+
+def _shutdown_handler(signum, frame):
+    global _shutting_down
+    _shutting_down = True
+    print(f"\n[SIGTERM] Gateway shutting down — profile: {PROFILE}", flush=True)
+    # 消息后台 worker 优雅退出（非阻塞：投递 sentinel，不 join）
+    _stop_msg_worker()
+    # 飞书关停通知移到 daemon 线程，避免信号 handler 里同步网络 I/O 卡死进程
+    threading.Thread(target=_notify_shutdown_feishu, daemon=True).start()
+    # 延迟 3 秒强制退出：给飞书通知 + WS ACK 留时间，os._exit 绕过可能卡住的清理
+    threading.Timer(3.0, lambda: os._exit(0)).start()
+
+signal.signal(signal.SIGTERM, _shutdown_handler)
+signal.signal(signal.SIGINT, _shutdown_handler)
+
+# ── Flute adapter (multi-platform) ──────────────────
+_deployment = _profile_config.get("deployment", {})
+_flute_enabled = "flute" in _deployment.get("platforms", [])
+_flute_config = _deployment.get("flute", {})
+
+if _flute_enabled:
+    from shepherd.gateway.flute_adapter import FluteAdapter
+
+    _flute_endpoint = _flute_config.get("endpoint", "http://localhost:8765")
+    _flute_channels = _flute_config.get("channels", ["bug-reports", "task-queue", "general"])
+    _flute_token = _flute_config.get("flute_token", "")
+    _flute_agent_id = f"shepherd:{PROFILE}"
+
+    flute_adapter = FluteAdapter(
+        endpoint=_flute_endpoint,
+        channels=_flute_channels,
+        agent_id=_flute_agent_id,
+        flute_token=_flute_token,
+    )
+
+    async def _on_flute_message(inbound_msg):
+        """Process inbound flute message through gateway pipeline."""
+        global _last_activity
+        _last_activity = time.time()
+
+        # Build a raw-like dict for gateway processing
+        # Use platform-specific user_id and chat_id
+        from shepherd.gateway.adapter_base import PlatformUser
+
+        user = PlatformUser(
+            user_id=inbound_msg.user_id,
+            display_name=inbound_msg.user_id,
+            platform="flute",
+        )
+
+        print(f"[flute] Processing: {inbound_msg.user_id} in #{inbound_msg.chat_id}: {inbound_msg.content[:80]}", flush=True)
+
+        # Extract story_id from raw payload for cross-agent traceability
+        _story_id = inbound_msg.raw_payload.get("story_id", "") if inbound_msg.raw_payload else ""
+        _content = inbound_msg.content
+        if _story_id:
+            _content = f"[story_id: {_story_id}] {_content}"
+
+        try:
+            # Build raw payload that gateway can process
+            raw_flute = {
+                "event": {
+                    "type": "flute_message",
+                    "sender": {
+                        "sender_id": {"open_id": inbound_msg.user_id},
+                        "sender_type": "user",
+                    },
+                    "message": {
+                        "message_id": inbound_msg.message_id,
+                        "chat_id": f"flute:{inbound_msg.chat_id}",
+                        "content": json.dumps({"text": _content}),
+                        "create_time": str(int(inbound_msg.timestamp * 1000)),
+                    },
+                },
+                "_flute_original": inbound_msg.raw_payload,
+            }
+
+            # Run through gateway
+            _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
+            results = _run_async(
+                gateway.process(raw_flute),
+                timeout=_gw_timeout,
+                heartbeat_chat_id=f"flute:{inbound_msg.chat_id}",
+                heartbeat_adapter=None,  # No heartbeat for flute yet
+            )
+
+            # Send response back to flute
+            for r in results:
+                if r.get("response"):
+                    response_text = r["response"]
+                    # v2.1: return-to-origin — a terminal A2A message (done/answer)
+                    # whose origin is a human Feishu chat reports to the human via
+                    # send_message, NOT back to the sub-agent (avoids 向人类汇报发到子 Agent).
+                    _fmsg = inbound_msg.raw_payload or {}
+                    _ftype = _fmsg.get("type", _fmsg.get("msg_type", ""))
+                    _forigin = _fmsg.get("origin", "")
+                    if _ftype in ("done", "answer") and _forigin.startswith("feishu:"):
+                        print(
+                            f"[flute] suppress reply-to-subagent (origin={_forigin}, type={_ftype})",
+                            flush=True,
+                        )
+                        continue
+                    # Send via flute adapter — await directly in the SSE event loop
+                    await flute_adapter.send_message(
+                        inbound_msg.chat_id, response_text
+                    )
+                    print(f"[flute] Response sent to #{inbound_msg.chat_id}: {response_text[:80]}...", flush=True)
+        except Exception as e:
+            print(f"[flute] Gateway error: {e}", flush=True)
+            import traceback
+            traceback.print_exc()
+
+    flute_adapter.on_message(_on_flute_message)
+
+    # Start flute polling in background thread
+    # v3.0: Use WebSocket if available, fall back to SSE
+    try:
+        from shepherd.gateway.flute_adapter import _ws_lib as _flute_ws_lib
+    except ImportError:
+        _flute_ws_lib = None
+
+    def _flute_poll_thread():
+        flute_adapter._running = True
+        if _flute_ws_lib is not None:
+            asyncio.run(flute_adapter._ws_loop())
+        else:
+            asyncio.run(flute_adapter._sse_loop())
+
+    import threading
+    _flute_thread = threading.Thread(target=_flute_poll_thread, daemon=True, name="flute-poll")
+    _flute_thread.start()
+    print(f"[flute] Started — endpoint: {_flute_endpoint}, channels: {_flute_channels}", flush=True)
+    # Report startup status with Flute connectivity
+    reporter.emit("gateway", reporter.locales.t("gateway.start",
+        profile=PROFILE,
+        platforms="飞书在线，牧笛在线" if _flute_enabled else "飞书在线",
+        time=time.strftime("%Y-%m-%d %H:%M:%S")))
+
+# ── Learning background task ──
+_learning_chat_id = _profile_config.get("deployment", {}).get("home_channel", {}).get("feishu_chat_id", "")
+if _learning_chat_id:
+    from shepherd.gateway.learning_task import run_learning_loop
+    _learning_thread = threading.Thread(
+        target=lambda: asyncio.run(run_learning_loop(
+            adapter=adapter,
+            chat_id=_learning_chat_id,
+            backend=backend,
+            skills_dir=get_skills_dir(),
+            profile_id=PROFILE,
+            interval_hours=6,
+        )),
+        daemon=True,
+        name="learning-loop",
+    )
+    _learning_thread.start()
+    print(f"[learning] loop started — interval=6h profile={PROFILE}", flush=True)
+
+client.start()

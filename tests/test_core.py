@@ -1,0 +1,314 @@
+"""Tests for the agent core loop.
+
+These tests mock the LLM to avoid real API calls, focusing on:
+- Text-only response (no tool calls)
+- Tool call → execution → continue loop
+- max_turns exhaustion
+- Tool failure handling
+- Session history prepending
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from shepherd.core.loop import agent_loop
+from shepherd.tools.registry import ToolRegistry
+
+
+# ── helpers ────────────────────────────────────────────────────────────
+
+def _mock_llm_text(text: str = "hello world"):
+    """Return an AsyncMock that behaves like LLM.chat with a text response."""
+    mock = AsyncMock()
+    mock.chat.return_value = {
+        "content": text,
+        "tool_calls": [],
+        "usage": {"input_tokens": 10, "output_tokens": 3},
+    }
+    return mock
+
+
+def _mock_llm_tool_calls(tool_calls: list[dict], content: str = ""):
+    """Return an AsyncMock that returns tool calls."""
+    mock = AsyncMock()
+    mock.chat.return_value = {
+        "content": content,
+        "tool_calls": tool_calls,
+        "usage": {"input_tokens": 20, "output_tokens": 5},
+    }
+    return mock
+
+
+def _mock_llm_sequence(responses: list[dict]):
+    """Return an AsyncMock whose chat() yields a sequence of responses."""
+    mock = AsyncMock()
+    mock.chat.side_effect = responses
+    return mock
+
+
+# ── tests ──────────────────────────────────────────────────────────────
+
+class TestAgentLoopBasic:
+    """Text-only responses and basic loop behaviour."""
+
+    @pytest.mark.asyncio
+    async def test_text_response_no_tools(self, base_config):
+        """When LLM returns text without tool calls, loop stops and returns text."""
+        mock_llm = _mock_llm_text("Hello, user!")
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            result = await agent_loop("hi", base_config)
+        assert result == "Hello, user!"
+
+    @pytest.mark.asyncio
+    async def test_empty_registry_does_not_break(self, base_config):
+        """An empty tool registry still works for text-only interactions."""
+        mock_llm = _mock_llm_text("ok")
+        registry = ToolRegistry()  # no tools registered
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            result = await agent_loop("test", base_config, registry=registry)
+        assert result == "ok"
+
+
+class TestAgentLoopToolCalling:
+    """Multi-turn interactions with tool calls."""
+
+    @pytest.mark.asyncio
+    async def test_single_tool_call_then_text(self, base_config, echo_tool):
+        """LLM calls a tool on turn 1, then emits text on turn 2."""
+        registry = ToolRegistry()
+        registry.register(echo_tool)
+
+        responses = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "tc_1", "name": "echo", "input": {"text": "ping"}}
+                ],
+                "usage": {"input_tokens": 20, "output_tokens": 5},
+            },
+            {
+                "content": "echo completed",
+                "tool_calls": [],
+                "usage": {"input_tokens": 15, "output_tokens": 3},
+            },
+        ]
+        mock_llm = _mock_llm_sequence(responses)
+
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            result = await agent_loop("ping", base_config, registry=registry)
+        assert result == "echo completed"
+        assert mock_llm.chat.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_multi_tool_calls_in_one_turn(self, base_config, echo_tool):
+        """LLM returns multiple tool calls in a single response."""
+        registry = ToolRegistry()
+        registry.register(echo_tool)
+
+        responses = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "t1", "name": "echo", "input": {"text": "a"}},
+                    {"id": "t2", "name": "echo", "input": {"text": "b"}},
+                ],
+                "usage": {"input_tokens": 20, "output_tokens": 5},
+            },
+            {
+                "content": "both done",
+                "tool_calls": [],
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            },
+        ]
+        mock_llm = _mock_llm_sequence(responses)
+
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            result = await agent_loop("test", base_config, registry=registry)
+        assert result == "both done"
+
+
+class TestAgentLoopMaxTurns:
+    """Graceful behaviour when max_turns is reached."""
+
+    @pytest.mark.asyncio
+    async def test_max_turns_exhausted_returns_last_content(
+        self, base_config, echo_tool
+    ):
+        """When max_turns is reached, loop returns the last text content."""
+        registry = ToolRegistry()
+        registry.register(echo_tool)
+
+        # Make LLM always return a tool call — loop will exhaust turns.
+        responses = [
+            {
+                "content": f"turn {i}",
+                "tool_calls": [
+                    {"id": f"t{i}", "name": "echo", "input": {"text": str(i)}}
+                ],
+                "usage": {"input_tokens": 15, "output_tokens": 3},
+            }
+            for i in range(1, 6)  # max_turns=5 in base_config
+        ]
+        mock_llm = _mock_llm_sequence(responses)
+
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            result = await agent_loop("loop", base_config, registry=registry)
+        # Should have made exactly max_turns calls
+        assert mock_llm.chat.call_count == 5
+        # Returns the content of the last response
+        assert result == "turn 5"
+
+
+class TestAgentLoopToolFailure:
+    """Tool failures should not crash the loop."""
+
+    @pytest.mark.asyncio
+    async def test_tool_failure_returns_error_and_continues(
+        self, base_config, failing_tool
+    ):
+        """When a tool fails, the error string is returned to the LLM,
+        and the loop continues."""
+        registry = ToolRegistry()
+        registry.register(failing_tool)
+
+        responses = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "f1", "name": "failer", "input": {}}
+                ],
+                "usage": {"input_tokens": 20, "output_tokens": 5},
+            },
+            {
+                "content": "handled failure gracefully",
+                "tool_calls": [],
+                "usage": {"input_tokens": 15, "output_tokens": 4},
+            },
+        ]
+        mock_llm = _mock_llm_sequence(responses)
+
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            result = await agent_loop("test", base_config, registry=registry)
+        assert result == "handled failure gracefully"
+
+
+class TestSessionHistory:
+    """Session history prepending."""
+
+    @pytest.mark.asyncio
+    async def test_session_history_prepended(self, base_config):
+        """Previous messages are prepended before the current user message."""
+        mock_llm = _mock_llm_text("resumed")
+        history = [{"role": "user", "content": "prev question"},
+                   {"role": "assistant", "content": "prev answer"}]
+
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            result = await agent_loop(
+                "new message", base_config, session_history=history
+            )
+        assert result == "resumed"
+
+
+class TestRoleAlternation:
+    """Verify strict role alternation: user→assistant→tool→assistant."""
+
+    @pytest.mark.asyncio
+    async def test_message_sequence_has_correct_roles(
+        self, base_config, echo_tool
+    ):
+        """After a tool call + result, messages have correct role alternation."""
+        registry = ToolRegistry()
+        registry.register(echo_tool)
+
+        responses = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "x1", "name": "echo", "input": {"text": "test"}}
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 3},
+            },
+            {
+                "content": "done",
+                "tool_calls": [],
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            },
+        ]
+        mock_llm = _mock_llm_sequence(responses)
+
+        # Capture the messages sent to LLM.chat on each call
+        captured_messages = []
+
+        async def _capture(messages, **kwargs):
+            captured_messages.append([m.copy() for m in messages])
+            return responses[len(captured_messages) - 1]
+
+        mock_llm.chat.side_effect = _capture
+
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            await agent_loop("test", base_config, registry=registry)
+
+        # Turn 1: user message only
+        assert len(captured_messages) >= 1
+        roles_1 = [m["role"] for m in captured_messages[0]]
+        assert roles_1 == ["user"]
+
+        # Turn 2: user + assistant(tool_use blocks) + user(tool_result blocks)
+        assert len(captured_messages) >= 2
+        roles_2 = [m["role"] for m in captured_messages[1]]
+        # Should be: user, assistant(tool_use), user(tool_result)
+        assert roles_2 == ["user", "assistant", "user"]
+
+
+class TestPromptCaching:
+    """Prompt caching protection: tools and system prompt stay constant."""
+
+    @pytest.mark.asyncio
+    async def test_tools_and_system_do_not_change(self, base_config, echo_tool):
+        """The tools list and system prompt remain identical across turns."""
+        registry = ToolRegistry()
+        registry.register(echo_tool)
+
+        responses = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "name": "echo", "input": {"text": "a"}}
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 3},
+            },
+            {
+                "content": "final",
+                "tool_calls": [],
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            },
+        ]
+
+        calls = []
+
+        async def _capture(messages, tools=None, system=None):
+            calls.append({"tools": tools, "system": system})
+            return responses[len(calls) - 1]
+
+        mock_llm = AsyncMock()
+        mock_llm.chat.side_effect = _capture
+
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            await agent_loop("test", base_config, registry=registry)
+
+        # Both calls should have the same tools and system
+        assert len(calls) == 2
+        assert calls[0]["tools"] == calls[1]["tools"]
+        assert calls[0]["system"] == calls[1]["system"]

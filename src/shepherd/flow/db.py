@@ -1,0 +1,714 @@
+"""Flow DB — Schema + CRUD for stories, phases, tasks, bugs, progress_log."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from dataclasses import dataclass
+from typing import Optional
+
+
+# ── Data classes ──
+
+@dataclass
+class FlowStory:
+    id: str
+    title: str
+    status: str
+    assignee: str
+    content: str = ""
+    user_id: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    archived_at: str = ""
+
+@dataclass
+class FlowPhase:
+    id: str
+    story_id: str
+    title: str
+    sequence: int
+    status: str
+
+@dataclass
+class FlowTask:
+    id: str
+    phase_id: str
+    story_id: str
+    title: str
+    sequence: int
+    status: str
+    assignee: str
+
+@dataclass
+class FlowBug:
+    id: str
+    task_id: str
+    title: str
+    severity: str
+    status: str
+
+@dataclass
+class ProgressReport:
+    """Result of a story_progress call."""
+    report_id: str
+    story_id: str
+    task_id: str
+    status: str
+    progress_pct: int
+    summary: str
+    blockers: str
+    estimated_remaining_minutes: int
+    idempotency_hash: str
+    created_at: str
+    checkpoint_status: str = "ok"
+    warnings: list = None
+
+    def __post_init__(self):
+        if self.warnings is None:
+            self.warnings = []
+
+@dataclass
+class StoryApproval:
+    """Pending approval for a destructive action on a Story."""
+    approval_id: str
+    story_id: str
+    action: str
+    chat_id: str
+    agent_profile: str
+    created_at: str
+    status: str  # pending | approved | rejected
+
+
+# ── DB connection ──
+
+FLOW_DB_PATH = os.environ.get(
+    "SHEPHERD_FLOW_DB_PATH",
+    os.path.expanduser("~/.shepherd/data/flow.db")
+)
+# Backward-compat: keep DB_PATH alias
+DB_PATH = FLOW_DB_PATH
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+# ── Schema ──
+
+def ensure_schema() -> None:
+    conn = _connect()
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS flow_stories (
+            id          TEXT PRIMARY KEY,
+            title       TEXT NOT NULL,
+            content     TEXT NOT NULL DEFAULT '',
+            status      TEXT NOT NULL DEFAULT 'open',
+            assignee    TEXT NOT NULL DEFAULT '',
+            user_id     TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            archived_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS flow_phases (
+            id          TEXT PRIMARY KEY,
+            story_id    TEXT NOT NULL,
+            title       TEXT NOT NULL,
+            sequence    INTEGER NOT NULL DEFAULT 1,
+            status      TEXT NOT NULL DEFAULT 'open',
+            FOREIGN KEY (story_id) REFERENCES flow_stories(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS flow_tasks (
+            id          TEXT PRIMARY KEY,
+            phase_id    TEXT NOT NULL,
+            story_id    TEXT NOT NULL,
+            title       TEXT NOT NULL,
+            sequence    INTEGER NOT NULL DEFAULT 1,
+            status      TEXT NOT NULL DEFAULT 'open',
+            assignee    TEXT NOT NULL DEFAULT '',
+            completed_at TEXT,
+            FOREIGN KEY (phase_id) REFERENCES flow_phases(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS flow_bugs (
+            id          TEXT PRIMARY KEY,
+            story_id    TEXT NOT NULL,
+            title       TEXT NOT NULL,
+            severity    TEXT NOT NULL DEFAULT 'medium',
+            status      TEXT NOT NULL DEFAULT 'open',
+            created_at  TEXT DEFAULT (datetime('now', 'localtime')),
+            FOREIGN KEY (story_id) REFERENCES flow_stories(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS flow_progress_log (
+            report_id             TEXT PRIMARY KEY,
+            story_id              TEXT NOT NULL,
+            task_id               TEXT NOT NULL,
+            status                TEXT NOT NULL,
+            progress_pct          INTEGER NOT NULL DEFAULT 0,
+            summary               TEXT NOT NULL DEFAULT '',
+            blockers              TEXT NOT NULL DEFAULT '',
+            estimated_remaining_minutes INTEGER DEFAULT 0,
+            idempotency_hash      TEXT NOT NULL DEFAULT '',
+            created_at            TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_fp_story ON flow_phases(story_id, sequence);
+        CREATE INDEX IF NOT EXISTS idx_ft_phase ON flow_tasks(phase_id, sequence);
+        CREATE INDEX IF NOT EXISTS idx_fpl_task ON flow_progress_log(task_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_fpl_story ON flow_progress_log(story_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_fpl_idempotency ON flow_progress_log(idempotency_hash, created_at);
+        CREATE TABLE IF NOT EXISTS story_approvals (
+            approval_id   TEXT PRIMARY KEY,
+            story_id      TEXT NOT NULL,
+            action        TEXT NOT NULL DEFAULT 'delete',
+            chat_id       TEXT NOT NULL DEFAULT '',
+            agent_profile TEXT NOT NULL DEFAULT '',
+            created_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            status        TEXT NOT NULL DEFAULT 'pending',
+            FOREIGN KEY (story_id) REFERENCES flow_stories(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_sa_story ON story_approvals(story_id, status);
+    """)
+    _ensure_story_content_column(conn)
+    _ensure_story_archived_at_column(conn)
+    conn.commit()
+    conn.close()
+
+
+def _ensure_story_archived_at_column(conn: sqlite3.Connection) -> None:
+    """幂等迁移：为旧 flow_stories 表补 archived_at 列（Story 生命周期 · archived 状态）。
+
+    与 _ensure_story_content_column 同模式：新库由 CREATE TABLE 直接带列，
+    旧库 PRAGMA table_info 检测后 ALTER TABLE ADD COLUMN 补齐。
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(flow_stories)")}
+    if "archived_at" not in cols:
+        conn.execute("ALTER TABLE flow_stories ADD COLUMN archived_at TEXT")
+
+
+def _ensure_story_content_column(conn: sqlite3.Connection) -> None:
+    """幂等迁移：为已存在的旧 flow_stories 表补 content 列（Title/Content 分离）。
+
+    新库由 CREATE TABLE 直接带 content 列；旧库（2026-08 之前创建）无该列，
+    此处用 PRAGMA table_info 检测后 ALTER TABLE ADD COLUMN 补齐。
+    参考 MigrationRunner 的幂等设计（不重复执行、不报错）。
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(flow_stories)")}
+    if "content" not in cols:
+        conn.execute(
+            "ALTER TABLE flow_stories ADD COLUMN content TEXT NOT NULL DEFAULT ''"
+        )
+
+
+# ── Story CRUD ──
+
+def truncate_title(text: str, max_len: int = 50) -> tuple[str, bool]:
+    """截断文本为摘要标题（Title/Content 分离：title = 一句话摘要 ≤50 字）。
+
+    Returns:
+        (截断后文本, 是否发生截断)
+    """
+    text = text.strip()
+    if not text:
+        return "未命名需求", False
+    if len(text) > max_len:
+        return text[:max_len], True
+    return text, False
+
+
+def create_story(title: str, content: str = "", assignee: str = "", user_id: str = "") -> FlowStory:
+    """创建 Story：title（摘要）与 content（完整需求）分开落库。"""
+    import uuid
+    story_id = f"story-{uuid.uuid4().hex[:8]}"
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO flow_stories (id, title, content, assignee, user_id) VALUES (?, ?, ?, ?, ?)",
+        (story_id, title, content, assignee, user_id),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
+    conn.close()
+    return _row_to_story(row)
+
+
+def list_stories(
+    status: str = "",
+    limit: int = 20,
+    order_by: str = "updated_at",
+    order_dir: str = "desc",
+) -> tuple[list[FlowStory], int]:
+    """列出 Story（不含 content，控上下文）+ 总数。
+
+    Returns:
+        (stories, total) — total 为按 status 过滤后的总数（COUNT(*)），不受 limit 影响。
+    """
+    if order_by not in ("created_at", "updated_at"):
+        order_by = "updated_at"
+    if order_dir not in ("asc", "desc"):
+        order_dir = "desc"
+
+    conn = _connect()
+    where = "WHERE status = ?" if status else ""
+    params: tuple = (status,) if status else ()
+
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM flow_stories {where}", params
+    ).fetchone()[0]
+
+    rows = conn.execute(
+        f"SELECT id, title, status, created_at, updated_at, assignee "
+        f"FROM flow_stories {where} ORDER BY {order_by} {order_dir.upper()} LIMIT ?",
+        params + (limit,),
+    ).fetchall()
+    conn.close()
+
+    stories = []
+    for r in rows:
+        stories.append(
+            FlowStory(
+                id=r["id"], title=r["title"], status=r["status"],
+                assignee=r["assignee"] or "",
+                content="",
+                user_id="",
+                created_at=r["created_at"],
+                updated_at=r["updated_at"],
+            )
+        )
+    return stories, total
+
+
+def get_story(story_id: str) -> FlowStory:
+    conn = _connect()
+    row = conn.execute("SELECT * FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
+    conn.close()
+    if not row:
+        raise KeyError(f"Story not found: {story_id}")
+    return _row_to_story(row)
+
+
+def get_story_opt(story_id: str) -> FlowStory | None:
+    """Get Story by ID; returns None instead of raising when not found."""
+    conn = _connect()
+    row = conn.execute("SELECT * FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+    return _row_to_story(row)
+
+
+def update_story_status(story_id: str, status: str) -> None:
+    """更新 Story 状态 · Update Story status.
+
+    archived 兼容：status='archived' 时记录归档时间；非 archived 状态清除
+    归档时间（reopen 走 reopen_story / update_story_status 均可）。
+    """
+    conn = _connect()
+    if status == "archived":
+        conn.execute(
+            "UPDATE flow_stories SET status = 'archived', "
+            "archived_at = datetime('now', 'localtime'), "
+            "updated_at = datetime('now', 'localtime') WHERE id = ?",
+            (story_id,),
+        )
+    else:
+        conn.execute(
+            "UPDATE flow_stories SET status = ?, "
+            "archived_at = NULL, "
+            "updated_at = datetime('now', 'localtime') WHERE id = ?",
+            (status, story_id),
+        )
+    conn.commit()
+    conn.close()
+
+
+def archive_story(story_id: str) -> bool:
+    """标记 Story 为已归档 + 记录归档时间 · Mark Story archived with timestamp.
+
+    Returns:
+        True if the story existed (row updated), False if not found.
+    """
+    conn = _connect()
+    cur = conn.execute(
+        "UPDATE flow_stories SET status = 'archived', "
+        "archived_at = datetime('now', 'localtime'), "
+        "updated_at = datetime('now', 'localtime') WHERE id = ?",
+        (story_id,),
+    )
+    conn.commit()
+    existed = cur.rowcount > 0
+    conn.close()
+    return existed
+
+
+def reopen_story(story_id: str) -> bool:
+    """恢复已归档 Story → in_progress，清除归档时间 · Reopen archived Story.
+
+    Only archived stories are reopened; other statuses are untouched.
+
+    Returns:
+        True if a story was actually reopened, False otherwise.
+    """
+    conn = _connect()
+    cur = conn.execute(
+        "UPDATE flow_stories SET status = 'in_progress', "
+        "archived_at = NULL, "
+        "updated_at = datetime('now', 'localtime') "
+        "WHERE id = ? AND status = 'archived'",
+        (story_id,),
+    )
+    conn.commit()
+    reopened = cur.rowcount > 0
+    conn.close()
+    return reopened
+
+
+def _row_to_story(row: sqlite3.Row) -> FlowStory:
+    return FlowStory(
+        id=row["id"], title=row["title"], status=row["status"],
+        assignee=row["assignee"],
+        content=row["content"] if "content" in row.keys() else "",
+        user_id=row["user_id"] if "user_id" in row.keys() else "",
+        created_at=row["created_at"],
+        updated_at=row["updated_at"] if "updated_at" in row.keys() else "",
+        archived_at=row["archived_at"] if "archived_at" in row.keys() else "",
+    )
+
+
+# ── Phase CRUD ──
+
+def create_phase(story_id: str, title: str, sequence: int = 1) -> FlowPhase:
+    import uuid
+    phase_id = f"phase-{uuid.uuid4().hex[:8]}"
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO flow_phases (id, story_id, title, sequence) VALUES (?, ?, ?, ?)",
+        (phase_id, story_id, title, sequence),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM flow_phases WHERE id = ?", (phase_id,)).fetchone()
+    conn.close()
+    return _row_to_phase(row)
+
+
+def get_phase(phase_id: str) -> FlowPhase:
+    conn = _connect()
+    row = conn.execute("SELECT * FROM flow_phases WHERE id = ?", (phase_id,)).fetchone()
+    conn.close()
+    if not row:
+        raise KeyError(f"Phase not found: {phase_id}")
+    return _row_to_phase(row)
+
+
+def get_story_phases(story_id: str) -> list[FlowPhase]:
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT * FROM flow_phases WHERE story_id = ? ORDER BY sequence", (story_id,)
+    ).fetchall()
+    conn.close()
+    return [_row_to_phase(r) for r in rows]
+
+
+def _row_to_phase(row: sqlite3.Row) -> FlowPhase:
+    return FlowPhase(
+        id=row["id"], story_id=row["story_id"], title=row["title"],
+        sequence=row["sequence"], status=row["status"],
+    )
+
+
+# ── Task CRUD ──
+
+def create_task(phase_id: str, story_id: str, title: str, sequence: int = 1, assignee: str = "") -> FlowTask:
+    import uuid
+    task_id = f"task-{uuid.uuid4().hex[:8]}"
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, assignee) VALUES (?, ?, ?, ?, ?, ?)",
+        (task_id, phase_id, story_id, title, sequence, assignee),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM flow_tasks WHERE id = ?", (task_id,)).fetchone()
+    conn.close()
+    return _row_to_task(row)
+
+
+def get_task(task_id: str) -> FlowTask:
+    conn = _connect()
+    row = conn.execute("SELECT * FROM flow_tasks WHERE id = ?", (task_id,)).fetchone()
+    conn.close()
+    if not row:
+        raise KeyError(f"Task not found: {task_id}")
+    return _row_to_task(row)
+
+
+def update_task_status(task_id: str, status: str) -> None:
+    conn = _connect()
+    if status == "in_progress":
+        conn.execute(
+            "UPDATE flow_tasks SET status = 'in_progress' WHERE id = ? AND status = 'open'",
+            (task_id,),
+        )
+    elif status == "done":
+        conn.execute(
+            "UPDATE flow_tasks SET status = 'done', completed_at = datetime('now', 'localtime') WHERE id = ?",
+            (task_id,),
+        )
+    conn.commit()
+    conn.close()
+
+
+def get_phase_tasks(phase_id: str) -> list[FlowTask]:
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT * FROM flow_tasks WHERE phase_id = ? ORDER BY sequence", (phase_id,)
+    ).fetchall()
+    conn.close()
+    return [_row_to_task(r) for r in rows]
+
+
+def _row_to_task(row: sqlite3.Row) -> FlowTask:
+    return FlowTask(
+        id=row["id"], phase_id=row["phase_id"], story_id=row["story_id"],
+        title=row["title"], sequence=row["sequence"], status=row["status"],
+        assignee=row["assignee"],
+    )
+
+
+# ── Phase validation helpers ──
+
+def check_phase_done(phase_id: str) -> tuple[bool, list[str]]:
+    """Check if all tasks in a phase are done."""
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT id, status FROM flow_tasks WHERE phase_id = ?", (phase_id,)
+    ).fetchall()
+    conn.close()
+    if not rows:
+        return False, ["(no tasks in phase)"]
+    missing = [row["id"] for row in rows if row["status"] != "done"]
+    return len(missing) == 0, missing
+
+
+def check_phase_has_progress_logs(phase_id: str) -> tuple[bool, list[str]]:
+    """Check if all tasks in a phase have progress logs."""
+    conn = _connect()
+    task_rows = conn.execute(
+        "SELECT id FROM flow_tasks WHERE phase_id = ?", (phase_id,)
+    ).fetchall()
+    missing = []
+    for t in task_rows:
+        cnt = conn.execute(
+            "SELECT COUNT(*) as cnt FROM flow_progress_log WHERE task_id = ?", (t["id"],)
+        ).fetchone()["cnt"]
+        if cnt == 0:
+            missing.append(t["id"])
+    conn.close()
+    return len(missing) == 0, missing
+
+
+def check_story_complete(story_id: str) -> tuple[bool, str, list[str]]:
+    """L3 gate: can the story be completed?"""
+    conn = _connect()
+    phases = conn.execute(
+        "SELECT id, title, status FROM flow_phases WHERE story_id = ? ORDER BY sequence",
+        (story_id,)
+    ).fetchall()
+    incomplete_phases = [f"Phase '{p['title']}' — {p['status']}" for p in phases if p["status"] != "done"]
+    if incomplete_phases:
+        conn.close()
+        return False, f"{len(incomplete_phases)} phase(s) not done", incomplete_phases
+    all_incomplete_tasks = []
+    for p in phases:
+        tasks = conn.execute(
+            "SELECT id, title, status FROM flow_tasks WHERE phase_id = ?", (p["id"],)
+        ).fetchall()
+        all_incomplete_tasks.extend(
+            f"Task '{t['title']}' — {t['status']}" for t in tasks if t["status"] != "done"
+        )
+    if all_incomplete_tasks:
+        conn.close()
+        return False, f"{len(all_incomplete_tasks)} task(s) not done", all_incomplete_tasks
+    conn.close()
+    return True, "All phases and tasks done", []
+
+
+def refresh_phase_statuses(story_id: str) -> None:
+    """Auto-update phase statuses based on task completion."""
+    conn = _connect()
+    phases = conn.execute(
+        "SELECT id FROM flow_phases WHERE story_id = ? ORDER BY sequence", (story_id,)
+    ).fetchall()
+    for i, p in enumerate(phases):
+        tasks = conn.execute(
+            "SELECT id, status FROM flow_tasks WHERE phase_id = ?", (p["id"],)
+        ).fetchall()
+        if not tasks:
+            continue
+        all_done = all(t["status"] == "done" for t in tasks)
+        any_in_progress = any(t["status"] == "in_progress" for t in tasks)
+        if all_done:
+            conn.execute("UPDATE flow_phases SET status = 'done' WHERE id = ?", (p["id"],))
+            if i + 1 < len(phases):
+                conn.execute(
+                    "UPDATE flow_phases SET status = 'in_progress' WHERE id = ? AND status = 'open'",
+                    (phases[i + 1]["id"],)
+                )
+        elif any_in_progress:
+            conn.execute("UPDATE flow_phases SET status = 'in_progress' WHERE id = ?", (p["id"],))
+    conn.commit()
+    conn.close()
+
+
+# ── Progress logging ──
+
+def write_progress_log(
+    story_id: str,
+    task_id: str,
+    status: str,
+    summary: str = "",
+    completed_items: list = None,
+    current_item: str = "",
+    blockers: list = None,
+    artifacts: list = None,
+    estimated_remaining_minutes: int = 0,
+) -> ProgressReport:
+    """Write a progress report entry. Returns the created ProgressReport."""
+    import uuid, hashlib
+    
+    ensure_schema()
+    conn = _connect()
+    
+    idem_input = f"{task_id}:{status}:{summary}"
+    idem_hash = hashlib.sha256(idem_input.encode()).hexdigest()[:16]
+    
+    existing = conn.execute(
+        "SELECT * FROM flow_progress_log WHERE idempotency_hash = ? AND created_at > datetime('now', '-60 seconds')",
+        (idem_hash,)
+    ).fetchone()
+    
+    if existing:
+        report = ProgressReport(
+            report_id=existing["report_id"],
+            story_id=existing["story_id"],
+            task_id=existing["task_id"],
+            status=existing["status"],
+            progress_pct=existing["progress_pct"],
+            summary=existing["summary"],
+            blockers=existing["blockers"],
+            estimated_remaining_minutes=existing["estimated_remaining_minutes"] or 0,
+            idempotency_hash=idem_hash,
+            created_at=existing["created_at"],
+            checkpoint_status="idempotent_merge",
+        )
+        conn.close()
+        return report
+    
+    report_id = f"rpt-{uuid.uuid4().hex[:8]}"
+    blockers_json = json.dumps(blockers or [])
+    
+    conn.execute(
+        """INSERT INTO flow_progress_log 
+           (report_id, story_id, task_id, status, summary, blockers, estimated_remaining_minutes, idempotency_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (report_id, story_id, task_id, status, summary, blockers_json, estimated_remaining_minutes, idem_hash),
+    )
+    conn.commit()
+
+    # Update task status to match progress status
+    update_task_status(task_id, status)
+
+    report = ProgressReport(
+        report_id=report_id,
+        story_id=story_id,
+        task_id=task_id,
+        status=status,
+        progress_pct=0,
+        summary=summary,
+        blockers=blockers_json,
+        estimated_remaining_minutes=estimated_remaining_minutes,
+        idempotency_hash=idem_hash,
+        created_at="",
+        checkpoint_status="ok",
+    )
+    conn.close()
+    return report
+
+
+# ── Story deletion · 删除 Story ──
+
+def delete_story(story_id: str) -> bool:
+    """Delete a Story and all related phases, tasks, bugs, and progress logs.
+
+    Returns True if the story existed and was deleted, False if not found.
+    """
+    conn = _connect()
+    row = conn.execute("SELECT id FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
+    if not row:
+        conn.close()
+        return False
+    conn.execute("DELETE FROM flow_progress_log WHERE story_id = ?", (story_id,))
+    conn.execute("DELETE FROM flow_bugs WHERE story_id = ?", (story_id,))
+    conn.execute("DELETE FROM flow_tasks WHERE story_id = ?", (story_id,))
+    conn.execute("DELETE FROM flow_phases WHERE story_id = ?", (story_id,))
+    conn.execute("DELETE FROM flow_stories WHERE id = ?", (story_id,))
+    conn.execute("DELETE FROM story_approvals WHERE story_id = ?", (story_id,))
+    conn.commit()
+    conn.close()
+    return True
+
+
+# ── Approval CRUD · 审批挂起 ──
+
+def create_approval(story_id: str, action: str, chat_id: str = "",
+                    agent_profile: str = "") -> StoryApproval:
+    """Create a pending approval record for a destructive story action."""
+    import uuid
+    approval_id = f"apv-{uuid.uuid4().hex[:8]}"
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO story_approvals (approval_id, story_id, action, chat_id, agent_profile) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (approval_id, story_id, action, chat_id, agent_profile),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM story_approvals WHERE approval_id = ?", (approval_id,)
+    ).fetchone()
+    conn.close()
+    return _row_to_approval(row)
+
+
+def get_approval(approval_id: str) -> StoryApproval | None:
+    """Get approval by ID. Returns None if not found."""
+    conn = _connect()
+    row = conn.execute(
+        "SELECT * FROM story_approvals WHERE approval_id = ?", (approval_id,)
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
+    return _row_to_approval(row)
+
+
+def update_approval_status(approval_id: str, status: str) -> None:
+    """Update approval status (approved / rejected)."""
+    conn = _connect()
+    conn.execute(
+        "UPDATE story_approvals SET status = ? WHERE approval_id = ?",
+        (status, approval_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _row_to_approval(row: sqlite3.Row) -> StoryApproval:
+    return StoryApproval(
+        approval_id=row["approval_id"],
+        story_id=row["story_id"],
+        action=row["action"],
+        chat_id=row["chat_id"] if "chat_id" in row.keys() else "",
+        agent_profile=row["agent_profile"] if "agent_profile" in row.keys() else "",
+        created_at=row["created_at"],
+        status=row["status"],
+    )

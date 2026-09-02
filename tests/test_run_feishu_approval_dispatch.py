@@ -1,0 +1,296 @@
+"""run_feishu 卡片事件分发单测 · Unit tests for _handle_card_action dispatch.
+
+背景 · Background:
+  run_feishu.py 模块级有重依赖（LLM / MemoryGate / WS Client），import 会超时，
+  因此沿用 test_run_feishu_card_action.py 的 AST 提取技术（只提取被测函数本体）。
+
+被测改造 · Dispatch under test (阶段一):
+  _handle_card_action 先查 value 里 `shepherd_action`：
+  - 命中 → 走通用审批引擎（feishu_approval_adapter.parse_callback → engine.resolve）
+  - 未命中 → 走旧 Story 删除审批逻辑（阶段二迁移前保持可用）
+
+注意：本文件与 test_run_feishu_card_action.py 的 fake_db fixture 都会替换
+sys.modules['shepherd.flow.db']，存在 sys.path 污染，必须单独跑本模块。
+"""
+
+import ast
+import asyncio
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from src.shepherd.approval.adapters import FeishuApprovalAdapter
+
+RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
+SOURCE = RUN_FEISHU.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE)
+
+_FUNCTION_NAMES = [
+    "_handle_card_action",
+    "_handle_approval_engine_callback",
+    "_resolve_approval_and_notify",
+    "_is_operator_authorized",
+    "_get_allowed_users",
+    "_extract_callback_chat_id",
+    "_remember_sender_name",
+    "_display_name",
+]
+
+
+def _extract_functions(names):
+    fns = [
+        n for n in TREE.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names
+    ]
+    mod = ast.Module(body=fns, type_ignores=[])
+    ns = {
+        "json": json,
+        "print": print,
+        # _handle_card_action 复用 FeishuApprovalAdapter._normalize_value（循环剥层）
+        "FeishuApprovalAdapter": FeishuApprovalAdapter,
+        # 名字缓存（v2）：_remember_sender_name / _display_name 引用共享 dict
+        "_sender_name_cache": {},
+    }
+    exec(compile(mod, f"<rf:{names}>", "exec"), ns)
+    return ns
+
+
+_ns = _extract_functions(_FUNCTION_NAMES)
+_handle_card_action = _ns["_handle_card_action"]
+_handle_approval_engine_callback = _ns["_handle_approval_engine_callback"]
+_resolve_approval_and_notify = _ns["_resolve_approval_and_notify"]
+_is_operator_authorized = _ns["_is_operator_authorized"]
+_get_allowed_users = _ns["_get_allowed_users"]
+_extract_callback_chat_id = _ns["_extract_callback_chat_id"]
+_remember_sender_name = _ns["_remember_sender_name"]
+_display_name = _ns["_display_name"]
+# 互相引用：函数 A 调用函数 B 时，从 __globals__ 解析
+_handle_card_action.__globals__["_handle_approval_engine_callback"] = _handle_approval_engine_callback
+# fire-and-forget 改造后：_handle_approval_engine_callback 需要授权检查 / chat 提取 / 共享 executor
+_handle_approval_engine_callback.__globals__["_is_operator_authorized"] = _is_operator_authorized
+_handle_approval_engine_callback.__globals__["_extract_callback_chat_id"] = _extract_callback_chat_id
+_handle_approval_engine_callback.__globals__["_remember_sender_name"] = _remember_sender_name
+_handle_approval_engine_callback.__globals__["_display_name"] = _display_name
+_is_operator_authorized.__globals__["_get_allowed_users"] = _get_allowed_users
+_get_allowed_users.__globals__["_profile_config"] = {}  # 未配置白名单 → 默认放行
+
+
+class _FakeCardExecutor:
+    """模拟共享 _CARD_EXECUTOR：记录 submit，不真正执行。"""
+
+    def __init__(self):
+        self.submitted = []
+
+    def submit(self, fn, *args, **kwargs):
+        self.submitted.append((fn, args, kwargs))
+        return None
+
+
+_CARD_EXECUTOR = _FakeCardExecutor()
+_handle_approval_engine_callback.__globals__["_CARD_EXECUTOR"] = _CARD_EXECUTOR
+_handle_approval_engine_callback.__globals__["_run_resolve_background"] = (
+    lambda cb: None  # fire-and-forget：submit 参数引用，fake executor 不真正执行
+)
+
+
+class _FakeReq:
+    """模拟 ApprovalRequest（最小可用）."""
+
+    def __init__(self, approval_id, status="pending", chat_id="oc_1"):
+        self.id = approval_id
+        self.status = status
+        self.chat_id = chat_id
+
+    def is_pending(self):
+        return self.status == "pending"
+
+
+class _FakeEngine:
+    """模拟 ApprovalEngine：记录 resolve 调用."""
+
+    def __init__(self, req=None):
+        self._req = req
+        self.resolved = []
+        self.notify_sent = []
+
+    def get(self, approval_id):
+        return self._req
+
+    async def resolve(self, approval_id, decision, decided_by=""):
+        self.resolved.append((approval_id, decision, decided_by))
+        if self._req is not None and self._req.id == approval_id:
+            self._req.status = "approved" if decision == "approve" else "rejected"
+        return decision == "approve"
+
+
+class _FakeAdapter:
+    """模拟 FeishuApprovalAdapter：parse_callback 走真实逻辑，send 记录."""
+
+    def __init__(self):
+        self.sent_resolved = []
+
+    def parse_callback(self, raw):
+        return FeishuApprovalAdapter().parse_callback(raw)
+
+    async def send_approval_resolved(self, chat_id, req):
+        self.sent_resolved.append((chat_id, req))
+
+
+def _call_handle(action_value):
+    """构造 raw payload 调用 _handle_card_action，注入 stub 全局."""
+    engine = _FakeEngine()
+    adapter = _FakeAdapter()
+
+    def fake_run_async(coro, timeout=30, **kw):
+        return asyncio.run(coro)
+
+    _handle_card_action.__globals__.update({
+        "feishu_approval_adapter": adapter,
+        "approval_engine": engine,
+        "_run_async": fake_run_async,
+    })
+    raw = {
+        "event": {
+            "type": "card.action.trigger",
+            "action": {"value": action_value, "tag": "button"},
+            "operator": {"open_id": "ou_user1"},
+        }
+    }
+    _handle_card_action(raw)
+    return engine, adapter
+
+
+# ── 新分发：shepherd_action → 引擎 ──
+
+class TestApprovalEngineDispatch:
+    def test_dict_value_approve_routes_to_engine(self):
+        """dict value（shepherd_action=approve）→ 引擎 resolve + 回执."""
+        engine, adapter = _call_handle({
+            "shepherd_action": "approve",
+            "approval_id": "apv-new-1",
+        })
+        # 引擎未找到审批 → 打印 not found，不调 resolve（幂等保护）
+        assert engine.resolved == []
+
+    def test_dict_value_approve_resolves_when_found(self):
+        """审批存在 → engine.resolve('apv-new-1', 'approve', decided_by='ou_user1')"""
+        engine, adapter = _call_handle({
+            "shepherd_action": "approve",
+            "approval_id": "apv-new-2",
+        })
+        # 需要 engine.get 返回 pending 审批 —— 先注入再调用
+        # （_call_handle 用空 engine；这里直接测 _resolve_approval_and_notify 逻辑）
+        req = _FakeReq("apv-new-2")
+        eng = _FakeEngine(req)
+        adp = _FakeAdapter()
+        _resolve_approval_and_notify.__globals__["approval_engine"] = eng
+        _resolve_approval_and_notify.__globals__["feishu_approval_adapter"] = adp
+        asyncio.run(_resolve_approval_and_notify(
+            FeishuApprovalAdapter().parse_callback({
+                "event": {
+                    "action": {"value": {"shepherd_action": "approve", "approval_id": "apv-new-2"}},
+                    "operator": {"open_id": "ou_user1"},
+                }
+            })
+        ))
+        assert eng.resolved == [("apv-new-2", "approve", "ou_user1")]
+        assert adp.sent_resolved == [], "v2: 不再发送复述消息（resolved card 已展示决策）"
+
+    def test_str_value_routes_to_engine(self):
+        """str value（JSON 字符串）→ 同样命中新分发."""
+        engine, adapter = _call_handle(
+            json.dumps({"shepherd_action": "reject", "approval_id": "apv-new-3"})
+        )
+        assert engine.resolved == []  # engine.get 返回 None → not found
+
+    def test_double_encoded_str_value_routes_to_engine(self):
+        """双重编码 str value（飞书 SDK 反序列化后 value 是转义 JSON 字符串）
+        → 循环剥层 → 同样命中新分发（不再 invalid value type: str 丢弃）."""
+        engine, adapter = _call_handle(
+            json.dumps(json.dumps(
+                {"shepherd_action": "approve", "approval_id": "apv-new-3b"}
+            ))
+        )
+        assert engine.resolved == []  # engine.get 返回 None → not found
+        # _FakeAdapter.parse_callback 走真实 FeishuApprovalAdapter.parse_callback
+        # （含循环剥层）→ 校验 approve 被正确翻译，而不是被丢弃
+        cb = adapter.parse_callback({
+            "event": {
+                "action": {"value": json.dumps(json.dumps(
+                    {"shepherd_action": "approve", "approval_id": "apv-new-3b"}
+                ))},
+                "operator": {"open_id": "ou_user1"},
+            }
+        })
+        assert cb is not None
+        assert cb.approval_id == "apv-new-3b"
+        assert cb.action == "approve"
+
+    def test_reject_action_routes_to_engine(self):
+        engine, adapter = _call_handle({
+            "shepherd_action": "reject",
+            "approval_id": "apv-new-4",
+        })
+        assert engine.resolved == []
+
+
+# ── 旧逻辑：无 shepherd_action → Story 删除 ──
+
+class TestLegacyStoryDeleteDispatch:
+    @pytest.fixture
+    def fake_db(self, monkeypatch):
+        """替换 shepherd.flow.db 延迟 import（旧逻辑路径）. """
+        db = types.ModuleType("shepherd.flow.db")
+
+        def ensure_schema():
+            pass
+
+        def get_approval(approval_id):
+            return None
+
+        def update_approval_status(approval_id, status):
+            pass
+
+        def delete_story(story_id):
+            return True
+
+        def get_story(story_id):
+            raise KeyError(story_id)
+
+        db.ensure_schema = ensure_schema
+        db.get_approval = get_approval
+        db.update_approval_status = update_approval_status
+        db.delete_story = delete_story
+        db.get_story = get_story
+        sys.modules["shepherd"] = types.ModuleType("shepherd")
+        sys.modules["shepherd.flow"] = types.ModuleType("shepherd.flow")
+        sys.modules["shepherd.flow.db"] = db
+        return db
+
+    def test_legacy_button_value_still_uses_old_logic(self, fake_db, capsys):
+        """旧 story delete 卡片（button 值，无 shepherd_action）→ 走旧逻辑."""
+        _call_handle({"approval_id": "apv-legacy-1", "button": "approve"})
+        out = capsys.readouterr().out
+        assert "approval not found: apv-legacy-1" in out
+        assert "shepherd_action" not in out
+
+    def test_legacy_str_value_still_uses_old_logic(self, fake_db, capsys):
+        _call_handle(json.dumps({"approval_id": "apv-legacy-2", "button": "reject"}))
+        out = capsys.readouterr().out
+        assert "approval not found: apv-legacy-2" in out
+
+    def test_missing_approval_id_still_guarded(self, fake_db, capsys):
+        _call_handle({"button": "approve"})
+        out = capsys.readouterr().out
+        assert "missing approval_id" in out
+
+
+# ── 源码断言 · Source-level assertions ──
+
+def test_dispatch_order_shepherd_action_first():
+    """_handle_card_action 中 shepherd_action 检查必须在旧逻辑之前."""
+    body = SOURCE.split("def _handle_card_action")[1].split("def _handle_approval_engine_callback")[0]
+    assert body.index("shepherd_action") < body.index("Story 删除审批")

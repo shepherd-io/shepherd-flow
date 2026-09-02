@@ -1,0 +1,267 @@
+"""i18n 单测 · i18n unit tests (design-i18n-v1.0).
+
+覆盖 · Coverage:
+- LocaleManager 语言回退：zh 缺 key → en 兜底；双缺 → key 名 + 开发期告警日志
+- 插值：{var} str.format（含缺参不崩溃）
+- `locales check` 同步校验：en/zh key 集合一致（一致 pass / 不一致 fail）
+- CLI：python -m shepherd.locales check 退出码
+- 迁移回归：approval.* / story.* key 在 en+zh 都存在
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from shepherd.locales import (
+    LocaleManager,
+    check_locales_sync,
+    check_no_mixed_language,
+    flatten_keys,
+    locales_dir,
+    main,
+)
+
+
+# ═══════════════════════════════════════════════════════
+# Fixtures · 临时 locales 目录（模拟 zh 缺 key 场景）
+# ═══════════════════════════════════════════════════════
+
+@pytest.fixture
+def partial_locales_dir(tmp_path):
+    """en 有 only_en key、zh 缺该 key 的临时语言目录."""
+    (tmp_path / "en.yaml").write_text(
+        'gateway:\n  start: "Gateway {profile}"\nonly_en: "English-only string"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "zh.yaml").write_text(
+        'gateway:\n  start: "网关 {profile}"\n',
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+@pytest.fixture
+def mismatched_locales_dir(tmp_path):
+    """zh 与 en key 集合不一致（zh 缺 only_en、多 extra_key）."""
+    (tmp_path / "en.yaml").write_text(
+        'gateway:\n  start: "Gateway {profile}"\nonly_en: "English-only"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "zh.yaml").write_text(
+        'gateway:\n  start: "网关 {profile}"\nextra_key: "多余"\n',
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+@pytest.fixture
+def mixed_language_dir(tmp_path):
+    """含双语混排的临时语言目录（en 含中文 / zh 含 中文·English 与英文词）."""
+    (tmp_path / "en.yaml").write_text(
+        'approval:\n  approved: "✅ 已批准 · Approved"\n  title: "🔐 审批请求 — {action}"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "zh.yaml").write_text(
+        'approval:\n  approved: "✅ 已批准 · Approved"\n  decided_by: "**审批人**: {decided_by}"\n'
+        'story:\n  deleted: "Story 已不存在"\n  not_found: "Story not found: {story_id}"\n'
+        'commands:\n  tip_5: "输入 /tools on|off 开关显示，触发 coding-flow"\n',
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+# ═══════════════════════════════════════════════════════
+# LocaleManager 语言回退 · Language fallback
+# ═══════════════════════════════════════════════════════
+
+class TestLanguageFallback:
+
+    def test_zh_missing_key_falls_back_to_en(self, partial_locales_dir):
+        lm = LocaleManager("zh", locales_dir=str(partial_locales_dir))
+        assert lm.t("only_en") == "English-only string"
+
+    def test_zh_present_key_uses_zh(self, partial_locales_dir):
+        lm = LocaleManager("zh", locales_dir=str(partial_locales_dir))
+        assert lm.t("gateway.start", profile="x") == "网关 x"
+
+    def test_en_missing_key_returns_key(self, partial_locales_dir):
+        lm = LocaleManager("en", locales_dir=str(partial_locales_dir))
+        assert lm.t("nope.missing") == "nope.missing"
+
+    def test_both_missing_returns_key(self, partial_locales_dir):
+        lm = LocaleManager("zh", locales_dir=str(partial_locales_dir))
+        assert lm.t("both.missing") == "both.missing"
+
+    def test_missing_key_logs_warning(self, partial_locales_dir, caplog):
+        import logging
+        with caplog.at_level(logging.WARNING):
+            lm = LocaleManager("zh", locales_dir=str(partial_locales_dir))
+            lm.t("both.missing")
+        assert any("missing key" in r.message for r in caplog.records)
+
+    def test_real_locales_have_approval_and_story_keys(self):
+        """迁移回归：approval.* / story.* key 在真实 en/zh 都存在且可解析."""
+        for lang in ("en", "zh"):
+            lm = LocaleManager(lang)
+            assert lm.t("approval.approved") != "approval.approved"
+            assert lm.t("approval.rejected") != "approval.rejected"
+            assert lm.t("approval.timeout") != "approval.timeout"
+            assert lm.t("approval.confirm_delete_title") != "approval.confirm_delete_title"
+            assert lm.t("story.deleted") != "story.deleted"
+            assert lm.t("story.not_found", story_id="s1") != "story.not_found"
+            assert lm.t("story.timeout") != "story.timeout"
+
+
+# ═══════════════════════════════════════════════════════
+# 插值 · Interpolation
+# ═══════════════════════════════════════════════════════
+
+class TestInterpolation:
+
+    def test_format_interpolation(self):
+        lm = LocaleManager("en")
+        assert "myprofile" in lm.t("gateway.start", profile="myprofile")
+
+    def test_format_no_kwargs_returns_raw_template(self):
+        # 无 kwargs → 返回原始模板（_arg_preview 等调用方自己 format，依赖此行为）
+        lm = LocaleManager("en")
+        assert "{" in lm.t("gateway.start")
+
+    def test_format_wrong_param_returns_key_no_crash(self):
+        # kwargs 有但缺所需占位符 → 不崩溃，返回 key + 告警
+        lm = LocaleManager("en")
+        assert lm.t("gateway.start", wrong="x") == "gateway.start"
+
+    def test_partial_path_fallback(self):
+        lm = LocaleManager("en")
+        assert lm.t("gateway.start.extra") == "gateway.start.extra"
+
+    def test_non_string_hit_returns_key(self):
+        # 命中父命名空间（dict）→ 返回 key
+        lm = LocaleManager("en")
+        assert lm.t("gateway") == "gateway"
+
+
+# ═══════════════════════════════════════════════════════
+# flatten_keys
+# ═══════════════════════════════════════════════════════
+
+class TestFlattenKeys:
+
+    def test_nested_flatten(self):
+        data = {"a": {"b": "1", "c": {"d": "2"}}, "e": "3"}
+        assert flatten_keys(data) == {"a.b", "a.c.d", "e"}
+
+
+# ═══════════════════════════════════════════════════════
+# locales check · 同步校验
+# ═══════════════════════════════════════════════════════
+
+class TestCheckLocalesSync:
+
+    def test_real_locales_in_sync(self):
+        ok, report = check_locales_sync()
+        assert ok is True, f"locales out of sync: {report}"
+        assert report == {}
+
+    def test_mismatch_reported(self, mismatched_locales_dir):
+        ok, report = check_locales_sync(str(mismatched_locales_dir))
+        assert ok is False
+        assert "zh" in report
+        zh_issues = " ".join(report["zh"])
+        assert "only_en" in zh_issues   # zh 缺 only_en
+        assert "extra_key" in zh_issues  # zh 多 extra_key
+
+    def test_missing_en_yaml_reported(self, tmp_path):
+        ok, report = check_locales_sync(str(tmp_path))
+        assert ok is False
+        assert "error" in report
+
+
+# ═══════════════════════════════════════════════════════
+# 双语混排检测 · Mixed-language detection (design-i18n-v1.1)
+# ═══════════════════════════════════════════════════════
+
+class TestNoMixedLanguage:
+
+    def test_real_locales_clean(self):
+        ok, report = check_no_mixed_language()
+        assert ok is True, f"mixed-language detected: {report}"
+        assert report == {}
+
+    def test_en_containing_cjk_fails(self, mixed_language_dir):
+        ok, report = check_no_mixed_language(str(mixed_language_dir))
+        assert ok is False
+        assert "en" in report
+        en_issues = " ".join(report["en"])
+        assert "approval.approved" in en_issues
+        assert "contains CJK" in en_issues
+
+    def test_zh_mixed_dot_pattern_fails(self, mixed_language_dir):
+        ok, report = check_no_mixed_language(str(mixed_language_dir))
+        assert ok is False
+        assert "zh" in report
+        zh_issues = " ".join(report["zh"])
+        assert "approval.approved" in zh_issues
+        assert "mixed" in zh_issues
+
+    def test_zh_non_whitelisted_latin_word_fails(self, mixed_language_dir):
+        ok, report = check_no_mixed_language(str(mixed_language_dir))
+        assert ok is False
+        assert "zh" in report
+        zh_issues = " ".join(report["zh"])
+        assert "story.not_found" in zh_issues
+        assert "non-whitelisted" in zh_issues
+
+    def test_zh_whitelist_and_slash_cmd_pass(self, mixed_language_dir):
+        # 白名单词（Story）、斜杠命令参数（/tools on|off）、连字符专名（coding-flow）不算混排
+        ok, report = check_no_mixed_language(str(mixed_language_dir))
+        zh_issues = " ".join(report.get("zh", []))
+        assert "story.deleted" not in zh_issues
+        assert "commands.tip_5" not in zh_issues
+        assert "approval.decided_by" not in zh_issues
+
+    def test_missing_yaml_reported(self, tmp_path):
+        ok, report = check_no_mixed_language(str(tmp_path))
+        assert ok is False
+        assert "zh" in report
+
+
+# ═══════════════════════════════════════════════════════
+# CLI · python -m shepherd.locales check
+# ═══════════════════════════════════════════════════════
+
+class TestCli:
+
+    def test_main_check_ok(self):
+        assert main(["check"]) == 0
+
+    def test_main_check_mixed_language_fails(self, mixed_language_dir, monkeypatch):
+        import shepherd.locales as loc
+        monkeypatch.setattr(loc, "_DEFAULT_LOCALES_DIR", str(mixed_language_dir))
+        assert main(["check"]) == 1
+
+    def test_main_no_args_usage(self):
+        assert main([]) == 2
+
+    def test_main_bad_subcommand(self):
+        assert main(["bogus"]) == 2
+
+    def test_subprocess_check_exit_0(self):
+        """CI 可跑：python -m shepherd.locales check 退出码 0."""
+        repo_root = os.path.join(os.path.dirname(__file__), "..")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.path.join(repo_root, "src")
+        proc = subprocess.run(
+            [sys.executable, "-m", "shepherd.locales", "check"],
+            capture_output=True, text=True, cwd=repo_root, env=env,
+            timeout=30,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "sync OK" in proc.stdout

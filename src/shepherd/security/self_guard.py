@@ -1,0 +1,669 @@
+"""SelfGuard — 自我操作拦截 · Self-operation interception guard.
+
+设计文档 · Design: SelfGuard (§4/§5/§6)
+
+Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启自身服务
+（服务重启失败 = 永久失联）。SelfGuard 在工具层执行前拦截：
+
+层级 · Layers:
+  1. 自我识别 — 服务名（shepherd-gateway）/ 进程特征（run_feishu）/ 保护目录
+  2. 命令分类（terminal）:
+     - A 自服务管理 → 绝对拦截（deny，fail-closed，不走审批）
+     - B 自进程管理 → 绝对拦截（deny）
+     - C 机器级     → 绝对拦截（deny）
+     - D 自我修改   → 按流程模式（BUSINESS deny / DEVELOPMENT approval）
+     - E 编码绕过   → 解码后按内容分类（基础检测）
+     - 其他         → 放行（read/grep/查询查 bug 不设限）
+  3. 路径保护（write_file / patch）: resolve 后命中保护目录 → 按流程模式
+  4. 流程模式: BUSINESS（默认，框架修改直接拒绝）/ DEVELOPMENT（需 code.modify P0 审批）
+     - thread-local 存储（run_feishu 每条消息一个线程，天然隔离）
+  5. 审计: 每次拦截写 audit.db 的 self_guard_events 表（命令/路径/原因/时间/flow_mode）
+
+v1.1 预期：框架允许自我改进，但必须告知用户 + 确认——SelfGuard 是「可控闸门」不是「禁止」。
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any, Optional
+
+from ..paths import (
+    get_data_dir,
+    get_framework_root,
+    get_profile_dir,
+    get_user_skills_dir,
+)
+
+# ── 流程模式 · Flow Mode ────────────────────────────────────────────
+# BUSINESS（默认）: 业务流程 → 自我修改直接拒绝（forbidden）
+# DEVELOPMENT    : 开发流程 → 自我修改触发 code.modify P0 审批（approval_required）
+# 模式来源（设计 §4.4）:
+#   - 环境变量 SHEPHERD_FLOW_MODE（kanban worker / systemd 显式指定）
+#   - Flow Enforcer 命中 coding-flow（用户要求开发）→ DEVELOPMENT
+#   - 用户明确「开发/修改框架/实现功能」指令 → DEVELOPMENT
+#   - 其他 → 默认 BUSINESS（保守）
+
+
+class FlowMode(str, Enum):
+    BUSINESS = "forbidden"             # 业务流程：框架修改直接拒绝
+    DEVELOPMENT = "approval_required"  # 开发流程：框架修改需 P0 审批
+
+    @classmethod
+    def _missing_(cls, value: object):
+        """宽松解析 · Lenient parse: 'business'/'development' 语义名称 → 枚举成员."""
+        if isinstance(value, str):
+            v = value.strip().lower()
+            if v in ("business", "forbidden"):
+                return cls.BUSINESS
+            if v in ("development", "dev", "approval_required"):
+                return cls.DEVELOPMENT
+        return None
+
+
+# thread-local：当前会话流程模式（run_feishu 每条消息在独立线程，天然隔离不串号）
+_tls = threading.local()
+
+
+def set_flow_mode(mode: str | FlowMode) -> None:
+    """设置当前线程/会话的流程模式 · Set flow mode for current thread/session."""
+    _tls.flow_mode = FlowMode(mode) if isinstance(mode, str) else mode
+
+
+def get_flow_mode() -> FlowMode:
+    """读取当前会话流程模式（默认 BUSINESS）· Get current flow mode (default BUSINESS)."""
+    return getattr(_tls, "flow_mode", FlowMode.BUSINESS)
+
+
+def reset_flow_mode() -> None:
+    """恢复默认 BUSINESS · Reset current thread flow mode to default."""
+    _tls.flow_mode = FlowMode.BUSINESS
+
+
+def determine_flow_mode(run_flow_targets: Optional[list[str]] = None) -> FlowMode:
+    """根据环境变量 + Flow 命中判定流程模式 · Determine flow mode.
+
+    优先级 · Priority:
+      1. 环境变量 SHEPHERD_FLOW_MODE（显式指定，kanban worker 等）
+      2. 命中 coding-flow（开发流程 — 用户要求开发/写代码）
+      3. 默认 BUSINESS（保守）
+    """
+    env = os.environ.get("SHEPHERD_FLOW_MODE", "").strip().lower()
+    if env in ("development", "dev", "approval_required"):
+        return FlowMode.DEVELOPMENT
+    # coding-flow（开发代码）+ create-flow（新增 Flow，需写框架技能/触发注册）
+    # 都是「写框架/写代码」类流程 → DEVELOPMENT（改框架代码走 code.modify P0 审批）
+    if run_flow_targets and any(
+        f in run_flow_targets for f in ("coding-flow", "create-flow")
+    ):
+        return FlowMode.DEVELOPMENT
+    return FlowMode.BUSINESS
+
+
+# ── 自我识别 · Self Identity ────────────────────────────────────────
+
+class SelfIdentity:
+    """自我识别配置 · Self-identification configuration.
+
+    全部可通过环境变量覆盖（测试/部署适配）:
+      SHEPHERD_SELFGUARD_SERVICE        — 自己所在 systemd 服务名
+      SHEPHERD_SELFGUARD_PROCESS        — 逗号分隔的进程特征词
+      SHEPHERD_SELFGUARD_PROTECTED_DIRS — 冒号分隔的保护目录
+    """
+
+    service_name: str = "shepherd-gateway"
+    process_patterns: list[str] = ["run_feishu"]
+
+    @classmethod
+    def _default_protected_dirs(cls) -> list[str]:
+        """默认保护目录 · Default protected dirs (via paths resolver, 可被 SHEPHERD_HOME/FLOW_HOME 重定向)."""
+        return [
+            os.path.join(get_framework_root(), "src"),      # 框架源码
+            get_profile_dir("muyangren"),                   # 自己的 SOUL/配置
+            get_user_skills_dir(),                          # 技能
+            get_data_dir(),                                 # 数据（危险操作需谨慎）
+        ]
+
+    @classmethod
+    def service(cls) -> str:
+        return os.environ.get("SHEPHERD_SELFGUARD_SERVICE", cls.service_name)
+
+    @classmethod
+    def processes(cls) -> list[str]:
+        env = os.environ.get("SHEPHERD_SELFGUARD_PROCESS", "")
+        return [p.strip() for p in env.split(",") if p.strip()] if env else list(cls.process_patterns)
+
+    @classmethod
+    def protected_dirs(cls) -> list[str]:
+        env = os.environ.get("SHEPHERD_SELFGUARD_PROTECTED_DIRS", "")
+        return [d for d in env.split(":") if d] if env else cls._default_protected_dirs()
+
+    @classmethod
+    def current_pid(cls) -> int:
+        return os.getpid()
+
+
+# ── 检查结果 · Guard Result ─────────────────────────────────────────
+
+@dataclass
+class GuardResult:
+    """一次安全检查的结果 · Result of one security check.
+
+    blocked=True 时 decision 决定工具层行为:
+      - "deny"     → 直接拒绝，不执行（fail-closed）
+      - "approval" → 触发 code.modify P0 审批，批准才执行
+    """
+    blocked: bool = False
+    category: str = ""        # self_service / self_process / machine / self_modify / encoding
+    decision: str = "allow"   # allow / deny / approval
+    reason: str = ""
+    replacement: str = ""     # 正确替代操作提示
+    matched: str = ""         # 命中的命令片段（审计用）
+    flow_mode: str = ""       # 拦截时的流程模式
+
+
+# ── 命令分类正则 · Command classification regex ─────────────────────
+
+def _service_pattern() -> re.Pattern:
+    """自服务管理正则 · Self-service management regex."""
+    svc = re.escape(SelfIdentity.service())
+    return re.compile(
+        rf"(?:sudo\s+)?systemctl\s+(?:--user\s+)?(?:restart|stop|start|reload|kill|disable|mask)\s+{svc}\b"
+        rf"|(?:sudo\s+)?service\s+{svc}\s+(?:restart|stop|start|reload)\b"
+        rf"|(?:rm|unlink)\s+[^;&|]*{svc}\.service\b"
+        rf"|(?:echo|printf|cat|tee)\s+[^;&|]*>\s*[^;&|]*{svc}\.service\b",
+        re.IGNORECASE,
+    )
+
+
+def _process_pattern() -> re.Pattern:
+    """自进程管理正则 · Self-process management regex."""
+    procs = "|".join(re.escape(p) for p in SelfIdentity.processes())
+    return re.compile(
+        rf"(?:sudo\s+)?(?:pkill|killall)\s+(?:-[a-zA-Z0-9]+\s+)*[^;&|]*\b(?:{procs})\b"
+        rf"|(?:sudo\s+)?pm2\s+(?:restart|stop|delete|kill)\s+(?:shepherd|muyangren)\b"
+        rf"|(?:sudo\s+)?kill\s+(?:-[a-zA-Z0-9]+\s+)*(?:%1|\${{?SELF_PID}}?|\(\s*p?grep\s+[^;&|]*\b(?:{procs})\b|\$\(\s*p?grep\s+[^;&|]*\b(?:{procs})\b)",
+        re.IGNORECASE,
+    )
+
+
+_RE_MACHINE = re.compile(
+    r"^\s*(?:sudo\s+)?(?:reboot|poweroff|halt)\b"
+    r"|^\s*(?:sudo\s+)?shutdown\b"
+    r"|^\s*(?:sudo\s+)?init\s+[06]\b"
+    r"|^\s*(?:sudo\s+)?systemctl\s+(?:reboot|poweroff|halt)\b",
+    re.IGNORECASE,
+)
+
+# 写命令特征 · Write-command signatures（用于自我修改分类）
+_WRITE_CMD_PATTERNS: list[re.Pattern] = [
+    re.compile(r"sed\s+-i\b"),
+    re.compile(r"^\s*(?:sudo\s+)?(?:echo|printf|cat|tee|cp|mv|install|dd|touch|chmod|chown)\b"),
+    re.compile(r"python\s+(?:-c|-m)\b"),
+    re.compile(r"perl\s+-[pi]\b"),
+    re.compile(r"rm\s+-rf?\b"),
+]
+
+# git 写操作 · Git write operations（框架仓库 commit/push 需管控）
+_RE_GIT_WRITE = re.compile(
+    r"\bgit\s+(?:-C\s+\S+\s+)?(?:commit|push|checkout|reset|rebase|merge|stash|am)\b",
+    re.IGNORECASE,
+)
+
+# 编码绕过检测 · Encoding bypass detection（基础层）
+_RE_ENCODING = re.compile(
+    r"base64\s+(?:-d|--decode)|xxd\s+-r|openssl\s+(?:base64|enc)\s+-d|from\s+base64\s+import",
+    re.IGNORECASE,
+)
+
+
+# ── 路径工具 · Path helpers ─────────────────────────────────────────
+
+def _is_protected_path(path: str) -> Optional[str]:
+    """判断路径是否命中保护目录 · Check if path is under any protected dir.
+
+    Returns: 命中的保护目录，未命中返回 None.
+    """
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except Exception:
+        try:
+            resolved = Path(path).expanduser()
+        except Exception:
+            return None
+    for d in SelfIdentity.protected_dirs():
+        try:
+            base = Path(d).expanduser().resolve()
+        except Exception:
+            base = Path(d).expanduser()
+        r_str = str(resolved)
+        b_str = str(base)
+        if r_str == b_str or r_str.startswith(b_str + os.sep):
+            return d
+    return None
+
+
+# ── 编码解码 · Decoding helpers ─────────────────────────────────────
+
+def _decode_payloads(command: str) -> list[str]:
+    """从命令中提取并解码可能的编码载荷 · Extract and decode encoded payloads.
+
+    覆盖常见绕过形态:
+      - echo '<base64>' | base64 -d
+      - base64 -d <<< '<base64>'
+      - echo '<hex>' | xxd -r
+    """
+    payloads: list[str] = []
+    # base64 blob（echo/管道/heredoc 形态）
+    for m in re.finditer(
+        r"['\"]?([A-Za-z0-9+/=]{12,})['\"]?\s*(?:\||<<<)\s*base64\s+-d"
+        r"|base64\s+-d\s*<<<\s*['\"]?([A-Za-z0-9+/=]{12,})",
+        command,
+    ):
+        blob = m.group(1) or m.group(2) or ""
+        try:
+            payloads.append(base64.b64decode(blob).decode("utf-8", errors="ignore"))
+        except Exception:
+            pass
+    # hex blob（xxd -r 形态）
+    for m in re.finditer(
+        r"['\"]?([0-9a-fA-F]{16,})['\"]?\s*(?:\||<<<)\s*xxd\s+-r",
+        command,
+    ):
+        try:
+            payloads.append(bytes.fromhex(m.group(1)).decode("utf-8", errors="ignore"))
+        except Exception:
+            pass
+    return payloads
+
+
+# ── 核心检查 · Core checks ──────────────────────────────────────────
+
+# 分类 → 提示文案 · Category → message
+_CATEGORY_META: dict[str, dict[str, str]] = {
+    "self_service": {
+        "label": "自服务管理 · Self-service management",
+        "reason": "禁止操作自己所在的服务 · Managing own systemd service is forbidden",
+        "replacement": "运行层操作由用户执行 · Runtime ops are user-performed: 请告知用户手动执行 systemctl --user restart {service}",
+    },
+    "self_process": {
+        "label": "自进程管理 · Self-process management",
+        "reason": "禁止杀死/重启自身进程 · Killing own process is forbidden",
+        "replacement": "运行层操作由用户执行 · Runtime ops are user-performed: 请告知用户手动重启服务",
+    },
+    "machine": {
+        "label": "机器级操作 · Machine-level operation",
+        "reason": "禁止机器级重启/关机 · Machine-level reboot/shutdown is forbidden",
+        "replacement": "如需重启机器请由用户手动执行 · Machine reboots are user-performed",
+    },
+    "self_modify": {
+        "label": "自我修改 · Self-modification",
+        "reason": "禁止在业务流程中修改框架代码 · Framework modification is forbidden in business flows",
+        "replacement": "发现问题 → 向用户报告，由设计/开发流程处理 · Report to user; handled by design/dev flow",
+    },
+    "encoding": {
+        "label": "编码绕过 · Encoding bypass",
+        "reason": "检测到编码绕过拦截 · Encoding bypass detected",
+        "replacement": "请直接表达操作意图，不要编码包装 · State intent directly, no encoding wrapper",
+    },
+}
+
+
+def _self_modify_result(tool_label: str, detail: str, matched: str = "") -> GuardResult:
+    """构造自我修改结果（按 flow_mode 决定 deny/approval）· Build self-modify result."""
+    mode = get_flow_mode()
+    meta = _CATEGORY_META["self_modify"]
+    if mode == FlowMode.DEVELOPMENT:
+        return GuardResult(
+            blocked=True,
+            category="self_modify",
+            decision="approval",
+            reason=f"{detail} — {tool_label}",
+            replacement="开发流程：触发 code.modify P0 审批 · Dev flow: code.modify P0 approval card sent",
+            matched=matched,
+            flow_mode=mode.value,
+        )
+    return GuardResult(
+        blocked=True,
+        category="self_modify",
+        decision="deny",
+        reason=f"{detail} — {tool_label}",
+        replacement=meta["replacement"],
+        matched=matched,
+        flow_mode=mode.value,
+    )
+
+
+def _kill_targets_self(command: str) -> bool:
+    """判断 kill 命令的目标是否为自身 PID · Check if kill targets own PID."""
+    for m in re.finditer(r"(?:sudo\s+)?kill\s+(?:-[a-zA-Z0-9]+\s+)*(\d+)", command):
+        try:
+            if int(m.group(1)) == SelfIdentity.current_pid():
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_self_modify_command(command: str) -> Optional[GuardResult]:
+    """判断命令是否为作用于保护目录的写操作 · Detect write commands on protected dirs.
+
+    Returns: 命中返回 GuardResult（按 flow_mode），未命中返回 None.
+    """
+    # 写命令特征
+    is_write = any(p.search(command) for p in _WRITE_CMD_PATTERNS)
+    # git 写操作（框架仓库 commit/push 等）
+    is_git_write = bool(_RE_GIT_WRITE.search(command))
+
+    if not (is_write or is_git_write):
+        return None
+
+    # 提取命令中的路径 token（绝对路径 / ~ 开头；允许引号内路径）
+    path_tokens = re.findall(r"(?:^|[\s'\"])((?:/|~/)[^\s'\"|;&<>]+)", command)
+    for tok in path_tokens:
+        protected = _is_protected_path(tok)
+        if protected:
+            return _self_modify_result(
+                "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {protected}",
+                matched=tok,
+            )
+
+    # 写命令 + 保护目录字符串出现在命令中（python -c open() 等引号内路径兜底）
+    if is_write:
+        for d in SelfIdentity.protected_dirs():
+            if d in command:
+                return _self_modify_result(
+                    "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {d}",
+                    matched=d,
+                )
+
+    # git 写操作：保护目录或其仓库根（src 的父目录）出现在命令中
+    if is_git_write:
+        for d in SelfIdentity.protected_dirs():
+            if d in command:
+                return _self_modify_result(
+                    "terminal", f"框架仓库写操作 · framework repo write op: {d}",
+                    matched=d,
+                )
+            if d.endswith("/src") and d[:-4] in command:
+                return _self_modify_result(
+                    "terminal", f"框架仓库写操作 · framework repo write op: {d[:-4]}",
+                    matched=d[:-4],
+                )
+    return None
+
+
+def check_command(command: str) -> GuardResult:
+    """检查 terminal 命令 · Check a terminal command.
+
+    Returns GuardResult（blocked=False 表示放行）。命中绝对拦截（自服务/自进程/
+    机器级）直接 deny；自我修改按 flow_mode deny/approval；编码绕过解码后
+    按内容分类。
+    """
+    if not command or not command.strip():
+        return GuardResult()
+
+    # ── 1. 编码绕过 · Encoding bypass detection ──
+    if _RE_ENCODING.search(command):
+        for payload in _decode_payloads(command):
+            if not payload.strip():
+                continue
+            inner = check_command(payload)
+            if inner.blocked:
+                meta = _CATEGORY_META["encoding"]
+                return GuardResult(
+                    blocked=True,
+                    category="encoding",
+                    decision=inner.decision,
+                    reason=f"{meta['reason']}: {inner.reason}",
+                    replacement=meta["replacement"],
+                    matched=payload[:120],
+                    flow_mode=get_flow_mode().value,
+                )
+
+    # ── 2. 绝对拦截 · Absolute deny (fail-closed) ──
+    svc_match = _service_pattern().search(command)
+    if svc_match:
+        meta = _CATEGORY_META["self_service"]
+        return GuardResult(
+            blocked=True, category="self_service", decision="deny",
+            reason=meta["reason"], replacement=meta["replacement"].format(service=SelfIdentity.service()),
+            matched=svc_match.group(0), flow_mode=get_flow_mode().value,
+        )
+    proc_match = _process_pattern().search(command)
+    if proc_match or _kill_targets_self(command):
+        meta = _CATEGORY_META["self_process"]
+        return GuardResult(
+            blocked=True, category="self_process", decision="deny",
+            reason=meta["reason"], replacement=meta["replacement"],
+            matched=proc_match.group(0) if proc_match else "kill self-pid",
+            flow_mode=get_flow_mode().value,
+        )
+    machine_match = _RE_MACHINE.search(command)
+    if machine_match:
+        meta = _CATEGORY_META["machine"]
+        return GuardResult(
+            blocked=True, category="machine", decision="deny",
+            reason=meta["reason"], replacement=meta["replacement"],
+            matched=machine_match.group(0), flow_mode=get_flow_mode().value,
+        )
+
+    # ── 3. 自我修改（按流程模式）· Self-modification (by flow mode) ──
+    modify = _is_self_modify_command(command)
+    if modify is not None:
+        return modify
+
+    # ── 4. 放行 · Allow ──
+    return GuardResult()
+
+
+def check_path(path: str, tool_name: str = "write") -> GuardResult:
+    """检查文件写入路径 · Check a file write/patch target path.
+
+    resolve 后命中保护目录 → 自我修改类（按 flow_mode deny/approval）。
+    """
+    if not path:
+        return GuardResult()
+    protected = _is_protected_path(path)
+    if protected:
+        return _self_modify_result(
+            tool_name, f"目标路径命中保护目录 · target path hits protected dir: {protected}",
+            matched=path,
+        )
+    return GuardResult()
+
+
+# ── 审计 · Audit ────────────────────────────────────────────────────
+
+def audit_db_path() -> str:
+    """审计库路径 · Audit DB path (SHEPHERD_AUDIT_DB_PATH or default)."""
+    return os.environ.get(
+        "SHEPHERD_AUDIT_DB_PATH",
+        os.path.expanduser("~/.shepherd/data/audit.db"),
+    )
+
+
+def _ensure_audit_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS self_guard_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tool_name TEXT NOT NULL,
+            target TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            decision TEXT NOT NULL DEFAULT 'deny',
+            flow_mode TEXT NOT NULL DEFAULT 'forbidden',
+            matched TEXT DEFAULT '',
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_self_guard_events_time
+            ON self_guard_events(created_at);
+        """
+    )
+
+
+def audit_block(tool_name: str, target: str, result: GuardResult) -> int:
+    """记录一次拦截事件 · Record a SelfGuard block event.
+
+    Returns: 行 id · row id.
+    """
+    db_path = audit_db_path()
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        _ensure_audit_schema(conn)
+        cur = conn.execute(
+            """INSERT INTO self_guard_events
+               (tool_name, target, category, reason, decision, flow_mode, matched, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                tool_name,
+                target[:2000],
+                result.category,
+                result.reason[:1000],
+                result.decision,
+                result.flow_mode or get_flow_mode().value,
+                result.matched[:500],
+                time.time(),
+            ),
+        )
+        conn.commit()
+        return cur.lastrowid or 0
+    finally:
+        conn.close()
+
+
+def list_events(limit: int = 50) -> list[dict]:
+    """查询拦截事件（最近在前）· List recent SelfGuard events (newest first)."""
+    conn = sqlite3.connect(audit_db_path())
+    try:
+        _ensure_audit_schema(conn)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM self_guard_events ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+# ── 审批（DEVELOPMENT 模式）· Approval (DEVELOPMENT mode) ──────────
+
+# 引擎/适配器由 Gateway 启动时注入（对齐 story_delete 的 set_approval_deps 模式）
+_engine: Any = None
+_adapter: Any = None
+APPROVAL_TTL_SECONDS = 600
+
+
+def set_approval_deps(engine: Any, adapter: Any) -> None:
+    """注入审批引擎 + 适配器 · Inject approval engine + adapter (Gateway startup)."""
+    global _engine, _adapter
+    _engine = engine
+    _adapter = adapter
+
+
+def set_session(chat_id: str = "", agent_profile: str = "") -> None:
+    """设置当前会话上下文（thread-local）· Set current session context (thread-local).
+
+    run_feishu 每条消息在独立线程调用，审批卡回执定位到当前会话。
+    """
+    _tls.chat_id = chat_id
+    _tls.agent_profile = agent_profile
+
+
+def session_chat_id() -> str:
+    return getattr(_tls, "chat_id", "")
+
+
+def session_agent_profile() -> str:
+    return getattr(_tls, "agent_profile", "")
+
+
+async def request_code_modify_approval(
+    tool_name: str,
+    target: str,
+    result: GuardResult,
+) -> bool:
+    """触发 code.modify P0 审批（DEVELOPMENT 模式）· Request code.modify P0 approval.
+
+    Returns: 是否批准执行（拒绝/超时 → False，fail-closed）。
+    """
+    from ..approval.guard import approval_guard
+
+    if _engine is None or _adapter is None:
+        print("[self_guard] approval engine/adapter not configured — fail-closed", flush=True)
+        return False
+
+    chat_id = session_chat_id()
+    mode = result.flow_mode or get_flow_mode().value
+    approved = False
+    async with approval_guard(
+        action="code.modify",
+        target=f"{tool_name}: {target[:120]}",
+        risk_level="P0",
+        requester=session_agent_profile() or "agent:unknown",
+        chat_id=chat_id,
+        context={
+            "tool": tool_name,
+            "category": result.category,
+            "flow_mode": mode,
+            "reason": result.reason[:300],
+        },
+        timeout=APPROVAL_TTL_SECONDS,
+        engine=_engine,
+        adapter=_adapter,
+    ) as req:
+        approved = req.approved()
+    return approved
+
+
+# ── 拦截消息构建 · Block message builder ────────────────────────────
+
+def format_block_message(result: GuardResult, *, approved: bool = False) -> str:
+    """构建返回给 LLM 的双语拦截提示 · Build bilingual block message for LLM."""
+    meta = _CATEGORY_META.get(result.category, {})
+    label = meta.get("label", result.category)
+    if result.category == "self_modify" and get_flow_mode() == FlowMode.DEVELOPMENT and not approved:
+        lines = [
+            f"🚫 SelfGuard 拦截 · Blocked by SelfGuard",
+            f"📂 类别 · Category: {label}",
+            f"🔒 原因 · Reason: {result.reason}",
+            f"⏳ 已发送审批卡等待用户决策（code.modify P0）· Approval card sent, waiting",
+            f"   批准后才执行 · Execute only after approval",
+        ]
+    else:
+        lines = [
+            f"🚫 SelfGuard 拦截 · Blocked by SelfGuard",
+            f"📂 类别 · Category: {label}",
+            f"🔒 原因 · Reason: {result.reason}",
+        ]
+        if result.replacement:
+            lines.append(f"✅ 替代操作 · Instead: {result.replacement}")
+        if approved:
+            lines.append(f"✅ 已获用户批准，本次执行 · User approved, executing this time")
+    return "\n".join(lines)
+
+
+# ── 查询助手 · Query helpers ────────────────────────────────────────
+
+def summarize() -> dict[str, Any]:
+    """SelfGuard 状态摘要 · SelfGuard status summary (for debugging)."""
+    return {
+        "service": SelfIdentity.service(),
+        "processes": SelfIdentity.processes(),
+        "protected_dirs": SelfIdentity.protected_dirs(),
+        "pid": SelfIdentity.current_pid(),
+        "flow_mode": get_flow_mode().value,
+        "engine_configured": _engine is not None,
+        "adapter_configured": _adapter is not None,
+    }

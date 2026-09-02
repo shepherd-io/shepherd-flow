@@ -1,0 +1,1331 @@
+"""GatewayCore — 6-step message processing pipeline.
+
+Ties together all Phase 2 modules:
+  ① Authenticate   (PlatformAdapter.verify_request)
+  ② Extract        (message + user parsing)
+  ③ Session        (30-min TTL session reuse)
+  ④ Route          (shared / standalone dual mode)
+  ⑤ Agent          (LLM reasoning via agent_loop/ContextBuilder)
+  ⑥ Deliver        (DeliveryEngine with retry)
+
+Design: docs/design/gateway.md
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import time
+import uuid
+from typing import Any, Callable, Optional
+
+from shepherd.gateway.adapter_base import InboundMessage, PlatformAdapter, PlatformUser
+from shepherd.gateway.router import AgentRouter
+from shepherd.gateway.delivery import DeliveryEngine
+from shepherd.gateway.markdown_compat import MarkdownCompat
+from shepherd.gateway.status import StatusReporter, NullStatusReporter, get_reporter
+from shepherd.origin import set_origin, resolve_origin, build_origin_injection
+
+logger = logging.getLogger(__name__)
+
+# 24-hour session TTL (seconds) — was 30 min
+SESSION_TTL = 24 * 60 * 60
+
+# Interrupted-session recovery window (seconds). After a gateway restart we
+# recover the previous session — but only if it's younger than this. Older
+# unsealed sessions are treated as stale (should have been sealed) and a new
+# session is opened instead. 48h gives a generous margin over the 24h TTL.
+INTERRUPTED_MAX_AGE = 48 * 60 * 60
+
+# ── Markdown detection (Hermes-style) ──
+# Auto-select msg_type "markdown" (post+md) vs "text" based on content.
+import re as _re
+
+_MD_HINT = _re.compile(
+    r"(^#{1,6}\s)|(^\s*[-*]\s)|(^\s*\d+\.\s)|(^\s*---+\s*$)|(```)|(`[^`\n]+`)|"
+    r"(\*\*[^*\n].+?\*\*)|(~~[^~\n].+?~~)|(<u>.+?</u>)|"
+    r"(\*[^*\n]+\*)|(\[[^\]]+\]\([^)]+\))|(^>\s)|"
+    # Markdown table: header row + separator row (Feishu post+md supports this as of 2026-06)
+    r"(^\|.*\|\n\|[-|: ]+\|)",
+    _re.MULTILINE,
+)
+
+
+def _detect_markdown(text: str) -> str:
+    """Return ``"markdown"`` if *text* contains Markdown syntax, else ``"text"``.
+
+    Hermes-style: match any of ~15 Markdown patterns — headings, lists,
+    code fences, links, bold/italic/strikethrough, blockquotes.
+    """
+    return "markdown" if _MD_HINT.search(text) else "text"
+
+
+def _extract_flute_story_id(msg) -> str | None:
+    """Extract story_id from a Flute InboundMessage's raw_payload.
+
+    Flute messages carry ``story_id`` in the raw payload (stored by the
+    Flute server from the original ``send_flute`` call).  This helper
+    surfaces it so the Gateway can inject it into the Agent context,
+    ensuring ``kanban_create`` calls include the story_id for traceability.
+
+    Returns:
+        The story_id string, or ``None`` if not present / not a Flute message.
+    """
+    raw = getattr(msg, 'raw_payload', None)
+    if not raw or not isinstance(raw, dict):
+        return None
+    # Only Flute messages carry story_id in raw_payload
+    pid = raw.get('story_id', '')
+    if pid and isinstance(pid, str) and pid.strip():
+        return pid.strip()
+    return None
+
+
+def _lookup_story_title(story_id: str) -> str:
+    """Query flow.db to get the story title for display in Agent context.
+
+    Returns empty string on any failure — injection falls back to story_id.
+    """
+    try:
+        import sqlite3
+        db_path = os.path.join(
+            os.environ.get("SHEPHERD_DATA_DIR",
+                           os.path.expanduser("~/.shepherd/data")),
+            "flow.db"
+        )
+        db = sqlite3.connect(db_path)
+        row = db.execute(
+            "SELECT title FROM flow_stories WHERE id = ?", (story_id,)
+        ).fetchone()
+        db.close()
+        if row and row[0]:
+            return row[0]
+    except Exception:
+        pass
+    return ""
+
+
+# ═══════════════════════════════════════════════════════
+# SessionManager
+# ═══════════════════════════════════════════════════════
+
+class SessionManager:
+    """Session lifecycle manager with TTL-based reuse + SQLite persistence.
+
+    Sessions are keyed by ``user_id + chat_id``.  Within *ttl* seconds
+    of the last activity, the same session is reused.  Otherwise a new
+    session is created and the old one is eligible for sealing.
+
+    When *db_path* is provided, sessions and messages are persisted to
+    the ``sessions`` / ``messages`` tables in the SQLite database.
+    When *db_path* is ``None``, operates in pure in-memory mode
+    (backward compatible).
+
+    Sealing (via ``maybe_end``) triggers memory impression when the
+    session ends — either explicitly, after TTL expiry, or when token
+    usage exceeds 80% of the context budget.
+
+    Args:
+        ttl: Session reuse window in seconds (default 1800 = 30 min).
+        token_threshold: Fraction of context budget that triggers
+            auto-seal (default 0.80).
+        db_path: Path to runtime.db for session persistence.  ``None`` = memory-only.
+    """
+
+    def __init__(
+        self,
+        ttl: int = SESSION_TTL,
+        token_threshold: float = 0.80,
+        db_path: Optional[str] = None,
+    ):
+        self.ttl = ttl
+        self.token_threshold = token_threshold
+        self.db_path: Optional[str] = (
+            os.path.expanduser(db_path) if db_path else None
+        )
+        # In-memory session cache: {user_id:chat_id → _SessionRecord}
+        self._sessions: dict[str, _SessionRecord] = {}
+
+    # ── DB helpers ──────────────────────────────
+
+    def _db_connect(self) -> sqlite3.Connection:
+        """Open a connection to runtime.db (for sessions/messages)."""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    # ── API ────────────────────────────────────
+
+    def get_or_create(
+        self,
+        user_id: str,
+        chat_id: str,
+        chat_type: str = "dm",
+        profile_id: str = "",
+    ) -> str:
+        """Return an existing session id or create a new one.
+
+        Args:
+            user_id: Platform user identifier.
+            chat_id: Chat/channel identifier.
+            chat_type: ``'dm'`` or ``'group'``.
+            profile_id: Agent profile id (stored in DB for routing context).
+
+        Returns:
+            A session id string (UUID).
+        """
+        key = f"{user_id}:{chat_id}"
+        now = time.time()
+
+        # 1. Hot path: in-memory cache
+        if key in self._sessions:
+            record = self._sessions[key]
+            if now - record.last_active < self.ttl:
+                record.last_active = now
+                record.message_count += 1
+                return record.session_id
+            # TTL expired — seal in DB (not just drop from memory), then remove.
+            if self.db_path:
+                with self._db_connect() as conn:
+                    conn.execute(
+                        "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
+                        (record.session_id,),
+                    )
+                logger.info("SessionManager: sealed expired session %s (TTL)", record.session_id)
+            del self._sessions[key]
+
+        # 2. Cold path: check DB for active session (if persistence enabled)
+        if self.db_path:
+            session_id = self._db_find_active(user_id, chat_id, now)
+            if not session_id:
+                # ②b. TTL 外但未结束 → 判定为中断，恢复（仅限 48h 窗口内）
+                session_id = self._db_find_interrupted(user_id)
+            if session_id:
+                # Restore to memory cache
+                self._sessions[key] = _SessionRecord(
+                    session_id=session_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    last_active=now,
+                )
+                return session_id
+            # No recoverable session — seal any stale unsealed sessions for
+            # this user so they don't linger forever (and can't be mis-revived).
+            with self._db_connect() as conn:
+                conn.execute(
+                    "UPDATE sessions SET ended_at = datetime('now','localtime') "
+                    "WHERE user_id = ? AND ended_at IS NULL",
+                    (user_id,),
+                )
+
+        # 3. Create new session
+        session_id = str(uuid.uuid4())
+        record = _SessionRecord(
+            session_id=session_id,
+            user_id=user_id,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            last_active=now,
+        )
+        self._sessions[key] = record
+
+        # Persist to DB
+        if self.db_path:
+            self._db_insert_session(session_id, user_id, chat_id, chat_type, profile_id)
+
+        return session_id
+
+    def save_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+    ) -> None:
+        """Persist a message to the DB (no-op when db_path is None)."""
+        if not self.db_path:
+            return
+        with self._db_connect() as conn:
+            # Get current turn number
+            row = conn.execute(
+                "SELECT COALESCE(MAX(turn_number), 0) FROM messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            turn = (row[0] if row else 0) + 1
+
+            conn.execute(
+                """INSERT INTO messages (session_id, role, content, turn_number)
+                   VALUES (?, ?, ?, ?)""",
+                (session_id, role, content, turn),
+            )
+            conn.execute(
+                "UPDATE sessions SET updated_at = datetime('now','localtime'), "
+                "message_count = message_count + 1 WHERE id = ?",
+                (session_id,),
+            )
+
+    def load_messages(
+        self,
+        session_id: str,
+        limit: int = 500,
+    ) -> list[dict[str, str]]:
+        """Load session messages from DB, ordered by insertion.
+
+        Returns the most recent *limit* messages in chronological order
+        (oldest first).  ``limit`` is a safety valve, NOT context management
+        — compression decides what to keep vs. summarize.
+
+        Returns an empty list when db_path is None or session not found.
+        """
+        if not self.db_path:
+            return []
+        with self._db_connect() as conn:
+            rows = conn.execute(
+                """SELECT role, content FROM messages
+                   WHERE session_id = ? ORDER BY id DESC LIMIT ?""",
+                (session_id, limit),
+            ).fetchall()
+        rows.reverse()  # 取最近 limit 条，再反序为时间正序
+        return [{"role": r["role"], "content": r["content"]} for r in rows]
+
+    def maybe_end(
+        self,
+        session_id: str,
+        *,
+        token_usage: int = 0,
+        budget: int = 128000,
+    ) -> bool:
+        """Check if a session should be sealed.
+
+        Seals if:
+        - Token usage exceeds *token_threshold* of *budget*
+        - Session is older than TTL
+
+        When sealed, marks ``ended_at`` in the DB (if persistence enabled).
+
+        Args:
+            session_id: The session to evaluate.
+            token_usage: Estimated current token count.
+            budget: Total context budget in tokens.
+
+        Returns:
+            ``True`` if the session was sealed, ``False`` otherwise.
+        """
+        # Find the session record
+        record: Optional[_SessionRecord] = None
+        record_key: Optional[str] = None
+        for key, rec in self._sessions.items():
+            if rec.session_id == session_id:
+                record = rec
+                record_key = key
+                break
+
+        if record is None:
+            return False
+
+        should_end = False
+
+        # TTL check
+        if time.time() - record.last_active > self.ttl:
+            should_end = True
+
+        # Token threshold check
+        if budget > 0 and token_usage > budget * self.token_threshold:
+            should_end = True
+
+        if should_end and record_key:
+            del self._sessions[record_key]
+            # Mark ended in DB
+            if self.db_path:
+                with self._db_connect() as conn:
+                    conn.execute(
+                        "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
+                        (session_id,),
+                    )
+            logger.info("SessionManager: sealed session %s", session_id)
+            return True
+
+        return False
+
+    def end_session(self, user_id: str, chat_id: str) -> bool:
+        """Force-end the active session for a user+chat pair.
+
+        Seals the most recent unsealed session in the DB directly (not
+        relying on the in-memory cache), so ``/new`` works even after an
+        OOM restart has cleared the cache.
+
+        Sealing only sets ``ended_at`` — messages are retained, so a
+        sealed session can be re-opened later if we add that feature.
+
+        Returns True if a session was found and ended, False otherwise.
+        """
+        key = f"{user_id}:{chat_id}"
+        # Drop the in-memory record if present (cache may be empty after restart).
+        record = self._sessions.pop(key, None)
+
+        if not self.db_path:
+            # Memory-only mode: nothing persisted to seal.
+            return record is not None
+
+        with self._db_connect() as conn:
+            if record is not None:
+                conn.execute(
+                    "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
+                    (record.session_id,),
+                )
+                logger.info("SessionManager: force-ended session %s", record.session_id)
+                return True
+            # Cache miss (e.g. after OOM restart): seal the most recent
+            # unsealed session for this user directly in the DB.
+            row = conn.execute(
+                """SELECT id FROM sessions
+                   WHERE user_id = ? AND ended_at IS NULL
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (user_id,),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
+                    (row["id"],),
+                )
+                logger.info("SessionManager: force-ended session %s (DB fallback)", row["id"])
+                return True
+        return False
+
+
+    def get_session(self, session_id: str) -> Optional[_SessionRecord]:
+        """Look up a session record by id."""
+        for rec in self._sessions.values():
+            if rec.session_id == session_id:
+                return rec
+        return None
+
+    def get_session_user_id(self, session_id: str) -> Optional[str]:
+        """Return the user_id for a session, checking DB if not in memory."""
+        for rec in self._sessions.values():
+            if rec.session_id == session_id:
+                return rec.user_id
+        if self.db_path:
+            with self._db_connect() as conn:
+                row = conn.execute(
+                    "SELECT user_id FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()
+            if row:
+                return row["user_id"]
+        return None
+
+    def get_session_profile_id(self, session_id: str) -> Optional[str]:
+        """Return the profile_id for a session from DB."""
+        if self.db_path:
+            with self._db_connect() as conn:
+                row = conn.execute(
+                    "SELECT profile_id FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()
+            if row:
+                return row["profile_id"]
+        return None
+
+    def update_session_profile(self, session_id: str, profile_id: str) -> None:
+        """Update the profile_id on an existing session row."""
+        if not self.db_path:
+            return
+        with self._db_connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET profile_id = ? WHERE id = ?",
+                (profile_id, session_id),
+            )
+
+    @property
+    def active_count(self) -> int:
+        """Number of active (unsealed) sessions."""
+        return len(self._sessions)
+
+    # ── DB queries ──────────────────────────────
+
+    def _db_find_active(
+        self, user_id: str, chat_id: str, now: float
+    ) -> Optional[str]:
+        """Find an active session in the DB within TTL window.
+
+        A session is 'active' if:
+        - It has the matching user_id (or row exists — chat_id is stored
+          in a separate column but the primary lookup is user_id + profile_id)
+        - ended_at IS NULL
+        - updated_at within TTL
+        """
+        cutoff = now - self.ttl
+        cutoff_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cutoff))
+        with self._db_connect() as conn:
+            # We match by user_id; chat_id is recorded but not part of the
+            # unique index. For DM bots, user_id alone is sufficient to
+            # identify a unique session.
+            # Use > (strict) so ttl=0 correctly creates new sessions.
+            row = conn.execute(
+                """SELECT id FROM sessions
+                   WHERE user_id = ? AND ended_at IS NULL
+                     AND updated_at > ?
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (user_id, cutoff_str),
+            ).fetchone()
+        return row["id"] if row else None
+
+    def _db_find_interrupted(self, user_id: str) -> Optional[str]:
+        """Find an interrupted session (ended_at IS NULL, within recovery window).
+
+        Fallback after _db_find_active fails — recovers sessions that were
+        active when the Gateway went down. Lazy recovery: only triggered
+        on the first message arrival after restart, not at startup.
+
+        Only sessions younger than ``INTERRUPTED_MAX_AGE`` are recovered.
+        Older unsealed sessions are stale (a sealing bug left them open) and
+        should NOT be revived — the caller opens a fresh session instead.
+        """
+        if not self.db_path:
+            return None
+        cutoff = time.time() - INTERRUPTED_MAX_AGE
+        cutoff_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cutoff))
+        with self._db_connect() as conn:
+            row = conn.execute(
+                """SELECT id FROM sessions
+                   WHERE user_id = ? AND ended_at IS NULL
+                     AND updated_at > ?
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (user_id, cutoff_str),
+            ).fetchone()
+        return row["id"] if row else None
+
+    def _db_insert_session(
+        self,
+        session_id: str,
+        user_id: str,
+        chat_id: str,
+        chat_type: str,
+        profile_id: str,
+    ) -> None:
+        """INSERT a new session row."""
+        platform = "feishu"  # Default; could be parameterized
+        mode = "daily" if chat_type == "dm" else "group"
+        with self._db_connect() as conn:
+            conn.execute(
+                """INSERT INTO sessions (id, profile_id, user_id, platform, mode)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (session_id, profile_id, user_id, platform, mode),
+            )
+
+
+class _SessionRecord:
+    """Internal record for a single session."""
+
+    __slots__ = (
+        "session_id", "user_id", "chat_id", "chat_type",
+        "last_active", "message_count",
+    )
+
+    def __init__(
+        self,
+        session_id: str,
+        user_id: str,
+        chat_id: str,
+        chat_type: str = "dm",
+        last_active: float = 0.0,
+    ):
+        self.session_id = session_id
+        self.user_id = user_id
+        self.chat_id = chat_id
+        self.chat_type = chat_type
+        self.last_active = last_active
+        self.message_count = 0
+
+
+# ═══════════════════════════════════════════════════════
+# ContextAssembler
+# ═══════════════════════════════════════════════════════
+
+class ContextAssembler:
+    """Bridge between Gateway and Phase 1 ContextBuilder.
+
+    Assembles the full AgentContext (SOUL, skills, tools, memories,
+    history, budget) for each routed profile.
+
+    Args:
+        context_builder: A ``ContextBuilder`` instance (from
+            ``shepherd.context.builder``).
+        skills_dir: Path to the skills directory (for skill index).
+    """
+
+    def __init__(
+        self,
+        context_builder: Any = None,
+        *,
+        skills_dir: str = "",
+        config_loader: Any = None,
+    ):
+        self.context_builder = context_builder
+        self.skills_dir = skills_dir
+        self._config_loader = config_loader
+
+    async def assemble(
+        self,
+        msg: InboundMessage,
+        session_id: str,
+        profile_id: str,
+        *,
+        session_history: Optional[list[dict[str, str]]] = None,
+        tool_defs: Optional[list[dict[str, Any]]] = None,
+        model_name: str = "",           # 模型名（用于 ToolUseEnforcer）
+    ) -> Any:
+        """Build the full agent context for one profile.
+
+        Args:
+            msg: The canonical inbound message.
+            session_id: Active session identifier.
+            profile_id: Agent profile name (e.g. ``'<agent-profile>'``).
+            session_history: Previous messages from persistent store.
+            tool_defs: Tool schemas to inject.
+
+        Returns:
+            An ``AgentContext`` instance, or a simple dict fallback if
+            ContextBuilder is unavailable.
+        """
+        if self.context_builder:
+            # Use the full ContextBuilder pipeline from Phase 1
+            try:
+                from shepherd.context.builder import AgentContext
+
+                # Load SOUL — framework directory first, profile directory as fallback
+                # 框架目录优先 · Framework souls directory takes priority
+                soul_md = ""
+                _framework_soul = os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))),
+                    "souls", f"{profile_id}.md",
+                )
+                # Resolve to absolute (handles .. in path)
+                _framework_soul = os.path.abspath(_framework_soul)
+                _profile_soul = os.path.expanduser(
+                    f"~/.shepherd/profiles/{profile_id}/soul.md"
+                )
+
+                for soul_path in (_framework_soul, _profile_soul):
+                    if os.path.isfile(soul_path):
+                        try:
+                            with open(soul_path, "r") as f:
+                                soul_md = f.read().strip()
+                            logger.debug(
+                                "ContextAssembler: loaded SOUL for %s from %s (%d chars)",
+                                profile_id, soul_path, len(soul_md),
+                            )
+                            break  # First match wins
+                        except Exception as exc:
+                            logger.warning(
+                                "ContextAssembler: failed to read SOUL for %s from %s: %s",
+                                profile_id, soul_path, exc,
+                            )
+
+                ctx = await self.context_builder.build(
+                    soul_md=soul_md,
+                    output_rules="",
+                    tool_defs=tool_defs,
+                    history=session_history,
+                    user_id=msg.user_id,
+                    agent_profile=profile_id,
+                    skills="",
+                    event=_event_proxy(msg),
+                    model_name=model_name,
+                    language=self._get_language(profile_id),
+                    mode=self._get_mode(profile_id),
+                )
+                return ctx
+            except Exception as exc:
+                logger.warning(
+                    "ContextAssembler: ContextBuilder.build failed: %s — falling back",
+                    exc,
+                )
+
+        # Fallback: minimal context dict
+        return _FallbackContext(
+            user_id=msg.user_id,
+            profile_id=profile_id,
+            content=msg.content,
+            history=session_history or [],
+            tool_defs=tool_defs or [],
+        )
+
+    def estimate_tokens(self, ctx: Any) -> int:
+        """Estimate token count for *ctx*."""
+        if hasattr(ctx, "estimate_tokens"):
+            return ctx.estimate_tokens()
+        return 100  # minimal fallback
+
+    def _get_language(self, profile_id: str) -> str:
+        """Extract language setting from profile config.
+
+        Loads config via ``_config_loader``, reads ``language`` field.
+        Falls back to ``"zh"`` if unavailable.
+        """
+        if not self._config_loader:
+            return "zh"
+        try:
+            config = self._config_loader(profile_id)
+            return config.get("language", "zh")
+        except Exception:
+            return "zh"
+
+    def _get_mode(self, profile_id: str) -> str:
+        """Extract mode setting from profile config.
+
+        Loads config via ``_config_loader``, reads ``mode`` field.
+        Falls back to ``"production"`` if unavailable.
+        Priority: profile.yaml > shared.yaml > "production" (hard default).
+        """
+        if not self._config_loader:
+            return "production"
+        try:
+            config = self._config_loader(profile_id)
+            return config.get("mode", "production")
+        except Exception:
+            return "production"
+
+
+class _FallbackContext:
+    """Minimal context when ContextBuilder is unavailable."""
+    def __init__(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+    @property
+    def full_system(self) -> str:
+        return getattr(self, "system_prompt", "") or ""
+    def estimate_tokens(self) -> int:
+        return len(self.content or "") // 4 + 200
+
+
+class _EventProxy:
+    """Adapter to present InboundMessage as a Feishu-like event object
+    for ContextBuilder/ModeClassifier compatibility."""
+    def __init__(self, msg: InboundMessage):
+        self.content = msg.content
+        self.chat_id = msg.chat_id
+        self.is_group_chat = msg.chat_type == "group"
+        self.mentions = msg.mentions
+        self.user_id = msg.user_id
+
+
+def _event_proxy(msg: InboundMessage) -> _EventProxy:
+    return _EventProxy(msg)
+
+
+# ═══════════════════════════════════════════════════════
+# GatewayCore
+# ═══════════════════════════════════════════════════════
+
+class GatewayCore:
+    """6-step message processing pipeline.
+
+    Orchestrates the full lifecycle of an inbound message:
+
+        ① Authenticate  — verify_request (signature validation)
+        ② Extract       — message + user parsing
+        ③ Session       — get_or_create (TTL reuse)
+        ④ Route          — dual-mode agent routing
+        ⑤ Agent          — LLM reasoning per profile
+        ⑥ Deliver        — send response with retry
+
+    Args:
+        adapter: The platform adapter to use for this message.
+        router: ``AgentRouter`` instance.
+        delivery: ``DeliveryEngine`` instance.
+        session_manager: ``SessionManager`` instance.
+        context_assembler: ``ContextAssembler`` instance.
+        markdown_compat: ``MarkdownCompat`` instance.
+        agent_fn: Async callable ``(user_message, config, registry, ...) -> str``
+            for executing the agent loop. Defaults to ``shepherd.core.loop.agent_loop``.
+        profile_config_loader: Callable ``(profile_id) -> dict`` to load
+            profile configuration. Defaults to ``shepherd.config_loader.load_profile_config``.
+    """
+
+    def __init__(
+        self,
+        adapter: PlatformAdapter,
+        router: AgentRouter,
+        delivery: DeliveryEngine,
+        session_manager: SessionManager,
+        context_assembler: ContextAssembler,
+        markdown_compat: Optional[MarkdownCompat] = None,
+        status_reporter: Optional[StatusReporter] = None,
+        *,
+        agent_fn: Optional[Callable] = None,
+        profile_config_loader: Optional[Callable] = None,
+        memory_gate: Any = None,
+        capacity_manager: Any = None,
+        review_agent: Any = None,
+    ):
+        self.adapter = adapter
+        self.router = router
+        self.delivery = delivery
+        self.session_manager = session_manager
+        self.context_assembler = context_assembler
+        self.markdown_compat = markdown_compat or MarkdownCompat()
+        self.reporter = status_reporter or get_reporter()
+        self._memory_gate = memory_gate
+        self._capacity_manager = capacity_manager
+        self._review_agent = review_agent
+
+        # Lazy import to avoid circular dependency at module level
+        self._agent_fn = agent_fn
+        self._config_loader = profile_config_loader
+
+        # Phase 2 防幻觉: 本次消息的 FlowManifest 列表 · Hallucination guard manifests
+        self._flow_manifests: list[Any] = []
+
+    def set_flow_manifests(self, manifests: list[Any]) -> None:
+        """设置本次消息的 FlowManifest 列表（由 run_feishu.py 调用）。
+
+        在 process() 之前调用，用于 Post-Loop Guard 交叉验证。
+        Set flow manifests for this message (called by run_feishu.py before process()).
+        """
+        self._flow_manifests = manifests
+
+    def _consume_flow_manifests(self) -> list[Any]:
+        """读取并清除本次消息的 manifests（消费一次）。"""
+        manifests = self._flow_manifests
+        self._flow_manifests = []
+        return manifests
+
+    async def end_session(self, user_id: str, chat_id: str) -> bool:
+        """Force-end the active session for a user+chat pair.
+
+        Returns True if a session was ended, False if none was active.
+        """
+        return self.session_manager.end_session(user_id, chat_id)
+
+    async def process(self, raw_request: dict) -> list[dict[str, Any]]:
+        """Run the full 6-step pipeline.
+
+        Args:
+            raw_request: Raw platform event payload.
+
+        Returns:
+            A list of result dicts, one per routed agent:
+            ``{profile, session_id, response, warnings}``.
+        """
+        results: list[dict[str, Any]] = []
+
+        # ── ① Authenticate ──────────────────────────
+        if not await self.adapter.verify_request(raw_request):
+            logger.warning("GatewayCore: request failed authentication — dropping")
+            return results
+
+        # ── ② Extract ───────────────────────────────
+        msg = await self.adapter.extract_message(raw_request)
+        user = await self.adapter.extract_user(raw_request)
+
+        # Set chat context on reporter (for Feishu tool progress)
+        if hasattr(self.reporter, 'set_chat_id'):
+            self.reporter.set_chat_id(msg.chat_id)
+
+        # 🔵 收到消息
+        self.reporter.message_received(msg.content or "(empty)")
+
+        # ── ③ Session ───────────────────────────────
+        session_id = self.session_manager.get_or_create(
+            user_id=user.user_id,
+            chat_id=msg.chat_id,
+            chat_type=msg.chat_type,
+            profile_id="",  # filled after routing
+        )
+
+        # ── ④ Route ─────────────────────────────────
+        try:
+            profiles = await self.router.route(msg)
+            if not profiles:
+                logger.debug("GatewayCore: no profile matched for message %s", msg.message_id)
+                return results
+
+            # Backfill profile_id on session after routing
+            if profiles:
+                self.session_manager.update_session_profile(session_id, profiles[0])
+
+            # 🔄 路由到（单 profile 部署时不需要通知）
+            # self.reporter.routing_to(", ".join(profiles))
+
+            # ── ⑤ Agent (per profile) ───────────────────
+            for profile_id in profiles:
+                result = await self._process_for_profile(
+                    msg, user, session_id, profile_id
+                )
+                results.append(result)
+        except Exception:
+            # 崩溃兜底：处理异常时补存 user 消息，避免消息丢失
+            try:
+                self.session_manager.save_message(session_id, "user", msg.content or "(empty)")
+            except Exception:
+                pass
+            raise
+
+        # Save user message to DB（延后到所有 profile 处理结束后，确保 load 历史时当前消息未落库）
+        self.session_manager.save_message(session_id, "user", msg.content or "(empty)")
+
+        # Save assistant response and trigger Gate on session end
+        sealed = self.session_manager.maybe_end(session_id)
+
+        for r in results:
+            if r.get("response"):
+                # Save assistant response to DB
+                self.session_manager.save_message(
+                    session_id, "assistant", r["response"]
+                )
+                self.reporter.response_ready(chars=len(r["response"]))
+
+        # ── Gate: extract memories after each response ────
+        gate_summary = None  # bilingual summary for Feishu feedback
+        if self._memory_gate:
+            try:
+                profile_id = self.session_manager.get_session_profile_id(session_id) or ""
+                user_id = user.user_id
+                messages = self.session_manager.load_messages(session_id)
+                logger.info(
+                    "MemoryGate: checking — user_id=%s, messages=%d, has_gate=%s",
+                    user_id, len(messages) if messages else 0, bool(self._memory_gate),
+                )
+                if messages and len(messages) >= 2 and user_id:
+                    gate_result = await self._memory_gate.extract(
+                        session_id=session_id,
+                        messages=messages,
+                        profile_id=profile_id,
+                        user_id=user_id,
+                    )
+                    logger.info(
+                        "MemoryGate: session %s → %d candidates, %d stored, %d duplicates",
+                        session_id,
+                        len(gate_result.candidates),
+                        gate_result.stored,
+                        gate_result.duplicates,
+                    )
+                    # Build bilingual feedback summary
+                    if gate_result.stored > 0 or gate_result.duplicates > 0:
+                        parts = []
+                        if gate_result.stored > 0:
+                            parts.append(f"💾 记住 {gate_result.stored} 条 · Stored {gate_result.stored}")
+                            # Show preview of what was learned
+                            previews = []
+                            for c in gate_result.candidates[:3]:
+                                previews.append(f"  • {c.predicate} → {c.object}")
+                            if previews:
+                                parts.append("\n".join(previews))
+                        if gate_result.duplicates > 0:
+                            parts.append(f"🔄 重复 {gate_result.duplicates} · Duplicates {gate_result.duplicates}")
+                        if gate_result.filtered > 0:
+                            parts.append(f"🗑️ 过滤 {gate_result.filtered} · Filtered {gate_result.filtered}")
+                        gate_summary = "\n".join(parts)
+            except Exception as exc:
+                logger.warning("MemoryGate.extract failed for %s: %s", session_id, exc)
+
+        # ── Send Gate feedback to Feishu (always — this is 生长的一部分) ────
+        if gate_summary:
+            try:
+                await self.delivery.deliver(
+                    self.adapter, msg.chat_id, gate_summary,
+                )
+            except Exception as exc:
+                logger.debug("Gate feedback delivery failed (non-critical): %s", exc)
+
+        # ── Review Agent: fork after every N turns ────
+        review_summary = None
+        if self._review_agent:
+            try:
+                profile_id = self.session_manager.get_session_profile_id(session_id) or ""
+                user_id = user.user_id
+
+                # Check if review should fire for this turn
+                should_review = self._review_agent.should_review(session_id)
+
+                if should_review:
+                    session_messages = self.session_manager.load_messages(session_id)
+                    if session_messages and len(session_messages) >= 2 and user_id:
+                        logger.info(
+                            "ReviewAgent: triggering — session=%s turn=%d profile=%s",
+                            session_id, self._review_agent.get_turn_count(session_id), profile_id,
+                        )
+                        review_result = await self._review_agent.review(
+                            messages=session_messages,
+                            session_id=session_id,
+                            profile_id=profile_id,
+                            user_id=user_id,
+                            gate_summary=gate_summary or "",
+                        )
+                        if review_result.has_changes:
+                            review_summary = (
+                                f"🔍 审查完成 · Review complete\n"
+                                f"{review_result.summary}"
+                            )
+                            logger.info(
+                                "ReviewAgent: session %s → %d memories, %s",
+                                session_id,
+                                review_result.memories_added,
+                                review_result.skill_ops,
+                            )
+            except Exception as exc:
+                logger.warning("ReviewAgent failed for %s: %s", session_id, exc)
+
+        # ── Send Review feedback to Feishu ────
+        if review_summary:
+            try:
+                await self.delivery.deliver(
+                    self.adapter, msg.chat_id, review_summary,
+                )
+            except Exception as exc:
+                logger.debug("Review feedback delivery failed (non-critical): %s", exc)
+
+        if sealed and self._capacity_manager:
+            try:
+                archived = await self._capacity_manager.check_and_evict(
+                    user_id=user.user_id,
+                )
+                if archived:
+                    logger.info(
+                        "CapacityManager: archived %d memories for %s",
+                        archived, user.user_id,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "CapacityManager.check_and_evict failed for %s: %s",
+                    user.user_id, exc,
+                )
+
+        return results
+
+    async def _process_for_profile(
+        self,
+        msg: InboundMessage,
+        user: PlatformUser,
+        session_id: str,
+        profile_id: str,
+    ) -> dict[str, Any]:
+        """Run agent reasoning and delivery for a single profile."""
+        result = {
+            "profile": profile_id,
+            "session_id": session_id,
+            "response": "",
+            "warnings": [],
+        }
+
+        # Build context — load session history from DB
+        session_history = self.session_manager.load_messages(session_id)
+
+        # Load profile config to extract model_name for ToolUseEnforcer
+        profile_config = await self._load_config(profile_id)
+        model_name = profile_config.get("model", {}).get("default", "")
+
+        ctx = await self.context_assembler.assemble(
+            msg, session_id, profile_id,
+            session_history=session_history if session_history else None,
+            tool_defs=None,  # loaded by agent_fn from config
+            model_name=model_name,
+        )
+
+        # Check for Markdown table violations
+        warning = self.markdown_compat.check_table(msg.content)
+        if warning:
+            result["warnings"].append(warning)
+
+        # ── Flute story_id injection ──
+        # Extract story_id from Flute message raw_payload and prepend to
+        # user message so the Agent includes it when calling kanban_create.
+        user_message = msg.content
+        _flute_story_id = _extract_flute_story_id(msg)
+        if _flute_story_id:
+            _flute_story_title = _lookup_story_title(_flute_story_id) or _flute_story_id
+            user_message = (
+                f"[📋 Story: {_flute_story_title}]\n"
+                f"当创建看板任务时，请传递 story_id=\"{_flute_story_id}\" 参数给 kanban_create。\n\n"
+                f"{user_message}"
+            )
+            logger.debug("GatewayCore: injected flute story_id=%s into user_message", _flute_story_id)
+
+        # ── Origin tracking (return-to-origin closed loop) ──
+        # Resolve where this conversation started and set it on the current
+        # async task so the send_message tool + Flute adapter can read it at
+        # outbound (Layer 1: origin 透传, 纯框架层).
+        _origin = resolve_origin(msg)
+        set_origin(_origin)
+
+        # Layer 2: closed-loop injection for terminal A2A messages (done/answer)
+        # whose origin is a human Feishu chat — tell the LLM to report back to
+        # the human instead of replying to the sub-agent.
+        _inbound_type = ""
+        _raw = getattr(msg, "raw_payload", None) or {}
+        if isinstance(_raw, dict) and isinstance(_raw.get("_flute_original"), dict):
+            _inbound_type = _raw["_flute_original"].get("type", _raw["_flute_original"].get("msg_type", ""))
+        _origin_injection = build_origin_injection(_origin, _inbound_type)
+        if _origin_injection:
+            user_message = f"{_origin_injection}\n\n{user_message}"
+            logger.debug("GatewayCore: injected origin closed-loop rule (origin=%s, type=%s)", _origin, _inbound_type)
+
+        # ── Phase 2: Post-Loop Guard + Audit Trail ──
+        # 如果有 FlowManifest → 使用带审计追踪的 agent loop
+        # If manifests exist → use audited agent loop for post-loop guard
+        manifests = self._consume_flow_manifests()
+        audit_trail: list[Any] = []
+
+        if manifests:
+            # 使用审计追踪模式 · Audited mode
+            try:
+                response_text, audit_trail = await self._run_agent_with_audit(
+                    user_message, profile_id, session_id, ctx=ctx,
+                )
+            except Exception as exc:
+                logger.error(
+                    "GatewayCore: audited agent run failed for %s: %s", profile_id, exc
+                )
+                self.reporter.error_occurred(f"Agent {profile_id}: {exc}")
+                response_text = f"(Agent error: {exc})"
+
+            # ── ⑤.5 Post-Loop Guard ──
+            retry_used = False
+            from shepherd.gateway.post_loop_guard import PostLoopGuard, GuardDecision
+
+            guard = PostLoopGuard()
+            # 使用第一个 manifest（最常见场景：一条消息触发一个流程）
+            manifest = manifests[0] if manifests else None
+
+            guard_result = guard.check(
+                response_text=response_text,
+                manifest=manifest,
+                audit_trail=audit_trail,
+            )
+
+            if guard_result.decision == GuardDecision.RETRY and not retry_used:
+                retry_used = True
+
+                # ── Step A: 发送审计消息到飞书 · Send audit message ──
+                try:
+                    await self.adapter.send_message(
+                        msg.chat_id, guard_result.audit_message,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to send audit message: %s", exc)
+
+                # ── Step B: 注入 retry_context 到系统提示词 · Inject retry feedback ──
+                retry_ctx = guard_result.retry_context
+                if hasattr(ctx, 'system_parts'):
+                    ctx.system_parts.append(retry_ctx)
+                    logger.debug("PostLoopGuard: injected retry_context into system_parts")
+                elif hasattr(ctx, 'system_prompt') and ctx.system_prompt:
+                    ctx.system_prompt = ctx.system_prompt + "\n\n" + retry_ctx
+                else:
+                    logger.warning("PostLoopGuard: ctx has no full_system or system_prompt to inject retry_context")
+
+                # ── Step C: 重试 · Retry ──
+                try:
+                    response_text, _retry_trail = await self._run_agent_with_audit(
+                        user_message, profile_id, session_id, ctx=ctx,
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "GatewayCore: agent retry failed for %s: %s", profile_id, exc
+                    )
+                    self.reporter.error_occurred(f"Agent retry {profile_id}: {exc}")
+                    response_text = f"(Agent retry error: {exc})"
+
+                # ── Step D: 重试后再次 Guard 检查 · Retry guard check ──
+                retry_guard_result = guard.check(
+                    response_text=response_text,
+                    manifest=manifest,
+                    audit_trail=locals().get('_retry_trail', []),
+                )
+
+                if retry_guard_result.decision == GuardDecision.PASS:
+                    pass  # response_text stays as-is · 保持不变
+                elif retry_guard_result.decision == GuardDecision.APPEND:
+                    response_text = response_text + "\n" + retry_guard_result.appendix
+                else:
+                    # RETRY or BLOCKED after retry → hard intercept · 硬拦截
+                    violations_text = "\n".join(
+                        f"- {v.rule_id}: {v.detail}" for v in retry_guard_result.violations
+                    )
+                    response_text = (
+                        "⚠️ 流程验证失败（2次重试未通过）· Flow Verification Failed (2 retries)\n\n"
+                        f"违规项 · Violations:\n{violations_text}\n\n"
+                        f"原回复（截断）· Original reply (truncated):\n{response_text[:500]}\n\n"
+                        "请手动判断是否继续 · Please manually determine whether to continue."
+                    )
+
+            elif guard_result.decision == GuardDecision.APPEND:
+                # R3 警告：追加提醒信息 · Append reminder
+                response_text = response_text + "\n" + guard_result.appendix
+
+            result["response"] = response_text
+        else:
+            # 无 manifest — 标准执行 · Standard execution
+            try:
+                response_text = await self._run_agent(
+                    user_message, profile_id, session_id,
+                    ctx=ctx,
+                )
+                result["response"] = response_text
+            except Exception as exc:
+                logger.error(
+                    "GatewayCore: agent run failed for %s: %s", profile_id, exc
+                )
+                self.reporter.error_occurred(f"Agent {profile_id}: {exc}")
+                result["response"] = f"(Agent error: {exc})"
+
+        # Check response for table violations too
+        resp_warning = self.markdown_compat.check_table(result["response"])
+        if resp_warning:
+            result["warnings"].append(resp_warning)
+
+        # ── ⑥ Deliver ───────────────────────────────
+        if result["response"]:
+            # Auto-detect Markdown → use post+md (Hermes-style inline rendering)
+            # Card/interactive is reserved for explicit scenarios (approvals, reports)
+            msg_type = _detect_markdown(result["response"])
+            send_results = await self.delivery.deliver(
+                self.adapter, msg.chat_id, result["response"], msg_type=msg_type
+            )
+            failed = [r for r in send_results if not r.success]
+            if failed:
+                for fr in failed:
+                    result["warnings"].append(f"Delivery failed: {fr.error}")
+
+        return result
+
+    async def _run_agent(
+        self, user_message: str, profile_id: str, session_id: str,
+        ctx: Any = None,
+    ) -> str:
+        """Execute the agent loop for a profile.
+
+        Uses the injected *agent_fn* if available; otherwise falls
+        back to importing ``shepherd.core.loop.agent_loop``.
+        """
+        # Load profile config
+        config = await self._load_config(profile_id)
+
+        # Get agent function
+        agent_fn = self._agent_fn
+        if agent_fn is None:
+            from shepherd.core.loop import agent_loop
+            agent_fn = agent_loop
+
+        # Run — pass ctx for memory + group-aware injection
+        return await agent_fn(
+            user_message,
+            config,
+            profile=profile_id,
+            ctx=ctx,
+            reporter=self.reporter,
+            session_id=session_id,
+        )
+
+    async def _run_agent_with_audit(
+        self, user_message: str, profile_id: str, session_id: str,
+        ctx: Any = None,
+    ) -> tuple[str, list[Any]]:
+        """Execute agent loop with tool call audit trail · 带审计追踪的 Agent Loop。
+
+        Returns:
+            (response_text, audit_trail): LLM 回复 + ToolCallRecord 列表
+        """
+        # Load profile config
+        config = await self._load_config(profile_id)
+
+        # Use audited agent_loop
+        from shepherd.core.loop import agent_loop_with_audit
+
+        return await agent_loop_with_audit(
+            user_message,
+            config,
+            profile=profile_id,
+            ctx=ctx,
+            reporter=self.reporter,
+            session_id=session_id,
+        )
+
+    async def _load_config(self, profile_id: str) -> dict[str, Any]:
+        """Load configuration for *profile_id*."""
+        loader = self._config_loader
+        if loader is None:
+            from shepherd.config_loader import load_profile_config
+            loader = load_profile_config
+        return loader(profile_id)
+
+
+# ═══════════════════════════════════════════════════════
+# Convenience factory
+# ═══════════════════════════════════════════════════════
+
+def create_gateway(
+    adapter: PlatformAdapter,
+    *,
+    mode: str = "shared",
+    bound_profile: Optional[str] = None,
+    db_path: str = "~/.shepherd/data/memory.db",
+    runtime_db_path: Optional[str] = None,
+    profile_names: Optional[list[str]] = None,
+    default_profile: str = "",
+    context_builder: Any = None,
+    skills_dir: str = "",
+    agent_fn: Optional[Callable] = None,
+    config_loader: Optional[Callable] = None,
+    status_reporter: Optional[StatusReporter] = None,
+    memory_gate: Any = None,
+    capacity_manager: Any = None,
+    review_agent: Any = None,
+    ttl: Optional[int] = None,
+) -> GatewayCore:
+    """Create a fully-wired GatewayCore with sensible defaults.
+
+    Args:
+        adapter: Platform adapter instance.
+        mode: ``'shared'`` or ``'standalone'``.
+        bound_profile: Required for standalone mode.
+        db_path: SQLite database path (used for memories, ContextBuilder).
+        runtime_db_path: SQLite database for sessions, messages, idempotency,
+            user bindings. Defaults to *db_path* if not set.
+        profile_names: Known profile names for routing validation.
+        default_profile: Fallback profile for shared mode.
+        context_builder: Phase 1 ContextBuilder instance.
+        skills_dir: Path to skills directory.
+        agent_fn: Custom agent loop function.
+        config_loader: Custom config loading function.
+        memory_gate: Optional MemoryGate for session-end memory extraction.
+        capacity_manager: Optional CapacityManager for memory eviction.
+
+    Returns:
+        A ready-to-use ``GatewayCore`` instance.
+    """
+    _runtime_db = runtime_db_path or db_path
+    router = AgentRouter(
+        mode=mode,
+        bound_profile=bound_profile,
+        db_path=_runtime_db,
+        profile_names=profile_names,
+        default_profile=default_profile,
+    )
+
+    delivery = DeliveryEngine()
+    session_manager = SessionManager(db_path=_runtime_db, ttl=ttl if ttl is not None else SESSION_TTL)
+    markdown_compat = MarkdownCompat()
+    assembler = ContextAssembler(
+        context_builder=context_builder,
+        skills_dir=skills_dir,
+        config_loader=config_loader,
+    )
+
+    return GatewayCore(
+        adapter=adapter,
+        router=router,
+        delivery=delivery,
+        session_manager=session_manager,
+        context_assembler=assembler,
+        markdown_compat=markdown_compat,
+        status_reporter=status_reporter,
+        agent_fn=agent_fn,
+        profile_config_loader=config_loader,
+        memory_gate=memory_gate,
+        capacity_manager=capacity_manager,
+        review_agent=review_agent,
+    )
