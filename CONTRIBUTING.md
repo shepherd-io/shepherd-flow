@@ -17,7 +17,7 @@ We value contributions in this order:
 5. **Performance** — context management, memory engine, gateway throughput.
 6. **Documentation** — fixes, clarifications, new examples.
 
-Before opening an issue or PR, search [existing issues](https://github.com/shepherd-flow/shepherd/issues) to avoid duplicates.
+Before opening an issue or PR, search [existing issues](https://github.com/shepherd-io/shepherd-flow/issues) to avoid duplicates.
 
 ---
 
@@ -34,7 +34,7 @@ Before opening an issue or PR, search [existing issues](https://github.com/sheph
 ### Install
 
 ```bash
-git clone https://github.com/shepherd-flow/shepherd.git
+git clone https://github.com/shepherd-io/shepherd-flow.git
 cd shepherd
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"

@@ -49,5 +49,5 @@ Initial release — the core framework skeleton.
 - Commit history before 0.1.0 was squashed into the initial commit `c363a4c`.
 - The project was renamed from the working directory name to `shepherd-flow` in the initial commits; the Python package name is `shepherd`.
 
-[Unreleased]: https://github.com/shepherd-flow/shepherd/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/shepherd-flow/shepherd/releases/tag/v0.1.0
+[Unreleased]: https://github.com/shepherd-io/shepherd-flow/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v0.1.0

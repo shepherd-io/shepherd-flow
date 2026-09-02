@@ -27,8 +27,8 @@ Shepherd（牧羊人）是一个会生长的智能体框架——流程是一等
 ## 快速开始
 
 ```bash
-git clone https://github.com/shepherd-flow/shepherd.git
-cd shepherd
+git clone https://github.com/shepherd-io/shepherd-flow.git
+cd shepherd-flow
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 

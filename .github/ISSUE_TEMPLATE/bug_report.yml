@@ -9,7 +9,7 @@ body:
         Thanks for reporting a bug! Please fill out the sections below so we can reproduce and fix it quickly.
 
         **Before submitting**, please:
-        - [ ] Search [existing issues](https://github.com/shepherd-flow/shepherd/issues) to avoid duplicates
+        - [ ] Search [existing issues](https://github.com/shepherd-io/shepherd-flow/issues) to avoid duplicates
         - [ ] Confirm the bug still exists on the latest `main`
 
   - type: textarea

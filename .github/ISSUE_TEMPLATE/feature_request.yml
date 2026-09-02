@@ -9,7 +9,7 @@ body:
         Thanks for the suggestion! Before submitting, please consider:
 
         - **Is this a new skill/flow?** Most capabilities should be skills, not core tools. A new process skill that teaches the framework a workflow is the most valuable contribution type.
-        - **Search [existing issues](https://github.com/shepherd-flow/shepherd/issues)** — someone may have already proposed this.
+        - **Search [existing issues](https://github.com/shepherd-io/shepherd-flow/issues)** — someone may have already proposed this.
 
   - type: textarea
     id: problem

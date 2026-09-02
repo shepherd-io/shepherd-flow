@@ -27,8 +27,8 @@ Most agent frameworks treat workflows as code you write once. Shepherd treats th
 ## Quickstart
 
 ```bash
-git clone https://github.com/shepherd-flow/shepherd.git
-cd shepherd
+git clone https://github.com/shepherd-io/shepherd-flow.git
+cd shepherd-flow
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
