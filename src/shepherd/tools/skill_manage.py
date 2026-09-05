@@ -17,6 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from ..paths import get_skills_dir, resolve_skill_dirs
+
 logger = logging.getLogger(__name__)
 
 # ── YAML frontmatter template ────────────────────────
@@ -39,11 +41,30 @@ def _build_handler(
 ):
     """Return an async handler that writes skills to the skills directory."""
 
+    def _locate_skill_md(name: str) -> Path | None:
+        """Search L3 → L2 → L1 for an existing skill (legacy L1 compatibility)."""
+        _profile = os.environ.get("SHEPHERD_PROFILE", "muyangren")
+        for _d in resolve_skill_dirs(_profile):
+            _candidate = Path(_d) / name / "SKILL.md"
+            if _candidate.is_file():
+                return _candidate
+        return None
+
+    def _locate_skill_dir(name: str) -> Path | None:
+        """Search L3 → L2 → L1 for an existing skill directory."""
+        _profile = os.environ.get("SHEPHERD_PROFILE", "muyangren")
+        for _d in resolve_skill_dirs(_profile):
+            _candidate = Path(_d) / name
+            if _candidate.is_dir():
+                return _candidate
+        return None
+
     async def _handler(
         action: str,
         name: str,
         content: str = "",
         created_by: str = "agent",
+        builtin: bool = False,
     ) -> str:
         """Manage a skill.
 
@@ -52,8 +73,13 @@ def _build_handler(
             name: Skill name (lowercase, hyphens, max 64 chars)
             content: Skill body (for create) or patch content (for patch)
             created_by: agent (autonomous) | user (requested)
+            builtin: Explicitly write to L1 engine skills dir (only when True)
         """
-        skills_dir = skills_dir_getter()
+        # L1 主目录仅显式 builtin=True 才写 · L1 engine dir only on explicit builtin
+        if builtin:
+            skills_dir = get_skills_dir()
+        else:
+            skills_dir = skills_dir_getter()
         if not skills_dir:
             return "[skill_manage] 技能目录不可用 · Skills directory unavailable"
 
@@ -80,6 +106,17 @@ def _build_handler(
             if not content:
                 return "[skill_manage] create 需要 content · content required for create"
 
+            # ── 跨层查重 · Cross-layer duplicate check (L1/L2/L3) ──
+            _profile = os.environ.get("SHEPHERD_PROFILE", "muyangren")
+            for _d in resolve_skill_dirs(_profile):
+                if (Path(_d) / name / "SKILL.md").is_file():
+                    return (
+                        f"[skill_manage] ❌ 技能重名 · Duplicate name: {name}\n"
+                        f"该名称已存在于其他技能层 · Already exists in: {_d}\n"
+                        f"禁止创建同名技能 · Name collisions are forbidden — "
+                        f"请用不同名称或 patch 更新 · use another name or patch"
+                    )
+
             # Split content into description + body
             lines = content.strip().split("\n", 1)
             description = lines[0][:200]
@@ -95,7 +132,8 @@ def _build_handler(
             )
             skill_md.write_text(skill_text, encoding="utf-8")
             logger.info(
-                "skill_manage: created skill '%s' (created_by=%s)", name, created_by
+                "skill_manage: created skill '%s' (created_by=%s, dir=%s)",
+                name, created_by, skills_dir,
             )
             return (
                 f"[skill_manage] ✅ 技能已创建 · Skill created: {name}\n"
@@ -105,7 +143,10 @@ def _build_handler(
 
         elif action == "patch":
             if not skill_md.is_file():
-                return f"[skill_manage] ⚠️ 技能不存在 · Not found: {name}"
+                # 兼容旧位置 · Fall back to existing skill in any layer (L1 legacy)
+                skill_md = _locate_skill_md(name)
+                if skill_md is None:
+                    return f"[skill_manage] ⚠️ 技能不存在 · Not found: {name}"
             if not content:
                 return "[skill_manage] patch 需要 content · content required for patch"
 
@@ -116,7 +157,10 @@ def _build_handler(
 
         elif action == "write_file":
             if not skill_dir.exists():
-                return f"[skill_manage] ⚠️ 技能不存在 · Not found: {name}"
+                # 兼容旧位置 · Fall back to existing skill in any layer (L1 legacy)
+                skill_dir = _locate_skill_dir(name)
+                if skill_dir is None:
+                    return f"[skill_manage] ⚠️ 技能不存在 · Not found: {name}"
             if not content:
                 return "[skill_manage] write_file 需要 content · content required"
 
@@ -132,7 +176,11 @@ def _build_handler(
 
         elif action == "archive":
             if not skill_md.is_file():
-                return f"[skill_manage] ⚠️ 技能不存在 · Not found: {name}"
+                # 兼容旧位置 · Fall back to existing skill in any layer (L1 legacy)
+                skill_md = _locate_skill_md(name)
+                if skill_md is None:
+                    return f"[skill_manage] ⚠️ 技能不存在 · Not found: {name}"
+                skill_dir = skill_md.parent
 
             archived_dir = skill_dir.parent / "_archived"
             archived_dir.mkdir(exist_ok=True)
@@ -183,6 +231,15 @@ SKILL_MANAGE_TOOL_DEF_TEMPLATE: dict[str, Any] = {
                 "enum": ["agent", "user"],
                 "description": "创建来源 · agent=自主创建, user=用户要求",
                 "default": "agent",
+            },
+            "builtin": {
+                "type": "boolean",
+                "description": (
+                    "显式写入 L1 框架内置目录（默认 false=写 L3 profile 专属）。"
+                    "仅特殊情况使用 · Explicitly write to L1 engine dir "
+                    "(default false → L3 profile-specific). Rarely used."
+                ),
+                "default": False,
             },
         },
         "required": ["action", "name"],

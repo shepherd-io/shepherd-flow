@@ -24,10 +24,50 @@ from typing import Any
 
 import yaml
 
+from ..paths import resolve_skill_dirs
 from .contract_validator import ContractValidator, ValidationReport
 from .flow_validator import FlowSkillValidator
 
 logger = logging.getLogger(__name__)
+
+
+# ── 启动预检：技能重名冲突检测 · Startup preflight: name conflict scan ──
+
+def validate_skill_conflicts(profile_id: str) -> list[str]:
+    """扫描 L1/L2/L3 三层，返回跨层重名技能列表。
+
+    Scan L1/L2/L3 skill layers; return cross-layer duplicate skill names.
+    同一物理文件（如 L1 builtin 嵌套于 L1 主目录）只计一次——冲突仅指
+    **不同物理路径上的同名技能**。同层不可能重名（目录即名）。
+
+    Returns:
+        Conflict descriptions like ``"my-skill（L2-shared vs L3-profile）"``.
+        Empty list when no cross-layer duplicates exist.
+    """
+    conflicts: list[str] = []
+    seen: dict[str, str] = {}      # name → first-seen layer label
+    seen_phys: set[str] = set()    # resolved physical SKILL.md paths (dedup nesting)
+
+    layer_dirs = [
+        ("L3-profile", Path(d))
+        for d in resolve_skill_dirs(profile_id)
+    ]
+    # 每层只扫到本层自身子技能：主目录含 builtin 子目录时，物理去重避免误报。
+    # L1-builtin 在 L1-engine 之前出现 → 同一文件先记 builtin，主目录再遇即跳过。
+    for layer_name, layer_dir in layer_dirs:
+        if not layer_dir.is_dir():
+            continue
+        for skill_md in sorted(layer_dir.rglob("SKILL.md")):
+            phys = str(skill_md.resolve())
+            if phys in seen_phys:
+                continue  # 同一物理文件已被内层目录计过（builtin ⊂ 主目录）
+            seen_phys.add(phys)
+            name = skill_md.parent.name
+            if name in seen:
+                conflicts.append(f"{name}（{seen[name]} vs {layer_name}）")
+            else:
+                seen[name] = layer_name
+    return conflicts
 
 
 @dataclass

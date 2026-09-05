@@ -2,6 +2,10 @@
 
 Companion to skills_list. The agent first calls skills_list to discover
 available skills, then skill_view(name='...') to load the full SKILL.md.
+
+Directory search order: L3 (profile-specific) → L2 (shared) → L1 (builtin
++ engine main). Empty / non-existent directories are skipped; the first
+layer that contains the skill wins (no more "first isdir breaks" bug).
 """
 
 from __future__ import annotations
@@ -10,7 +14,23 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ..paths import get_shepherd_home, get_skills_dir
+from ..paths import resolve_skill_dirs
+
+# 当前 profile（与 gateway 一致）· Current profile (aligned with gateway)
+def _current_profile() -> str:
+    return os.environ.get("SHEPHERD_PROFILE", "muyangren")
+
+
+def _skill_search_candidates(profile_id: str) -> list[str]:
+    """非空候选技能目录（L3 → L2 → L1 builtin → L1 main）。
+
+    Non-empty candidate skill dirs (L3 → L2 → L1 builtin → L1 main).
+    空目录 / 不存在目录直接跳过 · Skip empty or missing directories.
+    """
+    return [
+        d for d in resolve_skill_dirs(profile_id)
+        if d and os.path.isdir(d) and any(os.scandir(d))
+    ]
 
 
 async def skill_view_handler(
@@ -27,41 +47,33 @@ async def skill_view_handler(
     if not name:
         return "(skill_view) Missing required parameter: name"
 
-    # Determine skills directory
-    directory = _skills_dir_override
-    if not directory:
-        # Try common locations
-        candidates = [
-            os.path.join(get_shepherd_home(), "profiles", "default", "skills"),
-            get_skills_dir(),
-        ]
-        for c in candidates:
-            if os.path.isdir(c):
-                directory = c
-                break
+    # 显式 override 用于测试 · Explicit override for tests
+    if _skills_dir_override:
+        candidates = [_skills_dir_override]
+    else:
+        candidates = _skill_search_candidates(_current_profile())
 
-    if not directory:
-        return "(skill_view) Skills directory not found"
-
-    path = Path(directory).expanduser().resolve()
-
-    # Search for the skill
     skill_md = None
-    for skill_dir in path.iterdir():
-        if not skill_dir.is_dir():
+    for directory in candidates:
+        if not directory:
             continue
-        if skill_dir.name == name:
-            skill_md = skill_dir / "SKILL.md"
-            if skill_md.is_file():
-                break
-            skill_md = None
+        path = Path(directory).expanduser().resolve()
+        if not path.is_dir():
+            continue
 
-    # Also try recursive search for nested skills
-    if skill_md is None:
-        for root, dirs, files in os.walk(str(path)):
-            for d in dirs:
-                if d == name:
-                    candidate = Path(root) / d / "SKILL.md"
+        # 直接子目录命中 · Direct child dir match
+        skill_dir = path / name
+        if skill_dir.is_dir():
+            candidate_md = skill_dir / "SKILL.md"
+            if candidate_md.is_file():
+                skill_md = candidate_md
+                break
+
+        # 递归搜索嵌套技能 · Recursive search for nested skills
+        if skill_md is None:
+            for root, dirs, files in os.walk(str(path)):
+                if name in dirs:
+                    candidate = Path(root) / name / "SKILL.md"
                     if candidate.is_file():
                         skill_md = candidate
                         break

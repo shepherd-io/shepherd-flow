@@ -86,3 +86,23 @@ def get_workspace_path(profile_id: str) -> str:
     return os.environ.get(
         "SHEPHERD_WORKSPACE", os.path.join(get_shepherd_home(), "workspaces", profile_id)
     )
+
+
+def resolve_skill_dirs(profile_id: str) -> list[str]:
+    """按优先级返回技能目录列表 · Resolve skill dirs by priority.
+
+    顺序（优先级从高到低）· Order (highest priority first):
+      [L3 专属 · Profile-specific]  $SHEPHERD_HOME/profiles/<id>/skills
+      [L2 共享 · Shared]            $SHEPHERD_HOME/skills
+      [L1 builtin · Builtin]        <repo>/src/shepherd/skills/builtin
+      [L1 主目录 · Engine main]     <repo>/src/shepherd/skills
+
+    目录可能不存在（如尚未创建 L2/L3），调用方需自行过滤。
+    Directories may not exist yet (e.g. L2/L3 not created); callers filter.
+    """
+    return [
+        os.path.join(get_profile_dir(profile_id), "skills"),  # L3 专属 · Profile-specific
+        get_user_skills_dir(),                                # L2 共享 · Shared
+        get_builtin_skills_dir(),                             # L1 builtin
+        get_skills_dir(),                                     # L1 主目录 · Engine main
+    ]

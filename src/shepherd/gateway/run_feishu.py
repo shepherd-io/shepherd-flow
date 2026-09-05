@@ -16,9 +16,11 @@ sys.path.append(_src_dir)
 from shepherd.paths import (  # noqa: E402
     get_builtin_skills_dir,
     get_memory_db_path,
+    get_profile_dir,
     get_runtime_db_path,
     get_shepherd_home,
     get_skills_dir,
+    get_user_skills_dir,
     get_workspace_path,
 )
 
@@ -309,7 +311,12 @@ context_builder = ContextBuilder(
     backend=backend,
     db_path=get_memory_db_path(),
     skills_dir=get_skills_dir(),
-    builtin_dirs=[get_builtin_skills_dir()],
+    # L3 profile 专属 → L2 共享 → L1 builtin（L3 在前先扫优先 · L3 first）
+    builtin_dirs=[
+        os.path.join(get_profile_dir(PROFILE), "skills"),  # L3 profile 专属
+        get_user_skills_dir(),                             # L2 共享
+        get_builtin_skills_dir(),                          # L1 builtin
+    ],
     context_limit=_ctx_limit,
     compress_threshold=_compress_pct,
     tool_use_enforcer=_tool_use_enforcer,
@@ -325,14 +332,16 @@ story_archive_set_locale(reporter.locales.lang)
 todo_set_locale(reporter.locales.lang)
 
 # ── Review Agent: fork review every N turns ──
-_SKILLS_DIR = get_skills_dir()
+# skill_manage 默认写入 L3（profile 专属技能目录），不污染 L1 开源仓库树。
+# Skill creation targets L3 (profile-specific) by default — keeps repo tree clean.
+_SKILLS_DIR = os.path.join(get_profile_dir(PROFILE), "skills")
 
 def _backend_getter():
     """Return the current MemoryBackend (factory for Review Agent tools)."""
     return backend
 
 def _skills_dir_getter():
-    """Return the skills directory path (factory for Review Agent tools)."""
+    """Return the L3 profile-specific skills directory (default skill_manage target)."""
     return _SKILLS_DIR
 
 review_agent = create_review_agent(
@@ -1562,6 +1571,18 @@ handler = (EventDispatcherHandler.builder("", "")
 client = Client(app_id=APP_ID, app_secret=APP_SECRET,
     event_handler=handler, domain=FEISHU_DOMAIN, auto_reconnect=True)
 
+# ── 技能重名预检：冲突即拒绝启动 ──
+# Startup preflight: cross-layer skill name conflicts abort gateway (exit 2).
+from shepherd.skills.loader import validate_skill_conflicts as _validate_skill_conflicts
+
+_conflicts = _validate_skill_conflicts(PROFILE)
+if _conflicts:
+    print("❌ 技能重名冲突，拒绝启动 · Skill name conflicts, refusing to start:", flush=True)
+    for _c in _conflicts:
+        print(f"  - {_c}", flush=True)
+    print("请先重命名或归档冲突技能，再重启网关 · Rename or archive first.", flush=True)
+    sys.exit(2)
+
 print(f"Shepherd Gateway starting — profile: {PROFILE}")
 
 # ── Shutdown notification ─────────────────────
@@ -1732,7 +1753,7 @@ if _learning_chat_id:
             adapter=adapter,
             chat_id=_learning_chat_id,
             backend=backend,
-            skills_dir=get_skills_dir(),
+            skills_dir=os.path.join(get_profile_dir(PROFILE), "skills"),  # L3 · agent 自创技能落 L3
             profile_id=PROFILE,
             interval_hours=6,
         )),
