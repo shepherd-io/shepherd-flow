@@ -74,9 +74,9 @@ now = datetime.now(cst)
 
 icon_prefix = f"{profile_icon} " if profile_icon else ""
 message = (
-    f"{icon_prefix}✅ {profile_name}网关已重启完成\n"
-    f"- Profile：{PROFILE}\n"
-    f"- 平台连接：feishu 正常\n"
+    f"{icon_prefix}📡 {profile_name}网关已重启完成\n"
+    f"- 档案：{PROFILE}\n"
+    f"- 平台：飞书正常\n"
     f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')}"
 )
 
