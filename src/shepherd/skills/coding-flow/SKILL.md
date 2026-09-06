@@ -117,7 +117,7 @@ compatibility: "Requires search/read/write/patch/terminal/todo tools"
   - REFACTOR 后测试 FAIL → 回退重构，保持 GREEN 的代码
 
 ### Step 5: Phase 5 — 交接 · Handoff（handoff）
-- **动作**：全量测试 → 一致性检查（TODO/FIXME/HACK）→ 语法检查 → 写交接文档 → 标记完成
+- **动作**：全量测试 → 一致性检查（TODO/FIXME/HACK）→ 语法检查 → 查重预检（若改动了 src，跑 `npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3`）→ 写交接文档 → 标记完成
 - **输入**：所有切片的代码改动 + 测试结果
 - **输出**：`handoff/{feature}.md`（改动清单 + 验证结果 + 遗留风险 + 后续建议）
 - **检查点**：全量测试 PASS + 所有 todo completed + 交接文档已写入 + 调用 `story_progress` {progress: 100, phase: "Phase 5: 交付完成"} ✅

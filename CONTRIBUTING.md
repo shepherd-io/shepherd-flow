@@ -143,6 +143,25 @@ ruff check src tests
 
 - User-facing strings: bilingual via `locales` (see above). Code and CLI stay English.
 
+## Code Duplication Check (jscpd)
+
+Shepherd uses [jscpd](https://github.com/kucherenko/jscpd) (v5, Rust engine) as the
+copy/paste detector — no Java required. CI runs it as an **incremental gate** on every PR
+(`.github/workflows/dup-check.yml`): it compares against `origin/main` and fails only when
+the PR introduces **more than 3 new clone groups** — historical duplication is not in scope.
+
+Run the same check locally before committing changes under `src/`:
+
+```bash
+npx jscpd src --min-tokens 100 --baseline-from-ref origin/main --fail-on-new-clones 3
+```
+
+- `--min-tokens 100` matches the CI threshold (token-level duplicates)
+- `--baseline-from-ref origin/main` ignores clones already on `main` (existing debt)
+- `--fail-on-new-clones 3` exits non-zero only when >3 new clones appear
+- Baseline snapshot (for the historical-debt cleanup effort): **5 clones / 102 lines /
+  0.27% duplicated** at `cdcec80` (Sep 2026) — all same-file self-duplicates
+
 ---
 
 ## Security

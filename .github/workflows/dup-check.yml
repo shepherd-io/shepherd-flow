@@ -1,0 +1,53 @@
+name: Duplicate-Check (jscpd)
+
+# 标记级代码查重增量门禁（护栏三：机器查重提前）· docs/design/coding-flow.md §五
+#
+# 方案：jscpd（v5 Rust 引擎）替代 PMD CPD。
+#   - 本地可预检（node 已有，无需 Java）：npx jscpd src ...
+#   - 原生增量门禁：--baseline-from-ref origin/main + --fail-on-new-clones 3
+#     = 只拦 PR 新增的重复（>3 组才 fail），历史 5 组 / 0.27% 债务不在范围（第二步单独清理）
+#   - SARIF 上报 GitHub Code Scanning（action 默认 upload-sarif: true）
+#
+# 本地预检命令（commit 前跑，见 CONTRIBUTING.md / AGENTS.md）：
+#   npx jscpd src --min-tokens 100 --baseline-from-ref origin/main --fail-on-new-clones 3
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write   # 上传 SARIF 到 Code Scanning
+
+concurrency:
+  group: dup-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jscpd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code (full history for baseline-from-ref)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # baseline-from-ref 需要完整 git 历史
+
+      - name: Run jscpd incremental gate
+        id: jscpd
+        uses: kucherenko/jscpd@v5
+        with:
+          path: src
+          min-tokens: 100
+          baseline-from-ref: origin/main   # 只对比 main，不拦历史债务
+          fail-on-new-clones: 3            # PR 新增 >3 组重复 → exit 1
+          reporters: sarif                 # 生成 SARIF（action 自动上传 Code Scanning）
+
+      - name: Fail on new clones
+        if: steps.jscpd.outputs.exit-code != '0'
+        run: |
+          echo "::error::jscpd 检测到新增重复（exit-code=${{ steps.jscpd.outputs.exit-code }}）。"
+          echo "本地复现: npx jscpd src --min-tokens 100 --baseline-from-ref origin/main --fail-on-new-clones 3"
+          exit 1

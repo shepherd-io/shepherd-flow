@@ -45,6 +45,7 @@ python -m shepherd.gateway.run_feishu
 # Verify
 pytest                        # full test suite
 python -m shepherd.locales check   # zh/en locale sync verification
+npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # dup pre-check (when src/ changed)
 ```
 
 ## Architecture

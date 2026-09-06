@@ -45,6 +45,7 @@ python -m shepherd.gateway.run_feishu
 # 验证
 pytest                        # 全量测试
 python -m shepherd.locales check   # 中英双语同步校验
+npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重预检（改动 src/ 时跑）
 ```
 
 ## 架构

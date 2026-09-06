@@ -305,6 +305,7 @@ echo "msg" | python -m shepherd.cli           # CLI 模式
 python -m shepherd.gateway.run_feishu         # 飞书网关
 pytest -v                                     # 测试
 python -m shepherd.locales check              # i18n 双基准校验（CI）
+npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重预检（改动了 src 时跑）
 ```
 
 ---
