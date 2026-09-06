@@ -1,0 +1,326 @@
+# 框架库存清单 · Framework Inventory
+
+> 生成时间：2026-09-06 23:04 | git: ba88263 | 模块 17 | 工具 24 | 技能 32
+
+> 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），请勿手改。代码变了重跑生成器即可刷新。
+
+## 模块 · Modules（17）
+
+### approval — 审批模块 · Approval package — 引擎 + 适配器 + 守卫.
+- approval/adapters.py: `ApprovalCallback`、`ApprovalAdapter`、`FeishuApprovalAdapter`
+- approval/engine.py: `default_db_path`、`ApprovalRequest`、`ensure_schema`、`ApprovalEngine`、`migrate_story_approvals`
+- approval/guard.py: `configure`、`ApprovalDenied`、`approval_guard`
+
+### context — Context management — Builder, Budget, Compressor, Injector, SkillIndex,
+- context/append_only.py: `AppendOnlyPrefix`
+- context/budget.py: `BudgetSnapshot`、`TokenBudget`
+- context/builder.py: `AgentContext`、`ContextBuilder`
+- context/checker.py: `ContextChecker`、`create_context_checker`
+- context/comparator.py: `CheckResult`、`normalize_content`、`is_tool_chain_msg`、`fingerprint`、`hash_system_prompt`、`check_rule_a`、`check_rule_b`、`check_turn_step_pairing`、`check_rule_c`、`run_all_checks`、`summarize`
+- context/compressor.py: `CompressionResult`、`ContextCompressor`
+- context/group_aware.py: `GroupAwareInjector`
+- context/injector.py: `MemoryInjector`
+- context/skill_index.py: `SkillIndexEntry`、`SkillIndexBuilder`
+
+### core — Core orchestration logic.
+- core/llm.py: `LLMError`、`LLM`
+- core/loop.py: `agent_loop`、`agent_loop_with_audit`
+
+### cron — Cron module — scheduled job system and synchronous delegation.
+- cron/delegate.py: `DelegationError`、`DelegationTimeout`、`DelegationBlocked`、`DelegateResult`、`delegate_task`
+- cron/scheduler.py: `CronScheduler`
+
+### flow — Flow Engine — Story/Phase/Task 数据库 + 进度报告工具.
+- flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`ensure_schema`、`truncate_title`、`create_story`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
+- flow/templates.py: `clean_phase_title`、`resolve_flow_phases`、`create_phases_for_flow`
+
+### gateway — Gateway — multi-platform message ingress and egress.
+- gateway/adapter_base.py: `InboundMessage`、`PlatformUser`、`SendResult`、`PlatformAdapter`
+- gateway/cli_adapter.py: `CLIAdapter`
+- gateway/core.py: `SessionManager`、`ContextAssembler`、`GatewayCore`、`create_gateway`
+- gateway/delivery.py: `DeliveryEngine`
+- gateway/feishu_adapter.py: `FeishuAdapter`
+- gateway/flow_enforcer.py: `Action`、`DomainChecklistRule`、`FlowRule`、`FlowMatch`、`FlowEnforcer`、`build_flow_instruction`、`build_checklist_instruction`
+- gateway/flow_manifest.py: `ToolCallRequirement`、`FlowManifest`、`build_manifest_from_flow`
+- gateway/flute_adapter.py: `FluteAdapter`、`create_flute_adapter`
+- gateway/knock_poller.py: `run_knock_poller`
+- gateway/learning_task.py: `run_learning_loop`
+- gateway/markdown_compat.py: `MarkdownCompat`
+- gateway/post_loop_guard.py: `ViolationSeverity`、`GuardDecision`、`GuardViolation`、`GuardResult`、`PostLoopGuard`、`AuditLogger`
+- gateway/review_agent.py: `ReviewResult`、`ReviewAgent`、`create_review_agent`
+- gateway/router.py: `AgentRouter`
+- gateway/run_feishu.py: `on_card_action`、`on_msg`
+- gateway/status.py: `StatusReporter`、`CLIStatusReporter`、`FeishuStatusReporter`、`JournaldStatusReporter`、`NullStatusReporter`、`get_reporter`
+- gateway/tool_use_enforcer.py: `EnforcementMode`、`EnforcerConfig`、`ToolUseEnforcer`
+
+### kanban — Kanban module — task board, dispatcher, worker.
+- kanban/data.py: `KanbanTask`、`KanbanComment`、`create_task`、`get_task`、`list_tasks`、`update_task_status`、`add_comment`、`add_parent_link`、`check_and_promote_children`
+- kanban/dispatcher.py: `Dispatcher`
+- kanban/tools.py: `kanban_show`、`kanban_list`、`kanban_create`、`kanban_complete`、`kanban_block`、`kanban_comment`、`kanban_heartbeat`、`kanban_unblock`、`kanban_link`
+- kanban/worker.py: `Worker`、`main`
+
+### learning — Phase 5: 学习闭环 — Agent 自进化。
+- learning/conflict_detector.py: `Conflict`、`Resolution`、`ConflictDetector`、`ConflictResolver`
+- learning/contradiction_detector.py: `Contradiction`、`ContradictionDetector`
+- learning/curator_reflector.py: `SessionPattern`、`SkillEvaluation`、`DuplicateGroup`、`ReflectionReport`、`CuratorReflector`
+- learning/skill_autocreator.py: `SkillCandidate`、`TrajectorySession`、`SkillAutoCreator`、`TrajectoryStore`
+
+### memory — 刻印引擎 — Gate + 容量管理 + 画像 + 三层记忆整理器 + 共享信号层 + v1.2 共享记忆作用域 (Phase 1-6 + 三角-A).
+- memory/capacity.py: `CapacityManager`
+- memory/curator.py: `CuratorReport`、`MemoryCurator`
+- memory/cursor.py: `UnreadCursor`
+- memory/gate.py: `GateCandidate`、`GateResult`、`MemoryGate`
+- memory/profile_builder.py: `ProfileTrait`、`CuratorResult`、`ProfileBuilder`、`ProfileCurator`
+- memory/shared.py: `DuplicateError`、`InvalidScopeError`、`SharedMemory`、`SharedMemoryManager`
+- memory/signal_store.py: `ContextSignal`
+
+### migrations — 数据库迁移 · SQL migration scripts（schema 演进史）
+- （无公开函数/类）
+
+### perception — Phase 6 — Perception layer: shared context perception and capability routing.
+- perception/capability_matrix.py: `CapabilityEntry`、`MatchResult`、`CapabilityMatrix`
+- perception/lens.py: `PerceptionLens`
+- perception/perceiver.py: `SharedContextPerceiver`
+- perception/scheduler.py: `PerceptionScheduler`
+- perception/signals.py: `PerceptionSignal`、`SharedMemorySignal`、`ProcessStepSignal`、`NewSkillSignal`、`DeliverableSignal`
+
+### process — Phase 4 — Process Engine: unified orchestration layer.
+- process/approval.py: `ApprovalRequest`、`ApprovalManager`
+- process/engine.py: `StepResult`、`ProcessResult`、`ProcessEngine`
+- process/instantiator.py: `ProcessInstance`、`InstantiationError`、`TemplateInstantiator`
+- process/requirement_log.py: `RequirementLog`、`ProcessExecution`、`create_requirement_log`、`get_requirement_log`、`list_requirement_logs`、`update_requirement_status`、`write_process_execution`、`mark_execution_completed`
+- process/template.py: `Parameter`、`Checkpoint`、`ProcessStep`、`ExceptionHandler`、`ProcessTemplate`、`TemplateParseError`、`parse_template`、`parse_template_file`、`parse_template_from_skill_md`、`TemplateValidationError`
+
+### profile_cli — Profile CLI — combined profile + curator subcommands.
+- profile_cli/curator.py: `register_curator_subparser`、`handle_curator_command`
+- profile_cli/profile.py: `register_subparser`、`handle_command`
+
+### providers — Provider package — registry, adapters, and cache monitoring.
+- providers/_registry.py: `Provider`、`ProviderRegistry`
+- providers/adapters.py: `AdapterRequest`、`AdapterResponse`、`ProviderAdapter`、`DeepSeekAdapter`、`OpenAIAdapter`、`AnthropicAdapter`、`GenericAdapter`、`get_adapter`
+- providers/cache_monitor.py: `CacheMetrics`、`CacheMonitor`
+
+### security — Shepherd Security — approval engine, audit logging, and SelfGuard.
+- security/approval.py: `RiskLevel`、`ApprovalMode`、`ApprovalEngine`
+- security/audit.py: `AuditLogger`、`create_audit_logger`
+- security/self_guard.py: `FlowMode`、`set_flow_mode`、`get_flow_mode`、`reset_flow_mode`、`determine_flow_mode`、`SelfIdentity`、`GuardResult`、`check_command`、`check_path`、`audit_db_path`、`audit_block`、`list_events`、`set_approval_deps`、`set_session`、`session_chat_id`、`session_agent_profile`、`request_code_modify_approval`、`format_block_message`、`summarize`
+
+### skills — Skills system — load, match, and inject skill content into agent context.
+- skills/contract_validator.py: `KnowledgeContract`、`CapabilityContract`、`ProcessContract`、`SkillUsageTracker`、`ValidationIssue`、`ValidationReport`、`ContractValidator`
+- skills/discoverer.py: `SkillFormat`、`SourceType`、`DuplicateLevel`、`DiscoverySource`、`SkillCandidate`、`DuplicationReport`、`DiscoveryReport`、`scan_clawhub`、`scan_anthropic_skills`、`scan_local_profiles`、`SkillFormatDetector`、`SkillAdapter`、`SkillDuplicationDetector`、`SkillDiscoverer`、`build_default_sources`、`discover_all`
+- skills/flow_validator.py: `FlowSkillValidator`
+- skills/injector.py: `inject_skills`
+- skills/loader.py: `validate_skill_conflicts`、`Skill`、`SkillLoader`
+
+### tools — Built-in tools for Shepherd agents.
+- tools/db_query.py: `validate_sql`、`format_table`、`db_query`
+- tools/gen_inventory.py: `InventoryResult`、`collect_modules`、`collect_tools`、`collect_skills`、`collect_migrations`、`generate_inventory`、`run_cli`、`main`
+- tools/memory.py: `create_memory_tool`
+- tools/patch_tool.py: `patch`
+- tools/registry.py: `ToolCallRecord`、`ToolRegistry`
+- tools/search_tool.py: `search_files`
+- tools/skill_manage.py: `create_skill_manage_tool`
+- tools/skill_view.py: `skill_view_handler`
+- tools/skills_list.py: `skills_list_handler`
+- tools/story_archive.py: `set_archive_callbacks`、`set_bind_context`、`set_locale`、`handler`
+- tools/story_bind.py: `set_bind_callbacks`、`set_bind_context`、`handler`
+- tools/story_create.py: `handler`
+- tools/story_delete.py: `set_approval_deps`、`set_delete_context`、`set_locale`、`handler`
+- tools/story_list.py: `handler`
+- tools/story_phase.py: `set_profile`、`set_advance_callbacks`、`story_advance_handler`、`story_complete_handler`
+- tools/story_progress.py: `handler`
+- tools/story_view.py: `handler`
+- tools/syntax_check.py: `check_syntax`、`error_fingerprints`
+- tools/todo_tool.py: `set_locale`、`TodoStore`、`reset_store`
+- tools/write_signal.py: `set_backend`
+
+## 工具 · Tools（24）
+
+### db_query（db_query.py）
+- Use this instead of sqlite3 in terminal. 只读数据库查询 · Read-only SQLite query against whitelisted framework databases (flow/memory/runtime/audit/registry). SQL must start with SELECT/WITH; write operation
+
+### list_flute_agents（list_flute_agents.py）
+- 列出牧笛 Agent 目录 · List Flute agent directory — Query all registered agents in the Flute Post system. Returns agent_id, display_name, framework, and online status for each agent. Use optional `name` para
+
+### memory（memory.py）
+- 保存持久记忆。主动判断，不要等被要求。 WHEN TO SAVE: - 用户纠正了你 - 用户分享了偏好/习惯/个人信息 - 你发现了环境事实（OS、工具、路径） - 你学到了新的工作流或API用法 - 用户说'记住' PRIORITY: 用户纠正 > 偏好 > 环境事实 > 流程知识 ACTION: add(新增), update(更新已有), remove(删除)
+
+### patch（patch_tool.py）
+- Use this instead of sed/awk in terminal. Targeted find-and-replace edits in files. Uses fuzzy matching (4 strategies) so minor whitespace/indentation differences won't break it. Returns a bilingual st
+
+### read_file（read_file.py）
+- Use this instead of cat/head/tail in terminal. Read the contents of a file in the workspace. Returns the file content as a string, or an error message.
+
+### search_files（search_tool.py）
+- Use this instead of grep/rg/find in terminal. 搜索文件内容或文件名 · Search file contents or find files by name. Uses ripgrep (rg) for content search with Python re as fallback. For filename search, uses glob p
+
+### send_message（send_message.py）
+- Send a message. Use target='flute:agent_id' for Flute (牧笛) agents, or target='feishu:chat_id' for Feishu chats. For Flute: flute_type=chat (FYI), task (multi-round), query (one-shot ask), answer (one-
+
+### skill_manage（skill_manage.py）
+- 管理技能（持久化的流程知识）。 CREATE WHEN (主动，不要等被要求): - 复杂任务成功（5+工具调用） - 克服了错误/踩了坑 - 用户纠正后找到了正确做法 - 发现了非平凡的工作流 - 同一工具组合在多次会话中出现 UPDATE WHEN: - 技能指南过时或错误 - 使用了技能但发现缺失步骤 SKIP: 简单一次性操作、已覆盖的内容 created_by=agent 表示智能体自主
+
+### skill_view（skill_view.py）
+- Load the full content of a specific skill by name. Use this after skills_list to read a skill's complete instructions. The name must match a skill directory name (e.g. 'my-skill').
+
+### skills_list（skills_list.py）
+- Scan the configured skills directory and return a markdown index of all available skills with name, description, and trigger conditions. Use this to discover what skills are installed without loading 
+
+### story_advance（story_phase.py）
+- 申请推进到下一阶段 · Request phase advancement.\n当完成当前 Phase 的所有 Task 后调用。\n系统会检查所有 Task 是否 done + 有 progress_log。\n通过 → 当前 Phase → Done，下一 Phase → In Progress。\n不通过 → 返回拒绝原因 + 缺失项列表。
+
+### story_archive（story_archive.py）
+- 归档/恢复 Story · Archive or reopen a Story.\n归档（action='archive'）：标记 archived + 解绑会话焦点 + 记录归档时间 —— 话题真正终结时用，done 之后仍可继续对话（补充/复盘），只有归档才结束话题。\n恢复（action='reopen'）：archived → in_progress，重新绑定会话焦点。\nstory_id
+
+### story_bind（story_bind.py）
+- 绑定/解绑当前会话到 Story · Bind/unbind session to Story.\naction='bind': 绑定到指定 Story（需要 story_id）\naction='unbind': 解除绑定
+
+### story_complete（story_phase.py）
+- 申请完成 Story · Request story completion (L3 硬拦截).\n所有 Phase 所有 Task 完成后调用。\n系统强制检查：所有 Task 有 progress_log + 无未处理 Bug。\n不通过 → 硬拒绝（hard reject），必须修复缺失项后重试。
+
+### story_create（story_create.py）
+- 创建 Story 结构 · Create Story entity (Story/Phase/Task).\n必须先创建 Story → Phase → Task，按层级顺序。\nentity='story': title = 需求的一句话摘要（建议 ≤50 字，超 50 自动截断），完整需求描述放 content 参数（可选）；可选 flow 参数自动创建 Phase\nentity='phas
+
+### story_delete（story_delete.py）
+- 删除 Story · Delete Story (requires user approval).\n调用后通过审批引擎发送飞书授权卡并等待用户确认，不直接删除。\nSends a Feishu approval card via the approval engine and waits — does NOT delete directly.
+
+### story_list（story_list.py）
+- 列出 Story · List all Stories.\n可选 status 过滤（open/in_progress/done/archived）；\norder_by=created_at|updated_at（默认 updated_at），order_dir=asc|desc（默认 desc，找最老的用 asc）；\nverbose=false（默认）精简输出：title 截断 40 字、不
+
+### story_progress（story_progress.py）
+- 汇报 Task 进度 · Report task progress.\n在开始一个 Task 时调用（status='in_progress'），在 Task 完成时调用（status='done'）。\n如果被阻塞，在 blockers 中列出阻塞原因。\n系统会记录到 progress_log 并在 story_advance/story_complete 时验证。
+
+### story_view（story_view.py）
+- 查看 Story 详情 · View Story with Phases and Tasks.\n返回 Story 信息 + 所有 Phase + 每个 Phase 的 Task 列表。
+
+### terminal（terminal.py）
+- Execute shell commands on a Linux environment. Do NOT use cat/head/tail to read files — use read_file instead. Do NOT use grep/rg/find to search — use search_files instead. Do NOT use ls to list direc
+
+### todo（todo_tool.py）
+- Manage task list for complex multi-step work. Call with no params to read current list. Writing: todos array to create/update. merge=true updates by id. Status: pending|in_progress|completed|cancelled
+
+### web_search（web_search.py）
+- Fetch the content of a web page URL and return it as plain text. HTML pages are stripped of tags for readability. Results are truncated at 50000 characters. Use this to read documentation, API referen
+
+### write_file（write_file.py）
+- Use this instead of echo/cat heredoc in terminal. Write content to a file in the workspace. Creates parent directories if needed. Automatically checks syntax for .py/.json/.yaml/.yml/.toml files and r
+
+### write_signal（write_signal.py）
+- 向共享层写入一条信号，供其他 Agent 通过共享感知发现。用于 Agent 间协作。
+
+## 技能 · Skills（32）
+
+### architecture-review-flow · process
+- 架构巡检 · Architecture Review (Side B). 只分析不修改，输出改进建议清单。用户说「架构」「代码质量」「巡检」时触发。 Read-only analysis. Outputs a review report with prioritized recommendations.
+
+### backend-debug-checklist · capability
+- 后端接口/服务 bug 排查检查清单。使用场景：接口报错、500、超时、 日志异常、中间件/缓存/DB 相关问题。与 bug-fix-flow 配合使用。 Use when debugging backend/API/service issues — errors, 5xx, timeouts, slow queries, cache or DB problems. Companion to bu
+
+### bug-fix-flow · process
+- 通用代码 Bug 修复 · General Code Bug Fix. 复现 → 根因 → 修复 → 回归。先理解再动手，绝不盲改。用户说「修 bug」「修复」「排查」「fix」「debug」时触发。 Reproduce → root cause → fix → regression. Understand before changing — never blind-fix.
+
+### code-review-flow · process
+- 代码审查标准流程 · Standard code review workflow. 4-step checklist: design conformance → interface contracts → test coverage → compliance. Engine-driven with checkpoint verification at each step. Results repo
+
+### coding-flow · process
+- 5 阶段编程管线 · 5-Phase Coding Pipeline. 对齐→规划→分解→TDD→交接。每个阶段有明确检查点，跳过=违规。 Align→Plan→Decompose→TDD→Handoff. Checkpoint-gated phases.
+
+### coding-philosophy · capability
+- 写码哲学——何时复用、何时造轮子的决策指南。 当 coding-flow Step 1 提示「可能已有等价实现」、或你准备新增函数/模块/工具时加载。 按决策树判断：业务交付→复用优先；基建/性能→允许造轮子须附基准测试；无法判断→不改。
+
+### concurrency-debug-checklist · capability
+- 并发问题 bug 排查检查清单。使用场景：死锁、竞态条件、线程/进程问题、 数据竞争、偶发且难以复现的 bug。与 bug-fix-flow 配合使用。 Use when debugging concurrency issues — deadlocks, race conditions, thread/process problems, data races, flaky bugs. Compan
+
+### create-feishu-doc-flow · process
+- 创建飞书云文档的标准流程 · Create Feishu cloud document workflow. 5-step process: confirm doc info → preprocess content → create doc → handle permissions → report results. Engine-driven with checkpoint verificati
+
+### create-flow · process
+- 新增 Flow（流程型技能）的标准流程：需求确认 → 模板生成 → 内容填充 → 自动校验 → 触发注册 → 测试交付。当用户要「新建流程」「流程固化」「create-flow」等时触发。 Standard process for creating a new Flow (process-type skill): confirm → scaffold → fill → validate → reg
+
+### data-debug-checklist · capability
+- 数据/数据库 bug 排查检查清单。使用场景：数据不一致、查询结果错误、 数据迁移问题、脏数据、校验失败。与 bug-fix-flow 配合使用。 Use when debugging data/DB issues — inconsistent data, wrong query results, migration problems, dirty data, validation failure
+
+### flow-selector · process
+- 为裸 Story 选择合适的 Flow 模板 — Select the right Flow for a bare Story
+
+### frontend-debug-checklist · capability
+- 前端页面/UI bug 排查检查清单。使用场景：页面白屏、渲染异常、样式错乱、 交互失效、浏览器控制台报错。与 bug-fix-flow 配合使用。 Use when debugging frontend/UI issues — white screen, rendering bugs, broken styles, dead interactions, console errors. Compa
+
+### git-workflow · capability
+- Git version control workflow for Shepherd development. Covers branch strategy (develop/master), Conventional Commits, version tagging, commit-msg hooks, and release process. Use when working with git,
+
+### kanban-create-task-flow · process
+- 流程化看板任务创建 · Process-driven kanban task creation. 4-step process: clarify requirements → assign executor → create task → verify creation. Ensures tasks are created with proper assignee, body, and notif
+
+### kanban-protocol · capability
+- Multi-agent collaboration protocol via Kanban boards in the Shepherd framework. Defines handoff formats, task status usage, comment conventions, and subtask creation. Use when coordinating work betwee
+
+### lark-cli-guide · capability
+- Guide for using lark-cli to interact with Feishu/Lark platform APIs, documents, wikis, and messaging. Teaches agents how to create docs, move content to wikis, send messages (text and post format), an
+
+### lark-markdown-format · knowledge
+- Feishu/Lark message Markdown rendering compatibility rules. All agents must follow these output format constraints when replying in Feishu. Covers the table prohibition, correct format alternatives, s
+
+### memory-confirm-flow · process
+- 记忆确认 · Confirm memory. 查找候选记忆 → 用户确认 → 晋升 long_term → 告知。用户说「确认记忆」「记住这个」「锁定这条记忆」时触发。 Find candidate memory → user confirms → promote to long_term → notify.
+
+### ops-flow · process
+- 运维/维护类简单任务流程。使用场景：删除废弃 Story、清理遗留数据、处理掉线告警、 批量维护操作等日常运维工作。比 coding-flow 轻量，不涉及代码开发。 Ops/maintenance workflow for simple recurring tasks — cleanup, deletion, offline alerts, batch maintenance. Lighter 
+
+### performance-debug-checklist · capability
+- 性能问题 bug 排查检查清单。使用场景：响应慢、卡顿、耗时高、延迟大、 瓶颈定位。与 bug-fix-flow 配合使用。 Use when debugging performance issues — slow responses, lag, high latency, bottleneck hunting. Companion to bug-fix-flow.
+
+### plan · capability
+- Plan mode — write actionable markdown plans before coding. Research codebase, design approach, create bite-sized tasks. Use when building multi-step features or breaking down complex requirements.
+
+### prototype-flow · process
+- 快速原型 · Quick Prototype (Side A). 在临时目录验证想法，不进入主代码库。用户说「先试试」「能不能做」时触发。 Temp-dir validation. No context/PRD/tests — just build, run, decide.
+
+### shared-memory-read-flow · process
+- 共享记忆读取 · Read shared memory. 查询共享感知层并汇报——禁止编造，只汇报实际读取内容。用户说「共享层有什么」「其他羊知道吗」「查共享」时触发。 Query the shared perception layer and report only what was actually read — never fabricate.
+
+### shared-memory-write-flow · process
+- Standard workflow for writing to shared memory in the Shepherd team. Determines scope, extracts content, writes with fallback, and verifies. Notification is handled automatically by each agent's unrea
+
+### shepherd-agent · unknown
+- Self-awareness meta-skill for Shepherd agents. Describes agent identity, capabilities, boundaries, configuration sources, runtime constraints, and multi-agent collaboration rules. This is a prerequisi
+
+### shepherd-flute · knowledge
+- 牧笛跨智能体通信 — 向其他智能体发送消息、上报问题、分配任务（统一使用 send_message 工具）
+
+### shepherd-skill-creator · unknown
+- Meta-skill teaching Shepherd agents how to create new skills from execution traces. Covers when to create a skill (repeated patterns, accumulated pitfalls, user corrections, cross-agent reuse), the ag
+
+### shepherd-skill-discoverer · unknown
+- Meta-skill for discovering skills from the external ecosystem (ClawHub, Anthropics skills repo, Cursor/Copilot community, other Shepherd agents) and importing or adapting them into the Shepherd skill 
+
+### shepherd-story · knowledge
+- Flow Story 完整操作 — 创建/查看/绑定/推进/完成流程实例
+
+### systematic-debugging · capability
+- 4-phase root cause debugging. Understand bugs before fixing — reproduce, isolate, hypothesize, fix with a regression test. Use for test failures, unexpected behavior, performance problems, and build/i
+
+### test-driven-development · capability
+- Test-Driven Development — RED-GREEN-REFACTOR cycle. Write tests first, watch them fail, then write minimal code to pass. Use for new features, bug fixes, and behavior changes.
+
+### test-flow · process
+- 独立测试与验证 · Independent Testing & Verification. 验证已有功能是否按预期工作，只报告不修改生产代码。用户说「测试」「验证」「验收」「回归」时触发。 Verify existing functionality against expectations. Report only — never change production code.
+
+## 迁移 · Migrations（16）
+
+- 001_initial_schema.sql
+- 002_memories.sql
+- 003_context_blocks.sql
+- 004_compression.sql
+- 005_token_budget.sql
+- 006_profile_registry.sql
+- 007_requirement_tickets.sql
+- 008_cache_metrics.sql
+- 009_kanban_tables.sql
+- 010_cron_tables.sql
+- 011_requirement_progress.sql
+- 012_phase5_learning.sql
+- 013_phase6_schema.sql
+- 014_shared_memory_v12.sql
+- 015_tiered_memory.sql
+- 016_session_lineage.sql

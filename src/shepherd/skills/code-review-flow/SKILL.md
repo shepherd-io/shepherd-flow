@@ -14,6 +14,7 @@ process_contract:
   estimated_duration: "3-8 min"
   tools_required:
     - read_file
+    - search_files
     - terminal
     - send_message
   min_steps: 4
@@ -61,7 +62,7 @@ Process-driven with 4 checkpoint-verified steps.
   - 边界情况未覆盖 → 列出遗漏项
 
 ### Step 4: 合规检查与汇报 · Compliance & report
-- **动作**：检查命名规范、迁移文件编号、然后通过 kanban_comment 汇报
+- **动作**：检查命名规范、迁移文件编号、并对照现有模块查重——**「该复用的有没有复用？」**：用 search_files 对比库存清单（Inventory）与搜索结果，发现与已有模块功能重复的实现要明确指出（重复点、应复用的现成模块）、然后通过 kanban_comment 汇报
 - **输入**：Step 1-3 的所有结果
 - **输出**：kanban_comment 汇报 + 飞书通知用户
 - **检查点**：审查结果已汇报，全部通过则 unblock ✅
@@ -77,6 +78,7 @@ Process-driven with 4 checkpoint-verified steps.
 - 性能敏感路径 (Agent Loop, DB queries)
 - 安全敏感模块 (terminal 命令执行, 文件写入)
 - 命名规范（中英双语、术语标准）
+- **重复实现（语义级查重）** — 该复用的有没有复用？审查者视野完整，是唯一能做语义级判断的环节：发现与已有模块功能重叠的实现要指出（设计：写码哲学 + 查重护栏 v2.2 §3.4）
 
 ## 常见陷阱 · Common pitfalls
 - 不要只检查表面 — 对比设计文档逐项验证

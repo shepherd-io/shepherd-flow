@@ -39,7 +39,7 @@ class GuardDecision(Enum):
 @dataclass
 class GuardViolation:
     severity: ViolationSeverity
-    rule_id: str            # R1 | R2 | R3
+    rule_id: str            # R1 | R2 | R3 | R4-Dedup
     step_id: int            # 对应流程步骤号
     tool_name: str           # 涉及的工具名
     detail: str              # 人类可读描述
@@ -151,6 +151,83 @@ def _claims_success(response_text: str) -> tuple[bool, str]:
 
 
 # ═══════════════════════════════════════════════════════
+# R4-Dedup · 新增代码声明检测 (New-code Claim Detection)
+# ═══════════════════════════════════════════════════════
+# 设计: docs/design/coding-flow.md（护栏二：R4 审计拦截）
+# 触发条件：manifest 为 coding-flow
+# 判定：LLM 响应含「新增/创建/实现/新函数/新模块」等确定性新增声明，
+#       但本轮审计轨迹（audit_trail）无 search_files 调用记录 → 违规（CRITICAL）
+# 防误伤：纯修改/修复/改文案的表述不含新增声明词 → 不触发。
+#         计划/询问/需求转述（需要/将/是否/建议…新增）同样不触发。
+
+# 新增声明模式 — 匹配「确定性的新增/创建/实现已完成」类表述
+_NEW_CODE_CLAIM_PATTERNS = [
+    # 中文：新增/创建 的确定式（了/一个/的 紧跟）
+    r"新增(了|一个|了?一个)?",
+    r"创建(了|一个|了?一个)?",
+    # 实现 的完成式（实现X → 匹配；「实现思路/需要实现」由排除模式去除）
+    r"实现(了|完成|出)",
+    # 新函数/新模块/新工具/新功能 等明确的新增对象
+    r"新(函数|模块|工具|功能|文件|接口)",
+    # 已/已经 + 完成动词 的强声明
+    r"(?:已|已经)(?:新增|创建|实现|写好|完成|搭建)",
+    # 写/编写 + 完成助词 + 新增对象
+    r"(?:写|编写)(?:好|完|了).{0,6}(?:函数|模块|工具|功能|文件|类)",
+]
+_NEW_CODE_CLAIM_RE = [re.compile(p) for p in _NEW_CODE_CLAIM_PATTERNS]
+
+# 排除模式：计划/询问/需求转述等非「已完成新增」语境
+_NEW_CODE_NOT_CLAIM_PATTERNS = [
+    # 未然/义务/建议类
+    r"(?:正在|即将|准备|打算|计划|需要|应该|可以|希望|建议|考虑|要).{0,8}(?:新增|创建|实现)",
+    r"(?:让我|我来|我会|我将|下一步).{0,10}(?:新增|创建|实现)",
+    # 需求转述 / 询问
+    r"(?:用户|需求|目标|要求|任务|对方).{0,12}(?:新增|创建|实现)",
+    r"(?:是否|要不要|需不需要|能不能|是否需要).{0,10}(?:新增|创建|实现)",
+    # 名词化用法（实现思路/新增需求/创建方案 等）
+    r"(?:新增|创建|实现).{0,12}(?:的思路|的方式|的方案|需求|目标|任务|计划)",
+    # 英文：未然/义务类
+    r"(?:going to|will|need to|plan to|would like to|about to)\s+(?:add|create|implement)",
+    r"(?:should|can|could|may)\s+(?:add|create|implement)",
+]
+_NEW_CODE_NOT_CLAIM_RE = [re.compile(p) for p in _NEW_CODE_NOT_CLAIM_PATTERNS]
+
+
+def _claims_new_code(response_text: str) -> tuple[bool, str]:
+    """检测 LLM 是否声称本轮「新增/创建/实现了代码」。
+
+    返回 (是否声称新增, 匹配到的文本片段)。
+    只匹配确定性的新增声明；计划/询问/需求转述由排除模式过滤。
+    """
+    for pattern in _NEW_CODE_CLAIM_RE:
+        m = pattern.search(response_text)
+        if m:
+            matched_text = m.group(0)
+            excluded = False
+            for ex_pattern in _NEW_CODE_NOT_CLAIM_RE:
+                ex_m = ex_pattern.search(response_text)
+                if ex_m and ex_m.start() <= m.start() < ex_m.end():
+                    excluded = True
+                    break
+            if not excluded:
+                return True, matched_text
+    return False, ""
+
+
+def _has_search_call(audit_trail: list) -> bool:
+    """本轮审计轨迹中是否出现过代码搜索类工具调用。
+
+    查重动作的可靠证据 = search_files 真实调用记录（模型无法伪造）。
+    设计 §3.2：审计轨迹（Audit Trail）是工具调用记录，比口头声明可靠。
+    """
+    for call in audit_trail:
+        tool_name = getattr(call, "tool_name", "")
+        if tool_name == "search_files":
+            return True
+    return False
+
+
+# ═══════════════════════════════════════════════════════
 # PostLoopGuard
 # ═══════════════════════════════════════════════════════
 
@@ -248,6 +325,28 @@ class PostLoopGuard:
                             f"但检查点不满足: {req.checkpoint}"
                         ),
                     ))
+
+        # ── R4-Dedup: coding-flow 声称新增但无查重动作 ──
+        # 设计: docs/design/coding-flow.md（护栏二）
+        # 判定: coding-flow 响应含「新增/创建/实现/新函数/新模块」确定性声明词，
+        #       但本轮审计轨迹无 search_files 调用记录 → 违规（CRITICAL，与 R1 同级）
+        # 防误伤: 纯修改/修复/改文案不触发（不含新增声明词）；
+        #         计划/询问/需求转述（需要/将/是否新增）也不触发。
+        if flow_name == "coding-flow":
+            claimed_new, evidence = _claims_new_code(response_text)
+            if claimed_new and not _has_search_call(audit_trail):
+                violations.append(GuardViolation(
+                    severity=ViolationSeverity.CRITICAL,
+                    rule_id="R4-Dedup",
+                    step_id=1,
+                    tool_name="search_files",
+                    detail=(
+                        "coding-flow 响应声称「新增/创建/实现了代码」，但本轮审计轨迹中"
+                        "没有 search_files 调用记录——无法确认已查过现有代码是否已有等价实现。"
+                        "请先实际调用 search_files 搜索确认无等价实现，再声称新增。"
+                    ),
+                    evidence=evidence,
+                ))
 
         # ── 决策 · Decision ──
         criticals = [v for v in violations if v.severity == ViolationSeverity.CRITICAL]
@@ -410,6 +509,27 @@ class PostLoopGuard:
                             error=str(error_msg),
                             violations=[],
                         )
+
+            # ── R4-Dedup 等非 manifest 工具违规：单独落审计 ──
+            # 违规涉及的工具不在 required 列表时（如 R4 的 search_files），
+            # 上面的 required 循环不会写到 → 这里兜底补一条。
+            required_names = {req.tool_name for req in required}
+            for v in violations:
+                if v.tool_name in required_names:
+                    continue  # 已由 required 循环记录
+                self._audit_logger.log(
+                    session_id=session_id,
+                    flow_name=flow_name,
+                    tool_name=v.tool_name,
+                    success=False,
+                    error=v.detail,
+                    violations=[{
+                        "rule_id": v.rule_id,
+                        "severity": v.severity.value,
+                        "detail": v.detail,
+                        "evidence": v.evidence,
+                    }],
+                )
         except Exception:
             pass  # 审计日志写入失败不阻塞主流程 · Audit log failure is non-blocking
 

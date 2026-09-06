@@ -86,6 +86,19 @@ def _parse_args():
     cron_sub = cron_parser.add_subparsers(dest="cron_action")
     cron_list = cron_sub.add_parser("list", help="List cron jobs")
 
+    # inventory subcommand — framework-inventory.md 生成器（代码的派生物）
+    inv_parser = subparsers.add_parser(
+        "inventory", help="Inventory — regenerate framework-inventory.md"
+    )
+    inv_parser.add_argument(
+        "--refresh", action="store_true",
+        help="重新生成 framework-inventory.md（生成器 AST 扫描，非人写文档）",
+    )
+    inv_parser.add_argument(
+        "--output", default=None,
+        help="输出路径（默认 <仓库根>/framework-inventory.md）",
+    )
+
     return p.parse_args()
 
 
@@ -116,6 +129,10 @@ def _handle_subcommand(args) -> int | None:
             return 0
         print(f"Unknown cron action: {args.cron_action}")
         return 1
+    if args.command == "inventory":
+        # 惰性导入：生成器只在 inventory 子命令时加载
+        from .tools.gen_inventory import run_cli
+        return run_cli(refresh=args.refresh, output=args.output)
     return None
 
 
