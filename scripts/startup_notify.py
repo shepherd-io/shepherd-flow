@@ -5,6 +5,15 @@ from datetime import datetime, timezone, timedelta
 
 PROFILE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SHEPHERD_PROFILE", "muyangren")
 
+# 平台中文名映射 · Platform display names (generic platform ids → zh)
+# feishu/flute/cli 是通用平台标识，非团队内部信息，可保留在开源脚本。
+PLATFORM_NAMES = {
+    "feishu": "飞书",
+    "lark": "Lark",
+    "flute": "牧笛",
+    "cli": "命令行",
+}
+
 # 从 per-profile creds 文件读取凭据
 SHEPHERD_HOME = os.path.expanduser("~/.shepherd")
 creds_file = os.path.join(SHEPHERD_HOME, f"feishu-creds-{PROFILE}.json")
@@ -14,6 +23,10 @@ if not os.path.exists(creds_file):
 app_id = ""
 app_secret = ""
 home_channel = ""
+profile_name = PROFILE
+profile_icon = ""
+platforms: list[str] = []
+flute_healthy = False
 
 if os.path.exists(creds_file):
     with open(creds_file) as f:
@@ -27,23 +40,30 @@ if not app_id:
 if not app_secret:
     app_secret = os.environ.get("FEISHU_APP_SECRET", "")
 
-# Profile 显示名与 home channel 从 profile.yaml 读取（不硬编码，单一事实源）
-# Display name & home channel come from profile.yaml — no hardcoded team names.
-profile_name = PROFILE
-profile_icon = ""
-if not home_channel or profile_name == PROFILE:
-    import yaml
-    profile_yaml = os.path.expanduser(f"~/.shepherd/profiles/{PROFILE}/profile.yaml")
-    if os.path.exists(profile_yaml):
-        try:
-            with open(profile_yaml) as f:
-                cfg = yaml.safe_load(f)
-            home_channel = cfg.get("deployment", {}).get("home_channel", {}).get("feishu_chat_id", "")
-            _p = cfg.get("profile", {}) or {}
-            profile_name = _p.get("name", PROFILE)
-            profile_icon = _p.get("icon", "")
-        except Exception:
-            pass
+# Profile 显示名 / icon / home channel / 平台列表 从 profile.yaml 读取（不硬编码，单一事实源）
+# Display name / icon / home channel / platforms come from profile.yaml — no hardcoded team names.
+import yaml
+profile_yaml = os.path.expanduser(f"~/.shepherd/profiles/{PROFILE}/profile.yaml")
+if os.path.exists(profile_yaml):
+    try:
+        with open(profile_yaml) as f:
+            cfg = yaml.safe_load(f)
+        home_channel = cfg.get("deployment", {}).get("home_channel", {}).get("feishu_chat_id", "")
+        _p = cfg.get("profile", {}) or {}
+        profile_name = _p.get("name", PROFILE) or PROFILE
+        profile_icon = _p.get("icon", "") or ""
+        _dep = cfg.get("deployment", {}) or {}
+        platforms = [str(p) for p in (_dep.get("platforms") or [])]
+        # flute 健康检查：endpoint 可达
+        _flute = _dep.get("flute", {}) or {}
+        if _flute.get("endpoint"):
+            try:
+                _r = requests.get(f"{_flute['endpoint']}/api/v1/channels", timeout=3)
+                flute_healthy = _r.status_code == 200
+            except Exception:
+                flute_healthy = False
+    except Exception:
+        pass
 
 if not app_id or not app_secret:
     print(f"[{PROFILE}] Missing Feishu credentials, skipping startup notify")
@@ -72,13 +92,26 @@ except Exception as e:
 cst = timezone(timedelta(hours=8))
 now = datetime.now(cst)
 
-icon_prefix = f"{profile_icon} " if profile_icon else ""
-message = (
-    f"{icon_prefix}📡 {profile_name}网关已重启完成\n"
-    f"- 档案：{PROFILE}\n"
-    f"- 平台：飞书正常\n"
-    f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')}"
-)
+# 固定图标（📡 网关状态）在前，智能体 icon 在后（未配置则不显示）
+# Fixed gateway icon first, then agent icon (omitted when unset).
+if profile_icon:
+    head = f"📡 {profile_icon} {profile_name}网关已重启完成"
+else:
+    head = f"📡 {profile_name}网关已重启完成"
+
+# 多平台连接状态 · Per-platform status lines from configured platforms
+lines = [head, f"- 档案：{PROFILE}"]
+for plat in platforms:
+    display = PLATFORM_NAMES.get(plat, plat)
+    if plat == "feishu":
+        lines.append(f"- 平台：{display}正常")
+    elif plat == "flute":
+        lines.append(f"- 平台：{display}{'正常' if flute_healthy else '未连接'}")
+    else:
+        lines.append(f"- 平台：{display}已配置")
+lines.append(f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')}")
+
+message = "\n".join(lines)
 
 payload = {
     "receive_id": home_channel,
