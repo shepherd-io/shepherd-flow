@@ -5,10 +5,6 @@ from datetime import datetime, timezone, timedelta
 
 PROFILE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SHEPHERD_PROFILE", "muyangren")
 
-NAMES = {
-    "muyangren": "牧羊人",
-}
-
 # 从 per-profile creds 文件读取凭据
 SHEPHERD_HOME = os.path.expanduser("~/.shepherd")
 creds_file = os.path.join(SHEPHERD_HOME, f"feishu-creds-{PROFILE}.json")
@@ -31,7 +27,11 @@ if not app_id:
 if not app_secret:
     app_secret = os.environ.get("FEISHU_APP_SECRET", "")
 
-if not home_channel:
+# Profile 显示名与 home channel 从 profile.yaml 读取（不硬编码，单一事实源）
+# Display name & home channel come from profile.yaml — no hardcoded team names.
+profile_name = PROFILE
+profile_icon = ""
+if not home_channel or profile_name == PROFILE:
     import yaml
     profile_yaml = os.path.expanduser(f"~/.shepherd/profiles/{PROFILE}/profile.yaml")
     if os.path.exists(profile_yaml):
@@ -39,6 +39,9 @@ if not home_channel:
             with open(profile_yaml) as f:
                 cfg = yaml.safe_load(f)
             home_channel = cfg.get("deployment", {}).get("home_channel", {}).get("feishu_chat_id", "")
+            _p = cfg.get("profile", {}) or {}
+            profile_name = _p.get("name", PROFILE)
+            profile_icon = _p.get("icon", "")
         except Exception:
             pass
 
@@ -68,10 +71,10 @@ except Exception as e:
 
 cst = timezone(timedelta(hours=8))
 now = datetime.now(cst)
-name = NAMES.get(PROFILE, PROFILE)
 
+icon_prefix = f"{profile_icon} " if profile_icon else ""
 message = (
-    f"✅ {name}网关已重启完成\n"
+    f"{icon_prefix}✅ {profile_name}网关已重启完成\n"
     f"- Profile：{PROFILE}\n"
     f"- 平台连接：feishu 正常\n"
     f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')}"
