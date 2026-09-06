@@ -99,16 +99,20 @@ if profile_icon:
 else:
     head = f"📡 {profile_name}网关已重启完成"
 
-# 多平台连接状态 · Per-platform status lines from configured platforms
+# 多平台连接状态 · Platforms merged into a single status line
+# 例 · e.g. "- 平台：飞书正常、牧笛正常"
 lines = [head, f"- 档案：{PROFILE}"]
+platform_status = []
 for plat in platforms:
     display = PLATFORM_NAMES.get(plat, plat)
     if plat == "feishu":
-        lines.append(f"- 平台：{display}正常")
+        platform_status.append(f"{display}正常")
     elif plat == "flute":
-        lines.append(f"- 平台：{display}{'正常' if flute_healthy else '未连接'}")
+        platform_status.append(f"{display}{'正常' if flute_healthy else '未连接'}")
     else:
-        lines.append(f"- 平台：{display}已配置")
+        platform_status.append(f"{display}已配置")
+if platform_status:
+    lines.append("- 平台：" + "、".join(platform_status))
 lines.append(f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')}")
 
 message = "\n".join(lines)
