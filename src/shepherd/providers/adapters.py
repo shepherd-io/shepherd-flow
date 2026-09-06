@@ -62,12 +62,51 @@ class ProviderAdapter(ABC):
         return {}
 
 
+# ── OpenAI-compatible base — shared Chat Completions protocol ──
+
+
+class OpenAICompatibleAdapter(ProviderAdapter):
+    """Shared implementation for OpenAI Chat Completions–compatible providers.
+
+    DeepSeek / OpenAI speak the same protocol: normalize messages → build the
+    payload → POST ``/chat/completions`` → parse the OpenAI-shaped response.
+    Only the system block attachment and cache-metric extraction differ, so the
+    common send() lives here once instead of being copy-pasted per provider
+    (历史重复清理 · dedup refactor).
+    """
+
+    #: Path appended to ``base_url`` for chat completions.
+    chat_url_path = "/chat/completions"
+
+    def build_system_messages(self, system: str) -> list[dict[str, Any]]:
+        """System messages for this provider (override to add cache markers)."""
+        return [{"role": "system", "content": system}]
+
+    async def send(self, request: AdapterRequest) -> AdapterResponse:
+        url = f"{self.base_url}{self.chat_url_path}"
+        msgs: list[dict[str, Any]] = []
+
+        if request.system:
+            msgs.extend(self.build_system_messages(request.system))
+        msgs.extend(_plain_messages(request.messages))
+
+        payload: dict[str, Any] = {
+            "model": request.model,
+            "messages": msgs,
+            "max_tokens": request.max_tokens,
+        }
+
+        if request.tools:
+            payload["tools"] = _function_tools(request.tools)
+
+        data = await _post_json(url, self.api_key, payload)
+        return _parse_openai_chat_response(data)
+
+
 # ── DeepSeek Adapter — byte-stable prefix cache ───────
 
-DEEPSEEK_CHAT_URL = "/chat/completions"
 
-
-class DeepSeekAdapter(ProviderAdapter):
+class DeepSeekAdapter(OpenAICompatibleAdapter):
     """Adapter for DeepSeek's OpenAI-compatible Chat Completions API.
 
     DeepSeek uses **byte-stable prefix caching**: as long as the leading messages
@@ -80,48 +119,6 @@ class DeepSeekAdapter(ProviderAdapter):
       - Extract ``prompt_cache_hit_tokens`` / ``prompt_cache_miss_tokens``
         from the ``usage`` block.
     """
-
-    async def send(self, request: AdapterRequest) -> AdapterResponse:
-        url = f"{self.base_url}{DEEPSEEK_CHAT_URL}"
-        msgs: list[dict[str, Any]] = []
-
-        if request.system:
-            msgs.append({"role": "system", "content": request.system})
-
-        for m in request.messages:
-            role = m.get("role", "user")
-            content = m.get("content", "")
-            if isinstance(content, list):
-                text = " ".join(
-                    b.get("text", "")
-                    for b in content
-                    if isinstance(b, dict) and b.get("type") == "text"
-                )
-            else:
-                text = str(content)
-            msgs.append({"role": role, "content": text})
-
-        payload: dict[str, Any] = {
-            "model": request.model,
-            "messages": msgs,
-            "max_tokens": request.max_tokens,
-        }
-
-        if request.tools:
-            payload["tools"] = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": t["name"],
-                        "description": t.get("description", ""),
-                        "parameters": t.get("input_schema", {}),
-                    },
-                }
-                for t in request.tools
-            ]
-
-        data = await _post_json(url, self.api_key, payload)
-        return _parse_openai_chat_response(data)
 
     def extract_cache_metrics(self, response: AdapterResponse) -> dict[str, Any]:
         usage = response.raw.get("usage", {})
@@ -136,62 +133,23 @@ class DeepSeekAdapter(ProviderAdapter):
 # ── OpenAI Adapter — Prompt Caching API ──────────────
 
 
-class OpenAIAdapter(ProviderAdapter):
+class OpenAIAdapter(OpenAICompatibleAdapter):
     """Adapter for OpenAI's Chat Completions API with Prompt Caching.
 
     OpenAI supports explicit ``prompt caching`` by marking cache breakpoints.
     System messages and early turns can be frozen, and later turns appended.
 
     Strategy:
-      - System message gets ``cache_control: {\"type\": \"ephemeral\"}``.
+      - System message gets ``cache_control: {"type": "ephemeral"}``.
       - Static tool definitions are cached similarly.
       - Extract ``cached_tokens`` from ``usage.prompt_tokens_details``.
     """
 
-    async def send(self, request: AdapterRequest) -> AdapterResponse:
-        url = f"{self.base_url}/chat/completions"
-        msgs: list[dict[str, Any]] = []
-
-        if request.system:
-            msgs.append({
-                "role": "system",
-                "content": [{"type": "text", "text": request.system, "cache_control": {"type": "ephemeral"}}],
-            })
-
-        for m in request.messages:
-            role = m.get("role", "user")
-            content = m.get("content", "")
-            if isinstance(content, list):
-                text = " ".join(
-                    b.get("text", "")
-                    for b in content
-                    if isinstance(b, dict) and b.get("type") == "text"
-                )
-            else:
-                text = str(content)
-            msgs.append({"role": role, "content": text})
-
-        payload: dict[str, Any] = {
-            "model": request.model,
-            "messages": msgs,
-            "max_tokens": request.max_tokens,
-        }
-
-        if request.tools:
-            payload["tools"] = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": t["name"],
-                        "description": t.get("description", ""),
-                        "parameters": t.get("input_schema", {}),
-                    },
-                }
-                for t in request.tools
-            ]
-
-        data = await _post_json(url, self.api_key, payload)
-        return _parse_openai_chat_response(data)
+    def build_system_messages(self, system: str) -> list[dict[str, Any]]:
+        return [{
+            "role": "system",
+            "content": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+        }]
 
     def extract_cache_metrics(self, response: AdapterResponse) -> dict[str, Any]:
         usage = response.raw.get("usage", {})
@@ -329,6 +287,47 @@ def get_adapter(
 
 
 # ── internal helpers ─────────────────────────────────
+
+
+def _plain_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten OpenAI-style multi-part content into plain-string messages.
+
+    OpenAI-compatible adapters (DeepSeek / OpenAI) differ only in how the
+    system block is attached; user/assistant turn normalization is identical.
+    Single implementation (历史重复清理 · dedup refactor).
+    """
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, list):
+            text = " ".join(
+                b.get("text", "")
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "text"
+            )
+        else:
+            text = str(content)
+        out.append({"role": role, "content": text})
+    return out
+
+
+def _function_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Map canonical tool descriptors to OpenAI function-calling schema.
+
+    Shared by OpenAI-compatible adapters (历史重复清理 · dedup refactor).
+    """
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "parameters": t.get("input_schema", {}),
+            },
+        }
+        for t in tools
+    ]
 
 
 async def _post_json(url: str, api_key: str, payload: dict[str, Any]) -> dict[str, Any]:

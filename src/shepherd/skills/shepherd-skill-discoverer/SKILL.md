@@ -104,26 +104,24 @@ Fix common issues before import:
 
 Format the review result:
 
-```
-## Skill Discovery Report
-
-### Candidate: <skill-name>
-- **Source**: <url>
-- **Format**: standard | adapted
-- **Review**:
-  - Naming: ✅ / ❌ <issue>
-  - Conflict: ✅ none / ❌ conflicts with <existing>
-  - Description: ✅ clear / ⚠️ needs enhancement
-  - Duplication: ✅ unique / ⚠️ similar to <existing>
-- **Recommended action**: import / adapt / reject
-- **Target layer**: L2 shared / L3 profile
-
-### Changes needed (if adapt):
-- <change 1>
-- <change 2>
-
-Proceed with import?
-```
+    ## Skill Discovery Report
+    
+    ### Candidate: <skill-name>
+    - **Source**: <url>
+    - **Format**: standard | adapted
+    - **Review**:
+      - Naming: ✅ / ❌ <issue>
+      - Conflict: ✅ none / ❌ conflicts with <existing>
+      - Description: ✅ clear / ⚠️ needs enhancement
+      - Duplication: ✅ unique / ⚠️ similar to <existing>
+    - **Recommended action**: import / adapt / reject
+    - **Target layer**: L2 shared / L3 profile
+    
+    ### Changes needed (if adapt):
+    - <change 1>
+    - <change 2>
+    
+    Proceed with import?
 
 ### Step 8: Import
 
@@ -139,18 +137,16 @@ After user approval:
 
 Every imported skill must carry source metadata:
 
-```yaml
-# Direct import (no changes)
-metadata:
-  source: "clawhub.io/skills/code-review"
-  source_type: imported
-
-# Adapted import (modified)
-metadata:
-  source: "https://github.com/anthropics/skills"
-  source_type: adapted
-  adapt_notes: "Renamed from Code_Review, enhanced description"
-```
+    # Direct import (no changes)
+    metadata:
+      source: "clawhub.io/skills/code-review"
+      source_type: imported
+    
+    # Adapted import (modified)
+    metadata:
+      source: "https://github.com/anthropics/skills"
+      source_type: adapted
+      adapt_notes: "Renamed from Code_Review, enhanced description"
 
 ## Duplication Detection
 

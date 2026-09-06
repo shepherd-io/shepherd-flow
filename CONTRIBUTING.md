@@ -162,6 +162,13 @@ npx jscpd src --min-tokens 100 --baseline-from-ref origin/main --fail-on-new-clo
 - Baseline snapshot (for the historical-debt cleanup effort): **5 clones / 102 lines /
   0.27% duplicated** at `cdcec80` (Sep 2026) — all same-file self-duplicates
 
+> ⚠️ jscpd markdown quirk: the markdown tokenizer **self-matches** ```-fenced code blocks
+> whose content looks like markdown (headings / bullet lines), reporting the same block
+> twice as a clone — a false positive, not real duplication. Workaround used in repo docs:
+> keep such templates as 4-space indented code blocks instead of ``` fences (renders
+> identically, not double-tokenized). If you must use a ``` fence in a skill/markdown doc,
+> expect 1-2 false-positive clones per fenced block and mention it in the PR.
+
 ---
 
 ## Security

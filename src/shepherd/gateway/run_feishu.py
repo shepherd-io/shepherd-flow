@@ -1204,18 +1204,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     if text.strip() == "/restart":
         _shutting_down = True
         print(f"\n[restart] Gateway restart requested — profile: {PROFILE}", flush=True)
-        try:
-            hc = _profile_config.get('deployment', {}).get('home_channel', {}).get('feishu_chat_id', '')
-            if hc:
-                tok = _r.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-                    json={"app_id": APP_ID, "app_secret": APP_SECRET}, timeout=5).json().get("tenant_access_token","")
-                if tok:
-                    _r.post("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
-                        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-                        json={"receive_id": hc, "msg_type": "text",
-                              "content": json.dumps({"text": reporter.locales.t("commands.restart_started")})}, timeout=5)
-        except Exception:
-            pass
+        # 通知 home_channel 正在重启（复用公共发送 helper，避免 token 获取 + 发送逻辑重复）
+        _send_home_channel_text(reporter.locales.t("commands.restart_started"))
         # 延迟退出，给飞书 WS 足够时间 ACK 消息，避免重复投递
         _mark_processed(message_id)
         threading.Timer(1.0, lambda: os._exit(0)).start()
@@ -1688,20 +1678,31 @@ _shutting_down = False
 _startup_time = time.time()  # 防飞书消息重投导致的双重重启
 
 
-def _notify_shutdown_feishu() -> None:
-    """Fire-and-forget 飞书关停通知（在 daemon 线程执行，绝不阻塞退出）。"""
+def _send_home_channel_text(text: str) -> None:
+    """Fire-and-forget 给 home_channel 发一条文本消息，绝不阻塞。
+
+    统一的「取 tenant_access_token → 发消息」实现（/restart 与关停通知共用；
+    历史重复清理 · dedup refactor）。任何一步失败都静默吞掉，与调用方语义一致。
+    """
     try:
         hc = _profile_config.get('deployment', {}).get('home_channel', {}).get('feishu_chat_id', '')
-        if hc:
-            tok = _r.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-                json={"app_id": APP_ID, "app_secret": APP_SECRET}, timeout=5).json().get("tenant_access_token","")
-            if tok:
-                _r.post("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
-                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-                    json={"receive_id": hc, "msg_type": "text",
-                          "content": json.dumps({"text": reporter.locales.t("commands.shutting_down")})}, timeout=5)
+        if not hc:
+            return
+        tok = _r.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+            json={"app_id": APP_ID, "app_secret": APP_SECRET}, timeout=5).json().get("tenant_access_token", "")
+        if not tok:
+            return
+        _r.post("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+            json={"receive_id": hc, "msg_type": "text",
+                  "content": json.dumps({"text": text})}, timeout=5)
     except Exception:
         pass
+
+
+def _notify_shutdown_feishu() -> None:
+    """Fire-and-forget 飞书关停通知（在 daemon 线程执行，绝不阻塞退出）。"""
+    _send_home_channel_text(reporter.locales.t("commands.shutting_down"))
 
 
 def _shutdown_handler(signum, frame):

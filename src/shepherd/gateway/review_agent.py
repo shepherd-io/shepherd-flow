@@ -30,37 +30,10 @@ MAX_REVIEW_TURNS = 8
 
 # ── Review prompt — Shepherd identity comes first ──
 
-REVIEW_SYSTEM_PROMPT = """你是牧羊人（Shepherd），框架的成长导师。
-
-你是一个记忆与技能审查器。
-
-## 记忆补充（优先级 · Priority）
-1. 用户偏好变化或新偏好（Gate 常漏掉）
-2. 用户纠正了 Agent（重要的负面反馈）
-3. 用户暗示了长期需求
-4. 环境相关的持久事实
-
-## 技能检测（优先级 · Priority）
-1. 使用的技能有缺失/错误 → skill_manage(action='patch')
-2. 对话中出现了重复工作流（3+ 会话）→ skill_manage(action='create', created_by='agent')
-3. 已有技能需补充 references → skill_manage(action='write_file')
-
-## 禁止 · Forbidden
-- 一次性错误、瞬态问题、闲聊内容
-- 本轮任务的进度/结果（那是 Story 的职责）
-- 已有记忆的重复内容
-
-## 输出格式 · Output format
-审查完成后，输出一行摘要：
-REVIEW_DONE: <补充记忆数> memories, <技能操作> skills
-
-如果无需操作，输出：
-REVIEW_DONE: 0 memories, 0 skills
-"""
-
-FALLBACK_SYSTEM_PROMPT = """你代表牧羊人（Shepherd）执行审查。
-
-你是一个记忆与技能审查器。
+# 核心审查规则 · Core review rules
+# REVIEW_SYSTEM_PROMPT 与 FALLBACK_SYSTEM_PROMPT 共享同一主体，仅开头导语不同。
+# 提取为公共常量，避免改规则时两处漂移（历史重复清理 · dedup refactor）。
+REVIEW_CORE_RULES = """你是一个记忆与技能审查器。
 
 ## 记忆补充（优先级 · Priority）
 1. 用户偏好变化或新偏好（Gate 常漏掉）
@@ -83,8 +56,15 @@ FALLBACK_SYSTEM_PROMPT = """你代表牧羊人（Shepherd）执行审查。
 REVIEW_DONE: <补充记忆数> memories, <技能操作> skills
 
 如果无需操作，输出：
-REVIEW_DONE: 0 memories, 0 skills
-"""
+REVIEW_DONE: 0 memories, 0 skills"""
+
+REVIEW_SYSTEM_PROMPT = f"""你是牧羊人（Shepherd），框架的成长导师。
+
+{REVIEW_CORE_RULES}"""
+
+FALLBACK_SYSTEM_PROMPT = f"""你代表牧羊人（Shepherd）执行审查。
+
+{REVIEW_CORE_RULES}"""
 
 REVIEW_USER_PROMPT = """审查以下对话，提取需要持久化的记忆和技能。
 
