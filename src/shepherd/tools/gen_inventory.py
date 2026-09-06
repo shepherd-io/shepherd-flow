@@ -21,8 +21,11 @@
     2. 手动/定时 —— ``shepherd inventory --refresh``（Agent 或 cron 均可调用）
     3. 使用时校验 —— 读 inventory 时发现与代码不一致（模块找不到等），重跑即得新投影
 
-注：coding-flow 触发时把 inventory 摘要自动注入模型上下文属于后续接线
-（复用 story 上下文注入通道）；当前先输出文件 + CLI 命令，见设计方案 §3.1.4。
+注：coding-flow 触发（RUN_FLOW）时，框架会自动把**代码地图 compact 摘要**
+（``build_compact_summary``，模块名 → 一行职责）拼进流程指令注入模型上下文
+（见 ``gateway/flow_enforcer.py::build_flow_instruction``）——触发时对源码实时
+计算，不存在过时问题；``shepherd inventory --compact`` 可手动查看同一摘要。
+设计文档 §3.1.4（注入点）已于 v2.2 收尾补丁落地。
 """
 
 from __future__ import annotations
@@ -30,7 +33,6 @@ from __future__ import annotations
 import argparse
 import ast
 import datetime
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -50,7 +52,6 @@ class InventoryResult:
 
     output_path: str
     timestamp: str
-    git_hash: str = "n/a"
     module_count: int = 0
     tool_count: int = 0
     skill_count: int = 0
@@ -256,18 +257,6 @@ def collect_migrations(migrations_dir: Path) -> list[str]:
     )
 
 
-def _git_short_hash(root: Path) -> str:
-    """当前 HEAD 短哈希；非 git 仓库或执行失败返回 n/a。"""
-    try:
-        out = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
-            capture_output=True, text=True, timeout=5,
-        )
-        return out.stdout.strip() or "n/a"
-    except Exception:
-        return "n/a"
-
-
 # ── 渲染 · Render ─────────────────────────────────────────────────────
 
 def _render(result: InventoryResult) -> str:
@@ -275,14 +264,15 @@ def _render(result: InventoryResult) -> str:
     lines.append("# 框架库存清单 · Framework Inventory")
     lines.append("")
     lines.append(
-        "> 生成时间：{ts} | git: {hash} | 模块 {m} | 工具 {t} | 技能 {s}".format(
-            ts=result.timestamp, hash=result.git_hash,
+        "> 生成时间：{ts} | 模块 {m} | 工具 {t} | 技能 {s}".format(
+            ts=result.timestamp,
             m=result.module_count, t=result.tool_count, s=result.skill_count,
         )
     )
     lines.append("")
     lines.append("> 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），"
-                 "请勿手改。代码变了重跑生成器即可刷新。")
+                 "是生成时刻的代码快照（非实时）。代码是唯一事实源，"
+                 "代码变了重跑生成器即可刷新；请勿手改。")
     lines.append("")
 
     # ── 模块 ──
@@ -339,7 +329,7 @@ def generate_inventory(
         output_path: 输出文件路径（默认仓库根 ``framework-inventory.md``）。
 
     Returns:
-        InventoryResult: 本次生成的结果汇总（路径/计数/时间戳/commit）。
+        InventoryResult: 本次生成的结果汇总（路径/计数/时间戳）。
     """
     root = Path(get_framework_root())
     src_dir = src_dir or (root / "src" / "shepherd")
@@ -354,7 +344,6 @@ def generate_inventory(
     result = InventoryResult(
         output_path=str(output_path),
         timestamp=timestamp,
-        git_hash=_git_short_hash(root),
         module_count=len(modules),
         tool_count=len(tools),
         skill_count=len(skills),
@@ -371,18 +360,66 @@ def generate_inventory(
     return result
 
 
-def run_cli(refresh: bool = False, output: Optional[str] = None) -> int:
+def build_compact_summary(src_dir: Optional[Path] = None, max_duty: int = 80) -> str:
+    """代码地图 compact 摘要 · Compact code map（模块名 → 一行职责）。
+
+    供 coding-flow 触发时注入模型上下文（docs/design/coding-flow.md
+    §3.1.4）：只含模块级地图 + 计数，不含逐文件 API，控制 token 成本。
+
+    对源码**实时现算**（调用时刻即最新投影，不存在过时窗口）——与写盘文件
+    的「快照」定位互补：文件给人看/离线用，本摘要给模型触发时用。
+
+    Args:
+        src_dir: ``src/shepherd`` 目录（默认从框架根推导）。
+        max_duty: 职责行最大字符数（超长截断，默认 80）。
+
+    Returns:
+        str: Markdown 摘要块（无摘要内容时返回空串）。
+    """
+    root = Path(get_framework_root())
+    src_dir = src_dir or (root / "src" / "shepherd")
+    try:
+        modules = collect_modules(src_dir)
+        tools = collect_tools(src_dir / "tools")
+        skills = collect_skills(src_dir / "skills")
+        migrations = collect_migrations(src_dir / "migrations")
+    except Exception:
+        return ""
+    if not modules:
+        return ""
+    lines = [
+        "【代码地图 · Code Inventory】（触发时对源码实时生成 · live from source）",
+        "",
+    ]
+    for mod in modules:
+        duty = mod["duty"]
+        if len(duty) > max_duty:
+            duty = duty[: max_duty - 1] + "…"
+        lines.append(f"- {mod['name']} — {duty}")
+    lines.append("")
+    lines.append(
+        f"（模块 {len(modules)} · 工具 {len(tools)} · 技能 {len(skills)} · "
+        f"迁移 {len(migrations)}；完整逐文件清单见 {root}/framework-inventory.md，"
+        "可 `shepherd inventory --refresh` 重生成）"
+    )
+    return "\n".join(lines)
+
+
+def run_cli(refresh: bool = False, output: Optional[str] = None, compact: bool = False) -> int:
     """CLI 入口（shepherd inventory 子命令）。返回进程退出码。"""
+    if compact:
+        print(build_compact_summary())
+        return 0
     if not refresh:
         print("用法: shepherd inventory --refresh   # 重新生成 framework-inventory.md")
         print("可选: --output <path>               # 自定义输出路径")
+        print("可选: --compact                     # 打印代码地图 compact 摘要（不写文件）")
         return 0
     out = Path(output) if output else None
     result = generate_inventory(output_path=out)
     print(
         f"inventory 已刷新 · refreshed: {result.output_path}\n"
         f"  时间 timestamp: {result.timestamp}\n"
-        f"  git: {result.git_hash}\n"
         f"  模块 modules: {result.module_count} | 工具 tools: {result.tool_count} "
         f"| 技能 skills: {result.skill_count} | 迁移 migrations: {result.migration_count} "
         f"| 行 lines: {result.lines}"
@@ -391,11 +428,15 @@ def run_cli(refresh: bool = False, output: Optional[str] = None) -> int:
 
 
 def main() -> None:
-    """直接运行入口：python -m shepherd.tools.gen_inventory [--output PATH]"""
+    """直接运行入口：python -m shepherd.tools.gen_inventory [--refresh] [--compact]"""
     parser = argparse.ArgumentParser(description="Generate framework-inventory.md")
+    parser.add_argument("--refresh", action="store_true", default=True,
+                        help="重新生成 framework-inventory.md（默认开，--compact 时不写文件）")
     parser.add_argument("--output", default=None, help="Output path (default: <repo>/framework-inventory.md)")
+    parser.add_argument("--compact", action="store_true", default=False,
+                        help="打印代码地图 compact 摘要（不写文件）")
     args = parser.parse_args()
-    run_cli(refresh=True, output=args.output)
+    run_cli(refresh=args.refresh, output=args.output, compact=args.compact)
 
 
 if __name__ == "__main__":

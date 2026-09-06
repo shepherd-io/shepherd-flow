@@ -118,7 +118,45 @@ class TestCodingFlowWiring:
         assert tpl.steps[0].checkpoint is not None  # 检查点未被破坏
 
 
-# ── code-review-flow 重复检查项 ───────────────────────────────────────
+# ── inventory 代码地图注入（护栏一 · §3.1.4 注入点）────────────────────
+
+class TestInventoryInjection:
+    def test_coding_flow_instruction_contains_code_map(self):
+        """coding-flow 触发时 inventory 摘要随流程指令注入（不靠模型自觉 cat）。"""
+        instruction = build_flow_instruction("coding-flow", workspace_path="")
+        assert "代码地图" in instruction
+        assert "Code Inventory" in instruction
+        # 模块清单摘要：至少能定位 gateway / context / tools 三个关键模块
+        assert "- gateway —" in instruction
+        assert "- context —" in instruction
+        assert "- tools —" in instruction
+        # 原有流程步骤仍在（注入是前置拼接，不是替换）
+        assert "写码哲学触发规则" in instruction
+        assert "### Step step1:" in instruction
+
+    def test_coding_flow_code_map_live_has_no_stale_marker(self):
+        """注入的是实时现算摘要：头部不出现 git/hash/时间戳等快照标识。"""
+        instruction = build_flow_instruction("coding-flow", workspace_path="")
+        assert "git:" not in instruction
+        assert "生成时间" not in instruction
+
+    def test_non_coding_flows_have_no_code_map(self):
+        """代码地图只随 coding-flow 注入（框架开发场景），不污染其他流程。"""
+        for flow in ("ops-flow", "bug-fix-flow", "create-flow"):
+            instruction = build_flow_instruction(flow, workspace_path="")
+            assert "代码地图" not in instruction, f"{flow} 不应注入代码地图"
+            assert "Code Inventory" not in instruction
+
+    def test_no_identity_leak_in_code_map(self):
+        """注入文本守身份红线：无羊名/内部代号。
+
+        注：footer 会含运行时框架根绝对路径（与 build_flow_instruction 注入
+        workspace_path 同理，属部署环境信息，非代码仓库硬编码的身份泄露）。
+        """
+        identity_markers = [m for m in _INTERNAL_MARKERS if m != "internal-abs-path-home"]
+        instruction = build_flow_instruction("coding-flow", workspace_path="")
+        for marker in identity_markers:
+            assert marker not in instruction, f"identity marker leaked: {marker}"
 
 class TestCodeReviewDedupItem:
     def test_step4_action_contains_reuse_check(self):

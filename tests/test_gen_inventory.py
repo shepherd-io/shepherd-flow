@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from shepherd.tools.gen_inventory import (
+    build_compact_summary,
     collect_migrations,
     collect_modules,
     collect_skills,
@@ -46,10 +47,11 @@ class TestRealTree:
         out = tmp_path / "framework-inventory.md"
         result = generate_inventory(src_dir=SRC_DIR, output_path=out)
         head = out.read_text(encoding="utf-8").splitlines()[2]
-        # > 生成时间：... | git: ... | 模块 N | 工具 N | 技能 N
+        # > 生成时间：... | 模块 N | 工具 N | 技能 N
+        # v2.2 收尾：inventory 是生成时刻的快照（非实时），只以时间为新鲜度标识，
+        # 不含 git hash —— hash 依赖内容必然滞后一版，反而误导（用户拍板只留时间戳）
         assert head.startswith("> 生成时间：")
-        assert "| git:" in head
-        assert result.git_hash and result.git_hash != "n/a"  # 真实仓库有 HEAD
+        assert "git:" not in head
         assert f"模块 {result.module_count}" in head
         assert f"工具 {result.tool_count}" in head
         assert f"技能 {result.skill_count}" in head
@@ -73,6 +75,17 @@ class TestRealTree:
         assert "## 迁移 · Migrations（16）" in text
         assert "001_initial_schema.sql" in text
         assert "016_session_lineage.sql" in text
+
+    def test_compact_summary_lists_module_duties(self):
+        """compact 摘要：模块名 → 一行职责（供 coding-flow 注入，实时现算）。"""
+        summary = build_compact_summary()
+        assert summary.startswith("【代码地图")
+        assert "Code Inventory" in summary
+        assert "- gateway —" in summary          # 模块行
+        assert "- approval —" in summary
+        assert "- core —" in summary
+        assert "模块 17" in summary               # 计数
+        assert "framework-inventory.md" in summary  # 指针（完整清单）
 
 
 # ── 确定性小树 · Deterministic mini tree ─────────────────────────────
@@ -166,8 +179,13 @@ class TestMiniTree:
         assert "demo_tool" in text
         assert "sample-cap" in text
         assert "001_seed.sql" in text
-        # 头行（无 git 仓库 → n/a 但仍含格式）
+        # 头行含时间与计数（v2.2 收尾后不再有 git 字段）
         assert "模块 4 | 工具 1 | 技能 1" in text
+
+    def test_compact_summary_mini_deterministic(self, mini_tree):
+        summary = build_compact_summary(src_dir=mini_tree)
+        assert "- alpha —" in summary
+        assert "模块 4" in summary
 
 
 # ── CLI 入口 · CLI entry ──────────────────────────────────────────────
@@ -186,3 +204,12 @@ class TestCli:
         captured = capsys.readouterr()
         assert rc == 0
         assert "--refresh" in captured.out
+
+    def test_run_cli_compact_prints_summary_no_file_write(self, tmp_path, capsys):
+        out = tmp_path / "must_not_exist.md"
+        rc = run_cli(compact=True, output=str(out))
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert "代码地图" in captured.out
+        assert "framework-inventory.md" in captured.out
+        assert not out.exists()   # compact 只打印，不写文件

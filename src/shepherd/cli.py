@@ -98,6 +98,10 @@ def _parse_args():
         "--output", default=None,
         help="输出路径（默认 <仓库根>/framework-inventory.md）",
     )
+    inv_parser.add_argument(
+        "--compact", action="store_true",
+        help="打印代码地图 compact 摘要（模块名 → 一行职责，不写文件）",
+    )
 
     return p.parse_args()
 
@@ -132,7 +136,7 @@ def _handle_subcommand(args) -> int | None:
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli
-        return run_cli(refresh=args.refresh, output=args.output)
+        return run_cli(refresh=args.refresh, output=args.output, compact=args.compact)
     return None
 
 

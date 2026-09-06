@@ -1,8 +1,8 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-09-06 23:04 | git: ba88263 | 模块 17 | 工具 24 | 技能 32
+> 生成时间：2026-09-07 04:18 | 模块 17 | 工具 24 | 技能 32
 
-> 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），请勿手改。代码变了重跑生成器即可刷新。
+> 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
 ## 模块 · Modules（17）
 
@@ -114,7 +114,7 @@
 
 ### tools — Built-in tools for Shepherd agents.
 - tools/db_query.py: `validate_sql`、`format_table`、`db_query`
-- tools/gen_inventory.py: `InventoryResult`、`collect_modules`、`collect_tools`、`collect_skills`、`collect_migrations`、`generate_inventory`、`run_cli`、`main`
+- tools/gen_inventory.py: `InventoryResult`、`collect_modules`、`collect_tools`、`collect_skills`、`collect_migrations`、`generate_inventory`、`build_compact_summary`、`run_cli`、`main`
 - tools/memory.py: `create_memory_tool`
 - tools/patch_tool.py: `patch`
 - tools/registry.py: `ToolCallRecord`、`ToolRegistry`

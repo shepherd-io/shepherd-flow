@@ -457,7 +457,30 @@ def build_flow_instruction(flow_name: str, workspace_path: str = "") -> str:
             f"所有 terminal 命令在此目录下执行。write_file 使用 Step 输出中的绝对路径。\n\n"
         )
 
-    return cd_prefix + (from_skill or "")
+    # 代码地图注入（护栏一 · docs/design/coding-flow.md §3.1.4）：
+    # coding-flow 触发时把 inventory compact 摘要随流程指令一起注入，模型写码时
+    # 模块地图就在眼前（可见性由系统保证，不靠模型自觉去 cat）。对源码实时现算，
+    # 无过时窗口；注入失败静默降级，绝不阻断流程。
+    inventory_block = ""
+    if flow_name == "coding-flow":
+        inventory_block = _load_inventory_compact_summary()
+
+    return cd_prefix + inventory_block + (from_skill or "")
+
+
+def _load_inventory_compact_summary() -> str:
+    """加载代码地图 compact 摘要（模块名 → 一行职责），供 coding-flow 注入。
+
+    惰性导入 gen_inventory 避免模块加载期循环依赖；任何异常（源码缺失、
+    扫描失败）返回空串——注入是增强，不是流程前提。
+    """
+    try:
+        from shepherd.tools.gen_inventory import build_compact_summary
+
+        summary = build_compact_summary()
+        return f"\n{summary}\n" if summary else ""
+    except Exception:
+        return ""
 
 
 # ── 领域清单指令 · Domain checklist instruction ─────────────
