@@ -72,8 +72,8 @@ class TestMigrationDiscovery:
         """4. 空数据库上所有迁移都是 pending。"""
         runner = make_runner(tmp_db, migrations_dir)
         pending = runner.get_pending_migrations()
-        assert len(pending) == 15
-        assert [m.version for m in pending] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        assert len(pending) == 16
+        assert [m.version for m in pending] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 
 
 class TestMigrationExecution:
@@ -82,7 +82,7 @@ class TestMigrationExecution:
         """5. run_all 创建所有表。"""
         runner = make_runner(tmp_db, migrations_dir)
         applied = runner.run_all()
-        assert len(applied) == 15
+        assert len(applied) == 16
 
         conn = sqlite3.connect(tmp_db)
         tables = conn.execute(
@@ -98,6 +98,7 @@ class TestMigrationExecution:
             "kanban_tasks", "kanban_task_parents", "kanban_comments",
             "cron_jobs", "cron_run_log", "learning_events",
             "context_signals", "capability_matrix", "requirement_logs", "process_executions",
+            "story_session_bindings",
         ]:
             assert expected in table_names, f"Missing table: {expected}"
 
@@ -112,13 +113,13 @@ class TestMigrationExecution:
         ).fetchall()
         conn.close()
 
-        assert [r[0] for r in rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        assert [r[0] for r in rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 
     def test_run_all_idempotent(self, tmp_db, migrations_dir):
         """7. 二次 run_all 不重复执行迁移。"""
         runner = make_runner(tmp_db, migrations_dir)
         first = runner.run_all()
-        assert len(first) == 15
+        assert len(first) == 16
 
         second = runner.run_all()
         assert len(second) == 0  # 无新迁移
@@ -203,7 +204,8 @@ class TestMigrationContent:
 
         for expected in ["id", "profile_id", "user_id", "platform", "mode",
                           "title", "message_count", "token_count",
-                          "compression_count", "created_at", "updated_at", "ended_at"]:
+                          "compression_count", "created_at", "updated_at", "ended_at",
+                          "root_session_id", "parent_session_id", "end_reason"]:
             assert expected in col_names, f"Missing column: {expected}"
 
     def test_memories_table_columns(self, tmp_db, migrations_dir):

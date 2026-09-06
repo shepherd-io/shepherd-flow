@@ -38,6 +38,22 @@ SESSION_TTL = 24 * 60 * 60
 # session is opened instead. 48h gives a generous margin over the 24h TTL.
 INTERRUPTED_MAX_AGE = 48 * 60 * 60
 
+# ── Session 封存原因 · Sealing reasons (docs/design/session-and-memory.md) ──
+END_REASON_TTL = "ttl"
+END_REASON_TOKEN = "token"
+END_REASON_MANUAL_NEW = "manual_new"
+END_REASON_STORY_SWITCH = "story_switch"
+END_REASON_MODEL_SUGGESTED = "model_suggested"
+
+# 继承 root 的封存原因（自然延续）；其余为「主动割裂」→ 开新 root
+# Reasons that inherit the root (natural continuation). All others start a new root.
+_INHERIT_ROOT_REASONS = frozenset(
+    {None, "", END_REASON_TTL, END_REASON_TOKEN}
+)
+_NEW_ROOT_REASONS = frozenset(
+    {END_REASON_MANUAL_NEW, END_REASON_STORY_SWITCH, END_REASON_MODEL_SUGGESTED}
+)
+
 # ── Markdown detection (Hermes-style) ──
 # Auto-select msg_type "markdown" (post+md) vs "text" based on content.
 import re as _re
@@ -147,6 +163,13 @@ class SessionManager:
         # In-memory session cache: {user_id:chat_id → _SessionRecord}
         self._sessions: dict[str, _SessionRecord] = {}
 
+        # ── Session 血缘状态 · Lineage state (root_session_id v1.2) ──
+        # 显式「下一次开新会话 → 新 root」请求（manual_new / story_switch / model_suggested）。
+        # user_id → reason。get_or_create 创建新会话时消费；无待处理请求时按最近封存会话继承。
+        self._new_root_request: dict[str, str] = {}
+        # 内存模式下最近封存会话的 root（TTL/token 自然延续用）。DB 模式下以 DB 查询为准。
+        self._last_sealed_root: dict[str, str] = {}
+
     # ── DB helpers ──────────────────────────────
 
     def _db_connect(self) -> sqlite3.Connection:
@@ -156,6 +179,137 @@ class SessionManager:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    # ── Schema / 血缘辅助 · Lineage helpers ──────
+
+    def ensure_schema(self) -> None:
+        """Idempotently ensure runtime schema needed by the lineage feature.
+
+        Mirrors migration 016 (session lineage + story_session_bindings) so a
+        gateway restart self-heals production runtime.db — the versioned
+        migration file remains canonical for fresh installs and tests.
+
+        No-op when db_path is None (pure in-memory mode).
+        """
+        if not self.db_path:
+            return
+        with self._db_connect() as conn:
+            # Base tables (migration 001 semantics) — safe on any DB state.
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS sessions (
+                    id              TEXT PRIMARY KEY,
+                    profile_id      TEXT NOT NULL,
+                    user_id         TEXT,
+                    platform        TEXT DEFAULT 'feishu',
+                    mode            TEXT DEFAULT 'daily',
+                    title           TEXT,
+                    message_count   INTEGER DEFAULT 0,
+                    token_count     INTEGER DEFAULT 0,
+                    compression_count INTEGER DEFAULT 0,
+                    created_at      TEXT DEFAULT (datetime('now', 'localtime')),
+                    updated_at      TEXT DEFAULT (datetime('now', 'localtime')),
+                    ended_at        TEXT
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS messages (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id      TEXT NOT NULL REFERENCES sessions(id),
+                    role            TEXT NOT NULL,
+                    content         TEXT NOT NULL,
+                    tool_call_id    TEXT,
+                    tool_name       TEXT,
+                    token_count     INTEGER,
+                    turn_number     INTEGER,
+                    is_compressed   INTEGER DEFAULT 0,
+                    compression_id  TEXT,
+                    created_at      TEXT DEFAULT (datetime('now', 'localtime'))
+                )"""
+            )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
+            if "root_session_id" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN root_session_id TEXT")
+            if "parent_session_id" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT")
+            if "end_reason" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN end_reason TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id)"
+            )
+            # story↔session 绑定持久化 · Persistent story↔session bindings
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS story_session_bindings (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    story_id        TEXT NOT NULL,
+                    session_id      TEXT NOT NULL,
+                    profile_id      TEXT DEFAULT '',
+                    user_id         TEXT DEFAULT '',
+                    chat_id         TEXT DEFAULT '',
+                    scope           TEXT NOT NULL DEFAULT 'internal',
+                    flute_conv_id   TEXT DEFAULT '',
+                    bound_at        TEXT DEFAULT (datetime('now', 'localtime')),
+                    unbound_at      TEXT,
+                    UNIQUE(story_id, session_id, scope)
+                )"""
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sb_story ON story_session_bindings(story_id, unbound_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sb_session ON story_session_bindings(session_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sb_flute ON story_session_bindings(flute_conv_id)"
+            )
+            # 存量回填 · Backfill: every existing session is its own root
+            conn.execute(
+                "UPDATE sessions SET root_session_id = id WHERE root_session_id IS NULL"
+            )
+            conn.commit()
+
+    def request_new_root(self, user_id: str, reason: str = END_REASON_MANUAL_NEW) -> None:
+        """Record that the next *created* session for *user_id* must be a new root.
+
+        Used by `/new`, story-switch (A→B) and model-suggested breaks. The marker
+        is consumed by the next ``get_or_create()`` that creates a session.
+        """
+        self._new_root_request[user_id] = reason
+
+    def _seal_record(
+        self, record: _SessionRecord, reason: Optional[str], user_id: str, key: str
+    ) -> None:
+        """Drop a cached record, mark ended_at (+end_reason) in DB, update lineage maps."""
+        self._sessions.pop(key, None)
+        if reason is None:
+            reason = END_REASON_TTL
+        if self.db_path:
+            with self._db_connect() as conn:
+                self._mark_sealed_in_db(conn, record.session_id, reason)
+        if reason in _NEW_ROOT_REASONS:
+            self._new_root_request[user_id] = reason
+        else:
+            self._last_sealed_root[user_id] = record.root_session_id or record.session_id
+        logger.info(
+            "SessionManager: sealed session %s (reason=%s)", record.session_id, reason
+        )
+
+    def _mark_sealed_in_db(
+        self, conn: sqlite3.Connection, session_id: str, reason: Optional[str]
+    ) -> None:
+        """Set ended_at (+ end_reason) on one session row."""
+        if reason:
+            conn.execute(
+                "UPDATE sessions SET ended_at = datetime('now','localtime'), end_reason = ? WHERE id = ?",
+                (reason, session_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
+                (session_id,),
+            )
 
     # ── API ────────────────────────────────────
 
@@ -180,37 +334,43 @@ class SessionManager:
         key = f"{user_id}:{chat_id}"
         now = time.time()
 
-        # 1. Hot path: in-memory cache
-        if key in self._sessions:
+        # 0. Pending explicit new-root request (manual_new / story_switch / model_suggested)
+        #    → always open a brand-new session (even if a reuse candidate exists).
+        # 待处理「开新 root」请求 → 跳过复用，直接开新会话。
+        pending_reason = self._new_root_request.pop(user_id, None)
+
+        # 1. Hot path: in-memory cache (skipped when a new-root request is pending)
+        if pending_reason is None and key in self._sessions:
             record = self._sessions[key]
             if now - record.last_active < self.ttl:
                 record.last_active = now
                 record.message_count += 1
                 return record.session_id
-            # TTL expired — seal in DB (not just drop from memory), then remove.
-            if self.db_path:
-                with self._db_connect() as conn:
-                    conn.execute(
-                        "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
-                        (record.session_id,),
-                    )
-                logger.info("SessionManager: sealed expired session %s (TTL)", record.session_id)
-            del self._sessions[key]
+            # TTL expired — seal (DB + memory maps), then remove.
+            self._seal_record(record, END_REASON_TTL, user_id, key)
 
         # 2. Cold path: check DB for active session (if persistence enabled)
-        if self.db_path:
+        if pending_reason is None and self.db_path:
             session_id = self._db_find_active(user_id, chat_id, now)
             if not session_id:
                 # ②b. TTL 外但未结束 → 判定为中断，恢复（仅限 48h 窗口内）
                 session_id = self._db_find_interrupted(user_id)
             if session_id:
                 # Restore to memory cache
+                row = None
+                if self.db_path:
+                    with self._db_connect() as conn:
+                        row = conn.execute(
+                            "SELECT root_session_id FROM sessions WHERE id = ?",
+                            (session_id,),
+                        ).fetchone()
                 self._sessions[key] = _SessionRecord(
                     session_id=session_id,
                     user_id=user_id,
                     chat_id=chat_id,
                     chat_type=chat_type,
                     last_active=now,
+                    root_session_id=row["root_session_id"] if row and row["root_session_id"] else session_id,
                 )
                 return session_id
             # No recoverable session — seal any stale unsealed sessions for
@@ -224,20 +384,70 @@ class SessionManager:
 
         # 3. Create new session
         session_id = str(uuid.uuid4())
+        if pending_reason is not None:
+            # 主动割裂（/new、story 切换、模型建议）→ 新 root = 自身
+            root_id: str = session_id
+            parent_id: Optional[str] = None
+        else:
+            root_id, parent_id = self._resolve_root_for_new(user_id, session_id)
         record = _SessionRecord(
             session_id=session_id,
             user_id=user_id,
             chat_id=chat_id,
             chat_type=chat_type,
             last_active=now,
+            root_session_id=root_id,
+            parent_session_id=parent_id,
         )
         self._sessions[key] = record
 
         # Persist to DB
         if self.db_path:
-            self._db_insert_session(session_id, user_id, chat_id, chat_type, profile_id)
+            self._db_insert_session(
+                session_id, user_id, chat_id, chat_type, profile_id,
+                root_session_id=root_id, parent_session_id=parent_id,
+            )
 
         return session_id
+
+    def _resolve_root_for_new(
+        self, user_id: str, new_session_id: str
+    ) -> tuple[str, Optional[str]]:
+        """Decide (root_session_id, parent_session_id) for a brand-new session.
+
+        Rule (docs/design/session-and-memory.md):
+        - most recent *sealed* session for this user with end_reason
+          NULL/ttl/token → inherit its root (natural continuation);
+        - otherwise → this session becomes its own root.
+
+        Pending new-root markers are handled by the caller (step 0) before this
+        is reached. In pure in-memory mode the DB has no history, so we fall
+        back to ``_last_sealed_root`` recorded when a cached session was sealed.
+        """
+        if self.db_path:
+            try:
+                with self._db_connect() as conn:
+                    row = conn.execute(
+                        """SELECT id, root_session_id, end_reason FROM sessions
+                           WHERE user_id = ? AND ended_at IS NOT NULL
+                           ORDER BY ended_at DESC, rowid DESC LIMIT 1""",
+                        (user_id,),
+                    ).fetchone()
+                if row is not None:
+                    reason = row["end_reason"]
+                    if reason in _INHERIT_ROOT_REASONS:
+                        root = row["root_session_id"] or row["id"]
+                        return root, row["id"]
+                    # reason is a deliberate break (manual_new / story_switch / …)
+                    # but no pending marker was set → safest to start a new root.
+                    return new_session_id, None
+            except sqlite3.Error:
+                logger.warning("SessionManager: lineage root lookup failed", exc_info=True)
+        # Memory-only fallback: last sealed root for this user (natural continuation)
+        inherit_root = self._last_sealed_root.get(user_id)
+        if inherit_root:
+            return inherit_root, None
+        return new_session_id, None
 
     def save_message(
         self,
@@ -297,6 +507,7 @@ class SessionManager:
         *,
         token_usage: int = 0,
         budget: int = 128000,
+        end_reason: Optional[str] = None,
     ) -> bool:
         """Check if a session should be sealed.
 
@@ -304,12 +515,15 @@ class SessionManager:
         - Token usage exceeds *token_threshold* of *budget*
         - Session is older than TTL
 
-        When sealed, marks ``ended_at`` in the DB (if persistence enabled).
+        When sealed, marks ``ended_at`` (+``end_reason``) in the DB
+        (if persistence enabled) and updates lineage maps. *end_reason*
+        defaults to ``'token'`` / ``'ttl'`` depending on which rule fired.
 
         Args:
             session_id: The session to evaluate.
             token_usage: Estimated current token count.
             budget: Total context budget in tokens.
+            end_reason: Optional explicit sealing reason override.
 
         Returns:
             ``True`` if the session was sealed, ``False`` otherwise.
@@ -327,73 +541,86 @@ class SessionManager:
             return False
 
         should_end = False
+        fired_reason: Optional[str] = None
+
+        # Token threshold check first — a token-sealed session deserves 'token'
+        if budget > 0 and token_usage > budget * self.token_threshold:
+            should_end = True
+            fired_reason = END_REASON_TOKEN
 
         # TTL check
         if time.time() - record.last_active > self.ttl:
             should_end = True
-
-        # Token threshold check
-        if budget > 0 and token_usage > budget * self.token_threshold:
-            should_end = True
+            if fired_reason is None:
+                fired_reason = END_REASON_TTL
 
         if should_end and record_key:
-            del self._sessions[record_key]
-            # Mark ended in DB
-            if self.db_path:
-                with self._db_connect() as conn:
-                    conn.execute(
-                        "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
-                        (session_id,),
-                    )
-            logger.info("SessionManager: sealed session %s", session_id)
+            reason = end_reason or fired_reason
+            self._seal_record(record, reason, record.user_id, record_key)
             return True
 
         return False
 
-    def end_session(self, user_id: str, chat_id: str) -> bool:
+    def end_session(
+        self,
+        user_id: str,
+        chat_id: str,
+        end_reason: str = END_REASON_MANUAL_NEW,
+    ) -> bool:
         """Force-end the active session for a user+chat pair.
 
         Seals the most recent unsealed session in the DB directly (not
         relying on the in-memory cache), so ``/new`` works even after an
         OOM restart has cleared the cache.
 
-        Sealing only sets ``ended_at`` — messages are retained, so a
-        sealed session can be re-opened later if we add that feature.
+        Sealing only sets ``ended_at`` (+``end_reason``) — messages are
+        retained, so a sealed session can be re-opened later if we add
+        that feature.
+
+        For a deliberate break (manual_new / story_switch / model_suggested)
+        a new-root marker is recorded so the *next* created session starts
+        a fresh lineage.
 
         Returns True if a session was found and ended, False otherwise.
         """
         key = f"{user_id}:{chat_id}"
         # Drop the in-memory record if present (cache may be empty after restart).
         record = self._sessions.pop(key, None)
+        sealed_id = record.session_id if record is not None else None
 
-        if not self.db_path:
-            # Memory-only mode: nothing persisted to seal.
-            return record is not None
+        # Cache miss (e.g. after OOM restart): seal the most recent unsealed
+        # session for this user directly in the DB.
+        if sealed_id is None and self.db_path:
+            with self._db_connect() as conn:
+                row = conn.execute(
+                    """SELECT id FROM sessions
+                       WHERE user_id = ? AND ended_at IS NULL
+                       ORDER BY updated_at DESC LIMIT 1""",
+                    (user_id,),
+                ).fetchone()
+                if row:
+                    sealed_id = row["id"]
 
-        with self._db_connect() as conn:
-            if record is not None:
+        if sealed_id is not None and self.db_path:
+            with self._db_connect() as conn:
                 conn.execute(
-                    "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
-                    (record.session_id,),
+                    "UPDATE sessions SET ended_at = datetime('now','localtime'), end_reason = ? WHERE id = ?",
+                    (end_reason, sealed_id),
                 )
-                logger.info("SessionManager: force-ended session %s", record.session_id)
-                return True
-            # Cache miss (e.g. after OOM restart): seal the most recent
-            # unsealed session for this user directly in the DB.
-            row = conn.execute(
-                """SELECT id FROM sessions
-                   WHERE user_id = ? AND ended_at IS NULL
-                   ORDER BY updated_at DESC LIMIT 1""",
-                (user_id,),
-            ).fetchone()
-            if row:
-                conn.execute(
-                    "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
-                    (row["id"],),
-                )
-                logger.info("SessionManager: force-ended session %s (DB fallback)", row["id"])
-                return True
-        return False
+            logger.info(
+                "SessionManager: force-ended session %s (reason=%s)",
+                sealed_id, end_reason,
+            )
+
+        # 血缘标记：主动割裂 → 下次开新 root；自然延续（record 存在）→ 记忆可继承 root。
+        # Lineage markers: deliberate break → next session opens a new root;
+        # natural continuation → remember the sealed root for inheritance.
+        if end_reason in _NEW_ROOT_REASONS:
+            self._new_root_request[user_id] = end_reason
+        elif record is not None:
+            self._last_sealed_root[user_id] = record.root_session_id or record.session_id
+
+        return sealed_id is not None
 
 
     def get_session(self, session_id: str) -> Optional[_SessionRecord]:
@@ -402,6 +629,16 @@ class SessionManager:
             if rec.session_id == session_id:
                 return rec
         return None
+
+    def current_session_id(self, user_id: str, chat_id: str) -> str:
+        """Return the hot-cache session id for a user+chat pair ('' when none).
+
+        Story bindings are recorded against the session that is live when the
+        bind happens; the empty string stands for a chat-level focus that has
+        no session yet (e.g. /continue before the next message creates one).
+        """
+        rec = self._sessions.get(f"{user_id}:{chat_id}")
+        return rec.session_id if rec is not None else ""
 
     def get_session_user_id(self, session_id: str) -> Optional[str]:
         """Return the user_id for a session, checking DB if not in memory."""
@@ -437,6 +674,258 @@ class SessionManager:
                 "UPDATE sessions SET profile_id = ? WHERE id = ?",
                 (profile_id, session_id),
             )
+
+    # ── 血缘查询 · Lineage queries (docs/design/session-and-memory.md) ──
+
+    def get_root_session_id(self, session_id: str) -> str:
+        """Return the root session id of *session_id* (itself when no root)."""
+        for rec in self._sessions.values():
+            if rec.session_id == session_id:
+                return rec.root_session_id or session_id
+        if self.db_path:
+            try:
+                with self._db_connect() as conn:
+                    row = conn.execute(
+                        "SELECT root_session_id FROM sessions WHERE id = ?",
+                        (session_id,),
+                    ).fetchone()
+                if row and row["root_session_id"]:
+                    return row["root_session_id"]
+            except sqlite3.Error:
+                logger.warning("get_root_session_id failed for %s", session_id, exc_info=True)
+        return session_id
+
+    def list_sessions_by_root(self, root_session_id: str) -> list[dict]:
+        """List all sessions under one root lineage (chronological)."""
+        if not self.db_path:
+            # Memory-only: scan cache for records sharing the root
+            out = []
+            for rec in self._sessions.values():
+                if (rec.root_session_id or rec.session_id) == root_session_id:
+                    out.append(
+                        {
+                            "session_id": rec.session_id,
+                            "root_session_id": rec.root_session_id or rec.session_id,
+                            "parent_session_id": rec.parent_session_id,
+                            "message_count": rec.message_count,
+                            "ended": rec.end_reason is not None,
+                        }
+                    )
+            return sorted(out, key=lambda r: r["session_id"])
+        with self._db_connect() as conn:
+            rows = conn.execute(
+                """SELECT id, profile_id, user_id, message_count,
+                          root_session_id, parent_session_id, end_reason,
+                          created_at, updated_at, ended_at
+                   FROM sessions
+                   WHERE root_session_id = ?
+                   ORDER BY created_at ASC, id ASC""",
+                (root_session_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_lineage(self, session_id: str) -> dict:
+        """Return the full lineage for *session_id*.
+
+        Shape: ``{"session_id", "root_session_id", "sessions": [...], "chain": [...]}``
+        ``sessions`` = every session under the same root (never broken by a
+        missing link); ``chain`` = the direct parent chain when available.
+        """
+        root_id = self.get_root_session_id(session_id)
+        sessions = self.list_sessions_by_root(root_id)
+        # parent chain from session_id back to root
+        chain: list[str] = []
+        if self.db_path:
+            cur = session_id
+            seen: set[str] = set()
+            with self._db_connect() as conn:
+                for _ in range(64):
+                    if cur in seen or not cur:
+                        break
+                    seen.add(cur)
+                    chain.append(cur)
+                    if cur == root_id:
+                        break
+                    row = conn.execute(
+                        "SELECT parent_session_id FROM sessions WHERE id = ?",
+                        (cur,),
+                    ).fetchone()
+                    if row is None or not row["parent_session_id"]:
+                        break
+                    cur = row["parent_session_id"]
+        return {
+            "session_id": session_id,
+            "root_session_id": root_id,
+            "sessions": sessions,
+            "chain": chain,
+        }
+
+    def is_session_sealed(self, session_id: str) -> bool:
+        """Return True when *session_id* is already sealed (ended)."""
+        for rec in self._sessions.values():
+            if rec.session_id == session_id:
+                return rec.end_reason is not None
+        if self.db_path:
+            try:
+                with self._db_connect() as conn:
+                    row = conn.execute(
+                        "SELECT ended_at FROM sessions WHERE id = ?",
+                        (session_id,),
+                    ).fetchone()
+                return bool(row and row["ended_at"])
+            except sqlite3.Error:
+                return False
+        return False
+
+    # ── story↔session 绑定持久化 · Persistent story bindings ──
+
+    def bind_story(
+        self,
+        story_id: str,
+        session_id: str,
+        *,
+        profile_id: str = "",
+        user_id: str = "",
+        chat_id: str = "",
+        scope: str = "internal",
+        flute_conv_id: str = "",
+    ) -> bool:
+        """Persist one story↔session binding row (idempotent).
+
+        ``scope``: ``'internal'`` = a Shepherd conversation; ``'flute'`` =
+        cross-framework collaboration (requires flute_conv_id). Returns True
+        when a new row was inserted.
+        """
+        if not self.db_path or not story_id:
+            return False
+        session_id = session_id or ""  # '' = chat-level focus (no session yet)
+        with self._db_connect() as conn:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO story_session_bindings
+                   (story_id, session_id, profile_id, user_id, chat_id, scope, flute_conv_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (story_id, session_id, profile_id, user_id, chat_id, scope, flute_conv_id),
+            )
+            if cur.rowcount == 0:
+                # (story_id, session_id, scope) already exists — reactivate it if
+                # it was previously unbound (history row kept, focus resumed).
+                # UNIQUE 键已存在：若为历史解绑行则重新激活（保留历史、恢复焦点）
+                conn.execute(
+                    """UPDATE story_session_bindings
+                       SET unbound_at = NULL,
+                           bound_at = datetime('now','localtime'),
+                           profile_id = ?, user_id = ?, chat_id = ?, flute_conv_id = ?
+                       WHERE story_id = ? AND session_id = ? AND scope = ?
+                         AND unbound_at IS NOT NULL""",
+                    (profile_id, user_id, chat_id, flute_conv_id,
+                     story_id, session_id, scope),
+                )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def unbind_story(
+        self,
+        chat_id: str,
+        user_id: str,
+        *,
+        scope: str = "internal",
+        story_id: Optional[str] = None,
+    ) -> int:
+        """Mark active binding rows unbound (history preserved via unbound_at)."""
+        if not self.db_path:
+            return 0
+        with self._db_connect() as conn:
+            if story_id is not None:
+                cur = conn.execute(
+                    """UPDATE story_session_bindings
+                       SET unbound_at = datetime('now','localtime')
+                       WHERE chat_id = ? AND user_id = ? AND story_id = ?
+                         AND scope = ? AND unbound_at IS NULL""",
+                    (chat_id, user_id, story_id, scope),
+                )
+            else:
+                cur = conn.execute(
+                    """UPDATE story_session_bindings
+                       SET unbound_at = datetime('now','localtime')
+                       WHERE chat_id = ? AND user_id = ? AND scope = ? AND unbound_at IS NULL""",
+                    (chat_id, user_id, scope),
+                )
+            conn.commit()
+            return cur.rowcount
+
+    def restore_active_bindings(self, scope: str = "internal") -> list[dict]:
+        """Return active binding rows for startup recovery of the hot map."""
+        if not self.db_path:
+            return []
+        with self._db_connect() as conn:
+            rows = conn.execute(
+                """SELECT story_id, profile_id, user_id, chat_id, scope, flute_conv_id
+                   FROM story_session_bindings
+                   WHERE scope = ? AND unbound_at IS NULL
+                   ORDER BY bound_at ASC""",
+                (scope,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_sessions_for_story(self, story_id: str) -> list[dict]:
+        """List sessions (internal + flute) that processed *story_id*."""
+        if not self.db_path:
+            return []
+        with self._db_connect() as conn:
+            rows = conn.execute(
+                """SELECT b.story_id, b.session_id, b.profile_id, b.user_id,
+                          b.chat_id, b.scope, b.flute_conv_id,
+                          b.bound_at, b.unbound_at,
+                          s.created_at AS session_created_at,
+                          s.message_count AS session_message_count
+                   FROM story_session_bindings b
+                   LEFT JOIN sessions s ON s.id = b.session_id
+                   WHERE b.story_id = ?
+                   ORDER BY b.bound_at ASC""",
+                (story_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_story_bindings(
+        self, story_id: str, include_unbound: bool = False
+    ) -> list[dict]:
+        """Return binding records for *story_id* (active only by default)."""
+        if not self.db_path:
+            return []
+        with self._db_connect() as conn:
+            if include_unbound:
+                rows = conn.execute(
+                    """SELECT story_id, session_id, profile_id, user_id, chat_id,
+                              scope, flute_conv_id, bound_at, unbound_at
+                       FROM story_session_bindings
+                       WHERE story_id = ?
+                       ORDER BY bound_at ASC""",
+                    (story_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT story_id, session_id, profile_id, user_id, chat_id,
+                              scope, flute_conv_id, bound_at, unbound_at
+                       FROM story_session_bindings
+                       WHERE story_id = ? AND unbound_at IS NULL
+                       ORDER BY bound_at ASC""",
+                    (story_id,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_stories_for_session(self, session_id: str) -> list[dict]:
+        """Return the stories a session has been bound to (incl. unbound history)."""
+        if not self.db_path:
+            return []
+        with self._db_connect() as conn:
+            rows = conn.execute(
+                """SELECT story_id, scope, flute_conv_id, bound_at, unbound_at
+                   FROM story_session_bindings
+                   WHERE session_id = ?
+                   ORDER BY bound_at ASC""",
+                (session_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     @property
     def active_count(self) -> int:
@@ -504,15 +993,22 @@ class SessionManager:
         chat_id: str,
         chat_type: str,
         profile_id: str,
+        *,
+        root_session_id: Optional[str] = None,
+        parent_session_id: Optional[str] = None,
     ) -> None:
         """INSERT a new session row."""
         platform = "feishu"  # Default; could be parameterized
         mode = "daily" if chat_type == "dm" else "group"
+        root = root_session_id or session_id
         with self._db_connect() as conn:
             conn.execute(
-                """INSERT INTO sessions (id, profile_id, user_id, platform, mode)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (session_id, profile_id, user_id, platform, mode),
+                """INSERT INTO sessions
+                   (id, profile_id, user_id, platform, mode,
+                    root_session_id, parent_session_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (session_id, profile_id, user_id, platform, mode,
+                 root, parent_session_id),
             )
 
 
@@ -522,6 +1018,7 @@ class _SessionRecord:
     __slots__ = (
         "session_id", "user_id", "chat_id", "chat_type",
         "last_active", "message_count",
+        "root_session_id", "parent_session_id", "end_reason",
     )
 
     def __init__(
@@ -531,6 +1028,9 @@ class _SessionRecord:
         chat_id: str,
         chat_type: str = "dm",
         last_active: float = 0.0,
+        root_session_id: Optional[str] = None,
+        parent_session_id: Optional[str] = None,
+        end_reason: Optional[str] = None,
     ):
         self.session_id = session_id
         self.user_id = user_id
@@ -538,6 +1038,10 @@ class _SessionRecord:
         self.chat_type = chat_type
         self.last_active = last_active
         self.message_count = 0
+        # 血缘：默认 root = 自身（每个新会话天然是血缘起点）
+        self.root_session_id = root_session_id or session_id
+        self.parent_session_id = parent_session_id
+        self.end_reason = end_reason
 
 
 # ═══════════════════════════════════════════════════════
@@ -793,12 +1297,14 @@ class GatewayCore:
         self._flow_manifests = []
         return manifests
 
-    async def end_session(self, user_id: str, chat_id: str) -> bool:
+    async def end_session(
+        self, user_id: str, chat_id: str, end_reason: str = END_REASON_MANUAL_NEW
+    ) -> bool:
         """Force-end the active session for a user+chat pair.
 
         Returns True if a session was ended, False if none was active.
         """
-        return self.session_manager.end_session(user_id, chat_id)
+        return self.session_manager.end_session(user_id, chat_id, end_reason=end_reason)
 
     async def process(self, raw_request: dict) -> list[dict[str, Any]]:
         """Run the full 6-step pipeline.
@@ -1043,6 +1549,34 @@ class GatewayCore:
                 f"{user_message}"
             )
             logger.debug("GatewayCore: injected flute story_id=%s into user_message", _flute_story_id)
+
+        # ── Flute story binding (scope='flute', persistent) ──
+        # Cross-framework collaboration: record which Shepherd session handled a
+        # flute-carrying story so the story↔session view spans frameworks.
+        # 跨体系协作绑定：flute 消息携带 story_id 时持久化 scope='flute' 行。
+        if _flute_story_id:
+            try:
+                _raw_payload = getattr(msg, "raw_payload", None) or {}
+                _flute_orig = _raw_payload.get("_flute_original") or {}
+                _flute_conv_id = (
+                    _flute_orig.get("conversation_id")
+                    or _raw_payload.get("conversation_id")
+                    or ""
+                )
+                self.session_manager.bind_story(
+                    story_id=_flute_story_id,
+                    session_id=session_id,
+                    profile_id=profile_id,
+                    user_id=user.user_id,
+                    chat_id=msg.chat_id,
+                    scope="flute",
+                    flute_conv_id=_flute_conv_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "GatewayCore: flute story binding persist failed (story=%s): %s",
+                    _flute_story_id, exc,
+                )
 
         # ── Origin tracking (return-to-origin closed loop) ──
         # Resolve where this conversation started and set it on the current
@@ -1308,6 +1842,9 @@ def create_gateway(
 
     delivery = DeliveryEngine()
     session_manager = SessionManager(db_path=_runtime_db, ttl=ttl if ttl is not None else SESSION_TTL)
+    # 幂等建表（016 血缘字段 + story_session_bindings）——生产 runtime.db 重启自愈
+    # Idempotent schema ensure (016 lineage + story bindings) — self-heals on restart.
+    session_manager.ensure_schema()
     markdown_compat = MarkdownCompat()
     assembler = ContextAssembler(
         context_builder=context_builder,

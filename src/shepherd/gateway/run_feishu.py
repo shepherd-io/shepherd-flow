@@ -58,7 +58,11 @@ CallBackAction._types["value"] = Any
 from lark_oapi.ws import Client
 
 from shepherd.gateway.feishu_adapter import FeishuAdapter
-from shepherd.gateway.core import create_gateway
+from shepherd.gateway.core import (
+    create_gateway,
+    END_REASON_MANUAL_NEW,
+    END_REASON_STORY_SWITCH,
+)
 from shepherd.gateway.status import StatusReporter
 from shepherd.memory_backend import ImprintBackend
 from shepherd.context.builder import ContextBuilder
@@ -82,13 +86,64 @@ async def _gate_llm(messages, system=None, tools=None):
 _last_activity = time.time()
 
 # ── Session-Story binding ──
+# 绑定关系双写：内存 map = 热路径焦点缓存；runtime.db story_session_bindings =
+# 持久化（docs/design/session-and-memory.md）——gateway 重启后 _restore_story_bindings()
+# 从 DB 恢复焦点，story 多对话可查证。
+# Bindings are written twice: the in-memory map is the hot focus cache, and the
+# runtime.db story_session_bindings table is the durable copy (survives restart).
 _session_story_map: dict[str, str] = {}  # {"chat_id:user_id": story_id}
 _current_bind_context: dict[str, str] = {"chat_id": "", "user_id": ""}
 
 
+def _session_manager():
+    """Return the active SessionManager (global gateway set at import time).
+
+    ``None`` when not yet created — callers then keep map-only semantics
+    (used by AST-extracted tests and pre-gateway code paths).
+    """
+    gw = globals().get("gateway")
+    if gw is not None and getattr(gw, "session_manager", None) is not None:
+        return gw.session_manager
+    return None
+
+
 def _bind_session_story(chat_id: str, user_id: str, story_id: str) -> None:
-    """Bind session to Story."""
-    _session_story_map[f"{chat_id}:{user_id}"] = story_id
+    """Bind session to Story (hot map + persistent row).
+
+    Story switch A→B (a *different* story is already bound) seals the current
+    session with ``story_switch`` first — the next created session opens a new
+    root lineage (design §5.2). Mentioning another story does NOT trigger this;
+    only an actual bind action does.
+    """
+    key = f"{chat_id}:{user_id}"
+    existing = _session_story_map.get(key)
+    sm = _session_manager()
+    # Capture the live session id *before* any switch seal (sealing pops the
+    # cache, so the binding would otherwise lose its session reference).
+    # 先取当前会话 ID 再封存——封存会清缓存，晚取就拿不到会话了。
+    bind_session_id = sm.current_session_id(user_id, chat_id) if sm is not None else ""
+    if existing and existing != story_id:
+        # 焦点切换 A→B：封存旧会话（story_switch → 下次开新 root）+ 解绑旧绑定
+        # Focus switch A→B: seal the old session (new root next time) + unbind A.
+        if sm is not None:
+            try:
+                sm.end_session(user_id, chat_id, end_reason=END_REASON_STORY_SWITCH)
+                sm.unbind_story(chat_id, user_id, story_id=existing)
+            except Exception as e:
+                print(f"[story-bind] switch A→B seal failed: {e}", flush=True)
+    _session_story_map[key] = story_id
+    if sm is not None:
+        try:
+            sm.bind_story(
+                story_id=story_id,
+                session_id=bind_session_id,
+                profile_id=globals().get("PROFILE", ""),
+                user_id=user_id,
+                chat_id=chat_id,
+                scope="internal",
+            )
+        except Exception as e:
+            print(f"[story-bind] persist failed: {e}", flush=True)
 
 
 def _get_session_story(chat_id: str, user_id: str) -> str | None:
@@ -97,8 +152,46 @@ def _get_session_story(chat_id: str, user_id: str) -> str | None:
 
 
 def _unbind_session_story(chat_id: str, user_id: str) -> str | None:
-    """Unbind session from Story. Returns old story_id."""
-    return _session_story_map.pop(f"{chat_id}:{user_id}", None)
+    """Unbind session from Story. Returns old story_id.
+
+    Active persistent rows are marked unbound (history preserved via
+    unbound_at) so the binding remains queryable.
+    """
+    key = f"{chat_id}:{user_id}"
+    old = _session_story_map.pop(key, None)
+    sm = _session_manager()
+    if sm is not None:
+        try:
+            sm.unbind_story(chat_id, user_id, story_id=old)
+        except Exception as e:
+            print(f"[story-bind] unbind persist failed: {e}", flush=True)
+    return old
+
+
+def _restore_story_bindings() -> None:
+    """Rebuild the hot focus map from persistent active bindings (startup).
+
+    Called once after ``create_gateway()`` so a gateway restart does not lose
+    which Story each conversation is focused on.
+    """
+    sm = _session_manager()
+    if sm is None:
+        return
+    try:
+        rows = sm.restore_active_bindings(scope="internal")
+    except Exception as e:
+        print(f"[story-bind] restore failed: {e}", flush=True)
+        return
+    restored = 0
+    for row in rows:
+        chat_id = row.get("chat_id") or ""
+        user_id = row.get("user_id") or ""
+        story_id = row.get("story_id") or ""
+        if chat_id and user_id and story_id:
+            _session_story_map[f"{chat_id}:{user_id}"] = story_id
+            restored += 1
+    if restored:
+        print(f"[story-bind] restored {restored} active binding(s)", flush=True)
 
 
 def _bind_fn_wrapper(story_id: str) -> None:
@@ -373,6 +466,10 @@ gateway = create_gateway(
     review_agent=review_agent,
     status_reporter=reporter,
 )
+
+# 启动时从 runtime.db 恢复活跃 story 绑定（重启不丢会话焦点）
+# Restore active story bindings after gateway creation (focus survives restart).
+_restore_story_bindings()
 
 
 def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
