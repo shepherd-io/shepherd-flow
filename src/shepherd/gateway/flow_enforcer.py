@@ -10,10 +10,9 @@ Flow triggers 自声明（L1 触发自声明规格 ）：
 - **单一事实源 = 技能 frontmatter**：process 型技能 SKILL.md 声明
   ``process_contract.triggers``（patterns + priority + domains），
   FlowEnforcer 通过 FlowScanner 自动注册 —— 新增 Flow 不再改本文件。
-- **过渡期回退表**（_RULES / _LEGACY_DEFAULT_RULES）：存量 flow 尚未迁移
-  triggers 前（存量触发词由资产层迁移负责搬进 frontmatter），
-  内置规则仍从本表加载；同 target 若已由 frontmatter 声明，以 frontmatter 为准。
-  迁移完成后本回退表即可整体删除（行为不变）。
+- **存量 RUN_FLOW flow 已全量迁移**：触发词原样搬进
+  各自 frontmatter，行为不变；引擎层仅常驻 INJECT_SKILL 规则
+  （_INJECT_RULES：shepherd-story / shepherd-flute，knowledge 型无法自声明）。
 - **优先级排序**：规则顺序 = priority 数值（越大越先匹配），替代数组顺序。
   核心内置 flow 90-100 / 一般 10-20 / 第三方 <10。
 - **护栏保留**：HTTP 500 组合触发词（_STATUS_CODE_500_PATTERN）与领域清单
@@ -184,21 +183,15 @@ _COMPANION_BY_TARGET: dict[str, list[DomainChecklistRule]] = {
 }
 
 
-# ── 过渡期内置回退表 · Transitional legacy fallback rules ──────────
-# ⚠️ 本表是存量 flow 迁移前的回退：下列触发词将由资产层迁移搬进各
-# flow 技能 SKILL.md 的 process_contract.triggers。frontmatter 声明同 target 后，
-# 本表对应条目自动失效（build_default_rule_set 去重：frontmatter 优先）。
-# 迁移完成 + 全量回归通过后，本表即可整体删除。
+# ── 引擎常驻 INJECT 规则 · Engine-resident INJECT rules ────────────
+# 仅保留 INJECT_SKILL（shepherd-story / shepherd-flute）：这两个 target 是
+# knowledge 型技能（shepherd_category: knowledge），不经过 process_contract.triggers
+# 自声明路径（该路径只产出 RUN_FLOW）。作为引擎层「非 flow 触发逻辑」常驻。
 #
-# 优先级（越大越先匹配；frontmatter 迁移时照抄以下数值，保证行为不变）：
-#   100 test-flow · 97 bug-fix-flow · 96 ops-flow · 95 coding-flow
-#   90 prototype-flow · 89 architecture-review-flow        （核心/主流程 90-100）
-#   21 shepherd-story(INJECT) · 19 shepherd-flute(INJECT)
-#   16 create-flow · 15 shared-memory-write-flow · 14 shared-memory-read-flow
-#   13 memory-confirm-flow · 12 create-feishu-doc-flow
-#   11 kanban-create-task-flow · 10 code-review-flow       （一般 10-20）
-_RULES: list[FlowRule] = [
-    # ── INJECT_SKILL: shepherd-story / shepherd-flute ──
+# 存量 RUN_FLOW flow 的触发词已全量迁入各自 SKILL.md
+# frontmatter process_contract.triggers，
+# 引擎不再维护回退表（单一事实源 = 技能 frontmatter）。
+_INJECT_RULES: list[FlowRule] = [
     FlowRule.from_raw(
         r"Story|story|需求单|需求|任务|待办|待办项|todo|TODO|执行项|事项|未完成|没完成|还没做|进行中|进度|项目|工程|清单|列表|查看.*任务|我的.*任务|还有什么|还要做",
         Action.INJECT_SKILL,
@@ -215,136 +208,16 @@ _RULES: list[FlowRule] = [
         priority=19,
         auto_story=False,
     ),
-    # ── RUN_FLOW: 共享记忆写入 ──
-    FlowRule.from_raw(
-        r"写入共享|通知.*羊|告诉.*羊|共享给|写.*共享|记录到共享",
-        Action.RUN_FLOW,
-        "shared-memory-write-flow",
-        "共享记忆写入流程 — 强制调用 write_signal 工具并 checkpoint 验证",
-        priority=15,
-        auto_story=False,
-    ),
-    # ── RUN_FLOW: 共享记忆读取 ──
-    FlowRule.from_raw(
-        r"共享层|从共享|感知.*共享|其他.*羊.*知道.*吗|查.*共享",
-        Action.RUN_FLOW,
-        "shared-memory-read-flow",
-        "共享记忆读取流程 — 查询共享信号并汇报",
-        priority=14,
-        auto_story=False,
-    ),
-    # ── RUN_FLOW: 确认记忆 ──
-    FlowRule.from_raw(
-        r"确认.*记忆|记忆确认|锁定.*记忆|记住这个|这条.{0,3}记忆",
-        Action.RUN_FLOW,
-        "memory-confirm-flow",
-        "记忆确认流程 — 晋升为长期记忆并锁定",
-        priority=13,
-        auto_story=False,
-    ),
-    # ── RUN_FLOW: 创建飞书文档 ──
-    FlowRule.from_raw(
-        r"创建.*文档|飞书.*文档|写.*飞书.*文档|发布.*文档|做.*飞书.*文档|lark-cli.*docs.*create",
-        Action.RUN_FLOW,
-        "create-feishu-doc-flow",
-        "创建飞书云文档流程 — 5步：确认→预处理→创建→权限→汇报",
-        priority=12,
-        auto_story=False,
-    ),
-    # ── RUN_FLOW: 看板任务创建 ──
-    FlowRule.from_raw(
-        r"(?:创建|建|新建).*看板.*任务|kanban.*create.*task|分配.*任务.*看板|派发.*任务|看板任务",
-        Action.RUN_FLOW,
-        "kanban-create-task-flow",
-        "流程化看板任务创建 — 4步：确认→构建body→创建→验证",
-        priority=11,
-        auto_story=False,
-    ),
-    # ── RUN_FLOW: 代码审查 ──
-    FlowRule.from_raw(
-        r"代码审查|code review|review.*代码|审查.*代码|检查.*代码.*质量",
-        Action.RUN_FLOW,
-        "code-review-flow",
-        "代码审查流程 — 4步：设计一致性→接口契约→测试覆盖→合规检查",
-        priority=10,
-        auto_story=False,
-    ),
-    # ── Phase 2: Test Flow (独立测试验证) ──
-    # 优先级语义：test-flow 在 coding-flow 之上，避免「帮我做测试」这类含
-    # 「做/写」宽泛词的句子先命中 coding-flow（旧数组顺序的显式化）。
-    FlowRule.from_raw(
-        r"测试|验证|验收|回归测试|冒烟测试|QA|跑.*测试",
-        Action.RUN_FLOW,
-        "test-flow",
-        "测试验证流程 — 只验证不修改，输出测试报告 (4步：对齐→用例→执行→报告)",
-        priority=100,
-        auto_story=True,
-    ),
-    # ── Phase 2: Bug Fix Flow (通用代码 bug 修复) ──
-    # 主从规则链: 主规则触发骨架 + 从规则（companion_domains）按领域词选清单。
-    FlowRule.from_raw(
-        rf"修复|修.*bug|bug.*修复|修一下|排查.*问题|排查.*bug|定位.*bug|解决.*bug|查.*bug|找.*bug|看.*bug|fix\b|debug\b|{_STATUS_CODE_500_PATTERN}|白屏|报错|崩溃|闪退|死锁|竞态|卡顿|超时|异常|故障|挂了|打不开|接口报错|接口异常|接口超时|脏数据|数据不一致",
-        Action.RUN_FLOW,
-        "bug-fix-flow",
-        "通用代码 Bug 修复流程 — 复现→根因→修复→回归 (4步：复现→定位→修复→回归)，按领域清单逐项检查",
-        companion_domains=_BUG_FIX_DOMAIN_RULES,
-        priority=97,
-        auto_story=True,
-    ),
-    # ── Phase 2: Ops Flow (运维/维护轻量流程) ──
-    FlowRule.from_raw(
-        (
-            r"删除废弃|清理|批量删除|批量清理|清理.*残留|清理.*遗留|删除.*残留"
-            r"|掉线|处理.*掉线|服务.*(状态|正常|异常)|网关.*(状态|掉线)|检查.*服务|进程.*状态|OOM|内存.*(不足|排查|检查)"
-            r"|告警|监控.*异常|检查.*日志|查看.*日志|排查.*报错|错误日志"
-            r"|磁盘|空间不足|清理.*磁盘|缓存.*清理"
-            r"|例行维护|定期检查|巡检|维护|运维|ops\b|备份|归档"
-        ),
-        Action.RUN_FLOW,
-        "ops-flow",
-        "运维维护流程 — 准备→执行→汇报 (3步：对齐范围→逐个处理→汇总复盘)，比 coding-flow 轻量",
-        priority=96,
-        auto_story=True,
-    ),
-    # ── Phase 2: Coding Flow (5-stage pipeline + 2 side paths) ──
-    # plan/tdd/debug 已降级为 coding-flow 子步骤，保留在技能索引但不再独立触发。
-    FlowRule.from_raw(
-        r"设计|编写|写代码|开发|实现|做一个|写一个|写(?!\s*入\s*共享)|创建(?!\s*story|.*看板任务)|build|make|create(?!\s*story)|加.*功能|改.*模块|新增|重构",
-        Action.RUN_FLOW,
-        "coding-flow",
-        "编程流程 — 5 阶段：对齐→规划→分解→TDD→交接",
-        priority=95,
-        auto_story=True,
-    ),
-    # ── Phase 2: Create Flow (新增 Flow 的 Flow) ──
-    # 专属词「新建流程」与 coding 宽泛词不撞车；一般档 10-20。
-    FlowRule.from_raw(
-        r"新建.*流程|新建.*flow|新流程|新.*flow|流程固化|固化.*流程|new.?flow|添加.*流程|注册.*流程|流程.*注册",
-        Action.RUN_FLOW,
-        "create-flow",
-        "新增 Flow 的标准流程 — 6步：需求确认→模板生成→内容填充→自动校验→触发注册→测试交付",
-        priority=16,
-        auto_story=True,
-    ),
-    # ── Side A: 快速原型 ──
-    FlowRule.from_raw(
-        r"原型|prototype|demo|试试看|能不能.*做|先看看",
-        Action.RUN_FLOW,
-        "prototype-flow",
-        "快速原型 — 临时目录验证想法 (Side A)",
-        priority=90,
-        auto_story=True,
-    ),
-    # ── Side B: 架构巡检（只分析不修改 → 不自动建 Story）──
-    FlowRule.from_raw(
-        r"架构|代码质量|重构.*建议|improve",
-        Action.RUN_FLOW,
-        "architecture-review-flow",
-        "架构巡检 — 只分析不修改，输出改进建议 (Side B)",
-        priority=89,
-        auto_story=False,
-    ),
 ]
+
+# 优先级（数值语义保留供参考；实际规则均从 frontmatter 加载）：
+#   100 test-flow · 97 bug-fix-flow · 96 ops-flow · 95 coding-flow
+#   90 prototype-flow · 89 architecture-review-flow        （核心/主流程 90-100）
+#   21 shepherd-story(INJECT) · 19 shepherd-flute(INJECT)
+#   16 create-flow · 15 shared-memory-write-flow · 14 shared-memory-read-flow
+#   13 memory-confirm-flow · 12 create-feishu-doc-flow
+#   11 kanban-create-task-flow · 10 code-review-flow       （一般 10-20）
+#   新增: 18 migrate-agent-flow · 17 create-agent-flow  （一般 10-20）
 
 # 规则顺序语义 = priority 降序（替代数组顺序）：
 # 同 priority 保持定义序（Python 稳定排序）。排序在 build 时执行一次。
@@ -394,7 +267,8 @@ def _compile_frontmatter_rules(skill_dirs: Optional[list[str]] = None) -> list[F
     """
     from ..skills.flow_scanner import FlowScanner
 
-    legacy_raw = [r.pattern.pattern for r in _RULES]
+    # 护栏重叠检测基准 = 引擎常驻 INJECT 规则（RUN_FLOW 单一事实源 = frontmatter）
+    legacy_raw = [r.pattern.pattern for r in _INJECT_RULES]
     scanner = FlowScanner(
         skill_dirs=skill_dirs or [get_user_skills_dir(), get_skills_dir()],
         legacy_raw_patterns=legacy_raw,
@@ -427,21 +301,17 @@ def _compile_frontmatter_rules(skill_dirs: Optional[list[str]] = None) -> list[F
     return rules
 
 
-def _dedupe_frontmatter_over_legacy(frontmatter: list[FlowRule], legacy: list[FlowRule]) -> list[FlowRule]:
-    """frontmatter 优先合并：同 target 只保留 frontmatter 规则（回退表让位）。"""
-    fm_targets = {r.target for r in frontmatter if r.action == Action.RUN_FLOW}
-    kept_legacy = [r for r in legacy if r.target not in fm_targets]
-    return frontmatter + kept_legacy
-
-
 def build_default_rules(skill_dirs: Optional[list[str]] = None) -> list[FlowRule]:
-    """构建默认规则集 = 技能自声明（frontmatter）⊕ 过渡期内置回退表。
+    """构建默认规则集 = 技能自声明（frontmatter）⊕ 引擎常驻 INJECT 规则。
+
+    存量 RUN_FLOW flow 已全量迁移到 frontmatter；INJECT_SKILL 规则
+    （shepherd-story / shepherd-flute）无法经 frontmatter 表达，引擎层常驻。
 
     Returns:
         按 priority 降序排列的规则列表。
     """
     frontmatter = _compile_frontmatter_rules(skill_dirs)
-    merged = _dedupe_frontmatter_over_legacy(frontmatter, list(_RULES))
+    merged = frontmatter + list(_INJECT_RULES)
     return sort_rules_by_priority(merged)
 
 

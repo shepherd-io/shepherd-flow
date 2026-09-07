@@ -187,12 +187,18 @@ class TestDerivedProjectionsFollowFrontmatter:
         ]:
             assert flow in opts
 
-    def test_legacy_auto_story_set_stable(self):
-        """过渡期内置 AUTO_STORY 集合 = 原 6 个流程型 flow。"""
+    def test_auto_story_set_from_frontmatter(self):
+        """frontmatter 声明的流程型 AUTO_STORY 集合 = 8 个流程型 flow（含 create/migrate-agent）。
+
+        存量 flow 从 _RULES 迁入 frontmatter；create-agent-flow /
+        migrate-agent-flow 拆分后补声明 triggers（auto_story=True，长流程需 Story 跟踪）。
+        工具型 RUN_FLOW（auto_story=false）与 INJECT_SKILL 不进集合。
+        """
         enforcer = FlowEnforcer(skill_dirs=[L1_SKILLS])
         assert enforcer.auto_story_flows == frozenset({
             "coding-flow", "ops-flow", "create-flow",
             "bug-fix-flow", "test-flow", "prototype-flow",
+            "create-agent-flow", "migrate-agent-flow",
         })
 
 

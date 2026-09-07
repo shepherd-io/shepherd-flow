@@ -8,6 +8,13 @@ process_contract:
   generates_flow:
     template: <flow-name>
     version: "1.0.0"
+  auto_story: true            # 工具型 flow（shared-memory-* 等）必须显式 false：唯一命中会自动建 Story
+  triggers:                   # 触发声明（引擎启动自动扫描 SKILL.md，无需改框架代码）
+    - id: main
+      patterns:
+        - '<触发词1>'
+        - '<触发词2>'
+      priority: 16            # 核心 90-100 / 一般 10-20 / 第三方 <10
   steps_embed_mode: html_comment
   estimated_duration: "<预估耗时>"
   tools_required:

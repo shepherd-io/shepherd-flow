@@ -10,6 +10,21 @@ process_contract:
   generates_flow:
     template: create-flow
     version: "1.0.0"
+  auto_story: true
+  triggers:
+    - id: main
+      patterns:
+        - '新建.*流程'
+        - '新建.*flow'
+        - '新流程'
+        - '新.*flow'
+        - '流程固化'
+        - '固化.*流程'
+        - 'new.?flow'
+        - '添加.*流程'
+        - '注册.*流程'
+        - '流程.*注册'
+      priority: 16
   steps_embed_mode: html_comment
   estimated_duration: "20-60 min"
   tools_required:
@@ -20,7 +35,7 @@ process_contract:
     - patch
   min_steps: 6
   edit_permission: reviewed
-compatibility: "Requires write_file + read_file + terminal + search_files + patch tools; Step 5 需改 flow_enforcer.py（框架代码，运行时走 code.modify P0 审批）"
+compatibility: "Requires write_file + read_file + terminal + search_files + patch tools; 触发注册 = SKILL.md frontmatter 声明 triggers（引擎启动自动扫描，不再改 flow_enforcer.py，运行时免 P0 审批）"
 ---
 
 # Create Flow · 新增 Flow 的 Flow
@@ -32,7 +47,7 @@ compatibility: "Requires write_file + read_file + terminal + search_files + patc
 
 ## 核心理念 · Core principle
 
-> **校验自动化，不靠 LLM 自觉。** 每步复用现有校验器（flow_validator / parse_template / Flow Enforcer 查重），失败就回到上一步——保证每个新增 Flow 模板准确、触发不冲突、测试通过。
+> **校验自动化，不靠 LLM 自觉。** 每步复用现有校验器（flow_validator / parse_template / frontmatter 扫描查重），失败就回到上一步——保证每个新增 Flow 模板准确、触发不冲突、测试通过。
 
 ## 试验提示 · Experiment first
 
@@ -40,8 +55,8 @@ compatibility: "Requires write_file + read_file + terminal + search_files + patc
 
 ## 前置条件 · Prerequisites
 - 有明确的 Flow 需求（名称 / 触发场景 / 目标）
-- 能访问框架源码（`SHEPHERD_FLOW_HOME`，默认仓库根；写技能 + 注册触发）
-- 运行时（牧羊人）需在 DEVELOPMENT 流程模式（写框架代码走 P0 审批）
+- 能访问技能目录（`SHEPHERD_FLOW_HOME`/src/shepherd/skills/<flow>/，默认仓库根）
+- 不需要改框架代码：触发注册 = SKILL.md frontmatter 声明 triggers（引擎扫描技能自动加载）
 
 <!-- PROCESS_STEPS_BEGIN -->
 ### Step 1: 需求确认 · Confirm
@@ -55,10 +70,10 @@ compatibility: "Requires write_file + read_file + terminal + search_files + patc
   - 与现有 Flow 边界不清 → 参考 bug-fix-flow/coding-flow 的边界说明对齐
 
 ### Step 2: 模板生成 · Scaffold
-- **动作**：复制 `src/shepherd/skills/TEMPLATE-process-skill.md` 生成 `<flow>/SKILL.md` → 填 frontmatter（name/description/process_contract）
+- **动作**：复制 `src/shepherd/skills/TEMPLATE-process-skill.md` 生成 `<flow>/SKILL.md` → 填 frontmatter（name/description/process_contract，含 triggers 骨架占位）
 - **输入**：Step 1 的 Flow 规格 + TEMPLATE-process-skill.md
-- **输出**：`src/shepherd/skills/<flow>/SKILL.md` 骨架（frontmatter 已填）
-- **检查点**：process_contract 必填字段齐全（generates_flow/steps_embed_mode/tools_required/min_steps/edit_permission）。 ✅
+- **输出**：`src/shepherd/skills/<flow>/SKILL.md` 骨架（frontmatter 已填，triggers 占位待 Step 5 定稿）
+- **检查点**：process_contract 必填字段齐全（generates_flow/triggers 骨架/auto_story/steps_embed_mode/tools_required/min_steps/edit_permission）。 ✅
 - **异常**：
   - 模板文件缺失 → 从 bug-fix-flow/SKILL.md 复制结构重建
   - min_steps < 4 → 提示流程太短，建议改能力型技能
@@ -82,13 +97,13 @@ compatibility: "Requires write_file + read_file + terminal + search_files + patc
   - 解析失败 → 检查 PROCESS_STEPS_BEGIN/END 标记与 `### Step N:` 头格式
 
 ### Step 5: 触发注册 · Register
-- **动作**：在 flow_enforcer.py `_RULES` 添加 FlowRule + 触发词 → 查重（不与现有规则冲突，优先级顺序正确）
-- **输入**：Step 1 的触发词 + flow_enforcer.py
-- **输出**：flow_enforcer.py 新增规则（target=<flow-name>）
-- **检查点**：触发词不冲突（现有规则无重叠命中）；优先级正确（专属流程在宽泛流程之前）。 ✅
+- **动作**：在 SKILL.md frontmatter `process_contract.triggers` 声明触发词（patterns + priority + 可选 domains）→ 查重（不与现有 flow 规则冲突）
+- **输入**：Step 1 的触发词 + 现有 flow 触发词清单（可用 flow 扫描器/校验器查询）
+- **输出**：SKILL.md frontmatter 含完整 triggers（引擎启动自动扫描加载，**无需改框架代码**）
+- **检查点**：触发词不冲突（现有规则无重叠命中）；priority 数值正确（核心 90-100 / 一般 10-20 / 第三方 <10）；工具型 flow 显式声明 `auto_story: false`。 ✅
 - **异常**：
-  - 触发词与现有规则冲突 → 换触发词或调整规则顺序（避免多命中反问用户）
-  - 与 coding-flow 边界不清 → 维护类放 bug-fix-flow 后 coding-flow 前；专属词避免「创建/新增/写」等 coding 宽泛词
+  - 触发词与现有规则冲突 → 换触发词或调 priority（同句多命中时引擎保留高 priority 一条，避免反问用户）
+  - 与 coding-flow 边界不清 → 专属词避免「创建/新增/写」等 coding 宽泛词（「创建/create」会双命中 coding-flow + create-flow）
 
 ### Step 6: 测试交付 · Test & Deliver
 - **动作**：写解析单测 + 触发单测 + 冒烟测试 → 跑全量回归 → 交付说明
@@ -107,7 +122,8 @@ compatibility: "Requires write_file + read_file + terminal + search_files + patc
 - **触发词与 coding-flow 撞车** — 「创建流程」「新增 flow」会双命中 → 反问用户。用「新建流程」「流程固化」等专属词
 - **契约字段缺** — process_contract 六字段（generates_flow/steps_embed_mode/tools_required/min_steps/edit_permission）缺一不可
 - **PROCESS_STEPS 格式错** — 必须 `### Step N:` 头 + `**动作**/**输入**/**输出**/**检查点**` 字段，否则 parse 失败
-- **只写模板不注册** — 忘加 flow_enforcer 规则，流程永远不触发
+- **只写模板不注册** — frontmatter 缺 `process_contract.triggers`（或漏 `generates_flow`），引擎只扫描完整声明的技能，流程永远不触发
 
 ## 改进历史 · Changelog
+- v1.1.0: 触发注册改 frontmatter 声明 triggers（不再改 flow_enforcer.py；2026-09-08）
 - v1.0.0: 初始版本（2026-08-23）
