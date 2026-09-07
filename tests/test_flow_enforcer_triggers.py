@@ -40,14 +40,16 @@ class TestSharedMemorySingleHit:
         assert _run_flows("共享记忆") == []
 
     def test_write_shared_memory_library_known_duplicate(self):
-        """「写一个共享内存的库」→ write+coding 双命中（已知边界）。
+        """「写一个共享内存的库」→ coding+write 双命中（已知边界）。
 
         `写.*共享` 保留动作类触发词（任务指定），编程语境「写共享内存库」
         会被误导航到记忆写入 flow。双命中时 run_feishu 反问用户选择流程，
         用户可澄清为 coding-flow —— 接受此边界（既有行为，非本次回归）。
+        规则顺序语义已改为 priority 降序（design ）：coding-flow
+        （核心 90-100）先于 shared-memory-write-flow（一般 10-20）。
         """
         flows = _run_flows("写一个共享内存的库")
-        assert flows == ["shared-memory-write-flow", "coding-flow"]
+        assert flows == ["coding-flow", "shared-memory-write-flow"]
 
 
 # ── ② memory-confirm-flow 灵活匹配 · Flexible confirm matching ─────────────
@@ -115,6 +117,10 @@ class TestCodingFlowRegression:
         assert "coding-flow" in flows
 
     def test_create_feishu_doc_known_duplicate(self):
-        """「创建一个飞书文档」→ create-feishu-doc-flow + coding-flow（已知双命中，本次不处理）。"""
+        """「创建一个飞书文档」→ coding + create-feishu-doc 双命中（已知边界）。
+
+        同 test_write_shared_memory_library_known_duplicate：priority 语义下
+        coding-flow 先列出，反问时用户可澄清为 create-feishu-doc-flow。
+        """
         flows = _run_flows("创建一个飞书文档")
-        assert flows == ["create-feishu-doc-flow", "coding-flow"]
+        assert flows == ["coding-flow", "create-feishu-doc-flow"]

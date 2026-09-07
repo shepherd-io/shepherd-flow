@@ -286,6 +286,7 @@ from shepherd.gateway.flow_enforcer import (
     build_flow_instruction,
     build_checklist_instruction,
 )
+from shepherd.skills.usage_tracker import UsageTracker
 from shepherd.flow import db as flow_db
 from shepherd.flow.templates import create_phases_for_flow
 set_bind_callbacks(_bind_fn_wrapper, _unbind_fn_wrapper)
@@ -495,26 +496,44 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
     return story.id
 
 
-# ── 自动创建 Story 的流程型 Flow 集合 · Auto-Story flow set ──────────
-# 所有 RUN_FLOW 流程型技能（有 ProcessEngine 步骤模板）在【唯一命中】时自动创建 Story 并绑定会话；
-# INJECT_SKILL 不在此列；工具型 RUN_FLOW（shared-memory-write-flow / shared-memory-read-flow /
-# memory-confirm-flow / create-feishu-doc-flow / kanban-create-task-flow / code-review-flow /
-# architecture-review-flow）是一次性动作，无 Story 跟踪，不自动建。
-# 修复前只认 coding-flow → ops-flow 唯一命中（如「帮我清理一下遗留数据」）不会自动建 Story。
-AUTO_STORY_FLOWS = {
-    "coding-flow",
-    "ops-flow",
-    "create-flow",
-    "bug-fix-flow",
-    "test-flow",
-    "prototype-flow",
-}
+# ── Flow 命中统计 sidecar · Flow usage tracking ──
+# .usage.json 记录 hit/use/miss/chosen_over；写失败/锁超时静默跳过，绝不阻塞主流程。
+_usage_tracker = UsageTracker()
 
-# Flow Selector 可选 Flow 完整列表（含 ops-flow/create-flow，修复遗漏）
-FLOW_SELECTOR_OPTIONS = (
-    "可选 Flow：coding-flow（编程）、ops-flow（运维维护）、create-flow（新建流程）、"
-    "prototype-flow（原型）、architecture-review-flow（架构）、test-flow（测试验证）、bug-fix-flow（修bug）"
-)
+# 多命中反问 → 用户澄清后选定：缓存候选集合，下一次唯一命中采纳时
+# 记为「被选 flow 击败的落选者」（miss_count / chosen_over 纠偏数据）。
+# TTL 10 分钟，防止跨会话串扰。
+_pending_flow_selection: dict[tuple[str, str], tuple[frozenset[str], float]] = {}
+_PENDING_FLOW_TTL = 600.0
+
+
+def _consume_pending_losers(chat_id: str, user_id: str, chosen: str) -> list[str] | None:
+    """若上一轮多命中反问过且本轮唯一命中 *chosen*，返回落选候选列表并清除。"""
+    key = (chat_id, user_id)
+    item = _pending_flow_selection.pop(key, None)
+    if not item:
+        return None
+    candidates, at = item
+    if time.time() - at > _PENDING_FLOW_TTL:
+        return None
+    losers = sorted(c for c in candidates if c != chosen)
+    return losers or None
+
+
+# ── 自动创建 Story 的流程型 Flow 集合 · Auto-Story flow set ──────────
+# 派生自 FlowEnforcer 规则集（RUN_FLOW 且 auto_story=True）——不再手写平行集合。
+# 所有 RUN_FLOW 流程型技能在【唯一命中】时自动创建 Story 并绑定会话；
+# INJECT_SKILL 不在此列；工具型 RUN_FLOW（auto_story=False，如 shared-memory-* /
+# memory-confirm-flow / create-feishu-doc-flow / kanban-create-task-flow /
+# code-review-flow / architecture-review-flow）是一次性动作，无 Story 跟踪，不自动建。
+AUTO_STORY_FLOWS = frozenset(enforcer.auto_story_flows)
+
+# Flow Selector 可选 Flow 文本（从规则 description 实时生成，与 _RULES 派生一致）
+FLOW_SELECTOR_OPTIONS = enforcer.build_flow_selector_options()
+
+# usage 记录初始化：网关启动时为全部 AUTO_STORY flow 补默认条目（零命中可见，
+# 供未来治理/热度排序；不覆盖已有计数，写失败静默）
+_usage_tracker.ensure_entries(sorted(AUTO_STORY_FLOWS), kind="flow")
 
 
 def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, bool, bool]:
@@ -1411,6 +1430,9 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     run_flow_matches = [fm for fm in flow_matches if fm.rule.action == Action.RUN_FLOW]
     inject_skill_matches = [fm for fm in flow_matches if fm.rule.action == Action.INJECT_SKILL]
 
+    # Flow 命中统计埋点（scan 命中）：每消息批量一次，写失败静默跳过
+    _usage_tracker.record_hits([fm.rule.target for fm in run_flow_matches])
+
     # ── SelfGuard 流程模式 + 会话上下文（design-self-guard v1.1 §4.4/§5.1）──
     # coding-flow/create-flow（开发/新增流程）→ DEVELOPMENT（改框架代码需 code.modify P0 审批）
     # 其他流程（bug-fix/test/ops/业务）→ BUSINESS（改框架代码直接拒绝）
@@ -1444,6 +1466,12 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         fm = run_flow_matches[0]
         instr = build_flow_instruction(fm.rule.target, _workspace_path)
         if instr:
+            # 唯一命中采纳埋点：use_count；若上轮多命中反问过 → 落选者
+            # miss_count + chosen_over 纠偏。写失败静默跳过。
+            _usage_tracker.record_use(
+                fm.rule.target,
+                beaten=_consume_pending_losers(chat_id, user_id, fm.rule.target),
+            )
             if story_id and fm.rule.target in AUTO_STORY_FLOWS:
                 instr = _inject_flow_context(instr, story_id, _workspace_path)
             flow_instructions_parts.append(instr)
@@ -1459,6 +1487,11 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     elif len(run_flow_matches) > 1:
         # 多 Flow 命中 → 反问用户意图，不注入任何具体流程
         flow_instructions_parts.append(_build_flow_selection_prompt(run_flow_matches))
+        # 记录多命中候选（用户澄清后唯一命中 → 纠偏数据 miss/chosen_over）
+        _pending_flow_selection[(chat_id, user_id)] = (
+            frozenset(fm.rule.target for fm in run_flow_matches),
+            time.time(),
+        )
         # 多命中时清空 manifests，避免 PostLoopGuard 用第一个 manifest 强制检查未确定的流程
         flow_manifests = []
 

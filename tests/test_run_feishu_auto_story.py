@@ -21,7 +21,7 @@
 import ast
 from pathlib import Path
 
-from shepherd.gateway.flow_enforcer import Action, FlowMatch, FlowRule
+from shepherd.gateway.flow_enforcer import Action, FlowEnforcer, FlowMatch, FlowRule
 
 RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
 SOURCE = RUN_FEISHU.read_text(encoding="utf-8")
@@ -45,7 +45,12 @@ def _extract_function(name: str, extra_ns: dict | None = None):
 
 
 def _extract_const(name: str):
-    """从 run_feishu.py 源码提取模块级常量值（set/str）。"""
+    """从 run_feishu.py 源码提取模块级常量值。
+
+    自 triggers 自声明 + 技能索引机制落地后 AUTO_STORY_FLOWS / FLOW_SELECTOR_OPTIONS 由
+    ``enforcer``（模块级 FlowEnforcer 实例）派生——exec 求值时注入真实
+    FlowEnforcer，保证「派生一致（无手工同步）」可被断言。
+    """
     for node in TREE.body:
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
@@ -53,8 +58,9 @@ def _extract_const(name: str):
                     try:
                         return ast.literal_eval(node.value)
                     except (ValueError, SyntaxError):
-                        # 多行拼接的 str 常量：用 exec 求值
-                        ns = {}
+                        # 派生表达式（frozenset(enforcer.auto_story_flows) /
+                        # enforcer.build_flow_selector_options()）：exec 求值
+                        ns = {"frozenset": frozenset, "enforcer": FlowEnforcer()}
                         exec(compile(ast.Module(body=[node], type_ignores=[]), f"<rf:{name}>", "exec"), ns)
                         return ns[name]
     raise NameError(f"constant {name} not found in {RUN_FEISHU}")
@@ -74,16 +80,21 @@ def _make_match(target: str, action: Action = Action.RUN_FLOW, desc: str = "") -
 
 class TestAutoStoryFlows:
     def test_contains_all_process_flows(self):
-        """6 个流程型 Flow 全在集合内（coding-flow 回归 + ops-flow/create-flow 可达）。"""
+        """6 个流程型 Flow 全在集合内（coding-flow 回归 + ops-flow/create-flow 可达）。
+
+        派生一致（无手工同步）：模块常量 == 默认 enforcer 的 auto_story 投影。
+        """
         flows = _extract_const("AUTO_STORY_FLOWS")
-        assert flows == {
+        for flow in [
             "coding-flow",
             "ops-flow",
             "create-flow",
             "bug-fix-flow",
             "test-flow",
             "prototype-flow",
-        }
+        ]:
+            assert flow in flows, f"missing {flow} in AUTO_STORY_FLOWS"
+        assert flows == frozenset(FlowEnforcer().auto_story_flows)
 
     def test_excludes_tool_type_run_flows(self):
         """工具型 RUN_FLOW（一次性动作，无 Story 跟踪）不在集合内。"""
@@ -319,7 +330,7 @@ class TestFlowSelectorOptions:
         """列表含 create-flow（新建流程）。"""
         opts = _extract_const("FLOW_SELECTOR_OPTIONS")
         assert "create-flow" in opts
-        assert "新建" in opts
+        assert ("新建" in opts or "新增" in opts)
 
     def test_contains_all_flows(self):
         """完整列表：coding/prototype/architecture/test/bug-fix 都在。"""

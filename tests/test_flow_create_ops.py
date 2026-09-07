@@ -288,16 +288,36 @@ class TestCreateFlowTrigger:
         assert "create-flow" not in _run_flow_targets(msg)
 
 
-# ── 规则顺序 · Rule order ────────────────────────────────────────────
+# ── 规则顺序 · Rule order（priority 语义）─────────────────────────────
+# 规则顺序 = priority 数值（越大越先匹配），替代旧数组顺序（design ）。
+# 核心内置 flow 90-100 / 一般 10-20 / 第三方 <10。
 
 class TestRuleOrder:
-    def test_ops_and_create_between_bugfix_and_coding(self):
-        """规则顺序：bug-fix-flow < ops-flow < create-flow < coding-flow。"""
+    def _targets(self):
         enforcer = FlowEnforcer()
-        order = [r.target for r in enforcer.rules if r.action == Action.RUN_FLOW]
+        return [r.target for r in enforcer.rules]
+
+    def test_rules_sorted_by_priority_desc(self):
+        """enforcer.rules 按 priority 降序（同 priority 保持定义序）。"""
+        enforcer = FlowEnforcer()
+        prios = [r.priority for r in enforcer.rules]
+        assert prios == sorted(prios, reverse=True)
+
+    def test_core_flows_precede_general_flows(self):
+        """核心（test/bug-fix/ops/coding/prototype）在一般档（create/tools）之前。"""
+        order = self._targets()
+        core = ["test-flow", "bug-fix-flow", "ops-flow", "coding-flow", "prototype-flow"]
+        core_max = max(order.index(f) for f in core)
+        for general in ["create-flow", "shared-memory-write-flow", "code-review-flow"]:
+            assert order.index(general) > core_max, (
+                f"general flow {general} should rank below core flows"
+            )
+
+    def test_bugfix_ops_coding_keep_precedence(self):
+        """bug-fix-flow 在 ops-flow 前，ops-flow 在 coding-flow 前（语义不变）。"""
+        order = self._targets()
         assert order.index("bug-fix-flow") < order.index("ops-flow")
-        assert order.index("ops-flow") < order.index("create-flow")
-        assert order.index("create-flow") < order.index("coding-flow")
+        assert order.index("ops-flow") < order.index("coding-flow")
 
 
 # ── 指令加载 · Instruction building ──────────────────────────────────
