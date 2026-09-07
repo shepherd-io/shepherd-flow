@@ -12,6 +12,7 @@ dependencies = [
     "requests",
     "websockets",
     "croniter",
+    "aiohttp",
 ]
 
 [project.scripts]
