@@ -31,6 +31,7 @@ CODING_FLOW = SKILLS / "coding-flow" / "SKILL.md"
 CODE_REVIEW_FLOW = SKILLS / "code-review-flow" / "SKILL.md"
 
 # 内部信息红线（开源合规）：不得出现在新技能/生成器里
+# NOTE: 使用通用示例标识而非真实内部名——仓库开源后所有字符串都公开可见。
 _INTERNAL_MARKERS = [
     "internal-agent-alpha",
     "internal-agent-beta",
