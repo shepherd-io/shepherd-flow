@@ -528,12 +528,18 @@ def _consume_pending_losers(chat_id: str, user_id: str, chosen: str) -> list[str
 # code-review-flow / architecture-review-flow）是一次性动作，无 Story 跟踪，不自动建。
 AUTO_STORY_FLOWS = frozenset(enforcer.auto_story_flows)
 
-# Flow Selector 可选 Flow 文本（从规则 description 实时生成，与 _RULES 派生一致）
+# Flow Selector 可选 Flow 文本（从 frontmatter 扫描规则 description 实时生成）
 FLOW_SELECTOR_OPTIONS = enforcer.build_flow_selector_options()
 
 # usage 记录初始化：网关启动时为全部 AUTO_STORY flow 补默认条目（零命中可见，
 # 供未来治理/热度排序；不覆盖已有计数，写失败静默）
 _usage_tracker.ensure_entries(sorted(AUTO_STORY_FLOWS), kind="flow")
+
+# Skill Graph 轻量索引落盘：frontmatter keywords/description + INJECT_SKILL 规则
+# + preload_skills 人工配置 → .skill-index.json（与 usage 共用扫描器；启动写一次，失败静默）
+from shepherd.skills.skill_index import write_skill_index as _write_skill_index
+
+_write_skill_index()
 
 
 def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, bool, bool]:
@@ -541,7 +547,8 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
 
     design-story-lifecycle-v1.0（done ≠ archived，确认式切换）：
     - 仅当 RUN_FLOW 唯一命中且 target ∈ AUTO_STORY_FLOWS 时自动建 Story
-      （所有流程型 Flow 平等：coding-flow / ops-flow / create-flow / bug-fix-flow / test-flow / prototype-flow）
+      （所有流程型 Flow 平等：coding / ops / create / bug-fix / test / prototype /
+      create-agent / migrate-agent；集合由 frontmatter auto_story 派生，非手工清单）
     - 多命中 → ("", False, False)，由 _build_flow_selection_prompt 反问用户
     - 会话已有 Story：
         - 未完成（open/in_progress）→ 复用 (existing, False, False)

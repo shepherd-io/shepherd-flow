@@ -74,12 +74,14 @@ class FlowScanReport:
     Attributes:
         rules: 校验通过的 flow 触发声明（按优先级降序排列）。
         skill_keywords: 技能名 → 关键词（Skill Graph 轻量索引数据源）。
+        skill_meta: 技能名 → 元数据（shepherd_category / 目录路径；索引落盘用）。
         issues: 校验问题（errors 已在 rules 中剔除对应声明）。
         scanned_skills: 实际扫到的技能名（去重后）。
     """
 
     rules: list[ScannedTrigger] = field(default_factory=list)
     skill_keywords: dict[str, list[str]] = field(default_factory=dict)
+    skill_meta: dict[str, dict[str, str]] = field(default_factory=dict)
     issues: list[ScanIssue] = field(default_factory=list)
     scanned_skills: list[str] = field(default_factory=list)
 
@@ -327,6 +329,10 @@ class FlowScanner:
                 fm, raw_text = parsed
                 by_skill[name] = {"fm": fm, "path": skill_md}
                 report.scanned_skills.append(name)
+                report.skill_meta[name] = {
+                    "category": str(fm.get("shepherd_category", "")).strip(),
+                    "path": str(skill_md),
+                }
 
                 rules, issues = self._extract_flow_rules(name, fm)
                 all_rules.extend(rules)
