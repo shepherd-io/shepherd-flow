@@ -9,6 +9,43 @@ process_contract:
   generates_flow:
     template: bug-fix-flow
     version: "1.0.0"
+  auto_story: true
+  triggers:
+    - id: main
+      patterns:
+        - '修复'
+        - '修.*bug'
+        - 'bug.*修复'
+        - '修一下'
+        - '排查.*问题'
+        - '排查.*bug'
+        - '定位.*bug'
+        - '解决.*bug'
+        - '查.*bug'
+        - '找.*bug'
+        - '看.*bug'
+        - 'fix\b'
+        - 'debug\b'
+        - '(?:错误|报错|出错|异常|故障|状态码|接口|API|返回|HTTP|Code|code)\s*[:：]?\s*(?<!\d)500(?!\d)'
+        - '(?<!\d)500(?!\d)\s*(?:错误|报错|出错|异常|故障|了)'
+        - '白屏'
+        - '报错'
+        - '崩溃'
+        - '闪退'
+        - '死锁'
+        - '竞态'
+        - '卡顿'
+        - '超时'
+        - '异常'
+        - '故障'
+        - '挂了'
+        - '打不开'
+        - '接口报错'
+        - '接口异常'
+        - '接口超时'
+        - '脏数据'
+        - '数据不一致'
+      priority: 97
   steps_embed_mode: html_comment
   estimated_duration: "10-60 min"
   tools_required:

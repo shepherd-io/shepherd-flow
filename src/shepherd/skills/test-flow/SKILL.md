@@ -9,6 +9,18 @@ process_contract:
   generates_flow:
     template: test-flow
     version: "1.0.0"
+  auto_story: true
+  triggers:
+    - id: main
+      patterns:
+        - '测试'
+        - '验证'
+        - '验收'
+        - '回归测试'
+        - '冒烟测试'
+        - 'QA'
+        - '跑.*测试'
+      priority: 100
   steps_embed_mode: html_comment
   estimated_duration: "5-30 min"
   tools_required:

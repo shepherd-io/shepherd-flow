@@ -9,6 +9,15 @@ process_contract:
   generates_flow:
     template: architecture-review-flow
     version: "1.0.0"
+  auto_story: false
+  triggers:
+    - id: main
+      patterns:
+        - '架构'
+        - '代码质量'
+        - '重构.*建议'
+        - 'improve'
+      priority: 89
   steps_embed_mode: html_comment
   estimated_duration: "5-20 min"
   tools_required:

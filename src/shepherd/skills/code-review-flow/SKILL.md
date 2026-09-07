@@ -10,6 +10,16 @@ process_contract:
   generates_flow:
     template: code-review-flow
     version: "1.0.0"
+  auto_story: false
+  triggers:
+    - id: main
+      patterns:
+        - '代码审查'
+        - 'code review'
+        - 'review.*代码'
+        - '审查.*代码'
+        - '检查.*代码.*质量'
+      priority: 10
   steps_embed_mode: html_comment
   estimated_duration: "3-8 min"
   tools_required:

@@ -9,6 +9,16 @@ process_contract:
   generates_flow:
     template: create-agent-flow
     version: "1.0.0"
+  auto_story: true
+  triggers:
+    - id: main
+      patterns:
+        - '创建.*(?:智能体|agent|羊|子代理)'
+        - '新建.*(?:智能体|agent|羊|子代理)'
+        - '创建.*新.*(?:智能体|agent|羊)'
+        - '需要.*新.*profile'
+      priority: 17
+      domains: [agent]
   steps_embed_mode: html_comment
   estimated_duration: "30-90 min"
   tools_required:

@@ -9,6 +9,17 @@ process_contract:
   generates_flow:
     template: prototype-flow
     version: "1.0.0"
+  auto_story: true
+  triggers:
+    - id: main
+      patterns:
+        - '原型'
+        - 'prototype'
+        - 'demo'
+        - '试试看'
+        - '能不能.*做'
+        - '先看看'
+      priority: 90
   steps_embed_mode: html_comment
   estimated_duration: "3-15 min"
   tools_required:

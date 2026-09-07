@@ -10,6 +10,16 @@ process_contract:
   generates_flow:
     template: kanban-create-task-flow
     version: "1.0.0"
+  auto_story: false
+  triggers:
+    - id: main
+      patterns:
+        - '(?:创建|建|新建).*看板.*任务'
+        - 'kanban.*create.*task'
+        - '分配.*任务.*看板'
+        - '派发.*任务'
+        - '看板任务'
+      priority: 11
   steps_embed_mode: html_comment
   estimated_duration: "1-2 min"
   tools_required:

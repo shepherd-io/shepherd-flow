@@ -104,6 +104,39 @@ class TestKanbanCreateTask:
         assert _run_flows("分配任务到看板") == ["kanban-create-task-flow"]
 
 
+# ── ④ create-agent / migrate-agent flow 触发 · Agent lifecycle flows ──
+# 拆分自 agent-migration-to-shepherd（capability → process 拆分）；资产层迁移后
+# 补声明 frontmatter triggers（触发词按各自 SKILL.md 触发场景原句提取）。
+
+class TestAgentLifecycleFlows:
+    def test_create_agent_flow_hits(self):
+        """「新建一个智能体」→ create-agent-flow（唯一命中，不叠 coding 的「创建」无此句）。"""
+        assert _run_flows("新建一个智能体") == ["create-agent-flow"]
+
+    def test_create_agent_flow_new_sheep(self):
+        """「帮我创建一只新羊」→ create-agent-flow 命中（coding 的「创建」同句亦命中 → 双命中反问，
+        用户可澄清为创建 agent —— 比旧行为唯一导航到 coding-flow 更准确）。"""
+        flows = _run_flows("帮我创建一只新羊")
+        assert "create-agent-flow" in flows
+        assert flows[0] == "coding-flow"  # priority 95 > 17，列表序仍 coding 在前（已知边界）
+
+    def test_create_agent_flow_mixed_zh_en(self):
+        """「新建一个 agent」→ create-agent-flow（SKILL 描述原句：创建/新建 … agent）。"""
+        assert _run_flows("帮我新建一个 agent 来做翻译") == ["create-agent-flow"]
+
+    def test_migrate_agent_flow_hits(self):
+        """「把 Hermes agent 迁移到 Shepherd」→ migrate-agent-flow。"""
+        assert _run_flows("把 Hermes agent 迁移到 Shepherd") == ["migrate-agent-flow"]
+
+    def test_migrate_agent_flow_move_home(self):
+        """「搬家到牧羊人」→ migrate-agent-flow。"""
+        assert _run_flows("搬家到牧羊人") == ["migrate-agent-flow"]
+
+    def test_plain_database_migration_does_not_leak(self):
+        """「帮我迁移数据库」→ 不触发 migrate-agent-flow（专属词需 agent/牧羊人 上下文）。"""
+        assert "migrate-agent-flow" not in _run_flows("帮我迁移数据库")
+
+
 # ── 回归 · Regression：coding-flow 触发词未被破坏 ─────────────────────────
 
 class TestCodingFlowRegression:

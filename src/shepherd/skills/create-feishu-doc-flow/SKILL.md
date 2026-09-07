@@ -10,6 +10,17 @@ process_contract:
   generates_flow:
     template: create-feishu-doc-flow
     version: "1.0.0"
+  auto_story: false
+  triggers:
+    - id: main
+      patterns:
+        - '创建.*文档'
+        - '飞书.*文档'
+        - '写.*飞书.*文档'
+        - '发布.*文档'
+        - '做.*飞书.*文档'
+        - 'lark-cli.*docs.*create'
+      priority: 12
   steps_embed_mode: html_comment
   estimated_duration: "2-5 min"
   tools_required:

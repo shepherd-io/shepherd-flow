@@ -9,6 +9,17 @@ process_contract:
   generates_flow:
     template: migrate-agent-flow
     version: "1.0.0"
+  auto_story: true
+  triggers:
+    - id: main
+      patterns:
+        - '迁移.*(?:到|至)?.*(?:牧羊人|shepherd|Shepherd)'
+        - '搬家.*(?:到)?.*(?:牧羊人|shepherd|Shepherd)'
+        - '切换.*(?:到)?.*(?:牧羊人|shepherd|Shepherd)'
+        - '迁入.*(?:牧羊人|shepherd|Shepherd)'
+        - '迁移.*(?:agent|智能体)'
+      priority: 18
+      domains: [agent]
   steps_embed_mode: html_comment
   estimated_duration: "1-4 hours (per agent)"
   tools_required:

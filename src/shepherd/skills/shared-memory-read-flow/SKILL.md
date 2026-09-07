@@ -9,6 +9,16 @@ process_contract:
   generates_flow:
     template: shared-memory-read-flow
     version: "1.0.0"
+  auto_story: false
+  triggers:
+    - id: main
+      patterns:
+        - '共享层'
+        - '从共享'
+        - '感知.*共享'
+        - '其他.*羊.*知道.*吗'
+        - '查.*共享'
+      priority: 14
   steps_embed_mode: html_comment
   estimated_duration: "1-2 min"
   tools_required: []

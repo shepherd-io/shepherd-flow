@@ -10,6 +10,17 @@ process_contract:
   generates_flow:
     template: shared-memory-write-flow
     version: "1.0.0"
+  auto_story: false
+  triggers:
+    - id: main
+      patterns:
+        - '写入共享'
+        - '通知.*羊'
+        - '告诉.*羊'
+        - '共享给'
+        - '写.*共享'
+        - '记录到共享'
+      priority: 15
   steps_embed_mode: html_comment
   estimated_duration: "1-3 min"
   tools_required:

@@ -10,6 +10,44 @@ process_contract:
   generates_flow:
     template: ops-flow
     version: "1.0.0"
+  auto_story: true
+  triggers:
+    - id: main
+      patterns:
+        - '删除废弃'
+        - '清理'
+        - '批量删除'
+        - '批量清理'
+        - '清理.*残留'
+        - '清理.*遗留'
+        - '删除.*残留'
+        - '掉线'
+        - '处理.*掉线'
+        - '服务.*(状态|正常|异常)'
+        - '网关.*(状态|掉线)'
+        - '检查.*服务'
+        - '进程.*状态'
+        - 'OOM'
+        - '内存.*(不足|排查|检查)'
+        - '告警'
+        - '监控.*异常'
+        - '检查.*日志'
+        - '查看.*日志'
+        - '排查.*报错'
+        - '错误日志'
+        - '磁盘'
+        - '空间不足'
+        - '清理.*磁盘'
+        - '缓存.*清理'
+        - '例行维护'
+        - '定期检查'
+        - '巡检'
+        - '维护'
+        - '运维'
+        - 'ops\b'
+        - '备份'
+        - '归档'
+      priority: 96
   steps_embed_mode: html_comment
   estimated_duration: "5-30 min"
   tools_required:

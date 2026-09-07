@@ -9,6 +9,27 @@ process_contract:
   generates_flow:
     template: coding-flow
     version: "1.0.0"
+  auto_story: true
+  triggers:
+    - id: main
+      patterns:
+        - '设计'
+        - '编写'
+        - '写代码'
+        - '开发'
+        - '实现'
+        - '做一个'
+        - '写一个'
+        - '写(?!\s*入\s*共享)'
+        - '创建(?!\s*story|.*看板任务)'
+        - 'build'
+        - 'make'
+        - 'create(?!\s*story)'
+        - '加.*功能'
+        - '改.*模块'
+        - '新增'
+        - '重构'
+      priority: 95
   steps_embed_mode: html_comment
   estimated_duration: "10-60 min"
   tools_required:

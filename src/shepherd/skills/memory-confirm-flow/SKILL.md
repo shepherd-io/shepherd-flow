@@ -9,6 +9,16 @@ process_contract:
   generates_flow:
     template: memory-confirm-flow
     version: "1.0.0"
+  auto_story: false
+  triggers:
+    - id: main
+      patterns:
+        - '确认.*记忆'
+        - '记忆确认'
+        - '锁定.*记忆'
+        - '记住这个'
+        - '这条.{0,3}记忆'
+      priority: 13
   steps_embed_mode: html_comment
   estimated_duration: "1-2 min"
   tools_required: []
