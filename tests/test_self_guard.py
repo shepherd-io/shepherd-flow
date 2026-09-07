@@ -405,7 +405,7 @@ async def test_terminal_handler_allows_read(tmp_path, monkeypatch):
 
 
 def test_kanban_worker_spawns_with_development_mode(monkeypatch):
-    """Shepherd kanban worker 子进程带 SHEPHERD_FLOW_MODE=development（设计 §4.4）。"""
+    """Shepherd kanban worker 子进程带 SHEPHERD_FLOW_MODE=development（）。"""
     import shepherd.kanban.dispatcher as dispatcher_mod
 
     captured: dict[str, object] = {}

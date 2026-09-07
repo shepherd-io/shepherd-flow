@@ -28,7 +28,7 @@ class Action(Enum):
 class DomainChecklistRule:
     """从规则 · Companion rule — 主规则命中后按领域词选择配套清单技能。
 
-    主从规则链（design-bug-checklist-domains v1.1 §3.1/4.2）：
+    主从规则链（领域清单规格）：
     - 主规则（FlowRule）负责「是不是 bug 排查场景」→ 触发骨架流程
     - 从规则（本类）负责「是什么领域的 bug」→ 只做清单选择，不单独触发流程
     - 从规则只在主规则命中后评估，杜绝「只来清单不跑流程」的错配
@@ -457,7 +457,7 @@ def build_flow_instruction(flow_name: str, workspace_path: str = "") -> str:
             f"所有 terminal 命令在此目录下执行。write_file 使用 Step 输出中的绝对路径。\n\n"
         )
 
-    # 代码地图注入（护栏一 · docs/design/coding-flow.md §3.1.4）：
+    # 代码地图注入（护栏一 · 写码哲学护栏）：
     # coding-flow 触发时把 inventory compact 摘要随流程指令一起注入，模型写码时
     # 模块地图就在眼前（可见性由系统保证，不靠模型自觉去 cat）。对源码实时现算，
     # 无过时窗口；注入失败静默降级，绝不阻断流程。

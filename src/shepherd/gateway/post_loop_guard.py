@@ -218,7 +218,7 @@ def _has_search_call(audit_trail: list) -> bool:
     """本轮审计轨迹中是否出现过代码搜索类工具调用。
 
     查重动作的可靠证据 = search_files 真实调用记录（模型无法伪造）。
-    设计 §3.2：审计轨迹（Audit Trail）是工具调用记录，比口头声明可靠。
+    ：审计轨迹（Audit Trail）是工具调用记录，比口头声明可靠。
     """
     for call in audit_trail:
         tool_name = getattr(call, "tool_name", "")

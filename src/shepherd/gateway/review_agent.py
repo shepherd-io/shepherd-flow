@@ -22,7 +22,7 @@ from ..paths import get_profile_config_path
 
 logger = logging.getLogger(__name__)
 
-# ── Defaults (from design §2) ──────────────────────
+# ── Defaults (from ) ──────────────────────
 
 DEFAULT_INTERVAL_TURNS = 10
 FIRST_TRIGGER_TURN = 3

@@ -156,7 +156,7 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         """构建飞书审批交互卡 · Build Feishu approval interactive card.
 
         action='story.delete' → 复刻旧版 _build_approval_card（用户已习惯的
-        标题/文案/按钮，value 含 shepherd_action，设计 §7.3）；
+        标题/文案/按钮，value 含 shepherd_action，）；
         其他 action → 通用审批卡（P0 header red / P1/P2 orange 风险视觉分级）。
 
         Args:

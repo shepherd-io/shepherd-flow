@@ -46,7 +46,7 @@ from ..paths import (
 # ── 流程模式 · Flow Mode ────────────────────────────────────────────
 # BUSINESS（默认）: 业务流程 → 自我修改直接拒绝（forbidden）
 # DEVELOPMENT    : 开发流程 → 自我修改触发 code.modify P0 审批（approval_required）
-# 模式来源（设计 §4.4）:
+# 模式来源（）:
 #   - 环境变量 SHEPHERD_FLOW_MODE（kanban worker / systemd 显式指定）
 #   - Flow Enforcer 命中 coding-flow（用户要求开发）→ DEVELOPMENT
 #   - 用户明确「开发/修改框架/实现功能」指令 → DEVELOPMENT

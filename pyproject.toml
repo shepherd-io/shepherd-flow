@@ -11,6 +11,7 @@ dependencies = [
     "pyyaml",
     "requests",
     "websockets",
+    "croniter",
 ]
 
 [project.scripts]

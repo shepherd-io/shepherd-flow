@@ -112,7 +112,7 @@ def _bind_session_story(chat_id: str, user_id: str, story_id: str) -> None:
 
     Story switch A→B (a *different* story is already bound) seals the current
     session with ``story_switch`` first — the next created session opens a new
-    root lineage (design §5.2). Mentioning another story does NOT trigger this;
+    root lineage (). Mentioning another story does NOT trigger this;
     only an actual bind action does.
     """
     key = f"{chat_id}:{user_id}"
