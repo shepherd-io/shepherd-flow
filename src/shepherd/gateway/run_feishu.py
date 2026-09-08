@@ -543,52 +543,79 @@ _write_skill_index()
 
 
 def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, bool, bool]:
-    """唯一命中流程型 RUN_FLOW → 自动创建/复用会话 Story。返回 (story_id, confirm, is_new)。
+    """流程型 RUN_FLOW 唯一/多命中 → 自动创建/复用会话 Story。返回 (story_id, confirm, is_new)。
 
     design-story-lifecycle-v1.0（done ≠ archived，确认式切换）：
-    - 仅当 RUN_FLOW 唯一命中且 target ∈ AUTO_STORY_FLOWS 时自动建 Story
+    - 仅当 RUN_FLOW 命中且 target ∈ AUTO_STORY_FLOWS 时自动建 Story
       （所有流程型 Flow 平等：coding / ops / create / bug-fix / test / prototype /
       create-agent / migrate-agent；集合由 frontmatter auto_story 派生，非手工清单）
-    - 多命中 → ("", False, False)，由 _build_flow_selection_prompt 反问用户
+    - 唯一命中 → 按 fm0.rule.target 的 Flow 模板建 Phase（Story 创建即有阶段，
+      story_advance 可直接推进），随后直接注入该 flow 指令
+    - 多命中（容器保险，机制层先建 Story 容器）：消息命中 ≥2 个
+      RUN_FLOW → 机制层【先建裸 Story】（flow_name=\"\"，无 Flow 模板 Phase）并绑定
+      会话焦点，返回 story_id —— Story 容器先于 Flow 绑定存在；选择流程由
+      flow-selector / user 前缀选择 prompt 引导（不自由发挥）
+    - 零命中 / 命中集合不含流程型（工具型 RUN_FLOW auto_story=False /
+      INJECT_SKILL）→ (\"\", False, False)（避免闲聊误建；工具型是一次性动作，无跟踪）
     - 会话已有 Story：
         - 未完成（open/in_progress）→ 复用 (existing, False, False)
-        - 已完成（done）+ 新 Flow 唯一命中 → **不自动建/不复用**，
-          返回 ("", True, False) 确认信号 → 注入反问提示（①归档开新 ②继续讨论）
+          （多命中同样复用——不覆盖已在进行中的容器）
+        - 已完成（done）+ 新 Flow 命中 → 唯一命中返回 (\"\", True, False) 确认信号
+          （不自动建/不复用，反问 ①归档开新 ②继续讨论）；多命中返回 (\"\", False, False)
+          ——容器不可覆盖 done 焦点，选择/反问由 user 前缀 prompt 引导
         - 已归档（archived，防御：正常已解绑）→ 解绑 + 自动创建新 Story
-    - 无绑定 → 自动创建新 Story 并绑定（现状保持）
-    - 自动创建按 fm0.rule.target 的 Flow 模板建 Phase（
-      不再裸建 — Story 创建即有阶段，story_advance 可直接推进）
+    - 自动创建：唯一命中带模板（flow_name=target）；多命中裸建（flow_name=\"\"）
 
     Returns:
         (story_id, confirm, is_new)：story_id 无则空串；confirm=True 表示焦点 done + 新 Flow
-        命中 → 需 Agent 反问用户确认后再执行（不能直接建/复用）；
+        唯一命中 → 需 Agent 反问用户确认后再执行（不能直接建/复用）；
         is_new=True 表示本次【自动新建】了 Story（非复用 existing / 非 confirm），
         调用方应在框架层第一时间发消息告知用户（story.auto_created）。
     """
-    if len(run_flow_matches) != 1:
+    if not run_flow_matches:
         return "", False, False
-    fm0 = run_flow_matches[0]
-    if fm0.rule.action != Action.RUN_FLOW or fm0.rule.target not in AUTO_STORY_FLOWS:
+    # 流程型候选：RUN_FLOW 且 auto_story=True（AUTO_STORY_FLOWS 派生集合）
+    auto_candidates = [
+        fm for fm in run_flow_matches
+        if fm.rule.action == Action.RUN_FLOW and fm.rule.target in AUTO_STORY_FLOWS
+    ]
+    if not auto_candidates:
+        # 唯一/多命中但无流程型（工具型 RUN_FLOW / INJECT_SKILL）→ 不建 Story
         return "", False, False
+    multi_hit = len(run_flow_matches) > 1
+    fm0 = auto_candidates[0]
+
     existing = _get_session_story(chat_id, user_id)
     if existing:
         story = flow_db.get_story_opt(existing)
         if story is None:
             # 绑定悬空（Story 被删）→ 视为无绑定，自动创建新 Story
             _unbind_session_story(chat_id, user_id)
-            sid = _ensure_and_bind(text, user_id, chat_id, flow_name=fm0.rule.target)
+            sid = _ensure_and_bind(
+                text, user_id, chat_id,
+                flow_name="" if multi_hit else fm0.rule.target,
+            )
             return sid, False, bool(sid)
         if story.status == "done":
-            # 焦点已完成 + 新 Flow 唯一命中 → 确认信号（不自动建/不复用）
+            # 焦点已完成 + 新 Flow 命中：唯一命中 → 确认信号（不自动建/不复用）；
+            # 多命中 → 同样不自动建（done 焦点不可覆盖），选择 prompt 引导反问
+            if multi_hit:
+                return "", False, False
             return "", True, False
         if story.status == "archived":
             # 焦点已归档（防御路径）→ 解绑 + 自动创建新 Story
             _unbind_session_story(chat_id, user_id)
-            sid = _ensure_and_bind(text, user_id, chat_id, flow_name=fm0.rule.target)
+            sid = _ensure_and_bind(
+                text, user_id, chat_id,
+                flow_name="" if multi_hit else fm0.rule.target,
+            )
             return sid, False, bool(sid)
         return existing, False, False
-    # 无绑定 → 自动创建新 Story（按 Flow 模板建 Phase）
-    sid = _ensure_and_bind(text, user_id, chat_id, flow_name=fm0.rule.target)
+    # 无绑定 → 自动创建新 Story：唯一命中按 Flow 模板建 Phase；多命中裸建容器
+    sid = _ensure_and_bind(
+        text, user_id, chat_id,
+        flow_name="" if multi_hit else fm0.rule.target,
+    )
     return sid, False, bool(sid)
 
 
@@ -660,8 +687,15 @@ def _inject_flow_context(instruction, story_id, workspace_path):
     )
 
 
-def _build_flow_selection_prompt(run_flow_matches):
-    """多 Flow 命中时生成意图澄清提示，让 Agent 反问用户选择，而非同时执行多个流程。"""
+def _build_flow_selection_prompt(run_flow_matches, story_id: str = "", story_auto_created: bool = False):
+    """多 Flow 命中时生成意图澄清提示，让 Agent 反问用户选择，而非同时执行多个流程。
+
+    容器保险：多命中时机制已先建 Story 容器
+    （flow_name="" 的裸 Story，story_auto_created=True）或会话已有焦点。
+    选择 prompt 通过 user 消息前缀强注入（Zone 2 易被忽略），并明确：
+    - 本轮只澄清，不执行任何流程步骤
+    - 用户选定后 story_create(entity="story", flow="<所选>") 绑定容器
+    """
     lines = [
         "【⚠️ 检测到多个可能的 Flow — 请先澄清用户意图】",
         "当前消息同时命中了以下 Flow，你不能同时执行多个流程：",
@@ -671,9 +705,46 @@ def _build_flow_selection_prompt(run_flow_matches):
         desc = fm.rule.description.split("—")[0].strip() if "—" in fm.rule.description else fm.rule.description
         lines.append(f"{i}. {fm.rule.target} — {desc}")
     lines.append("")
-    lines.append("请向用户反问，确认用户想执行哪个 Flow。")
+    if story_id:
+        if story_auto_created:
+            lines.append(
+                f"✅ Story 容器已自动建好（story_id: {story_id}，裸容器，尚未绑定 Flow）。"
+                "用户选定 Flow 后：先 story_create(entity=\"story\", title=\"<任务一句话摘要>\", "
+                "flow=\"<所选 Flow>\") 创建带模板 Story，"
+                "再 story_bind(story_id='<新 story_id>') 切换焦点，然后按所选 Flow 执行。"
+            )
+        else:
+            lines.append(
+                f"（当前会话已有 Story 容器：{story_id}。若用户选定 Flow 开始新任务："
+                "先 story_create(entity=\"story\", title=\"<任务一句话摘要>\", flow=\"<所选 Flow>\") "
+                "创建带模板 Story，再 story_bind(story_id='<新 story_id>') 切换焦点。）"
+            )
+    lines.append("本轮只做澄清：请向用户反问确认想执行哪个 Flow，不要开始执行任何流程步骤。")
     lines.append("不要擅自开始任何流程，等用户明确选择后再继续。")
     return "\n".join(lines)
+
+
+def _prepend_user_message(raw: dict, prefix_parts: list[str]) -> None:
+    """把提示块拼进 user 消息前缀 · Prepend prompt parts to the user message.
+
+    强注入通道：直接改写 parsed["text"]，模型必见（比 Zone 2 system prompt
+    中段可靠——代码注释自认 agent 常忽略 Zone 2）。
+    强注入通道规约：多命中选择 prompt /
+    确认式切换 / Story 上下文统一走此通道。
+    失败静默：拿不到 content / 解析失败 → 不注入，不阻塞主流程。
+    """
+    if not prefix_parts:
+        return
+    try:
+        content_str = raw.get("event", {}).get("message", {}).get("content", "")
+        if not content_str:
+            return
+        parsed = json.loads(content_str)
+        user_text = parsed.get("text", "")
+        parsed["text"] = "\n\n---\n\n".join(prefix_parts) + "\n---\n" + user_text
+        raw["event"]["message"]["content"] = json.dumps(parsed)
+    except Exception:
+        pass
 
 
 def _run_async(coro, timeout=30, heartbeat_chat_id=None, heartbeat_adapter=None):
@@ -1492,7 +1563,11 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             if checklist_instr:
                 flow_instructions_parts.append(checklist_instr)
     elif len(run_flow_matches) > 1:
-        # 多 Flow 命中 → 反问用户意图，不注入任何具体流程
+        # 多 Flow 命中 → 反问用户意图，不注入任何具体流程。
+        # Zone 2 保留基础选择 prompt（弱通道·辅助，design 三级强度第 1 级）；
+        # 强注入走 user 前缀（增强版含 story_id + story_create 绑定指令，
+        # 见下方 prefix 拼装段）。容器保险：有流程型候选时 _resolve_auto_story
+        # 已先裸建 Story；全部工具型候选则不建容器，本 Zone 2 为唯一反问通道。
         flow_instructions_parts.append(_build_flow_selection_prompt(run_flow_matches))
         # 记录多命中候选（用户澄清后唯一命中 → 纠偏数据 miss/chosen_over）
         _pending_flow_selection[(chat_id, user_id)] = (
@@ -1502,8 +1577,11 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         # 多命中时清空 manifests，避免 PostLoopGuard 用第一个 manifest 强制检查未确定的流程
         flow_manifests = []
 
-    # 裸 Story（无 Flow）→ 注入 flow-selector 指导选 Flow
-    if story_id:
+    # 裸 Story（无 Flow）→ 注入 flow-selector 指导选 Flow。
+    # 多命中本轮不注入通用 flow-selector：Story 刚裸建，候选列表 + story_create 绑定
+    # 指令已由选择 prompt 覆盖（Zone 2 弱通道 + user 前缀强通道），避免双注入冲突
+    # （防双注入风险：同一选择意图不被两条 prompt 重复强注入）。
+    if story_id and len(run_flow_matches) <= 1:
         phases = flow_db.get_story_phases(story_id)
         if not phases:
             story = flow_db.get_story(story_id)
@@ -1553,9 +1631,11 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     print("Received message, processing...")
     _last_activity = time.time()
     
-    # ── Per-message Story context injection ──
-    # Prepend to user message text so the Agent sees it directly
-    # (set_flow_instructions goes to Zone 2 system prompt, Agent often ignores it)
+    # ── Per-message prompt prefix injection（强注入：user 消息前缀）──
+    # 直接改写 parsed["text"]，模型必见（set_flow_instructions 走 Zone 2 system
+    # prompt 中段，Agent 常忽略）。Story 上下文 / 确认式切换 / 多命中选择 prompt
+    # 统一在此拼装，由公共函数 _prepend_user_message 注入
+    # （反问提示必须走 user 前缀强注入，不走 Zone 2）。
     user_id = sender.get("sender_id", {}).get("open_id", "")
     _current_bind_context["chat_id"] = chat_id
     _current_bind_context["user_id"] = user_id
@@ -1564,25 +1644,32 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     story_archive_set_bind_context(chat_id, user_id)
     existing_story = _get_session_story(chat_id, user_id)
 
-    if existing_story:
+    multi_hit = len(run_flow_matches) > 1
+    # 本轮容器保险新建的裸 Story（多命中机制层已建 + 绑定 → existing_story 即它）
+    fresh_insured = bool(story_id and story_is_new)
+
+    prefix_parts = []
+    if story_confirm and existing_story:
         # 确认式切换（done 焦点 + 新 Flow 唯一命中）→ 确认提示最优先
-        prefix_parts = []
-        if story_confirm:
-            new_flow = run_flow_matches[0].rule.target if run_flow_matches else ""
-            prefix_parts.append(_build_story_confirm_prompt(existing_story, new_flow))
+        new_flow = run_flow_matches[0].rule.target if run_flow_matches else ""
+        prefix_parts.append(_build_story_confirm_prompt(existing_story, new_flow))
+    if multi_hit:
+        # 容器保险：选择 prompt 强注入 user 前缀（增强版：story_id + 绑定指令 +
+        # 本轮只澄清不执行）。Zone 2 仅保留弱通道（见上方 flow_instructions_parts）。
+        sel = _build_flow_selection_prompt(
+            run_flow_matches,
+            story_id=story_id or existing_story or "",
+            story_auto_created=fresh_insured,
+        )
+        if sel:
+            prefix_parts.append(sel)
+    if existing_story and not (multi_hit and fresh_insured):
+        # 普通 Story 上下文（本轮刚裸建时省略：选择 prompt 已含 story_id，避免重复）
         story_ctx = _build_story_context(existing_story)
         if story_ctx:
             prefix_parts.append(story_ctx)
-        if prefix_parts:
-            try:
-                content_str = raw.get("event", {}).get("message", {}).get("content", "")
-                if content_str:
-                    parsed = json.loads(content_str)
-                    user_text = parsed.get("text", "")
-                    parsed["text"] = "\n\n---\n\n".join(prefix_parts) + "\n---\n" + user_text
-                    raw["event"]["message"]["content"] = json.dumps(parsed)
-            except Exception:
-                pass
+    if prefix_parts:
+        _prepend_user_message(raw, prefix_parts)
     
     # ── 传递本次消息的 FlowManifest 给 gateway，供 PostLoopGuard 交叉验证 ──
     # Bug A 修复：scan 出了 flow_manifests，但此前从未传给 gateway，

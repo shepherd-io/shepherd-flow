@@ -19,6 +19,7 @@
 因此这里用 AST 只提取被测函数/常量，避免触发网关启动。
 """
 import ast
+import json
 from pathlib import Path
 
 from shepherd.gateway.flow_enforcer import Action, FlowEnforcer, FlowMatch, FlowRule
@@ -228,8 +229,13 @@ class TestResolveAutoStory:
         assert is_new is False
         assert calls["ensure"] == 0
 
-    def test_multi_flow_no_auto_story(self):
-        """多 RUN_FLOW 命中（如「创建一个Story+维护+删除」命中 test/ops/coding）→ 不自动创建，交反问。"""
+    def test_multi_flow_creates_bare_story(self):
+        """多 RUN_FLOW 命中（容器保险）→ 机制层裸建 Story。
+
+        多命中（如「创建一个 agent」命中 coding/create-agent，或 test/ops/coding 三命中）
+        → 不再交反问裸奔：先建 flow_name=\"\" 的裸 Story（无 Flow 模板 Phase）并绑定会话焦点，
+        返回 story_id。Flow 选择由 flow-selector / user 前缀选择 prompt 引导。
+        """
         fn, calls = self._make_resolver()
         matches = [
             _make_match("test-flow"),
@@ -237,10 +243,111 @@ class TestResolveAutoStory:
             _make_match("coding-flow"),
         ]
         story_id, confirm, is_new = fn(matches, "创建一个Story 维护 删除", "u1", "c1")
+        assert story_id == "story-X"
+        assert confirm is False
+        assert is_new is True
+        assert calls["ensure"] == 1
+        # 裸建：flow_name 为空（不按任何 Flow 模板建 Phase）
+        assert calls["flow_names"] == [""]
+        assert calls["bind"] == [("c1", "u1", "story-X")]
+
+    def test_multi_flow_auto_and_tool_creates_bare(self):
+        """多命中 = 流程型 + 工具型混合 → 仍裸建容器（有流程型候选 = 执行任务）。"""
+        fn, calls = self._make_resolver()
+        matches = [
+            _make_match("coding-flow"),
+            _make_match("shared-memory-write-flow"),
+        ]
+        story_id, confirm, is_new = fn(matches, "写一个创建 agent 的工具", "u1", "c1")
+        assert story_id == "story-X"
+        assert is_new is True
+        assert calls["flow_names"] == [""]
+
+    def test_multi_tool_only_no_story(self):
+        """多命中全部为工具型 RUN_FLOW（auto_story=False）→ 不建 Story（一次性动作，无跟踪）。"""
+        fn, calls = self._make_resolver()
+        matches = [
+            _make_match("shared-memory-write-flow"),
+            _make_match("shared-memory-read-flow"),
+        ]
+        story_id, confirm, is_new = fn(matches, "记录到共享记忆并读取", "u1", "c1")
         assert story_id == ""
         assert confirm is False
         assert is_new is False
         assert calls["ensure"] == 0
+        assert calls["bind"] == []
+
+    def test_zero_hit_no_story(self):
+        """零命中（闲聊「你好」）→ 不建 Story（本次范围：防闲聊泛滥，任务意图词表 Phase 2 再说）。"""
+        fn, calls = self._make_resolver()
+        story_id, confirm, is_new = fn([], "你好", "u1", "c1")
+        assert story_id == ""
+        assert confirm is False
+        assert is_new is False
+        assert calls["ensure"] == 0
+
+    def test_multi_existing_open_reused(self):
+        """多命中 + 会话已有未完成 Story（open/in_progress）→ 复用，不裸建新容器。"""
+        fn, calls = self._make_resolver(session_story="story-OLD", session_status="in_progress")
+        matches = [
+            _make_match("test-flow"),
+            _make_match("ops-flow"),
+        ]
+        story_id, confirm, is_new = fn(matches, "清理并测试", "u1", "c1")
+        assert story_id == "story-OLD"
+        assert confirm is False
+        assert is_new is False
+        assert calls["ensure"] == 0
+        assert calls["bind"] == []
+
+    def test_multi_existing_done_no_create(self):
+        """多命中 + 焦点 done → 不自动建/不复用（容器不可覆盖 done 焦点）；选择反问走 user 前缀。
+
+        done 确认式切换（①归档开新 ②继续讨论）保留给唯一命中路径触发——多命中连
+        「哪个 Flow」都还没确定，先由选择 prompt 引导，下一轮唯一命中再走生命周期确认。
+        """
+        fn, calls = self._make_resolver(session_story="story-DONE", session_status="done")
+        matches = [
+            _make_match("coding-flow"),
+            _make_match("create-agent-flow"),
+        ]
+        story_id, confirm, is_new = fn(matches, "创建一个 agent", "u1", "c1")
+        assert story_id == ""
+        assert confirm is False
+        assert is_new is False
+        assert calls["ensure"] == 0
+        assert calls["unbind"] == 0
+
+    def test_multi_existing_archived_unbind_bare_create(self):
+        """多命中 + 焦点 archived（防御路径）→ 解绑 + 裸建新 Story。"""
+        fn, calls = self._make_resolver(session_story="story-ARCH", session_status="archived")
+        matches = [
+            _make_match("coding-flow"),
+            _make_match("ops-flow"),
+        ]
+        story_id, confirm, is_new = fn(matches, "清理数据", "u1", "c1")
+        assert story_id == "story-X"
+        assert confirm is False
+        assert is_new is True
+        assert calls["unbind"] == 1
+        assert calls["ensure"] == 1
+        assert calls["flow_names"] == [""]
+        assert calls["bind"] == [("c1", "u1", "story-X")]
+
+    def test_multi_dangling_binding_bare_create(self):
+        """多命中 + 绑定悬空（DB 无此 Story）→ 解绑 + 裸建新 Story。"""
+        fn, calls = self._make_resolver(session_story="story-GONE")
+        matches = [
+            _make_match("test-flow"),
+            _make_match("ops-flow"),
+        ]
+        story_id, confirm, is_new = fn(matches, "清理并测试", "u1", "c1")
+        assert story_id == "story-X"
+        assert confirm is False
+        assert is_new is True
+        assert calls["unbind"] == 1
+        assert calls["ensure"] == 1
+        assert calls["flow_names"] == [""]
 
     def test_inject_skill_only_no_auto_story(self):
         """仅 INJECT_SKILL 命中（无 RUN_FLOW）→ 不自动创建。"""
@@ -372,6 +479,172 @@ class TestFlowSelectionPrompt:
         assert prompt.index("1. test-flow") < prompt.index("2. ops-flow")
 
 
+# ── _build_flow_selection_prompt 增强 · 容器保险选择 prompt（v2）──────────
+
+class TestFlowSelectionPromptInsurance:
+    def _make_fn(self):
+        return _extract_function("_build_flow_selection_prompt")
+
+    def test_auto_created_story_injected(self):
+        """story_auto_created=True → 告知 story 已自动建好（含 story_id）+ 绑定指令。"""
+        fn = self._make_fn()
+        matches = [
+            _make_match("coding-flow", desc="编程 — 5 阶段"),
+            _make_match("create-agent-flow", desc="建 agent"),
+        ]
+        prompt = fn(matches, story_id="story-BARE", story_auto_created=True)
+        assert "story-BARE" in prompt
+        assert "已自动建好" in prompt
+        assert "story_create(entity=\"story\"" in prompt
+        assert "story_bind(story_id='<新 story_id>')" in prompt
+
+    def test_existing_story_not_claimed_auto(self):
+        """已有容器（非本轮新建）→ 不谎称自动建好，仅提示容器 id + 绑定方式。"""
+        fn = self._make_fn()
+        prompt = fn(
+            [_make_match("coding-flow"), _make_match("ops-flow")],
+            story_id="story-OLD",
+            story_auto_created=False,
+        )
+        assert "story-OLD" in prompt
+        assert "已自动建好" not in prompt
+        assert "已有 Story 容器" in prompt
+
+    def test_clarify_only_this_round(self):
+        """选择 prompt 明确「本轮只澄清不执行」→ 防止 agent 反问前自由发挥。"""
+        fn = self._make_fn()
+        prompt = fn(
+            [_make_match("coding-flow"), _make_match("ops-flow")],
+            story_id="story-BARE",
+            story_auto_created=True,
+        )
+        assert "本轮只做澄清" in prompt
+        assert "不要开始执行任何流程步骤" in prompt
+
+    def test_without_story_keeps_basic_contract(self):
+        """无 story 参数（工具型多命中兜底）→ 维持原契约（反问 + 不擅自执行）。"""
+        fn = self._make_fn()
+        prompt = fn([_make_match("coding-flow", desc="编程")])
+        assert "反问" in prompt
+        assert "不要擅自开始任何流程" in prompt
+        assert "story_create" not in prompt
+
+
+# ── _prepend_user_message · user 前缀强注入公共函数 ─────────────────────
+
+class TestPrependUserMessage:
+    def _make_fn(self):
+        return _extract_function("_prepend_user_message", {"json": json})
+
+    def _make_raw(self, text: str) -> dict:
+        return {
+            "event": {
+                "message": {"content": json.dumps({"text": text})},
+            }
+        }
+
+    def test_prepends_parts_before_user_text(self):
+        """prefix 拼在 user 消息最前，原文保留在后（强注入通道）。"""
+        fn = self._make_fn()
+        raw = self._make_raw("创建一个 agent")
+        fn(raw, ["【选择 A】", "【选择 B】"])
+        parsed = json.loads(raw["event"]["message"]["content"])
+        assert parsed["text"].startswith("【选择 A】\n\n---\n\n【选择 B】\n---\n创建一个 agent")
+        assert parsed["text"].endswith("创建一个 agent")
+
+    def test_single_part_no_separator_double(self):
+        """单块 prefix 也正确拼装（--- 分隔在 prefix 与原文之间）。"""
+        fn = self._make_fn()
+        raw = self._make_raw("hi")
+        fn(raw, ["notice"])
+        parsed = json.loads(raw["event"]["message"]["content"])
+        assert parsed["text"] == "notice\n---\nhi"
+
+    def test_empty_parts_noop(self):
+        """prefix_parts 为空 → 不改写原文。"""
+        fn = self._make_fn()
+        raw = self._make_raw("你好")
+        fn(raw, [])
+        parsed = json.loads(raw["event"]["message"]["content"])
+        assert parsed["text"] == "你好"
+
+    def test_missing_content_silent(self):
+        """content 缺失/非 JSON → 静默跳过（不抛异常，不阻塞主流程）。"""
+        fn = self._make_fn()
+        raw_bad = {"event": {"message": {}}}
+        fn(raw_bad, ["notice"])  # 不应抛异常
+        raw_garbage = {"event": {"message": {"content": "{not-json"}}}
+        fn(raw_garbage, ["notice"])  # 不应抛异常
+
+    def test_selection_prompt_end_to_end(self):
+        """集成：模拟多命中消息 → 裸 Story + 选择 prompt 拼进 user 前缀。
+
+        把三块机制串起来（_resolve_auto_story 建裸 → 增强选择 prompt → 前缀注入），
+        断言最终喂给模型的消息含选择 prompt + story_id + 原文。
+        """
+        from types import SimpleNamespace
+
+        # 1. _resolve_auto_story 多命中 → 建裸 Story
+        calls = {"flow_names": []}
+
+        def _fake_get_session_story(chat_id, user_id):
+            return ""
+
+        def _fake_get_story_opt(story_id):
+            return None
+
+        def _fake_ensure_story(title_hint, user_id, chat_id, flow_name=""):
+            calls["flow_names"].append(flow_name)
+            return "story-BARE"
+
+        def _fake_bind_session_story(chat_id, user_id, story_id):
+            pass
+
+        def _fake_unbind_session_story(chat_id, user_id):
+            return ""
+
+        def _fake_ensure_and_bind(text, user_id, chat_id, flow_name=""):
+            sid = _fake_ensure_story(text, user_id, chat_id, flow_name=flow_name)
+            if sid:
+                _fake_bind_session_story(chat_id, user_id, sid)
+            return sid
+
+        resolver = _extract_function("_resolve_auto_story", {
+            "Action": Action,
+            "AUTO_STORY_FLOWS": _extract_const("AUTO_STORY_FLOWS"),
+            "_get_session_story": _fake_get_session_story,
+            "_ensure_story": _fake_ensure_story,
+            "_bind_session_story": _fake_bind_session_story,
+            "_unbind_session_story": _fake_unbind_session_story,
+            "_ensure_and_bind": _fake_ensure_and_bind,
+            "flow_db": SimpleNamespace(get_story_opt=_fake_get_story_opt),
+        })
+
+        matches = [
+            _make_match("coding-flow", desc="编程 — 5 阶段"),
+            _make_match("create-agent-flow", desc="建 agent"),
+        ]
+        story_id, confirm, is_new = resolver(matches, "写一个创建智能体的脚本", "u1", "c1")
+        assert story_id == "story-BARE"
+        assert is_new is True
+        assert calls["flow_names"] == [""]  # 裸建（flow_name=""）
+
+        # 2. 增强选择 prompt（含 story_id + 自动建好告知）
+        prompt_fn = _extract_function("_build_flow_selection_prompt")
+        sel = prompt_fn(matches, story_id=story_id, story_auto_created=is_new)
+        assert "story-BARE" in sel
+        assert "已自动建好" in sel
+
+        # 3. 前缀注入
+        raw = {"event": {"message": {"content": json.dumps({"text": "写一个创建智能体的脚本"})}}}
+        prepend_fn = _extract_function("_prepend_user_message", {"json": json})
+        prepend_fn(raw, [sel])
+        final_text = json.loads(raw["event"]["message"]["content"])["text"]
+        assert final_text.startswith("【⚠️ 检测到多个可能的 Flow")
+        assert "story-BARE" in final_text
+        assert final_text.endswith("写一个创建智能体的脚本")
+
+
 # ── _process_message 源码断言 · Source wiring assertions ──────────────
 
 def _process_message_source() -> str:
@@ -411,3 +684,52 @@ class TestProcessMessageWiring:
         assert "{FLOW_SELECTOR_OPTIONS}" in src
         # 旧内联列表（缺 ops-flow/create-flow）应已删除
         assert "可选 Flow：coding-flow（编程）、prototype-flow" not in src
+
+    def test_multi_hit_prefix_injection_wired(self):
+        """容器保险接线：多命中分支拼装增强选择 prompt 并注入 user 前缀。"""
+        src = _process_message_source()
+        # 多命中选择 prompt 带 story_id + story_auto_created（本轮裸建告知）
+        assert "_build_flow_selection_prompt(" in src
+        assert "story_id=story_id or existing_story or \"\"" in src
+        assert "story_auto_created=fresh_insured" in src
+        # prefix 由公共函数 _prepend_user_message 注入（原 existing_story 内联改写已抽离）
+        assert "_prepend_user_message(raw, prefix_parts)" in src
+        # 内联改写旧逻辑应删除（不再出现在 if existing_story 内）
+        assert 'parsed["text"] = "\\n\\n---\\n\\n".join(prefix_parts) + "\\n---\\n" + user_text' not in src
+
+    def test_multi_hit_bare_story_selector_no_double_inject(self):
+        """多命中本轮不注入通用裸 Story flow-selector（避免与选择 prompt 双注入冲突）。"""
+        src = _process_message_source()
+        # 裸 Story flow-selector 注入被门控到 非多命中（唯一/零命中）
+        assert "if story_id and len(run_flow_matches) <= 1:" in src
+
+    def test_zone2_selection_prompt_kept_as_aux(self):
+        """Zone 2 保留基础选择 prompt（弱通道·辅助，不再是唯一通道）。"""
+        src = _process_message_source()
+        assert "flow_instructions_parts.append(_build_flow_selection_prompt(run_flow_matches))" in src
+
+    def test_pending_flow_selection_usage_wired(self):
+        """usage 纠偏埋点不回归：多命中候选缓存 + 唯一命中采纳 record_use(beaten=...)。"""
+        src = _process_message_source()
+        assert "_pending_flow_selection[(chat_id, user_id)] = (" in src
+        assert "frozenset(fm.rule.target for fm in run_flow_matches)" in src
+        assert "record_use(" in src
+        assert "beaten=_consume_pending_losers(chat_id, user_id, fm.rule.target)" in src
+
+
+# ── 触发现实（真实 enforcer）· Trigger reality for container insurance ──
+
+class TestInsuranceTriggerReality:
+    """容器保险的真实触发面（真实 FlowEnforcer 扫描）。
+
+    真正歧义的短语（编程动作 + 建 agent 同句）会双命中 coding-flow +
+    create-agent-flow → 生产环境走「裸建 Story + 选择 prompt」。
+    （「创建一个 agent」等纯建 agent 短语在触发词调优后通常唯一命中
+    create-agent-flow → 直接建带模板 Story，由 trigger 调优保证，不在本文件锁定。）
+    """
+
+    def test_genuine_double_hit_phrase(self):
+        """「写一个创建智能体的脚本」→ coding-flow + create-agent-flow 双命中（容器保险触发面）。"""
+        enforcer = FlowEnforcer()
+        hits = [fm.rule.target for fm in enforcer.scan("写一个创建智能体的脚本") if fm.rule.action == Action.RUN_FLOW]
+        assert hits == ["coding-flow", "create-agent-flow"]
