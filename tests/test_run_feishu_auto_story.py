@@ -532,9 +532,22 @@ class TestFlowSelectionPromptInsurance:
 
 # ── _prepend_user_message · user 前缀强注入公共函数 ─────────────────────
 
+# _prepend_user_message 依赖适配器统一提取函数（text/post/... 全类型支持）。
+# AST 抽取执行时注入真实函数，保证与 run_feishu 运行时一致。
+from shepherd.gateway.feishu_adapter import (
+    _build_mentions_map as _feishu_build_mentions_map,
+    _extract_text_from_content as _feishu_extract_text,
+)
+
+_PREPEND_NS = {
+    "json": json,
+    "_feishu_build_mentions_map": _feishu_build_mentions_map,
+    "_feishu_extract_text": _feishu_extract_text,
+}
+
 class TestPrependUserMessage:
     def _make_fn(self):
-        return _extract_function("_prepend_user_message", {"json": json})
+        return _extract_function("_prepend_user_message", _PREPEND_NS)
 
     def _make_raw(self, text: str) -> dict:
         return {
@@ -567,6 +580,27 @@ class TestPrependUserMessage:
         fn(raw, [])
         parsed = json.loads(raw["event"]["message"]["content"])
         assert parsed["text"] == "你好"
+
+    def test_post_format_extracts_and_prepends(self):
+        """post 富文本消息 → 先提取原文再拼前缀（回归：post 曾致 text 为空 → flow 不命中）。"""
+        fn = self._make_fn()
+        post_content = json.dumps({
+            "title": "",
+            "content": [[{"tag": "text", "text": "牧羊人，帮我新建一个智能体，负责每日健康提醒", "style": []}]],
+            "content_v2": [[{"tag": "md", "text": "牧羊人，帮我新建一个智能体，负责每日健康提醒"}]],
+        }, ensure_ascii=False)
+        raw = {
+            "event": {
+                "message": {"content": post_content, "message_type": "post"},
+                "mentions": [],
+            }
+        }
+        fn(raw, ["【选择 A】", "【选择 B】"])
+        parsed = json.loads(raw["event"]["message"]["content"])
+        assert parsed["text"].startswith("【选择 A】")
+        assert "新建一个智能体" in parsed["text"]
+        # 归一化为 text 格式，网关后续 extract_message 能看到同一份文本
+        assert raw["event"]["message"]["message_type"] == "text"
 
     def test_missing_content_silent(self):
         """content 缺失/非 JSON → 静默跳过（不抛异常，不阻塞主流程）。"""
@@ -637,7 +671,7 @@ class TestPrependUserMessage:
 
         # 3. 前缀注入
         raw = {"event": {"message": {"content": json.dumps({"text": "写一个创建智能体的脚本"})}}}
-        prepend_fn = _extract_function("_prepend_user_message", {"json": json})
+        prepend_fn = _extract_function("_prepend_user_message", _PREPEND_NS)
         prepend_fn(raw, [sel])
         final_text = json.loads(raw["event"]["message"]["content"])["text"]
         assert final_text.startswith("【⚠️ 检测到多个可能的 Flow")

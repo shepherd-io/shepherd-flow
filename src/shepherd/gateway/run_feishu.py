@@ -57,7 +57,11 @@ from typing import Any
 CallBackAction._types["value"] = Any
 from lark_oapi.ws import Client
 
-from shepherd.gateway.feishu_adapter import FeishuAdapter
+from shepherd.gateway.feishu_adapter import (
+    FeishuAdapter,
+    _build_mentions_map as _feishu_build_mentions_map,
+    _extract_text_from_content as _feishu_extract_text,
+)
 from shepherd.gateway.core import (
     create_gateway,
     END_REASON_MANUAL_NEW,
@@ -727,22 +731,32 @@ def _build_flow_selection_prompt(run_flow_matches, story_id: str = "", story_aut
 def _prepend_user_message(raw: dict, prefix_parts: list[str]) -> None:
     """把提示块拼进 user 消息前缀 · Prepend prompt parts to the user message.
 
-    强注入通道：直接改写 parsed["text"]，模型必见（比 Zone 2 system prompt
-    中段可靠——代码注释自认 agent 常忽略 Zone 2）。
+    强注入通道：直接改写消息 content 顶层文本，模型必见（比 Zone 2 system
+    prompt 中段可靠——代码注释自认 agent 常忽略 Zone 2）。
     强注入通道规约：多命中选择 prompt /
     确认式切换 / Story 上下文统一走此通道。
+
+    消息类型统一处理：先按 message_type 提取原始文本（text / post / image …），
+    再把 content 重写为 ``{"text": "<prefix>\\n---\\n<原文>"}`` 的 text 格式。
+    - text 消息：直接改写 parsed["text"]（原逻辑等价）
+    - post 富文本：提取 content 数组内全部文本后同样拼前缀，网关后续
+      adapter.extract_message 按 msg_type=post 也能看到前缀（统一文本通道）
     失败静默：拿不到 content / 解析失败 → 不注入，不阻塞主流程。
     """
     if not prefix_parts:
         return
     try:
-        content_str = raw.get("event", {}).get("message", {}).get("content", "")
+        ev_msg = raw.get("event", {}).get("message", {}) or {}
+        content_str = ev_msg.get("content", "")
         if not content_str:
             return
-        parsed = json.loads(content_str)
-        user_text = parsed.get("text", "")
-        parsed["text"] = "\n\n---\n\n".join(prefix_parts) + "\n---\n" + user_text
-        raw["event"]["message"]["content"] = json.dumps(parsed)
+        _msg_type = ev_msg.get("message_type", ev_msg.get("msg_type", "text"))
+        _mentions = _feishu_build_mentions_map(raw.get("event", {}) or {})
+        user_text = _feishu_extract_text(content_str, _msg_type, _mentions)
+        parsed = {"text": "\n\n---\n\n".join(prefix_parts) + "\n---\n" + user_text}
+        ev_msg["content"] = json.dumps(parsed)
+        ev_msg["message_type"] = "text"
+        ev_msg["msg_type"] = "text"
     except Exception:
         pass
 
@@ -1288,12 +1302,19 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     _dedup_key = (message_id, "feishu")
 
     # Extract chat_id + text for processing
+    # 平台消息统一提取：复用 feishu_adapter 的 _extract_text_from_content ——
+    # 先判断 message_type（text/post/image/...），再按类型取文本。
+    # 历史教训：这里曾手写 json.loads().get("text")，只支持 text 格式；
+    # 用户经飞书富文本（post）发送时 text 为空 → flow scan 永不命中 → 不自动建 Story
+    # （网关命令分支与 flow scan 必须与 gateway.process 内部
+    #   adapter.extract_message 看到同一份文本）。
     text = ""
     try:
-        content_str = raw.get("event", {}).get("message", {}).get("content", "")
-        if content_str:
-            parsed = json.loads(content_str)
-            text = parsed.get("text", "")
+        _ev_msg = raw.get("event", {}).get("message", {}) or {}
+        content_str = _ev_msg.get("content", "")
+        _msg_type = _ev_msg.get("message_type", _ev_msg.get("msg_type", "text"))
+        _mentions = _feishu_build_mentions_map(raw.get("event", {}) or {})
+        text = _feishu_extract_text(content_str, _msg_type, _mentions)
     except Exception:
         pass
 
@@ -1604,19 +1625,25 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         for fm in flow_matches:
             if fm.rule.target == "shepherd-story":
                 try:
-                    content_str = raw.get("event", {}).get("message", {}).get("content", "")
+                    _ev_msg = raw.get("event", {}).get("message", {}) or {}
+                    content_str = _ev_msg.get("content", "")
                     if content_str:
-                        parsed = json.loads(content_str)
-                        user_text = parsed.get("text", "")
-                        parsed["text"] = (
-                            "【⚠️ 当前会话未绑定 Story】\n"
-                            f"你的消息: {user_text[:80]}\n\n"
-                            "建议先调 story_list() 查看现有 Story：\n"
-                            "- 有新任务 → story_create\n"
-                            "- 有未完成的 → 列出并询问用户选哪个，不要直接绑定\n"
-                            "- 临时咨询 → 忽略此提示\n"
-                        )
-                        raw["event"]["message"]["content"] = json.dumps(parsed)
+                        _mt = _ev_msg.get("message_type", _ev_msg.get("msg_type", "text"))
+                        _men = _feishu_build_mentions_map(raw.get("event", {}) or {})
+                        user_text = _feishu_extract_text(content_str, _mt, _men)
+                        parsed = {
+                            "text": (
+                                "【⚠️ 当前会话未绑定 Story】\n"
+                                f"你的消息: {user_text[:80]}\n\n"
+                                "建议先调 story_list() 查看现有 Story：\n"
+                                "- 有新任务 → story_create\n"
+                                "- 有未完成的 → 列出并询问用户选哪个，不要直接绑定\n"
+                                "- 临时咨询 → 忽略此提示\n"
+                            )
+                        }
+                        _ev_msg["content"] = json.dumps(parsed)
+                        _ev_msg["message_type"] = "text"
+                        _ev_msg["msg_type"] = "text"
                 except Exception:
                     pass
                 break
