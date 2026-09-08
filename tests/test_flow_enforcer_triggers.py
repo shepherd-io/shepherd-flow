@@ -114,11 +114,14 @@ class TestAgentLifecycleFlows:
         assert _run_flows("新建一个智能体") == ["create-agent-flow"]
 
     def test_create_agent_flow_new_sheep(self):
-        """「帮我创建一只新羊」→ create-agent-flow 命中（coding 的「创建」同句亦命中 → 双命中反问，
-        用户可澄清为创建 agent —— 比旧行为唯一导航到 coding-flow 更准确）。"""
+        """「帮我创建一只新羊」→ create-agent-flow 唯一命中。
+
+        2026-09-08 修复：coding-flow 的「创建」触发词排除智能体/agent/羊/子代理
+        （此前与 create-agent-flow 双命中 → 反问用户而非自动建 Story，
+        导致「创建智能体」类请求不建 Story）。
+        """
         flows = _run_flows("帮我创建一只新羊")
-        assert "create-agent-flow" in flows
-        assert flows[0] == "coding-flow"  # priority 95 > 17，列表序仍 coding 在前（已知边界）
+        assert flows == ["create-agent-flow"]
 
     def test_create_agent_flow_mixed_zh_en(self):
         """「新建一个 agent」→ create-agent-flow（SKILL 描述原句：创建/新建 … agent）。"""

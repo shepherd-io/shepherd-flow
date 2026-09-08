@@ -17,6 +17,9 @@ process_contract:
         - '新建.*(?:智能体|agent|羊|子代理)'
         - '创建.*新.*(?:智能体|agent|羊)'
         - '需要.*新.*profile'
+        - 'create.*new.*(?:agent|profile|bot)'
+        - 'create.*(?:agent|sub-?agent|sheep)'
+        - 'new.*agent'
       priority: 17
       domains: [agent]
   steps_embed_mode: html_comment
