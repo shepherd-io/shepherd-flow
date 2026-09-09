@@ -38,6 +38,62 @@ _SQL_TARGET_NAME_RE = re.compile(
 )
 _SQL_FROM_RE = re.compile(r"\b(?:FROM|JOIN)\s+([a-z_][a-z0-9_]*)", re.IGNORECASE)
 
+# Tool icons are language-independent: keep them in code, not in locale files.
+# Locale tool.label.* carries only the pure word; _tool_label assembles
+# the display label as "{icon} {word}".
+TOOL_ICONS: dict[str, str] = {
+    "read_file": "📖",
+    "write_file": "🖋️",
+    "search_files": "🔍",
+    "patch": "🩹",
+    "terminal": "💻",
+    "process": "⚙️",
+    "web_search": "🌐",
+    "web_extract": "📄",
+    "send_message": "💬",
+    "clarify": "❓",
+    "text_to_speech": "🔊",
+    "skill_view": "👀",
+    "skills_list": "📋",
+    "skill_publish": "📤",
+    "fact_store": "🧠",
+    "fact_feedback": "👍",
+    "execute_code": "🐍",
+    "db_query": "🗄️",
+    "delegate_task": "🤝",
+    "kanban_show": "📌",
+    "kanban_list": "📋",
+    "kanban_create": "➕",
+    "kanban_complete": "✅",
+    "kanban_block": "🚫",
+    "kanban_comment": "💬",
+    "kanban_heartbeat": "💓",
+    "kanban_unblock": "🔓",
+    "kanban_link": "🔗",
+    "story_create": "📋",
+    "story_delete": "🗑️",
+    "story_list": "📋",
+    "story_view": "👁️",
+    "story_bind": "🔗",
+    "story_phase": "📋",
+    "story_progress": "📋",
+    "story_advance": "📋",
+    "story_complete": "✅",
+    "story_archive": "🗂️",
+    "todo": "📋",
+}
+
+# Action-level icons override the tool icon for multi-action tools whose
+# rendered meaning differs per action (e.g. skill_publish create/patch/archive).
+# The action-icon choice is language-independent (shared by zh and en).
+TOOL_ACTION_ICONS: dict[str, dict[str, str]] = {
+    "skill_publish": {
+        "create": "✨",
+        "patch": "⬆️",
+        "archive": "💾",
+    },
+}
+
 
 # ═══════════════════════════════════════════════════════
 # StatusReporter — abstract base
@@ -94,33 +150,58 @@ class StatusReporter(ABC):
         self.emit("memory", self.locales.t("memory.retrieval", count=count))
 
     def _tool_label(self, tool_name: str, args: dict | None = None, *, plain: bool = False) -> str:
-        """Return display label for tool name, falling back to raw name.
+        """Return the display label for a tool name, falling back to the raw name.
+
+        Icons live in code (language-independent) and locale files carry only
+        the pure word; the label is assembled as ``f"{icon} {word}"``.
 
         Args:
-            tool_name: Tool name used for label lookups.
-            args: Tool arguments. When ``args["action"]`` is set and locale
-                ``tool.action_label.{tool_name}.{action}`` exists, the
-                action-specific label wins (动作图标替换工具图标，如 zh
-                skill_publish.create → "✨ 技能").
-            plain: When True, prefer ``tool.label_plain.{tool_name}``
-                (icon-free label used by approval tools) before
-                ``tool.label.{tool_name}``, then the raw name.
+            tool_name: Tool name for the locale word lookup and icon mapping.
+            args: Tool arguments. When ``args["action"]`` matches a key in
+                ``TOOL_ACTION_ICONS[tool_name]``, the action-specific icon
+                overrides the tool icon (multi-action tools like skill_publish).
+            plain: When True, return the icon-free label used by approval
+                tools (``tool.label_plain.{tool_name}`` first, then the plain
+                word) - the approval template's hourglass/checkmark replaces
+                the tool icon.
+
+        Returns:
+            ``"{icon} {word}"`` when an icon is registered; otherwise the bare
+            word (raw tool name when the locale has no entry).
+        """
+        if plain:
+            plain_key = f"tool.label_plain.{tool_name}"
+            plain_label = self.locales.t(plain_key)
+            if plain_label != plain_key:
+                return plain_label
+        word = self._tool_word(tool_name)
+        if plain:
+            return word
+        icon = self._tool_icon(tool_name, args)
+        return f"{icon} {word}" if icon else word
+
+    def _tool_word(self, tool_name: str) -> str:
+        """Pure-text word from ``tool.label.{tool}``, or the raw tool name.
+
+        Locale files carry no icons: icons are language-independent and live
+        in code (``TOOL_ICONS`` / ``TOOL_ACTION_ICONS``).
+        """
+        label_key = f"tool.label.{tool_name}"
+        label = self.locales.t(label_key)
+        return label if label != label_key else tool_name
+
+    def _tool_icon(self, tool_name: str, args: dict | None = None) -> str | None:
+        """Code-owned icon: action-level override, then the tool icon.
+
+        Returns ``None`` for unregistered tools - the caller renders no icon.
         """
         if isinstance(args, dict):
             action = args.get("action")
             if isinstance(action, str) and action:
-                action_key = f"tool.action_label.{tool_name}.{action}"
-                label = self.locales.t(action_key)
-                if label != action_key:
-                    return label
-        if plain:
-            plain_key = f"tool.label_plain.{tool_name}"
-            label = self.locales.t(plain_key)
-            if label != plain_key:
-                return label
-        label_key = f"tool.label.{tool_name}"
-        label = self.locales.t(label_key)
-        return label if label != label_key else tool_name
+                action_icons = TOOL_ACTION_ICONS.get(tool_name)
+                if action_icons and action in action_icons:
+                    return action_icons[action]
+        return TOOL_ICONS.get(tool_name)
 
     def _arg_preview(self, tool_name: str, args: dict | None) -> str:
         """Format tool arguments as a short preview string.

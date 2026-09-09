@@ -33,6 +33,8 @@ from shepherd.gateway.status import (
     LocaleManager,
     get_reporter,
     APPROVAL_TOOLS,
+    TOOL_ICONS,
+    TOOL_ACTION_ICONS,
 )
 
 
@@ -674,9 +676,9 @@ class TestToolMultiActionPreview:
         r.tool_called("skill_publish", {"action": "patch", "name": "my-skill", "content": "x"})
         r.tool_called("skill_publish", {"action": "archive", "name": "old-skill", "content": "x"})
         out = stream.getvalue()
-        assert "📤 skill_publish: publish my-skill" in out
-        assert "📤 skill_publish: update my-skill" in out
-        assert "📤 skill_publish: archive old-skill" in out
+        assert "✨ skill_publish: create my-skill" in out
+        assert "⬆️ skill_publish: update my-skill" in out
+        assert "💾 skill_publish: archive old-skill" in out
 
     # ── 边界回退 ──────────────────────────────────────────────
 
@@ -713,33 +715,38 @@ class TestToolMultiActionPreview:
     def test_new_tool_label_keys_exist(self):
         lm_zh = LocaleManager("zh")
         lm_en = LocaleManager("en")
-        assert lm_zh.t("tool.label.db_query") == "🗄️ 数据库"
-        assert lm_en.t("tool.label.db_query") == "🗄️ db_query"
-        assert lm_zh.t("tool.label.skill_publish") == "📤 技能"
-        assert lm_en.t("tool.label.skill_publish") == "📤 skill_publish"
+        assert lm_zh.t("tool.label.db_query") == "数据库"  # db
+        assert lm_en.t("tool.label.db_query") == "db_query"
+        assert lm_zh.t("tool.label.skill_publish") == "技能"  # skill
+        assert lm_en.t("tool.label.skill_publish") == "skill_publish"
 
-    def test_action_label_keys_exist(self):
+    def test_icons_code_owned_language_independent(self):
         lm_zh = LocaleManager("zh")
         lm_en = LocaleManager("en")
-        # 动作动态 label：动作图标替换工具图标（skill_publish 三动作）
-        assert lm_zh.t("tool.action_label.skill_publish.create") == "✨ 技能"
-        assert lm_zh.t("tool.action_label.skill_publish.patch") == "⬆️ 技能"
-        assert lm_zh.t("tool.action_label.skill_publish.archive") == "💾 技能"
-        # en 不追求动作动态，值 = label 完整值（📤 skill_publish）
-        assert lm_en.t("tool.action_label.skill_publish.create") == "📤 skill_publish"
-        assert lm_en.t("tool.action_label.skill_publish.patch") == "📤 skill_publish"
-        assert lm_en.t("tool.action_label.skill_publish.archive") == "📤 skill_publish"
+        # Icons live in code (language-independent); locale labels are pure words.
+        assert TOOL_ICONS["skill_publish"] == "📤"          # tool icon (outbox)
+        assert TOOL_ICONS["db_query"] == "🗄️"        # tool icon (card index)
+        assert TOOL_ICONS["read_file"] == "📖"              # tool icon (book)
+        assert TOOL_ACTION_ICONS["skill_publish"] == {
+            "create": "✨",          # action icon (sparkles)
+            "patch": "⬆️",    # action icon (up arrow)
+            "archive": "💾",     # action icon (floppy disk)
+        }
+        assert lm_zh.t("tool.label.skill_publish") == "技能"
+        assert lm_en.t("tool.label.skill_publish") == "skill_publish"
+        assert lm_zh.t("tool.label.db_query") == "数据库"
+        assert lm_en.t("tool.label.db_query") == "db_query"
 
     def test_multi_action_keys_exist(self):
         lm_zh = LocaleManager("zh")
         lm_en = LocaleManager("en")
         # db_query 的 arg 预览已由 status.py 代码分支生成（{db}.db · {查询对象}），
         # 不再使用 tool.action.db_query 模板 → locales 无该 key（code branch wins）
-        # skill_publish action 模板已去图标（图标移到 action_label）→ 纯动词短语
+        # skill_publish action templates carry NO icons (icons are code-owned via TOOL_ACTION_ICONS)
         assert lm_zh.t("tool.action.skill_publish.create") == "创建 {name}"
         assert lm_zh.t("tool.action.skill_publish.patch") == "更新 {name}"
         assert lm_zh.t("tool.action.skill_publish.archive") == "备份 {name}"
-        assert lm_en.t("tool.action.skill_publish.create") == "publish {name}"
+        assert lm_en.t("tool.action.skill_publish.create") == "create {name}"
         assert lm_en.t("tool.action.skill_publish.patch") == "update {name}"
         assert lm_en.t("tool.action.skill_publish.archive") == "archive {name}"
 
@@ -995,13 +1002,14 @@ class TestApprovalPlainLabel:
         assert "⏳ some_custom_tool" in out
         assert "/tmp/x" in out
 
-    def test_label_plain_missing_falls_back_to_label(self, stream):
-        # plain=True 无 label_plain 条目但 label 存在 → 回退 label（保留图标，不崩溃）
+    def test_label_plain_missing_falls_back_to_word_no_icon(self, stream):
+        # plain=True without a label_plain entry falls back to the pure word:
+        # plain mode never adds an icon (approval template already has one).
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("terminal", {"command": "ls"}, force=True)
         out = stream.getvalue()
-        assert "💻 终端" in out
-        assert "⏳" in out
+        assert "⏳ 终端" in out
+        assert "💻" not in out
 
     def test_zh_label_plain_keys_exist(self):
         lm = LocaleManager("zh")
@@ -1092,5 +1100,5 @@ class TestArgPreviewFriendlyList:
     def test_todo_label_locale_keys_exist(self):
         lm_zh = LocaleManager("zh")
         lm_en = LocaleManager("en")
-        assert lm_zh.t("tool.label.todo") == "📋 待办"
-        assert lm_en.t("tool.label.todo") == "📋 todo"
+        assert lm_zh.t("tool.label.todo") == "待办"  # todo
+        assert lm_en.t("tool.label.todo") == "todo"
