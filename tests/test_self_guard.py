@@ -155,6 +155,121 @@ def test_systemctl_restart_nginx_allowed():
         assert not r.blocked, cmd
 
 
+# ── v1.2 误伤修复回归（只读形态放行）· False-positive regression ────
+# 基线：review-selfguard-public-skills-judgment-2026-09-09.md §三 + 任务验收标准：
+#   「被误伤（应放行）」cat / echo&&ls / cp-复制出去；「必须仍拦截」cp-复制进 /
+#   echo 重定向 / git commit / check_path。设计文档 §二.5「读操作永远放行」。
+
+
+def test_fp_cat_read_only_protected_allowed(tmp_path):
+    """cat 只读技能/源码文件（无重定向）→ 放行（审计 id=2 等误伤修复）。"""
+    protected = str(tmp_path / "protected")
+    for cmd in (
+        f"cat {protected}/skills/xxx/SKILL.md",
+        f"cat {FRAMEWORK_SRC}/shepherd/gateway/flow_manifest.py",
+    ):
+        r = check_command(cmd)
+        assert not r.blocked, cmd
+
+
+def test_fp_echo_print_with_protected_text_allowed(tmp_path):
+    """echo 纯打印（无重定向）+ 文本含保护路径 → 放行（审计多数形态 id=1/5-14）。"""
+    protected = str(tmp_path / "protected")
+    for cmd in (
+        f'echo "=== x ===" && ls -la {protected}/skills/',
+        f'echo "说明" && ls {protected}',
+        f"echo 'inspect {protected}/skills/x.txt'",
+    ):
+        r = check_command(cmd)
+        assert not r.blocked, cmd
+
+
+def test_fp_cp_copy_out_of_protected_allowed(tmp_path):
+    """cp 从保护目录复制出去（目标不受保护）→ 放行（审计 id=15）。"""
+    src = os.path.join(FRAMEWORK_SRC, "shepherd", "tools", "skill_manage.py")
+    dst = str(tmp_path / "workspace")
+    r = check_command(f"cp {src} {dst}/")
+    assert not r.blocked
+    # 复制进保护目录 → 仍拦（审计 id=11 形态）
+    staging = str(tmp_path / "staging" / "xxx-SKILL.md")
+    r2 = check_command(f"cp {staging} {tmp_path / 'protected'}/skills/xxx/SKILL.md")
+    assert r2.blocked and r2.category == "self_modify" and r2.decision == "deny"
+
+
+def test_real_write_forms_still_blocked(tmp_path):
+    """真实写形态必须仍拦（回归保护）。"""
+    protected = str(tmp_path / "protected")
+    set_flow_mode("business")
+    cases = (
+        f'echo "test" > {protected}/skills/test.txt',       # 重定向写
+        f'echo "test" >> {protected}/skills/test.log',      # 追加重定向
+        f'printf "x" > {protected}/skills/p.txt',           # printf 重定向
+        f'tee {protected}/skills/out.txt',                  # tee
+        f"sed -i 's/a/b/' {protected}/skills/SKILL.md",     # sed -i
+        f"rm -rf {protected}/skills",                       # rm
+        f"rm {protected}/skills/a.txt",                     # rm（无 -rf 也拦）
+        f"mv {protected}/skills/a.txt /tmp/",               # mv 移出 = 删保护内源
+        f"mv /tmp/a.txt {protected}/skills/",               # mv 移入
+        f"touch {protected}/skills/flag.txt",               # touch
+        f"chmod 755 {protected}/skills/SKILL.md",           # chmod
+    )
+    for cmd in cases:
+        r = check_command(cmd)
+        assert r.blocked, cmd
+        assert r.category == "self_modify", cmd
+
+
+def test_readonly_forms_with_protected_path_allowed(tmp_path):
+    """只读/查询形态继续放行（即使文本含保护路径）。"""
+    protected = str(tmp_path / "protected")
+    for cmd in (
+        f"ls -la {protected}",
+        f"sed -n '1,20p' {protected}/x.py",
+        f"grep -rn 'foo' {protected}/",
+        f"head -5 {protected}/x.py",
+        f"tail -5 {protected}/x.py",
+        f"find {protected} -name '*.py'",
+        f"cat {protected}/a.txt > /tmp/out.txt",   # 读保护 + 重定向写出（非保护）→ 放行
+        f"cat {protected}/a.txt | grep x",         # 管道只读
+    ):
+        r = check_command(cmd)
+        assert not r.blocked, cmd
+
+
+def test_cd_protected_relative_write_blocked(tmp_path):
+    """cd 进保护目录后的相对写（重定向/文件操作数）仍拦。"""
+    protected = str(tmp_path / "protected")
+    set_flow_mode("business")
+    for cmd in (
+        f"cd {protected} && echo x > out.txt",
+        f"cd {protected} && rm -f x.py",
+        f"cd {protected} && sed -i 's/a/b/' x.py",
+        f"cd {protected} && cp /tmp/src.py x.py",
+    ):
+        r = check_command(cmd)
+        assert r.blocked, cmd
+        assert r.category == "self_modify", cmd
+
+
+def test_cd_unprotected_relative_write_allowed(tmp_path):
+    """cd 进非保护目录后的相对写放行（无误伤）。"""
+    t = str(tmp_path)
+    for cmd in (
+        f"cd {t} && echo x > out.txt",
+        f"cd {t} && cp {FRAMEWORK_SRC}/shepherd/tools/skill_manage.py ./copy.py",
+    ):
+        r = check_command(cmd)
+        assert not r.blocked, cmd
+
+
+def test_python_code_exec_write_protected_still_blocked(tmp_path):
+    """python -c 写保护目录仍拦（代码执行保留文本兜底）。"""
+    protected = str(tmp_path / "protected")
+    set_flow_mode("business")
+    r = check_command(f'python -c "open(\'{protected}/x.py\',\'w\').write(\'x\')"')
+    assert r.blocked and r.category == "self_modify"
+
+
 # ── 自我修改 · Self-modification (by flow mode) ─────────────────────
 
 

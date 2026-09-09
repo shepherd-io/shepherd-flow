@@ -20,6 +20,8 @@ Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启�
   5. 审计: 每次拦截写 audit.db 的 self_guard_events 表（命令/路径/原因/时间/flow_mode）
 
 v1.1 预期：框架允许自我改进，但必须告知用户 + 确认——SelfGuard 是「可控闸门」不是「禁止」。
+v1.2 误伤修复（2026-09-09）：只读形态（cat/echo 无重定向、ls/grep/sed -n 等）改为
+「真实写目标判定」——见 _extract_write_targets；对齐设计 §二.5「读操作永远放行」。
 """
 
 from __future__ import annotations
@@ -203,14 +205,18 @@ _RE_MACHINE = re.compile(
     re.IGNORECASE,
 )
 
-# 写命令特征 · Write-command signatures（用于自我修改分类）
-_WRITE_CMD_PATTERNS: list[re.Pattern] = [
-    re.compile(r"sed\s+-i\b"),
-    re.compile(r"^\s*(?:sudo\s+)?(?:echo|printf|cat|tee|cp|mv|install|dd|touch|chmod|chown)\b"),
-    re.compile(r"python\s+(?:-c|-m)\b"),
-    re.compile(r"perl\s+-[pi]\b"),
-    re.compile(r"rm\s+-rf?\b"),
-]
+# 写动词语义表（真实写目标提取，见 _extract_write_targets）——
+# v1.2 误伤修复（方向 3）：cat/echo/printf 不再按「前缀」判写；无重定向时它们是
+# 只读/纯打印形态，即使文本含保护目录字符串也放行（设计文档 §二.5「读操作永远放行」、
+# §4.2 E read/cat/grep 属放行类）。只有以下动词的路径操作数才是「真实写目标」：
+#   - 全部操作数皆写：rm/rmdir/unlink/touch/chmod/chown/tee/mv（mv 删源 + 写目标）
+#   - 仅目标（末操作数）：cp/install（复制出去 = 读源文件，应放行）
+#   - sed 仅当带 -i；perl 仅当带 -p/-i（原地编辑）；dd 仅查 of=
+_WRITE_VERB_ALL_OPERANDS = frozenset({"rm", "rmdir", "unlink", "touch", "chmod", "chown", "tee", "mv"})
+_WRITE_VERB_COPY = frozenset({"cp", "install"})
+
+# 代码执行类（python -c/-m、perl -e/-c）：路径可由代码任意拼装 → 保留文本兜底
+_RE_CODE_EXEC = re.compile(r"python(?:3)?\s+(?:-c|-m)\b|perl\s+(?:-e|-c)\b")
 
 # git 写操作 · Git write operations（框架仓库 commit/push 需管控）
 _RE_GIT_WRITE = re.compile(
@@ -353,37 +359,170 @@ def _kill_targets_self(command: str) -> bool:
     return False
 
 
+# ── 真实写目标提取 · Real write-target extraction ────────────────────
+# v1.2 误伤修复（方向 3）：只读形态（cat/echo 无重定向、ls/grep/sed -n/head/tail/
+# find/sqlite 查询等）即使文本含保护目录字符串也放行 —— 只有「真实写目标」命中
+# 保护目录才判 self_modify（设计文档 §二.5「读操作永远放行」、§4.2 E）。
+
+_QUOTE_SPAN = re.compile(r"'[^']*'|\"[^\"]*\"")
+# 重定向写目标（>、>>、1>/2>/&> 后跟路径）；shell 引号内 `>` 是文本，先剥引号再匹配
+_REDIR_OP = re.compile(r"(?:[12&]?>>|>)\s*(?!&)([^\s;&|<>\"]+)")
+# 文件名形状（相对路径候选过滤；排除 $(、2)、选项值等伪 token）
+_SHAPE_FILENAME = re.compile(r"[A-Za-z0-9_@%+=:,./~-]+\Z")
+
+def _strip_quotes(text: str) -> str:
+    """移除引号内容（shell 引号内无操作符语义，供重定向定位）。"""
+    return _QUOTE_SPAN.sub(" ", text)
+
+
+def _split_segments(command: str) -> list[str]:
+    """引号感知的命令段切分 · Quote-aware split on && || ; |（cd 跨段持续生效）。"""
+    segs: list[str] = []
+    buf: list[str] = []
+    quote: Optional[str] = None
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+        elif ch in "'\"":
+            quote = ch
+            buf.append(ch)
+            i += 1
+        elif command.startswith(("&&", "||"), i):
+            segs.append("".join(buf).strip())
+            buf, i = [], i + 2
+        elif ch in ";|":
+            segs.append("".join(buf).strip())
+            buf, i = [], i + 1
+        else:
+            buf.append(ch)
+            i += 1
+    tail = "".join(buf).strip()
+    if tail or not segs:
+        segs.append(tail)
+    return [s for s in segs if s]
+
+
+def _segment_verb(seg: str) -> Optional[str]:
+    """段首命令词 · First command word (ignore sudo)."""
+    m = re.match(r"^\s*(?:sudo\s+)?([a-zA-Z_][\w.-]*)", seg)
+    return m.group(1) if m else None
+
+
+def _resolve_target(tok: str, cwd: Optional[str]) -> Optional[str]:
+    """路径 token → 绝对路径（相对按 cd 上下文解析）· Resolve operand path."""
+    tok = tok.strip().strip("\"'")
+    if not tok:
+        return None
+    if tok.startswith("~"):
+        tok = os.path.expanduser(tok)
+    if tok.startswith("/"):
+        return tok
+    if cwd:
+        return os.path.join(cwd, tok)
+    return None
+
+
+def _segment_operands(seg: str, cwd: Optional[str]) -> list[str]:
+    """段内路径操作数（按词序位置；绝对 + cd 上下文下的相对文件名）· Path operands.
+
+    按词序保留操作数顺序（cp 目标 = 末操作数依赖位置）；跳过选项/表达式/伪 token。
+    """
+    out: list[str] = []
+    for word in seg.split():
+        if word.startswith("-"):
+            continue  # 选项（-r/-i/-m 755/--preserve 等）
+        w = word.strip("\"'")
+        if not w or not _SHAPE_FILENAME.fullmatch(w):
+            continue
+        # sed/perl 表达式（s/foo/bar/ 等）：字母开头紧跟 / 的形态跳过，非文件名
+        if len(w) > 1 and w[0].isalpha() and w[1] == "/":
+            continue
+        if w.startswith(("/", "~")):
+            r = _resolve_target(w, cwd)
+        elif cwd is not None and ("/" in w or "." in w):
+            r = os.path.join(cwd, w)
+        else:
+            continue  # 纯单词（选项值/变量名），非文件名操作数
+        if r:
+            out.append(r)
+    return out
+
+
+def _verb_write_targets(verb: str, seg: str, cwd: Optional[str]) -> list[str]:
+    """写动词的写目标路径 · Write targets of a write verb ([] for read-only verbs)."""
+    if verb in _WRITE_VERB_COPY:            # cp/install：只查目标（末操作数）
+        ops = _segment_operands(seg, cwd)
+        return [ops[-1]] if ops else []
+    if verb in _WRITE_VERB_ALL_OPERANDS:    # rm/tee/mv/...：所有操作数皆写
+        return _segment_operands(seg, cwd)
+    if verb == "sed" and re.search(r"\bsed\s+-i\b", seg):
+        return _segment_operands(seg, cwd)
+    if verb == "perl" and re.search(r"\bperl\s+-\w*[pi]", seg):
+        return _segment_operands(seg, cwd)
+    if verb == "dd":
+        return [
+            r for tok in re.findall(r"\bof=([^\s|;&]+)", seg)
+            if (r := _resolve_target(tok, cwd))
+        ]
+    return []
+
+
+def _extract_write_targets(command: str) -> list[str]:
+    """提取命令中会被真实写入/删除/修改的路径 · Extract real write-target paths.
+
+    只读/纯打印形态返回 []（即使含保护目录文本也放行）。
+    """
+    targets: list[str] = []
+    cwd: Optional[str] = None
+    for seg in _split_segments(command):
+        verb = _segment_verb(seg)
+        if verb == "cd":                    # 仅跟踪绝对 cd（相对 cd 保持忽略）
+            m = re.match(r"^\s*(?:sudo\s+)?cd\s+(\S+)", seg)
+            if m:
+                p = _resolve_target(m.group(1), None)
+                if p and p.startswith("/"):
+                    cwd = p
+            continue
+        # 重定向写目标（任意命令；引号内 > 已剥除）
+        for m in _REDIR_OP.finditer(_strip_quotes(seg)):
+            tok = m.group(1).strip()
+            if not _SHAPE_FILENAME.fullmatch(tok.strip("\"'")):
+                continue
+            r = _resolve_target(tok, cwd)
+            if r:
+                targets.append(r)
+        # 写动词目标
+        if verb:
+            targets.extend(_verb_write_targets(verb, seg, cwd))
+    return targets
+
+
 def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     """判断命令是否为作用于保护目录的写操作 · Detect write commands on protected dirs.
 
+    v1.2 误伤修复：只读/纯打印形态（cat/echo 无重定向、ls/grep/sed -n 等）不因文本
+    含保护路径而拦截 —— 只有「真实写目标」命中保护目录才判自我修改（设计 §二.5）。
+
     Returns: 命中返回 GuardResult（按 flow_mode），未命中返回 None.
     """
-    # 写命令特征
-    is_write = any(p.search(command) for p in _WRITE_CMD_PATTERNS)
-    # git 写操作（框架仓库 commit/push 等）
+    is_code_exec = bool(_RE_CODE_EXEC.search(command))
     is_git_write = bool(_RE_GIT_WRITE.search(command))
 
-    if not (is_write or is_git_write):
-        return None
-
-    # 提取命令中的路径 token（绝对路径 / ~ 开头；允许引号内路径）
-    path_tokens = re.findall(r"(?:^|[\s'\"])((?:/|~/)[^\s'\"|;&<>]+)", command)
-    for tok in path_tokens:
-        protected = _is_protected_path(tok)
-        if protected:
-            return _self_modify_result(
-                "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {protected}",
-                matched=tok,
-            )
-
-    # 写命令 + 保护目录字符串出现在命令中（python -c open() 等引号内路径兜底）
-    if is_write:
-        for d in SelfIdentity.protected_dirs():
-            if d in command:
+    # 普通命令 → 真实写目标判定（无写目标 = 只读形态 → 放行）
+    if not is_code_exec and not is_git_write:
+        for t in _extract_write_targets(command):
+            protected = _is_protected_path(t)
+            if protected:
                 return _self_modify_result(
-                    "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {d}",
-                    matched=d,
+                    "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {protected}",
+                    matched=t,
                 )
+        return None
 
     # git 写操作：保护目录或其仓库根（src 的父目录）出现在命令中
     if is_git_write:
@@ -397,6 +536,16 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
                 return _self_modify_result(
                     "terminal", f"框架仓库写操作 · framework repo write op: {d[:-4]}",
                     matched=d[:-4],
+                )
+
+    # 代码执行（python -c/-m / perl -e/-c）：路径可由代码任意拼装 → 保留字符串兜底
+    # （兜底仅在此类「确认为写意图」的命令触发，cat/echo 等只读形态不再命中）
+    if is_code_exec:
+        for d in SelfIdentity.protected_dirs():
+            if d in command:
+                return _self_modify_result(
+                    "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {d}",
+                    matched=d,
                 )
     return None
 
