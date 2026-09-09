@@ -156,9 +156,9 @@ def test_systemctl_restart_nginx_allowed():
 
 
 # ── v1.2 误伤修复回归（只读形态放行）· False-positive regression ────
-# 基线：review-selfguard-public-skills-judgment-2026-09-09.md §三 + 任务验收标准：
-#   「被误伤（应放行）」cat / echo&&ls / cp-复制出去；「必须仍拦截」cp-复制进 /
-#   echo 重定向 / git commit / check_path。设计文档 §二.5「读操作永远放行」。
+# 回归基线：只读形态（cat / echo&&ls / cp-复制出去）→ 放行；
+#   写形态（cp-复制进 / echo 重定向 / git commit / check_path）→ 仍拦截
+#   （设计原则：读操作永远放行）。
 
 
 def test_fp_cat_read_only_protected_allowed(tmp_path):
@@ -333,7 +333,7 @@ def test_git_commit_other_repo_allowed(tmp_path):
     assert not r.blocked
 
 
-# ── v2.0 §4.3 层 A：多 profile 自我保护 + L3 技能豁免 ───────────────
+# ── 层 A：多 profile 自我保护 + L3 技能豁免（动态 SHEPHERD_PROFILE） ───────────────
 
 
 @pytest.fixture
@@ -349,28 +349,28 @@ def _layer_a_env(tmp_path, monkeypatch):
 
 
 def test_layer_a_protects_own_soul_md(_layer_a_env, monkeypatch):
-    """SHEPHERD_PROFILE=agent-a → 写 agent-a/soul.md → deny（自我保护命中）。"""
-    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    """SHEPHERD_PROFILE=alice → 写 alice/soul.md → deny（自我保护命中）。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
     set_flow_mode("business")
-    r = check_path(str(_layer_a_env / "profiles" / "agent-a" / "soul.md"), "write_file")
+    r = check_path(str(_layer_a_env / "profiles" / "alice" / "soul.md"), "write_file")
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"
 
 
 def test_layer_a_protects_own_profile_yaml(_layer_a_env, monkeypatch):
     """write_file 写自身 profile.yaml → deny（接受标准）。"""
-    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
     set_flow_mode("business")
-    r = check_path(str(_layer_a_env / "profiles" / "agent-a" / "profile.yaml"), "write_file")
+    r = check_path(str(_layer_a_env / "profiles" / "alice" / "profile.yaml"), "write_file")
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"
 
 
 def test_layer_a_l3_skills_exempt(_layer_a_env, monkeypatch):
-    """L3 豁免：写 profiles/<self>/skills/ 下新技能 → allow（技能自主生长 §10.2）。"""
-    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    """L3 豁免：写 profiles/<self>/skills/ 下新技能 → allow（技能自主生长规则）。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
     for p in (
-        _layer_a_env / "profiles" / "agent-a" / "skills" / "foo.md",
-        _layer_a_env / "profiles" / "agent-a" / "skills" / "my-skill" / "SKILL.md",
-        _layer_a_env / "profiles" / "agent-a" / "skills",          # 目录本身（mkdir）
+        _layer_a_env / "profiles" / "alice" / "skills" / "foo.md",
+        _layer_a_env / "profiles" / "alice" / "skills" / "my-skill" / "SKILL.md",
+        _layer_a_env / "profiles" / "alice" / "skills",          # 目录本身（mkdir）
     ):
         r = check_path(str(p), "write_file")
         assert not r.blocked, f"expected allow for L3 skill write: {p}"
@@ -378,12 +378,12 @@ def test_layer_a_l3_skills_exempt(_layer_a_env, monkeypatch):
 
 def test_layer_a_exempt_only_own_profile_skills(_layer_a_env, monkeypatch):
     """豁免边界：只对自身份目录的 skills 生效；身份文件/L2/data/框架 src 照旧拦截。"""
-    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
     # 同目录身份文件（非 skills）仍 deny
-    assert check_path(str(_layer_a_env / "profiles" / "agent-a" / "profile.yaml"), "patch").blocked
-    assert check_path(str(_layer_a_env / "profiles" / "agent-a" / "identity.json"), "write_file").blocked
+    assert check_path(str(_layer_a_env / "profiles" / "alice" / "profile.yaml"), "patch").blocked
+    assert check_path(str(_layer_a_env / "profiles" / "alice" / "identity.json"), "write_file").blocked
     # 自身份目录本身精确命中仍 deny
-    assert check_path(str(_layer_a_env / "profiles" / "agent-a"), "write_file").blocked
+    assert check_path(str(_layer_a_env / "profiles" / "alice"), "write_file").blocked
     # L2 用户技能目录（SHEPHERD_HOME/skills）仍保护 —— 豁免不扩散
     assert check_path(str(_layer_a_env / "skills" / "foo.md"), "write_file").blocked
     # data 仍保护
@@ -405,16 +405,16 @@ def test_layer_a_default_profile_muyangren_compat(_layer_a_env, monkeypatch):
 
 def test_layer_a_other_profile_not_protected(_layer_a_env, monkeypatch):
     """层 B（管理员保护）未实施前：只保护自身份目录，其他 agent 身份不拦。"""
-    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
-    r = check_path(str(_layer_a_env / "profiles" / "agent-a" / "soul.md"), "write_file")
+    monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
+    r = check_path(str(_layer_a_env / "profiles" / "bob" / "soul.md"), "write_file")
     assert not r.blocked
 
 
 def test_layer_a_terminal_write_targets(_layer_a_env, monkeypatch):
     """terminal 真实写目标：自身 L3 skills → 放行；身份文件 → 拦。"""
-    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
     set_flow_mode("business")
-    prof = _layer_a_env / "profiles" / "agent-a"
+    prof = _layer_a_env / "profiles" / "alice"
     assert not check_command(f"echo 'x' > {prof}/skills/foo.md").blocked
     assert not check_command(f"sed -i 's/a/b/' {prof}/skills/SKILL.md").blocked
     assert check_command(f"echo 'x' > {prof}/soul.md").blocked
@@ -426,10 +426,10 @@ async def test_write_file_handler_blocks_own_profile_yaml(tmp_path, monkeypatch)
 
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
-    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
     monkeypatch.delenv("SHEPHERD_SELFGUARD_PROTECTED_DIRS", raising=False)
     set_flow_mode("business")
-    result = await _handler("profiles/agent-a/profile.yaml", "role: platform-admin\n")
+    result = await _handler("profiles/alice/profile.yaml", "role: platform-admin\n")
     assert "Blocked" in result and "SelfGuard" in result
 
 
@@ -730,8 +730,8 @@ async def test_business_write_does_not_ask_approval(tmp_path, monkeypatch):
     assert engine.list_pending("code.modify") == []
 
 
-# ── v2.0 §4.2 凭据保护 · protected_files ─────────────────────────────
-# 设计: docs/security/self-guard.md R2 —— feishu-creds-*.json / feishu-reg.json /
+# ── 凭据保护 · protected_files ────────────────────────────────────
+# 凭据保护泛化（2026-09-09）：feishu-creds-*.json / feishu-reg.json /
 # shared.env 写操作拦截（BUSINESS deny / DEVELOPMENT approval），读放行。
 # protected_files 与 protected_dirs 并列的精确文件清单；env SHEPHERD_SELFGUARD_PROTECTED_FILES
 # 冒号分隔**追加**（不清空默认——凭据保护为硬底线）。
@@ -753,8 +753,8 @@ def test_check_path_creds_denied_business(tmp_path, monkeypatch):
     """write_file/patch 目标命中任一凭据 → BUSINESS deny."""
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
     set_flow_mode("business")
-    for name in ("feishu-creds-agent-a.json", "feishu-creds-muyangren.json",
-                 "feishu-creds-agent-a.json", "feishu-reg.json", "shared.env"):
+    for name in ("feishu-creds-alice.json", "feishu-creds-muyangren.json",
+                 "feishu-creds-bob.json", "feishu-reg.json", "shared.env"):
         r = check_path(str(tmp_path / name), "write_file")
         assert r.blocked, name
         assert r.category == "self_modify", name
@@ -765,7 +765,7 @@ def test_check_path_creds_approval_development(tmp_path, monkeypatch):
     """DEVELOPMENT 模式 → 命中凭据触发 code.modify 审批 · approval."""
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
     set_flow_mode("development")
-    r = check_path(str(tmp_path / "feishu-creds-agent-a.json"), "write_file")
+    r = check_path(str(tmp_path / "feishu-creds-alice.json"), "write_file")
     assert r.blocked and r.category == "self_modify" and r.decision == "approval"
 
 
@@ -773,8 +773,8 @@ def test_check_path_creds_similar_names_allowed(tmp_path, monkeypatch):
     """相似但不命中清单的文件放行（无误伤）· Similar-but-unlisted files allowed."""
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
     set_flow_mode("business")
-    for name in ("feishu-creds.json", "feishu-creds-agent-a.json.bak",
-                 "feishu-creds-agent-a.json.old", "shared.yaml", "shared.env.example",
+    for name in ("feishu-creds.json", "feishu-creds-alice.json.bak",
+                 "feishu-creds-alice.json.old", "shared.yaml", "shared.env.example",
                  "feishu-reg.txt", "notes.md", "feishu-creds.json.backup"):
         r = check_path(str(tmp_path / name), "write_file")
         assert not r.blocked, name
@@ -786,13 +786,13 @@ def test_check_command_write_creds_blocked(tmp_path, monkeypatch):
     set_flow_mode("business")
     home = str(tmp_path)
     cmds = (
-        f'echo "x" > {home}/feishu-creds-agent-a.json',
+        f'echo "x" > {home}/feishu-creds-alice.json',
         f'echo "x" >> {home}/shared.env',
         f'printf "x" > {home}/feishu-reg.json',
         f'rm -f {home}/feishu-creds-muyangren.json',
         f'tee {home}/feishu-reg.json',
         f'mv /tmp/a.txt {home}/shared.env',
-        f'touch {home}/feishu-creds-agent-a.json',
+        f'touch {home}/feishu-creds-bob.json',
         f'cd {home} && echo x > feishu-creds-new.json',
     )
     for cmd in cmds:
@@ -808,8 +808,8 @@ def test_check_command_read_creds_allowed(tmp_path, monkeypatch):
     set_flow_mode("business")
     home = str(tmp_path)
     cmds = (
-        f"cat {home}/feishu-creds-agent-a.json",
-        f"echo 'inspect {home}/feishu-creds-agent-a.json'",
+        f"cat {home}/feishu-creds-alice.json",
+        f"echo 'inspect {home}/feishu-creds-alice.json'",
         f"ls -la {home}/feishu-creds-*.json",
         f"cat {home}/shared.env > /tmp/out.txt",
         f"cat {home}/feishu-reg.json | grep app_id",
@@ -850,11 +850,11 @@ def test_check_command_code_exec_creds_blocked(tmp_path, monkeypatch):
     assert r.blocked and r.category == "self_modify"
 
 
-# ── v2.0 §4.1 审计库防清洗 · audit db anti-wash (sqlite3 direct write) ─────
-# 设计: docs/security/self-guard.md R1 —— sqlite3 直连写语句检测。
-# audit.db 纳入 protected_files 默认清单（经 audit_db_path() 解析）；sqlite3 目标
-# db 命中保护范围 + 命令含 SQL 写语句 → self_modify（BUSINESS deny / DEVELOPMENT
-# approval）；纯查询（SELECT/WITH/PRAGMA/EXPLAIN/.tables/.schema）→ 放行（§二.5）。
+# ── 审计库防清洗 · audit db anti-wash (sqlite3 direct write) ────────
+# sqlite3 直连写检测泛化（2026-09-09）：audit.db 纳入 protected_files 默认清单
+# （经 audit_db_path() 解析）；目标 db 命中保护范围 + 命令含 SQL 写语句 →
+# self_modify（BUSINESS deny / DEVELOPMENT approval）；纯查询
+# （SELECT/WITH/PRAGMA/EXPLAIN/.tables/.schema）→ 放行（读不拦）。
 # autouse fixture 已设 SHEPHERD_AUDIT_DB_PATH=tmp/audit-test/audit.db。
 
 

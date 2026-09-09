@@ -21,21 +21,21 @@ Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启�
 
 v1.1 预期：框架允许自我改进，但必须告知用户 + 确认——SelfGuard 是「可控闸门」不是「禁止」。
 v1.2 误伤修复（2026-09-09）：只读形态（cat/echo 无重定向、ls/grep/sed -n 等）改为
-「真实写目标判定」——见 _extract_write_targets；对齐设计 §二.5「读操作永远放行」。
-v2.0 凭据保护（§4.2 R2，2026-09-09）：新增 protected_files（精确文件清单机制，与
+「真实写目标判定」——见 _extract_write_targets；设计原则：读操作永远放行（reads always allowed）。
+v2.0 凭据保护（2026-09-09）：新增 protected_files（精确文件清单机制，与
 protected_dirs 并列）。默认保护 <SHEPHERD_HOME> 下的飞书凭据/密钥类文件
 （feishu-creds-*.json / feishu-reg.json / shared.env），env SHEPHERD_SELFGUARD_PROTECTED_FILES
 冒号分隔**追加**（只增不减，凭据为硬底线）。读操作仍放行——gateway 启动 Python
 内部读凭据不经工具层，天然不受影响。
-v2.0 §4.3 层 A 多 profile 保护泛化（2026-09-09）：_default_protected_dirs 的 profile 项
-动态化 —— get_profile_dir(SHEPHERD_PROFILE)，每个 agent 运行时保护自己的身份目录
-（agent-a 保护 agent-a，agent-b保护agent-b）；豁免 L3 私有技能区 profiles/<self>/skills/ 的写入
-（技能自主生长 §10.2，write_file/patch/terminal 真实写目标均生效）。
-v2.0 §4.1 审计库防清洗（2026-09-09）：audit.db 纳入 protected_files 默认清单
+v2.0 层 A 多 profile 保护泛化（2026-09-09）：_default_protected_dirs 的 profile 项
+动态化 —— get_profile_dir(SHEPHERD_PROFILE)，每个 agent 运行时保护自身 profile 目录
+（each agent protects its own profile dir at runtime）；豁免 L3 私有技能区 profiles/<self>/skills/ 的写入
+（技能自主生长规则，write_file/patch/terminal 真实写目标均生效）。
+v2.0 审计库防清洗（2026-09-09）：audit.db 纳入 protected_files 默认清单
 （经 audit_db_path() 解析，SHEPHERD_AUDIT_DB_PATH 可覆盖）+ sqlite3 直连写检测
 ——sqlite3 不是写动词，其 db 参数不会被 _extract_write_targets 提取；现按
 「目标 db 命中保护范围 + 命令文本含 SQL 写语句 → self_modify」拦截，纯查询放行
-（读不拦，§二.5）。已知残留：SQL 由文件重定向（< file）注入时文本无关键字，
+（读不拦）。已知残留：SQL 由文件重定向（< file）注入时文本无关键字，
 本层不拦（后续加固方向）。
 """
 
@@ -160,8 +160,8 @@ class SelfIdentity:
     def _default_protected_dirs(cls) -> list[str]:
         """默认保护目录 · Default protected dirs (via paths resolver, 可被 SHEPHERD_HOME/FLOW_HOME 重定向).
 
-        v2.0 §4.3 层 A：profile 项动态化 —— 每个 agent 运行时保护自己的身份目录
-        （agent-a 保护 agent-a，agent-b保护agent-b）。skills 子目录豁免见 _is_protected_path。
+        v2.0 层 A：profile 项动态化 —— 每个 agent 运行时保护自身 profile 目录
+        （each agent protects its own profile dir at runtime）。skills 子目录豁免见 _is_protected_path。
         """
         return [
             os.path.join(get_framework_root(), "src"),      # 框架源码
@@ -192,7 +192,7 @@ class SelfIdentity:
           - <home>/feishu-creds-*.json   全部 profile 的飞书应用凭据（通配覆盖所有 profile）
           - <home>/feishu-reg.json       飞书应用注册信息
           - <home>/shared.env            共享密钥
-          - audit_db_path()              审计库（§4.1 R1；SHEPHERD_AUDIT_DB_PATH 或
+          - audit_db_path()              审计库（SHEPHERD_AUDIT_DB_PATH 或
                                           ~/.shepherd/data/audit.db——用运行时解析，勿硬编码）。
                                          文件级语义统一：即便未来 audit.db 移出 data 仍受保护。
         """
@@ -209,7 +209,7 @@ class SelfIdentity:
         """受保护文件清单（默认 + env 追加）· Protected file list (defaults + env append).
 
         与 protected_dirs（env 覆盖）不同：SHEPHERD_SELFGUARD_PROTECTED_FILES 是**追加**——
-        凭据保护为硬底线，env 只可增不可删（设计 v2.0 §4.2）。
+        凭据保护为硬底线，env 只可增不可删。
         """
         files = cls._default_protected_files()
         env = os.environ.get("SHEPHERD_SELFGUARD_PROTECTED_FILES", "")
@@ -276,8 +276,8 @@ _RE_MACHINE = re.compile(
 
 # 写动词语义表（真实写目标提取，见 _extract_write_targets）——
 # v1.2 误伤修复（方向 3）：cat/echo/printf 不再按「前缀」判写；无重定向时它们是
-# 只读/纯打印形态，即使文本含保护目录字符串也放行（设计文档 §二.5「读操作永远放行」、
-# §4.2 E read/cat/grep 属放行类）。只有以下动词的路径操作数才是「真实写目标」：
+# 只读/纯打印形态，即使文本含保护目录字符串也放行（设计原则：读操作永远放行；
+# read/cat/grep 等只读命令属放行类）。只有以下动词的路径操作数才是「真实写目标」：
 #   - 全部操作数皆写：rm/rmdir/unlink/touch/chmod/chown/tee/mv（mv 删源 + 写目标）
 #   - 仅目标（末操作数）：cp/install（复制出去 = 读源文件，应放行）
 #   - sed 仅当带 -i；perl 仅当带 -p/-i（原地编辑）；dd 仅查 of=
@@ -299,11 +299,11 @@ _RE_ENCODING = re.compile(
     re.IGNORECASE,
 )
 
-# ── sqlite3 直连写检测 · sqlite3 direct-write detection (v2.0 §4.1 R1) ──
+# ── sqlite3 直连写检测 · sqlite3 direct-write detection (v2.0) ──
 # sqlite3 不是写动词（不在 _WRITE_VERB_* 集），其 db 参数不会被 _extract_write_targets
 # 提取 → 曾可无痕清洗审计库。检测规则：目标 db 命中保护范围 + 命令全文含 SQL 写语句
 # 关键字 → self_modify（按 flow_mode deny/approval）；纯查询（SELECT/WITH/PRAGMA/
-# EXPLAIN/.tables/.schema 等）→ 放行（读不拦，§二.5）。全文扫描覆盖 SQL 的多种
+# EXPLAIN/.tables/.schema 等）→ 放行（读不拦）。全文扫描覆盖 SQL 的多种
 # 注入形态：`sqlite3 <db> "SQL"` / `echo "SQL" | sqlite3 <db>` / here-string /
 # heredoc —— 命令文本含关键字即可命中，勿过度解析 SQL。
 _RE_SQLITE3 = re.compile(r"\bsqlite3\b")
@@ -330,8 +330,8 @@ def _path_resolve(path: str) -> Optional[Path]:
             return None
 
 
-# 层 A 豁免子目录 · Layer-A exempt subdir under own profile dir (v2.0 §4.3):
-# profiles/<self>/skills/ 是 L3 私有技能自主生长区 —— 写入放行（设计 §10.2「生长
+# 层 A 豁免子目录 · Layer-A exempt subdir under own profile dir (v2.0):
+# profiles/<self>/skills/ 是 L3 私有技能自主生长区 —— 写入放行（技能生长规则「生长
 # 不可拦」）。豁免只对「自身份目录」生效，框架 src / L2 技能 / data 不受影响。
 _L3_SKILLS_SUBDIR = "skills"
 
@@ -339,7 +339,7 @@ _L3_SKILLS_SUBDIR = "skills"
 def _is_protected_path(path: str) -> Optional[str]:
     """判断路径是否命中保护目录 · Check if path is under any protected dir.
 
-    v2.0 §4.3 层 A 豁免：命中自身份目录且目标位于 <profile>/skills/ 下（L3 私有
+    v2.0 层 A 豁免：命中自身份目录且目标位于 <profile>/skills/ 下（L3 私有
     技能生长区）→ 视为未命中（放行）。write_file/patch/terminal 真实写目标统一
     走本函数 → 豁免对三者一致生效。
 
@@ -538,7 +538,7 @@ def _kill_targets_self(command: str) -> bool:
 # ── 真实写目标提取 · Real write-target extraction ────────────────────
 # v1.2 误伤修复（方向 3）：只读形态（cat/echo 无重定向、ls/grep/sed -n/head/tail/
 # find/sqlite 查询等）即使文本含保护目录字符串也放行 —— 只有「真实写目标」命中
-# 保护目录才判 self_modify（设计文档 §二.5「读操作永远放行」、§4.2 E）。
+# 保护目录才判 self_modify（设计原则：读操作永远放行；只读命令属放行类）。
 
 _QUOTE_SPAN = re.compile(r"'[^']*'|\"[^\"]*\"")
 # 重定向写目标（>、>>、1>/2>/&> 后跟路径）；shell 引号内 `>` 是文本，先剥引号再匹配
@@ -769,7 +769,7 @@ def _sqlite3_db_protected(db: str, cwd: Optional[str]) -> Optional[str]:
 def _seg_is_sqlite3_cmd(seg: str) -> bool:
     """段是否以 sqlite3 命令开头 · Does the segment start with a sqlite3 command?
 
-    防误伤（v1.2 教训 §二.5「读永远放行」）：`echo sqlite3 audit.db "DELETE..."`
+    防误伤（v1.2 教训：读永远放行）：`echo sqlite3 audit.db "DELETE..."`
     这类打印/叙述形态不执行 sqlite3 → 不检测。仅当段首命令本身是 sqlite3
     （含 sudo 前缀 / 绝对路径 /usr/bin/sqlite3 形态）才进入直连写检测。
     """
@@ -783,7 +783,7 @@ def _seg_is_sqlite3_cmd(seg: str) -> bool:
 
 
 def _sqlite3_write_hit(command: str) -> Optional[str]:
-    """sqlite3 直连写检测 · sqlite3 direct-write detection (v2.0 §4.1 R1).
+    """sqlite3 直连写检测 · sqlite3 direct-write detection (v2.0).
 
     目标 db 命中保护范围（protected_dirs / protected_files，含裸名 basename
     兜底）+ 命令全文含 SQL 写语句关键字（覆盖 `sqlite3 <db> "SQL"`、管道/heredoc/
@@ -822,8 +822,8 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     """判断命令是否为作用于保护目录的写操作 · Detect write commands on protected dirs.
 
     v1.2 误伤修复：只读/纯打印形态（cat/echo 无重定向、ls/grep/sed -n 等）不因文本
-    含保护路径而拦截 —— 只有「真实写目标」命中保护目录才判自我修改（设计 §二.5）。
-    v2.0 §4.1：sqlite3 直连写检测 —— db 命中保护范围 + 命令含 SQL 写语句 → 拦
+    含保护路径而拦截 —— 只有「真实写目标」命中保护目录才判自我修改（读永远放行）。
+    v2.0：sqlite3 直连写检测 —— db 命中保护范围 + 命令含 SQL 写语句 → 拦
     （sqlite3 非写动词，db 参数不走 _extract_write_targets）。
 
     Returns: 命中返回 GuardResult（按 flow_mode），未命中返回 None.
@@ -831,7 +831,7 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     is_code_exec = bool(_RE_CODE_EXEC.search(command))
     is_git_write = bool(_RE_GIT_WRITE.search(command))
 
-    # sqlite3 直连写（v2.0 §4.1 R1）：目标 db 命中保护范围 + SQL 写语句 → 拦。
+    # sqlite3 直连写（v2.0）：目标 db 命中保护范围 + SQL 写语句 → 拦。
     # 独立于 code-exec/git 分支执行 —— 覆盖组合命令（如 `git ... && sqlite3 audit.db ...`），
     # 也避免 python -c 内嵌 sqlite3 字样被当作 CLI 调用（shlex 解析后 basename 不匹配）。
     sqlite_hit = _sqlite3_write_hit(command)
