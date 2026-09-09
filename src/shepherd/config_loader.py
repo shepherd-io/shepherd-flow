@@ -1,10 +1,17 @@
-"""配置加载器 — 四层合并 + 继承解析 + 环境变量覆盖。
+"""配置加载器 — 内置默认 + 三层合并 + 继承解析 + 环境变量覆盖。
 
-四层覆盖：
-  Layer 1: ~/.shepherd/defaults.yaml                (全局默认)
-  Layer 2: ~/.shepherd/shared.yaml                  (实例共享配置)
+层级（v2 · defaults.yaml 收敛进代码）:
+  Layer 0: DEFAULT_CONFIG                     (代码内置默认 · code-embedded defaults)
+  Layer 1: ~/.shepherd/defaults.yaml          (可选文件覆盖 · 兼容旧实例，不存在则跳过)
+  Layer 2: ~/.shepherd/shared.yaml            (实例共享配置)
   Layer 3: ~/.shepherd/profiles/<id>/profile.yaml   (Profile 覆盖)
-  Layer 4: SHEPHERD_OVERRIDE_* 环境变量              (运行时覆盖)
+  Layer 4: SHEPHERD_OVERRIDE_* 环境变量        (运行时覆盖)
+
+开源红线（oss-commit-redline）：DEFAULT_CONFIG 随开源仓库分发，禁止含内部信息 —
+- 路径一律用 SHEPHERD_HOME / SHEPHERD_WORKSPACE 语义，不硬编码 /home/... 等主机路径
+- 不出现任何实例 profile 名 / 内部羊名
+- workspace.path 不设内置默认：由 shared.yaml / profile.yaml 显式提供，
+  或运行时经 paths.get_workspace_path() 解析（SHEPHERD_WORKSPACE 环境变量可覆盖）
 """
 
 from __future__ import annotations
@@ -17,27 +24,120 @@ import yaml
 from .paths import get_shepherd_home
 
 
+# ── 代码内置默认配置 ──────────────────────────────────────────
+# 来源：原 ~/.shepherd/defaults.yaml（实例文件已于配置治理时删除）。
+# 所有 Profile 未显式配置（shared/profile 层）时使用这些默认值。
+# DEFAULT_CONFIG: 原 defaults.yaml 全文，剔除内部绝对路径 workspace.path。
+DEFAULT_CONFIG: dict = {
+    # ── 提供商注册表 ──
+    # 声明所有可用的 API provider，profile 用 provider 字段引用
+    "providers": {
+        "deepseek": {
+            "type": "anthropic",
+            "base_url": "https://api.deepseek.com/anthropic",
+            "api_key_env": "SHEPHERD_API_KEY",
+        },
+        "doubao": {
+            "type": "openai_chat",
+            "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+            "api_key_env": "DOUBAO_API_KEY",
+        },
+    },
+    # ── 模型默认值 ──
+    # base_url 由 providers 注册表提供，内置默认不硬编码；
+    # profile 如需覆盖，在 profile.yaml 中显式设置 model.base_url
+    "model": {
+        "provider": "deepseek",
+        "context_length": 131072,
+        "reasoning_effort": "medium",
+        # api_key_env 不设默认值，每个 Profile 必须显式配置
+        "fallback": [],
+    },
+    # ── 运行时默认值 ──
+    "runtime": {
+        "max_turns": 20,
+        "gateway_timeout": 600,
+        "streaming": True,
+        "clarify_timeout": 300,
+        "temperature": None,       # null = 使用模型默认值
+    },
+    # ── 能力默认值 ──
+    "capabilities": {
+        "toolsets": ["file", "terminal", "web", "messaging"],
+        "disabled_tools": [],
+        "skills_dirs": ["skills/"],
+        "preload_skills": [],
+    },
+    # ── 部署默认值 ──
+    "deployment": {
+        "gateway_mode": "shared",
+        "platforms": ["feishu"],
+        "cron_enabled": False,
+    },
+    # ── 上下文默认值 ──
+    "context": {
+        "compression": {
+            "enabled": False,
+            "threshold": 0.50,
+            "target_ratio": 0.20,
+            "protect_last_n": 5,
+        },
+        "prompt_caching": {
+            "enabled": True,
+            "cache_ttl": "5m",
+        },
+    },
+    # ── 安全默认值 ──
+    "security": {
+        "approval_mode": "smart",
+        "tool_safety_level": "standard",
+        "workspace_bound": True,
+        "dangerous_tools_require_approval": True,
+        "command_allowlist": [],
+    },
+    # ── Agent 行为默认值 ──
+    # 工具调用强制规则注入 · Tool-Use enforcement injection
+    # auto:   自动检测模型族注入（GPT/Gemini/DeepSeek → 注入，Claude → 跳过）
+    # always: 所有模型强制注入
+    # never:  所有模型不注入
+    # ["gpt", "deepseek"]: 仅匹配的模型注入
+    "agent": {
+        "tool_use_enforcement": "auto",
+    },
+}
+
+
 def _resolve_base_dir(base_dir: str | None) -> str:
     """解析配置根目录：显式传入优先，否则用 SHEPHERD_HOME（默认 ~/.shepherd）。"""
     return os.path.expanduser(base_dir) if base_dir else get_shepherd_home()
 
 
+def _load_defaults_file(base: str) -> dict:
+    """加载可选 defaults.yaml 文件覆盖层；文件不存在返回空 dict。"""
+    defaults_path = os.path.join(base, "defaults.yaml")
+    if os.path.isfile(defaults_path):
+        with open(defaults_path, "r") as f:
+            return yaml.safe_load(f) or {}
+    return {}
+
+
 # ── 公开 API ──
 
 def load_profile_config(profile_id: str, base_dir: str | None = None) -> dict:
-    """四层合并加载 Profile 配置。
+    """四层合并加载 Profile 配置（内置默认 + 可选 defaults.yaml + shared + profile）。
 
     返回合并后的完整配置 dict。
-    异常: FileNotFoundError (defaults.yaml 或 profile.yaml 不存在)
+    异常: FileNotFoundError (profile.yaml 不存在)
     """
     base = _resolve_base_dir(base_dir)
 
-    defaults_path = os.path.join(base, "defaults.yaml")
-    if not os.path.isfile(defaults_path):
-        raise FileNotFoundError(f"Defaults file not found: {defaults_path}")
+    # Layer 0: 代码内置默认（defaults.yaml 收敛后，不再硬依赖实例文件）
+    merged = deepcopy(DEFAULT_CONFIG)
 
-    with open(defaults_path, "r") as f:
-        merged = yaml.safe_load(f) or {}
+    # Layer 1: 可选 defaults.yaml（兼容旧实例；存在则覆盖内置默认）
+    file_defaults = _load_defaults_file(base)
+    if file_defaults:
+        merged = _deep_merge(merged, file_defaults)
 
     # Layer 2: 实例共享配置
     shared_path = os.path.join(base, "shared.yaml")
@@ -68,13 +168,16 @@ def load_profile_config(profile_id: str, base_dir: str | None = None) -> dict:
 
 
 def load_defaults(base_dir: str | None = None) -> dict:
-    """仅加载 defaults.yaml（用于 Profile 创建时获取基线）。"""
+    """加载默认基线（Profile 创建用）：内置 DEFAULT_CONFIG + 可选 defaults.yaml 文件覆盖。
+
+    defaults.yaml 存在时以文件为准（向后兼容旧实例），缺失时返回内置默认。
+    """
     base = _resolve_base_dir(base_dir)
-    path = os.path.join(base, "defaults.yaml")
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"Defaults file not found: {path}")
-    with open(path, "r") as f:
-        return yaml.safe_load(f) or {}
+    merged = deepcopy(DEFAULT_CONFIG)
+    file_defaults = _load_defaults_file(base)
+    if file_defaults:
+        merged = _deep_merge(merged, file_defaults)
+    return merged
 
 
 # ── 深度合并 ──

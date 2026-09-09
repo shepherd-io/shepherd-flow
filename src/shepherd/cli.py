@@ -177,14 +177,21 @@ async def main():
         sys.exit(1)
 
     # ── Load SOUL for ContextBuilder ──────────────
+    # SOUL.md 大写规范名优先，soul.md 小写兼容历史文件
     soul_md = ""
-    soul_path = os.path.expanduser(f"~/.shepherd/profiles/{args.profile or 'default'}/soul.md")
-    if os.path.isfile(soul_path):
-        try:
-            with open(soul_path) as f:
-                soul_md = f.read().strip()
-        except Exception:
-            pass
+    profile_dir = os.path.expanduser(
+        f"~/.shepherd/profiles/{args.profile or 'default'}"
+    )
+    for soul_name in ("SOUL.md", "soul.md"):
+        soul_path = os.path.join(profile_dir, soul_name)
+        if os.path.isfile(soul_path):
+            try:
+                with open(soul_path) as f:
+                    soul_md = f.read().strip()
+            except Exception:
+                pass
+            if soul_md:
+                break
 
     session_history = None
     sid = None

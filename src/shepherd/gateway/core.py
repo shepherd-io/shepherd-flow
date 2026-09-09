@@ -1045,6 +1045,46 @@ class _SessionRecord:
 
 
 # ═══════════════════════════════════════════════════════
+# Soul 加载辅助 · Soul loading helpers
+# ═══════════════════════════════════════════════════════
+
+def _load_soul_file(soul_path: str, profile_id: str) -> str:
+    """读取单个 soul 文件；成功返回去空白内容，失败/空内容返回空串。"""
+    try:
+        with open(soul_path, "r") as f:
+            content = f.read().strip()
+        logger.debug(
+            "ContextAssembler: loaded SOUL for %s from %s (%d chars)",
+            profile_id, soul_path, len(content),
+        )
+        return content
+    except Exception as exc:
+        logger.warning(
+            "ContextAssembler: failed to read SOUL for %s from %s: %s",
+            profile_id, soul_path, exc,
+        )
+        return ""
+
+
+def _load_profile_soul(profile_id: str) -> str:
+    """Profile 层 soul：SOUL.md（大写规范名）优先，soul.md（小写，兼容历史文件）兜底。
+
+    Framework souls (souls/{profile_id}.md) 为框架内置层，由 git 管理且规范即小写
+    {profile_id}.md —— 只对 profile 层做大小写兼容。路径经 SHEPHERD_HOME 解析。
+    """
+    from shepherd.paths import get_profile_dir
+
+    profile_dir = get_profile_dir(profile_id)
+    for name in ("SOUL.md", "soul.md"):
+        path = os.path.join(profile_dir, name)
+        if os.path.isfile(path):
+            content = _load_soul_file(path, profile_id)
+            if content:
+                return content
+    return ""
+
+
+# ═══════════════════════════════════════════════════════
 # ContextAssembler
 # ═══════════════════════════════════════════════════════
 
@@ -1102,31 +1142,16 @@ class ContextAssembler:
                 # Load SOUL — framework directory first, profile directory as fallback
                 # 框架目录优先 · Framework souls directory takes priority
                 soul_md = ""
-                _framework_soul = os.path.join(
+                _framework_soul = os.path.abspath(os.path.join(
                     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))),
                     "souls", f"{profile_id}.md",
-                )
-                # Resolve to absolute (handles .. in path)
-                _framework_soul = os.path.abspath(_framework_soul)
-                _profile_soul = os.path.expanduser(
-                    f"~/.shepherd/profiles/{profile_id}/soul.md"
-                )
-
-                for soul_path in (_framework_soul, _profile_soul):
-                    if os.path.isfile(soul_path):
-                        try:
-                            with open(soul_path, "r") as f:
-                                soul_md = f.read().strip()
-                            logger.debug(
-                                "ContextAssembler: loaded SOUL for %s from %s (%d chars)",
-                                profile_id, soul_path, len(soul_md),
-                            )
-                            break  # First match wins
-                        except Exception as exc:
-                            logger.warning(
-                                "ContextAssembler: failed to read SOUL for %s from %s: %s",
-                                profile_id, soul_path, exc,
-                            )
+                ))
+                if os.path.isfile(_framework_soul):
+                    soul_md = _load_soul_file(_framework_soul, profile_id)
+                if not soul_md:
+                    # Profile 层 — SOUL.md 大写规范优先，soul.md 小写兜底
+                    # Profile layer — uppercase SOUL.md first, lowercase soul.md legacy fallback
+                    soul_md = _load_profile_soul(profile_id)
 
                 ctx = await self.context_builder.build(
                     soul_md=soul_md,
