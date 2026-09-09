@@ -181,7 +181,7 @@ class TestCLIStatusReporter:
         reporter.tool_called("web_search", {"query": "python"})
         output = stream.getvalue()
         assert "🔧" in output
-        assert "web" in output  # 2-char label
+        assert "web_search" in output  # en label = emoji + original tool name
         assert "python" in output  # arg preview
 
     def test_response_ready(self, reporter, stream):
@@ -590,7 +590,7 @@ class TestToolMultiActionPreview:
         r.tool_called("db_query", {"db": "flow", "sql": "SELECT 1"})
         out = stream.getvalue()
         # SELECT 1 无 FROM → 回退：折叠 SQL 前 40 字符
-        assert "db: flow.db · SELECT 1" in out
+        assert "🗄️ db_query: flow.db · SELECT 1" in out
 
     def test_db_query_zh_done_shows_db_and_target(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
@@ -653,20 +653,20 @@ class TestToolMultiActionPreview:
         r.tool_called("skill_publish", {"action": "create", "name": "my-skill",
                                         "content": "很长的技能正文"})
         out = stream.getvalue()
-        assert "📤 技能: ✨ 创建 my-skill" in out
+        assert "✨ 技能: 创建 my-skill" in out
         assert "技能正文" not in out    # content 不贴进预览
 
     def test_skill_publish_zh_patch(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("skill_publish", {"action": "patch", "name": "my-skill", "content": "x"})
         out = stream.getvalue()
-        assert "📤 技能: ⬆️ 更新 my-skill" in out
+        assert "⬆️ 技能: 更新 my-skill" in out
 
     def test_skill_publish_zh_archive(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("skill_publish", {"action": "archive", "name": "old-skill", "content": "x"})
         out = stream.getvalue()
-        assert "📤 技能: 💾 备份 old-skill" in out
+        assert "💾 技能: 备份 old-skill" in out
 
     def test_skill_publish_en_branches(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
@@ -674,18 +674,18 @@ class TestToolMultiActionPreview:
         r.tool_called("skill_publish", {"action": "patch", "name": "my-skill", "content": "x"})
         r.tool_called("skill_publish", {"action": "archive", "name": "old-skill", "content": "x"})
         out = stream.getvalue()
-        assert "skill: publish my-skill" in out
-        assert "skill: update my-skill" in out
-        assert "skill: archive old-skill" in out
+        assert "📤 skill_publish: publish my-skill" in out
+        assert "📤 skill_publish: update my-skill" in out
+        assert "📤 skill_publish: archive old-skill" in out
 
     # ── 边界回退 ──────────────────────────────────────────────
 
     def test_skill_publish_missing_name_no_crash(self, stream):
-        # 分支模板缺 name（KeyError）→ 回退通用扫描不崩溃
+        # 分支模板缺 name（KeyError）→ 回退通用扫描不崩溃；label 仍取动作动态值
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("skill_publish", {"action": "create"})
         out = stream.getvalue()
-        assert "📤 技能" in out
+        assert "✨ 技能" in out
 
     def test_skill_publish_unknown_action_no_crash(self, stream):
         # 未知 action 无二级模板 → 回退通用扫描不崩溃
@@ -714,18 +714,31 @@ class TestToolMultiActionPreview:
         lm_zh = LocaleManager("zh")
         lm_en = LocaleManager("en")
         assert lm_zh.t("tool.label.db_query") == "🗄️ 数据库"
-        assert lm_en.t("tool.label.db_query") == "db"
+        assert lm_en.t("tool.label.db_query") == "🗄️ db_query"
         assert lm_zh.t("tool.label.skill_publish") == "📤 技能"
-        assert lm_en.t("tool.label.skill_publish") == "skill"
+        assert lm_en.t("tool.label.skill_publish") == "📤 skill_publish"
+
+    def test_action_label_keys_exist(self):
+        lm_zh = LocaleManager("zh")
+        lm_en = LocaleManager("en")
+        # 动作动态 label：动作图标替换工具图标（skill_publish 三动作）
+        assert lm_zh.t("tool.action_label.skill_publish.create") == "✨ 技能"
+        assert lm_zh.t("tool.action_label.skill_publish.patch") == "⬆️ 技能"
+        assert lm_zh.t("tool.action_label.skill_publish.archive") == "💾 技能"
+        # en 不追求动作动态，值 = label 完整值（📤 skill_publish）
+        assert lm_en.t("tool.action_label.skill_publish.create") == "📤 skill_publish"
+        assert lm_en.t("tool.action_label.skill_publish.patch") == "📤 skill_publish"
+        assert lm_en.t("tool.action_label.skill_publish.archive") == "📤 skill_publish"
 
     def test_multi_action_keys_exist(self):
         lm_zh = LocaleManager("zh")
         lm_en = LocaleManager("en")
         # db_query 的 arg 预览已由 status.py 代码分支生成（{db}.db · {查询对象}），
         # 不再使用 tool.action.db_query 模板 → locales 无该 key（code branch wins）
-        assert lm_zh.t("tool.action.skill_publish.create") == "✨ 创建 {name}"
-        assert lm_zh.t("tool.action.skill_publish.patch") == "⬆️ 更新 {name}"
-        assert lm_zh.t("tool.action.skill_publish.archive") == "💾 备份 {name}"
+        # skill_publish action 模板已去图标（图标移到 action_label）→ 纯动词短语
+        assert lm_zh.t("tool.action.skill_publish.create") == "创建 {name}"
+        assert lm_zh.t("tool.action.skill_publish.patch") == "更新 {name}"
+        assert lm_zh.t("tool.action.skill_publish.archive") == "备份 {name}"
         assert lm_en.t("tool.action.skill_publish.create") == "publish {name}"
         assert lm_en.t("tool.action.skill_publish.patch") == "update {name}"
         assert lm_en.t("tool.action.skill_publish.archive") == "archive {name}"
@@ -1080,4 +1093,4 @@ class TestArgPreviewFriendlyList:
         lm_zh = LocaleManager("zh")
         lm_en = LocaleManager("en")
         assert lm_zh.t("tool.label.todo") == "📋 待办"
-        assert lm_en.t("tool.label.todo") == "todo"
+        assert lm_en.t("tool.label.todo") == "📋 todo"

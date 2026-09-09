@@ -69,6 +69,11 @@ tool:
     story_complete: "✅ 需求"
     story_archive: "🗂️ 需求"
     todo: "📋 待办"
+  action_label:                         # 动作动态 label（动作图标替换工具图标）· action-specific labels
+    skill_publish:
+      create: "✨ 技能"
+      patch: "⬆️ 技能"
+      archive: "💾 技能"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
     story_create: "需求"
     story_delete: "需求"
@@ -92,9 +97,9 @@ tool:
     story_complete: "完成 {story_id}"
     story_archive: "归档 {story_id}"
     skill_publish:                    # 单工具多动作（按 args[action] 分支）· multi-action tool
-      create: "✨ 创建 {name}"
-      patch: "⬆️ 更新 {name}"
-      archive: "💾 备份 {name}"
+      create: "创建 {name}"
+      patch: "更新 {name}"
+      archive: "备份 {name}"
   arg_list_count: "{n} 项"                # list 参数摘要 · list arg summary
 response:
   ready: "回复就绪 ({chars} 字符)"

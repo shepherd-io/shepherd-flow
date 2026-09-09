@@ -93,12 +93,26 @@ class StatusReporter(ABC):
     def memory_retrieval(self, count: int) -> None:
         self.emit("memory", self.locales.t("memory.retrieval", count=count))
 
-    def _tool_label(self, tool_name: str, *, plain: bool = False) -> str:
+    def _tool_label(self, tool_name: str, args: dict | None = None, *, plain: bool = False) -> str:
         """Return display label for tool name, falling back to raw name.
 
-        plain=True 时优先查 ``tool.label_plain.{tool_name}``（无图标 label，
-        审批工具用），回退 ``tool.label.{tool_name}``，再回退原始名。
+        Args:
+            tool_name: Tool name used for label lookups.
+            args: Tool arguments. When ``args["action"]`` is set and locale
+                ``tool.action_label.{tool_name}.{action}`` exists, the
+                action-specific label wins (动作图标替换工具图标，如 zh
+                skill_publish.create → "✨ 技能").
+            plain: When True, prefer ``tool.label_plain.{tool_name}``
+                (icon-free label used by approval tools) before
+                ``tool.label.{tool_name}``, then the raw name.
         """
+        if isinstance(args, dict):
+            action = args.get("action")
+            if isinstance(action, str) and action:
+                action_key = f"tool.action_label.{tool_name}.{action}"
+                label = self.locales.t(action_key)
+                if label != action_key:
+                    return label
         if plain:
             plain_key = f"tool.label_plain.{tool_name}"
             label = self.locales.t(plain_key)
@@ -226,18 +240,18 @@ class StatusReporter(ABC):
         # 审批工具（force=True）：⏳ 前缀 + 无图标 label_plain（⏳ 替代工具图标）
         # Approval tools: hourglass + plain label; normal tools: label only, no hourglass
         if force:
-            label = self._tool_label(tool_name, plain=True)
+            label = self._tool_label(tool_name, args, plain=True)
             arg = self._arg_preview(tool_name, args)
             self.emit("tool", self.locales.t("tool.called_approval", label=label, arg=arg), force=True)
         else:
-            label = self._tool_label(tool_name)
+            label = self._tool_label(tool_name, args)
             arg = self._arg_preview(tool_name, args)
             self.emit("tool", self.locales.t("tool.called", label=label, arg=arg), force=False)
 
     def tool_done(self, tool_name: str, args: dict | None = None, *, elapsed_ms: float = 0, result: str = "", force: bool = False) -> None:
         # 审批工具（force=True）：无图标 label_plain + done 模板（✅ 替代工具图标）
         # Approval tools: plain label + done template; normal tools keep current behavior
-        label = self._tool_label(tool_name, plain=force)
+        label = self._tool_label(tool_name, args, plain=force)
         arg = self._arg_preview(tool_name, args)
         preview = self._result_preview(tool_name, result)
         self.emit("tool", self.locales.t(
