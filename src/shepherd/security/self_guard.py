@@ -22,11 +22,22 @@ Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启�
 v1.1 预期：框架允许自我改进，但必须告知用户 + 确认——SelfGuard 是「可控闸门」不是「禁止」。
 v1.2 误伤修复（2026-09-09）：只读形态（cat/echo 无重定向、ls/grep/sed -n 等）改为
 「真实写目标判定」——见 _extract_write_targets；对齐设计 §二.5「读操作永远放行」。
+v2.0 凭据保护（§4.2 R2，2026-09-09）：新增 protected_files（精确文件清单机制，与
+protected_dirs 并列）。默认保护 <SHEPHERD_HOME> 下的飞书凭据/密钥类文件
+（feishu-creds-*.json / feishu-reg.json / shared.env），env SHEPHERD_SELFGUARD_PROTECTED_FILES
+冒号分隔**追加**（只增不减，凭据为硬底线）。读操作仍放行——gateway 启动 Python
+内部读凭据不经工具层，天然不受影响。
+v2.0 §4.3 层 A 多 profile 保护泛化（2026-09-09）：_default_protected_dirs 的 profile 项
+动态化 —— get_profile_dir(SHEPHERD_PROFILE)，每个 agent 运行时保护自己的身份目录
+（agent-a 保护 agent-a，agent-b保护agent-b）；豁免 L3 私有技能区 profiles/<self>/skills/ 的写入
+（技能自主生长 §10.2，write_file/patch/terminal 真实写目标均生效）。
 """
 
 from __future__ import annotations
 
 import base64
+import fnmatch
+import glob
 import json
 import os
 import re
@@ -42,6 +53,7 @@ from ..paths import (
     get_data_dir,
     get_framework_root,
     get_profile_dir,
+    get_shepherd_home,
     get_user_skills_dir,
 )
 
@@ -118,19 +130,36 @@ class SelfIdentity:
     全部可通过环境变量覆盖（测试/部署适配）:
       SHEPHERD_SELFGUARD_SERVICE        — 自己所在 systemd 服务名
       SHEPHERD_SELFGUARD_PROCESS        — 逗号分隔的进程特征词
-      SHEPHERD_SELFGUARD_PROTECTED_DIRS — 冒号分隔的保护目录
+      SHEPHERD_SELFGUARD_PROTECTED_DIRS — 冒号分隔的保护目录（覆盖默认 4 项）
+      SHEPHERD_SELFGUARD_PROTECTED_FILES — 冒号分隔的受保护文件（**追加**到默认清单）
+      SHEPHERD_PROFILE                  — 当前 agent 的 profile id（默认 muyangren），
+                                          决定层 A 自我保护的身份目录
     """
 
     service_name: str = "shepherd-gateway"
     process_patterns: list[str] = ["run_feishu"]
 
     @classmethod
+    def profile_id(cls) -> str:
+        """当前 agent 的 profile id · Own profile id (SHEPHERD_PROFILE, default muyangren)."""
+        return os.environ.get("SHEPHERD_PROFILE", "muyangren")
+
+    @classmethod
+    def profile_dir(cls) -> str:
+        """自身份目录 · Own identity dir ($SHEPHERD_HOME/profiles/<id>)."""
+        return get_profile_dir(cls.profile_id())
+
+    @classmethod
     def _default_protected_dirs(cls) -> list[str]:
-        """默认保护目录 · Default protected dirs (via paths resolver, 可被 SHEPHERD_HOME/FLOW_HOME 重定向)."""
+        """默认保护目录 · Default protected dirs (via paths resolver, 可被 SHEPHERD_HOME/FLOW_HOME 重定向).
+
+        v2.0 §4.3 层 A：profile 项动态化 —— 每个 agent 运行时保护自己的身份目录
+        （agent-a 保护 agent-a，agent-b保护agent-b）。skills 子目录豁免见 _is_protected_path。
+        """
         return [
             os.path.join(get_framework_root(), "src"),      # 框架源码
-            get_profile_dir("muyangren"),                   # 自己的 SOUL/配置
-            get_user_skills_dir(),                          # 技能
+            cls.profile_dir(),                              # 自己的身份目录（层 A 自我保护）
+            get_user_skills_dir(),                          # L2 技能
             get_data_dir(),                                 # 数据（危险操作需谨慎）
         ]
 
@@ -147,6 +176,35 @@ class SelfIdentity:
     def protected_dirs(cls) -> list[str]:
         env = os.environ.get("SHEPHERD_SELFGUARD_PROTECTED_DIRS", "")
         return [d for d in env.split(":") if d] if env else cls._default_protected_dirs()
+
+    @classmethod
+    def _default_protected_files(cls) -> list[str]:
+        """默认受保护文件模式 · Default protected file patterns (resolved via SHEPHERD_HOME).
+
+        按 SHEPHERD_HOME 解析（部署重定向 SHEPHERD_HOME 时自动跟随）:
+          - <home>/feishu-creds-*.json   全部 profile 的飞书应用凭据（通配覆盖所有 profile）
+          - <home>/feishu-reg.json       飞书应用注册信息
+          - <home>/shared.env            共享密钥
+        """
+        home = get_shepherd_home()
+        return [
+            os.path.join(home, "feishu-creds-*.json"),
+            os.path.join(home, "feishu-reg.json"),
+            os.path.join(home, "shared.env"),
+        ]
+
+    @classmethod
+    def protected_files(cls) -> list[str]:
+        """受保护文件清单（默认 + env 追加）· Protected file list (defaults + env append).
+
+        与 protected_dirs（env 覆盖）不同：SHEPHERD_SELFGUARD_PROTECTED_FILES 是**追加**——
+        凭据保护为硬底线，env 只可增不可删（设计 v2.0 §4.2）。
+        """
+        files = cls._default_protected_files()
+        env = os.environ.get("SHEPHERD_SELFGUARD_PROTECTED_FILES", "")
+        if env:
+            files.extend(p for p in env.split(":") if p.strip())
+        return files
 
     @classmethod
     def current_pid(cls) -> int:
@@ -233,10 +291,61 @@ _RE_ENCODING = re.compile(
 
 # ── 路径工具 · Path helpers ─────────────────────────────────────────
 
+def _path_resolve(path: str) -> Optional[Path]:
+    """尽力解析路径 · Best-effort path resolution (resolve → expanduser)."""
+    try:
+        return Path(path).expanduser().resolve()
+    except Exception:
+        try:
+            return Path(path).expanduser()
+        except Exception:
+            return None
+
+
+# 层 A 豁免子目录 · Layer-A exempt subdir under own profile dir (v2.0 §4.3):
+# profiles/<self>/skills/ 是 L3 私有技能自主生长区 —— 写入放行（设计 §10.2「生长
+# 不可拦」）。豁免只对「自身份目录」生效，框架 src / L2 技能 / data 不受影响。
+_L3_SKILLS_SUBDIR = "skills"
+
+
 def _is_protected_path(path: str) -> Optional[str]:
     """判断路径是否命中保护目录 · Check if path is under any protected dir.
 
+    v2.0 §4.3 层 A 豁免：命中自身份目录且目标位于 <profile>/skills/ 下（L3 私有
+    技能生长区）→ 视为未命中（放行）。write_file/patch/terminal 真实写目标统一
+    走本函数 → 豁免对三者一致生效。
+
     Returns: 命中的保护目录，未命中返回 None.
+    """
+    resolved = _path_resolve(path)
+    if resolved is None:
+        return None
+    own_profile = _path_resolve(SelfIdentity.profile_dir())
+    r_str = str(resolved)
+    for d in SelfIdentity.protected_dirs():
+        base = _path_resolve(d)
+        if base is None:
+            continue
+        b_str = str(base)
+        if r_str == b_str or r_str.startswith(b_str + os.sep):
+            # 层 A 豁免：仅对自身份目录生效，且相对剩余以 skills 开头
+            if own_profile is not None and b_str == str(own_profile):
+                remainder = r_str[len(b_str):].lstrip(os.sep)
+                if remainder and remainder.split(os.sep, 1)[0] == _L3_SKILLS_SUBDIR:
+                    continue
+            return d
+    return None
+
+
+def _is_protected_file(path: str) -> Optional[str]:
+    """判断路径是否命中受保护文件清单 · Check if path matches protected files.
+
+    目标路径 expanduser+resolve 后与清单项比对：
+      - 精确项（无通配）→ resolve 后相等
+      - 通配项（*/?/[）→ resolve 后 fnmatch 匹配（通配只出现在 basename，
+        目录部分照常 resolve——支持 SHEPHERD_HOME 为符号链接的部署）
+
+    Returns: 命中的清单项（原样模式），未命中返回 None.
     """
     try:
         resolved = Path(path).expanduser().resolve()
@@ -245,15 +354,54 @@ def _is_protected_path(path: str) -> Optional[str]:
             resolved = Path(path).expanduser()
         except Exception:
             return None
-    for d in SelfIdentity.protected_dirs():
+    r_str = str(resolved)
+    for pat in SelfIdentity.protected_files():
         try:
-            base = Path(d).expanduser().resolve()
+            p_str = os.path.expanduser(pat)
         except Exception:
-            base = Path(d).expanduser()
-        r_str = str(resolved)
-        b_str = str(base)
-        if r_str == b_str or r_str.startswith(b_str + os.sep):
-            return d
+            p_str = pat
+        if any(ch in p_str for ch in "*?["):
+            head, tail = os.path.split(p_str)
+            if not any(ch in head for ch in "*?["):
+                try:
+                    head = str(Path(head).expanduser().resolve())
+                except Exception:
+                    pass
+            matched = fnmatch.fnmatchcase(r_str, os.path.join(head, tail))
+        else:
+            try:
+                matched = str(Path(p_str).expanduser().resolve()) == r_str
+            except Exception:
+                matched = os.path.expanduser(p_str) == r_str
+        if matched:
+            return pat
+    return None
+
+
+def _protected_file_hits_in_text(text: str) -> Optional[str]:
+    """受保护文件路径是否出现在文本 · Protected file path present in text (best-effort).
+
+    供代码执行（python -c/-m、perl -e/-c）与 git 写操作的字符串兜底使用——这类命令的
+    真实写目标无法静态解析，语义与 protected_dirs 的文本兜底一致（设计 v1.2 方向）:
+      - 精确项 → 展开后子串匹配
+      - 通配项 → glob 现有文件路径子串匹配（凭据文件实际存在于磁盘；
+        通配模式本身不会以字面形式出现在命令中）
+
+    Returns: 命中的清单项，未命中返回 None.
+    """
+    for pat in SelfIdentity.protected_files():
+        try:
+            p_str = os.path.expanduser(pat)
+        except Exception:
+            p_str = pat
+        if any(ch in p_str for ch in "*?["):
+            try:
+                if any(existing in text for existing in glob.glob(p_str)):
+                    return pat
+            except Exception:
+                continue
+        elif p_str in text:
+            return pat
     return None
 
 
@@ -522,6 +670,12 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
                     "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {protected}",
                     matched=t,
                 )
+            f_match = _is_protected_file(t)
+            if f_match:
+                return _self_modify_result(
+                    "terminal", f"写操作命中受保护文件 · write cmd hits protected file: {f_match}",
+                    matched=t,
+                )
         return None
 
     # git 写操作：保护目录或其仓库根（src 的父目录）出现在命令中
@@ -537,6 +691,12 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
                     "terminal", f"框架仓库写操作 · framework repo write op: {d[:-4]}",
                     matched=d[:-4],
                 )
+        f_git = _protected_file_hits_in_text(command)
+        if f_git:
+            return _self_modify_result(
+                "terminal", f"框架仓库写操作命中受保护文件 · write op hits protected file: {f_git}",
+                matched=f_git,
+            )
 
     # 代码执行（python -c/-m / perl -e/-c）：路径可由代码任意拼装 → 保留字符串兜底
     # （兜底仅在此类「确认为写意图」的命令触发，cat/echo 等只读形态不再命中）
@@ -547,6 +707,12 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
                     "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {d}",
                     matched=d,
                 )
+        f_exec = _protected_file_hits_in_text(command)
+        if f_exec:
+            return _self_modify_result(
+                "terminal", f"写操作命中受保护文件 · write cmd hits protected file: {f_exec}",
+                matched=f_exec,
+            )
     return None
 
 

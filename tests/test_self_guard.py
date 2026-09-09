@@ -333,6 +333,106 @@ def test_git_commit_other_repo_allowed(tmp_path):
     assert not r.blocked
 
 
+# ── v2.0 §4.3 层 A：多 profile 自我保护 + L3 技能豁免 ───────────────
+
+
+@pytest.fixture
+def _layer_a_env(tmp_path, monkeypatch):
+    """层 A 动态环境 · Layer-A env: 不覆盖 PROTECTED_DIRS → 走 _default_protected_dirs().
+
+    SHEPHERD_HOME 指向临时目录 → 默认 4 项保护目录（框架 src / 自身份目录 / L2
+    技能 / data）全部落在可控范围；SHEPHERD_PROFILE 由各测试单独设置。
+    """
+    monkeypatch.delenv("SHEPHERD_SELFGUARD_PROTECTED_DIRS", raising=False)
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "shepherd-home"))
+    return tmp_path / "shepherd-home"
+
+
+def test_layer_a_protects_own_soul_md(_layer_a_env, monkeypatch):
+    """SHEPHERD_PROFILE=agent-a → 写 agent-a/soul.md → deny（自我保护命中）。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    set_flow_mode("business")
+    r = check_path(str(_layer_a_env / "profiles" / "agent-a" / "soul.md"), "write_file")
+    assert r.blocked and r.category == "self_modify" and r.decision == "deny"
+
+
+def test_layer_a_protects_own_profile_yaml(_layer_a_env, monkeypatch):
+    """write_file 写自身 profile.yaml → deny（接受标准）。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    set_flow_mode("business")
+    r = check_path(str(_layer_a_env / "profiles" / "agent-a" / "profile.yaml"), "write_file")
+    assert r.blocked and r.category == "self_modify" and r.decision == "deny"
+
+
+def test_layer_a_l3_skills_exempt(_layer_a_env, monkeypatch):
+    """L3 豁免：写 profiles/<self>/skills/ 下新技能 → allow（技能自主生长 §10.2）。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    for p in (
+        _layer_a_env / "profiles" / "agent-a" / "skills" / "foo.md",
+        _layer_a_env / "profiles" / "agent-a" / "skills" / "my-skill" / "SKILL.md",
+        _layer_a_env / "profiles" / "agent-a" / "skills",          # 目录本身（mkdir）
+    ):
+        r = check_path(str(p), "write_file")
+        assert not r.blocked, f"expected allow for L3 skill write: {p}"
+
+
+def test_layer_a_exempt_only_own_profile_skills(_layer_a_env, monkeypatch):
+    """豁免边界：只对自身份目录的 skills 生效；身份文件/L2/data/框架 src 照旧拦截。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    # 同目录身份文件（非 skills）仍 deny
+    assert check_path(str(_layer_a_env / "profiles" / "agent-a" / "profile.yaml"), "patch").blocked
+    assert check_path(str(_layer_a_env / "profiles" / "agent-a" / "identity.json"), "write_file").blocked
+    # 自身份目录本身精确命中仍 deny
+    assert check_path(str(_layer_a_env / "profiles" / "agent-a"), "write_file").blocked
+    # L2 用户技能目录（SHEPHERD_HOME/skills）仍保护 —— 豁免不扩散
+    assert check_path(str(_layer_a_env / "skills" / "foo.md"), "write_file").blocked
+    # data 仍保护
+    assert check_path(str(_layer_a_env / "data" / "x.db"), "write_file").blocked
+    # 框架 src 仍保护
+    assert check_path(os.path.join(FRAMEWORK_SRC, "shepherd", "security", "self_guard.py"), "patch").blocked
+
+
+def test_layer_a_default_profile_muyangren_compat(_layer_a_env, monkeypatch):
+    """默认兼容：无 SHEPHERD_PROFILE 或 =muyangren → muyangren/soul.md deny（与现状一致）。"""
+    monkeypatch.delenv("SHEPHERD_PROFILE", raising=False)
+    set_flow_mode("business")
+    assert check_path(str(_layer_a_env / "profiles" / "muyangren" / "soul.md"), "write_file").blocked
+    monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")
+    assert check_path(str(_layer_a_env / "profiles" / "muyangren" / "profile.yaml"), "write_file").blocked
+    # muyangren 自身 L3 skills 同样豁免（技能生长对所有 agent 开放）
+    assert not check_path(str(_layer_a_env / "profiles" / "muyangren" / "skills" / "foo.md"), "write_file").blocked
+
+
+def test_layer_a_other_profile_not_protected(_layer_a_env, monkeypatch):
+    """层 B（管理员保护）未实施前：只保护自身份目录，其他 agent 身份不拦。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    r = check_path(str(_layer_a_env / "profiles" / "agent-a" / "soul.md"), "write_file")
+    assert not r.blocked
+
+
+def test_layer_a_terminal_write_targets(_layer_a_env, monkeypatch):
+    """terminal 真实写目标：自身 L3 skills → 放行；身份文件 → 拦。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    set_flow_mode("business")
+    prof = _layer_a_env / "profiles" / "agent-a"
+    assert not check_command(f"echo 'x' > {prof}/skills/foo.md").blocked
+    assert not check_command(f"sed -i 's/a/b/' {prof}/skills/SKILL.md").blocked
+    assert check_command(f"echo 'x' > {prof}/soul.md").blocked
+
+
+async def test_write_file_handler_blocks_own_profile_yaml(tmp_path, monkeypatch):
+    """端到端：write_file handler 写自身 profile.yaml → SelfGuard 拦截。"""
+    from shepherd.tools.write_file import _handler
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
+    monkeypatch.delenv("SHEPHERD_SELFGUARD_PROTECTED_DIRS", raising=False)
+    set_flow_mode("business")
+    result = await _handler("profiles/agent-a/profile.yaml", "role: platform-admin\n")
+    assert "Blocked" in result and "SelfGuard" in result
+
+
 # ── 编码绕过 · Encoding bypass ──────────────────────────────────────
 
 
