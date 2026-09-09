@@ -562,6 +562,126 @@ class TestActionTemplate:
         assert "创建 接口开发" in out
 
 
+class TestToolMultiActionPreview:
+    """db_query / skill_publish 多语言补全：label + action 二级分支模板预览.
+
+    - db_query: zh label「🗄️ 数据库」+ action 模板 {db} → "🗄️ 数据库: audit"
+    - skill_publish: 单工具多 action（create/patch/archive）按 args[action] 分支
+    - 缺 name / 未知 action → 回退通用扫描不崩溃；story_* 一级模板行为不变
+    """
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    # ── db_query ──────────────────────────────────────────────
+
+    def test_db_query_zh_label_and_db_arg(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("db_query", {"db": "audit", "sql": "SELECT count(*) FROM tool_audit"})
+        out = stream.getvalue()
+        assert "🗄️ 数据库: audit" in out
+        assert "db_query:" not in out   # 不再回退原始工具名
+        assert "SELECT" not in out      # action 模板 {db} 只显示库名，不贴 SQL
+
+    def test_db_query_en_label_and_db_arg(self, stream):
+        r = CLIStatusReporter("en", enabled=True, stream=stream)
+        r.tool_called("db_query", {"db": "flow", "sql": "SELECT 1"})
+        out = stream.getvalue()
+        assert "db: flow" in out
+
+    def test_db_query_zh_done_shows_db(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_done("db_query", {"db": "memory", "sql": "SELECT 1"}, result="1 row")
+        out = stream.getvalue()
+        assert "🗄️ 数据库: memory" in out
+        assert "1 row" in out
+
+    # ── skill_publish 三分支 ──────────────────────────────────
+
+    def test_skill_publish_zh_create(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("skill_publish", {"action": "create", "name": "my-skill",
+                                        "content": "很长的技能正文"})
+        out = stream.getvalue()
+        assert "📤 技能: 发布 my-skill" in out
+        assert "技能正文" not in out    # content 不贴进预览
+
+    def test_skill_publish_zh_patch(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("skill_publish", {"action": "patch", "name": "my-skill", "content": "x"})
+        out = stream.getvalue()
+        assert "📤 技能: 更新 my-skill" in out
+
+    def test_skill_publish_zh_archive(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("skill_publish", {"action": "archive", "name": "old-skill", "content": "x"})
+        out = stream.getvalue()
+        assert "📤 技能: 备份 old-skill" in out
+
+    def test_skill_publish_en_branches(self, stream):
+        r = CLIStatusReporter("en", enabled=True, stream=stream)
+        r.tool_called("skill_publish", {"action": "create", "name": "my-skill", "content": "x"})
+        r.tool_called("skill_publish", {"action": "patch", "name": "my-skill", "content": "x"})
+        r.tool_called("skill_publish", {"action": "archive", "name": "old-skill", "content": "x"})
+        out = stream.getvalue()
+        assert "skill: publish my-skill" in out
+        assert "skill: update my-skill" in out
+        assert "skill: archive old-skill" in out
+
+    # ── 边界回退 ──────────────────────────────────────────────
+
+    def test_skill_publish_missing_name_no_crash(self, stream):
+        # 分支模板缺 name（KeyError）→ 回退通用扫描不崩溃
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("skill_publish", {"action": "create"})
+        out = stream.getvalue()
+        assert "📤 技能" in out
+
+    def test_skill_publish_unknown_action_no_crash(self, stream):
+        # 未知 action 无二级模板 → 回退通用扫描不崩溃
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("skill_publish", {"action": "demote", "name": "my-skill"})
+        out = stream.getvalue()
+        assert "📤 技能" in out
+
+    def test_no_action_arg_skips_branch_lookup(self, stream):
+        # 无 action 参数 → 不查二级模板，走原逻辑（terminal 通用扫描）
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("terminal", {"command": "ls -la"})
+        out = stream.getvalue()
+        assert "💻 终端: ls -la" in out
+
+    def test_story_approval_unchanged_regression(self, stream):
+        # 回归：story_* 一级模板 + 审批 force 行为不变
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_delete", {"story_id": "story-xxx"}, force=True)
+        out = stream.getvalue()
+        assert "⏳ 需求: 删除 story-xxx" in out
+
+    # ── locale keys ───────────────────────────────────────────
+
+    def test_new_tool_label_keys_exist(self):
+        lm_zh = LocaleManager("zh")
+        lm_en = LocaleManager("en")
+        assert lm_zh.t("tool.label.db_query") == "🗄️ 数据库"
+        assert lm_en.t("tool.label.db_query") == "db"
+        assert lm_zh.t("tool.label.skill_publish") == "📤 技能"
+        assert lm_en.t("tool.label.skill_publish") == "skill"
+
+    def test_multi_action_keys_exist(self):
+        lm_zh = LocaleManager("zh")
+        lm_en = LocaleManager("en")
+        assert lm_zh.t("tool.action.db_query") == "{db}"
+        assert lm_en.t("tool.action.db_query") == "{db}"
+        assert lm_zh.t("tool.action.skill_publish.create") == "发布 {name}"
+        assert lm_zh.t("tool.action.skill_publish.patch") == "更新 {name}"
+        assert lm_zh.t("tool.action.skill_publish.archive") == "备份 {name}"
+        assert lm_en.t("tool.action.skill_publish.create") == "publish {name}"
+        assert lm_en.t("tool.action.skill_publish.patch") == "update {name}"
+        assert lm_en.t("tool.action.skill_publish.archive") == "archive {name}"
+
+
 class TestToolDoneResultPreview:
     """tool_done result 预览：JSON 提取关键字段 + 普通文本截断."""
 

@@ -43,9 +43,11 @@ tool:
     text_to_speech: "🔊 朗读"
     skill_view: "📚 技能"
     skills_list: "📋 技能集"
+    skill_publish: "📤 技能"
     fact_store: "🧠 事实"
     fact_feedback: "👍 反馈"
     execute_code: "🐍 执行"
+    db_query: "🗄️ 数据库"
     delegate_task: "🤝 委派"
     kanban_show: "📌 任务"
     kanban_list: "📋 看板"
@@ -89,6 +91,11 @@ tool:
     story_advance: "推进 {story_id}"
     story_complete: "完成 {story_id}"
     story_archive: "归档 {story_id}"
+    db_query: "{db}"
+    skill_publish:                    # 单工具多动作（按 args[action] 分支）· multi-action tool
+      create: "发布 {name}"
+      patch: "更新 {name}"
+      archive: "备份 {name}"
   arg_list_count: "{n} 项"                # list 参数摘要 · list arg summary
 response:
   ready: "回复就绪 ({chars} 字符)"

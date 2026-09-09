@@ -43,9 +43,11 @@ tool:
     text_to_speech: "speak"
     skill_view: "skill"
     skills_list: "skills"
+    skill_publish: "skill"
     fact_store: "fact"
     fact_feedback: "rate"
     execute_code: "exec"
+    db_query: "db"
     delegate_task: "deleg"
     kanban_show: "show"
     kanban_list: "list"
@@ -89,6 +91,11 @@ tool:
     story_advance: "advance {story_id}"
     story_complete: "complete {story_id}"
     story_archive: "archive {story_id}"
+    db_query: "{db}"
+    skill_publish:                    # multi-action tool · 单工具多动作（按 args[action] 分支）
+      create: "publish {name}"
+      patch: "update {name}"
+      archive: "archive {name}"
   arg_list_count: "{n} items"            # list arg summary · list 参数摘要
 response:
   ready: "Response ready ({chars} chars)"

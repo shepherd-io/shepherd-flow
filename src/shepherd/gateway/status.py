@@ -122,6 +122,23 @@ class StatusReporter(ABC):
                 return rendered
             except (KeyError, IndexError, ValueError):
                 pass  # template needs a missing key → fall through to generic scan
+        # 1b. Action sub-branch template for multi-action tools (single tool,
+        #     many actions — e.g. skill_publish → tool.action.skill_publish.create
+        #     = "发布 {name}"). Top-level template is a dict (LocaleManager returns
+        #     the key for non-string values) or missing → branch by args["action"].
+        #     单工具多动作：一级模板是 dict 或缺失时按 args[action] 分支二级模板
+        action_val = args.get("action")
+        if isinstance(action_val, str) and action_val:
+            sub_key = f"{action_key}.{action_val}"
+            sub_tpl = self.locales.t(sub_key)
+            if sub_tpl != sub_key:
+                try:
+                    rendered = sub_tpl.format(**args)
+                    if len(rendered) > 60:
+                        rendered = rendered[:57] + "..."
+                    return rendered
+                except (KeyError, IndexError, ValueError):
+                    pass  # missing name etc → fall through to generic scan
         # 2. Generic field scan (original logic) — friendly preview for list/dict
         for key in ("command", "path", "query", "content", "message", "title", "url", "pattern"):
             if key in args:
