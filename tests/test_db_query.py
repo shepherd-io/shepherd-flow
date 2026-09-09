@@ -10,7 +10,7 @@
   - 字符串内分号不误判
   - 超时生效（monkeypatch 慢查询 + 短超时）
   - 行数上限生效（>100 行截断）
-  - 每次查询审计落 audit.db（tool_audit 可查）
+  - 每次查询经框架 ToolRegistry 统一审计写入 tool_audit（单条，handler 不自写）
   - terminal 软提示：cat/grep/sqlite3 命中不阻断
   - 工具描述引导：terminal 5 条 Do NOT + Reserve；文件工具 Use this instead
   - registry 注册 db_query
@@ -194,24 +194,41 @@ async def test_timeout_enforced(monkeypatch):
 # ── 审计 · Audit ────────────────────────────────────────────────────
 
 
-async def test_audit_recorded():
-    await db_query(db="flow", sql="SELECT id, name FROM users")
+async def test_audit_single_write_via_registry(tmp_path):
+    """去重后：审计由框架统一写（ToolRegistry → AuditLogger），handler 不自写。
 
-    audit_path = os.environ["SHEPHERD_AUDIT_DB_PATH"]
-    conn = sqlite3.connect(audit_path)
-    row = conn.execute(
-        "SELECT tool_name, params_json, risk_level, approved "
-        "FROM tool_audit WHERE tool_name = 'db_query' "
-        "ORDER BY id DESC LIMIT 1"
-    ).fetchone()
+    经 registry.execute 执行 db_query 应恰好写一条 tool_audit（params/
+    duration/result_preview 均由框架记录）——不存在同 SQL 双条冗余。
+    Auditing is handled by the framework registry (single row, no self-write).
+    """
+    from shepherd.security.audit import AuditLogger
+    from shepherd.tools.registry import ToolRegistry
+
+    audit_file = tmp_path / "audit-single" / "audit.db"
+    audit_file.parent.mkdir(parents=True, exist_ok=True)
+
+    registry = ToolRegistry()
+    registry.register(db_query_tool)
+    registry.set_audit_logger(AuditLogger(str(audit_file)))
+    registry.set_session_id("sess-dbq")
+
+    result = await registry.execute(
+        "db_query", {"db": "flow", "sql": "SELECT id, name FROM users"}
+    )
+    assert "alice" in result  # 查询真实执行 · query actually ran
+
+    conn = sqlite3.connect(str(audit_file))
+    rows = conn.execute(
+        "SELECT tool_name, params_json, approved FROM tool_audit "
+        "WHERE tool_name = 'db_query' ORDER BY id"
+    ).fetchall()
     conn.close()
 
-    assert row is not None
-    assert row[0] == "db_query"
-    assert "flow" in row[1]        # db 参数
-    assert "users" in row[1]       # sql 参数
-    assert row[2] == "read_only"   # risk level
-    assert row[3] == 1             # approved
+    assert len(rows) == 1          # 单条：框架统一审计 · single framework audit row
+    assert rows[0][0] == "db_query"
+    assert "flow" in rows[0][1]    # db 参数
+    assert "users" in rows[0][1]   # sql 参数
+    assert rows[0][2] == 1         # approved
 
 
 # ── 表格格式 · Table format ─────────────────────────────────────────

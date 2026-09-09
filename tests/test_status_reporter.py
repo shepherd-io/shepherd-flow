@@ -565,7 +565,8 @@ class TestActionTemplate:
 class TestToolMultiActionPreview:
     """db_query / skill_publish 多语言补全：label + action 二级分支模板预览.
 
-    - db_query: zh label「🗄️ 数据库」+ action 模板 {db} → "🗄️ 数据库: audit"
+    - db_query: zh label「🗄️ 数据库」+ code 分支预览 "{db}.db · {查询对象}"
+      → "🗄️ 数据库: audit.db · tool_audit"（sqlite_master 结构查询显示目标表名）
     - skill_publish: 单工具多 action（create/patch/archive）按 args[action] 分支
     - 缺 name / 未知 action → 回退通用扫描不崩溃；story_* 一级模板行为不变
     """
@@ -576,26 +577,74 @@ class TestToolMultiActionPreview:
 
     # ── db_query ──────────────────────────────────────────────
 
-    def test_db_query_zh_label_and_db_arg(self, stream):
+    def test_db_query_zh_label_and_table_preview(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("db_query", {"db": "audit", "sql": "SELECT count(*) FROM tool_audit"})
         out = stream.getvalue()
-        assert "🗄️ 数据库: audit" in out
+        assert "🗄️ 数据库: audit.db · tool_audit" in out
         assert "db_query:" not in out   # 不再回退原始工具名
-        assert "SELECT" not in out      # action 模板 {db} 只显示库名，不贴 SQL
+        assert "SELECT" not in out      # 预览只显示库名 + 查询对象，不贴 SQL
 
-    def test_db_query_en_label_and_db_arg(self, stream):
+    def test_db_query_en_label_and_table_preview(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
         r.tool_called("db_query", {"db": "flow", "sql": "SELECT 1"})
         out = stream.getvalue()
-        assert "db: flow" in out
+        # SELECT 1 无 FROM → 回退：折叠 SQL 前 40 字符
+        assert "db: flow.db · SELECT 1" in out
 
-    def test_db_query_zh_done_shows_db(self, stream):
+    def test_db_query_zh_done_shows_db_and_target(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_done("db_query", {"db": "memory", "sql": "SELECT 1"}, result="1 row")
+        r.tool_done("db_query", {"db": "memory", "sql": "SELECT * FROM process_executions"},
+                    result="1 row")
         out = stream.getvalue()
-        assert "🗄️ 数据库: memory" in out
+        assert "🗄️ 数据库: memory.db · process_executions" in out
         assert "1 row" in out
+
+    def test_db_query_zh_schema_query_shows_target_table(self, stream):
+        # sqlite_master 结构查询 → 显示目标表名（schema 查询意图），而非 sqlite_master
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called(
+            "db_query",
+            {"db": "flow",
+             "sql": "SELECT sql FROM sqlite_master WHERE type='table' AND name='process_executions'"},
+        )
+        out = stream.getvalue()
+        assert "🗄️ 数据库: flow.db · process_executions" in out
+        assert "sqlite_master" not in out
+
+    def test_db_query_multitable_preview_takes_first_from(self, stream):
+        # 多表 JOIN → 取第一个 FROM 主表
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called(
+            "db_query",
+            {"db": "audit",
+             "sql": "SELECT * FROM tool_audit JOIN runtime_logs ON tool_audit.id = runtime_logs.id"},
+        )
+        out = stream.getvalue()
+        assert "🗄️ 数据库: audit.db · tool_audit" in out
+        assert "runtime_logs" not in out
+
+    def test_db_query_long_sql_preview_truncated_to_60(self, stream):
+        # 超长 SQL（无 FROM 时折叠 40 字符 + 前缀）总预览仍受 60 截断
+        import re as _re
+
+        long_sql = "SELECT id, name, status, created_at, updated_at, extra_column FROM table_with_a_really_long_name_abcdefghijklmnopqrstuvwxyz0123456789 WHERE id > 0"
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("db_query", {"db": "audit", "sql": long_sql})
+        line = stream.getvalue()
+        line = _re.sub(r"\x1b\[[0-9;]*m", "", line)  # strip ANSI colors
+        assert ".db · " in line
+        preview = line.split(": ", 1)[1].strip()
+        assert len(preview) <= 60
+        assert preview.endswith("...")
+
+    def test_db_query_without_sql_skips_sql_branch(self, stream):
+        # 无 sql 参数 → 不触发 db_query 代码分支（走通用回退，不崩溃）
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("db_query", {"db": "audit"})
+        out = stream.getvalue()
+        assert "🗄️ 数据库" in out
+        assert ".db · " not in out
 
     # ── skill_publish 三分支 ──────────────────────────────────
 
@@ -672,8 +721,8 @@ class TestToolMultiActionPreview:
     def test_multi_action_keys_exist(self):
         lm_zh = LocaleManager("zh")
         lm_en = LocaleManager("en")
-        assert lm_zh.t("tool.action.db_query") == "{db}"
-        assert lm_en.t("tool.action.db_query") == "{db}"
+        # db_query 的 arg 预览已由 status.py 代码分支生成（{db}.db · {查询对象}），
+        # 不再使用 tool.action.db_query 模板 → locales 无该 key（code branch wins）
         assert lm_zh.t("tool.action.skill_publish.create") == "✨ 创建 {name}"
         assert lm_zh.t("tool.action.skill_publish.patch") == "⬆️ 更新 {name}"
         assert lm_zh.t("tool.action.skill_publish.archive") == "💾 备份 {name}"

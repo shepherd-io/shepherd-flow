@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from abc import ABC, abstractmethod
@@ -25,6 +26,17 @@ from ..locales import LocaleManager
 # status must be visible BEFORE the approval card (bypass the throttle window).
 # 扩展新审批工具（code.modify / plugin.install 等）时在此追加。
 APPROVAL_TOOLS: frozenset[str] = frozenset({"story_delete"})
+
+# 查询类工具（db_query 形态）arg 预览正则 · Query-class arg preview regexes.
+# 目标表名提取优先级 · Target-table extraction priority:
+#   a. sqlite_master 结构查询 → name='xxx' 的目标表名（schema 查询意图）
+#   b. 普通查询 → FROM/JOIN 后第一个主表名（多表取第一个）
+#   c. 提取失败 → SQL 折叠空白后前 40 字符（预览总长仍受 60 截断约束）
+_SQL_SQLITE_MASTER_RE = re.compile(r"\bsqlite_master\b", re.IGNORECASE)
+_SQL_TARGET_NAME_RE = re.compile(
+    r"""\bname\s*=\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]""", re.IGNORECASE
+)
+_SQL_FROM_RE = re.compile(r"\b(?:FROM|JOIN)\s+([a-z_][a-z0-9_]*)", re.IGNORECASE)
 
 
 # ═══════════════════════════════════════════════════════
@@ -111,6 +123,16 @@ class StatusReporter(ABC):
         """
         if not args:
             return ""
+        # 1q. Query-class tools (db_query shape): args carry both db + sql →
+        #     code branch supersedes any locale action template (db/sql are
+        #     both required for db_query, so this always wins for it).
+        #     查询类工具（db_query 形态）：db + sql 同时存在时 arg 预览由代码
+        #     分支生成（{db}.db · {查询对象}），不再走 tool.action 模板；
+        #     其余工具行为完全不变。
+        db_val = args.get("db")
+        sql_val = args.get("sql")
+        if isinstance(db_val, str) and isinstance(sql_val, str) and sql_val.strip():
+            return self._query_arg_preview(db_val, sql_val)
         # 1. Action template from locale (e.g. story_delete → "删除 {story_id}")
         action_key = f"tool.action.{tool_name}"
         action_tpl = self.locales.t(action_key)
@@ -148,6 +170,29 @@ class StatusReporter(ABC):
         if first_key:
             return self._preview_value(args[first_key])
         return ""
+
+    def _query_arg_preview(self, db: str, sql: str) -> str:
+        """Query-class arg preview — ``{db}.db · {query target}`` (db_query).
+
+        目标按优先级提取 · Target extracted by priority:
+          a. sqlite_master 结构查询 → name='xxx' 的目标表名（schema 查询意图）
+          b. 普通查询 → FROM/JOIN 后第一个主表名（多表取第一个）
+          c. 提取失败 → SQL 折叠空白后前 40 字符（仍受 60 字符总截断约束）
+        """
+        table = ""
+        if _SQL_SQLITE_MASTER_RE.search(sql):
+            m = _SQL_TARGET_NAME_RE.search(sql)
+            if m:
+                table = m.group(1)
+        if not table:
+            m = _SQL_FROM_RE.search(sql)
+            if m:
+                table = m.group(1)
+        if not table:
+            folded = re.sub(r"\s+", " ", sql).strip()
+            table = folded[:40]
+        db_name = db[:-3] if db.endswith(".db") else db
+        return self._clip(f"{db_name}.db · {table}", 60)
 
     def _preview_value(self, val: Any) -> str:
         """Format a single arg value for a short preview.

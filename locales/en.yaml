@@ -91,7 +91,6 @@ tool:
     story_advance: "advance {story_id}"
     story_complete: "complete {story_id}"
     story_archive: "archive {story_id}"
-    db_query: "{db}"
     skill_publish:                    # multi-action tool · 单工具多动作（按 args[action] 分支）
       create: "publish {name}"
       patch: "update {name}"

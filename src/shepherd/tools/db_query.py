@@ -6,11 +6,12 @@
   - 库名白名单（flow/memory/runtime/audit/registry → ~/.shepherd/data/<db>.db）
   - SQL 只读强制：必须以 SELECT/WITH 开头，UPDATE/DELETE/INSERT/DROP/ALTER 等拒绝
   - 安全：拒绝多语句（分号检查）、超时 5s、行数上限 100、列宽/总输出截断
-  - 审计：每次查询写 audit.db 的 tool_audit（db/sql/行数/耗时）
+  - 审计：不自写 tool_audit —— 每次查询经框架统一审计（ToolRegistry →
+    AuditLogger.log_tool_call 写入 audit.db，含 params/duration/result_preview）。
+    Auditing is handled by the framework registry (single unified tool_audit row).
   - 输出：表格格式（对齐 sqlite3 -header -column）
 
 白名单库路径可用 SHEPHERD_DATA_DIR 环境变量覆盖（测试隔离用）。
-审计库路径用 SHEPHERD_AUDIT_DB_PATH（与 self_guard 一致）。
 """
 
 from __future__ import annotations
@@ -19,7 +20,6 @@ import asyncio
 import os
 import re
 import sqlite3
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
@@ -165,36 +165,15 @@ def format_table(columns: list[str], rows: list[tuple], truncated: bool) -> str:
     return out
 
 
-# ── 审计 · Audit ────────────────────────────────────────────────────
-
-
-def _audit_query(db: str, sql: str, row_count: int, duration_ms: float) -> None:
-    """写 audit.db 的 tool_audit（db/sql/行数/耗时）· Record audit entry.
-
-    审计失败不阻断查询 · Audit failures never block the query.
-    """
-    try:
-        from ..security.audit import create_audit_logger
-
-        logger = create_audit_logger()
-        logger.log_tool_call(
-            tool_name="db_query",
-            params={"db": db, "sql": sql},
-            risk_level="read_only",
-            approved=True,
-            approved_by="auto",
-            duration_ms=round(duration_ms, 1),
-            result_preview=f"{row_count} rows · {sql[:200]}",
-        )
-    except Exception:
-        pass
-
-
 # ── handler ─────────────────────────────────────────────────────────
 
 
 async def db_query(db: str, sql: str) -> str:
     """只读数据库查询 · Read-only database query.
+
+    审计不自写：查询执行路径经 ToolRegistry → AuditLogger.log_tool_call
+    统一写入 tool_audit（params/duration/result_preview），避免双写。
+    Auditing is handled by the framework registry (no self-write).
 
     Args:
         db: 库名（白名单 · whitelist）: flow/memory/runtime/audit/registry.
@@ -203,7 +182,6 @@ async def db_query(db: str, sql: str) -> str:
     Returns:
         Bilingual table output or error message.
     """
-    start = time.time()
 
     # 1. 库名白名单 · DB whitelist
     if db not in DB_WHITELIST:
@@ -233,13 +211,8 @@ async def db_query(db: str, sql: str) -> str:
     except Exception as exc:
         return f"❌ 查询失败 · Query error: {exc}"
 
-    duration_ms = (time.time() - start) * 1000
-
     # 5. 表格输出 · Table output
     table = format_table(columns, rows, truncated)
-
-    # 6. 审计 · Audit (non-blocking)
-    _audit_query(db, sql, len(rows), duration_ms)
 
     return table
 
@@ -255,7 +228,8 @@ db_query_tool: dict[str, Any] = {
         "databases (flow/memory/runtime/audit/registry). "
         "SQL must start with SELECT/WITH; write operations are rejected. "
         "Returns a table formatted like sqlite3 -header -column. "
-        "Every query is audited to audit.db."
+        "Every query is audited once via the unified framework tool_audit pipeline "
+        "(ToolRegistry → AuditLogger, records params/duration/result_preview)."
     ),
     "input_schema": {
         "type": "object",
