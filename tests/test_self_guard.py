@@ -404,7 +404,11 @@ def test_layer_a_default_profile_muyangren_compat(_layer_a_env, monkeypatch):
 
 
 def test_layer_a_other_profile_not_protected(_layer_a_env, monkeypatch):
-    """层 B（管理员保护）未实施前：只保护自身份目录，其他 agent 身份不拦。"""
+    """非管理员 profile 不受跨 agent 保护（层 B 只保护显式管理员角色）。
+
+    bob 无 profile.yaml / role 声明 → 不属于层 B 管理员集合 → alice 写
+    bob/soul.md 不拦（层 A 仅保护自身份目录）。
+    """
     monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
     r = check_path(str(_layer_a_env / "profiles" / "bob" / "soul.md"), "write_file")
     assert not r.blocked
@@ -431,6 +435,104 @@ async def test_write_file_handler_blocks_own_profile_yaml(tmp_path, monkeypatch)
     set_flow_mode("business")
     result = await _handler("profiles/alice/profile.yaml", "role: platform-admin\n")
     assert "Blocked" in result and "SelfGuard" in result
+
+
+# ── 层 B：管理员 profile 保护（role 字段扫描） ──────────────────────────
+
+
+@pytest.fixture
+def _layer_b_env(tmp_path, monkeypatch):
+    """层 B 环境 · Layer-B env: 预置声明角色的 profiles 目录。
+
+    admin-a → skill-admin；admin-b → platform-admin；bob → standard。
+    与 _layer_a_env 一致：SHEPHERD_HOME 指向临时目录 → 走 _default_protected_dirs()。
+    """
+    monkeypatch.delenv("SHEPHERD_SELFGUARD_PROTECTED_DIRS", raising=False)
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "shepherd-home"))
+    home = tmp_path / "shepherd-home"
+    for pid, role in (("admin-a", "skill-admin"), ("admin-b", "platform-admin"),
+                      ("bob", "standard"), ("carol", "")):
+        prof = home / "profiles" / pid
+        prof.mkdir(parents=True)
+        if role:
+            (prof / "profile.yaml").write_text(f"role: {role}\n", encoding="utf-8")
+    return home
+
+
+def test_layer_b_admin_identity_denied_for_standard(_layer_b_env, monkeypatch):
+    """standard 运行（bob）→ 写管理员 profile 身份文件 → deny（层 B）。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
+    set_flow_mode("business")
+    for p in (
+        _layer_b_env / "profiles" / "admin-a" / "soul.md",
+        _layer_b_env / "profiles" / "admin-a" / "profile.yaml",
+        _layer_b_env / "profiles" / "admin-b" / "soul.md",
+        _layer_b_env / "profiles" / "admin-b" / "identity.json",
+    ):
+        r = check_path(str(p), "write_file")
+        assert r.blocked and r.category == "self_modify" and r.decision == "deny", p
+
+
+def test_layer_b_admin_skills_exempt_for_standard(_layer_b_env, monkeypatch):
+    """standard（bob）写管理员 profile 的 skills/ 生长区 → allow（L3 技能生长）。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
+    set_flow_mode("business")
+    for p in (
+        _layer_b_env / "profiles" / "admin-a" / "skills" / "foo.md",
+        _layer_b_env / "profiles" / "admin-a" / "skills" / "my-skill" / "SKILL.md",
+        _layer_b_env / "profiles" / "admin-b" / "skills",
+    ):
+        r = check_path(str(p), "write_file")
+        assert not r.blocked, f"expected allow for admin L3 skill write: {p}"
+
+
+def test_layer_b_admin_terminal_write_denied(_layer_b_env, monkeypatch):
+    """terminal 真实写目标：standard 写管理员身份文件 → deny；skills/ → 放行。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
+    set_flow_mode("business")
+    adm = _layer_b_env / "profiles" / "admin-a"
+    assert check_command(f"echo 'x' > {adm}/soul.md").blocked
+    assert check_command(f"echo 'x' > {adm}/skills/foo.md").blocked is False
+    assert not check_command(f"sed -i 's/a/b/' {adm}/skills/SKILL.md").blocked
+
+
+def test_layer_b_admin_running_own_identity_still_blocked(_layer_b_env, monkeypatch):
+    """管理员自身运行：自己身份仍拦（层 A），其他管理员身份也拦（层 B），自身 skills 豁免。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "admin-a")
+    set_flow_mode("business")
+    # 自身 profile 身份文件（层 A 自我保护）
+    assert check_path(str(_layer_b_env / "profiles" / "admin-a" / "soul.md"), "write_file").blocked
+    # 其他管理员 profile（层 B）
+    assert check_path(str(_layer_b_env / "profiles" / "admin-b" / "profile.yaml"), "write_file").blocked
+    # 自身 L3 skills 豁免
+    assert not check_path(str(_layer_b_env / "profiles" / "admin-a" / "skills" / "x.md"), "write_file").blocked
+
+
+def test_layer_b_standard_profile_not_admin_protected(_layer_b_env, monkeypatch):
+    """role: standard 或完全无 role 的 profile 不进入层 B 管理员集合。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
+    set_flow_mode("business")
+    # bob = standard：alice 视角下 bob 不被层 B 保护（alice 自身份由层 A 管）
+    monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
+    r = check_path(str(_layer_b_env / "profiles" / "bob" / "soul.md"), "write_file")
+    assert not r.blocked
+    # carol 无 role 字段 → 也不受层 B 保护
+    r = check_path(str(_layer_b_env / "profiles" / "carol" / "soul.md"), "write_file")
+    assert not r.blocked
+    # bob（standard）写 admin-a 仍拦 —— 证明保护来自 role 而非目录存在
+    monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
+    assert check_path(str(_layer_b_env / "profiles" / "admin-a" / "soul.md"), "write_file").blocked
+
+
+def test_layer_b_role_revocation_takes_effect(_layer_b_env, monkeypatch):
+    """撤销即时生效：role 改为 standard 后，该 profile 目录不再受层 B 保护。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
+    set_flow_mode("business")
+    cfg = _layer_b_env / "profiles" / "admin-b" / "profile.yaml"
+    assert check_path(str(_layer_b_env / "profiles" / "admin-b" / "soul.md"), "write_file").blocked
+    # 撤销 · Revoke role
+    cfg.write_text("role: standard\n", encoding="utf-8")
+    assert not check_path(str(_layer_b_env / "profiles" / "admin-b" / "soul.md"), "write_file").blocked
 
 
 # ── 编码绕过 · Encoding bypass ──────────────────────────────────────

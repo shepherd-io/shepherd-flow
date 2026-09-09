@@ -31,6 +31,10 @@ v2.0 层 A 多 profile 保护泛化（2026-09-09）：_default_protected_dirs �
 动态化 —— get_profile_dir(SHEPHERD_PROFILE)，每个 agent 运行时保护自身 profile 目录
 （each agent protects its own profile dir at runtime）；豁免 L3 私有技能区 profiles/<self>/skills/ 的写入
 （技能自主生长规则，write_file/patch/terminal 真实写目标均生效）。
+v2.0 层 B 管理员保护（2026-09-09）：_default_protected_dirs 额外扫描显式声明
+platform-admin / skill-admin 角色（profile.yaml 顶层 role 字段）的 profile 目录并纳入保护
+（防止低权限 agent 改写高权限身份）；这些管理员 profile 的 skills/ 子目录同样豁免
+（与层 A 共用 profiles/<id>/skills/ 生长区规则，见 _is_protected_path）。
 v2.0 审计库防清洗（2026-09-09）：audit.db 纳入 protected_files 默认清单
 （经 audit_db_path() 解析，SHEPHERD_AUDIT_DB_PATH 可覆盖）+ sqlite3 直连写检测
 ——sqlite3 不是写动词，其 db 参数不会被 _extract_write_targets 提取；现按
@@ -161,14 +165,27 @@ class SelfIdentity:
         """默认保护目录 · Default protected dirs (via paths resolver, 可被 SHEPHERD_HOME/FLOW_HOME 重定向).
 
         v2.0 层 A：profile 项动态化 —— 每个 agent 运行时保护自身 profile 目录
-        （each agent protects its own profile dir at runtime）。skills 子目录豁免见 _is_protected_path。
+        （each agent protects its own profile dir at runtime）。
+        v2.0 层 B：额外纳入显式声明管理员角色的 profile 目录（role: platform-admin /
+        skill-admin，扫描 profile.yaml 顶层 role 字段）—— 防止低权限 agent 改写
+        高权限身份。skills 子目录豁免见 _is_protected_path。
         """
-        return [
+        dirs = [
             os.path.join(get_framework_root(), "src"),      # 框架源码
             cls.profile_dir(),                              # 自己的身份目录（层 A 自我保护）
-            get_user_skills_dir(),                          # L2 技能
-            get_data_dir(),                                 # 数据（危险操作需谨慎）
         ]
+        # 层 B：管理员 profile 身份目录 · Layer B: admin profile identity dirs
+        try:
+            from .roles import list_admin_profile_ids
+            for _pid in list_admin_profile_ids():
+                _d = get_profile_dir(_pid)
+                if _d not in dirs:
+                    dirs.append(_d)
+        except Exception:  # pragma: no cover - 扫描失败不阻断保护（退化为层 A 行为）
+            print("[self_guard] ⚠️ admin profile scan failed — Layer A only", flush=True)
+        dirs.append(get_user_skills_dir())                  # L2 技能
+        dirs.append(get_data_dir())                         # 数据（危险操作需谨慎）
+        return dirs
 
     @classmethod
     def service(cls) -> str:
@@ -330,25 +347,44 @@ def _path_resolve(path: str) -> Optional[Path]:
             return None
 
 
-# 层 A 豁免子目录 · Layer-A exempt subdir under own profile dir (v2.0):
-# profiles/<self>/skills/ 是 L3 私有技能自主生长区 —— 写入放行（技能生长规则「生长
-# 不可拦」）。豁免只对「自身份目录」生效，框架 src / L2 技能 / data 不受影响。
+# 层 A/B 豁免子目录 · Layer-A/B exempt subdir under protected profile dirs (v2.0):
+# profiles/<id>/skills/ 是 L3 私有技能自主生长区 —— 写入放行（技能生长规则「生长
+# 不可拦」）。豁免对「自身份目录（层 A）+ 管理员 profile（层 B）」生效，框架 src /
+# L2 技能 / data 不受影响。
 _L3_SKILLS_SUBDIR = "skills"
+
+
+def _is_l3_skills_write(base_str: str, target_str: str, profiles_root: Optional[Path]) -> bool:
+    """豁免判定 · Exempt when target is <profiles_root>/<id>/skills/...
+
+    base_str 必须是一个 profile 目录（profiles 根下恰好一层），且写目标落在其
+    skills/ 子目录内。base 为 L2（$HOME/skills）或 data 时不豁免。
+    """
+    if profiles_root is None:
+        return False
+    root_str = str(profiles_root)
+    if base_str == root_str or not base_str.startswith(root_str + os.sep):
+        return False
+    rel = base_str[len(root_str):].lstrip(os.sep)
+    if not rel or os.sep in rel:      # 必须是 profiles/<id> 单层目录
+        return False
+    remainder = target_str[len(base_str):].lstrip(os.sep)
+    return bool(remainder) and remainder.split(os.sep, 1)[0] == _L3_SKILLS_SUBDIR
 
 
 def _is_protected_path(path: str) -> Optional[str]:
     """判断路径是否命中保护目录 · Check if path is under any protected dir.
 
-    v2.0 层 A 豁免：命中自身份目录且目标位于 <profile>/skills/ 下（L3 私有
-    技能生长区）→ 视为未命中（放行）。write_file/patch/terminal 真实写目标统一
-    走本函数 → 豁免对三者一致生效。
+    v2.0 层 A + 层 B 豁免：命中自身份目录或管理员 profile 目录时，若目标位于其
+    profiles/<id>/skills/ 下（L3 私有技能生长区）→ 视为未命中（放行）。
+    write_file/patch/terminal 真实写目标统一走本函数 → 豁免对三者一致生效。
 
     Returns: 命中的保护目录，未命中返回 None.
     """
     resolved = _path_resolve(path)
     if resolved is None:
         return None
-    own_profile = _path_resolve(SelfIdentity.profile_dir())
+    profiles_root = _path_resolve(os.path.join(get_shepherd_home(), "profiles"))
     r_str = str(resolved)
     for d in SelfIdentity.protected_dirs():
         base = _path_resolve(d)
@@ -356,11 +392,9 @@ def _is_protected_path(path: str) -> Optional[str]:
             continue
         b_str = str(base)
         if r_str == b_str or r_str.startswith(b_str + os.sep):
-            # 层 A 豁免：仅对自身份目录生效，且相对剩余以 skills 开头
-            if own_profile is not None and b_str == str(own_profile):
-                remainder = r_str[len(b_str):].lstrip(os.sep)
-                if remainder and remainder.split(os.sep, 1)[0] == _L3_SKILLS_SUBDIR:
-                    continue
+            # 豁免：profile 目录（层 A 自身份 + 层 B 管理员）的 skills/ 生长区
+            if _is_l3_skills_write(b_str, r_str, profiles_root):
+                continue
             return d
     return None
 

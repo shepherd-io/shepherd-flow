@@ -6,6 +6,16 @@ SelfGuard: 自我操作拦截 (design-self-guard-v1.0)
 
 from .approval import ApprovalEngine, RiskLevel, ApprovalMode
 from .audit import AuditLogger
+from .roles import (
+    ROLE_PLATFORM_ADMIN,
+    ROLE_SKILL_ADMIN,
+    ROLE_STANDARD,
+    can_publish_skills,
+    current_profile_id,
+    get_profile_role,
+    is_admin_role,
+    list_admin_profile_ids,
+)
 from .self_guard import (
     FlowMode,
     GuardResult,
@@ -26,6 +36,9 @@ from .self_guard import (
 
 __all__ = [
     "ApprovalEngine", "RiskLevel", "ApprovalMode", "AuditLogger",
+    "ROLE_PLATFORM_ADMIN", "ROLE_SKILL_ADMIN", "ROLE_STANDARD",
+    "can_publish_skills", "current_profile_id", "get_profile_role",
+    "is_admin_role", "list_admin_profile_ids",
     "FlowMode", "GuardResult", "SelfIdentity",
     "audit_block", "check_command", "check_path", "determine_flow_mode",
     "format_block_message", "get_flow_mode", "list_events",

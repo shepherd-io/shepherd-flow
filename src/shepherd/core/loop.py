@@ -25,6 +25,7 @@ from ..tools import (
 from ..tools.db_query import db_query_tool
 from ..tools.skill_view import SKILL_VIEW_TOOL_DEF
 from ..tools.skills_list import SKILLS_LIST_TOOL_DEF
+from ..tools.skill_publish import SKILL_PUBLISH_TOOL_DEF
 from .llm import LLM
 from ..gateway.status import APPROVAL_TOOLS, get_reporter
 
@@ -44,6 +45,11 @@ def _build_registry() -> ToolRegistry:
     registry.register(db_query_tool)
     registry.register(SKILL_VIEW_TOOL_DEF)
     registry.register(SKILLS_LIST_TOOL_DEF)
+    # skill_publish: 共享 L2 技能发布通道 —— 所有 profile 主 agent 可见，
+    # 权限由工具内角色门禁控制（standard 调用被拒）
+    # Shared L2 publishing channel — visible to every main agent; the role
+    # gate inside the tool denies non-admin callers.
+    registry.register(SKILL_PUBLISH_TOOL_DEF)
     # ── Story tools ──
     registry.register(STORY_CREATE_TOOL_DEF)
     registry.register(STORY_ADVANCE_TOOL_DEF)
