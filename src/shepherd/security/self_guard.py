@@ -783,7 +783,7 @@ def check_command(command: str) -> GuardResult:
 def check_path(path: str, tool_name: str = "write") -> GuardResult:
     """检查文件写入路径 · Check a file write/patch target path.
 
-    resolve 后命中保护目录 → 自我修改类（按 flow_mode deny/approval）。
+    resolve 后命中保护目录 / 受保护文件 → 自我修改类（按 flow_mode deny/approval）。
     """
     if not path:
         return GuardResult()
@@ -791,6 +791,12 @@ def check_path(path: str, tool_name: str = "write") -> GuardResult:
     if protected:
         return _self_modify_result(
             tool_name, f"目标路径命中保护目录 · target path hits protected dir: {protected}",
+            matched=path,
+        )
+    file_match = _is_protected_file(path)
+    if file_match:
+        return _self_modify_result(
+            tool_name, f"目标路径命中受保护文件 · target path hits protected file: {file_match}",
             matched=path,
         )
     return GuardResult()
@@ -977,6 +983,7 @@ def summarize() -> dict[str, Any]:
         "service": SelfIdentity.service(),
         "processes": SelfIdentity.processes(),
         "protected_dirs": SelfIdentity.protected_dirs(),
+        "protected_files": SelfIdentity.protected_files(),
         "pid": SelfIdentity.current_pid(),
         "flow_mode": get_flow_mode().value,
         "engine_configured": _engine is not None,

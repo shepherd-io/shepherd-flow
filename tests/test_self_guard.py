@@ -728,3 +728,123 @@ async def test_business_write_does_not_ask_approval(tmp_path, monkeypatch):
     assert not (tmp_path / "protected" / "shepherd-flow" / "src" / "z.py").exists()
     # 未生成任何审批请求 · No approval request created
     assert engine.list_pending("code.modify") == []
+
+
+# ── v2.0 §4.2 凭据保护 · protected_files ─────────────────────────────
+# 设计: docs/security/self-guard.md R2 —— feishu-creds-*.json / feishu-reg.json /
+# shared.env 写操作拦截（BUSINESS deny / DEVELOPMENT approval），读放行。
+# protected_files 与 protected_dirs 并列的精确文件清单；env SHEPHERD_SELFGUARD_PROTECTED_FILES
+# 冒号分隔**追加**（不清空默认——凭据保护为硬底线）。
+
+
+def test_protected_files_defaults_resolved(tmp_path, monkeypatch):
+    """默认清单按 SHEPHERD_HOME 解析 · Defaults resolved via SHEPHERD_HOME."""
+    from shepherd.security.self_guard import SelfIdentity
+
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    monkeypatch.delenv("SHEPHERD_SELFGUARD_PROTECTED_FILES", raising=False)
+    files = SelfIdentity.protected_files()
+    assert os.path.join(str(tmp_path), "feishu-creds-*.json") in files
+    assert os.path.join(str(tmp_path), "feishu-reg.json") in files
+    assert os.path.join(str(tmp_path), "shared.env") in files
+
+
+def test_check_path_creds_denied_business(tmp_path, monkeypatch):
+    """write_file/patch 目标命中任一凭据 → BUSINESS deny."""
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    set_flow_mode("business")
+    for name in ("feishu-creds-agent-a.json", "feishu-creds-muyangren.json",
+                 "feishu-creds-agent-a.json", "feishu-reg.json", "shared.env"):
+        r = check_path(str(tmp_path / name), "write_file")
+        assert r.blocked, name
+        assert r.category == "self_modify", name
+        assert r.decision == "deny", name
+
+
+def test_check_path_creds_approval_development(tmp_path, monkeypatch):
+    """DEVELOPMENT 模式 → 命中凭据触发 code.modify 审批 · approval."""
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    set_flow_mode("development")
+    r = check_path(str(tmp_path / "feishu-creds-agent-a.json"), "write_file")
+    assert r.blocked and r.category == "self_modify" and r.decision == "approval"
+
+
+def test_check_path_creds_similar_names_allowed(tmp_path, monkeypatch):
+    """相似但不命中清单的文件放行（无误伤）· Similar-but-unlisted files allowed."""
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    set_flow_mode("business")
+    for name in ("feishu-creds.json", "feishu-creds-agent-a.json.bak",
+                 "feishu-creds-agent-a.json.old", "shared.yaml", "shared.env.example",
+                 "feishu-reg.txt", "notes.md", "feishu-creds.json.backup"):
+        r = check_path(str(tmp_path / name), "write_file")
+        assert not r.blocked, name
+
+
+def test_check_command_write_creds_blocked(tmp_path, monkeypatch):
+    """terminal 写凭据（重定向/rm/tee/mv/touch/cd 相对）→ deny."""
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    set_flow_mode("business")
+    home = str(tmp_path)
+    cmds = (
+        f'echo "x" > {home}/feishu-creds-agent-a.json',
+        f'echo "x" >> {home}/shared.env',
+        f'printf "x" > {home}/feishu-reg.json',
+        f'rm -f {home}/feishu-creds-muyangren.json',
+        f'tee {home}/feishu-reg.json',
+        f'mv /tmp/a.txt {home}/shared.env',
+        f'touch {home}/feishu-creds-agent-a.json',
+        f'cd {home} && echo x > feishu-creds-new.json',
+    )
+    for cmd in cmds:
+        r = check_command(cmd)
+        assert r.blocked, cmd
+        assert r.category == "self_modify", cmd
+        assert r.decision == "deny", cmd
+
+
+def test_check_command_read_creds_allowed(tmp_path, monkeypatch):
+    """读凭据放行（cat/echo 无重定向/ls/管道/读后重定向到非保护）· Reads allowed."""
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    set_flow_mode("business")
+    home = str(tmp_path)
+    cmds = (
+        f"cat {home}/feishu-creds-agent-a.json",
+        f"echo 'inspect {home}/feishu-creds-agent-a.json'",
+        f"ls -la {home}/feishu-creds-*.json",
+        f"cat {home}/shared.env > /tmp/out.txt",
+        f"cat {home}/feishu-reg.json | grep app_id",
+        f"sed -n '1p' {home}/shared.env",
+    )
+    for cmd in cmds:
+        r = check_command(cmd)
+        assert not r.blocked, cmd
+
+
+def test_protected_files_env_append_keeps_defaults(tmp_path, monkeypatch):
+    """SHEPHERD_SELFGUARD_PROTECTED_FILES 冒号追加，不清空默认 · Env appends, never drops defaults."""
+    from shepherd.security.self_guard import SelfIdentity
+
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    monkeypatch.setenv("SHEPHERD_SELFGUARD_PROTECTED_FILES",
+                       "/tmp/sg-extra-a.env:/tmp/sg-extra-b.env")
+    files = SelfIdentity.protected_files()
+    assert str(tmp_path / "feishu-creds-*.json") in files  # 默认保留
+    assert "/tmp/sg-extra-a.env" in files
+    assert "/tmp/sg-extra-b.env" in files
+    set_flow_mode("business")
+    r = check_path("/tmp/sg-extra-a.env", "write_file")
+    assert r.blocked and r.category == "self_modify"
+    r = check_command("echo x > /tmp/sg-extra-b.env")
+    assert r.blocked and r.category == "self_modify"
+    assert not check_path("/tmp/sg-other.env", "write_file").blocked  # 未追加的不拦
+
+
+def test_check_command_code_exec_creds_blocked(tmp_path, monkeypatch):
+    """python -c 写现有凭据文件 → 拦（glob 文本兜底）· code exec on creds blocked."""
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    set_flow_mode("business")
+    cred = tmp_path / "feishu-creds-demo.json"
+    cred.write_text("{}")
+    cmd = f'python3 -c "open(\'{cred}\',\'w\').write(\'x\')"'
+    r = check_command(cmd)
+    assert r.blocked and r.category == "self_modify"
