@@ -604,20 +604,20 @@ class TestToolMultiActionPreview:
         r.tool_called("skill_publish", {"action": "create", "name": "my-skill",
                                         "content": "很长的技能正文"})
         out = stream.getvalue()
-        assert "📤 技能: 发布 my-skill" in out
+        assert "📤 技能: ✨ 创建 my-skill" in out
         assert "技能正文" not in out    # content 不贴进预览
 
     def test_skill_publish_zh_patch(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("skill_publish", {"action": "patch", "name": "my-skill", "content": "x"})
         out = stream.getvalue()
-        assert "📤 技能: 更新 my-skill" in out
+        assert "📤 技能: ⬆️ 更新 my-skill" in out
 
     def test_skill_publish_zh_archive(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("skill_publish", {"action": "archive", "name": "old-skill", "content": "x"})
         out = stream.getvalue()
-        assert "📤 技能: 备份 old-skill" in out
+        assert "📤 技能: 💾 备份 old-skill" in out
 
     def test_skill_publish_en_branches(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
@@ -674,9 +674,9 @@ class TestToolMultiActionPreview:
         lm_en = LocaleManager("en")
         assert lm_zh.t("tool.action.db_query") == "{db}"
         assert lm_en.t("tool.action.db_query") == "{db}"
-        assert lm_zh.t("tool.action.skill_publish.create") == "发布 {name}"
-        assert lm_zh.t("tool.action.skill_publish.patch") == "更新 {name}"
-        assert lm_zh.t("tool.action.skill_publish.archive") == "备份 {name}"
+        assert lm_zh.t("tool.action.skill_publish.create") == "✨ 创建 {name}"
+        assert lm_zh.t("tool.action.skill_publish.patch") == "⬆️ 更新 {name}"
+        assert lm_zh.t("tool.action.skill_publish.archive") == "💾 备份 {name}"
         assert lm_en.t("tool.action.skill_publish.create") == "publish {name}"
         assert lm_en.t("tool.action.skill_publish.patch") == "update {name}"
         assert lm_en.t("tool.action.skill_publish.archive") == "archive {name}"

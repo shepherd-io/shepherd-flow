@@ -31,7 +31,7 @@ tool:
   done: "✅ {label}: {arg}{result}"
   label:
     read_file: "📖 读取"
-    write_file: "✏️ 写入"
+    write_file: "🖋️ 写入"
     search_files: "🔍 搜索"
     patch: "🩹 修复"
     terminal: "💻 终端"
@@ -41,7 +41,7 @@ tool:
     send_message: "💬 发信"
     clarify: "❓ 追问"
     text_to_speech: "🔊 朗读"
-    skill_view: "📚 技能"
+    skill_view: "👀 技能"
     skills_list: "📋 技能集"
     skill_publish: "📤 技能"
     fact_store: "🧠 事实"
@@ -93,9 +93,9 @@ tool:
     story_archive: "归档 {story_id}"
     db_query: "{db}"
     skill_publish:                    # 单工具多动作（按 args[action] 分支）· multi-action tool
-      create: "发布 {name}"
-      patch: "更新 {name}"
-      archive: "备份 {name}"
+      create: "✨ 创建 {name}"
+      patch: "⬆️ 更新 {name}"
+      archive: "💾 备份 {name}"
   arg_list_count: "{n} 项"                # list 参数摘要 · list arg summary
 response:
   ready: "回复就绪 ({chars} 字符)"

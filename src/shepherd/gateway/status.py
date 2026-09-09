@@ -124,7 +124,7 @@ class StatusReporter(ABC):
                 pass  # template needs a missing key → fall through to generic scan
         # 1b. Action sub-branch template for multi-action tools (single tool,
         #     many actions — e.g. skill_publish → tool.action.skill_publish.create
-        #     = "发布 {name}"). Top-level template is a dict (LocaleManager returns
+        #     = "✨ 创建 {name}"). Top-level template is a dict (LocaleManager returns
         #     the key for non-string values) or missing → branch by args["action"].
         #     单工具多动作：一级模板是 dict 或缺失时按 args[action] 分支二级模板
         action_val = args.get("action")
