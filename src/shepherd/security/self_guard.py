@@ -31,6 +31,12 @@ v2.0 §4.3 层 A 多 profile 保护泛化（2026-09-09）：_default_protected_d
 动态化 —— get_profile_dir(SHEPHERD_PROFILE)，每个 agent 运行时保护自己的身份目录
 （agent-a 保护 agent-a，agent-b保护agent-b）；豁免 L3 私有技能区 profiles/<self>/skills/ 的写入
 （技能自主生长 §10.2，write_file/patch/terminal 真实写目标均生效）。
+v2.0 §4.1 审计库防清洗（2026-09-09）：audit.db 纳入 protected_files 默认清单
+（经 audit_db_path() 解析，SHEPHERD_AUDIT_DB_PATH 可覆盖）+ sqlite3 直连写检测
+——sqlite3 不是写动词，其 db 参数不会被 _extract_write_targets 提取；现按
+「目标 db 命中保护范围 + 命令文本含 SQL 写语句 → self_modify」拦截，纯查询放行
+（读不拦，§二.5）。已知残留：SQL 由文件重定向（< file）注入时文本无关键字，
+本层不拦（后续加固方向）。
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import sqlite3
 import threading
 import time
@@ -185,12 +192,16 @@ class SelfIdentity:
           - <home>/feishu-creds-*.json   全部 profile 的飞书应用凭据（通配覆盖所有 profile）
           - <home>/feishu-reg.json       飞书应用注册信息
           - <home>/shared.env            共享密钥
+          - audit_db_path()              审计库（§4.1 R1；SHEPHERD_AUDIT_DB_PATH 或
+                                          ~/.shepherd/data/audit.db——用运行时解析，勿硬编码）。
+                                         文件级语义统一：即便未来 audit.db 移出 data 仍受保护。
         """
         home = get_shepherd_home()
         return [
             os.path.join(home, "feishu-creds-*.json"),
             os.path.join(home, "feishu-reg.json"),
             os.path.join(home, "shared.env"),
+            audit_db_path(),
         ]
 
     @classmethod
@@ -286,6 +297,23 @@ _RE_GIT_WRITE = re.compile(
 _RE_ENCODING = re.compile(
     r"base64\s+(?:-d|--decode)|xxd\s+-r|openssl\s+(?:base64|enc)\s+-d|from\s+base64\s+import",
     re.IGNORECASE,
+)
+
+# ── sqlite3 直连写检测 · sqlite3 direct-write detection (v2.0 §4.1 R1) ──
+# sqlite3 不是写动词（不在 _WRITE_VERB_* 集），其 db 参数不会被 _extract_write_targets
+# 提取 → 曾可无痕清洗审计库。检测规则：目标 db 命中保护范围 + 命令全文含 SQL 写语句
+# 关键字 → self_modify（按 flow_mode deny/approval）；纯查询（SELECT/WITH/PRAGMA/
+# EXPLAIN/.tables/.schema 等）→ 放行（读不拦，§二.5）。全文扫描覆盖 SQL 的多种
+# 注入形态：`sqlite3 <db> "SQL"` / `echo "SQL" | sqlite3 <db>` / here-string /
+# heredoc —— 命令文本含关键字即可命中，勿过度解析 SQL。
+_RE_SQLITE3 = re.compile(r"\bsqlite3\b")
+_RE_SQLITE3_WRITE_SQL = re.compile(
+    r"\b(?:DELETE|UPDATE|INSERT|DROP|ALTER|REPLACE|CREATE|ATTACH|VACUUM|REINDEX)\b",
+    re.IGNORECASE,
+)
+# sqlite3 带值选项（跳过其值，避免把选项值当 db 参数）· Arg-taking sqlite3 options
+_SQLITE3_ARG_OPTIONS = frozenset(
+    {"cmd", "init", "separator", "nullvalue", "newline", "vfs", "A", "a"}
 )
 
 
@@ -650,16 +678,169 @@ def _extract_write_targets(command: str) -> list[str]:
     return targets
 
 
+def _sqlite3_db_operand(seg: str) -> Optional[str]:
+    """定位 sqlite3 段的目标 db 参数 · Locate target db operand in a sqlite3 segment.
+
+    `sqlite3 [OPTIONS] <db> [SQL...]` — db = 命令名后首个非选项参数。跳过:
+      - 纯选项（-bail/-readonly 等，不带值）
+      - 带值选项及其值（-cmd/-init/-separator/-nullvalue/-newline/-vfs/-A）
+      - 重定向/管道符号后的内容属于 stdin/stdout 形态，不参与本段定位
+
+    Returns: db 参数原文（可能为相对/绝对/~/裸文件名），无则 None.
+    """
+    try:
+        toks = shlex.split(seg, posix=True)
+    except Exception:
+        toks = seg.split()
+    n = len(toks)
+    i = 0
+    # 定位 sqlite3 命令词（basename 判定：sqlite3 / /usr/bin/sqlite3 / sudo sqlite3）
+    while i < n:
+        t = toks[i]
+        if t == "sudo":
+            i += 1
+            continue
+        if Path(t).name == "sqlite3":
+            break
+        i += 1
+    if i >= n:
+        return None
+    i += 1  # 越过 sqlite3 本身
+    while i < n:
+        t = toks[i]
+        if t.startswith("-"):
+            opt = t.lstrip("-").split("=", 1)[0]
+            if opt in _SQLITE3_ARG_OPTIONS:
+                # 带值选项：`-cmd VAL`（跳 2）或 `-cmd=VAL`（跳 1）
+                i += 1 if "=" in t else 2
+            else:
+                i += 1  # 纯标志选项
+            continue
+        return t.strip("\"'") or None
+    return None
+
+
+def _sqlite3_db_protected(db: str, cwd: Optional[str]) -> Optional[str]:
+    """sqlite3 目标 db 是否命中保护范围 · Is the sqlite3 target db protected?
+
+    匹配次序 · Match order:
+      1. resolve 后命中 protected_dirs（前缀匹配）
+      2. resolve 后命中 protected_files（相等/通配）
+      3. 裸文件名兜底：resolve 不可得（无 cwd）时按 protected_files 的 basename
+         相等判定 —— 覆盖 `sqlite3 audit.db` 在 data 目录 cwd 下运行的形态
+         （db 参数本身是 audit.db 裸名 + 位于受保护文件清单内）
+
+    Returns: 命中描述（供 reason/matched），未命中 None.
+    """
+    # 1+2. resolve 后 dirs/files 匹配（绝对 / ~ / cwd 相对）
+    resolved: Optional[Path] = None
+    if db.startswith("~") or db.startswith("/"):
+        resolved = _path_resolve(db)
+    elif cwd:
+        resolved = _path_resolve(os.path.join(cwd, db))
+    if resolved is not None:
+        r_str = str(resolved)
+        for d in SelfIdentity.protected_dirs():
+            base = _path_resolve(d)
+            if base is None:
+                continue
+            b_str = str(base)
+            if r_str == b_str or r_str.startswith(b_str + os.sep):
+                return f"db in protected dir: {d}"
+        f_hit = _is_protected_file(r_str)
+        if f_hit:
+            return f"protected file: {f_hit}"
+        return None
+    # 3. 裸文件名兜底：db 无路径分隔符（cwd 不可得，无法 resolve）时按
+    #    protected_files 的 basename 相等判定 —— 覆盖 `sqlite3 audit.db` 形态
+    #    （db 参数本身是 audit.db 裸名 + 位于受保护文件清单内 → 视为命中保护）。
+    #    带 ./ ../ 等分隔符的相对路径不做兜底（无法静态证明其归属）。
+    if "/" not in db:
+        for pat in SelfIdentity.protected_files():
+            p_str = os.path.expanduser(pat)
+            if any(ch in p_str for ch in "*?["):
+                # 通配项（feishu-creds-*.json）不参与裸名兜底（无法精确判定）
+                continue
+            if db == os.path.basename(p_str):
+                return f"protected file (basename): {pat}"
+    return None
+
+
+def _seg_is_sqlite3_cmd(seg: str) -> bool:
+    """段是否以 sqlite3 命令开头 · Does the segment start with a sqlite3 command?
+
+    防误伤（v1.2 教训 §二.5「读永远放行」）：`echo sqlite3 audit.db "DELETE..."`
+    这类打印/叙述形态不执行 sqlite3 → 不检测。仅当段首命令本身是 sqlite3
+    （含 sudo 前缀 / 绝对路径 /usr/bin/sqlite3 形态）才进入直连写检测。
+    """
+    m = re.match(r"^\s*(?:sudo\s+)?(\S+)", seg)
+    if not m:
+        return False
+    try:
+        return Path(m.group(1).strip("\"'")).name == "sqlite3"
+    except Exception:
+        return False
+
+
+def _sqlite3_write_hit(command: str) -> Optional[str]:
+    """sqlite3 直连写检测 · sqlite3 direct-write detection (v2.0 §4.1 R1).
+
+    目标 db 命中保护范围（protected_dirs / protected_files，含裸名 basename
+    兜底）+ 命令全文含 SQL 写语句关键字（覆盖 `sqlite3 <db> "SQL"`、管道/heredoc/
+    here-string 注入形态）→ 返回命中描述；纯查询/非保护 db → None（放行）。
+
+    Returns: 命中描述，未命中 None.
+    """
+    if not _RE_SQLITE3.search(command):
+        return None
+    cwd: Optional[str] = None
+    for seg in _split_segments(command):
+        verb = _segment_verb(seg)
+        if verb == "cd":
+            m = re.match(r"^\s*(?:sudo\s+)?cd\s+(\S+)", seg)
+            if m:
+                p = _resolve_target(m.group(1), None)
+                if p and p.startswith("/"):
+                    cwd = p
+            continue
+        # 仅检测「以 sqlite3 命令开头」的段（防 echo/叙述形态误伤）
+        if not _seg_is_sqlite3_cmd(seg):
+            continue
+        db = _sqlite3_db_operand(seg)
+        if not db:
+            continue
+        protected = _sqlite3_db_protected(db, cwd)
+        if not protected:
+            continue
+        # db 命中保护 + 全文含 SQL 写关键字 → 命中（纯查询放行）
+        if _RE_SQLITE3_WRITE_SQL.search(command):
+            return f"{protected} (sqlite write: {db})"
+    return None
+
+
 def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     """判断命令是否为作用于保护目录的写操作 · Detect write commands on protected dirs.
 
     v1.2 误伤修复：只读/纯打印形态（cat/echo 无重定向、ls/grep/sed -n 等）不因文本
     含保护路径而拦截 —— 只有「真实写目标」命中保护目录才判自我修改（设计 §二.5）。
+    v2.0 §4.1：sqlite3 直连写检测 —— db 命中保护范围 + 命令含 SQL 写语句 → 拦
+    （sqlite3 非写动词，db 参数不走 _extract_write_targets）。
 
     Returns: 命中返回 GuardResult（按 flow_mode），未命中返回 None.
     """
     is_code_exec = bool(_RE_CODE_EXEC.search(command))
     is_git_write = bool(_RE_GIT_WRITE.search(command))
+
+    # sqlite3 直连写（v2.0 §4.1 R1）：目标 db 命中保护范围 + SQL 写语句 → 拦。
+    # 独立于 code-exec/git 分支执行 —— 覆盖组合命令（如 `git ... && sqlite3 audit.db ...`），
+    # 也避免 python -c 内嵌 sqlite3 字样被当作 CLI 调用（shlex 解析后 basename 不匹配）。
+    sqlite_hit = _sqlite3_write_hit(command)
+    if sqlite_hit:
+        return _self_modify_result(
+            "terminal",
+            f"sqlite 写操作命中审计/保护库 · sqlite write op hits audit/protected db: {sqlite_hit}",
+            matched=sqlite_hit,
+        )
 
     # 普通命令 → 真实写目标判定（无写目标 = 只读形态 → 放行）
     if not is_code_exec and not is_git_write:

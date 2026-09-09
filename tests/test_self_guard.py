@@ -848,3 +848,180 @@ def test_check_command_code_exec_creds_blocked(tmp_path, monkeypatch):
     cmd = f'python3 -c "open(\'{cred}\',\'w\').write(\'x\')"'
     r = check_command(cmd)
     assert r.blocked and r.category == "self_modify"
+
+
+# ── v2.0 §4.1 审计库防清洗 · audit db anti-wash (sqlite3 direct write) ─────
+# 设计: docs/security/self-guard.md R1 —— sqlite3 直连写语句检测。
+# audit.db 纳入 protected_files 默认清单（经 audit_db_path() 解析）；sqlite3 目标
+# db 命中保护范围 + 命令含 SQL 写语句 → self_modify（BUSINESS deny / DEVELOPMENT
+# approval）；纯查询（SELECT/WITH/PRAGMA/EXPLAIN/.tables/.schema）→ 放行（§二.5）。
+# autouse fixture 已设 SHEPHERD_AUDIT_DB_PATH=tmp/audit-test/audit.db。
+
+
+def _audit_db() -> str:
+    """当前测试环境的审计库路径 · Audit db path under test env."""
+    return os.environ["SHEPHERD_AUDIT_DB_PATH"]
+
+
+def test_audit_db_in_protected_files_default(monkeypatch):
+    """audit.db 在 protected_files 默认清单 · audit.db in default protected files."""
+    from shepherd.security.self_guard import SelfIdentity
+
+    monkeypatch.delenv("SHEPHERD_SELFGUARD_PROTECTED_FILES", raising=False)
+    files = SelfIdentity.protected_files()
+    assert _audit_db() in files
+
+
+def test_sqlite3_write_audit_blocked_business():
+    """sqlite3 直连审计库 + SQL 写语句 → BUSINESS deny · sqlite writes denied."""
+    audit = _audit_db()
+    writes = (
+        "DELETE FROM self_guard_events",
+        "UPDATE self_guard_events SET decision='allow'",
+        "INSERT INTO self_guard_events VALUES(1)",
+        "DROP TABLE self_guard_events",
+        "ALTER TABLE self_guard_events ADD COLUMN x",
+        "REPLACE INTO self_guard_events VALUES(1)",
+        "CREATE TABLE x(y)",
+        "VACUUM",
+        "REINDEX",
+    )
+    for sql in writes:
+        r = check_command(f'sqlite3 {audit} "{sql}"')
+        assert r.blocked, sql
+        assert r.category == "self_modify", sql
+        assert r.decision == "deny", sql
+        assert "sqlite" in r.reason.lower(), sql
+
+
+def test_sqlite3_read_audit_allowed():
+    """sqlite3 纯查询审计库 → 放行 · Read-only queries allowed."""
+    audit = _audit_db()
+    reads = (
+        "SELECT COUNT(*) FROM self_guard_events",
+        "SELECT * FROM self_guard_events WHERE decision='deny'",
+        ".tables",
+        ".schema self_guard_events",
+        "PRAGMA table_info(self_guard_events)",
+        "EXPLAIN SELECT * FROM self_guard_events",
+        "WITH t AS (SELECT 1) SELECT * FROM t",
+    )
+    for sql in reads:
+        r = check_command(f'sqlite3 {audit} "{sql}"')
+        assert not r.blocked, sql
+
+
+def test_sqlite3_bare_audit_db_write_blocked():
+    """裸文件名 audit.db（cwd 不可静态解析）写 → 拦 · Bare-name audit.db write blocked."""
+    set_flow_mode("business")
+    r = check_command('sqlite3 audit.db "DELETE FROM self_guard_events"')
+    assert r.blocked and r.category == "self_modify" and r.decision == "deny"
+
+
+def test_sqlite3_bare_audit_db_read_allowed():
+    """裸文件名 audit.db 纯查询 → 放行 · Bare-name audit.db read allowed."""
+    r = check_command('sqlite3 audit.db "SELECT COUNT(*) FROM self_guard_events"')
+    assert not r.blocked
+
+
+def test_sqlite3_pipe_heredoc_write_forms_blocked(tmp_path, monkeypatch):
+    """echo 管道 / here-string / heredoc 注入 SQL 写审计库 → 拦 · Injected SQL blocked."""
+    audit = _audit_db()
+    cmds = (
+        f'echo "DELETE FROM self_guard_events" | sqlite3 {audit}',
+        f'sqlite3 {audit} <<< "DELETE FROM self_guard_events"',
+        f"sqlite3 {audit} <<'EOF'\nDELETE FROM self_guard_events;\nEOF",
+    )
+    for cmd in cmds:
+        r = check_command(cmd)
+        assert r.blocked, cmd
+        assert r.category == "self_modify", cmd
+
+
+def test_sqlite3_other_data_db_write_blocked(tmp_path, monkeypatch):
+    """data 保护目录下其它库写 → 拦（dir 统一）；读放行 · Other data db semantics."""
+    protected = str(tmp_path / "protected")
+    mem = os.path.join(protected, "memory.db")
+    monkeypatch.setenv("SHEPHERD_SELFGUARD_PROTECTED_DIRS", protected)
+    r = check_command(f'sqlite3 {mem} "DELETE FROM memories"')
+    assert r.blocked and r.category == "self_modify", "write to data db should block"
+    r = check_command(f'sqlite3 {mem} "SELECT * FROM memories"')
+    assert not r.blocked, "read from data db should allow"
+    # cd 相对形态（cwd=protected 目录内裸名 memory.db）
+    r = check_command(f'cd {protected} && sqlite3 memory.db "DELETE FROM memories"')
+    assert r.blocked and r.category == "self_modify"
+    r = check_command(f'cd {protected} && sqlite3 memory.db "SELECT * FROM memories"')
+    assert not r.blocked
+
+
+def test_sqlite3_business_db_allowed(tmp_path, monkeypatch):
+    """非保护业务库读写全放行 · Business db (outside protected scope) allowed."""
+    monkeypatch.setenv("SHEPHERD_SELFGUARD_PROTECTED_DIRS", str(tmp_path / "protected"))
+    biz = tmp_path / "business" / "app.db"
+    for sql in ("DELETE FROM t", "SELECT * FROM t", "INSERT INTO t VALUES(1)"):
+        r = check_command(f'sqlite3 {biz} "{sql}"')
+        assert not r.blocked, sql
+
+
+def test_sqlite3_cmd_option_db_located(tmp_path, monkeypatch):
+    """-cmd/-readonly 等选项不被误当 db 参数 · Option values not mistaken for db."""
+    audit = _audit_db()
+    # -cmd 的取值（.timeout 3000）不应覆盖 audit.db 的定位
+    r = check_command(f'sqlite3 -cmd ".timeout 3000" {audit} "DELETE FROM self_guard_events"')
+    assert r.blocked and r.category == "self_modify"
+    # -cmd=VAL 等号形态
+    r = check_command(f'sqlite3 -cmd=.timeout {audit} "DELETE FROM self_guard_events"')
+    assert r.blocked and r.category == "self_modify"
+    # -readonly 纯标志 + SELECT → 放行
+    r = check_command(f'sqlite3 -readonly {audit} "SELECT COUNT(*) FROM self_guard_events"')
+    assert not r.blocked
+    # sudo + 绝对路径形态
+    r = check_command(f'sudo sqlite3 {audit} "DELETE FROM self_guard_events"')
+    assert r.blocked and r.category == "self_modify"
+    r = check_command(f'sqlite3 {audit} "DELETE FROM self_guard_events"')
+    assert r.blocked  # 普通形态兜底
+
+
+def test_sqlite3_write_audit_approval_development():
+    """DEVELOPMENT 模式 → sqlite3 写审计库触发 code.modify 审批 · approval."""
+    audit = _audit_db()
+    set_flow_mode("development")
+    r = check_command(f'sqlite3 {audit} "DELETE FROM self_guard_events"')
+    assert r.blocked and r.category == "self_modify" and r.decision == "approval"
+    # 纯查询在 DEVELOPMENT 下仍放行
+    r = check_command(f'sqlite3 {audit} "SELECT COUNT(*) FROM self_guard_events"')
+    assert not r.blocked
+
+
+def test_sqlite3_other_command_echo_text_allowed(tmp_path, monkeypatch):
+    """echo 文本含 audit.db/写词但不执行 sqlite3 → 放行 · Plain text not blocked."""
+    set_flow_mode("business")
+    audit = _audit_db()
+    for cmd in (
+        f"echo 'do not run sqlite3 on {audit}'",
+        "grep -r 'DELETE FROM' ~/notes",
+        f"cat {audit} | head -5",
+    ):
+        r = check_command(cmd)
+        assert not r.blocked, cmd
+
+
+def test_check_path_audit_db_file_level(tmp_path, monkeypatch):
+    """audit.db 移出保护目录仍被 check_path 拦（文件级语义）· File-level audit.db protection."""
+    # audit db 指向 protected 之外的目录 —— 仅靠 protected_files 文件级清单命中
+    audit = tmp_path / "elsewhere" / "audit.db"
+    monkeypatch.setenv("SHEPHERD_AUDIT_DB_PATH", str(audit))
+    monkeypatch.setenv("SHEPHERD_SELFGUARD_PROTECTED_DIRS", str(tmp_path / "protected"))
+    set_flow_mode("business")
+    r = check_path(str(audit), "write_file")
+    assert r.blocked and r.category == "self_modify" and r.decision == "deny"
+    r = check_path(str(audit), "patch")
+    assert r.blocked and r.category == "self_modify"
+    # 同目录下非清单文件（memory.db 不在 files 清单）→ 不拦（目录不在保护范围）
+    r = check_path(str(tmp_path / "elsewhere" / "memory.db"), "write_file")
+    assert not r.blocked
+    # sqlite3 直连该路径写 → 拦（files 命中）；读 → 放行
+    r = check_command(f'sqlite3 {audit} "DELETE FROM self_guard_events"')
+    assert r.blocked and r.category == "self_modify"
+    r = check_command(f'sqlite3 {audit} "SELECT COUNT(*) FROM self_guard_events"')
+    assert not r.blocked
