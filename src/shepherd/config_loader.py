@@ -60,6 +60,13 @@ DEFAULT_CONFIG: dict = {
         "streaming": True,
         "clarify_timeout": 300,
         "temperature": None,       # null = 使用模型默认值
+        # 收到消息回执策略（Typing reaction + ✅ 完成前缀 + 文本降级）
+        # 心跳（⏳ 处理中… N 分钟）保持现状（180s 固定），未设开关键
+        "ack": {
+            "mode": "reaction",        # reaction | text | none（默认 reaction）
+            "text_fallback": True,     # reaction 失败/平台不支持 → 「⏳ 处理中...」文本兜底
+            "done_prefix": True,       # 最终回复开头加 ✅（平台无关，代码层注入）
+        },
     },
     # ── 能力默认值 ──
     "capabilities": {

@@ -15,9 +15,12 @@ import os
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from shepherd.gateway.adapter_base import (
+    PROCESSING_FAILURE,
+    PROCESSING_SUCCESS,
     InboundMessage,
     PlatformAdapter,
     PlatformUser,
@@ -405,9 +408,250 @@ class TestFeishuAdapterMetadata:
     def test_platform_name(self, feishu_adapter):
         assert feishu_adapter.platform_name() == "feishu"
 
-    def test_send_reaction_noop(self, feishu_adapter):
-        """send_reaction is currently a no-op; should not raise."""
-        asyncio.run(feishu_adapter.send_reaction("msg_001", "👍"))
+
+# ═══════════════════════════════════════════════════════
+# FeishuAdapter reaction tests
+# ═══════════════════════════════════════════════════════
+
+
+class TestFeishuAdapterReaction:
+    """Message reaction create/remove + processing-status hooks."""
+
+    def _inbound(self, message_id="om_react_1", chat_id="oc_chat1"):
+        return InboundMessage(
+            platform="feishu",
+            message_id=message_id,
+            user_id="ou_user1",
+            chat_id=chat_id,
+            chat_type="dm",
+            content="hi",
+        )
+
+    # ── send_reaction (HTTP layer) ──
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.post")
+    def test_send_reaction_success(self, mock_post, mock_token, feishu_adapter):
+        mock_token.return_value = "tok_ok"
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "code": 0,
+            "data": {"reaction_id": "rx_123"},
+        }
+        mock_resp.raise_for_status.return_value = None
+        mock_post.return_value = mock_resp
+
+        result = asyncio.run(
+            feishu_adapter.send_reaction("om_react_1", "Typing")
+        )
+        assert result.success is True
+        assert result.message_id == "rx_123"
+        # Request path + body shape (emoji_type key, not Unicode char)
+        args, kwargs = mock_post.call_args
+        assert "/im/v1/messages/om_react_1/reactions" in str(args[0])
+        assert kwargs["json"] == {"reaction_type": {"emoji_type": "Typing"}}
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.post")
+    def test_send_reaction_api_error(self, mock_post, mock_token, feishu_adapter):
+        mock_token.return_value = "tok_ok"
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "code": 230006,
+            "msg": "reaction not supported for this message",
+        }
+        mock_resp.raise_for_status.return_value = None
+        mock_post.return_value = mock_resp
+
+        result = asyncio.run(
+            feishu_adapter.send_reaction("om_react_1", "Typing")
+        )
+        assert result.success is False
+        assert "230006" in (result.error or "")
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.post")
+    def test_send_reaction_http_error(self, mock_post, mock_token, feishu_adapter):
+        mock_token.return_value = "tok_ok"
+        mock_post.side_effect = httpx.ConnectError("network down")
+
+        result = asyncio.run(
+            feishu_adapter.send_reaction("om_react_1", "Typing")
+        )
+        assert result.success is False
+        assert "HTTP error" in (result.error or "")
+
+    def test_send_reaction_empty_message_id(self, feishu_adapter):
+        result = asyncio.run(feishu_adapter.send_reaction("", "Typing"))
+        assert result.success is False
+
+    # ── remove_reaction (HTTP layer) ──
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.delete")
+    def test_remove_reaction_success(self, mock_delete, mock_token, feishu_adapter):
+        mock_token.return_value = "tok_ok"
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"code": 0, "data": {}}
+        mock_resp.raise_for_status.return_value = None
+        mock_delete.return_value = mock_resp
+
+        ok = asyncio.run(
+            feishu_adapter.remove_reaction("om_react_1", "rx_123")
+        )
+        assert ok is True
+        args, _ = mock_delete.call_args
+        assert "/im/v1/messages/om_react_1/reactions/rx_123" in str(args[0])
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.delete")
+    def test_remove_reaction_api_failure_silent(self, mock_delete, mock_token, feishu_adapter):
+        mock_token.return_value = "tok_ok"
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"code": 230007, "msg": "reaction not found"}
+        mock_resp.raise_for_status.return_value = None
+        mock_delete.return_value = mock_resp
+
+        ok = asyncio.run(
+            feishu_adapter.remove_reaction("om_react_1", "rx_123")
+        )
+        assert ok is False
+
+    def test_remove_reaction_empty_ids(self, feishu_adapter):
+        assert asyncio.run(feishu_adapter.remove_reaction("", "rx")) is False
+        assert asyncio.run(feishu_adapter.remove_reaction("om_x", "")) is False
+
+    # ── processing-status hooks ──
+
+    def test_start_records_pending_reaction(self, feishu_adapter):
+        feishu_adapter.send_reaction = AsyncMock(
+            return_value=SendResult(success=True, message_id="rx_1")
+        )
+        asyncio.run(feishu_adapter.on_processing_start(self._inbound()))
+        assert feishu_adapter._pending_reactions["om_react_1"] == "rx_1"
+        feishu_adapter.send_reaction.assert_awaited_once_with("om_react_1", "Typing")
+
+    def test_start_dedupes_existing_pending(self, feishu_adapter):
+        """探测路径已加过 → 钩子去重，不双触发。"""
+        feishu_adapter._pending_reactions["om_react_1"] = "rx_old"
+        feishu_adapter.send_reaction = AsyncMock(
+            return_value=SendResult(success=True, message_id="rx_new")
+        )
+        asyncio.run(feishu_adapter.on_processing_start(self._inbound()))
+        assert feishu_adapter._pending_reactions["om_react_1"] == "rx_old"
+        feishu_adapter.send_reaction.assert_not_awaited()
+
+    def test_start_skips_empty_message_id(self, feishu_adapter):
+        feishu_adapter.send_reaction = AsyncMock()
+        asyncio.run(feishu_adapter.on_processing_start(self._inbound(message_id="")))
+        feishu_adapter.send_reaction.assert_not_awaited()
+
+    def test_start_failure_leaves_no_pending(self, feishu_adapter):
+        feishu_adapter.send_reaction = AsyncMock(
+            return_value=SendResult(success=False, error="no permission")
+        )
+        asyncio.run(feishu_adapter.on_processing_start(self._inbound()))
+        assert not feishu_adapter._pending_reactions
+
+    def test_complete_success_removes_typing_no_badge(self, feishu_adapter):
+        feishu_adapter._pending_reactions["om_react_1"] = "rx_1"
+        feishu_adapter.remove_reaction = AsyncMock(return_value=True)
+        feishu_adapter.send_reaction = AsyncMock(
+            return_value=SendResult(success=True, message_id="badge")
+        )
+        asyncio.run(
+            feishu_adapter.on_processing_complete(
+                self._inbound(), PROCESSING_SUCCESS
+            )
+        )
+        feishu_adapter.remove_reaction.assert_awaited_once_with("om_react_1", "rx_1")
+        feishu_adapter.send_reaction.assert_not_awaited()
+        assert "om_react_1" not in feishu_adapter._pending_reactions
+
+    def test_complete_failure_adds_crossmark(self, feishu_adapter):
+        feishu_adapter._pending_reactions["om_react_1"] = "rx_1"
+        feishu_adapter.remove_reaction = AsyncMock(return_value=True)
+        feishu_adapter.send_reaction = AsyncMock(
+            return_value=SendResult(success=True, message_id="badge")
+        )
+        asyncio.run(
+            feishu_adapter.on_processing_complete(
+                self._inbound(), PROCESSING_FAILURE
+            )
+        )
+        feishu_adapter.remove_reaction.assert_awaited_once_with("om_react_1", "rx_1")
+        feishu_adapter.send_reaction.assert_awaited_once_with(
+            "om_react_1", "CrossMark"
+        )
+
+    def test_complete_remove_failure_no_crossmark(self, feishu_adapter):
+        """Typing 移除失败 → 不叠 CrossMark（避免矛盾状态），且保留 handle。"""
+        feishu_adapter._pending_reactions["om_react_1"] = "rx_1"
+        feishu_adapter.remove_reaction = AsyncMock(return_value=False)
+        feishu_adapter.send_reaction = AsyncMock(
+            return_value=SendResult(success=True, message_id="badge")
+        )
+        asyncio.run(
+            feishu_adapter.on_processing_complete(
+                self._inbound(), PROCESSING_FAILURE
+            )
+        )
+        feishu_adapter.send_reaction.assert_not_awaited()
+        # 移除失败保留 handle → 可重试，不让悬空 Typing 永久残留
+        assert feishu_adapter._pending_reactions["om_react_1"] == "rx_1"
+
+    def test_complete_remove_failure_then_retry_succeeds(self, feishu_adapter):
+        """可重试路径：首次移除失败保留 handle，二次 complete 成功清除。"""
+        feishu_adapter._pending_reactions["om_react_1"] = "rx_1"
+        feishu_adapter.remove_reaction = AsyncMock(return_value=False)
+        feishu_adapter.send_reaction = AsyncMock(
+            return_value=SendResult(success=True, message_id="badge")
+        )
+        asyncio.run(
+            feishu_adapter.on_processing_complete(
+                self._inbound(), PROCESSING_FAILURE
+            )
+        )
+        assert feishu_adapter._pending_reactions["om_react_1"] == "rx_1"
+
+        # 重投重试：remove 这次成功 → handle 出队，Typing 徽章得以清理
+        feishu_adapter.remove_reaction = AsyncMock(return_value=True)
+        asyncio.run(
+            feishu_adapter.on_processing_complete(
+                self._inbound(), PROCESSING_SUCCESS
+            )
+        )
+        assert "om_react_1" not in feishu_adapter._pending_reactions
+
+    def test_complete_remove_failure_blocks_second_typing(self, feishu_adapter):
+        """移除失败保留 handle → 后续 start 幂等命中，不叠第二个 Typing。"""
+        feishu_adapter._pending_reactions["om_react_1"] = "rx_1"
+        feishu_adapter.remove_reaction = AsyncMock(return_value=False)
+        feishu_adapter.send_reaction = AsyncMock(
+            return_value=SendResult(success=True, message_id="rx_new")
+        )
+        asyncio.run(
+            feishu_adapter.on_processing_complete(
+                self._inbound(), PROCESSING_SUCCESS
+            )
+        )
+        asyncio.run(feishu_adapter.on_processing_start(self._inbound()))
+        feishu_adapter.send_reaction.assert_not_awaited()
+        assert feishu_adapter._pending_reactions["om_react_1"] == "rx_1"
+
+    def test_complete_failure_no_pending_still_crossmark(self, feishu_adapter):
+        """start 从未成功（无 Typing）但处理失败 → 仍补 CrossMark 提示用户。"""
+        feishu_adapter.send_reaction = AsyncMock(
+            return_value=SendResult(success=True, message_id="badge")
+        )
+        asyncio.run(
+            feishu_adapter.on_processing_complete(
+                self._inbound(), PROCESSING_FAILURE
+            )
+        )
+        feishu_adapter.send_reaction.assert_awaited_once_with(
+            "om_react_1", "CrossMark"
+        )
 
 
 # ═══════════════════════════════════════════════════════
@@ -481,8 +725,9 @@ class TestCLIAdapterSend:
         assert result.error is None
 
     def test_send_reaction_noop(self, cli_adapter):
-        """Should not raise."""
-        asyncio.run(cli_adapter.send_reaction("msg_001", "👍"))
+        """Should not raise; no-op returns failure SendResult."""
+        result = asyncio.run(cli_adapter.send_reaction("msg_001", "👍"))
+        assert result.success is False
 
 
 class TestCLIAdapterMetadata:

@@ -26,6 +26,7 @@ import re as _re
 import httpx
 
 from shepherd.gateway.adapter_base import (
+    PROCESSING_FAILURE,
     InboundMessage,
     PlatformAdapter,
     PlatformUser,
@@ -38,6 +39,12 @@ FEISHU_BASE = "https://open.feishu.cn/open-apis"
 
 # LRU cache size for fetched message text (reply-to context)
 _FEISHU_MESSAGE_TEXT_CACHE_SIZE = 512
+
+# Reaction emoji_type keys (Feishu keys, not Unicode chars).
+# emoji_type 取值：Typing / CrossMark / THUMBSUP（飞书原生 key）
+_REACTION_IN_PROGRESS = "Typing"      # 正在输入 · in-progress ack
+_REACTION_FAILURE = "CrossMark"       # 叉号 · failure ack
+_REACTION_CACHE_MAX = 1024            # _pending_reactions LRU cap
 
 # Post-content format error regex (for send_message fallback)
 _POST_CONTENT_INVALID_RE = _re.compile(
@@ -489,6 +496,9 @@ class FeishuAdapter(PlatformAdapter):
         self.app_id = app_id
         self.app_secret = app_secret
         self._message_text_cache: OrderedDict[str, Optional[str]] = OrderedDict()
+        # message_id → reaction_id for in-progress (Typing) reactions.
+        # LRU-capped so a failed removal can never grow unbounded.
+        self._pending_reactions: OrderedDict[str, str] = OrderedDict()
 
     # ── ingress ───────────────────────────────────────
 
@@ -806,15 +816,131 @@ class FeishuAdapter(PlatformAdapter):
             raw=data,
         )
 
-    async def send_reaction(self, message_id: str, emoji: str) -> None:
+    # ── reactions ──────────────────────────────────────
+
+    async def send_reaction(self, message_id: str, emoji: str) -> SendResult:
         """Add an emoji reaction to a message.
 
-        Note: Feishu OpenAPI does not have a native reaction endpoint.
-        This is a no-op for now; reactions can be sent via the IM
-        message API if needed in the future.
+        Calls ``POST /open-apis/im/v1/messages/{message_id}/reactions``
+        with ``{"reaction_type": {"emoji_type": emoji}}``.
+
+        Note: ``emoji`` is the Feishu *emoji_type key* (e.g. ``Typing``,
+        ``CrossMark``, ``THUMBSUP``), **not** a Unicode character.  Feishu
+        returns a ``reaction_id`` which is stored in ``SendResult.message_id``
+        and must be passed to ``remove_reaction`` later.
+
+        Returns:
+            ``SendResult`` — success=True + ``reaction_id`` on success;
+            success=False + error description otherwise.
         """
-        # Feishu IM API currently has no reaction endpoint.
-        # Placeholder for future implementation.
+        if not message_id:
+            return SendResult(success=False, error="missing message_id")
+        try:
+            token = await _fetch_tenant_token(self.app_id, self.app_secret)
+        except Exception as exc:
+            return SendResult(success=False, error=f"Auth failed: {exc}")
+
+        url = f"{FEISHU_BASE}/im/v1/messages/{message_id}/reactions"
+        payload = {"reaction_type": {"emoji_type": emoji}}
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.HTTPError as exc:
+            return SendResult(success=False, error=f"HTTP error: {exc}")
+
+        if data.get("code") != 0:
+            return SendResult(
+                success=False,
+                error=(
+                    f"Feishu reaction error: code={data.get('code')} "
+                    f"msg={data.get('msg')}"
+                ),
+                raw=data,
+            )
+        return SendResult(
+            success=True,
+            message_id=(data.get("data") or {}).get("reaction_id", ""),
+            raw=data,
+        )
+
+    async def remove_reaction(self, message_id: str, reaction_id: str) -> bool:
+        """Remove a previously-added reaction.
+
+        Calls ``DELETE /open-apis/im/v1/messages/{message_id}/reactions/{reaction_id}``.
+
+        Failures (expired reaction_id, recalled message, …) are silent —
+        the caller must never have this raise into the main message flow.
+        """
+        if not message_id or not reaction_id:
+            return False
+        try:
+            token = await _fetch_tenant_token(self.app_id, self.app_secret)
+        except Exception:
+            return False
+
+        url = (
+            f"{FEISHU_BASE}/im/v1/messages/{message_id}"
+            f"/reactions/{reaction_id}"
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                resp = await client.delete(url, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.HTTPError:
+            return False
+
+        return data.get("code") == 0
+
+    # ── processing-status hooks ────────────────────────
+
+    async def on_processing_start(self, inbound: InboundMessage) -> None:
+        """收到用户消息 → 在用户原消息上加「正在输入」reaction 回执。
+
+        幂等：message_id 已在 ``_pending_reactions``（如 run_feishu 探测
+        路径已加过）则跳过，防止双触发。
+        """
+        if not inbound.message_id:
+            return
+        if inbound.message_id in self._pending_reactions:
+            return
+        result = await self.send_reaction(
+            inbound.message_id, _REACTION_IN_PROGRESS
+        )
+        if result.success and result.message_id:
+            self._pending_reactions[inbound.message_id] = result.message_id
+            while len(self._pending_reactions) > _REACTION_CACHE_MAX:
+                self._pending_reactions.popitem(last=False)
+
+    async def on_processing_complete(
+        self, inbound: InboundMessage, outcome: str
+    ) -> None:
+        """消息处理结束 → 移除「正在输入」reaction；失败时补叉号徽章。
+
+        移除失败时**保留** handle 并直接 return（可重试路径）：既避免 UI
+        同时呈现「处理中」与「完成/失败」的矛盾状态，也让残留的 Typing
+        徽章在后续同 message_id 触发 complete 时仍有机会被清掉。
+        保留 handle 还有第二个好处：``on_processing_start`` 的幂等判断按
+        message_id 命中（仍在 ``_pending_reactions``）→ 重投重试场景不叠
+        第二个 Typing，正是期望行为。
+        """
+        reaction_id = self._pending_reactions.get(inbound.message_id)
+        if reaction_id:
+            ok = await self.remove_reaction(inbound.message_id, reaction_id)
+            if not ok:
+                return  # Typing 未能移除 → 保留 handle（LRU 兜底）且不叠 CrossMark
+            self._pending_reactions.pop(inbound.message_id, None)
+        if outcome == PROCESSING_FAILURE:
+            await self.send_reaction(inbound.message_id, _REACTION_FAILURE)
 
     # ── metadata ──────────────────────────────────────
 

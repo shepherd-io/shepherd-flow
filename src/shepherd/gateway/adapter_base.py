@@ -17,6 +17,12 @@ from typing import Optional
 # ── shared dataclasses ────────────────────────────────
 
 
+# Processing-outcome constants passed to ``on_processing_complete``.
+PROCESSING_SUCCESS = "success"
+PROCESSING_FAILURE = "failure"
+PROCESSING_CANCELLED = "cancelled"
+
+
 @dataclass
 class InboundMessage:
     """Canonical inbound message — platform-agnostic.
@@ -162,12 +168,42 @@ class PlatformAdapter(ABC):
         """
 
     @abstractmethod
-    async def send_reaction(self, message_id: str, emoji: str) -> None:
+    async def send_reaction(self, message_id: str, emoji: str) -> SendResult:
         """Attach an emoji reaction to a previously-sent message.
 
         Args:
             message_id: The platform message ID to react to.
             emoji: The emoji character(s) to attach.
+
+        Returns:
+            ``SendResult`` with the platform reaction ID in
+            ``message_id`` on success. Platforms without reaction
+            support return ``SendResult(success=False, ...)``.
+        """
+
+    # ── processing-status hooks（平台能力，默认无表现）──
+    # Aligns with Hermes `_run_processing_hook` semantics: the orchestrating
+    # Gateway calls these when a message starts / finishes agent processing;
+    # each adapter decides its own visible behavior (Typing reaction, etc.).
+    # Default no-op so flute/cli and future platforms are unaffected.
+
+    async def on_processing_start(self, inbound: InboundMessage) -> None:
+        """消息开始处理 · Message processing started.
+
+        Platform adapters may implement this as a typing indicator, a
+        reaction acknowledgement, etc. Failures must stay silent — the
+        hook must never disturb the main message flow.
+        """
+
+    async def on_processing_complete(
+        self, inbound: InboundMessage, outcome: str
+    ) -> None:
+        """消息处理结束 · Message processing finished.
+
+        Args:
+            inbound: The message that was processed.
+            outcome: ``PROCESSING_SUCCESS`` | ``PROCESSING_FAILURE`` |
+                ``PROCESSING_CANCELLED``.
         """
 
     # ── metadata ──────────────────────────────────────

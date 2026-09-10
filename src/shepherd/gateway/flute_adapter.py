@@ -193,9 +193,9 @@ class FluteAdapter(PlatformAdapter):
         except Exception as e:
             return SendResult(success=False, error=str(e))
 
-    async def send_reaction(self, message_id: str, emoji: str) -> None:
+    async def send_reaction(self, message_id: str, emoji: str) -> SendResult:
         """Flute does not support reactions — no-op."""
-        pass
+        return SendResult(success=False, error="Flute protocol does not support reactions")
 
     def platform_name(self) -> str:
         return "flute"

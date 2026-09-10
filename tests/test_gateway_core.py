@@ -19,6 +19,8 @@ from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 import pytest
 
 from shepherd.gateway.adapter_base import (
+    PROCESSING_FAILURE,
+    PROCESSING_SUCCESS,
     InboundMessage,
     PlatformAdapter,
     PlatformUser,
@@ -31,6 +33,8 @@ from shepherd.gateway.core import (
     GatewayCore,
     SessionManager,
     ContextAssembler,
+    _ensure_done_prefix,
+    _is_agent_error_text,
     create_gateway,
 )
 
@@ -659,3 +663,243 @@ class TestCreateGateway:
         )
         assert gw.router.db_path == str(tmp_path / "gw.db")
         assert gw.context_assembler.skills_dir == "/tmp/skills"
+
+
+# ═══════════════════════════════════════════════════════
+# ✅ 完成前缀 + processing-status 钩子
+# ═══════════════════════════════════════════════════════
+
+
+class TestDonePrefixHelper:
+    """_ensure_done_prefix 幂等去重 + agent_ok 判定。"""
+
+    def test_adds_prefix_to_plain_text(self):
+        assert _ensure_done_prefix("已完成") == "\u2705 已完成"
+
+    def test_leading_whitespace_still_prefixed(self):
+        assert _ensure_done_prefix("  好的") == "\u2705   好的"
+
+    def test_no_double_prefix_model_already_wrote(self):
+        assert _ensure_done_prefix("\u2705 已完成") == "\u2705 已完成"
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["\u2705", "\u2714\ufe0f", "\u2714", "\u2713", "\u2611", "\U0001f5f8", "\U0001f44d"],
+    )
+    def test_all_check_variants_idempotent(self, prefix):
+        assert _ensure_done_prefix(f"{prefix} done") == f"{prefix} done"
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "\U0001f389",        # 🎉
+            "\U0001f525",        # 🔥
+            "\u26a0\ufe0f",      # ⚠️
+            "\u2764\ufe0f",      # ❤️
+            "\u2b50",            # ⭐
+            "\u2605",            # ★
+            "\U0001f4a1",        # 💡
+            "\U0001f680",        # 🚀
+        ],
+    )
+    def test_any_emoji_prefix_idempotent_v13(self, prefix):
+        """v1.3 泛化：开头任意 So 类表情/图形符号（不限打勾变体）均不再补 ✅。"""
+        assert _ensure_done_prefix(f"{prefix} 进度更新") == f"{prefix} 进度更新"
+
+    def test_warning_prefix_not_prefixed(self):
+        """「⚠️ 流程验证失败…」不再被补 ✅（语义矛盾修复）。"""
+        text = "\u26a0\ufe0f 流程验证失败：缺少 story_id"
+        assert _ensure_done_prefix(text) == text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "+2 修正",
+            "= 结果如下",
+            "^ 指数",
+            "~ 约等于",
+            "3 个文件已改",
+            "已完成",
+            "done",
+            "# 标题",
+            "- 列表项",
+        ],
+    )
+    def test_non_emoji_still_prefixed_v13(self, text):
+        """非 So 类开头（数学/键盘符号 Sm/Sk、数字/中文/字母/标点）仍正常补 ✅。"""
+        assert _ensure_done_prefix(text) == "\u2705 " + text
+
+    def test_empty_text_unchanged(self):
+        assert _ensure_done_prefix("") == ""
+
+    def test_whitespace_only_still_prefixed(self):
+        """纯空白（无可见首字符）→ 与 v1.2 行为一致，仍补 ✅。"""
+        assert _ensure_done_prefix("   ") == "\u2705    "
+
+    def test_agent_error_detection(self):
+        assert _is_agent_error_text("(Agent error: boom)")
+        assert _is_agent_error_text("(Agent retry error: boom)")
+        assert not _is_agent_error_text("  normal reply")
+        assert not _is_agent_error_text("")
+
+
+class _HookRecordingAdapter(PlatformAdapter):
+    """Adapter that records processing-status hook invocations."""
+
+    def __init__(self):
+        self.hooks = []
+
+    async def verify_request(self, raw):
+        return True
+
+    async def extract_message(self, raw):
+        return make_msg()
+
+    async def extract_user(self, raw):
+        return PlatformUser(user_id="ou_user1", platform="rec")
+
+    async def send_message(self, target, content, msg_type="text"):
+        return SendResult(success=True, message_id="msg_out")
+
+    async def send_reaction(self, message_id, emoji):
+        return SendResult(success=False, error="no reactions")
+
+    def platform_name(self):
+        return "rec"
+
+    async def on_processing_start(self, inbound):
+        self.hooks.append(("start", inbound.message_id))
+
+    async def on_processing_complete(self, inbound, outcome):
+        self.hooks.append(("complete", inbound.message_id, outcome))
+
+
+class TestProcessingStatusHooks:
+    """钩子触发顺序 + outcome 语义 + ✅ 前缀注入。"""
+
+    @pytest.mark.asyncio
+    async def test_success_path_exactly_one_start_complete(self, router_db):
+        adapter = _HookRecordingAdapter()
+        router = AgentRouter(
+            mode="shared", db_path=router_db,
+            profile_names=["agent-a"], default_profile="agent-a",
+        )
+
+        async def _agent(user_message, config, **kw):
+            return "reply"
+
+        core = GatewayCore(
+            adapter=adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+            agent_fn=_agent,
+            profile_config_loader=lambda pid: {"model": {"default": "test"}},
+        )
+        results = await core.process({})
+        assert len(results) == 1
+        # start → complete(success)，恰好一次
+        assert adapter.hooks == [
+            ("start", "msg_001"),
+            ("complete", "msg_001", PROCESSING_SUCCESS),
+        ]
+        # ✅ 前缀默认开启（profile config 无 runtime.ack → 默认 True）
+        assert results[0]["response"].startswith("\u2705 reply")
+
+    @pytest.mark.asyncio
+    async def test_failure_path_complete_failure(self, router_db):
+        adapter = _HookRecordingAdapter()
+        router = AgentRouter(
+            mode="shared", db_path=router_db,
+            profile_names=["agent-a"], default_profile="agent-a",
+        )
+        router.route = AsyncMock(side_effect=RuntimeError("boom"))
+        core = GatewayCore(
+            adapter=adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+        )
+        with pytest.raises(RuntimeError):
+            await core.process({})
+        assert adapter.hooks == [
+            ("start", "msg_001"),
+            ("complete", "msg_001", PROCESSING_FAILURE),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_no_profile_match_still_completes_success(self, router_db):
+        adapter = _HookRecordingAdapter()
+        router = AgentRouter(
+            mode="shared", db_path=router_db, profile_names=[]
+        )
+        core = GatewayCore(
+            adapter=adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+        )
+        results = await core.process({})
+        assert results == []
+        assert adapter.hooks == [
+            ("start", "msg_001"),
+            ("complete", "msg_001", PROCESSING_SUCCESS),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_done_prefix_disabled_by_config(self, router_db):
+        adapter = _HookRecordingAdapter()
+        router = AgentRouter(
+            mode="shared", db_path=router_db,
+            profile_names=["agent-a"], default_profile="agent-a",
+        )
+
+        async def _agent(user_message, config, **kw):
+            return "reply"
+
+        core = GatewayCore(
+            adapter=adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+            agent_fn=_agent,
+            profile_config_loader=lambda pid: {
+                "model": {"default": "test"},
+                "runtime": {"ack": {"done_prefix": False}},
+            },
+        )
+        results = await core.process({})
+        assert results[0]["response"] == "reply"
+
+    @pytest.mark.asyncio
+    async def test_agent_error_reply_gets_no_prefix(self, router_db):
+        adapter = _HookRecordingAdapter()
+        router = AgentRouter(
+            mode="shared", db_path=router_db,
+            profile_names=["agent-a"], default_profile="agent-a",
+        )
+
+        async def failing_agent(user_message, config, **kw):
+            raise RuntimeError("simulated agent crash")
+
+        core = GatewayCore(
+            adapter=adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+            agent_fn=failing_agent,
+            profile_config_loader=lambda pid: {"model": {"default": "test"}},
+        )
+        results = await core.process({})
+        # agent 异常 fallback 不加 ✅；但 process 级未抛异常 → complete(success)
+        assert results[0]["response"].startswith("(Agent error:")
+        assert not results[0]["response"].startswith("\u2705")
+        assert adapter.hooks == [
+            ("start", "msg_001"),
+            ("complete", "msg_001", PROCESSING_SUCCESS),
+        ]

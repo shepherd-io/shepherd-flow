@@ -17,10 +17,17 @@ import logging
 import os
 import sqlite3
 import time
+import unicodedata
 import uuid
 from typing import Any, Callable, Optional
 
-from shepherd.gateway.adapter_base import InboundMessage, PlatformAdapter, PlatformUser
+from shepherd.gateway.adapter_base import (
+    PROCESSING_FAILURE,
+    PROCESSING_SUCCESS,
+    InboundMessage,
+    PlatformAdapter,
+    PlatformUser,
+)
 from shepherd.gateway.router import AgentRouter
 from shepherd.gateway.delivery import DeliveryEngine
 from shepherd.gateway.markdown_compat import MarkdownCompat
@@ -75,6 +82,33 @@ def _detect_markdown(text: str) -> str:
     code fences, links, bold/italic/strikethrough, blockquotes.
     """
     return "markdown" if _MD_HINT.search(text) else "text"
+
+
+# ── ✅ 完成前缀（v1.2：工具代码层是唯一注入来源；v1.3：首字符为符号即跳过）──
+# 不通过任何系统提示要求模型自加 ✅（模型来源 + 工具来源 = 双打勾）。
+# 注入点幂等去重兜底模型自发前缀。
+#
+# v1.3 泛化规则：回复开头只要已有任何表情/图形符号（Unicode 类别 So =
+# Symbol, other），就认定模型自带视觉标记，不再追加 ✅。一条规则替代原先
+# 的六变体穷举（_DONE_MARK_RE），并顺带修掉「⚠️ 流程验证失败…」被补 ✅
+# 的语义矛盾。中文/字母/数字不受影响；数学与键盘符号（+ = ^ ~ 属 Sm/Sk，
+# 非 So）也不算表情，仍会正常补 ✅。
+
+
+def _ensure_done_prefix(text: str) -> str:
+    """幂等加 ✅：开头已有任何 So 类表情/图形符号则不再加（v1.3 泛化规则）。"""
+    if not text:
+        return text
+    t = text.lstrip()
+    if t and unicodedata.category(t[0]) == "So":
+        return text
+    return "✅ " + text
+
+
+def _is_agent_error_text(text: str) -> bool:
+    """Agent 异常 fallback 判定：异常回复不加 ✅（错误消息带打勾是语义错误）。"""
+    t = (text or "").lstrip()
+    return t.startswith("(Agent error:") or t.startswith("(Agent retry error:")
 
 
 def _extract_flute_story_id(msg) -> str | None:
@@ -1322,6 +1356,26 @@ class GatewayCore:
         self._flow_manifests = []
         return manifests
 
+    async def _run_processing_hook(self, hook_name: str, *args) -> None:
+        """Run an optional adapter processing-status hook, swallowing failures.
+
+        Mirrors Hermes ``_run_processing_hook`` semantics: adapters that do
+        not implement the hook (or raise inside it) must never disturb the
+        main message flow — a missing method simply means the platform has
+        no visible acknowledgement (flute/cli), i.e. capability negotiation
+        by method presence.
+        """
+        hook = getattr(self.adapter, hook_name, None)
+        if hook is None:
+            return
+        try:
+            await hook(*args)
+        except Exception as exc:
+            logger.debug(
+                "GatewayCore: %s.%s hook failed (ignored): %s",
+                type(self.adapter).__name__, hook_name, exc,
+            )
+
     async def end_session(
         self, user_id: str, chat_id: str, end_reason: str = END_REASON_MANUAL_NEW
     ) -> bool:
@@ -1341,16 +1395,42 @@ class GatewayCore:
             A list of result dicts, one per routed agent:
             ``{profile, session_id, response, warnings}``.
         """
-        results: list[dict[str, Any]] = []
-
         # ── ① Authenticate ──────────────────────────
         if not await self.adapter.verify_request(raw_request):
             logger.warning("GatewayCore: request failed authentication — dropping")
-            return results
+            return []
 
         # ── ② Extract ───────────────────────────────
         msg = await self.adapter.extract_message(raw_request)
         user = await self.adapter.extract_user(raw_request)
+
+        # ── Processing-status hooks（收到消息回执）──
+        # 平台无关编排层只负责调用钩子；各适配器自行决定表现
+        # （feishu → Typing reaction；flute/cli → 默认 no-op 零影响）。
+        # try/finally 保证任何出口恰好一次 start + 一次 complete。
+        await self._run_processing_hook("on_processing_start", msg)
+
+        outcome = PROCESSING_SUCCESS
+        try:
+            results = await self._run_processing_pipeline(msg, user)
+        except Exception:
+            outcome = PROCESSING_FAILURE
+            raise  # 崩溃兜底（补存 user 消息）已在 pipeline 内完成；此处仅定 outcome
+        finally:
+            await self._run_processing_hook(
+                "on_processing_complete", msg, outcome
+            )
+        return results
+
+    async def _run_processing_pipeline(
+        self, msg: InboundMessage, user: PlatformUser,
+    ) -> list[dict[str, Any]]:
+        """Session → route → agent → gate/review side effects for one message.
+
+        Separated from ``process()`` so the processing-status hooks can be
+        wrapped in try/finally exactly once per inbound message.
+        """
+        results: list[dict[str, Any]] = []
 
         # Set chat context on reporter (for Feishu tool progress)
         if hasattr(self.reporter, 'set_chat_id'):
@@ -1738,6 +1818,13 @@ class GatewayCore:
 
         # ── ⑥ Deliver ───────────────────────────────
         if result["response"]:
+            # ✅ 完成前缀注入（v1.2：仅工具代码层注入，模型无任何「请加 ✅」prompt）。
+            # 幂等去重（模型若自发写了 ✅ 不再加）+ agent 异常 fallback 不加。
+            _ack_cfg = ((profile_config.get("runtime") or {}).get("ack") or {})
+            if _ack_cfg.get("done_prefix", True) and not _is_agent_error_text(
+                result["response"]
+            ):
+                result["response"] = _ensure_done_prefix(result["response"])
             # Auto-detect Markdown → use post+md (Hermes-style inline rendering)
             # Card/interactive is reserved for explicit scenarios (approvals, reports)
             msg_type = _detect_markdown(result["response"])

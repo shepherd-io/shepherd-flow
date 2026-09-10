@@ -57,6 +57,10 @@ from typing import Any
 CallBackAction._types["value"] = Any
 from lark_oapi.ws import Client
 
+from shepherd.gateway.adapter_base import (
+    PROCESSING_FAILURE,
+    InboundMessage,
+)
 from shepherd.gateway.feishu_adapter import (
     FeishuAdapter,
     _build_mentions_map as _feishu_build_mentions_map,
@@ -804,6 +808,72 @@ def _run_async(coro, timeout=30, heartbeat_chat_id=None, heartbeat_adapter=None)
         finally:
             done.set()
         return result
+
+
+# ── 收到消息回执策略（Typing reaction + ✅ 完成前缀 + 文本降级）──
+# mode=reaction（默认）：先经 adapter.on_processing_start 探测加 Typing reaction
+#   （成功会记入 _pending_reactions → core.process 内钩子再触发时按 message_id 去重，
+#   不会双触发）；失败且 text_fallback=true → 降级发「⏳ 处理中...」文本
+#   （任何失败场景用户都有「已收到」反馈）。
+# mode=text：始终发文本（旧行为）；mode=none：静默。
+def _send_ack_text(adapter, chat_id, t_fn) -> None:
+    """发送文本降级回执（commands.processing），失败静默。"""
+    try:
+        _run_async(adapter.send_message(chat_id, t_fn("commands.processing")))
+    except Exception:
+        pass
+
+
+def _ack_processing(
+    adapter, chat_id: str, message_id: str, t_fn, profile_config: dict
+) -> None:
+    """按 runtime.ack.mode 分发收到消息回执。"""
+    try:
+        ack_cfg = (profile_config.get("runtime") or {}).get("ack") or {}
+    except Exception:
+        ack_cfg = {}
+    mode = ack_cfg.get("mode", "reaction")
+    if mode == "none":
+        return
+    if mode == "text":
+        _send_ack_text(adapter, chat_id, t_fn)
+        return
+    # mode == "reaction" — probe via the adapter hook (records into
+    # _pending_reactions so the core.process start-hook dedupes).
+    reacted = False
+    if chat_id and message_id:
+        try:
+            _inbound = InboundMessage(
+                platform="feishu",
+                message_id=message_id,
+                user_id="",
+                chat_id=chat_id,
+                chat_type="dm",  # 仅回执路径用 message_id，chat_type 不影响
+                content="",
+            )
+            _run_async(adapter.on_processing_start(_inbound))
+            reacted = message_id in getattr(adapter, "_pending_reactions", {})
+        except Exception:
+            reacted = False
+    if not reacted and ack_cfg.get("text_fallback", True):
+        _send_ack_text(adapter, chat_id, t_fn)
+
+
+def _ack_inbound_from_raw(message_id: str, chat_id: str, sender: dict) -> InboundMessage:
+    """构造最小 InboundMessage（超时/异常分支补 complete 用）。"""
+    _uid = ""
+    try:
+        _uid = (sender or {}).get("sender_id", {}).get("open_id", "")
+    except Exception:
+        _uid = ""
+    return InboundMessage(
+        platform="feishu",
+        message_id=message_id,
+        user_id=_uid,
+        chat_id=chat_id,
+        chat_type="dm",  # 仅清理 reaction 用，chat_type 不影响
+        content="",
+    )
 
 
 # ── 卡片回调共享后台 executor · Shared card-callback executor ──
@@ -1648,12 +1718,14 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                     pass
                 break
 
-    # Extract chat_id for acknowledgment
+    # 收到消息回执：reaction 探测 → 文本降级
     if chat_id:
         try:
-            _run_async(adapter.send_message(chat_id, reporter.locales.t("commands.processing")))
+            _ack_processing(adapter, chat_id, message_id,
+                            reporter.locales.t, _profile_config)
         except Exception:
-            pass
+            # 兜底：策略分发意外异常 → 仍保证用户收到「已收到」反馈
+            _send_ack_text(adapter, chat_id, reporter.locales.t)
 
     print("Received message, processing...")
     _last_activity = time.time()
@@ -1733,6 +1805,19 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 chat_id,
                 reporter.locales.t("commands.hard_timeout", seconds=_gw_timeout)
             ))
+        except Exception:
+            pass
+        # 补 complete(failure)：清理可能悬挂的 Typing reaction。
+        # 守卫：仅当 Typing 仍挂起（process 的 finally 未执行/未走完）才调用——
+        # _run_async 超时后后台协程仍会跑到 finally 并 complete(success)，
+        # 若无守卫会双 complete → success 之后误补 CrossMark。
+        try:
+            _pending = getattr(adapter, "_pending_reactions", None)
+            if _pending and message_id and message_id in _pending:
+                _run_async(adapter.on_processing_complete(
+                    _ack_inbound_from_raw(message_id, chat_id, sender),
+                    PROCESSING_FAILURE,
+                ))
         except Exception:
             pass
     except Exception as e:

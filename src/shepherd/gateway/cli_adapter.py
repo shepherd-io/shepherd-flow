@@ -85,9 +85,9 @@ class CLIAdapter(PlatformAdapter):
             message_id=f"cli-out-{int(time.time() * 1_000_000)}",
         )
 
-    async def send_reaction(self, message_id: str, emoji: str) -> None:
+    async def send_reaction(self, message_id: str, emoji: str) -> SendResult:
         """No-op — the terminal has no reaction UI."""
-        pass
+        return SendResult(success=False, error="CLI has no reaction UI")
 
     # ── metadata ──────────────────────────────────────
 
