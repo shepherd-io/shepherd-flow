@@ -15,16 +15,18 @@
 
 1. [architecture.md](architecture.md) — 分层、模块地图、消息数据流
 2. [design/gateway.md](design/gateway.md) — 消息如何进出框架
-3. [design/flow-engine.md](design/flow-engine.md) — 任务如何被定义、分配、追踪
-4. [design/skills.md](design/skills.md) — 能力如何被组织与注入
-5. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
-6. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
-7. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
-8. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
-9. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
-10. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
-11. [ADR.md](ADR.md) — 关键决策及其权衡
-12. [postmortem/](postmortem/) — 事故复盘与防复发
+3. [design/message-reliability.md](design/message-reliability.md) — 消息不丢、不重、不乱序
+4. [design/flow-engine.md](design/flow-engine.md) — 任务如何被定义、分配、追踪
+5. [design/skills.md](design/skills.md) — 能力如何被组织与注入
+6. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
+7. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
+8. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
+9. [design/approval.md](design/approval.md) — 审批与风险分级
+10. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
+11. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
+12. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
+13. [ADR.md](ADR.md) — 关键决策及其权衡
+14. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -32,6 +34,8 @@
 |---|---|
 | [architecture.md](architecture.md) | `src/shepherd/`（全模块） |
 | [design/gateway.md](design/gateway.md) | `src/shepherd/gateway/` |
+| [design/message-reliability.md](design/message-reliability.md) | `src/shepherd/gateway/run_feishu.py`、`core.py`、`router.py` |
+| [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/skills.md](design/skills.md) | `src/shepherd/skills/`、`src/shepherd/tools/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/` |
