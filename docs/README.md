@@ -18,15 +18,17 @@
 3. [design/message-reliability.md](design/message-reliability.md) — 消息不丢、不重、不乱序
 4. [design/flow-engine.md](design/flow-engine.md) — 任务如何被定义、分配、追踪
 5. [design/skills.md](design/skills.md) — 能力如何被组织与注入
-6. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
-7. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
-8. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
-9. [design/approval.md](design/approval.md) — 审批与风险分级
-10. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
-11. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
-12. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
-13. [ADR.md](ADR.md) — 关键决策及其权衡
-14. [postmortem/](postmortem/) — 事故复盘与防复发
+6. [design/tool-system.md](design/tool-system.md) — 工具如何定义、授权、执行与追溯
+7. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
+8. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
+9. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
+10. [design/approval.md](design/approval.md) — 审批与风险分级
+11. [design/i18n.md](design/i18n.md) — 双语与本地化
+12. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
+13. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
+14. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
+15. [ADR.md](ADR.md) — 关键决策及其权衡
+16. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -38,6 +40,8 @@
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/skills.md](design/skills.md) | `src/shepherd/skills/`、`src/shepherd/tools/` |
+| [design/tool-system.md](design/tool-system.md) | `src/shepherd/tools/`、`src/shepherd/core/loop.py` |
+| [design/i18n.md](design/i18n.md) | `src/shepherd/locales.py`、`locales/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/` |
 | [design/kanban-collaboration.md](design/kanban-collaboration.md) | `src/shepherd/kanban/` |
 | [design/ack-and-status.md](design/ack-and-status.md) | `src/shepherd/gateway/adapter_base.py`、`feishu_adapter.py`、`core.py`、`run_feishu.py`、`status.py` |
