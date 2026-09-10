@@ -330,6 +330,34 @@ npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重�
 
 ---
 
+## Documentation
+
+框架文档在 [`docs/`](docs/) 内，**属代码库的一部分**：同 PR、同评审。
+
+- **索引与编辑规范** — [docs/README.md](docs/README.md)（写文档前先读）
+- **设计机制** `docs/design/` — 机制是什么、为什么这样设计、如何验证
+- **契约** `docs/contracts/` — 扩展框架时实现的接口
+- **决策记录** — 影响架构边界 / 契约 / 跨模块行为的改动，追加 [docs/ADR.md](docs/ADR.md) 条目
+- **复盘** `docs/postmortem/` — 事故的影响、根因、修复与防复发
+
+硬性纪律：
+
+1. **同 PR 规则** — 改机制 = 同一个 PR 内更新对应设计文档
+2. **引用必须能在仓库内解析** — 用相对链接（如 `../design/gateway.md`）；禁止引用私有/内部文档、绝对路径、内部系统链接
+3. **每篇给出验证方式** — 测试路径或可复现的手工步骤
+4. **不写密钥、不写部署环境特定的路径、不写内部实例名**
+5. 代码位置用仓库相对路径（如 `src/shepherd/gateway/adapter_base.py`）
+
+push 前跑红线扫描（扫描未推送范围；检测密钥 / 真实平台 ID / 内部引用 / 绝对路径）：
+
+```bash
+bash scripts/prepush-redline-check.sh
+```
+
+配置（私有词表、行内豁免）见 [scripts/README.md](scripts/README.md)。
+
+---
+
 ## Testing
 
 ### Write invariant tests, not change-detector tests

@@ -182,6 +182,34 @@ When adding a new tool or a new shell-capable path, route it through the same gu
 
 ---
 
+## Documentation
+
+Framework documentation lives in [`docs/`](docs/) and is **part of the codebase** — same PR, same review.
+
+- **Index and editing rules** — [docs/README.md](docs/README.md). Read this before writing.
+- **Design docs** (`docs/design/`) — what a mechanism is, why it is designed that way, how to verify it.
+- **Contracts** (`docs/contracts/`) — interfaces to implement when extending the framework.
+- **Decisions** — if your change affects architecture boundaries, contracts, or cross-module behavior, add an entry to [docs/ADR.md](docs/ADR.md).
+- **Postmortems** (`docs/postmortem/`) — incidents: impact, root cause, fix, and what prevents recurrence.
+
+Rules that come up in review:
+
+1. **Same-PR rule** — changing a mechanism means updating its design doc in the same PR.
+2. **Citations must resolve inside the repo** — use relative links (for example `../design/gateway.md`). Never reference private/internal documents, absolute paths, or links to internal systems.
+3. **Every doc states how to verify it** — a test path or a reproducible manual check.
+4. **No secrets, no environment-specific paths, no internal instance names.**
+5. Code references use repo-relative paths, for example `src/shepherd/gateway/adapter_base.py`.
+
+Before pushing, run the leak scanner over your unpushed commits — it checks for credentials, real platform IDs, internal references and absolute paths:
+
+```bash
+bash scripts/prepush-redline-check.sh
+```
+
+Configuration (private word lists, inline exemptions) is documented in [scripts/README.md](scripts/README.md).
+
+---
+
 ## Pull Request Workflow
 
 1. **Fork & branch** — work on a feature branch, keep PRs focused on one change.
@@ -200,6 +228,7 @@ When adding a new tool or a new shell-capable path, route it through the same gu
 - [ ] `ruff check src tests` passes
 - [ ] New user-facing strings go through `LocaleManager`
 - [ ] Security-sensitive changes route through SelfGuard / approval engine
+- [ ] Docs updated in the same PR if a mechanism changed (see [Documentation](#documentation))
 - [ ] Tests added for new behavior (required for bug fixes, encouraged for features)
 
 ---
