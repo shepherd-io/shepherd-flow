@@ -1,0 +1,60 @@
+# Shepherd Flow 文档
+
+> 面向框架使用者与贡献者的文档索引。第一次读请从 [架构总览](architecture.md) 开始。
+
+## 文档类型
+
+- **总览**：架构地图与开发指南（本目录）
+- **设计** `design/`：框架机制的设计说明（机制是什么、为什么这样设计、在哪里验证）
+- **契约** `contracts/`：接口与协议契约（扩展框架时的对接规范）
+- **安全** `security/`：安全模型与防护机制
+- **复盘** `postmortem/`：事故根因、修复与防复发
+- **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）
+
+## 推荐阅读顺序
+
+1. [architecture.md](architecture.md) — 分层、模块地图、消息数据流
+2. [design/gateway.md](design/gateway.md) — 消息如何进出框架
+3. [design/flow-engine.md](design/flow-engine.md) — 任务如何被定义、分配、追踪
+4. [design/skills.md](design/skills.md) — 能力如何被组织与注入
+5. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
+6. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
+7. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
+8. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
+9. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
+10. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
+
+## 文档 ↔ 代码映射
+
+| 文档 | 对应源码 |
+|---|---|
+| [architecture.md](architecture.md) | `src/shepherd/`（全模块） |
+| [design/gateway.md](design/gateway.md) | `src/shepherd/gateway/` |
+| [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
+| [design/skills.md](design/skills.md) | `src/shepherd/skills/`、`src/shepherd/tools/` |
+| [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/` |
+| [design/kanban-collaboration.md](design/kanban-collaboration.md) | `src/shepherd/kanban/` |
+| [design/ack-and-status.md](design/ack-and-status.md) | `src/shepherd/gateway/adapter_base.py`、`feishu_adapter.py`、`core.py`、`run_feishu.py`、`status.py` |
+| [security/self-guard.md](security/self-guard.md) | `src/shepherd/security/`、`src/shepherd/approval/` |
+| [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/` |
+| [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/gateway/flute_adapter.py` |
+
+## 参与贡献
+
+见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
+
+**文档纪律**：改动框架机制时，**同一个 PR 内同步更新对应文档**；影响架构边界、契约或跨模块交互的决策，追加一条 [ADR](ADR.md)。写作规范见 [编辑规范](#编辑规范)。
+
+## 编辑规范
+
+1. 文件命名 kebab-case，**不带版本号/日期后缀**（版本交给 git）
+2. 每篇开头：`# 标题` + 一句话定位 + `> 面向读者 / 前置阅读`
+3. **引用仓库内文档必须可解析**（区分「引用」与「提及」）：
+   - **引用**（指向某份具体文档）→ 用 Markdown **相对链接**，如 [流程引擎](design/flow-engine.md)；从子目录引用上级文档时加 `../` 前缀
+   - **代码位置** → 用反引号包裹的**仓库相对路径**（可带函数/类名）：`src/shepherd/gateway/adapter_base.py`
+   - **提及**（泛指的概念表述，如「改动机制时同步更新对应文档」）→ 无需链接，避免链接噪声
+   - **禁止**：绝对路径（如 `/home/...`）、指向仓库外私有系统的链接、以及无法在仓库内解析的裸编号引用
+   - 判据一句话：**引用是否合法，取决于能否在仓库内解析**——能解析（相对链接、仓库路径）即合法；不能解析（私有编号、内部系统）即违规
+4. 每篇提供**验证方式**（测试路径或命令），读者能自行确认机制有效
+5. 不写入真实凭证、内部环境路径、特定部署的实例名
+6. 代码位置用仓库相对路径 + 函数/类名
