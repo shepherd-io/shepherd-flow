@@ -34,17 +34,34 @@
 
 ## 三、工具分类与安全等级
 
-### 3.1 五大类
+### 3.1 工具集开关（权限维度）
 
-| 类别 | 工具 |
+实例通过**工具集（toolset）**声明自己启用哪些能力域，当前四个开关：
+
+| 工具集 | 覆盖 |
 |---|---|
-| **文件系统** | 读文件、写文件、补丁编辑、文件搜索 |
-| **执行环境** | 终端命令、后台进程管理 |
-| **网络与感知** | 网页搜索、网页抽取、图像理解 |
-| **通信与交互** | 发送消息、向用户提问、语音合成 |
-| **框架内置** | 技能查看/列表、看板操作、记忆操作 |
+| `file` | 文件读写、补丁编辑、文件搜索、语法检查 |
+| `terminal` | 命令执行 |
+| `web` | 联网搜索 |
+| `messaging` | 消息发送、智能体查询、信号写入 |
 
-### 3.2 安全等级
+模型只能看到并调用**已启用工具集内**的工具（见第五节，能力边界即安全边界）。
+
+### 3.2 工具功能分组
+
+| 分组 | 工具 |
+|---|---|
+| **文件与检索** | `read_file`、`write_file`、`patch`、`search_files`、`syntax_check` |
+| **执行** | `terminal` |
+| **网络** | `web_search` |
+| **通信与协作** | `send_message`、`list_flute_agents`、`write_signal` |
+| **需求与任务** | `story_create`、`story_view`、`story_list`、`story_bind`、`story_progress`、`story_advance`、`story_complete`、`story_archive`、`story_delete`、`todo` |
+| **技能与记忆** | `skill_view`、`skills_list`、`skill_manage`、`skill_publish`、`memory` |
+| **数据与观测** | `db_query`、`gen_inventory` |
+
+**新增工具时**：先确定它属于哪个工具集（决定谁能用），再声明风险等级（决定是否需审批）。
+
+### 3.3 安全等级
 
 每个工具在执行前被归入风险等级（**只读 / 工作区写 / 外部写 / 危险**），等级决定是否需要人工审批：
 
