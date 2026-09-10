@@ -158,7 +158,10 @@ class ContractValidator:
         if not root.is_dir():
             return report
 
-        for skill_md in sorted(root.rglob("SKILL.md")):
+        # Skip _archived rollback dirs — retired copies are not live skills.
+        from .loader import _iter_skill_mds
+
+        for skill_md in _iter_skill_mds(root):
             report.skills_checked += 1
             issues = self.validate_one(skill_md, flow_validator)
             for issue in issues:

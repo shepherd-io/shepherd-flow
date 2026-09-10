@@ -33,6 +33,29 @@ logger = logging.getLogger(__name__)
 
 # ── 启动预检：技能重名冲突检测 · Startup preflight: name conflict scan ──
 
+_ARCHIVED_SEGMENT = "_archived"  # skill_publish rollback/archive dir — never scanned
+
+
+def _is_archived_path(p: Path) -> bool:
+    """True when any path segment is ``_archived`` (skill archive/rollback dir)."""
+    return _ARCHIVED_SEGMENT in p.parts
+
+
+def _iter_skill_mds(root: Path):
+    """Yield ``SKILL.md`` under *root*, skipping ``_archived`` rollback dirs.
+
+    Archive dirs hold retired skill copies (skill_publish rollback path);
+    they must never count as live skills — otherwise a re-published skill
+    collides with its own archived copy and the gateway refuses to start.
+    """
+    if not root.is_dir():
+        return
+    for skill_md in sorted(root.rglob("SKILL.md")):
+        if _is_archived_path(skill_md):
+            continue
+        yield skill_md
+
+
 def validate_skill_conflicts(profile_id: str) -> list[str]:
     """扫描 L1/L2/L3 三层，返回跨层重名技能列表。
 
@@ -48,16 +71,17 @@ def validate_skill_conflicts(profile_id: str) -> list[str]:
     seen: dict[str, str] = {}      # name → first-seen layer label
     seen_phys: set[str] = set()    # resolved physical SKILL.md paths (dedup nesting)
 
+    _LAYER_LABELS = ["L3-profile", "L2-shared", "L1-builtin", "L1-engine"]
     layer_dirs = [
-        ("L3-profile", Path(d))
-        for d in resolve_skill_dirs(profile_id)
+        (label, Path(d))
+        for label, d in zip(_LAYER_LABELS, resolve_skill_dirs(profile_id))
     ]
     # 每层只扫到本层自身子技能：主目录含 builtin 子目录时，物理去重避免误报。
     # L1-builtin 在 L1-engine 之前出现 → 同一文件先记 builtin，主目录再遇即跳过。
     for layer_name, layer_dir in layer_dirs:
         if not layer_dir.is_dir():
             continue
-        for skill_md in sorted(layer_dir.rglob("SKILL.md")):
+        for skill_md in _iter_skill_mds(layer_dir):
             phys = str(skill_md.resolve())
             if phys in seen_phys:
                 continue  # 同一物理文件已被内层目录计过（builtin ⊂ 主目录）
@@ -243,7 +267,7 @@ class SkillLoader:
         # ── Phase 0: Scan builtin dirs first (priority) ──
         for builtin_dir in self._builtin_dirs:
             if builtin_dir.is_dir():
-                for skill_md in sorted(builtin_dir.rglob("SKILL.md")):
+                for skill_md in _iter_skill_mds(builtin_dir):
                     skill = self._parse_frontmatter(skill_md)
                     if skill is not None:
                         self._catalog[skill.name] = skill_md.parent
@@ -254,7 +278,7 @@ class SkillLoader:
                         )
 
         # ── Phase 1: Parse all skills from main dir ──
-        for skill_md in sorted(self._skills_dir.rglob("SKILL.md")):
+        for skill_md in _iter_skill_mds(self._skills_dir):
             # Skip skills that already exist from builtin dirs
             if skill_md.parent.name in self._skills:
                 logger.debug(

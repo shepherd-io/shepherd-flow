@@ -14,39 +14,52 @@ import os
 import subprocess
 import time
 
+import yaml
+
 from .paths import get_profile_dir
 
 
 # ─── 配置读取 ────────────────────────────────────────────
 
-def _read_env(key: str, profile_dir: str) -> str:
-    """从 profile 的 .env 读取配置，回退到 os.environ。"""
-    env_file = os.path.join(profile_dir, ".env")
+def _read_profile_home_channel(profile_dir: str) -> str:
+    """从 profile.yaml 读取 deployment.home_channel.feishu_chat_id。
+
+    这是 Shepherd 飞书 home channel 的权威来源（/homechannel 命令写入，
+    系统通知 / learning / send_message 均读同一位置）。
+    """
     try:
-        with open(env_file) as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith(f"{key}="):
-                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+        yaml_path = os.path.join(profile_dir, "profile.yaml")
+        with open(yaml_path) as f:
+            cfg = yaml.safe_load(f) or {}
+        return (
+            cfg.get("deployment", {})
+            .get("home_channel", {})
+            .get("feishu_chat_id", "")
+        )
     except Exception:
-        pass
-    return os.environ.get(key, "")
+        return ""
 
 
 def _get_bridge_config() -> tuple[bool, str, str]:
-    """返回 (enabled, chat_id, hermes_home)。
+    """返回 (enabled, chat_id, profile_dir)。
 
-    每次调用重新读取 — 配置文件变更即时生效，无需重启。
+    单一来源原则 (2026-09-10)：飞书 home channel 只有一份权威配置 —
+    profile.yaml 的 deployment.home_channel.feishu_chat_id（/homechannel 设置）。
+    系统通知与牧笛桥接共用同一目标，杜绝多份 home channel 配置的误解。
+
+    - chat_id 优先取 FEISHU_HOME_CHANNEL env（兼容历史配置），
+      未设置时回退读 profile.yaml 的权威 home channel。
+    - profile_dir 必须展开为完整路径（HERMES_HOME/HOME 用于 lark-cli
+      bot 身份隔离；相对路径会导致桥接误用默认 bot）。
     """
-    profile_dir = os.environ.get(
-        "SHEPHERD_PROFILE_DIR",
-        os.environ.get(
-            "SHEPHERD_PROFILE",
-            get_profile_dir("muyangren"),
-        ),
-    )
-    chat_id = _read_env("FEISHU_HOME_CHANNEL", profile_dir)
-    bridge_enabled = _read_env("FLUTE_BRIDGE_FEISHU", profile_dir).lower() == "true"
+    profile_id = os.environ.get("SHEPHERD_PROFILE", "muyangren")
+    profile_dir = get_profile_dir(profile_id)
+
+    chat_id = os.environ.get("FEISHU_HOME_CHANNEL", "")
+    if not chat_id:
+        chat_id = _read_profile_home_channel(profile_dir)
+
+    bridge_enabled = os.environ.get("FLUTE_BRIDGE_FEISHU", "").lower() == "true"
     return bridge_enabled, chat_id, profile_dir
 
 
