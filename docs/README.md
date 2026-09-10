@@ -23,6 +23,8 @@
 8. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
 9. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
 10. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
+11. [ADR.md](ADR.md) — 关键决策及其权衡
+12. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -38,6 +40,8 @@
 | [security/self-guard.md](security/self-guard.md) | `src/shepherd/security/`、`src/shepherd/approval/` |
 | [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/gateway/flute_adapter.py` |
+| [ADR.md](ADR.md) | 跨模块决策（全仓库） |
+| [postmortem/](postmortem/) | 事故相关模块 |
 
 ## 参与贡献
 
