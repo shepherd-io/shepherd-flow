@@ -23,6 +23,9 @@ logs/
 # Credentials (JSON)
 feishu-creds*.json
 
+# Redline private word list (project/team specific — never commit)
+redline-private.patterns
+
 # IDE / Editor
 .vscode/
 .idea/
