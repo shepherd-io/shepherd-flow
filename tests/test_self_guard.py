@@ -1,6 +1,6 @@
 """SelfGuard 单测 · SelfGuard unit tests.
 
-设计文档 · Design: docs/security/self-guard.md (§10.3 实施范围 / §7 验收标准)
+设计文档 · Design: docs/security/self-guard.md
 
 覆盖 · Coverage:
   - 自服务管理（systemctl/service shepherd-gateway）绝对拦截

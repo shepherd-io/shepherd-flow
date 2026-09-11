@@ -221,7 +221,7 @@ def _unbind_fn_wrapper() -> str | None:
 def _build_story_context(story_id: str) -> str | None:
     """Build context injection text for a bound Story.
 
-    design-story-lifecycle-v1.0：done ≠ archived —— done 焦点保持（可补充/复盘），
+    docs/design/flow-engine.md：done ≠ archived —— done 焦点保持（可补充/复盘），
     archived 才真正终结话题。done 焦点注入标注而非返回 None（不再自动解绑）。
     """
     from shepherd.flow.db import get_story, get_story_phases, ensure_schema
@@ -389,7 +389,7 @@ except Exception as _mig_err:
 
 # Wire up story_delete 审批依赖（引擎 + 适配器）· Inject approval engine + adapter
 set_approval_deps(approval_engine, feishu_approval_adapter)
-# Wire up SelfGuard 审批依赖 + 流程模式 · Inject SelfGuard approval deps (design-self-guard v1.1 §10.3)
+# Wire up SelfGuard 审批依赖 + 流程模式 · Inject SelfGuard approval deps (docs/security/self-guard.md)
 from shepherd.security.self_guard import set_approval_deps as self_guard_set_approval_deps, set_flow_mode as self_guard_set_flow_mode
 self_guard_set_approval_deps(approval_engine, feishu_approval_adapter)
 
@@ -557,7 +557,7 @@ _write_skill_index()
 def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, bool, bool]:
     """流程型 RUN_FLOW 唯一/多命中 → 自动创建/复用会话 Story。返回 (story_id, confirm, is_new)。
 
-    design-story-lifecycle-v1.0（done ≠ archived，确认式切换）：
+    docs/design/flow-engine.md（done ≠ archived，确认式切换）：
     - 仅当 RUN_FLOW 命中且 target ∈ AUTO_STORY_FLOWS 时自动建 Story
       （所有流程型 Flow 平等：coding / ops / create / bug-fix / test / prototype /
       create-agent / migrate-agent；集合由 frontmatter auto_story 派生，非手工清单）
@@ -661,7 +661,7 @@ def _notify_story_auto_created(chat_id: str, story_id: str) -> None:
 def _build_story_confirm_prompt(current_story_id: str, new_flow: str) -> str:
     """构建 done 焦点 + 新 Flow 唯一命中时的确认提示 · Build confirm prompt.
 
-    Agent 必须反问用户，不自动建/复用 Story（design-story-lifecycle-v1.0 §2.2）。
+    Agent 必须反问用户，不自动建/复用 Story（docs/design/flow-engine.md）。
     """
     try:
         story = flow_db.get_story_opt(current_story_id)
@@ -1606,7 +1606,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     # Flow 命中统计埋点（scan 命中）：每消息批量一次，写失败静默跳过
     _usage_tracker.record_hits([fm.rule.target for fm in run_flow_matches])
 
-    # ── SelfGuard 流程模式 + 会话上下文（design-self-guard v1.1 §4.4/§5.1）──
+    # ── SelfGuard 流程模式 + 会话上下文（docs/security/self-guard.md）──
     # coding-flow/create-flow（开发/新增流程）→ DEVELOPMENT（改框架代码需 code.modify P0 审批）
     # 其他流程（bug-fix/test/ops/业务）→ BUSINESS（改框架代码直接拒绝）
     # 环境变量 SHEPHERD_FLOW_MODE 优先级最高（kanban worker / systemd 显式指定）
@@ -1619,7 +1619,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     sg_set_session(chat_id, PROFILE)
 
     # 自动创建 Flow Story：唯一命中的流程型 RUN_FLOW → 自动建 Story（ops-flow 可达，不只 coding-flow）
-    # design-story-lifecycle-v1.0：done 焦点 + 新 Flow 唯一命中 → story_confirm=True（反问确认，不自动建/复用）
+    # docs/design/flow-engine.md：done 焦点 + 新 Flow 唯一命中 → story_confirm=True（反问确认，不自动建/复用）
     story_id, story_confirm, story_is_new = _resolve_auto_story(run_flow_matches, text, user_id, chat_id)
 
     # 自动新建 Story → 框架层第一时间发消息告知用户（不依赖 agent 自觉；异步发送不阻塞主流程）
@@ -1648,7 +1648,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             if story_id and fm.rule.target in AUTO_STORY_FLOWS:
                 instr = _inject_flow_context(instr, story_id, _workspace_path)
             flow_instructions_parts.append(instr)
-        # 主从规则链：主规则命中后注入从规则选中的领域清单（design-bug-checklist-domains v1.1 §4.2）
+        # 主从规则链：主规则命中后注入从规则选中的领域清单（docs/design/coding-flow.md）
         for checklist_name in fm.companion_skills:
             checklist_instr = build_checklist_instruction(
                 checklist_name,

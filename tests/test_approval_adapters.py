@@ -325,7 +325,7 @@ class TestBuildResolvedCard:
         assert "❌ ❌" not in title
 
     def test_approved_by_locale(self):
-        """文案纯单语（design-i18n-v1.1）：zh「审批人」/ en「Approved by」."""
+        """文案纯单语（docs/design/i18n.md）：zh「审批人」/ en「Approved by」."""
         card = FeishuApprovalAdapter.build_resolved_card(
             decision="approve", decided_by="user", locale="zh"
         )
@@ -367,7 +367,7 @@ class TestStoryDeleteCard:
         )
 
     def test_story_delete_card_copy(self):
-        """卡片文案走 locales 单语（design-i18n-v1.1）：默认 en 全英文."""
+        """卡片文案走 locales 单语（docs/design/i18n.md）：默认 en 全英文."""
         card = FeishuApprovalAdapter.build_card(self._story_req())
         assert card["header"]["template"] == "red"
         assert card["header"]["title"]["content"] == "⚠️ Confirm Delete?"

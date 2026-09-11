@@ -365,7 +365,7 @@ class TestLegacyGetReporter:
 
 
 # ═══════════════════════════════════════════════════════
-# 状态输出优化（设计 design-status-display-v1.0）
+# 状态输出优化（设计: docs/design/ack-and-status.md）
 # force 绕节流 / action 模板 / story 中文化 / label 回退
 # ═══════════════════════════════════════════════════════
 

@@ -26,7 +26,7 @@ description. `metadata` is structured machine-readable data.
 kanban_complete(
     summary="Phase 0 supplemental design complete. Provider Adapter layer covers 3 module specs.",
     metadata={
-        "changed_files": ["docs/contracts/adapter-contract.md"],
+        "changed_files": ["docs/example.md"],
         "modules_designed": 3,
         "downstream_tasks": ["t_xxxxxxxx"]
     }

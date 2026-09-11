@@ -1,6 +1,6 @@
 name: Duplicate-Check (jscpd)
 
-# 标记级代码查重增量门禁（护栏三：机器查重提前）· docs/design/coding-flow.md §五
+# 标记级代码查重增量门禁（护栏三：机器查重提前）· Design: docs/design/coding-flow.md
 #
 # 方案：jscpd（v5 Rust 引擎）替代 PMD CPD。
 #   - 本地可预检（node 已有，无需 Java）：npx jscpd src ...

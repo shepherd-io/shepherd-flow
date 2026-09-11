@@ -175,7 +175,7 @@ class TestHandlerEdge:
 
     @pytest.mark.asyncio
     async def test_duplicate_pending_rejected(self, env):
-        # 第一次申请挂起 → 第二次拒绝（防重复）；handler 默认 en locale（design-i18n-v1.1）
+        # 第一次申请挂起 → 第二次拒绝（防重复）；handler 默认 en locale（docs/design/i18n.md）
         t1 = asyncio.create_task(sd.handler("story-dup"))
         approval_id = await _wait_card(env)
 

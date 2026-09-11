@@ -1,4 +1,4 @@
-"""todo_tool i18n 单测 · todo_tool i18n unit tests (design-i18n-v1.1).
+"""todo_tool i18n 单测 · todo_tool i18n unit tests (docs/design/i18n.md).
 
 覆盖 · Coverage:
 - 用户可见输出走 locales（zh 纯中文 / en 纯英文，无双语混排）

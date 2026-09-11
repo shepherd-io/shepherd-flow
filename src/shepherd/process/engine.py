@@ -4,7 +4,7 @@ Phase 6 M5: Auto-matches step assignees via CapabilityMatrix (M4),
 writes shared context signals after each step, and delegates via
 shared memory signals instead of kanban_create for engine-internal agents.
 
-Design: docs/design/flow-engine.md + docs/design/flow-engine.md
+Design: docs/design/flow-engine.md
 """
 
 from __future__ import annotations

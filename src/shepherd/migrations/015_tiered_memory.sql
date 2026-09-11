@@ -1,6 +1,6 @@
 -- 015: 三层记忆模型 — 短期/衰减/长期 + 外存归档 + 共享标记
 -- Tiered memory model: short_term / decay / long_term + archive + is_shared
--- Design: docs/design/session-and-memory.md §二
+-- Design: docs/design/session-and-memory.md
 
 -- === 1. ALTER memories: 新增 7 个字段 ===
 ALTER TABLE memories ADD COLUMN tier TEXT DEFAULT 'short_term';

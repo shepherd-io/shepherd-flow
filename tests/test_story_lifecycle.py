@@ -1,6 +1,6 @@
 """Story 生命周期重构测试：done ≠ archived — 显式归档 + 确认式切换 + 焦点保持。
 
-design-story-lifecycle-v1.0：
+docs/design/flow-engine.md：
 1. 数据模型（flow/db.py）：archived 状态 + 归档时间 + reopen
 2. story_archive 工具：归档（标记 + 解绑焦点 + 记录时间）/ 恢复（reopen + 重新绑定）
 3. 确认式切换（run_feishu._resolve_auto_story）：done 焦点 + 新 Flow → 确认信号

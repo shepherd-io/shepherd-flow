@@ -102,7 +102,7 @@ class Dispatcher:
 
         try:
             # 开发任务（kanban worker）→ SHEPHERD_FLOW_MODE=development：
-            # SelfGuard 允许改框架代码但需 code.modify P0 审批（design-self-guard v1.1 §4.4）
+            # SelfGuard 允许改框架代码但需 code.modify P0 审批（docs/security/self-guard.md）
             worker_env = dict(os.environ)
             worker_env["SHEPHERD_FLOW_MODE"] = "development"
             proc = subprocess.Popen(

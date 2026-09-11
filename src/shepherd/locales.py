@@ -219,7 +219,7 @@ def check_locales_sync(locales_dir: str | None = None) -> tuple[bool, dict[str, 
 
 
 # ═══════════════════════════════════════════════════════
-# 双语混排检测 · Mixed-language detection (design-i18n-v1.1)
+# 双语混排检测 · Mixed-language detection (docs/design/i18n.md)
 # ═══════════════════════════════════════════════════════
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -241,7 +241,7 @@ _ZH_WHITELIST = {
 
 
 def check_no_mixed_language(locales_dir: str | None = None) -> tuple[bool, dict[str, list[str]]]:
-    """检测双语混排（design-i18n-v1.1 运行时单语言）· Detect mixed-language values.
+    """检测双语混排（docs/design/i18n.md 运行时单语言）· Detect mixed-language values.
 
     - en.yaml 用户可见 value 不应含中文（[\\u4e00-\\u9fff]）
     - zh.yaml 用户可见 value 不应含「中文 · English」混排或非白名单英文单词
@@ -310,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
                 for k in keys:
                     print(f"  [{lang}] {k}")
         if not ok2:
-            print("❌ mixed-language detected (runtime shows ONE language per design-i18n-v1.1):")
+            print("❌ mixed-language detected (runtime shows ONE language per docs/design/i18n.md):")
             for lang, issues in report2.items():
                 for line in issues:
                     print(f"  [{lang}] {line}")

@@ -1,7 +1,7 @@
 """Shepherd Security — approval engine, audit logging, and SelfGuard.
 
 M6: Security Approval + Audit Logging (v2.2)
-SelfGuard: 自我操作拦截 (design-self-guard-v1.0)
+SelfGuard: 自我操作拦截 (docs/security/self-guard.md)
 
 Design: docs/security/self-guard.md
 """

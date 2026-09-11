@@ -7,7 +7,7 @@ Implements ``PlatformAdapter`` for Feishu's OpenAPI:
 - Signature verification
 - Group-chat @-mention extraction
 
-Design: Phase 2 Gateway 架构 §3
+Design: docs/design/gateway.md
 Design: docs/design/ack-and-status.md
 Feishu Bot Code Standards: 飞书机器人代码规范
 """

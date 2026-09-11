@@ -363,8 +363,7 @@ def generate_inventory(
 def build_compact_summary(src_dir: Optional[Path] = None, max_duty: int = 80) -> str:
     """代码地图 compact 摘要 · Compact code map（模块名 → 一行职责）。
 
-    供 coding-flow 触发时注入模型上下文（docs/design/coding-flow.md
-    §3.1.4）：只含模块级地图 + 计数，不含逐文件 API，控制 token 成本。
+    供 coding-flow 触发时注入模型上下文（docs/design/coding-flow.md）：只含模块级地图 + 计数，不含逐文件 API，控制 token 成本。
 
     对源码**实时现算**（调用时刻即最新投影，不存在过时窗口）——与写盘文件
     的「快照」定位互补：文件给人看/离线用，本摘要给模型触发时用。

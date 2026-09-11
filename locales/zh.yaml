@@ -12,8 +12,8 @@
 #   approval.* 审批卡/回执 · approval cards/receipts
 #   story.*    Story 工具返回 · Story tool returns
 #
-# 运行时单语言（design-i18n-v1.1）：用户可见 value 纯中文，禁止中英混排。
-# Runtime single-language (design-i18n-v1.1): user-facing values are pure Chinese.
+# 运行时单语言（Design: docs/design/i18n.md）：用户可见 value 纯中文，禁止中英混排。
+# Runtime single-language (Design: docs/design/i18n.md): user-facing values are pure Chinese.
 # 注释保留双语（开发文档）· Comments stay bilingual (dev docs).
 
 gateway:

@@ -1,4 +1,4 @@
-"""i18n 单测 · i18n unit tests (design-i18n-v1.0).
+"""i18n 单测 · i18n unit tests (docs/design/i18n.md).
 
 覆盖 · Coverage:
 - LocaleManager 语言回退：zh 缺 key → en 兜底；双缺 → key 名 + 开发期告警日志
@@ -185,7 +185,7 @@ class TestCheckLocalesSync:
 
 
 # ═══════════════════════════════════════════════════════
-# 双语混排检测 · Mixed-language detection (design-i18n-v1.1)
+# 双语混排检测 · Mixed-language detection (docs/design/i18n.md)
 # ═══════════════════════════════════════════════════════
 
 class TestNoMixedLanguage:

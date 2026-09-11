@@ -1,6 +1,6 @@
 """story_archive tool — 归档/恢复 Story · Archive/Reopen Story.
 
-Story 生命周期（design-story-lifecycle-v1.0）：done ≠ archived。
+Story 生命周期（docs/design/flow-engine.md）：done ≠ archived。
 - done     = 流程状态（目标达成），仍可对话（补充/复盘/微调）——焦点保持
 - archived = 生命周期状态（话题终结），显式用户动作，归档后可 reopen
 

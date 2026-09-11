@@ -1,6 +1,6 @@
 """领域化 Bug 排查清单关联机制测试 — Domain checklist association.
 
-设计: design-bug-checklist-domains v1.1 §3.1/4.2
+设计: docs/design/coding-flow.md
 覆盖:
 - 主从绑定：主规则命中 bug-fix-flow 后从规则选清单注入
 - 多领域词优先级：按映射表顺序取第一个 + 上下文注明可切换
