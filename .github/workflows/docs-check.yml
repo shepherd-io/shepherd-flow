@@ -1,0 +1,39 @@
+name: Docs Check
+
+# 文档可发现性一致性门禁（护栏四：引用可解析 · 映射完整 · 反向指针可追溯）
+#   A 相对链接零死链 · B 映射完整性（src/shepherd 顶层模块未登记即失败）· C 反向指针可解析
+#
+# 纯 bash + grep/awk，零依赖：不装 Python 包也能跑（秒级），故不需要 setup-python。
+# 本地预检（提交前跑）：
+#   bash scripts/check-docs.sh            # 一致性检查，exit 0 = 通过
+#   bash scripts/check-docs.sh --selftest # 检查器自身的回归自测
+#
+# 与其它 workflow 的分工：lint/tests 对 docs 改动 paths-ignore（跳过），
+# 本 workflow 恰恰相反 —— 文档改动必须过，代码改动同样要过（改了代码没更新映射会红）。
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Self-test check-docs.sh
+        run: bash scripts/check-docs.sh --selftest
+
+      - name: Run doc consistency check
+        run: bash scripts/check-docs.sh
