@@ -6,6 +6,8 @@
     record = MemoryRecord(scope="user", user_id="ou_xxx", ...)
     rid = await backend.store(record)
     results = await backend.retrieve("ou_xxx", "user", limit=5)
+
+Design: docs/design/session-and-memory.md
 """
 
 from __future__ import annotations

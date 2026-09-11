@@ -1,4 +1,8 @@
-"""Built-in tools for Shepherd agents."""
+"""Built-in tools for Shepherd agents.
+
+Design: docs/design/skills.md
+Design: docs/design/tool-system.md
+"""
 
 from __future__ import annotations
 

@@ -1,6 +1,8 @@
 """Profile CLI — combined profile + curator subcommands.
 
 Phase 1 Batch 2: added curator run --user <id> command.
+
+Design: docs/architecture.md
 """
 
 from .profile import handle_command as _profile_handle, register_subparser as _profile_register

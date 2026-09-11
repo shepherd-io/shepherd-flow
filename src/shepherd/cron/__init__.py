@@ -3,6 +3,8 @@
 Submodules:
 - scheduler: CronScheduler — runs periodic jobs within Gateway
 - delegate:  delegate_task() — synchronous parent→child task delegation
+
+Design: docs/architecture.md
 """
 
 from .delegate import (

@@ -2,6 +2,8 @@
 
 Re-exports from submodules for backward compatibility:
   from shepherd.providers import Provider, ProviderRegistry
+
+Design: docs/contracts/adapter-contract.md
 """
 
 from shepherd.providers._registry import Provider, ProviderRegistry

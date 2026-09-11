@@ -9,6 +9,8 @@ Ties together all Phase 2 modules:
   ⑥ Deliver        (DeliveryEngine with retry)
 
 Design: docs/design/gateway.md
+Design: docs/design/message-reliability.md
+Design: docs/design/ack-and-status.md
 """
 
 from __future__ import annotations

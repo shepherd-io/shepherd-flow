@@ -1,4 +1,7 @@
-"""Skills system — load, match, and inject skill content into agent context."""
+"""Skills system — load, match, and inject skill content into agent context.
+
+Design: docs/design/skills.md
+"""
 
 from __future__ import annotations
 

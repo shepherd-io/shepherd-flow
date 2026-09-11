@@ -5,6 +5,8 @@
     runner = MigrationRunner("~/.shepherd/data/memory.db")
     applied = runner.run_all()
     print(f"Applied {len(applied)} migrations")
+
+Design: docs/design/session-and-memory.md
 """
 
 from __future__ import annotations

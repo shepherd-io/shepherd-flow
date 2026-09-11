@@ -13,6 +13,8 @@
 原则 · Principles:
   - 默认值 = 现有部署路径，未设置环境变量时行为不变
   - 路径解析集中在本模块，调用方禁止拼接硬编码路径
+
+Design: docs/architecture.md
 """
 
 from __future__ import annotations

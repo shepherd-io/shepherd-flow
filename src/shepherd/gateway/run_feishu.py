@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Shepherd Gateway — Feishu WebSocket (Phase 2-4 complete pipeline)"""
+"""Shepherd Gateway — Feishu WebSocket (Phase 2-4 complete pipeline)
+
+Design: docs/design/message-reliability.md
+Design: docs/design/ack-and-status.md
+"""
 import concurrent.futures
 import json, os, sys, asyncio, threading, time, signal, yaml, random, queue
 from pathlib import Path

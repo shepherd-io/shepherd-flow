@@ -3,6 +3,8 @@
 Supports optional ApprovalEngine hook (Observer pattern) — injected via
 ``set_approval_engine()``. When set, tool execution is gated by approval checks.
 Without it, behavior is unchanged from the original registry.
+
+Design: docs/design/tool-system.md
 """
 
 from __future__ import annotations

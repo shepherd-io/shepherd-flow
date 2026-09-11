@@ -5,6 +5,8 @@ v3.2: 统一模块 — 所有 Flute→Feishu 桥接的唯一实现。
 
 Format: post+md tag (飞书网关不会降级 Markdown 表格到这里，因为桥接走的是飞书 REST API 而非网关
 消息通道。post 消息类型 + md tag 是飞书原生支持的富文本格式。)
+
+Design: docs/contracts/a2a-contract.md
 """
 
 from __future__ import annotations

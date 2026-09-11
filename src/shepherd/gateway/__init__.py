@@ -11,6 +11,8 @@ Phase 2 modules:
     flow_enforcer   — FlowEnforcer keyword scanner + rule engine
     flow_manifest   — FlowManifest tool call requirements for hallucination guard
     post_loop_guard — PostLoopGuard response interceptor + audit trail validation
+
+Design: docs/design/gateway.md
 """
 
 from shepherd.gateway.adapter_base import (

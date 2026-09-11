@@ -12,6 +12,8 @@
 - 不出现任何实例 profile 名 / 内部羊名
 - workspace.path 不设内置默认：由 shared.yaml / profile.yaml 显式提供，
   或运行时经 paths.get_workspace_path() 解析（SHEPHERD_WORKSPACE 环境变量可覆盖）
+
+Design: docs/architecture.md
 """
 
 from __future__ import annotations

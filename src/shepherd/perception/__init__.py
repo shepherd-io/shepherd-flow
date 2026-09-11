@@ -6,6 +6,8 @@ Submodules:
 - perceiver: SharedContextPerceiver — query + filter + mark perceived
 - scheduler: PerceptionScheduler — startup/idle/timer trigger management
 - capability_matrix: CapabilityMatrix — auto capability derivation + assignee matching
+
+Design: docs/architecture.md
 """
 
 from . import signals, lens, perceiver, scheduler, capability_matrix

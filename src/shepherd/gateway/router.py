@@ -5,6 +5,7 @@ Routes inbound messages to the correct agent profile(s):
 - Standalone mode: one Gateway per Profile, with idempotent dedup
 
 Design: docs/design/gateway.md
+Design: docs/design/message-reliability.md
 """
 
 from __future__ import annotations

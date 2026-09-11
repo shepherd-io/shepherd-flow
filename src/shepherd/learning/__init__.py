@@ -5,6 +5,8 @@ Modules:
     skill_autocreator — 技能自动创建（agentskills.io 格式）
     curator_reflector — Curator 反思增强
     contradiction_detector — 跨切面矛盾检测
+
+Design: docs/architecture.md
 """
 
 from .conflict_detector import ConflictDetector, ConflictResolver, Conflict, Resolution

@@ -1,6 +1,8 @@
 """Agent core loop — builds messages, calls the LLM with tools, returns the response.
 
 Supports optional audit logging via AuditLogger (injected through ToolRegistry).
+
+Design: docs/design/tool-system.md
 """
 
 from __future__ import annotations

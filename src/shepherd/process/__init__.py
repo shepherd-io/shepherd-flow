@@ -5,6 +5,8 @@ Submodules:
 - engine:            ProcessEngine step-by-step execution
 - instantiator:      Template → Instance creation
 - approval:          Human approval engine (cards, timeout escalation)
+
+Design: docs/design/flow-engine.md
 """
 
 from . import template, engine, instantiator, approval, requirement_log

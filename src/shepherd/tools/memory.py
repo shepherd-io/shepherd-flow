@@ -5,6 +5,8 @@ Used by Review Agent (not exposed to the main agent). Supports
 add / update / remove actions with MemoryBackend persistence.
 
 Target: 'user' (preferences, corrections) or 'memory' (environment facts).
+
+Design: docs/design/review-agent.md
 """
 
 from __future__ import annotations

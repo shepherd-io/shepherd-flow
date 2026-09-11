@@ -1,4 +1,7 @@
-"""SQLite-backed session persistence for Shepherd."""
+"""SQLite-backed session persistence for Shepherd.
+
+Design: docs/design/session-and-memory.md
+"""
 
 from __future__ import annotations
 

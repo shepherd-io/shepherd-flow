@@ -1,6 +1,6 @@
 """上下文完整性对比器 — P1 `model-visible means logged`（纯函数）。
 
-设计文档：上下文完整性不变量 P1（model-visible means logged）
+设计文档 · Design: docs/design/core-loop.md（上下文完整性不变量 P1 — model-visible means logged）
 
 校验规则：
 - 规则 A（消息完备性）: 模型请求中的每条 user/assistant 消息，必须能在

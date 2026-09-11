@@ -6,4 +6,5 @@ Flow 是牧羊人智能体框架的流程引擎：
 - progress_log 表为 LLM 提供长上下文漂移的"外部记忆锚点"
 
 Design: Flow 流程引擎优化方案 v1.0
+Design: docs/design/flow-engine.md
 """

@@ -1,4 +1,6 @@
 """Context management — Builder, Budget, Compressor, Injector, SkillIndex,
+
+Design: docs/design/session-and-memory.md
 GroupAware (Phase 1 Batch 2)."""
 
 from .budget import TokenBudget, BudgetSnapshot

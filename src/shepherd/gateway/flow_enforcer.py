@@ -5,6 +5,9 @@ FlowRules.  The Gateway injects INJECT_SKILL results into the agent
 context and instructs the agent to follow RUN_FLOW process templates
 with checkpoint-verified tool calls.
 
+Design: docs/design/flow-engine.md（关键词触发与流程激活）
+Design: docs/design/coding-flow.md（流程骨架与检查点）
+
 Flow triggers 自声明（L1 触发自声明规格 ）：
 
 - **单一事实源 = 技能 frontmatter**：process 型技能 SKILL.md 声明

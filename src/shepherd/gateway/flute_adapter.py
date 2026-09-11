@@ -7,6 +7,8 @@ Implements ``PlatformAdapter`` for Flute Post (牧笛):
 - Token-based authentication (auto-generate)
 - v3.1: Built-in Feishu bridge (fire-and-forget lark-cli)
 - v3.0: SSE → WebSocket migration, SSE code removed
+
+Design: docs/contracts/a2a-contract.md
 """
 
 from __future__ import annotations

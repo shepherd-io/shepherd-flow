@@ -2,6 +2,8 @@
 
 M6: Security Approval + Audit Logging (v2.2)
 SelfGuard: 自我操作拦截 (design-self-guard-v1.0)
+
+Design: docs/security/self-guard.md
 """
 
 from .approval import ApprovalEngine, RiskLevel, ApprovalMode

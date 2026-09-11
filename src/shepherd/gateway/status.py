@@ -8,6 +8,7 @@ LocaleManager 已抽到 `shepherd.locales`（含 en 回退 + `locales check` 同
 本模块 re-export 保持向后兼容。
 
 Design: docs/design/ack-and-status.md
+Design: docs/design/ack-and-status.md
 """
 
 from __future__ import annotations

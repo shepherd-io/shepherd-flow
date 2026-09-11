@@ -6,6 +6,8 @@ Design (v2.2):
 - Smart mode: auto-approves workspace writes, requires approval for external writes
 - Feishu interactive approval with 5-minute timeout
 - Observer pattern: hooks into ToolRegistry without modifying core flow
+
+Design: docs/design/approval.md
 """
 
 from __future__ import annotations

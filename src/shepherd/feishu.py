@@ -1,6 +1,8 @@
 """Feishu (Lark) integration — tenant token and IM message delivery.
 
 Reads FEISHU_APP_ID and FEISHU_APP_SECRET from environment variables.
+
+Design: docs/design/gateway.md
 """
 
 from __future__ import annotations

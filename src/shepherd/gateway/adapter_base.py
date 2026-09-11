@@ -5,6 +5,8 @@ treat Feishu, CLI, Telegram, Discord, etc. uniformly through a single
 processing pipeline.
 
 Design: docs/design/gateway.md
+Design: docs/design/ack-and-status.md
+Design: docs/contracts/adapter-contract.md
 """
 
 from __future__ import annotations
