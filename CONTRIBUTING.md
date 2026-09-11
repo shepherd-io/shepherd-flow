@@ -218,6 +218,7 @@ Configuration (private word lists, inline exemptions) is documented in [scripts/
 4. **Lint** — `ruff check src tests`.
 5. **Open the PR** — fill out [PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Reference the issue it fixes.
 6. **CI** — tests, locales check, and lint run automatically. All must pass.
+7. **Never rewrite shared history** — `main` is **append-only**: no force-push, no rebase, no amending already-pushed commits. Rewriting is allowed only for **your own unpushed commits** and **your own unmerged branches**. Fix anything already published with a **new commit**, never by rewriting.
 
 ### Checklist before requesting review
 
@@ -229,6 +230,7 @@ Configuration (private word lists, inline exemptions) is documented in [scripts/
 - [ ] New user-facing strings go through `LocaleManager`
 - [ ] Security-sensitive changes route through SelfGuard / approval engine
 - [ ] Docs updated in the same PR if a mechanism changed (see [Documentation](#documentation))
+- [ ] No rewrite of shared history (append-only `main`; my branch only)
 - [ ] Tests added for new behavior (required for bug fixes, encouraged for features)
 
 ---
