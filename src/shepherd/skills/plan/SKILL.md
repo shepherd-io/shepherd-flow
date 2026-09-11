@@ -36,7 +36,7 @@ Decide architecture, file organization, dependencies, and testing strategy.
 
 ### 3. Write the Plan
 
-Save to `.hermes/plans/YYYY-MM-DD_HHMMSS-<slug>.md` with `write_file`.
+Save to `{workspace}/plans/YYYY-MM-DD_HHMMSS-<slug>.md` with `write_file`.
 
 Include:
 - **Goal** — one sentence

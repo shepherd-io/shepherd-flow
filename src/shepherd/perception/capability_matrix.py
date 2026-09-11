@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..paths import get_memory_db_path, get_profiles_dir
+
 logger = logging.getLogger(__name__)
 
 
@@ -156,16 +158,16 @@ class CapabilityMatrix:
 
     Args:
         db_path: Path to memory.db (default: ~/.shepherd/data/memory.db).
-        profiles_dir: Path to profiles directory (default: ~/.shepherd/profiles/).
+        profiles_dir: Path to profiles directory (default: $SHEPHERD_PROFILES_DIR / $SHEPHERD_HOME/profiles).
     """
 
     def __init__(
         self,
-        db_path: str = "~/.shepherd/data/memory.db",
-        profiles_dir: str = "~/.shepherd/profiles",
+        db_path: str = "",
+        profiles_dir: str = "",
     ):
-        self.db_path: str = os.path.expanduser(db_path)
-        self.profiles_dir: str = os.path.expanduser(profiles_dir)
+        self.db_path: str = os.path.expanduser(db_path or get_memory_db_path())
+        self.profiles_dir: str = os.path.expanduser(profiles_dir or get_profiles_dir())
 
     # ── Connection ─────────────────────────────────────
 

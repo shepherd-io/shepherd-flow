@@ -5,6 +5,7 @@
 环境变量（未设置时使用默认值，行为与现有部署完全一致）:
   SHEPHERD_FLOW_HOME       — 框架根目录（默认: 由代码位置自动推导，即仓库根）
   SHEPHERD_HOME            — 运行时数据目录（默认 ~/.shepherd）
+  SHEPHERD_PROFILES_DIR    — Profile 目录根（默认 $SHEPHERD_HOME/profiles）
   SHEPHERD_DB_PATH         — 记忆库路径（默认 $SHEPHERD_HOME/data/memory.db）
   SHEPHERD_RUNTIME_DB_PATH — 运行时库路径（默认 $SHEPHERD_HOME/data/runtime.db）
   SHEPHERD_FLUTE_DB        — 牧笛数据库路径（默认 ~/.shepherd-flute/data/flute.db）
@@ -66,9 +67,16 @@ def get_runtime_db_path() -> str:
     return os.environ.get("SHEPHERD_RUNTIME_DB_PATH", os.path.join(get_data_dir(), "runtime.db"))
 
 
+def get_profiles_dir() -> str:
+    """Profile 目录根 · Profiles root (SHEPHERD_PROFILES_DIR env override, default $SHEPHERD_HOME/profiles)."""
+    return os.path.expanduser(
+        os.environ.get("SHEPHERD_PROFILES_DIR", os.path.join(get_shepherd_home(), "profiles"))
+    )
+
+
 def get_profile_dir(profile_id: str) -> str:
-    """Profile 目录 · Profile dir ($SHEPHERD_HOME/profiles/<id>)."""
-    return os.path.join(get_shepherd_home(), "profiles", profile_id)
+    """Profile 目录 · Profile dir ($SHEPHERD_PROFILES_DIR/<id>)."""
+    return os.path.join(get_profiles_dir(), profile_id)
 
 
 def get_profile_config_path(profile_id: str) -> str:

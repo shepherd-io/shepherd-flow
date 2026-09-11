@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-09-07 04:18 | 模块 17 | 工具 24 | 技能 32
+> 生成时间：2026-09-11 21:31 | 模块 17 | 工具 25 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -40,7 +40,7 @@
 - gateway/core.py: `SessionManager`、`ContextAssembler`、`GatewayCore`、`create_gateway`
 - gateway/delivery.py: `DeliveryEngine`
 - gateway/feishu_adapter.py: `FeishuAdapter`
-- gateway/flow_enforcer.py: `Action`、`DomainChecklistRule`、`FlowRule`、`FlowMatch`、`FlowEnforcer`、`build_flow_instruction`、`build_checklist_instruction`
+- gateway/flow_enforcer.py: `Action`、`DomainChecklistRule`、`FlowRule`、`FlowMatch`、`sort_rules_by_priority`、`selector_label`、`build_flow_selector_options`、`build_default_rules`、`FlowEnforcer`、`build_flow_instruction`、`build_checklist_instruction`
 - gateway/flow_manifest.py: `ToolCallRequirement`、`FlowManifest`、`build_manifest_from_flow`
 - gateway/flute_adapter.py: `FluteAdapter`、`create_flute_adapter`
 - gateway/knock_poller.py: `run_knock_poller`
@@ -59,13 +59,13 @@
 - kanban/tools.py: `kanban_show`、`kanban_list`、`kanban_create`、`kanban_complete`、`kanban_block`、`kanban_comment`、`kanban_heartbeat`、`kanban_unblock`、`kanban_link`
 - kanban/worker.py: `Worker`、`main`
 
-### learning — Phase 5: 学习闭环 — Agent 自进化。
+### learning — 学习闭环 — Agent 自进化。
 - learning/conflict_detector.py: `Conflict`、`Resolution`、`ConflictDetector`、`ConflictResolver`
 - learning/contradiction_detector.py: `Contradiction`、`ContradictionDetector`
 - learning/curator_reflector.py: `SessionPattern`、`SkillEvaluation`、`DuplicateGroup`、`ReflectionReport`、`CuratorReflector`
 - learning/skill_autocreator.py: `SkillCandidate`、`TrajectorySession`、`SkillAutoCreator`、`TrajectoryStore`
 
-### memory — 刻印引擎 — Gate + 容量管理 + 画像 + 三层记忆整理器 + 共享信号层 + v1.2 共享记忆作用域 (Phase 1-6 + 三角-A).
+### memory — 刻印引擎 — Gate + 容量管理 + 画像 + 三层记忆整理器 + 共享信号层 + 共享记忆作用域.
 - memory/capacity.py: `CapacityManager`
 - memory/curator.py: `CuratorReport`、`MemoryCurator`
 - memory/cursor.py: `UnreadCursor`
@@ -77,14 +77,14 @@
 ### migrations — 数据库迁移 · SQL migration scripts（schema 演进史）
 - （无公开函数/类）
 
-### perception — Phase 6 — Perception layer: shared context perception and capability routing.
+### perception — Perception layer — shared context perception and capability routing.
 - perception/capability_matrix.py: `CapabilityEntry`、`MatchResult`、`CapabilityMatrix`
 - perception/lens.py: `PerceptionLens`
 - perception/perceiver.py: `SharedContextPerceiver`
 - perception/scheduler.py: `PerceptionScheduler`
 - perception/signals.py: `PerceptionSignal`、`SharedMemorySignal`、`ProcessStepSignal`、`NewSkillSignal`、`DeliverableSignal`
 
-### process — Phase 4 — Process Engine: unified orchestration layer.
+### process — Process Engine — unified orchestration layer.
 - process/approval.py: `ApprovalRequest`、`ApprovalManager`
 - process/engine.py: `StepResult`、`ProcessResult`、`ProcessEngine`
 - process/instantiator.py: `ProcessInstance`、`InstantiationError`、`TemplateInstantiator`
@@ -97,20 +97,24 @@
 
 ### providers — Provider package — registry, adapters, and cache monitoring.
 - providers/_registry.py: `Provider`、`ProviderRegistry`
-- providers/adapters.py: `AdapterRequest`、`AdapterResponse`、`ProviderAdapter`、`DeepSeekAdapter`、`OpenAIAdapter`、`AnthropicAdapter`、`GenericAdapter`、`get_adapter`
+- providers/adapters.py: `AdapterRequest`、`AdapterResponse`、`ProviderAdapter`、`OpenAICompatibleAdapter`、`DeepSeekAdapter`、`OpenAIAdapter`、`AnthropicAdapter`、`GenericAdapter`、`get_adapter`
 - providers/cache_monitor.py: `CacheMetrics`、`CacheMonitor`
 
 ### security — Shepherd Security — approval engine, audit logging, and SelfGuard.
 - security/approval.py: `RiskLevel`、`ApprovalMode`、`ApprovalEngine`
 - security/audit.py: `AuditLogger`、`create_audit_logger`
+- security/roles.py: `current_profile_id`、`get_profile_role`、`can_publish_skills`、`is_admin_role`、`list_admin_profile_ids`
 - security/self_guard.py: `FlowMode`、`set_flow_mode`、`get_flow_mode`、`reset_flow_mode`、`determine_flow_mode`、`SelfIdentity`、`GuardResult`、`check_command`、`check_path`、`audit_db_path`、`audit_block`、`list_events`、`set_approval_deps`、`set_session`、`session_chat_id`、`session_agent_profile`、`request_code_modify_approval`、`format_block_message`、`summarize`
 
 ### skills — Skills system — load, match, and inject skill content into agent context.
 - skills/contract_validator.py: `KnowledgeContract`、`CapabilityContract`、`ProcessContract`、`SkillUsageTracker`、`ValidationIssue`、`ValidationReport`、`ContractValidator`
 - skills/discoverer.py: `SkillFormat`、`SourceType`、`DuplicateLevel`、`DiscoverySource`、`SkillCandidate`、`DuplicationReport`、`DiscoveryReport`、`scan_clawhub`、`scan_anthropic_skills`、`scan_local_profiles`、`SkillFormatDetector`、`SkillAdapter`、`SkillDuplicationDetector`、`SkillDiscoverer`、`build_default_sources`、`discover_all`
+- skills/flow_scanner.py: `ScannedTrigger`、`ScanIssue`、`FlowScanReport`、`TriggerValidator`、`FlowScanner`
 - skills/flow_validator.py: `FlowSkillValidator`
 - skills/injector.py: `inject_skills`
 - skills/loader.py: `validate_skill_conflicts`、`Skill`、`SkillLoader`
+- skills/skill_index.py: `build_skill_index`、`write_skill_index`、`load_skill_index`
+- skills/usage_tracker.py: `UsageTracker`
 
 ### tools — Built-in tools for Shepherd agents.
 - tools/db_query.py: `validate_sql`、`format_table`、`db_query`
@@ -120,6 +124,7 @@
 - tools/registry.py: `ToolCallRecord`、`ToolRegistry`
 - tools/search_tool.py: `search_files`
 - tools/skill_manage.py: `create_skill_manage_tool`
+- tools/skill_publish.py: `create_skill_publish_tool`
 - tools/skill_view.py: `skill_view_handler`
 - tools/skills_list.py: `skills_list_handler`
 - tools/story_archive.py: `set_archive_callbacks`、`set_bind_context`、`set_locale`、`handler`
@@ -134,7 +139,7 @@
 - tools/todo_tool.py: `set_locale`、`TodoStore`、`reset_store`
 - tools/write_signal.py: `set_backend`
 
-## 工具 · Tools（24）
+## 工具 · Tools（25）
 
 ### db_query（db_query.py）
 - Use this instead of sqlite3 in terminal. 只读数据库查询 · Read-only SQLite query against whitelisted framework databases (flow/memory/runtime/audit/registry). SQL must start with SELECT/WITH; write operation
@@ -159,6 +164,9 @@
 
 ### skill_manage（skill_manage.py）
 - 管理技能（持久化的流程知识）。 CREATE WHEN (主动，不要等被要求): - 复杂任务成功（5+工具调用） - 克服了错误/踩了坑 - 用户纠正后找到了正确做法 - 发现了非平凡的工作流 - 同一工具组合在多次会话中出现 UPDATE WHEN: - 技能指南过时或错误 - 使用了技能但发现缺失步骤 SKIP: 简单一次性操作、已覆盖的内容 created_by=agent 表示智能体自主
+
+### skill_publish（skill_publish.py）
+- 发布/更新共享层公共技能（L2）· Publish shared skills. 仅限 skill-admin / platform-admin 角色使用；无权限调用会被拒绝且不产生写操作。 Restricted to skill-admin / platform-admin roles; unauthorized calls are denied with no writes performed
 
 ### skill_view（skill_view.py）
 - Load the full content of a specific skill by name. Use this after skills_list to read a skill's complete instructions. The name must match a skill directory name (e.g. 'my-skill').
@@ -208,7 +216,7 @@
 ### write_signal（write_signal.py）
 - 向共享层写入一条信号，供其他 Agent 通过共享感知发现。用于 Agent 间协作。
 
-## 技能 · Skills（32）
+## 技能 · Skills（34）
 
 ### architecture-review-flow · process
 - 架构巡检 · Architecture Review (Side B). 只分析不修改，输出改进建议清单。用户说「架构」「代码质量」「巡检」时触发。 Read-only analysis. Outputs a review report with prioritized recommendations.
@@ -230,6 +238,9 @@
 
 ### concurrency-debug-checklist · capability
 - 并发问题 bug 排查检查清单。使用场景：死锁、竞态条件、线程/进程问题、 数据竞争、偶发且难以复现的 bug。与 bug-fix-flow 配合使用。 Use when debugging concurrency issues — deadlocks, race conditions, thread/process problems, data races, flaky bugs. Compan
+
+### create-agent-flow · process
+- 从零创建 Shepherd 智能体（新 agent）的流程：Profile 骨架 → soul 人格 → 飞书 Bot → 团队注册 → 启动验证。 Create a new Shepherd agent profile from scratch: skeleton → soul → Feishu bot → team registration → launch. 当用户说「创建/新建一个智能体/
 
 ### create-feishu-doc-flow · process
 - 创建飞书云文档的标准流程 · Create Feishu cloud document workflow. 5-step process: confirm doc info → preprocess content → create doc → handle permissions → report results. Engine-driven with checkpoint verificati
@@ -263,6 +274,9 @@
 
 ### memory-confirm-flow · process
 - 记忆确认 · Confirm memory. 查找候选记忆 → 用户确认 → 晋升 long_term → 告知。用户说「确认记忆」「记住这个」「锁定这条记忆」时触发。 Find candidate memory → user confirms → promote to long_term → notify.
+
+### migrate-agent-flow · process
+- 把已有智能体（Hermes/其他框架）完整迁移到 Shepherd 的流程：资产盘点 → profile 就绪 → 切换 → 收尾。 Migrate an existing agent (Hermes/other framework) into Shepherd as a full migration: inventory → profile → cutover → wrap-up. 当用户说「迁
 
 ### ops-flow · process
 - 运维/维护类简单任务流程。使用场景：删除废弃 Story、清理遗留数据、处理掉线告警、 批量维护操作等日常运维工作。比 coding-flow 轻量，不涉及代码开发。 Ops/maintenance workflow for simple recurring tasks — cleanup, deletion, offline alerts, batch maintenance. Lighter 
@@ -319,8 +333,8 @@
 - 009_kanban_tables.sql
 - 010_cron_tables.sql
 - 011_requirement_progress.sql
-- 012_phase5_learning.sql
-- 013_phase6_schema.sql
+- 012_learning_loop.sql
+- 013_perception_layer.sql
 - 014_shared_memory_v12.sql
 - 015_tiered_memory.sql
 - 016_session_lineage.sql

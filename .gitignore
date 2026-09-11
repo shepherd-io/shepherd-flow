@@ -36,8 +36,8 @@ redline-private.patterns
 .DS_Store
 Thumbs.db
 
-# Hermes runtime state (if agent runs inside this checkout)
-.hermes/
+# Framework runtime state (if the checkout is used as SHEPHERD_HOME/SHEPHERD_FLOW_HOME)
+.shepherd/
 
 # Backup files (pre-edit safety snapshots)
 *.bak-*
