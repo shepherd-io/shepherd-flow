@@ -10,6 +10,8 @@ src/shepherd.egg-info/
 *.egg
 dist/
 build/
+.venv/
+uv.lock
 
 # Testing
 .pytest_cache/
