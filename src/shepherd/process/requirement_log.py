@@ -2,7 +2,7 @@
 
 ProcessEngine writes requirement logs during execution.
 Provides CRUD for the requirement_logs and process_executions tables
-(schema defined in migrations/013_phase6_schema.sql).
+(schema defined in migrations/013_perception_layer.sql).
 
 Design: docs/design/flow-engine.md
 """

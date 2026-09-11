@@ -1,4 +1,4 @@
-"""画像与上下文智能增强测试.
+"""上下文智能增强测试：画像构建/整理 + 技能索引 + 关联感知压缩 + 分组感知注入.
 
 Test coverage:
 - ProfileBuilder: 画像归纳 + user_profiles 写入
