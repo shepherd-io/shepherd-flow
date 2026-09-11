@@ -9,7 +9,7 @@
 - **契约** `contracts/`：接口与协议契约（扩展框架时的对接规范）
 - **安全** `security/`：安全模型与防护机制
 - **复盘** `postmortem/`：事故根因、修复与防复发
-- **维护** `maintenance/`：仓库级操作规范（历史重写等高风险流程）
+- **维护** `maintenance/`：仓库级策略（提交历史规则等）
 - **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）
 
 ## 推荐阅读顺序
