@@ -56,7 +56,9 @@
 
 ## 六、关联
 
-- 修复提交：`a24f482`、`1060fd7`、`0c88408`、`80e8e06`
+- 修复提交：红线扫描工具相关的四个提交 —— 用
+  `git log --oneline -- scripts/prepush-redline-check.sh docs/README.md` 定位
+  （此处不写提交哈希：历史重写会使哈希失效，改用可搜索的路径与描述）
 - 相关：`scripts/prepush-redline-check.sh`、`scripts/redline-patterns.example`、`scripts/README.md`
 - 相关决策：[ADR：引用合法性 = 能否在仓库内解析](../ADR.md)
 - 相关规范：[编辑规范](../README.md#编辑规范)
