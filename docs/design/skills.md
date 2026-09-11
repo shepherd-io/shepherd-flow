@@ -159,6 +159,26 @@ Agent 通过工具与技能系统交互：
 
 技能不只能人工写。学习闭环会扫描复杂任务轨迹，识别「值得沉淀的过程」，产出候选技能（见[会话与记忆](session-and-memory.md)🚧）。自举产物带来源标记，便于审查与归因。
 
+### 7.4 命中统计与纠偏
+
+技能与流程的「命中」会被记录，但记的不是简单的调用次数——判断一个技能该不该被选中，单看「被用过几次」没有意义。真正有价值的是**没被选中的原因**。
+
+记录四类信号：
+
+- **命中次数** — 规则匹配到的原始次数（不论最终是否采纳）
+- **采用次数** — 最终进入执行的次数
+- **落选次数** — 被匹配为候选、但最后选了别的（**最有价值的纠偏数据**）
+- **胜过谁** — 本技能被采纳时，同场的其他候选是谁
+
+反向关系（「输给谁」）可由对方的记录推导，不重复存储。
+
+**两条工程约束**：
+
+- **失败静默降级** — 统计是附加数据，读写失败绝不能阻塞主流程
+- **批量写入** — 一次消息只提交一次，而不是每次命中都写盘；写入用文件锁串行化，避免并发损坏
+
+**为什么现在就要埋点**：使用数据是一切后续优化的前提。若等到真要优化时才动手采集，此前的选择与纠偏信号已经永久丢失——**埋点必须早于优化**。
+
 ---
 
 ## 八、代码位置
@@ -169,6 +189,8 @@ Agent 通过工具与技能系统交互：
 - `src/shepherd/skills/skill_index.py` — 技能索引构建
 - `src/shepherd/skills/discoverer.py` — 多源发现与去重（`SkillDiscoverer`、`SkillDuplicationDetector`、`SkillFormatDetector`）
 - `src/shepherd/skills/flow_validator.py` — 流程技能校验
+- `src/shepherd/skills/flow_scanner.py` — 技能目录扫描（触发自声明 → 规则表 + 关键词索引）
+- `src/shepherd/skills/usage_tracker.py` — 命中统计 sidecar（命中 / 采用 / 落选 / 胜过谁）
 - `src/shepherd/context/skill_index.py` — 上下文装配用的技能索引
 - `src/shepherd/tools/skills_list.py`、`skill_view.py`、`skill_manage.py`、`skill_publish.py` — 技能工具面
 - `src/shepherd/learning/skill_autocreator.py` — 技能自举
