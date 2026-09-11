@@ -1,4 +1,4 @@
-"""Phase 5 Module 1: ConflictDetector + ConflictResolver.
+"""ConflictDetector + ConflictResolver.
 
 Detects contradictory facts in memory and resolves them via confidence
 and source-reliability ranking.

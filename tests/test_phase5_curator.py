@@ -1,4 +1,4 @@
-"""Phase 5-3: CuratorReflector 测试.
+"""CuratorReflector 测试.
 
 10 tests:
 - reflect: session analysis, skill evaluation, stale counting, contradiction detection

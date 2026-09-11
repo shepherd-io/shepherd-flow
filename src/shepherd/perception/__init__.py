@@ -1,4 +1,4 @@
-"""Phase 6 — Perception layer: shared context perception and capability routing.
+"""Perception layer — shared context perception and capability routing.
 
 Submodules:
 - signals:   Signal data classes (SharedMemorySignal, ProcessStepSignal, etc.)

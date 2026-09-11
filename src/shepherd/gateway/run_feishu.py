@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shepherd Gateway — Feishu WebSocket (Phase 2-4 complete pipeline)
+"""Shepherd Gateway — Feishu WebSocket
 
 Design: docs/design/message-reliability.md
 Design: docs/design/ack-and-status.md
@@ -370,7 +370,7 @@ def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
 
 story_phase_set_advance_callbacks(_send_story_advance_notify)
 
-# ── 通用审批引擎 + 飞书适配器（阶段一）· Generic approval engine + Feishu adapter ──
+# ── 通用审批引擎 + 飞书适配器· Generic approval engine + Feishu adapter ──
 # 引擎管状态机/持久化/等待；适配器管卡片渲染 + 回调翻译。
 # 卡片事件分发：value 含 shepherd_action → 走引擎；否则走旧 Story 删除逻辑（旧卡兼容）。
 from shepherd.approval.engine import ApprovalEngine, migrate_story_approvals
@@ -973,7 +973,7 @@ def _handle_card_action(raw: dict) -> dict | None:
 
     分发规则 · Dispatch:
     - value 含 `shepherd_action` → 通用审批引擎（approval/engine.py）→ 返回决策信息
-    - 否则 → 旧 Story 删除审批逻辑（阶段二迁移前保持可用）→ 返回 None
+    - 否则 → 旧 Story 删除审批逻辑（迁移前保持可用）→ 返回 None
     """
     action = raw.get("event", {}).get("action", {})
     value_raw = action.get("value", {})
@@ -990,7 +990,7 @@ def _handle_card_action(raw: dict) -> dict | None:
     if shepherd_action in ("approve", "reject") and approval_id:
         return _handle_approval_engine_callback(raw, approval_id)
 
-    # ── 旧逻辑：Story 删除审批（阶段二迁移前保持可用） ──
+    # ── 旧逻辑：Story 删除审批（迁移前保持可用） ──
     button = value.get("button", "")  # "approve" | "reject"
     chat_id = raw.get("event", {}).get("operator", {}).get("open_id", "")
 

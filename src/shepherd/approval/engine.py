@@ -1,6 +1,6 @@
 """审批引擎层 · Approval Engine — platform-agnostic, business-agnostic.
 
-牧羊人审批层重构（阶段一）· Shepherd approval layer refactor (Phase 1):
+牧羊人审批层 · Shepherd approval layer:
 - 引擎管状态机 + SQLite 持久化 + 等待/解锁 + 超时（fail-closed）
 - 适配器管前端渲染（卡片）+ 事件翻译（回调 → 决策）
 - 业务只管申请（action/target/risk_level/context）
@@ -388,7 +388,7 @@ def migrate_story_approvals(db_path: str | None = None) -> int:
     """迁移旧 story_approvals 数据到 approval_requests（action='story.delete'）。
 
     幂等：INSERT OR IGNORE（旧 approval_id 已存在则跳过）。
-    保留兼容读：旧表不删除，story_delete 旧流程（阶段二迁移前）继续可用。
+    保留兼容读：旧表不删除，story_delete 旧流程（迁移前）继续可用。
 
     Returns: 迁移的行数 · number of migrated rows.
     """

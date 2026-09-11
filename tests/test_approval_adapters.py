@@ -347,7 +347,7 @@ class TestBuildResolvedCard:
         assert "—" in card["elements"][0]["content"]
 
 
-# ── Story 删除专用卡 · Story delete card (Phase 2) ──
+# ── Story 删除专用卡 · Story delete card ──
 
 class TestStoryDeleteCard:
     def _story_req(self):

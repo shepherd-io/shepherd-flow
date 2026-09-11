@@ -42,7 +42,7 @@ class MemoryRecord:
     contradiction_flag: bool = False
     superseded_by: Optional[int] = None
     last_accessed: Optional[str] = None
-    # ── Phase 三角-A: 三层记忆模型 ──
+    # ── 三层记忆模型 ──
     tier: str = "short_term"        # 'short_term' | 'decay' | 'long_term'
     decay_started_at: Optional[str] = None
     decay_stopped_at: Optional[str] = None
@@ -166,7 +166,7 @@ class MemoryBackend(ABC):
         """设置 superseded_by 外键。"""
         ...
 
-    # ── Phase 6: 共享信号层 ─────────────────────
+    # ── 共享信号层 ─────────────────────
 
     @abstractmethod
     async def write_signal(self, signal) -> str:
@@ -208,7 +208,7 @@ class MemoryBackend(ABC):
         """
         ...
 
-    # ── Phase 三角-A: 三层记忆操作 ──────────────
+    # ── 三层记忆操作 ──────────────
 
     @abstractmethod
     async def retrieve_by_tier(
@@ -325,7 +325,7 @@ class ImprintBackend(MemoryBackend):
                     contradiction_flag INTEGER DEFAULT 0,
                     superseded_by   INTEGER REFERENCES memories(id),
                     last_accessed   TEXT,
-                    -- Phase 三角-A: tiered memory model
+                    -- tiered memory model
                     tier            TEXT DEFAULT 'short_term',
                     decay_started_at TEXT,
                     decay_stopped_at TEXT,
@@ -349,7 +349,7 @@ class ImprintBackend(MemoryBackend):
                 "CREATE INDEX IF NOT EXISTS idx_memories_profile "
                 "ON memories(agent_profile)"
             )
-            # Phase 三角-A: tiered query indexes
+            # tiered query indexes
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_tier "
                 "ON memories(tier, status)"
@@ -362,7 +362,7 @@ class ImprintBackend(MemoryBackend):
                 "CREATE INDEX IF NOT EXISTS idx_memories_decay "
                 "ON memories(decay_started_at, tier, confidence)"
             )
-            # Phase 三角-A: 外存 memory_archive 表
+            # 外存 memory_archive 表
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS memory_archive (
                     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -416,7 +416,7 @@ class ImprintBackend(MemoryBackend):
             contradiction_flag=bool(d.get("contradiction_flag", 0)),
             superseded_by=d.get("superseded_by"),
             last_accessed=d.get("last_accessed"),
-            # Phase 三角-A: tiered memory fields
+            # tiered memory fields
             tier=d.get("tier", "short_term"),
             decay_started_at=d.get("decay_started_at"),
             decay_stopped_at=d.get("decay_stopped_at"),
@@ -562,7 +562,7 @@ class ImprintBackend(MemoryBackend):
         user_id: Optional[str] = None,
         limit: int = 5,
     ) -> list[MemoryRecord]:
-        """LIKE 关键词搜索（Phase 2 可升级为 FTS5）。"""
+        """LIKE 关键词搜索（可升级为 FTS5）。"""
         with self._connect() as conn:
             if user_id:
                 rows = conn.execute(
@@ -743,7 +743,7 @@ class ImprintBackend(MemoryBackend):
                 ).fetchall()
         return self._rows_to_records(rows)
 
-    # ── Phase 5: predicate search ──────────────
+    # ── predicate search ──────────────
 
     async def search_by_predicate(
         self,
@@ -767,19 +767,19 @@ class ImprintBackend(MemoryBackend):
                 ).fetchall()
         return self._rows_to_records(rows)
 
-    # ── Phase 5: 冲突标记 ─────────────────────
+    # ── 冲突标记 ─────────────────────
 
     async def set_contradiction_flag(
         self, record_id: int, flag: bool = True,
     ) -> None:
         """Set contradiction_flag on a memory record.
         
-        Safe on pre-Phase 5 databases — no-op if column doesn't exist.
+        Safe on older databases — no-op if column doesn't exist.
         """
         with self._connect() as conn:
             cols = [row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()]
             if "contradiction_flag" not in cols:
-                return  # Pre-Phase 5 DB, silently skip
+                return  # Pre-migration DB, silently skip
             conn.execute(
                 "UPDATE memories SET contradiction_flag = ?, "
                 "updated_at = datetime('now', 'localtime') WHERE id = ?",
@@ -791,12 +791,12 @@ class ImprintBackend(MemoryBackend):
     ) -> None:
         """Set superseded_by foreign key.
         
-        Safe on pre-Phase 5 databases — no-op if column doesn't exist.
+        Safe on older databases — no-op if column doesn't exist.
         """
         with self._connect() as conn:
             cols = [row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()]
             if "superseded_by" not in cols:
-                return  # Pre-Phase 5 DB, silently skip
+                return  # Pre-migration DB, silently skip
             conn.execute(
                 "UPDATE memories SET superseded_by = ?, "
                 "updated_at = datetime('now', 'localtime') WHERE id = ?",
@@ -813,7 +813,7 @@ class ImprintBackend(MemoryBackend):
                 (record_id,),
             )
 
-    # ── Phase 6: 共享信号层 ─────────────────────
+    # ── 共享信号层 ─────────────────────
 
     async def write_signal(self, signal) -> str:
         """写入共享信号到 memories 表。返回 memory_id 字符串。"""
@@ -923,7 +923,7 @@ class ImprintBackend(MemoryBackend):
         return [ContextSignal.from_memory_row(dict(r)) for r in rows]
 
     # ═══════════════════════════════════════════════
-    # Phase 三角-A: 三层记忆操作
+    # 三层记忆操作
     # ═══════════════════════════════════════════════
 
     async def retrieve_by_tier(

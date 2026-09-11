@@ -1,4 +1,4 @@
--- 006: profile_registry (merged from Phase 0 registry.db)
+-- 006: profile_registry
 CREATE TABLE IF NOT EXISTS profile_registry (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,

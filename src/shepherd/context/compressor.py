@@ -1,7 +1,7 @@
-"""上下文压缩引擎 — LLM 摘要 + 关联感知增强 (Phase 1 Batch 2)。
+"""上下文压缩引擎 — LLM 摘要 + 关联感知增强。
 
-Batch 1 压缩是盲目的一一将前 N 轮对话全部丢给 LLM 压缩。
-Batch 2 关联感知压缩：
+朴素压缩是盲目的一一将前 N 轮对话全部丢给 LLM 压缩。
+关联感知压缩：
 - 计算最近 3 轮与最新消息的关联度
 - 关联度高的轮次 → 保留详细内容
 - 关联度低的轮次 → 压缩为一句话摘要
@@ -196,7 +196,7 @@ class ContextCompressor:
         )
         return result if isinstance(result, str) else str(result)
 
-    # ── Batch 2: 关联感知压缩 ───────────────────
+    # ── 关联感知压缩 ───────────────────
 
     async def compress_with_relevance(
         self,
@@ -206,7 +206,7 @@ class ContextCompressor:
         relevance_window: int = 3,
         relevance_threshold: float = 0.6,
     ) -> CompressionResult:
-        """关联感知压缩（Phase 1 Batch 2）。
+        """关联感知压缩。
 
         1. 将消息按轮次（turn）分组
         2. 对最近 relevance_window 轮，评估与 latest_message 的关联度

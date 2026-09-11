@@ -1,4 +1,4 @@
-"""Phase 5-4: ContradictionDetector 测试.
+"""ContradictionDetector 测试.
 
 8 tests:
 - cross_facet: basic detection, no contradictions, multi-predicate

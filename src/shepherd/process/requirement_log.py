@@ -1,6 +1,6 @@
 """Requirement Log — write and query requirement_logs table.
 
-Phase 6 M5: ProcessEngine writes requirement logs during execution.
+ProcessEngine writes requirement logs during execution.
 Provides CRUD for the requirement_logs and process_executions tables
 (schema defined in migrations/013_phase6_schema.sql).
 

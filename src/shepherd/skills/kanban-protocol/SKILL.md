@@ -24,7 +24,7 @@ description. `metadata` is structured machine-readable data.
 
 ```python
 kanban_complete(
-    summary="Phase 0 supplemental design complete. Provider Adapter layer covers 3 module specs.",
+    summary="Provider Adapter layer covers 3 module specs.",
     metadata={
         "changed_files": ["docs/example.md"],
         "modules_designed": 3,
@@ -44,7 +44,7 @@ kanban_complete(
 
 ```python
 kanban_create(
-    title="Phase 2-Core: GatewayCore",
+    title="GatewayCore",
     assignee="<agent-name>",
     parents=["t_xxxxxxxx"],
     body="## Goals\n..."

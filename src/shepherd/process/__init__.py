@@ -1,4 +1,4 @@
-"""Phase 4 — Process Engine: unified orchestration layer.
+"""Process Engine — unified orchestration layer.
 
 Submodules:
 - template:          ProcessTemplate YAML parsing + dataclasses

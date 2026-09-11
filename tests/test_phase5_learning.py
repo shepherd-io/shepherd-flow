@@ -1,4 +1,4 @@
-"""Phase 5: 学习闭环 — 单元测试.
+"""学习闭环 — 单元测试.
 
 Coverage:
 - ConflictDetector + Resolver: 10 tests
@@ -96,7 +96,7 @@ def tmp_db_path():
 
 @pytest.fixture
 def backend(tmp_db_path):
-    """ImprintBackend with Phase 5 schema."""
+    """ImprintBackend with learning-loop schema."""
     be = ImprintBackend(tmp_db_path)
     return be
 

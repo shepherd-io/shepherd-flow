@@ -1,4 +1,4 @@
-"""Tests for Phase 6 M3 — Shared Perception Engine.
+"""Tests for the shared perception engine.
 
 Coverage:
 - signals.py: 4 signal data classes
@@ -73,8 +73,8 @@ class TestSignalDataClasses:
             type=SIGNAL_SHARED_MEMORY,
             source_agent="agent-b",
             created_at=NOW,
-            predicate="delivered:phase5",
-            object="Phase 5 review done",
+            predicate="delivered:review",
+            object="review done",
         )
         assert sig.type == SIGNAL_SHARED_MEMORY
         assert sig.source_agent == "agent-b"
@@ -438,7 +438,7 @@ class TestPerceiver:
                 type=SIGNAL_SHARED_MEMORY,
                 source_profile="agent-b",
                 target_profile="agent-a",
-                summary="Phase 5 review done",
+                summary="review done",
                 created_at=NOW.isoformat(),
                 id=1,
             ),

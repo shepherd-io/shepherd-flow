@@ -23,7 +23,7 @@ class BudgetSnapshot:
     compression_triggered: bool = False
     snapshot_at: str = ""
 
-    # Phase 0 supplement — cache metrics (008_cache_metrics.sql)
+    # Cache metrics supplement (008_cache_metrics.sql)
     cached_tokens: int = 0
     cache_hit_rate: float = 0.0
 

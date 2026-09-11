@@ -1,6 +1,6 @@
 """GatewayCore — 6-step message processing pipeline.
 
-Ties together all Phase 2 modules:
+Ties together all gateway modules:
   ① Authenticate   (PlatformAdapter.verify_request)
   ② Extract        (message + user parsing)
   ③ Session        (30-min TTL session reuse)
@@ -1125,7 +1125,7 @@ def _load_profile_soul(profile_id: str) -> str:
 # ═══════════════════════════════════════════════════════
 
 class ContextAssembler:
-    """Bridge between Gateway and Phase 1 ContextBuilder.
+    """Bridge between Gateway and ContextBuilder.
 
     Assembles the full AgentContext (SOUL, skills, tools, memories,
     history, budget) for each routed profile.
@@ -1171,7 +1171,7 @@ class ContextAssembler:
             ContextBuilder is unavailable.
         """
         if self.context_builder:
-            # Use the full ContextBuilder pipeline from Phase 1
+            # Use the full ContextBuilder pipeline
             try:
                 from shepherd.context.builder import AgentContext
 
@@ -1341,7 +1341,7 @@ class GatewayCore:
         self._agent_fn = agent_fn
         self._config_loader = profile_config_loader
 
-        # Phase 2 防幻觉: 本次消息的 FlowManifest 列表 · Hallucination guard manifests
+        # 防幻觉: 本次消息的 FlowManifest 列表 · Hallucination guard manifests
         self._flow_manifests: list[Any] = []
 
     def set_flow_manifests(self, manifests: list[Any]) -> None:
@@ -1704,7 +1704,7 @@ class GatewayCore:
             user_message = f"{_origin_injection}\n\n{user_message}"
             logger.debug("GatewayCore: injected origin closed-loop rule (origin=%s, type=%s)", _origin, _inbound_type)
 
-        # ── Phase 2: Post-Loop Guard + Audit Trail ──
+        # ── Post-Loop Guard + Audit Trail ──
         # 如果有 FlowManifest → 使用带审计追踪的 agent loop
         # If manifests exist → use audited agent loop for post-loop guard
         manifests = self._consume_flow_manifests()
@@ -1935,7 +1935,7 @@ def create_gateway(
             user bindings. Defaults to *db_path* if not set.
         profile_names: Known profile names for routing validation.
         default_profile: Fallback profile for shared mode.
-        context_builder: Phase 1 ContextBuilder instance.
+        context_builder: ContextBuilder instance.
         skills_dir: Path to skills directory.
         agent_fn: Custom agent loop function.
         config_loader: Custom config loading function.

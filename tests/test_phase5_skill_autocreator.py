@@ -1,4 +1,4 @@
-"""Phase 5-2: SkillAutoCreator 测试.
+"""SkillAutoCreator 测试.
 
 10 tests:
 - scan: empty, below threshold, exactly threshold, mixed patterns, single tool ignored

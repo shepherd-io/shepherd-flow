@@ -1,4 +1,4 @@
-"""Unit tests for Phase 2 — PlatformAdapter + FeishuAdapter + CLIAdapter.
+"""Unit tests for PlatformAdapter + FeishuAdapter + CLIAdapter.
 
 Coverage targets:
 - PlatformAdapter ABC contract enforcement

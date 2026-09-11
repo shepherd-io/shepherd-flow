@@ -1,4 +1,4 @@
-"""Unit tests for Phase 2-核心: GatewayCore + AgentRouter + DeliveryEngine + MarkdownCompat.
+"""Unit tests for GatewayCore + AgentRouter + DeliveryEngine + MarkdownCompat.
 
 Coverage targets:
 - MarkdownCompat: table detection, post-format conversion, edge cases

@@ -149,11 +149,11 @@ class MigrationRunner:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return applied
 
-    # ── Phase 0 兼容：合并 registry.db ─────────────
+    # ── 向后兼容：合并旧 registry.db ─────────────
 
     def merge_registry_if_exists(self, registry_db_path: str = "~/.shepherd/registry.db") -> int:
         """
-        如果 Phase 0 的 registry.db 存在且 memory.db 中 profile_registry 为空，
+        如果旧的 registry.db 存在且 memory.db 中 profile_registry 为空，
         则将 registry.db 中的数据合并进来。
 
         返回合并的记录数（0 表示无需合并）。

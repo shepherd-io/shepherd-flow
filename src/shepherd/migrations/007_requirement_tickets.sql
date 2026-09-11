@@ -1,4 +1,4 @@
--- 007: requirement_tickets (Phase 1 Batch 2)
+-- 007: requirement_tickets
 CREATE TABLE IF NOT EXISTS requirement_tickets (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     ticket_id       TEXT NOT NULL UNIQUE,

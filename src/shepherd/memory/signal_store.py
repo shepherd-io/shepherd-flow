@@ -1,13 +1,13 @@
 """
 共享记忆层 API — ContextSignal 模型 + MemoryBackend 扩展方法。
 
-本模块是 Phase 6 M2 的交付物。定义了跨 Agent 共享感知信号的数据模型，
+本模块定义了跨 Agent 共享感知信号的数据模型，
 以及 MemoryBackend 上的三个新增方法：write_signal / query_signals / mark_perceived。
 
 与现有接口的关系：
 - 不改变 MemoryBackend 的 store/retrieve/search 接口
 - 新增方法是扩展，写入 memories 表时使用 layer='shared' 与普通记忆区分
-- 所有信号读写走 memories 表（phase 6 新增列），context_signals 表留作备用
+- 所有信号读写走 memories 表（新增列），context_signals 表留作备用
 """
 
 from __future__ import annotations

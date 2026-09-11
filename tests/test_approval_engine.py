@@ -311,7 +311,7 @@ class TestMigration:
         assert migrate_story_approvals(db_path) == 0
 
     def test_migrate_preserves_legacy_table(self, tmp_path):
-        """迁移后旧表保留（兼容读，阶段二前旧流程可用）."""
+        """迁移后旧表保留（兼容读，迁移前旧流程可用）."""
         db_path = str(tmp_path / "migrate.db")
         self._make_legacy_table(db_path)
         migrate_story_approvals(db_path)
@@ -323,7 +323,7 @@ class TestMigration:
         assert row[0] == 2
 
 
-# ── 审计记录 · Audit-only record (P2, Phase 2) ──
+# ── 审计记录 · Audit-only record (P2) ──
 
 class TestRecordAudit:
     def test_record_audit_creates_auditable_row(self, engine):

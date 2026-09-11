@@ -1,4 +1,4 @@
--- 011: requirement_tickets progress tracking (Phase 4)
+-- 011: requirement_tickets progress tracking
 -- Adds progress tracking fields for session recovery.
 ALTER TABLE requirement_tickets ADD COLUMN progress REAL DEFAULT 0.0;
 ALTER TABLE requirement_tickets ADD COLUMN progress_summary TEXT DEFAULT '';

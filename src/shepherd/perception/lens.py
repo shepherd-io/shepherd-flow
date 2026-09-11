@@ -1,4 +1,4 @@
-"""Phase 6 M3 — PerceptionLens 四级过滤管道。
+"""PerceptionLens 四级过滤管道。
 
 L1 显式目标匹配 → L2 能力领域匹配 → L3 语义相关性 → L4 时效性。
 

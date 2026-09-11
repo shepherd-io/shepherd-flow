@@ -1,4 +1,4 @@
-"""Phase 6 M3 — 共享感知信号数据类。
+"""共享感知信号数据类。
 
 定义四种跨 Agent 信号类型，均继承自 PerceptionSignal 基类，
 运行时由 PerceptionLens 设置 explicit_target / domain_matched 标志。

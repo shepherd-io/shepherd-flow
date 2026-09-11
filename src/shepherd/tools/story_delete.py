@@ -1,6 +1,6 @@
 """story_delete tool — 删除 Story（需审批引擎授权）· Delete Story (requires approval engine).
 
-审批层重构（阶段二）· Approval layer refactor (Phase 2):
+审批层 · Approval layer:
 Agent 调用后通过审批引擎申请（action='story.delete', risk_level='P0'）：
   user approve → 执行删除
   user reject  → 取消删除（fail-closed）

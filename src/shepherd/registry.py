@@ -45,7 +45,7 @@ class Registry:
         "draft":     {"active", "archived"},
         "active":    {"suspended", "archived"},
         "suspended": {"active", "archived"},
-        "archived":  set(),  # Phase 0 不支持 archived→任意状态
+        "archived":  set(),  # 不支持 archived→任意状态
     }
 
     def __init__(self, db_path: str = "~/.shepherd/registry.db"):

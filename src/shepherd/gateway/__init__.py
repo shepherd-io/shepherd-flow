@@ -1,6 +1,6 @@
 """Gateway — multi-platform message ingress and egress.
 
-Phase 2 modules:
+Modules:
     platform        — PlatformAdapter ABC + shared dataclasses
     feishu_adapter  — Feishu (Lark) platform adapter
     cli_adapter     — CLI (terminal) platform adapter

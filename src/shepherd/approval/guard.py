@@ -1,6 +1,6 @@
 """审批守卫 · Approval Guard — @approval_guard 装饰器 / 异步上下文管理器.
 
-牧羊人审批层重构（阶段二）· Shepherd approval layer refactor (Phase 2):
+牧羊人审批层 · Shepherd approval layer:
 - P0/P1 → 通过审批引擎申请（发卡 + 等待决策；拒绝/超时 fail-closed）
 - P2   → 仅审计记录（engine.record_audit，不阻塞、不发卡）
 - 供 story.delete 及其他未来敏感行为复用（config.modify / skill.delete / ...）

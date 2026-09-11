@@ -1,4 +1,4 @@
-"""story_delete 迁移单测 · Unit tests for story_delete via approval engine (Phase 2).
+"""story_delete 迁移单测 · Unit tests for story_delete via approval engine.
 
 背景 · Background:
   story_delete 从「直接建卡 + 回调处理」迁移到审批引擎

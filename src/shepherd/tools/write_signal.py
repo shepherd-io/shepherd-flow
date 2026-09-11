@@ -1,6 +1,6 @@
 """write_signal tool — 向共享层写入信号供其他 Agent 感知。
 
-M2 API: MemoryBackend.write_signal(ContextSignal) → memory_id
+API: MemoryBackend.write_signal(ContextSignal) → memory_id
 source_profile 由后端根据信号结构自动设置。
 """
 

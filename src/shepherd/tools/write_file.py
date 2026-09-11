@@ -51,12 +51,12 @@ async def _handler(path: str, content: str) -> str:
         else:
             return format_block_message(guard)
 
-    # ── Phase 1: Record pre-existing syntax errors ──
+    # ── Step 1: Record pre-existing syntax errors ──
     old_errors: set[str] = set()
     if resolved.exists():
         old_errors = error_fingerprints(check_syntax(str(resolved))["errors"])
 
-    # ── Phase 2: Write the file ──
+    # ── Step 2: Write the file ──
     try:
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
@@ -69,7 +69,7 @@ async def _handler(path: str, content: str) -> str:
 
     size = resolved.stat().st_size
 
-    # ── Phase 3: Syntax check — only report NEW errors ──
+    # ── Step 3: Syntax check — only report NEW errors ──
     result = check_syntax(str(resolved))
     new_errors = error_fingerprints(result["errors"]) - old_errors
 

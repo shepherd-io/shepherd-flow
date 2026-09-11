@@ -1,4 +1,4 @@
-"""Phase 5 Module 3: CuratorReflector.
+"""CuratorReflector.
 
 Enhanced Curator — goes beyond cleaning to learning:
 - Analyzes session patterns

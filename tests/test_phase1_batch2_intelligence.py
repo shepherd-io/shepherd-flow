@@ -1,4 +1,4 @@
-"""Phase 1 Batch 2: 智能增强测试.
+"""画像与上下文智能增强测试.
 
 Test coverage:
 - ProfileBuilder: 画像归纳 + user_profiles 写入
@@ -486,7 +486,7 @@ class TestGroupAwareInjector:
 # 7. ContextBuilder — 二次重构集成
 # ═══════════════════════════════════════════════
 
-class TestContextBuilderBatch2:
+class TestContextBuilderIntelligence:
     """ContextBuilder 重构集成测试。"""
 
     @pytest.mark.asyncio

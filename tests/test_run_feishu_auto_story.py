@@ -278,7 +278,7 @@ class TestResolveAutoStory:
         assert calls["bind"] == []
 
     def test_zero_hit_no_story(self):
-        """零命中（闲聊「你好」）→ 不建 Story（本次范围：防闲聊泛滥，任务意图词表 Phase 2 再说）。"""
+        """零命中（闲聊「你好」）→ 不建 Story（本次范围：防闲聊泛滥，任务意图词表后续再说）。"""
         fn, calls = self._make_resolver()
         story_id, confirm, is_new = fn([], "你好", "u1", "c1")
         assert story_id == ""

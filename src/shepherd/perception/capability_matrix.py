@@ -1,6 +1,6 @@
 """CapabilityMatrix — automatic capability derivation and agent routing.
 
-Phase 6 M4: Builds a capability matrix from two sources:
+Builds a capability matrix from two sources:
 1. Profile declarations (profile_registry.capability_domains)
 2. Skill scanning (keyword-based domain extraction from skill directory names)
 
@@ -462,7 +462,7 @@ class CapabilityMatrix:
             return []
 
     def invalidate_profile(self, profile_id: str) -> None:
-        """Invalidate skill-derived cache entries for a profile (M5 trigger on skill change).
+        """Invalidate skill-derived cache entries for a profile (on skill change).
 
         Profile-declared entries are preserved — they don't change with skill updates.
         """

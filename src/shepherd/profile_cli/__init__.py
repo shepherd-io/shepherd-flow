@@ -1,6 +1,6 @@
 """Profile CLI — combined profile + curator subcommands.
 
-Phase 1 Batch 2: added curator run --user <id> command.
+Added curator run --user <id> command.
 
 Design: docs/architecture.md
 """

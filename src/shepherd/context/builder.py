@@ -1,4 +1,4 @@
-"""Context Builder — Phase 3 三区框架重构版 · Three-Zone Architecture.
+"""Context Builder — 三区框架 · Three-Zone Architecture.
 
 三区注入管线（按稳定度递减）：
   Zone 1 · Identity（★★★★★）: soul → tool_use_enforcement → output_rules
@@ -81,7 +81,7 @@ class AgentContext:
     budget: BudgetSnapshot | None = None
     """Token 预算快照"""
 
-    # Batch 2 新增
+    # 关联感知压缩新增
     loaded_skills: set[str] = field(default_factory=set)
     """当前会话已加载的技能名（skill_view 去重）"""
 
@@ -149,7 +149,7 @@ def _keep_head_tail_turns(
 # ── builder ────────────────────────────────────
 
 class ContextBuilder:
-    """三区框架上下文构建器 · Three-Zone Context Builder (Phase 3).
+    """三区框架上下文构建器 · Three-Zone Context Builder.
 
     按稳定度递减的三区注入管线构建 Agent 上下文。
 
@@ -235,7 +235,7 @@ class ContextBuilder:
         """Pull unread shared memories for *agent_profile* via cursor.
 
         Queries BOTH shared_memories table (v1.2 scope model) AND
-        memories table with layer='shared' (Phase 6 write_signal path).
+        memories table with layer='shared' (write_signal path).
         Deduplicates by object content.
         """
         import logging
@@ -250,7 +250,7 @@ class ContextBuilder:
         cursor = cursor_mgr.get(agent_profile)
         memories = mgr.get_unread(agent_profile, cursor, limit=20)
 
-        # 同时从 memories 表拉取 write_signal 写入的共享信号（Phase 6 兼容）
+        # 同时从 memories 表拉取 write_signal 写入的共享信号（向后兼容）
         seen_objects = {m.object for m in memories}
         legacy = self._query_legacy_signals(agent_profile, cursor, seen_objects)
 
@@ -281,7 +281,7 @@ class ContextBuilder:
     def _query_legacy_signals(
         self, agent_profile: str, cursor: str, seen_objects: set
     ) -> list:
-        """Query memories table for layer='shared' signals (Phase 6 write_signal path).
+        """Query memories table for layer='shared' signals (write_signal path).
         
         Returns list of SharedMemory-like objects, deduplicated against seen_objects.
         """
@@ -485,7 +485,7 @@ class ContextBuilder:
             if memory_block:
                 ctx.system_parts.append(memory_block)
 
-        # [7] C3: 辩证用户画像注入（Phase 三角-C）——————
+        # [7] C3: 辩证用户画像注入——————
         #     Zone 2 位置 7，紧贴 memories 之后
         if user_id and agent_profile and self._llm:
             try:
@@ -532,7 +532,7 @@ class ContextBuilder:
         # Zone 3: 你要做什么 · Task（稳定度 ★☆☆☆☆）
         # ═══════════════════════════════════════════════════════════
 
-        # [10] 共享感知信号（Phase 6）──────────────
+        # [10] 共享感知信号──────────────
         if self._perceived_signals_text:
             ctx.system_parts.append(self._perceived_signals_text)
             self._perceived_signals_text = ""  # consumed

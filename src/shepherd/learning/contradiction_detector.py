@@ -1,4 +1,4 @@
-"""Phase 5 Module 4: ContradictionDetector.
+"""ContradictionDetector.
 
 Cross-facet contradiction detection: finds cases where the same user
 presents different/contradictory traits across different agent profiles.

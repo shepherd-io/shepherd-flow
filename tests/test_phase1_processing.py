@@ -1,4 +1,4 @@
-"""Phase 1-加工: Gate + 容量管理 + 注入 + 压缩 + Token 预算 + Context Builder 测试."""
+"""消息加工管线: Gate + 容量管理 + 注入 + 压缩 + Token 预算 + Context Builder 测试."""
 
 import pytest
 import sqlite3

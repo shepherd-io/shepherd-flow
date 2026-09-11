@@ -1,6 +1,6 @@
 """ProcessEngine — step-by-step execution with dependency resolution.
 
-Phase 6 M5: Auto-matches step assignees via CapabilityMatrix (M4),
+Auto-matches step assignees via CapabilityMatrix,
 writes shared context signals after each step, and delegates via
 shared memory signals instead of kanban_create for engine-internal agents.
 
@@ -52,8 +52,7 @@ class ProcessResult:
 class ProcessEngine:
     """Step-by-step process execution engine.
 
-    Phase 6 M5 changes:
-    - Auto-matches agent:auto steps via CapabilityMatrix (M4)
+    - Auto-matches agent:auto steps via CapabilityMatrix
     - Writes shared context signals after each step
     - Delegates agent:<id> steps via shared memory signals (not kanban_create)
     - Logs execution to requirement_logs + process_executions tables
@@ -447,7 +446,7 @@ class ProcessEngine:
     ) -> StepResult:
         """Delegate a step to another agent via shared memory signal.
 
-        Phase 6 M5: Instead of kanban_create, writes a ContextSignal to
+        Instead of kanban_create, writes a ContextSignal to
         the shared memory layer. Other agents perceive it via query_signals.
         """
         profile_id = step.assignee.replace("agent:", "")

@@ -1,4 +1,4 @@
-"""Phase 5: 学习闭环 — Agent 自进化。
+"""学习闭环 — Agent 自进化。
 
 Modules:
     conflict_detector — 事实冲突检测 + 裁决

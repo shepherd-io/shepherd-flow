@@ -1,4 +1,4 @@
--- 001: sessions + messages (from Phase 0 registry)
+-- 001: sessions + messages
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;

@@ -1,4 +1,4 @@
-"""Phase 5 Module 2: SkillAutoCreator.
+"""SkillAutoCreator.
 
 Scans execution trajectories to detect repeated tool-combination patterns
 and auto-generates agentskills.io-compliant skill documents.

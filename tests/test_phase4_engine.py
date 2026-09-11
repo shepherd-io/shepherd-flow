@@ -1,4 +1,4 @@
-"""Phase 4-引擎: Process Template + Engine + Instantiation 测试.
+"""流程引擎测试: Process Template + Engine + Instantiation.
 
 覆盖:
 - Process Template 解析：8 tests

@@ -4,10 +4,10 @@
   run_feishu.py 模块级有重依赖（LLM / MemoryGate / WS Client），import 会超时，
   因此沿用 test_run_feishu_card_action.py 的 AST 提取技术（只提取被测函数本体）。
 
-被测改造 · Dispatch under test (阶段一):
+被测改造 · Dispatch under test:
   _handle_card_action 先查 value 里 `shepherd_action`：
   - 命中 → 走通用审批引擎（feishu_approval_adapter.parse_callback → engine.resolve）
-  - 未命中 → 走旧 Story 删除审批逻辑（阶段二迁移前保持可用）
+  - 未命中 → 走旧 Story 删除审批逻辑（迁移前保持可用）
 
 注意：本文件与 test_run_feishu_card_action.py 的 fake_db fixture 都会替换
 sys.modules['shepherd.flow.db']，存在 sys.path 污染，必须单独跑本模块。

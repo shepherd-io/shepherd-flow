@@ -1,4 +1,4 @@
-"""Flow Enforcer — keyword scanner + rule engine for Phase 4-6 integration.
+"""Flow Enforcer — keyword scanner + rule engine.
 
 Scans inbound user messages for trigger patterns and returns matching
 FlowRules.  The Gateway injects INJECT_SKILL results into the agent
@@ -435,7 +435,7 @@ class FlowEnforcer:
             )
 
     def scan_with_manifest(self, text: str) -> tuple[list[FlowMatch], list[Any]]:
-        """扫描文本并返回 (matches, manifests) — Phase 2 防幻觉。
+        """扫描文本并返回 (matches, manifests) — 防幻觉。
 
         与 scan() 相同但额外为每个 RUN_FLOW 匹配生成 FlowManifest。
         Same as scan() but also builds FlowManifest for each RUN_FLOW match.

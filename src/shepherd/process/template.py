@@ -298,7 +298,7 @@ def _split_checkpoint_conditions(text: str) -> list[str]:
 
     设计: docs/design/coding-flow.md — 检查点从「整段文本一个 condition」
     拆为「多个 condition」：按 `+`、`；`、换行拆分（兼容 ``- [ ]`` 列表形式），
-    为阶段二清单合并强制校验预留结构。
+    为清单合并强制校验预留结构。
 
     Args:
         text: 检查点原文（如 ``问题已复现（有可重复的失败现象）+ 根因假设已形成 ✅``）。

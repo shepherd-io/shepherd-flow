@@ -1,4 +1,4 @@
-"""Phase 6 M3 — PerceptionScheduler 感知调度器。
+"""PerceptionScheduler 感知调度器。
 
 管理 Agent 的三种感知时机：启动感知、会话空闲感知、定时感知。
 根据信号类型路由到不同的处理管线。

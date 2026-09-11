@@ -90,19 +90,19 @@ Examples:
 ```bash
 git commit -m "feat(gateway): add FeishuAdapter WebSocket support"
 git commit -m "fix(memory): handle NULL values in memories table"
-git commit -m "docs: update Phase 3 design document"
+git commit -m "docs: update flow engine design"
 ```
 
 ## Common Operations
 
 ```bash
 # Create feature branch
-git checkout -b feat/phase4-engine develop
+git checkout -b feat/process-engine develop
 
 # Merge after development
 git checkout develop
-git merge feat/phase4-engine
-git branch -d feat/phase4-engine
+git merge feat/process-engine
+git branch -d feat/process-engine
 
 # Undo
 git checkout -- <file>          # discard working tree changes
@@ -113,7 +113,7 @@ git reset --soft HEAD~1          # undo last commit (keep changes)
 ## Version Tags
 
 ```bash
-git tag -a v0.1.0 -m "Phase 0-3 complete, internal trial"
+git tag -a v0.1.0 -m "First public release"
 git push origin v0.1.0
 ```
 

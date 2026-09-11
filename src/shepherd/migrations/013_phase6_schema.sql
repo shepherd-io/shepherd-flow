@@ -1,4 +1,4 @@
--- 013: Phase 6 — 跨 Agent 感知信号 + 能力矩阵 + 需求日志
+-- 013: 跨 Agent 感知信号 + 能力矩阵 + 需求日志
 --
 -- === ALTER memories ===
 -- 新增跨 Agent 感知所需字段
@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS process_executions (
     error           TEXT,
     started_at      TEXT DEFAULT (datetime('now', 'localtime')),
     completed_at    TEXT,
-    requirement_id  TEXT REFERENCES requirement_logs(id)  -- 关联需求（Phase 6 新增）
+    requirement_id  TEXT REFERENCES requirement_logs(id)  -- 关联需求
 );
 
 CREATE INDEX IF NOT EXISTS idx_pe_profile ON process_executions(profile_id, status);

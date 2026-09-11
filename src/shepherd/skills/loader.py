@@ -264,7 +264,7 @@ class SkillLoader:
         self._catalog.clear()
         self._skills.clear()
 
-        # ── Phase 0: Scan builtin dirs first (priority) ──
+        # ── Step 1: Scan builtin dirs first (priority) ──
         for builtin_dir in self._builtin_dirs:
             if builtin_dir.is_dir():
                 for skill_md in _iter_skill_mds(builtin_dir):
@@ -277,7 +277,7 @@ class SkillLoader:
                             skill.name, builtin_dir,
                         )
 
-        # ── Phase 1: Parse all skills from main dir ──
+        # ── Step 2: Parse all skills from main dir ──
         for skill_md in _iter_skill_mds(self._skills_dir):
             # Skip skills that already exist from builtin dirs
             if skill_md.parent.name in self._skills:
@@ -291,7 +291,7 @@ class SkillLoader:
                 self._catalog[skill.name] = skill_md.parent
                 self._skills[skill.name] = skill
 
-        # ── Phase 2: Validate contracts ──────────────
+        # ── Step 3: Validate contracts ──────────────
         report = self._contract_validator.validate_all(
             self._skills_dir,
             flow_validator=self._flow_validator,

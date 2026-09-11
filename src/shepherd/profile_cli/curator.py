@@ -1,4 +1,4 @@
-"""Curator CLI — shepherd curator run --user <id> (Phase 1 Batch 2).
+"""Curator CLI — shepherd curator run --user <id>.
 
 周期运行 ProfileCurator 检查共享层升级/降级。
 """

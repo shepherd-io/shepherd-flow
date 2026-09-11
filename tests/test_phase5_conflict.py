@@ -1,4 +1,4 @@
-"""Phase 5-1: ConflictDetector + ConflictResolver 测试.
+"""ConflictDetector + ConflictResolver 测试.
 
 10 tests:
 - detect: no conflicts, exact match, same predicate diff object, multi records

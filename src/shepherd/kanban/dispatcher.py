@@ -1,6 +1,6 @@
 """Kanban Dispatcher — scans ready tasks and spawns Worker processes.
 
-Phase 6 M5: Status semantics shifted to requirement-delivery perspective.
+Status semantics follow the requirement-delivery perspective.
 The dispatcher handles cross-engine dispatch (kanban as cross-engine contract).
 Engine-internal Agent coordination goes through shared perception (signals/memory).
 

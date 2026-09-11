@@ -1,6 +1,6 @@
-"""Phase 6 M3 — SharedContextPerceiver 共享上下文感知器。
+"""SharedContextPerceiver 共享上下文感知器。
 
-调用 M2 的 query_signals 获取未感知信号，通过 PerceptionLens 过滤，
+调用 query_signals 获取未感知信号，通过 PerceptionLens 过滤，
 返回过滤后的信号列表。支持 L3 语义评估（异步，可选）。
 
 Design: docs/design/perception.md
