@@ -52,6 +52,23 @@
 | [ADR.md](ADR.md) | 跨模块决策（全仓库） |
 | [postmortem/](postmortem/) | 事故相关模块 |
 
+### 补充登记（模块逐一对标）
+
+主表按「一篇文档 ↔ 一组源码」组织，容易漏掉同源但未单列的模块。以下按**模块逐一对标**补登记：
+`src/shepherd/` 下的每个顶层包/模块，要么对应一份文档，要么显式声明「无（原因）」。
+
+| 文档 | 对应源码 |
+|---|---|
+| [architecture.md](architecture.md) | `src/shepherd/profile_cli/`、`src/shepherd/cron/`、`src/shepherd/learning/`、`src/shepherd/perception/`、`src/shepherd/migrations/`、`src/shepherd/config_loader.py`、`src/shepherd/paths.py` |
+| [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/sessions.py`、`src/shepherd/memory_backend.py`、`src/shepherd/migration_runner.py` |
+| [design/gateway.md](design/gateway.md) | `src/shepherd/feishu.py` |
+| [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/_feishu_bridge.py` |
+| 无（原因：CLI 入口、配置校验、Profile 预设与注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/config_validator.py`、`src/shepherd/profiles.py`、`src/shepherd/registry.py` |
+| 无（原因：来源追踪（return-to-origin）是网关附属能力，暂无独立文档） | `src/shepherd/origin.py` |
+
+**机器校验**：`bash scripts/check-docs.sh` —— A 相对链接零死链 / B 映射完整性（顶层模块未登记即失败） / C 反向指针可解析；
+CI 见 `.github/workflows/docs-check.yml`。
+
 ## 参与贡献
 
 见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
@@ -71,8 +88,12 @@
 4. 每篇提供**验证方式**（测试路径或命令），读者能自行确认机制有效
 5. 不写入真实凭证、内部环境路径、特定部署的实例名
 6. 代码位置用仓库相对路径 + 函数/类名
-7. **提交引用不写哈希**——历史重写会让哈希失效（本仓库已重写多次）。改用**可搜索的描述性定位**：
+7. **提交引用不写哈希**——哈希会因历史整理而失效，且读者无法据它独立验证。改用**可搜索的描述性定位**：
    - 可以：提交描述（`技能扫描排除归档目录`）、可搜索命令（`git log --oneline --grep=归档`）、路径定位（`git log -- scripts/prepush-redline-check.sh`）
-   - 禁止：`修复提交：a4d648c`（重写后该哈希在远端不可解析 = 违规引用）
-8. **改动后跑引用完整性检查**——相对链接零死链；**历史重写后**额外检查提交哈希引用（重写会让旧哈希在远端消失，形成死引用）
+   - 禁止：`修复提交：a4d648c`（历史整理后即失效，形成死引用）
+8. **改动后跑引用完整性检查**——相对链接零死链、代码路径引用存在、提交引用用描述性定位（第 7 条）
 9. **新建文档前先查索引**——先读本文件与「文档 ↔ 代码映射」，确认没有能承载该内容的既有文档；**能补进既有文档就不要另起一篇**（避免同一机制多处分叉）
+10. **按读者所处的情境写**——仓库文档的读者**永远处于「已公开」情境**：
+    - **不写**仅对内部维护者成立的阶段判断（如「私有阶段 / 公开前」）与内部实践史（如「本仓库已重写多次」）
+    - **规则**写公开侧（面向所有贡献者）；**操作手册**写内部侧（不进仓库）
+    - 判据：这句话对「只看到这个仓库的人」是否成立？不成立 → 不该写在这里
