@@ -20,16 +20,23 @@
 4. [design/flow-engine.md](design/flow-engine.md) — 任务如何被定义、分配、追踪
 5. [design/skills.md](design/skills.md) — 能力如何被组织与注入
 6. [design/tool-system.md](design/tool-system.md) — 工具如何定义、授权、执行与追溯
-7. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
-8. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
-9. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
-10. [design/approval.md](design/approval.md) — 审批与风险分级
-11. [design/i18n.md](design/i18n.md) — 双语与本地化
-12. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
-13. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
-14. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
-15. [ADR.md](ADR.md) — 关键决策及其权衡
-16. [postmortem/](postmortem/) — 事故复盘与防复发
+7. [design/core-loop.md](design/core-loop.md) — 核心循环与上下文完整性（配对不变量）
+8. [design/coding-flow.md](design/coding-flow.md) — 编码流程与写码哲学
+9. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
+10. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
+11. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
+12. [design/perception.md](design/perception.md) — 跨智能体的相关信息分发
+13. [design/scheduling.md](design/scheduling.md) — 定时与自主调度（周期任务 / 委派）
+14. [design/learning-loop.md](design/learning-loop.md) — 从执行中沉淀能力（冲突 / 自举 / 复盘）
+15. [design/review-agent.md](design/review-agent.md) — 独立审查智能体（补记忆 / 改技能）
+16. [design/approval.md](design/approval.md) — 审批与风险分级
+17. [design/i18n.md](design/i18n.md) — 双语与本地化
+18. [design/configuration.md](design/configuration.md) — 配置与实例管理（五层配置 / 校验 / 预设）
+19. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
+20. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
+21. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
+22. [ADR.md](ADR.md) — 关键决策及其权衡
+23. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -42,9 +49,16 @@
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/skills.md](design/skills.md) | `src/shepherd/skills/`、`src/shepherd/tools/` |
 | [design/tool-system.md](design/tool-system.md) | `src/shepherd/tools/`、`src/shepherd/core/loop.py` |
+| [design/core-loop.md](design/core-loop.md) | `src/shepherd/core/`、`src/shepherd/context/comparator.py`、`checker.py` |
+| [design/coding-flow.md](design/coding-flow.md) | `src/shepherd/skills/coding-flow/`、`coding-philosophy/`、`code-review-flow/`、`src/shepherd/gateway/flow_enforcer.py` |
 | [design/i18n.md](design/i18n.md) | `src/shepherd/locales.py`、`locales/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/` |
 | [design/kanban-collaboration.md](design/kanban-collaboration.md) | `src/shepherd/kanban/` |
+| [design/perception.md](design/perception.md) | `src/shepherd/perception/`、`src/shepherd/memory/` |
+| [design/learning-loop.md](design/learning-loop.md) | `src/shepherd/learning/`、`src/shepherd/memory_backend.py` |
+| [design/review-agent.md](design/review-agent.md) | `src/shepherd/gateway/review_agent.py`、`src/shepherd/tools/memory.py`、`skill_manage.py` |
+| [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/`、`src/shepherd/kanban/` |
+| [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py` |
 | [design/ack-and-status.md](design/ack-and-status.md) | `src/shepherd/gateway/adapter_base.py`、`feishu_adapter.py`、`core.py`、`run_feishu.py`、`status.py` |
 | [security/self-guard.md](security/self-guard.md) | `src/shepherd/security/`、`src/shepherd/approval/` |
 | [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/` |
@@ -59,11 +73,13 @@
 
 | 文档 | 对应源码 |
 |---|---|
-| [architecture.md](architecture.md) | `src/shepherd/profile_cli/`、`src/shepherd/cron/`、`src/shepherd/learning/`、`src/shepherd/perception/`、`src/shepherd/migrations/`、`src/shepherd/config_loader.py`、`src/shepherd/paths.py` |
+| [architecture.md](architecture.md) | `src/shepherd/migrations/`、`src/shepherd/learning/`、`src/shepherd/perception/` |
+| [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py` |
+| [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/sessions.py`、`src/shepherd/memory_backend.py`、`src/shepherd/migration_runner.py` |
 | [design/gateway.md](design/gateway.md) | `src/shepherd/feishu.py` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/_feishu_bridge.py` |
-| 无（原因：CLI 入口、配置校验、Profile 预设与注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/config_validator.py`、`src/shepherd/profiles.py`、`src/shepherd/registry.py` |
+| 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/registry.py` |
 | 无（原因：来源追踪（return-to-origin）是网关附属能力，暂无独立文档） | `src/shepherd/origin.py` |
 
 **机器校验**：`bash scripts/check-docs.sh` —— A 相对链接零死链 / B 映射完整性（顶层模块未登记即失败） / C 反向指针可解析；
