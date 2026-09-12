@@ -43,7 +43,10 @@
 
 ## 四、提交前自检
 
-- [ ] 无凭据、令牌、内部地址等敏感内容（跑一次 `scripts/prepush-redline-check.sh`）
+- [ ] 无凭据、令牌、内部地址等敏感内容
+      - **动手写时就查**：`bash scripts/prepush-redline-check.sh --worktree`（未提交工作区：已暂存 + 未暂存 + 未跟踪）
+      - **提交后、推送前再查**：`bash scripts/prepush-redline-check.sh . origin/main`（未推送提交）
+      - ⚠️ 两步都要做：默认模式**只覆盖已提交的提交**，写文档阶段只跑默认模式会**漏检未提交内容**——"报零"不等于"扫过"
 - [ ] 文档引用能在仓库内解析（相对链接、仓库路径）
 - [ ] 引用提交用**描述性定位**，不写哈希（见[编辑规范](../README.md#编辑规范)第 7 条）
 - [ ] 历史整理（squash / rebase）已在**推送前**完成
