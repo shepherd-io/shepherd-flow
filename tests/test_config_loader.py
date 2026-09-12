@@ -108,6 +108,36 @@ def test_load_defaults_with_file_overlays(tmp_path):
     assert d["context"]["compression"]["enabled"] is False
 
 
+# ── §十二 决策表：cron_enabled 默认开启（且关得掉） ──────────
+
+def test_cron_enabled_default_on(tmp_path):
+    """不传 deployment.cron_enabled 时默认为 True —— 定时默认开启。
+
+    依据 docs/design/scheduling.md §十二：默认关造成的是「不可发现的缺失」，
+    用户不知道自己缺这个功能就不会去开（实证：系统任务过期 25 天未运行无人察觉）。
+    """
+    assert DEFAULT_CONFIG["deployment"]["cron_enabled"] is True
+
+    # 三层合并后仍为 True：profile.yaml 不写 cron_enabled 即继承内置默认
+    _write_yaml(tmp_path, "shared.yaml", {"language": "zh"})     # shared 层也不提它
+    _mk_profile(tmp_path, "default-on", {"model": {"default": "m1"}})
+    cfg = load_profile_config("default-on", str(tmp_path))
+    assert cfg["deployment"]["cron_enabled"] is True
+
+    # Profile 创建基线（load_defaults）同样默认开启
+    assert load_defaults(str(tmp_path))["deployment"]["cron_enabled"] is True
+
+
+def test_cron_enabled_explicit_false_can_disable(tmp_path):
+    """显式 false 能关掉 —— 默认开启不等于关不掉（profile 层优先级最高）。"""
+    _mk_profile(tmp_path, "off", {
+        "deployment": {"cron_enabled": False},
+        "model": {"default": "m1"},
+    })
+    cfg = load_profile_config("off", str(tmp_path))
+    assert cfg["deployment"]["cron_enabled"] is False
+
+
 # ── 开源红线：DEFAULT_CONFIG 无内部信息 ──────────────────
 
 def test_embedded_defaults_oss_clean():

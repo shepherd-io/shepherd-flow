@@ -1394,7 +1394,9 @@ def start_cron_scheduler(
 ):
     """随网关启动拉起调度循环（后台守护线程）。
 
-    受 ``deployment.cron_enabled`` 开关控制（默认 false：不启动，不查询不执行）。
+    受 ``deployment.cron_enabled`` 开关控制（**默认开启**：未显式配置即启动；
+    显式设 false 则不启动、不查询、不执行）。缺省传入（config 为 None / 空）时按
+    「无配置即不启用」保守处理，返回 None —— 网关路径始终传入 config_loader 合并后的配置。
     返回线程对象；未启用则返回 None。调度器随网关进程生命周期 —— 网关停机即停止，
     不产生孤儿定时器（见 docs/design/scheduling.md §六）。
 

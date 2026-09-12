@@ -569,6 +569,33 @@ class TestGatewayWiring:
         assert S.start_cron_scheduler("p1", {"deployment": {"cron_enabled": False}}) is None
         assert S.start_cron_scheduler("p1", {}) is None
 
+    def test_hook_enabled_by_default_when_not_configured(self, monkeypatch, tmp_path):
+        """默认开启（端到端）：profile.yaml 不写 cron_enabled → 合并配置 true → 调度器启动。
+
+        护栏的另一半：默认开启**不能**导致上一条「关得掉」失效（显式 false 仍返回 None）。
+        """
+        from shepherd.config_loader import load_profile_config
+
+        _make_profile(tmp_path, "default-on")
+        cfg = load_profile_config("default-on", str(tmp_path))
+        assert cfg["deployment"]["cron_enabled"] is True   # 内置默认开启，profile 未显式配置
+
+        seen: dict = {}
+
+        class FakeScheduler:
+            def __init__(self, check_interval=S.DEFAULT_CHECK_INTERVAL, *, profile=None, **kw):
+                seen["interval"] = check_interval
+                seen["profile"] = profile
+
+            async def run(self, stop=None):
+                seen["ran"] = True
+
+        monkeypatch.setattr(S, "CronScheduler", FakeScheduler)
+        thread = S.start_cron_scheduler("default-on", cfg, check_interval=1)
+        assert thread is not None
+        thread.join(timeout=5)
+        assert seen == {"interval": 1, "profile": "default-on", "ran": True}
+
     def test_hook_starts_loop_thread_when_enabled(self, monkeypatch):
         seen: dict = {}
 

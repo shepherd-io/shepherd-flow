@@ -81,7 +81,13 @@ DEFAULT_CONFIG: dict = {
     "deployment": {
         "gateway_mode": "shared",
         "platforms": ["feishu"],
-        "cron_enabled": False,
+        # 默认开启 · enabled by default
+        # 定时是"智能体自主性"的最小形态；默认关造成的是「不可发现的缺失」——
+        # 用户不知道自己缺这个功能，就不会去开，功能等于不存在（实证：默认关期间
+        # 系统任务过期 25 天未运行、memory.db 从未备份，无人察觉）。
+        # 不需要整套调度能力的用户显式设 false 即可（关得掉，见 start_cron_scheduler）。
+        # Design: docs/design/scheduling.md §十二 决策表
+        "cron_enabled": True,
     },
     # ── 上下文默认值 ──
     "context": {
