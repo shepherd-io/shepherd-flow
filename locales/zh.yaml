@@ -11,6 +11,8 @@
 #   commands.* 网关命令回复 · gateway command replies
 #   approval.* 审批卡/回执 · approval cards/receipts
 #   story.*    Story 工具返回 · Story tool returns
+#   todo.*     任务清单工具返回 · todo tool returns
+#   loop.*     核心循环末段提醒 · core-loop end-of-budget reminders
 #
 # 运行时单语言（Design: docs/design/i18n.md）：用户可见 value 纯中文，禁止中英混排。
 # Runtime single-language (Design: docs/design/i18n.md): user-facing values are pure Chinese.
@@ -192,3 +194,11 @@ todo:
   list_title: "📋 任务列表"
   list_empty: "📋 任务列表为空"
   summary: "  总计: {total} | 待处理: {pending} | 进行中: {in_progress} | 已完成: {completed} | 已取消: {cancelled}"
+loop:
+  # 末段提醒文案（触发档位见 core/loop.py REMINDER_THRESHOLDS）· end-of-budget reminders
+  # key 语义化、不带阈值数字 —— 阈值将来可调 · semantic keys, no threshold baked in.
+  # [framework-reminder] 是来源标注，与语言无关，两种语言下保持原样。
+  # [framework-reminder] is a source marker, language-independent — kept verbatim in both.
+  reminder_approaching: "[framework-reminder] 接近本轮上限。如果主要目标尚未完成，可以继续，\n但请确保成果能留存：在输出最终答复前，先把已完成的工作提交或写盘。\n如果目标已经达成，现在就可以输出结论。"
+  reminder_act_now: "[framework-reminder] 本轮还剩 4 轮。请完成两件事：\n  ① 把已经完成的工作提交或写盘\n  ② 输出当前结论以及尚未完成的部分\n本轮结束时未保存的工作将会丢失。"
+  reminder_final: "[framework-reminder] 本轮还剩 2 轮。请勿开始新工作。\n立即输出结论 —— 未保存的内容都会丢失。"

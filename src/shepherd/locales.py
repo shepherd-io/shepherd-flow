@@ -5,6 +5,8 @@
 - 语言回退链：当前语言 → en.yaml → 返回 key 名 + 开发期告警日志
 - 插值：`{var}` 保持 str.format 语法
 - v1.1 单语言：zh 纯中文 / en 纯英文，禁止中英混排（`locales check` 检测）
+  例外：框架注入来源前缀 `[framework-reminder]` 是机器可见标注，两种语言下
+  逐字相同，检测时先剥离（单一真源 `context.comparator`）。
 
 CLI:
     python -m shepherd.locales check     # 校验 en/zh key 集合一致 + 双语混排检测（CI 可跑）
@@ -22,6 +24,11 @@ import os
 import re
 import sys
 from typing import Any
+
+# 框架注入来源前缀是全框架共用的机器可见标注（非语言内容），检测前须剥离。
+# Single source of truth for the framework-injection source marker — stripped
+# before language checks since it is annotation, not user-facing language.
+from .context.comparator import FRAMEWORK_INJECTION_PREFIX
 
 logger = logging.getLogger("shepherd.locales")
 
@@ -245,7 +252,8 @@ def check_no_mixed_language(locales_dir: str | None = None) -> tuple[bool, dict[
 
     - en.yaml 用户可见 value 不应含中文（[\\u4e00-\\u9fff]）
     - zh.yaml 用户可见 value 不应含「中文 · English」混排或非白名单英文单词
-      （占位符 {var}、斜杠命令 /cmd 先剥离；Flow/Story/ID 等白名单豁免）
+      （占位符 {var}、斜杠命令 /cmd、框架注入来源前缀 [framework-reminder]
+      先剥离；Flow/Story/ID 等白名单豁免）
     - 注释（# 开头）天然被 YAML 解析剔除，不参与检测
 
     Args:
@@ -283,6 +291,11 @@ def check_no_mixed_language(locales_dir: str | None = None) -> tuple[bool, dict[
                     issues.append(f"{key}: mixed '·' pattern: {val!r}")
                 cleaned = _PLACEHOLDER_RE.sub("", val)
                 cleaned = _SLASH_CMD_RE.sub("", cleaned)
+                # 框架注入来源前缀（[framework-reminder]）是标注而非语言内容 ——
+                # 两种语言下逐字相同，剥离后不参与英文单词检测。
+                # The framework-injection prefix is identical in every language:
+                # strip it so the marker never counts as mixed-language content.
+                cleaned = cleaned.replace(FRAMEWORK_INJECTION_PREFIX, " ")
                 words = sorted({
                     w.lower() for w in _WORD_RE.findall(cleaned)
                     if len(w) >= 2 and w.lower() not in _ZH_WHITELIST

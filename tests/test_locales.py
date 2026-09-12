@@ -232,6 +232,33 @@ class TestNoMixedLanguage:
         assert ok is False
         assert "zh" in report
 
+    def test_framework_injection_prefix_not_counted_as_mixed(self, tmp_path):
+        """框架注入来源前缀是机器可见标注（非语言内容），不算混排。"""
+        from shepherd.context.comparator import FRAMEWORK_INJECTION_PREFIX
+        prefix = FRAMEWORK_INJECTION_PREFIX
+        (tmp_path / "en.yaml").write_text(
+            f'loop:\n  reminder: "{prefix} 8 turns remain"\n', encoding="utf-8",
+        )
+        (tmp_path / "zh.yaml").write_text(
+            f'loop:\n  reminder: "{prefix} 本轮还剩 8 轮"\n', encoding="utf-8",
+        )
+        ok, report = check_no_mixed_language(str(tmp_path))
+        assert ok is True, f"framework prefix flagged as mixed language: {report}"
+
+    def test_latin_outside_framework_prefix_still_fails(self, tmp_path):
+        """前缀豁免不掩盖真实混排：前缀之外的英文单词仍被检出。"""
+        from shepherd.context.comparator import FRAMEWORK_INJECTION_PREFIX
+        prefix = FRAMEWORK_INJECTION_PREFIX
+        (tmp_path / "en.yaml").write_text(
+            f'loop:\n  reminder: "{prefix} 8 turns remain"\n', encoding="utf-8",
+        )
+        (tmp_path / "zh.yaml").write_text(
+            f'loop:\n  reminder: "{prefix} 本轮还剩 8 turns"\n', encoding="utf-8",
+        )
+        ok, report = check_no_mixed_language(str(tmp_path))
+        assert ok is False
+        assert "loop.reminder" in " ".join(report["zh"])
+
 
 # ═══════════════════════════════════════════════════════
 # CLI · python -m shepherd.locales check
