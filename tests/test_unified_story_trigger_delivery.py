@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -446,6 +447,43 @@ class TestUnifiedDelivery:
         assert out.delivered is False
         assert "无外部投递目标" in out.error
         assert hub.find_delivery(hub.delivery_dedup_key(d)) is not None
+
+    def test_delivery_proceeds_when_trace_unavailable(self, flow_env, tmp_path, monkeypatch):
+        """留痕不可用（DB 打不开）**不影响投递** —— 留痕是下游，不是前置条件。"""
+        from shepherd.flow import delivery as hub
+
+        monkeypatch.setattr(flow_env, "DB_PATH", str(tmp_path / "gone" / "flow.db"))
+        with pytest.raises(sqlite3.OperationalError):
+            flow_env._connect()  # 前提成立：留痕库确实不可用
+
+        transport = _Transport("feishu", supports_rich=True, rich_error="403 permission denied")
+        channel = _channel({"feishu": transport})
+        d = self._delivery(hub, subject_id="story-trace-down", targets=["feishu:oc_demo"])
+        out = _run(hub.deliver(d, channel=channel))
+
+        assert out.delivered is True                      # 投递照做
+        assert out.forms == ["markdown"]                  # 富形态失败 → 降级
+        assert "权限不足" in out.as_dict()["degrade_reason"]  # 降级原因照记
+        assert transport.text and not transport.rich      # 文本真的发出去了
+        assert "unable to open database file" in out.trace_error   # 留痕失败可见
+        # 交付结果本身没被留痕问题污染
+        assert out.error == "" and out.duplicate is False
+
+    def test_trace_unavailable_keeps_delivering_on_repeat(self, flow_env, tmp_path, monkeypatch):
+        """留痕不可用时无法判幂等 → **宁可重复投递，也不可漏投**（且不抛异常）。"""
+        from shepherd.flow import delivery as hub
+
+        monkeypatch.setattr(flow_env, "DB_PATH", str(tmp_path / "gone2" / "flow.db"))
+        transport = _Transport("feishu")
+        channel = _channel({"feishu": transport})
+        d = self._delivery(hub, subject_id="story-trace-down-2", targets=["feishu:oc_demo"])
+
+        first = _run(hub.deliver(d, channel=channel))
+        second = _run(hub.deliver(d, channel=channel))
+
+        assert first.delivered is True and second.delivered is True
+        assert len(transport.rich) == 2                 # 投递优先，不因留痕缺失而漏
+        assert "unable to open database file" in second.trace_error
 
     def test_status_is_field_not_message_type(self, flow_env):
         """7 final_status 取值 completed/failed/blocked/cancelled/timeout；未知明确报错。"""

@@ -24,6 +24,10 @@
 5. **幂等** —— 同一 ``(subject_type, subject_id, final_status)`` 只交付一次。
 6. **降级留痕** —— 通道适配（飞书卡片 → 文本、牧笛文本）在
    ``gateway/delivery_channels.py``；降级原因写入交付记录，不静默。
+7. **留痕是交付的下游，不是前置条件** —— 写 ``delivery_log`` 失败（如 DB 打不开）
+   **只影响审计，不影响投递**：投递照做，失败原因进 ``DeliveryOutcome.trace_error``
+   （且日志可见）。幂等读不可用时按「未见记录」处理 —— 宁可重复投递，也不可漏投。
+   **反例**（不得回到）：留痕失败把整次交付吞掉，于是「兜底」本身成了更前置的失败点。
 
 Design: docs/design/scheduling.md
 """
@@ -143,6 +147,9 @@ class DeliveryOutcome:
     results: list[dict] = field(default_factory=list)
     final_status: str = ""
     error: str = ""
+    # 留痕（delivery_log）失败的原因 —— 留痕失败**不影响交付**，但必须可见，
+    # 否则就成了「静默不留痕」。与 ``error``（交付本身的失败）语义分开。
+    trace_error: str = ""
 
     @property
     def forms(self) -> list[str]:
@@ -159,6 +166,7 @@ class DeliveryOutcome:
                 (r.get("degrade_reason") for r in self.results if r.get("degrade_reason")), ""
             ),
             "error": self.error,
+            "trace_error": self.trace_error,
         }
 
 
@@ -317,6 +325,38 @@ def _record(d: Delivery, out: DeliveryOutcome, *, dedup_key: str) -> None:
     conn.close()
 
 
+# ── 留痕边界（留痕是交付的**下游**，不是前置条件）────────────────
+
+# 为什么需要这层：交付的作用是「让接收方知道有结果了」，留痕的作用是「事后可审计」。
+# 审计失败必须不影响通知 —— 否则「写库打不开」这种环境问题会直接吞掉交付，
+# 而交付恰恰是富形态不可用时的兜底手段，因果关系颠倒。
+_TRACE_UNAVAILABLE = "交付留痕不可用（不影响交付本身）"
+
+
+def _note_trace_error(out: DeliveryOutcome, exc: Exception) -> None:
+    """记录留痕失败原因（可见、可拼接，不静默）。"""
+    msg = f"{type(exc).__name__}: {exc}"[:300]
+    out.trace_error = f"{out.trace_error}; {msg}".strip("; ") if out.trace_error else msg
+    logger.warning("%s · delivery trace failed: %s", _TRACE_UNAVAILABLE, msg)
+
+
+def find_delivery_safe(dedup_key: str, out: DeliveryOutcome) -> dict | None:
+    """留痕不可读时按「未见记录」处理 —— **宁可重复投递，也不可漏投**。"""
+    try:
+        return find_delivery(dedup_key)
+    except Exception as exc:  # noqa: BLE001 - 留痕不可用不得中断交付
+        _note_trace_error(out, exc)
+        return None
+
+
+def record_delivery_safe(d: Delivery, out: DeliveryOutcome, *, dedup_key: str) -> None:
+    """写交付记录；失败只影响留痕（原因写进 ``out.trace_error``）。"""
+    try:
+        _record(d, out, dedup_key=dedup_key)
+    except Exception as exc:  # noqa: BLE001 - 留痕失败不得中断交付
+        _note_trace_error(out, exc)
+
+
 # ── 渲染 ─────────────────────────────────────────────────────
 
 
@@ -379,7 +419,7 @@ async def deliver(
     out.targets = deduped
 
     key = delivery_dedup_key(d)
-    if find_delivery(key) is not None:
+    if find_delivery_safe(key, out) is not None:
         out.duplicate = True
         out.results = [{"skipped": "duplicate", "dedup_key": key}]
         logger.info("终态重复触发，跳过交付 · duplicate terminal delivery skipped: %s", key)
@@ -388,7 +428,7 @@ async def deliver(
     if not deduped:
         # 无外部目标（如 agent-tool 会话内来源）：不视为失败，但要留痕说明
         out.error = "无外部投递目标（会话内来源）· no external target"
-        _record(d, out, dedup_key=key)
+        record_delivery_safe(d, out, dedup_key=key)
         return out
 
     sender = channel or ChannelDelivery()
@@ -416,7 +456,7 @@ async def deliver(
     out.delivered = ok_any
     if not ok_any:
         out.error = "; ".join(r.get("error", "") for r in out.results if r.get("error"))[:300]
-    _record(d, out, dedup_key=key)
+    record_delivery_safe(d, out, dedup_key=key)
     return out
 
 

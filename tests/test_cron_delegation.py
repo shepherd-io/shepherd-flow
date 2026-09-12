@@ -468,6 +468,31 @@ class TestDeliveryAndReaction:
         assert D.DEGRADE_PERMISSION in wake["degrade_reason"]
         assert wake["delivery_target"] == "feishu:oc_owner_a"
 
+    async def test_delivery_proceeds_when_trace_db_unavailable(self, monkeypatch, tmp_path):
+        """留痕是交付的**下游**：flow.db 打不开时投递照做，降级原因照记。
+
+        回归背景：统一交付入口曾把「写库留痕」放在投递**之前**且不设防，
+        于是 DB 不可用 → 整次交付被吞 → ``form="none"``、``degrade_reason`` 为空。
+        交付本是「富形态不可用时的兜底」，兜底自己成了更前置的失败点 —— 因果颠倒。
+        """
+        import shepherd.flow.db as fdb
+
+        monkeypatch.setattr(fdb, "DB_PATH", str(tmp_path / "no-such-dir" / "flow.db"))
+        with pytest.raises(sqlite3.OperationalError):
+            fdb._connect()  # 前提成立：DB 确实不可用
+
+        tr = _FakeTransport(rich_error="403 permission denied")
+        _create("deg-nodb", command="echo x", reaction="always")
+        _set_due("deg-nodb")
+        await S.CronScheduler(owner="host:1",
+                              delivery=D.CronDelivery(transport_factory=lambda t: tr)).tick()
+
+        wake = _wakes("deg-nodb")[0]
+        assert wake["form"] == "markdown"                 # 富形态失败 → 降级
+        assert D.DEGRADE_PERMISSION in wake["degrade_reason"]   # 降级原因照记
+        assert wake["delivery_error"] == ""               # 交付本身没出错
+        assert tr.texts and not tr.rich                   # 文本真的发出去了
+
     async def test_normal_completion_does_not_wake_owner(self):
         """正常完成 → 默认不唤醒（避免淹没在成功噪声里）。"""
         _create("quiet", command="echo ok")
