@@ -144,11 +144,68 @@ class TestRuleA:
         assert result.is_ok
 
     def test_duplicate_content_only_one_in_log(self):
-        """相同内容两条但日志只有一条 → 一条匹配另一条 mismatch"""
+        """相同内容消息两条但日志只有一条 → 一条匹配另一条 mismatch"""
         model = [_msg("user", "same"), _msg("user", "same")]
         log = _log_messages([("user", "same")])
         result = check_rule_a(model, log)
         assert not result.is_ok
+
+    def test_framework_injection_skipped(self):
+        """框架注入（末段提醒）不落库 → 跳过不误报（设计 3.3）"""
+        from shepherd.context.comparator import FRAMEWORK_INJECTION_PREFIX
+
+        model = [
+            _msg("user", "hi"),
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "echo", "input": {}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "echo: hi"},
+            ]},
+            {"role": "user", "content": [
+                {"type": "text",
+                 "text": f"{FRAMEWORK_INJECTION_PREFIX} 2 turns remain."},
+            ]},
+            _msg("assistant", "done"),
+        ]
+        log = _log_messages([("user", "hi"), ("assistant", "done")])
+        result = check_rule_a(model, log)
+        assert result.is_ok, result.detail
+
+    def test_framework_injection_last_turn_does_not_break_rule_b(self):
+        """框架注入只出现在模型侧 → 不能反过来触发「日志消息丢失」误报"""
+        from shepherd.context.comparator import FRAMEWORK_INJECTION_PREFIX
+
+        model = [
+            _msg("user", "hi"),
+            _msg("assistant", "hello"),
+            {"role": "user", "content": [
+                {"type": "text", "text": f"{FRAMEWORK_INJECTION_PREFIX} 8 turns remain."},
+            ]},
+        ]
+        log = _log_messages([("user", "hi"), ("assistant", "hello")])
+        assert check_rule_b(model, log, []).is_ok
+
+    def test_is_framework_injection_detection(self):
+        """识别侧只认带前缀的文本（用户真说的话不能被当成框架注入）"""
+        from shepherd.context.comparator import (
+            FRAMEWORK_INJECTION_PREFIX,
+            is_framework_injection,
+        )
+
+        assert is_framework_injection(
+            {"role": "user", "content": f"{FRAMEWORK_INJECTION_PREFIX} x"}
+        )
+        assert is_framework_injection({
+            "role": "user",
+            "content": [{"type": "text",
+                         "text": f"{FRAMEWORK_INJECTION_PREFIX} x"}],
+        })
+        assert not is_framework_injection({"role": "user", "content": "x"})
+        assert not is_framework_injection(
+            {"role": "user", "content": [{"type": "text", "text": "x"}]}
+        )
+        assert not is_framework_injection({"role": "user", "content": None})
 
 
 # ── 规则 B：压缩合法性 ───────────────────────────────────
@@ -551,3 +608,86 @@ class TestLoopIntegration:
 
         rows = audit.get_context_checks()
         assert len(rows) == 0
+
+    @pytest.mark.asyncio
+    async def test_framework_reminder_does_not_trigger_mismatch(
+        self, tmp_path, monkeypatch
+    ):
+        """端到端：末段提醒注入后，上下文校验仍报 ok（不误报为上下文泄漏）。
+
+        覆盖工作项 5 —— ``loop.py`` 的捕获点 ``check_before_chat()`` 与 session
+        历史回填都不会把 ``[framework-reminder]`` 当成异常上下文 / 普通 user 消息。
+        去掉 comparator 的框架注入例外后本用例必须失败（正向验证）。
+        """
+        from unittest.mock import AsyncMock, patch
+        from shepherd.core.loop import agent_loop
+        from shepherd.tools.registry import ToolRegistry
+
+        runtime = tmp_path / "runtime.db"
+        conn = sqlite3.connect(runtime)
+        conn.executescript("""
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                is_compressed INTEGER DEFAULT 0,
+                compression_id TEXT
+            );
+        """)
+        conn.commit()
+        conn.close()
+
+        audit = AuditLogger(str(tmp_path / "audit.db"))
+        registry = ToolRegistry()
+        registry.set_audit_logger(audit)
+        registry.set_session_id("reminder-sess")
+
+        async def _echo(text: str = "") -> str:
+            return f"echo: {text}"
+
+        registry.register({
+            "name": "echo",
+            "description": "Echo back the input",
+            "input_schema": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+            "handler": _echo,
+        })
+
+        max_turns = 12  # 8 / 4 / 2 三档都会被触发
+        calls = {"n": 0}
+
+        async def _chat(messages, **kwargs):
+            calls["n"] += 1
+            return {
+                "content": "",  # 每轮都是工具调用 → 一路跑到预算耗尽
+                "tool_calls": [
+                    {"id": f"t{calls['n']}", "name": "echo", "input": {"text": "x"}}
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 3},
+            }
+
+        mock_llm = AsyncMock()
+        mock_llm.chat.side_effect = _chat
+        config = {
+            "model": "test-model",
+            "base_url": "http://localhost",
+            "max_turns": max_turns,
+        }
+
+        with patch("shepherd.core.loop.LLM") as llm_cls, \
+             patch.dict(os.environ, {"SHEPHERD_RUNTIME_DB_PATH": str(runtime)}):
+            llm_cls.from_merged_config.return_value = mock_llm
+            await agent_loop(
+                "go", config, registry=registry,
+                session_id="reminder-sess",
+            )
+
+        rows = audit.get_context_checks("reminder-sess")
+        capture_rows = [r for r in rows if r["check_type"] == "capture"]
+        assert len(capture_rows) == max_turns
+        bad = [r for r in capture_rows if r["status"] != "ok"]
+        assert not bad, f"框架注入被误报: {[r['detail'] for r in bad][:2]}"

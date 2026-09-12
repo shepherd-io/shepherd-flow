@@ -319,9 +319,20 @@ class TestRoleAlternation:
 
         # Turn 2: user + assistant(tool_use blocks) + user(tool_result blocks)
         assert len(captured_messages) >= 2
-        roles_2 = [m["role"] for m in captured_messages[1]]
+        # 框架注入（末段提醒，带 [framework-reminder] 来源前缀）是额外追加的
+        # 一条消息，不属于「真实对话轮转」—— 按来源标注过滤后再断言轮转。
+        from shepherd.context.comparator import is_framework_injection
+
+        injected_2 = [m for m in captured_messages[1] if is_framework_injection(m)]
+        roles_2 = [
+            m["role"] for m in captured_messages[1]
+            if not is_framework_injection(m)
+        ]
         # Should be: user, assistant(tool_use), user(tool_result)
         assert roles_2 == ["user", "assistant", "user"]
+        # base_config 的 max_turns=5 → 第 1 轮用完剩 4 轮，命中阈值 → 恰好 1 条
+        assert len(injected_2) == 1
+        assert injected_2[0]["role"] == "user"
 
 
 class TestPromptCaching:

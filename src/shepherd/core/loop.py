@@ -29,6 +29,7 @@ from ..tools.skill_view import SKILL_VIEW_TOOL_DEF
 from ..tools.skills_list import SKILLS_LIST_TOOL_DEF
 from ..tools.skill_publish import SKILL_PUBLISH_TOOL_DEF
 from ..config_loader import DEFAULT_MAX_TURNS
+from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
 from .llm import LLM
 from ..gateway.status import APPROVAL_TOOLS, get_reporter
 
@@ -99,6 +100,60 @@ def resolve_max_turns(config: dict[str, Any]) -> int:
     if config.get("max_turns") is not None:
         return int(config["max_turns"])
     return DEFAULT_MAX_TURNS
+
+
+# ── 末段提醒 · end-of-budget reminders ────────────────────────────────
+#
+# 解决的问题：模型不知道自己何时会被切断，所以不主动收尾，产出留在工作区。
+#
+# 三条不可违反的约束（设计定稿）：
+#   1. **不告知总步数** —— 只出现「还剩 N 轮」，绝不出现 N/总步数
+#      （告知总量会引发「配额效应」：模型要么想用满、要么想省着用）。
+#   2. **advisory, never blocks** —— 提醒不阻断、不延迟、不改写任何工具调用。
+#   3. **不替换 tool/result** —— 提醒是额外追加的一条消息，审计日志不受影响。
+#
+# 来源标注：消息模型是 text-only（没有 source 字段），所以用文本前缀标明
+# 「这是框架注入，不是用户输入」。前缀常量与识别侧共用
+# （``context.comparator.FRAMEWORK_INJECTION_PREFIX``），保证生产与识别同源。
+
+#: 剩余轮次命中即触发，**降序**且用精确相等判断（见循环内注释）。
+REMINDER_THRESHOLDS: list[int] = [8, 4, 2]
+
+#: 文案表 —— 唯一真源，逻辑分支不得写死文案（为将来语言配置化留口子）。
+REMINDER_TEXTS: dict[int, str] = {
+    8: (
+        f"{FRAMEWORK_INJECTION_PREFIX} You are approaching this run's turn limit.\n"
+        "If the main objective is not complete, keep working — but make sure your\n"
+        "work survives: commit or write completed work to disk before your final\n"
+        "answer. If the objective is already met, output your conclusion now.\n"
+        "（接近本轮上限。收尾时请先落盘已完成的成果，再输出结论。）"
+    ),
+    4: (
+        f"{FRAMEWORK_INJECTION_PREFIX} 4 turns remain in this run. Complete these two things:\n"
+        "  ① commit / write the work you have already completed to disk\n"
+        "  ② output your current conclusions and what remains unfinished\n"
+        "Unsaved work will be lost when this run ends.\n"
+        "（还剩 4 轮。请落盘已完成的工作，并输出结论与未完成项。）"
+    ),
+    2: (
+        f"{FRAMEWORK_INJECTION_PREFIX} 2 turns remain. Stop starting new work.\n"
+        "Output your conclusions now — anything not saved will be lost.\n"
+        "（还剩 2 轮。请勿开始新工作，立即输出结论。）"
+    ),
+}
+
+
+def reminder_text(remaining: int) -> str:
+    """返回该档位的提醒文案 · Return the reminder text for a threshold.
+
+    Args:
+        remaining: 触发档位（``REMINDER_THRESHOLDS`` 之一）。
+
+    Returns:
+        文案字符串；未知档位返回空字符串（调用方据此决定是否注入 ——
+        空文案绝不追加成一条空消息）。
+    """
+    return REMINDER_TEXTS.get(remaining, "")
 
 
 async def agent_loop(
@@ -205,6 +260,8 @@ async def agent_loop(
     empty_input_strikes: dict[str, int] = {}  # 退避：连续空 input 计数
     empty_retry_used: bool = False  # 空返回一次性重试标记：一轮对话只重试一次
     content: str = ""  # 防御：max_turns 为 0 时循环不执行，确保 content 有定义
+    _reminders_sent: set[int] = set()  # 末段提醒：已触发过的档位（每档只发一次）
+    _last_content: str = ""  # 末段兜底：最后一段「非空」的模型输出（出口 B 用）
     audit = getattr(registry, "_audit_logger", None)
     session_id = getattr(registry, "_session_id", "")
     # model 在 merged config 里是 dict（{default, provider, ...}），取 default 字符串
@@ -263,6 +320,11 @@ async def agent_loop(
 
         content: str = result["content"]
         tool_calls: list[dict[str, Any]] = result["tool_calls"]
+
+        # 末段兜底：保留最后一段「非空」的模型输出 —— 出口 B（预算耗尽）用它，
+        # 避免「最后一轮在调工具 → content 为空 → 模型一句话都没留下」。
+        if content:
+            _last_content = content
 
         # 逐轮日志：turn / content 长度 / tool_calls 数量 / 工具名
         _tool_names = [tc["name"] for tc in tool_calls]
@@ -395,6 +457,30 @@ async def agent_loop(
                     "content": tool_output,
                 })
             messages.append({"role": "user", "content": tool_result_blocks})
+
+            # ── 末段提醒（事件驱动，每档一次）──────────────────────
+            # remaining = 本轮用完之后还剩几轮（不含已用完的这轮）。
+            # 用 **精确相等** 而非 `<=`：`<=` 会让「剩余 5 轮」同时命中 8 和 4
+            # 两档（歧义），且补触发会让模型看到重复内容。
+            # `break` 保证一轮最多注一条；`_reminders_sent` 保证每档只发一次。
+            # 提醒是**额外追加**的一条 user 消息：不改写 tool_result、
+            # 不阻断任何工具调用（advisory, never blocks）。
+            _remaining = max_turns - (_turn + 1)
+            for _threshold in REMINDER_THRESHOLDS:
+                if _remaining == _threshold and _threshold not in _reminders_sent:
+                    _text = reminder_text(_threshold)
+                    if _text:
+                        _reminders_sent.add(_threshold)
+                        messages.append({
+                            "role": "user",
+                            "content": [{"type": "text", "text": _text}],
+                        })
+                        print(
+                            f"[loop] ⏱️ reminder injected: {_threshold} turns remain "
+                            f"(turn {_turn + 1})",
+                            flush=True,
+                        )
+                    break  # 一轮最多注一条
             continue
 
         # No tool calls — return the text response
@@ -430,12 +516,23 @@ async def agent_loop(
     # Max turns exhausted — return whatever content we have
     _print_tool_summary(tool_counts)
     if not content:
-        print(
-            f"[loop] ⚠️ exit=max_turns_exhausted: "
-            f"{max_turns} turns used, content still empty",
-            flush=True,
-        )
-    return content
+        # 区分两种「兜底」情形，便于事后排查（不编造内容、不拼接工具输出）。
+        if _last_content:
+            print(
+                f"[loop] ⚠️ exit=max_turns_exhausted: {max_turns} turns used, "
+                f"content empty, returned _last_content ({len(_last_content)} chars)",
+                flush=True,
+            )
+        else:
+            print(
+                f"[loop] ⚠️ exit=max_turns_exhausted: {max_turns} turns used, "
+                f"content empty, no fallback available",
+                flush=True,
+            )
+    # 兜底：content 是**最后一轮**的返回值 —— 若最后一轮在调工具，它是空字符串，
+    # 模型连一句话都没留下就返回了。此时回退到「最后一段非空输出」（通常是
+    # 中间结论，如「已完成 X，接下来…」），比空字符串有价值得多。
+    return content or _last_content
 
 
 async def agent_loop_with_audit(

@@ -10,6 +10,8 @@
     2. 工具链消息（content 含 tool_use / tool_result block）——P0 设计决定
        tool 链不进 messages 表，属合法例外
     3. 压缩产生的摘要（位于 system prompt，不在 messages 中）
+    4. 框架注入消息（带 :data:`FRAMEWORK_INJECTION_PREFIX` 文本前缀）——
+       见下方「框架注入标记」
 - 规则 B（压缩合法性）: 日志中「模型请求没有」的消息（被裁剪轮次）必须有
   压缩批次记录（compression_batches 表），否则视为异常丢失。
 - 规则 C（反向完备性）: 保护区（最近 N 轮）内 is_compressed=0 的消息，
@@ -24,6 +26,21 @@ import hashlib
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+
+# ── 框架注入标记 ─────────────────────────────────────────
+#
+# 框架注入 = 由框架（而非用户）追加进 messages 的消息，例如 loop.py 的
+# 「末段提醒」（见 docs/design 的预算末段提醒方案 3.3）。
+#
+# 牧羊人的消息模型是 text-only（没有独立的 ``source`` 字段可以承载来源），
+# 所以来源改用**文本前缀**标注 —— 前缀本身是设计需求，标明「这不是用户
+# 输入」。若将来有别的框架注入消息，改这里的判断即可，**不要改前缀**。
+#
+# 为什么必须识别：这些消息**不落 runtime.db messages 表**（与工具链同理），
+# 若不跳过，规则 A 会把每一条提醒都报成「模型看到但日志没有」的上下文泄漏
+# （误报）。生产侧见 ``shepherd.core.loop.reminder_text``。
+FRAMEWORK_INJECTION_PREFIX = "[framework-reminder]"
 
 
 # ── 结果模型 ─────────────────────────────────────────────
@@ -76,6 +93,34 @@ def is_tool_chain_msg(msg: dict[str, Any]) -> bool:
             for b in content
         )
     return False
+
+
+def is_framework_injection(msg: dict[str, Any]) -> bool:
+    """判断消息是否为框架注入（带 :data:`FRAMEWORK_INJECTION_PREFIX` 前缀）。
+
+    框架注入消息（如末段提醒）同样不落 messages 表，规则 A 对比时必须跳过，
+    否则会被误报为「模型看到但日志没有」的上下文泄漏。兼容两种 content 形态：
+    纯字符串，或 ``[{"type": "text", "text": ...}]`` block 列表。
+    """
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content.startswith(FRAMEWORK_INJECTION_PREFIX)
+    if isinstance(content, list):
+        return any(
+            isinstance(b, dict)
+            and b.get("type") == "text"
+            and str(b.get("text", "")).startswith(FRAMEWORK_INJECTION_PREFIX)
+            for b in content
+        )
+    return False
+
+
+def is_non_logged_msg(msg: dict[str, Any]) -> bool:
+    """消息是否属于「合法不落库」类别（工具链 or 框架注入）。
+
+    规则 A / B 的唯一判定入口 —— 新增此类例外时只改这里。
+    """
+    return is_tool_chain_msg(msg) or is_framework_injection(msg)
 
 
 def fingerprint(msg: dict[str, Any]) -> tuple[str, str]:
@@ -140,8 +185,8 @@ def check_rule_a(
     mismatches: list[dict] = []
 
     for msg in model_messages:
-        # 工具链消息不落库 → 跳过（设计决定）
-        if is_tool_chain_msg(msg):
+        # 工具链 / 框架注入不落库 → 跳过（设计决定）
+        if is_non_logged_msg(msg):
             continue
 
         role, text = fingerprint(msg)
@@ -195,10 +240,10 @@ def check_rule_b(
     Args:
         compression_batches: audit.db compression_batches 表记录列表。
     """
-    # 模型侧可用集合（排除工具链 + 当前 user 白名单）
+    # 模型侧可用集合（排除工具链 / 框架注入 + 当前 user 白名单）
     model_keys = Counter()
     for msg in model_messages:
-        if is_tool_chain_msg(msg):
+        if is_non_logged_msg(msg):
             continue
         role, text = fingerprint(msg)
         if (
