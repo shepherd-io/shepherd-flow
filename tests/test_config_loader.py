@@ -13,6 +13,7 @@ import yaml
 
 from shepherd.config_loader import (
     DEFAULT_CONFIG,
+    DEFAULT_MAX_TURNS,
     load_defaults,
     load_profile_config,
 )
@@ -40,7 +41,7 @@ def test_load_profile_config_works_without_defaults_file(tmp_path):
     assert cfg["profile"]["id"] == "alice"
     # 内置默认生效
     assert cfg["providers"]["deepseek"]["type"] == "anthropic"
-    assert cfg["runtime"]["max_turns"] == 20
+    assert cfg["runtime"]["max_turns"] == 60
     assert cfg["deployment"]["gateway_mode"] == "shared"
     assert cfg["capabilities"]["toolsets"] == ["file", "terminal", "web", "messaging"]
     assert cfg["security"]["approval_mode"] == "smart"
@@ -66,7 +67,7 @@ def test_merge_order_embedded_defaults_shared_profile(tmp_path):
     """合并顺序：profile > shared > defaults 文件 > 内置默认。"""
     _write_yaml(tmp_path, "defaults.yaml", {
         "security": {"approval_mode": "smart"},
-        "runtime": {"max_turns": 20},
+        "runtime": {"max_turns": 33},
     })
     _write_yaml(tmp_path, "shared.yaml", {
         "security": {"approval_mode": "off"},
@@ -80,7 +81,7 @@ def test_merge_order_embedded_defaults_shared_profile(tmp_path):
 
     assert cfg["security"]["approval_mode"] == "strict"  # profile 最高优先
     assert cfg["language"] == "zh"                        # shared 提供
-    assert cfg["runtime"]["max_turns"] == 20              # defaults 文件提供
+    assert cfg["runtime"]["max_turns"] == 33              # defaults 文件提供
     assert cfg["model"]["default"] == "m2"                # profile 提供
 
 
@@ -136,6 +137,39 @@ def test_cron_enabled_explicit_false_can_disable(tmp_path):
     })
     cfg = load_profile_config("off", str(tmp_path))
     assert cfg["deployment"]["cron_enabled"] is False
+
+
+# ── 默认轮次 60：默认值 / 显式覆盖 / 单一真源 ──────────────
+
+def test_max_turns_default_is_60(tmp_path):
+    """内置默认轮次 = 60：未显式配置的 Profile 生效值即 60。
+
+    来由：20 是测试期刻意压低的控本值，实测会让稍长的任务执行一半就被轮次
+    耗尽切断；60 为当前放宽值（校验上限 MAX_TURNS_MAX = 100）。
+    """
+    assert DEFAULT_CONFIG["runtime"]["max_turns"] == 60
+
+    _mk_profile(tmp_path, "unset", {"model": {"default": "m1"}})
+    cfg = load_profile_config("unset", str(tmp_path))
+    assert cfg["runtime"]["max_turns"] == 60              # 未配置 → 继承内置默认
+
+    # Profile 创建基线同样为 60
+    assert load_defaults(str(tmp_path))["runtime"]["max_turns"] == 60
+
+
+def test_max_turns_default_has_single_source():
+    """DEFAULT_MAX_TURNS 是内置默认的单一真源（loop 兜底值 / 校验阈值同源引用）。"""
+    assert DEFAULT_MAX_TURNS == DEFAULT_CONFIG["runtime"]["max_turns"] == 60
+
+
+def test_max_turns_profile_override_wins(tmp_path):
+    """显式覆盖路径未被破坏：Profile 级 runtime.max_turns 优先于内置默认。"""
+    _mk_profile(tmp_path, "long", {
+        "runtime": {"max_turns": 30},
+        "model": {"default": "m1"},
+    })
+    cfg = load_profile_config("long", str(tmp_path))
+    assert cfg["runtime"]["max_turns"] == 30
 
 
 # ── 开源红线：DEFAULT_CONFIG 无内部信息 ──────────────────

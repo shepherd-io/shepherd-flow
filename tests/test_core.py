@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from shepherd.core.loop import agent_loop
+from shepherd.core.loop import agent_loop, resolve_max_turns
 from shepherd.tools.registry import ToolRegistry
 
 
@@ -165,6 +165,59 @@ class TestAgentLoopMaxTurns:
         assert mock_llm.chat.call_count == 5
         # Returns the content of the last response
         assert result == "turn 5"
+
+
+class TestResolveMaxTurns:
+    """生效轮次的解析优先级：runtime.max_turns > 顶层 max_turns > 内置默认。"""
+
+    def test_fallback_is_builtin_default(self):
+        """完全没有轮次配置时兜底 = 内置默认（60）—— 旧实现硬编码 10，比默认更小。"""
+        from shepherd.config_loader import DEFAULT_MAX_TURNS
+
+        assert DEFAULT_MAX_TURNS == 60
+        assert resolve_max_turns({}) == DEFAULT_MAX_TURNS
+
+    def test_runtime_wins_over_top_level(self):
+        """runtime.max_turns 是三层合并的正式位置，优先于历史顶层字段。"""
+        assert resolve_max_turns(
+            {"runtime": {"max_turns": 30}, "max_turns": 5}
+        ) == 30
+
+    def test_top_level_still_supported(self):
+        """纯顶层写法（手工构造的 config / cron 任务级覆盖）仍然生效。"""
+        assert resolve_max_turns({"max_turns": 30}) == 30
+
+    def test_none_falls_through(self):
+        """None 不参与解析（旧实现会直接返回 None → range(None) 抛错）。"""
+        from shepherd.config_loader import DEFAULT_MAX_TURNS
+
+        assert resolve_max_turns({"runtime": {"max_turns": None}}) == DEFAULT_MAX_TURNS
+        assert resolve_max_turns({"runtime": None, "max_turns": 7}) == 7
+
+    @pytest.mark.asyncio
+    async def test_loop_budget_defaults_to_60(self, echo_tool):
+        """端到端实测：config 未提供轮次配置时，循环实际按内置默认 60 收敛。"""
+        from shepherd.config_loader import DEFAULT_MAX_TURNS
+
+        registry = ToolRegistry()
+        registry.register(echo_tool)
+        mock_llm = AsyncMock()
+        mock_llm.chat.return_value = {
+            "content": "again",
+            "tool_calls": [{"id": "t", "name": "echo", "input": {"text": "x"}}],
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+
+        with patch("shepherd.core.loop.LLM") as llm_cls:
+            llm_cls.from_merged_config.return_value = mock_llm
+            result = await agent_loop(
+                "go",
+                {"model": "test-model", "base_url": "http://localhost"},
+                registry=registry,
+            )
+
+        assert mock_llm.chat.call_count == DEFAULT_MAX_TURNS == 60
+        assert result == "again"
 
 
 class TestAgentLoopToolFailure:

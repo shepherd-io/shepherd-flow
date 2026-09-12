@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .config_loader import DEFAULT_MAX_TURNS
+
 
 # ── 数据结构 ──
 
@@ -28,6 +30,10 @@ GATEWAY_MODES = {"shared", "standalone"}
 ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]*$")
 MAX_TURNS_MIN = 1
 MAX_TURNS_MAX = 100
+# 「轮次过高」告警阈值 = 内置默认值本身 · warn only above the built-in default.
+# 默认值不是异常配置，显式高于默认才值得提示 token 风险；阈值必须由默认值推导 ——
+# 旧实现固定写 50，默认值 20→60 之后会让所有未显式配置的 Profile 都误报「较高」。
+MAX_TURNS_WARN_ABOVE = DEFAULT_MAX_TURNS
 GATEWAY_TIMEOUT_MIN = 30
 GATEWAY_TIMEOUT_MAX = 3600
 
@@ -244,13 +250,16 @@ def _check_security_warnings(config: dict) -> list[ValidationError]:
             severity="warning",
         ))
 
-    # max_turns 过高警告
+    # max_turns 高于内置默认告警
     max_turns = runtime.get("max_turns")
-    if isinstance(max_turns, int) and max_turns > 50:
+    if isinstance(max_turns, int) and max_turns > MAX_TURNS_WARN_ABOVE:
         errors.append(ValidationError(
             path="runtime.max_turns",
             code="RESOURCE_WARNING",
-            message=f"单会话最大轮次 ({max_turns}) 较高，可能消耗大量 token",
+            message=(
+                f"单会话最大轮次 ({max_turns}) 高于内置默认 "
+                f"({MAX_TURNS_WARN_ABOVE})，可能消耗大量 token"
+            ),
             severity="warning",
         ))
 

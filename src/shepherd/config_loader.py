@@ -57,7 +57,14 @@ DEFAULT_CONFIG: dict = {
     },
     # ── 运行时默认值 ──
     "runtime": {
-        "max_turns": 20,
+        # 单会话最大轮次 · Max reasoning turns per session.
+        # 20 → 60（2026-09）：原值 20 是**测试期刻意压低**的，目的是控制 token 成本；
+        # 实测发现 20 步对稍长的任务偏低——执行到一半就因轮次耗尽被切断。放宽到 60，
+        # 与真实任务长度匹配。调整时机：最迟须在开源仓库公开前完成；若长任务压测顺利，
+        # 可进一步放宽到校验上限 MAX_TURNS_MAX（100，见 config_validator）。
+        # 本层保证始终提供该值（Profile 未显式配置时继承），Profile 级
+        # runtime.max_turns 优先级更高（三层合并：profile > shared > defaults）。
+        "max_turns": 60,
         "gateway_timeout": 600,
         "streaming": True,
         "clarify_timeout": 300,
@@ -120,6 +127,13 @@ DEFAULT_CONFIG: dict = {
         "tool_use_enforcement": "auto",
     },
 }
+
+
+# ── 派生常量 · Derived constants ─────────────────────────────
+# 内置默认轮次的单一真源 · Single source of truth for the built-in max turns.
+# 消费方（core/loop.py 的兜底值、config_validator.py 的告警阈值）一律引用本常量，
+# 不得各自硬编码数字：默认值调整时，兜底值与告警阈值自动跟随，不会各自漂移。
+DEFAULT_MAX_TURNS: int = DEFAULT_CONFIG["runtime"]["max_turns"]
 
 
 def _resolve_base_dir(base_dir: str | None) -> str:

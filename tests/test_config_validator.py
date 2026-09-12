@@ -1,0 +1,102 @@
+"""config_validator 单测 — 轮次边界与「过高」告警阈值。
+
+这些断言固定「默认轮次 60」相关的假设，防止默认值调整后阈值/边界漂移：
+- 合法区间边界 [MAX_TURNS_MIN, MAX_TURNS_MAX] = [1, 100]
+- 越界 / 类型非法 → error（VALUE_INVALID）
+- 「轮次过高」告警由内置默认推导：默认值本身不告警，高于默认才告警
+"""
+
+from __future__ import annotations
+
+from shepherd.config_loader import DEFAULT_CONFIG, DEFAULT_MAX_TURNS
+from shepherd.config_validator import (
+    MAX_TURNS_MAX,
+    MAX_TURNS_MIN,
+    MAX_TURNS_WARN_ABOVE,
+    validate_config,
+)
+
+
+def _cfg(max_turns=None, with_runtime: bool = True) -> dict:
+    """构造一份「除 max_turns 外全部合法」的配置。"""
+    cfg: dict = {
+        "profile": {"id": "tester", "name": "Tester"},
+        "model": {"default": "m1", "api_key_env": "TEST_KEY"},
+        "deployment": {"gateway_mode": "shared"},
+        "security": {"approval_mode": "smart"},
+    }
+    if with_runtime:
+        cfg["runtime"] = {}
+        if max_turns is not None:
+            cfg["runtime"]["max_turns"] = max_turns
+    return cfg
+
+
+def _max_turns_issues(cfg: dict) -> list:
+    """只取 runtime.max_turns 相关条目（其它字段的告警不干扰本用例）。"""
+    return [e for e in validate_config(cfg) if e.path == "runtime.max_turns"]
+
+
+# ── 常量与内置默认的关系 ──────────────────────────────────
+
+def test_warn_threshold_tracks_builtin_default():
+    """告警阈值必须由内置默认推导 —— 默认 60 时阈值即 60。
+
+    旧实现固定 >50：默认值放宽到 60 后会把默认配置本身判为「较高」，
+    导致所有未显式配置的 Profile 误报。
+    """
+    assert MAX_TURNS_WARN_ABOVE == DEFAULT_MAX_TURNS
+    assert DEFAULT_MAX_TURNS == DEFAULT_CONFIG["runtime"]["max_turns"]
+    assert MAX_TURNS_MIN < DEFAULT_MAX_TURNS <= MAX_TURNS_MAX
+    assert DEFAULT_MAX_TURNS <= MAX_TURNS_WARN_ABOVE
+
+
+# ── 边界：合法区间 ────────────────────────────────────────
+
+def test_min_and_max_bounds_are_valid():
+    """1 与 100 都是合法值（无 error）。"""
+    for value in (MAX_TURNS_MIN, MAX_TURNS_MAX):
+        issues = _max_turns_issues(_cfg(value))
+        assert [e for e in issues if e.severity == "error"] == [], value
+
+
+def test_below_min_and_above_max_rejected():
+    """越界值仍报错（0 与 101）。"""
+    for value in (MAX_TURNS_MIN - 1, MAX_TURNS_MAX + 1):
+        issues = _max_turns_issues(_cfg(value))
+        errors = [e for e in issues if e.severity == "error"]
+        assert errors, value
+        assert errors[0].code == "VALUE_INVALID"
+
+
+def test_non_int_rejected():
+    """类型非法（字符串 / 浮点）仍报错。
+
+    注：布尔不在用例内 —— Python 里 ``bool`` 是 ``int`` 子类，``isinstance(True, int)``
+    为真，故 ``max_turns: true`` 会被当作 1 接受。这是既有行为，本次不改（不属本任务范围）。
+    """
+    for value in ("sixty", 6.5):
+        issues = _max_turns_issues(_cfg(value))
+        assert [e for e in issues if e.severity == "error"], value
+
+
+def test_absent_max_turns_is_not_an_error():
+    """未配置 max_turns 不属于校验错误（由内置默认兜底）。"""
+    assert [e for e in _max_turns_issues(_cfg()) if e.severity == "error"] == []
+    assert _max_turns_issues(_cfg(with_runtime=False)) == []
+
+
+# ── 告警：高于内置默认才提示 ──────────────────────────────
+
+def test_default_value_does_not_warn():
+    """默认值本身不是异常配置 —— 不产生 RESOURCE_WARNING。"""
+    assert _max_turns_issues(_cfg(DEFAULT_MAX_TURNS)) == []
+
+
+def test_above_default_warns():
+    """显式高于默认才提示 token 风险。"""
+    issues = _max_turns_issues(_cfg(DEFAULT_MAX_TURNS + 1))
+    assert len(issues) == 1
+    assert issues[0].severity == "warning"
+    assert issues[0].code == "RESOURCE_WARNING"
+    assert str(DEFAULT_MAX_TURNS) in issues[0].message

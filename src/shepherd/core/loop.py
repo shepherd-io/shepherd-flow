@@ -28,6 +28,7 @@ from ..tools.db_query import db_query_tool
 from ..tools.skill_view import SKILL_VIEW_TOOL_DEF
 from ..tools.skills_list import SKILLS_LIST_TOOL_DEF
 from ..tools.skill_publish import SKILL_PUBLISH_TOOL_DEF
+from ..config_loader import DEFAULT_MAX_TURNS
 from .llm import LLM
 from ..gateway.status import APPROVAL_TOOLS, get_reporter
 
@@ -78,6 +79,28 @@ def _build_registry() -> ToolRegistry:
     return registry
 
 
+def resolve_max_turns(config: dict[str, Any]) -> int:
+    """解析生效的单会话最大轮次 · Resolve the effective max turns.
+
+    优先级 · Precedence:
+      1. ``config["runtime"]["max_turns"]`` —— 三层合并后的正式位置；
+         config_loader 保证始终提供该键，因此实际生效值就是它。
+      2. ``config["max_turns"]`` —— 历史顶层写法：手工构造的 config
+         （测试夹具）与 cron 任务级覆盖走这里。
+      3. ``DEFAULT_MAX_TURNS`` —— 兜底 = config_loader 内置默认（单一真源）。
+
+    旧实现的兜底值硬编码为 10，比内置默认（当时 20）更小：一旦走到兜底，
+    会话轮次会静默低于默认值 —— 正是「稍长的任务执行一半就被切断」的老问题。
+    现改为引用 ``DEFAULT_MAX_TURNS``，使兜底值、内置默认、校验阈值三者同源。
+    """
+    runtime = config.get("runtime")
+    if isinstance(runtime, dict) and runtime.get("max_turns") is not None:
+        return int(runtime["max_turns"])
+    if config.get("max_turns") is not None:
+        return int(config["max_turns"])
+    return DEFAULT_MAX_TURNS
+
+
 async def agent_loop(
     user_message: str,
     config: dict[str, Any],
@@ -93,7 +116,9 @@ async def agent_loop(
     """Run a multi-turn agent interaction with tool calling.
 
     Registers the built-in tools (read_file, write_file, terminal), then
-    loops up to ``config['max_turns']``, calling the LLM and executing any
+    loops up to the effective max turns —— resolved by
+    :func:`resolve_max_turns` (``runtime.max_turns`` → ``max_turns`` →
+    built-in default), calling the LLM and executing any
     tool calls the model returns.  When the model emits text without tool
     calls the loop stops and the text is returned.
 
@@ -103,6 +128,8 @@ async def agent_loop(
     Args:
         user_message: The user input read from stdin.
         config: Parsed config.yaml as a dict (model, base_url, max_turns, etc.).
+            The effective turn budget is read from ``runtime.max_turns`` with a
+            top-level ``max_turns`` fallback —— see :func:`resolve_max_turns`.
         registry: Optional ToolRegistry.  If not provided, a new one is
             created and populated with the built-in tools.
         loader: Optional SkillLoader pre-loaded with skills.  When provided,
@@ -173,7 +200,7 @@ async def agent_loop(
         {"role": "user", "content": [{"type": "text", "text": user_message}]},
     )
 
-    max_turns: int = config.get("runtime", {}).get("max_turns", config.get("max_turns", 10))
+    max_turns: int = resolve_max_turns(config)
     tool_counts: dict[str, int] = {}
     empty_input_strikes: dict[str, int] = {}  # 退避：连续空 input 计数
     empty_retry_used: bool = False  # 空返回一次性重试标记：一轮对话只重试一次
