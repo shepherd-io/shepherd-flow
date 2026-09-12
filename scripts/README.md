@@ -1,25 +1,60 @@
-# push 前红线复扫（scripts/prepush-redline-check.sh）
+# 红线复扫（scripts/prepush-redline-check.sh）
 
-`prepush-redline-check.sh` 扫描**未推送范围**，找出不该公开的内容
+`prepush-redline-check.sh` 扫描**未推送范围或未提交工作区**，找出不该公开的内容
 （凭据、平台真实长 ID、内部文档编号、团队实例名、本机绝对路径……）。
-命中即退出码 1，可挂到 git pre-push 钩子上直接阻断推送。
+命中即退出码 1 —— 作为 pre-push 钩子可直接阻断推送；工作区模式则用于**写文档时就检查**。
 
 ## 快速开始
 
+    # 未推送提交（默认；pre-push 门禁用法）
     bash scripts/prepush-redline-check.sh [repo-path] [base-ref]
+
+    # 未提交工作区: 已暂存 + 未暂存 + 未跟踪（「写文档即检查」用这个）
+    bash scripts/prepush-redline-check.sh --worktree [repo-path]
+
+    # 仅已暂存（index）
+    bash scripts/prepush-redline-check.sh --staged [repo-path]
+
+    # 全量: 未推送提交 + 未提交工作区
+    bash scripts/prepush-redline-check.sh --all [repo-path] [base-ref]
+
     bash scripts/prepush-redline-check.sh --selftest
     bash scripts/prepush-redline-check.sh --help
 
 - `repo-path` 默认 `.`；`base-ref` 默认 `origin/main`
-- 退出码: `0` 通过（可 push）；`1` 发现红线（禁止 push）；`2` 用法 / 环境错误
+- 退出码: `0` 通过；`1` 发现红线；`2` 用法 / 环境错误（所有范围一致）
 
-五步检查:
+## 扫描范围（scope）
+
+范围参数**互斥**（一次只能选一个，同时传两个 → 退出码 2）；输出中的步骤序号按所选范围动态编号。
+
+**默认（无范围参数）= 未推送提交 `BASE..HEAD`**（推送门禁语义，保持不变）:
 
 1. 未推送新增行（`git diff BASE..HEAD` 的 `+` 行）→ 通用层 + 私有层模式
 2. 未推送 commit message
 3. 工作区私有引用归属判定（逐行 `git blame`，区分已推送 / 未推送）
 4. 已推送历史 message 仅记录（不追溯）
 5. untracked 文件陷阱提醒（amend / rebase 时禁用 `git add -A`）
+
+**`--worktree` = 未提交工作区（已暂存 + 未暂存 + 未跟踪）**:
+
+1. 工作区改动扫描（`git diff --cached` + `git diff` + 未跟踪文件内容）
+2. 工作区私有引用归属判定
+3. untracked 文件陷阱提醒
+
+- 命中行逐行输出 `文件:行号:`，直接定位到要改的那一行
+- **适用场景: 写文档 / 写代码的当下就检查** —— 不等 commit、不等 push
+- `git diff` **不含 untracked**，未跟踪文件由 `git status --porcelain -z` 枚举后
+  逐个读取内容（`-z` 保证文件名含空格时不截断）；超过 `REDLINE_WT_MAX_BYTES`
+  （默认 1 MiB）的文件跳过并在 stderr 明确提示
+- 不需要 `base-ref`；基线不存在时「归属判定」步骤自动跳过（不静默，有 `[i]` 提示）
+
+**`--staged` = 仅已暂存（index）**: 只扫 `git diff --cached` —— 「准备提交什么就检查什么」
+
+**`--all` = 未推送提交 + 未提交工作区**: 上面两组步骤合并，用于 push 前最终确认
+
+⚠️ 默认范围**不含**未提交改动（这是刻意的：保持 pre-push 门禁语义不变）。
+**写文档时请显式加 `--worktree`** —— 否则「零命中」可能只是「没扫」。
 
 ## 词表分层
 
@@ -80,12 +115,19 @@
 
 退出码 1 会中止 push。团队协作可用 `git config core.hooksPath <dir>` 统一分发。
 
+钩子里**不要**加 `--worktree`（默认范围已够）: 门禁的职责是「拦住要推上去的内容」，
+而 `--worktree` 会把本地未提交的无关改动也算进来，容易造成误阻断。
+写文档时就检查属于**开发者的本地习惯**，用 `--worktree` 手动跑 —— 见
+[扫描范围（scope）](#扫描范围scope)。
+
 ## 自检
 
     bash scripts/prepush-redline-check.sh --selftest
 
 覆盖通用层样本（正 / 负）、私有层样本（临时 fixture）、分层正确性、豁免用例、
-示例模板可解析性。**改动脚本或词表后先跑自检**，再跑一次真实仓库扫描。
+示例模板可解析性、**工作区范围用例**（临时 git 仓库 fixture: 干净 / 未暂存 /
+未跟踪 / 已暂存 / 撤销后复跑 / 默认范围隔离 / `--staged`）。
+**改动脚本或词表后先跑自检**，再跑一次真实仓库扫描。
 
 ## 判定基准（v3）
 
@@ -131,6 +173,18 @@
 
 ### 扫描基线
 
-脚本以 `origin/main`（或指定 base-ref）为基线，只扫描**未推送范围**。
+默认范围下，脚本以 `origin/main`（或指定 base-ref）为基线，只扫描**未推送范围**。
 基线未更新时（例如刚 fetch 到新历史），结果可能包含已被基线覆盖的提交——
 **先 `git fetch` 再扫描**。
+
+`--worktree` / `--staged` **不用**基线；`--all` 同时跑两组（见
+[扫描范围（scope）](#扫描范围scope)）。
+
+### 新模式的坑（实测记录）
+
+- 默认范围的「零命中」**不等于**「扫过了」: 未提交改动不在范围内。
+  写文档时忘加 `--worktree` → 报零红线而实际根本没扫（本模式的立项原因）。
+- `git diff` **不含 untracked**: 只用 `git diff` 会漏掉新建的文件，
+  必须配 `git status --porcelain` 单独读文件内容。
+- 行号要按新侧（`+`）计数并让**上下文行也推进**，否则 hunk 里的行号会整体偏移
+  （自测用例已锁死这一点）。

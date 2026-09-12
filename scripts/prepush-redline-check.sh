@@ -3,11 +3,24 @@
 #
 # 用法:
 #   bash scripts/prepush-redline-check.sh [repo-path] [base-ref]
+#   bash scripts/prepush-redline-check.sh --worktree   [repo-path]
+#   bash scripts/prepush-redline-check.sh --staged     [repo-path]
+#   bash scripts/prepush-redline-check.sh --all        [repo-path] [base-ref]
 #   bash scripts/prepush-redline-check.sh --selftest
 #   bash scripts/prepush-redline-check.sh --help
-#     repo-path 默认 . ；base-ref 默认 origin/main
+#     repo-path 默认 . ；base-ref 默认 origin/main（--worktree / --staged 不需要 base-ref）
 #
-# 退出码: 0 = 通过（可 push）; 1 = 发现红线（禁止 push）; 2 = 用法/环境错误
+# ── 扫描范围（scope）─────────────────────────────────────────────────────
+#   默认（无范围参数）= 未推送提交（BASE..HEAD）—— 推送门禁语义，保持不变
+#     --worktree      = 未提交工作区：已暂存 + 未暂存 + 未跟踪
+#                       「写文档即检查」用这个：不等提交、不等 push 就能发现红线
+#     --staged        = 仅已暂存（index）
+#     --all           = 未推送提交 + 未提交工作区（全量）
+#   注意: `git diff` **不含 untracked**，未跟踪文件由 `git status --porcelain -z`
+#         枚举后逐个读取内容（超大文件跳过并提示；阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）
+#   范围参数互斥，同时传多个 -> 退出码 2；输出中的步骤序号按所选范围动态编号
+#
+# 退出码: 0 = 通过; 1 = 发现红线; 2 = 用法/环境错误（所有范围一致）
 #
 # ── 词表分层 ────────────────────────────────────────────────────────────
 # [通用层] 内置于本脚本，随仓库分发。只放「任何使用本框架的项目都可能踩的坑」：
@@ -46,16 +59,29 @@
 set -uo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
+SELF="$SCRIPT_DIR/$(basename -- "${BASH_SOURCE[0]}")"
 
 usage() {
   cat <<'USAGE'
 用法:
-  bash scripts/prepush-redline-check.sh [repo-path] [base-ref]
+  bash scripts/prepush-redline-check.sh [repo-path] [base-ref]    # 默认: 未推送提交
+  bash scripts/prepush-redline-check.sh --worktree [repo-path]    # 未提交工作区
+  bash scripts/prepush-redline-check.sh --staged   [repo-path]    # 仅已暂存
+  bash scripts/prepush-redline-check.sh --all    [repo-path] [base-ref]
   bash scripts/prepush-redline-check.sh --selftest
   bash scripts/prepush-redline-check.sh --help
 
   repo-path 默认 . ；base-ref 默认 origin/main
-  退出码: 0 = 通过（可 push）; 1 = 发现红线（禁止 push）; 2 = 用法/环境错误
+  退出码: 0 = 通过; 1 = 发现红线; 2 = 用法/环境错误
+
+扫描范围（scope，互斥，一次只能选一个）:
+  默认        未推送提交 BASE..HEAD —— 推送门禁语义，保持不变
+  --worktree  未提交工作区: 已暂存 + 未暂存 + 未跟踪
+              「写文档即检查」用这个: 不等提交、不等 push 就能发现红线
+  --staged    仅已暂存（index）
+  --all       未推送提交 + 未提交工作区（全量）
+  说明: git diff 不含 untracked，未跟踪文件单独读取内容（超大文件跳过并提示，
+        阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）。--worktree / --staged 不需要 base-ref。
 
 词表分层:
   通用层  内置于本脚本（凭据/长 ID/调试残留/绝对 home 路径/占位符白名单）
@@ -69,12 +95,30 @@ USAGE
 }
 
 MODE=scan
-case "${1:-}" in
-  -h|--help)  usage; exit 0 ;;
-  --selftest) MODE=selftest ;;
-esac
+SCOPE=committed            # committed | worktree | staged | all
+SCOPE_FLAGS=()             # 显式指定的范围参数（用于冲突检测）
+POS=()                     # 位置参数: repo-path base-ref
 
-REPO="${1:-.}"; BASE="${2:-origin/main}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)  usage; exit 0 ;;
+    --selftest) MODE=selftest ;;
+    --worktree) SCOPE=worktree; SCOPE_FLAGS+=(--worktree) ;;
+    --staged)   SCOPE=staged;   SCOPE_FLAGS+=(--staged) ;;
+    --all)      SCOPE=all;      SCOPE_FLAGS+=(--all) ;;
+    --)         shift; while [ "$#" -gt 0 ]; do POS+=("$1"); shift; done; break ;;
+    -*)         printf 'X 未知选项: %s（--help 查看用法）\n' "$1" >&2; exit 2 ;;
+    *)          POS+=("$1") ;;
+  esac
+  shift
+done
+
+if [ "${#SCOPE_FLAGS[@]}" -gt 1 ]; then
+  printf 'X 范围参数冲突: %s（一次只能指定一个）\n' "${SCOPE_FLAGS[*]}" >&2
+  exit 2
+fi
+
+REPO="${POS[0]:-.}"; BASE="${POS[1]:-origin/main}"
 
 # ═══ 通用层（内置，随仓库分发） ═════════════════════════════════════════
 # 占位符白名单: 形如示例值的字符串不算红线（按行过滤，故仅用于占位符）
@@ -134,12 +178,48 @@ count_waived() { # count_waived <文本> <正则> -> 被豁免行数
   printf '%s\n' "$t" | grep -E "$re" | grep -viE "$WP" | grep -cE "$RE_IGNORE" || true
 }
 
+# ═══ 工作区（未提交）扫描原语 ═══════════════════════════════════════════
+# 覆盖三部分: 已暂存（index）+ 未暂存（工作树）+ 未跟踪（untracked）
+# 注意: `git diff` 不含 untracked，未跟踪文件必须单独枚举并读取内容
+WT_MAX_BYTES="${REDLINE_WT_MAX_BYTES:-1048576}"   # 未跟踪文件读取上限（默认 1 MiB）
+
+# diff_added [git diff 参数...] -> 逐行 "文件:行号: 新增行内容"
+#   无参数 = 未暂存；--cached = 已暂存
+#   行号按新侧（+）计数: 新增行与上下文行都推进，删除行不推进
+diff_added() {
+  git diff "$@" 2>/dev/null | awk '
+    /^\+\+\+ / { f = $2; sub(/^b\//, "", f); ln = 0; next }
+    /^@@/      { if (match($0, /\+[0-9]+/)) { ln = substr($0, RSTART + 1, RLENGTH - 1) + 0 }; next }
+    /^\+/      { if (f != "" && f != "/dev/null") { printf "%s:%d: %s\n", f, ln, substr($0, 2) }; ln++ }
+    /^ /       { ln++ }
+  '
+}
+
+# untracked_added -> 逐行 "文件:行号: 内容"
+#   用 -z 解析，避免文件名含空格/特殊字符时被截断
+untracked_added() {
+  local entry xy f size
+  while IFS= read -r -d '' entry; do
+    xy="${entry:0:2}"
+    [ "$xy" = "??" ] || continue
+    f="${entry:3}"
+    [ -f "$f" ] || continue
+    size=$(wc -c < "$f" 2>/dev/null || printf '0')
+    if [ "${size:-0}" -gt "$WT_MAX_BYTES" ]; then
+      printf '[!] 跳过超大未跟踪文件（%s 字节 > %s）: %s\n' "$size" "$WT_MAX_BYTES" "$f" >&2
+      continue
+    fi
+    awk -v f="$f" '{ printf "%s:%d: %s\n", f, NR, $0 }' "$f"
+  done < <(git status --porcelain -z 2>/dev/null)
+}
+
 # ═══ 自测 ═══════════════════════════════════════════════════════════════
 run_selftest() {
   echo "=== 自测 (红线判定 v3 · 词表分层 + 豁免) ==="
   local SF=0 TMPD
-  ok()  { printf '  [ok] %s\n' "$1"; }
-  bad() { printf '  [X ] %s\n' "$1"; SF=1; }
+  T_OK=0; T_BAD=0
+  ok()  { printf '  [ok] %s\n' "$1"; T_OK=$((T_OK + 1)); }
+  bad() { printf '  [X ] %s\n' "$1"; T_BAD=$((T_BAD + 1)); SF=1; }
   hp()  { if printf '%s' "$2" | grep -qE "$($1)"; then ok "$3"; else bad "通用层漏检 $3: $2"; fi; }
   hn()  { if printf '%s' "$2" | grep -qE "$($1)"; then bad "通用层误报 $3: $2"; else ok "$3"; fi; }
 
@@ -219,12 +299,76 @@ run_selftest() {
     bad "缺少示例模板: $SCRIPT_DIR/redline-patterns.example"
   fi
 
+  # ── 工作区模式用例（临时 git 仓库 fixture，独立于本仓库状态） ──
+  # 私有词表用上面的 fixture（REDLINE_PRIVATE_PATTERNS 覆盖），保证与真实词表解耦
+  local WR out rc
+  WR=$(mktemp -d 2>/dev/null) || WR="/tmp/redline-selftest-wt-$$"
+  mkdir -p "$WR/docs"
+  if git -C "$WR" init -q >/dev/null 2>&1 \
+     && git -C "$WR" config user.email selftest@invalid.local \
+     && git -C "$WR" config user.name selftest \
+     && printf 'base\n' > "$WR/docs/tracked.md" \
+     && git -C "$WR" add docs/tracked.md >/dev/null 2>&1 \
+     && git -C "$WR" commit -qm init >/dev/null 2>&1; then
+    local INJ='引用 acme-internal-codename 第2节'   # 命中私有层「示例内部代号」
+
+    # 断言: 在 fixture 上跑脚本。用法: wt_expect <期望退出码> <说明> <期望输出正则|-> <脚本参数...>
+    wt_expect() {
+      local exp="$1" what="$2" want="$3"
+      shift 3
+      out=$(REDLINE_PRIVATE_PATTERNS="$TMPD/priv.patterns" bash "$SELF" "$@" 2>&1); rc=$?
+      if [ "$rc" -ne "$exp" ]; then bad "$what（期望退出码 $exp，实际 $rc）"; return; fi
+      if [ "$want" != "-" ] && ! printf '%s' "$out" | grep -qE "$want"; then
+        bad "$what（退出码 $exp 正确，但输出未指明 $want）"; return
+      fi
+      ok "$what"
+    }
+
+    # (a) 阴性对照: 干净工作区 -> 0
+    wt_expect 0 '工作区模式: 干净工作区 -> 退出码 0' - --worktree "$WR"
+
+    # (b) 已追踪文件「未暂存」注入 -> 1，且逐行输出指明文件与行号（行号为文件真实行号）
+    printf '%s\n' "$INJ" >> "$WR/docs/tracked.md"
+    wt_expect 1 '工作区模式: 未暂存改动注入红线 -> 退出码 1 且指明文件:行号' 'docs/tracked\.md:2:' --worktree "$WR"
+
+    # (c) 「未跟踪」新文件注入 -> 1（git diff 不含 untracked，单独读取才算覆盖）
+    git -C "$WR" checkout -q -- docs/tracked.md
+    printf '%s\n' "$INJ" > "$WR/docs/untracked-new.md"
+    wt_expect 1 '工作区模式: 未跟踪新文件注入红线 -> 退出码 1 且指明文件:行号' 'untracked-new\.md:1:' --worktree "$WR"
+
+    # (d) 「已暂存」新文件注入 -> 1（此时工作树 == index，`git diff` 为空，只有 index 有内容）
+    rm -f "$WR/docs/untracked-new.md"
+    printf '%s\n' "$INJ" > "$WR/docs/staged-new.md"
+    git -C "$WR" add docs/staged-new.md >/dev/null 2>&1
+    wt_expect 1 '工作区模式: 已暂存新文件注入红线 -> 退出码 1 且指明文件:行号' 'staged-new\.md:1:' --worktree "$WR"
+
+    # (e) 撤销全部注入 -> 复跑 0（复原能力对照）
+    git -C "$WR" rm -q --cached docs/staged-new.md >/dev/null 2>&1
+    rm -f "$WR/docs/staged-new.md"
+    wt_expect 0 '工作区模式: 撤销注入后复跑 -> 退出码 0' - --worktree "$WR"
+
+    # (f) 范围隔离对照: 默认（未推送提交）模式不得因工作区改动而命中
+    printf '%s\n' "$INJ" >> "$WR/docs/tracked.md"
+    out=$(REDLINE_PRIVATE_PATTERNS="$TMPD/priv.patterns" bash "$SELF" "$WR" HEAD 2>&1); rc=$?
+    if [ "$rc" -eq 0 ]; then ok '范围隔离: 默认模式只扫未推送提交，不受工作区注入影响'
+    else bad "范围隔离失效: 默认模式被工作区改动命中（退出码 $rc）"; fi
+
+    # (g) --staged 范围: 仅扫 index
+    git -C "$WR" add docs/tracked.md >/dev/null 2>&1
+    wt_expect 1 '--staged 范围: 命中已暂存红线并指明文件:行号' 'docs/tracked\.md:2:' --staged "$WR"
+    git -C "$WR" reset -q >/dev/null 2>&1
+    git -C "$WR" checkout -q -- docs/tracked.md
+  else
+    bad '临时 git 仓库 fixture 创建失败（工作区模式用例无法运行）'
+  fi
+  rm -rf "$WR"
+
   rm -rf "$TMPD"
   if [ "$SF" -eq 0 ]; then
-    echo "=== 自测通过: 通用层 16/16, 私有层 3/3, 分层 1/1, 豁免 4/4, 模板 1/1 ==="
+    echo "=== 自测通过: 共 ${T_OK} 项（通用层样本 / 私有层样本 / 分层正确性 / 豁免 / 模板 / 工作区范围）==="
     return 0
   fi
-  echo "=== 自测失败: 词表或豁免不达标，禁止用于 push 判定 ==="
+  echo "=== 自测失败: ${T_BAD} 项不达标（通过 ${T_OK} 项），词表或范围逻辑不达标，禁止用于判定 ==="
   return 1
 }
 
@@ -235,17 +379,40 @@ fi
 
 # ═══ 主流程 ═════════════════════════════════════════════════════════════
 cd "$REPO" 2>/dev/null || { echo "X 目录不存在: $REPO"; exit 2; }
-git rev-parse --verify "$BASE" >/dev/null 2>&1 || { echo "X 基线不存在: $BASE"; exit 2; }
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "X 不是 git 仓库: $REPO"; exit 2; }
+
+# 范围决定需要哪些前置条件:
+#   committed / all -> 需要基线（未推送范围扫描）
+#   worktree / staged -> 不需要基线（基线只用于归属判定，缺失时该步自动跳过）
+NEED_BASE=0
+case "$SCOPE" in committed|all) NEED_BASE=1 ;; esac
+if [ "$NEED_BASE" -eq 1 ] && ! git rev-parse --verify "$BASE" >/dev/null 2>&1; then
+  echo "X 基线不存在: $BASE"; exit 2
+fi
 
 PRIV_FILE="${REDLINE_PRIVATE_PATTERNS:-$SCRIPT_DIR/redline-private.patterns}"
 if load_patterns_file "$PRIV_FILE" 1; then :; fi
 
 hit=0; warn=0; WAIVED_TOTAL=0
 
-echo "=== push 前红线复扫（词表分层版）==="
+case "$SCOPE" in
+  committed) TITLE="push 前红线复扫（词表分层版）"
+             SCOPE_DESC="未推送提交（BASE..HEAD；push 门禁，默认）" ;;
+  worktree)  TITLE="红线预扫 · 未提交工作区（词表分层版）"
+             SCOPE_DESC="未提交工作区（已暂存 + 未暂存 + 未跟踪）" ;;
+  staged)    TITLE="红线预扫 · 已暂存（词表分层版）"
+             SCOPE_DESC="已暂存（index）" ;;
+  all)       TITLE="红线复扫 · 全量（词表分层版）"
+             SCOPE_DESC="未推送提交 + 未提交工作区" ;;
+esac
+
+echo "=== ${TITLE} ==="
 echo "仓库: $(git rev-parse --show-toplevel)"
-echo "基线: ${BASE} ($(git rev-parse --short "$BASE"))"
-echo "待推送提交: $(git rev-list --count "${BASE}..HEAD") 个"
+echo "范围: ${SCOPE_DESC}"
+if [ "$NEED_BASE" -eq 1 ]; then
+  echo "基线: ${BASE} ($(git rev-parse --short "$BASE"))"
+  echo "待推送提交: $(git rev-list --count "${BASE}..HEAD") 个"
+fi
 echo "工作区未提交: $(git status --porcelain | wc -l) 项"
 if [ "${#PRIV_PATS[@]}" -eq 0 ]; then
   echo "[i] 未加载私有词表，仅运行通用规则"
@@ -256,10 +423,16 @@ else
 fi
 echo
 
-# scan <标签> <文本> <正则>：命中行输出（占位符过滤 + redline-ignore 豁免）
+# scan <标签> <文本> <正则> [已定位:0|1]
+#   已定位=1 表示文本自带 `文件:行号:` 前缀（工作区扫描），不再叠加聚合行号
+# 命中行输出（占位符过滤 + redline-ignore 豁免）
 scan() {
-  local label="$1" text="$2" re="$3" m w k
-  m=$(printf '%s\n' "$text" | grep -nE "$re" | grep -viE "$WP" || true)
+  local label="$1" text="$2" re="$3" located="${4:-0}" m w k
+  if [ "$located" -eq 1 ]; then
+    m=$(printf '%s\n' "$text" | grep -E "$re" | grep -viE "$WP" || true)
+  else
+    m=$(printf '%s\n' "$text" | grep -nE "$re" | grep -viE "$WP" || true)
+  fi
   if [ -z "$m" ]; then echo "  [ok] $label 零命中"; return; fi
   w=$(printf '%s\n' "$m" | grep -cE "$RE_IGNORE" || true)
   k=$(printf '%s\n' "$m" | grep -vE "$RE_IGNORE" || true)
@@ -273,33 +446,64 @@ scan() {
   [ "${w:-0}" -gt 0 ] && echo "      （另有 ${w} 行被 line-ignore 豁免，已跳过）"
   hit=1
 }
-scan_private() {  # scan_private <文本>
+scan_private() {  # scan_private <文本> [已定位]
   local i
-  for i in "${!PRIV_PATS[@]}"; do scan "${PRIV_LABELS[$i]}" "$1" "${PRIV_PATS[$i]}"; done
+  for i in "${!PRIV_PATS[@]}"; do scan "${PRIV_LABELS[$i]}" "$1" "${PRIV_PATS[$i]}" "${2:-0}"; done
 }
 
-echo "--- [1/5] 未推送新增行扫描 (git diff ${BASE}..HEAD '+') ---"
-ADDED=$(git diff "${BASE}..HEAD" | grep -E '^\+' | grep -vE '^\+\+\+')
-scan "硬编码密钥"  "$ADDED" "$(pat_secret)"
-scan "平台长ID"    "$ADDED" "$(pat_id)"
-scan "调试残留"    "$ADDED" "$(pat_dbg)"
-scan "绝对路径"    "$ADDED" "$(pat_path)"
-scan_private       "$ADDED"
-echo
+# 通用层 4 类 + 私有层全部模式（步骤 1 / 2 与工作区扫描共用）
+scan_common() {  # scan_common <文本> [已定位]
+  local loc="${2:-0}"
+  scan "硬编码密钥" "$1" "$(pat_secret)" "$loc"
+  scan "平台长ID"   "$1" "$(pat_id)"     "$loc"
+  scan "调试残留"   "$1" "$(pat_dbg)"    "$loc"
+  scan "绝对路径"   "$1" "$(pat_path)"   "$loc"
+  scan_private      "$1" "$loc"
+}
 
-echo "--- [2/5] 未推送 commit message 扫描 ---"
-MSGS=$(git log "${BASE}..HEAD" --format='@@%h %s%n%b')
-scan "硬编码密钥"  "$MSGS" "$(pat_secret)"
-scan "平台长ID"    "$MSGS" "$(pat_id)"
-scan "调试残留"    "$MSGS" "$(pat_dbg)"
-scan "绝对路径"    "$MSGS" "$(pat_path)"
-scan_private       "$MSGS"
-echo
+# ── 各步骤（$1 = 当前序号，$2 = 步骤总数）───────────────────────────────
+step_committed_added() {   # 未推送提交的新增行
+  echo "--- [$1/$2] 未推送新增行扫描 (git diff ${BASE}..HEAD '+') ---"
+  local ADDED
+  ADDED=$(git diff "${BASE}..HEAD" | grep -E '^\+' | grep -vE '^\+\+\+')
+  scan_common "$ADDED"
+  echo
+}
 
-echo "--- [3/5] 工作区私有引用归属判定 (pushed / unpushed) ---"
-if [ "${#BLAME_PATS[@]}" -eq 0 ]; then
-  echo "  [i] 无归属判定模式（私有词表中以 @ 开头的标签），本步跳过"
-else
+step_committed_msgs() {    # 未推送 commit message
+  echo "--- [$1/$2] 未推送 commit message 扫描 ---"
+  local MSGS
+  MSGS=$(git log "${BASE}..HEAD" --format='@@%h %s%n%b')
+  scan_common "$MSGS"
+  echo
+}
+
+step_worktree_changes() {  # 未提交工作区: 已暂存 + 未暂存 + 未跟踪
+  echo "--- [$1/$2] 未提交工作区扫描 (已暂存 + 未暂存 + 未跟踪) ---"
+  local ADDED
+  ADDED=$( { diff_added --cached; diff_added; untracked_added; } )
+  scan_common "$ADDED" 1     # 文本自带 文件:行号 前缀
+  echo
+}
+
+step_staged_changes() {    # 仅已暂存（index）
+  echo "--- [$1/$2] 已暂存（index）扫描 (git diff --cached) ---"
+  local ADDED
+  ADDED=$(diff_added --cached)
+  scan_common "$ADDED" 1     # 文本自带 文件:行号 前缀
+  echo
+}
+
+step_worktree_blame() {    # 工作区私有引用归属判定（逐行 git blame）
+  echo "--- [$1/$2] 工作区私有引用归属判定 (pushed / unpushed) ---"
+  if [ "${#BLAME_PATS[@]}" -eq 0 ]; then
+    echo "  [i] 无归属判定模式（私有词表中以 @ 开头的标签），本步跳过"
+    echo; return
+  fi
+  if ! git rev-parse --verify "$BASE" >/dev/null 2>&1; then
+    echo "  [i] 基线 ${BASE} 不存在（未 fetch / 本地无该引用），本步跳过 —— 判定仅依据内容扫描"
+    echo; return
+  fi
   GDIRS=(); for d in src tests scripts; do [ -d "$d" ] && GDIRS+=("$d"); done
   [ "${#GDIRS[@]}" -eq 0 ] && GDIRS=(.)
   wt_waived=0; any=0
@@ -328,28 +532,54 @@ else
   else
     [ "$wt_waived" -gt 0 ] && echo "      （另有 ${wt_waived} 处工作区命中被豁免，已跳过）"
   fi
-fi
-echo
+  echo
+}
 
-echo "--- [4/5] 已推送历史 message 记录（不追溯，仅记录）---"
-out=$(git log "$BASE" --format='@@%h %s' | grep -nE "$(pat_id)" | grep -viE "$WP" | grep -vE "$RE_IGNORE" || true)
-if [ -n "$out" ]; then printf '%s\n' "$out" | sed 's/^/  [历史记录] /'; else echo "  零命中"; fi
-echo
+step_hist_msgs() {         # 已推送历史 message（不追溯，仅记录）
+  echo "--- [$1/$2] 已推送历史 message 记录（不追溯，仅记录）---"
+  local out
+  out=$(git log "$BASE" --format='@@%h %s' | grep -nE "$(pat_id)" | grep -viE "$WP" | grep -vE "$RE_IGNORE" || true)
+  if [ -n "$out" ]; then printf '%s\n' "$out" | sed 's/^/  [历史记录] /'; else echo "  零命中"; fi
+  echo
+}
 
-echo "--- [5/5] untracked 文件陷阱（git add -A 会误纳进 amend）---"
-UT=$(git status --porcelain | awk '/^\?\?/{print $2}')
-if [ -n "$UT" ]; then
-  echo "  [!] 存在 untracked 文件：amend/rebase 时禁用 git add -A，改用 git add <具体文件>"
-  printf '%s\n' "$UT" | sed 's/^/      /'; warn=1
-else
-  echo "  [ok] 无 untracked 文件"
-fi
-echo
+step_untracked_trap() {    # untracked 文件陷阱提醒（amend / rebase）
+  echo "--- [$1/$2] untracked 文件陷阱（git add -A 会误纳进 amend）---"
+  local UT
+  UT=$(git status --porcelain | awk '/^\?\?/{print $2}')
+  if [ -n "$UT" ]; then
+    echo "  [!] 存在 untracked 文件：amend/rebase 时禁用 git add -A，改用 git add <具体文件>"
+    printf '%s\n' "$UT" | sed 's/^/      /'; warn=1
+  else
+    echo "  [ok] 无 untracked 文件"
+  fi
+  echo
+}
+
+# ── 步骤编排: 按范围选择步骤，序号动态计算 ──────────────────────────────
+# committed 范围的步骤与顺序与旧版完全一致（门禁输出不变）
+case "$SCOPE" in
+  committed) STEPS=(committed_added committed_msgs worktree_blame hist_msgs untracked_trap) ;;
+  worktree)  STEPS=(worktree_changes worktree_blame untracked_trap) ;;
+  staged)    STEPS=(staged_changes) ;;
+  all)       STEPS=(committed_added committed_msgs worktree_changes worktree_blame hist_msgs untracked_trap) ;;
+esac
+TOTAL=${#STEPS[@]}; idx=0
+for st in "${STEPS[@]}"; do
+  idx=$((idx + 1))
+  "step_${st}" "$idx" "$TOTAL"
+done
 
 if [ "$hit" -eq 1 ]; then
-  echo "=== 结论: 发现红线 -> 禁止 push；按「去内部编号、保留语义」重写进原始提交 ==="
+  case "$SCOPE" in
+    committed) echo "=== 结论: 发现红线 -> 禁止 push；按「去内部编号、保留语义」重写进原始提交 ===" ;;
+    *)         echo "=== 结论: 发现红线 -> 禁止提交 / push；按「去内部编号、保留语义」改写后复扫 ===" ;;
+  esac
   [ "$WAIVED_TOTAL" -gt 0 ] && echo "豁免 ${WAIVED_TOTAL} 行（已跳过）"
   exit 1
 fi
-echo "=== 结论: 零红线 ✅ (untracked 提醒=${warn}, 豁免 ${WAIVED_TOTAL} 行（已跳过）) ==="
+case "$SCOPE" in
+  committed) echo "=== 结论: 零红线 ✅ (untracked 提醒=${warn}, 豁免 ${WAIVED_TOTAL} 行（已跳过）) ===" ;;
+  *)         echo "=== 结论: 零红线 ✅ (范围=${SCOPE_DESC}, untracked 提醒=${warn}, 豁免 ${WAIVED_TOTAL} 行（已跳过）) ===" ;;
+esac
 exit 0
