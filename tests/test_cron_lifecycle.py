@@ -30,17 +30,26 @@ from shepherd.migration_runner import MigrationRunner
 TS = "%Y-%m-%d %H:%M:%S"
 FRAMEWORK_ROOT = Path(S.__file__).resolve().parents[3]
 
+# 默认归属智能体（§三：所有任务含纯脚本都必须绑定归属）
+TEST_OWNER = "test-owner"
+
 
 # ── fixtures ──────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
 def _isolated_dbs(monkeypatch, tmp_path):
-    """每例一个独立的 runtime.db / memory.db —— 绝不碰生产数据。"""
+    """每例一个独立的 runtime.db / memory.db —— 绝不碰生产数据。
+
+    同时造一个归属智能体 profile（§三 3.1：所有任务含纯脚本都必须绑定归属）：
+    LLM/凭据/技能都从该 profile 目录解析，脚本执行环境也按它重建。
+    """
     runtime = tmp_path / "runtime.db"
     memory = tmp_path / "memory.db"
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
     monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", str(runtime))
     monkeypatch.setenv("SHEPHERD_DB_PATH", str(memory))
+    monkeypatch.setenv("SHEPHERD_PROFILE", TEST_OWNER)
+    _make_profile(tmp_path, TEST_OWNER)
     # memory.db 走版本化迁移（生产 memory.db 同构，backup / curator 才有意义）
     MigrationRunner(
         db_path=str(memory),
@@ -68,6 +77,22 @@ def _isolated_dbs(monkeypatch, tmp_path):
     conn.close()
     S.ensure_schema()
     return {"runtime": runtime, "memory": memory}
+
+
+def _make_profile(home, profile_id: str, *, chat_id: str = "", model: str = "") -> None:
+    """在 ``<home>/profiles/<id>/`` 造一个可被归属解析加载的 profile。"""
+    import yaml
+
+    pdir = Path(home) / "profiles" / profile_id
+    (pdir / "skills").mkdir(parents=True, exist_ok=True)
+    cfg = {"deployment": {}, "model": {"default": model or f"{profile_id}-model"}}
+    if chat_id:
+        cfg["deployment"]["home_channel"] = {"feishu_chat_id": chat_id}
+    (pdir / "profile.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    (pdir / "profile.env").write_text(
+        f"{profile_id.upper().replace('-', '_')}_API_KEY=key-for-{profile_id}\n",
+        encoding="utf-8",
+    )
 
 
 def _fmt(dt: datetime) -> str:
@@ -302,8 +327,8 @@ class TestLifecycleStates:
         assert r["zombies"] == 0 and r["executed"] == 0
 
     async def test_consecutive_failures_suspend_job(self):
-        """连续失败达阈值 → 自动暂停，不再每周期重试。"""
-        S.create_job(job_id="failing", name="注定失败", schedule="* * * * *", job_type="agent")
+        """连续失败达阈值 → 自动暂停，不再每周期重试（并升级给人，见 test_cron_delegation）。"""
+        _script_job("failing", command="exit 1")
         sched = S.CronScheduler(check_interval=1, owner="host:1", max_consecutive_failures=3)
 
         for _ in range(3):
@@ -352,7 +377,7 @@ class TestLifecycleStates:
 
     def test_profile_lifecycle_hooks_use_suspended(self):
         """归属智能体停用 → 名下任务进入 suspended（不是历史写法 paused）。"""
-        _script_job("owned", profile="agent-x")
+        _script_job("owned", owner="agent-x", created_by="cli:tester")
         sched = S.CronScheduler()
         sched.on_profile_suspended("agent-x")
         assert S.get_job("owned")["status"] == "suspended"
@@ -396,24 +421,39 @@ class TestExecutors:
         _script_job("empty")
         with S._tx() as conn:
             conn.execute("UPDATE cron_jobs SET command = NULL WHERE id = 'empty'")
-        result = await S.CronScheduler()._run_job_type(S.get_job("empty"))
+        result = await S.CronScheduler()._run_declared(S.get_job("empty"))
         assert result["status"] == "error"
 
-    async def test_agent_job_type_reports_not_implemented(self):
-        """``agent`` 执行体未实现 → 明确失败（设计明确「不得记 success」）。"""
-        S.create_job(job_id="agent-job", name="智能体任务", schedule="* * * * *", job_type="agent")
+    async def test_agent_participation_invokes_agent_segment(self):
+        """agent 参与程度 → 交给智能体接管环节（归属环境，隔离实例）。
+
+        真实 LLM 路径由 test_cron_delegation.py 覆盖（注入 runner 断言归属环境）；
+        这里注入一个会失败的 runner，验证链路走到智能体段且失败明确记 error。
+        """
+        S.create_job(
+            job_id="agent-job", name="智能体任务", schedule="* * * * *",
+            job_type="agent", prompt="做点事", agent_segment="全流程",
+            owner=TEST_OWNER,
+        )
+        seen: dict = {}
+
+        async def _boom(job, handoff=None):
+            seen["job"] = job["id"]
+            raise RuntimeError("runner exploded")
+
         _set_due("agent-job")
-        await S.CronScheduler(owner="host:1").tick()
+        await S.CronScheduler(owner="host:1", agent_runner=_boom).tick()
         log = _run_log("agent-job")[0]
+        assert seen["job"] == "agent-job"
         assert log["status"] == "error"
-        assert "尚未实现" in (log["error"] or "")
+        assert "runner exploded" in (log["error"] or "")
 
     async def test_unknown_job_type_is_error(self):
         S.create_job(job_id="weird", name="怪类型", schedule="* * * * *", job_type="script",
                      command="echo x")
         with S._tx() as conn:
             conn.execute("UPDATE cron_jobs SET job_type = 'mystery' WHERE id = 'weird'")
-        result = await S.CronScheduler()._run_job_type(S.get_job("weird"))
+        result = await S.CronScheduler()._run_declared(S.get_job("weird"))
         assert result["status"] == "error"
         assert "unknown" in result["reason"].lower()
 

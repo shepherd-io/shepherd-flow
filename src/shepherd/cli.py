@@ -95,16 +95,88 @@ def _parse_args():
     cron_create.add_argument("--schedule", required=True, help="Cron expression (5 or 6 fields)")
     cron_create.add_argument(
         "--type", dest="job_type", default="script",
-        help="Executor type: script | curator | backup | cleanup | agent (default: script)",
+        help="Executor: script | hybrid | curator | backup | cleanup | agent (default: script)",
     )
     cron_create.add_argument("--id", dest="job_id", default=None, help="Job ID (default: generated)")
-    cron_create.add_argument("--profile", default=None, help="Owning agent profile")
+    cron_create.add_argument(
+        "--owner", default=None,
+        help="归属智能体 · Owning agent profile (mandatory for every job; "
+             "defaults to $SHEPHERD_PROFILE)",
+    )
+    cron_create.add_argument(
+        "--created-by", dest="created_by", default=None,
+        help="创建者 · Creator identity: agent:<profile> | cli:<user> | system",
+    )
+    cron_create.add_argument(
+        "--participation", default=None,
+        help="参与程度 · Participation: script | hybrid | agent (default inferred from --type)",
+    )
+    cron_create.add_argument(
+        "--agent-segment", dest="agent_segment", default=None,
+        help="智能体接管环节 · Segment the agent takes over (mandatory when participation≠script)",
+    )
+    cron_create.add_argument(
+        "--handoff-format", dest="handoff_format", default=None,
+        help="交接物格式 · Handoff artifact format: json | text (hybrid jobs)",
+    )
+    cron_create.add_argument(
+        "--delivery-target", dest="delivery_target", default="home",
+        help="结果投递目标 · home (default) | origin | feishu:<chat_id> | flute:<agent>",
+    )
+    cron_create.add_argument(
+        "--origin", default=None,
+        help="创建时所在会话 · Origin session for --delivery-target origin",
+    )
+    cron_create.add_argument(
+        "--reaction", default="on_failure",
+        help="反应策略 · Reaction: always | on_failure (default) | never",
+    )
+    cron_create.add_argument(
+        "--wake-budget", dest="wake_budget", type=int, default=None,
+        help="唤醒频率上限（次/小时）· Wake budget per hour (default: 6)",
+    )
     cron_create.add_argument("--command", dest="script_command", default=None,
-                             help="Shell command (script jobs)")
+                             help="Shell command (script part of a script/hybrid job)")
     cron_create.add_argument("--prompt", default=None, help="Prompt text (agent jobs)")
     cron_create.add_argument("--skills", default=None, help="Comma-separated skills")
     cron_create.add_argument("--max-runs", type=int, default=None, help="Max executions (then disabled)")
     cron_create.add_argument("--timeout", type=int, default=600, help="Per-run timeout seconds")
+    cron_create.add_argument("--reason", default=None,
+                             help="变更原因 · Reason recorded in the change audit trail")
+
+    # update —— 任务定义变更（留痕：谁改的 / 何时 / 改了什么 / 为什么）
+    cron_update = cron_sub.add_parser("update", help="Update a cron job definition (audited)")
+    cron_update.add_argument("job_id", help="Job ID")
+    cron_update.add_argument("--name", default=None)
+    cron_update.add_argument("--schedule", default=None)
+    cron_update.add_argument("--command", dest="script_command", default=None)
+    cron_update.add_argument("--prompt", default=None)
+    cron_update.add_argument("--skills", default=None)
+    cron_update.add_argument("--max-runs", dest="max_runs", type=int, default=None)
+    cron_update.add_argument("--timeout", dest="timeout", type=int, default=None)
+    cron_update.add_argument("--participation", default=None)
+    cron_update.add_argument("--agent-segment", dest="agent_segment", default=None)
+    cron_update.add_argument("--handoff-format", dest="handoff_format", default=None)
+    cron_update.add_argument("--delivery-target", dest="delivery_target", default=None)
+    cron_update.add_argument("--origin", default=None)
+    cron_update.add_argument("--reaction", default=None)
+    cron_update.add_argument("--wake-budget", dest="wake_budget", type=int, default=None)
+    cron_update.add_argument("--by", dest="changed_by", default=None,
+                             help="变更者 · Who changed it (default: $SHEPHERD_PROFILE / cli)")
+    cron_update.add_argument("--reason", required=True,
+                             help="变更原因 · Why (mandatory — the audit trail needs a reason)")
+
+    # audit —— 任务定义变更审计
+    cron_audit = cron_sub.add_parser("audit", help="Show the job-definition change audit trail")
+    cron_audit.add_argument("job_id", nargs="?", default=None, help="Job ID (omit for all)")
+    cron_audit.add_argument("--limit", type=int, default=100)
+
+    # wakes —— 唤醒收件箱（结果投递给归属智能体）
+    cron_wakes = cron_sub.add_parser("wakes", help="Show the owner wake inbox (results)")
+    cron_wakes.add_argument("--owner", default=None, help="Filter by owning agent profile")
+    cron_wakes.add_argument("--limit", type=int, default=20)
+    cron_wakes.add_argument("--pending", action="store_true",
+                            help="Only un-consumed wakes")
 
     for _action, _help in (("enable", "Enable a cron job"),
                            ("disable", "Disable a cron job"),
@@ -112,6 +184,12 @@ def _parse_args():
                            ("run-once", "Execute a cron job immediately, once")):
         _p = cron_sub.add_parser(_action, help=_help)
         _p.add_argument("job_id", help="Job ID")
+        if _action != "run-once":
+            _p.add_argument("--by", dest="changed_by", default=None,
+                            help="操作者 · Who did it (default: $SHEPHERD_PROFILE / cli)")
+    for _p in (cron_sub.choices["disable"], cron_sub.choices["enable"],
+               cron_sub.choices["remove"]):
+        _p.add_argument("--reason", default=None, help="变更原因 · Reason for the audit trail")
 
     # inventory subcommand — framework-inventory.md 生成器（代码的派生物）
     inv_parser = subparsers.add_parser(
@@ -134,7 +212,7 @@ def _parse_args():
 
 
 def _handle_cron(args) -> int:
-    """cron 子命令 —— 任务的创建、列出、启用、停用、移除、立即执行一次。
+    """cron 子命令 —— 任务的创建、列出、修改、启用、停用、移除、立即执行一次、审计。
 
     退出码 · Exit codes:
       0 成功 / 1 未找到或执行失败 / 2 参数或表达式非法（**不入库**）
@@ -143,7 +221,11 @@ def _handle_cron(args) -> int:
 
     action = getattr(args, "cron_action", None)
     if action is None:
-        print("Error: missing cron action (list|show|create|enable|disable|remove|run-once)", file=sys.stderr)
+        print(
+            "Error: missing cron action "
+            "(list|show|create|update|enable|disable|remove|run-once|audit|wakes)",
+            file=sys.stderr,
+        )
         return 2
 
     if action == "list":
@@ -177,23 +259,107 @@ def _handle_cron(args) -> int:
                 name=args.name,
                 schedule=args.schedule,
                 job_type=args.job_type,
-                profile=args.profile,
+                owner=args.owner,
+                created_by=args.created_by,
+                participation=args.participation,
+                agent_segment=args.agent_segment,
+                handoff_format=args.handoff_format,
+                delivery_target=args.delivery_target,
+                origin=args.origin,
+                reaction=args.reaction,
+                wake_budget_per_hour=args.wake_budget,
                 command=args.script_command,
                 prompt=args.prompt,
                 skills=args.skills,
                 max_runs=args.max_runs,
                 timeout_seconds=args.timeout,
+                reason=args.reason,
             )
         except cron_mod.CronError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-        print(f"Created cron job {job['id']} ({job['job_type']}, {job['schedule']}) — next run: {job['next_run_at']}")
+        print(
+            f"Created cron job {job['id']} ({job['job_type']}/{job['participation']}, "
+            f"owner={job['owner']}, {job['schedule']}) — next run: {job['next_run_at']}"
+        )
+        return 0
+
+    if action == "update":
+        changes = {
+            "name": args.name,
+            "schedule": args.schedule,
+            "command": args.script_command,
+            "prompt": args.prompt,
+            "skills": args.skills,
+            "max_runs": args.max_runs,
+            "timeout_seconds": args.timeout,
+            "participation": args.participation,
+            "agent_segment": args.agent_segment,
+            "handoff_format": args.handoff_format,
+            "delivery_target": args.delivery_target,
+            "origin": args.origin,
+            "reaction": args.reaction,
+            "wake_budget_per_hour": args.wake_budget,
+        }
+        changes = {k: v for k, v in changes.items() if v is not None}
+        if not changes:
+            print("Error: 未提供任何变更 · no changes given", file=sys.stderr)
+            return 2
+        try:
+            job = cron_mod.update_job(
+                args.job_id, changes,
+                changed_by=args.changed_by or cron_mod._normalize_created_by(None),
+                reason=args.reason,
+            )
+        except cron_mod.CronError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(f"Updated cron job {job['id']}: {', '.join(sorted(changes))} (audited)")
+        return 0
+
+    if action == "audit":
+        rows = cron_mod.audit_trail(args.job_id, limit=args.limit)
+        if not rows:
+            print("(no audit records)")
+            return 0
+        for row in rows:
+            print(
+                f"  {row['changed_at']}  {row['job_id']:22s} {row['field']:18s} "
+                f"by={row['changed_by']:20s} {row['old_value'] or '-'} → {row['new_value'] or '-'}"
+                f"  reason={row['reason'] or '-'}"
+            )
+        return 0
+
+    if action == "wakes":
+        from .cron import delivery as delivery_mod
+
+        rows = delivery_mod.list_wakes(
+            owner=args.owner, limit=args.limit, include_consumed=not args.pending,
+        )
+        if not rows:
+            print("(no wakes)")
+            return 0
+        for row in rows:
+            consumed = row.get("consumed_at") or "pending"
+            print(
+                f"  #{row['id']:<4} {row['created_at']} job={row['job_id']:20s} "
+                f"owner={row['owner']:14s} status={row['status']:9s} form={row['form'] or '-':8s} "
+                f"consumed={consumed}"
+            )
+            if row.get("degrade_reason"):
+                print(f"       降级原因 · degrade: {row['degrade_reason']}")
+            if row.get("delivery_error"):
+                print(f"       投递错误 · delivery error: {row['delivery_error']}")
         return 0
 
     if action in ("enable", "disable"):
         status = "active" if action == "enable" else "disabled"
         try:
-            ok = cron_mod.set_job_status(args.job_id, status)
+            ok = cron_mod.set_job_status(
+                args.job_id, status,
+                changed_by=getattr(args, "changed_by", None),
+                reason=getattr(args, "reason", None),
+            )
         except cron_mod.CronError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -204,7 +370,7 @@ def _handle_cron(args) -> int:
         return 0
 
     if action == "remove":
-        if not cron_mod.remove_job(args.job_id):
+        if not cron_mod.remove_job(args.job_id, changed_by=getattr(args, "changed_by", None)):
             print(f"Error: cron job not found: {args.job_id}", file=sys.stderr)
             return 1
         print(f"Removed cron job {args.job_id}")

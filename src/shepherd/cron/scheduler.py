@@ -14,14 +14,23 @@
 控制态不被动过，任务重启后仍可被调度。
 
 失败处理：连续失败达 ``MAX_CONSECUTIVE_FAILURES`` 次 → 自动暂停（``suspended``），
-把失败变成一个可见状态，而不是每周期无声重试。
+把失败变成一个可见状态，而不是每周期无声重试；同时**升级给人**（§十一 11.2：
+停止自主重试、关闭自主通道、产出「需要人工介入」消息含失败历史）。
 
 多实例排他：数据库租约（``cron_lease``）。任一时刻只有一个实例持有租约并运行调度循环，
 未持有者不查询不执行；租约过期（持有者崩溃）后由其他实例接管。单条任务落库前
 还要用 ``running_since IS NULL`` 做原子占位，即使同一实例并发触发也只执行一次。
 
-执行体：``script`` 直跑命令行（纯脚本，无智能体参与）；``curator`` / ``backup`` /
-``cleanup`` 为系统维护；``agent`` 尚未实现 —— **返回明确失败，不记 success**。
+执行体（§二）：由 ``participation`` 显式声明参与程度（``script`` / ``hybrid`` / ``agent``），
+由 ``cron/executor.py`` 按声明分发；智能体参与的两种模式按**归属智能体**重建环境
+（配置 / 技能 / 凭据，§三 3.2），且使用隔离实例，不复用对话会话（§四）。
+
+归属（§三）：所有任务（含纯脚本）都绑定 ``owner``；``created_by`` 单独记录「由谁创建」。
+智能体不得登记「以其他智能体身份执行」的任务。
+
+结果交付与反应（§十）：``delivery_target`` 决定去向（home / origin / 显式），
+``reaction`` 决定是否唤醒归属智能体（``always`` / ``on_failure`` 默认 / ``never``），
+平台能力不足时降级为文本且记录原因。
 
 Design: docs/design/scheduling.md
 """
@@ -36,22 +45,34 @@ import sqlite3
 import sys
 import time
 import uuid
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import croniter
+
+from . import delivery as _delivery
+from . import executor as _executor
+from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模块取这些名字）
+    RUNTIME_DB_PATH,
+    _TS_FMT,
+    CronError,
+    _connect,
+    _fmt,
+    _get_db_path,
+    _now,
+    _tx,
+    audit_trail,
+    ensure_schema,
+    record_job_audit,
+)
 
 logger = logging.getLogger("shepherd.cron")
 
 # Default check interval: 60 seconds
 DEFAULT_CHECK_INTERVAL = 60
 
-# Database path for cron tables (now in runtime.db)
-RUNTIME_DB_PATH = os.path.expanduser("~/.shepherd/data/runtime.db")
-
-# 连续失败达此阈值 → 自动暂停（§七）
+# 连续失败达此阈值 → 自动暂停（§七）+ 升级给人（§十一 11.2）
 MAX_CONSECUTIVE_FAILURES = 3
 
 # 运行态僵尸占位超时（秒）：超过此值仍标着 running_since 视为持有者已崩溃
@@ -60,14 +81,22 @@ STALE_RUNNING_TIMEOUT = 3600
 # 租约名（同一 runtime.db 上的所有实例竞争同一个租约）
 LEASE_NAME = "scheduler"
 
-# 已知执行体类型；``agent`` 已知但未实现（调用即明确失败）
-VALID_JOB_TYPES = ("script", "curator", "backup", "cleanup", "agent")
+# 已知执行体类型；``agent`` 见 §二 2.1（三）
+VALID_JOB_TYPES = ("script", "hybrid", "curator", "backup", "cleanup", "agent")
 
 # 控制态取值（对外校验用）
 VALID_STATUSES = ("active", "suspended", "disabled")
 
-# 本框架的时区口径：全仓统一本地时间字符串 "YYYY-MM-DD HH:MM:SS"
-_TS_FMT = "%Y-%m-%d %H:%M:%S"
+# 参与程度与执行体的合法组合（§二 2.1 ↔ 具体执行体）
+#   script / curator / backup / cleanup → 纯脚本（无智能体参与）
+#   hybrid → 脚本段 + 智能体段（job_type=script，脚本段跑 command）
+#   agent  → 完全智能体主动执行（job_type=agent，必须带 prompt）
+PARTICIPATION_MATRIX = {
+    "script": ("script", "curator", "backup", "cleanup"),
+    "hybrid": ("hybrid",),
+    "agent": ("agent",),
+}
+
 
 
 def _get_db_path() -> str:
@@ -76,41 +105,7 @@ def _get_db_path() -> str:
     )
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(_get_db_path(), timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=10000")
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-@contextmanager
-def _tx() -> Iterator[sqlite3.Connection]:
-    """事务上下文：成功提交、异常回滚、始终关闭连接。"""
-    conn = _connect()
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-def _now() -> datetime:
-    return datetime.now()
-
-
-def _fmt(ts: datetime) -> str:
-    return ts.strftime(_TS_FMT)
-
-
 # ── 表达式校验与下次触发时间 ────────────────────────────────
-
-class CronError(Exception):
-    """任务定义/操作失败（命令行据此明确报错，不静默入库）。"""
-
 
 def validate_schedule(schedule: str) -> str:
     """校验 cron 表达式；非法即抛 CronError（不得静默入库）。"""
@@ -133,87 +128,9 @@ def compute_next_run(schedule: str, base: datetime | None = None) -> str:
     return _fmt(croniter.croniter(expr, base).get_next(datetime))
 
 
-# ── Schema 自愈 ────────────────────────────────────────────
-# 与 migrations/010 + 017 保持同步：版本化迁移是「新鲜安装与测试」的权威，
-# 本函数让生产 runtime.db（可随时重建、不走 MigrationRunner）在网关重启时自愈。
-
-_CRON_JOBS_DDL = """
-CREATE TABLE IF NOT EXISTS cron_jobs (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    schedule TEXT NOT NULL,
-    job_type TEXT NOT NULL,
-    profile TEXT,
-    skills TEXT,
-    prompt TEXT,
-    status TEXT NOT NULL DEFAULT 'active',
-    next_run_at TEXT,
-    last_run_at TEXT,
-    last_result TEXT,
-    run_count INTEGER DEFAULT 0,
-    max_runs INTEGER,
-    timeout_seconds INTEGER DEFAULT 600,
-    created_at TEXT DEFAULT (datetime('now', 'localtime')),
-    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
-)
-"""
-
-_CRON_RUN_LOG_DDL = """
-CREATE TABLE IF NOT EXISTS cron_run_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id TEXT NOT NULL REFERENCES cron_jobs(id),
-    status TEXT NOT NULL,
-    started_at TEXT DEFAULT (datetime('now', 'localtime')),
-    completed_at TEXT,
-    duration_ms INTEGER,
-    error TEXT,
-    output TEXT
-)
-"""
-
-_CRON_LEASE_DDL = """
-CREATE TABLE IF NOT EXISTS cron_lease (
-    name        TEXT PRIMARY KEY,
-    owner       TEXT NOT NULL,
-    expires_at  REAL NOT NULL,
-    updated_at  TEXT DEFAULT (datetime('now', 'localtime'))
-)
-"""
-
-# 017 追加的列（列名 → 声明）
-_ADDED_JOB_COLUMNS = {
-    "running_since": "TEXT",
-    "fail_count": "INTEGER DEFAULT 0",
-    "last_error": "TEXT",
-    "command": "TEXT",
-}
-
-_CRON_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS idx_cj_status ON cron_jobs(status)",
-    "CREATE INDEX IF NOT EXISTS idx_cj_next_run ON cron_jobs(next_run_at)",
-    "CREATE INDEX IF NOT EXISTS idx_crl_job ON cron_run_log(job_id)",
-)
-
-
-def ensure_schema() -> None:
-    """幂等补齐 cron 相关 schema（含 017 新增列与租约表）。
-
-    与 ``SessionManager.ensure_schema`` 同一模式：版本化迁移文件是权威，
-    本函数让生产 runtime.db 自愈 —— 否则新增列在未迁移的库上会直接报错。
-    """
-    with _tx() as conn:
-        conn.execute(_CRON_JOBS_DDL)
-        conn.execute(_CRON_RUN_LOG_DDL)
-        conn.execute(_CRON_LEASE_DDL)
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(cron_jobs)")}
-        for col, decl in _ADDED_JOB_COLUMNS.items():
-            if col not in cols:
-                conn.execute(f"ALTER TABLE cron_jobs ADD COLUMN {col} {decl}")
-        for ddl in _CRON_INDEXES:
-            conn.execute(ddl)
-
-
 # ── 租约 · Lease ───────────────────────────────────────────
+# （连接 / 事务 / 时间口径 / schema 自愈 / 变更审计在 cron/storage.py，
+#   调度、交付、执行体三个模块共用，避免循环导入。）
 
 def _lease_owner(owner: str | None = None) -> str:
     """租约持有者标识：主机名 + 进程号（多实例下唯一）。"""
@@ -305,20 +222,131 @@ def list_jobs() -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def _normalize_created_by(created_by: str | None) -> str:
+    """创建者标识：``agent:<profile>`` / ``cli:<user>`` / ``system``。"""
+    who = (created_by or "").strip()
+    if who:
+        return who
+    env_profile = os.environ.get("SHEPHERD_PROFILE")
+    if env_profile:
+        return f"agent:{env_profile}"
+    return "cli:unknown"
+
+
+def _validate_ownership(owner: str, created_by: str) -> str:
+    """归属校验（§三 3.1 / 3.3）——所有任务（含纯脚本）必须绑定归属智能体。
+
+    - 归属不得为空（纯脚本也要：脚本读写外部系统同样需要确定「用谁的身份」）
+    - 智能体**不得**创建「以其他智能体身份执行」的任务（等于借用他人权限）
+    """
+    who = (owner or "").strip()
+    if not who:
+        raise CronError("任务必须声明归属智能体 · job must declare an owner")
+    if created_by.startswith("agent:"):
+        creator = created_by.split(":", 1)[1]
+        if who != creator:
+            raise CronError(
+                f"不得以其他智能体身份登记任务 · agent {creator!r} may not create a job "
+                f"owned by {who!r}（越权 · cross-owner registration denied）"
+            )
+    return who
+
+
+def _validate_participation(
+    participation: str | None,
+    job_type: str,
+    *,
+    agent_segment: str | None,
+    handoff_format: str | None,
+    command: str | None,
+    prompt: str | None,
+) -> tuple[str, str | None, str | None]:
+    """执行体分级校验（§二 2.2）：参与程度 / 接管环节 / 交接物格式必须显式自洽。"""
+    mode = (participation or "").strip() or (
+        "agent" if job_type == "agent" else "hybrid" if job_type == "hybrid" else "script"
+    )
+    if mode not in _executor.PARTICIPATION_MODES:
+        raise CronError(
+            f"未知参与程度 · unknown participation: {mode!r} "
+            f"(valid: {', '.join(_executor.PARTICIPATION_MODES)})"
+        )
+
+    allowed = PARTICIPATION_MATRIX[mode]
+    if job_type not in allowed:
+        raise CronError(
+            f"参与程度与执行体不匹配 · participation {mode!r} cannot use job type "
+            f"{job_type!r} (allowed: {', '.join(allowed)})"
+        )
+
+    segment = (agent_segment or "").strip() or None
+    handoff = (handoff_format or "").strip().lower() or None
+
+    if mode == "script":
+        if segment or handoff:
+            raise CronError(
+                "纯脚本任务不声明接管环节与交接物 · script jobs declare neither "
+                "agent_segment nor handoff_format"
+            )
+        return mode, None, None
+
+    # hybrid / agent：必须声明智能体接管的环节（§二 2.2 边界不清的两类问题）
+    if not segment:
+        raise CronError(
+            f"参与程度 {mode!r} 必须声明智能体接管环节 · agent_segment is required "
+            f"for participation={mode!r}"
+        )
+    if mode == "hybrid":
+        if not (command or "").strip():
+            raise CronError("hybrid 任务必须提供脚本段命令 · hybrid job requires --command")
+        if not handoff:
+            raise CronError(
+                "hybrid 任务必须声明交接物格式 · hybrid job requires --handoff-format"
+            )
+        if handoff not in _executor.HANDOFF_FORMATS:
+            raise CronError(
+                f"未知交接物格式 · unknown handoff format: {handoff!r} "
+                f"(valid: {', '.join(_executor.HANDOFF_FORMATS)})"
+            )
+        return mode, segment, handoff
+
+    # agent：完全智能体主动执行
+    if not (prompt or "").strip():
+        raise CronError("agent 任务必须提供 --prompt · agent job requires a prompt")
+    if handoff:
+        raise CronError(
+            "agent 参与程度没有脚本段，不声明交接物 · agent participation has no handoff"
+        )
+    return mode, segment, None
+
+
 def create_job(
     *,
     name: str,
     schedule: str,
     job_type: str,
     job_id: str | None = None,
-    profile: str | None = None,
+    owner: str | None = None,
+    created_by: str | None = None,
+    participation: str | None = None,
+    agent_segment: str | None = None,
+    handoff_format: str | None = None,
+    delivery_target: str = "home",
+    origin: str | None = None,
+    reaction: str = "on_failure",
+    wake_budget_per_hour: int | None = None,
     command: str | None = None,
     prompt: str | None = None,
     skills: str | None = None,
     max_runs: int | None = None,
     timeout_seconds: int = 600,
+    reason: str | None = None,
 ) -> dict[str, Any]:
-    """登记一条任务。表达式非法 / 类型未知 / id 冲突 → 抛 CronError 且不入库。"""
+    """登记一条任务。任一声明不自洽 → 抛 CronError 且不入库。
+
+    - 表达式非法 / 类型未知 / id 冲突 / 归属越权 / 参与程度与执行体不匹配 /
+      投递目标未授权 —— 全部在入库前拦下（§九：不得静默入库）
+    - 智能体创建的任务，归属只能是创建者自己（§三 3.3）
+    """
     ensure_schema()
 
     expr = validate_schedule(schedule)
@@ -329,9 +357,6 @@ def create_job(
             f"未知执行体类型 · unknown job type: {job_type!r} "
             f"(valid: {', '.join(VALID_JOB_TYPES)})"
         )
-
-    if job_type == "script" and not (command or "").strip():
-        raise CronError("script 任务必须提供 --command · script job requires a command")
 
     if not (name or "").strip():
         raise CronError("任务名称不能为空 · job name is required")
@@ -345,41 +370,177 @@ def create_job(
     if int(timeout_seconds) <= 0:
         raise CronError("--timeout 必须为正整数 · --timeout must be a positive integer")
 
+    # ── 归属（§三）──
+    who = _normalize_created_by(created_by)
+    owner = _validate_ownership(
+        owner or os.environ.get("SHEPHERD_PROFILE") or "", who
+    )
+
+    # ── 执行体分级（§二 2.2）──
+    mode, segment, handoff = _validate_participation(
+        participation, job_type,
+        agent_segment=agent_segment, handoff_format=handoff_format,
+        command=command, prompt=prompt,
+    )
+    if job_type == "script" and mode == "script" and not (command or "").strip():
+        raise CronError("script 任务必须提供 --command · script job requires a command")
+
+    # ── 结果交付与反应（§十）──
+    reaction = (reaction or "on_failure").strip()
+    if reaction not in _delivery.REACTIONS:
+        raise CronError(
+            f"非法反应策略 · invalid reaction: {reaction!r} "
+            f"(valid: {', '.join(_delivery.REACTIONS)})"
+        )
+    delivery_target = _delivery.validate_delivery_target(owner, delivery_target)
+    budget = 6 if wake_budget_per_hour is None else int(wake_budget_per_hour)
+    if budget < 0:
+        raise CronError("--wake-budget 不得为负 · --wake-budget must be >= 0")
+
     next_run = compute_next_run(expr)
     now_str = _fmt(_now())
-    profile = profile or os.environ.get("SHEPHERD_PROFILE") or None
 
     with _tx() as conn:
         if conn.execute("SELECT id FROM cron_jobs WHERE id = ?", (jid,)).fetchone():
             raise CronError(f"任务 id 已存在 · job id already exists: {jid}")
         conn.execute(
             """INSERT INTO cron_jobs
-               (id, name, schedule, job_type, profile, skills, prompt, command,
+               (id, name, schedule, job_type, owner, created_by, skills, prompt, command,
+                participation, agent_segment, handoff_format, delivery_target, origin,
+                reaction, wake_budget_per_hour,
                 status, next_run_at, run_count, max_runs, timeout_seconds, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?)""",
-            (jid, name.strip(), expr, job_type, profile, skills, prompt,
-             (command or "").strip() or None, next_run, max_runs,
-             int(timeout_seconds), now_str, now_str),
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       'active', ?, 0, ?, ?, ?, ?)""",
+            (jid, name.strip(), expr, job_type, owner, who, skills, prompt,
+             (command or "").strip() or None, mode, segment, handoff, delivery_target,
+             (origin or os.environ.get("SHEPHERD_ORIGIN") or None), reaction, budget,
+             next_run, max_runs, int(timeout_seconds), now_str, now_str),
         )
-    logger.info("Cron job created: %s (%s, %s)", jid, expr, job_type)
+
+    record_job_audit(
+        jid, changed_by=who, field="(created)",
+        new_value=f"{job_type}/{mode}/owner={owner}", reason=reason,
+    )
+    logger.info("Cron job created: %s (%s, %s, owner=%s)", jid, expr, job_type, owner)
     return get_job(jid)  # type: ignore[return-value]
 
 
-def set_job_status(job_id: str, status: str) -> bool:
+# 允许通过 update_job 修改的字段（白名单）
+UPDATABLE_FIELDS = (
+    "name", "schedule", "command", "prompt", "skills", "max_runs", "timeout_seconds",
+    "participation", "agent_segment", "handoff_format",
+    "delivery_target", "origin", "reaction", "wake_budget_per_hour",
+)
+
+
+def update_job(
+    job_id: str,
+    changes: dict[str, Any],
+    *,
+    changed_by: str,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """修改任务定义并留痕（§十一 11.3：谁改的 / 何时 / 改了什么 / 为什么）。
+
+    智能体修改任务时同样受归属边界约束：只能改自己名下的任务。
+    """
+    ensure_schema()
+    job = get_job(job_id)
+    if job is None:
+        raise CronError(f"任务不存在 · cron job not found: {job_id}")
+
+    if changed_by.startswith("agent:"):
+        creator = changed_by.split(":", 1)[1]
+        if str(job.get("owner") or "") != creator:
+            raise CronError(
+                f"不得修改他人名下的任务 · agent {creator!r} may not modify a job "
+                f"owned by {job.get('owner')!r}"
+            )
+
+    unknown = [k for k in changes if k not in UPDATABLE_FIELDS]
+    if unknown:
+        raise CronError(
+            f"不可修改的字段 · fields not updatable: {', '.join(sorted(unknown))} "
+            f"(allowed: {', '.join(UPDATABLE_FIELDS)})"
+        )
+
+    # 先校验后写：schedule 变化要重算下次触发；参与程度变化要重新自洽
+    merged = dict(job)
+    merged.update(changes)
+    if "schedule" in changes:
+        merged["schedule"] = validate_schedule(str(changes["schedule"]))
+    if "participation" in changes or "agent_segment" in changes or "handoff_format" in changes:
+        mode, segment, handoff = _validate_participation(
+            merged.get("participation"), str(merged.get("job_type")),
+            agent_segment=merged.get("agent_segment"),
+            handoff_format=merged.get("handoff_format"),
+            command=merged.get("command"), prompt=merged.get("prompt"),
+        )
+        changes = {**changes, "participation": mode}
+        if "agent_segment" in changes or mode == "script":
+            changes["agent_segment"] = segment
+        if "handoff_format" in changes or mode != "hybrid":
+            changes["handoff_format"] = handoff
+    if "delivery_target" in changes:
+        changes = {
+            **changes,
+            "delivery_target": _delivery.validate_delivery_target(
+                str(merged.get("owner") or ""), str(changes["delivery_target"])
+            ),
+        }
+    if "reaction" in changes and str(changes["reaction"]) not in _delivery.REACTIONS:
+        raise CronError(
+            f"非法反应策略 · invalid reaction: {changes['reaction']!r} "
+            f"(valid: {', '.join(_delivery.REACTIONS)})"
+        )
+
+    now_str = _fmt(_now())
+    with _tx() as conn:
+        if "schedule" in changes:
+            conn.execute(
+                "UPDATE cron_jobs SET schedule = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+                (merged["schedule"], compute_next_run(str(merged["schedule"])), now_str, job_id),
+            )
+        for field, value in changes.items():
+            if field == "schedule":
+                continue
+            conn.execute(
+                f"UPDATE cron_jobs SET {field} = ?, updated_at = ? WHERE id = ?",
+                (value, now_str, job_id),
+            )
+
+    for field, value in changes.items():
+        if str(job.get(field) or "") == str(value or ""):
+            continue
+        record_job_audit(
+            job_id, changed_by=changed_by, field=field,
+            old_value=job.get(field), new_value=value, reason=reason,
+        )
+    logger.info("Cron job %s updated by %s: %s", job_id, changed_by, sorted(changes))
+    return get_job(job_id)  # type: ignore[return-value]
+
+
+def set_job_status(job_id: str, status: str, *, changed_by: str | None = None,
+                   reason: str | None = None) -> bool:
     """启用/停用任务（手动控制态切换）。返回是否命中。"""
     if status not in VALID_STATUSES:
         raise CronError(f"非法状态 · invalid status: {status!r}")
     ensure_schema()
     now_str = _fmt(_now())
     with _tx() as conn:
-        row = conn.execute("SELECT schedule FROM cron_jobs WHERE id = ?", (job_id,)).fetchone()
+        row = conn.execute(
+            "SELECT schedule, status, attention_required FROM cron_jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
         if row is None:
             return False
-        # 启用时重算下次触发（避免启用后仍带一个过期时间点）；同时清掉失败计数
+        # 启用时重算下次触发（避免启用后仍带一个过期时间点）；同时清掉失败计数、
+        # 升级标记与自主通道关闭时间 —— 人处理过 = 自主重试通道重新打开（§十一 11.2）
         if status == "active":
             next_run = compute_next_run(row["schedule"])
             conn.execute(
                 """UPDATE cron_jobs SET status = ?, next_run_at = ?, fail_count = 0,
+                   last_error = NULL, attention_required = 0, retry_closed_at = NULL,
                    updated_at = ? WHERE id = ?""",
                 (status, next_run, now_str, job_id),
             )
@@ -388,18 +549,27 @@ def set_job_status(job_id: str, status: str) -> bool:
                 "UPDATE cron_jobs SET status = ?, updated_at = ? WHERE id = ?",
                 (status, now_str, job_id),
             )
+    record_job_audit(
+        job_id, changed_by=changed_by or _normalize_created_by(None), field="status",
+        old_value=row["status"], new_value=status, reason=reason,
+    )
     logger.info("Cron job %s → %s", job_id, status)
     return True
 
 
-def remove_job(job_id: str) -> bool:
-    """移除任务（连同运行日志）。返回是否命中。"""
+def remove_job(job_id: str, *, changed_by: str | None = None) -> bool:
+    """移除任务（连同运行日志与唤醒记录）。返回是否命中。"""
     ensure_schema()
     with _tx() as conn:
         if conn.execute("SELECT id FROM cron_jobs WHERE id = ?", (job_id,)).fetchone() is None:
             return False
         conn.execute("DELETE FROM cron_run_log WHERE job_id = ?", (job_id,))
+        conn.execute("DELETE FROM cron_wake_inbox WHERE job_id = ?", (job_id,))
         conn.execute("DELETE FROM cron_jobs WHERE id = ?", (job_id,))
+    record_job_audit(
+        job_id, changed_by=changed_by or _normalize_created_by(None),
+        field="(removed)", reason="任务移除 · job removed",
+    )
     logger.info("Cron job removed: %s", job_id)
     return True
 
@@ -418,6 +588,9 @@ class CronScheduler:
         lease_ttl: float | None = None,
         stale_running_timeout: float = STALE_RUNNING_TIMEOUT,
         max_consecutive_failures: int = MAX_CONSECUTIVE_FAILURES,
+        agent_runner: Any = None,
+        delivery: Any = None,
+        wake_handler: Any = None,
     ):
         self.check_interval = check_interval
         self.profile = profile
@@ -427,6 +600,13 @@ class CronScheduler:
         )
         self.stale_running_timeout = float(stale_running_timeout)
         self.max_consecutive_failures = int(max_consecutive_failures)
+        # 智能体执行体（§二 2.1 二三）：默认按归属重建环境后跑隔离 agent 轮次；
+        # 测试与宿主可注入替身，避免真调 LLM。
+        self.agent_runner = agent_runner or _executor.default_agent_runner
+        # 结果交付器（§十 10.2）：默认按平台适配形态，能力不足降级为文本。
+        self.delivery = delivery or _delivery.CronDelivery()
+        # 同进程唤醒处理器（§十 10.3）：结果投递给归属智能体时免等轮询。
+        self.wake_handler = wake_handler
 
     # ── 主循环 ────────────────────────────────────────────────
 
@@ -482,6 +662,9 @@ class CronScheduler:
 
         用于 ``shepherd cron run-once`` 与人工排障：suspended / disabled 的任务
         也可以手动跑一次看结果。返回执行体结果 dict（含 status）。
+
+        **不触发智能体反应**：人工触发不产生「需要唤醒」的语义（§十 10.3 的唤醒
+        针对自动调度产生的非正常结果），结果只落运行日志。
         """
         job = get_job(job_id)
         if job is None:
@@ -501,7 +684,7 @@ class CronScheduler:
 
         timeout = float(job.get("timeout_seconds") or 600)
         try:
-            result = await asyncio.wait_for(self._run_job_type(job), timeout=timeout + 5)
+            result = await asyncio.wait_for(self._run_declared(job), timeout=timeout + 5)
             if not isinstance(result, dict):
                 result = {"status": "error", "reason": f"非法返回类型: {type(result).__name__}"}
         except asyncio.TimeoutError:
@@ -524,8 +707,12 @@ class CronScheduler:
         已存在的任务只补 ``next_run_at IS NULL``（从未排期）；**不覆盖**已过期的
         ``next_run_at`` —— 逾期的补跑由调度周期完成一次（§十五「只补跑一次」），
         跑完即写回未来的时间点。
+
+        系统级任务同样绑定归属智能体（§三 3.1）—— 框架维护也读写生产数据
+        （memory.db / sessions），必须确定「用谁的身份」。归属取调度进程的 profile。
         """
         ensure_schema()
+        owner = self.profile or os.environ.get("SHEPHERD_PROFILE") or "system"
         system_jobs = [
             {
                 "id": "sys-curator",
@@ -551,22 +738,31 @@ class CronScheduler:
         with _tx() as conn:
             for job in system_jobs:
                 existing = conn.execute(
-                    "SELECT id, next_run_at FROM cron_jobs WHERE id = ?", (job["id"],)
+                    "SELECT id, next_run_at, owner FROM cron_jobs WHERE id = ?", (job["id"],)
                 ).fetchone()
                 if existing is None:
                     conn.execute(
                         """INSERT INTO cron_jobs
-                           (id, name, schedule, job_type, status, next_run_at,
+                           (id, name, schedule, job_type, owner, created_by, participation,
+                            reaction, delivery_target, status, next_run_at,
                             run_count, timeout_seconds)
-                           VALUES (?, ?, ?, ?, 'active', ?, 0, 600)""",
-                        (job["id"], job["name"], job["schedule"], job["job_type"],
+                           VALUES (?, ?, ?, ?, ?, 'system', 'script',
+                                   'on_failure', 'home', 'active', ?, 0, 600)""",
+                        (job["id"], job["name"], job["schedule"], job["job_type"], owner,
                          compute_next_run(job["schedule"])),
                     )
-                elif not existing["next_run_at"]:
-                    conn.execute(
-                        "UPDATE cron_jobs SET next_run_at = ?, updated_at = ? WHERE id = ?",
-                        (compute_next_run(job["schedule"]), now_str, job["id"]),
-                    )
+                else:
+                    if not existing["next_run_at"]:
+                        conn.execute(
+                            "UPDATE cron_jobs SET next_run_at = ?, updated_at = ? WHERE id = ?",
+                            (compute_next_run(job["schedule"]), now_str, job["id"]),
+                        )
+                    # 老库升级：归属缺失的系统任务补上归属（§三 3.1 不留孤儿）
+                    if not existing["owner"]:
+                        conn.execute(
+                            "UPDATE cron_jobs SET owner = ?, updated_at = ? WHERE id = ?",
+                            (owner, now_str, job["id"]),
+                        )
 
     # ── 僵尸占位清理 ──────────────────────────────────────────
 
@@ -638,7 +834,7 @@ class CronScheduler:
             # 执行体自身按声明超时收尾（见 _run_script 的子进程清理）；外层的
             # wait_for 只作兜底，留 5s 余量 —— 否则会在执行体清理子进程之前
             # 抢先把协程取消掉，留下孤儿进程。
-            result = await asyncio.wait_for(self._run_job_type(job), timeout=timeout + 5)
+            result = await asyncio.wait_for(self._run_declared(job), timeout=timeout + 5)
             if not isinstance(result, dict):
                 result = {"status": "error", "reason": f"非法返回类型: {type(result).__name__}"}
         except asyncio.TimeoutError:
@@ -648,7 +844,39 @@ class CronScheduler:
             result = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"[:500]}
 
         duration_ms = int(time.time() * 1000) - started_ms
-        return self._finish_job(job, result, started_at, duration_ms)
+        result["duration_ms"] = duration_ms
+        status = self._finish_job(job, result, started_at, duration_ms)
+
+        # 结果交付与智能体反应（§十）：正常完成默认不唤醒，非正常结束把结果投递给归属。
+        # 连续失败达阈值 → 走升级路径（§十一 11.2），不再走常规唤醒。
+        fresh = get_job(job_id) or job
+        escalated = None
+        if (
+            status not in ("ok", "skipped")
+            and int(fresh.get("fail_count") or 0) >= self.max_consecutive_failures
+            and not int(fresh.get("attention_required") or 0)
+        ):
+            try:
+                escalated = await _delivery.escalate(
+                    fresh,
+                    reason=f"连续失败达阈值（{fresh.get('fail_count')} ≥ "
+                           f"{self.max_consecutive_failures}）· consecutive failure threshold",
+                    delivery=self.delivery,
+                )
+            except Exception:  # noqa: BLE001 - 升级通道失败不得影响任务自身状态
+                logger.exception("Cron job %s 升级失败 · escalation failed", job_id)
+
+        if escalated is None:
+            try:
+                reaction = await _delivery.deliver_result(
+                    job, result, delivery=self.delivery, wake_handler=self.wake_handler,
+                )
+            except Exception:  # noqa: BLE001 - 反应通道失败不得影响任务自身状态
+                logger.exception("Cron job %s 结果反应失败 · reaction failed", job_id)
+            else:
+                if reaction.get("woken"):
+                    logger.warning("Cron job %s reaction: %s", job_id, reaction)
+        return status
 
     def _claim_job(self, job_id: str, started_at: str) -> bool:
         """原子占位：``running_since IS NULL`` 是唯一成功的条件。"""
@@ -729,13 +957,26 @@ class CronScheduler:
             logger.warning("Cron job %s finished with %s: %s", job_id, status, error)
         return status
 
-    # ── 执行体分发 ────────────────────────────────────────────
+    # ── 执行体分发（§二 执行体分级）────────────────────────────
 
-    async def _run_job_type(self, job: dict[str, Any]) -> dict[str, Any]:
-        """按执行体类型分发。未实现/未知类型 → 明确失败（不得记 success）。"""
+    async def _run_declared(self, job: dict[str, Any]) -> dict[str, Any]:
+        """按任务**显式声明的参与程度**执行（§二 2.2）。
+
+        ``script``  → 只跑确定性部分
+        ``hybrid``  → 脚本段产出交接物 → 智能体接管环节归纳
+        ``agent``   → 完全智能体主动执行（按归属重建环境，隔离实例）
+        """
+        return await _executor.execute_declared(
+            job,
+            script_runner=self._run_script_segment,
+            agent_runner=self._run_agent_segment,
+        )
+
+    async def _run_script_segment(self, job: dict[str, Any]) -> dict[str, Any]:
+        """脚本段：确定性工作（系统维护或命令行），不引入智能体的不确定性。"""
         job_type = job.get("job_type")
 
-        if job_type == "script":
+        if job_type in ("script", "hybrid"):
             return await self._run_script(job)
         if job_type == "curator":
             return await self._run_curator(job)
@@ -744,28 +985,45 @@ class CronScheduler:
         if job_type == "cleanup":
             return await self._run_cleanup()
         if job_type == "agent":
-            # 智能体执行体（归属环境加载、Story 载体、结果投递）属于后续批次
             return {
                 "status": "error",
-                "reason": "job_type 'agent' 尚未实现（本批次不含智能体执行体）",
+                "reason": "agent 执行体没有脚本段 · agent participation has no script segment",
             }
-        if job_type not in VALID_JOB_TYPES:
-            return {"status": "error", "reason": f"未知执行体类型 · unknown job type: {job_type!r}"}
-        return {"status": "error", "reason": f"执行体 {job_type!r} 无实现路径"}
+        return {"status": "error", "reason": f"未知执行体类型 · unknown job type: {job_type!r}"}
+
+    async def _run_agent_segment(
+        self, job: dict[str, Any], handoff: dict[str, Any] | None = None
+    ) -> Any:
+        """智能体接管环节：以归属智能体身份跑一次**隔离**的 agent 轮次（§三 / §四）。"""
+        return await self.agent_runner(job, handoff)
+
+    # ── 脚本段：命令行 ────────────────────────────────────────
 
     async def _run_script(self, job: dict[str, Any]) -> dict[str, Any]:
         """纯脚本执行体（§二 2.1（一））：直跑命令行，无智能体参与。
 
         退出码 0 = ok，非 0 = error（附 stderr 摘要）。输出落 cron_run_log。
+        执行环境按**归属智能体**重建（§三 3.2）—— 脚本同样会触碰外部资源，
+        「用谁的凭据、操作谁的空间」是归属的属性，不是脚本自身的属性。
         """
         command = str(job.get("command") or "").strip()
         if not command:
             return {"status": "error", "reason": "script 任务缺少 command"}
 
-        env = os.environ.copy()
+        owner = str(job.get("owner") or "")
+        try:
+            owner_env = _executor.load_owner_environment(owner)
+        except _executor.OwnerNotFound as exc:
+            # 不静默回退到调度器环境（那会用错误身份读写外部系统）
+            return {
+                "status": "error",
+                "reason": f"归属环境不可用 · owner environment unavailable: {exc}"[:500],
+            }
+
+        env = owner_env.sandbox_env()
         env["SHEPHERD_CRON_JOB_ID"] = str(job.get("id") or "")
-        if job.get("profile"):
-            env.setdefault("SHEPHERD_PROFILE", str(job["profile"]))
+        env["SHEPHERD_CRON_OWNER"] = owner
+        env["SHEPHERD_CRON_PARTICIPATION"] = str(job.get("participation") or "script")
 
         timeout = float(job.get("timeout_seconds") or 600)
         proc = await asyncio.create_subprocess_shell(
@@ -787,12 +1045,23 @@ class CronScheduler:
 
         stdout = (out or b"").decode("utf-8", "replace")[:2000]
         stderr = (err or b"").decode("utf-8", "replace")[:2000]
+        # 交接物命名标记：脚本段结束时刻（hybrid 的智能体段按它定位交接物）
+        run_marker = f"{job.get('id')}-{_now().strftime('%Y%m%d%H%M%S')}"
         if proc.returncode == 0:
-            return {"status": "ok", "exit_code": 0, "stdout": stdout}
+            return {
+                "status": "ok",
+                "exit_code": 0,
+                "stdout": stdout,
+                "stderr": stderr,
+                "run_marker": run_marker,
+                "owner": owner,
+            }
         return {
             "status": "error",
             "reason": f"exit_code={proc.returncode}: {stderr[-300:] or stdout[-300:]}",
             "exit_code": proc.returncode,
+            "stdout": stdout,
+            "run_marker": run_marker,
         }
 
     async def _run_curator(self, job: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -871,44 +1140,73 @@ class CronScheduler:
         except Exception as e:
             return {"status": "error", "reason": str(e)}
 
-    # ── Profile lifecycle hooks ───────────────────────────────
+    # ── Profile lifecycle hooks（§三 3.3 归属智能体停用/迁移不留孤儿）──
 
     def on_profile_suspended(self, profile_id: str) -> None:
-        """归属智能体被停用 → 其名下任务进入 suspended（控制态）。"""
-        ensure_schema()
-        with _tx() as conn:
-            conn.execute(
-                "UPDATE cron_jobs SET status = 'suspended' WHERE profile = ? AND status = 'active'",
-                (profile_id,),
-            )
-        logger.info("Cron jobs for profile %s → suspended", profile_id)
+        """归属智能体被停用 → 其名下任务进入 suspended（控制态）+ 逐条留痕。
 
-    def on_profile_archived(self, profile_id: str) -> None:
-        """归属智能体被归档 → 其名下任务 disabled。"""
+        审计**逐任务**记录（而非只记一条归属级事件）：变更的是每一条任务的
+        status，必须能按 ``cron audit <job_id>`` 查到「它为什么被暂停」（§十一 11.3）。
+        """
         ensure_schema()
-        with _tx() as conn:
-            conn.execute(
-                "UPDATE cron_jobs SET status = 'disabled' WHERE profile = ?",
-                (profile_id,),
-            )
-        logger.info("Cron jobs for profile %s → disabled", profile_id)
-
-    def on_profile_activated(self, profile_id: str) -> None:
-        """归属智能体恢复 → 其名下被停用/暂停的任务回到 active（重算下次触发）。"""
-        ensure_schema()
-        now_str = _fmt(_now())
+        reason = f"归属智能体 {profile_id} 被停用 · owner profile suspended"
         with _tx() as conn:
             rows = conn.execute(
-                """SELECT id, schedule FROM cron_jobs
-                   WHERE profile = ? AND status IN ('suspended', 'disabled')""",
+                "SELECT id, status FROM cron_jobs WHERE owner = ? AND status = 'active'",
+                (profile_id,),
+            ).fetchall()
+            conn.execute(
+                "UPDATE cron_jobs SET status = 'suspended' WHERE owner = ? AND status = 'active'",
+                (profile_id,),
+            )
+        for row in rows:
+            record_job_audit(
+                row["id"], changed_by="system:profile", field="status",
+                old_value=row["status"], new_value="suspended", reason=reason,
+            )
+        logger.info("Cron jobs for profile %s → suspended (%d)", profile_id, len(rows))
+
+    def on_profile_archived(self, profile_id: str) -> None:
+        """归属智能体被归档 → 其名下任务 disabled（显式处理，不留孤儿）+ 逐条留痕。"""
+        ensure_schema()
+        reason = f"归属智能体 {profile_id} 被归档 · owner profile archived"
+        with _tx() as conn:
+            rows = conn.execute(
+                "SELECT id, status FROM cron_jobs WHERE owner = ?", (profile_id,)
+            ).fetchall()
+            conn.execute(
+                "UPDATE cron_jobs SET status = 'disabled' WHERE owner = ?", (profile_id,)
+            )
+        for row in rows:
+            record_job_audit(
+                row["id"], changed_by="system:profile", field="status",
+                old_value=row["status"], new_value="disabled", reason=reason,
+            )
+        logger.info("Cron jobs for profile %s → disabled (%d)", profile_id, len(rows))
+
+    def on_profile_activated(self, profile_id: str) -> None:
+        """归属智能体恢复 → 其名下被停用/暂停的任务回到 active（重算下次触发）+ 逐条留痕。"""
+        ensure_schema()
+        now_str = _fmt(_now())
+        reason = f"归属智能体 {profile_id} 恢复 · owner profile activated"
+        with _tx() as conn:
+            rows = conn.execute(
+                """SELECT id, status, schedule FROM cron_jobs
+                   WHERE owner = ? AND status IN ('suspended', 'disabled')""",
                 (profile_id,),
             ).fetchall()
             for row in rows:
                 conn.execute(
                     """UPDATE cron_jobs SET status = 'active', next_run_at = ?,
-                       fail_count = 0, updated_at = ? WHERE id = ?""",
+                       fail_count = 0, last_error = NULL, attention_required = 0,
+                       retry_closed_at = NULL, updated_at = ? WHERE id = ?""",
                     (compute_next_run(row["schedule"]), now_str, row["id"]),
                 )
+        for row in rows:
+            record_job_audit(
+                row["id"], changed_by="system:profile", field="status",
+                old_value=row["status"], new_value="active", reason=reason,
+            )
         logger.info("Cron jobs for profile %s → active (%d)", profile_id, len(rows))
 
 
@@ -924,17 +1222,34 @@ def _age_seconds(ts: str | None) -> float:
 
 # ── 网关接线 · Gateway startup hook ─────────────────────────
 
+def _default_wake_handler(record: dict[str, Any]) -> None:
+    """默认唤醒处理器：唤醒已落收件箱并由调度侧投递到归属目标，这里只做可见化。
+
+    （把结果注入归属 agent 的会话管线属宿主接线：宿主用 ``wake_handler`` 注入。）
+    """
+    print(
+        f"[cron] wake consumed — job={record.get('job_id')} owner={record.get('owner')} "
+        f"status={record.get('status')} · 结果已投递给归属智能体",
+        flush=True,
+    )
+
+
 def start_cron_scheduler(
     profile: str | None = None,
     config: dict[str, Any] | None = None,
     *,
     check_interval: float | None = None,
+    wake_handler: Any = None,
+    delivery: Any = None,
 ):
     """随网关启动拉起调度循环（后台守护线程）。
 
     受 ``deployment.cron_enabled`` 开关控制（默认 false：不启动，不查询不执行）。
     返回线程对象；未启用则返回 None。调度器随网关进程生命周期 —— 网关停机即停止，
     不产生孤儿定时器（见 docs/design/scheduling.md §六）。
+
+    同时拉起**唤醒消费循环**（§十 10.3）：调度侧写出唤醒记录后，归属进程按常规流程
+    消费它。宿主可通过 ``wake_handler`` 注入「把结果作为一条入站消息交给 agent 管线」。
     """
     import threading
 
@@ -949,7 +1264,10 @@ def start_cron_scheduler(
     if interval is None:
         interval = deployment.get("cron", {}).get("check_interval", DEFAULT_CHECK_INTERVAL)
 
-    scheduler = CronScheduler(check_interval=interval, profile=profile)
+    scheduler = CronScheduler(
+        check_interval=interval, profile=profile,
+        delivery=delivery, wake_handler=wake_handler,
+    )
 
     def _loop() -> None:
         try:
@@ -959,6 +1277,23 @@ def start_cron_scheduler(
 
     thread = threading.Thread(target=_loop, daemon=True, name="cron-scheduler")
     thread.start()
+
+    # 唤醒消费：只认领投给本 profile 的记录（跨 profile 的唤醒由对方进程消费）
+    if profile:
+        poller = _delivery.CronWakePoller(
+            profile,
+            wake_handler or _default_wake_handler,
+            interval=float(deployment.get("cron", {}).get("wake_poll_interval", 30)),
+        )
+
+        def _wake_loop() -> None:
+            try:
+                asyncio.run(poller.run())
+            except Exception:
+                logger.exception("Cron wake poller thread exited unexpectedly")
+
+        threading.Thread(target=_wake_loop, daemon=True, name="cron-wake").start()
+
     print(
         f"[cron] scheduler started — profile={profile or 'default'} "
         f"check={interval}s owner={_lease_owner()}",

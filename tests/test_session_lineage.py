@@ -73,7 +73,7 @@ class TestMigration016:
     def _migrations_without_016(self, tmp_path) -> str:
         """Copy all migrations except 016/017 into a temp dir (simulate v15 DB)."""
         dst = str(tmp_path / "migrations-v15")
-        shutil.copytree(MIGRATIONS_DIR, dst, ignore=shutil.ignore_patterns("016*", "017*"))
+        shutil.copytree(MIGRATIONS_DIR, dst, ignore=shutil.ignore_patterns("016*", "017*", "018*"))
         return dst
 
     def test_016_backfills_existing_sessions_and_adds_bindings(self, tmp_path):
