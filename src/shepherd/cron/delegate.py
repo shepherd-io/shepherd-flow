@@ -59,8 +59,8 @@ async def delegate_task(
     assignee: str,
     body: str,
     parent_task_id: str | None = None,
-    timeout_seconds: int = DEFAULT_TIMEOUT,
-    poll_interval: int = DEFAULT_POLL_INTERVAL,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
 ) -> DelegateResult:
     """Create a child kanban task and wait for its completion.
 

@@ -1,10 +1,10 @@
-"""runtime.db 访问原语与 cron schema 自愈 — 调度/交付/执行体共用。
+"""runtime.db 访问原语与 cron schema 自愈 — 调度/交付/执行体/Story 载体共用。
 
-抽出来的原因：结果交付（``cron/delivery.py``）与执行体（``cron/executor.py``）
-都需要连接、事务、时间口径与变更审计；若都从 ``scheduler.py`` 取会形成循环导入。
-本模块只依赖标准库，谁都可以依赖它。
+抽出来的原因：结果交付（``cron/delivery.py``）、执行体（``cron/executor.py``）
+与 Story 载体（``cron/story_carrier.py``）都需要连接、事务、时间口径与变更审计；
+若都从 ``scheduler.py`` 取会形成循环导入。本模块只依赖标准库，谁都可以依赖它。
 
-schema 口径与 ``migrations/010 + 017 + 018`` 保持同步：版本化迁移是「新鲜安装与测试」
+schema 口径与 ``migrations/010 + 017 + 018 + 019`` 保持同步：版本化迁移是「新鲜安装与测试」
 的权威，``ensure_schema()`` 让生产 runtime.db（可随时重建、不走 MigrationRunner）
 在网关重启时自愈 —— 否则新增列在未迁移的库上会直接报错。
 
@@ -98,6 +98,10 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
     wake_budget_per_hour INTEGER DEFAULT 6,
     attention_required INTEGER DEFAULT 0,
     retry_closed_at TEXT,
+    flow TEXT,
+    story_binding TEXT NOT NULL DEFAULT 'none',
+    story_window TEXT,
+    steps TEXT,
     created_at TEXT DEFAULT (datetime('now', 'localtime')),
     updated_at TEXT DEFAULT (datetime('now', 'localtime'))
 )
@@ -159,7 +163,22 @@ CREATE TABLE IF NOT EXISTS cron_wake_inbox (
 )
 """
 
+# 019 追加的 Story 绑定索引（§2.3）：任务声明绑定模式，运行时「定位/复用」而非每次新建
+_CRON_STORY_BINDINGS_DDL = """
+CREATE TABLE IF NOT EXISTS cron_story_bindings (
+    job_id       TEXT NOT NULL,
+    binding_key  TEXT NOT NULL,
+    story_id     TEXT NOT NULL,
+    mode         TEXT NOT NULL,
+    window_key   TEXT,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    last_used_at TEXT,
+    PRIMARY KEY (job_id, binding_key)
+)
+"""
+
 # 018 追加的列（列名 → 声明）。``owner`` 由 010 的 ``profile`` 重命名而来。
+# 019 追加的列同理（flow / story_binding / story_window / steps）。
 _ADDED_JOB_COLUMNS = {
     "running_since": "TEXT",
     "fail_count": "INTEGER DEFAULT 0",
@@ -176,6 +195,10 @@ _ADDED_JOB_COLUMNS = {
     "wake_budget_per_hour": "INTEGER DEFAULT 6",
     "attention_required": "INTEGER DEFAULT 0",
     "retry_closed_at": "TEXT",
+    "flow": "TEXT",
+    "story_binding": "TEXT NOT NULL DEFAULT 'none'",
+    "story_window": "TEXT",
+    "steps": "TEXT",
 }
 
 _CRON_INDEXES = (
@@ -186,11 +209,12 @@ _CRON_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_cja_job ON cron_job_audit(job_id)",
     "CREATE INDEX IF NOT EXISTS idx_cwi_owner ON cron_wake_inbox(owner, consumed_at)",
     "CREATE INDEX IF NOT EXISTS idx_cwi_job ON cron_wake_inbox(job_id)",
+    "CREATE INDEX IF NOT EXISTS idx_csb_story ON cron_story_bindings(story_id)",
 )
 
 
 def ensure_schema() -> None:
-    """幂等补齐 cron schema（含 017/018 新增列、租约、审计与唤醒表）。
+    """幂等补齐 cron schema（含 017/018/019 新增列、租约、审计、唤醒与 Story 绑定表）。
 
     与 ``SessionManager.ensure_schema`` 同一模式：版本化迁移文件是权威，
     本函数让生产 runtime.db 自愈。
@@ -201,6 +225,7 @@ def ensure_schema() -> None:
         conn.execute(_CRON_LEASE_DDL)
         conn.execute(_CRON_JOB_AUDIT_DDL)
         conn.execute(_CRON_WAKE_INBOX_DDL)
+        conn.execute(_CRON_STORY_BINDINGS_DDL)
 
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(cron_jobs)")}
         # 018：profile → owner（不保留别名；SQLite ≥ 3.25 支持 RENAME COLUMN）
@@ -258,5 +283,73 @@ def audit_trail(job_id: str | None = None, *, limit: int = 100) -> list[dict[str
         else:
             rows = conn.execute(
                 "SELECT * FROM cron_job_audit ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── Story 实例绑定索引（§2.3）────────────────────────────────
+# 定时任务作为 Story 的定时触发器：到点执行时「定位/复用」Story 实例，而不是每次新建。
+# binding_key 由绑定模式派生（singleton → ''；per_run → 运行标记；window → 窗口键）。
+
+def get_story_binding(job_id: str, binding_key: str) -> dict[str, Any] | None:
+    """读取 (任务, 绑定键) → Story 实例的绑定记录；未绑定时返回 None。"""
+    ensure_schema()
+    with _tx() as conn:
+        row = conn.execute(
+            "SELECT * FROM cron_story_bindings WHERE job_id = ? AND binding_key = ?",
+            (job_id, binding_key),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def put_story_binding(
+    job_id: str,
+    binding_key: str,
+    story_id: str,
+    *,
+    mode: str,
+    window_key: str | None = None,
+) -> None:
+    """记录绑定（幂等：同键重写 Story 实例，见于原 Story 消失后重新创建的情况）。"""
+    ensure_schema()
+    now_str = _fmt(_now())
+    with _tx() as conn:
+        conn.execute(
+            """INSERT INTO cron_story_bindings
+               (job_id, binding_key, story_id, mode, window_key, created_at, last_used_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(job_id, binding_key) DO UPDATE SET
+                   story_id = excluded.story_id,
+                   mode = excluded.mode,
+                   window_key = excluded.window_key,
+                   last_used_at = excluded.last_used_at""",
+            (job_id, binding_key, story_id, mode, window_key, now_str, now_str),
+        )
+
+
+def touch_story_binding(job_id: str, binding_key: str) -> None:
+    """刷新「最近使用」时间（复用判定与人工排查的依据）。"""
+    ensure_schema()
+    with _tx() as conn:
+        conn.execute(
+            "UPDATE cron_story_bindings SET last_used_at = ? WHERE job_id = ? AND binding_key = ?",
+            (_fmt(_now()), job_id, binding_key),
+        )
+
+
+def list_story_bindings(job_id: str | None = None, *, limit: int = 50) -> list[dict[str, Any]]:
+    """列出 Story 绑定（命令行 `cron stories` 用）。"""
+    ensure_schema()
+    with _tx() as conn:
+        if job_id:
+            rows = conn.execute(
+                """SELECT * FROM cron_story_bindings WHERE job_id = ?
+                   ORDER BY created_at DESC LIMIT ?""",
+                (job_id, int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM cron_story_bindings ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
             ).fetchall()
     return [dict(r) for r in rows]

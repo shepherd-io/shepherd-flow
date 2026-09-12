@@ -662,6 +662,14 @@ def _result_body(job: dict[str, Any], result: dict[str, Any]) -> str:
         lines.append(f"智能体接管环节 · Agent segment: {job.get('agent_segment')}")
     if result.get("reason"):
         lines.append(f"原因 · Reason: {result.get('reason')}")
+    if result.get("story"):
+        lines.append(
+            f"Story 载体 · Story: `{result.get('story')}`"
+            + (f" · 阶段 {result.get('story_phase')}" if result.get("story_phase") else "")
+            + (f" · 写回任务 {result.get('story_task')}" if result.get("story_task") else "")
+        )
+    if result.get("story_writeback_error"):
+        lines.append(f"写回失败 · write-back error: {result.get('story_writeback_error')}")
     for key in ("stdout", "response", "handoff", "deleted_sessions", "path"):
         if result.get(key):
             lines.append(f"{key}: {str(result[key])[:1500]}")

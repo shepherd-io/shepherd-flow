@@ -227,7 +227,13 @@ def read_handoff(handoff: dict[str, Any]) -> Any:
 # ── 智能体接管：提示词构造与默认执行体 ────────────────────────
 
 def build_agent_prompt(job: dict[str, Any], handoff: dict[str, Any] | None = None) -> str:
-    """构造智能体接管环节的输入（含环节声明与交接物位置）。"""
+    """构造智能体接管环节的输入（含环节声明与交接物位置）。
+
+    ``job["story_context"]`` 由调度器在执行前注入（``cron.story_carrier``）——
+    Story 是「部分脚本 + 部分智能体」与「完全智能体主动执行」两种模式的控制面
+    （docs/design/scheduling.md §2.3）：智能体据此明确当前阶段、意外如何规避、
+    失败为何可分析，而不是靠 prompt 塞历史。
+    """
     parts = [
         "🔁 定时任务（智能体接管环节）· Scheduled job — agent segment",
         f"- 任务 · Job: `{job.get('id')}` {job.get('name')}",
@@ -235,16 +241,18 @@ def build_agent_prompt(job: dict[str, Any], handoff: dict[str, Any] | None = Non
         f"- 参与程度 · Participation: `{job.get('participation')}`",
         f"- 智能体接管环节 · Agent segment: {job.get('agent_segment') or '(未声明)'}",
     ]
-    if handoff:
-        parts.append(
-            f"- 交接物 · Handoff artifact ({handoff.get('format')}): `{handoff.get('path')}`"
-        )
+    if job.get("flow"):
+        parts.append(f"- Flow 模板 · Flow: `{job.get('flow')}`")
     if job.get("skills"):
         parts.append(f"- 技能 · Skills: {job.get('skills')}")
+    if job.get("story_context"):
+        parts.append("")
+        parts.append(str(job["story_context"]))
     if job.get("prompt"):
         parts.append("")
         parts.append(str(job["prompt"]))
     if handoff:
+        parts.append(f"- 交接物 · Handoff artifact ({handoff.get('format')}): `{handoff.get('path')}`")
         parts.append("")
         parts.append("交接物内容 · Handoff content:")
         parts.append("```")

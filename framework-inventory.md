@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-09-12 11:31 | 模块 17 | 工具 25 | 技能 34
+> 生成时间：2026-09-12 11:52 | 模块 17 | 工具 25 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -30,11 +30,13 @@
 - cron/delegate.py: `DelegationError`、`DelegationTimeout`、`DelegationBlocked`、`DelegateResult`、`delegate_task`
 - cron/delivery.py: `is_abnormal`、`is_permission_error`、`parse_target`、`owner_home_target`、`validate_delivery_target`、`resolve_delivery_target`、`DeliveryTransport`、`FeishuTransport`、`FluteTransport`、`default_transport_factory`、`DeliveryResult`、`build_card`、`CronDelivery`、`record_wake`、`list_wakes`、`wake_count_last_hour`、`claim_wake`、`CronWakePoller`、`failure_history`、`build_escalation_message`、`deliver_result`、`escalate`
 - cron/executor.py: `OwnerNotFound`、`OwnerEnvironment`、`load_profile_env`、`load_owner_environment`、`owner_env_scope`、`handoff_dir`、`write_handoff`、`read_handoff`、`build_agent_prompt`、`default_agent_runner`、`execute_declared`
+- cron/orchestration.py: `StepFailed`、`parse_steps`、`validate_steps`、`build_step_body`、`run_steps`
 - cron/scheduler.py: `validate_schedule`、`compute_next_run`、`CronLease`、`get_job`、`list_jobs`、`create_job`、`update_job`、`set_job_status`、`remove_job`、`CronScheduler`、`start_cron_scheduler`
-- cron/storage.py: `CronError`、`ensure_schema`、`record_job_audit`、`audit_trail`
+- cron/storage.py: `CronError`、`ensure_schema`、`record_job_audit`、`audit_trail`、`get_story_binding`、`put_story_binding`、`touch_story_binding`、`list_story_bindings`
+- cron/story_carrier.py: `StoryUnavailable`、`StoryBinding`、`validate_story_declaration`、`window_key`、`binding_key`、`resolve_story`、`story_exists`、`create_carrier_story`、`build_story_context`、`recent_failures`、`write_back`、`summarize_result`、`artifacts_of`、`bindings_json`
 
 ### flow — Flow Engine — Story/Phase/Task 数据库 + 进度报告工具.
-- flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`ensure_schema`、`truncate_title`、`create_story`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
+- flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`ensure_schema`、`truncate_title`、`create_story`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`recent_progress_logs`、`current_phase`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
 - flow/templates.py: `clean_phase_title`、`resolve_flow_phases`、`create_phases_for_flow`
 
 ### gateway — Gateway — multi-platform message ingress and egress.
@@ -323,7 +325,7 @@
 ### test-flow · process
 - 独立测试与验证 · Independent Testing & Verification. 验证已有功能是否按预期工作，只报告不修改生产代码。用户说「测试」「验证」「验收」「回归」时触发。 Verify existing functionality against expectations. Report only — never change production code.
 
-## 迁移 · Migrations（18）
+## 迁移 · Migrations（19）
 
 - 001_initial_schema.sql
 - 002_memories.sql
@@ -343,3 +345,4 @@
 - 016_session_lineage.sql
 - 017_cron_lifecycle.sql
 - 018_cron_ownership_delivery.sql
+- 019_cron_story_orchestration.sql

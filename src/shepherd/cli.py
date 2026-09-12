@@ -10,8 +10,10 @@ Usage:
 
 from __future__ import annotations
 
-import argparse, asyncio, os, sys
+import argparse, asyncio, json, os, sys
 from pathlib import Path
+from typing import Any
+
 import yaml
 
 from .profile_cli import handle_command as profile_handle, register_subparser as profile_register
@@ -139,6 +141,24 @@ def _parse_args():
                              help="Shell command (script part of a script/hybrid job)")
     cron_create.add_argument("--prompt", default=None, help="Prompt text (agent jobs)")
     cron_create.add_argument("--skills", default=None, help="Comma-separated skills")
+    cron_create.add_argument(
+        "--flow", default=None,
+        help="Flow 模板 · Flow template (hybrid/agent only; enables the Story carrier)",
+    )
+    cron_create.add_argument(
+        "--story-binding", dest="story_binding", default=None,
+        help="Story 绑定模式 · Story binding: singleton (default with --flow) | "
+             "per_run | window | none",
+    )
+    cron_create.add_argument(
+        "--story-window", dest="story_window", default=None,
+        help="窗口期粒度 · Story window grain (binding=window): day | week | month",
+    )
+    cron_create.add_argument(
+        "--steps", default=None,
+        help='静态编排步骤 · Static orchestration steps (JSON array or @file.json): '
+             '[{"title": "...", "assignee": "...", "body": "..."}]',
+    )
     cron_create.add_argument("--max-runs", type=int, default=None, help="Max executions (then disabled)")
     cron_create.add_argument("--timeout", type=int, default=600, help="Per-run timeout seconds")
     cron_create.add_argument("--reason", default=None,
@@ -152,6 +172,22 @@ def _parse_args():
     cron_update.add_argument("--command", dest="script_command", default=None)
     cron_update.add_argument("--prompt", default=None)
     cron_update.add_argument("--skills", default=None)
+    cron_update.add_argument(
+        "--flow", default=None,
+        help="Flow 模板 · Flow template (hybrid/agent only; enables the Story carrier)",
+    )
+    cron_update.add_argument(
+        "--story-binding", dest="story_binding", default=None,
+        help="Story 绑定模式 · Story binding: singleton | per_run | window | none",
+    )
+    cron_update.add_argument(
+        "--story-window", dest="story_window", default=None,
+        help="窗口期粒度 · Story window grain (binding=window): day | week | month",
+    )
+    cron_update.add_argument(
+        "--steps", default=None,
+        help='静态编排步骤 · Static orchestration steps (JSON array or @file.json)',
+    )
     cron_update.add_argument("--max-runs", dest="max_runs", type=int, default=None)
     cron_update.add_argument("--timeout", dest="timeout", type=int, default=None)
     cron_update.add_argument("--participation", default=None)
@@ -177,6 +213,13 @@ def _parse_args():
     cron_wakes.add_argument("--limit", type=int, default=20)
     cron_wakes.add_argument("--pending", action="store_true",
                             help="Only un-consumed wakes")
+
+    # stories —— Story 绑定索引（定时任务 → Story 实例，§2.3）
+    cron_stories = cron_sub.add_parser(
+        "stories", help="Show the Story bindings (job → story instance)"
+    )
+    cron_stories.add_argument("job_id", nargs="?", default=None, help="Job ID (omit for all)")
+    cron_stories.add_argument("--limit", type=int, default=50)
 
     for _action, _help in (("enable", "Enable a cron job"),
                            ("disable", "Disable a cron job"),
@@ -211,6 +254,21 @@ def _parse_args():
     return p.parse_args()
 
 
+def _load_json_arg(raw: str | None) -> Any:
+    """解析命令行 JSON 参数：``@file.json`` 从文件读，否则按字面 JSON 解析。"""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if text.startswith("@"):
+        from pathlib import Path
+
+        path = Path(text[1:]).expanduser()
+        if not path.is_file():
+            raise ValueError(f"文件不存在 · file not found: {path}")
+        text = path.read_text(encoding="utf-8")
+    return json.loads(text)
+
+
 def _handle_cron(args) -> int:
     """cron 子命令 —— 任务的创建、列出、修改、启用、停用、移除、立即执行一次、审计。
 
@@ -223,7 +281,7 @@ def _handle_cron(args) -> int:
     if action is None:
         print(
             "Error: missing cron action "
-            "(list|show|create|update|enable|disable|remove|run-once|audit|wakes)",
+            "(list|show|create|update|enable|disable|remove|run-once|audit|wakes|stories)",
             file=sys.stderr,
         )
         return 2
@@ -254,6 +312,11 @@ def _handle_cron(args) -> int:
 
     if action == "create":
         try:
+            steps = _load_json_arg(args.steps)
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"Error: --steps 非法 · invalid steps JSON: {exc}", file=sys.stderr)
+            return 2
+        try:
             job = cron_mod.create_job(
                 job_id=args.job_id,
                 name=args.name,
@@ -271,6 +334,10 @@ def _handle_cron(args) -> int:
                 command=args.script_command,
                 prompt=args.prompt,
                 skills=args.skills,
+                flow=args.flow,
+                story_binding=args.story_binding,
+                story_window=args.story_window,
+                steps=steps,
                 max_runs=args.max_runs,
                 timeout_seconds=args.timeout,
                 reason=args.reason,
@@ -278,19 +345,35 @@ def _handle_cron(args) -> int:
         except cron_mod.CronError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
+        story_note = ""
+        if str(job.get("story_binding") or "none") != "none":
+            story_note = (
+                f", story={job['story_binding']}"
+                + (f"/{job['story_window']}" if job.get("story_window") else "")
+                + f", flow={job.get('flow')}"
+            )
         print(
             f"Created cron job {job['id']} ({job['job_type']}/{job['participation']}, "
-            f"owner={job['owner']}, {job['schedule']}) — next run: {job['next_run_at']}"
+            f"owner={job['owner']}, {job['schedule']}{story_note}) — next run: {job['next_run_at']}"
         )
         return 0
 
     if action == "update":
+        try:
+            steps = _load_json_arg(args.steps)
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"Error: --steps 非法 · invalid steps JSON: {exc}", file=sys.stderr)
+            return 2
         changes = {
             "name": args.name,
             "schedule": args.schedule,
             "command": args.script_command,
             "prompt": args.prompt,
             "skills": args.skills,
+            "flow": args.flow,
+            "story_binding": args.story_binding,
+            "story_window": args.story_window,
+            "steps": steps,
             "max_runs": args.max_runs,
             "timeout_seconds": args.timeout,
             "participation": args.participation,
@@ -350,6 +433,19 @@ def _handle_cron(args) -> int:
                 print(f"       降级原因 · degrade: {row['degrade_reason']}")
             if row.get("delivery_error"):
                 print(f"       投递错误 · delivery error: {row['delivery_error']}")
+        return 0
+
+    if action == "stories":
+        rows = cron_mod.list_story_bindings(args.job_id, limit=args.limit)
+        if not rows:
+            print("(no story bindings)")
+            return 0
+        for row in rows:
+            print(
+                f"  {row['job_id']:22s} mode={row['mode']:9s} "
+                f"key={row['binding_key'] or '-':22s} story={row['story_id']:20s} "
+                f"used={row['last_used_at'] or row['created_at']}"
+            )
         return 0
 
     if action in ("enable", "disable"):

@@ -32,6 +32,11 @@
 ``reaction`` 决定是否唤醒归属智能体（``always`` / ``on_failure`` 默认 / ``never``），
 平台能力不足时降级为文本且记录原因。
 
+Story 触发（§2.3）与多智能体协作（§五）：智能体参与的任务可声明 Flow 模板与 Story
+绑定模式（单例 / 每次新建 / 窗口期）——执行前定位/复用 Story 实例并把其持久状态注入
+智能体（当前阶段 / 既往结论 / 失败依据），执行后把结论与进展写回 Story；
+``steps`` 声明静态编排（步骤 + 承接者），逐步委派到看板并等待结果。
+
 Design: docs/design/scheduling.md
 """
 
@@ -53,6 +58,8 @@ import croniter
 
 from . import delivery as _delivery
 from . import executor as _executor
+from . import orchestration as _orchestration
+from . import story_carrier as _carrier
 from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模块取这些名字）
     RUNTIME_DB_PATH,
     _TS_FMT,
@@ -64,6 +71,7 @@ from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模�
     _tx,
     audit_trail,
     ensure_schema,
+    list_story_bindings,  # noqa: F401 - CLI `cron stories` 用
     record_job_audit,
 )
 
@@ -337,6 +345,10 @@ def create_job(
     command: str | None = None,
     prompt: str | None = None,
     skills: str | None = None,
+    flow: str | None = None,
+    story_binding: str | None = None,
+    story_window: str | None = None,
+    steps: Any = None,
     max_runs: int | None = None,
     timeout_seconds: int = 600,
     reason: str | None = None,
@@ -346,6 +358,8 @@ def create_job(
     - 表达式非法 / 类型未知 / id 冲突 / 归属越权 / 参与程度与执行体不匹配 /
       投递目标未授权 —— 全部在入库前拦下（§九：不得静默入库）
     - 智能体创建的任务，归属只能是创建者自己（§三 3.3）
+    - Story 触发声明（§2.3）：Flow 模板 + 绑定模式 + 窗口期粒度必须自洽
+    - 静态编排（§五）：steps 声明「步骤 + 承接者」，仅智能体参与的任务可声明
     """
     ensure_schema()
 
@@ -385,6 +399,14 @@ def create_job(
     if job_type == "script" and mode == "script" and not (command or "").strip():
         raise CronError("script 任务必须提供 --command · script job requires a command")
 
+    # ── Story 触发声明（§2.3）──
+    flow_name, binding, window = _carrier.validate_story_declaration(
+        participation=mode, flow=flow, story_binding=story_binding, story_window=story_window,
+    )
+
+    # ── 静态编排（§五 5.3）──
+    steps_json = _orchestration.validate_steps(steps, participation=mode)
+
     # ── 结果交付与反应（§十）──
     reaction = (reaction or "on_failure").strip()
     if reaction not in _delivery.REACTIONS:
@@ -407,19 +429,24 @@ def create_job(
             """INSERT INTO cron_jobs
                (id, name, schedule, job_type, owner, created_by, skills, prompt, command,
                 participation, agent_segment, handoff_format, delivery_target, origin,
-                reaction, wake_budget_per_hour,
+                reaction, wake_budget_per_hour, flow, story_binding, story_window, steps,
                 status, next_run_at, run_count, max_runs, timeout_seconds, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       ?, ?, ?, ?,
                        'active', ?, 0, ?, ?, ?, ?)""",
             (jid, name.strip(), expr, job_type, owner, who, skills, prompt,
              (command or "").strip() or None, mode, segment, handoff, delivery_target,
              (origin or os.environ.get("SHEPHERD_ORIGIN") or None), reaction, budget,
+             flow_name, binding, window, steps_json,
              next_run, max_runs, int(timeout_seconds), now_str, now_str),
         )
 
     record_job_audit(
         jid, changed_by=who, field="(created)",
-        new_value=f"{job_type}/{mode}/owner={owner}", reason=reason,
+        new_value=f"{job_type}/{mode}/owner={owner}"
+                  + (f"/flow={flow_name}/story={binding}" if binding != "none" else "")
+                  + (f"/steps={len(_orchestration.parse_steps(steps_json))}" if steps_json else ""),
+        reason=reason,
     )
     logger.info("Cron job created: %s (%s, %s, owner=%s)", jid, expr, job_type, owner)
     return get_job(jid)  # type: ignore[return-value]
@@ -430,6 +457,7 @@ UPDATABLE_FIELDS = (
     "name", "schedule", "command", "prompt", "skills", "max_runs", "timeout_seconds",
     "participation", "agent_segment", "handoff_format",
     "delivery_target", "origin", "reaction", "wake_budget_per_hour",
+    "flow", "story_binding", "story_window", "steps",
 )
 
 
@@ -481,6 +509,25 @@ def update_job(
             changes["agent_segment"] = segment
         if "handoff_format" in changes or mode != "hybrid":
             changes["handoff_format"] = handoff
+    # Story 触发声明（§2.3）与静态编排（§五）：任一相关字段变化都要重新自洽
+    if {"participation", "flow", "story_binding", "story_window", "steps"} & set(changes):
+        flow_name, binding, window = _carrier.validate_story_declaration(
+            participation=str(merged.get("participation") or "script"),
+            flow=merged.get("flow"),
+            story_binding=merged.get("story_binding"),
+            story_window=merged.get("story_window"),
+        )
+        changes["flow"] = flow_name
+        changes["story_binding"] = binding
+        changes["story_window"] = window
+        if "steps" in changes:
+            changes["steps"] = _orchestration.validate_steps(
+                changes["steps"], participation=str(merged.get("participation") or "script")
+            )
+        elif str(merged.get("steps") or "").strip():
+            # 参与程度降级为纯脚本时，编排声明必须一并清除（否则是无主的孤儿声明）
+            if str(merged.get("participation") or "") == "script":
+                changes["steps"] = None
     if "delivery_target" in changes:
         changes = {
             **changes,
@@ -591,6 +638,7 @@ class CronScheduler:
         agent_runner: Any = None,
         delivery: Any = None,
         wake_handler: Any = None,
+        delegate_poll_interval: float | None = None,
     ):
         self.check_interval = check_interval
         self.profile = profile
@@ -607,6 +655,11 @@ class CronScheduler:
         self.delivery = delivery or _delivery.CronDelivery()
         # 同进程唤醒处理器（§十 10.3）：结果投递给归属智能体时免等轮询。
         self.wake_handler = wake_handler
+        # 静态编排的委派轮询间隔（§五）：默认取委派模块默认值，验收/测试可调小。
+        self.delegate_poll_interval = (
+            float(delegate_poll_interval) if delegate_poll_interval is not None
+            else float(_orchestration.DELEGATE_POLL_SECONDS)
+        )
 
     # ── 主循环 ────────────────────────────────────────────────
 
@@ -965,12 +1018,90 @@ class CronScheduler:
         ``script``  → 只跑确定性部分
         ``hybrid``  → 脚本段产出交接物 → 智能体接管环节归纳
         ``agent``   → 完全智能体主动执行（按归属重建环境，隔离实例）
+
+        Story 触发（§2.3）：声明了 Story 载体的任务，执行前先定位/复用 Story 实例，
+        把它的持久状态（当前阶段 / 既往结论 / 失败依据）注入智能体段；执行后把结论与
+        进展写回 Story。定位失败 → 明确失败（不能用错误的上下文执行）；写回失败挂到
+        结果上（不掩盖执行本身的结果）。
+
+        静态编排（§五）：steps 声明时，智能体段由多个智能体接力完成（见
+        :meth:`_run_agent_segment`）。
         """
-        return await _executor.execute_declared(
-            job,
+        # 运行标记 = 本次执行的唯一身份（任务 + 第几次 + 触发时刻）。
+        # 必须**逐次唯一**：``per_run`` 绑定模式以它为 Story 实例的坐标，若两次执行
+        # 落在同一秒（``* * * * *`` + 手动 run-once 撞车）就会复用同一条 Story，
+        # 「每次执行产生一条新 Story」的契约随之失效。执行序数由 run_count 提供
+        # （并发执行已被 running_since 占位排除，序数单调递增）。
+        run_marker = (
+            f"{job.get('id')}-run{int(job.get('run_count') or 0) + 1}"
+            f"-{_now().strftime('%Y%m%d%H%M%S')}"
+        )
+        run_job = dict(job)
+        run_job["run_marker"] = run_marker
+
+        binding: _carrier.StoryBinding | None = None
+        if str(job.get("story_binding") or "none") != "none":
+            try:
+                binding = _carrier.resolve_story(job, run_marker=run_marker)
+                if binding is not None:
+                    run_job["story_context"] = _carrier.build_story_context(job, binding)
+                    run_job["story_binding_resolved"] = binding.to_dict()
+            except _carrier.StoryUnavailable as exc:
+                logger.error("Cron job %s Story 载体不可用 · carrier unavailable: %s", job.get("id"), exc)
+                return {
+                    "status": "error",
+                    "reason": f"Story 载体不可用 · story carrier unavailable: {exc}"[:500],
+                }
+            except Exception as exc:  # noqa: BLE001 - Story 定位失败 → 明确失败，不静默降级
+                logger.exception("Cron job %s Story 定位失败 · carrier resolve failed", job.get("id"))
+                return {
+                    "status": "error",
+                    "reason": f"Story 定位失败 · story resolve failed: {type(exc).__name__}: {exc}"[:500],
+                }
+
+        result = await _executor.execute_declared(
+            run_job,
             script_runner=self._run_script_segment,
             agent_runner=self._run_agent_segment,
         )
+
+        if binding is not None:
+            self._write_story_back(run_job, binding, result, run_marker=run_marker)
+        return result
+
+    def _write_story_back(
+        self,
+        job: dict[str, Any],
+        binding: "_carrier.StoryBinding",
+        result: dict[str, Any],
+        *,
+        run_marker: str,
+    ) -> None:
+        """结论与进展写回 Story（§2.3）。写回失败只挂结果，不改执行结论。"""
+        status = str(result.get("status") or "error")
+        blockers = [str(result.get("reason") or "")] if status != "ok" else []
+        try:
+            info = _carrier.write_back(
+                job, binding,
+                status=status,
+                summary=_carrier.summarize_result(
+                    result, limit=_carrier.WRITEBACK_SUMMARY_LIMIT, flatten=False
+                ),
+                blockers=[b for b in blockers if b],
+                artifacts=_carrier.artifacts_of(result),
+                run_marker=run_marker,
+            )
+        except _carrier.StoryUnavailable as exc:
+            logger.warning(
+                "Cron job %s 写回 Story 失败 · story write-back failed: %s", job.get("id"), exc
+            )
+            result["story"] = binding.story_id
+            result["story_writeback_error"] = str(exc)[:300]
+            return
+        result["story"] = info.get("story_id")
+        result["story_phase"] = info.get("phase_title")
+        result["story_task"] = info.get("task_id")
+        result["story_writeback"] = info.get("channel")
 
     async def _run_script_segment(self, job: dict[str, Any]) -> dict[str, Any]:
         """脚本段：确定性工作（系统维护或命令行），不引入智能体的不确定性。"""
@@ -994,8 +1125,27 @@ class CronScheduler:
     async def _run_agent_segment(
         self, job: dict[str, Any], handoff: dict[str, Any] | None = None
     ) -> Any:
-        """智能体接管环节：以归属智能体身份跑一次**隔离**的 agent 轮次（§三 / §四）。"""
-        return await self.agent_runner(job, handoff)
+        """智能体接管环节：以归属智能体身份跑一次**隔离**的 agent 轮次（§三 / §四）。
+
+        声明了 ``steps`` 的任务走**静态编排**（§五）：逐步委派到看板并等待结果，依赖由
+        看板父任务关系表达，步骤间产物进下一步正文；任一步失败 → 抛出带步骤定位与 Story
+        背景的失败，让失败可分析（§2.3 第 3 条）。
+        """
+        steps = _orchestration.parse_steps(job.get("steps"))
+        if not steps:
+            return await self.agent_runner(job, handoff)
+
+        resolved = job.get("story_binding_resolved") or {}
+        return await _orchestration.run_steps(
+            job,
+            steps,
+            story_context=str(job.get("story_context") or ""),
+            story_id=resolved.get("story_id"),
+            handoff=handoff,
+            run_marker=str(job.get("run_marker") or ""),
+            timeout_seconds=float(job.get("timeout_seconds") or 600),
+            poll_interval=self.delegate_poll_interval,
+        )
 
     # ── 脚本段：命令行 ────────────────────────────────────────
 

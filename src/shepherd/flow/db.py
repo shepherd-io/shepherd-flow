@@ -635,6 +635,38 @@ def write_progress_log(
     return report
 
 
+# ── Progress log 读取（Story 载体的「既往结论」来源）─────────────
+
+def recent_progress_logs(story_id: str, limit: int = 5) -> list[dict]:
+    """读取 Story 最近的进度日志（按时间倒序 → 返回按时间正序）。
+
+    用途：定时任务以 Story 为载体时，智能体介入需要读回「前因与既往结论」
+    （docs/design/scheduling.md §2.3 第 2 条）。返回原始列的子集，避免全表结构泄漏。
+    """
+    ensure_schema()
+    conn = _connect()
+    rows = conn.execute(
+        """SELECT report_id, task_id, status, summary, blockers, created_at
+           FROM flow_progress_log WHERE story_id = ?
+           ORDER BY created_at DESC, rowid DESC LIMIT ?""",
+        (story_id, int(limit)),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in reversed(rows)]
+
+
+def current_phase(story_id: str) -> Optional[FlowPhase]:
+    """Story 的「当前阶段」= 第一个未完成（status != 'done'）的阶段。
+
+    找不到（无阶段 / 全部完成）→ None。定时任务据此告知智能体「当前处于哪个阶段」
+    （§2.3 第 1 条），而不是让它每次重新推断。
+    """
+    for phase in get_story_phases(story_id):
+        if phase.status != "done":
+            return phase
+    return None
+
+
 # ── Story deletion · 删除 Story ──
 
 def delete_story(story_id: str) -> bool:
