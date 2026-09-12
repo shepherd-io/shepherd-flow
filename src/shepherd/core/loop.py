@@ -23,6 +23,7 @@ from ..tools import (
     STORY_BIND_TOOL_DEF, STORY_DELETE_TOOL_DEF,
     STORY_ARCHIVE_TOOL_DEF,
     LIST_FLUTE_AGENTS_TOOL_DEF,
+    CRON_TOOL_DEF,
 )
 from ..tools.db_query import db_query_tool
 from ..tools.skill_view import SKILL_VIEW_TOOL_DEF
@@ -66,6 +67,12 @@ def _build_registry() -> ToolRegistry:
     registry.register(STORY_DELETE_TOOL_DEF)
     registry.register(STORY_ARCHIVE_TOOL_DEF)
     registry.register(LIST_FLUTE_AGENTS_TOOL_DEF)
+    # cron: 智能体侧周期任务通道 —— 所有 profile 主 agent 可见（登记自己的周期工作），
+    # 六条边界在工具内强制（归属=调用者 / 上限 / 执行体白名单 / 投递目标 / 递归 / 表达式）。
+    # Agent-side cron channel — visible to every main agent; the six boundaries are
+    # enforced inside the tool (owner / caps / job-type whitelist / delivery target /
+    # recursion / schedule validation).
+    registry.register(CRON_TOOL_DEF)
     # ── Audit logging (Tier 1-3) ──
     # 独立 audit.db，与 runtime.db（messages）物理分离；approval engine 保持 None
     # Independent audit.db, physically separate from runtime.db (messages);

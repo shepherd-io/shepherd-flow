@@ -13,6 +13,10 @@ Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启�
      - C 机器级     → 绝对拦截（deny）
      - D 自我修改   → 按流程模式（BUSINESS deny / DEVELOPMENT approval）
      - E 编码绕过   → 解码后按内容分类（基础检测）
+     - F 命令通道绕过后门（v2.1）→ 绝对拦截（deny）：
+       ``shepherd cron create/update/remove`` 直调 —— 智能体侧周期任务登记只能走
+       ``cron`` 工具（边界在工具层强制），CLI 直调会绕过归属/上限/白名单/递归门禁；
+       只读的 ``cron list/show/audit/wakes/stories`` 放行
      - 其他         → 放行（read/grep/查询查 bug 不设限）
   3. 路径保护（write_file / patch）: resolve 后命中保护目录 → 按流程模式
   4. 流程模式: BUSINESS（默认，框架修改直接拒绝）/ DEVELOPMENT（需 code.modify P0 审批）
@@ -333,6 +337,93 @@ _SQLITE3_ARG_OPTIONS = frozenset(
     {"cmd", "init", "separator", "nullvalue", "newline", "vfs", "A", "a"}
 )
 
+# ── 命令通道绕过后门 · CLI-bypass detection (v2.1) ───────────────────
+# 智能体侧的周期任务登记通道是 ``cron`` 工具（``tools/cron_tool.py``），六条边界
+# （归属 / 上限 / 执行体白名单 / 投递目标 / 递归 / 表达式）在**工具层**强制。
+# 但只加工具不堵后门的话，智能体仍可用 ``terminal`` 直调
+# ``shepherd cron create/update/remove`` 绕过门禁 —— 新工具就只是「建议性通道」。
+# 故在此**同步拦截**，精确到子命令（只读的 ``cron list/show/audit/wakes/stories``
+# 一律放行 —— 读操作永远放行）。
+#
+# 精度 · Precision: 只认「真的在执行 CLI」的形态 ——
+#   - 段首命令是 shepherd（含绝对路径 / sudo / env 前缀）
+#   - ``python -m shepherd cron …``
+#   - ``bash -c "<cmd>"`` / ``sh -c`` 包装（递归剥离，限深）
+#   - ``… | bash`` / ``… | sh``（整条文本都会被 shell 执行 → 放宽位置判定）
+# ``grep "shepherd cron create" docs/`` 这类只读/叙述形态**不拦**。
+# 已知残留 · Known gap: ``python -c`` 内拼接调用、heredoc 注入（与 sqlite3 直连写
+# 检测的残留同类，后续加固方向）。
+_CRON_BYPASS_ACTIONS = frozenset({"create", "update", "remove"})
+_CRON_BYPASS_DEPTH = 3
+_CRON_SHAPE_ANYWHERE = re.compile(r"\bshepherd\s+cron\s+(?:create|update|remove)\b")
+_SHELL_VERBS = frozenset({"bash", "sh", "zsh", "dash"})
+
+
+def _token_basename(tok: str) -> str:
+    """词 → 命令名（去引号 + basename）· Token → command name."""
+    clean = tok.strip("\"'")
+    return os.path.basename(clean) or clean
+
+
+def _shepherd_cron_action(tokens: list[str]) -> Optional[str]:
+    """识别 ``shepherd cron <create|update|remove>`` 调用形态 · Detect the CLI form.
+
+    只在「命令位置」识别（段首 / sudo / env / ``python -m shepherd``），
+    因此 ``grep shepherd cron create`` 之类不会误伤。
+    """
+    for i, tok in enumerate(tokens):
+        if _token_basename(tok) != "shepherd":
+            continue
+        if i:
+            prev = _token_basename(tokens[i - 1])
+            if prev not in ("sudo", "env") and tokens[i - 1] != "-m":
+                continue
+        rest = [_token_basename(t) for t in tokens[i + 1 : i + 3]]
+        if len(rest) == 2 and rest[0] == "cron" and rest[1] in _CRON_BYPASS_ACTIONS:
+            return f"shepherd cron {rest[1]}"
+    return None
+
+
+def _dash_c_payload(seg: str) -> Optional[str]:
+    """取 ``bash -c "<cmd>"`` 的命令串 · Extract the -c payload (shell wrappers)."""
+    try:
+        tokens = shlex.split(seg, posix=True)
+    except Exception:
+        return None
+    for i, tok in enumerate(tokens):
+        if tok in ("-c", "--command") and i + 1 < len(tokens):
+            return tokens[i + 1]
+    return None
+
+
+def _cron_cli_bypass_hit(command: str, depth: int = 0) -> Optional[str]:
+    """检测直调 ``shepherd cron create/update/remove`` 的绕过后门形态。
+
+    Returns: 命中的命令片段（审计用），未命中 None.
+    """
+    for seg in _split_segments(command):
+        try:
+            tokens = shlex.split(seg, posix=True)
+        except Exception:
+            tokens = seg.split()
+        hit = _shepherd_cron_action(tokens)
+        if hit:
+            return hit
+        verb = _segment_verb(seg)
+        if verb not in _SHELL_VERBS:
+            continue
+        payload = _dash_c_payload(seg)
+        if payload and depth < _CRON_BYPASS_DEPTH:
+            inner = _cron_cli_bypass_hit(payload, depth + 1)
+            if inner:
+                return inner
+        elif not payload:
+            # 无 -c 的 shell 段 = 消费 stdin（`echo … | bash`）→ 整条文本会被执行
+            m = _CRON_SHAPE_ANYWHERE.search(command)
+            if m:
+                return m.group(0)
+    return None
+
 
 # ── 路径工具 · Path helpers ─────────────────────────────────────────
 
@@ -529,6 +620,18 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
         "label": "编码绕过 · Encoding bypass",
         "reason": "检测到编码绕过拦截 · Encoding bypass detected",
         "replacement": "请直接表达操作意图，不要编码包装 · State intent directly, no encoding wrapper",
+    },
+    "cron_bypass": {
+        "label": "任务登记绕过后门 · Cron CLI bypass",
+        "reason": (
+            "禁止用命令行直调 shepherd cron create/update/remove —— 该通道绕过智能体侧"
+            "边界（归属 / 上限 / 执行体白名单 / 投递目标 / 递归）"
+            " · Direct CLI task registration bypasses the agent-side boundaries"
+        ),
+        "replacement": (
+            "请改用 cron 工具（action=create/update/remove）· Use the `cron` tool instead — "
+            "it enforces owner / max_runs / timeout / job_type / delivery_target / recursion"
+        ),
     },
 }
 
@@ -984,6 +1087,19 @@ def check_command(command: str) -> GuardResult:
             blocked=True, category="machine", decision="deny",
             reason=meta["reason"], replacement=meta["replacement"],
             matched=machine_match.group(0), flow_mode=get_flow_mode().value,
+        )
+
+    # ── 2b. 命令通道绕过后门（v2.1）· CLI-bypass back door ──
+    # 智能体侧的周期任务登记只能走 ``cron`` 工具（边界在工具层强制）；直调
+    # ``shepherd cron create/update/remove`` 会绕过门禁 → 绝对拦截（fail-closed），
+    # 与流程模式无关（这不是「改框架代码」，是绕权限边界；替代路径永远存在 = 用工具）。
+    bypass = _cron_cli_bypass_hit(command)
+    if bypass:
+        meta = _CATEGORY_META["cron_bypass"]
+        return GuardResult(
+            blocked=True, category="cron_bypass", decision="deny",
+            reason=meta["reason"], replacement=meta["replacement"],
+            matched=bypass, flow_mode=get_flow_mode().value,
         )
 
     # ── 3. 自我修改（按流程模式）· Self-modification (by flow mode) ──

@@ -292,6 +292,7 @@ from shepherd.tools.story_archive import (
     set_locale as story_archive_set_locale,
 )
 from shepherd.tools.todo_tool import set_locale as todo_set_locale
+from shepherd.tools.cron_tool import set_locale as cron_set_locale
 from shepherd.core.loop import set_locale as loop_set_locale
 from shepherd.gateway.flow_enforcer import (
     FlowEnforcer,
@@ -480,6 +481,8 @@ story_archive_set_locale(reporter.locales.lang)
 todo_set_locale(reporter.locales.lang)
 # 末段提醒文案语言与 reporter 对齐 · align end-of-budget reminders with reporter
 loop_set_locale(reporter.locales.lang)
+# cron 工具返回消息语言与 reporter 对齐 · align cron tool locale with reporter
+cron_set_locale(reporter.locales.lang)
 
 # ── Review Agent: fork review every N turns ──
 # skill_manage 默认写入 L3（profile 专属技能目录），不污染 L1 开源仓库树。

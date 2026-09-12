@@ -1,0 +1,663 @@
+"""cron_tool — 智能体侧周期任务通道 · Agent-side cron channel.
+
+设计文档 · Design: docs/design/scheduling.md §九（任务的定义与操作 —— 双通道并存）
+
+任务登记有两条通道：
+
+  - **命令行** ``shepherd cron …`` —— 供人与脚本使用（全量能力：含立即执行一次 / 静态编排 /
+    诊断查询）
+  - **智能体工具** ``cron``（本文件）—— 供智能体自己登记周期工作
+
+本工具是 CLI 能力之上的**薄封装**，但**边界在工具层强制**（对齐本仓库既有范式：
+``skill_publish`` 工具内角色门禁、``story_delete`` 工具内接审批）。
+
+为什么必须强边界：智能体创建任务等于获得**持续执行权** —— 一次性动作变成会重复发生的动作。
+
+六条边界（逐条可测 · each testable）:
+
+  1. 归属强制 = 调用者自己（``security.roles.current_profile_id()``；**不用**
+     ``Profile.tools`` —— 该字段全仓无消费点，是悬空字段），``created_by = agent:<profile>``
+  2. ``job_type`` 白名单 —— 禁 ``backup / cleanup / curator``（会删数据的维护类）
+  3. ``delivery_target`` 白名单 —— 仅 ``home / origin``（禁 ``feishu:<chat_id>`` /
+     ``flute:<agent>``）
+  4. 上限强制 —— ``max_runs`` 必须显式给出且 ≤ 100；``timeout_seconds`` ≤ 3600
+  5. 递归防护 —— 由定时任务唤起的智能体（``SHEPHERD_CRON_CONTEXT`` 非空）不得再创建任务
+  6. 表达式校验复用 ``cron.scheduler.validate_schedule`` —— 解析失败**明确报错、不落库**
+
+有意不提供 · Deliberately absent（塞进来只会让门禁表面积膨胀）:
+
+  - ``run-once`` —— 立即执行一次 = 智能体本可自己干活，登记层不承担该语义
+  - ``steps`` —— 静态编排属 ``cron/orchestration.py`` 职责
+  - ``audit / wakes / stories`` —— 只读诊断，CLI 已够
+
+命令行绕过后门（``terminal`` 直调 ``shepherd cron create``）由
+``security/self_guard.check_command`` **同步拦截** —— 只加工具不堵后门，本通道就只是
+「建议性通道」。
+
+审计 · Audit：落库经 ``cron.scheduler`` 写 ``cron/storage.record_job_audit``，
+``changed_by`` / ``created_by`` = ``agent:<profile>``（与 CLI 的 ``cli:<user>`` 区分）。
+
+Design: docs/design/scheduling.md §九
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+from ..cron.executor import CRON_CONTEXT_ENV
+from ..cron.scheduler import (
+    CronError,
+    create_job,
+    get_job,
+    list_jobs,
+    remove_job,
+    set_job_status,
+    update_job,
+    validate_schedule,
+)
+from ..locales import LocaleManager
+
+# ── 边界常量（单一事实源，测试直接引用）· Boundary constants ──────────
+ACTIONS = ("list", "show", "create", "update", "enable", "disable", "remove")
+MUTATING_ACTIONS = ("create", "update", "enable", "disable", "remove")
+
+# 边界 2：智能体可登记的执行体类型（维护类不在内）
+AGENT_JOB_TYPES = ("script", "hybrid", "agent")
+FORBIDDEN_JOB_TYPES = ("backup", "cleanup", "curator")
+
+# 边界 3：智能体可用的投递目标（显式会话目标一律不允许）
+AGENT_DELIVERY_TARGETS = ("home", "origin")
+
+# 边界 4：上限
+MAX_RUNS_LIMIT = 100
+TIMEOUT_LIMIT = 3600
+DEFAULT_TIMEOUT_SECONDS = 600
+
+# 审计原因（审计库数据保持纯英文/稳定，不走 locales）
+AUDIT_REASON = "registered via agent cron tool"
+
+_locales = LocaleManager()
+
+
+def set_locale(lang: str) -> None:
+    """设置返回消息语言 · Set locale (Gateway aligns it with the status reporter)."""
+    global _locales
+    _locales = LocaleManager(lang)
+
+
+def _t(key: str, **kwargs: Any) -> str:
+    return _locales.t(f"cron.{key}", **kwargs)
+
+
+def _dumps(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _reject(code: str, message: str, **extra: Any) -> str:
+    """边界拒绝 / 校验失败 —— 明确可读，且**没有任何落库**。"""
+    return _dumps({"status": "rejected", "error": code, "message": message, **extra})
+
+
+def _ok(status: str, message: str, **extra: Any) -> str:
+    return _dumps({"status": status, "message": message, **extra})
+
+
+def _caller() -> str:
+    """当前调用者 profile · Caller profile id (identity source: security/roles)."""
+    from ..security.roles import current_profile_id
+
+    return current_profile_id()
+
+
+def _cron_invoked_by() -> str:
+    """本智能体是否由定时任务唤起 · Non-empty when this run was launched by a job."""
+    return (os.environ.get(CRON_CONTEXT_ENV) or "").strip()
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _provided(value: Any) -> bool:
+    """参数是否显式给出（None / 空串 = 未给出）· Was the parameter explicitly given?"""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def _owned(job: dict[str, Any] | None, job_id: str, caller: str) -> str | None:
+    """归属门禁 —— 返回拒绝消息；通过则 None。
+
+    智能体只能管理自己名下的任务（不得改他人任务 = 借用他人持续执行权）。
+    读（list / show）不受此限。
+    """
+    if job is None:
+        return _reject("not_found", _t("not_found", job_id=job_id))
+    owner = str(job.get("owner") or "")
+    if owner != caller:
+        return _reject(
+            "not_owned",
+            _t("not_owned", job_id=job_id, owner=owner, profile=caller),
+            job_id=job_id,
+        )
+    return None
+
+
+def _check_limits(max_runs: Any, timeout_seconds: Any) -> str | None:
+    """边界 4：max_runs 必填且 ≤ 上限；timeout ≤ 上限。返回拒绝消息或 None。"""
+    runs = _as_int(max_runs)
+    if runs is None:
+        return _reject("max_runs_required", _t("max_runs_required", limit=MAX_RUNS_LIMIT))
+    if runs <= 0 or runs > MAX_RUNS_LIMIT:
+        return _reject(
+            "max_runs_out_of_range",
+            _t("max_runs_out_of_range", value=max_runs, limit=MAX_RUNS_LIMIT),
+        )
+    timeout = _as_int(timeout_seconds)
+    if timeout is None or timeout <= 0 or timeout > TIMEOUT_LIMIT:
+        return _reject(
+            "timeout_out_of_range",
+            _t("timeout_out_of_range", value=timeout_seconds, limit=TIMEOUT_LIMIT),
+        )
+    return None
+
+
+def _check_delivery_target(target: str) -> str | None:
+    """边界 3：投递目标白名单（写入型动作专用）。返回拒绝消息或 None。"""
+    raw = (target or "").strip()
+    if not raw:
+        return None  # 未声明 → 走归属主频道（scheduler 默认 home）
+    if raw not in AGENT_DELIVERY_TARGETS:
+        return _reject(
+            "delivery_target_forbidden",
+            _t("delivery_target_forbidden", target=raw, allowed="/".join(AGENT_DELIVERY_TARGETS)),
+        )
+    return None
+
+
+def _summary(job: dict[str, Any]) -> dict[str, Any]:
+    """任务摘要 · Compact job summary for list."""
+    return {
+        "job_id": job.get("id"),
+        "name": job.get("name"),
+        "owner": job.get("owner"),
+        "job_type": job.get("job_type"),
+        "participation": job.get("participation"),
+        "schedule": job.get("schedule"),
+        "status": job.get("status"),
+        "next_run_at": job.get("next_run_at"),
+        "run_count": job.get("run_count"),
+        "max_runs": job.get("max_runs"),
+        "timeout_seconds": job.get("timeout_seconds"),
+        "delivery_target": job.get("delivery_target"),
+    }
+
+
+async def handler(
+    action: str = "",
+    job_id: str = "",
+    name: str = "",
+    schedule: str = "",
+    job_type: str = "",
+    participation: str = "",
+    agent_segment: str = "",
+    handoff_format: str = "",
+    command: str = "",
+    prompt: str = "",
+    skills: str = "",
+    delivery_target: str = "",
+    reaction: str = "",
+    wake_budget_per_hour: int | None = None,
+    flow: str = "",
+    story_binding: str = "",
+    story_window: str = "",
+    max_runs: int | None = None,
+    timeout_seconds: int | None = None,
+    reason: str = "",
+) -> str:
+    """登记 / 管理本智能体自己的周期任务 · Manage this agent's own periodic jobs.
+
+    Args:
+        action: list | show | create | update | enable | disable | remove
+        job_id: 任务 id（show / update / enable / disable / remove 必填）
+        name: 任务名称（create 必填）
+        schedule: cron 表达式（5 或 6 段）
+        job_type: script | hybrid | agent
+        participation: script | hybrid | agent（默认按 job_type 推断）
+        agent_segment: 智能体接管环节（hybrid / agent 必填）
+        handoff_format: json | text（hybrid 必填）
+        command: 脚本段命令（script / hybrid）
+        prompt: 智能体段提示词（agent）
+        skills: 逗号分隔的技能名
+        delivery_target: home | origin（仅此两项）
+        reaction: always | on_failure | never
+        wake_budget_per_hour: 每小时唤醒预算
+        flow: Flow 模板名（Story 触发）
+        story_binding: Story 绑定模式
+        story_window: Story 窗口粒度
+        max_runs: 最大执行次数（create 必填，≤ 100）
+        timeout_seconds: 单次超时秒数（默认 600，≤ 3600）
+        reason: 变更理由（审计留痕）
+
+    Returns:
+        JSON 字符串：``status`` = 落库结果 / ``rejected``（边界或校验拒绝）/
+        ``error``（框架侧异常）。**拒绝路径不落库。**
+    """
+    action = (action or "").strip().lower()
+    if action not in ACTIONS:
+        return _reject(
+            "invalid_action",
+            _t("action_invalid", action=action or "-", valid="/".join(ACTIONS)),
+        )
+
+    caller = _caller()
+    changed_by = f"agent:{caller}"
+
+    # ── 只读：list / show（读不受归属限制 —— 读操作永远放行）─────────
+    if action == "list":
+        jobs = list_jobs()
+        if not jobs:
+            return _ok("ok", _t("list_empty"), count=0, jobs=[])
+        return _ok(
+            "ok",
+            _t("list_ok", count=len(jobs)),
+            count=len(jobs),
+            jobs=[_summary(j) for j in jobs],
+        )
+
+    if action == "show":
+        if not _provided(job_id):
+            return _reject("job_id_required", _t("job_id_required"))
+        job = get_job(job_id.strip())
+        if job is None:
+            return _reject("not_found", _t("not_found", job_id=job_id))
+        return _ok("ok", _t("show_ok", job_id=job.get("id")), job=job)
+
+    # ── 边界 5：递归防护 —— 由定时任务唤起的智能体不得再登记新任务 ──
+    if action == "create":
+        launched_by = _cron_invoked_by()
+        if launched_by:
+            return _reject(
+                "recursion_denied",
+                _t("recursion_denied", job_id=launched_by),
+                invoked_by=launched_by,
+            )
+
+    # ── 写入型动作：先做归属门禁（读已在上方返回）──────────────────
+    existing = None
+    if action != "create":
+        if not _provided(job_id):
+            return _reject("job_id_required", _t("job_id_required"))
+        denied = _owned(get_job(job_id.strip()), job_id.strip(), caller)
+        if denied:
+            return denied
+        existing = get_job(job_id.strip())
+        job_id = job_id.strip()
+
+    if action == "create":
+        return _create(
+            caller=caller,
+            changed_by=changed_by,
+            name=name,
+            schedule=schedule,
+            job_type=job_type,
+            participation=participation,
+            agent_segment=agent_segment,
+            handoff_format=handoff_format,
+            command=command,
+            prompt=prompt,
+            skills=skills,
+            delivery_target=delivery_target,
+            reaction=reaction,
+            wake_budget_per_hour=wake_budget_per_hour,
+            flow=flow,
+            story_binding=story_binding,
+            story_window=story_window,
+            max_runs=max_runs,
+            timeout_seconds=timeout_seconds,
+            reason=reason,
+        )
+
+    if action == "update":
+        return _update(
+            job_id=job_id,
+            existing=existing or {},
+            changed_by=changed_by,
+            name=name,
+            schedule=schedule,
+            participation=participation,
+            agent_segment=agent_segment,
+            handoff_format=handoff_format,
+            command=command,
+            prompt=prompt,
+            skills=skills,
+            delivery_target=delivery_target,
+            reaction=reaction,
+            wake_budget_per_hour=wake_budget_per_hour,
+            flow=flow,
+            story_binding=story_binding,
+            story_window=story_window,
+            max_runs=max_runs,
+            timeout_seconds=timeout_seconds,
+            reason=reason,
+        )
+
+    if action in ("enable", "disable"):
+        status = "active" if action == "enable" else "disabled"
+        try:
+            ok = set_job_status(
+                job_id, status, changed_by=changed_by,
+                reason=reason or AUDIT_REASON,
+            )
+        except CronError as exc:
+            return _reject("cron_error", str(exc))
+        if not ok:
+            return _reject("not_found", _t("not_found", job_id=job_id))
+        return _ok(
+            action + "d",
+            _t("enabled" if action == "enable" else "disabled", job_id=job_id),
+            job_id=job_id,
+            new_status=status,
+        )
+
+    # action == "remove"
+    try:
+        removed = remove_job(job_id, changed_by=changed_by)
+    except CronError as exc:
+        return _reject("cron_error", str(exc))
+    if not removed:
+        return _reject("not_found", _t("not_found", job_id=job_id))
+    return _ok("removed", _t("removed", job_id=job_id), job_id=job_id)
+
+
+def _create(
+    *,
+    caller: str,
+    changed_by: str,
+    name: str,
+    schedule: str,
+    job_type: str,
+    participation: str,
+    agent_segment: str,
+    handoff_format: str,
+    command: str,
+    prompt: str,
+    skills: str,
+    delivery_target: str,
+    reaction: str,
+    wake_budget_per_hour: int | None,
+    flow: str,
+    story_binding: str,
+    story_window: str,
+    max_runs: int | None,
+    timeout_seconds: int | None,
+    reason: str,
+) -> str:
+    """create 分支 —— 六条边界逐条前置，全部通过才落库。"""
+    # 边界 2：执行体白名单（维护类会删数据，只能由人从命令行登记）
+    jt = (job_type or "").strip().lower()
+    if jt not in AGENT_JOB_TYPES:
+        return _reject(
+            "job_type_forbidden",
+            _t(
+                "job_type_forbidden",
+                job_type=jt or "-",
+                allowed="/".join(AGENT_JOB_TYPES),
+                forbidden="/".join(FORBIDDEN_JOB_TYPES),
+            ),
+            job_type=jt,
+        )
+
+    # 边界 4：上限
+    timeout = DEFAULT_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    limited = _check_limits(max_runs, timeout)
+    if limited:
+        return limited
+
+    # 边界 3：投递目标白名单
+    target_denied = _check_delivery_target(delivery_target)
+    if target_denied:
+        return target_denied
+
+    # 边界 6：表达式前置校验（复用 scheduler.validate_schedule）
+    try:
+        expr = validate_schedule(schedule)
+    except CronError as exc:
+        return _reject("invalid_schedule", _t("invalid_schedule", error=str(exc)))
+
+    try:
+        job = create_job(
+            name=name,
+            schedule=expr,
+            job_type=jt,
+            owner=caller,                  # 边界 1：归属强制 = 调用者（参数不暴露 owner）
+            created_by=changed_by,         # 审计身份：agent:<profile>
+            participation=participation or None,
+            agent_segment=agent_segment or None,
+            handoff_format=handoff_format or None,
+            delivery_target=(delivery_target or "home").strip(),
+            reaction=(reaction or "on_failure").strip(),
+            wake_budget_per_hour=wake_budget_per_hour,
+            command=command or None,
+            prompt=prompt or None,
+            skills=skills or None,
+            flow=flow or None,
+            story_binding=story_binding or None,
+            story_window=story_window or None,
+            steps=None,                    # 静态编排不在工具通道（§九 双通道能力差异）
+            max_runs=_as_int(max_runs),
+            timeout_seconds=_as_int(timeout) or DEFAULT_TIMEOUT_SECONDS,
+            reason=reason or AUDIT_REASON,
+        )
+    except CronError as exc:
+        return _reject("cron_error", str(exc))
+    except Exception as exc:  # noqa: BLE001 - 框架侧异常如实回报，不静默
+        return _dumps({"status": "error", "error": type(exc).__name__, "message": str(exc)})
+
+    return _ok(
+        "created",
+        _t(
+            "created",
+            job_id=job["id"],
+            job_type=job["job_type"],
+            participation=job["participation"],
+            next_run=job["next_run_at"],
+        ),
+        job=_summary(job),
+        owner=job["owner"],
+        created_by=job["created_by"],
+    )
+
+
+def _update(
+    *,
+    job_id: str,
+    existing: dict[str, Any],
+    changed_by: str,
+    name: str,
+    schedule: str,
+    participation: str,
+    agent_segment: str,
+    handoff_format: str,
+    command: str,
+    prompt: str,
+    skills: str,
+    delivery_target: str,
+    reaction: str,
+    wake_budget_per_hour: int | None,
+    flow: str,
+    story_binding: str,
+    story_window: str,
+    max_runs: int | None,
+    timeout_seconds: int | None,
+    reason: str,
+) -> str:
+    """update 分支 —— 只改显式给出的字段；上限与投递目标边界同样适用。"""
+    changes: dict[str, Any] = {}
+    for field, value in (
+        ("name", name),
+        ("command", command),
+        ("prompt", prompt),
+        ("skills", skills),
+        ("participation", participation),
+        ("agent_segment", agent_segment),
+        ("handoff_format", handoff_format),
+        ("reaction", reaction),
+        ("flow", flow),
+        ("story_binding", story_binding),
+        ("story_window", story_window),
+    ):
+        if _provided(value):
+            changes[field] = value.strip()
+
+    if _provided(schedule):
+        try:
+            changes["schedule"] = validate_schedule(schedule)
+        except CronError as exc:
+            return _reject("invalid_schedule", _t("invalid_schedule", error=str(exc)))
+
+    if _provided(delivery_target):
+        target_denied = _check_delivery_target(delivery_target)
+        if target_denied:
+            return target_denied
+        changes["delivery_target"] = delivery_target.strip()
+
+    if max_runs is not None:
+        runs = _as_int(max_runs)
+        if runs is None or runs <= 0 or runs > MAX_RUNS_LIMIT:
+            return _reject(
+                "max_runs_out_of_range",
+                _t("max_runs_out_of_range", value=max_runs, limit=MAX_RUNS_LIMIT),
+            )
+        changes["max_runs"] = runs
+
+    if timeout_seconds is not None:
+        timeout = _as_int(timeout_seconds)
+        if timeout is None or timeout <= 0 or timeout > TIMEOUT_LIMIT:
+            return _reject(
+                "timeout_out_of_range",
+                _t("timeout_out_of_range", value=timeout_seconds, limit=TIMEOUT_LIMIT),
+            )
+        changes["timeout_seconds"] = timeout
+
+    if wake_budget_per_hour is not None:
+        budget = _as_int(wake_budget_per_hour)
+        if budget is None or budget < 0:
+            return _reject(
+                "wake_budget_invalid",
+                _t("wake_budget_invalid", value=wake_budget_per_hour),
+            )
+        changes["wake_budget_per_hour"] = budget
+
+    if not changes:
+        return _reject("no_changes", _t("no_changes"))
+
+    try:
+        job = update_job(
+            job_id, changes, changed_by=changed_by, reason=reason or AUDIT_REASON,
+        )
+    except CronError as exc:
+        return _reject("cron_error", str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return _dumps({"status": "error", "error": type(exc).__name__, "message": str(exc)})
+
+    return _ok(
+        "updated",
+        _t("updated", job_id=job["id"], fields=", ".join(sorted(changes))),
+        job=_summary(job),
+    )
+
+
+CRON_TOOL_DEF: dict[str, Any] = {
+    "name": "cron",
+    "description": (
+        "登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own "
+        "periodic jobs.\n"
+        "action: list | show | create | update | enable | disable | remove.\n"
+        "创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制：\n"
+        "  - 归属 = 调用者自己（不得代他人登记）；created_by = agent:<profile>\n"
+        "  - job_type 仅 script / hybrid / agent（禁 backup / cleanup / curator 维护类）\n"
+        "  - delivery_target 仅 home / origin（不得投递到其他会话）\n"
+        "  - create 必须显式给出 max_runs（<= 100）；timeout_seconds <= 3600（默认 600）\n"
+        "  - 由定时任务唤起的智能体不得再创建任务（防递归）\n"
+        "  - 调度表达式非法 → 明确报错且不落库\n"
+        "命令行绕过后门已被 SelfGuard 拦截 —— 请用本工具，不要用 terminal 直调 "
+        "`shepherd cron create/update/remove`。\n"
+        "No run-once / steps / audit actions (CLI-only by design)."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": list(ACTIONS),
+                "description": "操作 · Action (list/show/create/update/enable/disable/remove)",
+            },
+            "job_id": {
+                "type": "string",
+                "description": "任务 id · Job id (required for show/update/enable/disable/remove)",
+            },
+            "name": {"type": "string", "description": "任务名称 · Job name (create)"},
+            "schedule": {
+                "type": "string",
+                "description": "cron 表达式 · Cron expression (5 or 6 fields)",
+            },
+            "job_type": {
+                "type": "string",
+                "enum": list(AGENT_JOB_TYPES),
+                "description": "执行体 · Job type (script/hybrid/agent)",
+            },
+            "participation": {
+                "type": "string",
+                "enum": list(AGENT_JOB_TYPES),
+                "description": "参与程度 · Participation (defaults from job_type)",
+            },
+            "agent_segment": {
+                "type": "string",
+                "description": "智能体接管环节 · Agent segment (required for hybrid/agent)",
+            },
+            "handoff_format": {
+                "type": "string",
+                "enum": ["json", "text"],
+                "description": "交接物格式 · Handoff format (required for hybrid)",
+            },
+            "command": {"type": "string", "description": "脚本段命令 · Script command"},
+            "prompt": {"type": "string", "description": "智能体段提示词 · Agent prompt"},
+            "skills": {"type": "string", "description": "技能 · Comma-separated skills"},
+            "delivery_target": {
+                "type": "string",
+                "description": "投递目标 · Delivery target (home | origin only)",
+            },
+            "reaction": {
+                "type": "string",
+                "enum": ["always", "on_failure", "never"],
+                "description": "结果反应策略 · Reaction policy (default on_failure)",
+            },
+            "wake_budget_per_hour": {
+                "type": "integer",
+                "description": "每小时唤醒预算 · Wake budget per hour",
+            },
+            "flow": {"type": "string", "description": "Flow 模板 · Flow template name"},
+            "story_binding": {"type": "string", "description": "Story 绑定模式 · Story binding mode"},
+            "story_window": {"type": "string", "description": "Story 窗口粒度 · Story window"},
+            "max_runs": {
+                "type": "integer",
+                "description": "最大执行次数 · Max runs (required for create, <= 100)",
+            },
+            "timeout_seconds": {
+                "type": "integer",
+                "description": "单次超时秒数 · Per-run timeout seconds (default 600, <= 3600)",
+            },
+            "reason": {"type": "string", "description": "变更理由 · Reason (audited)"},
+        },
+        "required": ["action"],
+    },
+    "handler": handler,
+}

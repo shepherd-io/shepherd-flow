@@ -33,6 +33,7 @@ from .story_archive import (
 )
 
 from .list_flute_agents import LIST_FLUTE_AGENTS_TOOL_DEF
+from .cron_tool import CRON_TOOL_DEF, set_locale as cron_set_locale
 
 __all__ = [
     "read_file", "search_files_tool", "send_message", "terminal", "web_search",
@@ -45,4 +46,5 @@ __all__ = [
     "STORY_ARCHIVE_TOOL_DEF", "set_archive_callbacks",
     "story_archive_set_bind_context", "story_archive_set_locale",
     "LIST_FLUTE_AGENTS_TOOL_DEF",
+    "CRON_TOOL_DEF", "cron_set_locale",
 ]

@@ -41,6 +41,12 @@ HANDOFF_SUBDIR = os.path.join("data", "cron_handoff")
 # 交接物格式白名单：声明什么就必须是什么（校验后写入任务定义）
 HANDOFF_FORMATS = ("json", "text")
 
+# 执行来源标记 · Execution-source marker（§九 递归防护的执行前提）
+# 由 ``default_agent_runner`` 在拉起归属智能体时注入 —— 工具层（``tools/cron_tool.py``）
+# 读到非空值即判定「本次智能体运行由定时任务唤起」，从而拒绝再登记新任务。
+# 没有这个标记，递归防护就是**静默失效**的（工具无从判断自己跑在谁的上下文里）。
+CRON_CONTEXT_ENV = "SHEPHERD_CRON_CONTEXT"
+
 
 class OwnerNotFound(LookupError):
     """归属智能体不存在 —— 不得回退到调度器环境（§三 3.2）。"""
@@ -135,18 +141,28 @@ def load_owner_environment(owner: str, *, base_dir: str | None = None) -> OwnerE
 
 
 @contextmanager
-def owner_env_scope(env: OwnerEnvironment) -> Iterator[OwnerEnvironment]:
+def owner_env_scope(
+    env: OwnerEnvironment, *, cron_context: str | None = None
+) -> Iterator[OwnerEnvironment]:
     """在「以该归属身份执行」期间，把归属环境临时挂到进程环境上。
 
     工具（read_file / send_message / skill_view …）从 ``os.environ`` 读
     ``SHEPHERD_PROFILE`` 与凭据，因此以某身份执行必须临时覆盖；退出时**原样还原**，
     不污染调度器自身环境。同一调度器串行执行任务，无需并发保护。
+
+    ``cron_context`` 非空时同时注入执行来源标记（``CRON_CONTEXT_ENV``）——
+    这是递归防护的执行前提（§九：禁止由定时任务生成新的定时任务）：工具层据此
+    判断「本智能体运行由定时任务唤起」，退出时一并还原。
     """
     saved: dict[str, str | None] = {}
     overrides = env.sandbox_env()
     for key in ("SHEPHERD_PROFILE", "HOME", *env.credentials.keys()):
         saved[key] = os.environ.get(key)
-    os.environ.update({k: v for k, v in overrides.items() if k in saved})
+    applied = {k: v for k, v in overrides.items() if k in saved}
+    if cron_context:
+        saved[CRON_CONTEXT_ENV] = os.environ.get(CRON_CONTEXT_ENV)
+        applied[CRON_CONTEXT_ENV] = cron_context
+    os.environ.update(applied)
     try:
         yield env
     finally:
@@ -272,6 +288,7 @@ async def default_agent_runner(
 
     - 环境按归属重建（配置/技能/凭据），不使用调度器环境
     - 隔离实例：不传 ``session_history``，不复用任何正在对话的会话（§四 4.1）
+    - 注入执行来源标记（``CRON_CONTEXT_ENV=<job_id>``）—— 递归防护的执行前提（§九）
     - 返回最终文本；异常向上抛，由调度器记为明确失败（不静默）
 
     重实现点：真正的 LLM 装配在 ``shepherd.core.loop.agent_loop``；本函数做惰性导入，
@@ -301,7 +318,7 @@ async def default_agent_runner(
     if max_turns is not None:
         config["max_turns"] = max_turns
 
-    with owner_env_scope(env):
+    with owner_env_scope(env, cron_context=str(job.get("id") or "unknown")):
         # 隔离实例：独立 session_id（审计可追溯），无对话历史
         text = await agent_loop(
             prompt,

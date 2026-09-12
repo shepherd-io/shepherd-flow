@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-09-12 11:52 | 模块 17 | 工具 25 | 技能 34
+> 生成时间：2026-09-13 02:00 | 模块 17 | 工具 26 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -16,7 +16,7 @@
 - context/budget.py: `BudgetSnapshot`、`TokenBudget`
 - context/builder.py: `AgentContext`、`ContextBuilder`
 - context/checker.py: `ContextChecker`、`create_context_checker`
-- context/comparator.py: `CheckResult`、`normalize_content`、`is_tool_chain_msg`、`fingerprint`、`hash_system_prompt`、`check_rule_a`、`check_rule_b`、`check_turn_step_pairing`、`check_rule_c`、`run_all_checks`、`summarize`
+- context/comparator.py: `CheckResult`、`normalize_content`、`is_tool_chain_msg`、`is_framework_injection`、`is_non_logged_msg`、`fingerprint`、`hash_system_prompt`、`check_rule_a`、`check_rule_b`、`check_turn_step_pairing`、`check_rule_c`、`run_all_checks`、`summarize`
 - context/compressor.py: `CompressionResult`、`ContextCompressor`
 - context/group_aware.py: `GroupAwareInjector`
 - context/injector.py: `MemoryInjector`
@@ -24,11 +24,11 @@
 
 ### core — Core orchestration logic.
 - core/llm.py: `LLMError`、`LLM`
-- core/loop.py: `agent_loop`、`agent_loop_with_audit`
+- core/loop.py: `resolve_max_turns`、`set_locale`、`reminder_text`、`agent_loop`、`agent_loop_with_audit`
 
 ### cron — Cron module — scheduled job system and synchronous delegation.
 - cron/delegate.py: `DelegationError`、`DelegationTimeout`、`DelegationBlocked`、`DelegateResult`、`delegate_task`
-- cron/delivery.py: `is_abnormal`、`is_permission_error`、`parse_target`、`owner_home_target`、`validate_delivery_target`、`resolve_delivery_target`、`DeliveryTransport`、`FeishuTransport`、`FluteTransport`、`default_transport_factory`、`DeliveryResult`、`build_card`、`CronDelivery`、`record_wake`、`list_wakes`、`wake_count_last_hour`、`claim_wake`、`CronWakePoller`、`failure_history`、`build_escalation_message`、`deliver_result`、`escalate`
+- cron/delivery.py: `is_abnormal`、`owner_home_target`、`validate_delivery_target`、`resolve_delivery_target`、`record_wake`、`list_wakes`、`wake_count_last_hour`、`claim_wake`、`CronWakePoller`、`failure_history`、`build_escalation_message`、`deliver_result`、`escalate`、`build_suspend_notice`、`notify_suspended`、`notify_suspended_now`
 - cron/executor.py: `OwnerNotFound`、`OwnerEnvironment`、`load_profile_env`、`load_owner_environment`、`owner_env_scope`、`handoff_dir`、`write_handoff`、`read_handoff`、`build_agent_prompt`、`default_agent_runner`、`execute_declared`
 - cron/orchestration.py: `StepFailed`、`parse_steps`、`validate_steps`、`build_step_body`、`run_steps`
 - cron/scheduler.py: `validate_schedule`、`compute_next_run`、`CronLease`、`get_job`、`list_jobs`、`create_job`、`update_job`、`set_job_status`、`remove_job`、`CronScheduler`、`start_cron_scheduler`
@@ -36,14 +36,17 @@
 - cron/story_carrier.py: `StoryUnavailable`、`StoryBinding`、`validate_story_declaration`、`window_key`、`binding_key`、`resolve_story`、`story_exists`、`create_carrier_story`、`build_story_context`、`recent_failures`、`write_back`、`summarize_result`、`artifacts_of`、`bindings_json`
 
 ### flow — Flow Engine — Story/Phase/Task 数据库 + 进度报告工具.
-- flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`ensure_schema`、`truncate_title`、`create_story`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`recent_progress_logs`、`current_phase`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
+- flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`ensure_schema`、`truncate_title`、`create_story`、`set_story_flow`、`record_flow_binding`、`list_flow_bindings`、`record_story_trigger`、`find_story_by_trigger`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`recent_progress_logs`、`current_phase`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
+- flow/delivery.py: `normalize_status`、`Delivery`、`DeliveryOutcome`、`owner_target`、`resolve_targets`、`delivery_dedup_key`、`find_delivery`、`list_deliveries`、`find_delivery_safe`、`record_delivery_safe`、`delivery_title`、`delivery_body`、`deliver`、`story_delivery`、`flow_pending_delivery`、`make_deliverer`
 - flow/templates.py: `clean_phase_title`、`resolve_flow_phases`、`create_phases_for_flow`
+- flow/trigger.py: `StoryTrigger`、`StoryTriggerResult`、`match_flows`、`resolve_flow_candidates`、`bind_flow`、`trigger_dedup_key`、`flute_conv_ref`、`flute_request_dedup_key`、`trigger_story`、`format_flow_pending_question`、`build_request_intake_prompt`
 
 ### gateway — Gateway — multi-platform message ingress and egress.
 - gateway/adapter_base.py: `InboundMessage`、`PlatformUser`、`SendResult`、`PlatformAdapter`
 - gateway/cli_adapter.py: `CLIAdapter`
 - gateway/core.py: `SessionManager`、`ContextAssembler`、`GatewayCore`、`create_gateway`
 - gateway/delivery.py: `DeliveryEngine`
+- gateway/delivery_channels.py: `is_permission_error`、`parse_target`、`DeliveryTransport`、`FeishuTransport`、`FluteTransport`、`default_transport_factory`、`DeliveryResult`、`build_card`、`ChannelDelivery`
 - gateway/feishu_adapter.py: `FeishuAdapter`
 - gateway/flow_enforcer.py: `Action`、`DomainChecklistRule`、`FlowRule`、`FlowMatch`、`sort_rules_by_priority`、`selector_label`、`build_flow_selector_options`、`build_default_rules`、`FlowEnforcer`、`build_flow_instruction`、`build_checklist_instruction`
 - gateway/flow_manifest.py: `ToolCallRequirement`、`FlowManifest`、`build_manifest_from_flow`
@@ -122,6 +125,7 @@
 - skills/usage_tracker.py: `UsageTracker`
 
 ### tools — Built-in tools for Shepherd agents.
+- tools/cron_tool.py: `set_locale`、`handler`
 - tools/db_query.py: `validate_sql`、`format_table`、`db_query`
 - tools/gen_inventory.py: `InventoryResult`、`collect_modules`、`collect_tools`、`collect_skills`、`collect_migrations`、`generate_inventory`、`build_compact_summary`、`run_cli`、`main`
 - tools/memory.py: `create_memory_tool`
@@ -144,7 +148,10 @@
 - tools/todo_tool.py: `set_locale`、`TodoStore`、`reset_store`
 - tools/write_signal.py: `set_backend`
 
-## 工具 · Tools（25）
+## 工具 · Tools（26）
+
+### cron（cron_tool.py）
+- 登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own periodic jobs. action: list | show | create | update | enable | disable | remove. 创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制： - 归属 = 调用者自己（不得代他人登记）
 
 ### db_query（db_query.py）
 - Use this instead of sqlite3 in terminal. 只读数据库查询 · Read-only SQLite query against whitelisted framework databases (flow/memory/runtime/audit/registry). SQL must start with SELECT/WITH; write operation
