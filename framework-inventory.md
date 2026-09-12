@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-09-11 21:31 | 模块 17 | 工具 25 | 技能 34
+> 生成时间：2026-09-12 11:01 | 模块 17 | 工具 25 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -28,7 +28,7 @@
 
 ### cron — Cron module — scheduled job system and synchronous delegation.
 - cron/delegate.py: `DelegationError`、`DelegationTimeout`、`DelegationBlocked`、`DelegateResult`、`delegate_task`
-- cron/scheduler.py: `CronScheduler`
+- cron/scheduler.py: `CronError`、`validate_schedule`、`compute_next_run`、`ensure_schema`、`CronLease`、`get_job`、`list_jobs`、`create_job`、`set_job_status`、`remove_job`、`CronScheduler`、`start_cron_scheduler`
 
 ### flow — Flow Engine — Story/Phase/Task 数据库 + 进度报告工具.
 - flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`ensure_schema`、`truncate_title`、`create_story`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
@@ -320,7 +320,7 @@
 ### test-flow · process
 - 独立测试与验证 · Independent Testing & Verification. 验证已有功能是否按预期工作，只报告不修改生产代码。用户说「测试」「验证」「验收」「回归」时触发。 Verify existing functionality against expectations. Report only — never change production code.
 
-## 迁移 · Migrations（16）
+## 迁移 · Migrations（17）
 
 - 001_initial_schema.sql
 - 002_memories.sql
@@ -338,3 +338,4 @@
 - 014_shared_memory_v12.sql
 - 015_tiered_memory.sql
 - 016_session_lineage.sql
+- 017_cron_lifecycle.sql

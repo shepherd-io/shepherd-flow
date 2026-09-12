@@ -84,7 +84,34 @@ def _parse_args():
     # cron subcommand
     cron_parser = subparsers.add_parser("cron", help="Cron job management")
     cron_sub = cron_parser.add_subparsers(dest="cron_action")
-    cron_list = cron_sub.add_parser("list", help="List cron jobs")
+
+    cron_sub.add_parser("list", help="List cron jobs")
+
+    cron_show = cron_sub.add_parser("show", help="Show one cron job")
+    cron_show.add_argument("job_id", help="Job ID")
+
+    cron_create = cron_sub.add_parser("create", help="Create a cron job")
+    cron_create.add_argument("--name", required=True, help="Job name")
+    cron_create.add_argument("--schedule", required=True, help="Cron expression (5 or 6 fields)")
+    cron_create.add_argument(
+        "--type", dest="job_type", default="script",
+        help="Executor type: script | curator | backup | cleanup | agent (default: script)",
+    )
+    cron_create.add_argument("--id", dest="job_id", default=None, help="Job ID (default: generated)")
+    cron_create.add_argument("--profile", default=None, help="Owning agent profile")
+    cron_create.add_argument("--command", dest="script_command", default=None,
+                             help="Shell command (script jobs)")
+    cron_create.add_argument("--prompt", default=None, help="Prompt text (agent jobs)")
+    cron_create.add_argument("--skills", default=None, help="Comma-separated skills")
+    cron_create.add_argument("--max-runs", type=int, default=None, help="Max executions (then disabled)")
+    cron_create.add_argument("--timeout", type=int, default=600, help="Per-run timeout seconds")
+
+    for _action, _help in (("enable", "Enable a cron job"),
+                           ("disable", "Disable a cron job"),
+                           ("remove", "Remove a cron job"),
+                           ("run-once", "Execute a cron job immediately, once")):
+        _p = cron_sub.add_parser(_action, help=_help)
+        _p.add_argument("job_id", help="Job ID")
 
     # inventory subcommand — framework-inventory.md 生成器（代码的派生物）
     inv_parser = subparsers.add_parser(
@@ -106,6 +133,96 @@ def _parse_args():
     return p.parse_args()
 
 
+def _handle_cron(args) -> int:
+    """cron 子命令 —— 任务的创建、列出、启用、停用、移除、立即执行一次。
+
+    退出码 · Exit codes:
+      0 成功 / 1 未找到或执行失败 / 2 参数或表达式非法（**不入库**）
+    """
+    from .cron import scheduler as cron_mod
+
+    action = getattr(args, "cron_action", None)
+    if action is None:
+        print("Error: missing cron action (list|show|create|enable|disable|remove|run-once)", file=sys.stderr)
+        return 2
+
+    if action == "list":
+        jobs = cron_mod.list_jobs()
+        if not jobs:
+            print("(no cron jobs)")
+            return 0
+        for job in jobs:
+            running = " running" if job.get("running_since") else ""
+            print(
+                f"  {job['id']:22s} {job['name']:18s} {job['job_type']:8s} "
+                f"{job['schedule']:15s} {job['status']:9s} "
+                f"next={job['next_run_at'] or 'N/A':19s} "
+                f"runs={job['run_count'] or 0} fails={job['fail_count'] or 0}{running}"
+            )
+        return 0
+
+    if action == "show":
+        job = cron_mod.get_job(args.job_id)
+        if job is None:
+            print(f"Error: cron job not found: {args.job_id}", file=sys.stderr)
+            return 1
+        for key, value in job.items():
+            print(f"  {key:16s} {value if value is not None else ''}")
+        return 0
+
+    if action == "create":
+        try:
+            job = cron_mod.create_job(
+                job_id=args.job_id,
+                name=args.name,
+                schedule=args.schedule,
+                job_type=args.job_type,
+                profile=args.profile,
+                command=args.script_command,
+                prompt=args.prompt,
+                skills=args.skills,
+                max_runs=args.max_runs,
+                timeout_seconds=args.timeout,
+            )
+        except cron_mod.CronError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(f"Created cron job {job['id']} ({job['job_type']}, {job['schedule']}) — next run: {job['next_run_at']}")
+        return 0
+
+    if action in ("enable", "disable"):
+        status = "active" if action == "enable" else "disabled"
+        try:
+            ok = cron_mod.set_job_status(args.job_id, status)
+        except cron_mod.CronError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if not ok:
+            print(f"Error: cron job not found: {args.job_id}", file=sys.stderr)
+            return 1
+        print(f"{'Enabled' if action == 'enable' else 'Disabled'} cron job {args.job_id}")
+        return 0
+
+    if action == "remove":
+        if not cron_mod.remove_job(args.job_id):
+            print(f"Error: cron job not found: {args.job_id}", file=sys.stderr)
+            return 1
+        print(f"Removed cron job {args.job_id}")
+        return 0
+
+    if action == "run-once":
+        try:
+            result = asyncio.run(cron_mod.CronScheduler().run_job_once(args.job_id))
+        except cron_mod.CronError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(f"run-once {args.job_id}: {result.get('status')} — {result}")
+        return 0 if result.get("status") == "ok" else 1
+
+    print(f"Unknown cron action: {action}", file=sys.stderr)
+    return 2
+
+
 def _handle_subcommand(args) -> int | None:
     """Handle subcommands that don't need the agent event loop.
 
@@ -122,17 +239,7 @@ def _handle_subcommand(args) -> int | None:
         asyncio.run(_run_worker())
         return 0
     if args.command == "cron":
-        if args.cron_action == "list":
-            from .cron.scheduler import _connect
-            with _connect() as conn:
-                jobs = conn.execute(
-                    "SELECT id, name, job_type, schedule, status, next_run_at, last_run_at, run_count FROM cron_jobs ORDER BY id"
-                ).fetchall()
-            for job in jobs:
-                print(f"  {job['id']:20s} {job['name']:20s} {job['schedule']:15s} {job['status']:8s} next={job['next_run_at'] or 'N/A'}")
-            return 0
-        print(f"Unknown cron action: {args.cron_action}")
-        return 1
+        return _handle_cron(args)
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli

@@ -2104,4 +2104,10 @@ if _learning_chat_id:
     _learning_thread.start()
     print(f"[learning] loop started — interval=6h profile={PROFILE}", flush=True)
 
+# ── Cron scheduler（进程内调度，多实例租约排他）──
+# 开关：profile.yaml 的 deployment.cron_enabled（默认 false）。未启用则不启动、不查询、不执行。
+from shepherd.cron.scheduler import start_cron_scheduler as _start_cron_scheduler
+
+_start_cron_scheduler(PROFILE, _profile_config)
+
 client.start()
