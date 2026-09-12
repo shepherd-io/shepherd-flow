@@ -332,12 +332,46 @@ def _chat_ids_for_story(story_id: str) -> list[str]:
     return chat_ids
 
 
+def _deliver_story_terminal(
+    story_id: str,
+    *,
+    final_status: str,
+    summary: str,
+    detail: str = "",
+    extra_targets: list[str] | None = None,
+) -> bool:
+    """Story 终态 → 统一交付入口 ``deliver()``（多目标：来源方 + 归属 + 绑定会话）。
+
+    历史做法是在这里自己发消息；统一抽象后「任何终态都走 deliver」——
+    只有一条路，才不会漏（见交付遗漏/行为漂移的六种混乱形态）。
+    """
+    try:
+        from shepherd.flow import db as flow_db
+        from shepherd.flow import delivery as hub
+
+        story = flow_db.get_story_opt(story_id)
+        if story is None:
+            return False
+        d = hub.story_delivery(
+            story,
+            final_status=final_status,
+            summary=summary,
+            detail=detail,
+            extra_targets=extra_targets or [],
+        )
+        _run_async(hub.deliver(d))
+        return True
+    except Exception as exc:
+        print(f"[story-deliver] failed (story={story_id}): {exc}", flush=True)
+        return False
+
+
 def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
     """Story 推进状态变更通知 · Notify user on story phase/completion changes.
 
     - advanced          → 「📋 需求 {story_id}：已推进到 Phase N · 标题」（含当前阶段）
     - advance_rejected  → 「❌ 需求 {story_id}：推进被拒 —— 原因」
-    - completed         → 「✅ 需求 {story_id} 已完成」
+    - completed         → 「✅ 需求 {story_id} 已完成」（**终态 → 走统一交付入口**）
     异步发飞书不阻塞主流程；异常只打印不抛出。
     """
     try:
@@ -361,6 +395,13 @@ def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
             msg = reporter.locales.t("story.completed", story_id=story_id)
         else:
             print(f"[story-notify] unknown kind: {kind}", flush=True)
+            return
+        if kind == "completed":
+            # 终态：不再自己发消息，统一走交付入口（含来源方与归属的去重多目标）
+            _deliver_story_terminal(
+                story_id, final_status="completed", summary=msg,
+                extra_targets=[f"feishu:{cid}" for cid in _chat_ids_for_story(story_id)],
+            )
             return
         for chat_id in _chat_ids_for_story(story_id):
             _run_async(adapter.send_message(chat_id, msg))
@@ -495,17 +536,26 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
     → 按对应 Flow 模板生成 Phase（Story 创建即有阶段，
     story_advance 可直接推进，不再依赖 agent 自觉调 story_create(flow=...) 建 Phase）。
     未知 Flow / 无模板 → 仍为裸 Story（不报错，由调用方兜底）。
+
+    **统一触发源**：本函数改走 ``trigger_story``（唯一入口）—— 来源类型 / 来源标识 /
+    回程通道随 Story 一起落库，结果才能回到提出方；flow 绑定交给统一的
+    两阶段绑定逻辑（唯一命中机械绑定，多命中进入「等待 flow 选择」显式状态）。
     """
-    flow_db.ensure_schema()
-    title = title_hint.strip() if title_hint.strip() else "未命名需求"
-    title = title[:50]
-    story = flow_db.create_story(title=title, content=title_hint, assignee=PROFILE, user_id=user_id)
-    if flow_name:
-        try:
-            create_phases_for_flow(story.id, flow_name)
-        except Exception as exc:
-            print(f"[ensure-story] phase creation failed for flow={flow_name}: {exc}", flush=True)
-    return story.id
+    from shepherd.flow import trigger as story_trigger
+
+    result = story_trigger.trigger_story(
+        story_trigger.StoryTrigger(
+            source_type=story_trigger.SOURCE_HUMAN,
+            title=(title_hint or "").strip(),
+            content=title_hint or "",
+            assignee=PROFILE,
+            user_id=user_id,
+            source_ref=f"{chat_id}|{user_id}",
+            reply_channel="feishu",
+            flow=flow_name or "",
+        )
+    )
+    return result.story_id
 
 
 # ── Flow 命中统计 sidecar · Flow usage tracking ──
@@ -2043,7 +2093,7 @@ if _flute_enabled:
                     _fmsg = inbound_msg.raw_payload or {}
                     _ftype = _fmsg.get("type", _fmsg.get("msg_type", ""))
                     _forigin = _fmsg.get("origin", "")
-                    if _ftype in ("done", "answer") and _forigin.startswith("feishu:"):
+                    if _ftype in ("deliver", "done", "answer") and _forigin.startswith("feishu:"):
                         print(
                             f"[flute] suppress reply-to-subagent (origin={_forigin}, type={_ftype})",
                             flush=True,

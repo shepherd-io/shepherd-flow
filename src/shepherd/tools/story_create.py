@@ -15,14 +15,12 @@ from typing import Any
 
 from ..flow.db import (
     ensure_schema,
-    create_story,
     create_phase,
     create_task,
     get_story,
     get_phase,
-    truncate_title,
+    get_story_phases,
 )
-from ..flow.templates import create_phases_for_flow
 
 
 async def handler(
@@ -61,20 +59,38 @@ async def handler(
     entity = entity.lower().strip()
 
     if entity == "story":
-        title_clean, truncated = truncate_title(title, max_len=50)
-        s = create_story(title=title_clean, content=content)
+        from ..flow import trigger as story_trigger
+
+        # 统一触发源（source_type=agent-tool）：工具调用不引入外部回程通道
+        # （reply_channel=none，结果就在同一个会话里）。
+        # flow 只能由本工具显式指定 —— 显式为空时不做机械匹配（保持裸 Story 行为，
+        # 匹配/绑定由 trigger_story 的人类消息与 cron 路径各自决定）。
+        result_trigger = story_trigger.trigger_story(story_trigger.StoryTrigger(
+            source_type=story_trigger.SOURCE_AGENT_TOOL,
+            title=title,
+            content=content,
+            source_ref=story_id or "",
+            reply_channel="none",
+            flow=flow or "",
+            flow_matcher=lambda _text: [],
+        ))
+        s = result_trigger.story
+        truncated = bool(s.title != (title or "").strip())
 
         # ── flow 参数：按 Flow 模板创建 Phase（共用 flow.templates 逻辑，
         #    支持 coding-flow / ops-flow / test-flow 等）──
-        created_phases = []
-        if flow:
-            created_phases = create_phases_for_flow(s.id, flow)
+        created_phases = [
+            {"id": p.id, "title": p.title, "sequence": p.sequence, "status": p.status}
+            for p in get_story_phases(s.id)
+        ] if flow else []
 
         result: dict[str, Any] = {
             "created": "story",
             "id": s.id,
             "title": s.title,
             "status": s.status,
+            "source_type": s.source_type,
+            "flow_status": s.flow_status,
         }
         if content:
             result["content"] = s.content

@@ -1,0 +1,401 @@
+"""统一 Story 触发源 · Unified Story trigger entry.
+
+问题：``create_story`` 有 4 个调用点（人类消息 / 定时任务 / 智能体工具 / 牧笛 request），
+各自拼装参数、各自决定记什么信息 —— 有的记来源，有的不记；有的处理绑定模式，有的不处理。
+结果是「回程能力不一致」：只有一部分 Story 知道结果该回给谁。
+
+设计：**一个数据描述 + 一个入口函数**。差异全部落在数据（参数取值）里，不在代码
+（条件分支）里 —— 新增一种触发源只是多一种 ``source_type`` 取值，不需要动创建逻辑。
+
+``trigger_story`` 内部负责：
+
+1. 落库（``create_story`` + 来源字段）
+2. ``flow`` 两阶段绑定（阶段 1 创建一定发生；阶段 2 可能延后）
+3. 幂等（按 ``source_type + source_ref + binding_key`` 判重，**显式要求时**才生效）
+4. 审计（记录这次 Story 是怎么来的）
+
+**flow 两阶段绑定**（机器能定的机械记录，需要取舍的交给人类）：
+
+```
+命中 1 个  → 自动绑定（机械，不调用模型）
+命中 0 个  → 留空 + 显式标注「未绑定流程」（不猜）
+命中 ≥2 个 → 交付给人类决策（模型组织选项并询问），人选定后机械写入
+```
+
+禁止：让 LLM 凭空生成 flow 名 / 多候选时自己挑一个 / 查不到就猜。
+
+Design: docs/design/flow-engine.md
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable
+
+from . import db as flow_db
+
+logger = logging.getLogger(__name__)
+
+# ── 触发源取值（统一抽象 A）────────────────────────────────────
+SOURCE_HUMAN = "human"
+SOURCE_CRON = "cron"
+SOURCE_AGENT_TOOL = "agent-tool"
+SOURCE_FLUTE_REQUEST = "flute-request"
+SOURCE_TYPES = (SOURCE_HUMAN, SOURCE_CRON, SOURCE_AGENT_TOOL, SOURCE_FLUTE_REQUEST)
+
+# ── flow 绑定状态（flow 字段的显式状态，不留「沉默的空」）────────
+FLOW_STATUS_BOUND = "bound"                     # 已绑定（唯一命中 / 人类选定）
+FLOW_STATUS_UNBOUND = "unbound"                 # 未绑定流程（无候选，显式标注）
+FLOW_STATUS_PENDING = "pending_selection"       # 等待人类在多个候选中选择
+
+# 绑定来源（写进绑定历史，回答「谁绑的、为什么」）
+BIND_SOURCE_AUTO = "auto-match"                 # 机械唯一命中
+BIND_SOURCE_HUMAN = "human-selection"           # 人类在候选中选定
+BIND_SOURCE_EXPLICIT = "explicit"               # 触发源显式指定
+
+
+@dataclass
+class StoryTrigger:
+    """一次「Story 触发」—— 描述这条 Story 是被什么引发的。"""
+
+    # ── 必需 ──
+    source_type: str
+    title: str
+    content: str = ""                 # 完整需求/意图正文
+    assignee: str = ""                # 归属智能体（owner）
+
+    # ── 来源与回程 ──
+    source_ref: str = ""              # 来源标识：chat_id+user_id / job_id / conv_id
+    reply_channel: str = "none"       # feishu | flute | none —— 结果回哪里
+    user_id: str = ""
+
+    # ── 流程绑定（阶段 2，可延后）──
+    flow: str = ""                    # 显式指定的流程模板名（优先于匹配）
+    flow_matcher: Callable[[str], list[str]] | None = None   # 机械匹配器（可注入）
+    default_flow: str = ""            # profile 默认 flow（匹配不到时的兜底，仍属机械记录）
+    create_phases: bool = True        # 唯一命中 → 按模板建 Phase
+
+    # ── 复用与绑定 ──
+    story_id: str = ""                # 已存在则复用（绑定模式）
+    binding: str = "none"             # none | singleton | per_run | window
+    binding_key: str = ""             # 绑定键
+
+    # ── 幂等开关（同一来源重复触发不重复建）──
+    dedup: bool = False
+
+
+@dataclass
+class StoryTriggerResult:
+    """``trigger_story`` 的结果：Story + 绑定状态 + 待人类决策的候选。"""
+
+    story: Any
+    created: bool = True
+    dedup_hit: bool = False
+    flow_status: str = ""
+    candidates: list[str] = field(default_factory=list)
+    binding: list[dict] = field(default_factory=list)
+
+    @property
+    def story_id(self) -> str:
+        return getattr(self.story, "id", "")
+
+    @property
+    def pending_flow_selection(self) -> bool:
+        """是否处于「等待 flow 选择」的显式状态（此状态本身也要能交付出去）。"""
+        return self.flow_status == FLOW_STATUS_PENDING
+
+
+# ── 机械 flow 匹配（不调用模型）────────────────────────────────
+
+
+def match_flows(text: str) -> list[str]:
+    """机械匹配：文本命中哪些**已知流程型 Flow**（去重、保持规则优先级）。
+
+    不生成新 flow、不做语义推断 —— 只回答「规则集里命中哪几个 target」。
+    规则集来自 FlowScanner 自动注册的 SKILL.md frontmatter（与网关同源），
+    因此「已知 flow」的定义只有一个来源，不在这里另立一份。
+    """
+    if not (text or "").strip():
+        return []
+    try:
+        from ..gateway.flow_enforcer import Action, FlowEnforcer
+    except Exception as exc:  # noqa: BLE001 - 规则集不可用 → 无候选（显式留空，不猜）
+        logger.warning("flow 规则集不可用，判定为无候选 · flow rules unavailable: %s", exc)
+        return []
+    enforcer = FlowEnforcer()
+    auto = enforcer.auto_story_flows
+    found: list[str] = []
+    for m in enforcer.scan(text):
+        target = str(getattr(m.rule, "target", "") or "")
+        if m.rule.action == Action.RUN_FLOW and target in auto and target not in found:
+            found.append(target)
+    return found
+
+
+def resolve_flow_candidates(
+    text: str,
+    *,
+    explicit: str = "",
+    matcher: Callable[[str], list[str]] | None = None,
+    default_flow: str = "",
+) -> list[str]:
+    """解析 flow 候选集（优先级从高到低，全部机械）：
+
+    ① 触发源显式指定 → 唯一候选（不再匹配）
+    ② 匹配器（默认 = 规则集机械匹配）
+    ③ profile 默认 flow（仅当匹配为空时兜底）
+    ④ 都无 → 空候选（调用方留空 + 显式标注「未绑定流程」）
+    """
+    name = (explicit or "").strip()
+    if name:
+        return [name]
+
+    fn = matcher or match_flows
+    try:
+        found = [str(x).strip() for x in (fn(text or "") or []) if str(x).strip()]
+    except Exception as exc:  # noqa: BLE001 - 匹配器异常 = 无候选，不猜
+        logger.warning("flow 匹配器异常，判定为无候选 · matcher failed: %s", exc)
+        found = []
+
+    unique: list[str] = []
+    for item in found:
+        if item not in unique:
+            unique.append(item)
+    if unique:
+        return unique
+
+    fallback = (default_flow or "").strip()
+    return [fallback] if fallback else []
+
+
+# ── 绑定写入（阶段 2）────────────────────────────────────────
+
+
+def bind_flow(
+    story_id: str,
+    flow: str,
+    *,
+    by: str = "",
+    reason: str = "",
+    source: str = BIND_SOURCE_HUMAN,
+) -> None:
+    """机械写入 flow 绑定 + 记录绑定历史（谁绑的 / 为什么）。
+
+    人类选定后调用它 —— 「选定动作本身就是确定值」，不需要模型再判断。
+    """
+    flow_db.ensure_schema()
+    flow_db.set_story_flow(story_id, flow, FLOW_STATUS_BOUND)
+    flow_db.record_flow_binding(story_id, flow, bound_by=by, reason=reason, source=source)
+    _phases_for(story_id, flow)
+
+
+def _phases_for(story_id: str, flow: str) -> None:
+    """按 Flow 模板建 Phase（唯一命中/人类选定后才有确定 flow 可建）。"""
+    if not flow:
+        return
+    try:
+        from .templates import create_phases_for_flow
+
+        create_phases_for_flow(story_id, flow)
+    except Exception as exc:  # noqa: BLE001 - 建阶段失败不阻断建 Story（调用方兜底）
+        logger.warning("flow=%s 阶段创建失败 · phase creation failed: %s", flow, exc)
+
+
+# ── 幂等键 ────────────────────────────────────────────────────
+
+
+def trigger_dedup_key(t: StoryTrigger) -> str:
+    """触发去重键。
+
+    只在**来源可稳定复现**时生效（重复投递/重连补发场景）：
+    显式 ``dedup=True`` 或指定了 ``binding_key``。人类消息默认不启用 ——
+    同一个人在同一个会话里提出第二个需求是正常的，不是重复。
+    """
+    if not (t.dedup or (t.binding_key or "").strip()):
+        return ""
+    parts = [t.source_type or "", t.source_ref or "", t.binding_key or ""]
+    return "|".join(parts)
+
+
+def flute_conv_ref(sender: str, conversation_id: str) -> str:
+    """牧笛 request 的来源标识：``<发起方>|<conversation_id>``。
+
+    目标解析只取第一段（发起方 agent_id）→ 交付回程到提出方；
+    conversation_id 用于幂等（同一会话重复投递不重复建 Story）。
+    """
+    return f"{sender}|{conversation_id}"
+
+
+def flute_request_dedup_key(sender: str, conversation_id: str) -> str:
+    """牧笛 request 的触发去重键（回复类消息据此反查既有 Story）。"""
+    return trigger_dedup_key(StoryTrigger(
+        source_type=SOURCE_FLUTE_REQUEST,
+        title="",
+        source_ref=flute_conv_ref(sender, conversation_id),
+        dedup=True,
+    ))
+
+
+# ── 唯一入口 ─────────────────────────────────────────────────
+
+
+def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
+    """**唯一的** Story 创建入口 —— 所有触发源都走这里。
+
+    差异在数据（参数取值），不在代码（条件分支）：新增触发源只是多一种
+    ``source_type`` 取值，不需要动本函数。
+    """
+    flow_db.ensure_schema()
+
+    # ① 复用既有 Story（绑定模式：singleton/per_run/window 由调用方解析后传入）
+    if (t.story_id or "").strip():
+        existing = flow_db.get_story_opt(t.story_id.strip())
+        if existing is not None:
+            _audit(existing.id, t, dedup_key="")
+            return StoryTriggerResult(
+                story=existing, created=False, flow_status=existing.flow_status,
+                binding=flow_db.list_flow_bindings(existing.id),
+            )
+
+    # ② 幂等：同一来源重复触发不重复建
+    key = trigger_dedup_key(t)
+    if key:
+        hit = flow_db.find_story_by_trigger(key)
+        if hit is not None:
+            logger.info(
+                "trigger_story 幂等命中 · dedup hit: %s → %s", key, hit.id,
+            )
+            return StoryTriggerResult(
+                story=hit, created=False, dedup_hit=True,
+                flow_status=hit.flow_status,
+                binding=flow_db.list_flow_bindings(hit.id),
+            )
+
+    # ③ 阶段 1：Story 创建（一定发生，机械完成）
+    title_clean, _truncated = flow_db.truncate_title(t.title or t.content or "", max_len=50)
+    story = flow_db.create_story(
+        title=title_clean,
+        content=t.content or "",
+        assignee=t.assignee or "",
+        user_id=t.user_id or "",
+        source_type=t.source_type or "",
+        source_ref=t.source_ref or "",
+        reply_channel=t.reply_channel or "none",
+        flow="",
+        flow_status="",
+    )
+
+    # ④ 阶段 2：flow 绑定（可能延后 —— 取决于匹配结果）
+    candidates = resolve_flow_candidates(
+        f"{t.title}\n{t.content}",
+        explicit=t.flow,
+        matcher=t.flow_matcher,
+        default_flow=t.default_flow,
+    )
+    flow_status = ""
+    if len(candidates) == 1:
+        # 唯一命中 → 自动绑定（机械写入，不调用模型）
+        source = BIND_SOURCE_EXPLICIT if (t.flow or "").strip() else BIND_SOURCE_AUTO
+        flow_db.set_story_flow(story.id, candidates[0], FLOW_STATUS_BOUND)
+        flow_db.record_flow_binding(
+            story.id, candidates[0],
+            bound_by="framework",
+            reason="唯一命中，机械绑定 · single candidate, mechanical bind",
+            source=source,
+        )
+        flow_status = FLOW_STATUS_BOUND
+        if t.create_phases:
+            _phases_for(story.id, candidates[0])
+    elif not candidates:
+        # 命中 0 个 → 留空 + 显式标注「未绑定流程」（不猜）
+        flow_db.set_story_flow(story.id, "", FLOW_STATUS_UNBOUND)
+        flow_status = FLOW_STATUS_UNBOUND
+    else:
+        # 命中 ≥2 个 → 交给人类决策：Story 处于「等待 flow 选择」的显式状态
+        flow_db.set_story_flow(story.id, "", FLOW_STATUS_PENDING)
+        flow_status = FLOW_STATUS_PENDING
+        logger.info(
+            "flow 多候选待人类决策 · awaiting human flow selection: story=%s candidates=%s",
+            story.id, candidates,
+        )
+
+    _audit(story.id, t, dedup_key=key)
+
+    fresh = flow_db.get_story_opt(story.id) or story
+    return StoryTriggerResult(
+        story=fresh, created=True, flow_status=flow_status,
+        candidates=candidates,
+        binding=flow_db.list_flow_bindings(story.id),
+    )
+
+
+def _audit(story_id: str, t: StoryTrigger, *, dedup_key: str) -> None:
+    """审计：记录这次 Story 是怎么来的（来源 / 回程 / 绑定键）。"""
+    try:
+        flow_db.record_story_trigger(
+            story_id,
+            source_type=t.source_type or "",
+            source_ref=t.source_ref or "",
+            reply_channel=t.reply_channel or "none",
+            flow=t.flow or "",
+            dedup_key=dedup_key,
+        )
+    except Exception as exc:  # noqa: BLE001 - 审计失败不阻断建 Story
+        logger.warning("Story 触发审计写入失败 · trigger audit failed: %s", exc)
+
+
+# ── 供网关使用：request 吸入提示 ────────────────────────────────
+
+
+def format_flow_pending_question(candidates: Iterable[str]) -> str:
+    """多候选时给人类的询问文本（模型据此「把选项讲清楚」，不替人做取舍）。"""
+    items = [c for c in candidates if c]
+    lines = [
+        "这条需求命中了多个已知流程，需要你选择绑定哪一个 · "
+        "Multiple known flows matched — please choose one:",
+        "",
+    ]
+    for i, name in enumerate(items, start=1):
+        lines.append(f"{i}. `{name}`")
+    lines += [
+        "",
+        "请回复序号或流程名（选定后由框架机械写入，不猜测）· "
+        "Reply with the number or flow name.",
+    ]
+    return "\n".join(lines)
+
+
+def build_request_intake_prompt(result: StoryTriggerResult, *, title: str = "") -> str:
+    """牧笛 request 吸入提示：需求 → **收敛式拆解**，不是把正文当任务执行。
+
+    这是「P3.5 需求 → 任务收敛式拆解」的落地点：框架只负责把需求变成 Story
+    （以及命中流程时按模板建好 Phase 结构），拆解成可执行步骤这一步交给智能体；
+    但**不允许**把需求正文原样当成一个任务执行（那等于没有拆解）。
+    """
+    lines = [
+        "[📋 需求 · Request]",
+    ]
+    if title:
+        lines.append(f"需求标题 · Title: {title}")
+    lines.append(f"已建 Story · Story: {result.story_id}")
+    if result.flow_status == FLOW_STATUS_BOUND:
+        lines.append(f"已绑定流程 · Flow: {result.story.flow}（阶段已按模板建立）")
+    elif result.flow_status == FLOW_STATUS_PENDING:
+        lines.append("流程待选 · Flow pending: " + " / ".join(result.candidates))
+    else:
+        lines.append("未绑定流程 · Flow: unbound（无匹配，不要臆造流程名）")
+    lines.append("")
+    lines.append(
+        "这是一个**需求**，不是任务：请先把它**收敛式拆解**为可执行步骤集合"
+        "（在已建 Story 下用 story_create 建 phase/task，或按已有阶段细分），"
+        "再把步骤分派执行。"
+    )
+    lines.append(
+        "不要把需求正文直接当作一个任务执行 —— 那等于没有拆解。"
+        "需要人类决策的取舍，交付出去问，不要自己挑。"
+    )
+    lines.append(
+        f"后续会话延续 / 交付回程请使用 story_id=\"{result.story_id}\"。"
+    )
+    return "\n".join(lines)

@@ -22,6 +22,12 @@ class FlowStory:
     created_at: str = ""
     updated_at: str = ""
     archived_at: str = ""
+    # ── 统一触发源（trigger_story）与 flow 绑定 ──
+    source_type: str = ""       # human | cron | agent-tool | flute-request
+    source_ref: str = ""        # 来源标识（chat_id|user_id / job_id / conv_id …）
+    reply_channel: str = "none"  # 结果回哪里：feishu | flute | none
+    flow: str = ""              # 绑定的已知流程模板名；空 = 未绑定
+    flow_status: str = ""       # '' | bound | unbound | pending_selection | awaiting_human
 
 @dataclass
 class FlowPhase:
@@ -110,6 +116,11 @@ def ensure_schema() -> None:
             status      TEXT NOT NULL DEFAULT 'open',
             assignee    TEXT NOT NULL DEFAULT '',
             user_id     TEXT NOT NULL DEFAULT '',
+            source_type TEXT NOT NULL DEFAULT '',
+            source_ref  TEXT NOT NULL DEFAULT '',
+            reply_channel TEXT NOT NULL DEFAULT 'none',
+            flow        TEXT NOT NULL DEFAULT '',
+            flow_status TEXT NOT NULL DEFAULT '',
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             archived_at TEXT
@@ -170,11 +181,55 @@ def ensure_schema() -> None:
             FOREIGN KEY (story_id) REFERENCES flow_stories(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS idx_sa_story ON story_approvals(story_id, status);
+
+        CREATE TABLE IF NOT EXISTS story_flow_bindings (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            story_id    TEXT NOT NULL,
+            flow        TEXT NOT NULL,
+            bound_by    TEXT NOT NULL DEFAULT '',
+            reason      TEXT NOT NULL DEFAULT '',
+            source      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            FOREIGN KEY (story_id) REFERENCES flow_stories(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_sfb_story ON story_flow_bindings(story_id, id);
+
+        CREATE TABLE IF NOT EXISTS story_triggers (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            story_id      TEXT NOT NULL,
+            source_type   TEXT NOT NULL DEFAULT '',
+            source_ref    TEXT NOT NULL DEFAULT '',
+            reply_channel TEXT NOT NULL DEFAULT 'none',
+            flow          TEXT NOT NULL DEFAULT '',
+            dedup_key     TEXT NOT NULL DEFAULT '',
+            created_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_st_dedup ON story_triggers(dedup_key);
+        CREATE INDEX IF NOT EXISTS idx_st_story ON story_triggers(story_id);
     """)
     _ensure_story_content_column(conn)
     _ensure_story_archived_at_column(conn)
+    _ensure_story_trigger_columns(conn)
     conn.commit()
     conn.close()
+
+
+def _ensure_story_trigger_columns(conn: sqlite3.Connection) -> None:
+    """幂等迁移：为旧 flow_stories 表补统一触发源 / flow 绑定列。
+
+    与 _ensure_story_content_column 同模式：新库由 CREATE TABLE 直接带列，
+    旧库 PRAGMA table_info 检测后 ALTER TABLE ADD COLUMN 补齐（不重复、不报错）。
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(flow_stories)")}
+    for name, ddl in (
+        ("source_type", "TEXT NOT NULL DEFAULT ''"),
+        ("source_ref", "TEXT NOT NULL DEFAULT ''"),
+        ("reply_channel", "TEXT NOT NULL DEFAULT 'none'"),
+        ("flow", "TEXT NOT NULL DEFAULT ''"),
+        ("flow_status", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE flow_stories ADD COLUMN {name} {ddl}")
 
 
 def _ensure_story_archived_at_column(conn: sqlite3.Connection) -> None:
@@ -218,18 +273,121 @@ def truncate_title(text: str, max_len: int = 50) -> tuple[str, bool]:
     return text, False
 
 
-def create_story(title: str, content: str = "", assignee: str = "", user_id: str = "") -> FlowStory:
-    """创建 Story：title（摘要）与 content（完整需求）分开落库。"""
+def create_story(
+    title: str,
+    content: str = "",
+    assignee: str = "",
+    user_id: str = "",
+    source_type: str = "",
+    source_ref: str = "",
+    reply_channel: str = "none",
+    flow: str = "",
+    flow_status: str = "",
+) -> FlowStory:
+    """创建 Story：title（摘要）与 content（完整需求）分开落库。
+
+    统一触发源字段（source_type / source_ref / reply_channel）与 flow 绑定字段
+    由 ``trigger_story`` 机械写入；本函数仍是**底层落库原语**（不判断幂等、
+    不做候选匹配），既有调用点保持兼容（新参数均有默认值）。
+    """
     import uuid
     story_id = f"story-{uuid.uuid4().hex[:8]}"
     conn = _connect()
     conn.execute(
-        "INSERT INTO flow_stories (id, title, content, assignee, user_id) VALUES (?, ?, ?, ?, ?)",
-        (story_id, title, content, assignee, user_id),
+        "INSERT INTO flow_stories "
+        "(id, title, content, assignee, user_id, source_type, source_ref, reply_channel,"
+        " flow, flow_status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            story_id, title, content, assignee, user_id,
+            source_type, source_ref, reply_channel or "none", flow, flow_status,
+        ),
     )
     conn.commit()
     row = conn.execute("SELECT * FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
     conn.close()
+    return _row_to_story(row)
+
+
+def set_story_flow(story_id: str, flow: str, flow_status: str = "bound") -> None:
+    """写入 Story 的 flow 绑定（**创建后仍可写** —— 两阶段绑定的阶段 2）。"""
+    conn = _connect()
+    conn.execute(
+        "UPDATE flow_stories SET flow = ?, flow_status = ?, "
+        "updated_at = datetime('now', 'localtime') WHERE id = ?",
+        (flow, flow_status, story_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def record_flow_binding(
+    story_id: str,
+    flow: str,
+    *,
+    bound_by: str = "",
+    reason: str = "",
+    source: str = "",
+) -> None:
+    """记录一次 flow 绑定历史（谁绑的 / 何时 / 为什么：自动匹配 or 人类选择）。"""
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO story_flow_bindings (story_id, flow, bound_by, reason, source) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (story_id, flow, bound_by, reason, source),
+    )
+    conn.commit()
+    conn.close()
+
+
+def list_flow_bindings(story_id: str) -> list[dict]:
+    """Story 的 flow 绑定历史（按时间升序）。"""
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT story_id, flow, bound_by, reason, source, created_at "
+        "FROM story_flow_bindings WHERE story_id = ? ORDER BY id",
+        (story_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def record_story_trigger(
+    story_id: str,
+    *,
+    source_type: str = "",
+    source_ref: str = "",
+    reply_channel: str = "none",
+    flow: str = "",
+    dedup_key: str = "",
+) -> None:
+    """审计：记录这条 Story 是被什么引发的（来源类型 / 来源标识 / 回程通道）。"""
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO story_triggers "
+        "(story_id, source_type, source_ref, reply_channel, flow, dedup_key) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (story_id, source_type, source_ref, reply_channel or "none", flow, dedup_key),
+    )
+    conn.commit()
+    conn.close()
+
+
+def find_story_by_trigger(dedup_key: str) -> FlowStory | None:
+    """按触发去重键找已存在的 Story（幂等：同一来源不重复建）。"""
+    key = (dedup_key or "").strip()
+    if not key:
+        return None
+    conn = _connect()
+    row = conn.execute(
+        "SELECT s.* FROM flow_stories s "
+        "JOIN story_triggers t ON t.story_id = s.id "
+        "WHERE t.dedup_key = ? ORDER BY t.id LIMIT 1",
+        (key,),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
     return _row_to_story(row)
 
 
@@ -365,14 +523,24 @@ def reopen_story(story_id: str) -> bool:
 
 
 def _row_to_story(row: sqlite3.Row) -> FlowStory:
+    keys = row.keys()
+
+    def _col(name: str, default: str = "") -> str:
+        return row[name] if name in keys else default
+
     return FlowStory(
         id=row["id"], title=row["title"], status=row["status"],
         assignee=row["assignee"],
-        content=row["content"] if "content" in row.keys() else "",
-        user_id=row["user_id"] if "user_id" in row.keys() else "",
+        content=_col("content"),
+        user_id=_col("user_id"),
         created_at=row["created_at"],
-        updated_at=row["updated_at"] if "updated_at" in row.keys() else "",
-        archived_at=row["archived_at"] if "archived_at" in row.keys() else "",
+        updated_at=_col("updated_at"),
+        archived_at=_col("archived_at"),
+        source_type=_col("source_type"),
+        source_ref=_col("source_ref"),
+        reply_channel=_col("reply_channel", "none"),
+        flow=_col("flow"),
+        flow_status=_col("flow_status"),
     )
 
 

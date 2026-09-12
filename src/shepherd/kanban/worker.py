@@ -108,6 +108,21 @@ class Worker:
                     self.task_id, "worker",
                     f"BLOCKED after {task.max_attempts} attempts: {exc}\n{tb[:500]}"
                 )
+                # 终态交付（统一入口）：blocked = 请求输入，必须携带「我需要什么」投递出去
+                try:
+                    from .tools import _deliver_task_terminal
+
+                    await _deliver_task_terminal(
+                        task,
+                        final_status="blocked",
+                        summary=(
+                            f"看板任务连续 {task.max_attempts} 次执行失败，已阻塞、需要输入 · "
+                            f"blocked after {task.max_attempts} attempts: {task.title}"
+                        ),
+                        detail=f"{type(exc).__name__}: {exc}",
+                    )
+                except Exception:  # noqa: BLE001 - 交付失败不得掩盖阻塞状态
+                    logger.exception("看板阻塞交付失败 · block delivery failed")
                 return f"BLOCKED: {exc}"
 
         finally:

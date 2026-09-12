@@ -1293,10 +1293,14 @@ class CronScheduler:
     # ── Profile lifecycle hooks（§三 3.3 归属智能体停用/迁移不留孤儿）──
 
     def on_profile_suspended(self, profile_id: str) -> None:
-        """归属智能体被停用 → 其名下任务进入 suspended（控制态）+ 逐条留痕。
+        """归属智能体被停用 → 其名下任务进入 suspended（控制态）+ 逐条留痕 + 状态通知。
 
         审计**逐任务**记录（而非只记一条归属级事件）：变更的是每一条任务的
         status，必须能按 ``cron audit <job_id>`` 查到「它为什么被暂停」（§十一 11.3）。
+
+        通知口径（P4.2）：这里发的是**暂停通知（状态）** —— 只告知「已暂停」，
+        不携带求助请求；需要人工介入的「请求输入」由 escalate 单独交付（两者混在
+        一起会让状态通知被误读成求助）。
         """
         ensure_schema()
         reason = f"归属智能体 {profile_id} 被停用 · owner profile suspended"
@@ -1314,6 +1318,19 @@ class CronScheduler:
                 row["id"], changed_by="system:profile", field="status",
                 old_value=row["status"], new_value="suspended", reason=reason,
             )
+        if rows:
+            # 暂停通知（状态）：每个归属投递一条 —— 不依赖人去看日志才发现任务停了
+            try:
+                from .delivery import notify_suspended_now
+
+                notify_suspended_now(
+                    {"id": f"profile:{profile_id}", "name": f"{profile_id} 名下定时任务",
+                     "owner": profile_id, "delivery_target": "home"},
+                    reason=f"{reason}（共 {len(rows)} 条任务）",
+                    count=len(rows),
+                )
+            except Exception:  # noqa: BLE001 - 通知失败不影响暂停本身
+                logger.exception("暂停通知投递失败 · suspend notice failed")
         logger.info("Cron jobs for profile %s → suspended (%d)", profile_id, len(rows))
 
     def on_profile_archived(self, profile_id: str) -> None:

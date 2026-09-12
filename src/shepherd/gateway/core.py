@@ -134,6 +134,115 @@ def _extract_flute_story_id(msg) -> str | None:
     return None
 
 
+# ── 牧笛 request 吸入 · Flute request intake ─────────────────────
+# 建 Story 的**唯一条件**：入站类型 = request（request 语义上就是开新会话）。
+# 回复类类型（deliver/done/feedback/reply/answer）一律绑到**既有** Story，绝不新建 ——
+# 否则「交付消息被当成新需求 → 建 Story → 又交付」会无限膨胀。
+_REQUEST_INTAKE_TYPE = "request"
+_REPLY_TYPES = ("deliver", "done", "feedback", "reply", "answer")
+
+
+def _flute_original(msg) -> dict:
+    """Flute 入站消息的原始负载（``_flute_original``），非 Flute 消息返回 {}。"""
+    raw = getattr(msg, "raw_payload", None)
+    if not isinstance(raw, dict):
+        return {}
+    orig = raw.get("_flute_original")
+    return orig if isinstance(orig, dict) else {}
+
+
+def _flute_msg_type(msg) -> str:
+    orig = _flute_original(msg)
+    if orig:
+        return str(orig.get("type") or orig.get("msg_type") or "")
+    raw = getattr(msg, "raw_payload", None) or {}
+    return str(raw.get("type") or raw.get("msg_type") or "") if isinstance(raw, dict) else ""
+
+
+def _flute_conv_id(msg, orig: dict | None = None) -> str:
+    orig = orig if orig is not None else _flute_original(msg)
+    raw = getattr(msg, "raw_payload", None)
+    raw = raw if isinstance(raw, dict) else {}
+    return str(orig.get("conversation_id") or raw.get("conversation_id") or "")
+
+
+def _lookup_story_for_conversation(sender: str, conversation_id: str) -> str:
+    """回复类类型 → 绑到既有 Story（按 request 的触发键反查；找不到返回空串）。"""
+    if not (sender and conversation_id):
+        return ""
+    try:
+        from shepherd.flow import db as flow_db
+        from shepherd.flow import trigger as story_trigger
+
+        story = flow_db.find_story_by_trigger(
+            story_trigger.flute_request_dedup_key(sender, conversation_id)
+        )
+    except Exception as exc:  # noqa: BLE001 - 反查失败 → 不注入（不阻断消息处理）
+        logger.debug("GatewayCore: flute request story lookup failed: %s", exc)
+        return ""
+    return getattr(story, "id", "") or ""
+
+
+async def _flute_request_intake(msg) -> str:
+    """入站 ``request`` → 走统一触发源建 Story，返回注入到用户消息的提示。
+
+    - 仅 ``request`` 触发（回复类类型绝不新建 Story）
+    - 幂等：同一 ``conversation_id`` 重复 request 只建一条 Story（重连补发场景）
+    - 多候选 flow：处于「等待 flow 选择」显式状态，**该状态本身交付出去**
+      （否则就是「卡住但不说话」），同时告诉智能体不要自行臆造流程名
+    """
+    orig = _flute_original(msg)
+    if not orig or _flute_msg_type(msg) != _REQUEST_INTAKE_TYPE:
+        return ""
+    try:
+        from shepherd.flow import trigger as story_trigger
+    except Exception as exc:  # noqa: BLE001 - 触发源不可用 → 不拦截消息处理
+        logger.warning("GatewayCore: story trigger unavailable for request: %s", exc)
+        return ""
+
+    sender = str(orig.get("sender") or getattr(msg, "user_id", "") or "")
+    conv_id = _flute_conv_id(msg, orig)
+    content = getattr(msg, "content", "") or ""
+    try:
+        result = story_trigger.trigger_story(story_trigger.StoryTrigger(
+            source_type=story_trigger.SOURCE_FLUTE_REQUEST,
+            title=content,
+            content=content,
+            source_ref=story_trigger.flute_conv_ref(sender, conv_id),
+            reply_channel="flute",
+            dedup=True,
+        ))
+    except Exception as exc:  # noqa: BLE001 - 建 Story 失败 → 记日志，消息照常处理
+        logger.warning("GatewayCore: trigger_story failed for flute request: %s", exc)
+        return ""
+
+    if not result.created:
+        # 幂等命中：同一会话重复投递 → 不重复建、不重复执行
+        return (
+            f"[📋 需求已建 Story · duplicate request] story_id={result.story_id}\n"
+            "同一会话的重复需求投递：**不要重复建 Story，也不要重复执行**；"
+            f"如需继续请沿用 story_id=\"{result.story_id}\"。\n\n"
+        )
+
+    prompt = story_trigger.build_request_intake_prompt(result, title=content.strip()[:50])
+
+    if result.pending_flow_selection:
+        # 「等待 flow 选择」是显式状态 → 交付出去（请求输入），不自己挑一个
+        try:
+            from shepherd.flow import delivery as story_delivery
+
+            await story_delivery.deliver(story_delivery.flow_pending_delivery(
+                result.story,
+                result.candidates,
+                asker=f"flute:{sender}",
+                target=f"flute:{sender}" if sender else "",
+            ))
+        except Exception as exc:  # noqa: BLE001 - 交付失败不阻断（注入里仍带候选）
+            logger.warning("GatewayCore: flow-pending delivery failed: %s", exc)
+        prompt += "\n\n" + story_trigger.format_flow_pending_question(result.candidates)
+    return prompt + "\n\n"
+
+
 def _lookup_story_title(story_id: str) -> str:
     """Query flow.db to get the story title for display in Agent context.
 
@@ -1643,11 +1752,28 @@ class GatewayCore:
         if warning:
             result["warnings"].append(warning)
 
+        # ── Flute request 吸入（统一触发源）──
+        # 仅 request 建 Story；回复类类型绑既有 Story（见 _flute_request_intake）。
+        user_message = msg.content
+        _request_intake = await _flute_request_intake(msg)
+        if _request_intake:
+            user_message = f"{_request_intake}{user_message}"
+
         # ── Flute story_id injection ──
         # Extract story_id from Flute message raw_payload and prepend to
         # user message so the Agent includes it when calling kanban_create.
-        user_message = msg.content
         _flute_story_id = _extract_flute_story_id(msg)
+        if not _flute_story_id and _flute_msg_type(msg) in _REPLY_TYPES:
+            # 回复类类型（deliver/done/feedback/reply/answer）→ 绑到**既有** Story：
+            # 载荷没带 story_id 时按 request 的会话键反查，**绝不新建** Story
+            # （否则「交付 → 建 Story → 又交付」会无限膨胀）。
+            _reply_orig = _flute_original(msg)
+            _reply_sender = str(
+                _reply_orig.get("sender") or getattr(msg, "user_id", "") or ""
+            )
+            _flute_story_id = _lookup_story_for_conversation(
+                _reply_sender, _flute_conv_id(msg, _reply_orig)
+            ) or None
         if _flute_story_id:
             _flute_story_title = _lookup_story_title(_flute_story_id) or _flute_story_id
             user_message = (

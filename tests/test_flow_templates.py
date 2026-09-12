@@ -7,8 +7,8 @@
 - clean_phase_title：剥掉 "Step N: " 前缀 + 尾部 "（...）" 设计注解
 - create_phases_for_flow：真实落库（临时 DB），sequence 升序、标题正确
 - 未知 Flow / 空 Flow → []（不建 Phase，不报错）
-- _ensure_story(flow_name=...)（AST 提取）：flow_name 非空 → 调 create_phases_for_flow；
-  title 截断 ≤50 + content 存原文（Title/Content 分离约束保持）
+- _ensure_story（AST 提取）：已改走统一触发源 flow.trigger.trigger_story（唯一入口）；
+  本组测试观察它交给统一入口的数据，真实入口上的行为见 test_unified_story_trigger_delivery.py
 """
 import ast
 import sqlite3
@@ -171,65 +171,86 @@ class TestCreatePhasesForFlow:
         assert flow_db.get_story_phases(s.id) == []
 
 
-# ── _ensure_story(flow_name=...) · 自动创建建 Phase（AST 提取）────────
+# ── _ensure_story · 自动创建改走统一触发源（AST 提取）────────────────
+
+
+@pytest.fixture
+def unified_flow_db(tmp_path, monkeypatch):
+    """真实统一入口用的临时 flow.db。
+
+    注意：``shepherd.flow.db``（run_feishu 里 `from shepherd.flow import trigger`
+    链条用的那个）与 ``src.shepherd.flow.db``（本文件顶层导入）是**两个不同的模块
+    对象**，各自的 DB_PATH 必须分别隔离 —— 这里隔离的是前者。
+    """
+    import shepherd.flow.db as unified_db
+
+    db_path = str(tmp_path / "unified-flow.db")
+    monkeypatch.setattr(unified_db, "DB_PATH", db_path)
+    monkeypatch.setattr(unified_db, "FLOW_DB_PATH", db_path)
+    unified_db.ensure_schema()
+    return unified_db
+
 
 class TestEnsureStoryWithFlow:
-    def _make_ensure_story(self, flow_db_ns, create_fn, profile="test-profile"):
-        return _extract_function("_ensure_story", {
-            "flow_db": flow_db_ns,
-            "create_phases_for_flow": create_fn,
-            "PROFILE": profile,
-        })
+    """`_ensure_story` 已委托 `flow.trigger.trigger_story`（唯一入口）。
 
-    def test_flow_name_passed_to_phase_creation(self):
-        """flow_name 非空 → 创建 Story 后按 Flow 模板建 Phase。"""
-        calls = []
-        flow_db_ns = SimpleNamespace(
-            ensure_schema=lambda: None,
-            create_story=lambda title, content, assignee, user_id: SimpleNamespace(id="story-1", title=title, content=content),
-        )
-        fn = self._make_ensure_story(flow_db_ns, lambda sid, flow: calls.append((sid, flow)))
+    口径升级：这里观察它**交给统一入口的数据**（来源 / 回程 / flow 显式指定），
+    而「Title 截断 ≤50 / flow → 建 Phase / 建 Phase 失败不致命」这些行为由
+    tests/test_unified_story_trigger_delivery.py 在真实入口上端到端验证。
+    """
+
+    def _make_ensure_story(self, monkeypatch, captured, profile="test-profile", story_id="story-1"):
+        import shepherd.flow.trigger as story_trigger
+
+        def _fake_trigger(t):
+            captured["trigger"] = t
+            story = SimpleNamespace(id=story_id, title=t.title, content=t.content, flow=t.flow)
+            return story_trigger.StoryTriggerResult(
+                story=story, created=True, flow_status=story_trigger.FLOW_STATUS_BOUND,
+            )
+
+        monkeypatch.setattr(story_trigger, "trigger_story", _fake_trigger)
+        return _extract_function("_ensure_story", {"PROFILE": profile})
+
+    def test_flow_name_passed_to_phase_creation(self, monkeypatch):
+        """flow_name 非空 → 作为**显式 flow** 交给统一入口（由它按模板建 Phase）。"""
+        captured = {}
+        fn = self._make_ensure_story(monkeypatch, captured)
         story_id = fn("我们来做一个测试需求吧，这是一个比较长的描述", "u1", "c1", flow_name="test-flow")
         assert story_id == "story-1"
-        assert calls == [("story-1", "test-flow")]
+        t = captured["trigger"]
+        assert t.flow == "test-flow"
+        assert t.create_phases is True
 
-    def test_no_flow_no_phase_creation(self):
-        """flow_name 空 → 不调 create_phases_for_flow（保持裸 Story 行为）。"""
-        calls = []
-        flow_db_ns = SimpleNamespace(
-            ensure_schema=lambda: None,
-            create_story=lambda title, content, assignee, user_id: SimpleNamespace(id="story-2", title=title, content=content),
-        )
-        fn = self._make_ensure_story(flow_db_ns, lambda sid, flow: calls.append((sid, flow)))
-        story_id = fn("没有流程的普通消息", "u1", "c1")
-        assert story_id == "story-2"
-        assert calls == []
+    def test_no_flow_no_phase_creation(self, monkeypatch):
+        """flow_name 空 → 不显式指定 flow（是否绑定由统一入口机械判定，不猜）。"""
+        captured = {}
+        fn = self._make_ensure_story(monkeypatch, captured)
+        assert fn("没有流程的普通消息", "u1", "c1") == "story-1"
+        assert captured["trigger"].flow == ""
 
-    def test_title_content_separation_kept(self):
-        """Title/Content 分离约束保持：title ≤50 截断 + content 存原文。"""
-        created = {}
-        flow_db_ns = SimpleNamespace(
-            ensure_schema=lambda: None,
-            create_story=lambda title, content, assignee, user_id: (
-                created.update(title=title, content=content)
-                or SimpleNamespace(id="story-3", title=title, content=content)
-            ),
+    def test_title_content_separation_kept(self, monkeypatch):
+        """Title/Content 分离：原文透传（截断由统一入口负责，见新文件）。"""
+        captured = {}
+        fn = self._make_ensure_story(monkeypatch, captured)
+        long_text = (
+            "我们来做一下测试，我们要继续删除之前测试的Story，"
+            "这是一条超过五十个字符的完整需求描述内容用于验证标题截断行为是否正确"
         )
-        fn = self._make_ensure_story(flow_db_ns, lambda sid, flow: None)
-        long_text = "我们来做一下测试，我们要继续删除之前测试的Story，这是一条超过五十个字符的完整需求描述内容用于验证标题截断行为是否正确"
         fn(long_text, "u1", "c1", flow_name="test-flow")
-        assert created["title"] == long_text[:50]
-        assert len(created["title"]) <= 50
-        assert created["content"] == long_text  # content 原文完整
+        t = captured["trigger"]
+        assert t.content == long_text          # content 原文完整
+        assert t.title == long_text.strip()    # 标题摘要 ≤50 截断在 trigger_story 内完成
 
-    def test_phase_creation_error_not_fatal(self):
-        """建 Phase 抛异常 → 不阻断 Story 创建（打印后返回 story_id）。"""
-        flow_db_ns = SimpleNamespace(
-            ensure_schema=lambda: None,
-            create_story=lambda title, content, assignee, user_id: SimpleNamespace(id="story-4", title=title, content=content),
-        )
-        def _boom(sid, flow):
+    def test_phase_creation_error_not_fatal(self, monkeypatch, unified_flow_db):
+        """建 Phase 抛异常 → 统一入口吞掉异常，Story 仍创建（返回 story_id）。"""
+        import shepherd.flow.templates as templates
+
+        def _boom(_sid, _flow):
             raise RuntimeError("db locked")
-        fn = self._make_ensure_story(flow_db_ns, _boom)
-        story_id = fn("测试", "u1", "c1", flow_name="test-flow")
-        assert story_id == "story-4"  # 即使建 Phase 失败，Story 仍创建
+
+        monkeypatch.setattr(templates, "create_phases_for_flow", _boom)
+        fn = _extract_function("_ensure_story", {"PROFILE": "test-profile"})
+        story_id = fn("测试建阶段失败不致命", "u1", "c1", flow_name="test-flow")
+        assert story_id.startswith("story-")
+        assert unified_flow_db.get_story(story_id) is not None

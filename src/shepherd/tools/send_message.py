@@ -39,13 +39,13 @@ _conversation_by_target: dict[str, str] = {}
 def _get_or_create_conv_id(target: str, msg_type: str) -> str:
     """Return the conversation_id to send with this message.
 
-    task/query open a new conversation → generate a fresh id (发起方生成).
-    feedback/reply/done/answer reuse the active conversation for this target.
+    task/query/request open a new conversation → generate a fresh id (发起方生成).
+    feedback/reply/done/deliver/answer reuse the active conversation for this target.
     chat → empty string (no conversation_id, bypasses state machine).
     """
     if msg_type == "chat":
         return ""
-    if msg_type in ("task", "query"):
+    if msg_type in ("task", "query", "request"):
         conv_id = f"conv-{uuid.uuid4().hex[:16]}"
         _conversation_by_target[target] = conv_id
         return conv_id
@@ -282,20 +282,23 @@ send_message: dict[str, Any] = {
             },
             "flute_type": {
                 "type": "string",
-                "enum": ["chat", "task", "feedback", "reply", "done", "query", "answer"],
+                "enum": ["chat", "task", "feedback", "reply", "deliver", "request", "query", "answer", "done"],
                 "description": (
                     "A2A v4.1 Flute message type (状态机约束):\n"
                     "  task     → 分配任务，开启一轮协作（需要 story_id）\n"
+                    "  request  → 提出需求，由接收方纳入其调度（不需要 story_id，开新会话）\n"
                     "  feedback → 有疑问，请求对方回复 (上限3次)\n"
-                    "  reply    → 明确回答反馈，对方用 done 或 feedback 继续\n"
-                    "  done     → 任务完成交付，对话关闭\n"
+                    "  reply    → 明确回答反馈，对方用 deliver 或 feedback 继续\n"
+                    "  deliver  → 交付本次协作的产出（含失败），对话闭合\n"
                     "  query    → 一次性咨询，不需要 story_id，对方用 answer 回复一次\n"
                     "  answer   → 回答咨询，回复后对话关闭\n"
                     "  chat     → FYI/通知，不参与状态机\n"
+                    "  done     → deprecated 别名（等同 deliver，迁移期兼容）\n"
                     "完整状态机：\n"
-                    "  新对话+story_id → task ｜ 新对话−story_id → query/chat\n"
-                    "  task → feedback/done ｜ feedback → reply ｜ reply → done/feedback(≤3)\n"
-                    "  query → answer ｜ answer/done → 不可回复 ｜ chat → 不触发校验\n"
+                    "  新对话+story_id → task ｜ 新对话−story_id → request/query/chat\n"
+                    "  request → feedback/deliver ｜ task → feedback/deliver\n"
+                    "  feedback → reply ｜ reply → deliver/feedback(≤3)\n"
+                    "  query → answer ｜ answer/deliver → 不可回复 ｜ chat → 不触发校验\n"
                     "Default: chat. 🚫 Flute iron rule: ONLY send final deliverables — NEVER send intermediate progress."
                 ),
                 "default": "chat",

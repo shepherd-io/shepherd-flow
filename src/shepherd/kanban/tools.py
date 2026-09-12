@@ -7,11 +7,14 @@ Each function returns a dict with the tool definition (name, description, input_
 from __future__ import annotations
 
 import json
+import logging
 import time
 from datetime import datetime
 from typing import Any
 
 from . import data
+
+logger = logging.getLogger("shepherd.kanban.tools")
 
 
 def _now() -> str:
@@ -44,6 +47,55 @@ def _task_to_dict(task: data.KanbanTask) -> dict[str, Any]:
         "summary": task.summary,
         "metadata": task.metadata,
     }
+
+
+# ── 终态交付（统一入口 · 看板任务）─────────────────────────────
+# blocked 不是「等待」，是「请求输入」：进入 blocked 必须携带「我需要什么」投递出去，
+# 否则就是「卡住但不说话」—— 创建方永远不知道要给你什么。
+
+
+def _kanban_targets(task: data.KanbanTask) -> list[str]:
+    """看板任务的交付目标：创建方 + 承接方（去重）。
+
+    ``created_by`` 是「谁交办的」，阻塞时最需要知道的人；``assignee`` 是承接方
+    （多智能体协作时它也要知道任务停了）。
+    """
+    from ..flow import delivery as hub
+
+    targets: list[str] = []
+    for who in (task.created_by or "", task.assignee or ""):
+        for t in hub.resolve_targets(assignee=who):
+            if t not in targets:
+                targets.append(t)
+    return targets
+
+
+async def _deliver_task_terminal(
+    task: data.KanbanTask,
+    *,
+    final_status: str,
+    summary: str,
+    detail: str = "",
+) -> dict[str, Any]:
+    """看板任务进入终态 → 走统一交付入口 ``deliver()``（不自己发消息）。"""
+    from ..flow import delivery as hub
+
+    d = hub.Delivery(
+        subject_type=hub.SUBJECT_TASK,
+        subject_id=task.id,
+        subject_title=task.title,
+        final_status=final_status,
+        summary=summary,
+        detail=detail,
+        pointer=f"kanban_show {task.id}",
+        targets=_kanban_targets(task),
+    )
+    try:
+        outcome = await hub.deliver(d)
+    except Exception as exc:  # noqa: BLE001 - 交付通道异常不得吞掉任务状态变更
+        logger.warning("看板终态交付失败 · kanban delivery failed: %s", exc)
+        return {"delivered": False, "error": str(exc)[:300], "targets": d.targets}
+    return outcome.as_dict()
 
 
 # ── kanban_show ───────────────────────────────────────────────
@@ -133,10 +185,19 @@ async def kanban_complete(
     # Promote children whose parents are all done
     promoted = data.check_and_promote_children(task_id)
 
+    # 终态交付（统一入口）：完成也要交付 —— 免得「做完了但没人知道」
+    delivery = await _deliver_task_terminal(
+        task,
+        final_status="completed",
+        summary=summary or f"看板任务已完成 · kanban task done: {task.title}",
+        detail=str(metadata or ""),
+    )
+
     result = {
         "completed": task_id,
         "summary": summary,
         "promoted_children": promoted,
+        "delivery": delivery,
     }
     return json.dumps(result, indent=2, ensure_ascii=False)
 
@@ -144,15 +205,31 @@ async def kanban_complete(
 # ── kanban_block ──────────────────────────────────────────────
 
 async def kanban_block(task_id: str, reason: str) -> str:
-    """Block a task (needs human input to continue)."""
+    """Block a task (needs human input to continue).
+
+    **blocked 不是「等待」，是「请求输入」**：必须携带「我需要什么」（reason）
+    投递出去，否则请求不送达 = 永远得不到回应 = 永久停滞。
+    """
     try:
-        data.get_task(task_id)
+        task = data.get_task(task_id)
     except KeyError as e:
         return json.dumps({"error": str(e)})
 
     data.update_task_status(task_id, "blocked")
     comment = data.add_comment(task_id, "system", f"BLOCKED: {reason}")
-    return json.dumps({"blocked": task_id, "comment_id": comment["id"], "reason": reason})
+
+    delivery = await _deliver_task_terminal(
+        task,
+        final_status="blocked",
+        summary=f"看板任务被阻塞，需要输入 · blocked, needs input: {task.title}",
+        detail=f"我需要什么 · Need: {reason}",
+    )
+    return json.dumps({
+        "blocked": task_id,
+        "comment_id": comment["id"],
+        "reason": reason,
+        "delivery": delivery,
+    }, ensure_ascii=False)
 
 
 # ── kanban_comment ────────────────────────────────────────────

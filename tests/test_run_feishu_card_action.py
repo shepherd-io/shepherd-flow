@@ -194,11 +194,17 @@ class _FakeDB:
 
 @pytest.fixture
 def fake_db(monkeypatch):
-    """把 shepherd.flow.db 的延迟 import 指向 fake 模块。"""
+    """把 shepherd.flow.db 的延迟 import 指向 fake 模块（**用例结束必须还原**）。
+
+    这里用 ``monkeypatch.setitem`` 而不是直接赋值 ``sys.modules[...] = ...``：
+    直接赋值会**永久替换** ``shepherd`` / ``shepherd.flow`` / ``shepherd.flow.db``
+    的真实模块对象，污染同一进程内后续所有 import ``shepherd.flow.*`` 的测试模块
+    （表现为「单文件跑通、全量跑 setup error」）。
+    """
     db = _FakeDB()
-    sys.modules["shepherd"] = types.ModuleType("shepherd")
-    sys.modules["shepherd.flow"] = types.ModuleType("shepherd.flow")
-    sys.modules["shepherd.flow.db"] = db
+    monkeypatch.setitem(sys.modules, "shepherd", types.ModuleType("shepherd"))
+    monkeypatch.setitem(sys.modules, "shepherd.flow", types.ModuleType("shepherd.flow"))
+    monkeypatch.setitem(sys.modules, "shepherd.flow.db", db)
     return db
 
 

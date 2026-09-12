@@ -32,6 +32,26 @@ from typing import Any, Awaitable, Callable, Protocol
 
 from . import storage as _storage
 
+# 通道适配 + 降级留痕 + 富/降级两形态：**已提取为共享能力**（统一交付抽象），
+# 这里重新导出以保持既有调用点与测试的导入路径不变（行为逐字不变）。
+from ..gateway.delivery_channels import (  # noqa: F401 - 向后兼容再导出
+    DEGRADE_PERMISSION,
+    DEGRADE_PLATFORM,
+    DEGRADE_SEND_FAILED,
+    ChannelDelivery,
+    DeliveryResult,
+    DeliveryTransport,
+    FeishuTransport,
+    FluteTransport,
+    build_card,
+    default_transport_factory,
+    is_permission_error,
+    parse_target,
+)
+
+# 原类名保留：cron 侧既有调用点（scheduler / 测试）按 CronDelivery 构造。
+CronDelivery = ChannelDelivery
+
 logger = logging.getLogger("shepherd.cron.delivery")
 
 # 反应策略三态（§十 10.3）
@@ -40,41 +60,10 @@ REACTIONS = ("always", "on_failure", "never")
 # 投递目标三形态（§十 10.1）
 DELIVERY_TARGETS = ("home", "origin")
 
-# 富形态不可用时的降级原因前缀（降级不得静默 —— §十 10.2）
-DEGRADE_PLATFORM = "平台不支持富形态 · platform has no rich form"
-DEGRADE_PERMISSION = "权限不足 · permission denied"
-DEGRADE_SEND_FAILED = "富形态发送失败 · rich send failed"
-
-# 权限类错误特征（飞书缺卡片发送权限会返回这些 code / 文案）
-_PERMISSION_MARKERS = (
-    "99991672",  # no permission
-    "99991663",
-    "permission",
-    "forbidden",
-    "access denied",
-    "403",
-)
-
 
 def is_abnormal(status: str) -> bool:
     """非正常结束判定（§十 10.3）：失败 / 超时 / 被跳过 / 部分完成 —— 只要不是 ok。"""
     return str(status or "") != "ok"
-
-
-def is_permission_error(exc: BaseException | str) -> bool:
-    text = str(exc).lower()
-    return any(m in text for m in _PERMISSION_MARKERS)
-
-
-# ── 投递目标（§十 10.1）──────────────────────────────────────
-
-def parse_target(target: str) -> tuple[str, str]:
-    """拆解投递目标 → ``(platform, id)``；无前缀视为飞书会话 id。"""
-    raw = (target or "").strip()
-    if ":" in raw:
-        platform, _, ident = raw.partition(":")
-        return platform.strip().lower(), ident.strip()
-    return "feishu", raw
 
 
 def owner_home_target(owner: str) -> str:
@@ -149,176 +138,6 @@ def resolve_delivery_target(job: dict[str, Any]) -> tuple[str, str]:
             return "", "该任务无 origin 来源可投递 · job has no origin"
         return origin, ""
     return declared, ""
-
-
-# ── 平台适配与降级（§十 10.2）────────────────────────────────
-
-class DeliveryTransport(Protocol):
-    """平台投递通道：富形态 + 降级形态。"""
-
-    platform: str
-    supports_rich: bool
-
-    async def send_rich(self, ident: str, card: dict[str, Any]) -> dict[str, Any]: ...
-
-    async def send_text(self, ident: str, text: str) -> dict[str, Any]: ...
-
-
-class FeishuTransport:
-    """飞书通道：富形态 = 交互卡片；降级形态 = 文本消息。"""
-
-    platform = "feishu"
-    supports_rich = True
-
-    async def send_rich(self, ident: str, card: dict[str, Any]) -> dict[str, Any]:
-        from ..feishu import send_interactive_card
-
-        return await send_interactive_card(ident, card)
-
-    async def send_text(self, ident: str, text: str) -> dict[str, Any]:
-        from ..feishu import send_message
-
-        return await send_message(ident, text)
-
-
-class FluteTransport:
-    """牧笛通道：A2A 消息只支持文本形态（富形态能力不足 → 降级并留痕）。"""
-
-    platform = "flute"
-    supports_rich = False
-
-    def __init__(self, endpoint: str | None = None):
-        self.endpoint = endpoint or os.environ.get(
-            "SHEPHERD_FLUTE_ENDPOINT", "http://localhost:8765/api/v1"
-        )
-
-    async def send_rich(self, ident: str, card: dict[str, Any]) -> dict[str, Any]:
-        raise NotImplementedError("flute 无富形态 · no rich form on flute")
-
-    async def send_text(self, ident: str, text: str) -> dict[str, Any]:
-        import httpx
-
-        sender = f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}"
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                f"{self.endpoint}/messages/to",
-                json={"sender": sender, "target": ident, "content": text, "msg_type": "chat"},
-            )
-            resp.raise_for_status()
-            return resp.json()
-
-
-def default_transport_factory(target: str) -> DeliveryTransport:
-    platform, _ = parse_target(target)
-    if platform == "flute":
-        return FluteTransport()
-    return FeishuTransport()
-
-
-@dataclass
-class DeliveryResult:
-    """一次交付的结果：形态 / 降级原因 / 成败（降级不静默）。"""
-
-    ok: bool = False
-    target: str = ""
-    form: str = "markdown"
-    degrade_reason: str = ""
-    error: str = ""
-    fields: dict[str, Any] = field(default_factory=dict)
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "target": self.target,
-            "form": self.form,
-            "degrade_reason": self.degrade_reason,
-            "error": self.error,
-        }
-
-
-def build_card(title: str, markdown: str, fields: dict[str, Any], status: str) -> dict[str, Any]:
-    """飞书交互卡片（富形态）：状态标识 + 结构化字段 + 正文。"""
-    colors = {"ok": "green", "error": "red", "suspended": "orange", "escalated": "red"}
-    elements: list[dict[str, Any]] = []
-    if markdown:
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": markdown[:3000]}})
-    if fields:
-        elements.append({"tag": "hr"})
-        elements.append({
-            "tag": "div",
-            "fields": [
-                {
-                    "is_short": True,
-                    "text": {"tag": "lark_md", "content": f"**{k}**\n{v}"},
-                }
-                for k, v in list(fields.items())[:10]
-            ],
-        })
-    return {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "template": colors.get(status, "blue"),
-            "title": {"tag": "plain_text", "content": title[:120]},
-        },
-        "elements": elements or [{"tag": "div", "text": {"tag": "lark_md", "content": title}}],
-    }
-
-
-class CronDelivery:
-    """结果交付器：按平台适配形态，能力不足时降级为文本且记录原因。"""
-
-    def __init__(self, transport_factory: Callable[[str], DeliveryTransport] | None = None):
-        self.transport_factory = transport_factory or default_transport_factory
-
-    async def deliver(
-        self,
-        target: str,
-        *,
-        title: str,
-        markdown: str,
-        fields: dict[str, Any] | None = None,
-        status: str = "ok",
-    ) -> DeliveryResult:
-        fields = fields or {}
-        result = DeliveryResult(target=target)
-        if not target:
-            result.error = "无投递目标 · no delivery target"
-            return result
-
-        platform, ident = parse_target(target)
-        if not ident:
-            result.error = f"投递目标缺少会话标识 · missing target id: {target!r}"
-            return result
-
-        try:
-            transport = self.transport_factory(target)
-        except Exception as exc:  # noqa: BLE001
-            result.error = f"投递通道不可用 · transport unavailable: {exc}"[:300]
-            return result
-
-        # ① 优先富形态
-        if transport.supports_rich:
-            try:
-                await transport.send_rich(ident, build_card(title, markdown, fields, status))
-                result.ok, result.form = True, "card"
-                return result
-            except Exception as exc:  # noqa: BLE001 - 富形态失败 → 降级，不硬失败
-                result.degrade_reason = (
-                    f"{DEGRADE_PERMISSION}: {exc}" if is_permission_error(exc)
-                    else f"{DEGRADE_SEND_FAILED}: {exc}"
-                )[:300]
-                logger.warning("富形态投递失败，降级为文本 · rich form failed → markdown: %s", exc)
-        else:
-            result.degrade_reason = f"{DEGRADE_PLATFORM}: {transport.platform}"
-
-        # ② 降级为 Markdown 文本（信息不丢）
-        try:
-            await transport.send_text(ident, f"{title}\n\n{markdown}"[:15000])
-            result.ok, result.form = True, "markdown"
-        except Exception as exc:  # noqa: BLE001
-            result.error = f"文本投递失败 · markdown send failed: {exc}"[:300]
-            logger.warning("降级投递同样失败 · markdown delivery failed: %s", exc)
-        return result
 
 
 # ── 唤醒收件箱（§十 10.3）────────────────────────────────────
@@ -512,6 +331,73 @@ def build_escalation_message(job: dict[str, Any], *, reason: str,
     return "\n".join(lines)
 
 
+# ── 终态交付统一入口接线（§十 10.2 / 统一抽象 B）──────────────────
+
+
+async def _hub_deliver(
+    job: dict[str, Any],
+    *,
+    title: str,
+    markdown: str,
+    fields: dict[str, Any],
+    status: str,
+    final_status: str,
+    summary: str = "",
+    detail: str = "",
+    subject_marker: str = "",
+    extra_targets: list[str] | None = None,
+    channel: CronDelivery | None = None,
+) -> tuple[DeliveryResult, str, str]:
+    """终态交付**统一走** ``flow.delivery.deliver()``（唯一入口）+ 映射回 cron 口径。
+
+    为什么还要映射：``cron_run_log`` / ``cron_wake_inbox`` 的既有字段（form /
+    degrade_reason / delivery_target）是运行日志与唤醒记录的一部分，行为不得改变
+    （提取共享能力时「cron 行为不变」是硬约束）。
+
+    幂等口径：cron 每次执行都是一次**独立的结果**，所以 ``subject_id`` 带上运行标记
+    （``job_id#<run>``）—— 同一次运行重复投递只交付一次，不同运行各自交付。
+
+    Returns:
+        (DeliveryResult, target, target_error)
+    """
+    from ..flow import delivery as hub
+
+    target, target_error = resolve_delivery_target(job)
+    job_id = str(job.get("id") or "")
+    targets = ([target] if target else []) + list(extra_targets or [])
+
+    d = hub.Delivery(
+        subject_type=hub.SUBJECT_TASK,
+        subject_id=f"{job_id}#{subject_marker}" if subject_marker else job_id,
+        subject_title=str(job.get("name") or ""),
+        final_status=final_status,
+        summary=summary,
+        detail=detail,
+        pointer=f"cron job {job_id}（shepherd cron show {job_id}）",
+        targets=targets,
+        fields=fields,
+        title=title,
+    )
+    try:
+        outcome = await hub.deliver(d, channel=channel)
+    except Exception as exc:  # noqa: BLE001 - 交付通道异常不得影响任务自身状态
+        logger.warning("统一交付失败 · unified deliver failed: %s", exc)
+        return DeliveryResult(target=target, form="none", error=str(exc)[:300]), target, target_error
+
+    dl = DeliveryResult(target=target)
+    if not target:
+        dl.form = "none"
+        dl.error = target_error
+        return dl, target, target_error
+    dl.ok = outcome.delivered
+    dl.form = next((r.get("form") for r in outcome.results if r.get("form")), "markdown")
+    dl.degrade_reason = next(
+        (r.get("degrade_reason") for r in outcome.results if r.get("degrade_reason")), ""
+    )
+    dl.error = outcome.error
+    return dl, target, target_error
+
+
 async def deliver_result(
     job: dict[str, Any],
     result: dict[str, Any],
@@ -562,11 +448,25 @@ async def deliver_result(
     }
     body = _result_body(job, result)
 
-    dl: DeliveryResult | None = None
-    if target:
-        dl = await delivery.deliver(target, title=title, markdown=body, fields=fields, status=status)
-    else:
-        dl = DeliveryResult(target="", error=target_error, form="none")
+    # 终态交付走统一入口（唯一路径）：状态口径统一为 final_status
+    # 运行标记 = 本次执行的唯一身份（任务 + 第几次 + 触发时刻）。缺失时用当前时刻兜底
+    # —— 每次 cron 执行都是**独立的结果**，不允许被上一次运行的幂等键吞掉。
+    run_marker = str(
+        job.get("run_marker") or result.get("run_marker")
+        or f"run:{_storage._fmt(_storage._now())}"
+    )
+    dl, target, target_error = await _hub_deliver(
+        job,
+        title=title,
+        markdown=body,
+        fields=fields,
+        status=status,
+        final_status=status,
+        summary=f"定时任务 {job.get('id')} 结果：{status}",
+        detail=str(result.get("reason") or ""),
+        subject_marker=run_marker,
+        channel=delivery,
+    )
 
     wake_id = record_wake(
         job, status=status, reason=str(result.get("reason") or ""), title=title, body=body,
@@ -620,17 +520,19 @@ async def escalate(
     )
 
     target, target_error = resolve_delivery_target(job)
-    dl: DeliveryResult | None = None
-    if target:
-        dl = await delivery.deliver(
-            target,
-            title=f"🚨 需要人工介入 · Manual intervention — {job_id}",
-            markdown=message,
-            fields={"任务 · Job": job_id, "归属 · Owner": str(job.get("owner"))},
-            status="escalated",
-        )
-    else:
-        dl = DeliveryResult(target="", error=target_error, form="none")
+    # 终态交付走统一入口：升级 = **请求输入**（final_status=blocked），不是「等待」
+    dl, target, target_error = await _hub_deliver(
+        job,
+        title=f"🚨 需要人工介入 · Manual intervention — {job_id}",
+        markdown=message,
+        fields={"任务 · Job": job_id, "归属 · Owner": str(job.get("owner"))},
+        status="escalated",
+        final_status="blocked",
+        summary=f"定时任务 {job_id} 已停止自主重试，需要人工介入（请求输入）· needs human input",
+        detail=reason,
+        subject_marker="escalated",
+        channel=delivery,
+    )
 
     wake_id = record_wake(
         job, status="escalated", reason=reason, title=f"🚨 需要人工介入 — {job_id}",
@@ -650,6 +552,100 @@ async def escalate(
         "delivery_error": dl.error,
         "history": history,
     }
+
+
+# ── 暂停通知（**状态**）vs 请求输入（**求助**）──────────────────────
+# 混在一起会让「我只是通知你一声」被当成「需要你做点什么」；
+# 分开后：suspended → 状态通知（无求助）；escalate → 请求输入（需要 X）。
+
+
+def build_suspend_notice(job: dict[str, Any], *, reason: str, count: int = 0) -> tuple[str, str, dict]:
+    """暂停通知文案（**不含求助请求**）。"""
+    job_id = str(job.get("id") or "")
+    title = f"⏸️ 定时任务已暂停 · Cron job suspended — {job_id}"
+    lines = [
+        f"任务 · Job: `{job_id}` {job.get('name')}",
+        f"归属 · Owner: `{job.get('owner')}`",
+        f"控制态 · Control state: `suspended`",
+        f"原因 · Reason: {reason}",
+    ]
+    if count:
+        lines.append(f"连续失败 · Consecutive failures: {count}")
+    lines += [
+        "",
+        "这是一条**状态通知**：任务已暂停，不再自动触发；它**不携带求助请求**"
+        "（需要人工介入的请求单独交付，见升级消息）。",
+        f"恢复 · Resume: `shepherd cron enable {job_id}`",
+    ]
+    fields = {
+        "任务 · Job": job_id,
+        "归属 · Owner": str(job.get("owner")),
+        "控制态 · State": "suspended",
+        "连续失败 · Failures": count or "-",
+    }
+    return title, "\n".join(lines), fields
+
+
+async def notify_suspended(
+    job: dict[str, Any],
+    *,
+    reason: str,
+    count: int = 0,
+    delivery: CronDelivery | None = None,
+) -> DeliveryResult:
+    """暂停通知（状态）—— 与「请求输入」分开的独立交付。"""
+    title, markdown, fields = build_suspend_notice(job, reason=reason, count=count)
+    dl, _target, _err = await _hub_deliver(
+        job,
+        title=title,
+        markdown=markdown,
+        fields=fields,
+        status="suspended",
+        final_status="cancelled",
+        summary=f"定时任务 {job.get('id')} 已暂停（状态通知，非求助）· suspended (status only)",
+        detail=reason,
+        subject_marker="suspended",
+        channel=delivery,
+    )
+    return dl
+
+
+def notify_suspended_now(
+    job: dict[str, Any],
+    *,
+    reason: str,
+    count: int = 0,
+    channel: CronDelivery | None = None,
+) -> bool:
+    """同步上下文里的暂停通知（有事件循环 → 调度任务；无 → ``asyncio.run``）。
+
+    用于 ``on_profile_suspended`` 这类同步钩子：通知失败**不得**影响状态变更本身。
+    """
+    async def _run() -> DeliveryResult:
+        return await notify_suspended(job, reason=reason, count=count, delivery=channel)
+
+    # 无解析得出来的目标（归属无主频道配置 / 归属不存在）→ 不投递、不留无意义记录
+    target, target_error = resolve_delivery_target(job)
+    if not target:
+        logger.info(
+            "暂停通知无投递目标，跳过 · suspend notice skipped (no target): job=%s (%s)",
+            job.get("id"), target_error,
+        )
+        return False
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    try:
+        if loop is not None:
+            loop.create_task(_run())          # 已在事件循环中 → 不阻塞调用方
+        else:
+            asyncio.run(_run())
+        return True
+    except Exception as exc:  # noqa: BLE001 - 通知失败不影响暂停本身
+        logger.warning("暂停通知投递失败 · suspend notice failed: %s", exc)
+        return False
 
 
 def _result_body(job: dict[str, Any], result: dict[str, Any]) -> str:

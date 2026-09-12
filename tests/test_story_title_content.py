@@ -9,7 +9,7 @@ content 落库 + story_list 增强。
 - story_create 工具：title 超长截断 + 提示、content 落库、摘要约束
 - story_list 工具：order_by/order_dir 排序、title 截断 40、总数提示、无 content
 - story_view 工具：返回 content
-- 自动创建分流：_ensure_story title 摘要（≤50）+ content 原文
+- 自动创建分流：_ensure_story 交给统一触发源的数据（来源/回程随 Story 落库）
 """
 
 from __future__ import annotations
@@ -305,7 +305,12 @@ class TestStoryViewTool:
 # ── 自动创建分流 · Auto-create flow ───────────────
 
 class TestAutoCreateSeparation:
-    """run_feishu._ensure_story：AST 提取（避免触发网关重依赖 import）。"""
+    """run_feishu._ensure_story：AST 提取（避免触发网关重依赖 import）。
+
+    `_ensure_story` 已改走统一触发源 `flow.trigger.trigger_story`（唯一入口）——
+    本组测试观察它**交给统一入口的数据**；「title 摘要 ≤50 + content 原文落库」
+    的端到端行为见 tests/test_unified_story_trigger_delivery.py。
+    """
 
     def _extract_ensure_story(self):
         RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
@@ -318,56 +323,56 @@ class TestAutoCreateSeparation:
         assert fn is not None, "_ensure_story not found"
         return fn
 
-    def test_ensure_story_title_summary_content_full(self):
-        """自动创建：title 截断为摘要（≤50）+ content 存完整原文。"""
+    def _make_ensure_story(self, monkeypatch, captured, *, profile="test-sheep", story_id="story-auto-0001"):
+        import shepherd.flow.trigger as story_trigger
+
+        def _fake_trigger(t):
+            captured["trigger"] = t
+            story = SimpleNamespace(id=story_id, title=t.title, content=t.content)
+            return story_trigger.StoryTriggerResult(
+                story=story, created=True, flow_status=story_trigger.FLOW_STATUS_UNBOUND,
+            )
+
+        monkeypatch.setattr(story_trigger, "trigger_story", _fake_trigger)
         fn = self._extract_ensure_story()
-        calls = {}
-
-        class _FakeFlowDB:
-            def ensure_schema(self):
-                pass
-
-            def create_story(self, **kwargs):
-                calls.update(kwargs)
-                return SimpleNamespace(id="story-auto-0001")
-
-        ns = {
-            "flow_db": _FakeFlowDB(),
-            "PROFILE": "test-sheep",
-        }
+        ns = {"PROFILE": profile}
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<rf:_ensure_story>", "exec"), ns)
-        story_id = ns["_ensure_story"]("这是一个非常长的自动创建需求描述" * 8, "u1", "c1")
+        return ns["_ensure_story"]
+
+    def test_ensure_story_title_summary_content_full(self, monkeypatch):
+        """自动创建：完整原文 + 来源/回程字段交给统一入口（截断摘要 ≤50 在入口内）。"""
+        captured = {}
+        long_text = "这是一个非常长的自动创建需求描述" * 8
+        story_id = self._make_ensure_story(monkeypatch, captured)(
+            long_text, "u1", "c1",
+        )
 
         assert story_id == "story-auto-0001"
-        assert len(calls["title"]) == 50
-        assert calls["content"].startswith("这是一个非常长的自动创建需求描述")
-        assert calls["assignee"] == "test-sheep"
-        assert calls["user_id"] == "u1"
+        t = captured["trigger"]
+        assert t.content == long_text
+        assert t.title == long_text.strip()
+        assert t.assignee == "test-sheep"
+        assert t.user_id == "u1"
+        assert t.source_ref == "c1|u1"
+        assert t.reply_channel == "feishu"
+        assert t.source_type == "human"
 
-    def test_ensure_story_short_text_kept(self):
-        """短文本：title 原文，content 原文。"""
-        fn = self._extract_ensure_story()
-        calls = {}
+    def test_ensure_story_short_text_kept(self, monkeypatch):
+        """短文本：title / content 原文透传（不截断）。"""
+        captured = {}
+        story_id = self._make_ensure_story(monkeypatch, captured, story_id="story-auto-0002")(
+            "帮我清理一下遗留数据", "u1", "c1",
+        )
 
-        class _FakeFlowDB:
-            def ensure_schema(self):
-                pass
-
-            def create_story(self, **kwargs):
-                calls.update(kwargs)
-                return SimpleNamespace(id="story-auto-0002")
-
-        ns = {"flow_db": _FakeFlowDB(), "PROFILE": "test-sheep"}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<rf:_ensure_story>", "exec"), ns)
-        ns["_ensure_story"]("帮我清理一下遗留数据", "u1", "c1")
-
-        assert calls["title"] == "帮我清理一下遗留数据"
-        assert calls["content"] == "帮我清理一下遗留数据"
+        assert story_id == "story-auto-0002"
+        t = captured["trigger"]
+        assert t.title == "帮我清理一下遗留数据"
+        assert t.content == "帮我清理一下遗留数据"
 
     def test_resolve_auto_story_passes_full_text(self):
         """_resolve_auto_story 传完整 text 给 _ensure_story（不再 text[:120] 截断）。"""
         RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
         source = RUN_FEISHU.read_text(encoding="utf-8")
         assert "_ensure_story(text[:120]" not in source
-        # 完整 text 传入（t_xxxxxxxx 起带 flow_name kwarg，前缀匹配保持不脆）
+        # 完整 text 传入（flow_name kwarg 前缀匹配，保持不脆）
         assert "_ensure_story(text, user_id, chat_id" in source

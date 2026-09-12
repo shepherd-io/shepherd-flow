@@ -265,9 +265,11 @@ class TestLegacyStoryDeleteDispatch:
         db.update_approval_status = update_approval_status
         db.delete_story = delete_story
         db.get_story = get_story
-        sys.modules["shepherd"] = types.ModuleType("shepherd")
-        sys.modules["shepherd.flow"] = types.ModuleType("shepherd.flow")
-        sys.modules["shepherd.flow.db"] = db
+        # 必须用 monkeypatch.setitem 而非直接赋值 —— 直接赋值会永久替换真实模块
+        # 对象，污染同进程内后续所有 import shepherd.flow.* 的测试模块。
+        monkeypatch.setitem(sys.modules, "shepherd", types.ModuleType("shepherd"))
+        monkeypatch.setitem(sys.modules, "shepherd.flow", types.ModuleType("shepherd.flow"))
+        monkeypatch.setitem(sys.modules, "shepherd.flow.db", db)
         return db
 
     def test_legacy_button_value_still_uses_old_logic(self, fake_db, capsys):

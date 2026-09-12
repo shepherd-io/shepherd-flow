@@ -36,6 +36,19 @@ from shepherd.gateway.adapter_base import (
 )
 from shepherd._feishu_bridge import bridge_to_feishu
 
+# ── A2A v4.1 入站类型口径（接收方）────────────────────────────────
+# request = 提出需求（由接收方纳入其调度，不需要 story_id）
+# deliver = done 的新名字（迁移期两者等价，走同一处理）
+_INBOUND_TYPES = (
+    "task", "request", "feedback", "reply", "deliver", "done", "query", "answer", "chat",
+)
+# 触发智能体的类型（answer/chat 只做记录或静默）
+_AGENT_TYPES = ("task", "request", "feedback", "reply", "deliver", "done", "query")
+# 携带 story_id 需继承的类型
+_STORY_CARRYING_TYPES = ("task", "request", "feedback", "reply", "deliver", "done")
+# 闭合类型：清掉本目标的 Story 绑定
+_TERMINAL_TYPES = ("deliver", "done")
+
 
 class FluteAdapter(PlatformAdapter):
     """牧笛平台适配器 · Flute Post adapter. v3.1: WebSocket + built-in Feishu bridge."""
@@ -126,14 +139,19 @@ class FluteAdapter(PlatformAdapter):
         last = self._last_inbound_type or "chat"
         if last == "query":
             msg_type = "answer"
-        elif last == "done":
+        elif last in _TERMINAL_TYPES:
             msg_type = "chat"
+        elif last == "request":
+            # request 的回复只能是 feedback / deliver：框架层自动继承时按「交付」闭合
+            # （本管线的响应就是这次需求的产出，含失败）；需要继续澄清的一方由 LLM
+            # 显式指定 flute_type=feedback。
+            msg_type = "deliver"
         else:
             msg_type = last
 
-        # v4.1: Auto-inherit story_id for task/feedback/reply/done replies
+        # v4.1: Auto-inherit story_id for task/request/feedback/reply/deliver replies
         story_id = ""
-        if msg_type in ("task", "feedback", "reply", "done"):
+        if msg_type in _STORY_CARRYING_TYPES:
             # Resolve target to agent_id for story_id lookup
             resolved = self._resolve_target_for_story(target)
             story_id = self._story_id_by_sender.get(resolved, "")
@@ -330,17 +348,27 @@ class FluteAdapter(PlatformAdapter):
 
                 # v2.0: White-list expanded — all types bridge to Feishu,
                 # but only task/query/done/feedback/reply trigger Agent. chat/answer → silent.
+                # v4.1（第二批）：入站类型白名单 —— request 提出需求；deliver 是 done
+                # 的新名字（迁移期两者等价，同一处理）。未知类型**不再静默丢弃**：
+                # 记日志后忽略（P0.5 探测结论：静默丢弃会让发送方看到 201 却无反应）。
                 msg_type = data.get("type", data.get("msg_type", "chat"))
                 self._last_inbound_type = msg_type
 
+                if msg_type not in _INBOUND_TYPES:
+                    print(
+                        f"[flute] unknown msg_type ignored: {msg_type!r} from {sender}",
+                        flush=True,
+                    )
+                    continue
+
                 # v4.1: Track story_id from inbound for auto-inheritance
                 inbound_story = data.get("story_id", "")
-                if inbound_story and msg_type in ("task", "feedback", "reply", "done"):
+                if inbound_story and msg_type in _STORY_CARRYING_TYPES:
                     self._story_id_by_sender[sender] = inbound_story
                     # Also sync to shared state for _send_flute tool path
                     from shepherd.tools.send_message import _pending_story_id
                     _pending_story_id[sender] = inbound_story
-                elif msg_type == "done":
+                elif msg_type in _TERMINAL_TYPES:
                     self._story_id_by_sender.pop(sender, None)
                     from shepherd.tools.send_message import _pending_story_id
                     _pending_story_id.pop(sender, None)
@@ -370,11 +398,12 @@ class FluteAdapter(PlatformAdapter):
                 # Bridging both sides causes duplicate notifications in Feishu.
 
                 # v4.1: query/answer added — answer doesn't trigger Agent routing
-                if msg_type not in ("task", "feedback", "reply", "done", "query", "answer"):
+                if msg_type not in _INBOUND_TYPES:
                     continue
 
-                # Only task/feedback/reply/done/query trigger Agent; chat/answer → silent
-                if msg_type not in ("task", "feedback", "reply", "done", "query"):
+                # Only task/request/feedback/reply/deliver/done/query trigger Agent;
+                # chat/answer → silent (answer 只做记录)
+                if msg_type not in _AGENT_TYPES:
                     continue
 
                 # Dispatch to callbacks

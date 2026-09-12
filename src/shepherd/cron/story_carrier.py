@@ -271,10 +271,31 @@ def story_exists(story_id: str) -> bool:
         raise StoryUnavailable(f"Story 库不可读 · flow db unavailable: {exc}") from exc
 
 
+def _carrier_reply_channel(job: dict[str, Any]) -> tuple[str, str]:
+    """任务的投递目标 → ``(reply_channel, source_ref)``（统一触发源的回程字段）。
+
+    - 显式目标（``feishu:oc_x`` / ``flute:agent``）→ 通道 + 目标串，可直接回投
+    - ``home`` / ``origin`` → 通道=feishu（实际会话在**执行时**才解析：归属主频道 /
+      创建会话），source_ref 留空 —— 目标不允许在此处瞎猜（猜错 = 发到错误的人）。
+
+    Returns:
+        (reply_channel, source_ref)
+    """
+    declared = str(job.get("delivery_target") or "home").strip()
+    if ":" in declared:
+        platform, _ident = declared.split(":", 1)
+        return (platform.strip().lower() or "feishu"), declared
+    return "feishu", ""
+
+
 def create_carrier_story(job: dict[str, Any], *, window_key_value: str | None = None) -> str:
-    """为任务创建承载 Story（标题带任务标识 + 窗口键，阶段来自 Flow 模板）。"""
-    from ..flow import db as flow_db
-    from ..flow.templates import create_phases_for_flow
+    """为任务创建承载 Story（标题带任务标识 + 窗口键，阶段来自 Flow 模板）。
+
+    **统一触发源**：改走 ``trigger_story`` —— 来源（cron / job_id）与回程通道随
+    Story 落库，终态交付时才知道该回给谁；flow 绑定仍按任务的 ``flow`` 字段显式指定
+    （绑定模式行为不变：singleton / per_run / window 由调用方解析后传 story_id 复用）。
+    """
+    from ..flow import trigger as story_trigger
 
     job_id = str(job.get("id") or "")
     name = str(job.get("name") or job_id)
@@ -284,18 +305,24 @@ def create_carrier_story(job: dict[str, Any], *, window_key_value: str | None = 
 
     content = _story_content(job)
     assignee = _first_assignee(job) or str(job.get("owner") or "")
+    reply_channel, source_ref = _carrier_reply_channel(job)
+    flow_name = str(job.get("flow") or "").strip()
 
     try:
-        flow_db.ensure_schema()
-        story = flow_db.create_story(title=title, content=content, assignee=assignee)
-        flow_name = str(job.get("flow") or "").strip()
-        if flow_name:
-            create_phases_for_flow(story.id, flow_name)
+        result = story_trigger.trigger_story(story_trigger.StoryTrigger(
+            source_type=story_trigger.SOURCE_CRON,
+            title=title,
+            content=content,
+            assignee=assignee,
+            source_ref=source_ref,
+            reply_channel=reply_channel,
+            flow=flow_name,
+        ))
     except StoryUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 - 建 Story / 建阶段失败 → 明确失败
         raise StoryUnavailable(f"Story 创建失败 · cannot create story: {exc}") from exc
-    return story.id
+    return result.story_id
 
 
 def _story_content(job: dict[str, Any]) -> str:
