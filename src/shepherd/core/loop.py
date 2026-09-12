@@ -30,6 +30,7 @@ from ..tools.skills_list import SKILLS_LIST_TOOL_DEF
 from ..tools.skill_publish import SKILL_PUBLISH_TOOL_DEF
 from ..config_loader import DEFAULT_MAX_TURNS
 from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
+from ..locales import LocaleManager
 from .llm import LLM
 from ..gateway.status import APPROVAL_TOOLS, get_reporter
 
@@ -115,36 +116,47 @@ def resolve_max_turns(config: dict[str, Any]) -> int:
 # 来源标注：消息模型是 text-only（没有 source 字段），所以用文本前缀标明
 # 「这是框架注入，不是用户输入」。前缀常量与识别侧共用
 # （``context.comparator.FRAMEWORK_INJECTION_PREFIX``），保证生产与识别同源。
+#
+# 文案语言：运行时**单语言**（Design: docs/design/i18n.md）—— 文案本体在
+# ``locales/*.yaml`` 的 ``loop.*``，按当前语言取；``[framework-reminder]``
+# 前缀是来源标注，两种语言下逐字相同。
 
 #: 剩余轮次命中即触发，**降序**且用精确相等判断（见循环内注释）。
 REMINDER_THRESHOLDS: list[int] = [8, 4, 2]
 
-#: 文案表 —— 唯一真源，逻辑分支不得写死文案（为将来语言配置化留口子）。
-REMINDER_TEXTS: dict[int, str] = {
-    8: (
-        f"{FRAMEWORK_INJECTION_PREFIX} You are approaching this run's turn limit.\n"
-        "If the main objective is not complete, keep working — but make sure your\n"
-        "work survives: commit or write completed work to disk before your final\n"
-        "answer. If the objective is already met, output your conclusion now.\n"
-        "（接近本轮上限。收尾时请先落盘已完成的成果，再输出结论。）"
-    ),
-    4: (
-        f"{FRAMEWORK_INJECTION_PREFIX} 4 turns remain in this run. Complete these two things:\n"
-        "  ① commit / write the work you have already completed to disk\n"
-        "  ② output your current conclusions and what remains unfinished\n"
-        "Unsaved work will be lost when this run ends.\n"
-        "（还剩 4 轮。请落盘已完成的工作，并输出结论与未完成项。）"
-    ),
-    2: (
-        f"{FRAMEWORK_INJECTION_PREFIX} 2 turns remain. Stop starting new work.\n"
-        "Output your conclusions now — anything not saved will be lost.\n"
-        "（还剩 2 轮。请勿开始新工作，立即输出结论。）"
-    ),
+#: 档位 → locale key。**文案唯一真源在 `locales/*.yaml` 的 ``loop.*``**，
+#: 这里只留映射：逻辑分支不得写死文案，运行时按当前语言取。
+#: key 语义化、不含阈值数字 —— 阈值将来可调而 key 不必跟着改。
+#: Threshold → locale key. Texts live in locales/*.yaml (loop.*), never in code;
+#: keys stay semantic so thresholds can change without renaming keys.
+REMINDER_KEYS: dict[int, str] = {
+    8: "loop.reminder_approaching",
+    4: "loop.reminder_act_now",
+    2: "loop.reminder_final",
 }
+
+#: 语言解析链：`set_locale()` 显式设定 → `SHEPHERD_LANGUAGE` env → en。
+#: Gateway 启动时用 ``set_locale(reporter.locales.lang)`` 与 reporter 对齐，
+#: 保证提醒语言与网关其余输出一致（运行时单语言，Design: docs/design/i18n.md）。
+_locales = LocaleManager()
+
+
+def set_locale(lang: str) -> None:
+    """切换本模块文案语言 · Switch this module's locale.
+
+    与 ``tools/*.py`` 的 ``set_locale`` 同形：Gateway 用 reporter 的语言调用，
+    避免网关说中文而提醒说英文（中英混排的另一种形态）。
+    """
+    global _locales
+    _locales = LocaleManager(lang)
 
 
 def reminder_text(remaining: int) -> str:
     """返回该档位的提醒文案 · Return the reminder text for a threshold.
+
+    文案从 locales 取（``loop.reminder_*``），运行时**单语言**：
+    中文环境纯中文、英文环境纯英文。``[framework-reminder]`` 前缀由文案自带，
+    与语言无关（识别侧见 ``context.comparator.is_framework_injection``）。
 
     Args:
         remaining: 触发档位（``REMINDER_THRESHOLDS`` 之一）。
@@ -153,7 +165,10 @@ def reminder_text(remaining: int) -> str:
         文案字符串；未知档位返回空字符串（调用方据此决定是否注入 ——
         空文案绝不追加成一条空消息）。
     """
-    return REMINDER_TEXTS.get(remaining, "")
+    key = REMINDER_KEYS.get(remaining)
+    if key is None:
+        return ""
+    return _locales.t(key)
 
 
 async def agent_loop(

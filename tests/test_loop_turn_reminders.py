@@ -1,6 +1,6 @@
 """末段提醒与收尾兜底测试 · end-of-budget reminders + exit-B fallback.
 
-设计文档：预算末段提醒与收尾兜底（阈值 8/4/2 · 方案 C 文案 · 出口 B 兜底）
+设计文档：预算末段提醒与收尾兜底（阈值 8/4/2 · 文案在 locales · 出口 B 兜底）
 
 覆盖验收标准（1/2/3/4/5 项 —— 行为验证写成用例，改阈值时不会回归失败）：
 
@@ -9,7 +9,8 @@
 2. **不触发** —— 短任务零提醒（不干扰短任务）
 3. **内容正确** —— 注入文本里不出现总步数
 4. **来源标注** —— 每条提醒都以 ``[framework-reminder]`` 开头
-5. **兜底生效** —— 「最后一轮在调工具」时出口 B 返回非空
+5. **语言载体** —— 文案来自 locale：en 纯英文 / zh 纯中文，无中英混排
+6. **兜底生效** —— 「最后一轮在调工具」时出口 B 返回非空
 
 不变量：
 - 提醒是**额外追加**的一条消息 —— 不替换 tool_result、不改写工具调用
@@ -19,21 +20,29 @@
 from __future__ import annotations
 
 import copy
+import re
 
 import pytest
 from unittest.mock import AsyncMock, patch
 
+import shepherd.core.loop as loop_mod
 from shepherd.context.comparator import (
     FRAMEWORK_INJECTION_PREFIX,
     is_framework_injection,
 )
 from shepherd.core.loop import (
-    REMINDER_TEXTS,
+    REMINDER_KEYS,
     REMINDER_THRESHOLDS,
     agent_loop,
     reminder_text,
+    set_locale,
 )
+from shepherd.locales import LocaleManager
 from shepherd.tools.registry import ToolRegistry
+
+# 中文 = CJK 统一表意文字；拉丁单词 = 2+ 字母（① 之类的符号不在检测范围）
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
 
 # ── helpers ────────────────────────────────────────────────────────────
@@ -168,7 +177,7 @@ class TestReminderTriggering:
         responses = [_tool_call_response(i) for i in range(1, max_turns + 1)]
         _, llm = await _run(config, responses)
 
-        threshold_of = {text: t for t, text in REMINDER_TEXTS.items()}
+        threshold_of = {reminder_text(t): t for t in REMINDER_THRESHOLDS}
         first_seen: dict[str, int] = {}
         for idx, snapshot in enumerate(llm.snapshots):
             for text in _reminder_texts_in(snapshot):
@@ -221,11 +230,15 @@ class TestNoReminderForShortRuns:
 # ── 3. 内容正确（不出现总步数）──────────────────────────
 
 class TestReminderContent:
-    def test_thresholds_match_text_table(self):
-        """阈值表与文案表必须同源（防止改了一处忘了另一处）。"""
+    def test_thresholds_match_locale_keys(self):
+        """阈值表与 locale key 映射必须同源（防止改了一处忘了另一处）。"""
         assert REMINDER_THRESHOLDS == [8, 4, 2]
-        assert set(REMINDER_TEXTS) == set(REMINDER_THRESHOLDS)
+        assert set(REMINDER_KEYS) == set(REMINDER_THRESHOLDS)
         assert REMINDER_THRESHOLDS == sorted(REMINDER_THRESHOLDS, reverse=True)
+        for threshold, key in REMINDER_KEYS.items():
+            assert key.startswith("loop.")
+            # 阈值不写进 key 名 —— 阈值将来可调，key 语义化才稳
+            assert str(threshold) not in key
 
     def test_unknown_threshold_has_no_text(self):
         """未知档位返回空字符串（调用方据此不注入，绝不追加空消息）。"""
@@ -254,16 +267,20 @@ class TestReminderContent:
 
     def test_texts_are_short_enough(self):
         """提醒本身占 context —— 单条 < 400 字符（约 50 词的设计上限）。"""
-        for threshold, text in REMINDER_TEXTS.items():
-            assert len(text) < 400, f"threshold {threshold} text too long"
+        for threshold in REMINDER_THRESHOLDS:
+            for lang in ("en", "zh"):  # 两种语言都不得超长
+                text = LocaleManager(lang).t(REMINDER_KEYS[threshold])
+                assert len(text) < 400, f"threshold {threshold} ({lang}) text too long"
 
 
 # ── 4. 来源标注 ─────────────────────────────────────────
 
 class TestSourceLabelling:
     def test_every_text_is_prefixed(self):
-        for text in REMINDER_TEXTS.values():
-            assert text.startswith(FRAMEWORK_INJECTION_PREFIX)
+        for threshold in REMINDER_THRESHOLDS:
+            for lang in ("en", "zh"):  # 前缀是来源标注，两种语言下都一样
+                text = LocaleManager(lang).t(REMINDER_KEYS[threshold])
+                assert text.startswith(FRAMEWORK_INJECTION_PREFIX)
 
     @pytest.mark.asyncio
     async def test_injected_messages_are_labelled(self):
@@ -296,7 +313,80 @@ class TestSourceLabelling:
         })
 
 
-# ── 5. 出口 B 兜底 ──────────────────────────────────────
+# ── 5. 语言载体（locale 驱动 · 运行时单语言）─────────────
+
+class TestLocaleDrivenTexts:
+    """文案唯一真源在 locales（Design: docs/design/i18n.md 运行时单语言）。
+
+    曾违反的形态：文案硬编码在 loop.py，且「英文正文 + 中文括注」并排 ——
+    中英混排，中文用户看到英文正文、英文用户看到中文括注。
+    """
+
+    @staticmethod
+    def _use_lang(monkeypatch, lang: str) -> None:
+        """切 locale —— monkeypatch 自动还原，不污染其它用例。"""
+        monkeypatch.setattr(loop_mod, "_locales", LocaleManager(lang))
+
+    def test_texts_follow_locale(self, monkeypatch):
+        """同档位换 locale 即换语言 —— 证明文案来自 locale 而非硬编码。"""
+        self._use_lang(monkeypatch, "en")
+        en = {t: reminder_text(t) for t in REMINDER_THRESHOLDS}
+        self._use_lang(monkeypatch, "zh")
+        zh = {t: reminder_text(t) for t in REMINDER_THRESHOLDS}
+        for threshold in REMINDER_THRESHOLDS:
+            assert en[threshold] and zh[threshold]
+            assert en[threshold] != zh[threshold]
+
+    def test_en_texts_are_pure_english(self, monkeypatch):
+        """英文 locale：提醒文本纯英文（零中文字符）。"""
+        self._use_lang(monkeypatch, "en")
+        for threshold in REMINDER_THRESHOLDS:
+            text = reminder_text(threshold)
+            assert not _CJK_RE.search(text), f"CJK in en reminder: {text!r}"
+
+    def test_zh_texts_are_pure_chinese(self, monkeypatch):
+        """中文 locale：除 [framework-reminder] 前缀外不含英文正文。"""
+        self._use_lang(monkeypatch, "zh")
+        for threshold in REMINDER_THRESHOLDS:
+            text = reminder_text(threshold)
+            body = text.replace(FRAMEWORK_INJECTION_PREFIX, " ")
+            assert _CJK_RE.search(body), f"zh reminder is not Chinese: {text!r}"
+            assert not _LATIN_WORD_RE.search(body), f"latin words in zh reminder: {text!r}"
+
+    def test_set_locale_switches_language(self):
+        """set_locale 是 Gateway 对齐用的公开入口（与 tools/*.py 同形）。"""
+        en_text = ""
+        try:
+            set_locale("zh")
+            assert _CJK_RE.search(reminder_text(8))
+            set_locale("en")
+            en_text = reminder_text(8)
+        finally:
+            set_locale("en")
+        assert not _CJK_RE.search(en_text)
+
+    @pytest.mark.asyncio
+    async def test_injected_text_follows_locale(self, monkeypatch):
+        """端到端：注入 messages 的提醒跟着 locale 走（语言载体在注入路径上）。"""
+        self._use_lang(monkeypatch, "zh")
+        max_turns = 12
+        config = {
+            "model": "test-model",
+            "base_url": "http://localhost",
+            "max_turns": max_turns,
+        }
+        responses = [_tool_call_response(i) for i in range(1, max_turns + 1)]
+        _, llm = await _run(config, responses)
+
+        injected = _reminder_texts_in(llm.snapshots[-1])
+        assert len(injected) == 3
+        for text in injected:
+            body = text.replace(FRAMEWORK_INJECTION_PREFIX, " ")
+            assert _CJK_RE.search(body), f"expected Chinese reminder: {text!r}"
+            assert not _LATIN_WORD_RE.search(body), f"mixed language injected: {text!r}"
+
+
+# ── 6. 出口 B 兜底 ──────────────────────────────────────
 
 class TestExitBFallback:
     @pytest.mark.asyncio
