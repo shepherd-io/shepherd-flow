@@ -280,3 +280,8 @@ avatar:
   reason_suspended: "挂起分身上限已达（{count}/{limit}）"
   reason_unknown: "额度不足"
   signal_deferred: "⏸ 分身未启动（额度已满）：本体 {agent} · 动作 {action} #{number} —— {reason}；任务回队列等待（延后但不丢，释放一个分身即拉起队列头）"
+# 分身持久队列 · Persistent avatar queue (flow/avatar_queue.py)
+# 🔴 **队列才是依据，knock 只是加速** —— 文案说「已拉起」，不说「拒绝」：
+#    超限的语义永远是「回队列等待（延后但不丢）」。
+avatar_queue:
+  knock_reason: "🔔 排队的分身已拉起：本体 {agent} · #{number} —— 排队任务开始执行（一个分身结束即拉起队列头）"

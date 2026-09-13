@@ -280,3 +280,8 @@ avatar:
   reason_suspended: "suspended avatar limit reached ({count}/{limit})"
   reason_unknown: "quota exhausted"
   signal_deferred: "⏸ Avatar not started (quota full): host {agent} - action {action} #{number} - {reason}; the task goes back to the queue (deferred, not dropped - releasing one avatar pulls the queue head)"
+# Persistent avatar queue (flow/avatar_queue.py)
+# The queue is the source of truth; knock is only acceleration. The copy never
+# says "rejected" - over-limit always means "back to the queue (deferred, not dropped)".
+avatar_queue:
+  knock_reason: "🔔 Queued avatar pulled up: host {agent} - #{number}; the queued task is now running (ending one avatar pulls the queue head)"

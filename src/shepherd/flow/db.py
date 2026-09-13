@@ -260,6 +260,37 @@ def ensure_schema() -> None:
         CREATE INDEX IF NOT EXISTS idx_av_open ON avatar_incarnations(agent, ended_at);
         CREATE INDEX IF NOT EXISTS idx_av_story ON avatar_incarnations(story_id);
         CREATE INDEX IF NOT EXISTS idx_av_session ON avatar_incarnations(session_id);
+
+        -- C3 · 分身持久队列 · Persistent avatar queue (deferral + promotion)
+        -- 依据：设计文档「本体身份与号数」附录 C.2
+        --   🔴 超限行为 = **持久队列 + 结束即提升**：
+        --      硬拒绝 → 丢任务；回收最老的 → 打断正在做的工作；排队等空槽 → 唯一安全。
+        --   ⚠️ **队列本身才是依据**（落库 → 重启不丢）；``knock`` 只是**加速**不是**通路**：
+        --      提升事件丢了，队列项必须仍在，下次从任一入口进来仍能被提升。
+        --   FIFO = ``id`` 递增（先来先提升，**排序不依赖时钟**）；
+        --   状态机 waiting | promoted | cancelled（promoted / cancelled 为终态）。
+        --   ``deferred_reason`` 承接 C2 的 DEFER_*（为什么排队）；
+        --   ``incarnation_number`` = 拉起后拿到的号数（0 = 尚未启动）。
+        CREATE TABLE IF NOT EXISTS avatar_queue (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind               TEXT NOT NULL DEFAULT 'acquire',  -- acquire|suspend|resume
+            agent              TEXT NOT NULL,                    -- 本体（谁在排队）
+            number             INTEGER NOT NULL DEFAULT 0,       -- 关联号数（suspend/resume）
+            story_id           TEXT NOT NULL DEFAULT '',         -- 脉络 · Story
+            session_id         TEXT NOT NULL DEFAULT '',         -- 具现 · 会话
+            scope              TEXT NOT NULL DEFAULT 'internal', -- internal | flute
+            flute_conv_id      TEXT NOT NULL DEFAULT '',
+            deferred_reason    TEXT NOT NULL DEFAULT '',         -- 为何排队（C2 DEFER_*）
+            state              TEXT NOT NULL DEFAULT 'waiting',  -- waiting|promoted|cancelled
+            attempts           INTEGER NOT NULL DEFAULT 0,       -- 拉起次数（失败会回 waiting）
+            incarnation_number INTEGER NOT NULL DEFAULT 0,       -- 拉起后拿到的号数
+            requested_at       TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            promoted_at        TEXT,                             -- NULL = 尚未提升
+            promoted_by        TEXT NOT NULL DEFAULT '',         -- 谁拉起的（本体#号数）
+            note               TEXT NOT NULL DEFAULT ''          -- 最后失败 / 取消缘由
+        );
+        CREATE INDEX IF NOT EXISTS idx_aq_waiting ON avatar_queue(agent, state, id);
+        CREATE INDEX IF NOT EXISTS idx_aq_story ON avatar_queue(story_id);
     """)
     _ensure_story_content_column(conn)
     _ensure_story_archived_at_column(conn)
