@@ -52,6 +52,9 @@ story_create(entity="story", title="新任务", flow="coding-flow")
 - `story_list()` — 列出 Story
 - `story_view(story_id)` — 查看 Story 详情
 - `story_bind(story_id)` — 绑定当前会话
+- `story_flow_bind(story_id, flow="ops-flow", reason="…")` — **把 Story 绑到某个流程**并按模板建 Phase；
+  用于 Story 处于「流程待选 / 未绑定流程」时（如牧笛 request 吸入的需求）：流程确定后由此显式绑定，
+  **不要手工建 Phase**。已绑定同一流程时幂等（不会建第二套阶段）；未知流程名会被拒绝 —— 不要臆造流程名。
 
 ## 推进
 - `story_progress(story_id, task_id, status, summary, ...)` — 更新 Task 进度

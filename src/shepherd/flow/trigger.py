@@ -133,6 +133,28 @@ def match_flows(text: str) -> list[str]:
     return found
 
 
+def known_flows() -> list[str]:
+    """已知**流程型** Flow 名（唯一真源 = FlowEnforcer 规则集：RUN_FLOW + auto_story）。
+
+    与 ``match_flows`` 同源 —— 两条通道（机械匹配 / 显式绑定）看到的是**同一个集合**。
+    显式绑定通道不能比机械匹配更宽，否则「显式工具」就成了绕过规则集的后门，
+    「已知流程」也就有了第二个定义。
+
+    规则集不可用 → 返回空列表（fail-closed）：调用方据此**拒绝并报错**，
+    而不是放行任意流程名（「查不到就猜」是明令禁止的）。
+    """
+    try:
+        from ..gateway.flow_enforcer import FlowEnforcer
+    except Exception as exc:  # noqa: BLE001 - 规则集不可用 → 空集合（不猜）
+        logger.warning("flow 规则集不可用，已知流程为空 · flow rules unavailable: %s", exc)
+        return []
+    try:
+        return sorted(FlowEnforcer().auto_story_flows)
+    except Exception as exc:  # noqa: BLE001 - 读取失败同样按不可用处理
+        logger.warning("flow 规则集读取失败，已知流程为空 · flow rules read failed: %s", exc)
+        return []
+
+
 def resolve_flow_candidates(
     text: str,
     *,
@@ -179,27 +201,47 @@ def bind_flow(
     by: str = "",
     reason: str = "",
     source: str = BIND_SOURCE_HUMAN,
-) -> None:
+) -> list[Any]:
     """机械写入 flow 绑定 + 记录绑定历史（谁绑的 / 为什么）。
 
-    人类选定后调用它 —— 「选定动作本身就是确定值」，不需要模型再判断。
+    人类选定（或智能体显式指定）后调用它 —— 「选定动作本身就是确定值」，
+    不需要模型再判断。
+
+    **幂等**：Story 已有阶段时不再按模板重建（重复绑定同一个 flow 不产生
+    第二套 Phase/Task）—— 见 ``_phases_for``。
+
+    Returns:
+        本次**新建**的 Phase 列表；已有阶段 / flow 为空 → 空列表。
     """
     flow_db.ensure_schema()
     flow_db.set_story_flow(story_id, flow, FLOW_STATUS_BOUND)
     flow_db.record_flow_binding(story_id, flow, bound_by=by, reason=reason, source=source)
-    _phases_for(story_id, flow)
+    return _phases_for(story_id, flow)
 
 
-def _phases_for(story_id: str, flow: str) -> None:
-    """按 Flow 模板建 Phase（唯一命中/人类选定后才有确定 flow 可建）。"""
+def _phases_for(story_id: str, flow: str) -> list[Any]:
+    """按 Flow 模板建 Phase（唯一命中/人类选定后才有确定 flow 可建）。
+
+    **幂等**：Story 已有阶段 → 不重复建（重复绑定同一个 flow、或先手工建过
+    阶段再绑定，都不会产生第二套阶段 —— 阶段是结构，结构只能有一套）。
+
+    Returns:
+        本次已创建的 Phase 列表（跳过时为空列表）。
+    """
     if not flow:
-        return
+        return []
     try:
+        if flow_db.get_story_phases(story_id):
+            logger.info(
+                "story=%s 已有阶段，跳过按模板重建 · phases exist, skip rebuild", story_id,
+            )
+            return []
         from .templates import create_phases_for_flow
 
-        create_phases_for_flow(story_id, flow)
+        return create_phases_for_flow(story_id, flow)
     except Exception as exc:  # noqa: BLE001 - 建阶段失败不阻断建 Story（调用方兜底）
         logger.warning("flow=%s 阶段创建失败 · phase creation failed: %s", flow, exc)
+        return []
 
 
 # ── 幂等键 ────────────────────────────────────────────────────
@@ -383,8 +425,17 @@ def build_request_intake_prompt(result: StoryTriggerResult, *, title: str = "") 
         lines.append(f"已绑定流程 · Flow: {result.story.flow}（阶段已按模板建立）")
     elif result.flow_status == FLOW_STATUS_PENDING:
         lines.append("流程待选 · Flow pending: " + " / ".join(result.candidates))
+        lines.append(
+            "流程确定（提出方回复流程名 / 人类选定）后用 `story_flow_bind` **显式绑定** "
+            "—— 阶段按模板机械建立；**不要在等待期间手工建 Phase**。"
+        )
     else:
         lines.append("未绑定流程 · Flow: unbound（无匹配，不要臆造流程名）")
+        lines.append(
+            "流程由提出方 / 人类指定后，用 `story_flow_bind` **显式绑定** "
+            "—— 阶段按模板机械建立；**流程确定前不要手工建 Phase**"
+            "（否则「流程名 ↔ 阶段结构」对不上）。"
+        )
     lines.append("")
     lines.append(
         "这是一个**需求**，不是任务：请先把它**收敛式拆解**为可执行步骤集合"

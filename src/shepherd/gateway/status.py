@@ -81,6 +81,7 @@ TOOL_ICONS: dict[str, str] = {
     "story_list": "📋",
     "story_view": "👁️",
     "story_bind": "🔗",
+    "story_flow_bind": "🔗",
     "story_phase": "📋",
     "story_progress": "📋",
     "story_advance": "📋",

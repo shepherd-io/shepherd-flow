@@ -282,6 +282,9 @@ adapter = FeishuAdapter(app_id=APP_ID, app_secret=APP_SECRET)
 
 # Wire up story_bind callbacks
 from shepherd.tools.story_bind import set_bind_callbacks
+from shepherd.tools.story_flow_bind import (
+    set_locale as story_flow_bind_set_locale,
+)
 from shepherd.tools.story_delete import set_approval_deps, set_delete_context, set_locale
 from shepherd.tools.story_phase import (
     set_advance_callbacks as story_phase_set_advance_callbacks,
@@ -489,6 +492,8 @@ todo_set_locale(reporter.locales.lang)
 loop_set_locale(reporter.locales.lang)
 # cron 工具返回消息语言与 reporter 对齐 · align cron tool locale with reporter
 cron_set_locale(reporter.locales.lang)
+# story_flow_bind 返回消息语言与 reporter 对齐 · align story_flow_bind locale with reporter
+story_flow_bind_set_locale(reporter.locales.lang)
 
 # ── Review Agent: fork review every N turns ──
 # skill_manage 默认写入 L3（profile 专属技能目录），不污染 L1 开源仓库树。

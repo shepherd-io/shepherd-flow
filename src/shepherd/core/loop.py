@@ -21,6 +21,7 @@ from ..tools import (
     STORY_CREATE_TOOL_DEF, STORY_ADVANCE_TOOL_DEF, STORY_COMPLETE_TOOL_DEF,
     STORY_PROGRESS_TOOL_DEF, STORY_LIST_TOOL_DEF, STORY_VIEW_TOOL_DEF,
     STORY_BIND_TOOL_DEF, STORY_DELETE_TOOL_DEF,
+    STORY_FLOW_BIND_TOOL_DEF,
     STORY_APPROVAL_TOOL_DEF,
     STORY_ARCHIVE_TOOL_DEF,
     LIST_FLUTE_AGENTS_TOOL_DEF,
@@ -65,6 +66,12 @@ def _build_registry() -> ToolRegistry:
     registry.register(STORY_LIST_TOOL_DEF)
     registry.register(STORY_VIEW_TOOL_DEF)
     registry.register(STORY_BIND_TOOL_DEF)
+    # story_flow_bind: 流程绑定的**显式通道** —— Story 处于「流程待选 / 未绑定」
+    # （如牧笛 request 吸入的需求）时由智能体机械绑定，不再需要手工建 Phase。
+    # 四条边界在工具内强制（显式 / 已知 / 幂等 / 不静默改绑）。
+    # Explicit Story→Flow binding channel — the mechanical writer bind_flow() finally
+    # has a production entry point; boundaries are enforced inside the tool.
+    registry.register(STORY_FLOW_BIND_TOOL_DEF)
     registry.register(STORY_DELETE_TOOL_DEF)
     # story_approval: B 类审批（人类决策）通道 —— 登记 pending + 阶段 awaiting_approval
     # Class-B approval channel (human decisions): register and return, never block.
