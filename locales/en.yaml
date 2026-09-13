@@ -210,7 +210,6 @@ cron:
   not_found: "Cron job not found: {job_id}"
   not_owned: "Job {job_id} belongs to {owner}; agent {profile} may only manage its own jobs"
   job_type_forbidden: "Job type not allowed for agents: {job_type} (allowed: {allowed}; maintenance types {forbidden} can only be registered from the command line by a human)"
-  delivery_target_forbidden: "Delivery target not allowed: {target} (agents may only use {allowed})"
   max_runs_required: "max_runs is required for agent-registered jobs (must be <= {limit})"
   max_runs_out_of_range: "max_runs out of range: {value} (must be a positive integer <= {limit})"
   timeout_out_of_range: "timeout_seconds out of range: {value} (must be a positive integer <= {limit})"
@@ -226,3 +225,10 @@ cron:
   enabled: "Cron job enabled: {job_id}"
   disabled: "Cron job disabled: {job_id}"
   removed: "Cron job removed: {job_id}"
+  # 移除审批（边界 7）· removal approval (boundary 7)
+  engine_not_configured: "Approval engine not configured. Job not removed."
+  adapter_not_configured: "Approval adapter not configured. Job not removed."
+  duplicate_pending: "A removal request for job {job_id} is already pending. Do not repeat."
+  remove_rejected: "User rejected the removal request. Job {job_id} kept."
+  remove_timeout: "Approval timed out. Job {job_id} not removed (fail-closed)."
+  unexpected_state: "Unexpected approval state. Job {job_id} not removed."

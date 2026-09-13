@@ -3,9 +3,11 @@
 设计文档 · Design: docs/design/scheduling.md §九（任务的定义与操作 —— 双通道并存）
 
 覆盖 · Coverage:
-  - 智能体侧六条边界（归属 = 调用者 / 执行体白名单 / 投递目标白名单 / 上限 /
-    递归防护 / 表达式校验不落库）
+  - 智能体侧七条边界（归属 = 调用者 / 执行体白名单 / 投递目标复用既有闸门 /
+    上限 / 递归防护 / 表达式校验不落库 / 移除需审批）
   - 归属门禁：只能管理自己名下的任务（读操作放行）
+  - 移除审批：引擎未注入 fail-loud；approve 才删；reject / 超时 fail-closed；
+    防重复申请；他人任务在弹卡前就被归属门禁拒绝
   - 双通道协同：`terminal` 直调 `shepherd cron create/update/remove` 被 SelfGuard 拦截，
     只读子命令与叙述形态不误伤
   - 递归防护的执行前提：`cron/executor.py` 拉起归属智能体时注入 SHEPHERD_CRON_CONTEXT
@@ -16,15 +18,18 @@ Design: docs/design/scheduling.md §九
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import yaml
 
+from shepherd.approval.engine import ApprovalEngine
 from shepherd.cron import executor as _executor
 from shepherd.cron import scheduler as S
 from shepherd.migration_runner import MigrationRunner
@@ -36,6 +41,8 @@ FRAMEWORK_ROOT = Path(S.__file__).resolve().parents[3]
 CALLER = "test-owner"
 OTHER = "other-owner"
 CONTRACT = "* * * * *"
+# 归属已声明可投递的群（deployment.delivery_allowlist）· owner-declared allowed group
+ALLOWED_CHAT = "feishu:oc_allowed"
 
 
 # ── fixtures ──────────────────────────────────────────────────
@@ -50,7 +57,8 @@ def _isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("SHEPHERD_DB_PATH", str(memory))
     monkeypatch.setenv("SHEPHERD_PROFILE", CALLER)
     monkeypatch.delenv(_executor.CRON_CONTEXT_ENV, raising=False)
-    _make_profile(tmp_path, CALLER, chat_id="oc_owner")
+    # 归属主频道 oc_owner + 已声明可投递的群 oc_allowed（授权判定复用既有闸门）
+    _make_profile(tmp_path, CALLER, chat_id="oc_owner", allowlist=[ALLOWED_CHAT])
     _make_profile(tmp_path, OTHER, chat_id="oc_other")
     MigrationRunner(
         db_path=str(memory),
@@ -79,12 +87,16 @@ def _isolated(monkeypatch, tmp_path):
     yield
 
 
-def _make_profile(home, profile_id: str, *, chat_id: str = "") -> None:
+def _make_profile(
+    home, profile_id: str, *, chat_id: str = "", allowlist: list[str] | None = None
+) -> None:
     pdir = Path(home) / "profiles" / profile_id
     (pdir / "skills").mkdir(parents=True, exist_ok=True)
     cfg = {"deployment": {}, "model": {"default": f"{profile_id}-model"}}
     if chat_id:
         cfg["deployment"]["home_channel"] = {"feishu_chat_id": chat_id}
+    if allowlist:
+        cfg["deployment"]["delivery_allowlist"] = list(allowlist)
     (pdir / "profile.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
     (pdir / "profile.env").write_text("FAKE_API_KEY=key-for-tests\n", encoding="utf-8")
 
@@ -111,6 +123,43 @@ def _script_owner_job(job_id: str = "foreign-1", owner: str = OTHER) -> dict:
         job_id=job_id, name="foreign job", schedule=CONTRACT, job_type="script",
         command="echo hi", owner=owner, created_by="cli:root", max_runs=5,
     )
+
+
+# ── 审批 fixtures（镜像 tests/test_story_delete_approval.py）──────
+
+class FakeAdapter:
+    """记录发送的审批卡；不自动决策（由测试 resolve）。"""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send_approval_request(self, chat_id, req):
+        self.sent.append((chat_id, req))
+        return True
+
+    async def send_approval_resolved(self, chat_id, req):
+        pass
+
+
+@pytest.fixture
+def approval(tmp_path, monkeypatch):
+    """注入隔离的审批引擎 + 适配器 + 会话上下文。"""
+    engine = ApprovalEngine(db_path=str(tmp_path / "approval.db"))
+    adapter = FakeAdapter()
+    monkeypatch.setattr(C, "_engine", engine)
+    monkeypatch.setattr(C, "_adapter", adapter)
+    monkeypatch.setattr(C, "_chat_id", "oc_owner")
+    monkeypatch.setattr(C, "_agent_profile", CALLER)
+    return SimpleNamespace(engine=engine, adapter=adapter)
+
+
+async def _wait_card(adapter) -> str:
+    """等 handler 发出审批卡 · Wait until the approval card is sent."""
+    for _ in range(200):
+        if adapter.sent:
+            return adapter.sent[0][1].id
+        await asyncio.sleep(0.01)
+    raise AssertionError("approval card was not sent")
 
 
 # ── 边界 1：归属强制 = 调用者 ─────────────────────────────────
@@ -182,19 +231,53 @@ class TestJobTypeWhitelist:
         assert _jobs()[0]["job_type"] == job_type
 
 
-# ── 边界 3：投递目标白名单 ────────────────────────────────────
+# ── 边界 3：投递目标 —— 只补默认值，授权判定复用既有闸门 ──────
+# 唯一实现：cron/delivery.validate_delivery_target（归属主频道 / deployment.delivery_allowlist）
 
-class TestDeliveryTargetWhitelist:
+class TestDeliveryTargetGate:
 
-    async def test_explicit_feishu_chat_rejected(self):
+    async def test_default_is_home(self):
+        out = await _call(
+            action="create", name="default target", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=1,
+        )
+        assert out["status"] == "created"
+        assert _jobs()[0]["delivery_target"] == "home"
+
+    def test_no_local_whitelist_implementation_left(self):
+        """边界只留一个实现 —— 工具层不得再自建投递白名单（防重复造轮子）。
+
+        旧标识符故意拆开写：全仓 grep 必须零命中（彻底删，不留别名）。
+        """
+        assert not hasattr(C, "AGENT_DELIVERY" + "_TARGETS")
+        assert not hasattr(C, "_check_delivery" + "_target")
+
+    async def test_allowlisted_group_allowed(self):
+        """归属 delivery_allowlist 里声明的群 → 放行（用户裁定的新能力）。"""
+        out = await _call(
+            action="create", name="sync to group", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=1, delivery_target=ALLOWED_CHAT,
+        )
+        assert out["status"] == "created"
+        assert _jobs()[0]["delivery_target"] == ALLOWED_CHAT
+
+    async def test_owner_home_channel_allowed(self):
+        out = await _call(
+            action="create", name="own home", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=1, delivery_target="feishu:oc_owner",
+        )
+        assert out["status"] == "created"
+
+    async def test_unauthorized_chat_rejected_with_hint(self):
         out = await _call(
             action="create", name="leak", schedule=CONTRACT, job_type="script",
             command="echo hi", max_runs=1, delivery_target="feishu:oc_other_chat",
         )
         assert out["status"] == "rejected"
-        assert out["error"] == "delivery_target_forbidden"
+        assert out["error"] == "cron_error"
         assert "feishu:oc_other_chat" in out["message"]
-        assert _jobs() == []
+        assert "delivery_allowlist" in out["message"]   # 可读提示：去哪声明
+        assert _jobs() == []                            # 未落库
 
     async def test_flute_agent_target_rejected(self):
         out = await _call(
@@ -202,7 +285,18 @@ class TestDeliveryTargetWhitelist:
             command="echo hi", max_runs=1, delivery_target="flute:other-owner",
         )
         assert out["status"] == "rejected"
-        assert out["error"] == "delivery_target_forbidden"
+        assert out["error"] == "cron_error"
+        assert "delivery_allowlist" in out["message"]
+        assert _jobs() == []
+
+    async def test_malformed_target_rejected(self):
+        out = await _call(
+            action="create", name="bad target", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=1, delivery_target="telegram:oc_x",
+        )
+        assert out["status"] == "rejected"
+        assert out["error"] == "cron_error"
+        assert _jobs() == []
 
     @pytest.mark.parametrize("target", ["home", "origin"])
     async def test_home_and_origin_allowed(self, target, monkeypatch):
@@ -262,6 +356,47 @@ class TestCaps:
         )
         assert out["status"] == "created"
         assert _jobs()[0]["timeout_seconds"] == C.TIMEOUT_LIMIT
+
+    def test_limits_are_the_user_confirmed_values(self):
+        """用户拍板的确认值：1800s / 60 次（不再是任务书里的旧默认 3600/100）。"""
+        assert C.TIMEOUT_LIMIT == 1800
+        assert C.MAX_RUNS_LIMIT == 60
+
+    async def test_max_runs_at_cap_allowed(self):
+        out = await _call(
+            action="create", name="max runs at cap", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=60,
+        )
+        assert out["status"] == "created"
+        assert _jobs()[0]["max_runs"] == 60
+
+    async def test_max_runs_one_over_cap_rejected(self):
+        out = await _call(
+            action="create", name="too many runs", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=61,
+        )
+        assert out["status"] == "rejected"
+        assert out["error"] == "max_runs_out_of_range"
+        assert _jobs() == []
+
+    async def test_timeout_one_over_cap_rejected(self):
+        out = await _call(
+            action="create", name="too long", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=1, timeout_seconds=1801,
+        )
+        assert out["status"] == "rejected"
+        assert out["error"] == "timeout_out_of_range"
+        assert _jobs() == []
+
+    def test_docs_mention_the_confirmed_limits(self):
+        """硬编码文案必须与常量同轨（否则文档与行为脱节）。"""
+        description = C.CRON_TOOL_DEF["description"]
+        props = C.CRON_TOOL_DEF["input_schema"]["properties"]
+        assert "<= 60" in description and "<= 1800" in description
+        assert "<= 60" in props["max_runs"]["description"]
+        assert "<= 1800" in props["timeout_seconds"]["description"]
+        assert "100" not in props["max_runs"]["description"]
+        assert "3600" not in props["timeout_seconds"]["description"]
 
 
 # ── 边界 6：表达式校验（复用 validate_schedule）───────────────
@@ -427,7 +562,7 @@ class TestOwnJobLifecycle:
         assert out["status"] == "created"
         return out["job"]["job_id"]
 
-    async def test_update_then_toggle_then_remove(self):
+    async def test_update_then_toggle_then_remove(self, approval):
         job_id = await self._create()
 
         upd = await _call(action="update", job_id=job_id, name="renamed", timeout_seconds=120)
@@ -440,7 +575,11 @@ class TestOwnJobLifecycle:
         on = await _call(action="enable", job_id=job_id)
         assert on["status"] == "enabled" and on["new_status"] == "active"
 
-        gone = await _call(action="remove", job_id=job_id)
+        # remove 需审批 → 走授权卡（approve 才删）
+        task = asyncio.create_task(_call(action="remove", job_id=job_id))
+        approval_id = await _wait_card(approval.adapter)
+        await approval.engine.resolve(approval_id, "approve", decided_by="ou")
+        gone = await task
         assert gone["status"] == "removed"
         assert _jobs() == []
 
@@ -450,11 +589,22 @@ class TestOwnJobLifecycle:
         assert out["status"] == "rejected"
         assert out["error"] == "max_runs_out_of_range"
 
-    async def test_update_delivery_target_still_whitelisted(self):
+    async def test_update_delivery_target_still_gated(self):
+        """update 同样只下传 —— 越权由 scheduler 侧既有闸门拒绝。"""
         job_id = await self._create()
         out = await _call(action="update", job_id=job_id, delivery_target="feishu:oc_x")
         assert out["status"] == "rejected"
-        assert out["error"] == "delivery_target_forbidden"
+        assert out["error"] == "cron_error"
+        assert "delivery_allowlist" in out["message"]
+        row = [j for j in _jobs() if j["id"] == job_id][0]
+        assert row["delivery_target"] == "home"   # 变更未生效
+
+    async def test_update_delivery_target_to_allowlisted_group(self):
+        job_id = await self._create()
+        out = await _call(action="update", job_id=job_id, delivery_target=ALLOWED_CHAT)
+        assert out["status"] == "updated"
+        row = [j for j in _jobs() if j["id"] == job_id][0]
+        assert row["delivery_target"] == ALLOWED_CHAT
 
     async def test_update_invalid_schedule_rejected(self):
         job_id = await self._create()
@@ -477,6 +627,131 @@ class TestOwnJobLifecycle:
     async def test_list_empty(self):
         out = await _call(action="list")
         assert out["status"] == "ok" and out["count"] == 0
+
+
+# ── 边界 7：移除需审批（approve 才删；reject / 超时 fail-closed）──
+
+class TestRemoveApproval:
+
+    async def _create(self) -> str:
+        out = await _call(
+            action="create", name="mine", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=5,
+        )
+        assert out["status"] == "created"
+        return out["job"]["job_id"]
+
+    async def test_engine_not_configured_fails_loud(self, monkeypatch):
+        """引擎未注入 → 明确报错，不静默、不删除。"""
+        job_id = await self._create()
+        monkeypatch.setattr(C, "_engine", None)
+        out = await _call(action="remove", job_id=job_id)
+        assert out["status"] == "rejected"
+        assert out["error"] == "approval_engine_missing"
+        assert _jobs()                      # 任务还在
+        assert [j["id"] for j in _jobs()] == [job_id]
+
+    async def test_adapter_not_configured_fails_loud(self, approval, monkeypatch):
+        job_id = await self._create()
+        monkeypatch.setattr(C, "_adapter", None)
+        out = await _call(action="remove", job_id=job_id)
+        assert out["status"] == "rejected"
+        assert out["error"] == "approval_adapter_missing"
+        assert [j["id"] for j in _jobs()] == [job_id]
+
+    async def test_approve_removes_job(self, approval):
+        job_id = await self._create()
+        task = asyncio.create_task(_call(action="remove", job_id=job_id))
+        approval_id = await _wait_card(approval.adapter)
+        assert await approval.engine.resolve(approval_id, "approve", decided_by="ou_user")
+        out = await task
+
+        assert out["status"] == "removed"
+        assert out["approval_id"] == approval_id
+        assert _jobs() == []                # 真的删了
+
+        req = approval.engine.get(approval_id)
+        assert req is not None
+        assert req.action == "cron.remove"
+        assert req.risk_level == "P0"
+        assert req.status == "approved"
+        assert req.decision == "approve"
+        assert req.decided_by == "ou_user"
+        assert req.chat_id == "oc_owner"
+        assert req.requester == CALLER
+        assert req.context_dict()["job_id"] == job_id
+        assert req.context_dict()["job_name"] == "mine"
+        assert req.context_dict()["owner"] == CALLER
+
+    async def test_reject_keeps_job(self, approval):
+        job_id = await self._create()
+        task = asyncio.create_task(_call(action="remove", job_id=job_id))
+        approval_id = await _wait_card(approval.adapter)
+        assert not await approval.engine.resolve(approval_id, "reject", decided_by="ou_user")
+        out = await task
+
+        assert out["status"] == "remove_rejected"
+        assert out["approval_id"] == approval_id
+        assert [j["id"] for j in _jobs()] == [job_id]   # fail-closed：保留
+        assert approval.engine.get(approval_id).status == "rejected"
+
+    async def test_timeout_keeps_job(self, approval, monkeypatch):
+        monkeypatch.setattr(C, "APPROVAL_TTL_SECONDS", 0.2)
+        job_id = await self._create()
+        out = await _call(action="remove", job_id=job_id)
+
+        assert out["status"] == "remove_timeout"
+        assert [j["id"] for j in _jobs()] == [job_id]   # fail-closed：保留
+        assert approval.adapter.sent, "card was sent but nobody decided"
+
+    async def test_duplicate_pending_rejected(self, approval):
+        job_id = await self._create()
+        t1 = asyncio.create_task(_call(action="remove", job_id=job_id))
+        approval_id = await _wait_card(approval.adapter)
+        try:
+            dup = await _call(action="remove", job_id=job_id)
+            assert dup["status"] == "rejected"
+            assert dup["error"] == "duplicate_pending"
+            assert _jobs()                              # 尚未删除
+            assert len(approval.adapter.sent) == 1       # 没有第二张卡
+        finally:
+            # 总是决策第一个，避免断言失败时悬挂任务
+            await approval.engine.resolve(approval_id, "approve", decided_by="ou")
+            first = await t1
+        assert first["status"] == "removed"
+        assert _jobs() == []
+
+    async def test_foreign_job_denied_before_any_card(self, approval):
+        """归属门禁先于审批 —— 不给他人任务弹用户的卡。"""
+        _script_owner_job()
+        out = await _call(action="remove", job_id="foreign-1")
+        assert out["status"] == "rejected"
+        assert out["error"] == "not_owned"
+        assert approval.adapter.sent == []               # 没有弹卡
+        assert [j["id"] for j in _jobs()] == ["foreign-1"]
+
+    async def test_remove_uses_injected_session_context(self, approval, monkeypatch):
+        """会话上下文来自 Gateway 注入的 set_cron_remove_context。"""
+        C.set_cron_remove_context("oc_from_message", "profile-from-message")
+        try:
+            job_id = await self._create()
+            task = asyncio.create_task(_call(action="remove", job_id=job_id))
+            approval_id = await _wait_card(approval.adapter)
+            assert await approval.engine.resolve(approval_id, "approve", decided_by="ou")
+            await task
+            req = approval.engine.get(approval_id)
+            assert req.chat_id == "oc_from_message"
+            assert req.requester == "profile-from-message"
+        finally:
+            C.set_cron_remove_context("oc_owner", CALLER)
+
+    async def test_removed_message_from_locales(self, approval):
+        job_id = await self._create()
+        task = asyncio.create_task(_call(action="remove", job_id=job_id))
+        approval_id = await _wait_card(approval.adapter)
+        await approval.engine.resolve(approval_id, "approve", decided_by="ou")
+        out = await task
+        assert out["message"] == C._locales.t("cron.removed", job_id=job_id)
 
 
 # ── 未知 action / 有意不提供的能力 ────────────────────────────

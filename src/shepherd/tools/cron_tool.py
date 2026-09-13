@@ -13,16 +13,25 @@
 
 为什么必须强边界：智能体创建任务等于获得**持续执行权** —— 一次性动作变成会重复发生的动作。
 
-六条边界（逐条可测 · each testable）:
+七条边界（逐条可测 · each testable）:
 
   1. 归属强制 = 调用者自己（``security.roles.current_profile_id()``；**不用**
      ``Profile.tools`` —— 该字段全仓无消费点，是悬空字段），``created_by = agent:<profile>``
   2. ``job_type`` 白名单 —— 禁 ``backup / cleanup / curator``（会删数据的维护类）
-  3. ``delivery_target`` 白名单 —— 仅 ``home / origin``（禁 ``feishu:<chat_id>`` /
-     ``flute:<agent>``）
-  4. 上限强制 —— ``max_runs`` 必须显式给出且 ≤ 100；``timeout_seconds`` ≤ 3600
+  3. ``delivery_target`` —— 默认 ``home``，其余原样下传，越权由**既有闸门**
+     ``cron/delivery.validate_delivery_target`` 判定（归属主频道 /
+     归属 ``profile.yaml`` 的 ``deployment.delivery_allowlist``）；**不在工具层重复造门禁**
+  4. 上限强制 —— ``max_runs`` 必须显式给出且 ≤ 60；``timeout_seconds`` ≤ 1800
   5. 递归防护 —— 由定时任务唤起的智能体（``SHEPHERD_CRON_CONTEXT`` 非空）不得再创建任务
   6. 表达式校验复用 ``cron.scheduler.validate_schedule`` —— 解析失败**明确报错、不落库**
+  7. 移除需审批 —— ``remove`` 经审批引擎发卡（``action='cron.remove'``，
+     ``risk_level='P0'``）：approve 才移除；reject / 超时 fail-closed 不删
+
+审批层 · Approval layer（仅 ``remove``）:
+
+引擎 + 适配器由 Gateway 注入（``set_approval_deps``），当前会话上下文由
+``set_cron_remove_context`` 逐消息更新 —— 与 ``tools/story_delete.py`` 同一条链路，
+**不另起一套**。归属门禁先于审批：不给他人任务弹用户的审批卡。
 
 有意不提供 · Deliberately absent（塞进来只会让门禁表面积膨胀）:
 
@@ -46,6 +55,7 @@ import json
 import os
 from typing import Any
 
+from ..approval.guard import approval_guard
 from ..cron.executor import CRON_CONTEXT_ENV
 from ..cron.scheduler import (
     CronError,
@@ -67,18 +77,45 @@ MUTATING_ACTIONS = ("create", "update", "enable", "disable", "remove")
 AGENT_JOB_TYPES = ("script", "hybrid", "agent")
 FORBIDDEN_JOB_TYPES = ("backup", "cleanup", "curator")
 
-# 边界 3：智能体可用的投递目标（显式会话目标一律不允许）
-AGENT_DELIVERY_TARGETS = ("home", "origin")
+# 边界 3：投递目标默认值 —— 授权判定只有一处实现
+# （``cron/delivery.validate_delivery_target``：归属主频道 / deployment.delivery_allowlist），
+# 本工具只补默认值，不重复造门禁。
+DEFAULT_DELIVERY_TARGET = "home"
 
 # 边界 4：上限
-MAX_RUNS_LIMIT = 100
-TIMEOUT_LIMIT = 3600
+MAX_RUNS_LIMIT = 60
+TIMEOUT_LIMIT = 1800
 DEFAULT_TIMEOUT_SECONDS = 600
+
+# 边界 7：移除审批 —— 动作名 + 等待 TTL（秒）· Remove approval action + timeout TTL
+REMOVE_APPROVAL_ACTION = "cron.remove"
+APPROVAL_TTL_SECONDS = 600
 
 # 审计原因（审计库数据保持纯英文/稳定，不走 locales）
 AUDIT_REASON = "registered via agent cron tool"
 
+# ── Gateway 注入 · Injected by Gateway at init ──
+# 与 tools/story_delete.py 同一条链路（approval_guard + 所在会话上下文）
+_engine = None    # ApprovalEngine instance
+_adapter = None   # FeishuApprovalAdapter (or any ApprovalAdapter)
+_chat_id: str = ""
+_agent_profile: str = ""
+
 _locales = LocaleManager()
+
+
+def set_approval_deps(engine, adapter) -> None:
+    """注入审批引擎 + 适配器 · Inject approval engine + adapter from Gateway."""
+    global _engine, _adapter
+    _engine = engine
+    _adapter = adapter
+
+
+def set_cron_remove_context(chat_id: str, agent_profile: str) -> None:
+    """设置当前会话上下文 · Set current session context for remove approval."""
+    global _chat_id, _agent_profile
+    _chat_id = chat_id
+    _agent_profile = agent_profile
 
 
 def set_locale(lang: str) -> None:
@@ -169,16 +206,16 @@ def _check_limits(max_runs: Any, timeout_seconds: Any) -> str | None:
     return None
 
 
-def _check_delivery_target(target: str) -> str | None:
-    """边界 3：投递目标白名单（写入型动作专用）。返回拒绝消息或 None。"""
-    raw = (target or "").strip()
-    if not raw:
-        return None  # 未声明 → 走归属主频道（scheduler 默认 home）
-    if raw not in AGENT_DELIVERY_TARGETS:
-        return _reject(
-            "delivery_target_forbidden",
-            _t("delivery_target_forbidden", target=raw, allowed="/".join(AGENT_DELIVERY_TARGETS)),
-        )
+def _approval_unavailable() -> str | None:
+    """边界 7 前置：审批引擎 / 适配器未注入 → 明确报错。
+
+    绝不静默等待超时（那会让智能体以为「申请已发出」，实则永远不会有人决策）。
+    返回拒绝消息或 None。
+    """
+    if _engine is None:
+        return _reject("approval_engine_missing", _t("engine_not_configured"))
+    if _adapter is None:
+        return _reject("approval_adapter_missing", _t("adapter_not_configured"))
     return None
 
 
@@ -236,18 +273,20 @@ async def handler(
         command: 脚本段命令（script / hybrid）
         prompt: 智能体段提示词（agent）
         skills: 逗号分隔的技能名
-        delivery_target: home | origin（仅此两项）
+        delivery_target: 投递目标（默认 home；归属可用范围由归属 profile.yaml 的
+            deployment.delivery_allowlist 决定，越权会被明确拒绝）
         reaction: always | on_failure | never
         wake_budget_per_hour: 每小时唤醒预算
         flow: Flow 模板名（Story 触发）
         story_binding: Story 绑定模式
         story_window: Story 窗口粒度
-        max_runs: 最大执行次数（create 必填，≤ 100）
-        timeout_seconds: 单次超时秒数（默认 600，≤ 3600）
+        max_runs: 最大执行次数（create 必填，≤ 60）
+        timeout_seconds: 单次超时秒数（默认 600，≤ 1800）
         reason: 变更理由（审计留痕）
 
     Returns:
         JSON 字符串：``status`` = 落库结果 / ``rejected``（边界或校验拒绝）/
+        ``remove_rejected`` / ``remove_timeout``（审批未通过，fail-closed）/
         ``error``（框架侧异常）。**拒绝路径不落库。**
     """
     action = (action or "").strip().lower()
@@ -367,14 +406,72 @@ async def handler(
             new_status=status,
         )
 
-    # action == "remove"
-    try:
-        removed = remove_job(job_id, changed_by=changed_by)
-    except CronError as exc:
-        return _reject("cron_error", str(exc))
-    if not removed:
-        return _reject("not_found", _t("not_found", job_id=job_id))
-    return _ok("removed", _t("removed", job_id=job_id), job_id=job_id)
+    # action == "remove" —— 边界 7：移除需审批。
+    # 归属门禁已在写入型动作入口处通过（他人任务在这里之前就被拒，绝不弹卡）。
+    unavailable = _approval_unavailable()
+    if unavailable:
+        return unavailable
+
+    job = existing or {}
+    approval_target = f"cron job {job_id}"
+    # 防重复申请（同 action + 同 target 未决）· Prevent duplicate pending requests
+    if _engine.has_pending(REMOVE_APPROVAL_ACTION, approval_target):
+        return _reject(
+            "duplicate_pending",
+            _t("duplicate_pending", job_id=job_id),
+            job_id=job_id,
+        )
+
+    async with approval_guard(
+        action=REMOVE_APPROVAL_ACTION,
+        target=approval_target,
+        risk_level="P0",
+        requester=_agent_profile or "agent:unknown",
+        chat_id=_chat_id,
+        context={
+            "job_id": job_id,
+            "job_name": job.get("name") or "",
+            "owner": job.get("owner") or "",
+            "reason": reason,
+        },
+        timeout=APPROVAL_TTL_SECONDS,
+        engine=_engine,
+        adapter=_adapter,
+    ) as req:
+        if req.approved():
+            # 用户批准 → 执行移除 · User approved → execute removal
+            try:
+                removed = remove_job(job_id, changed_by=changed_by)
+            except CronError as exc:
+                return _reject("cron_error", str(exc))
+            if not removed:
+                return _reject("not_found", _t("not_found", job_id=job_id))
+            return _ok(
+                "removed",
+                _t("removed", job_id=job_id),
+                job_id=job_id,
+                approval_id=req.id,
+            )
+
+        if req.rejected():
+            # 用户拒绝 → 不删除 · User rejected → keep the job (fail-closed)
+            return _ok(
+                "remove_rejected",
+                _t("remove_rejected", job_id=job_id),
+                job_id=job_id,
+                approval_id=req.id,
+            )
+
+        # 超时 → 不删除（fail-closed）· Timeout → do NOT remove
+        return _ok(
+            "remove_timeout",
+            _t("remove_timeout", job_id=job_id),
+            job_id=job_id,
+            approval_id=req.id,
+        )
+
+    # 不可达 · Unreachable — defensive fallback（所有分支已返回）
+    return _reject("remove_unexpected_state", _t("unexpected_state", job_id=job_id))
 
 
 def _create(
@@ -400,7 +497,7 @@ def _create(
     timeout_seconds: int | None,
     reason: str,
 ) -> str:
-    """create 分支 —— 六条边界逐条前置，全部通过才落库。"""
+    """create 分支 —— 边界逐条前置，全部通过才落库。"""
     # 边界 2：执行体白名单（维护类会删数据，只能由人从命令行登记）
     jt = (job_type or "").strip().lower()
     if jt not in AGENT_JOB_TYPES:
@@ -421,11 +518,6 @@ def _create(
     if limited:
         return limited
 
-    # 边界 3：投递目标白名单
-    target_denied = _check_delivery_target(delivery_target)
-    if target_denied:
-        return target_denied
-
     # 边界 6：表达式前置校验（复用 scheduler.validate_schedule）
     try:
         expr = validate_schedule(schedule)
@@ -442,7 +534,9 @@ def _create(
             participation=participation or None,
             agent_segment=agent_segment or None,
             handoff_format=handoff_format or None,
-            delivery_target=(delivery_target or "home").strip(),
+            # 边界 3：只补默认值 —— 授权判定唯一实现在 create_job 内
+            # （cron/delivery.validate_delivery_target），越权会抛 CronError
+            delivery_target=(delivery_target or DEFAULT_DELIVERY_TARGET).strip(),
             reaction=(reaction or "on_failure").strip(),
             wake_budget_per_hour=wake_budget_per_hour,
             command=command or None,
@@ -524,9 +618,7 @@ def _update(
             return _reject("invalid_schedule", _t("invalid_schedule", error=str(exc)))
 
     if _provided(delivery_target):
-        target_denied = _check_delivery_target(delivery_target)
-        if target_denied:
-            return target_denied
+        # 边界 3：授权判定交给 scheduler（update_job → validate_delivery_target）
         changes["delivery_target"] = delivery_target.strip()
 
     if max_runs is not None:
@@ -584,10 +676,13 @@ CRON_TOOL_DEF: dict[str, Any] = {
         "创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制：\n"
         "  - 归属 = 调用者自己（不得代他人登记）；created_by = agent:<profile>\n"
         "  - job_type 仅 script / hybrid / agent（禁 backup / cleanup / curator 维护类）\n"
-        "  - delivery_target 仅 home / origin（不得投递到其他会话）\n"
-        "  - create 必须显式给出 max_runs（<= 100）；timeout_seconds <= 3600（默认 600）\n"
+        "  - delivery_target 默认 home；可用范围由归属 profile.yaml 的 "
+        "deployment.delivery_allowlist 决定，越权明确拒绝\n"
+        "  - create 必须显式给出 max_runs（<= 60）；timeout_seconds <= 1800（默认 600）\n"
         "  - 由定时任务唤起的智能体不得再创建任务（防递归）\n"
         "  - 调度表达式非法 → 明确报错且不落库\n"
+        "  - remove 需用户审批：发飞书授权卡并等待，approve 才移除，"
+        "reject / 超时 fail-closed 不删\n"
         "命令行绕过后门已被 SelfGuard 拦截 —— 请用本工具，不要用 terminal 直调 "
         "`shepherd cron create/update/remove`。\n"
         "No run-once / steps / audit actions (CLI-only by design)."
@@ -633,7 +728,10 @@ CRON_TOOL_DEF: dict[str, Any] = {
             "skills": {"type": "string", "description": "技能 · Comma-separated skills"},
             "delivery_target": {
                 "type": "string",
-                "description": "投递目标 · Delivery target (home | origin only)",
+                "description": (
+                    "投递目标 · Delivery target (default home; must be allowed by "
+                    "the owner's deployment.delivery_allowlist)"
+                ),
             },
             "reaction": {
                 "type": "string",
@@ -649,11 +747,11 @@ CRON_TOOL_DEF: dict[str, Any] = {
             "story_window": {"type": "string", "description": "Story 窗口粒度 · Story window"},
             "max_runs": {
                 "type": "integer",
-                "description": "最大执行次数 · Max runs (required for create, <= 100)",
+                "description": "最大执行次数 · Max runs (required for create, <= 60)",
             },
             "timeout_seconds": {
                 "type": "integer",
-                "description": "单次超时秒数 · Per-run timeout seconds (default 600, <= 3600)",
+                "description": "单次超时秒数 · Per-run timeout seconds (default 600, <= 1800)",
             },
             "reason": {"type": "string", "description": "变更理由 · Reason (audited)"},
         },

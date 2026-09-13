@@ -292,7 +292,11 @@ from shepherd.tools.story_archive import (
     set_locale as story_archive_set_locale,
 )
 from shepherd.tools.todo_tool import set_locale as todo_set_locale
-from shepherd.tools.cron_tool import set_locale as cron_set_locale
+from shepherd.tools.cron_tool import (
+    set_approval_deps as cron_set_approval_deps,
+    set_cron_remove_context,
+    set_locale as cron_set_locale,
+)
 from shepherd.core.loop import set_locale as loop_set_locale
 from shepherd.gateway.flow_enforcer import (
     FlowEnforcer,
@@ -432,6 +436,8 @@ except Exception as _mig_err:
 
 # Wire up story_delete 审批依赖（引擎 + 适配器）· Inject approval engine + adapter
 set_approval_deps(approval_engine, feishu_approval_adapter)
+# Wire up cron_tool 移除审批依赖（同一条链路）· Inject approval deps for cron remove
+cron_set_approval_deps(approval_engine, feishu_approval_adapter)
 # Wire up SelfGuard 审批依赖 + 流程模式 · Inject SelfGuard approval deps (docs/security/self-guard.md)
 from shepherd.security.self_guard import set_approval_deps as self_guard_set_approval_deps, set_flow_mode as self_guard_set_flow_mode
 self_guard_set_approval_deps(approval_engine, feishu_approval_adapter)
@@ -1799,6 +1805,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     _current_bind_context["chat_id"] = chat_id
     _current_bind_context["user_id"] = user_id
     set_delete_context(chat_id, PROFILE)
+    # cron 移除审批也要当前会话上下文（授权卡发到本会话）
+    set_cron_remove_context(chat_id, PROFILE)
     # story_archive 工具也需要当前会话上下文（默认归档焦点 Story）
     story_archive_set_bind_context(chat_id, user_id)
     existing_story = _get_session_story(chat_id, user_id)

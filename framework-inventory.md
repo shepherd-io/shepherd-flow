@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-09-13 02:00 | 模块 17 | 工具 26 | 技能 34
+> 生成时间：2026-09-13 08:31 | 模块 17 | 工具 26 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -125,7 +125,7 @@
 - skills/usage_tracker.py: `UsageTracker`
 
 ### tools — Built-in tools for Shepherd agents.
-- tools/cron_tool.py: `set_locale`、`handler`
+- tools/cron_tool.py: `set_approval_deps`、`set_cron_remove_context`、`set_locale`、`handler`
 - tools/db_query.py: `validate_sql`、`format_table`、`db_query`
 - tools/gen_inventory.py: `InventoryResult`、`collect_modules`、`collect_tools`、`collect_skills`、`collect_migrations`、`generate_inventory`、`build_compact_summary`、`run_cli`、`main`
 - tools/memory.py: `create_memory_tool`

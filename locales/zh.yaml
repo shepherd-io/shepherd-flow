@@ -210,7 +210,6 @@ cron:
   not_found: "任务不存在：{job_id}"
   not_owned: "任务 {job_id} 归属 {owner}，{profile} 只能管理自己名下的任务"
   job_type_forbidden: "不允许的执行体类型：{job_type}（可选：{allowed}；维护类 {forbidden} 只能由人通过命令行登记）"
-  delivery_target_forbidden: "投递目标不允许：{target}（智能体仅可用 {allowed}）"
   max_runs_required: "智能体登记的任务必须显式给出最大执行次数，且不超过 {limit}"
   max_runs_out_of_range: "最大执行次数非法：{value}（需为正整数且不超过 {limit}）"
   timeout_out_of_range: "单次超时非法：{value}（需为正整数且不超过 {limit}）"
@@ -226,3 +225,10 @@ cron:
   enabled: "已启用周期任务 {job_id}"
   disabled: "已停用周期任务 {job_id}"
   removed: "已移除周期任务 {job_id}"
+  # 移除审批（边界 7）· removal approval (boundary 7)
+  engine_not_configured: "审批引擎未配置。任务未移除。"
+  adapter_not_configured: "审批适配器未配置。任务未移除。"
+  duplicate_pending: "任务 {job_id} 已有待审批的移除请求，请勿重复操作。"
+  remove_rejected: "用户拒绝了移除请求，任务 {job_id} 保留。"
+  remove_timeout: "审批超时，任务 {job_id} 未移除。"
+  unexpected_state: "审批状态异常，任务 {job_id} 未移除。"

@@ -26,7 +26,12 @@ from ..locales import LocaleManager
 # 审批类工具列表：状态必须提前可见（绕过节流窗口）· Approval-gated tools whose
 # status must be visible BEFORE the approval card (bypass the throttle window).
 # 扩展新审批工具（code.modify / plugin.install 等）时在此追加。
-APPROVAL_TOOLS: frozenset[str] = frozenset({"story_delete"})
+# 粒度为「工具名」：cron 是单工具多 action，只有 remove 需审批，但加入本集合会让
+# 只读的 list / show 状态也不再节流 —— 仅影响可见性，无行为变更，故接受。
+# Granularity is per tool name: `cron` is multi-action and only `remove` is
+# approval-gated; including it also un-throttles read-only list/show status lines.
+# Visibility-only, no behaviour change — accepted.
+APPROVAL_TOOLS: frozenset[str] = frozenset({"story_delete", "cron"})
 
 # 查询类工具（db_query 形态）arg 预览正则 · Query-class arg preview regexes.
 # 目标表名提取优先级 · Target-table extraction priority:
