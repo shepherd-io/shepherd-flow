@@ -24,6 +24,7 @@ from .story_progress import STORY_PROGRESS_TOOL_DEF
 from .story_list import STORY_LIST_TOOL_DEF
 from .story_view import STORY_VIEW_TOOL_DEF
 from .story_bind import STORY_BIND_TOOL_DEF, set_bind_callbacks
+from .story_approval import STORY_APPROVAL_TOOL_DEF, set_locale as story_approval_set_locale
 from .story_delete import STORY_DELETE_TOOL_DEF, set_approval_deps, set_delete_context
 from .story_archive import (
     STORY_ARCHIVE_TOOL_DEF,
@@ -43,6 +44,7 @@ __all__ = [
     "STORY_PROGRESS_TOOL_DEF", "STORY_LIST_TOOL_DEF", "STORY_VIEW_TOOL_DEF",
     "STORY_BIND_TOOL_DEF", "set_bind_callbacks",
     "STORY_DELETE_TOOL_DEF", "set_approval_deps", "set_delete_context",
+    "STORY_APPROVAL_TOOL_DEF", "story_approval_set_locale",
     "STORY_ARCHIVE_TOOL_DEF", "set_archive_callbacks",
     "story_archive_set_bind_context", "story_archive_set_locale",
     "LIST_FLUTE_AGENTS_TOOL_DEF",

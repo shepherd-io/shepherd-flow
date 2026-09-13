@@ -70,6 +70,7 @@ tool:
     story_advance: "story_advance"
     story_complete: "story_complete"
     story_archive: "story_archive"
+    story_approval: "story_approval"
     todo: "todo"
   label_plain:                           # icon-free labels (approval tools) · 无图标 label（审批工具用）
     story_create: "story"
@@ -93,6 +94,11 @@ tool:
     story_advance: "advance {story_id}"
     story_complete: "complete {story_id}"
     story_archive: "archive {story_id}"
+    story_approval:                    # multi-action tool · 单工具多动作（按 args[action] 分支）
+      request: "request approval {story_id}"
+      decide: "decide {approval_id}"
+      resume: "resume approvals"
+      list: "list approvals"
     skill_publish:                    # multi-action tool · 单工具多动作（按 args[action] 分支）
       create: "create {name}"
       patch: "update {name}"
@@ -169,6 +175,10 @@ approval:
   timeout_note: "(Not decided, fail-closed)"
   receipt_line: "**{action}** — {target}"
   decided_by: "**Approved by**: {decided_by}"
+  # B 类审批（人类决策 · 持久对象 + 事件）· Class-B approval (human decision)
+  b_request_signal: "⏳ Class-B approval requested — story {story_id} / phase {phase}: {reason}"
+  b_decided_signal: "✅ Class-B approval {status} — story {story_id} / phase {phase} (id {approval_id})"
+  b_knock_reason: "Class-B approval decided — pick up story {story_id} phase {phase} again"
 story:
   not_found: "Story not found: {story_id}"
   engine_not_configured: "Approval engine not configured. Story not deleted."
@@ -190,6 +200,20 @@ story:
   advance_rejected: "❌ Story {story_id}: advance rejected — {reason}"
   advance_all_done: "📋 Story {story_id}: all phases completed — call story_complete to finish"
   completed: "✅ Story {story_id} completed"
+  # B 类审批工具返回 · Class-B approval tool returns (tools/story_approval.py)
+  approval_action_invalid: "Unknown approval action: {action} (valid: {valid})"
+  approval_story_required: "story_id is required for action=request"
+  approval_id_required: "approval_id is required for action=decide"
+  approval_decision_required: "decision is required (valid: {valid})"
+  approval_not_found: "Approval not found: {approval_id}"
+  approval_already_decided: "Approval {approval_id} is already {status} — unchanged"
+  approval_requested: "⏳ Approval pending — story {story_id} / phase {phase} (id {approval_id}). This run returns now, no blocking wait."
+  approval_request_hint: "The task stays on the Story: any session can read it back from the shared-memory cursor later — the knock signal is only an accelerator."
+  approval_decided: "✅ Approval {approval_id} → {status}"
+  approval_nothing_to_resume: "No approved-and-unconsumed approval — nothing to resume"
+  approval_resumed: "▶️ Resumed — story {story_id} / phase {phase} (approval {approval_id})"
+  approval_resumed_count: "{count} approval(s) consumed and resumed"
+  approval_list_empty: "No approval records"
 todo:
   list_title: "📋 Task List"
   list_empty: "📋 Task list is empty"

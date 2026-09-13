@@ -21,6 +21,7 @@ from ..tools import (
     STORY_CREATE_TOOL_DEF, STORY_ADVANCE_TOOL_DEF, STORY_COMPLETE_TOOL_DEF,
     STORY_PROGRESS_TOOL_DEF, STORY_LIST_TOOL_DEF, STORY_VIEW_TOOL_DEF,
     STORY_BIND_TOOL_DEF, STORY_DELETE_TOOL_DEF,
+    STORY_APPROVAL_TOOL_DEF,
     STORY_ARCHIVE_TOOL_DEF,
     LIST_FLUTE_AGENTS_TOOL_DEF,
     CRON_TOOL_DEF,
@@ -65,6 +66,9 @@ def _build_registry() -> ToolRegistry:
     registry.register(STORY_VIEW_TOOL_DEF)
     registry.register(STORY_BIND_TOOL_DEF)
     registry.register(STORY_DELETE_TOOL_DEF)
+    # story_approval: B 类审批（人类决策）通道 —— 登记 pending + 阶段 awaiting_approval
+    # Class-B approval channel (human decisions): register and return, never block.
+    registry.register(STORY_APPROVAL_TOOL_DEF)
     registry.register(STORY_ARCHIVE_TOOL_DEF)
     registry.register(LIST_FLUTE_AGENTS_TOOL_DEF)
     # cron: 智能体侧周期任务通道 —— 所有 profile 主 agent 可见（登记自己的周期工作），

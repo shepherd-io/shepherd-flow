@@ -70,6 +70,7 @@ tool:
     story_advance: "需求"
     story_complete: "需求"
     story_archive: "需求"
+    story_approval: "需求审批"
     todo: "待办"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
     story_create: "需求"
@@ -93,6 +94,11 @@ tool:
     story_advance: "推进 {story_id}"
     story_complete: "完成 {story_id}"
     story_archive: "归档 {story_id}"
+    story_approval:                    # 单工具多动作（按 args[action] 分支）
+      request: "申请放行 {story_id}"
+      decide: "批复 {approval_id}"
+      resume: "恢复审批"
+      list: "查看审批"
     skill_publish:                    # 单工具多动作（按 args[action] 分支）· multi-action tool
       create: "创建 {name}"
       patch: "更新 {name}"
@@ -169,6 +175,10 @@ approval:
   timeout_note: "（未决策，按拒绝处理）"
   receipt_line: "**{action}** — {target}"
   decided_by: "**审批人**: {decided_by}"
+  # B 类审批（人类决策 · 持久对象 + 事件）· Class-B approval (human decision)
+  b_request_signal: "⏳ 待人类放行 — story {story_id} / phase {phase}：{reason}"
+  b_decided_signal: "✅ 审批结果 {status} — story {story_id} / phase {phase}（编号 {approval_id}）"
+  b_knock_reason: "审批已决策 — 请接续 story {story_id} phase {phase} 的工作"
 story:
   not_found: "Story 不存在: {story_id}"
   engine_not_configured: "审批引擎未配置。Story 未删除。"
@@ -190,6 +200,20 @@ story:
   advance_rejected: "❌ 需求 {story_id}：推进被拒 —— {reason}"
   advance_all_done: "📋 需求 {story_id}：所有阶段已完成，可发起完成申请"
   completed: "✅ 需求 {story_id} 已完成"
+  # B 类审批工具返回 · Class-B approval tool returns (tools/story_approval.py)
+  approval_action_invalid: "未知的审批动作: {action}（可选: {valid}）"
+  approval_story_required: "申请放行时必须提供 story 编号"
+  approval_id_required: "批复时必须提供审批编号"
+  approval_decision_required: "批复时必须给出结论（可选: {valid}）"
+  approval_not_found: "审批记录不存在: {approval_id}"
+  approval_already_decided: "审批 {approval_id} 已经是 {status}，未做改动"
+  approval_requested: "⏳ 待人类放行 — story {story_id} / phase {phase}（编号 {approval_id}）。本轮就此结束，不再阻塞等待。"
+  approval_request_hint: "任务留在 story 上：任一会话下次运行都能从共享记忆游标读回，敲门信号只是加速。"
+  approval_decided: "✅ 审批 {approval_id} 结论: {status}"
+  approval_nothing_to_resume: "没有已批准待消费的审批，暂无可恢复任务"
+  approval_resumed: "▶️ 已恢复 — story {story_id} / phase {phase}（审批 {approval_id}）"
+  approval_resumed_count: "已消费并恢复 {count} 条审批"
+  approval_list_empty: "没有审批记录"
 todo:
   list_title: "📋 任务列表"
   list_empty: "📋 任务列表为空"

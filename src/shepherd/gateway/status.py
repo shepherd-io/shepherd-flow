@@ -86,6 +86,7 @@ TOOL_ICONS: dict[str, str] = {
     "story_advance": "📋",
     "story_complete": "✅",
     "story_archive": "🗂️",
+    "story_approval": "🔐",
     "todo": "📋",
 }
 
@@ -97,6 +98,12 @@ TOOL_ACTION_ICONS: dict[str, dict[str, str]] = {
         "create": "✨",
         "patch": "⬆️",
         "archive": "💾",
+    },
+    "story_approval": {
+        "request": "⏳",
+        "decide": "✅",
+        "resume": "▶️",
+        "list": "📋",
     },
 }
 

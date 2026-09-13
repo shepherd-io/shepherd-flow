@@ -182,6 +182,31 @@ def ensure_schema() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_sa_story ON story_approvals(story_id, status);
 
+        -- B 类审批（人类决策）· Class-B approval (human decision)
+        -- 判据：这件事能不能等。能等小时/天级 → 落这里（异步持久对象）；
+        -- 不能等（秒级危险动作）→ A 类 approval_requests（同步挂起 + 600s）。
+        -- ⚠️ 与 A 类的 approval_requests 物理分表，TTL 各自独立（B 类默认 72h）。
+        CREATE TABLE IF NOT EXISTS story_phase_approvals (
+            approval_id   TEXT PRIMARY KEY,
+            story_id      TEXT NOT NULL,
+            phase         TEXT NOT NULL DEFAULT '',      -- Phase ID 或阶段标题
+            action        TEXT NOT NULL DEFAULT 'phase.gate',
+            requested_by  TEXT NOT NULL DEFAULT '',      -- 发起方（会话 / 分身）
+            requested_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            status        TEXT NOT NULL DEFAULT 'pending',  -- pending|approved|rejected|expired
+            decided_by    TEXT NOT NULL DEFAULT '',
+            decided_at    TEXT,
+            ttl           INTEGER NOT NULL DEFAULT 259200,  -- 72h（人类决策节奏）
+            payload       TEXT NOT NULL DEFAULT '',      -- JSON 业务上下文（恢复执行用）
+            target_agent  TEXT NOT NULL DEFAULT '',      -- 应决策方（信号传递方向）
+            resume_agent  TEXT NOT NULL DEFAULT '',      -- 分身所属 agent（knock 方向）
+            consumed_by   TEXT NOT NULL DEFAULT '',      -- 恢复消费方（幂等）
+            consumed_at   TEXT,
+            FOREIGN KEY (story_id) REFERENCES flow_stories(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_spa_story ON story_phase_approvals(story_id, status);
+        CREATE INDEX IF NOT EXISTS idx_spa_status ON story_phase_approvals(status, requested_at);
+
         CREATE TABLE IF NOT EXISTS story_flow_bindings (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             story_id    TEXT NOT NULL,
@@ -702,12 +727,21 @@ def check_story_complete(story_id: str) -> tuple[bool, str, list[str]]:
 
 
 def refresh_phase_statuses(story_id: str) -> None:
-    """Auto-update phase statuses based on task completion."""
+    """Auto-update phase statuses based on task completion.
+
+    ⚠️ B 类审批保护 · Class-B approval guard:
+      ``awaiting_approval`` 的阶段**必须原样保留** —— 它在等人类决策（小时/天级），
+      不是「任务做完就该推进」。若在此被刷成 done/in_progress，
+      审批闸门会被绕过、下游阶段会被提前解锁（B 类审批的持久态就此丢失）。
+    """
     conn = _connect()
     phases = conn.execute(
-        "SELECT id FROM flow_phases WHERE story_id = ? ORDER BY sequence", (story_id,)
+        "SELECT id, status FROM flow_phases WHERE story_id = ? ORDER BY sequence", (story_id,)
     ).fetchall()
     for i, p in enumerate(phases):
+        if p["status"] == "awaiting_approval":
+            # 等人类决策中：不推进本阶段、也不解锁下一阶段（B 类审批态）
+            continue
         tasks = conn.execute(
             "SELECT id, status FROM flow_tasks WHERE phase_id = ?", (p["id"],)
         ).fetchall()
@@ -853,6 +887,8 @@ def delete_story(story_id: str) -> bool:
     conn.execute("DELETE FROM flow_phases WHERE story_id = ?", (story_id,))
     conn.execute("DELETE FROM flow_stories WHERE id = ?", (story_id,))
     conn.execute("DELETE FROM story_approvals WHERE story_id = ?", (story_id,))
+    # B 类审批对象随 Story 一起清（FK CASCADE 兜底，这里显式删以防 PRAGMA 未生效）
+    conn.execute("DELETE FROM story_phase_approvals WHERE story_id = ?", (story_id,))
     conn.commit()
     conn.close()
     return True
