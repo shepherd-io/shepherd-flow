@@ -243,10 +243,16 @@ def test_per_agent_limit_checked_before_global(env):
 # ── 验收 4 · 上限可配置（改配置即生效，无需改代码） ──────────────────
 
 def test_limits_are_not_hardcoded_constants(env):
-    """上限的单一真源是 ``config_loader.DEFAULT_CONFIG`` —— 模块里不另抄一份."""
-    assert AV.DEFAULT_AVATAR_LIMITS.to_dict() == dict(
-        config_loader.DEFAULT_CONFIG["flow"]["avatar"]
-    )
+    """上限的单一真源是 ``config_loader.DEFAULT_CONFIG`` —— 模块里不另抄一份.
+
+    ⚠️ 只比 **上限三元组**（``AV.CONFIG_KEYS``）：``flow.avatar`` 段里还有
+    功能开关 ``enabled``（设计文档「功能开关规范」），它不属于上限，
+    由 ``AV.load_enabled()`` 读、由 ``flow/avatar_lifecycle.py`` 消费。
+    """
+    assert AV.DEFAULT_AVATAR_LIMITS.to_dict() == {
+        key: config_loader.DEFAULT_CONFIG["flow"]["avatar"][key]
+        for key in AV.CONFIG_KEYS
+    }
     assert AV.DEFAULT_AVATAR_LIMITS.to_dict() == {
         "max_active_per_agent": 3,   # 附录 C.3 ④ 的推荐值
         "max_active_global": 12,     # = 4 本体 × 3

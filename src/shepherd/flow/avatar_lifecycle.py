@@ -68,6 +68,26 @@
   - ⚠️ 接线层失败**绝不阻断**上层业务（网关消息处理 / 会话封存）：
     治理层坏了不能让业务层停摆。但**必须记 ERROR 日志** —— 绝不静默。
 
+── 功能开关（本卡新增的「关」的路径）· Feature toggle ──
+
+  > 四层治理落地并接线后**没有关的路径** —— 重启网关即永久生效，
+  > 唯一的退出是回退代码（本身就是高风险动作）。
+  > **「能关掉」和「能修好」是两件事** —— 出事时你需要的是前者。
+
+  开关名 ``flow.avatar.enabled``（**默认开**）· 规范：
+  ``设计文档「功能开关规范」``
+
+  四个入口**各一个判断**，全部经 :func:`session_enabled`（会话级冻结）：
+
+    ① :func:`on_session_start`    —— 关闭 → 不登记（不分配号数 / 不入队）
+    ② :func:`on_session_end`      —— 关闭 → 无操作（**例外**：既有记录仍收尾）
+    ③ :func:`on_session_failed`   —— 复用 ② 的同一个判断（同一判断只写一遍）
+    ④ :func:`reclaim_orphans`     —— 关闭 → 跳过巡检（并在启动时**记一次日志**）
+
+  🔴 收尾例外（不是「少做一点」的反例，而是**清账**）：关闭**之后**遇到
+     **既有**未闭合记录仍要闭合 —— 不闭合 = 额度永久泄漏 → 系统静默停摆。
+     关闭**不制造**任何新数据（不写表 / 不分配 / 不占额度 / 不发信号）。
+
 ── 复用（不另起一套）· Reuse ──
 
   - 落库：**flow.db**（与 C1/C2/C3 同库，``flow/db.py::ensure_schema()`` 幂等自愈）
@@ -113,6 +133,7 @@ START_DEFERRED = "deferred"  # 超限：**不启动**（无号数）+ 任务入�
 START_EXISTING = "existing"  # 幂等：本会话已登记 / 额度判定为 noop → 不重复分配
 START_SKIPPED = "skipped"    # 缺 session_id / agent → 无法归属号数（记日志，不静默）
 START_ERROR = "error"        # 登记层异常（flow.db 不可用等）→ 记 ERROR，**不阻断上层**
+START_DISABLED = "disabled"  # 治理已关闭（flow.avatar.enabled=false）→ **完全不登记**
 
 
 # ── 返回结构 · Result ────────────────────────────────────────────────
@@ -153,6 +174,125 @@ class StartOutcome:
             "queue_id": getattr(self.queued, "id", 0) or 0,
             "note": self.note,
         }
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 功能开关 · Feature toggle —— ``flow.avatar.enabled``（默认开）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 规范: ``设计文档「功能开关规范」`` §二
+#
+# 为什么治理层必须有「关」的路径（本卡的存在理由）:
+#   avatar 四层落地并接线后**没有关的路径** —— 重启网关即永久生效，
+#   唯一的退出是回退代码 + 重新部署（本身就是高风险动作）。
+#   > 「能关掉」和「能修好」是两件事。出事时你需要的是前者 ——
+#   > 因为它**不需要先搞懂原因**。
+#
+# 🔴 关闭语义 = **完全回到接线前**（§二④）—— 不是「少做一点」:
+#     不写 ``avatar_incarnations`` / ``avatar_queue``、不分配号数、不占额度、
+#     不发信号 —— 等价于 C1/C2/C3 那段代码不存在。
+#     ⚠️ 唯一的例外是「**收尾**」：关闭**之后**遇到**既有**未闭合记录，
+#        仍要把它闭合（见 :func:`_end_targets`）。理由：
+#        不收尾 = 额度**永久泄漏** → 整个分身系统静默停摆
+#        （本模块存在的理由就是防这个）。**收尾不是功能，是清账。**
+#
+# 🔴 读取时机 = **每个会话读一次**（§二⑤）:
+#     变更对**新会话**生效；**进行中的会话不中途改变行为** ——
+#     否则同一个会话会前半段在治理内、后半段在治理外，那是最难查的一类数据。
+#     实现：某会话第一次求值时把开关**冻结**在内存里（:data:`_TOGGLE_FREEZE`），
+#     该会话的**所有入口**此后一律用冻结值，不再重读配置。
+
+#: 会话级开关冻结 · Per-session frozen toggle，键 = ``(agent, session_id)``。
+#: 为什么键里带 ``agent``：开关**按本体**可被 Profile 层覆盖（灰度），
+#: 同一会话在共享模式下可能承载多个本体 —— 冻结也必须按本体分别冻结。
+_TOGGLE_FREEZE: dict[tuple[str, str], bool] = {}
+
+#: 冻结表上限（防长跑网关内存无限增长）· 超限时丢**最早**的 1/4，
+#: 不整表清空：清空会让**正在跑的会话**全部掉出冻结（§二⑤ 立刻被破坏）。
+_TOGGLE_FREEZE_MAX = 4096
+
+
+def clear_toggle_freeze() -> None:
+    """清空会话级开关冻结（**仅供测试 / 诊断**）· Drop the per-session freeze.
+
+    生产路径**不需要**调用它：新会话天然重新求值，配置变更对新会话即刻生效。
+    单测需要它 —— 会话 id 会跨用例复用，残留冻结会污染下一个用例。
+    """
+    _TOGGLE_FREEZE.clear()
+
+
+def _remember_toggle(key: tuple[str, str], enabled: bool) -> None:
+    if len(_TOGGLE_FREEZE) >= _TOGGLE_FREEZE_MAX:
+        for stale in list(_TOGGLE_FREEZE)[: _TOGGLE_FREEZE_MAX // 4]:
+            _TOGGLE_FREEZE.pop(stale, None)
+    _TOGGLE_FREEZE[key] = enabled
+
+
+def read_toggle(agent: str = "") -> bool:
+    """读当前开关（**不缓存**）· Read the toggle as of now.
+
+    🔴 读失败**不静默、也不擅自关闭**：按**默认（开）**继续，并记 ERROR。
+       依据 §二③「**只有显式 ``false`` 才关闭**」—— 配置读不到 ≠ 显式关闭；
+       若把「读不到」当成关闭，一个无关的 YAML 语法错就会**静默停掉治理**，
+       而没人会知道（正是本设计最恨的那种失败）。
+
+    Returns:
+        生效的布尔值（读失败 → ``True`` + ERROR 日志）。
+    """
+    try:
+        return bool(_avatar.load_enabled(agent))
+    except Exception as exc:  # noqa: BLE001 - 治理层不许把配置错误变成业务中断
+        logger.error(
+            "avatar lifecycle: 读不到开关 %s (agent=%s): %s — 按默认（开）继续",
+            _avatar.FEATURE_FLAG_PATH, agent or "*", exc,
+        )
+        return True
+
+
+def session_enabled(session_id: str, agent: str) -> bool:
+    """本会话 × 本体的治理开关（**首次求值即冻结**）· Frozen per-session toggle.
+
+    这是「§二⑤ 每个会话读一次」的唯一实现点：四个入口都经它取开关，
+    因此**同一个会话**无论被调用多少次（每条消息都会走创建路径），
+    拿到的永远是**第一次**读到的那一个值。
+
+    冻结边界 —— 进程重启后冻结表为空，此时按**当前**配置重新冻结。
+    此时可能出现的唯一偏差是「重启前登记的记录，重启后开关已被关掉」；
+    该情形由 :func:`_end_targets` 的**收尾**兜住（不会泄漏额度）。
+    """
+    key = ((agent or "").strip(), (session_id or "").strip())
+    if key in _TOGGLE_FREEZE:
+        return _TOGGLE_FREEZE[key]
+    enabled = read_toggle(key[0])
+    _remember_toggle(key, enabled)
+    return enabled
+
+
+def _end_targets(session_id: str, agent: str) -> tuple[bool, list[Any]]:
+    """结束路径的**共用判断**（四个入口同一个判断，不各写一套）.
+
+    返回 ``(是否继续, 该会话未闭合的分身)``。规则：
+
+      - **开启** → 继续（该结束的照常结束）
+      - **关闭** → **只收尾**：该会话**已有**未闭合记录（说明它是在开启期登记的，
+        或进程重启后冻结丢失）→ 继续闭合，并**明确记日志**；
+        没有任何记录 → 不继续（回到接线前：不分配、不入队、不发信号）
+
+    🔴 为什么关闭时还要收尾：不收尾 = 记录永远 ``ended_at IS NULL`` =
+       额度**永久泄漏** → 分身系统静默停摆。**绝不为「开关的纯粹性」
+       牺牲额度不变量** —— 收尾不制造新数据，只是清账。
+    """
+    targets = open_incarnations(session_id, agent=agent)
+    if session_enabled(session_id, agent):
+        return True, targets
+    if targets:
+        logger.info(
+            "avatar lifecycle: %s=false，但会话 %s 尚有 %s 个未闭合分身 → **收尾闭合**"
+            "（关闭不制造新数据，但必须清账：不清就是额度永久泄漏）",
+            _avatar.FEATURE_FLAG_PATH, session_id, len(targets),
+        )
+        return True, targets
+    return False, targets
 
 
 # ── 读 · Queries（唯一口径：``session_id`` 反查未闭合记录） ──────────
@@ -272,6 +412,22 @@ def on_session_start(
         return StartOutcome(
             session_id=session_id, agent=agent, outcome=START_SKIPPED,
             note="missing session_id or agent",
+        )
+
+    # ── ② 开关判断（四个入口各一个判断 · 此处 = 创建路径）──────────────
+    # §二④ 关闭 = **完全回到接线前**：不写 avatar_incarnations / 不分配号数 /
+    # 不占额度 / 不发信号 —— 等价于 C1/C2 那段代码不存在。
+    # §二⑤ 每个会话读一次 → 一律经 :func:`session_enabled`（首次求值即冻结）。
+    # ⚠️ 关闭时**连库都不读**（不调 open_incarnations）——「回到接线前」的字面语义。
+    if not session_enabled(session_id, agent):
+        logger.info(
+            "avatar lifecycle: %s=false → 会话 %s（本体 %s）**不登记分身**："
+            "不分配号数 / 不入队 / 不占额度 / 不发信号（等于接线前）",
+            _avatar.FEATURE_FLAG_PATH, session_id, agent,
+        )
+        return StartOutcome(
+            session_id=session_id, agent=agent, outcome=START_DISABLED,
+            note=f"{_avatar.FEATURE_FLAG_PATH}=false",
         )
 
     try:
@@ -398,6 +554,18 @@ def on_session_end(
     if not session_id:
         return []
 
+    # ── ② 开关判断（四个入口各一个判断 · 此处 = 结束路径）──────────────
+    # 关闭 = 回到接线前（不做事）；**唯一例外**是该会话还有未闭合记录 →
+    # 收尾闭合它（否则记录永远开着 = 额度永久泄漏 · 见 :func:`_end_targets`）。
+    # 判断只写一遍（``_end_targets``）：失败回收 / 挂起 / 正常完成三条路径共用。
+    proceed, targets = _end_targets(session_id, agent)
+    if not proceed:
+        logger.info(
+            "avatar lifecycle: %s=false 且会话 %s 无未闭合分身 → 无操作（等于接线前）",
+            _avatar.FEATURE_FLAG_PATH, session_id,
+        )
+        return []
+
     resolved_mode = mode or _mode_for_story(story_id)
     if resolved_mode not in _aq.VALID_END_MODES:
         logger.error(
@@ -414,7 +582,8 @@ def on_session_end(
     if cancel_waiting:
         _cancel_waiting(session_id, agent=agent, reason=resolved_reason)
 
-    targets = open_incarnations(session_id, agent=agent)
+    # ``targets`` 已在开关判断（:func:`_end_targets`）里取好 —— 同一次查询，
+    # 不重复读库（也保证「判断用的那批记录」与「结束的那批记录」是同一批）。
     outcomes: list[Any] = []
     for incarnation in targets:
         outcomes.append(
@@ -452,6 +621,11 @@ def on_session_failed(
 
     ⚠️ 语义上它**不是**「挂起」：异常结束的分身**不会**回来接着做，
     所以不能占挂起上限（否则挂起池会被崩溃残留灌满）。
+
+    ⚠️ **开关判断**：本函数**不自己再判一遍**，直接复用 :func:`on_session_end`
+    的同一个判断（:func:`_end_targets`）—— **同一个判断只写一遍**
+    （这个系统反复出现的病就是「每个功能自己发明一套」）。
+    关闭时同样只**收尾**既有记录，绝不制造新数据。
     """
     return on_session_end(
         session_id, agent=agent, story_id=story_id, mode=MODE_RELEASE,
@@ -483,6 +657,11 @@ def reclaim_orphans(
     **不越层去读 gateway 的 ``sessions`` 表** —— 那是另一层的事实。
     判定失败（抛异常）时**跳过该条**：宁可漏判，也不误杀一个还活着的分身。
 
+    ⚠️ **已知边界（开关=关时）**：关闭时本函数**直接跳过**（§二④ 回到接线前）。
+    因此关闭**之前**遗留的孤儿不会被清掉；它们不影响关闭状态（关闭不写不读），
+    会在开关**重新打开**后的第一次巡检里被回收。
+    要与「接线前」严格一致，就必须连巡检都不做 —— 这是 §二④ 的直接后果。
+
     Args:
         is_session_open: ``(session_id) -> bool``；**必需**，缺省（None）→ 什么都不做
         agent: 限定本体（空 = 全部本体）
@@ -494,6 +673,23 @@ def reclaim_orphans(
     Returns:
         被回收分身的 ``EndOutcome`` 列表（无孤儿 → 空列表）。
     """
+    agent = (agent or "").strip()
+
+    # ── ② 开关判断（四个入口各一个判断 · 此处 = 启动巡检）──────────────
+    # ⑥ **绝不静默**：启动时记一次开关状态 —— 关掉了必须能从日志里看出来，
+    #    否则「为什么这条会话没有分身号」永远查不出来。
+    if not read_toggle(agent):
+        logger.info(
+            "avatar lifecycle: reclaim_orphans — %s=false → **跳过巡检**"
+            "（回到接线前：不读分身表、不释放、不发信号）",
+            _avatar.FEATURE_FLAG_PATH,
+        )
+        return []
+    logger.info(
+        "avatar lifecycle: reclaim_orphans — %s=true（agent=%s）→ 巡检开始",
+        _avatar.FEATURE_FLAG_PATH, agent or "*",
+    )
+
     if is_session_open is None:
         logger.debug("avatar lifecycle: reclaim_orphans skipped (no session predicate)")
         return []

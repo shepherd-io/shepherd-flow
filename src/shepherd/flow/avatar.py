@@ -153,6 +153,11 @@ CONFIG_SECTION = "flow"
 CONFIG_SUBSECTION = "avatar"
 CONFIG_KEYS = ("max_active_per_agent", "max_active_global", "max_suspended")
 
+# 功能开关路径（唯一真源 = config_loader.DEFAULT_CONFIG，见其注释）
+# 命名规范 ``<域>.<功能>.enabled`` · 规范：设计文档「功能开关规范」§二①②
+CONFIG_ENABLED_KEY = "enabled"
+FEATURE_FLAG_PATH = f"{CONFIG_SECTION}.{CONFIG_SUBSECTION}.{CONFIG_ENABLED_KEY}"
+
 
 # ── 数据类 · Data class ──────────────────────────────────────────────
 
@@ -832,6 +837,37 @@ def load_limits(agent: str = "") -> AvatarLimits:
         max_active_global=instance.max_active_global,
         max_suspended=profile.max_suspended,
     )
+
+
+def load_enabled(agent: str = "") -> bool:
+    """读出生效的分身治理**开关**（只读查询 · 当前开关状态）· Effective toggle.
+
+    层级 · Layers（与 :func:`load_limits` **同口径**，不另起一套）:
+
+      - ``agent`` 为空 → **实例层**：``DEFAULT_CONFIG`` + 可选 ``defaults.yaml``
+        + ``shared.yaml``
+      - ``agent`` 非空 → 实例层 + ``profiles/<agent>/profile.yaml`` 覆盖
+
+    🔴 **开关与上限的差别（别照抄 load_limits 的例外）**：``enabled`` **允许**
+    Profile 层覆盖 —— 这**正是灰度**的实现方式（「要灰度就用 Profile 层按本体覆盖」，
+    设计文档「功能开关规范」§三）。因此这里**没有**「全局项不得被 Profile 改写」
+    那种例外。
+
+    🔴 **默认开**：只有**显式** ``false`` 才关闭（缺失 / ``null`` 不算关闭）。
+       理由 —— 开关的价值在「出事能关」，不在「平时默认藏起来」；而
+       「默认关」造成的是**不可发现的缺失**（用户不知道自己缺这个功能）。
+
+    ⚠️ **不缓存**：与 :func:`load_limits` 一致，读的是「此刻的事实」。
+       但**消费方**（``flow/avatar_lifecycle.py``）按规范 §二⑤ 做到
+       「**每个会话读一次**」—— 变更只对新会话生效，进行中的会话行为不变。
+
+    Returns:
+        生效的布尔值。
+
+    Raises:
+        ValueError: 开关未声明 / 值不是布尔（报错而不是静默换一个状态）
+    """
+    return _config_loader.load_feature_flag(FEATURE_FLAG_PATH, agent=agent)
 
 
 @dataclass

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 from copy import deepcopy
+from typing import Any
 
 import yaml
 
@@ -134,11 +135,21 @@ DEFAULT_CONFIG: dict = {
     # 覆盖层级：flow.avatar.max_active_per_agent / max_suspended 走「实例 → Profile」；
     #          max_active_global 是**全局**语义，只在实例层生效（单本体不得改写全局）。
     # 依据：设计文档「本体身份与号数」附录 C.2 / C.3
+    # ── 功能开关 · Feature flags（``<域>.<功能>.enabled``）──
+    # 🔴 开关的**唯一**目的是「上线保险」：功能出问题时**一键退出**，
+    #    而不必回退代码（回退本身是高风险动作）。
+    #    默认值**只写在这里**（单一真源）—— 消费方一律经
+    #    ``load_feature_flag()`` 读取，**代码里不得再抄一份默认值**。
+    #    关闭语义 = **完全回到接线前**（不写表 / 不分配 / 不占额度 / 不发信号）。
+    # 规范：设计文档「功能开关规范」§二（命名 / 默认 / 关闭语义 / 读取时机）
     "flow": {
         "avatar": {
             "max_active_per_agent": 3,   # 每本体**活跃**分身上限（挂起态不占）
             "max_active_global": 12,     # 全局活跃分身上限（跨本体合计，= 4 本体 × 3）
             "max_suspended": 20,         # 每本体**挂起**分身上限（另设，防无限堆积）
+            # 分身（具现）治理总开关 · Master toggle for avatar governance.
+            # 默认**开**：只有**显式** ``false`` 才关闭（缺失 / null ≠ 关闭）。
+            "enabled": True,
         },
     },
 }
@@ -246,6 +257,92 @@ def load_defaults(base_dir: str | None = None) -> dict:
     if file_defaults:
         merged = _deep_merge(merged, file_defaults)
     return merged
+
+
+# ── 功能开关 · Feature flags ─────────────────────────────────────────
+#
+# 🔴 **一个统一入口，不是一套框架**（设计文档「功能开关规范」§三）:
+#    以后新功能需要开关时，**从同一入口取**（``load_feature_flag``），
+#    不再各造一套 —— 这个系统反复出现的病就是「每个功能自己发明一套」。
+#
+# 命名 · Naming: ``<域>.<功能>.enabled``（点分路径），本次第一个使用者 =
+# ``flow.avatar.enabled``。
+# 默认值 · Default: **只**写在 :data:`DEFAULT_CONFIG`（单一真源）。
+# 层级 · Layers: 实例层 = 全局默认；Profile 层 = 按本体覆盖 → **天然支持灰度**。
+
+class _Missing:
+    """点分路径查不到时的哨兵（与「值为 null」区分开）."""
+
+    def __repr__(self) -> str:  # pragma: no cover - 仅用于报错文案
+        return "<missing>"
+
+
+_MISSING = _Missing()
+
+
+def _lookup_dotted(data: Any, dotted: str) -> Any:
+    """按 ``a.b.c`` 取值；任一段缺失 / 中途不是 dict → ``_MISSING``."""
+    current: Any = data
+    for segment in dotted.split("."):
+        if not isinstance(current, dict) or segment not in current:
+            return _MISSING
+        current = current[segment]
+    return current
+
+
+def load_feature_flag(
+    path: str,
+    *,
+    agent: str = "",
+    base_dir: str | None = None,
+) -> bool:
+    """功能开关**统一入口** · The single feature-flag entry point（只读查询）.
+
+    Args:
+        path: 点分路径 ``<域>.<功能>.enabled``（如 ``flow.avatar.enabled``）
+        agent: 空 = **实例层**（全局默认）；非空 = 实例层 + 该 Profile 覆盖
+            （→ 灰度：先只对一只羊关掉 / 打开）
+        base_dir: 配置根覆盖（缺省 ``SHEPHERD_HOME`` / ``~/.shepherd``）
+
+    Returns:
+        生效的布尔值。**默认值来自 :data:`DEFAULT_CONFIG`** —— 本函数不另抄一份。
+
+    Raises:
+        ValueError: 开关**未在 DEFAULT_CONFIG 里声明**，或值不是布尔。
+            刻意**报错而不静默回退**：拼错的名字（或 ``"false"`` 这种字符串）
+            若被默默当成某个值，实际生效的就是**另一个开关状态** ——
+            这正是本设计要消灭的那类静默失败（对照 ``avatar._limits_from_config``）。
+
+    ⚠️ 环境变量覆盖（``SHEPHERD_OVERRIDE_*``）只作用于 Profile 层合并
+        （与 :func:`load_profile_config` 既有行为一致）：例如
+        ``SHEPHERD_OVERRIDE_FLOW_AVATAR_ENABLED=false`` 在 ``agent`` 非空时生效。
+    """
+    dotted = (path or "").strip()
+    if not dotted:
+        raise ValueError("load_feature_flag: empty flag path")
+
+    instance = load_instance_config(base_dir)
+    merged = instance
+
+    agent = (agent or "").strip()
+    if agent:
+        try:
+            merged = load_profile_config(agent, base_dir)
+        except FileNotFoundError:
+            # 未注册的本体（测试 / 临时 agent）→ 实例层（不假装有 Profile 覆盖）
+            merged = instance
+
+    raw = _lookup_dotted(merged, dotted)
+    if raw is _MISSING or raw is None:
+        raise ValueError(
+            f"feature flag {dotted!r} is not declared in DEFAULT_CONFIG "
+            f"(config_loader) — 开关必须先在单一真源里声明"
+        )
+    if not isinstance(raw, bool):
+        raise ValueError(
+            f"feature flag {dotted!r} must be a bool (true/false), got {raw!r}"
+        )
+    return raw
 
 
 # ── 深度合并 ──
