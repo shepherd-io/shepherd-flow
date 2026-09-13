@@ -237,7 +237,9 @@ def ensure_schema() -> None:
         --   ① 号数 = **实例标识**（唯一、单调递增、用完即弃、不复用），不是「槽位号」
         --   ② 归属可追溯：{本体 agent, 号数, Story, 起止时间} → 供记忆回流指认来源
         --   ③ 本体永远无号，分身永远有号（「有号」本身即表示「这是一次性的」）
-        -- ⚠️ 本表**只**管标识与归属：并发额度 / 挂起语义 / 排队是 C2 / C3 的范围。
+        -- C2 补入：state 生命周期列（active | suspended | released）——
+        --   **挂起 = 一条记录，不是一个活着的进程**（冻结不占资源）；
+        --   额度判定看 state：活跃占并发额度，挂起不占（但另设上限）。
         -- 🔴 UNIQUE(agent, number) 不是装饰：并发申请不得重号靠**数据库约束**保证。
         -- ⚠️ 故意**不设** FK 到 flow_stories：归属记录必须比 Story 活得久 ——
         --    记忆回流要指认「这条经验是哪一次分身产生的」，Story 删了归属仍在。
@@ -249,6 +251,7 @@ def ensure_schema() -> None:
             session_id    TEXT NOT NULL DEFAULT '',      -- 具现 · 会话（sessions.id 口径）
             scope         TEXT NOT NULL DEFAULT 'internal', -- internal | flute（沿用 016 词汇）
             flute_conv_id TEXT NOT NULL DEFAULT '',      -- 跨体系协作时的 flute conversation id
+            state         TEXT NOT NULL DEFAULT 'active', -- active | suspended | released
             started_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             ended_at      TEXT,                          -- NULL = 在用（起止时间 · 止）
             end_reason    TEXT NOT NULL DEFAULT '',      -- released | failed | ...（空 = 未结束）
@@ -261,8 +264,43 @@ def ensure_schema() -> None:
     _ensure_story_content_column(conn)
     _ensure_story_archived_at_column(conn)
     _ensure_story_trigger_columns(conn)
+    _ensure_avatar_state_column(conn)
+    # ⚠️ 索引必须建在**补列之后**：老库（C1 建的表）此刻刚拿到 state 列，
+    #    把它写进上面的 executescript 会在老库上炸（no such column: state）——
+    #    `CREATE TABLE IF NOT EXISTS` 不会补列，索引语句却会立刻引用它。
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_av_state ON avatar_incarnations(agent, state, ended_at)"
+    )
     conn.commit()
     conn.close()
+
+
+def _ensure_avatar_state_column(conn: sqlite3.Connection) -> None:
+    """幂等迁移：为 avatar_incarnations 补 ``state`` 生命周期列（C2）。
+
+    与 ``_ensure_story_content_column`` 同模式：新库由 CREATE TABLE 直接带列；
+    旧库（C1 建的表）PRAGMA table_info 检测后 ALTER TABLE ADD COLUMN 补齐。
+
+    ⚠️ 补列同时**回填终态**：C1 的行没有 state 列，ADD COLUMN 会把它们一律置为
+    默认 'active' —— 那些**已经记了「止」**（``ended_at`` 非空）的历史行因此会被
+    误算成「活跃」，把并发额度凭空占满。回填把这类行的 state 纠正为 'released'，
+    使 ``state='released' ⟺ ended_at IS NOT NULL`` 这条不变式在迁移后立即成立。
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(avatar_incarnations)")}
+    if not cols:
+        return  # 表尚未创建（CREATE TABLE IF NOT EXISTS 在前，正常不会走到这里）
+    if "state" not in cols:
+        conn.execute(
+            "ALTER TABLE avatar_incarnations ADD COLUMN state TEXT NOT NULL DEFAULT 'active'"
+        )
+        # 回填**只在刚补列时**做：ADD COLUMN 把这批老行一律置成 'active'，
+        # 其中有「止」的那些必须纠正回 'released'。
+        # （不回填老库的既有 state 列：ensure_schema 会被**每次读**调用，
+        #   无条件 UPDATE 等于让只读路径每次都抢写锁 —— 不必要，也有风险。）
+        conn.execute(
+            "UPDATE avatar_incarnations SET state = 'released' "
+            "WHERE ended_at IS NOT NULL AND state != 'released'"
+        )
 
 
 def _ensure_story_trigger_columns(conn: sqlite3.Connection) -> None:

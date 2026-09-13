@@ -271,3 +271,12 @@ story_flow_bind:
   bound: "已绑定流程 {flow}：按模板新建 {count} 个阶段"
   no_template: "已绑定流程 {flow}，但该流程没有阶段模板：需要人工建阶段"
   reason_default: "智能体显式绑定"
+# 分身（具现）额度与挂起告警 · Avatar quotas & suspension alerts (flow/avatar.py)
+# 🔴 超限行为是「回队列等待（延后但不丢）」，所以文案里**不许出现「拒绝」**：
+#    拒绝 = 丢任务，正是这一整轮在修的病。
+avatar:
+  reason_active_per_agent: "本体活跃分身上限已达（{count}/{limit}）"
+  reason_active_global: "全局活跃分身上限已达（{count}/{limit}）"
+  reason_suspended: "挂起分身上限已达（{count}/{limit}）"
+  reason_unknown: "额度不足"
+  signal_deferred: "⏸ 分身未启动（额度已满）：本体 {agent} · 动作 {action} #{number} —— {reason}；任务回队列等待（延后但不丢，释放一个分身即拉起队列头）"

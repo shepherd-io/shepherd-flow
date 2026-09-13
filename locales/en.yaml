@@ -271,3 +271,12 @@ story_flow_bind:
   bound: "bound to {flow} - created {count} phase(s) from the template"
   no_template: "bound to {flow}, but the flow has no phase template (phases must be created manually)"
   reason_default: "explicit agent binding"
+# Avatar quotas & suspension alerts (flow/avatar.py)
+# Over-limit is always "back to the queue (deferred, never dropped)" - so the copy
+# must never say "rejected": rejection means dropping the task.
+avatar:
+  reason_active_per_agent: "per-agent active avatar limit reached ({count}/{limit})"
+  reason_active_global: "global active avatar limit reached ({count}/{limit})"
+  reason_suspended: "suspended avatar limit reached ({count}/{limit})"
+  reason_unknown: "quota exhausted"
+  signal_deferred: "⏸ Avatar not started (quota full): host {agent} - action {action} #{number} - {reason}; the task goes back to the queue (deferred, not dropped - releasing one avatar pulls the queue head)"

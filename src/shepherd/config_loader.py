@@ -126,6 +126,21 @@ DEFAULT_CONFIG: dict = {
     "agent": {
         "tool_use_enforcement": "auto",
     },
+    # ── 分身（具现）并发额度 · Avatar incarnation quotas ──
+    # 🔴 上限**不是**拍脑袋的产物 —— 它是公理「单上下文单线程」在资源维度上的
+    #    必然推论；**拍脑袋的只是「那个数字」**。因此数字必须是**可调项**：
+    #    这里是唯一的内置默认源，实例层（shared.yaml / defaults.yaml）与
+    #    Profile 层（profiles/<id>/profile.yaml）都可覆盖，**代码里不得再抄一份**。
+    # 覆盖层级：flow.avatar.max_active_per_agent / max_suspended 走「实例 → Profile」；
+    #          max_active_global 是**全局**语义，只在实例层生效（单本体不得改写全局）。
+    # 依据：设计文档「本体身份与号数」附录 C.2 / C.3
+    "flow": {
+        "avatar": {
+            "max_active_per_agent": 3,   # 每本体**活跃**分身上限（挂起态不占）
+            "max_active_global": 12,     # 全局活跃分身上限（跨本体合计，= 4 本体 × 3）
+            "max_suspended": 20,         # 每本体**挂起**分身上限（另设，防无限堆积）
+        },
+    },
 }
 
 
@@ -152,11 +167,20 @@ def _load_defaults_file(base: str) -> dict:
 
 # ── 公开 API ──
 
-def load_profile_config(profile_id: str, base_dir: str | None = None) -> dict:
-    """四层合并加载 Profile 配置（内置默认 + 可选 defaults.yaml + shared + profile）。
+def load_instance_config(base_dir: str | None = None) -> dict:
+    """实例级配置（**不含** Profile 覆盖层）· Instance-level config (no profile layer).
 
-    返回合并后的完整配置 dict。
-    异常: FileNotFoundError (profile.yaml 不存在)
+    层级 · Layers:
+      Layer 0: ``DEFAULT_CONFIG``                 （代码内置默认）
+      Layer 1: ``~/.shepherd/defaults.yaml``      （可选文件覆盖，兼容旧实例）
+      Layer 2: ``~/.shepherd/shared.yaml``        （实例共享配置）
+
+    ⚠️ 存在的理由：**全局语义**的配置项（如 ``flow.avatar.max_active_global``）
+    必须能在**不读任何单个 Profile** 的前提下求值 —— 否则「全局上限」会被
+    某个 Profile 的覆盖层悄悄改写，语义立刻就错了。
+
+    环境变量覆盖（``SHEPHERD_OVERRIDE_*``）不在此层应用：它由
+    :func:`load_profile_config` 在 Profile 合并之后统一应用（保持既有行为）。
     """
     base = _resolve_base_dir(base_dir)
 
@@ -174,6 +198,21 @@ def load_profile_config(profile_id: str, base_dir: str | None = None) -> dict:
         with open(shared_path, "r") as f:
             shared_config = yaml.safe_load(f) or {}
         merged = _deep_merge(merged, shared_config)
+
+    return merged
+
+
+def load_profile_config(profile_id: str, base_dir: str | None = None) -> dict:
+    """四层合并加载 Profile 配置（内置默认 + 可选 defaults.yaml + shared + profile）。
+
+    返回合并后的完整配置 dict。
+    异常: FileNotFoundError (profile.yaml 不存在)
+    """
+    base = _resolve_base_dir(base_dir)
+
+    # Layer 0-2: 实例层（内置默认 + 可选 defaults.yaml + shared）—— 与
+    # load_instance_config 同一实现，避免两份「实例层」定义各自漂移。
+    merged = load_instance_config(base)
 
     # Layer 3: Profile 覆盖
     profile_config_path = os.path.join(base, "profiles", profile_id, "profile.yaml")
