@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+
 import pytest
 
 from shepherd.tools.registry import ToolRegistry
@@ -16,6 +18,33 @@ def _isolate_audit_db(tmp_path, monkeypatch):
         str(tmp_path / "audit-test" / "audit.db"),
     )
     yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_flow_db(tmp_path, monkeypatch):
+    """Point flow.db at a temp file so tests never touch production
+    ~/.shepherd/data/flow.db.
+
+    Why this is autouse: the gateway wires avatar (incarnation) lifecycle into
+    the session create/end paths, and that state lives in flow.db. Any test
+    that drives ``GatewayCore``/``SessionManager`` would otherwise write
+    incarnation rows into the real instance database.
+
+    ⚠️ Two distinct module objects can exist for the same file
+    (``shepherd.flow.db`` via src/ on sys.path, ``src.shepherd.flow.db`` via the
+    repo root) — patch both, since ``avatar._connect`` reads ``DB_PATH`` at call
+    time either way. Tests that want their own flow.db still win: they
+    monkeypatch the same attributes afterwards.
+    """
+    flow_path = str(tmp_path / "flow-test.db")
+    for name in ("shepherd.flow.db", "src.shepherd.flow.db"):
+        try:
+            module = importlib.import_module(name)
+        except Exception:  # pragma: no cover - the src.* alias is optional
+            continue
+        monkeypatch.setattr(module, "DB_PATH", flow_path)
+        monkeypatch.setattr(module, "FLOW_DB_PATH", flow_path)
+    yield flow_path
 
 
 @pytest.fixture

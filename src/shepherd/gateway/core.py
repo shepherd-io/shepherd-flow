@@ -440,6 +440,9 @@ class SessionManager:
         logger.info(
             "SessionManager: sealed session %s (reason=%s)", record.session_id, reason
         )
+        # 分身结束（① 正常完成 / ② 挂起 / ③ 失败回收 三条结束路径的统一出口）
+        # Avatar end — the single exit for all three end paths.
+        self._end_avatar_incarnation(record.session_id, reason=reason or "")
 
     def _mark_sealed_in_db(
         self, conn: sqlite3.Connection, session_id: str, reason: Optional[str]
@@ -454,6 +457,62 @@ class SessionManager:
             conn.execute(
                 "UPDATE sessions SET ended_at = datetime('now','localtime') WHERE id = ?",
                 (session_id,),
+            )
+
+    # ── 分身（具现）接线 · Avatar (incarnation) wiring ────────────────
+    # 会话 = 具现（C1 口径）：创建 → C2 acquire（超限则 C3 入队）；结束 → C3 end_incarnation。
+    # ⚠️ 接线层失败**绝不阻断**会话封存：分身额度是治理层，网关是业务层 ——
+    #    治理层坏了不能让业务层停摆；但必须记 ERROR（**绝不静默**）。
+    # Avatar wiring must never break session sealing. Failures are logged loudly.
+
+    def session_story_id(self, session_id: str) -> str:
+        """该会话当前绑定的 Story（最近一条未解绑；无 → 空串）.
+
+        「脉络」= ``story_id`` —— 分身归属与「挂起判据」都要用它
+        （未决 B 类审批挂在 **Story** 上，不在会话上）。
+        """
+        try:
+            rows = self.list_stories_for_session(session_id)
+        except Exception:  # noqa: BLE001 - 归属查询失败只降级为「无脉络」
+            return ""
+        for row in reversed(rows):
+            if not row.get("unbound_at"):
+                return str(row.get("story_id") or "")
+        return ""
+
+    def is_session_open(self, session_id: str) -> bool:
+        """会话是否仍未结束（不存在 / 无持久化 → False）· 额度泄漏自检用."""
+        if not session_id or not self.db_path:
+            return False
+        with self._db_connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE id = ? AND ended_at IS NULL",
+                (session_id,),
+            ).fetchone()
+        return row is not None
+
+    def _end_avatar_incarnation(self, session_id: str, *, reason: str = "") -> None:
+        """会话结束 → 分身结束（三条结束路径都走这里）· End the session's incarnations.
+
+        挂起判定交给接线层（该会话所属 Story 上有未决 B 类审批 → 挂起，让出活跃额度），
+        本方法只负责「拿得到 agent / story」与「失败不阻断」。
+        """
+        if not session_id:
+            return
+        try:
+            from shepherd.flow import avatar_lifecycle as avatar_lifecycle
+
+            avatar_lifecycle.on_session_end(
+                session_id,
+                agent=self.get_session_profile_id(session_id) or "",
+                story_id=self.session_story_id(session_id),
+                reason=reason or "",
+                note=reason or "",
+            )
+        except Exception as exc:  # noqa: BLE001 - 治理层失败不阻断业务层
+            logger.error(
+                "SessionManager: avatar end wiring failed (session=%s reason=%s): %s",
+                session_id, reason or "-", exc,
             )
 
     # ── API ────────────────────────────────────
@@ -520,12 +579,25 @@ class SessionManager:
                 return session_id
             # No recoverable session — seal any stale unsealed sessions for
             # this user so they don't linger forever (and can't be mis-revived).
+            # ③ 失败回收：这些是**崩溃 / OOM 后被遗弃的具现**（没有人走到结束路径）
+            # → 它们的分身必须释放，否则额度会被永久占满、整个分身系统静默停摆。
+            # Failure recovery: abandoned incarnations must release their quota.
+            abandoned: list[str] = []
             with self._db_connect() as conn:
+                abandoned = [
+                    row["id"]
+                    for row in conn.execute(
+                        "SELECT id FROM sessions WHERE user_id = ? AND ended_at IS NULL",
+                        (user_id,),
+                    ).fetchall()
+                ]
                 conn.execute(
                     "UPDATE sessions SET ended_at = datetime('now','localtime') "
                     "WHERE user_id = ? AND ended_at IS NULL",
                     (user_id,),
                 )
+            for stale_id in abandoned:
+                self._end_avatar_incarnation(stale_id, reason="recovered")
 
         # 3. Create new session
         session_id = str(uuid.uuid4())
@@ -756,6 +828,11 @@ class SessionManager:
                 "SessionManager: force-ended session %s (reason=%s)",
                 sealed_id, end_reason,
             )
+
+        # 分身结束：`/new`、story 切换、模型建议都是「具现结束」事件
+        # Avatar end — explicit session end is also an incarnation end event.
+        if sealed_id is not None:
+            self._end_avatar_incarnation(sealed_id, reason=end_reason)
 
         # 血缘标记：主动割裂 → 下次开新 root；自然延续（record 存在）→ 记忆可继承 root。
         # Lineage markers: deliberate break → next session opens a new root;
@@ -1533,6 +1610,45 @@ class GatewayCore:
             )
         return results
 
+    # ── 分身（具现）接线 · Avatar (incarnation) wiring ────────────────
+    # 依据：设计文档「本体身份与号数」附录 C（C1 号数 / C2 额度 / C3 队列与活性）。
+    # ⚠️ 治理层失败**绝不阻断**消息处理：分身额度是治理层，网关是业务层 ——
+    #    治理层坏了不能让业务层停摆；但必须记 ERROR（**绝不静默**）。
+
+    def _start_avatar_incarnation(self, msg, session_id: str, agent: str) -> None:
+        """会话 → 具现 · 创建路径接 C2 ``acquire``（超限 → C3 入队）.
+
+        未超限 → 号数已分配（正常启动）；超限 → **不启动**（无号数）+ 任务落持久队列
+        （**延后但不丢**）。⚠️ 本卡只到「记账 + 入队」：``deferred`` 时**消息照常处理**
+        （丢消息比超限更重），「回队重跑」是后续卡（队列项已带 story/session id 供它用）。
+        """
+        if not session_id or not agent:
+            return
+        try:
+            from shepherd.flow import avatar_lifecycle as avatar_lifecycle
+
+            flute_original = _flute_original(msg)
+            story_id = _extract_flute_story_id(msg) or ""
+            if not story_id:
+                story_id = self.session_manager.session_story_id(session_id)
+            scope = (
+                avatar_lifecycle.SCOPE_FLUTE if flute_original
+                else avatar_lifecycle.SCOPE_INTERNAL
+            )
+            flute_conv_id = _flute_conv_id(msg, flute_original) if flute_original else ""
+            avatar_lifecycle.on_session_start(
+                session_id,
+                agent,
+                story_id=story_id or "",
+                scope=scope,
+                flute_conv_id=flute_conv_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - 治理层失败不阻断业务层
+            logger.error(
+                "GatewayCore: avatar start wiring failed (session=%s agent=%s): %s",
+                session_id, agent, exc,
+            )
+
     async def _run_processing_pipeline(
         self, msg: InboundMessage, user: PlatformUser,
     ) -> list[dict[str, Any]]:
@@ -1574,6 +1690,10 @@ class GatewayCore:
 
             # ── ⑤ Agent (per profile) ───────────────────
             for profile_id in profiles:
+                # ── ① 创建路径：会话成为该本体的具现（C2 acquire；超限 → C3 入队）──
+                # Creation path: the session becomes an incarnation of this agent.
+                # 未超限 → 正常启动；超限 → 不启动但入队（延后但不丢）。
+                self._start_avatar_incarnation(msg, session_id, profile_id)
                 result = await self._process_for_profile(
                     msg, user, session_id, profile_id
                 )
@@ -2031,6 +2151,33 @@ class GatewayCore:
 # Convenience factory
 # ═══════════════════════════════════════════════════════
 
+def _reclaim_avatar_orphans(session_manager: "SessionManager") -> None:
+    """③ 额度泄漏自检 · Release incarnations whose session is already gone.
+
+    「孤儿」= 分身仍活跃，但它所属的会话已结束 / 根本不存在（崩溃、OOM 后的残留）。
+    不释放 → 额度被永久占满 → **整个分身系统静默停摆，而没人会发现**。
+
+    判据由网关注入（``SessionManager.is_session_open``）：接线层在 ``flow`` 层，
+    **不越层去读 gateway 的 ``sessions`` 表** —— 那是另一层的事实。
+
+    失败只记日志：巡检是自愈动作，不该阻断网关启动。
+    """
+    try:
+        from shepherd.flow import avatar_lifecycle as avatar_lifecycle
+
+        reclaimed = avatar_lifecycle.reclaim_orphans(
+            is_session_open=session_manager.is_session_open,
+            emit=False,  # 巡检是自愈，不是业务事件 → 不写业务信号
+        )
+        if reclaimed:
+            logger.warning(
+                "GatewayCore: reclaimed %s orphan avatar incarnation(s) at startup",
+                len(reclaimed),
+            )
+    except Exception as exc:  # noqa: BLE001 - 巡检失败不阻断启动
+        logger.error("GatewayCore: avatar orphan reclaim failed at startup: %s", exc)
+
+
 def create_gateway(
     adapter: PlatformAdapter,
     *,
@@ -2085,6 +2232,10 @@ def create_gateway(
     # 幂等建表（016 血缘字段 + story_session_bindings）——生产 runtime.db 重启自愈
     # Idempotent schema ensure (016 lineage + story bindings) — self-heals on restart.
     session_manager.ensure_schema()
+    # ③ 额度泄漏自检：把「会话已结束/不存在，但分身仍活跃」的孤儿记录释放（重启自愈）。
+    # 崩溃 / OOM 留下的残留若不释放 → 额度被**永久占满** → 分身系统**静默停摆**。
+    # Quota-leak self-check: reclaim orphan incarnations at startup.
+    _reclaim_avatar_orphans(session_manager)
     markdown_compat = MarkdownCompat()
     assembler = ContextAssembler(
         context_builder=context_builder,
