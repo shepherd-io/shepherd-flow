@@ -231,6 +231,32 @@ def ensure_schema() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_st_dedup ON story_triggers(dedup_key);
         CREATE INDEX IF NOT EXISTS idx_st_story ON story_triggers(story_id);
+
+        -- C1 · 分身号数标识与归属 · Avatar incarnation number + attribution
+        -- 依据：设计文档「本体身份与号数」附录 C（含 v2.3.1 订正）
+        --   ① 号数 = **实例标识**（唯一、单调递增、用完即弃、不复用），不是「槽位号」
+        --   ② 归属可追溯：{本体 agent, 号数, Story, 起止时间} → 供记忆回流指认来源
+        --   ③ 本体永远无号，分身永远有号（「有号」本身即表示「这是一次性的」）
+        -- ⚠️ 本表**只**管标识与归属：并发额度 / 挂起语义 / 排队是 C2 / C3 的范围。
+        -- 🔴 UNIQUE(agent, number) 不是装饰：并发申请不得重号靠**数据库约束**保证。
+        -- ⚠️ 故意**不设** FK 到 flow_stories：归属记录必须比 Story 活得久 ——
+        --    记忆回流要指认「这条经验是哪一次分身产生的」，Story 删了归属仍在。
+        CREATE TABLE IF NOT EXISTS avatar_incarnations (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent         TEXT NOT NULL,                 -- 本体 agent（profile id）
+            number        INTEGER NOT NULL,              -- 号数 N（唯一、单调递增、用完即弃）
+            story_id      TEXT NOT NULL DEFAULT '',      -- 脉络 · Story（任务的身份在脉络上）
+            session_id    TEXT NOT NULL DEFAULT '',      -- 具现 · 会话（sessions.id 口径）
+            scope         TEXT NOT NULL DEFAULT 'internal', -- internal | flute（沿用 016 词汇）
+            flute_conv_id TEXT NOT NULL DEFAULT '',      -- 跨体系协作时的 flute conversation id
+            started_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            ended_at      TEXT,                          -- NULL = 在用（起止时间 · 止）
+            end_reason    TEXT NOT NULL DEFAULT '',      -- released | failed | ...（空 = 未结束）
+            UNIQUE(agent, number)
+        );
+        CREATE INDEX IF NOT EXISTS idx_av_open ON avatar_incarnations(agent, ended_at);
+        CREATE INDEX IF NOT EXISTS idx_av_story ON avatar_incarnations(story_id);
+        CREATE INDEX IF NOT EXISTS idx_av_session ON avatar_incarnations(session_id);
     """)
     _ensure_story_content_column(conn)
     _ensure_story_archived_at_column(conn)
