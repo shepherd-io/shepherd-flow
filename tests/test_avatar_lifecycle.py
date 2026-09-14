@@ -1,8 +1,21 @@
 """C4 · 分身四层接线 · 验收单测 · Avatar lifecycle wiring (session == incarnation).
 
-对应看板卡 ``t_xxxxxxxx`` 的 6 条验收标准：
+━━ **D2 修正（2026-09-14 · 卡 ``t_xxxxxxxx``）** ━━
 
-1. 单测：**创建路径真的调用 ``acquire``**（不是「函数存在」，是**有 caller**）
+本文件原按 C4的形态写成「**创建咽喉 = ``SessionManager``**」——
+即**每个会话（含人类）都 acquire**。设计已收窄（v1.3 §二 / v1.6 §五 / v1.9 §三 D2）：
+
+  · **人类通道**（本体）**不纳入**一次性具现管理 ⇒ **不记 / 不占 / 不入队 / 不发号**
+  · **产生路径** = **具现模块的唤醒入口**（``flow/avatar_wake.py::wake``），
+    由**系统调度入站**（牧笛）触发；网关**只调用**，不自造现场、不直接调 C4
+  · 收尾路径**保留**（额度泄漏自检 / 历史记录 / 崩溃残留）
+
+⇒ 下面标着「D2 修正版」的用例是**新的**判据；**本文件已没有**「人类会话会拿到号数」
+   这类的断言（那是被修正的错）。
+
+对应看板卡 ``t_xxxxxxxx``（C4）的 6 条验收标准（第 1 / 5 条已按 D2 更新）：
+
+1. 单测：**产生路径真的调用 ``acquire``**（不是「函数存在」，是**有 caller**）
 2. 单测：**超限 → 不启动但入队，且不丢**
 3. ⭐ 单测：**三条结束路径（正常 / 挂起 / 失败）都释放额度**
 4. ⭐ 单测：**异常结束不泄漏额度**（模拟抛异常 → 额度计数回到原值）
@@ -187,16 +200,44 @@ def gateway_env(env, tmp_path):
     return SimpleNamespace(adapter=adapter, runtime=runtime, env=env)
 
 
-async def _run_pipeline(gateway_env, agent: str = "agent-a", message_id: str = "msg_001"):
-    """跑一次网关管线（返回 ``(core, session_id)``）· Drive one gateway pipeline."""
+def _flute_raw(orig: dict | None = None) -> dict:
+    """牧笛入站载荷 —— 网关据此把入站判为**系统调度通道**（D2）.
+
+    Flute inbound payload: marks the inbound as a **system-scheduled** wake
+    (the only channel that produces one-shot incarnations).
+    """
+    return {
+        "_flute_original": orig or {
+            "type": "request",
+            "sender": "agent-a",
+            "conversation_id": "conv-1",
+        }
+    }
+
+
+async def _run_pipeline(
+    gateway_env,
+    agent: str = "agent-a",
+    message_id: str = "msg_001",
+    raw_payload: dict | None = None,
+    on_agent=None,
+):
+    """跑一次网关管线（返回 ``(core, session_id)``）· Drive one gateway pipeline.
+
+    ``raw_payload`` 为空 = **人类通道**入站（飞书/mock）；传 :func:`_flute_raw`
+    = **系统调度通道**入站（牧笛）。``on_agent`` 在智能体真被执行时回调一次
+    （用于观察「处理期间分身是否真的活着」）。
+    """
     router = AgentRouter(mode="shared", db_path=gateway_env.runtime, profile_names=[agent])
     await router.set_binding("ou_user1", agent)
 
     async def fake_agent(user_message, config, **kwargs):
+        if on_agent is not None:
+            on_agent()
         return f"Response to: {user_message}"
 
     gateway_env.adapter.extract_message = AsyncMock(
-        return_value=make_msg(message_id=message_id)
+        return_value=make_msg(message_id=message_id, raw_payload=raw_payload or {})
     )
     session_manager = SessionManager(db_path=gateway_env.runtime)
     session_manager.ensure_schema()
@@ -222,46 +263,109 @@ async def _run_pipeline(gateway_env, agent: str = "agent-a", message_id: str = "
 # ══════════════════════════════════════════════════════════════════════
 
 class TestCriterion1CreationPathCallsAcquire:
+    """⭐ 验收 1（**D2 修正版**）：产生路径**真的有 caller**，且只有系统调度通道有.
+
+    🔴 D2 收窄 —— 旧版把这个验收写成「跑网关管线（人类会话也走它）→ 必然多一条」，
+    那正是被修正的错：**人类会话是本体，无号**。
+    现在：**系统调度入站**（牧笛）→ 唤醒 → 有具现；**人类入站** → 什么都没有。
+    """
 
     @pytest.mark.asyncio
-    async def test_gateway_pipeline_really_acquires_incarnation(self, gateway_env, env):
-        """⭐ 真跑一遍网关管线 → ``avatar_incarnations`` 里**真的多了一条**.
+    async def test_system_inbound_really_wakes_an_incarnation(self, gateway_env, env):
+        """⭐ 真跑一遍网关管线（牧笛入站）→ ``avatar_incarnations`` **真的多一条**.
 
-        这就是「有 caller」的运行时证据：不是 ``acquire`` 存在，而是
-        **有人调了它**，而且调它的是真实的消息处理路径。
+        「有 caller」的运行时证据：不是 ``acquire`` 存在，而是**有人调了它**，
+        且现场 id 是**唤醒入口**生成的（``flute:<uuid4>``）—— 见下面两条断言。
         """
-        _core, session_id = await _run_pipeline(gateway_env)
+        _core, gateway_session_id = await _run_pipeline(
+            gateway_env, raw_payload=_flute_raw()
+        )
 
         rows = _raw(env.flow, "SELECT * FROM avatar_incarnations")
-        assert len(rows) == 1, "网关管线没有登记分身 —— 「孤儿能力」复发了"
+        assert len(rows) == 1, "系统调度入站没有产生具现 —— 「孤儿能力」复发了"
         row = rows[0]
         assert row["agent"] == "agent-a"
-        assert row["session_id"] == session_id
-        assert row["ended_at"] is None
-        assert row["state"] == AV.STATE_ACTIVE
+        assert row["number"] == 1
+        assert row["scope"] == AV.SCOPE_FLUTE
+        # 🔑 现场 id 由**唤醒入口**生成，**不是**网关会话 id（接线点搬家的证据）
+        assert row["session_id"].startswith("flute:"), row["session_id"]
+        assert row["session_id"] != gateway_session_id
 
     @pytest.mark.asyncio
-    async def test_acquire_called_once_per_session_not_per_message(self, gateway_env, env, monkeypatch):
-        """同一会话多条消息 → ``acquire`` **只调一次**（幂等，不刷号）."""
-        calls: list[tuple] = []
+    async def test_human_inbound_produces_nothing(self, gateway_env, env):
+        """🔴 人类入站（飞书/mock）→ **不记 incarnation / 不占额度 / 不入队 / 不发号**."""
+        _core, gateway_session_id = await _run_pipeline(gateway_env)
+
+        assert _raw(env.flow, "SELECT * FROM avatar_incarnations") == []
+        assert _raw(env.flow, "SELECT * FROM avatar_queue") == []
+        assert AV.count_active("agent-a") == 0
+        assert gateway_session_id, "关闭治理 ≠ 关闭业务：会话照常建立"
+
+    @pytest.mark.asyncio
+    async def test_human_inbound_does_not_enqueue_even_when_quota_is_full(self, gateway_env, env):
+        """人类入站**连队都不排**（不是「超限才不记」）—— 排除是**通道级**的."""
+        limits = _limits()
+        _fill_quota("agent-a", limits=limits)
+        assert AV.count_active("agent-a") == limits.max_active_per_agent
+
+        await _run_pipeline(gateway_env)
+
+        assert _raw(env.flow, "SELECT * FROM avatar_queue") == []
+        assert len(_raw(env.flow, "SELECT * FROM avatar_incarnations")) \
+            == limits.max_active_per_agent
+
+    @pytest.mark.asyncio
+    async def test_each_system_inbound_is_one_fresh_wake(self, gateway_env, env, monkeypatch):
+        """一次唤醒 = 一个具现：同一会话两次系统入站 → **两个现场 + 两个号数**.
+
+        ⚠️ 这与旧语义「同一会话只 acquire 一次」**相反**，且是设计要求：
+        「号数跟着**唤醒段**走，不跟着会话走」（术语表 §8；D1 的 ``cron:<job id>``
+        那个错就是「一个 job 固定一个 id」）。
+        """
+        calls: list[str] = []
         real_acquire = AV.acquire
 
         def spy(agent, **kwargs):
-            calls.append((agent, kwargs.get("session_id")))
+            calls.append(str(kwargs.get("session_id") or ""))
             return real_acquire(agent, **kwargs)
 
         monkeypatch.setattr(AV, "acquire", spy)
 
-        _core, session_id = await _run_pipeline(gateway_env, message_id="msg_001")
-        await _run_pipeline(gateway_env, message_id="msg_002")
+        _core, gateway_session_id = await _run_pipeline(
+            gateway_env, message_id="msg_001", raw_payload=_flute_raw()
+        )
+        await _run_pipeline(gateway_env, message_id="msg_002", raw_payload=_flute_raw())
 
-        assert calls == [("agent-a", session_id)]
-        assert AV.count_active("agent-a") == 1
+        rows = _raw(env.flow, "SELECT * FROM avatar_incarnations ORDER BY number")
+        assert [r["number"] for r in rows] == [1, 2]
+        assert len({r["session_id"] for r in rows}) == 2, "现场 id 被复用了"
+        assert all(r["session_id"].startswith("flute:") for r in rows)
+        assert all(r["session_id"] != gateway_session_id for r in rows)
+        assert calls == [r["session_id"] for r in rows], "acquire 收到的不是现场 id"
+        assert AV.count_active("agent-a") == 0, "两次唤醒都已交付 → 活跃额度归零"
 
     @pytest.mark.asyncio
-    async def test_session_end_hook_really_releases(self, gateway_env, env):
-        """⭐ 结束路径也**真的调用**：``end_session`` → 额度回到 0."""
-        core, _session_id = await _run_pipeline(gateway_env)
+    async def test_wake_is_live_during_processing_and_delivered_after(self, gateway_env, env):
+        """⭐ 唤醒段：**处理期间**分身真的活着 → 处理结束即**交付**（额度不泄漏）."""
+        live: list[int] = []
+        _core, _ = await _run_pipeline(
+            gateway_env,
+            raw_payload=_flute_raw(),
+            on_agent=lambda: live.append(AV.count_active("agent-a")),
+        )
+
+        assert live == [1], "处理期间没有活着的分身 —— 唤醒没有真生效"
+        assert AV.count_active("agent-a") == 0, "唤醒段没有交付 —— 额度泄漏"
+        row = _raw(env.flow, "SELECT * FROM avatar_incarnations")[0]
+        assert row["ended_at"], "交付后没记「止」"
+        assert row["state"] == AV.STATE_RELEASED
+
+    @pytest.mark.asyncio
+    async def test_session_end_hook_still_closes_registered_records(self, gateway_env, env):
+        """收尾层保留：以**该会话 id** 登记过的记录（历史 / 崩溃残留）封存时必须闭合."""
+        core, session_id = await _run_pipeline(gateway_env)
+        # 人类入站不产生具现（D2）—— 这里手工造一条「历史遗留」记录
+        AL.on_session_start(session_id, "agent-a", limits=_limits(), emit=False)
         assert AV.count_active("agent-a") == 1
 
         assert core.session_manager.end_session("ou_user1", "oc_chat1") is True
@@ -521,7 +625,9 @@ class TestCriterion4AbnormalEndDoesNotLeakQuota:
     @pytest.mark.asyncio
     async def test_session_sealing_survives_bridge_failure(self, gateway_env, env, monkeypatch):
         """⭐ 治理层坏了**不能**让业务层停摆：会话照常封存."""
-        core, _ = await _run_pipeline(gateway_env)
+        core, session_id = await _run_pipeline(gateway_env)
+        # 造一条「要收尾」的记录（历史遗留 / 长期登记），让收尾层真的干事
+        AL.on_session_start(session_id, "agent-a", limits=_limits(), emit=False)
         assert AV.count_active("agent-a") == 1
 
         def _dead(*_a, **_k):
@@ -542,10 +648,19 @@ class TestCriterion5ProductionCallersExist:
     「定义了同名函数」也不算数 —— 必须**在真实方法的函数体里被调用**。
     """
 
-    def test_creation_path_calls_on_session_start(self):
+    def test_creation_path_goes_through_the_wake_entry(self):
+        """🔴 **D2 的接线点**：产生路径 = 管线 → ``_wake_avatar_incarnation`` →
+        **唤醒入口**（``avatar_wake.wake``），而**不是**网关直接调 C4。
+
+        （旧断言是 ``_run_processing_pipeline → _start_avatar_incarnation →
+        on_session_start``，那正是被收窄掉的错位接线。）
+        """
         assert _calls_inside(GATEWAY_CORE_PY, "_run_processing_pipeline",
-                             "_start_avatar_incarnation")
-        assert "on_session_start" in _called_attrs(GATEWAY_CORE_PY)
+                             "_wake_avatar_incarnation")
+        assert _calls_inside(GATEWAY_CORE_PY, "_wake_avatar_incarnation", "wake")
+        assert _calls_inside(GATEWAY_CORE_PY, "_deliver_avatar_incarnation", "deliver")
+        # 网关里**不再有**对 C4 产生接口的直接调用（接线点已搬到唤醒入口）
+        assert "on_session_start" not in _called_attrs(GATEWAY_CORE_PY)
 
     def test_end_path_calls_on_session_end_in_every_end_point(self):
         """结束的每个咽喉都要接：自动封存 / 显式封存 / 遗弃回收."""
@@ -563,11 +678,19 @@ class TestCriterion5ProductionCallersExist:
         assert "reclaim_orphans" in _called_attrs(GATEWAY_CORE_PY)
 
     def test_wiring_is_a_call_not_a_local_stub(self):
-        """网关里不能自己定义一份同名实现 —— 那等于又造了一份「能力」."""
+        """网关里不能自己定义一份同名实现 —— 那等于又造了一份「能力」.
+
+        含 **D2**：网关也**不许自己造现场 id**（``wake`` / ``deliver`` /
+        ``new_scene_id`` 都属具现模块）—— 只调用，不重写。
+        """
         defined = _defined_funcs(GATEWAY_CORE_PY)
         assert "on_session_start" not in defined
         assert "on_session_end" not in defined
         assert "reclaim_orphans" not in defined
+        assert "wake" not in defined
+        assert "deliver" not in defined
+        assert "new_scene_id" not in defined
+        assert "new_scene_id" not in _called_attrs(GATEWAY_CORE_PY)
 
 
 # ══════════════════════════════════════════════════════════════════════

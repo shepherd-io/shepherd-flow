@@ -20,16 +20,40 @@
 ── 「分身」到底是谁 · What an incarnation actually is ──
 
   「**具现**」= ``session_id``（C1 模块自己写死的口径，沿用 ``sessions.id``）。
-  会话就是一次具现：**创建会话 = 一个分身开始，会话封存 = 这个分身结束**。
+  ⚠️ 但**不是每个会话都是具现**：只有**被唤醒产生**的现场才是（D2 收窄，见下）——
+  **人类会话是「本体」**（长期具现）：**无号**、不纳管。
   对照 ``设计文档「审批与分身衔接」`` 断点 2 的原文——
   「等待方是**分身**，批准方在**宿主**」——那个「分身」就是**跑任务的会话**。
 
-  真实咽喉（``gateway/core.py::SessionManager``）：
+  真实咽喉（``gateway/core.py``）：
 
-    - **创建**：``get_or_create()`` 第 3 步（全仓库唯一新建会话处）
-    - **结束**：``_seal_record()``（TTL / token 自动封存）、``end_session()``
+    - **创建（= 具现的「产生」）**：**具现模块的唤醒入口** ``flow/avatar_wake.py::wake()``
+      —— 依术语表 §6「**唤醒** —— 具现模块的**唯一产生途径**」。
+      🔴 **不是** ``SessionManager``：**会话创建 ≠ 具现产生**。
+      这层曾在 C4把自己接在 ``SessionManager.get_or_create()`` 上，
+      于是**每一个会话（含人类会话）都会拿到号数** —— D2 已收窄（见下）。
+    - **结束（= 收尾）**：``_seal_record()``（TTL / token 自动封存）、``end_session()``
       （``/new`` / story 切换 / 模型建议）、``get_or_create()`` 里
-      「遗弃未封存会话」的回收支（崩溃/ OOM 后的失败回收）
+      「遗弃未封存会话」的回收支（崩溃/ OOM 后的失败回收），
+      以及唤醒对的另一半 ``flow/avatar_wake.py::deliver()``。
+      收尾层**保留**（额度泄漏自检 / 历史记录 / 崩溃残留）：对「未登记」的会话是
+      **幂等空操作** —— 绝不凭空造记录。
+
+── 两条通道，不交叉（D2 的收窄依据）· Two channels that never cross ──
+
+  依据 ``设计文档「具现线程模型」`` §二 / **v1.6** §二 / **v1.9** §三 **D2**：
+
+  > **唤醒模型的适用前提，是「系统对这件事有调度权」。**
+  > 人类对话系统**无权调度**（人随时来说，不能拒绝、不能推迟、不能排期）
+  > ⇒ **人类对话在唤醒模型之外**。
+
+  - **人类通道（本体）** —— 长期保留 · **无号** · **不占额度** · **不入队** · **不登记**
+  - **系统调度通道（分身）** —— 一次唤醒 → 交付结束 · 有号数 · 有额度 · 可排队
+
+  「**本体无号、分身有号**」不是靠调用方自觉，而是**取值表的直接后果**：
+  唤醒源是**封闭取值**（``thread | cron | delegation | flute``，术语表 §7），
+  **人类通道不在其中** ⇒ 人类入站拿不到合法 waker ⇒ 不产生具现。
+  ⇒ 见 :data:`CHANNEL_HUMAN` / :data:`MANAGED_CHANNELS` / :func:`is_managed_channel`。
 
 ── 三条结束路径 · Three end paths（漏一条就是额度泄漏）──
 
@@ -134,6 +158,36 @@ START_EXISTING = "existing"  # 幂等：本会话已登记 / 额度判定为 noo
 START_SKIPPED = "skipped"    # 缺 session_id / agent → 无法归属号数（记日志，不静默）
 START_ERROR = "error"        # 登记层异常（flow.db 不可用等）→ 记 ERROR，**不阻断上层**
 START_DISABLED = "disabled"  # 治理已关闭（flow.avatar.enabled=false）→ **完全不登记**
+
+# ── 两条通道 · Two channels（v1.3 §二：两条平行通道，**不交叉**）──────────
+# 「唤醒模型的适用前提，是系统对这件事有调度权」（v1.3 §一）——
+# 人类对话系统**无权调度** ⇒ 它在唤醒模型之外（v1.6 §二：同一件事「继承上下文」
+# 在长期具现里是**特性**、在一次性具现里是**缺陷** ⇒ 不可能被同一套规则管理）。
+#
+# 🔴 「人类通道不纳入一次性具现管理」在这里落成一条**取值**，而不是一句约定：
+#    管理范围由 :data:`MANAGED_CHANNELS` 显式给出 ⇒ 人类通道**永远不在其中**。
+CHANNEL_HUMAN = "human"      # 人类通道（本体）：长期保留 · 无号 · 不占额度 · 不入队
+CHANNEL_SYSTEM = "system"    # 系统调度通道（分身）：一次唤醒 → 交付结束 · 有号数
+
+CHANNELS: tuple[str, ...] = (CHANNEL_HUMAN, CHANNEL_SYSTEM)
+
+#: **被管理的通道** —— 只有系统调度通道。人类通道**不在此列**（D2 的收窄）。
+MANAGED_CHANNELS: tuple[str, ...] = (CHANNEL_SYSTEM,)
+
+
+def is_managed_channel(channel: str) -> bool:
+    """该通道是否纳入一次性具现管理 · Is this channel managed?
+
+    - ``system`` → ``True``（分身：号数 / 额度 / 队列 / 交付）
+    - ``human``  → ``False``（本体：**无号**，不占额度、不入队、不登记）
+    - 未知通道   → ``False``（**默认不管理**）
+
+    ⚠️ 未知通道一律 ``False``：纳入管理的判据必须**显式** —— 否则一个新平台
+       会被静默地套上号数与额度，而那正是 D2 要修的错（「每个会话都拿到号数」）。
+       宁可少管一个，也不要多管一个（多管 = 人类侧行为被悄悄改掉）。
+    """
+    return (channel or "").strip().lower() in MANAGED_CHANNELS
+
 
 
 # ── 返回结构 · Result ────────────────────────────────────────────────
@@ -375,7 +429,14 @@ def on_session_start(
     limits: Any = None,
     emit: bool = True,
 ) -> StartOutcome:
-    """**会话开始 → 申请一个分身**（C2 ``acquire``）· Admit an incarnation for a session.
+    """**唤醒 → 申请一个分身**（C2 ``acquire``）· Admit an incarnation for one wake.
+
+    🔴 **本函数属「唤醒路径」**（D2）：生产代码里**唯一**的调用方是
+    :func:`shepherd.flow.avatar_wake.wake`（具现模块的唤醒入口，现场 id 由它生成）。
+    **人类通道的会话**（本体）**不得**调用本函数 —— 人类是**长期具现**：
+    不记 incarnation / 不占额度 / 不入队 / 不发号（见 :data:`CHANNEL_HUMAN`）。
+    收尾（:func:`on_session_end`）则相反：它对**任何**已登记的记录都要闭合
+    （额度泄漏自检），对未登记的会话是幂等空操作。
 
     行为（与 C2 的判定语义**完全一致**，本函数只做搬运）:
 

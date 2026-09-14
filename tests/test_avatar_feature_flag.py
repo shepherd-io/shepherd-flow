@@ -475,13 +475,18 @@ class TestCriterion5NeverSilent:
 # 端到端 · 网关真实路径（关闭 = 业务照常，只是不记分身）
 # ══════════════════════════════════════════════════════════════════════
 
-async def _run_pipeline(env, runtime: str, user_id: str, agent: str = "agent-a"):
-    """跑一次真实网关管线（返回 ``core``）· Drive one gateway pipeline."""
+async def _run_pipeline(env, runtime: str, user_id: str, agent: str = "agent-a",
+                        raw_payload: dict | None = None):
+    """跑一次真实网关管线（返回 ``core``）· Drive one gateway pipeline.
+
+    ⚠️ **D2**：只有**系统调度入站**（``raw_payload`` 带 ``_flute_original``）才产生具现；
+    不给载荷 = 人类通道（本体），**任何开关状态下都不会有记录**。
+    """
     adapter = MagicMock(spec=PlatformAdapter)
     adapter.platform_name.return_value = "mock"
     adapter.verify_request = AsyncMock(return_value=True)
     adapter.extract_message = AsyncMock(
-        return_value=make_msg(user_id=user_id, content="hello")
+        return_value=make_msg(user_id=user_id, content="hello", raw_payload=raw_payload or {})
     )
     adapter.extract_user = AsyncMock(
         return_value=PlatformUser(user_id=user_id, platform="mock")
@@ -515,14 +520,26 @@ async def _run_pipeline(env, runtime: str, user_id: str, agent: str = "agent-a")
     return core
 
 
+#: **系统调度入站**载荷（牧笛）—— D2 起只有它会产生具现。
+#: 不给载荷 = 人类通道（本体）= 无号。
+_FLUTE_RAW = {
+    "_flute_original": {
+        "type": "request",
+        "sender": "agent-a",
+        "conversation_id": "conv-1",
+    }
+}
+
+
 class TestEndToEndGatewayPath:
+    """端到端：**系统调度入站**（D2 起，只有它产生具现）."""
 
     async def test_disabled_gateway_records_nothing_and_keeps_working(self, env):
-        """⭐ 观察期用法（§四）：先关掉 → 跑真实消息 → **建表为 0 行**，业务照常."""
+        """⭐ 观察期用法（§四）：先关掉 → 跑**系统调度入站** → **建表为 0 行**，业务照常."""
         _set_instance_flag(env.home, False)
         runtime = str(env.tmp / "runtime.db")
 
-        core = await _run_pipeline(env, runtime, "ou_user1")
+        core = await _run_pipeline(env, runtime, "ou_user1", raw_payload=_FLUTE_RAW)
         session_id = core.session_manager.current_session_id("ou_user1", "oc_chat1")
 
         assert session_id, "关闭治理 ≠ 关闭业务：会话照常建立"
@@ -530,14 +547,28 @@ class TestEndToEndGatewayPath:
         assert _rows(env.flow, "avatar_queue") == []
 
     async def test_enabled_gateway_records_the_incarnation(self, env):
-        """对照：默认（开）→ 同一路径下分身被真实登记（证明开关是唯一变量）."""
+        """对照：默认（开）→ 同一路径下**唤醒真的产生具现**（证明开关是唯一变量）."""
         runtime = str(env.tmp / "runtime.db")
 
-        core = await _run_pipeline(env, runtime, "ou_user2")
+        core = await _run_pipeline(env, runtime, "ou_user2", raw_payload=_FLUTE_RAW)
         session_id = core.session_manager.current_session_id("ou_user2", "oc_chat1")
 
         rows = _rows(env.flow, "avatar_incarnations")
         assert len(rows) == 1
         assert rows[0]["agent"] == "agent-a"
-        assert rows[0]["session_id"] == session_id
         assert rows[0]["number"] == 1
+        # 🔑 D2：现场 id 由**唤醒入口**生成 —— 不是网关会话 id
+        assert rows[0]["session_id"].startswith("flute:")
+        assert rows[0]["session_id"] != session_id
+
+    async def test_human_channel_never_records(self, env):
+        """🔴 D2：**人类通道**（拿不到唤醒源）在两个开关状态下都**不产生具现**."""
+        runtime = str(env.tmp / "runtime.db")
+
+        await _run_pipeline(env, runtime, "ou_user3")          # 开关默认 = 开
+        assert _rows(env.flow, "avatar_incarnations") == []
+
+        _set_instance_flag(env.home, False)
+        await _run_pipeline(env, runtime, "ou_user4")          # 关
+        assert _rows(env.flow, "avatar_incarnations") == []
+        assert _rows(env.flow, "avatar_queue") == []

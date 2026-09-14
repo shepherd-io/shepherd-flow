@@ -166,6 +166,47 @@ def _flute_conv_id(msg, orig: dict | None = None) -> str:
     return str(orig.get("conversation_id") or raw.get("conversation_id") or "")
 
 
+# ── 入站属于哪条通道 · Which channel does this inbound belong to ─────────
+# 依据：设计文档「具现线程模型」§二（**两条平行通道，不交叉**）
+#      + v1.6 §二（长期具现 vs 一次性具现）+ v1.9 §三 **D2**（C4 接线收窄）。
+#
+# 网关是**多平台**的，而两个平台恰好各占一条通道：
+#   · 牧笛入站（另一只智能体发来的 request/task/…）→ **系统调度通道**：系统有调度权
+#   · 其余（飞书人类 / CLI / 测试 mock）        → **人类通道**：系统**无权**调度
+# ⇒ 人类通道**不产生具现**（本体无号），这不是一句约定，而是「唤醒源封闭取值」
+#   的直接后果（术语表 §7：``thread | cron | delegation | flute``，人类不在其中）。
+
+def _inbound_channel(msg) -> str:
+    """入站属于哪条通道（``human`` | ``system``）· Classify the inbound channel.
+
+    判据是**入站携带的唤醒源载荷**（``_flute_original``），不是平台名字符串：
+    牧笛消息经 ``run_feishu.py`` 桥接后会以飞书形态进入管线，只有载荷能证明
+    「这是一次跨体系唤醒」。
+    """
+    from shepherd.flow import avatar_lifecycle as avatar_lifecycle
+
+    if _flute_original(msg):
+        return avatar_lifecycle.CHANNEL_SYSTEM
+    return avatar_lifecycle.CHANNEL_HUMAN
+
+
+def _system_waker(msg) -> str:
+    """该入站的**唤醒源**；人类通道返回空串 = **不唤醒** · Waker for a system inbound.
+
+    返回空串意味着：入站所属通道**不在管理范围**（:func:`~shepherd.flow.
+    avatar_lifecycle.is_managed_channel` 为 False）⇒ 不记 incarnation、
+    不占额度、不入队、不发号 —— 「本体无号」的执行形态。
+    """
+    from shepherd.flow import avatar_lifecycle as avatar_lifecycle
+
+    if not avatar_lifecycle.is_managed_channel(_inbound_channel(msg)):
+        return ""
+    from shepherd.flow import avatar_wake as avatar_wake
+
+    # 目前网关侧唯一的系统唤醒源 = 牧笛（跨体系协作）。新增通道在此登记。
+    return avatar_wake.WAKER_FLUTE
+
+
 def _lookup_story_for_conversation(sender: str, conversation_id: str) -> str:
     """回复类类型 → 绑到既有 Story（按 request 的触发键反查；找不到返回空串）。"""
     if not (sender and conversation_id):
@@ -459,11 +500,15 @@ class SessionManager:
                 (session_id,),
             )
 
-    # ── 分身（具现）接线 · Avatar (incarnation) wiring ────────────────
-    # 会话 = 具现（C1 口径）：创建 → C2 acquire（超限则 C3 入队）；结束 → C3 end_incarnation。
+    # ── 分身（具现）收尾接线 · Avatar (incarnation) end wiring ────────
+    # 🔴 **产生不在这里**（D2）：具现由**唤醒入口**产生（``flow/avatar_wake.py``），
+    #    人类会话是**本体**（无号）⇒ 会话创建**不产生**具现、不占额度、不入队。
+    #    本类只保留**收尾**：会话封存 → C3 ``end_incarnation``（释放号数额度）。
+    #    收尾对「未登记的会话」是**幂等空操作**，绝不凭空造记录；而任何已登记的
+    #    记录（历史数据 / 崩溃残留）都必须被闭合 —— 漏一条就是**永久额度泄漏**。
     # ⚠️ 接线层失败**绝不阻断**会话封存：分身额度是治理层，网关是业务层 ——
     #    治理层坏了不能让业务层停摆；但必须记 ERROR（**绝不静默**）。
-    # Avatar wiring must never break session sealing. Failures are logged loudly.
+    # Avatar end wiring must never break session sealing. Failures are logged loudly.
 
     def session_story_id(self, session_id: str) -> str:
         """该会话当前绑定的 Story（最近一条未解绑；无 → 空串）.
@@ -492,7 +537,13 @@ class SessionManager:
         return row is not None
 
     def _end_avatar_incarnation(self, session_id: str, *, reason: str = "") -> None:
-        """会话结束 → 分身结束（三条结束路径都走这里）· End the session's incarnations.
+        """会话结束 → 分身收尾（三条结束路径都走这里）· End the session's incarnations.
+
+        ⚠️ **收尾层，不是产生层**（D2）：人类会话是**本体**（无号）⇒ 大多数情况下
+        这里**没有**任何记录可闭合，本方法是**幂等空操作**。保留它的理由不是
+        「会话 = 具现」，而是**额度泄漏自检**：任何以该会话 id 登记过的记录
+        （历史数据 / 崩溃残留 / 未来的长期具现登记）都必须被闭合 ——
+        漏一条，额度就会被永久占住（整个具现系统静默停摆）。
 
         挂起判定交给接线层（该会话所属 Story 上有未决 B 类审批 → 挂起，让出活跃额度），
         本方法只负责「拿得到 agent / story」与「失败不阻断」。
@@ -1611,42 +1662,108 @@ class GatewayCore:
         return results
 
     # ── 分身（具现）接线 · Avatar (incarnation) wiring ────────────────
-    # 依据：设计文档「本体身份与号数」附录 C（C1 号数 / C2 额度 / C3 队列与活性）。
+    # 依据：设计文档「本体身份与号数」附录 C（C1 号数 / C2 额度 / C3 队列与活性）
+    #      + 设计文档「具现线程模型」§二 / v1.6 §五 4 / v1.9 §三 **D2**。
+    #
+    # 🔴 **D2 收窄（接线点搬家）** —— 旧形态把 ``on_session_start``
+    #    接在 ``SessionManager.get_or_create()`` 上：**每一个会话创建都会 acquire**。
+    #    三个后果（卡上的原话）：① 人类会话被纳入一次性具现管理（**不该**）
+    #    ② 与「**本体无号、分身有号**」冲突 ③ **真正该管的系统调度路径反而没接**。
+    #    新形态：
+    #      · **产生** = 具现模块的唤醒入口 :func:`~shepherd.flow.avatar_wake.wake`
+    #        （现场 id 与号数由**具现模块**生成；网关**只调用**，不直接调 C4、
+    #         更不自造现场）—— 「唤醒入口的调用链」就是新的接线点。
+    #      · **人类通道**（本体）**根本不进这条链**（拿不到唤醒源 ⇒ 没有具现）。
+    #      · **收尾**仍留在网关（:meth:`_end_avatar_incarnation`）：额度泄漏自检
+    #        与历史记录的闭合不能丢，对「未登记」的会话是**幂等空操作**。
+    #
     # ⚠️ 治理层失败**绝不阻断**消息处理：分身额度是治理层，网关是业务层 ——
     #    治理层坏了不能让业务层停摆；但必须记 ERROR（**绝不静默**）。
 
-    def _start_avatar_incarnation(self, msg, session_id: str, agent: str) -> None:
-        """会话 → 具现 · 创建路径接 C2 ``acquire``（超限 → C3 入队）.
+    def _wake_avatar_incarnation(self, msg, session_id: str, agent: str):
+        """系统调度入站 → **唤醒一个一次性具现**（人类通道**不唤醒**）.
 
-        未超限 → 号数已分配（正常启动）；超限 → **不启动**（无号数）+ 任务落持久队列
-        （**延后但不丢**）。⚠️ 本卡只到「记账 + 入队」：``deferred`` 时**消息照常处理**
-        （丢消息比超限更重），「回队重跑」是后续卡（队列项已带 story/session id 供它用）。
+        返回 :class:`~shepherd.flow.avatar_wake.WakeResult`；人类通道 → ``None``。
+
+        - **系统调度通道**（牧笛入站）：调**唤醒入口** ``avatar_wake.wake()`` ——
+          现场 id（``flute:<uuid4>``）与号数由具现模块生成。超限 → C2 ``deferred``
+          + C3 持久队列（**延后但不丢**）；治理关闭 → ``disabled``（现场照给，
+          不登记）。**消息一律照常处理**（「丢消息」比「超限」更重）。
+        - **人类通道**（飞书 / CLI / mock）：**不唤醒** —— 人类会话是**本体**
+          （长期具现）：不记 incarnation、不占额度、不入队、不发号。
         """
-        if not session_id or not agent:
-            return
+        waker = _system_waker(msg)
+        if not waker:
+            # 人类通道 = 本体（v1.6 §二）：**无号**。这里不是「少做一步」，
+            # 而是「本来就不该有」—— 所以连读库都不读（不 acquire、不查队列）。
+            logger.debug(
+                "GatewayCore: inbound not system-scheduled → no incarnation "
+                "(human channel / 本体无号; session=%s agent=%s)", session_id, agent,
+            )
+            return None
+        if not agent or not session_id:
+            return None
         try:
             from shepherd.flow import avatar_lifecycle as avatar_lifecycle
+            from shepherd.flow import avatar_wake as avatar_wake
 
             flute_original = _flute_original(msg)
             story_id = _extract_flute_story_id(msg) or ""
             if not story_id:
                 story_id = self.session_manager.session_story_id(session_id)
-            scope = (
-                avatar_lifecycle.SCOPE_FLUTE if flute_original
-                else avatar_lifecycle.SCOPE_INTERNAL
-            )
             flute_conv_id = _flute_conv_id(msg, flute_original) if flute_original else ""
-            avatar_lifecycle.on_session_start(
-                session_id,
-                agent,
+            # 🔴 载荷 = 唤醒源提供的那份（可复现原则：现场只从确定输入开始，
+            #    不继承上一个现场）。带上网关会话 id 只为溯源（不是现场 id）。
+            awakening = avatar_wake.wake(
+                waker,
+                source=flute_conv_id or msg.chat_id or "",
+                agent=agent,
                 story_id=story_id or "",
-                scope=scope,
-                flute_conv_id=flute_conv_id,
+                payload={
+                    "gateway_session_id": session_id,
+                    "message_id": msg.message_id,
+                    "chat_id": msg.chat_id,
+                    "flute_type": _flute_msg_type(msg),
+                    "sender": str(flute_original.get("sender") or msg.user_id or ""),
+                    "conversation_id": flute_conv_id,
+                },
+                scope=avatar_lifecycle.SCOPE_FLUTE,
             )
+            logger.info(
+                "GatewayCore: system inbound woke an incarnation — scene=%s number=%s "
+                "outcome=%s (gateway session=%s agent=%s)",
+                awakening.session_id, awakening.number or "-", awakening.outcome,
+                session_id, agent,
+            )
+            return awakening
         except Exception as exc:  # noqa: BLE001 - 治理层失败不阻断业务层
             logger.error(
-                "GatewayCore: avatar start wiring failed (session=%s agent=%s): %s",
+                "GatewayCore: avatar wake wiring failed (session=%s agent=%s): %s",
                 session_id, agent, exc,
+            )
+            return None
+
+    def _deliver_avatar_incarnation(
+        self, awakening: Any, *, failed: bool = False, note: str = ""
+    ) -> None:
+        """交付一次唤醒（唤醒段结束）· Deliver the wake — release number & quota.
+
+        ``wake`` 的**必配另一半**：只唤醒不交付 ⇒ 号数/额度永久被占 ⇒ 具现系统
+        **静默停摆**（这正是本系列在修的病）。
+
+        ⚠️ **交付 ≠ 成功**（术语表 §9）：``failed=True`` 也是交付 —— 异常出口同样
+        释放额度（走 C4 的 ``on_session_failed``），否则失败的唤醒永不结束。
+        """
+        if awakening is None:
+            return
+        try:
+            from shepherd.flow import avatar_wake as avatar_wake
+
+            avatar_wake.deliver(awakening, failed=failed, note=note)
+        except Exception as exc:  # noqa: BLE001 - 交付层失败不得抛出（否则额度仍在）
+            logger.error(
+                "GatewayCore: avatar deliver wiring failed (scene=%s failed=%s): %s",
+                getattr(awakening, "session_id", "?"), failed, exc,
             )
 
     async def _run_processing_pipeline(
@@ -1690,13 +1807,24 @@ class GatewayCore:
 
             # ── ⑤ Agent (per profile) ───────────────────
             for profile_id in profiles:
-                # ── ① 创建路径：会话成为该本体的具现（C2 acquire；超限 → C3 入队）──
-                # Creation path: the session becomes an incarnation of this agent.
-                # 未超限 → 正常启动；超限 → 不启动但入队（延后但不丢）。
-                self._start_avatar_incarnation(msg, session_id, profile_id)
-                result = await self._process_for_profile(
-                    msg, user, session_id, profile_id
-                )
+                # ── ① 产生：系统调度入站 → 唤醒一个一次性具现（人类通道不唤醒）──
+                # Creation path: a system-scheduled inbound wakes a one-shot incarnation.
+                # 接线点 = **具现模块的唤醒入口**（D2）—— 网关只调用，不自造现场。
+                awakening = self._wake_avatar_incarnation(msg, session_id, profile_id)
+                processed = False
+                try:
+                    result = await self._process_for_profile(
+                        msg, user, session_id, profile_id
+                    )
+                    processed = True
+                finally:
+                    # ── ② 交付：唤醒段结束（**失败也是交付** · 术语表 §9）──
+                    # Deliver the wake — the segment ends either way; quota never leaks.
+                    self._deliver_avatar_incarnation(
+                        awakening,
+                        failed=not processed,
+                        note="" if processed else "gateway processing failed",
+                    )
                 results.append(result)
         except Exception:
             # 崩溃兜底：处理异常时补存 user 消息，避免消息丢失
