@@ -1,6 +1,12 @@
 """执行体分级与归属环境加载 — docs/design/scheduling.md §二 / §三。
 
-本模块回答两个问题：
+本模块回答三个问题：
+
+0. **这一次执行是「哪一次具现」**（D1）
+   定时器**不自己造执行现场** —— 它**唤醒**一个一次性具现，由具现模块
+   （``flow/avatar_wake.py``）生成现场 id 与号数，跑完即**交付**（释放额度和号数）。
+   于是定时执行**有号数、有额度、有归属、入队**，不再落在治理层视野之外。
+   依据：``设计文档「具现线程模型」`` §一 / §五，v1.9 §三 D1。
 
 1. **由谁执行**（§二 2.1 三种参与程度）
    - ``script``  纯脚本：确定性操作，无智能体参与
@@ -277,6 +283,42 @@ def build_agent_prompt(job: dict[str, Any], handoff: dict[str, Any] | None = Non
     return "\n".join(parts)
 
 
+def _wake_story_id(job: dict[str, Any]) -> str:
+    """本次唤醒所承载的**脉络** · The thread (Story) this wake carries.
+
+    绑定模式解析结果优先（``story_binding_resolved``，由 ``cron.story_carrier`` 注入），
+    回退任务定义上的 ``story_id``；都没有 → 空（= 不承载脉络，合法状态）。
+    """
+    resolved = job.get("story_binding_resolved") or {}
+    return str(job.get("story_id") or resolved.get("story_id") or "")
+
+
+def _wake_payload(job: dict[str, Any], handoff: dict[str, Any] | None = None) -> dict[str, Any]:
+    """唤醒**载荷** —— 一次性具现的确定输入（可复现原则 · §四 4.1）。
+
+    🔴 只放「**决定这次执行**」的字段，**不放运行期字段**
+       （``run_marker`` / ``story_binding_resolved`` / Story 上下文内容等每次都可能变的东西）：
+
+       载荷指纹（``avatar_wake._payload_fingerprint``）要能回答
+       「**两次运行的输入是否一致**」—— 掺进每次都变的字段，这个问题的答案永远是「否」，
+       于是「可复现」就成了一句无法核对的话。
+
+    Story 的当前阶段不进载荷（它是**脉络状态**，不是现场输入）——
+    智能体按设计**从 Story 读**（§五 接力），现场只从唤醒源给的载荷开始。
+    """
+    return {
+        "job": str(job.get("id") or ""),
+        "name": str(job.get("name") or ""),
+        "participation": str(job.get("participation") or ""),
+        "agent_segment": str(job.get("agent_segment") or ""),
+        "flow": str(job.get("flow") or ""),
+        "skills": [str(s) for s in (job.get("skills") or [])],
+        "prompt": str(job.get("prompt") or ""),
+        "story_context": bool(job.get("story_context")),
+        "handoff": bool(handoff),
+    }
+
+
 async def default_agent_runner(
     job: dict[str, Any],
     handoff: dict[str, Any] | None = None,
@@ -288,6 +330,9 @@ async def default_agent_runner(
 
     - 环境按归属重建（配置/技能/凭据），不使用调度器环境
     - 隔离实例：不传 ``session_history``，不复用任何正在对话的会话（§四 4.1）
+    - **唤醒一个一次性具现**（D1）：现场 id 与号数由具现模块生成，跑完即**交付**
+      （释放号数额度）—— 定时执行于是**有号数、有额度、有归属、入队**，
+      不再落在治理层视野之外
     - 注入执行来源标记（``CRON_CONTEXT_ENV=<job_id>``）—— 递归防护的执行前提（§九）
     - 返回最终文本；异常向上抛，由调度器记为明确失败（不静默）
 
@@ -295,6 +340,7 @@ async def default_agent_runner(
     使调度模块在无 LLM 依赖（如测试）时也能被导入。
     """
     from ..core.loop import agent_loop
+    from ..flow import avatar_wake
     from ..skills.loader import SkillLoader
 
     env = env or load_owner_environment(str(job.get("owner") or ""))
@@ -318,15 +364,41 @@ async def default_agent_runner(
     if max_turns is not None:
         config["max_turns"] = max_turns
 
-    with owner_env_scope(env, cron_context=str(job.get("id") or "unknown")):
-        # 隔离实例：独立 session_id（审计可追溯），无对话历史
-        text = await agent_loop(
-            prompt,
-            config,
-            loader=loader,
-            profile=env.owner,
-            session_id=f"cron:{job.get('id')}",
-        )
+    # ── ① 唤醒（D1 · **唯一入口**）────────────────────────────────────
+    # 定时器**不自己造执行现场**：现场 id 与号数由具现模块生成
+    # （``flow/avatar_wake.py``）。修前这里是 ``session_id = "cron:<job id>"``——
+    # 那是「一个 job 固定一个 id」（粒度错位）+「这次执行完全在治理视野之外」。
+    # ⚠️ 本调用**无条件**执行（不看治理开关）：现场 id 是**运行标识**，不是治理数据；
+    #    治理关闭时它只是「不登记」（无号数），定时任务照跑 —— 见 avatar_wake 模块注释。
+    awakening = avatar_wake.wake(
+        avatar_wake.WAKER_CRON,
+        str(job.get("id") or ""),
+        agent=env.owner,
+        story_id=_wake_story_id(job),
+        payload=_wake_payload(job, handoff),
+    )
+
+    failed = False
+    try:
+        with owner_env_scope(env, cron_context=str(job.get("id") or "unknown")):
+            # 隔离实例：现场 id 由唤醒生成（每次全新），无对话历史（§四 4.1）
+            text = await agent_loop(
+                prompt,
+                config,
+                loader=loader,
+                profile=env.owner,
+                session_id=awakening.session_id,
+            )
+    except BaseException:
+        # 失败也是**交付**（术语表 §9）—— 记下标记，交付时区分原因，再原样抛出
+        failed = True
+        raise
+    finally:
+        # ── ② 交付（唤醒段结束）────────────────────────────────────────
+        # 只唤醒不交付 = 号数/额度被永久占用 = 具现系统静默停摆。
+        # 失败也是**交付**（走 C4 的失败回收：release + reason='failed'）。
+        # ``deliver`` 永不抛异常（治理层坏了不能让失败的定时任务再变形）。
+        avatar_wake.deliver(awakening, failed=failed)
     return text or ""
 
 
