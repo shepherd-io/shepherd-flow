@@ -317,6 +317,14 @@ def create_carrier_story(job: dict[str, Any], *, window_key_value: str | None = 
             source_ref=source_ref,
             reply_channel=reply_channel,
             flow=flow_name,
+            # ── 创建归属（v1.3「归属决定归档」）──────────────────────────
+            # **机械写入**：定时路径的创建者就是定时器本身 —— 由载体显式给出，
+            # 既不依赖 job 配置，也不靠人记得传（触发器的同类兜底见
+            # ``trigger.resolve_creator_incarnation``）。
+            # ⚠️ 定时器此刻**没有具现编号**（自造执行现场正是 D1 要治的病）；
+            #    接上唤醒入口后，这一行改为传该入口返回的具现编号
+            #    （``avatar.incarnation_ref(agent, number)``）。
+            created_by_incarnation=story_trigger.CREATOR_TIMER,
         ))
     except StoryUnavailable:
         raise

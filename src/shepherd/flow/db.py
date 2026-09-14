@@ -25,6 +25,8 @@ class FlowStory:
     # ── 统一触发源（trigger_story）与 flow 绑定 ──
     source_type: str = ""       # human | cron | agent-tool | flute-request
     source_ref: str = ""        # 来源标识（chat_id|user_id / job_id / conv_id …）
+    # ── 创建归属（v1.3「归属决定归档」）· creation attribution ──
+    created_by_incarnation: str = ""   # human | timer | <agent>#<N> | 空 = 未登记
     reply_channel: str = "none"  # 结果回哪里：feishu | flute | none
     flow: str = ""              # 绑定的已知流程模板名；空 = 未绑定
     flow_status: str = ""       # '' | bound | unbound | pending_selection | awaiting_human
@@ -87,6 +89,82 @@ class StoryApproval:
     status: str  # pending | approved | rejected
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 创建归属 · Creation attribution —— ``flow_stories.created_by_incarnation``
+# ══════════════════════════════════════════════════════════════════════
+#
+# 裁定（本仓既定设计：**归属决定归档**）——
+#
+#   > **谁申请，谁释放。** 创建者申请了一条脉络资源，就由它负责了结。
+#   > ⇒ 归档的**触发条件**由 Story 上的创建归属决定；归档的**执行者**是框架。
+#
+#   ⇒ 所以这一列记的是「**归属**」（记在 Story 上，**不依赖创建者存活**），
+#     不是「委托给某个可能已消失的具现」（创建者一消失，归档又没人管了）。
+#
+# 取值空间（**有限、机械可判** —— 归档规则要据此做判断，不能有歧义）:
+#
+#   ``""``              未登记 —— 旧数据 / 尚无具现上下文的路径（显式留空，**不猜**）
+#   ``"human"``         人类创建（本体无号）→ 归档**仍显式进行**（保持现状）
+#   ``"timer"``         定时创建（定时路径尚无具现编号；接唤醒入口后改传真编号）
+#   ``"<agent>#<N>"``   具现创建（本体 id + 号数）—— 与 ``avatar_queue.promoted_by`` 同款
+#
+# 🔴 为什么空串是**一条记录**（「未登记」）而不是「没写」：
+#     归档规则必须能区分「人类创建 → 不自动归档」与「不知道 → 不敢归档」。
+#     读方对 ``""`` 一律走**保守分支**（不动）。留空沉默 = 归档规则会误伤历史数据。
+#
+# 🔴 号数只在**本体内**唯一（``hostA·1号`` 与 ``hostB·1号`` 并存）⇒
+#     光有号数无法定位归属，因此具现编号必须**带本体**：``<agent>#<N>``。
+
+CREATOR_UNKNOWN = ""       # 未登记（不是「人类」也不是「定时」—— 无人认领）
+CREATOR_HUMAN = "human"    # 人类创建（本体，无号）
+CREATOR_TIMER = "timer"    # 定时创建（无具现编号 —— 见 D1）
+
+#: 无具现编号的两个「非具现」创建者（v1.3 §三：human / timer）
+NON_INCARNATION_CREATORS = (CREATOR_HUMAN, CREATOR_TIMER)
+
+
+def incarnation_ref(agent: str, number: int) -> str:
+    """具现编号的规范写法 ``<agent>#<N>``（唯一口径）。
+
+    与 ``avatar_queue`` / ``avatar_lifecycle`` 写 ``promoted_by`` 的写法同款 ——
+    「哪个本体的几号」是一个**跨模块复用**的标识，只应有一种拼法。
+    """
+    return f"{(agent or '').strip()}#{int(number)}"
+
+
+def normalize_creator(value: "str | None", *, agent: str = "") -> str:
+    """归一化创建归属取值（**机械归一，不做语义推断**）。
+
+    - 空 → ``""``（未登记）
+    - ``human`` / ``timer``（大小写不敏感）→ 规范小写
+    - 纯数字（如 ``"2"``）→ ``"<agent>#2"`` —— 号数只在本体内唯一，必须补本体
+      （``agent`` 也为空 ⇒ 无法定位归属 → 返回 ``""``）
+    - 其余原样保留（调用方已给出 ``<agent>#<N>`` 形态，或自定义标记）
+    """
+    v = (value or "").strip()
+    if not v:
+        return CREATOR_UNKNOWN
+    low = v.lower()
+    if low in NON_INCARNATION_CREATORS:
+        return low
+    if v.isdigit():
+        return incarnation_ref(agent, int(v)) if (agent or "").strip() else CREATOR_UNKNOWN
+    return v
+
+
+def is_incarnation_creator(value: str) -> bool:
+    """是否「具现创建」（``<agent>#<N>`` 形态）· True when an incarnation owns it.
+
+    归档规则（D4）据此回答「这条 Story 有没有一个**具现**创建者」——
+    人类 / 定时 / 未登记都不算（它们各有各的规则，不能混进「具现创建」那一支）。
+    """
+    v = (value or "").strip()
+    if not v or v in NON_INCARNATION_CREATORS:
+        return False
+    head, sep, tail = v.rpartition("#")
+    return bool(sep and head.strip() and tail.isdigit())
+
+
 # ── DB connection ──
 
 FLOW_DB_PATH = os.environ.get(
@@ -118,6 +196,7 @@ def ensure_schema() -> None:
             user_id     TEXT NOT NULL DEFAULT '',
             source_type TEXT NOT NULL DEFAULT '',
             source_ref  TEXT NOT NULL DEFAULT '',
+            created_by_incarnation TEXT NOT NULL DEFAULT '',
             reply_channel TEXT NOT NULL DEFAULT 'none',
             flow        TEXT NOT NULL DEFAULT '',
             flow_status TEXT NOT NULL DEFAULT '',
@@ -295,6 +374,7 @@ def ensure_schema() -> None:
     _ensure_story_content_column(conn)
     _ensure_story_archived_at_column(conn)
     _ensure_story_trigger_columns(conn)
+    _ensure_story_creator_column(conn)
     _ensure_avatar_state_column(conn)
     # ⚠️ 索引必须建在**补列之后**：老库（C1 建的表）此刻刚拿到 state 列，
     #    把它写进上面的 executescript 会在老库上炸（no such column: state）——
@@ -363,6 +443,46 @@ def _ensure_story_archived_at_column(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE flow_stories ADD COLUMN archived_at TEXT")
 
 
+def _ensure_story_creator_column(conn: sqlite3.Connection) -> None:
+    """幂等迁移：为旧 flow_stories 表补 created_by_incarnation 列（创建归属）。
+
+    与 :func:`_ensure_story_archived_at_column` 同模式：新库由 ``CREATE TABLE``
+    直接带列；旧库 ``PRAGMA table_info`` 检测后 ``ALTER TABLE ADD COLUMN`` 补齐
+    （可重复执行 —— 补过即返回，不报错、不重复迁移）。
+
+    ⚠️ 补列时**机械回填历史行**（只在「刚补上」那一次做 —— 同
+    :func:`_ensure_avatar_state_column` 的理由：``ensure_schema`` 会被**每次读**
+    调用，无条件 UPDATE 等于让只读路径每次都抢写锁）。
+
+    为什么必须回填：既有行**已经有** ``source_type``，能确定归属的不回填的话，
+    「人类创建 → 不自动归档」（D4）会把历史人类 Story 当成「未登记」误伤。
+
+      - ``source_type='human'`` → ``human``
+      - ``source_type='cron'``  → ``timer``
+      - 其余（``agent-tool`` / ``flute-request``）→ 留空 = **未登记**
+        （那时还没有具现编号可言 —— **不猜**，由归档规则走保守分支）
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(flow_stories)")}
+    if "created_by_incarnation" in cols:
+        return
+    conn.execute(
+        "ALTER TABLE flow_stories ADD COLUMN created_by_incarnation "
+        "TEXT NOT NULL DEFAULT ''"
+    )
+    # 字面量与 flow.trigger 的 SOURCE_HUMAN / SOURCE_CRON 同值（db 是下层，
+    # 不能反向 import trigger —— 那里写着同样的两个字面量）。
+    conn.execute(
+        "UPDATE flow_stories SET created_by_incarnation = ? "
+        "WHERE source_type = 'human' AND created_by_incarnation = ''",
+        (CREATOR_HUMAN,),
+    )
+    conn.execute(
+        "UPDATE flow_stories SET created_by_incarnation = ? "
+        "WHERE source_type = 'cron' AND created_by_incarnation = ''",
+        (CREATOR_TIMER,),
+    )
+
+
 def _ensure_story_content_column(conn: sqlite3.Connection) -> None:
     """幂等迁移：为已存在的旧 flow_stories 表补 content 列（Title/Content 分离）。
 
@@ -403,24 +523,33 @@ def create_story(
     reply_channel: str = "none",
     flow: str = "",
     flow_status: str = "",
+    created_by_incarnation: str = "",
 ) -> FlowStory:
     """创建 Story：title（摘要）与 content（完整需求）分开落库。
 
-    统一触发源字段（source_type / source_ref / reply_channel）与 flow 绑定字段
-    由 ``trigger_story`` 机械写入；本函数仍是**底层落库原语**（不判断幂等、
-    不做候选匹配），既有调用点保持兼容（新参数均有默认值）。
+    统一触发源字段（source_type / source_ref / reply_channel）、flow 绑定字段
+    与**创建归属**（created_by_incarnation）由 ``trigger_story`` 机械写入；
+    本函数仍是**底层落库原语**（不判断幂等、不做候选匹配、不解析归属），
+    既有调用点保持兼容（新参数有默认值 = 未登记）。
+
+    ``created_by_incarnation`` 取值见模块头「创建归属」一节
+    （``human`` / ``timer`` / ``<agent>#<N>`` / 空 = 未登记）。本函数**只落库、
+    不解析**归属 —— 机械解析在唯一入口 :func:`trigger.trigger_story`
+    （:func:`normalize_creator` 也在那里）。
     """
     import uuid
     story_id = f"story-{uuid.uuid4().hex[:8]}"
+    created_by = (created_by_incarnation or "").strip()
     conn = _connect()
     conn.execute(
         "INSERT INTO flow_stories "
-        "(id, title, content, assignee, user_id, source_type, source_ref, reply_channel,"
-        " flow, flow_status) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "(id, title, content, assignee, user_id, source_type, source_ref,"
+        " created_by_incarnation, reply_channel, flow, flow_status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             story_id, title, content, assignee, user_id,
-            source_type, source_ref, reply_channel or "none", flow, flow_status,
+            source_type, source_ref, created_by, reply_channel or "none",
+            flow, flow_status,
         ),
     )
     conn.commit()
@@ -658,6 +787,7 @@ def _row_to_story(row: sqlite3.Row) -> FlowStory:
         archived_at=_col("archived_at"),
         source_type=_col("source_type"),
         source_ref=_col("source_ref"),
+        created_by_incarnation=_col("created_by_incarnation"),
         reply_channel=_col("reply_channel", "none"),
         flow=_col("flow"),
         flow_status=_col("flow_status"),

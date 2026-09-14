@@ -44,6 +44,12 @@ SOURCE_AGENT_TOOL = "agent-tool"
 SOURCE_FLUTE_REQUEST = "flute-request"
 SOURCE_TYPES = (SOURCE_HUMAN, SOURCE_CRON, SOURCE_AGENT_TOOL, SOURCE_FLUTE_REQUEST)
 
+# ── 创建归属取值（唯一口径在 flow.db，此处只是转出，不另立一份）──────
+# 调用方（cron/story_carrier 等）用这些常量，不必自己 import flow.db。
+CREATOR_UNKNOWN = flow_db.CREATOR_UNKNOWN   # "" = 未登记（不猜）
+CREATOR_HUMAN = flow_db.CREATOR_HUMAN       # 人类创建（本体无号）
+CREATOR_TIMER = flow_db.CREATOR_TIMER       # 定时创建（无具现编号）
+
 # ── flow 绑定状态（flow 字段的显式状态，不留「沉默的空」）────────
 FLOW_STATUS_BOUND = "bound"                     # 已绑定（唯一命中 / 人类选定）
 FLOW_STATUS_UNBOUND = "unbound"                 # 未绑定流程（无候选，显式标注）
@@ -80,6 +86,14 @@ class StoryTrigger:
     story_id: str = ""                # 已存在则复用（绑定模式）
     binding: str = "none"             # none | singleton | per_run | window
     binding_key: str = ""             # 绑定键
+
+    # ── 创建归属（v1.3「归属决定归档」）· creation attribution ──
+    # 具现编号（``<agent>#<N>``）或 ``human`` / ``timer``；空 = **未登记**。
+    # ⚠️ 通常**不用传**：:func:`trigger_story` 会按 ``source_type`` 机械解析
+    #    （见 :func:`resolve_creator_incarnation`）。只有当调用方**确知**创建它的
+    #    具现编号时才传（如具现模块的唤醒入口 —— 自己造的现场自己知道）。
+    # 🔴 传的是**归属**不是委托：记在 Story 上，创建者消失不影响归档（v1.3 §五）。
+    created_by_incarnation: str = ""
 
     # ── 幂等开关（同一来源重复触发不重复建）──
     dedup: bool = False
@@ -279,6 +293,48 @@ def flute_request_dedup_key(sender: str, conversation_id: str) -> str:
     ))
 
 
+# ── 创建归属 · Creation attribution（唯一实现点）─────────────────
+#
+# 依据为本仓既定设计「**归属决定归档**」（Story 的归档责任跟创建归属走）：
+#   > 归档的**触发条件**由 Story 上的创建归属决定；**执行者**是框架。
+#
+# 🔴 为什么要在这里「机械写入」而不是让每个调用方自己传：
+#   创建归属要**机械可判**（归档规则据此做判断），若靠调用方自觉，
+#   漏传 = 落到「未登记」= 归档规则只能走保守分支 = 该归档的不归档（静默停摆）。
+#   ⇒ 所以：**source_type 能定的由框架定死**（human / timer），
+#     只有具现编号（框架此刻不知道）才留给调用方传。
+
+
+def resolve_creator_incarnation(t: StoryTrigger) -> str:
+    """机械解析本次触发的**创建归属**（唯一实现点）。
+
+    优先级（全部机械，不做语义推断）:
+
+    1. **显式传值优先** —— ``t.created_by_incarnation`` 非空（具现模块的唤醒入口
+       自己造的现场，自己知道编号）。归一化见 :func:`flow_db.normalize_creator`：
+       裸号数（``"2"``）会补成 ``<assignee>#2``（号数只在本体内唯一，必须带本体）。
+    2. 否则按 ``source_type`` 定死:
+       - ``human`` → ``human``（人类创建 = 本体无号；归档仍**显式**进行）
+       - ``cron``  → ``timer``（定时创建；定时路径接唤醒入口后改传真编号）
+    3. 其余（``agent-tool`` / ``flute-request``）→ ``""`` = **未登记**
+       —— 这两条路径此刻拿不到具现编号（工具调用 / 远端请求都不带现场 id）。
+       **不猜**：留空是显式的一条记录，归档规则对空串走保守分支（不动）。
+
+    Returns:
+        取值 ``""`` / ``human`` / ``timer`` / ``<agent>#<N>``。
+    """
+    explicit = (t.created_by_incarnation or "").strip()
+    if explicit:
+        return flow_db.normalize_creator(explicit, agent=t.assignee or "")
+
+    source = (t.source_type or "").strip()
+    if source == SOURCE_HUMAN:
+        return flow_db.CREATOR_HUMAN
+    if source == SOURCE_CRON:
+        return flow_db.CREATOR_TIMER
+    return flow_db.CREATOR_UNKNOWN
+
+
 # ── 唯一入口 ─────────────────────────────────────────────────
 
 
@@ -315,6 +371,8 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
             )
 
     # ③ 阶段 1：Story 创建（一定发生，机械完成）
+    #    创建归属同一步写入 —— **机械解析**（不靠调用方记得传，见
+    #    :func:`resolve_creator_incarnation`）：归档规则据此判断责任主体。
     title_clean, _truncated = flow_db.truncate_title(t.title or t.content or "", max_len=50)
     story = flow_db.create_story(
         title=title_clean,
@@ -323,6 +381,7 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
         user_id=t.user_id or "",
         source_type=t.source_type or "",
         source_ref=t.source_ref or "",
+        created_by_incarnation=resolve_creator_incarnation(t),
         reply_channel=t.reply_channel or "none",
         flow="",
         flow_status="",
