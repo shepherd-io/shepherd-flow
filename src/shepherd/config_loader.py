@@ -147,6 +147,20 @@ DEFAULT_CONFIG: dict = {
             "max_active_per_agent": 3,   # 每本体**活跃**分身上限（挂起态不占）
             "max_active_global": 12,     # 全局活跃分身上限（跨本体合计，= 4 本体 × 3）
             "max_suspended": 20,         # 每本体**挂起**分身上限（另设，防无限堆积）
+            # ── 唤醒源树三维上限 · Wake-tree limits（深度 / 宽度 / 轮次）──
+            # 依据：设计文档「具现线程模型」§四（「唤醒源构成一棵树
+            # = 溯源链 = 审计骨架」）+ v1.9 §三 **D6**（用户：需要上限，不然会被滥用）
+            # 🔴 三个维度**互补**，缺一拦不住「无限委派 / 无限嵌套」：
+            #    深度管链长（链式递归）｜宽度管扇出（一次唤醒几个）｜轮次管总量。
+            # ⚠️ 与 C2 额度**行为不同**（别把两套搞混）：额度超限 = 排队不丢；
+            #    树超限 = **明确拒绝 + 留证**（结构越界，再多资源也不该做）。
+            # ⚠️ 只在**实例层**生效（不随 Profile 覆盖）—— 同 max_active_global 的理由：
+            #    它是结构护栏，若某个 Profile 能改写，那个本体就等于给自己单方面
+            #    放宽了递归上限（自我授权）。
+            # 消费方：flow/avatar_wake.py 的 load_wake_tree_limits()（现读，不缓存）
+            "max_wake_tree_depth": 5,
+            "max_wake_tree_width": 5,
+            "max_wake_tree_rounds": 25,
             # 分身（具现）治理总开关 · Master toggle for avatar governance.
             # 默认**开**：只有**显式** ``false`` 才关闭（缺失 / null ≠ 关闭）。
             "enabled": True,

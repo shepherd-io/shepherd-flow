@@ -95,6 +95,19 @@
   ``payload`` 的**指纹**（:func:`_payload_fingerprint`）会写进唤醒日志 ——
   两次运行「输入是否一致」因此可被事后核对，不必靠记忆。
 
+── 唤醒源树上限（D6）· Wake tree ───────────────────────────────────
+
+  「每个具现都有唯一的唤醒源 ⇒ **唤醒源构成一棵树** = 溯源链 = 审计骨架」
+  （v1.4 §四）。**没有上限就会被滥用**（无限委派 / 无限嵌套）—— 因此这张卡在
+  **本入口上加约束**（不重造入口）：**深度 / 宽度 / 轮次** 三个维度，可配置，
+  **超限 = 明确拒绝 + 可查**（与「超限排队不丢」的额度语义**不同**，别混）。
+
+  实现在 :mod:`shepherd.flow.avatar_wake_tree`（树这件事有单一归属）；
+  本模块只在入口处：**准入 → 生成现场 → 登记节点 → 产生具现**。
+
+  🔴 拒绝时**连现场 id 都不给**（``outcome=refused``）：给了现场就等于给了
+     「照跑不误」的机会，而拒绝必须是真的拒绝。
+
 Design: docs/design/scheduling.md
 """
 
@@ -110,6 +123,7 @@ from typing import Any, Mapping
 
 from . import avatar as _avatar
 from . import avatar_lifecycle as _lifecycle
+from . import avatar_wake_tree as _tree
 from . import db as _flow_db
 
 logger = logging.getLogger(__name__)
@@ -123,11 +137,39 @@ __all__ = [
     "SCENE_ID_SEP",
     "END_REASON_FINISHED",
     "END_REASON_FAILED",
+    # 唤醒源树（D6）—— 常量与只读查询**再导出**，调用方不必知道内部分了模块
+    "OUTCOME_REFUSED",
+    "REFUSE_TREE_DEPTH",
+    "REFUSE_TREE_WIDTH",
+    "REFUSE_TREE_ROUNDS",
+    "WakeTreeLimits",
+    "WakeRefusal",
+    "DEFAULT_WAKE_TREE_LIMITS",
+    "load_wake_tree_limits",
+    "tree_metrics",
+    "list_tree",
+    "wake_chain",
+    "list_refusals",
     "WakeResult",
     "new_scene_id",
     "wake",
     "deliver",
 ]
+
+# 唤醒源树（D6）：本模块只用它的判定/留证/读数，实现在 ``avatar_wake_tree.py``
+# （G6 = 唤醒源树的读/写/判定；G1 = 唤醒原语。分开是为了让「树」这件事有单一归属）。
+OUTCOME_REFUSED = _tree.OUTCOME_REFUSED
+REFUSE_TREE_DEPTH = _tree.REFUSE_TREE_DEPTH
+REFUSE_TREE_WIDTH = _tree.REFUSE_TREE_WIDTH
+REFUSE_TREE_ROUNDS = _tree.REFUSE_TREE_ROUNDS
+WakeTreeLimits = _tree.WakeTreeLimits
+WakeRefusal = _tree.WakeRefusal
+DEFAULT_WAKE_TREE_LIMITS = _tree.DEFAULT_WAKE_TREE_LIMITS
+load_wake_tree_limits = _tree.load_wake_tree_limits
+tree_metrics = _tree.tree_metrics
+list_tree = _tree.list_tree
+wake_chain = _tree.wake_chain
+list_refusals = _tree.list_refusals
 
 
 # ── 唤醒源 · Wakers（术语表 §7：封闭取值，人类通道不在其中）──────────
@@ -191,6 +233,21 @@ def _payload_fingerprint(payload: Mapping[str, Any] | None) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
 
 
+# ── 唤醒源树的治理开关 · Tree governance toggle ───────────────────────
+
+def _tree_governance_on(agent: str) -> bool:
+    """唤醒源树治理是否生效（**从属于**具现治理总开关）· Is tree governance on?
+
+    D6 的树治理是 ``flow.avatar.enabled`` 的一部分：「**关闭 = 完全回到接线前**」
+    的语义包含树 —— 关闭时**不判定、不登记、不拒绝**（与接线前逐字一致）。
+
+    ⚠️ 开关读不到 → **按默认（开）继续** + ERROR：直接复用 C4
+       :func:`avatar_lifecycle.read_toggle` 的纪律（配置读不到 ≠ 显式关闭；
+       否则一个无关的 YAML 笔误就会**静默停掉**树治理）。
+    """
+    return bool(_lifecycle.read_toggle(agent))
+
+
 # ── 现场 id · Scene id ───────────────────────────────────────────────
 
 def new_scene_id(waker: str) -> str:
@@ -225,7 +282,11 @@ class WakeResult:
       （跨体系字段，沿用 016 词汇）
 
     ``outcome`` 取 C4 现成词汇（``applied`` / ``deferred`` / ``disabled`` /
-    ``skipped`` / ``error``）—— **不另起一套枚举**。
+    ``skipped`` / ``error``）—— **不另起一套枚举**；外加 D6 的 ``refused``：
+
+    - ``refused`` —— **唤醒源树超限**：明确拒绝（**连现场 id 都不给**），
+      原因与实测值在 ``refusal`` 里，拒绝记录已落库（``list_refusals()`` 可查）。
+      🔴 调用方**必须**据此放弃这次唤醒（不要拿空 ``session_id`` 去跑业务）。
     """
 
     session_id: str                     # 现场 id（本次唤醒专属 · 永不复用）
@@ -235,12 +296,14 @@ class WakeResult:
     story_id: str = ""                  # 脉络 · Story（初始绑定之一）
     scope: str = _avatar.SCOPE_INTERNAL  # internal | flute
     flute_conv_id: str = ""             # 跨体系协作时的 flute conversation id
-    outcome: str = ""                   # applied | deferred | disabled | skipped | error
+    outcome: str = ""                   # applied | deferred | disabled | skipped | error | refused
     number: int = 0                     # 号数（0 = 没有具现出来）
     payload: dict[str, Any] = field(default_factory=dict)   # 唤醒源提供的载荷
     incarnation: Any = None             # AvatarIncarnation（applied 时有值）
     decision: Any = None                # C2 QuotaDecision（推迟时带完整载荷与告警留痕）
     queued: Any = None                  # C3 持久队列项（deferred 时任务在库里活着）
+    parent_scene_id: str = ""           # 唤醒源树（D6）：唤醒它的**具现现场**（空 = 树根）
+    refusal: Any = None                 # WakeRefusal（树超限时带原因 / 实测 / 上限）
     note: str = ""
     woken_at: str = ""                  # 唤醒时刻（本地时间）
 
@@ -248,9 +311,19 @@ class WakeResult:
     def incarnated(self) -> bool:
         """是否**真的具现出来了**（判据 = 号数）· Did an incarnation come into being?
 
-        只有 ``applied`` 有号数 —— 推迟 / 关闭时**现场存在但没有具现**（见模块注释）。
+        只有 ``applied`` 有号数 —— 推迟 / 关闭时**现场存在但没有具现**（见模块注释）；
+        **被拒绝时连现场都没有**（``refused`` ⇒ ``session_id == ""``）。
         """
         return self.number > 0
+
+    @property
+    def refused(self) -> bool:
+        """是否因**唤醒源树超限**被明确拒绝（D6）· Refused by tree limits?
+
+        🔴 这是「**不要跑**」的信号（不是「等一会儿再跑」，那是 ``deferred``）——
+           拒绝 = 结构越界，再多资源也不该做。
+        """
+        return self.outcome == OUTCOME_REFUSED
 
     def to_dict(self) -> dict[str, Any]:
         """序列化（审计 / 只读展示 / 调试）· Serialize for audit & read-only display."""
@@ -266,6 +339,9 @@ class WakeResult:
             "number": self.number,
             "queue_id": getattr(self.queued, "id", 0) or 0,
             "incarnated": self.incarnated,
+            "parent_scene_id": self.parent_scene_id,
+            "refused": self.refused,
+            "refusal": self.refusal.to_dict() if self.refusal else None,
             "note": self.note,
             "woken_at": self.woken_at,
         }
@@ -284,7 +360,9 @@ def wake(
     payload: Mapping[str, Any] | None = None,
     scope: str = _avatar.SCOPE_INTERNAL,
     flute_conv_id: str = "",
+    parent_scene_id: str = "",
     limits: Any = None,
+    tree_limits: WakeTreeLimits | None = None,
     emit: bool = True,
 ) -> WakeResult:
     """唤醒一个**一次性具现** · Wake a one-shot incarnation（唯一入口）.
@@ -302,9 +380,29 @@ def wake(
       - 超限   → ``deferred``：**不启动**（无号数）+ 任务落**持久队列**（延后但**不丢**）
       - 已关闭 → ``disabled``：不登记（等于接线前），但**现场 id 照给**
       - 缺身份 → ``skipped``：无法归属号数（记日志，**不静默**）
+      - 树越界 → ``refused``：**唤醒源树超限**（D6）—— **明确拒绝 + 留证**，
+        **连现场 id 都不给**（详见下）
 
     🔴 **永不抛异常**（除 ``waker`` 非法这一种**编程错误**）：
        治理层失败不得变成业务中断 —— 定时任务该跑还是要跑。
+
+    ── 唤醒源树（D6）· Wake tree ────────────────────────────────────
+
+    每次放行的唤醒都会**在树上占一个节点**（``parent_scene_id`` 指向唤醒它的具现），
+    并在准入前受**三个维度**约束：**深度 / 宽度 / 轮次**（可配置，
+    见 ``avatar_wake_tree.load_wake_tree_limits``）。
+
+    🔴 树越界 = **明确拒绝**（不是排队）：与 C2 额度超限**行为相反** ——
+       额度是「资源不够」（等一会儿就有 ⇒ 排队不丢），
+       树上限是「结构越界」（再多资源也不该做 ⇒ 拒绝）。
+
+    🔴 拒绝时**连现场 id 都不给**（``WakeResult.session_id == ""``）：
+       现场 id 的含义是「**这次唤醒专属的执行现场**」；拒绝 = 这次唤醒不存在。
+       给了现场，就等于给了调用方「照跑不误」的机会 —— 而拒绝必须是真的拒绝。
+
+    ⚠️ **拒绝 ≠ 静默丢弃**：拒绝是一个被记录下来的动作（① 返回值 ② 落库
+       ③ ERROR 日志）。调用方据此**上抛 / 回报**给它的唤醒源
+       （与「丢任务」不同：这里没有任务被丢，是这次唤醒**本来就不该发生**）。
 
     Args:
         waker: 唤醒源 · ``thread`` | ``cron`` | ``delegation`` | ``flute``
@@ -316,21 +414,78 @@ def wake(
             它是一次性具现的**确定输入**（可复现原则 §13）。本模块只留指纹，不改内容。
         scope: ``internal`` | ``flute``（沿用 016 口径）
         flute_conv_id: 跨体系协作时的 flute conversation id
+        parent_scene_id: **唤醒它的那个具现的现场 id**（D6 的树边）——
+            树根（定时 / 外部系统 / 本体委派）**留空**。
+            ⚠️ 与本函数**自己生成**的 ``session_id`` 完全是两回事：这里是「我从哪来」，
+            那里是「我是谁」；调用方只知道前者。
         limits: C2 额度上限（缺省 = C2 现读配置；测试注入用）
+        tree_limits: 唤醒源树上限（缺省 = 现读配置；测试注入用）
         emit: 是否写告警信号（测试可关）
 
     Returns:
-        :class:`WakeResult` —— ``session_id`` **必定非空**（缺身份也有现场 id）。
+        :class:`WakeResult` —— **放行时** ``session_id`` 必定非空（缺身份也有现场 id）；
+        **被拒绝时** ``session_id`` 为空且 ``outcome == refused``
+        （调用方必须先判 ``result.refused``）。
     """
     waker = _normalize_waker(waker)
     agent = (agent or "").strip()
     story_id = (story_id or "").strip()
     source = (source or "").strip()
+    parent_scene_id = (parent_scene_id or "").strip()
     payload_dict = dict(payload or {})
+
+    # ── ① 唤醒源树准入（D6）—— 必须发生在**生成现场之前** ──────────────
+    #    理由：拒绝 = 这次唤醒不存在 ⇒ **连现场都不能生成**（见函数注释）。
+    #    ⚠️ 治理关闭（``flow.avatar.enabled=false``）时**不做树治理**
+    #       「完全回到接线前」的语义包含树：不判定、不登记、不拒绝
+    #       （既是关闭语义的要求，也保证「关掉后行为与接线前逐字一致」）。
+    #    ⚠️ **缺本体（agent 为空）也不做树治理**：树是**归属结构**（「谁授意的」），
+    #       匿名唤醒没有归属可言 —— 让它继续走 C4 既有的 ``skipped``（记日志，不静默），
+    #       而不是被树护栏抢答成一个「超限」。
+    tree_on = bool(agent) and _tree_governance_on(agent)
+    if tree_on:
+        refusal = _tree.admit(
+            waker=waker, agent=agent, source=source, story_id=story_id,
+            parent_scene_id=parent_scene_id, limits=tree_limits,
+        )
+        if refusal is not None:
+            logger.error(
+                "唤醒被拒绝（唤醒源树超限）· wake refused: waker=%s source=%s agent=%s "
+                "parent=%s reason=%s observed=%s limit=%s",
+                waker, source or "-", agent or "-", parent_scene_id or "-",
+                refusal.reason, refusal.observed, refusal.limit,
+            )
+            return WakeResult(
+                session_id="",              # 🔴 拒绝 = 连现场都不给
+                waker=waker,
+                agent=agent,
+                source=source,
+                story_id=story_id,
+                scope=scope,
+                flute_conv_id=flute_conv_id or "",
+                outcome=OUTCOME_REFUSED,
+                number=0,
+                payload=payload_dict,
+                parent_scene_id=parent_scene_id,
+                refusal=refusal,
+                note=refusal.explain(),
+                woken_at=_now(),
+            )
 
     # 🔑 现场 id 在这里生成 —— 唯一入口的意义就在这一行：
     #    调用方（定时器 / 委托 / 跨体系）**没有机会**、也**不需要**自己造现场。
     session_id = new_scene_id(waker)
+
+    # ── ② 登记到唤醒源树（审计骨架）—— 先登记，再产生具现 ─────────────
+    #    为什么先登记：一次唤醒即使随后因额度推迟（``deferred``）也**已经发生**，
+    #    它仍然是树上的一个节点（v1.7：**一轮 = 一次唤醒**，与是否跑起来无关）。
+    #    登记失败**不阻断**（留痕层坏了不该让业务停摆），但会记 ERROR（不静默）。
+    if tree_on:
+        _tree.record_position(
+            scene_id=session_id, waker=waker, agent=agent, source=source,
+            story_id=story_id, parent_scene_id=parent_scene_id,
+            limits=tree_limits,
+        )
 
     started = None
     try:
@@ -366,6 +521,7 @@ def wake(
         incarnation=getattr(started, "incarnation", None),
         decision=getattr(started, "decision", None),
         queued=getattr(started, "queued", None),
+        parent_scene_id=parent_scene_id,
         note=str(getattr(started, "note", "") or ""),
         woken_at=_now(),
     )
@@ -486,6 +642,16 @@ def deliver(
     session_id = awakening if isinstance(awakening, str) else getattr(awakening, "session_id", "")
     session_id = (session_id or "").strip()
     if not session_id:
+        if getattr(awakening, "refused", False):
+            # 唤醒源树超限被拒（D6）：**这次唤醒从未发生** ⇒ 没有可交付的东西。
+            # ⚠️ 这不是异常，也不该喊「需人工介入」—— 拒绝本身已经留证并报过错了；
+            #    这里只是把「无事可交付」说清楚（否则调用方会以为出了新问题）。
+            logger.info(
+                "交付跳过：唤醒被树上限拒绝（未产生具现）· deliver skipped: "
+                "wake was refused by wake-tree limits (reason=%s)",
+                getattr(getattr(awakening, "refusal", None), "reason", "-"),
+            )
+            return []
         logger.warning(
             "交付缺现场 id · deliver without scene id (awakening=%r) → 无法收尾，需人工介入",
             awakening,
