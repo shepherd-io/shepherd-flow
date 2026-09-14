@@ -165,6 +165,105 @@ def is_incarnation_creator(value: str) -> bool:
     return bool(sep and head.strip() and tail.isdigit())
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 归档规则 · Auto-archive at delivery —— 「一次性 Story 交付后归档」（D4）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 裁定（v1.3 §三「归属决定归档」）:
+#
+#   - **唤醒具现创建** → **交付后自动归档**（创建者的作用到此结束）
+#   - **定时创建**     → **事务结束后归档**（``per_run``；``singleton`` 例外见 §六 缺口 2）
+#   - **人类创建**     → **仍显式归档**（保持现状，不动）
+#   - **执行型具现（被指派去执行）** → 不管归档（不是它创建的，它无权终结）
+#
+# 🔑 判据是**两个维度** —— 单看创建归属不够（v1.3 §六 缺口 2 的结论）:
+#
+#     ① **创建归属**（本模块的 ``created_by_incarnation``）
+#     ② **Story 的绑定模式**：是「**循环 Story**」（``singleton`` / ``window``，长存复用）
+#        还是「**一次性 Story**」（``per_run`` / 具现创建）
+#
+#   ⇒ 循环 Story **不随单次交付归档** —— 365 天 = 一条 Story + 365 条轮次（v1.7 §二），
+#     按轮归档会把「跨执行延续」的载体本身毁掉。
+#
+# 🔴 归档的**执行者**是框架，不是那个具现（v1.3 §五）——
+#    所以这里读的是 Story 上的**归属记录**，**不去找创建者**（它可能早已消失）。
+#
+# 🔴 判不出来时**不动**（未登记 / 查无绑定记录 / 读库失败）:
+#    误归档一条还在复用的 Story，比漏归档一条更贵 —— 保守分支是显式的判断，
+#    不是「忘了写」。
+
+#: 归档判据的机械取值 —— 进日志 / 供测试断言用（**不是** ``status`` 的取值）
+ARCHIVE_REASON_INCARNATION = "incarnation-created"   # 具现创建 → 交付即归档
+ARCHIVE_REASON_TIMER_ONESHOT = "timer-per-run"       # 定时的一次性 Story → 事务结束归档
+
+
+def auto_archive_reason(created_by_incarnation: str, *, recurring: bool | None) -> str:
+    """交付后是否该归档这条 Story —— **决策的唯一实现点** · The single decision point.
+
+    Args:
+        created_by_incarnation: Story 的创建归属（本模块列的取值空间）
+        recurring: 是否**循环 Story**（``singleton`` / ``window``）
+            - ``True``  —— 是循环 Story：**不随单次交付归档**
+            - ``False`` —— 绑定记录在册且是一次性（``per_run``）
+            - ``None``  —— **判不出来**（无绑定记录 / 读库失败）→ 保守不动
+
+    Returns:
+        ``""`` = **不归档**；非空 = 归档（值为机械判据，见 ``ARCHIVE_REASON_*``）。
+
+    规则（顺序即优先级 —— 循环 Story 优先于一次性，因为「复用」是更强的约束）:
+
+    1. 未登记 / 人类创建 → **不归档**（人类侧保持显式归档，v1.3 §二）
+    2. 循环 Story（``recurring=True``）→ **不归档**（它要复用，v1.3 §六 缺口 2）
+    3. 具现创建（``<agent>#<N>``）→ **归档**
+    4. 定时创建（``timer``）+ **确知**一次性（``recurring=False``）→ **归档**
+    5. 其余（含 ``timer`` 但判不出来）→ **不归档**（保守）
+    """
+    creator = (created_by_incarnation or "").strip()
+    if not creator or creator.lower() == CREATOR_HUMAN:
+        return ""
+    if recurring is True:
+        return ""
+    if is_incarnation_creator(creator):
+        return ARCHIVE_REASON_INCARNATION
+    if creator.lower() == CREATOR_TIMER:
+        return ARCHIVE_REASON_TIMER_ONESHOT if recurring is False else ""
+    return ""
+
+
+def auto_archive_delivered_story(story_id: str, *, recurring: bool | None) -> str:
+    """交付后归档「一次性 Story」—— **执行的唯一实现点** · The single execution point.
+
+    调**现成** :func:`archive_story`（v1.9 §一：这是「接一个触发点」，
+    不是重新设计生命周期 —— ``archived`` 本来就是 ``status`` 的一个取值）。
+
+    幂等：已经归档的 Story 不重复写（否则 ``archived_at`` 被反复刷新，
+    那个时间戳就不再是「它是什么时候被了结的」）。
+
+    Args:
+        story_id: 交付的 Story
+        recurring: 见 :func:`auto_archive_reason`
+
+    Returns:
+        归档原因（非空 = **本次真的归档了**）；``""`` = 未归档（不存在 / 判据不成立 / 已归档）。
+    """
+    sid = (story_id or "").strip()
+    if not sid:
+        return ""
+    try:
+        story = get_story_opt(sid)
+    except Exception:  # noqa: BLE001 - 库不可读 ⇒ 判不出来 ⇒ 不归档（由调用方留痕）
+        return ""
+    if story is None:
+        return ""
+    reason = auto_archive_reason(story.created_by_incarnation, recurring=recurring)
+    if not reason:
+        return ""
+    if (story.status or "").strip() == "archived":
+        return ""
+    archive_story(sid)
+    return reason
+
+
 # ── DB connection ──
 
 FLOW_DB_PATH = os.environ.get(

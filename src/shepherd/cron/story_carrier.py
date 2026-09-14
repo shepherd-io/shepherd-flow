@@ -40,6 +40,8 @@ from .storage import (
     CronError,
     _fmt,
     _now,
+    _tx,
+    ensure_schema,
     get_story_binding,
     put_story_binding,
     touch_story_binding,
@@ -49,6 +51,12 @@ logger = logging.getLogger("shepherd.cron.story_carrier")
 
 # Story 绑定模式（§2.3）：none 不建 Story（默认，向后兼容）
 STORY_BINDING_MODES = ("none", "singleton", "per_run", "window")
+
+#: **循环 Story** 的绑定模式（``v1.3 §六 缺口 2``）——
+#: 长存复用（同一条 Story 承载多轮），因此**不随单次交付归档**。
+#: 归档规则（``flow/db.py::auto_archive_reason``）据此区分「一次性」与「循环」——
+#: 判据是「创建归属 × 绑定模式」两个维度，单看创建归属不够。
+RECURRING_BINDING_MODES: tuple[str, ...] = ("singleton", "window")
 
 # 窗口期粒度（binding=window 时必填）
 WINDOW_GRAINS = ("day", "week", "month")
@@ -269,6 +277,45 @@ def story_exists(story_id: str) -> bool:
         return flow_db.get_story_opt(story_id) is not None
     except Exception as exc:  # noqa: BLE001 - flow 库不可读 → 明确失败
         raise StoryUnavailable(f"Story 库不可读 · flow db unavailable: {exc}") from exc
+
+
+def is_recurring_story(story_id: str) -> bool | None:
+    """这条 Story 是不是「**循环 Story**」· Is this a recurring story?（D4 归档规则的输入）
+
+    循环 Story = 绑定模式 ∈ :data:`RECURRING_BINDING_MODES`（``singleton`` / ``window``）——
+    它**长存复用**（365 天 = 一条 Story + 365 条轮次，``v1.7 §二``），
+    因此**不随单次交付归档**；按轮归档会把「跨执行延续」的载体本身毁掉。
+
+    为什么由**载体**回答这个问题：绑定模式是**这里**的概念（``cron_story_bindings``），
+    ``flow`` 层不该知道 cron 的绑定词汇 —— 归档规则只问「是不是循环」这一个是/否。
+
+    Args:
+        story_id: 要判定的 Story
+
+    Returns:
+        ``True``  —— 是循环 Story（**不归档**）
+        ``False`` —— 绑定记录在册且是一次性（``per_run``）
+        ``None``  —— **查无绑定记录**（这条 Story 不来自定时载体，或绑定已被清理）
+                     ⇒ 调用方按「判不出来」处理（保守不动，见 ``flow.db.auto_archive_reason``）
+
+    Raises:
+        CronError / sqlite3 异常: runtime.db 不可读 —— **不吞**：
+            读库失败与「查无记录」是两件事（前者要留痕，后者是正常状态），
+            由调用方（``flow/avatar_wake.py``）决定「判不出来就不归档」并记日志。
+    """
+    sid = (story_id or "").strip()
+    if not sid:
+        return None
+    ensure_schema()
+    with _tx() as conn:
+        rows = conn.execute(
+            "SELECT mode FROM cron_story_bindings WHERE story_id = ?", (sid,)
+        ).fetchall()
+    modes = {str(r["mode"] or "").strip() for r in rows}
+    if not modes:
+        return None
+    # 任一绑定是循环模式 ⇒ 这条 Story 会被复用（多个 job 共绑同一 Story 时取最保守）
+    return bool(modes & set(RECURRING_BINDING_MODES))
 
 
 def _carrier_reply_channel(job: dict[str, Any]) -> tuple[str, str]:

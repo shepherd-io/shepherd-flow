@@ -33,15 +33,38 @@
   🔴 所以**调用方不需要、也不该知道现场 id 长什么样**（v1.6 §一原话）——
      :func:`wake` **不接受调用方传入的 ``session_id``**：那正是要被消灭的越权。
 
-── 职责边界（只做三件事）· Scope ────────────────────────────────────
+── 职责边界（只做四件事）· Scope ────────────────────────────────────
 
   ① **生成现场 id** —— 本次唤醒专属、**永不复用**（:func:`new_scene_id`）
   ② **登记一次性具现** —— 转调 C4 接线层 :func:`avatar_lifecycle.on_session_start`
      （号数 / 归属 / 额度 / 队列**全部是 C1/C2/C3 现成逻辑**，本模块一行都不重写）
   ③ **交付** —— :func:`deliver`：唤醒段结束（**失败也是交付**，术语表 §9）→
      结束该现场的分身并**释放号数额度**（只释放不结束 = 额度永久泄漏 = 静默停摆）
+  ④ **归档**（D4）—— 交付时，**一次性 Story** 随之归档（在 :func:`deliver` 内）：
+     判据 = 「创建归属 × 是否循环 Story」，实现在 ``flow/db.py::auto_archive_reason``（唯一决策点），
+     执行调**现成** ``flow.db.archive_story``（**不重造**，v1.9 §一）。
+     **人类创建 / 循环 Story（``singleton`` / ``window``）不触发**；判不出来则不动（保守）。
 
   ⚠️ 不做：不改 C1/C2/C3/C4 的内部逻辑；不碰审批挂起路径（``core/loop.py``）。
+
+── 归档：交付是它的**必然触发点**（D4）· Archive ─────────────────────
+
+  ``v1.3 §四 理由 4``：归档原本挂在「人显式归档」上 ⇒ 无人做 ⇒ 永久粘着。
+  修法不是换一个时点，而是**把归档接回因果链**：
+
+  > **一次唤醒 → 交付结束** —— 这是唤醒模型的**必然终点**，不是「恰好会发生的事」。
+
+  ⇒ 所以触发点就在这里（:func:`deliver`），**一次交付 = 一次归档判定**：
+
+    - **一次性 Story**（具现创建 / ``per_run`` 定时创建）→ 归档
+    - **循环 Story**（``singleton`` / ``window``）→ **不归档**（它要复用，365 天一条）
+    - **人类创建** → **不归档**（人类侧仍显式归档，``v1.3 §二`` 两条通道不交叉）
+    - **判不出来**（未登记 / 无绑定记录 / 读库失败）→ **不归档**（保守：误归档更贵）
+
+  🔴 归档的**执行者**是框架，不是那个具现（``v1.3 §五``）——
+     读的是 Story 上的**归属记录**，**不去找创建者**（它可能早已消失）。
+  🔴 归档**永不抛异常** —— 它是收尾；收尾出错不得让业务失败再变形一次
+     （与 :func:`deliver` 同一条纪律）。
 
 ── 唤醒源（封闭取值）· Wakers ──────────────────────────────────────
 
@@ -87,6 +110,7 @@ from typing import Any, Mapping
 
 from . import avatar as _avatar
 from . import avatar_lifecycle as _lifecycle
+from . import db as _flow_db
 
 logger = logging.getLogger(__name__)
 
@@ -356,6 +380,58 @@ def wake(
 
 
 # ══════════════════════════════════════════════════════════════════════
+# 归档 · Auto-archive —— 「一次性 Story 交付后归档」（D4）
+# ══════════════════════════════════════════════════════════════════════
+
+def _story_is_recurring(story_id: str) -> bool | None:
+    """这条 Story 是不是**循环 Story**（``singleton`` / ``window``）· Probe.
+
+    判定的唯一读点在 ``cron.story_carrier``（绑定模式是那里的概念）——
+    **惰性导入**：避免 ``flow`` → ``cron`` 的模块级依赖（同 ``flow/delivery.py`` 既有做法）。
+
+    Returns:
+        ``True`` / ``False`` / ``None``（判不出来 —— 无绑定记录或读库失败）。
+    🔴 **不抛异常**：判据不可读 ⇒ 返回 ``None`` ⇒ 调用方保守不动，但**留痕**（不静默）。
+    """
+    sid = (story_id or "").strip()
+    if not sid:
+        return None
+    try:
+        from ..cron import story_carrier
+
+        return story_carrier.is_recurring_story(sid)
+    except Exception as exc:  # noqa: BLE001 - 判据读不到不得阻断交付
+        logger.warning(
+            "归档判据不可读（story=%s）→ 按「判不出来」处理（不归档）· "
+            "story-mode probe failed, staying conservative: %s", sid, exc,
+        )
+        return None
+
+
+def _auto_archive_delivered_story(story_id: str) -> str:
+    """交付后归档「一次性 Story」—— **接线的唯一落点** · Auto-archive after delivery.
+
+    决策与执行都在 ``flow/db.py``（``auto_archive_reason`` / ``auto_archive_delivered_story``）；
+    本函数只负责把「这条 Story 是不是循环的」这一个输入补齐。
+
+    Returns:
+        归档原因（``""`` = 未归档）。
+    🔴 **永不抛异常** —— 归档是**收尾**：收尾出错不得让业务失败再变形一次。
+    """
+    sid = (story_id or "").strip()
+    if not sid:
+        return ""
+    try:
+        return _flow_db.auto_archive_delivered_story(sid, recurring=_story_is_recurring(sid))
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "归档失败（story=%s）：唤醒已交付但 Story 未归档 → 需人工介入 · "
+            "auto-archive failed: %s", sid, exc,
+        )
+        return ""
+
+
+# ══════════════════════════════════════════════════════════════════════
 # 交付 · deliver —— 唤醒段结束（**失败也是交付**）
 # ══════════════════════════════════════════════════════════════════════
 
@@ -380,6 +456,12 @@ def deliver(
         （正是这一整轮在修的病；C4 ``_end_one`` 的兜底理由与此同源）
       - 结束动作全部复用 C3 ``end_incarnation``（**结束 + 立即拉起队列头**，
         「排了队却永远不执行」比直接拒绝更糟）
+
+    并在**同一次交付**里做归档判定（D4 · ``v1.3 §四 理由 4``）——
+    「一次唤醒 → 交付结束」是唤醒模型的**必然终点**，归档因此有了必然触发点：
+
+      - **一次性 Story**（具现创建 / ``per_run``）→ 归档
+      - **循环 Story**（``singleton`` / ``window``）｜**人类创建**｜判不出来 → **不归档**
 
     两条路径（都是现成接口，**不新造**）:
 
@@ -413,6 +495,7 @@ def deliver(
     agent = getattr(awakening, "agent", "") or ""
     story_id = getattr(awakening, "story_id", "") or ""
 
+    ended: list[Any] = []
     try:
         if failed:
             ended = _lifecycle.on_session_failed(
@@ -429,15 +512,24 @@ def deliver(
             "交付失败 · deliver failed (scene=%s failed=%s): %s — 额度可能未释放",
             session_id, failed, exc,
         )
-        return []
+        # ⚠️ 此处**不 return**：交付**已经发生**（失败也是交付，术语表 §9）——
+        #    Story 的了结不因收尾动作出错而搁置，否则又是「没人归档」那一个病。
+        ended = []
+
+    # ── 归档（D4）：交付即判定「这条 Story 是否随本次交付了结」──────────
+    # 永不抛；判据与执行见 flow/db.py，本模块只补齐「是否循环 Story」这一个输入。
+    archived = _auto_archive_delivered_story(story_id)
 
     logger.info(
-        "交付 · deliver: scene=%s waker=%s failed=%s ended=%s mode=%s reason=%s",
+        "交付 · deliver: scene=%s waker=%s failed=%s ended=%s mode=%s reason=%s "
+        "story=%s archived=%s",
         session_id,
         getattr(awakening, "waker", "-") or "-",
         failed,
         len(ended or []),
         mode or ("release(failed)" if failed else "auto"),
         reason or "auto",
+        story_id or "-",
+        archived or "-",
     )
     return list(ended or [])
