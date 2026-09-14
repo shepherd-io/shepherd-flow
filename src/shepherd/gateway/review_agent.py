@@ -335,6 +335,10 @@ class ReviewAgent:
                         try:
                             tool_result = await registry.execute(name, args)
                         except KeyError:
+                            # Defensive net only: ToolRegistry.execute() returns a
+                            # "not registered" string instead of raising, so the
+                            # model gets the tool name + available list and can
+                            # self-correct. Kept for duck-typed registries.
                             tool_result = f"Tool '{name}' not registered"
                         except Exception as exc:
                             tool_result = f"Tool error: {exc}"

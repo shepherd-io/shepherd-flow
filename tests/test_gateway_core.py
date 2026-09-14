@@ -628,6 +628,112 @@ class TestGatewayCore:
         assert "Agent error" in results[0]["response"]
 
 
+class TestUnknownToolDoesNotFailGateway:
+    """事故复现（2026-09-13）：模型幻觉出工具名 `sandbox` → 用户收到
+    ``(Agent error: 'sandbox')``。
+
+    判据：「能报错的降级续跑；不能报错的硬失败。」未知工具**能报错**
+    ⇒ 网关这一层拿到的是**正常回复**，不是异常 fallback。
+
+    这条用例走完整链路：GatewayCore → _run_agent → agent_loop →
+    ToolRegistry.execute（未注册名）→ tool_result → 第二轮 LLM → 用户。
+    旧代码在此必然红：`KeyError` 冒到 gateway 的 ``except``。
+    """
+
+    @pytest.mark.asyncio
+    async def test_hallucinated_tool_name_yields_normal_reply(
+        self, full_mock_adapter, router_db
+    ):
+        from shepherd.core.loop import agent_loop
+        from shepherd.tools.registry import ToolRegistry
+
+        router = AgentRouter(
+            mode="shared",
+            db_path=router_db,
+            profile_names=["agent-a"],
+            default_profile="agent-a",
+        )
+
+        registry = ToolRegistry()
+
+        async def _echo(text: str = "") -> str:
+            return f"echo: {text}"
+
+        registry.register({
+            "name": "echo",
+            "description": "Echo back the input",
+            "input_schema": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": [],
+            },
+            "handler": _echo,
+        })
+
+        llm = AsyncMock()
+        llm.chat.side_effect = [
+            {   # 第一轮：模型幻觉出一个不存在的工具
+                "content": "",
+                "tool_calls": [
+                    {"id": "t1", "name": "sandbox", "input": {"cmd": "pwd"}}
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 3},
+            },
+            {   # 第二轮：读到「不存在 + 可用清单」后自我纠正，正常回答
+                "content": "没有 sandbox 这个工具，我用现有能力回答。",
+                "tool_calls": [],
+                "usage": {"input_tokens": 10, "output_tokens": 3},
+            },
+        ]
+
+        async def real_agent(user_message, config, **kwargs):
+            with patch("shepherd.core.loop.LLM") as llm_cls:
+                llm_cls.from_merged_config.return_value = llm
+                return await agent_loop(
+                    user_message, config, registry=registry
+                )
+
+        core = GatewayCore(
+            adapter=full_mock_adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+            agent_fn=real_agent,
+            profile_config_loader=lambda pid: {
+                "model": {"default": "test"},
+                "base_url": "http://localhost",
+                "max_turns": 4,
+                "runtime": {"ack": {"done_prefix": False}},
+            },
+        )
+
+        results = await core.process({})
+        response = results[0]["response"]
+
+        # ① 用户看到正常回复，而不是异常 fallback
+        assert not response.startswith("(Agent error:")
+        assert "Agent error" not in response
+        assert response == "没有 sandbox 这个工具，我用现有能力回答。"
+
+        # ② 模型确实读到了「不存在 + 可用清单」（第二轮的 messages 里）
+        second_call_messages = llm.chat.call_args_list[1].args[0]
+        tool_contents = [
+            str(block.get("content", ""))
+            for msg in second_call_messages
+            if isinstance(msg.get("content"), list)
+            for block in msg["content"]
+            if isinstance(block, dict) and block.get("type") == "tool_result"
+        ]
+        assert tool_contents, "模型没收到 tool_result"
+        assert "sandbox" in tool_contents[0]
+        assert "not registered" in tool_contents[0]
+        assert "echo" in tool_contents[0]
+
+        # ③ 送达的是正常回复（不是错误文本）
+        assert full_mock_adapter.send_message.await_count >= 1
+
+
 class TestCreateGateway:
 
     def test_create_gateway_shared_mode(self, tmp_path):
