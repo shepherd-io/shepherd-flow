@@ -737,7 +737,12 @@ class CronScheduler:
 
         timeout = float(job.get("timeout_seconds") or 600)
         try:
-            result = await asyncio.wait_for(self._run_declared(job), timeout=timeout + 5)
+            # 人工触发（run-once）是这一轮的**触发方式**，显式声明（v1.7 §二②）：
+            # 与调度周期发现到期不同 —— 排查时要能分辨「这次是我手动跑的」。
+            result = await asyncio.wait_for(
+                self._run_declared(job, trigger_kind=_carrier.TRIGGER_MANUAL),
+                timeout=timeout + 5,
+            )
             if not isinstance(result, dict):
                 result = {"status": "error", "reason": f"非法返回类型: {type(result).__name__}"}
         except asyncio.TimeoutError:
@@ -749,6 +754,7 @@ class CronScheduler:
         self._finish_job(
             job, result, started_at, int(time.time() * 1000) - started_ms,
             reschedule=False,
+            trigger_kind=_carrier.TRIGGER_MANUAL,
         )
         return result
 
@@ -887,7 +893,11 @@ class CronScheduler:
             # 执行体自身按声明超时收尾（见 _run_script 的子进程清理）；外层的
             # wait_for 只作兜底，留 5s 余量 —— 否则会在执行体清理子进程之前
             # 抢先把协程取消掉，留下孤儿进程。
-            result = await asyncio.wait_for(self._run_declared(job), timeout=timeout + 5)
+            # 调度周期发现任务到期 → 这一轮的触发方式是**定时**（默认值，v1.7 §二②）
+            result = await asyncio.wait_for(
+                self._run_declared(job, trigger_kind=_carrier.TRIGGER_SCHEDULED),
+                timeout=timeout + 5,
+            )
             if not isinstance(result, dict):
                 result = {"status": "error", "reason": f"非法返回类型: {type(result).__name__}"}
         except asyncio.TimeoutError:
@@ -898,7 +908,10 @@ class CronScheduler:
 
         duration_ms = int(time.time() * 1000) - started_ms
         result["duration_ms"] = duration_ms
-        status = self._finish_job(job, result, started_at, duration_ms)
+        status = self._finish_job(
+            job, result, started_at, duration_ms,
+            trigger_kind=_carrier.TRIGGER_SCHEDULED,
+        )
 
         # 结果交付与智能体反应（§十）：正常完成默认不唤醒，非正常结束把结果投递给归属。
         # 连续失败达阈值 → 走升级路径（§十一 11.2），不再走常规唤醒。
@@ -950,14 +963,19 @@ class CronScheduler:
         duration_ms: int,
         *,
         reschedule: bool = True,
+        trigger_kind: str = _carrier.TRIGGER_SCHEDULED,
     ) -> str:
         """写运行日志并把任务放回控制态，按结果更新失败计数/自动暂停/下次触发。
 
         ``reschedule=False``（手动 run-once）不动 ``next_run_at`` —— 人工触发不改变
         任务自身的节律。
+
+        ``trigger_kind`` 落进运行日志（cron_run_log）的这一轮：轮次记录因而齐备
+        「轮次标识 / 触发方式 / 起止 / 结果」四项。缺省 ``scheduled``。
         """
         job_id = job["id"]
         status = str(result.get("status") or "error")
+        kind = _carrier.normalize_trigger_kind(trigger_kind)
         completed_at = _fmt(_now())
         error = result.get("reason") if status not in ("ok", "skipped") else None
 
@@ -985,10 +1003,11 @@ class CronScheduler:
         with _tx() as conn:
             conn.execute(
                 """INSERT INTO cron_run_log
-                   (job_id, status, started_at, completed_at, duration_ms, error, output)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   (job_id, status, started_at, completed_at, duration_ms, error, output,
+                    trigger_kind)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, status, started_at, completed_at, duration_ms,
-                 error, str(result)),
+                 error, str(result), kind),
             )
             conn.execute(
                 """UPDATE cron_jobs
@@ -1012,7 +1031,12 @@ class CronScheduler:
 
     # ── 执行体分发（§二 执行体分级）────────────────────────────
 
-    async def _run_declared(self, job: dict[str, Any]) -> dict[str, Any]:
+    async def _run_declared(
+        self,
+        job: dict[str, Any],
+        *,
+        trigger_kind: str = _carrier.TRIGGER_SCHEDULED,
+    ) -> dict[str, Any]:
         """按任务**显式声明的参与程度**执行（§二 2.2）。
 
         ``script``  → 只跑确定性部分
@@ -1023,6 +1047,11 @@ class CronScheduler:
         把它的持久状态（当前阶段 / 既往结论 / 失败依据）注入智能体段；执行后把结论与
         进展写回 Story。定位失败 → 明确失败（不能用错误的上下文执行）；写回失败挂到
         结果上（不掩盖执行本身的结果）。
+
+        **轮次触发方式**（v1.7 §二②）：本轮是**怎么被触发**的，由调用方声明 ——
+        调度周期发现到期 → ``scheduled``（默认）；人工 ``run-once`` → ``manual``。
+        它随写回落进这一轮的记录（执行记录任务 + 进度日志）与运行日志，供事后分辨
+        「这次是定时的，还是我手动跑的」。
 
         静态编排（§五）：steps 声明时，智能体段由多个智能体接力完成（见
         :meth:`_run_agent_segment`）。
@@ -1066,7 +1095,11 @@ class CronScheduler:
         )
 
         if binding is not None:
-            self._write_story_back(run_job, binding, result, run_marker=run_marker)
+            self._write_story_back(
+                run_job, binding, result,
+                run_marker=run_marker,
+                trigger_kind=trigger_kind,
+            )
         return result
 
     def _write_story_back(
@@ -1076,8 +1109,13 @@ class CronScheduler:
         result: dict[str, Any],
         *,
         run_marker: str,
+        trigger_kind: str = _carrier.TRIGGER_SCHEDULED,
     ) -> None:
-        """结论与进展写回 Story（§2.3）。写回失败只挂结果，不改执行结论。"""
+        """结论与进展写回 Story（§2.3）。写回失败只挂结果，不改执行结论。
+
+        ``trigger_kind`` 原样传到写回点（这一轮**怎么被触发**的），落到执行记录任务的
+        标题前缀与进度日志抬头上（v1.7 §二②）。
+        """
         status = str(result.get("status") or "error")
         blockers = [str(result.get("reason") or "")] if status != "ok" else []
         try:
@@ -1090,6 +1128,7 @@ class CronScheduler:
                 blockers=[b for b in blockers if b],
                 artifacts=_carrier.artifacts_of(result),
                 run_marker=run_marker,
+                trigger_kind=trigger_kind,
             )
         except _carrier.StoryUnavailable as exc:
             logger.warning(
@@ -1102,6 +1141,7 @@ class CronScheduler:
         result["story_phase"] = info.get("phase_title")
         result["story_task"] = info.get("task_id")
         result["story_writeback"] = info.get("channel")
+        result["trigger_kind"] = info.get("trigger_kind")
 
     async def _run_script_segment(self, job: dict[str, Any]) -> dict[str, Any]:
         """脚本段：确定性工作（系统维护或命令行），不引入智能体的不确定性。"""

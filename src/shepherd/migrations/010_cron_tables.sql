@@ -26,7 +26,11 @@ CREATE TABLE IF NOT EXISTS cron_run_log (
     completed_at TEXT,
     duration_ms INTEGER,
     error TEXT,
-    output TEXT
+    output TEXT,
+    -- 轮次触发方式（v1.7 §二②）：scheduled（定时到达）| manual（人工触发）。
+    -- 一轮 = 一次执行；时间只是一种触发方式，排查时要知道这轮是谁触发的。
+    -- 老库由 cron/storage.py::ensure_schema() 幂等补列（历史轮次回填 scheduled）。
+    trigger_kind TEXT NOT NULL DEFAULT 'scheduled'
 );
 
 CREATE INDEX IF NOT EXISTS idx_cj_status ON cron_jobs(status);

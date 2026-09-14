@@ -14,7 +14,9 @@
    当前处于哪个阶段 / 遇到意外如何规避（前因与既往结论）/ 失败为何可分析。
 
 3. **执行后把结论与进展写回 Story** —— 阶段任务 + 进度日志（§2.3）；下一次执行
-   （或下一次接手的智能体）能读到上一次的结论，失败可依据历史被分析。
+   （或下一次接手的智能体）能读到上一次的结论，失败可依据历史被分析。写回的这条
+   「执行记录」= **一轮**，且带**触发方式**（``scheduled`` 定时到达 / ``manual`` 人工触发，
+   ``v1.7 §二②``）—— 轮次不由时间定义，时间只是一种触发方式。
 
 设计取舍（与设计文档的偏差见任务评论）：
 
@@ -38,11 +40,14 @@ from typing import Any
 
 from .storage import (
     CronError,
+    TRIGGER_MANUAL,
+    TRIGGER_SCHEDULED,
     _fmt,
     _now,
     _tx,
     ensure_schema,
     get_story_binding,
+    normalize_trigger_kind,
     put_story_binding,
     touch_story_binding,
 )
@@ -65,7 +70,25 @@ WINDOW_GRAINS = ("day", "week", "month")
 CONTEXT_LOG_LIMIT = 5
 
 # 执行记录任务标题前缀（人工排查时一眼可辨）
+#: **定时**触发的轮次（既定字面量，向后兼容）
 RUN_TASK_PREFIX = "⏱ 定时执行 · cron run"
+
+#: **人工**触发的轮次（``cron run-once`` / 修好失败后的重跑，v1.7 §二②③）。
+#: 不能复用「定时执行」字面量：标题是人排查时的第一入口，把手动重跑标成定时，
+#: 等于记录了一个**与事实相反**的结论 —— 这正是「记录触发方式」要避免的事。
+RUN_TASK_PREFIX_MANUAL = "⏱ 手动执行 · cron run"
+
+#: 触发方式 → 执行记录任务标题前缀（**扩展位**：新增触发方式时在此补一行）
+RUN_TASK_PREFIXES: dict[str, str] = {
+    TRIGGER_SCHEDULED: RUN_TASK_PREFIX,
+    TRIGGER_MANUAL: RUN_TASK_PREFIX_MANUAL,
+}
+
+#: 触发方式 → 写回进度日志时的人类可读标签
+TRIGGER_LABELS: dict[str, str] = {
+    TRIGGER_SCHEDULED: "定时任务 · scheduled",
+    TRIGGER_MANUAL: "定时任务 · manual",
+}
 
 # Story 标题前缀（明确「这条 Story 由哪条定时任务承载」）
 TITLE_PREFIX = "[cron:{job_id}] "
@@ -221,6 +244,34 @@ def binding_key(
         return run_marker or f"run:{_fmt(now or _now())}"
     if mode == "window":
         return window_key(str(window or ""), now)
+    return None
+
+
+# ── 轮次触发方式（v1.7 §二②）──────────────────────────────
+# 「**轮次不由时间定义 —— 时间只是一种触发方式**」：一轮 = 一次唤醒 = 一次执行，
+# 无论成功与失败都算一轮。触发方式只是这一轮的属性，记录它是为了让排查时能分辨
+# 「这次是定时的，还是我手动跑的」（失败后修好再手动跑一次 = 该任务的又一轮）。
+
+def run_task_prefix(trigger_kind: str = TRIGGER_SCHEDULED) -> str:
+    """轮次触发方式 → 执行记录任务标题前缀。
+
+    Raises:
+        CronError: 未知触发方式（**不静默套用定时口径** —— 记错比不记更坏）。
+    """
+    kind = normalize_trigger_kind(trigger_kind)
+    return RUN_TASK_PREFIXES[kind]
+
+
+def trigger_kind_of_title(title: str) -> str | None:
+    """从执行记录任务标题反解触发方式 —— 「可查」的那一半。
+
+    轮次记录落在 Story 上（执行记录任务 + 进度日志）之后，不看运行日志也能分辨
+    某轮是定时还是手动。查不出来 → ``None``（不是载体写的轮次记录，不瞎猜）。
+    """
+    text = str(title or "")
+    for kind, prefix in RUN_TASK_PREFIXES.items():
+        if text.startswith(prefix):
+            return kind
     return None
 
 
@@ -538,18 +589,29 @@ def write_back(
     blockers: list[str] | None = None,
     artifacts: list[str] | None = None,
     run_marker: str = "",
+    trigger_kind: str = TRIGGER_SCHEDULED,
 ) -> dict[str, Any]:
-    """把本次执行的结论与进展写回 Story（§2.3）。
+    """把本次执行的结论与进展写回 Story（§2.3）—— 一条「执行记录」任务 = 一次执行 = **一轮**。
 
     落在**当前阶段**下一条「执行记录」任务 + 进度日志：
 
     - 成功 → 任务 done，进度日志 status=done
     - 失败 → 任务 in_progress + 阻塞项（失败依据，供下一次执行与人工分析）
+    - **触发方式**（v1.7 §二②）：``trigger_kind`` 落进任务标题前缀与进度日志抬头，
+      于是这一轮的「轮次标识 / 触发方式 / 起止 / 结果」四项齐备、事后可查。
+      缺省 ``scheduled``（定时是默认触发方式）；人工触发由调用方显式传 ``manual``。
+
+    Args:
+        trigger_kind: ``scheduled``（定时到达）| ``manual``（人工触发）。
+            未知取值 → :class:`CronError`（不静默归一到 scheduled）
 
     Returns:
-        {channel, story_id, phase_id, task_id, report_id, status}
+        {channel, story_id, phase_id, task_id, report_id, status, trigger_kind}
     """
     from ..flow import db as flow_db
+
+    # 触发方式先校验：未知取值**在写任何东西之前**就明确失败（不留半截记录）
+    kind = normalize_trigger_kind(trigger_kind)
 
     story_id = binding.story_id
     ok = status == "ok"
@@ -564,14 +626,14 @@ def write_back(
         task = flow_db.create_task(
             phase_id=phase.id,
             story_id=story_id,
-            title=f"{RUN_TASK_PREFIX} · {run_marker or _fmt(_now())}",
+            title=f"{run_task_prefix(kind)} · {run_marker or _fmt(_now())}",
             assignee=str(job.get("owner") or ""),
         )
         report = flow_db.write_progress_log(
             story_id=story_id,
             task_id=task.id,
             status="done" if ok else "in_progress",
-            summary=_writeback_summary(status, summary),
+            summary=_writeback_summary(status, summary, trigger_kind=kind),
             blockers=list(blockers or []) if not ok else [],
             artifacts=list(artifacts or []),
         )
@@ -588,6 +650,7 @@ def write_back(
         "task_id": task.id,
         "report_id": report.report_id,
         "status": "done" if ok else "in_progress",
+        "trigger_kind": kind,
     }
 
 
@@ -598,20 +661,87 @@ def _last_phase(story_id: str):
     return phases[-1] if phases else None
 
 
-def _writeback_summary(status: str, summary: str) -> str:
+def _writeback_summary(
+    status: str,
+    summary: str,
+    *,
+    trigger_kind: str = TRIGGER_SCHEDULED,
+) -> str:
     """写回 Story 的结论文本（§2.3）。
 
     与「投递消息」不同，写回是给**下一次执行 / 下一个接手的智能体**读的：接力（§五）
     的分步结论必须完整留下，否则 Story 的「既往结论」只剩第一步，失败就无法依据历史
     被分析。超上限时**显式标注截断**，而不是静默丢弃尾部的步骤结论。
+
+    抬头带**触发方式**（v1.7 §二②）：既有的 ``[定时任务 ok]`` 分辨不出这轮是定时还是
+    人工重跑，排查时会看错。
     """
-    head = f"[定时任务 {status}] "
+    label = TRIGGER_LABELS[normalize_trigger_kind(trigger_kind)]
+    head = f"[{label} {status}] "
     body = str(summary or "").strip()
     room = WRITEBACK_SUMMARY_LIMIT - len(head)
     if len(body) > room:
         marker = " …（结论过长已截断 · truncated）"
         body = body[: max(room - len(marker), 0)] + marker
     return (head + body) or head.strip()
+
+
+# ── 轮次记录读取（v1.7 §二）────────────────────────────────
+
+def round_records(story_id: str, *, log_limit: int = 200) -> list[dict[str, Any]]:
+    """读这条 Story 下的**轮次记录** —— 轮次标识 / 触发方式 / 结果（Story 侧那份）。
+
+    轮次记录 = 定时载体每执行一次写回的那条「执行记录」任务 + 它的进度日志
+    （一次执行 = 一轮，无论成功与失败）。「循环 Story 长存、下面挂多条轮次记录，
+    365 天 = 一条 Story + 365 条轮次」正是 v1.7 §二 的记录形态。
+
+    ⚠️ **起止的权威口径在运行日志**：Story 侧只记「这一轮的结论何时落库」
+    （``recorded_at``）与状态；轮的真正起止（``started_at`` / ``completed_at`` /
+    ``duration_ms``）在 ``cron_run_log`` —— 用 :func:`storage.list_run_records` 读。
+    两处都带 ``trigger_kind``，因此「这轮是定时的还是人手动跑的」处处对得上。
+
+    Args:
+        story_id: 要读的 Story
+        log_limit: 进度日志扫描上限（按时间取最近的 N 条再与任务对齐）
+
+    Returns:
+        按写入顺序排列的轮次记录列表，每项：
+
+        - ``round`` —— 轮次标识（执行记录任务标题尾段 = 运行标记；无标记时取任务 id）
+        - ``trigger_kind`` —— 触发方式（``scheduled`` / ``manual``）
+        - ``recorded_at`` —— 这一轮结论的落库时刻
+        - ``status`` / ``summary`` / ``blockers`` —— 结果（失败时 blockers 是失败依据）
+
+    非载体写的任务（智能体自己的任务）**不进**列表 —— 不是轮次记录就不冒充轮次记录。
+    """
+    from ..flow import db as flow_db
+
+    flow_db.ensure_schema()
+    logs_by_task: dict[str, dict[str, Any]] = {}
+    for row in flow_db.recent_progress_logs(story_id, limit=log_limit):
+        logs_by_task.setdefault(str(row.get("task_id") or ""), row)
+
+    records: list[dict[str, Any]] = []
+    for phase in flow_db.get_story_phases(story_id):
+        for task in flow_db.get_phase_tasks(phase.id):
+            kind = trigger_kind_of_title(task.title)
+            if kind is None:
+                continue
+            log = logs_by_task.get(task.id, {})
+            marker = str(task.title).split("·")[-1].strip()
+            records.append(
+                {
+                    "round": marker or task.id,
+                    "task_id": task.id,
+                    "phase_id": phase.id,
+                    "trigger_kind": kind,
+                    "recorded_at": log.get("created_at") or "",
+                    "status": task.status,
+                    "summary": log.get("summary") or "",
+                    "blockers": _blockers_text(log.get("blockers")),
+                }
+            )
+    return records
 
 
 # ── 结果摘要（供运行日志与唤醒消息）────────────────────────

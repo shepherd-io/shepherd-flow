@@ -30,6 +30,36 @@ class CronError(Exception):
     """任务定义/操作失败（命令行据此明确报错，不静默入库）。"""
 
 
+# ── 轮次触发方式（v1.7 §二②）────────────────────────────────
+# 「**轮次不由时间定义 —— 时间只是一种触发方式**」：一轮 = 一次唤醒 = 一次执行，
+# 触发方式只是这一轮的**属性**，不是轮次本身的定义（失败也算一轮，修好后手动再跑
+# 一次 = 该任务的又一轮）。记录它的价值：排查时能分辨「这次是定时的，还是我手动跑的」。
+#
+# 扩展位：新增触发方式（例如将来的「审批放行」「上游唤醒」）只在此元组加取值 ——
+# 读取侧按取值过滤，不写死「二选一」。
+TRIGGER_SCHEDULED = "scheduled"   # 定时到达（调度周期发现任务到期）
+TRIGGER_MANUAL = "manual"         # 人工触发（`cron run-once` / 修好失败后的重跑）
+TRIGGER_KINDS: tuple[str, ...] = (TRIGGER_SCHEDULED, TRIGGER_MANUAL)
+
+
+def normalize_trigger_kind(value: Any) -> str:
+    """规范化轮次触发方式；**缺省 → ``scheduled``**（定时是默认触发方式）。
+
+    Raises:
+        CronError: 取值不在 :data:`TRIGGER_KINDS` 内。**不静默归一**到某个默认值 ——
+            记错触发方式比不记录更坏（排查时会得出相反的结论）。
+    """
+    kind = str(value or "").strip().lower()
+    if not kind:
+        return TRIGGER_SCHEDULED
+    if kind not in TRIGGER_KINDS:
+        raise CronError(
+            f"未知轮次触发方式 · unknown trigger kind: {value!r} "
+            f"(valid: {', '.join(TRIGGER_KINDS)})"
+        )
+    return kind
+
+
 def _get_db_path() -> str:
     return os.path.expanduser(
         os.environ.get("SHEPHERD_RUNTIME_DB_PATH", RUNTIME_DB_PATH)
@@ -116,7 +146,8 @@ CREATE TABLE IF NOT EXISTS cron_run_log (
     completed_at TEXT,
     duration_ms INTEGER,
     error TEXT,
-    output TEXT
+    output TEXT,
+    trigger_kind TEXT NOT NULL DEFAULT 'scheduled'
 )
 """
 
@@ -236,6 +267,17 @@ def ensure_schema() -> None:
         for col, decl in _ADDED_JOB_COLUMNS.items():
             if col not in cols:
                 conn.execute(f"ALTER TABLE cron_jobs ADD COLUMN {col} {decl}")
+
+        # 轮次触发方式（v1.7 §二②）：老库的 cron_run_log 没有这一列 → 幂等补上。
+        # 既有轮次无从判断「当时是定时的还是手动的」，一律按**定时**回填
+        # （历史轮次都是调度周期触发的，人工 run-once 当时也没有记录口径）。
+        run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cron_run_log)")}
+        if "trigger_kind" not in run_cols:
+            conn.execute(
+                "ALTER TABLE cron_run_log ADD COLUMN "
+                f"trigger_kind TEXT NOT NULL DEFAULT '{TRIGGER_SCHEDULED}'"
+            )
+
         for ddl in _CRON_INDEXES:
             conn.execute(ddl)
 
@@ -352,4 +394,48 @@ def list_story_bindings(job_id: str | None = None, *, limit: int = 50) -> list[d
                 "SELECT * FROM cron_story_bindings ORDER BY created_at DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── 轮次记录读取（v1.7 §二）──────────────────────────────────
+# 一轮 = 一次唤醒 = 一次执行。``cron_run_log`` 每条 = 该任务的一轮，字段齐四项：
+#
+#   - 轮次标识 · round:  ``id``（该任务的第几轮，自增） + ``job_id``
+#   - 触发方式 · trigger: ``trigger_kind``（scheduled / manual）
+#   - 起止     · span:    ``started_at`` / ``completed_at``（``duration_ms``）
+#   - 结果     · outcome: ``status`` / ``error`` / ``output``
+#
+# 「记录触发方式的价值」（v1.7 §二②）：排查时一眼看出**这轮是定时的，还是人手动跑的**。
+
+def list_run_records(
+    job_id: str | None = None,
+    *,
+    trigger_kind: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """读轮次记录（按轮次倒序）。
+
+    Args:
+        job_id: 只看某条任务；None = 全部任务
+        trigger_kind: 只看某种触发方式（``scheduled`` / ``manual``）；
+            未知取值 → :class:`CronError`（不静默返回空集）
+        limit: 上限（取最近的 N 轮）
+    """
+    kind = normalize_trigger_kind(trigger_kind) if trigger_kind else None
+    ensure_schema()
+    where: list[str] = []
+    params: list[Any] = []
+    if job_id:
+        where.append("job_id = ?")
+        params.append(job_id)
+    if kind:
+        where.append("trigger_kind = ?")
+        params.append(kind)
+    sql = "SELECT * FROM cron_run_log"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(int(limit))
+    with _tx() as conn:
+        rows = conn.execute(sql, tuple(params)).fetchall()
     return [dict(r) for r in rows]
