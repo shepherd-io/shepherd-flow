@@ -286,6 +286,22 @@
 - **命令行**——供人与脚本使用（创建、列出、启用、停用、移除、立即执行一次）
 - **智能体工具**——供智能体自己登记周期工作
 
+**当前实现状态**（按代码现状核实，逐条可指认）：
+
+- **命令行通道** ✅ 已实现——`src/shepherd/cli.py` 的 `cron` 子命令（`list` / `show` / `create` / `update` / `enable` / `disable` / `remove` / `run-once` / `audit` / `wakes` / `stories`）
+- **智能体工具通道** ✅ 已实现——`src/shepherd/tools/cron_tool.py`（工具名 `cron`），在 `src/shepherd/core/loop.py` 的 `_build_registry()` 中登记，所有 profile 的主 agent 可见
+
+上列边界**在工具层强制**，不依赖调用方自觉（工具与后门拦截必须同时存在——只加工具不堵后门，这条通道就只是「建议性」的）：
+
+- **归属自锁**——`owner` 恒为调用者（`security/roles.py` 的 `current_profile_id()`），不作参数暴露，杜绝代他人登记
+- **执行体白名单**——`FORBIDDEN_JOB_TYPES` 禁 `backup` / `cleanup` / `curator` 等会删数据的维护类
+- **上限强制**——`max_runs` 必填且 ≤ 60（`MAX_RUNS_LIMIT`）、`timeout_seconds` ≤ 1800
+- **投递目标**——复用既有闸门（`cron/delivery.py` 的 `validate_delivery_target`），不在工具层另造一套
+- **递归防护**——定时执行上下文内（`cron/executor.py` 的 `CRON_CONTEXT_ENV` 非空）不得再登记任务
+- **表达式校验**——复用 `cron/scheduler.py` 的 `validate_schedule`，解析失败明确报错、不落库
+- **移除需审批**——`remove` 经审批引擎发卡，拒绝 / 超时 fail-closed 不删
+- **CLI 绕过后门已堵**——`terminal` 直调 `shepherd cron create/update/remove` 由 `src/shepherd/security/self_guard.py` 同步拦截（只读的 `list` / `show` / `audit` / `wakes` / `stories` 放行）
+
 **智能体侧的权限边界**（重要）：智能体创建任务等于获得**持续执行权**——一次性动作变成会重复发生的动作。因此：
 
 - 必须设置上限（最大执行次数、单次超时）
@@ -445,7 +461,13 @@
 
 - `src/shepherd/cron/scheduler.py` — 周期任务调度（cron 解析、生命周期、检查间隔、租约）
 - `src/shepherd/cron/delegate.py` — 父子同步委派（轮询、超时）
+- `src/shepherd/cron/executor.py` — 执行体分级与归属环境加载；**不再自造执行现场**（改为调 `flow/avatar_wake.py` 的 `wake`，跑完 `deliver`）
+- `src/shepherd/cron/story_carrier.py` — Story 载体（`singleton` / `per_run` / `window` 绑定模式 + 轮次记录 + `trigger_kind`）
 - `src/shepherd/cron/` — 任务定义、归属解析与执行体分发
+- `src/shepherd/flow/avatar_wake.py` — **唤醒入口**（具现模块的唯一产生路径：`wake` / `deliver`；现场 id 由此生成，不接受调用方传入）
+- `src/shepherd/flow/avatar_wake_tree.py` — **唤醒源树**（深度 / 宽度 / 轮次三个维度的上限；阈值取自 `config_loader` 的 `max_wake_tree_depth` / `max_wake_tree_width` / `max_wake_tree_rounds`，超限明确拒绝且可查）
+- `src/shepherd/tools/cron_tool.py` — 智能体侧任务通道（工具名 `cron`，边界在工具内强制；见 §九）
+- `src/shepherd/security/self_guard.py` — 拦 `shepherd cron create/update/remove` 的 CLI 绕过（保护上一条通道的门禁）
 - `src/shepherd/kanban/` — 委派任务落入的协作数据面
 - `src/shepherd/gateway/run_feishu.py` — 调度器随网关启动
 - `src/shepherd/cli.py` — 任务的命令行操作
