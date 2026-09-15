@@ -97,12 +97,16 @@ def bridge_to_feishu(
 
         type_labels = {
             "task":     "🎵 牧笛任务消息",
+            "request":  "🎵 牧笛需求消息",
             "feedback": "🎵 牧笛反馈消息",
             "reply":    "🎵 牧笛回复消息",
             "done":     "🎵 牧笛完成消息",
+            "deliver":  "🎵 牧笛交付消息",
             "query":    "🎵 牧笛咨询消息",
             "answer":   "🎵 牧笛回答消息",
             "chat":     "🎵 牧笛闲聊消息",
+            # v4.4: 协议协商告警（非消息类型，仅桥接展示用）· negotiation alert
+            "neg_alert": "⚠️ 牧笛协议告警",
         }
         title = type_labels.get(msg_type, "🎵 牧笛消息")
 

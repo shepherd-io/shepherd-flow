@@ -35,6 +35,7 @@ from shepherd.gateway.adapter_base import (
     SendResult,
 )
 from shepherd._feishu_bridge import bridge_to_feishu
+from shepherd.locales import LocaleManager
 
 # ── A2A v4.1 入站类型口径（接收方）────────────────────────────────
 # request = 提出需求（由接收方纳入其调度，不需要 story_id）
@@ -48,6 +49,54 @@ _AGENT_TYPES = ("task", "request", "feedback", "reply", "deliver", "done", "quer
 _STORY_CARRYING_TYPES = ("task", "request", "feedback", "reply", "deliver", "done")
 # 闭合类型：清掉本目标的 Story 绑定
 _TERMINAL_TYPES = ("deliver", "done")
+
+# ── v4.4 协议协商（握手 / 分级 / 告警）· Protocol negotiation ──────────────
+# 真源：shepherd-flute 的 spec/protocol.yaml + docs/protocol-negotiation.md。
+# 设计要点（对齐 Hermes 侧 gateway/platforms/flute.py）：
+#   · 适配器**只回一句话**（我是谁 / 版本 / 声称支持哪些类型）；
+#     类型集 / 状态机 / 差集全部由服务端回算 —— 适配器不自带第二份协议知识。
+#   · `hello` 挂在既有 `connected` 帧里（服务端兼容性红线），不另发新 event。
+#   · 老服务端没有 `hello` → 不握手、不告警，按旧行为（不得报错）。
+ADAPTER_NAME = "shepherd"
+ADAPTER_VERSION = "1.3.0"
+
+NEGOTIATED_OK = "OK"                 # L0：契约一致，不告警、零成本
+NEGOTIATED_DEGRADED = "DEGRADED"     # L1：降级续跑，老路径可用
+NEGOTIATED_MISMATCH = "MISMATCH"     # L2：硬失败（跑得通但可能算错）
+NEGOTIATED_BROKEN = "BROKEN"         # L3：结构变更，强制兜底
+NEGOTIATED_UNKNOWN = "UNNEGOTIATED"  # 未握手（老服务端 / 老客户端）：按旧行为
+
+# 服务端回算 status → 适配器状态（证据优先于标签：先看 status）
+_NEG_STATUS_TO_STATE = {
+    "ok": NEGOTIATED_OK,
+    "adapter_stale": NEGOTIATED_DEGRADED,
+    "server_stale": NEGOTIATED_DEGRADED,
+    "breaking": NEGOTIATED_MISMATCH,
+    "unnegotiated": NEGOTIATED_UNKNOWN,
+}
+# change_class → 适配器状态（status 缺失/未知时的兜底）
+_NEG_CLASS_TO_STATE = {
+    "L0": NEGOTIATED_OK,
+    "L1": NEGOTIATED_DEGRADED,
+    "L2": NEGOTIATED_MISMATCH,
+    "L3": NEGOTIATED_BROKEN,
+}
+
+_LM: LocaleManager | None = None
+
+
+def _lm() -> LocaleManager:
+    """模块级惰性 LocaleManager —— 用户可见文案一律走 locales（开发铁律 2）。"""
+    global _LM
+    if _LM is None:
+        _LM = LocaleManager()
+    return _LM
+
+
+def _json_types(types) -> str:
+    """类型列表的稳定文本形态（排序 + 不转义），用于日志与告警文案。"""
+    import json as _json
+    return _json.dumps(sorted(str(t) for t in types), ensure_ascii=False)
 
 
 class FluteAdapter(PlatformAdapter):
@@ -83,6 +132,20 @@ class FluteAdapter(PlatformAdapter):
         # v3.0: WebSocket connection statistics
         self._ws_connect_count = 0
         self._ws_last_connected: float = 0.0
+        # ── v4.4 协议协商状态 · protocol negotiation state ──
+        self._ws_conn = None                     # 当前 WS 连接（回 hello_ack 用）
+        self._server_protocol_version: str = ""
+        self._server_fingerprint: str = ""
+        self._server_hello: dict = {}            # 服务端首帧能力声明
+        self._server_declared_types = None       # None = 未握手（老服务端）
+        self._server_type_info: dict = {}        # 类型 → 真源声明（写告警文案用）
+        self._server_alias_map: dict = {}        # alias → canonical（服务端真源给的）
+        self._negotiation: dict = {}             # 最近一次 protocol_status 回算
+        self._negotiation_state: str = NEGOTIATED_UNKNOWN
+        self._negotiation_signature: str = ""    # 差异签名（告警去重键）
+        self._negotiation_injection: str = ""    # 会话注入行（正常态为空串 → 零成本）
+        self._injected_negotiation_signature: str = ""  # 已注入过的差异签名（同一条只注一次）
+        self._alerted_negotiation: set = set()   # 同一差异只告警一次，不刷屏
 
     # ── PlatformAdapter interface ──────────────────────
 
@@ -96,6 +159,11 @@ class FluteAdapter(PlatformAdapter):
         channel_id = raw.get("channel_id", "dm")
         sender = raw.get("sender", "unknown")
         content = raw.get("content", "")
+        # v4.4: 协议协商异常时，在正文前注入一行状态（正常态为空串 → 零 token 成本；
+        # 同一条差异只注入一次）。与 Hermes 侧 _build_message_event 的被动腿对齐。
+        _neg_notice = self.negotiation_notice()
+        if _neg_notice:
+            content = f"{_neg_notice}\n\n{content}"
         msg_type = raw.get("msg_type", "text")
         created_at = raw.get("created_at", "")
 
@@ -293,6 +361,11 @@ class FluteAdapter(PlatformAdapter):
                 print(f"[flute] WS fatal: {type(e).__name__}: {e}, reconnecting...")
             except Exception as e:
                 print(f"[flute] WS error: {e}, reconnecting...")
+            finally:
+                # v4.4: 连接断开 → 释放 WS 引用并回到未定级，等下次 connected 重新握手
+                self._ws_conn = None
+                self._negotiation_state = NEGOTIATED_UNKNOWN
+                self._negotiation_injection = ""
 
             if self._running:
                 delay = 3.0 + random.uniform(0, 2.0)
@@ -325,6 +398,10 @@ class FluteAdapter(PlatformAdapter):
         ) as ws:
             self._ws_connect_count += 1
             self._ws_last_connected = time.time()
+            self._ws_conn = ws                      # v4.4: 回 hello_ack 用
+            # v4.4: 新连接 → 回到未定级，等新的 connected/hello 重新握手定为
+            self._negotiation_state = NEGOTIATED_UNKNOWN
+            self._negotiation_injection = ""
             print(f"[flute] WS stream established: {self.agent_id} (connection #{self._ws_connect_count})")
 
             async for raw in ws:
@@ -335,10 +412,17 @@ class FluteAdapter(PlatformAdapter):
                 except json.JSONDecodeError:
                     continue
 
-                # Handle "connected" event
-                if data.get("event") == "connected":
+                # ── v4.4 协商帧：connected（含 hello）与差集回报 protocol_status
+                # 必须在此拦截 —— 它们**没有 id**，落到下面的消息分支会被丢弃，
+                # 握手就永远不会发生。
+                event = data.get("event")
+                if event == "connected":
                     inner = data.get("data", data)
                     print(f"[flute] WS confirmed: {inner.get('display_name', inner.get('agent_id'))}")
+                    await self._handle_connected_frame(inner)
+                    continue
+                if event == "protocol_status" and isinstance(data.get("data"), dict):
+                    self._handle_protocol_status(data["data"])
                     continue
 
                 # Skip own messages
@@ -413,6 +497,228 @@ class FluteAdapter(PlatformAdapter):
                         await cb(inbound)
                     except Exception as e:
                         print(f"[flute] Callback error: {e}")
+
+    # ── v4.4 协议协商：握手 / 分级 / 告警 · Protocol negotiation ────────
+
+    async def _handle_connected_frame(self, data: dict) -> None:
+        """连接首帧：接服务端 hello 能力声明 → 回 hello_ack。
+
+        `hello` 挂在既有 `connected` 帧的 data 里（服务端兼容性红线），因此读
+        `data["hello"]`；老服务端没有 hello → 不握手、不告警，按旧行为。
+        适配器**只回一句话**，协议知识（类型集 / 状态机 / 差集）全部由服务端算。
+        """
+        hello_raw = data.get("hello")
+        hello = hello_raw if isinstance(hello_raw, dict) else {}
+        self._server_protocol_version = str(
+            hello.get("protocol_version") or data.get("protocol_version") or ""
+        )
+        self._server_fingerprint = str(
+            hello.get("contract_fingerprint") or data.get("contract_fingerprint") or ""
+        )
+
+        types: list[str] = []
+        info: dict = {}
+        for t in hello.get("message_types") or []:
+            if isinstance(t, dict) and t.get("name"):
+                name = str(t["name"])
+                types.append(name)
+                info[name] = t
+            elif isinstance(t, str):
+                types.append(t)
+
+        if types:
+            self._server_declared_types = frozenset(types)
+            self._server_type_info = info
+        self._server_alias_map = {
+            str(a.get("alias")): str(a.get("canonical"))
+            for a in (hello.get("deprecated_aliases") or [])
+            if isinstance(a, dict) and a.get("alias") and a.get("canonical")
+        }
+        self._server_hello = hello
+
+        if not types:
+            # 老服务端：首帧没有能力声明 → 不握手、不报错、零成本
+            print(f"[flute] {_lm().t('flute.negotiation.log_no_hello')}", flush=True)
+            return
+
+        covered = set(types) <= set(_INBOUND_TYPES)
+        print(
+            f"[flute] hello: server={self._server_protocol_version or '?'} "
+            f"fingerprint={self._server_fingerprint or '?'} types={len(types)} covered={covered}",
+            flush=True,
+        )
+        await self._send_hello_ack(covered)
+
+    async def _send_hello_ack(self, covered: bool) -> None:
+        """回一句话：我是谁、版本、我声称支持哪些类型。
+
+        `contract_fingerprint` 只在「服务端声明的类型被适配器完全覆盖」时照抄服务端
+        —— 那是「我实现了这份契约」的诚实声明；一旦类型维度已有缺口就不冒充一致
+        （留空），把缺口交给 `claimed_types` 暴露给服务端回算 —— **证据优先于标签**。
+
+        `protocol_version` 一律照抄服务端：传输层 / 端点 / 状态机层面本次握手已证实
+        可用，真正可能缺的是类型（由差集证据说话），不靠版本号吓自己。
+        """
+        frame = {
+            "event": "hello_ack",
+            "data": {
+                "adapter_name": ADAPTER_NAME,
+                "adapter_version": ADAPTER_VERSION,
+                "protocol_version": self._server_protocol_version,
+                "contract_fingerprint": self._server_fingerprint if covered else "",
+                "claimed_types": sorted(_INBOUND_TYPES),
+            },
+        }
+        await self._send_ws_frame(frame, what="hello_ack")
+
+    async def _send_ws_frame(self, frame: dict, *, what: str) -> bool:
+        """向当前 WS 连接发一帧（失败只记日志，绝不影响读循环）。"""
+        ws = self._ws_conn
+        if ws is None:
+            return False
+        try:
+            await ws.send(json.dumps(frame, ensure_ascii=False))
+            print(
+                f"[flute] {_lm().t('flute.negotiation.log_ack_sent', adapter=ADAPTER_NAME, version=ADAPTER_VERSION)}",
+                flush=True,
+            )
+            return True
+        except Exception as e:  # noqa: BLE001 - 握手失败不能弄死连接
+            print(f"[flute] failed to send {what}: {e}", flush=True)
+            return False
+
+    def _handle_protocol_status(self, report: dict) -> None:
+        """服务端回算的差集与定级 → 适配器状态 + 告警（同一差异只推一次）。"""
+        state = self._state_from_report(report)
+        self._negotiation = dict(report)
+        self._negotiation_state = state
+        self._negotiation_signature = self._diff_signature(report)
+        injection = str(report.get("session_injection") or "") or self._local_injection_line(report, state)
+        self._negotiation_injection = (
+            injection if state not in (NEGOTIATED_OK, NEGOTIATED_UNKNOWN) else ""
+        )
+        print(
+            "[flute] " + _lm().t(
+                "flute.negotiation.log_status",
+                state=state,
+                change_class=report.get("change_class") or "?",
+                missing=_json_types(report.get("missing_types") or []),
+                extra=_json_types(report.get("extra_types") or []),
+                responsibility=report.get("responsibility") or "?",
+            ),
+            flush=True,
+        )
+        # 主动腿：异常才推，且同一条差异只推一次（不刷屏）
+        if state in (NEGOTIATED_DEGRADED, NEGOTIATED_MISMATCH, NEGOTIATED_BROKEN):
+            if self._negotiation_signature not in self._alerted_negotiation:
+                self._alerted_negotiation.add(self._negotiation_signature)
+                self._alert_negotiation(report, state)
+
+    @staticmethod
+    def _state_from_report(report: dict) -> str:
+        """服务端回算 → 适配器状态。**证据优先于标签**：先看 status，再退到 change_class。"""
+        status = str(report.get("status") or "").strip().lower()
+        change_class = str(report.get("change_class") or "").strip().upper()
+        if status == "breaking" and change_class == "L3":
+            return NEGOTIATED_BROKEN  # 结构变更 → 强制兜底（L2 才是硬失败）
+        if status in _NEG_STATUS_TO_STATE:
+            return _NEG_STATUS_TO_STATE[status]
+        return _NEG_CLASS_TO_STATE.get(change_class, NEGOTIATED_UNKNOWN)
+
+    @staticmethod
+    def _diff_signature(report: dict) -> str:
+        """差异签名：同一条差异只推一次的去重键（状态 + 定级 + 两个方向的差集）。"""
+        return "{}|{}|{}|{}".format(
+            report.get("status") or "",
+            report.get("change_class") or "",
+            ",".join(sorted(report.get("missing_types") or [])),
+            ",".join(sorted(report.get("extra_types") or [])),
+        )
+
+    def _type_explain(self, types) -> str:
+        """类型 → 服务端真源里的一句话说明（知识来自服务端，不写死在适配器里）。"""
+        parts = []
+        for t in types:
+            info = self._server_type_info.get(t) or {}
+            summary = str(info.get("summary") or "").strip()
+            parts.append(f"{t}（{summary}）" if summary else str(t))
+        return "：" + "、".join(parts) if parts else ""
+
+    @staticmethod
+    def _local_injection_line(report: dict, state: str) -> str:
+        """服务端没给 session_injection 时的兜底一行（机器可读格式，故不进 locales）。"""
+        return "[flute-adapter] status={} server={} adapter={} missing={} extra={}".format(
+            report.get("status") or state,
+            report.get("server_version") or "?",
+            ADAPTER_VERSION,
+            _json_types(report.get("missing_types") or []),
+            _json_types(report.get("extra_types") or []),
+        )
+
+    def _alert_negotiation(self, report: dict, state: str) -> None:
+        """主动腿：走飞书桥接直发本 agent 的 home channel。
+
+        自举原则：**适配器坏了，但 CLI 和服务端还在 —— 用还能用的那条腿，去报告
+        不能用的那条腿。** 告警必须带「下一步动作」，不能只说「出错了」。
+        """
+        lm = _lm()
+        missing = list(report.get("missing_types") or [])
+        extra = list(report.get("extra_types") or [])
+        url = report.get("diagnose_url") or (
+            f"/api/v1/diagnose?adapter={ADAPTER_NAME}&version={ADAPTER_VERSION}"
+        )
+        lines = [lm.t("flute.negotiation.alert_title", state=state)]
+        lines.append(lm.t(
+            "flute.negotiation.server_line",
+            server=report.get("server_version") or self._server_protocol_version or "?",
+            adapter=f"{ADAPTER_NAME} {ADAPTER_VERSION}",
+        ))
+        lines.append(lm.t(
+            "flute.negotiation.grading_line",
+            change_class=report.get("change_class") or "?",
+            status=report.get("status") or "?",
+            responsibility=report.get("responsibility") or "?",
+        ))
+        if missing:
+            lines.append(lm.t(
+                "flute.negotiation.missing_line",
+                types=_json_types(missing) + self._type_explain(missing),
+            ))
+        if extra:
+            lines.append(lm.t("flute.negotiation.extra_line", types=_json_types(extra)))
+        if report.get("fix_hint"):
+            lines.append(lm.t("flute.negotiation.hint_line", hint=report["fix_hint"]))
+        lines.append(lm.t("flute.negotiation.diagnose_line", url=url))
+        lines.append(lm.t("flute.negotiation.behavior_line"))
+        lines.append(lm.t("flute.negotiation.next_step_line"))
+        text = "\n".join(lines)
+
+        print("[flute] " + text.replace("\n", " | "), flush=True)
+        # 桥接未配置时明确留痕（历史上这里静默跳过过一次，排查很费劲）
+        try:
+            from shepherd._feishu_bridge import _get_bridge_config
+            bridge_enabled, chat_id, _ = _get_bridge_config()
+        except Exception:  # noqa: BLE001
+            bridge_enabled, chat_id = False, ""
+        if not bridge_enabled or not chat_id:
+            print(f"[flute] {lm.t('flute.negotiation.log_alert_channel_down')}", flush=True)
+            return
+        bridge_to_feishu({"content": text}, self.agent_id, "neg_alert", direction="inbound")
+
+    def negotiation_notice(self) -> str:
+        """被动腿 · 会话注入：异常时给出一行状态（正常态空串 → 零 token 成本）。
+
+        同一条差异只注入一次，避免每次对话都被刷一行（对齐 Hermes `_negotiation_injection_notice`）。
+        """
+        line = self._negotiation_injection
+        if not line:
+            return ""
+        if self._negotiation_signature and (
+            self._negotiation_signature == self._injected_negotiation_signature
+        ):
+            return ""
+        self._injected_negotiation_signature = self._negotiation_signature
+        return line
 
     def _resolve_sender_name(self, sender_id: str) -> str:
         """Resolve sender display name from Flute agents DB.

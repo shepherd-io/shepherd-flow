@@ -179,6 +179,7 @@ approval:
   receipt_line: "**{action}** — {target}"
   decided_by: "**审批人**: {decided_by}"
   # B 类审批（人类决策 · 持久对象 + 事件）· Class-B approval (human decision)
+  # 判据：这件事能不能等 —— 能等小时/天级走 B 类，秒级危险动作走 A 类。
   b_request_signal: "⏳ 待人类放行 — story {story_id} / phase {phase}：{reason}"
   b_decided_signal: "✅ 审批结果 {status} — story {story_id} / phase {phase}（编号 {approval_id}）"
   b_knock_reason: "审批已决策 — 请接续 story {story_id} phase {phase} 的工作"
@@ -259,6 +260,23 @@ cron:
   remove_rejected: "用户拒绝了移除请求，任务 {job_id} 保留。"
   remove_timeout: "审批超时，任务 {job_id} 未移除。"
   unexpected_state: "审批状态异常，任务 {job_id} 未移除。"
+# 牧笛协议协商告警 · Flute protocol negotiation alerts
+flute:
+  negotiation:
+    alert_title: "⚠️ 牧笛适配器协议告警（{state}）：部分消息可能漏收或算错"
+    server_line: "- 服务端 {server}／适配器 {adapter}"
+    grading_line: "- 定级 {change_class}／状态 {status}／责任方向 {responsibility}"
+    missing_line: "- 缺失类型：{types}"
+    extra_line: "- 多出类型（服务端旧了，责任方向翻转）：{types}"
+    hint_line: "- 修复建议：{hint}"
+    diagnose_line: "- 差异清单：{url}"
+    behavior_line: "- 行为：出站不匹配时拒绝发送（不再静默降级）；入站未知类型只记录不丢弃"
+    next_step_line: "- 下一步：升级适配器，或回一句「修适配器」让我按差异清单自助修（先备份并跑一致性测试）"
+    log_no_hello: "连接首帧未携带能力声明（老服务端）——不握手，按旧行为"
+    log_ack_sent: "已上报握手应答（{adapter} {version}）"
+    log_status: "协议状态：{state}（定级={change_class} 缺失={missing} 多出={extra} 责任={responsibility}）"
+    log_alert_channel_down: "协议告警无法经飞书通道送达（桥接未配置）——已在日志留痕"
+
 # 流程绑定工具返回 · Story-to-flow binding tool returns (tools/story_flow_bind.py)
 story_flow_bind:
   story_id_required: "必须提供需求编号"
@@ -271,6 +289,7 @@ story_flow_bind:
   bound: "已绑定流程 {flow}：按模板新建 {count} 个阶段"
   no_template: "已绑定流程 {flow}，但该流程没有阶段模板：需要人工建阶段"
   reason_default: "智能体显式绑定"
+
 # 分身（具现）额度与挂起告警 · Avatar quotas & suspension alerts (flow/avatar.py)
 # 🔴 超限行为是「回队列等待（延后但不丢）」，所以文案里**不许出现「拒绝」**：
 #    拒绝 = 丢任务，正是这一整轮在修的病。
@@ -280,6 +299,7 @@ avatar:
   reason_suspended: "挂起分身上限已达（{count}/{limit}）"
   reason_unknown: "额度不足"
   signal_deferred: "⏸ 分身未启动（额度已满）：本体 {agent} · 动作 {action} #{number} —— {reason}；任务回队列等待（延后但不丢，释放一个分身即拉起队列头）"
+
 # 分身持久队列 · Persistent avatar queue (flow/avatar_queue.py)
 # 🔴 **队列才是依据，knock 只是加速** —— 文案说「已拉起」，不说「拒绝」：
 #    超限的语义永远是「回队列等待（延后但不丢）」。

@@ -74,6 +74,7 @@ def _build_registry() -> ToolRegistry:
     registry.register(STORY_FLOW_BIND_TOOL_DEF)
     registry.register(STORY_DELETE_TOOL_DEF)
     # story_approval: B 类审批（人类决策）通道 —— 登记 pending + 阶段 awaiting_approval
+    # 后**立即返回、不阻塞**（与 A 类 story_delete/cron 的 600s 同步挂起是两个机制）。
     # Class-B approval channel (human decisions): register and return, never block.
     registry.register(STORY_APPROVAL_TOOL_DEF)
     registry.register(STORY_ARCHIVE_TOOL_DEF)

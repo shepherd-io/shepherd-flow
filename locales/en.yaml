@@ -179,6 +179,7 @@ approval:
   receipt_line: "**{action}** — {target}"
   decided_by: "**Approved by**: {decided_by}"
   # B 类审批（人类决策 · 持久对象 + 事件）· Class-B approval (human decision)
+  # 判据：这件事能不能等 —— 能等小时/天级走 B 类，秒级危险动作走 A 类。
   b_request_signal: "⏳ Class-B approval requested — story {story_id} / phase {phase}: {reason}"
   b_decided_signal: "✅ Class-B approval {status} — story {story_id} / phase {phase} (id {approval_id})"
   b_knock_reason: "Class-B approval decided — pick up story {story_id} phase {phase} again"
@@ -259,6 +260,23 @@ cron:
   remove_rejected: "User rejected the removal request. Job {job_id} kept."
   remove_timeout: "Approval timed out. Job {job_id} not removed (fail-closed)."
   unexpected_state: "Unexpected approval state. Job {job_id} not removed."
+# Flute protocol negotiation alerts
+flute:
+  negotiation:
+    alert_title: "⚠️ Flute adapter protocol alert ({state}): some messages may be missed or mis-handled"
+    server_line: "- Server {server} / adapter {adapter}"
+    grading_line: "- Class {change_class} / status {status} / responsibility {responsibility}"
+    missing_line: "- Missing types: {types}"
+    extra_line: "- Extra types (server is stale, responsibility flips): {types}"
+    hint_line: "- Fix hint: {hint}"
+    diagnose_line: "- Diff list: {url}"
+    behavior_line: "- Behavior: an outbound mismatch is refused (no silent downgrade); unknown inbound types are recorded, not dropped"
+    next_step_line: "- Next: upgrade the adapter, or reply \"fix adapter\" and I will self-repair from the diff list (backup and conformance tests first)"
+    log_no_hello: "Connected frame carried no capability declaration (old server) - no handshake, legacy behavior"
+    log_ack_sent: "Hello ack reported ({adapter} {version})"
+    log_status: "Protocol status: {state} (class={change_class} missing={missing} extra={extra} responsibility={responsibility})"
+    log_alert_channel_down: "Protocol alert could not reach Feishu (bridge not configured) - logged only"
+
 # Story-to-flow binding tool returns (tools/story_flow_bind.py)
 story_flow_bind:
   story_id_required: "story_id is required"
@@ -271,6 +289,7 @@ story_flow_bind:
   bound: "bound to {flow} - created {count} phase(s) from the template"
   no_template: "bound to {flow}, but the flow has no phase template (phases must be created manually)"
   reason_default: "explicit agent binding"
+
 # Avatar quotas & suspension alerts (flow/avatar.py)
 # Over-limit is always "back to the queue (deferred, never dropped)" - so the copy
 # must never say "rejected": rejection means dropping the task.
@@ -280,6 +299,7 @@ avatar:
   reason_suspended: "suspended avatar limit reached ({count}/{limit})"
   reason_unknown: "quota exhausted"
   signal_deferred: "⏸ Avatar not started (quota full): host {agent} - action {action} #{number} - {reason}; the task goes back to the queue (deferred, not dropped - releasing one avatar pulls the queue head)"
+
 # Persistent avatar queue (flow/avatar_queue.py)
 # The queue is the source of truth; knock is only acceleration. The copy never
 # says "rejected" - over-limit always means "back to the queue (deferred, not dropped)".
