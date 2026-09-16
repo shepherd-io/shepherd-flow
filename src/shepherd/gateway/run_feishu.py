@@ -320,6 +320,15 @@ def _get_story_wrapper() -> str | None:
 
 set_archive_callbacks(_bind_fn_wrapper, _unbind_fn_wrapper, _get_story_wrapper)
 
+# ── P-Tools · 项目上下文：「当前 Story」注入 ──
+# 路径类工具（read_file / write_file / patch / search_files / terminal）要回答
+# 「本次任务该在哪」，唯一入口是 shepherd.flow.project_context。Gateway 在这里把
+# 「本会话焦点 Story」的取用方式注入进去（与 story_bind / story_archive 同模式）——
+# 工具层因此不必知道 chat_id/user_id 的映射，也不必自己拼 SQL。
+from shepherd.flow.project_context import set_story_id_provider  # noqa: E402
+
+set_story_id_provider(_get_story_wrapper)
+
 # ── story_phase 推进状态通知 · story_advance/complete status notifications ──
 # story_advance 成功/拒绝 + story_complete 成功后框架层异步发飞书告知用户
 # （不依赖 agent 自觉，参考 _notify_story_auto_created 模式）。

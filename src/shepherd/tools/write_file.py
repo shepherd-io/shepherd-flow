@@ -3,6 +3,10 @@
 After writing, checks file syntax (.py→ast, .json→json, .yaml→yaml).
 Only NEW errors (not pre-existing) are surfaced. Syntax failures do NOT
 block the write — the file is saved and the agent can iterate.
+
+P-Tools · 路径解析**统一走** ``flow.project_context.resolve_paths``（**唯一入口**，设计 §4.2 P2）：
+  - 有 Project ⇒ ``path`` 可省略（默认 primary）/ 支持 ``@别名`` / 越界照常写 + 标注 + 审计
+  - 无 Project ⇒ 行为与改动前**逐字一致**（workspace 沙箱照旧）
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ..flow import project_context
 from ..security.self_guard import (
     audit_block,
     check_path,
@@ -27,17 +32,22 @@ def _workspace_dir() -> Path:
     return ws
 
 
-async def _handler(path: str, content: str) -> str:
+async def _handler(path: str = "", content: str = "") -> str:
     """Write *content* to the file at *path*.
 
     Syntax checking runs automatically after write. Only newly-introduced
     errors are reported to the agent; pre-existing errors are filtered out.
-    """
-    resolved = (_workspace_dir() / path).resolve()
 
-    # Guard: don't write outside the workspace.
-    if not str(resolved).startswith(str(_workspace_dir().resolve())):
+    Args:
+        path: 目标文件路径。省略 ⇒ 落项目主路径（无 Project 时 = workspace 根）。
+        content: 要写入的文本。
+    """
+    ws = _workspace_dir()
+    res = project_context.resolve_paths(path, tool="write_file", anchor=str(ws))
+    # 无 Project ⇒ 与改动前逐字同判；有 Project ⇒ §P5 不做硬沙箱（越界标注 + 审计）
+    if not res.allowed_in(str(ws)):
         return f"Error: path escapes workspace: {path}"
+    resolved = Path(res.target)
 
     # ── SelfGuard 路径保护 · SelfGuard protected-dir check ──
     guard = check_path(str(resolved), "write_file")
@@ -61,11 +71,11 @@ async def _handler(path: str, content: str) -> str:
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
     except PermissionError:
-        return f"Error: permission denied: {path}"
+        return project_context.annotate(f"Error: permission denied: {path}", res)
     except IsADirectoryError:
-        return f"Error: path is a directory: {path}"
+        return project_context.annotate(f"Error: path is a directory: {path}", res)
     except Exception as exc:
-        return f"Error writing {path}: {exc}"
+        return project_context.annotate(f"Error writing {path}: {exc}", res)
 
     size = resolved.stat().st_size
 
@@ -74,7 +84,9 @@ async def _handler(path: str, content: str) -> str:
     new_errors = error_fingerprints(result["errors"]) - old_errors
 
     if not new_errors:
-        return f"✅ 已写入 · Written: {path} ({size} bytes)"
+        return project_context.annotate(
+            f"✅ 已写入 · Written: {path} ({size} bytes)", res
+        )
 
     # Surface new errors without blocking
     err_list = []
@@ -89,7 +101,7 @@ async def _handler(path: str, content: str) -> str:
     for e in err_list:
         lines.append(f"   Line {e.get('line', '?')}: {e.get('error', 'unknown')}")
     lines.append("   文件已保存，请修正上述错误 · File saved but fix errors above")
-    return "\n".join(lines)
+    return project_context.annotate("\n".join(lines), res)
 
 
 write_file: dict[str, Any] = {
@@ -100,6 +112,10 @@ write_file: dict[str, Any] = {
         "Creates parent directories if needed. "
         "Automatically checks syntax for .py/.json/.yaml/.yml/.toml files "
         "and reports only newly-introduced errors. "
+        "项目上下文 · Project context: with a Project bound, `path` may be omitted "
+        "(defaults to the project's primary path) and `@<name>/...` aliases resolve to "
+        "that project path; paths outside the project path set are still written and "
+        "marked「⚠️ 超出项目路径范围」. "
         "Returns a bilingual (中文 · English) status message."
     ),
     "input_schema": {
@@ -107,14 +123,18 @@ write_file: dict[str, Any] = {
         "properties": {
             "path": {
                 "type": "string",
-                "description": "Path to the file, relative to the workspace directory.",
+                "description": (
+                    "Path to the file, relative to the workspace directory "
+                    "(or to the project primary path when a Project is bound). "
+                    "可省略 ⇒ 项目主路径。支持别名 @<name>/路径。"
+                ),
             },
             "content": {
                 "type": "string",
                 "description": "The text content to write to the file.",
             },
         },
-        "required": ["path", "content"],
+        "required": ["content"],
     },
     "handler": _handler,
 }

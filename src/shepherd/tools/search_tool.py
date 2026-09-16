@@ -26,6 +26,12 @@ target='files'   → 按文件名查找（**进程外**：rg --files 首选 → 
   - 输出封顶 `max_bytes=50_000` / `max_line_length=2000`（``tools/tool_output_limits.py:39-41``）
   - 分页 ``limit`` + ``offset``（``normalize_search_pagination``，``:671``）
 
+P-Tools · 项目上下文（设计 §4.2 P2 / §十 第 1 条）：
+  路径解析**统一走** ``flow.project_context.resolve_paths`` —— 当前 Story 绑定了 Project 时，
+  ``path`` **省略** ⇒ **搜全部项目路径**（多路径 = 多次子进程 + 合并）；``@别名`` 可用；
+  越界路径**照常搜**（不硬拦）+ 结果标注「⚠️ 超出项目路径范围」+ 落一条审计。
+  未绑定 Project ⇒ ``path`` 省略 = 进程 cwd（与改动前**逐字一致**）。
+
 All output is bilingual: Chinese · English.
 """
 
@@ -42,6 +48,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from ..flow import project_context
 
 logger = logging.getLogger(__name__)
 
@@ -768,12 +776,93 @@ def _search_contents(
     return _render_report([head, *notes], body)
 
 
+# ── 多路径合并 · Multi-root merge (P-Tools · 设计 §十 第 1 条) ────────
+
+
+def _cut_to_bytes(text: str, budget: int) -> str:
+    """按**字节**截断且不切坏多字节字符 · Byte-budget cut, never splits a char."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= budget:
+        return text
+    return encoded[:budget].decode("utf-8", "ignore")
+
+
+def _search_multi_roots(
+    pattern: str,
+    roots: list,
+    target: str,
+    file_glob: str | None,
+    output_mode: str,
+    limit: int,
+    offset: int,
+    timeout_s: int,
+) -> str:
+    """默认搜**全部项目路径** —— 多路径 = **多次子进程 + 合并**（§十）.
+
+    每个 root 各跑一次既有单路径搜索（引擎选择 / 默认排除 / 输出封顶 / 超时**全部沿用**），
+    合并层再加一道**总字节上限**与**跳过可见**：
+      - 不是目录的 root ⇒ 记「跳过」，不静默消失
+      - 合并总输出将超 ``MAX_OUTPUT_BYTES`` ⇒ 后续 root 记「跳过（已达上限）」
+    这是「直接消灭『全盘（含用户主目录）搜索』这个行为模式」的落点：范围由 Project 定，
+    搜索侧只在项目路径内聚合，**不会**因为省略 path 就退化成 cwd / 全盘。
+    """
+    if target == "files":
+        engine = "rg" if _has_command("rg") else ("find" if _has_command("find") else None)
+    else:
+        engine = _content_engine()
+
+    started = time.time()
+    sections: list[tuple] = []
+    used = 0
+    skipped: list[str] = []
+    for root in roots:
+        root_path = Path(root)
+        if not root_path.is_dir():
+            skipped.append(f"{root}（不是目录 · not a directory）")
+            continue
+        if target == "files":
+            section = _search_names(
+                pattern, root_path, root, limit, offset, timeout_s, output_mode
+            )
+        else:
+            section = _search_contents(
+                pattern, root_path, root, file_glob, output_mode, limit, offset, timeout_s
+            )
+        cost = len(section.encode("utf-8"))
+        if sections and used + cost > MAX_OUTPUT_BYTES:
+            skipped.append(f"{root}（合并输出已达上限 · merge output cap reached）")
+            continue
+        sections.append((root, section))
+        used += cost
+
+    header = [
+        f"🔍 多路径搜索 · Multi-root search：{len(sections)}/{len(roots)} 个项目路径"
+        f" · {len(sections)}/{len(roots)} project paths  (引擎 · Engine: {engine})",
+        f"   模式 · Pattern: {pattern}",
+        f"   路径 · Roots: {', '.join(r for r, _ in sections) or '（无 · none）'}",
+    ]
+    if skipped:
+        header.append(f"   ⏭️ 跳过 · skipped: {'; '.join(skipped)}")
+    header.append(f"⏱️ 合计耗时 · combined elapsed: {time.time() - started:.2f}s")
+
+    text = "\n".join(header)
+    for root, section in sections:
+        text += f"\n\n── 路径 · root: {root} ──\n{section}"
+
+    encoded = text.encode("utf-8")
+    if len(encoded) > MAX_OUTPUT_BYTES:
+        text = _cut_to_bytes(text, MAX_OUTPUT_BYTES - 200) + (
+            "\n⚠️ 合并输出超过上限，已截断 · merged output truncated at the cap"
+        )
+    return text
+
+
 # ── main handler ─────────────────────────────────────────────
 
 
 async def search_files(
     pattern: str,
-    path: str = ".",
+    path: str | None = None,
     target: str = "content",
     file_glob: str | None = None,
     output_mode: str = "content",
@@ -786,10 +875,14 @@ async def search_files(
     执行位置 · Where it runs：**进程外**（rg / grep / find 子进程）。agent 进程
     永不读取被搜索文件的内容 —— 见模块 docstring 的架构铁律。
 
+    P-Tools · 路径解析**统一走** ``project_context.resolve_paths``（唯一入口）：
+    当前 Story 绑定了 Project ⇒ ``path`` 省略时**搜全部项目路径**（多次子进程 + 合并），
+    ``@别名`` 可用，越界路径照常搜 + 结果标注 + 审计；未绑定 ⇒ 行为与改动前逐字一致。
+
     Args:
         pattern: 搜索模式（内容搜索用正则，文件搜索用 glob）
                  Search pattern (regex for content, glob for files).
-        path: 搜索目录 · Search directory (default: current working dir).
+        path: 搜索目录 · Search directory（省略 ⇒ 项目全部路径；无 Project ⇒ 进程 cwd）.
         target: 'content'（搜索文件内容）| 'files'（搜索文件名）.
         file_glob: 内容搜索时的文件名过滤 · Filter by filename glob.
         output_mode: 'content'（全文+行号）| 'files_only'（仅路径）| 'count'（计数）.
@@ -800,25 +893,47 @@ async def search_files(
     Returns:
         Bilingual search results，末尾附「实际引擎 / 跳过了什么 / 是否超时截断」。
     """
-    search_path = Path(path).resolve()
-
-    if not search_path.exists():
-        return f"❌ 目录不存在 · Directory not found: {path}"
-
-    if not search_path.is_dir():
-        return f"❌ 路径不是目录 · Path is not a directory: {path}"
-
+    # ── 唯一入口：项目上下文解析（省略 ⇒ 全部项目路径）· The single resolution entry ──
+    res = project_context.resolve_paths(path, tool="search_files", multiple=True)
+    display = path or "."
     norm_limit, norm_offset, _ = _pagination(limit, offset)
     timeout_s = max(1, min(_coerce_int(timeout, DEFAULT_TIMEOUT_SECONDS), MAX_TIMEOUT_SECONDS))
 
-    if target == "files":
-        return _search_names(
-            pattern, search_path, path, norm_limit, norm_offset, timeout_s, output_mode
+    if len(res.targets) > 1:
+        return project_context.annotate(
+            _search_multi_roots(
+                pattern, res.targets, target, file_glob, output_mode,
+                norm_limit, norm_offset, timeout_s,
+            ),
+            res,
         )
 
-    return _search_contents(
-        pattern, search_path, path, file_glob, output_mode,
-        norm_limit, norm_offset, timeout_s,
+    search_path = Path(res.target)
+
+    if not search_path.exists():
+        return project_context.annotate(
+            f"❌ 目录不存在 · Directory not found: {display}", res
+        )
+
+    if not search_path.is_dir():
+        return project_context.annotate(
+            f"❌ 路径不是目录 · Path is not a directory: {display}", res
+        )
+
+    if target == "files":
+        return project_context.annotate(
+            _search_names(
+                pattern, search_path, display, norm_limit, norm_offset, timeout_s, output_mode
+            ),
+            res,
+        )
+
+    return project_context.annotate(
+        _search_contents(
+            pattern, search_path, display, file_glob, output_mode,
+            norm_limit, norm_offset, timeout_s,
+        ),
+        res,
     )
 
 
@@ -853,8 +968,11 @@ search_files_tool: dict[str, Any] = {
             },
             "path": {
                 "type": "string",
-                "description": "搜索目录 · Directory to search (default: current dir).",
-                "default": ".",
+                "description": (
+                    "搜索目录 · Directory to search. "
+                    "省略 ⇒ 当前 Story 绑定的**项目全部路径**（多路径合并搜索）；"
+                    "无 Project ⇒ 进程 cwd。支持别名 @<name>/路径。"
+                ),
             },
             "target": {
                 "type": "string",

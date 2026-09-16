@@ -21,6 +21,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Callable
 
+from ..flow import project_context
 from ..security.self_guard import (
     audit_block,
     check_path,
@@ -202,21 +203,24 @@ STRATEGIES: list[tuple[str, Callable[[str, str], list[tuple[int, int]]]]] = [
 
 
 async def patch(
-    path: str,
-    old_string: str,
-    new_string: str,
+    path: str = "",
+    old_string: str = "",
+    new_string: str = "",
     replace_all: bool = False,
 ) -> str:
     """Find and replace text in a file using fuzzy matching.
 
     Args:
-        path: File path to edit.
+        path: File path to edit. 省略 ⇒ 落项目主路径（无 Project 时 = 进程 cwd，与改动前一致）。
         old_string: Text to find.
         new_string: Replacement text.
         replace_all: If True, replace all occurrences (default: False, requires unique match).
 
     Returns:
         Bilingual status message.
+
+    P-Tools：路径解析**统一走** ``project_context.resolve_paths``（唯一入口）——
+    有 Project ⇒ ``path`` 可省略 / ``@别名`` 可用 / 越界照常编辑 + 标注 + 审计。
     """
     if not old_string:
         return "❌ 错误 · Error: old_string 不能为空 · old_string cannot be empty"
@@ -224,29 +228,36 @@ async def patch(
     if old_string == new_string:
         return "⚠️ 未修改 · No change: old_string 和 new_string 相同 · old_string and new_string are identical"
 
+    # ── P-Tools · 项目上下文解析（唯一入口）──
+    # resolve=False：无 Project 时与改动前的裸 ``Path(path)`` **逐字符一致**（不做 resolve）
+    res = project_context.resolve_paths(path, tool="patch", resolve=False)
+    target = res.target
+
     # ── SelfGuard 路径保护 · SelfGuard protected-dir check ──
-    guard = check_path(path, "patch")
+    guard = check_path(target, "patch")
     if guard.blocked:
-        audit_block("patch", path, guard)
+        audit_block("patch", target, guard)
         if guard.decision == "approval":
-            approved = await request_code_modify_approval("patch", path, guard)
+            approved = await request_code_modify_approval("patch", target, guard)
             if not approved:
                 return format_block_message(guard, approved=False)
             # 审批通过 → 继续编辑
         else:
             return format_block_message(guard)
 
-    p = Path(path)
+    p = Path(target)
     if not p.exists():
-        return f"❌ 文件不存在 · File not found: {path}"
+        return project_context.annotate(
+            f"❌ 文件不存在 · File not found: {path}", res
+        )
 
     try:
         content = p.read_text(encoding="utf-8")
     except Exception as exc:
-        return f"❌ 读取失败 · Read error: {exc}"
+        return project_context.annotate(f"❌ 读取失败 · Read error: {exc}", res)
 
     # Record pre-existing syntax errors
-    old_errors = error_fingerprints(check_syntax(path)["errors"])
+    old_errors = error_fingerprints(check_syntax(target)["errors"])
 
     # Try strategies in order
     tried: list[str] = []
@@ -275,10 +286,10 @@ async def patch(
             try:
                 p.write_text(new_content, encoding="utf-8")
             except Exception as exc:
-                return f"❌ 写入失败 · Write error: {exc}"
+                return project_context.annotate(f"❌ 写入失败 · Write error: {exc}", res)
 
             # Syntax check: only report NEW errors
-            new_errors = error_fingerprints(check_syntax(path)["errors"])
+            new_errors = error_fingerprints(check_syntax(target)["errors"])
             new_only = new_errors - old_errors
 
             result_lines = [
@@ -291,13 +302,15 @@ async def patch(
                     f"⚠️ 语法检查未通过 · Syntax check failed\n"
                     + "\n".join(f"   {e}" for e in sorted(new_only))
                 )
-            return "\n".join(result_lines)
+            # 越界 / 别名标注（无话可说 ⇒ 原样返回）
+            return project_context.annotate("\n".join(result_lines), res)
 
     # No strategy matched
-    return (
+    return project_context.annotate(
         f"❌ 未找到匹配文本 · No match found\n"
         f"   已尝试策略 · Strategies tried: {' → '.join(tried)}\n"
-        f"   提示 · Hint: 请使用 read_file 确认文件内容 · Use read_file to verify file content"
+        f"   提示 · Hint: 请使用 read_file 确认文件内容 · Use read_file to verify file content",
+        res,
     )
 
 
@@ -307,6 +320,10 @@ patch_tool: dict[str, Any] = {
         "Use this instead of sed/awk in terminal. "
         "Targeted find-and-replace edits in files. Uses fuzzy matching (4 strategies) "
         "so minor whitespace/indentation differences won't break it. "
+        "项目上下文 · Project context: with a Project bound, `path` may be omitted "
+        "(defaults to the project's primary path) and `@<name>/...` aliases resolve to "
+        "that project path; paths outside the project path set are still edited and "
+        "marked「⚠️ 超出项目路径范围」. "
         "Returns a bilingual status message."
     ),
     "input_schema": {
@@ -314,7 +331,10 @@ patch_tool: dict[str, Any] = {
         "properties": {
             "path": {
                 "type": "string",
-                "description": "File path to edit.",
+                "description": (
+                    "File path to edit (relative to cwd, or to the project primary path "
+                    "when a Project is bound). 可省略 ⇒ 项目主路径。支持别名 @<name>/路径。"
+                ),
             },
             "old_string": {
                 "type": "string",
@@ -333,7 +353,7 @@ patch_tool: dict[str, Any] = {
                 "default": False,
             },
         },
-        "required": ["path", "old_string", "new_string"],
+        "required": ["old_string", "new_string"],
     },
     "handler": patch,
 }
