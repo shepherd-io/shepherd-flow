@@ -3,366 +3,769 @@
 按内容搜索文件，或按文件名模式查找文件。
 Search file contents by regex, or find files by glob pattern.
 
-target='content' → 正则搜索文件内容（rg 回退 Python re）
-target='files'   → glob 模式查找文件名（按修改时间排序）
+target='content' → 正则搜索文件内容（**进程外**：rg 首选 → grep 回退 → 都没有则报错）
+target='files'   → 按文件名查找（**进程外**：rg --files 首选 → find 回退）
+
+⚠️ 架构铁律 · Architectural invariant
+    （缘起 · 2026-09-16 18:33:57 全机 OOM：常驻监听服务的 python3 anon-rss 3.22 GB
+      被内核击杀 —— 根因是内容搜索在 **agent 进程内**逐文件 read 内容 + Python 正则）
+
+    **一切搜索都在子进程里跑**：agent 进程**从不**打开、读取、或用 Python 正则匹配
+    被搜索文件的内容。内存天然隔离 —— 子进程爆了不牵连 agent。
+    All searching runs in a CHILD process. The agent process never opens or reads the
+    contents of the files being searched; memory is isolated by construction.
+
+    旧实现里那条「在 agent 进程内逐文件 read 内容」的 Python 回退路径已被**删除**，
+    且**禁止**以任何理由加回来（「只是个小回退」也不行 —— 事故就是这么发生的）。
+    The old in-process Python fallback path was deleted on purpose. Do NOT reintroduce it.
+
+设计对齐 · Aligned with Hermes ``tools/file_operations.py``：
+  - 内容搜索 ``rg`` → ``grep`` → 报错（``:2075-2086``，**绝不静默降级**）
+  - 文件名搜索优先 ``rg --files``（尊重 .gitignore + 跳过隐藏目录，``:1954``）
+  - ``grep`` 回退带 ``--exclude-dir='.*'``（``:2222``）；``find`` 回退带 ``-not -path '*/.*'``（``:1969``）
+  - 输出封顶 `max_bytes=50_000` / `max_line_length=2000`（``tools/tool_output_limits.py:39-41``）
+  - 分页 ``limit`` + ``offset``（``normalize_search_pagination``，``:671``）
 
 All output is bilingual: Chinese · English.
 """
 
 from __future__ import annotations
 
-import fnmatch
-import functools
+import io
 import logging
-import os
 import re
-import stat
+import selectors
+import shlex
+import shutil
 import subprocess
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# ── 内容搜索硬保护 · Content-search hard limits ──────────────
+# ── S3 硬上界 · Hard output caps（对齐 Hermes tool_output_limits）──────
 #
-# 事故 · Incident (2026-09-16 18:33:57)：全机 OOM（global_oom）。
-#   shepherd-listener.service 的 python3 进程 anon-rss 3.22 GB 被内核击杀
-#   —— 全机仅 3.6 GiB，且当时 swap 已用 88% ⇒ 无换页余量 ⇒ 直接 global OOM，
-#   同机其他 Agent 一起受牵连。
-#
-# 触发链 · Trigger chain：
-#   ① 本机无 rg ⇒ 内容搜索静默回退到 _search_with_python_re()；
-#   ② 回退路径此前无任何上限 ⇒ read_text() 全量读入 + splitlines() 再复制一份；
-#   ③ $HOME 下有 321,879 个文件，其中有 738 MB 的 profile state.db
-#      ⇒ 单次命中即约 1.5–3 GB ⇒ 一次就够把整机打崩。
-#
-# 因此内容搜索强制三重硬保护（缺一不可）· Three hard guards, all mandatory：
-#   ① 文件大小上限 —— 超过 MAX_CONTENT_FILE_BYTES 直接跳过并计数
-#      (oversized files are skipped and counted, never opened)；
-#   ② 二进制 / 非文本排除 —— 扩展名黑名单 + NUL 字节嗅探双重判定
-#      (suffix blacklist + NUL-byte sniff)；
-#   ③ 大目录剪枝 + 流式遍历 —— 不再 sorted() 全量物化，边遍历边提前退出
-#      (prune heavy dirs, stream candidates, early-exit)。
-#
-# 数字论证 · Why the peak stays bounded：单文件上限 5 MB ⇒ 任一单文件处理的
-#   峰值增量 ≲ 20 MB（bytes + str + 单行），且**与文件总数无关**（不再全量物化）
-#   ⇒ 对照验收「峰值 RSS 增量 ≤ 200 MB」。
-MAX_CONTENT_FILE_BYTES = 5 * 1024 * 1024   # 5 MB · 超过即跳过（skipped_large）
-MAX_CONTENT_FILE_MB = MAX_CONTENT_FILE_BYTES // (1024 * 1024)
-_BINARY_SNIFF_BYTES = 8192                 # 嗅探窗口 · NUL-byte sniff window
-_MAX_MATCH_LINE_CHARS = 1000               # 单条结果行上限 · per-match line cap
-                                           # （防 minified 单行把结果撑成 MB 级）
+# 三层封顶，缺一不可 · Three caps, all mandatory：
+#   ① 单条结果行 ≤ MAX_LINE_LENGTH —— 防 minified 单行把结果撑成 MB 级
+#   ② 总输出 ≤ MAX_OUTPUT_BYTES —— 对齐 Hermes 的 max_bytes
+#   ③ 子进程回读 ≤ MAX_STDOUT_CAPTURE_BYTES —— 引擎再能输出，agent 内存也不随之增长
+MAX_LINE_LENGTH = 2000            # 单条结果行上限（字符）· per-result line cap
+MAX_OUTPUT_BYTES = 50_000         # 总输出上限（字节）· total output cap
+DEFAULT_LIMIT = 50                # 结果条数默认值 · default result count
+MAX_RESULTS_TO_FETCH = 2000       # 单次最多解析条数（防 offset 被滥用）· fetch cap
+DEFAULT_TIMEOUT_SECONDS = 30      # S4 子进程超时 · subprocess timeout (seconds)
+MAX_TIMEOUT_SECONDS = 300         # 超时参数上限 · timeout ceiling
+MAX_STDOUT_CAPTURE_BYTES = 1_048_576   # 子进程 stdout 回读硬上界 1 MB · capture cap
+_MAX_DIAGNOSTIC_LINES = 20        # 引擎诊断行最多回显多少条 · diagnostics shown
+_NOTE_RESERVE_BYTES = 600         # 给尾部截断提示预留的字节 · reserve for tail notes
+_READ_CHUNK_BYTES = 65_536        # 单次读管道字节 · pipe read chunk size
+_REAP_TIMEOUT_SECONDS = 5         # 子进程回收等待 · reap timeout
 
-# 明确的二进制扩展名黑名单 · Explicitly binary extensions
-_BINARY_SUFFIXES = frozenset({
-    # 数据库 / 索引 / 包 · databases, indexes, packs
-    ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".mdb",
-    ".pack", ".idx", ".rev", ".bitmap",
-    # 镜像 / 归档 / 压缩 · disk images, archives
-    ".img", ".iso", ".dmg", ".zip", ".gz", ".bz2", ".xz", ".tar", ".tgz",
-    ".7z", ".rar", ".whl", ".jar", ".war",
-    # 可执行 / 目标 / 字节码 · binaries
-    ".so", ".dylib", ".dll", ".exe", ".o", ".a", ".pyc", ".pyo",
-    ".class", ".node", ".wasm",
-    # 媒体 / 字体 · media, fonts
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
-    ".mp3", ".mp4", ".wav", ".mov", ".avi", ".webm", ".ogg", ".flac",
-    ".ttf", ".otf", ".woff", ".woff2", ".eot",
-    # 文档（压缩容器）· packaged documents
-    ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods",
-})
+# 结果行形状 · match line shape：``path:lineno:content``
+# 路径可能含冒号 ⇒ path 用非贪婪匹配（第一个 ``:<数字>:`` 即分隔点）
+_LINE_NUMBER_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?P<content>.*)$")
 
-# 整棵剪掉的大目录 · Whole subtrees pruned during traversal
+# 引擎诊断行前缀（stderr 与 stdout 合流，需按形状区分，不能当成匹配行）
+# Tool diagnostics are merged into stdout (stderr=STDOUT) — classify by prefix,
+# never let them be parsed as matches.
+_TOOL_PREFIXES = ("rg:", "grep:", "find:", "sort:", "bash:", "sh:")
+
+# ── S2 默认排除（第二层：显式大目录剪枝）· Explicit heavy-dir pruning ──
 #
-# 注意 · Note：刻意**不**排除 .hermes —— Agent 需要搜自己的配置与技能；
-#   .hermes 下的重文件（state.db / *.pack）由扩展名黑名单逐文件拦下，
-#   而不是把整个 .hermes 从搜索结果里抹掉（那会修成「搜不到」）。
-_SKIP_DIR_NAMES = frozenset({
+# 三层排除 · Three layers：
+#   ① 引擎层 —— rg 尊重 .gitignore + 跳过隐藏目录与二进制；grep 用 -I（二进制）
+#      + --exclude-dir='.*'（隐藏目录）
+#   ② 显式剪枝 —— 本表（覆盖 node_modules / venv / site-packages 等**非隐藏**的重目录）
+#   ③ 项目路径白名单 —— 属「项目路径」P 系列，不在本工具内（另卡）
+#
+# 注意 · Note：刻意**不**把 .hermes / .shepherd 列进来 —— Agent 需要搜自己的配置与技能。
+#   把隐藏目录**显式**作为 search path 传入时，本工具的隐藏排除会为它放开
+#   （显式路径优先 · an explicitly given hidden root is searched）。
+EXCLUDED_DIRS: tuple[str, ...] = (
+    # 版本控制 · VCS
     ".git", ".hg", ".svn",
-    "node_modules", "bower_components",
+    # 依赖 · dependencies
+    "node_modules", "bower_components", "venv", ".venv", "virtualenv",
+    "site-packages", "dist-packages",
+    # 缓存 / 构建产物 · caches & build artifacts
     "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox",
-    ".venv", "venv", "virtualenv", "site-packages", "dist-packages",
-    ".cache", ".npm", ".yarn", ".pnpm-store", ".cargo", ".rustup", ".gradle",
-    ".idea", ".vscode",
-})
+    ".cache", ".npm", ".yarn", ".pnpm-store",
+    ".cargo", ".rustup", ".gradle", ".idea", ".vscode",
+)
 
 
-def _ignore_walk_error(_exc: OSError) -> None:
-    """os.walk 遇无权目录时静默跳过（不改语义，只是不让它抛）· Swallow walk errors."""
+# ── 引擎可用性 · engine availability ─────────────────────────
+
+
+def _has_command(name: str) -> bool:
+    """命令是否在 PATH 中 · Is the command on PATH?"""
+    return shutil.which(name) is not None
+
+
+def _content_engine() -> str | None:
+    """内容搜索引擎：rg 首选 → grep 回退 → None（调用方负责**报错**）。
+
+    绝不返回「进程内引擎」—— 那条路已删除（见模块 docstring 的架构铁律）。
+    """
+    if _has_command("rg"):
+        return "rg"
+    if _has_command("grep"):
+        return "grep"
     return None
 
 
-# ── Suppress stderr from rg when no matches ──────────────────
-@functools.lru_cache(maxsize=1)
-def _has_rg() -> bool:
-    """Check if ripgrep is available on the system (cached per process)."""
-    try:
-        subprocess.run(
-            ["rg", "--version"],
-            capture_output=True, text=True, timeout=2,
-        )
-        return True
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
+def _rg_fallback_note(kind: str) -> str:
+    """rg 缺失的**可发现**提示 —— 绝不静默降级。
+    Discoverable notice when ripgrep is absent — never degrade silently.
 
-
-def _rg_missing_hint() -> str:
-    """rg 缺失时的**可发现**提示 —— 绝不静默降级。
-    Discoverable hint when ripgrep is absent — never degrade silently.
-
-    背景 · Why：本机曾长期无 rg，于是每一次内容搜索都静默走「又慢又危险」的
+    背景 · Why：本机曾长期无 rg，于是每一次搜索都静默走「又慢又危险」的进程内
     Python 回退路径，直到 2026-09-16 把整机打 OOM 才有人发现。
-    Silent fallback = invisible risk. 提示必须出现在返回值里（模型/人都能看到），
-    同时落一条 logger.warning（网关日志可查）。
+    Silent fallback = invisible risk。提示必须出现在返回值里（模型/人都能看到），
+    同时落一条 ``logger.warning``（网关日志可查）。
     """
+    what = "内容搜索" if kind == "content" else "文件名查找"
+    what_en = "content search" if kind == "content" else "file-name search"
+    fallback = "grep" if kind == "content" else "find"
     return (
-        "⚠️ 未检测到 ripgrep(rg)：内容搜索已回退到 Python 引擎（更慢、且受大小/二进制"
-        f"上限保护，单文件 > {MAX_CONTENT_FILE_MB} MB 会被跳过）\n"
-        "   ripgrep (rg) not found — falling back to the Python engine "
-        f"(slower, size-capped: files > {MAX_CONTENT_FILE_MB} MB are skipped)\n"
+        f"⚠️ 未检测到 ripgrep(rg)：{what}已回退到 {fallback}。\n"
+        f"   仍在**进程外**（内存隔离不变 · 安全性不降级），但 {fallback} 不读 .gitignore"
+        "、正则/过滤能力也更弱。\n"
+        f"   ripgrep (rg) not found — {what_en} fell back to the external ``{fallback}`` engine "
+        "(still out-of-process; no .gitignore awareness, weaker filtering).\n"
         "   建议安装 · Install: sudo apt-get install -y ripgrep   "
         "(或 · or: cargo install ripgrep)"
     )
 
 
-def _search_with_rg(
-    pattern: str,
-    search_path: Path,
-    file_glob: str | None = None,
-    limit: int = 50,
-) -> list[str]:
-    """Run ripgrep and return matches as formatted lines."""
-    args: list[str] = [
-        "rg", "--line-number", "--no-heading",
-        "--max-count", str(limit),
-    ]
-    if file_glob:
-        args.extend(["--glob", file_glob])
-    args.extend([pattern, str(search_path)])
-
-    try:
-        result = subprocess.run(
-            args,
-            capture_output=True, text=True, timeout=30,
+def _no_engine_message(kind: str) -> str:
+    """rg 与 grep/find 都不存在 ⇒ **报错**（Hermes 同款行为，绝不静默）。"""
+    if kind == "content":
+        return (
+            "❌ 内容搜索需要 ripgrep(rg) 或 grep —— 两者都不在 PATH 中，本次**未执行任何搜索**。\n"
+            "   Content search requires ripgrep (rg) or grep; neither was found — "
+            "nothing was searched.\n"
+            "   本工具**没有**进程内回退引擎：agent 进程内逐文件读内容是 2026-09-16 全机 OOM 的根因，\n"
+            "   该路径已删除且禁止恢复 · no in-process fallback exists, by design.\n"
+            "   安装 · Install: sudo apt-get install -y ripgrep   "
+            "(或 · or: cargo install ripgrep)"
         )
-        if result.returncode == 1:
-            return []  # no matches (rg exits 1 for no matches)
-        lines = result.stdout.strip().split("\n")
-        return [l for l in lines if l]
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return []
+    return (
+        "❌ 文件名查找需要 'rg'（ripgrep）或 'find' —— 两者都不在 PATH 中，本次**未执行任何搜索**。\n"
+        "   File search requires 'rg' (ripgrep) or 'find'; neither was found — nothing was searched.\n"
+        "   安装 · Install: sudo apt-get install -y ripgrep"
+    )
 
 
-def _is_binary_suffix(fpath: Path) -> bool:
-    """扩展名黑名单判定（零 IO）· Suffix-blacklist check (no IO)."""
-    name = fpath.name.lower()
-    return any(name.endswith(suffix) for suffix in _BINARY_SUFFIXES)
+# ── 子进程执行（内存有界 + 超时可观测）· bounded subprocess run ──
 
 
-def _read_text_bounded(fpath: Path) -> str | None:
-    """有界读取 + NUL 字节嗅探 · Bounded read with NUL-byte sniff.
+@dataclass
+class _EngineRun:
+    """一次子进程调用的结果 · Result of one external engine invocation."""
 
-    与旧实现的关键差别 · vs the old ``read_text()``：
-      先嗅探前 8 KB，命中 NUL 立即判定二进制并放弃（不读全文）；
-      再去读**上限之内**的剩余内容 ⇒ 峰值内存始终被 MAX_CONTENT_FILE_BYTES 封顶，
-      与文件真实大小无关（旧实现在这里对 738 MB 的 state.db 读全文 + splitlines）。
+    argv: list[str]
+    exit_code: int
+    text: str
+    timed_out: bool = False
+    capture_truncated: bool = False
+    spawn_failed: bool = False
+    elapsed: float = 0.0
 
-    Returns:
-        文本（含替换字符）；判定为二进制则 None。
-        Decoded text, or None when the file looks binary.
+
+def _run_engine(argv: list[str], *, timeout_s: int) -> _EngineRun:
+    """跑外部引擎：**回读有界 + 硬超时 + 精确退出码**。
+
+    Run an external search engine with a bounded stdout read-back and a hard
+    timeout. Peak memory in the agent process is capped at
+    ``MAX_STDOUT_CAPTURE_BYTES`` no matter how much the engine emits; the child
+    is killed as soon as the cap or the deadline is hit.
+
+    stderr 与 stdout 合流（子进程不留独立 stderr）—— 诊断行在解析阶段按前缀剔除。
     """
-    with fpath.open("rb") as fh:
-        head = fh.read(_BINARY_SNIFF_BYTES)
-        if b"\x00" in head:
-            return None
-        rest = fh.read(MAX_CONTENT_FILE_BYTES)
-    return (head + rest).decode("utf-8", errors="replace")
-
-
-def _iter_lines(text: str) -> Iterator[str]:
-    """惰性按行切分 · Lazy line split (no full list of lines).
-
-    旧实现把全文按 "\\n" 一次性切开 —— 对 5 MB 文本会再物化一份「所有行」的列表。
-    The old code split the whole text in one go, materialising a list of every line.
-    这里改成 str.find 游标推进，每次只产出一行 ⇒ 额外内存 ≲ 最长单行。
-    行号语义与旧实现一致（含结尾空行）· Line numbering matches the old behaviour.
-    """
-    start = 0
-    while True:
-        idx = text.find("\n", start)
-        if idx < 0:
-            yield text[start:]
-            return
-        yield text[start:idx]
-        start = idx + 1
-
-
-def _match_glob(fpath: Path, root: Path, glob_pattern: str) -> bool:
-    """文件名 glob 过滤（等价旧 rglob 的名字语义）· Filename glob filter."""
-    if glob_pattern in ("", "*", "**", "**/*"):
-        return True
-    if fnmatch.fnmatch(fpath.name, glob_pattern):
-        return True
+    started = time.monotonic()
     try:
-        rel = fpath.relative_to(root).as_posix()
-    except ValueError:
-        return False
-    return fnmatch.fnmatch(rel, glob_pattern)
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, PermissionError, OSError) as exc:
+        logger.warning("search_files 无法启动引擎 · failed to spawn engine: %s (%s)", argv, exc)
+        return _EngineRun(
+            argv=argv, exit_code=127, text="", spawn_failed=True,
+            elapsed=time.monotonic() - started,
+        )
+
+    chunks: list[bytes] = []
+    total = 0
+    timed_out = False
+    truncated = False
+    selector = selectors.DefaultSelector()
+    try:
+        stream: Any = proc.stdout      # BufferedReader（read1 = 单次底层读，不阻塞等满）
+        assert stream is not None
+        selector.register(stream, selectors.EVENT_READ)
+        deadline = started + timeout_s
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            if not selector.select(remaining):
+                timed_out = True
+                break
+            # 单次读量也要被上限约束 —— 否则最后一块会「超读」一格缓冲区
+            # (bound the read itself: the final chunk may not overshoot the cap)
+            chunk = stream.read1(
+                min(_READ_CHUNK_BYTES, MAX_STDOUT_CAPTURE_BYTES - total)
+            )
+            if not chunk:                      # EOF · 引擎正常结束
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total >= MAX_STDOUT_CAPTURE_BYTES:
+                truncated = True
+                break
+    finally:
+        selector.close()
+        if timed_out or truncated:
+            proc.kill()
+        try:
+            proc.wait(timeout=_REAP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:      # 兜底 · last resort
+            proc.kill()
+            proc.wait(timeout=_REAP_TIMEOUT_SECONDS)
+
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    if truncated:
+        # 最后一行可能被截断成半条（会误解析成匹配）⇒ 丢掉半行
+        text = text.rsplit("\n", 1)[0]
+
+    return _EngineRun(
+        argv=argv,
+        exit_code=proc.returncode if proc.returncode is not None else -1,
+        text=text,
+        timed_out=timed_out,
+        capture_truncated=truncated,
+        elapsed=time.monotonic() - started,
+    )
 
 
-def _iter_candidate_files(
+# ── 引擎参数构造 · engine argv builders ──────────────────────
+
+
+def _relaxed_filters(root: Path) -> tuple[bool, frozenset[str]]:
+    """搜索根本身命中排除规则时的放开集合 · which excludes to relax for this root.
+
+    「显式路径优先」：把 ``.hermes`` / ``node_modules`` 显式作为 search path 传入时，
+    对应排除必须放开，否则工具会**修成搜不到**（这是设计里的核心取舍）。
+    Returns ``(hidden_root, relaxed_dir_names)``.
+    """
+    parts = [p for p in root.parts if p not in ("/", ".", "..", "")]
+    hidden_root = any(p.startswith(".") for p in parts)
+    relaxed = frozenset(p for p in parts if p in EXCLUDED_DIRS)
+    return hidden_root, relaxed
+
+
+def _exclusion_note(engine: str, root: Path) -> str:
+    """把「跳过了什么」讲清楚 · Report what was excluded.
+
+    静默跳过 = 修成「搜不到」· silence here is a correctness bug, not a nicety.
+    """
+    hidden_root, relaxed = _relaxed_filters(root)
+    parts = [f"已排除 {len(EXCLUDED_DIRS)} 类重目录[{', '.join(EXCLUDED_DIRS)}]"]
+    if engine == "rg":
+        parts.append("隐藏目录/二进制/.gitignore 由 rg 引擎自身处理")
+        opened = sorted(relaxed)
+    else:
+        parts.append("隐藏目录/二进制由引擎处理（--exclude-dir='.*' / -I / find -not -path '*/.*'）")
+        opened = (["隐藏目录"] if hidden_root else []) + sorted(relaxed)
+    if opened:
+        parts.append(
+            f"⚠️ 搜索根命中排除规则 ⇒ 已放开 {'、'.join(opened)}（显式路径优先）"
+        )
+    return "🛡️ 排除 · Excluded: " + "；".join(parts)
+
+
+def _build_content_argv(
+    engine: str,
+    pattern: str,
     root: Path,
-    glob_pattern: str,
-    stats: dict[str, int],
-) -> Iterator[Path]:
-    """流式产出候选文件 —— **不物化全量路径列表** · Stream candidates, never materialise.
-
-    与旧实现的差别 · vs the old ``for fpath in sorted(root.rglob(glob))``：
-      - 旧：先把 321,879 个路径全部物化、再全量排序，然后才开始逐个判断
-        ⇒ 内存与「文件总数」成正比（这就是 OOM 的第一个乘数）；
-      - 新：os.walk 边遍历边产出，``dirnames[:]`` 原地剪枝（大目录整棵不进），
-        调用方一旦拿够结果即可 break ⇒ 内存与文件总数**解耦**。
-    """
-    for dirpath, dirnames, filenames in os.walk(
-        root, onerror=_ignore_walk_error, followlinks=False
-    ):
-        pruned: list[str] = []
-        for name in dirnames:
-            if name in _SKIP_DIR_NAMES:
-                stats["skipped_dirs"] += 1
-            else:
-                pruned.append(name)
-        dirnames[:] = sorted(pruned)   # 原地剪枝 · prune in place
-        for filename in sorted(filenames):
-            fpath = Path(dirpath, filename)
-            if _match_glob(fpath, root, glob_pattern):
-                yield fpath
-
-
-def _search_with_python_re(
-    pattern: str,
-    search_path: Path,
-    file_glob_str: str | None = None,
-    limit: int = 50,
-) -> tuple[list[str], dict[str, int]]:
-    """回退引擎：Python re 内容搜索（带三重硬保护）。
-
-    Fallback engine: regex content search with three hard guards.
-
-    ⚠️ 此函数是在 2026-09-16 全机 OOM 事故后加固的 —— 任何改动都必须保持：
-      ① 单文件大小上限；② 二进制排除；③ 流式遍历 + 提前退出。
-      Any change MUST keep all three guards (see module docstring).
-
-    Returns:
-        (matches, stats)。stats 键 · keys：``skipped_large`` / ``skipped_binary``
-        / ``skipped_dirs`` / ``skipped_unreadable`` / ``scanned_files``。
-    """
-    stats: dict[str, int] = {
-        "scanned_files": 0,
-        "skipped_large": 0,
-        "skipped_binary": 0,
-        "skipped_dirs": 0,
-        "skipped_unreadable": 0,
-    }
-    try:
-        compiled = re.compile(pattern)
-    except re.error:
-        return [], stats
-
-    results: list[str] = []
-    glob_pattern = file_glob_str or "*"
-
-    for fpath in _iter_candidate_files(search_path, glob_pattern, stats):
-        if len(results) >= limit:            # ① 提前退出 · early exit
-            break
-        if _is_binary_suffix(fpath):         # ② 扩展名黑名单 · suffix blacklist
-            stats["skipped_binary"] += 1
-            continue
-        try:
-            st = fpath.stat()
-        except OSError:
-            stats["skipped_unreadable"] += 1
-            continue
-        if not stat.S_ISREG(st.st_mode):     # fifo / socket / 断裂软链
-            stats["skipped_unreadable"] += 1
-            continue
-        if st.st_size > MAX_CONTENT_FILE_BYTES:   # ① 大小上限 · size cap
-            stats["skipped_large"] += 1
-            continue
-        try:
-            text = _read_text_bounded(fpath)      # ② NUL 嗅探 · binary sniff
-        except (PermissionError, OSError):
-            stats["skipped_unreadable"] += 1
-            continue
-        if text is None:
-            stats["skipped_binary"] += 1
-            continue
-        stats["scanned_files"] += 1
-        rel = fpath.relative_to(search_path)
-        for lineno, line in enumerate(_iter_lines(text), start=1):
-            if compiled.search(line):
-                snippet = line.rstrip()
-                if len(snippet) > _MAX_MATCH_LINE_CHARS:
-                    snippet = snippet[:_MAX_MATCH_LINE_CHARS] + " …[截断 · truncated]"
-                results.append(f"{rel}:{lineno}:{snippet}")
-                if len(results) >= limit:
-                    break
-
-    return results, stats
-
-
-def _format_guard_note(stats: dict[str, int]) -> str | None:
-    """把「跳过了什么」讲清楚 · Report what the guards skipped.
-
-    保护必须**可观测**：静默跳过等于「修成搜不到」，所以只要跳过任何东西，
-    就在结果里带一行计数（模型能据此判断是否需要换目录/换工具）。
-    """
-    parts: list[str] = []
-    if stats.get("skipped_large"):
-        parts.append(
-            f"跳过 {stats['skipped_large']} 个超大文件(> {MAX_CONTENT_FILE_MB} MB)"
-            f" · skipped {stats['skipped_large']} oversized files"
-        )
-    if stats.get("skipped_binary"):
-        parts.append(
-            f"跳过 {stats['skipped_binary']} 个二进制/非文本文件"
-            f" · skipped {stats['skipped_binary']} binary files"
-        )
-    if stats.get("skipped_dirs"):
-        parts.append(
-            f"剪枝 {stats['skipped_dirs']} 个大目录(.git/node_modules/venv/.cache 等)"
-            f" · pruned {stats['skipped_dirs']} heavy dirs"
-        )
-    if stats.get("skipped_unreadable"):
-        parts.append(
-            f"跳过 {stats['skipped_unreadable']} 个不可读/非常规文件"
-            f" · skipped {stats['skipped_unreadable']} unreadable files"
-        )
-    if not parts:
-        return None
-    return "🛡️ 硬保护生效 · Guards: " + "；".join(parts)
-
-
-def _search_files_by_glob(
-    pattern: str,
-    search_path: Path,
-    limit: int = 50,
+    file_glob: str | None,
+    output_mode: str,
 ) -> list[str]:
-    """Find files by glob pattern, sorted by modification time (newest first)."""
-    matches: list[tuple[Path, float]] = []
-    for fpath in search_path.rglob(pattern):
-        if fpath.is_file():
-            mtime = fpath.stat().st_mtime
-            matches.append((fpath, mtime))
+    """构造内容搜索命令（argv 形式，不经 shell）· content-search argv."""
+    hidden_root, relaxed = _relaxed_filters(root)
 
-    # Sort by mtime descending (newest first)
-    matches.sort(key=lambda x: x[1], reverse=True)
+    if engine == "rg":
+        argv = ["rg", "--line-number", "--no-heading", "--with-filename", "--color=never"]
+        if output_mode == "files_only":
+            argv.append("--files-with-matches")
+        elif output_mode == "count":
+            argv.append("--count")
+        if file_glob:
+            argv += ["--glob", file_glob]
+        for name in EXCLUDED_DIRS:            # 显式剪枝（rg 的隐藏/二进制排除是引擎自带）
+            if name in relaxed:
+                continue
+            argv += ["--glob", f"!**/{name}/**"]
+        argv += ["--", pattern, str(root)]
+        return argv
 
-    results: list[str] = []
-    for fpath, _ in matches[:limit]:
-        rel = fpath.relative_to(search_path)
-        results.append(str(rel))
-    return results
+    # grep 回退 —— 仍在进程外（安全性不降级）；-I 跳二进制，-E 用 ERE 贴近 rg 语义
+    argv = ["grep", "-r", "-n", "-H", "-I", "-E", "--color=never"]
+    if not hidden_root:
+        argv.append("--exclude-dir=.*")
+    for name in EXCLUDED_DIRS:
+        if name in relaxed:
+            continue
+        argv.append(f"--exclude-dir={name}")
+    if file_glob:
+        argv.append(f"--include={file_glob}")
+    if output_mode == "files_only":
+        argv.append("-l")
+    elif output_mode == "count":
+        argv.append("-c")
+    argv += ["--", pattern, str(root)]
+    return argv
+
+
+def _build_files_argv(
+    engine: str,
+    pattern: str,
+    root: Path,
+    *,
+    sort_by_mtime: bool = True,
+    head_n: int | None = None,
+) -> list[str]:
+    """构造文件名查找命令 · file-name lookup argv.
+
+    ``pattern`` 含 ``/`` 时只取最后一段作名字 glob（``find -name`` 语义，与 Hermes 一致）。
+    """
+    hidden_root, relaxed = _relaxed_filters(root)
+    name_glob = pattern.split("/")[-1] if "/" in pattern else pattern
+
+    if engine == "rg":
+        argv = ["rg", "--files", "--color=never"]
+        if sort_by_mtime:
+            argv.append("--sortr=modified")   # rg >= 13；老版本由调用方重试
+        argv += ["-g", name_glob]
+        for name in EXCLUDED_DIRS:
+            if name in relaxed:
+                continue
+            argv += ["-g", f"!**/{name}/**"]
+        argv.append(str(root))
+        return argv
+
+    # find 回退：用管道把「按 mtime 排序 + 截前 N 条」交给 coreutils，
+    # 这样拿到的是**全局最新**的 N 条，而不是任意子集。
+    # 动态参数一律 shlex.quote（不经 shell 展开用户输入）。
+    find_args = ["find", shlex.quote(str(root)), "-type", "f"]
+    if not hidden_root:
+        find_args += ["-not", "-path", "'*/.*'"]
+    for name in EXCLUDED_DIRS:
+        if name in relaxed:
+            continue
+        find_args += ["-not", "-path", f"'*/{name}/*'"]
+    find_args += ["-name", shlex.quote(name_glob)]
+    if sort_by_mtime:
+        find_args += ["-printf", "'%T@ %p\\n'"]
+    pipeline = " ".join(find_args)
+    if sort_by_mtime:
+        pipeline += " | sort -rn"
+    if head_n:
+        pipeline += f" | head -n {int(head_n)}"
+    return ["bash", "-c", pipeline]
+
+
+# ── 解析（只解析**有界回读**的文本）· parsing the bounded capture ──
+
+
+def _relativize(raw_path: str, root: Path) -> str:
+    """把引擎返回的绝对路径转成相对搜索根的路径（保持旧输出形状）。"""
+    if not raw_path:
+        return ""
+    try:
+        return str(Path(raw_path).relative_to(root))
+    except (ValueError, OSError):
+        return raw_path
+
+
+def _parse_content_matches(
+    text: str, root: Path, want: int
+) -> tuple[list[str], list[str]]:
+    """→ (``path:lineno:snippet`` 列表, 诊断行列表)。拿到 ``want`` 条即停（早退）。"""
+    matches: list[str] = []
+    diagnostics: list[str] = []
+    for raw in io.StringIO(text):             # 惰性按行 —— 不再物化全部行
+        line = raw.rstrip("\n")
+        if not line.strip():
+            continue
+        matched = _LINE_NUMBER_RE.match(line)
+        if matched:
+            snippet = matched.group("content").rstrip()
+            matches.append(
+                f"{_relativize(matched.group('path'), root)}:{matched.group('line')}:{snippet}"
+            )
+            if len(matches) >= want:
+                break
+            continue
+        if len(diagnostics) < _MAX_DIAGNOSTIC_LINES:
+            # rg 的多行 regex parse error 块、grep/find 的报错都走这里
+            diagnostics.append(line)
+    return matches, diagnostics
+
+
+def _parse_file_list(text: str, root: Path, want: int) -> tuple[list[str], list[str]]:
+    """解析 ``-l`` / ``--files`` 的纯路径输出（去重、保序）。"""
+    files: list[str] = []
+    seen: set[str] = set()
+    diagnostics: list[str] = []
+    for raw in io.StringIO(text):
+        line = raw.rstrip("\n")
+        if not line.strip():
+            continue
+        if line.startswith(_TOOL_PREFIXES):
+            if len(diagnostics) < _MAX_DIAGNOSTIC_LINES:
+                diagnostics.append(line)
+            continue
+        rel = _relativize(line, root)
+        if rel and rel not in seen:
+            seen.add(rel)
+            files.append(rel)
+            if len(files) >= want:
+                break
+    return files, diagnostics
+
+
+def _parse_counts(text: str) -> tuple[int, int, list[str]]:
+    """解析 ``-c`` 输出 → (匹配总数, 文件数, 诊断行)。"""
+    total = 0
+    file_count = 0
+    diagnostics: list[str] = []
+    for raw in io.StringIO(text):
+        line = raw.rstrip("\n")
+        if not line.strip():
+            continue
+        path, sep, num = line.rpartition(":")
+        if sep and num.strip().isdigit():
+            total += int(num)
+            file_count += 1
+            continue
+        if len(diagnostics) < _MAX_DIAGNOSTIC_LINES:
+            diagnostics.append(line)
+    return total, file_count, diagnostics
+
+
+def _parse_file_entries(
+    text: str, root: Path, engine: str, want: int
+) -> tuple[list[str], list[str]]:
+    """解析文件名查找输出 → (相对路径列表, 诊断行)。find 输出带 mtime 前缀。"""
+    entries: list[tuple[float, str]] = []
+    diagnostics: list[str] = []
+    for raw in io.StringIO(text):
+        line = raw.rstrip("\n")
+        if not line.strip():
+            continue
+        if line.startswith(_TOOL_PREFIXES):
+            if len(diagnostics) < _MAX_DIAGNOSTIC_LINES:
+                diagnostics.append(line)
+            continue
+        mtime = 0.0
+        path_str = line.strip()
+        if engine == "find":
+            stamp, sep, rest = path_str.partition(" ")
+            if sep and stamp.replace(".", "", 1).isdigit():
+                try:
+                    mtime = float(stamp)
+                except ValueError:
+                    mtime = 0.0
+                path_str = rest.strip()
+        rel = _relativize(path_str, root)
+        if not rel:
+            continue
+        entries.append((mtime, rel))
+        if len(entries) >= want:
+            break
+
+    if engine == "find":
+        entries.sort(key=lambda item: item[0], reverse=True)   # 最新在前
+    return [rel for _, rel in entries], diagnostics
+
+
+# ── 输出组装（总字节硬上界）· assemble output under a hard byte cap ──
+
+
+def _render_report(header: list[str], body: list[str]) -> str:
+    """组装最终输出：单行截断 + 总字节封顶，且**截断本身可见**。
+
+    Assemble the final report with a hard ``MAX_OUTPUT_BYTES`` ceiling. Silent
+    truncation would be indistinguishable from "no more results", so every
+    truncation is spelled out in the output.
+    """
+    def _size(lines: list[str]) -> int:
+        return sum(len(line.encode("utf-8")) + 1 for line in lines)
+
+    budget = MAX_OUTPUT_BYTES - _size(header) - _NOTE_RESERVE_BYTES
+    kept: list[str] = []
+    used = 0
+    truncated_lines = 0
+    dropped = 0
+    for index, line in enumerate(body):
+        if len(line) > MAX_LINE_LENGTH:
+            line = line[:MAX_LINE_LENGTH] + " …[截断 · truncated]"
+            truncated_lines += 1
+        cost = len(line.encode("utf-8")) + 1
+        if used + cost > budget:
+            dropped = len(body) - index
+            break
+        kept.append(line)
+        used += cost
+
+    tail: list[str] = []
+    if truncated_lines:
+        tail.append(
+            f"✂️ {truncated_lines} 条结果行超长已截断（> {MAX_LINE_LENGTH} 字符）"
+            f" · {truncated_lines} over-long line(s) truncated"
+        )
+    if dropped:
+        tail.append(
+            f"✂️ 已达输出上限 {MAX_OUTPUT_BYTES:,} 字节，丢弃后 {dropped} 条"
+            f" · dropped {dropped} trailing line(s) at max_bytes"
+        )
+
+    out = "\n".join([*header, *kept, *tail])
+    # 兜底 · final guard：header 异常长时仍严格 ≤ 上限
+    while len(out.encode("utf-8")) > MAX_OUTPUT_BYTES and kept:
+        kept.pop()
+        dropped += 1
+        out = "\n".join(
+            [
+                *header,
+                *kept,
+                f"✂️ 已达输出上限 {MAX_OUTPUT_BYTES:,} 字节 · truncated at max_bytes",
+            ]
+        )
+    return out
+
+
+def _coerce_int(value: Any, default: int) -> int:
+    """把 LLM 传来的任何东西收敛成 int（字符串数字也认）· defensive int coercion."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _pagination(limit: Any, offset: Any) -> tuple[int, int, int]:
+    """→ (limit, offset, want)。``want`` 多要一条，用于判断「是否还有更多」。"""
+    norm_limit = max(1, _coerce_int(limit, DEFAULT_LIMIT))
+    norm_offset = max(0, _coerce_int(offset, 0))
+    want = min(norm_offset + norm_limit, MAX_RESULTS_TO_FETCH) + 1
+    return norm_limit, norm_offset, want
+
+
+# ── 文件名查找 · file-name search ────────────────────────────
+
+
+def _search_names(
+    pattern: str,
+    search_path: Path,
+    raw_path: str,
+    limit: int,
+    offset: int,
+    timeout_s: int,
+    output_mode: str,
+) -> str:
+    engine = "rg" if _has_command("rg") else ("find" if _has_command("find") else None)
+    if engine is None:
+        return _no_engine_message("files")
+
+    fallback_notes: list[str] = []
+    if engine == "find":
+        fallback_notes.append(_rg_fallback_note("files"))
+        logger.warning(
+            "search_files 文件名查找回退 find（未检测到 ripgrep）"
+            " · file-name search fell back to find (rg unavailable): pattern=%r path=%s",
+            pattern, search_path,
+        )
+
+    run = _run_engine(
+        _build_files_argv(engine, pattern, search_path, sort_by_mtime=True,
+                          head_n=min(offset + limit, MAX_RESULTS_TO_FETCH) + 1),
+        timeout_s=timeout_s,
+    )
+    want = min(offset + limit, MAX_RESULTS_TO_FETCH) + 1
+    entries, diagnostics = _parse_file_entries(run.text, search_path, engine, want)
+
+    if engine == "rg" and not entries and run.exit_code not in (0, 1) and not run.timed_out:
+        # rg --sortr 需要 rg >= 13 —— 老版本退回无序输出（Hermes 同款重试）
+        run = _run_engine(
+            _build_files_argv(engine, pattern, search_path, sort_by_mtime=False,
+                              head_n=min(offset + limit, MAX_RESULTS_TO_FETCH) + 1),
+            timeout_s=timeout_s,
+        )
+        entries, diagnostics = _parse_file_entries(run.text, search_path, engine, want)
+
+    page = entries[offset:offset + limit]
+    truncated = len(entries) > offset + limit
+
+    if not page:
+        header = [*fallback_notes]
+        if run.spawn_failed:
+            head_line = f"❌ 无法启动查找引擎 · failed to spawn engine: {engine}"
+        elif run.timed_out:
+            head_line = (
+                f"⏱️ 查找超时 · Search timed out after {timeout_s}s"
+                " —— **超时 ≠ 无匹配**（timed out is NOT 'no matches'）"
+            )
+        elif run.exit_code not in (0, 1) and diagnostics:
+            head_line = f"❌ 查找失败 · Search failed: {'; '.join(diagnostics)}"
+        else:
+            head_line = "❌ 未找到匹配 · No matches found"
+        header.append(f"{head_line}  (引擎 · Engine: {engine})")
+        header += [
+            f"   模式 · Pattern: {pattern}",
+            f"   目录 · Directory: {raw_path}",
+            f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s",
+        ]
+        return _render_report(header, [])
+
+    head = (
+        f"🔍 找到 {len(page)}{'+' if truncated else ''} 个文件"
+        f" · Found {len(page)}{'+' if truncated else ''} files  (引擎 · Engine: {engine})"
+    )
+    if output_mode == "count":
+        return _render_report(
+            [head, *fallback_notes, _exclusion_note(engine, search_path),
+             f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s"], []
+        )
+
+    notes = [*fallback_notes, _exclusion_note(engine, search_path),
+             f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s"]
+    if offset:
+        notes.append(f"📄 分页 · offset={offset}, limit={limit}")
+    if truncated:
+        notes.append("⚠️ 已达条数上限，可能还有更多 · result count capped; more may exist")
+    if run.capture_truncated:
+        notes.append("⚠️ 引擎输出超过回读上限(1 MB) ⇒ 结果不完整 · capture truncated")
+    if diagnostics:
+        notes.append(f"⚠️ 引擎诊断 · engine diagnostics: {'; '.join(diagnostics)}")
+    return _render_report([head, *notes], [f"   {name}" for name in page])
+
+
+# ── 内容搜索 · content search ────────────────────────────────
+
+
+def _search_contents(
+    pattern: str,
+    search_path: Path,
+    raw_path: str,
+    file_glob: str | None,
+    output_mode: str,
+    limit: int,
+    offset: int,
+    timeout_s: int,
+) -> str:
+    engine = _content_engine()
+    if engine is None:
+        # S1：rg 与 grep 都没有 ⇒ **报错**，绝不退回进程内
+        return _no_engine_message("content")
+
+    limit, offset, want = _pagination(limit, offset)
+
+    fallback_notes: list[str] = []
+    if engine == "grep":
+        fallback_notes.append(_rg_fallback_note("content"))
+        logger.warning(
+            "search_files 内容搜索回退 grep（未检测到 ripgrep）"
+            " · content search fell back to grep (rg unavailable): pattern=%r path=%s",
+            pattern, search_path,
+        )
+
+    run = _run_engine(
+        _build_content_argv(engine, pattern, search_path, file_glob, output_mode),
+        timeout_s=timeout_s,
+    )
+
+    hard_error = ""
+    body: list[str] = []
+    diagnostics: list[str] = []
+    head = ""
+    truncated = False
+    if output_mode == "count":
+        total, file_count, diagnostics = _parse_counts(run.text)
+        head = (
+            f"🔍 找到 {total} 个匹配（分布于 {file_count} 个文件）"
+            f" · Found {total} matches in {file_count} files  (引擎 · Engine: {engine})"
+        )
+        has_results = total > 0
+    elif output_mode == "files_only":
+        files, diagnostics = _parse_file_list(run.text, search_path, want)
+        page = files[offset:offset + limit]
+        truncated = len(files) > offset + limit
+        head = (
+            f"🔍 涉及 {len(page)} 个文件 · {len(page)} files matched"
+            f"  (引擎 · Engine: {engine})"
+        )
+        body = [f"   {name}" for name in page]
+        has_results = bool(page)
+    else:
+        matches, diagnostics = _parse_content_matches(run.text, search_path, want)
+        page = matches[offset:offset + limit]
+        truncated = len(matches) > offset + limit
+        head = (
+            f"🔍 找到 {len(page)} 个匹配 · Found {len(page)} matches"
+            f"  (引擎 · Engine: {engine})"
+        )
+        body = [f"   {match}" for match in page]
+        has_results = bool(page)
+
+    # 引擎报错：只有「正常收尾 + 无可用结果」才升级为硬错误（部分失败仍保留结果）
+    if not run.timed_out and not run.capture_truncated and run.exit_code not in (0, 1):
+        hard_error = "; ".join(diagnostics) or f"exit code {run.exit_code}"
+
+    if not has_results:
+        header = [*fallback_notes]
+        if run.spawn_failed:
+            head_line = f"❌ 无法启动搜索引擎 · failed to spawn engine: {engine}"
+        elif run.timed_out:
+            head_line = (
+                f"⏱️ 搜索超时 · Search timed out after {timeout_s}s"
+                " —— **超时 ≠ 无匹配**（timed out is NOT 'no matches'）"
+            )
+        elif hard_error:
+            head_line = f"❌ 搜索失败 · Search failed: {hard_error}"
+        else:
+            head_line = "❌ 未找到匹配 · No matches found"
+        header.append(f"{head_line}  (引擎 · Engine: {engine})")
+        header += [
+            f"   模式 · Pattern: {pattern}",
+            f"   目录 · Directory: {raw_path}",
+            f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s",
+        ]
+        return _render_report(header, [])
+
+    notes = [*fallback_notes, _exclusion_note(engine, search_path),
+             f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s"]
+    if offset:
+        notes.append(f"📄 分页 · offset={offset}, limit={limit}")
+    if truncated:
+        notes.append("⚠️ 已达条数上限，可能还有更多 · result count capped; more may exist")
+    if run.timed_out:
+        notes.append(
+            f"⏱️ 搜索超时 · timed out after {timeout_s}s ⇒ 结果**不完整** · partial results"
+        )
+    if run.capture_truncated:
+        notes.append("⚠️ 引擎输出超过回读上限(1 MB) ⇒ 结果不完整 · capture truncated")
+    if hard_error:
+        notes.append(f"⚠️ 引擎报错（部分结果仍返回）· engine error: {hard_error}")
+    if diagnostics and not hard_error:
+        notes.append(f"⚠️ 引擎诊断 · engine diagnostics: {'; '.join(diagnostics)}")
+    return _render_report([head, *notes], body)
 
 
 # ── main handler ─────────────────────────────────────────────
@@ -374,9 +777,14 @@ async def search_files(
     target: str = "content",
     file_glob: str | None = None,
     output_mode: str = "content",
-    limit: int = 50,
+    limit: int = DEFAULT_LIMIT,
+    offset: int = 0,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
     """搜索文件内容或文件名 · Search file contents or filenames.
+
+    执行位置 · Where it runs：**进程外**（rg / grep / find 子进程）。agent 进程
+    永不读取被搜索文件的内容 —— 见模块 docstring 的架构铁律。
 
     Args:
         pattern: 搜索模式（内容搜索用正则，文件搜索用 glob）
@@ -386,9 +794,11 @@ async def search_files(
         file_glob: 内容搜索时的文件名过滤 · Filter by filename glob.
         output_mode: 'content'（全文+行号）| 'files_only'（仅路径）| 'count'（计数）.
         limit: 最大结果数 · Max results (default: 50).
+        offset: 分页偏移 · Pagination offset (default: 0).
+        timeout: 子进程超时（秒）· Subprocess timeout in seconds (default: 30).
 
     Returns:
-        Bilingual search results.
+        Bilingual search results，末尾附「实际引擎 / 跳过了什么 / 是否超时截断」。
     """
     search_path = Path(path).resolve()
 
@@ -398,89 +808,18 @@ async def search_files(
     if not search_path.is_dir():
         return f"❌ 路径不是目录 · Path is not a directory: {path}"
 
+    norm_limit, norm_offset, _ = _pagination(limit, offset)
+    timeout_s = max(1, min(_coerce_int(timeout, DEFAULT_TIMEOUT_SECONDS), MAX_TIMEOUT_SECONDS))
+
     if target == "files":
-        # ── File name search ──
-        matches = _search_files_by_glob(pattern, search_path, limit)
+        return _search_names(
+            pattern, search_path, path, norm_limit, norm_offset, timeout_s, output_mode
+        )
 
-        if not matches:
-            return (
-                f"❌ 未找到匹配 · No matches found\n"
-                f"   模式 · Pattern: {pattern}\n"
-                f"   目录 · Directory: {path}"
-            )
-
-        if output_mode == "count":
-            return f"🔍 找到 {len(matches)} 个文件 · Found {len(matches)} files"
-
-        lines = [f"🔍 找到 {len(matches)} 个文件 · Found {len(matches)} files"]
-        lines.extend(f"   {m}" for m in matches)
-        return "\n".join(lines)
-
-    else:
-        # ── Content search ──
-        stats: dict[str, int] = {}
-        if _has_rg():
-            matches = _search_with_rg(pattern, search_path, file_glob, limit)
-            engine = "rg"
-        else:
-            # ⚠️ 绝不静默降级 · never degrade silently —— rg 缺失必须可发现
-            # （2026-09-16 OOM 事故的根因之一就是这条回退路径静默存在）
-            matches, stats = _search_with_python_re(
-                pattern, search_path, file_glob, limit
-            )
-            engine = "re"
-            logger.warning(
-                "search_files 内容搜索回退 Python 引擎（ripgrep 不可用）"
-                " · fell back to Python engine (rg unavailable): pattern=%r path=%s stats=%s",
-                pattern, search_path, stats,
-            )
-
-        # 保护与降级都必须**可观测** · both the fallback and the guards are visible
-        notes: list[str] = []
-        if engine == "re":
-            notes.append(_rg_missing_hint())
-        guard_note = _format_guard_note(stats)
-        if guard_note:
-            notes.append(guard_note)
-
-        if not matches:
-            return "\n".join(
-                [
-                    *notes,
-                    "❌ 未找到匹配 · No matches found",
-                    f"   模式 · Pattern: {pattern}",
-                    f"   目录 · Directory: {path}",
-                    f"   引擎 · Engine: {engine}",
-                ]
-            )
-
-        if output_mode == "count":
-            return "\n".join(
-                [
-                    *notes,
-                    f"🔍 找到 {len(matches)} 个匹配 · Found {len(matches)} matches"
-                    f"  (引擎 · Engine: {engine})",
-                ]
-            )
-
-        if output_mode == "files_only":
-            files = sorted(set(m.split(":")[0] for m in matches))
-            lines = [
-                *notes,
-                f"🔍 涉及 {len(files)} 个文件 · {len(files)} files matched"
-                f"  (引擎 · Engine: {engine})",
-            ]
-            lines.extend(f"   {f}" for f in files)
-            return "\n".join(lines)
-
-        # default: content mode (full line + line number)
-        lines = [
-            *notes,
-            f"🔍 找到 {len(matches)} 个匹配 · Found {len(matches)} matches"
-            f"  (引擎 · Engine: {engine})",
-        ]
-        lines.extend(f"   {m}" for m in matches)
-        return "\n".join(lines)
+    return _search_contents(
+        pattern, search_path, path, file_glob, output_mode,
+        norm_limit, norm_offset, timeout_s,
+    )
 
 
 # ── tool definition ──────────────────────────────────────────
@@ -490,8 +829,13 @@ search_files_tool: dict[str, Any] = {
     "description": (
         "Use this instead of grep/rg/find in terminal. "
         "搜索文件内容或文件名 · Search file contents or find files by name. "
-        "Uses ripgrep (rg) for content search with Python re as fallback. "
-        "For filename search, uses glob patterns sorted by modification time. "
+        "Runs OUT-OF-PROCESS: content search uses ripgrep (rg), falling back to grep; "
+        "file-name search uses rg --files, falling back to find. "
+        "Heavy dirs (.git/node_modules/venv/site-packages/caches …) are pruned and "
+        "hidden dirs/binaries are skipped by default — pass the hidden dir as `path` "
+        "to search inside it explicitly. "
+        "Output is hard-capped (2000 chars/line, 50000 bytes total) and reports the "
+        "engine used, what was excluded, and any timeout/truncation. "
         "Returns bilingual (中文 · English) results. "
         "Supports output modes: content (full match with line number), "
         "files_only (matched file paths), count (match count)."
@@ -542,7 +886,23 @@ search_files_tool: dict[str, Any] = {
             "limit": {
                 "type": "integer",
                 "description": "最大结果数 · Maximum number of results (default: 50).",
-                "default": 50,
+                "default": DEFAULT_LIMIT,
+            },
+            "offset": {
+                "type": "integer",
+                "description": (
+                    "分页偏移（跳过前 N 条）· Pagination offset "
+                    "(number of results to skip; default: 0)."
+                ),
+                "default": 0,
+            },
+            "timeout": {
+                "type": "integer",
+                "description": (
+                    "子进程超时秒数（默认 30，上限 300）· "
+                    "Subprocess timeout in seconds (default: 30, max: 300)."
+                ),
+                "default": DEFAULT_TIMEOUT_SECONDS,
             },
         },
         "required": ["pattern"],
