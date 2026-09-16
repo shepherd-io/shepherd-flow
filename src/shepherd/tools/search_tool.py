@@ -25,6 +25,15 @@ target='files'   → 按文件名查找（**进程外**：rg --files 首选 → 
   - ``grep`` 回退带 ``--exclude-dir='.*'``（``:2222``）；``find`` 回退带 ``-not -path '*/.*'``（``:1969``）
   - 输出封顶 `max_bytes=50_000` / `max_line_length=2000`（``tools/tool_output_limits.py:39-41``）
   - 分页 ``limit`` + ``offset``（``normalize_search_pagination``，``:671``）
+  - ⚠️ **退出码语义 · exit-code semantics**：``grep`` 的 ``exit 2`` 有
+    **两种**含义，不能一律当硬错误 ——
+      (a) **逐路径不可读**（``Permission denied``）：树照走完，只是这几个路径没读到
+          ⇒ 语义 = 「**无匹配（部分路径没读到）**」，**不是**搜索失败；
+      (b) **引擎整体失败**（非法正则 / 参数错）：这次搜索根本没跑成 ⇒ 真失败。
+    区分靠诊断行内容，见 ``_split_diagnostics`` / ``_is_access_error``；
+    ``rg`` 的 ``exit 2`` **只有** (b) 一种含义 ⇒ **不得**套用该判定。
+    grep's exit 2 is ambiguous (per-path EACCES vs a real engine failure); rg's always
+    means the latter.
 
 P-Tools · 项目上下文（设计 §4.2 P2 / §十 第 1 条）：
   路径解析**统一走** ``flow.project_context.resolve_paths`` —— 当前 Story 绑定了 Project 时，
@@ -79,6 +88,31 @@ _LINE_NUMBER_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?P<content>.*)$")
 # Tool diagnostics are merged into stdout (stderr=STDOUT) — classify by prefix,
 # never let them be parsed as matches.
 _TOOL_PREFIXES = ("rg:", "grep:", "find:", "sort:", "bash:", "sh:")
+
+# ── 退出码 2 的两种语义 · the two meanings of exit code 2 ──────────────
+#
+# grep 的 ``exit 2`` **不只**代表「引擎报错」（旧实现的缺陷：一律当硬错误
+# ⇒ 「无匹配 + 有不可读文件」被报成「❌ 搜索失败」，把人和模型都带偏）：
+#
+#   (a) **逐路径不可读** —— ``grep: <path>: Permission denied``：树照走完，只是这几个
+#       路径没读到 ⇒ 正确语义 = 「**无匹配（部分路径没读到）**」，**不是**失败。
+#   (b) **引擎整体失败** —— 非法正则 / 参数错 / 用法错：这次搜索根本没跑成 ⇒ 真失败。
+#
+# 二者都是一行 ``grep: <path>: <原因>``，只能靠**原因**区分：
+#   原因命中 _ACCESS_ERROR_MARKERS ⇒ (a)；否则 (b)。
+# ⚠️ ``rg`` 的 ``exit 2`` **只有** (b) 一种含义 ⇒ 本判定**只对 grep 生效**（勿误改 rg）。
+# 判定必须**可发现**：跳过数写进返回值（见 ``_skipped_note``），静默跳过 = 校正成看不见。
+_ACCESS_ERROR_MARKERS: tuple[str, ...] = (
+    "permission denied",                    # EACCES · en
+    "operation not permitted",              # EPERM
+    "拒绝访问", "权限不够", "权限不足",       # EACCES · zh_CN / zh_TW
+    "no such file or directory",            # 搜索途中被删/移走 ⇒ 同样是「这个路径没读到」
+    "没有那个文件或目录",
+)
+
+# 多路径合并时，从各 root 的小节里**回读**跳过数（字符串里带着机器可读的计数）
+# Re-read the per-root skip count when merging multiple roots.
+_SKIP_COUNT_RE = re.compile(r"⏭️ 跳过 (\d+) 个不可读")
 
 # ── S2 默认排除（第二层：显式大目录剪枝）· Explicit heavy-dir pruning ──
 #
@@ -402,6 +436,45 @@ def _relativize(raw_path: str, root: Path) -> str:
         return raw_path
 
 
+# ── 诊断分类 · exit-2 diagnostics ─────────────────────────────
+
+
+def _is_access_error(line: str) -> bool:
+    """这行诊断是「**这个路径**读不到」而不是「引擎整体失败」吗？
+
+    Is this diagnostic a per-path access error (EACCES/EPERM/ENOENT) rather than a
+    whole-engine failure? Only the latter makes ``exit 2`` a real error.
+    """
+    lowered = line.lower()
+    return any(marker in lowered for marker in _ACCESS_ERROR_MARKERS)
+
+
+def _split_diagnostics(diagnostics: list[str]) -> tuple[list[str], list[str]]:
+    """→ (不可读路径诊断, 其余诊断) · (per-path access errors, everything else)."""
+    access = [line for line in diagnostics if _is_access_error(line)]
+    rest = [line for line in diagnostics if not _is_access_error(line)]
+    return access, rest
+
+
+def _skipped_note(access_errors: list[str]) -> str:
+    """「跳过了 N 个不可读路径」—— 跳过必须**可见**（静默跳过 = 修成看不见）。
+
+    Skipped paths are counted and spelled out; a silent skip is a correctness bug.
+    """
+    shown = "; ".join(access_errors[:3])
+    if len(access_errors) > 3:
+        shown += " …"
+    return (
+        f"⏭️ 跳过 {len(access_errors)} 个不可读路径 · skipped {len(access_errors)} "
+        f"unreadable path(s): {shown}"
+    )
+
+
+def _skip_count_in(text: str) -> int:
+    """从已渲染的小节里回读「跳过 N 个不可读」的 N（多路径合并用）。"""
+    return sum(int(found.group(1)) for found in _SKIP_COUNT_RE.finditer(text))
+
+
 def _parse_content_matches(
     text: str, root: Path, want: int
 ) -> tuple[list[str], list[str]]:
@@ -621,6 +694,10 @@ def _search_names(
     page = entries[offset:offset + limit]
     truncated = len(entries) > offset + limit
 
+    # 口径同内容搜索：逐路径不可读 ⇒ 记「跳过」，不当成搜索失败
+    # （``find`` 遇不可读路径以 exit 1 收尾；``rg`` 的 exit 2 = 真错误，语义不动）
+    access_errors, other_diagnostics = _split_diagnostics(diagnostics)
+
     if not page:
         header = [*fallback_notes]
         if run.spawn_failed:
@@ -635,6 +712,9 @@ def _search_names(
         else:
             head_line = "❌ 未找到匹配 · No matches found"
         header.append(f"{head_line}  (引擎 · Engine: {engine})")
+        if access_errors and not run.spawn_failed and not run.timed_out \
+                and run.exit_code in (0, 1):
+            header.append(f"   {_skipped_note(access_errors)}")
         header += [
             f"   模式 · Pattern: {pattern}",
             f"   目录 · Directory: {raw_path}",
@@ -660,8 +740,10 @@ def _search_names(
         notes.append("⚠️ 已达条数上限，可能还有更多 · result count capped; more may exist")
     if run.capture_truncated:
         notes.append("⚠️ 引擎输出超过回读上限(1 MB) ⇒ 结果不完整 · capture truncated")
-    if diagnostics:
-        notes.append(f"⚠️ 引擎诊断 · engine diagnostics: {'; '.join(diagnostics)}")
+    if access_errors:
+        notes.append(_skipped_note(access_errors))
+    if other_diagnostics:
+        notes.append(f"⚠️ 引擎诊断 · engine diagnostics: {'; '.join(other_diagnostics)}")
     return _render_report([head, *notes], [f"   {name}" for name in page])
 
 
@@ -732,9 +814,28 @@ def _search_contents(
         body = [f"   {match}" for match in page]
         has_results = bool(page)
 
-    # 引擎报错：只有「正常收尾 + 无可用结果」才升级为硬错误（部分失败仍保留结果）
-    if not run.timed_out and not run.capture_truncated and run.exit_code not in (0, 1):
-        hard_error = "; ".join(diagnostics) or f"exit code {run.exit_code}"
+    # 引擎退出码语义 · exit-code semantics
+    #
+    # 只有「正常收尾 + 未截断」时退出码才有诊断意义。此后的 ``exit 2`` 分**两种**：
+    #   · 诊断**只有**逐路径不可读（grep）⇒ 语义 = 「无匹配（部分路径没读到）」，非失败
+    #   · 否则 ⇒ 真失败（非法正则 / 参数错 / 引擎整体报错）—— **不要一起吞掉**
+    # Only a normal, non-truncated exit tells us anything; and grep's exit 2 has two
+    # meanings. Reclassify ONLY when every diagnostic is a per-path access error.
+    access_errors, other_diagnostics = _split_diagnostics(diagnostics)
+    partial_only = (
+        engine == "grep"                 # ⚠️ rg 的 exit 2 只有「真错误」一种含义 · don't touch rg
+        and run.exit_code == 2
+        and bool(access_errors)
+        and not other_diagnostics
+    )
+    hard_error = ""
+    if (
+        not run.timed_out
+        and not run.capture_truncated
+        and run.exit_code not in (0, 1)
+        and not partial_only
+    ):
+        hard_error = "; ".join(other_diagnostics or access_errors) or f"exit code {run.exit_code}"
 
     if not has_results:
         header = [*fallback_notes]
@@ -750,6 +851,9 @@ def _search_contents(
         else:
             head_line = "❌ 未找到匹配 · No matches found"
         header.append(f"{head_line}  (引擎 · Engine: {engine})")
+        if access_errors and not hard_error:
+            # 「无匹配 + 有不可读」⇒ 必须讲清是**没找到**，不是**搜坏了**
+            header.append(f"   {_skipped_note(access_errors)}")
         header += [
             f"   模式 · Pattern: {pattern}",
             f"   目录 · Directory: {raw_path}",
@@ -769,10 +873,17 @@ def _search_contents(
         )
     if run.capture_truncated:
         notes.append("⚠️ 引擎输出超过回读上限(1 MB) ⇒ 结果不完整 · capture truncated")
+    if access_errors:
+        notes.append(_skipped_note(access_errors))
+    if partial_only:
+        notes.append(
+            f"⚠️ 引擎退出码 {run.exit_code} = **仅逐路径不可读**，不是搜索失败（结果完整）"
+            f" · exit code {run.exit_code} means per-path unreadable only — not a failure"
+        )
     if hard_error:
         notes.append(f"⚠️ 引擎报错（部分结果仍返回）· engine error: {hard_error}")
-    if diagnostics and not hard_error:
-        notes.append(f"⚠️ 引擎诊断 · engine diagnostics: {'; '.join(diagnostics)}")
+    if other_diagnostics and not hard_error:
+        notes.append(f"⚠️ 引擎诊断 · engine diagnostics: {'; '.join(other_diagnostics)}")
     return _render_report([head, *notes], body)
 
 
@@ -815,6 +926,7 @@ def _search_multi_roots(
     sections: list[tuple] = []
     used = 0
     skipped: list[str] = []
+    unreadable_total = 0
     for root in roots:
         root_path = Path(root)
         if not root_path.is_dir():
@@ -834,6 +946,8 @@ def _search_multi_roots(
             continue
         sections.append((root, section))
         used += cost
+        # 「不可读」也计入跳过 —— 合并层必须给出**合计**（可观测）
+        unreadable_total += _skip_count_in(section)
 
     header = [
         f"🔍 多路径搜索 · Multi-root search：{len(sections)}/{len(roots)} 个项目路径"
@@ -843,6 +957,11 @@ def _search_multi_roots(
     ]
     if skipped:
         header.append(f"   ⏭️ 跳过 · skipped: {'; '.join(skipped)}")
+    if unreadable_total:
+        header.append(
+            f"   ⏭️ 合计跳过 · total skipped: {unreadable_total} 个不可读路径"
+            f"（明细见各 root 小节）· {unreadable_total} unreadable path(s), see per-root sections"
+        )
     header.append(f"⏱️ 合计耗时 · combined elapsed: {time.time() - started:.2f}s")
 
     text = "\n".join(header)
