@@ -18,15 +18,18 @@
 
 三条行为铁律 · Three behavioural invariants：
 
-  1. **未绑定 Project ⇒ 行为与改动前逐字一致**（``context is None`` 分支）
-     解析结果在无 Project 时与工具原有写法**逐字符相同**（见 ``resolve`` / ``anchor`` 参数），
-     越界标注为空串 ⇒ 结果字符串不变。这是本设计「不回归」的落点。
+  1. **未绑定 Project ⇒ 作用域基准 = ``workspace``**（``SHEPHERD_WORKSPACE``，**历史默认值** §十三）
+     解析结果（``targets``）与工具原有写法**逐字符相同**（见 ``resolve`` / ``anchor`` 参数）；
+     仍在基准内 ⇒ 标注为空串 ⇒ 结果字符串**逐字符不变**（这是「不回归」的落点）。
+     ⚠️ 变的只有**越界处理**：原来由调用层硬拒（``Error: path escapes workspace``），
+     现在一律「**允许 + 标注 + 审计**」（见铁律 3）—— 基准本身**一字未改**。
   2. **有 Project ⇒ 默认落 primary**（单文件类 / ``terminal`` 的 workdir），
      **搜索类默认搜全部路径**（多路径 ⇒ 多次子进程 + 合并，见搜索工具）。
   3. **越界 ⇒ 允许 + 标注 + 审计（绝不硬拦）**
-     ``context.contains()`` 为假时**照样执行**，只在结果尾部追加
-     :func:`scope_suffix` 的标注，并落一条审计（:func:`list_scope_events` 可查）。
-     「硬拦会修成干不了活」（§P2 核心取舍）。
+     「越界」= 有 Project 时不在项目路径集合内，无 Project 时在工作区基准外。
+     两种情况**行为完全一致**：照样执行，只在结果尾部追加 :func:`scope_suffix`
+     的标注，并落一条审计（:func:`list_scope_events` 可查）。
+     「硬拦会修成干不了活」（§P2 / §十三 核心取舍）。
 
 「当前 Story」从哪来 · Where "current Story" comes from：
   :func:`set_story_id_provider` —— 与 ``story_bind`` / ``story_archive`` 同款的**注入**模式，
@@ -41,9 +44,13 @@
 
 与工具原有沙箱的关系 · Relation to the legacy workspace sandbox：
   改动前 ``read_file`` / ``write_file`` 用 ``SHEPHERD_WORKSPACE`` 做**单一路径**沙箱
-  （§二「粒度太粗」）。本模块把它的**范围语义升级**为项目路径集合：无 Project ⇒ 原样保留
-  （:meth:`Resolution.allowed_in` 在无 Project 时与改动前逐字同判），有 Project ⇒
-  **不做硬沙箱**（§P5 明写「不做路径硬沙箱」：默认窄范围 + 越界可见，而不是拒绝执行）。
+  （§二「粒度太粗」）。本模块把它的**范围语义升级**为项目路径集合：无 Project ⇒ 基准仍是
+  workspace（:meth:`Resolution.allowed_in` 在无 Project 时与改动前**逐字同判** —— 判据不变），
+  有 Project ⇒ 基准是项目路径集合；两种情况下**都不做硬沙箱**
+  （§P5 明写「不做路径硬沙箱」：默认窄范围 + 越界可见，而不是拒绝执行）。
+  §十三 统一后更进一步：**调用层的硬拒已删除**（原 ``read_file`` / ``write_file`` 的
+  ``Error: path escapes workspace``）⇒ 「判越界」只留在 :meth:`Resolution.allowed_in`
+  与 ``out_of_scope`` 里，「拦截」一环已无 —— 越界只标注 + 审计。
   这不是新增安全边界，而是**把原本已存在的边界升级为非阻断语义** —— 真正兜底的是
   SelfGuard 的保护目录判定（``security/self_guard.py``）与 ``terminal`` 的可审计留痕。
 """
@@ -167,8 +174,13 @@ class Resolution:
     alias: str = ""
     #: 调用方**省略**了 path ⇒ 落到了默认（primary / 全部路径）
     omitted: bool = False
-    #: 越界的目标（不在项目路径集合内）—— **允许执行**，但要标注 + 审计
+    #: 越界的目标（不在作用域基准内）—— **允许执行**，但要标注 + 审计
+    #: 有 Project ⇒ 「不在项目路径集合内」；无 Project ⇒ 「在工作区基准外」（§十三）
     out_of_scope: list = field(default_factory=list)
+    #: 无 Project 时的**作用域基准**（``SHEPHERD_WORKSPACE`` 解析后的绝对路径）；
+    #: 空串 = 没有基准（未绑定且调用方没给工作区锚：``patch`` / ``search_files`` 改动前
+    #: 就没有工作区沙箱，语义保持不变）
+    scope_root: str = ""
     #: 写了 ``@name`` 但项目里没有这个别名
     unknown_alias: str = ""
 
@@ -190,6 +202,12 @@ class Resolution:
           保证「零行为变化」可用字符串对照证明）
         - **有 Project** ⇒ ``True``：范围已由调用方显式声明，§P5「不做路径硬沙箱」，
           越界由标注 + 审计承担（不新增拦截）
+
+        ⚠️ §十三 统一后：**本方法不再是闸门**（调用层的 ``Error: path escapes workspace``
+        已删除）。它现在的用途是**判据**：:func:`_resolve_without_context` 用同一口径
+        （:func:`_legacy_scope_root`）把「工作区之外的路径」记进 ``Resolution.out_of_scope``，
+        由 :func:`scope_suffix` 标注 + :func:`_audit_out_of_scope` 留痕。
+        判定口径**只有一处**，判据与标注不会漂移。
         """
         if self.context is not None:
             return True
@@ -229,43 +247,46 @@ def resolve_paths(
         2. ``path`` 省略 ⇒ primary（``multiple=True`` ⇒ 全部路径）
         3. ``path`` 给定 ⇒ 有 Project 时相对路径锚在 **primary**（范围语义升级），
            否则锚在 ``anchor``（改动前行为）
-        4. 逐条判越界 ⇒ 记 ``out_of_scope`` + 审计 + 标注
+        4. 逐条判越界 ⇒ 记 ``out_of_scope`` + 审计 + 标注（有 Project 判集合；
+           无 Project 判 ``anchor`` 那个工作区基准 —— §十三 统一）
+
+    作用域基准（§十三）：**有 Project ⇒ 项目路径集合；无 Project ⇒ 工作区（``anchor``）**。
+    两条分支的**越界处理完全一致**：允许执行 + 标注 + 审计，**没有任何硬拒**。
     """
     ctx = resolve_context(story_id)
     if ctx is None:
-        return _resolve_without_context(path, anchor=anchor, resolve=resolve)
-
-    alias = ""
-    unknown_alias = ""
-    raw = (path or "").strip()
-    omitted = not raw
-
-    if omitted:
-        roots = [p for p in ctx.all_paths]
-        if multiple:
-            targets = roots or [_default_target(anchor, resolve)]
-        else:
-            primary = ctx.primary
-            targets = [primary] if primary else [_default_target(anchor, resolve)]
+        result = _resolve_without_context(path, anchor=anchor, resolve=resolve)
     else:
-        raw, alias, unknown_alias = _expand_alias(raw, ctx)
-        base = ctx.primary or anchor
-        given = Path(raw)
-        if given.is_absolute():
-            targets = [str(given.resolve()) if resolve else str(given)]
-        else:
-            targets = [_join(base, raw, resolve)]
+        alias = ""
+        unknown_alias = ""
+        raw = (path or "").strip()
+        omitted = not raw
 
-    out_of_scope = [t for t in targets if not _in_scope(ctx, t)]
-    result = Resolution(
-        targets=targets,
-        context=ctx,
-        alias=alias,
-        omitted=omitted,
-        out_of_scope=out_of_scope,
-        unknown_alias=unknown_alias,
-    )
-    if out_of_scope:
+        if omitted:
+            roots = [p for p in ctx.all_paths]
+            if multiple:
+                targets = roots or [_default_target(anchor, resolve)]
+            else:
+                primary = ctx.primary
+                targets = [primary] if primary else [_default_target(anchor, resolve)]
+        else:
+            raw, alias, unknown_alias = _expand_alias(raw, ctx)
+            base = ctx.primary or anchor
+            given = Path(raw)
+            if given.is_absolute():
+                targets = [str(given.resolve()) if resolve else str(given)]
+            else:
+                targets = [_join(base, raw, resolve)]
+
+        result = Resolution(
+            targets=targets,
+            context=ctx,
+            alias=alias,
+            omitted=omitted,
+            out_of_scope=[t for t in targets if not _in_scope(ctx, t)],
+            unknown_alias=unknown_alias,
+        )
+    if result.out_of_scope:
         _audit_out_of_scope(result, tool=tool)
     return result
 
@@ -273,17 +294,49 @@ def resolve_paths(
 def _resolve_without_context(
     path: Optional[str], *, anchor: Optional[str], resolve: bool
 ) -> Resolution:
-    """未绑定 Project 的分支 —— **改动前行为**（逐字符对齐）.
+    """未绑定 Project 的分支 —— **改动前行为**（逐字符对齐）+ 统一后的越界标注.
 
     ``anchor`` 给了 ⇒ ``(anchor / path).resolve()``（read_file / write_file / terminal 原写法）；
     没给 ⇒ ``Path(path).resolve()``（search_files 原写法）或 ``Path(path)``（patch 原写法）。
+
+    作用域基准（§十三）：``anchor`` 就是**未绑定时的基准**（= ``SHEPHERD_WORKSPACE``，
+    历史默认值）—— 落在它外面的目标记进 ``out_of_scope``，由调用方 ``annotate()`` 标注。
+    ⚠️ 判据与 :meth:`Resolution.allowed_in` **逐字同判**（:func:`_legacy_scope_root`
+    用的是同一个 ``Path(root).resolve()`` + 裸 ``startswith``）—— 只判、不拦。
+    ``anchor`` 没给（``search_files`` / ``patch`` 改动前本就没有工作区沙箱）⇒ 基准为空，
+    与改动前完全一致（不新增标注）。
     """
     raw = (path or "").strip()
     if raw:
         targets = [_join(anchor, raw, resolve)]
     else:
         targets = [_default_target(anchor, resolve)]
-    return Resolution(targets=targets, context=None, omitted=not raw)
+    scope_root = _legacy_scope_root(anchor)
+    out_of_scope = (
+        [t for t in targets if not t.startswith(scope_root)] if scope_root else []
+    )
+    return Resolution(
+        targets=targets,
+        context=None,
+        omitted=not raw,
+        out_of_scope=out_of_scope,
+        scope_root=scope_root,
+    )
+
+
+def _legacy_scope_root(anchor: Optional[str]) -> str:
+    """未绑定时的作用域基准 · Legacy workspace baseline (resolved absolute path).
+
+    与 :meth:`Resolution.allowed_in` 的算法**逐字相同**（``Path(anchor).resolve()``）：
+    「判越界」与「判是否允许」只有一处口径，标注不会漂移。
+    空串 = 没有基准（调用方没给工作区锚）。
+    """
+    if not anchor:
+        return ""
+    try:
+        return str(Path(anchor).resolve())
+    except OSError:  # pragma: no cover - resolve 失败（路径非法）⇒ 视为无基准
+        return ""
 
 
 def _join(anchor: Optional[str], raw: str, resolve: bool) -> str:
@@ -331,33 +384,48 @@ def _in_scope(ctx: StoryProjectContext, target: str) -> bool:
 def scope_suffix(res: Resolution) -> str:
     """给工具结果追加的标注（无话可说 ⇒ **空串** ⇒ 结果逐字符不变）.
 
-    三种情况各自可见 · Three cases, each visible：
-      - 越界路径 ⇒ 列出路径 + 项目路径集合（**「为什么」和「范围在哪」都给出**）
+    四种情况各自可见 · Four cases, each visible：
+      - 越界路径 · **有 Project**（不在项目路径集合内）⇒ 列出路径 + 项目路径集合
+      - 越界路径 · **无 Project**（在工作区基准外，§十三 统一）⇒ 列出路径 + 作用域基准
+        （两种情况**都**带「已照常执行（允许越界，不拦截）」—— 行为一致，措辞一致）
       - 未知别名 ⇒ 列出可用别名
       - 别名命中 ⇒ 一行说明（正向对照：让 ``@flow/...`` 的解析结果可见）
     """
-    if res.context is None:
+    if res.context is None and not res.out_of_scope:
         return ""
     lines: list[str] = []
-    if res.unknown_alias:
-        available = ", ".join(p.name for p in res.context.paths if p.name) or "（无 · none）"
-        lines.append(
-            f"⚠️ 未知路径别名 · unknown path alias: @{res.unknown_alias}"
-            f"  (项目 · project={res.context.project_name}; 可用别名 · available: {available})"
-        )
-    if res.alias:
-        lines.append(
-            f"🧭 路径别名解析 · alias resolved: @{res.alias} ⇒ {res.targets[0]}"
-        )
+    if res.context is not None:
+        if res.unknown_alias:
+            available = ", ".join(p.name for p in res.context.paths if p.name) or "（无 · none）"
+            lines.append(
+                f"⚠️ 未知路径别名 · unknown path alias: @{res.unknown_alias}"
+                f"  (项目 · project={res.context.project_name}; 可用别名 · available: {available})"
+            )
+        if res.alias:
+            lines.append(
+                f"🧭 路径别名解析 · alias resolved: @{res.alias} ⇒ {res.targets[0]}"
+            )
     if res.out_of_scope:
-        lines.append(
-            f"{_SCOPE_MARK}: {', '.join(res.out_of_scope)}"
-            f"  (项目 · project={res.context.project_name})"
-        )
-        roots = ", ".join(
-            (f"{p.name}={p.path}" if p.name else p.path) for p in res.context.paths
-        )
-        lines.append(f"   项目路径 · project paths: {roots or '（无 · none）'}")
+        if res.context is not None:
+            # 有 Project：措辞与 §P2 原样一致（不动既有输出，只加未绑定那一支）
+            lines.append(
+                f"{_SCOPE_MARK}: {', '.join(res.out_of_scope)}"
+                f"  (项目 · project={res.context.project_name})"
+            )
+            roots = ", ".join(
+                (f"{p.name}={p.path}" if p.name else p.path) for p in res.context.paths
+            )
+            lines.append(f"   项目路径 · project paths: {roots or '（无 · none）'}")
+        else:
+            # 无 Project：基准 = workspace（§十三 统一后同样「允许 + 标注 + 审计」）
+            lines.append(
+                f"{_SCOPE_MARK}: {', '.join(res.out_of_scope)}"
+                f"  (作用域基准 · baseline={res.scope_root or '（未知 · unknown）'})"
+            )
+            lines.append(
+                "   未绑定 Project ⇒ 作用域基准 = SHEPHERD_WORKSPACE（历史默认值）· "
+                "no Project bound ⇒ legacy workspace default"
+            )
         lines.append("   ⚠️ 已照常执行（允许越界，不拦截）· executed anyway (not blocked)")
     return "\n".join(lines)
 
@@ -406,18 +474,24 @@ def _audit_out_of_scope(res: Resolution, *, tool: str) -> None:
 
     「落一条审计（可观测）」（§P2）：日志给运维在网关 journal 里看，
     审计库给 ``list_scope_events`` / SQL 查询看（跨进程、可持久）。
+
+    §十三 统一后**两支都留痕**：有 Project ⇒ 记项目/Story；无 Project（工作区基准外）
+    ⇒ ``project_id`` / ``project_name`` 留空，``story_id`` 记当前 Story（可能为空）。
     """
     ctx = res.context
-    if ctx is None:  # pragma: no cover - 调用点已保证有 context
-        return
+    project_id = ctx.project_id if ctx is not None else ""
+    project_name = ctx.project_name if ctx is not None else ""
+    bound_story = ctx.binding.story_id if (ctx is not None and ctx.binding) else ""
+    story_id = bound_story or current_story_id()
     for target in res.out_of_scope:
         logger.warning(
             "project_context: %s 访问越界路径 · out of project scope: %s "
-            "(project=%s, story=%s)",
+            "(project=%s, story=%s, baseline=%s)",
             tool or "?",
             target,
-            ctx.project_name,
-            ctx.binding.story_id if ctx.binding else "",
+            project_name or "（无 · none）",
+            story_id or "（无 · none）",
+            res.scope_root or "（无 · none）",
         )
     try:
         db_path = audit_db_path()
@@ -432,9 +506,9 @@ def _audit_out_of_scope(res: Resolution, *, tool: str) -> None:
                 [
                     (
                         tool or "",
-                        ctx.binding.story_id if ctx.binding else "",
-                        ctx.project_id,
-                        ctx.project_name,
+                        story_id,
+                        project_id,
+                        project_name,
                         target[:2000],
                         "out_of_scope",
                         time.time(),

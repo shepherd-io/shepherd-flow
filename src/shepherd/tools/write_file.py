@@ -6,7 +6,8 @@ block the write — the file is saved and the agent can iterate.
 
 P-Tools · 路径解析**统一走** ``flow.project_context.resolve_paths``（**唯一入口**，设计 §4.2 P2）：
   - 有 Project ⇒ ``path`` 可省略（默认 primary）/ 支持 ``@别名`` / 越界照常写 + 标注 + 审计
-  - 无 Project ⇒ 行为与改动前**逐字一致**（workspace 沙箱照旧）
+  - 无 Project ⇒ 作用域基准 = ``SHEPHERD_WORKSPACE``（历史默认值）：基准内与改动前**逐字一致**
+    （标注空串 ⇒ 结果逐字符不变）；基准**外**同样照常写 + 标注 + 审计（§十三：**不再硬拒**）
 """
 
 from __future__ import annotations
@@ -44,9 +45,10 @@ async def _handler(path: str = "", content: str = "") -> str:
     """
     ws = _workspace_dir()
     res = project_context.resolve_paths(path, tool="write_file", anchor=str(ws))
-    # 无 Project ⇒ 与改动前逐字同判；有 Project ⇒ §P5 不做硬沙箱（越界标注 + 审计）
-    if not res.allowed_in(str(ws)):
-        return f"Error: path escapes workspace: {path}"
+    # §十三 作用域统一：**调用层硬拒已删除**（原来这里返回
+    # ``Error: path escapes workspace``）—— 越界（有 Project = 集合外；
+    # 无 Project = workspace 之外）一律「允许 + 标注 + 审计」。
+    # 写侧唯一的兜底是下一段的 SelfGuard 保护目录判定（``.shepherd/data`` 等仍 deny）。
     resolved = Path(res.target)
 
     # ── SelfGuard 路径保护 · SelfGuard protected-dir check ──
@@ -115,7 +117,9 @@ write_file: dict[str, Any] = {
         "项目上下文 · Project context: with a Project bound, `path` may be omitted "
         "(defaults to the project's primary path) and `@<name>/...` aliases resolve to "
         "that project path; paths outside the project path set are still written and "
-        "marked「⚠️ 超出项目路径范围」. "
+        "marked「⚠️ 超出项目路径范围」. Without a Project the workspace "
+        "(SHEPHERD_WORKSPACE) is the scope baseline and paths outside it are still "
+        "written too (scope never refuses, it only marks). "
         "Returns a bilingual (中文 · English) status message."
     ),
     "input_schema": {

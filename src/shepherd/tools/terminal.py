@@ -6,8 +6,9 @@ suggestion at the end of the output (read_file / search_files / write_file
 
 P-Tools · ``workdir`` 走 ``flow.project_context.resolve_paths``（**唯一入口**，设计 §4.2 P2 / §十）：
   - 当前 Story 绑定了 Project ⇒ ``workdir`` 省略时**默认用项目主路径 primary**（cwd 只能有一个）
-  - ``workdir`` 在项目路径集合外 ⇒ 照常执行（cwd 照设）+ 结果标注 + 审计
-  - 未绑定 Project ⇒ ``workdir`` 省略 = workspace（与改动前**逐字一致**）
+  - ``workdir`` 在**作用域基准**之外（有 Project = 集合外；无 Project = workspace 外，§十三）
+    ⇒ 照常执行（cwd 照设）+ 结果标注 + 审计（**不硬拦**）
+  - 未绑定 Project ⇒ ``workdir`` 省略 = workspace（基准内，改动前**逐字一致**）
 """
 
 from __future__ import annotations

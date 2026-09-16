@@ -24,9 +24,11 @@
 P-Tools · 路径解析**统一走** ``flow.project_context.resolve_paths``（**唯一入口**，设计 §4.2 P2）：
   - 当前 Story 绑定了 Project ⇒ ``path`` 可**省略**（默认落项目主路径 primary）
   - 项目路径**别名**可用：``@flow/src/x.py`` ⇒ 解析到该别名对应的路径
-  - ``path`` 在项目路径集合**外** ⇒ **照常执行**，结果里标注「⚠️ 超出项目路径范围」+ 落一条审计
-    （**不硬拦** —— §P2 核心取舍）
-  - 未绑定 Project ⇒ 行为与改动前**逐字一致**（workspace 沙箱照旧）
+  - ``path`` 在**作用域基准**之外（有 Project = 集合外；无 Project = workspace 外，§十三）
+    ⇒ **照常执行**，结果里标注「⚠️ 超出项目路径范围」+ 落一条审计
+    （**不硬拦** —— §P2 / §十三 核心取舍；调用层**没有任何硬拒**）
+  - 未绑定 Project ⇒ 作用域基准 = ``SHEPHERD_WORKSPACE``（**历史默认值**）：基准内行为与
+    改动前**逐字一致**（标注空串 ⇒ 结果逐字符不变）
 """
 
 from __future__ import annotations
@@ -400,13 +402,14 @@ async def _handler(
     """
     ws = _workspace_dir()
     res = project_context.resolve_paths(path, tool="read_file", anchor=str(ws))
-    # 无 Project ⇒ 与改动前**逐字同判**（workspace 沙箱留在原处）；
-    # 有 Project ⇒ §P5「不做路径硬沙箱」：越界由标注 + 审计承担，不新增拦截。
-    if not res.allowed_in(str(ws)):
-        return project_context.annotate(f"Error: path escapes workspace: {path}", res)
+    # §十三 作用域统一（裁定 2026-09-17）：**调用层不再有任何硬拒**。
+    # 越界（有 Project：不在项目路径集合内；无 Project：在 workspace 之外）一律
+    # 「允许 + 标注 + 审计」—— 标注由下面**每个出口**的 annotate() 追加（失败路径同样带）。
+    # 依据：§P5「不做路径硬沙箱」+ §十三「统一为一种行为：不再硬拒」——
+    # 硬拒会把「干不了活」修进来（这正是 agent 绕道 terminal 读文件的直接成因）。
     resolved = Path(res.target)
-    # 错误路径同样带上标注：未绑定时标注是空串（结果逐字符不变），
-    # 绑定时「未知别名 / 越界」的**引导**必须能到达模型 —— 失败路径尤其需要。
+    # 错误路径同样带上标注：基准内未绑定时标注是空串（结果逐字符不变），
+    # 而「未知别名 / 越界」的**引导**必须能到达模型 —— 失败路径尤其需要。
     # ① 先取元数据（stat）—— 判定属于哪一层，**本身不打开文件**
     try:
         stat_result = resolved.stat()
@@ -458,7 +461,10 @@ read_file: dict[str, Any] = {
         "项目上下文 · Project context: when the current Story is bound to a Project, "
         "`path` may be omitted (defaults to the project's primary path) and aliases "
         "`@<name>/...` resolve to that project path. Paths outside the project path set "
-        "are still read, and marked「⚠️ 超出项目路径范围」as a note."
+        "are still read, and marked「⚠️ 超出项目路径范围」as a note. "
+        "Without a Project the workspace (SHEPHERD_WORKSPACE) is the scope baseline: "
+        "paths outside it are still read too (nothing is refused by scope, it is only "
+        "marked) — use this instead of `cat` in terminal even for files outside the workspace."
     ),
     "input_schema": {
         "type": "object",

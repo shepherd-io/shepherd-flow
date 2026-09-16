@@ -5,14 +5,18 @@
      §十（多路径策略：搜索类搜全部路径；单文件类 + terminal 默认 primary）
      验收单 §① 统一入口 / §② 工具接入 / §③ 测试
 
-本文件断言的 5 件事：
+本文件断言的 6 件事：
 
-  1. ⭐ **未绑定 Project ⇒ 行为与改动前逐字一致**（本卡最重要的一条）
-     —— 用「与改动前写法**逐字符**相同」的结构等式 + 输出无标注双重证明
-  2. ⭐ 绑定后 ``path`` 省略 ⇒ 落在 **primary**；**搜索 ⇒ 覆盖全部路径**（多路径合并）
-  3. ⭐ 集合外路径 ⇒ **执行成功** + 结果含**越界标注** + **审计有记录**（**不硬拦**）
+  1. ⭐ **未绑定 Project ⇒ 作用域基准 = ``workspace``**（历史默认值，§十三）：
+     基准**内**与改动前写法**逐字符**相同、且输出**无标注**（结构等式 + 真实输出双重证明）
+     —— 这是本卡「不回归」的落点
+  2. ⭐ **越界 ⇒ 一律「允许 + 标注 + 审计」（不再硬拒，§十三）**：
+     有 Project = 不在项目路径集合内；无 Project = 在 workspace 之外 —— 两种情况行为一致
+  3. ⭐ 绑定后 ``path`` 省略 ⇒ 落在 **primary**；**搜索 ⇒ 覆盖全部路径**（多路径合并）
   4. ⭐ **AST 级断言**：所有路径类工具**都调用**统一解析入口（防新增工具绕过）
   5. ⭐ 正向对照：别名 ``@name/...`` 能正确解析（且正常的项目内搜索**仍搜得到**）
+  6. ⭐ **边界自证（防过度放开）**：写保护目录仍被 ``self_guard`` **deny**；
+     **未绑定 → 绑定 → 解绑** 三种状态下作用域基准各自正确
 
 ⚠️ 改动前的「逐字一致」还有一份**跨版本 A/B 原始输出**证据（跑 baseline ``0c87b1e``
 与改动后两遍探针、``diff`` 为空），见交付说明；本文件负责可复现的**结构等式**。
@@ -34,6 +38,7 @@ import pytest
 from shepherd.flow import db as flow_db
 from shepherd.flow import project_context as pctx
 from shepherd.flow import projects as P
+from shepherd.security import self_guard as sg
 
 #: ``from shepherd.tools import read_file`` 拿到的是**工具定义 dict**（同名导出遮蔽模块）
 #: ⇒ 测试里按模块路径 import，才能直接调 ``_handler`` / ``patch``
@@ -270,17 +275,21 @@ def test_unbound_results_carry_no_annotation(env):
         assert pctx.annotate("原始输出", res) == "原始输出"
 
 
-async def test_unbound_tools_behave_exactly_as_before(env):
-    """⭐ 未绑定 ⇒ 五个工具的真实输出与改动前一致（含沙箱拒绝与空标注）."""
+async def test_unbound_in_scope_tools_behave_exactly_as_before(env):
+    """⭐ 正向对照（本卡「不回归」的落点）：未绑定 + **基准内** ⇒ 五个工具的真实输出与
+    改动前**逐字一致**（含错误文案，**含无标注**）.
+
+    §十三 只改了「越界」那一支；基准内的路径解析、错误文案、标注（空串）一字未动。
+    「越界」那一支是**显式改**的（见下一个用例），改动前后差异只在那一处。
+    """
     (env.ws / "hello.txt").write_text("hello needle\n", encoding="utf-8")
 
     assert await RF._handler("hello.txt") == "hello needle\n"
+    # 基准内的失败路径：错误文案逐字不变，且**不带**任何标注
     assert await RF._handler("missing.txt") == "Error: file not found: missing.txt"
     assert await RF._handler("sub") == "Error: path is a directory: sub"
-    assert await RF._handler("/etc/hostname") == "Error: path escapes workspace: /etc/hostname"
 
     assert await WF._handler("w.txt", "abc\n") == "✅ 已写入 · Written: w.txt (4 bytes)"
-    assert await WF._handler("/etc/x.txt", "abc") == "Error: path escapes workspace: /etc/x.txt"
 
     assert await PT.patch("w.txt", "abc", "xyz") == (
         "✅ 已修改 w.txt · Modified w.txt\n"
@@ -295,6 +304,50 @@ async def test_unbound_tools_behave_exactly_as_before(env):
     report = await ST.search_files("needle", ".")
     assert "超出项目路径范围" not in report
     assert "hello.txt:1:hello needle" in report
+
+
+async def test_unbound_out_of_scope_is_allowed_with_mark_and_audit(env):
+    """⭐ §十三 显式改：未绑定 + **基准（workspace）之外** ⇒
+    **执行成功 + 含越界标注 + 审计有记录**（改动前是 ``Error: path escapes workspace``）.
+
+    为什么改：硬拒会把「干不了活」修进来 —— 实测里「agent 绕道 ``terminal`` 读文件」的
+    直接成因就是这条硬拒（``read_file`` 读 workspace 外的项目路径被拒 ⇒ 只能改用 cat）。
+    设计文档 §13.2：越界**统一为一种行为** = 允许 + 标注 + 审计（§P5 不做路径硬沙箱）。
+    """
+    # ① 读侧：真实存在的基准外文件（/etc/hostname 只读、稳定、内容已知）
+    out = await RF._handler("/etc/hostname")
+    assert out.startswith(Path("/etc/hostname").read_text(encoding="utf-8").strip())
+    assert "⚠️ 超出项目路径范围" in out
+    assert "作用域基准 · baseline=" in out               # 基准在哪，一眼可见
+    assert "已照常执行（允许越界，不拦截）" in out
+    assert "Error: path escapes workspace" not in out
+
+    events = pctx.list_scope_events()
+    assert len(events) == 1                              # ② 落了一条审计
+    assert events[0]["tool_name"] == "read_file"
+    assert events[0]["path"] == "/etc/hostname"
+    assert events[0]["reason"] == "out_of_scope"
+    assert events[0]["project_name"] == ""               # 无 Project ⇒ 项目字段为空
+
+    # ③ 写侧：基准外的**可写**路径（tmp_path 下、workspace 之外）
+    outside = env.tmp / "outside-write.txt"
+    assert not str(outside).startswith(str(env.ws))
+    wout = await WF._handler(str(outside), "abc\n")
+    assert wout.startswith("✅ 已写入 · Written:")
+    assert "⚠️ 超出项目路径范围" in wout
+    assert outside.read_text(encoding="utf-8") == "abc\n"
+
+    # ④ 相对路径逃逸（``../``）同样放行
+    (env.tmp / "up.txt").write_text("up\n", encoding="utf-8")
+    up = await RF._handler("../up.txt")
+    assert up.startswith("up\n")
+    assert "⚠️ 超出项目路径范围" in up
+
+    assert [e["tool_name"] for e in pctx.list_scope_events()] == [
+        "read_file",          # ../up.txt（最新在前）
+        "write_file",
+        "read_file",          # /etc/hostname
+    ]
 
 
 # ══ 验收 2 · 绑定后：默认落 primary / 搜索覆盖全部路径 ═══════════════
@@ -405,6 +458,99 @@ async def test_terminal_out_of_scope_workdir_runs(bound):
     out = await TM._handler("pwd", workdir=str(bound.ws))
     assert str(bound.ws) in out
     assert "⚠️ 超出项目路径范围" in out
+
+
+# ══ 验收 6 · 边界自证（防过度放开）· Guardrails stay in place ════════
+
+async def test_self_guard_still_denies_protected_dir_write_even_out_of_scope(tmp_path, monkeypatch):
+    """⭐ §13.2「``self_guard`` 那一层不变」：**写保护目录仍被 deny** ——
+    「作用域允许」≠「写保护允许」，两层互不替代.
+
+    目标同时满足两个条件：① 在 workspace 之外（作用域侧：**允许**，只标注）
+    ② 命中 ``<SHEPHERD_HOME>/data`` 保护目录（SelfGuard 侧：**deny**）。
+    文件必须**没被创建** —— 是拦在写之前，不是「先写后拦」。
+    """
+    home = tmp_path / "shepherd-home"
+    home.mkdir()
+    monkeypatch.setenv("SHEPHERD_HOME", str(home))       # 保护目录隔离到临时 home
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path / "ws-guard"))
+    sg.reset_flow_mode()                                  # BUSINESS ⇒ 直接 deny（不走审批）
+
+    target = home / "data" / "pw.txt"                     # = get_data_dir()/pw.txt
+    ws_guard = str(tmp_path / "ws-guard")
+    res = pctx.resolve_paths(str(target), tool="write_file", anchor=ws_guard)
+    assert res.scope_root == ws_guard
+    assert res.out_of_scope == [str(target)]              # 作用域侧：越界但**允许**
+    assert res.allowed_in(ws_guard) is False
+
+    out = await WF._handler(str(target), "boom")
+    assert "🚫 SelfGuard 拦截" in out
+    assert "保护目录" in out
+    assert not target.exists()                            # 拦住了，没落盘
+
+
+async def test_bound_scope_allow_does_not_bypass_self_guard(bound, tmp_path, monkeypatch):
+    """⭐ 同样的边界，**绑定状态**下最锋利的一面：作用域已经判「允许」（只标注），
+    SelfGuard 依然 deny —— 证明 §十三 的统一作用域**没有**把写保护顺带打开.
+    """
+    home = tmp_path / "shepherd-home-b"
+    home.mkdir()
+    monkeypatch.setenv("SHEPHERD_HOME", str(home))
+    sg.reset_flow_mode()
+
+    target = home / "data" / "pw.txt"
+    res = pctx.resolve_paths(str(target), tool="write_file")
+    assert res.context is not None and res.in_scope is False   # 项目路径集合外 ⇒ 作用域允许
+    out = await WF._handler(str(target), "boom")
+    assert "🚫 SelfGuard 拦截" in out
+    assert not target.exists()
+
+
+def test_scope_baseline_follows_binding_state(env):
+    """⭐ ③ 三种状态各自正确：**未绑定 → 绑定 → 解绑**（作用域基准随之切换）.
+
+    - 未绑定 ⇒ 基准 = workspace：workspace 外的路径判越界（**允许执行**，只标注）
+    - 绑定   ⇒ 基准 = Project 路径集合：workspace 此刻也在集合外，项目路径在集合内
+    - 解绑   ⇒ 回到 workspace 基准 —— 与第 ① 步**逐字段相同**（判据没漂）
+    """
+    ws = str(env.ws)
+    stray = str(env.tmp / "stray-outside.txt")
+
+    # ① 未绑定：作用域基准 = workspace
+    first = pctx.resolve_paths(stray, tool="read_file", anchor=ws)
+    assert first.context is None and first.scope_root == ws
+    assert first.out_of_scope == [stray]
+    assert first.allowed_in(ws) is False                     # 「判越界」的判据不变
+    assert "作用域基准 · baseline=" in pctx.scope_suffix(first)
+    inside = pctx.resolve_paths("sub/x.txt", tool="read_file", anchor=ws)
+    assert inside.out_of_scope == [] and pctx.scope_suffix(inside) == ""   # 基准内：零标注
+    before = (first.targets, first.scope_root, first.out_of_scope, first.context,
+              pctx.scope_suffix(first))
+
+    # ② 绑定：作用域基准 = 项目路径集合（primary 为首）
+    root = env.tmp / "proj-root"
+    (root / "sub").mkdir(parents=True)
+    P.create_project("baseline-proj")
+    P.add_path("baseline-proj", str(root), name="root", role="primary")
+    P.bind_story(env.story.id, "baseline-proj", bound_by="human", source="manual")
+    pctx.set_story_id_provider(lambda: env.story.id)
+
+    mid = pctx.resolve_paths(stray, tool="read_file", anchor=ws)
+    assert mid.context is not None and mid.context.project_name == "baseline-proj"
+    assert mid.out_of_scope == [stray]                       # workspace 现在也是「集合外」
+    assert "项目路径 · project paths:" in pctx.scope_suffix(mid)
+    in_proj = pctx.resolve_paths(str(root / "sub" / "a.txt"), tool="read_file")
+    assert in_proj.out_of_scope == [] and in_proj.in_scope is True
+    assert pctx.resolve_paths(None, tool="read_file").target == str(root)   # 省略 ⇒ primary
+
+    # ③ 解绑：Story 仍在，但已无有效绑定 ⇒ 逐字段回到 ①
+    assert P.unbind_story(env.story.id, unbound_by="human") is True
+    last = pctx.resolve_paths(stray, tool="read_file", anchor=ws)
+    after = (last.targets, last.scope_root, last.out_of_scope, last.context,
+             pctx.scope_suffix(last))
+    assert after == before
+    assert "作用域基准 · baseline=" in pctx.scope_suffix(last)
+    pctx.set_story_id_provider(None)                         # 不把注入泄漏给下一个用例
 
 
 # ══ 验收 5 · 别名 @name 正向对照 ═════════════════════════════════════
