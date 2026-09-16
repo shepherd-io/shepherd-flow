@@ -41,6 +41,11 @@ P-Tools · 项目上下文（设计 §4.2 P2 / §十 第 1 条）：
   越界路径**照常搜**（不硬拦）+ 结果标注「⚠️ 超出项目路径范围」+ 落一条审计。
   未绑定 Project ⇒ ``path`` 省略 = 进程 cwd（与改动前**逐字一致**）。
 
+P-Story · 未绑定 + 大范围搜索 ⇒ **温和提示**（设计 §4.2 P3 / §P0「0 个 ⇒ 通用行为 + 温和提示」）：
+  **未绑定** Story 搜到**大范围** root ⇒ 结果尾部加一条提示「要不要把这个范围固化成 Project」
+  + **怎么建**（一行）。🔴 **不阻断**：搜索照常跑完、结果照常返回，提示只是尾注；
+  **已绑定 / 小范围 ⇒ 一个字都不加**（提示必须有边界，否则等于噪音）。见 :func:`unbound_scope_hint`。
+
 All output is bilingual: Chinese · English.
 """
 
@@ -976,6 +981,83 @@ def _search_multi_roots(
     return text
 
 
+# ── P-Story · 未绑定 + 大范围搜索 ⇒ 温和提示（设计 §4.2 P3）──────────────
+#
+# 「0 个（无 Project）⇒ 未知范围：退化到通用行为 + **温和提示**」（§P0）的落点：
+#   - **未绑定** Story ⇒ 搜到**大范围** root（距 ``/`` 深度 ≤ ``BROAD_ROOT_MAX_DEPTH``）时，
+#     结果尾部加一条提示：「要不要把这个范围固化成一个 Project？」+ **怎么建**（一行）
+#   - 🔴 **不阻断执行** —— 搜索照常跑完、结果照常返回；提示只是尾注，**不是**拦截
+#   - **已绑定 / 小范围 ⇒ 一个字都不加**（提示必须有边界，否则等于噪音）
+#   - 「**首次**大范围搜索」（§P3）⇒ 同一个 root 一个进程只提示一次
+BROAD_ROOT_MAX_DEPTH = 2
+
+#: 已在**本进程**提示过的 root（「首次」语义；见 :func:`reset_unbound_scope_hints`）
+_hinted_broad_roots: set = set()
+#: 提示记录的上界（长驻进程防无界增长；到顶即清空，最多再提示一轮）
+_HINTED_ROOTS_CAP = 64
+
+
+def _is_broad_root(target: str) -> bool:
+    """是否「大范围」root —— 距 ``/`` 深度 ≤ ``BROAD_ROOT_MAX_DEPTH``（**纯词法**）.
+
+    ``/`` ⇒ 0、``/home`` ⇒ 1、``/home/<user>`` / ``/tmp/<dir>`` ⇒ 2（大范围）；
+    ``/home/<user>/proj`` ⇒ 3（项目级，不算）。深度是「离根多近」的代理指标，
+    与「全盘搜索」这一行为模式对应（§P2 要消灭的正是它）。
+    """
+    path = Path(target)
+    if not path.is_absolute():
+        return False
+    return len(path.parts) - 1 <= BROAD_ROOT_MAX_DEPTH
+
+
+def reset_unbound_scope_hints() -> None:
+    """清空「已提示」记录（测试与长驻进程自省用）· Clear the hinted-roots memo."""
+    _hinted_broad_roots.clear()
+
+
+def unbound_scope_hint(res) -> str:
+    """未绑定 + 大范围 ⇒ 尾注提示；**无话可说 ⇒ 空串**（调用方结果逐字不变）.
+
+    空串的三种情况 · Empty when：已绑定 Project / 目标都不是大范围 / 这些 root 已提示过。
+    只有**大范围**才提示 —— 提示太密等于没有提示（§P2「引导优于拒绝，但引导也要有边界」）。
+    """
+    if res.context is not None:
+        return ""
+    fresh = [
+        t for t in res.targets
+        if _is_broad_root(t) and t not in _hinted_broad_roots
+    ]
+    if not fresh:
+        return ""
+    if len(_hinted_broad_roots) > _HINTED_ROOTS_CAP:
+        _hinted_broad_roots.clear()
+    _hinted_broad_roots.update(fresh)
+
+    root = fresh[0]
+    return (
+        "💡 范围提示 · Scope hint：当前 Story **未绑定项目** ⇒ 本次搜索范围**未限定**"
+        f"（大范围 · broad root: {'、'.join(fresh)}）\n"
+        "   要不要把这个范围固化成一个 Project？· Want to freeze this scope into a Project?\n"
+        "   建法 · How（一行 · one-liner）：\n"
+        "     python -c \"from shepherd.flow import projects as p; p.create_project('proj');"
+        f" p.add_path('proj', '{root}')\"\n"
+        "   建好后 · then：``story_create(..., project='proj')`` 创建时即绑定 · bound at creation\n"
+        "   （仅提示，不阻断执行 · advisory only — the search above already ran）"
+    )
+
+
+def _finalize(text: str, res) -> str:
+    """**统一出口** · The single exit point：先补未绑定提示，再补越界/别名标注.
+
+    顺序无所谓（两者互斥：提示要求 ``context is None``，标注要求有 context），
+    但都只做**追加** —— 无话可说时结果**逐字符不变**（零回归的落点）。
+    """
+    hint = unbound_scope_hint(res)
+    if hint:
+        text = f"{text}\n\n{hint}"
+    return project_context.annotate(text, res)
+
+
 # ── main handler ─────────────────────────────────────────────
 
 
@@ -1011,6 +1093,7 @@ async def search_files(
 
     Returns:
         Bilingual search results，末尾附「实际引擎 / 跳过了什么 / 是否超时截断」。
+        未绑定 + 大范围（距 ``/`` 深度 ≤ 2）⇒ 末尾再附一条**提示**（不阻断 · advisory）。
     """
     # ── 唯一入口：项目上下文解析（省略 ⇒ 全部项目路径）· The single resolution entry ──
     res = project_context.resolve_paths(path, tool="search_files", multiple=True)
@@ -1019,7 +1102,7 @@ async def search_files(
     timeout_s = max(1, min(_coerce_int(timeout, DEFAULT_TIMEOUT_SECONDS), MAX_TIMEOUT_SECONDS))
 
     if len(res.targets) > 1:
-        return project_context.annotate(
+        return _finalize(
             _search_multi_roots(
                 pattern, res.targets, target, file_glob, output_mode,
                 norm_limit, norm_offset, timeout_s,
@@ -1030,24 +1113,24 @@ async def search_files(
     search_path = Path(res.target)
 
     if not search_path.exists():
-        return project_context.annotate(
+        return _finalize(
             f"❌ 目录不存在 · Directory not found: {display}", res
         )
 
     if not search_path.is_dir():
-        return project_context.annotate(
+        return _finalize(
             f"❌ 路径不是目录 · Path is not a directory: {display}", res
         )
 
     if target == "files":
-        return project_context.annotate(
+        return _finalize(
             _search_names(
                 pattern, search_path, display, norm_limit, norm_offset, timeout_s, output_mode
             ),
             res,
         )
 
-    return project_context.annotate(
+    return _finalize(
         _search_contents(
             pattern, search_path, display, file_glob, output_mode,
             norm_limit, norm_offset, timeout_s,
