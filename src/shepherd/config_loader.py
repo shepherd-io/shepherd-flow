@@ -166,6 +166,33 @@ DEFAULT_CONFIG: dict = {
             "enabled": True,
         },
     },
+    # ── 工具默认值 · Tool defaults ──
+    # 文件读取的「三层访问分层」上界（设计文档 §11.2 访问分层 + §12.13 数据量与任务量解耦）。
+    # 🔴 上界**不写死在工具代码里** —— 这里是唯一真源；实例层
+    #    （``~/.shepherd/shared.yaml``）与 Profile 层（``profiles/<id>/profile.yaml``）
+    #    都可覆盖（§12.1「资源上限该放共享配置」）。
+    #    消费方：``tools/read_file.py`` 的 ``_read_limits()``（现读，不缓存）。
+    # 三层语义 · Three tiers:
+    #   ① ≤ direct_max_bytes      ⇒ 直接读（现状，逐字不变）
+    #   ② ≤ range_max_bytes       ⇒ 区间 / 分页读（offset + limit，并告知总行数）
+    #   ③ >  range_max_bytes      ⇒ **拒绝整读**，改「查询式访问」+ 明确引导
+    "tools": {
+        "file_read": {
+            # 第 1 层上限：100 KB —— 正常代码文件 100–500 行 ≈ 4–25 KB，
+            # 超过 100 KB 基本可判定「不是正常代码」（ESLint 官方文档 max-lines）。
+            "direct_max_bytes": 102400,
+            # 直读的字符上限（对齐 Hermes ``tools/file_tools.py:35``：
+            # ``_DEFAULT_MAX_READ_CHARS = 100_000``）—— 上下文窗口护栏。
+            "direct_max_chars": 100000,
+            # 第 3 层阈值：5 MB —— 超过则**拒绝整读**。
+            # 依据：2026-09-16 18:33 全机 OOM；「大到不能整读」本身就是
+            # 「它需要专门的访问方式」的信号（§11.2 关键）。
+            "range_max_bytes": 5242880,
+            # 区间读默认行数 / 单次行数上限。
+            "range_default_limit": 500,
+            "range_max_limit": 2000,
+        },
+    },
 }
 
 
