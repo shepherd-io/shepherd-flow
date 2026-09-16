@@ -397,6 +397,67 @@ def ensure_schema() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_sfb_story ON story_flow_bindings(story_id, id);
 
+        -- P1 · 项目路径（Project Paths）· Project / Project paths / Story↔Project bindings
+        -- 依据 · Design: 设计文档「项目路径与搜索工具重构」v1.0
+        --   §4.2 P0（概念：Project = 名字 + 一组路径）/ P1（数据模型）/ P5（边界）
+        --   §九 1（一个 Story 绑一个项目）/ §十（唯一默认 primary + 别名）
+        --
+        -- 🔴 Project 不是 Story 的替代，而是 Story 的**上下文约束**（"这次在哪儿干活"）；
+        --    Story ↔ Project **可选**绑定（0 或 1 个）—— 刻意不强制（P0：强制是负担不是帮助）。
+        --
+        -- 🔴 三条不变式**落在结构上**（不靠调用方自觉）:
+        --   ① 一个 Story 最多**一条有效绑定** ⇒ 部分唯一索引 idx_spb_story_active
+        --      （``WHERE unbound_at IS NULL``）—— 绑第二个项目由**数据库**拒绝
+        --   ② **解绑 ≠ 删历史** ⇒ 解绑只写 unbound_at / unbound_by，行永久保留（可审计）
+        --   ③ 一个项目至多**一条 primary** ⇒ 部分唯一索引 idx_pp_primary（§十「唯一默认」）
+        --
+        -- ⚠️ 与 story_flow_bindings / avatar_incarnations 同款：**只在本函数幂等自愈**，
+        --    migrations/ 不新增文件（flow.db 的表不走版本化迁移，本仓既有先例）
+        CREATE TABLE IF NOT EXISTS projects (
+            id          TEXT PRIMARY KEY,
+            name        TEXT NOT NULL,                      -- 人类可读键（调用方按名引用，如 "shepherd"）
+            description TEXT NOT NULL DEFAULT '',
+            created_by  TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_name ON projects(name);
+
+        CREATE TABLE IF NOT EXISTS project_paths (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id  TEXT NOT NULL,
+            name        TEXT NOT NULL DEFAULT '',           -- 路径别名（flow / flute，§十）
+            path        TEXT NOT NULL,                      -- **绝对**路径（相对路径随 cwd 变化，不可审计）
+            role        TEXT NOT NULL DEFAULT 'primary'     -- primary | secondary（§十）
+                        CHECK (role IN ('primary', 'secondary')),
+            created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        -- 同一项目内：路径不重复 / 别名不重复（**空别名不参与** ⇒ 允许多条未命名路径）
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pp_path ON project_paths(project_id, path);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pp_name ON project_paths(project_id, name)
+            WHERE name != '';
+        -- §十「唯一默认（primary）+ 多路径在搜索侧聚合」⇒ 项目内 primary 唯一
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pp_primary ON project_paths(project_id)
+            WHERE role = 'primary';
+
+        CREATE TABLE IF NOT EXISTS story_project_bindings (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            story_id    TEXT NOT NULL,
+            project_id  TEXT NOT NULL,
+            bound_by    TEXT NOT NULL DEFAULT '',
+            reason      TEXT NOT NULL DEFAULT '',
+            source      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            unbound_at  TEXT,                               -- NULL = 有效绑定（解绑只写这列，不删行）
+            unbound_by  TEXT NOT NULL DEFAULT '',           -- 谁解的绑（与 story_phase_approvals.decided_by 同款）
+            FOREIGN KEY (story_id) REFERENCES flow_stories(id) ON DELETE CASCADE,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE RESTRICT
+        );
+        CREATE INDEX IF NOT EXISTS idx_spb_story ON story_project_bindings(story_id, id);
+        -- ① 一个 Story 最多一条**有效**绑定：部分唯一索引 ⇒ 数据层拒绝，不靠调用方自觉
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_spb_story_active
+            ON story_project_bindings(story_id) WHERE unbound_at IS NULL;
+
         CREATE TABLE IF NOT EXISTS story_triggers (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             story_id      TEXT NOT NULL,

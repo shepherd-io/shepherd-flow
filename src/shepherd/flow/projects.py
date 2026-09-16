@@ -1,0 +1,612 @@
+"""P-Core · 「项目路径（Project Paths）」数据层 · Data layer (no tools).
+
+设计依据 · Design:
+  ``设计文档「项目路径与搜索工具重构」v1.0``
+  —— §4.2 P0-P5（概念 / 数据模型 / 工具侧行为 / 生命周期 / 边界）
+     §十   多路径的默认路径策略（**唯一默认 primary** + 多路径在搜索侧聚合 + 路径别名）
+     §十一 访问分层（路径语义由 P-Tools / S 系列消费；本模块不做任何工具层判断）
+
+本模块只做**数据层**（**不接工具**）· Scope = 3 件事:
+  1. 建 / 查 / 改项目；增 / 删路径
+  2. 绑定 / 解绑 Story <-> Project
+  3. 按 ``story_id`` 查**有效** Project + **全部路径集合**（含 primary）
+
+三条不变式**落在数据库结构上**（不靠调用方自觉）· Structural invariants:
+
+  1. **一个 Story 最多一条有效绑定** —— 部分唯一索引 ``idx_spb_story_active``
+     （``WHERE unbound_at IS NULL``）。绑第二个项目 ⇒ **数据库拒绝**（:class:`BindingConflict`）。
+     「用结构消灭错误」：约束在库里，绕过本模块直接 INSERT 同样被拒。
+  2. **解绑 != 删历史** —— :func:`unbind_story` 只写 ``unbound_at`` / ``unbound_by``，
+     行**永久保留**（"这个 Story 曾经在哪个项目下干过活" 可审计）。
+  3. **一个项目至多一条 primary** —— 部分唯一索引 ``idx_pp_primary``（§十「唯一默认」）。
+     单文件类工具默认走 primary，搜索类走全部路径 —— 两种口径都由 :class:`StoryProjectContext`
+     的 ``primary`` / ``all_paths`` 供料。
+
+⚠️ 边界（**不做** · Out of scope，见 §P5）:
+  - 不做项目树 / 权限（不是 GitLab，不做 ACL）
+  - 不做**路径硬沙箱** —— 「越界允许但标注 + 审计」的**判定与留痕在 P-Tools 层**
+    （本模块只提供范围与 :meth:`StoryProjectContext.contains` 的纯词法判定）
+  - 不替代 kanban 的 workspace：那是**任务执行目录**，Project 是**业务范围**，两者并存
+
+落库 · Store: ``flow.db``（与 ``flow_stories`` / ``story_flow_bindings`` 同库）。
+表结构由 ``flow/db.py::ensure_schema()`` 幂等自愈 —— flow.db 的表**不走版本化迁移**
+（本仓既有先例，与 avatar_incarnations / story_flow_bindings 同款）。
+
+Design: docs/design/flow-engine.md（Story 实体模型 —— Project 是它的**上下文约束**）
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from typing import Optional
+
+from . import db as _flow_db
+
+logger = logging.getLogger(__name__)
+
+#: 路径角色（§十）：**唯一默认** primary，其余 secondary
+ROLE_PRIMARY = "primary"
+ROLE_SECONDARY = "secondary"
+VALID_ROLES = (ROLE_PRIMARY, ROLE_SECONDARY)
+
+#: 项目 id 前缀（与 ``story-<hex8>`` 同款的短 id 风格）
+_ID_PREFIX = "project-"
+
+
+# ── 异常 · Errors ─────────────────────────────────────────────────────
+# 调用方**尽力捕获基类** :class:`ProjectError` 即可；细化类型只为给出可读的失败原因。
+
+class ProjectError(Exception):
+    """项目路径数据层的基类异常 · Base error of the project-paths data layer."""
+
+
+class ProjectNotFound(ProjectError):
+    """按 id / name 找不到项目（:func:`get_project`）· Project does not exist."""
+
+
+class StoryNotFound(ProjectError):
+    """绑定目标 Story 不存在（``flow_stories`` 无此行；由 FK 拒绝）· Story does not exist."""
+
+
+class ProjectConflict(ProjectError):
+    """命名 / 路径 / primary 冲突（唯一约束拒绝）· Structural conflict."""
+
+
+class BindingConflict(ProjectConflict):
+    """Story 已有**有效**绑定 —— 一个 Story 最多绑一个项目（§九 1）· Already bound."""
+
+
+# ── 数据类 · Data classes ─────────────────────────────────────────────
+
+@dataclass
+class Project:
+    """一个项目 = 名字 + 一组路径（§P0）。"""
+    id: str
+    name: str
+    description: str = ""
+    created_by: str = ""
+    created_at: str = ""
+
+
+@dataclass
+class ProjectPath:
+    """项目下的一条路径（含别名与会话角色，§十）。"""
+    id: int
+    project_id: str
+    name: str = ""
+    path: str = ""
+    role: str = ROLE_PRIMARY
+    created_at: str = ""
+
+    @property
+    def is_primary(self) -> bool:
+        return self.role == ROLE_PRIMARY
+
+
+@dataclass
+class StoryProjectBinding:
+    """Story <-> Project 的一次绑定（解绑后行仍在，``unbound_at`` 非空）。"""
+    id: int
+    story_id: str
+    project_id: str
+    bound_by: str = ""
+    reason: str = ""
+    source: str = ""
+    created_at: str = ""
+    unbound_at: Optional[str] = None
+    unbound_by: str = ""
+
+    @property
+    def is_active(self) -> bool:
+        """是否**有效**绑定（``unbound_at`` 为空 = 仍生效）。"""
+        return not (self.unbound_at or "").strip()
+
+
+@dataclass
+class StoryProjectContext:
+    """按 Story 解析出的项目上下文 —— P-Tools 的**唯一供料口**。
+
+    两种口径都从这里取（§十）:
+      - ``primary``   —— 单文件类工具 / ``terminal`` workdir 的默认（唯一默认）
+      - ``all_paths`` —— 搜索类工具的默认范围（多路径 ⇒ 多个子进程 + 合并）
+    """
+    project: Project
+    paths: list
+    binding: StoryProjectBinding
+
+    @property
+    def project_id(self) -> str:
+        return self.project.id
+
+    @property
+    def project_name(self) -> str:
+        return self.project.name
+
+    @property
+    def primary(self) -> Optional[str]:
+        """默认主路径；``None`` = 该项目没有 primary（调用方**退化**到通用行为，不报错）。"""
+        for p in self.paths:
+            if p.is_primary:
+                return p.path
+        return None
+
+    @property
+    def all_paths(self) -> list:
+        """全部路径（primary 在前）· All paths, primary first."""
+        return [p.path for p in self.paths]
+
+    def path_for(self, alias: str) -> Optional[str]:
+        """按**别名**取路径（``flow`` / ``flute``；§十 强化建议）；查无 ⇒ ``None``。"""
+        key = (alias or "").strip()
+        if not key:
+            return None
+        for p in self.paths:
+            if p.name == key:
+                return p.path
+        return None
+
+    def contains(self, path: str) -> bool:
+        """``path`` 是否落在项目路径集合内（**纯词法**，不碰文件系统）· In scope?
+
+        供 P-Tools 做「越界**可见**」判定（§P2：允许但标注 + 审计，**不硬拦**）。
+        ``False`` 只说明"不在集合内"，**不是**"不许访问"。
+        """
+        try:
+            target = normalize_path(path)
+        except ProjectError:
+            return False
+        for root in self.all_paths:
+            if target == root or target.startswith(root.rstrip("/") + "/"):
+                return True
+        return False
+
+
+# ── 路径规范化 · Path normalization ───────────────────────────────────
+
+def normalize_path(path: str) -> str:
+    """路径规范化 + **必须是绝对路径** · Lexical, absolute-only.
+
+    - ``~`` 展开（``expanduser``）
+    - ``normpath``：**纯词法**（去尾斜杠 / 折叠 ``..``），**不解析软链、不碰文件系统**
+      —— 与工具侧 ``Path.resolve()`` 的结果可能不同（软链），故比较前一律先过本函数
+    - 相对路径 ⇒ :class:`ProjectError`：相对路径随 cwd 变化，**不可审计**（§P1「可审计」）
+    """
+    raw = (path or "").strip()
+    if not raw:
+        raise ProjectError("路径不能为空")
+    expanded = os.path.expanduser(raw)
+    if not os.path.isabs(expanded):
+        raise ProjectError(
+            f"项目路径必须是**绝对**路径（相对路径随 cwd 变化，不可审计）: {path!r}"
+        )
+    return os.path.normpath(expanded)
+
+
+# ── 连接 · Connection ────────────────────────────────────────────────
+
+def _connect() -> sqlite3.Connection:
+    """打开 flow.db（**运行时**读 ``flow.db.DB_PATH`` ⇒ 测试 monkeypatch 即生效）."""
+    conn = sqlite3.connect(_flow_db.DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    # FK 真生效：Story / Project 的存在性由**库**保证（不是「先查后写」的应用层时序）
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _ensure_schema() -> None:
+    """确保 flow.db（含 projects / project_paths / story_project_bindings）就绪."""
+    try:
+        _flow_db.ensure_schema()
+    except Exception as exc:  # noqa: BLE001 - schema 失败不静默：调用方据此报错
+        logger.warning("projects: ensure_schema failed: %s", exc)
+
+
+# ── 行 -> 数据类 · Row mapping ───────────────────────────────────────
+
+def _row_to_project(row: sqlite3.Row) -> Project:
+    return Project(
+        id=row["id"], name=row["name"], description=row["description"],
+        created_by=row["created_by"], created_at=row["created_at"],
+    )
+
+
+def _row_to_path(row: sqlite3.Row) -> ProjectPath:
+    return ProjectPath(
+        id=row["id"], project_id=row["project_id"], name=row["name"],
+        path=row["path"], role=row["role"], created_at=row["created_at"],
+    )
+
+
+def _row_to_binding(row: sqlite3.Row) -> StoryProjectBinding:
+    return StoryProjectBinding(
+        id=row["id"], story_id=row["story_id"], project_id=row["project_id"],
+        bound_by=row["bound_by"], reason=row["reason"], source=row["source"],
+        created_at=row["created_at"], unbound_at=row["unbound_at"],
+        unbound_by=row["unbound_by"],
+    )
+
+
+def _fetch_binding(binding_id: int) -> StoryProjectBinding:
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM story_project_bindings WHERE id = ?", (binding_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:  # pragma: no cover - 刚插入必在（并发删除走这里）
+        raise ProjectNotFound(f"绑定不存在: id={binding_id}")
+    return _row_to_binding(row)
+
+
+def _fetch_path(path_id: int) -> ProjectPath:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM project_paths WHERE id = ?", (path_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:  # pragma: no cover - 刚插入必在（并发删除走这里）
+        raise ProjectNotFound(f"路径不存在: id={path_id}")
+    return _row_to_path(row)
+
+
+# ── 项目 · Projects ─────────────────────────────────────────────────
+
+def create_project(name: str, description: str = "", created_by: str = "") -> Project:
+    """建项目 · Create a project.
+
+    ``name`` 是**调用方按名引用的键**（``story_create(..., project="shepherd")``，§P3）
+    ⇒ 全局唯一（``idx_prj_name``）；重复报 :class:`ProjectConflict`。
+
+    ``created_by`` 记**归属**（谁建的），与 flow_stories 的创建归属同一意图（可审计）。
+    """
+    clean = (name or "").strip()
+    if not clean:
+        raise ProjectError("项目名不能为空（调用方按名引用，如 project='shepherd'）")
+    _ensure_schema()
+    pid = _ID_PREFIX + uuid.uuid4().hex[:8]
+    conn = _connect()
+    try:
+        conn.execute(
+            "INSERT INTO projects (id, name, description, created_by) VALUES (?, ?, ?, ?)",
+            (pid, clean, (description or "").strip(), (created_by or "").strip()),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        raise ProjectConflict(f"项目名已存在: {clean}") from exc
+    finally:
+        conn.close()
+    return get_project(pid)
+
+
+def get_project_opt(ref: str) -> Optional[Project]:
+    """按 **id 或 name** 查项目；查无 ⇒ ``None``（正向对照：不报错）."""
+    key = (ref or "").strip()
+    if not key:
+        return None
+    _ensure_schema()
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (key,)).fetchone()
+        if row is None:
+            row = conn.execute("SELECT * FROM projects WHERE name = ?", (key,)).fetchone()
+    finally:
+        conn.close()
+    return _row_to_project(row) if row is not None else None
+
+
+def get_project(ref: str) -> Project:
+    """同 :func:`get_project_opt`，查无 ⇒ :class:`ProjectNotFound`."""
+    project = get_project_opt(ref)
+    if project is None:
+        raise ProjectNotFound(f"项目不存在: {ref!r}")
+    return project
+
+
+def list_projects() -> list:
+    """全部项目（按创建顺序）· All projects in creation order."""
+    _ensure_schema()
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT * FROM projects ORDER BY created_at, rowid").fetchall()
+    finally:
+        conn.close()
+    return [_row_to_project(r) for r in rows]
+
+
+def update_project(
+    ref: str, *, name: Optional[str] = None, description: Optional[str] = None
+) -> Project:
+    """改项目（改名 / 改描述）· Update a project. 未给出的字段**不动**。"""
+    project = get_project(ref)
+    sets, params = [], []
+    if name is not None:
+        clean = (name or "").strip()
+        if not clean:
+            raise ProjectError("项目名不能为空")
+        sets.append("name = ?")
+        params.append(clean)
+    if description is not None:
+        sets.append("description = ?")
+        params.append((description or "").strip())
+    if not sets:
+        return project
+    conn = _connect()
+    try:
+        conn.execute(
+            f"UPDATE projects SET {', '.join(sets)} WHERE id = ?", (*params, project.id)
+        )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        raise ProjectConflict(f"项目名已存在: {name}") from exc
+    finally:
+        conn.close()
+    return get_project(project.id)
+
+
+# ── 路径 · Project paths ────────────────────────────────────────────
+
+def _paths_of(project_id: str) -> list:
+    """项目全部路径（primary 在前，其余按创建顺序）· Paths, primary first."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM project_paths WHERE project_id = ? "
+            "ORDER BY CASE role WHEN 'primary' THEN 0 ELSE 1 END, id",
+            (project_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_row_to_path(r) for r in rows]
+
+
+def list_paths(ref: str) -> list:
+    """项目全部路径（**primary 在前**）· All paths of a project."""
+    return _paths_of(get_project(ref).id)
+
+
+def add_path(ref: str, path: str, *, name: str = "", role: str = ROLE_PRIMARY) -> ProjectPath:
+    """增路径 · Add a path（**首次添加默认 primary**，§十「唯一默认」）.
+
+    - ``path`` 一律规范化为**绝对**路径（:func:`normalize_path`）
+    - ``name`` = 路径**别名**（``flow`` / ``flute``），同项目内唯一；空别名可多条
+    - ``role`` = ``primary`` / ``secondary``；一个项目至多一条 primary ⇒ 已有则
+      :class:`ProjectConflict`（**不静默降级别人**：让调用方显式表达意图）
+    """
+    project = get_project(ref)
+    clean_role = (role or ROLE_PRIMARY).strip()
+    if clean_role not in VALID_ROLES:
+        raise ProjectError(f"role 只能是 {' / '.join(VALID_ROLES)}: {role!r}")
+    target = normalize_path(path)
+    alias = (name or "").strip()
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO project_paths (project_id, name, path, role) VALUES (?, ?, ?, ?)",
+            (project.id, alias, target, clean_role),
+        )
+        conn.commit()
+        path_id = int(cur.lastrowid or 0)
+    except sqlite3.IntegrityError as exc:
+        raise ProjectConflict(_explain_path_conflict(str(exc), project, target, alias)) from exc
+    finally:
+        conn.close()
+    if not path_id:  # pragma: no cover - INSERT 成功必有 rowid
+        raise ProjectError(f"路径写入未返回 rowid: {target}")
+    return _fetch_path(path_id)
+
+
+def _explain_path_conflict(msg: str, project: Project, path: str, alias: str) -> str:
+    """把库约束的原文翻成可读原因（判据**始终在库上**，这里只负责措辞）."""
+    if "project_paths.path" in msg:
+        return f"项目 {project.name} 已有该路径: {path}"
+    if "project_paths.name" in msg:
+        return f"项目 {project.name} 已有别名 {alias!r}（别名必须唯一）"
+    if "project_paths.project_id" in msg:
+        return f"项目 {project.name} 已有 primary 路径（primary 唯一，§十）；第二条请用 secondary"
+    if "CHECK" in msg:
+        return f"role 只能是 {' / '.join(VALID_ROLES)}"
+    return f"路径写入冲突: {msg}"
+
+
+def remove_path(ref: str, *, path: Optional[str] = None, name: Optional[str] = None) -> bool:
+    """删路径（按 ``path`` 或 ``name``，二选一）· Remove a path.
+
+    返回是否**真的删了一行**（查无 ⇒ ``False``，不报错）。
+    删 primary 是允许的 —— 项目可以只剩 secondary；此时 ``primary`` 为 ``None``，
+    调用方**退化**到通用行为（与"无 Project"同一分支）。
+    """
+    project = get_project(ref)
+    target = normalize_path(path) if path else ""
+    alias = (name or "").strip()
+    if not target and not alias:
+        raise ProjectError("remove_path 需要 path 或 name（二选一）")
+    conn = _connect()
+    try:
+        if target:
+            cur = conn.execute(
+                "DELETE FROM project_paths WHERE project_id = ? AND path = ?",
+                (project.id, target),
+            )
+        else:
+            cur = conn.execute(
+                "DELETE FROM project_paths WHERE project_id = ? AND name = ? AND name != ''",
+                (project.id, alias),
+            )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def primary_path(ref: str) -> Optional[str]:
+    """项目主路径（**唯一默认**，§十）；无 primary ⇒ ``None``."""
+    project = get_project(ref)
+    for p in _paths_of(project.id):
+        if p.is_primary:
+            return p.path
+    return None
+
+
+# ── 绑定 · Story <-> Project bindings ────────────────────────────────
+
+def bind_story(
+    story_id: str,
+    ref: str,
+    *,
+    bound_by: str = "",
+    reason: str = "",
+    source: str = "",
+) -> StoryProjectBinding:
+    """绑定 Story <-> Project · Bind.
+
+    🔴 **一个 Story 最多一条有效绑定**（§九 1）。已有有效绑定 ⇒ :class:`BindingConflict`
+    （约束来自 ``idx_spb_story_active``，**不是**本函数的 if 判断；绑定第二个项目时
+    请先 :func:`unbind_story`）。
+
+    字段口径与 ``story_flow_bindings`` 同构：``bound_by`` 谁绑的 / ``reason`` 为什么 /
+    ``source`` 从哪来（机械来源，如 ``manual`` / ``auto``）—— 全部为**审计**而留。
+    """
+    sid = (story_id or "").strip()
+    if not sid:
+        raise ProjectError("story_id 不能为空")
+    project = get_project(ref)
+    _ensure_schema()
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO story_project_bindings "
+            "(story_id, project_id, bound_by, reason, source) VALUES (?, ?, ?, ?, ?)",
+            (sid, project.id, (bound_by or "").strip(), (reason or "").strip(),
+             (source or "").strip()),
+        )
+        conn.commit()
+        binding_id = int(cur.lastrowid or 0)
+    except sqlite3.IntegrityError as exc:
+        raise _explain_bind_conflict(str(exc), sid, project) from exc
+    finally:
+        conn.close()
+    if not binding_id:  # pragma: no cover - INSERT 成功必有 rowid
+        raise ProjectError(f"绑定写入未返回 rowid: story={sid}")
+    return _fetch_binding(binding_id)
+
+
+def _explain_bind_conflict(msg: str, story_id: str, project: Project) -> ProjectError:
+    """把库约束的原文翻成可读原因（判据**始终在库上**）."""
+    if "story_project_bindings.story_id" in msg:
+        existing = active_binding(story_id)
+        bound = existing.project_id if existing is not None else "?"
+        return BindingConflict(
+            f"Story {story_id} 已有有效绑定（project={bound}）——"
+            f" 一个 Story 最多绑一个项目，换绑请先 unbind_story（§九 1）"
+        )
+    if "FOREIGN KEY" in msg:
+        # project 存在性已在 get_project 处保证 ⇒ 这里的 FK 失败只可能是 Story 不存在
+        return StoryNotFound(f"Story 不存在: {story_id!r}（project={project.name}）")
+    if "CHECK" in msg:
+        return ProjectError(f"绑定写入违反库约束: {msg}")
+    return ProjectConflict(f"绑定写入冲突: {msg}")
+
+
+def unbind_story(story_id: str, *, unbound_by: str = "") -> bool:
+    """解绑 Story <-> Project · Unbind（**解绑 != 删历史**）.
+
+    只给**有效**那条写 ``unbound_at`` / ``unbound_by``，行**永久保留** ⇒
+    「这个 Story 曾经在哪个项目下干过活」可审计（§P3：Story 归档，绑定保留）。
+    返回是否真的解了一条（本来就无有效绑定 ⇒ ``False``，幂等、不报错）。
+    """
+    sid = (story_id or "").strip()
+    if not sid:
+        raise ProjectError("story_id 不能为空")
+    _ensure_schema()
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE story_project_bindings "
+            "SET unbound_at = datetime('now', 'localtime'), unbound_by = ? "
+            "WHERE story_id = ? AND unbound_at IS NULL",
+            ((unbound_by or "").strip(), sid),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def active_binding(story_id: str) -> Optional[StoryProjectBinding]:
+    """Story 的**有效**绑定；无 ⇒ ``None``（正向对照：不报错）· Active binding."""
+    sid = (story_id or "").strip()
+    if not sid:
+        return None
+    _ensure_schema()
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM story_project_bindings WHERE story_id = ? AND unbound_at IS NULL",
+            (sid,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return _row_to_binding(row) if row is not None else None
+
+
+def list_bindings(story_id: str) -> list:
+    """Story 的绑定**历史**（含已解绑，按时间升序）· Binding history."""
+    sid = (story_id or "").strip()
+    if not sid:
+        return []
+    _ensure_schema()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM story_project_bindings WHERE story_id = ? ORDER BY id", (sid,)
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_row_to_binding(r) for r in rows]
+
+
+def resolve_story_project(story_id: str) -> Optional[StoryProjectContext]:
+    """按 ``story_id`` 解析项目上下文（**P-Tools 的唯一入口**）· Resolve context.
+
+    - 有有效绑定 ⇒ :class:`StoryProjectContext`（Project + **全部路径** + primary）
+    - **无 Project 的 Story** ⇒ ``None``（**返回空、不报错** —— §P0「0 个 ⇒ 退化到通用行为
+      + 温和提示」，提示由 P-Tools / P-Story 负责，本模块只如实回答"没有"）
+    """
+    binding = active_binding(story_id)
+    if binding is None:
+        return None
+    project = get_project_opt(binding.project_id)
+    if project is None:  # pragma: no cover - FK 保证不会发生；真发生是数据损坏，不静默
+        raise ProjectError(
+            f"数据不一致：绑定 id={binding.id} 指向不存在的项目 {binding.project_id}"
+        )
+    return StoryProjectContext(
+        project=project, paths=_paths_of(project.id), binding=binding
+    )
