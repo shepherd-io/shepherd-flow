@@ -40,6 +40,7 @@ from pathlib import Path
 import pytest
 
 from shepherd import config_loader as _config_loader
+from shepherd.flow import project_context as pctx
 
 #: ``from shepherd.tools import read_file`` 拿到的是**工具定义 dict**（同名导出遮蔽模块）
 #: ⇒ 按模块路径 import，才能直接调 ``_handler`` / 内部函数
@@ -119,10 +120,11 @@ def test_tier1_small_file_returned_verbatim(_isolated_workspace) -> None:
 def test_tier1_error_messages_unchanged(_isolated_workspace) -> None:
     """第 1 层错误文案与改动前**逐字一致**（不回归）.
 
-    ⚠️ **只覆盖作用域基准内**的路径 —— §十三（作用域统一）把「越界」那一支显式改成了
-    「允许 + 标注 + 审计」，因此 ``/etc/hostname``（workspace 之外）不再是错误文案：
-    见下面的 :func:`test_tier1_out_of_scope_path_is_read_with_mark` 与
-    ``test_project_tools.py::test_unbound_out_of_scope_is_allowed_with_mark_and_audit``。
+    ⚠️ **只覆盖相对路径锚点内**的路径 —— §十三（作用域统一）把「越界」那一支显式改成了
+    「允许 + 标注 + 审计」，§13.2 又把**未绑定**那一档的说法改成「范围未限定」（不再叫
+    「越界」）；因此 ``/etc/hostname``（锚点之外）不再走错误文案：
+    见下面的 :func:`test_tier1_outside_anchor_path_is_read_with_unbounded_mark` 与
+    ``test_project_tools.py::test_unbound_outside_anchor_is_allowed_with_unbounded_mark``。
     """
     ws = _isolated_workspace
     (ws / "sub").mkdir()
@@ -130,19 +132,22 @@ def test_tier1_error_messages_unchanged(_isolated_workspace) -> None:
     assert _run(RF._handler("sub")) == "Error: path is a directory: sub"
 
 
-def test_tier1_out_of_scope_path_is_read_with_mark(_isolated_workspace) -> None:
-    """⭐ §十三：workspace 之外的路径 ⇒ **照常读到** + 越界标注（不再有 ``escapes workspace``）.
+def test_tier1_outside_anchor_path_is_read_with_unbounded_mark(_isolated_workspace) -> None:
+    """⭐ §13.2：锚点（workspace）之外的路径 ⇒ **照常读到** + 「范围未限定」提示.
 
-    依据：§13.2「越界行为统一为一种：允许 + 标注 + 审计，不再硬拒」——
-    硬拒是「agent 绕道 ``terminal`` 读文件」的直接成因。
+    依据：§13.2 裁定 3「未绑定 Project ⇒ 不做范围限制」——
+    硬拒是「agent 绕道 ``terminal`` 读文件」的直接成因；撤掉范围后**没有「越界」概念**，
+    只声明「范围未限定」（可见性），照常执行 + 审计。
     """
     out = _run(RF._handler("/etc/hostname"))
     assert out.startswith(Path("/etc/hostname").read_text(encoding="utf-8").strip())
-    assert "⚠️ 超出项目路径范围" in out
-    assert "已照常执行（允许越界，不拦截）" in out
+    assert "未绑定项目 ⇒ 范围未限定" in out
+    assert "超出项目路径范围" not in out                  # 旧措辞已撤
+    assert "已照常执行（未做范围限制，不拦截）" in out
     assert "Error: path escapes workspace" not in out
-    # 基准内的路径**不带**标注（不回归的判据）
-    assert "⚠️ 超出项目路径范围" not in _run(RF._handler("missing.txt"))
+    # 锚点内的路径**不带**标注（不回归的判据）
+    assert "范围未限定" not in _run(RF._handler("missing.txt"))
+    assert "超出项目路径范围" not in _run(RF._handler("missing.txt"))
 
 
 def test_tier1_crlf_is_read_like_before(_isolated_workspace) -> None:
@@ -547,16 +552,34 @@ def _load_baseline_module() -> types.ModuleType | None:
     return module
 
 
-def test_differential_small_files_against_baseline(_isolated_workspace) -> None:
-    """⭐ 正向对照（差分 A/B）：作用域**基准内**的正常文件与错误路径，
+def test_differential_small_files_against_baseline(_isolated_workspace, monkeypatch) -> None:
+    """⭐ 正向对照（差分 A/B）：**锚点之内**的正常文件与错误路径，
     改动前 vs 改动后**逐字符相同**（``diff`` 为空）———— 证明第 1 层没有回归.
 
-    ⚠️ 唯一**有意**的差异在「越界」那一支（§十三：不再硬拒）—— 本用例把它
-    **显式列出来单独断言**（声明式差异，不是被放过的回归）。
+    ⚠️ 唯一**有意**的差异在「锚点之外」那一支（§十三 不再硬拒、§13.2 改叫「范围未限定」）
+    —— 本用例把它**显式列出来单独断言**（声明式差异，不是被放过的回归）。
     """
     baseline = _load_baseline_module()
     if baseline is None:
         pytest.skip(f"git 不可用或缺少基线 commit {BASELINE_COMMIT}")
+
+    # ── 历史 API 垫片（**只在本用例内**，用完即还原）─────────────────────
+    # 基线 ``read_file.py``（``dc841de``）用 ``Resolution.allowed_in`` 当硬拒闸门；
+    # §13.2 已把这个**边界判据整个删掉**（未绑定 ⇒ 无边界）。
+    # 差分测试要跑的正是**历史代码**，所以在测试内部把那个旧判据临时还给它。
+    # 🔴 产品代码里**没有**这条判据了 —— 这里只是「让历史代码能跑」的翻译层。
+    if not hasattr(pctx.Resolution, "allowed_in"):
+
+        def _legacy_allowed_in(self, workspace_root):
+            """历史判据（``dc841de`` 的语义）：无 Project ⇒ 裸 ``startswith`` 判工作区。"""
+            if self.context is not None:
+                return True
+            root = str(Path(workspace_root).resolve())
+            return all(t.startswith(root) for t in self.targets)
+
+        monkeypatch.setattr(
+            pctx.Resolution, "allowed_in", _legacy_allowed_in, raising=False
+        )
 
     ws = _isolated_workspace
     (ws / "sub").mkdir()
@@ -566,7 +589,7 @@ def test_differential_small_files_against_baseline(_isolated_workspace) -> None:
     (ws / "empty.txt").write_text("", encoding="utf-8")
     (ws / "crlf.txt").write_bytes(b"a\r\nb\r\n")
 
-    # 基准内（含错误路径）：必须逐字符一致 —— ``/etc/hostname`` 已移出本清单（§十三 显式改）
+    # 锚点内（含错误路径）：必须逐字符一致 —— ``/etc/hostname`` 已移出本清单（§十三 显式改）
     cases = [
         "plain.txt", "no_nl.txt", "unicode.md", "empty.txt", "crlf.txt",
         "missing.txt", "sub", "", "sub/../plain.txt",
@@ -577,13 +600,14 @@ def test_differential_small_files_against_baseline(_isolated_workspace) -> None:
         new = _run(RF._handler(case))
         if old != new:
             diffs.append((case, old, new))
-    assert diffs == [], f"基准内出现回归（逐字不一致）：{diffs}"
+    assert diffs == [], f"锚点内出现回归（逐字不一致）：{diffs}"
     assert len(cases) == 9
 
-    # ── §十三 声明式差异：越界（workspace 之外）⇒ 硬拒 → 允许 + 标注 ──
+    # ── §13.2 声明式差异：锚点之外 ⇒ 硬拒 → 允许 + 提示「范围未限定」 ──
     old = _run(baseline._handler("/etc/hostname"))
     new = _run(RF._handler("/etc/hostname"))
     assert old == "Error: path escapes workspace: /etc/hostname"      # 改动前：硬拒
     assert new != old                                                 # 改动后：照常读到
     assert new.startswith(Path("/etc/hostname").read_text(encoding="utf-8").strip())
-    assert "⚠️ 超出项目路径范围" in new
+    assert "未绑定项目 ⇒ 范围未限定" in new                             # 不是「越界」，是「未限定」
+    assert "超出项目路径范围" not in new

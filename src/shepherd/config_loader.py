@@ -111,10 +111,14 @@ DEFAULT_CONFIG: dict = {
         },
     },
     # ── 安全默认值 ──
+    # 🔴 §13.2 裁定 3（2026-09-17）：未绑定 Project ⇒ **不做范围限制**（撤掉 workspace 默认范围）。
+    #    这里曾有一个「工作区绑定」开关的默认值 —— **已删**：它全仓**零消费点**
+    #    （只有定义、没有读取方），留着会让后人误以为「工作区是一道边界」；
+    #    真正的边界只有 SelfGuard（保护目录 / 保护文件）那一层。
+    #    ⚠️ 不要加回来：无消费点的开关 = 谎报安全。
     "security": {
         "approval_mode": "smart",
         "tool_safety_level": "standard",
-        "workspace_bound": True,
         "dangerous_tools_require_approval": True,
         "command_allowlist": [],
     },

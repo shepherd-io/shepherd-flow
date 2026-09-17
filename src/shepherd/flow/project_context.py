@@ -18,18 +18,23 @@
 
 三条行为铁律 · Three behavioural invariants：
 
-  1. **未绑定 Project ⇒ 作用域基准 = ``workspace``**（``SHEPHERD_WORKSPACE``，**历史默认值** §十三）
-     解析结果（``targets``）与工具原有写法**逐字符相同**（见 ``resolve`` / ``anchor`` 参数）；
-     仍在基准内 ⇒ 标注为空串 ⇒ 结果字符串**逐字符不变**（这是「不回归」的落点）。
-     ⚠️ 变的只有**越界处理**：原来由调用层硬拒（``Error: path escapes workspace``），
-     现在一律「**允许 + 标注 + 审计**」（见铁律 3）—— 基准本身**一字未改**。
+  1. **未绑定 Project ⇒ 作用域不设限**（§13.2 裁定 3，2026-09-17）——
+     没有 Project 就**没有「范围」可言** ⇒ **不判越界、不拦、不标「超出项目路径范围」**。
+     解析结果（``targets``）与工具原有写法**逐字符相同**；结果只在目标**落在相对路径锚点
+     之外**时追加一条**可见性提示**：「未绑定项目 ⇒ 范围未限定」（照常执行，不拦截）。
+     兜底两层仍然是 **SelfGuard**（写保护目录 / 保护文件）＋ **审计留痕**（§13.2）。
   2. **有 Project ⇒ 默认落 primary**（单文件类 / ``terminal`` 的 workdir），
      **搜索类默认搜全部路径**（多路径 ⇒ 多次子进程 + 合并，见搜索工具）。
-  3. **越界 ⇒ 允许 + 标注 + 审计（绝不硬拦）**
-     「越界」= 有 Project 时不在项目路径集合内，无 Project 时在工作区基准外。
-     两种情况**行为完全一致**：照样执行，只在结果尾部追加 :func:`scope_suffix`
-     的标注，并落一条审计（:func:`list_scope_events` 可查）。
-     「硬拦会修成干不了活」（§P2 / §十三 核心取舍）。
+  3. **有 Project 且目标不在项目路径集合内 ⇒ 允许 + 标注 + 审计（绝不硬拦）**
+     照样执行，只在结果尾部追加 :func:`scope_suffix` 的标注，并落一条审计
+     （:func:`list_scope_events` 可查）。「硬拦会修成干不了活」（§P2 / §十三 核心取舍）。
+
+🔴 ``anchor`` 的语义 —— **必须按此理解，否则会把锚点当边界用**：
+  ``anchor`` = **相对路径的起点**（「相对路径以谁为基准拼」）。
+  它**不是**边界、**不是**沙箱、**不是**「允许 / 拒绝」的判据 —— §13.2 之后
+  「无 Project ⇒ 不设范围限制」，锚点剩下的**唯一**用途是**可见性**：
+  目标落在锚点之外 ⇒ 提示「未绑定项目 ⇒ 范围未限定」（照常执行，不拦截）。
+  判据口径只有一处（:func:`_anchor_root` + :func:`_outside_anchor`），标注与审计不会漂移。
 
 「当前 Story」从哪来 · Where "current Story" comes from：
   :func:`set_story_id_provider` —— 与 ``story_bind`` / ``story_archive`` 同款的**注入**模式，
@@ -42,17 +47,15 @@
   - **不做路径硬沙箱** —— 见下面「与工具原有沙箱的关系」
   - 不替代 kanban 的 workspace（那是任务执行目录，Project 是业务范围）
 
-与工具原有沙箱的关系 · Relation to the legacy workspace sandbox：
+与「工具原有沙箱」的关系 · Relation to the legacy workspace sandbox：
   改动前 ``read_file`` / ``write_file`` 用 ``SHEPHERD_WORKSPACE`` 做**单一路径**沙箱
-  （§二「粒度太粗」）。本模块把它的**范围语义升级**为项目路径集合：无 Project ⇒ 基准仍是
-  workspace（:meth:`Resolution.allowed_in` 在无 Project 时与改动前**逐字同判** —— 判据不变），
-  有 Project ⇒ 基准是项目路径集合；两种情况下**都不做硬沙箱**
-  （§P5 明写「不做路径硬沙箱」：默认窄范围 + 越界可见，而不是拒绝执行）。
-  §十三 统一后更进一步：**调用层的硬拒已删除**（原 ``read_file`` / ``write_file`` 的
-  ``Error: path escapes workspace``）⇒ 「判越界」只留在 :meth:`Resolution.allowed_in`
-  与 ``out_of_scope`` 里，「拦截」一环已无 —— 越界只标注 + 审计。
-  这不是新增安全边界，而是**把原本已存在的边界升级为非阻断语义** —— 真正兜底的是
-  SelfGuard 的保护目录判定（``security/self_guard.py``）与 ``terminal`` 的可审计留痕。
+  （§二「粒度太粗」），后来升成「项目路径集合 + 越界标注」，§十三 又删掉了调用层的硬拒
+  （原 ``Error: path escapes workspace``）。**§13.2 再推进一步**：未绑定 Project ⇒
+  **撤掉 workspace 默认范围** —— 既没有「边界」，也就没有「越界」；
+  ``SHEPHERD_WORKSPACE`` 退回它本来的身份：**相对路径的起点**（``anchor``），
+  不再是判据。有 Project 时基准 = 项目路径集合，越界 = 允许 + 标注 + 审计。
+  这不是新增安全边界，也不是撤掉安全 —— 真正兜底的是 SelfGuard（``security/self_guard.py``
+  写保护目录 / 保护文件，**这一层一字未动**）与 ``terminal`` 的可审计留痕。
 """
 
 from __future__ import annotations
@@ -80,7 +83,12 @@ ALIAS_PREFIX = "@"
 _ALIAS_RE = re.compile(r"^@(?P<name>[A-Za-z0-9._-]+)(?P<rest>(?:/.*)?)$")
 
 #: 标注前缀 · Annotation prefix（结果里**一眼可见**，不淹没在正文里）
+#: —— 仅用于**有 Project**的那一档（真的是「越界」）
 _SCOPE_MARK = "⚠️ 超出项目路径范围 · Out of project scope"
+
+#: 未绑定 Project 的**可见性提示**前缀（§13.2 裁定 3）——
+#: 措辞刻意**不含**「越界」：没有 Project 就没有范围，这一档是**声明**，不是**违规**
+_UNBOUNDED_MARK = "ℹ️ 未绑定项目 ⇒ 范围未限定 · No Project bound ⇒ scope unbounded"
 
 # ── 「当前 Story」注入 · Current-story injection ──────────────────────
 
@@ -174,13 +182,16 @@ class Resolution:
     alias: str = ""
     #: 调用方**省略**了 path ⇒ 落到了默认（primary / 全部路径）
     omitted: bool = False
-    #: 越界的目标（不在作用域基准内）—— **允许执行**，但要标注 + 审计
-    #: 有 Project ⇒ 「不在项目路径集合内」；无 Project ⇒ 「在工作区基准外」（§十三）
+    #: **越界**的目标 —— 仅当**绑定了 Project**（= 不在项目路径集合内）。
+    #: **允许执行**，但要标注 + 审计（§13.2 铁律 3）。未绑定 ⇒ 恒为空（没有范围可言）
     out_of_scope: list = field(default_factory=list)
-    #: 无 Project 时的**作用域基准**（``SHEPHERD_WORKSPACE`` 解析后的绝对路径）；
-    #: 空串 = 没有基准（未绑定且调用方没给工作区锚：``patch`` / ``search_files`` 改动前
-    #: 就没有工作区沙箱，语义保持不变）
-    scope_root: str = ""
+    #: **落在相对路径锚点之外**的目标 —— 仅当**未绑定 Project**（= 没有范围限制）。
+    #: ⚠️ **这不是越界**：只是「锚点之外」这一事实，用于结果里的可见性提示 + 审计留痕
+    beyond_anchor: list = field(default_factory=list)
+    #: 未绑定 Project 时的**相对路径锚点**（``SHEPHERD_WORKSPACE`` 解析后的绝对路径）。
+    #: 🔴 **不是边界、不是判据** —— 只是「相对路径以谁为起点」；空串 = 调用方没给锚点
+    #: （``patch`` / ``search_files`` 改动前就没有工作区概念，语义保持不变）
+    anchor_root: str = ""
     #: 写了 ``@name`` 但项目里没有这个别名
     unknown_alias: str = ""
 
@@ -191,28 +202,13 @@ class Resolution:
 
     @property
     def in_scope(self) -> bool:
-        """全部目标都在项目范围内（**无 Project ⇒ 恒 True**）· In project scope?"""
+        """全部目标都在**项目路径集合**内（**未绑定 ⇒ 恒 True**：没有范围限制）· In project scope?"""
         return not self.out_of_scope
 
-    def allowed_in(self, workspace_root: str) -> bool:
-        """工具**原有沙箱**判定 · Legacy workspace guard, upgraded.
-
-        - **无 Project** ⇒ 与改动前**逐字同判**：``target.startswith(root)``
-          （不是 ``root + "/"`` —— 改动前就是裸 ``startswith``，这里**刻意沿用**，
-          保证「零行为变化」可用字符串对照证明）
-        - **有 Project** ⇒ ``True``：范围已由调用方显式声明，§P5「不做路径硬沙箱」，
-          越界由标注 + 审计承担（不新增拦截）
-
-        ⚠️ §十三 统一后：**本方法不再是闸门**（调用层的 ``Error: path escapes workspace``
-        已删除）。它现在的用途是**判据**：:func:`_resolve_without_context` 用同一口径
-        （:func:`_legacy_scope_root`）把「工作区之外的路径」记进 ``Resolution.out_of_scope``，
-        由 :func:`scope_suffix` 标注 + :func:`_audit_out_of_scope` 留痕。
-        判定口径**只有一处**，判据与标注不会漂移。
-        """
-        if self.context is not None:
-            return True
-        root = str(Path(workspace_root).resolve())
-        return all(t.startswith(root) for t in self.targets)
+    @property
+    def scope_unbounded(self) -> bool:
+        """是否处于「未绑定 Project ⇒ 范围未限定」状态 · Scope unbounded?"""
+        return self.context is None
 
 
 # ── 唯一入口 · The single entry point ───────────────────────────────
@@ -232,7 +228,9 @@ def resolve_paths(
         path: 工具收到的 ``path`` 参数（可省略 / ``None`` / 空串 = 省略）。
         tool: 工具名（审计留痕用，如 ``"read_file"``）。
         multiple: 搜索类 ⇒ ``True``（省略时展开为**全部路径**）；单文件类 ⇒ ``False``。
-        anchor: 无 Project 时的相对路径锚（``read_file`` / ``write_file`` 传 workspace）。
+        anchor: **相对路径的起点**（未绑定 Project 时）—— 🔴 **不是边界、不是判据**，
+            只决定「相对路径以谁为基准拼」（``read_file`` / ``write_file`` / ``terminal``
+            传 workspace）。
             ``None`` ⇒ 相对路径按进程 cwd（``patch`` / ``search_files`` 改动前就是如此）。
         resolve: 是否返回 ``resolve()`` 后的绝对路径。
             ``True`` 对齐 ``read_file`` / ``write_file`` / ``search_files`` 改动前的写法；
@@ -247,11 +245,13 @@ def resolve_paths(
         2. ``path`` 省略 ⇒ primary（``multiple=True`` ⇒ 全部路径）
         3. ``path`` 给定 ⇒ 有 Project 时相对路径锚在 **primary**（范围语义升级），
            否则锚在 ``anchor``（改动前行为）
-        4. 逐条判越界 ⇒ 记 ``out_of_scope`` + 审计 + 标注（有 Project 判集合；
-           无 Project 判 ``anchor`` 那个工作区基准 —— §十三 统一）
+        4. **有 Project**：逐条判越界 ⇒ ``out_of_scope`` + 审计 + 标注；
+           **未绑定**：**不判越界**（没有范围可言），只在目标落在相对路径锚点之外时
+           记 ``beyond_anchor``（可见性提示 + 审计）
 
-    作用域基准（§十三）：**有 Project ⇒ 项目路径集合；无 Project ⇒ 工作区（``anchor``）**。
-    两条分支的**越界处理完全一致**：允许执行 + 标注 + 审计，**没有任何硬拒**。
+    作用域（§13.2 裁定 3）：**有 Project ⇒ 项目路径集合；未绑定 ⇒ 不设范围限制**。
+    有 Project 时越界 = 允许执行 + 标注 + 审计，**没有任何硬拒**；
+    未绑定 ⇒ 无「越界」概念，兜底靠 SelfGuard + 审计。
     """
     ctx = resolve_context(story_id)
     if ctx is None:
@@ -286,57 +286,75 @@ def resolve_paths(
             out_of_scope=[t for t in targets if not _in_scope(ctx, t)],
             unknown_alias=unknown_alias,
         )
-    if result.out_of_scope:
-        _audit_out_of_scope(result, tool=tool)
+    if result.out_of_scope or result.beyond_anchor:
+        _audit_scope_events(result, tool=tool)
     return result
 
 
 def _resolve_without_context(
     path: Optional[str], *, anchor: Optional[str], resolve: bool
 ) -> Resolution:
-    """未绑定 Project 的分支 —— **改动前行为**（逐字符对齐）+ 统一后的越界标注.
+    """未绑定 Project 的分支 —— **改动前行为**（逐字符对齐）+ 可见性提示.
 
     ``anchor`` 给了 ⇒ ``(anchor / path).resolve()``（read_file / write_file / terminal 原写法）；
     没给 ⇒ ``Path(path).resolve()``（search_files 原写法）或 ``Path(path)``（patch 原写法）。
 
-    作用域基准（§十三）：``anchor`` 就是**未绑定时的基准**（= ``SHEPHERD_WORKSPACE``，
-    历史默认值）—— 落在它外面的目标记进 ``out_of_scope``，由调用方 ``annotate()`` 标注。
-    ⚠️ 判据与 :meth:`Resolution.allowed_in` **逐字同判**（:func:`_legacy_scope_root`
-    用的是同一个 ``Path(root).resolve()`` + 裸 ``startswith``）—— 只判、不拦。
-    ``anchor`` 没给（``search_files`` / ``patch`` 改动前本就没有工作区沙箱）⇒ 基准为空，
-    与改动前完全一致（不新增标注）。
+    🔴 作用域（§13.2 裁定 3）：**未绑定 ⇒ 不设范围限制** —— 这里**不判越界**，
+    ``out_of_scope`` **恒为空**（没有「范围」就没有「越界」）。
+    ``anchor`` 只是**相对路径的起点**；唯一的附带动作是**可见性**：
+    目标落在锚点之外 ⇒ 记进 ``beyond_anchor``，由调用方 ``annotate()`` 提示
+    「未绑定项目 ⇒ 范围未限定」（⚠️ **不是**「超出项目路径范围」—— 那句属于有 Project 的那一档）。
+    ``anchor`` 没给（``search_files`` / ``patch`` 改动前本就没有工作区概念）⇒
+    没有锚点，也就没有提示，与改动前完全一致。
     """
     raw = (path or "").strip()
     if raw:
         targets = [_join(anchor, raw, resolve)]
     else:
         targets = [_default_target(anchor, resolve)]
-    scope_root = _legacy_scope_root(anchor)
-    out_of_scope = (
-        [t for t in targets if not t.startswith(scope_root)] if scope_root else []
-    )
+    anchor_root = _anchor_root(anchor)
+    beyond_anchor = [t for t in targets if _outside_anchor(t, anchor_root)]
     return Resolution(
         targets=targets,
         context=None,
         omitted=not raw,
-        out_of_scope=out_of_scope,
-        scope_root=scope_root,
+        beyond_anchor=beyond_anchor,
+        anchor_root=anchor_root,
     )
 
 
-def _legacy_scope_root(anchor: Optional[str]) -> str:
-    """未绑定时的作用域基准 · Legacy workspace baseline (resolved absolute path).
+def _anchor_root(anchor: Optional[str]) -> str:
+    """相对路径锚点的绝对路径 · The relative-path anchor, resolved.
 
-    与 :meth:`Resolution.allowed_in` 的算法**逐字相同**（``Path(anchor).resolve()``）：
-    「判越界」与「判是否允许」只有一处口径，标注不会漂移。
-    空串 = 没有基准（调用方没给工作区锚）。
+    🔴 **不是边界、不是判据** —— 只回答「相对路径以谁为起点」。
+    空串 = 调用方没给锚点（``patch`` / ``search_files``）。
     """
     if not anchor:
         return ""
     try:
         return str(Path(anchor).resolve())
-    except OSError:  # pragma: no cover - resolve 失败（路径非法）⇒ 视为无基准
+    except OSError:  # pragma: no cover - resolve 失败（路径非法）⇒ 视为没有锚点
         return ""
+
+
+def _outside_anchor(target: str, anchor_root: str) -> bool:
+    """目标是否落在**相对路径锚点之外** —— 仅用于可见性提示，**不是边界判定**.
+
+    与已作废的裸 ``startswith`` 判据的区别（**有意**）：这里是**路径级**比较
+    （``Path.relative_to``），不会被同名前缀的兄弟目录骗到
+    （``/a/bc`` 不属于 ``/a/b``；裸 ``startswith("/a/b")`` 会误判为「在内」），
+    锚点自身（``/a/b``）仍算在锚点之内。
+    """
+    if not anchor_root:
+        return False
+    probe = Path(target)
+    if not probe.is_absolute():
+        probe = Path(os.path.abspath(probe))
+    try:
+        probe.relative_to(anchor_root)
+    except ValueError:
+        return True
+    return False
 
 
 def _join(anchor: Optional[str], raw: str, resolve: bool) -> str:
@@ -385,13 +403,17 @@ def scope_suffix(res: Resolution) -> str:
     """给工具结果追加的标注（无话可说 ⇒ **空串** ⇒ 结果逐字符不变）.
 
     四种情况各自可见 · Four cases, each visible：
-      - 越界路径 · **有 Project**（不在项目路径集合内）⇒ 列出路径 + 项目路径集合
-      - 越界路径 · **无 Project**（在工作区基准外，§十三 统一）⇒ 列出路径 + 作用域基准
-        （两种情况**都**带「已照常执行（允许越界，不拦截）」—— 行为一致，措辞一致）
+      - **有 Project + 越界**（不在项目路径集合内）⇒ 列出路径 + 项目路径集合
+        + 「已照常执行（允许越界，不拦截）」（§13.2 铁律 3：允许 + 标注 + 审计）
+      - **未绑定 + 目标落在相对路径锚点之外** ⇒ 「**未绑定项目 ⇒ 范围未限定**」+ 锚点
+        —— ⚠️ **措辞刻意不是「超出项目路径范围」**：没有 Project 就没有范围，也就没有越界；
+        这一档是**声明**，不是**违规**（§13.2 裁定 3）
       - 未知别名 ⇒ 列出可用别名
       - 别名命中 ⇒ 一行说明（正向对照：让 ``@flow/...`` 的解析结果可见）
+
+    「未绑定 + 锚点**之内**」⇒ 空串 ⇒ 结果与改动前**逐字符一致**（「不回归」的落点）。
     """
-    if res.context is None and not res.out_of_scope:
+    if res.context is None and not res.beyond_anchor:
         return ""
     lines: list[str] = []
     if res.context is not None:
@@ -405,28 +427,32 @@ def scope_suffix(res: Resolution) -> str:
             lines.append(
                 f"🧭 路径别名解析 · alias resolved: @{res.alias} ⇒ {res.targets[0]}"
             )
-    if res.out_of_scope:
-        if res.context is not None:
-            # 有 Project：措辞与 §P2 原样一致（不动既有输出，只加未绑定那一支）
-            lines.append(
-                f"{_SCOPE_MARK}: {', '.join(res.out_of_scope)}"
-                f"  (项目 · project={res.context.project_name})"
-            )
-            roots = ", ".join(
-                (f"{p.name}={p.path}" if p.name else p.path) for p in res.context.paths
-            )
-            lines.append(f"   项目路径 · project paths: {roots or '（无 · none）'}")
-        else:
-            # 无 Project：基准 = workspace（§十三 统一后同样「允许 + 标注 + 审计」）
-            lines.append(
-                f"{_SCOPE_MARK}: {', '.join(res.out_of_scope)}"
-                f"  (作用域基准 · baseline={res.scope_root or '（未知 · unknown）'})"
-            )
-            lines.append(
-                "   未绑定 Project ⇒ 作用域基准 = SHEPHERD_WORKSPACE（历史默认值）· "
-                "no Project bound ⇒ legacy workspace default"
-            )
+    if res.out_of_scope and res.context is not None:
+        # 有 Project：措辞与 §P2 原样一致（这一档**一字未改**）
+        lines.append(
+            f"{_SCOPE_MARK}: {', '.join(res.out_of_scope)}"
+            f"  (项目 · project={res.context.project_name})"
+        )
+        roots = ", ".join(
+            (f"{p.name}={p.path}" if p.name else p.path) for p in res.context.paths
+        )
+        lines.append(f"   项目路径 · project paths: {roots or '（无 · none）'}")
         lines.append("   ⚠️ 已照常执行（允许越界，不拦截）· executed anyway (not blocked)")
+    elif res.beyond_anchor:
+        # 未绑定：**没有范围 ⇒ 没有越界**。这只是「范围未限定」的可见性提示
+        # （锚点 = 相对路径的起点，不是边界 —— 见模块 docstring 的 🔴 说明）
+        lines.append(
+            f"{_UNBOUNDED_MARK}: {', '.join(res.beyond_anchor)}"
+            f"  (相对路径锚点 · anchor={res.anchor_root or '（无 · none）'})"
+        )
+        lines.append(
+            "   未绑定项目 ⇒ 不做范围限制（该路径在锚点之外，不是越界）· "
+            "no Project bound ⇒ scope unbounded"
+        )
+        lines.append(
+            "   ⚠️ 已照常执行（未做范围限制，不拦截）· "
+            "executed anyway (scope unbounded, not blocked)"
+        )
     return "\n".join(lines)
 
 
@@ -469,29 +495,38 @@ def _ensure_scope_schema(conn: sqlite3.Connection) -> None:
     )
 
 
-def _audit_out_of_scope(res: Resolution, *, tool: str) -> None:
-    """越界留痕：**日志 + 审计库**双通道（都失败也不影响工具执行）.
+def _audit_scope_events(res: Resolution, *, tool: str) -> None:
+    """作用域留痕：**日志 + 审计库**双通道（都失败也不影响工具执行）.
 
     「落一条审计（可观测）」（§P2）：日志给运维在网关 journal 里看，
     审计库给 ``list_scope_events`` / SQL 查询看（跨进程、可持久）。
 
-    §十三 统一后**两支都留痕**：有 Project ⇒ 记项目/Story；无 Project（工作区基准外）
-    ⇒ ``project_id`` / ``project_name`` 留空，``story_id`` 记当前 Story（可能为空）。
+    🔴 两档**各自命名**（混用等于把「声明」写成「违规」）：
+
+      - ``out_of_scope``  · **有 Project**：目标不在项目路径集合内 —— **越界**
+      - ``beyond_anchor`` · **未绑定**：目标在相对路径锚点之外 —— ⚠️ **不是越界**
+        （没有范围可言）；这一档的兜底本来就是 SelfGuard + 审计（§13.2 推论）
+
+    ``project_id`` / ``project_name`` 只在有 Project 时有值，``story_id`` 记当前 Story。
     """
     ctx = res.context
     project_id = ctx.project_id if ctx is not None else ""
     project_name = ctx.project_name if ctx is not None else ""
     bound_story = ctx.binding.story_id if (ctx is not None and ctx.binding) else ""
     story_id = bound_story or current_story_id()
-    for target in res.out_of_scope:
+    events = [(t, "out_of_scope") for t in res.out_of_scope]
+    events += [(t, "beyond_anchor") for t in res.beyond_anchor]
+    for target, reason in events:
         logger.warning(
-            "project_context: %s 访问越界路径 · out of project scope: %s "
-            "(project=%s, story=%s, baseline=%s)",
+            "project_context: %s %s: %s (project=%s, story=%s, anchor=%s)",
             tool or "?",
+            "访问越界路径 · out of project scope"
+            if reason == "out_of_scope"
+            else "访问相对路径锚点之外的路径 · beyond relative-path anchor",
             target,
             project_name or "（无 · none）",
             story_id or "（无 · none）",
-            res.scope_root or "（无 · none）",
+            res.anchor_root or "（无 · none）",
         )
     try:
         db_path = audit_db_path()
@@ -510,10 +545,10 @@ def _audit_out_of_scope(res: Resolution, *, tool: str) -> None:
                         project_id,
                         project_name,
                         target[:2000],
-                        "out_of_scope",
+                        reason,
                         time.time(),
                     )
-                    for target in res.out_of_scope
+                    for target, reason in events
                 ],
             )
             conn.commit()
@@ -524,7 +559,10 @@ def _audit_out_of_scope(res: Resolution, *, tool: str) -> None:
 
 
 def list_scope_events(limit: int = 50) -> list:
-    """最近的越界事件（**最新在前**）· Recent out-of-scope events, newest first.
+    """最近的作用域事件（**最新在前**）· Recent scope events, newest first.
+
+    含两档（``reason`` 区分，见 :func:`_audit_scope_events`）：
+    ``out_of_scope``（有 Project · 越界）/ ``beyond_anchor``（未绑定 · 锚点之外）。
 
     给验收与运维用：``sqlite3 <audit.db> "SELECT * FROM project_scope_events"`` 等价。
     库不存在 / 无表 ⇒ 空列表（不报错）。
