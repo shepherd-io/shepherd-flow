@@ -37,6 +37,15 @@ from .story_archive import (
 from .list_flute_agents import LIST_FLUTE_AGENTS_TOOL_DEF
 from .cron_tool import CRON_TOOL_DEF, set_locale as cron_set_locale
 
+# ── 项目入口 · Project entry (§13 裁定 2) ──
+# project_create 🔴 审批工具（P0，人类授权）；project_list ✅ 只读
+from .project_tool import (
+    PROJECT_CREATE_TOOL_DEF,
+    PROJECT_LIST_TOOL_DEF,
+    set_approval_deps as project_set_approval_deps,
+    set_project_context,
+)
+
 __all__ = [
     "read_file", "search_files_tool", "send_message", "terminal", "web_search",
     "write_file", "write_signal", "write_signal_set_backend", "patch_tool",
@@ -51,4 +60,6 @@ __all__ = [
     "story_archive_set_bind_context", "story_archive_set_locale",
     "LIST_FLUTE_AGENTS_TOOL_DEF",
     "CRON_TOOL_DEF", "cron_set_locale",
+    "PROJECT_CREATE_TOOL_DEF", "PROJECT_LIST_TOOL_DEF",
+    "project_set_approval_deps", "set_project_context",
 ]

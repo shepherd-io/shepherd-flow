@@ -72,6 +72,8 @@ tool:
     story_complete: "需求"
     story_archive: "需求"
     story_approval: "需求审批"
+    project_create: "项目"
+    project_list: "项目"
     todo: "待办"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
     story_create: "需求"
@@ -85,6 +87,7 @@ tool:
     story_advance: "需求"
     story_complete: "需求"
     story_archive: "需求"
+    project_create: "建项目"
   action:
     story_create: "创建 {title}"
     story_delete: "删除 {story_id}"
@@ -97,6 +100,8 @@ tool:
     story_advance: "推进 {story_id}"
     story_complete: "完成 {story_id}"
     story_archive: "归档 {story_id}"
+    project_create: "建项目 {name}"
+    project_list: "列出项目"
     story_approval:                    # 单工具多动作（按 args[action] 分支）
       request: "申请放行 {story_id}"
       decide: "批复 {approval_id}"

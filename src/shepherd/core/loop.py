@@ -26,6 +26,8 @@ from ..tools import (
     STORY_ARCHIVE_TOOL_DEF,
     LIST_FLUTE_AGENTS_TOOL_DEF,
     CRON_TOOL_DEF,
+    PROJECT_CREATE_TOOL_DEF,
+    PROJECT_LIST_TOOL_DEF,
 )
 from ..tools.db_query import db_query_tool
 from ..tools.skill_view import SKILL_VIEW_TOOL_DEF
@@ -85,6 +87,13 @@ def _build_registry() -> ToolRegistry:
     # enforced inside the tool (owner / caps / job-type whitelist / delivery target /
     # recursion / schedule validation).
     registry.register(CRON_TOOL_DEF)
+    # project_create / project_list: 「项目」（业务范围的声明）双入口 ——
+    # §13 裁定 2：**智能体可以建项目，但必须由人类授权**（P0 审批，工具内强制）
+    # ⇒ 无审批通道时**即时拒绝**（不挂 TTL、不落库）；project_list 只读、无门禁。
+    # Both project entries: creation is human-authorized (P0, enforced inside the
+    # tool — no channel ⇒ immediate deny, nothing persisted); listing is read-only.
+    registry.register(PROJECT_CREATE_TOOL_DEF)
+    registry.register(PROJECT_LIST_TOOL_DEF)
     # ── Audit logging (Tier 1-3) ──
     # 独立 audit.db，与 runtime.db（messages）物理分离；approval engine 保持 None
     # Independent audit.db, physically separate from runtime.db (messages);

@@ -493,8 +493,12 @@ class TestCriterion6AClassUnchanged:
     def test_approval_tools_semantics_unchanged(self):
         from shepherd.gateway.status import APPROVAL_TOOLS
 
-        assert APPROVAL_TOOLS == frozenset({"story_delete", "cron"})
-        assert "story_approval" not in APPROVAL_TOOLS
+        # 本集合是**追加式注册表**（status.py:34 注释即扩展点）：新增 A 类工具
+        # （如 project_create · §13 裁定 2 的「建项目需人类授权」）时同步更新此处
+        # —— 锁的是「有哪些 A 类」，语义（guard + 600s + fail-closed）由下一个用例锁。
+        assert APPROVAL_TOOLS == frozenset({"story_delete", "cron", "project_create"})
+        assert "story_approval" not in APPROVAL_TOOLS  # B 类：登记即返回，不阻塞
+        assert "project_list" not in APPROVAL_TOOLS    # 只读：无门禁
 
     def test_a_class_still_uses_600s_and_guard(self):
         """story_delete / cron remove 仍是 600s + approval_guard（同步挂起）."""

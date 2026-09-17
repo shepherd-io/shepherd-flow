@@ -6,11 +6,13 @@ Usage:
     python -m shepherd.cli --list-sessions
     python -m shepherd.cli --listen-feishu
     python -m shepherd.cli curator run --user <id>
+    python -m shepherd.cli project create <name> --path /abs/path [--path ...] [--primary N]
+    python -m shepherd.cli project list | show <name> | add-path <name> <path> [--primary]
 """
 
 from __future__ import annotations
 
-import argparse, asyncio, json, os, sys
+import argparse, asyncio, getpass, json, os, sys
 from pathlib import Path
 from typing import Any
 
@@ -233,6 +235,47 @@ def _parse_args():
     for _p in (cron_sub.choices["disable"], cron_sub.choices["enable"],
                cron_sub.choices["remove"]):
         _p.add_argument("--reason", default=None, help="变更原因 · Reason for the audit trail")
+
+    # project subcommand — 「项目路径」的人用入口（§13.5 缺口）
+    # 智能体侧的对应入口是 tools/project_tool.py（project_create 需人类授权）；
+    # 这里给**人**用：人建项目**不需要**再走审批（他自己就是授权方）。
+    project_parser = subparsers.add_parser(
+        "project", help="Project paths — create / list / show / add-path"
+    )
+    project_sub = project_parser.add_subparsers(dest="project_action")
+
+    prj_create = project_sub.add_parser("create", help="Create a project with its paths")
+    prj_create.add_argument("name", help="项目名（全局唯一，Story 按名引用）· Project name")
+    prj_create.add_argument(
+        "--path", dest="paths", action="append", default=[], metavar="P",
+        help="项目路径（**绝对路径**，可重复）· Absolute path (repeatable)",
+    )
+    prj_create.add_argument("--description", default="", help="项目描述 · Description")
+    prj_create.add_argument(
+        "--primary", default=None, metavar="N",
+        help="哪条路径是 primary：--path 里的**序号**（从 0 起）或**路径本身**"
+             "（默认第 0 条）· Which path is primary: index or the path itself",
+    )
+    prj_create.add_argument(
+        "--created-by", dest="created_by", default=None,
+        help="创建者标识 · Creator identity (default: cli:<OS user>)",
+    )
+
+    project_sub.add_parser("list", help="List projects")
+
+    prj_show = project_sub.add_parser("show", help="Show one project")
+    prj_show.add_argument("name", help="项目名或 id · Project name or id")
+
+    prj_add = project_sub.add_parser("add-path", help="Add a path to a project")
+    prj_add.add_argument("name", help="项目名或 id · Project name or id")
+    prj_add.add_argument("path", help="绝对路径 · Absolute path")
+    prj_add.add_argument(
+        "--primary", action="store_true",
+        help="设为 primary（默认 secondary）· Make it the primary path",
+    )
+    prj_add.add_argument(
+        "--alias", default="", help="路径别名（项目内唯一）· Path alias (unique per project)",
+    )
 
     # inventory subcommand — framework-inventory.md 生成器（代码的派生物）
     inv_parser = subparsers.add_parser(
@@ -485,6 +528,206 @@ def _handle_cron(args) -> int:
     return 2
 
 
+def _operator_identity() -> str:
+    """人类操作者标识 · Human operator identity — ``cli:<OS user>``.
+
+    与 cron 的创建者口径同一套（``agent:<profile>`` / ``cli:<user>`` / ``system``）：
+    CLI 是**人**在用 ⇒ 归属就是这台机器上的那个 OS 用户（可核对，不是自述）。
+    取不到 ⇒ ``cli:unknown``（**不编造**）。
+    """
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    if not user:
+        try:
+            user = getpass.getuser()
+        except Exception:  # pragma: no cover - 无用户库/无 passwd 项
+            user = ""
+    return f"cli:{user or 'unknown'}"
+
+
+def _resolve_primary_index(raw: Any, paths: list) -> int:
+    """把 ``--primary`` 解析成 ``paths`` 的下标 · Resolve --primary to an index.
+
+    接受两种写法（**说清楚哪一个**，不猜）：
+    - 整数 = ``--path`` 里的**序号**（从 0 起）
+    - 其他 = **路径本身**（必须与某条 ``--path`` 规范化后相同）
+    """
+    from .flow import projects as project_mod
+
+    if raw is None:
+        return 0
+    text = str(raw).strip()
+    if not text:
+        return 0
+    if text.lstrip("+-").isdigit():
+        index = int(text)
+        if index < 0 or index >= len(paths):
+            raise ValueError(
+                f"--primary 序号越界 · index out of range: {index}"
+                f"（本请求共 {len(paths)} 条路径 · {len(paths)} path(s) given）"
+            )
+        return index
+    target = project_mod.normalize_path(text)
+    for index, path in enumerate(paths):
+        if project_mod.normalize_path(path) == target:
+            return index
+    raise ValueError(
+        f"--primary 给的路径不在 --path 里 · --primary path is not among --path: {text}"
+    )
+
+
+def _print_project(project, paths: list) -> None:
+    """打印一个项目（含路径）· Print one project with its paths."""
+    print(f"  {'name':12s} {project.name}")
+    print(f"  {'id':12s} {project.id}")
+    print(f"  {'description':12s} {project.description}")
+    print(f"  {'created_by':12s} {project.created_by}")
+    print(f"  {'created_at':12s} {project.created_at}")
+    print(f"  {'paths':12s} {len(paths)}")
+    for path in paths:
+        mark = "*" if path.is_primary else " "
+        alias = f" @{path.name}" if path.name else ""
+        print(f"    {mark} {path.role:9s} {path.path}{alias}")
+    if not paths:
+        print("    (no paths)")
+
+
+def _handle_project(args) -> int:
+    """project 子命令 —— 建 / 列 / 看 / 加路径（**人用**，复用 ``flow/projects.py``）。
+
+    退出码 · Exit codes:
+      0 成功 / 1 未找到或执行失败（含重名 / 路径冲突，**未落库或未变更**）
+      / 2 参数非法（**未落库**）
+
+    ⚠️ 本入口**不再走审批** —— §13 裁定 2 管的是「**智能体**建项目需人类授权」；
+    人自己敲 CLI 就是他本人的授权（``created_by`` 记 ``cli:<OS user>``）。
+    """
+    from .flow import projects as project_mod
+
+    action = getattr(args, "project_action", None)
+    if action is None:
+        print(
+            "Error: missing project action (create|list|show|add-path)",
+            file=sys.stderr,
+        )
+        return 2
+
+    # ── list ──
+    if action == "list":
+        projects = project_mod.list_projects()
+        if not projects:
+            print("(no projects)")
+            return 0
+        for project in projects:
+            paths = project_mod.list_paths(project.id)
+            primary = next((p.path for p in paths if p.is_primary), "")
+            print(
+                f"  {project.name:20s} {project.id:20s} paths={len(paths):<3d} "
+                f"primary={primary or '—'}"
+            )
+            if project.description:
+                print(f"    {project.description}")
+        return 0
+
+    # ── show ──
+    if action == "show":
+        project = project_mod.get_project_opt(args.name)
+        if project is None:
+            print(f"Error: project not found: {args.name}", file=sys.stderr)
+            return 1
+        _print_project(project, project_mod.list_paths(project.id))
+        return 0
+
+    # ── create ──
+    if action == "create":
+        name = (args.name or "").strip()
+        if not name:
+            print("Error: 项目名不能为空 · project name is required", file=sys.stderr)
+            return 2
+        raw_paths = [p for p in (args.paths or []) if p and p.strip()]
+        if not raw_paths:
+            print(
+                "Error: 至少给一条 --path（绝对路径）· at least one --path is required"
+                " —— 不建空项目 · an empty project is not created",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            paths = [project_mod.normalize_path(p) for p in raw_paths]
+        except project_mod.ProjectError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if len(set(paths)) != len(paths):
+            print(
+                f"Error: --path 里有重复路径 · duplicate path: {paths}",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            primary_index = _resolve_primary_index(args.primary, paths)
+        except (ValueError, project_mod.ProjectError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        created_by = (args.created_by or "").strip() or _operator_identity()
+        try:
+            project = project_mod.create_project(
+                name=name,
+                description=args.description or "",
+                created_by=created_by,
+            )
+        except project_mod.ProjectError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        added, failed = [], []
+        for index, path in enumerate(paths):
+            role = (
+                project_mod.ROLE_PRIMARY if index == primary_index
+                else project_mod.ROLE_SECONDARY
+            )
+            try:
+                added.append(project_mod.add_path(project.id, path, role=role))
+            except project_mod.ProjectError as exc:
+                failed.append((path, str(exc)))
+
+        print(f"created project {project.name} ({project.id}) by {project.created_by}")
+        for row in added:
+            mark = "*" if row.is_primary else " "
+            print(f"  {mark} {row.role:9s} {row.path}")
+        for path, reason in failed:
+            # 项目已建、路径没挂上 ⇒ **如实说**（不静默吞），退出码 1
+            print(f"  ! {path}: {reason}", file=sys.stderr)
+        if failed:
+            print(
+                f"Error: {len(failed)} 条路径未挂上（项目已创建）· "
+                f"{len(failed)} path(s) failed (project exists)",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+
+    # ── add-path ──
+    if action == "add-path":
+        try:
+            row = project_mod.add_path(
+                args.name,
+                args.path,
+                name=args.alias or "",
+                role=project_mod.ROLE_PRIMARY if args.primary else project_mod.ROLE_SECONDARY,
+            )
+        except project_mod.ProjectNotFound as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except project_mod.ProjectError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(f"added path to {args.name}: {row.role} {row.path}")
+        return 0
+
+    print(f"Unknown project action: {action}", file=sys.stderr)
+    return 2
+
+
 def _handle_subcommand(args) -> int | None:
     """Handle subcommands that don't need the agent event loop.
 
@@ -502,6 +745,8 @@ def _handle_subcommand(args) -> int | None:
         return 0
     if args.command == "cron":
         return _handle_cron(args)
+    if args.command == "project":
+        return _handle_project(args)
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli

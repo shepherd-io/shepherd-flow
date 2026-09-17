@@ -31,7 +31,7 @@ from ..locales import LocaleManager
 # Granularity is per tool name: `cron` is multi-action and only `remove` is
 # approval-gated; including it also un-throttles read-only list/show status lines.
 # Visibility-only, no behaviour change — accepted.
-APPROVAL_TOOLS: frozenset[str] = frozenset({"story_delete", "cron"})
+APPROVAL_TOOLS: frozenset[str] = frozenset({"story_delete", "cron", "project_create"})
 
 # 查询类工具（db_query 形态）arg 预览正则 · Query-class arg preview regexes.
 # 目标表名提取优先级 · Target-table extraction priority:
@@ -78,6 +78,8 @@ TOOL_ICONS: dict[str, str] = {
     "kanban_link": "🔗",
     "story_create": "📋",
     "story_delete": "🗑️",
+    "project_create": "🏗️",
+    "project_list": "📁",
     "story_list": "📋",
     "story_view": "👁️",
     "story_bind": "🔗",

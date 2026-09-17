@@ -300,6 +300,10 @@ from shepherd.tools.cron_tool import (
     set_cron_remove_context,
     set_locale as cron_set_locale,
 )
+from shepherd.tools.project_tool import (
+    set_approval_deps as project_set_approval_deps,
+    set_project_context,
+)
 from shepherd.core.loop import set_locale as loop_set_locale
 from shepherd.gateway.flow_enforcer import (
     FlowEnforcer,
@@ -450,6 +454,9 @@ except Exception as _mig_err:
 set_approval_deps(approval_engine, feishu_approval_adapter)
 # Wire up cron_tool 移除审批依赖（同一条链路）· Inject approval deps for cron remove
 cron_set_approval_deps(approval_engine, feishu_approval_adapter)
+# Wire up project_create 审批依赖（§13 裁定 2：智能体建项目需人类授权）·
+# Inject approval deps for project creation（同一条链路：无通道 ⇒ 工具内即时拒绝）
+project_set_approval_deps(approval_engine, feishu_approval_adapter)
 # Wire up SelfGuard 审批依赖 + 流程模式 · Inject SelfGuard approval deps (docs/security/self-guard.md)
 from shepherd.security.self_guard import set_approval_deps as self_guard_set_approval_deps, set_flow_mode as self_guard_set_flow_mode
 self_guard_set_approval_deps(approval_engine, feishu_approval_adapter)
@@ -1821,6 +1828,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     set_delete_context(chat_id, PROFILE)
     # cron 移除审批也要当前会话上下文（授权卡发到本会话）
     set_cron_remove_context(chat_id, PROFILE)
+    # 建项目审批同款：授权卡发到当前会话；无会话时工具**即时拒绝**（不挂 TTL）
+    set_project_context(chat_id, PROFILE)
     # story_archive 工具也需要当前会话上下文（默认归档焦点 Story）
     story_archive_set_bind_context(chat_id, user_id)
     existing_story = _get_session_story(chat_id, user_id)
