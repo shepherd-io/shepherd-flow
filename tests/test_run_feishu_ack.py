@@ -13,10 +13,17 @@ run_feishu.py 模块级有重依赖（LLM / MemoryGate / WS Client），import �
 import ast
 import asyncio
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from shepherd.gateway.adapter_base import InboundMessage, SendResult
+from shepherd.gateway.delivery import (
+    DeliveryEngine,
+    KIND_FRAMEWORK_EVENT,
+    KIND_RESPONSE,
+    KIND_TOOL_PROGRESS,
+)
 
 RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
 SOURCE = RUN_FEISHU.read_text(encoding="utf-8")
@@ -46,10 +53,40 @@ def _fake_run_async(coro, *args, **kwargs):
     return asyncio.run(coro)
 
 
-_send_ack_text = _extract_function("_send_ack_text", {"_run_async": _fake_run_async})
+def _delivery_ns(extra: dict | None = None) -> dict:
+    """投递层统一入口命名空间（卡片 TASK-0014）· namespace for ``_deliver_out``.
+
+    出站收口后 ``_send_ack_text`` 不再直调 ``adapter.send_message``，而是经
+    ``_deliver_out``（kind ⇒ 形态）。这里把**真实**的 ``_deliver_out`` exec 进
+    命名空间 + 真 ``DeliveryEngine``，只在适配器边界用假适配器观测结果 ——
+    所以断言仍然是「回执文本真的发出去了」。
+    """
+    ns: dict = {
+        "print": print,
+        "Any": Any,
+        "_run_async": _fake_run_async,          # 同步执行（无线程池）
+        "DeliveryEngine": DeliveryEngine,
+        "_ADAPTER_UNSET": object(),
+        "_DELIVERY_ENGINE": DeliveryEngine(),
+        "KIND_FRAMEWORK_EVENT": KIND_FRAMEWORK_EVENT,
+        "KIND_TOOL_PROGRESS": KIND_TOOL_PROGRESS,
+        "KIND_RESPONSE": KIND_RESPONSE,
+    }
+    fn = next(
+        n for n in TREE.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_deliver_out"
+    )
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "<rf:_deliver_out>", "exec"), ns)
+    ns.update(extra or {})
+    return ns
+
+
+_DELIVERY_NS = _delivery_ns()
+
+_send_ack_text = _extract_function("_send_ack_text", _DELIVERY_NS)
 _ack_processing = _extract_function(
     "_ack_processing",
-    {"_run_async": _fake_run_async, "_send_ack_text": _send_ack_text},
+    {**_DELIVERY_NS, "_send_ack_text": _send_ack_text},
 )
 _ack_inbound_from_raw = _extract_function("_ack_inbound_from_raw")
 

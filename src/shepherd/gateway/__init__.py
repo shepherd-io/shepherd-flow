@@ -24,7 +24,15 @@ from shepherd.gateway.adapter_base import (
 from shepherd.gateway.feishu_adapter import FeishuAdapter
 from shepherd.gateway.cli_adapter import CLIAdapter
 from shepherd.gateway.markdown_compat import MarkdownCompat
-from shepherd.gateway.delivery import DeliveryEngine
+from shepherd.gateway.delivery import (
+    DeliveryEngine,
+    KIND_FRAMEWORK_EVENT,
+    KIND_TOOL_PROGRESS,
+    KIND_RESPONSE,
+    MSG_KINDS,
+    detect_markdown,
+    resolve_msg_type,
+)
 from shepherd.gateway.router import AgentRouter
 from shepherd.gateway.status import (
     StatusReporter,
@@ -70,6 +78,12 @@ __all__ = [
     "CLIAdapter",
     "MarkdownCompat",
     "DeliveryEngine",
+    "KIND_FRAMEWORK_EVENT",
+    "KIND_TOOL_PROGRESS",
+    "KIND_RESPONSE",
+    "MSG_KINDS",
+    "detect_markdown",
+    "resolve_msg_type",
     "AgentRouter",
     "GatewayCore",
     "SessionManager",

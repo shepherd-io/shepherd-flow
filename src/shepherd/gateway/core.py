@@ -31,7 +31,12 @@ from shepherd.gateway.adapter_base import (
     PlatformUser,
 )
 from shepherd.gateway.router import AgentRouter
-from shepherd.gateway.delivery import DeliveryEngine
+from shepherd.gateway.delivery import (
+    DeliveryEngine,
+    KIND_RESPONSE,
+    KIND_TOOL_PROGRESS,
+    detect_markdown as _detect_markdown,
+)
 from shepherd.gateway.markdown_compat import MarkdownCompat
 from shepherd.gateway.status import StatusReporter, NullStatusReporter, get_reporter
 from shepherd.origin import set_origin, resolve_origin, build_origin_injection
@@ -63,27 +68,11 @@ _NEW_ROOT_REASONS = frozenset(
     {END_REASON_MANUAL_NEW, END_REASON_STORY_SWITCH, END_REASON_MODEL_SUGGESTED}
 )
 
-# ── Markdown detection (Hermes-style) ──
+# ── Markdown detection ──
 # Auto-select msg_type "markdown" (post+md) vs "text" based on content.
-import re as _re
-
-_MD_HINT = _re.compile(
-    r"(^#{1,6}\s)|(^\s*[-*]\s)|(^\s*\d+\.\s)|(^\s*---+\s*$)|(```)|(`[^`\n]+`)|"
-    r"(\*\*[^*\n].+?\*\*)|(~~[^~\n].+?~~)|(<u>.+?</u>)|"
-    r"(\*[^*\n]+\*)|(\[[^\]]+\]\([^)]+\))|(^>\s)|"
-    # Markdown table: header row + separator row (Feishu post+md supports this as of 2026-06)
-    r"(^\|.*\|\n\|[-|: ]+\|)",
-    _re.MULTILINE,
-)
-
-
-def _detect_markdown(text: str) -> str:
-    """Return ``"markdown"`` if *text* contains Markdown syntax, else ``"text"``.
-
-    Hermes-style: match any of ~15 Markdown patterns — headings, lists,
-    code fences, links, bold/italic/strikethrough, blockquotes.
-    """
-    return "markdown" if _MD_HINT.search(text) else "text"
+# 🔴 形态判定已**下沉到投递层**（shepherd.gateway.delivery.resolve_msg_type /
+# detect_markdown，规范 design-message-visual-tiers-v1.0 §四）。此处保留同名
+# 别名：正则与判定行为**逐字不变**（Agent 回复正文路径零回归），既有引用照旧可用。
 
 
 # ── ✅ 完成前缀（v1.2：工具代码层是唯一注入来源；v1.3：首字符为符号即跳过）──
@@ -1923,6 +1912,7 @@ class GatewayCore:
             try:
                 await self.delivery.deliver(
                     self.adapter, msg.chat_id, gate_summary,
+                    kind=KIND_TOOL_PROGRESS,  # 过程信息（记了哪几条）⇒ text 灰字
                 )
             except Exception as exc:
                 logger.debug("Gate feedback delivery failed (non-critical): %s", exc)
@@ -1970,6 +1960,7 @@ class GatewayCore:
             try:
                 await self.delivery.deliver(
                     self.adapter, msg.chat_id, review_summary,
+                    kind=KIND_TOOL_PROGRESS,  # 过程信息（审查做了什么）⇒ text 灰字
                 )
             except Exception as exc:
                 logger.debug("Review feedback delivery failed (non-critical): %s", exc)
@@ -2256,9 +2247,9 @@ class GatewayCore:
                 result["response"] = _ensure_done_prefix(result["response"])
             # Auto-detect Markdown → use post+md (Hermes-style inline rendering)
             # Card/interactive is reserved for explicit scenarios (approvals, reports)
-            msg_type = _detect_markdown(result["response"])
+            # 形态由投递层按 kind 决定（response ⇒ 内容自动判定，行为与改动前逐字一致）
             send_results = await self.delivery.deliver(
-                self.adapter, msg.chat_id, result["response"], msg_type=msg_type
+                self.adapter, msg.chat_id, result["response"], kind=KIND_RESPONSE
             )
             failed = [r for r in send_results if not r.success]
             if failed:

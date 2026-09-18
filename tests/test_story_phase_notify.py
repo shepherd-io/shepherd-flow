@@ -302,10 +302,14 @@ class TestRunFeishuNotifyWiring:
         assert '"story.advance_all_done"' in sender_src
         assert '"story.completed"' in sender_src
 
-    def test_notify_async_non_blocking(self):
-        # 参考 _notify_story_auto_created：通过 _run_async 异步发送不阻塞主流程
+    def test_notify_goes_through_delivery_layer(self):
+        # 框架事件收口（消息视觉分层卡）：不再直调 adapter.send_message，
+        # 全部经投递层 _deliver_out，且显式声明 kind=framework_event
+        # （⇒ post+md；异步派发不阻塞主流程）
         sender_src = _function_source("_send_story_advance_notify")
-        assert "_run_async(adapter.send_message(chat_id, msg))" in sender_src
+        assert "send_message" not in sender_src
+        assert "_deliver_out(" in sender_src
+        assert "kind=KIND_FRAMEWORK_EVENT" in sender_src
 
     def test_reverse_lookup_session_story_map(self):
         reverse_src = _function_source("_chat_ids_for_story")

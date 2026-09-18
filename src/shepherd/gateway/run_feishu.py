@@ -277,8 +277,102 @@ def _build_story_context(story_id: str) -> str | None:
         f"- 解绑需求单: /new\n"
     )
 
+# ── 消息视觉分层：kind ⇒ 形态（设计 design-message-visual-tiers-v1.0）──
+from shepherd.gateway.delivery import (  # noqa: E402
+    DeliveryEngine,
+    KIND_FRAMEWORK_EVENT,
+    KIND_TOOL_PROGRESS,
+    KIND_RESPONSE,
+)
+
 # ── Wire components ────────────────────────────
 adapter = FeishuAdapter(app_id=APP_ID, app_secret=APP_SECRET)
+
+# ── 出站投递统一入口 · Single outbound delivery entry ──────────────────────
+# 设计：design-message-visual-tiers-v1.0 §四 —— **所有出站消息经由投递层**，
+# 形态由 ``kind`` 决定（框架事件 post+md ／ 工具进度 text ／ 回复按内容自动），
+# **调用方不自己选 msg_type**。
+# 🔴 本文件里**不得**再出现 ``*.send_message(...)`` 直调（源码级 AST 断言见
+# tests/test_message_visual_tiers.py）；唯一出站路径就是下面两个函数：
+#   ``_deliver_out``       同步调用方（内部 _run_async，不阻塞调用线程）
+#   ``_deliver_out_async`` 已在事件循环里的调用方（Flute 回包等）
+# 收口的意义：渲染选择 / 降级 / 审计 / Outbound Guard **不再被绕过**。
+# 唯一已知例外：``_send_home_channel_text``（关停通知，进程退出期的裸 HTTP，
+# 不走适配器 —— 见该函数注释）。
+_DELIVERY_AUDIT: Any = None
+
+
+def _delivery_audit(kind: str, target: str, text: str) -> None:
+    """出站 ``kind`` 落 audit（懒建审计器，失败静默）· Audit sink for outbound tiers.
+
+    只有**框架事件**（系统决策）进审计 —— 工具进度/回复是过程噪音，不进。
+    对齐 ``_interrupt_audit`` 的懒建模式：正常路径零 DB 开销。
+    """
+    if kind != KIND_FRAMEWORK_EVENT:
+        return
+    global _DELIVERY_AUDIT
+    if _DELIVERY_AUDIT is None:
+        try:
+            from shepherd.security.audit import create_audit_logger
+
+            _DELIVERY_AUDIT = create_audit_logger()
+        except Exception as exc:
+            print(f"[delivery] ⚠️ audit init failed: {exc}", flush=True)
+            return
+    try:
+        _DELIVERY_AUDIT.log_decision(
+            session_id=target or "gateway:delivery",
+            decision_type="delivery_kind",
+            summary=f"kind={kind} · target={target} · chars={len(text or '')}",
+            context_snapshot=(text or "")[:500],
+        )
+    except Exception as exc:
+        print(f"[delivery] ⚠️ audit log failed: {exc}", flush=True)
+
+
+#: 投递引擎（同一入口：形态判定 + 分段 + 重试）· Shared DeliveryEngine.
+_DELIVERY_ENGINE = DeliveryEngine(audit_fn=_delivery_audit)
+
+#: 「未传适配器」哨兵（区分「没传」与「显式传 None」）
+_ADAPTER_UNSET = object()
+
+
+def _deliver_out(
+    chat_id: str,
+    text: str,
+    *,
+    kind: str = KIND_RESPONSE,
+    adapter: Any = _ADAPTER_UNSET,
+) -> None:
+    """**所有出站消息的唯一入口**（与 Agent 回复同一投递层）· Sole outbound path.
+
+    - ``kind``：``framework_event`` / ``tool_progress`` / ``response``
+      —— **形态由投递层决定**，调用方不自己选 ``msg_type``。
+    - ``adapter`` 省略 ⇒ 走模块级 ``adapter``（飞书）；Flute 等平台显式传入。
+    - 异步派发（不阻塞调用线程），失败只打印不抛出：与历史
+      ``_run_async(adapter.send_message(...))`` 直调语义逐字一致。
+    """
+    if not chat_id or not text:
+        return
+    via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
+    try:
+        _run_async(_DELIVERY_ENGINE.deliver(via, chat_id, text, kind=kind))
+    except Exception as exc:
+        print(f"[delivery] ⚠️ outbound failed (kind={kind}, chat={chat_id}): {exc}", flush=True)
+
+
+async def _deliver_out_async(
+    chat_id: str,
+    text: str,
+    *,
+    kind: str = KIND_RESPONSE,
+    adapter: Any = _ADAPTER_UNSET,
+) -> list:
+    """异步版投递入口（调用方已在事件循环里，如 Flute SSE 回包）· Async variant."""
+    if not chat_id or not text:
+        return []
+    via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
+    return await _DELIVERY_ENGINE.deliver(via, chat_id, text, kind=kind)
 
 # Wire up story_bind callbacks
 from shepherd.tools.story_bind import set_bind_callbacks
@@ -429,7 +523,8 @@ def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
             )
             return
         for chat_id in _chat_ids_for_story(story_id):
-            _run_async(adapter.send_message(chat_id, msg))
+            # 框架事件：推进 / 推进被拒（系统决策）⇒ post + md
+            _deliver_out(chat_id, msg, kind=KIND_FRAMEWORK_EVENT)
     except Exception as exc:
         print(f"[story-notify] failed (kind={kind}, story={story_id}): {exc}", flush=True)
 
@@ -444,6 +539,10 @@ from shepherd.approval.adapters import FeishuApprovalAdapter
 
 approval_engine = ApprovalEngine()
 # locale 与 reporter 对齐（当前硬编码 zh）· aligned with reporter locale
+# ⚠️ 已知例外（**卡片**形态）：审批适配器需要 ``msg_type="interactive"``（交互卡片），
+# 不在「框架事件 post+md / 工具进度 text / 回复自动」三类里 ⇒ 这里只把
+# ``adapter.send_message`` 作为**函数引用**交给适配器，不构成消息直调；
+# 卡片路径的渲染/降级由审批适配器自己负责（暂未纳入投递层）。
 feishu_approval_adapter = FeishuApprovalAdapter(adapter.send_message, locale="zh")
 # 幂等迁移：story_approvals → approval_requests（action='story.delete'）
 try:
@@ -802,16 +901,43 @@ def _ensure_and_bind(text: str, user_id: str, chat_id: str, flow_name: str = "")
 def _notify_story_auto_created(chat_id: str, story_id: str) -> None:
     """自动新建 Story 后框架层第一时间发消息告知用户 · Notify user on auto-created story.
 
+    **框架事件**（系统决策产生持久对象变更）⇒ 走投递层 ``kind=framework_event``
+    ⇒ ``post`` + ``md``，与工具进度（灰字 text）视觉分层。
+
+    文案按规范 §三 补齐**四要素**：
+    ① 发生了什么（已自动创建需求）② 关键事实（名称 / 流程 / 阶段数）
+    ③ ⚠️ 影响（**已接管本会话焦点**）④ 你可以（决策点 ＋ **撤销入口**）。
+
     不依赖 agent 自觉；异步发送不阻塞主流程。
     仅自动新建触发；复用 existing / confirm 场景由调用方控制不调用本函数。
     """
+    title = "未命名需求"
+    flow_line = ""
     try:
         story = flow_db.get_story(story_id)
-        title = story.title if story else "未命名需求"
+        if story is not None and story.title:
+            title = story.title
+        # 关键事实：流程名 + 阶段数（低置信路径只建裸容器 ⇒ 如实说「未绑定」）
+        flow_name = (story.flow if story is not None else "") or ""
+        if not flow_name:
+            flow_line = reporter.locales.t("story.auto_created_no_flow")
+        else:
+            try:
+                phase_count = len(flow_db.get_story_phases(story_id))
+            except Exception:
+                phase_count = 0
+            flow_line = reporter.locales.t(
+                "story.auto_created_flow", flow=flow_name, phases=phase_count
+            )
     except Exception:
-        title = "未命名需求"
-    msg = reporter.locales.t("story.auto_created", title=title, story_id=story_id)
-    _run_async(adapter.send_message(chat_id, msg))
+        pass
+    msg = reporter.locales.t(
+        "story.auto_created",
+        title=title,
+        story_id=story_id,
+        flow_line=flow_line,
+    )
+    _deliver_out(chat_id, msg, kind=KIND_FRAMEWORK_EVENT)
 
 
 def _build_story_confirm_prompt(current_story_id: str, new_flow: str) -> str:
@@ -989,13 +1115,13 @@ def _run_async(coro, timeout=30, heartbeat_chat_id=None, heartbeat_adapter=None)
             if time.time() - _last_activity < 120:
                 continue
             elapsed = int((time.time() - start_time) / 60)
-            try:
-                asyncio.run(heartbeat_adapter.send_message(
-                    heartbeat_chat_id,
-                    f"⏳ 处理中… {elapsed} 分钟"
-                ))
-            except Exception:
-                pass
+            # 工具进度：心跳「处理中…」保持 text 灰字（不升级形态）
+            _deliver_out(
+                heartbeat_chat_id,
+                f"⏳ 处理中… {elapsed} 分钟",
+                kind=KIND_TOOL_PROGRESS,
+                adapter=heartbeat_adapter,
+            )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         if heartbeat_chat_id and heartbeat_adapter:
@@ -1014,9 +1140,17 @@ def _run_async(coro, timeout=30, heartbeat_chat_id=None, heartbeat_adapter=None)
 #   （任何失败场景用户都有「已收到」反馈）。
 # mode=text：始终发文本（旧行为）；mode=none：静默。
 def _send_ack_text(adapter, chat_id, t_fn) -> None:
-    """发送文本降级回执（commands.processing），失败静默。"""
+    """发送文本降级回执（commands.processing），失败静默。
+
+    经投递层出站（``kind=tool_progress`` ⇒ 保持 text 灰字，不升级形态）。
+    """
     try:
-        _run_async(adapter.send_message(chat_id, t_fn("commands.processing")))
+        _deliver_out(
+            chat_id,
+            t_fn("commands.processing"),
+            kind=KIND_TOOL_PROGRESS,
+            adapter=adapter,
+        )
     except Exception:
         pass
 
@@ -1238,7 +1372,8 @@ def _handle_card_action(raw: dict) -> dict | None:
 
     # Send confirmation message
     if target_chat:
-        _run_async(adapter.send_message(target_chat, msg, msg_type="markdown"))
+        # 框架事件：Story 删除审批已决议（持久状态变更）⇒ post + md
+        _deliver_out(target_chat, msg, kind=KIND_FRAMEWORK_EVENT)
     return None
 
 
@@ -1791,7 +1926,7 @@ def _send_busy_ack(chat_id: str, text: str) -> None:
 
     def _target() -> None:
         try:
-            _run_async(adapter.send_message(chat_id, text))
+            _deliver_out(chat_id, text, kind=KIND_TOOL_PROGRESS)
         except Exception as exc:
             print(f"[steer] ⚠️ busy ack send failed: {exc}", flush=True)
 
@@ -2131,7 +2266,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 msg_parts.append("")
                 msg_parts.append(t("commands.new_session_story_unbound", story_id=old_story))
 
-            _run_async(adapter.send_message(chat_id, "\n".join(msg_parts)))
+            _deliver_out(chat_id, "\n".join(msg_parts), kind=KIND_RESPONSE)
         _mark_processed(message_id)
         return
 
@@ -2147,36 +2282,43 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 ensure_schema()
                 story = get_story_opt(target_id)
                 if story is None:
-                    _run_async(adapter.send_message(chat_id, t("commands.story_not_found", id=target_id)))
+                    _deliver_out(chat_id, t("commands.story_not_found", id=target_id), kind=KIND_RESPONSE)
                 elif story.status == "archived":
                     # archived → reopen（archived → in_progress）+ 重新绑定焦点
                     reopened = reopen_story(target_id)
                     if reopened:
                         _bind_session_story(chat_id, user_id, target_id)
-                        _run_async(adapter.send_message(
+                        # 框架事件：archived → in_progress + 重新绑定焦点
+                        _deliver_out(
                             chat_id,
-                            t("commands.story_reopened", title=story.title, id=target_id)
-                        ))
+                            t("commands.story_reopened", title=story.title, id=target_id),
+                            kind=KIND_FRAMEWORK_EVENT,
+                        )
                     else:
-                        _run_async(adapter.send_message(
+                        _deliver_out(
                             chat_id,
-                            t("commands.story_invalid", id=target_id, error="reopen failed")
-                        ))
+                            t("commands.story_invalid", id=target_id, error="reopen failed"),
+                            kind=KIND_RESPONSE,
+                        )
                 elif story.status == "done":
                     # done → 回顾模式：绑定焦点（可复盘/补充，焦点保持）
                     _bind_session_story(chat_id, user_id, target_id)
-                    _run_async(adapter.send_message(
+                    # 框架事件：接管本会话焦点（done 回顾模式）
+                    _deliver_out(
                         chat_id,
-                        t("commands.story_resumed_done", title=story.title, id=target_id)
-                    ))
+                        t("commands.story_resumed_done", title=story.title, id=target_id),
+                        kind=KIND_FRAMEWORK_EVENT,
+                    )
                 else:
                     _bind_session_story(chat_id, user_id, target_id)
-                    _run_async(adapter.send_message(
+                    # 框架事件：绑定/接管本会话焦点
+                    _deliver_out(
                         chat_id,
-                        t("commands.story_bound", title=story.title, id=target_id, status=story.status)
-                    ))
+                        t("commands.story_bound", title=story.title, id=target_id, status=story.status),
+                        kind=KIND_FRAMEWORK_EVENT,
+                    )
             except Exception as e:
-                _run_async(adapter.send_message(chat_id, t("commands.story_invalid", id=target_id, error=str(e))))
+                _deliver_out(chat_id, t("commands.story_invalid", id=target_id, error=str(e)), kind=KIND_RESPONSE)
         else:
             # List user's active Stories (from DB — excludes done + archived)
             try:
@@ -2194,11 +2336,11 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                     lines = [t("commands.story_list_header"), ""]
                     for r in rows:
                         lines.append(f"- `{r['id']}` — {r['title']} [{r['status']}]")
-                    _run_async(adapter.send_message(chat_id, "\n".join(lines)))
+                    _deliver_out(chat_id, "\n".join(lines), kind=KIND_RESPONSE)
                 else:
-                    _run_async(adapter.send_message(chat_id, t("commands.story_list_empty")))
+                    _deliver_out(chat_id, t("commands.story_list_empty"), kind=KIND_RESPONSE)
             except Exception as e:
-                _run_async(adapter.send_message(chat_id, t("commands.story_query_failed", error=str(e))))
+                _deliver_out(chat_id, t("commands.story_query_failed", error=str(e)), kind=KIND_RESPONSE)
         _mark_processed(message_id)
         return
 
@@ -2209,19 +2351,20 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         parts = text.strip().split()
         target_id = parts[1] if len(parts) >= 2 else _get_session_story(chat_id, user_id)
         if not target_id:
-            _run_async(adapter.send_message(chat_id, t("commands.archive_no_focus")))
+            _deliver_out(chat_id, t("commands.archive_no_focus"), kind=KIND_RESPONSE)
         else:
             try:
                 from shepherd.flow.db import get_story_opt, ensure_schema, archive_story
                 ensure_schema()
                 story = get_story_opt(target_id)
                 if story is None:
-                    _run_async(adapter.send_message(chat_id, t("commands.story_not_found", id=target_id)))
+                    _deliver_out(chat_id, t("commands.story_not_found", id=target_id), kind=KIND_RESPONSE)
                 elif story.status == "archived":
-                    _run_async(adapter.send_message(
+                    _deliver_out(
                         chat_id,
-                        t("commands.archive_already", title=story.title, id=target_id)
-                    ))
+                        t("commands.archive_already", title=story.title, id=target_id),
+                        kind=KIND_RESPONSE,
+                    )
                 else:
                     archived = archive_story(target_id)
                     if archived:
@@ -2229,17 +2372,20 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                         current = _get_session_story(chat_id, user_id)
                         if current == target_id:
                             _unbind_session_story(chat_id, user_id)
-                        _run_async(adapter.send_message(
+                        # 框架事件：Story 归档（终结话题 —— 生命周期通知族）
+                        _deliver_out(
                             chat_id,
-                            t("commands.archive_done", title=story.title, id=target_id)
-                        ))
+                            t("commands.archive_done", title=story.title, id=target_id),
+                            kind=KIND_FRAMEWORK_EVENT,
+                        )
                     else:
-                        _run_async(adapter.send_message(
+                        _deliver_out(
                             chat_id,
-                            t("commands.story_invalid", id=target_id, error="archive failed")
-                        ))
+                            t("commands.story_invalid", id=target_id, error="archive failed"),
+                            kind=KIND_RESPONSE,
+                        )
             except Exception as e:
-                _run_async(adapter.send_message(chat_id, t("commands.story_invalid", id=target_id, error=str(e))))
+                _deliver_out(chat_id, t("commands.story_invalid", id=target_id, error=str(e)), kind=KIND_RESPONSE)
         _mark_processed(message_id)
         return
 
@@ -2250,10 +2396,10 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             cmd = text.strip().split()
             if len(cmd) >= 2 and cmd[1] == "off":
                 reporter.show_tools = False
-                _run_async(adapter.send_message(chat_id, t("commands.tools_off")))
+                _deliver_out(chat_id, t("commands.tools_off"), kind=KIND_RESPONSE)
             else:
                 reporter.show_tools = True
-                _run_async(adapter.send_message(chat_id, t("commands.tools_on")))
+                _deliver_out(chat_id, t("commands.tools_on"), kind=KIND_RESPONSE)
         _mark_processed(message_id)
         return
 
@@ -2268,7 +2414,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
             # Update in-memory config so shutdown notification uses new home channel immediately
             _profile_config.setdefault("deployment", {}).setdefault("home_channel", {})["feishu_chat_id"] = chat_id
-            _run_async(adapter.send_message(chat_id, reporter.locales.t("commands.home_channel_set", chat_id=chat_id)))
+            _deliver_out(chat_id, reporter.locales.t("commands.home_channel_set", chat_id=chat_id), kind=KIND_RESPONSE)
             print(f"[homechannel] set to {chat_id} for profile {PROFILE}", flush=True)
         _mark_processed(message_id)
         return
@@ -2492,10 +2638,11 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         if not has_response and results:
             # Agent 正常跑完但 response 为空（非时间超时）→ 明确告知，避免与「硬超时」混淆
             try:
-                _run_async(adapter.send_message(
+                _deliver_out(
                     chat_id,
-                    reporter.locales.t("commands.empty_response")
-                ))
+                    reporter.locales.t("commands.empty_response"),
+                    kind=KIND_RESPONSE,
+                )
             except Exception:
                 pass
         # ── C 档：本次任务的中断结局（有请求才发第二条回执）──
@@ -2506,14 +2653,16 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         _ioutcome = _interrupt_outcome()
         if _ioutcome:
             try:
-                _run_async(adapter.send_message(
+                # 工具进度：中断结局提示（短暂提示、不改变持久状态）⇒ 保持 text
+                _deliver_out(
                     chat_id,
                     reporter.locales.t(
                         "commands.interrupted_partial"
                         if _ioutcome == "honored"
                         else "commands.interrupt_too_late"
                     ),
-                ))
+                    kind=KIND_TOOL_PROGRESS,
+                )
             except Exception:
                 pass
         # 处理完成（无论有无 response）→ 标记 seen + 落 DB，防重启后飞书重投重复处理
@@ -2524,10 +2673,12 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         print(f"Gateway hard timeout after {_gw_timeout}s", flush=True)
         _in_flight_message_ids.discard(_dedup_key)
         try:
-            _run_async(adapter.send_message(
+            # 工具进度：硬超时提示（过程信息）⇒ 保持 text
+            _deliver_out(
                 chat_id,
-                reporter.locales.t("commands.hard_timeout", seconds=_gw_timeout)
-            ))
+                reporter.locales.t("commands.hard_timeout", seconds=_gw_timeout),
+                kind=KIND_TOOL_PROGRESS,
+            )
         except Exception:
             pass
         # 补 complete(failure)：清理可能悬挂的 Typing reaction。
@@ -2601,7 +2752,7 @@ def on_msg(data):
     if _shutting_down:
         chat_id = raw.get("event", {}).get("message", {}).get("chat_id", "")
         if chat_id:
-            _run_async(adapter.send_message(chat_id, reporter.locales.t("commands.busy_shutting_down")))
+            _deliver_out(chat_id, reporter.locales.t("commands.busy_shutting_down"), kind=KIND_TOOL_PROGRESS)
         return
 
     chat_id = raw.get("event", {}).get("message", {}).get("chat_id", "")
@@ -2645,6 +2796,11 @@ def _send_home_channel_text(text: str) -> None:
 
     统一的「取 tenant_access_token → 发消息」实现（/restart 与关停通知共用；
     历史重复清理 · dedup refactor）。任何一步失败都静默吞掉，与调用方语义一致。
+
+    ⚠️ **投递层唯一例外**（刻意保留）：这是**进程退出期**（daemon 线程 + 3 秒后
+    ``os._exit``）的关停通知，走裸 HTTP 而不是异步适配器 —— 没有事件循环、也
+    来不及等 ``_run_async`` 的线程池。形态固定为 ``text``（工具进度一类），
+    与「网关正在关闭」的短暂状态提示语义一致。
     """
     try:
         hc = _profile_config.get('deployment', {}).get('home_channel', {}).get('feishu_chat_id', '')
@@ -2769,8 +2925,10 @@ if _flute_enabled:
                         )
                         continue
                     # Send via flute adapter — await directly in the SSE event loop
-                    await flute_adapter.send_message(
-                        inbound_msg.chat_id, response_text
+                    # （同一投递层，仅适配器不同：kind 决定形态）
+                    await _deliver_out_async(
+                        inbound_msg.chat_id, response_text,
+                        kind=KIND_RESPONSE, adapter=flute_adapter,
                     )
                     print(f"[flute] Response sent to #{inbound_msg.chat_id}: {response_text[:80]}...", flush=True)
         except Exception as e:

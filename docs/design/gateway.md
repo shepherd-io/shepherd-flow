@@ -103,8 +103,27 @@
 - **`SessionManager`** — 会话生命周期：按 `user_id + chat_id` 复用近期活跃会话，超时或显式结束则封存；会话封存触发记忆层的入库判断
 - **`AgentRouter`** — 消息归属判定：独立部署直接返回本进程 profile；共享部署按提及列表或用户绑定选择目标 profile
 - **`ContextAssembler`** — 上下文装配：人格基底 + 技能索引/注入 + 记忆注入 + 最近对话 + 工具定义 + 输出规范，受 Token 预算约束（见[会话与记忆](session-and-memory.md)🚧）
-- **`DeliveryEngine`** — 投递：按内容类型（纯文本 / Markdown 富文本）选择发送方式，必要时分段，记录投递结果
+- **`DeliveryEngine`** — 投递：按**消息分层 `kind`** 决定形态（`framework_event` ⇒ post+md ／ `tool_progress` ⇒ text ／ `response` ⇒ 按内容自动），必要时分段，记录投递结果并落 `kind` 审计
 - **`MarkdownCompat`** — 输出兼容检查：检测回复中的平台不支持语法（如表格）并给出告警
+
+### 4.1 消息形态分层（`kind` ⇒ 形态）
+
+出站只有一条路：**所有消息经投递层**，形态由 `kind` 决定（调用方**不自己选** `msg_type`）。
+规范：`design-message-visual-tiers-v1.0`（§二/§三/§四）。
+
+| 层 | 定义 | 形态 |
+|---|---|---|
+| `framework_event` | **系统决策**导致的持久对象变更（建/绑/推进/归档 Story…） | `post` + `md`（高辨识） |
+| `tool_progress` | 运行中的**过程**信息（📁 项目: ／ 💻 终端: ／ ⏳ 处理中…） | `text`（**不升级**） |
+| `response` | Agent 回复正文 | 按内容自动（`detect_markdown`） |
+
+判据：**「它改变了系统的持久状态吗？」** 是 ⇒ 框架事件；否 ⇒ 工具进度。
+短暂但**要求用户回应**的提示（审批卡、确认反问）按框架事件处理。
+
+- 框架事件文案固定**四要素**：发生了什么 ＋ 关键事实 ＋ ⚠️ 影响（是否接管会话焦点）＋ 你可以（决策点 ＋ **撤销入口**）
+- 🔴 **禁止 Markdown 表格**（`|` 在飞书会被降级 ⇒ 全篇格式丢失）
+- 已声明的例外：关停通知（进程退出期裸 HTTP）与审批卡（`interactive`，不进三类）
+- 源码级约束：`run_feishu.py` 内**不得**出现 `*.send_message(...)` 直调，见 `tests/test_message_visual_tiers.py`
 
 ---
 

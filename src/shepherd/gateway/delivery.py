@@ -3,14 +3,27 @@
 Wraps platform adapters' send_message with exponential backoff retry
 and automatic long-message segmentation.
 
-Design: docs/design/gateway.md
+**消息形态分层**（设计：``design-message-visual-tiers-v1.0`` §二/§三/§四）：
+出站消息按 ``kind`` 分三层，**形态由 kind 决定**（调用方不自己选 ``msg_type``）：
+
+- ``framework_event`` —— 系统决策导致的持久对象变更（建/绑/推进/归档 Story…）
+  ⇒ ``post`` + ``md``（高辨识）
+- ``tool_progress``   —— 运行中的过程信息（📁 项目: / 💻 终端: / ⏳ 处理中…）
+  ⇒ ``text``（**不升级**：过程信息做醒目 = 噪音²，反而淹没事件）
+- ``response``        —— Agent 回复 ⇒ 按内容自动（``detect_markdown``）
+
+判据：**「它改变了系统的持久状态吗？」** 是 ⇒ 框架事件 ｜ 否 ⇒ 工具进度。
+（短暂但重要、且**要求用户回应**的提示 —— 如审批卡/确认反问 —— 按框架事件处理。）
+
+Design: docs/design/gateway.md, design-message-visual-tiers-v1.0
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
+import re as _re
+from typing import Callable, Optional
 
 from shepherd.gateway.adapter_base import PlatformAdapter, SendResult
 
@@ -18,6 +31,66 @@ logger = logging.getLogger(__name__)
 
 # Feishu text message practical length limit (characters).
 MAX_MSG_LEN = 15000
+
+# ── 消息形态分层 · Message visual tiers ────────────────────────────────
+#: 框架事件（系统决策产生的持久对象变更）⇒ post + md
+KIND_FRAMEWORK_EVENT = "framework_event"
+#: 工具进度（运行中的过程信息）⇒ text（保持轻量，不升级形态）
+KIND_TOOL_PROGRESS = "tool_progress"
+#: Agent 回复 ⇒ 按内容自动（同上，现状已正确，不变）
+KIND_RESPONSE = "response"
+
+#: 合法 kind 集合（审计/校验用）· The three declared tiers.
+MSG_KINDS = (KIND_FRAMEWORK_EVENT, KIND_TOOL_PROGRESS, KIND_RESPONSE)
+
+#: kind → 固定形态（框架事件 / 工具进度各一种；回复按内容自动 ⇒ 不在表内）
+_KIND_FIXED_MSG_TYPE = {
+    KIND_FRAMEWORK_EVENT: "markdown",   # Feishu post+md
+    KIND_TOOL_PROGRESS: "text",
+}
+
+# ── Markdown detection (Hermes-style) ──
+# Auto-select msg_type "markdown" (post+md) vs "text" based on content.
+# 形态判定属**投递层**职责：从 gateway/core.py 平移至此（正则与行为逐字不变）。
+
+_MD_HINT = _re.compile(
+    r"(^#{1,6}\s)|(^\s*[-*]\s)|(^\s*\d+\.\s)|(^\s*---+\s*$)|(```)|(`[^`\n]+`)"
+    r"|(\*\*[^*\n].+?\*\*)|(~~[^~\n].+?~~)|(<u>.+?</u>)"
+    r"|(\*[^*\n]+\*)|(\[[^\]]+\]\([^)]+\))|(^>\s)"
+    # Markdown table: header row + separator row (Feishu post+md supports this as of 2026-06)
+    r"|(^\|.*\|\n\|[-|: ]+\|)",
+    _re.MULTILINE,
+)
+
+
+def detect_markdown(text: str) -> str:
+    """Return ``"markdown"`` if *text* contains Markdown syntax, else ``"text"``.
+
+    Hermes-style: match any of ~15 Markdown patterns — headings, lists,
+    code fences, links, bold/italic/strikethrough, blockquotes.
+    """
+    return "markdown" if _MD_HINT.search(text) else "text"
+
+
+#: 旧名兼容（原 ``shepherd.gateway.core._detect_markdown`` 的调用方仍可用）
+_detect_markdown = detect_markdown
+
+
+def resolve_msg_type(kind: str, content: str = "") -> str:
+    """``kind`` ⇒ 出站形态（**调用方不自己选 msg_type**）· Kind → message type.
+
+    - ``framework_event`` → ``"markdown"``（飞书 post + md）
+    - ``tool_progress``   → ``"text"``（灰字轻量，不升级）
+    - ``response``        → 按内容自动（:func:`detect_markdown`，现状不变）
+
+    未知 kind 按 ``response`` 处理（并告警），绝不因形态问题丢消息。
+    """
+    if kind in _KIND_FIXED_MSG_TYPE:
+        return _KIND_FIXED_MSG_TYPE[kind]
+    if kind != KIND_RESPONSE:
+        logger.warning("DeliveryEngine: unknown kind=%r → fallback to response", kind)
+    return detect_markdown(content)
+
 
 
 class DeliveryEngine:
@@ -32,18 +105,32 @@ class DeliveryEngine:
 
         engine = DeliveryEngine()
         result = await engine.deliver(adapter, "oc_chat_id", "Hello!")
+
+    ``kind`` 决定形态（推荐每次显式声明）::
+
+        await engine.deliver(adapter, chat, text, kind=KIND_FRAMEWORK_EVENT)
     """
 
-    def __init__(self, max_len: int = MAX_MSG_LEN, max_retries: int = 3):
+    def __init__(
+        self,
+        max_len: int = MAX_MSG_LEN,
+        max_retries: int = 3,
+        audit_fn: Optional[Callable[[str, str, str], None]] = None,
+    ):
         self.max_len = max_len
         self.max_retries = max_retries
+        #: 可选审计落点 ``audit_fn(kind, target, content)`` —— 由调用方注入
+        #: （网关侧注入懒建 sink；不注入则只落 logger）。审计失败**绝不影响投递**。
+        self.audit_fn = audit_fn
 
     async def deliver(
         self,
         adapter: PlatformAdapter,
         target: str,
         content: str,
-        msg_type: str = "text",
+        msg_type: "Optional[str]" = None,
+        *,
+        kind: str = KIND_RESPONSE,
     ) -> list[SendResult]:
         """Deliver a message to *target* via *adapter*.
 
@@ -53,11 +140,20 @@ class DeliveryEngine:
             adapter: The platform adapter to use.
             target: Chat or user identifier.
             content: Message text.
-            msg_type: ``'text'`` or ``'post'``.
+            kind: 消息分层 —— ``framework_event`` / ``tool_progress`` / ``response``。
+                **形态由 kind 决定**（调用方不自己选 msg_type）：
+                框架事件 ⇒ post+md ｜ 工具进度 ⇒ text ｜ 回复 ⇒ 按内容自动。
+            msg_type: 旧参数，**仅兼容**（显式给出时优先 —— 供审批卡等
+                非三类形态使用）；新调用方一律用 ``kind``。
 
         Returns:
             A list of ``SendResult``, one per segment sent.
         """
+        effective_msg_type = (
+            msg_type if msg_type is not None else resolve_msg_type(kind, content)
+        )
+        self._note_kind(kind, effective_msg_type, target, content)
+
         segments = self._segment(content)
         results: list[SendResult] = []
 
@@ -71,7 +167,7 @@ class DeliveryEngine:
                     seg_text = f"{segment}\n(未完待续...)"
 
             result = await self._send_with_retry(
-                adapter, target, seg_text, msg_type
+                adapter, target, seg_text, effective_msg_type
             )
             results.append(result)
 
@@ -82,6 +178,26 @@ class DeliveryEngine:
                 )
 
         return results
+
+    def _note_kind(
+        self, kind: str, msg_type: str, target: str, content: str
+    ) -> None:
+        """``kind`` 落审计/日志（失败静默）· Record the tier decision.
+
+        设计 §四：``kind`` **可审计**（规范靠参数可执行，不靠人记）。
+        ``audit_fn`` 由调用方注入（网关侧是懒建审计器）；未注入时只落
+        ``logger.info``。任何失败都不得影响投递本身。
+        """
+        logger.info(
+            "DeliveryEngine: kind=%s → msg_type=%s target=%s chars=%d",
+            kind, msg_type, target, len(content or ""),
+        )
+        if self.audit_fn is None:
+            return
+        try:
+            self.audit_fn(kind, target, content or "")
+        except Exception as exc:  # noqa: BLE001 - 审计绝不影响投递
+            logger.debug("DeliveryEngine: audit hook failed: %s", exc)
 
     async def _send_with_retry(
         self,

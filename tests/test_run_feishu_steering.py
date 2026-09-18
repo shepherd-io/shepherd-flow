@@ -26,10 +26,18 @@ import threading
 import time
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from shepherd.core.loop import INTERRUPT_FRESHNESS_SECONDS as _INTERRUPT_FRESHNESS_SECONDS
+from shepherd.gateway.adapter_base import SendResult
+from shepherd.gateway.delivery import (
+    DeliveryEngine,
+    KIND_FRAMEWORK_EVENT,
+    KIND_RESPONSE,
+    KIND_TOOL_PROGRESS,
+)
 from shepherd.gateway.feishu_adapter import (
     _build_mentions_map,
     _extract_text_from_content,
@@ -146,6 +154,14 @@ def _build_ns(*, ack=None, start_worker=None) -> dict:
         "_mark_processed": lambda mid: marked.append(mid),
         "reporter": types.SimpleNamespace(locales=LocaleManager("zh")),
         "_process_message": lambda *a, **kw: None,
+        # ── 投递层统一入口（消息视觉分层卡）：出站收口，回执经 _deliver_out ──
+        "Any": Any,
+        "DeliveryEngine": DeliveryEngine,
+        "KIND_FRAMEWORK_EVENT": KIND_FRAMEWORK_EVENT,
+        "KIND_TOOL_PROGRESS": KIND_TOOL_PROGRESS,
+        "KIND_RESPONSE": KIND_RESPONSE,
+        "_ADAPTER_UNSET": object(),
+        "_DELIVERY_ENGINE": DeliveryEngine(),
     }
     for _name in _INTERRUPT_CONSTS:
         ns[_name] = _const(_name)
@@ -162,6 +178,11 @@ def _build_ns(*, ack=None, start_worker=None) -> dict:
     exec(compile(_ack_mod, f"<rf:{_ACK_FUNC}>", "exec"), ns)
     ns["_real_send_busy_ack"] = ns[_ACK_FUNC]
     ns[_ACK_FUNC] = ack if ack is not None else _AckSink()
+    # 出站统一入口（真实现）：`_send_busy_ack` 经它出站，kind ⇒ 形态由投递层定
+    _do = next(
+        n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "_deliver_out"
+    )
+    exec(compile(ast.Module(body=[_do], type_ignores=[]), "<rf:_deliver_out>", "exec"), ns)
     return ns
 
 
@@ -476,8 +497,10 @@ class TestWorkerLoopWiring:
         """回执异步派发：`_submit_msg` 不等待发送（ws 事件循环绝不被阻塞）。"""
         sent: list[tuple[str, str]] = []
 
-        async def _send(chat_id, text):
+        async def _send(chat_id, text, msg_type="text"):
+            # 适配器契约：send_message 必须返回 SendResult（投递层据此判定成败）
             sent.append((chat_id, text))
+            return SendResult(success=True)
 
         finished = threading.Event()
         ns = _build_ns()
