@@ -659,8 +659,29 @@ def _ensure_story_content_column(conn: sqlite3.Connection) -> None:
 
 # ── Story CRUD ──
 
+def _is_word_char(ch: str) -> bool:
+    """ASCII 词字符（字母/数字/``-``/``_``）—— 用于词边界截断（R6）。
+
+    CJK 每字独立成词（``"需".isalnum()`` 为真但非 ASCII）⇒ 不算「词内」，
+    所以中文标题仍按 ``max_len`` 字数截断，与旧行为一致。
+    """
+    return ch.isascii() and (ch.isalnum() or ch in "-_")
+
+
+# 回退到词首的距离上限：更长的「词」视为 URL / hash / 长无空格串，
+# 不为它把标题砍掉一半（词边界修正的作用域是**正常单词**）。
+_WORD_TAIL_MAX_LOOKBACK = 20
+
+
 def truncate_title(text: str, max_len: int = 50) -> tuple[str, bool]:
     """截断文本为摘要标题（Title/Content 分离：title = 一句话摘要 ≤50 字）。
+
+    **词边界**（R6）：截断点落在 ASCII 词内部时回退到该词词首 ——
+    避免 ``…1. flow\\n2. fl`` 这种半截单词（中英混排：中文按字、英文按词）。
+    回退距离上限 :data:`_WORD_TAIL_MAX_LOOKBACK`：更长的「词」不是词
+    （URL / hash / 长无空格串）⇒ 保留硬截断，别为它丢掉半个标题
+    （否则「这是中文 + 40 个 x + WordBoundary…」会缩成 4 个字，
+    「保持 max_len=50 语义」就没了）。
 
     Returns:
         (截断后文本, 是否发生截断)
@@ -668,9 +689,19 @@ def truncate_title(text: str, max_len: int = 50) -> tuple[str, bool]:
     text = text.strip()
     if not text:
         return "未命名需求", False
-    if len(text) > max_len:
-        return text[:max_len], True
-    return text, False
+    if len(text) <= max_len:
+        return text, False
+    cut = text[:max_len]
+    if _is_word_char(text[max_len - 1]) and _is_word_char(text[max_len]):
+        # 截断点两侧都是词字符 ⇒ 切在词中间 → 回退到词首
+        i = max_len
+        while i > 0 and _is_word_char(cut[i - 1]):
+            i -= 1
+        if i > 0 and (max_len - i) <= _WORD_TAIL_MAX_LOOKBACK:
+            cut = cut[:i]
+        # i == 0（整段就是一个词）或回退过远 ⇒ 保留原截断（硬切）
+    cut = cut.rstrip()
+    return (cut or text[:max_len]), True
 
 
 def create_story(

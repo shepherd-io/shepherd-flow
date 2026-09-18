@@ -576,6 +576,9 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
     **统一触发源**：本函数改走 ``trigger_story``（唯一入口）—— 来源类型 / 来源标识 /
     回程通道随 Story 一起落库，结果才能回到提出方；flow 绑定交给统一的
     两阶段绑定逻辑（唯一命中机械绑定，多命中进入「等待 flow 选择」显式状态）。
+
+    **来源口径（R4/B3）**：``flow_name`` 是**关键词扫描器**的结论（不是人类显式指定）
+    ⇒ 声明 ``flow_source=BIND_SOURCE_SCANNER``，别让审计读到 ``explicit``。
     """
     from shepherd.flow import trigger as story_trigger
 
@@ -589,6 +592,7 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
             source_ref=f"{chat_id}|{user_id}",
             reply_channel="feishu",
             flow=flow_name or "",
+            flow_source=story_trigger.BIND_SOURCE_SCANNER,
         )
     )
     return result.story_id
@@ -640,6 +644,62 @@ from shepherd.skills.skill_index import write_skill_index as _write_skill_index
 _write_skill_index()
 
 
+# ── R2/R3 · 确认闸门（高置信判定）· Confirmation gate ──────────────────
+# 设计依据：缺陷报告「流程误命中」§3-R2/R3「唯一命中比多命中更激进」。
+# 默认（低置信）：模式匹配命中 ⇒ 只建**裸 Story**（容器）＋ 反问，**不建 Phase**。
+# 全套 Phase 自动建 ⇒ 仅限高置信：无专名遮蔽 ∧ 明确动词＋明确名词宾语 ∧ 唯一命中。
+# 效率补偿：用户显式说「创建 X 流程」⇒ 允许直通全套（保住「命中即开工」的初衷）。
+
+# 目标名词之后若紧接这些词 ⇒ 目标名词只是**定语零件**，不是请求的宾语：
+# 「新建一个智能体**框架**的项目」/「创建 agent **列表**」都不是「造智能体」。
+_OBJECT_CONTINUATION_WORDS = (
+    "的", "框架", "项目", "系统", "平台", "体系", "模块", "组件", "能力", "功能",
+    "团队", "方案", "计划", "文档", "报告", "列表", "清单", "工具", "相关", "方面",
+    "架构", "生态", "协议", "规范", "标准", "介绍", "说明",
+    "framework", "project", "system", "platform", "list", "doc", "docs", "spec",
+)
+_OBJECT_TAIL_WINDOW = 16          # 只看命中点之后这么多个字符（覆盖上述词长 + 余量）
+
+# 明确动词：pattern 保证命中以创建动词开头；此处防御性复核（防未来加宽 pattern）。
+_CREATE_VERB_PREFIX_RE = re.compile(r"^\s*(?:创建|新建|需要|create|new)", re.IGNORECASE)
+
+# 效率补偿：用户**显式**说「创建/按/走 … 流程」⇒ 直通全套（不要求满足②的其他条件）
+_EXPLICIT_FLOW_REQUEST_RE = re.compile(r"(?:按|走|用|创建|新建|开|跑|执行)[^\n。！？]{0,24}?流程")
+
+
+def _is_high_confidence_auto_match(fm, text: str) -> bool:
+    """模式命中是否**高置信**（可直通全套 Phase）—— R2/R3 确认闸门的唯一判据。
+
+    高置信三条同时成立：
+      ① **无专名遮蔽**：本条消息没有团队专名被遮蔽（命中结论未受专名影响）；
+      ② **明确动词 ＋ 明确名词宾语**：命中的目标名词就是请求的宾语
+         （后面不再接「…框架 / …项目 / 的 …」这类定语续接）；
+      ③ **唯一命中**：由调用方保证（本函数只看单条命中）。
+    效率补偿：用户显式说「创建 X 流程」⇒ 直通（仍要求 ①）。
+
+    Args:
+        fm: FlowMatch（用 matched_text / span / proper_noun_masked）。
+        text: 本轮用户原文。
+
+    Returns:
+        可直通全套 Phase ⇒ True；应降级为「裸容器 + 反问」⇒ False。
+    """
+    if getattr(fm, "proper_noun_masked", False):
+        return False                      # ① 专名遮蔽参与本次判定 → 不自动开全套
+    if _EXPLICIT_FLOW_REQUEST_RE.search(text or ""):
+        return True                       # 效率补偿：用户显式要求按流程开工
+    span = getattr(fm, "matched_text", "") or ""
+    if not span:
+        return False
+    start, end = getattr(fm, "span", (0, 0))
+    if not end:
+        return False                      # 无 span（人工构造的匹配）→ 无法判定，保守降级
+    if not _CREATE_VERB_PREFIX_RE.match(span):
+        return False                      # ②-a 明确动词
+    tail = (text or "")[end:end + _OBJECT_TAIL_WINDOW]
+    return not any(tail.startswith(w) for w in _OBJECT_CONTINUATION_WORDS)   # ②-b 明确宾语
+
+
 def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, bool, bool]:
     """流程型 RUN_FLOW 唯一/多命中 → 自动创建/复用会话 Story。返回 (story_id, confirm, is_new)。
 
@@ -647,26 +707,31 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
     - 仅当 RUN_FLOW 命中且 target ∈ AUTO_STORY_FLOWS 时自动建 Story
       （所有流程型 Flow 平等：coding / ops / create / bug-fix / test / prototype /
       create-agent / migrate-agent；集合由 frontmatter auto_story 派生，非手工清单）
-    - 唯一命中 → 按 fm0.rule.target 的 Flow 模板建 Phase（Story 创建即有阶段，
-      story_advance 可直接推进），随后直接注入该 flow 指令
+    - **确认闸门分层（R2/R3）**：默认「模式匹配命中」只建**裸 Story 容器 + 反问**
+      （不建 Phase）；**只有高置信**（见 :func:`_is_high_confidence_auto_match`：
+      无专名遮蔽 ∧ 明确动词＋明确名词宾语 ∧ 唯一命中）才按 fm0.rule.target 的 Flow
+      模板建全套 Phase 并直接注入该 flow 指令；用户显式说「创建 X 流程」⇒ 直通全套。
+      （旧行为：唯一命中一律直通 —— 「越确信越自动」，但误判成本最高的正是零确认路径）
     - 多命中（容器保险，机制层先建 Story 容器）：消息命中 ≥2 个
-      RUN_FLOW → 机制层【先建裸 Story】（flow_name=\"\"，无 Flow 模板 Phase）并绑定
+      RUN_FLOW → 机制层【先建裸 Story】（flow_name=""，无 Flow 模板 Phase）并绑定
       会话焦点，返回 story_id —— Story 容器先于 Flow 绑定存在；选择流程由
       flow-selector / user 前缀选择 prompt 引导（不自由发挥）
     - 零命中 / 命中集合不含流程型（工具型 RUN_FLOW auto_story=False /
-      INJECT_SKILL）→ (\"\", False, False)（避免闲聊误建；工具型是一次性动作，无跟踪）
+      INJECT_SKILL）→ ("", False, False)（避免闲聊误建；工具型是一次性动作，无跟踪）
     - 会话已有 Story：
         - 未完成（open/in_progress）→ 复用 (existing, False, False)
           （多命中同样复用——不覆盖已在进行中的容器）
-        - 已完成（done）+ 新 Flow 命中 → 唯一命中返回 (\"\", True, False) 确认信号
-          （不自动建/不复用，反问 ①归档开新 ②继续讨论）；多命中返回 (\"\", False, False)
+        - 已完成（done）+ 新 Flow 命中 → 唯一命中返回 ("", True, False) 确认信号
+          （不自动建/不复用，反问 ①归档开新 ②继续讨论）；多命中返回 ("", False, False)
           ——容器不可覆盖 done 焦点，选择/反问由 user 前缀 prompt 引导
         - 已归档（archived，防御：正常已解绑）→ 解绑 + 自动创建新 Story
-    - 自动创建：唯一命中带模板（flow_name=target）；多命中裸建（flow_name=\"\"）
+    - 自动创建：高置信唯一命中带模板（flow_name=target）；其余裸建（flow_name=""，
+      confirm=True 让调用方反问用户是否按该 Flow 开工）
 
     Returns:
-        (story_id, confirm, is_new)：story_id 无则空串；confirm=True 表示焦点 done + 新 Flow
-        唯一命中 → 需 Agent 反问用户确认后再执行（不能直接建/复用）；
+        (story_id, confirm, is_new)：story_id 无则空串；confirm=True 表示**本轮只反问**
+        （① 焦点 done + 新 Flow 唯一命中 → 不建/不复用；② 低置信命中 → 裸容器已建，
+        需 Agent 反问用户是否按该 Flow 开工）；两种情况调用方都不得注入流程指令；
         is_new=True 表示本次【自动新建】了 Story（非复用 existing / 非 confirm），
         调用方应在框架层第一时间发消息告知用户（story.auto_created）。
     """
@@ -683,17 +748,30 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
     multi_hit = len(run_flow_matches) > 1
     fm0 = auto_candidates[0]
 
+    def _plan() -> tuple[str, bool]:
+        """自动创建时的 (flow_name, confirm)：高置信直通 / 否则裸容器 + 反问。"""
+        if multi_hit:
+            return "", False          # 多命中：裸容器（选择 prompt 负责反问，既有行为）
+        if _is_high_confidence_auto_match(fm0, text):
+            return fm0.rule.target, False
+        return "", True               # 低置信：裸容器 + 反问（不建 Phase、不注入流程）
+
+    def _create() -> tuple[str, bool, bool]:
+        """按预案建容器并绑定；返回 (story_id, confirm, is_new)。
+
+        容器没建起来（``_ensure_story`` 返回空）⇒ 没有可确认的对象，confirm=False。
+        """
+        plan_flow, plan_confirm = _plan()
+        sid = _ensure_and_bind(text, user_id, chat_id, flow_name=plan_flow)
+        return sid, (plan_confirm and bool(sid)), bool(sid)
+
     existing = _get_session_story(chat_id, user_id)
     if existing:
         story = flow_db.get_story_opt(existing)
         if story is None:
             # 绑定悬空（Story 被删）→ 视为无绑定，自动创建新 Story
             _unbind_session_story(chat_id, user_id)
-            sid = _ensure_and_bind(
-                text, user_id, chat_id,
-                flow_name="" if multi_hit else fm0.rule.target,
-            )
-            return sid, False, bool(sid)
+            return _create()
         if story.status == "done":
             # 焦点已完成 + 新 Flow 命中：唯一命中 → 确认信号（不自动建/不复用）；
             # 多命中 → 同样不自动建（done 焦点不可覆盖），选择 prompt 引导反问
@@ -703,18 +781,10 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
         if story.status == "archived":
             # 焦点已归档（防御路径）→ 解绑 + 自动创建新 Story
             _unbind_session_story(chat_id, user_id)
-            sid = _ensure_and_bind(
-                text, user_id, chat_id,
-                flow_name="" if multi_hit else fm0.rule.target,
-            )
-            return sid, False, bool(sid)
+            return _create()
         return existing, False, False
-    # 无绑定 → 自动创建新 Story：唯一命中按 Flow 模板建 Phase；多命中裸建容器
-    sid = _ensure_and_bind(
-        text, user_id, chat_id,
-        flow_name="" if multi_hit else fm0.rule.target,
-    )
-    return sid, False, bool(sid)
+    # 无绑定 → 自动创建新 Story：高置信直通全套 Phase；否则裸建容器 + 反问
+    return _create()
 
 
 def _ensure_and_bind(text: str, user_id: str, chat_id: str, flow_name: str = "") -> str:
@@ -768,6 +838,43 @@ def _build_story_confirm_prompt(current_story_id: str, new_flow: str) -> str:
         f"若用户选 ②：保持当前 Story 焦点，继续讨论/复盘/补充，不创建新 Story。\n"
         f"（本次命中的新 Flow：{new_flow}）"
     )
+
+
+def _build_low_confidence_confirm_prompt(run_flow_matches, story_id: str) -> str:
+    """低置信命中 → 反问确认提示 · Low-confidence confirmation prompt (R2/R3)。
+
+    与 ``_build_story_confirm_prompt``（done 焦点）区分：这里 Story 容器**已经建好**，
+    要问的是「要不要按命中的 Flow 开工」—— 因为模式匹配只是**猜测**（低置信命中）。
+    裸容器 + 反问 = 误判成本从「建错一整套阶段 + 焦点错位」降到「一条待确认消息」。
+    """
+    flow = run_flow_matches[0].rule.target if run_flow_matches else ""
+    desc = ""
+    hit = ""
+    if run_flow_matches:
+        raw_desc = run_flow_matches[0].rule.description or ""
+        desc = raw_desc.split("—")[0].strip() if "—" in raw_desc else raw_desc
+        hit = getattr(run_flow_matches[0], "matched_text", "") or ""
+    lines = [
+        "【⚠️ 关键词命中但置信不足 — 请先向用户确认】",
+        f"本条消息只是**模式匹配**命中了 `{flow}`（{desc}）的触发词，"
+        "系统**没有**直接开工（未建阶段、未绑定流程）。",
+    ]
+    if hit:
+        lines.append(
+            f"命中片段：「{hit}」—— 若它只是专名/定语的一部分（如「…智能体框架的项目」），"
+            "请按用户真实意图处理，不要当成「造智能体」。"
+        )
+    lines += [
+        f"✅ Story 容器已自动建好（story_id: {story_id}，裸容器，尚未绑定 Flow）。",
+        "",
+        "本轮只做澄清，不要开始执行任何流程步骤：",
+        f"1. 用一句话向用户说明「命中了 {flow}，但不确定是不是你要的」，并反问是否按 `{flow}` 开工；",
+        f"2. 用户确认 → story_create(entity=\"story\", title=\"<任务一句话摘要>\", flow=\"{flow}\") "
+        "创建带模板 Story，再 story_bind(story_id='<新 story_id>') 切换焦点，然后按该流程执行；",
+        "3. 用户否认/改口 → 按用户真实意图处理；这个裸容器用不上就 story_archive 归档（避免焦点错位）。",
+        "不要擅自开始任何流程，等用户明确答复。",
+    ]
+    return "\n".join(lines)
 
 
 def _inject_flow_context(instruction, story_id, workspace_path):
@@ -2189,8 +2296,10 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     sg_set_flow_mode(sg_determine_flow_mode([fm.rule.target for fm in run_flow_matches]))
     sg_set_session(chat_id, PROFILE)
 
-    # 自动创建 Flow Story：唯一命中的流程型 RUN_FLOW → 自动建 Story（ops-flow 可达，不只 coding-flow）
+    # 自动创建 Flow Story：命中的流程型 RUN_FLOW → 自动建 Story（ops-flow 可达，不只 coding-flow）
     # docs/design/flow-engine.md：done 焦点 + 新 Flow 唯一命中 → story_confirm=True（反问确认，不自动建/复用）
+    # R2/R3 确认闸门：唯一命中**不再**一律直通 —— 低置信（专名遮蔽 / 宾语是定语 / 无法判定）
+    # 只建裸容器 + story_confirm=True 反问；只有高置信才建全套 Phase 并注入流程指令。
     story_id, story_confirm, story_is_new = _resolve_auto_story(run_flow_matches, text, user_id, chat_id)
 
     # 自动新建 Story → 框架层第一时间发消息告知用户（不依赖 agent 自觉；异步发送不阻塞主流程）
@@ -2247,7 +2356,9 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     # 多命中本轮不注入通用 flow-selector：Story 刚裸建，候选列表 + story_create 绑定
     # 指令已由选择 prompt 覆盖（Zone 2 弱通道 + user 前缀强通道），避免双注入冲突
     # （防双注入风险：同一选择意图不被两条 prompt 重复强注入）。
-    if story_id and len(run_flow_matches) <= 1:
+    # story_confirm（R2/R3 低置信命中）同样不注入：容器是**猜测**建出来的，
+    # 「不确定就用 coding-flow」会抢在被反问之前替用户决定流程。
+    if story_id and len(run_flow_matches) <= 1 and not story_confirm:
         phases = flow_db.get_story_phases(story_id)
         if not phases:
             story = flow_db.get_story(story_id)
@@ -2328,9 +2439,15 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
 
     prefix_parts = []
     if story_confirm and existing_story:
-        # 确认式切换（done 焦点 + 新 Flow 唯一命中）→ 确认提示最优先
-        new_flow = run_flow_matches[0].rule.target if run_flow_matches else ""
-        prefix_parts.append(_build_story_confirm_prompt(existing_story, new_flow))
+        if story_id:
+            # ② 低置信命中（R2/R3 确认闸门）：裸容器已建 → 反问「是否按该 Flow 开工」
+            prefix_parts.append(
+                _build_low_confidence_confirm_prompt(run_flow_matches, story_id)
+            )
+        else:
+            # ① 确认式切换（done 焦点 + 新 Flow 唯一命中）→ 确认提示最优先
+            new_flow = run_flow_matches[0].rule.target if run_flow_matches else ""
+            prefix_parts.append(_build_story_confirm_prompt(existing_story, new_flow))
     if multi_hit:
         # 容器保险：选择 prompt 强注入 user 前缀（增强版：story_id + 绑定指令 +
         # 本轮只澄清不执行）。Zone 2 仅保留弱通道（见上方 flow_instructions_parts）。

@@ -56,9 +56,14 @@ FLOW_STATUS_UNBOUND = "unbound"                 # 未绑定流程（无候选，
 FLOW_STATUS_PENDING = "pending_selection"       # 等待人类在多个候选中选择
 
 # 绑定来源（写进绑定历史，回答「谁绑的、为什么」）
-BIND_SOURCE_AUTO = "auto-match"                 # 机械唯一命中
+BIND_SOURCE_AUTO = "auto-match"                 # 机械唯一命中（matcher）
 BIND_SOURCE_HUMAN = "human-selection"           # 人类在候选中选定
-BIND_SOURCE_EXPLICIT = "explicit"               # 触发源显式指定
+BIND_SOURCE_EXPLICIT = "explicit"               # 人类/操作者**显式指定**（如 CLI 配置的 cron job flow）
+BIND_SOURCE_SCANNER = "scanner"                 # 关键词扫描器自动命中（框架机械判定，非人类指定）
+# 旧值 `explicit` 仍可读（历史绑定行不改写）；新写入按上面四者之一落库。
+# 字段取值清单见 docs/design/flow-engine.md §4.7「绑定来源」。
+# （框架库存清单 framework-inventory.md 是 `shepherd inventory --refresh` 生成的**符号级**
+#   快照，只列类/函数名，不列模块常量 ⇒ 字段取值清单以 flow-engine.md 为准。）
 
 
 @dataclass
@@ -79,6 +84,7 @@ class StoryTrigger:
     # ── 流程绑定（阶段 2，可延后）──
     flow: str = ""                    # 显式指定的流程模板名（优先于匹配）
     flow_matcher: Callable[[str], list[str]] | None = None   # 机械匹配器（可注入）
+    flow_source: str = ""             # `flow` 名的来源（BIND_SOURCE_*）；空 = 机械来源
     default_flow: str = ""            # profile 默认 flow（匹配不到时的兜底，仍属机械记录）
     create_phases: bool = True        # 唯一命中 → 按模板建 Phase
 
@@ -397,7 +403,14 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
     flow_status = ""
     if len(candidates) == 1:
         # 唯一命中 → 自动绑定（机械写入，不调用模型）
-        source = BIND_SOURCE_EXPLICIT if (t.flow or "").strip() else BIND_SOURCE_AUTO
+        # 来源口径（R4/B3）：只有调用方**显式声明**为人类指定时才记 `explicit`。
+        # 旧行为把「任何非空 t.flow」都记成 `explicit` ⇒ 正则扫描结论被记成
+        # 「人类显式指定了流程」（`bound_by=framework` + `reason=唯一命中，机械绑定`
+        # 与 `source=explicit` 自相矛盾）。现在：声明优先，未声明按机械来源 `scanner`。
+        declared = (t.flow_source or "").strip()
+        source = declared or (
+            BIND_SOURCE_SCANNER if (t.flow or "").strip() else BIND_SOURCE_AUTO
+        )
         flow_db.set_story_flow(story.id, candidates[0], FLOW_STATUS_BOUND)
         flow_db.record_flow_binding(
             story.id, candidates[0],

@@ -88,6 +88,9 @@ class FlowRule:
         domains: 领域标签（小写英文，供 Skill Graph / 未来语义层）。
         source: legacy（内置回退表）| frontmatter（技能自声明）。
         trigger_id: frontmatter trigger 组 id（source=frontmatter 时有效）。
+        mask_terms: **专名遮蔽**词表（R1）—— 扫描前先把这些专名整体遮蔽成等长占位符，
+            再跑本规则的正则。来源 = 技能目录内 sibling 文件 ``proper-nouns.txt``
+            （见 ``skills.flow_scanner.load_proper_nouns``）。空 = 不遮蔽。
     """
     pattern: re.Pattern
     action: Action
@@ -99,6 +102,7 @@ class FlowRule:
     domains: list[str] = field(default_factory=list)
     source: str = "legacy"
     trigger_id: str = ""
+    mask_terms: list[str] = field(default_factory=list)
 
     @classmethod
     def from_raw(
@@ -113,6 +117,7 @@ class FlowRule:
         domains: Optional[list[str]] = None,
         source: str = "legacy",
         trigger_id: str = "",
+        mask_terms: Optional[list[str]] = None,
     ) -> "FlowRule":
         """Create a FlowRule from a raw regex string."""
         return cls(
@@ -126,6 +131,7 @@ class FlowRule:
             domains=domains or [],
             source=source,
             trigger_id=trigger_id,
+            mask_terms=list(mask_terms or []),
         )
 
 
@@ -135,16 +141,24 @@ class FlowMatch:
 
     Attributes:
         rule: The matched FlowRule.
-        matched_text: The substring that triggered the match.
+        matched_text: The substring that triggered the match（**原文**切片，专名未被替换）。
         companion_skills: 主从规则链选中的清单技能名列表（主规则命中后由从规则
             领域词选择，最多一个 + 上下文注明可切换）。
         companion_note: 多领域词命中时的说明（告诉 Agent 已按优先级选用哪个、
             如需其他请说明）。
+        span: 命中区间 ``(start, end)`` —— **原文坐标**（专名遮蔽是等长替换，
+            两个坐标系一一对应）。调用方据此判断「命中后面还跟着什么」
+            （如「…智能体**框架**」= 目标词只是定语 ⇒ 置信门禁用）。
+        proper_noun_masked: 本次扫描是否发生了**专名遮蔽**（文本级，R1）——
+            为 True 说明这条消息里有团队专名，命中结论可能受专名影响 ⇒
+            不要直通全套 Phase（确认闸门会降级为「裸容器 + 反问」）。
     """
     rule: FlowRule
     matched_text: str = ""
     companion_skills: list[str] = field(default_factory=list)
     companion_note: str = ""
+    span: tuple[int, int] = (0, 0)
+    proper_noun_masked: bool = False
 
 
 # ── HTTP 状态码组合触发词 · HTTP status code combination trigger ──
@@ -260,6 +274,39 @@ def build_flow_selector_options(rules: list[FlowRule]) -> str:
     return f"可选 Flow：{parts}"
 
 
+# ── 专名遮蔽 · Proper-noun masking (R1) ───────────────────────────
+
+# 占位符：等长替换（每个字符换成一个 U+FFFD），保证「遮蔽后文本」与「原文」坐标一一对应
+# —— 命中区间可原样映射回原文，`FlowMatch.matched_text` / `span` 仍是原文的。
+PROPER_NOUN_MASK = "\ufffd"
+
+
+def mask_proper_nouns(text: str, terms: Optional[list[str]] = None) -> tuple[str, bool]:
+    """把专名**整体**遮蔽成等长占位符，返回 (遮蔽后文本, 是否发生遮蔽)。
+
+    R1 的结构性误伤是「专名内部的触发词」：「新建一个我们**牧羊人智能体框架**的项目」里
+    「智能体」只是专名的零件，真实宾语是「项目」。遮蔽后再跑 pattern ⇒ 专名不再提供
+    触发词 ⇒ 零命中。词表来自技能目录内的 ``proper-nouns.txt``（可维护，非硬编码进正则）。
+
+    Args:
+        text: 原文。
+        terms: 词表（长词优先，调用方已排序亦可 —— 本函数内部按长度降序再排一次）。
+
+    Returns:
+        (遮蔽后文本, 是否发生遮蔽)。``terms`` 为空 / 原文为空 ⇒ 原样返回 + False。
+    """
+    masked = text or ""
+    cleaned = {str(t).strip() for t in (terms or []) if str(t).strip()}
+    if not masked or not cleaned:
+        return masked, False
+    hit = False
+    for term in sorted(cleaned, key=len, reverse=True):
+        if term in masked:
+            masked = masked.replace(term, PROPER_NOUN_MASK * len(term))
+            hit = True
+    return masked, hit
+
+
 # ── Enforcer class ───────────────────────────────────────────────
 
 def _compile_frontmatter_rules(skill_dirs: Optional[list[str]] = None) -> list[FlowRule]:
@@ -298,6 +345,8 @@ def _compile_frontmatter_rules(skill_dirs: Optional[list[str]] = None) -> list[F
                 domains=t.domains,
                 source="frontmatter",
                 trigger_id=t.trigger_id,
+                # 专名遮蔽词表（技能目录 sibling 文件）随规则编译进引擎
+                mask_terms=list(getattr(t, "mask_terms", []) or []),
             ))
         except re.error:
             continue  # 单条坏规则静默丢弃（validator 已告警）
@@ -378,6 +427,10 @@ class FlowEnforcer:
         主从规则链：主规则（RUN_FLOW）命中后，若配置了 companion_domains，
         按领域词从从规则表选清单注入 FlowMatch.companion_skills。
         从规则只在主规则命中后评估——主规则未命中时从规则不注入（杜绝只来清单不跑流程）。
+
+        **专名遮蔽**（R1）：带 ``mask_terms`` 的规则先用遮蔽后的文本匹配（专名整体替换成
+        等长占位符）；命中区间映射回原文（等长 ⇒ 坐标一致），并把「本条消息发生过遮蔽」
+        记进 ``FlowMatch.proper_noun_masked``（供确认闸门降级判定）。
         """
         if not text:
             return []
@@ -387,12 +440,17 @@ class FlowEnforcer:
         for rule in self._rules:
             if rule.target in seen_targets:
                 continue
-            m = rule.pattern.search(text)
+            masked_text, masked_hit = mask_proper_nouns(text, rule.mask_terms)
+            m = rule.pattern.search(masked_text)
             if m:
                 seen_targets.add(rule.target)
                 match = FlowMatch(
                     rule=rule,
-                    matched_text=m.group(0),
+                    # ① 遮蔽是等长替换 ⇒ 同一坐标在原文里是**原文片段**（专名可读）
+                    matched_text=text[m.start():m.end()],
+                    span=(m.start(), m.end()),
+                    # ② 文本级标记：本条消息里是否发生了专名遮蔽
+                    proper_noun_masked=masked_hit,
                 )
                 # 主从规则链：主规则命中后评估从规则（领域清单选择）
                 if rule.companion_domains:

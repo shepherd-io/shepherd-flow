@@ -151,6 +151,47 @@ class TestDbLayer:
         empty, empty_trunc = flow_db.truncate_title("   ")
         assert empty == "未命名需求" and empty_trunc is False
 
+    # ── R6 词边界截断 · Word-boundary truncation ──────────────────────
+
+    def test_truncate_title_no_partial_word(self):
+        """>max_len 且断面落在 ASCII 词内部 ⇒ 回退到词首（不留半截单词）。"""
+        text = "x" * 44 + " supercalifragilistic tail"
+        cut, trunc = flow_db.truncate_title(text)
+        assert trunc is True
+        assert cut == "x" * 44                       # 「supercalifragilistic」整词被让出
+        assert not cut.endswith("supercalif")
+        # 词边界自证：原文紧接着 cut 的字符是分隔符（不是词字符）
+        assert text[len(cut)] == " "
+
+    def test_truncate_title_single_long_run_keeps_cut(self):
+        """前 max_len 字整段是一个「词」⇒ 回退无从下手，保留硬截断（旧行为）。"""
+        cut, trunc = flow_db.truncate_title("a" * 49 + "bcd")
+        assert trunc is True and len(cut) == 50
+
+    def test_truncate_title_lookback_cap_keeps_max_len(self):
+        """长无空格串（40 个 x + 英文）⇒ 回退距离超上限 ⇒ 保留 max_len 语义。"""
+        cut, trunc = flow_db.truncate_title("这是中文" + "x" * 40 + "WordBoundaryMore tail")
+        assert trunc is True and len(cut) == 50
+
+    def test_truncate_title_numbered_list_boundary(self):
+        """编号列表形状（事故报告中 ``…2. fl`` 半截词）：断面落在词边界上。"""
+        text = "1. flow\n2. flow\n3. flow\n4. flow\n5. flow\n6. flow\n7. flow"
+        cut, trunc = flow_db.truncate_title(text)
+        assert trunc is True
+        assert len(cut) <= 50
+        assert not cut.endswith("fl")
+        assert len(cut) >= len(text) or not flow_db._is_word_char(text[len(cut)])
+
+    def test_truncate_title_custom_max_len_word_boundary(self):
+        """词边界规则对自定义 max_len 同样生效。"""
+        cut, trunc = flow_db.truncate_title("alpha beta gamma delta epsilon", max_len=12)
+        assert (cut, trunc) == ("alpha beta", True)
+
+    def test_truncate_title_cjk_char_cut_unchanged(self):
+        """纯中文仍按字数截断（CJK 每字独立成词 ⇒ 不受词边界规则影响）。"""
+        cut, trunc = flow_db.truncate_title("需" * 60)
+        assert (len(cut), trunc) == (50, True)
+
     def test_list_stories_order_by_created_at_asc(self, flow_env):
         """order_by=created_at + order_dir=asc → 找最老的。"""
         _create(flow_env, "A", status="open", created_at="2026-08-24 09:00:00")

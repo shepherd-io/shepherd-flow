@@ -43,6 +43,9 @@ class ScannedTrigger:
         auto_story: 唯一命中是否自动创建 Story（process_contract.auto_story，
             未声明默认 True —— 「新字段默认 true」）。
         description: 技能 description（供 selector 文本实时生成）。
+        mask_terms: **专名遮蔽**词表（R1）—— 同目录 sibling 文件 ``proper-nouns.txt``
+            的内容。引擎在跑 pattern 前先把这些专名整体遮蔽成等长占位符，避免专名
+            内部的触发词造成误命中（「牧羊人智能体框架」里的「智能体」）。空 = 不遮蔽。
     """
 
     skill: str
@@ -52,6 +55,7 @@ class ScannedTrigger:
     auto_story: bool = True
     trigger_id: str = "main"
     description: str = ""
+    mask_terms: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -96,6 +100,38 @@ class FlowScanReport:
     def ok(self) -> bool:
         """无 error（warning 不阻塞加载）。"""
         return not self.errors
+
+
+# ── 专名遮蔽词表 · Proper-noun masking terms (R1) ──────────────────
+
+# 词表文件（技能目录内，与 SKILL.md **同目录**）—— 可维护、非硬编码进正则。
+PROPER_NOUN_FILE = "proper-nouns.txt"
+# 词条最小长度：单字（如「羊」）遮蔽会把正常触发词一起吃掉 ⇒ 拒绝。
+PROPER_NOUN_MIN_LEN = 2
+
+
+def load_proper_nouns(skill_dir: Path) -> list[str]:
+    """读取某技能目录下的专名白名单（``proper-nouns.txt``）。
+
+    一行一个词；``#`` 开头为注释；空行忽略；短于 ``PROPER_NOUN_MIN_LEN`` 的条目跳过。
+    文件不存在 / 读失败 ⇒ 空表（不遮蔽 —— fail-open 到引入本机制前的行为）。
+
+    Returns:
+        词表（按长度降序，长专名优先遮蔽）。
+    """
+    path = Path(skill_dir) / PROPER_NOUN_FILE
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except Exception:
+        return []
+    terms: list[str] = []
+    for line in raw.splitlines():
+        term = line.strip()
+        if not term or term.startswith("#") or len(term) < PROPER_NOUN_MIN_LEN:
+            continue
+        if term not in terms:
+            terms.append(term)
+    return sorted(terms, key=len, reverse=True)
 
 
 # ── 校验器 ────────────────────────────────────────────────────────
@@ -335,6 +371,11 @@ class FlowScanner:
                 }
 
                 rules, issues = self._extract_flow_rules(name, fm)
+                if rules:
+                    # 专名遮蔽词表（与 SKILL.md 同目录的 sibling 文件）随规则一起产出
+                    mask_terms = load_proper_nouns(skill_md.parent)
+                    for r in rules:
+                        r.mask_terms = list(mask_terms)
                 all_rules.extend(rules)
                 report.issues.extend(issues)
 

@@ -415,6 +415,10 @@ def create_carrier_story(job: dict[str, Any], *, window_key_value: str | None = 
             source_ref=source_ref,
             reply_channel=reply_channel,
             flow=flow_name,
+            # 来源口径（R4/B3）：job 的 flow 是**操作者经 CLI 显式配置**的
+            # （``shepherd cron create --flow …``）⇒ 这才是 `explicit`（人类显式指定）。
+            # 不传的话会被按「机械来源（scanner）」落库，等于否定了人的决定。
+            flow_source=story_trigger.BIND_SOURCE_EXPLICIT,
             # ── 创建归属（v1.3「归属决定归档」）──────────────────────────
             # **机械写入**：定时路径的创建者就是定时器本身 —— 由载体显式给出，
             # 既不依赖 job 配置，也不靠人记得传（触发器的同类兜底见

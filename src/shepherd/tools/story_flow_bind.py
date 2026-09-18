@@ -39,7 +39,9 @@
 审计 · Audit
 -----------
 写入走 ``flow.trigger.bind_flow`` → ``flow.db.record_flow_binding``，
-``bound_by`` / ``reason`` / ``source=explicit`` 三者一起落库（谁绑的、为什么、怎么来的）。
+``bound_by`` / ``reason`` / ``source`` 三者一起落库（谁绑的、为什么、怎么来的）。
+``source=scanner``：本通道是智能体工具代选/转述，不是人类在界面上直接指定
+（``explicit`` 只留给人类/操作者显式指定的来源，见 ``flow.trigger`` 来源口径）。
 
 Design: docs/design/flow-engine.md
 """
@@ -190,7 +192,10 @@ async def handler(
         flow_name,
         by=_caller(),
         reason=(reason or "").strip() or _t("reason_default"),
-        source=story_trigger.BIND_SOURCE_EXPLICIT,
+        # 来源口径（R4/B3）：本工具是**智能体工具通道**（代选/转述），不是人类在
+        # 界面上直接指定 ⇒ 记 `scanner`（机械来源），别冒充「人类显式指定」。
+        # 人类选定的语义由 `reason` + ``BIND_SOURCE_HUMAN``（bind_flow 默认）承担。
+        source=story_trigger.BIND_SOURCE_SCANNER,
     )
 
     phases_after = get_story_phases(story_id)

@@ -67,14 +67,44 @@ def _extract_const(name: str):
     raise NameError(f"constant {name} not found in {RUN_FEISHU}")
 
 
-def _make_match(target: str, action: Action = Action.RUN_FLOW, desc: str = "") -> FlowMatch:
+def _extract_assign(name: str):
+    """提取模块级赋值（含正则常量等非字面量）—— R2/R3 确认闸门常量用。"""
+    for node in TREE.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == name:
+                    ns = {"re": __import__("re")}
+                    try:
+                        return ast.literal_eval(node.value)
+                    except (ValueError, SyntaxError):
+                        exec(compile(ast.Module(body=[node], type_ignores=[]),
+                                     f"<rf:{name}>", "exec"), ns)
+                        return ns[name]
+    raise NameError(f"assignment {name} not found in {RUN_FEISHU}")
+
+
+def _make_match(
+    target: str,
+    action: Action = Action.RUN_FLOW,
+    desc: str = "",
+    matched_text: str = "x",
+    span: tuple[int, int] = (0, 0),
+    masked: bool = False,
+) -> FlowMatch:
+    """构造 FlowMatch。
+
+    R2/R3 确认闸门读 ``matched_text`` / ``span`` / ``proper_noun_masked``：
+    默认值（"x" / (0,0) / False）代表**无法判定置信** ⇒ 走「裸容器 + 反问」；
+    要测高置信直通，就传**真实形状**（原文切片 + 区间）。
+    """
     rule = FlowRule(
         pattern=__import__("re").compile(r"x"),
         action=action,
         target=target,
         description=desc or f"{action.name}: {target}",
     )
-    return FlowMatch(rule=rule, matched_text="x")
+    return FlowMatch(rule=rule, matched_text=matched_text, span=span,
+                     proper_noun_masked=masked)
 
 
 # ── AUTO_STORY_FLOWS 集合 · Auto-Story flow set ───────────────────────
@@ -161,8 +191,18 @@ class TestResolveAutoStory:
 
         flow_db_ns = SimpleNamespace(get_story_opt=_fake_get_story_opt)
 
+        # R2/R3 确认闸门：注入**真函数 + 真常量**（不 stub —— stub 会让
+        # 「闸门实现写错」这种情况测试仍然全绿）
+        gate_fn = _extract_function("_is_high_confidence_auto_match", {
+            "_OBJECT_CONTINUATION_WORDS": _extract_assign("_OBJECT_CONTINUATION_WORDS"),
+            "_OBJECT_TAIL_WINDOW": _extract_assign("_OBJECT_TAIL_WINDOW"),
+            "_CREATE_VERB_PREFIX_RE": _extract_assign("_CREATE_VERB_PREFIX_RE"),
+            "_EXPLICIT_FLOW_REQUEST_RE": _extract_assign("_EXPLICIT_FLOW_REQUEST_RE"),
+        })
+
         fn = _extract_function("_resolve_auto_story", {
             "Action": Action,
+            "_is_high_confidence_auto_match": gate_fn,
             "AUTO_STORY_FLOWS": _extract_const("AUTO_STORY_FLOWS"),
             "_get_session_story": _fake_get_session_story,
             "_ensure_story": _fake_ensure_story,
@@ -173,42 +213,97 @@ class TestResolveAutoStory:
         })
         return fn, calls
 
-    def test_unique_ops_flow_auto_creates_story(self):
-        """唯一命中 ops-flow（如「帮我清理一下遗留数据」）→ 自动创建 Story 并绑定会话。"""
+    def test_unique_flow_low_confidence_creates_bare_container(self):
+        """唯一命中但**无法判定置信** → 裸容器 + 反问（R2/R3 确认闸门默认档）。
+
+        契约变更（旧行为）：唯一命中一律按模板建全套 Phase + 直接注入流程指令。
+        现在默认只建**裸 Story 容器**（flow_name=""）+ confirm=True 反问 ——
+        「越确信越自动」成立，但模式匹配本身只是猜测，零确认路径正是误判成本最高的路径。
+        """
         fn, calls = self._make_resolver()
         story_id, confirm, is_new = fn([_make_match("ops-flow")], "帮我清理一下遗留数据", "u1", "c1")
         assert story_id == "story-X"
-        assert confirm is False
+        assert confirm is True                      # 本轮只反问，不注入流程指令
         assert is_new is True
         assert calls["ensure"] == 1
+        assert calls["flow_names"] == [""]           # 裸容器：不建 Phase
         assert calls["bind"] == [("c1", "u1", "story-X")]
 
-    def test_auto_create_passes_flow_name(self):
-        """自动创建时把 fm0.rule.target 作为 flow_name 传给 _ensure_and_bind（建 Phase）。"""
+    def test_high_confidence_unique_flow_passes_flow_name(self):
+        """高置信（明确动词＋明确宾语、无专名遮蔽）→ 直通全套：flow_name=target（建 Phase）。"""
         fn, calls = self._make_resolver()
-        fn([_make_match("test-flow")], "我们来做一下测试", "u1", "c1")
-        assert calls["flow_names"] == ["test-flow"]
-        fn([_make_match("ops-flow")], "清理一下", "u1", "c1")
-        assert calls["flow_names"] == ["test-flow", "ops-flow"]
+        text = "帮我新建一个智能体"
+        story_id, confirm, is_new = fn(
+            [_make_match("create-agent-flow", matched_text="新建一个智能体", span=(2, 9))],
+            text, "u1", "c1",
+        )
+        assert story_id == "story-X"
+        assert confirm is False                     # 高置信：不需要反问
+        assert is_new is True
+        assert calls["flow_names"] == ["create-agent-flow"]
+        # 用户**显式**说「创建 X 流程」⇒ 效率补偿，同样直通
+        text2 = "按 create-agent-flow 流程创建一只智能体"
+        hit = "创建一只智能体"
+        fn(
+            [_make_match("create-agent-flow", matched_text=hit,
+                         span=(text2.index(hit), text2.index(hit) + len(hit)))],
+            text2, "u1", "c1",
+        )
+        assert calls["flow_names"] == ["create-agent-flow", "create-agent-flow"]
 
-    def test_unique_coding_flow_auto_creates_story(self):
-        """唯一命中 coding-flow → 自动创建 Story（回归：原有行为保持）。"""
+    def test_low_confidence_attributive_object_stays_bare(self):
+        """② 明确名词宾语不成立（目标词只是定语）→ 裸容器 + 反问，不建 Phase。
+
+        「新建一个智能体**项目**」的宾语是「项目」，不是智能体 ⇒ 不直通全套。
+        """
+        fn, calls = self._make_resolver()
+        text = "新建一个智能体项目"
+        story_id, confirm, is_new = fn(
+            [_make_match("create-agent-flow", matched_text="新建一个智能体", span=(0, 7))],
+            text, "u1", "c1",
+        )
+        assert story_id == "story-X"
+        assert confirm is True
+        assert is_new is True
+        assert calls["flow_names"] == [""]
+
+    def test_low_confidence_masked_proper_noun_stays_bare(self):
+        """① 专名遮蔽参与判定（消息里有团队专名）→ 裸容器 + 反问。"""
+        fn, calls = self._make_resolver()
+        text = "牧羊人智能体框架上线了，帮我新建一个智能体"
+        story_id, confirm, is_new = fn(
+            [_make_match("create-agent-flow",
+                         matched_text="新建一个智能体", span=(14, 21), masked=True)],
+            text, "u1", "c1",
+        )
+        assert story_id == "story-X"
+        assert confirm is True
+        assert calls["flow_names"] == [""]
+
+    def test_unique_coding_flow_respects_gate(self):
+        """coding-flow 唯一命中同样先过闸门（无法判定置信 → 裸容器 + 反问）。"""
         fn, calls = self._make_resolver()
         story_id, confirm, is_new = fn([_make_match("coding-flow")], "开发一个功能", "u1", "c1")
         assert story_id == "story-X"
-        assert confirm is False
+        assert confirm is True
         assert is_new is True
         assert calls["ensure"] == 1
+        assert calls["flow_names"] == [""]
         assert calls["bind"] == [("c1", "u1", "story-X")]
 
-    def test_unique_create_flow_auto_creates_story(self):
-        """唯一命中 create-flow → 自动创建 Story。"""
+    def test_unique_create_flow_respects_gate(self):
+        """create-flow 唯一命中同样先过闸门（回归：容器仍照建，只是不建 Phase）。
+
+        注意「新建一个流程」这类**显式点名流程**的措辞走的是效率补偿（直通），
+        故此处用不含「…流程」显式请求的措辞以覆盖默认档。
+        """
         fn, calls = self._make_resolver()
-        story_id, confirm, is_new = fn([_make_match("create-flow")], "新建一个流程", "u1", "c1")
+        story_id, confirm, is_new = fn([_make_match("create-flow")], "把流程固化下来", "u1", "c1")
         assert story_id == "story-X"
-        assert confirm is False
+        assert confirm is True
         assert is_new is True
         assert calls["ensure"] == 1
+        assert calls["flow_names"] == [""]
 
     def test_unique_tool_flow_no_auto_story(self):
         """唯一命中工具型 RUN_FLOW（shared-memory-write-flow）→ 不自动创建。"""
@@ -396,10 +491,11 @@ class TestResolveAutoStory:
         fn, calls = self._make_resolver(session_story="story-ARCH", session_status="archived")
         story_id, confirm, is_new = fn([_make_match("ops-flow")], "清理数据", "u1", "c1")
         assert story_id == "story-X"
-        assert confirm is False
+        assert confirm is True          # R2/R3：低置信 → 裸容器 + 反问
         assert is_new is True
         assert calls["unbind"] == 1
         assert calls["ensure"] == 1
+        assert calls["flow_names"] == [""]
         assert calls["bind"] == [("c1", "u1", "story-X")]
 
     def test_dangling_binding_creates_new(self):
@@ -407,10 +503,11 @@ class TestResolveAutoStory:
         fn, calls = self._make_resolver(session_story="story-GONE")
         story_id, confirm, is_new = fn([_make_match("ops-flow")], "清理数据", "u1", "c1")
         assert story_id == "story-X"
-        assert confirm is False
+        assert confirm is True          # R2/R3：低置信 → 裸容器 + 反问
         assert is_new is True
         assert calls["unbind"] == 1
         assert calls["ensure"] == 1
+        assert calls["flow_names"] == [""]
         assert calls["bind"] == [("c1", "u1", "story-X")]
 
     def test_ensure_failure_returns_empty(self):
@@ -734,8 +831,9 @@ class TestProcessMessageWiring:
     def test_multi_hit_bare_story_selector_no_double_inject(self):
         """多命中本轮不注入通用裸 Story flow-selector（避免与选择 prompt 双注入冲突）。"""
         src = _process_message_source()
-        # 裸 Story flow-selector 注入被门控到 非多命中（唯一/零命中）
-        assert "if story_id and len(run_flow_matches) <= 1:" in src
+        # 裸 Story flow-selector 注入被门控到 非多命中（唯一/零命中）且非确认档
+        # （R2/R3：低置信命中已建裸容器 + 反问，不再叠一句「不确定就用 coding-flow」）
+        assert "if story_id and len(run_flow_matches) <= 1 and not story_confirm:" in src
 
     def test_zone2_selection_prompt_kept_as_aux(self):
         """Zone 2 保留基础选择 prompt（弱通道·辅助，不再是唯一通道）。"""

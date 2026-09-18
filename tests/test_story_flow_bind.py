@@ -149,7 +149,12 @@ class TestFluteRequestStoryBindsExplicitly:
         assert len(flow_env.get_story_phases(story_id)) == out["phases_created"]
 
     def test_binding_history_is_auditable(self, flow_env):
-        """绑定历史落库：谁绑的 / 为什么 / 怎么来的（``source=explicit``）。"""
+        """绑定历史落库：谁绑的 / 为什么 / 怎么来的（``source=scanner``）。
+
+        契约变更（R4/B3 来源口径）：本工具是**智能体工具通道**（代选/转述），不是
+        人类在界面上直接指定 ⇒ 记 ``scanner``；``explicit`` 只留给人类/操作者
+        显式指定的来源（如 CLI 配置的 cron job flow）。
+        """
         from shepherd.flow import trigger as st
 
         story_id = _intake_flow().story_id
@@ -161,7 +166,7 @@ class TestFluteRequestStoryBindsExplicitly:
         assert last["story_id"] == story_id
         assert last["flow"] == "ops-flow"
         assert last["reason"] == "人类选定"
-        assert last["source"] == st.BIND_SOURCE_EXPLICIT
+        assert last["source"] == st.BIND_SOURCE_SCANNER
 
     def test_pending_story_can_bind_the_chosen_flow(self, flow_env):
         """多候选（``pending_selection``）→ 选定后同样经工具绑定。"""

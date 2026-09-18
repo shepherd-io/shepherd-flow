@@ -203,7 +203,12 @@ class TestUnifiedStoryTrigger:
         assert story.flow_status == st.FLOW_STATUS_PENDING
 
     def test_explicit_flow_beats_matcher(self, flow_env):
-        """2.3 ① 触发源显式指定 → 唯一候选（不再匹配；禁止 LLM 凭空生成 flow 名）。"""
+        """2.3 ① 触发源显式指定 → 唯一候选（不再匹配；禁止 LLM 凭空生成 flow 名）。
+
+        契约变更（R4/B3 来源口径）：``flow=`` 是**程序传入**的流程名，调用方未声明
+        ``flow_source`` ⇒ 落 ``BIND_SOURCE_SCANNER``（机械来源），不再是 ``explicit``
+        （``explicit`` 现在专指人类/操作者显式指定，见 ``flow.trigger`` 来源口径）。
+        """
         from shepherd.flow import trigger as st
 
         def _must_not_run(_text):
@@ -215,6 +220,23 @@ class TestUnifiedStoryTrigger:
         ))
         assert result.candidates == ["ops-flow"]
         assert result.flow_status == st.FLOW_STATUS_BOUND
+        history = flow_env.list_flow_bindings(result.story_id)
+        assert history[0]["source"] == st.BIND_SOURCE_SCANNER
+
+    def test_declared_flow_source_is_recorded(self, flow_env):
+        """2.3 ① 调用方**显式声明**来源 → 按声明落库（人类显式指定 = ``explicit``）。
+
+        契约变更（R4/B3）：``StoryTrigger.flow_source`` 是来源口径的唯一开关 ——
+        操作者经 CLI 配置的 cron job flow 走这里（``cron/story_carrier.py``）。
+        """
+        from shepherd.flow import trigger as st
+
+        result = st.trigger_story(st.StoryTrigger(
+            source_type=st.SOURCE_CRON, title="定时任务", content="x",
+            flow="ops-flow", flow_source=st.BIND_SOURCE_EXPLICIT,
+            flow_matcher=lambda _t: [],
+        ))
+        assert result.candidates == ["ops-flow"]
         history = flow_env.list_flow_bindings(result.story_id)
         assert history[0]["source"] == st.BIND_SOURCE_EXPLICIT
 
