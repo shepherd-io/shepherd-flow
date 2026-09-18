@@ -305,6 +305,8 @@ from shepherd.tools.project_tool import (
     set_project_context,
 )
 from shepherd.core.loop import set_locale as loop_set_locale
+from shepherd.core.loop import STEER_MAX_CHARS as _STEER_MAX_CHARS
+from shepherd.core.loop import set_progress_hook as _set_progress_hook
 from shepherd.gateway.flow_enforcer import (
     FlowEnforcer,
     Action,
@@ -1405,6 +1407,10 @@ def _msg_worker_loop() -> None:
 
     单条消息的异常不会杀死 worker：记录 traceback 后继续处理下一条。
     None sentinel 触发优雅退出（供 _shutdown_handler 调用）。
+
+    每条消息处理前后各做一次任务状态收口（``_begin_task_state`` /
+    ``_finish_task_state``）—— 前者让忙碌回执能看到进度，后者把**没来得及
+    注入**的 steer 保底回队（绝不丢）。
     """
     while True:
         try:
@@ -1416,22 +1422,277 @@ def _msg_worker_loop() -> None:
             break
         try:
             raw, message_id, chat_id, sender = item
+            _begin_task_state()
             _process_message(raw, message_id, chat_id, sender)
         except Exception:
             print("[msg-worker] unhandled error processing message", flush=True)
             import traceback
             traceback.print_exc()
         finally:
+            # 收尾守卫：清理路径自身失败绝不杀 worker（不丢保底在 helper 内部）
+            try:
+                _finish_task_state()
+            except Exception as exc:
+                print(f"[steer] ⚠️ finish_task_state failed: {exc}", flush=True)
             _MSG_QUEUE.task_done()
+
+
+# ── Steering：忙碌中注入 · Mid-turn steering (busy → inject) ──────────────
+# 设计: docs/design/message-reliability.md（A 档排队感知回执 + B 档 steer 注入）
+#
+# Hermes 默认 interrupt —— 它是**并发**架构（每个 session 一个 running agent），
+# 中断成本低；Shepherd 是**串行单 worker**，中断一个 turn = 卡住整个队列，
+# 所以校准为 **steer 为主**：当前工具批次继续跑完，用户消息挂到下一轮
+# tool_result 末尾（注入实现见 core/loop.py），不杀任务、不重放、有回执。
+#
+# A 档 = 保底：worker 忙碌时任何消息都**立即回执**（带 elapsed / iteration / tool）；
+# B 档 = 核心：忙碌 + 普通文本 → 进 `_PENDING_STEER` 槽，等 loop 每轮取走注入。
+# 图片/文件/命令/超长 → 不支持 steer，照旧排队（设计 §4.4 / §4.9）。
+#
+# 🔴 不丢：槽里没被取走的消息，在任务收尾时**回队**当下一轮处理
+#    （A 异常崩溃同理 —— 槽清空 + 保底为下一条）。
+
+#: 槽内条目 = ``(文本, 队列条目)``；队列条目形如 ``(raw, message_id, chat_id, sender)``。
+_PENDING_STEER: list = []
+#: 保护 ``_PENDING_STEER`` / ``_TASK_STATE`` / ``_WORKER_BUSY`` 的互斥锁
+#: （ws 事件循环线程写入，msg-worker 线程的 agent loop 取走）。
+_STEER_LOCK = threading.Lock()
+#: 当前任务进度快照（供忙碌回执透传）：started_at / iteration / max_turns / tool
+_TASK_STATE: dict = {"started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": ""}
+#: worker 是否**正在处理**某条消息（队列非空 ≠ 忙碌：当前条目已被 get 走）
+_WORKER_BUSY = False
+
+#: 可 steer 的消息类型（普通文本；图片/文件/卡片走排队）
+_STEER_TEXT_TYPES = ("text", "post")
+
+#: 回执发送线程池 —— 回执**绝不阻塞 ws 事件循环**
+#: （CLOSE-WAIT 根因：ws 线程上任何同步等待都会拖死心跳/重连）。
+_STEER_ACK_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="steer-ack"
+)
+
+
+def _begin_task_state() -> None:
+    """标记 worker 开始处理一条消息 · Mark the worker busy + reset progress."""
+    global _WORKER_BUSY
+    with _STEER_LOCK:
+        _WORKER_BUSY = True
+        _TASK_STATE["started_at"] = time.time()
+        _TASK_STATE["iteration"] = 0
+        _TASK_STATE["max_turns"] = 0
+        _TASK_STATE["tool"] = ""
+
+
+def _finish_task_state() -> None:
+    """收尾：清忙碌标记 + **未注入的 steer 保底回队** · Finish task, never lose.
+
+    A 跑完（或崩溃）时槽里还剩的补充消息，说明**没来得及注入** ——
+    回队当作下一条消息处理（「绝不丢」是硬约束，不依赖 loop 一定取走）。
+    """
+    global _WORKER_BUSY
+    with _STEER_LOCK:
+        _WORKER_BUSY = False
+        leftover = list(_PENDING_STEER)
+        _PENDING_STEER.clear()
+    for _text, _item in leftover:
+        print(
+            "[steer] pending mid-turn message was not injected → requeued "
+            "as next message (no loss)",
+            flush=True,
+        )
+        try:
+            _MSG_QUEUE.put(_item)
+        except Exception as exc:  # pragma: no cover - 回队失败只记日志
+            print(f"[steer] ⚠️ requeue failed: {exc}", flush=True)
+
+
+def _is_busy() -> bool:
+    """worker 是否正在处理消息 · Whether the serial worker is mid-message."""
+    with _STEER_LOCK:
+        return _WORKER_BUSY
+
+
+def _take_pending_steer() -> list:
+    """取走槽内全部待注入消息（线程安全）· Drain pending steers."""
+    with _STEER_LOCK:
+        items = list(_PENDING_STEER)
+        _PENDING_STEER.clear()
+    return items
+
+
+def _steer_provider() -> "str | None":
+    """loop 每轮轮询：取走待注入消息并拼成一条 · Drain steers for injection.
+
+    多条补充用 ``\\n`` 拼接（设计 §4.9「连发多条」）；取走即视为**已处理**
+    —— 打 seen 标记防飞书重投后重复注入（不重放的对偶保证）。
+    没有待注入消息时返回 ``None``（loop 不做任何事）。
+    """
+    global _last_activity
+    items = _take_pending_steer()
+    if not items:
+        return None
+    texts = []
+    for _text, _item in items:
+        texts.append(_text)
+        try:
+            _mark_processed(_item[1])  # 已注入 = 已处理，防重投重复注入
+        except Exception:
+            pass
+    _last_activity = time.time()  # 用户有动作 → 心跳进度不必再补发
+    print(
+        f"[steer] 📨 draining {len(items)} pending message(s) for injection",
+        flush=True,
+    )
+    return "\n".join(texts)
+
+
+def _task_progress_hook(fields: dict) -> None:
+    """loop 进度上报 → 任务状态快照（忙碌回执透传用）· Progress sink.
+
+    只在 worker 忙碌时记（空闲时 loop 的进度无意义，也避免与下一条消息的
+    初始状态竞争）。异常不外抛（上报失败绝不影响主流程）。
+    """
+    with _STEER_LOCK:
+        if not _WORKER_BUSY:
+            return
+        for _key in ("iteration", "max_turns", "tool"):
+            if _key in fields:
+                _TASK_STATE[_key] = fields[_key]
+
+
+def _busy_status_text() -> str:
+    """当前任务状态文案 · Current-task status detail for the busy ack.
+
+    形如 ``5 分钟，第 3/10 轮，正在执行: read_file``（英文同理）。
+    状态快照来自 ``_TASK_STATE``（loop 通过 ``_task_progress_hook`` 上报）。
+    """
+    t = reporter.locales.t
+    with _STEER_LOCK:
+        started = _TASK_STATE.get("started_at", 0.0) or 0.0
+        iteration = _TASK_STATE.get("iteration", 0)
+        max_turns = _TASK_STATE.get("max_turns", 0)
+        tool = _TASK_STATE.get("tool", "") or "-"
+    elapsed_s = max(0.0, time.time() - started) if started else 0.0
+    if elapsed_s >= 60:
+        elapsed = t("commands.busy_elapsed_min", minutes=int(elapsed_s // 60))
+    else:
+        elapsed = t("commands.busy_elapsed_sec", seconds=int(elapsed_s))
+    return t(
+        "commands.busy_status",
+        elapsed=elapsed,
+        iteration=iteration,
+        max_turns=max_turns,
+        tool=tool,
+    )
+
+
+def _message_text_and_type(raw: dict) -> "tuple[str, str]":
+    """提取消息文本与类型（与 ``_process_message`` 同一提取路径）.
+
+    ⚠️ 必须同源：否则会出现「回执说是文本可 steer，处理分支却当命令」的错位。
+    """
+    try:
+        _ev_msg = raw.get("event", {}).get("message", {}) or {}
+        _content_str = _ev_msg.get("content", "")
+        _msg_type = _ev_msg.get("message_type", _ev_msg.get("msg_type", "text"))
+        _mentions = _feishu_build_mentions_map(raw.get("event", {}) or {})
+        return _feishu_extract_text(_content_str, _msg_type, _mentions), _msg_type
+    except Exception:
+        return "", ""
+
+
+def _steerable_reason(text: str, msg_type: str) -> str:
+    """判断能否 steer，返回**不能**的原因（空串 = 可以）· Steer eligibility.
+
+    规则（设计 §4.4 / §4.9，别自行发挥）：
+      - 非文本（图片/文件/卡片）→ 排队
+      - 空文本 → 排队
+      - 命令（``/`` 开头，含 ``/stop`` ``/new``）→ 排队（v1 不做 interrupt；
+        命令必须走命令分支，绝不能当普通文本注入模型）
+      - 单条超 :data:`_STEER_MAX_CHARS` → 排队
+      - 槽内累积将超上限 → 排队（防上下文爆炸）
+    """
+    if msg_type not in _STEER_TEXT_TYPES:
+        return "non_text"
+    body = text or ""
+    if not body.strip():
+        return "empty"
+    if body.lstrip().startswith("/"):
+        return "command"
+    if len(body) > _STEER_MAX_CHARS:
+        return "too_long"
+    with _STEER_LOCK:
+        _pending_len = sum(len(_t) for _t, _ in _PENDING_STEER)
+    # 拼接符（\n）只在槽里已有内容时占一个字符
+    if _pending_len + len(body) + (1 if _pending_len else 0) > _STEER_MAX_CHARS:
+        return "pending_full"
+    return ""
+
+
+def _send_busy_ack(chat_id: str, text: str) -> None:
+    """异步发送忙碌回执（不阻塞 ws 事件循环）· Fire-and-forget busy ack."""
+    if not chat_id or not text:
+        return
+
+    def _target() -> None:
+        try:
+            _run_async(adapter.send_message(chat_id, text))
+        except Exception as exc:
+            print(f"[steer] ⚠️ busy ack send failed: {exc}", flush=True)
+
+    try:
+        _STEER_ACK_EXECUTOR.submit(_target)
+    except Exception as exc:  # pragma: no cover - 线程池已关（关停中）
+        print(f"[steer] ⚠️ busy ack dispatch failed: {exc}", flush=True)
+
+
+# 注册进度上报（模块级，进程内一次）—— 忙碌回执的 iteration/tool 靠它透传。
+_set_progress_hook(_task_progress_hook)
 
 
 def _submit_msg(raw: dict, message_id: str, chat_id: str, sender: dict) -> None:
     """提交消息到后台串行队列（fire-and-forget）· Enqueue message for background processing.
 
-    ws 事件循环线程只做「收事件 + 入队」；业务处理在后台单工作线程串行执行。
+    ws 事件循环线程只做「收事件 + 入队/注入」；业务处理在后台单工作线程串行执行。
+
+    A 档（排队感知回执）：worker 忙碌 → **立即回执**（带当前任务状态），
+    用户不必猜「消息收到没有 / 现在在干嘛」。
+    B 档（steer 注入）：忙碌 + 普通文本 → 进 steer 槽，由 loop 注入正在跑的
+    run（**不重放**为下一条）；图片/文件/命令/超长 → 照旧排队。
     """
     _start_msg_worker()
-    _MSG_QUEUE.put((raw, message_id, chat_id, sender))
+    item = (raw, message_id, chat_id, sender)
+
+    # 空闲 → 行为与改动前**逐字一致**（不入槽、不回执）
+    if not _is_busy():
+        _MSG_QUEUE.put(item)
+        return
+
+    text, msg_type = _message_text_and_type(raw)
+    reason = _steerable_reason(text, msg_type)
+    if not reason:
+        # 竞态兜底：刚判定可 steer 时任务可能已收尾（收尾会清空槽）——
+        # 在锁内复核忙碌标记，避免消息卡在槽里等下一个任务。
+        with _STEER_LOCK:
+            if _WORKER_BUSY:
+                _PENDING_STEER.append((text, item))
+            else:
+                reason = "worker_idle"
+        if not reason:
+            print(
+                f"[steer] 📨 accepted mid-turn message → pending injection "
+                f"({len(text)} chars)",
+                flush=True,
+            )
+            _send_busy_ack(chat_id, reporter.locales.t("commands.busy_steered"))
+            return
+
+    print(f"[steer] ⏳ busy → queued (reason={reason})", flush=True)
+    _send_busy_ack(
+        chat_id,
+        reporter.locales.t("commands.busy_queued", status=_busy_status_text()),
+    )
+    _MSG_QUEUE.put(item)
 
 
 def _stop_msg_worker() -> None:
@@ -1868,7 +2129,10 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
 
     _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
     try:
-        results = _run_async(gateway.process(raw), timeout=_gw_timeout,
+        # steering：把「忙碌中到达的补充」供给 loop（每轮取一次，可多次注入）。
+        # 空闲场景 provider 恒返回 None ⇒ 行为与改动前逐字一致。
+        results = _run_async(gateway.process(raw, steer_provider=_steer_provider),
+                            timeout=_gw_timeout,
                             heartbeat_chat_id=chat_id, heartbeat_adapter=adapter)
         has_response = False
         for r in results:

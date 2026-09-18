@@ -90,7 +90,10 @@ def test_on_msg_marks_in_flight():
 def test_process_message_keeps_dedup_semantics():
     seg = _get_func_source("_process_message")
     # 后台执行 gateway.process（同步等待只发生在后台线程，不再阻塞 ws 事件循环）
-    assert "_run_async(gateway.process(raw), timeout=_gw_timeout" in seg
+    # ⚠️ 契约变更（steering A+B 档）：调用多带一个 steer_provider 形参 ——
+    #    忙碌中到达的补充要从这条链路进 agent loop（见 tests/test_run_feishu_steering.py）
+    assert "gateway.process(raw, steer_provider=_steer_provider)" in seg
+    assert "timeout=_gw_timeout" in seg
     # 处理完成 → 标记 seen + 落 DB
     assert "_mark_processed(message_id)" in seg
     # 硬超时 / 异常 → 不标记 seen，discard in-flight 让飞书重投
@@ -98,6 +101,20 @@ def test_process_message_keeps_dedup_semantics():
     assert "Gateway hard timeout" in seg
     # /restart 的全局 _shutting_down 赋值必须生效（搬迁时保留 global）
     assert "global _last_activity, _shutting_down" in seg
+
+
+def _steer_worker_globals(fn, extra: dict | None = None) -> None:
+    """给提取出来的 worker 函数补齐 steering 收尾钩子（契约变更后的必需依赖）。
+
+    steering A+B 档给 ``_msg_worker_loop`` 增加了 ``_begin_task_state`` /
+    ``_finish_task_state`` 两个引用（前者让忙碌回执能看到进度，后者把没来得及
+    注入的补充回队）。本文件的用例只关心「串行 / 不丢消息 / 优雅退出」，
+    所以注入空实现 —— 收尾行为本身由 tests/test_run_feishu_steering.py 覆盖。
+    """
+    fn.__globals__.setdefault("_begin_task_state", lambda: None)
+    fn.__globals__.setdefault("_finish_task_state", lambda: None)
+    for key, value in (extra or {}).items():
+        fn.__globals__[key] = value
 
 
 # ── 用例 4: 后台串行队列按到达顺序逐条处理（单用户消息不并发、顺序不乱）──
@@ -131,6 +148,9 @@ def test_msg_worker_serial_order():
     submit.__globals__["_process_message"] = fake_process
     worker_loop.__globals__["_process_message"] = fake_process
     worker_loop.__globals__["_MSG_QUEUE"] = q
+    # steering 契约：worker 忙碌态判定（本用例全部按「空闲」提交 → 纯入队路径）
+    submit.__globals__["_is_busy"] = lambda: False
+    _steer_worker_globals(worker_loop)
 
     submit({}, "msg-1", "c1", {})
     submit({}, "msg-2", "c1", {})
@@ -194,6 +214,7 @@ def test_msg_worker_sentinel_graceful_exit():
 
     worker_loop.__globals__["_MSG_QUEUE"] = q
     worker_loop.__globals__["_process_message"] = fake_process
+    _steer_worker_globals(worker_loop)
 
     t = threading.Thread(target=worker_loop, daemon=True)
     t.start()
@@ -217,6 +238,7 @@ def test_msg_worker_survives_message_error():
 
     worker_loop.__globals__["_MSG_QUEUE"] = q
     worker_loop.__globals__["_process_message"] = fake_process
+    _steer_worker_globals(worker_loop)
 
     t = threading.Thread(target=worker_loop, daemon=True)
     t.start()

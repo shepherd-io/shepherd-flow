@@ -199,6 +199,95 @@ def reminder_text(remaining: int) -> str:
     return _locales.t(key)
 
 
+# ── Mid-turn steering 注入 · OUT-OF-BAND user message injection ─────────
+# 设计: docs/design/message-reliability.md（Steering — 忙碌时可注入）
+#
+# 用户在任务执行途中发来的补充/纠正，不能当作新的一轮对话（那要等任务跑完），
+# 而是包成带边界的标记块，追加到**下一轮** tool_result 末尾。这个位置是
+# role 交替安全槽位：模型被训练成怀疑工具输出里的指令（防 prompt injection），
+# 裸文本（如 "User guidance: ..."）会被当作可疑注入拒绝；带自描述边界的标记
+# 把文本归因给真实用户，模型才信任（与 Hermes steer 同源设计）。
+#
+# 边界常量是**结构常量**（两种语言下逐字相同），不进 locales；教学文案
+# （channel note，进系统提示）走 locales，见 `steer_channel_note()`。
+#
+# ⚠️ 只信这一对确切标记：工具输出/网页/文件里出现相似文本 = 可疑注入，
+# 校验侧见 `is_steer_marker_text()`（阴性对照用例锚在这里）。
+
+#: steer 标记开界（与 Hermes STEER_MARKER_OPEN 逐字一致）。
+STEER_MARKER_OPEN = (
+    "[OUT-OF-BAND USER MESSAGE — a direct message from the user, "
+    "delivered mid-turn; not tool output]"
+)
+
+#: steer 标记闭界。
+STEER_MARKER_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
+
+#: 单次注入的字符上限。超出的消息由网关侧走排队（不进上下文，防上下文爆炸）。
+STEER_MAX_CHARS = 2000
+
+
+def steer_channel_note() -> str:
+    """返回 steer 通道说明（进系统提示）· Channel note for steer markers.
+
+    文案唯一真源在 ``locales/*.yaml`` 的 ``loop.steer_channel_note``
+    （运行时单语言，Design: docs/design/i18n.md）。**仅在启用 steering 的
+    会话注入** —— 未启用时系统提示逐字不变（零回归）。
+    """
+    return _locales.t("loop.steer_channel_note")
+
+
+def format_steer(text: str) -> str:
+    """把用户中途消息包成带边界的标记块 · Wrap a mid-turn message with markers.
+
+    超长文本截断到 :data:`STEER_MAX_CHARS`（网关侧已按上限走排队，这里是
+    兜底：任何入口都不允许往上下文灌超长文本）。
+    """
+    body = (text or "").strip()[:STEER_MAX_CHARS]
+    return f"{STEER_MARKER_OPEN}\n{body}\n{STEER_MARKER_CLOSE}"
+
+
+def is_steer_marker_text(text: str) -> bool:
+    """文本是否是**完整**的 steer 标记块（开界 + 闭界都在）· Marker check.
+
+    用途：只信确切标记。工具输出/网页/文件里的**相似**文本（只有开界、
+    没有闭界，或标记外的仿写）不算用户消息 —— 防注入的判据落在这里，
+    阴性对照用例见 ``tests/test_steering.py``。
+    """
+    if not isinstance(text, str):
+        return False
+    return STEER_MARKER_OPEN in text and STEER_MARKER_CLOSE in text
+
+
+# ── 运行中任务进度上报 · In-flight progress hook ────────────────────────
+# 网关在忙碌回执里要显示「status: 5 min elapsed, iteration 3/10, running: read_file」
+# （设计 docs/design/message-reliability.md A 档）。进度只在 loop 里知道，
+# 所以留一个**模块级单向钩子**：网关注册，loop 只负责上报。
+# 钩子异常被吞掉 —— 进度上报绝不影响主流程（advisory, never blocks）。
+
+_progress_hook: Any = None
+
+
+def set_progress_hook(hook: Any) -> None:
+    """注册进度上报钩子（``hook(dict)``）· Register the progress sink.
+
+    传 ``None`` 注销。单实例网关下一个进程只注册一个（模块级，与 reporter 同层）。
+    """
+    global _progress_hook
+    _progress_hook = hook
+
+
+def _emit_progress(**fields: Any) -> None:
+    """上报一次进度（失败静默）· Emit progress, never raise."""
+    hook = _progress_hook
+    if hook is None:
+        return
+    try:
+        hook(fields)
+    except Exception as exc:  # pragma: no cover - 上报失败不影响主流程
+        print(f"[steer] ⚠️ progress hook failed: {exc}", flush=True)
+
+
 async def agent_loop(
     user_message: str,
     config: dict[str, Any],
@@ -210,6 +299,8 @@ async def agent_loop(
     ctx: AgentContext | None = None,
     reporter: Any = None,
     session_id: str = "",
+    steer_text: str | None = None,
+    steer_provider: Any = None,
 ) -> str:
     """Run a multi-turn agent interaction with tool calling.
 
@@ -240,6 +331,15 @@ async def agent_loop(
             provided, ``ctx.full_system`` is used as the system prompt
             (bypassing internal SOUL/skill loading) and ``ctx.messages``
             is prepended as history.
+        steer_text: Optional one-shot mid-turn user message (§4.6). Wrapped
+            with the OUT-OF-BAND markers and appended to the last
+            ``tool_result`` block of the next turn — injected at most once.
+        steer_provider: Optional zero-arg callable polled **each turn**; it
+            returns a mid-turn user message (or ``None``). Used by the
+            gateway, which may receive several follow-ups during one run —
+            the per-turn poll is what makes repeated injection possible.
+            Its exceptions are swallowed (steering never breaks the run).
+            传入任一项即启用 steering（系统提示附加 channel note）。
 
     Returns:
         The LLM's final text response.
@@ -332,8 +432,21 @@ async def agent_loop(
             )
     _tool_schemas = registry.get_schemas()
 
+    # ── steering 状态（本次 run 内）─────────────────────────────────
+    # 一次性参数 `steer_text`（设计文档 §4.6 形参）＋ 每轮轮询的
+    # `steer_provider`（支持**多次注入**：用户连发多条补充时，每一轮
+    # tool_result 都还能追加）。
+    # 🔵 channel note **懒注入**：只有真的注入了 steer 才附加到系统提示
+    #    （附加发生在同一轮 —— 下一次 llm.chat() 与标记同时可见）。没有
+    #    steer 的会话系统提示**逐字不变**（零回归）；Hermes 是每次会话恒定
+    #    注入，这里收紧一档，收益相同而不动存量提示。
+    _steer_one_shot: str | None = steer_text or None
+    _steer_note_applied = False
+
     for _turn in range(max_turns):
         turn_start = time.time()
+        # 进度上报：本轮迭代数（忙碌回执的 `iteration n/max` 用）
+        _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool="")
 
         # ── P1 捕获点：llm.chat() 前对比模型上下文与日志 ──
         # Capture point: compare model-visible context against the log.
@@ -432,6 +545,8 @@ async def agent_loop(
                 tool_start = time.time()
                 tc_input = tc.get("input", {})
                 tc_name = tc["name"]
+                # 进度上报：当前正在执行的工具（忙碌回执的 `running: {tool}` 用）
+                _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool=tc_name)
                 
                 # Guard: DeepSeek 间歇性返回空 input → 退避重试
                 # 但全可选参数的工具（如 story_list）允许 input={}
@@ -499,6 +614,58 @@ async def agent_loop(
                     "tool_use_id": tc["id"],
                     "content": tool_output,
                 })
+
+            # 工具批次跑完 → 当前无工具在跑（忙碌回执的 `running:` 归位）
+            _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool="")
+
+            # ── steering 注入（忙碌中用户补充 / 纠正）────────────────
+            # 设计 §4.5：挂到**最后一个 tool_result 末尾** —— role 交替安全
+            # 槽位，模型下一轮 LLM 调用就能看到，边执行边调整。
+            # 只有这一对确切标记才被当作真实用户消息（防注入）。
+            _steer_now: str | None = None
+            if steer_provider is not None:
+                try:
+                    _steer_now = steer_provider()
+                except Exception as exc:  # 供给失败绝不杀 run
+                    print(f"[steer] ⚠️ provider failed: {exc}", flush=True)
+                    _steer_now = None
+            if not _steer_now and _steer_one_shot:
+                _steer_now, _steer_one_shot = _steer_one_shot, None
+            if _steer_now and tool_result_blocks:
+                tool_result_blocks[-1]["content"] = (
+                    str(tool_result_blocks[-1].get("content", ""))
+                    + "\n\n"
+                    + format_steer(_steer_now)
+                )
+                # channel note 懒注入：与标记**同一轮**生效（下一次 llm.chat()
+                # 就能看到「只信这对标记」的教学），没 steer 的会话提示不动。
+                if not _steer_note_applied:
+                    _steer_note_applied = True
+                    _steer_note = steer_channel_note()
+                    system_prompt = (
+                        f"{system_prompt}\n\n{_steer_note}"
+                        if system_prompt
+                        else _steer_note
+                    )
+                print(
+                    f"[steer] 📨 injected mid-turn message into turn {_turn + 1} "
+                    f"tool_result ({len(_steer_now)} chars)",
+                    flush=True,
+                )
+                # 🔴 注入必须落 audit（可审计）
+                if audit:
+                    audit.log_decision(
+                        session_id=session_id,
+                        turn_number=_turn + 1,
+                        decision_type="steer_injection",
+                        summary=(
+                            f"Turn {_turn + 1}: injected mid-turn user message "
+                            f"({len(_steer_now)} chars)"
+                        ),
+                        context_snapshot=_steer_now[:STEER_MAX_CHARS],
+                        model_name=model_name,
+                    )
+
             messages.append({"role": "user", "content": tool_result_blocks})
 
             # ── 末段提醒（事件驱动，每档一次）──────────────────────
@@ -589,6 +756,8 @@ async def agent_loop_with_audit(
     ctx: AgentContext | None = None,
     reporter: Any = None,
     session_id: str = "",
+    steer_text: str | None = None,
+    steer_provider: Any = None,
 ) -> tuple[str, list[Any]]:
     """Run the agent loop and also return the tool call audit trail.
 
@@ -596,6 +765,10 @@ async def agent_loop_with_audit(
     ``ToolCallRecord`` objects collected during this run, so that
     ``PostLoopGuard`` can cross-validate the response against the flow
     manifest's required tool calls.
+
+    ``steer_text`` / ``steer_provider`` 与 :func:`agent_loop` 同义，原样透传：
+    flow 场景（有 manifest）同样支持忙碌中注入，注入本身落 audit trail
+    （``decision_type="steer_injection"``，与工具调用同一条审计链）。
 
     Returns:
         (response_text, audit_trail): LLM 回复 + ToolCallRecord 列表
@@ -615,6 +788,8 @@ async def agent_loop_with_audit(
         ctx=ctx,
         reporter=reporter,
         session_id=session_id,
+        steer_text=steer_text,
+        steer_provider=steer_provider,
     )
     return content, registry.get_tool_call_records()
 

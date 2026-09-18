@@ -16,7 +16,7 @@
 
 1. [architecture.md](architecture.md) — 分层、模块地图、消息数据流
 2. [design/gateway.md](design/gateway.md) — 消息如何进出框架
-3. [design/message-reliability.md](design/message-reliability.md) — 消息不丢、不重、不乱序
+3. [design/message-reliability.md](design/message-reliability.md) — 消息不丢、不重、不乱序；忙碌时可注入（steering）
 4. [design/flow-engine.md](design/flow-engine.md) — 任务如何被定义、分配、追踪
 5. [design/skills.md](design/skills.md) — 能力如何被组织与注入
 6. [design/tool-system.md](design/tool-system.md) — 工具如何定义、授权、执行与追溯

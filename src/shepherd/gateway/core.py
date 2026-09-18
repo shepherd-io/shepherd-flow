@@ -1624,11 +1624,22 @@ class GatewayCore:
         """
         return self.session_manager.end_session(user_id, chat_id, end_reason=end_reason)
 
-    async def process(self, raw_request: dict) -> list[dict[str, Any]]:
+    async def process(
+        self,
+        raw_request: dict,
+        *,
+        steer_text: str | None = None,
+        steer_provider: Any = None,
+    ) -> list[dict[str, Any]]:
         """Run the full 6-step pipeline.
 
         Args:
             raw_request: Raw platform event payload.
+            steer_text: One-shot mid-turn user message for the running turn
+                （steering A+B 档，见 core/loop.py）。默认 ``None`` —— 不传
+                时行为与改动前逐字一致。
+            steer_provider: 每轮轮询的中途消息供给（网关注入，支持多次注入）。
+                两者都只作用于**本次调用**，不改变 session / root（同 turn 注入）。
 
         Returns:
             A list of result dicts, one per routed agent:
@@ -1651,7 +1662,9 @@ class GatewayCore:
 
         outcome = PROCESSING_SUCCESS
         try:
-            results = await self._run_processing_pipeline(msg, user)
+            results = await self._run_processing_pipeline(
+                msg, user, steer_text=steer_text, steer_provider=steer_provider
+            )
         except Exception:
             outcome = PROCESSING_FAILURE
             raise  # 崩溃兜底（补存 user 消息）已在 pipeline 内完成；此处仅定 outcome
@@ -1768,11 +1781,17 @@ class GatewayCore:
 
     async def _run_processing_pipeline(
         self, msg: InboundMessage, user: PlatformUser,
+        *,
+        steer_text: str | None = None,
+        steer_provider: Any = None,
     ) -> list[dict[str, Any]]:
         """Session → route → agent → gate/review side effects for one message.
 
         Separated from ``process()`` so the processing-status hooks can be
         wrapped in try/finally exactly once per inbound message.
+
+        ``steer_text`` / ``steer_provider`` 原样透传到 agent 层（steering）；
+        不传时全链路与改动前逐字一致。
         """
         results: list[dict[str, Any]] = []
 
@@ -1814,7 +1833,8 @@ class GatewayCore:
                 processed = False
                 try:
                     result = await self._process_for_profile(
-                        msg, user, session_id, profile_id
+                        msg, user, session_id, profile_id,
+                        steer_text=steer_text, steer_provider=steer_provider,
                     )
                     processed = True
                 finally:
@@ -1972,8 +1992,15 @@ class GatewayCore:
         user: PlatformUser,
         session_id: str,
         profile_id: str,
+        *,
+        steer_text: str | None = None,
+        steer_provider: Any = None,
     ) -> dict[str, Any]:
-        """Run agent reasoning and delivery for a single profile."""
+        """Run agent reasoning and delivery for a single profile.
+
+        ``steer_text`` / ``steer_provider``（steering A+B 档）透传给 agent_fn；
+        默认 ``None`` ⇒ 与改动前逐字一致（worker 空闲路径零回归）。
+        """
         result = {
             "profile": profile_id,
             "session_id": session_id,
@@ -2089,6 +2116,7 @@ class GatewayCore:
             try:
                 response_text, audit_trail = await self._run_agent_with_audit(
                     user_message, profile_id, session_id, ctx=ctx,
+                    steer_text=steer_text, steer_provider=steer_provider,
                 )
             except Exception as exc:
                 logger.error(
@@ -2136,6 +2164,7 @@ class GatewayCore:
                 try:
                     response_text, _retry_trail = await self._run_agent_with_audit(
                         user_message, profile_id, session_id, ctx=ctx,
+                        steer_text=steer_text, steer_provider=steer_provider,
                     )
                 except Exception as exc:
                     logger.error(
@@ -2178,6 +2207,7 @@ class GatewayCore:
                 response_text = await self._run_agent(
                     user_message, profile_id, session_id,
                     ctx=ctx,
+                    steer_text=steer_text, steer_provider=steer_provider,
                 )
                 result["response"] = response_text
             except Exception as exc:
@@ -2217,11 +2247,17 @@ class GatewayCore:
     async def _run_agent(
         self, user_message: str, profile_id: str, session_id: str,
         ctx: Any = None,
+        *,
+        steer_text: str | None = None,
+        steer_provider: Any = None,
     ) -> str:
         """Execute the agent loop for a profile.
 
         Uses the injected *agent_fn* if available; otherwise falls
         back to importing ``shepherd.core.loop.agent_loop``.
+
+        🔴 steering 参数**仅在启用时**传参：未启用时不多传任何 kwarg，
+        注入的 agent_fn 与旧签名逐字兼容（零回归）。
         """
         # Load profile config
         config = await self._load_config(profile_id)
@@ -2232,21 +2268,30 @@ class GatewayCore:
             from shepherd.core.loop import agent_loop
             agent_fn = agent_loop
 
+        kwargs: dict[str, Any] = {
+            "profile": profile_id,
+            "ctx": ctx,
+            "reporter": self.reporter,
+            "session_id": session_id,
+        }
+        if steer_text or steer_provider is not None:
+            kwargs["steer_text"] = steer_text
+            kwargs["steer_provider"] = steer_provider
+
         # Run — pass ctx for memory + group-aware injection
-        return await agent_fn(
-            user_message,
-            config,
-            profile=profile_id,
-            ctx=ctx,
-            reporter=self.reporter,
-            session_id=session_id,
-        )
+        return await agent_fn(user_message, config, **kwargs)
 
     async def _run_agent_with_audit(
         self, user_message: str, profile_id: str, session_id: str,
         ctx: Any = None,
+        *,
+        steer_text: str | None = None,
+        steer_provider: Any = None,
     ) -> tuple[str, list[Any]]:
         """Execute agent loop with tool call audit trail · 带审计追踪的 Agent Loop。
+
+        steering 参数透传给 :func:`~shepherd.core.loop.agent_loop_with_audit`；
+        注入本身落 audit trail（``steer_injection``）。
 
         Returns:
             (response_text, audit_trail): LLM 回复 + ToolCallRecord 列表
@@ -2257,14 +2302,17 @@ class GatewayCore:
         # Use audited agent_loop
         from shepherd.core.loop import agent_loop_with_audit
 
-        return await agent_loop_with_audit(
-            user_message,
-            config,
-            profile=profile_id,
-            ctx=ctx,
-            reporter=self.reporter,
-            session_id=session_id,
-        )
+        kwargs: dict[str, Any] = {
+            "profile": profile_id,
+            "ctx": ctx,
+            "reporter": self.reporter,
+            "session_id": session_id,
+        }
+        if steer_text or steer_provider is not None:
+            kwargs["steer_text"] = steer_text
+            kwargs["steer_provider"] = steer_provider
+
+        return await agent_loop_with_audit(user_message, config, **kwargs)
 
     async def _load_config(self, profile_id: str) -> dict[str, Any]:
         """Load configuration for *profile_id*."""
