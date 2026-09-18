@@ -233,8 +233,18 @@ def steer_channel_note() -> str:
     文案唯一真源在 ``locales/*.yaml`` 的 ``loop.steer_channel_note``
     （运行时单语言，Design: docs/design/i18n.md）。**仅在启用 steering 的
     会话注入** —— 未启用时系统提示逐字不变（零回归）。
+
+    标记本身是**协议常量**（:data:`STEER_MARKER_OPEN` / :data:`STEER_MARKER_CLOSE`），
+    与语言无关 ⇒ **不硬写进语言文件、不翻译**：文案里只留 ``{marker_open}`` /
+    ``{marker_close}`` 两个占位符（窄豁免，见 ``locales._PROTOCOL_PLACEHOLDERS``），
+    这里把常量逐字注入（单一真源）——模型在通道说明里看到的边界，与
+    :func:`format_steer` 真正产出的边界**逐字相同**。
     """
-    return _locales.t("loop.steer_channel_note")
+    return _locales.t(
+        "loop.steer_channel_note",
+        marker_open=STEER_MARKER_OPEN,
+        marker_close=STEER_MARKER_CLOSE,
+    )
 
 
 def format_steer(text: str) -> str:

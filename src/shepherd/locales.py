@@ -46,6 +46,7 @@ __all__ = [
     "flatten_values",
     "locales_dir",
     "main",
+    "_PROTOCOL_PLACEHOLDERS",
 ]
 
 
@@ -234,8 +235,10 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _MIXED_DOT_RE = re.compile(
     r"[\u4e00-\u9fff]\s*[·•]\s*[A-Za-z]|[A-Za-z]\s*[·•]\s*[\u4e00-\u9fff]"
 )
-# 占位符 {var} / 斜杠命令 /cmd [args] — 剥离后不参与英文单词检测
-_PLACEHOLDER_RE = re.compile(r"\{[^}]*\}")
+# 插值占位符 {var}（标识符形态 = Python str.format 字段名）——值由调用方提供，
+# 本身就是英文/数字也正常（如 ``{status}`` → "第 3/50 轮"），不算文案语言。
+# ⚠️ 只认标识符形态：``{任意文本}`` 不剥离，否则花括号会变成「任意内容豁免」的后门。
+_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 _SLASH_CMD_RE = re.compile(r"/[A-Za-z][A-Za-z-]*(?:\s+[A-Za-z][A-Za-z|]*)*")
 # 纯字母词（连字符词如 coding-flow 拆成 coding + flow 各自检测）
 _WORD_RE = re.compile(r"[A-Za-z]+")
@@ -246,15 +249,32 @@ _ZH_WHITELIST = {
     "tokens", "http", "https", "home", "channel", "coding",
 }
 
+# ── 协议常量占位符（**窄豁免**）· Protocol-constant placeholders ──────────────
+# 代码与语言文件之间的**协议常量**（如 steer 标记边界 STEER_MARKER_OPEN/CLOSE）
+# 必须逐字一致 ⇒ 与语言无关、不可翻译 ⇒ **不硬写进语言文件**：语言文件里只留
+# 占位符，由代码注入常量（单一真源）。
+#
+# 豁免面**必须窄**：只准这两个**名字**。禁止整段豁免（剥离一整段文本）与整键
+# 豁免（跳过某个 key）——那会让「运行时单语言」规范被架空。这里登记的是
+# 名字级白名单，豁免面收敛到唯一一处、可审计。
+_PROTOCOL_PLACEHOLDERS = frozenset({"marker_open", "marker_close"})
+_PROTOCOL_PLACEHOLDER_RE = re.compile(
+    r"\{(?:" + "|".join(sorted(_PROTOCOL_PLACEHOLDERS)) + r")\}"
+)
+
 
 def check_no_mixed_language(locales_dir: str | None = None) -> tuple[bool, dict[str, list[str]]]:
     """检测双语混排（docs/design/i18n.md 运行时单语言）· Detect mixed-language values.
 
     - en.yaml 用户可见 value 不应含中文（[\\u4e00-\\u9fff]）
     - zh.yaml 用户可见 value 不应含「中文 · English」混排或非白名单英文单词
-      （占位符 {var}、斜杠命令 /cmd、框架注入来源前缀 [framework-reminder]
-      先剥离；Flow/Story/ID 等白名单豁免）
+      （普通插值占位符 {var}、协议常量占位符 {marker_open}/{marker_close}、
+      斜杠命令 /cmd、框架注入来源前缀 [framework-reminder] 先剥离；
+      Flow/Story/ID 等白名单豁免）
     - 注释（# 开头）天然被 YAML 解析剔除，不参与检测
+    - 豁免是**名字级**的窄豁免（见 :data:`_PROTOCOL_PLACEHOLDERS`）：只认登记过的
+      协议常量占位符，不做整段/整键豁免 —— 硬写进语言文件的英文（含标记原文）
+      仍会被检出
 
     Args:
         locales_dir: 覆盖 locales/ 目录（默认按模块定位）· Override locales dir.
@@ -289,7 +309,13 @@ def check_no_mixed_language(locales_dir: str | None = None) -> tuple[bool, dict[
             else:  # zh
                 if _MIXED_DOT_RE.search(val):
                     issues.append(f"{key}: mixed '·' pattern: {val!r}")
-                cleaned = _PLACEHOLDER_RE.sub("", val)
+                # ① 协议常量占位符（**窄豁免**）：名字级白名单，仅登记过的两个名字。
+                #    剥离后不参与英文单词检测 —— 常量由代码注入（单一真源），
+                #    不是语言内容。豁免不扩大到整段/整键（见 _PROTOCOL_PLACEHOLDERS）。
+                cleaned = _PROTOCOL_PLACEHOLDER_RE.sub("", val)
+                # ② 普通插值占位符 {var}（值由调用方提供，可能本身就是英文/数字）
+                cleaned = _PLACEHOLDER_RE.sub("", cleaned)
+                # ③ 斜杠命令 /cmd [args]
                 cleaned = _SLASH_CMD_RE.sub("", cleaned)
                 # 框架注入来源前缀（[framework-reminder]）是标注而非语言内容 ——
                 # 两种语言下逐字相同，剥离后不参与英文单词检测。

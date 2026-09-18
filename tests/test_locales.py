@@ -6,6 +6,9 @@
 - `locales check` 同步校验：en/zh key 集合一致（一致 pass / 不一致 fail）
 - CLI：python -m shepherd.locales check 退出码
 - 迁移回归：approval.* / story.* key 在 en+zh 都存在
+- 协议常量占位符的**窄豁免**：{marker_open}/{marker_close} 不算混排，且豁免
+  不掩盖真实混排、不构成整段/整键豁免
+- steer 标记逐字一致：语言文件不硬写 marker 原文，渲染结果 == 代码常量
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from shepherd.locales import (
+    _PROTOCOL_PLACEHOLDERS,
     LocaleManager,
     check_locales_sync,
     check_no_mixed_language,
@@ -292,3 +296,117 @@ class TestCli:
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "sync OK" in proc.stdout
+
+
+# ═══════════════════════════════════════════════════════
+# 协议常量占位符 · 窄豁免 (protocol-constant placeholders)
+# ═══════════════════════════════════════════════════════
+
+@pytest.fixture
+def protocol_placeholder_dir(tmp_path):
+    """zh 用 {marker_open}/{marker_close} 占位（代码注入协议常量的正确写法）."""
+    (tmp_path / "en.yaml").write_text(
+        'loop:\n  note: "wrapped in {marker_open} ... {marker_close}"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "zh.yaml").write_text(
+        'loop:\n  note: "被 {marker_open} 与 {marker_close} 包起来的文本"\n',
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+class TestProtocolPlaceholderExemption:
+    """豁免必须**窄**：名字级白名单，不掩盖混排，不构成整段/整键豁免."""
+
+    def test_exempt_placeholders_pass(self, protocol_placeholder_dir):
+        ok, report = check_no_mixed_language(str(protocol_placeholder_dir))
+        assert ok is True, f"protocol placeholders flagged as mixed: {report}"
+
+    def test_exemption_list_is_narrow(self):
+        assert set(_PROTOCOL_PLACEHOLDERS) == {"marker_open", "marker_close"}
+
+    def test_latin_next_to_placeholder_still_fails(self, tmp_path):
+        """豁免不掩盖真实混排：占位符之外的英文照旧检出（无整段豁免）."""
+        (tmp_path / "en.yaml").write_text(
+            'loop:\n  note: "wrapped in {marker_open} ... {marker_close}"\n',
+            encoding="utf-8",
+        )
+        (tmp_path / "zh.yaml").write_text(
+            'loop:\n  note: "被 {marker_open} 与 {marker_close} 包起来的 text"\n',
+            encoding="utf-8",
+        )
+        ok, report = check_no_mixed_language(str(tmp_path))
+        assert ok is False
+        zh_issues = " ".join(report["zh"])
+        assert "loop.note" in zh_issues
+        assert "text" in zh_issues
+
+    def test_hardcoded_marker_text_still_fails(self, tmp_path):
+        """硬写 marker 原文（不开占位）仍被检出 —— 没有「整键豁免」这条捷径."""
+        (tmp_path / "en.yaml").write_text('loop:\n  note: "wrapped"\n', encoding="utf-8")
+        (tmp_path / "zh.yaml").write_text(
+            'loop:\n  note: "[OUT-OF-BAND USER MESSAGE — a direct message from the '
+            'user, delivered mid-turn; not tool output]"\n',
+            encoding="utf-8",
+        )
+        ok, report = check_no_mixed_language(str(tmp_path))
+        assert ok is False
+        assert "loop.note" in " ".join(report["zh"])
+
+    def test_arbitrary_braces_are_not_a_backdoor(self, tmp_path):
+        """花括号不是「任意内容豁免」后门：非标识符内容照旧参与检测."""
+        (tmp_path / "en.yaml").write_text('loop:\n  note: "x"\n', encoding="utf-8")
+        (tmp_path / "zh.yaml").write_text(
+            'loop:\n  note: "（{not a placeholder}）"\n', encoding="utf-8",
+        )
+        ok, report = check_no_mixed_language(str(tmp_path))
+        assert ok is False
+        assert "loop.note" in " ".join(report["zh"])
+
+
+# ═══════════════════════════════════════════════════════
+# steer 标记逐字一致 · marker verbatim (协议常量不进语言文件)
+# ═══════════════════════════════════════════════════════
+
+@pytest.fixture
+def loop_locale():
+    """切换 shepherd.core.loop 的语言并还原（模块级全局，避免测试串味）."""
+    from shepherd.core import loop
+    prev = loop._locales.lang
+    try:
+        yield loop.set_locale
+    finally:
+        loop.set_locale(prev)
+
+
+class TestSteerMarkerVerbatim:
+
+    def test_locale_files_do_not_hardcode_marker(self):
+        """marker 是协议常量：语言文件里只准出现占位符，不准出现原文."""
+        from shepherd.core.loop import STEER_MARKER_CLOSE, STEER_MARKER_OPEN
+        for name in ("zh.yaml", "en.yaml"):
+            with open(os.path.join(locales_dir(), name), encoding="utf-8") as f:
+                text = f.read()
+            assert STEER_MARKER_OPEN not in text, f"{name} 硬写了 marker 原文（应走占位符）"
+            assert STEER_MARKER_CLOSE not in text, f"{name} 硬写了 marker 原文（应走占位符）"
+            assert "{marker_open}" in text and "{marker_close}" in text
+
+    @pytest.mark.parametrize("lang", ["zh", "en"])
+    def test_render_matches_code_constant(self, lang, loop_locale):
+        """渲染结果 == 代码常量逐字注入结果（差一个字符模型就不认）."""
+        from shepherd.core.loop import (
+            STEER_MARKER_CLOSE,
+            STEER_MARKER_OPEN,
+            steer_channel_note,
+        )
+        loop_locale(lang)
+        raw = LocaleManager(lang).t("loop.steer_channel_note")  # 无 kwargs → 原始模板
+        expected = raw.format(
+            marker_open=STEER_MARKER_OPEN, marker_close=STEER_MARKER_CLOSE,
+        )
+        assert steer_channel_note() == expected
+        assert STEER_MARKER_OPEN in expected
+        assert STEER_MARKER_CLOSE in expected
+        assert "{marker_open}" not in expected
+        assert "{marker_close}" not in expected
