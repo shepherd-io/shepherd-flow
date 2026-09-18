@@ -5,6 +5,7 @@ Design: docs/design/message-reliability.md
 Design: docs/design/ack-and-status.md
 """
 import concurrent.futures
+import re
 import json, os, sys, asyncio, threading, time, signal, yaml, random, queue
 from pathlib import Path
 
