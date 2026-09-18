@@ -151,6 +151,12 @@ commands:
   busy_elapsed_sec: "已运行 {seconds} 秒"
   busy_elapsed_min: "已运行 {minutes} 分钟"
   busy_status: "{elapsed}，第 {iteration}/{max_turns} 轮，正在执行: {tool}"
+  # 中断回执（interrupt C 档 · 显式 /stop）—— status 由网关拼（elapsed/iteration/tool）
+  # ⚠️ 中文文案不留拉丁词（混排检测会告警）：状态本身已自解释，不加 "status:" 标签
+  busy_interrupting: "⛔ 收到停止指令，正在中断当前任务…\n（{status}）"
+  # 中断结局回执（任务收尾时补报：生效 / 来不及）
+  interrupted_partial: "⏹ 已按你的要求中断当前任务 —— 上面是已完成的部分结果"
+  interrupt_too_late: "⏹ 未及中断：当前任务已经跑完了（停止指令没有作用到它）"
   processing: "⏳ 处理中..."
   timeout: "抱歉，处理超时了。请再试一次？"
   empty_response: "我这次没有产出有效回复（模型返回空内容），请重试。"

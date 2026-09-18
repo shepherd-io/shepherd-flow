@@ -92,7 +92,11 @@ def test_process_message_keeps_dedup_semantics():
     # 后台执行 gateway.process（同步等待只发生在后台线程，不再阻塞 ws 事件循环）
     # ⚠️ 契约变更（steering A+B 档）：调用多带一个 steer_provider 形参 ——
     #    忙碌中到达的补充要从这条链路进 agent loop（见 tests/test_run_feishu_steering.py）
-    assert "gateway.process(raw, steer_provider=_steer_provider)" in seg
+    # ⚠️ 契约变更（interrupt C 档）：再带一个 interrupt_provider ——
+    #    显式 /stop 的中断请求要从同一条链路进 agent loop 的检查点
+    #    （见 tests/test_run_feishu_interrupt.py）
+    assert "steer_provider=_steer_provider" in seg
+    assert "interrupt_provider=_interrupt_provider" in seg
     assert "timeout=_gw_timeout" in seg
     # 处理完成 → 标记 seen + 落 DB
     assert "_mark_processed(message_id)" in seg

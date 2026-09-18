@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+from shepherd.core.loop import INTERRUPT_FRESHNESS_SECONDS as _INTERRUPT_FRESHNESS_SECONDS
 from shepherd.gateway.feishu_adapter import (
     _build_mentions_map,
     _extract_text_from_content,
@@ -53,7 +54,37 @@ _FUNCS = [
     "_steerable_reason",
     "_submit_msg",
     "_msg_worker_loop",
+    # interrupt C 档（卡片 TASK-0002）：`_submit_msg` 的显式中断闸门依赖它们，
+    # 不提进命名空间就会 NameError（行为断言见 tests/test_run_feishu_interrupt.py）。
+    "_interrupt_reason",
+    "_interrupt_audit",
+    "_request_interrupt",
+    "_interrupt_provider",
+    "_interrupt_outcome",
 ]
+
+#: 中断相关的模块级常量（从 AST 取，避免与源码漂移）
+_INTERRUPT_CONSTS = (
+    "_INTERRUPT_COMMANDS",
+    "_INTERRUPT_PREFIXES",
+    "_INTERRUPT_BARE_STOP_MAX_CHARS",
+)
+
+
+def _const(name: str):
+    for node in TREE.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == name for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"module-level constant {name} not found in {RUN_FEISHU}")
+
+
+class _AuditStub:
+    """审计替身：A+B 用例只在「忙碌 + 显式停止」时才可能触到审计（不写生产库）。"""
+
+    def log_decision(self, **kwargs):
+        pass
 
 #: 回执发送函数单独提取 —— 默认被替换成「记录器」，需要真实现时用 ``_real_send_busy_ack``
 _ACK_FUNC = "_send_busy_ack"
@@ -103,6 +134,11 @@ def _build_ns(*, ack=None, start_worker=None) -> dict:
         "_STEER_LOCK": threading.Lock(),
         "_TASK_STATE": {"started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": ""},
         "_WORKER_BUSY": False,
+        # interrupt C 档的模块级状态（真源码里由模块加载时初始化）
+        "_INTERRUPT_REQUEST": None,
+        "_INTERRUPT_HITS": 0,
+        "_INTERRUPT_FRESHNESS_SECONDS": _INTERRUPT_FRESHNESS_SECONDS,
+        "_INTERRUPT_AUDIT": _AuditStub(),
         "_MSG_QUEUE": queue.Queue(),
         "_MSG_SHUTDOWN_SENTINEL": None,
         "_feishu_build_mentions_map": _build_mentions_map,
@@ -111,6 +147,8 @@ def _build_ns(*, ack=None, start_worker=None) -> dict:
         "reporter": types.SimpleNamespace(locales=LocaleManager("zh")),
         "_process_message": lambda *a, **kw: None,
     }
+    for _name in _INTERRUPT_CONSTS:
+        ns[_name] = _const(_name)
     ns["_marked"] = marked
     ns["_start_msg_worker"] = start_worker if start_worker is not None else (lambda: None)
     for name in _FUNCS:
@@ -459,9 +497,12 @@ class TestWorkerLoopWiring:
 # ── 契约：网关 → loop 的接线（源码断言，防绕通）────────
 
 class TestWiringContract:
-    def test_process_message_supplies_steer_provider(self):
+    def test_process_message_supplies_steer_and_interrupt_providers(self):
+        """网关 → loop 的两个供给：steer（A+B 档）与 interrupt（C 档）。"""
         seg = _get_source("_process_message")
-        assert "gateway.process(raw, steer_provider=_steer_provider)" in seg
+        assert "gateway.process(" in seg
+        assert "steer_provider=_steer_provider" in seg
+        assert "interrupt_provider=_interrupt_provider" in seg
         assert "timeout=_gw_timeout" in seg
 
     def test_worker_loop_brackets_process_with_task_state(self):
@@ -480,6 +521,11 @@ class TestWiringContract:
     def test_progress_hook_registered_at_module_level(self):
         assert "_set_progress_hook(_task_progress_hook)" in SOURCE
 
-    def test_no_interrupt_implementation_in_this_card(self):
-        """本卡不做 C 档 interrupt（另开卡）：不得出现 interrupt 实现。"""
-        assert "interrupt(" not in SOURCE
+    def test_interrupt_stays_explicit_only(self):
+        """C 档已落地（卡片 TASK-0002）：interrupt 只由显式意图触发 ——
+
+        「默认打断」不存在：登记请求只有一处（`_submit_msg` 的显式闸门内），
+        普通文本仍走 steer（判定与边界断言见 tests/test_run_feishu_interrupt.py）。
+        """
+        assert "_interrupt_reason(text)" in SOURCE
+        assert _get_source("_submit_msg").count("_request_interrupt(") == 1

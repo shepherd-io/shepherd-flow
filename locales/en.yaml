@@ -150,6 +150,11 @@ commands:
   busy_elapsed_sec: "{seconds}s elapsed"
   busy_elapsed_min: "{minutes} min elapsed"
   busy_status: "{elapsed}, iteration {iteration}/{max_turns}, running: {tool}"
+  # Interrupt acks (interrupt C — explicit /stop); status is assembled by the gateway
+  busy_interrupting: "⛔ Stop request received — interrupting the current task...\n(status: {status})"
+  # Interrupt outcome acks (reported when the task winds down: honoured / too late)
+  interrupted_partial: "⏹ Interrupted as you asked — the partial result above is what got done"
+  interrupt_too_late: "⏹ Too late to interrupt — the current task had already finished"
   processing: "⏳ Processing..."
   timeout: "Sorry, timed out. Please try again."
   empty_response: "I didn't produce a valid reply this time (model returned empty content). Please retry."

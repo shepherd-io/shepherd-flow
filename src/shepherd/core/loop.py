@@ -259,6 +259,62 @@ def is_steer_marker_text(text: str) -> bool:
     return STEER_MARKER_OPEN in text and STEER_MARKER_CLOSE in text
 
 
+# ── 中断检查点（显式硬打断）· Interrupt checkpoints ─────────────────────
+# 设计: docs/design/message-reliability.md §十二（中断：显式触发）
+#
+# Shepherd 是**串行单 worker**：默认打断一个 turn 会卡住整个队列（成本远高于
+# Hermes 的并发架构），所以 interrupt **只有显式意图才触发**（判据在网关侧：
+# `/stop` `/cancel` /「停…」开头），普通文本一律走 steer（注入）。
+#
+# loop 侧只做两件事：
+#   1. 在两个检查点轮询 provider —— **每轮 LLM 调用前**、**每个工具执行前**；
+#   2. 请求生效时**立刻退出**并返回**部分结果**（已完成工具之后模型留下的文本），
+#      而不是把当前 turn 跑完 —— 用户要的是「马上停」。
+#
+# 检查点位置的选择：LLM 前 ⇒ 不再浪费一次推理；工具前 ⇒ 不再启动新的副作用
+# （写文件 / 发消息 / 改数据）。两者都落在「即将产生新副作用」之前，语义最干净；
+# 剩余工具**不执行**，也不产生半截结果。
+
+#: 中断请求新鲜度窗口（秒）—— 仿 Hermes 1 小时。
+#: 超过窗口的请求视为**过期**、不生效：防进程重启 / 长时间挂起后误唤醒旧任务
+#: （一个陈旧的「停下」绝不该杀掉此刻正在跑的新任务）。
+INTERRUPT_FRESHNESS_SECONDS = 3600
+
+#: 最近一次 run 的中断原因（``None`` = 正常结束）。
+#: 给上层（网关的 PostLoopGuard 分支）一个「这次是用户要求停下」的信号：中断是
+#: **合法提前退出**，不是「声称完成却没做」，因此不该触发自查重试（重试会把刚返回
+#: 的部分结果覆盖掉，等于把「已停」变成「没停」）。
+#: 与 ``_progress_hook`` 同层：依赖「单 worker 串行」这一网关前提
+#: （docs/design/message-reliability.md §三）—— 同进程内同一时刻只有一个 run。
+_last_interrupt_reason: str | None = None
+
+
+def last_interrupt_reason() -> str | None:
+    """最近一次 run 的中断原因（无中断 → ``None``）· Last interrupt reason."""
+    return _last_interrupt_reason
+
+
+def _poll_interrupt(provider: Any) -> str | None:
+    """在检查点轮询中断请求 · Poll an interrupt request at a checkpoint.
+
+    返回非空字符串 = 请求中断（内容是原因，进日志与审计）；``None`` = 没有请求。
+    provider 抛异常**绝不影响 run**（与 steer 供给同款：可观测性问题不得让任务
+    半途崩掉）；provider 返回非字符串真值 → 归一到 ``user_request``。
+    """
+    if provider is None:
+        return None
+    try:
+        reason = provider()
+    except Exception as exc:
+        print(f"[interrupt] ⚠️ provider failed: {exc}", flush=True)
+        return None
+    if not reason:
+        return None
+    if isinstance(reason, str):
+        return reason
+    return "user_request"
+
+
 # ── 运行中任务进度上报 · In-flight progress hook ────────────────────────
 # 网关在忙碌回执里要显示「status: 5 min elapsed, iteration 3/10, running: read_file」
 # （设计 docs/design/message-reliability.md A 档）。进度只在 loop 里知道，
@@ -301,6 +357,7 @@ async def agent_loop(
     session_id: str = "",
     steer_text: str | None = None,
     steer_provider: Any = None,
+    interrupt_provider: Any = None,
 ) -> str:
     """Run a multi-turn agent interaction with tool calling.
 
@@ -340,10 +397,20 @@ async def agent_loop(
             the per-turn poll is what makes repeated injection possible.
             Its exceptions are swallowed (steering never breaks the run).
             传入任一项即启用 steering（系统提示附加 channel note）。
+        interrupt_provider: Optional zero-arg callable polled **at interrupt
+            checkpoints** (before each LLM call, before each tool execution);
+            a non-empty string return means "user asked to stop" — the run
+            exits immediately and returns the **partial** result (text left by
+            the model after the last completed tool batch). Exceptions are
+            swallowed. 不传 = 行为与改动前逐字一致（无检查点开销）。
 
     Returns:
         The LLM's final text response.
     """
+    # 每个 run 重置中断信号（模块级，供上层读取 —— 见 last_interrupt_reason）
+    global _last_interrupt_reason
+    _last_interrupt_reason = None
+
     # Set up tool registry
     if registry is None:
         registry = _build_registry()
@@ -442,8 +509,25 @@ async def agent_loop(
     #    注入，这里收紧一档，收益相同而不动存量提示。
     _steer_one_shot: str | None = steer_text or None
     _steer_note_applied = False
+    # ── 中断状态（本次 run 内）─────────────────────────────────
+    # 一旦请求生效就**粘住**：同一 run 的后续检查点全部直接退出，不会「停了一下
+    # 又继续跑」。原因字符串用于日志与审计（可回答「谁在什么时候要求停下」）。
+    _interrupt_reason: str | None = None
+    _interrupt_turn: int = 0
 
     for _turn in range(max_turns):
+        # ── 中断检查点 1/2：本轮 LLM 调用前 ──
+        # 请求已生效 ⇒ 立刻退出（不再浪费一次推理），返回部分结果。
+        _interrupt_reason = _poll_interrupt(interrupt_provider)
+        if _interrupt_reason is not None:
+            _interrupt_turn = _turn + 1
+            print(
+                f"[interrupt] ⏹ request honoured at LLM checkpoint "
+                f"(turn {_turn + 1}): {_interrupt_reason!r}",
+                flush=True,
+            )
+            break
+
         turn_start = time.time()
         # 进度上报：本轮迭代数（忙碌回执的 `iteration n/max` 用）
         _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool="")
@@ -541,7 +625,17 @@ async def agent_loop(
 
             # Execute each tool and collect results
             tool_result_blocks: list[dict[str, Any]] = []
+            _tool_interrupted = False
             for tc in tool_calls:
+                # ── 中断检查点 2/2：每个工具执行前 ──
+                # 请求已生效 ⇒ 不再启动新的副作用操作（写文件 / 发消息 / 改数据）；
+                # 剩余工具**不执行**（没执行就没有半截结果），已完成的工具结果保留。
+                _interrupt_reason = _poll_interrupt(interrupt_provider)
+                if _interrupt_reason is not None:
+                    _interrupt_turn = _turn + 1
+                    _tool_interrupted = True
+                    break
+
                 tool_start = time.time()
                 tc_input = tc.get("input", {})
                 tc_name = tc["name"]
@@ -614,6 +708,16 @@ async def agent_loop(
                     "tool_use_id": tc["id"],
                     "content": tool_output,
                 })
+
+            if _tool_interrupted:
+                # 工具批次半途中断 → 跳出主循环，统一走下面的「中断出口」
+                print(
+                    f"[interrupt] ⏹ request honoured at tool checkpoint "
+                    f"(turn {_turn + 1}): {len(tool_result_blocks)}/"
+                    f"{len(tool_calls)} tool(s) completed, the rest not executed",
+                    flush=True,
+                )
+                break
 
             # 工具批次跑完 → 当前无工具在跑（忙碌回执的 `running:` 归位）
             _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool="")
@@ -723,6 +827,37 @@ async def agent_loop(
             )
         return content
 
+    # ── 中断出口（显式 /stop）· Interrupt exit ────────────────────────────
+    # 返回**部分结果**：模型最后留下的文本（没有则回退到最近一段非空输出）。
+    # 与 max_turns 出口同一条纪律：不编造、不拼接工具输出 —— 用户要的是「停下来
+    # 并告诉我进行到哪了」，不是一份事后拼出来的假报告。
+    if _interrupt_reason is not None:
+        _print_tool_summary(tool_counts)
+        _partial = content or _last_content
+        _completed_tools = sum(tool_counts.values())
+        _last_interrupt_reason = _interrupt_reason
+        print(
+            f"[loop] ⏹ exit=interrupted at turn {_interrupt_turn}: "
+            f"reason={_interrupt_reason!r}, {_completed_tools} tool call(s) completed, "
+            f"partial text {len(_partial or '')} chars",
+            flush=True,
+        )
+        # 🔴 中断事件落 audit（可审计：谁在什么时候让哪个 run 停下、留下多少进度）
+        if audit:
+            audit.log_decision(
+                session_id=session_id,
+                turn_number=_interrupt_turn,
+                decision_type="interrupt",
+                summary=(
+                    f"Turn {_interrupt_turn}: interrupted by explicit user request "
+                    f"({_interrupt_reason}); partial result returned "
+                    f"({_completed_tools} tool call(s) completed)"
+                ),
+                context_snapshot=_interrupt_reason[:STEER_MAX_CHARS],
+                model_name=model_name,
+            )
+        return _partial
+
     # Max turns exhausted — return whatever content we have
     _print_tool_summary(tool_counts)
     if not content:
@@ -758,6 +893,7 @@ async def agent_loop_with_audit(
     session_id: str = "",
     steer_text: str | None = None,
     steer_provider: Any = None,
+    interrupt_provider: Any = None,
 ) -> tuple[str, list[Any]]:
     """Run the agent loop and also return the tool call audit trail.
 
@@ -769,6 +905,11 @@ async def agent_loop_with_audit(
     ``steer_text`` / ``steer_provider`` 与 :func:`agent_loop` 同义，原样透传：
     flow 场景（有 manifest）同样支持忙碌中注入，注入本身落 audit trail
     （``decision_type="steer_injection"``，与工具调用同一条审计链）。
+
+    ``interrupt_provider`` 亦原样透传：显式中断（``/stop``）在检查点生效时
+    返回部分结果，并落 ``decision_type="interrupt"`` 审计记录；调用方可用
+    :func:`last_interrupt_reason` 判断本次 run 是否为「用户要求停下」（据此
+    跳过 PostLoopGuard 的自查重试，别把部分结果覆盖掉）。
 
     Returns:
         (response_text, audit_trail): LLM 回复 + ToolCallRecord 列表
@@ -790,6 +931,7 @@ async def agent_loop_with_audit(
         session_id=session_id,
         steer_text=steer_text,
         steer_provider=steer_provider,
+        interrupt_provider=interrupt_provider,
     )
     return content, registry.get_tool_call_records()
 

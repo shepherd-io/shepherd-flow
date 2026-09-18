@@ -1630,6 +1630,7 @@ class GatewayCore:
         *,
         steer_text: str | None = None,
         steer_provider: Any = None,
+        interrupt_provider: Any = None,
     ) -> list[dict[str, Any]]:
         """Run the full 6-step pipeline.
 
@@ -1640,6 +1641,8 @@ class GatewayCore:
                 时行为与改动前逐字一致。
             steer_provider: 每轮轮询的中途消息供给（网关注入，支持多次注入）。
                 两者都只作用于**本次调用**，不改变 session / root（同 turn 注入）。
+            interrupt_provider: 中断检查点轮询的供给（C 档显式中断）；非空返回
+                即让 agent loop 立刻退出并返回部分结果。默认 ``None``。
 
         Returns:
             A list of result dicts, one per routed agent:
@@ -1663,7 +1666,8 @@ class GatewayCore:
         outcome = PROCESSING_SUCCESS
         try:
             results = await self._run_processing_pipeline(
-                msg, user, steer_text=steer_text, steer_provider=steer_provider
+                msg, user, steer_text=steer_text, steer_provider=steer_provider,
+                interrupt_provider=interrupt_provider,
             )
         except Exception:
             outcome = PROCESSING_FAILURE
@@ -1784,14 +1788,15 @@ class GatewayCore:
         *,
         steer_text: str | None = None,
         steer_provider: Any = None,
+        interrupt_provider: Any = None,
     ) -> list[dict[str, Any]]:
         """Session → route → agent → gate/review side effects for one message.
 
         Separated from ``process()`` so the processing-status hooks can be
         wrapped in try/finally exactly once per inbound message.
 
-        ``steer_text`` / ``steer_provider`` 原样透传到 agent 层（steering）；
-        不传时全链路与改动前逐字一致。
+        ``steer_text`` / ``steer_provider`` / ``interrupt_provider`` 原样透传到
+        agent 层（steering + 中断）；不传时全链路与改动前逐字一致。
         """
         results: list[dict[str, Any]] = []
 
@@ -1835,6 +1840,7 @@ class GatewayCore:
                     result = await self._process_for_profile(
                         msg, user, session_id, profile_id,
                         steer_text=steer_text, steer_provider=steer_provider,
+                        interrupt_provider=interrupt_provider,
                     )
                     processed = True
                 finally:
@@ -1995,11 +2001,13 @@ class GatewayCore:
         *,
         steer_text: str | None = None,
         steer_provider: Any = None,
+        interrupt_provider: Any = None,
     ) -> dict[str, Any]:
         """Run agent reasoning and delivery for a single profile.
 
-        ``steer_text`` / ``steer_provider``（steering A+B 档）透传给 agent_fn；
-        默认 ``None`` ⇒ 与改动前逐字一致（worker 空闲路径零回归）。
+        ``steer_text`` / ``steer_provider``（steering A+B 档）与
+        ``interrupt_provider``（中断 C 档）透传给 agent_fn；默认 ``None`` ⇒
+        与改动前逐字一致（worker 空闲路径零回归）。
         """
         result = {
             "profile": profile_id,
@@ -2117,6 +2125,7 @@ class GatewayCore:
                 response_text, audit_trail = await self._run_agent_with_audit(
                     user_message, profile_id, session_id, ctx=ctx,
                     steer_text=steer_text, steer_provider=steer_provider,
+                    interrupt_provider=interrupt_provider,
                 )
             except Exception as exc:
                 logger.error(
@@ -2129,6 +2138,14 @@ class GatewayCore:
             retry_used = False
             from shepherd.gateway.post_loop_guard import PostLoopGuard, GuardDecision
 
+            # 🔴 中断（用户显式 /stop）是**合法提前退出**，不是「声称完成却没做」：
+            #    本次 run 只返回部分结果，绝不能走自查重试 / 追加提醒 —— 重试会用
+            #    空回复覆盖刚返回的部分结果，等于把「已按你的要求停下」变成「什么
+            #    都没做」（设计 §4.8 标注的 guard 误报风险，这里从根上关掉）。
+            from shepherd.core.loop import last_interrupt_reason
+
+            _interrupted_run = last_interrupt_reason() is not None
+
             guard = PostLoopGuard()
             # 使用第一个 manifest（最常见场景：一条消息触发一个流程）
             manifest = manifests[0] if manifests else None
@@ -2139,7 +2156,11 @@ class GatewayCore:
                 audit_trail=audit_trail,
             )
 
-            if guard_result.decision == GuardDecision.RETRY and not retry_used:
+            if (
+                guard_result.decision == GuardDecision.RETRY
+                and not retry_used
+                and not _interrupted_run
+            ):
                 retry_used = True
 
                 # ── Step A: 发送审计消息到飞书 · Send audit message ──
@@ -2165,6 +2186,7 @@ class GatewayCore:
                     response_text, _retry_trail = await self._run_agent_with_audit(
                         user_message, profile_id, session_id, ctx=ctx,
                         steer_text=steer_text, steer_provider=steer_provider,
+                        interrupt_provider=interrupt_provider,
                     )
                 except Exception as exc:
                     logger.error(
@@ -2196,7 +2218,7 @@ class GatewayCore:
                         "请手动判断是否继续 · Please manually determine whether to continue."
                     )
 
-            elif guard_result.decision == GuardDecision.APPEND:
+            elif guard_result.decision == GuardDecision.APPEND and not _interrupted_run:
                 # R3 警告：追加提醒信息 · Append reminder
                 response_text = response_text + "\n" + guard_result.appendix
 
@@ -2208,6 +2230,7 @@ class GatewayCore:
                     user_message, profile_id, session_id,
                     ctx=ctx,
                     steer_text=steer_text, steer_provider=steer_provider,
+                    interrupt_provider=interrupt_provider,
                 )
                 result["response"] = response_text
             except Exception as exc:
@@ -2250,14 +2273,15 @@ class GatewayCore:
         *,
         steer_text: str | None = None,
         steer_provider: Any = None,
+        interrupt_provider: Any = None,
     ) -> str:
         """Execute the agent loop for a profile.
 
         Uses the injected *agent_fn* if available; otherwise falls
         back to importing ``shepherd.core.loop.agent_loop``.
 
-        🔴 steering 参数**仅在启用时**传参：未启用时不多传任何 kwarg，
-        注入的 agent_fn 与旧签名逐字兼容（零回归）。
+        🔴 steering / interrupt 参数**仅在启用时**传参：未启用时不多传任何
+        kwarg，注入的 agent_fn 与旧签名逐字兼容（零回归）。
         """
         # Load profile config
         config = await self._load_config(profile_id)
@@ -2277,6 +2301,8 @@ class GatewayCore:
         if steer_text or steer_provider is not None:
             kwargs["steer_text"] = steer_text
             kwargs["steer_provider"] = steer_provider
+        if interrupt_provider is not None:
+            kwargs["interrupt_provider"] = interrupt_provider
 
         # Run — pass ctx for memory + group-aware injection
         return await agent_fn(user_message, config, **kwargs)
@@ -2287,11 +2313,13 @@ class GatewayCore:
         *,
         steer_text: str | None = None,
         steer_provider: Any = None,
+        interrupt_provider: Any = None,
     ) -> tuple[str, list[Any]]:
         """Execute agent loop with tool call audit trail · 带审计追踪的 Agent Loop。
 
-        steering 参数透传给 :func:`~shepherd.core.loop.agent_loop_with_audit`；
-        注入本身落 audit trail（``steer_injection``）。
+        steering / interrupt 参数透传给
+        :func:`~shepherd.core.loop.agent_loop_with_audit`；注入落 audit trail
+        （``steer_injection``），中断落 ``interrupt``。
 
         Returns:
             (response_text, audit_trail): LLM 回复 + ToolCallRecord 列表
@@ -2311,6 +2339,8 @@ class GatewayCore:
         if steer_text or steer_provider is not None:
             kwargs["steer_text"] = steer_text
             kwargs["steer_provider"] = steer_provider
+        if interrupt_provider is not None:
+            kwargs["interrupt_provider"] = interrupt_provider
 
         return await agent_loop_with_audit(user_message, config, **kwargs)
 

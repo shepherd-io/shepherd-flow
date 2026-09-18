@@ -307,6 +307,7 @@ from shepherd.tools.project_tool import (
 from shepherd.core.loop import set_locale as loop_set_locale
 from shepherd.core.loop import STEER_MAX_CHARS as _STEER_MAX_CHARS
 from shepherd.core.loop import set_progress_hook as _set_progress_hook
+from shepherd.core.loop import INTERRUPT_FRESHNESS_SECONDS as _INTERRUPT_FRESHNESS_SECONDS
 from shepherd.gateway.flow_enforcer import (
     FlowEnforcer,
     Action,
@@ -1465,6 +1466,43 @@ _WORKER_BUSY = False
 #: 可 steer 的消息类型（普通文本；图片/文件/卡片走排队）
 _STEER_TEXT_TYPES = ("text", "post")
 
+# ── C 档：显式中断（硬打断）· Explicit interrupt (hard stop) ──────────────
+# 设计: docs/design/message-reliability.md §十二（中断：显式触发）
+#
+# 🔴 **只有显式意图才触发**：Shepherd 是串行单 worker，打断一个 turn 会**卡住整个
+#    队列** ⇒ 默认打断的代价远高于 Hermes（并发架构，中断只影响单个会话）。
+#    普通文本**一律不触发** —— 误杀长任务的代价比晚一点生效大得多。
+#    （这条边界的断言锚点在 tests/test_run_feishu_interrupt.py）
+# ⏱️ **freshness 窗口**（仿 Hermes 1 小时）：过期请求不生效 —— 防进程重启 / 长时间
+#    挂起后误唤醒旧任务（一个陈旧的「停下」绝不该杀掉此刻正在跑的新任务）。
+# 🔴 中断事件落 audit：请求 / 生效 / 过期 / 未及 四种结局都有记录。
+#
+# 中断与队列的交互（设计 §4.3 标注的风险点，此处写死语义）：
+#   - 中断指令**被消费**（不入队、不重放）：它是一次性控制指令，不是待办内容。
+#   - 作用域 = **当前 run**：用户说「停」停的是正在跑的那条，不追杀队列里的下一条
+#     —— 队列继续正常消费（不卡死），这也是「中断不改变串行模型」的体现。
+#   - 当前任务**半途结束**：只返回部分结果（已完成工具之后模型留下的文本），
+#     剩余工作丢弃（不重跑、不排队）。
+
+#: 显式中断命令（取首个词，可带参数与 ``@提及`` 后缀，如 ``/stop now``）
+_INTERRUPT_COMMANDS = ("/stop", "/cancel")
+#: 显式中断文本前缀（设计 §4.4「停 / 别做 / 先停」开头）
+_INTERRUPT_PREFIXES = (
+    "停下", "停一下", "停止", "先停",
+    "别做", "先别做", "别继续", "不用做", "不要再做",
+)
+#: 「停」开头的**极短**消息（≤ 本长度）也算显式（「停！」「停」）——
+#: 「停机维护窗口在哪？」这类普通句子不得触发（长度闸门就是为它设的）。
+_INTERRUPT_BARE_STOP_MAX_CHARS = 4
+
+#: 中断请求槽 · ``{"reason", "ts", "message_id", "chat_id"}`` 或 ``None``。
+#: ws 事件循环线程写入；msg-worker 里的 agent loop 在检查点轮询读走。
+_INTERRUPT_REQUEST: dict | None = None
+#: 本次任务内中断检查点**实际生效**的次数（>0 ⇒ 任务是半途结束的，收尾要告知）
+_INTERRUPT_HITS = 0
+#: 网关侧中断审计落点（懒建：正常路径不碰 audit.db）· Lazy audit sink.
+_INTERRUPT_AUDIT: Any = None
+
 #: 回执发送线程池 —— 回执**绝不阻塞 ws 事件循环**
 #: （CLOSE-WAIT 根因：ws 线程上任何同步等待都会拖死心跳/重连）。
 _STEER_ACK_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
@@ -1473,27 +1511,37 @@ _STEER_ACK_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 
 
 def _begin_task_state() -> None:
-    """标记 worker 开始处理一条消息 · Mark the worker busy + reset progress."""
-    global _WORKER_BUSY
+    """标记 worker 开始处理一条消息 · Mark the worker busy + reset progress.
+
+    同时**清掉上一条任务遗留的中断请求与计数**：中断的作用域是**当前 run**
+    （用户说「停」停的是正在跑的那条，不追杀队列里的下一条）。
+    """
+    global _WORKER_BUSY, _INTERRUPT_REQUEST, _INTERRUPT_HITS
     with _STEER_LOCK:
         _WORKER_BUSY = True
         _TASK_STATE["started_at"] = time.time()
         _TASK_STATE["iteration"] = 0
         _TASK_STATE["max_turns"] = 0
         _TASK_STATE["tool"] = ""
+        _INTERRUPT_REQUEST = None
+        _INTERRUPT_HITS = 0
 
 
 def _finish_task_state() -> None:
-    """收尾：清忙碌标记 + **未注入的 steer 保底回队** · Finish task, never lose.
+    """收尾：清忙碌标记 + 清中断槽 + **未注入的 steer 保底回队** · Finish task.
 
     A 跑完（或崩溃）时槽里还剩的补充消息，说明**没来得及注入** ——
     回队当作下一条消息处理（「绝不丢」是硬约束，不依赖 loop 一定取走）。
+
+    中断槽同步清空：没有生效的请求不跨任务遗留（+ freshness 窗口双保险）——
+    陈旧的「停下」绝不该作用到下一条消息上。
     """
-    global _WORKER_BUSY
+    global _WORKER_BUSY, _INTERRUPT_REQUEST
     with _STEER_LOCK:
         _WORKER_BUSY = False
         leftover = list(_PENDING_STEER)
         _PENDING_STEER.clear()
+        _INTERRUPT_REQUEST = None
     for _text, _item in leftover:
         print(
             "[steer] pending mid-turn message was not injected → requeued "
@@ -1646,6 +1694,161 @@ def _send_busy_ack(chat_id: str, text: str) -> None:
         print(f"[steer] ⚠️ busy ack dispatch failed: {exc}", flush=True)
 
 
+# ── C 档：显式中断（实现）· Explicit interrupt ───────────────────────────
+# 判定 / 登记 / 轮询 / 结局四件事，逐一对应设计 §4.2 C 档的四条要求。
+
+
+def _interrupt_reason(text: str) -> "str | None":
+    """显式中断意图判定 · Explicit interrupt intent (design §4.2 C / §4.4).
+
+    命中返回原因字符串（进日志与审计），否则 ``None``。规则写死、不自行发挥：
+
+      - 命令：``/stop`` ``/cancel``（可带参数 / ``@提及`` 后缀）
+      - 文本以「停下 / 停一下 / 停止 / 先停 / 别做 / 先别做 / …」开头
+      - **极短**（≤ :data:`_INTERRUPT_BARE_STOP_MAX_CHARS` 字）的「停…」（「停！」）
+
+    🔴 普通文本**一律**返回 ``None`` —— 包括「别动骨架」（补充，走 steer）与
+    「停机维护窗口在哪？」（问句，走 steer）。这条边界有专门断言，别放宽：
+    误杀长任务的代价远大于晚一点生效。
+    """
+    body = (text or "").strip()
+    if not body:
+        return None
+    _parts = body.split()
+    head = _parts[0] if _parts else ""
+    cmd = head.split("@", 1)[0].lower()
+    if cmd in _INTERRUPT_COMMANDS:
+        return "stop_command" if cmd == "/stop" else "cancel_command"
+    for _prefix in _INTERRUPT_PREFIXES:
+        if body.startswith(_prefix):
+            return f"text_prefix:{_prefix}"
+    if body.startswith("停") and len(body) <= _INTERRUPT_BARE_STOP_MAX_CHARS:
+        return "text_prefix:停"
+    return None
+
+
+def _interrupt_audit(
+    decision_type: str, summary: str, chat_id: str = "", detail: str = ""
+) -> None:
+    """中断事件落 audit（失败静默）· Audit sink for interrupt events.
+
+    懒建审计器：**只有真的发生中断**才碰 audit.db（正常路径零开销、零回归）。
+    ``session_id`` 取 chat_id —— 网关层中断没有 session 上下文，用会话标识保证
+    审计行可追溯。任何失败只打日志，绝不影响中断主流程。
+    """
+    global _INTERRUPT_AUDIT
+    if _INTERRUPT_AUDIT is None:
+        try:
+            from shepherd.security.audit import create_audit_logger
+
+            _INTERRUPT_AUDIT = create_audit_logger()
+        except Exception as exc:
+            print(f"[interrupt] ⚠️ audit init failed: {exc}", flush=True)
+            return
+    try:
+        _INTERRUPT_AUDIT.log_decision(
+            session_id=chat_id or "gateway:interrupt",
+            decision_type=decision_type,
+            summary=summary,
+            context_snapshot=detail,
+        )
+    except Exception as exc:
+        print(f"[interrupt] ⚠️ audit log failed: {exc}", flush=True)
+
+
+def _request_interrupt(reason: str, message_id: str = "", chat_id: str = "") -> None:
+    """登记中断请求（线程安全）· Record an explicit interrupt request.
+
+    ws 事件循环线程写入，msg-worker 里的 agent loop 在检查点轮询读走。
+    ``ts`` 用于 **freshness 窗口**（见 :data:`_INTERRUPT_FRESHNESS_SECONDS`）。
+    """
+    global _INTERRUPT_REQUEST
+    with _STEER_LOCK:
+        _INTERRUPT_REQUEST = {
+            "reason": reason,
+            "ts": time.time(),
+            "message_id": message_id,
+            "chat_id": chat_id,
+        }
+    print(f"[interrupt] ⛔ explicit interrupt requested (reason={reason})", flush=True)
+    _interrupt_audit(
+        "interrupt_request",
+        f"Explicit interrupt requested by user (reason={reason})",
+        chat_id=chat_id,
+        detail=f"message_id={message_id}",
+    )
+
+
+def _interrupt_provider() -> "str | None":
+    """loop 检查点轮询：有生效中的中断请求则返回原因 · Interrupt poll.
+
+    返回非空字符串 = 请求中断（loop 在下一个检查点退出并返回部分结果）；
+    无请求 / 请求已过期 → ``None``。过期请求**顺带清除并落审计**：
+    freshness 窗口防「重启 / 长时间挂起后误唤醒旧任务」。
+    """
+    global _INTERRUPT_REQUEST, _INTERRUPT_HITS
+    with _STEER_LOCK:
+        req = _INTERRUPT_REQUEST
+        if not req:
+            return None
+        if time.time() - float(req.get("ts", 0.0)) > _INTERRUPT_FRESHNESS_SECONDS:
+            _INTERRUPT_REQUEST = None
+            _stale = req
+        else:
+            _INTERRUPT_HITS += 1
+            _stale = None
+    if _stale is not None:
+        print(
+            "[interrupt] ⚠️ stale interrupt request dropped "
+            f"(freshness window {_INTERRUPT_FRESHNESS_SECONDS}s)",
+            flush=True,
+        )
+        _interrupt_audit(
+            "interrupt_stale",
+            "Stale interrupt request dropped (freshness window expired)",
+            chat_id=str(_stale.get("chat_id") or ""),
+            detail=(
+                f"reason={_stale.get('reason')} "
+                f"age>{_INTERRUPT_FRESHNESS_SECONDS}s"
+            ),
+        )
+        return None
+    return str(req.get("reason") or "user_request")
+
+
+def _interrupt_outcome() -> str:
+    """本次任务的中断结局（并落审计）· Outcome of this task's interrupt request.
+
+    - ``"honored"`` —— 请求在检查点生效（任务**半途**结束，只返回部分结果）
+    - ``"pending"`` —— 请求登记了但没有检查点命中（任务恰好已跑完，来不及中断）
+    - ``""``        —— 本次任务没有中断请求
+
+    调用点在 `_process_message` 收尾处（`_finish_task_state` 清槽**之前**）——
+    晚了就看不到结局了。
+    """
+    with _STEER_LOCK:
+        _hits = _INTERRUPT_HITS
+        _req = _INTERRUPT_REQUEST
+    if _hits:
+        _outcome = "honored"
+    elif _req:
+        _outcome = "pending"
+    else:
+        return ""
+    _interrupt_audit(
+        f"interrupt_{_outcome}",
+        (
+            f"Interrupt request honoured ({_hits} checkpoint(s) fired); "
+            "task ended mid-way with a partial result"
+            if _outcome == "honored"
+            else "Interrupt request not honoured: the task had already finished"
+        ),
+        chat_id=str((_req or {}).get("chat_id") or ""),
+        detail=str((_req or {}).get("reason") or ""),
+    )
+    return _outcome
+
+
 # 注册进度上报（模块级，进程内一次）—— 忙碌回执的 iteration/tool 靠它透传。
 _set_progress_hook(_task_progress_hook)
 
@@ -1659,6 +1862,8 @@ def _submit_msg(raw: dict, message_id: str, chat_id: str, sender: dict) -> None:
     用户不必猜「消息收到没有 / 现在在干嘛」。
     B 档（steer 注入）：忙碌 + 普通文本 → 进 steer 槽，由 loop 注入正在跑的
     run（**不重放**为下一条）；图片/文件/命令/超长 → 照旧排队。
+    C 档（显式中断）：忙碌 + **显式停止意图**（``/stop`` ``/cancel``「停…」开头）
+    → 登记中断请求 + 立即回执；指令被消费（不入队、不重放）。
     """
     _start_msg_worker()
     item = (raw, message_id, chat_id, sender)
@@ -1669,6 +1874,28 @@ def _submit_msg(raw: dict, message_id: str, chat_id: str, sender: dict) -> None:
         return
 
     text, msg_type = _message_text_and_type(raw)
+
+    # ── C 档：显式中断（只有显式意图才触发；普通文本绝不打断）──
+    # 中断指令**被消费**：不入队、不重放 —— 它是一次性控制指令，不是待办内容。
+    # 立即回执（带当前任务状态），结局在任务收尾时由 `_interrupt_outcome` 再报一次。
+    if msg_type in _STEER_TEXT_TYPES:
+        _ireason = _interrupt_reason(text)
+        if _ireason:
+            _request_interrupt(_ireason, message_id, chat_id)
+            _send_busy_ack(
+                chat_id,
+                reporter.locales.t(
+                    "commands.busy_interrupting", status=_busy_status_text()
+                ),
+            )
+            # 消费即打 seen：控制指令只认一次。不这样做的话，重启后平台重投的
+            # `/stop` 会落到**新任务**上（正是 freshness 窗口要防的「误杀」）。
+            try:
+                _mark_processed(message_id)
+            except Exception:
+                pass
+            return
+
     reason = _steerable_reason(text, msg_type)
     if not reason:
         # 竞态兜底：刚判定可 steer 时任务可能已收尾（收尾会清空槽）——
@@ -2131,7 +2358,13 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     try:
         # steering：把「忙碌中到达的补充」供给 loop（每轮取一次，可多次注入）。
         # 空闲场景 provider 恒返回 None ⇒ 行为与改动前逐字一致。
-        results = _run_async(gateway.process(raw, steer_provider=_steer_provider),
+        # interrupt：显式中断（C 档）同样以供给形式进 loop —— loop 在检查点
+        # 轮询，生效即退出并返回部分结果（见 run_feishu._interrupt_provider）。
+        results = _run_async(gateway.process(
+            raw,
+            steer_provider=_steer_provider,
+            interrupt_provider=_interrupt_provider,
+        ),
                             timeout=_gw_timeout,
                             heartbeat_chat_id=chat_id, heartbeat_adapter=adapter)
         has_response = False
@@ -2145,6 +2378,24 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 _run_async(adapter.send_message(
                     chat_id,
                     reporter.locales.t("commands.empty_response")
+                ))
+            except Exception:
+                pass
+        # ── C 档：本次任务的中断结局（有请求才发第二条回执）──
+        # honored → 任务是**半途**结束、只返回了部分结果，必须明确告知，用户才
+        #           知道「停下了」而不是「正好跑完」；
+        # pending → 请求到达时任务已经跑完（来不及中断），同样如实说：不能让用户
+        #           以为停止生效了。两种结局都已落 audit。
+        _ioutcome = _interrupt_outcome()
+        if _ioutcome:
+            try:
+                _run_async(adapter.send_message(
+                    chat_id,
+                    reporter.locales.t(
+                        "commands.interrupted_partial"
+                        if _ioutcome == "honored"
+                        else "commands.interrupt_too_late"
+                    ),
                 ))
             except Exception:
                 pass
