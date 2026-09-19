@@ -43,8 +43,24 @@ from shepherd.locales import LocaleManager
 _INBOUND_TYPES = (
     "task", "request", "feedback", "reply", "deliver", "done", "query", "answer", "chat",
 )
-# 触发智能体的类型（answer/chat 只做记录或静默）
-_AGENT_TYPES = ("task", "request", "feedback", "reply", "deliver", "done", "query")
+
+# ── 接收方两个判据，**必须拆开**（TASK-0008）──────────────────────
+# 事故：`answer`（某智能体 B 对 query 的答复）在收件方日志/上下文里**整个消失** ——
+# 原因是把「是否回话」当成了「是否进上下文」的唯一判据，一斧子砍掉了后者。
+#
+#  判据 A「是否进上下文」——这条消息要不要交给智能体读？
+#    ⇒ **一律要**：凡「别人发给我」的已知类型都进上下文，无一例外。
+#      依据：`query → answer` 是一次问答的**两半**，`chat` 是通知 —— 收方看不到，
+#      就等于提问方永远不知道自己问的问题被答了（吸收不了 = 信息黑洞）。
+#      判据 A 与 `_INBOUND_TYPES` **同集合**，这正是「不许静默丢弃」的自然表述。
+#  判据 B「是否要求回话」——要不要它再回一句？
+#    ⇒ 按类型另判：`answer`（对话已闭合）/ `chat`（不参与状态机）**不回话**。
+#      送入智能体时随消息带 `suppress_reply=True`，由投递侧抑制回传。
+_CONTEXT_TYPES = _INBOUND_TYPES
+# 静默回话类型（进上下文，但不要求回话）· Context-only, no-reply-expected.
+_SILENT_TYPES = ("answer", "chat")
+# 要求回话的类型（= 原 `_AGENT_TYPES` 语义：触发智能体产出回复）
+_AGENT_TYPES = tuple(t for t in _CONTEXT_TYPES if t not in _SILENT_TYPES)
 # 携带 story_id 需继承的类型
 _STORY_CARRYING_TYPES = ("task", "request", "feedback", "reply", "deliver", "done")
 # 闭合类型：清掉本目标的 Story 绑定
@@ -115,6 +131,7 @@ def note_inbound_receipt(
     sender: str,
     msg_type: str,
     routing: bool,
+    reply: bool = False,
 ) -> None:
     """入站收据：收到即留痕（日志一行 + 审计一条）· Receipt for every inbound frame.
 
@@ -123,9 +140,21 @@ def note_inbound_receipt(
         data: 原始 WS 帧（取 id / conversation_id / content）。
         sender: 发送方 agent_id。
         msg_type: 帧里的 A2A 类型。
-        routing: 是否交给智能体（``False`` = 已知终态 chat/answer，按设计不触发）。
+        routing: **判据 A** —— 是否进上下文（交给智能体阅读）。
+        reply: **判据 B** —— 是否要求回话（``False`` = 进上下文但不回话，
+            如 ``answer``/``chat``）。两个判据分开记，收据才对得上账。
+
+    去向（``disposition``）三值：
+        ``dispatch``           进上下文 + 要求回话（task/request/feedback/reply/deliver/done/query）
+        ``dispatch-no-reply``  进上下文 + 不回话（answer/chat）
+        ``silent``             不进上下文（未知类型，仅 loud 日志）
     """
-    disposition = "dispatch" if routing else "silent"
+    if not routing:
+        disposition = "silent"
+    elif reply:
+        disposition = "dispatch"
+    else:
+        disposition = "dispatch-no-reply"
     msg_id = data.get("id", "?")
     conv = data.get("conversation_id", "") or "-"
     print(
@@ -144,7 +173,8 @@ def note_inbound_receipt(
             decision_type="flute_inbound",
             summary=(
                 f"id={msg_id} type={msg_type} from={sender} "
-                f"routing={'agent' if routing else 'none'} conv={conv}"
+                f"routing={'agent' if routing else 'none'} "
+                f"reply={'yes' if reply else 'no'} conv={conv}"
             ),
             context_snapshot=str(data.get("content", ""))[:500],
         )
@@ -488,15 +518,19 @@ class FluteAdapter(PlatformAdapter):
                 # v4.1（第二批）：入站类型白名单 —— request 提出需求；deliver 是 done
                 # 的新名字（迁移期两者等价，同一处理）。未知类型**不再静默丢弃**：
                 # 记日志后忽略（P0.5 探测结论：静默丢弃会让发送方看到 201 却无反应）。
+                # TASK-0008：上面这条 v2.0 注释里的「chat/answer → silent」是本次事故的
+                # 源头措辞 —— 它把「不回话」写成了「不处理」。**判据已拆开**，见模块顶部
+                # `_CONTEXT_TYPES` / `_SILENT_TYPES`：answer/chat 照样进上下文，只是不回话。
                 msg_type = data.get("type", data.get("msg_type", "chat"))
                 self._last_inbound_type = msg_type
 
                 # 📮 入站收据（TASK-0003）：**先留痕，再决定路由** —— 未知类型、
-                # 已知终态（chat/answer）与正常派发三类都有据可查，杜绝
-                # 「牧笛说 sent、收件方零痕迹」的不可对账状态。
+                # 已知类型（含进上下文但不回话的 answer/chat）与正常派发三类都有据可查，
+                # 杜绝「牧笛说 sent、收件方零痕迹」的不可对账状态。
                 note_inbound_receipt(
                     self.agent_id, data, sender, msg_type,
-                    routing=msg_type in _AGENT_TYPES,
+                    routing=msg_type in _CONTEXT_TYPES,
+                    reply=msg_type in _AGENT_TYPES,
                 )
 
                 if msg_type not in _INBOUND_TYPES:
@@ -542,17 +576,18 @@ class FluteAdapter(PlatformAdapter):
                 # are the sender's responsibility — their bridge already forwarded.
                 # Bridging both sides causes duplicate notifications in Feishu.
 
-                # v4.1: query/answer added — answer doesn't trigger Agent routing
-                if msg_type not in _INBOUND_TYPES:
-                    continue
-
-                # Only task/request/feedback/reply/deliver/done/query trigger Agent;
-                # chat/answer → silent (answer 只做记录)
-                if msg_type not in _AGENT_TYPES:
+                # TASK-0008：判据拆开 —— 「进上下文」与「回话」不是同一件事。
+                #  判据 A（进上下文）：已知入站类型**一律**交给智能体阅读，含 answer/chat。
+                #    ⚠️ 不得再用「不触发 Agent 路由」当作「不进上下文」的理由 ——
+                #    那正是本次事故（某智能体 B 的 answer 在收件方整个消失）。
+                #  判据 B（是否回话）：answer/chat 不回话 ⇒ 随消息带 `suppress_reply`，
+                #    由投递侧（run_feishu.py 的 `_flute_reply_disposition`）抑制回传。
+                if msg_type not in _CONTEXT_TYPES:
                     continue
 
                 # Dispatch to callbacks
                 inbound = await self.extract_message(data)
+                inbound.suppress_reply = msg_type in _SILENT_TYPES
                 for cb in self._callbacks:
                     try:
                         await cb(inbound)

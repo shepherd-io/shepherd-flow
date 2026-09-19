@@ -3542,6 +3542,34 @@ _deployment = _profile_config.get("deployment", {})
 _flute_enabled = "flute" in _deployment.get("platforms", [])
 _flute_config = _deployment.get("flute", {})
 
+
+def _flute_reply_disposition(
+    msg_type: str, origin: str, suppress_reply: bool
+) -> tuple[bool, str]:
+    """牧笛出站**回话判据**：这一轮的响应要不要回传给对端？
+
+    判据统一（TASK-0008）—— 入站消息**一律进上下文**（见 ``_CONTEXT_TYPES``），
+    「是否回话」是**另一件事**，只在这里判定。两条规则，按序命中：
+
+    ① ``return-to-origin``：终态消息（``deliver``/``done``/``answer``）且 ``origin``
+       指向飞书人类 → 报给人类，**不回对端**（v2.1 既有行为，本次逐字保留）。
+    ② ``no-reply-type``：``InboundMessage.suppress_reply``（flute 适配器按
+       ``_SILENT_TYPES`` = ``answer``/``chat`` 置位）→ **进上下文但不回话**：
+       ``answer`` 之后对话已闭合、``chat`` 不参与状态机，自动回传会把一次答复变成
+       又一轮对话（状态机也不允许）。
+
+    其余类型一律回传（``False``），与改动前行为逐字一致。
+
+    Returns:
+        ``(是否抑制, 原因)``；原因只用于日志。
+    """
+    if msg_type in ("deliver", "done", "answer") and origin.startswith("feishu:"):
+        return True, "return-to-origin"
+    if suppress_reply:
+        return True, "no-reply-type"
+    return False, ""
+
+
 if _flute_enabled:
     from shepherd.gateway.flute_adapter import FluteAdapter
 
@@ -3619,14 +3647,26 @@ if _flute_enabled:
                     # v2.1: return-to-origin — a terminal A2A message (done/answer)
                     # whose origin is a human Feishu chat reports to the human via
                     # send_message, NOT back to the sub-agent (avoids 向人类汇报发到子 Agent).
+                    # TASK-0008: 回话判据收进一个函数（`_flute_reply_disposition`）——
+                    # 「进上下文」与「回话」分开判，answer/chat 进上下文但不回话。
                     _fmsg = inbound_msg.raw_payload or {}
                     _ftype = _fmsg.get("type", _fmsg.get("msg_type", ""))
                     _forigin = _fmsg.get("origin", "")
-                    if _ftype in ("deliver", "done", "answer") and _forigin.startswith("feishu:"):
-                        print(
-                            f"[flute] suppress reply-to-subagent (origin={_forigin}, type={_ftype})",
-                            flush=True,
-                        )
+                    _suppress, _why = _flute_reply_disposition(
+                        _ftype, _forigin, bool(getattr(inbound_msg, "suppress_reply", False))
+                    )
+                    if _suppress:
+                        if _why == "return-to-origin":
+                            print(
+                                f"[flute] suppress reply-to-subagent (origin={_forigin}, type={_ftype})",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"[flute] suppress reply-to-peer (origin={_forigin or '-'}, "
+                                f"type={_ftype}, reason={_why}) · 已进上下文，不回话",
+                                flush=True,
+                            )
                         continue
                     # Send via flute adapter — await directly in the SSE event loop
                     # （同一投递层，仅适配器不同：kind 决定形态）

@@ -67,6 +67,16 @@ class InboundMessage:
     raw_payload: dict = field(default_factory=dict)
     """The raw, unmodified event payload from the platform."""
 
+    suppress_reply: bool = False
+    """``True`` = 这条入站消息**进上下文但不要求回话**（判据 B，别与「进不进上下文」混为
+    一谈：进上下文一律要，回不回话按类型另判）。
+
+    目前唯一的生产者是 flute 适配器（``answer`` / ``chat``）：整条消息照样交给智能体
+    阅读（``query → answer`` 是一次问答的两半，收方看不到就等于问题没被答），但投递侧
+    不得自动把本轮的响应回传给对端（对话已闭合 / 通知不参与状态机）。
+    其他平台默认 ``False`` ⟹ 行为与既有实现逐字一致。
+    """
+
     timestamp: float = 0.0
     """Unix timestamp of when the message was received/generated."""
 
