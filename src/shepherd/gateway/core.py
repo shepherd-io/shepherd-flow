@@ -131,6 +131,12 @@ _REQUEST_INTAKE_TYPE = "request"
 _REPLY_TYPES = ("deliver", "done", "feedback", "reply", "answer")
 
 
+#: 牧笛通道在网关里的 chat_id 前缀（``run_feishu._on_flute_message`` 桥接时加：
+#: ``chat_id = f"flute:{inbound_msg.chat_id}"``）。用途见 ``_adapter_owns_channel``：
+#: 桥接进来的牧笛帧自报 ``platform="feishu"``，只能靠载荷 / 这个前缀认出它的真实平台。
+_FLUTE_CHAT_PREFIX = "flute:"
+
+
 def _flute_original(msg) -> dict:
     """Flute 入站消息的原始负载（``_flute_original``），非 Flute 消息返回 {}。"""
     raw = getattr(msg, "raw_payload", None)
@@ -153,6 +159,32 @@ def _flute_conv_id(msg, orig: dict | None = None) -> str:
     raw = getattr(msg, "raw_payload", None)
     raw = raw if isinstance(raw, dict) else {}
     return str(orig.get("conversation_id") or raw.get("conversation_id") or "")
+
+
+def _inbound_platform(msg) -> str:
+    """入站**真实**平台 · True platform of an inbound message.
+
+    **认载荷，不认「谁解析的它」**：牧笛帧经 ``run_feishu._on_flute_message``
+    桥接成飞书形态后再交给 ``FeishuAdapter.extract_message`` 解析，因此
+    ``InboundMessage.platform`` 恒为 ``"feishu"``（解析者自报）—— 拿它判通道归属
+    会把牧笛通道判成「本层拥有」⇒ 拿牧笛 channel id 当飞书 ``receive_id``::
+
+        HTTP 400 / code=230001 ext=invalid receive_id    ← 2026-09-20 事故 / 07:38 复发
+
+    判据（与 :func:`_inbound_channel` 同源 —— 载荷是真源）：
+
+    - 带 ``_flute_original`` 载荷 / ``chat_id`` 带 ``flute:`` 前缀 ⇒ ``"flute"``
+    - 否则取 ``msg.platform``；**非字符串**（测试替身 / 异常对象）⇒ ``""`` = 判不出
+
+    返回 ``""`` 表示「判不出平台」⇒ 调用方一律 fail-open（照旧投，绝不因判据故障丢正文）。
+    """
+    if _flute_original(msg):
+        return "flute"
+    chat_id = getattr(msg, "chat_id", "") or ""
+    if isinstance(chat_id, str) and chat_id.startswith(_FLUTE_CHAT_PREFIX):
+        return "flute"
+    platform = getattr(msg, "platform", "") or ""
+    return platform if isinstance(platform, str) else ""
 
 
 # ── 入站属于哪条通道 · Which channel does this inbound belong to ─────────
@@ -1581,33 +1613,68 @@ class GatewayCore:
 
             HTTP 400 / code=230001 "invalid receive_id"    ← 2026-09-20 事故（TASK-0003）
 
-        判据：``InboundMessage.platform`` vs 适配器自报平台（``platform_name()``）。
-        同平台 ⇒ 本层投；**两侧都判得出平台且确实不同** ⇒ 本层不投，交给平台调用方
-        用自己的适配器投（牧笛腿：``run_feishu`` 的 ``_on_flute_message`` 已
-        ``_deliver_out_async(..., adapter=flute_adapter)``）。
+        **两道判据，按序命中**（TASK-0012 补 ①）：
 
-        **fail-open 的两道口子**（都不投 = 可能丢正文，代价高于多投一次）：
-        ``platform`` 为空 / 非字符串（测试替身、异常对象），或判据自身抛错。
-        由 ``_note_foreign_channel_skip`` 留一行痕，保证「不投」不等于「静默」。
+        ① **载荷判据（真源）**：牧笛帧经 ``run_feishu._on_flute_message`` 桥接成
+           **飞书形态**入管线（``chat_id = "flute:dm:…"`` + 顶层 ``_flute_original``），
+           再交给 ``FeishuAdapter.extract_message`` 解析 —— 因此
+           ``InboundMessage.platform`` 是**解析它的适配器**自报的 ``"feishu"``，
+           **证不了**「这条通道属于飞书」。只看 ``platform`` 会把牧笛通道判成
+           「本层拥有」⇒ 照旧 400（2026-09-20 07:38 网关实测复发）。
+           ⇒ 带 ``_flute_original`` 载荷 / ``flute:`` 前缀的通道 = **牧笛通道**，
+           本层只在适配器本身就是牧笛时才投（判据与
+           :func:`_inbound_channel` 同源：看载荷，不看平台名字符串）。
+
+        ② **平台自报判据**（飞书人类 / CLI / 测试替身）：``msg.platform`` vs
+           ``platform_name()``。**两侧都判得出平台且确实不同** ⇒ 本层不投，
+           交给平台调用方用自己的适配器投（牧笛腿：``run_feishu`` 的
+           ``_on_flute_message`` 已 ``_deliver_out_async(..., adapter=flute_adapter)``）。
+
+        **人类怎么看到牧笛对端的答话**（判据① 不做隐式投递后的去向）：
+        终态消息（``deliver``/``done``/``answer``）的 ``origin`` 若指向人类飞书会话，
+        ``build_origin_injection`` 会指示智能体用 ``send_message`` 回人类 ——
+        那条路走 ``send_message._send_to_origin()``，用的是 **origin 里的真实
+        ``chat_id``**（``feishu:oc_…``），与本节判据无关、也不受本层跳过影响。
+        隐式那一路（拿 ``msg.chat_id`` 直接投）对牧笛通道**没有合法收件人**，
+        投出去只能是 400 —— 所以正确答案是**不投**，而不是「猜一个 chat_id」。
+
+        **fail-open 的口子**（都不投 = 可能丢正文，代价高于多投一次）：
+        适配器平台为空/非字符串，或判据自身抛错。由 ``_note_foreign_channel_skip``
+        留一行痕，保证「不投」不等于「静默」。
         """
         try:
-            platform = getattr(msg, "platform", "") or ""
             own = self.adapter.platform_name() or ""
         except Exception as exc:  # noqa: BLE001 - 判不出就按旧行为（不丢正文）
             logger.debug("GatewayCore: channel-ownership probe failed: %s", exc)
             return True
-        if not isinstance(platform, str) or not isinstance(own, str):
-            return True  # 判不出平台 ⇒ fail-open
-        if not platform or not own:
-            return True  # 空串 ⇒ 判不出 ⇒ fail-open（视作同平台，照旧投）
-        return platform == own
+        if not isinstance(own, str) or not own:
+            return True  # 判不出适配器平台 ⇒ fail-open
+
+        # ① 载荷判据（真源）：桥接进来的牧笛帧自报 platform="feishu"，只能靠载荷认。
+        try:
+            src = _inbound_platform(msg)
+        except Exception as exc:  # noqa: BLE001 - 判据故障 ⇒ fail-open（不丢正文）
+            logger.debug("GatewayCore: inbound-platform probe failed: %s", exc)
+            return True
+        if not src:
+            return True  # 空串 = 判不出平台 ⇒ fail-open（视作同平台，照旧投）
+        return src == own
 
     def _note_foreign_channel_skip(self, msg: InboundMessage, what: str) -> None:
-        """非本适配器通道 ⇒ 本层不投递：留一行痕，避免「静默没发出去」。"""
+        """非本适配器通道 ⇒ 本层不投递：留一行痕，避免「静默没发出去」。
+
+        痕里报的必须是**入站真实平台**（:func:`_inbound_platform`）—— 桥接牧笛帧
+        自报 ``platform='feishu'``，照它打印会得到「belongs to 'feishu', not 'feishu'」
+        这种自相矛盾的行（排查时反而误导）。
+        """
+        try:
+            src = _inbound_platform(msg) or "?"
+            own = self.adapter.platform_name() or "?"
+        except Exception:  # noqa: BLE001 - 留痕本身绝不抛
+            src, own = "?", "?"
         print(
             f"[gateway] skip {what} delivery: channel {msg.chat_id!r} belongs to "
-            f"platform {getattr(msg, 'platform', '?')!r}, not {self.adapter.platform_name()!r} "
-            "— caller owns delivery",
+            f"platform {src!r}, not {own!r} — caller owns delivery",
             flush=True,
         )
 
@@ -2112,7 +2179,14 @@ class GatewayCore:
             try:
                 _raw_payload = getattr(msg, "raw_payload", None) or {}
                 _flute_orig = _raw_payload.get("_flute_original") or {}
-                _flute_conv_id = (
+                # 🔴 变量名**不得**叫 `_flute_conv_id`（TASK-0012）：那会遮蔽模块级
+                #    同名函数，而本函数第 2096 行正是**调用**该函数 —— Python 的作用域
+                #    以整个函数为单位 ⇒ 2096 行解析到局部变量（未赋值）⇒
+                #    `UnboundLocalError: cannot access local variable '_flute_conv_id'`。
+                #    实测影响面：回复类类型（deliver/done/feedback/reply/answer）且载荷
+                #    无 story_id 的牧笛入站**全部崩掉**（对端收不到回应）。
+                #    静态防线：tests/tools/scan_local_shadowing.py。
+                _bound_flute_conv_id = (
                     _flute_orig.get("conversation_id")
                     or _raw_payload.get("conversation_id")
                     or ""
@@ -2124,7 +2198,7 @@ class GatewayCore:
                     user_id=user.user_id,
                     chat_id=msg.chat_id,
                     scope="flute",
-                    flute_conv_id=_flute_conv_id,
+                    flute_conv_id=_bound_flute_conv_id,
                 )
             except Exception as exc:
                 logger.warning(

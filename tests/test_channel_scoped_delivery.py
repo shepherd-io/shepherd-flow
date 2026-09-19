@@ -29,6 +29,7 @@ Agent 推理与 DB），断言：
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -150,12 +151,100 @@ def test_adapter_owns_channel_fails_open_when_probe_raises():
     assert core._adapter_owns_channel(_msg("feishu", FEISHU_CHAT)) is True
 
 
+# ── 真桥接形状：牧笛帧经飞书解析 ⇒ ``platform`` 自报 "feishu"（问题 2 现场）──────
+#
+# 事故**复发**（2026-09-20 07:38:13 / 07:38:24 网关实测两次）：
+# ``abc96e2`` 的通道归属判据只看 ``InboundMessage.platform``，而牧笛帧是经
+# ``run_feishu._on_flute_message`` 桥接成**飞书形态**（``chat_id = "flute:dm:…"``
+# + 顶层 ``_flute_original``）再交给 ``FeishuAdapter.extract_message`` 解析的 —
+# ``platform`` 由**解析它的适配器**自报，恒为 ``"feishu"``，证不了通道归属。
+# ⇒ 判据判成「本层拥有」⇒ 又把 ``flute:dm:…`` 当飞书 ``receive_id``：
+#
+#     HTTP 400 / code=230001 ext=invalid receive_id
+#
+# 以下用例一律用**真桥接形状**（与 ``run_feishu`` 组装同形），不用 ``platform="flute"``
+# 的替身形状 —— 替身形状下旧判据「恰好」是对的，这正是它漏过回归的原因。
+
+BRIDGED_FLUTE_CHAT = f"flute:{FLUTE_CHAT}"
+
+
+def _bridged_payload(msg_type: str = "answer") -> dict:
+    """牧笛帧桥成飞书形态后的 ``raw_payload``（顶层带 ``_flute_original``）。"""
+    return {
+        "event": {
+            "type": "flute_message",
+            "sender": {
+                "sender_id": {"open_id": "shepherd:muyangren"},
+                "sender_type": "user",
+            },
+            "message": {
+                "message_id": "flute-4429",
+                "chat_id": BRIDGED_FLUTE_CHAT,
+                "content": json.dumps({"text": "【重发】请重新答复一次"}),
+                "create_time": "1789861025000",
+            },
+        },
+        "_flute_original": {
+            "type": msg_type,
+            "msg_type": msg_type,
+            "sender": "shepherd:muyangren",
+            "channel_id": FLUTE_CHAT,
+            "conversation_id": "conv-c45e72d64142414d",
+            "origin": f"feishu:{FEISHU_CHAT}",
+        },
+    }
+
+
+def _bridged_flute_msg(msg_type: str = "answer") -> InboundMessage:
+    """**真桥接形状**：platform 自报 feishu + chat_id 带 ``flute:`` 前缀 + 牧笛载荷。"""
+    return InboundMessage(
+        platform="feishu",
+        message_id="flute-4429",
+        user_id="shepherd:muyangren",
+        chat_id=BRIDGED_FLUTE_CHAT,
+        chat_type="dm",
+        content="✅ 已复核一遍数据（数字与上次略有出入，以本次实测为准）。",
+        raw_payload=_bridged_payload(msg_type),
+    )
+
+
+@pytest.mark.parametrize("msg_type", ["answer", "chat", "query", "request", "task", "deliver"])
+def test_bridged_flute_channel_is_not_owned_by_feishu_adapter(msg_type):
+    """桥接牧笛帧 ⇒ 飞书层**不拥有**这条通道（修复前：判成 True ⇒ 400）。"""
+    core = _core(_SpyFeishuAdapter())
+    assert core._adapter_owns_channel(_bridged_flute_msg(msg_type)) is False
+
+
+def test_bridged_flute_channel_owned_when_adapter_is_flute():
+    """适配器本身就是牧笛 ⇒ 照旧投（判据不是「见 flute 就拒」）。"""
+
+    class _SpyFlute(_SpyFeishuAdapter):
+        def platform_name(self) -> str:
+            return "flute"
+
+    core = _core(_SpyFlute())
+    assert core._adapter_owns_channel(_bridged_flute_msg()) is True
+
+
+def test_flute_prefix_without_payload_is_also_foreign():
+    """只有 ``flute:`` 前缀、载荷认不出来 ⇒ 也认作牧笛通道（双保险）。"""
+    msg = _bridged_flute_msg()
+    msg.raw_payload = {"type": "chat"}
+    assert _core(_SpyFeishuAdapter())._adapter_owns_channel(msg) is False
+
+
+def test_plain_feishu_inbound_still_owned():
+    """真人飞书入站（无牧笛载荷 / 无前缀）⇒ 零回归，照旧归本层投。"""
+    core = _core(_SpyFeishuAdapter())
+    assert core._adapter_owns_channel(_msg("feishu", FEISHU_CHAT)) is True
+
+
 # ── 步骤⑥：Agent 回复 ───────────────────────────────────────────────────
 
 
-async def _run_step6(platform: str, chat_id: str, capsys):
+async def _run_step6_msg(msg, capsys, session_manager=None):
     adapter = _SpyFeishuAdapter()
-    sm = MagicMock()
+    sm = session_manager or MagicMock()
     sm.load_messages.return_value = []
     core = _core(adapter, session_manager=sm)
 
@@ -174,8 +263,12 @@ async def _run_step6(platform: str, chat_id: str, capsys):
 
     core._run_agent = _fake_agent
 
-    result = await core._process_for_profile(_msg(platform, chat_id), _user(), "sess-1", "agent-a")
+    result = await core._process_for_profile(msg, _user(), "sess-1", "agent-a")
     return adapter, result, capsys.readouterr().out
+
+
+async def _run_step6(platform: str, chat_id: str, capsys):
+    return await _run_step6_msg(_msg(platform, chat_id), capsys)
 
 
 async def test_flute_response_is_not_sent_through_feishu(capsys):
@@ -193,6 +286,20 @@ async def test_feishu_response_still_delivered(capsys):
     assert adapter.sends and adapter.sends[0][0] == FEISHU_CHAT
     assert RESPONSE in adapter.sends[0][1]
     assert "skip agent response delivery" not in out
+
+
+async def test_bridged_flute_step6_never_touches_feishu_adapter(capsys):
+    """**真桥接形状**跑步骤⑥ ⇒ 飞书适配器零调用 + 留痕。
+
+    修复前（``abc96e2`` 之后、本卡之前）：判据把 ``platform='feishu'`` 的桥接牧笛帧
+    判成「本层拥有」⇒ 用 ``flute:dm:…`` 当 ``receive_id`` 投飞书 ⇒
+    HTTP 400 / code=230001（2026-09-20 07:38:13 网关实测）。
+    """
+    adapter, result, out = await _run_step6_msg(_bridged_flute_msg("query"), capsys)
+    assert RESPONSE in result["response"]
+    assert adapter.sends == [], f"牧笛通道 id 被送进了飞书适配器：{adapter.sends}"
+    assert "skip agent response delivery" in out
+    assert BRIDGED_FLUTE_CHAT in out
 
 
 # ── 管线：记忆闸门 / 审查回执（同一根因的另两处）────────────────────────
@@ -271,3 +378,28 @@ async def test_gate_and_review_feedback_respect_channel_ownership(
         assert adapter.sends == [], f"牧笛通道 id 被送进了飞书适配器：{adapter.sends}"
         assert "skip memory-gate feedback delivery" in out
         assert "skip review-agent feedback delivery" in out
+
+
+async def test_bridged_flute_receipts_never_touch_feishu_adapter(capsys):
+    """**真桥接形状**：记忆闸门 / 审查回执同样零调用飞书适配器。
+
+    现场第二次 400（2026-09-20 07:38:24，紧跟 ``[memory] 💾 提取 3 条候选记忆``）
+    就是这条回执 —— 闸门回执用了 ``msg.chat_id``（``flute:dm:…``）当 ``receive_id``。
+    """
+    adapter = _SpyFeishuAdapter()
+    core = _core(
+        adapter,
+        session_manager=MagicMock(),
+        memory_gate=_gate_stub(),
+        review_agent=_review_stub(),
+    )
+    _pipeline_stubs(core, BRIDGED_FLUTE_CHAT)
+
+    results = await core._run_processing_pipeline(_bridged_flute_msg("query"), _user())
+    out = capsys.readouterr().out
+
+    assert len(results) == 1
+    assert adapter.sends == [], f"牧笛通道 id 被送进了飞书适配器：{adapter.sends}"
+    assert "skip memory-gate feedback delivery" in out
+    assert "skip review-agent feedback delivery" in out
+    assert BRIDGED_FLUTE_CHAT in out
