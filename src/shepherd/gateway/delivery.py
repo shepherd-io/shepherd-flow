@@ -15,6 +15,11 @@ and automatic long-message segmentation.
 判据：**「它改变了系统的持久状态吗？」** 是 ⇒ 框架事件 ｜ 否 ⇒ 工具进度。
 （短暂但重要、且**要求用户回应**的提示 —— 如审批卡/确认反问 —— 按框架事件处理。）
 
+**系统消息打标**（卡片 TASK-0020 ①）：本投递层是「网关 → 人类」的唯一出口 ⇒
+出站成功后把 ``message_id``（+ chat_id）登记进 ``system_message_log``。
+飞书回复事件只给 ``parent_id``：登记表是判断「人类引用的那条消息是不是系统消息」的
+唯一依据（人类消息是入站，不经本层 ⇒ 天然不会被登记）。
+
 Design: docs/design/gateway.md, design-message-visual-tiers-v1.0
 """
 
@@ -177,7 +182,46 @@ class DeliveryEngine:
                     i + 1, len(segments), result.error,
                 )
 
+        self._note_system_message(adapter, target, kind, content, results)
         return results
+
+    def _note_system_message(
+        self,
+        adapter: PlatformAdapter,
+        target: str,
+        kind: str,
+        content: str,
+        results: list[SendResult],
+    ) -> None:
+        """① 系统消息打标：出站成功后登记 ``message_id``（+ chat_id）。
+
+        「网关发给人类的消息」= 经本投递层发出的消息 ⇒ 登记它。人类消息是**入站**，
+        不经投递层，天然不会被登记。登记后，入站若 ``parent_id`` 命中这条 ⇒ 说明是
+        **人类显式引用系统消息** ⇒ 走带角色标记的引用注入（见卡片 TASK-0020）。
+
+        旁路语义：平台非飞书（无 ``parent_id`` 概念）/ 无 message_id / 写库失败
+        ⇒ 什么都**不做**，绝不影响投递主链路。
+        """
+        try:
+            platform = ""
+            try:
+                platform = adapter.platform_name() or ""
+            except Exception:
+                platform = ""
+            if platform != "feishu":
+                return
+            ids = [
+                r.message_id
+                for r in results
+                if getattr(r, "success", False) and getattr(r, "message_id", "")
+            ]
+            if not ids:
+                return
+            from shepherd.gateway.system_message_log import record_outbound
+
+            record_outbound(target, ids, kind=kind, text=content or "")
+        except Exception as exc:  # noqa: BLE001 - 登记是旁路，绝不影响投递
+            logger.debug("DeliveryEngine: system-message tagging failed: %s", exc)
 
     def _note_kind(
         self, kind: str, msg_type: str, target: str, content: str

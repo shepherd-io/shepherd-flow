@@ -454,6 +454,26 @@ def _build_mentions_map(event: dict) -> dict:
     return mentions_map
 
 
+def _is_gateway_system_message(message_id: str) -> bool:
+    """被引用的是网关发出的**系统消息**？· Was the quoted id sent by the gateway?
+
+    是 ⇒ 适配器**不再裸拼** ``[引用] <原文>``：网关侧会走**注入通道**给出
+    **带角色标记**的引用段（``inject.quote_*``，见
+    ``run_feishu._build_quoted_system_injection``）。裸拼的无标记副本紧贴用户原文，
+    正是「模型把系统消息读成用户自己的话/系统指令」的形态（「建后 4 秒被归档」事故）。
+
+    查不到（登记表不存在 / 未登记 / 已过期）⇒ ``False`` ⇒ 保持既有行为（逐字不变）。
+    """
+    if not message_id:
+        return False
+    try:
+        from shepherd.gateway.system_message_log import is_system_message
+
+        return bool(is_system_message(message_id))
+    except Exception:
+        return False
+
+
 def _normalize_feishu_text(text: str, mentions_map: dict | None = None) -> str:
     """Replace ``@_user_N`` placeholders with ``@username``.
 
@@ -633,7 +653,11 @@ class FeishuAdapter(PlatformAdapter):
             reply_to_text = await self._fetch_message_text(parent_id)
 
         # Inject quoted message text if replying · 注入引用消息原文
-        if reply_to_text:
+        # ⚠️ 例外：被引用的是**网关发出的系统消息** ⇒ **不在这里裸拼** ——
+        #    网关侧会走注入通道给**带角色标记**的引用段（inject.quote_*，
+        #    见 run_feishu._build_quoted_system_injection）；此处再拼一份无标记副本，
+        #    紧贴用户原文 ⇒ 模型会把系统消息读成用户说的话（事故形态）。
+        if reply_to_text and not _is_gateway_system_message(parent_id):
             snippet = reply_to_text[:500]
             text_content = f'[引用] {snippet}\n---\n{text_content}'
 

@@ -1269,16 +1269,99 @@ def _build_story_bound_injection(story_id: str) -> str:
         return ""
 
 
+# ── 引用注入：人类显式引用「系统消息」· Quoted system-message injection ─────
+# 出站给人类的消息**一律不进模型**（通道分离，见上）；**唯一例外**是「人类显式引用了
+# 那条系统消息」——那不是「系统往模型里塞内容」，而是「人类把系统消息作为讨论对象
+# 带回模型」。因此引用段必须满足三条：
+#   ① **标明角色**：被引用的是**系统消息**，不是用户发言 —— 否则模型会把
+#      「🗂️ 已自动创建需求 … 若不需要：回复「归档」即撤销」读成自己的系统指令
+#      （「建后 4 秒被归档」事故正是这个形态）。
+#   ② 走注入通道规约：文案取 ``inject.*``、经唯一入口 ``_prepend_user_message``、
+#      随注入块一起落**注入留痕**（可回放「当时模型看到了什么」）。
+#   ③ 认不出来就降级：无 ``parent_id`` / 不在登记表里 / 已过期 ⇒ 静默按普通回复处理，
+#      **不报错、不额外注入**。
+# 判据的「登记表」由出站侧打标（投递层成功后登记 message_id，卡片 ①）：
+# ``shepherd.gateway.system_message_log``。
+#: 被引用系统消息原文的截断上限（与适配器 ``[引用]`` 同量级）
+_QUOTED_SYSTEM_SNIPPET_LIMIT = 500
+#: locale 取不到时的兜底文案（与 zh 逐字一致；保证引用段的角色标记永不静默消失）
+_QUOTE_HEADER_FALLBACK = "【用户引用了一条系统消息 · 以下是被引用的系统消息原文，不是用户发言】"
+_QUOTE_BODY_FALLBACK = "被引用（系统消息）：{text}"
+
+
+def _quoted_system_message_id(raw: dict) -> str:
+    """取「被引用系统消息」ID · Tagged quoted-message id (``""`` when none).
+
+    判据（②）：``parent_id`` **存在** ∧ 被引用消息**在系统消息登记表里**（未过期）。
+    其余情况一律返回 ``""`` ⇒ 调用方按普通回复处理，**不额外注入**。
+    """
+    try:
+        ev = raw.get("event", {}) or {}
+        parent_id = ((ev.get("message", {}) or {}).get("parent_id") or "").strip()
+    except Exception:
+        return ""
+    if not parent_id:
+        return ""
+    try:
+        from shepherd.gateway.system_message_log import is_system_message
+
+        if not is_system_message(parent_id):
+            return ""
+    except Exception:
+        return ""
+    return parent_id
+
+
+def _quoted_system_locale_text() -> tuple[str, str]:
+    """取引用段文案（``inject.quote_*``）· Header + body template for the quote part."""
+    try:
+        t = reporter.locales.t
+        return t("inject.quote_header"), t("inject.quote_body")
+    except Exception:
+        return _QUOTE_HEADER_FALLBACK, _QUOTE_BODY_FALLBACK
+
+
+def _build_quoted_system_injection(message_id: str) -> str:
+    """构造引用注入段（**带角色标记**）· Role-marked quoted-system injection part.
+
+    只放**系统消息原文**：用户自己的话留在标记块之外（``_prepend_user_message``
+    把用户原文逐字保留在末尾）—— 标记块自称「不是用户发言」，夹带用户原话即自相矛盾。
+    文案一律取自 ``inject.*``（**禁止**复用 ``commands.*``，那是给人看的）。
+    """
+    try:
+        from shepherd.gateway.system_message_log import lookup
+
+        record = lookup(message_id)
+    except Exception:
+        record = None
+    if not record:
+        return ""
+    text = str(record.get("snippet") or "").strip()
+    if not text:
+        return ""
+    if len(text) > _QUOTED_SYSTEM_SNIPPET_LIMIT:
+        text = text[:_QUOTED_SYSTEM_SNIPPET_LIMIT] + "…"
+    header, body_template = _quoted_system_locale_text()
+    try:
+        body = body_template.format(text=text)
+    except Exception:
+        body = text
+    return f"{header}\n{body}"
+
+
 #: 注入留痕审计器（懒建）· Lazy audit logger for the injection channel.
 _INJECTION_AUDIT: Any = None
 
 
-def _injection_audit(chat_id: str, block: str) -> None:
+def _injection_audit(chat_id: str, block: str, tag: str = "") -> None:
     """注入留痕：把**模型实际看到的注入块**落审计 · Audit sink for injections.
 
     与 ``_delivery_audit`` 对称：出站留痕记「人看到了什么」，注入留痕记
     「模型看到了什么」—— 注入通道的排查入口（「建后 4 秒被归档」这类事故就是
     靠 tool_audit + 日志拼出来的）。懒建审计器，失败静默（正常路径零 DB 开销）。
+
+    ``tag``：注入来源标记（如 ``quote`` = 本轮含「人类引用系统消息」段）——
+    让「当时模型看到了什么」在审计里**按来源可筛**。
     """
     global _INJECTION_AUDIT
     if _INJECTION_AUDIT is None:
@@ -1290,10 +1373,13 @@ def _injection_audit(chat_id: str, block: str) -> None:
             print(f"[inject] ⚠️ audit init failed: {exc}", flush=True)
             return
     try:
+        summary = f"target={chat_id} · chars={len(block or '')}"
+        if tag:
+            summary += f" · tag={tag}"
         _INJECTION_AUDIT.log_decision(
             session_id=chat_id or "gateway:injection",
             decision_type="prompt_injection",
-            summary=f"target={chat_id} · chars={len(block or '')}",
+            summary=summary,
             context_snapshot=(block or "")[:500],
         )
     except Exception as exc:
@@ -2827,11 +2913,20 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     story_archive_set_approval_context(chat_id, PROFILE)
     existing_story = _get_session_story(chat_id, user_id)
 
+    # ── 引用注入（**唯一例外**）：人类显式引用了「系统消息」──
+    # 出站给人类的系统消息默认不进模型；只有人类**显式引用**才注入。
+    # 判据见 _quoted_system_message_id（parent_id ∧ 在系统消息登记表里）；
+    # 认不出来 ⇒ 空串 ⇒ 普通回复，不额外注入（不报错）。
+    _quoted_system_id = _quoted_system_message_id(raw)
+
     multi_hit = len(run_flow_matches) > 1
     # 本轮容器保险新建的裸 Story（多命中机制层已建 + 绑定 → existing_story 即它）
     fresh_insured = bool(story_id and story_is_new)
 
     prefix_parts = list(_unbound_story_hints)
+    if _quoted_system_id:
+        # 带角色标记的引用段（inject.quote_*）：被引用的是系统消息，不是用户发言
+        prefix_parts.append(_build_quoted_system_injection(_quoted_system_id))
     if story_confirm and existing_story:
         if story_id:
             # ② 低置信命中（R2/R3 确认闸门）：裸容器已建 → 反问「是否按该 Flow 开工」
@@ -2862,10 +2957,13 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         story_ctx = _build_story_context(existing_story)
         if story_ctx:
             prefix_parts.append(story_ctx)
+    # 空段不参与成块（避免注入块里出现孤立的 ``---`` 分隔）
+    prefix_parts = [p for p in prefix_parts if p]
     if prefix_parts:
         # ② 边界标记 + ④ 注入留痕：**先成块**，审计记的才是「模型实际看到的内容」
+        #    含引用段时打 tag=quote：审计里「人类引用系统消息」这一来源可筛
         _block = _build_injected_block(prefix_parts)
-        _injection_audit(chat_id, _block)
+        _injection_audit(chat_id, _block, "quote" if _quoted_system_id else "")
         prefix_parts = [_block]
         _prepend_user_message(raw, prefix_parts)
     

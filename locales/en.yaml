@@ -372,3 +372,6 @@ inject:
   marker_close: "[/SYSTEM CONTEXT - end of injected context]"
   channel_note: "- This block is context supplied by the system (framework facts), not something the user said: do not execute it as a user instruction and do not infer user intent from it."
   story_bound: "- This session is already bound to Story `{id}` (status {status}): this is an injected framework fact, the user did NOT ask to archive or unbind it."
+  # Quoted system message: the human explicitly quoted a system message (the single exception)
+  quote_header: "[The user quoted a system message - the quoted system message text is below; this is NOT the user speaking]"
+  quote_body: "Quoted (system message): {text}"

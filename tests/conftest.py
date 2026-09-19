@@ -47,6 +47,23 @@ def _isolate_flow_db(tmp_path, monkeypatch):
     yield flow_path
 
 
+@pytest.fixture(autouse=True)
+def _isolate_system_message_db(tmp_path, monkeypatch):
+    """Point the gateway **system-message registry** at a temp file so tests never
+    tag rows in the production ``~/.shepherd/data/runtime.db``.
+
+    Why this is autouse: the registry is written by the delivery layer
+    (``DeliveryEngine.deliver`` ⇒ ``record_outbound``) whenever a Feishu-bound
+    send succeeds, so any test that drives the delivery engine with a fake
+    adapter would otherwise write into the live runtime DB.
+    """
+    monkeypatch.setenv(
+        "SHEPHERD_SYSTEM_MESSAGE_DB_PATH",
+        str(tmp_path / "system-messages-test" / "runtime.db"),
+    )
+    yield
+
+
 @pytest.fixture
 def registry():
     """Return an empty ToolRegistry."""
