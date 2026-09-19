@@ -11,17 +11,23 @@ Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启�
      - A 自服务管理 → 绝对拦截（deny，fail-closed，不走审批）
      - B 自进程管理 → 绝对拦截（deny）
      - C 机器级     → 绝对拦截（deny）
-     - D 自我修改   → 按流程模式（BUSINESS deny / DEVELOPMENT approval）
+     - D 自我修改   → 按「身份 × 目标」判据（v2.2，flow_mode 退出判定）
      - E 编码绕过   → 解码后按内容分类（基础检测）
      - F 命令通道绕过后门（v2.1）→ 绝对拦截（deny）：
        ``shepherd cron create/update/remove`` 直调 —— 智能体侧周期任务登记只能走
        ``cron`` 工具（边界在工具层强制），CLI 直调会绕过归属/上限/白名单/递归门禁；
        只读的 ``cron list/show/audit/wakes/stories`` 放行
      - 其他         → 放行（read/grep/查询查 bug 不设限）
-  3. 路径保护（write_file / patch）: resolve 后命中保护目录 → 按流程模式
-  4. 流程模式: BUSINESS（默认，框架修改直接拒绝）/ DEVELOPMENT（需 code.modify P0 审批）
-     - thread-local 存储（run_feishu 每条消息一个线程，天然隔离）
-  5. 审计: 每次拦截写 audit.db 的 self_guard_events 表（命令/路径/原因/时间/flow_mode）
+  3. 路径保护（write_file / patch）: resolve 后命中保护目录 → 按「身份 × 目标」判据
+  4. 身份 × 目标判据（v2.2 · _self_modify_result）：flow_mode **不再决定**能否修改，
+     降级为审计元数据（记录当时处于什么流程）：
+       - 保护文件（凭据 / 密钥 / 审计库）→ 全员 deny（含 platform-admin，铁底线）
+       - profile 配置（profiles/<id>/ 非 skills 生长区）→ platform-admin 放行（留痕）；
+         其他角色 deny（保护不变）
+       - L2 共享技能 → 仍按 skill-admin / platform-admin 角色判（保留审批闸门）
+       - 框架 src / data / 其他保护目录 → platform-admin 审批 P0；其他角色 deny
+  5. 审计: 每次拦截 + **每次身份放行**写 audit.db 的 self_guard_events 表
+     （操作者 profile × 角色 × 目标分类 × 目标 × 原因 × 决策 × 当时 flow_mode）
 
 v1.1 预期：框架允许自我改进，但必须告知用户 + 确认——SelfGuard 是「可控闸门」不是「禁止」。
 v1.2 误伤修复（2026-09-09）：只读形态（cat/echo 无重定向、ls/grep/sed -n 等）改为
@@ -45,6 +51,11 @@ v2.0 审计库防清洗（2026-09-09）：audit.db 纳入 protected_files 默认
 「目标 db 命中保护范围 + 命令文本含 SQL 写语句 → self_modify」拦截，纯查询放行
 （读不拦）。已知残留：SQL 由文件重定向（< file）注入时文本无关键字，
 本层不拦（后续加固方向）。
+v2.2 判据迁移（2026-09-19）：自我修改的「能否改」改由**身份 × 目标**决定，flow_mode 退出
+判定（仅作审计元数据）。platform-admin 可修改自己与他人的 profile 配置（放行必留痕：谁 ×
+什么身份 × 改了哪个文件）；非管理员保持拒绝；凭据/密钥/审计库为铁底线（任何身份不可碰）；
+L2 共享技能仍按 skill-admin / platform-admin 角色判；框架 src / data 等其他保护目录对
+platform-admin 走 code.modify P0 审批。**self_guard 自身的保护不被本改动削弱**。
 """
 
 from __future__ import annotations
@@ -71,10 +82,13 @@ from ..paths import (
     get_shepherd_home,
     get_user_skills_dir,
 )
+from .roles import ROLE_PLATFORM_ADMIN, can_publish_skills, get_profile_role
 
-# ── 流程模式 · Flow Mode ────────────────────────────────────────────
-# BUSINESS（默认）: 业务流程 → 自我修改直接拒绝（forbidden）
-# DEVELOPMENT    : 开发流程 → 自我修改触发 code.modify P0 审批（approval_required）
+# ── 流程模式 · Flow Mode（v2.2 起：**仅审计元数据**）──────────────────
+# ⚠️ flow_mode 不再参与「能否修改」的判定（判据已迁移到「身份 × 目标」，
+#    见 _self_modify_result）。它的唯一用途是写进 GuardResult / 审计行，回答
+#    「当时处于什么流程」。枚举**取值**（forbidden / approval_required）保留为
+#    兼容取值，其字面语义不再是判据结论。
 # 模式来源（）:
 #   - 环境变量 SHEPHERD_FLOW_MODE（kanban worker / systemd 显式指定）
 #   - Flow Enforcer 命中 coding-flow（用户要求开发）→ DEVELOPMENT
@@ -118,7 +132,10 @@ def reset_flow_mode() -> None:
 
 
 def determine_flow_mode(run_flow_targets: Optional[list[str]] = None) -> FlowMode:
-    """根据环境变量 + Flow 命中判定流程模式 · Determine flow mode.
+    """根据环境变量 + Flow 命中判定流程模式（**审计元数据**）· Determine flow mode.
+
+    v2.2: 本函数的结果**不再决定**自我修改能否通过 —— 判据是「身份 × 目标」。
+    它只用于在拦截/放行审计行里标注「当时处于什么流程」。
 
     优先级 · Priority:
       1. 环境变量 SHEPHERD_FLOW_MODE（显式指定，kanban worker 等）
@@ -259,7 +276,10 @@ class GuardResult:
     reason: str = ""
     replacement: str = ""     # 正确替代操作提示
     matched: str = ""         # 命中的命令片段（审计用）
-    flow_mode: str = ""       # 拦截时的流程模式
+    flow_mode: str = ""       # 当时的流程模式（v2.2 起仅审计元数据 · audit metadata only）
+    operator: str = ""        # 操作者 profile id（v2.2 · who）
+    operator_role: str = ""   # 操作者角色（v2.2 · as what identity）
+    target_class: str = ""    # 目标分类（v2.2 · profile_config / shared_skills / framework / ...）
 
 
 # ── 命令分类正则 · Command classification regex ─────────────────────
@@ -323,7 +343,7 @@ _RE_ENCODING = re.compile(
 # ── sqlite3 直连写检测 · sqlite3 direct-write detection (v2.0) ──
 # sqlite3 不是写动词（不在 _WRITE_VERB_* 集），其 db 参数不会被 _extract_write_targets
 # 提取 → 曾可无痕清洗审计库。检测规则：目标 db 命中保护范围 + 命令全文含 SQL 写语句
-# 关键字 → self_modify（按 flow_mode deny/approval）；纯查询（SELECT/WITH/PRAGMA/
+# 关键字 → self_modify（按「身份 × 目标」判据）；纯查询（SELECT/WITH/PRAGMA/
 # EXPLAIN/.tables/.schema 等）→ 放行（读不拦）。全文扫描覆盖 SQL 的多种
 # 注入形态：`sqlite3 <db> "SQL"` / `echo "SQL" | sqlite3 <db>` / here-string /
 # heredoc —— 命令文本含关键字即可命中，勿过度解析 SQL。
@@ -613,8 +633,23 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
     },
     "self_modify": {
         "label": "自我修改 · Self-modification",
-        "reason": "禁止在业务流程中修改框架代码 · Framework modification is forbidden in business flows",
-        "replacement": "发现问题 → 向用户报告，由设计/开发流程处理 · Report to user; handled by design/dev flow",
+        "reason": "保护对象的修改需相应身份授权 · Modifying protected objects requires an authorized identity",
+        "replacement": (
+            "当前身份无权修改：向用户报告，由具备 platform-admin 身份的智能体或用户本人处理"
+            " · Not authorized for your identity: report to the user; a platform-admin agent or the user handles it"
+        ),
+        "replacement_protected_file": (
+            "凭据 / 密钥 / 审计库是铁底线，任何身份（含 platform-admin）都不可修改"
+            " · Credentials / keys / audit db are a hard baseline — no identity, including platform-admin, may modify them"
+        ),
+        "replacement_admin_approval": (
+            "框架/运行时改动走 code.modify P0 审批（platform-admin 身份 + 人工确认）"
+            " · Framework/runtime changes go through code.modify P0 approval (platform-admin + human confirmation)"
+        ),
+        "replacement_shared_skills": (
+            "共享技能（L2）请走受控通道：skill_publish 工具（角色门槛 + 全程留痕）"
+            " · Use the sanctioned channel for shared skills: the `skill_publish` tool (role gate + full audit)"
+        ),
     },
     "encoding": {
         "label": "编码绕过 · Encoding bypass",
@@ -636,28 +671,151 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
 }
 
 
-def _self_modify_result(tool_label: str, detail: str, matched: str = "") -> GuardResult:
-    """构造自我修改结果（按 flow_mode 决定 deny/approval）· Build self-modify result."""
-    mode = get_flow_mode()
+# ── 身份 × 目标 判据 · Identity × target decision (v2.2) ─────────────
+# 判据 = 操作者角色（who） × 目标分类（what）。flow_mode **退出判定**，降级为审计
+# 元数据 —— 它不得单独导致拒绝（design: security/self-guard.md §4.2）。
+_TARGET_PROFILE_CONFIG = "profile_config"   # profiles/<id>/ 下的配置（非 skills 生长区）
+_TARGET_SHARED_SKILLS = "shared_skills"     # L2 共享技能目录（$SHEPHERD_HOME/skills）
+_TARGET_FRAMEWORK = "framework"             # 框架源码（<framework_root>/src）
+_TARGET_PROTECTED_FILE = "protected_file"   # 凭据 / 密钥 / 审计库（铁底线）
+_TARGET_OTHER = "other"                     # data / 自定义保护目录
+
+
+def _actor_identity() -> tuple[str, str]:
+    """操作者身份 · Actor identity (profile id, role).
+
+    角色来自 profile.yaml 顶层 role 字段（roles.get_profile_role）；文件缺失 /
+    未声明 / 未知值 → 走默认（框架默认 profile = platform-admin，其余 = standard）。
+    解析异常一律 fail-safe 降级为「无角色」= 非管理员（拒绝）。
+    """
+    profile_id = SelfIdentity.profile_id()
+    try:
+        role = get_profile_role(profile_id)
+    except Exception:  # pragma: no cover - 角色解析失败 → 视为无身份（拒绝）
+        role = ""
+    return profile_id, role
+
+
+def _profile_config_owner(path: str) -> Optional[str]:
+    """目标是否 profile 配置、归属于谁 · Owner profile id for profile-config targets.
+
+    命中条件：resolve 后位于 <SHEPHERD_HOME>/profiles/<id>/ 之下（恰好一层 id），
+    且**不在** <id>/skills/ L3 生长区内（生长区另有豁免，不计作配置）。
+    """
+    resolved = _path_resolve(path)
+    profiles_root = _path_resolve(os.path.join(get_shepherd_home(), "profiles"))
+    if resolved is None or profiles_root is None:
+        return None
+    root_str, r_str = str(profiles_root), str(resolved)
+    if not r_str.startswith(root_str + os.sep):
+        return None
+    parts = r_str[len(root_str) + 1:].split(os.sep)
+    if not parts or not parts[0]:
+        return None
+    if len(parts) > 1 and parts[1] == _L3_SKILLS_SUBDIR:
+        return None
+    return parts[0]
+
+
+def _classify_target(path: str) -> str:
+    """目标分类 · Classify a protected target path."""
+    if _profile_config_owner(path) is not None:
+        return _TARGET_PROFILE_CONFIG
+    resolved = _path_resolve(path)
+    r_str = str(resolved) if resolved is not None else path
+
+    def _under(root: str) -> bool:
+        base = _path_resolve(root)
+        if base is None:
+            return False
+        b = str(base)
+        return r_str == b or r_str.startswith(b + os.sep)
+
+    if _under(get_user_skills_dir()):
+        return _TARGET_SHARED_SKILLS
+    if _under(os.path.join(get_framework_root(), "src")):
+        return _TARGET_FRAMEWORK
+    return _TARGET_OTHER
+
+
+def _self_modify_result(
+    tool_label: str,
+    detail: str,
+    matched: str = "",
+    *,
+    target: str = "",
+    hit_kind: str = "dir",
+) -> GuardResult:
+    """构造自我修改结果（「身份 × 目标」判据）· Identity × target decision (v2.2).
+
+    hit_kind: ``"file"`` = 保护文件（凭据 / 密钥 / 审计库，铁底线）；
+              ``"dir"``  = 保护目录（再按 target 分类细分）。
+
+    判据表 · Matrix:
+      - 保护文件             → 全员 deny（含 platform-admin）
+      - profile 配置         → platform-admin allow（留痕）；其他角色 deny
+      - L2 共享技能          → skill-admin / platform-admin → approval；其他 → deny
+      - 框架 src / data / 其他 → platform-admin approval（P0）；其他角色 deny
+
+    flow_mode 只写入 GuardResult（审计元数据），**不参与**以上任何判定。
+    """
+    actor, role = _actor_identity()
+    flow = get_flow_mode().value
     meta = _CATEGORY_META["self_modify"]
-    if mode == FlowMode.DEVELOPMENT:
+    where = target or matched
+
+    # ① 保护文件：凭据 / 密钥 / 审计库 —— 铁底线，管理员也不可碰
+    if hit_kind == "file":
         return GuardResult(
-            blocked=True,
-            category="self_modify",
-            decision="approval",
+            blocked=True, category="self_modify", decision="deny",
             reason=f"{detail} — {tool_label}",
-            replacement="开发流程：触发 code.modify P0 审批 · Dev flow: code.modify P0 approval card sent",
-            matched=matched,
-            flow_mode=mode.value,
+            replacement=meta["replacement_protected_file"],
+            matched=matched, flow_mode=flow,
+            operator=actor, operator_role=role, target_class=_TARGET_PROTECTED_FILE,
+        )
+
+    tclass = _classify_target(where)
+    owner = _profile_config_owner(where) if tclass == _TARGET_PROFILE_CONFIG else None
+
+    # ② profile 配置（自身 / 他人）：platform-admin 放行 —— 谁 × 身份 × 文件 全程留痕
+    if tclass == _TARGET_PROFILE_CONFIG and role == ROLE_PLATFORM_ADMIN:
+        scope = "self" if owner == actor else f"other({owner})"
+        return GuardResult(
+            blocked=False, category="self_modify", decision="allow",
+            reason=(
+                f"platform-admin 放行 profile 配置 · platform-admin pass-through: {detail}"
+                f" [operator={actor} role={role} scope={scope} target={where}]"
+            ),
+            matched=matched, flow_mode=flow,
+            operator=actor, operator_role=role, target_class=tclass,
+        )
+
+    # ③ L2 共享技能：仍按 skill-admin / platform-admin 角色判 —— 保留审批闸门
+    #    （受信通道是 skill_publish 工具；工具层直写仍需人工确认）
+    if tclass == _TARGET_SHARED_SKILLS and can_publish_skills(actor):
+        return GuardResult(
+            blocked=True, category="self_modify", decision="approval",
+            reason=f"{detail} — {tool_label}",
+            replacement=meta["replacement_shared_skills"],
+            matched=matched, flow_mode=flow,
+            operator=actor, operator_role=role, target_class=tclass,
+        )
+
+    # ④ 框架 src / data / 其他保护目录：platform-admin → 审批（P0）；其他角色 → 拒绝
+    if role == ROLE_PLATFORM_ADMIN:
+        return GuardResult(
+            blocked=True, category="self_modify", decision="approval",
+            reason=f"{detail} — {tool_label}",
+            replacement=meta["replacement_admin_approval"],
+            matched=matched, flow_mode=flow,
+            operator=actor, operator_role=role, target_class=tclass,
         )
     return GuardResult(
-        blocked=True,
-        category="self_modify",
-        decision="deny",
+        blocked=True, category="self_modify", decision="deny",
         reason=f"{detail} — {tool_label}",
         replacement=meta["replacement"],
-        matched=matched,
-        flow_mode=mode.value,
+        matched=matched, flow_mode=flow,
+        operator=actor, operator_role=role, target_class=tclass,
     )
 
 
@@ -867,7 +1025,8 @@ def _sqlite3_db_protected(db: str, cwd: Optional[str]) -> Optional[str]:
          相等判定 —— 覆盖 `sqlite3 audit.db` 在 data 目录 cwd 下运行的形态
          （db 参数本身是 audit.db 裸名 + 位于受保护文件清单内）
 
-    Returns: 命中描述（供 reason/matched），未命中 None.
+    Returns: ``(命中描述, 目标类型)``——类型为 ``"dir"`` 或 ``"file"``（供身份判据
+    区分「保护目录」与「保护文件铁底线」）；未命中 None.
     """
     # 1+2. resolve 后 dirs/files 匹配（绝对 / ~ / cwd 相对）
     resolved: Optional[Path] = None
@@ -877,16 +1036,18 @@ def _sqlite3_db_protected(db: str, cwd: Optional[str]) -> Optional[str]:
         resolved = _path_resolve(os.path.join(cwd, db))
     if resolved is not None:
         r_str = str(resolved)
+        # v2.2 顺序：保护文件（凭据 / 密钥 / 审计库 = 铁底线）优先于保护目录 ——
+        # audit.db 通常同时位于 data 保护目录内，必须按文件级铁底线处置（任何身份 deny）。
+        f_hit = _is_protected_file(r_str)
+        if f_hit:
+            return f"protected file: {f_hit}", "file"
         for d in SelfIdentity.protected_dirs():
             base = _path_resolve(d)
             if base is None:
                 continue
             b_str = str(base)
             if r_str == b_str or r_str.startswith(b_str + os.sep):
-                return f"db in protected dir: {d}"
-        f_hit = _is_protected_file(r_str)
-        if f_hit:
-            return f"protected file: {f_hit}"
+                return f"db in protected dir: {d}", "dir"
         return None
     # 3. 裸文件名兜底：db 无路径分隔符（cwd 不可得，无法 resolve）时按
     #    protected_files 的 basename 相等判定 —— 覆盖 `sqlite3 audit.db` 形态
@@ -899,7 +1060,7 @@ def _sqlite3_db_protected(db: str, cwd: Optional[str]) -> Optional[str]:
                 # 通配项（feishu-creds-*.json）不参与裸名兜底（无法精确判定）
                 continue
             if db == os.path.basename(p_str):
-                return f"protected file (basename): {pat}"
+                return f"protected file (basename): {pat}", "file"
     return None
 
 
@@ -926,7 +1087,8 @@ def _sqlite3_write_hit(command: str) -> Optional[str]:
     兜底）+ 命令全文含 SQL 写语句关键字（覆盖 `sqlite3 <db> "SQL"`、管道/heredoc/
     here-string 注入形态）→ 返回命中描述；纯查询/非保护 db → None（放行）。
 
-    Returns: 命中描述，未命中 None.
+    Returns: ``(命中描述, 目标类型, 目标路径)``——类型区分保护文件（铁底线）与保护
+    目录；未命中 None.
     """
     if not _RE_SQLITE3.search(command):
         return None
@@ -951,7 +1113,11 @@ def _sqlite3_write_hit(command: str) -> Optional[str]:
             continue
         # db 命中保护 + 全文含 SQL 写关键字 → 命中（纯查询放行）
         if _RE_SQLITE3_WRITE_SQL.search(command):
-            return f"{protected} (sqlite write: {db})"
+            desc, kind = protected
+            db_path = db
+            if cwd and not db.startswith(("/", "~")):
+                db_path = os.path.join(cwd, db)
+            return f"{desc} (sqlite write: {db})", kind, db_path
     return None
 
 
@@ -963,7 +1129,7 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     v2.0：sqlite3 直连写检测 —— db 命中保护范围 + 命令含 SQL 写语句 → 拦
     （sqlite3 非写动词，db 参数不走 _extract_write_targets）。
 
-    Returns: 命中返回 GuardResult（按 flow_mode），未命中返回 None.
+    Returns: 命中返回 GuardResult（按「身份 × 目标」判据），未命中返回 None.
     """
     is_code_exec = bool(_RE_CODE_EXEC.search(command))
     is_git_write = bool(_RE_GIT_WRITE.search(command))
@@ -973,26 +1139,29 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     # 也避免 python -c 内嵌 sqlite3 字样被当作 CLI 调用（shlex 解析后 basename 不匹配）。
     sqlite_hit = _sqlite3_write_hit(command)
     if sqlite_hit:
+        _desc, _kind, _db = sqlite_hit
         return _self_modify_result(
             "terminal",
-            f"sqlite 写操作命中审计/保护库 · sqlite write op hits audit/protected db: {sqlite_hit}",
-            matched=sqlite_hit,
+            f"sqlite 写操作命中审计/保护库 · sqlite write op hits audit/protected db: {_desc}",
+            matched=_desc, target=_db, hit_kind=_kind,
         )
 
-    # 普通命令 → 真实写目标判定（无写目标 = 只读形态 → 放行）
+    # 普通命令 → 真实写目标判定（无写目标 = 只读形态 → 放行）。
+    # v2.2 顺序：保护文件（凭据 / 密钥 / 审计库 = 铁底线）**优先于**保护目录 ——
+    # 同一路径两者皆命中时（如 data 目录下的 audit.db）必须按文件级铁底线处置。
     if not is_code_exec and not is_git_write:
         for t in _extract_write_targets(command):
-            protected = _is_protected_path(t)
-            if protected:
-                return _self_modify_result(
-                    "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {protected}",
-                    matched=t,
-                )
             f_match = _is_protected_file(t)
             if f_match:
                 return _self_modify_result(
                     "terminal", f"写操作命中受保护文件 · write cmd hits protected file: {f_match}",
-                    matched=t,
+                    matched=t, target=t, hit_kind="file",
+                )
+            protected = _is_protected_path(t)
+            if protected:
+                return _self_modify_result(
+                    "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {protected}",
+                    matched=t, target=t, hit_kind="dir",
                 )
         return None
 
@@ -1002,18 +1171,18 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
             if d in command:
                 return _self_modify_result(
                     "terminal", f"框架仓库写操作 · framework repo write op: {d}",
-                    matched=d,
+                    matched=d, target=d, hit_kind="dir",
                 )
             if d.endswith("/src") and d[:-4] in command:
                 return _self_modify_result(
                     "terminal", f"框架仓库写操作 · framework repo write op: {d[:-4]}",
-                    matched=d[:-4],
+                    matched=d[:-4], target=d[:-4], hit_kind="dir",
                 )
         f_git = _protected_file_hits_in_text(command)
         if f_git:
             return _self_modify_result(
                 "terminal", f"框架仓库写操作命中受保护文件 · write op hits protected file: {f_git}",
-                matched=f_git,
+                matched=f_git, hit_kind="file",
             )
 
     # 代码执行（python -c/-m / perl -e/-c）：路径可由代码任意拼装 → 保留字符串兜底
@@ -1023,13 +1192,13 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
             if d in command:
                 return _self_modify_result(
                     "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {d}",
-                    matched=d,
+                    matched=d, target=d, hit_kind="dir",
                 )
         f_exec = _protected_file_hits_in_text(command)
         if f_exec:
             return _self_modify_result(
                 "terminal", f"写操作命中受保护文件 · write cmd hits protected file: {f_exec}",
-                matched=f_exec,
+                matched=f_exec, hit_kind="file",
             )
     return None
 
@@ -1038,8 +1207,8 @@ def check_command(command: str) -> GuardResult:
     """检查 terminal 命令 · Check a terminal command.
 
     Returns GuardResult（blocked=False 表示放行）。命中绝对拦截（自服务/自进程/
-    机器级）直接 deny；自我修改按 flow_mode deny/approval；编码绕过解码后
-    按内容分类。
+    机器级）直接 deny；自我修改按「身份 × 目标」判据（v2.2：flow_mode 仅审计
+    元数据，不再决定能否修改）；编码绕过解码后按内容分类。
     """
     if not command or not command.strip():
         return GuardResult()
@@ -1102,10 +1271,10 @@ def check_command(command: str) -> GuardResult:
             matched=bypass, flow_mode=get_flow_mode().value,
         )
 
-    # ── 3. 自我修改（按流程模式）· Self-modification (by flow mode) ──
+    # ── 3. 自我修改（按「身份 × 目标」）· Self-modification (identity × target) ──
     modify = _is_self_modify_command(command)
     if modify is not None:
-        return modify
+        return _record_admin_pass("terminal", command, modify)
 
     # ── 4. 放行 · Allow ──
     return GuardResult()
@@ -1114,22 +1283,25 @@ def check_command(command: str) -> GuardResult:
 def check_path(path: str, tool_name: str = "write") -> GuardResult:
     """检查文件写入路径 · Check a file write/patch target path.
 
-    resolve 后命中保护目录 / 受保护文件 → 自我修改类（按 flow_mode deny/approval）。
+    v2.2 判据顺序：先**保护文件**（凭据 / 密钥 / 审计库 = 铁底线，全员 deny），再
+    **保护目录**（按「身份 × 目标」：profile 配置对 platform-admin 放行并留痕；
+    L2 共享技能按角色走审批；框架 src / data 等对 platform-admin 走审批）。
+    flow_mode 不再参与判定（仅审计元数据）。
     """
     if not path:
         return GuardResult()
-    protected = _is_protected_path(path)
-    if protected:
-        return _self_modify_result(
-            tool_name, f"目标路径命中保护目录 · target path hits protected dir: {protected}",
-            matched=path,
-        )
     file_match = _is_protected_file(path)
     if file_match:
-        return _self_modify_result(
+        return _record_admin_pass(tool_name, path, _self_modify_result(
             tool_name, f"目标路径命中受保护文件 · target path hits protected file: {file_match}",
-            matched=path,
-        )
+            matched=path, target=path, hit_kind="file",
+        ))
+    protected = _is_protected_path(path)
+    if protected:
+        return _record_admin_pass(tool_name, path, _self_modify_result(
+            tool_name, f"目标路径命中保护目录 · target path hits protected dir: {protected}",
+            matched=path, target=path, hit_kind="dir",
+        ))
     return GuardResult()
 
 
@@ -1141,6 +1313,14 @@ def audit_db_path() -> str:
         "SHEPHERD_AUDIT_DB_PATH",
         os.path.expanduser("~/.shepherd/data/audit.db"),
     )
+
+
+# v2.2 身份列（老库 ALTER 补齐）· Identity columns added in v2.2 (legacy DBs).
+_AUDIT_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("operator_profile", "TEXT NOT NULL DEFAULT ''"),
+    ("operator_role", "TEXT NOT NULL DEFAULT ''"),
+    ("target_class", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 def _ensure_audit_schema(conn: sqlite3.Connection) -> None:
@@ -1155,18 +1335,31 @@ def _ensure_audit_schema(conn: sqlite3.Connection) -> None:
             decision TEXT NOT NULL DEFAULT 'deny',
             flow_mode TEXT NOT NULL DEFAULT 'forbidden',
             matched TEXT DEFAULT '',
+            operator_profile TEXT NOT NULL DEFAULT '',
+            operator_role TEXT NOT NULL DEFAULT '',
+            target_class TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_self_guard_events_time
             ON self_guard_events(created_at);
         """
     )
+    _ensure_audit_columns(conn)
 
 
-def audit_block(tool_name: str, target: str, result: GuardResult) -> int:
-    """记录一次拦截事件 · Record a SelfGuard block event.
+def _ensure_audit_columns(conn: sqlite3.Connection) -> None:
+    """老库补齐 v2.2 身份列 · Add v2.2 identity columns to legacy audit DBs."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(self_guard_events)").fetchall()}
+    for name, decl in _AUDIT_EXTRA_COLUMNS:
+        if name not in cols:
+            conn.execute(f"ALTER TABLE self_guard_events ADD COLUMN {name} {decl}")
 
-    Returns: 行 id · row id.
+
+def _audit_insert(tool_name: str, target: str, result: GuardResult, decision: str) -> int:
+    """写一条 self_guard_events · Insert one self_guard_events row.
+
+    记录完整审计上下文：谁（operator_profile）× 什么身份（operator_role）× 目标分类
+    （target_class）× 目标 × 原因 × 决策 × 当时 flow_mode。
     """
     db_path = audit_db_path()
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -1175,16 +1368,20 @@ def audit_block(tool_name: str, target: str, result: GuardResult) -> int:
         _ensure_audit_schema(conn)
         cur = conn.execute(
             """INSERT INTO self_guard_events
-               (tool_name, target, category, reason, decision, flow_mode, matched, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               (tool_name, target, category, reason, decision, flow_mode, matched,
+                operator_profile, operator_role, target_class, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 tool_name,
                 target[:2000],
                 result.category,
                 result.reason[:1000],
-                result.decision,
+                decision or result.decision,
                 result.flow_mode or get_flow_mode().value,
                 result.matched[:500],
+                result.operator,
+                result.operator_role,
+                result.target_class,
                 time.time(),
             ),
         )
@@ -1192,6 +1389,38 @@ def audit_block(tool_name: str, target: str, result: GuardResult) -> int:
         return cur.lastrowid or 0
     finally:
         conn.close()
+
+
+def audit_block(tool_name: str, target: str, result: GuardResult) -> int:
+    """记录一次拦截事件 · Record a SelfGuard block event.
+
+    Returns: 行 id · row id.
+    """
+    return _audit_insert(tool_name, target, result, result.decision or "deny")
+
+
+def audit_allow(tool_name: str, target: str, result: GuardResult) -> int:
+    """记录一次「身份放行」事件 · Record an identity-granted pass-through.
+
+    管理员改配置必须留痕（否则「管理员改配置」成了无痕操作）：行内含
+    operator_profile / operator_role / target_class / target。
+    """
+    return _audit_insert(tool_name, target, result, "allow")
+
+
+def _record_admin_pass(tool_name: str, target: str, result: GuardResult) -> GuardResult:
+    """身份放行留痕 · Audit identity-granted pass-through, then return the result。
+
+    只有「命中保护对象但被身份判据放行」（decision=allow 且带 category）才留痕；
+    普通放行（未命中任何保护对象）不写库，避免审计噪音。审计失败不阻断判定。
+    """
+    if result.blocked or result.decision != "allow" or not result.category:
+        return result
+    try:
+        audit_allow(tool_name, target, result)
+    except Exception as exc:  # pragma: no cover - 审计失败不得改变判定
+        print(f"[self_guard] ⚠️ audit pass-through failed: {exc}", flush=True)
+    return result
 
 
 def list_events(limit: int = 50) -> list[dict]:
@@ -1269,6 +1498,9 @@ async def request_code_modify_approval(
             "tool": tool_name,
             "category": result.category,
             "flow_mode": mode,
+            "operator": result.operator,
+            "operator_role": result.operator_role,
+            "target_class": result.target_class,
             "reason": result.reason[:300],
         },
         timeout=APPROVAL_TTL_SECONDS,
@@ -1282,23 +1514,27 @@ async def request_code_modify_approval(
 # ── 拦截消息构建 · Block message builder ────────────────────────────
 
 def format_block_message(result: GuardResult, *, approved: bool = False) -> str:
-    """构建返回给 LLM 的双语拦截提示 · Build bilingual block message for LLM."""
+    """构建返回给 LLM 的双语拦截提示 · Build bilingual block message for LLM.
+
+    v2.2：审批分支由 **decision（身份 × 目标判据的结论）** 决定，不再看 flow_mode。
+    """
     meta = _CATEGORY_META.get(result.category, {})
     label = meta.get("label", result.category)
-    if result.category == "self_modify" and get_flow_mode() == FlowMode.DEVELOPMENT and not approved:
-        lines = [
-            f"🚫 SelfGuard 拦截 · Blocked by SelfGuard",
-            f"📂 类别 · Category: {label}",
-            f"🔒 原因 · Reason: {result.reason}",
+    lines = [
+        f"🚫 SelfGuard 拦截 · Blocked by SelfGuard",
+        f"📂 类别 · Category: {label}",
+    ]
+    if result.operator:
+        lines.append(
+            f"👤 身份 · Identity: {result.operator} ({result.operator_role or 'no-role'})"
+        )
+    lines.append(f"🔒 原因 · Reason: {result.reason}")
+    if result.category == "self_modify" and result.decision == "approval" and not approved:
+        lines.extend([
             f"⏳ 已发送审批卡等待用户决策（code.modify P0）· Approval card sent, waiting",
             f"   批准后才执行 · Execute only after approval",
-        ]
+        ])
     else:
-        lines = [
-            f"🚫 SelfGuard 拦截 · Blocked by SelfGuard",
-            f"📂 类别 · Category: {label}",
-            f"🔒 原因 · Reason: {result.reason}",
-        ]
         if result.replacement:
             lines.append(f"✅ 替代操作 · Instead: {result.replacement}")
         if approved:
@@ -1310,13 +1546,16 @@ def format_block_message(result: GuardResult, *, approved: bool = False) -> str:
 
 def summarize() -> dict[str, Any]:
     """SelfGuard 状态摘要 · SelfGuard status summary (for debugging)."""
+    _actor, _role = _actor_identity()
     return {
+        "operator": _actor,
+        "operator_role": _role,
         "service": SelfIdentity.service(),
         "processes": SelfIdentity.processes(),
         "protected_dirs": SelfIdentity.protected_dirs(),
         "protected_files": SelfIdentity.protected_files(),
         "pid": SelfIdentity.current_pid(),
-        "flow_mode": get_flow_mode().value,
+        "flow_mode": get_flow_mode().value,   # v2.2 起仅审计元数据 · audit metadata only
         "engine_configured": _engine is not None,
         "adapter_configured": _adapter is not None,
     }
