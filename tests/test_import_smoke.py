@@ -25,7 +25,16 @@ defined``（模块顶部缺 ``import re``，由 ``db78180`` 引入）。
 Hermetic by construction · 隔离保证
 -----------------------------------
 * ``SHEPHERD_HOME`` → 临时目录（假 ``feishu-creds-<profile>.json`` ＋ 最小
-  ``profiles/<profile>/profile.yaml``）。**生产 ``~/.shepherd`` 不被读写。**
+  ``profiles/<profile>/profile.yaml`` ＋ 空 ``data/flow.db``）。
+* ``HOME`` → **同一个临时目录**。这一条不可省：``~/.shepherd/data/flow.db`` 家族
+  （``approval/engine.py``、``flow/db.py``、``process/requirement_log.py``）的默认
+  路径**不看 ``SHEPHERD_HOME``**，而是在 import 期按 ``HOME`` 展开，并且
+  ``run_feishu.py:611`` 的 ``ApprovalEngine()`` 会在**模块级**就
+  ``sqlite3.connect()`` 这个库。进程 ``HOME`` 一旦指向一个没有 ``.shepherd/data``
+  的真实用户态 home（kanban worker / 干净 CI 都是这种），冒烟就会**假红**
+  （本次修复的正是这一类）。隔离 HOME 之后，护栏结果与运行者是谁无关。
+* ``SHEPHERD_FLOW_DB_PATH`` → 临时目录内的 ``data/flow.db``（显式钉住，双保险）。
+  附带收益：import 期不再打开**生产** ``~/.shepherd/data/flow.db``。
 * 子进程内 ``socket.connect`` 被禁用 ⇒ **零网络出口**。import 必须能在离线完成
   —— 需要联网才能 import 的模块本身就是缺陷。
 * ``lark_oapi.ws.Client`` 换成空壳。``run_feishu.py`` 是**入口脚本**：模块体就是
@@ -51,6 +60,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -245,6 +255,14 @@ _FORK_SWEEP_PROGRAM = _SANDBOX + textwrap.dedent(
 )
 
 _FAKE_CREDS = '{"app_id": "cli_smoke", "app_secret": "smoke_secret"}\n'
+
+# 最小 DB 前提（见模块顶部「隔离保证」）：``flow.db`` 家族会在 **import 期**就连接这个库，
+# 而它的默认路径按 ``HOME`` 展开 ⇒ 隔离环境必须**先有库文件**，否则
+# ``sqlite3.OperationalError: unable to open database file``（假红）。
+# 两个候选位置都预建：``$SHEPHERD_HOME/data/flow.db`` 是 ``child_env()`` 显式钉住的
+# ``SHEPHERD_FLOW_DB_PATH``；``$HOME/.shepherd/data/flow.db`` 是 HOME 展开的默认值兜底。
+_SMOKE_FLOW_DB_RELATIVE = Path("data") / "flow.db"
+_SMOKE_HOME_FLOW_DB_RELATIVE = Path(".shepherd") / "data" / "flow.db"
 _FAKE_PROFILE_YAML = textwrap.dedent(
     f"""
     model:
@@ -280,20 +298,40 @@ def discover_modules() -> list[str]:
     return sorted(names)
 
 
+def create_empty_sqlite_db(path: Path) -> Path:
+    """预建一个**空但合法**的 sqlite 库文件，返回其路径。
+
+    只保证 ``sqlite3.connect()`` 不因「父目录不存在 / 文件无法创建」抛
+    ``OperationalError: unable to open database file``。**不预置任何表** —— schema
+    仍由被测代码自己 ``ensure_schema()`` 建（预置表会掩盖 schema 缺陷）。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sqlite3.connect(path).close()
+    return path
+
+
 def make_hermetic_home(root: Path) -> Path:
-    """在 *root* 下造一个假的 SHEPHERD_HOME（假凭据 + 最小 profile）。"""
+    """在 *root* 下造一个假的 SHEPHERD_HOME **兼 HOME**（假凭据 + 最小 profile + 空 flow.db）。"""
     home = root / "shepherd-home"
     (home / "profiles" / PROFILE_ID).mkdir(parents=True, exist_ok=True)
     (home / f"feishu-creds-{PROFILE_ID}.json").write_text(_FAKE_CREDS, encoding="utf-8")
     (home / "profiles" / PROFILE_ID / "profile.yaml").write_text(
         _FAKE_PROFILE_YAML, encoding="utf-8"
     )
+    # import 期就会连接 flow.db ⇒ 隔离环境要先有库文件（否则是「假红」，非缺陷）。
+    for relative in (_SMOKE_FLOW_DB_RELATIVE, _SMOKE_HOME_FLOW_DB_RELATIVE):
+        create_empty_sqlite_db(home / relative)
     return home
 
 
 def child_env(shepherd_home: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["SHEPHERD_HOME"] = str(shepherd_home)
+    # HOME 也必须隔离：``~/.shepherd/data/flow.db`` 家族只认 HOME（不看 SHEPHERD_HOME），
+    # 而他们在 import 期就会被连接 ⇒ 不隔离 HOME，护栏结果取决于「跑的人是谁」。
+    env["HOME"] = str(shepherd_home)
+    # 显式钉住 flow.db：双保险，且保证 import 期不会打开生产 ``~/.shepherd/data/flow.db``。
+    env["SHEPHERD_FLOW_DB_PATH"] = str(shepherd_home / _SMOKE_FLOW_DB_RELATIVE)
     env["SHEPHERD_PROFILE"] = PROFILE_ID
     env[SMOKE_API_KEY_ENV] = "sk-smoke-not-a-real-key"
     env["SHEPHERD_SMOKE_PRELOAD"] = json.dumps(list(PRELOAD))
@@ -433,3 +471,27 @@ def test_smoke_harness_detects_the_p0_bug_class(tmp_path):
     assert "NameError" in bad.detail and "'re' is not defined" in bad.detail, (
         f"失败原因不是预期的 NameError:\n{bad.detail}"
     )
+
+
+def test_hermetic_env_is_self_contained(tmp_path):
+    """隔离环境自足：``HOME`` / ``SHEPHERD_HOME`` / ``flow.db`` 全落在 tmp 内且库已预建。
+
+    钉住本卡修掉的那类「假红」根因：``flow.db`` 家族的默认路径按 ``HOME`` 在 **import 期**
+    展开并立刻被 ``sqlite3.connect()``（``run_feishu.py`` 模块级的 ``ApprovalEngine()``）
+    ⇒ 只要 ``HOME`` 没隔离、或隔离目录里没预建库文件，冒烟就会把
+    ``unable to open database file`` 误报成「模块 import 失败」。
+    """
+    home = make_hermetic_home(tmp_path)
+    env = child_env(home)
+
+    assert Path(env["HOME"]) == home, "HOME 未隔离 ⇒ 冒烟结果取决于运行者是谁"
+    assert Path(env["SHEPHERD_HOME"]) == home
+    flow_db = Path(env["SHEPHERD_FLOW_DB_PATH"])
+    assert flow_db.is_relative_to(home), f"flow.db 落到隔离目录外: {flow_db}"
+    assert flow_db.exists(), "隔离环境必须先备好最小 flow.db（import 期就会连它）"
+
+    # 两个候选位置都落在 tmp 内 ⇒ import 期不会碰到真实用户态的 ~/.shepherd。
+    for relative in (_SMOKE_FLOW_DB_RELATIVE, _SMOKE_HOME_FLOW_DB_RELATIVE):
+        candidate = home / relative
+        assert candidate.is_relative_to(tmp_path), f"{relative} 跑到 tmp 外: {candidate}"
+        assert candidate.exists(), f"{relative} 未预建"
