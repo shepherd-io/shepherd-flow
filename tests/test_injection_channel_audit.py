@@ -30,8 +30,10 @@
 from __future__ import annotations
 
 import ast
+import json
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import yaml
 
@@ -431,3 +433,199 @@ class TestInjectedBlockShape:
         fact = ns["_build_story_bound_injection"]("story-Z")
         assert "没有" in fact
         assert "归档" in fact
+
+
+# ── 单一注入入口 · Single injection entry point ─────────────────────────
+# 事故形态之一：注入走「另一条路」直接改写 content（不经 _prepend_user_message），
+# 于是绕过边界标记/审计，还把用户原文夹带进自称「不是用户发言」的标记块里。
+
+class TestSingleInjectionEntry:
+    """注入块只能由 ``_prepend_user_message`` 拼进 user 消息前缀（唯一入口）。"""
+
+    @staticmethod
+    def _assigns(fn: ast.AST) -> list[tuple[str, ast.AST]]:
+        """函数内 ``name = value`` / ``name: T = value`` 的 (名字, 右侧)。"""
+        out: list[tuple[str, ast.AST]] = []
+        for n in ast.walk(fn):
+            if (
+                isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+            ):
+                out.append((n.targets[0].id, n.value))
+            elif (
+                isinstance(n, ast.AnnAssign)
+                and isinstance(n.target, ast.Name)
+                and n.value is not None
+            ):
+                out.append((n.target.id, n.value))
+        return out
+
+    def _prepend_ns(self, user_text: str = "归档这个 story") -> dict:
+        return _load(
+            "_prepend_user_message",
+            *_BLOCK_NS_NAMES,
+            extra_ns={
+                "json": json,
+                "_feishu_build_mentions_map": lambda ev: {},
+                "_feishu_extract_text": lambda content, mtype, mentions: user_text,
+            },
+        )
+
+    def test_user_text_survives_outside_the_marked_block(self):
+        """实测：注入块在前、用户原文逐字在后，且**不**被夹进标记块内。"""
+        lm = LocaleManager("zh")
+        ns = self._prepend_ns()
+        block = ns["_build_injected_block"](["【⚠️ 当前会话未绑定 Story】提示正文"])
+        raw = {
+            "event": {
+                "message": {
+                    "content": json.dumps({"text": "归档这个 story"}),
+                    "message_type": "text",
+                }
+            }
+        }
+        ns["_prepend_user_message"](raw, [block])
+        text = json.loads(raw["event"]["message"]["content"])["text"]
+        assert text.startswith(block), "注入块必须拼在最前（强注入：模型必见）"
+        assert "归档这个 story" in text, "用户原文必须逐字保留（不得截断/丢失）"
+        assert "归档这个 story" not in block, "用户的话不得夹进「不是用户发言」的标记块"
+        assert text.index(block) < text.index("归档这个 story")
+        assert raw["event"]["message"]["message_type"] == "text", "统一走 text 通道"
+        assert lm.t("inject.marker_open") in text
+
+    def test_process_message_has_no_second_content_rewrite(self):
+        """``_process_message`` 内不得再有第二条改写 content 的注入路径。"""
+        fn = _module_funcs(TREE)["_process_message"]
+        rewrites: list[str] = []
+        for n in ast.walk(fn):
+            if not isinstance(n, ast.Assign) or len(n.targets) != 1:
+                continue
+            tgt = n.targets[0]
+            if (
+                isinstance(tgt, ast.Subscript)
+                and isinstance(tgt.slice, ast.Constant)
+                and tgt.slice.value in ("content", "message_type", "msg_type")
+            ):
+                rewrites.append(str(tgt.slice.value))
+        assert rewrites == [], (
+            "注入必须统一走 _prepend_user_message（唯一入口）；"
+            f"发现绕过入口的 content 改写：{rewrites}"
+        )
+
+    def test_unbound_story_hint_takes_the_common_entry(self):
+        """未绑定 Story 提示同样进 prefix_parts（⇒ 成块 + 落审计 + 唯一入口）。"""
+        fn = _module_funcs(TREE)["_process_message"]
+        assigns = self._assigns(fn)
+        hints = [v for name, v in assigns if name == "_unbound_story_hints"]
+        assert hints, "未绑定 Story 提示应收集进 _unbound_story_hints（而不是直接改 content）"
+        assert any(
+            isinstance(v, ast.List) and not v.elts for v in hints
+        ), "_unbound_story_hints 需初始化为空列表（无提示时注入块为空 ⇒ 不注入）"
+        assert any(
+            isinstance(v, ast.Call)
+            and isinstance(v.func, ast.Name)
+            and v.func.id == "list"
+            and any(isinstance(a, ast.Name) and a.id == "_unbound_story_hints" for a in v.args)
+            for name, v in assigns
+            if name == "prefix_parts"
+        ), "prefix_parts 必须由 _unbound_story_hints 初始化"
+
+
+# ── 注入留痕（可回放）· Injection audit trail ───────────────────────────
+
+class _FakeAudit:
+    """最小审计替身：只记 ``log_decision`` 的调用参数。"""
+
+    def __init__(self, raise_on_log: bool = False) -> None:
+        self.calls: list[dict] = []
+        self._raise = raise_on_log
+
+    def log_decision(self, **kwargs) -> None:
+        if self._raise:
+            raise RuntimeError("audit db down")
+        self.calls.append(kwargs)
+
+
+def _audit_ns(fake, monkeypatch, *, init_fails: bool = False) -> dict:
+    """把 ``_injection_audit`` 提进命名空间，``create_audit_logger`` 换替身。"""
+    stub = ModuleType("shepherd.security.audit")
+    if init_fails:
+        def _boom():
+            raise RuntimeError("no audit db")
+        stub.create_audit_logger = _boom  # type: ignore[attr-defined]
+    else:
+        stub.create_audit_logger = lambda: fake  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "shepherd.security.audit", stub)
+    return _load("_injection_audit", extra_ns={"_INJECTION_AUDIT": None})
+
+
+class TestInjectionAuditTrail:
+    """④ 「当时模型看到了什么」可查 —— 注入块原文落 decision_audit。"""
+
+    def test_injected_block_is_recorded_verbatim(self, monkeypatch):
+        fake = _FakeAudit()
+        ns = _audit_ns(fake, monkeypatch)
+        lm = LocaleManager("zh")
+        block = f"{lm.t('inject.marker_open')}\n正文\n{lm.t('inject.marker_close')}"
+        ns["_injection_audit"]("oc_chat_1", block)
+        assert len(fake.calls) == 1
+        call = fake.calls[0]
+        assert call["decision_type"] == "prompt_injection"
+        assert call["session_id"] == "oc_chat_1"
+        assert block in call["context_snapshot"], "注入块原文必须可回放"
+        assert str(len(block)) in call["summary"]
+        # 懒建：第二次调用复用同一审计器（正常路径零建连开销）
+        ns["_injection_audit"]("oc_chat_1", block)
+        assert ns["_INJECTION_AUDIT"] is not None
+        assert len(fake.calls) == 2
+
+    def test_audit_failures_never_break_injection(self, monkeypatch):
+        """留痕是旁路：初始化/写入失败都不得影响注入主流程（不抛异常）。"""
+        init_failed = _audit_ns(_FakeAudit(), monkeypatch, init_fails=True)
+        init_failed["_injection_audit"]("oc_chat_2", "块")
+        assert init_failed["_INJECTION_AUDIT"] is None
+
+        log_failed = _audit_ns(_FakeAudit(raise_on_log=True), monkeypatch)
+        log_failed["_injection_audit"]("oc_chat_2", "块")  # 写入失败也不抛
+
+    def test_audited_block_is_the_block_that_gets_injected(self):
+        """结构性：**先成块再审计** —— 审计的正是模型实际看到的那一块。"""
+        fn = _module_funcs(TREE)["_process_message"]
+        built: set[str] = set()
+        for n in ast.walk(fn):
+            if (
+                isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+                and _call_name(n.value) == INJECT_BLOCK_BUILDER
+            ):
+                built.add(n.targets[0].id)
+        assert built, "未找到注入块生产点（_build_injected_block 赋值）"
+
+        audited: set[str] = set()
+        fed: set[str] = set()
+        for c in ast.walk(fn):
+            if not isinstance(c, ast.Call):
+                continue
+            names = {a.id for a in ast.walk(c) if isinstance(a, ast.Name)}
+            if _call_name(c) == "_injection_audit":
+                audited |= names & built
+            if _call_name(c) == "_prepend_user_message":
+                fed |= names & built
+                # 经 prefix_parts = [_block] 间接喂入的也要认
+                for arg in c.args:
+                    if isinstance(arg, ast.Name):
+                        for a in ast.walk(fn):
+                            if (
+                                isinstance(a, ast.Assign)
+                                and len(a.targets) == 1
+                                and isinstance(a.targets[0], ast.Name)
+                                and a.targets[0].id == arg.id
+                            ):
+                                fed |= {x.id for x in ast.walk(a.value) if isinstance(x, ast.Name)} & built
+        assert audited == fed, (
+            f"审计与注入的块必须一致（先成块再审计）：审计={sorted(audited)}，注入={sorted(fed)}"
+        )
+        assert audited, "注入块未落审计 ⇒ 无法回放「当时模型看到了什么」"
+

@@ -2779,32 +2779,21 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         context_builder.set_flow_instructions("\n\n".join(flow_instructions_parts))
 
     # 任务类消息未绑定 Story → 硬提示
+    # ⚠️ 该提示**只走注入通道**（下方 prefix_parts ⇒ _build_injected_block ⇒
+    #    _prepend_user_message 的同一入口）：块内**不得**夹带用户原文 ——
+    #    标记块自称「不是用户发言」，夹带用户的话就是自相矛盾（模型据此分不清来源，
+    #    正是「建后 4 秒被归档」事故的形态）。用户原文留在标记块之外，逐字保留。
+    _unbound_story_hints: list[str] = []
     if not story_id and not _get_session_story(chat_id, user_id):
         for fm in flow_matches:
             if fm.rule.target == "shepherd-story":
-                try:
-                    _ev_msg = raw.get("event", {}).get("message", {}) or {}
-                    content_str = _ev_msg.get("content", "")
-                    if content_str:
-                        _mt = _ev_msg.get("message_type", _ev_msg.get("msg_type", "text"))
-                        _men = _feishu_build_mentions_map(raw.get("event", {}) or {})
-                        user_text = _feishu_extract_text(content_str, _mt, _men)
-                        # 同样走注入通道包装：带来源标记 + 落审计（与下方 prefix 注入同一条通道）
-                        _block = _build_injected_block([
-                            "【⚠️ 当前会话未绑定 Story】\n"
-                            f"你的消息: {user_text[:80]}\n\n"
-                            "建议先调 story_list() 查看现有 Story：\n"
-                            "- 有新任务 → story_create\n"
-                            "- 有未完成的 → 列出并询问用户选哪个，不要直接绑定\n"
-                            "- 临时咨询 → 忽略此提示\n"
-                        ])
-                        _injection_audit(chat_id, _block)
-                        parsed = {"text": _block}
-                        _ev_msg["content"] = json.dumps(parsed)
-                        _ev_msg["message_type"] = "text"
-                        _ev_msg["msg_type"] = "text"
-                except Exception:
-                    pass
+                _unbound_story_hints.append(
+                    "【⚠️ 当前会话未绑定 Story】\n"
+                    "建议先调 story_list() 查看现有 Story：\n"
+                    "- 有新任务 → story_create\n"
+                    "- 有未完成的 → 列出并询问用户选哪个，不要直接绑定\n"
+                    "- 临时咨询 → 忽略此提示\n"
+                )
                 break
 
     # 收到消息回执：reaction 探测 → 文本降级
@@ -2842,7 +2831,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     # 本轮容器保险新建的裸 Story（多命中机制层已建 + 绑定 → existing_story 即它）
     fresh_insured = bool(story_id and story_is_new)
 
-    prefix_parts = []
+    prefix_parts = list(_unbound_story_hints)
     if story_confirm and existing_story:
         if story_id:
             # ② 低置信命中（R2/R3 确认闸门）：裸容器已建 → 反问「是否按该 Flow 开工」
