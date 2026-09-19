@@ -100,8 +100,8 @@ tool:
     story_advance: "推进 {story_id}"
     story_complete: "完成 {story_id}"
     story_archive: "归档 {story_id}"
-    project_create: "建项目 {name}"
-    project_list: "列出项目"
+    project_create: "创建 {name}"
+    project_list: "查看列表"
     # 路径类工具（action 级预览）· path tools (action-level preview)
     # ⚠️ label 已表达动作（终端/读取/搜索）⇒ 模板只放**对象**，避免
     #    「读取: 读取 x」式动词重复；缺参仍自动回落通用字段扫描。

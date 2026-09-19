@@ -73,7 +73,7 @@ tool:
     story_archive: "story_archive"
     story_approval: "story_approval"
     project_create: "project_create"
-    project_list: "project_list"
+    project_list: "projects"
     todo: "todo"
   label_plain:                           # icon-free labels (approval tools) · 无图标 label（审批工具用）
     story_create: "story"
