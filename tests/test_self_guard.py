@@ -289,12 +289,21 @@ def test_standard_actor_patch_src_denied(tmp_path):
     assert r.operator == "alice" and r.operator_role == "standard"
 
 
-def test_admin_actor_patch_src_approval(tmp_path, monkeypatch):
+def test_admin_actor_patch_src_approval(_admin_actor, tmp_path):
     """契约变更（v2.2）：审批由**身份**决定 —— platform-admin 改框架源码 → approval。
 
     旧判据是 DEVELOPMENT 流程；现在 flow 只写进 flow_mode（审计元数据）。
+
+    v2.3 收紧（本卡）· Hermetic identity：旧版本用例只设 ``SHEPHERD_PROFILE=muyangren``，
+    其身份实际来自**生产 home** ``~/.shepherd/profiles/muyangren/profile.yaml`` ——
+    当时能过，是因为「框架默认 profile 无声明也兜底为 platform-admin」这条隐式规则
+    在掩盖它；一旦换一个 ``HOME``（CI / 独立 home / 任何隔离环境），该档案不可见，
+    用例即红。兜底删除后暴露的正是这层**非密闭依赖**，不是断言本身有误。
+
+    故改为经 ``_admin_actor`` 在隔离 home 中**显式声明** ``role: platform-admin``
+    （获权的唯一途径，v2.3）。断言强度**不降反升**：显式 platform-admin 改框架
+    ``src`` 仍必须 approval(P0)，且 identity 记为 platform-admin。
     """
-    monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")   # 真实 home：显式声明 role: platform-admin
     set_flow_mode("business")                              # 即使 business 也走审批（身份判据）
     target = str(tmp_path / "protected" / "shepherd-flow" / "src" / "shepherd" / "flow" / "db.py")
     r = check_path(target, "patch")
