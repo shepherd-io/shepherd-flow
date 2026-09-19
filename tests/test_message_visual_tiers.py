@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import re
 import sqlite3
 import sys
@@ -44,6 +45,17 @@ from shepherd.gateway.delivery import (
     resolve_msg_type,
 )
 from shepherd.locales import LocaleManager
+from shepherd.gateway.status import (
+    APPROVAL_TOOLS,
+    FRAMEWORK_EVENT_CALLBACK_TOOLS,
+    FRAMEWORK_EVENT_TOOLS,
+    FeishuStatusReporter,
+    callback_notified,
+    get_framework_event_sink,
+    is_persistent_change,
+    parse_tool_json,
+    set_framework_event_sink,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN_FEISHU = ROOT / "src/shepherd/gateway/run_feishu.py"
@@ -495,6 +507,45 @@ LIFECYCLE_CASES = [
         {"关键事实": "archived (topic closed)", "影响": "focus released",
          "撤销入口": "/continue story-abc12345"},
     ),
+    # ── 模型主动调用的持久化工具 ⇒ 框架事件（本卡 ① · 设计 §二「来源②」）──
+    (
+        "story.tool_created",
+        lambda lm: dict(
+            title="搭建验收流水线", story_id="story-abc12345",
+            flow_line=lm.t("story.auto_created_flow", flow="create-agent-flow", phases=6),
+        ),
+        {"关键事实": "名称：搭建验收流水线", "影响": "本会话焦点未变",
+         "撤销入口": "回复「归档」即撤销"},
+        {"关键事实": "Name: 搭建验收流水线", "影响": "focus is unchanged",
+         "撤销入口": 'reply "archive" to undo'},
+    ),
+    (
+        "story.tool_archived",
+        lambda lm: dict(
+            title="搭建验收流水线", story_id="story-abc12345",
+            focus_line=lm.t("story.tool_archive_focus_released"),
+        ),
+        {"关键事实": "名称：搭建验收流水线", "影响": "本会话焦点已释放",
+         "撤销入口": "重新打开即撤销归档"},
+        {"关键事实": "Name: 搭建验收流水线", "影响": "focus has been released",
+         "撤销入口": "to reopen (undo the archive)"},
+    ),
+    (
+        "story.tool_reopened",
+        lambda lm: dict(title="搭建验收流水线", story_id="story-abc12345"),
+        {"关键事实": "名称：搭建验收流水线", "影响": "已重新接管此需求",
+         "撤销入口": "再次终结话题"},
+        {"关键事实": "Name: 搭建验收流水线", "影响": "taken over again",
+         "撤销入口": "end the topic again"},
+    ),
+    (
+        "story.tool_deleted",
+        lambda lm: dict(story_id="story-abc12345"),
+        {"关键事实": "需求：story-abc12345", "影响": "不可恢复",
+         "撤销入口": "直接开始新需求"},
+        {"关键事实": "Requirement: story-abc12345", "影响": "cannot be undone",
+         "撤销入口": "start a new requirement"},
+    ),
 ]
 
 #: 可辨识标记（规范 §三：框架事件必须一眼认出「这不是助手回执」）
@@ -708,3 +759,440 @@ def capsys_disabled_print(payload: dict):
             return False
 
     return _Ctx()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 6 · 模型主动调用的持久化工具 ⇒ 框架事件（设计 §二「来源②」）
+#     🔴 事故：`🗂️ 需求: 归档 story-b483744f` 曾以**工具进度灰字**呈现 ⇒
+#        用户认不出这是「系统的持久变更」（v1.0 只覆盖了来源①，漏了来源②）
+# ══════════════════════════════════════════════════════════════════════
+
+#: 工具真实返回形状（取自 tools/*.py 的 json.dumps；只留判据/文案用到的字段）
+RESULT_ARCHIVED = json.dumps({
+    "status": "archived", "story_id": "story-b483744f", "story_title": "检查归档",
+    "archived_at": "2026-09-19 07:00:00", "focus_unbound": True,
+    "message": "✅ Story 已归档",
+}, ensure_ascii=False)
+RESULT_ARCHIVED_KEPT = json.dumps({
+    "status": "archived", "story_id": "story-b483744f", "story_title": "检查归档",
+    "focus_unbound": False,
+}, ensure_ascii=False)
+RESULT_REOPENED = json.dumps({
+    "status": "reopened", "story_id": "story-b483744f", "story_title": "检查归档",
+    "new_status": "in_progress", "focus_bound": True,
+}, ensure_ascii=False)
+RESULT_ARCHIVE_FAILED = json.dumps({
+    "error": "Story not found: story-b483744f", "story_id": "story-b483744f",
+}, ensure_ascii=False)
+RESULT_CREATED = json.dumps({
+    "created": "story", "id": "story-abc12345", "title": "搭建验收流水线",
+    "status": "open", "flow": "create-agent-flow", "phases_created": 6,
+}, ensure_ascii=False)
+RESULT_CREATED_BARE = json.dumps({
+    "created": "story", "id": "story-abc12345", "title": "裸需求", "status": "open",
+}, ensure_ascii=False)
+RESULT_CREATED_PHASE = json.dumps({
+    "created": "phase", "id": "phase-1", "story_id": "story-abc12345", "title": "需求分析",
+}, ensure_ascii=False)
+RESULT_DELETED = json.dumps({
+    "status": "deleted", "story_id": "story-abc12345", "approval_id": "ap-1",
+}, ensure_ascii=False)
+RESULT_ADVANCED = json.dumps({"advanced": True, "to_phase": {"title": "开发"}}, ensure_ascii=False)
+RESULT_ADVANCE_REJECTED = json.dumps(
+    {"rejected": True, "reason": "Phase has incomplete tasks"}, ensure_ascii=False)
+RESULT_COMPLETED = json.dumps(
+    {"completed": True, "story_id": "story-abc12345", "status": "done"}, ensure_ascii=False)
+RESULT_COMPLETE_REJECTED = json.dumps(
+    {"rejected": True, "hard_reject": True, "reason": "Task not done"}, ensure_ascii=False)
+
+
+@pytest.fixture
+def framework_sink():
+    """框架事件投递点捕获器（模块级全局 ⇒ 用完必须还原，防测试串味）。"""
+    captured: list[tuple[str, str]] = []
+    prev = get_framework_event_sink()
+    set_framework_event_sink(lambda chat, text: captured.append((chat, text)))
+    try:
+        yield captured
+    finally:
+        set_framework_event_sink(prev)
+
+
+class TestPersistentToolJudgement:
+    """判据：「这次调用**改变了系统的持久状态**吗？」（设计 §二 一句话判据）"""
+
+    def test_card_tools_are_declared(self):
+        assert set(FRAMEWORK_EVENT_TOOLS) >= {
+            "story_create", "story_archive", "story_complete",
+            "story_advance", "story_delete",
+        }
+
+    def test_callback_notified_tools_are_a_subset(self):
+        assert FRAMEWORK_EVENT_CALLBACK_TOOLS <= set(FRAMEWORK_EVENT_TOOLS)
+
+    @pytest.mark.parametrize(
+        "tool,payload,expected",
+        [
+            # 建 Story ⇒ 持久对象变更
+            ("story_create", {"created": "story", "id": "s1"}, True),
+            # 建 phase/task ⇒ 结构细化（过程性、高频）⇒ 进度行，不升级为事件
+            ("story_create", {"created": "phase", "id": "p1"}, False),
+            ("story_create", {"created": "task", "id": "t1"}, False),
+            ("story_create", {"error": "Project not found: x"}, False),
+            # 归档 / 恢复 ⇒ 生命周期变更
+            ("story_archive", {"status": "archived", "story_id": "s1"}, True),
+            ("story_archive", {"status": "reopened", "story_id": "s1"}, True),
+            ("story_archive", {"status": "already_archived", "story_id": "s1"}, False),
+            ("story_archive", {"status": "not_found", "story_id": "s1"}, False),
+            ("story_archive", {"error": "Story not found: s1"}, False),
+            # 删除：只有真删了才算变更（拒绝 / 超时不变更）
+            ("story_delete", {"status": "deleted", "story_id": "s1"}, True),
+            ("story_delete", {"status": "rejected", "story_id": "s1"}, False),
+            ("story_delete", {"status": "timeout", "story_id": "s1"}, False),
+            # 推进 / 完成
+            ("story_advance", {"advanced": True}, True),
+            ("story_advance", {"rejected": True, "reason": "x"}, False),
+            ("story_complete", {"completed": True}, True),
+            ("story_complete", {"rejected": True, "hard_reject": True}, False),
+            # 非持久化工具
+            ("terminal", {"command": "ls"}, False),
+            ("read_file", {"path": "x.py"}, False),
+        ],
+    )
+    def test_judgement_matrix(self, tool, payload, expected):
+        assert is_persistent_change(tool, payload) is expected
+
+    def test_non_json_results_are_never_a_change(self):
+        assert parse_tool_json("plain text") is None
+        assert parse_tool_json("") is None
+        assert is_persistent_change("story_archive", parse_tool_json("ok")) is False
+
+    def test_callback_notified_matrix(self):
+        """回调已发事件的判据（状态层静默）· Callback-already-notified judgement."""
+        assert callback_notified("story_advance", {"advanced": True}) is True
+        assert callback_notified("story_advance", {"rejected": True}) is True
+        assert callback_notified("story_advance", {"error": "boom"}) is False
+        assert callback_notified("story_complete", {"completed": True}) is True
+        assert callback_notified("story_complete", {"rejected": True}) is False
+
+
+class TestPersistentToolRouting:
+    """① 持久化工具 ⇒ 框架事件（走投递层）；**不再**走工具进度灰字。"""
+
+    @staticmethod
+    def _reporter(locale: str = "zh", throttle_sec: float = 60.0):
+        adapter = MagicMock()
+        reporter = FeishuStatusReporter(
+            locale, adapter=adapter, chat_id="oc_demo", throttle_sec=throttle_sec
+        )
+        return reporter, adapter
+
+    def test_archive_skips_progress_and_goes_through_delivery_layer(self, framework_sink, capsys):
+        """⭐ 事故复现点：story_archive 不再以灰字进度出现，改走投递层框架事件。"""
+        reporter, adapter = self._reporter()
+        reporter.tool_called(
+            "story_archive", {"story_id": "story-b483744f", "action": "archive"}
+        )
+        assert adapter.send_message_sync.call_count == 0, "持久化工具不得发进度灰字"
+        assert framework_sink == [], "called 阶段不应产生事件"
+
+        reporter.tool_done(
+            "story_archive", {"story_id": "story-b483744f", "action": "archive"},
+            elapsed_ms=31, result=RESULT_ARCHIVED,
+        )
+        assert adapter.send_message_sync.call_count == 0, "框架事件必须走投递层，不得直调 adapter"
+        assert [chat for chat, _ in framework_sink] == ["oc_demo"]
+        body = framework_sink[0][1]
+        with capsys.disabled():
+            print("\n[①] 模型调用 story_archive → 投递层收到的框架事件（原文）:")
+            print("─" * 58)
+            for line in body.splitlines():
+                print(f"    {line}")
+            print("─" * 58)
+        assert "（框架事件）" in body          # 可辨识标记
+        assert "已归档需求" in body            # ①发生了什么
+        assert "名称：检查归档" in body         # ②关键事实
+        assert "⚠️" in body and "焦点已释放" in body   # ③影响
+        assert "/continue story-b483744f" in body      # ④你可以（含撤销入口）
+        assert "|" not in body
+
+    def test_missing_sink_falls_back_without_form_degradation(self, monkeypatch):
+        """投递点未注入（历史/裸接线）⇒ 回落直发，但**形态不降级**（仍 post+md）。"""
+        from shepherd.gateway import status as status_mod
+        monkeypatch.setattr(status_mod, "_framework_event_sink", None)
+        reporter, adapter = self._reporter()
+        reporter.tool_done("story_archive", {"story_id": "s1"}, result=RESULT_ARCHIVED)
+        assert adapter.send_message_sync.call_count == 1
+        target, _text, msg_type = adapter.send_message_sync.call_args[0]
+        assert target == "oc_demo"
+        assert msg_type == "markdown", f"形态被降级为 {msg_type}"
+
+    def test_failed_archive_falls_back_to_progress_line(self, framework_sink):
+        """未造成持久变更（失败）⇒ **不是事件** ⇒ 回落进度行（不静默）。"""
+        reporter, adapter = self._reporter()
+        reporter.tool_done(
+            "story_archive", {"story_id": "story-b483744f"}, result=RESULT_ARCHIVE_FAILED
+        )
+        assert framework_sink == []
+        assert adapter.send_message_sync.call_count == 1
+        line = adapter.send_message_sync.call_args[0][1]
+        assert "⚠️" in line and "story-b483744f" in line   # 失败可见
+
+    def test_archive_reopen_branch_reports_reopen(self, framework_sink):
+        reporter, _ = self._reporter()
+        reporter.tool_done(
+            "story_archive", {"story_id": "story-b483744f", "action": "reopen"},
+            result=RESULT_REOPENED,
+        )
+        body = framework_sink[-1][1]
+        assert "已恢复需求" in body and "已重新接管此需求" in body
+
+    def test_archive_focus_line_reflects_binding(self, framework_sink):
+        """焦点影响**如实**写（已释放 / 未变），不套模板话术。"""
+        reporter, _ = self._reporter()
+        reporter.tool_done("story_archive", {"story_id": "s1"}, result=RESULT_ARCHIVED_KEPT)
+        assert "本会话焦点未变" in framework_sink[-1][1]
+
+    def test_create_event_states_flow_and_phase_count(self, framework_sink):
+        reporter, _ = self._reporter()
+        reporter.tool_done(
+            "story_create", {"entity": "story", "title": "搭建验收流水线"},
+            result=RESULT_CREATED,
+        )
+        body = framework_sink[-1][1]
+        assert "已创建需求" in body
+        assert "create-agent-flow" in body and "6" in body   # 关键事实：流程 + 阶段数
+        assert "本会话焦点未变" in body   # 模型层创建**不**接管焦点（如实告知）
+
+        reporter.tool_done(
+            "story_create", {"entity": "story", "title": "裸需求"}, result=RESULT_CREATED_BARE
+        )
+        assert "未绑定" in framework_sink[-1][1]
+
+    def test_create_phase_stays_a_progress_line(self, framework_sink):
+        """结构细化（建 phase）⇒ 进度行：事件密度不能被高频过程信息淹没。"""
+        reporter, adapter = self._reporter()
+        reporter.tool_done(
+            "story_create", {"entity": "phase", "title": "需求分析"},
+            result=RESULT_CREATED_PHASE,
+        )
+        assert framework_sink == []
+        assert adapter.send_message_sync.call_count == 1
+
+    def test_approval_tool_keeps_progress_then_emits_event(self, framework_sink):
+        """story_delete ∈ APPROVAL_TOOLS：⏳ 进度行保留（审批可见性），完成才是事件。"""
+        assert "story_delete" in APPROVAL_TOOLS
+        reporter, adapter = self._reporter()
+        reporter.tool_called("story_delete", {"story_id": "story-abc12345"}, force=True)
+        assert adapter.send_message_sync.call_count == 1
+        assert "⏳" in adapter.send_message_sync.call_args[0][1]
+
+        reporter.tool_done(
+            "story_delete", {"story_id": "story-abc12345"}, elapsed_ms=900,
+            result=RESULT_DELETED, force=True,
+        )
+        assert adapter.send_message_sync.call_count == 1, "完成后不得再发进度灰字"
+        assert "已删除需求" in framework_sink[-1][1]
+
+    @pytest.mark.parametrize(
+        "tool,result,silent",
+        [
+            # story_advance：成/败两分支都由回调发事件 ⇒ 状态层静默（不重复发）
+            ("story_advance", RESULT_ADVANCED, True),
+            ("story_advance", RESULT_ADVANCE_REJECTED, True),
+            # story_complete：只有成功分支回调发事件
+            ("story_complete", RESULT_COMPLETED, True),
+            ("story_complete", RESULT_COMPLETE_REJECTED, False),
+        ],
+    )
+    def test_callback_notified_tools_never_double_send(
+        self, framework_sink, tool, result, silent
+    ):
+        reporter, adapter = self._reporter()
+        handled = reporter.framework_tool_event(tool, {"story_id": "s1"}, result=result)
+        assert handled is silent, f"{tool} handled={handled} 期望 {silent}"
+        assert framework_sink == [], "状态层不得补发（回调已发）"
+        reporter.tool_done(tool, {"story_id": "s1"}, result=result)
+        assert adapter.send_message_sync.call_count == (0 if silent else 1)
+
+    def test_framework_events_bypass_throttle(self, framework_sink):
+        """事件不能被 5s/60s 节流窗口吞掉（与审批工具 force 同源理由）。"""
+        reporter, adapter = self._reporter(throttle_sec=60.0)
+        reporter.tool_done("story_create", {"entity": "story"}, result=RESULT_CREATED)
+        reporter.tool_done("story_archive", {"story_id": "s1"}, result=RESULT_ARCHIVED)
+        reporter.tool_done("story_delete", {"story_id": "s2"}, result=RESULT_DELETED)
+        assert len(framework_sink) == 3
+        assert adapter.send_message_sync.call_count == 0
+
+    def test_non_persistent_tools_unchanged(self):
+        """回归：普通工具（terminal）进度行行为逐字不变（CLI 路径不受本卡影响）。"""
+        import io
+        from shepherd.gateway.status import CLIStatusReporter
+
+        stream = io.StringIO()
+        reporter = CLIStatusReporter("zh", enabled=True, stream=stream)
+        reporter.tool_called("terminal", {"command": "ls -la"})
+        assert "💻 终端: ls -la" in stream.getvalue()
+
+
+class TestSinkWiringInGateway:
+    """源码级：网关把投递点接到**统一投递层**（kind=framework_event）。"""
+
+    def test_run_feishu_injects_framework_event_sink(self):
+        assert "set_framework_event_sink(" in RF_SRC
+        idx = RF_SRC.index("set_framework_event_sink(")
+        block = RF_SRC[idx: idx + 400]
+        assert "_deliver_out(chat_id, text, kind=KIND_FRAMEWORK_EVENT)" in block, (
+            "框架事件投递点必须走统一投递层（不直调 adapter）"
+        )
+
+    def test_sink_call_site_declares_kind(self):
+        """复用本文件既有的「出站点必须显式声明 kind」断言（含 lambda 内的调用）。"""
+        kinds: list[str] = []
+        for call in _call_sites(RF_TREE, "_deliver_out"):
+            kw = _kwarg(call, "kind")
+            if isinstance(kw, ast.keyword) and isinstance(kw.value, ast.Name):
+                kinds.append(kw.value.id)
+        assert "KIND_FRAMEWORK_EVENT" in kinds, "缺少框架事件出站点（投递点接线）"
+
+
+class TestArchiveEventEndToEndPostMd:
+    """验收 2：触发一次 ``story_archive`` ⇒ 收到的消息是 **post + md** 醒目形态。"""
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.post")
+    def test_archive_event_lands_as_post_md(self, mock_post, mock_token, capsys):
+        mock_token.return_value = "tok_ok"
+        resp = MagicMock()
+        resp.json.return_value = {"code": 0, "data": {"message_id": "om_arc_001"}}
+        resp.raise_for_status.return_value = None
+        payload_box: dict = {}
+
+        async def _capture(*args, **kwargs):
+            payload_box.update(kwargs["json"])
+            return resp
+
+        mock_post.side_effect = _capture
+
+        from shepherd.gateway.delivery import DeliveryEngine, KIND_FRAMEWORK_EVENT
+        from shepherd.gateway.feishu_adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(app_id="cli_x", app_secret="sec_x")
+        engine = DeliveryEngine()
+        prev = get_framework_event_sink()
+        # 网关侧真实接线：sink = _deliver_out(kind=framework_event)
+        # ⇒ 真投递层（形态判定/分段）+ 真适配器（post+md 映射）
+        set_framework_event_sink(
+            lambda chat, text: asyncio.run(
+                engine.deliver(adapter, chat, text, kind=KIND_FRAMEWORK_EVENT)
+            )
+        )
+        try:
+            reporter = FeishuStatusReporter("zh", adapter=adapter, chat_id="oc_arc_chat")
+            reporter.tool_called(
+                "story_archive", {"story_id": "story-b483744f", "action": "archive"}
+            )
+            reporter.tool_done(
+                "story_archive", {"story_id": "story-b483744f", "action": "archive"},
+                elapsed_ms=31, result=RESULT_ARCHIVED,
+            )
+        finally:
+            set_framework_event_sink(prev)
+
+        assert payload_box, "story_archive 的框架事件没有发出"
+        with capsys.disabled():
+            print("\n[端到端] 模型调用 story_archive ⇒ 用户收到的消息（原文 · post+md）:")
+            print("─" * 58)
+            print(f"msg_type  : {payload_box.get('msg_type')}   (→ Feishu post + md)")
+            print(f"receive_id: {payload_box.get('receive_id')}")
+            print("content   :")
+            print(f"    {payload_box.get('content')}")
+            print("─" * 58)
+
+        assert payload_box["msg_type"] == "post", "框架事件必须 post（不得是 text 灰字）"
+        assert payload_box["receive_id"] == "oc_arc_chat"
+        content = payload_box["content"]
+        assert '"tag": "md"' in content or '"tag":"md"' in content
+        assert "已归档需求" in content and "框架事件" in content
+        assert "|" not in content
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 7 · ③ 路径类工具 action 级缺键补齐（模板**真的被用上**，不是补了个寂寞）
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestPathToolActionKeysUsed:
+    """缺键补齐后预览**走模板**（而非通用字段扫描）—— 行为级证据."""
+
+    @staticmethod
+    def _out(tool_name: str, args: dict) -> str:
+        import io
+
+        from shepherd.gateway.status import CLIStatusReporter
+
+        stream = io.StringIO()
+        CLIStatusReporter("zh", enabled=True, stream=stream).tool_called(tool_name, args)
+        return stream.getvalue()
+
+    def test_search_files_prefers_pattern_over_path(self):
+        # 通用扫描按 (command, path, query, …) 顺序 ⇒ 会先取 path；
+        # 模板命中 ⇒ 显示 pattern（用户真正关心的那个）
+        out = self._out("search_files", {"path": "src", "pattern": "needle"})
+        assert "🔍 搜索: needle" in out
+        assert "🔍 搜索: src" not in out
+
+    def test_read_file_and_terminal_preview_unchanged(self):
+        """对象式模板 ⇒ 与补齐前的通用扫描渲染逐字一致（零回归）."""
+        assert "📖 读取: foo.py" in self._out("read_file", {"path": "foo.py"})
+        assert "💻 终端: ls -la" in self._out("terminal", {"command": "ls -la"})
+
+    def test_missing_arg_falls_back_to_generic_scan(self):
+        # 模板要的键缺失 ⇒ 回落通用扫描（不崩溃、不留空）
+        out = self._out("read_file", {"query": "needle"})
+        assert "needle" in out
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 8 · ② 修「需求」标签语义（归档类错位）· Label semantics for archive-class tools
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestArchiveLabelSemantics:
+    """`story_archive` 的工具级标签从**名词**「需求」改为**语义匹配的动作名**。
+
+    旧标签 ⇒ 渲染成 ``🗂️ 需求: 归档 story-b483744f``（「需求」既当主语又当宾语，
+    读不出「谁归档了谁」）；新标签 ⇒ ``🗂️ 归档需求: 归档 story-b483744f``。
+    与「标签要有区分度」同一口径（先例：skills_list = 技能集 ≠ skill_view = 技能）。
+    """
+
+    @pytest.mark.parametrize("lang,expected", [("zh", "归档需求")])
+    def test_archive_label_is_semantic(self, lang, expected):
+        lm = LocaleManager(lang)
+        assert lm.t("tool.label.story_archive") == expected
+        assert lm.t("tool.label_plain.story_archive") == expected
+
+    def test_archive_line_no_longer_reads_noun_colon_verb(self):
+        """渲染层证据：不再出现「需求: 归档 …」这种错位读法."""
+        import io
+
+        from shepherd.gateway.status import CLIStatusReporter
+
+        stream = io.StringIO()
+        CLIStatusReporter("zh", enabled=True, stream=stream).tool_called(
+            "story_archive", {"story_id": "story-b483744f", "action": "archive"}
+        )
+        out = stream.getvalue()
+        # 旧读法（标签=名词「需求」+ 动作「归档 …」）已消失
+        assert "🗂️ 需求: 归档" not in out
+        assert "归档需求: 归档 story-b483744f" in out
+
+    def test_sibling_labels_untouched(self):
+        """不回归：其余 story_* 标签行为不变（既有测试断言「📋 需求」仍成立）."""
+        lm = LocaleManager("zh")
+        for tool in ("story_create", "story_list", "story_view", "story_progress",
+                     "story_advance", "story_complete", "story_delete"):
+            assert lm.t(f"tool.label.{tool}") == "需求"
+        assert lm.t("tool.label_plain.story_delete") == "需求"
+        # 动作级模板（:102 形态）不变
+        assert lm.t("tool.action.story_archive") == "归档 {story_id}"

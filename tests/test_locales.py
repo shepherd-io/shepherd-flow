@@ -122,6 +122,49 @@ class TestLanguageFallback:
             assert lm.t("story.timeout") != "story.timeout"
 
 
+class TestPathToolActionKeys:
+    """路径类工具 action 级缺键补齐（运行时日志实证：missing key 'tool.action.*'）.
+
+    三个键此前**两个语言文件都没有** ⇒ 每次调用都回落通用字段扫描 + 刷告警日志。
+    """
+
+    #: 运行时日志点名的三个缺键 · Keys missing in both language files
+    MISSING_KEYS = ("terminal", "read_file", "search_files")
+
+    @pytest.mark.parametrize("tool", MISSING_KEYS)
+    def test_keys_exist_in_both_languages(self, tool):
+        key = f"tool.action.{tool}"
+        for lang in ("en", "zh"):
+            lm = LocaleManager(lang)
+            val = lm.t(key)
+            assert val != key, f"{lang} 缺 {key}（会回落通用扫描 + 告警）"
+            assert "{" in val, f"{lang} {key} 应为对象式模板（缺参自动回落）"
+
+    def test_placeholders_are_object_only(self):
+        """模板只放**对象**：label 已表达动作 ⇒ 避免「读取: 读取 x」动词重复."""
+        assert LocaleManager("zh").t("tool.action.terminal") == "{command}"
+        assert LocaleManager("zh").t("tool.action.read_file") == "{path}"
+        assert LocaleManager("zh").t("tool.action.search_files") == "{pattern}"
+        assert LocaleManager("en").t("tool.action.search_files") == "{pattern}"
+
+    def test_lookup_with_args_logs_no_missing_key(self, caplog):
+        """带参渲染不再报缺失（缺键告警消失 = 补齐生效）· No dev-mode warning anymore."""
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            for lang in ("en", "zh"):
+                lm = LocaleManager(lang)
+                for tool in self.MISSING_KEYS:
+                    lm.t(f"tool.action.{tool}", command="ls -la", path="x.py", pattern="needle")
+        assert "missing key" not in caplog.text, caplog.text
+
+    def test_story_action_keys_untouched(self):
+        """不回归：既有 story_* action 模板逐字不变."""
+        assert LocaleManager("zh").t("tool.action.story_archive") == "归档 {story_id}"
+        assert LocaleManager("zh").t("tool.action.story_create") == "创建 {title}"
+        assert LocaleManager("en").t("tool.action.story_complete") == "complete {story_id}"
+
+
 # ═══════════════════════════════════════════════════════
 # 插值 · Interpolation
 # ═══════════════════════════════════════════════════════

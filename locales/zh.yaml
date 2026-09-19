@@ -70,7 +70,7 @@ tool:
     story_progress: "需求"
     story_advance: "需求"
     story_complete: "需求"
-    story_archive: "需求"
+    story_archive: "归档需求"
     story_approval: "需求审批"
     project_create: "项目"
     project_list: "项目"
@@ -86,7 +86,7 @@ tool:
     story_progress: "需求"
     story_advance: "需求"
     story_complete: "需求"
-    story_archive: "需求"
+    story_archive: "归档需求"
     project_create: "建项目"
   action:
     story_create: "创建 {title}"
@@ -102,6 +102,12 @@ tool:
     story_archive: "归档 {story_id}"
     project_create: "建项目 {name}"
     project_list: "列出项目"
+    # 路径类工具（action 级预览）· path tools (action-level preview)
+    # ⚠️ label 已表达动作（终端/读取/搜索）⇒ 模板只放**对象**，避免
+    #    「读取: 读取 x」式动词重复；缺参仍自动回落通用字段扫描。
+    terminal: "{command}"
+    read_file: "{path}"
+    search_files: "{pattern}"
     story_approval:                    # 单工具多动作（按 args[action] 分支）
       request: "申请放行 {story_id}"
       decide: "批复 {approval_id}"
@@ -225,6 +231,17 @@ story:
   advance_rejected: "❌ 需求 {story_id}：推进被拒 —— {reason}（框架事件）\n· 关键事实：状态未变更，当前阶段原地不动\n· ⚠️ 焦点未变（本会话仍聚焦此需求）\n· 你可以：补齐未完成项与进度日志后重试推进 ／ 回复「归档」即撤销"
   advance_all_done: "📋 需求 {story_id}：所有阶段已完成（框架事件）\n· 关键事实：全部 Phase 已完成\n· ⚠️ 焦点未变（本会话仍聚焦此需求）\n· 你可以：让我收尾这条需求 ／ 回复「归档」即撤销"
   completed: "✅ 需求 {story_id} 已完成（框架事件）\n· 关键事实：终态（≠ 归档 —— 焦点保持，可补充/复盘）\n· ⚠️ 焦点保持（本会话仍聚焦此需求）\n· 你可以：继续补充/复盘 ／ 回复「归档」即终结话题"
+  # ── 模型主动调用的持久化工具 ⇒ 框架事件（设计 §二「两个来源」之②）───────────
+  # 判据：「这次调用**改变了系统的持久状态**吗？」是 ⇒ 事件（post+md 醒目）；
+  #       否（失败/拒绝/未变更）⇒ 回落工具进度灰字（不是事件，不要求回应）
+  # 四要素：发生了什么（可辨识）＋ 关键事实 ＋ ⚠️ 影响 ＋ 你可以（含撤销入口）
+  tool_created: "📋 已创建需求（框架事件）\n· 名称：{title}（{story_id}）\n{flow_line}· ⚠️ 影响：需求已入库（本会话焦点未变）\n· 你可以：直接继续推进 ／ 需要接管焦点时让我绑定 ／ 回复「归档」即撤销"
+  tool_no_flow: "· 流程：未绑定\n"
+  tool_archived: "🗂️ 已归档需求（框架事件）\n· 名称：{title}（{story_id}）\n· ⚠️ 影响：{focus_line}\n· 你可以：/continue {story_id} 重新打开即撤销归档 ／ 直接开始新任务"
+  tool_archive_focus_released: "本会话焦点已释放（下一条消息将新建需求）"
+  tool_archive_focus_kept: "本会话焦点未变（该需求此前未绑定本会话）"
+  tool_reopened: "🔓 已恢复需求（框架事件）\n· 名称：{title}（{story_id}）\n· ⚠️ 影响：本会话焦点已重新接管此需求\n· 你可以：继续推进下一步 ／ 回复「归档」即再次终结话题"
+  tool_deleted: "✅ 已删除需求（框架事件）\n· 需求：{story_id}\n· ⚠️ 影响：永久删除，不可恢复（关联的阶段/任务/进度日志一并消失）\n· 你可以：直接开始新需求"
   # B 类审批工具返回 · Class-B approval tool returns (tools/story_approval.py)
   approval_action_invalid: "未知的审批动作: {action}（可选: {valid}）"
   approval_story_required: "申请放行时必须提供 story 编号"

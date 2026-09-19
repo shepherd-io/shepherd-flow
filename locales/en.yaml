@@ -102,6 +102,13 @@ tool:
     story_archive: "archive {story_id}"
     project_create: "create {name}"
     project_list: "list projects"
+    # path tools (action-level preview) · 路径类工具（action 级预览）
+    # The label already carries the action ⇒ templates hold the *object* only,
+    # avoiding "read: read x" duplication; missing args fall back to the
+    # generic field scan as before.
+    terminal: "{command}"
+    read_file: "{path}"
+    search_files: "{pattern}"
     story_approval:                    # multi-action tool · 单工具多动作（按 args[action] 分支）
       request: "request approval {story_id}"
       decide: "decide {approval_id}"
@@ -222,6 +229,17 @@ story:
   advance_rejected: "❌ Story {story_id}: advance rejected — {reason} (framework event)\n· Key fact: nothing changed, the current phase stays put\n· ⚠️ Focus unchanged (this session still follows this requirement)\n· You can: fix the conditions and retry story_advance ／ reply \"archive\" to undo"
   advance_all_done: "📋 Story {story_id}: all phases completed (framework event)\n· Key fact: every Phase is done\n· ⚠️ Focus unchanged (this session still follows this requirement)\n· You can: call story_complete to finish ／ reply \"archive\" to undo"
   completed: "✅ Story {story_id} completed (framework event)\n· Key fact: terminal status done (≠ archived — focus kept, can amend/review)\n· ⚠️ Focus kept (this session still follows this requirement)\n· You can: amend/review ／ reply \"archive\" to end the topic"
+  # ── Persistent tools the model invokes ⇒ framework events (design §二 source ②) ──
+  # Criterion: did this call change the system's persistent state? Yes ⇒ event
+  # (post+md, high salience); no (failure/rejection/unchanged) ⇒ fall back to the
+  # lightweight tool-progress line.
+  tool_created: "📋 Requirement created (framework event)\n· Name: {title} ({story_id})\n{flow_line}· ⚠️ Impact: stored; this session's focus is unchanged\n· You can: continue right away ／ ask me to bind the focus ／ reply \"archive\" to undo"
+  tool_no_flow: "· Flow: unbound\n"
+  tool_archived: "🗂️ Requirement archived (framework event)\n· Name: {title} ({story_id})\n· ⚠️ Impact: {focus_line}\n· You can: /continue {story_id} to reopen (undo the archive) ／ start a new task"
+  tool_archive_focus_released: "this session's focus has been released (the next message starts a new requirement)"
+  tool_archive_focus_kept: "this session's focus is unchanged (that requirement was not bound here)"
+  tool_reopened: "🔓 Requirement reopened (framework event)\n· Name: {title} ({story_id})\n· ⚠️ Impact: this session's focus has been taken over again\n· You can: keep going ／ reply \"archive\" to end the topic again"
+  tool_deleted: "✅ Requirement deleted (framework event)\n· Requirement: {story_id}\n· ⚠️ Impact: permanently deleted, cannot be undone (its phases/tasks/progress logs are gone too)\n· You can: start a new requirement"
   # B 类审批工具返回 · Class-B approval tool returns (tools/story_approval.py)
   approval_action_invalid: "Unknown approval action: {action} (valid: {valid})"
   approval_story_required: "story_id is required for action=request"

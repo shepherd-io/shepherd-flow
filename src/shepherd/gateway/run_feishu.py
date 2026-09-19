@@ -77,6 +77,7 @@ from shepherd.gateway.core import (
     END_REASON_STORY_SWITCH,
 )
 from shepherd.gateway.status import StatusReporter
+from shepherd.gateway.status import set_framework_event_sink
 from shepherd.memory_backend import ImprintBackend
 from shepherd.context.builder import ContextBuilder
 from shepherd.gateway.tool_use_enforcer import ToolUseEnforcer
@@ -374,6 +375,17 @@ async def _deliver_out_async(
         return []
     via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
     return await _DELIVERY_ENGINE.deliver(via, chat_id, text, kind=kind)
+
+
+# ── 框架事件投递点注入 · Inject the framework-event sink ──────────────────
+# 模型主动调用的**持久化工具**（story_create / story_archive / story_complete /
+# story_advance / story_delete）由状态层（shepherd.gateway.status）判定为框架
+# 事件后，**经本投递层出站**（kind=framework_event ⇒ post+md）——不直调 adapter，
+# 与 `_notify_*` 系列同一条路径（设计 design-message-visual-tiers-v1.0 §四）。
+# ⚠️ 事故：`🗂️ 需求: 归档 story-b483744f` 曾以工具进度灰字呈现（来源②漏网）。
+set_framework_event_sink(
+    lambda chat_id, text: _deliver_out(chat_id, text, kind=KIND_FRAMEWORK_EVENT)
+)
 
 # Wire up story_bind callbacks
 from shepherd.tools.story_bind import set_bind_callbacks

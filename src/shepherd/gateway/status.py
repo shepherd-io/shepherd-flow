@@ -19,7 +19,7 @@ import re
 import sys
 import time
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, Callable, Optional
 
 from ..locales import LocaleManager
 
@@ -109,6 +109,126 @@ TOOL_ACTION_ICONS: dict[str, dict[str, str]] = {
         "list": "📋",
     },
 }
+
+
+# ═══════════════════════════════════════════════════════
+# 模型主动调用的持久化工具 ⇒ 框架事件 · Persistent tools ⇒ framework events
+# ═══════════════════════════════════════════════════════
+# 设计 design-message-visual-tiers-v1.0 §二：框架事件有**两个来源** ——
+#   ① 机制层：框架自动动作（run_feishu 的 ``_notify_*`` 系列）
+#   ② 模型层：**智能体主动调用的持久化工具**（本集合）
+# 两类都必须走框架事件形态（``post`` + ``md`` 高辨识），否则用户会把「系统的
+# 持久变更」读成「助手处理中的回执」。
+# 🔴 事故（本集合的由来）：``🗂️ 需求: 归档 story-b483744f`` 以工具进度灰字呈现
+#    ⇒ 用户认不出这是系统事件（v1.0 只覆盖了来源 ①，漏了来源 ②）。
+#
+# 判据（一句话）：「这次调用**改变了系统的持久状态**吗？」
+#   是 ⇒ 框架事件（:func:`is_persistent_change` 为真）
+#   否（失败 / 拒绝 / 未落持久对象）⇒ 工具进度灰字（保持轻量，不升级）
+FRAMEWORK_EVENT_TOOLS: tuple[str, ...] = (
+    "story_create",
+    "story_archive",
+    "story_complete",
+    "story_advance",
+    "story_delete",
+)
+
+# 这批工具的框架事件**已由工具自身回调发出**（``tools/story_phase._notify`` →
+# 网关 ``_deliver_out(kind=framework_event)``）⇒ 状态层只做静默（不补发第二条）：
+#   · story_advance   成 / 败两分支都发（advanced / advance_rejected）
+#   · story_complete  仅成功分支发（completed）；拒绝分支无事件 ⇒ 回落进度行
+FRAMEWORK_EVENT_CALLBACK_TOOLS: frozenset[str] = frozenset(
+    {"story_advance", "story_complete"}
+)
+
+#: 各工具的「持久变更」信号 · Persistent-change signals per tool.
+#: 命中 ⇒ **系统持久对象已变更** ⇒ 框架事件；未命中 ⇒ 回落工具进度灰字。
+#: 值里的候选用 ``==`` 比较（``True`` 不算命中字符串，反之亦然）。
+_PERSISTENT_CHANGE_SIGNALS: dict[str, tuple[tuple[str, tuple[Any, ...]], ...]] = {
+    # story_create 只认**建 Story**：建 phase / task 属结构细化（过程性、高频），
+    # 把过程信息也做醒目 = 噪音²，反而淹没真事件 ⇒ 保持进度行。
+    "story_create": (("created", ("story",)),),
+    "story_archive": (("status", ("archived", "reopened")),),
+    "story_delete": (("status", ("deleted",)),),
+    "story_advance": (("advanced", (True,)),),
+    "story_complete": (("completed", (True,)),),
+}
+
+
+def is_persistent_change(tool_name: str, data: dict | None) -> bool:
+    """这次工具调用**改变了系统的持久状态**吗 · Did the call change persistent state?
+
+    Args:
+        tool_name: 工具名（未登记的持久化工具 ⇒ ``False``）。
+        data: 工具返回 JSON（解析后）；``None`` / 非 dict / 带 ``error`` ⇒ ``False``。
+
+    Returns:
+        命中该工具的持久变更信号 ⇒ ``True``（⇒ 框架事件）；否则 ``False``。
+    """
+    if not isinstance(data, dict) or data.get("error"):
+        return False
+    for field, expected in _PERSISTENT_CHANGE_SIGNALS.get(tool_name, ()):
+        value = data.get(field)
+        for candidate in expected:
+            if type(value) is type(candidate) and value == candidate:
+                return True
+    return False
+
+
+def parse_tool_json(result: str) -> dict | None:
+    """解析工具返回的 JSON 对象（非 JSON / 非对象 ⇒ ``None``）· Parse tool JSON."""
+    if not result or not isinstance(result, str):
+        return None
+    text = result.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def callback_notified(tool_name: str, data: dict | None) -> bool:
+    """工具回调是否**已**为该调用发出框架事件 · Did the tool callback already notify?
+
+    配套 :data:`FRAMEWORK_EVENT_CALLBACK_TOOLS`：``True`` ⇒ 状态层静默（不补发）。
+    """
+    if not isinstance(data, dict):
+        return False
+    if tool_name == "story_advance":
+        # ``story_phase._notify``：advanced（含 all_done）/ advance_rejected 两分支都发
+        return data.get("advanced") is not None or data.get("rejected") is True
+    if tool_name == "story_complete":
+        # 仅成功分支发（completed）；rejected 无事件 ⇒ 回落进度行（拒绝要看得见）
+        return data.get("completed") is True
+    return False
+
+
+#: 框架事件投递点（网关注入）· Framework-event sink, injected by the gateway.
+#: 形如 ``fn(chat_id, text) -> None``；网关用 ``_deliver_out(..., kind=framework_event)``
+#: 注入 —— **与 Agent 回复同一投递层**（形态判定 / 降级 / 审计 / Outbound Guard
+#: 都不被绕过 · 设计 §四）。未注入 ⇒ 回落适配器直发（形态不降级，见
+#: :meth:`FeishuStatusReporter._emit_framework_event`）。
+_framework_event_sink: Optional[Callable[[str, str], None]] = None
+
+
+def set_framework_event_sink(fn: Optional[Callable[[str, str], None]]) -> None:
+    """注入框架事件投递点 · Inject the framework-event sink (gateway init).
+
+    Args:
+        fn: ``fn(chat_id, text) -> None``；传 ``None`` 注销（测试 / 单实例网关）。
+
+    ⚠️ 与 ``_notify_*`` 系列同一条路径：网关侧 = ``_deliver_out(kind=KIND_FRAMEWORK_EVENT)``
+    ⇒ 框架事件必然 ``post`` + ``md``（高辨识）。
+    """
+    global _framework_event_sink
+    _framework_event_sink = fn
+
+
+def get_framework_event_sink() -> Optional[Callable[[str, str], None]]:
+    """当前框架事件投递点（未注入 ⇒ ``None``）· Current sink."""
+    return _framework_event_sink
 
 
 # ═══════════════════════════════════════════════════════
@@ -354,6 +474,82 @@ class StatusReporter(ABC):
         self.emit("tool", self.locales.t(
             "tool.done", label=label, arg=arg, result=preview
         ), force=force)
+
+    # ── 框架事件（模型主动调用的持久化工具）· Framework events (model-invoked tools) ──
+
+    def framework_tool_event(
+        self, tool_name: str, args: dict | None = None, *, result: str = ""
+    ) -> bool:
+        """模型主动调用的持久化工具 ⇒ 框架事件 · Persistent tool ⇒ framework event.
+
+        设计 design-message-visual-tiers-v1.0 §二「两个来源」之②：**模型层**。
+
+        Returns:
+            ``True`` —— 已按框架事件处理 ⇒ 调用方**不得**再发工具进度灰字
+            （含「事件已由工具回调发出」的静默情形）。
+            ``False`` —— 未造成持久变更 / 非持久化工具 ⇒ 回落普通进度行。
+        """
+        if tool_name not in FRAMEWORK_EVENT_TOOLS:
+            return False
+        data = parse_tool_json(result)
+        if tool_name in FRAMEWORK_EVENT_CALLBACK_TOOLS:
+            # 事件由工具回调发出（见常量注释）⇒ 只静默，不补发第二条
+            return callback_notified(tool_name, data)
+        if not is_persistent_change(tool_name, data):
+            return False
+        text = self._framework_event_text(tool_name, data or {})
+        if text is None:
+            return False
+        self.emit("tool", text, framework_event=True)
+        return True
+
+    def _framework_event_text(self, tool_name: str, data: dict) -> str | None:
+        """框架事件文案（四要素：发生了什么 + 关键事实 + ⚠️ 影响 + 你可以）· Four-element copy.
+
+        全部取自 ``locales``（运行时单语言，禁止代码内硬编码双语）；未登记文案
+        ⇒ ``None``（调用方回落进度行，绝不因缺文案丢事件内容）。
+        """
+        if tool_name == "story_create":
+            flow = data.get("flow") or ""
+            flow_line = (
+                self.locales.t(
+                    "story.auto_created_flow",
+                    flow=flow,
+                    phases=data.get("phases_created", 0),
+                )
+                if flow
+                else self.locales.t("story.tool_no_flow")
+            )
+            return self.locales.t(
+                "story.tool_created",
+                title=data.get("title", ""),
+                story_id=data.get("id", ""),
+                flow_line=flow_line,
+            )
+        if tool_name == "story_archive":
+            story_id = data.get("story_id", "")
+            if data.get("status") == "reopened":
+                return self.locales.t(
+                    "story.tool_reopened",
+                    title=data.get("story_title", ""),
+                    story_id=story_id,
+                )
+            focus_line = self.locales.t(
+                "story.tool_archive_focus_released"
+                if data.get("focus_unbound")
+                else "story.tool_archive_focus_kept"
+            )
+            return self.locales.t(
+                "story.tool_archived",
+                title=data.get("story_title", ""),
+                story_id=story_id,
+                focus_line=focus_line,
+            )
+        if tool_name == "story_delete":
+            return self.locales.t(
+                "story.tool_deleted", story_id=data.get("story_id", "")
+            )
+        return None
 
     def _result_preview(self, tool_name: str, result: str) -> str:
         """Build a short result preview for the done line.
@@ -607,7 +803,58 @@ class FeishuStatusReporter(StatusReporter):
         """Update target chat ID for the current message context."""
         self.chat_id = chat_id
 
+    # ── 消息分层：持久化工具 ⇒ 框架事件（不走灰字进度）· Tier routing ──
+
+    def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False) -> None:
+        """工具进度 —— **持久化工具不发灰字**（事件在完成时一次性发出）.
+
+        例外：审批类持久化工具（``story_delete`` ∈ :data:`APPROVAL_TOOLS`）保留
+        ``⏳`` 进度行 —— 审批可见性要求「状态先于审批卡可见」（绕过节流窗口）。
+        """
+        if tool_name in FRAMEWORK_EVENT_TOOLS and tool_name not in APPROVAL_TOOLS:
+            return
+        super().tool_called(tool_name, args, force=force)
+
+    def tool_done(self, tool_name: str, args: dict | None = None, *, elapsed_ms: float = 0, result: str = "", force: bool = False) -> None:
+        """持久化工具 ⇒ 框架事件（post+md）；未造成持久变更 ⇒ 回落普通进度行."""
+        if tool_name in FRAMEWORK_EVENT_TOOLS and self.framework_tool_event(
+            tool_name, args, result=result
+        ):
+            return
+        super().tool_done(tool_name, args, elapsed_ms=elapsed_ms, result=result, force=force)
+
+    def _emit_framework_event(self, message: str) -> None:
+        """框架事件出站 —— **统一投递层**（``kind=framework_event`` ⇒ post+md）.
+
+        投递点由网关注入（``set_framework_event_sink``，网关侧 =
+        ``_deliver_out(..., kind=KIND_FRAMEWORK_EVENT)``）⇒ 与 Agent 回复同一路径。
+        未注入时回落适配器直发 —— **形态不降级**（仍传 ``markdown`` ⇒ post+md，
+        绝不因接线缺失把事件降成灰字或丢弃）；框架事件**不受节流**（不能被
+        ``throttle_sec`` 窗口吞掉），也**不受 ``show_tools`` 影响** —— ``/tools off``
+        关的是「工具调用进度」，不是「系统事件」（事件是状态变更的必达通知）。
+        """
+        if not self.chat_id:
+            return
+        if _framework_event_sink is not None:
+            try:
+                _framework_event_sink(self.chat_id, message)
+                self._last_sent = time.time()
+                return
+            except Exception:
+                pass  # 投递点异常 → 回落直发（事件比路径洁癖重要）
+        if not self.adapter:
+            return
+        try:
+            self.adapter.send_message_sync(self.chat_id, message, "markdown")
+            self._last_sent = time.time()
+        except Exception:
+            pass  # Don't crash the gateway just because status reporting fails
+
     def emit(self, level: str, message: str, **kwargs: Any) -> None:
+        # 框架事件（模型主动调用的持久化工具）⇒ 投递层 + 不受节流（先于 allowed 判定）
+        if kwargs.get("framework_event"):
+            self._emit_framework_event(message)
+            return
         allowed = {"error", "gateway"}
         if self.show_tools:
             allowed.add("tool")
