@@ -294,7 +294,7 @@ def test_admin_actor_patch_src_approval(tmp_path, monkeypatch):
 
     旧判据是 DEVELOPMENT 流程；现在 flow 只写进 flow_mode（审计元数据）。
     """
-    monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")   # 框架默认 profile = platform-admin
+    monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")   # 真实 home：显式声明 role: platform-admin
     set_flow_mode("business")                              # 即使 business 也走审批（身份判据）
     target = str(tmp_path / "protected" / "shepherd-flow" / "src" / "shepherd" / "flow" / "db.py")
     r = check_path(target, "patch")
@@ -404,21 +404,35 @@ def test_layer_a_exempt_only_own_profile_skills(_layer_a_env, monkeypatch):
     assert check_path(os.path.join(FRAMEWORK_SRC, "shepherd", "security", "self_guard.py"), "patch").blocked
 
 
-def test_layer_a_default_profile_muyangren_is_platform_admin(_layer_a_env, monkeypatch):
-    """契约变更（v2.2）：默认 profile（muyangren）默认角色 = platform-admin
-    ⇒ 改**自己的**配置放行（这正是本次判据迁移要解决的事）。
+def test_layer_a_declared_admin_muyangren_may_edit_own_config(_layer_a_env, monkeypatch):
+    """契约（v2.2 + v2.3）：**显式声明** platform-admin 的身份改**自己的**配置 → 放行。
 
-    旧断言是 deny —— 因为当时判据是流程模式（BUSINESS）而非身份。
+    v2.2 把判据从流程模式（BUSINESS）改成身份；v2.3 起该身份**必须由 profile.yaml
+    顶层 role 字段显式声明** —— 框架默认 profile 不再兜底自带管理员角色。
     """
     monkeypatch.delenv("SHEPHERD_PROFILE", raising=False)
     set_flow_mode("business")
-    r = check_path(str(_layer_a_env / "profiles" / "muyangren" / "profile.yaml"), "write_file")
+    # 显式声明：唯一获权途径（v2.3）
+    (home := _layer_a_env / "profiles" / "muyangren").mkdir(parents=True, exist_ok=True)
+    (home / "profile.yaml").write_text("role: platform-admin\n", encoding="utf-8")
+    r = check_path(str(home / "profile.yaml"), "write_file")
     assert not r.blocked and r.decision == "allow"
     assert r.operator_role == "platform-admin" and r.target_class == "profile_config"
     monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")
-    assert not check_path(str(_layer_a_env / "profiles" / "muyangren" / "soul.md"), "write_file").blocked
+    assert not check_path(str(home / "soul.md"), "write_file").blocked
     # muyangren 自身 L3 skills 同样豁免（技能生长对所有 agent 开放）
-    assert not check_path(str(_layer_a_env / "profiles" / "muyangren" / "skills" / "foo.md"), "write_file").blocked
+    assert not check_path(str(home / "skills" / "foo.md"), "write_file").blocked
+
+
+def test_layer_a_undeclared_default_profile_is_standard(_layer_a_env, monkeypatch):
+    """契约变更（v2.3）：未声明 role 的框架默认 profile → standard ⇒ 自己的配置被拒。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")
+    set_flow_mode("business")
+    (home := _layer_a_env / "profiles" / "muyangren").mkdir(parents=True, exist_ok=True)
+    (home / "profile.yaml").write_text("profile:\n  id: muyangren\n", encoding="utf-8")
+    r = check_path(str(home / "profile.yaml"), "write_file")
+    assert r.blocked and r.decision == "deny"
+    assert r.operator_role == "standard"
 
 
 def test_layer_a_other_profile_not_protected(_layer_a_env, monkeypatch):
@@ -775,13 +789,17 @@ def test_kanban_worker_spawns_with_development_mode(monkeypatch):
 
 @pytest.fixture
 def _admin_actor(tmp_path, monkeypatch):
-    """把当前身份设为 platform-admin（框架默认 profile 的默认角色 fallback）.
+    """把当前身份设为 platform-admin（**显式声明** role，v2.3）.
 
-    只改 SHEPHERD_HOME（空临时 home ⇒ 无 profile.yaml ⇒ 走默认角色）与
-    SHEPHERD_PROFILE；**不**动 autouse 的保护目录覆盖，故 tmp/protected 仍受保护。
+    隔离 SHEPHERD_HOME 到临时 home 并写入 ``profiles/muyangren/profile.yaml``
+    的 ``role: platform-admin``：获权只能靠显式声明，框架默认 profile 不再兜底。
+    只改 SHEPHERD_HOME 与 SHEPHERD_PROFILE；**不**动 autouse 的保护目录覆盖，
+    故 tmp/protected 仍受保护。
     """
     home = tmp_path / "admin-home"
-    home.mkdir(exist_ok=True)
+    prof = home / "profiles" / "muyangren"
+    prof.mkdir(parents=True)
+    (prof / "profile.yaml").write_text("role: platform-admin\n", encoding="utf-8")
     monkeypatch.setenv("SHEPHERD_HOME", str(home))
     monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")
     return home
@@ -1130,7 +1148,7 @@ def test_sqlite3_write_audit_denied_regardless_of_flow(monkeypatch):
     旧行为是 DEVELOPMENT 流程下转审批；现在审计库不可被任何身份清洗（无审批通道）。
     """
     audit = _audit_db()
-    monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")   # platform-admin（默认角色 fallback）
+    monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")   # 身份不影响判定：铁底线
     set_flow_mode("development")
     r = check_command(f'sqlite3 {audit} "DELETE FROM self_guard_events"')
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"

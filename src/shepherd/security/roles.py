@@ -3,16 +3,18 @@
 Role-based access control for framework-shared capabilities:
 
   - platform-admin: framework/platform administrator. May publish shared
-    skills and initiate framework changes. Default role of the framework
-    default profile.
+    skills and initiate framework changes. Granted **only** by an explicit
+    ``role:`` declaration in that profile's profile.yaml.
   - skill-admin: authorized to publish shared (L2) skills.
-  - standard: default for every other profile — business execution plus
-    private (L3) skill growth.
+  - standard: default for every profile that does not declare a role —
+    business execution plus private (L3) skill growth.
 
 Roles are declared in <profile_dir>/profile.yaml as the top-level ``role:``
 field. Reads are uncached so a config edit takes effect immediately
-(revocation is instant). Missing files and unknown values fall back to the
-defaults below — publishing rights are never granted by accident.
+(revocation is instant). Missing files, a missing field and unknown values
+all fall back to ``standard`` — publishing rights are never granted by
+accident, and **no profile id (including the framework default profile and
+any profile literally named ``default``) carries implicit privilege**.
 """
 
 from __future__ import annotations
@@ -33,8 +35,9 @@ ROLE_STANDARD = "standard"
 _ROLE_VALUES = frozenset({ROLE_PLATFORM_ADMIN, ROLE_SKILL_ADMIN, ROLE_STANDARD})
 _ADMIN_ROLES = frozenset({ROLE_PLATFORM_ADMIN, ROLE_SKILL_ADMIN})
 
-# 框架默认 profile · Framework default profile id (also the code default for
-# SHEPHERD_PROFILE everywhere else).
+# 框架默认 profile id · Framework default profile id — 仅作为 ``SHEPHERD_PROFILE``
+# 未设置时的**运行身份**回落（the code default for SHEPHERD_PROFILE elsewhere）。
+# ⚠️ 它**不携带任何权限含义**：角色一律只看 profile.yaml 顶层 ``role:`` 字段。
 DEFAULT_PROFILE_ID = "muyangren"
 
 # 已告警过的文件（避免每次扫描重复刷日志）· Files already warned about.
@@ -73,13 +76,13 @@ def _read_declared_role(profile_id: str) -> str | None:
 def get_profile_role(profile_id: str) -> str:
     """返回 profile 角色 · Role of a profile (declared field or default).
 
-    默认逻辑 · Fallback: 框架默认 profile → platform-admin；其他 → standard。
+    默认逻辑 · Fallback: **一律** ``standard`` —— 未声明 / 未知 / 文件缺失都不扩权。
+    不存在「框架默认 profile 自带特权」这条规则：``muyangren`` 与任何字面名为
+    ``default`` 的档案都必须**显式**声明 ``role:`` 才能成为管理员。
     """
     declared = _read_declared_role(profile_id)
     if declared is not None:
         return declared
-    if profile_id == DEFAULT_PROFILE_ID:
-        return ROLE_PLATFORM_ADMIN
     return ROLE_STANDARD
 
 

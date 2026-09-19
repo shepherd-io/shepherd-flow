@@ -56,6 +56,9 @@ v2.2 判据迁移（2026-09-19）：自我修改的「能否改」改由**身份
 什么身份 × 改了哪个文件）；非管理员保持拒绝；凭据/密钥/审计库为铁底线（任何身份不可碰）；
 L2 共享技能仍按 skill-admin / platform-admin 角色判；框架 src / data 等其他保护目录对
 platform-admin 走 code.modify P0 审批。**self_guard 自身的保护不被本改动削弱**。
+v2.3 角色兜底收紧（2026-09-19）：删除「框架默认 profile → platform-admin」这条隐式特权
+—— 角色**一律**取自 profile.yaml 顶层 role 字段，未声明 / 未知 / 文件缺失 → standard；
+profile id 本身不再携带任何权限含义（含字面名为 default 的档案）。
 """
 
 from __future__ import annotations
@@ -685,7 +688,7 @@ def _actor_identity() -> tuple[str, str]:
     """操作者身份 · Actor identity (profile id, role).
 
     角色来自 profile.yaml 顶层 role 字段（roles.get_profile_role）；文件缺失 /
-    未声明 / 未知值 → 走默认（框架默认 profile = platform-admin，其余 = standard）。
+    未声明 / 未知值 → **一律 standard**（v2.3：无任何隐式特权，profile id 不参与判权）。
     解析异常一律 fail-safe 降级为「无角色」= 非管理员（拒绝）。
     """
     profile_id = SelfIdentity.profile_id()

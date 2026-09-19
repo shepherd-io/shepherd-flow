@@ -2,7 +2,8 @@
 
 Coverage:
   - declared role read from profile.yaml top-level role field
-  - defaults: framework default profile → platform-admin; others → standard
+  - defaults: **every** undeclared profile → standard (no implicit privilege,
+    neither for the framework default profile nor for a profile named `default`)
   - unknown / broken role values fall back (never grant by accident)
   - can_publish_skills gate
   - admin profile scan for Layer B (list_admin_profile_ids)
@@ -46,6 +47,13 @@ def _roles_env(tmp_path, monkeypatch):
             (prof / "profile.yaml").write_text(f"role: {role}\n", encoding="utf-8")
         else:
             (prof / "profile.yaml").write_text("role: [unclosed\n", encoding="utf-8")
+    # 存在 profile.yaml 但**没有 role 字段**的档案（v2.3 收紧对象）：
+    # 框架默认 profile（muyangren）与字面名为 default 的普通档案。
+    for pid in ("default", "muyangren"):
+        prof = home / "profiles" / pid
+        prof.mkdir(parents=True)
+        (prof / "profile.yaml").write_text(
+            f"profile:\n  id: {pid}\n  name: {pid}\n", encoding="utf-8")
     return home
 
 
@@ -56,13 +64,31 @@ def test_get_profile_role_declared(_roles_env):
 
 
 def test_get_profile_role_missing_yaml_defaults(_roles_env):
-    # 无 profile.yaml → 默认：框架默认 profile → platform-admin，其他 → standard
+    # 无 profile.yaml → 一律 standard（无兜底特权）
     assert get_profile_role("alice") == ROLE_STANDARD
 
 
-def test_get_profile_role_framework_default_profile(_roles_env):
-    # 无显式 role 的框架默认 profile → platform-admin
+def test_get_profile_role_no_implicit_privilege(_roles_env):
+    """契约变更（v2.3）：不存在「框架默认 profile 自带特权」。
+
+    未显式声明 ``role`` 的框架默认 profile（muyangren）与字面名为 ``default``
+    的档案都 → ``standard``；权限只看 profile.yaml 顶层 role 字段。
+    """
+    assert get_profile_role("muyangren") == ROLE_STANDARD
+    assert get_profile_role("default") == ROLE_STANDARD
+    assert can_publish_skills("muyangren") is False
+    assert can_publish_skills("default") is False
+
+
+def test_get_profile_role_explicit_declaration_is_the_only_route(_roles_env):
+    """显式声明是可获权的唯一途径：给 muyangren 写上 role 后即为管理员。"""
+    assert get_profile_role("muyangren") == ROLE_STANDARD
+    cfg = os.path.join(get_profile_dir("muyangren"), "profile.yaml")
+    with open(cfg, "a", encoding="utf-8") as f:
+        f.write("role: platform-admin\n")
     assert get_profile_role("muyangren") == ROLE_PLATFORM_ADMIN
+    assert can_publish_skills("muyangren") is True
+    assert "muyangren" in list_admin_profile_ids()
 
 
 def test_get_profile_role_unknown_role_falls_back(_roles_env):
@@ -79,7 +105,7 @@ def test_can_publish_skills(_roles_env):
     assert can_publish_skills("admin-b") is True
     assert can_publish_skills("bob") is False
     assert can_publish_skills("alice") is False
-    assert can_publish_skills("muyangren") is True  # 框架默认 profile
+    assert can_publish_skills("muyangren") is False  # 未声明 role ⇒ 不再兜底（v2.3）
 
 
 def test_is_admin_role():
@@ -97,6 +123,8 @@ def test_list_admin_profile_ids(_roles_env):
     assert "bob" not in ids
     assert "broken" not in ids      # 未知角色不扩权
     assert "weird-yaml" not in ids  # 损坏 YAML 不扩权
+    assert "muyangren" not in ids   # 未声明 role 的框架默认 profile 不扩权（v2.3）
+    assert "default" not in ids     # 字面名 default 不扩权（v2.3）
 
 
 def test_list_admin_profile_ids_no_home(tmp_path, monkeypatch):
