@@ -225,8 +225,14 @@ def _build_story_context(story_id: str) -> str | None:
 
     docs/design/flow-engine.md：done ≠ archived —— done 焦点保持（可补充/复盘），
     archived 才真正终结话题。done 焦点注入标注而非返回 None（不再自动解绑）。
+
+    🔎 来源与新鲜度标注（裁定：模型必须能区分「本会话新建的占位容器」与「历史在做的
+    需求」）—— 否则它会把刚建出来的 Story 当旧需求随手归档（事故：建后 4 秒被归档）。
+    Origin & freshness annotation: tells the model whether this Story is brand new in
+    this session or an ongoing requirement carried over from before.
     """
-    from shepherd.flow.db import get_story, get_story_phases, ensure_schema
+    from shepherd.flow.db import get_story, get_story_phases, ensure_schema, recent_progress_logs
+    from shepherd.tools.story_archive import FRESHNESS_MINUTES, story_age_minutes
     ensure_schema()
     try:
         story = get_story(story_id)
@@ -235,12 +241,39 @@ def _build_story_context(story_id: str) -> str | None:
     if story is None:
         return None
 
+    # ── 来源与新鲜度（来源 = 创建归属；新鲜度 = 创建时间窗口）──
+    _creator = (getattr(story, "created_by_incarnation", "") or "").strip()
+    if _creator == "human":
+        _origin = "人类创建"
+    elif _creator == "timer":
+        _origin = "定时创建"
+    elif _creator:
+        _origin = f"具现创建（{_creator}）"
+    else:
+        _origin = "创建者未登记"
+    _age_min = story_age_minutes(getattr(story, "created_at", "") or "")
+    if _age_min is None:
+        _freshness = "创建时间未知"
+    elif _age_min < FRESHNESS_MINUTES:
+        _freshness = f"本会话新建（创建于 {int(_age_min)} 分钟前）"
+    else:
+        _freshness = f"历史 Story（创建于 {int(_age_min)} 分钟前）"
+    try:
+        _zero_progress = not recent_progress_logs(story_id, limit=1)
+    except Exception:
+        _zero_progress = False
+    _origin_line = (
+        f"· 来源与新鲜度：{_origin} ／ {_freshness}"
+        f" ／ {'尚无任何进展记录' if _zero_progress else '已有进展记录'}\n"
+    )
+
     # ── done 焦点：状态标注 + 引导（焦点保持，可复盘/补充或归档开新）──
     if story.status == "done":
         return (
             f"【📋 当前需求单 — 已完成 (done)】\n"
             f"story_id: {story_id}\n"
-            f"状态: {story.status}\n\n"
+            f"状态: {story.status}\n"
+            f"{_origin_line}\n"
             f"## 可执行操作\n"
             f"- 继续补充/复盘/微调：直接对话即可（焦点保持，上下文完整）\n"
             f"- 开始新任务：先 story_archive(story_id='{story_id}') 归档当前 Story"
@@ -253,7 +286,8 @@ def _build_story_context(story_id: str) -> str | None:
         return (
             f"【📋 当前需求单 — 已归档 (archived)】\n"
             f"story_id: {story_id}\n"
-            f"状态: {story.status}\n\n"
+            f"状态: {story.status}\n"
+            f"{_origin_line}\n"
             f"## 可执行操作\n"
             f"- 继续此话题：/continue {story_id} 重新打开（archived → in_progress）\n"
             f"- 开始新任务：story_create 创建新 Story 并 story_bind\n"
@@ -269,7 +303,8 @@ def _build_story_context(story_id: str) -> str | None:
     return (
         f"【📋 当前需求单 — 继续执行】\n"
         f"story_id: {story_id}\n"
-        f"状态: {story.status}\n\n"
+        f"状态: {story.status}\n"
+        f"{_origin_line}\n"
         f"## 阶段进度\n{phase_lines}\n\n"
         f"## 操作\n"
         f"- 当前 Phase: 找到第一个 status != 'done' 的阶段继续执行\n"
@@ -278,6 +313,27 @@ def _build_story_context(story_id: str) -> str | None:
         f"- 全部完成 → story_complete(story_id='{story_id}')\n"
         f"- 解绑需求单: /new\n"
     )
+
+
+def _unfinished_archive_note(story_id: str, story, t) -> str:
+    """人类 ``/archive`` 的「未完成」提示 · Unfinished note for human-driven archives.
+
+    人类显式命令**天然显式** ⇒ 放行（不拦、不要求授权）；但归档一条**未完成**的
+    Story 时要把事实说清楚：归档已执行 + 怎么撤销。零进展（无进度日志）单独标出。
+    """
+    from shepherd.flow.db import recent_progress_logs
+    try:
+        status = (getattr(story, "status", "") or "").strip()
+        if status not in ("open", "in_progress"):
+            return ""
+        zero_progress = not recent_progress_logs(story_id, limit=1)
+    except Exception:
+        return ""
+    note = "\n" + t("commands.archive_unfinished_note_unfinished",
+                    status=status, id=story_id)
+    if zero_progress:
+        note += "\n" + t("commands.archive_unfinished_note_zero_progress")
+    return note
 
 # ── 消息视觉分层：kind ⇒ 形态（设计 design-message-visual-tiers-v1.0）──
 from shepherd.gateway.delivery import (  # noqa: E402
@@ -398,6 +454,8 @@ from shepherd.tools.story_phase import (
 )
 from shepherd.tools.story_archive import (
     set_archive_callbacks,
+    set_approval_deps as story_archive_set_approval_deps,
+    set_approval_context as story_archive_set_approval_context,
     set_bind_context as story_archive_set_bind_context,
     set_locale as story_archive_set_locale,
 )
@@ -569,6 +627,9 @@ except Exception as _mig_err:
 set_approval_deps(approval_engine, feishu_approval_adapter)
 # Wire up cron_tool 移除审批依赖（同一条链路）· Inject approval deps for cron remove
 cron_set_approval_deps(approval_engine, feishu_approval_adapter)
+# Wire up story_archive 归档闸门审批依赖（未完成 / 本会话新建的 Story 归档需授权）·
+# Inject approval deps for the archive gate（同一条链路：无通道 ⇒ 工具内即时拒绝）
+story_archive_set_approval_deps(approval_engine, feishu_approval_adapter)
 # Wire up project_create 审批依赖（§13 裁定 2：智能体建项目需人类授权）·
 # Inject approval deps for project creation（同一条链路：无通道 ⇒ 工具内即时拒绝）
 project_set_approval_deps(approval_engine, feishu_approval_adapter)
@@ -2557,9 +2618,12 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                         if current == target_id:
                             _unbind_session_story(chat_id, user_id)
                         # 框架事件：Story 归档（终结话题 —— 生命周期通知族）
+                        # 人类显式命令 ⇒ 放行（不要求授权），但**未完成**要提示：
+                        # 归档已执行 + 撤销入口（闸门只拦智能体发起的归档）
                         _deliver_out(
                             chat_id,
-                            t("commands.archive_done", title=story.title, id=target_id),
+                            t("commands.archive_done", title=story.title, id=target_id)
+                            + _unfinished_archive_note(target_id, story, t),
                             kind=KIND_FRAMEWORK_EVENT,
                         )
                     else:
@@ -2770,6 +2834,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     set_project_context(chat_id, PROFILE)
     # story_archive 工具也需要当前会话上下文（默认归档焦点 Story）
     story_archive_set_bind_context(chat_id, user_id)
+    # 归档闸门：授权卡发到本会话；无会话 ⇒ 工具内**即时拒绝**（不挂 TTL）
+    story_archive_set_approval_context(chat_id, PROFILE)
     existing_story = _get_session_story(chat_id, user_id)
 
     multi_hit = len(run_flow_matches) > 1

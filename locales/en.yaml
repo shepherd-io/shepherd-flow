@@ -138,7 +138,7 @@ commands:
   home_channel_set: "✅ Home Channel set\n`{chat_id}`"
   tools_on: "🔊 Tool progress shown"
   tools_off: "🔇 Tool progress hidden"
-  story_bound: "🔗 Story bound: {title} ({id}) (framework event)\n· Key fact: status = {status}\n· ⚠️ This session's focus has been taken over\n· You can: keep going on this requirement ／ reply \"archive\" to undo"
+  story_bound: "🔗 Story bound: {title} ({id}) (framework event)\n· Key fact: status = {status}\n· ⚠️ This session's focus has been taken over\n· You can: keep going on this requirement ／ reply \"unbind\" to release this binding"
   story_resumed_done: "🔗 Story resumed for review: {title} ({id}) (framework event)\n· Key fact: done — amendments/review welcome\n· ⚠️ This session's focus has been taken over (focus kept)\n· You can: amend/review ／ reply \"archive\" to end the topic"
   story_reopened: "🔓 Story reopened: {title} ({id}) (framework event)\n· Key fact: archived → in_progress\n· ⚠️ This session's focus has been taken over\n· You can: keep going ／ /archive {id} to archive again"
   story_not_found: "❌ Story not found: {id}"
@@ -147,6 +147,10 @@ commands:
   story_list_empty: "📋 No active Stories"
   story_query_failed: "⚠️ Query failed: {error}"
   archive_no_focus: "No bound Story in this session. Specify one: /archive <story_id>"
+  # /archive is an explicit human command ⇒ allowed; unfinished Stories still get a note
+  # (the archive IS executed).
+  archive_unfinished_note_unfinished: "· ⚠️ Note: this Story is not finished (status = {status}) — the archive WAS executed; /continue {id} reopens it"
+  archive_unfinished_note_zero_progress: "· ⚠️ Note: no progress has been recorded yet (zero progress)"
   archive_done: "🗂️ Story archived: {title} ({id}) (framework event)\n· Key fact: archived (topic closed), session focus released\n· ⚠️ Session focus released (the next message starts a new requirement)\n· You can: /continue {id} to reopen and undo the archive"
   archive_already: "Story already archived: {title} ({id})"
   shutting_down: "⚠️ Gateway shutting down, current task will be interrupted."
@@ -217,6 +221,16 @@ story:
   timeout: "⏰ Approval timed out. Not deleted."
   unexpected_state: "Unexpected approval state"
   no_focus: "No bound Story in this session; specify a story_id"
+  # ── Archive gate (agent-initiated) ──────────────────────────────────────
+  # unfinished / created-in-this-session ⇒ human authorization required;
+  # no approval channel ⇒ immediate deny (never silently executed).
+  archive_denied_no_channel: "🚫 No approval channel — archiving denied (the Story keeps its status). No card was sent and nothing changed."
+  archive_rejected: "❌ User rejected the archive request. The Story keeps its status."
+  archive_timeout: "⏰ Archive approval timed out. The Story was NOT archived."
+  archive_duplicate_pending: "An archive request is already pending. Do not repeat."
+  archive_reason_unfinished: "This Story is not finished (status = {status})"
+  archive_reason_fresh: "This Story was created in this session ({minutes} min ago)"
+  archive_reason_fresh_unknown: "This Story's creation time is unknown (treated as created in this session)"
   archived: "✅ Story archived"
   archived_already: "Story already archived"
   reopened: "✅ Story reopened"

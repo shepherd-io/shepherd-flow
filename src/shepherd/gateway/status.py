@@ -31,7 +31,14 @@ from ..locales import LocaleManager
 # Granularity is per tool name: `cron` is multi-action and only `remove` is
 # approval-gated; including it also un-throttles read-only list/show status lines.
 # Visibility-only, no behaviour change — accepted.
-APPROVAL_TOOLS: frozenset[str] = frozenset({"story_delete", "cron", "project_create"})
+# story_archive 同为工具名粒度：归档**闸门命中时**才发授权卡（未完成 / 本会话新建
+# ⇒ 见 tools/story_archive.py），但闸门判据在 called 阶段拿不到 ⇒ 一律提前可见
+# （与 cron 同款取舍：多一条可忽略的 ⏳ 行，换来「状态先于授权卡」必达）。
+# story_archive is also per-tool granularity: only gated archives send a card, but
+# the gate cannot be evaluated at `called` time — same trade-off as `cron`.
+APPROVAL_TOOLS: frozenset[str] = frozenset(
+    {"story_delete", "cron", "project_create", "story_archive"}
+)
 
 # 查询类工具（db_query 形态）arg 预览正则 · Query-class arg preview regexes.
 # 目标表名提取优先级 · Target-table extraction priority:
@@ -808,8 +815,9 @@ class FeishuStatusReporter(StatusReporter):
     def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False) -> None:
         """工具进度 —— **持久化工具不发灰字**（事件在完成时一次性发出）.
 
-        例外：审批类持久化工具（``story_delete`` ∈ :data:`APPROVAL_TOOLS`）保留
-        ``⏳`` 进度行 —— 审批可见性要求「状态先于审批卡可见」（绕过节流窗口）。
+        例外：审批类持久化工具（``story_delete`` / ``story_archive`` ∈
+        :data:`APPROVAL_TOOLS`）保留 ``⏳`` 进度行 —— 审批可见性要求
+        「状态先于审批卡可见」（绕过节流窗口）。
         """
         if tool_name in FRAMEWORK_EVENT_TOOLS and tool_name not in APPROVAL_TOOLS:
             return

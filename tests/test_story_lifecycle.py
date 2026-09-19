@@ -12,12 +12,14 @@ from __future__ import annotations
 import ast
 import json
 import sqlite3
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import src.shepherd.flow.db as flow_db
+from src.shepherd.locales import LocaleManager
 
 RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
 SOURCE = RUN_FEISHU.read_text(encoding="utf-8")
@@ -38,11 +40,19 @@ def flow_env(tmp_path, monkeypatch):
     return SimpleNamespace(db_path=db_path, conn=lambda: sqlite3.connect(db_path), db=flow_db)
 
 
-def _mk_story(env, story_id="story-lifecycle-0001", title="Lifecycle Story", status="open"):
+def _mk_story(env, story_id="story-lifecycle-0001", title="Lifecycle Story", status="open",
+              age_minutes: int = 120):
+    """造 Story（``created_at`` 默认 **2 小时前**）。
+
+    ⚠️ 本文件测的是**工具语义**（归档 / 恢复 / 焦点 / 上下文注入），不是**归档闸门** ——
+    新鲜度窗口内的 Story 归档会要求人类授权（见 tools/story_archive.archive_gate），
+    故这里统一造「非新鲜」目标；闸门场景用例见 ``tests/test_story_archive_gate.py``。
+    """
     conn = env.conn()
     conn.execute(
-        "INSERT INTO flow_stories (id, title, status) VALUES (?, ?, ?)",
-        (story_id, title, status),
+        "INSERT INTO flow_stories (id, title, status, created_at) "
+        "VALUES (?, ?, ?, datetime('now', 'localtime', ?))",
+        (story_id, title, status, f"-{int(age_minutes)} minutes"),
     )
     conn.commit()
     conn.close()
@@ -175,6 +185,10 @@ def archive_env(tmp_path, monkeypatch):
     archive_mod.set_archive_callbacks(_bind_fn, _unbind_fn, _get_fn)
     archive_mod.set_bind_context("chat-1", "user-1")
     archive_mod.set_locale("zh")
+    # 归档闸门依赖**显式清空**：本组用例走「无需授权」路径（目标非新鲜 / reopen），
+    # 且不继承别的测试留下的注入（闸门用例见 tests/test_story_archive_gate.py）。
+    archive_mod.set_approval_deps(None, None)
+    archive_mod.set_approval_context("", "")
     return SimpleNamespace(
         mod=archive_mod,
         state=state,
@@ -303,7 +317,7 @@ def _process_message_source() -> str:
 
 
 class TestBuildStoryContext:
-    def _make_ctx_builder(self, story=None, phases=None):
+    def _make_ctx_builder(self, story=None, phases=None, progress_logs=None):
         def _fake_get_story(story_id):
             if story is None:
                 raise KeyError(story_id)
@@ -312,10 +326,17 @@ class TestBuildStoryContext:
         def _fake_get_story_phases(story_id):
             return phases or []
 
+        # ④ 来源与新鲜度标注：注入**真**的窗口常量与年龄算法（假 recent_progress_logs
+        # 只控「零进展」信号，避免触碰真实库）。
+        from src.shepherd.tools.story_archive import FRESHNESS_MINUTES, story_age_minutes
+
         return _extract_function_stripped("_build_story_context", {
             "get_story": _fake_get_story,
             "get_story_phases": _fake_get_story_phases,
             "ensure_schema": lambda: None,
+            "recent_progress_logs": lambda sid, limit=1: list(progress_logs or []),
+            "FRESHNESS_MINUTES": FRESHNESS_MINUTES,
+            "story_age_minutes": story_age_minutes,
         })
 
     def test_done_focus_annotation_not_none(self):
@@ -350,6 +371,38 @@ class TestBuildStoryContext:
         assert ctx is not None
         assert "继续执行" in ctx
         assert "阶段进度" in ctx
+
+    def test_origin_and_freshness_annotation(self):
+        """④ 来源与新鲜度：模型可区分「本会话新建的占位容器」与「历史在做的需求」。"""
+        recent = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        old = (datetime.now() - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+
+        fresh_story = SimpleNamespace(
+            id="story-N", title="N", status="open",
+            created_at=recent, created_by_incarnation="",
+        )
+        ctx_fresh = self._make_ctx_builder(story=fresh_story)("story-N")
+        assert "来源与新鲜度" in ctx_fresh
+        assert "本会话新建" in ctx_fresh          # 新鲜度
+        assert "创建者未登记" in ctx_fresh         # 来源
+        assert "尚无任何进展记录" in ctx_fresh      # 零进展 ⇒ 占位容器
+
+        historical = SimpleNamespace(
+            id="story-O", title="O", status="in_progress",
+            created_at=old, created_by_incarnation="human",
+        )
+        ctx_old = self._make_ctx_builder(
+            story=historical, progress_logs=[{"summary": "已跑通第一步"}]
+        )("story-O")
+        assert "历史 Story" in ctx_old
+        assert "人类创建" in ctx_old
+        assert "已有进展记录" in ctx_old
+
+    def test_unknown_created_at_is_not_claimed_as_new(self):
+        """创建时间未知 ⇒ 如实说「未知」（不冒充「本会话新建」，也不冒充历史）。"""
+        story = SimpleNamespace(id="story-P", title="P", status="open")
+        ctx = self._make_ctx_builder(story=story)("story-P")
+        assert "创建时间未知" in ctx
 
 
 class TestStoryConfirmPrompt:
@@ -420,6 +473,16 @@ class TestProcessMessageWiring:
         src = _process_message_source()
         assert "story_archive_set_bind_context(chat_id, user_id)" in src
 
+    def test_story_archive_approval_context_wired(self):
+        """归档闸门：审批上下文按消息注入（授权卡发到本会话 ⇒ 无会话即即时拒绝）。"""
+        src = _process_message_source()
+        assert "story_archive_set_approval_context(chat_id, PROFILE)" in src
+
+    def test_archive_command_warns_unfinished(self):
+        """/archive（人类显式命令）⇒ 放行，但未完成要提示（归档已执行 + 撤销入口）。"""
+        src = _process_message_source()
+        assert "_unfinished_archive_note(target_id, story, t)" in src
+
     def test_confirm_suppresses_flow_instruction(self):
         """确认式切换：story_confirm 时不注入流程指令 + 清空 manifests（只反问确认）。"""
         src = _process_message_source()
@@ -428,6 +491,33 @@ class TestProcessMessageWiring:
         # confirm 分支清空 manifests，避免 PostLoopGuard 强制检查未确定的流程
         confirm_block = src[src.index("if story_confirm:"):src.index("elif len(run_flow_matches) == 1:")]
         assert "flow_manifests = []" in confirm_block
+
+
+class TestUnfinishedArchiveNote:
+    """人类 ``/archive`` 的「未完成」提示（放行 + 提示）· Human-command archive note."""
+
+    @staticmethod
+    def _note(story, logs):
+        fn = _extract_function_stripped("_unfinished_archive_note", {
+            "recent_progress_logs": lambda sid, limit=1: list(logs),
+        })
+        return fn("story-U", story, LocaleManager("zh").t)
+
+    def test_unfinished_zero_progress_note(self):
+        note = self._note(SimpleNamespace(status="open"), [])
+        assert "未完成" in note
+        assert "零进展" in note
+        assert "/continue story-U" in note
+
+    def test_unfinished_with_progress_note(self):
+        """有进展 ⇒ 只提示「未完成」，不谎报零进展。"""
+        note = self._note(SimpleNamespace(status="in_progress"), [{"summary": "跑了第一步"}])
+        assert "未完成" in note
+        assert "零进展" not in note
+
+    def test_done_story_gets_no_note(self):
+        """已达成的 Story 归档 ⇒ 正常收尾，不加提示。"""
+        assert self._note(SimpleNamespace(status="done"), []) == ""
 
 
 class TestRegistryWiring:

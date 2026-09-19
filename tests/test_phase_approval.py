@@ -496,7 +496,11 @@ class TestCriterion6AClassUnchanged:
         # 本集合是**追加式注册表**（status.py:34 注释即扩展点）：新增 A 类工具
         # （如 project_create · §13 裁定 2 的「建项目需人类授权」）时同步更新此处
         # —— 锁的是「有哪些 A 类」，语义（guard + 600s + fail-closed）由下一个用例锁。
-        assert APPROVAL_TOOLS == frozenset({"story_delete", "cron", "project_create"})
+        # 归档闸门卡（2026-09-19）：story_archive 追加 —— 目标未完成 / 本会话新建时，
+        # 智能体发起的归档需人类授权（tools/story_archive.archive_gate）。
+        assert APPROVAL_TOOLS == frozenset(
+            {"story_delete", "cron", "project_create", "story_archive"}
+        )
         assert "story_approval" not in APPROVAL_TOOLS  # B 类：登记即返回，不阻塞
         assert "project_list" not in APPROVAL_TOOLS    # 只读：无门禁
 

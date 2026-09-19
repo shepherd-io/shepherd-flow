@@ -481,9 +481,11 @@ LIFECYCLE_CASES = [
     (
         "commands.story_bound",
         lambda lm: dict(title="搭建验收流水线", id="story-abc12345", status="open"),
-        {"关键事实": "状态 = open", "影响": "已接管本会话焦点", "撤销入口": "归档"},
+        # 契约变更（归档闸门卡）：撤销入口从「回复『归档』即撤销」改为「取消绑定」——
+        # 归档是终局语义，不能降格成被推荐的一次轻量动作（事故诱因之一）。
+        {"关键事实": "状态 = open", "影响": "已接管本会话焦点", "撤销入口": "取消绑定"},
         {"关键事实": "status = open", "影响": "focus has been taken over",
-         "撤销入口": "archive"},
+         "撤销入口": "unbind"},
     ),
     (
         "commands.story_reopened",
@@ -887,20 +889,26 @@ class TestPersistentToolRouting:
         )
         return reporter, adapter
 
-    def test_archive_skips_progress_and_goes_through_delivery_layer(self, framework_sink, capsys):
-        """⭐ 事故复现点：story_archive 不再以灰字进度出现，改走投递层框架事件。"""
+    def test_archive_keeps_approval_progress_line_and_event_via_delivery(self, framework_sink, capsys):
+        """⭐ 事故复现点（契约更新）：``story_archive`` ∈ ``APPROVAL_TOOLS`` ⇒ called 阶段
+        **保留 ⏳ 进度行**（审批可见性：状态必须先于授权卡可见，与 story_delete 同款）；
+        **归档事件仍只在 done 阶段**经投递层以 post+md 发出 —— 事故护栏（事件绝不是灰字）不变。
+        """
         reporter, adapter = self._reporter()
         reporter.tool_called(
-            "story_archive", {"story_id": "story-b483744f", "action": "archive"}
+            "story_archive", {"story_id": "story-b483744f", "action": "archive"},
+            force=True,
         )
-        assert adapter.send_message_sync.call_count == 0, "持久化工具不得发进度灰字"
-        assert framework_sink == [], "called 阶段不应产生事件"
+        assert adapter.send_message_sync.call_count == 1, "审批工具必须发 ⏳ 进度行"
+        called_line = adapter.send_message_sync.call_args[0][1]
+        assert called_line.startswith("⏳") and "归档需求" in called_line
+        assert framework_sink == [], "called 阶段不应产生框架事件"
 
         reporter.tool_done(
             "story_archive", {"story_id": "story-b483744f", "action": "archive"},
-            elapsed_ms=31, result=RESULT_ARCHIVED,
+            elapsed_ms=31, result=RESULT_ARCHIVED, force=True,
         )
-        assert adapter.send_message_sync.call_count == 0, "框架事件必须走投递层，不得直调 adapter"
+        assert adapter.send_message_sync.call_count == 1, "框架事件必须走投递层，不得直调 adapter"
         assert [chat for chat, _ in framework_sink] == ["oc_demo"]
         body = framework_sink[0][1]
         with capsys.disabled():
