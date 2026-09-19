@@ -92,12 +92,12 @@ except Exception as e:
 cst = timezone(timedelta(hours=8))
 now = datetime.now(cst)
 
-# 固定图标（📡 网关状态）在前，智能体 icon 在后（未配置则不显示）
-# Fixed gateway icon first, then agent icon (omitted when unset).
+# 智能体 icon 优先（配了就用它自己的图标，不再叠加固定图标）；未配则回落默认羊图标
+# Agent icon first (used as-is when set); falls back to the default sheep icon when unset.
 if profile_icon:
-    head = f"📡 {profile_icon} {profile_name}网关已重启完成"
+    head = f"{profile_icon} {profile_name}网关已重启完成"
 else:
-    head = f"📡 {profile_name}网关已重启完成"
+    head = f"🐑 {profile_name}网关已重启完成"
 
 # 多平台连接状态 · Platforms merged into a single status line
 # 例 · e.g. "- 平台：飞书正常、牧笛正常"
