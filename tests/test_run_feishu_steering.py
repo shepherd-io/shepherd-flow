@@ -57,6 +57,9 @@ _FUNCS = [
     "_take_pending_steer",
     "_steer_provider",
     "_task_progress_hook",
+    # 硬超时卡（TASK-0005）：进度钩子/开工现在会刷新进展时钟 ⇒ 契约变更，
+    # 真实现必须同批提进命名空间（否则 `_task_progress_hook` 里 NameError）。
+    "_mark_progress",
     "_busy_status_text",
     "_message_text_and_type",
     "_steerable_reason",
@@ -140,8 +143,13 @@ def _build_ns(*, ack=None, start_worker=None) -> dict:
         "_STEER_TEXT_TYPES": ("text", "post"),
         "_PENDING_STEER": [],
         "_STEER_LOCK": threading.Lock(),
-        "_TASK_STATE": {"started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": ""},
+        "_TASK_STATE": {
+            "started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": "", "tools": 0,
+        },
         "_WORKER_BUSY": False,
+        # 硬超时卡（TASK-0005）：`_task_progress_hook` / `_begin_task_state` 现在
+        # 还会刷新进展时钟（卡死判定的证据）—— 契约变更，随源码一起提进命名空间。
+        "_LAST_PROGRESS_AT": 0.0,
         # interrupt C 档的模块级状态（真源码里由模块加载时初始化）
         "_INTERRUPT_REQUEST": None,
         "_INTERRUPT_HITS": 0,
@@ -425,6 +433,8 @@ class TestSlotLifecycle:
         ns = _build_ns()
         ns["_task_progress_hook"]({"iteration": 2, "max_turns": 10, "tool": "grep"})
         assert ns["_TASK_STATE"]["iteration"] == 0, "空闲时 loop 进度不该写状态"
+        # 硬超时卡（TASK-0005）契约变更：工具计数同样**只在忙碌时**累加
+        assert ns["_TASK_STATE"]["tools"] == 0
 
         ns["_WORKER_BUSY"] = True
         ns["_task_progress_hook"]({"iteration": 2, "max_turns": 10, "tool": "grep"})
@@ -433,6 +443,9 @@ class TestSlotLifecycle:
             "iteration": 2,
             "max_turns": 10,
             "tool": "grep",
+            # 契约变更（TASK-0005）：一次带工具名的上报 = 一次工具执行
+            # （硬超时框架事件的「关键事实：N 轮 / M 次工具」靠它）
+            "tools": 1,
         }
 
     def test_begin_task_state_resets_and_marks_busy(self):

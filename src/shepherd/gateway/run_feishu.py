@@ -1419,7 +1419,129 @@ def _prepend_user_message(raw: dict, prefix_parts: list[str]) -> None:
         pass
 
 
-def _run_async(coro, timeout=30, heartbeat_chat_id=None, heartbeat_adapter=None):
+# ── 硬超时：进展感知的等待 + 成果不丢弃 ────────────────────────────────────
+# 事故（2026-09-19，PID 2263858）：一个**一直在推进**的长任务跑满墙钟
+# gateway_timeout（600s）被掐 —— 掐断发生在 turn 41 已产出 1052 字最终回复、
+# 且该回复**已经发出**（投递层登记表 13:49:35 kind=response）之后 4 秒；
+# 用户却还收到一条「处理超时（超过 600 秒），请重试。」（灰字）。
+#
+# 两个判据缺陷，本段一起修：
+#   ① 判据是「墙钟总时长」，不区分「卡住」与「正常推进」⇒ 长任务必然撞线。
+#      改成：`timeout` 只当「**连续无进展**的容忍窗口」，只要 loop 还在出
+#      轮次/工具（进展时钟在动）就续期，直到 `hard_cap` 这个**绝对上限**。
+#   ② 停止等待时**丢弃已完成的成果**。实际上 `with ThreadPoolExecutor` 退出会
+#      等目标线程跑完（join）⇒ 异常抛出时 pipeline 早就结束了，成果就在
+#      future 里 ⇒ 必须取出来交给调用方（`GatewayHardTimeout.result`）。
+#      只停止「等」，不停止「用」。
+# 设计：design-message-visual-tiers-v1.0 §二（整轮失败 = 框架事件）
+# 卡片：TASK-0005
+
+#: 续期的**绝对上限**倍数 · Absolute-cap factor for progress-based extension.
+#: 上限 = ``gateway_timeout × 本倍数``（例：600s ⇒ 最多 1800s）。
+#: 存在的意义只有一个：**防无限跑**（一个永远在出轮次的任务不许占满网关）。
+#: ⚠️ 刻意不做成配置项：本卡只修判据，加配置键要动 config_validator / 默认值
+#: 单一真源 / 文档三处 —— 留作后续议题，先写常量并在此注明。
+_GW_HARD_CAP_FACTOR = 3
+
+
+class GatewayHardTimeout(concurrent.futures.TimeoutError):
+    """到达硬超时判据而**停止等待**整条 pipeline · Hard-timeout signal.
+
+    身份仍是 ``concurrent.futures.TimeoutError``（Python 3.11+ 即内置
+    ``TimeoutError``）⇒ 既有 ``except (TimeoutError, …)`` 调用方**一行都不用改**，
+    只多带三个诊断/交付字段：
+
+    - ``result``：停止等待时 pipeline **已产出**的结果（取不到给 ``None``）。
+      线程池 join 之后 pipeline 必然已结束，所以这里通常不是 ``None`` ——
+      调用方据此**交付已有成果**，而不是把整轮工作丢掉（缺陷②）。
+    - ``reason``：``"stall"`` 连续无进展 ／ ``"hard_cap"`` 撞绝对上限 ／
+      ``"timeout"`` 旧式墙钟超时（未开启进展感知的调用方）。
+    - ``elapsed``：本次等待实际耗时（秒）。
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        reason: str = "timeout",
+        result: Any = None,
+        elapsed: float = 0.0,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.result = result
+        self.elapsed = elapsed
+
+
+def _await_with_progress(
+    fut: "concurrent.futures.Future",
+    *,
+    started_at: float,
+    stall_timeout: float,
+    hard_cap: float,
+    progress_stamp: Any,
+) -> Any:
+    """等 future 结束；**只要还有进展就续期**（缺陷①的判据实现）· Progress-aware wait.
+
+    判据（别自行发挥）：
+
+    - ``fut`` 已完成 ⇒ 直接取结果（哪怕刚好越过上限：**成果优先于判据**）
+    - 连续 ``stall_timeout`` 秒**没有任何进展** ⇒ 判「卡死」⇒ 认输
+    - 累计 ``hard_cap`` 秒 ⇒ 判「撞绝对上限」⇒ 认输（防无限跑）
+    - 两次 tick 之间进展时钟有变化（loop 出了新轮次 / 执行了新工具）⇒ 续期
+
+    Args:
+        fut: 目标协程的 future（线程池里跑）。
+        started_at: 本次等待起算时刻（``time.time()``）。
+        stall_timeout: 无进展容忍窗口（= ``runtime.gateway_timeout``）。
+        hard_cap: 绝对上限（= ``gateway_timeout × _GW_HARD_CAP_FACTOR``）。
+        progress_stamp: 进展时钟回调 ``() -> float``，返回「最近一次有进展的时刻」；
+            返回值**变化**即视为有进展。
+
+    Raises:
+        GatewayHardTimeout: 卡死 / 撞上限（``reason`` 区分；``result`` 空 —— 此刻
+            pipeline 可能仍在跑，交付判据由调用方在 join 之后决定）。
+    """
+    _last_stamp = progress_stamp()
+    while True:
+        if fut.done():
+            return fut.result()
+        _elapsed = time.time() - started_at
+        if _elapsed >= hard_cap:
+            raise GatewayHardTimeout(
+                f"absolute cap {hard_cap:g}s reached after {_elapsed:.0f}s",
+                reason="hard_cap",
+                elapsed=_elapsed,
+            )
+        try:
+            return fut.result(timeout=max(0.0, min(stall_timeout, hard_cap - _elapsed)))
+        except (concurrent.futures.TimeoutError, TimeoutError):
+            _stamp = progress_stamp()
+            if _stamp != _last_stamp:
+                # 还在推进（新轮次 / 新工具）⇒ 续期，不掐
+                _last_stamp = _stamp
+                print(
+                    f"[gateway] ⏱️ still progressing — extending wait "
+                    f"(no-progress window {stall_timeout:g}s, "
+                    f"elapsed {time.time() - started_at:.0f}s)",
+                    flush=True,
+                )
+                continue
+            raise GatewayHardTimeout(
+                f"no progress for {stall_timeout:g}s",
+                reason="stall",
+                elapsed=time.time() - started_at,
+            )
+
+
+def _run_async(
+    coro,
+    timeout=30,
+    heartbeat_chat_id=None,
+    heartbeat_adapter=None,
+    progress_stamp=None,
+    hard_cap=None,
+):
     """Run async coroutine in a dedicated thread with fresh event loop.
 
     lark_oapi calls on_msg from its event-loop thread, so we must create a
@@ -1430,6 +1552,16 @@ def _run_async(coro, timeout=30, heartbeat_chat_id=None, heartbeat_adapter=None)
     If heartbeat_chat_id and heartbeat_adapter are provided, sends a progress
     message every 3 minutes — but only when no tool activity has occurred
     recently (tools are already visible to the user).
+
+    ``progress_stamp``（可选）：进展时钟回调。**给了它** ⇒ ``timeout`` 的语义从
+    「墙钟总时长」变为「**连续无进展**的容忍窗口」（见 :func:`_await_with_progress`），
+    绝对上限取 ``hard_cap``（缺省 ``timeout × _GW_HARD_CAP_FACTOR``）。
+    **不给** ⇒ 与改动前逐字一致（单次 ``result(timeout=…)``，只多一层
+    :class:`GatewayHardTimeout` 包装 —— 它仍是 ``TimeoutError``）。
+
+    ⚠️ 超时后**不再丢弃成果**：``with ThreadPoolExecutor`` 退出时会等目标线程
+    跑完，因此抛出的 :class:`GatewayHardTimeout` 里带着 ``result``（= pipeline 已
+    产出的结果）。调用方据此交付，而不是当「整轮失败」处理（卡片缺陷②）。
     """
     start_time = time.time()
     done = threading.Event()
@@ -1454,14 +1586,52 @@ def _run_async(coro, timeout=30, heartbeat_chat_id=None, heartbeat_adapter=None)
                 adapter=heartbeat_adapter,
             )
 
+    _fut: Any = None
+    _raised: Any = None
+    _reason = "timeout"
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         if heartbeat_chat_id and heartbeat_adapter:
             hb = pool.submit(_heartbeat)
+        _fut = pool.submit(_target)
         try:
-            result = pool.submit(_target).result(timeout=timeout)
+            if progress_stamp is not None:
+                return _await_with_progress(
+                    _fut,
+                    started_at=start_time,
+                    stall_timeout=timeout,
+                    hard_cap=(
+                        hard_cap
+                        if hard_cap
+                        else timeout * _GW_HARD_CAP_FACTOR
+                    ),
+                    progress_stamp=progress_stamp,
+                )
+            return _fut.result(timeout=timeout)
+        except (concurrent.futures.TimeoutError, TimeoutError) as exc:
+            _reason = getattr(exc, "reason", "timeout")
+            _raised = exc
         finally:
             done.set()
-        return result
+    # ⚠️ 走到这里 = 线程池已退出（``shutdown(wait=True)`` **等目标线程跑完**）
+    #    ⇒ pipeline 必然已结束 ⇒ 它的成果就在 future 里，**不是「丢在半路」**。
+    #    ⇒ 停止的是「等」，不是「用」：把成果取出来交给调用方（卡片缺陷②）。
+    _captured = None
+    try:
+        if _fut is not None and _fut.done() and _fut.exception() is None:
+            _captured = _fut.result()
+    except Exception:  # pragma: no cover - 取成果失败绝不再抛一次
+        _captured = None
+    # ``elapsed`` = **判据命中时**的等待时长（不是 join 之后的总时长）——
+    # 文案里说的是「我什么时候停止等待」，不该被线程池收尾时间污染。
+    _elapsed = float(getattr(_raised, "elapsed", 0.0) or 0.0)
+    if not _elapsed:
+        _elapsed = time.time() - start_time
+    raise GatewayHardTimeout(
+        str(_raised) if _raised else "hard timeout",
+        reason=_reason,
+        result=_captured,
+        elapsed=_elapsed,
+    ) from _raised
 
 
 # ── 收到消息回执策略（Typing reaction + ✅ 完成前缀 + 文本降级）──
@@ -2031,8 +2201,35 @@ _PENDING_STEER: list = []
 #: 保护 ``_PENDING_STEER`` / ``_TASK_STATE`` / ``_WORKER_BUSY`` 的互斥锁
 #: （ws 事件循环线程写入，msg-worker 线程的 agent loop 取走）。
 _STEER_LOCK = threading.Lock()
-#: 当前任务进度快照（供忙碌回执透传）：started_at / iteration / max_turns / tool
-_TASK_STATE: dict = {"started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": ""}
+#: 当前任务进度快照（供忙碌回执透传）：started_at / iteration / max_turns / tool / tools
+#: ``tools`` = 本任务已执行的工具次数（loop 每次执行工具前上报一次工具名）
+_TASK_STATE: dict = {
+    "started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": "", "tools": 0,
+}
+
+#: 进展时钟 · Progress stamp（**卡死判定的唯一硬证据**）
+#: loop 每出一轮 / 每执行一个工具都会经 ``_task_progress_hook`` 刷新它；
+#: 硬超时判据（``_await_with_progress``）据此区分「卡死」与「正常推进」——
+#: 只有**连续 N 秒不动**才算卡死（卡片 TASK-0005 缺陷①）。
+_LAST_PROGRESS_AT: float = 0.0
+
+
+def _mark_progress() -> None:
+    """刷新进展时钟 · Refresh the progress stamp.
+
+    调用点：``_task_progress_hook``（loop 每轮 / 每次工具执行）+ 任务开工
+    （``_begin_task_state``）。**无条件**刷新 —— 它是「这条 pipeline 还活着」
+    的证据，不受「是否忙碌」影响。
+    """
+    global _LAST_PROGRESS_AT
+    _LAST_PROGRESS_AT = time.time()
+
+
+def _progress_stamp() -> float:
+    """最近一次「有进展」的时刻 · Latest-progress timestamp (liveness signal)."""
+    return _LAST_PROGRESS_AT
+
+
 #: worker 是否**正在处理**某条消息（队列非空 ≠ 忙碌：当前条目已被 get 走）
 _WORKER_BUSY = False
 
@@ -2096,8 +2293,11 @@ def _begin_task_state() -> None:
         _TASK_STATE["iteration"] = 0
         _TASK_STATE["max_turns"] = 0
         _TASK_STATE["tool"] = ""
+        _TASK_STATE["tools"] = 0
         _INTERRUPT_REQUEST = None
         _INTERRUPT_HITS = 0
+    # 开工即视为「有进展」：硬超时的无进展窗口从开工起算，不从上一轮任务算
+    _mark_progress()
 
 
 def _finish_task_state() -> None:
@@ -2172,13 +2372,22 @@ def _task_progress_hook(fields: dict) -> None:
 
     只在 worker 忙碌时记（空闲时 loop 的进度无意义，也避免与下一条消息的
     初始状态竞争）。异常不外抛（上报失败绝不影响主流程）。
+
+    ⚠️ **进展时钟无条件刷新**（``_mark_progress``）：它是硬超时判据区分
+    「卡死」与「正常推进」的唯一证据 —— 只在忙碌时刷会让「开工前的那段」
+    被误判成无进展（卡片 TASK-0005 缺陷①）。
     """
+    _mark_progress()
     with _STEER_LOCK:
         if not _WORKER_BUSY:
             return
         for _key in ("iteration", "max_turns", "tool"):
             if _key in fields:
                 _TASK_STATE[_key] = fields[_key]
+        if fields.get("tool"):
+            # 一次工具执行 = 一次带上工具名的上报（loop 在执行**前**上报工具名、
+            # 批次跑完上报空串）⇒ 计数即「本任务已执行的工具次数」。
+            _TASK_STATE["tools"] = int(_TASK_STATE.get("tools", 0)) + 1
 
 
 def _busy_status_text() -> str:
@@ -2204,6 +2413,106 @@ def _busy_status_text() -> str:
         iteration=iteration,
         max_turns=max_turns,
         tool=tool,
+    )
+
+
+# ── 硬超时收尾：交付「已产出的成果」，而不是丢弃 ────────────────────────────
+# 卡片 TASK-0005 缺陷②。实测事故（PID 2263858）：turn 41 已产出 1052 字结论、
+# 且该结论**已经发出**（投递层登记表 2026-09-19 13:49:35 kind=response），
+# 4 秒后仍报了「处理超时，请重试」—— 判据停在「超时」两字上，没人看「成果」。
+#
+# 判据（纯函数，便于单测）：
+#   产出 ∧ 已交付  ⇒ 框架事件（事实：结论已发出，**不再发第二遍**）
+#   产出 ∧ 未交付  ⇒ 补发正文 + 一行「超阈」说明（成果不丢）
+#   没有产出       ⇒ 框架事件（卡死 / 撞上限：如实说清 + 给出下一步）
+
+
+def _task_facts() -> dict:
+    """当前任务的事实行数据（轮次 / 已执行工具次数）· Task facts for the notice."""
+    with _STEER_LOCK:
+        return {
+            "turns": int(_TASK_STATE.get("iteration", 0) or 0),
+            "tools": int(_TASK_STATE.get("tools", 0) or 0),
+        }
+
+
+def _delivery_failed(result: dict) -> bool:
+    """pipeline 自己报过投递失败？· Did the pipeline report a failed delivery?
+
+    ``core.process`` 收尾时把投递层的失败逐条记进 ``result["warnings"]``
+    （``Delivery failed: …``）。**这是「成果到底发出去没有」唯一可信的判据**：
+    没有这条告警 ⇒ 已经发出去了 ⇒ 超时兜底**绝不能**再补发一遍（否则用户在同一
+    轮里收到两份结论）。
+    """
+    for _w in (result.get("warnings") or []):
+        if str(_w).startswith("Delivery failed"):
+            return True
+    return False
+
+
+def _timeout_outcome(
+    captured,
+    *,
+    t,
+    seconds: int,
+    elapsed: float,
+    turns: int,
+    tools: int,
+    reason: str = "timeout",
+) -> "tuple[str, str]":
+    """硬超时收尾要交付什么？· What to deliver when the hard timeout fires.
+
+    Args:
+        captured: ``GatewayHardTimeout.result`` —— pipeline 已产出的结果
+            （列表，元素含 ``response`` / ``warnings``）；取不到给 ``None``。
+        t: 文案函数（``reporter.locales.t``）。
+        seconds: 配置的 ``gateway_timeout``（无进展容忍窗口）。
+        elapsed: 本次等待实际耗时（秒）。
+        turns / tools: 已跑轮次 / 已执行工具次数（四要素的「关键事实」）。
+        reason: ``"stall"`` / ``"hard_cap"`` / ``"timeout"``。
+
+    Returns:
+        ``(kind, text)`` —— ``kind`` 直接喂 :func:`_deliver_out`（**形态由投递层定**，
+        本函数不选 msg_type）。
+    """
+    final_text = ""
+    delivered = False
+    for _r in (captured or []):
+        if not isinstance(_r, dict):
+            continue
+        _resp = _r.get("response") or ""
+        if not _resp:
+            continue
+        final_text = _resp
+        if not _delivery_failed(_r):
+            delivered = True
+
+    if final_text and not delivered:
+        # 成果在手上但没发出去（投递失败 / 被掐在投递前）⇒ 补发，成果不丢
+        return KIND_RESPONSE, final_text + "\n\n" + t(
+            "commands.hard_timeout_note", seconds=int(seconds)
+        )
+    if final_text:
+        # 已经交付过 ⇒ 只报事实（框架事件），**不再发第二遍结论**
+        return KIND_FRAMEWORK_EVENT, t(
+            "commands.hard_timeout_event_delivered",
+            seconds=int(seconds),
+            elapsed=int(elapsed),
+            turns=int(turns),
+            tools=int(tools),
+        )
+    # 没有可交付的成果 ⇒ 区分「卡死」与「撞上限」，四要素说清
+    _key = (
+        "commands.hard_timeout_event_capped"
+        if reason == "hard_cap"
+        else "commands.hard_timeout_event_stalled"
+    )
+    return KIND_FRAMEWORK_EVENT, t(
+        _key,
+        seconds=int(seconds),
+        elapsed=int(elapsed),
+        turns=int(turns),
+        tools=int(tools),
     )
 
 
@@ -2973,6 +3282,12 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     gateway.set_flow_manifests(flow_manifests)
 
     _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
+    # ── 进展感知的两条线（卡片 TASK-0005 缺陷①）─────────────────────────
+    #   stall 窗口 = gateway_timeout：**连续**这么久没有任何进展 ⇒ 判「卡死」
+    #   绝对上限   = gateway_timeout × _GW_HARD_CAP_FACTOR：有进展也不许无限续期
+    # 语义变化：gateway_timeout 从「墙钟总时长」变成「无进展容忍窗口」——
+    # 一个一直在出轮次/工具的长任务不会再必然撞线（实测事故就是这么被掐的）。
+    _gw_hard_cap = _gw_timeout * _GW_HARD_CAP_FACTOR
     try:
         # steering：把「忙碌中到达的补充」供给 loop（每轮取一次，可多次注入）。
         # 空闲场景 provider 恒返回 None ⇒ 行为与改动前逐字一致。
@@ -2984,6 +3299,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             interrupt_provider=_interrupt_provider,
         ),
                             timeout=_gw_timeout,
+                            hard_cap=_gw_hard_cap,
+                            progress_stamp=_progress_stamp,
                             heartbeat_chat_id=chat_id, heartbeat_adapter=adapter)
         has_response = False
         for r in results:
@@ -3022,18 +3339,46 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 pass
         # 处理完成（无论有无 response）→ 标记 seen + 落 DB，防重启后飞书重投重复处理
         _mark_processed(message_id)
-    except (concurrent.futures.TimeoutError, TimeoutError):
-        # 真正的硬超时：整条 pipeline 跑满 gateway_timeout 被掐断
+    except (concurrent.futures.TimeoutError, TimeoutError) as _to:
+        # 判据命中（连续无进展 / 撞绝对上限）：**停止等待**，但**成果不丢** ——
+        # `_run_async` 退出线程池时已等 pipeline 跑完，它的结果就在异常里
+        # （`_to.result`）。分类见 `_timeout_outcome`：
+        #   结论已交付 ⇒ 框架事件说明事实（不再发第二遍结论）
+        #   结论没交付 ⇒ 补发正文（成果不丢）
+        #   没有结论   ⇒ 框架事件（卡死/撞上限，四要素）
         # 不标记 seen + 从 in_flight 移除 → 飞书重投后该消息会被重新处理（消息不丢失）
+        _t_reason = getattr(_to, "reason", "timeout")
+        _t_elapsed = float(getattr(_to, "elapsed", 0.0) or 0.0)
+        _t_captured = getattr(_to, "result", None)
+        _facts = _task_facts()
         print(f"Gateway hard timeout after {_gw_timeout}s", flush=True)
+        print(
+            f"[gateway] ⏱️ hard timeout detail: reason={_t_reason} "
+            f"elapsed={_t_elapsed:.0f}s hard_cap={_gw_hard_cap}s "
+            f"turns={_facts['turns']} tools={_facts['tools']} "
+            f"captured={'yes' if _t_captured else 'no'}",
+            flush=True,
+        )
         _in_flight_message_ids.discard(_dedup_key)
         try:
-            # 工具进度：硬超时提示（过程信息）⇒ 保持 text
-            _deliver_out(
-                chat_id,
-                reporter.locales.t("commands.hard_timeout", seconds=_gw_timeout),
-                kind=KIND_TOOL_PROGRESS,
+            # 形态由**判据**给出（`_timeout_outcome`），但出站点仍**显式声明
+            # KIND_* 常量** —— 规范要求「不靠人记，靠参数」（源码级门禁：
+            # tests/test_message_visual_tiers.py::test_every_deliver_call_declares_kind）。
+            #   有成果 ⇒ 正文（response）｜无成果 ⇒ 框架事件（post+md）
+            _t_kind, _t_text = _timeout_outcome(
+                _t_captured,
+                t=reporter.locales.t,
+                seconds=_gw_timeout,
+                elapsed=_t_elapsed,
+                turns=_facts["turns"],
+                tools=_facts["tools"],
+                reason=_t_reason,
             )
+            if _t_text.strip():
+                if _t_kind == KIND_RESPONSE:
+                    _deliver_out(chat_id, _t_text, kind=KIND_RESPONSE)
+                else:
+                    _deliver_out(chat_id, _t_text, kind=KIND_FRAMEWORK_EVENT)
         except Exception:
             pass
         # 补 complete(failure)：清理可能悬挂的 Typing reaction。
@@ -3255,6 +3600,10 @@ if _flute_enabled:
             }
 
             # Run through gateway
+            # ⚠️ 故意**不**传 progress_stamp：Flute（Agent↔Agent 投递）暂无进度
+            # 上报回路，这里保持旧的「墙钟总时长」语义（= 改动前逐字一致）。
+            # 若将来 Flute 也要进度感知，先给它接进展时钟，再接进 `_run_async`
+            # —— 别只在这里加参数（没有时钟 ⇒ 每次 tick 都会判成无进展）。
             _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
             results = _run_async(
                 gateway.process(raw_flute),

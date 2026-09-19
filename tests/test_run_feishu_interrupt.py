@@ -53,6 +53,9 @@ _FUNCS = [
     "_take_pending_steer",
     "_steer_provider",
     "_task_progress_hook",
+    # 硬超时卡（TASK-0005）：进度钩子/开工现在会刷新进展时钟 ⇒ 契约变更，
+    # 真实现必须同批提进命名空间（否则 `_task_progress_hook` 里 NameError）。
+    "_mark_progress",
     "_busy_status_text",
     "_message_text_and_type",
     "_steerable_reason",
@@ -130,8 +133,13 @@ def _build_ns(*, ack=None, start_worker=None, audit=None) -> dict:
         "_STEER_TEXT_TYPES": ("text", "post"),
         "_PENDING_STEER": [],
         "_STEER_LOCK": threading.Lock(),
-        "_TASK_STATE": {"started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": ""},
+        "_TASK_STATE": {
+            "started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": "", "tools": 0,
+        },
         "_WORKER_BUSY": False,
+        # 硬超时卡（TASK-0005）：`_task_progress_hook` / `_begin_task_state` 现在
+        # 还会刷新进展时钟（卡死判定的证据）—— 契约变更，随源码一起提进命名空间。
+        "_LAST_PROGRESS_AT": 0.0,
         "_MSG_QUEUE": queue.Queue(),
         "_MSG_SHUTDOWN_SENTINEL": None,
         # 中断状态（模块级；真源码里由模块加载时初始化）
