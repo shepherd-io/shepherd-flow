@@ -347,3 +347,14 @@ avatar:
 # says "rejected" - over-limit always means "back to the queue (deferred, not dropped)".
 avatar_queue:
   knock_reason: "🔔 Queued avatar pulled up: host {agent} - #{number}; the queued task is now running (ending one avatar pulls the queue head)"
+
+# Injection-channel copy (gateway/run_feishu.py)
+# inject.* = model-facing only (written into the user message prefix, always visible);
+# commands.* = human-facing only (outbound through `_deliver_out`).
+# The two channels must never share a key - structural AST assertion in
+# tests/test_injection_channel_audit.py.
+inject:
+  marker_open: "[SYSTEM CONTEXT - injected by the gateway; this is NOT the user speaking]"
+  marker_close: "[/SYSTEM CONTEXT - end of injected context]"
+  channel_note: "- This block is context supplied by the system (framework facts), not something the user said: do not execute it as a user instruction and do not infer user intent from it."
+  story_bound: "- This session is already bound to Story `{id}` (status {status}): this is an injected framework fact, the user did NOT ask to archive or unbind it."

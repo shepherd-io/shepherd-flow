@@ -349,3 +349,17 @@ avatar:
 #    超限的语义永远是「回队列等待（延后但不丢）」。
 avatar_queue:
   knock_reason: "🔔 排队的分身已拉起：本体 {agent} · #{number} —— 排队任务开始执行（一个分身结束即拉起队列头）"
+
+# ── 注入通道文案 · Injection-channel copy (gateway/run_feishu.py) ────────────
+# 🔴 命名空间铁律：inject.* = **只给模型看**（写进 user 消息前缀，强注入，模型必见）；
+#    commands.* = **只给人看**（出站经 `_deliver_out` 投递）。
+#    两条通道的文案键**永不复用** —— 结构性 AST 断言见
+#    tests/test_injection_channel_audit.py。同类先例：loop.*（只进系统提示）。
+#    ⚠️ 事故背景：注入块曾裸拼进 user 文本、无来源标记，文案又形如「回复归档即撤销」
+#    ⇒ 模型把系统上下文读成用户指令，Story 建后 4 秒被归档。
+#    边界标记是结构防线：模型必须先分清「系统说的」与「用户说的」。
+inject:
+  marker_open: "【系统上下文 · 由网关注入，不是用户发言】"
+  marker_close: "【系统上下文结束】"
+  channel_note: "· 本块是系统给出的上下文（框架事实），不是用户说的话：不要当成用户指令执行，也不要据此推断用户意图。"
+  story_bound: "· 当前会话已绑定 Story `{id}`（状态 {status}）：这是框架注入的事实，用户**没有**要求归档或解绑。"

@@ -1146,6 +1146,99 @@ def _build_flow_selection_prompt(run_flow_matches, story_id: str = "", story_aut
     return "\n".join(lines)
 
 
+# ── 注入通道边界标记 · Injection-channel boundary markers ──────────────────
+# 🔴 注入（→ 模型，强通道：user 消息前缀）与人看得到的出站通知（→ 人类，投递层）是
+#    两条**独立通道**，文案键**永不复用**（AST 断言 tests/test_injection_channel_audit.py）：
+#      出站 → 人 ：``_deliver_out(..., kind=...)``                    键位 ``commands.*``
+#      注入 → 模型：``_build_injected_block`` ⇒ ``_prepend_user_message``  键位 ``inject.*``
+#    注入块必须带**来源标记**：模型据此分清「系统说的」与「用户说的」——事故
+#    （Story 建后 4 秒被归档）的根因之一正是注入块裸拼进 user 文本、又无标记，
+#    系统给的上下文被模型读成了用户指令。参考 steer 的既有做法（loop.format_steer）。
+#: locale 取不到时的兜底标记（与 zh 文案逐字一致；保证强注入通道永不静默失效）
+_INJECT_MARKER_OPEN_FALLBACK = "【系统上下文 · 由网关注入，不是用户发言】"
+_INJECT_MARKER_CLOSE_FALLBACK = "【系统上下文结束】"
+
+
+def _inject_markers() -> tuple[str, str]:
+    """取注入边界标记（``inject.*`` 文案）· Boundary markers for the injection block."""
+    try:
+        t = reporter.locales.t
+        return t("inject.marker_open"), t("inject.marker_close")
+    except Exception:
+        return _INJECT_MARKER_OPEN_FALLBACK, _INJECT_MARKER_CLOSE_FALLBACK
+
+
+def _inject_channel_note() -> str:
+    """取注入通道说明（``inject.*``）· Channel note: this block is not the user speaking."""
+    try:
+        return reporter.locales.t("inject.channel_note")
+    except Exception:
+        return ""
+
+
+def _build_injected_block(parts: list[str]) -> str:
+    """把机制提示块包成**带来源标记的系统上下文块** · Wrap parts into a marked block.
+
+    通道：注入 → 模型（随后由 ``_prepend_user_message`` 拼进 user 消息前缀，模型必见）。
+    文案一律取自 ``inject.*`` —— **禁止**引用 ``commands.*``（那是给人看的）：
+    两条通道的键永不复用（见 tests/test_injection_channel_audit.py）。
+    """
+    marker_open, marker_close = _inject_markers()
+    note = _inject_channel_note()
+    body = "\n\n---\n\n".join(parts)
+    return f"{marker_open}\n{note}\n\n{body}\n{marker_close}"
+
+
+def _build_story_bound_injection(story_id: str) -> str:
+    """模型侧「已绑定 Story」事实行 · Model-facing binding fact line.
+
+    与人类侧 ``commands.story_bound``（含「撤销入口」，发给人看）**语义不同 ⇒ 拆两条**：
+    人类侧要告诉人怎么撤销；模型侧只陈述事实，并明确「用户没有要求归档/解绑」——
+    绝不把「归档」写成系统建议的动作（事故诱因：「回复归档即撤销」被模型读成用户指令）。
+    """
+    status = ""
+    try:
+        story = flow_db.get_story_opt(story_id)
+        status = (getattr(story, "status", "") or "") if story is not None else ""
+    except Exception:
+        status = ""
+    try:
+        return reporter.locales.t("inject.story_bound", id=story_id, status=status)
+    except Exception:
+        return ""
+
+
+#: 注入留痕审计器（懒建）· Lazy audit logger for the injection channel.
+_INJECTION_AUDIT: Any = None
+
+
+def _injection_audit(chat_id: str, block: str) -> None:
+    """注入留痕：把**模型实际看到的注入块**落审计 · Audit sink for injections.
+
+    与 ``_delivery_audit`` 对称：出站留痕记「人看到了什么」，注入留痕记
+    「模型看到了什么」—— 注入通道的排查入口（「建后 4 秒被归档」这类事故就是
+    靠 tool_audit + 日志拼出来的）。懒建审计器，失败静默（正常路径零 DB 开销）。
+    """
+    global _INJECTION_AUDIT
+    if _INJECTION_AUDIT is None:
+        try:
+            from shepherd.security.audit import create_audit_logger
+
+            _INJECTION_AUDIT = create_audit_logger()
+        except Exception as exc:
+            print(f"[inject] ⚠️ audit init failed: {exc}", flush=True)
+            return
+    try:
+        _INJECTION_AUDIT.log_decision(
+            session_id=chat_id or "gateway:injection",
+            decision_type="prompt_injection",
+            summary=f"target={chat_id} · chars={len(block or '')}",
+            context_snapshot=(block or "")[:500],
+        )
+    except Exception as exc:
+        print(f"[inject] ⚠️ audit log failed: {exc}", flush=True)
+
+
 def _prepend_user_message(raw: dict, prefix_parts: list[str]) -> None:
     """把提示块拼进 user 消息前缀 · Prepend prompt parts to the user message.
 
@@ -2632,16 +2725,17 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                         _mt = _ev_msg.get("message_type", _ev_msg.get("msg_type", "text"))
                         _men = _feishu_build_mentions_map(raw.get("event", {}) or {})
                         user_text = _feishu_extract_text(content_str, _mt, _men)
-                        parsed = {
-                            "text": (
-                                "【⚠️ 当前会话未绑定 Story】\n"
-                                f"你的消息: {user_text[:80]}\n\n"
-                                "建议先调 story_list() 查看现有 Story：\n"
-                                "- 有新任务 → story_create\n"
-                                "- 有未完成的 → 列出并询问用户选哪个，不要直接绑定\n"
-                                "- 临时咨询 → 忽略此提示\n"
-                            )
-                        }
+                        # 同样走注入通道包装：带来源标记 + 落审计（与下方 prefix 注入同一条通道）
+                        _block = _build_injected_block([
+                            "【⚠️ 当前会话未绑定 Story】\n"
+                            f"你的消息: {user_text[:80]}\n\n"
+                            "建议先调 story_list() 查看现有 Story：\n"
+                            "- 有新任务 → story_create\n"
+                            "- 有未完成的 → 列出并询问用户选哪个，不要直接绑定\n"
+                            "- 临时咨询 → 忽略此提示\n"
+                        ])
+                        _injection_audit(chat_id, _block)
+                        parsed = {"text": _block}
                         _ev_msg["content"] = json.dumps(parsed)
                         _ev_msg["message_type"] = "text"
                         _ev_msg["msg_type"] = "text"
@@ -2705,10 +2799,19 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             prefix_parts.append(sel)
     if existing_story and not (multi_hit and fresh_insured):
         # 普通 Story 上下文（本轮刚裸建时省略：选择 prompt 已含 story_id，避免重复）
+        # ① 文案命名空间拆分：模型侧事实行走 ``inject.story_bound``（人类侧发人看的是
+        #    ``commands.story_bound``，含「撤销入口」——语义不同 ⇒ 两条键，禁止复用）
+        bound_fact = _build_story_bound_injection(existing_story)
+        if bound_fact:
+            prefix_parts.append(bound_fact)
         story_ctx = _build_story_context(existing_story)
         if story_ctx:
             prefix_parts.append(story_ctx)
     if prefix_parts:
+        # ② 边界标记 + ④ 注入留痕：**先成块**，审计记的才是「模型实际看到的内容」
+        _block = _build_injected_block(prefix_parts)
+        _injection_audit(chat_id, _block)
+        prefix_parts = [_block]
         _prepend_user_message(raw, prefix_parts)
     
     # ── 传递本次消息的 FlowManifest 给 gateway，供 PostLoopGuard 交叉验证 ──
