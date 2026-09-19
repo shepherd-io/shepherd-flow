@@ -88,6 +88,9 @@ tool:
     story_complete: "complete"
     story_archive: "archive"
     project_create: "create project"
+    project_list: "projects"
+    skills_list: "skills"
+    kanban_list: "boards"
   action:
     story_create: "create {title}"
     story_delete: "delete {story_id}"
@@ -102,6 +105,9 @@ tool:
     story_archive: "archive {story_id}"
     project_create: "create {name}"
     project_list: "list projects"
+    # list-class tools · en keeps its own verb-object style (zh unifies on 查看列表)
+    skills_list: "list skills"
+    kanban_list: "list boards"
     # path tools (action-level preview) · 路径类工具（action 级预览）
     # The label already carries the action ⇒ templates hold the *object* only,
     # avoiding "read: read x" duplication; missing args fall back to the

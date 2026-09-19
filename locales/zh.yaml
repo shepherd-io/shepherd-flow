@@ -88,6 +88,9 @@ tool:
     story_complete: "需求"
     story_archive: "归档需求"
     project_create: "建项目"
+    project_list: "项目"
+    skills_list: "技能集"
+    kanban_list: "看板"
   action:
     story_create: "创建 {title}"
     story_delete: "删除 {story_id}"
@@ -102,6 +105,10 @@ tool:
     story_archive: "归档 {story_id}"
     project_create: "创建 {name}"
     project_list: "查看列表"
+    # list 类工具统一动作级文案：「名字: 查看列表」（用户裁定 · 仅中文如此）
+    # all list-class tools share one action phrase · zh only, en keeps its own style
+    skills_list: "查看列表"
+    kanban_list: "查看列表"
     # 路径类工具（action 级预览）· path tools (action-level preview)
     # ⚠️ label 已表达动作（终端/读取/搜索）⇒ 模板只放**对象**，避免
     #    「读取: 读取 x」式动词重复；缺参仍自动回落通用字段扫描。
