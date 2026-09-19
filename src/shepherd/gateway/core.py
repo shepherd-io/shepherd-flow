@@ -1570,6 +1570,47 @@ class GatewayCore:
         # 防幻觉: 本次消息的 FlowManifest 列表 · Hallucination guard manifests
         self._flow_manifests: list[Any] = []
 
+    def _adapter_owns_channel(self, msg: InboundMessage) -> bool:
+        """入站通道是否属于本网关的默认适配器 · Does this channel belong to us?
+
+        ``GatewayCore`` 只持有**一个**适配器（``self.adapter``，见 ``create_gateway``），
+        但管线上会流过多个平台的入站消息（飞书 + 牧笛）。此前步骤⑥ 与记忆/审查回执
+        **无条件**用 ``self.adapter`` 投递 —— 牧笛会话的 ``chat_id`` 是
+        ``dm:shepherd:a:shepherd:b`` 这类**牧笛通道 id**，把它交给飞书发送 API 就是
+        拿它当 ``receive_id``：
+
+            HTTP 400 / code=230001 "invalid receive_id"    ← 2026-09-20 事故（TASK-0003）
+
+        判据：``InboundMessage.platform`` vs 适配器自报平台（``platform_name()``）。
+        同平台 ⇒ 本层投；**两侧都判得出平台且确实不同** ⇒ 本层不投，交给平台调用方
+        用自己的适配器投（牧笛腿：``run_feishu`` 的 ``_on_flute_message`` 已
+        ``_deliver_out_async(..., adapter=flute_adapter)``）。
+
+        **fail-open 的两道口子**（都不投 = 可能丢正文，代价高于多投一次）：
+        ``platform`` 为空 / 非字符串（测试替身、异常对象），或判据自身抛错。
+        由 ``_note_foreign_channel_skip`` 留一行痕，保证「不投」不等于「静默」。
+        """
+        try:
+            platform = getattr(msg, "platform", "") or ""
+            own = self.adapter.platform_name() or ""
+        except Exception as exc:  # noqa: BLE001 - 判不出就按旧行为（不丢正文）
+            logger.debug("GatewayCore: channel-ownership probe failed: %s", exc)
+            return True
+        if not isinstance(platform, str) or not isinstance(own, str):
+            return True  # 判不出平台 ⇒ fail-open
+        if not platform or not own:
+            return True  # 空串 ⇒ 判不出 ⇒ fail-open（视作同平台，照旧投）
+        return platform == own
+
+    def _note_foreign_channel_skip(self, msg: InboundMessage, what: str) -> None:
+        """非本适配器通道 ⇒ 本层不投递：留一行痕，避免「静默没发出去」。"""
+        print(
+            f"[gateway] skip {what} delivery: channel {msg.chat_id!r} belongs to "
+            f"platform {getattr(msg, 'platform', '?')!r}, not {self.adapter.platform_name()!r} "
+            "— caller owns delivery",
+            flush=True,
+        )
+
     def set_flow_manifests(self, manifests: list[Any]) -> None:
         """设置本次消息的 FlowManifest 列表（由 run_feishu.py 调用）。
 
@@ -1908,7 +1949,9 @@ class GatewayCore:
                 logger.warning("MemoryGate.extract failed for %s: %s", session_id, exc)
 
         # ── Send Gate feedback to Feishu (always — this is 生长的一部分) ────
-        if gate_summary:
+        # 📮 通道归属（TASK-0003）：本层只投**自己平台**的通道。牧笛会话的
+        # chat_id 交给飞书 API = code 230001 invalid receive_id（白跑 + 无声失败）。
+        if gate_summary and self._adapter_owns_channel(msg):
             try:
                 await self.delivery.deliver(
                     self.adapter, msg.chat_id, gate_summary,
@@ -1916,6 +1959,8 @@ class GatewayCore:
                 )
             except Exception as exc:
                 logger.debug("Gate feedback delivery failed (non-critical): %s", exc)
+        elif gate_summary:
+            self._note_foreign_channel_skip(msg, "memory-gate feedback")
 
         # ── Review Agent: fork after every N turns ────
         review_summary = None
@@ -1956,7 +2001,7 @@ class GatewayCore:
                 logger.warning("ReviewAgent failed for %s: %s", session_id, exc)
 
         # ── Send Review feedback to Feishu ────
-        if review_summary:
+        if review_summary and self._adapter_owns_channel(msg):
             try:
                 await self.delivery.deliver(
                     self.adapter, msg.chat_id, review_summary,
@@ -1964,6 +2009,8 @@ class GatewayCore:
                 )
             except Exception as exc:
                 logger.debug("Review feedback delivery failed (non-critical): %s", exc)
+        elif review_summary:
+            self._note_foreign_channel_skip(msg, "review-agent feedback")
 
         if sealed and self._capacity_manager:
             try:
@@ -2248,13 +2295,19 @@ class GatewayCore:
             # Auto-detect Markdown → use post+md (Hermes-style inline rendering)
             # Card/interactive is reserved for explicit scenarios (approvals, reports)
             # 形态由投递层按 kind 决定（response ⇒ 内容自动判定，行为与改动前逐字一致）
-            send_results = await self.delivery.deliver(
-                self.adapter, msg.chat_id, result["response"], kind=KIND_RESPONSE
-            )
-            failed = [r for r in send_results if not r.success]
-            if failed:
-                for fr in failed:
-                    result["warnings"].append(f"Delivery failed: {fr.error}")
+            # 📮 通道归属（TASK-0003）：非本适配器的通道**本层不投** —— 牧笛会话的
+            # chat_id（dm:…）当飞书 receive_id 必 400（code 230001）；正文由平台
+            # 调用方用该平台适配器投（牧笛腿已 await `_deliver_out_async(..., adapter=flute_adapter)`）。
+            if not self._adapter_owns_channel(msg):
+                self._note_foreign_channel_skip(msg, "agent response")
+            else:
+                send_results = await self.delivery.deliver(
+                    self.adapter, msg.chat_id, result["response"], kind=KIND_RESPONSE
+                )
+                failed = [r for r in send_results if not r.success]
+                if failed:
+                    for fr in failed:
+                        result["warnings"].append(f"Delivery failed: {fr.error}")
 
         return result
 

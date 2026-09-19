@@ -788,10 +788,33 @@ class FeishuAdapter(PlatformAdapter):
                 resp = await client.post(
                     url, json=payload, headers=headers, params=params
                 )
-                resp.raise_for_status()
-                data = resp.json()
         except httpx.HTTPError as exc:
             return SendResult(success=False, error=f"HTTP error: {exc}")
+
+        # ⚠️ 不要用 resp.raise_for_status()：非 2xx 时 httpx 的异常串里**只有**
+        # "Client error '400 Bad Request' for url …"，飞书返回的 code/msg 全被丢掉，
+        # 投递失败无法归因（2026-09-20 事故 TASK-0003：日志只留下 400 的 URL，
+        # 真实原因是 code=230001 invalid receive_id，查了两轮才定位）。
+        # 这里把**响应体原文**带进 error，代价是错误串长一点，收益是可归因。
+        # 注意：飞书 API 级错误（如 post 内容非法）是 HTTP 200 + code != 0 ⇒ 仍走
+        # 下面的 code 分支与 post→text 兜底，本次改动不改变该路径。
+        # 注意：status_code 必须是**真的 int** 才判定 —— httpx.Response 恒为 int；
+        # 非 int（测试替身 / 非 httpx 响应对象）表示「判不出状态码」，按旧行为
+        # 继续走 code 分支，不做任何新的失败判定（旧代码的 raise_for_status()
+        # 对这些对象同样是 no-op）。
+        status = getattr(resp, "status_code", None)
+        if isinstance(status, int) and status >= 400:
+            return SendResult(
+                success=False,
+                error=f"HTTP {status}: {str(getattr(resp, 'text', ''))[:500]}",
+            )
+        try:
+            data = resp.json()
+        except Exception as exc:  # noqa: BLE001 - 非 JSON 响应体
+            return SendResult(
+                success=False,
+                error=f"HTTP {status}: invalid JSON body: {exc}",
+            )
 
         if data.get("code") != 0:
             error_msg = f"Feishu IM error: code={data.get('code')} msg={data.get('msg')}"

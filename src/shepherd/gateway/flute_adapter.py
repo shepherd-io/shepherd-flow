@@ -99,6 +99,59 @@ def _json_types(types) -> str:
     return _json.dumps(sorted(str(t) for t in types), ensure_ascii=False)
 
 
+# ── 入站收据 · Inbound receipt（2026-09-20 · 卡片 TASK-0003）──────────────
+# 铁律：**出站失败要响，入站不处理也必须响。**
+# 牧笛服务端的 `pump_messages: sent #N (qsize=0)` 只能证明「消息写进了 WS 帧」，
+# **不能**证明收件方处理了。此前 `chat`/`answer` 走到路由闸门就 `continue`，
+# 日志与审计双双为零 —— 2026-09-20 事故（某智能体 B 的 `answer`，msg_id 4428）：
+# 牧笛侧 delivered、某智能体 B 侧已回，牧羊人侧「零入站痕迹」，整条链路无法对账。
+# 故：**任何到达适配器的 Flute 帧**都留一条日志 + 一条审计。
+_INBOUND_AUDIT: Any = None
+
+
+def note_inbound_receipt(
+    agent_id: str,
+    data: dict,
+    sender: str,
+    msg_type: str,
+    routing: bool,
+) -> None:
+    """入站收据：收到即留痕（日志一行 + 审计一条）· Receipt for every inbound frame.
+
+    Args:
+        agent_id: 收件方 agent_id（审计会话键）。
+        data: 原始 WS 帧（取 id / conversation_id / content）。
+        sender: 发送方 agent_id。
+        msg_type: 帧里的 A2A 类型。
+        routing: 是否交给智能体（``False`` = 已知终态 chat/answer，按设计不触发）。
+    """
+    disposition = "dispatch" if routing else "silent"
+    msg_id = data.get("id", "?")
+    conv = data.get("conversation_id", "") or "-"
+    print(
+        f"[flute] inbound id={msg_id} type={msg_type} from={sender} "
+        f"conv={conv} -> {disposition}",
+        flush=True,
+    )
+    global _INBOUND_AUDIT
+    try:
+        if _INBOUND_AUDIT is None:
+            from shepherd.security.audit import create_audit_logger
+
+            _INBOUND_AUDIT = create_audit_logger()
+        _INBOUND_AUDIT.log_decision(
+            session_id=f"flute:{agent_id}",
+            decision_type="flute_inbound",
+            summary=(
+                f"id={msg_id} type={msg_type} from={sender} "
+                f"routing={'agent' if routing else 'none'} conv={conv}"
+            ),
+            context_snapshot=str(data.get("content", ""))[:500],
+        )
+    except Exception as exc:  # noqa: BLE001 - 收据是旁路，绝不影响收消息
+        print(f"[flute] inbound receipt audit failed: {exc}", flush=True)
+
+
 class FluteAdapter(PlatformAdapter):
     """牧笛平台适配器 · Flute Post adapter. v3.1: WebSocket + built-in Feishu bridge."""
 
@@ -437,6 +490,14 @@ class FluteAdapter(PlatformAdapter):
                 # 记日志后忽略（P0.5 探测结论：静默丢弃会让发送方看到 201 却无反应）。
                 msg_type = data.get("type", data.get("msg_type", "chat"))
                 self._last_inbound_type = msg_type
+
+                # 📮 入站收据（TASK-0003）：**先留痕，再决定路由** —— 未知类型、
+                # 已知终态（chat/answer）与正常派发三类都有据可查，杜绝
+                # 「牧笛说 sent、收件方零痕迹」的不可对账状态。
+                note_inbound_receipt(
+                    self.agent_id, data, sender, msg_type,
+                    routing=msg_type in _AGENT_TYPES,
+                )
 
                 if msg_type not in _INBOUND_TYPES:
                     print(
