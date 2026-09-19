@@ -91,7 +91,12 @@ class FlowRule:
         mask_terms: **专名遮蔽**词表（R1）—— 扫描前先把这些专名整体遮蔽成等长占位符，
             再跑本规则的正则。来源 = 技能目录内 sibling 文件 ``proper-nouns.txt``
             （见 ``skills.flow_scanner.load_proper_nouns``）。空 = 不遮蔽。
+        weak_pattern: **弱 pattern**（frontmatter ``weak_patterns``，与强 pattern 互斥求值）——
+            强 pattern 不命中时才试它。命中即 ``FlowMatch.low_confidence=True``：
+            只说明「消息提到了这件事」，**不说明用户要求开工**。能力保留（照样匹配、
+            照样注入知识），但确认闸门不据此直通全套 Phase，绑定层不据此自动绑定流程。
     """
+
     pattern: re.Pattern
     action: Action
     target: str
@@ -103,6 +108,7 @@ class FlowRule:
     source: str = "legacy"
     trigger_id: str = ""
     mask_terms: list[str] = field(default_factory=list)
+    weak_pattern: Optional[re.Pattern] = None
 
     @classmethod
     def from_raw(
@@ -118,6 +124,7 @@ class FlowRule:
         source: str = "legacy",
         trigger_id: str = "",
         mask_terms: Optional[list[str]] = None,
+        weak_pattern: Optional[re.Pattern] = None,
     ) -> "FlowRule":
         """Create a FlowRule from a raw regex string."""
         return cls(
@@ -132,6 +139,7 @@ class FlowRule:
             source=source,
             trigger_id=trigger_id,
             mask_terms=list(mask_terms or []),
+            weak_pattern=weak_pattern,
         )
 
 
@@ -152,13 +160,20 @@ class FlowMatch:
         proper_noun_masked: 本次扫描是否发生了**专名遮蔽**（文本级，R1）——
             为 True 说明这条消息里有团队专名，命中结论可能受专名影响 ⇒
             不要直通全套 Phase（确认闸门会降级为「裸容器 + 反问」）。
+        low_confidence: 本次命中来自**弱 pattern**（``FlowRule.weak_pattern``，R1'）——
+            为 True 说明命中的只是「语境无关的孤立词」（「归档」「清理」「维护」…），
+            只代表**提到了这件事**，不代表**用户要求开工**。确认闸门不据此直通全套；
+            绑定层（``flow.match_flows``）不据此自动绑定流程；动作指令闸门据此可直接
+            判定「不建 Story」（句首动作动词 + 无创建语义）。
     """
+
     rule: FlowRule
     matched_text: str = ""
     companion_skills: list[str] = field(default_factory=list)
     companion_note: str = ""
     span: tuple[int, int] = (0, 0)
     proper_noun_masked: bool = False
+    low_confidence: bool = False
 
 
 # ── HTTP 状态码组合触发词 · HTTP status code combination trigger ──
@@ -333,6 +348,7 @@ def _compile_frontmatter_rules(skill_dirs: Optional[list[str]] = None) -> list[F
     rules: list[FlowRule] = []
     for t in report.rules:
         combined = "|".join(f"(?:{p})" for p in t.patterns)
+        weak_raw = list(getattr(t, "weak_patterns", []) or [])
         try:
             rules.append(FlowRule.from_raw(
                 combined,
@@ -347,6 +363,11 @@ def _compile_frontmatter_rules(skill_dirs: Optional[list[str]] = None) -> list[F
                 trigger_id=t.trigger_id,
                 # 专名遮蔽词表（技能目录 sibling 文件）随规则编译进引擎
                 mask_terms=list(getattr(t, "mask_terms", []) or []),
+                # 弱 pattern（语境无关的孤立词）：命中 → FlowMatch.low_confidence=True
+                weak_pattern=(
+                    re.compile("|".join(f"(?:{p})" for p in weak_raw), re.IGNORECASE)
+                    if weak_raw else None
+                ),
             ))
         except re.error:
             continue  # 单条坏规则静默丢弃（validator 已告警）
@@ -431,6 +452,10 @@ class FlowEnforcer:
         **专名遮蔽**（R1）：带 ``mask_terms`` 的规则先用遮蔽后的文本匹配（专名整体替换成
         等长占位符）；命中区间映射回原文（等长 ⇒ 坐标一致），并把「本条消息发生过遮蔽」
         记进 ``FlowMatch.proper_noun_masked``（供确认闸门降级判定）。
+
+        **弱 pattern**（R1'）：强 pattern 不命中时才试 ``rule.weak_pattern``，命中同样返回
+        （能力不丢），但标记 ``FlowMatch.low_confidence=True`` —— 语境无关的孤立词只代表
+        「提到了」，不代表「要求开工」；确认闸门/绑定层据此降级，不自动开工。
         """
         if not text:
             return []
@@ -442,6 +467,11 @@ class FlowEnforcer:
                 continue
             masked_text, masked_hit = mask_proper_nouns(text, rule.mask_terms)
             m = rule.pattern.search(masked_text)
+            weak_hit = False
+            if m is None and rule.weak_pattern is not None:
+                # 弱 pattern 兜底：能力保留，但对调用方明示「这是弱信号」
+                m = rule.weak_pattern.search(masked_text)
+                weak_hit = m is not None
             if m:
                 seen_targets.add(rule.target)
                 match = FlowMatch(
@@ -451,6 +481,8 @@ class FlowEnforcer:
                     span=(m.start(), m.end()),
                     # ② 文本级标记：本条消息里是否发生了专名遮蔽
                     proper_noun_masked=masked_hit,
+                    # ③ 弱 pattern 命中：只代表「提到了」，不代表「要求开工」
+                    low_confidence=weak_hit,
                 )
                 # 主从规则链：主规则命中后评估从规则（领域清单选择）
                 if rule.companion_domains:

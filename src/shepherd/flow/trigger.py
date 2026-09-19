@@ -135,6 +135,12 @@ def match_flows(text: str) -> list[str]:
     不生成新 flow、不做语义推断 —— 只回答「规则集里命中哪几个 target」。
     规则集来自 FlowScanner 自动注册的 SKILL.md frontmatter（与网关同源），
     因此「已知 flow」的定义只有一个来源，不在这里另立一份。
+
+    **弱 pattern 不参与**（``FlowMatch.low_confidence``）：语境无关的孤立词
+    （「归档」「清理」「维护」…）命中只代表消息**提到了**这件事，不代表用户
+    **要求开工**。本函数是阶段 2 的「唯一命中 ⇒ 机械绑定」判据，据此绑定会制造
+    假需求（2026-09-19 事故：句中出现「归档」⇒ Story 被机械绑到 ops-flow）。
+    弱信号只走「裸容器 + 反问 / 人类或智能体显式绑定」通道。
     """
     if not (text or "").strip():
         return []
@@ -148,6 +154,8 @@ def match_flows(text: str) -> list[str]:
     found: list[str] = []
     for m in enforcer.scan(text):
         target = str(getattr(m.rule, "target", "") or "")
+        if getattr(m, "low_confidence", False):
+            continue                     # 弱信号 ⇒ 不自动绑定（能力由显式通道保底）
         if m.rule.action == Action.RUN_FLOW and target in auto and target not in found:
             found.append(target)
     return found

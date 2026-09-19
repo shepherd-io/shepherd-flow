@@ -679,9 +679,16 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
 
     **来源口径（R4/B3）**：``flow_name`` 是**关键词扫描器**的结论（不是人类显式指定）
     ⇒ 声明 ``flow_source=BIND_SOURCE_SCANNER``，别让审计读到 ``explicit``。
+
+    **闸门权威（R5/事故）**：``flow_name`` 为空 = 调用方（网关确认闸门）已判定
+    「本轮不绑定流程」⇒ 必须把该判定**传给绑定层**：``flow_matcher`` 置为空候选 +
+    ``create_phases=False``。否则 ``trigger_story`` 会用自己的扫描器**二次决策**并
+    机械绑定 flow（2026-09-19 事故：网关照低置信只建裸容器，绑定层却照样把 Story
+    绑到 ops-flow 并建了全套 Phase —— 闸门被绕过）。
     """
     from shepherd.flow import trigger as story_trigger
 
+    flow = (flow_name or "").strip()
     result = story_trigger.trigger_story(
         story_trigger.StoryTrigger(
             source_type=story_trigger.SOURCE_HUMAN,
@@ -691,8 +698,11 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
             user_id=user_id,
             source_ref=f"{chat_id}|{user_id}",
             reply_channel="feishu",
-            flow=flow_name or "",
-            flow_source=story_trigger.BIND_SOURCE_SCANNER,
+            flow=flow,
+            flow_source=story_trigger.BIND_SOURCE_SCANNER if flow else "",
+            # 闸门权威：未确认流程时，绑定层不得自行扫描出流程（空候选 = 显式「不绑」）
+            flow_matcher=(None if flow else (lambda _text: [])),
+            create_phases=bool(flow),
         )
     )
     return result.story_id
@@ -767,6 +777,66 @@ _CREATE_VERB_PREFIX_RE = re.compile(r"^\s*(?:创建|新建|需要|create|new)", 
 _EXPLICIT_FLOW_REQUEST_RE = re.compile(r"(?:按|走|用|创建|新建|开|跑|执行)[^\n。！？]{0,24}?流程")
 
 
+# ── 动作指令闸门 · Action-instruction gate（R5）────────────────────────
+# 事故复盘（2026-09-19 07:48）：用户说「归档这个 story fallback 的那个需求看下，
+# 我记得已经改了，看下 flow 是不是不对」——句中的「归档」只是**动作词**，句子的真实
+# 意图是「看一下」；但弱 pattern `归档` 命中 ⇒ 机制层替用户建了**新需求 Story**
+# （还把它机械绑到 ops-flow）。根因：**「归档」是动作，不是新需求**。
+#
+# 判据（与确认闸门同一坐标，只对**弱信号**生效 —— 强 pattern 自带对象搭配
+# （「删除废弃」「清理.*遗留」），本身已是明确请求，不拦，避免误伤运维场景）：
+#     消息**以动作动词开头** ∧ 全句**不含创建语义** ⇒ 动作指令 ⇒ 不建 Story。
+#     句中出现创建语义（「…然后重建一个需求」）⇒ 让位给原有确认闸门逻辑。
+# 命中被剔除 ⇒ 既不建 Story、也不注入流程指令；INJECT_SKILL（如 shepherd-story）
+# 不受影响 —— 用户仍会拿到 Story 工具指引（事故里模型正是靠它正确调 story_archive）。
+_ACTION_VERB_PREFIX_RE = re.compile(
+    r"^\s*(?:归档|删除|清理|停止|停|别|先|看下|看看|看|检查|查看|查|排查|备份|恢复|重启|"
+    r"更新|改一下|改下|修复|回滚|核对|确认|继续|刷新|同步|"
+    r"archive|delete|remove|clean|check|look|stop|resume|rollback|refresh)",
+    re.IGNORECASE,
+)
+
+# 创建语义：出现即认为用户在**提需求**（动作指令闸门让位，回到原有确认闸门逻辑）
+_CREATE_SEMANTIC_RE = re.compile(
+    r"创建|新建|新增|需要|做个|做一个|做一版|搭个|建个|加个|实现|开发|写个|写一|"
+    r"支持|引入|设计|规划|"
+    r"create|build|implement|design|develop|add",
+    re.IGNORECASE,
+)
+
+
+def _is_action_instruction(fm, text: str) -> bool:
+    """这次命中是不是「动作指令」（执行动作 / 查看），而不是「新需求」？
+
+    只对**弱信号**（``FlowMatch.low_confidence``，来自 frontmatter ``weak_patterns``）
+    生效：强 pattern 自带对象搭配，命中即明确请求，不参与本闸门。
+
+    Args:
+        fm: FlowMatch（读 matched_text / low_confidence）。
+        text: 本轮用户原文（看**整句**前缀 + 是否含创建语义）。
+
+    Returns:
+        True ⇒ 动作指令：调用方必须把该命中从 RUN_FLOW 候选中剔除
+        （不建 Story、不注入流程指令）。
+    """
+    if not getattr(fm, "low_confidence", False):
+        return False
+    if _EXPLICIT_FLOW_REQUEST_RE.search(text or ""):
+        # 用户显式点名「按 X 流程走」⇒ 是开工请求（效率补偿），不按动作指令剔除
+        return False
+    if not _ACTION_VERB_PREFIX_RE.match(text or ""):
+        return False
+    return not _CREATE_SEMANTIC_RE.search(text or "")
+
+
+def _drop_action_instruction_matches(run_flow_matches, text: str):
+    """动作指令闸门 —— 从 RUN_FLOW 候选中剔除「把动作当成新需求」的命中。
+
+    返回**新列表**（不改入参）；零命中时原样返回空列表（调用方走既有零命中分支）。
+    """
+    return [fm for fm in (run_flow_matches or []) if not _is_action_instruction(fm, text)]
+
+
 def _is_high_confidence_auto_match(fm, text: str) -> bool:
     """模式命中是否**高置信**（可直通全套 Phase）—— R2/R3 确认闸门的唯一判据。
 
@@ -776,9 +846,10 @@ def _is_high_confidence_auto_match(fm, text: str) -> bool:
          （后面不再接「…框架 / …项目 / 的 …」这类定语续接）；
       ③ **唯一命中**：由调用方保证（本函数只看单条命中）。
     效率补偿：用户显式说「创建 X 流程」⇒ 直通（仍要求 ①）。
+    R5：**弱信号**（``FlowMatch.low_confidence``）永不直通 —— 「提到了」≠「要求开工」。
 
     Args:
-        fm: FlowMatch（用 matched_text / span / proper_noun_masked）。
+        fm: FlowMatch（用 matched_text / span / proper_noun_masked / low_confidence）。
         text: 本轮用户原文。
 
     Returns:
@@ -788,6 +859,8 @@ def _is_high_confidence_auto_match(fm, text: str) -> bool:
         return False                      # ① 专名遮蔽参与本次判定 → 不自动开全套
     if _EXPLICIT_FLOW_REQUEST_RE.search(text or ""):
         return True                       # 效率补偿：用户显式要求按流程开工
+    if getattr(fm, "low_confidence", False):
+        return False                      # ⓪ 弱 pattern 命中（语境无关的孤立词）→ 不直通
     span = getattr(fm, "matched_text", "") or ""
     if not span:
         return False
@@ -812,6 +885,11 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
       无专名遮蔽 ∧ 明确动词＋明确名词宾语 ∧ 唯一命中）才按 fm0.rule.target 的 Flow
       模板建全套 Phase 并直接注入该 flow 指令；用户显式说「创建 X 流程」⇒ 直通全套。
       （旧行为：唯一命中一律直通 —— 「越确信越自动」，但误判成本最高的正是零确认路径）
+    - **前置闸门（R5）**：调用方已先用 :func:`_drop_action_instruction_matches` 剔掉
+      「动作指令」命中（句首动作动词 + 无创建语义，如「归档这个 story…」）；
+      本函数只看传入的候选集。低置信（含弱 pattern）命中只建裸容器 + 反问，
+      且**不把 flow 交给绑定层**（``_ensure_story(flow_name="")`` ⇒ ``flow_matcher``
+      空候选）—— 避免绑定层二次扫描绕过闸门。
     - 多命中（容器保险，机制层先建 Story 容器）：消息命中 ≥2 个
       RUN_FLOW → 机制层【先建裸 Story】（flow_name=""，无 Flow 模板 Phase）并绑定
       会话焦点，返回 story_id —— Story 容器先于 Flow 绑定存在；选择流程由
@@ -2430,6 +2508,14 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
 
     # Flow 命中统计埋点（scan 命中）：每消息批量一次，写失败静默跳过
     _usage_tracker.record_hits([fm.rule.target for fm in run_flow_matches])
+
+    # ── 动作指令闸门（R5）：剔除「把动作当成新需求」的命中 ──
+    # 「归档这个 story …看下」这类消息里命中的只是动作词 ⇒ 不是新需求：
+    # 既不建 Story、也不注入流程指令（INJECT_SKILL 不受影响，用户仍拿到工具指引）。
+    # 埋点仍按 scan 原始命中记录（可观测「哪个弱 pattern 在过度触发」），
+    # 但所有下游决策（SelfGuard 模式 / Story / 流程注入）一律用闸门后的候选集。
+    # docs/design/flow-engine.md §触发（弱 pattern 与动作指令闸门）
+    run_flow_matches = _drop_action_instruction_matches(run_flow_matches, text)
 
     # ── SelfGuard 流程模式 + 会话上下文（docs/security/self-guard.md）──
     # coding-flow/create-flow（开发/新增流程）→ DEVELOPMENT（改框架代码需 code.modify P0 审批）

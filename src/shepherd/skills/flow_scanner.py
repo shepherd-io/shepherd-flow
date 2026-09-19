@@ -37,7 +37,12 @@ class ScannedTrigger:
     Attributes:
         skill: 声明它的技能名（= flow 名，即 FlowRule.target）。
         trigger_id: trigger 组 id（默认 "main"）。
-        patterns: 正则字符串数组。
+        patterns: 正则字符串数组（**强 pattern** —— 自带对象搭配的明确信号）。
+        weak_patterns: **弱 pattern**（语境无关的孤立词/宽词，如「归档」「清理」「维护」）——
+            命中只说明「消息提到了这件事」，**不说明「用户要求开工」**。引擎照样返回匹配
+            （能力不丢），但把 ``FlowMatch.low_confidence`` 置真：调用方据此降级为
+            「裸容器 + 反问」，绑定层（``flow.match_flows``）不据此自动绑定流程。
+            归属由置信度闸门（动作指令闸门 + 确认闸门）统一裁决，而不是靠删 pattern。
         priority: 数值优先级（越大越先匹配；默认 10）。
         domains: 领域标签（小写英文，供 Skill Graph / 未来语义层）。
         auto_story: 唯一命中是否自动创建 Story（process_contract.auto_story，
@@ -56,6 +61,7 @@ class ScannedTrigger:
     trigger_id: str = "main"
     description: str = ""
     mask_terms: list[str] = field(default_factory=list)
+    weak_patterns: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -152,11 +158,65 @@ class TriggerValidator:
     3. 同一技能内 trigger id 重复 → error
     4. 跨技能同 priority + 相同原始 pattern → warning（高度重叠冲突）
     5. pattern 与内置护栏（legacy bug-fix 主规则原样词）完全重复 → warning
+    6. weak_patterns 为可选字段：校验规则同 patterns，但非法项只剔除该条
+       （弱信号不参与「明确请求」判定，出问题不该让强 pattern 一起降级）
     """
 
     def __init__(self, legacy_raw_patterns: list[str] | None = None) -> None:
         """legacy_raw_patterns: 既有内置规则原始正则（护栏重叠检测用）。"""
         self._legacy_raw = set(legacy_raw_patterns or [])
+
+    def _compile_pattern_list(
+        self,
+        skill: str,
+        trigger_id: str,
+        key: str,
+        raw: Any,
+        issues: list[ScanIssue],
+        *,
+        required: bool = True,
+    ) -> list[str]:
+        """校验一组 pattern 字符串，返回合法项（非法项剔除并记 issue）。
+
+        Args:
+            key: frontmatter 字段名（``patterns`` / ``weak_patterns``），只影响报错文案。
+            required: True 时非数组/空 → error；False（弱 pattern）时无声明即空表。
+        """
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list):
+            issues.append(ScanIssue(
+                "error", skill,
+                f"trigger '{trigger_id}' {key} 必须是数组 · {key} must be a list",
+            ))
+            return []
+        if required and not raw:
+            return []
+        out: list[str] = []
+        for j, pat in enumerate(raw):
+            if not isinstance(pat, str) or not pat.strip():
+                issues.append(ScanIssue(
+                    "error", skill,
+                    f"trigger '{trigger_id}' {key}[{j}] 非法 · pattern must be str",
+                ))
+                continue
+            pat = pat.strip()
+            try:
+                re.compile(pat, re.IGNORECASE)
+            except re.error as exc:
+                issues.append(ScanIssue(
+                    "error", skill,
+                    f"trigger '{trigger_id}' {key} 非法正则 · invalid regex: {exc}",
+                ))
+                continue
+            if pat in self._legacy_raw:
+                issues.append(ScanIssue(
+                    "warning", skill,
+                    f"trigger '{trigger_id}' {key} pattern 与内置护栏规则原样重复 · "
+                    "duplicates a legacy guardrail pattern",
+                ))
+            out.append(pat)
+        return out
 
     def validate(
         self,
@@ -223,7 +283,7 @@ class TriggerValidator:
                 ))
                 continue
 
-            # ── patterns ──
+            # ── patterns（强 pattern：自带对象搭配的明确信号）──
             raw_patterns = group.get("patterns", [])
             if not isinstance(raw_patterns, list) or not raw_patterns:
                 issues.append(ScanIssue(
@@ -232,36 +292,27 @@ class TriggerValidator:
                 ))
                 continue
 
-            compiled_ok: list[str] = []
-            for j, pat in enumerate(raw_patterns):
-                if not isinstance(pat, str) or not pat.strip():
-                    issues.append(ScanIssue(
-                        "error", skill,
-                        f"trigger '{trigger_id}' patterns[{j}] 非法 · pattern must be str",
-                    ))
-                    continue
-                pat = pat.strip()
-                try:
-                    re.compile(pat, re.IGNORECASE)
-                except re.error as exc:
-                    issues.append(ScanIssue(
-                        "error", skill,
-                        f"trigger '{trigger_id}' pattern 非法正则 · invalid regex: {exc}",
-                    ))
-                    continue
-                if pat in self._legacy_raw:
-                    issues.append(ScanIssue(
-                        "warning", skill,
-                        f"trigger '{trigger_id}' pattern 与内置护栏规则原样重复 · "
-                        "duplicates a legacy guardrail pattern",
-                    ))
-                compiled_ok.append(pat)
+            compiled_ok = self._compile_pattern_list(
+                skill, trigger_id, "patterns", raw_patterns, issues,
+            )
+
+            # ── weak_patterns（弱 pattern：语境无关的孤立词）──
+            # 可选字段。命中只代表「消息提到了这件事」，不代表「用户要求开工」；
+            # 引擎照样返回匹配（能力不丢），但打上 FlowMatch.low_confidence 标记，
+            # 由置信度闸门决定「裸容器 + 反问」还是「完全不建」。
+            # 弱 pattern 非法**只剔除该条**，不让整个 trigger 组降级。
+            weak_ok = self._compile_pattern_list(
+                skill, trigger_id, "weak_patterns",
+                group.get("weak_patterns", []), issues, required=False,
+            )
 
             if not compiled_ok:
+                # 强 pattern 全部非法 ⇒ 该 trigger 组降级不触发（弱 pattern 不顶替：
+                # 弱信号本就只代表「提到了」，撑不起一个流程的触发面）
                 continue
 
             # 同技能内跨 trigger 组重复 pattern → warning
-            for pat in compiled_ok:
+            for pat in compiled_ok + weak_ok:
                 if pat in pattern_seen:
                     issues.append(ScanIssue(
                         "warning", skill,
@@ -284,6 +335,7 @@ class TriggerValidator:
                 domains=[str(d).strip().lower() for d in domains_raw if str(d).strip()],
                 auto_story=auto_story,
                 trigger_id=trigger_id,
+                weak_patterns=weak_ok,
             ))
 
         return triggers, issues

@@ -146,6 +146,8 @@ Agent 循环结束后校验产出：
 因此规则改由**技能自己声明**——流程型技能在其元数据里声明触发模式：
 
 - **patterns** — 触发正则（数组，可声明多组以覆盖不同表达）
+- **weak_patterns** — **弱触发正则**（可选数组）：语境无关的孤立词（「归档」「清理」「维护」…）。
+  命中只代表消息**提到了**这件事，不代表用户**要求开工**；见 §4.8
 - **priority** — 优先级（数值越大越先匹配）。约定分区间：核心内置流程用高区间，一般流程用中区间，第三方/用户级用低区间——这样新加的规则不会误踩核心流程
 - **domains** — 领域标签（供上层检索使用）
 
@@ -202,6 +204,37 @@ Agent 循环结束后校验产出：
 | `auto-match` | 机械唯一命中（匹配器结论，无显式 flow 名） | 统一触发源内部匹配 |
 
 口径纪律：**自动匹配结论不得落成 `explicit`**——否则审计里会出现 `bound_by=framework` 与 `source=explicit` 自相矛盾（把正则扫描的结论记成「人类显式指定了流程」）。旧值 `explicit` 仍可读（历史绑定行不回溯改写）。
+
+### 4.8 弱 pattern 与动作指令闸门（R5）
+
+**事故**（2026-09-19 07:48，实测取证）：用户说
+
+> 「归档这个 story fallback 的那个需求看下，我记得已经改了，看下 flow 是不是不对」
+
+句中「归档」只是**动作词**，句子真正的意图是「看一下」。但 `归档` 是一条**孤立词 pattern**，命中 ⇒ 全部条件满足「唯一命中」⇒ 机制层替用户建了**新需求 Story**，还把它机械绑到 ops-flow（`bound_by=framework` / `source=scanner` / `reason=唯一命中，机械绑定`）。模型醒过来第一件事就是 `story_archive` 把它归档掉——那是补救，不是 bug。
+
+一句话根因：**「归档」是动作，不是新需求**；孤立词 pattern 分不清「提到了这件事」和「要求我开工」。
+
+三层修复，各管一段：
+
+1. **引擎层 · 弱 pattern**（`frontmatter.weak_patterns`）：孤立词从 `patterns` 移入 `weak_patterns`。
+   强 pattern 不命中时才试弱 pattern，命中依旧返回（**能力不丢**：Agent 照旧拿到流程知识），
+   但打标 `FlowMatch.low_confidence=True`。强 / 弱是**声明层**的区分，不是删规则。
+2. **绑定层 · 弱信号不自动绑定**：`flow.match_flows()`（阶段 2「唯一命中 ⇒ 机械绑定」的判据）
+   跳过 `low_confidence` 命中——弱信号只走「裸容器 + 反问 / 人类或智能体显式绑定」通道。
+3. **网关层 · 动作指令闸门**：消息**以动作动词开头** ∧ **全句不含创建语义**
+   ⇒ 命中从 RUN_FLOW 候选中剔除：**不建 Story、不注入流程指令**。
+   边界：
+   - 只对**弱信号**生效——强 pattern（`删除废弃` / `清理.*遗留` / `检查.*服务`）自带对象搭配，
+     本身已是明确请求，不拦（否则运维场景成片失效）；
+   - 句中出现**创建语义**（「…然后新建一个需求」）⇒ 让位给 §4.6 确认闸门；
+   - 用户**显式点名流程**（「按 ops-flow 流程…」）⇒ 让位给效率补偿；
+   - `INJECT_SKILL` 不受影响——知识照旧注入（事故里模型正是靠 `shepherd-story` 的指引正确调了 `story_archive`）。
+
+**闸门权威（第三次修复的要点）**：网关判定「本轮不绑流程」时，必须把判定**传给绑定层**
+（`flow_matcher` 空候选 + `create_phases=False`）。否则 `trigger_story` 阶段 2 会用自己的
+扫描器**二次决策**并机械绑定 flow —— 闸门形同虚设（事故里正好如此：网关照低置信只建裸容器，
+绑定层却照样把 Story 绑到 ops-flow 并建了全套 Phase）。**一个判定只能有一个来源。**
 
 ---
 
@@ -333,6 +366,9 @@ python3 -m pytest tests/test_flow_* -q
 
 # 流程触发与守卫
 python3 -m pytest tests/test_flow_enforcer_triggers.py tests/test_flow_scanner_triggers.py -q
+
+# 弱 pattern 与动作指令闸门（R5，含 2026-09-19 事故原句回归）
+python3 -m pytest tests/test_flow_action_instruction_gate.py -q
 
 # 全量
 python3 -m pytest tests/ -q
