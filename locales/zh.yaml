@@ -44,7 +44,7 @@ tool:
     clarify: "追问"
     text_to_speech: "朗读"
     skill_view: "技能"
-    skills_list: "技能集"
+    skills_list: "技能"
     skill_publish: "技能"
     fact_store: "事实"
     fact_feedback: "反馈"
@@ -89,7 +89,7 @@ tool:
     story_archive: "归档需求"
     project_create: "建项目"
     project_list: "项目"
-    skills_list: "技能集"
+    skills_list: "技能"
     kanban_list: "看板"
   action:
     story_create: "创建 {title}"

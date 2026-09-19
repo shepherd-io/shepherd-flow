@@ -495,7 +495,7 @@ class TestActionTemplate:
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("story_view", {})
         out = stream.getvalue()
-        assert "👁️ 需求" in out
+        assert "👀 需求" in out
 
     def test_action_template_missing_key_with_generic_field(self, stream):
         # 模板需要 story_id 但 args 有 query → 回退显示 query
