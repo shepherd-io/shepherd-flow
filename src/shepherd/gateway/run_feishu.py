@@ -3758,8 +3758,17 @@ if _flute_enabled:
         time=time.strftime("%Y-%m-%d %H:%M:%S")))
 
 # ── Learning background task ──
+# 复盘可**单独**关掉（约束「可开关 · 可摘除」）：profile.yaml 里写
+#   deployment:
+#     learning_review:
+#       enabled: false
+# 缺省 = 开（与既有行为逐字一致）；关掉只影响本段，不动其它任何流程。
 _learning_chat_id = _profile_config.get("deployment", {}).get("home_channel", {}).get("feishu_chat_id", "")
-if _learning_chat_id:
+_learning_cfg = (
+    (_profile_config.get("deployment", {}) or {}).get("learning_review") or {}
+)
+_learning_enabled = bool(_learning_cfg.get("enabled", True))
+if _learning_chat_id and _learning_enabled:
     from shepherd.gateway.learning_task import run_learning_loop
     _learning_thread = threading.Thread(
         target=lambda: asyncio.run(run_learning_loop(
@@ -3775,6 +3784,8 @@ if _learning_chat_id:
     )
     _learning_thread.start()
     print(f"[learning] loop started — interval=6h profile={PROFILE}", flush=True)
+elif _learning_chat_id and not _learning_enabled:
+    print(f"[learning] loop disabled by deployment.learning_review.enabled=false ({PROFILE})", flush=True)
 
 
 # ── 分身回注消费：本体按锚点接续（卡片 TASK-0011 ③）────────────────────

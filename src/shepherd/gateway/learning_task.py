@@ -1,20 +1,26 @@
 """Learning background task — periodic Curator + SkillAutoCreator.
 
 Runs every LEARNING_INTERVAL_HOURS (default 6).  On each tick:
+  -0. Wait until due — the clock is **persisted in the DB**, so a Gateway
+      restart does NOT reset it to zero (see ``seconds_until_due``)
   0. Check sessions table for new sessions since last review
   1. CuratorReflector.reflect() → analyze sessions + skills
   2. SkillAutoCreator.scan() → detect repeated patterns
   3. Send bilingual summary to Feishu via adapter (only if substantive)
 
 This is the "💡 学习复盘 · Learning Review" that users see.
+
+复盘时钟与「实质内容」口径见 docs/design/learning-loop.md 6.1。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sqlite3
+from datetime import datetime
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -23,6 +29,144 @@ LEARNING_INTERVAL_HOURS = 6  # 每 6 小时复盘一次 · Review every 6 hours
 RUNTIME_DB_PATH = os.path.expanduser(
     os.environ.get("SHEPHERD_RUNTIME_DB_PATH", "~/.shepherd/data/runtime.db")
 )
+
+# 复盘时钟的记录事件名 · learning_events.event_type for the review clock.
+# 复用 learning_events（migrations/012_learning_loop.sql 已建）当持久化时钟：
+# 「上次复盘时间」本身就是一条事件，顺带留下可审计的复盘历史。
+REVIEW_CLOCK_EVENT = "reflection_run"
+
+# 进程内兜底时钟：DB 写失败时仍让时钟前进，避免 delay<=0 → 空转热循环
+_LAST_TICK_IN_PROCESS: dict[str, datetime] = {}
+
+
+def _runtime_connect() -> sqlite3.Connection:
+    """Open runtime.db with the repo's usual write-lock tolerance."""
+    conn = sqlite3.connect(RUNTIME_DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def _ensure_review_clock_schema(conn: sqlite3.Connection) -> None:
+    """Self-heal the event table — **与 migrations/012 同构**（老库缺表时补建）。
+
+    版本化迁移是新鲜安装的权威 schema；生产 runtime.db 由本函数自愈 —— 与
+    ``cron/storage.py`` 的既有模式一致，两边 DDL 必须逐字同构。
+
+    ⚠️ ``CREATE TABLE IF NOT EXISTS`` 对**已存在但 schema 漂移**的表是空操作：
+    实测生产库里的 ``learning_events`` 是旧形态（``id INT``、``created_at TEXT``
+    **无 DEFAULT**）。所以写入时间戳**不能依赖表默认值**（见 ``record_review_tick``），
+    否则 created_at 落成 NULL，时钟永远读不回来。
+    """
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS learning_events (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type    TEXT NOT NULL,
+            profile_id    TEXT,
+            summary_json  TEXT,
+            created_at    TEXT DEFAULT (datetime('now', 'localtime'))
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_learning_events_profile "
+        "ON learning_events(profile_id, event_type)"
+    )
+
+
+def _parse_tick_ts(value) -> Optional[datetime]:
+    """Parse a runtime.db timestamp ('YYYY-MM-DD HH:MM:SS', local time)."""
+    if not value:
+        return None
+    text = str(value)
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text[:19], fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def load_last_review_at(profile_id: str) -> Optional[datetime]:
+    """上次复盘时间 · Last review time — 持久在 DB，**重启不重置**。
+
+    Returns ``None`` when this profile has never been reviewed.
+    """
+    remembered = _LAST_TICK_IN_PROCESS.get(profile_id)
+    if not os.path.isfile(RUNTIME_DB_PATH):
+        return remembered
+    try:
+        conn = _runtime_connect()
+        try:
+            _ensure_review_clock_schema(conn)
+            row = conn.execute(
+                "SELECT MAX(created_at) AS last FROM learning_events "
+                "WHERE event_type = ? AND profile_id = ?",
+                (REVIEW_CLOCK_EVENT, profile_id),
+            ).fetchone()
+            stored = _parse_tick_ts(row["last"] if row else None)
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Learning clock: load failed: %s", exc)
+        stored = None
+    if stored and remembered:
+        return max(stored, remembered)
+    return stored or remembered
+
+
+def record_review_tick(profile_id: str, *, detail: Optional[dict] = None) -> None:
+    """落一次「已到点」记录 · Persist the review clock tick.
+
+    调用时机 = 每轮真的跑过（无论发不发消息）。写入失败不致命，但**进程内兜底
+    时钟仍会前进** —— 否则下一轮 delay 又算成 0，会退化成空转热循环。
+    """
+    _LAST_TICK_IN_PROCESS[profile_id] = datetime.now()
+    if not os.path.isfile(RUNTIME_DB_PATH):
+        return
+    try:
+        conn = _runtime_connect()
+        try:
+            _ensure_review_clock_schema(conn)
+            # 时间戳**显式写入**，不依赖列默认值：老库的表可能没有 DEFAULT
+            # （实测生产库 created_at TEXT 无默认 ⇒ 不显式写就落 NULL）。
+            conn.execute(
+                "INSERT INTO learning_events"
+                "(event_type, profile_id, summary_json, created_at) "
+                "VALUES (?, ?, ?, datetime('now', 'localtime'))",
+                (REVIEW_CLOCK_EVENT, profile_id,
+                 json.dumps(detail or {}, ensure_ascii=False)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Learning clock: record failed: %s", exc)
+
+
+def seconds_until_due(
+    profile_id: str,
+    interval_seconds: float,
+    *,
+    now: Optional[datetime] = None,
+) -> float:
+    """到点还有多少秒 · Seconds until the next review is due.
+
+    语义 = ``interval - (now - 上次复盘时间)``，**接着算**而不是每次重启重新计时。
+    没有历史记录 → 等满一个 interval（首次运行与旧行为一致，间隔不回归）。
+    时钟被未来时间戳污染时上限仍是一个 interval（不会长时间卡死）。
+    """
+    interval_seconds = float(interval_seconds)
+    last = load_last_review_at(profile_id)
+    if last is None:
+        return interval_seconds
+    now = now or datetime.now()
+    remaining = interval_seconds - (now - last).total_seconds()
+    if remaining <= 0:
+        return 0.0
+    return min(remaining, interval_seconds)
 
 
 async def run_learning_loop(
@@ -58,7 +202,24 @@ async def run_learning_loop(
 
     while True:
         try:
-            await asyncio.sleep(interval)
+            # ── Step -0: 到点判断（持久化时钟 · 重启接着算）──────────
+            # 旧实现是「每次进程起来都先睡满 interval」⇒ Gateway 频繁重启时
+            # 计时反复归零，6h 永远攒不满，复盘几乎从不真正执行（实测：启动
+            # 记录 09-19 18:41 / 09-20 00:57 / 01:01 / 06:45 / 08:19 / 16:47 …）。
+            delay = seconds_until_due(profile_id, interval)
+            if delay < interval:
+                logger.info(
+                    "Learning loop: resuming persisted clock — due in %.0fs "
+                    "(interval=%dh profile=%s)",
+                    delay, interval_hours, profile_id,
+                )
+            await asyncio.sleep(delay)
+
+            # 已到点 —— 先落库再干活：随后任何分支（含 continue/异常/进程退出）
+            # 都让时钟从这里接着算，且下一步 delay 不会再算成 0（防空转）。
+            record_review_tick(
+                profile_id, detail={"interval_hours": interval_hours}
+            )
 
             # ── Step 0: New session detection ─────────
             new_session_count = _count_new_sessions()
@@ -96,12 +257,22 @@ async def run_learning_loop(
                 logger.debug("SkillAutoCreator not available (backend lacks get_recent): %s", exc)
 
             # ── Step 3: Build bilingual summary (guard: only if substantive) ────────
-            parts: list[str] = []
+            # 内容分两类收集，理由见 docs/design/learning-loop.md 6.1：
+            #   stat_parts    = 指标（会话数 / 平均轮次）—— 只是数字
+            #   insight_parts = 见解（技能 / 矛盾 / 过时 / 建议 / 候选技能）
+            #
+            # 判据：**只有 stat 不算「有实质内容」**。旧实现把 `if parts:` 当门控，
+            # 而会话统计行几乎永远非空 ⇒ 每轮都发一条「会话 N 次, 平均 X 轮/次」，
+            # 内容不变、无话可说，用户只会把它当定时噪音（卡片用户质疑）。
+            # 现在：有 insight 才发，且 stat 行作为上下文一并展示；没有 insight 就
+            # 静默跳过（对齐文档里「沉默即无事」的设计）。
+            stat_parts: list[str] = []
+            insight_parts: list[str] = []
 
             if curator_report:
                 sp = curator_report.session_patterns
                 if sp and sp.total_sessions > 0:
-                    parts.append(
+                    stat_parts.append(
                         f"📊 会话 {sp.total_sessions} 次, "
                         f"平均 {sp.avg_turns:.1f} 轮/次 · "
                         f"Sessions {sp.total_sessions}, "
@@ -116,31 +287,35 @@ async def run_learning_loop(
                         1 for s in curator_report.skill_evaluations
                         if s.recommendation != "keep"
                     )
-                    parts.append(
+                    insight_parts.append(
                         f"🛠️ 技能 {skills_ok} 正常, "
                         f"{skills_warn} 需关注 · "
                         f"Skills {skills_ok} OK, {skills_warn} need attention"
                     )
                 if curator_report.contradictions_detected > 0:
-                    parts.append(
+                    insight_parts.append(
                         f"🔄 记忆矛盾 {curator_report.contradictions_detected} 处 · "
                         f"Contradictions {curator_report.contradictions_detected}"
                     )
                 if curator_report.stale_items > 0:
-                    parts.append(
+                    insight_parts.append(
                         f"📦 标记过时 {curator_report.stale_items} 条 · "
                         f"Stale {curator_report.stale_items} items"
                     )
                 for suggestion in curator_report.suggestions[:3]:
-                    parts.append(f"💡 {suggestion}")
+                    insight_parts.append(f"💡 {suggestion}")
 
             if skill_candidates:
-                parts.append(
+                insight_parts.append(
                     f"🔧 发现 {len(skill_candidates)} 个可创建技能 · "
                     f"Found {len(skill_candidates)} skill candidates"
                 )
                 for c in skill_candidates[:3]:  # show top 3
-                    parts.append(f"  • {c.name} (出现 {c.session_count} 次 · {c.session_count} uses)")
+                    insight_parts.append(
+                        f"  • {c.name} (出现 {c.session_count} 次 · {c.session_count} uses)"
+                    )
+
+            parts: list[str] = stat_parts + insight_parts if insight_parts else []
 
             # Only send if there's substantive output
             if parts:
@@ -154,7 +329,11 @@ async def run_learning_loop(
                 except Exception as exc:
                     logger.warning("Learning summary send failed: %s", exc)
             else:
-                logger.info("Learning loop: no substantive output, skipping message")
+                logger.info(
+                    "Learning loop: no substantive output (stats only=%d, insights=%d), "
+                    "skipping message",
+                    len(stat_parts), len(insight_parts),
+                )
 
         except asyncio.CancelledError:
             logger.info("Learning loop cancelled")

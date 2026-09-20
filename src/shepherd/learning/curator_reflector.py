@@ -242,6 +242,15 @@ class CuratorReflector:
 
         Counts sessions created since the last learning review completed,
         or falls back to the last 6 hours on first run.
+
+        ``avg_turns`` 口径 · Definition of a turn:
+        **轮 = 一次用户输入**，即 ``messages`` 表里 ``role='user'`` 的行数
+        （与 ``gateway/review_agent.py`` 的 ``count_turn`` 同口径）。
+        写入点 = gateway 落 ``messages`` 时写 ``role``（``SessionManager``）；
+        读取点 = 本函数的聚合查询。
+
+        ⚠️ 此前 ``avg_turns`` 是**写死的 0.0**（有写入点、无读取点）⇒ 报告里
+        「平均 0.0 轮/次」恒定不变。不是 turns 没被记录，是从来没人读。
         """
         runtime_db = self.runtime_db_path
         if not os.path.isfile(runtime_db):
@@ -260,19 +269,42 @@ class CuratorReflector:
             since = last["completed_at"] if last else None
 
             if since:
-                row = conn.execute(
-                    "SELECT COUNT(*) as cnt FROM sessions WHERE created_at > ?",
-                    (since,)
-                ).fetchone()
+                window_sql = "created_at > ?"
+                window_args: tuple = (since,)
             else:
                 # First run — no cron_run_log record yet, fallback to last 6 hours
-                row = conn.execute(
-                    "SELECT COUNT(*) as cnt FROM sessions "
-                    "WHERE created_at > datetime('now', '-6 hours', 'localtime')"
-                ).fetchone()
+                window_sql = "created_at > datetime('now', '-6 hours', 'localtime')"
+                window_args = ()
 
+            row = conn.execute(
+                f"SELECT COUNT(*) as cnt FROM sessions WHERE {window_sql}",
+                window_args,
+            ).fetchone()
             total = row["cnt"] if row else 0
-            return SessionPattern(total_sessions=total, avg_turns=0.0, top_topics=[])
+
+            # avg_turns 与 total_sessions 取**同一个窗口、同一批会话**（两个数字
+            # 同源，不分叉）：LEFT JOIN 让「窗口内的每个会话」都恰好贡献一项，
+            # 没有用户消息的会话记 0 轮。
+            avg_turns = 0.0
+            if total:
+                agg = conn.execute(
+                    f"""SELECT AVG(COALESCE(u.turns, 0)) AS avg_turns
+                          FROM sessions s
+                          LEFT JOIN (
+                              SELECT session_id, COUNT(*) AS turns
+                                FROM messages
+                               WHERE role = 'user'
+                               GROUP BY session_id
+                          ) u ON u.session_id = s.id
+                         WHERE s.{window_sql}""",
+                    window_args,
+                ).fetchone()
+                if agg and agg["avg_turns"] is not None:
+                    avg_turns = float(agg["avg_turns"])
+
+            return SessionPattern(
+                total_sessions=total, avg_turns=avg_turns, top_topics=[]
+            )
         except Exception as exc:
             logger.warning("_analyze_sessions: query failed: %s", exc)
             return SessionPattern(total_sessions=0, avg_turns=0.0, top_topics=[])
