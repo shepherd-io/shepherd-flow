@@ -401,12 +401,16 @@ def _deliver_out(
     *,
     kind: str = KIND_RESPONSE,
     adapter: Any = _ADAPTER_UNSET,
+    sender: Any = None,
 ) -> None:
     """**所有出站消息的唯一入口**（与 Agent 回复同一投递层）· Sole outbound path.
 
     - ``kind``：``framework_event`` / ``tool_progress`` / ``response``
       —— **形态由投递层决定**，调用方不自己选 ``msg_type``。
     - ``adapter`` 省略 ⇒ 走模块级 ``adapter``（飞书）；Flute 等平台显式传入。
+    - ``sender``：**出站身份**（``{本体名}·{N}号``）—— 省略（``None``）⇒ 由投递层
+      取「当前身份」（唤醒段内的出站消息）；唤醒段**之后**才投的那条要显式传入。
+      调用方**只传事实，不加前缀**（前缀只在投递层加一次）。
     - 异步派发（不阻塞调用线程），失败只打印不抛出：与历史
       ``_run_async(adapter.send_message(...))`` 直调语义逐字一致。
     """
@@ -414,7 +418,7 @@ def _deliver_out(
         return
     via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
     try:
-        _run_async(_DELIVERY_ENGINE.deliver(via, chat_id, text, kind=kind))
+        _run_async(_DELIVERY_ENGINE.deliver(via, chat_id, text, kind=kind, sender=sender))
     except Exception as exc:
         print(f"[delivery] ⚠️ outbound failed (kind={kind}, chat={chat_id}): {exc}", flush=True)
 
@@ -425,12 +429,17 @@ async def _deliver_out_async(
     *,
     kind: str = KIND_RESPONSE,
     adapter: Any = _ADAPTER_UNSET,
+    sender: Any = None,
 ) -> list:
-    """异步版投递入口（调用方已在事件循环里，如 Flute SSE 回包）· Async variant."""
+    """异步版投递入口（调用方已在事件循环里，如 Flute SSE 回包）· Async variant.
+
+    ``sender`` 语义同 :func:`_deliver_out`（牧笛回包就是「唤醒段之后才投的那条」，
+    身份由调用方从成果里带过来 —— 见 ``core._run_processing_pipeline``）。
+    """
     if not chat_id or not text:
         return []
     via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
-    return await _DELIVERY_ENGINE.deliver(via, chat_id, text, kind=kind)
+    return await _DELIVERY_ENGINE.deliver(via, chat_id, text, kind=kind, sender=sender)
 
 
 # ── 框架事件投递点注入 · Inject the framework-event sink ──────────────────
@@ -3670,9 +3679,14 @@ if _flute_enabled:
                         continue
                     # Send via flute adapter — await directly in the SSE event loop
                     # （同一投递层，仅适配器不同：kind 决定形态）
+                    # 🔴 出站身份（卡片 TASK-0019）：**唤醒段在 process() 返回时
+                    #    已结束**（身份随之复位），而这条回包是段**之后**才投的
+                    #    —— 身份由成果显式带过来（``outbound_identity``），
+                    #    不靠「寄存器里还剩着」（那是时序侥幸）。
                     await _deliver_out_async(
                         inbound_msg.chat_id, response_text,
                         kind=KIND_RESPONSE, adapter=flute_adapter,
+                        sender=r.get("outbound_identity") or "",
                     )
                     print(f"[flute] Response sent to #{inbound_msg.chat_id}: {response_text[:80]}...", flush=True)
         except Exception as e:

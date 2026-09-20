@@ -38,6 +38,7 @@ from shepherd.gateway.delivery import (
     detect_markdown as _detect_markdown,
 )
 from shepherd.gateway.markdown_compat import MarkdownCompat
+from shepherd.gateway import outbound_identity
 from shepherd.gateway.status import StatusReporter, NullStatusReporter, get_reporter
 from shepherd.origin import set_origin, resolve_origin, build_origin_injection
 
@@ -1807,6 +1808,12 @@ class GatewayCore:
           （长期具现）：不记 incarnation、不占额度、不入队、不发号。
         """
         waker = _system_waker(msg)
+        # 🔴 出站身份复位（每条入站都从**本体**开始 · 卡片 TASK-0019）：
+        #    人类通道 ⇒ 无号；系统通道若**没真的具现**（deferred / disabled /
+        #    refused）⇒ 也无号。复位放在这里而不是「唤醒成功后」—— 因为
+        #    「本条入站没有分身」这件事必须先断开上一条的身份，否则上一条的
+        #    号数会**静默**染到本条的出站消息上（正是这张卡要修的病）。
+        outbound_identity.clear()
         if not waker:
             # 人类通道 = 本体（v1.6 §二）：**无号**。这里不是「少做一步」，
             # 而是「本来就不该有」—— 所以连读库都不读（不 acquire、不查队列）。
@@ -1849,6 +1856,16 @@ class GatewayCore:
                 awakening.session_id, awakening.number or "-", awakening.outcome,
                 session_id, agent,
             )
+            # 🔴 出站身份置位（卡片 TASK-0019 ①）：**真的具现出号数**才置位 ——
+            #    推迟 / 关闭 / 拒绝（没有号数）时身份保持「本体」（无号）。
+            #    置位后，唤醒段内**所有**经投递层出站的消息都自动带
+            #    ``{本体名}·{N}号``（三种 kind 一视同仁，调用点不用各自加）。
+            if awakening.incarnated:
+                _identity = outbound_identity.set_avatar(agent, awakening.number)
+                logger.info(
+                    "GatewayCore: outbound identity set to %r (agent=%s number=%s)",
+                    _identity, agent, awakening.number,
+                )
             return awakening
         except Exception as exc:  # noqa: BLE001 - 治理层失败不阻断业务层
             logger.error(
@@ -1867,7 +1884,12 @@ class GatewayCore:
 
         ⚠️ **交付 ≠ 成功**（术语表 §9）：``failed=True`` 也是交付 —— 异常出口同样
         释放额度（走 C4 的 ``on_session_failed``），否则失败的唤醒永不结束。
+
+        🔴 出站身份也在这里**收束**（卡片 TASK-0019）：唤醒段结束 ⇒ 号数不再属于
+        本进程正在发出的任何消息。放在**最先**（早于 ``awakening is None`` 早退）
+        —— 未登记的会话（人类通道）本就是幂等空操作，但**复位不能是空操作**。
         """
+        outbound_identity.clear()
         if awakening is None:
             return
         try:
@@ -1939,6 +1961,13 @@ class GatewayCore:
                         steer_text=steer_text, steer_provider=steer_provider,
                         interrupt_provider=interrupt_provider,
                     )
+                    # 🔴 出站身份随成果一起交回（卡片 TASK-0019）：唤醒段
+                    #    （``_deliver_avatar_incarnation``）一结束身份就复位，
+                    #    而**牧笛回包在 ``process()`` 返回之后才投**——
+                    #    那一条不能靠「寄存器里还剩着」，要显式带着走
+                    #    （``_on_flute_message`` 用 ``sender=`` 传给投递层）。
+                    if isinstance(result, dict):
+                        result["outbound_identity"] = outbound_identity.current()
                     processed = True
                 finally:
                     # ── ② 交付：唤醒段结束（**失败也是交付** · 术语表 §9）──

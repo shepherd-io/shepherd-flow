@@ -20,7 +20,13 @@ and automatic long-message segmentation.
 飞书回复事件只给 ``parent_id``：登记表是判断「人类引用的那条消息是不是系统消息」的
 唯一依据（人类消息是入站，不经本层 ⇒ 天然不会被登记）。
 
-Design: docs/design/gateway.md, design-message-visual-tiers-v1.0
+**出站身份前缀**（卡片 TASK-0019 ①）：本层同时是**唯一**给出站消息加
+``{本体名}·{N}号`` 的地方（分身有号、本体无号）—— 见
+:mod:`shepherd.gateway.outbound_identity`。加前缀**不改变**正文（自成一行），
+也不参与 ``kind`` ⇒ ``msg_type`` 的形态判定。
+
+Design: docs/design/gateway.md, design-message-visual-tiers-v1.0,
+        design-host-avatar-identity-v2.0
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ import logging
 import re as _re
 from typing import Callable, Optional
 
+from shepherd.gateway import outbound_identity
 from shepherd.gateway.adapter_base import PlatformAdapter, SendResult
 
 logger = logging.getLogger(__name__)
@@ -136,6 +143,7 @@ class DeliveryEngine:
         msg_type: "Optional[str]" = None,
         *,
         kind: str = KIND_RESPONSE,
+        sender: "Optional[str]" = None,
     ) -> list[SendResult]:
         """Deliver a message to *target* via *adapter*.
 
@@ -150,12 +158,28 @@ class DeliveryEngine:
                 框架事件 ⇒ post+md ｜ 工具进度 ⇒ text ｜ 回复 ⇒ 按内容自动。
             msg_type: 旧参数，**仅兼容**（显式给出时优先 —— 供审批卡等
                 非三类形态使用）；新调用方一律用 ``kind``。
+            sender: **出站身份**（``{本体名}·{N}号``）—— ``None``（默认）⇒ 取
+                当前身份寄存器（唤醒段内的出站消息）；传字符串 ⇒ 用这一条
+                （唤醒段**之后**才投的那条，如牧笛回包；``""`` = 本条无身份）。
+                详见 :mod:`shepherd.gateway.outbound_identity`。
 
         Returns:
             A list of ``SendResult``, one per segment sent.
         """
         effective_msg_type = (
             msg_type if msg_type is not None else resolve_msg_type(kind, content)
+        )
+        # 🔴 出站身份前缀 —— **本投递层是唯一加前缀的地方**（设计
+        #    design-host-avatar-identity-v2.0 §「本体无号、分身有号」）。
+        #    顺序：① 形态判定**按原始正文**先做完（前缀不参与形态判定 ⇒ 与改动前
+        #    逐字一致）；② 前缀后加 ⇒ 审计 / 系统消息登记 / 分段看到的都是
+        #    **人类真正收到的那一份**（引用回填才不会指到一份不存在的原文）。
+        #    正文本身**逐字不变**：前缀自成一行（见 outbound_identity.stamp）。
+        #    ⚠️ ``sender=None`` ⇒ **取当前寄存器**（不是「无身份」）：None 是
+        #    「调用方没表态」，而 ``""`` 才是「本条确实无身份（本体）」。
+        content = outbound_identity.stamp(
+            content,
+            outbound_identity.current() if sender is None else sender,
         )
         self._note_kind(kind, effective_msg_type, target, content)
 
