@@ -191,6 +191,53 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
 - **输出规范检查**：`MarkdownCompat` 检测平台不支持的语法并告警（如表格在部分平台会降级为纯文本）
 - **投递记录**：每次投递记录目标、平台消息 ID、结果、耗时与失败原因，供排障
 
+### 8.1 出站唯一出口：工具直发与网关出口同路
+
+- **问题**：`send_message` 工具对 `feishu:` 目标**裸调** `shepherd.feishu.send_message`
+  ⇒ 绕过投递引擎 ⇒ 同一次来回产生的两条消息**出口不同**：工具直发那条**无署名**、
+  **不进 `system_message_log`**（连带破坏「人类引用系统消息 ⇒ 打标」的一致性）。
+- **做法（单一出站路径）**：出口由**网关注入** —— `gateway/run_feishu.py` 调
+  `set_delivery_sink(_tool_feishu_delivery)`；工具的飞书出站只有
+  `tools/send_message.py::_feishu_send_id` 一条路径 ——
+  已接线 ⇒ 走投递层 `_deliver_out_async(chat_id, text, kind=KIND_RESPONSE)`
+  （**同一个** `DeliveryEngine`）；未接线（CLI / 定时进程 / 单测）⇒ 原有直发路径
+  **逐字不变**。
+- **四项与网关出口一致**：署名（出站身份前缀「本体名·N号」）、登记（`system_message_log`）、
+  形态（按 `kind` 判 `post+md` / `text`）、回落（无处可投 ⇒ 告警）。
+- **对外语义不变**：还是发到**同一目标**，只是补上署名与登记。
+- **摘除**：`set_delivery_sink(None)` 即回到原有直发路径（不必回退代码）。
+
+### 8.2 人类落点：`deployment.feishu.allowed_users` 的用途、效果与接续回落链
+
+- **是什么**：`profiles/<id>/profile.yaml` → `deployment.feishu.allowed_users` ——
+  一串**人类 open_id**（可含 `"*"` 通配）；未配 = 空集（可发现的缺失，不用假 id 冒充）。
+- **用途 ①（审批卡操作者白名单）**：`_is_operator_authorized()` ——
+  空集（未配）⇒ **全部放行**（宽容默认，对齐 Hermes）；配置后 ⇒ 仅白名单内（或 `"*"`）可操作审批卡。
+- **用途 ②（接续落点的「人类门牌号」）**：本体侧「结论接续」要把分身的结论送回**人类那条会话**，
+  会话键 = `(user_id, chat_id)`，其中 `user_id` 取 `allowed_users` 的首个 open_id
+  （`_handoff_human_user()`）。只有这样，接续才落回**人类那条**会话，而不是另开一条自说自话的会话。
+- **不配会怎样**：白名单为空 ⇒ 授权仍放行（不阻断）；但接续**取不到人类门牌号**。
+  此前接续因此 **100% 失败**（新功能在现网默认 profile 下「上线即失效」——属**设计缺陷**，
+  不是「让用户去配」）⇒ 现在走**回落链**。
+- **回落链（`_handoff_landing()`，与既有「回落」判据同一纪律：去向必须有，且不得静默）**：
+  1. `allowed_users` **已配** ⇒ **现状不变**：落 `home_channel`（或锚点目标），
+     会话键 = 人类 open_id（落回人类**那条**会话）；
+  2. **未配** ⇒ **回落**到 `deployment.home_channel.feishu_chat_id`
+     （= 该智能体**对人类说话的默认会话**）。接续目标是「**会话**」而不是「@某个 user」
+     ⇒ 会话键取**会话自己的 id**（`user_id = chat_id`）：人类在飞书那边**照样看得见**，
+     且**不伪造**一个不存在的 open_id；
+  3. 回落也**不可用** ⇒ **告警**（`[handoff] ⚠️ 无法接续 … home_channel=未配 …`），
+     **绝不静默** —— 与「哪条结论没交到本体眼前必须可定位」同一纪律。
+- **开关**：`flow.avatar.handoff_channel_fallback`（默认开；消费方 `_handoff_landing` 现读、不缓存）。
+  关掉 ⇒ 只认第 ① 条（回到接线前：未配即告警、不接续），**可单独摘除**。
+- **何时该配**：
+  - 一个 Bot 被**多个人**使用（群聊 / 共享部署），且要限制**谁可以点审批卡** ⇒ **该配**（列授权 open_id，或 `"*"` 全放行）；
+  - 只有一个人用，且 `home_channel` 已指向人类会话 ⇒ **可以不配**（接续自动落 `home_channel`，行为可用）；
+  - 希望接续**精确落回人类那条会话**（而不是默认会话）⇒ **该配**。
+- **日志**：每次接续打一行
+  `[handoff] landing id=… chat=… source=allowed_users|home_channel 回落|无出口 session_key=…`
+  —— 一眼看出这次是靠**白名单**还是靠**回落**落的。
+
 ---
 
 ## 九、代码位置
@@ -208,6 +255,9 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
 - `src/shepherd/gateway/post_loop_guard.py` — 循环后守卫与审计
 - `src/shepherd/gateway/tool_use_enforcer.py` — 工具使用强制
 - `src/shepherd/gateway/markdown_compat.py` — 输出兼容检查
+- `src/shepherd/tools/send_message.py` — 消息工具（飞书出站的**唯一**出口 `_feishu_send_id`；`set_delivery_sink()` 由网关注入出口）
+- `src/shepherd/gateway/system_message_log.py` — 出站登记表（署名「by」与归属「owner」分列）
+- `src/shepherd/gateway/outbound_identity.py` — 出站身份前缀「本体名·N号」的唯一生成处
 
 ---
 
@@ -222,6 +272,12 @@ python3 -m pytest tests/test_gateway_core.py -q
 
 # 接入进程（去重、命令分流、回执降级、超时）
 python3 -m pytest tests/test_run_feishu_ack.py -q
+
+# 出站唯一出口（工具直发 ⇒ 署名 ＋ 登记 ＋ 与网关出口逐字节一致 ＋ 未接线回落直发）
+python3 -m pytest tests/test_tool_outbound_delivery.py -q
+
+# 接续落点回落链（allowed_users 未配 ⇒ 落 home_channel；也不可用 ⇒ 告警；开关可关）
+python3 -m pytest tests/test_avatar_handoff.py -q
 
 # 全量
 python3 -m pytest tests/ -q

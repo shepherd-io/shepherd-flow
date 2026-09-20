@@ -909,27 +909,68 @@ class TestHandoffLayerIsToggleable:
 # ══════════════════════════════════════════════════════════════════════
 
 
-def _real_consume_handoff():
-    """AST 提取 ``run_feishu._consume_handoff`` ＋ 它的两个落点解析器（**真函数**）.
+#: 接续落点回落链用到的**模块级常量**（与函数一起提取 —— 只提函数会 ``NameError``）
+WANTED_HANDOFF_CONSTS = ("_HANDOFF_FALLBACK_FLAG",)
 
-    三个一起取：接续的落点（人类 home channel / 人类门牌号）由那两个解析器决定，
-    只测 ``_consume_handoff`` 而把落点桩掉 = 桩掉了最该验的那一步。
+
+def _real_consume_handoff():
+    """AST 提取 ``run_feishu._consume_handoff`` ＋ 它的落点解析链（**真函数**）.
+
+    四个函数一起取：接续的落点（人类 home channel / 人类门牌号 / **回落链**）
+    由它们决定，只测 ``_consume_handoff`` 而把落点桩掉 = 桩掉了最该验的那一步。
+    ＋ 一个模块级常量（``_HANDOFF_FALLBACK_FLAG``）—— 同一条调用链上的名字
+    必须一起提（否则 ``NameError``，而这正是「只提入口」最容易漏的形态）。
     """
-    wanted = ("_handoff_home_channel", "_handoff_human_user",
+    wanted = ("_handoff_home_channel", "_handoff_human_user", "_handoff_landing",
               "_synthetic_handoff_event", "_consume_handoff")
     tree = ast.parse(RUN_FEISHU_PY.read_text(encoding="utf-8"))
+    consts = [
+        n for n in tree.body
+        if isinstance(n, ast.Assign)
+        and any(getattr(t, "id", "") in WANTED_HANDOFF_CONSTS for t in n.targets)
+    ]
+    got_consts = [getattr(t, "id", "") for n in consts for t in n.targets]
+    assert got_consts == list(WANTED_HANDOFF_CONSTS), \
+        f"run_feishu 里少了接续落点的开关常量：{got_consts}"
     picked = [
         n for n in tree.body
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted
     ]
     assert [n.name for n in picked] == list(wanted), \
         f"run_feishu 里少了接续入口：{[n.name for n in picked]}"
-    module = ast.Module(body=picked, type_ignores=[])
+    module = ast.Module(body=consts + picked, type_ignores=[])
     ast.fix_missing_locations(module)
     ns: dict = {"json": json}
     exec(compile(module, str(RUN_FEISHU_PY), "exec"), ns)
     lineno = [n for n in picked if n.name == "_consume_handoff"][0].lineno
     return ns, ns["_consume_handoff"], lineno
+
+
+def _landing_harness(ns, *, allowed, home=HOME):
+    """把**真** ``_consume_handoff`` 接到桩网关上，返回 ``(processed, ns)``.
+
+    桩只给「真函数取不到的东西」（PROFILE / profile 配置 / allowed_users /
+    ``_run_async`` / ``gateway``）—— **不桩**落点解析链（那正是被测的那一步）。
+    """
+    processed: list[dict] = []
+
+    class _GW:
+        async def process(self, event):
+            processed.append(event)
+            return [{"response": "已接续"}]
+
+    deployment: dict = {}
+    if home:
+        deployment = {"home_channel": {"feishu_chat_id": home}}
+    ns.update({
+        "PROFILE": HOST,
+        "_profile_config": {"deployment": deployment},
+        "_get_allowed_users": lambda: list(allowed),
+        "_run_async": lambda coro, *a, **kw: asyncio.run(coro),
+        "gateway": _GW(),
+    })
+    return processed, ns
+
 
 
 def test_real_consume_glue_hands_the_conclusion_to_this_host_only(env):
@@ -984,3 +1025,123 @@ def test_real_consume_glue_hands_the_conclusion_to_this_host_only(env):
                      waker="flute", did="别的事", result="ok")
     consume(H.lookup_by_scene("flute:other"))
     assert len(processed) == 1, "消费了别的本体的结论（功劳归错本体）"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ④ 接续落点的**回落链**（卡片 TASK-0001 ②）—— 「上线即失效」的修复
+#
+# 现状（实测原文 · 牧羊人两次核查 18:11:42）::
+#
+#     [handoff] consume id=2 owner=… by=…·8号
+#     [handoff] 无法接续 id=2 human=未配 allowed_users target=conversation
+#
+# 根因：``run_feishu._handoff_human_user()`` 读 ``deployment.feishu.allowed_users``
+# —— 现网默认 profile **没配**该字段 ⇒ 永远取不到人类门牌号 ⇒ 接续 **100% 失败**
+# ⇒ 「分身结论自动回流本体」在新功能上线当天就是坏的（仍要人类手动引用）。
+#
+# 裁定（设计评审）：**加代码回退**（不是「让用户去配」）—— 未配 ⇒ 回落到
+# ``deployment.home_channel.feishu_chat_id``（= 该智能体对人类说话的默认会话）；
+# 回落也不可用 ⇒ **告警**（不静默）。可开关：``flow.avatar.handoff_channel_fallback``。
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _set_landing_flag(home: Path, agent: str, value) -> None:
+    """Profile 层改**回落链**开关（与 ``handoff_enabled`` 同文件不同键 ⇒ 合并写）."""
+    path = home / "profiles" / agent / "profile.yaml"
+    data: dict = {}
+    if path.exists():
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    data.setdefault("flow", {}).setdefault("avatar", {})["handoff_channel_fallback"] = value
+    _write_yaml(path, data)
+
+
+def _record(env, scene: str, **kw) -> dict:
+    """写一条**本 profile** 的回注结论（幂等键 = 现场 id）."""
+    H.record_handoff(
+        owner=HOST, by="牧羊人·8号", scene_id=scene, number=8, waker="flute",
+        story_id="story-x", conversation_id="conv-1", message_id="flute-4432",
+        did="复核数据", result="已回", note="分身结束", **kw,
+    )
+    return H.lookup_by_scene(scene)
+
+
+class TestHandoffLandingFallback:
+
+    def test_unset_allowed_users_falls_back_to_home_channel(self, env, capsys):
+        """⭐ ``allowed_users`` 未配 ⇒ 接续**成功**（回落到 home_channel，贴日志）."""
+        ns, consume, lineno = _real_consume_handoff()
+        processed, ns = _landing_harness(ns, allowed=[])
+
+        consume(_record(env, "flute:fallback"))
+
+        out = capsys.readouterr().out
+        assert len(processed) == 1, (
+            "接续仍然失败（回落到 home_channel 没生效）—— 这正是「上线即失效」\n" + out
+        )
+        event = processed[0]["event"]
+        assert event["message"]["chat_id"] == HOME, "没落到 home_channel"
+        assert event["sender"]["sender_id"]["open_id"] == HOME, \
+            "会话键必须是**会话自己**（不伪造一个不存在的 open_id）"
+        text = json.loads(event["message"]["content"])["text"]
+        assert "话题锚点" in text and "story-x" in text, "接续文案丢了话题锚点"
+        assert "[handoff] landing id=" in out and "source=home_channel 回落" in out, \
+            f"回落没有留痕（运维看不到这条走了哪条链）：\n{out}"
+        assert "session_key=chat_scoped" in out
+        print(f"\n[实测] 接续落点回落 = run_feishu.py:{lineno}（AST 取出真函数）")
+        print(f"[实测] 日志原文:\n{out.strip()}")
+        print(f"[实测] 交回管线的入站：chat={event['message']['chat_id']} "
+              f"open_id={event['sender']['sender_id']['open_id']}")
+
+    def test_configured_allowed_users_behaviour_is_unchanged(self, env, capsys):
+        """``allowed_users`` **已配** ⇒ 行为逐字不变（落人类那条会话 ＋ 人类 open_id）."""
+        ns, consume, _ = _real_consume_handoff()
+        processed, ns = _landing_harness(ns, allowed=[HUMAN])
+
+        consume(_record(env, "flute:configured"))
+
+        out = capsys.readouterr().out
+        assert len(processed) == 1
+        event = processed[0]["event"]
+        assert event["message"]["chat_id"] == HOME
+        assert event["sender"]["sender_id"]["open_id"] == HUMAN
+        assert "source=allowed_users" in out and "session_key=human_open_id" in out
+        print(f"\n[实测] 已配 allowed_users（行为不变）:\n{out.strip()}")
+
+    def test_nowhere_to_land_still_alerts(self, env, capsys):
+        """两处都没有（未配 allowed_users ＋ 未配 home_channel）⇒ **告警，不静默**."""
+        ns, consume, _ = _real_consume_handoff()
+        processed, ns = _landing_harness(ns, allowed=[], home="")
+
+        consume(_record(env, "flute:nowhere"))
+
+        out = capsys.readouterr().out
+        assert processed == [], "无处可投却仍交回了管线（投给了一个不存在的会话）"
+        assert "[handoff] 无法接续" in out.replace("⚠️ ", ""), f"没告警：\n{out}"
+        assert "home_channel=未配" in out
+        print(f"\n[实测] 无处可投的告警原文:\n{out.strip()}")
+
+    def test_fallback_is_toggleable_off(self, env, capsys):
+        """关掉回落链 ⇒ **回到接线前**：未配即告警、不接续（可单独摘除）."""
+        _set_landing_flag(env.home, HOST, False)
+        ns, consume, _ = _real_consume_handoff()
+        processed, ns = _landing_harness(ns, allowed=[])
+
+        consume(_record(env, "flute:flagoff"))
+
+        out = capsys.readouterr().out
+        assert processed == [], "开关关掉了仍然走回落链"
+        assert "无法接续" in out, f"关掉后没回到「未配即告警」的接线前形态：\n{out}"
+        assert "source=home_channel 回落" in out or "chat=不可用" in out
+        print(f"\n[实测] 回落链关闭（接线前形态）:\n{out.strip()}")
+
+    def test_flag_defaults_to_on_in_default_config(self, env):
+        """默认值**只写在** ``config_loader.DEFAULT_CONFIG``（单一真源），默认开."""
+        config_loader = __import__("shepherd.config_loader", fromlist=["x"])
+
+        flag = _real_consume_handoff()[0]["_HANDOFF_FALLBACK_FLAG"]
+        assert flag == "flow.avatar.handoff_channel_fallback"
+        assert config_loader.load_feature_flag(flag, agent=HOST) is True
+        node = config_loader.DEFAULT_CONFIG
+        for part in flag.split("."):
+            node = node[part]
+        assert node is True, "默认值没写进 DEFAULT_CONFIG（开关读取会 ValueError）"

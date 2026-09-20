@@ -3,6 +3,17 @@
 Unified messaging tool — use target prefix to route:
   feishu:chat_id → Feishu
   flute:agent_id  → Flute (牧笛)
+
+**飞书出站统一走投递层**（卡片 TASK-0001 ①）：``feishu:`` 目标的出站不再
+裸调 ``shepherd.feishu.send_message`` —— 那条路径**绕过**网关的投递层
+（``gateway.delivery.DeliveryEngine``），于是同一次来回收到的两条消息形态不一：
+工具直发的那条**无署名、不进 ``system_message_log``**（连带破坏「人类引用
+系统消息 ⇒ 打标」的一致性）。现在工具的飞书出站经**网关注入的出站出口**
+（:func:`set_delivery_sink`）走**同一条**路径 ⇒ 署名 / 登记 / 形态 / 回落
+四项与网关出口完全一致。
+
+未注入（CLI / 定时进程 / 单测）⇒ 回落原有直发路径，行为逐字不变
+⇒ 新增层**可摘除**。
 """
 
 from __future__ import annotations
@@ -12,12 +23,91 @@ import os
 import urllib.request
 import urllib.error
 import uuid
-from typing import Any
+from typing import Any, Awaitable, Callable, Optional
 
 from shepherd._feishu_bridge import bridge_to_feishu
 from shepherd.origin import get_origin
 
 FLUTE_ENDPOINT = "http://localhost:8765/api/v1"
+
+# ── 飞书出站统一出口（网关注入）· Injected Feishu egress sink ──────────────
+# 注入方 = 网关零层接线（``gateway/run_feishu.py``）—— 那里才有适配器、
+# 投递引擎与出站身份寄存器。工具自己**不造**第二条出站路径（否则必漏）。
+_delivery_sink: Optional[Callable[[str, str], Awaitable[Any]]] = None
+
+#: 原有「feishu 模块不可用」文案的错误主体（**逐字保持**，见 ``_feishu_out``）
+_NO_FEISHU_MODULE = "feishu module not available"
+
+
+def set_delivery_sink(sink: Optional[Callable[[str, str], Awaitable[Any]]]) -> None:
+    """接线 / 摘除「工具飞书出站走投递层」· Wire (or unwire) the shared egress.
+
+    Args:
+        sink: 异步可调用 ``sink(chat_id, text) -> list[SendResult]``
+            （网关侧传 ``gateway/run_feishu.py`` 的投递入口；``kind`` 由网关
+            侧决定 —— 工具**不认识**投递层的常量，只认识「出口」）。
+            ``None`` ⇒ 摘除接线，回落原有直发路径。
+    """
+    global _delivery_sink
+    _delivery_sink = sink
+
+
+def delivery_sink() -> Optional[Callable[[str, str], Awaitable[Any]]]:
+    """当前飞书出站出口（未接线 ⇒ ``None``）· Current egress sink, if wired."""
+    return _delivery_sink
+
+
+async def _feishu_send_id(chat_id: str, content: str) -> tuple[str, str]:
+    """飞书出站**唯一出口** · The single Feishu egress path of this tool.
+
+    已接线 ⇒ 走投递层（署名 / 登记 / 形态 / 回落四项与网关出口完全一致）；
+    未接线 ⇒ 原有直发路径（逐字不变）。
+
+    Returns:
+        ``(message_id, error)`` —— ``message_id`` 非空即成功。
+    """
+    sink = _delivery_sink
+    if sink is not None:
+        try:
+            results = await sink(chat_id, content)
+        except Exception as exc:  # noqa: BLE001 - 出站失败按「发送失败」回话
+            return "", str(exc)
+        for result in results or []:
+            if getattr(result, "success", False):
+                return getattr(result, "message_id", "") or "", ""
+        error = next(
+            (getattr(r, "error", "") for r in (results or []) if getattr(r, "error", "")),
+            "",
+        )
+        return "", str(error or "delivery failed")
+
+    try:
+        from ..feishu import FeishuError, send_message as _feishu_send
+    except ImportError:
+        return "", "feishu module not available"
+    try:
+        result = await _feishu_send(chat_id, content)
+    except FeishuError as exc:
+        return "", str(exc)
+    except Exception as exc:
+        return "", str(exc)
+    return str(result.get("data", {}).get("message_id", "unknown")), ""
+
+
+async def _feishu_out(chat_id: str, content: str) -> str:
+    """``_feishu_send_id`` 的**工具回话**形态（与改动前**逐字**一致）。
+
+    三条原有文案：成功 ``Message sent successfully. message_id=…``、
+    模块不可用 ``Error: feishu module not available``（只有这一条不带
+    ``Error sending message:`` 前缀 —— 保持原样，别顺手统一）。
+    """
+    msg_id, error = await _feishu_send_id(chat_id, content)
+    if msg_id:
+        return f"Message sent successfully. message_id={msg_id}"
+    if error == _NO_FEISHU_MODULE:
+        return f"Error: {_NO_FEISHU_MODULE}"
+    return f"Error sending message: {error}"
+
 
 # v4.1: Track pending query replies across adapter↔tool boundary.
 # When adapter receives a query from agent X, it adds X here.
@@ -108,17 +198,8 @@ async def _handler(
         return "Error: message is required"
     content = message or text
 
-    try:
-        from ..feishu import send_message as _feishu_send, FeishuError
-        result = await _feishu_send(chat_id, content)
-        msg_id = result.get("data", {}).get("message_id", "unknown")
-        return f"Message sent successfully. message_id={msg_id}"
-    except ImportError:
-        return "Error: feishu module not available"
-    except FeishuError as exc:
-        return f"Error sending message: {exc}"
-    except Exception as exc:
-        return f"Error sending message: {exc}"
+    # 🔴 唯一出口：与网关出站**同一条**投递层路径（卡片 TASK-0001 ①）。
+    return await _feishu_out(chat_id, content)
 
 
 async def _send_to_origin(message: str, flute_type: str, story_id: str) -> str:
@@ -134,15 +215,12 @@ async def _send_to_origin(message: str, flute_type: str, story_id: str) -> str:
 
     if origin.startswith("feishu:"):
         feishu_chat_id = origin.split(":", 1)[1]
-        try:
-            from ..feishu import send_message as _feishu_send, FeishuError
-            result = await _feishu_send(feishu_chat_id, message)
-            msg_id = result.get("data", {}).get("message_id", "unknown")
+        # 回落分支（origin = 飞书会话）同样走**唯一出口**（卡片 TASK-0001 ①）：
+        # 去向不变，只是补上署名 / 登记 / 形态 / 回落四项。
+        msg_id, error = await _feishu_send_id(feishu_chat_id, message)
+        if msg_id:
             return f"Message sent to origin feishu. message_id={msg_id}"
-        except FeishuError as exc:
-            return f"Error sending to origin feishu: {exc}"
-        except Exception as exc:
-            return f"Error sending to origin feishu: {exc}"
+        return f"Error sending to origin feishu: {error}"
 
     if origin.startswith("flute:"):
         agent_id = origin.split(":", 1)[1]
@@ -152,15 +230,10 @@ async def _send_to_origin(message: str, flute_type: str, story_id: str) -> str:
         home = _get_home_channel()
         if not home:
             return "Error: cron origin but no home_channel configured."
-        try:
-            from ..feishu import send_message as _feishu_send, FeishuError
-            result = await _feishu_send(home, message)
-            msg_id = result.get("data", {}).get("message_id", "unknown")
+        msg_id, error = await _feishu_send_id(home, message)
+        if msg_id:
             return f"Message sent to home_channel. message_id={msg_id}"
-        except FeishuError as exc:
-            return f"Error sending to home_channel: {exc}"
-        except Exception as exc:
-            return f"Error sending to home_channel: {exc}"
+        return f"Error sending to home_channel: {error}"
 
     return f"Error: unknown origin '{origin}'."
 

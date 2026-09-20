@@ -452,6 +452,35 @@ set_framework_event_sink(
     lambda chat_id, text: _deliver_out(chat_id, text, kind=KIND_FRAMEWORK_EVENT)
 )
 
+# ── 工具飞书出站 ⇒ 同一条投递层出口 · Route the tool's Feishu egress here ──
+# 卡片 TASK-0001 ①：``tools/send_message.py`` 对 ``feishu:`` 目标曾**裸调**
+# ``shepherd.feishu.send_message`` ⇒ **绕过**投递层 ⇒ 同一次来回收到的两条
+# 消息形态不一（工具直发那条**无署名** ＋ **不进 ``system_message_log``**，
+# 连带破坏「人类引用系统消息 ⇒ 打标」的一致性）。
+# 接线：工具的飞书出站 = ``_deliver_out_async``（**同一** ``DeliveryEngine``、
+# 同一形态判定、同一身份前缀、同一登记表、同一回落）—— 对外语义**不变**
+# （还是发到同一目标），只是补上署名与登记。
+# 🔴 唯一出站路径纪律（本文件 AST 断言见 tests/test_message_visual_tiers.py）
+#    同样适用于这里：本文件**不**直调 ``adapter.send_message``。
+# 摘除 = 调用 ``set_send_message_delivery_sink(None)``（工具自动回到直发路径）。
+from shepherd.tools.send_message import (
+    set_delivery_sink as set_send_message_delivery_sink,
+)
+
+
+async def _tool_feishu_delivery(chat_id: str, text: str):
+    """工具出站（feishu 目标）· Tool egress — **同一条**投递层路径.
+
+    与网关出口的区别只有一处：**调用方是工具**（模型主动发），因此形态按
+    ``response`` 判（回复类，内容自动）—— 与网关把 Agent 回复交给投递层时
+    用的是同一个 kind。``sender`` 不传 ⇒ 投递层取当前出站身份寄存器
+    （唤醒段内的出站消息：**分身有号、本体无号**）。
+    """
+    return await _deliver_out_async(chat_id, text, kind=KIND_RESPONSE)
+
+
+set_send_message_delivery_sink(_tool_feishu_delivery)
+
 # Wire up story_bind callbacks
 from shepherd.tools.story_bind import set_bind_callbacks
 from shepherd.tools.story_flow_bind import (
@@ -3778,9 +3807,55 @@ def _handoff_human_user() -> str:
     为什么用**人类自己的** open_id 当合成入站的 ``user_id``：会话键 =
     ``(user_id, chat_id)`` ⇒ 只有这样，接续才落回**人类那条会话** ——
     这就是「本体回到原话题」在会话层面的含义（不是另开一条自说自话的会话）。
+
+    ⚠️ ``allowed_users`` **未配** ⇒ 返回空串（**可发现的缺失**，别用假 id 冒充）。
+    这时接续靠 :func:`_handoff_landing` 的**回落链**落地（卡片 TASK-0001 ②）。
     """
     users = sorted(u for u in _get_allowed_users() if u and u != "*")
     return users[0] if users else ""
+
+
+#: 接续落点回落链开关（**默认值只写在** ``config_loader.DEFAULT_CONFIG``）
+_HANDOFF_FALLBACK_FLAG = "flow.avatar.handoff_channel_fallback"
+
+
+def _handoff_landing(home: str, human: str, target: dict) -> tuple[str, str]:
+    """接续的**落点会话**与**会话键**（回落链）· Landing chat + session key.
+
+    卡片 TASK-0001 ② 的裁定：``allowed_users`` **未配**时，接续此前 **100%
+    失败** —— ``_handoff_human_user()`` 永远取不到人类门牌号 ⇒ 新功能在现网
+    默认 profile 下「上线即失效」。那是**设计缺陷**，不是「让用户去配」。
+    回落链（与既有「回落」判据同一纪律：**去向**必须有，且**不得静默**）：
+
+      ① ``human`` 非空（``allowed_users`` 已配）⇒ **现状不变**：
+         落 ``home or target``，会话键 = 人类 open_id（落回人类**那条**会话）；
+      ② 未配 ⇒ **回落**到 ``home``（``deployment.home_channel.feishu_chat_id``
+         = 「该智能体对人类说话的默认会话」）。接续目标是「**会话**」而不是
+         「@某个 user」⇒ 会话键取**会话自己的 id**（``user_id = chat_id``）：
+         人类在飞书那边**照样看得见**，且不伪造一个不存在的 open_id；
+      ③ ``home`` 也没有 ⇒ 返回 ``("", "")`` ⇒ 调用方**告警**（不静默）。
+
+    开关 ``flow.avatar.handoff_channel_fallback``（默认开）关掉 ⇒ 只认 ①
+    （回到接线前的形态：未配即告警），**可单独摘除**。
+
+    Returns:
+        ``(chat_id, session_user_id)``；``("", "")`` = 无处可投（需告警）。
+    """
+    if human:
+        return (str(home or (target or {}).get("target") or ""), human)
+    if not home:
+        return ("", "")
+    try:
+        from shepherd.config_loader import load_feature_flag
+
+        if not bool(load_feature_flag(_HANDOFF_FALLBACK_FLAG, agent=PROFILE)):
+            return ("", "")
+    except Exception as exc:  # noqa: BLE001 - 开关坏掉按默认「开」（与既有开关同款）
+        print(
+            f"[handoff] ⚠️ 回落开关读取失败（{_HANDOFF_FALLBACK_FLAG}）⇒ 按默认「开」处理: {exc}",
+            flush=True,
+        )
+    return (str(home), str(home))
 
 
 def _synthetic_handoff_event(user_id: str, chat_id: str, text: str, record: dict) -> dict:
@@ -3822,27 +3897,36 @@ def _consume_handoff(record: dict) -> None:
     target = _handoff_mod.continuation_target(record, home_channel=home)
     text = _handoff_mod.build_continuation(record, home_channel=home)
     user_id = _handoff_human_user()
+    # ── 回落链（卡片 TASK-0001 ②）：allowed_users 未配 ⇒ 落 home_channel ──
+    chat_id, session_user = _handoff_landing(home, user_id, target)
     print(
         f"[handoff] consume id={hid} owner={owner} by={record.get('by')} "
         f"waker={record.get('waker')} anchor={target['kind']}:{target['target'] or '-'} "
         f"({target['reason']})",
         flush=True,
     )
-    if not user_id or not (target["target"] or home):
+    print(
+        f"[handoff] landing id={hid} chat={chat_id or '不可用'} "
+        f"source={'allowed_users' if user_id else ('home_channel 回落' if chat_id else '无出口')} "
+        f"session_key={'human_open_id' if user_id else ('chat_scoped' if chat_id else '-')}",
+        flush=True,
+    )
+    if not chat_id or not session_user:
         # ⚠️ 无处可投 ⇒ **必须告警**（绝不静默）—— 与 TASK-0015 同一纪律：
         #    「哪条结论没交到本体眼前」必须可定位。
         print(
             f"[handoff] ⚠️ 无法接续 id={hid} owner={owner or '-'} "
-            f"human={user_id or '未配 allowed_users'} target={target['kind']} · {target['reason']}",
+            f"human={user_id or '未配 allowed_users'} "
+            f"home_channel={home or '未配'} "
+            f"target={target['kind']} · {target['reason']}",
             flush=True,
         )
         return
 
-    chat_id = home or target["target"]
     try:
         _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
         results = _run_async(
-            gateway.process(_synthetic_handoff_event(user_id, chat_id, text, record)),
+            gateway.process(_synthetic_handoff_event(session_user, chat_id, text, record)),
             timeout=_gw_timeout,
         )
         answered = any(

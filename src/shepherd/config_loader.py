@@ -176,6 +176,17 @@ DEFAULT_CONFIG: dict = {
             #    而不是回退代码（回退本身是高风险动作，见「功能开关规范」）。
             # ⚠️ 与 ``enabled``（治理总开关）**独立**：关它不影响具现/额度/队列。
             "handoff_enabled": True,
+            # ── 接续落点回落链 · Continuation landing fallback（上线保险）──
+            # 🔴 为什么需要：``deployment.feishu.allowed_users`` **未配**时，
+            #    接续落点解析器（``gateway/run_feishu.py::_handoff_human_user``）
+            #    永远取不到人类门牌号 ⇒ 接续 **100% 失败**（「上线即失效」）——
+            #    那是**设计缺陷**，不是「让用户去配」。
+            # 开（默认）⇒ 未配时**回落到** ``deployment.home_channel.feishu_chat_id``
+            #    （会话级落点：接续目标是「会话」而不是「@某个 user」）；
+            #    回落也不可用 ⇒ **告警**（绝不静默）。
+            # 关 ⇒ 回到接线前：只认 ``allowed_users``，未配即告警（不接续）。
+            # 消费方：``gateway/run_feishu.py::_handoff_landing``（现读，不缓存）
+            "handoff_channel_fallback": True,
         },
     },
     # ── 工具默认值 · Tool defaults ──
