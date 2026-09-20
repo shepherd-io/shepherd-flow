@@ -188,6 +188,56 @@ def _inbound_platform(msg) -> str:
     return platform if isinstance(platform, str) else ""
 
 
+# ── 跨平台回落：来源标记 · Cross-platform fallback: source mark ─────────────
+# 卡片 TASK-0015：非本适配器平台的入站（如牧笛 → 飞书网关）不再「只跳过」，
+# 而是**回落到该 profile 的飞书 home channel**（人类看得见的那个聊天）。回落
+# 正文必须**自带来源标记** —— 否则人类收到一条无头消息，不知道它从哪儿来的。
+#
+# ⚠️ 与出站身份前缀（卡片 TASK-0019「本体名·N号」）是**两件事**，都要有：
+#   · 身份前缀 = **发送者身份**（这一条是哪一号在说）—— 投递层唯一生成，不动正文；
+#   · 来源标记 = **来源平台 / 对端**（这一条从哪儿来）—— 正文首行，本模块生成。
+# 两者顺序（实测）：身份前缀自成一行在最上，来源标记紧随其后，正文逐字不变。
+_FALLBACK_MARK = "📨 来自"
+
+#: 平台 → 人类看得懂的名字（回落来源标记用；未知平台照抄平台名）
+_PLATFORM_LABELS = {
+    "flute": "牧笛",
+    "feishu": "飞书",
+    "wechat": "微信",
+    "cli": "CLI",
+}
+
+
+def _flute_peer(msg) -> str:
+    """牧笛对端的 agent_id（回落来源标记用）· Flute peer agent id.
+
+    牧笛帧由 ``flute_adapter`` **原样**放进 ``raw_payload``（``sender`` 字段），
+    桥接成飞书形态后在顶层 ``_flute_original`` 里仍是同一份 ⇒ 两处都认。
+    ``user_id`` 是最后兜底（``flute_adapter.extract_user`` 用同一个字段）。
+    """
+    orig = _flute_original(msg)
+    for key in ("sender", "from", "agent_id"):
+        val = orig.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    uid = getattr(msg, "user_id", "")
+    return uid.strip() if isinstance(uid, str) else ""
+
+
+def _fallback_source_mark(msg) -> str:
+    """回落正文的来源标记 · Source banner for a fallback message.
+
+    ``📨 来自牧笛（来自 shepherd:muyangren）`` —— 平台名 + 对端 agent_id；
+    对端判不出来时退化为 ``📨 来自牧笛``（标记本身绝不因缺字段而消失）。
+    """
+    src = _inbound_platform(msg) or "?"
+    label = _PLATFORM_LABELS.get(src, src)
+    peer = _flute_peer(msg)
+    if peer:
+        return f"{_FALLBACK_MARK}{label}（来自 {peer}）"
+    return f"{_FALLBACK_MARK}{label}"
+
+
 # ── 入站属于哪条通道 · Which channel does this inbound belong to ─────────
 # 依据：设计文档「具现线程模型」§二（**两条平行通道，不交叉**）
 #      + v1.6 §二（长期具现 vs 一次性具现）+ v1.9 §三 **D2**（C4 接线收窄）。
@@ -1637,7 +1687,20 @@ class GatewayCore:
         那条路走 ``send_message._send_to_origin()``，用的是 **origin 里的真实
         ``chat_id``**（``feishu:oc_…``），与本节判据无关、也不受本层跳过影响。
         隐式那一路（拿 ``msg.chat_id`` 直接投）对牧笛通道**没有合法收件人**，
-        投出去只能是 400 —— 所以正确答案是**不投**，而不是「猜一个 chat_id」。
+        投出去只能是 400 —— 所以**原通道**的正确答案是**不投**，而不是「猜一个 chat_id」。
+
+        🔴 **但不是「就这样算了」**（卡片 TASK-0015 · 用户裁定 2026-09-20）：
+        「不投」只解决了 400，人类**仍然看不见**。判据（通道归谁）与去向（人怎么
+        看到）必须**分开**：
+
+            own=True  ⇒ 照旧原通道投（飞书人类 / CLI，逐字不变）
+            own=False ⇒ **不投原通道**（会 400），改投本 profile 的
+                        ``deployment.home_channel.feishu_chat_id``
+                        （:meth:`_deliver_foreign_channel_to_home`），
+                        正文带「来源标记」+ 投递层身份前缀，并留痕
+
+        home_channel 也没配（或本层适配器不是飞书）⇒ 才允许 skip，且**必须告警**
+        （:meth:`_note_fallback_unavailable`）—— 静默的「没发出去」才是真事故。
 
         **fail-open 的口子**（都不投 = 可能丢正文，代价高于多投一次）：
         适配器平台为空/非字符串，或判据自身抛错。由 ``_note_foreign_channel_skip``
@@ -1667,6 +1730,10 @@ class GatewayCore:
         痕里报的必须是**入站真实平台**（:func:`_inbound_platform`）—— 桥接牧笛帧
         自报 ``platform='feishu'``，照它打印会得到「belongs to 'feishu', not 'feishu'」
         这种自相矛盾的行（排查时反而误导）。
+
+        ⚠️ 卡片 TASK-0015 之后，本函数**只在回落也不可用**时被调用
+        （:meth:`_deliver_foreign_channel_to_home`）—— 正常路径是回落到
+        home_channel，那时留下的是 ``fallback …`` 那行痕。
         """
         try:
             src = _inbound_platform(msg) or "?"
@@ -1678,6 +1745,158 @@ class GatewayCore:
             f"platform {src!r}, not {own!r} — caller owns delivery",
             flush=True,
         )
+
+    # ── 跨平台回落 · Cross-platform fallback (卡片 TASK-0015) ────────────
+
+    async def _home_channel_id(self, profile_id: str) -> str:
+        """本 profile 的飞书 home channel · This profile's Feishu home channel.
+
+        取值路径 ``deployment.home_channel.feishu_chat_id`` —— 与 ``/homechannel``
+        命令、系统通知、learning 任务、牧笛桥接读的是**同一处**（单一真源，
+        ``_feishu_bridge._read_profile_home_channel`` 同源）。这里经既有的
+        ``profile_config_loader`` 走（不新辟配置入口、不自己解析 YAML）。
+
+        判不出来（未配 / 读不到 / 值非法）⇒ ``""``，由调用方走「skip + 告警」。
+        **绝不抛**：回落是兜底路径，兜底自己不能再炸主链路。
+        """
+        if not profile_id or not isinstance(profile_id, str):
+            return ""
+        try:
+            cfg = await self._load_config(profile_id)
+        except Exception as exc:  # noqa: BLE001 - 读不到 = 没配
+            logger.debug(
+                "GatewayCore: home-channel probe failed for %r: %s", profile_id, exc
+            )
+            return ""
+        if not isinstance(cfg, dict):
+            return ""
+        deployment = cfg.get("deployment")
+        home = deployment.get("home_channel") if isinstance(deployment, dict) else None
+        chat_id = home.get("feishu_chat_id", "") if isinstance(home, dict) else ""
+        return chat_id.strip() if isinstance(chat_id, str) else ""
+
+    def _note_fallback_unavailable(
+        self, msg: InboundMessage, what: str, profile_id: str, own: str
+    ) -> None:
+        """回落不可用 ⇒ **告警，不得静默** · Warn — never fail silently.
+
+        两种不可用：① 该 profile 没配 ``deployment.home_channel.feishu_chat_id``；
+        ② 本层适配器不是飞书（没有能发飞书 ``chat_id`` 的出口）。
+
+        告警必须能直接看出「**哪条**消息没能送到人眼前」—— 否则这条路径的失败
+        与「静默跳过」毫无区别，而那正是本卡要修的东西。
+        """
+        try:
+            src = _inbound_platform(msg) or "?"
+            mid = getattr(msg, "message_id", "") or "?"
+        except Exception:  # noqa: BLE001 - 告警本身绝不抛
+            src, mid = "?", "?"
+        if own == "feishu":
+            reason = (
+                f"profile {profile_id!r} has no "
+                "deployment.home_channel.feishu_chat_id"
+                if profile_id
+                else "session has no profile id"
+            )
+        else:
+            reason = (
+                f"adapter platform is {own!r}, not 'feishu' — "
+                "cannot reach a Feishu chat"
+            )
+        print(
+            f"[gateway] ⚠️ no home_channel fallback for {what}: {reason} — "
+            f"message {mid!r} (channel {msg.chat_id!r}, platform {src!r}) "
+            f"was NOT delivered to a human",
+            flush=True,
+        )
+
+    async def _deliver_foreign_channel_to_home(
+        self,
+        msg: InboundMessage,
+        profile_id: str,
+        content: str,
+        *,
+        what: str,
+        kind: str,
+    ) -> bool:
+        """跨平台入站的正文 ⇒ **回落到本 profile 的飞书 home channel**（本卡①）.
+
+        背景（用户裁定 · 2026-09-20）：牧笛对端发来的消息，智能体的答话此前
+        「按通道归属跳过」就**没有下文了** —— 400 是没了，**人类却仍然看不见**。
+
+            [gateway] skip agent response delivery: channel 'flute:dm:…'
+                      belongs to platform 'flute', not 'feishu' — caller owns delivery
+
+        ⇒ 判据不变（该通道**不归本层**，拿牧笛 id 当飞书 ``receive_id`` 必 400），
+        但**去向**改成：投到该 profile 的 ``home_channel.feishu_chat_id``（人类在
+        飞书那边真正看得见的聊天）。判据与去向**分开**：判据问「这条通道归谁」，
+        去向答「人怎么看到」。
+
+        复用与不另造：
+
+        - 目标 chat_id 复用 ``deployment.home_channel``（单一真源，见
+          :meth:`_home_channel_id`）；
+        - 发送复用**投递层** ``self.delivery.deliver(self.adapter, …)`` —— 与
+          「网关 → 人类」同一条出口 ⇒ 形态分层、出站身份前缀、系统消息登记、
+          审计全部照旧生效。刻意**不走** ``run_feishu._send_home_channel_text``：
+          那是**进程退出期**的裸 HTTP 例外（无事件循环、无投递层），在管线里用它
+          会**跳过身份前缀**，违反本卡②「身份 + 来源两者都要有」。
+
+        留痕：投出去 ⇒ 一行 ``fallback …``（哪条消息 / 原目标 / 回落点）；
+        投不出去 ⇒ :meth:`_note_fallback_unavailable` 的告警（**不静默**）。
+        本函数**绝不抛** —— 回落失败只记账，不改动主链路结果。
+
+        Returns:
+            ``True`` 表示已投到 home channel；``False`` 表示没投（已留痕/告警）。
+        """
+        if not content:
+            return False
+        try:
+            own = self.adapter.platform_name() or ""
+        except Exception as exc:  # noqa: BLE001 - 判不出平台 ⇒ 回落也没出口
+            logger.debug("GatewayCore: adapter platform probe failed: %s", exc)
+            own = ""
+
+        # home channel 是**飞书** chat id ⇒ 只有飞书适配器发得出去。
+        home = await self._home_channel_id(profile_id) if own == "feishu" else ""
+        if not home:
+            self._note_foreign_channel_skip(msg, what)
+            self._note_fallback_unavailable(msg, what, profile_id, own)
+            return False
+
+        try:
+            src = _inbound_platform(msg) or "?"
+        except Exception:  # noqa: BLE001
+            src = "?"
+        marked = f"{_fallback_source_mark(msg)}\n{content}"
+        try:
+            results = await self.delivery.deliver(
+                self.adapter, home, marked, kind=kind
+            )
+        except Exception as exc:  # noqa: BLE001 - 回落失败不掀翻主链路
+            print(
+                f"[gateway] ⚠️ home_channel fallback failed for {what}: "
+                f"message {getattr(msg, 'message_id', '?')!r} → home_channel "
+                f"{home!r} (profile {profile_id!r}): {exc}",
+                flush=True,
+            )
+            return False
+
+        sent = sum(1 for r in results if getattr(r, "success", False))
+        print(
+            f"[gateway] fallback {what} delivery: message "
+            f"{getattr(msg, 'message_id', '?')!r} was bound for channel "
+            f"{msg.chat_id!r} (platform {src!r}) → home_channel {home!r} "
+            f"(profile {profile_id!r}) — sent {sent}/{len(results)}",
+            flush=True,
+        )
+        if sent == 0:
+            for r in results:
+                logger.warning(
+                    "GatewayCore: home-channel fallback send failed: %s",
+                    getattr(r, "error", ""),
+                )
+        return sent > 0
 
     def set_flow_manifests(self, manifests: list[Any]) -> None:
         """设置本次消息的 FlowManifest 列表（由 run_feishu.py 调用）。
@@ -2001,6 +2220,17 @@ class GatewayCore:
                 self.reporter.response_ready(chars=len(r["response"]))
 
         # ── Gate: extract memories after each response ────
+        # 回执的**回落落点**（卡片 TASK-0015）：记忆闸门 / 审查回执在跨平台入站时
+        # 也要能落到「本 profile 的飞书 home channel」——先取一次会话的 profile_id
+        # （步骤④ 已回填），避免两处各取一遍、口径不一。
+        feedback_profile_id = ""
+        try:
+            feedback_profile_id = (
+                self.session_manager.get_session_profile_id(session_id) or ""
+            )
+        except Exception as exc:  # noqa: BLE001 - 取不到 ⇒ 回落走「未配」告警分支
+            logger.debug("GatewayCore: feedback profile probe failed: %s", exc)
+
         gate_summary = None  # bilingual summary for Feishu feedback
         if self._memory_gate:
             try:
@@ -2056,7 +2286,12 @@ class GatewayCore:
             except Exception as exc:
                 logger.debug("Gate feedback delivery failed (non-critical): %s", exc)
         elif gate_summary:
-            self._note_foreign_channel_skip(msg, "memory-gate feedback")
+            # 跨平台入站 ⇒ 回落到本 profile 的飞书 home channel（卡片 TASK-0015），
+            # 不再「只跳过」把回执丢掉；回落不可用时由该方法告警。
+            await self._deliver_foreign_channel_to_home(
+                msg, feedback_profile_id, gate_summary,
+                what="memory-gate feedback", kind=KIND_TOOL_PROGRESS,
+            )
 
         # ── Review Agent: fork after every N turns ────
         review_summary = None
@@ -2106,7 +2341,11 @@ class GatewayCore:
             except Exception as exc:
                 logger.debug("Review feedback delivery failed (non-critical): %s", exc)
         elif review_summary:
-            self._note_foreign_channel_skip(msg, "review-agent feedback")
+            # 同上（审查回执）：跨平台入站 ⇒ 回落到飞书 home channel。
+            await self._deliver_foreign_channel_to_home(
+                msg, feedback_profile_id, review_summary,
+                what="review-agent feedback", kind=KIND_TOOL_PROGRESS,
+            )
 
         if sealed and self._capacity_manager:
             try:
@@ -2402,7 +2641,14 @@ class GatewayCore:
             # chat_id（dm:…）当飞书 receive_id 必 400（code 230001）；正文由平台
             # 调用方用该平台适配器投（牧笛腿已 await `_deliver_out_async(..., adapter=flute_adapter)`）。
             if not self._adapter_owns_channel(msg):
-                self._note_foreign_channel_skip(msg, "agent response")
+                # 跨平台入站（牧笛 → 飞书网关）：**原通道不投**（牧笛 id 当飞书
+                # receive_id 必 400），改为**回落到本 profile 的飞书 home channel**
+                # —— 人类必须看得见（卡片 TASK-0015）。回落也不可用时才 skip
+                # + 告警（不静默）。
+                await self._deliver_foreign_channel_to_home(
+                    msg, profile_id, result["response"],
+                    what="agent response", kind=KIND_RESPONSE,
+                )
             else:
                 send_results = await self.delivery.deliver(
                     self.adapter, msg.chat_id, result["response"], kind=KIND_RESPONSE
