@@ -530,6 +530,51 @@ def ensure_schema() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_aq_waiting ON avatar_queue(agent, state, id);
         CREATE INDEX IF NOT EXISTS idx_aq_story ON avatar_queue(story_id);
+
+        -- C5 · 回注收件箱 · Handoff inbox（卡片 TASK-0011）
+        -- 依据：用户裁定「分身结束 ⇒ 把相关信息**总结回给本体**；本体也要**清楚知道
+        --   这条消息来自分身**」+ 设计文档「本体身份与号数」§四（悟空类比的关键差异：
+        --   猴毛散去**经验不回传**，我们要**回流**）。
+        -- 🔴 为什么是**持久收件箱**而不是「直接发一条消息」：
+        --   分身的本质就是**可以随时不活着**（设计 §二 理由 2）——「向会话投递」
+        --   要求对方活着且可寻址，而这个前提在分身语义下**根本不成立**。
+        --   所以：**结论落库（保证不丢）+ 本体按锚点消费（保证被处理）**，
+        --   与 ``cron_wake_inbox`` 同构（同一形态、同一服务等级）。
+        -- 归属 / 署名**分列**（卡片 ①）：``owner`` 永远是本体（路由用），
+        --   ``by`` = ``{本体名}·{N}号``（人类辨识用）。
+        -- 话题锚点（卡片 ③）：``story_id`` / ``conversation_id`` / ``message_id``
+        --   —— 本体据此**回到原话题**继续推（接错话题的教训见 story-a7ebb644）。
+        -- 状态三值：未读（``consumed_at IS NULL``）→ 已接续（``consumed_at`` 有值）。
+        --   ``needs_archive`` 三态：NULL = **未判**（不许拿 False 冒充「不用归档」）。
+        CREATE TABLE IF NOT EXISTS avatar_handoff (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner           TEXT NOT NULL DEFAULT '',   -- 本体 agent（归属 · 路由用）
+            by              TEXT NOT NULL DEFAULT '',   -- 署名 {本体名}·{N}号
+            scene_id        TEXT NOT NULL DEFAULT '',   -- 现场 id（唤醒段 · 幂等键）
+            number          INTEGER NOT NULL DEFAULT 0, -- 号数 N
+            waker           TEXT NOT NULL DEFAULT '',   -- thread|cron|delegation|flute
+            source          TEXT NOT NULL DEFAULT '',   -- 唤醒来源标识
+            story_id        TEXT NOT NULL DEFAULT '',   -- 锚点 · 脉络
+            conversation_id TEXT NOT NULL DEFAULT '',   -- 锚点 · 跨体系会话
+            message_id      TEXT NOT NULL DEFAULT '',   -- 锚点 · 原始 msg id
+            channel         TEXT NOT NULL DEFAULT '',   -- 原通道（chat_id）
+            outcome         TEXT NOT NULL DEFAULT '',   -- ok|failed|suspend|timeout|empty
+            failed          INTEGER NOT NULL DEFAULT 0,
+            did             TEXT NOT NULL DEFAULT '',   -- 结论①做了什么
+            result          TEXT NOT NULL DEFAULT '',   -- 结论②结果
+            todo            TEXT NOT NULL DEFAULT '',   -- 结论③待办
+            needs_archive   INTEGER,                    -- 结论④是否需经验归档（NULL=未判）
+            bugs            TEXT NOT NULL DEFAULT '[]', -- 结论⑤是否发现 bug（JSON 数组）
+            summary         TEXT NOT NULL DEFAULT '',   -- 人类可读结论（四要素）
+            metadata        TEXT NOT NULL DEFAULT '{}', -- 机器可读（锚点 + 判定证据）
+            created_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            consumed_at     TEXT,                       -- NULL = 未读（待接续）
+            consumed_by     TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_ah_owner ON avatar_handoff(owner, consumed_at, id);
+        CREATE INDEX IF NOT EXISTS idx_ah_story ON avatar_handoff(story_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ah_scene
+            ON avatar_handoff(scene_id) WHERE scene_id <> '';
     """)
     _ensure_story_content_column(conn)
     _ensure_story_archived_at_column(conn)

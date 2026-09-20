@@ -49,12 +49,35 @@
   牧笛腿的 ``_on_flute_message`` 用 ``_run_async`` **另起线程**跑
   ``gateway.process``，线程局部变量在那里必然丢。
 
+── 归属 ≠ 署名（🔴 卡片 TASK-0011 · 对外登记归本体）· Owner vs byline ──
+
+**两件事必须分开**（用户裁定）::
+
+    归属（owner）  谁能收到回复 / 功劳归谁 / 路由与审计用   ⇒ **永远是本体**（无号）
+    署名（by）    人类第一眼看到的「谁在说」               ⇒ ``本体名·N号``（或空）
+
+  合在一起（把 ``本体名·N号`` 当身份用）会出两个错：
+
+    ① **路由错** —— 按「发起者」路由的回复会被投给一个**带号的地址**
+       （``牧羊人·6号`` 不是任何 agent_id / chat_id）⇒ 回复**悬空**
+       （2026-09-20 事故的根因）
+    ② **认知错** —— 人类会把分身读成「一个独立主体」，而现在这一层是**事实**
+
+  ⇒ 所以本模块从「一个字符串」升级为**两个寄存器**：:func:`owner` 与 :func:`by`。
+    ``stamp()`` 只用 ``by``（展示）；对外**登记**（``system_message_log`` /
+    投递层）用 ``owner``（路由）。两者**不互相推导** —— 绝不从署名里
+    ``split("·")`` 反解归属（那正是把两件事重新粘回去）。
+
 失败语义 · Fail-open:
 
   **展示层绝不因为身份失败而失败**：名/号解析不出来 ⇒ 原样返回正文（只记日志）。
   「查不到」是可发现的缺失，不是静默的错误值。
 
+  ⚠️ 但 **归属（owner）不因署名失败而丢失**：名字查不到 ⇒ ``by=""``（不加前缀、
+  可发现的缺失），``owner`` 仍是本体 —— 「号数查不到」不该把消息变成**无主**的。
+
 Design: ``design-host-avatar-identity-v2.0``（本体身份与号数 · 附录 C）
+        卡片 TASK-0019（署名前缀）· 卡片 TASK-0011（归属归本体）
 """
 
 from __future__ import annotations
@@ -106,35 +129,112 @@ def build_identity(agent: str, number: int) -> str:
 
 
 # ── 当前身份寄存器 · Current-identity register ────────────────────────
-# 只有一个值（A1 单上下文单线程）：要么「某号分身」，要么「本体」（空串）。
-_current: str = ""
+# **两个**值（A1 单上下文单线程），**归属与署名分离**（见模块注释）：
+#   ``_host``    —— **本体** agent id（归属 · 路由用）：进程级事实，网关启动即绑定
+#   ``_byline``  —— **署名** ``{本体名}·{N}号``（展示用）：空串 = 本体（无号）
+_host: str = ""
+_byline: str = ""
 _lock = threading.Lock()
+
+
+def bind_host(agent: str) -> str:
+    """绑定本进程的**本体**（归属 · 路由用）· Bind this process's host agent.
+
+    调用点（都是「这条消息属于哪个本体」已知的地方，不是猜的）：
+
+      - 网关启动：``run_feishu`` 知道自己的 ``PROFILE``
+      - 每条入站：``GatewayCore._wake_avatar_incarnation`` 收到 ``profile_id``
+
+    语义：**归属从此确定**（``本体名·N号`` 永远不会成为归属）——
+    这正是「对外发起者永远是本体」在代码里的落点。
+
+    Args:
+        agent: 本体 agent id（profile id，如 ``muyangren``）；空串 ⇒ 不覆盖已有绑定。
+
+    Returns:
+        生效的归属（本体 agent id）；未绑定过且本次为空 ⇒ ``""``。
+    """
+    global _host
+    name = (agent or "").strip() if isinstance(agent, str) else ""
+    if not name:
+        with _lock:
+            return _host
+    with _lock:
+        _host = name
+        return _host
+
+
+def host() -> str:
+    """本进程绑定的**本体** agent id（未绑定 ⇒ ``""``）· Bound host agent id."""
+    with _lock:
+        return _host
 
 
 def set_avatar(agent: str, number: int) -> str:
     """置位「当前出站身份」为 ``{本体名}·{N}号`` · Set the acting incarnation.
 
+    同时做两件事（**归属与署名一起更新，但含义各自独立**）：
+
+      - 归属 ``_host`` = ``agent``（**本体**，无号）—— 分身是执行手，归属不变
+      - 署名 ``_byline`` = ``本体名·N号``（展示）
+
     Returns:
-        生效的身份标签；构建不出来 ⇒ 空串（同时把寄存器置空 —— **绝不留半成品**）。
+        生效的**署名**；构建不出来 ⇒ 空串（同时把署名置空 —— **绝不留半成品**）。
     """
-    global _current
+    global _byline
     identity = build_identity(agent, number)
+    bind_host(agent)
     with _lock:
-        _current = identity
+        _byline = identity
     return identity
 
 
 def clear() -> None:
-    """复位为**本体**（无号）· Reset to the host (no number)."""
-    global _current
+    """复位**署名**为「本体」（无号）· Reset the byline to the host (no number).
+
+    🔴 **只清署名，不清归属**：唤醒段结束 ⇒ 后面的消息不是那个号发的，
+       但它们**仍然属于同一个本体**。把归属也清掉 = 「消息无主」= 回复又悬空
+       （正是本卡要修的病）。
+    """
+    global _byline
     with _lock:
-        _current = ""
+        _byline = ""
 
 
 def current() -> str:
-    """当前出站身份（空串 = 本体 / 未具现）· Current identity label."""
+    """当前**署名**（空串 = 本体 / 未具现）· Current byline label.
+
+    ⚠️ 这是**展示**值，不是归属 —— 需要「谁能收到回复」请用 :func:`owner`。
+    """
     with _lock:
-        return _current
+        return _byline
+
+
+def by() -> str:
+    """当前**署名**（``本体名·N号``；空串 = 本体）· Current byline.
+
+    与 :func:`current` 同一件事的**自解释名字**（新调用方用这个）。
+    """
+    return current()
+
+
+def owner() -> str:
+    """当前**归属**（永远是本体 agent id）· Routing owner — always the host.
+
+    🔴 **绝不返回带号的署名**：``牧羊人·6号`` 不是任何 agent_id / chat_id，
+       拿它当归属 ⇒ 回复投不出去。归属只有一种取值：本体 agent id。
+
+    Returns:
+        本体 agent id（未绑定 ⇒ ``""`` —— 可发现的缺失，不编造）。
+    """
+    with _lock:
+        return _host
+
+
+def identity() -> dict[str, str]:
+    """结构化身份 ``{"owner": …, "by": …}`` · Structured identity (两种用途分列)."""
+    with _lock:
+        return {"owner": _host, "by": _byline}
 
 
 def stamp(content: str, identity: Any = USE_CURRENT) -> str:

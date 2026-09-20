@@ -743,6 +743,14 @@ gateway = create_gateway(
 # Restore active story bindings after gateway creation (focus survives restart).
 _restore_story_bindings()
 
+# ── 归属绑定（卡片 TASK-0011 ① · 对外发起者永远是本体）────────────────
+# 本进程 = 一个本体（A1 公理）：进程一起来，**归属**就已确定，且**永不带号**。
+# ⇒ 出站登记（system_message_log）记的 owner 从第一条消息起就是它；
+#   署名（``本体名·N号``）由唤醒段临时置位 —— 两者分开，路由永不落空。
+from shepherd.gateway import outbound_identity as _outbound_identity  # noqa: E402
+
+_outbound_identity.bind_host(PROFILE)
+
 
 def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
     """Create a Story and (optionally) phases from a Flow template, return story_id.
@@ -3738,6 +3746,169 @@ if _learning_chat_id:
     )
     _learning_thread.start()
     print(f"[learning] loop started — interval=6h profile={PROFILE}", flush=True)
+
+
+# ── 分身回注消费：本体按锚点接续（卡片 TASK-0011 ③）────────────────────
+# 写方 = ``avatar_wake.deliver``（**任何**进程，三条结束路径都经它）；
+# 读方 = 本体所在的**本进程**（跨进程以数据库为信号面 —— 与 cron 唤醒消费同款）。
+#
+# 🔴 「可触发」的含义：结论落库后**本体被主动触发**去接续原话题 ——
+#    不需要人类先说话。定时触发的活尤其如此：人类视角里**根本没有触发者**
+#    （卡片「风险与边界」2）⇒ 定时任务默认向人类汇报。
+#
+# 🔴 接续必须**按锚点**（story / conversation）：没有锚点的结论只能当新话题
+#    ⇒ 接错话题（教训 story-a7ebb644）。锚点与四类处置写在注入文案里。
+
+def _handoff_home_channel() -> str:
+    """接续/汇报的人类落点 · Human landing spot for continuations.
+
+    单一真源 = ``deployment.home_channel.feishu_chat_id``（与 /homechannel、
+    系统通知、牧笛桥接同源）—— **不另辟配置入口**。
+    """
+    try:
+        home = (_profile_config.get("deployment", {}) or {}).get("home_channel", {}) or {}
+        return str(home.get("feishu_chat_id", "") or "")
+    except Exception:
+        return ""
+
+
+def _handoff_human_user() -> str:
+    """本 profile 的**人类门牌号**（``allowed_users`` 首个）· The human's open_id.
+
+    为什么用**人类自己的** open_id 当合成入站的 ``user_id``：会话键 =
+    ``(user_id, chat_id)`` ⇒ 只有这样，接续才落回**人类那条会话** ——
+    这就是「本体回到原话题」在会话层面的含义（不是另开一条自说自话的会话）。
+    """
+    users = sorted(u for u in _get_allowed_users() if u and u != "*")
+    return users[0] if users else ""
+
+
+def _synthetic_handoff_event(user_id: str, chat_id: str, text: str, record: dict) -> dict:
+    """把回注结论包装成**飞书形态入站**（与真事件同构 ⇒ 同一条管线）.
+
+    为什么复用飞书形态而不是另起一条注入通路：**接续就是一次正常入站** ——
+    同一条管线才有 flow 识别 / 记忆闸门 / 会话焦点 / 投递分层 / 出站身份
+    （另起一条 = 又一份平行实现，必漏）。
+    """
+    return {
+        "event": {
+            "message": {
+                "message_id": f"handoff-{record.get('id') or 0}",
+                "chat_id": chat_id,
+                "chat_type": "p2p",
+                "message_type": "text",
+                "content": json.dumps({"text": text}, ensure_ascii=False),
+            },
+            "sender": {"sender_id": {"open_id": user_id}},
+        }
+    }
+
+
+def _consume_handoff(record: dict) -> None:
+    """宿主处理器：把一条回注结论**按锚点**交回本体管线（认领已由 poller 完成）."""
+    from shepherd.flow import avatar_handoff as _handoff_mod
+
+    hid = record.get("id")
+    owner = str(record.get("owner") or "")
+    # ── 归属判据：只消费**本 profile** 的结论（别人的功劳归别人的本体）──
+    if owner and owner != PROFILE:
+        print(
+            f"[handoff] skip id={hid} owner={owner} ≠ {PROFILE}（跨 profile 由对方进程消费）",
+            flush=True,
+        )
+        return
+
+    home = _handoff_home_channel()
+    target = _handoff_mod.continuation_target(record, home_channel=home)
+    text = _handoff_mod.build_continuation(record, home_channel=home)
+    user_id = _handoff_human_user()
+    print(
+        f"[handoff] consume id={hid} owner={owner} by={record.get('by')} "
+        f"waker={record.get('waker')} anchor={target['kind']}:{target['target'] or '-'} "
+        f"({target['reason']})",
+        flush=True,
+    )
+    if not user_id or not (target["target"] or home):
+        # ⚠️ 无处可投 ⇒ **必须告警**（绝不静默）—— 与 TASK-0015 同一纪律：
+        #    「哪条结论没交到本体眼前」必须可定位。
+        print(
+            f"[handoff] ⚠️ 无法接续 id={hid} owner={owner or '-'} "
+            f"human={user_id or '未配 allowed_users'} target={target['kind']} · {target['reason']}",
+            flush=True,
+        )
+        return
+
+    chat_id = home or target["target"]
+    try:
+        _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
+        results = _run_async(
+            gateway.process(_synthetic_handoff_event(user_id, chat_id, text, record)),
+            timeout=_gw_timeout,
+        )
+        answered = any(
+            (r or {}).get("response") for r in (results or []) if isinstance(r, dict)
+        )
+        print(
+            f"[handoff] 接续完成 id={hid} · 本体{'已' if answered else '未'}产出汇报"
+            f"（目标 {chat_id}）",
+            flush=True,
+        )
+        if not answered:
+            # 接续跑了但没产出 ⇒ 人类看不到下文 —— 明确说出来（不静默）
+            print(
+                f"[handoff] ⚠️ id={hid} 本体未产出可见汇报（人类可能看不到下文）",
+                flush=True,
+            )
+    except Exception as exc:  # noqa: BLE001 - 单条接续失败不拖垮消费循环
+        print(f"[handoff] ⚠️ 接续失败 id={hid}: {exc}", flush=True)
+
+
+def _start_handoff_consumer() -> None:
+    """拉起回注消费循环（后台守护线程 · 由 ``avatar.handoff_poll_interval`` 控速）.
+
+    🔴 **开关（硬约束）**：``flow.avatar.handoff_enabled=false`` ⇒ **不起线程**
+    （连一丝后台活动都没有 —— 「关掉」必须是可验证的，不是「看不见就当他关了」）。
+    """
+    from shepherd.flow import avatar_handoff as _handoff_mod
+
+    if not _handoff_mod.enabled(PROFILE):
+        print(
+            f"[handoff] 回注消费已关闭（{_handoff_mod.CONFIG_FLAG}=false）"
+            f"—— 新增层整体回到接线前 profile={PROFILE}",
+            flush=True,
+        )
+        return
+
+    try:
+        interval = float(
+            ((_profile_config.get("deployment", {}) or {}).get("avatar", {}) or {})
+            .get("handoff_poll_interval", 30)
+        )
+    except Exception:
+        interval = 30.0
+
+    poller = _handoff_mod.HandoffInboxPoller(
+        PROFILE,
+        _consume_handoff,
+        interval=interval,
+        claimer=f"gateway:{PROFILE}",
+    )
+
+    def _loop() -> None:
+        try:
+            asyncio.run(poller.run())
+        except Exception:
+            print("[handoff] consumer thread exited unexpectedly", flush=True)
+
+    threading.Thread(target=_loop, daemon=True, name="handoff-inbox").start()
+    print(
+        f"[handoff] 回注消费已启动 — profile={PROFILE} interval={interval}s "
+        f"未读={_handoff_mod.pending_count(PROFILE)}",
+        flush=True,
+    )
+
+
+_start_handoff_consumer()
 
 # ── Cron scheduler（进程内调度，多实例租约排他）──
 # 开关：profile.yaml 的 deployment.cron_enabled（默认 true，来自 config_loader 内置默认）。

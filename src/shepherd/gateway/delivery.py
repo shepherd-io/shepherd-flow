@@ -223,6 +223,10 @@ class DeliveryEngine:
         不经投递层，天然不会被登记。登记后，入站若 ``parent_id`` 命中这条 ⇒ 说明是
         **人类显式引用系统消息** ⇒ 走带角色标记的引用注入（见卡片 TASK-0020）。
 
+        ② **对外登记归本体**（卡片 TASK-0011）：登记表同时记
+        ``owner``（归属 · 路由用 = **本体**）与 ``by``（署名 = ``本体名·N号``）——
+        两者**分列**，因为署名拿不到回复、归属才拿得到。
+
         旁路语义：平台非飞书（无 ``parent_id`` 概念）/ 无 message_id / 写库失败
         ⇒ 什么都**不做**，绝不影响投递主链路。
         """
@@ -243,7 +247,23 @@ class DeliveryEngine:
                 return
             from shepherd.gateway.system_message_log import record_outbound
 
-            record_outbound(target, ids, kind=kind, text=content or "")
+            # 归属 = 本体（**永远**，见 outbound_identity）｜署名 = {本体名}·N号
+            # ⚠️ 两者独立取值：署名取不到（名字解析失败）时归属**照样**登记 ——
+            #    「号数查不到」不该让这条消息变成**无主**的。
+            # 🔴 **开关（硬约束）**：``flow.avatar.handoff_enabled=false`` ⇒ 归属/署名
+            #    两列留空 ⇒ 登记**回到接线前**的形态（关掉新增层 = 与接线前逐字一致）。
+            owner = by = ""
+            try:
+                from shepherd.flow import avatar_handoff as _handoff_mod
+
+                if _handoff_mod.enabled(outbound_identity.owner()):
+                    owner, by = outbound_identity.owner(), outbound_identity.by()
+            except Exception:  # noqa: BLE001 - 取不到开关按「关」登记，绝不影响投递
+                owner = by = ""
+            record_outbound(
+                target, ids, kind=kind, text=content or "",
+                owner=owner, by=by,
+            )
         except Exception as exc:  # noqa: BLE001 - 登记是旁路，绝不影响投递
             logger.debug("DeliveryEngine: system-message tagging failed: %s", exc)
 

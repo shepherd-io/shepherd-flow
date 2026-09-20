@@ -57,6 +57,38 @@ CREATE INDEX IF NOT EXISTS idx_system_message_log_sent_at
     ON system_message_log(sent_at);
 """
 
+#: 归属 / 署名两列（幂等补列）· owner / by columns added in-place (idempotent).
+#:
+#: 卡片 TASK-0011（对外登记归本体）：登记表从「这条是不是系统消息」扩到
+#: **「这条属于谁 · 署名是谁」**，且**两者分列**：
+#:
+#:   ``owner``  **归属**（路由用）= **本体** agent id（永远是它，见 outbound_identity）
+#:   ``by``     **署名**（展示用）= ``本体名·N号``；空串 = 本体（无号）
+#:
+#: 🔴 为什么分列而不是一列：署名 ``牧羊人·6号`` 拿不到任何回复（不是 agent_id /
+#:    chat_id）。路由按 ``owner`` ⇒ 回复永不悬空；人类按 ``by`` ⇒ 一眼看出几号。
+#:    只有一列时，「按这列路由」与「给人看这列」必然互相打架（这就是原病根）。
+_COLUMN_MIGRATIONS = (
+    ("owner", "ALTER TABLE system_message_log ADD COLUMN owner TEXT NOT NULL DEFAULT ''"),
+    ("by", "ALTER TABLE system_message_log ADD COLUMN by TEXT NOT NULL DEFAULT ''"),
+)
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """幂等补列（旧库自愈）· Idempotent column migration for pre-existing DBs."""
+    try:
+        have = {r[1] for r in conn.execute("PRAGMA table_info(system_message_log)")}
+    except Exception:
+        return
+    for column, ddl in _COLUMN_MIGRATIONS:
+        if column in have:
+            continue
+        try:
+            conn.execute(ddl)
+        except Exception:
+            # 并发补列（另一个进程刚补过）⇒ 忽略；真失败下一轮会再试
+            pass
+
 
 def _db_path(db_path: Optional[str] = None) -> str:
     """解析登记库路径 · Resolve the registry DB path (argument > env > runtime DB)."""
@@ -88,11 +120,17 @@ def _connect(db_path: Optional[str] = None) -> sqlite3.Connection:
     return conn
 
 
+def _ensure(conn: sqlite3.Connection) -> None:
+    """建表 + 补列（幂等）· Create-or-upgrade the registry (idempotent)."""
+    conn.executescript(_SCHEMA)
+    _ensure_columns(conn)
+
+
 def ensure_schema(db_path: Optional[str] = None) -> None:
     """建表（幂等）· Create the registry table if missing."""
     conn = _connect(db_path)
     try:
-        conn.executescript(_SCHEMA)
+        _ensure(conn)
         conn.commit()
     finally:
         conn.close()
@@ -111,6 +149,8 @@ def record_outbound(
     *,
     kind: str = "",
     text: str = "",
+    owner: str = "",
+    by: str = "",
     db_path: Optional[str] = None,
     now: Optional[float] = None,
 ) -> int:
@@ -121,6 +161,9 @@ def record_outbound(
         message_ids: 投递层返回的 ``message_id`` 列表（空的/假的直接忽略）。
         kind: 出站分层（``framework_event`` / ``tool_progress`` / ``response``）。
         text: 出站正文（入库截断到 :data:`SNIPPET_LIMIT`，引用注入时回显）。
+        owner: **归属**（路由用）—— **本体** agent id（``outbound_identity.owner()``）。
+            🔴 永远是本体：分身只是执行手（卡片 TASK-0011）。
+        by: **署名**（展示用）—— ``本体名·N号``；空串 = 本体（无号）。
 
     Returns:
         实际写入行数；任何异常都返回 0（旁路，绝不影响投递）。
@@ -133,11 +176,15 @@ def record_outbound(
     try:
         conn = _connect(db_path)
         try:
-            conn.executescript(_SCHEMA)
+            _ensure(conn)
             conn.executemany(
                 "INSERT OR REPLACE INTO system_message_log"
-                " (message_id, chat_id, kind, snippet, sent_at) VALUES (?, ?, ?, ?, ?)",
-                [(mid, chat_id or "", kind or "", snippet, stamp) for mid in ids],
+                " (message_id, chat_id, kind, snippet, sent_at, owner, by)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (mid, chat_id or "", kind or "", snippet, stamp, owner or "", by or "")
+                    for mid in ids
+                ],
             )
             conn.commit()
         finally:
@@ -164,9 +211,9 @@ def lookup(
     try:
         conn = _connect(db_path)
         try:
-            conn.executescript(_SCHEMA)
+            _ensure(conn)
             row = conn.execute(
-                "SELECT message_id, chat_id, kind, snippet, sent_at"
+                "SELECT message_id, chat_id, kind, snippet, sent_at, owner, by"
                 " FROM system_message_log WHERE message_id = ?",
                 (message_id,),
             ).fetchone()
@@ -186,7 +233,27 @@ def lookup(
         "kind": row["kind"],
         "snippet": row["snippet"],
         "sent_at": sent_at,
+        "owner": row["owner"] or "",
+        "by": row["by"] or "",
     }
+
+
+def ownership_of(
+    message_id: str,
+    *,
+    db_path: Optional[str] = None,
+    now: Optional[float] = None,
+) -> dict[str, str]:
+    """这条系统消息**属于谁 / 署谁的名**（卡片 TASK-0011）· Owner + byline.
+
+    Returns:
+        ``{"owner": 本体 agent id, "by": 署名}``；查不到 ⇒ 两个空串
+        （**可发现的缺失**，调用方据此走「未知」分支，不猜）。
+    """
+    row = lookup(message_id, db_path=db_path, now=now)
+    if row is None:
+        return {"owner": "", "by": ""}
+    return {"owner": row.get("owner") or "", "by": row.get("by") or ""}
 
 
 def is_system_message(
@@ -219,7 +286,7 @@ def prune(
     try:
         conn = _connect(db_path)
         try:
-            conn.executescript(_SCHEMA)
+            _ensure(conn)
             deleted = conn.execute(
                 "DELETE FROM system_message_log WHERE sent_at < ?", (cutoff,)
             ).rowcount or 0
@@ -243,7 +310,7 @@ def count(*, db_path: Optional[str] = None) -> int:
     try:
         conn = _connect(db_path)
         try:
-            conn.executescript(_SCHEMA)
+            _ensure(conn)
             return int(
                 conn.execute("SELECT COUNT(*) AS n FROM system_message_log").fetchone()["n"]
             )

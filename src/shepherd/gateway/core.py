@@ -2027,6 +2027,11 @@ class GatewayCore:
           （长期具现）：不记 incarnation、不占额度、不入队、不发号。
         """
         waker = _system_waker(msg)
+        # 🔴 **归属绑定（卡片 TASK-0011 ① · 对外发起者永远是本体）**：
+        #    ``profile_id`` 是这条入站真正归属的本体（路由/审计用）。
+        #    先绑归属再清署名 ⇒ 后面的出站消息「**有主、无号**」——
+        #    归属**绝不**因为「本条不是分身发的」而丢失（丢了 = 回复又悬空）。
+        outbound_identity.bind_host(agent)
         # 🔴 出站身份复位（每条入站都从**本体**开始 · 卡片 TASK-0019）：
         #    人类通道 ⇒ 无号；系统通道若**没真的具现**（deferred / disabled /
         #    refused）⇒ 也无号。复位放在这里而不是「唤醒成功后」—— 因为
@@ -2094,7 +2099,9 @@ class GatewayCore:
             return None
 
     def _deliver_avatar_incarnation(
-        self, awakening: Any, *, failed: bool = False, note: str = ""
+        self, awakening: Any, *, failed: bool = False, note: str = "",
+        summary: str = "", needs_archive: Any = None, bugs: Any = None,
+        archive_evidence: str = "",
     ) -> None:
         """交付一次唤醒（唤醒段结束）· Deliver the wake — release number & quota.
 
@@ -2107,6 +2114,14 @@ class GatewayCore:
         🔴 出站身份也在这里**收束**（卡片 TASK-0019）：唤醒段结束 ⇒ 号数不再属于
         本进程正在发出的任何消息。放在**最先**（早于 ``awakening is None`` 早退）
         —— 未登记的会话（人类通道）本就是幂等空操作，但**复位不能是空操作**。
+
+        ⚠️ ⚠️ **只清署名，不清归属**（卡片 TASK-0011）：段后那条牧笛回包**仍然
+        属于同一个本体** —— 归属跟署名一起被清掉 = 那条消息**无主** = 回复悬空。
+
+        ➕ **交付即回注**（卡片 TASK-0011 ②）：``summary``（唤醒段成果）与
+        ``needs_archive`` / ``bugs`` / ``archive_evidence`` 一并交给
+        :func:`~shepherd.flow.avatar_wake.deliver` —— 回注在**那边**发生
+        （唯一调用点 = 交付出口，三条结束路径都经它 ⇒ 没有调用方能漏掉）。
         """
         outbound_identity.clear()
         if awakening is None:
@@ -2114,12 +2129,47 @@ class GatewayCore:
         try:
             from shepherd.flow import avatar_wake as avatar_wake
 
-            avatar_wake.deliver(awakening, failed=failed, note=note)
+            avatar_wake.deliver(
+                awakening, failed=failed, note=note, summary=summary,
+                needs_archive=needs_archive, bugs=bugs,
+                archive_evidence=archive_evidence,
+            )
         except Exception as exc:  # noqa: BLE001 - 交付层失败不得抛出（否则额度仍在）
             logger.error(
                 "GatewayCore: avatar deliver wiring failed (scene=%s failed=%s): %s",
                 getattr(awakening, "session_id", "?"), failed, exc,
             )
+
+    def _mark_handoff_verdict(
+        self, awakenings: list[Any], *, needs_archive: Any, evidence: str
+    ) -> None:
+        """交付**之后**才判得出来的结论要素，补写回当时的回注记录 · Late verdict.
+
+        卡片 TASK-0011 结论④「是否需经验归档」的**真正判据只有一处**：
+        记忆闸门（``MemoryGate`` 沉淀了几条）。而闸门在**唤醒段结束之后**才跑 ⇒
+        交付那一刻只能写「未判」（``None``）；证据到了再补写 ——
+        **绝不先写 False**（那等于替本体下了「不用归档」的结论，经验就白丢了）。
+
+        旁路（失败只记日志，绝不影响回执/投递）。
+        """
+        if not awakenings or needs_archive is None:
+            return
+        try:
+            from shepherd.flow import avatar_handoff as avatar_handoff
+
+            for awakening in awakenings:
+                scene_id = str(getattr(awakening, "session_id", "") or "")
+                if not scene_id:
+                    continue
+                record = avatar_handoff.lookup_by_scene(scene_id)
+                if not record:
+                    continue
+                avatar_handoff.set_verdict(
+                    int(record["id"]), needs_archive=needs_archive,
+                    archive_evidence=evidence,
+                )
+        except Exception as exc:  # noqa: BLE001 - 补判是旁路
+            logger.debug("GatewayCore: handoff verdict backfill failed: %s", exc)
 
     async def _run_processing_pipeline(
         self, msg: InboundMessage, user: PlatformUser,
@@ -2137,6 +2187,10 @@ class GatewayCore:
         agent 层（steering + 中断）；不传时全链路与改动前逐字一致。
         """
         results: list[dict[str, Any]] = []
+        # 本次入站真正**交付过**的唤醒（卡片 TASK-0011）：结论④「是否需经验归档」
+        # 要等记忆闸门跑完才判得出来，那时要按现场 id 反查回注记录补写 ⇒ 先收集。
+        # （定义在 try 之外，闸门在那之后才跑。）
+        delivered_awakenings: list[Any] = []
 
         # Set chat context on reporter (for Feishu tool progress)
         if hasattr(self.reporter, 'set_chat_id'):
@@ -2174,6 +2228,7 @@ class GatewayCore:
                 # 接线点 = **具现模块的唤醒入口**（D2）—— 网关只调用，不自造现场。
                 awakening = self._wake_avatar_incarnation(msg, session_id, profile_id)
                 processed = False
+                deliverable = ""
                 try:
                     result = await self._process_for_profile(
                         msg, user, session_id, profile_id,
@@ -2187,15 +2242,24 @@ class GatewayCore:
                     #    （``_on_flute_message`` 用 ``sender=`` 传给投递层）。
                     if isinstance(result, dict):
                         result["outbound_identity"] = outbound_identity.current()
+                        # ➕ 归属一并交回（卡片 TASK-0011 ①）：署名给人类看，
+                        #    归属给路由/登记用 —— 两者不互相推导。
+                        result["outbound_owner"] = outbound_identity.owner()
+                        deliverable = str(result.get("response") or "")
                     processed = True
                 finally:
                     # ── ② 交付：唤醒段结束（**失败也是交付** · 术语表 §9）──
                     # Deliver the wake — the segment ends either way; quota never leaks.
+                    # ➕ 交付即回注（卡片 TASK-0011 ②）：成果随交付一起走，
+                    #    回注在 ``avatar_wake.deliver`` 内部发生（唯一调用点）。
                     self._deliver_avatar_incarnation(
                         awakening,
                         failed=not processed,
                         note="" if processed else "gateway processing failed",
+                        summary=deliverable,
                     )
+                    if awakening is not None:
+                        delivered_awakenings.append(awakening)
                 results.append(result)
         except Exception:
             # 崩溃兜底：处理异常时补存 user 消息，避免消息丢失
@@ -2271,6 +2335,22 @@ class GatewayCore:
                         if gate_result.filtered > 0:
                             parts.append(f"🗑️ 过滤 {gate_result.filtered} · Filtered {gate_result.filtered}")
                         gate_summary = "\n".join(parts)
+                    # ➕ 结论④补判（卡片 TASK-0011）：记忆闸门是「是否需经验归档」的
+                    #    **唯一判据** —— 它刚跑完 ⇒ 现在才有资格替本体回答这一问。
+                    #    沉淀 >0 ⇒ 需要归档（经验确实存在）；0 条 ⇒ 不需要
+                    #    （**有证据的否定**，不是猜）。闸门未跑 ⇒ 保持「未判」。
+                    self._mark_handoff_verdict(
+                        delivered_awakenings,
+                        needs_archive=(
+                            True if gate_result.stored > 0
+                            else False if (gate_result.stored == 0 and gate_result.duplicates == 0)
+                            else None
+                        ),
+                        evidence=(
+                            f"记忆闸门：沉淀 {gate_result.stored} 条 / 重复 "
+                            f"{gate_result.duplicates} 条 / 过滤 {gate_result.filtered} 条"
+                        ),
+                    )
             except Exception as exc:
                 logger.warning("MemoryGate.extract failed for %s: %s", session_id, exc)
 

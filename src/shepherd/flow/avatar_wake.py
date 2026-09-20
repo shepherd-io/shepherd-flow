@@ -600,6 +600,12 @@ def deliver(
     note: str = "",
     promote: bool = True,
     emit: bool = True,
+    summary: str = "",
+    needs_archive: Any = None,
+    bugs: Any = None,
+    archive_evidence: str = "",
+    metadata: Mapping[str, Any] | None = None,
+    on_recovery: bool = False,
 ) -> list[Any]:
     """交付一次唤醒（= 唤醒段结束）· Deliver one wake — the wake segment ends.
 
@@ -619,6 +625,21 @@ def deliver(
       - **一次性 Story**（具现创建 / ``per_run``）→ 归档
       - **循环 Story**（``singleton`` / ``window``）｜**人类创建**｜判不出来 → **不归档**
 
+    ── 回注本体收件箱（C5 · 卡片 TASK-0011）· Handoff ──────────────
+
+    「一次唤醒 → 交付结束」也是**结论回注**的必然触发点（同一条因果链）：
+
+      孙悟空的分身散了就散了；**我们的分身结束要把结论总结回本体**，
+      而且本体要清楚知道这条**来自分身**（谁 / 几号 / 为了哪件事）。
+
+    ⇒ 所以回注写在这里（**唯一调用点**）—— 正常 / 挂起 / 失败**三条路径都经本函数**
+      ⇒ **没有任何调用方能漏掉回注**（「只在成功时回注」= 失败的活静默消失）。
+      结论落 **``avatar_handoff`` 持久收件箱**（不向会话投递：分身**可以随时不活着**，
+      见设计 §二 理由 2），本体按**话题锚点**消费 ⇒ 回复**永不悬空**。
+
+    🔴 回注失败**绝不影响**交付（收尾不得让业务再变形一次），但**记 ERROR 不静默** ——
+      结论丢了是**可发现的缺失**。
+
     两条路径（都是现成接口，**不新造**）:
 
       - ``failed=True`` → C4 :func:`avatar_lifecycle.on_session_failed`
@@ -635,6 +656,15 @@ def deliver(
         note: 人类可读缘由（进日志 / 信号）
         promote: 是否拉起队列头（**默认 True = 活性规则**）
         emit: 是否写信号（挂起告警 / 提升 knock）
+        summary: **唤醒段产出的成果**（正文）—— 结论②的「已产出」与交付物摘要取自它
+        needs_archive: 结论④「是否需经验归档」—— **三态**：``None`` = 交付这一刻
+            **还判不出来**（补判见 :func:`shepherd.flow.avatar_handoff.set_verdict`）；
+            **不得**用 ``False`` 冒充「不用归档」
+        bugs: 结论⑤「是否发现 bug」—— 问题清单（``None`` = 未报）
+        archive_evidence: 归档判定的证据（进结论④的括号）
+        metadata: 附加机器可读事实（进收件箱而不进人类文案）
+        on_recovery: 本次交付是否为**启动自检回收**孤儿具现（结论要如实说明
+            「这是框架回收，不是分身干的活」）
 
     Returns:
         被结束的具现的 C3 ``EndOutcome`` 列表（无记录 → 空列表）。**永不抛异常。**
@@ -686,6 +716,19 @@ def deliver(
     # 永不抛；判据与执行见 flow/db.py，本模块只补齐「是否循环 Story」这一个输入。
     archived = _auto_archive_delivered_story(story_id)
 
+    # ── 回注本体收件箱（C5 · 卡片 TASK-0011）：**交付即回注，一条都不能漏** ──
+    # 放**最后**（归档已判完 ⇒ 「Story 是否了结」这个结论要素已经确定）。
+    # 🔴 三条结束路径（正常 / 挂起 / 失败）都经本函数 ⇒ 这里就是「强制」的落点：
+    #    没有任何调用方**有机会**漏掉回注（漏 = 那颗猴毛的经验蒸发）。
+    # ⚠️ 失败**绝不影响**交付结果（收尾不得让业务再变形一次），但内部会记 ERROR。
+    _record_handoff_best_effort(
+        awakening,
+        failed=failed, mode=mode, reason=reason, note=note, archived=archived,
+        summary=summary, needs_archive=needs_archive, bugs=bugs,
+        archive_evidence=archive_evidence, metadata=metadata,
+        on_recovery=on_recovery,
+    )
+
     logger.info(
         "交付 · deliver: scene=%s waker=%s failed=%s ended=%s mode=%s reason=%s "
         "story=%s archived=%s",
@@ -699,3 +742,43 @@ def deliver(
         archived or "-",
     )
     return list(ended or [])
+
+
+def _record_handoff_best_effort(
+    awakening: WakeResult | str,
+    *,
+    failed: bool,
+    mode: str,
+    reason: str,
+    note: str,
+    archived: str,
+    summary: str,
+    needs_archive: Any,
+    bugs: Any,
+    archive_evidence: str,
+    metadata: Mapping[str, Any] | None,
+    on_recovery: bool,
+) -> int:
+    """回注本体收件箱（**旁路**：任何失败都不得影响交付）· Best-effort handoff.
+
+    独立成函数只为把「交付逻辑」与「回注旁路」分开读：交付是主链路，
+    回注是结论层 —— 结论层坏了，交付该成功还是成功（但**不静默**）。
+    """
+    try:
+        from . import avatar_handoff as _handoff
+
+        return _handoff.record_from_delivery(
+            awakening,
+            failed=failed, mode=mode, reason=reason, note=note,
+            summary_text=summary, needs_archive=needs_archive, bugs=bugs,
+            archive_evidence=archive_evidence, archived=archived,
+            metadata=metadata, on_recovery=on_recovery,
+        )
+    except Exception as exc:  # noqa: BLE001 - 收尾失败不得让业务再变形一次
+        logger.error(
+            "回注本体收件箱失败（交付已发生）· handoff failed (scene=%s): %s — "
+            "结论未回流，需人工介入",
+            getattr(awakening, "session_id", awakening if isinstance(awakening, str) else "?"),
+            exc,
+        )
+        return 0
