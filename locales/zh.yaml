@@ -134,6 +134,24 @@ error:
 warning:
   issue: "警告: {message}"
 commands:
+  # /help · 指令清单（由 gateway/commands.py 的注册表生成，不手写）
+  help:
+    header: "📖 可用指令（共 {count} 条）"
+    footer: "💡 直接发送指令即可；带参数的指令用空格分隔参数。"
+    human_only: "· 人类专属"
+    group_general: "通用"
+    group_session: "会话"
+    group_story: "需求"
+    group_settings: "设置"
+    desc_help: "查看这份指令清单"
+    desc_new: "结束当前会话，开始一个新的"
+    desc_restart: "重启网关（当前任务会被中断）"
+    desc_stop: "中断正在执行的任务"
+    desc_cancel: "中断正在执行的任务（停止的别名）"
+    desc_continue: "查看活跃的需求；带需求编号则恢复或重新打开它"
+    desc_archive: "归档需求（默认归档当前会话焦点）"
+    desc_tools: "开关工具调用进度显示"
+    desc_homechannel: "把当前会话设为系统消息的投递目标"
   new_session: "🌱 新会话已开始～"
   new_session_model: "- 模型：{model}"
   new_session_provider: "- 提供商：{provider}"

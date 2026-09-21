@@ -134,6 +134,24 @@ error:
 warning:
   issue: "Warning: {message}"
 commands:
+  # /help · command listing (generated from the registry in gateway/commands.py)
+  help:
+    header: "📖 Available commands ({count})"
+    footer: "💡 Just send a command; separate its arguments with a space."
+    human_only: "· human only"
+    group_general: "General"
+    group_session: "Session"
+    group_story: "Story"
+    group_settings: "Settings"
+    desc_help: "Show this command list"
+    desc_new: "End the current session and start a new one"
+    desc_restart: "Restart the gateway (the running task is interrupted)"
+    desc_stop: "Interrupt the task that is currently running"
+    desc_cancel: "Interrupt the running task (alias of stop)"
+    desc_continue: "List active stories; with an id, resume or reopen that story"
+    desc_archive: "Archive a story (defaults to the current session focus)"
+    desc_tools: "Toggle the tool-call progress display"
+    desc_homechannel: "Set this chat as the delivery target for system messages"
   new_session: "🌱 New session started~"
   new_session_model: "- Model: {model}"
   new_session_provider: "- Provider: {provider}"

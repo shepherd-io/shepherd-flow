@@ -77,6 +77,7 @@ from shepherd.gateway.core import (
     END_REASON_STORY_SWITCH,
 )
 from shepherd.gateway.status import StatusReporter
+from shepherd.gateway.commands import render_help as _render_help
 from shepherd.gateway.status import set_framework_event_sink
 from shepherd.memory_backend import ImprintBackend
 from shepherd.context.builder import ContextBuilder
@@ -2862,6 +2863,12 @@ def _stop_msg_worker() -> None:
         pass
 
 
+#: ``/help`` 指令开关 · Toggle for the ``/help`` command.
+#: 关掉 = 退回「没有 /help」的旧行为（消息继续走 Flow Enforcer + agent 循环）。
+#: 连同本常量、下面那个分支、``gateway/commands.py`` 与注册表守卫测试一起摘除即完全还原。
+_HELP_COMMAND_ENABLED = True
+
+
 def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> None:
     """后台串行处理单条飞书消息 · Process one Feishu message in background worker.
 
@@ -3105,6 +3112,14 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             _profile_config.setdefault("deployment", {}).setdefault("home_channel", {})["feishu_chat_id"] = chat_id
             _deliver_out(chat_id, reporter.locales.t("commands.home_channel_set", chat_id=chat_id), kind=KIND_RESPONSE)
             print(f"[homechannel] set to {chat_id} for profile {PROFILE}", flush=True)
+        _mark_processed(message_id)
+        return
+
+    # ── /help: 指令清单（**从注册表生成**，不手写）· Command listing ──
+    # 唯一真源 = gateway/commands.py:COMMANDS；新增 /xxx 分支必须同时登记
+    # （守卫测试 tests/test_command_registry.py 双向校验源码 <-> 注册表）。
+    if _HELP_COMMAND_ENABLED and text.strip() == "/help":
+        _deliver_out(chat_id, _render_help(reporter.locales.t), kind=KIND_RESPONSE)
         _mark_processed(message_id)
         return
 
