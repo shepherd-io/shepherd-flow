@@ -4,6 +4,7 @@ Design: docs/design/session-and-memory.md
 """
 
 from .gate import MemoryGate, GateCandidate, GateResult
+from .prefilter import ImprintPrefilter, PrefilterDecision, PrefilterStats
 from .capacity import CapacityManager
 from .profile_builder import ProfileBuilder, ProfileCurator, CuratorResult, ProfileTrait
 from .signal_store import ContextSignal
@@ -15,6 +16,9 @@ __all__ = [
     "MemoryGate",
     "GateCandidate",
     "GateResult",
+    "ImprintPrefilter",
+    "PrefilterDecision",
+    "PrefilterStats",
     "CapacityManager",
     "ProfileBuilder",
     "ProfileCurator",

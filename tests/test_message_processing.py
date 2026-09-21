@@ -406,6 +406,10 @@ class TestMemoryGateExtract:
         result = await gate.extract(
             session_id="s_002",
             messages=[
+                # 规则前置筛（零 LLM）要求会话至少两轮、且带显式信号才过门；
+                # 本用例测的是「去重」，故补一轮记忆指令让会话过门。
+                {"role": "user", "content": "记住：我一直用 Python"},
+                {"role": "assistant", "content": "Noted!"},
                 {"role": "user", "content": "I still like Python"},
                 {"role": "assistant", "content": "Python is still great!"},
             ],
