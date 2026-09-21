@@ -11,10 +11,14 @@ Runs every LEARNING_INTERVAL_HOURS (default 6).  On each tick:
   1. CuratorReflector.reflect() → analyze sessions + skills
   2. SkillAutoCreator.scan() → detect repeated patterns
   3. Send bilingual summary to Feishu via adapter (only if substantive)
+  3.5 Queue the **conclusion items** (contradiction / stale / suggestion) into the
+      review-insight inbox — the agent itself reads them back into its context
+      (``gateway/review_insight_inbox.py`` ⇒ ``run_feishu`` 注入通道 ⇒ Top N)
 
 This is the "💡 学习复盘 · Learning Review" that users see.
 
-复盘时钟与「实质内容」口径见 docs/design/learning-loop.md 6.1。
+复盘时钟与「实质内容」口径见 docs/design/learning-loop.md 6.1；
+结论回注（只回注 Top N）见 docs/design/learning-loop.md 6.2。
 """
 
 from __future__ import annotations
@@ -294,6 +298,7 @@ async def run_learning_loop(
     profile_id: str = "",
     interval_hours: int = LEARNING_INTERVAL_HOURS,
     new_session_threshold: int = NEW_SESSION_THRESHOLD,
+    store_insights: bool = True,
 ) -> None:
     """Background coroutine — never returns. Runs curator + skill creator periodically.
 
@@ -306,6 +311,8 @@ async def run_learning_loop(
         interval_hours: How often to run (default 6h).
         new_session_threshold: 触发阈值 —— 有新会话 ≥ 该值才复盘（默认 3；
             ``<= 0`` 表示关掉这一层、回到「有新会话就复盘」）。
+        store_insights: 把**结论条目**写入复盘结论收件箱（供回注上下文）。
+            缺省开；关掉 = 回到接线前（不写收件箱，模型上下文不受影响）。
     """
     if backend is None:
         logger.warning("Learning loop: no backend, skipping")
@@ -466,6 +473,33 @@ async def run_learning_loop(
 
             parts: list[str] = stat_parts + insight_parts if insight_parts else []
 
+            # ── Step 3.5: 结论条目 ⇒ 复盘结论收件箱（供**回注上下文**）──────
+            # 复盘产物此前**只发飞书给人看** ⇒ 智能体自己拿不到任何一条结论
+            # （「复盘修好了也不会变聪明」）。这里把**结论性条目**（矛盾 / 过时 /
+            # 建议）落进收件箱，由入站侧取走 **Top N** 并回注进模型上下文
+            # （``gateway/review_insight_inbox.py`` ⇒ ``run_feishu`` 既有注入通道）。
+            # 🔴 只放结论，不放指标（会话数 / 平均轮次是数字，不是结论）；一批条数
+            #    有界，回注上限由入站侧决定 —— **超出部分不进上下文**。
+            # 旁路：写失败只记日志，绝不影响复盘与消息主链路。
+            if store_insights:
+                _conclusions = review_conclusion_items(curator_report)
+                if _conclusions:
+                    try:
+                        from shepherd.gateway.review_insight_inbox import deliver
+
+                        _queued_id = deliver(
+                            profile_id,
+                            _conclusions,
+                            source=_insight_source(curator_report),
+                        )
+                        if _queued_id:
+                            logger.info(
+                                "Review conclusions queued: %d items (row=%s) profile=%s",
+                                len(_conclusions), _queued_id, profile_id,
+                            )
+                    except Exception as exc:
+                        logger.warning("Review conclusion queue failed: %s", exc)
+
             # Only send if there's substantive output
             if parts:
                 title = "💡 学习复盘 · Learning Review\n"
@@ -536,3 +570,72 @@ def _count_new_sessions() -> int:
         return 0
     finally:
         conn.close()
+
+
+# ═══════════════════════════════════════════════════════════
+# 复盘结论抽取 · Conclusion items（供回注上下文）
+# ═══════════════════════════════════════════════════════════
+# 回注到模型上下文的只有**结论性条目**：矛盾 / 过时 / 建议。
+# 指标（会话数 / 平均轮次 / 技能正常数）**不**回注 —— 它们是数字不是结论，
+# 塞进上下文只会污染并稀释注意力（卡片约束：不得把整份报告塞进上下文）。
+# 落库条数由收件箱统一有界（``review_insight_inbox.MAX_ITEMS``），
+# **回注条数**另由入站侧的 Top N 决定 —— 两者是两件事，超出回注上限的部分
+# 留在收件箱里（留痕可查），不进上下文。
+
+
+def review_conclusion_items(report, *, limit: int = 0) -> list[dict]:
+    """抽取**结论性条目**（矛盾 / 过时 / 建议）· Conclusion items to re-inject.
+
+    Args:
+        report: ``ReflectionReport``（``None`` ⇒ 空列表）。
+        limit: 本地条数上限（``0`` = 不在此处截断，由收件箱统一有界）。
+
+    Returns:
+        ``[{"kind": "contradiction", "count": n}, {"kind": "stale", "count": n},
+        {"kind": "suggestion", "text": s}, …]``。
+        顺序即优先级：**矛盾**（记忆正确性）> **过时**（内容时效）> **建议**（改进动作）。
+    """
+    if report is None:
+        return []
+    items: list[dict] = []
+
+    try:
+        contradictions = int(getattr(report, "contradictions_detected", 0) or 0)
+    except (TypeError, ValueError):
+        contradictions = 0
+    if contradictions > 0:
+        items.append({"kind": "contradiction", "count": contradictions})
+
+    try:
+        stale = int(getattr(report, "stale_items", 0) or 0)
+    except (TypeError, ValueError):
+        stale = 0
+    if stale > 0:
+        items.append({"kind": "stale", "count": stale})
+
+    for suggestion in list(getattr(report, "suggestions", None) or []):
+        text = str(suggestion or "").strip()
+        if text:
+            items.append({"kind": "suggestion", "text": text})
+
+    if limit and int(limit) > 0:
+        items = items[: int(limit)]
+    return items
+
+
+def _insight_source(report) -> str:
+    """结论来源标注（复盘周期 + 生成时刻）· Source stamp for the audit trail.
+
+    留痕要求「来源必须可查」：它既写进收件箱行（``source`` 列），也随注入块
+    一起回显给模型（脚注），事后能回答「这条结论是哪一轮复盘的产物」。
+    """
+    if report is None:
+        return ""
+    parts: list[str] = []
+    for attr in ("period", "generated_at"):
+        value = str(getattr(report, attr, "") or "").strip()
+        if attr == "generated_at":
+            value = value[:19]
+        if value:
+            parts.append(value)
+    return " · ".join(parts)[:120]

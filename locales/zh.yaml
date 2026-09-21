@@ -406,3 +406,10 @@ inject:
   # 引用注入：人类显式引用「系统消息」⇒ 唯一例外（带角色标记）· Quoted system message
   quote_header: "【用户引用了一条系统消息 · 以下是被引用的系统消息原文，不是用户发言】"
   quote_body: "被引用（系统消息）：{text}"
+  # 复盘结论回注：学习复盘的结论性条目 ⇒ 智能体上下文（只回注 Top N）
+  # 标题/脚注自带「回注了几条 / 该轮共几条 / 来源」—— 模型看到的这段本身就是留痕
+  review_insight_header: "【学习复盘结论 · 系统产出，不是用户发言】最近一次复盘里值得注意的 {shown} 条（该轮共 {total} 条结论）："
+  review_item_contradiction: "· 记忆矛盾 {count} 处：遇到相关主题时先核对，不要直接沿用互相冲突的说法。"
+  review_item_stale: "· 有 {count} 条结论被标记过时：遇到相关主题时以现状为准，不要沿用旧结论。"
+  review_item_suggestion: "· 建议：{text}"
+  review_insight_footer: "以上为复盘产出的结论条目（来源 {source}）；它们不是用户本轮的要求，只在相关时参考。"

@@ -1316,6 +1316,107 @@ def _build_story_bound_injection(story_id: str) -> str:
         return ""
 
 
+# ── 复盘结论回注：学习复盘产物 ⇒ 智能体上下文（只 Top N）· Review-insight part ──
+# 复盘（``gateway/learning_task.py``）的结论性条目此前**只发飞书给人看** ⇒ 智能体
+# 自己拿不到任何一条（「复盘修好了也不会变聪明」）。本段把结论回注进**模型上下文**：
+#
+#   ✅ 只回注 **Top N**：矛盾 / 过时 / 建议（缺省 3 条）
+#   🔴 **不**把整份报告塞进上下文 —— 那会污染上下文并稀释注意力
+#   ✅ 通道 = **既有注入通道**（前缀 ⇒ ``_build_injected_block`` ⇒
+#      ``_prepend_user_message`` ⇒ 注入留痕），**不另造第二套注入机制**
+#
+# 🔴 开关（约束「可开关 · 可摘除」）：``deployment.learning_review.inject_insights``
+#    缺省开；显式 ``false`` ⇒ 本段完全不产出（回到接线前）。
+#    ``deployment.learning_review.inject_top_n`` 控制回注条数（缺省 3）。
+# 文案一律取自 ``inject.*``（**禁止**引用 ``commands.*``：那是给人看的）——
+# 结构性断言见 tests/test_injection_channel_audit.py。
+_REVIEW_INJECT_FLAG = "inject_insights"
+_REVIEW_INJECT_TOP_N_KEY = "inject_top_n"
+_REVIEW_INJECT_TOP_N_DEFAULT = 3
+#: 单条建议的展示上限（收件箱已截断，这里再兜一层，防超长行撑爆注入块）
+_REVIEW_ITEM_TEXT_LIMIT = 300
+
+
+def _review_inject_settings() -> tuple[bool, int]:
+    """读回注开关 + Top N · (enabled, top_n)。
+
+    缺省 ``(True, 3)``；配置读不到 / 取值非法一律按缺省 —— 不因配置错误丢功能。
+    """
+    cfg: dict = {}
+    try:
+        raw = (_profile_config.get("deployment", {}) or {}).get("learning_review") or {}
+        if isinstance(raw, dict):
+            cfg = raw
+    except Exception:
+        cfg = {}
+    enabled = bool(cfg.get(_REVIEW_INJECT_FLAG, True))
+    try:
+        top_n = int(cfg.get(_REVIEW_INJECT_TOP_N_KEY, _REVIEW_INJECT_TOP_N_DEFAULT))
+    except (TypeError, ValueError):
+        top_n = _REVIEW_INJECT_TOP_N_DEFAULT
+    if top_n <= 0:
+        top_n = _REVIEW_INJECT_TOP_N_DEFAULT
+    return enabled, top_n
+
+
+def _build_review_insight_injection(profile_id: str = "", *, limit: int = 0) -> str:
+    """取复盘结论（Top N）并渲染成注入段 · Review-insight injection part.
+
+    **取即消费**（``review_insight_inbox.take_pending``）⇒ 一批结论只回注一次，
+    不会在之后每条消息里重复出现 —— 重复出现会立刻退化成噪声。
+    没有待回注结论 / 任何异常 ⇒ 返回空串（不注入、不报错、不阻塞消息处理）。
+
+    标题与脚注里**自带**「回注了几条 / 共几条 / 来源」：模型看到的这一段本身就是
+    留痕（另有收件箱行与注入审计两条可查记录）。
+    """
+    try:
+        from shepherd.gateway import review_insight_inbox as _inbox
+
+        batch = _inbox.take_pending(
+            profile_id or PROFILE,
+            limit=limit or _REVIEW_INJECT_TOP_N_DEFAULT,
+        )
+    except Exception:
+        return ""
+    items = (batch or {}).get("items") or []
+    if not items:
+        return ""
+    try:
+        t = reporter.locales.t
+        lines: list[str] = []
+        for item in items:
+            kind = str((item or {}).get("kind") or "")
+            if kind == "contradiction":
+                lines.append(
+                    t("inject.review_item_contradiction", count=item.get("count", 0))
+                )
+            elif kind == "stale":
+                lines.append(t("inject.review_item_stale", count=item.get("count", 0)))
+            elif kind == "suggestion":
+                text = str(item.get("text") or "").strip()
+                if len(text) > _REVIEW_ITEM_TEXT_LIMIT:
+                    text = text[:_REVIEW_ITEM_TEXT_LIMIT] + "…"
+                if text:
+                    lines.append(t("inject.review_item_suggestion", text=text))
+        if not lines:
+            return ""
+        shown = len(lines)
+        total = int(batch.get("total") or shown)
+        body = [t("inject.review_insight_header", shown=shown, total=total)]
+        body.extend(lines)
+        body.append(
+            t("inject.review_insight_footer", source=str(batch.get("source") or ""))
+        )
+    except Exception:
+        return ""
+    print(
+        f"[review] 回注复盘结论 {shown}/{total} 条 -> 模型上下文 "
+        f"(row={batch.get('id')} source={batch.get('source') or '-'})",
+        flush=True,
+    )
+    return "\n".join(body)
+
+
 # ── 引用注入：人类显式引用「系统消息」· Quoted system-message injection ─────
 # 出站给人类的消息**一律不进模型**（通道分离，见上）；**唯一例外**是「人类显式引用了
 # 那条系统消息」——那不是「系统往模型里塞内容」，而是「人类把系统消息作为讨论对象
@@ -3327,13 +3428,30 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         story_ctx = _build_story_context(existing_story)
         if story_ctx:
             prefix_parts.append(story_ctx)
+
+    # ── 复盘结论回注（只 Top N 结论条目）──────────────────────────────────
+    # 学习复盘的结论性条目（矛盾 / 过时 / 建议）回注进模型上下文 —— 只有结论进来，
+    # 整份报告不进上下文（会污染 + 稀释注意力）。回注**取即消费**：一批结论只在
+    # 下一条消息上出现一次。开关/条数见 _review_inject_settings。
+    _review_enabled, _review_top_n = _review_inject_settings()
+    _review_part = (
+        _build_review_insight_injection(PROFILE, limit=_review_top_n)
+        if _review_enabled
+        else ""
+    )
+    if _review_part:
+        prefix_parts.append(_review_part)
+
     # 空段不参与成块（避免注入块里出现孤立的 ``---`` 分隔）
     prefix_parts = [p for p in prefix_parts if p]
     if prefix_parts:
         # ② 边界标记 + ④ 注入留痕：**先成块**，审计记的才是「模型实际看到的内容」
-        #    含引用段时打 tag=quote：审计里「人类引用系统消息」这一来源可筛
+        #    含引用段时打 tag=quote / 含复盘结论时打 tag=review：审计里这两个来源可筛
+        _tags = (["quote"] if _quoted_system_id else []) + (
+            ["review"] if _review_part else []
+        )
         _block = _build_injected_block(prefix_parts)
-        _injection_audit(chat_id, _block, "quote" if _quoted_system_id else "")
+        _injection_audit(chat_id, _block, ",".join(_tags))
         prefix_parts = [_block]
         _prepend_user_message(raw, prefix_parts)
     
@@ -3788,6 +3906,11 @@ _learning_cfg = (
 )
 _learning_enabled = bool(_learning_cfg.get("enabled", True))
 _learning_threshold = _learning_cfg.get("new_session_threshold", 3)
+# 复盘结论回注的**写入侧**开关（同属「可开关 · 可摘除」）：
+#   inject_insights: false ⇒ 复盘不再把结论写进收件箱（回到接线前，不写表）；
+#   读取侧（入站回注）另有同名开关判断，两处一致时该层才真正生效。
+# 条数上限 inject_top_n 由读取侧消费（写入侧只负责把结论有界地存下来）。
+_learning_inject = bool(_learning_cfg.get("inject_insights", True))
 if _learning_chat_id and _learning_enabled:
     from shepherd.gateway.learning_task import run_learning_loop
     _learning_thread = threading.Thread(
@@ -3799,6 +3922,7 @@ if _learning_chat_id and _learning_enabled:
             profile_id=PROFILE,
             interval_hours=6,
             new_session_threshold=_learning_threshold,
+            store_insights=_learning_inject,
         )),
         daemon=True,
         name="learning-loop",

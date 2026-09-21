@@ -402,3 +402,11 @@ inject:
   # Quoted system message: the human explicitly quoted a system message (the single exception)
   quote_header: "[The user quoted a system message - the quoted system message text is below; this is NOT the user speaking]"
   quote_body: "Quoted (system message): {text}"
+  # Review conclusions: the conclusion items of the learning review, re-injected into the
+  # agent context (Top N only). Header/footer carry how many were injected, how many the
+  # round produced, and the source - the injected text itself is the audit trail.
+  review_insight_header: "[LEARNING REVIEW CONCLUSIONS - produced by the system, NOT the user speaking] {shown} item(s) worth your attention from the latest review ({total} conclusion(s) in that round):"
+  review_item_contradiction: "- {count} memory contradiction(s): when a related topic comes up, verify before relying on either claim."
+  review_item_stale: "- {count} conclusion(s) flagged stale: when a related topic comes up, trust the current state instead of the old conclusion."
+  review_item_suggestion: "- Suggestion: {text}"
+  review_insight_footer: "The above are conclusions produced by the learning review (source {source}); they are NOT this turn's user request - consult them only when relevant."

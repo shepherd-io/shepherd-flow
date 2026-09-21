@@ -6,6 +6,7 @@ import importlib
 
 import pytest
 
+from shepherd.gateway import review_insight_inbox as ri
 from shepherd.tools.registry import ToolRegistry
 
 
@@ -60,6 +61,23 @@ def _isolate_system_message_db(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "SHEPHERD_SYSTEM_MESSAGE_DB_PATH",
         str(tmp_path / "system-messages-test" / "runtime.db"),
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_review_insight_db(tmp_path, monkeypatch):
+    """Point the gateway **review-insight inbox** at a temp file so tests never
+    queue review conclusions into the production ``~/.shepherd/data/runtime.db``.
+
+    Why this is autouse: the learning-review loop (``learning_task``) writes its
+    conclusion items into that inbox whenever a review round runs, and the inbox
+    falls back to the runtime DB when unset — a test that drives the loop would
+    otherwise leave rows in the live instance database.
+    """
+    monkeypatch.setenv(
+        ri.ENV_DB_PATH,
+        str(tmp_path / "review-insight-test" / "runtime.db"),
     )
     yield
 

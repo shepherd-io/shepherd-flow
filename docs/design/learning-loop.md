@@ -147,6 +147,72 @@
 
 ---
 
+### 6.2 结论回注：让智能体自己也拿到复盘结论
+
+**问题**：复盘产出的是**一份报告**，此前它只作为一条飞书消息发给人看。智能体自己
+一条结论也拿不到 —— 于是「复盘修好了也不会变聪明」：修好的复盘只改善给人看的文字，
+不改善智能体下一次的判断。
+
+**做法**：把报告里的**结论性条目**回注进**智能体自己的上下文**。
+
+```
+复盘（每 6h）── 结论条目 ──▶ 复盘结论收件箱 ──▶ 下一条入站消息的上下文
+   写方：learning_task                 读方：run_feishu（取即消费 · 只 Top N）
+```
+
+四条设计约束（都与「回注不是倒垃圾」有关）：
+
+1. **只回注结论，不回注指标。** 回注的只有三类**结论**——记忆矛盾 / 标记过时 /
+   改进建议；会话数、平均轮次、技能正常数这些**数字**一条都不进上下文。指标每轮
+   都在变，回注它们只是把统计行搬进上下文，稀释注意力。
+2. **只回注 Top N（缺省 3）。** 超出部分**不进上下文**：注入段标题里写明
+   「回注了几条 / 该轮共几条」，被截断这件事本身是可见的；被截断的条目留在
+   收件箱行里（留痕），不会消失。
+3. **回注走既有注入通道。** 复用 `_build_injected_block` ⇒ `_prepend_user_message`
+   （user 消息前缀强通道，带「这不是用户发言」的边界标记）⇒ 注入审计
+   （`decision_audit`，tag 含 `review`）。**不另造第二套注入机制**：通道只有一条，
+   模型才永远分得清「系统说的」与「用户说的」。
+4. **取即消费。** 一批结论**只回注一次**，不会在之后每条消息里重复出现；两次复盘
+   之间没人说话时只回注**最近一批**（更早的批次标记为未回注，留痕可查）。
+
+**留痕**（「注入什么 / 多少条 / 来源」必须可查）：四层
+
+- 注入段**原文**：落注入审计（`prompt_injection`，`context_snapshot` 即模型实际看到的块）
+- 收件箱行（`review_insight_inbox` 表）：`items_json`（该轮全部结论）、
+  `shown_count`（实际回注几条）、`source`（复盘周期 + 生成时刻）、
+  `consumed_at`（何时回注）
+- 进程日志：`[review] 回注复盘结论 N/M 条 -> 模型上下文 (row=… source=…)`
+- 注入段脚注：来源回显给模型
+
+**开关（可开关 · 可摘除）**：
+
+```yaml
+deployment:
+  learning_review:
+    enabled: false            # 整块学习复盘（含回注）关掉
+    inject_insights: false    # 只关「结论回注」这一层：不写收件箱、不产出注入段
+    inject_top_n: 3           # 回注条数上限（缺省 3）
+```
+
+关掉 `inject_insights` ⇒ 回到接线前：收件箱不写、上下文里没有任何回注段，
+其余流程逐字不变。`inject_top_n` 只影响**回注侧**的截断，写入侧始终有界落库
+（`review_insight_inbox.MAX_ITEMS`）—— 截断与留痕是两件事。
+
+**旁路纪律**：收件箱读写失败、配置读不到、库不可用 ⇒ 一律静默（不注入、不报错），
+绝不影响复盘与消息处理主链路。收件箱与 `system_message_log` 同款：建表自愈、
+TTL（7 天）+ 容量（500 行）有界。
+
+**边界标记**：回注段落在注入块**内部**，因此自动获得既有边界标记
+（`inject.marker_open` / `inject.marker_close`）与通道说明（`inject.channel_note`）——
+模型据此知道这段是系统产出的上下文，不是用户本轮的要求。注入段自己的标题也重申一次
+（「系统产出，不是用户发言」），脚注再说明「不是用户本轮的要求，只在相关时参考」。
+
+**为什么持久在 DB 而不是进程内存**：网关会重启（见 6.1 的同一教训）。复盘跑完到
+人类下一条消息之间可能隔着重启 —— 结论落库才回注得出去。这同时让「结论回注」
+在复盘被拆成独立进程时（P3 方向）依然成立：跨进程以数据库为信号面。
+
+---
+
 ## 七、关键决策
 
 | 决策 | 理由 |
@@ -168,7 +234,8 @@
 - `src/shepherd/learning/conflict_detector.py` — 记忆冲突检测与解决
 - `src/shepherd/learning/skill_autocreator.py` — 执行轨迹扫描与技能生成
 - `src/shepherd/learning/curator_reflector.py` — 会话复盘与有效性评估
-- `src/shepherd/gateway/learning_task.py` — 周期触发、复盘时钟（持久化）、产物门控
+- `src/shepherd/gateway/learning_task.py` — 周期触发、复盘时钟（持久化）、产物门控、结论抽取
+- `src/shepherd/gateway/review_insight_inbox.py` — 复盘结论收件箱（结论 ⇒ 上下文的中转 + 留痕）
 - `src/shepherd/learning/contradiction_detector.py` — 跨视角矛盾检测
 - `src/shepherd/memory_backend.py` — 记忆存储（事实与轨迹的数据源）
 - `src/shepherd/skills/` — 生成技能的落盘位置
@@ -187,11 +254,17 @@ python3 -m pytest tests/test_learning_review_clock.py -q
 # 复盘触发判据：有新会话 ≥ 3 才复盘 / 最多 6h 一次 / 无会话不跑
 python3 -m pytest tests/test_learning_review_trigger.py -q
 
+# 结论回注：复盘结论 ⇒ 上下文（Top N / 边界标记 / 留痕 / 可开关）
+python3 -m pytest tests/test_review_insight_injection.py -q
+
+# 通道分离（注入 → 模型 与 出站 → 人类 的文案键不得相交）
+python3 -m pytest tests/test_injection_channel_audit.py -q
+
 # 全量
 python3 -m pytest tests/ -q
 ```
 
-手工路径：写入两条互相冲突的事实 → 检测器应报冲突、裁决器应按置信度/来源给出结论；构造一段重复的工具组合轨迹 → 自举器应产出候选技能且默认标为 L3、来源为生成。
+手工路径：写入两条互相冲突的事实 → 检测器应报冲突、裁决器应按置信度/来源给出结论；构造一段重复的工具组合轨迹 → 自举器应产出候选技能且默认标为 L3、来源为生成；把一条结论条目投进复盘结论收件箱 → 下一条入站消息的注入块里应能看到它（且只回注 Top N 条、只在有结论时出现）。
 
 ---
 
