@@ -294,6 +294,21 @@ def _parse_args():
         help="打印代码地图 compact 摘要（模块名 → 一行职责，不写文件）",
     )
 
+    # soul subcommand — 框架内置 SOUL 的**只读**查看入口
+    # 「人能看，改不了」：写保护在 security/self_guard.py（souls/*.md = 铁底线），
+    # 本入口只有 list / show —— 没有任何写入形态。
+    soul_parser = subparsers.add_parser(
+        "soul", help="Framework SOUL viewer (read-only) — 框架内置 SOUL 只读查看"
+    )
+    soul_sub = soul_parser.add_subparsers(dest="soul_action")
+    soul_sub.add_parser("list", help="列出框架内置 SOUL · List framework SOULs")
+    soul_show = soul_sub.add_parser("show", help="打印一份框架 SOUL · Print one SOUL")
+    soul_show.add_argument("name", help="SOUL 名（不含扩展名）· SOUL name without extension")
+    soul_show.add_argument(
+        "--lang", default="zh", choices=["zh", "en"],
+        help="语言：zh（默认）或 en（英文镜像缺失时回落中文）",
+    )
+
     return p.parse_args()
 
 
@@ -728,6 +743,46 @@ def _handle_project(args) -> int:
     return 2
 
 
+def _handle_soul(args) -> int:
+    """框架内置 SOUL 只读查看 · Read-only view over framework SOULs.
+
+    只有 list / show 两个形态 —— 修改一律由人经 git 落地（见 soul_registry）。
+    """
+    from .soul_registry import (
+        framework_soul_path,
+        list_framework_souls,
+        read_framework_soul,
+    )
+
+    action = getattr(args, "soul_action", None)
+    if action == "show":
+        name = args.name
+        path = framework_soul_path(name, language=args.lang)
+        if not path:
+            print(f"未找到框架 SOUL · framework SOUL not found: {name}", file=sys.stderr)
+            return 1
+        print(f"# {path}  [read-only · 只读]\n")
+        print(read_framework_soul(name, language=args.lang))
+        return 0
+
+    if action in (None, "list"):
+        souls = list_framework_souls()
+        if not souls:
+            print("（无框架 SOUL · no framework SOULs）")
+            return 0
+        print("框架内置 SOUL（只读 · read-only）:")
+        for item in souls:
+            mirror = "zh+en" if item["has_en"] else "zh"
+            print(
+                f"  {item['name']:<16} [{mirror}] "
+                f"{item['chars']} chars (en {item['chars_en']})  {item['path']}"
+            )
+        return 0
+
+    print(f"未知 soul 动作 · unknown soul action: {action!r}", file=sys.stderr)
+    return 2
+
+
 def _handle_subcommand(args) -> int | None:
     """Handle subcommands that don't need the agent event loop.
 
@@ -747,6 +802,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_cron(args)
     if args.command == "project":
         return _handle_project(args)
+    if args.command == "soul":
+        return _handle_soul(args)
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli

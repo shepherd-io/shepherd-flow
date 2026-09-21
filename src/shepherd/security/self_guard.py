@@ -236,6 +236,14 @@ class SelfIdentity:
           - audit_db_path()              审计库（SHEPHERD_AUDIT_DB_PATH 或
                                           ~/.shepherd/data/audit.db——用运行时解析，勿硬编码）。
                                          文件级语义统一：即便未来 audit.db 移出 data 仍受保护。
+          - <framework_root>/souls/*.md  框架内置 SOUL（v2.4，见下）
+
+        v2.4 框架 SOUL 只读（2026-09-22）：``souls/`` 是**框架人格层** —— 由 git
+        管理、用户不可编辑、任何人只读可查看。它此前**不在任何保护范围**（``souls/``
+        位于仓库根，不在 ``src/`` 之下），于是工具层可以随意改写。
+        刻印／复盘改为**独立执行体**后，这两份 SOUL 就是它们的全部人格定义 ⇒
+        若可被改写，智能体就能改自己的刻印人格 ⇒ **记忆偏见污染**（卡片硬约束）。
+        处置与凭据同级：**铁底线 deny**（含 platform-admin）—— 修改只能由人经 git 落地。
         """
         home = get_shepherd_home()
         return [
@@ -243,6 +251,7 @@ class SelfIdentity:
             os.path.join(home, "feishu-reg.json"),
             os.path.join(home, "shared.env"),
             audit_db_path(),
+            os.path.join(get_framework_root(), "souls", "*.md"),
         ]
 
     @classmethod
