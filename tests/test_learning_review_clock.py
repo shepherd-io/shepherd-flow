@@ -8,6 +8,10 @@
    （insight：技能 / 矛盾 / 过时 / 建议 / 候选）才发，且 stat 行一并展示。
 ③ **`avg_turns` 走真实口径** —— `messages` 表 `role='user'` 行数按会话取平均，
    不再写死 0.0（写入点一直在 `messages`，此前缺的是读取点）。
+
+注：循环侧另有**触发判据**（有新会话 ≥ 3 且距上次复盘 ≥ 一个周期才跑）——
+本文件里「要走完整轮次」的用例都造 ≥3 个新会话，以免被触发判据挡住；
+触发判据本身的定向测试见 `tests/test_learning_review_trigger.py`。
 """
 
 from __future__ import annotations
@@ -325,7 +329,9 @@ class TestReviewClockInLoop:
     ):
         """🔴 重启后到点 ⇒ 立刻跑，而不是再等 6h；跑完时钟前进。"""
         _seed_tick(runtime_db, "agent-a", datetime.now() - timedelta(hours=INTERVAL_HOURS, minutes=1))
-        _add_session(runtime_db, "s-due")  # 有 1 个新会话 ⇒ 走完整个循环
+        # ≥ 触发阈值（3）的新会话 ⇒ 触发判据放行，走完整个循环
+        for sid in ("s-due-1", "s-due-2", "s-due-3"):
+            _add_session(runtime_db, sid)
         stub_report["report"] = ReflectionReport(
             profile_id="agent-a",
             session_patterns=SessionPattern(total_sessions=1, avg_turns=2.0),
@@ -369,7 +375,10 @@ class TestSubstantiveGate:
     ):
         """🔴 只有「会话 N 次, 平均 X 轮/次」⇒ **不发**（定时噪音的根源）。"""
         _seed_tick(runtime_db, "agent-a", datetime.now() - timedelta(hours=INTERVAL_HOURS, minutes=1))
-        _add_session(runtime_db, "s-quiet")
+        # 造满触发阈值：本用例要证的是**产物门控**（只有统计行不发），
+        # 不是触发判据 —— 别让阈值把用例挡在门外。
+        for sid in ("s-quiet-1", "s-quiet-2", "s-quiet-3"):
+            _add_session(runtime_db, sid)
         stub_report["report"] = ReflectionReport(
             profile_id="agent-a",
             session_patterns=SessionPattern(total_sessions=3, avg_turns=2.0),
@@ -390,7 +399,9 @@ class TestSubstantiveGate:
     ):
         """🔴 有产出 ⇒ 必须发；且每条见解 + 统计行都在正文里（不吞）。"""
         _seed_tick(runtime_db, "agent-a", datetime.now() - timedelta(hours=INTERVAL_HOURS, minutes=1))
-        _add_session(runtime_db, "s-loud")
+        # 同上：先过触发判据（≥3 个新会话），才轮得到产物门控
+        for sid in ("s-loud-1", "s-loud-2", "s-loud-3"):
+            _add_session(runtime_db, sid)
         stub_report["report"] = ReflectionReport(
             profile_id="agent-a",
             session_patterns=SessionPattern(total_sessions=3, avg_turns=2.0),

@@ -4,6 +4,10 @@ Runs every LEARNING_INTERVAL_HOURS (default 6).  On each tick:
   -0. Wait until due — the clock is **persisted in the DB**, so a Gateway
       restart does NOT reset it to zero (see ``seconds_until_due``)
   0. Check sessions table for new sessions since last review
+  0.5 Apply the **trigger criterion** — a review round only runs when there are
+      at least ``NEW_SESSION_THRESHOLD`` (3) new sessions, and never more often
+      than once per interval (6h).  Below the threshold ⇒ skip this tick without
+      running anything or sending anything (see ``decide_review``)
   1. CuratorReflector.reflect() → analyze sessions + skills
   2. SkillAutoCreator.scan() → detect repeated patterns
   3. Send bilingual summary to Feishu via adapter (only if substantive)
@@ -20,12 +24,30 @@ import json
 import logging
 import os
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 LEARNING_INTERVAL_HOURS = 6  # 每 6 小时复盘一次 · Review every 6 hours
+
+# ── 复盘触发判据 · Trigger criteria ──────────────────────────────────────
+# 复盘是「周期 × 阈值」共同决定的后台任务，不是「到点必跑」：
+#   ① **有新会话 ≥ NEW_SESSION_THRESHOLD** ⇒ 才值得复盘。1-2 条会话撑不起一整轮
+#      分析：白跑一遍模型、产出多半就是那条不变的统计行（用户眼里的定时噪音）
+#   ② **两次复盘之间至少隔一个 interval**（默认 6h）⇒ 最多 6h 一次，会话密集时
+#      不会过度触发
+#   ③ **无新会话 ⇒ 不跑、不发**（沉默即无事，见 docs/design/learning-loop.md 6.1）
+# 判定与副作用分开（``decide_review`` 是纯函数），既能单测每个分支，也能拿真实
+# 数据直接跑 —— 不启动服务、不发任何消息。
+NEW_SESSION_THRESHOLD = 3
+
+# 触发判定结果里的原因值 · reason codes（日志与测试共用，避免手写字面量）
+TRIGGER_TRIGGERED = "triggered"
+TRIGGER_NO_SESSIONS = "no-new-sessions"
+TRIGGER_BELOW_THRESHOLD = "below-threshold"
+TRIGGER_THROTTLED = "throttled"
 RUNTIME_DB_PATH = os.path.expanduser(
     os.environ.get("SHEPHERD_RUNTIME_DB_PATH", "~/.shepherd/data/runtime.db")
 )
@@ -169,6 +191,100 @@ def seconds_until_due(
     return min(remaining, interval_seconds)
 
 
+# ═══════════════════════════════════════════════════════════
+# 触发判据 · Trigger criterion（纯函数：不读库、不发消息）
+# ═══════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True)
+class ReviewDecision:
+    """一轮复盘的触发判定 · Outcome of the trigger criterion."""
+
+    should_run: bool                            # True = 跑这一轮（发不发仍由产物门控决定）
+    reason: str                                 # 命中/跳过原因，见 TRIGGER_* 常量
+    new_sessions: int                           # 自上次整理以来的新会话数
+    threshold: int                              # 生效阈值（0 = 阈值层被关掉，回到旧行为）
+    seconds_since_last_review: Optional[float]   # 距上次复盘多少秒（None = 从未复盘过）
+
+
+def _normalize_threshold(value) -> int:
+    """阈值规范化：``<= 0`` / 非法值 ⇒ 0，表示**这一层被关掉**（回到旧行为）。
+
+    这是新增层的「可摘除」开关：
+    ``deployment.learning_review.new_session_threshold: 1``（或 ``0``）即可让
+    判据退回「有新会话就复盘」；其余两条（时钟节流 / 无会话不跑）不受影响。
+    """
+    try:
+        threshold = int(value)
+    except (TypeError, ValueError):
+        return NEW_SESSION_THRESHOLD
+    return threshold if threshold > 0 else 0
+
+
+def decide_review(
+    new_session_count: int,
+    last_review_at: Optional[datetime],
+    *,
+    threshold: int = NEW_SESSION_THRESHOLD,
+    interval_seconds: float = LEARNING_INTERVAL_HOURS * 3600,
+    now: Optional[datetime] = None,
+) -> ReviewDecision:
+    """触发判据 · Trigger criterion —— 复盘该不该跑。
+
+    判据按顺序判定（顺序即优先级）：
+
+    1. **无新会话** ⇒ 不跑（``no-new-sessions``）—— 没有素材，沉默即无事
+    2. **新会话数 < 阈值**（默认 3）⇒ 不跑（``below-threshold``）—— 攒着，留给后面的轮次
+    3. **距上次复盘 < 一个 interval**（默认 6h）⇒ 不跑（``throttled``）—— 最多 6h 一次
+    4. 其余 ⇒ 跑（``triggered``）
+
+    ``last_review_at`` 用**持久化的复盘时钟**（``load_last_review_at``，重启不重置）。
+    ``None``（从未复盘过）不触发节流 —— 首次运行「先等满一个 interval」的节流语义
+    由外层（``seconds_until_due`` 的睡眠）保证，与既有行为一致。
+    """
+    effective = _normalize_threshold(threshold)
+    now = now or datetime.now()
+    elapsed = (
+        None if last_review_at is None else (now - last_review_at).total_seconds()
+    )
+
+    if new_session_count <= 0:
+        return ReviewDecision(False, TRIGGER_NO_SESSIONS, 0, effective, elapsed)
+    if effective > 0 and new_session_count < effective:
+        return ReviewDecision(
+            False, TRIGGER_BELOW_THRESHOLD, new_session_count, effective, elapsed
+        )
+    if elapsed is not None and elapsed < float(interval_seconds):
+        return ReviewDecision(
+            False, TRIGGER_THROTTLED, new_session_count, effective, elapsed
+        )
+    return ReviewDecision(
+        True, TRIGGER_TRIGGERED, new_session_count, effective, elapsed
+    )
+
+
+def should_review_now(
+    profile_id: str,
+    new_session_count: int,
+    *,
+    threshold: int = NEW_SESSION_THRESHOLD,
+    interval_seconds: float = LEARNING_INTERVAL_HOURS * 3600,
+    now: Optional[datetime] = None,
+) -> ReviewDecision:
+    """把**持久化时钟**接进纯判据（外部调用方/测试的入口）。
+
+    节流用的「上次复盘时间」来自 DB（``load_last_review_at``）而不是进程内存 ——
+    所以「最多 6h 一次」在重启后仍然成立。
+    """
+    return decide_review(
+        new_session_count,
+        load_last_review_at(profile_id),
+        threshold=threshold,
+        interval_seconds=interval_seconds,
+        now=now,
+    )
+
+
 async def run_learning_loop(
     adapter,
     chat_id: str,
@@ -177,6 +293,7 @@ async def run_learning_loop(
     skills_dir: str = "",
     profile_id: str = "",
     interval_hours: int = LEARNING_INTERVAL_HOURS,
+    new_session_threshold: int = NEW_SESSION_THRESHOLD,
 ) -> None:
     """Background coroutine — never returns. Runs curator + skill creator periodically.
 
@@ -187,6 +304,8 @@ async def run_learning_loop(
         skills_dir: Path to skills directory.
         profile_id: Agent profile name.
         interval_hours: How often to run (default 6h).
+        new_session_threshold: 触发阈值 —— 有新会话 ≥ 该值才复盘（默认 3；
+            ``<= 0`` 表示关掉这一层、回到「有新会话就复盘」）。
     """
     if backend is None:
         logger.warning("Learning loop: no backend, skipping")
@@ -217,6 +336,9 @@ async def run_learning_loop(
 
             # 已到点 —— 先落库再干活：随后任何分支（含 continue/异常/进程退出）
             # 都让时钟从这里接着算，且下一步 delay 不会再算成 0（防空转）。
+            # ⚠️ 触发判定要用的「上次复盘时间」必须是**落库之前**的值：落库之后
+            # 距离变成 0，判定会永远命中节流（throttled）。
+            last_review_at = load_last_review_at(profile_id)
             record_review_tick(
                 profile_id, detail={"interval_hours": interval_hours}
             )
@@ -226,6 +348,33 @@ async def run_learning_loop(
             if new_session_count == 0:
                 logger.info("Learning loop: no new sessions, skipping")
                 continue  # skip this cycle entirely
+
+            # ── Step 0.5: 触发判据（有新会话 ≥ 阈值 且 距上次复盘 ≥ 一个 interval）
+            # 不满足 ⇒ 本轮**不跑、不发**：白跑一遍模型只在产出那条不变的统计行
+            # 时才被发现（那是用户眼里的定时噪音），宁可不跑。
+            # 时钟已在上面落库 ⇒ 跳过不会造成 delay=0 的空转热循环。
+            decision = decide_review(
+                new_session_count,
+                last_review_at,
+                threshold=new_session_threshold,
+                interval_seconds=interval,
+            )
+            if not decision.should_run:
+                elapsed_text = (
+                    "never"
+                    if decision.seconds_since_last_review is None
+                    else f"{decision.seconds_since_last_review:.0f}s"
+                )
+                logger.info(
+                    "Learning loop: review skipped (%s) — new_sessions=%d "
+                    "threshold=%d since_last_review=%s profile=%s",
+                    decision.reason,
+                    decision.new_sessions,
+                    decision.threshold,
+                    elapsed_text,
+                    profile_id,
+                )
+                continue  # 触发判据不满足：不跑、不发
 
             # ── Step 1: Curator Reflection ────────────
             curator_report = None

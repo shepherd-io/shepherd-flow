@@ -3778,11 +3778,16 @@ if _flute_enabled:
 #     learning_review:
 #       enabled: false
 # 缺省 = 开（与既有行为逐字一致）；关掉只影响本段，不动其它任何流程。
+# 另可**单独**关掉「阈值层」（同属「可开关 · 可摘除」）：
+#       new_session_threshold: 3      # 有新会话 ≥ 3 条才复盘（缺省 3）
+#                                     # <= 0 ⇒ 关掉阈值层，回到「有新会话就复盘」
+# 非法值由 learning_task 兜底规范化（学习线程不会被配置错误打断）。
 _learning_chat_id = _profile_config.get("deployment", {}).get("home_channel", {}).get("feishu_chat_id", "")
 _learning_cfg = (
     (_profile_config.get("deployment", {}) or {}).get("learning_review") or {}
 )
 _learning_enabled = bool(_learning_cfg.get("enabled", True))
+_learning_threshold = _learning_cfg.get("new_session_threshold", 3)
 if _learning_chat_id and _learning_enabled:
     from shepherd.gateway.learning_task import run_learning_loop
     _learning_thread = threading.Thread(
@@ -3793,12 +3798,14 @@ if _learning_chat_id and _learning_enabled:
             skills_dir=os.path.join(get_profile_dir(PROFILE), "skills"),  # L3 · agent 自创技能落 L3
             profile_id=PROFILE,
             interval_hours=6,
+            new_session_threshold=_learning_threshold,
         )),
         daemon=True,
         name="learning-loop",
     )
     _learning_thread.start()
-    print(f"[learning] loop started — interval=6h profile={PROFILE}", flush=True)
+    print(f"[learning] loop started — interval=6h "
+          f"threshold={_learning_threshold} profile={PROFILE}", flush=True)
 elif _learning_chat_id and not _learning_enabled:
     print(f"[learning] loop disabled by deployment.learning_review.enabled=false ({PROFILE})", flush=True)
 
