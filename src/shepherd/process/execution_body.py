@@ -859,6 +859,10 @@ async def run_body_cycle(
         "missed": plan.missed,
         "dropped": plan.dropped,
         "next_due_at": _fmt_ts(plan.next_due_at),
+        # 精确值：字符串版只给日志/JSON 看，**进程循环必须用这个** ——
+        # 秒精度字符串往返会把「到点时刻」截断到整秒，循环据此提前醒来 ⇒
+        # 那一轮 elapsed < 周期 ⇒ 判为 idle ⇒ 白白空转一轮。
+        "next_due_at_dt": plan.next_due_at,
         "results": results,
     }
 
@@ -905,8 +909,12 @@ async def run_body_loop(
     cycles = 0
     runs: list[dict] = []
     while True:
+        # ⚠️ 排班判据与睡眠都用**同一个**时钟（``now_fn``）：两处各读一次真实时间
+        # 会让「刚跑完的那一轮」与「睡到几点」差出一次调用的耗时 —— 注入时钟
+        # （验证 / 回放）时更会直接错位，判据落在真实墙钟上。
         outcome = await run_body_cycle(
-            name, config=config, profile=profile, driver=driver, emit=False
+            name, config=config, profile=profile, driver=driver,
+            now=now_fn(), emit=False,
         )
         cycles += 1
         runs.append(outcome)
@@ -916,9 +924,12 @@ async def run_body_loop(
             break
 
         # 睡到下一槽位，但**分段睡**：停用信号 / 配置变更 / 优雅退出都能及时生效。
-        next_due = _parse_ts(outcome.get("next_due_at")) or (
-            now_fn() + timedelta(seconds=cfg.interval_seconds)
-        )
+        # ⚠️ 用 `next_due_at_dt`（精确 datetime）而不是 `next_due_at`（秒精度字符串）：
+        # 字符串往返会把到点时刻截断到整秒 ⇒ 循环提前醒来 ⇒ 那一轮判为 idle ⇒
+        # 白空转一轮（实测：3.6s 周期下第二轮直接空转）。
+        next_due = outcome.get("next_due_at_dt") or _parse_ts(
+            outcome.get("next_due_at")
+        ) or (now_fn() + timedelta(seconds=cfg.interval_seconds))
         while True:
             if stop_event is not None and getattr(stop_event, "is_set", lambda: False)():
                 _emit([f"🛑 [body] {name} 收到停止信号 · stop requested"])

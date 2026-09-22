@@ -388,6 +388,55 @@ async def test_loop_once_exits_and_stops_when_disabled(sandbox, monkeypatch):
     assert disabled["status"] == "disabled" and disabled["cycles"] == 0
 
 
+@pytest.mark.asyncio
+async def test_cycle_hands_the_loop_an_exact_due_moment(sandbox, monkeypatch):
+    """循环必须拿到**精确**的到点时刻（``datetime``，不截断）。
+
+    秒精度字符串会把「3.6 秒后」截成「3.0 秒后」，循环据此提前醒来 ⇒ 那一轮
+    elapsed < 周期 ⇒ 判为 idle ⇒ 白空转一轮（实测 3.6s 周期下第二轮直接空转）。
+    """
+    _write_profile(sandbox, "review-agent", {"enabled": True, "interval_hours": 0.001})
+    monkeypatch.setenv("SHEPHERD_PROFILE", "review-agent")
+
+    async def driver(ctx):  # pragma: no cover - 槽位执行与本断言无关
+        return {"status": "ok"}
+
+    started = datetime(2026, 9, 22, 9, 0, 0, 300000)
+    out = await eb.run_body_cycle("review", driver=driver, now=started, emit=False)
+    due = out["next_due_at_dt"]
+    assert isinstance(due, datetime)
+    assert due - started == timedelta(seconds=3.6), "到点时刻不得被截断到整秒"
+    assert due.microsecond == 900000
+    # 日志用的字符串版只到秒 —— 循环**不得**用它算睡眠（只留给人看）
+    assert out["next_due_at"] == "2026-09-22 09:00:03"
+
+
+@pytest.mark.asyncio
+async def test_loop_does_not_waste_a_cycle_on_sub_second_grid_drift(sandbox, monkeypatch):
+    """下一槽位必须**精确**交给循环 —— 秒精度往返会让它提前醒来、白空转一轮。
+
+    反证：把 ``run_body_cycle`` 返回值里的 ``next_due_at_dt`` 去掉（只留字符串版），
+    第二轮就会判为 idle（``ran=0``）—— 本断言正是为那个缺陷写的。
+    """
+    _write_profile(sandbox, "review-agent", {"enabled": True, "interval_hours": 0.001})
+    monkeypatch.setenv("SHEPHERD_PROFILE", "review-agent")
+    clock = [datetime(2026, 9, 22, 9, 0, 0, 300000)]   # 带微秒的半秒偏移
+
+    async def fake_sleep(seconds):
+        clock[0] = clock[0] + timedelta(seconds=seconds)
+
+    async def driver(ctx):
+        return {"status": "ok", "driver": "stub"}
+
+    out = await eb.run_body_loop(
+        "review", driver=driver, max_cycles=3, block_seconds=1.0,
+        now_fn=lambda: clock[0], sleep=fake_sleep)
+
+    assert out["cycles"] == 3
+    assert [r["ran"] for r in out["runs"]] == [1, 1, 1], [r["reason"] for r in out["runs"]]
+    assert [r["reason"] for r in out["runs"]] == ["first-run", "on-time", "on-time"]
+
+
 # ── ③ CLI：独立进程入口 ──────────────────────────────────────
 
 
