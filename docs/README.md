@@ -76,7 +76,8 @@
 | [architecture.md](architecture.md) | `src/shepherd/migrations/`、`src/shepherd/learning/`、`src/shepherd/perception/` |
 | [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py` |
 | [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/` |
-| [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/sessions.py`、`src/shepherd/memory_backend.py`、`src/shepherd/migration_runner.py` |
+| [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/sessions.py`、`src/shepherd/memory_backend.py`、`src/shepherd/migration_runner.py`、`src/shepherd/soul_registry.py` |
+| [design/learning-loop.md](design/learning-loop.md) | `src/shepherd/process/execution_body.py` |
 | [design/gateway.md](design/gateway.md) | `src/shepherd/feishu.py` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/_feishu_bridge.py` |
 | 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/registry.py` |

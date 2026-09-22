@@ -314,6 +314,26 @@ async def run_learning_loop(
         store_insights: 把**结论条目**写入复盘结论收件箱（供回注上下文）。
             缺省开；关掉 = 回到接线前（不写收件箱，模型上下文不受影响）。
     """
+    # ── 职责移交自查（缺省关闭 ⇒ 既有行为逐字不变）──────────────────────
+    # 复盘已改为**独立执行体**时（``deployment.execution_bodies.review.enabled``），
+    # 本进程**不跑**：两处并行 = 两套排班各写一份状态；「网关里顺手做」的路径
+    # 必须没有（见 docs/design/learning-loop.md 6.3）。
+    # 缺省关 ⇒ 这一行不改变任何既有行为；自查本身失败也绝不影响既有路径。
+    try:
+        from shepherd.process.execution_body import (
+            BODY_REVIEW,
+            adopted_by_independent_body,
+        )
+
+        if adopted_by_independent_body(BODY_REVIEW):
+            logger.info(
+                "Learning loop: 复盘已移交独立执行体，本进程不跑 · "
+                "review adopted by an independent execution body — not running here"
+            )
+            return
+    except Exception as exc:  # noqa: BLE001 - 自查失败不得影响既有路径
+        logger.debug("Learning loop: 执行体自查失败 · body self-check failed: %s", exc)
+
     if backend is None:
         logger.warning("Learning loop: no backend, skipping")
         return

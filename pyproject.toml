@@ -17,6 +17,10 @@ dependencies = [
 
 [project.scripts]
 shepherd = "shepherd.cli:entry"
+# 框架 SOUL 执行体 · Framework-SOUL execution bodies —— 独立进程入口
+# （刻印者 / 复盘者各是一份只读人格 + 一条自己的排班，见
+#  src/shepherd/process/execution_body.py）
+shepherd-body = "shepherd.process.execution_body:main"
 
 [project.optional-dependencies]
 dev = [
