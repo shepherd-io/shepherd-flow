@@ -918,7 +918,7 @@ async def main():
                 return result["content"]
 
             backend = ImprintBackend(db_path=get_memory_db_path())
-            gate = MemoryGate(_gate_llm, backend)
+            gate = MemoryGate.from_profile_config(_gate_llm, backend, config)
             messages = store.load_messages(sid)
             if messages and len(messages) >= 2:
                 await gate.extract(

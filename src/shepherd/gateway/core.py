@@ -1634,6 +1634,8 @@ class GatewayCore:
         memory_gate: Any = None,
         capacity_manager: Any = None,
         review_agent: Any = None,
+        imprint_dispatcher: Any = None,
+        skill_candidates: Any = None,
     ):
         self.adapter = adapter
         self.router = router
@@ -1645,6 +1647,10 @@ class GatewayCore:
         self._memory_gate = memory_gate
         self._capacity_manager = capacity_manager
         self._review_agent = review_agent
+        # ➕ 刻印异步派发器（缺省 None ⇒ 同步 await，既有流程逐字不变）
+        self._imprint_dispatcher = imprint_dispatcher
+        # ➕ 出口 B：技能候选队列（缺省 None ⇒ 不产出候选）
+        self._skill_candidates = skill_candidates
 
         # Lazy import to avoid circular dependency at module level
         self._agent_fn = agent_fn
@@ -2295,8 +2301,18 @@ class GatewayCore:
         except Exception as exc:  # noqa: BLE001 - 取不到 ⇒ 回落走「未配」告警分支
             logger.debug("GatewayCore: feedback profile probe failed: %s", exc)
 
+        # ── 刻印：出口 A（事实记忆）＋ 出口 B（技能候选）────────────────────
+        # 🔴 「并产出，不并判定」：一次读会话 ⇒ 两个出口 —— 出口 A 落事实记忆
+        #    （既有 ``MemoryGate`` 路径），出口 B 落**技能候选队列**。
+        #    🔴 出口 B 失败**绝不**影响出口 A（记忆是资产，候选只是线索）。
+        # 🔴 异步化：整段刻印经派发器 —— 宽限期内同步（回执时序与改动前一致），
+        #    慢/挂 ⇒ 转后台 ＋ 静默降级 ⇒ **绝不阻塞会话**。
+        #    （派发器未接线 = ``None`` ⇒ 退回同步 ``await``，既有流程逐字不变。）
         gate_summary = None  # bilingual summary for Feishu feedback
-        if self._memory_gate:
+
+        async def _imprint() -> Optional[str]:
+            """刻印一段：出口 A → 出口 B → 回执 · One imprint pass."""
+            summary = None
             try:
                 profile_id = self.session_manager.get_session_profile_id(session_id) or ""
                 user_id = user.user_id
@@ -2306,72 +2322,101 @@ class GatewayCore:
                     user_id, len(messages) if messages else 0, bool(self._memory_gate),
                 )
                 if messages and len(messages) >= 2 and user_id:
-                    gate_result = await self._memory_gate.extract(
-                        session_id=session_id,
-                        messages=messages,
-                        profile_id=profile_id,
-                        user_id=user_id,
-                    )
-                    logger.info(
-                        "MemoryGate: session %s → %d candidates, %d stored, %d duplicates",
-                        session_id,
-                        len(gate_result.candidates),
-                        gate_result.stored,
-                        gate_result.duplicates,
-                    )
-                    # Build bilingual feedback summary
-                    if gate_result.stored > 0 or gate_result.duplicates > 0:
-                        parts = []
-                        if gate_result.stored > 0:
-                            parts.append(f"💾 记住 {gate_result.stored} 条 · Stored {gate_result.stored}")
-                            # Show preview of what was learned
-                            previews = []
-                            for c in gate_result.candidates[:3]:
-                                previews.append(f"  • {c.predicate} → {c.object}")
-                            if previews:
-                                parts.append("\n".join(previews))
-                        if gate_result.duplicates > 0:
-                            parts.append(f"🔄 重复 {gate_result.duplicates} · Duplicates {gate_result.duplicates}")
-                        if gate_result.filtered > 0:
-                            parts.append(f"🗑️ 过滤 {gate_result.filtered} · Filtered {gate_result.filtered}")
-                        gate_summary = "\n".join(parts)
-                    # ➕ 结论④补判（卡片 TASK-0011）：记忆闸门是「是否需经验归档」的
-                    #    **唯一判据** —— 它刚跑完 ⇒ 现在才有资格替本体回答这一问。
-                    #    沉淀 >0 ⇒ 需要归档（经验确实存在）；0 条 ⇒ 不需要
-                    #    （**有证据的否定**，不是猜）。闸门未跑 ⇒ 保持「未判」。
-                    self._mark_handoff_verdict(
-                        delivered_awakenings,
-                        needs_archive=(
-                            True if gate_result.stored > 0
-                            else False if (gate_result.stored == 0 and gate_result.duplicates == 0)
-                            else None
-                        ),
-                        evidence=(
-                            f"记忆闸门：沉淀 {gate_result.stored} 条 / 重复 "
-                            f"{gate_result.duplicates} 条 / 过滤 {gate_result.filtered} 条"
-                        ),
-                    )
+                    gate_result = None
+                    if self._memory_gate:
+                        gate_result = await self._memory_gate.extract(
+                            session_id=session_id,
+                            messages=messages,
+                            profile_id=profile_id,
+                            user_id=user_id,
+                        )
+                    if gate_result is not None:
+                        logger.info(
+                            "MemoryGate: session %s → %d candidates, %d stored, %d duplicates",
+                            session_id,
+                            len(gate_result.candidates),
+                            gate_result.stored,
+                            gate_result.duplicates,
+                        )
+                        # Build bilingual feedback summary
+                        if gate_result.stored > 0 or gate_result.duplicates > 0:
+                            parts = []
+                            if gate_result.stored > 0:
+                                parts.append(f"💾 记住 {gate_result.stored} 条 · Stored {gate_result.stored}")
+                                # Show preview of what was learned
+                                previews = []
+                                for c in gate_result.candidates[:3]:
+                                    previews.append(f"  • {c.predicate} → {c.object}")
+                                if previews:
+                                    parts.append("\n".join(previews))
+                            if gate_result.duplicates > 0:
+                                parts.append(f"🔄 重复 {gate_result.duplicates} · Duplicates {gate_result.duplicates}")
+                            if gate_result.filtered > 0:
+                                parts.append(f"🗑️ 过滤 {gate_result.filtered} · Filtered {gate_result.filtered}")
+                            summary = "\n".join(parts)
+                        # ➕ 结论④补判（卡片：见看板卡）：记忆闸门是「是否需经验归档」的
+                        #    **唯一判据** —— 它刚跑完 ⇒ 现在才有资格替本体回答这一问。
+                        #    沉淀 >0 ⇒ 需要归档（经验确实存在）；0 条 ⇒ 不需要
+                        #    （**有证据的否定**，不是猜）。闸门未跑 ⇒ 保持「未判」。
+                        self._mark_handoff_verdict(
+                            delivered_awakenings,
+                            needs_archive=(
+                                True if gate_result.stored > 0
+                                else False if (gate_result.stored == 0 and gate_result.duplicates == 0)
+                                else None
+                            ),
+                            evidence=(
+                                f"记忆闸门：沉淀 {gate_result.stored} 条 / 重复 "
+                                f"{gate_result.duplicates} 条 / 过滤 {gate_result.filtered} 条"
+                            ),
+                        )
+                    # ➕ 出口 B（技能候选）：同一次读会话的**正交**产出。
+                    #    🔴 只**产候选**、进候选队列 —— 不建技能（生成仍走既有
+                    #    SkillCreator ＋ 审批路径）；聚合提炼留在复盘（跨 ≥3 次
+                    #    独立会话才算模式）。
+                    #    🔴 自兜失败 ⇒ 出口 A 已落库，不受影响。
+                    if self._skill_candidates is not None:
+                        try:
+                            await self._skill_candidates.record_from_session(
+                                messages,
+                                session_id=session_id,
+                                profile_id=profile_id,
+                                user_id=user_id,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - 出口 B 自己兜住
+                            logger.warning(
+                                "SkillCandidate(exit B) failed for %s - exit A unaffected: %s",
+                                session_id, exc,
+                            )
             except Exception as exc:
                 logger.warning("MemoryGate.extract failed for %s: %s", session_id, exc)
 
-        # ── Send Gate feedback to Feishu (always — this is 生长的一部分) ────
-        # 📮 通道归属（TASK-0003）：本层只投**自己平台**的通道。牧笛会话的
-        # chat_id 交给飞书 API = code 230001 invalid receive_id（白跑 + 无声失败）。
-        if gate_summary and self._adapter_owns_channel(msg):
-            try:
-                await self.delivery.deliver(
-                    self.adapter, msg.chat_id, gate_summary,
-                    kind=KIND_TOOL_PROGRESS,  # 过程信息（记了哪几条）⇒ text 灰字
+            # ── Send Gate feedback to Feishu (always — this is 生长的一部分) ────
+            # 📮 通道归属：本层只投**自己平台**的通道。牧笛会话的 chat_id 交给
+            # 飞书 API = code 230001 invalid receive_id（白跑 + 无声失败）。
+            if summary and self._adapter_owns_channel(msg):
+                try:
+                    await self.delivery.deliver(
+                        self.adapter, msg.chat_id, summary,
+                        kind=KIND_TOOL_PROGRESS,  # 过程信息（记了哪几条）⇒ text 灰字
+                    )
+                except Exception as exc:
+                    logger.debug("Gate feedback delivery failed (non-critical): %s", exc)
+            elif summary:
+                # 跨平台入站 ⇒ 回落到本 profile 的飞书 home channel（见看板卡），
+                # 不再「只跳过」把回执丢掉；回落不可用时由该方法告警。
+                await self._deliver_foreign_channel_to_home(
+                    msg, feedback_profile_id, summary,
+                    what="memory-gate feedback", kind=KIND_TOOL_PROGRESS,
                 )
-            except Exception as exc:
-                logger.debug("Gate feedback delivery failed (non-critical): %s", exc)
-        elif gate_summary:
-            # 跨平台入站 ⇒ 回落到本 profile 的飞书 home channel（卡片 TASK-0015），
-            # 不再「只跳过」把回执丢掉；回落不可用时由该方法告警。
-            await self._deliver_foreign_channel_to_home(
-                msg, feedback_profile_id, gate_summary,
-                what="memory-gate feedback", kind=KIND_TOOL_PROGRESS,
-            )
+            return summary
+
+        if self._memory_gate or self._skill_candidates is not None:
+            if self._imprint_dispatcher is not None:
+                # 🔴 绝不阻塞会话：宽限期内同步，超出转后台（失败静默降级）。
+                gate_summary = await self._imprint_dispatcher.run(_imprint, what="imprint")
+            else:
+                gate_summary = await _imprint()
 
         # ── Review Agent: fork after every N turns ────
         review_summary = None
@@ -2874,6 +2919,8 @@ def create_gateway(
     memory_gate: Any = None,
     capacity_manager: Any = None,
     review_agent: Any = None,
+    imprint_dispatcher: Any = None,
+    skill_candidates: Any = None,
     ttl: Optional[int] = None,
 ) -> GatewayCore:
     """Create a fully-wired GatewayCore with sensible defaults.
@@ -2893,6 +2940,12 @@ def create_gateway(
         config_loader: Custom config loading function.
         memory_gate: Optional MemoryGate for session-end memory extraction.
         capacity_manager: Optional CapacityManager for memory eviction.
+        imprint_dispatcher: Optional ImprintDispatcher — runs the imprint pass off
+            the session path (grace window + background hand-off + failure
+            degradation). ``None`` keeps the synchronous ``await`` path.
+        skill_candidates: Optional SkillCandidateQueue — imprint exit B. The queue
+            only *records candidates*; skill generation stays on the existing
+            SkillCreator + approval path.
 
     Returns:
         A ready-to-use ``GatewayCore`` instance.
@@ -2935,4 +2988,6 @@ def create_gateway(
         memory_gate=memory_gate,
         capacity_manager=capacity_manager,
         review_agent=review_agent,
+        imprint_dispatcher=imprint_dispatcher,
+        skill_candidates=skill_candidates,
     )

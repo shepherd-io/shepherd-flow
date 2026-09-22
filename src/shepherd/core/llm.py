@@ -124,14 +124,21 @@ class LLM:
     def list_profiles(cls):
         return _list_profile_names(_load_config())
 
-    async def chat(self, messages, tools=None, system=None):
-        if self.api_style == "openai_chat":
-            return await self._chat_openai(messages, tools, system)
-        return await self._chat_anthropic(messages, tools, system)
+    async def chat(self, messages, tools=None, system=None, model=None):
+        """Send a chat turn.
 
-    async def _chat_anthropic(self, messages, tools, system):
+        ``model`` 为**可选覆盖**（缺省 ``None`` ⇒ 用本实例的 ``self.model``，
+        行为逐字不变）。用途：结构化抽取类调用（记忆闸门 / 复盘）可指向更便宜的
+        模型，而不影响主流程——
+        见 ``gateway/imprint_async.py::imprint_config``。
+        """
+        if self.api_style == "openai_chat":
+            return await self._chat_openai(messages, tools, system, model)
+        return await self._chat_anthropic(messages, tools, system, model)
+
+    async def _chat_anthropic(self, messages, tools, system, model=None):
         url = f"{self.base_url}/v1/messages"
-        payload = {"model": self.model, "messages": messages, "max_tokens": 4096}
+        payload = {"model": model or self.model, "messages": messages, "max_tokens": 4096}
         if system:
             payload["system"] = system
         if tools:
@@ -155,7 +162,7 @@ class LLM:
             },
         }
 
-    async def _chat_openai(self, messages, tools, system):
+    async def _chat_openai(self, messages, tools, system, model=None):
         url = f"{self.base_url}/chat/completions"
         msgs = []
         if system:
@@ -170,7 +177,7 @@ class LLM:
             else:
                 text = str(content)
             msgs.append({"role": role, "content": text})
-        payload = {"model": self.model, "messages": msgs, "max_tokens": 4096}
+        payload = {"model": model or self.model, "messages": msgs, "max_tokens": 4096}
         if tools:
             payload["tools"] = [
                 {

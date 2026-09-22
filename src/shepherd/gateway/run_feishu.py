@@ -86,6 +86,8 @@ from shepherd.gateway.tool_use_enforcer import ToolUseEnforcer
 from shepherd.memory.gate import MemoryGate
 from shepherd.memory.capacity import CapacityManager
 from shepherd.gateway.review_agent import create_review_agent
+from shepherd.gateway.imprint_async import ImprintDispatcher, imprint_config
+from shepherd.learning.skill_candidates import SkillCandidateQueue
 from shepherd.core.llm import LLM
 from shepherd.config_loader import load_profile_config
 
@@ -93,8 +95,17 @@ from shepherd.config_loader import load_profile_config
 _profile_config = load_profile_config(PROFILE)
 _llm = LLM.from_merged_config(_profile_config, PROFILE)
 
+# 刻印 / 复盘抽取可指向**更便宜的小模型**：抽取是结构化任务
+# （``predicate | object | category | confidence``），不需要强模型。
+# 缺省（空串）= 不指定 ⇒ 与主模型同源（**默认行为保持现状**，不强制切换）。
+#   部署配置：``memory.imprint.model: "<model-name>"``
+_imprint_settings = imprint_config(_profile_config)
+_gate_model = _imprint_settings["model"]
+
 async def _gate_llm(messages, system=None, tools=None):
     """Thin async wrapper around LLM.chat for MemoryGate + ReviewAgent."""
+    if _gate_model:
+        return await _llm.chat(messages, system=system, tools=tools, model=_gate_model)
     return await _llm.chat(messages, system=system, tools=tools)
 
 # ── Activity tracker: prevents heartbeat when tools are actively running ──
@@ -710,8 +721,38 @@ context_builder = ContextBuilder(
     compress_threshold=_compress_pct,
     tool_use_enforcer=_tool_use_enforcer,
 )
-memory_gate = MemoryGate(_gate_llm, backend)
+memory_gate = MemoryGate.from_profile_config(_gate_llm, backend, _profile_config)
 capacity_manager = CapacityManager(backend)
+
+# ── 刻印：异步派发器 ＋ 出口 B（技能候选队列）──────────────────────────
+# 🔴 只做加法：两者缺省都开，也都能**单独关掉**（约束「可开关 · 可摘除」）——
+#      memory:
+#        imprint:
+#          enabled: false            # 关掉异步化 ⇒ 回到同步等待的旧路径
+#          skill_candidates: false   # 关掉出口 B；出口 A（事实记忆）逐字不变
+#          model: "<cheap-model>"    # 抽取指向更便宜的小模型（缺省 = 主模型）
+#    默认值单一真源 = config_loader.DEFAULT_CONFIG['memory']['imprint']。
+# 出口 B **只产候选**：写候选队列，不建技能（生成仍走既有 SkillCreator ＋ 审批）。
+imprint_dispatcher = ImprintDispatcher.from_profile_config(_profile_config)
+skill_candidates = (
+    SkillCandidateQueue(
+        get_memory_db_path(),
+        llm_callable=_gate_llm,
+        min_sessions=_imprint_settings["min_sessions"],
+        min_confidence=_imprint_settings["min_confidence"],
+        max_candidates=_imprint_settings["max_candidates"],
+    )
+    if _imprint_settings["skill_candidates"]
+    else None
+)
+print(
+    f"[imprint] async={'on' if imprint_dispatcher.enabled else 'off'} "
+    f"(grace={imprint_dispatcher.grace_seconds}s, "
+    f"timeout={imprint_dispatcher.timeout_seconds:.0f}s) · "
+    f"exit-B={'on' if skill_candidates else 'off'} · "
+    f"extract-model={_gate_model or '(main)'} profile={PROFILE}",
+    flush=True,
+)
 reporter = StatusReporter.create(platform="feishu", locale="zh", adapter=adapter)
 # story_delete 返回消息语言与 reporter 对齐 · align story_delete locale with reporter
 set_locale(reporter.locales.lang)
@@ -766,6 +807,8 @@ gateway = create_gateway(
     memory_gate=memory_gate,
     capacity_manager=capacity_manager,
     review_agent=review_agent,
+    imprint_dispatcher=imprint_dispatcher,
+    skill_candidates=skill_candidates,
     status_reporter=reporter,
 )
 
