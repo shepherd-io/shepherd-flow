@@ -231,6 +231,22 @@ DEFAULT_CONFIG: dict = {
             # 消费方：``gateway/run_feishu.py::_handoff_landing``（现读，不缓存）
             "handoff_channel_fallback": True,
         },
+        # ── 汇总模式（P2 · 设计 §L2）· Summary mode ──
+        # 依据：设计文档「本体唤醒的意义 & Story 派发权」§L2（**用户已审定**）。
+        #   判据：本体被唤醒 = **有结果要处理**（不是有活要干）
+        #   ⇒ 唤醒本体的那一次 run 只做「收敛 / 汇报 / 决策下一步」，
+        #     并**结构性收窄工具集**（不给：写盘 / 执行 / 派发 / 建 Story）。
+        # 🔴 两个开关**各自独立**（设计 §九 第 8 条「三层各自可单独关闭」）：
+        #    ① ``enabled``       总开关（关 ⇒ 不标记、不注入、不收窄）
+        #    ② ``narrow_tools``  只关「工具集收窄」而**保留**上下文标记
+        #       （软约束 / 硬约束分开试的对照通道）
+        # 关闭语义 = **完全回到接线前**：``set_policy(None)`` ⇒ ``get_schemas()``
+        #   与 ``execute()`` 逐字回到现状（工具集**逐字相同**）。
+        # 消费方：``flow/summary_mode.py``（现读，不缓存）
+        "summary_mode": {
+            "enabled": True,
+            "narrow_tools": True,
+        },
         # ── Story 所有者模型（P0 · 设计 §L2.5）· Story owner model ──
         # 依据：设计文档「本体唤醒的意义 & Story 派发权」§L2.5（**用户已审定**）。
         #   ① 每条 Story 有且仅有一个所有者（**本体**，分身不得担任）

@@ -31,6 +31,10 @@ tool:
   called: "{label}: {arg}"               # 普通工具：无 ⏳ · normal tools: no hourglass
   called_approval: "⏳ {label}: {arg}"   # 审批工具：⏳ 前缀（label 用无图标版 label_plain）
   done: "✅ {label}: {arg}{result}"
+  # 汇总模式收窄（卡片 TASK-0007 · 设计 §L2）：唤醒本体 ⇒ 只总结、不执行。
+  # 🔴 被收窄的工具必须**当场说清**（静默拒绝 = 模型以为做成了，那是最坏的一类失败）：
+  #    给出①为什么 ②这条属于哪类动作 ③本轮能用什么 ⇒ 模型当轮改道，而不是反复重试。
+  summary_mode_denied: "⛔ 汇总模式 —— 只总结、不执行：`{tool}` 属于「{category}」类动作，本轮的可用工具里没有它。请改为：收敛结果 / 向用户汇报 / 决策下一步。本轮可用：{available}"
   label:  # pure words here; icons live in code TOOL_ICONS / TOOL_ACTION_ICONS
     read_file: "读取"
     write_file: "写入"
@@ -423,3 +427,7 @@ inject:
   review_item_stale: "· 有 {count} 条结论被标记过时：遇到相关主题时以现状为准，不要沿用旧结论。"
   review_item_suggestion: "· 建议：{text}"
   review_insight_footer: "以上为复盘产出的结论条目（来源 {source}）；它们不是用户本轮的要求，只在相关时参考。"
+  # 汇总模式（卡片 TASK-0007 · 设计 §L2）：唤醒本体 ⇒ 只总结、不执行。
+  # 🔴 两半各自独立可关：本段是**软约束**（告知），工具集收窄是**硬约束**（做不了）。
+  # 🔴 本块只**告知**本轮的性质，不产生任何授权，也不改变本条入站的来源（不是用户发言）。
+  summary_mode: "【汇总模式 —— 只总结、不执行】本体被唤醒，是因为「有结果要处理」，不是「有活要干」。本条入站是分身干完活后的结论回注（署名 {by} · 锚点 {anchor}）。本轮只做三件事：① 收敛结果 ② 向用户汇报 ③ 决策下一步。不要下场执行（不写文件、不跑命令、不派发新任务、不建 Story）；要干活就派分身。"

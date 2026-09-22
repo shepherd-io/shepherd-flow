@@ -31,6 +31,11 @@ tool:
   called: "{label}: {arg}"               # normal tools: no hourglass
   called_approval: "⏳ {label}: {arg}"   # approval tools: hourglass prefix (plain label)
   done: "✅ {label}: {arg}{result}"
+  # Summary-mode narrowing (card TASK-0007, design L2): host wake-up => summarise only.
+  # A narrowed-away tool must say so on the spot (a silent refusal makes the model
+  # believe it succeeded - the worst class of failure): why, which class of action,
+  # and what IS available this turn, so the model reroutes instead of retrying.
+  summary_mode_denied: "⛔ Summary mode - summarise only, do not execute: `{tool}` is a {category} action and is not in this turn's toolset. Switch to: consolidate the result / report to the user / decide the next step. Available this turn: {available}"
   label:  # pure words here; icons live in code TOOL_ICONS / TOOL_ACTION_ICONS
     read_file: "read_file"
     write_file: "write_file"
@@ -418,3 +423,8 @@ inject:
   review_item_stale: "- {count} conclusion(s) flagged stale: when a related topic comes up, trust the current state instead of the old conclusion."
   review_item_suggestion: "- Suggestion: {text}"
   review_insight_footer: "The above are conclusions produced by the learning review (source {source}); they are NOT this turn's user request - consult them only when relevant."
+  # Summary mode (card TASK-0007, design L2): host wake-up => summarise only, do not execute.
+  # The two halves toggle independently: this block is the soft half (inform); toolset
+  # narrowing is the hard half (cannot do it). This block only describes the turn - it
+  # grants nothing and does not change where this inbound came from (not the user).
+  summary_mode: "[SUMMARY MODE - summarise only, do not execute] The host was woken because there is a RESULT to handle, not because there is work to do. This inbound is the conclusion handed back by an incarnation (by {by} / anchor {anchor}). This turn do only three things: (1) consolidate the result, (2) report to the user, (3) decide the next step. Do not execute anything yourself (no file writes, no commands, no new dispatches, no Story creation); if work is needed, send an incarnation."

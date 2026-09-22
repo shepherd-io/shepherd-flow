@@ -52,6 +52,9 @@ class ToolRegistry:
         self._audit_logger: Any = None      # AuditLogger instance
         self._session_id: str = ""
         self._tool_call_records: list[ToolCallRecord] = []
+        # ➕ 工具策略 · Tool policy（卡片 TASK-0007 · 汇总模式工具集收窄）
+        # ``None`` = **接线前**：不过滤、不拦截（工具集与现状逐字相同）。
+        self._policy: Any = None
 
     def get_tool_call_records(self) -> list[ToolCallRecord]:
         """Return the accumulated tool call audit trail for this loop."""
@@ -85,6 +88,127 @@ class ToolRegistry:
         """
         self._audit_logger = logger
 
+    # ── 工具策略 · Tool policy（卡片 TASK-0007 · 汇总模式）──────────────
+    #
+    # 设计原文（§L2）：「**不是叫它别做，而是让它做不了**」。
+    # 策略是一个**极小的接口**（``allows(name)`` / ``deny_message(name)``）——
+    # registry 不认识「汇总模式」，只认识「一次 run 的可用工具集」。
+    # ⇒ 换策略 = 换行为；``None`` = 接线前。
+    #
+    # 🔴 收窄落在**两个面**，缺一不算「做不了」：
+    #   ① ``get_schemas()`` 过滤 —— 模型**看不见**这个工具（首选防线：不诱导）
+    #   ② ``execute()`` 拦截   —— 即便模型硬调（幻觉 / 旧习惯），**执行不了** + 留痕
+    # 只做 ① 是「别做」，只做 ② 是「事后拒绝」；两面齐备才是「做不了」。
+
+    def set_policy(self, policy: Any) -> None:
+        """置位本次 run 的工具策略 · Set the tool policy for this run.
+
+        Args:
+            policy: 具备 ``allows(name) -> bool`` / ``deny_message(name) -> str``
+                的对象；``None`` ⇒ **回到接线前**（不过滤、不拦截）。
+        """
+        self._policy = policy
+
+    def policy(self) -> Any:
+        """当前工具策略（``None`` = 接线前）· Current tool policy."""
+        return self._policy
+
+    def allows(self, name: str) -> bool:
+        """当前策略是否允许该工具（无策略 ⇒ 一律 ``True``）· Policy check.
+
+        给 loop 用：**被收窄的工具不该被上报**（``_reporter.tool_called`` 会向人类
+        播报「正在执行 X」——而它根本没执行，那是**不实播报**）。
+        无策略（接线前）⇒ 恒 ``True`` ⇒ 调用方行为逐字不变。
+        """
+        return self._policy_allows(name)
+
+    def _policy_allows(self, name: str) -> bool:
+        """策略判定（**fail-closed**：策略自身坏掉 ⇒ 判「不可用」）.
+
+        为什么 fail-closed：策略只在「本次 run 已被判定为收窄态」时才存在，
+        此时**放行一个没被显式允许的工具**才是真正的风险 —— 策略坏了就等于
+        结构性防线坏了，那就该退到「做不了」（并**大声记日志**，绝不静默）。
+        """
+        if self._policy is None:
+            return True
+        try:
+            return bool(self._policy.allows(name))
+        except Exception as exc:  # noqa: BLE001 - 策略坏了 ⇒ 拒绝 + 告警
+            print(
+                f"[tool] ⚠️ tool policy failed for '{name}' — denying (fail-closed): {exc}",
+                file=sys.stderr, flush=True,
+            )
+            return False
+
+    def _refuse_by_policy(self, name: str, params: dict[str, Any]) -> str:
+        """策略拒绝一条工具调用，并留下三层可查痕迹 · Refuse + leave a trail.
+
+        三层留痕（静默拒绝 = 模型以为做成了，那是最坏的一类失败）：
+
+          ① 回给模型的拒绝文案（它当轮就知道「这条走不通」）
+          ② ``audit.db`` 工具审计（``approved=False`` / ``by=summary_mode``）
+          ③ ToolCallRecord（同 run 的审计链，PostLoopGuard 与测试可读）
+
+        Never raises: 拒绝路径本身坏掉也得把拒绝**说出来**。
+        """
+        try:
+            message = self._policy.deny_message(name)
+        except Exception as exc:  # noqa: BLE001 - 文案层坏掉仍然是「拒绝」
+            message = (
+                f"⛔ tool '{name}' is not available in this turn (denied by the "
+                f"active tool policy)."
+            )
+            print(
+                f"[tool] ⚠️ deny_message failed for '{name}': {exc}",
+                file=sys.stderr, flush=True,
+            )
+
+        print(
+            f"[tool] ⛔ '{name}' refused by the active tool policy — "
+            f"summarise/report only (no execution in this turn)",
+            file=sys.stderr, flush=True,
+        )
+
+        if self._audit_logger:
+            try:
+                self._audit_logger.log_tool_call(
+                    session_id=self._session_id,
+                    tool_name=name,
+                    params=params,
+                    risk_level="summary_mode",
+                    approved=False,
+                    approved_by="summary_mode",
+                    duration_ms=0.0,
+                    result_preview=message[:500],
+                    error_msg=f"tool '{name}' narrowed away by summary mode",
+                )
+            except Exception as exc:  # noqa: BLE001 - 审计坏了不得吞掉拒绝
+                print(
+                    f"[tool] ⚠️ audit log failed for policy refusal '{name}': {exc}",
+                    file=sys.stderr, flush=True,
+                )
+
+        self._tool_call_records.append(ToolCallRecord(
+            tool_name=name,
+            success=False,
+            error=f"tool '{name}' narrowed away by the active tool policy",
+            result=message,
+            input=params,
+        ))
+
+        # ④ 策略自带的有界取证环（**可选钩子**：registry 不依赖任何具体策略 ——
+        #    接口保持极小 ``allows`` / ``deny_message``，有 ``on_denied`` 才回调）。
+        hook = getattr(self._policy, "on_denied", None)
+        if callable(hook):
+            try:
+                hook(name, params=params, reason=message)
+            except Exception as exc:  # noqa: BLE001 - 取证坏了不得吞掉拒绝
+                print(
+                    f"[tool] ⚠️ policy on_denied failed for '{name}': {exc}",
+                    file=sys.stderr, flush=True,
+                )
+        return message
+
     def set_session_id(self, session_id: str) -> None:
         """Set the current session ID for audit correlation."""
         self._session_id = session_id
@@ -93,6 +217,10 @@ class ToolRegistry:
         """Return tool schemas in the format expected by the Anthropic Messages API.
 
         Each schema dict has keys ``name``, ``description``, and ``input_schema``.
+
+        🔴 策略不为 ``None`` 时**只返回策略允许的工具**（顺序与注册顺序一致）——
+        「让模型看不见」是收窄的**首选防线**（不诱导比事后拒绝有效）。
+        策略为 ``None``（接线前）⇒ 输出与改动前**逐字相同**。
         """
         return [
             {
@@ -101,6 +229,7 @@ class ToolRegistry:
                 "input_schema": t["input_schema"],
             }
             for t in self._tools.values()
+            if self._policy_allows(t["name"])
         ]
 
     def unknown_tool_message(self, name: str) -> str:
@@ -197,6 +326,15 @@ class ToolRegistry:
 
         tool = self._tools[name]
         handler = tool["handler"]
+
+        # ── 工具策略拦截（卡片 TASK-0007 · 汇总模式）─────────────────────
+        # 🔴 位置在**已知工具分支之内、审批引擎之前**：
+        #    · 之内 ⇒ 幻觉出的名字仍走「未注册」那条路（两件事不混）
+        #    · 之前 ⇒ 收窄是**结构性**的，不依赖审批引擎在不在、怎么判
+        # 被拦下的调用**不执行**，但**必须留痕**（审计 + ToolCallRecord + 日志）：
+        # 静默拒绝会让模型以为做成了 —— 那是最坏的一类失败。
+        if not self._policy_allows(name):
+            return self._refuse_by_policy(name, params)
 
         # Security approval check
         if self._approval_engine is not None:

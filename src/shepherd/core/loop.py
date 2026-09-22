@@ -373,6 +373,7 @@ async def agent_loop(
     steer_text: str | None = None,
     steer_provider: Any = None,
     interrupt_provider: Any = None,
+    summary_wake: dict[str, Any] | None = None,
 ) -> str:
     """Run a multi-turn agent interaction with tool calling.
 
@@ -418,6 +419,12 @@ async def agent_loop(
             exits immediately and returns the **partial** result (text left by
             the model after the last completed tool batch). Exceptions are
             swallowed. 不传 = 行为与改动前逐字一致（无检查点开销）。
+        summary_wake: **唤醒本体**的框架载荷（卡片 TASK-0007 · 设计 §L2）。
+            非空 ⇒ 本次 run 处于**汇总模式**：工具集按策略收窄（只给读 + 汇报类，
+            「写盘 / 执行 / 派发 / 建 Story」一律拿不到），因为唤醒本体是
+            **有结果要处理**，不是**有活要干**。
+            ``None`` / 空 ⇒ **接线前**：不置策略 ⇒ 工具集与改动前逐字相同。
+            🔴 判据来自**入站载荷**（框架写、模型改不了），不是模型自述。
 
     Returns:
         The LLM's final text response.
@@ -431,6 +438,26 @@ async def agent_loop(
         registry = _build_registry()
     if session_id:
         registry.set_session_id(session_id)
+
+    # ── 汇总模式工具集收窄（卡片 TASK-0007 · 设计 §L2）───────────────────
+    # 「唤醒本体 = 收敛信息，不是派发动作」⇒ 唤醒那一刻把工具集收窄：
+    # 不给 write_file / terminal / 派发类 / Story 创建，只给读 + 汇报类。
+    # 🔴 **不是叫它别做，而是让它做不了** —— 收窄是结构性的，不依赖提示词自觉。
+    #
+    # 🔴 **显式置位（含 None）**：非汇总模式一律 ``set_policy(None)``。
+    #    漏置一位 = 上一次 run 的策略残留到这一次（串味），那是最难查的一类 bug；
+    #    显式清零让「本次 run 的工具集」只由「本次 run 的入站」决定。
+    try:
+        from ..flow import summary_mode as _summary_mode
+
+        registry.set_policy(
+            _summary_mode.policy_if_active(agent=profile or "", wake=summary_wake)
+        )
+    except Exception as exc:  # noqa: BLE001 - 收窄层坏掉**不得**让 run 起不来
+        print(
+            f"[summary-mode] ⚠️ tool-policy wiring failed (run proceeds as-is): {exc}",
+            file=sys.stderr, flush=True,
+        )
 
     llm = LLM.from_merged_config(config, profile)
 
@@ -706,18 +733,33 @@ async def agent_loop(
                     else:
                         # 全可选参数工具，{} 是合法调用 → 正常执行
                         empty_input_strikes[tc_name] = 0
-                        _reporter.tool_called(tc_name, {}, force=tc_name in APPROVAL_TOOLS)
+                        # 🔴 收窄的工具**不上报**（卡片 TASK-0007）：``tool_called`` 会向
+                        #    人类播报「正在执行 X」，而 X 不会执行 —— 那是不实播报。
+                        #    无策略时 ``allows`` 恒 True ⇒ 行为逐字不变。
+                        _report_tool = registry.allows(tc_name)
+                        if _report_tool:
+                            _reporter.tool_called(tc_name, {}, force=tc_name in APPROVAL_TOOLS)
                         tool_output = await registry.execute(tc_name, {})
                         tool_elapsed = (time.time() - tool_start) * 1000
-                        tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
-                        _reporter.tool_done(tc_name, {}, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
+                        # 🔴 收窄的工具也**不计入「用过」**：`_print_tool_summary` 与中断
+                        #    审计都在说「用了哪些工具」——一次被拒的调用没被执行，算进去
+                        #    就是不实播报（与上面跳过 tool_called/tool_done 同一条纪律）。
+                        #    无策略时 `_report_tool` 恒 True ⇒ 计数与改动前逐字相同。
+                        if _report_tool:
+                            tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
+                        if _report_tool:
+                            _reporter.tool_done(tc_name, {}, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
                 else:
                     empty_input_strikes[tc_name] = 0  # 成功则重置
-                    _reporter.tool_called(tc_name, tc_input, force=tc_name in APPROVAL_TOOLS)
+                    _report_tool = registry.allows(tc_name)
+                    if _report_tool:
+                        _reporter.tool_called(tc_name, tc_input, force=tc_name in APPROVAL_TOOLS)
                     tool_output = await registry.execute(tc_name, tc_input)
                     tool_elapsed = (time.time() - tool_start) * 1000
-                    tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
-                    _reporter.tool_done(tc_name, tc_input, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
+                    if _report_tool:
+                        tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
+                    if _report_tool:
+                        _reporter.tool_done(tc_name, tc_input, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
                 tool_result_blocks.append({
                     "type": "tool_result",
                     "tool_use_id": tc["id"],
@@ -909,6 +951,7 @@ async def agent_loop_with_audit(
     steer_text: str | None = None,
     steer_provider: Any = None,
     interrupt_provider: Any = None,
+    summary_wake: dict[str, Any] | None = None,
 ) -> tuple[str, list[Any]]:
     """Run the agent loop and also return the tool call audit trail.
 
@@ -947,6 +990,7 @@ async def agent_loop_with_audit(
         steer_text=steer_text,
         steer_provider=steer_provider,
         interrupt_provider=interrupt_provider,
+        summary_wake=summary_wake,
     )
     return content, registry.get_tool_call_records()
 

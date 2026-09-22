@@ -2680,6 +2680,30 @@ class GatewayCore:
             user_message = f"{_origin_injection}\n\n{user_message}"
             logger.debug("GatewayCore: injected origin closed-loop rule (origin=%s, type=%s)", _origin, _inbound_type)
 
+        # ── 汇总模式判据（卡片 TASK-0007 · 设计 §L2）────────────────────────
+        # 最锋利的判据：**本体被唤醒，是因为「有结果要处理」，而不是「有活要干」**。
+        # ⇒ 唤醒本体的那一次 run 进入**汇总模式**：只收敛 / 汇报 / 决策下一步，
+        #   不下场执行（「本体抢活」的机制来源正是把「信息」当成了「新任务」）。
+        #
+        # 🔴 判据 = 入站载荷里的**框架标记**（``summary_mode.WAKE_KEY``）：
+        #    框架在**造这条消息**时写（分身结论回注，见 run_feishu 的合成入站），
+        #    与 ``_flute_original`` **同一处置位** —— 都是「这条消息从哪来」的
+        #    进程级事实，模型改不了它（不在提示词里，也不在工具参数里）。
+        _summary_wake: dict = {}
+        try:
+            from shepherd.flow import summary_mode as _summary_mode
+
+            _summary_wake = _summary_mode.wake_from_payload(_raw)
+            if _summary_wake:
+                logger.info(
+                    "GatewayCore: 唤醒本体 ⇒ 进入汇总模式（只总结、不执行）· "
+                    "summary mode: %s", _summary_mode.describe_wake(_summary_wake),
+                )
+        except Exception as exc:  # noqa: BLE001 - 判据层坏掉 ⇒ 按「非汇总模式」跑
+            logger.warning(
+                "GatewayCore: summary-mode criterion failed (run as usual): %s", exc
+            )
+
         # ── Post-Loop Guard + Audit Trail ──
         # 如果有 FlowManifest → 使用带审计追踪的 agent loop
         # If manifests exist → use audited agent loop for post-loop guard
@@ -2693,6 +2717,7 @@ class GatewayCore:
                     user_message, profile_id, session_id, ctx=ctx,
                     steer_text=steer_text, steer_provider=steer_provider,
                     interrupt_provider=interrupt_provider,
+                    summary_wake=_summary_wake,
                 )
             except Exception as exc:
                 logger.error(
@@ -2754,6 +2779,7 @@ class GatewayCore:
                         user_message, profile_id, session_id, ctx=ctx,
                         steer_text=steer_text, steer_provider=steer_provider,
                         interrupt_provider=interrupt_provider,
+                        summary_wake=_summary_wake,
                     )
                 except Exception as exc:
                     logger.error(
@@ -2798,6 +2824,7 @@ class GatewayCore:
                     ctx=ctx,
                     steer_text=steer_text, steer_provider=steer_provider,
                     interrupt_provider=interrupt_provider,
+                    summary_wake=_summary_wake,
                 )
                 result["response"] = response_text
             except Exception as exc:
@@ -2854,6 +2881,7 @@ class GatewayCore:
         steer_text: str | None = None,
         steer_provider: Any = None,
         interrupt_provider: Any = None,
+        summary_wake: dict | None = None,
     ) -> str:
         """Execute the agent loop for a profile.
 
@@ -2862,6 +2890,10 @@ class GatewayCore:
 
         🔴 steering / interrupt 参数**仅在启用时**传参：未启用时不多传任何
         kwarg，注入的 agent_fn 与旧签名逐字兼容（零回归）。
+
+        🔴 ``summary_wake`` 同款纪律（卡片 TASK-0007）：**只在本条入站确实是
+        「唤醒本体」时**才多传这一个 kwarg —— 非汇总模式的消息与改动前**逐字
+        相同**（注入的 agent_fn 也照旧收不到它）。
         """
         # Load profile config
         config = await self._load_config(profile_id)
@@ -2883,6 +2915,9 @@ class GatewayCore:
             kwargs["steer_provider"] = steer_provider
         if interrupt_provider is not None:
             kwargs["interrupt_provider"] = interrupt_provider
+        if summary_wake:
+            # 唤醒本体 ⇒ 汇总模式（只总结、不执行）· Summarise-only turn.
+            kwargs["summary_wake"] = summary_wake
 
         # Run — pass ctx for memory + group-aware injection
         return await agent_fn(user_message, config, **kwargs)
@@ -2894,12 +2929,16 @@ class GatewayCore:
         steer_text: str | None = None,
         steer_provider: Any = None,
         interrupt_provider: Any = None,
+        summary_wake: dict | None = None,
     ) -> tuple[str, list[Any]]:
         """Execute agent loop with tool call audit trail · 带审计追踪的 Agent Loop。
 
         steering / interrupt 参数透传给
         :func:`~shepherd.core.loop.agent_loop_with_audit`；注入落 audit trail
         （``steer_injection``），中断落 ``interrupt``。
+
+        ``summary_wake``（卡片 TASK-0007）：非空 ⇒ **汇总模式**（唤醒本体），
+        与 :meth:`_run_agent` 同一纪律 —— 只在启用时多传一个 kwarg。
 
         Returns:
             (response_text, audit_trail): LLM 回复 + ToolCallRecord 列表
@@ -2921,6 +2960,8 @@ class GatewayCore:
             kwargs["steer_provider"] = steer_provider
         if interrupt_provider is not None:
             kwargs["interrupt_provider"] = interrupt_provider
+        if summary_wake:
+            kwargs["summary_wake"] = summary_wake
 
         return await agent_loop_with_audit(user_message, config, **kwargs)
 

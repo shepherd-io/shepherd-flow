@@ -1500,7 +1500,67 @@ def _build_review_insight_injection(profile_id: str = "", *, limit: int = 0) -> 
     return "\n".join(body)
 
 
-# ── 引用注入：人类显式引用「系统消息」· Quoted system-message injection ─────
+# ── 汇总模式标记（卡片 TASK-0007 · 设计 §L2）· Summary-mode marker ─────────
+#
+# 唤醒本体 ⇒ 进入**汇总模式**：本体这一次处理的是**信息流**（结果 → 人类），
+# 不是**动作流**（任务 → 产出）。
+#
+# 🔴 本段是**软约束**的一半：把「这一轮只总结、不执行」**明确告诉**模型；
+#    另一半（硬）是**工具集收窄**（``core/loop.py`` 置策略 ⇒ 写盘 / 执行 / 派发
+#    类工具在 schema 与执行面都不存在）。两半**各自独立可关**（设计 §九 第 8 条）。
+#
+# 🔴 本块只**告知**本轮性质：不产生授权、不改变入站来源（它不是用户发言）。
+#    与引用段 / 复盘结论段同一规约：文案取 ``inject.*``、经唯一入口
+#    ``_prepend_user_message``、随注入块落**注入留痕**（tag=summary 可筛）。
+#    结构性断言见 tests/test_injection_channel_audit.py。
+#: locale 取不到时的兜底文案（与 zh 逐字一致；保证汇总模式的标记永不静默消失）
+_SUMMARY_MODE_FALLBACK = (
+    "【汇总模式 —— 只总结、不执行】本体被唤醒，是因为「有结果要处理」，"
+    "不是「有活要干」。本条入站是分身干完活后的结论回注（署名 {by} · 锚点 {anchor}）。"
+    "本轮只做三件事：① 收敛结果 ② 向用户汇报 ③ 决策下一步。"
+    "不要下场执行（不写文件、不跑命令、不派发新任务、不建 Story）；要干活就派分身。"
+)
+
+
+def _build_summary_mode_injection(wake: dict) -> str:
+    """构造「汇总模式」注入段（带唤醒事实）· Build the summary-mode injection part.
+
+    带上**唤醒事实**（署名 / 锚点）：模型据此知道「这是谁干的活、为哪件事」，
+    而不是把一条凭空出现的结论当成新任务（本次事故的形态）。
+
+    取不到文案 ⇒ 用兜底常量（**强注入通道永不静默失效**，与边界标记同款纪律）。
+    """
+    by = str((wake or {}).get("by") or "-")
+    anchor_kind = str((wake or {}).get("anchor_kind") or "")
+    anchor = str((wake or {}).get("anchor") or "")
+    anchor_text = f"{anchor_kind}:{anchor}" if anchor else "-"
+    try:
+        return reporter.locales.t("inject.summary_mode", by=by, anchor=anchor_text)
+    except Exception:
+        return _SUMMARY_MODE_FALLBACK.format(by=by, anchor=anchor_text)
+
+
+def _summary_wake_from_raw(raw: dict) -> dict:
+    """读「唤醒本体」的**框架标记** · Read the wake mark off the inbound payload.
+
+    判据在**载荷**里（``summary_mode.WAKE_KEY``），不在提示词里，也不在工具参数里
+    —— 因此模型改不了它（与 ``_flute_original`` 同一处置位：都是「这条消息
+    **从哪来**」的进程级事实）。
+
+    读不到 / 开关关 / 读取本身坏掉 ⇒ ``{}`` = **普通入站**（回到接线前形态）：
+    不注入标记。绝不因为「判据层出问题」而把一条普通消息当成汇总模式。
+    """
+    try:
+        from shepherd.flow import summary_mode as _summary
+
+        if not _summary.enabled(PROFILE):
+            return {}
+        return _summary.wake_from_payload(raw)
+    except Exception as exc:  # noqa: BLE001 - 判据层坏掉 ⇒ 按普通入站处理
+        print(f"[summary-mode] ⚠️ 唤醒标记读取失败（本次按普通入站处理）: {exc}", flush=True)
+        return {}
+
+
 # 出站给人类的消息**一律不进模型**（通道分离，见上）；**唯一例外**是「人类显式引用了
 # 那条系统消息」——那不是「系统往模型里塞内容」，而是「人类把系统消息作为讨论对象
 # 带回模型」。因此引用段必须满足三条：
@@ -3571,6 +3631,19 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     if _review_part:
         prefix_parts.append(_review_part)
 
+    # ── 汇总模式标记（卡片 TASK-0007 · 设计 §L2）──────────────────────────
+    # 唤醒本体（分身结论回注）⇒ 这一轮只做「收敛 / 汇报 / 决策下一步」。
+    # 本段是**软约束**（明确告知本轮性质）；**硬约束**（工具集收窄，写盘 / 执行 /
+    # 派发 / 建 Story 一律拿不到）在 core/loop.py 由**同一份载荷判据**置位 ——
+    # 两半各自独立可关：只关收窄时本段仍在（分档退让，退一步而不是全退）。
+    # 🔴 判据只认载荷里的框架标记 ⇒ 普通消息（含用户发言）永远不进这一段。
+    _summary_wake = _summary_wake_from_raw(raw)
+    _summary_part = (
+        _build_summary_mode_injection(_summary_wake) if _summary_wake else ""
+    )
+    if _summary_part:
+        prefix_parts.append(_summary_part)
+
     # 空段不参与成块（避免注入块里出现孤立的 ``---`` 分隔）
     prefix_parts = [p for p in prefix_parts if p]
     if prefix_parts:
@@ -3578,7 +3651,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         #    含引用段时打 tag=quote / 含复盘结论时打 tag=review：审计里这两个来源可筛
         _tags = (["quote"] if _quoted_system_id else []) + (
             ["review"] if _review_part else []
-        )
+        ) + (["summary"] if _summary_part else [])
         _block = _build_injected_block(prefix_parts)
         _injection_audit(chat_id, _block, ",".join(_tags))
         prefix_parts = [_block]
@@ -4150,8 +4223,15 @@ def _synthetic_handoff_event(user_id: str, chat_id: str, text: str, record: dict
     为什么复用飞书形态而不是另起一条注入通路：**接续就是一次正常入站** ——
     同一条管线才有 flow 识别 / 记忆闸门 / 会话焦点 / 投递分层 / 出站身份
     （另起一条 = 又一份平行实现，必漏）。
+
+    🔴 **同时打出「唤醒本体」的框架标记**（卡片 TASK-0007 · 设计 §L2）：
+    这一条入站的第一性身份 = **有结果要处理**（不是有活要干）⇒ 本体这一次处理
+    处于**汇总模式**：只收敛 / 汇报 / 决策下一步，不下场执行。
+    标记写在**载荷**里（``summary_mode.WAKE_KEY``，与 ``_flute_original`` 同层）：
+    它是**框架产出这条消息时**写下的进程级事实，模型改不了 —— 判据因此不可伪造
+    （写点唯一，就是这里）。
     """
-    return {
+    raw = {
         "event": {
             "message": {
                 "message_id": f"handoff-{record.get('id') or 0}",
@@ -4163,6 +4243,34 @@ def _synthetic_handoff_event(user_id: str, chat_id: str, text: str, record: dict
             "sender": {"sender_id": {"open_id": user_id}},
         }
     }
+    try:
+        from shepherd.flow import summary_mode as _summary
+
+        # 🔴 总开关关掉 ⇒ **不标记**（回到接线前：载荷上不留这个键）。
+        #    读侧另有开关判定（纵深防御），写侧这一处让「关」在载荷层面就成立。
+        _enabled = _summary.enabled(PROFILE)
+        if not _enabled:
+            return raw
+
+        # 锚点事实（优先级同 ``avatar_handoff.ANCHOR_FIELDS``：越靠前越精确）
+        _anchor_kind = ""
+        _anchor = ""
+        for _field in ("story_id", "conversation_id", "message_id"):
+            _value = str(record.get(_field) or "")
+            if _value:
+                _anchor_kind, _anchor = _field, _value
+                break
+        _summary.mark_wake(
+            raw,
+            wake_id=record.get("id"),
+            by=str(record.get("by") or ""),
+            anchor_kind=_anchor_kind,
+            anchor=_anchor,
+        )
+    except Exception as exc:  # noqa: BLE001 - 标记层坏掉不得让接续投不出去
+        # ⚠️ 标记失败 ⇒ 这一次就是**普通入站**（回到接线前）：能跑，但不收窄。
+        print(f"[handoff] ⚠️ 汇总模式标记失败（本次按普通入站处理）: {exc}", flush=True)
+    return raw
 
 
 def _consume_handoff(record: dict) -> None:
