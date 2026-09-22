@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
 from . import db as flow_db
+from . import story_owner
 
 logger = logging.getLogger(__name__)
 
@@ -387,7 +388,24 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
     # ③ 阶段 1：Story 创建（一定发生，机械完成）
     #    创建归属同一步写入 —— **机械解析**（不靠调用方记得传，见
     #    :func:`resolve_creator_incarnation`）：归档规则据此判断责任主体。
+    #
+    #    ➕ **所有者登记**（P0 · 设计 §L2.5）：所有者与「创建归属」是**两个维度**
+    #    （归属 = 谁申请了这条脉络资源，可能是分身 ``X#3``；所有者 = 谁有权调度它，
+    #    **永远只能是本体**）。这里机械解析所有者，与归属同一处落地 ——
+    #    两条记录同时存在，**互不推导**（新行不靠从 creator 反解）。
+    #
+    #    ⚠️ **本函数不拒绝分身创建**：本函数是**机械落库原语**，其中一条调用路径是
+    #    「上游发来 request ⇒ 需求落地成 Story」（设计 §四①：需求方 = 人类 / 上游，
+    #    上游**有权**定义需求）。那次创建不是「分身自己决定要开新活」，而是框架在
+    #    替上游把需求**物化**成边界。**自我发起**的两条路径各有各的闸：
+    #    ``tools/story_create``（自己决定开新 Story）与
+    #    ``tools/send_message``（自己决定向对方开新会话 ⇒ 真回声入口）。
     title_clean, _truncated = flow_db.truncate_title(t.title or t.content or "", max_len=50)
+    creator = resolve_creator_incarnation(t)
+    actor = story_owner.current_actor()
+    new_owner = story_owner.normalize_owner(
+        story_owner.derive_owner_from_creator(creator) or actor.host
+    )
     story = flow_db.create_story(
         title=title_clean,
         content=t.content or "",
@@ -395,11 +413,15 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
         user_id=t.user_id or "",
         source_type=t.source_type or "",
         source_ref=t.source_ref or "",
-        created_by_incarnation=resolve_creator_incarnation(t),
+        created_by_incarnation=creator,
+        owner=new_owner,
         reply_channel=t.reply_channel or "none",
         flow="",
         flow_status="",
     )
+    # 留痕（**登记即留证**）：写库与留痕分两步，留痕失败不影响创建
+    # （``claim_owner`` 内部对失败只记 ERROR —— 审计层坏了不让业务停摆）。
+    story_owner.claim_owner(story.id, agent=new_owner, actor=actor)
 
     # ④ 阶段 2：flow 绑定（可能延后 —— 取决于匹配结果）
     candidates = resolve_flow_candidates(

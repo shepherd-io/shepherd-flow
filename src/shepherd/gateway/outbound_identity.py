@@ -132,9 +132,42 @@ def build_identity(agent: str, number: int) -> str:
 # **两个**值（A1 单上下文单线程），**归属与署名分离**（见模块注释）：
 #   ``_host``    —— **本体** agent id（归属 · 路由用）：进程级事实，网关启动即绑定
 #   ``_byline``  —— **署名** ``{本体名}·{N}号``（展示用）：空串 = 本体（无号）
+# ➕ 第三个：``_channel`` —— **本条入站来自哪条通道**（``human`` | ``system``）。
+#   为什么归属 / 署名叫「谁在说」，通道叫「这是谁开的口」：
+#     转让类判定（``flow/story_owner``）要区分「人类显式指定」与「智能体自行决定」，
+#     而这件事**只有网关知道**（判据 = 入站是否携带唤醒源载荷，见
+#     ``gateway/core._inbound_channel``）—— 模型自述不算。
+#     ⇒ 由网关置位、由下游只读；模型改不了它。
 _host: str = ""
 _byline: str = ""
+_channel: str = ""
 _lock = threading.Lock()
+
+
+def bind_channel(channel: str) -> str:
+    """置位「本条入站的通道」· Bind the channel of the current inbound.
+
+    Args:
+        channel: ``human``（飞书 / CLI / mock —— 人类开口）或
+            ``system``（牧笛 —— 智能体调度）。空串 = 未知（保守：不当成人类）。
+
+    Returns:
+        生效的通道（空串输入 ⇒ 不覆盖已有绑定）。
+    """
+    global _channel
+    value = (channel or "").strip() if isinstance(channel, str) else ""
+    if not value:
+        with _lock:
+            return _channel
+    with _lock:
+        _channel = value
+        return _channel
+
+
+def channel() -> str:
+    """本条入站的通道（``human`` | ``system`` | 空 = 未知）· Inbound channel."""
+    with _lock:
+        return _channel
 
 
 def bind_host(agent: str) -> str:

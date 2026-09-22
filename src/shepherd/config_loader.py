@@ -231,6 +231,39 @@ DEFAULT_CONFIG: dict = {
             # 消费方：``gateway/run_feishu.py::_handoff_landing``（现读，不缓存）
             "handoff_channel_fallback": True,
         },
+        # ── Story 所有者模型（P0 · 设计 §L2.5）· Story owner model ──
+        # 依据：设计文档「本体唤醒的意义 & Story 派发权」§L2.5（**用户已审定**）。
+        #   ① 每条 Story 有且仅有一个所有者（**本体**，分身不得担任）
+        #   ② 只有所有者可以调度（派发 / 拆解 / 推进）
+        #   ③ 只有「本体」能创建新 Story / 开新会话
+        #   ④ 所有者可转让，但**只由人类显式指定**触发
+        # 🔴 三个开关**各自独立**（设计 §九 第 8 条「三层各自可单独关闭，回落现状」）：
+        #    出问题时可只关坏掉的那一层，不必整体回退。
+        # 关闭语义 = **完全回到接线前**：不登记 / 不判定 / 不拒绝 / 不写审计。
+        "story": {
+            # ① 所有者登记 + ③ 是否按所有者判定调度权
+            "owner_model": True,
+            # ② 分身（与其它智能体）**无创建权**：不得创建新 Story / 开新会话
+            "creation_guard": True,
+            # ④ 转让**仅人类显式指定**触发（关 ⇒ 回到「谁都能转」的接线前形态）
+            "human_only_transfer": True,
+        },
+    },
+    # ── 网关层（P0 · 设计 §L2.5 兜底）· Gateway-level guards ──
+    "gateway": {
+        # ── 跨会话风暴熔断 · Cross-conversation storm fuse ──
+        # 🔴 判据**不按**「单会话回合数」：每轮都开新 conv ⇒ 那个计数器每轮复位
+        #    ⇒ 永远达不到上限（用户实测判定：那条防线在拦一个不会累积的量）。
+        # 改按 **同一对智能体在时间窗内的新会话总数**（会累积、能熔断）。
+        # 熔断后**停止处理这一对的消息**，直到**人工解除**（不自动过期）。
+        # 关闭语义 = 回到接线前：不计数、不熔断、不拦截。
+        "storm_fuse": {
+            "enabled": True,
+            # 时间窗（秒）· Sliding window size
+            "window_seconds": 600,
+            # 窗内新会话数**超过**这个值 ⇒ 熔断 + 告警（"10 分钟内 > 5 个"）
+            "max_new_conversations": 5,
+        },
     },
     # ── 工具默认值 · Tool defaults ──
     # 文件读取的「三层访问分层」上界（设计文档 §11.2 访问分层 + §12.13 数据量与任务量解耦）。
@@ -448,6 +481,57 @@ def load_feature_flag(
     if not isinstance(raw, bool):
         raise ValueError(
             f"feature flag {dotted!r} must be a bool (true/false), got {raw!r}"
+        )
+    return raw
+
+
+def load_config_value(
+    path: str,
+    *,
+    agent: str = "",
+    base_dir: str | None = None,
+) -> Any:
+    """配置项**统一入口**（非布尔）· The single config-value entry point.
+
+    与 :func:`load_feature_flag` **同一套层级与同一份默认值**（``DEFAULT_CONFIG``
+    是唯一真源），区别只有一处：本函数不做 ``bool`` 断言，用于**数字 / 时长 / 阈值**
+    这类可调项（开关只回答「开不开」，阈值回答「多少」）。
+
+    为什么要有它：数字若各自散落在模块里硬编码，改一个阈值就得改代码、重启服务
+    —— 而「数字可以拍，行为不能拍」是本仓的既定纪律（分身上限同款）。
+
+    Args:
+        path: 点分路径（如 ``gateway.storm_fuse.window_seconds``）
+        agent: 空 = 实例层；非空 = 实例层 + 该 Profile 覆盖（灰度）
+        base_dir: 配置根覆盖（缺省 ``SHEPHERD_HOME`` / ``~/.shepherd``）
+
+    Returns:
+        生效值（类型由 ``DEFAULT_CONFIG`` 的默认值承担）。
+
+    Raises:
+        ValueError: 路径**未在 DEFAULT_CONFIG 里声明**（拼错的键名若被默默当成
+            某个默认值，实际生效的就是**另一个数** —— 那正是要消灭的静默失败）。
+            值本身非法（类型不符）由**消费方**判 —— 它才知道合法的取值空间。
+    """
+    dotted = (path or "").strip()
+    if not dotted:
+        raise ValueError("load_config_value: empty config path")
+
+    instance = load_instance_config(base_dir)
+    merged = instance
+
+    agent = (agent or "").strip()
+    if agent:
+        try:
+            merged = load_profile_config(agent, base_dir)
+        except FileNotFoundError:
+            merged = instance
+
+    raw = _lookup_dotted(merged, dotted)
+    if raw is _MISSING or raw is None:
+        raise ValueError(
+            f"config value {dotted!r} is not declared in DEFAULT_CONFIG "
+            f"(config_loader) — 配置项必须先在单一真源里声明"
         )
     return raw
 

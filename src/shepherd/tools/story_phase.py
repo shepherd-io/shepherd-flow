@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Optional
 
 from ..flow.db import (
     ensure_schema,
@@ -60,6 +60,28 @@ def set_advance_callbacks(send_notify_fn) -> None:
     _send_notify_fn = send_notify_fn
 
 
+def _owner_gate(story_id: str) -> Optional[str]:
+    """所有权闸（P0 · 设计 §L2.5）· Ownership gate for advance / complete.
+
+    「推进」在 §L2.5 的调度定义里（派发 / 拆解 / **推进**）⇒ 只有**所有者**可以做，
+    且**分身一律不做**。两条判据都由 ``flow.story_owner.may_dispatch`` 承担 ——
+    这里只负责把结果翻成工具回话（同一个形状，模型不用学两套）。
+
+    Returns:
+        拒绝时的 JSON 回话；放行 ⇒ ``None``。
+    """
+    from ..flow import story_owner as owner_model
+
+    judge = owner_model.may_dispatch(story_id)
+    if judge.allowed:
+        return None
+    return owner_model.refusal_payload(judge, hint=(
+        "推进 / 完成属于调度动作，只随 Story 所有权（且分身不做调度）。"
+        "分身请用 feedback / deliver 把结果交回派发者 · "
+        "Advancing a Story is a dispatch action; only the owner (a host) may do it."
+    ))
+
+
 def _notify(kind: str, story_id: str, data: dict | None = None) -> None:
     """Fire-and-forget advance status notification via injected callback.
 
@@ -101,6 +123,12 @@ async def story_advance_handler(story_id: str) -> str:
         story = get_story(story_id)
     except KeyError:
         return json.dumps({"error": f"Story not found: {story_id}"})
+
+    # ── 🚫 所有权闸（P0 · 设计 §L2.5）：**推进 = 调度** ──────────────────
+    # 「推进」在 §L2.5 的调度定义里（派发 / 拆解 / **推进**）⇒ 只有所有者可以做。
+    refusal = _owner_gate(story_id)
+    if refusal is not None:
+        return refusal
 
     # Save phase states BEFORE refresh to detect which phase just completed
     phases_before = get_story_phases(story_id)
@@ -327,6 +355,12 @@ async def story_complete_handler(
         story = get_story(story_id)
     except KeyError:
         return json.dumps({"error": f"Story not found: {story_id}"})
+
+    # ── 🚫 所有权闸（P0 · 设计 §L2.5）：**完成 = 调度终态** ──────────────
+    # 与 advance 同一判据（「推进」的终点）—— 同一件事不能一个单位管一个不管。
+    refusal = _owner_gate(story_id)
+    if refusal is not None:
+        return refusal
 
     refresh_phase_statuses(story_id)
 

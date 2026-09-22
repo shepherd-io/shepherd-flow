@@ -27,6 +27,10 @@ class FlowStory:
     source_ref: str = ""        # 来源标识（chat_id|user_id / job_id / conv_id …）
     # ── 创建归属（v1.3「归属决定归档」）· creation attribution ──
     created_by_incarnation: str = ""   # human | timer | <agent>#<N> | 空 = 未登记
+    # ── Story 所有者（P0 · L2.5 所有者模型）· Story owner ──
+    # 取值 = **本体 agent id**（无号）。空 = 未登记。分身形态（``<agent>#<N>``）
+    # 是**非法**取值 —— 写入一律经 ``flow/story_owner.normalize_owner``。
+    owner: str = ""
     reply_channel: str = "none"  # 结果回哪里：feishu | flute | none
     flow: str = ""              # 绑定的已知流程模板名；空 = 未绑定
     flow_status: str = ""       # '' | bound | unbound | pending_selection | awaiting_human
@@ -296,6 +300,12 @@ def ensure_schema() -> None:
             source_type TEXT NOT NULL DEFAULT '',
             source_ref  TEXT NOT NULL DEFAULT '',
             created_by_incarnation TEXT NOT NULL DEFAULT '',
+            -- 🔴 Story 所有者（P0 · L2.5《Story 所有者模型》）——
+            --    **永远是「本体」**（agent id，无号）：分身不得担任所有者
+            --    （因此本列**绝不允许**出现 ``<agent>#<N>`` / ``本名·N号`` 形态）。
+            --    单值列 ⇒ 「有且仅有一个所有者」由 schema 保证，不需要第二张表。
+            --    空 = **未登记**（历史行；读方走保守分支，见 flow/story_owner.py）。
+            owner       TEXT NOT NULL DEFAULT '',
             reply_channel TEXT NOT NULL DEFAULT 'none',
             flow        TEXT NOT NULL DEFAULT '',
             flow_status TEXT NOT NULL DEFAULT '',
@@ -575,11 +585,74 @@ def ensure_schema() -> None:
         CREATE INDEX IF NOT EXISTS idx_ah_story ON avatar_handoff(story_id);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_ah_scene
             ON avatar_handoff(scene_id) WHERE scene_id <> '';
+
+        -- ── Story 所有者事件（P0 · L2.5 所有者模型）· Owner event log ──
+        -- 🔴 为什么**每一次**判定都留痕（含被拒）：
+        --   「非所有者派发被拒」「本体自行转让不生效」这两条验收，本质是
+        --   **「有人试过、被挡住了」** —— 没有留痕的被拒是**看不见的**拒绝，
+        --   既无法审计，也无法证明防线真的在工作（同 audit 层级一的原则：
+        --   拒绝必须可发现）。``allowed`` 三态语义：1 = 放行，0 = 拒绝。
+        --   ⚠️ 本表**不设 FK 到 flow_stories**：判定可能针对一条已删/不存在的
+        --     Story（那本身就是一次被拒），留痕必须比 Story 活得久（同 avatar_*）。
+        CREATE TABLE IF NOT EXISTS story_owner_log (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            story_id    TEXT NOT NULL DEFAULT '',
+            action      TEXT NOT NULL DEFAULT '',   -- create|dispatch|transfer|claim
+            actor_host  TEXT NOT NULL DEFAULT '',   -- 本体 agent（归属）
+            actor_by    TEXT NOT NULL DEFAULT '',   -- 署名（非空 = 本次是分身）
+            channel     TEXT NOT NULL DEFAULT '',   -- human|system|空
+            prev_owner  TEXT NOT NULL DEFAULT '',
+            new_owner   TEXT NOT NULL DEFAULT '',
+            trigger     TEXT NOT NULL DEFAULT '',   -- human|agent|timer|system
+            allowed     INTEGER NOT NULL DEFAULT 0,
+            reason      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_so_story ON story_owner_log(story_id, id);
+        CREATE INDEX IF NOT EXISTS idx_so_action ON story_owner_log(action, allowed, id);
+
+        -- ── 跨会话风暴（P0 · L2.5 兜底）· Cross-conversation storm ──
+        -- 🔴 判据**不按**「单会话回合数」（用户实测：每轮都开新 conv ⇒ 计数器每轮
+        --   重置 ⇒ 永远达不到上限，那条防线在拦一个**根本不会累积的量**）。
+        --   改按 **「同一对智能体在时间窗内的新会话总数」** —— 计数对象是
+        --   ``(pair_key, conv_id)`` 的**去重行数**，窗口滑动 ⇒ 会累积。
+        -- ``pair_key`` = 两个 agent id **排序后**拼接（对称：A↔B 与 B↔A 是同一对）。
+        CREATE TABLE IF NOT EXISTS conv_storm_events (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            pair_key   TEXT NOT NULL,
+            pair_a     TEXT NOT NULL DEFAULT '',
+            pair_b     TEXT NOT NULL DEFAULT '',
+            conv_id    TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_cse_pair ON conv_storm_events(pair_key, id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_cse_pair_conv
+            ON conv_storm_events(pair_key, conv_id) WHERE conv_id <> '';
+
+        -- 熔断闸：一行 = 这一对**当前处于熔断**（``released_at IS NULL``）。
+        -- 解除是**人工动作**（写入 released_at + released_by），不自动过期 ——
+        -- 「熔断后停止处理这一对的消息，直到人工解除」是裁定原文。
+        CREATE TABLE IF NOT EXISTS conv_storm_fuse (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            pair_key       TEXT NOT NULL,
+            pair_a         TEXT NOT NULL DEFAULT '',
+            pair_b         TEXT NOT NULL DEFAULT '',
+            reason         TEXT NOT NULL DEFAULT '',
+            trigger_count  INTEGER NOT NULL DEFAULT 0,
+            window_seconds INTEGER NOT NULL DEFAULT 0,
+            threshold      INTEGER NOT NULL DEFAULT 0,
+            fused_at       TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            released_at    TEXT,
+            released_by    TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_csf_open
+            ON conv_storm_fuse(pair_key) WHERE released_at IS NULL;
     """)
     _ensure_story_content_column(conn)
     _ensure_story_archived_at_column(conn)
     _ensure_story_trigger_columns(conn)
     _ensure_story_creator_column(conn)
+    _ensure_story_owner_column(conn)
     _ensure_avatar_state_column(conn)
     # ⚠️ 索引必须建在**补列之后**：老库（C1 建的表）此刻刚拿到 state 列，
     #    把它写进上面的 executescript 会在老库上炸（no such column: state）——
@@ -688,6 +761,44 @@ def _ensure_story_creator_column(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_story_owner_column(conn: sqlite3.Connection) -> None:
+    """幂等迁移：为旧 flow_stories 表补 ``owner`` 列（Story 所有者 · P0 · L2.5）。
+
+    与 :func:`_ensure_story_creator_column` 同模式：新库由 ``CREATE TABLE`` 直接
+    带列；旧库 ``PRAGMA table_info`` 检测后 ``ALTER TABLE ADD COLUMN`` 补齐
+    （可重复执行 —— 补过即返回）。
+
+    ⚠️ 补列时**机械回填**（只在「刚补上」那一次做 —— 同
+    :func:`_ensure_avatar_state_column` 的理由：``ensure_schema`` 会被**每次读**
+    调用，无条件 UPDATE 等于让只读路径每次抢写锁）。
+
+    回填规则（**机械可判，不猜**）：
+
+      - ``created_by_incarnation`` 是具现形态（``<agent>#<N>``）⇒ 所有者 = **本体**
+        ``<agent>``（分身不得担任所有者 ⇒ 只取号数之前的那一段，这是**机械**截取，
+        不是语义判断）
+      - ``human`` / ``timer`` / 空 ⇒ 留空 = **未登记** —— 这两类创建者的**本体**
+        已经无从考证（历史行里没人记过是哪个网关进程建的）⇒ **不猜**。
+        读方对空串走保守分支（本体放行 / 分身一律拒），见 ``flow/story_owner.py``。
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(flow_stories)")}
+    if not cols or "owner" in cols:
+        return
+    conn.execute(
+        "ALTER TABLE flow_stories ADD COLUMN owner TEXT NOT NULL DEFAULT ''"
+    )
+    rows = conn.execute(
+        "SELECT id, created_by_incarnation FROM flow_stories "
+        "WHERE created_by_incarnation LIKE '%#%' AND owner = ''"
+    ).fetchall()
+    for row in rows:
+        host = (row["created_by_incarnation"] or "").split("#", 1)[0].strip()
+        if host:
+            conn.execute(
+                "UPDATE flow_stories SET owner = ? WHERE id = ?", (host, row["id"])
+            )
+
+
 def _ensure_story_content_column(conn: sqlite3.Connection) -> None:
     """幂等迁移：为已存在的旧 flow_stories 表补 content 列（Title/Content 分离）。
 
@@ -760,6 +871,7 @@ def create_story(
     flow: str = "",
     flow_status: str = "",
     created_by_incarnation: str = "",
+    owner: str = "",
 ) -> FlowStory:
     """创建 Story：title（摘要）与 content（完整需求）分开落库。
 
@@ -772,26 +884,54 @@ def create_story(
     （``human`` / ``timer`` / ``<agent>#<N>`` / 空 = 未登记）。本函数**只落库、
     不解析**归属 —— 机械解析在唯一入口 :func:`trigger.trigger_story`
     （:func:`normalize_creator` 也在那里）。
+
+    ``owner`` = **Story 所有者**（P0 · L2.5）：**永远是本体 agent id**（无号）。
+    本函数同样**只落库、不归一化** —— 归一化与「分身不得担任所有者」的判定在
+    ``flow/story_owner.py``（``normalize_owner`` / ``claim_owner``），
+    因为那两件事要读**运行身份**，不是本层能知道的。
     """
     import uuid
     story_id = f"story-{uuid.uuid4().hex[:8]}"
     created_by = (created_by_incarnation or "").strip()
+    owner_clean = (owner or "").strip()
     conn = _connect()
     conn.execute(
         "INSERT INTO flow_stories "
         "(id, title, content, assignee, user_id, source_type, source_ref,"
-        " created_by_incarnation, reply_channel, flow, flow_status) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " created_by_incarnation, owner, reply_channel, flow, flow_status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             story_id, title, content, assignee, user_id,
-            source_type, source_ref, created_by, reply_channel or "none",
-            flow, flow_status,
+            source_type, source_ref, created_by, owner_clean,
+            reply_channel or "none", flow, flow_status,
         ),
     )
     conn.commit()
     row = conn.execute("SELECT * FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
     conn.close()
     return _row_to_story(row)
+
+
+def set_story_owner(story_id: str, owner: str) -> bool:
+    """写入 Story 所有者（**单值覆盖** ⇒ 同一时刻有且仅有一个）· Set the owner.
+
+    🔴 覆盖语义是「转让」的落点：A → B 之后 A 不再是所有者（不是并存两个）。
+    调用方必须先过 ``flow/story_owner`` 的判定（谁能转、由什么触发）；
+    本函数只负责**唯一性**那一半（单列单值）。
+
+    Returns:
+        True = 有行被更新；False = Story 不存在（**不静默造行**）。
+    """
+    conn = _connect()
+    cur = conn.execute(
+        "UPDATE flow_stories SET owner = ?, "
+        "updated_at = datetime('now', 'localtime') WHERE id = ?",
+        ((owner or "").strip(), story_id),
+    )
+    changed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
 
 
 def set_story_flow(story_id: str, flow: str, flow_status: str = "bound") -> None:
@@ -1024,6 +1164,7 @@ def _row_to_story(row: sqlite3.Row) -> FlowStory:
         source_type=_col("source_type"),
         source_ref=_col("source_ref"),
         created_by_incarnation=_col("created_by_incarnation"),
+        owner=_col("owner"),
         reply_channel=_col("reply_channel", "none"),
         flow=_col("flow"),
         flow_status=_col("flow_status"),

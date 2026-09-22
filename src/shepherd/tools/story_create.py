@@ -99,6 +99,41 @@ def _project_scope(story_id: str) -> Optional[dict]:
     return context_dict(resolve_context(story_id))
 
 
+def _owner_gate(entity: str, story_id: str) -> Optional[str]:
+    """所有权闸（P0 · 设计 §L2.5）· Ownership gate for the story_create tool.
+
+    两个实体各管一条判据（**都在任何写操作之前** —— 拒绝的语义是「什么都没发生」，
+    不许出现「建了一半才说不许」）:
+
+      - ``entity='story'``        ⇒ **创建权**：只有本体能创建新 Story（根治点）
+      - ``entity='phase'/'task'`` ⇒ **派发权**：拆解 = 派发，只有**所有者**可以
+
+    Returns:
+        拒绝时的 JSON 回话；放行 / 不适用 ⇒ ``None``。
+    """
+    from ..flow import story_owner as owner_model
+
+    if entity == "story":
+        judge = owner_model.may_create_story()
+        if judge.allowed:
+            return None
+        return owner_model.refusal_payload(judge, hint=(
+            "新 Story / 新会话只能由「本体」创建（与人类确认是所有者的独占职责）。"
+            "分身请把结果**交付回派发者**（deliver），由本体决定要不要开新活 · "
+            "Only the host may open a new Story; an incarnation reports back instead."
+        ))
+    if entity in ("phase", "task") and story_id:
+        judge = owner_model.may_dispatch(story_id)
+        if judge.allowed:
+            return None
+        return owner_model.refusal_payload(judge, hint=(
+            "派发（拆解 / 推进）只随 Story 所有权 —— 只有这条 Story 的所有者可以拆 "
+            "Phase / Task。分身只对「派给它的那一条」负责（feedback / deliver）· "
+            "Dispatch follows Story ownership; an incarnation only reports back."
+        ))
+    return None
+
+
 async def handler(
     entity: str,
     title: str,
@@ -128,7 +163,8 @@ async def handler(
                  （这次在哪儿干活）；未给 ⇒ 不绑；给了但项目不存在 ⇒ 报错 + 可用清单
 
     Returns:
-        JSON: 创建的实体信息（绑定了项目时附 ``project_scope``）
+        JSON: 创建的实体信息（绑定了项目时附 ``project_scope``）；
+        被所有权闸拒绝时返回 ``{"error": "Ownership refused", "reason": …}``
     """
     try:
         ensure_schema()
@@ -136,6 +172,11 @@ async def handler(
         pass
 
     entity = entity.lower().strip()
+
+    # ── 🚫 所有权闸（P0 · 设计 §L2.5）· Ownership gates ─────────────────
+    refusal = _owner_gate(entity, story_id)
+    if refusal is not None:
+        return refusal
 
     if entity == "story":
         from ..flow import trigger as story_trigger

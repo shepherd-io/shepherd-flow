@@ -251,6 +251,40 @@ def _get_home_channel() -> str:
         return ""
 
 
+def _authority_refusal(effective_type: str, story_id: str) -> str:
+    """创建权 / 派发权闸（P0 · 设计 §L2.5）· Creation + dispatch gate for Flute egress.
+
+    「开新会话」在牧笛协议里 = 发起 ``task`` / ``request`` / ``query``
+    （:func:`_get_or_create_conv_id` 恰恰在这三类上**生成新的 conv id**）。
+    ⇒ 这就是回声链的**入口**：每轮开新 conv ⇒ 每轮的分身都是新的 ⇒
+      「单会话回合数」永远达不到上限（设计 §L3 关键修正）。
+
+    两条判据（与 ``story_create`` 同一套，不另立口径）:
+
+      ① **分身无创建权 / 无开新会话权** —— 它只能回「派给它活的那一方」
+      ② **非所有者无派发权** —— 带 ``story_id`` 时按该 Story 的所有者判
+         （``task`` / ``request`` 是派发类；``query`` 只受 ① 管）
+
+    Returns:
+        拒绝文案（回话给模型）；放行 ⇒ ``""``。
+    """
+    from ..flow import story_owner as owner_model
+
+    opens_conversation = effective_type in ("task", "request", "query")
+    if opens_conversation:
+        judge = owner_model.may_create_story()
+        if not judge.allowed:
+            return (
+                "❌ 分身无创建权 · incarnation may not open a new conversation: "
+                f"{judge.reason}"
+            )
+    if effective_type in ("task", "request"):
+        judge = owner_model.may_dispatch(story_id)
+        if not judge.allowed:
+            return f"❌ 非所有者无派发权 · not the owner: {judge.reason}"
+    return ""
+
+
 async def _send_flute(target: str, message: str, flute_type: str, story_id: str) -> str:
     """Send a Flute message. A2A state machine authority lives in Flute service."""
     if not target or not message:
@@ -278,6 +312,14 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     # v4.1: query and chat are exempt — they don't require story_id.
     if not story_id and effective_type in ("task", "feedback", "reply", "done"):
         effective_type = "chat"
+
+    # ── 🚫 创建权 / 派发权闸（P0 · 设计 §L2.5）──────────────────────────
+    # 🔴 位置在**归一化之后、生成 conv id 之前**：
+    #    · 归一化之后 ⇒ 被强制降级成 chat 的那条不触发闸（它本来就不开新会话）
+    #    · 生成之前   ⇒ 拒绝时**一行状态都不改**（不留下一个已经开出去的 conv）
+    refusal = _authority_refusal(effective_type, story_id)
+    if refusal:
+        return refusal
 
     # v4.1: conversation_id — generated for task/query (发起方), reused for
     # feedback/reply/done/answer. State machine validation happens in Flute.

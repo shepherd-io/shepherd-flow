@@ -152,6 +152,7 @@ commands:
     desc_archive: "归档需求（默认归档当前会话焦点）"
     desc_tools: "开关工具调用进度显示"
     desc_homechannel: "把当前会话设为系统消息的投递目标"
+    desc_storm: "查看 / 人工解除会话风暴熔断"
   new_session: "🌱 新会话已开始～"
   new_session_model: "- 模型：{model}"
   new_session_provider: "- 提供商：{provider}"
@@ -162,6 +163,15 @@ commands:
   home_channel_set: "✅ Home Channel 已设置\n`{chat_id}`"
   tools_on: "🔊 工具调用进度已开启"
   tools_off: "🔇 工具调用进度已关闭"
+  # /storm · 会话风暴熔断（P0 · 设计 §L2.5 兜底）：熔断不自动过期 ⇒ 人工解除
+  storm_status_empty: "✅ 当前没有熔断中的配对"
+  storm_status_header: "⛔ 当前处于熔断的配对（已停止处理这一对的消息）："
+  storm_status_line: "- {pair}（窗口内触发 {count} 个新会话 / 阈值 {threshold} @ {window} 秒）"
+  storm_released: "✅ 已人工解除：{pair} —— 恢复处理这一对的消息"
+  storm_not_fused: "ℹ️ 这一对不在熔断状态：{pair}"
+  # ⚠️ 中英混排门禁：英文只能出现在**斜杠指令**里（``/storm release``），
+  #    所以参数名用中文描述，不写成 ``<agent-a>``（那会触发混排检查）。
+  storm_release_usage: "用法：/storm 查看状态 ｜ /storm release 两个智能体的名字"
   story_bound: "🔗 已绑定 Story: {title} ({id})（框架事件）\n· 关键事实：状态 = {status}\n· ⚠️ 已接管本会话焦点\n· 你可以：直接继续这条需求 ／ 如需撤销本次绑定，回复「取消绑定」"
   story_resumed_done: "🔗 已恢复 Story 回顾: {title} ({id})（框架事件）\n· 关键事实：该需求已完成，可补充/复盘\n· ⚠️ 已接管本会话焦点（焦点保持）\n· 你可以：补充或复盘 ／ 回复「归档」即终结话题"
   story_reopened: "🔓 Story 已重新打开: {title} ({id})（框架事件）\n· 关键事实：已归档 → 进行中（焦点重新接管）\n· ⚠️ 已接管本会话焦点\n· 你可以：继续推进 ／ /archive {id} 即再次归档"

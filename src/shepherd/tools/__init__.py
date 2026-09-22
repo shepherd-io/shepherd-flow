@@ -33,6 +33,11 @@ from .story_archive import (
     set_bind_context as story_archive_set_bind_context,
     set_locale as story_archive_set_locale,
 )
+# ➕ Story 所有者（P0 · 设计 §L2.5）：查看 / 转让
+# ⚠️ 文件名 ``story_ownership`` 而不是 ``story_owner``：避免与
+#    ``shepherd.flow.story_owner``（判定模块）同名产生的**导入歧义**
+#    （同名模块会互相遮蔽 —— 本仓已有「import 到工具 dict 而不是模块」的先例坑）。
+from .story_ownership import STORY_OWNER_TOOL_DEF
 
 from .list_flute_agents import LIST_FLUTE_AGENTS_TOOL_DEF
 from .cron_tool import CRON_TOOL_DEF, set_locale as cron_set_locale
@@ -58,6 +63,7 @@ __all__ = [
     "STORY_APPROVAL_TOOL_DEF", "story_approval_set_locale",
     "STORY_ARCHIVE_TOOL_DEF", "set_archive_callbacks",
     "story_archive_set_bind_context", "story_archive_set_locale",
+    "STORY_OWNER_TOOL_DEF",
     "LIST_FLUTE_AGENTS_TOOL_DEF",
     "CRON_TOOL_DEF", "cron_set_locale",
     "PROJECT_CREATE_TOOL_DEF", "PROJECT_LIST_TOOL_DEF",

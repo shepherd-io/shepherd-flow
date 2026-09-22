@@ -111,6 +111,10 @@ COMMANDS: tuple[Command, ...] = (
             handler=f"{_FEISHU}:_process_message"),
     Command("/homechannel", "/homechannel", "commands.help.desc_homechannel", "settings",
             needs_human=True, handler=f"{_FEISHU}:_process_message"),
+    # 会话风暴熔断的人工解除（P0 · 设计 §L2.5 兜底）：熔断**不自动过期**，
+    # 解除是**人类动作** ⇒ 这条指令天然 needs_human（智能体没有这条路）。
+    Command("/storm", "/storm [release <a> <b>]", "commands.help.desc_storm", "settings",
+            needs_human=True, handler=f"{_FEISHU}:_process_message"),
 )
 
 #: 指令名元组（守卫/校验用，顺序同 :data:`COMMANDS`）· Command names tuple.

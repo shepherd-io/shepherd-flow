@@ -2020,6 +2020,51 @@ class GatewayCore:
     # ⚠️ 治理层失败**绝不阻断**消息处理：分身额度是治理层，网关是业务层 ——
     #    治理层坏了不能让业务层停摆；但必须记 ERROR（**绝不静默**）。
 
+    # ── 跨会话风暴闸（P0 · 设计 §L2.5 兜底）· Storm gate ─────────────────
+    # 依据：设计文档「本体唤醒的意义 & Story 派发权」§L2.5 / §L3 关键修正。
+    #
+    # 🔴 判据**不按「单会话回合数」**（用户实测判定）：每轮都开新 conv ⇒ 每轮的分身
+    #    都是新的 ⇒ 那个计数器每轮被重置 ⇒ **永远达不到上限**（拦一个不会累积的量）。
+    #    改按 **「同一对智能体在时间窗内的新会话总数」** —— 这个量会累积。
+    #
+    # 位置：**唤醒具现之前**。熔断期间连号数都不发（不占额度、不入队）——
+    # 「停止处理这一对的消息」是裁定原文；发号再拦 = 拦了但资源已经花掉。
+    #
+    # ⚠️ 只作用于**系统调度通道**（牧笛入站）：跨会话风暴是**智能体之间**的现象。
+    #    人类通道不参与 —— 人类给智能体发消息是自己的权利，把它算进「智能体风暴」
+    #    既会误伤，也不可解释（人类看不见熔断提示，只会觉得「我的羊不回我了」）。
+
+    def _storm_gate(self, msg, profile_id: str):
+        """熔断层判定 · Storm gate for one inbound.
+
+        Returns:
+            :class:`~shepherd.gateway.storm_fuse.StormDecision`；不适用
+            （人类通道 / 无发送者 / 开关关闭）⇒ ``None``。
+        """
+        try:
+            from . import storm_fuse
+
+            orig = _flute_original(msg)
+            if not orig:
+                return None                      # 人类通道 ⇒ 不参与
+            sender = str(orig.get("sender") or getattr(msg, "user_id", "") or "")
+            decision = storm_fuse.note_new_conversation(
+                profile_id, sender,
+                _flute_conv_id(msg, orig),
+                agent=profile_id,
+            )
+            if not decision.allowed:
+                logger.error(
+                    "GatewayCore: ⛔ 会话风暴熔断 ⇒ 停止处理这一对 —— pair=%s count=%s "
+                    "threshold=%s window=%ss（人工解除后恢复）",
+                    decision.pair_key, decision.count, decision.threshold,
+                    decision.window_seconds,
+                )
+            return decision
+        except Exception as exc:  # noqa: BLE001 - 熔断层坏掉**不得**让入站停摆
+            logger.warning("GatewayCore: storm gate failed (inbound proceeds): %s", exc)
+            return None
+
     def _wake_avatar_incarnation(self, msg, session_id: str, agent: str):
         """系统调度入站 → **唤醒一个一次性具现**（人类通道**不唤醒**）.
 
@@ -2033,6 +2078,11 @@ class GatewayCore:
           （长期具现）：不记 incarnation、不占额度、不入队、不发号。
         """
         waker = _system_waker(msg)
+        # 🔴 **通道置位（P0 · 设计 §L2.5）**：转让类判定（``flow/story_owner``）
+        #    必须区分「人类显式指定」与「智能体自行决定」—— 这件事**只有网关知道**
+        #    （判据 = 入站是否携带唤醒源载荷），模型自述不算。与归属绑定同一处置位：
+        #    都是「这条消息从哪来」的进程级事实。
+        outbound_identity.bind_channel(_inbound_channel(msg))
         # 🔴 **归属绑定（卡片 TASK-0011 ① · 对外发起者永远是本体）**：
         #    ``profile_id`` 是这条入站真正归属的本体（路由/审计用）。
         #    先绑归属再清署名 ⇒ 后面的出站消息「**有主、无号**」——
@@ -2229,6 +2279,18 @@ class GatewayCore:
 
             # ── ⑤ Agent (per profile) ───────────────────
             for profile_id in profiles:
+                # ── ⓪ 兜底闸：跨会话风暴熔断（P0 · 设计 §L2.5）─────────────
+                # 熔断期间**停止处理这一对的消息**：不发号、不进模型、不回复。
+                # 位置在唤醒之前 —— 「发号再拦」等于拦了但资源已经花掉。
+                storm = self._storm_gate(msg, profile_id)
+                if storm is not None and not storm.allowed:
+                    logger.warning(
+                        "GatewayCore: inbound skipped — pair fused · pair=%s "
+                        "(人工解除后恢复 · manual release required)",
+                        storm.pair_key,
+                    )
+                    continue
+
                 # ── ① 产生：系统调度入站 → 唤醒一个一次性具现（人类通道不唤醒）──
                 # Creation path: a system-scheduled inbound wakes a one-shot incarnation.
                 # 接线点 = **具现模块的唤醒入口**（D2）—— 网关只调用，不自造现场。

@@ -24,6 +24,7 @@ from ..tools import (
     STORY_FLOW_BIND_TOOL_DEF,
     STORY_APPROVAL_TOOL_DEF,
     STORY_ARCHIVE_TOOL_DEF,
+    STORY_OWNER_TOOL_DEF,
     LIST_FLUTE_AGENTS_TOOL_DEF,
     CRON_TOOL_DEF,
     PROJECT_CREATE_TOOL_DEF,
@@ -80,6 +81,10 @@ def _build_registry() -> ToolRegistry:
     # Class-B approval channel (human decisions): register and return, never block.
     registry.register(STORY_APPROVAL_TOOL_DEF)
     registry.register(STORY_ARCHIVE_TOOL_DEF)
+    # story_owner: Story 所有权查看 / 转让（P0 · 设计 §L2.5）——
+    # 每条 Story 有且仅有一个所有者（**本体**），只有所有者可以调度；
+    # 转让**只由人类显式指定触发**（判据 = 入站通道，模型改不了它）。
+    registry.register(STORY_OWNER_TOOL_DEF)
     registry.register(LIST_FLUTE_AGENTS_TOOL_DEF)
     # cron: 智能体侧周期任务通道 —— 所有 profile 主 agent 可见（登记自己的周期工作），
     # 六条边界在工具内强制（归属=调用者 / 上限 / 执行体白名单 / 投递目标 / 递归 / 表达式）。

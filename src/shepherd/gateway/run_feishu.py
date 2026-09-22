@@ -502,6 +502,9 @@ from shepherd.tools.story_delete import set_approval_deps, set_delete_context, s
 from shepherd.tools.story_phase import (
     set_advance_callbacks as story_phase_set_advance_callbacks,
 )
+# ➕ 会话风暴熔断告警出口（P0 · 设计 §L2.5 兜底）—— 熔断是**持久事实**（已落库），
+#    告警是**推送动作**；出口不接 ⇒ 人类收不到（只记日志 = 可发现的缺失）。
+from shepherd.gateway.storm_fuse import set_alert_sink as storm_fuse_set_alert_sink
 from shepherd.tools.story_archive import (
     set_archive_callbacks,
     set_approval_deps as story_archive_set_approval_deps,
@@ -651,6 +654,43 @@ def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
 
 
 story_phase_set_advance_callbacks(_send_story_advance_notify)
+
+
+# ── 会话风暴熔断 · 告警出口（P0 · 设计 §L2.5 兜底）──────────────────────
+# 「熔断」与「告警」是两件事：熔断是**持久事实**（storm_fuse 已落库），
+# 告警是**推送动作** —— 出口接在这里，人类才真的收到一条消息
+# （未接线时 storm_fuse 只记日志：**可发现的缺失**，不静默造假成功）。
+# 落点复用接续汇报同一条链（allowed_users → home_channel 回落）：
+#   熔断是**给人类看**的事，落点必须与「本体对人说话」的那个会话一致。
+def _send_storm_alert(payload: dict) -> None:
+    """把一次熔断告警投给人类 · Deliver one storm-fuse alert to the human."""
+    try:
+        text = str(payload.get("text") or "")
+        if not text:
+            # 出口拿到一条**没有正文**的告警 = 上层的形状漂了 ⇒ 说出来，别静默丢
+            print(
+                f"[storm] ⚠️ 告警载荷缺 text 字段 pair={payload.get('pair_key', '-')}",
+                flush=True,
+            )
+            return
+        chat_id, _session_user = _handoff_landing(
+            _handoff_home_channel(), _handoff_human_user(), {"target": ""},
+        )
+        if not chat_id:
+            # ⚠️ 无处可投 ⇒ **必须告警**（绝不静默）—— 与接续那条同一纪律
+            print(
+                f"[storm] ⚠️ 熔断告警无处可投 pair={payload.get('pair_key', '-')}"
+                f"（未配 allowed_users / home_channel）",
+                flush=True,
+            )
+            return
+        # 框架事件：熔断 + 告警（系统决策，不是某条需求的回复）
+        _deliver_out(chat_id, text, kind=KIND_FRAMEWORK_EVENT)
+    except Exception as exc:  # noqa: BLE001 - 告警失败不改变熔断（熔断已落库）
+        print(f"[storm] ⚠️ 告警投递失败（熔断仍然成立）: {exc}", flush=True)
+
+
+storm_fuse_set_alert_sink(_send_storm_alert)
 
 # ── 通用审批引擎 + 飞书适配器· Generic approval engine + Feishu adapter ──
 # 引擎管状态机/持久化/等待；适配器管卡片渲染 + 回调翻译。
@@ -3240,6 +3280,52 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             else:
                 reporter.show_tools = True
                 _deliver_out(chat_id, t("commands.tools_on"), kind=KIND_RESPONSE)
+        _mark_processed(message_id)
+        return
+
+    # ── /storm: 会话风暴熔断的查看 / 人工解除（P0 · 设计 §L2.5 兜底）──
+    # 裁定原文：「熔断后**停止处理这一对的消息**，直到**人工解除**」——
+    # 熔断**不自动过期**（自动过期 = 风暴在冷却期后自己复活），所以解除必须
+    # 有一扇**人**能推开、智能体推不开的门：入口就是这条人类通道的显式指令。
+    if text.strip().startswith("/storm"):
+        from shepherd.gateway import storm_fuse
+
+        t = reporter.locales.t
+        parts = text.strip().split()
+        sub = parts[1].lower() if len(parts) >= 2 else "status"
+        if sub == "release":
+            if len(parts) >= 4:
+                pair = storm_fuse.pair_key(parts[2], parts[3])
+            elif len(parts) == 3:
+                pair = parts[2]                     # 也接受直接给 pair_key（``a|b``）
+            else:
+                _deliver_out(chat_id, t("commands.storm_release_usage"), kind=KIND_RESPONSE)
+                _mark_processed(message_id)
+                return
+            changed = storm_fuse.release(pair, by=f"human:{chat_id or '-'}")
+            _deliver_out(
+                chat_id,
+                t("commands.storm_released", pair=pair) if changed
+                else t("commands.storm_not_fused", pair=pair),
+                kind=KIND_FRAMEWORK_EVENT,
+            )
+        else:
+            open_fuses = storm_fuse.open_fuses()
+            if not open_fuses:
+                _deliver_out(chat_id, t("commands.storm_status_empty"), kind=KIND_RESPONSE)
+            else:
+                lines = [t("commands.storm_status_header")]
+                lines += [
+                    t(
+                        "commands.storm_status_line",
+                        pair=row.get("pair_key", ""),
+                        count=row.get("trigger_count", 0),
+                        threshold=row.get("threshold", 0),
+                        window=row.get("window_seconds", 0),
+                    )
+                    for row in open_fuses
+                ]
+                _deliver_out(chat_id, "\n".join(lines), kind=KIND_RESPONSE)
         _mark_processed(message_id)
         return
 
