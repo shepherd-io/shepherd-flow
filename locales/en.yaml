@@ -13,6 +13,7 @@
 #   story.*    Story 工具返回 · Story tool returns
 #   todo.*     任务清单工具返回 · todo tool returns
 #   loop.*     核心循环末段提醒 · core-loop end-of-budget reminders
+#   card.*     非本体消息卡片 · non-self message cards
 #
 # 运行时单语言（Design: docs/design/i18n.md）：用户可见 value 纯英文，禁止中英混排。
 # Runtime single-language (Design: docs/design/i18n.md): user-facing values are pure English.
@@ -23,6 +24,23 @@ gateway:
   message_received: "Message received: {preview}"
   routing_to: "Routing to: {profile}"
   context_ready: "Context ready: {tokens} tokens ({pct}% budget)"
+# ── 非本体消息卡片（P2.6 · 设计 §L2.9）· Non-self message cards ─────────────
+# 🔴 **Non-self only**（avatar / system / another agent）—— messages the host
+#    itself sent must NOT become cards: carding those breaks the very rule
+#    "card = not from the host". The look is "email delivery": three parts,
+#    all required — a source / a subject / a boundary.
+#    Code: gateway/non_self_card.py::build_card (form is decided in delivery).
+card:
+  non_self_header: "📨 Not-from-host message · {by}"
+  non_self_from: "**From**: {by}"
+  non_self_from_unknown: "(unsigned)"
+  non_self_kind: "**Kind**: {kind}"
+  non_self_kind_avatar: "Avatar message (an executor the host dispatched)"
+  non_self_kind_system: "System message (produced by the framework)"
+  non_self_kind_agent: "Message from another agent"
+  non_self_title: "**Subject**: {title}"
+  # Boundary: **the host did not send this** — the host replies in the card thread
+  non_self_boundary: "This message was NOT sent by the host — the host replies inside this card's thread, leaving the main conversation clean."
 memory:
   injected: "Memory injected: {user_count} user, {agent_count} agent memories"
   extracted: "{candidates} candidates, stored {stored}, duplicates {duplicates}, filtered {filtered}"

@@ -25,17 +25,35 @@ and automatic long-message segmentation.
 :mod:`shepherd.gateway.outbound_identity`。加前缀**不改变**正文（自成一行），
 也不参与 ``kind`` ⇒ ``msg_type`` 的形态判定。
 
+**非本体消息卡片化**（设计 §L2.9 · P2.6）：``kind`` 之外再加一个**正交**维度
+``source``（谁发的 —— **事实**）:
+
+- ``source`` 是**非本体**（分身 / 系统 / 其他智能体）且开关开 ⇒ 形态升为
+  **卡片**（``msg_type='card'``，「邮件投递」样式：有来源 / 有标题 / 有边界），
+  ⇒ 人类**一眼能分辨这不是本体发的**。
+- ``source`` 是**本体**（或未声明且无署名）⇒ **逐字保持现状**（不卡片化）——
+  把本体的话也做成卡片，「卡片 = 非本体」这个判据当场失效。
+- 判据拿不准 / 开关关 / 拿不到渲染文案 / 适配器不支持卡片 ⇒ **回落**到
+  ``kind`` 决定的老形态（「形态问题」绝不等于「消息丢了」）。
+
+**话题回复**（设计 §L2.9 ②）：本体的回复可挂在**某条卡片的话题**下
+（``reply_to=``；默认取 :mod:`shepherd.gateway.card_topic` 的当前锚点）
+⇒ 不污染主线会话。未声明锚点 / 适配器不支持 / 平台拒绝 ⇒ 回落普通投递。
+
 Design: docs/design/gateway.md, design-message-visual-tiers-v1.0,
-        design-host-avatar-identity-v2.0
+        design-host-avatar-identity-v2.0, 设计 §L2.9（非本体消息卡片化）
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re as _re
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
+from shepherd.gateway import card_topic
+from shepherd.gateway import non_self_card
 from shepherd.gateway import outbound_identity
 from shepherd.gateway.adapter_base import PlatformAdapter, SendResult
 
@@ -105,6 +123,44 @@ def resolve_msg_type(kind: str, content: str = "") -> str:
 
 
 
+# ── 能力探测 · Capability probes ──────────────────────────────────────
+# 形态升级（卡片 / 话题回复）都是**可选能力**：适配器有没有、平台收不收，
+# 都不能由投递层「假设有」。探测是**纯函数**（便于单测），拿不准 ⇒ 按「不支持」
+# ⇒ 走回落链 ⇒ **消息照发**（形态退化，内容不丢）。
+
+def _accepts_param(fn: Any, name: str) -> bool:
+    """*fn* 是否接受关键字参数 *name*（含 ``**kwargs``）· Does fn accept the kwarg?
+
+    判不出来（非函数 / 取不到签名）⇒ ``False``（保守：按不支持处理 ⇒ 回落旧路径）。
+    """
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # 内建 / C 扩展 / 签名不可读
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+#: 飞书「该消息不支持以话题形式回复」的错误码（230071 群不支持 / 230072 已聚合）
+_THREAD_UNSUPPORTED_CODES = ("230071", "230072")
+_THREAD_UNSUPPORTED_HINT = "reply in thread"
+
+
+def _thread_unsupported(result: SendResult) -> bool:
+    """这次失败是不是「平台不支持话题回复」（⇒ 该退一步回引用回复）· Thread rejected?
+
+    只认**明确的**错误码 / 提示：其它失败（网络 / 权限 / 内容非法）**不**降级成
+    引用回复 —— 那会把一个真问题伪装成「已经处理了」。
+    """
+    err = str(getattr(result, "error", "") or "")
+    if any(code in err for code in _THREAD_UNSUPPORTED_CODES):
+        return True
+    return _THREAD_UNSUPPORTED_HINT in err.lower()
+
+
 class DeliveryEngine:
     """Message delivery engine with retry and segmentation.
 
@@ -128,12 +184,36 @@ class DeliveryEngine:
         max_len: int = MAX_MSG_LEN,
         max_retries: int = 3,
         audit_fn: Optional[Callable[[str, str, str], None]] = None,
+        *,
+        agent: str = "",
+        translator: Optional[Callable[..., str]] = None,
     ):
         self.max_len = max_len
         self.max_retries = max_retries
         #: 可选审计落点 ``audit_fn(kind, target, content)`` —— 由调用方注入
         #: （网关侧注入懒建 sink；不注入则只落 logger）。审计失败**绝不影响投递**。
         self.audit_fn = audit_fn
+        #: 开关灰度用的 profile（空 = 实例层）· Profile for per-agent flags.
+        self.agent = (agent or "").strip()
+        #: 卡片文案渲染函数（``LocaleManager.t`` 同形）—— **由网关注入**：
+        #: 拿不到 ⇒ 不卡片化（回落接线前形态），绝不硬编码文案在代码里。
+        self.translator: Optional[Callable[..., str]] = translator
+
+    def configure(
+        self,
+        *,
+        agent: Optional[str] = None,
+        translator: Optional[Callable[..., str]] = None,
+    ) -> None:
+        """启动接线：注入 profile 与渲染函数 · Wire profile + translator.
+
+        ``None`` = 「本次不改这一项」；显式传值才覆盖（与 ``sender`` 哨兵同一纪律：
+        不靠「传了个空值」表达「没传」）。
+        """
+        if agent is not None:
+            self.agent = (agent or "").strip()
+        if translator is not None:
+            self.translator = translator
 
     async def deliver(
         self,
@@ -144,6 +224,9 @@ class DeliveryEngine:
         *,
         kind: str = KIND_RESPONSE,
         sender: "Optional[str]" = None,
+        source: "Optional[str]" = None,
+        title: str = "",
+        reply_to: "Optional[str]" = None,
     ) -> list[SendResult]:
         """Deliver a message to *target* via *adapter*.
 
@@ -157,11 +240,22 @@ class DeliveryEngine:
                 **形态由 kind 决定**（调用方不自己选 msg_type）：
                 框架事件 ⇒ post+md ｜ 工具进度 ⇒ text ｜ 回复 ⇒ 按内容自动。
             msg_type: 旧参数，**仅兼容**（显式给出时优先 —— 供审批卡等
-                非三类形态使用）；新调用方一律用 ``kind``。
+                非三类形态使用）；新调用方一律用 ``kind``。显式给出 ⇒
+                **跳过卡片化**（调用方已经表了态，本层不覆盖它）。
             sender: **出站身份**（``{本体名}·{N}号``）—— ``None``（默认）⇒ 取
                 当前身份寄存器（唤醒段内的出站消息）；传字符串 ⇒ 用这一条
                 （唤醒段**之后**才投的那条，如牧笛回包；``""`` = 本条无身份）。
                 详见 :mod:`shepherd.gateway.outbound_identity`。
+            source: **谁发的**（``self`` / ``avatar`` / ``system`` / ``other_agent``
+                —— 见 :mod:`shepherd.gateway.non_self_card`）。``None``（默认）⇒
+                按署名推断（有号 = 分身；无号 = 本体）⇒ **本体消息逐字不变**。
+                非本体 + 开关开 ⇒ 形态升为卡片。
+            title: 卡片标题（「邮件投递」要**有标题**；非卡片形态不使用）
+            reply_to: **话题锚点**（卡片 ``message_id``）—— 本条作为该卡片的
+                **话题回复**发出（不污染主线会话）。``None``（默认）⇒ 取
+                :mod:`shepherd.gateway.card_topic` 的当前锚点（本轮本体在回
+                哪张卡片）；``""`` ⇒ 明确「不进话题」。平台不支持 / 发送失败
+                ⇒ **回落**普通投递（绝不丢消息）。
 
         Returns:
             A list of ``SendResult``, one per segment sent.
@@ -169,6 +263,9 @@ class DeliveryEngine:
         effective_msg_type = (
             msg_type if msg_type is not None else resolve_msg_type(kind, content)
         )
+        #: 卡片 / 话题不可用时的**回落形态**（= ``kind`` 决定的那个，**先算好**）：
+        #: 形态升级失败时回到它 ⇒ 「接线前长什么样，回落就长什么样」。
+        fallback_msg_type = effective_msg_type
         # 🔴 出站身份前缀 —— **本投递层是唯一加前缀的地方**（设计
         #    design-host-avatar-identity-v2.0 §「本体无号、分身有号」）。
         #    顺序：① 形态判定**按原始正文**先做完（前缀不参与形态判定 ⇒ 与改动前
@@ -177,10 +274,34 @@ class DeliveryEngine:
         #    正文本身**逐字不变**：前缀自成一行（见 outbound_identity.stamp）。
         #    ⚠️ ``sender=None`` ⇒ **取当前寄存器**（不是「无身份」）：None 是
         #    「调用方没表态」，而 ``""`` 才是「本条确实无身份（本体）」。
-        content = outbound_identity.stamp(
-            content,
-            outbound_identity.current() if sender is None else sender,
-        )
+        byline = outbound_identity.current() if sender is None else (sender or "")
+        # ── ① 非本体消息 ⇒ 卡片（形态仍由**本层**决定，调用方只传事实）──
+        #    ⚠️ 显式 ``msg_type`` ⇒ 不卡片化（见 docstring）；构造不出来（开关关 /
+        #    未知来源 / 拿不到渲染文案）⇒ 回落 kind 形态。
+        card_template: "Optional[dict[str, Any]]" = None
+        if msg_type is None and non_self_card.enabled(self.agent):
+            _source = non_self_card.resolve_source(source, byline=byline)
+            if non_self_card.is_non_self(_source):
+                card_template = non_self_card.build_card(
+                    source=_source,
+                    byline=byline,
+                    title=title,
+                    body=content,
+                    t=self.translator,
+                )
+                if card_template is not None:
+                    effective_msg_type = non_self_card.CARD_MSG_TYPE
+        # ── ② 话题回复 ⇒ 本体这一轮的**回复 / 总结**挂在卡片下（不污染主线）──
+        #    ⚠️ 只升 ``response``（回复 / 总结）这一类：框架事件与工具进度
+        #    **逐字保持现状**（它们是持久对象变更 / 过程信息，不该被藏进话题里
+        #    —— 汇总回合按设计是**纯收敛**，本来也不产框架事件）。
+        if reply_to is None:
+            reply_to = (
+                card_topic.current()
+                if kind == KIND_RESPONSE and non_self_card.topic_reply_enabled(self.agent)
+                else ""
+            )
+        content = outbound_identity.stamp(content, byline)
         self._note_kind(kind, effective_msg_type, target, content)
 
         segments = self._segment(content)
@@ -196,7 +317,10 @@ class DeliveryEngine:
                     seg_text = f"{segment}\n(未完待续...)"
 
             result = await self._send_with_retry(
-                adapter, target, seg_text, effective_msg_type
+                adapter, target, seg_text, effective_msg_type,
+                card_template=card_template,
+                reply_to=reply_to,
+                fallback_msg_type=fallback_msg_type,
             )
             results.append(result)
 
@@ -293,6 +417,10 @@ class DeliveryEngine:
         target: str,
         content: str,
         msg_type: str = "text",
+        *,
+        card_template: "Optional[dict[str, Any]]" = None,
+        reply_to: str = "",
+        fallback_msg_type: str = "",
     ) -> SendResult:
         """Send with exponential backoff.
 
@@ -303,7 +431,10 @@ class DeliveryEngine:
             adapter: The platform adapter.
             target: Recipient identifier.
             content: Message body.
-            msg_type: Feishu message type.
+            msg_type: Feishu message type（可能是 ``card`` —— 见 ``card_template``）。
+            card_template: 卡片 JSON（``msg_type='card'`` 时必传；适配器不支持 ⇒ 回落）。
+            reply_to: 话题锚点（卡片 ``message_id``；空 ⇒ 普通投递）。
+            fallback_msg_type: 卡片/话题不可用时的**回落形态**（= ``kind`` 决定的那个）。
 
         Returns:
             ``SendResult`` indicating success or final failure.
@@ -312,7 +443,12 @@ class DeliveryEngine:
 
         for attempt in range(self.max_retries):
             try:
-                result = await adapter.send_message(target, content, msg_type)
+                result = await self._send_once(
+                    adapter, target, content, msg_type,
+                    card_template=card_template,
+                    reply_to=reply_to,
+                    fallback_msg_type=fallback_msg_type,
+                )
                 if result.success:
                     return result
                 # Application-level error — don't retry
@@ -331,6 +467,64 @@ class DeliveryEngine:
             success=False,
             error=f"Max retries ({self.max_retries}) exhausted: {last_error}",
         )
+
+    async def _send_once(
+        self,
+        adapter: PlatformAdapter,
+        target: str,
+        content: str,
+        msg_type: str,
+        *,
+        card_template: "Optional[dict[str, Any]]" = None,
+        reply_to: str = "",
+        fallback_msg_type: str = "",
+    ) -> SendResult:
+        """单次发送（含**能力回落**）· One attempt, with capability fallbacks.
+
+        回落链（铁律：**绝不因形态问题丢消息** · never lose a message over form）:
+
+          ① 话题回复：适配器支持 ``reply_message`` ⇒ 以话题形式回在该卡片下；
+             平台不支持话题（如群未开话题/已聚合消息）⇒ **退一步**改成普通引用
+             回复（**仍在该卡片底下** ⇒ 主线照样干净）；连引用回复也不行
+             ⇒ 普通投递（人类仍看得见，只是回到主线形态）。
+          ② 卡片：适配器支持 ``card_template`` ⇒ 卡片；不支持 ⇒ 回落
+             ``fallback_msg_type``（= ``kind`` 决定的形态）。
+          ③ 都没有 ⇒ 逐字走旧路径（``adapter.send_message(target, content, msg_type)``）
+             —— **接线前行为不变**。
+        """
+        card_ok = card_template is not None and _accepts_param(
+            getattr(adapter, "send_message", None), "card_template"
+        )
+        if card_template is not None and not card_ok:
+            logger.warning(
+                "DeliveryEngine: 适配器不支持卡片 ⇒ 回落形态 %s（消息不丢）",
+                fallback_msg_type or resolve_msg_type(KIND_RESPONSE, content),
+            )
+
+        reply_fn = getattr(adapter, "reply_message", None)
+        if reply_to and callable(reply_fn) and _accepts_param(reply_fn, "reply_in_thread"):
+            kwargs: dict[str, Any] = {"reply_in_thread": True}
+            if card_ok:
+                kwargs["card_template"] = card_template
+            first = await reply_fn(reply_to, content, msg_type, **kwargs)
+            if first.success or not _thread_unsupported(first):
+                return first
+            # 平台不支持话题 ⇒ 退一步：普通引用回复（**仍在该卡片底下**）
+            logger.info(
+                "DeliveryEngine: 平台拒绝话题回复（%s）⇒ 改用普通引用回复",
+                first.error,
+            )
+            kwargs["reply_in_thread"] = False
+            return await reply_fn(reply_to, content, msg_type, **kwargs)
+
+        effective = msg_type if card_ok or card_template is None else (
+            fallback_msg_type or resolve_msg_type(KIND_RESPONSE, content)
+        )
+        if card_ok:
+            return await adapter.send_message(
+                target, content, effective, card_template=card_template
+            )
+        return await adapter.send_message(target, content, effective)
 
     # ── segmentation ─────────────────────────────────
 

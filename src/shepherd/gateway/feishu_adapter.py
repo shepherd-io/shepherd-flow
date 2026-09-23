@@ -254,6 +254,40 @@ _FENCE_OPEN_RE = _re.compile(r"^```([^\n`]*)\s*$")
 _FENCE_CLOSE_RE = _re.compile(r"^```\s*$")
 
 
+def _content_payload(
+    content: str, msg_type: str, card_template: Optional[dict] = None
+) -> tuple[str, str]:
+    """形态 ⇒ ``(content JSON, 飞书 msg_type)`` · Form → (payload, api msg_type).
+
+    出站形态的**唯一**翻译点（发消息与回复消息共用）—— 两份实现会漂移，
+    而漂移的表现是「同一个 msg_type 在两条路径上渲染不一样」那种最难查的 bug。
+
+    - ``text``        ⇒ ``{"text": …}``（原样，逐字不变）
+    - ``markdown``    ⇒ ``post`` + ``md``（Hermes 风格，内联渲染，无卡片外壳）
+    - ``post``        ⇒ content 本身就是完整 post JSON
+    - ``card``        ⇒ ``interactive``（需 ``card_template``；**设计 §L2.9 ①**
+      的「非本体消息 = 卡片」走这条）
+    - ``interactive`` ⇒ 原样透传（审批卡等）
+    - 其它 / 缺 ``card_template`` ⇒ **回落纯文本**（绝不因形态问题丢消息）
+    """
+    if msg_type == "text":
+        return _json.dumps({"text": content}), "text"
+    if msg_type == "markdown":
+        # Hermes-style: use `post` + `md` elements.
+        # Renders inline in the chat stream — no card wrapper.
+        return _build_markdown_post_payload(content), "post"
+    if msg_type == "post":
+        # content is expected to be a complete post JSON string
+        return content, "post"
+    if msg_type == "card" and card_template:
+        return _json.dumps(card_template, ensure_ascii=False), "interactive"
+    if msg_type == "interactive":
+        # Passthrough — content is the complete card JSON
+        return content, "interactive"
+    # Fallback: plain text
+    return _json.dumps({"text": content}), "text"
+
+
 def _build_markdown_post_payload(content: str) -> str:
     """Build Feishu post payload with ``md`` elements (Hermes-style).
 
@@ -732,34 +766,7 @@ class FeishuAdapter(PlatformAdapter):
             return SendResult(success=False, error=f"Auth failed: {exc}")
 
         # ── Build content payload per msg_type ──
-        if msg_type == "text":
-            content_payload = _json.dumps({"text": content})
-            api_msg_type = "text"
-
-        elif msg_type == "markdown":
-            # Hermes-style: use `post` + `md` elements.
-            # Renders inline in the chat stream — no card wrapper.
-            content_payload = _build_markdown_post_payload(content)
-            api_msg_type = "post"
-
-        elif msg_type == "post":
-            # content is expected to be a complete post JSON string
-            content_payload = content
-            api_msg_type = "post"
-
-        elif msg_type == "card" and card_template:
-            content_payload = _json.dumps(card_template, ensure_ascii=False)
-            api_msg_type = "interactive"
-
-        elif msg_type == "interactive":
-            # Passthrough — content is the complete card JSON
-            content_payload = content
-            api_msg_type = "interactive"
-
-        else:
-            # Fallback: plain text
-            content_payload = _json.dumps({"text": content})
-            api_msg_type = "text"
+        content_payload, api_msg_type = _content_payload(content, msg_type, card_template)
 
         payload: dict[str, Any] = {
             "receive_id": target,
@@ -858,6 +865,91 @@ class FeishuAdapter(PlatformAdapter):
                 raw=data,
             )
 
+        return SendResult(
+            success=True,
+            message_id=data.get("data", {}).get("message_id", ""),
+            raw=data,
+        )
+
+    async def reply_message(
+        self,
+        message_id: str,
+        content: str,
+        msg_type: str = "text",
+        *,
+        card_template: Optional[dict] = None,
+        reply_in_thread: bool = True,
+    ) -> SendResult:
+        """回复指定消息（可**以话题形式**回复）· Reply to a message, optionally in a thread.
+
+        ``POST /open-apis/im/v1/messages/{message_id}/reply``
+
+        为什么要它（设计 §L2.9 ②）::
+
+            本体对**非本体卡片**的回复 / 总结 ⇒ 挂在**该卡片的话题**里
+            ⇒ **不污染主线会话**（人类可选择展开看，不强制打扰）。
+
+        Args:
+            message_id: 被回复的消息（本卡场景 = 非本体卡片的 ``message_id``）
+            content: 正文（语义与 :meth:`send_message` 的 ``content`` 一致）
+            msg_type: 同 :meth:`send_message`（``text`` / ``markdown`` / ``card`` …）
+            card_template: ``msg_type='card'`` 时的卡片 JSON
+            reply_in_thread: 是否以**话题**形式回复（默认是）
+
+        Returns:
+            ``SendResult`` —— 成功带**新消息**的 ``message_id``。
+
+        ⚠️ 平台可能**不支持话题**（群未开话题 ``230071`` / 已聚合消息 ``230072``）：
+            本方法**如实返回失败**（错误串里保留飞书原始 code/msg），
+            由投递层退一步改成普通引用回复 —— 适配器**不替调用方猜**，
+            也不静默降级（静默降级会把「话题没开」变成一件没人知道的事）。
+        """
+        if not message_id:
+            return SendResult(success=False, error="missing message_id")
+        try:
+            token = await _fetch_tenant_token(self.app_id, self.app_secret)
+        except Exception as exc:
+            return SendResult(success=False, error=f"Auth failed: {exc}")
+
+        content_payload, api_msg_type = _content_payload(content, msg_type, card_template)
+        payload: dict[str, Any] = {
+            "content": content_payload,
+            "msg_type": api_msg_type,
+            "reply_in_thread": bool(reply_in_thread),
+        }
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        }
+        url = f"{FEISHU_BASE}/im/v1/messages/{message_id}/reply"
+
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+        except httpx.HTTPError as exc:
+            return SendResult(success=False, error=f"HTTP error: {exc}")
+
+        # 与 send_message 同一纪律：**不**用 raise_for_status —— 它会把飞书的
+        # code/msg 全丢掉，失败无法归因（2026-09-20 事故的教训）。
+        status = getattr(resp, "status_code", None)
+        if isinstance(status, int) and status >= 400:
+            return SendResult(
+                success=False,
+                error=f"HTTP {status}: {str(getattr(resp, 'text', ''))[:500]}",
+            )
+        try:
+            data = resp.json()
+        except Exception as exc:  # noqa: BLE001 - 非 JSON 响应体
+            return SendResult(
+                success=False,
+                error=f"HTTP {status}: invalid JSON body: {exc}",
+            )
+        if data.get("code") != 0:
+            return SendResult(
+                success=False,
+                error=f"Feishu reply error: code={data.get('code')} msg={data.get('msg')}",
+                raw=data,
+            )
         return SendResult(
             success=True,
             message_id=data.get("data", {}).get("message_id", ""),

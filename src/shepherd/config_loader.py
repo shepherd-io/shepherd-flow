@@ -280,6 +280,25 @@ DEFAULT_CONFIG: dict = {
             # 窗内新会话数**超过**这个值 ⇒ 熔断 + 告警（"10 分钟内 > 5 个"）
             "max_new_conversations": 5,
         },
+        # ── 非本体消息卡片化（P2.6 · 设计 §L2.9）· Non-self message cards ──
+        # 依据：设计 §L2.9（**用户已审定**）。
+        #   背景：分身回报与**本体自己发的消息**在飞书里长得一样 ⇒ 人类第一眼
+        #   分不清「这是谁在说」，而本体对它们的总结又混进主线对话。
+        # 🔴 三条**各自独立**可关（设计「三层各自可单独关闭，回落现状」）:
+        #   ① ``enabled``       非本体消息 ⇒ 卡片（关 ⇒ 回落 post+md / text）
+        #   ② ``topic_reply``   本体对该卡片的回复 ⇒ 挂该卡片的话题（关 ⇒ 走主线）
+        #   ③ ``queue_reports`` 分身回报 ⇒ 排队等人类那一轮跑完（关 ⇒ 到达即处理）
+        # 关闭语义 = **回到接线前**：形态逐字不变、回复落主线、到达即处理。
+        # 消费方：``gateway/non_self_card.py``（现读，不缓存）／
+        #         ``gateway/delivery.py``／``gateway/report_card.py``
+        "non_self_card": {
+            "enabled": True,
+            "topic_reply": True,
+            "queue_reports": True,
+            # ③ 排队上限（秒）：超过即按到达处理 —— **必须有上限**，
+            #    否则一条报表可以永远不出现（比「打扰一下」更坏）。
+            "queue_max_wait_seconds": 900,
+        },
     },
     # ── 工具默认值 · Tool defaults ──
     # 文件读取的「三层访问分层」上界（设计文档 §11.2 访问分层 + §12.13 数据量与任务量解耦）。

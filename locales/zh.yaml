@@ -13,6 +13,7 @@
 #   story.*    Story 工具返回 · Story tool returns
 #   todo.*     任务清单工具返回 · todo tool returns
 #   loop.*     核心循环末段提醒 · core-loop end-of-budget reminders
+#   card.*     非本体消息卡片 · non-self message cards
 #
 # 运行时单语言（Design: docs/design/i18n.md）：用户可见 value 纯中文，禁止中英混排。
 # Runtime single-language (Design: docs/design/i18n.md): user-facing values are pure Chinese.
@@ -23,6 +24,22 @@ gateway:
   message_received: "收到消息: {preview}"
   routing_to: "路由到: {profile}"
   context_ready: "上下文就绪: {tokens} 词元 ({pct}% 预算)"
+# ── 非本体消息卡片（P2.6 · 设计 §L2.9）· Non-self message cards ─────────────
+# 🔴 只给**非本体**消息用（分身 / 系统 / 其他智能体）—— 本体自己发的消息
+#    **不得卡片化**：把本体的话也做成卡片，「卡片 = 非本体」这个判据当场失效。
+#    形态是「邮件投递」，三行缺一不可：有来源 / 有标题 / 有边界。
+#    代码：gateway/non_self_card.py::build_card（形态判定在投递层）
+card:
+  non_self_header: "📨 非本体消息 · {by}"
+  non_self_from: "**来源**：{by}"
+  non_self_from_unknown: "（未署名）"
+  non_self_kind: "**类型**：{kind}"
+  non_self_kind_avatar: "分身消息（本体派出的执行体）"
+  non_self_kind_system: "系统消息（框架产出）"
+  non_self_kind_agent: "其他智能体消息"
+  non_self_title: "**标题**：{title}"
+  # 边界：**这不是本体发的** —— 本体在卡片话题里回，不占主线
+  non_self_boundary: "这不是本体发的消息 —— 本体读到后会在本卡片的话题里回复，不占用主线对话。"
 memory:
   injected: "记忆注入: {user_count} 条用户, {agent_count} 条本体记忆"
   extracted: "{candidates} 候选, 写入 {stored}, 重复 {duplicates}, 过滤 {filtered}"

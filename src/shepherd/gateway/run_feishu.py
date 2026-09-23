@@ -354,6 +354,9 @@ from shepherd.gateway.delivery import (  # noqa: E402
     KIND_TOOL_PROGRESS,
     KIND_RESPONSE,
 )
+# ── 非本体消息卡片化（设计 §L2.9）· Non-self message cards ──
+# 来源判定（谁发的）与开关读取在这里用；卡片**形态**仍由投递层决定。
+from shepherd.gateway import non_self_card  # noqa: E402
 
 # ── Wire components ────────────────────────────
 adapter = FeishuAdapter(app_id=APP_ID, app_secret=APP_SECRET)
@@ -414,6 +417,8 @@ def _deliver_out(
     kind: str = KIND_RESPONSE,
     adapter: Any = _ADAPTER_UNSET,
     sender: Any = None,
+    source: Any = None,
+    title: str = "",
 ) -> None:
     """**所有出站消息的唯一入口**（与 Agent 回复同一投递层）· Sole outbound path.
 
@@ -423,6 +428,10 @@ def _deliver_out(
     - ``sender``：**出站身份**（``{本体名}·{N}号``）—— 省略（``None``）⇒ 由投递层
       取「当前身份」（唤醒段内的出站消息）；唤醒段**之后**才投的那条要显式传入。
       调用方**只传事实，不加前缀**（前缀只在投递层加一次）。
+    - ``source``：**谁发的**（``self`` / ``avatar`` / ``system`` / ``other_agent``）
+      —— 省略 ⇒ 由投递层按署名推断（有号 = 分身；无号 = 本体）⇒ **本体消息不变**。
+      非本体 + 开关开 ⇒ 投递层把它升为**卡片**（设计 §L2.9 ①）。
+    - ``title``：卡片标题（「邮件投递」要**有标题**；非卡片形态不使用）。
     - 异步派发（不阻塞调用线程），失败只打印不抛出：与历史
       ``_run_async(adapter.send_message(...))`` 直调语义逐字一致。
     """
@@ -430,7 +439,9 @@ def _deliver_out(
         return
     via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
     try:
-        _run_async(_DELIVERY_ENGINE.deliver(via, chat_id, text, kind=kind, sender=sender))
+        _run_async(_DELIVERY_ENGINE.deliver(
+            via, chat_id, text, kind=kind, sender=sender, source=source, title=title,
+        ))
     except Exception as exc:
         print(f"[delivery] ⚠️ outbound failed (kind={kind}, chat={chat_id}): {exc}", flush=True)
 
@@ -442,16 +453,75 @@ async def _deliver_out_async(
     kind: str = KIND_RESPONSE,
     adapter: Any = _ADAPTER_UNSET,
     sender: Any = None,
+    source: Any = None,
+    title: str = "",
 ) -> list:
     """异步版投递入口（调用方已在事件循环里，如 Flute SSE 回包）· Async variant.
 
     ``sender`` 语义同 :func:`_deliver_out`（牧笛回包就是「唤醒段之后才投的那条」，
     身份由调用方从成果里带过来 —— 见 ``core._run_processing_pipeline``）。
+    ``source`` / ``title`` 亦同（非本体消息卡片化 · 设计 §L2.9）。
     """
     if not chat_id or not text:
         return []
     via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
-    return await _DELIVERY_ENGINE.deliver(via, chat_id, text, kind=kind, sender=sender)
+    return await _DELIVERY_ENGINE.deliver(
+        via, chat_id, text, kind=kind, sender=sender, source=source, title=title,
+    )
+
+
+# ── 非本体消息卡片化 · 呈现层的两个出口（设计 §L2.9）──────────────────────
+# 出口**注入**给 ``report_card``（与 ``set_framework_event_sink`` / ``set_send_
+# message_delivery_sink`` 同一形态）：呈现层不直连 adapter，也不自己选形态 ——
+# 它只回答「什么时候发、发哪一条、锚点绑给谁」。摘除 = 注入 ``None``。
+
+def _deliver_report_card(
+    text: str,
+    *,
+    chat_id: str,
+    source: Any,
+    sender: str = "",
+    title: str = "",
+) -> str:
+    """分身回报卡片出站（**同一**投递层：形态仍由它决定）· Report-card egress.
+
+    - ``source`` 是**事实**（``avatar`` / ``system`` / ``other_agent``）⇒
+      投递层据此升级形态为卡片；本体（``self``）**不进这张门**。
+    - ``sender`` = 署名（``本体名·N号``）⇒ 卡片「来源」一行与身份前缀同源。
+
+    Returns:
+        卡片的 ``message_id``（``""`` = 没拿到 ⇒ 调用方**不**置话题锚点，
+        本体的回复照旧落主线 —— 接线前形态，绝不悬空）。
+    """
+    results = _run_async(_deliver_out_async(
+        chat_id, text, kind=KIND_FRAMEWORK_EVENT,
+        source=source, sender=sender, title=title,
+    ))
+    for result in results or []:
+        if getattr(result, "success", False) and getattr(result, "message_id", ""):
+            return str(result.message_id)
+    return ""
+
+
+def _human_turn_pending() -> bool:
+    """「人类与本体的一轮对话**还没跑完**」· Is a human turn still in flight?
+
+    判据（③ 汇报排队的依据）:
+
+      - **忙**：串行 worker 正在处理一条人类消息（``_begin_task_state`` 置位）
+      - **队列非空**：还有人类消息在等 —— 也要算：一条刚到的消息还没开工时
+        worker 是空闲的，但那**仍然**是「一轮对话在进行中」，
+        报表不该插到它前面（「不得插队打断人类那一轮」）。
+
+    判不出来 ⇒ ``False``（不等；按到达处理 —— 宁可早一点，也不卡住不出现）。
+    """
+    try:
+        if _MSG_QUEUE.qsize() > 0:
+            return True
+    except Exception:  # noqa: BLE001 - 队列探测失败 ⇒ 只看忙碌标记
+        pass
+    return _is_busy()
+
 
 
 # ── 框架事件投递点注入 · Inject the framework-event sink ──────────────────
@@ -855,6 +925,35 @@ gateway = create_gateway(
 # 启动时从 runtime.db 恢复活跃 story 绑定（重启不丢会话焦点）
 # Restore active story bindings after gateway creation (focus survives restart).
 _restore_story_bindings()
+
+# ── 非本体消息卡片化 · 接线（设计 §L2.9）· Wire the non-self card layer ────
+# 三件事**各自独立可关**（默认值只写在 config_loader.DEFAULT_CONFIG）:
+#   ① ``enabled``      非本体消息 ⇒ 卡片（关 ⇒ 回落 post+md / text，接线前形态）
+#   ② ``topic_reply``  本体对该卡片的回复 ⇒ 挂该卡片话题（关 ⇒ 回复走主线）
+#   ③ ``queue_reports`` 分身回报 ⇒ 排队等人类那一轮跑完（关 ⇒ 到达即处理）
+# 摘除 = 再调一次 ``set_sinks()``（不传出口）⇒ 呈现层一条也不多发，接续照旧。
+from shepherd.gateway.report_card import set_sinks as _report_card_set_sinks
+
+_report_card_set_sinks(
+    deliver=_deliver_report_card,
+    wait_pending=_human_turn_pending,
+    translator=reporter.locales.t,
+    agent=PROFILE,
+)
+# 投递层需要两件**只有这里知道**的事实：按哪个 profile 读开关、文案怎么渲染
+# （卡片文案走 locales ⇒ 语言与出站一致；不硬编码在代码里）。
+_DELIVERY_ENGINE.configure(agent=PROFILE, translator=reporter.locales.t)
+try:
+    gateway.delivery.configure(agent=PROFILE, translator=reporter.locales.t)
+except Exception as exc:  # noqa: BLE001 - 接线失败 ⇒ 卡片层回落（接续不受影响）
+    print(f"[delivery] ⚠️ 投递层卡片接线失败（回落接线前形态）: {exc}", flush=True)
+print(
+    f"[delivery] 非本体消息卡片层已接线 — 卡片化="
+    f"{'on' if non_self_card.enabled(PROFILE) else 'off'} "
+    f"话题回复={'on' if non_self_card.topic_reply_enabled(PROFILE) else 'off'} "
+    f"汇报排队={'on' if non_self_card.queue_reports_enabled(PROFILE) else 'off'}",
+    flush=True,
+)
 
 # ── 归属绑定（卡片 TASK-0011 ① · 对外发起者永远是本体）────────────────
 # 本进程 = 一个本体（A1 公理）：进程一起来，**归属**就已确定，且**永不带号**。
@@ -4317,6 +4416,17 @@ def _consume_handoff(record: dict) -> None:
         )
         return
 
+    # ── ①③ 呈现层（新增层 · 设计 §L2.9）: 排队 → 卡片 ────────────────────
+    #    懒导入 ⇒ 呈现层坏掉 / 被摘除时，下面的接续**逐字照旧**（回到接线前）。
+    #    ③ 排队：等人类那一轮跑完 ⇒ **不打断人类**；① 卡片：分身消息 ⇒ 卡片。
+    _card_id = ""
+    try:
+        from shepherd.gateway import report_card as _report_card
+
+        _card_id = _report_card.present_report(record, chat_id=chat_id) or ""
+    except Exception as exc:  # noqa: BLE001 - 呈现层绝不拖垮接续（结论仍在收件箱）
+        print(f"[handoff] ⚠️ 报表呈现层失败（按接线前继续接续）: {exc}", flush=True)
+
     try:
         _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
         results = _run_async(
@@ -4339,6 +4449,17 @@ def _consume_handoff(record: dict) -> None:
             )
     except Exception as exc:  # noqa: BLE001 - 单条接续失败不拖垮消费循环
         print(f"[handoff] ⚠️ 接续失败 id={hid}: {exc}", flush=True)
+    finally:
+        # ── ② 本轮**结束** ⇒ 锚点必须清 ─────────────────────────────────
+        #    不清的后果是**反向污染**：下一条人类消息的回复会被误挂进这张卡片
+        #    的话题里 —— 「不污染主线」的对偶错误，同样得防。
+        if _card_id:
+            try:
+                from shepherd.gateway import card_topic as _card_topic
+
+                _card_topic.clear()
+            except Exception as exc:  # noqa: BLE001 - 清理失败只记账（不抛出）
+                print(f"[handoff] ⚠️ 话题锚点清理失败（id={hid}）: {exc}", flush=True)
 
 
 def _start_handoff_consumer() -> None:
