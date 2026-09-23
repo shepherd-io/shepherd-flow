@@ -140,7 +140,47 @@ class ToolRegistry:
             )
             return False
 
-    def _refuse_by_policy(self, name: str, params: dict[str, Any]) -> str:
+    def _policy_warn(self, text: str) -> None:
+        """策略层的告警（stderr，绝不静默）· Policy-layer warning."""
+        print(f"[tool] ⚠️ {text}", file=sys.stderr, flush=True)
+
+    @staticmethod
+    def _policy_denial_fallback(name: str) -> str:
+        """拒绝文案全线取不到时的兜底（**仍然是拒绝**）· Last-resort refusal text."""
+        return (
+            f"⛔ tool '{name}' is not available in this turn (denied by the "
+            f"active tool policy)."
+        )
+
+    def _policy_allows_call(self, name: str, params: dict[str, Any]) -> tuple[bool, str]:
+        """**调用级**策略判定 · Call-level policy check → ``(ok, reason)``.
+
+        名字级（:meth:`_policy_allows`）只能答「这类动作能不能做」；有些附加约束
+        **只有看参数**才判得出 —— 例：汇总回合里「调度类必须绑定已有的、自己拥有的
+        Story」（设计 §L2）⇒ 光看 ``send_message`` 这个名字拦不住「不带 story_id」
+        的那一次调用（它等于开新会话）。
+
+        🔴 **可选钩子**：策略没有 ``check_call`` ⇒ 一律放行（接口仍然极小，
+           现有 / 第三方策略实现不受影响）。
+        🔴 **fail-closed**：钩子自己炸了 ⇒ 判「不放行」+ 告警（与 :meth:`_policy_allows`
+           同一纪律：策略只在收窄态下存在，放行一个判不出来的调用才是真风险）。
+        """
+        if self._policy is None:
+            return True, ""
+        hook: Any = getattr(self._policy, "check_call", None)
+        if not callable(hook):
+            return True, ""
+        try:
+            ok, reason = hook(name, params)
+            return bool(ok), str(reason or "")
+        except Exception as exc:  # noqa: BLE001 - 钩子坏了 ⇒ 拒 + 告警
+            self._policy_warn(
+                f"tool policy check_call failed for '{name}' — denying "
+                f"(fail-closed): {exc}"
+            )
+            return False, "policy-error"
+
+    def _refuse_by_policy(self, name: str, params: dict[str, Any], reason: str = "") -> str:
         """策略拒绝一条工具调用，并留下三层可查痕迹 · Refuse + leave a trail.
 
         三层留痕（静默拒绝 = 模型以为做成了，那是最坏的一类失败）：
@@ -149,23 +189,29 @@ class ToolRegistry:
           ② ``audit.db`` 工具审计（``approved=False`` / ``by=summary_mode``）
           ③ ToolCallRecord（同 run 的审计链，PostLoopGuard 与测试可读）
 
+        ``reason``（可选）· 拒绝归因 —— **调用级**判定（P2.5 修订 A：调度类必须
+        绑定已有的、自己拥有的 Story）要凭它说清是哪条附加约束没满足：
+        文案 / 审计 / 策略的取证环都带上它（一处落痕 = 一次尝试只留一条记录）。
+
         Never raises: 拒绝路径本身坏掉也得把拒绝**说出来**。
         """
         try:
-            message = self._policy.deny_message(name)
+            message = self._policy.deny_message(name, reason=reason)
+        except TypeError:
+            # 策略没实现 reason 参数（接口仍是极小 ``allows`` / ``deny_message``）
+            try:
+                message = self._policy.deny_message(name)
+            except Exception as exc:  # noqa: BLE001 - 文案层坏掉仍然是「拒绝」
+                message = self._policy_denial_fallback(name)
+                self._policy_warn(f"deny_message failed for '{name}': {exc}")
         except Exception as exc:  # noqa: BLE001 - 文案层坏掉仍然是「拒绝」
-            message = (
-                f"⛔ tool '{name}' is not available in this turn (denied by the "
-                f"active tool policy)."
-            )
-            print(
-                f"[tool] ⚠️ deny_message failed for '{name}': {exc}",
-                file=sys.stderr, flush=True,
-            )
+            message = self._policy_denial_fallback(name)
+            self._policy_warn(f"deny_message failed for '{name}': {exc}")
 
         print(
             f"[tool] ⛔ '{name}' refused by the active tool policy — "
-            f"summarise/report only (no execution in this turn)",
+            f"summarise/report only (no execution in this turn)"
+            + (f" [reason={reason}]" if reason else ""),
             file=sys.stderr, flush=True,
         )
 
@@ -180,7 +226,10 @@ class ToolRegistry:
                     approved_by="summary_mode",
                     duration_ms=0.0,
                     result_preview=message[:500],
-                    error_msg=f"tool '{name}' narrowed away by summary mode",
+                    error_msg=(
+                        f"tool '{name}' narrowed away by summary turn"
+                        + (f" (reason={reason})" if reason else "")
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 - 审计坏了不得吞掉拒绝
                 print(
@@ -198,15 +247,14 @@ class ToolRegistry:
 
         # ④ 策略自带的有界取证环（**可选钩子**：registry 不依赖任何具体策略 ——
         #    接口保持极小 ``allows`` / ``deny_message``，有 ``on_denied`` 才回调）。
+        #    ``reason`` 优先给**归因码**（调用级拒绝带得出「哪条附加约束」），
+        #    没码时退回拒绝文案本身（与改动前逐字一致）。
         hook = getattr(self._policy, "on_denied", None)
         if callable(hook):
             try:
-                hook(name, params=params, reason=message)
+                hook(name, params=params, reason=reason or message)
             except Exception as exc:  # noqa: BLE001 - 取证坏了不得吞掉拒绝
-                print(
-                    f"[tool] ⚠️ policy on_denied failed for '{name}': {exc}",
-                    file=sys.stderr, flush=True,
-                )
+                self._policy_warn(f"policy on_denied failed for '{name}': {exc}")
         return message
 
     def set_session_id(self, session_id: str) -> None:
@@ -327,14 +375,22 @@ class ToolRegistry:
         tool = self._tools[name]
         handler = tool["handler"]
 
-        # ── 工具策略拦截（卡片 TASK-0007 · 汇总模式）─────────────────────
+        # ── 工具策略拦截（卡片 TASK-0007 · 汇总回合）─────────────────────
         # 🔴 位置在**已知工具分支之内、审批引擎之前**：
         #    · 之内 ⇒ 幻觉出的名字仍走「未注册」那条路（两件事不混）
         #    · 之前 ⇒ 收窄是**结构性**的，不依赖审批引擎在不在、怎么判
         # 被拦下的调用**不执行**，但**必须留痕**（审计 + ToolCallRecord + 日志）：
         # 静默拒绝会让模型以为做成了 —— 那是最坏的一类失败。
+        #
+        # 🔴 **两级判定**（P2.5 修订 A「按动作性质分，不是一刀切」）：
+        #    ① 名字级：这条工具属于哪类动作（读 / 汇报 / 调度 / 执行）
+        #    ② 调用级：**调度类**还要看参数 —— 必须绑定「已有的、自己拥有的 Story」
+        #      （不带 story_id 的 send_message 对本体是放行的 ⇒ 那等于开新会话）
         if not self._policy_allows(name):
             return self._refuse_by_policy(name, params)
+        _call_ok, _call_reason = self._policy_allows_call(name, params)
+        if not _call_ok:
+            return self._refuse_by_policy(name, params, reason=_call_reason)
 
         # Security approval check
         if self._approval_engine is not None:

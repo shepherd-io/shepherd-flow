@@ -246,6 +246,11 @@ DEFAULT_CONFIG: dict = {
         "summary_mode": {
             "enabled": True,
             "narrow_tools": True,
+            # 🔴 回合**必须有明确的结束时刻**（P2.5 · 设计 §L2.7 第 ③ 条）：
+            #    「N 秒无新消息 ⇒ 退出」防「永远待机」（本体被粘在被限制的状态里
+            #    正是本次回声的机制之一）。阈值**可配**（数字可以拍，行为不能拍）。
+            #    消费方：``flow/summary_mode.py::turn_timeout_seconds``（现读，不缓存）
+            "turn_timeout_seconds": 300,
         },
         # ── Story 所有者模型（P0 · 设计 §L2.5）· Story owner model ──
         # 依据：设计文档「本体唤醒的意义 & Story 派发权」§L2.5（**用户已审定**）。

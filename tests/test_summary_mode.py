@@ -103,12 +103,18 @@ _SYNTHETIC_HANDOFF = _extract("_synthetic_handoff_event", {"PROFILE": ""})
 #: 拒绝文案的通用标记（中英同款，见 locales ``tool.summary_mode_denied``）
 REFUSAL_MARK = "⛔"
 
-#: 「本体抢活」的那一批动作：汇总模式下**一律拿不到**
+#: 「本体抢活」的那一批动作：汇总回合内**一律拿不到**（**执行类**家底）
+#:
+#: ⚠️ **契约变更（P2.5 修订 A · 卡片 TASK-0016）**：``send_message`` 曾在这一批里
+#:    （P2 把它和执行类一起禁了）。设计 §L2 原文是「✅ **允「调度类」**：给自己拥有的、
+#:    已存在的 Story 派活 ⇒ 因为这是本体的活」⇒ 本批只留**执行类**；调度类
+#:    （``send_message`` / ``story_advance`` / ``story_complete``）改为**放行但要过
+#:    调用级附加约束**（必须绑定已有的、自己拥有的 Story）—— 见
+#:    :data:`DISPATCH_ALLOWED_ACTIONS` 与 ``TestDispatchClass`` 的用例。
 WORK_ACTIONS = (
     "write_file",
     "terminal",
     "patch",
-    "send_message",
     "todo",
     "cron",
     "project_create",
@@ -117,6 +123,11 @@ WORK_ACTIONS = (
     "story_archive",
     "skill_publish",
 )
+
+#: 调度类：**本轮放行**（本体的活），但必须绑定「已有的、自己拥有的 Story」
+#: ⚠️ 名字必须是**注册名**（``send_message`` / ``story_advance`` / ``story_complete``），
+#:    不是模块文件名 —— 与 :data:`SM.DISPATCH_TOOLS` 同源同口径。
+DISPATCH_ALLOWED_ACTIONS = sorted(SM.DISPATCH_TOOLS)
 
 WAKE_SAMPLE = {
     "source": SM.WAKE_SOURCE_HANDOFF,
@@ -453,9 +464,15 @@ class TestToolsetNarrowing:
         assert _READ_MARK(marked) == {}
 
     def test_defaults_live_in_the_single_source(self):
-        """开关默认值只写在 ``DEFAULT_CONFIG``（代码里不得再抄一份）。"""
+        """开关 / 阈值默认值只写在 ``DEFAULT_CONFIG``（代码里不得再抄一份）。
+
+        ⚠️ **契约变更（P2.5 · 卡片 TASK-0016）**：新增 ``turn_timeout_seconds``
+        （设计 §L2.7 第 ③ 条「超时可配」）。
+        """
         node = DEFAULT_CONFIG["flow"]["summary_mode"]
-        assert node == {"enabled": True, "narrow_tools": True}
+        assert node == {
+            "enabled": True, "narrow_tools": True, "turn_timeout_seconds": 300,
+        }
 
 
 # ══════════════════════════════════════════════════════════════════════

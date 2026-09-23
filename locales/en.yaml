@@ -54,6 +54,13 @@ tool:
   # believe it succeeded - the worst class of failure): why, which class of action,
   # and what IS available this turn, so the model reroutes instead of retrying.
   summary_mode_denied: "⛔ Summary mode - summarise only, do not execute: `{tool}` is a {category} action and is not in this turn's toolset. Switch to: consolidate the result / report to the user / decide the next step. Available this turn: {available}"
+  # Summarise turn, dispatch class (P2.5, design L2 extra rule / L2.7):
+  # "dispatch is allowed" only holds when bound to an EXISTING Story you own, so
+  # these three spell out that premise (a blanket "tool unavailable" would just
+  # make the model retry the same call).
+  summary_turn_dispatch_unbound: "⛔ Summarise turn - `{tool}` is a dispatch action with no Story bound: pass `story_id` pointing at an EXISTING Story you own. Dispatching without one = opening a new Story / conversation, which is exactly what this turn blocks."
+  summary_turn_dispatch_unknown_story: "⛔ Summarise turn - the `story_id` bound to `{tool}` does not exist. Dispatch may only target an EXISTING Story: check `story_list` for the ones you own first."
+  summary_turn_dispatch_not_owner: "⛔ Summarise turn - the Story `{tool}` tried to dispatch on is not yours (dispatch rights follow ownership). Use a Story you own, or switch to reporting / deciding the next step."
   label:  # pure words here; icons live in code TOOL_ICONS / TOOL_ACTION_ICONS
     read_file: "read_file"
     write_file: "write_file"

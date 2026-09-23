@@ -2680,29 +2680,44 @@ class GatewayCore:
             user_message = f"{_origin_injection}\n\n{user_message}"
             logger.debug("GatewayCore: injected origin closed-loop rule (origin=%s, type=%s)", _origin, _inbound_type)
 
-        # ── 汇总模式判据（卡片 TASK-0007 · 设计 §L2）────────────────────────
+        # ── 汇总回合 · 判据 + 进出（卡片 TASK-0007 / TASK-0016 · 设计 §L2 / §L2.7）─
         # 最锋利的判据：**本体被唤醒，是因为「有结果要处理」，而不是「有活要干」**。
-        # ⇒ 唤醒本体的那一次 run 进入**汇总模式**：只收敛 / 汇报 / 决策下一步，
+        # ⇒ 唤醒本体的那一次 run 进入**汇总回合**：只收敛 / 汇报 / 决策下一步，
         #   不下场执行（「本体抢活」的机制来源正是把「信息」当成了「新任务」）。
         #
         # 🔴 判据 = 入站载荷里的**框架标记**（``summary_mode.WAKE_KEY``）：
         #    框架在**造这条消息**时写（分身结论回注，见 run_feishu 的合成入站），
         #    与 ``_flute_original`` **同一处置位** —— 都是「这条消息从哪来」的
         #    进程级事实，模型改不了它（不在提示词里，也不在工具参数里）。
+        #
+        # 🔴 进 / 出都在**一个入口**（``summary_mode.on_inbound``）：回合是**一次性
+        #    临时态**，四条退出路径（人类开口 / 超时 / Story 终态 / 新唤醒）必须
+        #    全部落在这一处 —— 判据散在调用方迟早漏一条（漏了退出 = 本体被**粘**在
+        #    被限制的状态里，那正是本次回声问题的机制之一）。
         _summary_wake: dict = {}
+        _summary_inbound: dict = {}
         try:
             from shepherd.flow import summary_mode as _summary_mode
 
-            _summary_wake = _summary_mode.wake_from_payload(_raw)
-            if _summary_wake:
+            _inbound_mark = _summary_mode.wake_from_payload(_raw)
+            if _inbound_mark:
                 logger.info(
-                    "GatewayCore: 唤醒本体 ⇒ 进入汇总模式（只总结、不执行）· "
-                    "summary mode: %s", _summary_mode.describe_wake(_summary_wake),
+                    "GatewayCore: 唤醒本体 ⇒ 进入汇总回合（只总结、不执行）· "
+                    "summarise turn: %s", _summary_mode.describe_wake(_inbound_mark),
                 )
-        except Exception as exc:  # noqa: BLE001 - 判据层坏掉 ⇒ 按「非汇总模式」跑
-            logger.warning(
-                "GatewayCore: summary-mode criterion failed (run as usual): %s", exc
+            # 一条入站 ⇒ 定回合的进出 + 给出**本次 run 该用的策略载荷**：
+            #   唤醒 ⇒ 进入 / 刷新（收窄）；人类开口 ⇒ 立即退出（不收窄，人类优先）；
+            #   催 / 常规入站落在已开的回合里 ⇒ 续命 + 仍收窄（可调度、不执行）。
+            _summary_inbound = _summary_mode.on_inbound(
+                agent=profile_id, raw=_raw if isinstance(_raw, dict) else {}, wake=_inbound_mark,
             )
+            _summary_wake = dict(_summary_inbound.get("policy_wake") or {})
+        except Exception as exc:  # noqa: BLE001 - 判据层坏掉 ⇒ 按「非汇总回合」跑
+            logger.warning(
+                "GatewayCore: summary-turn routing failed (run as usual): %s", exc
+            )
+            _summary_wake = {}
+            _summary_inbound = {}
 
         # ── Post-Loop Guard + Audit Trail ──
         # 如果有 FlowManifest → 使用带审计追踪的 agent loop
@@ -2833,6 +2848,30 @@ class GatewayCore:
                 )
                 self.reporter.error_occurred(f"Agent {profile_id}: {exc}")
                 result["response"] = f"(Agent error: {exc})"
+
+        # ── 汇总回合收口（卡片 TASK-0016 · 设计 §L2.7）─────────────────────
+        # 一次汇总 run 跑完 ⇒ 三条退出路径的落点：
+        #   ② 汇报发出 ⇒ 标记「本轮完成」（**不立即退出**：留追问窗口给人类）
+        #   ④ 锚点 Story 已归档 / 交付完成 ⇒ 退出
+        #   ③ 顺手惰性清扫超时回合（防「永远待机」）
+        # 🔴 只在**本次 run 确实在回合里**时才碰回合态（``_summary_wake`` 为空 ⇒ 跳过）
+        #    ⇒ 普通消息 / 分身回复 / 定时结论的路径**逐字不变**（设计 §九 第 7 条）。
+        if _summary_wake:
+            try:
+                from shepherd.flow import summary_mode as _summary_mode
+
+                _summary_close = _summary_mode.on_run_finished(
+                    agent=profile_id,
+                    wake=_summary_wake,
+                    response=result.get("response") or "",
+                )
+                if _summary_close.get("exit_reason"):
+                    logger.info(
+                        "GatewayCore: 汇总回合退出（agent=%s reason=%s）· "
+                        "summarise turn closed", profile_id, _summary_close["exit_reason"],
+                    )
+            except Exception as exc:  # noqa: BLE001 - 收口层坏掉不得影响返回值
+                logger.warning("GatewayCore: summarise-turn close-out failed: %s", exc)
 
         # Check response for table violations too
         resp_warning = self.markdown_compat.check_table(result["response"])

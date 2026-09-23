@@ -546,7 +546,7 @@ def may_create_story(actor: Optional[Actor] = None) -> Decision:
     return _allow(ACTION_CREATE, actor=act.label)
 
 
-def may_dispatch(story: Any, actor: Optional[Actor] = None) -> Decision:
+def may_dispatch(story: Any, actor: Optional[Actor] = None, *, record: bool = True) -> Decision:
     """「这次能不能调度这条 Story」· May this actor dispatch on this Story?
 
     两条判据（**缺一不可**）:
@@ -559,6 +559,12 @@ def may_dispatch(story: Any, actor: Optional[Actor] = None) -> Decision:
        不确定是谁的时候，把本体自己挡在门外 = 把存量 Story 全部冻死；
        而「分身不得调度」这一半与登记与否无关，仍然生效。
        这是**保守分支的方向问题**：往「不挡住本体」偏，不往「放行分身」偏。
+
+    Args:
+        record: ``False`` ⇒ **只判定、不写留痕**（``story_owner_log``）。
+            🔴 给**预检**用的档（例：汇总回合的调度类附加约束在工具执行**之前**
+            先问一次）：预检 + 执行两处都记 ⇒ 同一次尝试留两行，
+            「谁试过、被谁挡住」反而说不清。真正的门（工具执行）照旧 ``True``。
     """
     act = actor or current_actor()
     sid = story if isinstance(story, str) else (getattr(story, "id", "") or "")
@@ -569,10 +575,11 @@ def may_dispatch(story: Any, actor: Optional[Actor] = None) -> Decision:
             extra={"toggle": "off"},
         )
     if act.is_incarnation:
-        _record(
-            story_id=sid, action=ACTION_DISPATCH, actor=act, prev_owner=owner,
-            trigger=act.channel, allowed=False, reason=REASON_DISPATCH_INCARNATION,
-        )
+        if record:
+            _record(
+                story_id=sid, action=ACTION_DISPATCH, actor=act, prev_owner=owner,
+                trigger=act.channel, allowed=False, reason=REASON_DISPATCH_INCARNATION,
+            )
         logger.warning(
             "story_owner: 拒派发（分身 by=%s story=%s）· incarnation may not dispatch",
             act.by, sid or "-",
@@ -582,10 +589,11 @@ def may_dispatch(story: Any, actor: Optional[Actor] = None) -> Decision:
             story_id=sid, owner=owner, actor=act.label,
         )
     if owner and act.host and owner != act.host:
-        _record(
-            story_id=sid, action=ACTION_DISPATCH, actor=act, prev_owner=owner,
-            trigger=act.channel, allowed=False, reason=REASON_DISPATCH_NOT_OWNER,
-        )
+        if record:
+            _record(
+                story_id=sid, action=ACTION_DISPATCH, actor=act, prev_owner=owner,
+                trigger=act.channel, allowed=False, reason=REASON_DISPATCH_NOT_OWNER,
+            )
         logger.warning(
             "story_owner: 拒派发（非所有者 actor=%s owner=%s story=%s）",
             act.host, owner, sid or "-",
@@ -594,10 +602,11 @@ def may_dispatch(story: Any, actor: Optional[Actor] = None) -> Decision:
             ACTION_DISPATCH, REASON_DISPATCH_NOT_OWNER,
             story_id=sid, owner=owner, actor=act.label,
         )
-    _record(
-        story_id=sid, action=ACTION_DISPATCH, actor=act, prev_owner=owner,
-        trigger=act.channel, allowed=True, reason="所有者调度 · owner dispatches",
-    )
+    if record:
+        _record(
+            story_id=sid, action=ACTION_DISPATCH, actor=act, prev_owner=owner,
+            trigger=act.channel, allowed=True, reason="所有者调度 · owner dispatches",
+        )
     return _allow(ACTION_DISPATCH, story_id=sid, owner=owner, actor=act.label)
 
 

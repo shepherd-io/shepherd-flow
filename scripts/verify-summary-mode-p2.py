@@ -132,7 +132,11 @@ def sec1() -> None:
 
 # ── ② 工具集收窄（硬约束）──────────────────────────────────────────────
 def sec2():
-    rule("② 工具集收窄 —— 本体在汇总模式下**拿不到** write_file / terminal / 派发类")
+    rule("② 工具集收窄 —— 拿不到 write_file / terminal / 执行类；调度类**放行但过调用级约束**")
+    # ⚠️ 契约变更（P2.5 修订 A · 设计 §L2 原文「✅ 允「调度类」」）：``send_message``
+    #    与 Story 推进类**不再一并禁掉** —— 它们改成「放行 + 必须绑定已有的、自己拥有的
+    #    Story」（调用级，见 :func:`summary_mode.dispatch_binding`）。断言因此分两段：
+    #    执行类**看不见**，调度类**看得见**。
     registry = _build_registry()
     before = [t["name"] for t in registry.get_schemas()]
     registry.set_policy(SM.policy_for(wake=dict(WAKE)))
@@ -143,12 +147,15 @@ def sec2():
     print(f"  被收窄 · narrowed away: {', '.join(sorted(set(before) - set(after)))}")
 
     must_vanish = [
-        "write_file", "terminal", "patch", "send_message", "todo", "cron",
+        "write_file", "terminal", "patch", "todo", "cron",
         "project_create", "story_create", "story_progress",
     ]
     for name in must_vanish:
         if name in before:
             check(f"模型看不见 `{name}`", name not in after)
+    for name in sorted(SM.DISPATCH_TOOLS):
+        if name in before:
+            check(f"调度类是**本体的活** ⇒ 看得见 `{name}`", name in after)
     check("读类仍在（本体还得能读）", "read_file" in after and "search_files" in after)
     check("汇报类仍在（收敛结论要落得下）", "write_signal" in after)
     check(

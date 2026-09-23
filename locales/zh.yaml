@@ -52,6 +52,12 @@ tool:
   # 🔴 被收窄的工具必须**当场说清**（静默拒绝 = 模型以为做成了，那是最坏的一类失败）：
   #    给出①为什么 ②这条属于哪类动作 ③本轮能用什么 ⇒ 模型当轮改道，而不是反复重试。
   summary_mode_denied: "⛔ 汇总模式 —— 只总结、不执行：`{tool}` 属于「{category}」类动作，本轮的可用工具里没有它。请改为：收敛结果 / 向用户汇报 / 决策下一步。本轮可用：{available}"
+  # 汇总回合 · 调度类（P2.5 · 设计 §L2 附加约束 / §L2.7）：
+  #   「✅ 允调度类」的前提是**绑定已有的、自己拥有的 Story** ⇒ 这三条把这个前提
+  #   说清楚（不分青红皂白地说「工具不可用」会让模型反复重试同一条）。
+  summary_turn_dispatch_unbound: "⛔ 汇总回合 —— `{tool}` 是调度类动作，但没绑 Story：必须带 `story_id`，指向**已有的、自己拥有的** Story。不带 = 借机开新 Story / 新会话，正是本轮要拦住的事。"
+  summary_turn_dispatch_unknown_story: "⛔ 汇总回合 —— `{tool}` 绑的 `story_id` 查无此 Story。调度只能指向**已有的** Story：先看清自己拥有哪几条，再派活。"
+  summary_turn_dispatch_not_owner: "⛔ 汇总回合 —— `{tool}` 想调的 Story 不是你拥有的（派发权只随所有权）。换成你自己拥有的 Story，或改为向用户汇报 / 决策下一步。"
   label:  # pure words here; icons live in code TOOL_ICONS / TOOL_ACTION_ICONS
     read_file: "读取"
     write_file: "写入"
