@@ -40,7 +40,7 @@ from shepherd.tools import story_ownership as story_ownership_tool
 from shepherd.tools import story_phase as story_phase_tool
 
 HOST = "muyangren"
-OTHER_HOST = "agent-c"
+OTHER_HOST = "other-agent"
 PEER = "flute-peer"
 
 #: 具现形态的两种写法（归属编号 / 署名）—— 都**不得**成为所有者

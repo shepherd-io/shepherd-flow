@@ -1,9 +1,9 @@
-"""汇总回合 · Summarise turn —— 唤醒本体 ⇒ 只总结、不执行（设计 §L2 / §L2.7）.
+"""汇总回合 · Summarise turn —— 唤醒本体 ⇒ 只总结、不执行（见 docs/design/story-authority.md）.
 
 卡片 · Card: ``TASK-0007``（P2 · 汇总模式 + 工具集收窄）
-         ``TASK-0016``（P2.5 · 汇总**回合**生命周期：四条退出路径 + 调度类放行）
+         ``TASK-0016``（汇总**回合**生命周期：四条退出路径 + 调度类放行）
 
-── 术语 · Terminology（设计 §L2.7 语义修正）──────────────────────────────
+── 术语 · Terminology（见 docs/design/story-authority.md）──────────────────────────────
 
     「汇总**模式**」→「汇总**回合**」（Summarise Turn）
 
@@ -16,7 +16,7 @@
 
 ## 一、为什么需要它（第一性判据）· Why
 
-设计文档「本体唤醒的意义 & Story 派发权」§二 的最锋利判据：
+设计判据（见 docs/design/story-authority.md）：
 
     本体被唤醒，是因为**有结果要处理**，而不是因为**有活要干**。
 
@@ -26,7 +26,7 @@
 
 ## 二、为什么是**结构性手段**（本模块的核心）· Structural, not prompt-level
 
-设计 §L2 原文：**「不是叫它别做，而是让它做不了」**。
+设计原文（见 docs/design/story-authority.md）：**「不是叫它别做，而是让它做不了」**。
 
 ⇒ 汇总回合内**工具集收窄**（唯一可靠的做法）—— 🔴 **按「动作性质」分，不是一刀切**
 （P2.5 修订 A）：**不执行，但可调度**。
@@ -39,12 +39,12 @@
    工具时，黑名单**静默放行**它 —— 那正是「不是真防线，只是提醒」。白名单反过来：
    新工具默认进不来，要进必须**显式分类**（一次有意识的决定）。
 
-🔴 **调度类的附加约束**（设计 §L2 原文）：调度**必须绑定「已有的、自己拥有的 Story」**
+🔴 **调度类的附加约束**（见 docs/design/story-authority.md）：调度**必须绑定「已有的、自己拥有的 Story」**
    ⇒ 光看**工具名**拦不住这件事（不带 ``story_id`` 的 ``send_message`` 在 P0 判据里
    对本体是**放行**的 —— 那等于「借机开新会话」）⇒ 因此调度类还要过**调用级**判定
    （看参数：:func:`dispatch_binding`），光看名字不算数。
 
-## 二·五、回合必须有**明确的结束时刻** · The turn must end（设计 §L2.7）
+## 二·五、回合必须有**明确的结束时刻** · The turn must end（见 docs/design/story-authority.md）
 
 🔴 没有退出路径 ⇒ 本体**永远待在被限制的状态里**。四条退出路径（全都要实现）：
 
@@ -58,7 +58,7 @@
 （回合立即结束，回到常规身份 —— 人类追问**不受**汇总限制）。
 
 ⚠️ 回合态**只影响「本次 run 的可用工具集」**，不产生任何新的对外行为：人类消息 /
-   分身回复 / 飞书投递 / 定时结论**逐字不变**（设计 §九 第 7 条）。
+   分身回复 / 飞书投递 / 定时结论**逐字不变**（见 docs/design/story-authority.md）。
 
 ## 三、判据是**框架载荷**，不是模型自述 · Framework payload, not self-report
 
@@ -71,7 +71,7 @@
 
 ## 四、可开关 / 可摘除 · Toggleable（硬约束）
 
-两个开关**各自独立**（设计 §九 第 8 条「三层各自可单独关闭，回落现状」）：
+两个开关**各自独立**（见 docs/design/story-authority.md）：
 
     ``flow.summary_mode.enabled``       总开关（关 ⇒ 不标记、不注入、不收窄）
     ``flow.summary_mode.narrow_tools``  只关「工具集收窄」而**保留**上下文标记
@@ -82,13 +82,12 @@
 
 ## 五、与既有实现的衔接 · Relation to P94 / P0
 
-- ✅ P94（分身结束回注本体）已实现「把结论送回本体」—— **本模块不推翻它**，
-  只在**唤醒本体的那一刻**把它切成汇总回合（设计 §七）。
-- ✅ P0（Story 所有者模型）已实现「非所有者无派发权」—— 本模块是**第二道**：
-  即便所有者是本体，本体在**接收者态**也不下场执行（设计 §四「本体要么发起，
-  要么接收交付，不在中间插一脚」）。
+- ✅ 分身结束回注本体机制（既有）已实现「把结论送回本体」—— **本模块不推翻它**，
+  只在**唤醒本体的那一刻**把它切成汇总回合（见 docs/design/story-authority.md）。
+- ✅ Story 所有者模型（既有）已实现「非所有者无派发权」—— 本模块是**第二道**：
+  即便所有者是本体，本体在**接收者态**也不下场执行（见 docs/design/story-authority.md）。
 
-Design: 「本体唤醒的意义 & Story 派发权」设计稿（§L2 / §L2.7 / §七 / §九）
+Design: 见 docs/design/story-authority.md
 """
 
 from __future__ import annotations
@@ -115,7 +114,7 @@ CONFIG_FLAG = "flow.summary_mode.enabled"
 #: 一半（仍然提醒「只总结不执行」，只是不再物理拦住）—— 退一步而不是全退。
 NARROW_FLAG = "flow.summary_mode.narrow_tools"
 
-#: 回合超时（秒）· Turn idle timeout, in seconds（P2.5 · 设计 §L2.7 第 ③ 条）
+#: 回合超时（秒）· Turn idle timeout, in seconds（见 docs/design/story-authority.md）
 #: 「5 分钟无新消息 ⇒ 退出」—— 🔴 **阈值可配**（数字可以拍，行为不能拍）。
 #: ⚠️ 默认值**只写在** ``config_loader.DEFAULT_CONFIG``（单一真源）；本模块只
 #: 负责读，另有一个**读取失败时的兜底**（见 :data:`TURN_TIMEOUT_FALLBACK_SECONDS`）。
@@ -164,7 +163,7 @@ def narrow_tools_enabled(agent: str = "") -> bool:
 
 
 def turn_timeout_seconds(agent: str = "") -> float:
-    """回合超时（秒）· Turn idle timeout（现读，不缓存 · 设计 §L2.7 第 ③ 条）.
+    """回合超时（秒）· Turn idle timeout（见 docs/design/story-authority.md）.
 
     返回 ``> 0`` 的秒数；**读取失败 / 值非法 ⇒ 兜底 300s**：
 
@@ -277,13 +276,13 @@ READ_TOOLS: frozenset[str] = frozenset({
 #: 汇报类 · REPORT —— 产出**信息流**（不是动作流）
 #:
 #: ``write_signal`` 是「向共享层写**信号**供其它本体感知」⇒ 语义是**信息**
-#: （设计 §四「收敛 = 信息流」），不是派发（它不产生 task / 不产生新会话）。
+#: （见 docs/design/story-authority.md），不是派发（它不产生 task / 不产生新会话）。
 #: 这正是本体在汇总回合内**该做**的事：把收敛到的结论落成可感知的事实。
 REPORT_TOOLS: frozenset[str] = frozenset({
     "write_signal",
 })
 
-#: 调度类 · DISPATCH —— **本体的活**（设计 §L2 「✅ 允「调度类」」）
+#: 调度类 · DISPATCH —— **本体的活**（见 docs/design/story-authority.md）
 #:
 #:     ✅ 允「调度类」：**给自己拥有的、已存在的 Story 派活** ⇒ 因为这是本体的活
 #:
@@ -347,14 +346,14 @@ EXECUTION_TOOLS: frozenset[str] = frozenset({
     "skill_publish",  # 发布共享技能
     "cron",           # 建定时任务
     "project_create", # 建项目
-    "story_create",   # 🔴 建新 Story = 开新话题（本体的活也**不在本轮**：§L2 附加约束）
+    "story_create",   # 🔴 建新 Story = 开新话题（本体的活也**不在本轮**： 附加约束）
     "todo",           # 排自己的活
 })
 
 #: ⚠️ **刻意排除**（名字像汇报、实质是动作流）· Deliberately excluded.
 #: ``story_progress`` 名字是「汇报进度」，但它落 ``progress_log`` **并**
 #: ``update_task_status`` 改任务状态 ⇒ 语义是**动作流**（改状态），不是信息流。
-#: 汇总回合内改被分身执行着的任务状态，正是 §四 说的「在中间插一脚」。
+#: 汇总回合内改被分身执行着的任务状态，正是设计里说的「在中间插一脚」。
 #: 它留在白名单之外 ⇒ 收窄（fail-closed 的直接后果，不是特例）。
 EXCLUDED_DESPITE_NAME: frozenset[str] = frozenset({"story_progress"})
 
@@ -467,14 +466,14 @@ def clear_refusals() -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 二·七、回合生命周期 · Turn lifecycle（P2.5 · 设计 §L2.7）
+# 二·七、回合生命周期 · Turn lifecycle（见 docs/design/story-authority.md）
 # ══════════════════════════════════════════════════════════════════════
 #
 # 「回合」= **一次性的临时态**，不是长期身份。它必须**有明确的结束时刻**：
 #
 #     被唤醒 → 进入汇总回合 → 汇总 → 汇报 → 松手
 #
-# 四条退出路径（设计 §L2.7，全都要实现）：
+# 四条退出路径（见 docs/design/story-authority.md）：
 #
 #   ① 🔴 人类开口             ⇒ **立即退出**（第一路径：人类的话永远是新话题）
 #   ② 🔴 汇报发出             ⇒ 标记「本轮完成」，**不立即退出**（留追问窗口）
@@ -961,7 +960,7 @@ def story_is_final(story_id: str) -> bool:
 
 # ── 调度类的附加约束：绑定「已有的、自己拥有的 Story」· Dispatch binding ─────
 #
-# 🔴 设计 §L2 原文：**调度必须绑定「已有的、自己拥有的 Story」** ⇒
+# 🔴 设计原文（见 docs/design/story-authority.md）：**调度必须绑定「已有的、自己拥有的 Story」** ⇒
 #    **不得借机开新 Story / 新会话**。
 #
 # 为什么必须在**调用级**再判一次（光靠工具名不够）：``send_message`` 不带
@@ -1051,7 +1050,7 @@ class SummaryPolicy:
     def check_call(self, name: str, params: Any = None) -> tuple[bool, str]:
         """调用级判定（**可选钩子**）· Call-level check → ``(ok, reason)``.
 
-        只有**调度类**需要看参数（§L2 附加约束：必须绑定「已有的、自己拥有的
+        只有**调度类**需要看参数（见 docs/design/story-authority.md：必须绑定「已有的、自己拥有的
         Story」⇒ 不得借机开新 Story / 新会话）。其余类别在名字级已经判完。
 
         ⚠️ 返回 ``(False, reason)`` 时**不在这里**写留痕：``ToolRegistry`` 会把
@@ -1190,7 +1189,7 @@ def policy_if_active(*, agent: str = "", wake: dict | None = None) -> SummaryPol
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 网关侧的两个入口 · The two gateway-facing entry points（设计 §L2.7）
+# 网关侧的两个入口 · The two gateway-facing entry points（见 docs/design/story-authority.md）
 # ══════════════════════════════════════════════════════════════════════
 #
 # 为什么把「进入 / 退出」收成**两个函数**（而不是让网关自己拼状态）：
