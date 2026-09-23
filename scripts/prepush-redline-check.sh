@@ -556,13 +556,27 @@ step_untracked_trap() {    # untracked 文件陷阱提醒（amend / rebase）
   echo
 }
 
+step_bak_files() {          # 备份文件兜底扫描（.bak 不得入仓 / 不得推送）
+  local i="$1" t="$2"
+  printf -- '--- [%s/%s] 备份文件扫描 (.bak) ---\n' "$i" "$t"
+  local hits
+  hits="$(git ls-files 2>/dev/null | grep -E '\.bak' || true)"
+  if [ -n "$hits" ]; then
+    printf '  [X] 备份文件 命中（.bak 不得入仓）:\n'
+    printf '%s\n' "$hits" | head -10 | sed 's/^/      /'
+    hit=1
+  else
+    printf '  [ok] 备份文件 零命中\n'
+  fi
+}
+
 # ── 步骤编排: 按范围选择步骤，序号动态计算 ──────────────────────────────
 # committed 范围的步骤与顺序与旧版完全一致（门禁输出不变）
 case "$SCOPE" in
-  committed) STEPS=(committed_added committed_msgs worktree_blame hist_msgs untracked_trap) ;;
-  worktree)  STEPS=(worktree_changes worktree_blame untracked_trap) ;;
-  staged)    STEPS=(staged_changes) ;;
-  all)       STEPS=(committed_added committed_msgs worktree_changes worktree_blame hist_msgs untracked_trap) ;;
+  committed) STEPS=(committed_added committed_msgs worktree_blame hist_msgs untracked_trap bak_files) ;;
+  worktree)  STEPS=(worktree_changes worktree_blame untracked_trap bak_files) ;;
+  staged)    STEPS=(staged_changes bak_files) ;;
+  all)       STEPS=(committed_added committed_msgs worktree_changes worktree_blame hist_msgs untracked_trap bak_files) ;;
 esac
 TOTAL=${#STEPS[@]}; idx=0
 for st in "${STEPS[@]}"; do
