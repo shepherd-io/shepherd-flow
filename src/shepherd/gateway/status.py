@@ -460,6 +460,28 @@ class StatusReporter(ABC):
             s = s[:57] + "..."
         return s
 
+    def tool_digest_line(self, tool_name: str, args: dict | None = None) -> str:
+        """一行「工具名: 做了什么」（工具调用摘要用）· One-line tool digest item.
+
+        形态**与进度播报逐字相同**（``tool.called`` 同一个模板、同一对
+        渲染函数）—— 这是刻意的：摘要不是另写一套说法，而是把人类在运行期
+        看到过的那一行**收束**起来（设计 §八「必含工具调用摘要」）。
+        真源只有一处 ⇒ 改文案不会出现「进度行说 A、摘要说 B」。
+
+        Args:
+            tool_name: 工具名。
+            args: 工具参数（用于 label 的 action 图标与参数预览）。
+
+        Returns:
+            ``"{label}: {arg}"``；参数预览为空 ⇒ 只给 ``label``
+            （**不留悬空的冒号** —— 那一行没有「做了什么」可说）。
+        """
+        label = self._tool_label(tool_name, args)
+        arg = self._arg_preview(tool_name, args)
+        if not arg:
+            return label
+        return self.locales.t("tool.called", label=label, arg=arg)
+
     def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False) -> None:
         # 审批工具（force=True）：⏳ 前缀 + 无图标 label_plain（⏳ 替代工具图标）
         # Approval tools: hourglass + plain label; normal tools: label only, no hourglass

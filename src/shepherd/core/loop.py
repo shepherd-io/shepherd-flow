@@ -433,6 +433,20 @@ async def agent_loop(
     global _last_interrupt_reason
     _last_interrupt_reason = None
 
+    # 每个 run 重置**本轮工具摘要**（模块级；run 起点即「本轮」的定义）
+    # 🔴 与上面的中断信号同一形态：**run 起点重置** ⇒ 上一轮的事实绝不串到
+    #    这一轮的回复上（设计 §八 补正「话题回复必含工具调用摘要」）。
+    #    消费在投递层（本轮回复要进话题时追加），这里只管起点。
+    try:
+        from ..gateway import tool_digest as _tool_digest
+
+        _tool_digest.begin()
+    except Exception as exc:  # noqa: BLE001 - 摘要层坏掉**不得**让 run 起不来
+        print(
+            f"[tool-digest] ⚠️ 摘要寄存器重置失败（run 照常）: {exc}",
+            file=sys.stderr, flush=True,
+        )
+
     # Set up tool registry
     if registry is None:
         registry = _build_registry()

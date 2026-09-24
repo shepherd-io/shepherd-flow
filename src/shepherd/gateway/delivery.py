@@ -40,8 +40,15 @@ and automatic long-message segmentation.
 （``reply_to=``；默认取 :mod:`shepherd.gateway.card_topic` 的当前锚点）
 ⇒ 不污染主线会话。未声明锚点 / 适配器不支持 / 平台拒绝 ⇒ 回落普通投递。
 
+**工具调用摘要**（设计 §八 补正 · P2.7）：**进话题的本体回复不得只有最后结论**
+⇒ 追加一段由框架从审计链收束出来的「工具调用摘要」
+（:mod:`shepherd.gateway.tool_digest`）—— 人类不看过程就无法判断结论的可信度。
+仅此一类消息追加（主线消息 / 卡片 / 框架事件 / 工具进度**逐字不变**）；
+追加后形态**重新按内容判定**（Markdown 列表不该跟着 ``text`` 发出去）。
+
 Design: docs/design/gateway.md, design-message-visual-tiers-v1.0,
-        design-host-avatar-identity-v2.0, 设计 §L2.9（非本体消息卡片化）
+        design-host-avatar-identity-v2.0, 设计 §L2.9（非本体消息卡片化）,
+        docs/design/story-authority.md §八（工具调用摘要）
 """
 
 from __future__ import annotations
@@ -55,6 +62,7 @@ from typing import Any, Callable, Optional
 from shepherd.gateway import card_topic
 from shepherd.gateway import non_self_card
 from shepherd.gateway import outbound_identity
+from shepherd.gateway import tool_digest
 from shepherd.gateway.adapter_base import PlatformAdapter, SendResult
 
 logger = logging.getLogger(__name__)
@@ -301,6 +309,18 @@ class DeliveryEngine:
                 if kind == KIND_RESPONSE and non_self_card.topic_reply_enabled(self.agent)
                 else ""
             )
+        # ── ②.5 工具调用摘要 ⇒ 话题回复**不得只有最后结论**（P2.7 · 设计 §八 补正）──
+        #    只对**进话题的本体回复**追加（``reply_to`` 非空且不是卡片本身）：
+        #    · 卡片 / 主线消息 / 框架事件 / 工具进度 ⇒ **一个字都不动**（接线前形态）
+        #    · 摘要是**末尾补充**（结论与 ``✅`` 完成前缀仍在最前面，逐字不变）
+        #    · 追加改变了正文 ⇒ 形态**重新按内容判定**（摘要是 Markdown 列表，
+        #      跟着 ``text`` 发出去会露出反引号 —— 形态本就该跟着内容走）
+        #    · 摘要层坏掉 ⇒ 原正文照发（绝不因补充说明丢消息）
+        if reply_to and card_template is None:
+            _plain = content
+            content = tool_digest.apply(content, agent=self.agent)
+            if content != _plain:
+                effective_msg_type = resolve_msg_type(kind, content)
         content = outbound_identity.stamp(content, byline)
         self._note_kind(kind, effective_msg_type, target, content)
 

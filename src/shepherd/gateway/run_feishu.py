@@ -947,11 +947,27 @@ try:
     gateway.delivery.configure(agent=PROFILE, translator=reporter.locales.t)
 except Exception as exc:  # noqa: BLE001 - 接线失败 ⇒ 卡片层回落（接续不受影响）
     print(f"[delivery] ⚠️ 投递层卡片接线失败（回落接线前形态）: {exc}", flush=True)
+
+# ── 工具调用摘要 · 渲染器接线（P2.7 · 设计 §八 补正）────────────────────────
+# 「一行怎么措辞」的真源在报告器（``tool.label.*`` / 参数预览 / 图标全在那边）
+# ⇒ 摘要借它来渲染，两边**逐字相同**（摘要是把运行期那几行收束起来，不是另写一套）。
+# 摘除 = ``set_renderer(None)`` ⇒ 摘要只给工具名（可发现的降级，不静默）。
+# 🔴 接线本身也**绝不让网关起不来**：任何一步炸了都只降级 + 如实打印。
+_tool_digest_flag = "?"
+try:
+    from shepherd.gateway import tool_digest as _tool_digest
+
+    _tool_digest_flag = "on" if _tool_digest.enabled(PROFILE) else "off"
+    _tool_digest.set_renderer(reporter)
+except Exception as exc:  # noqa: BLE001 - 接线失败 ⇒ 摘要降级（投递照旧）
+    _tool_digest_flag = "?"
+    print(f"[tool-digest] ⚠️ 摘要接线失败（摘要只给工具名 / 开关未知）: {exc}", flush=True)
 print(
     f"[delivery] 非本体消息卡片层已接线 — 卡片化="
     f"{'on' if non_self_card.enabled(PROFILE) else 'off'} "
     f"话题回复={'on' if non_self_card.topic_reply_enabled(PROFILE) else 'off'} "
-    f"汇报排队={'on' if non_self_card.queue_reports_enabled(PROFILE) else 'off'}",
+    f"汇报排队={'on' if non_self_card.queue_reports_enabled(PROFILE) else 'off'} "
+    f"工具摘要={_tool_digest_flag}",
     flush=True,
 )
 

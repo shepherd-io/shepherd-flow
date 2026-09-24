@@ -21,6 +21,17 @@ from typing import Any, Optional
 _CLOSE_MATCH_CUTOFF = 0.5
 _CLOSE_MATCH_LIMIT = 3
 
+# ── 本轮工具摘要的结果词 · Outcome vocabulary for the turn digest ────────
+# 🔴 词表真源在 ``shepherd.gateway.tool_digest``（``OUTCOMES``）—— 这里复制成
+#    字面量是为了**不在 tools 层引入 gateway 的导入**（gateway 反向 import
+#    tools 是既有事实，见 gateway/review_agent.py ⇒ 顶层互相 import 会成环）。
+#    两边的一致性由 tests/test_tool_digest.py 守护。
+_OUTCOME_OK = "ok"
+_OUTCOME_FAILED = "failed"
+_OUTCOME_REFUSED = "refused"
+_OUTCOME_UNKNOWN = "unknown"
+
+
 
 @dataclass
 class ToolCallRecord:
@@ -59,6 +70,30 @@ class ToolRegistry:
     def get_tool_call_records(self) -> list[ToolCallRecord]:
         """Return the accumulated tool call audit trail for this loop."""
         return self._tool_call_records
+
+    def _record(self, record: ToolCallRecord, *, outcome: str = _OUTCOME_OK) -> None:
+        """收一条工具调用进审计链，**并喂本轮工具摘要** · Audit + turn digest.
+
+        🔴 **两条链同源**：本轮工具摘要
+        (:mod:`shepherd.gateway.tool_digest`) 取的就是审计链里这一条本身 ——
+        摘要里的一行必须是**真实发生过的**调用（含被拦下/不存在的那些，
+        它们同样标成「未执行」如实报出），不是模型自述、也不是另记一份。
+
+        Args:
+            record: 审计记录（与 ``PostLoopGuard`` 读的是同一份）。
+            outcome: 结果词（词表真源在 ``tool_digest.OUTCOMES``）：
+                ``ok`` / ``failed`` / ``refused`` / ``unknown``。
+
+        🔴 摘要层是**旁路**：它坏掉**绝不**能影响工具执行 / 审计链
+            （懒导入 + 吞异常 —— 与其它新增层的 fail-soft 同一纪律）。
+        """
+        self._tool_call_records.append(record)
+        try:
+            from shepherd.gateway import tool_digest
+
+            tool_digest.note(record.tool_name, record.input, outcome=outcome)
+        except Exception:  # noqa: BLE001 - 摘要层绝不影响工具链
+            pass
 
     def register(self, tool: dict[str, Any]) -> None:
         """Register a tool definition.
@@ -237,13 +272,17 @@ class ToolRegistry:
                     file=sys.stderr, flush=True,
                 )
 
-        self._tool_call_records.append(ToolCallRecord(
-            tool_name=name,
-            success=False,
-            error=f"tool '{name}' narrowed away by the active tool policy",
-            result=message,
-            input=params,
-        ))
+        self._record(
+            ToolCallRecord(
+                tool_name=name,
+                success=False,
+                error=f"tool '{name}' narrowed away by the active tool policy",
+                result=message,
+                input=params,
+            ),
+            # **未执行** —— 摘要里必须看得出来（过程事实，不替模型遮掩）
+            outcome=_OUTCOME_REFUSED,
+        )
 
         # ④ 策略自带的有界取证环（**可选钩子**：registry 不依赖任何具体策略 ——
         #    接口保持极小 ``allows`` / ``deny_message``，有 ``on_denied`` 才回调）。
@@ -363,13 +402,17 @@ class ToolRegistry:
                     result_preview=message[:500],
                     error_msg=f"tool '{name}' not registered",
                 )
-            self._tool_call_records.append(ToolCallRecord(
-                tool_name=name,
-                success=False,
-                error=f"tool '{name}' not registered",
-                result=message,
-                input=params,
-            ))
+            self._record(
+                ToolCallRecord(
+                    tool_name=name,
+                    success=False,
+                    error=f"tool '{name}' not registered",
+                    result=message,
+                    input=params,
+                ),
+                # **未执行**（模型幻觉出的名字，根本没有可执行体）
+                outcome=_OUTCOME_UNKNOWN,
+            )
             return message
 
         tool = self._tools[name]
@@ -449,12 +492,17 @@ class ToolRegistry:
             )
 
         # Accumulate tool call audit trail for PostLoopGuard
-        self._tool_call_records.append(ToolCallRecord(
-            tool_name=name,
-            success=not error_msg,
-            error=error_msg,
-            result=result,
-            input=params,
-        ))
+        # （同时喂**本轮工具摘要** —— 见 ``_record``：两条链**同源**，
+        #   摘要取的就是这里那一条，不另造一份「模型自述」的调用清单）
+        self._record(
+            ToolCallRecord(
+                tool_name=name,
+                success=not error_msg,
+                error=error_msg,
+                result=result,
+                input=params,
+            ),
+            outcome=_OUTCOME_OK if not error_msg else _OUTCOME_FAILED,
+        )
 
         return result

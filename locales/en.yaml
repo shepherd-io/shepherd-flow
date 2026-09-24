@@ -41,6 +41,24 @@ card:
   non_self_title: "**Subject**: {title}"
   # Boundary: **the host did not send this** — the host replies in the card thread
   non_self_boundary: "This message was NOT sent by the host — the host replies inside this card's thread, leaving the main conversation clean."
+# ── Tool-call digest (P2.7, design §8 addendum) ───────────────────────────
+# 🔴 A topic reply must NOT be the conclusion alone => append the tool-call
+#    digest next to the conclusion. Reason: without the process a human cannot
+#    judge how trustworthy the conclusion is (reading source / querying a DB).
+#    Shape: a terse list (tool name + one line of what it did) — never raw output.
+#    ⚠️ Wording of each line is NOT repeated here: it reuses the progress-line
+#       template ``tool.called`` so a digest line matches the live progress line.
+#    Code: gateway/tool_digest.py (recorded in tools/registry, applied in delivery)
+tool_digest:
+  word: "Tool calls"
+  heading: "🧰 {word} ({count} this turn)"
+  heading_none: "🧰 {word}: none this turn (no evidence gathered — the conclusion was not verified against anything)"
+  item: "- {line}"
+  repeat: "{line} (×{count})"
+  item_failed: "⚠️ {line} (failed)"
+  item_refused: "⛔ {line} (not executed: blocked by the tool policy)"
+  item_unknown: "⛔ {line} (not executed: no such tool)"
+  omitted: "- …{count} more call(s) not listed (this is a **summary**, capped at {limit} items)"
 memory:
   injected: "Memory injected: {user_count} user, {agent_count} agent memories"
   extracted: "{candidates} candidates, stored {stored}, duplicates {duplicates}, filtered {filtered}"
