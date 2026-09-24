@@ -312,6 +312,29 @@ DEFAULT_CONFIG: dict = {
             #            ``gateway/delivery.py``
             "tool_digest": True,
         },
+        # ── 未实现的平台事件静默（F7 · 设计附录 §三）· Silent platform events ──
+        # 依据：docs/design/message-reliability.md 附录「投递链路可靠性修复要求」F7。
+        #   背景：飞书 App 后台默认订阅了若干本网关**并不处理**的事件
+        #   （`im.chat.access_event.bot_p2p_chat_entered_v1` /
+        #    `im.message.message_read_v1` …）。lark_oapi 的 WS 客户端遇到未注册
+        #   处理器的事件 ⇒ 抛 EventException ⇒ `logger.error` 刷屏（实测某实例
+        #    1220 条），真问题被淹没。
+        # 🔴 判据是**清单**，不是猜测：哪些事件可以静默是**部署事实**（取决于
+        #    App 后台订阅了哪些事件）⇒ 它是配置，不是代码字面量。
+        #    清单**外**的事件行为逐字不变（照旧 ERROR）—— 本层不掩盖真问题。
+        # 关闭语义 = **回到接线前**：全部事件照旧 ERROR。
+        # 消费方：``gateway/silent_events.py``（现读，不缓存）／
+        #         ``gateway/run_feishu.py``（构建 handler 后接线）
+        "silent_events": {
+            "enabled": True,
+            # 静默清单：只列**本网关不处理**的事件类型名（不带 `p2.` 前缀）。
+            # ⚠️ 只做减法**方向安全**：漏写 ⇒ 继续 ERROR（吵但不丢）；
+            #    已有真实处理器的事件**绝不会**被覆盖 ⇒ 不存在「吞掉要处理的事件」。
+            "types": [
+                "im.chat.access_event.bot_p2p_chat_entered_v1",
+                "im.message.message_read_v1",
+            ],
+        },
     },
     # ── 工具默认值 · Tool defaults ──
     # 文件读取的「三层访问分层」上界（设计文档 §11.2 访问分层 + §12.13 数据量与任务量解耦）。

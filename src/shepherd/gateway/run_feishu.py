@@ -357,6 +357,9 @@ from shepherd.gateway.delivery import (  # noqa: E402
 # ── 非本体消息卡片化（设计 §L2.9）· Non-self message cards ──
 # 来源判定（谁发的）与开关读取在这里用；卡片**形态**仍由投递层决定。
 from shepherd.gateway import non_self_card  # noqa: E402
+# ── 未实现的平台事件静默（F7 · 设计附录 §三）· Silent platform events ──
+# 只对**配置清单里显式声明**的事件类型生效；清单外的照旧 ERROR（不掩盖真问题）。
+from shepherd.gateway import silent_events  # noqa: E402
 
 # ── Wire components ────────────────────────────
 adapter = FeishuAdapter(app_id=APP_ID, app_secret=APP_SECRET)
@@ -3972,6 +3975,19 @@ handler = (EventDispatcherHandler.builder("", "")
     .register_p2_im_message_receive_v1(on_msg)
     .register_p2_card_action_trigger(on_card_action)
     .build())
+
+# ── F7：未实现的平台事件 ⇒ 静默忽略（不刷 ERROR）──────────────────────
+# 依据：docs/design/message-reliability.md 附录 §三 · F7（2026-09-24 实测）。
+# 只对配置清单（gateway.silent_events.types）里**显式声明**的类型挂静默接收器：
+# 清单外的事件照旧由 lark_oapi 抛 EventException + logger.error（**不掩盖真问题**）；
+# 已有真实处理器的事件**绝不覆盖**。接线失败只降级 —— 绝不让网关起不来。
+_silent_installed = silent_events.install(handler, PROFILE)
+print(
+    f"[gateway] 未实现平台事件静默（F7）— 开关="
+    f"{'on' if silent_events.enabled(PROFILE) else 'off'} "
+    f"已挂={silent_events.describe(_silent_installed)}",
+    flush=True,
+)
 
 client = Client(app_id=APP_ID, app_secret=APP_SECRET,
     event_handler=handler, domain=FEISHU_DOMAIN, auto_reconnect=True)
