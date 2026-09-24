@@ -28,6 +28,32 @@ try:
 except ImportError:
     _ws_lib = None
 
+# ── v4.6 F4 · 连接层健康检查（客户端自知失联）────────────────────────
+# 接线前：连接的生死完全托付给底层库与对端 —— 对端静默消失（keepalive 判死、
+# 链路半开、服务端重启但客户端未重连）时，`async for raw in ws` 会一直挂着，
+# **客户端既不知道自己已失联，也不会重连**（实测某入站通道静默失效 1.5 小时，
+# 双方都不知情）。设计依据：docs/design/message-reliability.md 附录 F4。
+#   开关：FLUTE_WS_HEALTH_CHECK=0 摘除（回到接线前行为）
+#   FLUTE_WS_HEALTH_INTERVAL  检查间隔（秒，默认 20）
+#   FLUTE_WS_HEALTH_TIMEOUT   等 pong 超时（秒，默认 25）⇒ 超时即判失联
+#   FLUTE_WS_HEALTH_STALE     收帧静默多久算「可疑」（秒，默认 90；只告警不断连）
+_WS_HEALTH_CHECK = os.environ.get("FLUTE_WS_HEALTH_CHECK", "1") != "0"
+_WS_HEALTH_INTERVAL = float(os.environ.get("FLUTE_WS_HEALTH_INTERVAL", "20"))
+_WS_HEALTH_TIMEOUT = float(os.environ.get("FLUTE_WS_HEALTH_TIMEOUT", "25"))
+_WS_HEALTH_STALE = float(os.environ.get("FLUTE_WS_HEALTH_STALE", "90"))
+
+# ── v4.6 F3 · 双侧心跳参数对齐（连接不该无故被判死）──────────────────
+# 接线前：客户端 `_ws_lib.connect(ping_interval=20, ping_timeout=20)`，服务端不传参
+# 吃库默认 20/20 —— 双侧都是「20 秒不回就判死」。只要任一侧事件循环被一次长回调
+# 占住 >20s，对端就会**单方面**把一条其实还活着的连接判死（实测事故的起点）。
+# 现在的分工：
+#   服务端 30 / 90（宽）—— 不轻易判死客户端；
+#   客户端 20 / 60 —— 客户端**主动**探测，且比服务端更早发现自己失联（60 < 90），
+#                     这样「谁先发现断链」总是客户端（F4 客户端自知）。
+# 摘除：FLUTE_WS_PING_INTERVAL=20 FLUTE_WS_PING_TIMEOUT=20 回到接线前取值。
+_WS_PING_INTERVAL = float(os.environ.get("FLUTE_WS_PING_INTERVAL", "20"))
+_WS_PING_TIMEOUT = float(os.environ.get("FLUTE_WS_PING_TIMEOUT", "60"))
+
 from shepherd.gateway.adapter_base import (
     InboundMessage,
     PlatformAdapter,
@@ -215,6 +241,9 @@ class FluteAdapter(PlatformAdapter):
         # v3.0: WebSocket connection statistics
         self._ws_connect_count = 0
         self._ws_last_connected: float = 0.0
+        # v4.6 F4: 连接健康检查（客户端自知失联的凭证）
+        self._ws_health_task: asyncio.Task | None = None   # 看门狗任务
+        self._ws_last_rx: float = 0.0                      # 最近一次收到任何帧的时刻
         # ── v4.4 协议协商状态 · protocol negotiation state ──
         self._ws_conn = None                     # 当前 WS 连接（回 hello_ack 用）
         self._server_protocol_version: str = ""
@@ -446,6 +475,10 @@ class FluteAdapter(PlatformAdapter):
                 print(f"[flute] WS error: {e}, reconnecting...")
             finally:
                 # v4.4: 连接断开 → 释放 WS 引用并回到未定级，等下次 connected 重新握手
+                # v4.6 F4: 看门狗随连接一起收掉（它自己也会因 ws 失效而退出）
+                if self._ws_health_task is not None:
+                    self._ws_health_task.cancel()
+                    self._ws_health_task = None
                 self._ws_conn = None
                 self._negotiation_state = NEGOTIATED_UNKNOWN
                 self._negotiation_injection = ""
@@ -454,6 +487,69 @@ class FluteAdapter(PlatformAdapter):
                 delay = 3.0 + random.uniform(0, 2.0)
                 print(f"[flute] WS reconnecting in {delay:.1f}s (connection #{self._ws_connect_count})...")
                 await asyncio.sleep(delay)
+
+    async def _ws_health_watchdog(self, ws) -> None:
+        """v4.6 F4 · 客户端自知失联：定期 ping/pong 健康检查。
+
+        设计依据 docs/design/message-reliability.md 附录 F4。行为：
+          * 每 `_WS_HEALTH_INTERVAL` 秒发一次 WS 级 ping，在 `_WS_HEALTH_TIMEOUT` 内等 pong；
+          * 等不到 ⇒ **判定失联**（ERROR 日志，带已静默时长）⇒ 主动断开 ⇒ `_ws_loop` 重连；
+          * 收帧静默超过 `_WS_HEALTH_STALE` ⇒ WARN（只提示，不断开空闲但正常的链路）。
+
+        为什么不能只靠底层 keepalive：静默失效恰恰是「对端不发 FIN、事件循环又被打满」
+        这一类场景 —— 那时底层心跳既没机会判死，也没有任何人会去重连。
+        """
+        while True:
+            try:
+                await asyncio.sleep(_WS_HEALTH_INTERVAL)
+                if not self._running or self._ws_conn is not ws:
+                    return  # 连接已换代 / 已停止 → 看门狗自行退场
+                started = time.time()
+                try:
+                    pong_waiter = await ws.ping()
+                    await asyncio.wait_for(pong_waiter, _WS_HEALTH_TIMEOUT)
+                except asyncio.CancelledError:
+                    raise  # 取消必须继续向上传播（否则 await task 会静默返回）
+                except (asyncio.TimeoutError, TimeoutError):
+                    silent = time.time() - self._ws_last_rx
+                    print(
+                        f"[flute] WS health check FAILED: no pong within "
+                        f"{_WS_HEALTH_TIMEOUT:g}s ({self.agent_id}, inbound silent "
+                        f"{silent:.0f}s) ⇒ 判定失联，主动断开重连",
+                        flush=True,
+                    )
+                    await self._ws_force_close(ws)
+                    return
+                except Exception as e:
+                    print(
+                        f"[flute] WS health check ERROR: {type(e).__name__}: {e} "
+                        f"({self.agent_id}) ⇒ 判定失联，主动断开重连",
+                        flush=True,
+                    )
+                    await self._ws_force_close(ws)
+                    return
+                latency_ms = (time.time() - started) * 1000
+                silent = time.time() - self._ws_last_rx
+                if silent > _WS_HEALTH_STALE:
+                    print(
+                        f"[flute] WS health WARN: pong ok ({latency_ms:.0f}ms) but no "
+                        f"inbound frame for {silent:.0f}s ({self.agent_id})",
+                        flush=True,
+                    )
+            except asyncio.CancelledError:
+                raise  # 取消必须继续向上传播（_ws_loop 的 finally 会 cancel 本任务）
+            except Exception as e:  # 看门狗自身异常不得弄死连接或任务
+                print(f"[flute] WS health watchdog error (ignored): "
+                      f"{type(e).__name__}: {e}", flush=True)
+                return
+
+    @staticmethod
+    async def _ws_force_close(ws) -> None:
+        """主动关掉一条已被判定失联的连接（`async for` 随即结束 → `_ws_loop` 重连）。"""
+        try:
+            await ws.close(code=1011, reason="health check timeout")
+        except Exception:
+            pass
 
     async def _connect_ws(self) -> None:
         """Connect to WebSocket endpoint and process messages.
@@ -475,21 +571,26 @@ class FluteAdapter(PlatformAdapter):
 
         async with _ws_lib.connect(
             url,
-            ping_interval=20,
-            ping_timeout=20,
+            ping_interval=_WS_PING_INTERVAL,
+            ping_timeout=_WS_PING_TIMEOUT,
             close_timeout=5,
         ) as ws:
             self._ws_connect_count += 1
             self._ws_last_connected = time.time()
+            self._ws_last_rx = time.time()          # v4.6 F4: 收帧新鲜度起点
             self._ws_conn = ws                      # v4.4: 回 hello_ack 用
             # v4.4: 新连接 → 回到未定级，等新的 connected/hello 重新握手定为
             self._negotiation_state = NEGOTIATED_UNKNOWN
             self._negotiation_injection = ""
             print(f"[flute] WS stream established: {self.agent_id} (connection #{self._ws_connect_count})")
+            # v4.6 F4: 拉起连接看门狗 —— 定期 ping/pong，等不到 pong 就判「失联」并主动断开重连
+            if _WS_HEALTH_CHECK:
+                self._ws_health_task = asyncio.create_task(self._ws_health_watchdog(ws))
 
             async for raw in ws:
                 if not self._running:
                     break
+                self._ws_last_rx = time.time()      # v4.6 F4: 有帧即新鲜
                 try:
                     data = json.loads(raw)
                 except json.JSONDecodeError:
