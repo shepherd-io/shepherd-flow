@@ -79,6 +79,12 @@ tool:
   summary_turn_dispatch_unbound: "⛔ Summarise turn - `{tool}` is a dispatch action with no Story bound: pass `story_id` pointing at an EXISTING Story you own. Dispatching without one = opening a new Story / conversation, which is exactly what this turn blocks."
   summary_turn_dispatch_unknown_story: "⛔ Summarise turn - the `story_id` bound to `{tool}` does not exist. Dispatch may only target an EXISTING Story: check `story_list` for the ones you own first."
   summary_turn_dispatch_not_owner: "⛔ Summarise turn - the Story `{tool}` tried to dispatch on is not yours (dispatch rights follow ownership). Use a Story you own, or switch to reporting / deciding the next step."
+  # Outbound boundary (design: outbound boundary - split by DESTINATION CHANNEL, not
+  # by tool name): the same `send_message` is allowed towards a HUMAN and refused
+  # towards ANOTHER AGENT (including `chat`). Both texts must name the destination
+  # to use instead, otherwise the model just retries the same target.
+  summary_turn_outbound_peer: "⛔ Summarise turn - `{tool}` is addressed to ANOTHER AGENT: in this turn the host reports to the HUMAN only and must not talk to other agents (including `chat`, which bypasses the state machine). To report, send to `origin` / `home` / `feishu:<chat_id>`."
+  summary_turn_outbound_unknown: "⛔ Summarise turn - the destination channel of `{tool}` cannot be determined: only HUMAN-facing sends are allowed this turn. Name the target explicitly: `origin` (where this turn came from) / `home` (this agent's home channel) / `feishu:<chat_id>`."
   label:  # pure words here; icons live in code TOOL_ICONS / TOOL_ACTION_ICONS
     read_file: "read_file"
     write_file: "write_file"

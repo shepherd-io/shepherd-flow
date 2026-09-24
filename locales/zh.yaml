@@ -75,6 +75,11 @@ tool:
   summary_turn_dispatch_unbound: "⛔ 汇总回合 —— `{tool}` 是调度类动作，但没绑 Story：必须带 `story_id`，指向**已有的、自己拥有的** Story。不带 = 借机开新 Story / 新会话，正是本轮要拦住的事。"
   summary_turn_dispatch_unknown_story: "⛔ 汇总回合 —— `{tool}` 绑的 `story_id` 查无此 Story。调度只能指向**已有的** Story：先看清自己拥有哪几条，再派活。"
   summary_turn_dispatch_not_owner: "⛔ 汇总回合 —— `{tool}` 想调的 Story 不是你拥有的（派发权只随所有权）。换成你自己拥有的 Story，或改为向用户汇报 / 决策下一步。"
+  # 对外发送的边界（设计 §「对外发送的边界」· 按**目标通道**分，不按工具名）：
+  #   同一个 `send_message` ⇒ 目标是**人类**放行、目标是**其他智能体**拒（含 chat）。
+  #   两条文案都要**一次说清**「改发哪儿」（否则模型只会反复试同一串目标）。
+  summary_turn_outbound_peer: "⛔ 汇总回合 —— `{tool}` 的目标是**其他智能体**：本体在这一轮**只面向人类汇报**，不得与其它智能体通信（含 `chat` 这类不参与状态机的通知）。要汇报 ⇒ 发往 `origin` / `home` / `feishu:<chat_id>`。"
+  summary_turn_outbound_unknown: "⛔ 汇总回合 —— `{tool}` 的目标通道**判不出来**：本轮只放行**面向人类**的发送。请写明目标：`origin`（回到本轮来源）/ `home`（本智能体的 home channel）/ `feishu:<chat_id>`。"
   label:  # pure words here; icons live in code TOOL_ICONS / TOOL_ACTION_ICONS
     read_file: "读取"
     write_file: "写入"

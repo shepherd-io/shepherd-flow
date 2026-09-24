@@ -20,7 +20,9 @@
 ① **四条退出路径逐条可测** —— 每条都贴状态迁移（``phase`` / ``exit_reason``）与留痕。
 ② **不粘滞** —— 唤醒 ⇒ 汇报 ⇒ **必然回到常规态**（完整生命周期留痕可在一条用例里读全）。
 ③ **人类优先** —— 回合内人类追问 ⇒ **不受汇总限制**（真 ``ToolRegistry`` 上贴工具可用性）。
-④ **可调度、不执行** —— 催 ⇒ 调度类放行（**绑定已有的、自己拥有的 Story**）／执行类仍被拒。
+④ **收窄按「目标通道」分** —— 出站 ⇒ 发给**人类**放行 / 发给**其他智能体**拒
+   （含 ``chat``）；调度类（``story_advance`` / ``story_complete``）⇒ 绑定已有的、
+   自己拥有的 Story，执行类始终被拒。
 ⑤ **超时可配** —— 默认 300s，改配置即改判据。
 ⑥ **不回归** —— 无回合 ⇒ 工具集 / 行为与改动前逐字相同。
 ⑦ **可开关 / 可摘除** —— 关总开关 ⇒ 不标记、不收窄、不进回合。
@@ -541,36 +543,156 @@ class TestDispatchClass:
         for name in sorted(SM.DISPATCH_TOOLS):
             assert name in registered, f"调度类必须是真工具: {name}"
 
-    def test_binding_to_an_owned_existing_story_passes(self):
+    def test_outbound_is_judged_by_destination_not_by_tool_name(self):
+        """🔴 **契约变更（Flute-4 · 设计 §「对外发送的边界」）**：出站判据只看**目标通道**。
+
+        旧口径（「带上一张自己拥有的 Story ⇒ 放行」）**已废** —— 它放行的恰恰是
+        「经通信服务发往其他智能体」那条旁路。新口径：
+
+            ✅ 人类目标（``feishu:<chat_id>``）⇒ 放行（**不再要求** Story 绑定）
+            ❌ 对端目标（``flute:`` / ``<platform>:<agent>`` / ``dm:`` / 频道名）
+               ⇒ 拒，**哪怕带了合法 Story**
+            🔴 其余调度类（``story_advance`` / ``story_complete``）仍判「绑定已有的、
+               自己拥有的 Story」—— 它们没有「目标通道」这个概念。
+        """
         story_id = _owned_story()
         policy = SM.policy_for(agent=HOST, wake=dict(WAKE))
 
-        ok, reason = policy.check_call("send_message", {"target": "peer-a", "story_id": story_id})
-        assert (ok, reason) == (True, "")
+        for target in ("feishu:chat-placeholder",):
+            ok, reason = policy.check_call(
+                "send_message", {"target": target, "message": "汇报"}
+            )
+            assert (ok, reason) == (True, ""), target
+
+        for target in (
+            "flute:peer-a",          # 显式牧笛前缀
+            "peer-platform:peer-a",  # agent_id 形态
+            "dm:peer-a",             # 牧笛频道
+            "task-queue",            # 牧笛频道名（无 ``:``）
+        ):
+            ok, reason = policy.check_call(
+                "send_message",
+                {"target": target, "message": "x", "story_id": story_id},
+            )
+            assert (ok, reason) == (False, SM.REASON_OUTBOUND_PEER), target
+
         for name in sorted(SM.DISPATCH_TOOLS - {"send_message"}):
             ok, reason = policy.check_call(name, {"story_id": story_id})
             assert (ok, reason) == (True, ""), f"调度类应放行（绑定自有的已有 Story）: {name}"
 
-    async def test_dispatch_without_a_story_id_is_refused(self, tmp_path):
-        """🔴 附加约束：不带 ``story_id`` ⇒ 拒（那等于**借机开新会话**）。"""
+    def test_origin_target_is_judged_by_where_it_lands(self, monkeypatch):
+        """``target='origin'`` ⇒ 看**来源**落在哪：人类 ⇒ 放行；对端 ⇒ 拒。"""
+        from shepherd import origin as origin_mod
+
+        story_id = _owned_story()
+        policy = SM.policy_for(agent=HOST, wake=dict(WAKE))
+
+        monkeypatch.setattr(origin_mod, "get_origin", lambda: "feishu:chat-placeholder")
+        assert policy.check_call("send_message", {"target": "origin", "message": "汇报"}) == (
+            True, "",
+        )
+
+        monkeypatch.setattr(origin_mod, "get_origin", lambda: "flute:peer-a")
+        assert policy.check_call(
+            "send_message", {"target": "origin", "message": "x", "story_id": story_id}
+        ) == (False, SM.REASON_OUTBOUND_PEER)
+
+        monkeypatch.setattr(origin_mod, "get_origin", lambda: "")
+        assert policy.check_call("send_message", {"target": "origin", "message": "x"}) == (
+            False, SM.REASON_OUTBOUND_UNKNOWN,
+        ), "判不出来 ⇒ fail-closed（拒）"
+
+    def test_a_bare_target_cannot_be_shown_to_be_human(self, monkeypatch):
+        """裸名（无 ``:``）判不出通道 ⇒ **拒**（fail-closed）。
+
+        为什么不当人类放行：同一串字符既可能是飞书 ``chat_id``，也可能是牧笛的
+        ``display_name`` ⇒ 「猜中的放行」等于没有判据。拒绝文案会把该写什么讲清楚。
+        """
+        policy = SM.policy_for(agent=HOST, wake=dict(WAKE))
+        ok, reason = policy.check_call("send_message", {"target": "peer-a", "message": "x"})
+        assert (ok, reason) == (False, SM.REASON_OUTBOUND_UNKNOWN)
+
+    async def test_peer_send_in_the_turn_is_refused_and_trailed(self, tmp_path):
+        """🔴 验收①：**汇报回合内**向其他智能体发送 ⇒ **被拒 + 留痕**（含 ``chat`` 类型）。
+
+        ``chat`` 是重点：它**不参与状态机**，因此「类型不对 ⇒ 服务端自会拦」这条
+        理由对它**不成立** —— 必须由本判据拦（设计：不得因「chat 不参与状态机」而绕过）。
+        """
         registry = _build_registry()
         registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))
 
-        out = await registry.execute("send_message", {"target": "peer-a", "message": "开个新活"})
+        for flute_type in ("chat", "task", "query", "answer", "deliver"):
+            out = await registry.execute(
+                "send_message",
+                {"target": "flute:peer-a", "message": "开个新活", "flute_type": flute_type},
+            )
+            assert REFUSAL_MARK in out, flute_type
+            record = registry.get_tool_call_records()[-1]
+            assert (record.tool_name, record.success) == ("send_message", False)
+            row = SM.refusals()[-1]
+            assert (row["tool"], row["reason"]) == (
+                "send_message", SM.REASON_OUTBOUND_PEER,
+            ), flute_type
 
-        assert REFUSAL_MARK in out
-        record = registry.get_tool_call_records()[-1]
-        assert (record.tool_name, record.success) == ("send_message", False)
-        trail = SM.refusals()
-        assert trail[-1]["reason"] == SM.REASON_DISPATCH_UNBOUND
+    async def test_a_human_target_passes_the_call_level_check(self, tmp_path, monkeypatch):
+        """⭐ 验收②：汇报回合内向 **home channel / 人类会话** 发送 ⇒ **放行**。
+
+        「放行」只断言到**调用级判据**为止（不真发 —— 单测里没有出站出口，
+        真发会把测试变成一次外部调用）：判据 + 「工具仍在本轮清单里」两面都贴。
+
+        🔴 **别名同源**：``home`` 在工具里是 ``origin`` 的**别名**
+        （``tools/send_message``：``target in ('origin','home','cron')`` ⇒ 一律走
+        ``_send_to_origin``）⇒ 判据必须问**同一处真源**，否则「看起来像人类的
+        别名」就成了把消息投给对端的旁路。因此本用例把来源设成**人类飞书会话**
+        再断言放行（来源是对端 / 判不出来时逐字改为「拒」，
+        见 :meth:`test_the_home_alias_is_not_a_peer_bypass`）。
+        """
+        from shepherd import origin as origin_mod
+
+        monkeypatch.setattr(origin_mod, "get_origin", lambda: "feishu:chat-placeholder")
+
+        registry = _build_registry()
+        registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))
+
+        for target in ("feishu:chat-placeholder", "origin", "home"):
+            ok, reason = registry._policy_allows_call(
+                "send_message", {"target": target, "message": "汇报"}
+            )
+            assert (ok, reason) == (True, ""), target
+
+        offered = {t["name"] for t in registry.get_schemas()}
+        assert "send_message" in offered, "汇报能力不受影响：出站工具必须仍可见"
+
+    def test_the_home_alias_is_not_a_peer_bypass(self, monkeypatch):
+        """🔴 ``home`` **不是**静态的人类通道 —— 它随来源走（别名必须同源）。
+
+        为什么必须这样判：``home`` 与 ``origin`` 在工具里是**同一个分支**
+        （都走 ``_send_to_origin``）⇒ 来源是对端时，``target='home'`` 实际会把
+        正文投给**对端智能体**。若判据把 ``home`` 静态当人类放行，「换个别名」
+        就成了绕过「禁发其他智能体」的旁路 —— 正是设计要拦的那条路
+        （见 docs/design/story-authority.md §「对外发送的边界」：判据看**发给谁**）。
+        """
+        from shepherd import origin as origin_mod
+
+        policy = SM.policy_for(agent=HOST, wake=dict(WAKE))
+
+        for target in ("origin", "home"):
+            for origin, expected in (
+                ("flute:peer-a", SM.REASON_OUTBOUND_PEER),
+                ("", SM.REASON_OUTBOUND_UNKNOWN),
+            ):
+                monkeypatch.setattr(origin_mod, "get_origin", lambda o=origin: o)
+                ok, reason = policy.check_call(
+                    "send_message", {"target": target, "message": "x"}
+                )
+                assert (ok, reason) == (False, expected), (target, origin)
 
     async def test_dispatch_on_an_unknown_story_is_refused(self, tmp_path):
+        """调度类（``story_advance``）：绑的 Story **查无此条** ⇒ 拒 + 归因。"""
         registry = _build_registry()
         registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))
 
-        out = await registry.execute(
-            "send_message", {"target": "peer-a", "message": "x", "story_id": "story-nope"},
-        )
+        out = await registry.execute("story_advance", {"story_id": "story-nope"})
 
         assert REFUSAL_MARK in out
         assert SM.refusals()[-1]["reason"] == SM.REASON_DISPATCH_UNKNOWN_STORY
@@ -582,9 +704,7 @@ class TestDispatchClass:
         registry = _build_registry()
         registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))
 
-        out = await registry.execute(
-            "send_message", {"target": "peer-a", "message": "x", "story_id": other},
-        )
+        out = await registry.execute("story_advance", {"story_id": other})
 
         assert REFUSAL_MARK in out
         assert SM.refusals()[-1]["reason"] == SM.REASON_DISPATCH_NOT_OWNER
@@ -613,17 +733,22 @@ class TestDispatchClass:
         SM.set_locale("zh")  # 固定文案语言 ⇒ 与 locales/zh.yaml 真源逐字对应
         try:
             policy = SM.policy_for(agent=HOST, wake=dict(WAKE))
-            text = policy.deny_message("send_message", reason=SM.REASON_DISPATCH_UNBOUND)
-            assert REFUSAL_MARK in text
-            assert "story_id" in text
-            assert _zh("tool.summary_turn_dispatch_unbound", tool="send_message") == text
             for reason, key in (
+                # Flute-4 · 对外发送的边界（按目标通道分）
+                (SM.REASON_OUTBOUND_PEER, "tool.summary_turn_outbound_peer"),
+                (SM.REASON_OUTBOUND_UNKNOWN, "tool.summary_turn_outbound_unknown"),
+                (SM.REASON_DISPATCH_UNBOUND, "tool.summary_turn_dispatch_unbound"),
                 (SM.REASON_DISPATCH_UNKNOWN_STORY, "tool.summary_turn_dispatch_unknown_story"),
                 (SM.REASON_DISPATCH_NOT_OWNER, "tool.summary_turn_dispatch_not_owner"),
             ):
-                assert policy.deny_message("story_advance", reason=reason) == _zh(
-                    key, tool="story_advance",
-                )
+                text = policy.deny_message("send_message", reason=reason)
+                assert REFUSAL_MARK in text
+                assert text == _zh(key, tool="send_message"), reason
+
+            # 「发给人类」这条文案必须**说清改发哪儿**（否则模型只会反复试同一串目标）
+            peer_text = policy.deny_message("send_message", reason=SM.REASON_OUTBOUND_PEER)
+            for hint in ("origin", "home", "feishu:"):
+                assert hint in peer_text, hint
         finally:
             SM.set_locale("en")
 
@@ -738,3 +863,85 @@ def SM_PATH():
     from pathlib import Path
 
     return Path(__file__).resolve().parents[1] / "src/shepherd/gateway/core.py"
+
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 验收④（Flute-4）：**被拒即失败** —— 返回必须反映真实结果（不得显示成功）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 设计依据：docs/design/story-authority.md §「被拒即失败（返回语义）」。
+#
+# 为什么这条和「不改道」是一对：投递被对端拒（409 对话已终态）**必须**如实回报，
+# 否则调用方（模型）**无法感知** ⇒ 只会**反复重试**同一串目标
+# （实测 2026-09-24：409 那一行的**下一行**就是「Response sent … ✅」——
+#  两条自相矛盾的日志同时挂在现网上）。
+
+
+class TestRefusalIsFailure:
+    """🔴 验收④：投递被拒 ⇒ **返回失败**；成功 ⇒ 照旧报成功（两侧都贴）。"""
+
+    @staticmethod
+    def _patch_egress(monkeypatch, *, outcome):
+        """把 ``_send_flute`` 的出口换成**受控出口**（判定逻辑本身逐字不变）。
+
+        ⚠️ 必须用 ``import_module`` 拿**模块**：``from shepherd.tools import send_message``
+        拿到的是**工具字典**（同名遮蔽），不是模块。
+        """
+        import importlib
+
+        SEND = importlib.import_module("shepherd.tools.send_message")
+
+        monkeypatch.setattr(SEND, "_authority_refusal", lambda *a, **kw: "")
+        monkeypatch.setattr(SEND, "_get_or_create_conv_id", lambda *a, **kw: "conv-x")
+        monkeypatch.setattr(SEND, "bridge_to_feishu", lambda *a, **kw: None)
+
+        if outcome == "ok":
+            class _Resp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self):
+                    return b'{"message_id": "om-1"}'
+
+            monkeypatch.setattr(SEND.urllib.request, "urlopen", lambda *a, **kw: _Resp())
+            return
+
+        import io
+        import urllib.error
+
+        def _refuse(req, *a, **kw):
+            raise urllib.error.HTTPError(
+                req.full_url, 409, "Conflict", {},
+                io.BytesIO(b'{"reason": "conversation closed"}'),
+            )
+
+        monkeypatch.setattr(SEND.urllib.request, "urlopen", _refuse)
+
+    async def test_a_409_refusal_returns_a_failure_not_a_success(self, monkeypatch):
+        """🔴 对端 409（状态机拒绝）⇒ 返回**失败原文**；**不得**出现「已发送」。"""
+        import importlib
+
+        SEND = importlib.import_module("shepherd.tools.send_message")
+
+        self._patch_egress(monkeypatch, outcome="refused")
+        out = await SEND._send_flute("peer-a", "正文", "answer", "")
+
+        assert "❌" in out, f"被拒必须是失败语义（❌）: {out!r}"
+        assert "conversation closed" in out, "对端的拒绝原因必须原样带回来（可归因）"
+        assert "已发送" not in out and "msg_id" not in out, f"被拒却显示了成功: {out!r}"
+
+    async def test_a_successful_send_still_reports_success(self, monkeypatch):
+        """对偶（**不回归**）：真发出去了 ⇒ 照旧报成功（两侧都不能撒谎）。"""
+        import importlib
+
+        SEND = importlib.import_module("shepherd.tools.send_message")
+
+        self._patch_egress(monkeypatch, outcome="ok")
+        out = await SEND._send_flute("peer-a", "正文", "chat", "")
+
+        assert "❌" not in out, f"成功路径被误判成失败: {out!r}"
+        assert "om-1" in out, f"成功的回执必须带上 message_id: {out!r}"

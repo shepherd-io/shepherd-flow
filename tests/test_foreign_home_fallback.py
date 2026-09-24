@@ -52,7 +52,11 @@ from shepherd.gateway.core import (  # noqa: E402
     _fallback_source_mark,
     _flute_peer,
 )
-from shepherd.gateway.delivery import DeliveryEngine  # noqa: E402
+from shepherd.gateway.delivery import (  # noqa: E402
+    KIND_FRAMEWORK_EVENT,
+    KIND_RESPONSE,
+    DeliveryEngine,
+)
 from shepherd.gateway.markdown_compat import MarkdownCompat  # noqa: E402
 
 # ── 现场常量（形状与 run_feishu._on_flute_message 组装的一致）───────────────
@@ -634,3 +638,143 @@ def test_source_mark_for_unknown_platform():
         raw_payload={"type": "chat", "_flute_original": {"sender": "wechat:alice"}},
     )
     assert _fallback_source_mark(msg).startswith("📨 来自")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 验收③（Flute-4）：**被拒不得改道** —— 汇报回合内**不回落 home channel**
+# ══════════════════════════════════════════════════════════════════════
+#
+# 设计依据：docs/design/story-authority.md §「对外发送的边界」/ §「被拒不得改道」。
+#
+# 实测（2026-09-24，本卡）：投给对端的那一条**被对端 409 拒**（对话已终态）的
+# **同一刻**，本层回落把**同一条正文**投给了人类（home channel）—— 判据与去向
+# 绑在一起太久，于是「对端没收到的消息」照样进了**人类视图**，发送方还以为送达。
+#
+# 本层只做**加法**：
+#   · 汇报回合内 ＋ ``kind == KIND_RESPONSE``（Agent 的回复正文）⇒ **不改道**（留痕）；
+#   · 框架回执（记忆闸门 / 审查 / 工具进度）⇒ 本来就是给人类的告知，**逐字不变**；
+#   · 非汇报回合 ⇒ 接线前行为**逐字不变**（卡片 TASK-0015 的裁定不变）；
+#   · 开关 ``flow.summary_mode.block_home_reroute`` 关掉 ⇒ 可**单独摘除**。
+
+from shepherd.flow import summary_mode as SM  # noqa: E402 - 追加段落，与上文同类
+
+
+def _open_summarise_turn(profile: str = PROFILE) -> bool:
+    """给 ``profile`` 开一个**汇报回合**（真 ``summary_mode`` · 真进程内回合态）。"""
+    return SM.enter_turn(
+        agent=profile,
+        wake={
+            "source": SM.WAKE_SOURCE_HANDOFF,
+            "id": 1,
+            "by": "peer-a#2",
+            "anchor_kind": "story_id",
+            "anchor": "s-demo",
+        },
+    ) is not None
+
+
+async def test_acceptance3_no_reroute_to_home_during_the_summarise_turn(
+    feishu_egress, capsys
+):
+    """⭐ 验收③（真件版）：汇报回合内投不出去 ⇒ **不得改道给人类**，且**不静默**。
+
+    证据两层：
+    ① 去向 —— 飞书**零请求**（``captured == []``）：对端的消息没有变成给人类的消息；
+    ② 留痕 —— 一行 ``⛔ refused home-channel reroute …``（静默的「没投出去」才是真事故）。
+    """
+    adapter, captured = feishu_egress
+    core = _core(adapter)
+
+    assert _open_summarise_turn(), "回合没开起来（后续断言就没有意义）"
+    try:
+        assert SM.reroute_blocked(PROFILE) is True, "回合内应判为「不许改道」"
+        delivered = await core._deliver_foreign_channel_to_home(
+            _bridged_flute_msg(),
+            PROFILE,
+            BODY,
+            what="agent response",
+            kind=KIND_RESPONSE,
+        )
+    finally:
+        SM.reset_turns()
+    out = capsys.readouterr().out
+
+    assert delivered is False, "改道被拦时不得报「已投递」"
+    assert captured == [], "汇报回合内又把对端消息改道给人类了（污染人类视图）"
+    assert "refused home-channel reroute" in out, "不改道必须留痕（不得静默）"
+    assert MESSAGE_ID in out or BRIDGED_FLUTE_CHAT in out, "留痕必须能定位是哪一条"
+    assert "fallback agent response delivery" not in out, "拦住了却还打了回落成功行"
+
+
+async def test_acceptance3_receipts_and_plain_runs_still_fall_back(feishu_egress, capsys):
+    """对偶（**不回归**）：只拦「回复正文」；框架回执 / 非汇报回合 ⇒ 逐字不变。"""
+    adapter, captured = feishu_egress
+    core = _core(adapter)
+
+    # ① 汇报回合内 ＋ 框架回执（记忆闸门等）⇒ 照旧回落给人类
+    assert _open_summarise_turn()
+    try:
+        assert await core._deliver_foreign_channel_to_home(
+            _bridged_flute_msg(),
+            PROFILE,
+            BODY,
+            what="memory-gate feedback",
+            kind=KIND_FRAMEWORK_EVENT,
+        ) is True, "框架回执本来就是给人类的告知，不该被本层拦"
+    finally:
+        SM.reset_turns()
+    assert len(captured) == 1, f"框架回执应照旧回落：{captured}"
+    capsys.readouterr()
+
+    # ② 无回合（常规态）＋ 回复正文 ⇒ 照旧回落（接线前行为逐字不变）
+    assert SM.active_turn(agent=PROFILE) is None
+    assert await core._deliver_foreign_channel_to_home(
+        _bridged_flute_msg(), PROFILE, BODY, what="agent response", kind=KIND_RESPONSE,
+    ) is True, "非汇报回合的回落被误拦了（回归）"
+    assert len(captured) == 2
+
+
+async def test_acceptance3_the_switch_can_be_removed(feishu_egress, capsys, monkeypatch):
+    """⑦ 可开关 / 可摘除：关掉 ``block_home_reroute`` ⇒ 回合内也回到接线前。"""
+    from shepherd import config_loader
+
+    real = config_loader.load_feature_flag
+    monkeypatch.setattr(
+        config_loader,
+        "load_feature_flag",
+        lambda path, *, agent="", **kw: (
+            False if path == SM.REROUTE_FLAG else real(path, agent=agent, **kw)
+        ),
+    )
+
+    adapter, captured = feishu_egress
+    core = _core(adapter)
+
+    assert _open_summarise_turn()
+    try:
+        assert SM.reroute_blocked(PROFILE) is False, "开关关掉后不该再拦"
+        assert await core._deliver_foreign_channel_to_home(
+            _bridged_flute_msg(), PROFILE, BODY, what="agent response", kind=KIND_RESPONSE,
+        ) is True
+    finally:
+        SM.reset_turns()
+    capsys.readouterr()
+    assert len(captured) == 1, "开关关掉 ⇒ 回到接线前（照旧回落）"
+
+
+def test_acceptance3_reroute_judgement_is_fail_closed(monkeypatch):
+    """判据坏掉（回合态读不出来）⇒ **不改道**（fail-closed），且**有告警**。
+
+    宁可少投一条给人类（并且告警），也不把「给对端的消息」变成「给人类的消息」——
+    后者正是本卡要拦的方向。
+    """
+
+    def _boom(*a, **kw):
+        raise RuntimeError("turn state unavailable")
+
+    monkeypatch.setattr(SM, "active_turn", _boom)
+    assert _open_summarise_turn() is True
+    try:
+        assert SM.reroute_blocked(PROFILE) is True
+    finally:
+        SM.reset_turns()

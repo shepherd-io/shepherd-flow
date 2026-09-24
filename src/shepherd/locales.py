@@ -247,6 +247,11 @@ _ZH_WHITELIST = {
     "story", "flow", "id", "phase", "task", "bug", "gate",
     "api", "cli", "url", "json", "yaml", "md", "os", "db",
     "tokens", "http", "https", "home", "channel", "coding",
+    # 出站目标通道（Flute-4 · 设计 §「对外发送的边界」）：拒绝文案必须**点名**
+    # 该发去哪 —— `feishu:<chat_id>` 是人类会话、`origin`/`home` 是来源别名、
+    # `chat` 是**消息类型**名（模型照着 `flute_type` 枚举原样理解）。这几个是
+    # **协议字面量**（工具参数取值），不是可翻译的词 ⇒ 名字级豁免。
+    "feishu", "origin", "chat",
 }
 
 # ── 协议常量占位符（**窄豁免**）· Protocol-constant placeholders ──────────────

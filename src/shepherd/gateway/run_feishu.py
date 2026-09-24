@@ -4195,12 +4195,30 @@ if _flute_enabled:
                     #    已结束**（身份随之复位），而这条回包是段**之后**才投的
                     #    —— 身份由成果显式带过来（``outbound_identity``），
                     #    不靠「寄存器里还剩着」（那是时序侥幸）。
-                    await _deliver_out_async(
+                    results = await _deliver_out_async(
                         inbound_msg.chat_id, response_text,
                         kind=KIND_RESPONSE, adapter=flute_adapter,
                         sender=r.get("outbound_identity") or "",
                     )
-                    print(f"[flute] Response sent to #{inbound_msg.chat_id}: {response_text[:80]}...", flush=True)
+                    # 🔴 被拒即失败（Flute-4 · 设计 §「被拒即失败（返回语义）」）：
+                    #    投递结果**必须如实反映** —— 被对端拒（如 409 对话已终态）时
+                    #    **不得**打印「已发送」。那是**假成功**：发送方据此以为送达，
+                    #    于是**反复重试**（实测 2026-09-24：409 那一行的下一行就是
+                    #    「Response sent … ✅」，两条自相矛盾的日志同时挂在现网上）。
+                    _sent = [x for x in (results or []) if getattr(x, "success", False)]
+                    if _sent:
+                        print(f"[flute] Response sent to #{inbound_msg.chat_id}: {response_text[:80]}...", flush=True)
+                    else:
+                        _err = next(
+                            (getattr(x, "error", "") for x in (results or [])
+                             if getattr(x, "error", "")),
+                            "",
+                        )
+                        print(
+                            f"[flute] ⛔ Response REFUSED by #{inbound_msg.chat_id} "
+                            f"(NOT delivered): {(_err or 'delivery failed')[:200]}",
+                            flush=True,
+                        )
         except Exception as e:
             print(f"[flute] Gateway error: {e}", flush=True)
             import traceback

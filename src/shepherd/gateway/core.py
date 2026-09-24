@@ -1816,6 +1816,37 @@ class GatewayCore:
             flush=True,
         )
 
+    def _summary_reroute_blocked(self, profile_id: str) -> bool:
+        """此刻是否处于**汇报回合**（⇒ 不得把对端消息改道给人类）· Reroute blocked?
+
+        🔴 **惰性导入 + 绝不抛**：汇总回合层坏掉 / 被摘除 ⇒ 返回 ``False``
+        （= **接线前行为**：照旧回落）。本层是加法，不是替换 —— 主链路的结果
+        不因为这个探针而改变。
+        """
+        try:
+            from shepherd.flow import summary_mode
+
+            return bool(summary_mode.reroute_blocked(profile_id or ""))
+        except Exception as exc:  # noqa: BLE001 - 探针坏了按接线前处理
+            logger.debug("GatewayCore: summary reroute probe failed: %s", exc)
+            return False
+
+    def _reroute_refusal_line(self, what: str, profile_id: str) -> str:
+        """「已拒绝改道」的一行痕（**不静默**）· One trail line for a refused reroute.
+
+        取不到汇总回合的文案层 ⇒ 用兜底句式（**仍然留痕** —— 静默的「没投出去」
+        才是真事故，与卡片 TASK-0015 同一纪律）。
+        """
+        try:
+            from shepherd.flow import summary_mode
+
+            return summary_mode.note_reroute_refused(what, profile_id or "")
+        except Exception as exc:  # noqa: BLE001 - 留痕本身绝不抛
+            logger.debug("GatewayCore: reroute refusal line failed: %s", exc)
+            return (
+                f"⛔ refused home-channel reroute during the summarise turn for {what or '-'}"
+            )
+
     async def _deliver_foreign_channel_to_home(
         self,
         msg: InboundMessage,
@@ -1856,6 +1887,27 @@ class GatewayCore:
             ``True`` 表示已投到 home channel；``False`` 表示没投（已留痕/告警）。
         """
         if not content:
+            return False
+        # ── 🔴 被拒不得改道（Flute-4 · 设计 §「对外发送的边界」）──────────
+        # 汇报回合内，本体的**回复正文**只面向人类；绑在**对端通道**上的这一条
+        # **不得**因为「本层投不出去」就改道给人类 —— 那会把「给其他智能体的消息」
+        # 变成「给人类的消息」（污染人类视图 ＋ 让发送方误以为已送达而反复重试）。
+        # 实测（2026-09-24）：投给对端的那一条被 409 拒（对话已终态）的同一刻，
+        # 本回落**把这同一条正文投给了人类** —— 判据与去向绑在一起太久。
+        # ⚠️ 只拦 ``kind == KIND_RESPONSE``（Agent 的回复正文）；框架回执
+        #    （记忆闸门 / 审查 / 工具进度）本来就是给人类的告知，**逐字不变**。
+        # ⚠️ 非汇报回合 ⇒ 逐字保持接线前行为（卡片 TASK-0015 的裁定不变）。
+        if kind == KIND_RESPONSE and self._summary_reroute_blocked(profile_id):
+            # 留痕要能**定位**（与 ``fallback …`` 成功行同一纪律）：哪一条 / 原目标是谁 /
+            # 哪个 profile —— 否则「有一条没投出去」在现网上查不出是哪条正文。
+            detail = (
+                f"{what} · message {getattr(msg, 'message_id', '?')!r} "
+                f"→ {msg.chat_id!r} (profile {profile_id!r})"
+            )
+            print(
+                f"[gateway] {self._reroute_refusal_line(detail, profile_id)}",
+                flush=True,
+            )
             return False
         try:
             own = self.adapter.platform_name() or ""

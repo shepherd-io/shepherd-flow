@@ -468,10 +468,14 @@ class TestToolsetNarrowing:
 
         ⚠️ **契约变更（P2.5 · 卡片 TASK-0016）**：新增 ``turn_timeout_seconds``
         （设计 §L2.7 第 ③ 条「超时可配」）。
+
+        ⚠️ **契约变更（Flute-4）**：新增 ``block_home_reroute``（设计 §「被拒不得
+        改道」）—— 汇报回合内禁止把对端消息改道给人类，可单独摘除。
         """
         node = DEFAULT_CONFIG["flow"]["summary_mode"]
         assert node == {
             "enabled": True, "narrow_tools": True, "turn_timeout_seconds": 300,
+            "block_home_reroute": True,
         }
 
 

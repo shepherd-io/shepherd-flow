@@ -39,10 +39,14 @@
    工具时，黑名单**静默放行**它 —— 那正是「不是真防线，只是提醒」。白名单反过来：
    新工具默认进不来，要进必须**显式分类**（一次有意识的决定）。
 
-🔴 **调度类的附加约束**（见 docs/design/story-authority.md）：调度**必须绑定「已有的、自己拥有的 Story」**
-   ⇒ 光看**工具名**拦不住这件事（不带 ``story_id`` 的 ``send_message`` 在 P0 判据里
-   对本体是**放行**的 —— 那等于「借机开新会话」）⇒ 因此调度类还要过**调用级**判定
-   （看参数：:func:`dispatch_binding`），光看名字不算数。
+🔴 **附加约束要看参数**（光看工具名拦不住 —— 见 docs/design/story-authority.md）：
+
+   · **出站类**（``send_message``）⇒ 判**目标通道**：发给**人类**放行、
+     发给**其他智能体**拒（含任意类型，含 ``chat``）—— 见 :func:`allows_outbound`。
+     ⚠️ 旧口径（「带上一张自己拥有的 Story 就放行」）放行的正是「发往通信服务」
+     那条旁路，**已废**。
+   · **调度类**（``story_advance`` / ``story_complete``）⇒ 必须绑定「已有的、
+     自己拥有的 Story」（:func:`dispatch_binding`）。
 
 ## 二·五、回合必须有**明确的结束时刻** · The turn must end（见 docs/design/story-authority.md）
 
@@ -286,16 +290,19 @@ REPORT_TOOLS: frozenset[str] = frozenset({
 #:
 #:     ✅ 允「调度类」：**给自己拥有的、已存在的 Story 派活** ⇒ 因为这是本体的活
 #:
-#: 只有三个工具在语义上确凿属于「派活 / 推进」：``send_message``（牧笛出站，带
-#: ``story_id`` 绑定）、``story_advance`` / ``story_complete``（推进与完成 ——
-#: 它们自己的模块口径就是「Advancing a Story is a dispatch action; only the
-#: owner (a host) may do it」，且各自内部仍过 ``story_owner.may_dispatch``）。
+#: 只有三个工具在语义上确凿属于「派活 / 推进」：``send_message``（出站）、
+#: ``story_advance`` / ``story_complete``（推进与完成 —— 它们自己的模块口径就是
+#: 「Advancing a Story is a dispatch action; only the owner (a host) may do it」，
+#: 且各自内部仍过 ``story_owner.may_dispatch``）。
 #:
-#: 🔴 **光有名字不够**：它们还要过 :func:`dispatch_binding` 的**调用级**附加约束
-#:    （必须绑定「已有的、自己拥有的 Story」）—— 否则不带 ``story_id`` 的
-#:    ``send_message`` 在 P0 判据里对本体是放行的，那等于「借机开新会话」。
+#: 🔴 **调用级判据在 Flute-4 分成两半**（设计 §「对外发送的边界」）：
+#:    · ``send_message`` ⇒ 判**目标通道**（:func:`allows_outbound`）：人类放行、
+#:      其他智能体拒 —— 「带上一张自己拥有的 Story 就放行」的旧口径**已废**
+#:      （它放行的恰好是「发往通信服务」那条旁路）。
+#:    · ``story_advance`` / ``story_complete`` ⇒ 仍判 :func:`dispatch_binding`
+#:      （必须绑定「已有的、自己拥有的 Story」）。
 #:
-#: ⚠️ **血泪教训（本卡修复）**：这里曾写作 ``story_phase`` —— 那是**文件名**，
+#: ⚠️ **血泪教训（早前修复）**：这里曾写作 ``story_phase`` —— 那是**文件名**，
 #:    **不是注册名**（``tools/story_phase.py`` 注册出来的是 ``story_advance`` /
 #:    ``story_complete``）。字面量写错 ⇒ 失败方向是**静默**的：真正该放行的调度
 #:    工具被 fail-closed 挡在门外，而拒绝文案又把那个不存在的名字当作「本轮可用」
@@ -335,7 +342,128 @@ def allowlist_not_registered(registered: Iterable[str]) -> set[str]:
     return {str(n) for n in SUMMARY_ALLOWED if str(n) not in known}
 
 
-#: 执行类（**明确不给**）· Execution tools — deliberately not granted.
+# ══════════════════════════════════════════════════════════════════════
+# 对外发送的边界 · Outbound boundary —— **按「目标通道」分，不按工具名**
+# ══════════════════════════════════════════════════════════════════════
+#
+# 设计原文（见 docs/design/story-authority.md 第六节「对外发送的边界」）：
+#
+#     ✅ 允许：发往 **home channel**（面向**人类**的汇报）
+#     ❌ 禁止：经**通信服务**发往**其他智能体**
+#         —— 含**任意消息类型**（task / request / query / feedback / reply /
+#            deliver / **chat**）；🔴 **不得因「chat 不参与状态机」而绕过**
+#
+# ⇒ **判据：看「发给谁」，不看「用哪个工具」。** 同一个发送工具，
+#    目标是**人类** ⇒ **放行**；目标是**其他智能体** ⇒ **拒绝**。
+#
+# ⚠️ **本卡修复的正是「按工具名判定」这个错**（Flute-4）：旧判据把
+#    ``send_message`` 整体算作「调度类」，再拿「有没有绑 story_id」当附加约束
+#    ⇒ 只要**带上一张合法的、自己拥有的 Story**，**发往通信服务（另一个智能体）
+#    也照样放行**。于是「本体被唤醒后仍在与其他智能体通信」这条旁路一直开着。
+#    ⇒ 现在只认**目标通道**：Story 绑定与否**不再**决定「能不能发」，
+#    只决定「发给人类时报的是哪条 Story 的进展」。
+#
+# 🔴 **fail-closed**：判不出目标通道（来源探针坏掉 / 目标形态不认识）⇒ **拒**。
+
+#: 通道类别 · Channel kind（``target_channel`` 的取值域）
+CHANNEL_HUMAN = "human"    # 面向人类的汇报：human Feishu chat / home channel
+CHANNEL_AGENT = "agent"    # 经通信服务（牧笛）发往**其他智能体**
+CHANNEL_UNKNOWN = ""       # 判不出来 ⇒ 拒（fail-closed）
+
+#: 目标为「自动回到来源」的别名 · Origin aliases（工具里由 ``_send_to_origin`` 解析）
+ORIGIN_ALIASES: frozenset[str] = frozenset({"origin", "home", "cron"})
+
+#: 牧笛**频道**名（无 ``:`` 的网络通道 —— 与工具的路由表同源，见
+#: ``tools/send_message._send_flute`` / ``flute_adapter.channels``）
+FLUTE_CHANNELS: frozenset[str] = frozenset({
+    "general", "bug-reports", "task-queue",
+})
+
+#: 出站类工具（**调用级**按目标通道判）· Outbound tools — judged by destination.
+OUTBOUND_TOOLS: frozenset[str] = frozenset({"send_message"})
+
+#: 拒绝归因（回话文案按它选键；留痕也按它筛）
+REASON_OUTBOUND_PEER = "outbound-peer-channel"        # 目标是**其他智能体**
+REASON_OUTBOUND_UNKNOWN = "outbound-unknown-channel"  # 目标通道**判不出来**
+
+
+def _origin_channel() -> tuple[str, str]:
+    """``target='origin'`` 到底回到哪儿 · Where does an origin-bound send land?
+
+    🔴 判据与 :func:`shepherd.tools.send_message._send_to_origin` **同一真源**
+    （那里读的是同一个 ``origin``），这里只是**在发之前**先问一句「落点是人类还是对端」。
+
+    返回 ``(channel, detail)``；探针坏掉 / 来源为空 ⇒ :data:`CHANNEL_UNKNOWN`
+    （**fail-closed**：判不出来就当作「不是给人类的」）。
+    """
+    try:
+        from shepherd.origin import get_origin
+
+        origin = str(get_origin() or "").strip()
+    except Exception as exc:  # noqa: BLE001 - 探针坏掉 ⇒ 判不出来 ⇒ 拒
+        logger.warning("汇总回合：来源探针失败（按「不放行」处理）: %s", exc)
+        return CHANNEL_UNKNOWN, "origin-probe-failed"
+    if origin.startswith("flute:"):
+        return CHANNEL_AGENT, origin
+    if origin.startswith("feishu:") and origin.split(":", 1)[1].strip():
+        return CHANNEL_HUMAN, origin
+    if origin == "cron":
+        return CHANNEL_HUMAN, origin  # 定时来源 ⇒ 落 home channel（人类看得见）
+    return CHANNEL_UNKNOWN, origin or "no-origin"
+
+
+def target_channel(params: Any) -> tuple[str, str]:
+    """这条出站**发给谁** · Who is this outbound addressed to? → ``(channel, detail)``.
+
+    只看**目标通道**，不看工具名、不看消息类型（见 docs/design/story-authority.md 第六节）：
+
+      - ``feishu:<chat_id>`` ⇒ **人类**（飞书会话）
+      - ``origin`` / ``home`` / ``cron`` ⇒ 按**来源**判（:func:`_origin_channel`）
+      - ``flute:<agent_id>`` / ``dm:…`` / ``<platform>:<agent>`` / 牧笛频道名 ⇒ **其他智能体**
+      - 其余（裸名 —— 通道形态判不出来）⇒ :data:`CHANNEL_UNKNOWN`
+
+    ⚠️ **裸名为什么不直接算人类**：工具的路由表里「无 ``:``」会走飞书，但**同一串
+       字符也可能是牧笛的 display_name**（每个通道一条路由，判不出「发给谁」）。
+       判不出 ⇒ **fail-closed**（拒），拒绝文案会让模型改写成 ``feishu:<chat_id>``
+       或 ``origin`` —— 一次说清，不留「猜中的放行」。
+    """
+    target = ""
+    if isinstance(params, dict):
+        target = str(params.get("target") or "").strip()
+    if not target:
+        return CHANNEL_UNKNOWN, "no-target"
+    if target.startswith("feishu:"):
+        return (CHANNEL_HUMAN, target) if target.split(":", 1)[1].strip() else (
+            CHANNEL_UNKNOWN, "empty-feishu-id",
+        )
+    if target.startswith("flute:"):
+        return (CHANNEL_AGENT, target) if target.split(":", 1)[1].strip() else (
+            CHANNEL_UNKNOWN, "empty-flute-id",
+        )
+    if ":" in target and "/" not in target:
+        # agent_id（``shepherd:<profile>``）或 ``dm:<…>`` 频道 —— 与工具路由同一判据
+        return CHANNEL_AGENT, target
+    if target in FLUTE_CHANNELS:
+        return CHANNEL_AGENT, target
+    if target in ORIGIN_ALIASES:
+        return _origin_channel()
+    return CHANNEL_UNKNOWN, target
+
+
+def allows_outbound(params: Any) -> tuple[bool, str]:
+    """出站判定的**唯一入口**（按目标通道分）· The outbound rule → ``(ok, reason)``.
+
+    ✅ 人类 ⇒ 放行 ／ ❌ 其他智能体 ⇒ 拒（**含 ``chat``**）／ 判不出来 ⇒ 拒（fail-closed）。
+    """
+    channel, _detail = target_channel(params)
+    if channel == CHANNEL_HUMAN:
+        return True, ""
+    if channel == CHANNEL_AGENT:
+        return False, REASON_OUTBOUND_PEER
+    return False, REASON_OUTBOUND_UNKNOWN
+
+
+#: 执行类（**明确不给**）· Execution tools — deliberately not granted。
 #: 只用于「拒绝文案更准确 + 取证可读」：白名单本来就把它们挡在外面（fail-closed），
 #: 列出名字是为了让拒绝的归因说得具体（「执行是分身的活」而不是「未知工具」）。
 EXECUTION_TOOLS: frozenset[str] = frozenset({
@@ -1050,13 +1178,22 @@ class SummaryPolicy:
     def check_call(self, name: str, params: Any = None) -> tuple[bool, str]:
         """调用级判定（**可选钩子**）· Call-level check → ``(ok, reason)``.
 
-        只有**调度类**需要看参数（见 docs/design/story-authority.md：必须绑定「已有的、自己拥有的
-        Story」⇒ 不得借机开新 Story / 新会话）。其余类别在名字级已经判完。
+        两类需要**看参数**才判得出的约束（名字级只能答「这类动作能不能做」）：
+
+          ① **出站类**（``send_message``）⇒ 判**目标通道**：发给**人类**放行、
+             发给**其他智能体**拒（含任意类型，含 ``chat``）—— 见
+             :func:`allows_outbound` 与 docs/design/story-authority.md 第六节
+             「对外发送的边界」。
+          ② **调度类**（``story_advance`` / ``story_complete``）⇒ 必须绑定
+             「已有的、自己拥有的 Story」（见 docs/design/story-authority.md：
+             不得借机开新 Story）。
 
         ⚠️ 返回 ``(False, reason)`` 时**不在这里**写留痕：``ToolRegistry`` 会把
            ``reason`` 交给 :meth:`on_denied` / :meth:`deny_message` 统一落痕
            （一处落痕 = 一次尝试只留一条记录）。
         """
+        if name in OUTBOUND_TOOLS:
+            return allows_outbound(params)
         if name not in DISPATCH_TOOLS:
             return True, ""
         return dispatch_binding(params)
@@ -1105,6 +1242,10 @@ class SummaryPolicy:
         name: str, reason: str, category: str, available: str,
     ) -> tuple[str, dict]:
         """按归因选文案键 · Pick the refusal key for this reason."""
+        if reason == REASON_OUTBOUND_PEER:
+            return "tool.summary_turn_outbound_peer", {"tool": name}
+        if reason == REASON_OUTBOUND_UNKNOWN:
+            return "tool.summary_turn_outbound_unknown", {"tool": name}
         if reason == REASON_DISPATCH_UNBOUND:
             return "tool.summary_turn_dispatch_unbound", {"tool": name}
         if reason == REASON_DISPATCH_UNKNOWN_STORY:
@@ -1186,6 +1327,82 @@ def policy_if_active(*, agent: str = "", wake: dict | None = None) -> SummaryPol
         )
         return None
     return policy_for(agent=agent, wake=wake)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 被拒不得改道 · No rerouting（见 docs/design/story-authority.md 第六节）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 设计原文：
+#
+#     投递被对端拒绝（如对话已终态）⇒ **直接失败 ＋ 明确报错**
+#     🔴 **不得回落到 home channel** ——
+#       那会把「**给其他智能体的消息**」变成「**给人类的消息**」
+#       ⇒ ⇒ **污染人类视图**，并让发送方**误以为已送达**而**反复重试**
+#
+# ⚠️ 实测（2026-09-24 · 见本卡）：投给对端的那一条**被 409 拒**（对话已终态）
+#    的同一刻，网关的跨平台回落**把这同一条正文投给了人类**（home channel）——
+#    判据与去向被绑在一起太久，于是「对端没收到的消息」照样进了人类视图。
+#
+# ⇒ 本段的判据：**汇报回合内**，本体的输出只面向**人类**；
+#    一条绑在**对端通道**上的正文**不得**因为「本层投不出去」就改道给人类。
+#
+# 🔴 **只在汇报回合内生效**：非汇报回合的跨平台回落（卡片 TASK-0015 的裁定
+#    「人类必须看得见」）**逐字不变** —— 本层是加法，不是替换。
+#
+# 🔴 **不得静默**：不改道 ⇒ **必须告警**（与 TASK-0015 同一纪律：
+#    「静默的没发出去」才是真事故）。
+
+#: 「不改道」开关（默认值只写在 ``config_loader.DEFAULT_CONFIG``）——
+#: 关掉 ⇒ 回到接线前：汇报回合内同样允许回落到 home channel。
+REROUTE_FLAG = "flow.summary_mode.block_home_reroute"
+
+
+def block_home_reroute(agent: str = "") -> bool:
+    """汇报回合内是否禁止「把对端消息改道给人类」· Block home reroute?（现读，不缓存）
+
+    读取失败 ⇒ 按默认「开」处理（与 :func:`enabled` 同一纪律：开关坏掉**不得**
+    静默地把这条防线关掉）。
+    """
+    return _flag(REROUTE_FLAG, agent)
+
+
+def reroute_blocked(agent: str = "") -> bool:
+    """此刻是否**正处于汇报回合**（⇒ 投递层不得把对端消息改道给人类）· Blocked now?
+
+    三条判据（缺一不可）：
+
+      ① 总开关 ``flow.summary_mode.enabled``（关 ⇒ 回到接线前）
+      ② 不改道开关 ``flow.summary_mode.block_home_reroute``（可单独摘除）
+      ③ 该 agent **此刻确有回合开着**（:func:`active_turn`）
+
+    ⚠️ 判据③坏掉 ⇒ 返回 ``True``（**不改道**）：改道是「把给对端的消息投给人类」，
+       那是本卡要拦的方向；宁可少投一条给人类（**并且告警**），也不把对端消息
+       变成给人类的消息。
+    """
+    if not enabled(agent):
+        return False
+    if not block_home_reroute(agent):
+        return False
+    try:
+        return active_turn(agent=agent) is not None
+    except Exception as exc:  # noqa: BLE001 - 判不出来 ⇒ 不改道（fail-closed）
+        logger.warning("汇总回合：回合态判定失败（按「不改道」处理）: %s", exc)
+        return True
+
+
+def note_reroute_refused(what: str = "", agent: str = "") -> str:
+    """留一行「已拒绝改道」的痕（**不静默**）· Leave a trail for a refused reroute.
+
+    Returns:
+        写进日志/返回给调用方的那一行（调用方直接打印，测试可直接断言）。
+    """
+    line = (
+        f"⛔ refused home-channel reroute during the summarise turn: {what or '-'} "
+        f"(agent={agent or '-'}) · 汇报回合内不改道 —— 对端的消息不得变成给人类的消息"
+    )
+    logger.warning("%s", line)
+    return line
 
 
 # ══════════════════════════════════════════════════════════════════════

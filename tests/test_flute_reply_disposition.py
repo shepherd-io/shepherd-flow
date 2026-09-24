@@ -123,3 +123,32 @@ def test_judgement_is_not_duplicated_inline():
     segment = _source_of("_on_flute_message")
     assert 'if _ftype in ("deliver", "done", "answer")' not in segment
     assert "startswith(\"feishu:\")" not in segment
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 验收④（Flute-4）：回传日志**如实** —— 被拒时不得打印「已发送」
+# ══════════════════════════════════════════════════════════════════════
+#
+# 设计依据：docs/design/story-authority.md §「被拒即失败（返回语义）」。
+#
+# 实测（2026-09-24）：投给对端的那一条被对端 409 拒（对话已终态）的**同一刻**，
+# 下一行就是「Response sent … ✅」—— 假成功：发送方据此以为送达，于是**反复重试**。
+# 本用例是**接线守卫**：成功行必须落在「投递成功」判据**之内**（无条件打印 = 假成功），
+# 被拒必须另有一条**明确的失败行**（不得静默 —— 静默的「没投出去」才是真事故）。
+
+
+def test_the_response_log_reports_the_real_result():
+    """🔴 「已发送」必须在**成功判据之内**；被拒另有一条说清「没送出去」的失败行。"""
+    segment = _source_of("_on_flute_message")
+
+    assert "Response sent to #" in segment, "回传成功行不见了（删掉 ≠ 修好）"
+    before, sep, after = segment.partition("if _sent:")
+    assert sep, "成功行必须被「投递成功」判据守住（无条件打印 = 假成功）"
+    assert "Response sent to #" not in before, "「已发送」漏出了成功判据"
+
+    ok_branch, sep2, fail_branch = after.partition("else:")
+    assert sep2, "被拒必须走独立分支（不得与成功共用一个出口）"
+    assert "Response sent to #" in ok_branch, "成功分支里必须有那条 ✅ 成功行"
+    assert "Response sent to #" not in fail_branch, "失败分支里不得出现「已发送」"
+    assert "⛔ Response REFUSED by #" in fail_branch, "被拒必须有一条醒目的失败行"
+    assert "NOT delivered" in fail_branch, "失败行必须说清「没送出去」（不得静默）"

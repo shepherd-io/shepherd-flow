@@ -251,6 +251,12 @@ DEFAULT_CONFIG: dict = {
             #    正是本次回声的机制之一）。阈值**可配**（数字可以拍，行为不能拍）。
             #    消费方：``flow/summary_mode.py::turn_timeout_seconds``（现读，不缓存）
             "turn_timeout_seconds": 300,
+            # 🔴 被拒不得改道（设计 §「对外发送的边界」）：汇报回合内，绑在**对端通道**上的
+            #    正文不得因为「本层投不出去」就**回落到 home channel** —— 那会把「给其他
+            #    智能体的消息」变成「给人类的消息」（污染人类视图 ＋ 发送方误以为已送达）。
+            #    消费方：``flow/summary_mode.py::reroute_blocked``（现读，不缓存）。
+            #    关掉 ⇒ 回到接线前：汇报回合内同样允许回落（可单独摘除）。
+            "block_home_reroute": True,
         },
         # ── Story 所有者模型（P0 · 设计 §L2.5）· Story owner model ──
         # 依据：设计文档「本体唤醒的意义 & Story 派发权」§L2.5（**用户已审定**）。
