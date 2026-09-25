@@ -827,15 +827,19 @@ class TestSelfGuardBypass:
     def test_read_and_narrative_forms_not_flagged(self, cmd):
         assert check_command(cmd).blocked is False
 
-    def test_guard_deny_survives_development_mode(self):
-        """绕过后门与流程模式无关 —— 开发模式下同样 deny（替代路径永远存在：用工具）。"""
-        from shepherd.security.self_guard import FlowMode, reset_flow_mode, set_flow_mode
+    def test_guard_deny_survives_developer_mode(self, tmp_path, monkeypatch):
+        """绕过后门与身份 / 模式无关 —— 开发者模式 ＋ 管理员同样 deny。
 
-        set_flow_mode(FlowMode.DEVELOPMENT)
-        try:
-            assert check_command("shepherd cron remove job-1").decision == "deny"
-        finally:
-            reset_flow_mode()
+        （替代路径永远存在：用 ``cron`` 工具，边界在工具层强制。）
+        """
+        profiles = tmp_path / "profiles"
+        (profiles / "admin-agent").mkdir(parents=True)
+        (profiles / "admin-agent" / "profile.yaml").write_text(
+            "role: platform-admin\ndeveloper_mode: true\n", encoding="utf-8"
+        )
+        monkeypatch.setenv("SHEPHERD_PROFILES_DIR", str(profiles))
+        monkeypatch.setenv("SHEPHERD_PROFILE", "admin-agent")
+        assert check_command("shepherd cron remove job-1").decision == "deny"
 
     async def test_terminal_tool_returns_block_message(self):
         out = await terminal_tool["handler"]("shepherd cron create --name x")

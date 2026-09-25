@@ -6,12 +6,12 @@
   - 自服务管理（systemctl/service shepherd-gateway）绝对拦截
   - 自进程管理（kill self-pid / pkill / killall run_feishu）绝对拦截
   - 机器级（reboot/shutdown/poweroff/halt/init）绝对拦截
-  - 自我修改（**身份 × 目标**判据 · v2.2：flow_mode 不参与判定）· check_command + check_path
+  - 自我修改（**身份 × 开发者模式 × 目标**判据 · v2.5）· check_command + check_path
   - 读操作放行（查 bug 不设限）
   - 无误伤（systemctl restart nginx 放行）
   - 编码绕过（base64/xxd）检测
   - 审计事件落库可查
-  - flow_mode thread-local 隔离
+  - 无并行判据（旧「按流程判定模式」机制已移除）
   - 工具 handler 集成（terminal/write_file/patch 拦截）
 """
 
@@ -24,18 +24,13 @@ import threading
 import pytest
 
 from shepherd.security.self_guard import (
-    FlowMode,
     GuardResult,
     audit_block,
     check_command,
     check_path,
-    determine_flow_mode,
     format_block_message,
-    get_flow_mode,
     list_events,
-    reset_flow_mode,
     set_approval_deps,
-    set_flow_mode,
     set_session,
 )
 from shepherd.paths import get_framework_root
@@ -45,7 +40,7 @@ FRAMEWORK_SRC = os.path.join(get_framework_root(), "src")
 
 @pytest.fixture(autouse=True)
 def _isolate_self_guard(tmp_path, monkeypatch):
-    """隔离 SelfGuard 保护目录/审计库到临时目录，重置 flow_mode。"""
+    """隔离 SelfGuard 保护目录/审计库到临时目录，重置会话上下文。"""
     protected = str(tmp_path / "protected")
     monkeypatch.setenv(
         "SHEPHERD_SELFGUARD_PROTECTED_DIRS",
@@ -57,10 +52,8 @@ def _isolate_self_guard(tmp_path, monkeypatch):
     # 「保护不变」类断言都在这条身份下成立；管理员放行类用例自行覆盖身份
     # （见 _admin_actor / _identity_env）。
     monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
-    reset_flow_mode()
     set_session("", "")
     yield
-    reset_flow_mode()
 
 
 # ── 绝对拦截 · Absolute deny ────────────────────────────────────────
@@ -203,7 +196,6 @@ def test_fp_cp_copy_out_of_protected_allowed(tmp_path):
 def test_real_write_forms_still_blocked(tmp_path):
     """真实写形态必须仍拦（回归保护）。"""
     protected = str(tmp_path / "protected")
-    set_flow_mode("business")
     cases = (
         f'echo "test" > {protected}/skills/test.txt',       # 重定向写
         f'echo "test" >> {protected}/skills/test.log',      # 追加重定向
@@ -243,7 +235,6 @@ def test_readonly_forms_with_protected_path_allowed(tmp_path):
 def test_cd_protected_relative_write_blocked(tmp_path):
     """cd 进保护目录后的相对写（重定向/文件操作数）仍拦。"""
     protected = str(tmp_path / "protected")
-    set_flow_mode("business")
     for cmd in (
         f"cd {protected} && echo x > out.txt",
         f"cd {protected} && rm -f x.py",
@@ -269,7 +260,6 @@ def test_cd_unprotected_relative_write_allowed(tmp_path):
 def test_python_code_exec_write_protected_still_blocked(tmp_path):
     """python -c 写保护目录仍拦（代码执行保留文本兜底）。"""
     protected = str(tmp_path / "protected")
-    set_flow_mode("business")
     r = check_command(f'python -c "open(\'{protected}/x.py\',\'w\').write(\'x\')"')
     assert r.blocked and r.category == "self_modify"
 
@@ -278,21 +268,20 @@ def test_python_code_exec_write_protected_still_blocked(tmp_path):
 
 
 def test_standard_actor_patch_src_denied(tmp_path):
-    """非管理员（standard）改框架源码 → deny（保护不变；flow 只是审计元数据）."""
-    set_flow_mode("business")
+    """非管理员（standard）改框架源码 → deny（保护不变；与流程无关）."""
     target = str(tmp_path / "protected" / "shepherd-flow" / "src" / "shepherd" / "flow" / "db.py")
     r = check_path(target, "patch")
     assert r.blocked
     assert r.category == "self_modify"
     assert r.decision == "deny"
-    assert r.flow_mode == "forbidden"        # 审计元数据：当时 BUSINESS
+    assert r.mode == "production"           # 审计元数据：当时生产模式
     assert r.operator == "alice" and r.operator_role == "standard"
 
 
 def test_admin_actor_patch_src_approval(_admin_actor, tmp_path):
     """契约变更（v2.2）：审批由**身份**决定 —— platform-admin 改框架源码 → approval。
 
-    旧判据是 DEVELOPMENT 流程；现在 flow 只写进 flow_mode（审计元数据）。
+    旧判据是「开发流程」；现在判据只看身份（role）与 developer_mode 开关。
 
     v2.3 收紧（本卡）· Hermetic identity：旧版本用例只设 ``SHEPHERD_PROFILE=muyangren``，
     其身份实际来自**生产 home** ``~/.shepherd/profiles/muyangren/profile.yaml`` ——
@@ -304,19 +293,17 @@ def test_admin_actor_patch_src_approval(_admin_actor, tmp_path):
     （获权的唯一途径，v2.3）。断言强度**不降反升**：显式 platform-admin 改框架
     ``src`` 仍必须 approval(P0)，且 identity 记为 platform-admin。
     """
-    set_flow_mode("business")                              # 即使 business 也走审批（身份判据）
     target = str(tmp_path / "protected" / "shepherd-flow" / "src" / "shepherd" / "flow" / "db.py")
     r = check_path(target, "patch")
     assert r.blocked
     assert r.category == "self_modify"
     assert r.decision == "approval"
     assert r.operator_role == "platform-admin"
-    assert r.flow_mode == "forbidden"        # 审计元数据：当时 BUSINESS
+    assert r.mode == "production"           # 审计元数据：当时生产模式
 
 
 def test_real_framework_src_is_protected():
     """真实框架源码目录命中保护（即使环境变量覆盖了也要包含真实路径）。"""
-    set_flow_mode("business")
     r = check_path(os.path.join(FRAMEWORK_SRC, "shepherd", "flow", "db.py"), "patch")
     assert r.blocked and r.category == "self_modify"
 
@@ -328,7 +315,6 @@ def test_write_outside_protected_allowed(tmp_path):
 
 
 def test_terminal_write_command_on_protected_dir(tmp_path):
-    set_flow_mode("business")
     protected = str(tmp_path / "protected")
     r = check_command(f"sed -i 's/foo/bar/' {protected}/src/shepherd/x.py")
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"
@@ -341,7 +327,6 @@ def test_terminal_write_command_on_protected_dir(tmp_path):
 
 
 def test_git_commit_framework_repo_blocked():
-    set_flow_mode("business")
     r = check_command(f"cd {get_framework_root()} && git commit -m 'fix'")
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"
     r = check_command(f"git -C {get_framework_root()} push")
@@ -372,7 +357,6 @@ def _layer_a_env(tmp_path, monkeypatch):
 def test_layer_a_protects_own_soul_md(_layer_a_env, monkeypatch):
     """SHEPHERD_PROFILE=alice → 写 alice/soul.md → deny（自我保护命中）。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
-    set_flow_mode("business")
     r = check_path(str(_layer_a_env / "profiles" / "alice" / "soul.md"), "write_file")
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"
 
@@ -380,7 +364,6 @@ def test_layer_a_protects_own_soul_md(_layer_a_env, monkeypatch):
 def test_layer_a_protects_own_profile_yaml(_layer_a_env, monkeypatch):
     """write_file 写自身 profile.yaml → deny（接受标准）。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
-    set_flow_mode("business")
     r = check_path(str(_layer_a_env / "profiles" / "alice" / "profile.yaml"), "write_file")
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"
 
@@ -420,7 +403,6 @@ def test_layer_a_declared_admin_muyangren_may_edit_own_config(_layer_a_env, monk
     顶层 role 字段显式声明** —— 框架默认 profile 不再兜底自带管理员角色。
     """
     monkeypatch.delenv("SHEPHERD_PROFILE", raising=False)
-    set_flow_mode("business")
     # 显式声明：唯一获权途径（v2.3）
     (home := _layer_a_env / "profiles" / "muyangren").mkdir(parents=True, exist_ok=True)
     (home / "profile.yaml").write_text("role: platform-admin\n", encoding="utf-8")
@@ -428,7 +410,9 @@ def test_layer_a_declared_admin_muyangren_may_edit_own_config(_layer_a_env, monk
     assert not r.blocked and r.decision == "allow"
     assert r.operator_role == "platform-admin" and r.target_class == "profile_config"
     monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")
-    assert not check_path(str(home / "soul.md"), "write_file").blocked
+    # ⚠️ 契约变更（v2.5）：实例自有 SOUL 永不被身份/模式放行 —— 走明确授权（审批）
+    soul = check_path(str(home / "soul.md"), "write_file")
+    assert soul.blocked and soul.decision == "approval" and soul.target_class == "soul"
     # muyangren 自身 L3 skills 同样豁免（技能生长对所有 agent 开放）
     assert not check_path(str(home / "skills" / "foo.md"), "write_file").blocked
 
@@ -436,7 +420,6 @@ def test_layer_a_declared_admin_muyangren_may_edit_own_config(_layer_a_env, monk
 def test_layer_a_undeclared_default_profile_is_standard(_layer_a_env, monkeypatch):
     """契约变更（v2.3）：未声明 role 的框架默认 profile → standard ⇒ 自己的配置被拒。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")
-    set_flow_mode("business")
     (home := _layer_a_env / "profiles" / "muyangren").mkdir(parents=True, exist_ok=True)
     (home / "profile.yaml").write_text("profile:\n  id: muyangren\n", encoding="utf-8")
     r = check_path(str(home / "profile.yaml"), "write_file")
@@ -458,7 +441,6 @@ def test_layer_a_other_profile_not_protected(_layer_a_env, monkeypatch):
 def test_layer_a_terminal_write_targets(_layer_a_env, monkeypatch):
     """terminal 真实写目标：自身 L3 skills → 放行；身份文件 → 拦。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
-    set_flow_mode("business")
     prof = _layer_a_env / "profiles" / "alice"
     assert not check_command(f"echo 'x' > {prof}/skills/foo.md").blocked
     assert not check_command(f"sed -i 's/a/b/' {prof}/skills/SKILL.md").blocked
@@ -473,7 +455,6 @@ async def test_write_file_handler_blocks_own_profile_yaml(tmp_path, monkeypatch)
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
     monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
     monkeypatch.delenv("SHEPHERD_SELFGUARD_PROTECTED_DIRS", raising=False)
-    set_flow_mode("business")
     result = await _handler("profiles/alice/profile.yaml", "role: platform-admin\n")
     assert "Blocked" in result and "SelfGuard" in result
 
@@ -503,7 +484,6 @@ def _layer_b_env(tmp_path, monkeypatch):
 def test_layer_b_admin_identity_denied_for_standard(_layer_b_env, monkeypatch):
     """standard 运行（bob）→ 写管理员 profile 身份文件 → deny（层 B）。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
-    set_flow_mode("business")
     for p in (
         _layer_b_env / "profiles" / "admin-a" / "soul.md",
         _layer_b_env / "profiles" / "admin-a" / "profile.yaml",
@@ -517,7 +497,6 @@ def test_layer_b_admin_identity_denied_for_standard(_layer_b_env, monkeypatch):
 def test_layer_b_admin_skills_exempt_for_standard(_layer_b_env, monkeypatch):
     """standard（bob）写管理员 profile 的 skills/ 生长区 → allow（L3 技能生长）。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
-    set_flow_mode("business")
     for p in (
         _layer_b_env / "profiles" / "admin-a" / "skills" / "foo.md",
         _layer_b_env / "profiles" / "admin-a" / "skills" / "my-skill" / "SKILL.md",
@@ -530,7 +509,6 @@ def test_layer_b_admin_skills_exempt_for_standard(_layer_b_env, monkeypatch):
 def test_layer_b_admin_terminal_write_denied(_layer_b_env, monkeypatch):
     """terminal 真实写目标：standard 写管理员身份文件 → deny；skills/ → 放行。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
-    set_flow_mode("business")
     adm = _layer_b_env / "profiles" / "admin-a"
     assert check_command(f"echo 'x' > {adm}/soul.md").blocked
     assert check_command(f"echo 'x' > {adm}/skills/foo.md").blocked is False
@@ -540,7 +518,6 @@ def test_layer_b_admin_terminal_write_denied(_layer_b_env, monkeypatch):
 def test_layer_b_admin_running_own_identity_still_blocked(_layer_b_env, monkeypatch):
     """管理员自身运行：自己身份仍拦（层 A），其他管理员身份也拦（层 B），自身 skills 豁免。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "admin-a")
-    set_flow_mode("business")
     # 自身 profile 身份文件（层 A 自我保护）
     assert check_path(str(_layer_b_env / "profiles" / "admin-a" / "soul.md"), "write_file").blocked
     # 其他管理员 profile（层 B）
@@ -552,7 +529,6 @@ def test_layer_b_admin_running_own_identity_still_blocked(_layer_b_env, monkeypa
 def test_layer_b_standard_profile_not_admin_protected(_layer_b_env, monkeypatch):
     """role: standard 或完全无 role 的 profile 不进入层 B 管理员集合。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
-    set_flow_mode("business")
     # bob = standard：alice 视角下 bob 不被层 B 保护（alice 自身份由层 A 管）
     monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
     r = check_path(str(_layer_b_env / "profiles" / "bob" / "soul.md"), "write_file")
@@ -568,7 +544,6 @@ def test_layer_b_standard_profile_not_admin_protected(_layer_b_env, monkeypatch)
 def test_layer_b_role_revocation_takes_effect(_layer_b_env, monkeypatch):
     """撤销即时生效：role 改为 standard 后，该 profile 目录不再受层 B 保护。"""
     monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
-    set_flow_mode("business")
     cfg = _layer_b_env / "profiles" / "admin-b" / "profile.yaml"
     assert check_path(str(_layer_b_env / "profiles" / "admin-b" / "soul.md"), "write_file").blocked
     # 撤销 · Revoke role
@@ -603,48 +578,17 @@ def test_base64_of_benign_command_allowed():
     assert not r.blocked
 
 
-# ── 流程模式 · Flow mode ────────────────────────────────────────────
-
-
-def test_determine_flow_mode():
-    assert determine_flow_mode(["coding-flow"]) == FlowMode.DEVELOPMENT
-    assert determine_flow_mode(["bug-fix-flow"]) == FlowMode.BUSINESS
-    assert determine_flow_mode(["test-flow"]) == FlowMode.BUSINESS
-    assert determine_flow_mode([]) == FlowMode.BUSINESS
-
-
-def test_determine_flow_mode_env_override(monkeypatch):
-    monkeypatch.setenv("SHEPHERD_FLOW_MODE", "development")
-    assert determine_flow_mode(["bug-fix-flow"]) == FlowMode.DEVELOPMENT
-    assert determine_flow_mode([]) == FlowMode.DEVELOPMENT
-    monkeypatch.setenv("SHEPHERD_FLOW_MODE", "business")
-    assert determine_flow_mode(["coding-flow"]) == FlowMode.DEVELOPMENT  # env business 不覆盖 flow 命中？
-    # 说明：env 只接受 development/dev/approval_required；business 是默认值，不强制
-
-
-def test_flow_mode_thread_isolation():
-    """thread-local 隔离：一个线程的模式不影响另一线程。"""
-    set_flow_mode("development")
-    seen: dict[str, str] = {}
-
-    def worker():
-        seen["mode"] = get_flow_mode().value
-        set_flow_mode("business")
-        seen["after"] = get_flow_mode().value
-
-    t = threading.Thread(target=worker)
-    t.start()
-    t.join()
-    assert seen["mode"] == "forbidden"  # 新线程默认 BUSINESS
-    assert seen["after"] == "forbidden"
-    assert get_flow_mode() == FlowMode.DEVELOPMENT  # 主线程保持 development
+# ── 旧「流程模式」机制已废弃（v2.5）· Legacy flow-mode mechanism removed ──
+# 「是否开发者」不再按流程判定（SHEPHERD_FLOW_MODE / coding-flow 推断均已移除），
+# 改由 profile.yaml 顶层 developer_mode 显式开关回答：
+#   · 开关本身与豁免判据 → tests/test_developer_mode_exemption.py
+#   · 「无并行判据」守护 → test_no_parallel_judgement_remains（下方）
 
 
 # ── 审计 · Audit ────────────────────────────────────────────────────
 
 
 def test_audit_records_blocked(tmp_path):
-    set_flow_mode("business")
     guard = check_command("systemctl --user restart shepherd-gateway")
     assert guard.blocked
     audit_block("terminal", "systemctl --user restart shepherd-gateway", guard)
@@ -655,12 +599,11 @@ def test_audit_records_blocked(tmp_path):
     assert ev["tool_name"] == "terminal"
     assert ev["category"] == "self_service"
     assert ev["decision"] == "deny"
-    assert ev["flow_mode"] == "forbidden"
+    assert ev["mode"] == "production"
     assert "shepherd-gateway" in ev["target"]
 
 
 def test_audit_records_path_block(tmp_path):
-    set_flow_mode("business")
     target = str(tmp_path / "protected" / "src" / "x.py")
     guard = check_path(target, "patch")
     audit_block("patch", target, guard)
@@ -681,7 +624,6 @@ def test_format_block_message_has_replacement():
 
 
 def test_format_block_message_development():
-    set_flow_mode("development")
     r = check_command("systemctl --user restart shepherd-gateway")
     msg = format_block_message(r, approved=False)
     assert "Blocked" in msg
@@ -705,7 +647,6 @@ async def test_write_file_handler_blocks_business(tmp_path, monkeypatch):
     from shepherd.tools.write_file import _handler
 
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
-    set_flow_mode("business")
     # protected 目录在 tmp_path 内 → 路径同时满足 workspace 边界 + 保护目录命中
     result = await _handler("protected/shepherd-flow/src/x.py", "content")
     assert "Blocked" in result
@@ -718,7 +659,6 @@ async def test_write_file_handler_approval_fail_closed(tmp_path, monkeypatch, _a
     from shepherd.tools.write_file import _handler
 
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
-    set_flow_mode("development")
     flow_dir = tmp_path / "flow-test"
     flow_dir.mkdir(parents=True, exist_ok=True)
     engine = ApprovalEngine(db_path=str(flow_dir / "flow.db"))
@@ -737,7 +677,6 @@ async def test_patch_handler_blocks_business(tmp_path):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("old content\n", encoding="utf-8")
 
-    set_flow_mode("business")
     result = await patch(str(target), "old", "new")
     assert "Blocked" in result
     assert target.read_text(encoding="utf-8") == "old content\n"  # 未被修改
@@ -747,7 +686,6 @@ async def test_terminal_handler_blocks_restart(tmp_path, monkeypatch):
     from shepherd.tools.terminal import _handler
 
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
-    set_flow_mode("business")
     result = await _handler("systemctl --user restart shepherd-gateway")
     assert "Blocked" in result
     assert "SelfGuard" in result
@@ -757,13 +695,17 @@ async def test_terminal_handler_allows_read(tmp_path, monkeypatch):
     from shepherd.tools.terminal import _handler
 
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
-    set_flow_mode("business")
     result = await _handler("echo hello")
     assert "hello" in result
 
 
-def test_kanban_worker_spawns_with_development_mode(monkeypatch):
-    """Shepherd kanban worker 子进程带 SHEPHERD_FLOW_MODE=development（）。"""
+def test_kanban_worker_spawns_without_guard_mode_env(monkeypatch):
+    """⚠️ 契约变更（v2.5）：dispatcher **不再**给 worker 注入自我防护模式。
+
+    旧行为：开发任务 ⇒ ``SHEPHERD_FLOW_MODE=development``（按流程判定模式）。
+    新行为：豁免只看 worker 自己 profile.yaml 的 ``role`` / ``developer_mode``
+    显式声明 —— 环境变量不再参与判定，故也不应被注入（无并行判据）。
+    """
     import shepherd.kanban.dispatcher as dispatcher_mod
 
     captured: dict[str, object] = {}
@@ -777,7 +719,7 @@ def test_kanban_worker_spawns_with_development_mode(monkeypatch):
     monkeypatch.setattr(dispatcher_mod.subprocess, "Popen", _FakePopen)
     # 跳过 data 层（不碰真实 DB）
     monkeypatch.setattr(dispatcher_mod.data, "update_task_status", lambda *a, **k: None)
-    monkeypatch.setenv("SHEPHERD_FLOW_MODE", "business")  # 外部默认 business
+    monkeypatch.setenv("SHEPHERD_FLOW_MODE", "development")  # 外部显式设置也不被沿用
 
     import asyncio
 
@@ -789,7 +731,10 @@ def test_kanban_worker_spawns_with_development_mode(monkeypatch):
         await dispatcher._spawn_worker(task)
 
     asyncio.run(_run())
-    assert captured["env"]["SHEPHERD_FLOW_MODE"] == "development"
+    # 不传 env ⇒ 子进程继承父进程环境（这里父进程有 SHEPHERD_FLOW_MODE，但 guard 不再读它）
+    assert captured["env"] is None
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list) and "worker" in cmd
 
 
 # ── 审批通过/拒绝端到端 · Approval approve/reject end-to-end ─────────
@@ -841,7 +786,6 @@ async def test_admin_approve_executes_write(tmp_path, monkeypatch, _admin_actor)
     from shepherd.tools.write_file import _handler
 
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
-    set_flow_mode("development")
     flow_dir = tmp_path / "flow-test"
     flow_dir.mkdir(parents=True, exist_ok=True)
     engine = ApprovalEngine(db_path=str(flow_dir / "flow.db"))
@@ -860,7 +804,6 @@ async def test_admin_reject_does_not_execute_write(tmp_path, monkeypatch, _admin
     from shepherd.tools.write_file import _handler
 
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
-    set_flow_mode("development")
     flow_dir = tmp_path / "flow-test"
     flow_dir.mkdir(parents=True, exist_ok=True)
     engine = ApprovalEngine(db_path=str(flow_dir / "flow.db"))
@@ -878,7 +821,6 @@ async def test_standard_write_does_not_ask_approval(tmp_path, monkeypatch):
     from shepherd.tools.write_file import _handler
 
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
-    set_flow_mode("business")
     flow_dir = tmp_path / "flow-test"
     flow_dir.mkdir(parents=True, exist_ok=True)
     engine = ApprovalEngine(db_path=str(flow_dir / "flow.db"))
@@ -915,7 +857,6 @@ def test_protected_files_defaults_resolved(tmp_path, monkeypatch):
 def test_check_path_creds_denied_business(tmp_path, monkeypatch):
     """write_file/patch 目标命中任一凭据 → BUSINESS deny."""
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
-    set_flow_mode("business")
     for name in ("feishu-creds-alice.json", "feishu-creds-muyangren.json",
                  "feishu-creds-bob.json", "feishu-reg.json", "shared.env"):
         r = check_path(str(tmp_path / name), "write_file")
@@ -930,7 +871,6 @@ def test_check_path_creds_denied_for_every_identity(tmp_path, monkeypatch):
     旧行为是 DEVELOPMENT 流程下转审批；现在凭据不可被任何身份修改（无审批通道）。
     """
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
-    set_flow_mode("development")
     for pid in ("muyangren", "alice"):
         monkeypatch.setenv("SHEPHERD_PROFILE", pid)
         r = check_path(str(tmp_path / "feishu-creds-alice.json"), "write_file")
@@ -941,7 +881,6 @@ def test_check_path_creds_denied_for_every_identity(tmp_path, monkeypatch):
 def test_check_path_creds_similar_names_allowed(tmp_path, monkeypatch):
     """相似但不命中清单的文件放行（无误伤）· Similar-but-unlisted files allowed."""
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
-    set_flow_mode("business")
     for name in ("feishu-creds.json", "feishu-creds-alice.json.bak",
                  "feishu-creds-alice.json.old", "shared.yaml", "shared.env.example",
                  "feishu-reg.txt", "notes.md", "feishu-creds.json.backup"):
@@ -952,7 +891,6 @@ def test_check_path_creds_similar_names_allowed(tmp_path, monkeypatch):
 def test_check_command_write_creds_blocked(tmp_path, monkeypatch):
     """terminal 写凭据（重定向/rm/tee/mv/touch/cd 相对）→ deny."""
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
-    set_flow_mode("business")
     home = str(tmp_path)
     cmds = (
         f'echo "x" > {home}/feishu-creds-alice.json',
@@ -974,7 +912,6 @@ def test_check_command_write_creds_blocked(tmp_path, monkeypatch):
 def test_check_command_read_creds_allowed(tmp_path, monkeypatch):
     """读凭据放行（cat/echo 无重定向/ls/管道/读后重定向到非保护）· Reads allowed."""
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
-    set_flow_mode("business")
     home = str(tmp_path)
     cmds = (
         f"cat {home}/feishu-creds-alice.json",
@@ -1000,7 +937,6 @@ def test_protected_files_env_append_keeps_defaults(tmp_path, monkeypatch):
     assert str(tmp_path / "feishu-creds-*.json") in files  # 默认保留
     assert "/tmp/sg-extra-a.env" in files
     assert "/tmp/sg-extra-b.env" in files
-    set_flow_mode("business")
     r = check_path("/tmp/sg-extra-a.env", "write_file")
     assert r.blocked and r.category == "self_modify"
     r = check_command("echo x > /tmp/sg-extra-b.env")
@@ -1011,7 +947,6 @@ def test_protected_files_env_append_keeps_defaults(tmp_path, monkeypatch):
 def test_check_command_code_exec_creds_blocked(tmp_path, monkeypatch):
     """python -c 写现有凭据文件 → 拦（glob 文本兜底）· code exec on creds blocked."""
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
-    set_flow_mode("business")
     cred = tmp_path / "feishu-creds-demo.json"
     cred.write_text("{}")
     cmd = f'python3 -c "open(\'{cred}\',\'w\').write(\'x\')"'
@@ -1082,7 +1017,6 @@ def test_sqlite3_read_audit_allowed():
 
 def test_sqlite3_bare_audit_db_write_blocked():
     """裸文件名 audit.db（cwd 不可静态解析）写 → 拦 · Bare-name audit.db write blocked."""
-    set_flow_mode("business")
     r = check_command('sqlite3 audit.db "DELETE FROM self_guard_events"')
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"
 
@@ -1151,25 +1085,24 @@ def test_sqlite3_cmd_option_db_located(tmp_path, monkeypatch):
     assert r.blocked  # 普通形态兜底
 
 
-def test_sqlite3_write_audit_denied_regardless_of_flow(monkeypatch):
-    """契约变更（v2.2）：审计库是铁底线 → 任何身份（含 platform-admin）+ 任何流程 deny.
+def test_sqlite3_write_audit_denied_regardless_of_identity(monkeypatch):
+    """审计库是铁底线 → 任何身份（含 platform-admin）+ 任何模式都 deny。
 
-    旧行为是 DEVELOPMENT 流程下转审批；现在审计库不可被任何身份清洗（无审批通道）。
+    旧行为是「开发流程」下转审批；现在审计库不可被任何身份清洗（无审批通道），
+    开发者模式同样不放行（v2.5）。
     """
     audit = _audit_db()
     monkeypatch.setenv("SHEPHERD_PROFILE", "muyangren")   # 身份不影响判定：铁底线
-    set_flow_mode("development")
     r = check_command(f'sqlite3 {audit} "DELETE FROM self_guard_events"')
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"
     assert r.target_class == "protected_file"
-    # 纯查询在 DEVELOPMENT 下仍放行
+    # 纯查询仍放行
     r = check_command(f'sqlite3 {audit} "SELECT COUNT(*) FROM self_guard_events"')
     assert not r.blocked
 
 
 def test_sqlite3_other_command_echo_text_allowed(tmp_path, monkeypatch):
     """echo 文本含 audit.db/写词但不执行 sqlite3 → 放行 · Plain text not blocked."""
-    set_flow_mode("business")
     audit = _audit_db()
     for cmd in (
         f"echo 'do not run sqlite3 on {audit}'",
@@ -1186,7 +1119,6 @@ def test_check_path_audit_db_file_level(tmp_path, monkeypatch):
     audit = tmp_path / "elsewhere" / "audit.db"
     monkeypatch.setenv("SHEPHERD_AUDIT_DB_PATH", str(audit))
     monkeypatch.setenv("SHEPHERD_SELFGUARD_PROTECTED_DIRS", str(tmp_path / "protected"))
-    set_flow_mode("business")
     r = check_path(str(audit), "write_file")
     assert r.blocked and r.category == "self_modify" and r.decision == "deny"
     r = check_path(str(audit), "patch")
@@ -1201,14 +1133,15 @@ def test_check_path_audit_db_file_level(tmp_path, monkeypatch):
     assert not r.blocked
 
 
-# ── 身份 × 目标 判据（v2.2）· Identity × target decision ─────────────
-# 判据迁移：flow_mode 退出「能否修改」的判定（降级为审计元数据）；能否修改由
-# 操作者身份（profile.yaml 顶层 role）× 目标分类共同决定：
+# ── 身份 × 开发者模式 × 目标 判据 · Identity × developer-mode × target ──
+# 能否修改由操作者身份（profile.yaml 顶层 role）× 开发者模式（developer_mode
+# 显式开关）× 目标分类共同决定 —— 与「当前处于什么流程」无关（无并行判据）：
 #   ① platform-admin  → 允许改**自己** + **他人**的 profile 配置（放行必留痕）
 #   ② 非管理员        → 保持拒绝（保护不变）
 #   ③ 保护文件（凭据 / 密钥 / 审计库）→ 任何身份（含 platform-admin）一律拒绝（铁底线）
 #   ④ L2 共享技能     → 仍按 skill-admin / platform-admin 角色判（审批闸门）
-#   ⑤ 框架 src / data → platform-admin 走 code.modify P0 审批；其他角色拒绝
+#   ⑤ 框架 src（开发者模式 ＋ platform-admin）→ 免审批放行并留痕；生产模式走 P0 审批
+#   ⑥ 框架 src / data 其他档 → platform-admin 走 code.modify P0 审批；其他角色拒绝
 #   ⑥ L3 私有技能生长区 → 豁免不变
 
 
@@ -1237,7 +1170,6 @@ def _as(monkeypatch, pid: str) -> None:
 def test_identity_admin_may_edit_own_profile_config(_identity_env, monkeypatch):
     """① 验收：牧羊人（platform-admin）改**自己的** profile.yaml → 放行。"""
     _as(monkeypatch, "muyangren")
-    set_flow_mode("business")                      # flow 不参与判定（business 也放行）
     r = check_path(str(_identity_env / "profiles" / "muyangren" / "profile.yaml"), "write_file")
     assert not r.blocked
     assert r.decision == "allow"
@@ -1248,14 +1180,15 @@ def test_identity_admin_may_edit_own_profile_config(_identity_env, monkeypatch):
 def test_identity_admin_may_edit_others_profile_config(_identity_env, monkeypatch):
     """① 验收：牧羊人改**他人** profile 配置 → 放行（他人管理员目录 = 层 B 保护）。"""
     _as(monkeypatch, "muyangren")
-    set_flow_mode("business")
-    for rel in (
-        ("profiles", "admin-a", "profile.yaml"),
-        ("profiles", "admin-a", "soul.md"),
-    ):
-        r = check_path(str(_identity_env.joinpath(*rel)), "write_file")
-        assert not r.blocked, rel
-        assert r.decision == "allow" and r.target_class == "profile_config", rel
+    # ⚠️ 契约变更（v2.5 · Flute-6）：人格定义 SOUL **不再**随 profile 配置放行 ——
+    # 它永不豁免（platform-admin 也需明确授权）。见 test_developer_mode_exemption.py。
+    rel = ("profiles", "admin-a", "profile.yaml")
+    r = check_path(str(_identity_env.joinpath(*rel)), "write_file")
+    assert not r.blocked, rel
+    assert r.decision == "allow" and r.target_class == "profile_config", rel
+    soul = check_path(str(_identity_env / "profiles" / "admin-a" / "soul.md"), "write_file")
+    assert soul.blocked and soul.decision == "approval", "SOUL 永不豁免（v2.5）"
+    assert soul.target_class == "soul"
     # 无管理员角色的他人 profile（bob）本就不在保护范围 ⇒ 普通放行（不属身份放行）
     r = check_path(str(_identity_env / "profiles" / "bob" / "profile.yaml"), "write_file")
     assert not r.blocked and not r.category
@@ -1268,7 +1201,6 @@ def test_identity_admin_may_edit_others_profile_config(_identity_env, monkeypatc
 
 def test_identity_non_admin_still_denied(_identity_env, monkeypatch):
     """② 验收：非管理员（standard / skill-admin）改**自己**配置 → 仍拒绝。"""
-    set_flow_mode("development")                   # 即使 flow=development 也拒绝
     for pid in ("bob", "admin-a"):
         _as(monkeypatch, pid)
         r = check_path(str(_identity_env / "profiles" / pid / "profile.yaml"), "write_file")
@@ -1287,7 +1219,6 @@ def test_identity_non_admin_still_denied(_identity_env, monkeypatch):
 def test_identity_admin_cannot_touch_credentials(_identity_env, monkeypatch):
     """③ 验收：管理员改**凭据 / 保护文件** → 仍拒绝（铁底线）。"""
     _as(monkeypatch, "muyangren")
-    set_flow_mode("development")
     home = _identity_env
     for rel in (("feishu-creds-muyangren.json",), ("feishu-reg.json",), ("shared.env",)):
         r = check_path(str(home.joinpath(*rel)), "write_file")
@@ -1312,7 +1243,6 @@ def test_identity_hard_baseline_beats_protected_dir(_identity_env, monkeypatch):
 def test_identity_framework_src_needs_admin_approval(_identity_env, monkeypatch):
     """⑤ 框架 src：platform-admin → 审批（P0）；非管理员 → 拒绝。"""
     target = os.path.join(FRAMEWORK_SRC, "shepherd", "flow", "db.py")
-    set_flow_mode("business")
     _as(monkeypatch, "bob")
     r = check_path(target, "patch")
     assert r.blocked and r.decision == "deny" and r.target_class == "framework"
@@ -1323,30 +1253,32 @@ def test_identity_framework_src_needs_admin_approval(_identity_env, monkeypatch)
     assert r.blocked and r.decision == "approval" and r.target_class == "framework"
 
 
-def test_identity_flow_mode_no_longer_decides(_identity_env, monkeypatch):
-    """flow 退出判定：同一身份 × 同一目标，BUSINESS 与 DEVELOPMENT 结论**一致**."""
+def test_no_parallel_judgement_remains(_identity_env, monkeypatch):
+    """无并行判据（验收 #7）：旧机制已移除，且环境变量不再有任何影响。
+
+    旧机制 = 按流程判定 BUSINESS / DEVELOPMENT（SHEPHERD_FLOW_MODE 环境变量 +
+    coding-flow 推断）。它必须**完全消失**：既不出现在模块 API，也不能通过环境变量
+    复活 —— 否则就是两套并行判据（语义漂移）。
+    """
+    from shepherd.security import self_guard as sg
+
+    for gone in ("FlowMode", "set_flow_mode", "get_flow_mode", "reset_flow_mode",
+                 "determine_flow_mode"):
+        assert not hasattr(sg, gone), f"旧机制残留: {gone}"
+
     target = os.path.join(FRAMEWORK_SRC, "shepherd", "flow", "db.py")
-    _as(monkeypatch, "muyangren")
-    set_flow_mode("business")
-    a = check_path(target, "patch")
-    set_flow_mode("development")
-    b = check_path(target, "patch")
-    assert (a.blocked, a.decision) == (b.blocked, b.decision) == (True, "approval")
-    # flow 仍在结果里 —— 但它只是审计元数据
-    assert a.flow_mode == "forbidden" and b.flow_mode == "approval_required"
+    # 即使环境变量显式声明「开发流程」，判定也不为所动（只看 developer_mode 开关）
+    monkeypatch.setenv("SHEPHERD_FLOW_MODE", "development")
+    _as(monkeypatch, "muyangren")                 # platform-admin + 无 developer_mode
+    r = check_path(target, "patch")
+    assert r.blocked and r.decision == "approval" and r.mode == "production"
     _as(monkeypatch, "bob")
-    set_flow_mode("business")
-    c = check_path(target, "patch")
-    set_flow_mode("development")
-    d = check_path(target, "patch")
-    assert (c.decision, d.decision) == ("deny", "deny")
-    assert c.flow_mode == "forbidden" and d.flow_mode == "approval_required"
+    assert check_path(target, "patch").decision == "deny"
 
 
 def test_identity_l2_shared_skills_role_gated(_identity_env, monkeypatch):
     """④ L2 共享技能：skill-admin / platform-admin → 审批；standard → 拒绝。"""
     l2 = _identity_env / "skills" / "foo" / "SKILL.md"
-    set_flow_mode("business")
     _as(monkeypatch, "bob")
     assert check_path(str(l2), "write_file").decision == "deny"
     for pid in ("admin-a", "muyangren"):

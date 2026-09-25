@@ -101,15 +101,13 @@ class Dispatcher:
             return
 
         try:
-            # 开发任务（kanban worker）→ SHEPHERD_FLOW_MODE=development：
-            # SelfGuard 允许改框架代码但需 code.modify P0 审批（docs/security/self-guard.md）
-            worker_env = dict(os.environ)
-            worker_env["SHEPHERD_FLOW_MODE"] = "development"
+            # ⚠️ 不再注入自我防护模式（v2.5 废弃 SHEPHERD_FLOW_MODE）· No guard-mode env:
+            # kanban worker 的身份与豁免只看它自己 profile.yaml 的 role / developer_mode
+            # 显式声明（docs/security/developer-mode.md §二）—— 与「跑在哪个流程」无关。
             proc = subprocess.Popen(
                 [sys.executable, "-m", "shepherd.cli", "worker", "--task-id", task.id],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=worker_env,
             )
             self._running_tasks[task.id] = proc
             logger.info("Spawned worker for %s (pid=%d)", task.id, proc.pid)

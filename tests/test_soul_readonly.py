@@ -27,7 +27,6 @@ from shepherd.security.self_guard import (
     SelfIdentity,
     check_command,
     check_path,
-    reset_flow_mode,
     set_session,
 )
 from shepherd import soul_registry
@@ -49,11 +48,8 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_PROFILES_DIR", str(tmp_path / "profiles"))
     monkeypatch.setenv("SHEPHERD_PROFILE", "agent-a")
     monkeypatch.delenv("SHEPHERD_SELFGUARD_PROTECTED_FILES", raising=False)
-    monkeypatch.delenv("SHEPHERD_FLOW_MODE", raising=False)
-    reset_flow_mode()
     set_session("", "")
     yield
-    reset_flow_mode()
 
 
 @pytest.fixture

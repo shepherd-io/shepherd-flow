@@ -15,6 +15,12 @@ field. Reads are uncached so a config edit takes effect immediately
 all fall back to ``standard`` — publishing rights are never granted by
 accident, and **no profile id (including the framework default profile and
 any profile literally named ``default``) carries implicit privilege**.
+
+The same file carries the **developer-mode switch** (top-level
+``developer_mode: true``) — the single, explicit source of "am I in
+developer mode?" (docs/security/developer-mode.md). It is read here for the
+same reason roles are: both are identity-level declarations that must take
+effect immediately and must fail closed when absent.
 """
 
 from __future__ import annotations
@@ -49,15 +55,16 @@ def current_profile_id() -> str:
     return os.environ.get("SHEPHERD_PROFILE", DEFAULT_PROFILE_ID)
 
 
-def _read_declared_role(profile_id: str) -> str | None:
-    """读取 profile.yaml 顶层 role 字段 · Read the top-level role field.
+def _read_profile_config(profile_id: str) -> dict:
+    """读取 profile.yaml 顶层映射 · Read the profile.yaml top-level mapping.
 
-    Returns None when the field is absent, the value is unknown, or the
-    file is missing/unreadable. Never raises.
+    Returns ``{}`` when the file is missing, unreadable, or not a mapping.
+    Never raises. **Uncached** — a config edit takes effect on the next call
+    (revocation / grant is instant).
     """
     cfg = get_profile_config_path(profile_id)
     if not os.path.isfile(cfg):
-        return None
+        return {}
     try:
         with open(cfg, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
@@ -65,8 +72,17 @@ def _read_declared_role(profile_id: str) -> str | None:
         if cfg not in _warned_paths:
             _warned_paths.add(cfg)
             logger.warning("roles: failed to read %s: %s", cfg, exc)
-        return None
-    role = data.get("role")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _read_declared_role(profile_id: str) -> str | None:
+    """读取 profile.yaml 顶层 role 字段 · Read the top-level role field.
+
+    Returns None when the field is absent, the value is unknown, or the
+    file is missing/unreadable. Never raises.
+    """
+    role = _read_profile_config(profile_id).get("role")
     if not isinstance(role, str):
         return None
     role = role.strip()
@@ -89,6 +105,24 @@ def get_profile_role(profile_id: str) -> str:
 def can_publish_skills(profile_id: str) -> bool:
     """是否可发布共享技能 · May this profile publish shared (L2) skills?"""
     return get_profile_role(profile_id) in _ADMIN_ROLES
+
+
+def get_profile_developer_mode(profile_id: str) -> bool:
+    """开发者模式开关 · Developer-mode switch (top-level ``developer_mode``).
+
+    设计 · Design: docs/security/developer-mode.md §2.2
+
+    **唯一判据来源** —— 开发者模式只看这个显式开关，不从流程、命令文本或任何
+    运行时上下文推断（豁免是安全决策 ⇒ 必须显式、可审计、可预期）。
+
+    取值 · Values: **严格布尔** —— 只有 YAML 布尔 ``true`` 视为开启；
+    ``false`` / 字段缺省 / 文件缺失 / 任何其他类型（含字符串 ``"true"``）
+    ⇒ **生产模式**（fail-closed）。
+
+    ⚠️ 注意与 ``role`` 的分工：``developer_mode`` 只回答「是不是开发模式」；
+    「是不是管理员」由 :func:`get_profile_role` 回答。两者正交，缺一不可。
+    """
+    return _read_profile_config(profile_id).get("developer_mode") is True
 
 
 def is_admin_role(role: str) -> bool:

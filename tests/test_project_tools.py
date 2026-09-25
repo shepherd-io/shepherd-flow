@@ -507,7 +507,10 @@ async def test_self_guard_still_denies_protected_dir_write_even_out_of_scope(tmp
     home.mkdir()
     monkeypatch.setenv("SHEPHERD_HOME", str(home))       # 保护目录隔离到临时 home
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path / "ws-guard"))
-    sg.reset_flow_mode()                                  # BUSINESS ⇒ 直接 deny（不走审批）
+    # v2.5：自我防护模式不再按流程推断（旧 flow_mode 机制已废弃）—— 保护目录的判定
+    # 与模式无关（非管理员身份一律 deny）；这里同时钉死「缺省即生产模式」（fail-closed）
+    # · docs/security/developer-mode.md §三 / §四 / §六
+    assert sg._actor_mode() == sg._MODE_PRODUCTION
 
     target = home / "data" / "pw.txt"                     # = get_data_dir()/pw.txt
     ws_guard = str(tmp_path / "ws-guard")
@@ -529,7 +532,7 @@ async def test_bound_scope_allow_does_not_bypass_self_guard(bound, tmp_path, mon
     home = tmp_path / "shepherd-home-b"
     home.mkdir()
     monkeypatch.setenv("SHEPHERD_HOME", str(home))
-    sg.reset_flow_mode()
+    assert sg._actor_mode() == sg._MODE_PRODUCTION        # 同上：缺省开关 ⇒ 生产模式
 
     target = home / "data" / "pw.txt"
     res = pctx.resolve_paths(str(target), tool="write_file")

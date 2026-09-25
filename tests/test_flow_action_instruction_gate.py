@@ -202,8 +202,13 @@ class TestActionInstructionGate:
             "story_id, story_confirm, story_is_new = _resolve_auto_story("
         )
         assert gate_at < resolve_at
-        # 且下游（SelfGuard / 注入 / Story）读到的是闸门后的候选集
-        assert SOURCE.index("sg_determine_flow_mode([fm.rule.target for fm in run_flow_matches])") > gate_at
+        # 且下游（SelfGuard 会话装配 / Story）都在闸门之后生效。
+        # v2.5：自我防护模式**不再按流程推断**（旧 sg_determine_flow_mode 已废弃移除，
+        # 豁免只看 profile.yaml 的 developer_mode 显式开关）⇒ 这里只钉「SelfGuard 会话
+        # 装配在闸门之后」，并反向钉死旧调用不得复活（无并行判据）
+        # · docs/security/developer-mode.md §五
+        assert SOURCE.index("sg_set_session(chat_id, PROFILE)") > gate_at
+        assert "sg_determine_flow_mode" not in SOURCE
 
     def test_weak_match_never_passes_confirm_gate(self):
         """弱信号即使没被动作闸门剔除（句中提及），也**永不直通全套 Phase**。"""

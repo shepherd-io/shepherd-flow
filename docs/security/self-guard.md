@@ -82,30 +82,42 @@
 
 拦截结果包含：**拒绝原因 + 正确的替代路径**（例如「应通过受控通道 X 完成」），而不是一句「操作被拒绝」。
 
-### 4.2 判据：身份 × 目标（flow_mode 已退出判定）
+### 4.2 判据：身份 × 开发者模式 × 目标
 
-**能否修改保护对象**由两个维度共同决定，与「当前处于什么流程」无关：
+**能否修改保护对象**由三个**正交**输入共同决定，与「当前处于什么流程」**无关**
+（旧流程判据已废弃，见 §4.3）；唯一真源：[开发者模式与豁免](developer-mode.md)。
 
-| 目标 | platform-admin | skill-admin / standard |
-|---|---|---|
-| 保护文件（凭据 / 密钥 / 审计库） | **拒绝**（铁底线） | 拒绝 |
-| profile 配置（自己 / 他人） | **放行**（必留痕） | 拒绝 |
-| L2 共享技能 | 审批 | skill-admin 审批 / standard 拒绝 |
-| 框架源码 `src` | 审批（code.modify P0） | 拒绝 |
-| 运行时数据 / 其他保护目录 | 审批 | 拒绝 |
-| L3 私有技能生长区 | 放行（豁免） | 放行（豁免） |
+- 操作者角色 —— profile.yaml 顶层 `role`（`platform-admin` / `skill-admin` / `standard`）
+- 操作者是否开发者模式 —— profile.yaml 顶层 `developer_mode`（**缺省即生产模式**，fail-closed）
+- 目标分类 —— 保护文件 / 人格 SOUL / profile 配置 / L2 共享技能 / 框架源码 / 其他
+
+| 目标 | platform-admin ＋ 开发者模式 | platform-admin（生产模式） | skill-admin / standard |
+|---|---|---|---|
+| 保护文件（凭据 / 密钥 / 审计库 / 框架内置 SOUL） | **拒绝**（铁底线） | **拒绝**（铁底线） | 拒绝 |
+| 人格定义 SOUL（实例自有） | 审批（**永不豁免**） | 审批（**永不豁免**） | 拒绝 |
+| profile 配置（自己 / 他人） | **放行**（必留痕） | **放行**（必留痕） | 拒绝 |
+| L2 共享技能 | 审批 | 审批 | skill-admin 审批 / standard 拒绝 |
+| 框架源码 `src` | **免审批放行**（必留痕） | 审批（code.modify P0） | 拒绝 |
+| 运行时数据 / 其他保护目录 | 审批 | 审批 | 拒绝 |
+| L3 私有技能生长区 | 放行（豁免） | 放行（豁免） | 放行（豁免） |
 
 要点：
 
 - **身份是第一判据** —— 角色声明在 profile 配置里，用户改配置即生效，撤销即时
-- **放行必留痕** —— 每次身份放行写审计行：**谁**（operator_profile）× **什么身份**（operator_role）
-  × **目标分类**（target_class）× **改了什么**（target）
-- **flow_mode 退出判定** —— 它降级为**审计元数据**（记录当时是什么流程），**不得单独导致拒绝**；
-  自己改自己配置不再因为「没走开发流程」被拦
-- **管理员 ≠ 万能** —— 凭据 / 密钥 / 审计库对所有身份一律拒绝；框架源码对管理员仍是审批而非放行
+- **开发者模式只豁免框架源码** —— 人格 SOUL / 凭据 / 运行时数据一律不放行；
+  开关缺省即生产模式（fail-closed），不从流程或运行时上下文推断
+- **放行必留痕** —— 每次身份放行写审计行：**谁**（operator_profile）× **什么身份**
+  （operator_role）× **什么模式**（mode）× **目标分类**（target_class）× **改了什么**（target）
+- **管理员 ≠ 万能** —— 凭据 / 密钥 / 审计库对所有身份一律拒绝；人格 SOUL 永不豁免
+  （开发者模式也不放行）；框架源码在**生产模式**下对管理员仍是审批而非放行
 
-**历史沿革**：早期没有身份概念，用「业务流程 / 开发流程」间接推断权限（BUSINESS deny /
-DEVELOPMENT approval）。身份体系落地后，判据迁移到身份 × 目标，流程退为审计信息。
+### 4.3 旧「按流程判定模式」机制已废弃
+
+早期没有身份概念，用「业务流程 / 开发流程」间接推断权限（BUSINESS deny /
+DEVELOPMENT approval），载体是 `FlowMode` + `SHEPHERD_FLOW_MODE` 环境变量 +
+coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「角色 × `developer_mode`
+显式开关」回答 ⇒ **不保留两套并行判据**（两套判据必然语义漂移）。
+取代关系与验收见[开发者模式与豁免](developer-mode.md)。
 
 ---
 
@@ -159,8 +171,8 @@ DEVELOPMENT approval）。身份体系落地后，判据迁移到身份 × 目�
 
 ## 八、代码位置
 
-- `src/shepherd/security/self_guard.py` — 保护清单、命令/路径检查、**身份 × 目标判据**（`_self_modify_result` / `_classify_target`）、审批衔接、审计写入（拦截 + 放行留痕）
-- `src/shepherd/security/roles.py` — 角色与身份解析
+- `src/shepherd/security/self_guard.py` — 保护清单、命令/路径检查、**身份 × 开发者模式 × 目标判据**（`_self_modify_result` / `_classify_target` / `_is_profile_soul_path`）、审批衔接、审计写入（拦截 + 放行留痕）
+- `src/shepherd/security/roles.py` — 角色与身份解析 + **开发者模式开关**（`get_profile_developer_mode`）
 - `src/shepherd/security/approval.py` — 风险等级与审批模式
 - `src/shepherd/security/audit.py` — 审计日志
 - `src/shepherd/approval/` — 审批引擎、平台审批适配器、审批守卫
@@ -174,6 +186,12 @@ DEVELOPMENT approval）。身份体系落地后，判据迁移到身份 × 目�
 ```bash
 # 自我防护（写目标判定、拦截、豁免、误伤回归）
 python3 -m pytest tests/ -k self_guard -q
+
+# 开发者模式 × 管理员豁免（档 1/2/3 + 永不豁免 + fail-closed + 无并行判据）
+python3 -m pytest tests/test_developer_mode_exemption.py -q
+
+# 框架内置 SOUL 铁底线
+python3 -m pytest tests/test_soul_readonly.py -q
 
 # 审批与审计
 python3 -m pytest tests/ -k approval -q
@@ -191,6 +209,9 @@ python3 -m pytest tests/ -q
 5. 以 `platform-admin` 身份修改自身 / 他人的 profile.yaml（应放行，且审计库出现
    `decision=allow` + operator/role/target_class 行）
 6. 以 `platform-admin` 身份修改凭据 `feishu-creds-*.json`（应被拒绝 —— 铁底线）
+7. 以 `developer_mode: true` ＋ `platform-admin` 身份写入框架源码 `src/`
+   （应放行，且审计库出现 `decision=allow` + `mode=developer` + `target_class=framework` 行）
+8. 同上身份写入实例自有 `SOUL.md`（应转审批 —— 人格永不豁免）
 
 ---
 

@@ -38,31 +38,37 @@ if TYPE_CHECKING:
 
 # ── 边界规则常量（根据 mode 动态注入）──────────────────
 # Boundary rules injected dynamically based on mode
+# mode 的唯一来源 = profile.yaml 顶层 developer_mode 显式开关（v2.5，
+# docs/security/developer-mode.md）—— 文案必须与 SelfGuard 的实际判据表一致，
+# 否则提示词会教唆越权（语义漂移）。
 
+PRODUCTION_BOUNDARIES = """## 边界 · Boundaries（生产模式）
 
-PRODUCTION_BOUNDARIES = """## 边界 · Boundaries
+以下规则由框架在**工具层**强制执行（读操作永远放行）：
 
-以下规则由框架强制执行：
-
-- ❌ 不能修改框架内置技能（`skills/builtin/` 下的技能）
-- ❌ 不能修改自己的 Soul（`souls/` 下的文件）
-- ⚠️ 危险工具调用需要审批（`terminal` 的非只读操作）
+- ⚠️ 修改框架源码（`src/`）⇒ 需明确授权（审批卡）；非管理员身份一律拒绝
+- ❌ 修改人格定义 SOUL（框架内置 `souls/` 与实例自有 `SOUL.md`）⇒ 不放行，需明确授权
+- ❌ 修改凭据 / 密钥 / 审计库 ⇒ 铁底线，任何身份都不可碰
+- ✅ 修改自己的 profile 配置（仅 platform-admin 身份；放行必留痕）
 - ✅ 可以自创技能（写入 `profiles/{name}/skills/`）
 - ✅ 可以提取和更新记忆
 """
 
-DEVELOPER_BOUNDARIES = """## 边界 · Boundaries（开发模式）
+DEVELOPER_BOUNDARIES = """## 边界 · Boundaries（开发者模式）
 
-⚠️ 你当前处于开发模式，以下限制已放宽：
+⚠️ 你当前处于**开发者模式**（`profile.yaml`: `developer_mode: true`）。
+放宽的**只有一处**，其余边界原样生效：
 
-- ✅ 可以修改框架内置技能
-- ✅ 可以修改自己的 Soul
-- ✅ 危险工具调用可自行决定（需在回复中注明风险）
-- ✅ 可以自创技能
+- ✅ 框架源码（`src/`）读写免审批（仍逐次留痕：谁 × 什么身份 × 改了哪个文件）
+- ❌ 修改人格定义 SOUL（框架内置 `souls/` 与实例自有 `SOUL.md`）⇒ **不放行**，需明确授权
+- ❌ 修改凭据 / 密钥 / 审计库 ⇒ 铁底线，任何模式都不可碰
+- ⚠️ 其他保护目录（运行时数据等）⇒ 仍需明确授权
+- ✅ 修改自己的 profile 配置（仅 platform-admin 身份；放行必留痕）
+- ✅ 可以自创技能（写入 `profiles/{name}/skills/`）
 - ✅ 可以提取和更新记忆
 
-注意：开发模式的放宽权限仅限于此会话。
-      框架更新时会覆盖你的修改，请及时提交到 Git。
+注意：开发者模式是 `profile.yaml` 的**显式配置**（可审计、可随时撤销），
+      与「当前处于什么流程」无关；本轮的修改请及时提交到 Git。
 """
 
 
@@ -344,7 +350,8 @@ class ContextBuilder:
         loaded_skills: Optional[set[str]] = None,
         model_name: str = "",           # 模型名（用于 ToolUseEnforcer 注入决策）
         language: str = "zh",           # 语言设置（zh=中文, en=英文），从 shared.yaml 读取
-        mode: str = "production",       # 运行模式（production | development），影响边界规则注入
+        mode: str = "production",       # 自我防护模式（production | developer），影响边界规则注入
+                                        # （唯一来源：profile.yaml developer_mode 开关 · v2.5）
     ) -> tuple[AgentContext]:
         """构建完整 Agent 上下文。
 
@@ -386,8 +393,9 @@ class ContextBuilder:
         )
 
         # [3.6] 边界规则 — 动态注入，根据 mode 切换 ★
-        #        Boundary rules: production = tight, development = relaxed
-        if mode == "development":
+        #        Boundary rules: production = tight, developer = framework src relaxed
+        #        （mode 的唯一来源 = developer_mode 显式开关 · v2.5）
+        if mode == "developer":
             ctx.system_parts.append(DEVELOPER_BOUNDARIES)
         else:
             ctx.system_parts.append(PRODUCTION_BOUNDARIES)

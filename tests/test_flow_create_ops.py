@@ -26,13 +26,6 @@ from shepherd.gateway.flow_enforcer import (
     FlowEnforcer,
     build_flow_instruction,
 )
-from shepherd.security.self_guard import (
-    FlowMode,
-    determine_flow_mode,
-    set_flow_mode,
-    reset_flow_mode,
-)
-
 from shepherd.paths import get_skills_dir
 
 SKILLS_DIR = Path(get_skills_dir())
@@ -336,23 +329,7 @@ class TestInstructionBuilding:
         assert "Step step6" in instr
 
 
-# ── SelfGuard 流程模式 · Flow mode mapping ───────────────────────────
-
-class TestFlowModeMapping:
-    def teardown_method(self):
-        reset_flow_mode()
-        os.environ.pop("SHEPHERD_FLOW_MODE", None)
-
-    def test_coding_flow_maps_development(self):
-        assert determine_flow_mode(["coding-flow"]) == FlowMode.DEVELOPMENT
-
-    def test_create_flow_maps_development(self):
-        """create-flow 需写框架 src（技能 + 触发注册）→ DEVELOPMENT。"""
-        assert determine_flow_mode(["create-flow"]) == FlowMode.DEVELOPMENT
-
-    def test_ops_flow_maps_business(self):
-        """ops-flow 是维护操作 → BUSINESS（改框架代码直接拒绝）。"""
-        assert determine_flow_mode(["ops-flow"]) == FlowMode.BUSINESS
-
-    def test_bugfix_maps_business(self):
-        assert determine_flow_mode(["bug-fix-flow"]) == FlowMode.BUSINESS
+# ── SelfGuard 模式判定已迁出本文件（v2.5）· Guard-mode mapping moved out ──
+# 旧「按流程判定 BUSINESS / DEVELOPMENT」的映射（coding-flow → DEVELOPMENT 等）
+# 已随旧机制一并废弃：豁免判据改为 profile.yaml 顶层 developer_mode 显式开关 ×
+# role，覆盖见 tests/test_developer_mode_exemption.py。

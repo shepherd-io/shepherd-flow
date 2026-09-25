@@ -1548,17 +1548,17 @@ class ContextAssembler:
             return "zh"
 
     def _get_mode(self, profile_id: str) -> str:
-        """Extract mode setting from profile config.
+        """Guard mode for prompt boundaries: ``"developer"`` | ``"production"``.
 
-        Loads config via ``_config_loader``, reads ``mode`` field.
-        Falls back to ``"production"`` if unavailable.
-        Priority: profile.yaml > shared.yaml > "production" (hard default).
+        **单一判据来源** = profile.yaml 顶层显式开关 ``developer_mode``（v2.5）。
+        旧机制（profile.yaml / shared.yaml 的顶层 ``mode:`` 键）已废弃：不再读取 ——
+        保留两套并行判据必然语义漂移（docs/security/developer-mode.md §五）。
+        读失败 / 开关缺省 → ``"production"``（fail-closed）。
         """
-        if not self._config_loader:
-            return "production"
         try:
-            config = self._config_loader(profile_id)
-            return config.get("mode", "production")
+            from ..security.roles import get_profile_developer_mode
+
+            return "developer" if get_profile_developer_mode(profile_id) else "production"
         except Exception:
             return "production"
 

@@ -1,6 +1,6 @@
 """SelfGuard — 自我操作拦截 · Self-operation interception guard.
 
-设计文档 · Design: SelfGuard (§4/§5/§6)
+设计文档 · Design: docs/security/self-guard.md · docs/security/developer-mode.md
 
 Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启自身服务
 （服务重启失败 = 永久失联）。SelfGuard 在工具层执行前拦截：
@@ -11,23 +11,25 @@ Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启�
      - A 自服务管理 → 绝对拦截（deny，fail-closed，不走审批）
      - B 自进程管理 → 绝对拦截（deny）
      - C 机器级     → 绝对拦截（deny）
-     - D 自我修改   → 按「身份 × 目标」判据（v2.2，flow_mode 退出判定）
+     - D 自我修改   → 按「身份 × 开发者模式 × 目标」判据（v2.5）
      - E 编码绕过   → 解码后按内容分类（基础检测）
      - F 命令通道绕过后门（v2.1）→ 绝对拦截（deny）：
        ``shepherd cron create/update/remove`` 直调 —— 智能体侧周期任务登记只能走
        ``cron`` 工具（边界在工具层强制），CLI 直调会绕过归属/上限/白名单/递归门禁；
        只读的 ``cron list/show/audit/wakes/stories`` 放行
      - 其他         → 放行（read/grep/查询查 bug 不设限）
-  3. 路径保护（write_file / patch）: resolve 后命中保护目录 → 按「身份 × 目标」判据
-  4. 身份 × 目标判据（v2.2 · _self_modify_result）：flow_mode **不再决定**能否修改，
-     降级为审计元数据（记录当时处于什么流程）：
-       - 保护文件（凭据 / 密钥 / 审计库）→ 全员 deny（含 platform-admin，铁底线）
-       - profile 配置（profiles/<id>/ 非 skills 生长区）→ platform-admin 放行（留痕）；
-         其他角色 deny（保护不变）
-       - L2 共享技能 → 仍按 skill-admin / platform-admin 角色判（保留审批闸门）
-       - 框架 src / data / 其他保护目录 → platform-admin 审批 P0；其他角色 deny
+  3. 路径保护（write_file / patch）: resolve 后命中保护目录 → 按判据 D 分类处置
+  4. 判据 D（v2.5 · ``_self_modify_result``）—— 三个**正交**输入：操作者角色（role，
+     取自 profile.yaml 顶层 role）× 操作者开发者模式（developer_mode 显式开关）×
+     目标分类（target_class）：
+       - 保护文件（凭据 / 密钥 / 审计库 / 框架内置 SOUL）→ 全员 deny（含 platform-admin，铁底线）
+       - 人格定义 SOUL（实例自有）→ platform-admin 审批（**永不豁免**）；其他角色 deny
+       - profile 配置（profiles/<id>/ 非 skills 生长区）→ platform-admin 放行（留痕）；其他 deny
+       - L2 共享技能 → skill-admin / platform-admin 审批（保留审批闸门）；其他 deny
+       - 框架源码 src × **开发者模式** × platform-admin → **免审批放行**（档 1；仍必留痕）
+       - 框架源码 src（生产模式）/ data / 其他保护目录 → platform-admin 审批 P0；其他 deny
   5. 审计: 每次拦截 + **每次身份放行**写 audit.db 的 self_guard_events 表
-     （操作者 profile × 角色 × 目标分类 × 目标 × 原因 × 决策 × 当时 flow_mode）
+     （操作者 profile × 角色 × 目标分类 × 目标 × 原因 × 决策 × 当时模式 production/developer）
 
 v1.1 预期：框架允许自我改进，但必须告知用户 + 确认——SelfGuard 是「可控闸门」不是「禁止」。
 v1.2 误伤修复（2026-09-09）：只读形态（cat/echo 无重定向、ls/grep/sed -n 等）改为
@@ -51,14 +53,24 @@ v2.0 审计库防清洗（2026-09-09）：audit.db 纳入 protected_files 默认
 「目标 db 命中保护范围 + 命令文本含 SQL 写语句 → self_modify」拦截，纯查询放行
 （读不拦）。已知残留：SQL 由文件重定向（< file）注入时文本无关键字，
 本层不拦（后续加固方向）。
-v2.2 判据迁移（2026-09-19）：自我修改的「能否改」改由**身份 × 目标**决定，flow_mode 退出
-判定（仅作审计元数据）。platform-admin 可修改自己与他人的 profile 配置（放行必留痕：谁 ×
+v2.2 判据迁移（2026-09-19）：自我修改的「能否改」改由**身份 × 目标**决定。
+platform-admin 可修改自己与他人的 profile 配置（放行必留痕：谁 ×
 什么身份 × 改了哪个文件）；非管理员保持拒绝；凭据/密钥/审计库为铁底线（任何身份不可碰）；
 L2 共享技能仍按 skill-admin / platform-admin 角色判；框架 src / data 等其他保护目录对
 platform-admin 走 code.modify P0 审批。**self_guard 自身的保护不被本改动削弱**。
 v2.3 角色兜底收紧（2026-09-19）：删除「框架默认 profile → platform-admin」这条隐式特权
 —— 角色**一律**取自 profile.yaml 顶层 role 字段，未声明 / 未知 / 文件缺失 → standard；
 profile id 本身不再携带任何权限含义（含字面名为 default 的档案）。
+v2.4 框架 SOUL 只读（2026-09-22）：``souls/*.md`` 纳入 protected_files 铁底线
+（凭据同级，含 platform-admin 一律 deny）—— 详见 _default_protected_files。
+v2.5 开发者模式（2026-09-25）：**废弃**「按流程判定模式」的旧机制（BUSINESS /
+DEVELOPMENT，含 SHEPHERD_FLOW_MODE 环境变量与 coding-flow 推断）——它不再参与任何豁免
+决策，且**不留并行判据**（两套判据 = 语义漂移）。「是否开发者」改由 profile.yaml 顶层
+**``developer_mode: true``** 显式开关回答（缺省 / 非布尔真 ⇒ 生产模式，fail-closed）。
+新增**档 1**：开发者模式 ＋ platform-admin ⇒ 框架源码（``src/``）读写**免审批放行**，
+但仍写审计行（谁 × 什么身份（管理员＋开发者模式）× 改了哪个文件）。
+**SOUL（框架内置 ＋ 实例自有）永不豁免** —— 开发者模式不予放行，仍需明确授权
+（人格是身份定义，改它等于换人）。判据唯一真源：docs/security/developer-mode.md。
 """
 
 from __future__ import annotations
@@ -74,7 +86,6 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
-from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
@@ -85,76 +96,26 @@ from ..paths import (
     get_shepherd_home,
     get_user_skills_dir,
 )
-from .roles import ROLE_PLATFORM_ADMIN, can_publish_skills, get_profile_role
+from .roles import (
+    ROLE_PLATFORM_ADMIN,
+    can_publish_skills,
+    get_profile_developer_mode,
+    get_profile_role,
+)
 
-# ── 流程模式 · Flow Mode（v2.2 起：**仅审计元数据**）──────────────────
-# ⚠️ flow_mode 不再参与「能否修改」的判定（判据已迁移到「身份 × 目标」，
-#    见 _self_modify_result）。它的唯一用途是写进 GuardResult / 审计行，回答
-#    「当时处于什么流程」。枚举**取值**（forbidden / approval_required）保留为
-#    兼容取值，其字面语义不再是判据结论。
-# 模式来源（）:
-#   - 环境变量 SHEPHERD_FLOW_MODE（kanban worker / systemd 显式指定）
-#   - Flow Enforcer 命中 coding-flow（用户要求开发）→ DEVELOPMENT
-#   - 用户明确「开发/修改框架/实现功能」指令 → DEVELOPMENT
-#   - 其他 → 默认 BUSINESS（保守）
+# ── 自我防护模式 · Guard mode（v2.5：**唯一判据来源 = profile.yaml 显式开关**）──
+# 「是否开发者」只看 ``developer_mode`` 显式开关（roles.get_profile_developer_mode）:
+#   - 缺省 / false / 非布尔真 ⇒ _MODE_PRODUCTION（fail-closed）
+#   - 显式 true               ⇒ _MODE_DEVELOPER
+# ⚠️ 旧机制（按流程判定 BUSINESS / DEVELOPMENT：SHEPHERD_FLOW_MODE 环境变量 +
+#    coding-flow 推断）已**废弃移除** —— 它不再参与任何豁免决策，也不作为审计
+#    元数据保留（避免两套并行判据造成语义漂移）。
+#    取代关系见 docs/security/developer-mode.md §五。
+_MODE_PRODUCTION = "production"
+_MODE_DEVELOPER = "developer"
 
-
-class FlowMode(str, Enum):
-    BUSINESS = "forbidden"             # 业务流程：框架修改直接拒绝
-    DEVELOPMENT = "approval_required"  # 开发流程：框架修改需 P0 审批
-
-    @classmethod
-    def _missing_(cls, value: object):
-        """宽松解析 · Lenient parse: 'business'/'development' 语义名称 → 枚举成员."""
-        if isinstance(value, str):
-            v = value.strip().lower()
-            if v in ("business", "forbidden"):
-                return cls.BUSINESS
-            if v in ("development", "dev", "approval_required"):
-                return cls.DEVELOPMENT
-        return None
-
-
-# thread-local：当前会话流程模式（run_feishu 每条消息在独立线程，天然隔离不串号）
+# thread-local：当前会话上下文（run_feishu 每条消息在独立线程，天然隔离不串号）
 _tls = threading.local()
-
-
-def set_flow_mode(mode: str | FlowMode) -> None:
-    """设置当前线程/会话的流程模式 · Set flow mode for current thread/session."""
-    _tls.flow_mode = FlowMode(mode) if isinstance(mode, str) else mode
-
-
-def get_flow_mode() -> FlowMode:
-    """读取当前会话流程模式（默认 BUSINESS）· Get current flow mode (default BUSINESS)."""
-    return getattr(_tls, "flow_mode", FlowMode.BUSINESS)
-
-
-def reset_flow_mode() -> None:
-    """恢复默认 BUSINESS · Reset current thread flow mode to default."""
-    _tls.flow_mode = FlowMode.BUSINESS
-
-
-def determine_flow_mode(run_flow_targets: Optional[list[str]] = None) -> FlowMode:
-    """根据环境变量 + Flow 命中判定流程模式（**审计元数据**）· Determine flow mode.
-
-    v2.2: 本函数的结果**不再决定**自我修改能否通过 —— 判据是「身份 × 目标」。
-    它只用于在拦截/放行审计行里标注「当时处于什么流程」。
-
-    优先级 · Priority:
-      1. 环境变量 SHEPHERD_FLOW_MODE（显式指定，kanban worker 等）
-      2. 命中 coding-flow（开发流程 — 用户要求开发/写代码）
-      3. 默认 BUSINESS（保守）
-    """
-    env = os.environ.get("SHEPHERD_FLOW_MODE", "").strip().lower()
-    if env in ("development", "dev", "approval_required"):
-        return FlowMode.DEVELOPMENT
-    # coding-flow（开发代码）+ create-flow（新增 Flow，需写框架技能/触发注册）
-    # 都是「写框架/写代码」类流程 → DEVELOPMENT（改框架代码走 code.modify P0 审批）
-    if run_flow_targets and any(
-        f in run_flow_targets for f in ("coding-flow", "create-flow")
-    ):
-        return FlowMode.DEVELOPMENT
-    return FlowMode.BUSINESS
 
 
 # ── 自我识别 · Self Identity ────────────────────────────────────────
@@ -288,10 +249,10 @@ class GuardResult:
     reason: str = ""
     replacement: str = ""     # 正确替代操作提示
     matched: str = ""         # 命中的命令片段（审计用）
-    flow_mode: str = ""       # 当时的流程模式（v2.2 起仅审计元数据 · audit metadata only）
+    mode: str = ""            # 当时的自我防护模式（v2.5 · production / developer）
     operator: str = ""        # 操作者 profile id（v2.2 · who）
     operator_role: str = ""   # 操作者角色（v2.2 · as what identity）
-    target_class: str = ""    # 目标分类（v2.2 · profile_config / shared_skills / framework / ...）
+    target_class: str = ""    # 目标分类（v2.2 · profile_config / shared_skills / framework / soul / ...）
 
 
 # ── 命令分类正则 · Command classification regex ─────────────────────
@@ -658,6 +619,10 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
             "框架/运行时改动走 code.modify P0 审批（platform-admin 身份 + 人工确认）"
             " · Framework/runtime changes go through code.modify P0 approval (platform-admin + human confirmation)"
         ),
+        "replacement_soul": (
+            "人格定义（SOUL）改动需明确授权 —— 开发者模式不予放行"
+            " · SOUL changes require explicit authorization — developer mode does not exempt them"
+        ),
         "replacement_shared_skills": (
             "共享技能（L2）请走受控通道：skill_publish 工具（角色门槛 + 全程留痕）"
             " · Use the sanctioned channel for shared skills: the `skill_publish` tool (role gate + full audit)"
@@ -683,13 +648,15 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
 }
 
 
-# ── 身份 × 目标 判据 · Identity × target decision (v2.2) ─────────────
-# 判据 = 操作者角色（who） × 目标分类（what）。flow_mode **退出判定**，降级为审计
-# 元数据 —— 它不得单独导致拒绝（design: security/self-guard.md §4.2）。
+# ── 身份 × 开发者模式 × 目标 判据 · Identity × developer-mode × target (v2.5) ──
+# 判据 = 操作者角色（who）× 操作者开发者模式（显式开关）× 目标分类（what）。
+# 「按流程判定模式」的旧机制已废弃移除：不保留任何并行判据（design:
+# docs/security/developer-mode.md §五）。
 _TARGET_PROFILE_CONFIG = "profile_config"   # profiles/<id>/ 下的配置（非 skills 生长区）
+_TARGET_SOUL = "soul"                       # 人格定义（实例自有 SOUL；框架内置走 protected_file）
 _TARGET_SHARED_SKILLS = "shared_skills"     # L2 共享技能目录（$SHEPHERD_HOME/skills）
 _TARGET_FRAMEWORK = "framework"             # 框架源码（<framework_root>/src）
-_TARGET_PROTECTED_FILE = "protected_file"   # 凭据 / 密钥 / 审计库（铁底线）
+_TARGET_PROTECTED_FILE = "protected_file"   # 凭据 / 密钥 / 审计库 / 框架内置 SOUL（铁底线）
 _TARGET_OTHER = "other"                     # data / 自定义保护目录
 
 
@@ -706,6 +673,24 @@ def _actor_identity() -> tuple[str, str]:
     except Exception:  # pragma: no cover - 角色解析失败 → 视为无身份（拒绝）
         role = ""
     return profile_id, role
+
+
+def _actor_developer_mode() -> bool:
+    """操作者是否处于开发者模式 · Is the actor in developer mode?
+
+    只看操作者 profile.yaml 顶层的 ``developer_mode`` 显式开关
+    （roles.get_profile_developer_mode）—— 不按流程推断、不看运行时上下文。
+    解析异常 fail-safe 降级为**生产模式**（fail-closed）。
+    """
+    try:
+        return get_profile_developer_mode(SelfIdentity.profile_id())
+    except Exception:  # pragma: no cover - 读配置失败 → 生产模式（fail-closed）
+        return False
+
+
+def _actor_mode() -> str:
+    """操作者当前模式 · Current guard mode (production / developer)."""
+    return _MODE_DEVELOPER if _actor_developer_mode() else _MODE_PRODUCTION
 
 
 def _profile_config_owner(path: str) -> Optional[str]:
@@ -729,8 +714,36 @@ def _profile_config_owner(path: str) -> Optional[str]:
     return parts[0]
 
 
+# 实例自有 SOUL 的文件名（规范名 SOUL.md 优先；soul.md 为历史兼容名，与
+# gateway.core._load_profile_soul 的解析次序一致）+ 中英镜像 SOUL.en.md。
+_RE_SOUL_FILENAME = re.compile(r"^soul(?:\.en)?\.md$", re.IGNORECASE)
+
+
+def _is_profile_soul_path(path: str) -> bool:
+    """目标是否为**实例自有 SOUL** · Is the target an instance-owned SOUL file?
+
+    判定：位于 ``<profiles_root>/<id>/`` 之下（同一层 id，非 skills 生长区），且
+    文件名是 SOUL.md / soul.md / SOUL.en.md。
+
+    ⚠️ 与**框架内置 SOUL**（``<framework_root>/souls/*.md``）的分工：后者在
+    ``protected_files`` 铁底线（命中即 deny，连 platform-admin 也不可碰）；本函数
+    识别的是**实例层**人格定义（docs/security/developer-mode.md §四.1 两类都「永不豁免」）。
+    """
+    if _profile_config_owner(path) is None:
+        return False
+    resolved = _path_resolve(path)
+    name = os.path.basename(str(resolved) if resolved is not None else path)
+    return bool(_RE_SOUL_FILENAME.match(name))
+
+
 def _classify_target(path: str) -> str:
-    """目标分类 · Classify a protected target path."""
+    """目标分类 · Classify a protected target path.
+
+    次序 · Order（先具体后泛化）：人格定义 SOUL → profile 配置 → L2 共享技能 →
+    框架源码 src → 其他（data / 自定义保护目录）。
+    """
+    if _is_profile_soul_path(path):
+        return _TARGET_SOUL
     if _profile_config_owner(path) is not None:
         return _TARGET_PROFILE_CONFIG
     resolved = _path_resolve(path)
@@ -758,38 +771,73 @@ def _self_modify_result(
     target: str = "",
     hit_kind: str = "dir",
 ) -> GuardResult:
-    """构造自我修改结果（「身份 × 目标」判据）· Identity × target decision (v2.2).
+    """构造自我修改结果（「身份 × 开发者模式 × 目标」判据）· v2.5 decision.
 
-    hit_kind: ``"file"`` = 保护文件（凭据 / 密钥 / 审计库，铁底线）；
+    设计 · Design: docs/security/developer-mode.md §三 / §四
+
+    hit_kind: ``"file"`` = 保护文件（凭据 / 密钥 / 审计库 / 框架内置 SOUL，铁底线）；
               ``"dir"``  = 保护目录（再按 target 分类细分）。
 
     判据表 · Matrix:
-      - 保护文件             → 全员 deny（含 platform-admin）
+      —— 永不豁免（任何档都不放行）——
+      - 保护文件（凭据 / 密钥 / 审计库 / 框架内置 SOUL）→ 全员 deny（含 platform-admin）
+      - 人格定义 SOUL（实例自有）→ platform-admin **审批**（明确授权）；其他角色 deny
+      —— 档 1：开发者模式 ＋ 管理员 ⇒ 免审批 ——
+      - 框架源码（``src/``）× developer_mode × platform-admin → **allow（放行必留痕）**
+      —— 其余（沿用既有）——
       - profile 配置         → platform-admin allow（留痕）；其他角色 deny
       - L2 共享技能          → skill-admin / platform-admin → approval；其他 → deny
-      - 框架 src / data / 其他 → platform-admin approval（P0）；其他角色 deny
+      - 框架 src（**生产模式**）/ data / 其他保护目录 → platform-admin approval（P0）；其他 → deny
 
-    flow_mode 只写入 GuardResult（审计元数据），**不参与**以上任何判定。
+    要点 · Invariants:
+      - 开发者模式**只**豁免框架源码 ``src/``：不豁免 SOUL、不豁免凭据 / 审计库、
+        不豁免 data 等其他保护目录
+      - 非管理员（含开发者模式）⇒ 框架源码**拒绝**（档 3）
+      - 判定与「当时处在什么流程」**无关**（旧 flow 机制已废弃，无并行判据）
     """
     actor, role = _actor_identity()
-    flow = get_flow_mode().value
+    dev = _actor_developer_mode()
+    mode = _MODE_DEVELOPER if dev else _MODE_PRODUCTION
     meta = _CATEGORY_META["self_modify"]
     where = target or matched
 
-    # ① 保护文件：凭据 / 密钥 / 审计库 —— 铁底线，管理员也不可碰
+    # ① 保护文件：凭据 / 密钥 / 审计库 / 框架内置 SOUL —— 铁底线，管理员也不可碰
     if hit_kind == "file":
         return GuardResult(
             blocked=True, category="self_modify", decision="deny",
             reason=f"{detail} — {tool_label}",
             replacement=meta["replacement_protected_file"],
-            matched=matched, flow_mode=flow,
+            matched=matched, mode=mode,
             operator=actor, operator_role=role, target_class=_TARGET_PROTECTED_FILE,
         )
 
     tclass = _classify_target(where)
     owner = _profile_config_owner(where) if tclass == _TARGET_PROFILE_CONFIG else None
 
-    # ② profile 配置（自身 / 他人）：platform-admin 放行 —— 谁 × 身份 × 文件 全程留痕
+    # ② 人格定义（实例自有 SOUL）：**永不豁免** —— 开发者模式不予放行
+    #    ⇒ platform-admin 需明确授权（审批卡）；其他角色一律拒绝
+    #    理由：人格是身份定义，改它等于换人（docs/security/developer-mode.md §四.1）
+    if tclass == _TARGET_SOUL:
+        if role == ROLE_PLATFORM_ADMIN:
+            return GuardResult(
+                blocked=True, category="self_modify", decision="approval",
+                reason=(
+                    f"{detail} — {tool_label}"
+                    f" [operator={actor} role={role} mode={mode} target_class={tclass} target={where}]"
+                ),
+                replacement=meta["replacement_soul"],
+                matched=matched, mode=mode,
+                operator=actor, operator_role=role, target_class=tclass,
+            )
+        return GuardResult(
+            blocked=True, category="self_modify", decision="deny",
+            reason=f"{detail} — {tool_label}",
+            replacement=meta["replacement"],
+            matched=matched, mode=mode,
+            operator=actor, operator_role=role, target_class=tclass,
+        )
+
+    # ③ profile 配置（自身 / 他人）：platform-admin 放行 —— 谁 × 身份 × 文件 全程留痕
     if tclass == _TARGET_PROFILE_CONFIG and role == ROLE_PLATFORM_ADMIN:
         scope = "self" if owner == actor else f"other({owner})"
         return GuardResult(
@@ -798,35 +846,50 @@ def _self_modify_result(
                 f"platform-admin 放行 profile 配置 · platform-admin pass-through: {detail}"
                 f" [operator={actor} role={role} scope={scope} target={where}]"
             ),
-            matched=matched, flow_mode=flow,
+            matched=matched, mode=mode,
             operator=actor, operator_role=role, target_class=tclass,
         )
 
-    # ③ L2 共享技能：仍按 skill-admin / platform-admin 角色判 —— 保留审批闸门
+    # ④ L2 共享技能：仍按 skill-admin / platform-admin 角色判 —— 保留审批闸门
     #    （受信通道是 skill_publish 工具；工具层直写仍需人工确认）
     if tclass == _TARGET_SHARED_SKILLS and can_publish_skills(actor):
         return GuardResult(
             blocked=True, category="self_modify", decision="approval",
             reason=f"{detail} — {tool_label}",
             replacement=meta["replacement_shared_skills"],
-            matched=matched, flow_mode=flow,
+            matched=matched, mode=mode,
             operator=actor, operator_role=role, target_class=tclass,
         )
 
-    # ④ 框架 src / data / 其他保护目录：platform-admin → 审批（P0）；其他角色 → 拒绝
+    # ⑤ 档 1：开发者模式 ＋ 管理员 ⇒ 框架源码**免审批放行**（仍必留痕：
+    #    谁 × 什么身份（管理员＋开发者模式）× 改了哪个文件）
+    if tclass == _TARGET_FRAMEWORK and role == ROLE_PLATFORM_ADMIN and dev:
+        return GuardResult(
+            blocked=False, category="self_modify", decision="allow",
+            reason=(
+                f"开发者模式 ＋ 管理员放行框架源码 · developer-mode + platform-admin"
+                f" pass-through: {detail}"
+                f" [operator={actor} role={role} mode={mode}"
+                f" target_class={tclass} target={where}]"
+            ),
+            matched=matched, mode=mode,
+            operator=actor, operator_role=role, target_class=tclass,
+        )
+
+    # ⑥ 框架 src（生产模式）/ data / 其他保护目录：platform-admin → 审批（P0）；其他角色 → 拒绝
     if role == ROLE_PLATFORM_ADMIN:
         return GuardResult(
             blocked=True, category="self_modify", decision="approval",
             reason=f"{detail} — {tool_label}",
             replacement=meta["replacement_admin_approval"],
-            matched=matched, flow_mode=flow,
+            matched=matched, mode=mode,
             operator=actor, operator_role=role, target_class=tclass,
         )
     return GuardResult(
         blocked=True, category="self_modify", decision="deny",
         reason=f"{detail} — {tool_label}",
         replacement=meta["replacement"],
-        matched=matched, flow_mode=flow,
+        matched=matched, mode=mode,
         operator=actor, operator_role=role, target_class=tclass,
     )
 
@@ -1219,8 +1282,9 @@ def check_command(command: str) -> GuardResult:
     """检查 terminal 命令 · Check a terminal command.
 
     Returns GuardResult（blocked=False 表示放行）。命中绝对拦截（自服务/自进程/
-    机器级）直接 deny；自我修改按「身份 × 目标」判据（v2.2：flow_mode 仅审计
-    元数据，不再决定能否修改）；编码绕过解码后按内容分类。
+    机器级）直接 deny；自我修改按「身份 × 开发者模式 × 目标」判据（v2.5：
+    docs/security/developer-mode.md —— 旧 flow 机制已废弃，无并行判据）；
+    编码绕过解码后按内容分类。
     """
     if not command or not command.strip():
         return GuardResult()
@@ -1240,7 +1304,7 @@ def check_command(command: str) -> GuardResult:
                     reason=f"{meta['reason']}: {inner.reason}",
                     replacement=meta["replacement"],
                     matched=payload[:120],
-                    flow_mode=get_flow_mode().value,
+                    mode=_actor_mode(),
                 )
 
     # ── 2. 绝对拦截 · Absolute deny (fail-closed) ──
@@ -1250,7 +1314,7 @@ def check_command(command: str) -> GuardResult:
         return GuardResult(
             blocked=True, category="self_service", decision="deny",
             reason=meta["reason"], replacement=meta["replacement"].format(service=SelfIdentity.service()),
-            matched=svc_match.group(0), flow_mode=get_flow_mode().value,
+            matched=svc_match.group(0), mode=_actor_mode(),
         )
     proc_match = _process_pattern().search(command)
     if proc_match or _kill_targets_self(command):
@@ -1259,7 +1323,7 @@ def check_command(command: str) -> GuardResult:
             blocked=True, category="self_process", decision="deny",
             reason=meta["reason"], replacement=meta["replacement"],
             matched=proc_match.group(0) if proc_match else "kill self-pid",
-            flow_mode=get_flow_mode().value,
+            mode=_actor_mode(),
         )
     machine_match = _RE_MACHINE.search(command)
     if machine_match:
@@ -1267,7 +1331,7 @@ def check_command(command: str) -> GuardResult:
         return GuardResult(
             blocked=True, category="machine", decision="deny",
             reason=meta["reason"], replacement=meta["replacement"],
-            matched=machine_match.group(0), flow_mode=get_flow_mode().value,
+            matched=machine_match.group(0), mode=_actor_mode(),
         )
 
     # ── 2b. 命令通道绕过后门（v2.1）· CLI-bypass back door ──
@@ -1280,7 +1344,7 @@ def check_command(command: str) -> GuardResult:
         return GuardResult(
             blocked=True, category="cron_bypass", decision="deny",
             reason=meta["reason"], replacement=meta["replacement"],
-            matched=bypass, flow_mode=get_flow_mode().value,
+            matched=bypass, mode=_actor_mode(),
         )
 
     # ── 3. 自我修改（按「身份 × 目标」）· Self-modification (identity × target) ──
@@ -1295,10 +1359,11 @@ def check_command(command: str) -> GuardResult:
 def check_path(path: str, tool_name: str = "write") -> GuardResult:
     """检查文件写入路径 · Check a file write/patch target path.
 
-    v2.2 判据顺序：先**保护文件**（凭据 / 密钥 / 审计库 = 铁底线，全员 deny），再
-    **保护目录**（按「身份 × 目标」：profile 配置对 platform-admin 放行并留痕；
-    L2 共享技能按角色走审批；框架 src / data 等对 platform-admin 走审批）。
-    flow_mode 不再参与判定（仅审计元数据）。
+    v2.5 判据顺序：先**保护文件**（凭据 / 密钥 / 审计库 / 框架内置 SOUL = 铁底线，
+    全员 deny），再**保护目录**（按「身份 × 开发者模式 × 目标」：人格 SOUL 永不豁免
+    —— platform-admin 走审批；profile 配置对 platform-admin 放行并留痕；L2 共享技能
+    按角色走审批；框架 src × 开发者模式 ＋ platform-admin 免审批放行并留痕；
+    框架 src（生产模式）/ data 等对 platform-admin 走审批）。
     """
     if not path:
         return GuardResult()
@@ -1327,11 +1392,15 @@ def audit_db_path() -> str:
     )
 
 
-# v2.2 身份列（老库 ALTER 补齐）· Identity columns added in v2.2 (legacy DBs).
+# 老库补齐列（ALTER）· Columns added later (legacy DBs are back-filled here).
+# v2.2 身份列 + v2.5 `mode`（当时模式 production / developer）；
+# 旧列 `flow_mode`（已废弃的流程模式机制）只在**老库**里作为历史数据保留，
+# 新库不再建该列、代码也不再读写它（无并行判据 · v2.5）。
 _AUDIT_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("operator_profile", "TEXT NOT NULL DEFAULT ''"),
     ("operator_role", "TEXT NOT NULL DEFAULT ''"),
     ("target_class", "TEXT NOT NULL DEFAULT ''"),
+    ("mode", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -1345,7 +1414,7 @@ def _ensure_audit_schema(conn: sqlite3.Connection) -> None:
             category TEXT NOT NULL DEFAULT '',
             reason TEXT NOT NULL DEFAULT '',
             decision TEXT NOT NULL DEFAULT 'deny',
-            flow_mode TEXT NOT NULL DEFAULT 'forbidden',
+            mode TEXT NOT NULL DEFAULT '',
             matched TEXT DEFAULT '',
             operator_profile TEXT NOT NULL DEFAULT '',
             operator_role TEXT NOT NULL DEFAULT '',
@@ -1360,7 +1429,7 @@ def _ensure_audit_schema(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_audit_columns(conn: sqlite3.Connection) -> None:
-    """老库补齐 v2.2 身份列 · Add v2.2 identity columns to legacy audit DBs."""
+    """老库补齐后加列 · Add later columns to legacy audit DBs."""
     cols = {row[1] for row in conn.execute("PRAGMA table_info(self_guard_events)").fetchall()}
     for name, decl in _AUDIT_EXTRA_COLUMNS:
         if name not in cols:
@@ -1370,8 +1439,9 @@ def _ensure_audit_columns(conn: sqlite3.Connection) -> None:
 def _audit_insert(tool_name: str, target: str, result: GuardResult, decision: str) -> int:
     """写一条 self_guard_events · Insert one self_guard_events row.
 
-    记录完整审计上下文：谁（operator_profile）× 什么身份（operator_role）× 目标分类
-    （target_class）× 目标 × 原因 × 决策 × 当时 flow_mode。
+    记录完整审计上下文：谁（operator_profile）× 什么身份（operator_role）+
+    什么模式（mode：production / developer）× 目标分类（target_class）× 目标 ×
+    原因 × 决策。身份放行（如「开发者模式 ＋ 管理员」改框架源码）**必留痕**。
     """
     db_path = audit_db_path()
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -1380,7 +1450,7 @@ def _audit_insert(tool_name: str, target: str, result: GuardResult, decision: st
         _ensure_audit_schema(conn)
         cur = conn.execute(
             """INSERT INTO self_guard_events
-               (tool_name, target, category, reason, decision, flow_mode, matched,
+               (tool_name, target, category, reason, decision, mode, matched,
                 operator_profile, operator_role, target_class, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
@@ -1389,7 +1459,7 @@ def _audit_insert(tool_name: str, target: str, result: GuardResult, decision: st
                 result.category,
                 result.reason[:1000],
                 decision or result.decision,
-                result.flow_mode or get_flow_mode().value,
+                result.mode or _actor_mode(),
                 result.matched[:500],
                 result.operator,
                 result.operator_role,
@@ -1414,8 +1484,8 @@ def audit_block(tool_name: str, target: str, result: GuardResult) -> int:
 def audit_allow(tool_name: str, target: str, result: GuardResult) -> int:
     """记录一次「身份放行」事件 · Record an identity-granted pass-through.
 
-    管理员改配置必须留痕（否则「管理员改配置」成了无痕操作）：行内含
-    operator_profile / operator_role / target_class / target。
+    管理员改配置 / 开发者模式改框架源码必须留痕（否则「身份放行」成了无痕操作）：
+    行内含 operator_profile / operator_role / mode / target_class / target。
     """
     return _audit_insert(tool_name, target, result, "allow")
 
@@ -1450,7 +1520,7 @@ def list_events(limit: int = 50) -> list[dict]:
         conn.close()
 
 
-# ── 审批（DEVELOPMENT 模式）· Approval (DEVELOPMENT mode) ──────────
+# ── 审批（需明确授权的档）· Approval (the gated tiers) ──────────────
 
 # 引擎/适配器由 Gateway 启动时注入（对齐 story_delete 的 set_approval_deps 模式）
 _engine: Any = None
@@ -1487,7 +1557,10 @@ async def request_code_modify_approval(
     target: str,
     result: GuardResult,
 ) -> bool:
-    """触发 code.modify P0 审批（DEVELOPMENT 模式）· Request code.modify P0 approval.
+    """触发 code.modify P0 审批 · Request code.modify P0 approval.
+
+    触发条件：判据结论为 ``decision="approval"``（框架源码在生产模式 / 人格 SOUL /
+    其他保护对象的授权档）—— 与「当时处于什么流程」无关（旧 flow 机制已废弃）。
 
     Returns: 是否批准执行（拒绝/超时 → False，fail-closed）。
     """
@@ -1498,7 +1571,7 @@ async def request_code_modify_approval(
         return False
 
     chat_id = session_chat_id()
-    mode = result.flow_mode or get_flow_mode().value
+    mode = result.mode or _actor_mode()
     approved = False
     async with approval_guard(
         action="code.modify",
@@ -1509,7 +1582,7 @@ async def request_code_modify_approval(
         context={
             "tool": tool_name,
             "category": result.category,
-            "flow_mode": mode,
+            "mode": mode,
             "operator": result.operator,
             "operator_role": result.operator_role,
             "target_class": result.target_class,
@@ -1528,7 +1601,7 @@ async def request_code_modify_approval(
 def format_block_message(result: GuardResult, *, approved: bool = False) -> str:
     """构建返回给 LLM 的双语拦截提示 · Build bilingual block message for LLM.
 
-    v2.2：审批分支由 **decision（身份 × 目标判据的结论）** 决定，不再看 flow_mode。
+    v2.5：审批分支由 **decision（身份 × 开发者模式 × 目标判据的结论）** 决定。
     """
     meta = _CATEGORY_META.get(result.category, {})
     label = meta.get("label", result.category)
@@ -1562,12 +1635,13 @@ def summarize() -> dict[str, Any]:
     return {
         "operator": _actor,
         "operator_role": _role,
+        "developer_mode": _actor_developer_mode(),
+        "mode": _actor_mode(),                # v2.5：production / developer（唯一判据来源）
         "service": SelfIdentity.service(),
         "processes": SelfIdentity.processes(),
         "protected_dirs": SelfIdentity.protected_dirs(),
         "protected_files": SelfIdentity.protected_files(),
         "pid": SelfIdentity.current_pid(),
-        "flow_mode": get_flow_mode().value,   # v2.2 起仅审计元数据 · audit metadata only
         "engine_configured": _engine is not None,
         "adapter_configured": _adapter is not None,
     }

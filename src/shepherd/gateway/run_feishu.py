@@ -809,15 +809,14 @@ story_archive_set_approval_deps(approval_engine, feishu_approval_adapter)
 # Wire up project_create 审批依赖（§13 裁定 2：智能体建项目需人类授权）·
 # Inject approval deps for project creation（同一条链路：无通道 ⇒ 工具内即时拒绝）
 project_set_approval_deps(approval_engine, feishu_approval_adapter)
-# Wire up SelfGuard 审批依赖 + 流程模式 · Inject SelfGuard approval deps (docs/security/self-guard.md)
-from shepherd.security.self_guard import set_approval_deps as self_guard_set_approval_deps, set_flow_mode as self_guard_set_flow_mode
+# Wire up SelfGuard 审批依赖 · Inject SelfGuard approval deps (docs/security/self-guard.md)
+from shepherd.security.self_guard import set_approval_deps as self_guard_set_approval_deps
 self_guard_set_approval_deps(approval_engine, feishu_approval_adapter)
 
-# 全局默认流程模式 · Global default flow mode（环境变量 SHEPHERD_FLOW_MODE，kanban worker 等显式指定）
-# 每个消息处理时再根据 Flow Enforcer 命中结果细化（coding-flow → DEVELOPMENT）
-self_guard_set_flow_mode(
-    os.environ.get("SHEPHERD_FLOW_MODE", "business")
-)
+# ⚠️ 自我防护模式不再在这里注入 · Guard mode is NOT wired here anymore（v2.5）
+# 「是否开发者」由 profile.yaml 顶层 developer_mode 显式开关决定（roles 层现读现取），
+# 与流程命中、环境变量、运行时上下文一律无关 —— docs/security/developer-mode.md §2.2
+# 旧的 SHEPHERD_FLOW_MODE 全局默认与逐消息 coding-flow 推断已废弃移除。
 
 enforcer = FlowEnforcer()
 _workspace_path = get_workspace_path(PROFILE)
@@ -3572,16 +3571,13 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     # docs/design/flow-engine.md §触发（弱 pattern 与动作指令闸门）
     run_flow_matches = _drop_action_instruction_matches(run_flow_matches, text)
 
-    # ── SelfGuard 流程模式 + 会话上下文（docs/security/self-guard.md）──
-    # coding-flow/create-flow（开发/新增流程）→ DEVELOPMENT（改框架代码需 code.modify P0 审批）
-    # 其他流程（bug-fix/test/ops/业务）→ BUSINESS（改框架代码直接拒绝）
-    # 环境变量 SHEPHERD_FLOW_MODE 优先级最高（kanban worker / systemd 显式指定）
-    from shepherd.security.self_guard import (
-        determine_flow_mode as sg_determine_flow_mode,
-        set_flow_mode as sg_set_flow_mode,
-        set_session as sg_set_session,
-    )
-    sg_set_flow_mode(sg_determine_flow_mode([fm.rule.target for fm in run_flow_matches]))
+    # ── SelfGuard 会话上下文 · SelfGuard session context（docs/security/self-guard.md）──
+    # ⚠️ 这里**不再**按流程推算自我防护模式（v2.5 已废弃该机制）：豁免与否只看
+    #    profile.yaml 顶层 developer_mode 显式开关 × role 字段（判据唯一真源：
+    #    docs/security/developer-mode.md §二/§三）。流程命中只影响 Story 与流程指令注入，
+    #    与「能不能改框架源码」无关（无并行判据）。
+    from shepherd.security.self_guard import set_session as sg_set_session
+
     sg_set_session(chat_id, PROFILE)
 
     # 自动创建 Flow Story：命中的流程型 RUN_FLOW → 自动建 Story（ops-flow 可达，不只 coding-flow）
