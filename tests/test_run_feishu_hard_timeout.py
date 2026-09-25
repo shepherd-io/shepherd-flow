@@ -34,6 +34,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import concurrent.futures
+import contextvars
 import threading
 import time
 from pathlib import Path
@@ -116,6 +117,7 @@ def _namespace(*, run_async_override=None) -> dict:
     ns: dict = {
         "asyncio": asyncio,
         "concurrent": concurrent,
+        "contextvars": contextvars,   # _run_async 用它把会话上下文交给执行线程（Flute-10）
         "threading": threading,
         "time": time,
         "print": print,
