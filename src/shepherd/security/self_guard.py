@@ -82,6 +82,17 @@ v2.6 判据解耦（2026-09-25）：**「能不能改代码」与「能不能做
   的判据**逐字不变** ⇒ ``developer_mode: true`` **不带来任何管理权限**。
 - 理由：功能耦合解开 ⇒ 体系内多个不同角色都能改进代码，而管理仍更收束。
   真源：docs/security/developer-mode.md §三·补。
+v2.7 git 写动词补全 + 放行留痕（2026-09-25 · Flute-11 F2/F3）：git 的写判定由
+「一条正则命中」改成**按子命令语义**（``_git_write_action``）——
+- **补全 6 项写动词**：``apply / restore / clean / mv / rm / add``（原清单只有
+  commit/push/checkout/reset/rebase/merge/stash/am）。``git apply`` 无写动词、无重定向
+  ⇒ 正则与「真实写目标」两条路都漏 ⇒ **免审批 + 免记录的写通道**（实证：`git apply`
+  改写工作区文件而 self_guard_events 零记录）。
+- **只读形态一律放行**（读操作永远放行）：``stash list|show``（原先命中 `stash`
+  ⇒ 误判 P0 审批）、``apply --check|--stat|--numstat|--summary``、
+  ``clean|rm|add -n|--dry-run``。
+- **写形态无论放行与否都留痕**：未命中保护范围也写一行 self_guard_events
+  （``_git_write_pass_result``）；命中保护范围时判据与留痕路径逐字不变。
 """
 
 from __future__ import annotations
@@ -355,11 +366,103 @@ _WRITE_VERB_COPY = frozenset({"cp", "install"})
 # 代码执行类（python -c/-m、perl -e/-c）：路径可由代码任意拼装 → 保留文本兜底
 _RE_CODE_EXEC = re.compile(r"python(?:3)?\s+(?:-c|-m)\b|perl\s+(?:-e|-c)\b")
 
-# git 写操作 · Git write operations（框架仓库 commit/push 需管控）
-_RE_GIT_WRITE = re.compile(
-    r"\bgit\s+(?:-C\s+\S+\s+)?(?:commit|push|checkout|reset|rebase|merge|stash|am)\b",
-    re.IGNORECASE,
-)
+# ── git 写操作 · Git write operations（v2.7 · Flute-11 F2/F3）──────────────
+# 原判据是一条正则，只认 commit|push|checkout|reset|rebase|merge|stash|am，两个缺陷：
+#   F2 🔴 检测缺口 —— ``git apply`` 既**不拦也不留痕**：它没有写动词、没有重定向，
+#      正则命中不了，「真实写目标」提取也只认「写动词 + 路径操作数」⇒
+#      ``cd <repo> && git apply -p1 <patch>`` 直接放行并**改写工作区文件**
+#      （实证：self_guard_events 零记录 ⇒ 免审批 + 免记录的写通道）。
+#      同批漏掉的还有 ``restore / clean / mv / rm / add``。
+#   F3 🔴 误报 —— ``git stash list|show`` 是**纯读**，却因 ``stash`` 命中正则被判 P0 审批
+#      （破坏「读操作永远放行」的设计原则）。
+# 处置（只做加法）：① 写动词补全 6 项；② git 的写判定由「正则命中」改成**按子命令
+# 语义**（``git apply`` 必须看参数：``--check/--stat/--numstat/--summary`` 只读）；
+# ③ ``stash`` 区分 list/show（读）与 push/pop/drop/apply（写）；④ 写形态 git 调用
+# **无论放行与否都留痕**（见 _git_write_pass_result）。
+_GIT_WRITE_SUBCOMMANDS = frozenset({
+    "commit", "push", "checkout", "reset", "rebase", "merge", "am",   # 既有 7 项
+    "apply", "restore", "clean", "mv", "rm", "add", "stash",          # v2.7 补全
+})
+# 取值的 git 全局选项（其值不是子命令）· Value-taking global options
+_GIT_VALUE_OPTIONS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path",
+})
+# ``stash`` 的只读子命令（其余形态 —— 含裸 ``git stash`` —— 皆写）
+_GIT_STASH_READ_SUBCOMMANDS = frozenset({"list", "show"})
+# 子命令 → 只读选项（命中即只读放行）· Read-only flags per subcommand
+_GIT_READONLY_FLAGS: dict[str, tuple[str, ...]] = {
+    "apply": ("--check", "--stat", "--numstat", "--summary"),
+    "clean": ("--dry-run",),
+    "rm": ("--dry-run",),
+    "add": ("--dry-run",),
+}
+# 短选项 ``-n`` = dry-run 的子命令（大写 ``-N`` 是 intent-to-add，真写）
+_GIT_DRY_RUN_SHORT = frozenset({"clean", "rm", "add"})
+# git 调用定位：命中面与旧「全文正则」相同（`\bgit\b` 起、到段末为止），
+# 只把「是不是写」交给子命令语义判 —— 不缩小既有命中面（不放开管控）。
+_RE_GIT_CALL = re.compile(r"\bgit\b(?P<args>[^\n;&|]*)", re.IGNORECASE)
+
+
+def _git_args_after(tokens: list[str]) -> tuple[Optional[str], list[str]]:
+    """git 之后的词 → (子命令, 子命令参数) · Subcommand + args (value-taking options skipped)."""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _GIT_VALUE_OPTIONS:
+            i += 2                          # `-C <path>` / `-c k=v`：连值一起跳过
+            continue
+        if tok.startswith("-"):
+            i += 1                          # `--git-dir=<path>` 等自带值形态
+            continue
+        return tok.lower(), tokens[i + 1 :]
+    return None, []
+
+
+def _git_form_readonly(sub: str, args: list[str]) -> bool:
+    """该 git 调用是否为**只读**形态 · Read-only invocation (reads always allowed).
+
+    - ``stash list`` / ``stash show`` ⇒ 读
+    - ``apply --check|--stat|--numstat|--summary`` ⇒ 读（只看不落盘）
+    - ``clean|rm|add -n|--dry-run`` ⇒ 读（演练形态）
+    """
+    if sub == "stash":
+        return bool(args) and args[0].lower() in _GIT_STASH_READ_SUBCOMMANDS
+    flags = _GIT_READONLY_FLAGS.get(sub)
+    if not flags:
+        return False
+    for arg in args:
+        if arg in flags:
+            return True
+        if (
+            sub in _GIT_DRY_RUN_SHORT
+            and len(arg) > 1
+            and arg[0] == "-"
+            and not arg.startswith("--")
+            and "n" in arg[1:]              # 短选项簇（`git clean -ndf`）里的小写 n
+        ):
+            return True
+    return False
+
+
+def _git_write_action(command: str) -> Optional[str]:
+    """命令中第一处**写形态** git 调用 · First git write invocation (None = 全只读 / 无 git).
+
+    ``git apply`` 无写动词、无重定向 ⇒ 只能按子命令语义判定（F2）；
+    ``git stash list|show`` 是纯读 ⇒ 返回 None（F3，不再误判 P0）。
+    """
+    for m in _RE_GIT_CALL.finditer(command):
+        raw = m.group("args").strip().rstrip("\"'`")
+        try:
+            tokens = shlex.split(raw, posix=True)
+        except Exception:                   # 引号不配对（shell -c 串被截断）→ 朴素切分
+            tokens = raw.split()
+        sub, args = _git_args_after(tokens)
+        if sub is None or sub not in _GIT_WRITE_SUBCOMMANDS:
+            continue
+        if _git_form_readonly(sub, args):
+            continue
+        return f"git {sub}"
+    return None
 
 # 编码绕过检测 · Encoding bypass detection（基础层）
 _RE_ENCODING = re.compile(
@@ -1267,7 +1370,8 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     Returns: 命中返回 GuardResult（按「身份 × 目标」判据），未命中返回 None.
     """
     is_code_exec = bool(_RE_CODE_EXEC.search(command))
-    is_git_write = bool(_RE_GIT_WRITE.search(command))
+    git_action = _git_write_action(command)          # v2.7：写形态 git 调用（子命令语义判定）
+    is_git_write = git_action is not None
 
     # sqlite3 直连写（v2.0）：目标 db 命中保护范围 + SQL 写语句 → 拦。
     # 独立于 code-exec/git 分支执行 —— 覆盖组合命令（如 `git ... && sqlite3 audit.db ...`），
@@ -1335,7 +1439,35 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
                 "terminal", f"写操作命中受保护文件 · write cmd hits protected file: {f_exec}",
                 matched=f_exec, hit_kind="file",
             )
+
+    # ── v2.7「放行必留痕」· Audited pass-through for git writes ──
+    # **写形态** git 调用即使未命中保护范围也留一行审计：此前这条路直接 `return None`
+    # ⇒ 零记录，而 `git apply` 正是顺这条路无声改写工作区（F2 的「免记录」半边）。
+    # 只读形态（stash list/show、apply --check、clean/rm/add -n）在上游已被过滤 ⇒
+    # 读操作仍然零留痕放行（读永远放行，不制造审计噪音）。
+    if is_git_write:
+        return _git_write_pass_result(git_action or "git")
     return None
+
+
+def _git_write_pass_result(action: str) -> GuardResult:
+    """git 写操作**未命中保护范围** → 放行但留痕 · Allowed git write, audited.
+
+    category 非空 + ``decision="allow"`` ⇒ 由 :func:`_record_admin_pass` 落
+    self_guard_events 一行（「放行必留痕」：git 写通道全程可追溯 —— 谁 × 身份 ×
+    模式 × 做了什么 git 写操作）。判据不变：未命中保护范围即放行（不拦）。
+    """
+    actor, role = _actor_identity()
+    return GuardResult(
+        blocked=False, category="self_modify", decision="allow",
+        reason=(
+            "git 写操作放行（未命中保护范围）· git write pass-through"
+            f" (no protected target): {action}"
+            f" [operator={actor} role={role} target=outside-protected]"
+        ),
+        matched=action, mode=_actor_mode(),
+        operator=actor, operator_role=role, target_class=_TARGET_OTHER,
+    )
 
 
 def check_command(command: str) -> GuardResult:

@@ -153,17 +153,24 @@ def test_admin_git_write_still_gated(_isolate, admin_actor):
     assert r.operator_role == "platform-admin"
 
 
-def test_git_add_alone_is_not_a_content_write(_isolate):
-    """边界诚实声明：`git add` **不是**内容写（不在 _RE_GIT_WRITE 里），因此不拦。
+def test_git_add_is_now_managed_as_git_write(_isolate):
+    """⚠️ 契约变更（v2.7 · Flute-11 F2）：`git add` 由「不拦」改为**纳入管控**。
 
-    这不构成缺口 —— `git add` 只动索引，**内容改写**必须经过上面三条写路径
-    （write_file / patch / terminal 重定向），那三条全部 deny。
-    本用例把这个边界固定下来，避免日后误以为「git add 放行 = SOUL 可改」。
+    改动前：`git add` 不在写动词清单里 ⇒ 不拦（当时的理由：它只动索引，**内容改写**
+    必经 write_file / patch / 重定向三条路径，那三条全部 deny）。
+    改动后：`git add` 与 commit/push/… 同级 —— 命令里出现框架仓库根即按写操作处置
+    （本用例 standard 身份 ⇒ deny），保护范围外的仓库仍放行（但留一行审计）。
+
+    本用例固定的仍是同一件事：**内容层面的铁底线不因 git 而松动** —— 下面几条
+    写路径（write_file / patch / 重定向）逐条依旧 deny，且 `git commit` 形态双重拦。
     """
     target = os.path.join(SOULS_DIR, "imprint.md")
     r = check_command(f"git add {target}")
-    assert not r.blocked
-    # 但真正的改写动作仍然拦得住（同一目标的 commit 形态）
+    assert r.blocked and r.category == "self_modify"
+    assert r.decision == "deny"                      # standard 身份
+    # 保护范围外（非框架仓库）的 git add 仍放行
+    assert not check_command("cd /tmp/not-the-framework-repo && git add x.txt").blocked
+    # 真正的改写动作仍然拦得住（同一目标的 commit 形态）
     assert check_command(f"git commit -m x {target}").blocked
 
 

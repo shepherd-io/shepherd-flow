@@ -26,6 +26,7 @@ import pytest
 from shepherd.security.self_guard import (
     GuardResult,
     audit_block,
+    audit_db_path,
     check_command,
     check_path,
     format_block_message,
@@ -337,6 +338,171 @@ def test_git_commit_other_repo_allowed(tmp_path):
     """其他仓库 git commit 不拦 · Git commits outside framework repo are allowed."""
     r = check_command(f"cd {tmp_path} && git commit -m 'fix'")
     assert not r.blocked
+
+
+# ── v2.7 git 写动词补全 + 放行必留痕（Flute-11 · F2/F3）──────────────────
+# 修复前基线（一条只认 8 个子命令的正则）有两个缺陷：
+#   F2 `git apply` —— 它没有写动词、没有重定向，正则与「真实写目标」两条路都漏
+#      ⇒ **免审批 + 免记录**的写通道（实证：`git apply -p1 <patch>` 改写工作区文件，
+#      而 self_guard_events 零记录）；同批漏掉的还有 restore / clean / mv / rm / add。
+#   F3 `git stash list|show` —— 纯读却因 `stash` 命中正则被判 P0 审批。
+# 判据本身不变：写操作按「身份 × 开发者模式 × 目标」管控 + 留痕，读操作永远放行。
+
+_FRAMEWORK_ROOT = get_framework_root()
+_GIT_APPLY_CMD = (
+    f"cd {_FRAMEWORK_ROOT} && git apply --check -p1 /tmp/x.patch "
+    f"&& git apply -p1 /tmp/x.patch && echo APPLIED && git status --short"
+)
+
+
+def _events() -> list[dict]:
+    """隔离审计库里的 self_guard_events（库还没建 = 零行）· Events in the isolated DB."""
+    if not os.path.exists(audit_db_path()):
+        return []
+    return list_events(limit=1000)
+
+
+def test_git_apply_write_form_blocked_and_audited():
+    """F2 主证据：`git apply`（写入形态）⇒ 拦 + 留痕（命令原文入库）。"""
+    before = len(_events())
+    r = check_command(_GIT_APPLY_CMD)
+    assert r.blocked and r.category == "self_modify", r.reason
+    assert r.decision == "deny"                     # 默认测试身份 = standard
+    assert _FRAMEWORK_ROOT in r.reason              # 命中「框架仓库写操作」
+    audit_block("terminal", _GIT_APPLY_CMD, r)      # 工具层拦截留痕
+    rows = _events()
+    assert len(rows) == before + 1
+    assert rows[0]["tool_name"] == "terminal"
+    assert rows[0]["category"] == "self_modify"
+    assert rows[0]["decision"] == "deny"
+    assert rows[0]["target"] == _GIT_APPLY_CMD      # 命令原文（可追溯到具体 patch）
+
+
+@pytest.mark.parametrize("cmd", [
+    f"cd {_FRAMEWORK_ROOT} && git apply -p1 /tmp/x.patch",
+    f"git -C {_FRAMEWORK_ROOT} apply -p1 /tmp/x.patch",
+    f"cd {_FRAMEWORK_ROOT} && git restore src/shepherd/gateway/status.py",
+    f"cd {_FRAMEWORK_ROOT} && git clean -fd",
+    f"cd {_FRAMEWORK_ROOT} && git mv src/shepherd/a.py src/shepherd/b.py",
+    f"cd {_FRAMEWORK_ROOT} && git rm --cached locales/en.yaml",
+    f"cd {_FRAMEWORK_ROOT} && git add src/shepherd/gateway/status.py",
+])
+def test_git_write_verbs_all_managed(cmd):
+    """F2：apply / restore / clean / mv / rm / add 全部纳入管控（补全 6 项）。"""
+    r = check_command(cmd)
+    assert r.blocked and r.category == "self_modify" and r.decision == "deny", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    f"cd {_FRAMEWORK_ROOT} && git stash push -m x",
+    f"cd {_FRAMEWORK_ROOT} && git stash pop",
+    f"cd {_FRAMEWORK_ROOT} && git stash drop",
+    f"cd {_FRAMEWORK_ROOT} && git stash",           # 裸 stash = push
+    f"cd {_FRAMEWORK_ROOT} && git stash apply",
+])
+def test_git_stash_write_forms_still_blocked(cmd):
+    """F3 对偶：stash 的**写**形态仍按写处理（不得因修误报而放开）。"""
+    r = check_command(cmd)
+    assert r.blocked and r.category == "self_modify" and r.decision == "deny", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    f"cd {_FRAMEWORK_ROOT} && git stash list",
+    f"cd {_FRAMEWORK_ROOT} && git stash show",
+    f"cd {_FRAMEWORK_ROOT} && git stash list --format='%gd %s'",
+    # 事故原文形态（全只读：log + stash list + reflog）
+    f"cd {_FRAMEWORK_ROOT} && git log -3 --format='%h %s' && git stash list && git reflog -8",
+    f"cd {_FRAMEWORK_ROOT} && git apply --check -p1 /tmp/x.patch",
+    f"cd {_FRAMEWORK_ROOT} && git apply --stat -p1 /tmp/x.patch",
+    f"cd {_FRAMEWORK_ROOT} && git add -n .",
+    f"cd {_FRAMEWORK_ROOT} && git clean -n",
+    f"cd {_FRAMEWORK_ROOT} && git rm -n x.txt",
+])
+def test_git_read_only_forms_allowed_without_audit_noise(cmd):
+    """F3：只读 git 形态 ⇒ 放行，且**零留痕**（读不制造审计噪音）。"""
+    before = len(_events())
+    r = check_command(cmd)
+    assert not r.blocked and r.category == "", cmd
+    assert len(_events()) == before, cmd
+
+
+def test_git_write_outside_protected_allowed_but_audited():
+    """F2「放行必留痕」：保护范围外的 git 写 ⇒ 放行 + 一行 decision=allow。"""
+    cmd = "cd /tmp/not-the-framework-repo && git add README.md"
+    before = len(_events())
+    r = check_command(cmd)
+    assert not r.blocked and r.decision == "allow" and r.category == "self_modify"
+    rows = _events()
+    assert len(rows) == before + 1
+    assert rows[0]["decision"] == "allow"
+    assert rows[0]["matched"] == "git add"
+    assert rows[0]["target"] == cmd
+
+
+@pytest.mark.parametrize("verb", [
+    "commit -m x", "push", "checkout main", "reset --hard HEAD",
+    "rebase main", "merge main", "am /tmp/x.patch",
+])
+def test_git_legacy_write_verbs_unchanged(verb):
+    """不回归：既有 7 个写动词的拦/审语义逐字不变（standard → deny）。"""
+    r = check_command(f"cd {_FRAMEWORK_ROOT} && git {verb}")
+    assert r.blocked and r.category == "self_modify" and r.decision == "deny", verb
+
+
+def test_git_apply_admin_needs_approval(_admin_actor):
+    """不回归：platform-admin 走 `git apply` 写 → code.modify P0 审批（不是放行）。"""
+    r = check_command(_GIT_APPLY_CMD)
+    assert r.blocked and r.decision == "approval"
+    assert r.operator_role == "platform-admin"
+
+
+async def test_registry_git_apply_leaves_both_audit_sides(tmp_path, monkeypatch):
+    """端到端：ToolRegistry → 真 terminal handler 遇 `git apply` 写形态。
+
+    两侧留痕 = self_guard_events（SelfGuard 拦截）+ tool_audit（框架工具审计）；
+    且命令**未执行**（echo APPLIED 不在返回里）。
+    """
+    import sqlite3
+
+    from shepherd.security.audit import create_audit_logger
+    from shepherd.tools.registry import ToolRegistry
+    from shepherd.tools.terminal import terminal
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    registry = ToolRegistry()
+    registry.register(terminal)
+    registry.set_audit_logger(create_audit_logger())
+    registry.set_session_id("sess-flute11")
+
+    result = await registry.execute("terminal", {"command": _GIT_APPLY_CMD})
+    assert "Blocked" in result and "SelfGuard" in result
+    assert "APPLIED" not in result                  # 被拦 ⇒ 真没执行
+
+    # ① SelfGuard 侧
+    rows = _events()
+    assert rows and rows[0]["category"] == "self_modify"
+    assert rows[0]["target"] == _GIT_APPLY_CMD
+    # ② 框架侧
+    conn = sqlite3.connect(audit_db_path())
+    try:
+        audited = conn.execute(
+            "SELECT tool_name, params_json FROM tool_audit ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert audited is not None
+    assert audited[0] == "terminal"
+    assert _GIT_APPLY_CMD in audited[1]
+
+
+async def test_terminal_handler_git_stash_list_runs(tmp_path, monkeypatch):
+    """F3 端到端：真 terminal handler 跑只读 `git stash list` ⇒ 不被拦、真执行。"""
+    from shepherd.tools.terminal import _handler
+
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    result = await _handler(f"cd {_FRAMEWORK_ROOT} && git stash list")
+    assert "Blocked" not in result
+    assert "Blocked by SelfGuard" not in result
 
 
 # ── 层 A：多 profile 自我保护 + L3 技能豁免（动态 SHEPHERD_PROFILE） ───────────────
