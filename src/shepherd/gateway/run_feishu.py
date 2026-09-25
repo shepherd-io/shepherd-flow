@@ -101,6 +101,7 @@ from shepherd.gateway.core import (
 from shepherd.gateway.status import StatusReporter
 from shepherd.gateway.commands import render_help as _render_help
 from shepherd.gateway.status import set_framework_event_sink
+from shepherd.gateway.status import notify_tool_group_break, set_tool_group_break_sink
 from shepherd.memory_backend import ImprintBackend
 from shepherd.context.builder import ContextBuilder
 from shepherd.gateway.tool_use_enforcer import ToolUseEnforcer
@@ -982,9 +983,22 @@ _report_card_set_sinks(
 )
 # 投递层需要两件**只有这里知道**的事实：按哪个 profile 读开关、文案怎么渲染
 # （卡片文案走 locales ⇒ 语言与出站一致；不硬编码在代码里）。
-_DELIVERY_ENGINE.configure(agent=PROFILE, translator=reporter.locales.t)
+# ➕ 第三件：**出站事实回传** —— 每投出一条消息就通知状态层封组（工具组按「中断
+#    事件」分隔：回复正文 / 框架事件 / 独立进度提示都会断开当前工具组）。复用
+#    ``set_framework_event_sink`` 的轻量回调模式；摘除 = 传 ``None``（分组消失，
+#    消息照发 —— 体验增强，不是通路前提）。
+set_tool_group_break_sink(reporter.break_tool_group)
+_DELIVERY_ENGINE.configure(
+    agent=PROFILE,
+    translator=reporter.locales.t,
+    on_delivered=notify_tool_group_break,
+)
 try:
-    gateway.delivery.configure(agent=PROFILE, translator=reporter.locales.t)
+    gateway.delivery.configure(
+        agent=PROFILE,
+        translator=reporter.locales.t,
+        on_delivered=notify_tool_group_break,
+    )
 except Exception as exc:  # noqa: BLE001 - 接线失败 ⇒ 卡片层回落（接续不受影响）
     print(f"[delivery] ⚠️ 投递层卡片接线失败（回落接线前形态）: {exc}", flush=True)
 

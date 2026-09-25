@@ -39,7 +39,7 @@ import pytest
 import shepherd.flow.db as flow_db
 from shepherd.gateway import outbound_identity as OI
 from shepherd.gateway import system_message_log as SML
-from shepherd.gateway.delivery import KIND_RESPONSE, DeliveryEngine
+from shepherd.gateway.delivery import KIND_RESPONSE, KIND_TOOL_PROGRESS, DeliveryEngine
 from shepherd.migration_runner import MigrationRunner
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -473,3 +473,54 @@ class TestUnwiredFallsBackToLegacy:
             tool.set_delivery_sink(None)
         assert result == "Error sending message: code=230001 invalid receive_id"
         print(f"\n[实测] 失败文案：{result}")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 工具组封组信号：投递点回传「某条消息已投出」这一**事实**（设计 §2.8.2 ③）
+# ══════════════════════════════════════════════════════════════════════
+
+class TestToolGroupBreakSignal:
+    """投递层只回传事实（``kind`` / ``target``），**不解释**用途 —— 状态层据此封组.
+
+    「聊天里出现了一条独立的消息」本身就是中断事件 ⇒ 工具组分段（组内演进、
+    组间分隔）。钩子是**体验增强**：不得成为投递通路的新故障点。
+    """
+
+    def test_delivery_reports_kind_and_target(self, env, feishu_egress):
+        """每条投递完成 ⇒ 回传 ``(kind, target)``（心跳 / 回复正文都算）."""
+        adapter, captured = feishu_egress
+        seen: list[tuple[str, str]] = []
+        engine = DeliveryEngine(on_delivered=lambda kind, target: seen.append((kind, target)))
+
+        asyncio.run(engine.deliver(adapter, GW_CHAT, "正文", kind=KIND_RESPONSE))
+        asyncio.run(engine.deliver(adapter, GW_CHAT, "⏳ 处理中…", kind=KIND_TOOL_PROGRESS))
+
+        assert seen == [(KIND_RESPONSE, GW_CHAT), (KIND_TOOL_PROGRESS, GW_CHAT)]
+        assert len(captured) == 2, "回传不得改变投递次数"
+
+    def test_configure_injects_and_can_be_removed(self, env, feishu_egress):
+        """``configure`` 按需注入；摘除（置 ``None``）⇒ 不再回传，**消息照发**."""
+        adapter, captured = feishu_egress
+        seen: list[tuple[str, str]] = []
+        engine = DeliveryEngine()
+        engine.configure(on_delivered=lambda kind, target: seen.append((kind, target)))
+        asyncio.run(engine.deliver(adapter, GW_CHAT, "正文", kind=KIND_RESPONSE))
+        assert seen == [(KIND_RESPONSE, GW_CHAT)]
+
+        engine.on_delivered = None
+        asyncio.run(engine.deliver(adapter, GW_CHAT, "正文2", kind=KIND_RESPONSE))
+        assert seen == [(KIND_RESPONSE, GW_CHAT)], "摘除后不得再回传（可摘除性）"
+        assert len(captured) == 2, "摘除钩子不影响投递"
+
+    def test_sink_exception_never_breaks_delivery(self, env, feishu_egress):
+        """钩子抛异常 ⇒ 静默（分组是增强，绝不能反噬投递）."""
+        adapter, captured = feishu_egress
+
+        def _boom(kind: str, target: str) -> None:
+            raise RuntimeError("sink boom")
+
+        engine = DeliveryEngine(on_delivered=_boom)
+        results = asyncio.run(engine.deliver(adapter, GW_CHAT, "正文", kind=KIND_RESPONSE))
+
+        assert results, "投递结果必须照旧返回"
+        assert len(captured) == 1, "消息照发 —— 钩子不是投递通路的前提"

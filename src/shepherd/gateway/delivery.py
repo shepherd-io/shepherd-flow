@@ -214,6 +214,7 @@ class DeliveryEngine:
         *,
         agent: str = "",
         translator: Optional[Callable[..., str]] = None,
+        on_delivered: Optional[Callable[[str, str], None]] = None,
     ):
         self.max_len = max_len
         self.max_retries = max_retries
@@ -225,12 +226,18 @@ class DeliveryEngine:
         #: 卡片文案渲染函数（``LocaleManager.t`` 同形）—— **由网关注入**：
         #: 拿不到 ⇒ 不卡片化（回落接线前形态），绝不硬编码文案在代码里。
         self.translator: Optional[Callable[..., str]] = translator
+        #: 出站**事实**回传钩子 ``on_delivered(kind, target)`` —— 由调用方注入。
+        #: 语义 = 「某条消息已按 ``kind`` 投出」这一**事实**（本层不解释它的用途：
+        #: 状态层据此把工具组封组 —— 「聊天里出现了一条独立消息」就是中断事件）。
+        #: 钩子异常**一律吞掉**：分组是体验增强，不得成为投递通路的新故障点。
+        self.on_delivered: Optional[Callable[[str, str], None]] = on_delivered
 
     def configure(
         self,
         *,
         agent: Optional[str] = None,
         translator: Optional[Callable[..., str]] = None,
+        on_delivered: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         """启动接线：注入 profile 与渲染函数 · Wire profile + translator.
 
@@ -241,6 +248,8 @@ class DeliveryEngine:
             self.agent = (agent or "").strip()
         if translator is not None:
             self.translator = translator
+        if on_delivered is not None:
+            self.on_delivered = on_delivered
 
     async def deliver(
         self,
@@ -394,7 +403,23 @@ class DeliveryEngine:
             skip_reason=card_skip_reason,
         )
         self._note_system_message(adapter, target, kind, content, results)
+        self._notify_delivered(kind, target)
         return results
+
+    def _notify_delivered(self, kind: str, target: str) -> None:
+        """回传出站**事实**（钩子异常静默）· Report "a message was delivered".
+
+        钩子由网关按需注入（状态层据此把工具组封组：聊天里出现一条独立消息 =
+        那个工具组该分段了）。**投递已完成**才回传 —— 语义是「用户看得见了」，
+        不是「我们尝试过」。钩子炸了 ⇒ 静默（分组不得反噬投递）。
+        """
+        hook = self.on_delivered
+        if hook is None:
+            return
+        try:
+            hook(kind, target)
+        except Exception:
+            logger.warning("DeliveryEngine: on_delivered hook failed", exc_info=True)
 
     def _note_card_send(
         self,

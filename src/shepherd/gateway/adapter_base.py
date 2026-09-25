@@ -221,11 +221,17 @@ class PlatformAdapter(ABC):
 
     def send_text_sync(
         self, target: str, text: str, *, form: str = CONTENT_PLAIN
-    ) -> None:
+    ) -> "SendResult":
         """文本形态（**同步上下文**，如状态上报）· Sync text form.
 
         在独立线程里自建事件循环 —— 任何上下文（同步回调 / 异步处理器）都可调用
         （与 :meth:`FeishuAdapter.send_message_sync` 同一实现策略）。
+
+        Returns:
+            平台的 ``SendResult``（含 ``message_id``）—— **调用方需要消息句柄时
+            据此继续编辑**（工具组「一条消息、内容演进」）。
+            拿不到（旧实现无返回值 / 平台不返回 id）⇒ 空 ``SendResult``
+            ⇒ 调用方按「无句柄」处理（回落逐条发），**不假装成功**。
         """
         import concurrent.futures
 
@@ -233,7 +239,36 @@ class PlatformAdapter(ABC):
             return asyncio.run(self.send_text(target, text, form=form))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(_run).result(timeout=15)
+            result = pool.submit(_run).result(timeout=15)
+        return result if isinstance(result, SendResult) else SendResult(success=bool(result))
+
+    # ── 消息编辑（**可选能力**）· Message editing（capability-probed）───────
+    # 设计 docs/design/ack-and-status.md §2.8.2 ②：「编辑能力属于**平台适配器**」，
+    # 沿用 §2.2「方法存在即启用」的既有惯例 —— 基类默认**不支持**（返回 ``False``），
+    # 子类覆写 ⇒ 状态层走「一条消息、内容演进」；未覆写 ⇒ 逐条发（形态不退化）。
+    # 上层只说意图（改这条消息），**平台怎么改是适配器的事**。
+
+    def edit_message(
+        self, message_id: str, content: str, *, msg_type: str = "text"
+    ) -> bool:
+        """编辑既有消息 · Edit an already-sent message.
+
+        Args:
+            message_id: 平台消息句柄（发送时返回的那个）。
+            content: 编辑后的**完整**内容（不是增量）。
+            msg_type: 内容形态（``text`` / ``markdown`` …），须与平台消息类型匹配。
+
+        Returns:
+            ``True`` = 已就地编辑；``False`` = 平台不支持或编辑失败
+            ⇒ **调用方须降级**（宁可条数回到逐条，也不静默丢内容）。
+        """
+        return False
+
+    #: 平台对**单条消息**的编辑次数上限（``0`` = 未知 / 无上限）—— **平台事实**，
+    #: 由适配器给出；上层的封组判定据此**主动换组**（设计 §2.8.2 ③ 第 7 类封组
+    #: 事件）。放在基类是为了让「能力探测」有统一取法（见
+    #: :func:`edit_limit_per_message`），**不是**让上层去猜平台数字。
+    edit_max_per_message: int = 0
 
     async def send_rich(self, target: str, form: Any) -> SendResult:
         """富形态 · Rich form（收的是**意图**，不是平台 payload）。
@@ -286,3 +321,40 @@ class PlatformAdapter(ABC):
 
         Used by the Gateway for routing and logging.
         """
+
+
+# ── 能力探测 · Capability probes（纯函数，便于单测）─────────────────────
+# 「方法存在即启用」：上层**不假设**平台有什么能力，探测不到就回落旧路径
+# （与 ``delivery._thread_capable`` / ``DeliveryTransport.supports_rich`` 同一纪律）。
+
+def has_edit_capability(adapter: Any) -> bool:
+    """平台适配器**是否有就地编辑消息的能力** · Can this adapter edit messages?
+
+    判据（设计 docs/design/ack-and-status.md §2.8.2 ②）：
+    ``type(adapter).edit_message`` **不是**基类实现 ⇒ 子类覆写过 ⇒ 有编辑能力。
+
+    保守项：取不到该属性（测试替身 / 非标准适配器）⇒ 一律按**不支持**处理
+    ⇒ 走逐条发（内容绝不丢；对比「误判为支持」会造成编辑静默失败）。
+    """
+    fn = getattr(type(adapter), "edit_message", None)
+    if fn is None:
+        return False
+    return fn is not PlatformAdapter.edit_message
+
+
+def edit_limit_per_message(adapter: Any) -> int:
+    """平台**单条消息**的编辑次数上限 · Per-message edit cap（``0`` = 未知/无上限）.
+
+    判据：适配器类属性 ``edit_max_per_message``（平台事实，由适配器给出）。
+    取不到 / 非正整数 ⇒ ``0``（未知）⇒ 上层**不做**上限封组（照旧靠编辑失败降级）。
+
+    为什么上限要落在「能力探测」里：达到上限后该消息**永久不可编辑**，
+    上层必须**在达到前主动换组**（设计 §2.8.2 ③ 第 7 类封组事件），
+    但**不该**把平台数字写进上层 —— 与 :func:`has_edit_capability` 同一纪律。
+    """
+    raw = getattr(type(adapter), "edit_max_per_message", 0)
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return limit if limit > 0 else 0

@@ -25,8 +25,14 @@ from shepherd.gateway.adapter_base import (
     PlatformAdapter,
     PlatformUser,
     SendResult,
+    has_edit_capability,
 )
-from shepherd.gateway.feishu_adapter import FeishuAdapter
+from shepherd.gateway.feishu_adapter import (
+    EDIT_MAX_ATTEMPTS,
+    EDIT_PERMANENT_CODES,
+    FeishuAdapter,
+    classify_edit_response,
+)
 from shepherd.gateway.cli_adapter import CLIAdapter
 
 
@@ -733,3 +739,138 @@ class TestCLIAdapterSend:
 class TestCLIAdapterMetadata:
     def test_platform_name(self, cli_adapter):
         assert cli_adapter.platform_name() == "cli"
+
+
+# ═══════════════════════════════════════════════════════
+# 消息编辑（可选能力）：PUT + 3 次尝试 + 永久/瞬时错误分类
+# 设计 docs/design/ack-and-status.md §2.8.2 ②④
+# ═══════════════════════════════════════════════════════
+
+
+class TestEditCapabilityProbe:
+    """能力探测判据：``type(adapter).edit_message`` 是否覆写过基类实现."""
+
+    def test_base_adapter_reports_no_capability(self):
+        assert PlatformAdapter.edit_message(None, "om_x", "body") is False
+        from shepherd.gateway.cli_adapter import CLIAdapter as _CLI
+
+        assert has_edit_capability(_CLI()) is False
+
+    def test_feishu_adapter_reports_capability(self, feishu_adapter):
+        assert has_edit_capability(feishu_adapter) is True
+
+    def test_unknown_double_is_treated_as_no_capability(self):
+        """测试替身 / 非标准适配器 ⇒ 保守按**无**能力（回落逐条发，内容不丢）."""
+        assert has_edit_capability(MagicMock()) is False
+        assert has_edit_capability(None) is False
+
+
+class TestEditResponseClassification:
+    """编辑响应 ⇒ ok / transient / permanent（纯函数）."""
+
+    def test_success(self):
+        assert classify_edit_response(200, {"code": 0}) == "ok"
+        assert classify_edit_response(200, {"code": 0, "msg": "success"}) == "ok"
+
+    def test_permanent_codes_do_not_retry(self):
+        for code in ("230072", "230075", "230054", "230071", "230110", "232009", "99992354"):
+            assert code in EDIT_PERMANENT_CODES
+            assert classify_edit_response(400, {"code": int(code)}) == "permanent"
+
+    def test_rate_limit_is_transient(self):
+        # 频控是 HTTP 400 + code 99991400（不是 429、也没有 Retry-After）
+        assert classify_edit_response(400, {"code": 99991400, "msg": "rate limit"}) == "transient"
+
+    def test_server_error_is_transient(self):
+        assert classify_edit_response(500, {"code": 2200, "msg": "internal"}) == "transient"
+
+    def test_unknown_api_error_is_transient(self):
+        assert classify_edit_response(200, {"code": 123456}) == "transient"
+
+
+class TestFeishuAdapterEditMessage:
+    """``PUT /im/v1/messages/:message_id``（**不是** PATCH —— 那是卡片接口）."""
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.put")
+    def test_edit_success_sends_full_content(self, mock_put, mock_token, feishu_adapter):
+        mock_token.return_value = "tok_ok"
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"code": 0, "data": {"message_id": "om_x"}}
+        mock_put.return_value = resp
+
+        assert feishu_adapter.edit_message("om_x", "line-1\nline-2") is True
+        assert mock_put.call_count == 1
+        assert mock_put.call_args[0][0].endswith("/im/v1/messages/om_x")
+        payload = mock_put.call_args.kwargs["json"]
+        assert payload["msg_type"] == "text"
+        assert json.loads(payload["content"]) == {"text": "line-1\nline-2"}
+        assert feishu_adapter.last_edit_error == ""
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.put")
+    def test_permanent_error_does_not_retry(self, mock_put, mock_token, feishu_adapter):
+        """永久错误（编辑窗口已过）⇒ **首次即放弃**（不白跑 3 次）."""
+        mock_token.return_value = "tok_ok"
+        resp = MagicMock()
+        resp.status_code = 400
+        resp.json.return_value = {"code": 230075, "msg": "edit window expired"}
+        mock_put.return_value = resp
+
+        assert feishu_adapter.edit_message("om_x", "x") is False
+        assert mock_put.call_count == 1
+        assert "230075" in feishu_adapter.last_edit_error
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.put")
+    def test_transient_error_is_retried_then_succeeds(self, mock_put, mock_token, feishu_adapter):
+        mock_token.return_value = "tok_ok"
+        limited = MagicMock()
+        limited.status_code = 400
+        limited.json.return_value = {"code": 99991400, "msg": "rate limit"}
+        ok = MagicMock()
+        ok.status_code = 200
+        ok.json.return_value = {"code": 0}
+        mock_put.side_effect = [limited, ok]
+
+        assert feishu_adapter.edit_message("om_x", "x") is True
+        assert mock_put.call_count == 2
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.put")
+    def test_transient_error_gives_up_after_max_attempts(self, mock_put, mock_token, feishu_adapter):
+        mock_token.return_value = "tok_ok"
+        resp = MagicMock()
+        resp.status_code = 400
+        resp.json.return_value = {"code": 99991400, "msg": "rate limit"}
+        mock_put.return_value = resp
+
+        assert feishu_adapter.edit_message("om_x", "x") is False
+        assert mock_put.call_count == EDIT_MAX_ATTEMPTS
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.put")
+    def test_network_error_is_retried_and_never_raises(
+        self, mock_put, mock_token, feishu_adapter
+    ):
+        mock_token.return_value = "tok_ok"
+        mock_put.side_effect = httpx.ConnectError("boom")
+
+        assert feishu_adapter.edit_message("om_x", "x") is False
+        assert mock_put.call_count == EDIT_MAX_ATTEMPTS
+        assert "HTTP error" in feishu_adapter.last_edit_error
+
+    @patch("shepherd.gateway.feishu_adapter._fetch_tenant_token")
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.put")
+    def test_auth_failure_degrades_without_retry(self, mock_put, mock_token, feishu_adapter):
+        mock_token.side_effect = RuntimeError("invalid app secret")
+
+        assert feishu_adapter.edit_message("om_x", "x") is False
+        assert mock_put.call_count == 0
+        assert "auth failed" in feishu_adapter.last_edit_error
+
+    @patch("shepherd.gateway.feishu_adapter.httpx.AsyncClient.put")
+    def test_empty_message_id_is_refused(self, mock_put, feishu_adapter):
+        assert feishu_adapter.edit_message("", "x") is False
+        assert mock_put.call_count == 0

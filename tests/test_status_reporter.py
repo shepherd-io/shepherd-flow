@@ -13,6 +13,8 @@ Coverage targets:
 
 from __future__ import annotations
 
+import ast
+import inspect
 import io
 import json
 import os
@@ -24,6 +26,19 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from shepherd.gateway import status as status_module
+from shepherd.gateway.adapter_base import (
+    PlatformAdapter,
+    SendResult,
+    edit_limit_per_message,
+    has_edit_capability,
+)
+from shepherd.gateway.feishu_adapter import FEISHU_EDIT_MAX_PER_MESSAGE, FeishuAdapter
+from shepherd.gateway.delivery import (
+    KIND_FRAMEWORK_EVENT,
+    KIND_RESPONSE,
+    KIND_TOOL_PROGRESS,
+)
 from shepherd.gateway.status import (
     StatusReporter,
     CLIStatusReporter,
@@ -32,6 +47,11 @@ from shepherd.gateway.status import (
     NullStatusReporter,
     LocaleManager,
     get_reporter,
+    get_framework_event_sink,
+    get_tool_group_break_sink,
+    notify_tool_group_break,
+    set_framework_event_sink,
+    set_tool_group_break_sink,
     APPROVAL_TOOLS,
     TOOL_ICONS,
     TOOL_ACTION_ICONS,
@@ -389,7 +409,8 @@ class TestForceBypassThrottle:
     def test_force_bypasses_throttle_window(self, mock_adapter):
         r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
                                   throttle_sec=60.0)
-        # First send updates _last_sent; second within window would be dropped
+        # 首次发送刷新 _last_sent（窗口节流时间戳——仅「无编辑能力」形态用它）；
+        # 窗口内的第二次会被丢弃；force=True 绕过节流
         r.emit("tool", "first")
         assert mock_adapter.send_text_sync.call_count == 1
         # force=True 绕过 60s 节流窗口直接发送
@@ -1275,3 +1296,536 @@ class TestToolLabelIconCoverage:
         )
         gaps = self._coverage_gaps(_build_registry(), TOOL_ICONS, lm_zh, LocaleManager("en"))
         assert "cron" in gaps[1] and "list_flute_agents" in gaps[1]
+
+
+# ═══════════════════════════════════════════════════════
+# 工具进度的消息形态：一条消息、内容演进 ＋ 分组 ＋ 降级
+# 设计 docs/design/ack-and-status.md §2.8.2 ②③④⑤
+# ═══════════════════════════════════════════════════════
+
+class _EditableStub:
+    """**有**编辑能力的适配器替身（类上覆写 ``edit_message`` ⇒ 能力探测为「有」）.
+
+    两件事分开记，断言才不含糊：``sent`` = 逐条发出去的**新消息**；``edits`` =
+    对既有消息的**就地编辑**。断言「条数」看 ``sent``，断言「内容演进」看 ``edits``。
+    """
+
+    def __init__(self, *, edit_ok: bool = True, reason: str = "", message_id: str = "om_stub"):
+        self.sent: list[str] = []
+        self.edits: list[tuple[str, str]] = []
+        self.edit_msg_types: list[str] = []
+        self.edit_ok = edit_ok
+        self.last_edit_error = reason
+        self.message_id = message_id
+        self._seq = 0
+
+    def send_text_sync(self, target: str, text: str, *, form: str = "text") -> SendResult:
+        self._seq += 1
+        self.sent.append(text)
+        mid = f"{self.message_id}_{self._seq}" if self.message_id else ""
+        return SendResult(success=True, message_id=mid)
+
+    def edit_message(self, message_id: str, content: str, *, msg_type: str = "text") -> bool:
+        self.edit_msg_types.append(msg_type)
+        if not self.edit_ok:
+            self.last_edit_error = self.last_edit_error or "edit rejected"
+            return False
+        self.edits.append((message_id, content))
+        return True
+
+
+class _PlainStub:
+    """**无**编辑能力的适配器替身（不覆写 ``edit_message``）⇒ 逐条发形态."""
+
+    def __init__(self):
+        self.sent: list[str] = []
+
+    def send_text_sync(self, target: str, text: str, *, form: str = "text") -> SendResult:
+        self.sent.append(text)
+        return SendResult(success=True, message_id=f"om_plain_{len(self.sent)}")
+
+
+def _group_reporter(
+    adapter, *, edit_interval_sec: float = 0.0, show_tools: bool = True,
+    throttle_sec: float = 5.0,
+) -> FeishuStatusReporter:
+    """工具组报告器（``edit_interval_sec=0`` ⇒ 每次追加立即刷，断言可确定）."""
+    return FeishuStatusReporter(
+        "zh", adapter=adapter, chat_id="oc_demo",
+        throttle_sec=throttle_sec, show_tools=show_tools,
+        edit_interval_sec=edit_interval_sec,
+    )
+
+
+class TestToolGroupEvolution:
+    """② 编辑累积：一条消息、内容演进."""
+
+    def test_consecutive_tools_one_message_n_lines(self):
+        """验收 3：连续 N 个工具 ⇒ **1 条消息、N 行**."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        r.emit("tool", "line-3")
+        assert a.sent == ["line-1"]
+        assert len(a.edits) == 2
+        assert a.edits[-1][1] == "line-1\nline-2\nline-3"
+
+    def test_fast_tool_one_message(self):
+        """验收 1：快工具（<5s）⇒ **1 条**（完成行不会另起一条消息）."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        r.tool_called("terminal", {"command": "ls"})
+        r.tool_done("terminal", {"command": "ls"}, elapsed_ms=120, result="ok")
+        assert len(a.sent) == 1
+
+    def test_slow_tool_one_message(self):
+        """验收 2：慢工具（>5s ⇒ 节流窗口已过）⇒ 仍 **1 条**."""
+        a = _EditableStub()
+        r = _group_reporter(a, throttle_sec=0.0)
+        r.tool_called("terminal", {"command": "sleep 30"})
+        r.tool_done("terminal", {"command": "sleep 30"}, elapsed_ms=30100, result="ok")
+        assert len(a.sent) == 1
+
+    def test_group_message_handle_recorded(self):
+        """组消息 id 是编辑的锚点 —— 后续编辑都打在**同一条**上."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        assert r._group_msg_id == "om_stub_1"
+        r.emit("tool", "line-2")
+        assert a.edits[0][0] == "om_stub_1"
+
+    def test_no_handle_means_no_group(self):
+        """拿不到消息句柄 ⇒ **不开组**（逐条发；绝不假装有东西可编辑）."""
+        a = _EditableStub(message_id="")
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        assert a.sent == ["line-1", "line-2"]
+        assert a.edits == []
+        assert r._group_msg_id == ""
+
+    def test_edit_throttle_keeps_content(self):
+        """② 节流的是**编辑频率**、不是内容（窗口内只更新缓冲，一次接口都不打）."""
+        a = _EditableStub()
+        r = _group_reporter(a, edit_interval_sec=60.0)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        r.emit("tool", "line-3")
+        assert a.edits == []
+        assert r._group_lines == ["line-1", "line-2", "line-3"]
+        assert r._edit_timer is not None, "窗口内应排一个尾边沿补刷"
+        r._last_edit_ts = 0.0                       # 模拟窗口到期
+        assert r.flush_tool_group() is True
+        assert a.edits[-1][1] == "line-1\nline-2\nline-3"
+
+    def test_trailing_flush_after_window(self):
+        """尾边沿补刷：窗口到期后缓冲一并刷出（没有后续事件也不滞留）."""
+        a = _EditableStub()
+        r = _group_reporter(a, edit_interval_sec=0.05)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        assert a.edits == []                        # 窗口内：只更新缓冲
+        time.sleep(0.4)
+        assert a.edits and a.edits[-1][1] == "line-1\nline-2"
+
+
+class TestToolGroupBreak:
+    """③ 分组：中断事件分隔工具组."""
+
+    def test_force_tool_row_breaks_group(self):
+        """验收 4：工具 → **审批行** → 工具 ⇒ 组1 → 审批行 → 组2（三条消息）."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        r.emit("tool", "⏳ 审批：删除 story", force=True)
+        r.emit("tool", "line-2")
+        assert a.sent == ["line-1", "⏳ 审批：删除 story", "line-2"]
+        assert r._group_msg_id == "om_stub_3", "封组后下一条工具行必须开新组"
+
+    def test_force_row_flushes_pending_lines_first(self):
+        """封组前先把未刷出的行刷进组消息 —— 内容不丢."""
+        a = _EditableStub()
+        r = _group_reporter(a, edit_interval_sec=60.0)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        assert a.edits == []
+        r.emit("tool", "⏳ 审批", force=True)
+        assert a.edits[-1][1] == "line-1\nline-2"
+        assert a.sent[-1] == "⏳ 审批"
+        r._cancel_edit_timer()
+
+    def test_delivery_callback_breaks_group(self):
+        """验收 5／7：投递点回传（独立提示 / 回复正文 / 框架事件）⇒ 封组 + 开新组."""
+        prev = get_tool_group_break_sink()
+        try:
+            for kind in (KIND_TOOL_PROGRESS, KIND_RESPONSE, KIND_FRAMEWORK_EVENT):
+                a = _EditableStub()
+                r = _group_reporter(a)
+                set_tool_group_break_sink(r.break_tool_group)
+                r.emit("tool", "line-1")
+                notify_tool_group_break(kind, "oc_demo")
+                r.emit("tool", "line-2")
+                assert a.sent == ["line-1", "line-2"], f"{kind} 未封组"
+                assert a.edits == [], f"{kind}: 封组前不需要补刷（行已刷出）"
+        finally:
+            set_tool_group_break_sink(prev)
+
+    def test_other_chat_message_does_not_break(self):
+        """别的会话的消息**不打断**本会话的组（同一条消息继续演进）."""
+        prev = get_tool_group_break_sink()
+        try:
+            a = _EditableStub()
+            r = _group_reporter(a)
+            set_tool_group_break_sink(r.break_tool_group)
+            r.emit("tool", "line-1")
+            notify_tool_group_break(KIND_RESPONSE, "oc_other")
+            r.emit("tool", "line-2")
+        finally:
+            set_tool_group_break_sink(prev)
+        assert a.sent == ["line-1"]
+        assert a.edits[-1][1] == "line-1\nline-2"
+
+    def test_framework_event_breaks_group(self):
+        """验收 6：工具 → **框架事件** → 工具 ⇒ 组1 → 事件 → 组2."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        captured: list[tuple[str, str]] = []
+        prev = get_framework_event_sink()
+        set_framework_event_sink(lambda chat, text: captured.append((chat, text)))
+        try:
+            r.emit("tool", "line-1")
+            r.emit("tool", "📦 持久对象已变更", framework_event=True)
+            r.emit("tool", "line-2")
+        finally:
+            set_framework_event_sink(prev)
+        assert captured == [("oc_demo", "📦 持久对象已变更")]
+        assert a.sent == ["line-1", "line-2"], "事件走投递层，不占工具组的一条消息"
+        assert r._group_msg_id == "om_stub_2"
+
+    def test_error_level_breaks_group_and_is_never_throttled(self):
+        """error / gateway 级 = 封组事件，且**必达**（§2.8.1 次生缺陷③：错误曾被吞）."""
+        a = _EditableStub()
+        r = _group_reporter(a, throttle_sec=60.0)
+        r.emit("tool", "line-1")
+        r.emit("error", "boom-1")
+        r.emit("error", "boom-2")
+        r.emit("tool", "line-2")
+        assert a.sent == ["line-1", "boom-1", "boom-2", "line-2"]
+
+    def test_overflow_starts_new_group(self, monkeypatch):
+        """验收 8：累积**超长度上限** ⇒ 自动封组 + 开新组."""
+        monkeypatch.setattr(status_module, "_TOOL_GROUP_MAX_LEN", 10)
+        a = _EditableStub()
+        r = _group_reporter(a)
+        r.emit("tool", "12345")
+        r.emit("tool", "67890")          # 5 + 换行 + 5 > 10 ⇒ 封组
+        assert a.sent == ["12345", "67890"]
+
+    def test_new_turn_breaks_group(self):
+        """换会话上下文（新的一轮）⇒ 先刷完再封组（本轮不续写上一轮的消息）."""
+        a = _EditableStub()
+        r = _group_reporter(a, edit_interval_sec=60.0)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        r.set_chat_id("oc_demo")
+        assert a.edits[-1][1] == "line-1\nline-2"
+        r.emit("tool", "line-3")
+        assert a.sent[-1] == "line-3"
+
+
+class TestToolGroupDegrade:
+    """④ 降级：编辑失败 ⇒ 逐条发（不丢内容）＋ 封组 ＋ 留痕."""
+
+    def test_edit_failure_sends_buffered_lines_and_closes_group(self, capsys):
+        """验收 9：缓冲行逐条发出（不丢）＋ 封组 ＋ 留痕一行."""
+        a = _EditableStub(edit_ok=False)
+        r = _group_reporter(a, edit_interval_sec=60.0)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        r.emit("tool", "line-3")
+        assert a.sent == ["line-1"], "窗口内先不开新消息"
+        assert r.flush_tool_group() is False
+        out = capsys.readouterr().out
+        assert a.sent == ["line-1", "line-2", "line-3"], "未刷出的行必须逐条发出"
+        assert a.edits == []
+        assert r._group_msg_id == "" and r._group_lines == []
+        assert "[status]" in out and "降级逐条发" in out
+
+    def test_after_degrade_next_line_opens_new_group(self):
+        """降级后下一行开**新组**（不再往编辑不了的消息上写）."""
+        a = _EditableStub(edit_ok=False)
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        r.emit("tool", "line-3")
+        assert a.sent == ["line-1", "line-2", "line-3"]
+        assert a.edits == []
+
+    def test_degrade_records_adapter_reason(self, capsys):
+        """留痕带上**适配器给出的**失败原因（上层不猜平台错误码）."""
+        a = _EditableStub(edit_ok=False, reason="code=230075 msg=edit window expired")
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        assert "code=230075" in capsys.readouterr().out
+
+    def test_edit_exception_does_not_propagate(self, capsys):
+        """适配器抛异常也**不得**影响网关（降级照旧）."""
+
+        class _Boom(_EditableStub):
+            def edit_message(self, message_id, content, *, msg_type="text"):
+                raise RuntimeError("boom")
+
+        a = _Boom()
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        assert a.sent == ["line-1", "line-2"]
+        assert "降级逐条发" in capsys.readouterr().out
+
+
+class TestNoEditCapabilityPath:
+    """⑤ 无编辑能力 ⇒ 逐条发（形态与改动前一致），沿用既有 5 秒节流（不改动）."""
+
+    def test_plain_adapter_sends_per_line(self):
+        """验收 10：逐条发，且**不调** ``edit_message``."""
+        a = _PlainStub()
+        r = _group_reporter(a, throttle_sec=0.0)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        assert a.sent == ["line-1", "line-2"]
+        assert r._group_msg_id == ""
+
+    def test_plain_adapter_keeps_window_throttle(self):
+        """无编辑能力的平台**沿用既有窗口节流**（§三 用户裁定：不改动）."""
+        a = _PlainStub()
+        r = _group_reporter(a, throttle_sec=60.0)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")                 # 窗口内 ⇒ 被既有节流吞（与今天一致）
+        assert a.sent == ["line-1"]
+        r.emit("tool", "line-3", force=True)     # force 绕过节流
+        assert a.sent == ["line-1", "line-3"]
+
+    def test_magicmock_adapter_counts_as_no_edit(self):
+        """测试替身（类上没有 ``edit_message``）⇒ 保守按「无编辑能力」⇒ 逐条发."""
+        a = MagicMock()
+        a.send_text_sync = MagicMock()
+        assert has_edit_capability(a) is False
+        r = _group_reporter(a, throttle_sec=0.0)
+        r.emit("tool", "line-1")
+        a.edit_message.assert_not_called()
+
+    def test_edit_capability_probe_matrix(self):
+        assert has_edit_capability(_EditableStub()) is True
+        assert has_edit_capability(_PlainStub()) is False
+        assert has_edit_capability(None) is False
+        assert PlatformAdapter.edit_message(None, "om_x", "body") is False
+
+
+class TestToolGroupBoundaries:
+    """⑥ 边界不退化：开关 / 形态 / 出站路径."""
+
+    def test_tools_off_zero_output(self):
+        """验收 13：``/tools off`` ⇒ 工具组**零输出**."""
+        a = _EditableStub()
+        r = _group_reporter(a, show_tools=False)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        assert a.sent == [] and a.edits == []
+
+    def test_group_content_is_plain_text(self):
+        """验收 14：工具组仍是 **text 灰字**（编辑显式 ``msg_type=text``）."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        assert a.edit_msg_types == ["text"]
+
+    def test_outbound_only_through_channel_protocol(self):
+        """验收 15：出站路径统一 —— 状态层只经**通道协议**（``send_text_sync`` /
+        ``edit_message``），不出现平台原语直调（AST 级：注释里提到不算）."""
+        tree = ast.parse(inspect.getsource(FeishuStatusReporter))
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        assert not (attrs & {"send_message", "send_message_sync"}), (
+            "状态层不得直调适配器原语；只许经通道协议（send_text_sync）与编辑（edit_message）"
+        )
+        assert {"send_text_sync", "edit_message"} <= attrs, "工具组必须经通道协议 + 适配器编辑"
+
+    def test_cli_and_journald_unaffected(self, capsys):
+        """验收 16：逐行输出型（CLI／journald）按原样打印完成行与结果预览."""
+        cli = CLIStatusReporter("zh", enabled=True, stream=sys.stderr)
+        cli.tool_called("terminal", {"command": "ls"})
+        cli.tool_done("terminal", {"command": "ls"}, elapsed_ms=12, result="ok")
+        err = capsys.readouterr().err
+        assert "终端" in err
+
+
+# ═══════════════════════════════════════════════════════
+# ① 完成行不发 ＋ ③ 第 7 类封组事件（编辑次数上限）
+# 设计 docs/design/ack-and-status.md §2.8.1 ① / §2.8.2 ①③
+# ═══════════════════════════════════════════════════════
+
+
+class TestCompletionLineSuppressed:
+    """① 非 ``force`` 的完成行**零输出**（消息型平台）；CLI 保留完成行。"""
+
+    def test_non_force_tool_done_appends_nothing(self):
+        """``tool_called`` 一行，``tool_done`` **不追加**任何行（组内也不多一行）."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        r.tool_called("terminal", {"command": "ls"})
+        called_only = list(a.sent)
+        r.tool_done("terminal", {"command": "ls"}, elapsed_ms=120, result="ok")
+        assert a.sent == called_only, "完成行不得另起一条消息"
+        assert a.edits == [], "完成行不得追加进工具组"
+
+    def test_slow_tool_also_one_message(self):
+        """慢工具（节流窗口已过）同样**只有一条**（条数不依赖耗时 —— §2.8.1 主问题）."""
+        a = _EditableStub()
+        r = _group_reporter(a, throttle_sec=0.0)
+        r.tool_called("terminal", {"command": "sleep 30"})
+        r.tool_done("terminal", {"command": "sleep 30"}, elapsed_ms=30100, result="ok")
+        assert len(a.sent) == 1
+
+    def test_no_edit_capability_also_suppresses_done_line(self):
+        """无编辑能力的平台：完成行同样不发（§2.8.2 ⑤ 能力矩阵）."""
+        a = _PlainStub()
+        r = _group_reporter(a, throttle_sec=0.0)
+        r.tool_called("terminal", {"command": "ls"})
+        r.tool_done("terminal", {"command": "ls"}, elapsed_ms=100, result="ok")
+        assert len(a.sent) == 1
+
+    def test_n_tool_calls_one_message_n_lines(self):
+        """验收 1／2／3：N 次工具调用 ⇒ **1 条消息、N 行**（完成行不占行）."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        for i in (1, 2, 3):
+            r.tool_called("terminal", {"command": f"cmd-{i}"})
+            r.tool_done("terminal", {"command": f"cmd-{i}"}, elapsed_ms=10, result="ok")
+        assert len(a.sent) == 1, "N 个工具只开一条消息"
+        assert len(a.edits) == 2, "组内演进：每多一行一次编辑"
+        assert len(a.edits[-1][1].split("\n")) == 3, "组内应有 N 行"
+
+    def test_force_tool_done_still_visible(self):
+        """③ force（审批类）完成行**逐字保留**，且仍是封组事件（卡在组之后）."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        r.tool_called("story_delete", {"story_id": "story-1"}, force=True)
+        r.tool_done("story_delete", {"story_id": "story-1"}, elapsed_ms=800, force=True)
+        assert len(a.sent) == 3, "组 → ⏳ 审批 → ✅ 完成（三条独立消息）"
+        assert "⏳" in a.sent[1] and "✅" in a.sent[2]
+
+    def test_framework_event_takes_priority(self, monkeypatch):
+        """顺序不可交换：框架事件**优先于**「完成行不发」（非 force 也发）."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        seen: list[str] = []
+        monkeypatch.setattr(
+            FeishuStatusReporter,
+            "framework_tool_event",
+            lambda self, name, args=None, **kw: bool(seen.append(name)) or True,
+        )
+        r.tool_done("story_create", {"entity": "story"}, result="created")
+        assert seen == ["story_create"], "框架事件必须先于「完成行不发」判定"
+        assert a.sent == [] and a.edits == [], "事件走投递层，不产出进度行"
+
+    def test_cli_reporter_keeps_completion_line(self, capsys):
+        """逐行输出型（CLI）**保留**完成行 —— 该形态无「消息」概念，预览是排障可观测性."""
+        cli = CLIStatusReporter("zh", enabled=True, stream=sys.stderr)
+        cli.tool_done("terminal", {"command": "ls"}, elapsed_ms=12, result="ok")
+        assert "✅" in capsys.readouterr().err
+
+
+class _CappedStub(_EditableStub):
+    """带**编辑次数上限**的适配器替身；越界即抛（模拟平台对该消息的永久拒绝）."""
+
+    edit_max_per_message = 3
+
+    def edit_message(self, message_id, content, *, msg_type="text"):
+        if len(self.edits) >= self.edit_max_per_message:
+            raise AssertionError("越界编辑 —— 平台已永久拒绝这条消息")
+        return super().edit_message(message_id, content, msg_type=msg_type)
+
+
+class TestEditCountCapBreaksGroup:
+    """③ 第 7 类封组事件：达到「单条消息编辑次数上限」⇒ **主动**开新组."""
+
+    def test_cap_breaks_before_the_forbidden_edit(self):
+        """达上限即换组 —— 第 ``limit + 1`` 次编辑**从未被尝试**（不等失败才处理）."""
+        a = _CappedStub()
+        r = _group_reporter(a)
+        for i in range(1, 6):
+            r.emit("tool", f"line-{i}")
+        assert len(a.edits) == 3, "只允许 3 次编辑，第 4 次不得发起"
+        assert a.sent == ["line-1", "line-5"], "达到上限 ⇒ 主动换组（新消息）"
+        assert r._group_edits == 0, "新组的编辑计数已清零"
+        assert r._group_msg_id == "om_stub_2", "工具行续写在新消息上"
+
+    def test_pending_lines_sent_when_cap_reached(self, capsys):
+        """达上限时未刷出的行按新消息**逐条发出**（不丢内容）＋ 留痕."""
+        a = _CappedStub()
+        r = _group_reporter(a, edit_interval_sec=60.0)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")      # 窗口内：只进缓冲
+        r._group_edits = 3            # 模拟已达上限
+        r.emit("tool", "line-3")
+        assert a.sent == ["line-1", "line-2", "line-3"], "未刷出的行必须逐条发出"
+        assert a.edits == []
+        out = capsys.readouterr().out
+        assert "降级逐条发" in out and "编辑次数" in out
+
+    def test_unknown_limit_does_not_break(self):
+        """适配器未报上限（0 = 未知）⇒ 不做上限封组（照旧靠编辑失败降级）."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        for i in range(1, 6):
+            r.emit("tool", f"line-{i}")
+        assert len(a.sent) == 1 and len(a.edits) == 4
+
+
+class TestEditLimitProbe:
+    """上限是**平台事实**，由适配器给出（上层不猜数字）."""
+
+    def test_feishu_reports_platform_cap(self):
+        assert FEISHU_EDIT_MAX_PER_MESSAGE == 20
+        assert edit_limit_per_message(FeishuAdapter("app", "secret")) == 20
+
+    def test_others_report_unknown(self):
+        assert edit_limit_per_message(PlatformAdapter) == 0
+        assert edit_limit_per_message(_EditableStub()) == 0
+        assert edit_limit_per_message(_PlainStub()) == 0
+        assert edit_limit_per_message(MagicMock()) == 0
+        assert edit_limit_per_message(None) == 0
+
+
+class TestGatewayToolGroupWiring:
+    """网关注线（**源码级**）：投递点 ⇒ 封组信号 ⇒ 报告器（摘掉立刻红）.
+
+    ⚠️ ``run_feishu`` 顶层会真起 WS 连接 ⇒ 不能 import，只能读源码断言
+    （与既有「投递引擎接线」源码级断言同一做法）。
+    """
+
+    @staticmethod
+    def _rf_src() -> str:
+        path = os.path.join(
+            os.path.dirname(__file__), "..", "src", "shepherd", "gateway", "run_feishu.py"
+        )
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_break_sink_wired_to_reporter(self):
+        """封组信号接收器 = 报告器的封组方法（未接线 ⇒ 投递点回传无处可去）."""
+        src = self._rf_src()
+        assert "set_tool_group_break_sink(reporter.break_tool_group)" in src
+        assert (
+            "from shepherd.gateway.status import notify_tool_group_break, "
+            "set_tool_group_break_sink" in src
+        ), "导入缺失 ⇒ 接线无从成立"
+
+    def test_both_delivery_engines_report_delivery(self):
+        """两个投递引擎（网关出口 / 工具出口）**都**要接上「已投出」回传."""
+        src = self._rf_src()
+        assert src.count("on_delivered=notify_tool_group_break") >= 2

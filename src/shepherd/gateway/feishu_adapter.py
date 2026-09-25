@@ -52,6 +52,59 @@ _POST_CONTENT_INVALID_RE = _re.compile(
     r"content format of the post type is incorrect", _re.IGNORECASE
 )
 
+# ── 消息编辑（PUT /im/v1/messages/:message_id）· Message editing ──────────
+# 设计 docs/design/ack-and-status.md §2.8.2 ②④：编辑能力属适配器；失败**必须**
+# 可归因且**必须**降级（调用方据此回落逐条发 —— 宁可条数回到逐条，也不丢内容）。
+#: 尝试次数：首次 ＋ 重试 2 次（仅**瞬时**错误重试；永久错误首次即放弃）
+EDIT_MAX_ATTEMPTS = 3
+#: 重试前的短退避（秒）：0.2 / 0.4 …（线性，够用且不阻塞工具线太久）
+EDIT_RETRY_BACKOFF_SEC = 0.2
+#: 「永久失败」错误码 —— 重试**无意义**（首次即返回，避免白跑：
+#: 一条消息第 21 次编辑、编辑窗口已过、消息类型不支持、非发送者、已被删、群已解散、
+#: 消息 id 无效/不存在）
+#: · Permanent edit errors — retrying cannot succeed.
+#: ``99992354``（``not a valid {open_message_id} or not exists``）由本卡实测补入：
+#: 同一个 id 重试多少次都一样（属「永久错误」而非瞬时错误），继续重试只是白等。
+EDIT_PERMANENT_CODES = frozenset(
+    {"230072", "230075", "230054", "230071", "230110", "232009", "99992354"}
+)
+
+#: 平台对**单条消息**的编辑次数**硬上限**（实测：第 1–20 次 ``200``，第 21 次
+#: ``400/230072`` 且**永久失败**）—— 上报给上层（``edit_max_per_message``），
+#: 让它在达到前**主动换组**，而不是撞上永久失败再降级。
+#: · Hard cap on edits per message — the caller must rotate groups *before* hitting it.
+FEISHU_EDIT_MAX_PER_MESSAGE = 20
+
+
+def classify_edit_response(status: Any, data: dict) -> str:
+    """编辑响应 ⇒ ``"ok"`` / ``"transient"`` / ``"permanent"`` · Edit outcome class.
+
+    纯函数（便于单测）—— 判据与文档一致：飞书 **API 级**错误是 HTTP 200 + ``code``，
+    频控是 **HTTP 400 + code 99991400**（不是 429、也没有 ``Retry-After``），
+    网络/5xx 属瞬时错误。
+
+    - ``ok``：``code == 0`` 且 HTTP < 400
+    - ``permanent``：错误码 ∈ :data:`EDIT_PERMANENT_CODES` ⇒ 不重试
+    - ``transient``：其余（频控 / 服务端 5xx / 响应体不可解析）⇒ 可重试
+    """
+    code = ""
+    if isinstance(data, dict):
+        code = str(data.get("code", "") or "")
+    if isinstance(status, int) and status >= 500:
+        return "transient"
+    if isinstance(status, int) and status >= 400:
+        return "permanent" if code in EDIT_PERMANENT_CODES else "transient"
+    if code in ("", "0"):
+        return "ok"
+    return "permanent" if code in EDIT_PERMANENT_CODES else "transient"
+
+
+def _edit_error_text(status: Any, data: dict) -> str:
+    """编辑失败原因（**保留响应体原文** —— 失败必须可归因）· Failure reason."""
+    if isinstance(data, dict) and data.get("code") not in (None, 0):
+        return f"code={data.get('code')} msg={data.get('msg', '')}"
+    return f"HTTP {status}"
+
 # Feishu token cache (module-level, refreshed on expiry)
 _token_cache: dict = {"token": "", "expires_at": 0.0}
 
@@ -547,6 +600,11 @@ class FeishuAdapter(PlatformAdapter):
         app_secret: Feishu application secret.
     """
 
+    #: 平台事实：单条消息的编辑次数硬上限（实测 20 次）—— 上层据此**在达到前
+    #: 主动换组**（设计 §2.8.2 ③ 第 7 类封组事件），而不是撞上 ``400/230072``
+    #: 的永久失败再降级。
+    edit_max_per_message: int = FEISHU_EDIT_MAX_PER_MESSAGE
+
     def __init__(self, app_id: str, app_secret: str):
         self.app_id = app_id
         self.app_secret = app_secret
@@ -554,6 +612,9 @@ class FeishuAdapter(PlatformAdapter):
         # message_id → reaction_id for in-progress (Typing) reactions.
         # LRU-capped so a failed removal can never grow unbounded.
         self._pending_reactions: OrderedDict[str, str] = OrderedDict()
+        #: 最近一次编辑失败的原因（``""`` = 上次成功 / 尚未编辑过）—— 状态层「留痕 +
+        #: 归因」据此写日志（平台错误码在**适配器**里翻成人话，上层不需要懂飞书）。
+        self.last_edit_error: str = ""
 
     # ── ingress ───────────────────────────────────────
 
@@ -1119,6 +1180,99 @@ class FeishuAdapter(PlatformAdapter):
             return asyncio.run(self.send_message(target, content, msg_type))
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             pool.submit(_run).result(timeout=15)
+
+    # ── 消息编辑 · Message editing（可选能力，能力探测判据在 adapter_base）──
+
+    def edit_message(self, message_id: str, content: str, *, msg_type: str = "text") -> bool:
+        """就地编辑既有消息 · Edit an already-sent message in place.
+
+        底层 = **飞书「更新消息」接口**：
+        ``PUT /open-apis/im/v1/messages/:message_id``，body
+        ``{"msg_type": <形态>, "content": "<该形态对应的 JSON 串>"}``。形态翻译复用
+        :func:`_content_payload`（与发送同**一个**翻译点 —— 两份实现必然漂移）。
+
+        ⚠️ **PUT，不是 PATCH**：PATCH 是**卡片**更新接口，对 text 消息返回
+        ``400/230001 … This message is NOT a card``。
+        ⚠️ ``msg_type`` **必填**且必须与 ``content`` 结构匹配（缺 ⇒ ``400/99992402``，
+        错配 ⇒ ``400/230001``）。
+
+        尝试策略（设计 docs/design/ack-and-status.md §2.8.2 ④）：
+
+        - **首次 ＋ 重试 2 次**（共 :data:`EDIT_MAX_ATTEMPTS` 次），短退避
+        - **永久错误**（:data:`EDIT_PERMANENT_CODES`）**首次即放弃** —— 重试不可能成功，
+          白跑只会让调用方更晚降级（实测：一条消息最多编辑 20 次，第 21 次永久失败）
+        - **不抛异常**：失败返回 ``False``，原因留在 :attr:`last_edit_error`，
+          **降级由调用方决定**（本层不越权替它决定策略）
+
+        注意：**同一条消息必须串行编辑**（实测 20–30 并发编辑同一消息触发
+        ``HTTP 500/code 2200`` 服务端竞态）—— 调用方负责串行化。
+
+        Returns:
+            ``True`` = 已就地编辑（消息 id 与位置不变）；``False`` = 失败（调用方须降级）。
+        """
+        if not message_id:
+            self.last_edit_error = "empty message_id"
+            return False
+
+        import concurrent.futures
+
+        def _run() -> bool:
+            return asyncio.run(
+                self._edit_message_async(message_id, content, msg_type=msg_type)
+            )
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                return bool(pool.submit(_run).result(timeout=30))
+        except Exception as exc:  # noqa: BLE001 - 编辑失败一律降级，绝不抛给调用方
+            self.last_edit_error = f"edit call failed: {exc}"
+            return False
+
+    async def _edit_message_async(
+        self, message_id: str, content: str, *, msg_type: str = "text"
+    ) -> bool:
+        """编辑接口的异步实现（含重试分类）· Async core of :meth:`edit_message`."""
+        try:
+            token = await _fetch_tenant_token(self.app_id, self.app_secret)
+        except Exception as exc:  # noqa: BLE001 - 认证失败 ⇒ 降级（不重试）
+            self.last_edit_error = f"auth failed: {exc}"
+            return False
+
+        content_payload, api_msg_type = _content_payload(content, msg_type)
+        payload: dict[str, Any] = {"msg_type": api_msg_type, "content": content_payload}
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        }
+        url = f"{FEISHU_BASE}/im/v1/messages/{message_id}"
+
+        for attempt in range(EDIT_MAX_ATTEMPTS):
+            outcome = "transient"
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                    resp = await client.put(url, json=payload, headers=headers)
+            except httpx.HTTPError as exc:
+                # 网络层失败 ⇒ 瞬时（可重试）；原因照样留痕
+                self.last_edit_error = f"HTTP error: {exc}"
+            else:
+                # 与 send_message 同一纪律：**不用 raise_for_status()** —— 否则
+                # 飞书返回的 code/msg 全被丢掉，编辑失败无法归因。
+                status = getattr(resp, "status_code", None)
+                try:
+                    data = resp.json()
+                except Exception:  # noqa: BLE001 - 响应体不可解析：判不出成功 ⇒ 保守重试
+                    self.last_edit_error = f"HTTP {status}: invalid JSON body"
+                else:
+                    outcome = classify_edit_response(status, data)
+                    if outcome == "ok":
+                        self.last_edit_error = ""
+                        return True
+                    self.last_edit_error = _edit_error_text(status, data)
+            if outcome == "permanent":
+                return False
+            if attempt < EDIT_MAX_ATTEMPTS - 1:
+                await asyncio.sleep(EDIT_RETRY_BACKOFF_SEC * (attempt + 1))
+        return False
 
     def platform_name(self) -> str:
         return "feishu"
