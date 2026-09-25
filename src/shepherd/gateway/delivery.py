@@ -40,6 +40,12 @@ and automatic long-message segmentation.
 （``reply_to=``；默认取 :mod:`shepherd.gateway.card_topic` 的当前锚点）
 ⇒ 不污染主线会话。未声明锚点 / 适配器不支持 / 平台拒绝 ⇒ 回落普通投递。
 
+**卡片发送留痕**（用户裁定 · 「但凡卡片发送也留痕，待排查」）：**本层是卡片的唯一出口**
+⇒ 每张卡片出站都打**一行** ``[card] …``（类型 / 卡片 id / 目标 / 话题 / 来源署名 /
+正文指纹 / 结果）—— 见 :mod:`shepherd.gateway.card_trace`。**只加日志**
+（形态、话题行为、投递路径逐字不变）；失败与回落同样留痕（含原因）；
+重试只记最终结果一次（不刷屏）。
+
 **工具调用摘要**（设计 §八 补正 · P2.7）：**进话题的本体回复不得只有最后结论**
 ⇒ 追加一段由框架从审计链收束出来的「工具调用摘要」
 （:mod:`shepherd.gateway.tool_digest`）—— 人类不看过程就无法判断结论的可信度。
@@ -60,6 +66,7 @@ import re as _re
 from typing import Any, Callable, Optional
 
 from shepherd.gateway import card_topic
+from shepherd.gateway import card_trace
 from shepherd.gateway import non_self_card
 from shepherd.gateway import outbound_identity
 from shepherd.gateway import tool_digest
@@ -157,6 +164,18 @@ _THREAD_UNSUPPORTED_CODES = ("230071", "230072")
 _THREAD_UNSUPPORTED_HINT = "reply in thread"
 
 
+def _thread_capable(adapter: Any) -> bool:
+    """适配器**是否支持话题回复**（与 ``_send_once`` 的能力探测同一判据）
+
+    · Does the adapter support threaded replies?
+
+    留痕用（「这条卡片是否带话题锚点出站」）—— 判据与投递路径**同一处**，
+    免得日志说的与实际做的不是一回事。纯函数，不产生副作用。
+    """
+    reply_fn = getattr(adapter, "reply_message", None)
+    return callable(reply_fn) and _accepts_param(reply_fn, "reply_in_thread")
+
+
 def _thread_unsupported(result: SendResult) -> bool:
     """这次失败是不是「平台不支持话题回复」（⇒ 该退一步回引用回复）· Thread rejected?
 
@@ -235,6 +254,7 @@ class DeliveryEngine:
         source: "Optional[str]" = None,
         title: str = "",
         reply_to: "Optional[str]" = None,
+        card_kind: str = "",
     ) -> list[SendResult]:
         """Deliver a message to *target* via *adapter*.
 
@@ -264,6 +284,10 @@ class DeliveryEngine:
                 :mod:`shepherd.gateway.card_topic` 的当前锚点（本轮本体在回
                 哪张卡片）；``""`` ⇒ 明确「不进话题」。平台不支持 / 发送失败
                 ⇒ **回落**普通投递（绝不丢消息）。
+            card_kind: **卡片类型的「事实」**（``non_self``（默认）/ ``report`` /
+                ``channel`` / ``approval`` …）—— **只用于留痕**，不参与形态判定、
+                不改任何行为。调用方知道得更多（如汇报卡片）⇒ 传进来，日志里
+                就能一眼分清「这是哪一类卡片」。
 
         Returns:
             A list of ``SendResult``, one per segment sent.
@@ -287,9 +311,14 @@ class DeliveryEngine:
         #    ⚠️ 显式 ``msg_type`` ⇒ 不卡片化（见 docstring）；构造不出来（开关关 /
         #    未知来源 / 拿不到渲染文案）⇒ 回落 kind 形态。
         card_template: "Optional[dict[str, Any]]" = None
+        #: 留痕用（**不影响形态**）：被判为**非本体**的来源 + 「本该是卡片却没构造出」
+        #: 的原因。空来源 ⇒ 本条**不是**卡片路径 ⇒ 不打留痕（本体消息逐字不变）。
+        card_source = ""
+        card_skip_reason = ""
         if msg_type is None and non_self_card.enabled(self.agent):
             _source = non_self_card.resolve_source(source, byline=byline)
             if non_self_card.is_non_self(_source):
+                card_source = _source
                 card_template = non_self_card.build_card(
                     source=_source,
                     byline=byline,
@@ -299,6 +328,9 @@ class DeliveryEngine:
                 )
                 if card_template is not None:
                     effective_msg_type = non_self_card.CARD_MSG_TYPE
+                else:
+                    # 非本体 ⇒ **本该**是卡片；构造不出来只能回落 ⇒ 留痕时说明原因
+                    card_skip_reason = "no_template"
         # ── ② 话题回复 ⇒ 本体这一轮的**回复 / 总结**挂在卡片下（不污染主线）──
         #    ⚠️ 只升 ``response``（回复 / 总结）这一类：框架事件与工具进度
         #    **逐字保持现状**（它们是持久对象变更 / 过程信息，不该被藏进话题里
@@ -350,8 +382,113 @@ class DeliveryEngine:
                     i + 1, len(segments), result.error,
                 )
 
+        self._note_card_send(
+            adapter, target, results,
+            card_kind=card_kind,
+            source=card_source,
+            byline=byline,
+            body=content,
+            anchor=reply_to or "",
+            fallback_form=fallback_msg_type,
+            card_built=card_template is not None,
+            skip_reason=card_skip_reason,
+        )
         self._note_system_message(adapter, target, kind, content, results)
         return results
+
+    def _note_card_send(
+        self,
+        adapter: PlatformAdapter,
+        target: str,
+        results: list[SendResult],
+        *,
+        card_kind: str,
+        source: str,
+        byline: str,
+        body: str,
+        anchor: str,
+        fallback_form: str,
+        card_built: bool,
+        skip_reason: str = "",
+    ) -> None:
+        """卡片发送留痕（**每张卡片一行**；失败也留痕）· One trace line per card.
+
+        只在**本条确实走了卡片路径**时调用：来源被判为**非本体**（卡片模板已构造出 /
+        本该构造出却没构造出）。本体消息、开关关闭 ⇒ 本层不产卡片 ⇒ **不打留痕**
+        （＝「接线前长什么样，日志就长什么样」）。
+
+        一条留痕 = 一张卡片：分段出站 ⇒ 每段一张（各有自己的 ``card=<id>``）；
+        **重试只在最终结果上留一行**（不因每次尝试刷屏）。
+
+        - ``result=ok``：以卡片形态发出
+        - ``result=fallback``：**未按卡片形态**发出（适配器不支持卡片 ⇒ 回落普通
+          消息 —— 消息**不丢**；原因是 ``adapter_no_card`` / ``no_template``）
+        - ``result=fail``：发出失败（含原因 —— 绝不静默）
+
+        旁路语义：留痕自身任何失败都不得影响投递。
+        """
+        try:
+            if not source and not card_built:
+                # 本条**不是**卡片路径（本体消息 / 卡片化开关关闭）⇒ **零留痕**
+                # （「接线前长什么样，日志就长什么样」）。
+                return
+            kind = (card_kind or "").strip() or card_trace.KIND_NON_SELF
+            common = {
+                "kind": kind,
+                "target": target,
+                "source": source,
+                "byline": byline,
+                "body": body,
+                # 话题：**真的**带锚点出站才算（适配器不支持话题 ⇒ 回落主线）
+                "topic": bool(anchor) and _thread_capable(adapter),
+                "agent": self.agent,
+            }
+            if not card_built:
+                card_trace.note(
+                    card_id="", result=card_trace.RESULT_FALLBACK,
+                    reason=skip_reason or "no_template", form=fallback_form,
+                    **common,
+                )
+                return
+            card_ok = _accepts_param(
+                getattr(adapter, "send_message", None), "card_template"
+            )
+            if card_ok:
+                for result in results or []:
+                    if getattr(result, "success", False) and getattr(
+                        result, "message_id", ""
+                    ):
+                        card_trace.note(
+                            card_id=str(result.message_id),
+                            result=card_trace.RESULT_OK,
+                            form=non_self_card.CARD_MSG_TYPE,
+                            **common,
+                        )
+                    elif not getattr(result, "success", False):
+                        card_trace.note(
+                            card_id="", result=card_trace.RESULT_FAIL,
+                            reason=str(getattr(result, "error", "") or "unknown"),
+                            form=non_self_card.CARD_MSG_TYPE,
+                            **common,
+                        )
+                return
+            # 适配器不支持卡片 ⇒ 本条**未以卡片形态**出站（回落；消息照发）
+            card_trace.note(
+                card_id="", result=card_trace.RESULT_FALLBACK,
+                reason="adapter_no_card", form=fallback_form or "text",
+                **common,
+            )
+            if results and not any(getattr(r, "success", False) for r in results):
+                # 回落形态也发失败 ⇒ **消息没送到**，必须留痕（含原因）
+                first = results[0]
+                card_trace.note(
+                    card_id="", result=card_trace.RESULT_FAIL,
+                    reason=str(getattr(first, "error", "") or "unknown"),
+                    form=fallback_form or "text",
+                    **common,
+                )
+        except Exception as exc:  # noqa: BLE001 - 留痕是旁路，绝不拖垮投递
+            logger.debug("DeliveryEngine: card trace failed: %s", exc)
 
     def _note_system_message(
         self,

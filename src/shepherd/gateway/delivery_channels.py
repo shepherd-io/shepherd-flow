@@ -10,6 +10,9 @@
 2. 通道协议：富形态 ``send_rich`` + 降级形态 ``send_text``
 3. 降级链：支持富形态 → 发富形态；失败/不支持 → 降级为文本，**原因必须记录**
    （``DEGRADE_PLATFORM`` / ``DEGRADE_PERMISSION`` / ``DEGRADE_SEND_FAILED``）
+4. 卡片留痕：富形态（= 卡片）发出 ⇒ 一行 ``[card] channel …``（卡片的另一条出口
+   也要可排查）；富形态失败回落 ⇒ ``result=fallback``；连文本也失败 ⇒ ``result=fail``。
+   只做**加法**（见 :mod:`shepherd.gateway.card_trace`）。
 
 载体侧的统一入口（``Delivery`` / ``deliver``）在 ``shepherd/flow/delivery.py``；
 ``cron/delivery.py`` 重新导出本模块的符号以保持既有调用点行为不变。
@@ -24,12 +27,48 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
+from shepherd.gateway import card_trace
+
 logger = logging.getLogger(__name__)
 
 # 富形态不可用时的降级原因前缀（降级不得静默 —— scheduling.md §十 10.2）
 DEGRADE_PLATFORM = "平台不支持富形态 · platform has no rich form"
 DEGRADE_PERMISSION = "权限不足 · permission denied"
 DEGRADE_SEND_FAILED = "富形态发送失败 · rich send failed"
+
+
+def _note_card_trace(
+    *,
+    target: str,
+    body: str,
+    result: str,
+    card_id: str = "",
+    reason: str = "",
+    form: str = "card",
+) -> None:
+    """卡片发送留痕（终态 / 通道交付）· Card-send trace for channel deliveries.
+
+    「但凡卡片发送也留痕」：富形态发出 ⇒ ``result=ok``（带卡片 id）；
+    富形态失败回落文本 ⇒ ``result=fallback``（**信息不丢**，含原因）；
+    连文本也失败 ⇒ ``result=fail``（含原因，绝不静默）。
+
+    只做**加法**（不动交付行为）；留痕自身失败不得拖垮交付。
+    """
+    try:
+        card_trace.note(
+            kind=card_trace.KIND_CHANNEL,
+            target=target,
+            card_id=card_id,
+            source="system",
+            body=body,
+            result=result,
+            reason=reason,
+            form=form,
+            agent=card_trace.current_agent(),
+        )
+    except Exception as exc:  # noqa: BLE001 - 留痕绝不拖垮交付
+        logger.debug("card trace failed: %s", exc)
+
 
 # 权限类错误特征（飞书缺卡片发送权限会返回这些 code / 文案）
 _PERMISSION_MARKERS = (
@@ -221,8 +260,14 @@ class ChannelDelivery:
         # ① 优先富形态
         if transport.supports_rich:
             try:
-                await transport.send_rich(ident, build_card(title, markdown, fields, status))
+                resp = await transport.send_rich(
+                    ident, build_card(title, markdown, fields, status)
+                )
                 result.ok, result.form = True, "card"
+                _note_card_trace(
+                    target=target, card_id=card_trace.message_id_of(resp),
+                    body=f"{title}\n{markdown}", result=card_trace.RESULT_OK,
+                )
                 return result
             except Exception as exc:  # noqa: BLE001 - 富形态失败 → 降级，不硬失败
                 result.degrade_reason = (
@@ -230,6 +275,12 @@ class ChannelDelivery:
                     else f"{DEGRADE_SEND_FAILED}: {exc}"
                 )[:300]
                 logger.warning("富形态投递失败，降级为文本 · rich form failed → markdown: %s", exc)
+                # 卡片没发出去 ⇒ **留痕**（含原因；消息随后降级发出，信息不丢）
+                _note_card_trace(
+                    target=target, body=f"{title}\n{markdown}",
+                    result=card_trace.RESULT_FALLBACK,
+                    reason=result.degrade_reason, form="markdown",
+                )
         else:
             result.degrade_reason = f"{DEGRADE_PLATFORM}: {transport.platform}"
 
@@ -240,4 +291,11 @@ class ChannelDelivery:
         except Exception as exc:  # noqa: BLE001
             result.error = f"文本投递失败 · markdown send failed: {exc}"[:300]
             logger.warning("降级投递同样失败 · markdown delivery failed: %s", exc)
+            if transport.supports_rich:
+                # 卡片路径存在、而最终**一条都没送到** ⇒ 必须留痕（绝不静默）
+                _note_card_trace(
+                    target=target, body=f"{title}\n{markdown}",
+                    result=card_trace.RESULT_FAIL,
+                    reason=result.degrade_reason or result.error, form="markdown",
+                )
         return result

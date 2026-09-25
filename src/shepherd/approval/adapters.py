@@ -75,14 +75,52 @@ class FeishuApprovalAdapter(ApprovalAdapter):
     # ── 发送 · Send ──
 
     async def send_approval_request(self, chat_id: str, req: ApprovalRequest) -> bool:
-        """发送飞书审批交互卡 · Send Feishu approval interactive card."""
+        """发送飞书审批交互卡 · Send Feishu approval interactive card.
+
+        「但凡卡片发送也留痕」：本卡走出站的**另一条**路（``adapter.send_message``
+        直调，``msg_type='interactive'`` —— 见 ``run_feishu`` 的已知例外），
+        投递层看不到它 ⇒ 在这里补一行 ``[card] approval …`` 留痕
+        （卡片 id / 目标 / 正文指纹 / 结果；失败也留，绝不静默）。
+
+        留痕只做**加法**：发送语义、异常传播、返回值逐字不变。
+        """
         if not chat_id or self._send_message_fn is None:
             return False
         card = self.build_card(req, locale=self.locales.lang)
-        await self._send_message_fn(
-            chat_id, json.dumps(card, ensure_ascii=False), msg_type="interactive"
-        )
+        payload = json.dumps(card, ensure_ascii=False)
+        try:
+            returned = await self._send_message_fn(chat_id, payload, msg_type="interactive")
+        except Exception as exc:
+            self._note_card(chat_id, payload, returned=None, reason=str(exc))
+            raise
+        self._note_card(chat_id, payload, returned=returned)
         return True
+
+    @staticmethod
+    def _note_card(
+        chat_id: str, body: str, *, returned: Any = None, reason: str = ""
+    ) -> None:
+        """审批卡留痕（**失败也留痕**）· Trace one approval card send.
+
+        旁路：留痕自身任何失败都不得影响审批（发送失败仍照旧抛出）。
+        导入是**懒加载** —— 审批层不因留痕而依赖网关包（层间仍只靠注入耦合）。
+        """
+        try:
+            from ..gateway import card_trace
+
+            card_trace.note(
+                kind=card_trace.KIND_APPROVAL,
+                target=chat_id,
+                card_id=card_trace.message_id_of(returned),
+                source="system",
+                body=body,
+                result=card_trace.RESULT_FAIL if reason else card_trace.RESULT_OK,
+                reason=reason,
+                form=card_trace.FORM_CARD,
+                agent=card_trace.current_agent(),
+            )
+        except Exception:  # noqa: BLE001 - 留痕绝不拖垮审批
+            return
 
     async def send_approval_resolved(self, chat_id: str, req: ApprovalRequest) -> None:
         """决策结果回执 · Decision receipt (approved / rejected).

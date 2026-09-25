@@ -357,6 +357,10 @@ from shepherd.gateway.delivery import (  # noqa: E402
 # ── 非本体消息卡片化（设计 §L2.9）· Non-self message cards ──
 # 来源判定（谁发的）与开关读取在这里用；卡片**形态**仍由投递层决定。
 from shepherd.gateway import non_self_card  # noqa: E402
+# ── 卡片发送留痕 · Card-send trace ──
+# 「但凡卡片发送也留痕」：本文件的卡片出站点只声明**类型事实**（汇报卡片），
+# 留痕由投递层 / 通道层统一打（一行一张，见 card_trace）。
+from shepherd.gateway import card_trace  # noqa: E402
 # ── 未实现的平台事件静默（F7 · 设计附录 §三）· Silent platform events ──
 # 只对**配置清单里显式声明**的事件类型生效；清单外的照旧 ERROR（不掩盖真问题）。
 from shepherd.gateway import silent_events  # noqa: E402
@@ -422,6 +426,7 @@ def _deliver_out(
     sender: Any = None,
     source: Any = None,
     title: str = "",
+    card_kind: str = "",
 ) -> None:
     """**所有出站消息的唯一入口**（与 Agent 回复同一投递层）· Sole outbound path.
 
@@ -435,6 +440,7 @@ def _deliver_out(
       —— 省略 ⇒ 由投递层按署名推断（有号 = 分身；无号 = 本体）⇒ **本体消息不变**。
       非本体 + 开关开 ⇒ 投递层把它升为**卡片**（设计 §L2.9 ①）。
     - ``title``：卡片标题（「邮件投递」要**有标题**；非卡片形态不使用）。
+    - ``card_kind``：卡片**类型事实**（``report`` …；**只进留痕**，不改形态）。
     - 异步派发（不阻塞调用线程），失败只打印不抛出：与历史
       ``_run_async(adapter.send_message(...))`` 直调语义逐字一致。
     """
@@ -444,6 +450,7 @@ def _deliver_out(
     try:
         _run_async(_DELIVERY_ENGINE.deliver(
             via, chat_id, text, kind=kind, sender=sender, source=source, title=title,
+            card_kind=card_kind,
         ))
     except Exception as exc:
         print(f"[delivery] ⚠️ outbound failed (kind={kind}, chat={chat_id}): {exc}", flush=True)
@@ -458,18 +465,20 @@ async def _deliver_out_async(
     sender: Any = None,
     source: Any = None,
     title: str = "",
+    card_kind: str = "",
 ) -> list:
     """异步版投递入口（调用方已在事件循环里，如 Flute SSE 回包）· Async variant.
 
     ``sender`` 语义同 :func:`_deliver_out`（牧笛回包就是「唤醒段之后才投的那条」，
     身份由调用方从成果里带过来 —— 见 ``core._run_processing_pipeline``）。
-    ``source`` / ``title`` 亦同（非本体消息卡片化 · 设计 §L2.9）。
+    ``source`` / ``title`` / ``card_kind`` 亦同（非本体消息卡片化 · 设计 §L2.9）。
     """
     if not chat_id or not text:
         return []
     via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
     return await _DELIVERY_ENGINE.deliver(
         via, chat_id, text, kind=kind, sender=sender, source=source, title=title,
+        card_kind=card_kind,
     )
 
 
@@ -491,6 +500,9 @@ def _deliver_report_card(
     - ``source`` 是**事实**（``avatar`` / ``system`` / ``other_agent``）⇒
       投递层据此升级形态为卡片；本体（``self``）**不进这张门**。
     - ``sender`` = 署名（``本体名·N号``）⇒ 卡片「来源」一行与身份前缀同源。
+    - 卡片**类型事实** = ``report``（本函数就是汇报卡片的出站门）⇒ **只进留痕**
+      （``[card] report …`` 一行里与「一般非本体消息卡片」可分辨），不改形态、
+      不改 ``_DELIVER`` 注入契约（呈现层照旧只传四个事实）。
 
     Returns:
         卡片的 ``message_id``（``""`` = 没拿到 ⇒ 调用方**不**置话题锚点，
@@ -499,6 +511,7 @@ def _deliver_report_card(
     results = _run_async(_deliver_out_async(
         chat_id, text, kind=KIND_FRAMEWORK_EVENT,
         source=source, sender=sender, title=title,
+        card_kind=card_trace.KIND_REPORT,
     ))
     for result in results or []:
         if getattr(result, "success", False) and getattr(result, "message_id", ""):
