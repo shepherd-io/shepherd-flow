@@ -47,6 +47,8 @@ import os
 import re as _re
 from typing import Any
 
+from ..security.roles import env_profile_id
+
 #: 留痕前缀（**唯一** grep 锚点 —— 一条命令列出全部卡片出站）
 TRACE_PREFIX = "[card]"
 
@@ -174,8 +176,14 @@ def message_id_of(response: Any) -> str:
 
 
 def current_agent() -> str:
-    """留痕用的实例名（取不到 ⇒ 空串）· Profile name for the ``agent=`` field."""
-    return _as_str(os.environ.get("SHEPHERD_PROFILE", "")).strip()
+    """留痕用的实例名（取不到 ⇒ 空串）· Profile name for the ``agent=`` field.
+
+    读取**单点收敛**在 ``security/roles.env_profile_id``（Flute-10 · F5）：
+    即**显式声明**的 ``SHEPHERD_PROFILE``，未声明 ⇒ 空串（留痕渲染成 ``-``）——
+    留痕是**归因**，未声明就必须如实呈现为未知，不得拿运行身份的默认回落值
+    （框架默认 ``muyangren``）顶替，否则多实例审计追溯会失真。
+    """
+    return env_profile_id()
 
 
 def note(

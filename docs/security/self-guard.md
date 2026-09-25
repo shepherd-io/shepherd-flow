@@ -169,15 +169,63 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 
 **审计**：所有拦截、放行、审批决策写入审计日志；提供按时间与类型查询的接口。
 
+### 7.1 会话上下文跨线程传递
+
+审批卡要送到**发起操作的那个会话**里；但「写会话」与「读会话」不在同一线程：
+
+- **写**：网关消息处理线程（`gateway/run_feishu.py` 每消息分支）调
+  `security.self_guard.set_session(chat_id, <归因身份>)`；
+- **读**：工具执行（`write_file` / `patch` / `terminal` ⇒ `check_path` / `check_command`
+  ⇒ `request_code_modify_approval`）跑在 `run_feishu._run_async` 另起的线程 +
+  另一套事件循环里。
+
+⇒ 会话上下文用 **`contextvars`** 保存（**不是** thread-local：两处不同线程；
+**也不是**进程级全局：那会在并发会话/实例之间串号）。跨线程交接由
+`_run_async` 显式 `contextvars.copy_context()` 完成 —— 目标线程以调用线程的
+上下文**快照**启动，线程隔离语义不变（执行线程内的改动不回流）。
+
+**没有会话上下文时**（工具调用回合 / 分身 / 非会话回合）审批仍须送达人类：
+
+1. 回落到该 profile 的 home channel（`_feishu_bridge.profile_home_channel`：
+   `profile.yaml` 的 `deployment.home_channel.feishu_chat_id`，单一真源）；
+2. 进程**未声明** `SHEPHERD_PROFILE` 时，认**显式**配置的 `FEISHU_HOME_CHANNEL`；
+3. 两者皆无 ⇒ **告警 + 留痕**（`[approval] … nobody will see this request` /
+   `[card] approval … result=fail reason=…`）并 `fail-closed`（绝不静默）。
+
+### 7.2 身份两轨与归因
+
+一个进程里有**两件事**容易混为一谈，必须分开：
+
+- **运行身份**（`PROFILE`）：路径 / 凭据 / 配置查找 / 权限与开发者模式判据 /
+  出站路由 —— 这些地方必须有个实例名，未声明 `SHEPHERD_PROFILE` 时回落框架默认
+  （`security.roles.DEFAULT_PROFILE_ID`）；该默认值**不携带任何权限含义**
+  （角色只看 `profile.yaml` 的 `role:` 字段，见 [开发者模式](developer-mode.md)）。
+- **归因身份**（`ATTRIBUTION_PROFILE`）：留痕 `agent=` / 审计 `operator_profile` /
+  审批 `requester` —— 只认**显式声明**的那一个；未声明 ⇒ 如实记「未知」。
+  拿运行身份的默认回落值去做归因，等于把「没人声明过」写成「就是它干的」，
+  多实例共用同一进程环境时审计追溯会失真。
+
+读取与默认值策略**单点收敛**在 `security/roles.py`
+（`env_profile_id` / `current_profile_id` / `profile_id_is_explicit`）；
+`gateway/card_trace.py`、`_feishu_bridge.py`、`gateway/run_feishu.py` 一律调它，
+不再各写一份。网关启动时未声明身份 ⇒ 打一行 `[identity] ⚠️` 自检告警（可 grep）。
+
+**不变的东西**：`fail-closed` 语义、有会话上下文时的投递路径、判据
+「身份 × 开发者模式 × 目标」（见 [开发者模式](developer-mode.md)）——本节约定的
+只是「上下文怎么传」与「归因字段填什么」。
+
 ---
 
 ## 八、代码位置
 
 - `src/shepherd/security/self_guard.py` — 保护清单、命令/路径检查、**身份 × 开发者模式 × 目标判据**（`_self_modify_result` / `_classify_target` / `_is_profile_soul_path`）、审批衔接、审计写入（拦截 + 放行留痕）
-- `src/shepherd/security/roles.py` — 角色与身份解析 + **开发者模式开关**（`get_profile_developer_mode`）
+- `src/shepherd/security/roles.py` — 角色与身份解析 + **开发者模式开关**（`get_profile_developer_mode`）+ **身份读取单点**（`env_profile_id` / `current_profile_id` / `profile_id_is_explicit`）
 - `src/shepherd/security/approval.py` — 风险等级与审批模式
 - `src/shepherd/security/audit.py` — 审计日志
 - `src/shepherd/approval/` — 审批引擎、平台审批适配器、审批守卫
+- `src/shepherd/_feishu_bridge.py` — home channel 解析（无会话上下文时的回落目标）
+- `src/shepherd/gateway/card_trace.py` — 卡片留痕（`agent=` 归因字段）
+- `src/shepherd/gateway/run_feishu.py` — 会话上下文写入（`set_session`）+ 跨线程交接（`_run_async` 的 `copy_context()`）+ 身份两轨
 - `src/shepherd/tools/` — 工具层接入路径检查（写入类工具）
 - `src/shepherd/skills/` — 技能发布通道（受控通道的实现方）
 
@@ -197,6 +245,9 @@ python3 -m pytest tests/test_soul_readonly.py -q
 
 # 审批与审计
 python3 -m pytest tests/ -k approval -q
+
+# 会话上下文跨线程 + 归因身份 + 无会话回落（本节约定的机检）
+python3 -m pytest tests/test_approval_session_context.py -q
 
 # 全量
 python3 -m pytest tests/ -q

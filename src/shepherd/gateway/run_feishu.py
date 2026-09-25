@@ -5,6 +5,7 @@ Design: docs/design/message-reliability.md
 Design: docs/design/ack-and-status.md
 """
 import concurrent.futures
+import contextvars
 import re
 import json, os, sys, asyncio, threading, time, signal, yaml, random, queue
 from pathlib import Path
@@ -28,8 +29,29 @@ from shepherd.paths import (  # noqa: E402
     get_user_skills_dir,
     get_workspace_path,
 )
+from shepherd.security.roles import (  # noqa: E402
+    current_profile_id,
+    env_profile_id,
+    profile_id_is_explicit,
+)
 
-PROFILE = os.environ.get("SHEPHERD_PROFILE", "muyangren")
+# ── 身份两轨 · Two identity tracks（Flute-10 · F5 归因失真）───────────────
+#   ``PROFILE``            运行身份（**结构性**：路径 / 凭据 / 配置 / 权限 / 出站路由）
+#                          —— 未显式声明 ``SHEPHERD_PROFILE`` ⇒ 回落框架默认；
+#   ``ATTRIBUTION_PROFILE`` 归因身份（留痕 / 审批 ``requester``）= **显式声明**
+#                          —— 未声明 ⇒ 空串 ⇒ 消费端如实记「未知」。
+# ⚠️ 别把两者混用：拿运行身份的默认回落值去做归因，等于把「没人声明过」写成
+#    「就是那只羊干的」——多实例共用同一进程环境时审计追溯会失真。
+#    读取与默认值策略单点收敛在 ``shepherd.security.roles``（见其文档）。
+PROFILE = current_profile_id()
+ATTRIBUTION_PROFILE = env_profile_id()
+if not profile_id_is_explicit():
+    print(
+        "[identity] ⚠️ SHEPHERD_PROFILE not declared — runtime identity falls back to the "
+        f"framework default '{PROFILE}'; attribution (audit operator / approval requester / "
+        "card trace agent=) is recorded as unknown. Set SHEPHERD_PROFILE for this instance.",
+        flush=True,
+    )
 SHEPHERD_HOME = get_shepherd_home()
 CREDS_FILE = os.path.join(SHEPHERD_HOME, f"feishu-creds-{PROFILE}.json")
 if not os.path.exists(CREDS_FILE):
@@ -1982,6 +2004,12 @@ def _run_async(
     manual loop management — it correctly handles loop lifecycle in a new
     thread and avoids Python 3.11's nesting detection.
 
+    🔴 会话上下文会**随线程一起交接**（Flute-10 · F1）：目标线程以调用线程的
+    ``contextvars`` 快照启动（``copy_context()``）—— 调用方（消息处理线程）先
+    调 ``self_guard.set_session(chat_id, …)``，执行线程内的 asyncio 任务 /
+    ``asyncio.to_thread`` 即可读到**同一份**会话上下文（审批卡据此定位回会话）。
+    没有这一步，工具执行与消息处理「写读不同线程」⇒ 上下文丢失 ⇒ 审批 fail-closed。
+
     If heartbeat_chat_id and heartbeat_adapter are provided, sends a progress
     message every 3 minutes — but only when no tool activity has occurred
     recently (tools are already visible to the user).
@@ -1999,8 +2027,18 @@ def _run_async(
     start_time = time.time()
     done = threading.Event()
 
+    # 🔴 会话上下文交接 · Hand the calling thread's context to the worker thread
+    #    （Flute-10 · F1）：``contextvars`` **不会**自动跨
+    #    ``ThreadPoolExecutor`` 的线程（Executor 线程以空上下文启动）。消息线程里
+    #    ``sg_set_session(chat_id, …)`` 写入的会话上下文必须在这里**显式复制**，
+    #    否则工具执行（另起线程 + 另起事件循环）读到的是空 ``chat_id``
+    #    ⇒ 审批卡没有会话上下文 ⇒ 无从投递 ⇒ fail-closed（实测 12/12）。
+    #    复制的是**当场快照**：执行线程内对上下文的改动不回流到调用线程，
+    #    线程隔离（不串号）语义与 thread-local 时期逐字一致。
+    _session_ctx = contextvars.copy_context()
+
     def _target():
-        return asyncio.run(coro)
+        return _session_ctx.run(asyncio.run, coro)
 
     def _heartbeat():
         while not done.wait(180):
@@ -3581,7 +3619,12 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     #    与「能不能改框架源码」无关（无并行判据）。
     from shepherd.security.self_guard import set_session as sg_set_session
 
-    sg_set_session(chat_id, PROFILE)
+    # 归因身份用 ``ATTRIBUTION_PROFILE``（**显式声明**的那一个；未声明 ⇒ 空 ⇒
+    # 审批 requester / 留痕如实记 unknown），**不是**运行身份的默认回落值 ——
+    # 见文件头「身份两轨」（Flute-10 · F5）。
+    # 会话上下文的传递见 ``_run_async``：那里 ``copy_context()`` 把这两个值
+    # 交给执行线程（工具执行与消息处理不在同一线程；Flute-10 · F1）。
+    sg_set_session(chat_id, ATTRIBUTION_PROFILE)
 
     # 自动创建 Flow Story：命中的流程型 RUN_FLOW → 自动建 Story（ops-flow 可达，不只 coding-flow）
     # docs/design/flow-engine.md：done 焦点 + 新 Flow 唯一命中 → story_confirm=True（反问确认，不自动建/复用）

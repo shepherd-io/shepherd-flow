@@ -268,9 +268,16 @@ class TestDefaultHomeChannelResolver:
         assert _targets(rec) == [HOME_CHAT]
 
     def test_unset_profile_does_not_guess(self, monkeypatch):
-        """未设 ``SHEPHERD_PROFILE`` ⇒ **不猜**默认 profile（猜错会叫到别家的人）。"""
+        """无任何依据 ⇒ 空串（**绝不猜** profile：猜错会叫到别家的人）。
+
+        ⚠️ 「不猜 profile」≠「忽略显式配置的落地渠道」：未声明 ``SHEPHERD_PROFILE``
+        时进程会认**显式**配置的 ``FEISHU_HOME_CHANNEL``（明确意图，见
+        ``test_approval_session_context.py``）。本用例把两者都清掉，
+        验的是「连显式渠道也没有」时的保守行为。
+        """
         monkeypatch.delenv("SHEPHERD_PROFILE", raising=False)
         monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)
+        monkeypatch.delenv("FEISHU_HOME_CHANNEL", raising=False)
 
         assert profile_home_channel() == ""
         assert default_home_channel() == ""

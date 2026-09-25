@@ -46,18 +46,56 @@ ROLE_STANDARD = "standard"
 _ROLE_VALUES = frozenset({ROLE_PLATFORM_ADMIN, ROLE_SKILL_ADMIN, ROLE_STANDARD})
 _ADMIN_ROLES = frozenset({ROLE_PLATFORM_ADMIN, ROLE_SKILL_ADMIN})
 
-# 框架默认 profile id · Framework default profile id — 仅作为 ``SHEPHERD_PROFILE``
-# 未设置时的**运行身份**回落（the code default for SHEPHERD_PROFILE elsewhere）。
+# 框架默认 profile id · Framework default profile id — **只**用于「运行身份」回落：
+# 结构性场合（路径 / 凭据 / 配置查找 / 权限判据 / 出站路由）必须有个实例名，
+# 未显式声明时用它（the code default for SHEPHERD_PROFILE elsewhere）。
 # ⚠️ 它**不携带任何权限含义**：角色一律只看 profile.yaml 顶层 ``role:`` 字段。
+# ⚠️ 它**不是归因值**：留痕 / 审计 / 审批 requester 要的是「谁**声明**了自己」
+#    ⇒ 用 :func:`env_profile_id`（未声明 ⇒ 空串 ⇒ 如实记未知），绝不把框架默认名
+#    写成「就是它干的」（多实例共用同一进程环境时审计追溯会失真）。
+#    判据与用法见 docs/security/self-guard.md（会话上下文与归因）。
 DEFAULT_PROFILE_ID = "muyangren"
 
 # 已告警过的文件（避免每次扫描重复刷日志）· Files already warned about.
 _warned_paths: set[str] = set()
 
 
+def env_profile_id() -> str:
+    """**显式**声明的运行 profile（未声明 / 空 ⇒ 空串）· Explicitly declared profile id.
+
+    ``SHEPHERD_PROFILE`` 的**唯一读取点**：读取与默认值策略只在 roles.py 收敛，
+    其余模块（``gateway.card_trace`` / ``_feishu_bridge`` / ``gateway.run_feishu``）
+    一律调这里 —— 避免「有的默认 muyangren、有的默认空串」的漂移。
+
+    用途（两处，语义都不含糊）：
+      - **归因**（留痕 ``agent=`` / 审计 ``operator_profile`` / 审批 ``requester``）
+        ⇒ 未声明必须如实呈现为「未知」，**不得伪造**默认实例名；
+      - **无会话上下文时的回落目标**（审批卡送人类）⇒ 见
+        :func:`shepherd._feishu_bridge.profile_home_channel`。
+
+    本函数**绝不抛**、**绝不回落默认值**。
+    """
+    return (os.environ.get("SHEPHERD_PROFILE") or "").strip()
+
+
 def current_profile_id() -> str:
-    """当前运行 profile · Current profile id (SHEPHERD_PROFILE, default muyangren)."""
-    return os.environ.get("SHEPHERD_PROFILE", DEFAULT_PROFILE_ID)
+    """当前**运行身份** profile · Runtime identity (explicit env, else the framework default).
+
+    与 :func:`env_profile_id` 的分工见其文档：本函数供**结构性**场合使用
+    （路径 / 凭据 / 配置查找 / 权限与开发者模式判据 / 出站路由）——
+    这些地方必须有个实例名，未显式声明时回落 :data:`DEFAULT_PROFILE_ID`
+    （未声明时的取值与改动前逐字一致；显式声明时空串不再被当成一个实例名）。
+    """
+    return env_profile_id() or DEFAULT_PROFILE_ID
+
+
+def profile_id_is_explicit() -> bool:
+    """运行身份是否由环境**显式**声明 · Whether SHEPHERD_PROFILE was declared.
+
+    供启动自检：未声明 ⇒ 运行身份是框架默认回落，归因字段会如实记为「未知」
+    ⇒ 应补上 ``SHEPHERD_PROFILE``（多实例共用同一环境时尤其重要）。
+    """
+    return bool(env_profile_id())
 
 
 def _read_profile_config(profile_id: str) -> dict:

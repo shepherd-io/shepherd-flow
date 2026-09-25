@@ -19,6 +19,7 @@ import time
 import yaml
 
 from .paths import get_profile_dir
+from .security.roles import current_profile_id, env_profile_id
 
 
 # ─── 配置读取 ────────────────────────────────────────────
@@ -55,14 +56,25 @@ def profile_home_channel(profile_id: str = "") -> str:
     别的实例 —— 回落目标猜错等于把人叫到隔壁屋。
 
     Args:
-        profile_id: profile 名；留空 ⇒ 取 ``SHEPHERD_PROFILE``。
-            **未设也不猜默认 profile**（理由同上）⇒ 返回空串。
+        profile_id: profile 名；留空 ⇒ 取 ``SHEPHERD_PROFILE``（单一读取点：
+            ``security/roles.env_profile_id`` —— **未声明 ⇒ 空串，不猜 profile**，
+            理由同上）。
+
+    🔴 **未声明 profile 时不猜 profile，但认「显式配好的落地渠道」**（Flute-10 · F1）：
+        进程**没有**声明 ``SHEPHERD_PROFILE``（工具执行 / 分身 / 非会话回合的常见形态），
+        却又**显式**配了 ``FEISHU_HOME_CHANNEL`` ⇒ 用后者。
+        这是**明确意图**而非猜测：环境变量本身就是「本项目的人类在哪个会话」的
+        显式声明（``_get_bridge_config`` 亦以其为兼容优先级），只是**多实例共用同一
+        环境**时不如 profile.yaml 精确；没有声明 profile 时，它是唯一的落地依据。
+        审批**本质是给人类的** ⇒ 无会话上下文时宁可送到这个显式渠道，也不让它无声消失
+        （送到之后仍有 ``[approval]`` 告警 + ``[card] approval`` 留痕可追溯）。
+        profile 一旦声明 ⇒ 仍**只认**该 profile 的 profile.yaml（env 不参与，避免误投）。
 
     本函数**绝不抛**：调用方多用它做兜底，兜底自己不能再炸主链路。
     """
-    pid = (profile_id or os.environ.get("SHEPHERD_PROFILE", "")).strip()
+    pid = (profile_id or env_profile_id()).strip()
     if not pid:
-        return ""
+        return (os.environ.get("FEISHU_HOME_CHANNEL", "") or "").strip()
     try:
         return (_read_profile_home_channel(get_profile_dir(pid)) or "").strip()
     except Exception:  # noqa: BLE001 - 取不到就返回空串（由调用方告警）
@@ -81,7 +93,9 @@ def _get_bridge_config() -> tuple[bool, str, str]:
     - profile_dir 必须展开为完整路径（HERMES_HOME/HOME 用于 lark-cli
       bot 身份隔离；相对路径会导致桥接误用默认 bot）。
     """
-    profile_id = os.environ.get("SHEPHERD_PROFILE", "muyangren")
+    # profile id 走读取单点（``security/roles``，Flute-10 · F5）：这里要的是
+    # **目录**，必须有实例名 ⇒ 用运行身份（未显式声明 ⇒ 框架默认回落）。
+    profile_id = current_profile_id()
     profile_dir = get_profile_dir(profile_id)
 
     chat_id = os.environ.get("FEISHU_HOME_CHANNEL", "")

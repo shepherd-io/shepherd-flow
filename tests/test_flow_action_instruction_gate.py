@@ -207,7 +207,10 @@ class TestActionInstructionGate:
         # 豁免只看 profile.yaml 的 developer_mode 显式开关）⇒ 这里只钉「SelfGuard 会话
         # 装配在闸门之后」，并反向钉死旧调用不得复活（无并行判据）
         # · docs/security/developer-mode.md §五
-        assert SOURCE.index("sg_set_session(chat_id, PROFILE)") > gate_at
+        # 归因身份改传 ATTRIBUTION_PROFILE（显式声明的那一个；未声明 ⇒ 如实记未知）：
+        # 与「运行身份 PROFILE」是两轨，见 docs/security/self-guard.md（身份两轨与归因）。
+        assert SOURCE.index("sg_set_session(chat_id, ATTRIBUTION_PROFILE)") > gate_at
+        assert "sg_set_session(chat_id, PROFILE)" not in SOURCE
         assert "sg_determine_flow_mode" not in SOURCE
 
     def test_weak_match_never_passes_confirm_gate(self):

@@ -87,6 +87,7 @@ v2.6 判据解耦（2026-09-25）：**「能不能改代码」与「能不能做
 from __future__ import annotations
 
 import base64
+import contextvars
 import fnmatch
 import glob
 import json
@@ -94,7 +95,6 @@ import os
 import re
 import shlex
 import sqlite3
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -110,6 +110,8 @@ from ..paths import (
 from .roles import (
     ROLE_PLATFORM_ADMIN,
     can_publish_skills,
+    current_profile_id,
+    env_profile_id,
     get_profile_developer_mode,
     get_profile_role,
 )
@@ -125,8 +127,29 @@ from .roles import (
 _MODE_PRODUCTION = "production"
 _MODE_DEVELOPER = "developer"
 
-# thread-local：当前会话上下文（run_feishu 每条消息在独立线程，天然隔离不串号）
-_tls = threading.local()
+# 会话上下文 · Session context —— ``contextvars``（**可跨线程 / 跨任务传播**）
+#
+# 历史（Flute-10 · F1）：这里原本是 ``threading.local()``，而
+# 「写会话」（消息线程，``run_feishu._process_message`` 调 :func:`set_session`）
+# 与「读会话」（工具执行，跑在 ``run_feishu._run_async`` 另起的线程 / 事件循环里）
+# **不在同一个线程** ⇒ thread-local 读到空 ⇒ 审批卡拿不到 ``chat_id``
+# ⇒ ``code.modify`` 审批 12/12 全部 fail-closed（实测：requester 恒为 ``agent:unknown``）。
+#
+# 改法：``contextvars``。``asyncio`` 原生按上下文传播（Task 创建时复制当前上下文；
+# ``asyncio.to_thread`` 亦复制），跨线程交接由 ``run_feishu._run_async`` 显式
+# ``copy_context()`` 完成 —— **不是进程级全局**（那会在并发的会话/实例之间串号，
+# thread-local 的初衷正是防串号，这里必须保留同样的隔离语义）。
+#
+# 语义逐字保持：
+#   - 未 ``set`` ⇒ 空串（与旧 ``getattr(_tls, "chat_id", "")`` 一致）；
+#   - ``set_session("", "")`` 显式清空 ⇒ 空串；
+#   - 每个线程 / 任务各有自己的上下文，互不干扰（不串号）。
+_session_chat_id: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "shepherd_self_guard_session_chat_id", default=""
+)
+_session_agent_profile: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "shepherd_self_guard_session_agent_profile", default=""
+)
 
 
 # ── 自我识别 · Self Identity ────────────────────────────────────────
@@ -139,8 +162,12 @@ class SelfIdentity:
       SHEPHERD_SELFGUARD_PROCESS        — 逗号分隔的进程特征词
       SHEPHERD_SELFGUARD_PROTECTED_DIRS — 冒号分隔的保护目录（覆盖默认 4 项）
       SHEPHERD_SELFGUARD_PROTECTED_FILES — 冒号分隔的受保护文件（**追加**到默认清单）
-      SHEPHERD_PROFILE                  — 当前 agent 的 profile id（默认 muyangren），
-                                          决定层 A 自我保护的身份目录
+      SHEPHERD_PROFILE                  — 当前 agent 的 profile id（**运行身份**：
+                                          未显式声明时回落框架默认 ``muyangren``），
+                                          决定层 A 自我保护的身份目录；**归因**
+                                          （留痕 / 审计 / 审批 requester）另用
+                                          :meth:`attribution_profile_id`，
+                                          未声明时如实记「未知」而不伪造默认名。
     """
 
     service_name: str = "shepherd-gateway"
@@ -148,8 +175,24 @@ class SelfIdentity:
 
     @classmethod
     def profile_id(cls) -> str:
-        """当前 agent 的 profile id · Own profile id (SHEPHERD_PROFILE, default muyangren)."""
-        return os.environ.get("SHEPHERD_PROFILE", "muyangren")
+        """当前**运行身份** profile · Runtime identity (explicit env, else framework default).
+
+        供**结构性**场合使用：保护目录 / 凭据 / 配置 / 权限与开发者模式判据。
+        取值经 ``roles.current_profile_id()`` 单点解析（读取与默认值策略只在
+        ``security/roles.py`` 收敛，不在各模块各写一份）。
+        """
+        return current_profile_id()
+
+    @classmethod
+    def attribution_profile_id(cls) -> str:
+        """**归因**用 profile id（显式声明；未声明 ⇒ 空串）· Profile id for attribution.
+
+        留痕 / 审计 ``operator_profile`` / 审批 ``requester`` 用的是**这个** ——
+        「谁声明了自己」。未声明就必须如实呈现为未知，不能把运行身份的默认回落
+        （``muyangren``）写成「就是它干的」：多实例共用同一进程环境时，
+        那样会让审计追溯失真（``roles.env_profile_id`` 文档）。
+        """
+        return env_profile_id()
 
     @classmethod
     def profile_dir(cls) -> str:
@@ -1553,20 +1596,33 @@ def set_approval_deps(engine: Any, adapter: Any) -> None:
 
 
 def set_session(chat_id: str = "", agent_profile: str = "") -> None:
-    """设置当前会话上下文（thread-local）· Set current session context (thread-local).
+    """设置当前会话上下文（``contextvars``，**可跨线程 / 跨任务传播**）· Set session context.
 
-    run_feishu 每条消息在独立线程调用，审批卡回执定位到当前会话。
+    ``run_feishu`` 每条消息在独立线程调用（``set_session(chat_id, <归因身份>)``）；
+    随后 ``_run_async`` 以 ``copy_context()`` 把上下文交给执行线程 ⇒ 工具执行里
+    触发的审批卡能定位回当前会话（Flute-10 · F1；线程隔离语义不变，不串号）。
+
+    想从别的线程显式继承本上下文，用 ``contextvars.copy_context()`` 后
+    ``ctx.run(fn)``；**不要**把这里改回进程级全局变量。
+
+    Args:
+        chat_id: 来源会话（无会话上下文 ⇒ 空串 ⇒ 审批层回落 home channel）。
+        agent_profile: 归因身份（留痕 / 审批 ``requester``）。**传入的是
+            「谁声明了自己」** —— 未显式声明就传空串，由消费端如实记未知，
+            不要拿运行身份的默认回落值来顶替（见 ``roles.env_profile_id``）。
     """
-    _tls.chat_id = chat_id
-    _tls.agent_profile = agent_profile
+    _session_chat_id.set(chat_id)
+    _session_agent_profile.set(agent_profile)
 
 
 def session_chat_id() -> str:
-    return getattr(_tls, "chat_id", "")
+    """当前会话 chat id（未设置 ⇒ 空串）· Session chat id ("" when unset)."""
+    return _session_chat_id.get() or ""
 
 
 def session_agent_profile() -> str:
-    return getattr(_tls, "agent_profile", "")
+    """当前归因身份（未设置 ⇒ 空串）· Session agent profile ("" when unset)."""
+    return _session_agent_profile.get() or ""
 
 
 async def request_code_modify_approval(
