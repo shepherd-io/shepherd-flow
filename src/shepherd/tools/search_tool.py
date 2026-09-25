@@ -326,7 +326,10 @@ def _exclusion_note(engine: str, root: Path) -> str:
     parts = [f"已排除 {len(EXCLUDED_DIRS)} 类重目录[{', '.join(EXCLUDED_DIRS)}]"]
     if engine == "rg":
         parts.append("隐藏目录/二进制/.gitignore 由 rg 引擎自身处理")
-        opened = sorted(relaxed)
+        # ⚠️ 显式指定隐藏根 ⇒ **必须**与 grep 分支同语义：把「已放开」讲出来。
+        # 旧实现只在 grep 分支收集 hidden_root，导致装了 rg 之后「显式隐藏根」
+        # 仍能搜到、但**提示里不再说已放开** ⇒ 静默 = 正确性缺陷（本函数首条纪律）。
+        opened = (["隐藏目录"] if hidden_root else []) + sorted(relaxed)
     else:
         parts.append("隐藏目录/二进制由引擎处理（--exclude-dir='.*' / -I / find -not -path '*/.*'）")
         opened = (["隐藏目录"] if hidden_root else []) + sorted(relaxed)
