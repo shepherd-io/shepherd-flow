@@ -149,17 +149,22 @@ FRAMEWORK_EVENT_TOOLS: tuple[str, ...] = (
 # 这批工具的框架事件**已由工具自身回调发出**（``tools/story_phase._notify`` →
 # 网关 ``_deliver_out(kind=framework_event)``）⇒ 状态层只做静默（不补发第二条）：
 #   · story_advance   成 / 败两分支都发（advanced / advance_rejected）
-#   · story_complete  仅成功分支发（completed）；拒绝分支无事件 ⇒ 回落进度行
+#   · story_complete  仅成功分支发（completed）；拒绝分支无事件 ⇒ 不成事件
+#     （回落路径由适配器定：逐行输出型 CLI／journald 仍打印完成行；
+#      飞书按方案 B 不发非 force 完成行 —— 拒绝理由由 Agent 回复正文承载）
 FRAMEWORK_EVENT_CALLBACK_TOOLS: frozenset[str] = frozenset(
     {"story_advance", "story_complete"}
 )
 
 #: 各工具的「持久变更」信号 · Persistent-change signals per tool.
-#: 命中 ⇒ **系统持久对象已变更** ⇒ 框架事件；未命中 ⇒ 回落工具进度灰字。
+#: 命中 ⇒ **系统持久对象已变更** ⇒ 框架事件；未命中 ⇒ 不成事件
+#: （回落路径由适配器定：逐行输出型照打印完成行；飞书不发非 force 完成行）。
 #: 值里的候选用 ``==`` 比较（``True`` 不算命中字符串，反之亦然）。
 _PERSISTENT_CHANGE_SIGNALS: dict[str, tuple[tuple[str, tuple[Any, ...]], ...]] = {
     # story_create 只认**建 Story**：建 phase / task 属结构细化（过程性、高频），
-    # 把过程信息也做醒目 = 噪音²，反而淹没真事件 ⇒ 保持进度行。
+    # 把过程信息也做醒目 = 噪音²，反而淹没真事件 ⇒ 不成事件（故不成醒目事件）。
+    # 回落路径由适配器定：逐行输出型 CLI／journald 仍打印该调用；
+    # 飞书按方案 B 不发非 force 完成行 ⇒ 结构细化在飞书侧静默（有意接受）。
     "story_create": (("created", ("story",)),),
     "story_archive": (("status", ("archived", "reopened")),),
     "story_delete": (("status", ("deleted",)),),
@@ -853,11 +858,40 @@ class FeishuStatusReporter(StatusReporter):
         super().tool_called(tool_name, args, force=force)
 
     def tool_done(self, tool_name: str, args: dict | None = None, *, elapsed_ms: float = 0, result: str = "", force: bool = False) -> None:
-        """持久化工具 ⇒ 框架事件（post+md）；未造成持久变更 ⇒ 回落普通进度行."""
+        """完成行分层路由 —— **代码顺序不可换**（换了会误杀框架工具）.
+
+        ① **框架事件优先**：``FRAMEWORK_EVENT_TOOLS`` 且本次调用造成持久变更
+           ⇒ 事件已发 ⇒ 静默返回（**非 force 也要发** —— 不受方案 B 影响）。
+        ② **非 ``force`` 的完成行 ⇒ 不发**（方案 B）：``tool_called`` 已经发过
+           那一条 ⇒ 同一次调用**恒 1 条**。此前完成行另发一条新消息，全靠 5 秒
+           节流窗口压制 ⇒ 执行 <5s 时被吞（1 条）、>5s 时两条都出（2 条）——
+           同一次调用两种条数，正是本次要修的不一致。
+           语义对齐 Hermes（``gateway/run.py``：``tool.completed`` 直接丢弃）。
+        ③ ``force=True``（审批类 ``APPROVAL_TOOLS``）⇒ 逐字保留
+           ``super().tool_done(...)`` —— 「⏳ 状态先于授权卡可见」不可失。
+
+        ⚠️ **只做减法**：``force`` 通道与框架事件通道的可见性逐字不变；
+        逐行输出型（CLI／journald）**不受本覆写影响**（它们走基类，保留完成行
+        与结果预览 —— 那是调试可观测性，条数不是问题）。
+
+        📌 适用范围：本规则是「**每条上报 = 一条消息**」形态的通用纪律，飞书是今日
+        唯一实例；后续新增**无编辑能力的消息平台**必须共用同一条规则，否则
+        「同一次调用两行」会在那里复现。
+
+        设计：``docs/design/ack-and-status.md`` §2.8.2 ①「完成行不发」。
+
+        已知代价（有意接受）：非 ``force`` 路径失去 ``_result_preview`` 结果预览
+        —— Hermes 本来就没有结果预览 ⇒ 属**对齐**，非退化。
+        """
+        # ① 框架事件优先（非 force 也要发）· framework events first
         if tool_name in FRAMEWORK_EVENT_TOOLS and self.framework_tool_event(
             tool_name, args, result=result
         ):
             return
+        # ② 非 force 的完成行不发（方案 B）· no completion line without force
+        if not force:
+            return
+        # ③ force=True（审批类）⇒ 逐字保留 · approval path unchanged
         super().tool_done(tool_name, args, elapsed_ms=elapsed_ms, result=result, force=force)
 
     def _emit_framework_event(self, message: str) -> None:

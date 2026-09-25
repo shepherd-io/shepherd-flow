@@ -943,16 +943,35 @@ class TestPersistentToolRouting:
         _form = adapter.send_text_sync.call_args.kwargs.get("form")
         assert _form == "markdown", f"形态被降级为 {_form}"
 
-    def test_failed_archive_falls_back_to_progress_line(self, framework_sink):
-        """未造成持久变更（失败）⇒ **不是事件** ⇒ 回落进度行（不静默）。"""
+    def test_failed_archive_keeps_progress_line_on_force(self, framework_sink):
+        """未造成持久变更（失败）＋ ``force=True`` ⇒ **不是事件** ⇒ 回落进度行（不静默）。
+
+        双身份交叉点：``story_archive`` ∈ ``APPROVAL_TOOLS ∩ FRAMEWORK_EVENT_TOOLS``
+        —— 事件不成立时**审批通道照旧**（真实调用形态见 ``core/loop.py``：
+        ``force=tc_name in APPROVAL_TOOLS``）。
+        """
         reporter, adapter = self._reporter()
         reporter.tool_done(
-            "story_archive", {"story_id": "story-b483744f"}, result=RESULT_ARCHIVE_FAILED
+            "story_archive", {"story_id": "story-b483744f"},
+            result=RESULT_ARCHIVE_FAILED, force=True,
         )
         assert framework_sink == []
         assert adapter.send_text_sync.call_count == 1
         line = adapter.send_text_sync.call_args[0][1]
         assert "⚠️" in line and "story-b483744f" in line   # 失败可见
+
+    def test_failed_archive_without_force_is_silent(self, framework_sink):
+        """方案 B：非 force 的完成行不发 ⇒ 未成事件也不回落灰字（同一次调用恒 1 条）。
+
+        生产中 ``story_archive`` 恒带 ``force=True``（∈ ``APPROVAL_TOOLS``）
+        ⇒ 本分支只在**非审批上下文**出现；此处钉死「减法只减非 force 通道」。
+        """
+        reporter, adapter = self._reporter()
+        reporter.tool_done(
+            "story_archive", {"story_id": "story-b483744f"}, result=RESULT_ARCHIVE_FAILED
+        )
+        assert framework_sink == []
+        assert adapter.send_text_sync.call_count == 0
 
     def test_archive_reopen_branch_reports_reopen(self, framework_sink):
         reporter, _ = self._reporter()
@@ -985,15 +1004,20 @@ class TestPersistentToolRouting:
         )
         assert "未绑定" in framework_sink[-1][1]
 
-    def test_create_phase_stays_a_progress_line(self, framework_sink):
-        """结构细化（建 phase）⇒ 进度行：事件密度不能被高频过程信息淹没。"""
+    def test_create_phase_non_event_done_is_silent(self, framework_sink):
+        """结构细化（建 phase）⇒ 未造成持久变更 ⇒ 不是事件；且**非 force 的完成行不发**
+        （方案 B）⇒ 零输出。
+
+        事件密度仍不会被高频过程信息淹没（这条纪律由「不发」更强地满足）；
+        代价是失去该行的结果预览 —— 有意接受，见 ``FeishuStatusReporter.tool_done``。
+        """
         reporter, adapter = self._reporter()
         reporter.tool_done(
             "story_create", {"entity": "phase", "title": "需求分析"},
             result=RESULT_CREATED_PHASE,
         )
         assert framework_sink == []
-        assert adapter.send_text_sync.call_count == 1
+        assert adapter.send_text_sync.call_count == 0
 
     def test_approval_tool_keeps_progress_then_emits_event(self, framework_sink):
         """story_delete ∈ APPROVAL_TOOLS：⏳ 进度行保留（审批可见性），完成才是事件。"""
@@ -1016,7 +1040,7 @@ class TestPersistentToolRouting:
             # story_advance：成/败两分支都由回调发事件 ⇒ 状态层静默（不重复发）
             ("story_advance", RESULT_ADVANCED, True),
             ("story_advance", RESULT_ADVANCE_REJECTED, True),
-            # story_complete：只有成功分支回调发事件
+            # story_complete：只有成功分支回调发事件（拒绝分支 ⇒ 非 force 完成行不发）
             ("story_complete", RESULT_COMPLETED, True),
             ("story_complete", RESULT_COMPLETE_REJECTED, False),
         ],
@@ -1029,7 +1053,8 @@ class TestPersistentToolRouting:
         assert handled is silent, f"{tool} handled={handled} 期望 {silent}"
         assert framework_sink == [], "状态层不得补发（回调已发）"
         reporter.tool_done(tool, {"story_id": "s1"}, result=result)
-        assert adapter.send_text_sync.call_count == (0 if silent else 1)
+        # 方案 B：非 force 的完成行不发 ⇒ 回调已发 / 未发的两条支路在这里都是 0
+        assert adapter.send_text_sync.call_count == 0
 
     def test_framework_events_bypass_throttle(self, framework_sink):
         """事件不能被 5s/60s 节流窗口吞掉（与审批工具 force 同源理由）。"""
