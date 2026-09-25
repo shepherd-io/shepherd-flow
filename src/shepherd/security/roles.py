@@ -3,8 +3,13 @@
 Role-based access control for framework-shared capabilities:
 
   - platform-admin: framework/platform administrator. May publish shared
-    skills and initiate framework changes. Granted **only** by an explicit
-    ``role:`` declaration in that profile's profile.yaml.
+    skills and perform **management-level** operations (profile config,
+    protected dirs) after explicit authorization. Granted **only** by an
+    explicit ``role:`` declaration in that profile's profile.yaml.
+    ⚠️ It does **not** by itself grant framework-source (``src/``) writes —
+    those are gated by ``developer_mode`` alone (orthogonal dimensions:
+    "can I change code" × "can I administer"), see
+    docs/security/developer-mode.md §三·补.
   - skill-admin: authorized to publish shared (L2) skills.
   - standard: default for every profile that does not declare a role —
     business execution plus private (L3) skill growth.

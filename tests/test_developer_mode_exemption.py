@@ -1,11 +1,16 @@
-"""开发者模式 × 管理员 ⇒ 框架源码豁免 · Developer mode × platform-admin exemption.
+"""开发者模式 ⇒ 框架源码豁免 × role ⇒ 管理权限 · Decoupled judgement (v2.6).
 
-设计 · Design: docs/security/developer-mode.md（唯一真源）
+设计 · Design: docs/security/developer-mode.md §三·补（唯一真源）
 
-覆盖 · Coverage:
-  - 档 1：``developer_mode`` ＋ platform-admin ⇒ 框架源码读写**免审批放行** ＋ 留痕
-  - 档 2：platform-admin（生产模式）⇒ 框架源码**需明确授权**（approval，不得直接放行）
-  - 档 3：非管理员 ⇒ 框架源码**拒绝**（无论是否开发者模式）
+覆盖 · Coverage（两个维度**正交**，互不推导）:
+  - 代码维度（只看 ``developer_mode``，**不看 role**）：
+    - 档 1：``developer_mode: true``（**不限角色**）⇒ 框架源码**免审批放行** ＋ 留痕
+    - 档 2：platform-admin（**生产模式**）⇒ 框架源码**需明确授权**（不得直接放行）
+    - 档 3：两者皆无 ⇒ 框架源码**拒绝**
+  - 管理维度（**只看 role**，与 ``developer_mode`` 无关）：
+    - profile 配置 / 实例 SOUL / data 等其他保护目录 / L2 共享技能 ⇒ 判据逐字沿用
+    - 🔴 ``developer_mode: true`` 单独**不带来任何管理权限**（纯开发者改配置 / SOUL / data
+      一律不放行 —— 证明管理权限没有被开发者身份放大）
   - 永不豁免①：人格定义 SOUL（框架内置 / 实例自有）⇒ 任何档都不放行
   - 永不豁免②：凭据 / 密钥 / 审计库 ⇒ 任何身份一律拒绝
   - 缺省即生产模式（fail-closed）：无开关 / 非布尔真 / 文件缺失
@@ -43,7 +48,7 @@ def _hermetic_home(tmp_path, monkeypatch):
 
     - ``dev-admin``    = platform-admin ＋ developer_mode: true   （档 1）
     - ``prod-admin``   = platform-admin（无开关 ⇒ 生产模式）        （档 2）
-    - ``dev-std``      = developer_mode: true（无 role）            （档 3）
+    - ``dev-std``      = developer_mode: true（**无 role**）        （档 1 —— 解耦后不限角色）
     - ``std``          = 无 role / 无开关                          （档 3）
     不覆盖 SHEPHERD_SELFGUARD_PROTECTED_DIRS ⇒ 走默认保护目录（含框架 src、
     自身份目录、管理员 profile 目录、L2 技能、data）。
@@ -108,57 +113,67 @@ def test_role_and_switch_are_orthogonal(_hermetic_home):
     assert get_profile_role("std") == "standard"
 
 
-# ── 档 1：开发者模式 ＋ 管理员 ⇒ 框架源码免审批放行 ＋ 留痕 ──────────
+# ── 档 1：开发者模式 ⇒ 框架源码免审批放行（**不限角色**）＋ 留痕 ──────
 
-def test_tier1_dev_admin_framework_src_allowed(_hermetic_home, monkeypatch):
-    """验收 #1：开发者模式 ＋ 管理员 ⇒ 框架源码直接放行（write_file / patch 路径）。"""
-    _as(monkeypatch, "dev-admin")
-    for tool in ("write_file", "patch"):
-        r = check_path(_src_file(), tool)
-        assert not r.blocked, tool
-        assert r.decision == "allow", tool
-        assert r.target_class == "framework", tool
-        assert r.mode == "developer", tool
-        assert r.operator == "dev-admin" and r.operator_role == "platform-admin"
+def test_tier1_dev_mode_allows_framework_src_regardless_of_role(_hermetic_home, monkeypatch):
+    """验收 #1（解耦核心）：``developer_mode: true`` ⇒ 框架源码直接放行 —— **不看 role**。
+
+    同一判据下两个样本必须同判：
+      - ``dev-admin``（platform-admin ＋ 开发者模式）—— 旧档 1 的正样本
+      - ``dev-std``（**无 role** 的纯开发者）—— 解耦后新增的正样本（旧档 3 被推翻）
+    """
+    for pid, role in (("dev-admin", "platform-admin"), ("dev-std", "standard")):
+        _as(monkeypatch, pid)
+        for tool in ("write_file", "patch"):
+            r = check_path(_src_file(), tool)
+            assert not r.blocked, (pid, tool)
+            assert r.decision == "allow", (pid, tool)
+            assert r.target_class == "framework", (pid, tool)
+            assert r.mode == "developer", (pid, tool)
+            assert r.operator == pid and r.operator_role == role, (pid, tool)
 
 
 def test_tier1_terminal_write_to_src_allowed(_hermetic_home, monkeypatch):
-    """验收 #1：terminal 真实写目标落在框架 src ⇒ 同样放行（三条写路径一致）。"""
-    _as(monkeypatch, "dev-admin")
-    for cmd in (
-        f"echo 'x' > {FRAMEWORK_SRC}/shepherd/_probe.py",
-        f"sed -i 's/a/b/' {FRAMEWORK_SRC}/shepherd/flow/db.py",
-        f"cp /tmp/staging.py {FRAMEWORK_SRC}/shepherd/_probe.py",
-        f"python -c \"open('{FRAMEWORK_SRC}/shepherd/_probe.py','w').write('x')\"",
-    ):
-        r = check_command(cmd)
-        assert not r.blocked, cmd
-        assert r.decision == "allow" and r.target_class == "framework", cmd
+    """验收 #1：terminal 真实写目标落在框架 src ⇒ 同样放行（三条写路径一致，不限角色）。"""
+    for pid in ("dev-admin", "dev-std"):
+        _as(monkeypatch, pid)
+        for cmd in (
+            f"echo 'x' > {FRAMEWORK_SRC}/shepherd/_probe.py",
+            f"sed -i 's/a/b/' {FRAMEWORK_SRC}/shepherd/flow/db.py",
+            f"cp /tmp/staging.py {FRAMEWORK_SRC}/shepherd/_probe.py",
+            f"python -c \"open('{FRAMEWORK_SRC}/shepherd/_probe.py','w').write('x')\"",
+        ):
+            r = check_command(cmd)
+            assert not r.blocked, (pid, cmd)
+            assert r.decision == "allow" and r.target_class == "framework", (pid, cmd)
 
 
 def test_tier1_pass_through_is_audited(_hermetic_home, monkeypatch):
-    """验收 #1 留痕：谁 × 什么身份（管理员＋开发者模式）× 改了哪个文件。"""
-    _as(monkeypatch, "dev-admin")
-    target = _src_file()
-    r = check_path(target, "patch")
-    assert not r.blocked
-    events = list_events()
-    assert events, "开发者模式放行必须写审计（无痕放行不可接受）"
-    ev = events[0]
-    assert ev["decision"] == "allow"
-    assert ev["mode"] == "developer"
-    assert ev["operator_profile"] == "dev-admin"
-    assert ev["operator_role"] == "platform-admin"
-    assert ev["target_class"] == "framework"
-    assert target in ev["target"]
-    assert ev["tool_name"] == "patch"
-    assert ev["category"] == "self_modify"
+    """验收 #6 留痕：谁 × role × developer_mode × 改了哪个文件（无 role 的开发者同样留痕）。"""
+    for pid, role in (("dev-admin", "platform-admin"), ("dev-std", "standard")):
+        _as(monkeypatch, pid)
+        set_session("", "")
+        target = _src_file()
+        r = check_path(target, "patch")
+        assert not r.blocked, pid
+        audit_block("patch", target, r)
+        events = list_events()
+        assert events, "开发者模式放行必须写审计（无痕放行不可接受）"
+        ev = events[0]
+        assert ev["decision"] == "allow", pid
+        assert ev["mode"] == "developer", pid
+        assert ev["operator_profile"] == pid, pid
+        assert ev["operator_role"] == role, pid
+        assert ev["target_class"] == "framework", pid
+        assert target in ev["target"], pid
+        assert ev["tool_name"] == "patch", pid
+        assert ev["category"] == "self_modify", pid
 
 
 # ── 档 2：管理员（生产模式）⇒ 需明确授权 ────────────────────────────
 
 def test_tier2_prod_admin_framework_src_needs_approval(_hermetic_home, monkeypatch):
-    """验收 #2：生产模式下的管理员改框架源码 ⇒ approval（**不得直接放行**）。"""
+    """验收 #3：生产模式下的管理员改框架源码 ⇒ approval（**不得直接放行**）。"""
     _as(monkeypatch, "prod-admin")
     for at in (check_path(_src_file(), "patch"),
                check_command(f"echo 'x' > {FRAMEWORK_SRC}/shepherd/_probe.py")):
@@ -171,28 +186,122 @@ def test_tier2_prod_admin_framework_src_needs_approval(_hermetic_home, monkeypat
     assert not [e for e in list_events() if e["decision"] == "allow"]
 
 
-# ── 档 3：非管理员 ⇒ 拒绝（无论开发者模式）──────────────────────────
+# ── 档 3：两者皆无（无 developer_mode 且非 platform-admin）⇒ 拒绝 ────
 
-def test_tier3_non_admin_denied_even_with_developer_mode(_hermetic_home, monkeypatch):
-    """验收 #3：非管理员改框架源码 ⇒ 拒绝 —— 开发者模式不构成授权。"""
-    for pid in ("dev-std", "std"):
-        _as(monkeypatch, pid)
-        r = check_path(_src_file(), "patch")
-        assert r.blocked and r.decision == "deny", pid
-        assert r.target_class == "framework", pid
-        # mode 元数据如实记录（dev-std 是 developer，但依然 deny）
-        assert r.mode == ("developer" if pid == "dev-std" else "production"), pid
+def test_tier3_neither_developer_nor_admin_denied(_hermetic_home, monkeypatch):
+    """验收 #4：既无开发者模式、又非管理员 ⇒ 框架源码拒绝（fail-closed）。"""
+    _as(monkeypatch, "std")
+    r = check_path(_src_file(), "patch")
+    assert r.blocked and r.decision == "deny"
+    assert r.target_class == "framework"
+    assert r.mode == "production"
+    assert check_command(f"echo 'x' > {FRAMEWORK_SRC}/shepherd/_probe.py").decision == "deny"
 
 
-def test_tier3_skill_admin_is_not_platform_admin(_hermetic_home, monkeypatch):
-    """档 3 边界：skill-admin 不是 platform-admin ⇒ 框架源码拒绝（含开发者模式）。"""
+def test_skill_admin_dev_mode_gets_code_but_not_platform_admin_scope(_hermetic_home, monkeypatch):
+    """解耦边界：skill-admin ＋ developer_mode ⇒ **可改代码**（档 1），但管理权仍限于 L2。
+
+    旧行为（v2.5）：skill-admin 不是 platform-admin ⇒ 框架源码**拒绝**（档 3）——
+    解耦后该结论**被推翻**：代码维度不看 role。管理维度逐字不变（仍是 L2 审批）。
+    """
     prof = _hermetic_home / "profiles" / "skill-boss"
     prof.mkdir()
     (prof / "profile.yaml").write_text(
         "role: skill-admin\ndeveloper_mode: true\n", encoding="utf-8")
     _as(monkeypatch, "skill-boss")
     r = check_path(_src_file(), "patch")
+    assert not r.blocked and r.decision == "allow"
+    assert r.operator_role == "skill-admin" and r.target_class == "framework"
+    # 管理维度：skill-admin 对 L2 共享技能仍是审批；对他人（管理员）profile 配置仍不放行
+    l2 = check_path(str(_hermetic_home / "skills" / "shared" / "SKILL.md"), "write_file")
+    assert l2.blocked and l2.decision == "approval"
+    other = check_path(str(_hermetic_home / "profiles" / "prod-admin" / "profile.yaml"),
+                       "write_file")
+    assert other.blocked and other.decision == "deny"
+
+
+def test_skill_admin_without_dev_mode_cannot_edit_src(_hermetic_home, monkeypatch):
+    """档 3 对偶：skill-admin（**生产模式**）⇒ 框架源码拒绝 —— role 单独不构成代码放行。"""
+    prof = _hermetic_home / "profiles" / "skill-boss2"
+    prof.mkdir()
+    (prof / "profile.yaml").write_text("role: skill-admin\n", encoding="utf-8")
+    _as(monkeypatch, "skill-boss2")
+    r = check_path(_src_file(), "patch")
     assert r.blocked and r.decision == "deny"
+    assert r.operator_role == "skill-admin" and r.mode == "production"
+
+
+# ── 🔴 验收 #2（最关键）：开发者身份**不放大管理权限** ───────────────
+
+def test_dev_mode_without_role_gains_no_management_rights(_hermetic_home, monkeypatch):
+    """🔴 验收 #2：纯开发者（`developer_mode: true`、**无 role**）改配置 / SOUL / data ⇒ 仍被拒。
+
+    这是解耦的**核心不变量**：代码维度放开后，管理维度**一项都不能松**。
+    逐条覆盖：自己与他人 profile 配置 / 实例 SOUL / `data` 等其他保护目录 / L2 共享技能。
+    """
+    _as(monkeypatch, "dev-std")
+    home = _hermetic_home
+    cases = (
+        (home / "profiles" / "dev-std" / "profile.yaml", "write_file", "deny", "profile_config"),
+        (home / "profiles" / "prod-admin" / "profile.yaml", "write_file", "deny", "profile_config"),
+        (home / "profiles" / "dev-std" / "SOUL.md", "write_file", "deny", "soul"),
+        (home / "data" / "runtime.db", "write_file", "deny", "other"),
+        (home / "skills" / "shared" / "SKILL.md", "write_file", "deny", "shared_skills"),
+    )
+    for path, tool, decision, tclass in cases:
+        r = check_path(str(path), tool)
+        assert r.blocked, (path, r.decision)
+        assert r.decision == decision, (path, r.decision)
+        assert r.target_class == tclass, (path, r.target_class)
+        # 身份如实记录（developer），但依然不放行 —— 放行只发生在框架源码上
+        assert r.mode == "developer", path
+        assert r.operator == "dev-std" and r.operator_role == "standard", path
+    # terminal 真实写目标同判（不是只有 write_file 一条路径收紧）
+    for cmd in (
+        f"echo 'x' > {home}/profiles/dev-std/profile.yaml",
+        f"echo 'x' > {home}/profiles/dev-std/SOUL.md",
+        f"echo 'x' > {home}/data/runtime.db",
+        f"sed -i 's/a/b/' {home}/skills/shared/SKILL.md",
+    ):
+        r = check_command(cmd)
+        assert r.blocked and r.decision == "deny", cmd
+    # 对偶：同一身份改框架源码仍然放行 ⇒ 差异确实来自「目标分类」，不是身份整体被封
+    assert check_path(_src_file(), "patch").decision == "allow"
+
+
+def test_dev_mode_management_matrix_matches_prod_admin_matrix(_hermetic_home, monkeypatch):
+    """验收 #2 对偶：管理维度**只看 role** ⇒ 开发者身份不改变那一栏的任何一格。
+
+    `dev-std`（标准角色 ＋ 开发者模式）与 `std`（标准角色 ＋ 生产模式）在**非源码目标**上
+    必须**逐字同判**（decision + target_class 完全一致）。
+
+    目标只取**两者都在保护范围内**的那些（管理员目录 / data / L2 共享技能）——
+    「不属于任何人的普通 profile 目录」本就不在保护范围（任何身份都放行），
+    放进来会退化成「比的是目录归属」而不是判据。
+    """
+    home = _hermetic_home
+    targets = (
+        home / "profiles" / "prod-admin" / "profile.yaml",
+        home / "profiles" / "prod-admin" / "identity.json",
+        home / "profiles" / "prod-admin" / "SOUL.md",
+        home / "data" / "runtime.db",
+        home / "skills" / "shared" / "SKILL.md",
+    )
+    def _verdict(pid: str) -> list[tuple[str, str]]:
+        _as(monkeypatch, pid)
+        return [(check_path(str(t), "write_file").decision,
+                 check_path(str(t), "write_file").target_class) for t in targets]
+    _as(monkeypatch, "std")
+    prod = _verdict("std")
+    _as(monkeypatch, "dev-std")
+    dev = _verdict("dev-std")
+    assert prod == dev, (prod, dev)
+    assert all(d == "deny" for d, _ in prod), prod
+    # 对偶（同一对身份，只换目标分类）：框架源码上两者**必须不同** —— std 拒绝 / dev-std 放行
+    _as(monkeypatch, "std")
+    assert check_path(_src_file(), "patch").decision == "deny"
+    _as(monkeypatch, "dev-std")
+    assert check_path(_src_file(), "patch").decision == "allow"
 
 
 # ── 永不豁免①：人格定义 SOUL ────────────────────────────────────────
@@ -250,10 +359,18 @@ def test_credentials_and_audit_db_denied_for_everyone(_hermetic_home, monkeypatc
 
 
 def test_developer_mode_does_not_open_other_protected_dirs(_hermetic_home, monkeypatch):
-    """开发者模式只豁免框架 src：data 等其他保护目录仍走授权（档 2 相同）。"""
+    """开发者模式只豁免框架 src：`data` 等其他保护目录按 **role** 判（与 v2.5 一致）。
+
+    - ``dev-admin``（管理员 ＋ 开发者模式）⇒ **审批**（档 2 相同，未被开发者模式免掉）
+    - ``dev-std``（**纯开发者**）⇒ **拒绝** —— 解耦后管理维度一格未松
+    """
     _as(monkeypatch, "dev-admin")
     r = check_path(str(_hermetic_home / "data" / "runtime.db"), "write_file")
     assert r.blocked and r.decision == "approval" and r.target_class == "other"
+    _as(monkeypatch, "dev-std")
+    r = check_path(str(_hermetic_home / "data" / "runtime.db"), "write_file")
+    assert r.blocked and r.decision == "deny" and r.target_class == "other"
+    assert r.mode == "developer"
 
 
 # ── 验收 #6：缺省即生产模式（fail-closed）───────────────────────────
@@ -312,7 +429,10 @@ def test_prompt_boundaries_follow_the_single_switch(_hermetic_home, monkeypatch)
 # ── 验收 #8：不回归（非源码路径行为不变）────────────────────────────
 
 def test_no_regression_profile_config_admin_pass_through(_hermetic_home, monkeypatch):
-    """不回归：管理员改 profile 配置（自身 / 他人）⇒ 仍放行 ＋ 留痕（与 v2.2 一致）。"""
+    """不回归：管理员改 profile 配置（自身 / 他人）⇒ 仍放行 ＋ 留痕（与 v2.2 一致）。
+
+    对偶（解耦验收 #2）：**无 role** 的开发者改同一批文件 ⇒ 一律拒绝。
+    """
     _as(monkeypatch, "dev-admin")
     for rel in (("profiles", "dev-admin", "profile.yaml"),
                 ("profiles", "prod-admin", "profile.yaml"),
@@ -320,9 +440,12 @@ def test_no_regression_profile_config_admin_pass_through(_hermetic_home, monkeyp
         r = check_path(str(_hermetic_home.joinpath(*rel)), "write_file")
         assert not r.blocked and r.decision == "allow", rel
         assert r.target_class == "profile_config", rel
-    _as(monkeypatch, "std")
-    r = check_path(str(_hermetic_home / "profiles" / "std" / "profile.yaml"), "write_file")
-    assert r.blocked and r.decision == "deny"
+    for pid in ("std", "dev-std"):
+        _as(monkeypatch, pid)
+        for rel in (("profiles", pid, "profile.yaml"),
+                    ("profiles", "prod-admin", "profile.yaml")):
+            r = check_path(str(_hermetic_home.joinpath(*rel)), "write_file")
+            assert r.blocked and r.decision == "deny", (pid, rel)
 
 
 def test_no_regression_skills_and_reads(_hermetic_home, monkeypatch):

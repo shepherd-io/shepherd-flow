@@ -19,15 +19,19 @@ Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启�
        只读的 ``cron list/show/audit/wakes/stories`` 放行
      - 其他         → 放行（read/grep/查询查 bug 不设限）
   3. 路径保护（write_file / patch）: resolve 后命中保护目录 → 按判据 D 分类处置
-  4. 判据 D（v2.5 · ``_self_modify_result``）—— 三个**正交**输入：操作者角色（role，
-     取自 profile.yaml 顶层 role）× 操作者开发者模式（developer_mode 显式开关）×
-     目标分类（target_class）：
+  4. 判据 D（v2.6 · ``_self_modify_result``）—— 三个输入**两个维度正交**：操作者角色
+     （role，取自 profile.yaml 顶层 role）× 操作者开发者模式（developer_mode 显式开关）
+     × 目标分类（target_class）：
+       —— 管理维度 · 只看 ``role``（与 developer_mode **无关**）——
        - 保护文件（凭据 / 密钥 / 审计库 / 框架内置 SOUL）→ 全员 deny（含 platform-admin，铁底线）
        - 人格定义 SOUL（实例自有）→ platform-admin 审批（**永不豁免**）；其他角色 deny
        - profile 配置（profiles/<id>/ 非 skills 生长区）→ platform-admin 放行（留痕）；其他 deny
        - L2 共享技能 → skill-admin / platform-admin 审批（保留审批闸门）；其他 deny
-       - 框架源码 src × **开发者模式** × platform-admin → **免审批放行**（档 1；仍必留痕）
-       - 框架源码 src（生产模式）/ data / 其他保护目录 → platform-admin 审批 P0；其他 deny
+       - data / 其他保护目录 → platform-admin 审批 P0；其他 deny
+       —— 代码维度 · 只看 ``developer_mode``（与 role **无关**）——
+       - 框架源码 src × developer_mode ⇒ **免审批放行**（档 1；仍必留痕）
+       - 框架源码 src × 管理员（生产模式）⇒ 审批 P0（档 2）
+       - 框架源码 src × 两者皆无 ⇒ 拒绝（档 3）
   5. 审计: 每次拦截 + **每次身份放行**写 audit.db 的 self_guard_events 表
      （操作者 profile × 角色 × 目标分类 × 目标 × 原因 × 决策 × 当时模式 production/developer）
 
@@ -67,10 +71,17 @@ v2.5 开发者模式（2026-09-25）：**废弃**「按流程判定模式」的�
 DEVELOPMENT，含 SHEPHERD_FLOW_MODE 环境变量与 coding-flow 推断）——它不再参与任何豁免
 决策，且**不留并行判据**（两套判据 = 语义漂移）。「是否开发者」改由 profile.yaml 顶层
 **``developer_mode: true``** 显式开关回答（缺省 / 非布尔真 ⇒ 生产模式，fail-closed）。
-新增**档 1**：开发者模式 ＋ platform-admin ⇒ 框架源码（``src/``）读写**免审批放行**，
-但仍写审计行（谁 × 什么身份（管理员＋开发者模式）× 改了哪个文件）。
+新增**档 1**：开发者模式 ⇒ 框架源码（``src/``）读写**免审批放行**，但仍写审计行
+（谁 × 什么身份（角色＋开发者模式）× 改了哪个文件）。
 **SOUL（框架内置 ＋ 实例自有）永不豁免** —— 开发者模式不予放行，仍需明确授权
 （人格是身份定义，改它等于换人）。判据唯一真源：docs/security/developer-mode.md。
+v2.6 判据解耦（2026-09-25）：**「能不能改代码」与「能不能做管理」拆成两个正交维度**。
+- **代码维度** ⇒ 只看 ``developer_mode``：档 1 **不再要求 platform-admin**（开发者不等于
+  管理员）；缺省 / false ⇒ 拒绝（fail-closed）。
+- **管理维度** ⇒ 只看 ``role``：profile 配置 / data 等其他保护目录 / 实例 SOUL / L2 共享技能
+  的判据**逐字不变** ⇒ ``developer_mode: true`` **不带来任何管理权限**。
+- 理由：功能耦合解开 ⇒ 体系内多个不同角色都能改进代码，而管理仍更收束。
+  真源：docs/security/developer-mode.md §三·补。
 """
 
 from __future__ import annotations
@@ -771,9 +782,13 @@ def _self_modify_result(
     target: str = "",
     hit_kind: str = "dir",
 ) -> GuardResult:
-    """构造自我修改结果（「身份 × 开发者模式 × 目标」判据）· v2.5 decision.
+    """构造自我修改结果（「维度 × 目标」判据）· v2.6 decision.
 
-    设计 · Design: docs/security/developer-mode.md §三 / §四
+    设计 · Design: docs/security/developer-mode.md §三·补 / §四
+
+    两个维度**正交 · orthogonal**（互不推导，真源 §三·补）:
+      - ``developer_mode`` ⇒ 只回答「能不能改框架代码」
+      - ``role``           ⇒ 只回答「能不能做管理操作」
 
     hit_kind: ``"file"`` = 保护文件（凭据 / 密钥 / 审计库 / 框架内置 SOUL，铁底线）；
               ``"dir"``  = 保护目录（再按 target 分类细分）。
@@ -782,17 +797,19 @@ def _self_modify_result(
       —— 永不豁免（任何档都不放行）——
       - 保护文件（凭据 / 密钥 / 审计库 / 框架内置 SOUL）→ 全员 deny（含 platform-admin）
       - 人格定义 SOUL（实例自有）→ platform-admin **审批**（明确授权）；其他角色 deny
-      —— 档 1：开发者模式 ＋ 管理员 ⇒ 免审批 ——
-      - 框架源码（``src/``）× developer_mode × platform-admin → **allow（放行必留痕）**
-      —— 其余（沿用既有）——
+      —— 管理维度：只看 ``role``（``developer_mode`` 不带来任何一项）——
       - profile 配置         → platform-admin allow（留痕）；其他角色 deny
       - L2 共享技能          → skill-admin / platform-admin → approval；其他 → deny
-      - 框架 src（**生产模式**）/ data / 其他保护目录 → platform-admin approval（P0）；其他 → deny
+      - data / 其他保护目录   → platform-admin approval（P0）；其他 → deny
+      —— 代码维度：只看 ``developer_mode``（不看 role）——
+      - 框架源码（``src/``）× developer_mode            → **allow（档 1 · 放行必留痕）**
+      - 框架源码（``src/``）× 管理员（生产模式）          → approval（档 2 · P0）
+      - 框架源码（``src/``）× 两者皆无                   → deny（档 3）
 
     要点 · Invariants:
-      - 开发者模式**只**豁免框架源码 ``src/``：不豁免 SOUL、不豁免凭据 / 审计库、
-        不豁免 data 等其他保护目录
-      - 非管理员（含开发者模式）⇒ 框架源码**拒绝**（档 3）
+      - **档 1 不要求 platform-admin**：开发者 ≠ 管理员 ⇒ 多个角色都能改代码
+      - ``developer_mode: true`` **不带来任何管理权限**：不豁免 SOUL、不豁免凭据 / 审计库、
+        不豁免 profile 配置 / data 等其他保护目录（逐条与 v2.5 一致）
       - 判定与「当时处在什么流程」**无关**（旧 flow 机制已废弃，无并行判据）
     """
     actor, role = _actor_identity()
@@ -861,14 +878,13 @@ def _self_modify_result(
             operator=actor, operator_role=role, target_class=tclass,
         )
 
-    # ⑤ 档 1：开发者模式 ＋ 管理员 ⇒ 框架源码**免审批放行**（仍必留痕：
-    #    谁 × 什么身份（管理员＋开发者模式）× 改了哪个文件）
-    if tclass == _TARGET_FRAMEWORK and role == ROLE_PLATFORM_ADMIN and dev:
+    # ⑤ 档 1：开发者模式 ⇒ 框架源码**免审批放行**（**只看 developer_mode，不问 role** ——
+    #    代码维度与管理维度正交；仍必留痕：谁 × 什么身份（角色＋开发者模式）× 改了哪个文件）
+    if tclass == _TARGET_FRAMEWORK and dev:
         return GuardResult(
             blocked=False, category="self_modify", decision="allow",
             reason=(
-                f"开发者模式 ＋ 管理员放行框架源码 · developer-mode + platform-admin"
-                f" pass-through: {detail}"
+                f"开发者模式放行框架源码 · developer-mode pass-through: {detail}"
                 f" [operator={actor} role={role} mode={mode}"
                 f" target_class={tclass} target={where}]"
             ),
@@ -877,6 +893,7 @@ def _self_modify_result(
         )
 
     # ⑥ 框架 src（生产模式）/ data / 其他保护目录：platform-admin → 审批（P0）；其他角色 → 拒绝
+    #    （管理维度**只看 role**：这段与 developer_mode 无关，判据逐字沿用）
     if role == ROLE_PLATFORM_ADMIN:
         return GuardResult(
             blocked=True, category="self_modify", decision="approval",
@@ -1359,11 +1376,11 @@ def check_command(command: str) -> GuardResult:
 def check_path(path: str, tool_name: str = "write") -> GuardResult:
     """检查文件写入路径 · Check a file write/patch target path.
 
-    v2.5 判据顺序：先**保护文件**（凭据 / 密钥 / 审计库 / 框架内置 SOUL = 铁底线，
-    全员 deny），再**保护目录**（按「身份 × 开发者模式 × 目标」：人格 SOUL 永不豁免
-    —— platform-admin 走审批；profile 配置对 platform-admin 放行并留痕；L2 共享技能
-    按角色走审批；框架 src × 开发者模式 ＋ platform-admin 免审批放行并留痕；
-    框架 src（生产模式）/ data 等对 platform-admin 走审批）。
+    v2.6 判据顺序：先**保护文件**（凭据 / 密钥 / 审计库 / 框架内置 SOUL = 铁底线，
+    全员 deny），再**保护目录**（管理维度按 role：人格 SOUL 永不豁免 —— platform-admin
+    走审批；profile 配置对 platform-admin 放行并留痕；L2 共享技能按角色走审批；data 等对
+    platform-admin 走审批。代码维度按 developer_mode：框架 src 开发者免审批放行并留痕，
+    管理员（生产模式）走审批）。
     """
     if not path:
         return GuardResult()
@@ -1441,7 +1458,7 @@ def _audit_insert(tool_name: str, target: str, result: GuardResult, decision: st
 
     记录完整审计上下文：谁（operator_profile）× 什么身份（operator_role）+
     什么模式（mode：production / developer）× 目标分类（target_class）× 目标 ×
-    原因 × 决策。身份放行（如「开发者模式 ＋ 管理员」改框架源码）**必留痕**。
+    原因 × 决策。身份放行（如「开发者模式」改框架源码）**必留痕**。
     """
     db_path = audit_db_path()
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
