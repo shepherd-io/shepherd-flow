@@ -96,6 +96,48 @@ developer_mode: true    # 开发者模式
 
 ---
 
+## 三·补二 · git 本地提交 × 远程推送（2026-09-25）
+
+> **用户裁定**：
+> 「**Git 提交应该是一个开发者的一个豁免的一个权利**。」
+> 「**推送远程肯定要人类确认才能推送，这个是不能豁免，这个必须得发授权**。」
+
+### 为什么需要这一节
+
+- **问题**：`git commit` 是**仓库级写**（目标不是一个 `src/` 文件）⇒ 既有判据按
+  **保护目录**把仓库根归到「其他保护目录」档 ⇒ **开发者模式也拿不到代码维度的豁免**
+- **后果**：授权卡发不出去时 ⇒ `commit` 直接超时、**HEAD 不动**（实测两次）
+- ⇒ **本地提交与远程推送必须分开判**：一个是**可回滚**的本地动作，
+  一个是**不可逆**的对外发布
+
+### ① 本地提交（`git commit`）⇒ 代码维度（纳入开发者豁免）
+
+- 判据**只看** `developer_mode`（`role` 不参与）—— 与 §三 的档 1 / 档 2 / 档 3 同表：
+  - **`developer_mode: true`（不限角色）⇒ 免审批放行** ＋ **留痕**
+    （谁 × `role` × `developer_mode` × **仓库** × **命令摘要**）
+  - **管理员（生产模式）⇒ 审批**；**两者皆无 ⇒ 拒绝**（fail-closed）
+- **理由**：本地提交**可回滚**（`reset` / `rebase` 都可）⇒ 是**开发者的基本权利**
+- **适用边界**（三种情形回落到原判据，**不放宽**）：
+  1. 命令里**没有框架仓库** ⇒ 其他仓库的提交不归框架自我保护管辖（行为不变）
+  2. 命令里有 `git push` ⇒ 由推送闸门处理（更强）
+  3. 命令文本命中**保护文件**（框架内置 SOUL / 凭据 / 密钥 / 审计库）⇒ 铁底线优先
+
+### ② 远程推送（`git push`）⇒ 任何身份一律审批，**绝不豁免**
+
+- **无论什么身份**（含 `developer_mode: true` ＋ `platform-admin`）⇒ **一律走审批**
+- **不依赖**命令里是否出现保护路径 —— 推送本身就是仓库级远程动作
+- **理由**：对外发布动作**不可逆** ⇒ **必须人类确认**（审批通道 = 人类授权）
+- 🔴 **不得因 ① 的豁免而顺带放宽推送**：组合命令（`git commit -m x && git push`）里
+  **推送优先** ⇒ 判据是 `approval`
+- 新增目标分类 **`remote`**（审计 `target_class`）⇒ 审计行一眼可辨「远程发布闸门」
+
+### ③ 其余 git 写动词 ⇒ 维持既有行为
+
+- `checkout` / `reset` / `rebase` / `merge` / `stash` / `am` ⇒ **逐字不变**
+- （它们的检测面与只读形态判定见 `docs/security/self-guard.md`）
+
+---
+
 ## 四、🔴 永不豁免（**任何档都不放行**）
 
 以下内容**不在开发者模式的豁免范围**，**即便同时具备开发者模式与管理员身份**也需明确授权：
@@ -131,6 +173,12 @@ developer_mode: true    # 开发者模式
 8. **旧机制不再参与判定**（无并行判据）
 9. **留痕字段齐**（谁 × `role` × `developer_mode` × 目标文件）
 10. **不回归**：非源码路径（如 profile 配置、技能区）**行为逐字不变**
+11. 🔴 **`developer_mode: true`（不限角色）⇒ `git commit` 免审批 ＋ 留痕**（贴证据）
+12. 🔴🔴 **`git push` ⇒ 任何身份都需授权**（含 `developer_mode: true` ＋ `platform-admin`）
+    —— 且**不得**因 11 而顺带放宽（组合命令里推送优先）
+13. 🔴 **`developer_mode` 缺省 ⇒ `git commit` ⇒ 走审批**（生产模式管理员；两者皆无 ⇒ 拒绝）
+14. 🔴 **其余 git 写动词不回归**（`checkout` / `reset` / `rebase` / `merge` / `stash` / `am`）；
+    `pytest tests/` 一次性全量通过
 
 ---
 
@@ -144,6 +192,14 @@ developer_mode: true    # 开发者模式
   - `_is_profile_soul_path` / `_TARGET_SOUL`：**实例自有 SOUL** 分类（框架内置 SOUL 走
     `protected_files` 铁底线）
   - `_actor_developer_mode` / `_actor_mode`：把开关读成 `mode`（production / developer）
+  - `_git_push_gate` / `_git_commit_guard`（v2.8）：git 判据扩展 —— **远程推送 ⇒ 任何身份
+    一律审批**（`check_command` 里排在自我修改判据之前，推送优先于提交）；
+    **框架仓库本地提交 ⇒ 代码维度**（显式 `tclass=_TARGET_FRAMEWORK`，走档 1 / 2 / 3）。
+    共用辅助：`_git_subcommands`（子命令识别，复用 `_RE_GIT_CALL` ＋ `_git_args_after`）、
+    `_framework_repo_in`（命令里的框架仓库线索）
+  - `_TARGET_REMOTE`：远程发布目标分类（审计 `target_class`）；`replacement_remote_approval`
+    为对应的提示文案
+  - `_self_modify_result(tclass=...)`：显式目标分类覆盖（路径分类表达不出判据维度时用）
   - 审计列：`mode`（production / developer）＋ operator / role / target_class
     （**放行必留痕**，含档 1 的免审批放行）
 - **开关解析** —— `src/shepherd/security/roles.py::get_profile_developer_mode`

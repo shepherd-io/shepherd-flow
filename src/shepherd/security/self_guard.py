@@ -93,6 +93,18 @@ v2.7 git 写动词补全 + 放行留痕（2026-09-25 · Flute-11 F2/F3）：git 
   ``clean|rm|add -n|--dry-run``。
 - **写形态无论放行与否都留痕**：未命中保护范围也写一行 self_guard_events
   （``_git_write_pass_result``）；命中保护范围时判据与留痕路径逐字不变。
+v2.8 git 判据扩展：本地提交纳入开发者豁免 × 远程推送任何身份都需授权（2026-09-25）——
+- **``git commit``（本地提交）⇒ 代码维度**（只看 ``developer_mode``）：提交是「仓库级写」
+  （目标不是一个 ``src/`` 文件），既有判据把它归到仓库根所在的「其他保护目录」档 ⇒
+  **开发者模式也拿不到代码豁免** ⇒ 授权卡发不出去时提交直接超时、HEAD 不动（实测两次）。
+  现按代码维度判（``_git_commit_guard``）：``developer_mode: true``（**不限角色**）⇒
+  免审批放行 ＋ 留痕；管理员（生产模式）⇒ 审批；两者皆无 ⇒ 拒绝（fail-closed）。
+  理由：本地提交**可回滚**（``reset`` / ``rebase`` 都可），是开发者的基本权利。
+- 🔴 **``git push``（远程发布）⇒ 任何身份一律审批，绝不豁免**（含 ``developer_mode: true``
+  ＋ ``platform-admin``，见 ``_git_push_gate``）：对外发布**不可逆**，必须人类确认。
+  与提交豁免**分开判定** —— 组合命令 ``git commit && git push`` 里推送优先，
+  本地豁免**不得顺带放宽推送**。
+真源：docs/security/developer-mode.md §三·补二。
 """
 
 from __future__ import annotations
@@ -784,6 +796,11 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
             "共享技能（L2）请走受控通道：skill_publish 工具（角色门槛 + 全程留痕）"
             " · Use the sanctioned channel for shared skills: the `skill_publish` tool (role gate + full audit)"
         ),
+        "replacement_remote_approval": (
+            "远程发布（git push）不可逆 ⇒ 必须由用户明确授权（**任何身份都不豁免**，含开发者模式）"
+            " · Remote publish (git push) is irreversible — explicit user authorization is required"
+            " for every identity, developer mode included"
+        ),
     },
     "encoding": {
         "label": "编码绕过 · Encoding bypass",
@@ -815,6 +832,7 @@ _TARGET_SHARED_SKILLS = "shared_skills"     # L2 共享技能目录（$SHEPHERD_
 _TARGET_FRAMEWORK = "framework"             # 框架源码（<framework_root>/src）
 _TARGET_PROTECTED_FILE = "protected_file"   # 凭据 / 密钥 / 审计库 / 框架内置 SOUL（铁底线）
 _TARGET_OTHER = "other"                     # data / 自定义保护目录
+_TARGET_REMOTE = "remote"                   # 远程发布（git push）—— 任何身份一律审批（v2.8）
 
 
 def _actor_identity() -> tuple[str, str]:
@@ -927,10 +945,16 @@ def _self_modify_result(
     *,
     target: str = "",
     hit_kind: str = "dir",
+    tclass: str = "",
 ) -> GuardResult:
-    """构造自我修改结果（「维度 × 目标」判据）· v2.6 decision.
+    """构造自我修改结果（「维度 × 目标」判据）· v2.6 decision（v2.8 增 tclass 覆盖）.
 
-    设计 · Design: docs/security/developer-mode.md §三·补 / §四
+    ``tclass`` 显式覆盖目标分类（空串 = 按 ``where`` 路径分类，逐字沿用既有行为）。
+    调用方用它表达**路径分类表达不出**的判据维度 —— v2.8 两个用途：
+      - ``_TARGET_FRAMEWORK``：框架仓库**本地提交**（仓库级写 ⇒ 归代码维度）
+      - ``_TARGET_REMOTE``：``git push`` 远程发布（任何身份一律审批）
+
+    设计 · Design: docs/security/developer-mode.md §三·补 / §三·补二 / §四
 
     两个维度**正交 · orthogonal**（互不推导，真源 §三·补）:
       - ``developer_mode`` ⇒ 只回答「能不能改框架代码」
@@ -951,6 +975,9 @@ def _self_modify_result(
       - 框架源码（``src/``）× developer_mode            → **allow（档 1 · 放行必留痕）**
       - 框架源码（``src/``）× 管理员（生产模式）          → approval（档 2 · P0）
       - 框架源码（``src/``）× 两者皆无                   → deny（档 3）
+      —— v2.8 git 判据扩展（显式 ``tclass`` 覆盖，见 ``_git_push_gate`` / ``_git_commit_guard``）——
+      - 远程发布（``git push`` / ``_TARGET_REMOTE``）    → **任何身份 approval**（绝不豁免）
+      - 框架仓库本地提交（``git commit``）              → 代码维度：档 1 / 档 2 / 档 3（同框架源码）
 
     要点 · Invariants:
       - **档 1 不要求 platform-admin**：开发者 ≠ 管理员 ⇒ 多个角色都能改代码
@@ -964,6 +991,23 @@ def _self_modify_result(
     meta = _CATEGORY_META["self_modify"]
     where = target or matched
 
+    # ⓪ 远程发布（``git push``）：**任何身份一律审批** —— 绝不豁免（v2.8 判据扩展）
+    #    理由：对外发布动作**不可逆** ⇒ 必须人类确认；`developer_mode` 与 `platform-admin`
+    #    都不构成放行理由。与「本地提交豁免」**分开判定**：组合命令里推送优先，
+    #    本地提交的豁免不得顺带放宽推送（真源 §三·补二）。
+    if tclass == _TARGET_REMOTE:
+        return GuardResult(
+            blocked=True, category="self_modify", decision="approval",
+            reason=(
+                f"{detail} — {tool_label}"
+                f" [operator={actor} role={role} mode={mode}"
+                f" target_class={tclass} target={where}]"
+            ),
+            replacement=meta["replacement_remote_approval"],
+            matched=matched, mode=mode,
+            operator=actor, operator_role=role, target_class=tclass,
+        )
+
     # ① 保护文件：凭据 / 密钥 / 审计库 / 框架内置 SOUL —— 铁底线，管理员也不可碰
     if hit_kind == "file":
         return GuardResult(
@@ -974,7 +1018,7 @@ def _self_modify_result(
             operator=actor, operator_role=role, target_class=_TARGET_PROTECTED_FILE,
         )
 
-    tclass = _classify_target(where)
+    tclass = tclass or _classify_target(where)
     owner = _profile_config_owner(where) if tclass == _TARGET_PROFILE_CONFIG else None
 
     # ② 人格定义（实例自有 SOUL）：**永不豁免** —— 开发者模式不予放行
@@ -1470,6 +1514,95 @@ def _git_write_pass_result(action: str) -> GuardResult:
     )
 
 
+# ── v2.8 git 判据扩展：本地提交豁免 × 远程推送闸门 ──────────────────────
+# 真源 · Source of truth: docs/security/developer-mode.md §三·补二
+# 两条**分开判定**（互不推导、不得互相放宽）：
+#   - ``git commit``（本地提交）⇒ **代码维度**：只看 ``developer_mode``（档 1 / 2 / 3）。
+#     理由：本地提交**可回滚**（``reset`` / ``rebase`` 都可）⇒ 是开发者的基本权利。
+#   - ``git push``（远程发布）⇒ **任何身份一律审批**：对外发布**不可逆** ⇒ 必须人类确认。
+#     ⇒ 组合命令（``git commit && git push``）里**推送优先**：提交的豁免不得顺带放宽推送。
+
+
+def _git_subcommands(command: str) -> list[str]:
+    """命令中**所有** git 调用的子命令（按出现顺序）· All git sub-commands, in order.
+
+    复用 v2.7 的调用定位（``_RE_GIT_CALL`` ＋ ``_git_args_after``）⇒ git 全局选项
+    （``-C`` / ``-c`` / ``--git-dir`` …）的跳过规则与 ``_git_write_action`` 完全一致
+    （不存在两套子命令识别）。与它两处差别：**不**做只读过滤（调用方各自判只读语义），
+    且返回**全部**调用 —— ``commit && push`` 这类组合命令里两处都要看得见。
+    """
+    subs: list[str] = []
+    for m in _RE_GIT_CALL.finditer(command):
+        raw = m.group("args").strip().rstrip("\"'`")
+        try:
+            tokens = shlex.split(raw, posix=True)
+        except Exception:                   # 引号不配对 → 朴素切分（与 v2.7 同）
+            tokens = raw.split()
+        sub, _args = _git_args_after(tokens)
+        if sub:
+            subs.append(sub)
+    return subs
+
+
+def _framework_repo_in(command: str) -> str:
+    """命令里出现的**框架仓库根**（没有则空串）· Framework repo root mentioned in `command`.
+
+    命中面与既有 git 判据一致（仓库根 / 其 ``src``）。用负向断言而不是裸子串，避免把
+    ``<root>-other`` 这类同前缀路径误认成框架仓库 —— 判得更严 ⇒ 不命中即回落原判据
+    （fail-closed，绝不放宽）。
+    """
+    root = get_framework_root()
+    for cand in (root, os.path.join(root, "src")):
+        if re.search(re.escape(cand) + r"(?![\w-])", command):
+            return root
+    return ""
+
+
+def _git_push_gate(command: str) -> Optional[GuardResult]:
+    """远程发布（``git push``）⇒ **任何身份一律审批** · Push always needs authorization.
+
+    - **不看身份**：``developer_mode: true`` ＋ ``platform-admin`` 同样走审批（绝不豁免）
+    - **不看路径证据**：推送本身就是仓库级远程动作 —— 命令里没有保护路径也拦
+    - 与「本地提交豁免」**分开判定**：组合命令里推送优先（调用次序见 check_command）
+    """
+    if "push" not in _git_subcommands(command):
+        return None
+    repo = _framework_repo_in(command)
+    return _self_modify_result(
+        "terminal",
+        "远程发布写操作（git push）· remote publish requires explicit authorization",
+        matched="git push", target=repo, hit_kind="dir", tclass=_TARGET_REMOTE,
+    )
+
+
+def _git_commit_guard(command: str) -> Optional[GuardResult]:
+    """框架仓库**本地提交** ⇒ 按代码维度判（``developer_mode``）· Repo commit → code dimension.
+
+    本地提交是「仓库级写」（目标不是一个 ``src/`` 文件），既有判据按保护目录把仓库根归到
+    「其他保护目录」档 ⇒ **开发者模式也拿不到代码维度的豁免**（实测：授权卡发不出去时
+    ``commit`` 直接超时、HEAD 不动）。此处显式归入代码维度：档 1（开发者 ⇒ 免审批放行 ＋
+    留痕）/ 档 2（管理员生产模式 ⇒ 审批）/ 档 3（两者皆无 ⇒ 拒绝）。
+
+    三种情形**不适用**（回落原判据，不放宽）：
+      1. 命令里没有框架仓库 ⇒ 其他仓库的提交不归框架自我保护管辖（既有行为）
+      2. 命令里有 ``git push`` ⇒ 由推送闸门处理（更强）
+      3. 命令文本命中**保护文件**（框架内置 SOUL / 凭据 / 密钥 / 审计库）⇒ 铁底线优先
+    """
+    subs = _git_subcommands(command)
+    if "commit" not in subs or "push" in subs:
+        return None
+    repo = _framework_repo_in(command)
+    if not repo:
+        return None
+    if _protected_file_hits_in_text(command):
+        return None
+    return _self_modify_result(
+        "terminal",
+        f"框架仓库本地提交（代码维度）· framework repo local commit: {repo}",
+        matched=repo, target=repo, hit_kind="dir", tclass=_TARGET_FRAMEWORK,
+    )
+
+
 def check_command(command: str) -> GuardResult:
     """检查 terminal 命令 · Check a terminal command.
 
@@ -1539,12 +1672,22 @@ def check_command(command: str) -> GuardResult:
             matched=bypass, mode=_actor_mode(),
         )
 
-    # ── 3. 自我修改（按「身份 × 目标」）· Self-modification (identity × target) ──
+    # ── 3. git 判据扩展（v2.8）· Git judgement extension: remote push gate + commit exemption ──
+    # 次序即优先级：**推送优先于提交**（组合命令里推送更强）；两条都不命中才落到原判据。
+    # 两条**分开判定** ⇒ 本地提交的豁免不会顺带放宽推送（真源 §三·补二）。
+    push_gate = _git_push_gate(command)
+    if push_gate is not None:
+        return push_gate
+    commit_guard = _git_commit_guard(command)
+    if commit_guard is not None:
+        return _record_admin_pass("terminal", command, commit_guard)
+
+    # ── 4. 自我修改（按「身份 × 目标」）· Self-modification (identity × target) ──
     modify = _is_self_modify_command(command)
     if modify is not None:
         return _record_admin_pass("terminal", command, modify)
 
-    # ── 4. 放行 · Allow ──
+    # ── 5. 放行 · Allow ──
     return GuardResult()
 
 

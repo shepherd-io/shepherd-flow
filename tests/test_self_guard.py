@@ -440,11 +440,17 @@ def test_git_write_outside_protected_allowed_but_audited():
 
 
 @pytest.mark.parametrize("verb", [
-    "commit -m x", "push", "checkout main", "reset --hard HEAD",
+    "commit -m x", "checkout main", "reset --hard HEAD",
     "rebase main", "merge main", "am /tmp/x.patch",
 ])
 def test_git_legacy_write_verbs_unchanged(verb):
-    """不回归：既有 7 个写动词的拦/审语义逐字不变（standard → deny）。"""
+    """不回归：既有写动词的拦/审语义逐字不变（standard → deny）。
+
+    ⚠️ ``push`` 已**移出**本清单：后续卡把**远程推送**单独判为「任何身份一律审批」
+    （对外发布不可逆 ⇒ 必须人类确认；本地提交的豁免不得顺带放宽推送）——
+    ``push`` 的新判据与留痕见 ``tests/test_git_commit_exemption.py``。
+    ``commit`` 留在清单里：它对 standard 仍是 ``deny``（判据未变）。
+    """
     r = check_command(f"cd {_FRAMEWORK_ROOT} && git {verb}")
     assert r.blocked and r.category == "self_modify" and r.decision == "deny", verb
 
