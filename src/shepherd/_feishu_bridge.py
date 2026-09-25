@@ -42,6 +42,33 @@ def _read_profile_home_channel(profile_dir: str) -> str:
         return ""
 
 
+def profile_home_channel(profile_id: str = "") -> str:
+    """指定 profile 的飞书 home channel（未配 / 取不到 ⇒ 空串）· Profile home channel.
+
+    单一真源 = ``profile.yaml`` 的 ``deployment.home_channel.feishu_chat_id``
+    —— 与 ``/homechannel`` 命令、系统通知、learning 任务、``send_message``
+    读的是**同一处**（:func:`_read_profile_home_channel`）。
+
+    与 :func:`_get_bridge_config` 的差别：这里**只看该 profile 的配置**，
+    不读 ``FEISHU_HOME_CHANNEL`` env。理由：调用方（如审批卡回落）要的是
+    「**这个** profile 的人类在哪儿」，环境变量在多实例/多进程场景下可能指向
+    别的实例 —— 回落目标猜错等于把人叫到隔壁屋。
+
+    Args:
+        profile_id: profile 名；留空 ⇒ 取 ``SHEPHERD_PROFILE``。
+            **未设也不猜默认 profile**（理由同上）⇒ 返回空串。
+
+    本函数**绝不抛**：调用方多用它做兜底，兜底自己不能再炸主链路。
+    """
+    pid = (profile_id or os.environ.get("SHEPHERD_PROFILE", "")).strip()
+    if not pid:
+        return ""
+    try:
+        return (_read_profile_home_channel(get_profile_dir(pid)) or "").strip()
+    except Exception:  # noqa: BLE001 - 取不到就返回空串（由调用方告警）
+        return ""
+
+
 def _get_bridge_config() -> tuple[bool, str, str]:
     """返回 (enabled, chat_id, profile_dir)。
 

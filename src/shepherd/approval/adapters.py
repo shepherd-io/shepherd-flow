@@ -22,6 +22,14 @@
 本层只给**文案**（走 ``locales.t()``）与**事实**（动作 / 目标 / 风险 / 按钮 value
 里的 ``approval_id``）；「怎么渲染成卡片」「按钮 value 怎么编码」是平台的事。
 
+🔴 **没有会话上下文时不得静默失败**（用户裁定 2026-09-25）:
+
+    审批**本质是给人类的** ⇒ 发起审批的上下文可能**没有会话**（工具调用 /
+    分身 / 非会话回合）⇒ ``chat_id`` 为空。此时**回落**到本 profile 的
+    home channel（:func:`default_home_channel`），把回落原因与目标**打进留痕**
+    并**告警**；回落也不可用 / 没有出口 ⇒ 照旧返回 ``False`` ——
+    **fail-closed 语义逐字不变**（由引擎立即置 timeout，绝不放行）。
+
 下面两个 ``build_*`` 是**兼容转发**（把「意图 ⇒ 卡片」的渲染转给飞书侧），
 不再自带任何结构 —— 调用方（既有测试 / run_feishu）不改契约。
 
@@ -46,6 +54,67 @@ from .engine import ApprovalRequest
 
 # 富形态出口签名 · Rich-form egress: send_rich_fn(chat_id, form: RichForm) -> Any
 SendRichFn = Callable[..., Any]
+
+#: 无会话上下文时的回落目标 · Fallback-target provider: home_channel_fn() -> ""
+HomeChannelFn = Callable[[], str]
+
+# ── 无会话上下文的三种处境 · No-session cases（固定措辞 ⇒ 留痕 reason= 可 grep）──
+#: 无会话上下文 ⇒ **已**回落到 home channel（卡片照发）
+REASON_NO_SESSION_FALLBACK = "no session chat_id -> home channel fallback"
+#: 无会话上下文**且**没配 home channel ⇒ 无路可发
+REASON_NO_TARGET = "no session chat_id and no home channel fallback"
+#: 未注入富形态出口 ⇒ 无路可发
+REASON_NO_EGRESS = "no rich-form egress wired"
+
+
+def default_home_channel() -> str:
+    """本 profile 的飞书 home channel（取不到 ⇒ 空串）· This profile's home channel.
+
+    审批**本质是给人类的** ⇒ 发起审批的上下文**没有会话**（工具调用 / 分身 /
+    非会话回合）时，卡片仍应送到**人眼前**：回落到该 profile 的
+    ``deployment.home_channel.feishu_chat_id`` —— 单一真源，与 ``/homechannel``
+    命令、系统通知、桥接读的是**同一处**（:func:`shepherd._feishu_bridge.profile_home_channel`）。
+
+    这里只**转发**既有回落机制（懒加载 ⇒ 审批层不因兜底而提前依赖别的包，
+    层间仍只靠注入耦合），**不新辟配置入口**。
+
+    取不到（未配 / 读不到 / 未设 ``SHEPHERD_PROFILE``）⇒ ``""``，
+    由调用方走「**告警 + 留痕**」—— **绝不静默**。本函数自身**绝不抛**。
+    """
+    try:
+        from .._feishu_bridge import profile_home_channel
+
+        return profile_home_channel()
+    except Exception:  # noqa: BLE001 - 兜底不可用 ⇒ 空串（调用方告警，不静默）
+        return ""
+
+
+def _masked(target: str) -> str:
+    """日志里遮蔽目标会话 · Mask a target for logs.
+
+    红线：日志里**不落真实会话 id**（与 ``gateway.card_trace`` 同一套遮蔽）。
+    取不到留痕模块 ⇒ 退**固定占位串**（绝不退回明文）。
+    """
+    try:
+        from ..gateway import card_trace
+
+        return card_trace.mask_target(target)
+    except Exception:  # noqa: BLE001 - 遮蔽失败只能更保守
+        return "***"
+
+
+def _scrub(text: Any) -> str:
+    """日志里清洗自由文本（异常原因）· Scrub free text for logs.
+
+    走留痕模块同一套清洗（遮蔽会话 id + 折叠单行 + 截断）；
+    取不到 ⇒ 保守截断（**绝不**把带 id 的原文直接落日志）。
+    """
+    try:
+        from ..gateway import card_trace
+
+        return card_trace.scrub(str(text))
+    except Exception:  # noqa: BLE001
+        return " ".join(str(text).split())[:120]
 
 
 @dataclass
@@ -196,15 +265,25 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         send_rich_fn: **富形态出口** —— ``(chat_id, form: RichForm) -> Any``。
             生产接线 = 飞书适配器的 ``send_rich``（渲染成交互卡片）；测试注入假出口。
         locale: 语言（默认 SHEPHERD_LANGUAGE env → en），卡片/回执走 locales.t()
+        home_channel_fn: **无会话上下文时的回落目标** —— ``() -> chat_id``。
+            默认 = :func:`default_home_channel`（本 profile 的 home channel，
+            单一真源）；测试可注入固定值 / ``lambda: ""`` 表示「没配」。
     """
 
     # 按钮 value 的 key · Button value keys (aligned with run_feishu dispatch)
     VALUE_ACTION_KEY = "shepherd_action"
     VALUE_ID_KEY = "approval_id"
 
-    def __init__(self, send_rich_fn: SendRichFn | None = None, locale: str | None = None):
+    def __init__(
+        self,
+        send_rich_fn: SendRichFn | None = None,
+        locale: str | None = None,
+        home_channel_fn: HomeChannelFn | None = None,
+    ):
         self._send_rich_fn = send_rich_fn
         self.locales = LocaleManager(locale)
+        #: 无会话上下文 ⇒ 回落这里（默认读本 profile 的 home channel）
+        self._home_channel_fn: HomeChannelFn = home_channel_fn or default_home_channel
 
     # ── 发送 · Send ──
 
@@ -215,29 +294,103 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         「是不是卡片」「按钮怎么编码」「头部什么颜色」由**平台适配器**决定
         （用户原则 2026-09-25；飞书 = ``gateway/feishu_card.py`` 渲染的交互卡片）。
 
+        🔴 **没有会话也要送达人类**（本卡）：
+
+        发起审批的上下文可能**没有会话**（工具调用 / 分身 / 非会话回合 ⇒
+        ``chat_id`` 为空）。审批本质是给人类的 ⇒ 不得就地放弃：
+
+        - 回落到本 profile 的 home channel（:func:`default_home_channel`，
+          既有回落机制；注入 ``home_channel_fn`` 可覆盖，测试用）；
+        - 回落成功 ⇒ 照常发送，留痕带**回落原因与目标**（``reason=`` / ``chat=``），
+          并打一行**告警**（进服务日志，可 ``grep '[approval]'``）；
+        - 回落不可用（未配 home channel）或**没有出口**（未注入富形态出口）
+          ⇒ **告警 + 留痕**，返回 ``False`` —— **绝不静默**。
+
+        返回 ``False`` 的语义**逐字不变**：调用方（引擎）照旧立即 fail-closed。
+
         「但凡卡片发送也留痕」：富形态出口是**平台侧**，投递层看不到它
         ⇒ 在这里补一行 ``[card] approval …`` 留痕（目标 / 正文指纹 / 结果；
         **失败也留**，绝不静默）。
 
         留痕只做**加法**：发送语义、异常传播、返回值逐字不变。
         """
-        if not chat_id or self._send_rich_fn is None:
+        if self._send_rich_fn is None:
+            # 无富形态出口 ⇒ 无路可发：告警 + 留痕（不得静默 return False）
+            self._note_unsent(req, reason=REASON_NO_EGRESS)
             return False
+
+        target = (chat_id or "").strip()
+        fallback_reason = ""
+        if not target:
+            target = self._resolve_home_channel()
+            if not target:
+                # 无会话上下文**且**无处回落 ⇒ 无路可发
+                self._note_unsent(req, reason=REASON_NO_TARGET)
+                return False
+            fallback_reason = REASON_NO_SESSION_FALLBACK
+            print(
+                f"[approval] ⚠️ no session chat_id — approval card falls back to "
+                f"home channel {_masked(target)}: {req.id}",
+                flush=True,
+            )
+
         form = build_approval_intent(req, locale=self.locales.lang)
         digest_src = intent_digest_text(form)
         try:
-            returned = await self._send_rich_fn(chat_id, form)
+            returned = await self._send_rich_fn(target, form)
         except Exception as exc:
-            self._note_card(chat_id, digest_src, returned=None, reason=str(exc))
+            reason = _scrub(exc)
+            if fallback_reason:
+                reason = f"{fallback_reason}; {reason}"
+            self._note_card(target, digest_src, returned=None, reason=reason, sent=False)
             raise
-        self._note_card(chat_id, digest_src, returned=returned)
+        self._note_card(target, digest_src, returned=returned, reason=fallback_reason)
         return True
+
+    def _resolve_home_channel(self) -> str:
+        """无会话上下文时的回落目标 · Fallback target for a session-less request.
+
+        兜底路径**绝不抛**：解析失败的后果只是「回落为空 ⇒ 走告警」，
+        不允许把主链路炸成异常 —— 异常与「返回 False」在调用方那里的语义
+        并不相同（引擎虽都 fail-closed，但异常路径不留这一行痕）。
+        """
+        try:
+            return (self._home_channel_fn() or "").strip()
+        except Exception as exc:  # noqa: BLE001 - 兜底解析失败 ⇒ 视作未配
+            print(f"[approval] ⚠️ home channel probe failed: {_scrub(exc)}", flush=True)
+            return ""
+
+    def _note_unsent(self, req: ApprovalRequest, *, reason: str) -> None:
+        """无路可发 ⇒ **告警 + 留痕**（不得静默）· Warn + trace when nothing is sent.
+
+        本卡的核心症状就是「审批**无声消失** ⇒ 人不知道要批 ⇒ 流程卡死」，
+        所以这条路径必须留下「**哪张**审批单没能送到人眼前」的直接证据。
+        """
+        print(
+            f"[approval] ⚠️ approval card NOT sent ({reason}): {req.id} — "
+            f"nobody will see this request",
+            flush=True,
+        )
+        self._note_card("", "", returned=None, reason=reason, sent=False)
 
     @staticmethod
     def _note_card(
-        chat_id: str, body: str, *, returned: Any = None, reason: str = ""
+        target: str,
+        body: str,
+        *,
+        returned: Any = None,
+        reason: str = "",
+        sent: bool = True,
     ) -> None:
         """审批卡留痕（**失败也留痕**）· Trace one approval card send.
+
+        Args:
+            target: 实际投递目标（回落时 = home channel；日志里遮蔽）
+            sent: 是否**真的发出去了** —— ``False`` ⇒ ``result=fail``。
+                发出去了但**目标是回落的** ⇒ ``sent=True`` + ``reason=`` 回落原因
+                （``result=ok``：卡片确实以卡片形态发出，只是目标不同 ——
+                结果语义不因回落而变，回落只在 ``reason=`` 里说明）。
+            reason: 失败 / 回落原因（自由文本，留痕侧会清洗遮蔽）
 
         旁路：留痕自身任何失败都不得影响审批（发送失败仍照旧抛出）。
         导入是**懒加载** —— 审批层不因留痕而依赖网关包（层间仍只靠注入耦合）。
@@ -247,11 +400,11 @@ class FeishuApprovalAdapter(ApprovalAdapter):
 
             card_trace.note(
                 kind=card_trace.KIND_APPROVAL,
-                target=chat_id,
+                target=target,
                 card_id=card_trace.message_id_of(returned),
                 source="system",
                 body=body,
-                result=card_trace.RESULT_FAIL if reason else card_trace.RESULT_OK,
+                result=card_trace.RESULT_OK if sent else card_trace.RESULT_FAIL,
                 reason=reason,
                 form=card_trace.FORM_CARD,
                 agent=card_trace.current_agent(),

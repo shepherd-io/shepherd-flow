@@ -253,8 +253,14 @@ class TestSend:
         assert "wide_screen_mode" not in repr(form)
 
     @pytest.mark.asyncio
-    async def test_send_request_no_chat_id_returns_false(self):
-        adapter = FeishuApprovalAdapter(lambda *a, **k: None)
+    async def test_send_request_no_chat_id_and_no_home_returns_false(self):
+        """无会话目标 **且** 没配 home channel ⇒ False（fail-closed 不变）。
+
+        回落行为（无会话 ⇒ 回落到 home channel / 告警 / 留痕）见
+        ``tests/test_approval_no_session_fallback.py``；这里显式注入「未配
+        home channel」，免得断言依赖跑测试那台机器的 profile.yaml。
+        """
+        adapter = FeishuApprovalAdapter(lambda *a, **k: None, home_channel_fn=lambda: "")
         assert await adapter.send_approval_request("", make_req()) is False
 
     @pytest.mark.asyncio
