@@ -786,11 +786,14 @@ from shepherd.approval.adapters import FeishuApprovalAdapter
 
 approval_engine = ApprovalEngine()
 # locale 与 reporter 对齐（当前硬编码 zh）· aligned with reporter locale
-# ⚠️ 已知例外（**卡片**形态）：审批适配器需要 ``msg_type="interactive"``（交互卡片），
-# 不在「框架事件 post+md / 工具进度 text / 回复自动」三类里 ⇒ 这里只把
-# ``adapter.send_message`` 作为**函数引用**交给适配器，不构成消息直调；
-# 卡片路径的渲染/降级由审批适配器自己负责（暂未纳入投递层）。
-feishu_approval_adapter = FeishuApprovalAdapter(adapter.send_message, locale="zh")
+# 🔴 审批卡走**通道协议**的富形态入口（``adapter.send_rich``）—— 审批层只表达
+# **意图**（标题 / 正文 / 语义状态 / 按钮），**卡片由飞书适配器这边处理**
+# （渲染 = ``gateway/feishu_card.py``，发送 = 飞书 API 的富形态）。
+# 用户原则 2026-09-25：「我们所有的往飞书发的途径，必须是统一的……卡片形式也是
+# 飞书适配器这边处理的，所以卡片本身应该由飞书适配器这边来处理。」
+# ⇒ 不再有「审批适配器自建卡片 JSON + msg_type='interactive'」这条旁路
+#   （原「已知例外」）；其他平台由各自的适配器决定形态（**不一定是卡片**）。
+feishu_approval_adapter = FeishuApprovalAdapter(adapter.send_rich, locale="zh")
 # 幂等迁移：story_approvals → approval_requests（action='story.delete'）
 try:
     _migrated = migrate_story_approvals()

@@ -82,13 +82,11 @@ _KIND_KEYS = {
     SOURCE_OTHER_AGENT: "card.non_self_kind_agent",
 }
 
-#: 来源 ⇒ 卡片头部配色（**一眼可辨**：三种非本体来源各自可辨，且都**不是**
-#: 本体消息的形态 —— 本体消息是普通消息，根本没有头部）
-_HEADER_TEMPLATES = {
-    SOURCE_AVATAR: "blue",
-    SOURCE_SYSTEM: "orange",
-    SOURCE_OTHER_AGENT: "turquoise",
-}
+#: 来源 ⇒ 卡片头部配色 · Source → card header colour（**结构**在飞书侧渲染：
+#: :data:`shepherd.gateway.feishu_card.SOURCE_HEADER_TEMPLATES`；这里只留**兼容别名**）
+from shepherd.gateway.feishu_card import (  # noqa: E402 - 兼容别名（既有调用点）
+    SOURCE_HEADER_TEMPLATES as _HEADER_TEMPLATES,
+)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -251,59 +249,35 @@ def build_card(
 
     Returns:
         飞书交互卡片 dict；不该卡片化 / 拿不到渲染文案 ⇒ ``None``。
+
+    🔴 **结构不在本层**：卡片 JSON（``config`` / ``header`` / ``elements``）由
+    **飞书侧**渲染（:func:`shepherd.gateway.feishu_card.build_non_self_card`）——
+    本层只给**文案**（走 ``locales``）与**来源事实**（用户原则 2026-09-25：
+    「卡片形式也是飞书适配器这边处理的」）。其他平台**不一定是卡片**。
     """
     src = resolve_source(source, byline=byline)
     if not is_non_self(src) or t is None:
         return None
 
     try:
+        # 结构（卡片 JSON）在飞书侧 —— 只有文案与来源事实在本层组装
+        from shepherd.gateway.feishu_card import build_non_self_card
+
         shown_by = (byline or "").strip() or t("card.non_self_from_unknown")
         kind_label = t(_KIND_KEYS[src])
-        elements: list[dict[str, Any]] = [
-            {
-                "tag": "div",
-                "text": {
-                    "tag": "lark_md",
-                    "content": "\n".join([
-                        t("card.non_self_from", by=shown_by),
-                        t("card.non_self_kind", kind=kind_label),
-                    ]),
-                },
-            }
-        ]
-        if (title or "").strip():
-            elements.append({
-                "tag": "div",
-                "text": {
-                    "tag": "lark_md",
-                    "content": t("card.non_self_title", title=title.strip()),
-                },
-            })
-        elements.append({"tag": "hr"})
-        if (body or "").strip():
-            elements.append({
-                "tag": "div",
-                "text": {"tag": "lark_md", "content": body},
-            })
-            elements.append({"tag": "hr"})
-        # 边界（**最后**一行）：这不是本体发的 —— 本体在**本卡片的话题里**回
-        elements.append({
-            "tag": "note",
-            "elements": [
-                {"tag": "plain_text", "content": t("card.non_self_boundary")}
-            ],
-        })
-        return {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "template": _HEADER_TEMPLATES.get(src, "grey"),
-                "title": {
-                    "tag": "plain_text",
-                    "content": t("card.non_self_header", by=shown_by),
-                },
-            },
-            "elements": elements,
-        }
+        return build_non_self_card(
+            source=src,
+            head_title=t("card.non_self_header", by=shown_by),
+            from_line=t("card.non_self_from", by=shown_by),
+            kind_line=t("card.non_self_kind", kind=kind_label),
+            title_line=(
+                t("card.non_self_title", title=title.strip())
+                if (title or "").strip()
+                else ""
+            ),
+            body=body,
+            boundary_line=t("card.non_self_boundary"),
+        )
     except Exception as exc:  # noqa: BLE001 - 构造失败 ⇒ 回落形态，绝不丢消息
         logger.warning(
             "非本体消息卡片构造失败（source=%s）⇒ 回落接线前形态: %s", src, exc,

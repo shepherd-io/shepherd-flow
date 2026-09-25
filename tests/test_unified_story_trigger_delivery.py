@@ -77,10 +77,12 @@ class _Transport:
         self.rich = []
         self.text = []
 
-    async def send_rich(self, ident, card):
+    async def send_rich(self, ident, form):
         if self.rich_error:
             raise RuntimeError(self.rich_error)
-        self.rich.append((ident, card))
+        # 通道协议收的是**意图**（RichForm，平台无关），不是渲染好的卡片 JSON
+        # —— 「是什么形态」由平台适配器决定（Flute-7 出站路径统一）
+        self.rich.append((ident, form))
         return {"ok": True}
 
     async def send_text(self, ident, text):
@@ -376,9 +378,17 @@ class TestUnifiedDelivery:
             assert out.final_status == status
 
         assert len(transport.rich) == 5
-        card_text = json.dumps([card for _ident, card in transport.rich], ensure_ascii=False)
+        # 通道协议收到的是**意图**（RichForm）—— 断言「正文 / 字段里带 final_status」，
+        # 而不是渲染后的卡片 JSON（形态由平台适配器决定，Flute-7）
+        intents_text = json.dumps(
+            [
+                {"title": form.title, "body": form.body, "fields": form.fields}
+                for _ident, form in transport.rich
+            ],
+            ensure_ascii=False,
+        )
         for status in hub.FINAL_STATUSES:
-            assert f"`{status}`" in card_text
+            assert f"`{status}`" in intents_text
 
     def test_multi_target_dedup_and_both_receive(self, flow_env):
         """5.3 多目标交付：任务 owner + 外部提出者都收到；同目标去重保序。"""

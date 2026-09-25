@@ -2822,9 +2822,13 @@ class GatewayCore:
             ):
                 retry_used = True
 
-                # ── Step A: 发送审计消息到飞书 · Send audit message ──
+                # ── Step A: 发送审计消息 · Send audit message ──
+                # 走**通道协议**的文本形态（``send_text``）—— 形态由平台适配器决定
+                # （调用方只说「这是一段文本」）；不再直调适配器原语 ``send_message``
+                # （用户原则 2026-09-25：所有出站途径必须统一）。形态与接线前一致
+                # （text），失败仍然只告警不抛出。
                 try:
-                    await self.adapter.send_message(
+                    await self.adapter.send_text(
                         msg.chat_id, guard_result.audit_message,
                     )
                 except Exception as exc:

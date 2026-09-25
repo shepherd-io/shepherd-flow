@@ -180,28 +180,35 @@ class TestOutboundSingleEntry:
             f"发现直调：{[f'line {l} in {f}' for l, f, _ in sites]}"
         )
 
-    def test_send_message_reference_is_only_function_passing(self):
-        """``adapter.send_message`` 仅作为**函数引用**出现（审批适配器），不是调用。"""
+    def test_approval_wiring_uses_channel_rich_entry(self):
+        """⭐ 审批适配器接线用**通道协议**的富形态入口（``adapter.send_rich``）.
+
+        改造前：``FeishuApprovalAdapter(adapter.send_message)`` —— 审批层自建卡片
+        JSON、自己传 ``msg_type='interactive'``（曾经的「已知例外」）。
+        改造后（Flute-7 / 用户原则 2026-09-25）：只把**富形态入口**交出去，
+        「是不是卡片」由飞书适配器决定 —— 原语引用与卡片知识都不再上游化。
+        """
         lines = RF_SRC.splitlines()
-        refs: list[tuple[int, bool]] = []
-        for node in ast.walk(RF_TREE):
-            if isinstance(node, ast.Attribute) and node.attr == "send_message":
-                is_call = getattr(node, "lineno", 0) in {
-                    c.func.lineno for c in ast.walk(RF_TREE)
-                    if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
-                }
-                refs.append((node.lineno, is_call))
-        # AST 层面零调用（与上一条断言互为佐证）
-        assert all(not is_call for _, is_call in refs)
-        # 引用形态仍存在（审批卡走 interactive，刻意不进三类）
-        assert refs, "审批适配器应仍持有 adapter.send_message 引用"
-        for line, _ in refs:
-            assert "FeishuApprovalAdapter" in lines[line - 1] or \
-                   "FeishuApprovalAdapter" in lines[min(line, len(lines)) - 1], (
-                       f"run_feishu.py:{line} 的 send_message 引用不在审批适配器接线上："
-                       f"{lines[line - 1].strip()!r}"
-                   )
-        assert "FeishuApprovalAdapter(adapter.send_message" in RF_SRC
+        attrs = [
+            node for node in ast.walk(RF_TREE)
+            if isinstance(node, ast.Attribute)
+            and node.attr in ("send_message", "send_message_sync")
+        ]
+        assert attrs == [], (
+            "run_feishu.py 不得再出现适配器原语引用："
+            f"{[f'line {n.lineno}' for n in attrs]}"
+        )
+        assert "FeishuApprovalAdapter(adapter.send_rich" in RF_SRC
+        rich_refs = [
+            node for node in ast.walk(RF_TREE)
+            if isinstance(node, ast.Attribute) and node.attr == "send_rich"
+        ]
+        assert rich_refs, "审批适配器应持有通道富形态入口引用"
+        for node in rich_refs:
+            assert "FeishuApprovalAdapter" in lines[node.lineno - 1], (
+                f"run_feishu.py:{node.lineno} 的 send_rich 引用不在审批适配器接线上："
+                f"{lines[node.lineno - 1].strip()!r}"
+            )
 
     def test_deliver_entries_defined_and_share_engine(self):
         """两个出站入口都定义，且共用同一 ``DeliveryEngine``（同一投递层）。"""
@@ -899,8 +906,8 @@ class TestPersistentToolRouting:
             "story_archive", {"story_id": "story-b483744f", "action": "archive"},
             force=True,
         )
-        assert adapter.send_message_sync.call_count == 1, "审批工具必须发 ⏳ 进度行"
-        called_line = adapter.send_message_sync.call_args[0][1]
+        assert adapter.send_text_sync.call_count == 1, "审批工具必须发 ⏳ 进度行"
+        called_line = adapter.send_text_sync.call_args[0][1]
         assert called_line.startswith("⏳") and "归档需求" in called_line
         assert framework_sink == [], "called 阶段不应产生框架事件"
 
@@ -908,7 +915,7 @@ class TestPersistentToolRouting:
             "story_archive", {"story_id": "story-b483744f", "action": "archive"},
             elapsed_ms=31, result=RESULT_ARCHIVED, force=True,
         )
-        assert adapter.send_message_sync.call_count == 1, "框架事件必须走投递层，不得直调 adapter"
+        assert adapter.send_text_sync.call_count == 1, "框架事件必须走投递层，不得直调 adapter"
         assert [chat for chat, _ in framework_sink] == ["oc_demo"]
         body = framework_sink[0][1]
         with capsys.disabled():
@@ -930,10 +937,11 @@ class TestPersistentToolRouting:
         monkeypatch.setattr(status_mod, "_framework_event_sink", None)
         reporter, adapter = self._reporter()
         reporter.tool_done("story_archive", {"story_id": "s1"}, result=RESULT_ARCHIVED)
-        assert adapter.send_message_sync.call_count == 1
-        target, _text, msg_type = adapter.send_message_sync.call_args[0]
+        assert adapter.send_text_sync.call_count == 1
+        target, _text = adapter.send_text_sync.call_args[0]
         assert target == "oc_demo"
-        assert msg_type == "markdown", f"形态被降级为 {msg_type}"
+        _form = adapter.send_text_sync.call_args.kwargs.get("form")
+        assert _form == "markdown", f"形态被降级为 {_form}"
 
     def test_failed_archive_falls_back_to_progress_line(self, framework_sink):
         """未造成持久变更（失败）⇒ **不是事件** ⇒ 回落进度行（不静默）。"""
@@ -942,8 +950,8 @@ class TestPersistentToolRouting:
             "story_archive", {"story_id": "story-b483744f"}, result=RESULT_ARCHIVE_FAILED
         )
         assert framework_sink == []
-        assert adapter.send_message_sync.call_count == 1
-        line = adapter.send_message_sync.call_args[0][1]
+        assert adapter.send_text_sync.call_count == 1
+        line = adapter.send_text_sync.call_args[0][1]
         assert "⚠️" in line and "story-b483744f" in line   # 失败可见
 
     def test_archive_reopen_branch_reports_reopen(self, framework_sink):
@@ -985,21 +993,21 @@ class TestPersistentToolRouting:
             result=RESULT_CREATED_PHASE,
         )
         assert framework_sink == []
-        assert adapter.send_message_sync.call_count == 1
+        assert adapter.send_text_sync.call_count == 1
 
     def test_approval_tool_keeps_progress_then_emits_event(self, framework_sink):
         """story_delete ∈ APPROVAL_TOOLS：⏳ 进度行保留（审批可见性），完成才是事件。"""
         assert "story_delete" in APPROVAL_TOOLS
         reporter, adapter = self._reporter()
         reporter.tool_called("story_delete", {"story_id": "story-abc12345"}, force=True)
-        assert adapter.send_message_sync.call_count == 1
-        assert "⏳" in adapter.send_message_sync.call_args[0][1]
+        assert adapter.send_text_sync.call_count == 1
+        assert "⏳" in adapter.send_text_sync.call_args[0][1]
 
         reporter.tool_done(
             "story_delete", {"story_id": "story-abc12345"}, elapsed_ms=900,
             result=RESULT_DELETED, force=True,
         )
-        assert adapter.send_message_sync.call_count == 1, "完成后不得再发进度灰字"
+        assert adapter.send_text_sync.call_count == 1, "完成后不得再发进度灰字"
         assert "已删除需求" in framework_sink[-1][1]
 
     @pytest.mark.parametrize(
@@ -1021,7 +1029,7 @@ class TestPersistentToolRouting:
         assert handled is silent, f"{tool} handled={handled} 期望 {silent}"
         assert framework_sink == [], "状态层不得补发（回调已发）"
         reporter.tool_done(tool, {"story_id": "s1"}, result=result)
-        assert adapter.send_message_sync.call_count == (0 if silent else 1)
+        assert adapter.send_text_sync.call_count == (0 if silent else 1)
 
     def test_framework_events_bypass_throttle(self, framework_sink):
         """事件不能被 5s/60s 节流窗口吞掉（与审批工具 force 同源理由）。"""
@@ -1030,7 +1038,7 @@ class TestPersistentToolRouting:
         reporter.tool_done("story_archive", {"story_id": "s1"}, result=RESULT_ARCHIVED)
         reporter.tool_done("story_delete", {"story_id": "s2"}, result=RESULT_DELETED)
         assert len(framework_sink) == 3
-        assert adapter.send_message_sync.call_count == 0
+        assert adapter.send_text_sync.call_count == 0
 
     def test_non_persistent_tools_unchanged(self):
         """回归：普通工具（terminal）进度行行为逐字不变（CLI 路径不受本卡影响）。"""

@@ -93,7 +93,8 @@ async def run_knock_poller(
         agent_profile: Current agent's profile ID
         chat_id: Feishu chat_id for sending knock-triggered messages
         gateway: GatewayCore instance (for process())
-        adapter: FeishuAdapter instance (for send_message)
+        adapter: 平台适配器 —— 走**通道协议**的文本形态（``send_text``），
+            形态由平台自己决定（不再直调 ``send_message`` 原语）
         status_reporter: StatusReporter instance
     """
     logger.info("KnockPoller started: profile=%s interval=%ds", agent_profile, POLL_SECONDS)
@@ -140,9 +141,11 @@ async def run_knock_poller(
                 f"- 查询 flow_tasks WHERE assignee='{agent_profile}' 找你的 Task\n"
             )
 
-            # Send knock notification to Feishu
+            # Send knock notification via the **channel protocol** (text form) —
+            # 形态由平台适配器决定，调用方只说「这是一段文本」（用户原则 2026-09-25：
+            # 所有出站途径必须统一；不再直调适配器原语 ``send_message``）。
             try:
-                await adapter.send_message(chat_id, knock_msg)
+                await adapter.send_text(chat_id, knock_msg)
                 logger.info("KnockPoller: sent knock message to chat_id=%s", chat_id)
             except Exception as exc:
                 logger.warning("KnockPoller: failed to send knock message: %s", exc)

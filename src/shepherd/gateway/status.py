@@ -22,6 +22,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Optional
 
 from ..locales import LocaleManager
+from ..message_form import CONTENT_MARKDOWN
 
 # 审批类工具列表：状态必须提前可见（绕过节流窗口）· Approval-gated tools whose
 # status must be visible BEFORE the approval card (bypass the throttle window).
@@ -858,10 +859,11 @@ class FeishuStatusReporter(StatusReporter):
 
         投递点由网关注入（``set_framework_event_sink``，网关侧 =
         ``_deliver_out(..., kind=KIND_FRAMEWORK_EVENT)``）⇒ 与 Agent 回复同一路径。
-        未注入时回落适配器直发 —— **形态不降级**（仍传 ``markdown`` ⇒ post+md，
-        绝不因接线缺失把事件降成灰字或丢弃）；框架事件**不受节流**（不能被
-        ``throttle_sec`` 窗口吞掉），也**不受 ``show_tools`` 影响** —— ``/tools off``
-        关的是「工具调用进度」，不是「系统事件」（事件是状态变更的必达通知）。
+        未注入时回落**通道协议**的文本形态（``send_text_sync(form=markdown)`` ⇒
+        平台自己渲染富文本，飞书 = ``post`` + ``md``，**形态不降级**，绝不因接线
+        缺失把事件降成灰字或丢弃）；框架事件**不受节流**（不能被 ``throttle_sec``
+        窗口吞掉），也**不受 ``show_tools`` 影响** —— ``/tools off`` 关的是「工具
+        调用进度」，不是「系统事件」（事件是状态变更的必达通知）。
         """
         if not self.chat_id:
             return
@@ -875,7 +877,7 @@ class FeishuStatusReporter(StatusReporter):
         if not self.adapter:
             return
         try:
-            self.adapter.send_message_sync(self.chat_id, message, "markdown")
+            self.adapter.send_text_sync(self.chat_id, message, form=CONTENT_MARKDOWN)
             self._last_sent = time.time()
         except Exception:
             pass  # Don't crash the gateway just because status reporting fails
@@ -902,8 +904,10 @@ class FeishuStatusReporter(StatusReporter):
         if not force and now - self._last_sent < self.throttle_sec:
             return
 
+        # 工具进度 ⇒ **通道协议**的文本形态（平台决定渲染；不再直调
+        # ``send_message_sync`` 原语 —— 用户原则 2026-09-25：出站途径必须统一）
         try:
-            self.adapter.send_message_sync(self.chat_id, message)
+            self.adapter.send_text_sync(self.chat_id, message)
             self._last_sent = now
         except Exception:
             pass  # Don't crash the gateway just because status reporting fails

@@ -223,21 +223,34 @@ class TestNormalizeValue:
 
 class TestSend:
     @pytest.mark.asyncio
-    async def test_send_approval_request(self):
+    async def test_send_approval_request_carries_intent(self):
+        """⭐ 出口收的是**意图**（形态由平台决定）—— 审批层不再自建卡片 JSON.
+
+        改造前：审批层拼卡片 JSON 并自己传 ``msg_type='interactive'``；
+        改造后（Flute-7）：只交「标题 / 正文 / 语义状态 / 动作」给通道入口。
+        """
         sent = []
 
-        async def fake_send(chat_id, content, msg_type="interactive"):
-            sent.append((chat_id, content, msg_type))
+        async def fake_send_rich(chat_id, form):
+            sent.append((chat_id, form))
 
-        adapter = FeishuApprovalAdapter(fake_send)
+        adapter = FeishuApprovalAdapter(fake_send_rich)
         ok = await adapter.send_approval_request("oc_1", make_req())
         assert ok is True
         assert len(sent) == 1
-        chat_id, content, msg_type = sent[0]
+        chat_id, form = sent[0]
         assert chat_id == "oc_1"
-        assert msg_type == "interactive"
-        card = json.loads(content)
-        assert card["header"]["template"] == "orange"
+
+        from src.shepherd.message_form import RichForm
+
+        assert isinstance(form, RichForm)
+        assert form.kind == "approval"
+        assert [a.action for a in form.actions] == ["approve", "reject"]
+        assert [a.payload["approval_id"] for a in form.actions] == ["apv-test-1"] * 2
+        assert "config.modify" in form.body and "config.yaml" in form.body
+        # 平台形态名 / 卡片结构**不在本层**（渲染在飞书侧）
+        assert "interactive" not in repr(form)
+        assert "wide_screen_mode" not in repr(form)
 
     @pytest.mark.asyncio
     async def test_send_request_no_chat_id_returns_false(self):
@@ -412,15 +425,20 @@ class TestStoryDeleteCard:
             "approval.confirm_delete_btn"
         )
 
-    def test_adapter_locale_propagates_to_card(self):
-        """实例 locale 传给 build_card：locale='zh' 的 adapter 发中文卡."""
+    def test_adapter_locale_propagates_to_intent(self):
+        """实例 locale 传给**意图**：locale='zh' 的 adapter 表达中文意图.
+
+        渲染（含标题进卡片头部）在飞书侧，见下方兼容转发断言。
+        """
         sent = []
 
-        async def fake_send(chat_id, content, msg_type="interactive"):
-            sent.append((chat_id, content, msg_type))
+        async def fake_send_rich(chat_id, form):
+            sent.append((chat_id, form))
 
-        adapter = FeishuApprovalAdapter(fake_send, locale="zh")
+        adapter = FeishuApprovalAdapter(fake_send_rich, locale="zh")
         import asyncio
         asyncio.run(adapter.send_approval_request("oc_1", self._story_req()))
-        card = json.loads(sent[0][1])
+        form = sent[0][1]
+        assert "确认删除" in form.title
+        card = FeishuApprovalAdapter.build_card(self._story_req(), locale="zh")
         assert "确认删除" in card["header"]["title"]["content"]

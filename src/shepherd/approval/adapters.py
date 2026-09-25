@@ -3,16 +3,34 @@
 协议 · Protocol:
 - ApprovalAdapter: send_approval_request / send_approval_resolved / parse_callback
 - FeishuApprovalAdapter（首批实现）:
-  - 发送：飞书交互卡片（P0 header red / P1 orange 风险视觉分级）
+  - 发送：把审批表达成**意图**（:class:`~shepherd.message_form.RichForm`：标题 /
+    正文 / 语义状态 / 动作），交给**注入的富形态出口**（:data:`SendRichFn`）——
+    飞书侧 = ``FeishuAdapter.send_rich``（富形态 ⇒ **交互卡片**，见
+    ``gateway/feishu_card.py``）；其他平台**不一定是卡片**。
   - 回调：parse_callback 从飞书事件解包，兼容 dict/str 两种 value 形态
     （现有兼容逻辑从 run_feishu._handle_card_action 收敛到适配器内）
 
-按钮 value 约定 · Button value contract:
+🔴 **卡片形态不在本层**（用户原则 2026-09-25）:
+
+    「**卡片形式也是飞书适配器这边处理的**，所以**卡片本身应该由飞书适配器
+     这边来处理**。如果是其他平台的话，那它的形式就不一样，**不一定是卡片**。」
+
+⇒ 本层**不得**出现飞书的**消息形态名**（平台 API 的消息类型取值），也**不得**
+出现卡片结构那一套键（配置 / 头部 / 元素）—— 那些只许活在**飞书侧**
+（``gateway/feishu_card.py`` 渲染 · ``gateway/feishu_adapter.py`` 翻译 ·
+``feishu.py`` 调 API，见 ``tests/test_outbound_form_ownership.py``）。
+本层只给**文案**（走 ``locales.t()``）与**事实**（动作 / 目标 / 风险 / 按钮 value
+里的 ``approval_id``）；「怎么渲染成卡片」「按钮 value 怎么编码」是平台的事。
+
+下面两个 ``build_*`` 是**兼容转发**（把「意图 ⇒ 卡片」的渲染转给飞书侧），
+不再自带任何结构 —— 调用方（既有测试 / run_feishu）不改契约。
+
+按钮 value 约定 · Button value contract（**编码在飞书侧**）:
     {"shepherd_action": "approve"|"reject", "approval_id": "..."}
 对齐 Hermes 的 hermes_action 拦截模式（gateway/platforms/feishu.py）。
 
 i18n：所有用户可见文案走 `locales.t()`（approval.* 命名空间），禁止硬编码。
-     卡片构建方法接收 locale 参数（classmethod 默认 env → en），
+     卡片构建方法接收 locale 参数（默认 env → en），
      实例方法用 `self.locales`（__init__ 注入，gateway 传 zh）。
 """
 
@@ -23,10 +41,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from ..locales import LocaleManager
+from ..message_form import KIND_APPROVAL, Action, RichForm
 from .engine import ApprovalRequest
 
-# 回调消息发送函数签名 · send_message_fn(chat_id, content, msg_type='interactive') -> Any
-SendMessageFn = Callable[..., Any]
+# 富形态出口签名 · Rich-form egress: send_rich_fn(chat_id, form: RichForm) -> Any
+SendRichFn = Callable[..., Any]
 
 
 @dataclass
@@ -56,11 +75,126 @@ class ApprovalAdapter:
         raise NotImplementedError
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 意图组装 · Intent building（文案 + 事实，**不含**卡片结构）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def build_approval_intent(req: ApprovalRequest, locale: str | None = None) -> RichForm:
+    """构建审批**意图**（平台无关）· Build the approval rich-form intent.
+
+    action='story.delete' → 复刻旧版 _build_approval_card 的**文案与按钮**
+    （用户已习惯的标题/正文/value 事实）；
+    其他 action → 通用审批意图（P0 高危 / P1·P2 常规的风险分级语义走 ``status``）。
+
+    Args:
+        req: ApprovalRequest
+        locale: 语言（默认 env → en）；实例调用方传 self.locales.lang
+
+    Returns:
+        :class:`RichForm`（``kind='approval'``）—— 渲染成什么由**平台**决定。
+    """
+    lm = LocaleManager(locale)
+    if req.action == "story.delete":
+        return _story_delete_intent(req, lm)
+    return _generic_intent(req, lm)
+
+
+def _buttons(req: ApprovalRequest, lm: LocaleManager, *, story_delete: bool) -> tuple[Action, ...]:
+    """审批动作（按钮文案 + 语义主次 + ``approval_id`` 事实）· Approval actions.
+
+    ``approval_id`` 是**事实**（哪张审批单）；把它编进回调 payload 是**平台**的事
+    （飞书 = 按钮 value JSON，见 ``gateway/feishu_card._button``）。
+    """
+    t = lm.t
+    approve_label = (
+        t("approval.confirm_delete_btn") if story_delete else t("approval.approve_btn")
+    )
+    reject_label = t("approval.cancel_btn") if story_delete else t("approval.reject_btn")
+    return (
+        Action("approve", approve_label, "primary", {"approval_id": req.id}),
+        Action("reject", reject_label, "default", {"approval_id": req.id}),
+    )
+
+
+def _story_delete_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
+    """Story 删除审批**意图** · Story delete intent（对齐旧版文案/按钮）.
+
+    样式与旧 `story_delete._build_approval_card` 一致（用户已习惯）：
+    - 风险：P0 高危 ⇒ red
+    - 文案: Story / ID / 理由 / 永久删除警告
+    - 按钮: ✅ 确认删除 · Confirm（主） / ❌ 取消 · Cancel（次）
+    """
+    t = lm.t
+    ctx = req.context_dict()
+    story_title = ctx.get("story_title", "")
+    story_id = ctx.get("story_id", "")
+    reason = ctx.get("reason", "")
+    reason_text = reason if reason else t("approval.no_reason")
+    story_display = story_title if story_title else (req.target or story_id or "—")
+
+    return RichForm(
+        kind=KIND_APPROVAL,
+        title=t("approval.confirm_delete_title"),
+        body=(
+            f"{t('approval.field_story', story=story_display)}\n"
+            f"{t('approval.field_id', id=story_id)}\n"
+            f"{t('approval.field_reason', reason=reason_text)}\n\n"
+            f"{t('approval.permanent_delete')}"
+        ),
+        # P0 = 高危（旧版硬编码 red）—— 语义交给平台配色
+        status="P0",
+        actions=_buttons(req, lm, story_delete=True),
+    )
+
+
+def _generic_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
+    """通用审批**意图**（非 story.delete）· Generic approval intent."""
+    t = lm.t
+    risk_label = (
+        t("approval.risk_p0") if req.risk_level == "P0"
+        else t("approval.risk_p1") if req.risk_level == "P1"
+        else t("approval.risk_p2")
+    )
+    requester_text = req.requester or t("approval.unspecified")
+
+    ctx_lines: list[str] = []
+    for k, v in (req.context_dict() or {}).items():
+        ctx_lines.append(f"- **{k}**: {v}")
+    context_text = (f"\n{t('approval.details')}:\n" + "\n".join(ctx_lines)) if ctx_lines else ""
+
+    return RichForm(
+        kind=KIND_APPROVAL,
+        title=t("approval.title", action=req.action),
+        body=(
+            f"{t('approval.field_action', action=req.action)}\n"
+            f"{t('approval.field_target', target=req.target or '—')}\n"
+            f"{t('approval.field_risk', risk=risk_label)}\n"
+            f"{t('approval.field_requester', requester=requester_text)}\n"
+            f"{t('approval.field_created', created=req.created_at or '—')}"
+            f"{context_text}\n\n"
+            f"{t('approval.requires_approval')}"
+        ),
+        status=req.risk_level or "",
+        actions=_buttons(req, lm, story_delete=False),
+    )
+
+
+def intent_digest_text(form: RichForm) -> str:
+    """意图的正文摘要（留痕 ``digest=`` 用：长度@指纹）· Text used for the trace digest.
+
+    「是否重复内容」只需比较长度 + 指纹 —— 因此留痕里不落正文全文
+    （见 :func:`shepherd.gateway.card_trace.body_digest`）。
+    """
+    return f"{form.title}\n{form.body}"
+
+
 class FeishuApprovalAdapter(ApprovalAdapter):
     """飞书审批适配器 · Feishu approval adapter (first implementation).
 
     Args:
-        send_message_fn: 异步发送函数，签名 (chat_id, content, msg_type='interactive') -> Any
+        send_rich_fn: **富形态出口** —— ``(chat_id, form: RichForm) -> Any``。
+            生产接线 = 飞书适配器的 ``send_rich``（渲染成交互卡片）；测试注入假出口。
         locale: 语言（默认 SHEPHERD_LANGUAGE env → en），卡片/回执走 locales.t()
     """
 
@@ -68,32 +202,35 @@ class FeishuApprovalAdapter(ApprovalAdapter):
     VALUE_ACTION_KEY = "shepherd_action"
     VALUE_ID_KEY = "approval_id"
 
-    def __init__(self, send_message_fn: SendMessageFn | None = None, locale: str | None = None):
-        self._send_message_fn = send_message_fn
+    def __init__(self, send_rich_fn: SendRichFn | None = None, locale: str | None = None):
+        self._send_rich_fn = send_rich_fn
         self.locales = LocaleManager(locale)
 
     # ── 发送 · Send ──
 
     async def send_approval_request(self, chat_id: str, req: ApprovalRequest) -> bool:
-        """发送飞书审批交互卡 · Send Feishu approval interactive card.
+        """发送审批（**意图 ⇒ 富形态出口**）· Send the approval rich form.
 
-        「但凡卡片发送也留痕」：本卡走出站的**另一条**路（``adapter.send_message``
-        直调，``msg_type='interactive'`` —— 见 ``run_feishu`` 的已知例外），
-        投递层看不到它 ⇒ 在这里补一行 ``[card] approval …`` 留痕
-        （卡片 id / 目标 / 正文指纹 / 结果；失败也留，绝不静默）。
+        本层只表达**意图**：要给谁看什么（标题/正文/风险语义/按钮）——
+        「是不是卡片」「按钮怎么编码」「头部什么颜色」由**平台适配器**决定
+        （用户原则 2026-09-25；飞书 = ``gateway/feishu_card.py`` 渲染的交互卡片）。
+
+        「但凡卡片发送也留痕」：富形态出口是**平台侧**，投递层看不到它
+        ⇒ 在这里补一行 ``[card] approval …`` 留痕（目标 / 正文指纹 / 结果；
+        **失败也留**，绝不静默）。
 
         留痕只做**加法**：发送语义、异常传播、返回值逐字不变。
         """
-        if not chat_id or self._send_message_fn is None:
+        if not chat_id or self._send_rich_fn is None:
             return False
-        card = self.build_card(req, locale=self.locales.lang)
-        payload = json.dumps(card, ensure_ascii=False)
+        form = build_approval_intent(req, locale=self.locales.lang)
+        digest_src = intent_digest_text(form)
         try:
-            returned = await self._send_message_fn(chat_id, payload, msg_type="interactive")
+            returned = await self._send_rich_fn(chat_id, form)
         except Exception as exc:
-            self._note_card(chat_id, payload, returned=None, reason=str(exc))
+            self._note_card(chat_id, digest_src, returned=None, reason=str(exc))
             raise
-        self._note_card(chat_id, payload, returned=returned)
+        self._note_card(chat_id, digest_src, returned=returned)
         return True
 
     @staticmethod
@@ -128,7 +265,7 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         v2: 卡片回调已返回更新后的卡片（build_resolved_card），用户可直接看到
         决策结果 — 不再发送额外复述消息（用户反馈冗余）。仅保留日志。
         """
-        if not chat_id or self._send_message_fn is None:
+        if not chat_id or self._send_rich_fn is None:
             return
         print(
             f"[approval] resolved receipt suppressed (card updated): {req.id} -> {req.status}",
@@ -187,178 +324,50 @@ class FeishuApprovalAdapter(ApprovalAdapter):
                 break
         return value or {}
 
-    # ── 卡片构建 · Card building ──
+    # ── 卡片渲染（**兼容转发**：结构在飞书侧）· Delegating renderers ──
 
     @classmethod
     def build_card(cls, req: ApprovalRequest, locale: str | None = None) -> dict:
-        """构建飞书审批交互卡 · Build Feishu approval interactive card.
+        """构建飞书审批卡 · Build the Feishu approval card.
 
-        action='story.delete' → 复刻旧版 _build_approval_card（用户已习惯的
-        标题/文案/按钮，value 含 shepherd_action，）；
-        其他 action → 通用审批卡（P0 header red / P1/P2 orange 风险视觉分级）。
+        **渲染转给飞书侧**（:func:`shepherd.gateway.feishu_card.render_rich`）——
+        本方法只把「意图」递过去；审批层不持有卡片 JSON（用户原则 2026-09-25）。
 
         Args:
             req: ApprovalRequest
             locale: 语言（默认 env → en）；实例调用方传 self.locales.lang
         """
-        lm = LocaleManager(locale)
-        if req.action == "story.delete":
-            return cls._build_story_delete_card(req, lm)
-        return cls._build_generic_card(req, lm)
+        from ..gateway.feishu_card import render_rich
 
-    @classmethod
-    def _build_story_delete_card(cls, req: ApprovalRequest, lm: LocaleManager) -> dict:
-        """Story 删除审批卡 · Story delete approval card（对齐旧版文案/按钮）.
-
-        样式与旧 `story_delete._build_approval_card` 一致（用户已习惯）：
-        - header: red（P0 高危）
-        - 文案: Story / ID / 理由 / 永久删除警告
-        - 按钮: ✅ 确认删除 · Confirm（primary） / ❌ 取消 · Cancel（default）
-        - value: 含 shepherd_action + approval_id（新引擎回调路径）
-        """
-        t = lm.t
-        ctx = req.context_dict()
-        story_title = ctx.get("story_title", "")
-        story_id = ctx.get("story_id", "")
-        reason = ctx.get("reason", "")
-        reason_text = reason if reason else t("approval.no_reason")
-        story_display = story_title if story_title else (req.target or story_id or "—")
-
-        return {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "template": "red",
-                "title": {"content": t("approval.confirm_delete_title"), "tag": "plain_text"},
-            },
-            "elements": [
-                {
-                    "tag": "markdown",
-                    "content": (
-                        f"{t('approval.field_story', story=story_display)}\n"
-                        f"{t('approval.field_id', id=story_id)}\n"
-                        f"{t('approval.field_reason', reason=reason_text)}\n\n"
-                        f"{t('approval.permanent_delete')}"
-                    ),
-                },
-                {
-                    "tag": "action",
-                    "actions": [
-                        {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": t("approval.confirm_delete_btn")},
-                            "type": "primary",
-                            "value": json.dumps({
-                                "shepherd_action": "approve",
-                                "approval_id": req.id,
-                            }),
-                        },
-                        {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": t("approval.cancel_btn")},
-                            "type": "default",
-                            "value": json.dumps({
-                                "shepherd_action": "reject",
-                                "approval_id": req.id,
-                            }),
-                        },
-                    ],
-                },
-            ],
-        }
+        return render_rich(build_approval_intent(req, locale))
 
     @classmethod
     def build_resolved_card(
         cls, *, decision: str, decided_by: str = "", locale: str | None = None
     ) -> dict:
-        """构建已决策审批卡 · Build resolved approval card (buttons removed + decision shown).
+        """构建已决策审批卡 · Build the resolved card（按钮移除 + 决策结果）.
 
-        对齐 Hermes `_build_resolved_approval_card`（gateway/platforms/feishu.py L2006）：
-        卡片回调响应中返回更新后的卡片，客户端立即同步显示决策结果（按钮消失即置灰，
-        所有客户端看到同一状态）。不包含按钮 — 决策后不可再操作。
+        **渲染转给飞书侧**（:func:`shepherd.gateway.feishu_card.build_approval_resolved_card`）：
+        卡片回调响应里返回更新后的卡片，客户端立即同步显示决策结果
+        （按钮消失即置灰，所有客户端看到同一状态）。不包含按钮 — 决策后不可再操作。
 
         Args:
             decision: 'approve' | 'reject'
             decided_by: 决策人标识（飞书 open_id 或用户名）
             locale: 语言（默认 env → en）；实例调用方传 self.locales.lang
         """
-        lm = LocaleManager(locale)
-        t = lm.t
-        approved = decision == "approve"
-        # v2: 标题去重 — locale 文案自带 ✅/❌（approval.approved="✅ 已批准" / "✅ Approved"），
-        # 不再硬编码 icon 前缀，避免出现 "✅ ✅ 已批准"。
-        label = t("approval.approved") if approved else t("approval.rejected")
-        return {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "template": "green" if approved else "red",
-                "title": {"content": label, "tag": "plain_text"},
-            },
-            "elements": [
-                {
-                    "tag": "markdown",
-                    "content": t("approval.decided_by", decided_by=decided_by or "—"),
-                },
-            ],
-        }
+        from ..gateway.feishu_card import build_approval_resolved_card
 
-    @classmethod
-    def _build_generic_card(cls, req: ApprovalRequest, lm: LocaleManager) -> dict:
-        """通用审批卡 · Generic approval card (non-story.delete actions)."""
-        t = lm.t
-        header_template = "red" if req.risk_level == "P0" else "orange"
-        risk_label = (
-            t("approval.risk_p0") if req.risk_level == "P0"
-            else t("approval.risk_p1") if req.risk_level == "P1"
-            else t("approval.risk_p2")
+        return build_approval_resolved_card(
+            decision=decision, decided_by=decided_by, locale=locale
         )
-        requester_text = req.requester or t("approval.unspecified")
 
-        ctx_lines: list[str] = []
-        for k, v in (req.context_dict() or {}).items():
-            ctx_lines.append(f"- **{k}**: {v}")
-        context_text = (f"\n{t('approval.details')}:\n" + "\n".join(ctx_lines)) if ctx_lines else ""
 
-        return {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "template": header_template,
-                "title": {"content": t("approval.title", action=req.action), "tag": "plain_text"},
-            },
-            "elements": [
-                {
-                    "tag": "markdown",
-                    "content": (
-                        f"{t('approval.field_action', action=req.action)}\n"
-                        f"{t('approval.field_target', target=req.target or '—')}\n"
-                        f"{t('approval.field_risk', risk=risk_label)}\n"
-                        f"{t('approval.field_requester', requester=requester_text)}\n"
-                        f"{t('approval.field_created', created=req.created_at or '—')}"
-                        f"{context_text}\n\n"
-                        f"{t('approval.requires_approval')}"
-                    ),
-                },
-                {
-                    "tag": "action",
-                    "actions": [
-                        {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": t("approval.approve_btn")},
-                            "type": "primary",
-                            "value": json.dumps({
-                                "shepherd_action": "approve",
-                                "approval_id": req.id,
-                            }),
-                        },
-                        {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": t("approval.reject_btn")},
-                            "type": "default",
-                            "value": json.dumps({
-                                "shepherd_action": "reject",
-                                "approval_id": req.id,
-                            }),
-                        },
-                    ],
-                },
-            ],
-        }
+__all__ = [
+    "ApprovalAdapter",
+    "ApprovalCallback",
+    "FeishuApprovalAdapter",
+    "SendRichFn",
+    "build_approval_intent",
+    "intent_digest_text",
+]

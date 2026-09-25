@@ -739,6 +739,30 @@ class FeishuAdapter(PlatformAdapter):
 
     # ── egress ────────────────────────────────────────
 
+    async def send_rich(self, target: str, form: Any) -> SendResult:
+        """富形态（**意图**）—— 飞书这里的决定是：**交互卡片** · Rich form → card.
+
+        「上层只说**要富形态**，由**飞书适配器**决定**是不是卡片**」（用户原则
+        2026-09-25）—— 本方法就是飞书的那个决定：
+
+        - 渲染：:func:`shepherd.gateway.feishu_card.render_rich`（卡片 JSON 的
+          **唯一**落脚点；终态卡 / 审批卡 / 非本体卡都在那里）
+        - 发送：``msg_type='interactive'``（飞书 API 的富形态名 —— 只在飞书侧出现）
+
+        ``form`` 是**意图**（:class:`shepherd.message_form.RichForm`）或已渲染好的
+        卡片 dict（历史调用方）；返回值与 :meth:`send_message` 同形（``SendResult``，
+        失败**不抛** —— 审批等上层据此判定成败）。
+
+        其他平台**不一定**是卡片：见 :meth:`PlatformAdapter.send_rich` 的默认实现
+        （无富形态 ⇒ 回落文本，消息绝不丢）。
+        """
+        from .feishu_card import FEISHU_RICH_MSG_TYPE, render_rich
+
+        card = render_rich(form)
+        return await self.send_message(
+            target, _json.dumps(card, ensure_ascii=False), msg_type=FEISHU_RICH_MSG_TYPE
+        )
+
     async def send_message(
         self, target: str, content: str, msg_type: str = "text",
         card_template: Optional[dict] = None,

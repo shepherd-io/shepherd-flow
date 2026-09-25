@@ -558,15 +558,17 @@ class TestApprovalCardTraced:
 
         calls: list[dict] = []
 
-        async def send_message_fn(chat_id, content, msg_type="interactive"):
-            calls.append({"chat_id": chat_id, "content": content, "msg_type": msg_type})
+        async def send_rich_fn(chat_id, form):
+            # 通道协议 · 富形态：审批层给的是**意图**（平台决定渲染成什么），
+            # 不是卡片 JSON —— 形态知识只在飞书侧（Flute-7）
+            calls.append({"chat_id": chat_id, "form": form})
             if raise_exc:
                 raise RuntimeError(f"denied for {chat_id}")
             if not ok:
                 return None
             return SendResult(success=True, message_id="om_approval_1")
 
-        return FeishuApprovalAdapter(send_message_fn), calls
+        return FeishuApprovalAdapter(send_rich_fn), calls
 
     def _req(self):
         from shepherd.approval.engine import ApprovalRequest
@@ -577,7 +579,11 @@ class TestApprovalCardTraced:
     def test_approval_card_one_line(self, capsys):
         adapter, calls = self._adapter()
         assert _run(adapter.send_approval_request(CHAT, self._req())) is True
-        assert calls and calls[0]["msg_type"] == "interactive"
+        from shepherd.message_form import RichForm
+
+        assert calls and isinstance(calls[0]["form"], RichForm)
+        assert calls[0]["form"].kind == "approval"
+        assert [a.action for a in calls[0]["form"].actions] == ["approve", "reject"]
         lines = _lines(capsys.readouterr().out)
         assert len(lines) == 1
         assert lines[0].startswith("[card] approval ")

@@ -14,10 +14,20 @@
    也要可排查）；富形态失败回落 ⇒ ``result=fallback``；连文本也失败 ⇒ ``result=fail``。
    只做**加法**（见 :mod:`shepherd.gateway.card_trace`）。
 
+🔴 **形态由平台决定**（用户原则 2026-09-25）::
+
+    上层只表达**意图**（:class:`~shepherd.message_form.RichForm`：“要富形态”、
+    “语义状态是什么”、“按钮是什么”），**平台适配器**决定怎么实现 ——
+    飞书富形态 = **交互卡片**（:mod:`shepherd.gateway.feishu_card` 渲染），
+    其他平台**不一定是卡片**。
+
+⇒ 本模块（**通道协议**层）**不持有**任何卡片 JSON / ``msg_type`` 名字：
+   ``send_rich(ident, form)`` 收的是**意图**，渲染在飞书侧完成。
+
 载体侧的统一入口（``Delivery`` / ``deliver``）在 ``shepherd/flow/delivery.py``；
 ``cron/delivery.py`` 重新导出本模块的符号以保持既有调用点行为不变。
 
-Design: docs/design/scheduling.md
+Design: docs/design/scheduling.md, docs/design/gateway.md（出站分层 · 唯一投递层）
 """
 
 from __future__ import annotations
@@ -28,6 +38,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from shepherd.gateway import card_trace
+from shepherd.gateway.feishu_card import build_card  # noqa: F401 - 兼容再导出（结构在飞书侧）
+from shepherd.message_form import RichForm
 
 logger = logging.getLogger(__name__)
 
@@ -100,26 +112,37 @@ def parse_target(target: str) -> tuple[str, str]:
 
 
 class DeliveryTransport(Protocol):
-    """平台投递通道：富形态 + 降级形态。"""
+    """平台投递通道：富形态 + 降级形态。
+
+    ``send_rich`` 收的是**意图**（:class:`~shepherd.message_form.RichForm`）——
+    「要富形态」，**平台自己决定实现成什么**（飞书 = 交互卡片；其他平台不一定）；
+    历史调用方传已渲染好的 dict 也照样透传（见
+    :func:`shepherd.gateway.feishu_card.render_rich`）。
+    """
 
     platform: str
     supports_rich: bool
 
-    async def send_rich(self, ident: str, card: dict[str, Any]) -> dict[str, Any]: ...
+    async def send_rich(self, ident: str, form: Any) -> dict[str, Any]: ...
 
     async def send_text(self, ident: str, text: str) -> dict[str, Any]: ...
 
 
 class FeishuTransport:
-    """飞书通道：富形态 = 交互卡片；降级形态 = 文本消息。"""
+    """飞书通道：富形态 = 交互卡片；降级形态 = 文本消息。
+
+    卡片 JSON 的渲染**不在本模块**（通道协议层不持平台特有知识）——
+    交给 :func:`shepherd.gateway.feishu_card.render_rich`（飞书侧唯一渲染点）。
+    """
 
     platform = "feishu"
     supports_rich = True
 
-    async def send_rich(self, ident: str, card: dict[str, Any]) -> dict[str, Any]:
+    async def send_rich(self, ident: str, form: Any) -> dict[str, Any]:
         from ..feishu import send_interactive_card
+        from .feishu_card import render_rich
 
-        return await send_interactive_card(ident, card)
+        return await send_interactive_card(ident, render_rich(form))
 
     async def send_text(self, ident: str, text: str) -> dict[str, Any]:
         from ..feishu import send_message
@@ -138,7 +161,7 @@ class FluteTransport:
             "SHEPHERD_FLUTE_ENDPOINT", "http://localhost:8765/api/v1"
         )
 
-    async def send_rich(self, ident: str, card: dict[str, Any]) -> dict[str, Any]:
+    async def send_rich(self, ident: str, form: Any = None) -> dict[str, Any]:  # pragma: no cover
         raise NotImplementedError("flute 无富形态 · no rich form on flute")
 
     async def send_text(self, ident: str, text: str) -> dict[str, Any]:
@@ -182,50 +205,17 @@ class DeliveryResult:
         }
 
 
-def build_card(title: str, markdown: str, fields: dict[str, Any], status: str) -> dict[str, Any]:
-    """飞书交互卡片（富形态）：状态标识 + 结构化字段 + 正文。"""
-    colors = {
-        "ok": "green",
-        "completed": "green",
-        "error": "red",
-        "failed": "red",
-        "timeout": "red",
-        "blocked": "orange",
-        "suspended": "orange",
-        "cancelled": "grey",
-        "escalated": "red",
-    }
-    elements: list[dict[str, Any]] = []
-    if markdown:
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": markdown[:3000]}})
-    if fields:
-        elements.append({"tag": "hr"})
-        elements.append({
-            "tag": "div",
-            "fields": [
-                {
-                    "is_short": True,
-                    "text": {"tag": "lark_md", "content": f"**{k}**\n{v}"},
-                }
-                for k, v in list(fields.items())[:10]
-            ],
-        })
-    return {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "template": colors.get(status, "blue"),
-            "title": {"tag": "plain_text", "content": title[:120]},
-        },
-        "elements": elements or [{"tag": "div", "text": {"tag": "lark_md", "content": title}}],
-    }
-
-
 class ChannelDelivery:
     """通道交付器：按平台适配形态，能力不足时降级为文本且记录原因。
 
     原先名为 ``CronDelivery``（在 ``cron/delivery.py`` 内）。提取为共享能力后
     ``cron/delivery.py`` 以 ``CronDelivery = ChannelDelivery`` 保持向后兼容，
     行为逐字不变（cron 回归 136 passed 是硬约束）。
+
+    🔴 形态**不由本层拼装**：``deliver`` 只把**意图**（:class:`RichForm`：标题 /
+    正文 / 字段 / 语义状态）交给通道，**由平台决定**渲染成什么（飞书 =
+    :func:`shepherd.gateway.feishu_card.render_rich` 的交互卡片）——
+    「我们所有的往飞书发的途径，必须是统一的」（用户原则 2026-09-25）。
     """
 
     def __init__(self, transport_factory: Callable[[str], DeliveryTransport] | None = None):
@@ -257,12 +247,13 @@ class ChannelDelivery:
             result.error = f"投递通道不可用 · transport unavailable: {exc}"[:300]
             return result
 
+        # 富形态**意图**（平台无关）—— 渲染由平台侧完成（飞书 = 交互卡片）
+        form = RichForm(title=title, body=markdown, fields=fields, status=status)
+
         # ① 优先富形态
         if transport.supports_rich:
             try:
-                resp = await transport.send_rich(
-                    ident, build_card(title, markdown, fields, status)
-                )
+                resp = await transport.send_rich(ident, form)
                 result.ok, result.form = True, "card"
                 _note_card_trace(
                     target=target, card_id=card_trace.message_id_of(resp),

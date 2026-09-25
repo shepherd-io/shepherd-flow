@@ -11,9 +11,15 @@ Design: docs/contracts/adapter-contract.md
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
+
+from ..message_form import CONTENT_PLAIN, as_rich_form
+
+logger = logging.getLogger(__name__)
 
 
 # ── shared dataclasses ────────────────────────────────
@@ -192,6 +198,60 @@ class PlatformAdapter(ABC):
             ``message_id`` on success. Platforms without reaction
             support return ``SendResult(success=False, ...)``.
         """
+
+    # ── 通道协议入口 · Channel-protocol entries（形态由**平台**决定）──────
+    # 用户原则（2026-09-25）：「我们所有的往飞书发的途径，**必须是统一的**……
+    # **卡片形式也是飞书适配器这边处理的**，所以**卡片本身应该由飞书适配器这边
+    # 来处理**。如果是**其他平台**的话，那它的**形式就不一样**，**不一定是卡片**。」
+    #
+    # ⇒ 上层（审批层 / 网关核心 / 状态层 / knock 轮询 / 通道协议）只说**意图**
+    #   （要富形态 / 要文本），**适配器**决定怎么实现：与 ``delivery_channels``
+    #   的 ``DeliveryTransport`` 同一套词汇（``send_rich`` / ``send_text``）。
+    #   默认实现是**平台无关**的：富形态回落文本（形态退化，消息绝不丢）。
+
+    async def send_text(
+        self, target: str, text: str, *, form: str = CONTENT_PLAIN
+    ) -> SendResult:
+        """文本形态 · Text form — 内容格式 ``form``（``text`` / ``markdown``）。
+
+        ``form`` 是**内容格式**（平台无关），**不是**平台形态名 ——
+        平台自己决定怎么渲染（飞书 ``markdown`` ⇒ ``post`` + ``md``）。
+        """
+        return await self.send_message(target, text, msg_type=form)
+
+    def send_text_sync(
+        self, target: str, text: str, *, form: str = CONTENT_PLAIN
+    ) -> None:
+        """文本形态（**同步上下文**，如状态上报）· Sync text form.
+
+        在独立线程里自建事件循环 —— 任何上下文（同步回调 / 异步处理器）都可调用
+        （与 :meth:`FeishuAdapter.send_message_sync` 同一实现策略）。
+        """
+        import concurrent.futures
+
+        def _run():
+            return asyncio.run(self.send_text(target, text, form=form))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(_run).result(timeout=15)
+
+    async def send_rich(self, target: str, form: Any) -> SendResult:
+        """富形态 · Rich form（收的是**意图**，不是平台 payload）。
+
+        「上层只说**要富形态**，平台决定**是不是卡片**」——
+        默认实现【平台没有富形态】⇒ 降级为**文本**（正文照发，消息绝不丢；
+        与 ``DeliveryTransport.supports_rich=False`` 同一语义）。
+        有富形态的平台（如飞书）覆盖本方法。
+        """
+        intent = as_rich_form(form)
+        if intent is None:
+            text = form if isinstance(form, str) else str(form)
+        else:
+            text = "\n".join(part for part in (intent.title, intent.body) if part)
+        logger.warning(
+            "channel has no rich form ⇒ degraded to text (platform=%s)", self.platform_name()
+        )
+        return await self.send_text(target, text)
 
     # ── processing-status hooks（平台能力，默认无表现）──
     # Aligns with Hermes `_run_processing_hook` semantics: the orchestrating

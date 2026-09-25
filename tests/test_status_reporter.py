@@ -218,21 +218,21 @@ class TestFeishuStatusReporter:
     @pytest.fixture
     def mock_adapter(self):
         adapter = MagicMock()
-        adapter.send_message_sync = MagicMock()
+        adapter.send_text_sync = MagicMock()
         return adapter
 
     def test_sends_error(self, mock_adapter):
         r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
                                   throttle_sec=0)
         r.error_occurred("something broke")
-        mock_adapter.send_message_sync.assert_called_once()
+        mock_adapter.send_text_sync.assert_called_once()
 
     def test_response_not_sent_by_default(self, mock_adapter):
         r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
                                   throttle_sec=0)
         r.response_ready(chars=100)
         # show_response_stats 硬编码为 False（飞书对话场景不显示字符数统计）
-        mock_adapter.send_message_sync.assert_not_called()
+        mock_adapter.send_text_sync.assert_not_called()
 
     def test_does_not_send_info(self, mock_adapter):
         r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
@@ -240,7 +240,7 @@ class TestFeishuStatusReporter:
         r.message_received("hello")
         r.memory_injected(3, 5)
         r.context_ready(100, 128000)
-        mock_adapter.send_message_sync.assert_not_called()
+        mock_adapter.send_text_sync.assert_not_called()
 
     def test_throttle(self, mock_adapter):
         r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
@@ -248,7 +248,7 @@ class TestFeishuStatusReporter:
         r.error_occurred("first error")
         r.error_occurred("second error")
         # Should only send once (within throttle window)
-        assert mock_adapter.send_message_sync.call_count == 1
+        assert mock_adapter.send_text_sync.call_count == 1
 
     def test_no_adapter_no_crash(self):
         r = FeishuStatusReporter("en", adapter=None, chat_id="oc_test")
@@ -260,7 +260,7 @@ class TestFeishuStatusReporter:
         r.error_occurred("test")  # should not raise
 
     def test_adapter_exception_silent(self, mock_adapter):
-        mock_adapter.send_message_sync.side_effect = RuntimeError("network down")
+        mock_adapter.send_text_sync.side_effect = RuntimeError("network down")
         r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
                                   throttle_sec=0)
         r.error_occurred("test")  # should not raise
@@ -383,7 +383,7 @@ class TestForceBypassThrottle:
     @pytest.fixture
     def mock_adapter(self):
         adapter = MagicMock()
-        adapter.send_message_sync = MagicMock()
+        adapter.send_text_sync = MagicMock()
         return adapter
 
     def test_force_bypasses_throttle_window(self, mock_adapter):
@@ -391,58 +391,58 @@ class TestForceBypassThrottle:
                                   throttle_sec=60.0)
         # First send updates _last_sent; second within window would be dropped
         r.emit("tool", "first")
-        assert mock_adapter.send_message_sync.call_count == 1
+        assert mock_adapter.send_text_sync.call_count == 1
         # force=True 绕过 60s 节流窗口直接发送
         r.emit("tool", "second", force=True)
-        assert mock_adapter.send_message_sync.call_count == 2
+        assert mock_adapter.send_text_sync.call_count == 2
 
     def test_within_window_dropped_without_force(self, mock_adapter):
         r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
                                   throttle_sec=60.0)
         r.emit("tool", "first")
         r.emit("tool", "second")
-        assert mock_adapter.send_message_sync.call_count == 1
+        assert mock_adapter.send_text_sync.call_count == 1
 
     def test_tool_called_force_propagates(self, mock_adapter):
         r = FeishuStatusReporter("zh", adapter=mock_adapter, chat_id="oc_test",
                                   throttle_sec=60.0)
         r.tool_called("terminal", {"command": "ls"})
-        assert mock_adapter.send_message_sync.call_count == 1
+        assert mock_adapter.send_text_sync.call_count == 1
         # 第二个普通工具在窗口内 → 被节流吞
         r.tool_called("terminal", {"command": "pwd"})
-        assert mock_adapter.send_message_sync.call_count == 1
+        assert mock_adapter.send_text_sync.call_count == 1
         # story_delete 命中 APPROVAL_TOOLS → force=True → 绕过节流
         r.tool_called("story_delete", {"story_id": "story-xxx"}, force=True)
-        assert mock_adapter.send_message_sync.call_count == 2
+        assert mock_adapter.send_text_sync.call_count == 2
 
     def test_tool_done_force_propagates(self, mock_adapter):
         # 审批工具 called+done 连续快速场景：done 也必须 force 绕过节流
         r = FeishuStatusReporter("zh", adapter=mock_adapter, chat_id="oc_test",
                                   throttle_sec=60.0)
         r.tool_called("story_delete", {"story_id": "story-xxx"}, force=True)
-        assert mock_adapter.send_message_sync.call_count == 1
+        assert mock_adapter.send_text_sync.call_count == 1
         # <5s 内 done 到达（窗口未过）→ 无 force 会被吞，有 force 必须可见
         r.tool_done("story_delete", {"story_id": "story-xxx"}, elapsed_ms=876, force=True)
-        assert mock_adapter.send_message_sync.call_count == 2
+        assert mock_adapter.send_text_sync.call_count == 2
 
     def test_tool_done_without_force_still_throttled(self, mock_adapter):
         # 对照组：普通工具 done 在窗口内仍被节流吞
         r = FeishuStatusReporter("zh", adapter=mock_adapter, chat_id="oc_test",
                                   throttle_sec=60.0)
         r.tool_called("terminal", {"command": "ls"})
-        assert mock_adapter.send_message_sync.call_count == 1
+        assert mock_adapter.send_text_sync.call_count == 1
         r.tool_done("terminal", {"command": "ls"}, elapsed_ms=100)  # 无 force
-        assert mock_adapter.send_message_sync.call_count == 1
+        assert mock_adapter.send_text_sync.call_count == 1
 
     def test_error_still_throttled_unless_force(self, mock_adapter):
         r = FeishuStatusReporter("en", adapter=mock_adapter, chat_id="oc_test",
                                   throttle_sec=60.0)
         r.error_occurred("first error")
         r.error_occurred("second error")
-        assert mock_adapter.send_message_sync.call_count == 1
+        assert mock_adapter.send_text_sync.call_count == 1
         r.error_occurred("forced error")  # via emit force
         r.emit("error", "forced", force=True)
-        assert mock_adapter.send_message_sync.call_count == 2
+        assert mock_adapter.send_text_sync.call_count == 2
 
 
 class TestActionTemplate:
