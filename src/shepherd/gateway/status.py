@@ -99,6 +99,11 @@ TOOL_ICONS: dict[str, str] = {
     "story_archive": "🗂️",
     "story_approval": "🔐",
     "todo": "📋",
+    # 后加工具的图标（工具注册表 ↔ 图标表必须同增同减；覆盖由单测守护）
+    "cron": "⏰",
+    "list_flute_agents": "🎵",
+    "story_owner": "👑",
+    "write_signal": "📡",
 }
 
 # Action-level icons override the tool icon for multi-action tools whose
@@ -360,8 +365,9 @@ class StatusReporter(ABC):
         Returns:
             A short preview string (may be empty).
         """
-        if not args:
-            return ""
+        # 无参调用同样走模板：静态模板（「查看列表」一族）不含占位符，必须能渲染
+        # —— 早退回空串会让这类工具留悬空冒号（「技能: 」），模板形同虚设。
+        args = args or {}
         # 1q. Query-class tools (db_query shape): args carry both db + sql →
         #     code branch supersedes any locale action template (db/sql are
         #     both required for db_query, so this always wins for it).

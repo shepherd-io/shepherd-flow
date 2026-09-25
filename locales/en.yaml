@@ -129,6 +129,12 @@ tool:
     project_create: "project_create"
     project_list: "projects"
     todo: "todo"
+    # later-registered tools — this table grows together with TOOL_ICONS
+    # 后加工具（工具注册表 ↔ 图标表 ↔ 本表必须同增同减）
+    list_flute_agents: "list_flute_agents"
+    cron: "cron"
+    story_owner: "story_owner"
+    write_signal: "write_signal"
   label_plain:                           # icon-free labels (approval tools) · 无图标 label（审批工具用）
     story_create: "story"
     story_delete: "delete"
@@ -162,6 +168,20 @@ tool:
     # list-class tools · en keeps its own verb-object style (zh unifies on 查看列表)
     skills_list: "list skills"
     kanban_list: "list boards"
+    # later-registered tools (action-level preview) · 后加工具的动作级预览
+    list_flute_agents: "list agents"
+    write_signal: "write {signal_type}"
+    story_owner:                     # multi-action tool · 单工具多动作（按 args[action] 分支）
+      view: "view owner {story_id}"
+      transfer: "transfer to {new_owner}"
+    cron:                            # multi-action tool · 单工具多动作（按 args[action] 分支）
+      list: "list jobs"
+      show: "show {job_id}"
+      create: "create {name}"
+      update: "update {job_id}"
+      enable: "enable {job_id}"
+      disable: "disable {job_id}"
+      remove: "remove {job_id}"
     # path tools (action-level preview) · 路径类工具（action 级预览）
     # The label already carries the action ⇒ templates hold the *object* only,
     # avoiding "read: read x" duplication; missing args fall back to the

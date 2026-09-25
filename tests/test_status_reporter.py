@@ -1102,3 +1102,176 @@ class TestArgPreviewFriendlyList:
         lm_en = LocaleManager("en")
         assert lm_zh.t("tool.label.todo") == "待办"  # todo
         assert lm_en.t("tool.label.todo") == "todo"
+
+
+# ═══════════════════════════════════════════════════════
+# 后加工具的图标 / 标签补齐（PRD: tool-label-icons）
+# Icons + labels for tools registered after the icon table was written
+# ═══════════════════════════════════════════════════════
+
+class TestNewToolIcons:
+    """切片1：4 个后加工具的图标（真源 = 代码侧 ``TOOL_ICONS``）。"""
+
+    NEW_ICONS = {
+        "list_flute_agents": "🎵",
+        "cron": "⏰",
+        "story_owner": "👑",
+        "write_signal": "📡",
+    }
+
+    def test_icons_registered(self):
+        for tool, icon in self.NEW_ICONS.items():
+            assert TOOL_ICONS.get(tool) == icon, f"{tool} 图标缺失或错误"
+
+    def test_new_icons_are_not_shared_with_other_tools(self):
+        # 图标重复 ⇒ 两行播报分不清是哪个工具（新图标应为首次使用）
+        for tool, icon in self.NEW_ICONS.items():
+            sharers = sorted(t for t, i in TOOL_ICONS.items() if i == icon and t != tool)
+            assert sharers == [], f"{tool} 的图标 {icon} 与 {sharers} 重复"
+
+
+class TestNewToolLabelsZhEn:
+    """切片2：4 个后加工具的中英词 + 动作模板 + 真实渲染行。"""
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    def test_zh_label_and_action_keys(self):
+        lm = LocaleManager("zh")
+        assert lm.t("tool.label.list_flute_agents") == "牧笛"
+        assert lm.t("tool.label.cron") == "周期任务"
+        assert lm.t("tool.label.story_owner") == "需求归属"
+        assert lm.t("tool.label.write_signal") == "共享信号"
+        assert lm.t("tool.action.list_flute_agents") == "查看智能体通讯录"
+        assert lm.t("tool.action.write_signal") == "写入 {signal_type}"
+        # 单工具多动作：二级模板按 args["action"] 分支
+        assert lm.t("tool.action.story_owner.view") == "查看归属 {story_id}"
+        assert lm.t("tool.action.story_owner.transfer") == "转让给 {new_owner}"
+        cron_zh = {
+            "list": "查看列表", "show": "查看 {job_id}", "create": "新建 {name}",
+            "update": "更新 {job_id}", "enable": "启用 {job_id}",
+            "disable": "停用 {job_id}", "remove": "移除 {job_id}",
+        }
+        for action, text in cron_zh.items():
+            assert lm.t(f"tool.action.cron.{action}") == text
+
+    def test_en_label_and_action_keys(self):
+        lm = LocaleManager("en")
+        # en 侧 label 沿用既有惯例：值 = 工具名字面量（便于对齐日志与工具名）
+        assert lm.t("tool.label.list_flute_agents") == "list_flute_agents"
+        assert lm.t("tool.label.cron") == "cron"
+        assert lm.t("tool.label.story_owner") == "story_owner"
+        assert lm.t("tool.label.write_signal") == "write_signal"
+        assert lm.t("tool.action.list_flute_agents") == "list agents"
+        assert lm.t("tool.action.write_signal") == "write {signal_type}"
+        assert lm.t("tool.action.story_owner.view") == "view owner {story_id}"
+        assert lm.t("tool.action.story_owner.transfer") == "transfer to {new_owner}"
+        assert lm.t("tool.action.cron.list") == "list jobs"
+        assert lm.t("tool.action.cron.remove") == "remove {job_id}"
+
+    def test_zh_line_list_flute_agents(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("list_flute_agents", {"name": ""})
+        assert "🎵 牧笛: 查看智能体通讯录" in stream.getvalue()
+
+    def test_zh_line_write_signal(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("write_signal", {"signal_type": "shared_memory", "summary": "s"})
+        assert "📡 共享信号: 写入 shared_memory" in stream.getvalue()
+
+    def test_zh_line_story_owner_both_actions(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("story_owner", {"action": "view", "story_id": "story-abc"})
+        r.tool_called("story_owner", {"action": "transfer", "new_owner": "agent-x"})
+        out = stream.getvalue()
+        assert "👑 需求归属: 查看归属 story-abc" in out
+        assert "👑 需求归属: 转让给 agent-x" in out
+
+    def test_zh_cron_approval_plain_line_has_no_tool_icon(self, stream):
+        # cron 在 APPROVAL_TOOLS 里 ⇒ 进度行走无图标路径（⏳ 取代工具图标），
+        # 图标只在「工具调用摘要」行出现 —— 这是既有取舍，不是漏改。
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("cron", {"action": "create", "name": "daily"}, force=True)
+        out = stream.getvalue()
+        assert "⏳ 周期任务: 新建 daily" in out
+        assert "⏰" not in out
+
+    def test_zh_cron_digest_line_keeps_icon(self):
+        r = CLIStatusReporter("zh", enabled=True, stream=io.StringIO())
+        assert r.tool_digest_line("cron", {"action": "list"}) == "⏰ 周期任务: 查看列表"
+
+    def test_en_line_list_flute_agents(self, stream):
+        r = CLIStatusReporter("en", enabled=True, stream=stream)
+        r.tool_called("list_flute_agents", {"name": ""})
+        assert "🎵 list_flute_agents: list agents" in stream.getvalue()
+
+    def test_en_line_write_signal(self, stream):
+        r = CLIStatusReporter("en", enabled=True, stream=stream)
+        r.tool_called("write_signal", {"signal_type": "deliverable", "summary": "s"})
+        assert "📡 write_signal: write deliverable" in stream.getvalue()
+
+    def test_static_action_template_renders_without_args(self, stream):
+        """无参调用也要渲染静态动作模板（否则线上留悬空冒号「技能: 」）。
+
+        静态模板 = 不含插值占位符的模板（「查看列表」一族）。无参调用在
+        真实运行里很常见（模型不带任何参数调列表类工具）。
+        """
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("list_flute_agents", {})
+        r.tool_called("skills_list", {})
+        r.tool_called("project_list", {})
+        out = stream.getvalue()
+        assert "🎵 牧笛: 查看智能体通讯录" in out
+        assert "📚 技能: 查看列表" in out
+        assert "📁 项目: 查看列表" in out
+
+    def test_locales_check_green(self):
+        from shepherd.locales import check_locales_sync, check_no_mixed_language
+        ok, report = check_locales_sync()
+        assert ok, report
+        ok2, report2 = check_no_mixed_language()
+        assert ok2, report2
+
+
+class TestToolLabelIconCoverage:
+    """切片3：注册表全量覆盖守卫（防复发）+ 守卫自身必须「会咬人」。"""
+
+    @staticmethod
+    def _coverage_gaps(registry, icons, lm_zh, lm_en):
+        """返回 (缺图标, 缺中文词, 缺英文词) 三个列表 · coverage gaps."""
+        names = sorted(s["name"] for s in registry.get_schemas())
+        missing_icon = [n for n in names if n not in icons]
+        missing_zh = [n for n in names if lm_zh.t(f"tool.label.{n}") == f"tool.label.{n}"]
+        missing_en = [n for n in names if lm_en.t(f"tool.label.{n}") == f"tool.label.{n}"]
+        return missing_icon, missing_zh, missing_en
+
+    def test_every_registered_tool_has_icon_and_label(self):
+        from shepherd.core.loop import _build_registry
+        registry = _build_registry()
+        gaps = self._coverage_gaps(
+            registry, TOOL_ICONS, LocaleManager("zh"), LocaleManager("en")
+        )
+        assert gaps == ([], [], []), (
+            "工具注册表与图标/语言表脱节（新增工具必须同时补图标 + 中英词）："
+            f"缺图标={gaps[0]} 缺中文={gaps[1]} 缺英文={gaps[2]}"
+        )
+
+    def test_guard_detects_missing_icon(self, monkeypatch):
+        # 守卫必须「会咬人」：人为摘掉一个图标，必须能被检出
+        from shepherd.core.loop import _build_registry
+        monkeypatch.delitem(TOOL_ICONS, "cron")
+        gaps = self._coverage_gaps(
+            _build_registry(), TOOL_ICONS, LocaleManager("zh"), LocaleManager("en")
+        )
+        assert "cron" in gaps[0]
+
+    def test_guard_detects_missing_label(self, monkeypatch):
+        # 同上：人为让某个工具的中文词查不到（模拟「加了工具忘了加中文」）
+        from shepherd.core.loop import _build_registry
+        lm_zh = LocaleManager("zh")
+        monkeypatch.setattr(
+            lm_zh, "t", lambda key, **kw: key  # 所有 key 都查不到 → 全部回落 key 名
+        )
+        gaps = self._coverage_gaps(_build_registry(), TOOL_ICONS, lm_zh, LocaleManager("en"))
+        assert "cron" in gaps[1] and "list_flute_agents" in gaps[1]
