@@ -2938,6 +2938,30 @@ class GatewayCore:
                 self.reporter.error_occurred(f"Agent {profile_id}: {exc}")
                 result["response"] = f"(Agent error: {exc})"
 
+            # ── 覆盖面：未命中流程的普通对话也进「引用物核验」（复盘 §五 P0-B 第 1 条）──
+            # 本轮**没有 Flow Manifest** ⇒ 只跑**结构化引用核验**（不碰 R1/R2/R3 的
+            # 流程声明检查）；且标准执行**不落调用轨迹** ⇒ ``audit_trail=None``
+            # （「轨迹不可得」，与「空轨迹」语义不同）。
+            # 轨迹不可得 ⇒ 「本轮无对应调用」无人能证伪 ⇒ 判定**只记录、不拦截、
+            # 不改写已生成的回复**（复盘 §七「宁可漏判也不能误判」）。
+            # 判定照落 ``tool_call_audit``（复盘 §三③：判定必须能复盘）。
+            try:
+                from shepherd.gateway.post_loop_guard import (
+                    PostLoopGuard as _StdGuard,
+                    get_audit_logger as _get_audit_logger,
+                )
+
+                _StdGuard(audit_logger=_get_audit_logger()).check(
+                    response_text=result["response"],
+                    manifest=None,
+                    audit_trail=None,
+                    session_id=session_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - 核验层坏掉不得影响回复
+                logger.warning(
+                    "PostLoopGuard: 普通对话引用核验失败（不影响回复）: %s", exc
+                )
+
         # ── 汇总回合收口（卡片 TASK-0016 · 设计 §L2.7）─────────────────────
         # 一次汇总 run 跑完 ⇒ 三条退出路径的落点：
         #   ② 汇报发出 ⇒ 标记「本轮完成」（**不立即退出**：留追问窗口给人类）

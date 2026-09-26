@@ -67,6 +67,12 @@ from shepherd.gateway.post_loop_guard import (
     GuardResult,
     GuardViolation,
     ViolationSeverity,
+    Reference,
+    ReferenceResolver,
+    RefState,
+    RefVerdict,
+    extract_references,
+    verify_references,
 )
 
 __all__ = [
@@ -109,4 +115,10 @@ __all__ = [
     "GuardResult",
     "GuardViolation",
     "ViolationSeverity",
+    "Reference",
+    "ReferenceResolver",
+    "RefState",
+    "RefVerdict",
+    "extract_references",
+    "verify_references",
 ]
