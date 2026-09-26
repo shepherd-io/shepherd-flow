@@ -55,6 +55,38 @@ _SQL_TARGET_NAME_RE = re.compile(
 )
 _SQL_FROM_RE = re.compile(r"\b(?:FROM|JOIN)\s+([a-z_][a-z0-9_]*)", re.IGNORECASE)
 
+# 动作模板占位符 · Action-template placeholders (设计 §2.8.3).
+#   ``{key}``         —— 必填：缺参 ⇒ KeyError ⇒ 回落通用字段扫描（既有行为不变）
+#   ``{key:默认值}``  —— 带默认值：缺参/空值 ⇒ 取默认值（**不得**回落成「查看列表」
+#                        这类零信息文本 —— 那等于不给人类判断依据）
+# 相邻的占位符构成一个**片段组**：按 ``_ARG_FRAGMENT_SEP`` 连接、空片段丢弃。
+# 一个模板可因此承载多个「有判别价值的参数」（如 story_list 的 status + verbose）。
+_TPL_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::([^{}]*))?\}")
+
+#: 片段组连接符（仅用于相邻占位符之间；全空 ⇒ 整组为空，不留悬空分隔符）
+_ARG_FRAGMENT_SEP = " · "
+
+# 通用字段扫描的候选键（**固定顺序** —— 键序不参与呈现，设计 §2.8.3）：
+# 按「人类最想知道哪个字段」排序，而不是按模型传参的键序。
+# 后三项是各自工具的**载荷字段**（看板工具的任务号 / clarify 的提问 /
+# delegate_task 的目标）：不登记就只能按字典序碰运气，会把「x」这类上下文碎片
+# 顶上来，也会让同一组参数的呈现随键序漂移。
+_GENERIC_ARG_KEYS = (
+    "command", "path", "query", "content", "message", "title", "url", "pattern",
+    "goal", "question", "task_id",
+)
+
+
+def _arg_value_token(value: Any) -> str:
+    """占位符取值 → 语言文件 ``tool.arg_label.*`` 的查表 token。
+
+    - 布尔 ⇒ ``"true"`` / ``"false"``（小写，YAML 里必须写成带引号的键）
+    - 其余 ⇒ ``str(value)``
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
 # Tool icons are language-independent: keep them in code, not in locale files.
 # Locale tool.label.* carries only the pure word; _tool_label assembles
 # the display label as "{icon} {word}".
@@ -410,6 +442,10 @@ class StatusReporter(ABC):
         优先查 ``tool.action.{tool_name}`` 模板（用 args 格式化），未命中
         再走通用字段扫描（command/path/query 等）。
 
+        模板支持**带默认值的占位符**（``{status:所有}``）与**相邻占位符片段组**
+        （设计 §2.8.3：不同参数组合必须渲染出不同文本）—— 详见
+        :meth:`_render_action_template`。
+
         Args:
             tool_name: Tool name, used to look up an action template.
             args: Tool arguments dict.
@@ -434,13 +470,9 @@ class StatusReporter(ABC):
         action_key = f"tool.action.{tool_name}"
         action_tpl = self.locales.t(action_key)
         if action_tpl != action_key:
-            try:
-                rendered = action_tpl.format(**args)
-                if len(rendered) > 60:
-                    rendered = rendered[:57] + "..."
+            rendered = self._try_render_template(tool_name, action_tpl, args)
+            if rendered is not None:
                 return rendered
-            except (KeyError, IndexError, ValueError):
-                pass  # template needs a missing key → fall through to generic scan
         # 1b. Action sub-branch template for multi-action tools (single tool,
         #     many actions — e.g. skill_publish → tool.action.skill_publish.create
         #     = "✨ 创建 {name}"). Top-level template is a dict (LocaleManager returns
@@ -451,22 +483,99 @@ class StatusReporter(ABC):
             sub_key = f"{action_key}.{action_val}"
             sub_tpl = self.locales.t(sub_key)
             if sub_tpl != sub_key:
-                try:
-                    rendered = sub_tpl.format(**args)
-                    if len(rendered) > 60:
-                        rendered = rendered[:57] + "..."
+                rendered = self._try_render_template(tool_name, sub_tpl, args)
+                if rendered is not None:
                     return rendered
-                except (KeyError, IndexError, ValueError):
-                    pass  # missing name etc → fall through to generic scan
         # 2. Generic field scan (original logic) — friendly preview for list/dict
-        for key in ("command", "path", "query", "content", "message", "title", "url", "pattern"):
+        for key in _GENERIC_ARG_KEYS:
             if key in args:
                 return self._preview_value(args[key])
-        # Fallback: first key-value pair
-        first_key = next(iter(args), None)
-        if first_key:
+        # Fallback: one representative key-value pair. **键序不参与呈现**（设计
+        # §2.8.3）⇒ 按字典序取首个键，而不是 ``next(iter(args))``：同一组参数
+        # 换个键序必须渲染出同一行文字。
+        for first_key in sorted(args):
             return self._preview_value(args[first_key])
         return ""
+
+    def _try_render_template(self, tool_name: str, tpl: str, args: dict) -> str | None:
+        """渲染动作模板；模板**真的缺必填参数**（KeyError）时返回 ``None``。
+
+        调用方据此回落通用字段扫描 —— 「缺参回落」是模板的既有语义（如
+        ``story_create`` 创建场景没有 story_id），不能静默渲染成半截文字。
+
+        Returns:
+            渲染并截断到 60 字的文本；或 ``None``（模板需要缺失的必填参数）。
+        """
+        try:
+            rendered = self._render_action_template(tool_name, tpl, args)
+        except (KeyError, IndexError, ValueError):
+            return None
+        if len(rendered) > 60:
+            rendered = rendered[:57] + "..."
+        return rendered
+
+    def _render_action_template(self, tool_name: str, tpl: str, args: dict) -> str:
+        """渲染动作模板：带默认值的占位符 ＋ 相邻占位符片段组（设计 §2.8.3）。
+
+        - 无占位符（静态模板，如「查看列表」）⇒ 原样返回，空 args 也照常渲染
+        - ``{key:默认值}``：缺参/空值 ⇒ 取默认值，**不**回落成零信息文本
+        - 相邻占位符 = 一个片段组 ⇒ 按「 · 」连接、空片段丢弃
+          （``查看列表（{status:所有}{verbose:}）`` ⇒ ``查看列表（open · 含完整标题）``）
+        - 取值一律经 :meth:`_preview_value` 友好化 ⇒ **不铺原始 JSON**
+
+        Raises:
+            KeyError: ``{key}``（必填占位符）缺参 —— 由调用方决定是否回落。
+        """
+        matches = list(_TPL_PLACEHOLDER_RE.finditer(tpl))
+        if not matches:
+            return tpl
+        out: list[str] = []
+        pos = 0
+        i = 0
+        while i < len(matches):
+            first = matches[i]
+            out.append(tpl[pos:first.start()])
+            run = [first]
+            j = i + 1
+            while j < len(matches) and matches[j].start() == run[-1].end():
+                run.append(matches[j])
+                j += 1
+            frags = []
+            for m in run:
+                frag = self._arg_fragment(tool_name, m.group(1), m.group(2), args)
+                if frag:
+                    frags.append(frag)
+            out.append(_ARG_FRAGMENT_SEP.join(frags))
+            pos = run[-1].end()
+            i = j
+        out.append(tpl[pos:])
+        return "".join(out)
+
+    def _arg_fragment(self, tool_name: str, key: str, default: str | None, args: dict) -> str:
+        """单个占位符 → 片段文本（``""`` = 该片段不参与呈现）。
+
+        - ``default is None``（``{key}``）：必填，缺参抛 ``KeyError``
+        - ``{key:默认值}``：缺参/空值 ⇒ 默认值；默认值本身为空 ⇒ 片段为空
+        - 取值优先查语义标签 ``tool.arg_label.{tool}.{key}.{取值}``（**空标签 =
+          默认值 ⇒ 不显示**，``verbose=false`` 与不传同形；``true`` 才出现），
+          未登记则走通用友好化渲染。
+        """
+        if default is None:
+            if key not in args or args[key] is None:
+                raise KeyError(key)
+            value = args[key]
+        else:
+            value = args.get(key)
+            if value is None or value == "":
+                value = default
+            if value == "":
+                return ""      # 该参数的默认值就是「不呈现」（如 verbose 缺省）
+        label_key = f"tool.arg_label.{tool_name}.{key}.{_arg_value_token(value)}"
+        label = self.locales.t_or_none(label_key)
+        if label is not None:
+            return label       # 语义标签优先于技术值（含「空标签 = 不显示」）
+        return self._preview_value(value)
+
 
     def _query_arg_preview(self, db: str, sql: str) -> str:
         """Query-class arg preview — ``{db}.db · {query target}`` (db_query).

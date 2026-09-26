@@ -154,7 +154,9 @@ tool:
   action:
     story_create: "create {title}"
     story_delete: "delete {story_id}"
-    story_list: "list stories"
+    story_list: "list stories ({status:all}{verbose:})"
+    # ↑ placeholder with default + adjacent-placeholder fragment group
+    #   (design §2.8.3 tool-row discriminability): see tool.arg_label below.
     story_view: "view {story_id}"
     story_bind: "bind {story_id}"
     story_flow_bind: "bind flow {flow}"
@@ -199,6 +201,14 @@ tool:
       patch: "update {name}"
       archive: "archive {name}"
   arg_list_count: "{n} items"            # list arg summary · list 参数摘要
+  # Semantic words for argument values (design §2.8.3): humans read intent,
+  # not field names. **Empty label = that value IS the default ⇒ not shown**
+  # (verbose=false renders exactly like omitting it).
+  arg_label:
+    story_list:
+      verbose:
+        "true": "full titles"
+        "false": ""
 response:
   ready: "Response ready ({chars} chars)"
 gate:

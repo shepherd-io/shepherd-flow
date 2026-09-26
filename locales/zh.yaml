@@ -149,7 +149,13 @@ tool:
   action:
     story_create: "创建 {title}"
     story_delete: "删除 {story_id}"
-    story_list: "查看列表"
+    story_list: "查看列表（{status:所有}{verbose:}）"
+    # ↑ 带默认值的占位符 + 相邻占位符片段组（设计 §2.8.3 工具行的可判别性）：
+    #   {status:所有} ⇒ 缺参/空值取「所有」（**不**回落成零信息文本）；
+    #   相邻占位符按「 · 」连接、空片段丢弃 ⇒
+    #     查看列表（open）／查看列表（in_progress）／查看列表（open · 含完整标题）
+    #   verbose 的措辞见 tool.arg_label.story_list.verbose（空标签 = 不显示）。
+    #   与默认值同形的参数不复述（limit 不在模板里 ⇒ 不呈现）。
     story_view: "查看 {story_id}"
     story_bind: "绑定 {story_id}"
     story_flow_bind: "绑定流程 {flow}"
@@ -194,6 +200,14 @@ tool:
       patch: "更新 {name}"
       archive: "备份 {name}"
   arg_list_count: "{n} 项"                # list 参数摘要 · list arg summary
+  # 参数取值的语义词 · semantic words for argument values (设计 §2.8.3):
+  # 人类读的是意图，不是字段名 ⇒ 技术值先查这张表，未登记才按原值显示。
+  # **空标签 = 该取值即默认值 ⇒ 不显示**（verbose=false 与不传同形）。
+  arg_label:
+    story_list:
+      verbose:
+        "true": "含完整标题"
+        "false": ""
 response:
   ready: "回复就绪 ({chars} 字符)"
 gate:

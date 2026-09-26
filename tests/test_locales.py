@@ -408,6 +408,42 @@ class TestProtocolPlaceholderExemption:
         assert "loop.note" in " ".join(report["zh"])
 
 
+class TestDefaultValuePlaceholder:
+    """带默认值的占位符 ``{var:默认值}``（设计 §2.8.3）：剥字段名、**留默认值**."""
+
+    def test_field_name_is_stripped_but_default_stays(self, tmp_path):
+        """字段名由代码提供（英文正常）⇒ 剥离；默认值是**人类可见文案** ⇒ 照旧检测."""
+        (tmp_path / "en.yaml").write_text(
+            'tool:\n  note: "list ({status:all})"\n', encoding="utf-8",
+        )
+        (tmp_path / "zh.yaml").write_text(
+            'tool:\n  note: "列表（{status:所有}）"\n', encoding="utf-8",
+        )
+        ok, report = check_no_mixed_language(str(tmp_path))
+        assert ok is True, report
+
+    def test_english_hidden_in_a_default_still_fails(self, tmp_path):
+        """默认值不是免检区：``{x:some english}`` 在 zh.yaml 里必须被检出."""
+        (tmp_path / "en.yaml").write_text('tool:\n  note: "x"\n', encoding="utf-8")
+        (tmp_path / "zh.yaml").write_text(
+            'tool:\n  note: "列表（{status:all the}s）"\n', encoding="utf-8",
+        )
+        ok, report = check_no_mixed_language(str(tmp_path))
+        assert ok is False, report
+        assert "all" in " ".join(report["zh"])
+
+    def test_arbitrary_braces_are_still_not_a_backdoor(self, tmp_path):
+        """``{任意文本}``（无标识符字段名）照旧不剥离 —— 后门没有开宽."""
+        (tmp_path / "en.yaml").write_text('tool:\n  note: "x"\n', encoding="utf-8")
+        (tmp_path / "zh.yaml").write_text(
+            'tool:\n  note: "（{not a placeholder}）"\n', encoding="utf-8",
+        )
+        ok, report = check_no_mixed_language(str(tmp_path))
+        assert ok is False
+        assert "loop.note" not in " ".join(report["zh"])   # 命中的是 tool.note
+        assert "tool.note" in " ".join(report["zh"])
+
+
 # ═══════════════════════════════════════════════════════
 # steer 标记逐字一致 · marker verbatim (协议常量不进语言文件)
 # ═══════════════════════════════════════════════════════

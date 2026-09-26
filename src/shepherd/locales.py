@@ -145,6 +145,22 @@ class LocaleManager:
         # 命中非字符串（如父命名空间）→ 返回 key · Non-string hit → key
         return key
 
+    def t_or_none(self, key: str) -> str | None:
+        """查 key；**缺 key 不告警**，返回 ``None``（可选文案的探测用）。
+
+        与 :meth:`t` 的区别只在「缺 key 是正常情形」：调用方（如 ``tool.arg_label.*``
+        这类**可选**语义标签）据此回落到按原值显示，而不是把 key 名当文案渲染、
+        也不是每个未登记取值都刷一条 missing key 告警。
+
+        Returns:
+            命中的字符串（**空串是合法结果** —— 登记为空 = 该取值不显示）；
+            缺 key 或命中非字符串节点 ⇒ ``None``。
+        """
+        val = self._lookup(self.strings, key)
+        if val is None and self.lang != "en":
+            val = self._lookup(self._en_strings, key)     # 回退 en 基线
+        return val if isinstance(val, str) else None
+
     @staticmethod
     def _lookup(tree: dict, key: str) -> Any:
         """按点路径查树；缺 key 或路径提前结束返回 None · Resolve dotted path."""
@@ -239,9 +255,26 @@ _MIXED_DOT_RE = re.compile(
 # 本身就是英文/数字也正常（如 ``{status}`` → "第 3/50 轮"），不算文案语言。
 # ⚠️ 只认标识符形态：``{任意文本}`` 不剥离，否则花括号会变成「任意内容豁免」的后门。
 _PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+# 带默认值的占位符 ``{var:默认值}``（设计 §2.8.3 工具行的可判别性）：
+# 字段名照旧由代码提供 ⇒ 剥离；但**默认值是人类可见文案** ⇒ 必须保留下来
+# 照样参与语言检测。⇒ 豁免面没有变宽：``{x:some english}`` 在 zh.yaml 里
+# 依然会被检出（花括号仍然不是后门）。
+_TPL_DEFAULT_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*:([^{}]*)\}")
 _SLASH_CMD_RE = re.compile(r"/[A-Za-z][A-Za-z-]*(?:\s+[A-Za-z][A-Za-z|]*)*")
 # 纯字母词（连字符词如 coding-flow 拆成 coding + flow 各自检测）
 _WORD_RE = re.compile(r"[A-Za-z]+")
+
+
+def _strip_placeholders(text: str) -> str:
+    """剥离插值占位符，但**保留带默认值占位符里的默认值文本**。
+
+    ``{status:所有}`` → ``所有``（默认值是渲染出来给人看的文案）；
+    ``{status}`` → ``""``（字段名本身不是文案）。
+    """
+    text = _TPL_DEFAULT_PLACEHOLDER_RE.sub(lambda m: f" {m.group(1)} ", text)
+    return _PLACEHOLDER_RE.sub("", text)
+
+
 # zh.yaml 白名单：专有名词/领域术语（Flow/Story/ID 等）· whitelist for zh values
 _ZH_WHITELIST = {
     "story", "flow", "id", "phase", "task", "bug", "gate",
@@ -319,7 +352,8 @@ def check_no_mixed_language(locales_dir: str | None = None) -> tuple[bool, dict[
                 #    不是语言内容。豁免不扩大到整段/整键（见 _PROTOCOL_PLACEHOLDERS）。
                 cleaned = _PROTOCOL_PLACEHOLDER_RE.sub("", val)
                 # ② 普通插值占位符 {var}（值由调用方提供，可能本身就是英文/数字）
-                cleaned = _PLACEHOLDER_RE.sub("", cleaned)
+                #    ＋ 带默认值的占位符 {var:默认值}（默认值保留，照旧参与检测）
+                cleaned = _strip_placeholders(cleaned)
                 # ③ 斜杠命令 /cmd [args]
                 cleaned = _SLASH_CMD_RE.sub("", cleaned)
                 # 框架注入来源前缀（[framework-reminder]）是标注而非语言内容 ——

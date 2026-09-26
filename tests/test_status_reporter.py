@@ -18,6 +18,7 @@ import inspect
 import io
 import json
 import os
+import re
 import sys
 import time
 from unittest.mock import MagicMock, patch
@@ -497,12 +498,13 @@ class TestActionTemplate:
         # story_create 模板要 story_id，但创建场景没有 → 回退通用字段扫描显示 title
         assert "我的需求" in out
 
-    def test_story_list_zh_no_args(self, stream):
+    def test_story_list_zh_shows_the_query_it_runs(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("story_list", {"status": "open"})
         out = stream.getvalue()
         assert "📋 需求" in out
-        assert "查看列表" in out  # 无占位符模板直接渲染
+        # 动作模板带默认值占位符 ⇒ 渲染出**这次查询的对象**（不再是零信息的「查看列表」）
+        assert "查看列表（open）" in out
 
     def test_story_complete_en_action_template(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
@@ -528,13 +530,16 @@ class TestActionTemplate:
     def test_story_action_zh_locale_keys_exist(self):
         lm = LocaleManager("zh")
         assert lm.t("tool.action.story_delete") == "删除 {story_id}"
-        assert lm.t("tool.action.story_list") == "查看列表"
+        # 契约变更（设计 §2.8.3）：story_list 模板由静态「查看列表」改为
+        # 「带默认值占位符 + 相邻占位符片段组」，参数进入呈现。
+        assert lm.t("tool.action.story_list") == "查看列表（{status:所有}{verbose:}）"
         assert lm.t("tool.action.story_progress") == "进度 {story_id}: {summary}"
         assert lm.t("tool.action.story_create") == "创建 {title}"
 
     def test_story_action_en_locale_keys_exist(self):
         lm = LocaleManager("en")
         assert lm.t("tool.action.story_delete") == "delete {story_id}"
+        assert lm.t("tool.action.story_list") == "list stories ({status:all}{verbose:})"
         assert lm.t("tool.action.story_progress") == "progress {story_id}: {summary}"
         assert lm.t("tool.action.story_create") == "create {title}"
 
@@ -1253,6 +1258,128 @@ class TestNewToolLabelsZhEn:
         assert ok, report
         ok2, report2 = check_no_mixed_language()
         assert ok2, report2
+
+
+# ═══════════════════════════════════════════════════════
+# 工具行的可判别性 · Tool-row discriminability（设计 §2.8.3）
+# ═══════════════════════════════════════════════════════
+
+
+class TestToolRowDiscriminability:
+    """§2.8.3：同一工具的**不同调用必须渲染出不同文本**。
+
+    起点样本 = 一次真实联调：同一会话连续 4 次 ``story_list``（``status`` 分别
+    ``open`` / ``in_progress``，后两次补 ``verbose=true``）。修前 4 次调用只产生
+    **1 种**文本（``📋 需求 | 查看列表``）。完成行按 §2.8.2 ① 不发、结果预览按
+    §2.8.2 ⑦ 已舍弃 ⇒ **调用行是人类唯一的判断依据**，「不显示参数」等于
+    「不给判断依据」。
+    """
+
+    #: 真实参数组合（键序刻意打乱 —— 键序不参与呈现）
+    SAMPLES = (
+        ({"status": "open", "limit": 50}, "查看列表（open）"),
+        ({"status": "in_progress", "limit": 50}, "查看列表（in_progress）"),
+        ({"limit": 50, "status": "open", "verbose": True},
+         "查看列表（open · 含完整标题）"),
+        ({"limit": 50, "status": "in_progress", "verbose": True},
+         "查看列表（in_progress · 含完整标题）"),
+    )
+
+    @staticmethod
+    def _reporter(lang: str = "zh") -> CLIStatusReporter:
+        return CLIStatusReporter(lang, enabled=False, stream=io.StringIO())
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    def test_four_real_calls_produce_four_distinct_texts(self):
+        """起点判据：4 组真实参数 ⇒ **4 种**文本（修前 1 种）。"""
+        r = self._reporter()
+        texts = [r._arg_preview("story_list", args) for args, _ in self.SAMPLES]
+        assert len(set(texts)) == len(self.SAMPLES), texts
+
+    @pytest.mark.parametrize("args,expected", SAMPLES)
+    def test_each_sample_renders_its_own_text(self, args, expected):
+        assert self._reporter()._arg_preview("story_list", args) == expected
+
+    def test_tool_called_lines_are_distinguishable(self, stream):
+        """端到端：人类真正看到的那 4 行调用行两两不同，且就是期望的 4 种。"""
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        for args, _ in self.SAMPLES:
+            r.tool_called("story_list", args)
+        rendered = re.findall(r"查看列表（[^）]*）", stream.getvalue())
+        assert rendered == [expected for _, expected in self.SAMPLES]
+
+    def test_digest_line_shares_the_same_discrimination(self):
+        """摘要与进度行同一真源 ⇒ 判别力不能只在其中一处成立。"""
+        r = self._reporter()
+        digests = {r.tool_digest_line("story_list", args) for args, _ in self.SAMPLES}
+        assert len(digests) == len(self.SAMPLES)
+
+    def test_key_order_does_not_participate(self):
+        """固定参数顺序：键序不参与呈现（含通用扫描的兜底分支）。"""
+        r = self._reporter()
+        assert (r._arg_preview("story_list", {"status": "open", "verbose": True})
+                == r._arg_preview("story_list", {"verbose": True, "status": "open"}))
+        assert (r._arg_preview("some_tool", {"bbb": "2", "aaa": "1"})
+                == r._arg_preview("some_tool", {"aaa": "1", "bbb": "2"}))
+
+    def test_value_equal_to_default_is_omitted(self):
+        """默认值省略：``verbose=false`` 与不传同形，``true`` 才出现。"""
+        r = self._reporter()
+        absent = r._arg_preview("story_list", {"status": "open"})
+        assert r._arg_preview("story_list", {"status": "open", "verbose": False}) == absent
+        assert r._arg_preview("story_list", {"status": "open", "verbose": True}) != absent
+
+    @pytest.mark.parametrize("args", [
+        {}, None, {"limit": 50}, {"limit": 50, "order_dir": "asc"}, {"status": ""},
+    ])
+    def test_missing_param_takes_template_default_never_zero_info(self, args):
+        """``{status:所有}``：缺参/空值 ⇒ 默认值，**不得**回落成零信息文本。"""
+        text = self._reporter()._arg_preview("story_list", args)
+        assert text == "查看列表（所有）", (args, text)
+
+    def test_en_template_discriminates_too(self):
+        r = self._reporter("en")
+        texts = {r._arg_preview("story_list", args) for args, _ in self.SAMPLES}
+        assert len(texts) == len(self.SAMPLES), texts
+        assert r._arg_preview("story_list", {}) == "list stories (all)"
+
+    def test_rendered_text_stays_one_short_line(self):
+        """反向约束：不铺原始 JSON、单行 ≤ 60 字（既有上限不变）。"""
+        r = self._reporter()
+        for args in [s[0] for s in self.SAMPLES] + [
+            {"status": {"a": 1}},          # dict 取值 ⇒ 友好摘要，不是 Python repr
+            {"status": "x" * 200},         # 超长 ⇒ 截断
+        ]:
+            text = r._arg_preview("story_list", args)
+            assert len(text) <= 60, text
+            for ch in ("{", "}", "[", "]", "'"):
+                assert ch not in text, (args, text)
+
+    def test_arg_label_probe_does_not_spam_missing_key_warnings(self, caplog):
+        """语义标签是**可选**文案：未登记取值不得刷 missing key 告警。"""
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            self._reporter()._arg_preview("story_list", {"status": "open"})
+        assert not [r for r in caplog.records if "tool.arg_label" in str(r.message)]
+
+    def test_arg_label_locale_keys_exist_zh_en(self):
+        lm_zh, lm_en = LocaleManager("zh"), LocaleManager("en")
+        assert lm_zh.t("tool.arg_label.story_list.verbose.true") == "含完整标题"
+        assert lm_en.t("tool.arg_label.story_list.verbose.true") == "full titles"
+        # 空标签 = 该取值即默认值 ⇒ 不显示（**登记为空**，不是缺键）
+        for lm in (lm_zh, lm_en):
+            assert lm.t_or_none("tool.arg_label.story_list.verbose.false") == ""
+            assert lm.t_or_none("tool.arg_label.story_list.verbose.nope") is None
+
+    def test_required_placeholder_still_falls_back(self):
+        """不回归：``{key}``（必填）缺参仍回落通用字段扫描（story_view 无 story_id）。"""
+        r = self._reporter()
+        assert r._arg_preview("story_view", {}) == ""
+        assert r._arg_preview("story_view", {"query": "needle"}) == "needle"
 
 
 class TestToolLabelIconCoverage:
