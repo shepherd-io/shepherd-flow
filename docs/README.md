@@ -78,7 +78,7 @@
 | [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/sessions.py`、`src/shepherd/memory_backend.py`、`src/shepherd/migration_runner.py`、`src/shepherd/soul_registry.py` |
 | [design/learning-loop.md](design/learning-loop.md) | `src/shepherd/process/execution_body.py` |
-| [design/gateway.md](design/gateway.md) | `src/shepherd/feishu.py` |
+| [design/gateway.md](design/gateway.md) | `src/shepherd/feishu.py`、`src/shepherd/message_form.py` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/_feishu_bridge.py` |
 | 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/registry.py` |
 | 无（原因：来源追踪（return-to-origin）是网关附属能力，暂无独立文档） | `src/shepherd/origin.py` |
