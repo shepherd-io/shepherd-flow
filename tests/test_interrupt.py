@@ -14,6 +14,9 @@
 7. **零回归** —— 不传 provider / provider 恒返回 None 时，模型看到的上下文与
    「没有中断能力」时**逐字一致**（检查点不改写任何消息）
 8. **上层信号** —— ``last_interrupt_reason()`` 供 PostLoopGuard 分支识别「合法提前退出」
+9. **退出原因打标** —— ``last_exit_reason()`` 区分「正常收尾」与「预算耗尽 / 中断」：
+   后两者交回的是**中间态 / 部分结果**，上层产出守卫据此跳过或**降级**校验
+   （复盘 P0-C：``max_turns`` 用尽出口原本没被排除，中间态文字会被当成最终回复）。
 
 不变量：
 - 中断不改变**已完成**工具的结果（tool_result 原文保留、不重放、不补写）
@@ -28,9 +31,13 @@ import pytest
 from unittest.mock import AsyncMock, patch
 
 from shepherd.core.loop import (
+    EXIT_COMPLETED,
+    EXIT_INTERRUPTED,
+    EXIT_MAX_TURNS_EXHAUSTED,
     INTERRUPT_FRESHNESS_SECONDS,
     agent_loop,
     agent_loop_with_audit,
+    last_exit_reason,
     last_interrupt_reason,
 )
 from shepherd.tools.registry import ToolRegistry
@@ -360,3 +367,61 @@ class TestAuditedPath:
         assert isinstance(trail, list)
         assert len(llm.snapshots) == 1
         assert [d for d in audit.decisions if d["decision_type"] == "interrupt"]
+
+
+# ── 6. 退出原因打标（复盘 P0-C）────────────────────────────────────────
+
+class TestExitReason:
+    """``last_exit_reason()`` —— 让上层分清「这一轮结束了」与「被掐断了」。
+
+    复盘 docs/postmortem/2026-09-26-postloop-guard-false-positive.md §五 P0-C：
+    预算耗尽出口交回的是**中间态**文字（模型还在调工具、只是没来得及收尾），
+    产出守卫必须据此**跳过或降级**校验，不得当成「声称完成却没做」。
+    """
+
+    def test_tag_matches_the_printed_exit_marker(self):
+        """打标值 = 日志里的出口标记 ``exit=max_turns_exhausted``（可 grep 对齐）。"""
+        assert EXIT_MAX_TURNS_EXHAUSTED == "max_turns_exhausted"
+
+    @pytest.mark.asyncio
+    async def test_completed_run_is_tagged_completed(self):
+        responses = [_tool_call_response(1, "一"), _text_response("完成")]
+        result, _ = await _run(_CFG, responses, _registry_with_echo())
+
+        assert result == "完成"
+        assert last_exit_reason() == EXIT_COMPLETED
+        assert last_interrupt_reason() is None
+
+    @pytest.mark.asyncio
+    async def test_max_turns_exhausted_is_tagged(self):
+        """预算用尽 ⇒ 交回的是「最后一段非空输出」，必须打标。"""
+        cfg = {"model": "test-model", "base_url": "http://localhost", "max_turns": 2}
+        responses = [_tool_call_response(1, "一"), _tool_call_response(2, "二")]
+        result, llm = await _run(cfg, responses, _registry_with_echo())
+
+        assert len(llm.snapshots) == 2
+        assert result == "二"
+        assert last_exit_reason() == EXIT_MAX_TURNS_EXHAUSTED
+
+    @pytest.mark.asyncio
+    async def test_interrupt_is_tagged_interrupted(self):
+        provider = _InterruptProvider([None, None, "stop_command"])
+        responses = [_tool_call_response(1, "部分结果"), _text_response("不该跑")]
+        await _run(_CFG, responses, _registry_with_echo(), interrupt_provider=provider)
+
+        assert last_exit_reason() == EXIT_INTERRUPTED
+        assert last_interrupt_reason() == "stop_command"
+
+    @pytest.mark.asyncio
+    async def test_exit_reason_resets_per_run(self):
+        """run 起点重置：上一轮的「预算耗尽」绝不串到下一轮的正常收尾上。"""
+        cfg_exhaust = {
+            "model": "test-model", "base_url": "http://localhost", "max_turns": 1,
+        }
+        await _run(
+            cfg_exhaust, [_tool_call_response(1, "中间态")], _registry_with_echo(),
+        )
+        assert last_exit_reason() == EXIT_MAX_TURNS_EXHAUSTED
+
+        await _run(_CFG, [_text_response("完成")], _registry_with_echo())
+        assert last_exit_reason() == EXIT_COMPLETED

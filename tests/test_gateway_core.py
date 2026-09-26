@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import time
 from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 
@@ -26,6 +27,7 @@ from shepherd.gateway.adapter_base import (
     PlatformUser,
     SendResult,
 )
+from shepherd.gateway.flow_manifest import FlowManifest, ToolCallRequirement
 from shepherd.gateway.markdown_compat import MarkdownCompat
 from shepherd.gateway.delivery import DeliveryEngine
 from shepherd.gateway.router import AgentRouter
@@ -1013,3 +1015,121 @@ class TestProcessingStatusHooks:
             ("start", "msg_001"),
             ("complete", "msg_001", PROCESSING_SUCCESS),
         ]
+
+
+# ═══════════════════════════════════════════════════════
+# Post-Loop Guard：合法提前退出不得被重试结果覆盖（复盘 P0-A / P0-C / P1）
+# ═══════════════════════════════════════════════════════
+
+#: 一份「声称完成步骤 1（写入了 CONTEXT.md）」的回复 —— 本轮审计轨迹为空时，
+#: R1（manifest 声明的工具没被调用）会判 CRITICAL ⇒ 走自查重试分支。
+_RETRY_TRIGGERING_REPLY = "已完成步骤 1，写入了 CONTEXT.md。"
+
+
+def _coding_manifest_for_guard() -> FlowManifest:
+    return FlowManifest(
+        flow_name="coding-flow",
+        required_tool_calls=[
+            ToolCallRequirement(
+                tool_name="write_file", step_id=1, checkpoint="CONTEXT.md 已写入",
+            ),
+        ],
+    )
+
+
+class TestPostLoopGuardExitExclusion:
+    """预算耗尽出口交回的是**中间态**文字 ⇒ 守卫降级校验，不重跑、不改写回复。
+
+    复盘 docs/postmortem/2026-09-26-postloop-guard-false-positive.md §五 P0-A/P0-C：
+    现状只有显式中断出口被排除；``max_turns`` 用尽出口会把「最后一段非空输出」
+    （可能是中间态文字）当作最终回复交给守卫。打标 ``exit=max_turns_exhausted``
+    之后，守卫侧**照跑判定（判定落审计）但不据此改动回复** = 降级而非跳过。
+    """
+
+    @staticmethod
+    def _build(adapter, router_db, audited_calls: list):
+        router = AgentRouter(
+            mode="shared", db_path=router_db,
+            profile_names=["agent-a"], default_profile="agent-a",
+        )
+
+        async def fake_agent(user_message, config, **kw):
+            return "unused"
+
+        async def fake_audited(user_message, config, **kwargs):
+            audited_calls.append(user_message)
+            return _RETRY_TRIGGERING_REPLY, []
+
+        core = GatewayCore(
+            adapter=adapter,
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+            agent_fn=fake_agent,
+            profile_config_loader=lambda pid: {"model": {"default": "test"}},
+        )
+        # 有 manifest 才走带审计的 agent loop（Guard 分支的前提）
+        core.set_flow_manifests([_coding_manifest_for_guard()])
+        return core, fake_audited
+
+    @pytest.mark.asyncio
+    async def test_max_turns_exhausted_reply_is_not_overwritten(
+        self, router_db, monkeypatch,
+    ):
+        """预算耗尽 ⇒ 回复原样送达（不重跑、不追加、不硬拦截），判定仍落审计。"""
+        calls: list = []
+        core, fake_audited = self._build(_HookRecordingAdapter(), router_db, calls)
+        monkeypatch.setattr("shepherd.core.loop.agent_loop_with_audit", fake_audited)
+        monkeypatch.setattr("shepherd.core.loop.last_interrupt_reason", lambda: None)
+        monkeypatch.setattr(
+            "shepherd.core.loop.last_exit_reason", lambda: "max_turns_exhausted",
+        )
+
+        results = await core.process({"event": {"message": {"message_id": "msg_001"}}})
+
+        response = results[0]["response"]
+        assert _RETRY_TRIGGERING_REPLY in response, response
+        assert "流程验证失败" not in response
+        assert "自查" not in response
+        assert len(calls) == 1, "预算耗尽出口 ⇒ 不得自查重试（重跑会整体覆盖回复）"
+
+        # P1：判定（此处是 R1）必须真的落进 ``tool_call_audit``（复盘 §三③ 现状 0 行）
+        audit_db = os.environ["SHEPHERD_AUDIT_DB_PATH"]
+        conn = sqlite3.connect(audit_db)
+        rows = conn.execute(
+            "SELECT tool_name, success FROM tool_call_audit WHERE tool_name='write_file'"
+        ).fetchall()
+        conn.close()
+        assert rows, "守卫判定没有落审计库（tool_call_audit 为空）"
+        assert rows[0][1] == 0, "R1 缺痕迹 ⇒ 审计行必须记成失败"
+
+    @pytest.mark.asyncio
+    async def test_completed_exit_still_retries(self, router_db, monkeypatch):
+        """对偶：正常收尾出口**没有**被误伤 —— R1 照旧触发自查重试。"""
+        calls: list = []
+        core, fake_audited = self._build(_HookRecordingAdapter(), router_db, calls)
+        monkeypatch.setattr("shepherd.core.loop.agent_loop_with_audit", fake_audited)
+        monkeypatch.setattr("shepherd.core.loop.last_interrupt_reason", lambda: None)
+        monkeypatch.setattr("shepherd.core.loop.last_exit_reason", lambda: "completed")
+
+        results = await core.process({"event": {"message": {"message_id": "msg_001"}}})
+
+        assert len(calls) == 2, "正常收尾出口应照旧走一次自查重试"
+        assert "流程验证失败" in results[0]["response"]
+
+    @pytest.mark.asyncio
+    async def test_interrupted_exit_still_excluded(self, router_db, monkeypatch):
+        """对偶：显式中断出口的既有排除逐字不变（本次不得回退它）。"""
+        calls: list = []
+        core, fake_audited = self._build(_HookRecordingAdapter(), router_db, calls)
+        monkeypatch.setattr("shepherd.core.loop.agent_loop_with_audit", fake_audited)
+        monkeypatch.setattr(
+            "shepherd.core.loop.last_interrupt_reason", lambda: "stop_command",
+        )
+        monkeypatch.setattr("shepherd.core.loop.last_exit_reason", lambda: "interrupted")
+
+        results = await core.process({"event": {"message": {"message_id": "msg_001"}}})
+
+        assert _RETRY_TRIGGERING_REPLY in results[0]["response"]
+        assert len(calls) == 1

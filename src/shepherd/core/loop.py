@@ -309,6 +309,34 @@ def last_interrupt_reason() -> str | None:
     return _last_interrupt_reason
 
 
+#: 退出原因：正常收尾 —— 模型给出了**最终文本回复**，这一轮真的结束了。
+EXIT_COMPLETED = "completed"
+
+#: 退出原因：**预算耗尽**（``max_turns`` 用尽）—— 交回去的是「最后一段非空输出」，
+#: 可能是**中间态**文字（模型还在调工具、只是没来得及收尾）。
+#: 🔴 上层的产出守卫必须据此**跳过或降级**校验：拿中间态当最终回复去判「声称做了什么」
+#: 是范围失配（复盘 docs/postmortem/2026-09-26-postloop-guard-false-positive.md §五 P0-C）。
+EXIT_MAX_TURNS_EXHAUSTED = "max_turns_exhausted"
+
+#: 退出原因：显式中断（``/stop``）—— 同样是合法提前退出，交回的是部分结果。
+EXIT_INTERRUPTED = "interrupted"
+
+#: 最近一次 run 的**退出原因**（``None`` = 尚未跑过 run）。
+#: 与 ``_last_interrupt_reason`` 同层（模块级 / run 起点重置）—— 依赖「单 worker 串行」
+#: 这一网关前提，同进程内同一时刻只有一个 run。
+_last_exit_reason: str | None = None
+
+
+def last_exit_reason() -> str | None:
+    """最近一次 run 的退出原因（``EXIT_*`` 之一；未跑过 → ``None``）· Last exit reason.
+
+    与 :func:`last_interrupt_reason` 的分工：后者只回答「是不是用户要求停下」，
+    前者回答「这一轮是怎么结束的」—— 只有 ``EXIT_COMPLETED`` 才是「模型收尾了」，
+    其余两种交回来的都是**中间态 / 部分结果**。
+    """
+    return _last_exit_reason
+
+
 def _poll_interrupt(provider: Any) -> str | None:
     """在检查点轮询中断请求 · Poll an interrupt request at a checkpoint.
 
@@ -430,8 +458,10 @@ async def agent_loop(
         The LLM's final text response.
     """
     # 每个 run 重置中断信号（模块级，供上层读取 —— 见 last_interrupt_reason）
-    global _last_interrupt_reason
+    global _last_interrupt_reason, _last_exit_reason
     _last_interrupt_reason = None
+    # 退出原因同样**run 起点重置**：上一轮的结局绝不串到这一轮（同一个前提：单 worker 串行）
+    _last_exit_reason = None
 
     # 每个 run 重置**本轮工具摘要**（模块级；run 起点即「本轮」的定义）
     # 🔴 与上面的中断信号同一形态：**run 起点重置** ⇒ 上一轮的事实绝不串到
@@ -896,6 +926,8 @@ async def agent_loop(
                 f"LLM returned empty text with no tool calls (after retry)",
                 flush=True,
             )
+        # 正常收尾：模型给出了最终文本回复（只有这一条出口算「这一轮结束了」）
+        _last_exit_reason = EXIT_COMPLETED
         return content
 
     # ── 中断出口（显式 /stop）· Interrupt exit ────────────────────────────
@@ -907,6 +939,7 @@ async def agent_loop(
         _partial = content or _last_content
         _completed_tools = sum(tool_counts.values())
         _last_interrupt_reason = _interrupt_reason
+        _last_exit_reason = EXIT_INTERRUPTED
         print(
             f"[loop] ⏹ exit=interrupted at turn {_interrupt_turn}: "
             f"reason={_interrupt_reason!r}, {_completed_tools} tool call(s) completed, "
@@ -930,6 +963,9 @@ async def agent_loop(
         return _partial
 
     # Max turns exhausted — return whatever content we have
+    # 打标：这一轮是**预算耗尽**收尾，交回去的最后一段非空输出可能是中间态文字，
+    # 上层产出守卫据此跳过 / 降级校验（复盘 §五 P0-C）。
+    _last_exit_reason = EXIT_MAX_TURNS_EXHAUSTED
     _print_tool_summary(tool_counts)
     if not content:
         # 区分两种「兜底」情形，便于事后排查（不编造内容、不拼接工具输出）。

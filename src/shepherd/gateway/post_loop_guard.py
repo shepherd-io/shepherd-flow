@@ -153,24 +153,76 @@ def _claims_success(response_text: str) -> tuple[bool, str]:
 # ═══════════════════════════════════════════════════════
 # R4-Dedup · 新增代码声明检测 (New-code Claim Detection)
 # ═══════════════════════════════════════════════════════
-# 设计: docs/design/coding-flow.md（护栏二：R4 审计拦截）
-# 触发条件：manifest 为 coding-flow
-# 判定：LLM 响应含「新增/创建/实现/新函数/新模块」等确定性新增声明，
-#       但本轮审计轨迹（audit_trail）无 search_files 调用记录 → 违规（CRITICAL）
-# 防误伤：纯修改/修复/改文案的表述不含新增声明词 → 不触发。
-#         计划/询问/需求转述（需要/将/是否/建议…新增）同样不触发。
+# 设计归属：**审查阶段** —— 「该复用的有没有复用」由 code-review-flow 的独立角色
+# 复核（docs/design/coding-flow.md §六「查重护栏」、§八关键决策）。产出守卫的职责
+# 是「流程声明了要做的事必须留下执行痕迹」（manifest 之内的检查点与工具调用），
+# 查重复核**不在其范围**（复盘 §三②）。
+#
+# ⇒ 本规则在本模块里**只记录、不拦截**：
+#    · 判定仍产出（进 GuardResult.violations + 审计库），便于事后复盘；
+#    · 不产生 GuardDecision.RETRY、不追加修正信息、**绝不改写已生成的回复**；
+#    · 「拦截的代价必须被计价」——会覆盖已生成回复的判定默认降级为记录（复盘 §七）。
+#
+# 判据（结构化三条件，缺一不判「本轮新增了代码」）：
+#   ① 完成式声明：动词必须带完成体（了/出/好/完）或紧跟具体新增对象
+#      （新函数/新模块/新文件…）。**裸词不算** —— Markdown 表格列头「创建」
+#      「创建者」曾被裸词正则判成「声称新增」（复盘 §三①）。
+#   ② 非声明区域先剥离：表格行 / 引用块 / 代码块 / 流程阶段状态行
+#      （「Phase 4 已完成」是状态描述，不是产出声明）都不承载声明。
+#   ③ 本轮有执行痕迹：本轮审计轨迹为空（纯复述 / 整理轮）⇒ 不判「本轮新增」。
+#      零工具调用且含完成词的回复可以完全合法（复盘 §四）；「不调工具直接作答」
+#      的第一道防线是 ToolUseEnforcer，守卫只在它失效后兜底（P0-B 第 5 条）。
 
-# 新增声明模式 — 匹配「确定性的新增/创建/实现已完成」类表述
+#: R4-Dedup 的判定等级 —— **非拦截级**（只记录）。
+#: 非 CRITICAL 的违规不参与决策：既不会 RETRY，也不会 APPEND（不改写回复）。
+R4_SEVERITY = ViolationSeverity.INFO
+
+#: 一行里 ≥ 这么多个竖线 ⇒ 判为 Markdown 表格行（列头 / 数据行 / 分隔行）
+_TABLE_ROW_MIN_PIPES = 2
+
+#: 流程阶段状态行（「Phase 4 已完成」「阶段 2 已完成」）—— 状态描述，不是产出声明
+_PHASE_STATUS_RE = re.compile(r"^\s*(?:Phase|阶段|Step|步骤)\s*\d", re.IGNORECASE)
+
+#: 代码块围栏（``` / ~~~）—— 示例代码里的动词不构成对上轮产出的声明
+_CODE_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+
+
+def _strip_non_claim_regions(response_text: str) -> str:
+    """剥离「展示型 / 状态型」区域，只留下可能承载声明的正文。
+
+    剥掉的是：代码块、引用块（转述他人 / 引文）、Markdown 表格行、流程阶段状态行。
+    它们的语义是「展示」与「状态」，与「本轮做了什么」无关（复盘 §三①②）。
+    """
+    kept: list[str] = []
+    in_fence = False
+    for line in response_text.splitlines():
+        if _CODE_FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if line.lstrip().startswith(">"):
+            continue
+        if line.count("|") >= _TABLE_ROW_MIN_PIPES:
+            continue
+        if _PHASE_STATUS_RE.match(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+# 新增声明模式 — 只匹配**完成式**的新增/创建/实现表述（裸词一律不匹配）
 _NEW_CODE_CLAIM_PATTERNS = [
-    # 中文：新增/创建 的确定式（了/一个/的 紧跟）
-    r"新增(了|一个|了?一个)?",
-    r"创建(了|一个|了?一个)?",
-    # 实现 的完成式（实现X → 匹配；「实现思路/需要实现」由排除模式去除）
-    r"实现(了|完成|出)",
+    # 中文：新增/创建的完成体（「新增了」「创建出」「写好」「做完」）
+    r"(?:新增|创建)(?:了|出|好|完)",
+    # 中文：新增/创建 + 量词 + 具体新增对象（「新增一个配置模块」）
+    r"(?:新增|创建)(?:了)?一个.{0,6}?(?:函数|模块|工具|功能|文件|类|接口|方法|脚本)",
+    # 实现 的完成式（「实现思路/需要实现」由排除模式去除）
+    r"实现(?:了|完成|出|好)",
     # 新函数/新模块/新工具/新功能 等明确的新增对象
-    r"新(函数|模块|工具|功能|文件|接口)",
-    # 已/已经 + 完成动词 的强声明
-    r"(?:已|已经)(?:新增|创建|实现|写好|完成|搭建)",
+    r"新(?:函数|模块|工具|功能|文件|接口)",
+    # 已/已经 + 完成动词（**不含「完成」**：「已完成」是状态描述，不是新增声明）
+    r"(?:已|已经)(?:新增|创建|实现|写好|搭建)",
     # 写/编写 + 完成助词 + 新增对象
     r"(?:写|编写)(?:好|完|了).{0,6}(?:函数|模块|工具|功能|文件|类)",
 ]
@@ -194,18 +246,23 @@ _NEW_CODE_NOT_CLAIM_RE = [re.compile(p) for p in _NEW_CODE_NOT_CLAIM_PATTERNS]
 
 
 def _claims_new_code(response_text: str) -> tuple[bool, str]:
-    """检测 LLM 是否声称本轮「新增/创建/实现了代码」。
+    """检测 LLM 是否声称本轮「新增/创建/实现了代码」（结构化判据）。
 
     返回 (是否声称新增, 匹配到的文本片段)。
-    只匹配确定性的新增声明；计划/询问/需求转述由排除模式过滤。
+    先剥离非声明区域（表格 / 引用 / 代码块 / 流程状态行），再只匹配完成式的新增声明；
+    计划/询问/需求转述由排除模式过滤。
+
+    注意：「本轮是否有执行痕迹」**不在这里判** —— 「本轮」的定义来自审计轨迹，
+    不是文本，因此那条判据由调用方 ``check()`` 持有（见 R4-Scope 注释）。
     """
+    scannable = _strip_non_claim_regions(response_text)
     for pattern in _NEW_CODE_CLAIM_RE:
-        m = pattern.search(response_text)
+        m = pattern.search(scannable)
         if m:
             matched_text = m.group(0)
             excluded = False
             for ex_pattern in _NEW_CODE_NOT_CLAIM_RE:
-                ex_m = ex_pattern.search(response_text)
+                ex_m = ex_pattern.search(scannable)
                 if ex_m and ex_m.start() <= m.start() < ex_m.end():
                     excluded = True
                     break
@@ -326,24 +383,25 @@ class PostLoopGuard:
                         ),
                     ))
 
-        # ── R4-Dedup: coding-flow 声称新增但无查重动作 ──
-        # 设计: docs/design/coding-flow.md（护栏二）
-        # 判定: coding-flow 响应含「新增/创建/实现/新函数/新模块」确定性声明词，
-        #       但本轮审计轨迹无 search_files 调用记录 → 违规（CRITICAL，与 R1 同级）
-        # 防误伤: 纯修改/修复/改文案不触发（不含新增声明词）；
-        #         计划/询问/需求转述（需要/将/是否新增）也不触发。
-        if flow_name == "coding-flow":
+        # ── R4-Dedup: coding-flow 声称新增但本轮无查重动作（**只记录、不拦截**）──
+        # 设计归属：审查阶段（code-review-flow 的独立角色复核 —— docs/design/coding-flow.md
+        # §六/§八）。产出守卫**不**对当前这轮回复当场拦截：会覆盖已生成回复的判定默认
+        # 降级为记录（复盘 §五 P0-A、§七「拦截的代价必须被计价」）。
+        # 判据三条件：完成式声明 + 本轮有执行痕迹 + 本轮无 search_files 调用。
+        #   ② 本轮审计轨迹为空 ⇒ 这一轮没有做任何事（纯复述 / 整理轮）⇒ 不判「本轮新增」。
+        #      零工具调用且含完成词的回复可以完全合法（复盘 §四）。
+        if flow_name == "coding-flow" and audit_trail:
             claimed_new, evidence = _claims_new_code(response_text)
             if claimed_new and not _has_search_call(audit_trail):
                 violations.append(GuardViolation(
-                    severity=ViolationSeverity.CRITICAL,
+                    severity=R4_SEVERITY,
                     rule_id="R4-Dedup",
                     step_id=1,
                     tool_name="search_files",
                     detail=(
                         "coding-flow 响应声称「新增/创建/实现了代码」，但本轮审计轨迹中"
                         "没有 search_files 调用记录——无法确认已查过现有代码是否已有等价实现。"
-                        "请先实际调用 search_files 搜索确认无等价实现，再声称新增。"
+                        "（本项归审查阶段的独立角色复核，产出守卫只记录、不拦截。）"
                     ),
                     evidence=evidence,
                 ))
@@ -353,7 +411,10 @@ class PostLoopGuard:
         warnings = [v for v in violations if v.severity == ViolationSeverity.WARNING]
 
         # ── 审计日志 · Audit Log ──
-        self._log_audit(session_id, flow_name, required, audit_trail, violations)
+        self._log_audit(
+            session_id, flow_name, required, audit_trail, violations,
+            response_text=response_text,
+        )
 
         if criticals:
             return GuardResult(
@@ -369,7 +430,10 @@ class PostLoopGuard:
                 appendix=self._build_appendix(warnings),
             )
         else:
-            return GuardResult(decision=GuardDecision.PASS)
+            # PASS ⇒ 不拦截。但**判定要原样带出去**：非拦截级的违规（如记录级的
+            # R4-Dedup）在这里丢掉的话，调用方与测试都看不见「判过什么」，
+            # 等于把「只记录」变成「没记录」（复盘 §七「判定必须落审计」）。
+            return GuardResult(decision=GuardDecision.PASS, violations=violations)
 
     # ── 辅助方法 · Helpers ──
 
@@ -452,13 +516,21 @@ class PostLoopGuard:
         required: list,
         audit_trail: list,
         violations: list[GuardViolation],
+        response_text: str = "",
     ) -> None:
         """Write audit log for each required tool call · 为每个必需工具调用写审计日志。
+
+        被判定违规时，同时留一份**回复的截断副本**（``response_excerpt``）——
+        「没有审计记录的拦截无法复盘，等同于不可维护」（复盘 §七）；原文副本让
+        事后能直接看到是哪个词触发的（复盘 §二「不可诊断」）。
 
         Non-blocking — failures are silently ignored.
         """
         if not self._audit_logger or not session_id:
             return
+
+        # 判定违规时的原文截断副本（只在有违规的行上写，避免审计库被回复正文灌满）
+        excerpt = (response_text or "")[:_VIOLATION_EXCERPT_CHARS]
 
         # Build a set of tool names with violations for quick lookup
         violated_tools: dict[str, list[GuardViolation]] = {}
@@ -485,6 +557,7 @@ class PostLoopGuard:
                                 "detail": v.detail,
                                 "evidence": v.evidence,
                             }],
+                            response_excerpt=excerpt,
                         )
                 else:
                     # No violations → check if tool was called successfully
@@ -529,6 +602,7 @@ class PostLoopGuard:
                         "detail": v.detail,
                         "evidence": v.evidence,
                     }],
+                    response_excerpt=excerpt,
                 )
         except Exception:
             pass  # 审计日志写入失败不阻塞主流程 · Audit log failure is non-blocking
@@ -538,6 +612,10 @@ class PostLoopGuard:
 # 审计日志持久化器 · Audit Log Persistence
 # ═══════════════════════════════════════════════════════
 
+#: 违规原文副本的截断长度 —— 够复盘「哪个词触发的」，又不至于把审计库灌满
+_VIOLATION_EXCERPT_CHARS = 500
+
+
 class AuditLogger:
     """审计日志持久化器 · Audit Log Persistence.
 
@@ -546,13 +624,14 @@ class AuditLogger:
     Auto-cleans records older than 30 days on log() calls.
 
     Table: tool_call_audit
-      session_id  TEXT     — 会话 ID · Session identifier
-      flow_name   TEXT     — 流程名称 · Flow name from FlowManifest
-      tool_name   TEXT     — 工具名称 · Tool name
-      success     INTEGER  — 0/1 — 工具调用是否成功 · Whether the tool call succeeded
-      error       TEXT     — 错误信息 · Error message (empty if success)
-      violations  TEXT     — JSON array of GuardViolation dicts
-      created_at  TEXT     — ISO 8601 timestamp
+      session_id       TEXT     — 会话 ID · Session identifier
+      flow_name        TEXT     — 流程名称 · Flow name from FlowManifest
+      tool_name        TEXT     — 工具名称 · Tool name
+      success          INTEGER  — 0/1 — 工具调用是否成功 · Whether the tool call succeeded
+      error            TEXT     — 错误信息 · Error message (empty if success)
+      violations       TEXT     — JSON array of GuardViolation dicts
+      response_excerpt TEXT     — 违规时被判定的回复原文（截断副本）· Truncated reply copy
+      created_at       TEXT     — ISO 8601 timestamp
     """
 
     TABLE_NAME = "tool_call_audit"
@@ -576,9 +655,18 @@ class AuditLogger:
                     success INTEGER NOT NULL DEFAULT 0,
                     error TEXT NOT NULL DEFAULT '',
                     violations TEXT NOT NULL DEFAULT '[]',
+                    response_excerpt TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
                 )
             """)
+            # ⚠️ ``CREATE TABLE IF NOT EXISTS`` 是**静默**的：老库的形状不会被改写
+            #    ⇒ 后加的列必须显式补（先 PRAGMA 判列，再 ALTER；幂等）。
+            cols = {row[1] for row in conn.execute(f"PRAGMA table_info({self.TABLE_NAME})")}
+            if "response_excerpt" not in cols:
+                conn.execute(
+                    f"ALTER TABLE {self.TABLE_NAME} "
+                    "ADD COLUMN response_excerpt TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(f"""
                 CREATE INDEX IF NOT EXISTS idx_audit_session
                 ON {self.TABLE_NAME}(session_id)
@@ -600,6 +688,7 @@ class AuditLogger:
         success: bool,
         error: str = "",
         violations: list[dict] | None = None,
+        response_excerpt: str = "",
     ) -> None:
         """Write one audit record · 写入一条审计记录。
 
@@ -609,8 +698,9 @@ class AuditLogger:
             conn = sqlite3.connect(self._db_path)
             conn.execute(
                 f"""INSERT INTO {self.TABLE_NAME}
-                    (session_id, flow_name, tool_name, success, error, violations)
-                    VALUES (?, ?, ?, ?, ?, ?)""",
+                    (session_id, flow_name, tool_name, success, error, violations,
+                     response_excerpt)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     flow_name,
@@ -618,6 +708,7 @@ class AuditLogger:
                     1 if success else 0,
                     error,
                     json.dumps(violations or [], ensure_ascii=False),
+                    response_excerpt or "",
                 ),
             )
             conn.commit()
@@ -649,3 +740,40 @@ class AuditLogger:
             return deleted
         except Exception:
             return 0
+
+
+# ═══════════════════════════════════════════════════════
+# 审计器装配 · Audit Logger Wiring
+# ═══════════════════════════════════════════════════════
+
+#: 进程级审计器缓存（同一路径复用同一实例，避免每条消息重建表 / 重建索引）
+_AUDIT_LOGGERS: dict[str, AuditLogger] = {}
+
+
+def default_audit_db_path() -> str:
+    """默认审计库路径 —— 与 SelfGuard **同一个库**（``SHEPHERD_AUDIT_DB_PATH`` 可覆盖）。
+
+    判定与其它审计事件（``tool_audit`` / ``self_guard_events`` …）同库，事后可联查。
+    """
+    from shepherd.security.self_guard import audit_db_path
+
+    return audit_db_path()
+
+
+def get_audit_logger(db_path: str | None = None) -> AuditLogger:
+    """取审计器（按路径缓存）· Cached ``AuditLogger``.
+
+    ``PostLoopGuard`` 的判定要落在 ``tool_call_audit``；路径解析沿用 SelfGuard 的
+    口径（``SHEPHERD_AUDIT_DB_PATH`` → ``~/.shepherd/data/audit.db``）。
+
+    父目录不存在的先建（与 ``security.audit.create_audit_logger`` 同一处置）——
+    否则 sqlite 打不开库、写库失败又被静默吞掉 ⇒ 又回到「判定实测 0 行」。
+    """
+    path = os.path.expanduser(db_path or default_audit_db_path())
+    logger = _AUDIT_LOGGERS.get(path)
+    if logger is None:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        logger = AuditLogger(path)
+        _AUDIT_LOGGERS[path] = logger
+    return logger

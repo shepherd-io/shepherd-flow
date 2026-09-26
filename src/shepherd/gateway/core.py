@@ -2795,17 +2795,37 @@ class GatewayCore:
 
             # ── ⑤.5 Post-Loop Guard ──
             retry_used = False
-            from shepherd.gateway.post_loop_guard import PostLoopGuard, GuardDecision
+            from shepherd.gateway.post_loop_guard import (
+                GuardDecision,
+                PostLoopGuard,
+                get_audit_logger,
+            )
 
-            # 🔴 中断（用户显式 /stop）是**合法提前退出**，不是「声称完成却没做」：
-            #    本次 run 只返回部分结果，绝不能走自查重试 / 追加提醒 —— 重试会用
-            #    空回复覆盖刚返回的部分结果，等于把「已按你的要求停下」变成「什么
-            #    都没做」（设计 §4.8 标注的 guard 误报风险，这里从根上关掉）。
-            from shepherd.core.loop import last_interrupt_reason
+            # 🔴 中断（用户显式 /stop）与**预算耗尽**（max_turns 用尽）都是**合法提前退出**，
+            #    不是「声称完成却没做」：两者交回来的都是**中间态 / 部分结果**文字，绝不能走
+            #    自查重试 / 追加提醒 —— 重试会用第二份输出**整体覆盖**刚生成的回复，等于把
+            #    「已按你的要求停下 / 已跑到预算上限」变成「另一份回复」。
+            #    现状：显式中断出口已排除；预算耗尽出口由 loop 打标（``exit=max_turns_exhausted``）
+            #    ⇒ 本次一并排除（复盘 docs/postmortem/2026-09-26-postloop-guard-false-positive.md
+            #    §五 P0-C）。判定照跑（记录进审计），只是**不据此改动回复** = 降级而非跳过。
+            from shepherd.core.loop import (
+                EXIT_MAX_TURNS_EXHAUSTED,
+                last_exit_reason,
+                last_interrupt_reason,
+            )
 
             _interrupted_run = last_interrupt_reason() is not None
+            _exhausted_run = last_exit_reason() == EXIT_MAX_TURNS_EXHAUSTED
 
-            guard = PostLoopGuard()
+            # 审计器：判定必须落 ``tool_call_audit``（复盘 §三③「测得 0 行」/ §七）。
+            # 装配失败**不得**让消息流挂掉 —— 退化成「无审计的守卫」。
+            try:
+                guard = PostLoopGuard(audit_logger=get_audit_logger())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "PostLoopGuard: 审计器装配失败（守卫照跑、判定不落库）: %s", exc
+                )
+                guard = PostLoopGuard()
             # 使用第一个 manifest（最常见场景：一条消息触发一个流程）
             manifest = manifests[0] if manifests else None
 
@@ -2813,12 +2833,14 @@ class GatewayCore:
                 response_text=response_text,
                 manifest=manifest,
                 audit_trail=audit_trail,
+                session_id=session_id,
             )
 
             if (
                 guard_result.decision == GuardDecision.RETRY
                 and not retry_used
                 and not _interrupted_run
+                and not _exhausted_run
             ):
                 retry_used = True
 
@@ -2864,9 +2886,16 @@ class GatewayCore:
                     response_text=response_text,
                     manifest=manifest,
                     audit_trail=locals().get('_retry_trail', []),
+                    session_id=session_id,
                 )
 
-                if retry_guard_result.decision == GuardDecision.PASS:
+                # 重试轮若同样是**预算耗尽**收尾，交回来的还是中间态 ⇒ 不再硬拦截覆盖
+                # （同一条纪律：拿中间态当最终回复判定是范围失配）。
+                _retry_exhausted = (
+                    last_exit_reason() == EXIT_MAX_TURNS_EXHAUSTED
+                )
+
+                if retry_guard_result.decision == GuardDecision.PASS or _retry_exhausted:
                     pass  # response_text stays as-is · 保持不变
                 elif retry_guard_result.decision == GuardDecision.APPEND:
                     response_text = response_text + "\n" + retry_guard_result.appendix
@@ -2882,7 +2911,11 @@ class GatewayCore:
                         "请手动判断是否继续 · Please manually determine whether to continue."
                     )
 
-            elif guard_result.decision == GuardDecision.APPEND and not _interrupted_run:
+            elif (
+                guard_result.decision == GuardDecision.APPEND
+                and not _interrupted_run
+                and not _exhausted_run
+            ):
                 # R3 警告：追加提醒信息 · Append reminder
                 response_text = response_text + "\n" + guard_result.appendix
 
