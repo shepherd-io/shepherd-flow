@@ -127,7 +127,7 @@ tool:
     # 后加工具（工具注册表 ↔ 图标表 ↔ 本表必须同增同减）
     # later-registered tools — this table grows together with TOOL_ICONS
     list_flute_agents: "牧笛"
-    cron: "周期任务"
+    cron: "定时"
     story_owner: "需求归属"
     write_signal: "共享信号"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools

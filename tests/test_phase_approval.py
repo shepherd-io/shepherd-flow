@@ -498,8 +498,12 @@ class TestCriterion6AClassUnchanged:
         # —— 锁的是「有哪些 A 类」，语义（guard + 600s + fail-closed）由下一个用例锁。
         # 归档闸门卡（2026-09-19）：story_archive 追加 —— 目标未完成 / 本会话新建时，
         # 智能体发起的归档需人类授权（tools/story_archive.archive_gate）。
+        # 2026-09-27：cron **移出** —— 它只有 remove 一个 action 需审批，放进本集合
+        # 会让只读的 list / show 也自成一条消息 + 多一条完成行（force=True 的后果
+        # 不止「不节流」）。remove 的审批由审批引擎独立发卡（600s + guard，见下一个
+        # 用例），与状态层无关。
         assert APPROVAL_TOOLS == frozenset(
-            {"story_delete", "cron", "project_create", "story_archive"}
+            {"story_delete", "project_create", "story_archive"}
         )
         assert "story_approval" not in APPROVAL_TOOLS  # B 类：登记即返回，不阻塞
         assert "project_list" not in APPROVAL_TOOLS    # 只读：无门禁

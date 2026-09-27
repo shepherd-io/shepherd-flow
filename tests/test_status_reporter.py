@@ -1166,7 +1166,7 @@ class TestNewToolLabelsZhEn:
     def test_zh_label_and_action_keys(self):
         lm = LocaleManager("zh")
         assert lm.t("tool.label.list_flute_agents") == "牧笛"
-        assert lm.t("tool.label.cron") == "周期任务"
+        assert lm.t("tool.label.cron") == "定时"
         assert lm.t("tool.label.story_owner") == "需求归属"
         assert lm.t("tool.label.write_signal") == "共享信号"
         assert lm.t("tool.action.list_flute_agents") == "查看智能体通讯录"
@@ -1214,18 +1214,22 @@ class TestNewToolLabelsZhEn:
         assert "👑 需求归属: 查看归属 story-abc" in out
         assert "👑 需求归属: 转让给 agent-x" in out
 
-    def test_zh_cron_approval_plain_line_has_no_tool_icon(self, stream):
-        # cron 在 APPROVAL_TOOLS 里 ⇒ 进度行走无图标路径（⏳ 取代工具图标），
-        # 图标只在「工具调用摘要」行出现 —— 这是既有取舍，不是漏改。
+    def test_zh_cron_line_is_plain_tool_with_icon(self, stream):
+        # 2026-09-27：cron 移出 APPROVAL_TOOLS ⇒ 走**普通工具**路径 ——
+        # 带图标 label（⏰ 定时）、并入工具消息组、不发非 force 完成行。
+        # 旧行为（⏳ + 无图标 label_plain + 自成一条消息 + ✅ 完成行）已废止。
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("cron", {"action": "create", "name": "daily"}, force=True)
+        r.tool_called("cron", {"action": "create", "name": "daily"})
         out = stream.getvalue()
-        assert "⏳ 周期任务: 新建 daily" in out
-        assert "⏰" not in out
+        assert "⏰ 定时: 新建 daily" in out
+        assert "⏳" not in out
+
+    def test_zh_cron_not_approval_class(self):
+        assert "cron" not in APPROVAL_TOOLS
 
     def test_zh_cron_digest_line_keeps_icon(self):
         r = CLIStatusReporter("zh", enabled=True, stream=io.StringIO())
-        assert r.tool_digest_line("cron", {"action": "list"}) == "⏰ 周期任务: 查看列表"
+        assert r.tool_digest_line("cron", {"action": "list"}) == "⏰ 定时: 查看列表"
 
     def test_en_line_list_flute_agents(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)

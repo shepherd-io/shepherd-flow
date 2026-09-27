@@ -30,18 +30,30 @@ from .delivery import MAX_MSG_LEN
 # 审批类工具列表：状态必须提前可见（绕过节流窗口）· Approval-gated tools whose
 # status must be visible BEFORE the approval card (bypass the throttle window).
 # 扩展新审批工具（code.modify / plugin.install 等）时在此追加。
-# 粒度为「工具名」：cron 是单工具多 action，只有 remove 需审批，但加入本集合会让
-# 只读的 list / show 状态也不再节流 —— 仅影响可见性，无行为变更，故接受。
-# Granularity is per tool name: `cron` is multi-action and only `remove` is
-# approval-gated; including it also un-throttles read-only list/show status lines.
-# Visibility-only, no behaviour change — accepted.
+#
+# 🔴 粒度是「工具名」，而命中本集合的后果**不止「可见性」**（2026-09-27 更正）：
+#   命中 ⇒ `core/loop.py` 以 ``force=True`` 上报 ⇒ ①封组、**自成一条消息**
+#   （不并入工具消息组）②**保留 ✅ 完成行**（方案 B 只杀非 force 的完成行）。
+#   故本集合只放**整体都需要人类授权**的工具。
+#
+#   反例（已移出）：``cron`` 是单工具多 action，只有 ``remove`` 需审批 —— 放进
+#   本集合会让只读的 ``list`` / ``show`` 也自成一条消息、多一条完成行。原注释
+#   记作「仅影响可见性，无行为变更」，该判断不成立。移出后 remove 的审批可见性
+#   不受影响：它由审批引擎独立发卡（``tools/cron_tool.py`` ·
+#   ``action='cron.remove'``，600s + ``approval_guard``），与状态层无关。
+#
+# Granularity is per **tool name**, and membership does more than un-throttle:
+# it makes the reporter see ``force=True`` ⇒ its own message (not grouped with
+# other tool lines) + a retained ✅ done line. Only tools gated **as a whole**
+# belong here. `cron` was removed (only its `remove` action is gated; that
+# approval is delivered by the approval engine, not by this set).
 # story_archive 同为工具名粒度：归档**闸门命中时**才发授权卡（未完成 / 本会话新建
 # ⇒ 见 tools/story_archive.py），但闸门判据在 called 阶段拿不到 ⇒ 一律提前可见
 # （与 cron 同款取舍：多一条可忽略的 ⏳ 行，换来「状态先于授权卡」必达）。
 # story_archive is also per-tool granularity: only gated archives send a card, but
 # the gate cannot be evaluated at `called` time — same trade-off as `cron`.
 APPROVAL_TOOLS: frozenset[str] = frozenset(
-    {"story_delete", "cron", "project_create", "story_archive"}
+    {"story_delete", "project_create", "story_archive"}
 )
 
 # 查询类工具（db_query 形态）arg 预览正则 · Query-class arg preview regexes.

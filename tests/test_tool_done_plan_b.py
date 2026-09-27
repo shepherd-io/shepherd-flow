@@ -130,7 +130,6 @@ class TestPlanBToolDoneRouting:
         """验收 3：``APPROVAL_TOOLS`` 全量 —— 完成行一条都不能少。"""
         cases = {
             "story_delete": {"story_id": "story-cafe0001"},
-            "cron": {"action": "list"},
             "project_create": {"name": "demo"},
         }
         for tool, args in cases.items():
@@ -140,6 +139,19 @@ class TestPlanBToolDoneRouting:
             r.tool_called(tool, args, force=True)
             r.tool_done(tool, args, result="ok", force=True)
             assert a.send_text_sync.call_count == 2, f"{tool} 的完成行被误杀"
+
+    def test_cron_not_approval_class_so_done_is_suppressed(self, adapter):
+        """2026-09-27：cron 移出 ``APPROVAL_TOOLS`` ⇒ 普通工具 ⇒ 非 force 完成行不发。
+
+        移出原因：cron 只有 ``remove`` 一个 action 需审批，整类按审批渲染会让只读的
+        ``list`` / ``show`` 也自成一条消息 + 多一条完成行。``throttle_sec=0.0``
+        ⇒ 窗口恒已过，仍只有 1 条 ⇒ 压制来自方案 B 的「不发」，不是节流吞掉的。
+        """
+        assert "cron" not in APPROVAL_TOOLS
+        r = self._reporter(adapter, throttle_sec=0.0)
+        r.tool_called("cron", {"action": "list"})
+        r.tool_done("cron", {"action": "list"}, elapsed_ms=50, result="ok")
+        assert adapter.send_text_sync.call_count == 1
 
     def test_story_archive_double_identity_keeps_done(self, adapter, framework_sink):
         """验收 4：``story_archive``（双身份交叉点）未成事件 ⇒ force 的 done 保留。"""
