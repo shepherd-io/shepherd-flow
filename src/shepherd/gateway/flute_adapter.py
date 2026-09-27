@@ -21,7 +21,7 @@ from typing import Any
 
 import aiohttp
 
-from ..paths import get_flute_db_path
+from ..paths import get_flute_db_path, get_profiles_dir
 
 try:
     import websockets as _ws_lib
@@ -53,6 +53,59 @@ _WS_HEALTH_STALE = float(os.environ.get("FLUTE_WS_HEALTH_STALE", "90"))
 # 摘除：FLUTE_WS_PING_INTERVAL=20 FLUTE_WS_PING_TIMEOUT=20 回到接线前取值。
 _WS_PING_INTERVAL = float(os.environ.get("FLUTE_WS_PING_INTERVAL", "20"))
 _WS_PING_TIMEOUT = float(os.environ.get("FLUTE_WS_PING_TIMEOUT", "60"))
+
+# ── 凭据登记 · Credential registration ──────────────────────────────────────
+# 判据（`docs/design/configuration.md` §7.3）：**配置类错误不按瞬时故障重试**。
+# 凭据**不进配置文件**：配置只声明"要不要用这个通道"，登记出来的凭据是运行期资产，
+# 落盘在实例目录下的独立文件（0600），不写回实例配置 —— 避免把凭据写进人编辑的文件。
+_TOKEN_CACHE_FILENAME = "flute-token"
+#: 私有用途关闭码（4xxx）= 对端明确拒绝本次会话（缺凭据/未授权）。
+#: 这类拒绝重连无意义 —— 现象是"连接失败"，根因在凭据，无限重连只会把根因藏起来。
+_FATAL_CLOSE_CODES = range(4000, 5000)
+
+
+def token_cache_path(profile_id: str) -> str:
+    """运行期登记凭据的落盘位置（实例目录下的独立文件）。"""
+    return os.path.join(get_profiles_dir(), profile_id, _TOKEN_CACHE_FILENAME)
+
+
+def read_cached_token(profile_id: str) -> str:
+    """读已登记的凭据；不存在或不可读 → 空串。"""
+    try:
+        with open(token_cache_path(profile_id), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def write_cached_token(profile_id: str, token: str) -> bool:
+    """落盘已登记的凭据（0600）。写失败只返回 False —— 登记是旁路，不弄死通道。"""
+    path = token_cache_path(profile_id)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        handle = os.fdopen(
+            os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
+            "w",
+            encoding="utf-8",
+        )
+        with handle:
+            handle.write(token)
+        return True
+    except OSError as exc:
+        print(f"[flute] 凭据落盘失败（不影响本次会话）: {exc}", flush=True)
+        return False
+
+
+def _close_code(exc: BaseException) -> int | None:
+    """从连接异常提取关闭码（websockets 15 用 `.code`，兼容旧版 `.rcvd` / `.sent`）。"""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        return code
+    for attr in ("rcvd", "sent"):
+        frame_code = getattr(getattr(exc, attr, None), "code", None)
+        if isinstance(frame_code, int):
+            return frame_code
+    return None
 
 from shepherd.gateway.adapter_base import (
     InboundMessage,
@@ -437,24 +490,65 @@ class FluteAdapter(PlatformAdapter):
         """
         print(f"[flute] disconnect() called (session TTL) — WS persistent, ignoring")
 
+    async def ensure_token(self) -> str:
+        """确保手里有可用凭据；取不到返回空串（调用方据此**跳过通道**，不进重连）。
+
+        四类情形**分开处置**（判据：配置类错误不按瞬时故障重试）：
+
+        1. 配置里已声明 → 直接用
+        2. 之前登记过（落盘） → 直接读用，不再重复登记
+        3. 服务可达但无凭据 → **运行期自动登记**并落盘
+        4. 服务不可达 / 登记被拒 → 一行明确日志 + 返回空串（降级，不重试）
+
+        第 4 类必须与"网络抖动"区分开：抖动值得重连，配置缺失不值得。
+        """
+        if self.flute_token:
+            return self.flute_token
+
+        profile_id = self.agent_id.split(":", 1)[-1] if ":" in self.agent_id else self.agent_id
+        cached = read_cached_token(profile_id)
+        if cached:
+            self.flute_token = cached
+            print(f"[flute] 使用已登记凭据（{profile_id}）", flush=True)
+            return cached
+
+        token = await self._ensure_token()
+        if token:
+            self.flute_token = token
+            write_cached_token(profile_id, token)
+            return token
+        return ""
+
     async def _ensure_token(self) -> str | None:
-        """Generate a flute_token via Flute API if not already configured."""
+        """向牧笛登记凭据。失败时**按类型**打日志（不可达 / 被拒 / 返回异常），返回 None。
+
+        历史缺陷（本函数此前从未被调用，且字段名读错）：牧笛返回的字段是
+        `flute_token`（登记接口应答里没有 `token`），成功码是 201 —— 旧实现按
+        `token` 取值、只认 200，等于两条都拿不到，凭据永远登记不上。
+        """
+        display = self.agent_id.split(":", 1)[-1] if ":" in self.agent_id else self.agent_id
+        url = f"{self.endpoint}/api/v1/tokens/generate"
         try:
-            display = self.agent_id.split(":", 1)[-1] if ":" in self.agent_id else self.agent_id
-            url = f"{self.endpoint}/api/v1/tokens/generate"
             async with aiohttp.ClientSession() as s:
                 async with s.post(url, json={
                     "agent_id": self.agent_id,
                     "display_name": display,
                 }, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        token = data.get("token", "")
-                        if token:
-                            print(f"[flute] Token auto-generated for {self.agent_id}")
-                            return token
+                    if resp.status not in (200, 201):
+                        print(f"[flute] 凭据登记被拒: HTTP {resp.status}（{url}）", flush=True)
+                        return None
+                    data = await resp.json()
+                    token = data.get("flute_token") or data.get("token") or ""
+                    if not token:
+                        print(
+                            f"[flute] 凭据登记返回里没有凭据字段: {sorted(data)}",
+                            flush=True,
+                        )
+                        return None
+                    print(f"[flute] Token auto-generated for {self.agent_id}", flush=True)
+                    return token
         except Exception as e:
-            print(f"[flute] Token generation failed: {e}")
+            print(f"[flute] 凭据登记不可达（服务可能未部署）: {type(e).__name__}: {e}", flush=True)
         return None
 
     async def _ws_loop(self) -> None:
@@ -470,6 +564,19 @@ class FluteAdapter(PlatformAdapter):
             except asyncio.CancelledError:
                 break
             except BaseException as e:
+                close_code = _close_code(e)
+                if close_code in _FATAL_CLOSE_CODES:
+                    # 对端明确拒绝（缺凭据/未授权）⇒ **配置类错误，重连无意义**。
+                    # 继续重连的后果：现象停在"连接失败"，根因（凭据没登记上）被淹没在
+                    # 无限重试里 —— 判据见 docs/design/configuration.md §7.3。
+                    print(
+                        f"[flute] WS 被拒（close={close_code}）: {e} ⇒ **停止重连**。"
+                        f"这是凭据/授权类问题，不按网络故障重试；"
+                        f"请检查 {self.agent_id} 的凭据或对端登记",
+                        flush=True,
+                    )
+                    self._running = False
+                    break
                 print(f"[flute] WS fatal: {type(e).__name__}: {e}, reconnecting...")
             except Exception as e:
                 print(f"[flute] WS error: {e}, reconnecting...")

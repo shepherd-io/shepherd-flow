@@ -4302,12 +4302,30 @@ if _flute_enabled:
     except ImportError:
         _flute_ws_lib = None
 
+    async def _flute_main() -> None:
+        """先确保有凭据，再进长连接。
+
+        判据（`docs/design/configuration.md` §7.3）：**配置类错误不按瞬时故障重试**。
+        取不到凭据就不进 `_ws_loop` —— 否则对端会用 4xxx 一直拒绝，日志里只剩
+        "连接失败"，真正的原因（凭据没登记上）被无限重试淹没。
+        拿不到凭据属**降级**：flute 通道跳过，飞书主通道照常。
+        """
+        token = await flute_adapter.ensure_token()
+        if not token:
+            flute_adapter._running = False
+            print(
+                "[flute] 未取得凭据 ⇒ 本次跳过 flute 通道（飞书主通道不受影响）",
+                flush=True,
+            )
+            return
+        if _flute_ws_lib is not None:
+            await flute_adapter._ws_loop()
+        else:
+            await flute_adapter._sse_loop()
+
     def _flute_poll_thread():
         flute_adapter._running = True
-        if _flute_ws_lib is not None:
-            asyncio.run(flute_adapter._ws_loop())
-        else:
-            asyncio.run(flute_adapter._sse_loop())
+        asyncio.run(_flute_main())
 
     import threading
     _flute_thread = threading.Thread(target=_flute_poll_thread, daemon=True, name="flute-poll")
