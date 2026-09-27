@@ -243,10 +243,26 @@ class TestTopicReply:
         assert adapter.replies == []
         assert len(adapter.sent) == 1
 
-    def test_framework_events_stay_out_of_thread(self):
-        """框架事件（持久对象变更）**不进**话题 —— 形态只升回复/总结这一类。"""
+    def test_framework_events_also_go_into_thread_when_anchored(self):
+        """分身唤醒那一轮：**过程也进话题**，不只结论。
+
+        用户裁定 2026-09-27：飞书话题**不是**会话切割方案、只是显示模式 ——
+        人类对话保持原样（见 ``test_human_turn_keeps_process_in_main_line``）；
+        分身场景才是要区隔的，所以结论既然进话题，过程（框架事件 / 工具行）
+        也必须跟着进去，否则过程仍与人类会话混在一起。
+        """
         adapter = _CardAdapter()
         card_topic.bind(CARD_ID, CHAT)
+        _run(_engine().deliver(
+            adapter, CHAT, "🗂️ 已归档", kind=KIND_FRAMEWORK_EVENT, source=non_self_card.SOURCE_SELF,
+        ))
+        assert adapter.sent == [], "进了话题就**不该**再往主线发一条"
+        assert adapter.replies[-1]["message_id"] == CARD_ID
+        assert adapter.replies[-1]["reply_in_thread"] is True
+
+    def test_human_turn_keeps_process_in_main_line(self):
+        """人类对话（锚点为空）⇒ 过程与结论都留主线 —— **逐字保持现状**。"""
+        adapter = _CardAdapter()
         _run(_engine().deliver(
             adapter, CHAT, "🗂️ 已归档", kind=KIND_FRAMEWORK_EVENT, source=non_self_card.SOURCE_SELF,
         ))

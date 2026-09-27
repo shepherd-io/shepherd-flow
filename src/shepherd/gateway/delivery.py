@@ -340,14 +340,21 @@ class DeliveryEngine:
                 else:
                     # 非本体 ⇒ **本该**是卡片；构造不出来只能回落 ⇒ 留痕时说明原因
                     card_skip_reason = "no_template"
-        # ── ② 话题回复 ⇒ 本体这一轮的**回复 / 总结**挂在卡片下（不污染主线）──
-        #    ⚠️ 只升 ``response``（回复 / 总结）这一类：框架事件与工具进度
-        #    **逐字保持现状**（它们是持久对象变更 / 过程信息，不该被藏进话题里
-        #    —— 汇总回合按设计是**纯收敛**，本来也不产框架事件）。
+        # ── ② 话题回复 ⇒ **分身唤醒那一轮的全部出站**挂在卡片下（不污染主线）──
+        #    判据是**锚点是否存在**，不是消息种类：锚点 = 「这一轮是本体在回分身那张
+        #    卡片」（人类消息不置锚点）。所以结论与过程（框架事件 / 工具进度）
+        #    **一并**进话题 —— 只把结论藏进话题、把过程留在主线，等于过程与人类
+        #    会话混在一起，正是要避免的那件事。
+        #    人类对话：锚点为空 ⇒ 走这里的分支也不置位 ⇒ **逐字保持现状**。
         if reply_to is None:
+            # 锚点存在 ⇒ 本轮是**分身唤醒的本体**（人类消息不置锚点）⇒ 这一轮出站
+            # **整体**进话题：既有结论，也有过程（工具行 / 框架事件）。
+            # 用户裁定 2026-09-27：飞书话题**不是**会话切割方案、只是显示模式，
+            # 所以人类对话保持原样（锚点为空 ⇒ 逐字不变）；分身场景才是要区隔的
+            # —— 结论既然塞进话题，过程也必须跟着进去，否则过程会与人类会话混在一起。
             reply_to = (
                 card_topic.current()
-                if kind == KIND_RESPONSE and non_self_card.topic_reply_enabled(self.agent)
+                if non_self_card.topic_reply_enabled(self.agent)
                 else ""
             )
         # ── ②.5 工具调用摘要 ⇒ 话题回复**不得只有最后结论**（P2.7 · 设计 §八 补正）──
@@ -357,7 +364,10 @@ class DeliveryEngine:
         #    · 追加改变了正文 ⇒ 形态**重新按内容判定**（摘要是 Markdown 列表，
         #      跟着 ``text`` 发出去会露出反引号 —— 形态本就该跟着内容走）
         #    · 摘要层坏掉 ⇒ 原正文照发（绝不因补充说明丢消息）
-        if reply_to and card_template is None:
+        #    ⚠️ 与 ② 的**区别**：② 的话题**投递**按锚点对所有 kind 生效（分身唤醒
+        #    整轮进话题，含过程）；这里摘要的**追加**仍只对结论（`KIND_RESPONSE`）
+        #    —— 过程已经以工具行实时进话题了，再给每条框架事件拖一个摘要尾巴只是噪声。
+        if reply_to and card_template is None and kind == KIND_RESPONSE:
             _plain = content
             content = tool_digest.apply(content, agent=self.agent)
             if content != _plain:

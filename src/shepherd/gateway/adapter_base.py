@@ -242,6 +242,55 @@ class PlatformAdapter(ABC):
             result = pool.submit(_run).result(timeout=15)
         return result if isinstance(result, SendResult) else SendResult(success=bool(result))
 
+    # ── 「回复某条消息」原语（**可选能力**）· Reply primitive（capability-probed）──
+    # 与 `edit_message` 同一纪律：基类默认**不支持**，子类覆写即启用。
+    # 用途：状态层在**分身唤醒回合**把工具行也投进卡片话题（见
+    # `docs/design/ack-and-status.md`、`src/shepherd/gateway/card_topic.py`）。
+
+    async def reply_message(
+        self,
+        message_id: str,
+        content: str,
+        msg_type: str = "text",
+        *,
+        card_template: Optional[dict] = None,
+        reply_in_thread: bool = True,
+    ) -> SendResult:
+        """以「回复某条消息」的形态发送 · Reply in a (thread) form.
+
+        基类默认**不支持**（返回失败）—— 调用方据此**回落普通发送**，绝不丢消息。
+        """
+        return SendResult(success=False, error="reply not supported")
+
+    def reply_text_sync(
+        self,
+        message_id: str,
+        text: str,
+        *,
+        form: str = CONTENT_PLAIN,
+        reply_in_thread: bool = True,
+    ) -> "SendResult":
+        """「回复某条消息」的**同步**形态 · Sync reply form.
+
+        与 :meth:`send_text_sync` 同一实现策略（独立线程 + 自建事件循环），
+        供**状态上报**这类同步上下文把消息投进话题。
+        """
+        import concurrent.futures
+
+        def _run():
+            return asyncio.run(
+                self.reply_message(
+                    message_id, text, msg_type=form, reply_in_thread=reply_in_thread
+                )
+            )
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                result = pool.submit(_run).result(timeout=15)
+        except Exception as exc:  # 平台异常不得拖垮调用方（状态上报是旁路）
+            return SendResult(success=False, error=f"reply_text_sync failed: {exc}")
+        return result if isinstance(result, SendResult) else SendResult(success=bool(result))
+
     # ── 消息编辑（**可选能力**）· Message editing（capability-probed）───────
     # 设计 docs/design/ack-and-status.md §2.8.2 ②：「编辑能力属于**平台适配器**」，
     # 沿用 §2.2「方法存在即启用」的既有惯例 —— 基类默认**不支持**（返回 ``False``），

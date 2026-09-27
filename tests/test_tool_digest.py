@@ -295,13 +295,18 @@ class TestOnlyTopicReplies:
         assert adapter.sent[-1]["content"] == CONCLUSION
 
     def test_framework_event_untouched(self):
-        """框架事件（持久对象变更）⇒ **不进话题、也不追加**（形态只升回复这一类）。"""
+        """框架事件：**进话题**（分身唤醒整轮进话题）但**不追加摘要**（内容逐字不变）。
+
+        「投递」与「摘要追加」是两件事：② 的话题投递按锚点对**所有** kind 生效；
+        ②.5 的摘要追加仍只对结论 —— 过程已以工具行实时进话题，再给每条框架事件
+        拖一个摘要尾巴只是噪声。用户裁定 2026-09-27。
+        """
         tool_digest.note("read_file", {"path": "a.py"})
         card_topic.bind(CARD_ID, CHAT)
         adapter = _CardAdapter()
         _run(_engine().deliver(adapter, CHAT, "🗂️ 已归档", kind=KIND_FRAMEWORK_EVENT))
-        assert adapter.replies == []
-        assert adapter.sent[-1]["content"] == "🗂️ 已归档"
+        assert adapter.sent == [], "进话题后**不该**再往主线发一条"
+        assert adapter.replies[-1]["content"] == "🗂️ 已归档", "框架事件内容**逐字不变**"
 
     def test_card_message_untouched(self):
         """卡片**本身**（非本体消息）即便带锚点 ⇒ 不追加（摘要说的是**本体**做了什么）。"""

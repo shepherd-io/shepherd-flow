@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional
 
 from ..locales import LocaleManager
 from ..message_form import CONTENT_MARKDOWN
+from . import card_topic
 from .adapter_base import edit_limit_per_message, has_edit_capability
 from .delivery import MAX_MSG_LEN
 
@@ -1102,13 +1103,24 @@ class FeishuStatusReporter(StatusReporter):
 
         - 形态由**适配器**决定（本层只说「发一条文本」）—— 出站路径统一，编辑同理：
           编辑也走适配器，**上层不出现平台特有知识、不新增直发点**。
+        - **话题隔离**（用户裁定 2026-09-27）：锚点已置位 ⇒ 本轮是**分身唤醒的本体**
+          ⇒ 工具行也投进卡片话题（与结论同处一处，不与人类会话混在一起）。
+          锚点为空（人类对话）⇒ 逐字走主线，**行为不变**。
+          话题回复失败 ⇒ **回落主线**（状态上报失败不得丢内容）。
         - 异常静默（状态上报失败不得拖垮网关）；拿不到句柄 ⇒ 调用方按「无句柄」
           处理（不开组 / 逐条发），**绝不假装成功**。
         """
         if not self.adapter or not self.chat_id or not text:
             return ""
         try:
-            result = self.adapter.send_text_sync(self.chat_id, text)
+            result = None
+            anchor = card_topic.current()
+            if anchor and hasattr(self.adapter, "reply_text_sync"):
+                result = self.adapter.reply_text_sync(anchor, text)
+                if not getattr(result, "success", False):
+                    result = None  # 话题回复没成 ⇒ 回落主线（绝不丢内容）
+            if result is None:
+                result = self.adapter.send_text_sync(self.chat_id, text)
         except Exception:
             return ""  # Don't crash the gateway just because status reporting fails
         self._last_sent = time.time()
