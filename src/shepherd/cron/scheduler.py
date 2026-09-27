@@ -621,6 +621,101 @@ def remove_job(job_id: str, *, changed_by: str | None = None) -> bool:
     return True
 
 
+# ── 执行留痕 · Run trace ──────────────────────────────────────
+# 判据（docs/design/scheduling.md §1.3 一致性检查第 2 条）：**每次执行都落一次可查的
+# 留痕（成功 / 失败 / 跳过 / 被取消都算），且至少有一处人类可读**。
+#
+# 在此之前：每次 job 执行的唯一痕迹是 ``cron_run_log`` 里一行 DB 记录，日志里一个字
+# 都没有 —— 一次故障要靠翻源码 + 查 DB + 猜日志顺序才能定位。
+#
+# 🔴 **为什么是 ``print`` 而不是 ``logger.*``**：本仓网关从不调用 ``logging.basicConfig``，
+# 只靠 logger 的痕迹在生产（journald）**看不见**（团队约定见
+# ``shepherd/gateway/storm_fuse.py`` 的模块注释）。``logger.*`` 那几行照旧保留，
+# 它们服务于直接跑模块 / 已配好 handler 的场景。
+#
+# 🔴 **留痕口径与持久化口径分开**：这一行说人话（触发来源含 ``catch-up`` 这种**展示
+# 口径**取值），``cron_run_log.trigger_kind`` 仍只记 ``scheduled`` / ``manual``
+# —— 持久化取值集合是契约，不在这里新造（见 :func:`run_trigger_source`）。
+
+# 产出摘要截断长度（留痕恒为一行，防止把整份 stdout 灌进 journal）
+RUN_TRACE_PREVIEW_CHARS = 120
+
+# 产出摘要优先取哪几个字段（人话优先，取不到才退回整份结果）
+# ``response`` = 智能体段返回的正文（cron/executor.py）；``reason`` 兜失败原因
+_TRACE_PREVIEW_KEYS = ("reply", "response", "output", "summary", "stdout", "reason")
+
+# 展示口径的第三种触发来源：定时任务**到点时调度不在**（槽位已过期 ⇒ 这一轮是补跑）。
+# ⚠️ 只用于留痕措辞 —— **不**进 ``storage.TRIGGER_KINDS``（那是对外校验的取值集合）。
+TRIGGER_CATCH_UP = "catch-up"
+
+
+def run_trigger_source(
+    trigger_kind: str,
+    *,
+    slot: str | None = None,
+    check_interval: float = DEFAULT_CHECK_INTERVAL,
+    now: datetime | None = None,
+) -> str:
+    """这一轮**怎么被触发的**（留痕口径）· Human-readable trigger source.
+
+    - ``manual``    —— 人工触发（``cron run-once`` / 修好失败后的重跑）
+    - ``catch-up``  —— 定时任务，但**到点时调度不在**：槽位（``next_run_at``）已过期
+      超过一个检查周期 ⇒ 这一轮是恢复后的补跑，不是按时到达
+    - ``scheduled`` —— 定时任务，在检查周期内按时发现
+
+    只决定**这一行留痕怎么措辞**：持久化口径不变，``cron_run_log.trigger_kind``
+    仍取 :func:`storage.normalize_trigger_kind` 认可的值（未知值照旧拒绝）。
+    """
+    kind = _carrier.normalize_trigger_kind(trigger_kind)
+    interval = float(check_interval or 0)
+    if kind != _carrier.TRIGGER_SCHEDULED or not slot or interval <= 0:
+        return kind
+    try:
+        slot_at = datetime.strptime(str(slot)[:19], _TS_FMT)
+    except Exception:  # noqa: BLE001 - 槽位不可解析 ⇒ 不硬套补跑口径
+        return kind
+    overdue = ((now or _now()) - slot_at).total_seconds()
+    return TRIGGER_CATCH_UP if overdue > interval else kind
+
+
+def result_preview(result: Any, *, limit: int = RUN_TRACE_PREVIEW_CHARS) -> str:
+    """产出摘要（截断、压平为一行）· One-line preview of a run result."""
+    text = ""
+    if isinstance(result, dict):
+        for key in _TRACE_PREVIEW_KEYS:
+            value = result.get(key)
+            if value not in (None, "", {}, []):
+                text = str(value)
+                break
+    if not text:
+        text = str(result)
+    text = " ".join(text.split())  # 换行 / 连续空白压平 ⇒ 留痕恒为一行
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return text or "(空)"
+
+
+def format_run_trace(
+    job: dict[str, Any],
+    *,
+    source: str,
+    status: str,
+    duration_ms: int,
+    result: Any,
+) -> str:
+    """执行留痕一行 · The single human-readable run trace line.
+
+    含：任务 id / 名称 / 归属 / 触发来源 / 状态 / 耗时 / 产出摘要（截断）。
+    排障时 ``journalctl`` 里直接看这一行即可，不必翻源码 + 查 DB。
+    """
+    return (
+        f"🕐 [cron] 执行留痕 · run trace — job={job.get('id')} "
+        f"name={job.get('name') or '(未命名)'} owner={job.get('owner') or '(未声明)'} "
+        f"trigger={source} status={status} elapsed={int(duration_ms)}ms "
+        f"output={result_preview(result)}"
+    )
+
+
 # ── Cron scheduler ────────────────────────────────────────────
 
 class CronScheduler:
@@ -886,6 +981,25 @@ class CronScheduler:
         # 原子占位：只有把 running_since 从 NULL 置位成功的实例才执行
         if not self._claim_job(job_id, started_at):
             logger.debug("Cron job %s already claimed — skip", job_id)
+            # 跳过也是「这次执行」的一次留痕（§1.3 第 2 条：跳过 / 被取消都算）——
+            # 否则「本该跑但被占位挡下」在日志里同样看不见。
+            try:
+                print(
+                    format_run_trace(
+                        job,
+                        source=run_trigger_source(
+                            _carrier.TRIGGER_SCHEDULED,
+                            slot=job.get("next_run_at"),
+                            check_interval=self.check_interval,
+                        ),
+                        status="skipped",
+                        duration_ms=0,
+                        result={"reason": "占位已被持有（并发实例 / 上一轮仍在跑）· already claimed"},
+                    ),
+                    flush=True,
+                )
+            except Exception:  # noqa: BLE001 - 留痕是旁路，不许掀翻调度
+                logger.exception("Cron job %s 跳过留痕失败 · skip trace failed", job_id)
             return "skipped"
 
         timeout = float(job.get("timeout_seconds") or 600)
@@ -999,6 +1113,29 @@ class CronScheduler:
         next_run = job.get("next_run_at") if not reschedule else None
         if not next_run:
             next_run = compute_next_run(job["schedule"])
+
+        # ── 执行留痕（可观测性 · §1.3 第 2 条）─────────────────────────
+        # 两条触发路径（定时 / 人工 run-once）都汇到这里 ⇒ 一行覆盖全部执行。
+        # 🔴 **先留痕再落库**：持久层写失败时这一行仍然在 —— 在此之前，现网唯一
+        # 的痕迹就是下面那条 DB 记录，DB 写不进去就等于「什么都没发生」。
+        # 🔴 留痕失败绝不影响任务自身状态：包住异常照旧往下走。
+        try:
+            print(
+                format_run_trace(
+                    job,
+                    source=run_trigger_source(
+                        trigger_kind,
+                        slot=job.get("next_run_at"),
+                        check_interval=self.check_interval,
+                    ),
+                    status=status,
+                    duration_ms=duration_ms,
+                    result=result,
+                ),
+                flush=True,
+            )
+        except Exception:  # noqa: BLE001 - 留痕是旁路，不许掀翻调度
+            logger.exception("Cron job %s 执行留痕失败 · run trace failed", job_id)
 
         with _tx() as conn:
             conn.execute(

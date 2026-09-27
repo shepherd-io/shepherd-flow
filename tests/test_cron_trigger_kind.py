@@ -18,6 +18,7 @@ Design: docs/design/scheduling.md
 from __future__ import annotations
 
 import sqlite3
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -427,3 +428,163 @@ class TestSchedulerTriggerPaths:
         rounds = _rounds_of_story(_story_of_job(job["id"]))
         assert len(rounds) == 1 and rounds[0]["status"] == "in_progress"
         assert rounds[0]["trigger_kind"] == "manual"
+
+
+# ══════════════════════════════════════════════════════════════
+# 执行留痕 · Run trace（docs/design/scheduling.md §1.3 第 2 条）
+# ══════════════════════════════════════════════════════════════
+# 判据：**每次执行都落一次可查的留痕（成功 / 失败 / 跳过 / 被取消都算），
+# 且至少有一处人类可读**。在此之前每次 job 执行在日志里一个字都没有 ——
+# 唯一痕迹是 cron_run_log 一行 DB 记录。
+#
+# 下面断言的是**那一行字**（不是「函数存在」）：id / 名称 / 触发来源 / 状态 /
+# 耗时 / 产出摘要一样不能少，否则排障仍要回头查 DB。
+
+def _trace_lines(out: str) -> list[str]:
+    return [ln for ln in out.splitlines() if "执行留痕" in ln]
+
+
+def _recent_slot(seconds_ago: float) -> str:
+    """槽位就在刚才 ⇒ 定时任务**按时**被发现（不是补跑）。"""
+    return (S._now() - timedelta(seconds=seconds_ago)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class TestRunTrace:
+
+    async def test_scheduled_tick_leaves_one_human_readable_line(self, capsys):
+        """定时到达 ⇒ 一行留痕，六样信息齐全。"""
+        job = _mk_job("trace-sched", flow=FLOW)
+        _set_due(job["id"], _recent_slot(5))
+        runner, _ = _runner("已经整理完毕：3 条结论")
+
+        result = await _sched(runner).tick()
+        assert result["executed"] == 1
+
+        lines = _trace_lines(capsys.readouterr().out)
+        assert len(lines) == 1, f"留痕不是一行：{lines}"
+        line = lines[0]
+        assert f"job={job['id']}" in line
+        assert f"name={job['name']}" in line            # 名称
+        assert "trigger=scheduled" in line              # 触发来源
+        assert "status=ok" in line                      # 状态
+        assert "elapsed=" in line and "ms" in line      # 耗时
+        assert "已经整理完毕" in line                    # 产出摘要
+        assert "\n" not in line
+
+    async def test_overdue_slot_is_marked_catch_up(self, capsys):
+        """🔴 到点时调度不在（槽位已过期）⇒ 留痕写 catch-up，不冒充按时到达。"""
+        job = _mk_job("trace-catchup", flow=FLOW)
+        _set_due(job["id"], _recent_slot(6 * 3600))     # 槽位在 6 小时前
+        runner, _ = _runner()
+
+        await _sched(runner).tick()
+
+        line = _trace_lines(capsys.readouterr().out)[0]
+        assert "trigger=catch-up" in line, line
+
+    async def test_manual_run_once_is_marked_manual(self, capsys):
+        """人工 run-once ⇒ trigger=manual（排查时能分辨「这次是我手动跑的」）。"""
+        job = _mk_job("trace-manual", flow=FLOW)
+        runner, _ = _runner()
+
+        await _sched(runner).run_job_once(job["id"])
+
+        line = _trace_lines(capsys.readouterr().out)[0]
+        assert "trigger=manual" in line, line
+        assert "status=ok" in line
+
+    async def test_failed_round_trace_carries_the_reason(self, capsys):
+        """失败也留一行，且**带上失败原因**（不是只写 status=error）。"""
+        job = _mk_job("trace-failed", flow=FLOW)
+
+        async def _boom(job_dict, handoff=None):
+            raise RuntimeError("执行体炸了")
+
+        await _sched(_boom).run_job_once(job["id"])
+
+        line = _trace_lines(capsys.readouterr().out)[0]
+        assert "status=error" in line
+        assert "执行体炸了" in line, line
+
+    async def test_failure_after_other_failure_is_never_silent(self, capsys):
+        """连续失败仍每轮一行 —— 留痕不因「已经报过」而闭嘴。"""
+        job = _mk_job("trace-repeat", flow=FLOW)
+
+        async def _boom(job_dict, handoff=None):
+            raise RuntimeError("又炸了")
+
+        sched = _sched(_boom)
+        await sched.run_job_once(job["id"])
+        await sched.run_job_once(job["id"])
+
+        lines = _trace_lines(capsys.readouterr().out)
+        assert len(lines) == 2 and all("status=error" in ln for ln in lines), lines
+
+    async def test_already_claimed_round_leaves_a_skip_trace(self, capsys):
+        """跳过（占位被持有）也算一次执行留痕 —— 否则「本该跑却没跑」同样看不见。"""
+        job = _mk_job("trace-skip", flow=FLOW)
+        runner, _ = _runner()
+        sched = _sched(runner)
+
+        # 先占位：模拟「上一轮还在跑 / 别的实例拿着」（槽位同时拨到过去 ⇒ 到期）
+        _set_due(job["id"], _recent_slot(5))
+        with S._tx() as conn:
+            conn.execute(
+                "UPDATE cron_jobs SET running_since = ? WHERE id = ?",
+                (_recent_slot(1), job["id"]),
+            )
+
+        result = await sched.tick()
+        assert result["executed"] == 0
+
+        line = _trace_lines(capsys.readouterr().out)[0]
+        assert "status=skipped" in line
+        assert "占位" in line, line
+
+    def test_trigger_source_vocabulary(self):
+        """三个来源取值互不相同；补跑口径只在「过期超过一个周期」时生效。"""
+        assert S.TRIGGER_CATCH_UP == "catch-up"
+        assert len({ST.TRIGGER_SCHEDULED, ST.TRIGGER_MANUAL, S.TRIGGER_CATCH_UP}) == 3
+
+        now = S._now()
+        on_time = S.run_trigger_source(
+            ST.TRIGGER_SCHEDULED, slot=_recent_slot(5), check_interval=60, now=now)
+        late = S.run_trigger_source(
+            ST.TRIGGER_SCHEDULED, slot=_recent_slot(3600), check_interval=60, now=now)
+        manual = S.run_trigger_source(
+            ST.TRIGGER_MANUAL, slot=_recent_slot(3600), check_interval=60, now=now)
+        assert (on_time, late, manual) == (
+            ST.TRIGGER_SCHEDULED, S.TRIGGER_CATCH_UP, ST.TRIGGER_MANUAL
+        )
+        # 槽位不可解析 / 缺槽位 ⇒ 不硬套补跑口径
+        assert S.run_trigger_source(
+            ST.TRIGGER_SCHEDULED, slot=None, check_interval=60) == ST.TRIGGER_SCHEDULED
+        assert S.run_trigger_source(
+            ST.TRIGGER_SCHEDULED, slot="不是时间", check_interval=60) == ST.TRIGGER_SCHEDULED
+
+    async def test_catch_up_is_a_display_guise_only(self, capsys):
+        """🔴 展示口径不污染持久化口径：补跑那一轮 DB 里仍是 ``scheduled``。"""
+        job = _mk_job("trace-guise", flow=FLOW)
+        _set_due(job["id"], _recent_slot(6 * 3600))
+        runner, _ = _runner()
+
+        await _sched(runner).tick()
+
+        assert "trigger=catch-up" in _trace_lines(capsys.readouterr().out)[0]
+        rows = ST.list_run_records(job["id"])
+        assert rows[0]["trigger_kind"] == ST.TRIGGER_SCHEDULED
+        assert S.TRIGGER_CATCH_UP not in ST.TRIGGER_KINDS
+
+    def test_result_preview_is_bounded_to_one_line(self):
+        """产出摘要必须截断压平 —— 否则整份 stdout 会灌进 journal。"""
+        long_stdout = "x" * 5000
+        preview = S.result_preview({"status": "ok", "stdout": long_stdout})
+        assert len(preview) <= S.RUN_TRACE_PREVIEW_CHARS + 1
+        assert preview.endswith("…")
+
+        multi = S.result_preview({"status": "ok", "stdout": "第一行\n第二行"})
+        assert multi == "第一行 第二行"
+
+        # 拿不到人话字段 ⇒ 退回整份结果（不交白卷）
+        assert "status" in S.result_preview({"status": "error", "exit_code": 3})
+        assert S.result_preview(None) == "None"

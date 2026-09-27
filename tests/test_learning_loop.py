@@ -10,14 +10,19 @@ Coverage:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from shepherd.gateway import learning_task as lt
+from shepherd.gateway import review_insight_inbox as ri
+from shepherd.learning import curator_reflector as cr
 from shepherd.memory_backend import ImprintBackend, MemoryRecord
 from shepherd.learning.conflict_detector import (
     ConflictDetector, ConflictResolver, Conflict, Resolution,
@@ -26,7 +31,7 @@ from shepherd.learning.skill_autocreator import (
     SkillAutoCreator, SkillCandidate, TrajectorySession,
 )
 from shepherd.learning.curator_reflector import (
-    CuratorReflector, ReflectionReport, SkillEvaluation, DuplicateGroup,
+    CuratorReflector, ReflectionReport, SessionPattern, SkillEvaluation, DuplicateGroup,
 )
 from shepherd.learning.contradiction_detector import (
     ContradictionDetector, Contradiction,
@@ -840,3 +845,369 @@ class TestContradictionDetector:
         )
         assert c1.key == c2.key  # Same
         assert c1.key == c3.key  # Order-independent
+
+
+# ═══════════════════════════════════════════════════
+# 复盘结果留痕 · Review outcome trace
+# ═══════════════════════════════════════════════════
+# 判据（docs/design/scheduling.md §1.3 一致性检查第 2 条）：
+# **每次执行都落一次可查的留痕（成功 / 失败 / 跳过 / 被取消都算），
+# 且至少有一处人类可读**。
+#
+# 在此之前 tick 只记 ``{"interval_hours": 6}`` —— 既没扫了几条会话、有没有见解、
+# 为什么没发，于是「**正常静默**（没见解）」与「**故障**（有见解但没送出去）」
+# 在外部完全无法区分：两者都表现为「什么都没发」。
+#
+# 三态各一次：``skipped``（跳过原因）/ ``no-insight``（无见解）/ ``insight``
+# （有见解 N 条且已回注），外加 ``not-delivered``（有见解但没送出去 —— 故障态）。
+
+INTERVAL_HOURS = lt.LEARNING_INTERVAL_HOURS
+NEW_SESSION_THRESHOLD = lt.NEW_SESSION_THRESHOLD
+
+
+def _fmt(dt) -> str:
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _make_runtime_db(path: str) -> str:
+    """最小 runtime.db：sessions / messages / cron_run_log（与生产同路径）。"""
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE sessions (
+            id            TEXT PRIMARY KEY,
+            profile_id    TEXT,
+            created_at    TEXT,
+            message_count INTEGER DEFAULT 0
+        );
+        CREATE TABLE messages (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id  TEXT,
+            role        TEXT,
+            content     TEXT,
+            turn_number INTEGER,
+            created_at  TEXT DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE TABLE cron_run_log (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id       TEXT,
+            status       TEXT,
+            started_at   TEXT,
+            completed_at TEXT
+        );
+        """
+    )
+    past = _fmt(datetime.now() - timedelta(days=7))  # 新会话窗口起点
+    conn.execute(
+        "INSERT INTO cron_run_log(job_id, status, started_at, completed_at)"
+        " VALUES ('sys-curator', 'ok', ?, ?)",
+        (past, past),
+    )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _add_sessions(path: str, count: int, *, prefix: str = "s") -> None:
+    conn = sqlite3.connect(path)
+    for i in range(count):
+        conn.execute(
+            "INSERT INTO sessions(id, profile_id, created_at) VALUES (?, ?, ?)",
+            (f"{prefix}-{i}", "agent-a", _fmt(datetime.now())),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _seed_due_clock(path: str, profile_id: str = "agent-a") -> None:
+    """写一条「上一轮复盘」的时钟记录：距上次已过一个周期 ⇒ 不命中节流。"""
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS learning_events (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type    TEXT NOT NULL,
+            profile_id    TEXT,
+            summary_json  TEXT,
+            created_at    TEXT DEFAULT (datetime('now', 'localtime'))
+        )"""
+    )
+    conn.execute(
+        "INSERT INTO learning_events(event_type, profile_id, summary_json, created_at)"
+        " VALUES (?, ?, '', ?)",
+        (
+            lt.REVIEW_CLOCK_EVENT,
+            profile_id,
+            _fmt(datetime.now() - timedelta(hours=INTERVAL_HOURS, minutes=1)),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _tick_rows(path: str, profile_id: str = "agent-a") -> list:
+    """复盘时钟事件行（含被回填的结果）—— 「可查的留痕」那一半。"""
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT id, summary_json FROM learning_events"
+            " WHERE event_type = ? AND profile_id = ? ORDER BY id",
+            (lt.REVIEW_CLOCK_EVENT, profile_id),
+        ).fetchall()
+    finally:
+        conn.close()
+    out = []
+    for row in rows:
+        try:
+            detail = json.loads(row["summary_json"] or "{}")
+        except Exception:
+            detail = {}
+        out.append({"id": row["id"], "detail": detail})
+    return out
+
+
+def _stats_only_report() -> ReflectionReport:
+    """只有统计行 ⇒ 无实质产出（旧的「定时噪音」形态）。
+
+    ⚠️ 技能评估也要为空：``skill_evaluations`` 非空会计入**见解**那一类
+    （🛠️ 技能 N 正常）⇒ 那就不再是「无见解」了。
+    """
+    return ReflectionReport(
+        profile_id="agent-a",
+        session_patterns=SessionPattern(total_sessions=3, avg_turns=2.0),
+        skill_evaluations=[],
+        contradictions_detected=0,
+        stale_items=0,
+        suggestions=[],
+    )
+
+
+def _insight_report() -> ReflectionReport:
+    return ReflectionReport(
+        profile_id="agent-a",
+        session_patterns=SessionPattern(total_sessions=3, avg_turns=2.0),
+        skill_evaluations=[SkillEvaluation(skill_name="skill-a", recommendation="keep")],
+        contradictions_detected=2,
+        stale_items=1,
+        suggestions=["归档闲置技能"],
+    )
+
+
+@pytest.fixture
+def review_env(tmp_path, monkeypatch):
+    """独立 runtime.db + 独立收件箱 + 清空进程内时钟（绝不碰生产数据）。"""
+    runtime = _make_runtime_db(str(tmp_path / "runtime.db"))
+    monkeypatch.setattr(lt, "RUNTIME_DB_PATH", runtime)
+    monkeypatch.setenv(ri.ENV_DB_PATH, str(tmp_path / "inbox.db"))
+    lt._LAST_TICK_IN_PROCESS.clear()
+    yield runtime
+    lt._LAST_TICK_IN_PROCESS.clear()
+
+
+@pytest.fixture
+def spy_curator(monkeypatch):
+    """桩复盘器：记录是否真的跑了 + 可换报告。"""
+    calls = {"constructed": 0, "reflected": 0}
+    holder = {"report": ReflectionReport(profile_id="agent-a")}
+
+    class _SpyCurator:
+        def __init__(self, **kwargs):
+            calls["constructed"] += 1
+
+        async def reflect(self, **kwargs):
+            calls["reflected"] += 1
+            return holder["report"]
+
+    monkeypatch.setattr(cr, "CuratorReflector", _SpyCurator)
+    return {"calls": calls, "report": holder}
+
+
+async def _drive_one_cycle(adapter, *, skills_dir, timeout: float = 1.0) -> None:
+    """跑到点、跑完一轮、取消循环。"""
+    task = asyncio.create_task(
+        lt.run_learning_loop(
+            adapter=adapter,
+            chat_id="oc_fake_chat",
+            backend=MagicMock(spec=[]),  # 无 get_recent ⇒ SkillAutoCreator 跳过
+            skills_dir=skills_dir,
+            profile_id="agent-a",
+            interval_hours=INTERVAL_HOURS,
+        )
+    )
+    await asyncio.sleep(timeout)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+def _trace_lines(out: str) -> list:
+    return [ln for ln in out.splitlines() if "复盘留痕" in ln]
+
+
+class TestReviewOutcomeTrace:
+    """三态（+ 失败态）各留一次痕：可查的那半（DB 行）+ 可读的那半（一行字）。"""
+
+    @pytest.mark.asyncio
+    async def test_skipped_no_sessions_records_the_reason(
+        self, review_env, spy_curator, tmp_path, capsys
+    ):
+        """态一：无新会话 ⇒ 跳过，且**原因**落在留痕里。"""
+        _seed_due_clock(review_env)
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock()
+
+        await _drive_one_cycle(adapter, skills_dir=str(tmp_path))
+
+        assert spy_curator["calls"]["reflected"] == 0       # 没跑
+        assert adapter.send_message.await_count == 0        # 也没发
+
+        lines = _trace_lines(capsys.readouterr().out)
+        assert len(lines) == 1, lines
+        assert "outcome=skipped" in lines[0]
+        assert f"reason={lt.TRIGGER_NO_SESSIONS}" in lines[0]
+
+        row = _tick_rows(review_env)[-1]["detail"]
+        assert row["outcome"] == lt.OUTCOME_SKIPPED
+        assert row["reason"] == lt.TRIGGER_NO_SESSIONS
+        assert row["interval_hours"] == INTERVAL_HOURS
+
+    @pytest.mark.asyncio
+    async def test_skipped_below_threshold_reuses_the_existing_verdict(
+        self, review_env, spy_curator, tmp_path, capsys
+    ):
+        """跳过原因**复用** decide_review 的取值 —— 不另立一套判据。"""
+        _seed_due_clock(review_env)
+        _add_sessions(review_env, NEW_SESSION_THRESHOLD - 1, prefix="thin")
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock()
+
+        await _drive_one_cycle(adapter, skills_dir=str(tmp_path))
+
+        line = _trace_lines(capsys.readouterr().out)[0]
+        assert f"reason={lt.TRIGGER_BELOW_THRESHOLD}" in line, line
+        row = _tick_rows(review_env)[-1]["detail"]
+        assert row["reason"] == lt.TRIGGER_BELOW_THRESHOLD
+        assert row["new_sessions"] == NEW_SESSION_THRESHOLD - 1
+        assert row["threshold"] == NEW_SESSION_THRESHOLD
+
+    @pytest.mark.asyncio
+    async def test_no_insight_state_is_not_confused_with_a_failure(
+        self, review_env, spy_curator, tmp_path, capsys
+    ):
+        """态二：跑了但无实质产出 ⇒ no-insight（按设计沉默，不是故障）。"""
+        _seed_due_clock(review_env)
+        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="stats")
+        spy_curator["report"]["report"] = _stats_only_report()
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock()
+
+        await _drive_one_cycle(adapter, skills_dir=str(tmp_path))
+
+        assert spy_curator["calls"]["reflected"] == 1       # 真跑了
+        assert adapter.send_message.await_count == 0        # 但没发（设计如此）
+
+        line = _trace_lines(capsys.readouterr().out)[0]
+        assert "outcome=no-insight" in line, line
+        assert lt.OUTCOME_NOT_DELIVERED not in line
+
+        detail = _tick_rows(review_env)[-1]["detail"]
+        assert detail["outcome"] == lt.OUTCOME_NO_INSIGHT
+        assert detail["insights"] == 0
+        assert detail["new_sessions"] == NEW_SESSION_THRESHOLD
+
+    @pytest.mark.asyncio
+    async def test_insight_state_records_count_and_inbox_row(
+        self, review_env, spy_curator, tmp_path, capsys
+    ):
+        """态三：有见解 N 条 ⇒ 送出、结论入收件箱，条数与行号都留在痕里。"""
+        _seed_due_clock(review_env)
+        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="insight")
+        spy_curator["report"]["report"] = _insight_report()
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock()
+
+        await _drive_one_cycle(adapter, skills_dir=str(tmp_path))
+
+        assert adapter.send_message.await_count == 1        # 发出去了
+
+        line = _trace_lines(capsys.readouterr().out)[0]
+        assert "outcome=insight" in line, line
+        # 见解四条：技能 / 矛盾 / 过时 / 建议（统计行不算见解）
+        assert "insights=4" in line, line
+        assert "queued=" in line and "queued=(无)" not in line
+
+        detail = _tick_rows(review_env)[-1]["detail"]
+        assert detail["outcome"] == lt.OUTCOME_INSIGHT
+        assert detail["insights"] == 4
+        assert detail["conclusions"] == 3                   # 矛盾 / 过时 / 建议
+        queued_id = detail["queued_id"]
+        assert isinstance(queued_id, int) and queued_id > 0
+
+        # 「已回注」的物证：收件箱那一行可查，且仍在待回注状态
+        inbox = ri.lookup(queued_id)
+        assert inbox is not None and inbox["profile_id"] == "agent-a"
+        assert inbox["item_count"] == 3 and inbox["consumed_at"] is None
+        assert {it["kind"] for it in inbox["items"]} == {
+            "contradiction", "stale", "suggestion"
+        }
+
+    @pytest.mark.asyncio
+    async def test_not_delivered_state_is_the_one_that_looked_silent(
+        self, review_env, spy_curator, tmp_path, capsys
+    ):
+        """有见解但没送出去 ⇒ not-delivered —— 与「无见解」**分得开**。"""
+        _seed_due_clock(review_env)
+        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="broken")
+        spy_curator["report"]["report"] = _insight_report()
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock(side_effect=RuntimeError("飞书拒收"))
+
+        await _drive_one_cycle(adapter, skills_dir=str(tmp_path))
+
+        line = _trace_lines(capsys.readouterr().out)[0]
+        assert "outcome=not-delivered" in line, line
+        assert "飞书拒收" in line, line
+        # 这就是「故障」与「正常静默」必须能分开的原因
+        assert "outcome=no-insight" not in line
+
+        detail = _tick_rows(review_env)[-1]["detail"]
+        assert detail["outcome"] == lt.OUTCOME_NOT_DELIVERED
+        assert detail["insights"] == 4
+
+    @pytest.mark.asyncio
+    async def test_each_round_leaves_exactly_one_row(
+        self, review_env, spy_curator, tmp_path
+    ):
+        """一轮复盘 = 一行留痕：结果是**回填**进那一行，不是再写一行。"""
+        _seed_due_clock(review_env)
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock()
+
+        await _drive_one_cycle(adapter, skills_dir=str(tmp_path))
+
+        rows = _tick_rows(review_env)
+        assert len(rows) == 2, [r["detail"] for r in rows]   # 1 = 预置时钟 + 1 = 本轮
+        assert rows[-1]["detail"]["outcome"] == lt.OUTCOME_SKIPPED
+
+    def test_outcome_vocabulary_is_complete(self):
+        """三态 + 失败态，取值互不相同（查询 / 分流的前提）。"""
+        assert set(lt.REVIEW_OUTCOMES) == {
+            "skipped", "no-insight", "insight", "not-delivered",
+        }
+        assert len(set(lt.REVIEW_OUTCOMES)) == 4
+
+    def test_trace_survives_an_unwritable_clock_db(self, monkeypatch, capsys):
+        """库不可写时**可见的那一行仍然要打**（只在 DB 里留痕 = 没留痕）。"""
+        monkeypatch.setattr(lt, "RUNTIME_DB_PATH", "/nonexistent-dir/runtime.db")
+        lt._LAST_TICK_IN_PROCESS.clear()
+        row_id = lt.record_review_tick("agent-a", detail={"interval_hours": INTERVAL_HOURS})
+        assert row_id is None
+
+        line = lt.trace_review_outcome(
+            "agent-a", outcome=lt.OUTCOME_SKIPPED, row_id=row_id,
+            reason=lt.TRIGGER_NO_SESSIONS, new_sessions=0,
+        )
+        assert "outcome=skipped" in line and "复盘留痕" in line
+        assert "复盘留痕" in capsys.readouterr().out

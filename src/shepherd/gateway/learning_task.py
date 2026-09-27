@@ -14,6 +14,10 @@ Runs every LEARNING_INTERVAL_HOURS (default 6).  On each tick:
   3.5 Queue the **conclusion items** (contradiction / stale / suggestion) into the
       review-insight inbox — the agent itself reads them back into its context
       (``gateway/review_insight_inbox.py`` ⇒ ``run_feishu`` 注入通道 ⇒ Top N)
+  4. Leave an **outcome trace**: the tick row is amended with the outcome
+      (``skipped`` / ``no-insight`` / ``insight`` / ``not-delivered``) and one
+      human-readable line is printed — so「正常静默」与「有见解但没送出去」分得开
+      (``trace_review_outcome``)
 
 This is the "💡 学习复盘 · Learning Review" that users see.
 
@@ -60,6 +64,22 @@ RUNTIME_DB_PATH = os.path.expanduser(
 # 复用 learning_events（migrations/012_learning_loop.sql 已建）当持久化时钟：
 # 「上次复盘时间」本身就是一条事件，顺带留下可审计的复盘历史。
 REVIEW_CLOCK_EVENT = "reflection_run"
+
+# ── 一轮复盘的结果三态 · Outcome of one review tick ─────────────────────
+# 判据（docs/design/scheduling.md §1.3 第 2 条）：每次执行都落一次可查的留痕
+# （成功 / 失败 / 跳过 / 被取消都算），且至少有一处人类可读。
+#
+# 在此之前 tick 只记 ``{"interval_hours": 6}`` —— 于是「**正常静默**（没见解）」
+# 与「**故障**（有见解但没送出去）」在外部完全无法区分：两者都是「什么都没发」。
+OUTCOME_SKIPPED = "skipped"          # 触发判据不满足（原因见 TRIGGER_*）
+OUTCOME_NO_INSIGHT = "no-insight"    # 跑了，但无实质产出 ⇒ 按设计沉默
+OUTCOME_INSIGHT = "insight"          # 有见解，且已送出 / 已入收件箱供回注
+OUTCOME_NOT_DELIVERED = "not-delivered"  # 🔴 有见解但**没送出去** —— 这才是故障
+
+# 结果三态（含失败态）的取值集合 —— 供查询/测试引用，避免手写字面量
+REVIEW_OUTCOMES: tuple[str, ...] = (
+    OUTCOME_SKIPPED, OUTCOME_NO_INSIGHT, OUTCOME_INSIGHT, OUTCOME_NOT_DELIVERED,
+)
 
 # 进程内兜底时钟：DB 写失败时仍让时钟前进，避免 delay<=0 → 空转热循环
 _LAST_TICK_IN_PROCESS: dict[str, datetime] = {}
@@ -143,33 +163,153 @@ def load_last_review_at(profile_id: str) -> Optional[datetime]:
     return stored or remembered
 
 
-def record_review_tick(profile_id: str, *, detail: Optional[dict] = None) -> None:
+def record_review_tick(profile_id: str, *, detail: Optional[dict] = None) -> Optional[int]:
     """落一次「已到点」记录 · Persist the review clock tick.
 
     调用时机 = 每轮真的跑过（无论发不发消息）。写入失败不致命，但**进程内兜底
     时钟仍会前进** —— 否则下一轮 delay 又算成 0，会退化成空转热循环。
+
+    Returns:
+        这一行 ``learning_events`` 的 rowid（供 :func:`amend_review_tick` 稍后把
+        **结果三态**补进同一行）；库不可写时返回 ``None``。
     """
     _LAST_TICK_IN_PROCESS[profile_id] = datetime.now()
     if not os.path.isfile(RUNTIME_DB_PATH):
-        return
+        return None
     try:
         conn = _runtime_connect()
         try:
             _ensure_review_clock_schema(conn)
             # 时间戳**显式写入**，不依赖列默认值：老库的表可能没有 DEFAULT
             # （实测生产库 created_at TEXT 无默认 ⇒ 不显式写就落 NULL）。
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO learning_events"
                 "(event_type, profile_id, summary_json, created_at) "
                 "VALUES (?, ?, ?, datetime('now', 'localtime'))",
                 (REVIEW_CLOCK_EVENT, profile_id,
                  json.dumps(detail or {}, ensure_ascii=False)),
             )
+            row_id = cur.lastrowid
             conn.commit()
+            return int(row_id) if row_id is not None else None
         finally:
             conn.close()
     except Exception as exc:
         logger.warning("Learning clock: record failed: %s", exc)
+        return None
+
+
+def amend_review_tick(row_id: Optional[int], outcome: dict) -> bool:
+    """把**结果三态**补进那一轮的事件行 · Amend the tick row with its outcome.
+
+    tick 行在**干活之前**就落了（时钟先走，见 ``run_learning_loop`` 的 Step -0）——
+    那时结果还不知道。所以结果是**回填**进同一行的 ``summary_json``：一轮复盘
+    始终只有一行留痕，且这一行能回答「跑了没 / 跳过为什么 / 有见解几条」。
+
+    返回是否写入成功；失败只记日志（留痕的可见那一半由 ``print`` 保证）。
+    """
+    if not row_id:
+        return False
+    if not os.path.isfile(RUNTIME_DB_PATH):
+        return False
+    try:
+        conn = _runtime_connect()
+        try:
+            _ensure_review_clock_schema(conn)
+            row = conn.execute(
+                "SELECT summary_json FROM learning_events WHERE id = ?", (int(row_id),)
+            ).fetchone()
+            if row is None:
+                return False
+            try:
+                merged = json.loads(row["summary_json"] or "{}")
+                if not isinstance(merged, dict):
+                    merged = {}
+            except Exception:  # noqa: BLE001 - 旧行不是 JSON ⇒ 以新结果为准
+                merged = {}
+            merged.update({k: v for k, v in (outcome or {}).items() if v is not None})
+            conn.execute(
+                "UPDATE learning_events SET summary_json = ? WHERE id = ?",
+                (json.dumps(merged, ensure_ascii=False), int(row_id)),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Learning clock: outcome amend failed: %s", exc)
+        return False
+
+
+def trace_review_outcome(
+    profile_id: str,
+    *,
+    outcome: str,
+    row_id: Optional[int] = None,
+    reason: str = "",
+    new_sessions: int = 0,
+    insights: int = 0,
+    conclusions: int = 0,
+    queued_id: Optional[int] = None,
+    extra: Optional[dict] = None,
+) -> str:
+    """复盘一轮的**结果留痕**：先回填那一行事件（可查），再打一行给人看（可读）。
+
+    三态（+ 一个失败态）各留一行 —— 这正是本卡要区分的东西：
+
+    - ``skipped``       —— 触发判据不满足，``reason`` 复用 ``decide_review`` 的取值
+      （``no-new-sessions`` / ``below-threshold`` / ``throttled``），**不另立判据**
+    - ``no-insight``    —— 跑了，但无实质产出 ⇒ 按设计沉默（不是故障）
+    - ``insight``       —— 有见解 N 条，已送出、结论已入收件箱供回注
+    - ``not-delivered`` —— 🔴 有见解但没送出去（**故障**，与上面那条静默完全不同）
+
+    🔴 ``print`` 级而不是 ``logger.*``：本仓网关不调 ``logging.basicConfig``，
+    只靠 logger 的痕迹在生产（journald）看不见（团队约定见
+    ``shepherd/gateway/storm_fuse.py`` 的模块注释）。既有 ``logger.*`` 行逐字保留。
+
+    Returns:
+        实际打印的那一行（测试直接断言它，不必去抓 stdout）。
+    """
+    payload = {
+        "outcome": outcome,
+        "new_sessions": int(new_sessions),
+        "insights": int(insights),
+        "conclusions": int(conclusions),
+        "queued_id": queued_id,
+        "reason": reason or None,
+    }
+    payload.update(extra or {})
+    amend_review_tick(row_id, payload)
+
+    if outcome == OUTCOME_SKIPPED:
+        line = (
+            f"⏭️ [learning] 复盘留痕 · review trace — outcome=skipped reason={reason} "
+            f"new_sessions={int(new_sessions)} profile={profile_id} "
+            f"（这一轮不跑、不发 · skipped by design）"
+        )
+    elif outcome == OUTCOME_NO_INSIGHT:
+        line = (
+            f"💤 [learning] 复盘留痕 · review trace — outcome=no-insight "
+            f"new_sessions={int(new_sessions)} insights=0 profile={profile_id} "
+            f"（跑了但无实质产出 ⇒ 按设计沉默 · ran, nothing substantive ⇒ silent by design）"
+        )
+    elif outcome == OUTCOME_NOT_DELIVERED:
+        line = (
+            f"⚠️ [learning] 复盘留痕 · review trace — outcome=not-delivered "
+            f"new_sessions={int(new_sessions)} insights={int(insights)} "
+            f"profile={profile_id} error={reason or '(未知)'} "
+            f"（有见解但**没送出去** ⇒ 这是故障，不是静默 · produced but NOT delivered）"
+        )
+    else:
+        line = (
+            f"💡 [learning] 复盘留痕 · review trace — outcome=insight "
+            f"new_sessions={int(new_sessions)} insights={int(insights)} "
+            f"conclusions={int(conclusions)} "
+            f"queued={queued_id if queued_id else '(无)'} profile={profile_id} "
+            f"（已送出，结论已入收件箱供回注 · delivered, conclusions queued for re-injection）"
+        )
+    print(line, flush=True)
+    return line
 
 
 def seconds_until_due(
@@ -366,7 +506,7 @@ async def run_learning_loop(
             # ⚠️ 触发判定要用的「上次复盘时间」必须是**落库之前**的值：落库之后
             # 距离变成 0，判定会永远命中节流（throttled）。
             last_review_at = load_last_review_at(profile_id)
-            record_review_tick(
+            tick_row = record_review_tick(
                 profile_id, detail={"interval_hours": interval_hours}
             )
 
@@ -374,6 +514,12 @@ async def run_learning_loop(
             new_session_count = _count_new_sessions()
             if new_session_count == 0:
                 logger.info("Learning loop: no new sessions, skipping")
+                # 留痕（跳过态）—— reason 复用判据的取值集合，不另立一套判据
+                trace_review_outcome(
+                    profile_id, outcome=OUTCOME_SKIPPED, row_id=tick_row,
+                    reason=TRIGGER_NO_SESSIONS, new_sessions=0,
+                    extra={"interval_hours": interval_hours},
+                )
                 continue  # skip this cycle entirely
 
             # ── Step 0.5: 触发判据（有新会话 ≥ 阈值 且 距上次复盘 ≥ 一个 interval）
@@ -400,6 +546,19 @@ async def run_learning_loop(
                     decision.threshold,
                     elapsed_text,
                     profile_id,
+                )
+                # 留痕（跳过态）：带原因 —— 「没跑」也要能回答「为什么没跑」
+                trace_review_outcome(
+                    profile_id, outcome=OUTCOME_SKIPPED, row_id=tick_row,
+                    reason=decision.reason, new_sessions=decision.new_sessions,
+                    extra={
+                        "interval_hours": interval_hours,
+                        "threshold": decision.threshold,
+                        "since_last_review": (
+                            None if decision.seconds_since_last_review is None
+                            else round(float(decision.seconds_since_last_review))
+                        ),
+                    },
                 )
                 continue  # 触发判据不满足：不跑、不发
 
@@ -501,26 +660,32 @@ async def run_learning_loop(
             # 🔴 只放结论，不放指标（会话数 / 平均轮次是数字，不是结论）；一批条数
             #    有界，回注上限由入站侧决定 —— **超出部分不进上下文**。
             # 旁路：写失败只记日志，绝不影响复盘与消息主链路。
+            queued_id: Optional[int] = None
+            conclusion_count = 0
             if store_insights:
                 _conclusions = review_conclusion_items(curator_report)
                 if _conclusions:
+                    conclusion_count = len(_conclusions)
                     try:
                         from shepherd.gateway.review_insight_inbox import deliver
 
-                        _queued_id = deliver(
+                        _queued = deliver(
                             profile_id,
                             _conclusions,
                             source=_insight_source(curator_report),
                         )
-                        if _queued_id:
+                        if _queued:
+                            queued_id = int(_queued)
                             logger.info(
                                 "Review conclusions queued: %d items (row=%s) profile=%s",
-                                len(_conclusions), _queued_id, profile_id,
+                                len(_conclusions), _queued, profile_id,
                             )
                     except Exception as exc:
                         logger.warning("Review conclusion queue failed: %s", exc)
 
             # Only send if there's substantive output
+            delivered = False
+            send_error = ""
             if parts:
                 title = "💡 学习复盘 · Learning Review\n"
                 summary = title + "\n".join(parts)
@@ -529,13 +694,46 @@ async def run_learning_loop(
                 try:
                     await adapter.send_message(chat_id, summary)
                     logger.info("Learning summary sent to %s", chat_id[:16])
+                    delivered = True
                 except Exception as exc:
                     logger.warning("Learning summary send failed: %s", exc)
+                    send_error = f"{type(exc).__name__}: {exc}"
             else:
                 logger.info(
                     "Learning loop: no substantive output (stats only=%d, insights=%d), "
                     "skipping message",
                     len(stat_parts), len(insight_parts),
+                )
+
+            # ── Step 5: 结果留痕 · Outcome trace ────────────────────────
+            # 三态 + 一个失败态，各一行人类可读留痕（判据见模块顶部注释）：
+            #   skipped（判据不满足）/ no-insight（跑了但没料）/ insight（有料且已送）/
+            #   not-delivered（有料但没送出去 —— 这才是故障，与静默必须分得开）
+            if not parts:
+                trace_review_outcome(
+                    profile_id, outcome=OUTCOME_NO_INSIGHT, row_id=tick_row,
+                    new_sessions=new_session_count, insights=0,
+                    extra={"interval_hours": interval_hours,
+                           "stats": len(stat_parts)},
+                )
+            elif delivered:
+                trace_review_outcome(
+                    profile_id, outcome=OUTCOME_INSIGHT, row_id=tick_row,
+                    new_sessions=new_session_count,
+                    insights=len(insight_parts),
+                    conclusions=conclusion_count, queued_id=queued_id,
+                    extra={"interval_hours": interval_hours,
+                           "stats": len(stat_parts)},
+                )
+            else:
+                trace_review_outcome(
+                    profile_id, outcome=OUTCOME_NOT_DELIVERED, row_id=tick_row,
+                    reason=send_error or "(未知)",
+                    new_sessions=new_session_count,
+                    insights=len(insight_parts),
+                    conclusions=conclusion_count, queued_id=queued_id,
+                    extra={"interval_hours": interval_hours,
+                           "stats": len(stat_parts)},
                 )
 
         except asyncio.CancelledError:

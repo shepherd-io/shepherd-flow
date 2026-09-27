@@ -10,6 +10,9 @@ LLM 慢或挂住，**用户这一轮就被拖住**。
    会话这一段立即返回。宽限期是「快路径保序」的机制，**不是**等待刻印完成。
 2. 🔴 **失败降级** —— 刻印失败 / 超时 ⇒ **静默降级**（一行 WARNING + 返回
    ``None``），**绝不**因刻印问题中断或拖慢用户对话。
+3. 🔴 **取消留痕** —— 关停 / 取消 ⇒ 如实传播（``CancelledError`` 照旧上抛），
+   但**必须留下**一行可见痕迹：CPython 的 ``_cancel_all_tasks`` 对已取消的任务
+   不打任何日志 ⇒ 不留痕就等于「什么都没发生」（曾因此 6 天没被发现）。
 
 可单独关掉：``memory.imprint.enabled: false`` ⇒ 回到同步等待的旧路径
 （既有流程逐字不变）。
@@ -175,17 +178,40 @@ class ImprintDispatcher:
             if self.timeout_seconds and self.timeout_seconds > 0:
                 return await asyncio.wait_for(work(), timeout=self.timeout_seconds)
             return await work()
-        except asyncio.CancelledError:  # 关停 / 取消 ⇒ 如实传播
+        except asyncio.CancelledError:  # 关停 / 取消 ⇒ 如实传播（但**必须留痕**）
+            # 🔴 「被取消」必须看得见：CPython 的 ``_cancel_all_tasks`` 对**已取消**的任务
+            # 是 ``if task.cancelled(): continue`` —— 不调异常处理器、不打任何日志。
+            # 于是关停时被掐掉的刻印**完全静默**（曾因此 6 天没被发现：看不出
+            # 「没跑」是没料还是被取消）。
+            # ⚠️ print 级而不是 ``logger.*``：本仓网关不调 ``logging.basicConfig``，
+            # 只靠 logger 的痕迹在生产（journald）看不见 —— 团队约定见
+            # ``shepherd/gateway/storm_fuse.py`` 的模块注释。
+            print(
+                f"[imprint] {what}: 被取消 · cancelled — 宿主循环关闭 / 关停，"
+                f"本轮**未产出**（既非成功也非失败）",
+                flush=True,
+            )
             raise
         except (asyncio.TimeoutError, TimeoutError):
             logger.warning(
                 "[imprint] %s 超时（>%.0fs）⇒ 静默降级，会话不受影响",
                 what, self.timeout_seconds,
             )
+            # 可见留痕：降级 ≠ 没发生（logger 那一行在生产 journald 里看不见）
+            print(
+                f"[imprint] {what}: 超时（>{self.timeout_seconds:.0f}s）⇒ 静默降级 — "
+                f"本轮**未产出**（非成功 · timeout, degraded）",
+                flush=True,
+            )
             return None
         except Exception as exc:  # noqa: BLE001 - 刻印问题绝不掀翻会话
             logger.warning(
                 "[imprint] %s 失败 ⇒ 静默降级，会话不受影响: %s", what, exc
+            )
+            print(
+                f"[imprint] {what}: 失败 ⇒ 静默降级 — 本轮**未产出**"
+                f"（非成功 · failed: {type(exc).__name__}: {exc}）",
+                flush=True,
             )
             return None
 

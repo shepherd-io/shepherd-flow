@@ -234,6 +234,85 @@ class TestDispatcher:
         assert d2.grace_seconds == DEFAULT_GRACE_SECONDS
 
 
+class TestCancellationLeavesTrace:
+    """🔴 关停 / 取消 **必须留痕** —— 原本「被取消」是完全静默的。
+
+    这里刻意用**独立的宿主循环**（``asyncio.run``）：既有用例全部跑在活着的
+    测试循环里（pytest-asyncio），永远走不到「循环收尾时掐掉在跑的任务」那一步
+    —— 而这正是缺陷上线的最后一环。``asyncio.run`` 返回时，CPython 的
+    ``_cancel_all_tasks`` 会取消仍 pending 的任务：对**已取消**的任务它只做
+    ``if task.cancelled(): continue``，不调异常处理器、不打任何日志。
+    """
+
+    def test_cancelled_background_imprint_leaves_a_visible_trace(self, capsys):
+        """宽限期后未完成 ⇒ 转后台；宿主循环关闭 ⇒ 至少一行可见留痕。"""
+        async def _main():
+            d = ImprintDispatcher(grace_seconds=0.01, timeout_seconds=30.0)
+            started = asyncio.Event()
+
+            async def _slow():
+                started.set()
+                await asyncio.sleep(30)  # 远没跑完
+                return "never"
+
+            assert await d.run(_slow, what="slow-imprint") is None
+            assert d.pending_background() == 1, "本该转后台继续"
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            # 宿主循环随后关闭 —— **不显式 cancel**，交给运行时（与生产同一条路）
+
+        asyncio.run(_main())
+
+        out = capsys.readouterr().out
+        assert "slow-imprint" in out, f"取消没留痕：{out!r}"
+        assert "被取消" in out and "cancelled" in out, f"没说清是「取消」：{out!r}"
+        # 必须与「成功 / 失败」区分开：取消是第三种结局
+        assert "既非成功也非失败" in out, out
+
+    def test_loop_shutdown_trace_is_not_mistaken_for_success(self, capsys):
+        """取消留痕不得冒充成功：同一行里没有成功/失败字样。"""
+        async def _main():
+            d = ImprintDispatcher(grace_seconds=0.01, timeout_seconds=30.0)
+
+            async def _slow():
+                await asyncio.sleep(30)
+
+            await d.run(_slow, what="cancelled-imprint")
+
+        asyncio.run(_main())
+
+        lines = [ln for ln in capsys.readouterr().out.splitlines()
+                 if "cancelled-imprint" in ln]
+        assert lines, "取消那一行没有打出来"
+        trace = "\n".join(lines)
+        assert "被取消" in trace
+        assert "⇒ 静默降级" not in trace and "失败 ⇒" not in trace, trace
+
+
+class TestDegradationLeavesTrace:
+    """失败 / 超时（静默降级）同样要有一行人看得到的痕迹。"""
+
+    async def test_timeout_leaves_a_visible_trace(self, capsys):
+        d = ImprintDispatcher(grace_seconds=1.0, timeout_seconds=0.05)
+
+        async def hang():
+            await asyncio.sleep(5)
+
+        assert await d.run(hang, what="slow-timeout") is None
+        out = capsys.readouterr().out
+        assert "slow-timeout" in out and "超时" in out and "未产出" in out, out
+
+    async def test_failure_leaves_a_visible_trace(self, capsys):
+        d = ImprintDispatcher(grace_seconds=1.0)
+
+        async def boom():
+            raise RuntimeError("刻印挂了")
+
+        assert await d.run(boom, what="broken-imprint") is None
+        out = capsys.readouterr().out
+        assert "broken-imprint" in out and "失败" in out, out
+        assert "RuntimeError" in out and "刻印挂了" in out, out
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 管线级：两出口隔离 / 只产候选 / 会话不被阻塞
 # ══════════════════════════════════════════════════════════════════════
