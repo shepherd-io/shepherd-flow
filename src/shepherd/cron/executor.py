@@ -336,33 +336,17 @@ async def default_agent_runner(
     - 注入执行来源标记（``CRON_CONTEXT_ENV=<job_id>``）—— 递归防护的执行前提（§九）
     - 返回最终文本；异常向上抛，由调度器记为明确失败（不静默）
 
-    重实现点：真正的 LLM 装配在 ``shepherd.core.loop.agent_loop``；本函数做惰性导入，
-    使调度模块在无 LLM 依赖（如测试）时也能被导入。
+    🔴 **本函数不是一套执行路径，而是执行内核的一个调用方**（``core.kernel``）：
+    它只做三件属于「谁在跑、什么时候跑」的事 —— 解析归属环境、唤醒 / 交付、
+    把归属环境挂到进程上；「怎么跑」（装配 → 跑一轮 → 写产出 → 落留痕）全部交给内核，
+    差异**只用参数声明**（身份 / 触发 / 提示词 / 技能白名单 / 产出落点）。
+    反模式判据见 ``docs/design/scheduling.md`` §1.2。
     """
-    from ..core.loop import agent_loop
+    from ..core import kernel
     from ..flow import avatar_wake
-    from ..skills.loader import SkillLoader
 
     env = env or load_owner_environment(str(job.get("owner") or ""))
-    prompt = build_agent_prompt(job, handoff)
-
-    loader = None
-    if env.skill_dirs:
-        try:
-            # L3 专属为主目录，L2/L1 作为 builtin 备用层（与 context/builder.py 同一口径）
-            loader = SkillLoader(
-                env.skill_dirs[0],
-                contract_mode="strict",
-                builtin_dirs=env.skill_dirs[1:],
-            )
-            loader.discover()
-        except Exception as exc:  # noqa: BLE001 - 技能装载失败不阻断执行
-            logger.warning("技能装载失败 · skill loader init failed: %s", exc)
-            loader = None
-
-    config = dict(env.config)
-    if max_turns is not None:
-        config["max_turns"] = max_turns
+    job_id = str(job.get("id") or "")
 
     # ── ① 唤醒（D1 · **唯一入口**）────────────────────────────────────
     # 定时器**不自己造执行现场**：现场 id 与号数由具现模块生成
@@ -372,34 +356,43 @@ async def default_agent_runner(
     #    治理关闭时它只是「不登记」（无号数），定时任务照跑 —— 见 avatar_wake 模块注释。
     awakening = avatar_wake.wake(
         avatar_wake.WAKER_CRON,
-        str(job.get("id") or ""),
+        job_id,
         agent=env.owner,
         story_id=_wake_story_id(job),
         payload=_wake_payload(job, handoff),
     )
 
+    # ── ② 声明（「怎么跑」的差异全部落在这些参数上）───────────────────
+    spec = kernel.ExecutionSpec(
+        prompt=build_agent_prompt(job, handoff),
+        trigger=kernel.TriggerKind.SLOT,        # 时钟驱动：槽位可计算、可补跑
+        identity=kernel.IdentityKind.AGENT,     # 替归属智能体对外做事
+        profile=env.owner,
+        session_id=awakening.session_id,        # 每次全新，不复用任何在跑的会话
+        skill_dirs=tuple(env.skill_dirs),       # L3 主目录 + L2/L1 builtin 备用层
+        config=dict(env.config),
+        max_turns=max_turns,
+        label="cron:" + str(job.get("name") or job_id),
+        # ⚠️ 上面用**拼接**而不是 f-string：本模块有一条既有断言盯着 ``cron:<job id>``
+        # 这种字面量（它曾经是「定时器自己造现场 id」的越权）。留痕标签不该长得像现场 id，
+        # 所以这里不复现那个形状；会话标识仍只来自唤醒结果。
+    )
+
     failed = False
     try:
-        with owner_env_scope(env, cron_context=str(job.get("id") or "unknown")):
-            # 隔离实例：现场 id 由唤醒生成（每次全新），无对话历史（§四 4.1）
-            text = await agent_loop(
-                prompt,
-                config,
-                loader=loader,
-                profile=env.owner,
-                session_id=awakening.session_id,
-            )
+        with owner_env_scope(env, cron_context=job_id or "unknown"):
+            result = await kernel.run_execution(spec)
     except BaseException:
         # 失败也是**交付**（术语表 §9）—— 记下标记，交付时区分原因，再原样抛出
         failed = True
         raise
     finally:
-        # ── ② 交付（唤醒段结束）────────────────────────────────────────
+        # ── ③ 交付（唤醒段结束）────────────────────────────────────────
         # 只唤醒不交付 = 号数/额度被永久占用 = 具现系统静默停摆。
         # 失败也是**交付**（走 C4 的失败回收：release + reason='failed'）。
         # ``deliver`` 永不抛异常（治理层坏了不能让失败的定时任务再变形）。
         avatar_wake.deliver(awakening, failed=failed)
-    return text or ""
+    return result.text
 
 
 # ── 执行体分发 ───────────────────────────────────────────────

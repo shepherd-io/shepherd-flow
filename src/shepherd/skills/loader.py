@@ -20,7 +20,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 
@@ -363,6 +363,21 @@ class SkillLoader:
             self._skills.values(),
             key=lambda s: (s.shepherd_category, s.name),
         )
+
+    def restrict_to(self, names: Sequence[str]) -> "SkillLoader":
+        """收窄为**技能白名单** · Narrow the loader to a name whitelist.
+
+        用于按职责装配能力面（``core/kernel`` 的「技能白名单」维度）：发现与契约校验
+        照常走完，之后把未列名的技能摘掉 —— **未列名 = 不可见**，而不是「列名才加装」，
+        于是「本职责能用哪些技能」在装配处一眼可读。
+
+        名单里的名字**不要求**存在：多写一个不存在的名字只意味着它没有生效，
+        不该让整条职责装配失败（技能是能力面，不是身份）。
+        """
+        keep = {str(n) for n in names}
+        self._skills = {k: v for k, v in self._skills.items() if k in keep}
+        self._catalog = {k: v for k, v in self._catalog.items() if k in keep}
+        return self
 
     @property
     def last_validation(self) -> ValidationReport | None:

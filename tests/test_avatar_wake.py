@@ -30,6 +30,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from shepherd.core import kernel as _kernel
 from shepherd.cron import executor as _executor
 from shepherd.flow import avatar as AV
 from shepherd.flow import avatar_lifecycle as AL
@@ -41,6 +42,7 @@ from shepherd.migration_runner import MigrationRunner
 FRAMEWORK_ROOT = Path(AV.__file__).resolve().parents[3]
 MIGRATIONS_DIR = str(FRAMEWORK_ROOT / "src" / "shepherd" / "migrations")
 EXECUTOR_PY = Path(_executor.__file__)
+KERNEL_PY = Path(_kernel.__file__)
 WAKE_PY = Path(W.__file__)
 
 HOST = "agent-a"
@@ -202,13 +204,30 @@ class TestCriterion1CronPathReallyWakes:
         """⭐ 传给 ``agent_loop`` 的 ``session_id`` **来自唤醒结果**（AST 级）.
 
         三种坏形态都会被这一条挡住：写字面量、拼 f-string、调用方自己造 id。
+
+        **契约变更（卡片：执行内核统一）**：模型那一轮已收敛到执行内核（``core/kernel.py``），
+        ``agent_loop`` 的调用点从本模块搬进内核 ⇒ 断言由一跳改为**两跳**：
+        ① 本模块把「唤醒结果的 ``.session_id``」原样**声明**进 ``ExecutionSpec``；
+        ② 内核把「装配结果的 ``.session_id``」交给 ``agent_loop``
+           （``assemble`` 由 ``spec.session_id`` 填它，另有内核用例钉住这条装配）。
+        两跳合起来仍等价于「交给模型的现场 id 来自唤醒」；且**没有任何一跳**接受字面量 /
+        f-string / 自己现造的 id —— 三种坏形态要在两处同时成立才可能漏网。
         """
-        value = _kwarg_value(EXECUTOR_PY, "default_agent_runner", "agent_loop", "session_id")
-        assert value is not None, "agent_loop 调用里没有 session_id 关键字实参"
-        assert isinstance(value, ast.Attribute) and value.attr == "session_id", (
-            f"session_id 必须是「唤醒结果的 .session_id」，实际是 {ast.dump(value)}"
+        declared = _kwarg_value(
+            EXECUTOR_PY, "default_agent_runner", "ExecutionSpec", "session_id"
         )
-        assert not isinstance(value, ast.JoinedStr)
+        assert declared is not None, "声明里没有 session_id 参数"
+        assert isinstance(declared, ast.Attribute) and declared.attr == "session_id", (
+            f"session_id 必须是「唤醒结果的 .session_id」，实际是 {ast.dump(declared)}"
+        )
+        assert not isinstance(declared, ast.JoinedStr)
+
+        handed = _kwarg_value(KERNEL_PY, "_agent_loop_runner", "agent_loop", "session_id")
+        assert handed is not None, "内核调用 agent_loop 时没有 session_id 关键字实参"
+        assert isinstance(handed, ast.Attribute) and handed.attr == "session_id", (
+            f"内核必须把「装配结果的 .session_id」交给模型，实际是 {ast.dump(handed)}"
+        )
+        assert not isinstance(handed, ast.JoinedStr)
 
     def test_deliver_is_the_matching_half_of_wake(self):
         """只唤醒不交付 = 额度永久泄漏 → 交付调用点同样必须有断言盯着."""

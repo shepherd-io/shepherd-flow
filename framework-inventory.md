@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-09-27 14:00 | 模块 17 | 工具 31 | 技能 34
+> 生成时间：2026-09-27 15:01 | 模块 17 | 工具 31 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -23,8 +23,9 @@
 - context/skill_index.py: `SkillIndexEntry`、`SkillIndexBuilder`
 
 ### core — Core orchestration logic.
+- core/kernel.py: `TriggerKind`、`IdentityKind`、`KernelRefused`、`PersonaRequired`、`ExecutionSpec`、`ExecutionResult`、`AssembledRound`、`build_skill_loader`、`build_tool_registry`、`validate_spec`、`assemble`、`write_output`、`result_preview`、`format_run_trace`、`status_for_exception`、`run_execution`
 - core/llm.py: `LLMError`、`LLM`
-- core/loop.py: `resolve_max_turns`、`set_locale`、`reminder_text`、`steer_channel_note`、`format_steer`、`is_steer_marker_text`、`last_interrupt_reason`、`last_exit_reason`、`set_progress_hook`、`agent_loop`、`agent_loop_with_audit`
+- core/loop.py: `build_registry`、`resolve_max_turns`、`set_locale`、`reminder_text`、`steer_channel_note`、`format_steer`、`is_steer_marker_text`、`last_interrupt_reason`、`last_exit_reason`、`set_progress_hook`、`agent_loop`、`agent_loop_with_audit`
 
 ### cron — Cron module — scheduled job system and synchronous delegation.
 - cron/delegate.py: `DelegationError`、`DelegationTimeout`、`DelegationBlocked`、`DelegateResult`、`delegate_task`

@@ -114,6 +114,16 @@ def _build_registry() -> ToolRegistry:
     return registry
 
 
+def build_registry() -> ToolRegistry:
+    """公共入口：构建带内置工具的注册表 · Public entry to the built-in registry.
+
+    ``_build_registry`` 是循环内部的名字；执行内核（``core/kernel``）装配
+    「工具白名单」时需要从**同一个真源**取全量工具，故给出这一层薄别名 ——
+    避免内核自己去拼一份工具清单（那就会有两份真源，白名单收窄的对象会漂移）。
+    """
+    return _build_registry()
+
+
 def resolve_max_turns(config: dict[str, Any]) -> int:
     """解析生效的单会话最大轮次 · Resolve the effective max turns.
 

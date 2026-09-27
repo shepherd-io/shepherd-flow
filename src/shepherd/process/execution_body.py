@@ -661,29 +661,34 @@ def session_id_for(ctx: BodyContext) -> str:
 async def agent_turn_driver(ctx: BodyContext) -> dict:
     """内置驱动器：用**只读人格**跑一次真 agent 轮次（无对话历史）。
 
-    人格落点 = ``AgentContext.system_parts[0]`` —— 与网关装配上下文时的 Zone 1
+    🔴 **本驱动器不是一套执行路径，而是执行内核的一个调用方**（``core.kernel``）：
+    「装配 → 跑一轮 → 写产出 → 落留痕」全部在内核里，本函数只**声明参数** ——
+    身份 = 框架功课（人格只读，不假借某个智能体对外说话）、触发 = 槽位
+    （时钟驱动，停机期间到点的槽位可计算、可补跑）、产出 = 本函数返回的结构化结果。
+    反模式判据见 ``docs/design/scheduling.md`` §1.2。
+
+    人格落点由内核放在 ``AgentContext.system_parts`` —— 与网关装配上下文时的 Zone 1
     「你是谁」同一位置、同一机制（``context/builder.py``）。执行体不另造一套
     system prompt 拼装，避免两处人格口径漂移。
     """
-    from ..context.builder import AgentContext
-    from ..core.loop import agent_loop
+    from ..core import kernel
 
-    persona_ctx = AgentContext()
-    persona_ctx.system_parts.append(ctx.persona.text)
-
-    cfg = ctx.identity.config or {}
-    text = await agent_loop(
-        ctx.config.task,
-        dict(cfg),
+    spec = kernel.ExecutionSpec(
+        prompt=ctx.config.task,
+        trigger=kernel.TriggerKind.SLOT,
+        identity=kernel.IdentityKind.DUTY,
         profile=ctx.identity.profile,
         session_id=session_id_for(ctx),
-        ctx=persona_ctx,
+        persona=ctx.persona.text,
+        config=dict(ctx.identity.config or {}),
+        label=f"body:{ctx.config.name}",
     )
+    result = await kernel.run_execution(spec)
     return {
         "status": "ok",
         "driver": "agent-turn",
-        "output": (text or "")[:1000],
-        "chars": len(text or ""),
+        "output": result.text[:1000],
+        "chars": result.chars,
     }
 
 

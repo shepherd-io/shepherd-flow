@@ -13,7 +13,7 @@ import difflib
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 # How close a requested name must be to a registered one before we suggest it.
 # 0.5 is deliberately loose: a typo like ``cron_tool`` → ``cron`` should be
@@ -356,6 +356,20 @@ class ToolRegistry:
             "the user you cannot complete it with the tools you have."
         )
         return "\n".join(lines)
+
+    def restrict_to(self, names: Sequence[str]) -> "ToolRegistry":
+        """收窄为**工具白名单** · Narrow the registry to a name whitelist.
+
+        用于按职责装配能力面（``core/kernel`` 的「工具白名单」维度）：**未列名 = 不可见**
+        —— ``get_schemas`` / ``execute`` 都只看 ``_tools``，于是「本职责能碰哪些工具」
+        在装配处一眼可读，而不是靠调用点自觉。
+
+        名单里的名字**不要求**存在（多写一个不存在的名字只是不生效），理由同
+        :meth:`shepherd.skills.loader.SkillLoader.restrict_to`。
+        """
+        keep = {str(n) for n in names}
+        self._tools = {k: v for k, v in self._tools.items() if k in keep}
+        return self
 
     async def execute(self, name: str, params: dict[str, Any]) -> str:
         """Run a tool's handler and return its result string.
