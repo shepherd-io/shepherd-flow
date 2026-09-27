@@ -426,7 +426,10 @@ def test_no_versioned_migration_added_by_c1(env):
     （flow.db 既有表皆如此；避免与 A 系列 / 其他 worker 撞 migrations 文件）。"""
     migration_files = sorted(p.name for p in Path(MIGRATIONS_DIR).glob("*.sql"))
     assert not any("avatar" in n for n in migration_files)
-    assert migration_files[-1].startswith("019")
+    # C1 落地时最高版本是 019。后续批次会继续新增（020 执行体槽位、021…），
+    # 所以这里只钉「C1 没插队新增迁移」（上面那条）与「序号仍在递增、不倒退」，
+    # **不再钉死当时的最高水位** —— 钉死水位会让每一次合法的新迁移都变成别人的回归。
+    assert int(migration_files[-1].split("_", 1)[0]) >= 19
 
     # ensure_schema 幂等：重复调用不报错、不重复建表
     flow_db.ensure_schema()

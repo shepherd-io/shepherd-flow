@@ -768,6 +768,33 @@ def _emit(lines: list[str]) -> None:
         print(line, flush=True)
 
 
+def cycle_lines(name: str, outcome: dict) -> list[str]:
+    """一个周期的人类可读留痕 · Human-readable trace of one cycle.
+
+    排班一行（本轮该跑几个槽位 / 欠了几轮 / 放弃了几轮）＋ **每个槽位一行**
+    （成功 / 失败 / 补跑都算，含被取消）。为什么必须有：``docs/design/scheduling.md``
+    §1.3 的一致性检查第 2 条 —— 「每次执行都落一次可查的留痕，且至少有一处人类可读」。
+    只有槽位表、日志里一个字都没有，等于观测性缺失（§1.2 列的就是这个病）。
+
+    长活进程（``run`` 不带 ``--once``）的每个周期都经这里留痕；``startup_lines``
+    回答「我是谁、以谁的身份、多久跑一次」，本函数回答「这一轮到底跑了什么」。
+    """
+    lines = [
+        f"🪶 [body] {name} 排班 · schedule — reason={outcome.get('reason')} "
+        f"due={outcome.get('due', 0)} slots={len(outcome.get('results') or [])} "
+        f"missed={outcome.get('missed', 0)} dropped={outcome.get('dropped', 0)} "
+        f"next_due_at={outcome.get('next_due_at')}"
+    ]
+    for result in outcome.get("results") or []:
+        status = result.get("status") or "?"
+        detail = str(result.get("reason") or "")[:200]
+        lines.append(
+            f"🪶 [body] {name} 槽位 · slot {result.get('slot_at')} → {status}"
+            + (f" — {detail}" if detail else "")
+        )
+    return lines
+
+
 # ═══════════════════════════════════════════════════════════
 # 一轮 / 一个循环 · One cycle & the process loop
 # ═══════════════════════════════════════════════════════════
@@ -855,6 +882,7 @@ async def run_body_cycle(
         "body": name,
         "profile": cfg.profile,
         "reason": plan.reason,
+        "due": plan.due,
         "ran": len(results),
         "missed": plan.missed,
         "dropped": plan.dropped,
@@ -918,6 +946,9 @@ async def run_body_loop(
         )
         cycles += 1
         runs.append(outcome)
+        # 每个周期都留痕（人类可读）：长活进程的 `run` 否则只有槽位表、
+        # journal 里一个字都没有 —— 「跑了什么 / 欠了几轮 / 放弃了几轮」不可见。
+        _emit(cycle_lines(name, outcome))
         if outcome.get("status") != "ok":
             break
         if once or (max_cycles is not None and cycles >= int(max_cycles)):

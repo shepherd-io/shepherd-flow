@@ -1133,3 +1133,83 @@ class TestPostLoopGuardExitExclusion:
 
         assert _RETRY_TRIGGERING_REPLY in results[0]["response"]
         assert len(calls) == 1
+
+
+# ═══════════════════════════════════════════════════════
+# 刻印职责移交（独立执行体）· Imprint duty handover
+# ═══════════════════════════════════════════════════════
+
+class TestImprintHandover:
+    """职责任务移交后，网关内那一侧必须**不再跑同一件事**（设计 §6.3「与网关解耦」）。
+
+    两处并行 = 两套排班各写一份状态。判据是**刻印那一段有没有被调到**
+    （``memory_gate.extract`` 的调用点），不是「函数存在」；并配一条**对偶**断言：
+    未移交时既有路径照跑 —— 否则自查写成恒真也能过。
+
+    ⚠️ 驱动必须是**落库的会话**（``SessionManager(db_path=...)`` ＋ 预置两轮消息）：
+    既有刻印路径自己有一道 ``len(messages) >= 2`` 的门槛，纯内存 ``SessionManager()``
+    下 ``load_messages()`` 恒为 ``[]`` ⇒ 「未移交 ⇒ 照跑」永远不成立，对偶断言会
+    **假通过**（它验证的是那道门槛，不是这次移交自查）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_imprint_steps_aside_when_handed_over_and_runs_when_not(
+        self, full_mock_adapter, router_db, tmp_path, capsys
+    ):
+        extracted: list = []
+
+        class _Gate:
+            async def extract(self, **kwargs):
+                extracted.append(kwargs["session_id"])
+                return None
+
+        def _loader(handed_over: bool):
+            def _load(profile_id):
+                return {
+                    "model": {"default": "test"},
+                    "deployment": {
+                        "execution_bodies": {"imprint": {"enabled": handed_over}}
+                    },
+                }
+            return _load
+
+        async def _drive(handed_over: bool, message_id: str, db_path: str) -> None:
+            full_mock_adapter.extract_message = AsyncMock(
+                return_value=make_msg(message_id=message_id)
+            )
+            router = AgentRouter(
+                mode="shared", db_path=router_db,
+                profile_names=["agent-a"], default_profile="agent-a",
+            )
+
+            # 落库会话 ＋ 预置两轮消息：刻印那一段才有它的**既有**门槛可过。
+            sm = SessionManager(db_path=db_path)
+            sm.ensure_schema()
+            session_id = sm.get_or_create(
+                user_id="ou_user1", chat_id="oc_chat1", chat_type="dm"
+            )
+            sm.save_message(session_id, "user", "hi")
+            sm.save_message(session_id, "assistant", "hello")
+
+            async def fake_agent(user_message, config, **kwargs):
+                return "OK"
+
+            core = GatewayCore(
+                adapter=full_mock_adapter,
+                router=router,
+                delivery=DeliveryEngine(),
+                session_manager=sm,
+                context_assembler=ContextAssembler(),
+                agent_fn=fake_agent,
+                profile_config_loader=_loader(handed_over),
+                memory_gate=_Gate(),
+            )
+            await core.process({"event": {"message": {"message_id": message_id}}})
+
+        # 每次驱动各用各的库：两条断言互不依赖（不靠上一条留下状态）。
+        await _drive(True, "msg_handover", str(tmp_path / "handover.db"))
+        assert extracted == [], "刻印已移交 ⇒ 网关这一侧不得再跑同一件事"
+        assert "handed over" in capsys.readouterr().out, "让路必须看得见（print 级）"
+
+        await _drive(False, "msg_kept", str(tmp_path / "kept.db"))
+        assert extracted, "未移交 ⇒ 既有刻印路径照跑（证明自查没误伤）"

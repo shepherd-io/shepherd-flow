@@ -1,0 +1,42 @@
+[Unit]
+Description=Shepherd execution body (%i) — framework-SOUL body · independent process, slot schedule, catch-up
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# %i = 执行体名（imprint / review）—— 与框架 SOUL 名、配置键名**同一个名字**
+#      （docs/design/learning-loop.md §6.3：不做映射表，否则三者会悄悄漂移）
+#
+# ⚠️ ExecStart 的第一个参数（要执行的程序）**不能是变量**（systemd.service(5)），
+#    所以解释器解析放在启动器脚本里 —— 不要再改回
+#    `ExecStart=${SHEPHERD_BODY_PYTHON} -m ...`，那会被 systemd 拒绝执行。
+#
+# 部署私有项一律来自**机器本地**文件，不入仓库：
+#   ~/.shepherd/shared.env          模型/凭据（与网关同一个）
+#   ~/.shepherd/body-%i.env         SHEPHERD_PROFILE=<归属 profile>
+#                                   SHEPHERD_BODY_PYTHON=<可编辑安装本仓库的解释器>
+# 缺省 / 文件不存在 ⇒ 执行体**明确报错退出**（不静默降级成「跑过了」）。
+EnvironmentFile=-%h/.shepherd/shared.env
+EnvironmentFile=-%h/.shepherd/body-%i.env
+ExecStart=%h/shepherd-flow/deploy/systemd/shepherd-body-launch run %i
+WorkingDirectory=%h/shepherd-flow
+
+# 排班时钟在库里（execution_body_slots）：重启**不丢**排班，停机期间的槽位按
+# catch_up_max 补跑。故重启策略与网关同款（长活 + 退避 + 到点即续）。
+Restart=always
+RestartSec=30
+RestartMaxDelaySec=300
+RestartSteps=5
+# ⛔ 退出码 2（环境问题：profile 不存在 / 框架 SOUL 缺失 / 解释器不可用）、
+#    3（执行体没开）都是**永久性配置问题** —— 有人得去改配置，重试一万次也一样。
+#    不拦的话「开关没打开」会变成每 30s 一次的退避重启环（日志刷屏 + 毫无意义）。
+RestartPreventExitStatus=2 3
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=120
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -2525,7 +2525,22 @@ class GatewayCore:
                 )
             return summary
 
-        if self._memory_gate or self._skill_candidates is not None:
+        # ── 刻印：职责移交自查（缺省关闭 ⇒ 既有行为逐字不变）───────────────
+        # 刻印已改为**独立执行体**时（``deployment.execution_bodies.imprint.enabled``），
+        # 网关这一侧**不跑同一件事**：两处并行 = 两套排班各写一份状态
+        # （docs/design/learning-loop.md §6.3「与网关解耦」）。
+        # 缺省（未配 / 读不到 / 自查失败）一律 False ⇒ 既有路径逐字不变。
+        if self._imprint_handed_over(
+            feedback_profile_id, fallback=(profiles[0] if profiles else "")
+        ):
+            # ⚠️ print 级而不是 ``logger.*``：本仓网关不调 ``logging.basicConfig``，
+            # 只靠 logger 的痕迹在生产（journald）看不见。「谁没跑」必须看得见。
+            print(
+                "[imprint] 刻印已移交独立执行体，网关这一侧不跑 · duty handed over "
+                "to an independent execution body — not running here",
+                flush=True,
+            )
+        elif self._memory_gate or self._skill_candidates is not None:
             if self._imprint_dispatcher is not None:
                 # 🔴 绝不阻塞会话：宽限期内同步，超出转后台（失败静默降级）。
                 gate_summary = await self._imprint_dispatcher.run(_imprint, what="imprint")
@@ -3124,6 +3139,47 @@ class GatewayCore:
             from shepherd.config_loader import load_profile_config
             loader = load_profile_config
         return loader(profile_id)
+
+    def _imprint_handed_over(self, profile_id: str, *, fallback: str = "") -> bool:
+        """刻印职责是否已移交独立执行体 · Has the imprint duty been handed over?
+
+        网关侧自查（与 ``learning_task`` 复盘侧同一判据、同一实现
+        ``process.execution_body.adopted_by_independent_body``）：命中 ⇒ 本进程
+        **不跑**刻印，由独立执行体按槽位承担（两处并行 = 两套排班各写一份状态）。
+
+        四条纪律：
+        1. 读配置走**网关自己的** loader（不新辟配置入口）；
+        2. **profile 必须先落到一个非空值**：会话行的 ``profile_id`` 在**首条消息**
+           时可能还没回填（``update_session_profile`` 是对既有行的 UPDATE，行还没
+           落库就是空转）⇒ 用本轮**实际路由到的** profile 兜底。拿不到落到空串时
+           自查恒为 ``False`` —— 那就是**最危险**的形态：网关照旧跑刻印，与独立
+           执行体并行，而现场一声不响（卡片要求「同一职责没有并行运行」正是要堵死
+           这条）。故不靠 ``$SHEPHERD_PROFILE`` 的环境兜底当唯一退路。
+        3. 缺省 / 读不到 / 未知执行体 / 自查异常 ⇒ ``False``（宁可不接管，
+           绝不因为一个自查把既有路径改掉）；
+        4. 开关是**部署级**的（``deployment.execution_bodies.imprint.enabled``），
+           改它需要重启网关才生效 —— 与独立执行体的部署单元同一时机。
+
+        ``fallback`` = 兜底归属（调用点传本轮路由到的 profile）。判据按**归属**
+        成立；本部署是「一网关一 profile」（systemd 每 profile 一个进程），故一轮
+        入站只有一个归属 profile。
+        """
+        try:
+            target = (profile_id or fallback or "").strip()
+            config = (
+                self._config_loader(target) if (self._config_loader and target) else None
+            )
+            from ..process.execution_body import (
+                BODY_IMPRINT,
+                adopted_by_independent_body,
+            )
+
+            return adopted_by_independent_body(
+                BODY_IMPRINT, config=config, profile=target or None
+            )
+        except Exception as exc:  # noqa: BLE001 - 自查失败不得影响既有路径
+            logger.debug("GatewayCore: imprint handover self-check failed: %s", exc)
+            return False
 
 
 # ═══════════════════════════════════════════════════════

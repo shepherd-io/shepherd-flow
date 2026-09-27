@@ -72,8 +72,8 @@ class TestMigrationDiscovery:
         """4. 空数据库上所有迁移都是 pending。"""
         runner = make_runner(tmp_db, migrations_dir)
         pending = runner.get_pending_migrations()
-        assert len(pending) == 19
-        assert [m.version for m in pending] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        assert len(pending) == 20
+        assert [m.version for m in pending] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
 
 class TestMigrationExecution:
@@ -82,7 +82,7 @@ class TestMigrationExecution:
         """5. run_all 创建所有表。"""
         runner = make_runner(tmp_db, migrations_dir)
         applied = runner.run_all()
-        assert len(applied) == 19
+        assert len(applied) == 20
 
         conn = sqlite3.connect(tmp_db)
         tables = conn.execute(
@@ -99,6 +99,7 @@ class TestMigrationExecution:
             "cron_jobs", "cron_run_log", "learning_events",
             "context_signals", "capability_matrix", "requirement_logs", "process_executions",
             "story_session_bindings",
+            "execution_body_slots",
         ]:
             assert expected in table_names, f"Missing table: {expected}"
 
@@ -113,13 +114,13 @@ class TestMigrationExecution:
         ).fetchall()
         conn.close()
 
-        assert [r[0] for r in rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        assert [r[0] for r in rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
     def test_run_all_idempotent(self, tmp_db, migrations_dir):
         """7. 二次 run_all 不重复执行迁移。"""
         runner = make_runner(tmp_db, migrations_dir)
         first = runner.run_all()
-        assert len(first) == 19
+        assert len(first) == 20
 
         second = runner.run_all()
         assert len(second) == 0  # 无新迁移

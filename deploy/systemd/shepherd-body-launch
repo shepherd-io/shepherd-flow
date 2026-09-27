@@ -1,0 +1,40 @@
+#!/bin/sh
+# 框架 SOUL 执行体的启动器 · Launcher for framework-SOUL execution bodies.
+#
+# 为什么需要这一层（不是多余的一层）：
+#   systemd.service(5)：「Note that the first argument (i.e. the program to
+#   execute) may not be a variable.」—— 于是下面这种写法**不成立**：
+#       ExecStart=${SHEPHERD_BODY_PYTHON} -m shepherd.process.execution_body run %i
+#   （`systemd-analyze verify` 会直接报
+#     「Command ${SHEPHERD_BODY_PYTHON} is not executable」——这条告警是对的，
+#     不是误报。）解释器解析因此挪进本脚本，ExecStart 的第一个参数就是一个
+#     **字面路径**，systemd 侧不再有变量。
+#
+# 解释器解析 · Interpreter resolution（机器本地，不进仓库）：
+#   $SHEPHERD_BODY_PYTHON ← ~/.shepherd/body-<name>.env
+#   → 缺省 python3（PATH 上第一个）
+# 解析完还要**当场验证它能 import 本仓库**：解释器存在 ≠ 装得上本模块。
+# 实测坑：`/usr/bin/python3` 在有的机器上没有 editable 安装本仓库，直接
+# `-m shepherd...` 会以 ModuleNotFoundError 退出 —— 那是一种「看起来在跑、
+# 其实一行职责都没执行」的静默失败。宁可在这里明确退出 2。
+#
+# 退出码与执行体本体一致：2 = 环境问题（重启没有意义 ⇒ 由单元的
+# RestartPreventExitStatus=2 3 明确停下，不进退避重试）。
+set -eu
+
+PY="${SHEPHERD_BODY_PYTHON:-python3}"
+
+if ! command -v "$PY" >/dev/null 2>&1; then
+    echo "⛔ [body] 解释器不可用 · interpreter not found: $PY" >&2
+    echo "    在 ~/.shepherd/body-<name>.env 里设 SHEPHERD_BODY_PYTHON=<解释器路径>" >&2
+    exit 2
+fi
+
+if ! "$PY" -c 'import shepherd.process.execution_body' >/dev/null 2>&1; then
+    echo "⛔ [body] 该解释器里没有本仓库 · shepherd not importable with: $PY" >&2
+    echo "    SHEPHERD_BODY_PYTHON 必须指向**可编辑安装了本仓库**的解释器" >&2
+    echo "    （shepherd 不在 PATH 的 python3 里时，这一条就是这里失败的原因）" >&2
+    exit 2
+fi
+
+exec "$PY" -m shepherd.process.execution_body "$@"

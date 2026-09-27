@@ -1,13 +1,13 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-09-13 08:31 | 模块 17 | 工具 26 | 技能 34
+> 生成时间：2026-09-27 14:00 | 模块 17 | 工具 31 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
 ## 模块 · Modules（17）
 
 ### approval — 审批模块 · Approval package — 引擎 + 适配器 + 守卫.
-- approval/adapters.py: `ApprovalCallback`、`ApprovalAdapter`、`FeishuApprovalAdapter`
+- approval/adapters.py: `default_home_channel`、`ApprovalCallback`、`ApprovalAdapter`、`build_approval_intent`、`intent_digest_text`、`FeishuApprovalAdapter`
 - approval/engine.py: `default_db_path`、`ApprovalRequest`、`ensure_schema`、`ApprovalEngine`、`migrate_story_approvals`
 - approval/guard.py: `configure`、`ApprovalDenied`、`approval_guard`
 
@@ -24,41 +24,65 @@
 
 ### core — Core orchestration logic.
 - core/llm.py: `LLMError`、`LLM`
-- core/loop.py: `resolve_max_turns`、`set_locale`、`reminder_text`、`agent_loop`、`agent_loop_with_audit`
+- core/loop.py: `resolve_max_turns`、`set_locale`、`reminder_text`、`steer_channel_note`、`format_steer`、`is_steer_marker_text`、`last_interrupt_reason`、`last_exit_reason`、`set_progress_hook`、`agent_loop`、`agent_loop_with_audit`
 
 ### cron — Cron module — scheduled job system and synchronous delegation.
 - cron/delegate.py: `DelegationError`、`DelegationTimeout`、`DelegationBlocked`、`DelegateResult`、`delegate_task`
 - cron/delivery.py: `is_abnormal`、`owner_home_target`、`validate_delivery_target`、`resolve_delivery_target`、`record_wake`、`list_wakes`、`wake_count_last_hour`、`claim_wake`、`CronWakePoller`、`failure_history`、`build_escalation_message`、`deliver_result`、`escalate`、`build_suspend_notice`、`notify_suspended`、`notify_suspended_now`
 - cron/executor.py: `OwnerNotFound`、`OwnerEnvironment`、`load_profile_env`、`load_owner_environment`、`owner_env_scope`、`handoff_dir`、`write_handoff`、`read_handoff`、`build_agent_prompt`、`default_agent_runner`、`execute_declared`
 - cron/orchestration.py: `StepFailed`、`parse_steps`、`validate_steps`、`build_step_body`、`run_steps`
-- cron/scheduler.py: `validate_schedule`、`compute_next_run`、`CronLease`、`get_job`、`list_jobs`、`create_job`、`update_job`、`set_job_status`、`remove_job`、`CronScheduler`、`start_cron_scheduler`
-- cron/storage.py: `CronError`、`ensure_schema`、`record_job_audit`、`audit_trail`、`get_story_binding`、`put_story_binding`、`touch_story_binding`、`list_story_bindings`
-- cron/story_carrier.py: `StoryUnavailable`、`StoryBinding`、`validate_story_declaration`、`window_key`、`binding_key`、`resolve_story`、`story_exists`、`create_carrier_story`、`build_story_context`、`recent_failures`、`write_back`、`summarize_result`、`artifacts_of`、`bindings_json`
+- cron/scheduler.py: `validate_schedule`、`compute_next_run`、`CronLease`、`get_job`、`list_jobs`、`create_job`、`update_job`、`set_job_status`、`remove_job`、`run_trigger_source`、`result_preview`、`format_run_trace`、`CronScheduler`、`start_cron_scheduler`
+- cron/storage.py: `CronError`、`normalize_trigger_kind`、`ensure_schema`、`record_job_audit`、`audit_trail`、`get_story_binding`、`put_story_binding`、`touch_story_binding`、`list_story_bindings`、`list_run_records`
+- cron/story_carrier.py: `StoryUnavailable`、`StoryBinding`、`validate_story_declaration`、`window_key`、`binding_key`、`run_task_prefix`、`trigger_kind_of_title`、`resolve_story`、`story_exists`、`is_recurring_story`、`create_carrier_story`、`build_story_context`、`recent_failures`、`write_back`、`round_records`、`summarize_result`、`artifacts_of`、`bindings_json`
 
 ### flow — Flow Engine — Story/Phase/Task 数据库 + 进度报告工具.
-- flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`ensure_schema`、`truncate_title`、`create_story`、`set_story_flow`、`record_flow_binding`、`list_flow_bindings`、`record_story_trigger`、`find_story_by_trigger`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`recent_progress_logs`、`current_phase`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
+- flow/avatar.py: `AvatarIncarnation`、`avatar_name`、`is_avatar_name`、`host_of`、`number_of`、`display_name`、`allocate`、`release`、`release_session`、`get`、`lookup`、`list_incarnations`、`AvatarLimits`、`load_limits`、`load_enabled`、`QuotaDecision`、`count_active`、`count_suspended`、`quota_snapshot`、`acquire`、`suspend`、`resume`、`set_locale`
+- flow/avatar_handoff.py: `enabled`、`ensure_schema`、`derive_todo`、`build_summary`、`record_handoff`、`record_from_delivery`、`record_recovery`、`set_verdict`、`list_handoffs`、`lookup_by_scene`、`pending_count`、`claim_handoff`、`anchor_of`、`continuation_target`、`build_continuation`、`HandoffInboxPoller`、`wait_for_idle`
+- flow/avatar_lifecycle.py: `is_managed_channel`、`StartOutcome`、`clear_toggle_freeze`、`read_toggle`、`session_enabled`、`open_incarnations`、`waiting_entry`、`has_pending_approval`、`on_session_start`、`on_session_end`、`on_session_failed`、`reclaim_orphans`
+- flow/avatar_queue.py: `QueuedAvatar`、`PromotionResult`、`EndOutcome`、`enqueue`、`enqueue_deferred`、`get`、`list_entries`、`pending`、`count_waiting`、`head`、`promote_next`、`cancel`、`end_incarnation`、`set_locale`
+- flow/avatar_wake.py: `new_scene_id`、`WakeResult`、`wake`、`deliver`
+- flow/avatar_wake_tree.py: `WakeTreeLimits`、`load_wake_tree_limits`、`effective_wake_tree_limits`、`WakeTreeMetrics`、`WakeTreePosition`、`WakeRefusal`、`ensure_schema`、`tree_metrics`、`admit`、`record_position`、`list_tree`、`wake_chain`、`list_refusals`
+- flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`incarnation_ref`、`normalize_creator`、`is_incarnation_creator`、`auto_archive_reason`、`auto_archive_delivered_story`、`ensure_schema`、`truncate_title`、`create_story`、`set_story_owner`、`set_story_flow`、`record_flow_binding`、`list_flow_bindings`、`record_story_trigger`、`find_story_by_trigger`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`recent_progress_logs`、`current_phase`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
 - flow/delivery.py: `normalize_status`、`Delivery`、`DeliveryOutcome`、`owner_target`、`resolve_targets`、`delivery_dedup_key`、`find_delivery`、`list_deliveries`、`find_delivery_safe`、`record_delivery_safe`、`delivery_title`、`delivery_body`、`deliver`、`story_delivery`、`flow_pending_delivery`、`make_deliverer`
+- flow/phase_approval.py: `PhaseApproval`、`request_phase_approval`、`decide_phase_approval`、`expire_stale_approvals`、`resumable_approvals`、`consume_phase_approval`、`get_phase_approval`、`list_phase_approvals`、`set_locale`
+- flow/project_context.py: `set_story_id_provider`、`current_story_id`、`resolve_context`、`context_dict`、`Resolution`、`resolve_paths`、`scope_suffix`、`annotate`、`audit_db_path`、`list_scope_events`
+- flow/projects.py: `ProjectError`、`ProjectNotFound`、`StoryNotFound`、`ProjectConflict`、`BindingConflict`、`Project`、`ProjectPath`、`StoryProjectBinding`、`StoryProjectContext`、`normalize_path`、`create_project`、`get_project_opt`、`get_project`、`list_projects`、`update_project`、`list_paths`、`add_path`、`remove_path`、`primary_path`、`bind_story`、`unbind_story`、`active_binding`、`list_bindings`、`resolve_story_project`
+- flow/story_owner.py: `owner_model_enabled`、`creation_guard_enabled`、`human_only_transfer_enabled`、`Actor`、`current_actor`、`is_host_form`、`normalize_owner`、`derive_owner_from_creator`、`Decision`、`events`、`owner_of`、`claim_owner`、`may_create_story`、`may_dispatch`、`may_transfer`、`transfer_owner`、`uniqueness_report`、`refusal_payload`、`status`
+- flow/summary_mode.py: `enabled`、`narrow_tools_enabled`、`turn_timeout_seconds`、`wake_from_payload`、`mark_wake`、`describe_wake`、`allowlist_not_registered`、`target_channel`、`allows_outbound`、`tool_category`、`record_refusal`、`refusals`、`clear_refusals`、`lifecycle`、`clear_lifecycle`、`SummaryTurn`、`chat_from_payload`、`human_sender`、`inbound_kind`、`enter_turn`、`active_turn`、`touch`、`mark_reported`、`exit_turn`、`exit_for_story`、`sweep`、`open_turns`、`reset_turns`、`story_is_final`、`dispatch_binding`、`allowed`、`SummaryPolicy`、`set_locale`、`policy_for`、`policy_if_active`、`block_home_reroute`、`reroute_blocked`、`note_reroute_refused`、`on_inbound`、`on_run_finished`
 - flow/templates.py: `clean_phase_title`、`resolve_flow_phases`、`create_phases_for_flow`
-- flow/trigger.py: `StoryTrigger`、`StoryTriggerResult`、`match_flows`、`resolve_flow_candidates`、`bind_flow`、`trigger_dedup_key`、`flute_conv_ref`、`flute_request_dedup_key`、`trigger_story`、`format_flow_pending_question`、`build_request_intake_prompt`
+- flow/trigger.py: `StoryTrigger`、`StoryTriggerResult`、`match_flows`、`known_flows`、`resolve_flow_candidates`、`bind_flow`、`trigger_dedup_key`、`flute_conv_ref`、`flute_request_dedup_key`、`resolve_creator_incarnation`、`trigger_story`、`format_flow_pending_question`、`build_request_intake_prompt`
 
 ### gateway — Gateway — multi-platform message ingress and egress.
-- gateway/adapter_base.py: `InboundMessage`、`PlatformUser`、`SendResult`、`PlatformAdapter`
+- gateway/adapter_base.py: `InboundMessage`、`PlatformUser`、`SendResult`、`PlatformAdapter`、`has_edit_capability`、`edit_limit_per_message`
+- gateway/card_topic.py: `bind`、`current`、`chat_id`、`bound`、`clear`
+- gateway/card_trace.py: `short_hash`、`mask_id`、`mask_target`、`body_digest`、`scrub`、`message_id_of`、`current_agent`、`note`
 - gateway/cli_adapter.py: `CLIAdapter`
+- gateway/commands.py: `group_key`、`Command`、`render_help`
 - gateway/core.py: `SessionManager`、`ContextAssembler`、`GatewayCore`、`create_gateway`
-- gateway/delivery.py: `DeliveryEngine`
-- gateway/delivery_channels.py: `is_permission_error`、`parse_target`、`DeliveryTransport`、`FeishuTransport`、`FluteTransport`、`default_transport_factory`、`DeliveryResult`、`build_card`、`ChannelDelivery`
-- gateway/feishu_adapter.py: `FeishuAdapter`
-- gateway/flow_enforcer.py: `Action`、`DomainChecklistRule`、`FlowRule`、`FlowMatch`、`sort_rules_by_priority`、`selector_label`、`build_flow_selector_options`、`build_default_rules`、`FlowEnforcer`、`build_flow_instruction`、`build_checklist_instruction`
+- gateway/delivery.py: `detect_markdown`、`resolve_msg_type`、`DeliveryEngine`
+- gateway/delivery_channels.py: `is_permission_error`、`parse_target`、`DeliveryTransport`、`FeishuTransport`、`FluteTransport`、`default_transport_factory`、`DeliveryResult`、`ChannelDelivery`
+- gateway/feishu_adapter.py: `classify_edit_response`、`FeishuAdapter`
+- gateway/feishu_card.py: `build_card`、`build_non_self_card`、`build_approval_card`、`build_approval_resolved_card`、`render_rich`、`message_id_of_response`
+- gateway/flow_enforcer.py: `Action`、`DomainChecklistRule`、`FlowRule`、`FlowMatch`、`sort_rules_by_priority`、`selector_label`、`build_flow_selector_options`、`mask_proper_nouns`、`build_default_rules`、`FlowEnforcer`、`build_flow_instruction`、`build_checklist_instruction`
 - gateway/flow_manifest.py: `ToolCallRequirement`、`FlowManifest`、`build_manifest_from_flow`
-- gateway/flute_adapter.py: `FluteAdapter`、`create_flute_adapter`
+- gateway/flute_adapter.py: `note_inbound_receipt`、`FluteAdapter`、`create_flute_adapter`
+- gateway/imprint_async.py: `imprint_defaults`、`imprint_config`、`imprint_async_enabled`、`imprint_exit_b_enabled`、`ImprintDispatcher`
 - gateway/knock_poller.py: `run_knock_poller`
-- gateway/learning_task.py: `run_learning_loop`
+- gateway/learning_task.py: `load_last_review_at`、`record_review_tick`、`amend_review_tick`、`trace_review_outcome`、`seconds_until_due`、`ReviewDecision`、`decide_review`、`should_review_now`、`run_learning_loop`、`review_conclusion_items`
 - gateway/markdown_compat.py: `MarkdownCompat`
-- gateway/post_loop_guard.py: `ViolationSeverity`、`GuardDecision`、`GuardViolation`、`GuardResult`、`PostLoopGuard`、`AuditLogger`
+- gateway/non_self_card.py: `enabled`、`topic_reply_enabled`、`queue_reports_enabled`、`queue_max_wait_seconds`、`is_non_self`、`infer_source`、`resolve_source`、`kind_key`、`build_card`
+- gateway/outbound_identity.py: `build_identity`、`bind_channel`、`channel`、`bind_host`、`host`、`set_avatar`、`clear`、`current`、`by`、`owner`、`identity`、`stamp`
+- gateway/post_loop_guard.py: `ViolationSeverity`、`GuardDecision`、`GuardViolation`、`GuardResult`、`RefState`、`Reference`、`RefVerdict`、`extract_references`、`step_product_objects`、`claims_adjectival_completion`、`ReferenceResolver`、`trail_blob`、`covered_by_trail`、`verify_references`、`PostLoopGuard`、`AuditLogger`、`default_audit_db_path`、`get_audit_logger`
+- gateway/report_card.py: `set_sinks`、`sinks_wired`、`wait_for_turn_end`、`report_title`、`report_body`、`present_report`
 - gateway/review_agent.py: `ReviewResult`、`ReviewAgent`、`create_review_agent`
+- gateway/review_insight_inbox.py: `ensure_schema`、`normalize_items`、`deliver`、`take_pending`、`pending_count`、`lookup`、`prune`
 - gateway/router.py: `AgentRouter`
-- gateway/run_feishu.py: `on_card_action`、`on_msg`
-- gateway/status.py: `StatusReporter`、`CLIStatusReporter`、`FeishuStatusReporter`、`JournaldStatusReporter`、`NullStatusReporter`、`get_reporter`
+- gateway/run_feishu.py: `GatewayHardTimeout`、`on_card_action`、`on_msg`
+- gateway/silent_events.py: `SilentEventData`、`SilentEventProcessor`、`enabled`、`silent_types`、`install`、`describe`
+- gateway/status.py: `is_persistent_change`、`parse_tool_json`、`callback_notified`、`set_framework_event_sink`、`get_framework_event_sink`、`set_tool_group_break_sink`、`get_tool_group_break_sink`、`notify_tool_group_break`、`StatusReporter`、`CLIStatusReporter`、`FeishuStatusReporter`、`JournaldStatusReporter`、`NullStatusReporter`、`get_reporter`
+- gateway/storm_fuse.py: `pair_of`、`pair_key`、`split_pair_key`、`enabled`、`window_seconds`、`max_new_conversations`、`StormDecision`、`set_alert_sink`、`alert_sink`、`build_alert_text`、`count_in_window`、`is_fused`、`open_fuses`、`note_new_conversation`、`release`、`reset_pair`、`status`
+- gateway/system_message_log.py: `ensure_schema`、`record_outbound`、`lookup`、`ownership_of`、`is_system_message`、`prune`、`count`
+- gateway/tool_digest.py: `set_renderer`、`renderer`、`begin`、`clear`、`note`、`records`、`total`、`enabled`、`render`、`apply`
 - gateway/tool_use_enforcer.py: `EnforcementMode`、`EnforcerConfig`、`ToolUseEnforcer`
 
 ### kanban — Kanban module — task board, dispatcher, worker.
@@ -72,12 +96,14 @@
 - learning/contradiction_detector.py: `Contradiction`、`ContradictionDetector`
 - learning/curator_reflector.py: `SessionPattern`、`SkillEvaluation`、`DuplicateGroup`、`ReflectionReport`、`CuratorReflector`
 - learning/skill_autocreator.py: `SkillCandidate`、`TrajectorySession`、`SkillAutoCreator`、`TrajectoryStore`
+- learning/skill_candidates.py: `SkillCandidateDraft`、`SkillCandidateRecord`、`SkillPatternExtractor`、`session_digest`、`SkillCandidateQueue`
 
 ### memory — 刻印引擎 — Gate + 容量管理 + 画像 + 三层记忆整理器 + 共享信号层 + 共享记忆作用域.
 - memory/capacity.py: `CapacityManager`
 - memory/curator.py: `CuratorReport`、`MemoryCurator`
 - memory/cursor.py: `UnreadCursor`
 - memory/gate.py: `GateCandidate`、`GateResult`、`MemoryGate`
+- memory/prefilter.py: `Rule`、`is_pure_pleasantry`、`PrefilterDecision`、`PrefilterStats`、`ImprintPrefilter`、`skip_lines`
 - memory/profile_builder.py: `ProfileTrait`、`CuratorResult`、`ProfileBuilder`、`ProfileCurator`
 - memory/shared.py: `DuplicateError`、`InvalidScopeError`、`SharedMemory`、`SharedMemoryManager`
 - memory/signal_store.py: `ContextSignal`
@@ -95,6 +121,7 @@
 ### process — Process Engine — unified orchestration layer.
 - process/approval.py: `ApprovalRequest`、`ApprovalManager`
 - process/engine.py: `StepResult`、`ProcessResult`、`ProcessEngine`
+- process/execution_body.py: `BodySpec`、`BodyError`、`BodyUnknown`、`PersonaUnavailable`、`IdentityUnavailable`、`BodyDisabled`、`BodyConfig`、`body_block`、`independent_body_enabled`、`adopted_by_independent_body`、`resolve_body`、`Persona`、`load_persona`、`BodyIdentity`、`load_identity`、`ensure_slot_schema`、`load_last_slot`、`record_slot`、`load_slots`、`BodyPlan`、`plan_body_run`、`BodyContext`、`session_id_for`、`agent_turn_driver`、`register_driver`、`get_driver`、`startup_lines`、`cycle_lines`、`run_slot`、`run_body_cycle`、`run_body_loop`、`build_parser`、`main`
 - process/instantiator.py: `ProcessInstance`、`InstantiationError`、`TemplateInstantiator`
 - process/requirement_log.py: `RequirementLog`、`ProcessExecution`、`create_requirement_log`、`get_requirement_log`、`list_requirement_logs`、`update_requirement_status`、`write_process_execution`、`mark_execution_completed`
 - process/template.py: `Parameter`、`Checkpoint`、`ProcessStep`、`ExceptionHandler`、`ProcessTemplate`、`TemplateParseError`、`parse_template`、`parse_template_file`、`parse_template_from_skill_md`、`TemplateValidationError`
@@ -111,13 +138,13 @@
 ### security — Shepherd Security — approval engine, audit logging, and SelfGuard.
 - security/approval.py: `RiskLevel`、`ApprovalMode`、`ApprovalEngine`
 - security/audit.py: `AuditLogger`、`create_audit_logger`
-- security/roles.py: `current_profile_id`、`get_profile_role`、`can_publish_skills`、`is_admin_role`、`list_admin_profile_ids`
-- security/self_guard.py: `FlowMode`、`set_flow_mode`、`get_flow_mode`、`reset_flow_mode`、`determine_flow_mode`、`SelfIdentity`、`GuardResult`、`check_command`、`check_path`、`audit_db_path`、`audit_block`、`list_events`、`set_approval_deps`、`set_session`、`session_chat_id`、`session_agent_profile`、`request_code_modify_approval`、`format_block_message`、`summarize`
+- security/roles.py: `env_profile_id`、`current_profile_id`、`profile_id_is_explicit`、`get_profile_role`、`can_publish_skills`、`get_profile_developer_mode`、`is_admin_role`、`list_admin_profile_ids`
+- security/self_guard.py: `SelfIdentity`、`GuardResult`、`check_command`、`check_path`、`audit_db_path`、`audit_block`、`audit_allow`、`list_events`、`set_approval_deps`、`set_session`、`session_chat_id`、`session_agent_profile`、`request_code_modify_approval`、`format_block_message`、`summarize`
 
 ### skills — Skills system — load, match, and inject skill content into agent context.
 - skills/contract_validator.py: `KnowledgeContract`、`CapabilityContract`、`ProcessContract`、`SkillUsageTracker`、`ValidationIssue`、`ValidationReport`、`ContractValidator`
 - skills/discoverer.py: `SkillFormat`、`SourceType`、`DuplicateLevel`、`DiscoverySource`、`SkillCandidate`、`DuplicationReport`、`DiscoveryReport`、`scan_clawhub`、`scan_anthropic_skills`、`scan_local_profiles`、`SkillFormatDetector`、`SkillAdapter`、`SkillDuplicationDetector`、`SkillDiscoverer`、`build_default_sources`、`discover_all`
-- skills/flow_scanner.py: `ScannedTrigger`、`ScanIssue`、`FlowScanReport`、`TriggerValidator`、`FlowScanner`
+- skills/flow_scanner.py: `ScannedTrigger`、`ScanIssue`、`FlowScanReport`、`load_proper_nouns`、`TriggerValidator`、`FlowScanner`
 - skills/flow_validator.py: `FlowSkillValidator`
 - skills/injector.py: `inject_skills`
 - skills/loader.py: `validate_skill_conflicts`、`Skill`、`SkillLoader`
@@ -130,17 +157,23 @@
 - tools/gen_inventory.py: `InventoryResult`、`collect_modules`、`collect_tools`、`collect_skills`、`collect_migrations`、`generate_inventory`、`build_compact_summary`、`run_cli`、`main`
 - tools/memory.py: `create_memory_tool`
 - tools/patch_tool.py: `patch`
+- tools/project_tool.py: `set_approval_deps`、`set_project_context`、`create_handler`、`list_handler`
+- tools/read_file.py: `ReadLimits`
 - tools/registry.py: `ToolCallRecord`、`ToolRegistry`
-- tools/search_tool.py: `search_files`
+- tools/search_tool.py: `reset_unbound_scope_hints`、`unbound_scope_hint`、`search_files`
+- tools/send_message.py: `set_delivery_sink`、`delivery_sink`
 - tools/skill_manage.py: `create_skill_manage_tool`
 - tools/skill_publish.py: `create_skill_publish_tool`
 - tools/skill_view.py: `skill_view_handler`
 - tools/skills_list.py: `skills_list_handler`
-- tools/story_archive.py: `set_archive_callbacks`、`set_bind_context`、`set_locale`、`handler`
+- tools/story_approval.py: `set_locale`、`handler`
+- tools/story_archive.py: `set_archive_callbacks`、`set_bind_context`、`set_approval_deps`、`set_approval_context`、`set_locale`、`story_age_minutes`、`archive_gate`、`handler`
 - tools/story_bind.py: `set_bind_callbacks`、`set_bind_context`、`handler`
 - tools/story_create.py: `handler`
 - tools/story_delete.py: `set_approval_deps`、`set_delete_context`、`set_locale`、`handler`
+- tools/story_flow_bind.py: `set_locale`、`handler`
 - tools/story_list.py: `handler`
+- tools/story_ownership.py: `handler`
 - tools/story_phase.py: `set_profile`、`set_advance_callbacks`、`story_advance_handler`、`story_complete_handler`
 - tools/story_progress.py: `handler`
 - tools/story_view.py: `handler`
@@ -148,7 +181,7 @@
 - tools/todo_tool.py: `set_locale`、`TodoStore`、`reset_store`
 - tools/write_signal.py: `set_backend`
 
-## 工具 · Tools（26）
+## 工具 · Tools（31）
 
 ### cron（cron_tool.py）
 - 登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own periodic jobs. action: list | show | create | update | enable | disable | remove. 创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制： - 归属 = 调用者自己（不得代他人登记）
@@ -163,13 +196,19 @@
 - 保存持久记忆。主动判断，不要等被要求。 WHEN TO SAVE: - 用户纠正了你 - 用户分享了偏好/习惯/个人信息 - 你发现了环境事实（OS、工具、路径） - 你学到了新的工作流或API用法 - 用户说'记住' PRIORITY: 用户纠正 > 偏好 > 环境事实 > 流程知识 ACTION: add(新增), update(更新已有), remove(删除)
 
 ### patch（patch_tool.py）
-- Use this instead of sed/awk in terminal. Targeted find-and-replace edits in files. Uses fuzzy matching (4 strategies) so minor whitespace/indentation differences won't break it. Returns a bilingual st
+- Use this instead of sed/awk in terminal. Targeted find-and-replace edits in files. Uses fuzzy matching (4 strategies) so minor whitespace/indentation differences won't break it. 项目上下文 · Project contex
+
+### project_create（project_tool.py）
+- 创建「项目」（业务范围的声明）· Create a project (a business-scope declaration).\n🔴 **本工具需人类授权**：调用后通过审批引擎发送飞书授权卡并等待用户确认，未批准（含拒绝 / 超时 / 无审批通道）**不创建任何东西**。\n项目建好后 `story_create(project="<name>")` 即可把 Story 绑到该范围。\n参数
+
+### project_list（project_tool.py）
+- 列出全部「项目」及其路径 · List projects and their paths (read-only).\n只读、无需授权 —— 用来确认「有哪些项目 / 项目在哪些路径上」，结果可直接用于 story_create(project=...) 与路径类工具的作用域。
 
 ### read_file（read_file.py）
-- Use this instead of cat/head/tail in terminal. Read the contents of a file in the workspace. Returns the file content as a string, or an error message.
+- Use this instead of cat/head/tail in terminal. Read the contents of a file in the workspace. Returns the file content as a string, or an error message. 三层访问分层 · Three-tier access: ① ≤100 KB is returne
 
 ### search_files（search_tool.py）
-- Use this instead of grep/rg/find in terminal. 搜索文件内容或文件名 · Search file contents or find files by name. Uses ripgrep (rg) for content search with Python re as fallback. For filename search, uses glob p
+- Use this instead of grep/rg/find in terminal. 搜索文件内容或文件名 · Search file contents or find files by name. Runs OUT-OF-PROCESS: content search uses ripgrep (rg), falling back to grep; file-name search use
 
 ### send_message（send_message.py）
 - Send a message. Use target='flute:agent_id' for Flute (牧笛) agents, or target='feishu:chat_id' for Feishu chats. For Flute: flute_type=chat (FYI), task (multi-round), query (one-shot ask), answer (one-
@@ -189,8 +228,11 @@
 ### story_advance（story_phase.py）
 - 申请推进到下一阶段 · Request phase advancement.\n当完成当前 Phase 的所有 Task 后调用。\n系统会检查所有 Task 是否 done + 有 progress_log。\n通过 → 当前 Phase → Done，下一 Phase → In Progress。\n不通过 → 返回拒绝原因 + 缺失项列表。
 
+### story_approval（story_approval.py）
+- B 类审批（人类决策）通道 · Class-B approval channel (human decisions).\n用于「能等小时/天级」的放行请求（如 Phase 2 PRD / Phase 3 方案请人类确认）——与「秒级危险动作」的 A 类工具审批（story_delete / cron remove 的 600s 同步挂起）不同。\naction=request: 登记 pendin
+
 ### story_archive（story_archive.py）
-- 归档/恢复 Story · Archive or reopen a Story.\n归档（action='archive'）：标记 archived + 解绑会话焦点 + 记录归档时间 —— 话题真正终结时用，done 之后仍可继续对话（补充/复盘），只有归档才结束话题。\n恢复（action='reopen'）：archived → in_progress，重新绑定会话焦点。\nstory_id
+- 归档/恢复 Story · Archive or reopen a Story.\n归档（action='archive'）：标记 archived + 解绑会话焦点 + 记录归档时间 —— 话题真正终结时用，done 之后仍可继续对话（补充/复盘），只有归档才结束话题。\n⚠️ 归档闸门：目标未完成（open / in_progress）或为本会话新建时，归档需人类授权 —— 调用后发授权卡等待
 
 ### story_bind（story_bind.py）
 - 绑定/解绑当前会话到 Story · Bind/unbind session to Story.\naction='bind': 绑定到指定 Story（需要 story_id）\naction='unbind': 解除绑定
@@ -199,19 +241,25 @@
 - 申请完成 Story · Request story completion (L3 硬拦截).\n所有 Phase 所有 Task 完成后调用。\n系统强制检查：所有 Task 有 progress_log + 无未处理 Bug。\n不通过 → 硬拒绝（hard reject），必须修复缺失项后重试。
 
 ### story_create（story_create.py）
-- 创建 Story 结构 · Create Story entity (Story/Phase/Task).\n必须先创建 Story → Phase → Task，按层级顺序。\nentity='story': title = 需求的一句话摘要（建议 ≤50 字，超 50 自动截断），完整需求描述放 content 参数（可选）；可选 flow 参数自动创建 Phase\nentity='phas
+- 创建 Story 结构 · Create Story entity (Story/Phase/Task).\n必须先创建 Story → Phase → Task，按层级顺序。\nentity='story': title = 需求的一句话摘要（建议 ≤50 字，超 50 自动截断），完整需求描述放 content 参数（可选）；可选 flow 参数自动创建 Phase；可选 project 参数
 
 ### story_delete（story_delete.py）
 - 删除 Story · Delete Story (requires user approval).\n调用后通过审批引擎发送飞书授权卡并等待用户确认，不直接删除。\nSends a Feishu approval card via the approval engine and waits — does NOT delete directly.
 
+### story_flow_bind（story_flow_bind.py）
+- 把 Story 显式绑定到某个流程并按其模板建立阶段 · Bind a Story to a flow. 用途：Story 处于「流程待选 / 未绑定流程」状态（如牧笛 request 吸入的需求）时， 由智能体在流程确定后机械绑定 —— 可审计、可幂等，不再需要手工建 Phase。 flow 必须是**已知流程型流程**（未知名称会被拒绝并返回可选清单）—— 不要臆造流程名、不要让本工具代替匹配
+
 ### story_list（story_list.py）
 - 列出 Story · List all Stories.\n可选 status 过滤（open/in_progress/done/archived）；\norder_by=created_at|updated_at（默认 updated_at），order_dir=asc|desc（默认 desc，找最老的用 asc）；\nverbose=false（默认）精简输出：title 截断 40 字、不
+
+### story_owner（story_ownership.py）
+- 查看或转让 Story 的所有权 · Inspect or transfer Story ownership. 每条 Story **有且仅有一个所有者**，且**只有所有者可以调度**（派发 / 拆解 / 推进）；所有者**必须是本体**（分身不得担任）。 action='view' → 只读：所有者 / 我有没有调度权 / 最近判定留痕 action='transfer' → 转让所有权（**
 
 ### story_progress（story_progress.py）
 - 汇报 Task 进度 · Report task progress.\n在开始一个 Task 时调用（status='in_progress'），在 Task 完成时调用（status='done'）。\n如果被阻塞，在 blockers 中列出阻塞原因。\n系统会记录到 progress_log 并在 story_advance/story_complete 时验证。
 
 ### story_view（story_view.py）
-- 查看 Story 详情 · View Story with Phases and Tasks.\n返回 Story 信息 + 所有 Phase + 每个 Phase 的 Task 列表。
+- 查看 Story 详情 · View Story with Phases and Tasks.\n返回 Story 信息 + 所有 Phase + 每个 Phase 的 Task 列表。\n含 project_scope（本次范围）：已绑定项目 ⇒ project / paths / primary；未绑定 ⇒ 明确标注「未绑定项目（搜索范围 = 未限定）」
 
 ### terminal（terminal.py）
 - Execute shell commands on a Linux environment. Do NOT use cat/head/tail to read files — use read_file instead. Do NOT use grep/rg/find to search — use search_files instead. Do NOT use ls to list direc
@@ -332,7 +380,7 @@
 ### test-flow · process
 - 独立测试与验证 · Independent Testing & Verification. 验证已有功能是否按预期工作，只报告不修改生产代码。用户说「测试」「验证」「验收」「回归」时触发。 Verify existing functionality against expectations. Report only — never change production code.
 
-## 迁移 · Migrations（19）
+## 迁移 · Migrations（20）
 
 - 001_initial_schema.sql
 - 002_memories.sql
@@ -353,3 +401,4 @@
 - 017_cron_lifecycle.sql
 - 018_cron_ownership_delivery.sql
 - 019_cron_story_orchestration.sql
+- 020_execution_body_slots.sql

@@ -514,7 +514,15 @@ async def test_learning_loop_steps_aside_when_review_is_adopted(sandbox, monkeyp
 
 
 def test_nothing_imports_the_bodies_by_default_so_removal_is_safe():
-    """可摘除：既有代码里只有**一处**（缺省关闭的自查）引用本模块。"""
+    """可摘除：既有代码里只有**自查**引用本模块 —— 每移交一个职责**一处**。
+
+    契约变更（卡片：启用独立执行体）：从「一处」变为**两处**，因为两个职责各自
+    有一侧要自查让路 —— 复盘在 ``gateway/learning_task.py``、刻印在
+    ``gateway/core.py``（``_imprint_handed_over``）。两处都是**缺省关闭**的
+    自查（未配 ⇒ ``False`` ⇒ 既有路径逐字不变），因此「摘除本模块」依旧是
+    删掉这两个自查，不改动任何业务路径。
+    """
+    expected = ["core.py", "learning_task.py"]
     hits: list[str] = []
     for path in (REPO / "src" / "shepherd").rglob("*.py"):
         if path.name in ("execution_body.py", "__init__.py"):
@@ -523,7 +531,7 @@ def test_nothing_imports_the_bodies_by_default_so_removal_is_safe():
             continue
         if "execution_body" in path.read_text(encoding="utf-8"):
             hits.append(path.name)
-    assert hits == ["learning_task.py"], hits
+    assert sorted(hits) == expected, hits
 
 
 def test_process_package_exposes_the_module():
