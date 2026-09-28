@@ -169,6 +169,13 @@ TOOL_ACTION_ICONS: dict[str, dict[str, str]] = {
         "resume": "▶️",
         "list": "📋",
     },
+    "process": {
+        "list": "📋",
+        "poll": "👀",
+        "log": "📜",
+        "wait": "⏱️",
+        "kill": "🛑",
+    },
 }
 
 

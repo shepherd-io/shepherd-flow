@@ -1386,6 +1386,187 @@ class TestToolRowDiscriminability:
         assert r._arg_preview("story_view", {"query": "needle"}) == "needle"
 
 
+# ═══════════════════════════════════════════════════════
+# 进程工具的动作级文案与图标 · process action labels & icons
+# 设计 docs/design/tool-system.md §5.2「文案与图标」
+# ═══════════════════════════════════════════════════════
+
+
+class TestProcessToolActionLabelsIcons:
+    """§5.2：``process`` 五动作（list / poll / log / wait / kill）的中英文案 + 动作图标。
+
+    起点（工具本体交付时）：只登记了**工具级**文案（``tool.label.process`` = 「进程」）
+    与工具级图标 ⚙️ ⇒ 五个动作渲染成**同一行**（``⚙️ 进程``），人类分不出模型是在列
+    进程、看日志还是杀进程。本类补齐动作级文案与图标，并把可判别性钉成判据。
+
+    三条约定（§5.2）：
+      1. list 类统一「查看列表」（既有裁定，**仅中文如此**；en 保留动词宾语风格）
+      2. 动作词必须带对象 —— §2.8.3 硬规则：除静态 ``list`` 外都带 ``{proc_id}``
+      3. 图标按「动作类型」复用：查看类 👀 / 列表类 📋 与既有工具一致；
+         ``log`` / ``wait`` / ``kill`` 用首次出现的空闲图标（📜 ⏱️ 🛑）
+    """
+
+    ACTIONS = ("list", "poll", "log", "wait", "kill")
+
+    #: 动作级文案真源（zh）—— 带 ``{proc_id}`` 的动作必须真解析出句柄
+    ZH = {
+        "list": "查看列表",
+        "poll": "查看状态 {proc_id}",
+        "log": "查看日志 {proc_id}",
+        "wait": "等待执行 {proc_id}",
+        "kill": "强制关闭 {proc_id}",
+    }
+    #: 动作级文案真源（en）—— 与 ZH 同批登记，key 集合必须一致
+    EN = {
+        "list": "list processes",
+        "poll": "check {proc_id}",
+        "log": "log {proc_id}",
+        "wait": "wait {proc_id}",
+        "kill": "force-close {proc_id}",
+    }
+    #: 动作图标（代码侧真源 ``TOOL_ACTION_ICONS``；语言无关）
+    ICONS = {"list": "📋", "poll": "👀", "log": "📜", "wait": "⏱️", "kill": "🛑"}
+
+    @staticmethod
+    def _args(action: str) -> dict:
+        """真实参数形状：除静态 ``list`` 外都带 ``proc_id``（参数名就是 ``proc_id``）。"""
+        if action == "list":
+            return {"action": action}
+        return {"action": action, "proc_id": "proc_ab12cd"}
+
+    @pytest.fixture
+    def stream(self):
+        return io.StringIO()
+
+    # ── 1. 文案键（中英同批 · key 集合一致）────────────────
+
+    def test_zh_action_keys(self):
+        lm = LocaleManager("zh")
+        for action, text in self.ZH.items():
+            assert lm.t(f"tool.action.process.{action}") == text
+
+    def test_en_action_keys(self):
+        lm = LocaleManager("en")
+        for action, text in self.EN.items():
+            assert lm.t(f"tool.action.process.{action}") == text
+
+    def test_action_key_sets_identical_zh_en(self):
+        """中英同批：key 集合必须完全一致（漏一边 ⇒ ``locales check`` 会红）。"""
+        assert set(self.ZH) == set(self.EN) == set(self.ACTIONS) == set(self.ICONS)
+
+    def test_tool_level_label_kept(self):
+        """工具级文案与图标不动（动作级只是覆盖，不替换）。"""
+        assert LocaleManager("zh").t("tool.label.process") == "进程"
+        assert LocaleManager("en").t("tool.label.process") == "process"
+        assert TOOL_ICONS["process"] == "⚙️"
+
+    # ── 2. 动作图标 ───────────────────────────────────────
+
+    def test_action_icons_registered(self):
+        assert TOOL_ACTION_ICONS["process"] == self.ICONS
+
+    def test_reused_icons_share_the_action_family(self):
+        """查看类 👀 / 列表类 📋 与既有工具**复用**（既有裁定），不是按工具新造。"""
+        assert self.ICONS["poll"] == TOOL_ICONS["skill_view"] == "👀"
+        assert self.ICONS["list"] == TOOL_ICONS["kanban_list"] == "📋"
+
+    def test_new_icons_are_free(self):
+        """``log`` / ``wait`` / ``kill`` 用首次出现的空闲图标（重复 ⇒ 分不清动作）。"""
+        for action in ("log", "wait", "kill"):
+            icon = self.ICONS[action]
+            tool_sharers = sorted(t for t, i in TOOL_ICONS.items() if i == icon)
+            action_sharers = sorted(
+                f"{t}.{a}"
+                for t, mapping in TOOL_ACTION_ICONS.items()
+                for a, i in mapping.items()
+                if i == icon and not (t == "process" and a == action)
+            )
+            assert tool_sharers == [], (action, icon, tool_sharers)
+            assert action_sharers == [], (action, icon, action_sharers)
+
+    # ── 3. 渲染行：五动作各渲染一行（zh / en 各一遍）──────
+
+    def test_zh_five_actions_render_their_own_lines(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        for action in self.ACTIONS:
+            r.tool_called("process", self._args(action))
+        out = stream.getvalue()
+        assert "📋 进程: 查看列表" in out
+        assert "👀 进程: 查看状态 proc_ab12cd" in out
+        assert "📜 进程: 查看日志 proc_ab12cd" in out
+        assert "⏱️ 进程: 等待执行 proc_ab12cd" in out
+        assert "🛑 进程: 强制关闭 proc_ab12cd" in out
+
+    def test_en_five_actions_render_their_own_lines(self, stream):
+        r = CLIStatusReporter("en", enabled=True, stream=stream)
+        for action in self.ACTIONS:
+            r.tool_called("process", self._args(action))
+        out = stream.getvalue()
+        assert "📋 process: list processes" in out
+        assert "👀 process: check proc_ab12cd" in out
+        assert "📜 process: log proc_ab12cd" in out
+        assert "⏱️ process: wait proc_ab12cd" in out
+        assert "🛑 process: force-close proc_ab12cd" in out
+
+    @pytest.mark.parametrize("lang", ["zh", "en"])
+    def test_five_actions_are_pairwise_distinct(self, lang):
+        """五个动作**两两不同**（修前：五动作同渲染成同一行「⚙️ 进程」）。"""
+        r = CLIStatusReporter(lang, enabled=False, stream=io.StringIO())
+        lines = [r.tool_digest_line("process", self._args(a)) for a in self.ACTIONS]
+        assert len(set(lines)) == len(self.ACTIONS), lines
+
+    def test_static_list_action_renders_without_extra_args(self, stream):
+        """静态 ``list``：无额外参数也渲染出动作词（不留悬空冒号「进程: 」）。"""
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("process", {"action": "list"})
+        assert "⚙️ 进程:" not in stream.getvalue()
+        assert "📋 进程: 查看列表" in stream.getvalue()
+
+    # ── 4. 可判别性（§2.8.3 · 同一动作、不同 proc_id）──────
+
+    def test_same_action_different_proc_id_renders_different_text(self, stream):
+        """同一动作、不同 ``proc_id`` ⇒ **必须**渲染出不同文本（下面两条即真实渲染行）。
+
+        否则两行播报分不清是哪个进程 —— 人类唯一判断依据就是调用行。
+        """
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("process", {"action": "poll", "proc_id": "proc_aaaaaa"})
+        r.tool_called("process", {"action": "poll", "proc_id": "proc_bbbbbb"})
+        ansi = re.compile(r"\x1b\[[0-9;]*m")
+        lines = [ansi.sub("", ln.split("🔧 ", 1)[1]) for ln in stream.getvalue().splitlines()]
+        assert len(lines) == 2, lines
+        assert lines[0] != lines[1], lines
+        assert lines[0] == "👀 进程: 查看状态 proc_aaaaaa", lines
+        assert lines[1] == "👀 进程: 查看状态 proc_bbbbbb", lines
+
+    @pytest.mark.parametrize("action", ["poll", "log", "wait", "kill"])
+    def test_object_bearing_actions_carry_proc_id(self, action):
+        """带对象的动作真解析出 ``{proc_id}``（占位符不能回落成零信息文本）。"""
+        r = CLIStatusReporter("zh", enabled=False, stream=io.StringIO())
+        text = r._arg_preview("process", {"action": action, "proc_id": "proc_deadbe"})
+        assert "proc_deadbe" in text, (action, text)
+        for ch in ("{", "}", "'", "[", "]"):
+            assert ch not in text, (action, text)
+
+    def test_digest_and_progress_share_one_source(self):
+        """摘要行与进度行同一真源 ⇒ 判别力不能只在其中一处成立。"""
+        r = CLIStatusReporter("zh", enabled=False, stream=io.StringIO())
+        for action in self.ACTIONS:
+            assert r.tool_digest_line("process", self._args(action)) == (
+                f"{self.ICONS[action]} 进程: "
+                + self.ZH[action].replace(" {proc_id}", " proc_ab12cd")
+            )
+
+    # ── 5. 门禁：locales check 绿（key 集合一致 + 禁止中英混排）──
+
+    def test_locales_check_green(self):
+        from shepherd.locales import check_locales_sync, check_no_mixed_language
+        ok, report = check_locales_sync()
+        assert ok, report
+        ok2, report2 = check_no_mixed_language()
+        assert ok2, report2
+
+
 class TestToolLabelIconCoverage:
     """切片3：注册表全量覆盖守卫（防复发）+ 守卫自身必须「会咬人」。"""
 

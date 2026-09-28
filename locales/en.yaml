@@ -200,6 +200,12 @@ tool:
       create: "create {name}"
       patch: "update {name}"
       archive: "archive {name}"
+    process:                          # multi-action tool · 单工具多动作（按 args[action] 分支）
+      list: "list processes"
+      poll: "check {proc_id}"
+      log: "log {proc_id}"
+      wait: "wait {proc_id}"
+      kill: "force-close {proc_id}"
   arg_list_count: "{n} items"            # list arg summary · list 参数摘要
   # Semantic words for argument values (design §2.8.3): humans read intent,
   # not field names. **Empty label = that value IS the default ⇒ not shown**

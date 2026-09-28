@@ -199,6 +199,12 @@ tool:
       create: "创建 {name}"
       patch: "更新 {name}"
       archive: "备份 {name}"
+    process:                          # 单工具多动作（按 args[action] 分支）· multi-action tool
+      list: "查看列表"
+      poll: "查看状态 {proc_id}"
+      log: "查看日志 {proc_id}"
+      wait: "等待执行 {proc_id}"
+      kill: "强制关闭 {proc_id}"
   arg_list_count: "{n} 项"                # list 参数摘要 · list arg summary
   # 参数取值的语义词 · semantic words for argument values (设计 §2.8.3):
   # 人类读的是意图，不是字段名 ⇒ 技术值先查这张表，未登记才按原值显示。

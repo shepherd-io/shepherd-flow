@@ -193,8 +193,9 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 **工具级（已登记，无需新增）**：`tool.label.process` = 「进程」/`process`；
 `TOOL_ICONS["process"]` = ⚙️。
 
-**动作级（待补）** —— 中英必须**同批**加（`python -m shepherd.locales check` 校验
-key 集合一致 + 禁止中英混排）：
+**动作级（已登记）** —— 中英**同批**登记（`python -m shepherd.locales check` 校验
+key 集合一致 + 禁止中英混排）；判据
+`tests/test_status_reporter.py::TestProcessToolActionLabelsIcons`：
 
 | action | 中文 | English | 图标 |
 |---|---|---|---|
@@ -407,6 +408,9 @@ python3 -m pytest tests/test_process_tool.py -q
 
 # 完成通知与事件限速（只发一条 / 失败必达 / 失联留痕 / 命中限速 / 降级 / 未接线留痕）
 python3 -m pytest tests/test_proc_notify.py -q
+
+# 进程工具的动作级文案与图标（五动作各一行 · 图标 + 中英短语 · 同动作不同 proc_id 可判别）
+python3 -m pytest tests/test_status_reporter.py::TestProcessToolActionLabelsIcons -q
 
 # 全量
 python3 -m pytest tests/ -q
