@@ -89,6 +89,42 @@ PROC_TAIL_LINES = 20
 #: `process(action="log")` 默认返回行数 · default line count for the log action
 PROC_LOG_DEFAULT_LIMIT = 200
 
+# ── 通知与事件限速 · Notifications & event rate limiting（§5.2 纪律 2 与 5）──
+# 与上面同一纪律：**一处登记，别处引用**。
+#
+# 为什么通知也要有边界：①**完成通知**必须必达（不许静默），所以它**不受**下面
+# 两个旋钮影响；②**命中通知**（关键字监听的逐条命中）会随输出量线性增长 ——
+# 一条每秒打印一行的任务十秒就够把聊天刷爆，而**通知洪水比不通知更糟**
+# （人被淹了以后连真通知也看不见）。所以命中通知必须冷却 + 可降级。
+PROC_HIT_COOLDOWN_ENV = "SHEPHERD_PROC_HIT_COOLDOWN"
+#: 同一「任务 × 关键字」的命中通知冷却（秒）—— 窗口内只报一次
+#: （15s 取自设计 §5.2 纪律 5；窗口内的命中**不丢**，只是不逐条报）
+PROC_HIT_COOLDOWN_DEFAULT = 15
+
+PROC_HIT_DEGRADE_AFTER_ENV = "SHEPHERD_PROC_HIT_DEGRADE_AFTER"
+#: 同一命中累计到多少次 ⇒ **降级为「仅在结束时通知」**
+#: （降级通告只发一次，之后的命中只计数、不再打扰）
+PROC_HIT_DEGRADE_AFTER_DEFAULT = 3
+
+PROC_WATCH_MAX_ENV = "SHEPHERD_PROC_WATCH_MAX"
+#: 单任务可登记的关键字条数上限（防「关键字比日志还长」）
+PROC_WATCH_MAX_DEFAULT = 5
+
+
+def proc_hit_cooldown() -> int:
+    """命中通知冷却（秒）· per-key hit-notification cooldown in seconds."""
+    return env_int(PROC_HIT_COOLDOWN_ENV, PROC_HIT_COOLDOWN_DEFAULT)
+
+
+def proc_hit_degrade_after() -> int:
+    """命中降级阈值（累计命中次数）· hit count that triggers degradation."""
+    return env_int(PROC_HIT_DEGRADE_AFTER_ENV, PROC_HIT_DEGRADE_AFTER_DEFAULT)
+
+
+def proc_watch_max() -> int:
+    """单任务关键字条数上限 · cap on watch patterns per task."""
+    return env_int(PROC_WATCH_MAX_ENV, PROC_WATCH_MAX_DEFAULT)
+
 
 def proc_max_concurrent() -> int:
     """并发后台进程数上限（防泄漏）· cap on concurrent background processes."""

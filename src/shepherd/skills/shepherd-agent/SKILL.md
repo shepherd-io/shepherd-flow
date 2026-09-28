@@ -46,6 +46,36 @@ progressive index into context. Use `skill_view(name)` to load full text.
 - Tool changes require `/reset` to take effect (protects prompt caching)
 - Memory is auto-managed by the imprint engine — no manual MEMORY.md maintenance
 
+## Long-Running Tasks
+
+Anything that can outlive the foreground time budget (builds, test suites, deployments,
+crawls, starting a server) runs in the background — never `sleep N` to "wait" for it:
+
+1. `terminal(command="…", background=True)` → returns a handle `proc_<id>` immediately;
+   the foreground budget is not spent
+2. `process(action="wait", proc_id="proc_<id>", timeout=…)` → returns when the process
+   **actually ends** (exit code + tail), not when the timeout expires; `list` / `poll` /
+   `log` (bounded) / `kill` (whole process group) cover the rest
+3. To be told when a keyword shows up, pass `watch_patterns=["READY"]` **at start time** —
+   hit notifications are rate-limited (one per 15s per pattern; after 3 hits they degrade to
+   end-only notification). Notification floods are worse than no notification at all
+
+**Forbidden judgements** — these only look like supervision:
+
+- `sleep N` to burn time: waiting is a bet, not a judgement (finish early ⇒ the wait was
+  wasted, finish late ⇒ you still guessed wrong), and it eats the foreground budget
+- `pgrep` / PID changes as "done / ready" evidence: a freshly started process matches before
+  it is ready, a zombie still matches, and the check can match the caller itself
+- `tail` on a self-managed log instead of the handle: you lose the head, and errors live there
+
+**Ready judgement + bounded wait instead**: wait for the **readiness line in the log**
+(or a state field reaching its target), with an upper bound on how long you wait.
+A process ending always notifies you (success / failure + exit code + tail); failures go
+through the must-deliver path, so **silent failure is not an option** — you do not need to
+poll in a loop.
+
+Design: `docs/design/tool-system.md` §5.2
+
 ## Multi-Agent Collaboration
 
 - Task dispatch via kanban: `kanban_create(assignee=...)`

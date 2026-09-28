@@ -38,6 +38,7 @@ process_contract:
     - write_file
     - patch
     - terminal
+    - process
     - todo
   min_steps: 5
   edit_permission: reviewed

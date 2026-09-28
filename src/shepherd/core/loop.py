@@ -400,6 +400,43 @@ def _emit_progress(**fields: Any) -> None:
         print(f"[steer] ⚠️ progress hook failed: {exc}", flush=True)
 
 
+def sweep_background_notifications() -> str:
+    """后台任务的**主动**通知（Agent 循环每轮边界调一次）· Active sweep.
+
+    设计 §5.2 纪律 2「完成 / 失败必须可见」的**主动那一半**：
+
+      · ``process(action="wait")`` 是**被动**的 —— 调用方得先来问；
+      · 本函数是**主动**的 —— 每轮边界扫一遍句柄表，于是「后台任务结束了」
+        不必等到下一次工具交互才可见。
+
+    两条路**同时**发（缺一条都算没做到「可见」）：
+
+      · 人类侧：句柄层内部经 :mod:`shepherd.tools.proc_notify` 的 sink 投递
+        （成功 ⇒ 工具消息组；失败 / 失联 ⇒ 必达通道）；
+      · 模型侧：本函数把文本返回给调用方注入上下文 —— 模型下一轮就能看到
+        「我刚起的那个任务已经失败了」，而不是傻等或盲重跑。
+
+    Returns:
+        本轮新产生的通知文本块（无 ⇒ ``""``）。**绝不抛异常** ——
+        通知层绝不是主通路的前提（sweep 坏了最多是「通知晚一轮」）。
+    """
+    try:
+        from ..tools import proc_registry
+
+        texts = proc_registry.get_registry().sweep()
+    except Exception as exc:  # noqa: BLE001 - 通知失败绝不杀 run
+        print(f"[proc] ⚠️ background sweep failed (通知晚一轮): {exc}", flush=True)
+        return ""
+    if not texts:
+        return ""
+    return (
+        "🔔 后台任务通知 · background task notifications\n"
+        "（这些任务由你之前用 `terminal(background=True)` 起，现已结束 —— "
+        "**不必**再去 poll；要细节用 `process(action=\"log\", …)`）\n\n"
+        + "\n\n".join(texts)
+    )
+
+
 async def agent_loop(
     user_message: str,
     config: dict[str, Any],
@@ -628,6 +665,32 @@ async def agent_loop(
             break
 
         turn_start = time.time()
+        # ── 后台任务通知（**主动推**）· Background-task notifications ──
+        # 设计 §5.2 纪律 2：进程结束时主动推一条 —— 不必等到下一次工具交互。
+        # 两条路**同时**走：人类侧由句柄层内部经 sink 投递（成功进工具消息组、
+        # 失败走必达通道）；模型侧就是下面这条注入 —— 于是模型下一轮就能看到
+        # 「我刚起的那个任务已经失败了」，而不是傻等或再 poll 一次。
+        # 注入形态与末段提醒同一槽位（额外追加一条 user 消息，不改写 tool_result、
+        # 不阻断任何工具调用）；sweep 自身失败绝不杀 run（通知层不是通路前提）。
+        _bg_note = sweep_background_notifications()
+        if _bg_note:
+            messages.append(
+                {"role": "user", "content": [{"type": "text", "text": _bg_note}]}
+            )
+            print(
+                f"[proc] 🔔 injected background notification(s) into turn {_turn + 1} "
+                f"({len(_bg_note)} chars)",
+                flush=True,
+            )
+            if audit:
+                audit.log_decision(
+                    session_id=session_id,
+                    turn_number=_turn + 1,
+                    decision_type="background_notification",
+                    summary=f"Turn {_turn + 1}: injected background notification(s)",
+                    context_snapshot=_bg_note[:STEER_MAX_CHARS],
+                    model_name=model_name,
+                )
         # 进度上报：本轮迭代数（忙碌回执的 `iteration n/max` 用）
         _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool="")
 

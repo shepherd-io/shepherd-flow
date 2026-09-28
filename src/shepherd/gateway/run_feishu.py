@@ -989,6 +989,26 @@ _report_card_set_sinks(
 #    ``set_framework_event_sink`` 的轻量回调模式；摘除 = 传 ``None``（分组消失，
 #    消息照发 —— 体验增强，不是通路前提）。
 set_tool_group_break_sink(reporter.break_tool_group)
+
+# ── 后台任务通知 ⇒ 同一条投递层 · Route background-task notifications here ──
+# 设计 §5.2 纪律 2「完成 / 失败必须可见」的**投递点**：进程结束时主动推一条
+# （成功 / 失败 + 退出码 + 尾部）。**不另立通道** —— 就是状态层/reporter 这一条，
+# 只是按「是否必须看见」分两档：
+#   · 成功 / 关键字命中 ⇒ ``emit("tool", …)`` ⇒ **工具消息组**（灰字进度形态，轻量）
+#   · 失败 / 失联（rc≠0 / lost）/ 降级通告 ⇒ ``framework_event=True`` ⇒ **必达通道**
+#     （post+md；不受 ``throttle_sec`` 节流、也不受 ``/tools off`` 影响 ——
+#      「失败不许静默」不能被一个显示开关吃掉，那正是最坏的一类静默）
+# 摘除 = ``set_sink(None)`` ⇒ 回落 stderr 留痕（仍不静默，只是不进聊天）。
+# 见 docs/design/tool-system.md §5.2 纪律 2。
+from shepherd.tools.proc_notify import set_sink as _set_proc_notify_sink
+
+
+def _deliver_proc_notification(kind: str, text: str, critical: bool) -> None:
+    """后台任务通知出站（**同一条**投递层·不另立通道）· Proc-notification egress."""
+    reporter.emit("tool", text, framework_event=bool(critical))
+
+
+_set_proc_notify_sink(_deliver_proc_notification)
 _DELIVERY_ENGINE.configure(
     agent=PROFILE,
     translator=reporter.locales.t,

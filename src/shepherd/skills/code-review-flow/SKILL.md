@@ -26,6 +26,7 @@ process_contract:
     - read_file
     - search_files
     - terminal
+    - process
     - send_message
   min_steps: 4
   edit_permission: reviewed

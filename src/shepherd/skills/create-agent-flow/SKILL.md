@@ -30,6 +30,7 @@ process_contract:
   estimated_duration: "30-90 min"
   tools_required:
     - terminal
+    - process
     - write_file
     - read_file
     - lark-cli-guide

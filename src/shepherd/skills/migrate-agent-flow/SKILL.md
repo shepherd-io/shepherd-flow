@@ -24,6 +24,7 @@ process_contract:
   estimated_duration: "1-4 hours (per agent)"
   tools_required:
     - terminal
+    - process
     - write_file
     - read_file
     - lark-cli-guide

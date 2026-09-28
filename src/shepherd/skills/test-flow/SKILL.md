@@ -27,6 +27,7 @@ process_contract:
     - search_files
     - read_file
     - terminal
+    - process
     - todo
     - write_file
   min_steps: 4

@@ -14,8 +14,10 @@
 （刚起、僵尸、命中自己都会骗人）/ ``tail`` 丢头部（错误恰好在头部）/
 **没有句柄 ⇒ 无法可靠 wait · kill** / **失败静默**。
 
-本模块只负责**句柄**这一层：登记 / 状态 / 退出码 / 有界读取 / 杀进程组。
-「完成通知的主动投递」走既有投递层，属另一步，不在本模块。
+本模块负责**句柄**这一层：登记 / 状态 / 退出码 / 有界读取 / 杀进程组；以及
+「完成 / 失败看得见」的**触发点**（纪律 2）与「关键字命中限速」（纪律 5）——
+通知的**生成与限速**在 :mod:`shepherd.tools.proc_notify`，**投递**走既有投递层
+（网关注入 sink，不另立通道）。
 
 三条硬纪律（``tests/test_process_tool.py`` 逐条覆盖）：
 
@@ -25,9 +27,12 @@
   3. 句柄**不跨进程重启** —— 读到别的化身留下的句柄必须**明确报错**，
      不许「看起来还在跑」
 
-关于纪律 2 的边界：本模块**不设常驻回收线程**（那是下一步「完成通知」的事）。
-僵尸不会活过**下一次句柄交互** —— ``start`` / ``get`` / ``list`` / ``kill`` / ``wait``
-都会先 ``poll()`` 收一遍。``wait`` 的轮询循环本身也在实时收。
+关于纪律 2 的边界（**完成通知版**）：本模块仍**不设常驻回收线程** ——
+通知在「观察到状态迁移」的那一刻发出，观察点有三处：任何句柄交互
+（``start`` / ``get`` / ``list`` / ``kill`` / ``wait``）、``wait`` 的轮询循环、
+以及 :meth:`ProcRegistry.sweep`（Agent 循环每轮调用一次）。**通知只发一次**
+（``ProcRecord.notified`` 挡重复）；进程提前消失（``lost``，拿不到退出码）
+同样发一条 —— 禁止静默。
 
 Design: docs/design/tool-system.md §5.2
 """
@@ -45,6 +50,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .. import paths
+from . import proc_notify
 from .tool_limits import (
     PROC_LOG_DEFAULT_LIMIT,
     PROC_MAX_CONCURRENT_ENV,
@@ -130,6 +136,13 @@ class ProcRecord:
     ended_at: float | None = None
     workdir: str = ""
     note: str = ""
+    #: 关键字监听清单（**字面子串匹配**，不是正则 —— 关键字是日志里的字面词，
+    #: 让 `a+b` / `total: 10` 这类内容按正则解释只会骗人）· Watch patterns.
+    watch: tuple[str, ...] = ()
+    #: 已扫描过的日志行数（命中扫描的游标：只扫**新增**行）· Lines already scanned.
+    hit_lines: int = 0
+    #: 完成通知是否**已发**（挡重复：refresh 被高频调用，通知只该有一条）
+    notified: bool = False
 
     def elapsed(self, now: float | None = None) -> float:
         """已跑（或跑到结束）秒数 · Seconds elapsed (frozen once ended)."""
@@ -151,6 +164,8 @@ class ProcRecord:
         parts.append(f"pid={self.pid}")
         parts.append(self.duration_text(now))
         line = "  ".join(parts) + f"  `{self.command}`"
+        if self.watch:
+            line += f"  watch={list(self.watch)}"
         if self.note:
             line += f"\n    ↳ {self.note}"
         return line
@@ -200,8 +215,17 @@ class ProcRegistry:
         return self.proc_dir() / f"{proc_id}.json"
 
     # ── 起任务 ────────────────────────────────────────────────────────────
-    def start(self, command: str, workdir: str = "") -> ProcRecord:
+    def start(
+        self, command: str, workdir: str = "", watch: tuple[str, ...] | list[str] = ()
+    ) -> ProcRecord:
         """起一个后台任务并登记句柄 · Spawn a background task, register its handle.
+
+        Args:
+            command: shell 命令。
+            workdir: cwd（空 = 继承）。
+            watch: 关键字监听清单（**字面子串**）；命中通知受
+                ``PROC_HIT_COOLDOWN`` / ``PROC_HIT_DEGRADE_AFTER`` 限速
+                （见 :mod:`shepherd.tools.proc_notify`）。
 
         Raises:
             ProcHandleError: 命令为空。
@@ -256,6 +280,7 @@ class ProcRegistry:
             command=command,
             started_at=time.time(),
             workdir=workdir or "",
+            watch=tuple(str(p) for p in (watch or ()) if str(p or "").strip()),
         )
         self._records[proc_id] = record
         self._procs[proc_id] = popen
@@ -282,6 +307,13 @@ class ProcRegistry:
                 f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(trace.get('started_at') or 0)))}"
                 f" 命令 `{str(trace.get('command') or '')[:80]}`"
             )
+            # 留痕（纪律 3 的对偶）：读旧句柄**必须**留下痕迹，不许只在返回值里
+            # 说一句就完了 —— 调用方可能把这条错误吞掉，而「有人读了别的化身留下的
+            # 句柄」这件事本身是排障时最想知道的那一类事实。
+            proc_notify.note_trace(
+                f"读到失效句柄 `{key}`（来自上一次化身）⇒ 已明确拒绝：{detail}",
+                proc_id=key,
+            )
             raise HandleExpired(
                 f"句柄 {key} 已失效 —— 句柄**不跨进程重启**（设计 §5.2 纪律 1）。\n"
                 f"   上一次运行的痕迹：{detail}\n"
@@ -305,8 +337,17 @@ class ProcRegistry:
         self._reap_all()
         return sorted(self._records.values(), key=lambda r: r.started_at)
 
-    def refresh(self, record: ProcRecord) -> ProcRecord:
-        """刷新单条状态（顺带收僵尸）· Refresh one record's state (reaps the child)."""
+    def refresh(self, record: ProcRecord, *, collect: list[str] | None = None) -> ProcRecord:
+        """刷新单条状态（收僵尸 + 扫新增命中 + 结束时发通知）· Refresh one record.
+
+        三件事**同处一次刷新**，因为它们看的是同一份事实（进程对象 / pid /
+        日志尾巴），分三处查会各查一遍、还可能查到互相矛盾的三份快照。
+
+        Args:
+            record: 句柄记录。
+            collect: 非 ``None`` ⇒ 把本次**新产生**的通知文本追加进去（调用方
+                可以据此同时注入模型上下文；投递给人类已在本方法内部完成）。
+        """
         popen = self._procs.get(record.proc_id)
         if popen is not None:
             rc = popen.poll()                # poll() = 非阻塞 waitpid ⇒ 僵尸在此被收
@@ -322,7 +363,89 @@ class ProcRegistry:
             record.ended_at = time.time()
             record.note = "进程已消失且未由本句柄回收（拿不到退出码）"
             self._persist(record)
+        self.scan_hits(record, collect=collect)
+        self._announce(record, collect=collect)
         return record
+
+    # ── 关键字命中（限速）· Watch hits（rate-limited）──────────────────────
+    def scan_hits(self, record: ProcRecord, *, collect: list[str] | None = None) -> list[str]:
+        """扫**新增**输出行里的关键字，（按限速）报出去 · Scan new lines for watch hits.
+
+        两处判据，缺一处就退化成通知洪水：
+
+          · **游标只扫新增行**（``record.hit_lines``）—— ``wait`` 的轮询循环
+            每 50ms 刷新一次，不设游标就会把同一行报上几百遍；
+          · **限速**（冷却 + 降级）在 :mod:`shepherd.tools.proc_notify` ——
+            任务自己刷屏时，逐条报等于让人类把聊天关掉。
+
+        关键字是**字面子串**（不是正则）：日志里的关键字是字面词，
+        ``total: 10`` / ``a+b`` 这种内容按正则解释只会骗人。
+
+        Returns:
+            本次真的报出去的文本列表（被限速的**不在此列**，但仍在账本里）。
+        """
+        if not record.watch:
+            return []
+        lines = self._log_lines(record.proc_id)
+        if len(lines) <= record.hit_lines:
+            return []
+        fresh = lines[record.hit_lines:]
+        record.hit_lines = len(lines)
+        out: list[str] = []
+        for line in fresh:
+            for pattern in record.watch:
+                # 字面子串匹配（**不是正则**）—— 命中判据在句柄层这一处，
+                # 通知层只管「报不报」（限速），不管「算不算命中」。
+                if pattern not in line:
+                    continue
+                text = proc_notify.note_hit(record.proc_id, pattern, line)
+                if text is not None:
+                    out.append(text)
+        if collect is not None and out:
+            collect.extend(out)
+        return out
+
+    # ── 完成通知（必达 · 只一次）· Completion notification（once, must-deliver）──
+    def _announce(self, record: ProcRecord, *, collect: list[str] | None = None) -> str:
+        """任务结束时投**一条**通知（成功 / 失败 + 退出码 + 尾部）· Announce once.
+
+        纪律 2「完成 / 失败必须可见」的落地：
+
+          · ``notified`` 挡重复 —— ``refresh`` 在 ``wait`` 里每 50ms 调一次，
+            不挡就是「同一个任务报 N 遍」；
+          · **不限速** —— 一次任务只发一条，它本来就不是洪水源（限速管的是
+            关键字命中那种会随输出量增长的量）；
+          · 失败（rc≠0）/ 失联（``lost``）⇒ ``critical`` ⇒ 投递层走**必达通道**，
+            不许静默；成功 ⇒ 进工具消息组（灰字）。
+          · ``lost`` 也走这里 —— 「进程提前消失」同样留痕，不静默丢弃。
+        """
+        if record.state == STATE_RUNNING or record.notified:
+            return ""
+        record.notified = True
+        text, _critical = proc_notify.notify_finish(
+            record, tail=self.tail(record.proc_id)
+        )
+        self._persist(record)
+        if collect is not None:
+            collect.append(text)
+        return text
+
+    # ── 主动推（Agent 循环每轮调一次）· Active sweep ──────────────────────
+    def sweep(self) -> list[str]:
+        """刷一遍全部句柄，返回本轮**新产生**的通知文本 · Sweep every handle.
+
+        ``wait`` 是被动的（调用方得先来问）；``sweep`` 是**主动**的那一半 ——
+        Agent 循环每轮边界调一次，于是「任务在后台结束了」不必等到下一次
+        工具交互才可见。通知**两路同时出去**：人类（本方法内部经 sink 投递）
+        ＋ 模型（返回值由调用方注入上下文）。
+
+        Returns:
+            本轮新产生的通知文本（**已投递过**；顺序 = 登记顺序）。
+        """
+        out: list[str] = []
+        for record in list(self._records.values()):
+            self.refresh(record, collect=out)
+        return out
 
     # ── 读输出（有界）────────────────────────────────────────────────────
     def read_log(
@@ -407,6 +530,12 @@ class ProcRegistry:
             label = _kill_process_group(popen)
         else:
             label = self._kill_by_pid(record.pid)
+        # 终止是**主动动作**（调用方要求的）⇒ 完成通知里要能看出来，
+        # 否则 rc=-9 会被读成「任务自己崩了」。
+        # 只在**本来还在跑**时写：对已结束的句柄调 kill 不该改写它既有的留痕
+        # （那会把「进程自己消失」的 note 覆盖成「调用方终止」——同一条记录两种死因）。
+        if record.state == STATE_RUNNING:
+            record.note = f"已由调用方终止（{label}，杀整个进程组）"
         self.refresh(record)
         return label
 
@@ -452,6 +581,8 @@ class ProcRegistry:
                 continue
             self._records.pop(key, None)
             self._procs.pop(key, None)
+            # 通知账本随句柄一起回收（否则「任务 × 关键字」的账本会无限增长）
+            proc_notify.get_notifier().forget(key)
             for path in (self.record_path(key), self.log_path(key)):
                 try:
                     path.unlink()

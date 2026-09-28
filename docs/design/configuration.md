@@ -54,6 +54,9 @@
 | `SHEPHERD_PROC_OUTPUT_LIMIT` | 单个后台任务**返回给调用方**的输出上限（默认 **32768** 字节；超出**截断保尾**） |
 | `SHEPHERD_PROC_HANDLE_TTL` | 后台任务句柄存活 TTL（默认 **86400s**；只回收**已结束**的句柄，**不跨进程重启**） |
 | `SHEPHERD_PROC_WAIT_MAX` | `process(action="wait")` 单次等待上限（默认 **600s**；与前台上限同量级） |
+| `SHEPHERD_PROC_HIT_COOLDOWN` | 关键字命中通知的冷却（默认 **15s**；同一「任务 × 关键字」窗口内只报一次） |
+| `SHEPHERD_PROC_HIT_DEGRADE_AFTER` | 命中累计到几次**降级为仅在结束时通知**（默认 **3**；通告只发一次） |
+| `SHEPHERD_PROC_WATCH_MAX` | 单任务可登记的关键字条数上限（默认 **5**；超限**拒绝**并给出上限） |
 | `SHEPHERD_TOOL_GROUP_EDIT_INTERVAL` | 工具进度消息的编辑间隔（默认 **3.0s**） |
 | `SHEPHERD_TOOL_GROUP_FLUSH_LINES` | 工具进度"攒够几行立刻刷"（默认 **5 行**） |
 

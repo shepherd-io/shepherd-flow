@@ -24,6 +24,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import proc_registry
+from . import proc_notify
 from .proc_registry import (
     STATE_EXITED,
     STATE_LOST,
@@ -32,12 +33,16 @@ from .proc_registry import (
 )
 from .tool_limits import (
     PROC_HANDLE_TTL_ENV,
+    PROC_HIT_COOLDOWN_ENV,
+    PROC_HIT_DEGRADE_AFTER_ENV,
     PROC_LOG_DEFAULT_LIMIT,
     PROC_MAX_CONCURRENT_ENV,
     PROC_OUTPUT_LIMIT_ENV,
     PROC_TAIL_LINES,
     PROC_WAIT_MAX_ENV,
     proc_handle_ttl,
+    proc_hit_cooldown,
+    proc_hit_degrade_after,
     proc_max_concurrent,
     proc_output_limit,
     proc_wait_max,
@@ -98,16 +103,38 @@ def _render_list(registry: proc_registry.ProcRegistry) -> str:
     return "\n".join(lines)
 
 
+def _watch_block(record: ProcRecord) -> str:
+    """关键字监听与命中账本（无监听 ⇒ 空串）· Watch list + hit ledger.
+
+    账本**如实**呈现被限速的条数：限速是「不逐条报」，不是「没发生」——
+    假装一次没发生，排障时会失真（「我明明看到它跑了 50 次」）。
+    """
+    if not record.watch:
+        return ""
+    states = proc_notify.get_notifier().states_for(record.proc_id)
+    lines = [
+        f"关键字监听 · watch: {list(record.watch)}（字面子串；命中通知限速："
+        f"同一条 {proc_hit_cooldown()}s 只报一次 / 累计 {proc_hit_degrade_after()} 次"
+        f"降级为仅在结束时通知）"
+    ]
+    for pattern in record.watch:
+        st = states.get(pattern)
+        lines.append(f"   ↳ `{pattern}`：{st.describe() if st and st.total else '尚无命中'}")
+    return "\n".join(lines)
+
+
 def _render_poll(registry: proc_registry.ProcRegistry, proc_id: str) -> str:
     record = registry.get(proc_id)
-    return "\n".join(
-        [
-            _headline(record),
-            f"命令 · command: `{record.command}`",
-            f"日志 · log: {registry.log_path(record.proc_id)}",
-            _tail_block(record),
-        ]
-    )
+    lines = [
+        _headline(record),
+        f"命令 · command: `{record.command}`",
+        f"日志 · log: {registry.log_path(record.proc_id)}",
+    ]
+    watch = _watch_block(record)
+    if watch:
+        lines.append(watch)
+    lines.append(_tail_block(record))
+    return "\n".join(lines)
 
 
 def _render_log(
@@ -254,7 +281,9 @@ _LIMITS_HINT = (
     f"（`{PROC_MAX_CONCURRENT_ENV}`）· 单任务返回输出上限 {proc_output_limit()} 字节"
     f"（截断**保尾**，`{PROC_OUTPUT_LIMIT_ENV}`）· 句柄 TTL {proc_handle_ttl()}s"
     f"（`{PROC_HANDLE_TTL_ENV}`，**不跨进程重启**）· `wait` 单次上限 {proc_wait_max()}s"
-    f"（`{PROC_WAIT_MAX_ENV}`）。"
+    f"（`{PROC_WAIT_MAX_ENV}`）· 命中通知限速：同一条 {proc_hit_cooldown()}s 只报一次"
+    f"（`{PROC_HIT_COOLDOWN_ENV}`）、累计 {proc_hit_degrade_after()} 次降级为"
+    f"仅在结束时通知（`{PROC_HIT_DEGRADE_AFTER_ENV}`）。"
 )
 
 process: dict[str, Any] = {
@@ -269,6 +298,8 @@ process: dict[str, Any] = {
         "  - wait：**等它真结束**（带 timeout）—— 返回退出码 + 尾部，"
         "不是等满 timeout；没结束就如实说「仍在跑 + 尾部」\n"
         "  - kill：终止 —— **杀整个进程组**（孙进程一起收）\n\n"
+        "任务结束时**会主动推一条**完成 / 失败通知（成功 / 失败 + 退出码 + 尾部），"
+        "失败不许静默 —— 所以**不必**盯着轮询。\n\n"
         "不要用 `sleep N` 撑时间，也不要用 `pgrep` / PID 当完成判据：那是在赌时间"
         "（`pgrep` 命中 ≠ 完成 —— 刚起、僵尸、命中自己都会骗人）。"
         "要等就 `wait`，要终止就 `kill`。\n\n"

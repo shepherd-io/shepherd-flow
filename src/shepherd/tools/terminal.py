@@ -30,8 +30,14 @@ from ..security.self_guard import (
 )
 from . import proc_registry
 from .tool_limits import (
+    PROC_HIT_COOLDOWN_ENV,
+    PROC_HIT_DEGRADE_AFTER_ENV,
+    PROC_WATCH_MAX_ENV,
     TERMINAL_MAX_TIMEOUT_ENV,
     TERMINAL_TIMEOUT_ENV,
+    proc_hit_cooldown,
+    proc_hit_degrade_after,
+    proc_watch_max,
     terminal_timeout_default,
     terminal_timeout_max,
 )
@@ -139,18 +145,75 @@ def _kill_process_group(proc: subprocess.Popen) -> str:
     return "killed"
 
 
-def _start_background(command: str, cwd: str, res: Any, note: str = "") -> str:
+def _resolve_watch(raw: Any, *, background: bool) -> tuple[tuple[str, ...], str, str]:
+    """→ ``(生效清单, 忽略说明, 拒绝文案)`` · Resolve the keyword-watch list.
+
+    三条规则（每条都对应一类「隐形边界」）：
+
+      1. **只有后台任务有意义**：前台命令跑完才返回，没有「边跑边观察」这回事
+         ⇒ 明说忽略，不静默吞参数。
+      2. **上限必须可见**（``PROC_WATCH_MAX``）：关键字越多越接近「把日志全搬过来」。
+         超上限 ⇒ **明确拒绝**（不截断 —— 截断会让调用方以为「我给了 8 条」）。
+      3. **字面子串**：关键字是日志里的字面词；按正则解释 ``total: 10`` /
+         ``a+b`` 只会骗人（见 :mod:`shepherd.tools.proc_registry`）。
+    """
+    if raw is None:
+        return (), "", ""
+    if isinstance(raw, str):
+        items: list[Any] = [raw]      # 单个字符串 = 一个关键字（不是拆成字）
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = list(raw)
+    else:
+        return (), "", (
+            f"❌ `watch_patterns` 必须是字符串列表，收到 {type(raw).__name__}。"
+            "**本条未执行**。"
+        )
+
+    cleaned: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            return (), "", (
+                f"❌ `watch_patterns` 里每一条都必须是非空字符串 —— 收到 {item!r}。"
+                "**本条未执行**。"
+            )
+        name = item.strip()
+        if name not in cleaned:
+            cleaned.append(name)
+    if not cleaned:
+        return (), "", ""
+
+    if not background:
+        return (), (
+            f"注 · note: `watch_patterns` 只对后台任务有效（前台命令跑完才返回，"
+            f"没有「边跑边观察」这回事）—— 本次已忽略 {cleaned!r}。\n"
+        ), ""
+
+    ceiling = proc_watch_max()
+    if len(cleaned) > ceiling:
+        return (), "", (
+            f"❌ `watch_patterns` 最多 {ceiling} 条（`{PROC_WATCH_MAX_ENV}` 可调），"
+            f"收到 {len(cleaned)} 条 —— **本条未执行**。\n"
+            f"   挑真正代表「就绪 / 失败」的那几个关键字；命中通知本身也有限速"
+            f"（同一条 {proc_hit_cooldown()}s 内只报一次，连续命中降级为仅在结束时通知）。"
+        )
+    return tuple(cleaned), "", ""
+
+
+def _start_background(
+    command: str, cwd: str, res: Any, note: str = "", watch: tuple[str, ...] = ()
+) -> str:
     """起后台任务并**立即**返回句柄 · Spawn a background task, return its handle now.
 
     返回得越早越好 —— 起后台的全部意义就是**不占前台时间预算**（验收判据：
     5s 的任务 ⇒ 前台 < 1s 拿到句柄，且句柄下一轮仍可用）。
 
     输出落盘、进程组、状态与退出码全部交给
-    :mod:`shepherd.tools.proc_registry`（句柄登记表）。
+    :mod:`shepherd.tools.proc_registry`（句柄登记表）；结束时的**主动通知**与
+    关键字**命中通知**（含限速）也由它触发。
     """
     registry = proc_registry.get_registry()
     try:
-        record = registry.start(command, cwd)
+        record = registry.start(command, cwd, watch=watch)
     except proc_registry.ProcHandleError as exc:
         return f"❌ 无法起后台任务：{exc}"
     except OSError as exc:      # 起进程就失败（cwd 权限 / 资源不足…）
@@ -166,6 +229,14 @@ def _start_background(command: str, cwd: str, res: Any, note: str = "") -> str:
         f"pid: {record.pid}",
         f"命令 · command: `{command}`",
         f"日志 · log: {registry.log_path(handle)}",
+    ]
+    if watch:
+        parts.append(
+            f"关键字监听 · watch: {list(watch)}（**字面子串**；命中通知受限速 ——"
+            f"同一条 {proc_hit_cooldown()}s 内只报一次，累计 "
+            f"{proc_hit_degrade_after()} 次后降级为仅在结束时通知）"
+        )
+    parts.extend([
         "",
         "⏱️ 不占前台时间预算 —— 接下来用 `process` 工具跟进"
         "（别用 `sleep` 等、别用 `pgrep` 探活）：",
@@ -174,7 +245,8 @@ def _start_background(command: str, cwd: str, res: Any, note: str = "") -> str:
         "等它结束（退出码 + 尾部）",
         f'- `process(action="log", proc_id="{handle}", offset=0, limit=200)` 有界读日志',
         f'- `process(action="kill", proc_id="{handle}")` 终止（杀进程组）',
-    ]
+        "结束时**会主动推一条**完成 / 失败通知（退出码 + 尾部），不必盯着轮询。",
+    ])
     return project_context.annotate("\n".join(parts), res)
 
 
@@ -212,6 +284,7 @@ async def _handler(
     workdir: str = "",
     timeout: int | None = None,
     background: bool = False,
+    watch_patterns: Any = None,
 ) -> str:
     """Run *command* in the workspace directory and return combined output.
 
@@ -229,6 +302,9 @@ async def _handler(
         background: 起**后台任务**并立即返回句柄 ``proc_<id>``。句柄登记表见
             :mod:`shepherd.tools.proc_registry`；之后用 ``process`` 工具跟进
             （``list`` / ``poll`` / ``log`` / ``wait`` / ``kill``）。
+        watch_patterns: 关键字监听清单（**只对后台任务有效**）。任一关键字出现在
+            新增输出行里 ⇒ 发一条**限速**的命中通知；命中累计到阈值后降级为
+            「仅在结束时通知」（设计 §5.2 纪律 5）。字面子串匹配，不是正则。
     """
     # ── 时间预算先校验 · Validate the time budget FIRST ──
     # 放在最前：预算非法 ⇒ **本条压根不该开始**（不该先弹审批、更不该先跑一半）
@@ -247,6 +323,14 @@ async def _handler(
         budget, refusal = _resolve_timeout(timeout)
         if refusal:
             return refusal
+
+    # ── 关键字监听先校验 · Validate watch patterns BEFORE anything runs ──
+    # 非法清单 ⇒ **本条未执行**：跑起来才发现「参数没生效」= 看着有监听、其实没有。
+    watch, watch_note, watch_refusal = _resolve_watch(
+        watch_patterns, background=background
+    )
+    if watch_refusal:
+        return watch_refusal
 
     # ── SelfGuard 检查 · SelfGuard check before execution ──
     guard = check_command(command)
@@ -274,7 +358,7 @@ async def _handler(
     # 软提示（read_file / write_file / db_query 的建议）不追加：后台任务是一条
     # 完整命令，指引已经在下面的跟进清单里，再叠一层提示只是噪音。
     if background:
-        return _start_background(command, str(ws), res, budget_note)
+        return _start_background(command, str(ws), res, budget_note, watch=watch)
 
     # ── 软提示前置检查 · Soft-prompt pre-check (non-blocking) ──
     soft_prompts = _soft_prompt(command)
@@ -285,6 +369,8 @@ async def _handler(
         return f"Error running command '{command}': {exc}"
 
     output_parts: list[str] = []
+    if watch_note:
+        output_parts.append(watch_note.rstrip())
     if timed_out:
         # 🔴 超时**不是**"没执行"：命令已经跑了一段，副作用可能已经发生。
         #    把那段输出一并交出去 —— 调用方据此判断"做到哪了"，而不是**盲重跑**
@@ -337,7 +423,11 @@ _TIMEOUT_HINT = (
     "🖥️ 超过上限的活**别用 `sleep` 等**：`background=True` 起后台任务，"
     "**立即**返回句柄 `proc_<id>`（不占前台时间预算）；之后用 `process` 工具跟进"
     " —— `list` / `poll` / `log`（有界）/ `wait`（**等它真结束**）/ `kill`"
-    "（杀进程组）。`sleep N` 是赌时间，`pgrep` 命中 ≠ 完成。"
+    "（杀进程组）。`sleep N` 是赌时间，`pgrep` 命中 ≠ 完成。\n"
+    "🔔 任务**结束时主动推一条**完成 / 失败通知（退出码 + 尾部）—— 不必盯着轮询，"
+    f"失败也不会静默。要盯日志里的关键字就传 `watch_patterns`：命中通知**受限速**"
+    f"（同一条 {proc_hit_cooldown()}s 内只报一次，累计 {proc_hit_degrade_after()} 次"
+    "后降级为仅在结束时通知），不会把聊天刷爆。"
 )
 
 terminal: dict[str, Any] = {
@@ -392,6 +482,21 @@ terminal: dict[str, Any] = {
                     "巡检）用它，之后用 `process` 工具跟进"
                     "（`list` / `poll` / `log` / `wait` / `kill`）。"
                     "此时 `timeout` 不适用（等结果用 `process(action=\"wait\", …)`）。"
+                    "任务结束时**会主动推一条**完成 / 失败通知（退出码 + 尾部）。"
+                ),
+            },
+            "watch_patterns": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "关键字监听（**只对后台任务有效**）· Keywords to watch in the "
+                    "background task's output. 字面子串匹配（不是正则）；命中即发一条"
+                    f"**限速**的命中通知：同一条 {proc_hit_cooldown()}s 内只报一次"
+                    f"（`{PROC_HIT_COOLDOWN_ENV}`），累计到 "
+                    f"{proc_hit_degrade_after()} 次后降级为「仅在结束时通知」"
+                    f"（`{PROC_HIT_DEGRADE_AFTER_ENV}`）—— 通知洪水比不通知更糟。"
+                    f"最多 {proc_watch_max()} 条（`{PROC_WATCH_MAX_ENV}`）；"
+                    "超过上限 / 清单非法 ⇒ **本条未执行**。"
                 ),
             },
         },

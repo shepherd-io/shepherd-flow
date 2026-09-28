@@ -25,6 +25,7 @@ process_contract:
   tools_required:
     - write_file
     - terminal
+    - process
   min_steps: 3
   edit_permission: reviewed
 compatibility: "Requires write_file + terminal tools"
