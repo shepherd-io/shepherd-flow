@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 
 from shepherd import paths
 
@@ -54,3 +55,27 @@ def test_flow_db_module_constant_comes_from_the_outlet(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == str(tmp_path / "data" / "flow.db")
+
+
+def test_test_session_home_is_isolated_from_the_developer_home():
+    """测试会话的 `~` 必须是**临时目录** —— "跑测试不动开发者家目录"的总闸自检。
+
+    为什么需要这道闸：框架里仍有一批模块把默认值写成 `expanduser("~/.shepherd/…")`
+    （`approval/engine.py`、`process/requirement_log.py`、`cron/storage.py` …），
+    它们**不走 paths 出口**，而且 `run_feishu` 在 **import 期**就连接那个库 ——
+    只钉 `SHEPHERD_*` 环境变量挡不住。`tests/conftest.py` 因此在 import 期把 `HOME`
+    摘到临时目录（`SHEPHERD_HOME` **反向钉住真身**：profiles 要读真实配置）。
+
+    没人看着的闸等于没有闸 —— 这条用例把它变成红绿判据。
+    判据出处：`docs/design/configuration.md` §三（跑完全量测试，家目录 `.shepherd` 零变化）。
+    """
+    temp_home = os.environ.get("HOME", "")
+
+    assert temp_home.startswith(tempfile.gettempdir()), f"HOME 未被摘走: {temp_home}"
+    for hardcoded in (
+        "~/.shepherd/data/flow.db",
+        "~/.shepherd/data/memory.db",
+        "~/.shepherd/data/runtime.db",
+        "~/.shepherd/data/audit.db",
+    ):
+        assert os.path.expanduser(hardcoded).startswith(temp_home), hardcoded

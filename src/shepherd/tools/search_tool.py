@@ -346,12 +346,22 @@ def _build_content_argv(
     root: Path,
     file_glob: str | None,
     output_mode: str,
+    *,
+    sort: bool = True,
 ) -> list[str]:
-    """构造内容搜索命令（argv 形式，不经 shell）· content-search argv."""
+    """构造内容搜索命令（argv 形式，不经 shell）· content-search argv.
+
+    ``sort=True`` 时让 rg 按**路径**排序 —— 分页（``limit``+``offset``）必须跑在
+    **稳定顺序**上：rg 默认**多线程**输出，同一目录两次调用顺序可能不同 ⇒ 分页会
+    **重复/漏项**（实测：大批量用例同跑时 `test_offset_pagination`
+    偶发 `isdisjoint` 失败）。旧版 rg（< 13）不认 ``--sort``，由调用方回退。
+    """
     hidden_root, relaxed = _relaxed_filters(root)
 
     if engine == "rg":
         argv = ["rg", "--line-number", "--no-heading", "--with-filename", "--color=never"]
+        if sort:
+            argv += ["--sort", "path"]
         if output_mode == "files_only":
             argv.append("--files-with-matches")
         elif output_mode == "count":
@@ -788,6 +798,22 @@ def _search_contents(
         _build_content_argv(engine, pattern, search_path, file_glob, output_mode),
         timeout_s=timeout_s,
     )
+
+    if (
+        engine == "rg"
+        and not run.text.strip()
+        and run.exit_code not in (0, 1)
+        and not run.spawn_failed
+        and not run.timed_out
+    ):
+        # rg < 13 不认 ``--sort`` —— 退回无序输出（与文件名查找的 ``--sortr``
+        # 同一处理：**顺序稳定是增强，不是前提**，不能因此让搜索整体失败）。
+        run = _run_engine(
+            _build_content_argv(
+                engine, pattern, search_path, file_glob, output_mode, sort=False
+            ),
+            timeout_s=timeout_s,
+        )
 
     hard_error = ""
     body: list[str] = []

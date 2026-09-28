@@ -3,11 +3,69 @@
 from __future__ import annotations
 
 import importlib
+import os
+import tempfile
 
 import pytest
 
 from shepherd.gateway import review_insight_inbox as ri
 from shepherd.tools.registry import ToolRegistry
+
+# ── 会话级：在**任何测试模块被导入之前**把"实例数据目录"整组摘走 ────────────
+# 为什么必须在 import 期做（不能只靠下面的 autouse fixture）：
+# `shepherd.gateway.run_feishu` 这类模块在 **import 期**就把 DB 路径读成了模块常量，
+# 并**构造了持有路径的对象**（`backend` / `context_builder` / `gateway` /
+# `review_agent`，其中 `ApprovalEngine()` 会在模块级直接 `sqlite3.connect()`）。
+# pytest 的 autouse fixture 要等用例执行才跑 —— 那时 import 早已完成，改环境变量
+# 救不回来（对象里的路径改不掉）。
+#
+# 🔴 为什么**必须连 `HOME` 一起改**：框架里还有一批模块把默认值写成了
+# `expanduser("~/.shepherd/data/…")`，**不走 paths 出口**
+# （`approval/engine.py`、`process/requirement_log.py`、`cron/storage.py`、
+# `context/builder.py` …）—— 只钉 `SHEPHERD_*` 环境变量挡不住它们。
+# 这条隔离保证与 `test_import_smoke` 顶部那段**同源**（那里是同一问题的局部修法：
+# "HOME → 临时目录，这一条不可省"），这里把它**推广到整个测试会话**。
+#
+# 不这么做的后果（实测）：跑一遍测试就在**开发者家目录**留下
+# `~/.shepherd/data/*.db-wal/-shm`；HOME 换个地方（CI / 别的 coding 工具 /
+# 另一个 profile）还会凭空造出一批**空库** —— 那个空壳 `flow.db` 正是
+# "本机有生产库"判据误判的来源（见 `test_project_paths`）。
+#
+# ⚠️ `SHEPHERD_HOME` 反过来**钉住真身**（在改 HOME **之前**取）：profiles / skills
+#    仍在真实数据目录里，`run_feishu` 导入时要读真实 profile 配置 —— 改了它会全线
+#    导入失败。所以只看两个变量：`HOME`（`~` 展开）走临时，`SHEPHERD_HOME` 走真身。
+_TEST_HOME = tempfile.mkdtemp(prefix="shepherd-test-home-")
+_TEST_DATA_DIR = os.path.join(_TEST_HOME, ".shepherd", "data")
+# 目录必须先存在：`ApprovalEngine()` 等在 import 期就 connect，
+# 父目录不存在会 `unable to open database file`（假红）。
+os.makedirs(_TEST_DATA_DIR, exist_ok=True)
+
+os.environ.setdefault("SHEPHERD_HOME", os.path.expanduser("~/.shepherd"))
+os.environ["HOME"] = _TEST_HOME
+for _env_var, _file_name in (
+    ("SHEPHERD_DB_PATH", "memory.db"),
+    ("SHEPHERD_RUNTIME_DB_PATH", "runtime.db"),
+    ("SHEPHERD_FLOW_DB_PATH", "flow.db"),
+    ("SHEPHERD_AUDIT_DB_PATH", "audit.db"),
+):
+    os.environ[_env_var] = os.path.join(_TEST_DATA_DIR, _file_name)
+
+
+def _temp_db_path(tmp_path, *parts: str) -> str:
+    """临时库路径 —— **先把父目录建好**再返回。
+
+    `sqlite3.connect()` **不会**创建目录：父目录不存在就是
+    ``unable to open database file``。而这些环境变量会被**子进程继承**
+    （护栏 `test_import_smoke` 就是拿 `dict(os.environ)` 起子进程的），
+    于是"环境里恰有个指向不存在目录的变量"会让**无关的**护栏**假红** ——
+    本次正是这样踩到的：加了 memory 隔离之后，`shepherd.gateway.run_feishu`
+    的 import 链（`gateway/router.py` 的默认 `memory.db`）在子进程里连不上库。
+
+    隔离用的路径**必须能被连接**，否则隔离本身就成了假红来源。
+    """
+    path = tmp_path.joinpath(*parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return str(path)
 
 
 @pytest.fixture(autouse=True)
@@ -16,7 +74,7 @@ def _isolate_audit_db(tmp_path, monkeypatch):
     ~/.shepherd/data/audit.db (mirrors SHEPHERD_RUNTIME_DB_PATH isolation)."""
     monkeypatch.setenv(
         "SHEPHERD_AUDIT_DB_PATH",
-        str(tmp_path / "audit-test" / "audit.db"),
+        _temp_db_path(tmp_path, "audit-test", "audit.db"),
     )
     yield
 
@@ -49,6 +107,34 @@ def _isolate_flow_db(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_runtime_db(tmp_path, monkeypatch):
+    """Point the **runtime** DB at a temp file so tests never create/write the
+    developer's ``~/.shepherd/data/runtime.db``.
+
+    Why this is autouse: 这条路径由**调用期**解析（``paths.get_runtime_db_path()``）
+    —— 审批库 / 系统消息登记 / 复盘结论收件箱 / cron 都走它。不隔离就会打开实例
+    真库：留下 ``-wal`` / ``-shm`` 边车文件，在干净机器上则是**凭空造库**。
+    （会话级兜底见本文件顶部：import 期就把路径摘到临时目录。）
+    """
+    monkeypatch.setenv(
+        "SHEPHERD_RUNTIME_DB_PATH",
+        _temp_db_path(tmp_path, "runtime-test", "runtime.db"),
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_memory_db(tmp_path, monkeypatch):
+    """Point the **memory** DB at a temp file so tests never create/write the
+    developer's ``~/.shepherd/data/memory.db``（出口同为 ``SHEPHERD_DB_PATH``）."""
+    monkeypatch.setenv(
+        "SHEPHERD_DB_PATH",
+        _temp_db_path(tmp_path, "memory-test", "memory.db"),
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_system_message_db(tmp_path, monkeypatch):
     """Point the gateway **system-message registry** at a temp file so tests never
     tag rows in the production ``~/.shepherd/data/runtime.db``.
@@ -60,7 +146,7 @@ def _isolate_system_message_db(tmp_path, monkeypatch):
     """
     monkeypatch.setenv(
         "SHEPHERD_SYSTEM_MESSAGE_DB_PATH",
-        str(tmp_path / "system-messages-test" / "runtime.db"),
+        _temp_db_path(tmp_path, "system-messages-test", "runtime.db"),
     )
     yield
 
@@ -77,7 +163,7 @@ def _isolate_review_insight_db(tmp_path, monkeypatch):
     """
     monkeypatch.setenv(
         ri.ENV_DB_PATH,
-        str(tmp_path / "review-insight-test" / "runtime.db"),
+        _temp_db_path(tmp_path, "review-insight-test", "runtime.db"),
     )
     yield
 

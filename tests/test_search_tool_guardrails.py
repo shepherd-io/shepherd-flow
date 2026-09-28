@@ -366,6 +366,51 @@ async def test_offset_pagination(tmp_path: Path) -> None:
 
 
 @requires_content_engine
+async def test_pagination_order_is_stable_across_calls(tmp_path: Path) -> None:
+    """同一查询两次，**顺序必须一致** —— 分页的前提（回归判据）。
+
+    根因（偶发故障）：rg 默认**多线程**输出，同一目录两次调用顺序可能不同 ⇒
+    ``limit``+``offset`` 会重复/漏项。修法是让 rg ``--sort=path``；
+    这条用例把"顺序稳定"变成**可断言**的，而不是靠碰运气。
+    """
+    for index in range(8):
+        (tmp_path / f"f{index}.txt").write_text(f"{PATTERN}\n", encoding="utf-8")
+
+    def _order(out: str) -> list[str]:
+        return [
+            line.strip().split(":")[0]
+            for line in out.splitlines()
+            if line.strip().startswith("f") and PATTERN in line
+        ]
+
+    orders = [_order(await S.search_files(PATTERN, path=str(tmp_path))) for _ in range(4)]
+
+    assert len(orders[0]) == 8
+    assert all(order == orders[0] for order in orders), orders
+
+
+@requires_content_engine
+async def test_pagination_pages_cover_all_without_duplicates(tmp_path: Path) -> None:
+    """逐页翻完：**不重不漏**（跨页重复/漏项都是分页坏了）。"""
+    for index in range(9):
+        (tmp_path / f"f{index}.txt").write_text(f"{PATTERN}\n", encoding="utf-8")
+
+    seen: list[str] = []
+    for offset in (0, 3, 6):
+        out = await S.search_files(PATTERN, path=str(tmp_path), limit=3, offset=offset)
+        page = [
+            line.strip().split(":")[0]
+            for line in out.splitlines()
+            if line.strip().startswith("f") and PATTERN in line
+        ]
+        assert len(page) == 3, out
+        seen += page
+
+    assert len(seen) == len(set(seen)), f"跨页重复: {seen}"
+    assert sorted(seen) == [f"f{index}.txt" for index in range(9)], seen
+
+
+@requires_content_engine
 async def test_result_count_cap_is_announced(tmp_path: Path) -> None:
     """条数封顶必须说明「可能还有更多」，否则与「只有这么多」无法区分。"""
     for index in range(10):

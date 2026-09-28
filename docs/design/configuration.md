@@ -56,6 +56,19 @@
 > 之后进程照跑、数据却分了家 —— 没有任何一处会报错，只是"数据看起来不见了"。
 > 所以新增任何落盘路径都必须经过本模块的出口，**不得在调用方拼路径**。
 
+**测试会话必须把家目录摘走**（与上面同源）：框架里仍有模块把默认值写成
+`expanduser("~/.shepherd/…")`（不走本出口），而且 `run_feishu` 在 **import 期**就构造
+`ApprovalEngine()` 并连接该库 ⇒ 只钉 `SHEPHERD_*` 环境变量**挡不住**。
+因此 `tests/conftest.py` 在 **import 期**（任何测试模块被导入之前）做三件事：
+
+1. `HOME` → 临时目录（让所有 `~` 展开的默认值落到临时）
+2. `SHEPHERD_HOME` → **反向钉住真身**（profiles / skills 仍要读真实配置，改掉会全线导入失败）
+3. 四个 DB 出口（memory / runtime / flow / audit）→ 临时目录
+
+**判据**：跑完全量测试，**开发者家目录的 `.shepherd` 一个字节都不该变** ——
+包括不该多出 `-wal` / `-shm` 边车。换个 HOME 跑（CI、别的 coding 工具、另一个 profile）
+结果必须一致，否则就是又有一处路径没走出口。
+
 两条原则：
 
 1. **默认值 = 现有部署路径**——不设环境变量时行为完全不变（零迁移成本）
@@ -213,6 +226,12 @@ python3 -m pytest tests/ -k "service or provision or startup" -q
 
 # 全量
 python3 -m pytest tests/ -q
+
+# 隔离自检：跑测试不该动开发者家目录的 .shepherd（前后指纹对比，见 §三）
+find ~/.shepherd -printf '%T@ %s %p\n' | sort > /tmp/before.txt
+python3 -m pytest tests/ -q
+find ~/.shepherd -printf '%T@ %s %p\n' | sort > /tmp/after.txt
+diff /tmp/before.txt /tmp/after.txt   # 应无输出
 ```
 
 手工路径：不提供任何配置文件 → 框架应能用内置默认启动；在实例配置里覆盖一个键 → 该键生效而其余保持默认；给一个必填字段留空 → 校验应报错并一次性列出全部问题；用环境变量覆盖 → 应优先于所有文件层。
