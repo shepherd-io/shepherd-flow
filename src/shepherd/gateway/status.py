@@ -1002,8 +1002,49 @@ class CLIStatusReporter(StatusReporter):
 #     下一条工具行**开新组** ⇒ 组内演进、组间分隔
 #   · **编辑失败**（适配器已 3 次尝试）⇒ 未刷出的行**逐条发出**（不丢内容）＋ 封组 ＋ 留痕
 #   · **无编辑能力**的平台 ⇒ 逐条发（形态与改动前一致），沿用既有窗口节流
-#: 编辑频率节流（秒）—— 沿用既有经验值 1.5s（编辑接口有频控，见实测）。
-DEFAULT_TOOL_GROUP_EDIT_INTERVAL_SEC = 1.5
+#: 编辑频率节流（秒）—— 默认 **3.0s**（环境变量可调，见下）。
+#:
+#: 🔴 为什么不照抄 Hermes 的 0.8s：**两边节流的东西不同** ——
+#:   · Hermes 节流的是 **token 流式预览**（打字机手感 ⇒ 要快；依据是 Telegram ~1 次编辑/秒）
+#:   · 这里节流的是 **工具进度行**（要"别刷屏 ＋ 别撞飞书单条消息 20 次编辑上限"）
+#: 飞书那条硬上限决定"单条消息能覆盖多久" = 间隔 × 20：
+#:   · 1.5s ⇒ 30s（约二十几次调用就换消息 —— 实测观感）
+#:   · 3.0s ⇒ 60s（换消息次数约减半，每条消息承载的行数约翻倍）
+#: 代价只是**进度可见延迟**上限（尾边沿补刷 ⇒ 内容不丢）。
+DEFAULT_TOOL_GROUP_EDIT_INTERVAL_SEC = 3.0
+
+#: 「攒够就刷」的行数阈值 —— 对齐 Hermes 的 ``buffer_threshold``（那边是"每 24 个
+#: 可见字符刷一次"的 debounce 启发式，注释里写明它**不是**平台限制检查）。
+#: 只有间隔会在快节奏时**空等**：攒够这么多行就**立刻**刷，不等窗口。
+DEFAULT_TOOL_GROUP_FLUSH_LINES = 5
+
+#: 环境变量出口 —— 边界必须**可见可配**（与 ``tools/tool_limits.py`` 同一纪律）
+TOOL_GROUP_EDIT_INTERVAL_ENV = "SHEPHERD_TOOL_GROUP_EDIT_INTERVAL"
+TOOL_GROUP_FLUSH_LINES_ENV = "SHEPHERD_TOOL_GROUP_FLUSH_LINES"
+
+
+def tool_group_edit_interval() -> float:
+    """工具组编辑间隔（秒）· 环境变量 ``SHEPHERD_TOOL_GROUP_EDIT_INTERVAL`` 可调。"""
+    raw = os.environ.get(TOOL_GROUP_EDIT_INTERVAL_ENV, "").strip()
+    if not raw:
+        return DEFAULT_TOOL_GROUP_EDIT_INTERVAL_SEC
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_TOOL_GROUP_EDIT_INTERVAL_SEC
+    return value if value > 0 else DEFAULT_TOOL_GROUP_EDIT_INTERVAL_SEC
+
+
+def tool_group_flush_lines() -> int:
+    """攒够几行立刻刷 · 环境变量 ``SHEPHERD_TOOL_GROUP_FLUSH_LINES`` 可调。"""
+    raw = os.environ.get(TOOL_GROUP_FLUSH_LINES_ENV, "").strip()
+    if not raw:
+        return DEFAULT_TOOL_GROUP_FLUSH_LINES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_TOOL_GROUP_FLUSH_LINES
+    return value if value > 0 else DEFAULT_TOOL_GROUP_FLUSH_LINES
 
 #: 工具组累积内容长度上限 —— 对齐投递层分段上限（超长 ⇒ 自动封组 + 开新组）。
 _TOOL_GROUP_MAX_LEN = MAX_MSG_LEN
@@ -1025,7 +1066,10 @@ class FeishuStatusReporter(StatusReporter):
             「无编辑能力」形态（逐条发）的窗口节流；有编辑能力时不使用
             （那条路径上它会静默吞内容，见设计 §2.8.1）。
         show_tools: If True, emit tool-call progress to Feishu (default True).
-        edit_interval_sec: 编辑频率节流（秒）—— 有编辑能力时生效。
+        edit_interval_sec: 编辑频率节流（秒）—— 有编辑能力时生效。省略 ⇒ 取环境变量
+            ``SHEPHERD_TOOL_GROUP_EDIT_INTERVAL``，再退默认值（3.0s）。
+        flush_lines: 「攒够这么多行就**立刻**刷」的阈值（不等节流窗口）。省略 ⇒
+            环境变量 ``SHEPHERD_TOOL_GROUP_FLUSH_LINES``，再退默认值（5 行）。
     """
 
     def __init__(
@@ -1036,7 +1080,8 @@ class FeishuStatusReporter(StatusReporter):
         chat_id: str | None = None,
         throttle_sec: float = 5.0,
         show_tools: bool = True,
-        edit_interval_sec: float = DEFAULT_TOOL_GROUP_EDIT_INTERVAL_SEC,
+        edit_interval_sec: float | None = None,
+        flush_lines: int | None = None,
     ):
         super().__init__(locale=locale)
         self.adapter = adapter
@@ -1049,7 +1094,11 @@ class FeishuStatusReporter(StatusReporter):
         # ``_group_lines`` 是**累积行全文**（不是增量）：每次编辑都写全量 ⇒ 幂等，
         # 节流窗口内只更新缓冲、**不丢内容**；``_group_flushed`` 记住「已经写进
         # 那条消息的行数」⇒ 编辑失败降级时才知道**哪些行还没被看见**。
-        self.edit_interval_sec = edit_interval_sec
+        self.edit_interval_sec = (
+            tool_group_edit_interval() if edit_interval_sec is None else edit_interval_sec
+        )
+        #: 「攒够就刷」行数阈值（对齐 Hermes 的 buffer_threshold —— 有阈值才不会空等）
+        self.flush_lines = tool_group_flush_lines() if flush_lines is None else flush_lines
         self._group_msg_id: str = ""
         self._group_lines: list[str] = []
         self._group_flushed: int = 0
@@ -1143,6 +1192,15 @@ class FeishuStatusReporter(StatusReporter):
         if target and self.chat_id and target != self.chat_id:
             return
         self.flush_tool_group()
+        # ── 留痕 · Trace ──
+        # `kind` 一直号称"用于留痕/排障"，却从不落日志 ⇒ "为什么又换了一条消息"
+        # 只能靠肉眼推断、改节流参数也只能凭感觉。留一行：原因 ＋ 组内行数 ＋
+        # 已编辑次数（参数前后可直接对量）。
+        print(
+            f"[status] 工具组封组（原因={kind or 'unspecified'}；"
+            f"组内 {len(self._group_lines)} 行 / 已编辑 {self._group_edits} 次）",
+            flush=True,
+        )
         self._reset_group()
 
     def flush_tool_group(self) -> bool:
@@ -1241,8 +1299,16 @@ class FeishuStatusReporter(StatusReporter):
 
         设计 §2.8.2 ②③：节流的是**编辑频率**，不是内容 —— 所以窗口内的写入只改
         缓冲，且**排一个尾边沿补刷**（没有后续事件时内容也不会滞留）。
+
+        两个触发条件（**谁先到谁刷**，对齐 Hermes 的 interval ＋ buffer_threshold）：
+
+        - **攒够 ``flush_lines`` 行** ⇒ 立刻刷（快节奏不空等，也不必等下个事件）
+        - **距上次编辑满 ``edit_interval_sec``** ⇒ 刷
         """
         if not self._group_msg_id or self._group_flushed >= len(self._group_lines):
+            return
+        if len(self._group_lines) - self._group_flushed >= self.flush_lines:
+            self.flush_tool_group()
             return
         waited = time.time() - self._last_edit_ts
         if waited >= self.edit_interval_sec:

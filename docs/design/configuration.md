@@ -50,6 +50,8 @@
 | `SHEPHERD_WORKSPACE` | 默认工作区根 |
 | `SHEPHERD_TERMINAL_TIMEOUT` | `terminal` 前台时间预算（默认 **180s**，对齐 Hermes） |
 | `SHEPHERD_TERMINAL_MAX_TIMEOUT` | `terminal` 前台上限（默认 **600s**；超上限**直接拒绝**，请改后台跑） |
+| `SHEPHERD_TOOL_GROUP_EDIT_INTERVAL` | 工具进度消息的编辑间隔（默认 **3.0s**） |
+| `SHEPHERD_TOOL_GROUP_FLUSH_LINES` | 工具进度"攒够几行立刻刷"（默认 **5 行**） |
 
 工具边界（时间预算 / 输出上限）的登记与规则见
 [工具系统](tool-system.md) §5.1；数字的**唯一真相**在 `src/shepherd/tools/tool_limits.py`。

@@ -1960,3 +1960,78 @@ class TestGatewayToolGroupWiring:
         """两个投递引擎（网关出口 / 工具出口）**都**要接上「已投出」回传."""
         src = self._rf_src()
         assert src.count("on_delivered=notify_tool_group_break") >= 2
+
+
+class TestToolGroupFlushPolicy:
+    """节流策略：**间隔 3s ＋ 攒够 5 行立刻刷**（对齐 Hermes 的 interval ＋ buffer_threshold）.
+
+    用户口径：「Hermes 有编辑节流吗？改 3 秒如何？」—— 结论是 3s，但**必须同时有阈值**，
+    否则快节奏时只能空等窗口。两个条件**谁先到谁刷**。
+    """
+
+    def test_defaults_are_interval_3s_and_threshold_5_lines(self):
+        """默认值可见（常量）＋ 生效（构造出来的报告器就是这两个数）."""
+        assert status_module.DEFAULT_TOOL_GROUP_EDIT_INTERVAL_SEC == 3.0
+        assert status_module.DEFAULT_TOOL_GROUP_FLUSH_LINES == 5
+        r = _group_reporter(_EditableStub(), edit_interval_sec=None)
+        assert r.edit_interval_sec == 3.0
+        assert r.flush_lines == 5
+
+    def test_env_overrides_both_knobs(self, monkeypatch):
+        """边界可配：两个数都能用环境变量调（不必改代码）."""
+        monkeypatch.setenv("SHEPHERD_TOOL_GROUP_EDIT_INTERVAL", "7.5")
+        monkeypatch.setenv("SHEPHERD_TOOL_GROUP_FLUSH_LINES", "2")
+        r = _group_reporter(_EditableStub(), edit_interval_sec=None)
+        assert r.edit_interval_sec == 7.5
+        assert r.flush_lines == 2
+
+    @pytest.mark.parametrize("bad", ["abc", "0", "-3", ""])
+    def test_env_garbage_falls_back_to_default(self, monkeypatch, bad):
+        """非法 / 非正 ⇒ 退回默认（不抛、也不静默变成 0 —— 0 会让每次都刷）."""
+        monkeypatch.setenv("SHEPHERD_TOOL_GROUP_EDIT_INTERVAL", bad)
+        monkeypatch.setenv("SHEPHERD_TOOL_GROUP_FLUSH_LINES", bad)
+        assert status_module.tool_group_edit_interval() == 3.0
+        assert status_module.tool_group_flush_lines() == 5
+
+    def test_threshold_flushes_without_waiting_for_the_window(self):
+        """攒够阈值 ⇒ **立刻**刷（间隔设成 999s 也卡不住内容）."""
+        a = _EditableStub()
+        r = _group_reporter(a, edit_interval_sec=999.0)
+        r.flush_lines = 3
+        for i in range(1, 4):
+            r.emit("tool", f"line-{i}")
+        assert a.edits == [], "没攒够阈值 ⇒ 不刷"
+
+        r.emit("tool", "line-4")
+        assert len(a.edits) == 1, "攒够阈值 ⇒ 立刻刷，不等 999s 窗口"
+        assert a.edits[0][1] == "line-1\nline-2\nline-3\nline-4", "刷的是组内全文"
+
+    def test_interval_still_flushes_below_the_threshold(self):
+        """阈值没到 ⇒ 仍按**间隔**刷（阈值是追加条件，不是替代）."""
+        a = _EditableStub()
+        r = _group_reporter(a, edit_interval_sec=0.0)
+        r.flush_lines = 100
+        for i in range(1, 4):
+            r.emit("tool", f"line-{i}")
+        assert len(a.edits) == 2, "间隔到了就该刷，与阈值无关"
+        assert a.edits[-1][1].endswith("line-3")
+
+    def test_break_group_traces_the_reason(self, capsys):
+        """封组留痕：原因 ＋ 组内行数 ＋ 已编辑次数（改参数前后可直接对量）."""
+        a = _EditableStub()
+        r = _group_reporter(a)
+        r.emit("tool", "line-1")
+        r.emit("tool", "line-2")
+        capsys.readouterr()
+
+        r.break_tool_group("overflow")
+        out = capsys.readouterr().out
+        assert "[status] 工具组封组" in out
+        assert "原因=overflow" in out
+        assert "组内 2 行" in out
+
+    def test_break_group_without_group_stays_silent(self, capsys):
+        """空组 ⇒ 纯 no-op（可在任何事件上无条件调用，不留噪音）."""
+        r = _group_reporter(_EditableStub())
+        r.break_tool_group("chat_context")
+        assert "工具组封组" not in capsys.readouterr().out
