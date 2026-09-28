@@ -95,6 +95,30 @@
 
 接入新平台 = 实现 `PlatformAdapter` 并（可选）覆盖状态钩子，**不需要修改核心**。
 
+### 3.5 只读查询：读"已经发出去的消息"
+
+排障与对账经常需要回答一个**平台侧的事实**问题：*那条消息到底长什么样、有没有被改写过？*
+——例：客户端那个「已编辑 / Edited」灰标到底是什么、工具进度消息实际发了几条、切了几次组。
+这不该靠肉眼或推断，所以把能力落在适配器上（**只读，不发送、不编辑、不删除**）：
+
+- `FeishuAdapter.list_messages(chat_id, *, start_time, end_time, page_size, max_pages)`
+  ⇒ 归一化记录：`message_id / msg_type / create_time / update_time / updated / deleted /
+  sender_type / text`（时间戳统一到**秒**；正文按 `msg_type` 提取）
+- 前置条件（平台口径）：应用需 `im:message:readonly`（或 `im:message`），**且机器人须在会话内**；
+  失败**不静默** —— 抛 `RuntimeError` 带上原始 `code/msg` 与权限提示
+- 脚本壳：`scripts/feishu-message-audit.py`（按实例/会话/时间窗捞消息并判定，见其 `--help`）
+
+**两个信号不可混为一谈（实测校准，2026-09-28）**：
+
+| 信号 | 含义 | 可信度 |
+|---|---|---|
+| `update_time > create_time` | 内容被**改写**（工具进度消息实测 +31s） | **可靠判据** |
+| `updated == true` | "这条消息被动过"——用户发来的消息也会为真（加/删表情回应、已读等） | **不可单独当判据** |
+
+**客户端「已编辑」灰标**的成因因此明确：它由平台自动加在**内容被改写过**的消息上，
+**文案语言随客户端界面语言**（服务端不可控）。工具进度是"先发一条、再持续改写"
+⇒ 必然带标；一次发完的消息（结论 / 单条通知）不带 ⇒ 就是"有时有、有时没有"的来源。
+
 ---
 
 ## 四、网关核心组件
@@ -246,7 +270,8 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
 - `src/shepherd/gateway/core.py` — 网关核心、会话管理、上下文装配、管线编排
 - `src/shepherd/gateway/router.py` — Agent 路由
 - `src/shepherd/gateway/delivery.py` — 投递引擎
-- `src/shepherd/gateway/feishu_adapter.py` — 飞书适配器
+- `src/shepherd/gateway/feishu_adapter.py` — 飞书适配器（含 §3.5 的只读消息查询 `list_messages`）
+- `scripts/feishu-message-audit.py` — 飞书消息审计探针（只读：按会话+时间窗捞消息、判定是否被改写）
 - `src/shepherd/gateway/cli_adapter.py` — CLI 适配器
 - `src/shepherd/gateway/flute_adapter.py` — 智能体间通信适配器
 - `src/shepherd/gateway/run_feishu.py` — 飞书接入进程（事件接收、去重、命令分流、回执、超时与重试）
@@ -278,6 +303,9 @@ python3 -m pytest tests/test_tool_outbound_delivery.py -q
 
 # 接续落点回落链（allowed_users 未配 ⇒ 落 home_channel；也不可用 ⇒ 告警；开关可关）
 python3 -m pytest tests/test_avatar_handoff.py -q
+
+# 只读消息查询（§3.5：时间戳归一 / 分页 / 失败出声 / 归一化视图）
+python3 -m pytest tests/test_feishu_list_messages.py -q
 
 # 全量
 python3 -m pytest tests/ -q

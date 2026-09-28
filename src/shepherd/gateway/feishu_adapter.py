@@ -109,6 +109,44 @@ def _edit_error_text(status: Any, data: dict) -> str:
 _token_cache: dict = {"token": "", "expires_at": 0.0}
 
 
+def _to_epoch_seconds(raw: Any) -> int:
+    """时间戳归一化到**秒** · Normalize a Feishu timestamp to seconds.
+
+    飞书不同接口给的时间戳**量级不一**（有的秒、有的毫秒，且都是字符串）——
+    不猜，按量级判：≥ 12 位数字当毫秒，否则当秒。取不到 ⇒ 0。
+    """
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    if not digits:
+        return 0
+    value = int(digits)
+    return value // 1000 if len(digits) >= 12 else value
+
+
+def _normalize_message(item: dict[str, Any]) -> dict[str, Any]:
+    """飞书消息对象 ⇒ **归一化只读视图** · Normalized read-only view of a message.
+
+    只取排障/对账需要的字段，**不做判断、不做过滤**（判据留给上层）：
+    时间戳统一到秒、正文按 ``msg_type`` 提取文本、``updated`` 原样带出。
+    """
+    body = item.get("body") or {}
+    msg_type = str(item.get("msg_type") or "")
+    sender = item.get("sender") or {}
+    return {
+        "message_id": str(item.get("message_id") or ""),
+        "msg_type": msg_type,
+        "create_time": _to_epoch_seconds(item.get("create_time")),
+        "update_time": _to_epoch_seconds(item.get("update_time")),
+        "updated": bool(item.get("updated")),
+        "deleted": bool(item.get("deleted")),
+        "sender_type": str(sender.get("sender_type") or ""),
+        "sender_id": str(sender.get("id") or ""),
+        "parent_id": str(item.get("parent_id") or ""),
+        "thread_id": str(item.get("thread_id") or ""),
+        "root_id": str(item.get("root_id") or ""),
+        "text": _extract_text_from_content(str(body.get("content") or ""), msg_type) or "",
+    }
+
+
 async def _fetch_tenant_token(app_id: str, app_secret: str) -> str:
     """Obtain a tenant_access_token, with caching."""
     now = time.time()
@@ -697,6 +735,94 @@ class FeishuAdapter(PlatformAdapter):
             self._message_text_cache.popitem(last=False)
 
         return text
+
+    async def list_messages(
+        self,
+        chat_id: str,
+        *,
+        start_time: int | None = None,
+        end_time: int | None = None,
+        page_size: int = 50,
+        max_pages: int = 3,
+    ) -> list[dict[str, Any]]:
+        """列会话历史消息 · List chat messages — **只读，不改动任何东西**.
+
+        ``GET /open-apis/im/v1/messages``（``container_id_type=chat``）。官方口径：
+        需要 ``im:message:readonly``（或 ``im:message``）权限，**且机器人须在会话内**；
+        只能读到机器人可见范围内的消息。
+
+        为什么把能力放在这里（而不是写死在某个脚本里）：「**发到飞书的那条消息到底
+        长什么样、有没有被改写过**」是排障与对账的第一手证据，用到的地方不止一处 ——
+        例：客户端那个「已编辑」灰标，靠 ``updated`` / ``update_time`` 就能**客观判定**
+        （不必靠肉眼）；工具进度消息的条数/切分也能据实核对。脚本只做壳。
+
+        Args:
+            chat_id: 会话 id（``oc_…``）。
+            start_time / end_time: **秒级** Unix 时间戳（None ⇒ 不限）。
+            page_size: 每页条数（飞书上限 50，越界会被夹住）。
+            max_pages: 最多翻几页（防手滑把整段历史拉下来）。
+
+        Returns:
+            归一化记录列表（顺序 = 飞书返回顺序，默认新 → 旧）：
+            ``message_id / msg_type / create_time / update_time / updated / deleted /
+            sender_type / sender_id / parent_id / thread_id / root_id / text``。
+            **不做过滤、不做判断**（判据留给上层）。
+
+        Raises:
+            RuntimeError: 取 token 失败或接口返回非 0 ⇒ **带上飞书原始 code/msg**
+                （诊断工具最怕静默失败：看不见原因等于没有工具）。
+        """
+        if not chat_id:
+            raise RuntimeError("chat_id 为空")
+        token = await _fetch_tenant_token(self.app_id, self.app_secret)
+        if not token:
+            raise RuntimeError("取 tenant_access_token 失败（检查 app_id / app_secret）")
+
+        params: dict[str, Any] = {
+            "container_id_type": "chat",
+            "container_id": chat_id,
+            "sort_type": "ByCreateTimeDesc",
+            "page_size": max(1, min(int(page_size), 50)),
+        }
+        if start_time:
+            params["start_time"] = str(int(start_time))
+        if end_time:
+            params["end_time"] = str(int(end_time))
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        }
+        #: 权限/可见性问题：把话说到"该去开哪个权限"，别只丢一个数字码
+        _PERMISSION_HINT_CODES = {"99991672", "99991668", "230013", "230002", "230006"}
+
+        out: list[dict[str, Any]] = []
+        page_token = ""
+        for _ in range(max(1, int(max_pages))):
+            if page_token:
+                params["page_token"] = page_token
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                resp = await client.get(
+                    f"{FEISHU_BASE}/im/v1/messages", params=params, headers=headers
+                )
+                data = resp.json()
+            code = data.get("code")
+            if code != 0:
+                hint = (
+                    "（多半是权限或可见性：需要 im:message:readonly，且机器人须在该会话内）"
+                    if str(code) in _PERMISSION_HINT_CODES
+                    else ""
+                )
+                raise RuntimeError(f"飞书返回 code={code} msg={data.get('msg')}{hint}")
+            body = data.get("data") or {}
+            for item in body.get("items") or []:
+                out.append(_normalize_message(item))
+            if not body.get("has_more"):
+                break
+            page_token = str(body.get("page_token") or "")
+            if not page_token:
+                break
+        return out
 
     async def extract_message(self, raw: dict) -> InboundMessage:
         """Parse a ``P2ImMessageReceiveV1`` event into an ``InboundMessage``.
