@@ -52,6 +52,42 @@ def _default_audit_db_path() -> str:
         )
 
 
+def _default_usage_json_path() -> str:
+    """隐式加载 sidecar 路径 —— 复用 UsageTracker 的单一真源。
+
+    Implicit-load sidecar path. **实例级归属**（不是按单个 agent）：该文件位于
+    ``$SHEPHERD_HOME/skills/.usage.json`` —— L2 共享技能根，同实例的所有 profile
+    共用一份统计。复盘按 profile 跑，但技能活跃度是**整实例**的事实，故共用一份
+    即可（用户裁决：按整个实例归属判断，不必按单个智能体分片）。
+    """
+    try:
+        from ..paths import get_user_skills_dir
+
+        return os.path.join(get_user_skills_dir(), ".usage.json")
+    except Exception:  # noqa: BLE001
+        return os.path.expanduser(
+            os.environ.get("SHEPHERD_HOME", "~/.shepherd") + "/skills/.usage.json"
+        )
+
+
+def _to_naive_local(ts: str) -> datetime | None:
+    """把两种来源的时间串统一成**本地朴素** datetime 以便比较。
+
+    两个数据源的时间格式不同：审计库出的是 ``YYYY-MM-DDTHH:MM:SS``（无时区，
+    本地时间），``.usage.json`` 出的是 ``...+0800``（带偏移）。直接比较字符串
+    或做 aware/naive 相减都会错/炸 —— 先归一到本地朴素时间。
+    """
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
 # ═══════════════════════════════════════════════
 # Data Models
 # ═══════════════════════════════════════════════
@@ -188,6 +224,7 @@ class CuratorReflector:
         archive_days: int = 60,
         runtime_db_path: str = "~/.shepherd/data/runtime.db",
         audit_db_path: str = "",
+        usage_json_path: str = "",
     ):
         self.backend = backend
         # 技能扫描根 · Skill scan roots —— 接受单个或多个目录（优先级顺序
@@ -204,10 +241,16 @@ class CuratorReflector:
         self.idle_days = idle_days
         self.archive_days = archive_days
         self.runtime_db_path = os.path.expanduser(runtime_db_path)
-        # 使用量数据源 · Usage source —— 工具审计库（skill_view 调用留痕）。
-        # 空 ⇒ 运行时解析（SHEPHERD_AUDIT_DB_PATH → ~/.shepherd/data/audit.db）。
+        # 使用量数据源 · Usage sources —— 两条腿，缺一不可：
+        #   ① 显式调用：工具审计库 ``skill_view`` 留痕（agent 主动读技能）
+        #   ② 隐式加载：``.usage.json`` 的 ``load_count``（框架把正文注入上下文）
+        # 只认其中一条会漏计（旧实现只认 ①，且连 ① 都没查对表）。
+        # 空 ⇒ 运行时解析（SHEPHERD_AUDIT_DB_PATH / $SHEPHERD_HOME/skills/.usage.json）。
         self.audit_db_path = (
             os.path.expanduser(audit_db_path) if audit_db_path else _default_audit_db_path()
+        )
+        self.usage_json_path = (
+            os.path.expanduser(usage_json_path) if usage_json_path else _default_usage_json_path()
         )
 
     async def reflect(self, *, period: str = "") -> ReflectionReport:
@@ -375,9 +418,10 @@ class CuratorReflector:
 
         判据 · Rules:
           - 数据源不可用 ⇒ ``keep``（不冤判）
-          - 有调用且最近一次在 ``idle_days`` 内 ⇒ ``keep``
-          - 有调用但最近一次已超 ``idle_days`` ⇒ ``idle``
-          - 从未调用：以 ``SKILL.md`` 的 mtime 作年龄代理，超 ``idle_days`` ⇒
+          - 有使用（显式 skill_view ∪ 隐式加载）且最近一次在 ``idle_days`` 内
+            ⇒ ``keep``
+          - 有使用但最近一次已超 ``idle_days`` ⇒ ``idle``
+          - 从未使用：以 ``SKILL.md`` 的 mtime 作年龄代理，超 ``idle_days`` ⇒
             ``idle``（刚新建、还没用过的技能不会被冤判）
         """
         if not usage.get("available", True):
@@ -388,9 +432,10 @@ class CuratorReflector:
             last_used = usage.get("last_used", "")
             if not last_used:
                 return "keep"
-            try:
-                last_dt = datetime.fromisoformat(last_used)
-            except ValueError:
+            # 归一成本地朴素时间再比：两来源时区表示不同（审计库无偏移、
+            # .usage.json 带 +0800），直接相减可能 aware/naive 混算 ⇒ TypeError。
+            last_dt = _to_naive_local(last_used)
+            if last_dt is None:
                 return "keep"
             return "idle" if (now - last_dt).days > self.idle_days else "keep"
 
@@ -572,33 +617,65 @@ class CuratorReflector:
         return "unknown"
 
     async def _count_skill_usage(self, skill_name: str) -> dict:
-        """统计技能使用 —— 查**工具审计库**（``skill_view`` 调用留痕）。
+        """统计技能使用 —— **两条腿合并**：显式调用 ∪ 隐式加载。
 
-        Count skill usage from the tool-audit DB.
+        Count skill usage from **both** sources.
 
-        🔴 修复 · Fix: 旧实现数的是 ``learning_events`` 里
-        ``event_type='skill_generated'`` 的事件条数 —— 该事件**全代码库只读不写**
-        （写入侧只写 ``reflection_run``），任何真实部署都恒为 0 ⇒ **每个技能一律被
-        判「闲置」**；且 ``last_used`` 恒为空串，建议文案里的「30 天」纯属硬编码、
-        没有任何数据来源。旧 docstring 自己写着 ``Placeholder``。
+        🔴 修复史 · Fix history（两次，别只记住后一次）:
 
-        新口径 · New definition:
-          使用 = ``tool_audit`` 中 ``tool_name='skill_view'`` 且
-          ``json_extract(params_json,'$.name') = skill_name`` 的调用次数；
-          ``last_used`` = 最近一次调用的本地时间（ISO 字符串）。
+        1. 旧实现数的是 ``learning_events`` 里 ``event_type='skill_generated'``
+           的事件条数 —— 该事件**全代码库只读不写**（写入侧只写
+           ``reflection_run``），任何真实部署都恒为 0 ⇒ **每个技能一律被判
+           「闲置」**；且 ``last_used`` 恒为空串，文案里的「30 天」纯属硬编码。
+        2. 上一版改查 ``tool_audit`` 的 ``skill_view`` —— 对了，但只覆盖
+           **显式调用**；框架**隐式加载**（流程步骤注入 / 领域清单注入）不留
+           ``skill_view`` 痕 ⇒ 靠流程触发的技能仍被冤判闲置。
+
+        当前口径 · Current definition::
+
+            total     = skill_view 次数（显式） + load_count（隐式加载）
+            last_used = 两者较晚的那个（归一成本地时间后比较）
+
+        ``available`` 语义（严格 · strict）：**所有**数据源都可读才 ``True``。
+        任一条腿不可读 ⇒ ``False`` ⇒ 调用方**不得**判闲置。为什么不是「任一可读
+        即可」：``total == 0`` 的结论是「**从未使用**」——只要有一路的数据是
+        「不知道」（审计库被删/换库、sidecar 损坏），「从未」就不成立 ⇒ 必须
+        保守。宁可漏判闲置，不可冤判「闲置」把在用的技能归档掉。
 
         Returns:
             ``{"total": int, "success_rate": float, "last_used": str,
-            "available": bool}`` —— ``available=False`` 表示数据源缺失/不可读，
-            调用方**不得**据此判闲置（区别于「确实没用过」）。
+            "available": bool, "explicit": int, "implicit": int}``
+        """
+        explicit = self._count_explicit_views(skill_name)
+        implicit = self._count_implicit_loads(skill_name)
+
+        available = bool(explicit["available"] and implicit["available"])
+        total = int(explicit["total"]) + int(implicit["total"])
+
+        dt_ex = _to_naive_local(explicit["last_used"])
+        dt_im = _to_naive_local(implicit["last_used"])
+        latest = max((d for d in (dt_ex, dt_im) if d is not None), default=None)
+
+        return {
+            "total": total,
+            "success_rate": 1.0,
+            "last_used": latest.isoformat(timespec="seconds") if latest else "",
+            "available": available,
+            "explicit": int(explicit["total"]),
+            "implicit": int(implicit["total"]),
+        }
+
+    def _count_explicit_views(self, skill_name: str) -> dict:
+        """显式调用来源 —— ``tool_audit`` 里 ``skill_view`` 的调用次数。
+
+        只读打开：复盘绝不可写审计库（审计库是铁底线保护对象）。
         """
         path = self.audit_db_path
         if not path or not os.path.isfile(path):
-            logger.debug("audit.db not found at %s — usage unknown", path)
-            return {"total": 0, "success_rate": 1.0, "last_used": "", "available": False}
+            logger.debug("audit.db not found at %s — explicit usage unknown", path)
+            return {"total": 0, "last_used": "", "available": False}
 
         try:
-            # 只读打开：复盘绝不可写审计库（审计库是铁底线保护对象）。
             conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
             try:
                 row = conn.execute(
@@ -612,8 +689,8 @@ class CuratorReflector:
             finally:
                 conn.close()
         except Exception as exc:  # noqa: BLE001 — 读不到就如实报「不知道」
-            logger.warning("_count_skill_usage: audit query failed: %s", exc)
-            return {"total": 0, "success_rate": 1.0, "last_used": "", "available": False}
+            logger.warning("_count_explicit_views: audit query failed: %s", exc)
+            return {"total": 0, "last_used": "", "available": False}
 
         total = int(row[0] or 0) if row else 0
 
@@ -628,9 +705,34 @@ class CuratorReflector:
             except (TypeError, ValueError, OSError):
                 last_used = ""
 
-        return {
-            "total": total,
-            "success_rate": 1.0,
-            "last_used": last_used,
-            "available": True,
-        }
+        return {"total": total, "last_used": last_used, "available": True}
+
+    def _count_implicit_loads(self, skill_name: str) -> dict:
+        """隐式加载来源 —— ``.usage.json`` 的 ``load_count``（框架注入正文）。
+
+        只读、只认 ``load_count``：**不认** ``hit_count``（scan 命中 ≠ 加载 ——
+        「被触发词扫到 / 被列进候选清单」不算用过，用户口径裁决）。文件缺失或
+        解析失败 ⇒ ``available=False``（不知道 ≠ 没用过）。
+        """
+        path = self.usage_json_path
+        if not path or not os.path.isfile(path):
+            logger.debug("usage sidecar not found at %s — implicit usage unknown", path)
+            return {"total": 0, "last_used": "", "available": False}
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {"total": 0, "last_used": "", "available": False}
+            entry = data.get(skill_name)
+            if not isinstance(entry, dict):
+                # 文件可读、技能无条目 ⇒ **确实**没有隐式加载记录（≠ 不知道）
+                return {"total": 0, "last_used": "", "available": True}
+            return {
+                "total": int(entry.get("load_count", 0) or 0),
+                "last_used": str(entry.get("last_loaded_at", "") or ""),
+                "available": True,
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("_count_implicit_loads: read failed: %s", exc)
+            return {"total": 0, "last_used": "", "available": False}

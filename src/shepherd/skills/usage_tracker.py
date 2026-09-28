@@ -12,6 +12,8 @@ L2 命中统计地基规格：
 字段语义：
 - hit_count/view_count：scan 命中的原始次数（不管是否采纳）
 - use_count：最终进入执行的次数（唯一命中 or 多命中被选）
+- load_count：**隐式加载**次数 —— 框架把技能正文注入上下文（流程/清单注入）。
+  与 hit_count 的区别：命中只是出现在候选里，加载是真的读入了正文。
 - miss_count：候选但没被选（多命中时用户选了别的）——最有价值的纠偏数据
 - chosen_over：map 记录「我赢过谁」（本 flow 被采纳时其他候选）
 - 隐含反向 beaten_by 可从对方 chosen_over 推导，不冗余存储
@@ -55,9 +57,11 @@ def _default_entry(kind: str, created_at: str) -> dict:
         "view_count": 0,            # 命中（含未采纳）
         "hit_count": 0,             # scan 命中次数（与 view_count 同义，明确命名）
         "miss_count": 0,            # 候选但未被采纳
+        "load_count": 0,            # **隐式加载**：框架把技能正文注入上下文
         "last_used_at": "",
         "last_hit_at": "",
         "last_miss_at": "",
+        "last_loaded_at": "",
         "chosen_over": {},          # 本 flow 被选时击败的候选 {name: count}
         "created_at": created_at,
         "updated_at": created_at,
@@ -146,6 +150,34 @@ class UsageTracker:
         self._update(
             lambda data: [self._ensure(data, n, kind) for n in names]
         )
+
+    def record_load(self, names: list[str], *, kind: str = "flow") -> None:
+        """埋点 4 · **隐式加载**：框架把技能**正文**注入上下文。
+
+        与 :meth:`record_hits` 的区别（口径边界，不可混用）：
+
+        - ``record_hits`` = scan 命中（出现在候选/清单里），**未注入也算** ——
+          用于观测「哪个弱 pattern 在过度触发」。
+        - ``record_load`` = 框架**真的把 SKILL.md 正文读进了上下文**（流程步骤
+          注入、领域清单注入）。仅仅被列进候选清单、或被触发词扫到，都**不算
+          加载**（用户的裁决：列清单 ≠ 加载）。
+
+        两者分别累加到 ``hit_count`` / ``load_count``，互不覆盖 —— 复盘判闲置时
+        只认「真的被用过」，所以只应采信 ``load_count``（隐式）与 ``skill_view``
+        （显式）之和，而不是 ``hit_count``。
+        """
+        if not names:
+            return
+
+        def _apply(data: dict) -> None:
+            now = _now()
+            for n in names:
+                entry = self._ensure(data, n, kind)
+                entry["load_count"] = int(entry.get("load_count", 0)) + 1
+                entry["last_loaded_at"] = now
+                entry["updated_at"] = now
+
+        self._update(_apply)
 
     def load(self) -> dict:
         """读取当前全部数据（无锁——供查询/测试；写走 _update 加锁）。"""

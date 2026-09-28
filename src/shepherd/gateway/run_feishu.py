@@ -1085,6 +1085,20 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
 # .usage.json 记录 hit/use/miss/chosen_over；写失败/锁超时静默跳过，绝不阻塞主流程。
 _usage_tracker = UsageTracker()
 
+
+def _record_skill_load(skill_name: str, *, kind: str = "flow") -> None:
+    """隐式加载埋点 · Implicit-load sink —— 供 ``build_*_instruction`` 回调。
+
+    只有**框架真的把 SKILL.md 正文读进上下文**才会被调用（流程步骤注入 /
+    领域清单注入）。「被触发词扫到」「被列进选择清单」都不经过这里 —— 用户的
+    口径裁决：列清单 ≠ 加载。写失败静默跳过（``UsageTracker`` 自带降级）。
+    """
+    try:
+        _usage_tracker.record_load([skill_name], kind=kind)
+    except Exception:
+        pass
+
+
 # 多命中反问 → 用户澄清后选定：缓存候选集合，下一次唯一命中采纳时
 # 记为「被选 flow 击败的落选者」（miss_count / chosen_over 纠偏数据）。
 # TTL 10 分钟，防止跨会话串扰。
@@ -3662,7 +3676,12 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     elif len(run_flow_matches) == 1:
         # 唯一命中 → 直接注入该流程
         fm = run_flow_matches[0]
-        instr = build_flow_instruction(fm.rule.target, _workspace_path)
+        instr = build_flow_instruction(
+            fm.rule.target,
+            _workspace_path,
+            # 隐式加载埋点：流程正文从 SKILL.md 读入才算「用过」（见 _record_skill_load）
+            on_inject=_record_skill_load,
+        )
         if instr:
             # 唯一命中采纳埋点：use_count；若上轮多命中反问过 → 落选者
             # miss_count + chosen_over 纠偏。写失败静默跳过。
@@ -3679,6 +3698,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 checklist_name,
                 note=fm.companion_note,
                 companion_flow=fm.rule.target,
+                # 清单正文真被读入才算「用过」；技能缺失走降级文案 ⇒ 不记
+                on_inject=lambda n: _record_skill_load(n, kind="skill"),
             )
             if checklist_instr:
                 flow_instructions_parts.append(checklist_instr)

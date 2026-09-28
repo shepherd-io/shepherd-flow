@@ -32,7 +32,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..paths import get_skills_dir, get_user_skills_dir
 
@@ -620,7 +620,12 @@ def _load_flow_from_skill_md(flow_name: str, workspace_path: str = "") -> str | 
     return None
 
 
-def build_flow_instruction(flow_name: str, workspace_path: str = "") -> str:
+def build_flow_instruction(
+    flow_name: str,
+    workspace_path: str = "",
+    *,
+    on_inject: "Callable[[str], None] | None" = None,
+) -> str:
     """Return the agent instruction text for a flow template name.
 
     流程指令的唯一事实源是 SKILL.md（ProcessEngine 单文件嵌入方案）：
@@ -631,9 +636,18 @@ def build_flow_instruction(flow_name: str, workspace_path: str = "") -> str:
     workspace_path: 工作目录根路径（如 $SHEPHERD_WORKSPACE）。
     对 coding-flow 等流程，会将 Step 输出中的相对路径替换为绝对路径，
     确保 context 压缩后路径不丢失。
+
+    on_inject: **隐式加载埋点回调**（可选）。仅当流程正文**真的从 SKILL.md 读入**
+    时调用一次 ``on_inject(flow_name)`` —— 「扫到候选」「列进选择清单」都不算。
+    默认 ``None`` ⇒ 纯函数、零副作用（单测不必担心写盘）。
     """
     # 尝试从 SKILL.md 加载完整流程步骤（workspace_path 已嵌入 Step 输出）
     from_skill = _load_flow_from_skill_md(flow_name, workspace_path)
+    if from_skill and on_inject is not None:
+        try:
+            on_inject(flow_name)
+        except Exception:
+            pass  # 埋点是附加数据，绝不阻断流程注入
 
     # 构建 cd 指令（token 高效：终端 cd 到 workspace，后续用相对路径）
     cd_prefix = ""
@@ -699,6 +713,8 @@ def build_checklist_instruction(
     skill_name: str,
     note: str = "",
     companion_flow: str = "bug-fix-flow",
+    *,
+    on_inject: "Callable[[str], None] | None" = None,
 ) -> str:
     """构建领域清单指令文本（从规则选中的清单注入增强区）。
 
@@ -709,6 +725,9 @@ def build_checklist_instruction(
         skill_name: 清单技能名（如 backend-debug-checklist）。
         note: 从规则的多领域词说明（可选）。
         companion_flow: 期望的配套流程名（校验 frontmatter 一致性）。
+        on_inject: **隐式加载埋点回调**（可选）。仅当清单正文**真的从 SKILL.md
+            读入**时调用 ``on_inject(skill_name)``；技能缺失走降级文案 ⇒ 不调用
+            （降级文案不是「加载了技能」）。默认 ``None`` ⇒ 零副作用。
 
     Returns:
         格式化指令文本；技能缺失时返回带警告的降级文本。
@@ -719,6 +738,12 @@ def build_checklist_instruction(
             f"【领域排查清单：{skill_name}】⚠️ 技能文件未找到，"
             f"请按 bug-fix-flow 通用步骤排查，并请用户确认问题领域。"
         )
+
+    if on_inject is not None:
+        try:
+            on_inject(skill_name)
+        except Exception:
+            pass  # 埋点是附加数据，绝不阻断清单注入
 
     # 解析 frontmatter 获取 description + companion_flow 声明
     fm_desc = ""
