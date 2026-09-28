@@ -60,3 +60,51 @@ SEARCH_MAX_OUTPUT_BYTES = 50_000
 SEARCH_MAX_LINE_LENGTH = 2_000
 SEARCH_DEFAULT_LIMIT = 50
 SEARCH_MAX_RESULTS_TO_FETCH = 2_000
+
+
+# ── background processes · 后台进程（§5.2 长任务的三个承诺）────────────────────
+# 与 §5.1 同一纪律：**一处登记，别处引用** —— 工具 schema、拒绝文案、回收逻辑
+# 都从本表取值，任何一处都不许再写一遍字面量（否则又变成两处真相）。
+#
+# 为什么这些边界必须登记：后台任务不占前台预算，代价是**边界换了个位置** ——
+# 并发数不封顶 = 进程泄漏；返回输出不封顶 = 一次 `log` 炸掉模型上下文；
+# 句柄不设 TTL = 磁盘上无限堆积；`wait` 不设上限 = 又变回盲等。
+PROC_MAX_CONCURRENT_ENV = "SHEPHERD_PROC_MAX_CONCURRENT"
+PROC_MAX_CONCURRENT_DEFAULT = 8
+
+PROC_OUTPUT_LIMIT_ENV = "SHEPHERD_PROC_OUTPUT_LIMIT"
+#: 单个后台任务**返回给调用方**的输出上限（字节）—— 截断**保尾**（尾巴是结论）
+PROC_OUTPUT_LIMIT_DEFAULT = 32_768
+
+PROC_HANDLE_TTL_ENV = "SHEPHERD_PROC_HANDLE_TTL"
+#: 句柄存活 TTL（秒）—— 只回收**已结束**的句柄（在跑的过期会被静默丢弃）
+PROC_HANDLE_TTL_DEFAULT = 86_400
+
+PROC_WAIT_MAX_ENV = "SHEPHERD_PROC_WAIT_MAX"
+#: `process(action="wait")` 单次等待上限（秒）—— 与前台上限同量级
+PROC_WAIT_MAX_DEFAULT = 600
+
+#: `poll` / `wait` 返回的尾部行数 · tail lines returned by poll / wait
+PROC_TAIL_LINES = 20
+#: `process(action="log")` 默认返回行数 · default line count for the log action
+PROC_LOG_DEFAULT_LIMIT = 200
+
+
+def proc_max_concurrent() -> int:
+    """并发后台进程数上限（防泄漏）· cap on concurrent background processes."""
+    return env_int(PROC_MAX_CONCURRENT_ENV, PROC_MAX_CONCURRENT_DEFAULT)
+
+
+def proc_output_limit() -> int:
+    """单任务返回输出上限（字节，截断保尾）· per-task returned-output cap in bytes."""
+    return env_int(PROC_OUTPUT_LIMIT_ENV, PROC_OUTPUT_LIMIT_DEFAULT)
+
+
+def proc_handle_ttl() -> int:
+    """句柄存活 TTL（秒）· handle time-to-live in seconds."""
+    return env_int(PROC_HANDLE_TTL_ENV, PROC_HANDLE_TTL_DEFAULT)
+
+
+def proc_wait_max() -> int:
+    """`process(action="wait")` 单次等待上限（秒）· single-wait ceiling in seconds."""
+    return env_int(PROC_WAIT_MAX_ENV, PROC_WAIT_MAX_DEFAULT)

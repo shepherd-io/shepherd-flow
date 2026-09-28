@@ -16,7 +16,7 @@ from ..skills.loader import SkillLoader
 from ..skills.injector import inject_skills
 from ..tools.registry import ToolRegistry
 from ..tools import (
-    read_file, write_file, terminal, web_search, send_message,
+    read_file, write_file, terminal, process, web_search, send_message,
     patch_tool, todo_tool, search_files_tool, write_signal,
     STORY_CREATE_TOOL_DEF, STORY_ADVANCE_TOOL_DEF, STORY_COMPLETE_TOOL_DEF,
     STORY_PROGRESS_TOOL_DEF, STORY_LIST_TOOL_DEF, STORY_VIEW_TOOL_DEF,
@@ -47,6 +47,9 @@ def _build_registry() -> ToolRegistry:
     registry.register(read_file)
     registry.register(write_file)
     registry.register(terminal)
+    # process: 后台任务监督 —— `terminal(background=True)` 的句柄入口。
+    # 边界（并发数 / 输出上限 / 句柄 TTL / wait 上限）全部登记在 tool_limits.py。
+    registry.register(process)
     registry.register(web_search)
     registry.register(send_message)
     registry.register(patch_tool)

@@ -28,6 +28,7 @@ from ..security.self_guard import (
     format_block_message,
     request_code_modify_approval,
 )
+from . import proc_registry
 from .tool_limits import (
     TERMINAL_MAX_TIMEOUT_ENV,
     TERMINAL_TIMEOUT_ENV,
@@ -138,6 +139,45 @@ def _kill_process_group(proc: subprocess.Popen) -> str:
     return "killed"
 
 
+def _start_background(command: str, cwd: str, res: Any, note: str = "") -> str:
+    """起后台任务并**立即**返回句柄 · Spawn a background task, return its handle now.
+
+    返回得越早越好 —— 起后台的全部意义就是**不占前台时间预算**（验收判据：
+    5s 的任务 ⇒ 前台 < 1s 拿到句柄，且句柄下一轮仍可用）。
+
+    输出落盘、进程组、状态与退出码全部交给
+    :mod:`shepherd.tools.proc_registry`（句柄登记表）。
+    """
+    registry = proc_registry.get_registry()
+    try:
+        record = registry.start(command, cwd)
+    except proc_registry.ProcHandleError as exc:
+        return f"❌ 无法起后台任务：{exc}"
+    except OSError as exc:      # 起进程就失败（cwd 权限 / 资源不足…）
+        return (
+            f"❌ 无法起后台任务（起进程失败）：{exc}。**本条未执行** —— "
+            f"检查 workdir 是否可进入、命令是否可以解析。"
+        )
+
+    handle = record.proc_id
+    parts = [
+        note + "🖥️ 已起后台任务 · background task started",
+        f"句柄 · handle: `{handle}`",
+        f"pid: {record.pid}",
+        f"命令 · command: `{command}`",
+        f"日志 · log: {registry.log_path(handle)}",
+        "",
+        "⏱️ 不占前台时间预算 —— 接下来用 `process` 工具跟进"
+        "（别用 `sleep` 等、别用 `pgrep` 探活）：",
+        f'- `process(action="poll", proc_id="{handle}")` 看一眼（活着没 + 尾部）',
+        f'- `process(action="wait", proc_id="{handle}", timeout={terminal_timeout_max()})` '
+        "等它结束（退出码 + 尾部）",
+        f'- `process(action="log", proc_id="{handle}", offset=0, limit=200)` 有界读日志',
+        f'- `process(action="kill", proc_id="{handle}")` 终止（杀进程组）',
+    ]
+    return project_context.annotate("\n".join(parts), res)
+
+
 def _run_bounded(command: str, cwd: str, budget: int) -> tuple[str, str, int, bool]:
     """在 *budget* 秒内跑 *command* · → ``(stdout, stderr, returncode, timed_out)``。
 
@@ -167,7 +207,12 @@ def _run_bounded(command: str, cwd: str, budget: int) -> tuple[str, str, int, bo
         return out or "", err or "", (proc.returncode if proc.returncode is not None else 0), True
 
 
-async def _handler(command: str, workdir: str = "", timeout: int | None = None) -> str:
+async def _handler(
+    command: str,
+    workdir: str = "",
+    timeout: int | None = None,
+    background: bool = False,
+) -> str:
     """Run *command* in the workspace directory and return combined output.
 
     SelfGuard: 执行前检查 — 命中拦截规则（自服务管理/自进程/机器级/保护目录写
@@ -180,12 +225,28 @@ async def _handler(command: str, workdir: str = "", timeout: int | None = None) 
         timeout: 本次命令的**前台时间预算**（秒）。省略 ⇒ ``SHEPHERD_TERMINAL_TIMEOUT``
             或默认值；超过前台上限 ⇒ **直接拒绝（本条不执行）**，并指路后台跑。
             超时**不等于命令没执行** —— 已产生的输出会一并返回，副作用可能已发生。
+            ``background=True`` 时本参数不适用（后台任务不占前台时间预算）。
+        background: 起**后台任务**并立即返回句柄 ``proc_<id>``。句柄登记表见
+            :mod:`shepherd.tools.proc_registry`；之后用 ``process`` 工具跟进
+            （``list`` / ``poll`` / ``log`` / ``wait`` / ``kill``）。
     """
     # ── 时间预算先校验 · Validate the time budget FIRST ──
     # 放在最前：预算非法 ⇒ **本条压根不该开始**（不该先弹审批、更不该先跑一半）
-    budget, refusal = _resolve_timeout(timeout)
-    if refusal:
-        return refusal
+    budget_note = ""
+    if background:
+        # 后台不占前台预算 ⇒ 前台上限对它不适用。**明说**，不静默丢参数：
+        # 静默忽略 = 调用方以为「我给了时间上限」，实际没有（同一类隐形边界）。
+        budget = terminal_timeout_default()
+        if timeout is not None:
+            budget_note = (
+                f"注 · note: `background=True` 时 `timeout` 不适用（后台任务不占前台"
+                f"时间预算）—— 本次已忽略 {timeout!r}；等结果用 "
+                f'`process(action="wait", proc_id=…, timeout=…)`。\n'
+            )
+    else:
+        budget, refusal = _resolve_timeout(timeout)
+        if refusal:
+            return refusal
 
     # ── SelfGuard 检查 · SelfGuard check before execution ──
     guard = check_command(command)
@@ -207,6 +268,14 @@ async def _handler(command: str, workdir: str = "", timeout: int | None = None) 
     ws = res.target
     if not Path(ws).is_dir():
         return f"Error: workdir is not a directory: {workdir or ws}"
+    # ── 后台分支 · Background branch（§5.2 长任务的三个承诺）──
+    # 位置在 SelfGuard 与 workdir 解析**之后**：后台**不是**绕过审批的旁路 ——
+    # 拦截规则、审批路径、越界标注对后台任务一字不改（不同的只是「等不等它」）。
+    # 软提示（read_file / write_file / db_query 的建议）不追加：后台任务是一条
+    # 完整命令，指引已经在下面的跟进清单里，再叠一层提示只是噪音。
+    if background:
+        return _start_background(command, str(ws), res, budget_note)
+
     # ── 软提示前置检查 · Soft-prompt pre-check (non-blocking) ──
     soft_prompts = _soft_prompt(command)
 
@@ -264,7 +333,11 @@ _TIMEOUT_HINT = (
     "或把动作拆小。\n"
     "⚠️ **超时 ≠ 没执行** —— 命令可能已经跑了一半，已产生的输出会一并返回，"
     "**副作用可能已经发生**（改过的文件 / 发过的请求 / 重启过的服务都不会回滚）："
-    "先看返回的输出判断做到哪了，别直接重跑。"
+    "先看返回的输出判断做到哪了，别直接重跑。\n"
+    "🖥️ 超过上限的活**别用 `sleep` 等**：`background=True` 起后台任务，"
+    "**立即**返回句柄 `proc_<id>`（不占前台时间预算）；之后用 `process` 工具跟进"
+    " —— `list` / `poll` / `log`（有界）/ `wait`（**等它真结束**）/ `kill`"
+    "（杀进程组）。`sleep N` 是赌时间，`pgrep` 命中 ≠ 完成。"
 )
 
 terminal: dict[str, Any] = {
@@ -309,6 +382,16 @@ terminal: dict[str, Any] = {
                     "省略即用默认值；超过上限会被拒绝（更长请后台跑）。"
                     "超时**不代表命令没执行**：已产生的输出会一并返回，"
                     "副作用可能已经发生。"
+                ),
+            },
+            "background": {
+                "type": "boolean",
+                "description": (
+                    "起**后台任务**（默认 false = 前台）。true ⇒ **立即**返回句柄 "
+                    "`proc_<id>`，**不占前台时间预算** —— 长活（构建 / 测试 / 部署 / "
+                    "巡检）用它，之后用 `process` 工具跟进"
+                    "（`list` / `poll` / `log` / `wait` / `kill`）。"
+                    "此时 `timeout` 不适用（等结果用 `process(action=\"wait\", …)`）。"
                 ),
             },
         },

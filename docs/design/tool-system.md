@@ -229,9 +229,17 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 
 #### 代码位置
 
-- 拟新增：`src/shepherd/tools/process_tool.py`（工具面）、`src/shepherd/tools/proc_registry.py`（句柄登记表）
-- 改造：`src/shepherd/tools/terminal.py`（`background` 参数）、`src/shepherd/tools/tool_limits.py`（边界登记）
-- 相关：投递层（完成通知出口）、`paths.py`（输出落盘出口）
+- `src/shepherd/tools/proc_registry.py` — **句柄登记表**（句柄 / 状态 / 退出码 /
+  有界读取 / 杀进程组）。一个实例 = 一个进程化身：化身内登记过的句柄才有效，
+  其余一律 `HandleExpired`（这就是纪律 3 的落地方式）
+- `src/shepherd/tools/process_tool.py` — 工具面（`list` / `poll` / `log` / `wait` / `kill`）
+- 改造：`src/shepherd/tools/terminal.py`（`background` 参数）、
+  `src/shepherd/tools/tool_limits.py`（边界登记）
+- 相关：投递层（完成通知出口）、`paths.py`（输出落盘出口 —— `<SHEPHERD_HOME>/data/proc/`）
+
+**落地状态**：句柄层（起后台 / 登记 / 有界读 / 真等 / 杀进程组 / 失效报错）已落地；
+**「进程结束时主动推一条」的完成通知**走既有投递层，是**下一步**（与技能层
+「不得再用 `sleep N` 撑时间」同批）。
 
 ---
 
@@ -275,7 +283,9 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 ## 八、代码位置
 
 - `src/shepherd/tools/registry.py` — 工具注册表、schema 导出、审批钩子、调用轨迹
-- `src/shepherd/tools/tool_limits.py` — **工具边界登记表**（时间预算 / 输出上限，§5.1）
+- `src/shepherd/tools/tool_limits.py` — **工具边界登记表**（时间预算 / 输出上限 / 后台进程边界，§5.1、§5.2）
+- `src/shepherd/tools/proc_registry.py` — **后台进程句柄登记表**（句柄 / 状态 / 退出码 / 有界读取 / 杀进程组，§5.2）
+- `src/shepherd/tools/process_tool.py` — `process` 工具（`list` / `poll` / `log` / `wait` / `kill`，§5.2）
 - `src/shepherd/tools/` — 具体工具实现（文件系统 / 执行 / 通信 / 框架内置 / 需求与看板操作）
 - `src/shepherd/core/loop.py` — Agent 循环（工具调用与结果回灌）
 - `src/shepherd/gateway/post_loop_guard.py` — 用调用轨迹做完成校验
@@ -297,6 +307,9 @@ python3 -m pytest tests/test_post_loop_guard_r4.py -q
 
 # 工具边界（时间预算 / 超时留输出 / 杀进程组 / 未知参数）
 python3 -m pytest tests/test_terminal_timeout.py -q
+
+# 后台进程与监督（秒回句柄 / wait 真等 / 杀进程组 / 有界日志 / 句柄失效 / 边界登记）
+python3 -m pytest tests/test_process_tool.py -q
 
 # 全量
 python3 -m pytest tests/ -q

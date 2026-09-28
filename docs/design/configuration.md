@@ -50,11 +50,15 @@
 | `SHEPHERD_WORKSPACE` | 默认工作区根 |
 | `SHEPHERD_TERMINAL_TIMEOUT` | `terminal` 前台时间预算（默认 **180s**，对齐 Hermes） |
 | `SHEPHERD_TERMINAL_MAX_TIMEOUT` | `terminal` 前台上限（默认 **600s**；超上限**直接拒绝**，请改后台跑） |
+| `SHEPHERD_PROC_MAX_CONCURRENT` | 并发后台进程数上限（默认 **8**；防泄漏，超限拒绝并列出在跑的句柄） |
+| `SHEPHERD_PROC_OUTPUT_LIMIT` | 单个后台任务**返回给调用方**的输出上限（默认 **32768** 字节；超出**截断保尾**） |
+| `SHEPHERD_PROC_HANDLE_TTL` | 后台任务句柄存活 TTL（默认 **86400s**；只回收**已结束**的句柄，**不跨进程重启**） |
+| `SHEPHERD_PROC_WAIT_MAX` | `process(action="wait")` 单次等待上限（默认 **600s**；与前台上限同量级） |
 | `SHEPHERD_TOOL_GROUP_EDIT_INTERVAL` | 工具进度消息的编辑间隔（默认 **3.0s**） |
 | `SHEPHERD_TOOL_GROUP_FLUSH_LINES` | 工具进度"攒够几行立刻刷"（默认 **5 行**） |
 
-工具边界（时间预算 / 输出上限）的登记与规则见
-[工具系统](tool-system.md) §5.1；数字的**唯一真相**在 `src/shepherd/tools/tool_limits.py`。
+工具边界（时间预算 / 输出上限 / 后台进程边界）的登记与规则见
+[工具系统](tool-system.md) §5.1、§5.2；数字的**唯一真相**在 `src/shepherd/tools/tool_limits.py`。
 
 三个库的默认值都从 `SHEPHERD_HOME` 推导（`$SHEPHERD_HOME/data/` 下的
 记忆库 / 运行时库 / 流程库）。改一处 `SHEPHERD_HOME`，这三个库就应当**整组跟着搬**。

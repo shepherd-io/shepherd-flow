@@ -9,6 +9,7 @@ from __future__ import annotations
 from .read_file import read_file
 from .send_message import send_message
 from .search_tool import search_files_tool
+from .process_tool import process
 from .terminal import terminal
 from .web_search import web_search
 from .write_file import write_file
@@ -52,7 +53,8 @@ from .project_tool import (
 )
 
 __all__ = [
-    "read_file", "search_files_tool", "send_message", "terminal", "web_search",
+    "read_file", "search_files_tool", "send_message", "terminal", "process",
+    "web_search",
     "write_file", "write_signal", "write_signal_set_backend", "patch_tool",
     "todo_tool", "todo_reset", "db_query_tool",
     "STORY_CREATE_TOOL_DEF", "STORY_ADVANCE_TOOL_DEF", "STORY_COMPLETE_TOOL_DEF",
