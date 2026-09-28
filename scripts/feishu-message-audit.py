@@ -47,10 +47,29 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
 from shepherd.gateway.feishu_adapter import FeishuAdapter
+from shepherd.gateway.status import TOOL_ACTION_ICONS, TOOL_ICONS
 
-#: 进度行图标（工具进度消息的每行以「图标 + 标签:」开头，见 status.py 的渲染）
-_PROGRESS_ICONS = "👀💻🎵⏳🔧🛠️📝🔍⚙️▶️"
-_RE_PROGRESS_LINE = re.compile(rf"^[{_PROGRESS_ICONS}]")
+#: 非工具类、但同属"进度/状态行"的图标（如 ``⏳ 归档需求:`` 这种强制单发行）
+_EXTRA_STATUS_ICONS = ("⏳",)
+
+
+def _progress_line_re() -> re.Pattern[str]:
+    """进度行 = 「**渲染器的图标** ＋ 短标签 ＋ 冒号」—— 图标集从登记表取，不手抄.
+
+    形状是关键：渲染格式是 ``f"{icon} {word}: {detail}"``（如 ``💻 终端: …``），
+    所以**光有图标不算** —— 结论行也常以 ``✅`` 开头，只认图标会把结论误判成进度消息。
+    用"整段 emoji 序列或匹配"而不是字符类 ``^[👀💻…]``：``🛠️`` / ``🗄️`` 这类图标带
+    **变体选择符**（U+FE0F），塞进字符类会被拆成单字符 ⇒ ``U+FE0F`` 自己就能命中。
+    """
+    icons = set(TOOL_ICONS.values())
+    for per_action in TOOL_ACTION_ICONS.values():
+        icons.update(per_action.values())
+    icons.update(_EXTRA_STATUS_ICONS)
+    head = "^(?:" + "|".join(re.escape(i) for i in sorted(icons)) + r")\s+\S{1,12}[:：]"
+    return re.compile(head)
+
+
+_RE_PROGRESS_LINE = _progress_line_re()
 
 
 # ── 凭据 / 会话 ──────────────────────────────────────────────────────────────
@@ -115,20 +134,29 @@ def _parse_time(raw: str, *, default_day: datetime) -> int:
 # ── 判定 ────────────────────────────────────────────────────────────────────
 
 
+#: 时间推进阈值：**≥3s 才算"内容被改写"**，1~2s 的推进更可能来自"加/删表情回应"
+_STRONG_DELTA_SEC = 3
+
+
 def _edit_label(rec: dict) -> str:
-    """编辑状态标签 —— **以时间戳为准**（``updated`` 单独不可信）.
+    """编辑状态标签 —— 三档，**按证据强度分**（``updated`` 单独不可信）.
 
-    实测校准（牧羊人会话 21:35–22:40，6 条）：
+    实测校准（真实会话，25 条）：
 
-    - 工具进度消息：``update_time - create_time = **31s**`` ⇒ 内容确实被**反复改写** ✅
-    - **用户发来的**消息：``updated=True`` 但时间戳同秒 ⇒ 说明 ``updated`` **不只表示内容改写**
-      （加/删表情回应、已读等"动过这条消息"的动作都可能置真）⇒ **不能单独当判据**
+    - 工具进度消息：``update_time - create_time`` 实测 **+4s ~ +91s** ⇒ 内容被**反复改写**
+      （39 行的进度消息跨 **67 秒** —— 后几行在它刚发出时还不存在，只能是追加改写的）
+    - **用户发来的**消息也有 ``+1s``：最可能是网关给入站消息**加/删表情回应**（回执）
+      推进的 —— 与"内容被编辑"无关 ⇒ 所以 1~2s 的推进**单独不足以定论**
+    - ``/restart`` 这类**命令**不走回执 ⇒ ``updated=False``、时间戳不动
 
-    所以分三档：``已编辑(+Ns)``（确定改写）/ ``动过(同秒)``（弱信号，原因待定）/ ``未编辑``。
+    ⇒ 三档：``改写过(+Ns≥3s)`` / ``动过(+1~2s 或同秒)`` / ``未编辑``。
     """
     created, updated_at = rec.get("create_time", 0), rec.get("update_time", 0)
-    if created and updated_at > created:
-        return f"已编辑(+{updated_at - created}s)"
+    delta = updated_at - created if created and updated_at > created else 0
+    if delta >= _STRONG_DELTA_SEC:
+        return f"改写过(+{delta}s)"
+    if delta:
+        return f"动过(+{delta}s)"
     if rec.get("updated"):
         return "动过(同秒)"
     return "未编辑"
@@ -207,7 +235,7 @@ async def _run(args: argparse.Namespace) -> int:
         for rec in records:
             label = _edit_label(rec)
             lines = _progress_lines(rec.get("text") or "")
-            confirmed += int(label.startswith("已编辑"))
+            confirmed += int(label.startswith("改写过"))
             touched += int(label.startswith("动过"))
             progress += int(bool(lines))
             prog = f"进度×{len(lines)}" if lines else "—"
