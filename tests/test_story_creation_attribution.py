@@ -23,7 +23,6 @@ import os
 import shutil
 import sqlite3
 import tempfile
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -32,7 +31,47 @@ import shepherd.flow.db as flow_db
 from shepherd.cron import story_carrier as C
 from shepherd.flow import trigger as T
 
-PROD_FLOW_DB = Path(os.path.expanduser("~/.shepherd/data/flow.db"))
+
+#: 生产库（**只用于复制**出副本 —— 绝不写它）。
+#:
+#: 解析走**框架路径出口**，不用 ``Path.home()``：跑这段代码的可能是本机实例，
+#: 也可能是外部工具（Claude Code / Codex 等）或另一个 profile —— 那些上下文的 HOME
+#: 与生产实例不一定相同，``Path.home()`` 会指到一个**假库**（甚至空壳），
+#: 用例就会以假前提跑下去。需要指定时用显式环境变量 ``SHEPHERD_PROD_FLOW_DB``。
+def _resolve_prod_flow_db() -> str:
+    explicit = os.environ.get("SHEPHERD_PROD_FLOW_DB", "").strip()
+    if explicit:
+        return explicit
+    from shepherd.paths import get_flow_db_path
+
+    return str(get_flow_db_path())
+
+
+def _is_real_flow_db(path: str) -> bool:
+    """**真库**判据：存在 **且** 含预期表。
+
+    为什么不只判「文件存在」：WAL 模式下一次连接就会留下一个 4096 字节、**零张表**
+    的空壳文件 —— 只判存在的话，空壳会骗过跳过条件，用例把它当生产库复制，
+    然后在 ``no such table`` 上失败（或以假前提"通过"）。
+    """
+    if not path or not os.path.exists(path):
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return False
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flow_stories'"
+        ).fetchone() is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+PROD_FLOW_DB = _resolve_prod_flow_db()
+HAS_PROD_FLOW_DB = _is_real_flow_db(PROD_FLOW_DB)
 
 #: 旧库表结构（有 source_type / source_ref，**没有** created_by_incarnation）——
 #: 即本次改动之前的 flow_stories（生产库当时的形态）。
@@ -186,14 +225,14 @@ class TestCreatorColumnMigration:
 
         assert _creator(legacy_env.db_path, "story-old-human") == ""
 
-    @pytest.mark.skipif(not PROD_FLOW_DB.exists(), reason="无生产 flow.db（非本机实例）")
+    @pytest.mark.skipif(not HAS_PROD_FLOW_DB, reason="无生产 flow.db（非本机实例）")
     def test_migration_on_production_db_copy(self, tmp_path, monkeypatch):
         """⭐ 生产库**副本**上跑 ensure_schema：数据完好、列已补、可重复执行。
 
         ⚠️ 全程只碰副本（``DB_PATH`` 指向副本）—— **不触碰生产库原件**。
         """
         dst = str(tmp_path / "prod-copy.db")
-        src = sqlite3.connect(str(PROD_FLOW_DB))
+        src = sqlite3.connect(PROD_FLOW_DB)
         try:
             out = sqlite3.connect(dst)
             try:
@@ -244,7 +283,7 @@ class TestCreatorColumnMigration:
 
     def test_production_db_not_touched_by_test(self):
         """自证：本测试文件不把 ``DB_PATH`` 指向生产库（隔离由 conftest + 副本负责）。"""
-        assert flow_db.DB_PATH != str(PROD_FLOW_DB)
+        assert flow_db.DB_PATH != PROD_FLOW_DB
 
 
 # ── 2. 写入点 · Write points ────────────────────────────────────

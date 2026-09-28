@@ -18,9 +18,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,10 +28,74 @@ import pytest
 from shepherd.flow import db as flow_db
 from shepherd.flow import projects as P
 
-#: 生产库（只用于**复制**出副本 —— 绝不写它）
-PROD_FLOW_DB = str(Path.home() / ".shepherd" / "data" / "flow.db")
+
+#: 生产库（**只用于复制**出副本 —— 绝不写它）。
+#:
+#: 解析走**框架路径出口**，不用 ``Path.home()``：跑这段代码的可能是本机实例，
+#: 也可能是外部工具（Claude Code / Codex 等）或另一个 profile —— 那些上下文的 HOME
+#: 与生产实例不一定相同，``Path.home()`` 会指到一个**假库**（甚至空壳），
+#: 用例就会以假前提跑下去。需要指定时用显式环境变量 ``SHEPHERD_PROD_FLOW_DB``。
+def _resolve_prod_flow_db() -> str:
+    explicit = os.environ.get("SHEPHERD_PROD_FLOW_DB", "").strip()
+    if explicit:
+        return explicit
+    from shepherd.paths import get_flow_db_path
+
+    return str(get_flow_db_path())
+
+
+def _is_real_flow_db(path: str) -> bool:
+    """**真库**判据：存在 **且** 含预期表。
+
+    为什么不只判「文件存在」：WAL 模式下一次连接就会留下一个 4096 字节、**零张表**
+    的空壳文件 —— 只判存在的话，空壳会骗过跳过条件，用例把它当生产库复制，
+    然后在 ``no such table`` 上失败（或以假前提"通过"）。
+    """
+    if not path or not os.path.exists(path):
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return False
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flow_stories'"
+        ).fetchone() is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+PROD_FLOW_DB = _resolve_prod_flow_db()
+
+
+def _is_legacy_flow_db(path: str) -> bool:
+    """**迁移前**的老库判据：是真库 **且** 还没有 P-Core 的三张表。
+
+    为什么不用「有 flow.db」当判据：有库 ≠ 有**迁移前**的库。生产库一旦迁过，
+    P-Core 表就在里面了，用例的前提（"既有库还没有 P-Core 的表"）**不再成立** ——
+    这时它应当**跳过**，而不是拿一个前提已变的库跑下去然后失败。
+    """
+    if not _is_real_flow_db(path):
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return False
+    try:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return not (P_CORE_TABLES & {r[0] for r in rows})
+
 
 P_CORE_TABLES = {"projects", "project_paths", "story_project_bindings"}
+
+#: 迁移前的老库才满足下面这条用例的**前提**（"既有库还没有 P-Core 的表"）
+HAS_LEGACY_FLOW_DB = _is_legacy_flow_db(PROD_FLOW_DB)
 
 #: 测试用项目路径（**中性绝对路径** —— 本仓是开源仓库，不写任何主机真实路径）
 FLOW_PATH = "/srv/shepherd-flow"
@@ -250,7 +314,8 @@ def test_story_without_project_returns_empty_without_error(env, story):
 # ══ 迁移 · 既有 flow.db 的副本上跑通，且不破坏既有数据 ═══════════════
 
 @pytest.mark.skipif(
-    not Path(PROD_FLOW_DB).exists(), reason="本机无既有 flow.db 可复制（老库实测先例）"
+    not HAS_LEGACY_FLOW_DB,
+    reason="本机无**迁移前**的既有 flow.db（判据：真库 且 尚无 P-Core 表）",
 )
 def test_migration_on_existing_db_copy_preserves_data(tmp_path, monkeypatch):
     """验收：migration 能在**既有 flow.db 的副本**上跑通，且**不破坏既有数据**.

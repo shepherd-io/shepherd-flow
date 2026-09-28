@@ -67,6 +67,16 @@ def get_runtime_db_path() -> str:
     return os.environ.get("SHEPHERD_RUNTIME_DB_PATH", os.path.join(get_data_dir(), "runtime.db"))
 
 
+def get_flow_db_path() -> str:
+    """流程库路径 · Flow DB path (SHEPHERD_FLOW_DB_PATH env override).
+
+    与 memory / runtime **同一出口**：默认值从 `SHEPHERD_HOME` 推导，不再各自手拼
+    `~/.shepherd/...` —— 否则设了 `SHEPHERD_HOME` 时会出现「记忆库/运行时库搬了、
+    flow.db 没搬」的半迁移状态（§三「路径解析集中、调用方禁拼路径」）。
+    """
+    return os.environ.get("SHEPHERD_FLOW_DB_PATH", os.path.join(get_data_dir(), "flow.db"))
+
+
 def get_profiles_dir() -> str:
     """Profile 目录根 · Profiles root (SHEPHERD_PROFILES_DIR env override, default $SHEPHERD_HOME/profiles)."""
     return os.path.expanduser(

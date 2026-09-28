@@ -46,7 +46,15 @@
 | `SHEPHERD_HOME` | 运行时数据目录（默认 `~/.shepherd`） |
 | `SHEPHERD_DB_PATH` | 记忆库路径 |
 | `SHEPHERD_RUNTIME_DB_PATH` | 运行时库路径 |
+| `SHEPHERD_FLOW_DB_PATH` | 流程库路径 |
 | `SHEPHERD_WORKSPACE` | 默认工作区根 |
+
+三个库的默认值都从 `SHEPHERD_HOME` 推导（`$SHEPHERD_HOME/data/` 下的
+记忆库 / 运行时库 / 流程库）。改一处 `SHEPHERD_HOME`，这三个库就应当**整组跟着搬**。
+
+> ⚠️ **半迁移是静默的**：只要有**一个**库仍自己拼 `~/.shepherd/...`，改 `SHEPHERD_HOME`
+> 之后进程照跑、数据却分了家 —— 没有任何一处会报错，只是"数据看起来不见了"。
+> 所以新增任何落盘路径都必须经过本模块的出口，**不得在调用方拼路径**。
 
 两条原则：
 

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from dataclasses import dataclass
 from typing import Optional
+
+from shepherd.paths import get_flow_db_path
 
 
 # ── Data classes ──
@@ -270,10 +271,10 @@ def auto_archive_delivered_story(story_id: str, *, recurring: bool | None) -> st
 
 # ── DB connection ──
 
-FLOW_DB_PATH = os.environ.get(
-    "SHEPHERD_FLOW_DB_PATH",
-    os.path.expanduser("~/.shepherd/data/flow.db")
-)
+#: 路径来自**框架统一出口**（`paths.get_flow_db_path()`）—— 不再在本模块手拼
+#: `~/.shepherd/data/flow.db`：默认值要跟着 `SHEPHERD_HOME` 走，否则会出现
+#: 「记忆库/运行时库搬了、flow.db 没搬」的半迁移状态（半迁移是**静默**的）。
+FLOW_DB_PATH = get_flow_db_path()
 # Backward-compat: keep DB_PATH alias
 DB_PATH = FLOW_DB_PATH
 
