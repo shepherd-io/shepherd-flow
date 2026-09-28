@@ -188,6 +188,34 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 **暂不做** `write` / `submit` / `close`（交互式 stdin）：当前长任务全是"跑完看结果"，
 没有交互需求；先只做需要的一半，避免工具面变玩具。
 
+#### 文案与图标（一处登记：locales ＋ TOOL_ICONS / TOOL_ACTION_ICONS）
+
+**工具级（已登记，无需新增）**：`tool.label.process` = 「进程」/`process`；
+`TOOL_ICONS["process"]` = ⚙️。
+
+**动作级（待补）** —— 中英必须**同批**加（`python -m shepherd.locales check` 校验
+key 集合一致 + 禁止中英混排）：
+
+| action | 中文 | English | 图标 |
+|---|---|---|---|
+| `list` | 查看列表 | list processes | 📋 |
+| `poll` | 查看状态 `{proc_id}` | check `{proc_id}` | 👀 |
+| `log` | 查看日志 `{proc_id}` | log `{proc_id}` | 📜 |
+| `wait` | 等待执行 `{proc_id}` | wait `{proc_id}` | ⏱️ |
+| `kill` | 强制关闭 `{proc_id}` | force-close `{proc_id}` | 🛑 |
+
+三条约定：
+
+1. **list 类统一「查看列表」**（既有裁定，**仅中文如此**；en 保留自己的动词宾语风格，
+   如 `list processes`）
+2. **动作词要带对象**：§2.8.3「工具行的可判别性」是硬规则 —— 同一动作不同参数必须渲染出
+   **不同文本**，否则两行播报分不清是哪个进程。故除静态的 `list` 外都带 `{proc_id}`
+3. **图标按"动作类型"复用，不按工具新造**：查看类 👀 / 列表类 📋 与既有工具一致；
+   `log` / `wait` / `kill` 用首次出现的空闲图标（📜 ⏱️ 🛑，均无重复）
+
+> 命名参数用 **`proc_id`**（值形如 `proc_<id>`）：**不要用 `session_id`** ——
+> 那个词在本仓已经是"对话会话"，同名会让人误读成会话句柄。
+
 #### 边界必须登记（同一处真相）
 
 | 边界 | 默认 | 可调出口 |
@@ -196,6 +224,9 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 | 单任务输出上限 | 截断**保尾** | 环境变量 |
 | 句柄存活 | 有 TTL；**不跨进程重启** | 环境变量 |
 | `wait` 单次上限 | 与前台上限同量级 | 环境变量 |
+| 命中通知冷却 | 同一条 **15s** 只报一次 | 环境变量 |
+| 命中降级阈值 | 累计 **3** 次 ⇒ 仅在结束时通知 | 环境变量 |
+| 单任务监听关键字 | 上限 **5** 条；超限**拒绝**（不静默截断） | 环境变量 |
 
 登记处仍是 `src/shepherd/tools/tool_limits.py`（§5.1 的**一处登记别处引用**）。
 
@@ -212,6 +243,57 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 6. **技能层同步改**：长任务技能里不得再用 `sleep N` 撑时间或拿 `pgrep`/PID 当完成判据 ——
    改成"**就绪判据 + 有界等待**"
 
+#### 通知与限速的落地方式（纪律 2 · 纪律 5）
+
+**完成通知**（纪律 2）不另立通道，也不设常驻回收线程：通知在「观察到状态迁移」的那一刻
+生成，观察点有三处 —— 任何句柄交互（`start` / `get` / `list` / `kill` / `wait`）、
+`wait` 的轮询循环、以及 Agent 循环每轮边界的 `sweep()`。**只发一条**
+（`ProcRecord.notified` 挡重复 —— `refresh` 在 `wait` 里每 50ms 调一次，不挡就是通知洪水）。
+
+- **成功** ⇒ **工具消息组**（灰字进度形态，轻量）；**失败（rc≠0）/ 失联（`lost`）** ⇒
+  **必达通道**（`framework_event=True`：不受进度节流影响，也不受「工具消息开关」影响 ——
+  「失败不许静默」不能被一个显示开关吃掉）
+- **进程提前消失**（拿不到退出码）同样发一条 —— 不许悄悄从表里消失
+- **投递走既有投递层**：`proc_notify` 不 import 投递层，只持有一个由网关注入的 sink
+  `fn(kind, text, critical)`；未注入（CLI / 单实例 / 测试）⇒ 回落 `stderr` 一行
+  `[proc-notify] …`（**留痕不依赖接线**）。sink 抛异常也只留痕 ——
+  通知层绝不成为工具面上的新故障点
+- **模型侧同时可见**：`sweep()` 的返回值由 Agent 循环注入下一轮上下文 ⇒ 模型不必
+  「傻等」或「盲重跑」
+
+**命中限速**（纪律 5）管的是会随输出量线性增长的那一类通知（关键字监听的逐条命中）：
+
+- 同一「任务 × 关键字」**15s 内只报一次**（`SHEPHERD_PROC_HIT_COOLDOWN`）
+- 累计到 **3** 次 ⇒ **降级为「仅在结束时通知」**（`SHEPHERD_PROC_HIT_DEGRADE_AFTER`）；
+  降级通告**只发一次**（它是**状态变更**，不是命中通知），否则「怎么不报了」正好会被
+  同一个冷却窗口吞掉
+- **限速 ≠ 没发生**：被丢掉的条数进账本（`suppressed`），完成通知里**如实汇总**
+- 冷却用**单调时钟**（`time.monotonic`）判定：墙上时钟被 NTP 校正过会出现
+  「冷却窗口变成负的」这类脏数据，而冷却窗口不该受对时影响
+- 关键字是**字面子串**（不是正则）：`a+b` / `total: 10` 这类内容按正则解释只会骗人
+- 单任务关键字**条数上限 5**（`SHEPHERD_PROC_WATCH_MAX`）；超上限**明确拒绝**，
+  不静默截断（截断会让调用方以为「我给了 8 条」）
+
+#### 技能层的同步改动（纪律 6 落地）
+
+**引擎内置技能层（随仓库分发）**：全目录扫描**零** `sleep N` 撑时间、**零** `pgrep` / PID
+完成判据（唯一命中的是一条**反面**表述：「加个 sleep 就好了 —— 睡眠掩盖竞态，不是修复」）。
+本次补上**正面判据**：
+
+- 自认知元技能新增「长任务」一节：`terminal(background=True)` 拿句柄 ⇒
+  `process(action="wait")` **等它真结束**；禁止 `sleep N` 撑时间、禁止拿 `pgrep` / PID
+  变化当完成判据；要等就绪就等**日志里的就绪行**，且等待**有上限**
+- 会跑长命令的流程技能在 `tools_required` 里补 `process`（不声明 ⇒ 流程只能退回 `sleep`
+  兜底）：`test-flow` / `coding-flow` / `bug-fix-flow` / `code-review-flow` /
+  `prototype-flow` / `migrate-agent-flow` / `create-agent-flow` 七条流程
+  （`ops-flow` 的步骤走数据工具、不跑 shell 命令，故不加 —— 补齐不是普涨，是补真缺口）
+
+**运行层技能（L2 公共 / 各实例私有，不随仓库分发）**：扫描发现 8 处 `sleep N` 盲等
+（编排类 5 处、重启类 2 处、设计审查类 1 处），逐条「改前 → 改后」见看板卡评论。
+**这里只登记、不落笔**：L2 公共技能的唯一合法写入通道是 `skill_publish`
+（`standard` 角色不可发布 —— 见技能「公共技能发布规范」），裸写是纪律禁止项，
+故按规范起草改动交 skill-admin 评估发布。
+
 #### 验收判据（可执行）
 
 - 起一个 5s 任务 ⇒ **前台 < 1s 返回**句柄；下一轮仍可用该句柄
@@ -219,6 +301,11 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 - `kill` 之后**孙进程也不存在**（pidfile 判据 + `os.kill(pid, 0)` 实测）
 - `log` 的 `limit` 生效：超长输出不把上下文打爆
 - 进程异常退出 ⇒ 完成通知里**带退出码与尾部**（断言：不许静默）
+- 完成通知**只发一条**（同一个任务 `wait` 两次 + `poll` 一次 ⇒ 断言仍只有 1 条）
+- 失败（rc≠0）/ 失联（`lost`）⇒ 通知走**必达**（`critical=True`），不是灰字进度
+- 命中通知**条数受控**：一条刷 50 次同样命中的任务 ⇒ 命中通知 ≤ 2 条
+  （1 条命中 + 1 条降级通告；不降级就是 50 条），账本仍记 50 次并在完成通知里如实汇总
+- **未接线**（无 sink）⇒ 回落 `stderr` 一行 `[proc-notify] …`：留痕不依赖接线
 - 句柄失效路径有判据（模拟进程重启后读旧句柄 ⇒ 明确报错，而不是"看起来还在跑"）
 
 #### 已知限制
@@ -238,8 +325,10 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 - 相关：投递层（完成通知出口）、`paths.py`（输出落盘出口 —— `<SHEPHERD_HOME>/data/proc/`）
 
 **落地状态**：句柄层（起后台 / 登记 / 有界读 / 真等 / 杀进程组 / 失效报错）已落地；
-**「进程结束时主动推一条」的完成通知**走既有投递层，是**下一步**（与技能层
-「不得再用 `sleep N` 撑时间」同批）。
+**完成通知**（纪律 2）与**事件限速**（纪律 5）已落地 —— `proc_notify` 生成与限速、
+网关注入 sink 投递、Agent 循环每轮 `sweep` 主动推；**技能层同步改**（纪律 6）已落地于
+引擎内置技能（见上文「技能层的同步改动」）。运行层技能（L2 / L3）的 8 处 `sleep N` 盲等
+已扫描、逐条登记，按公共技能发布通道治理。
 
 ---
 
@@ -286,8 +375,13 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 - `src/shepherd/tools/tool_limits.py` — **工具边界登记表**（时间预算 / 输出上限 / 后台进程边界，§5.1、§5.2）
 - `src/shepherd/tools/proc_registry.py` — **后台进程句柄登记表**（句柄 / 状态 / 退出码 / 有界读取 / 杀进程组，§5.2）
 - `src/shepherd/tools/process_tool.py` — `process` 工具（`list` / `poll` / `log` / `wait` / `kill`，§5.2）
+- `src/shepherd/tools/proc_notify.py` — **通知与事件限速**（完成通知的组装、命中冷却与降级、
+  sink 注入；**不 import 投递层** —— 投递由网关注入，§5.2 纪律 2、5）
 - `src/shepherd/tools/` — 具体工具实现（文件系统 / 执行 / 通信 / 框架内置 / 需求与看板操作）
-- `src/shepherd/core/loop.py` — Agent 循环（工具调用与结果回灌）
+- `src/shepherd/core/loop.py` — Agent 循环（工具调用与结果回灌）；每轮边界调
+  `sweep_background_notifications()` **主动推**后台任务的完成 / 失败通知（纪律 2 的主动那一半）
+- `src/shepherd/gateway/run_feishu.py` — 给 `proc_notify` **注入 sink**：通知走既有投递层，
+  成功进工具消息组、失败 / 失联走必达通道（不另立通道）
 - `src/shepherd/gateway/post_loop_guard.py` — 用调用轨迹做完成校验
 - `src/shepherd/security/approval.py` — 风险等级判定
 
@@ -310,6 +404,9 @@ python3 -m pytest tests/test_terminal_timeout.py -q
 
 # 后台进程与监督（秒回句柄 / wait 真等 / 杀进程组 / 有界日志 / 句柄失效 / 边界登记）
 python3 -m pytest tests/test_process_tool.py -q
+
+# 完成通知与事件限速（只发一条 / 失败必达 / 失联留痕 / 命中限速 / 降级 / 未接线留痕）
+python3 -m pytest tests/test_proc_notify.py -q
 
 # 全量
 python3 -m pytest tests/ -q
