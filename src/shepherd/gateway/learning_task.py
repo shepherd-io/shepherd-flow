@@ -435,6 +435,7 @@ async def run_learning_loop(
     *,
     backend=None,
     skills_dir: str = "",
+    skill_scan_dirs: "list[str] | None" = None,
     profile_id: str = "",
     interval_hours: int = LEARNING_INTERVAL_HOURS,
     new_session_threshold: int = NEW_SESSION_THRESHOLD,
@@ -446,7 +447,11 @@ async def run_learning_loop(
         adapter: PlatformAdapter for sending results to Feishu.
         chat_id: Feishu chat to send results to.
         backend: MemoryBackend instance.
-        skills_dir: Path to skills directory.
+        skills_dir: Path to skills directory —— **自创技能落点**（写入侧）。
+        skill_scan_dirs: 技能**评估扫描**范围（读取侧），优先级顺序
+            L3 → L2 → L1。缺省 ⇒ 退化为 ``[skills_dir]``（与旧行为逐字一致）。
+            分开的理由：写入必须单点（L3），评估必须全层可见 —— 否则 L2/L1
+            的技能永远进不了复盘视野。
         profile_id: Agent profile name.
         interval_hours: How often to run (default 6h).
         new_session_threshold: 触发阈值 —— 有新会话 ≥ 该值才复盘（默认 3；
@@ -568,7 +573,8 @@ async def run_learning_loop(
                 from shepherd.learning.curator_reflector import CuratorReflector
                 curator = CuratorReflector(
                     backend=backend,
-                    skills_dir=skills_dir,
+                    # 评估扫描全层（L3+L2+L1）；写入落点仍是 skills_dir（L3）。
+                    skills_dir=skill_scan_dirs or skills_dir,
                     profile_id=profile_id,
                     runtime_db_path=RUNTIME_DB_PATH,
                 )

@@ -36,6 +36,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _default_audit_db_path() -> str:
+    """审计库路径 —— 复用 SelfGuard 的单一真源。
+
+    Audit DB path — reuse SelfGuard's single source of truth. 惰性导入
+    （懒导入保持本模块 import 轻量），且**不**再平行硬编码第二份默认值。
+    """
+    try:
+        from ..security.self_guard import audit_db_path as _sg_audit_db_path
+
+        return _sg_audit_db_path()
+    except Exception:  # noqa: BLE001 — 兜底不得让复盘崩
+        return os.path.expanduser(
+            os.environ.get("SHEPHERD_AUDIT_DB_PATH", "~/.shepherd/data/audit.db")
+        )
+
+
 # ═══════════════════════════════════════════════
 # Data Models
 # ═══════════════════════════════════════════════
@@ -165,19 +181,34 @@ class CuratorReflector:
     def __init__(
         self,
         backend: "MemoryBackend",
-        skills_dir: str,
+        skills_dir: "str | list[str] | tuple[str, ...]",
         profile_id: str,
         *,
         idle_days: int = 30,
         archive_days: int = 60,
         runtime_db_path: str = "~/.shepherd/data/runtime.db",
+        audit_db_path: str = "",
     ):
         self.backend = backend
-        self.skills_dir = Path(skills_dir)
+        # 技能扫描根 · Skill scan roots —— 接受单个或多个目录（优先级顺序
+        # L3 专属 → L2 共享 → L1 内置）。传单个字符串时行为与旧版逐字一致。
+        # Accept one root or several, in priority order. A single string keeps
+        # the exact legacy behaviour (back-compat).
+        if isinstance(skills_dir, (list, tuple)):
+            dirs = [Path(d) for d in skills_dir if d]
+        else:
+            dirs = [Path(skills_dir)] if skills_dir else []
+        self.skills_dirs: list[Path] = dirs
+        self.skills_dir = dirs[0] if dirs else Path("")  # 向后兼容 · back-compat
         self.profile_id = profile_id
         self.idle_days = idle_days
         self.archive_days = archive_days
         self.runtime_db_path = os.path.expanduser(runtime_db_path)
+        # 使用量数据源 · Usage source —— 工具审计库（skill_view 调用留痕）。
+        # 空 ⇒ 运行时解析（SHEPHERD_AUDIT_DB_PATH → ~/.shepherd/data/audit.db）。
+        self.audit_db_path = (
+            os.path.expanduser(audit_db_path) if audit_db_path else _default_audit_db_path()
+        )
 
     async def reflect(self, *, period: str = "") -> ReflectionReport:
         """Run a full reflection cycle.
@@ -313,37 +344,82 @@ class CuratorReflector:
 
     # ── Skill Evaluation (v2.5 enhanced) ──────────
 
+    def _iter_skill_dirs(self) -> list[Path]:
+        """跨全部扫描根列出技能目录，按优先级去重（先到先得）。
+
+        Skill dirs across **all** roots, deduped by name in priority order:
+        L3 wins over L2 wins over L1 —— 与 ``skill_view`` 的遮蔽语义一致
+        （同名的下层技能被上层遮蔽，只评估一次）。
+        """
+        seen: set[str] = set()
+        found: list[Path] = []
+        for root in self.skills_dirs:
+            if not root.is_dir():
+                continue
+            for skill_dir in sorted(root.iterdir(), key=lambda p: p.name):
+                if not skill_dir.is_dir():
+                    continue
+                if not (skill_dir / "SKILL.md").exists():
+                    continue
+                if skill_dir.name in seen:
+                    continue
+                seen.add(skill_dir.name)
+                found.append(skill_dir)
+        return found
+
+    def _decide_recommendation(self, usage: dict, skill_md: Path) -> str:
+        """闲置判定 —— **有数据才判，判不了就不判**。
+
+        Idle decision — never assert on missing data. 旧实现把「查不到使用记录」
+        当成「闲置」，源头是一张恒空的表；新实现要求数据源可用。
+
+        判据 · Rules:
+          - 数据源不可用 ⇒ ``keep``（不冤判）
+          - 有调用且最近一次在 ``idle_days`` 内 ⇒ ``keep``
+          - 有调用但最近一次已超 ``idle_days`` ⇒ ``idle``
+          - 从未调用：以 ``SKILL.md`` 的 mtime 作年龄代理，超 ``idle_days`` ⇒
+            ``idle``（刚新建、还没用过的技能不会被冤判）
+        """
+        if not usage.get("available", True):
+            return "keep"
+
+        now = datetime.now()
+        if usage.get("total", 0) > 0:
+            last_used = usage.get("last_used", "")
+            if not last_used:
+                return "keep"
+            try:
+                last_dt = datetime.fromisoformat(last_used)
+            except ValueError:
+                return "keep"
+            return "idle" if (now - last_dt).days > self.idle_days else "keep"
+
+        # 从未调用 —— 用技能文件年龄兜底 · Never called: fall back to file age.
+        try:
+            age_days = (now - datetime.fromtimestamp(skill_md.stat().st_mtime)).days
+        except OSError:
+            return "keep"
+        return "idle" if age_days > self.idle_days else "keep"
+
     async def _evaluate_skills(self) -> list[SkillEvaluation]:
         """Evaluate each skill by usage and success rate."""
         evaluations: list[SkillEvaluation] = []
 
-        if not self.skills_dir.is_dir():
-            return evaluations
-
-        for skill_dir in self.skills_dir.iterdir():
-            if not skill_dir.is_dir():
-                continue
+        for skill_dir in self._iter_skill_dirs():
             skill_md = skill_dir / "SKILL.md"
-            if not skill_md.exists():
-                continue
-
             name = skill_dir.name
 
             # Parse source_type from frontmatter
             source_type = self._parse_source_type(skill_md)
 
-            # Count usage (placeholder — real impl queries trajectory DB)
+            # 使用量取自工具审计库 · Usage comes from the tool-audit DB
             usage = await self._count_skill_usage(name)
-
-            recommendation = "keep"
-            if usage["total"] == 0:
-                recommendation = "idle"
 
             evaluations.append(SkillEvaluation(
                 skill_name=name,
                 usage_count=usage["total"],
                 success_rate=usage.get("success_rate", 1.0),
-                recommendation=recommendation,
+                recommendation=self._decide_recommendation(usage, skill_md),
                 source_type=source_type,
                 last_used=usage.get("last_used", ""),
             ))
@@ -388,18 +464,20 @@ class CuratorReflector:
         return groups
 
     async def _check_external_activity(self) -> list[dict]:
-        """Check activity of externally imported skills."""
+        """Check activity of externally imported skills.
+
+        跨全部扫描根（与技能评估同源）· Scans across **all** roots, same as
+        ``_evaluate_skills`` —— 单一实现，避免两处口径漂移。
+        """
         results: list[dict] = []
-        for skill_dir in self.skills_dir.iterdir():
-            if not skill_dir.is_dir():
-                continue
-            skill_md = skill_dir / "SKILL.md"
-            if not skill_md.exists():
-                continue
-            source_type = self._parse_source_type(skill_md)
+        for skill_dir in self._iter_skill_dirs():
+            source_type = self._parse_source_type(skill_dir / "SKILL.md")
             if source_type in ("imported", "adapted"):
                 usage = await self._count_skill_usage(skill_dir.name)
-                status = "active" if usage["total"] > 0 else "dormant"
+                if not usage.get("available", True):
+                    status = "unknown"  # 数据源缺失 ⇒ 不判 dormant
+                else:
+                    status = "active" if usage["total"] > 0 else "dormant"
                 results.append({
                     "name": skill_dir.name,
                     "source_type": source_type,
@@ -441,10 +519,13 @@ class CuratorReflector:
         suggestions: list[str] = []
 
         # Idle skills → suggest review
+        # 阈值取自配置（不再硬编码「30 天」）· Threshold from config, not hardcoded.
         idle = [e for e in report.skill_evaluations if e.recommendation == "idle"]
         if idle:
             names = ", ".join(f"`{e.skill_name}`" for e in idle[:3])
-            suggestions.append(f"闲置技能（30天未使用）：{names}，建议归档")
+            suggestions.append(
+                f"闲置技能（{self.idle_days}天未使用）：{names}，建议归档"
+            )
 
         # Contradictions → suggest review
         if report.contradictions_detected > 0:
@@ -491,30 +572,65 @@ class CuratorReflector:
         return "unknown"
 
     async def _count_skill_usage(self, skill_name: str) -> dict:
-        """Count skill usage from learning_events table.
+        """统计技能使用 —— 查**工具审计库**（``skill_view`` 调用留痕）。
 
-        Placeholder — in production, queries trajectory/cache DB.
+        Count skill usage from the tool-audit DB.
+
+        🔴 修复 · Fix: 旧实现数的是 ``learning_events`` 里
+        ``event_type='skill_generated'`` 的事件条数 —— 该事件**全代码库只读不写**
+        （写入侧只写 ``reflection_run``），任何真实部署都恒为 0 ⇒ **每个技能一律被
+        判「闲置」**；且 ``last_used`` 恒为空串，建议文案里的「30 天」纯属硬编码、
+        没有任何数据来源。旧 docstring 自己写着 ``Placeholder``。
+
+        新口径 · New definition:
+          使用 = ``tool_audit`` 中 ``tool_name='skill_view'`` 且
+          ``json_extract(params_json,'$.name') = skill_name`` 的调用次数；
+          ``last_used`` = 最近一次调用的本地时间（ISO 字符串）。
+
+        Returns:
+            ``{"total": int, "success_rate": float, "last_used": str,
+            "available": bool}`` —— ``available=False`` 表示数据源缺失/不可读，
+            调用方**不得**据此判闲置（区别于「确实没用过」）。
         """
-        try:
-            with self.backend._connect() as conn:
-                # Check if learning_events table exists
-                tables = conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='learning_events'"
-                ).fetchall()
-                if not tables:
-                    return {"total": 0, "success_rate": 1.0, "last_used": ""}
+        path = self.audit_db_path
+        if not path or not os.path.isfile(path):
+            logger.debug("audit.db not found at %s — usage unknown", path)
+            return {"total": 0, "success_rate": 1.0, "last_used": "", "available": False}
 
+        try:
+            # 只读打开：复盘绝不可写审计库（审计库是铁底线保护对象）。
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            try:
                 row = conn.execute(
-                    """SELECT COUNT(*) as total
-                       FROM learning_events
-                       WHERE event_type = 'skill_generated'
-                         AND summary_json LIKE ?""",
-                    (f"%{skill_name}%",),
+                    """SELECT COUNT(*) AS total, MAX(created_at) AS last_ts
+                         FROM tool_audit
+                        WHERE tool_name = 'skill_view'
+                          AND json_valid(params_json)
+                          AND json_extract(params_json, '$.name') = ?""",
+                    (skill_name,),
                 ).fetchone()
-                return {
-                    "total": row[0] if row else 0,
-                    "success_rate": 1.0,
-                    "last_used": "",
-                }
-        except Exception:
-            return {"total": 0, "success_rate": 1.0, "last_used": ""}
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001 — 读不到就如实报「不知道」
+            logger.warning("_count_skill_usage: audit query failed: %s", exc)
+            return {"total": 0, "success_rate": 1.0, "last_used": "", "available": False}
+
+        total = int(row[0] or 0) if row else 0
+
+        # ``created_at`` 是 epoch 秒（REAL）· stored as epoch seconds.
+        last_used = ""
+        last_ts = row[1] if row else None
+        if last_ts is not None:
+            try:
+                last_used = datetime.fromtimestamp(float(last_ts)).isoformat(
+                    timespec="seconds"
+                )
+            except (TypeError, ValueError, OSError):
+                last_used = ""
+
+        return {
+            "total": total,
+            "success_rate": 1.0,
+            "last_used": last_used,
+            "available": True,
+        }

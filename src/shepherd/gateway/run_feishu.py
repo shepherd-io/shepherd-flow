@@ -28,6 +28,7 @@ from shepherd.paths import (  # noqa: E402
     get_skills_dir,
     get_user_skills_dir,
     get_workspace_path,
+    resolve_skill_dirs,
 )
 from shepherd.security.roles import (  # noqa: E402
     current_profile_id,
@@ -4366,6 +4367,9 @@ if _learning_chat_id and _learning_enabled:
             chat_id=_learning_chat_id,
             backend=backend,
             skills_dir=os.path.join(get_profile_dir(PROFILE), "skills"),  # L3 · agent 自创技能落 L3
+            # 评估扫描**全层**（L3 → L2 共享 → L1 内置）：只扫 L3 时，L2/L1 的
+            # 技能从不进复盘视野 —— 而复盘还据此给它们贴「闲置」标签。
+            skill_scan_dirs=resolve_skill_dirs(PROFILE),
             profile_id=PROFILE,
             interval_hours=6,
             new_session_threshold=_learning_threshold,
