@@ -10,6 +10,7 @@ Design: docs/design/tool-system.md
 from __future__ import annotations
 
 import difflib
+import inspect
 import sys
 import time
 from dataclasses import dataclass, field
@@ -45,6 +46,31 @@ class ToolCallRecord:
     error: str = ""
     result: Any = None
     input: dict[str, Any] = field(default_factory=dict)
+
+
+def _accepted_params(handler: Any) -> tuple[set[str], bool]:
+    """→ ``(可接受的关键字参数名, 是否接受任意关键字 **kwargs)``。
+
+    为什么要有这一步：模型偶尔会**猜参数名**。实测：它给 `terminal` 传了 `timeout`
+    （而当时 terminal **没有**这个参数）⇒ `_handler() got an unexpected keyword
+    argument 'timeout'` ⇒ **整条调用失败**，模型只看到一句裸 TypeError，既不知道
+    错在哪，也不知道"那到底该传什么"。
+
+    这里把话说在**执行之前**：不支持的参数点名列出，支持的也一并列出，并明确
+    「本条未执行」—— 模型一次就能改对，而不是猜第二遍（示例见
+    ``docs/design/tool-system.md`` §工具边界登记）。
+    """
+    try:
+        sig = inspect.signature(handler)
+    except (TypeError, ValueError):          # 内建 / C 扩展 ⇒ 不拦
+        return set(), True
+    names = {
+        p.name
+        for p in sig.parameters.values()
+        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+    }
+    accepts_any = any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values())
+    return names, accepts_any
 
 
 class ToolRegistry:
@@ -431,6 +457,19 @@ class ToolRegistry:
 
         tool = self._tools[name]
         handler = tool["handler"]
+
+        # ── 参数名先说清楚 · Unknown parameter NAMES are rejected up front ──
+        # 位置：**已知工具分支之内、策略/审批之前** —— 参数名错了就是调用形状错，
+        # 没必要走审批（更不该让模型以为"可能已经执行了"）。
+        accepted, accepts_any = _accepted_params(handler)
+        if not accepts_any:
+            unknown = sorted(set(params) - accepted)
+            if unknown:
+                return (
+                    f"❌ 工具 '{name}' 不支持这些参数：{', '.join(unknown)}"
+                    f"（可用参数：{', '.join(sorted(accepted)) or '无'}）。"
+                    "**本条未执行** —— 请按可用参数重发。"
+                )
 
         # ── 工具策略拦截（卡片 TASK-0007 · 汇总回合）─────────────────────
         # 🔴 位置在**已知工具分支之内、审批引擎之前**：

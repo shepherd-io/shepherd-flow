@@ -48,6 +48,11 @@
 | `SHEPHERD_RUNTIME_DB_PATH` | 运行时库路径 |
 | `SHEPHERD_FLOW_DB_PATH` | 流程库路径 |
 | `SHEPHERD_WORKSPACE` | 默认工作区根 |
+| `SHEPHERD_TERMINAL_TIMEOUT` | `terminal` 前台时间预算（默认 **180s**，对齐 Hermes） |
+| `SHEPHERD_TERMINAL_MAX_TIMEOUT` | `terminal` 前台上限（默认 **600s**；超上限**直接拒绝**，请改后台跑） |
+
+工具边界（时间预算 / 输出上限）的登记与规则见
+[工具系统](tool-system.md) §5.1；数字的**唯一真相**在 `src/shepherd/tools/tool_limits.py`。
 
 三个库的默认值都从 `SHEPHERD_HOME` 推导（`$SHEPHERD_HOME/data/` 下的
 记忆库 / 运行时库 / 流程库）。改一处 `SHEPHERD_HOME`，这三个库就应当**整组跟着搬**。

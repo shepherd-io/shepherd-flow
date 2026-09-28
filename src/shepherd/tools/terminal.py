@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,12 @@ from ..security.self_guard import (
     check_command,
     format_block_message,
     request_code_modify_approval,
+)
+from .tool_limits import (
+    TERMINAL_MAX_TIMEOUT_ENV,
+    TERMINAL_TIMEOUT_ENV,
+    terminal_timeout_default,
+    terminal_timeout_max,
 )
 
 
@@ -75,7 +83,91 @@ def _soft_prompt(command: str) -> list[str]:
     return []
 
 
-async def _handler(command: str, workdir: str = "") -> str:
+def _resolve_timeout(requested: int | None) -> tuple[int, str]:
+    """→ ``(生效秒数, 拒绝文案)`` —— **超上限明确拒绝**，不默默截断。
+
+    为什么拒绝而不是"截到上限"：截断会让调用方以为"我给了 900s"，实际只有 600s，
+    行为与预期不符且**没有任何提示**（同一类隐形边界，只是换了个位置）。
+    """
+    if requested is None:
+        return terminal_timeout_default(), ""
+    try:
+        value = int(requested)
+    except (TypeError, ValueError):
+        return 0, (
+            f"❌ `timeout` 必须是整数秒，收到 {requested!r}。"
+            f"（默认 {terminal_timeout_default()}s，前台上限 {terminal_timeout_max()}s）"
+        )
+    ceiling = terminal_timeout_max()
+    if value < 1:
+        return 0, f"❌ `timeout` 必须 ≥ 1 秒，收到 {value}。"
+    if value > ceiling:
+        return 0, (
+            f"❌ 前台时间预算上限 {ceiling}s，收到 {value}s —— **本条未执行**。\n"
+            f"   更长请**后台跑**再轮询：`nohup <命令> > /tmp/<名字>.log 2>&1 &`，"
+            f"然后 `tail /tmp/<名字>.log`；或把动作拆小，单步 ≤ {ceiling}s。\n"
+            f"   （默认值可用 `{TERMINAL_TIMEOUT_ENV}` 调整，上限用 "
+            f"`{TERMINAL_MAX_TIMEOUT_ENV}` 调整）"
+        )
+    return value, ""
+
+
+def _kill_process_group(proc: subprocess.Popen) -> str:
+    """杀**整个进程组**（先 TERM，1s 不退再 KILL）· returns 结束标签。
+
+    🔴 只杀直接子进程是不够的：`shell=True` 时脚本自己起的进程是**孙进程**，
+    杀了 shell 它们照跑 —— 那就是"脚本已死、副作用还在继续"的半执行残留。
+    """
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        return "already-gone"
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "already-gone"
+
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and proc.poll() is None:
+        time.sleep(0.05)
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)   # 组长死了，组里可能还有成员 ⇒ 补 KILL
+    except ProcessLookupError:
+        return "terminated"
+    return "killed"
+
+
+def _run_bounded(command: str, cwd: str, budget: int) -> tuple[str, str, int, bool]:
+    """在 *budget* 秒内跑 *command* · → ``(stdout, stderr, returncode, timed_out)``。
+
+    超时**不丢已产生的输出**：`TimeoutExpired` 之后照样 `communicate()` 把管道里
+    剩下的读回来。丢掉输出 = 调用方看不到"跑到哪了" ⇒ 只能整条重跑 ⇒ **副作用重放**
+    （实测：一个 46s 的重启脚本被 30s 上限腰斩后重跑，生产服务被重启了 6 次）。
+    """
+    proc = subprocess.Popen(
+        command,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        start_new_session=True,      # 自成进程组 ⇒ 超时时能整组收掉
+    )
+    try:
+        out, err = proc.communicate(timeout=budget)
+        return out or "", err or "", (proc.returncode if proc.returncode is not None else 0), False
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:      # 兜底：管道被僵住的孙进程占着
+            proc.kill()
+            out, err = proc.communicate()
+        return out or "", err or "", (proc.returncode if proc.returncode is not None else 0), True
+
+
+async def _handler(command: str, workdir: str = "", timeout: int | None = None) -> str:
     """Run *command* in the workspace directory and return combined output.
 
     SelfGuard: 执行前检查 — 命中拦截规则（自服务管理/自进程/机器级/保护目录写
@@ -85,7 +177,16 @@ async def _handler(command: str, workdir: str = "") -> str:
         command: 要执行的 shell 命令。
         workdir: 工作目录（cwd）。省略 ⇒ 项目主路径 primary（无 Project ⇒ workspace，
             与改动前逐字一致）。支持别名 ``@<name>/...``。
+        timeout: 本次命令的**前台时间预算**（秒）。省略 ⇒ ``SHEPHERD_TERMINAL_TIMEOUT``
+            或默认值；超过前台上限 ⇒ **直接拒绝（本条不执行）**，并指路后台跑。
+            超时**不等于命令没执行** —— 已产生的输出会一并返回，副作用可能已发生。
     """
+    # ── 时间预算先校验 · Validate the time budget FIRST ──
+    # 放在最前：预算非法 ⇒ **本条压根不该开始**（不该先弹审批、更不该先跑一半）
+    budget, refusal = _resolve_timeout(timeout)
+    if refusal:
+        return refusal
+
     # ── SelfGuard 检查 · SelfGuard check before execution ──
     guard = check_command(command)
     if guard.blocked:
@@ -110,26 +211,39 @@ async def _handler(command: str, workdir: str = "") -> str:
     soft_prompts = _soft_prompt(command)
 
     try:
-        result = subprocess.run(
-            command,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            cwd=ws,
-        )
-    except subprocess.TimeoutExpired:
-        return f"Error: command timed out after 30s: {command}"
-    except Exception as exc:
+        stdout, stderr, returncode, timed_out = _run_bounded(command, str(ws), budget)
+    except Exception as exc:                    # 兜底：起进程就失败（cwd 不存在等）
         return f"Error running command '{command}': {exc}"
 
     output_parts: list[str] = []
-    if result.stdout:
-        output_parts.append(result.stdout.rstrip())
-    if result.stderr:
-        output_parts.append(f"[stderr]\n{result.stderr.rstrip()}")
-    if result.returncode != 0:
-        output_parts.append(f"[exit code: {result.returncode}]")
+    if timed_out:
+        # 🔴 超时**不是**"没执行"：命令已经跑了一段，副作用可能已经发生。
+        #    把那段输出一并交出去 —— 调用方据此判断"做到哪了"，而不是**盲重跑**
+        #    （重跑 = 副作用再放一遍；实测一条 46s 脚本被截断后重跑，服务被重启 6 次）。
+        output_parts.append(
+            f"⏱️ 命令在 {budget}s 后被终止（前台时间预算）· "
+            f"command timed out after {budget}s"
+        )
+        output_parts.append(
+            "⚠️ **超时 ≠ 没执行**：命令已跑了一段，**副作用可能已经发生**"
+            "（改过的文件 / 发过的请求 / 重启过的服务都不会回滚）"
+        )
+        output_parts.append(
+            f"   预算不够就改**后台跑**：`nohup <命令> > /tmp/<名字>.log 2>&1 &` 再 "
+            f"`tail /tmp/<名字>.log`；或把单步拆到 ≤ {budget}s。"
+            f"（默认 `{TERMINAL_TIMEOUT_ENV}`、上限 `{TERMINAL_MAX_TIMEOUT_ENV}`，"
+            f"当前前台上限 {terminal_timeout_max()}s）"
+        )
+        output_parts.append("── 超时前已产生的输出 ──")
+        if not stdout.strip() and not stderr.strip():
+            output_parts.append("(超时前没有产生输出)")
+
+    if stdout:
+        output_parts.append(stdout.rstrip())
+    if stderr:
+        output_parts.append(f"[stderr]\n{stderr.rstrip()}")
+    if returncode != 0:
+        output_parts.append(f"[exit code: {returncode}]")
 
     # ── 软提示追加 · Append non-blocking discipline hints ──
     if soft_prompts:
@@ -139,6 +253,19 @@ async def _handler(command: str, workdir: str = "") -> str:
     # 越界 / 别名标注（无话可说 ⇒ 原样返回）
     return project_context.annotate(text, res)
 
+
+#: 给模型看的**时间预算**说明 —— 边界必须可见（写死在代码里的上限 = 没人能规划）
+_TIMEOUT_HINT = (
+    f"时间预算 · Time budget: 前台默认 {terminal_timeout_default()}s"
+    f"（环境变量 `{TERMINAL_TIMEOUT_ENV}` 可调），前台上限 {terminal_timeout_max()}s"
+    f"（`{TERMINAL_MAX_TIMEOUT_ENV}`）。可用 `timeout` 显式指定；**超过上限直接拒绝**"
+    "（不截断、不静默）。更长的活请**后台跑**："
+    "`nohup <命令> > /tmp/<名字>.log 2>&1 &` 然后轮询 `tail /tmp/<名字>.log`，"
+    "或把动作拆小。\n"
+    "⚠️ **超时 ≠ 没执行** —— 命令可能已经跑了一半，已产生的输出会一并返回，"
+    "**副作用可能已经发生**（改过的文件 / 发过的请求 / 重启过的服务都不会回滚）："
+    "先看返回的输出判断做到哪了，别直接重跑。"
+)
 
 terminal: dict[str, Any] = {
     "name": "terminal",
@@ -151,6 +278,7 @@ terminal: dict[str, Any] = {
         "Do NOT use echo/cat heredoc to create files — use write_file instead.\n"
         "Reserve terminal for: builds, installs, git, processes, scripts, network,\n"
         "package managers, and anything that needs a shell.\n\n"
+        + _TIMEOUT_HINT + "\n\n"
         "项目上下文 · Project context: with a Project bound, `workdir` defaults to the "
         "project's primary path (omit it to run there) and `@<name>/...` aliases resolve "
         "to that project path; an out-of-project workdir still runs and is marked"
@@ -169,6 +297,18 @@ terminal: dict[str, Any] = {
                     "Working directory (cwd) for the command. "
                     "省略 ⇒ 项目主路径 primary（无 Project 时 = workspace 根）。"
                     "支持别名 @<name>/路径。"
+                ),
+            },
+            "timeout": {
+                "type": "integer",
+                "description": (
+                    "前台时间预算（秒）· Foreground time budget in seconds "
+                    f"(default: {terminal_timeout_default()}, "
+                    f"max: {terminal_timeout_max()}; env "
+                    f"{TERMINAL_TIMEOUT_ENV} / {TERMINAL_MAX_TIMEOUT_ENV}). "
+                    "省略即用默认值；超过上限会被拒绝（更长请后台跑）。"
+                    "超时**不代表命令没执行**：已产生的输出会一并返回，"
+                    "副作用可能已经发生。"
                 ),
             },
         },

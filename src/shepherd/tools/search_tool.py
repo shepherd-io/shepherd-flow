@@ -23,7 +23,9 @@ target='files'   → 按文件名查找（**进程外**：rg --files 首选 → 
   - 内容搜索 ``rg`` → ``grep`` → 报错（``:2075-2086``，**绝不静默降级**）
   - 文件名搜索优先 ``rg --files``（尊重 .gitignore + 跳过隐藏目录，``:1954``）
   - ``grep`` 回退带 ``--exclude-dir='.*'``（``:2222``）；``find`` 回退带 ``-not -path '*/.*'``（``:1969``）
-  - 输出封顶 `max_bytes=50_000` / `max_line_length=2000`（``tools/tool_output_limits.py:39-41``）
+  - 输出封顶 `max_bytes=50_000` / `max_line_length=2000`
+    （数字登记在 ``tools/tool_limits.py`` —— **一处登记，别处引用**；对齐 Hermes
+    的 ``tools/tool_output_limits.py``）
   - 分页 ``limit`` + ``offset``（``normalize_search_pagination``，``:671``）
   - ⚠️ **退出码语义 · exit-code semantics**：``grep`` 的 ``exit 2`` 有
     **两种**含义，不能一律当硬错误 ——
@@ -64,21 +66,25 @@ from pathlib import Path
 from typing import Any
 
 from ..flow import project_context
+from . import tool_limits
 
 logger = logging.getLogger(__name__)
 
-# ── S3 硬上界 · Hard output caps（对齐 Hermes tool_output_limits）──────
+# ── S3 硬上界 · Hard output caps ──────────────────────────────────────
+#
+# 🔴 **数字不写在这里** —— 全部登记在 ``tools/tool_limits.py``（一处登记，别处引用），
+#    这里只把名字接下来，让老调用点（含测试）继续按原名 import。
 #
 # 三层封顶，缺一不可 · Three caps, all mandatory：
 #   ① 单条结果行 ≤ MAX_LINE_LENGTH —— 防 minified 单行把结果撑成 MB 级
 #   ② 总输出 ≤ MAX_OUTPUT_BYTES —— 对齐 Hermes 的 max_bytes
 #   ③ 子进程回读 ≤ MAX_STDOUT_CAPTURE_BYTES —— 引擎再能输出，agent 内存也不随之增长
-MAX_LINE_LENGTH = 2000            # 单条结果行上限（字符）· per-result line cap
-MAX_OUTPUT_BYTES = 50_000         # 总输出上限（字节）· total output cap
-DEFAULT_LIMIT = 50                # 结果条数默认值 · default result count
-MAX_RESULTS_TO_FETCH = 2000       # 单次最多解析条数（防 offset 被滥用）· fetch cap
-DEFAULT_TIMEOUT_SECONDS = 30      # S4 子进程超时 · subprocess timeout (seconds)
-MAX_TIMEOUT_SECONDS = 300         # 超时参数上限 · timeout ceiling
+MAX_LINE_LENGTH = tool_limits.SEARCH_MAX_LINE_LENGTH       # 单条结果行上限（字符）
+MAX_OUTPUT_BYTES = tool_limits.SEARCH_MAX_OUTPUT_BYTES     # 总输出上限（字节）
+DEFAULT_LIMIT = tool_limits.SEARCH_DEFAULT_LIMIT           # 结果条数默认值
+MAX_RESULTS_TO_FETCH = tool_limits.SEARCH_MAX_RESULTS_TO_FETCH   # 单次最多解析条数
+DEFAULT_TIMEOUT_SECONDS = tool_limits.SEARCH_TIMEOUT_DEFAULT     # 子进程超时（秒）
+MAX_TIMEOUT_SECONDS = tool_limits.SEARCH_TIMEOUT_MAX             # 超时参数上限
 MAX_STDOUT_CAPTURE_BYTES = 1_048_576   # 子进程 stdout 回读硬上界 1 MB · capture cap
 _MAX_DIAGNOSTIC_LINES = 20        # 引擎诊断行最多回显多少条 · diagnostics shown
 _NOTE_RESERVE_BYTES = 600         # 给尾部截断提示预留的字节 · reserve for tail notes
