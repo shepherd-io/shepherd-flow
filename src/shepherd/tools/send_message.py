@@ -125,6 +125,29 @@ _pending_story_id: dict[str, str] = {}
 # NOTE: single-mapping — one active conversation per target (v4.0 assumption).
 _conversation_by_target: dict[str, str] = {}
 
+#: 必须带 `story_id` 的类型（缺 ⇒ 状态机不认）· Types requiring a story context
+_STORY_REQUIRED_TYPES: tuple[str, ...] = ("task", "feedback", "reply", "done")
+
+#: 必须落在**已有会话**里的类型（缺 `conversation_id` ⇒ 对端状态机会拒）
+#: · Types that only exist **inside** a conversation
+_CONVERSATION_REQUIRED_TYPES: tuple[str, ...] = (
+    "feedback", "reply", "deliver", "done", "answer",
+)
+
+#: 对端最近一次入站的**类型**（``{sender → msg_type}``）—— 由 flute 适配器在入站时
+#: 写入，与 `_pending_story_id` / `_conversation_by_target` **同一形态**。
+#: 用途：判「对端是不是在等我们回一条协议消息」⇒ 见 `_a2a_intermediate_refusal`。
+_inbound_type_by_sender: dict[str, str] = {}
+
+#: 入站类型 ⇒ 本轮**该回**的协议类型（A2A 状态机）。
+#: 不在表里（``chat`` / ``answer``）⇒ 对端**不欠**回话 ⇒ 闸不开。
+_REQUIRED_REPLY_TYPES: dict[str, tuple[str, ...]] = {
+    "task": ("deliver", "done", "feedback"),
+    "request": ("deliver", "done", "feedback"),
+    "feedback": ("reply",),
+    "reply": ("deliver", "done", "feedback"),
+}
+
 
 def _get_or_create_conv_id(target: str, msg_type: str) -> str:
     """Return the conversation_id to send with this message.
@@ -159,6 +182,65 @@ def _is_system_message(content: str) -> bool:
         if pattern in content:
             return True
     return False
+
+
+def _peer_aliases(value: str) -> set[str]:
+    """把对端标识归一成**可比较的别名集**（agent_id ↔ 显示名 ↔ ``dm:`` 形态）.
+
+    ``shepherd:peer-x`` / ``dm:shepherd:peer-x`` / ``peer-x`` 是**同一个对端**的
+    三种写法。判据要比得上，否则闸会"看人下菜"漏掉一半。
+    """
+    raw = (value or "").strip()
+    for prefix in ("dm:", "flute:"):
+        raw = raw.removeprefix(prefix)
+    aliases = {raw} if raw else set()
+    if ":" in raw:
+        aliases.add(raw.split(":", 1)[1])
+    return {a for a in aliases if a}
+
+
+def _a2a_intermediate_refusal(target: str, effective_type: str) -> str:
+    """A2A **只发交付**：对端在等协议回复时，不得给对端发中间消息.
+
+    🔴 铁律：**只发最终交付，绝不发中间进度** —— 过程与详细报告走看板／本地，
+    对端通道只承载协议消息（否则对端的会话状态机会被中间消息搅乱，
+    对端也分不清"这条是在推进会话还是随口同步"）。
+
+    判据三合一，**缺一不拦**（宁可少拦，不可误拦）：
+
+      ① 本轮**会话来源**是对端（``origin`` = ``flute:<peer>``）—— 人类会话不拦
+      ② 对端最近一条入站**欠回话**（``task``/``request``/``feedback``/``reply``）
+      ③ 本条类型**不是**该回的协议类型（即 ``chat`` / FYI 之类的中间消息）
+
+    只拦"发给那个正等回复的对端"的消息：发给别人、发给人类、对端本来就不欠回话
+    ⇒ **一行都不动**。
+    """
+    origin = str(get_origin() or "").strip()
+    if not origin.startswith("flute:"):
+        return ""
+    peer = origin.split(":", 1)[1]
+
+    target_aliases = _peer_aliases(target)
+    if not (_peer_aliases(peer) & target_aliases):
+        return ""
+
+    inbound_type = next(
+        (
+            msg_type
+            for sender, msg_type in _inbound_type_by_sender.items()
+            if _peer_aliases(sender) & target_aliases
+        ),
+        "",
+    )
+    allowed = _REQUIRED_REPLY_TYPES.get(inbound_type)
+    if not allowed or effective_type in allowed:
+        return ""
+
+    return (
+        f"❌ A2A 只发交付：`{peer}` 正等本轮的 `{'/'.join(allowed)}` 回复，"
+        f"而不是 `{effective_type}`（中间进度不进对端通道）。"
+        "过程与详细报告走看板／本地，对端只承载协议消息。"
+    )
 
 
 async def _handler(
@@ -308,10 +390,19 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     if _is_system_message(message):
         return "❌ 此消息为系统通知，不应通过牧笛发送。Flute 仅用于 A2A Agent 通信。"
 
-    # v3.2: No story_id → force chat (prevent echo loops from sub-agents).
-    # v4.1: query and chat are exempt — they don't require story_id.
-    if not story_id and effective_type in ("task", "feedback", "reply", "done"):
-        effective_type = "chat"
+    # ── 🚫 类型对齐状态机：缺前提就**直接失败**，不做静默改道（设计 §九）──────
+    # 🔴 原行为是「缺 story_id ⇒ 悄悄把类型改成 chat」（v3.2 为防子智能体回声）。
+    #    代价是**协议类型被静默换掉**：对端状态机收到的是 chat 而不是
+    #    feedback/deliver ⇒ 会话不推进，而**两边都看不到任何错误**。
+    #    判据（story-authority §九）：协议类型对齐状态机 ⇒ 类型不符
+    #    ⇒ **直接失败 ＋ 明确报错**；要不要改道由调用方**显式**决定（它才知道
+    #    自己这一条到底是在推进会话、还是单纯发个通道消息）。
+    if effective_type in _STORY_REQUIRED_TYPES and not story_id:
+        return (
+            f"❌ 类型 `{effective_type}` 需要 story_id（缺 ⇒ 状态机不认）。"
+            "本条**不作静默改道**：要么补齐 story_id，"
+            '要么显式用 flute_type="chat" 发普通通道消息。'
+        )
 
     # ── 🚫 创建权 / 派发权闸（P0 · 设计 §L2.5）──────────────────────────
     # 🔴 位置在**归一化之后、生成 conv id 之前**：
@@ -321,11 +412,28 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     if refusal:
         return refusal
 
+    # ── 🚫 A2A 只发交付（铁律）────────────────────────────────────────
+    # 对端在等协议回复时，中间消息（chat / FYI）不进对端通道 —— 位置同样在
+    # **生成 conv id 之前**：拒绝时一行状态都不改。
+    mid_refusal = _a2a_intermediate_refusal(target, effective_type)
+    if mid_refusal:
+        return mid_refusal
+
     # v4.1: conversation_id — generated for task/query (发起方), reused for
     # feedback/reply/done/answer. State machine validation happens in Flute.
     conversation_id = ""
     if effective_type != "chat":
         conversation_id = _get_or_create_conv_id(target, effective_type)
+
+    # 🔴 会话内类型**不得无会话发出**：缺 conversation_id 时原行为照发，由对端
+    #    状态机拒（现象是"发送失败"，根因却在本地少了一个前提）——同样属「改道 /
+    #    把根因推给别人」。这里当场说清楚。
+    if effective_type in _CONVERSATION_REQUIRED_TYPES and not conversation_id:
+        return (
+            f"❌ 类型 `{effective_type}` 需要**活跃会话**（缺 conversation_id，"
+            "对端状态机会拒）。"
+            '改用 flute_type="chat"，或由发起方用 task/request 开一轮。'
+        )
 
     if target.startswith("dm:") or target in ("general", "bug-reports", "task-queue"):
         url = f"{FLUTE_ENDPOINT}/channels/{target}/messages"

@@ -768,6 +768,12 @@ class FluteAdapter(PlatformAdapter):
                     from shepherd.tools.send_message import _conversation_by_target
                     _conversation_by_target[sender] = inbound_conv
 
+                # v4.7: Track inbound **type** per sender —— 「对端是不是在等我们回
+                # 一条协议消息」是发消息工具侧要用的判据（A2A 只发交付闸）。
+                # 与上面的 story_id / conversation_id 同一形态：适配器置位、工具只读。
+                from shepherd.tools.send_message import _inbound_type_by_sender
+                _inbound_type_by_sender[sender] = msg_type
+
                 # v2.1: Track origin from inbound for auto-transmit (return-to-origin).
                 # If the sender's message carries an origin (propagated from upstream),
                 # remember it so our reply transmits it back — LLM not involved.
