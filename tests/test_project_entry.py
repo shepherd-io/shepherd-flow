@@ -476,7 +476,7 @@ class TestCli:
 # ══ ⑥ 端到端：CLI 建的项目 ⇒ Story 立刻能用上 ═══════════════════════
 
 @pytest.mark.asyncio
-async def test_cli_project_is_immediately_usable_by_story_create(tmp_path, monkeypatch):
+async def test_cli_project_is_immediately_usable_by_story_create_action(tmp_path, monkeypatch):
     """真·端到端：**子进程**跑 ``python -m shepherd.cli project create`` ⇒
     同一个 flow.db 上 ``story(action="create", project=...)`` 立刻绑得上（贴的是真输出）."""
     from shepherd.tools.story import handler as story_handler

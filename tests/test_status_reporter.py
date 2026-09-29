@@ -490,7 +490,7 @@ class TestActionTemplate:
         assert "删除 story-xxx" in out
         assert "8766ms" not in out  # 耗时已移除
 
-    def test_story_create_zh(self, stream):
+    def test_story_create_action_zh(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("story", {"action": "create", "entity": "story", "title": "我的需求", "flow": "coding-flow"})
         out = stream.getvalue()
@@ -498,7 +498,7 @@ class TestActionTemplate:
         # story(action="create") 模板要 story_id，但创建场景没有 → 回退通用字段扫描显示 title
         assert "我的需求" in out
 
-    def test_story_list_zh_shows_the_query_it_runs(self, stream):
+    def test_story_list_action_zh_shows_the_query_it_runs(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("story", {"action": "list", "status": "open"})
         out = stream.getvalue()
@@ -506,7 +506,7 @@ class TestActionTemplate:
         # 动作模板带默认值占位符 ⇒ 渲染出**这次查询的对象**（不再是零信息的「查看列表」）
         assert "查看列表（open）" in out
 
-    def test_story_complete_en_action_template(self, stream):
+    def test_story_flow_complete_en_action_template(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
         r.tool_called("story_flow", {"action": "complete", "story_id": "story-abc"})
         out = stream.getvalue()
@@ -543,7 +543,7 @@ class TestActionTemplate:
         assert lm.t("tool.action.story_flow.progress") == "progress {story_id}: {summary}"
         assert lm.t("tool.action.story.create") == "create {title}"
 
-    def test_story_progress_zh_action_template_with_summary(self, stream):
+    def test_story_flow_progress_zh_action_template_with_summary(self, stream):
         # 进度摘要：LLM 写的一句话进度，信息量最大
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called(
@@ -555,7 +555,7 @@ class TestActionTemplate:
         assert "🚦 需求流程" in out       # story_flow 是独立工具（自带 label 与图标）
         assert "进度 story-abc: 正在处理接口联调" in out
 
-    def test_story_progress_zh_empty_summary_no_crash(self, stream):
+    def test_story_flow_progress_zh_empty_summary_no_crash(self, stream):
         # summary 默认 ""（可选参数）→ 显示「进度 story-xxx: 」不报错
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called(
@@ -565,14 +565,14 @@ class TestActionTemplate:
         out = stream.getvalue()
         assert "进度 story-abc: " in out
 
-    def test_story_progress_zh_missing_summary_falls_back(self, stream):
+    def test_story_flow_progress_zh_missing_summary_falls_back(self, stream):
         # LLM 没传 summary → 模板 KeyError → 回退通用字段扫描不崩溃
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("story_flow", {"action": "progress", "story_id": "story-abc", "task_id": "task-1", "status": "done"})
         out = stream.getvalue()
         assert "🚦 需求流程" in out       # 缺参回落不崩溃（渲染出可判别的 task-1）
 
-    def test_story_progress_en_action_template_with_summary(self, stream):
+    def test_story_flow_progress_en_action_template_with_summary(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
         r.tool_called(
             "story_flow",
@@ -582,7 +582,7 @@ class TestActionTemplate:
         out = stream.getvalue()
         assert "progress story-abc: integrating APIs" in out
 
-    def test_story_create_zh_uses_title_template(self, stream):
+    def test_story_create_action_zh_uses_title_template(self, stream):
         # story(action="create") 模板改为 title：创建 Story/Phase/Task 时都显示实体标题
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("story", {"action": "create", "entity": "phase", "story_id": "story-abc", "title": "接口开发"})
@@ -872,7 +872,7 @@ class TestToolDoneResultPreview:
         assert "❌" in out
         assert "Tasks without progress logs" in out
 
-    def test_story_progress_done_checkpoint(self, stream):
+    def test_story_flow_progress_done_checkpoint(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_done(
             "story_flow",

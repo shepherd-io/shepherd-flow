@@ -35,9 +35,8 @@ from shepherd.flow import db as flow_db
 from shepherd.flow import story_owner as O
 from shepherd.gateway import outbound_identity as OI
 from shepherd.tools.send_message import _authority_refusal
-from shepherd.tools import story as story_create_tool
-from shepherd.tools import story as story_ownership_tool
-from shepherd.tools import story_flow as story_phase_tool
+from shepherd.tools import story as story_tool
+from shepherd.tools import story_flow as story_flow_tool
 
 HOST = "muyangren"
 OTHER_HOST = "other-agent"
@@ -202,12 +201,12 @@ class TestCriterion3IncarnationMayNotCreate:
         _act_as_host()
         assert O.may_create_story().allowed is True
 
-    async def test_story_create_tool_refuses_incarnation_story(self):
+    async def test_story_tool_refuses_incarnation_story(self):
         """工具层被拒 ＋ **什么都没建**（拒绝的语义 = 什么都没发生）."""
         _act_as_incarnation(channel="system")
         before = _story_count()
 
-        raw = await story_create_tool.handler(action="create", entity="story", title="分身自己开的新活")
+        raw = await story_tool.handler(action="create", entity="story", title="分身自己开的新活")
 
         payload = json.loads(raw)
         assert payload["refused"] is True
@@ -215,9 +214,9 @@ class TestCriterion3IncarnationMayNotCreate:
         assert payload["hint"]                                # 拒绝必须带「为什么」
         assert _story_count() == before                       # 库里没有新 Story
 
-    async def test_story_create_tool_allows_host(self):
+    async def test_story_tool_allows_host(self):
         _act_as_host()
-        raw = await story_create_tool.handler(action="create", entity="story", title="本体开的新活")
+        raw = await story_tool.handler(action="create", entity="story", title="本体开的新活")
         payload = json.loads(raw)
         assert "error" not in payload or "Ownership" not in str(payload.get("error", ""))
         assert _story_count() == 1
@@ -301,7 +300,7 @@ class TestCriterion2NonOwnerDispatchRefused:
     async def test_story_create_phase_refused_for_non_owner(self, story):
         """拆解 = 派发 ⇒ 非所有者**建不了** Phase（且没建出来）."""
         _act_as_host(OTHER_HOST)
-        raw = await story_create_tool.handler(action="create", 
+        raw = await story_tool.handler(action="create", 
             entity="phase", title="Phase 1", story_id=story,
         )
         payload = json.loads(raw)
@@ -314,8 +313,8 @@ class TestCriterion2NonOwnerDispatchRefused:
         _act_as_incarnation(channel="system")
 
         for raw in (
-            await story_phase_tool.advance_handler(story),
-            await story_phase_tool.complete_handler(story),
+            await story_flow_tool.advance_handler(story),
+            await story_flow_tool.complete_handler(story),
         ):
             payload = json.loads(raw)
             assert payload["refused"] is True
@@ -376,7 +375,7 @@ class TestCriterion4HumanOnlyTransfer:
         """🔴 判据是**入站通道**（网关置位），不是模型自述 —— 模型改不了它."""
         # ① 智能体通道（牧笛）⇒ 工具转让被拒
         _act_as_host(channel="system")
-        raw = await story_ownership_tool.handler(action="owner", owner_action="transfer", story_id=story, new_owner=OTHER_HOST,
+        raw = await story_tool.handler(action="owner", owner_action="transfer", story_id=story, new_owner=OTHER_HOST,
         )
         payload = json.loads(raw)
         assert payload["allowed"] is False
@@ -385,14 +384,14 @@ class TestCriterion4HumanOnlyTransfer:
 
         # ② 通道未知（定时 / 单测）⇒ 保守：不视为人类指定
         monkeypatch.setattr(OI, "_channel", "", raising=False)
-        raw = await story_ownership_tool.handler(action="owner", owner_action="transfer", story_id=story, new_owner=OTHER_HOST,
+        raw = await story_tool.handler(action="owner", owner_action="transfer", story_id=story, new_owner=OTHER_HOST,
         )
         assert json.loads(raw)["allowed"] is False
         assert _owner_row(story) == HOST
 
         # ③ 人类通道 ⇒ 生效
         _act_as_host(channel="human")
-        raw = await story_ownership_tool.handler(action="owner", owner_action="transfer", story_id=story, new_owner=OTHER_HOST,
+        raw = await story_tool.handler(action="owner", owner_action="transfer", story_id=story, new_owner=OTHER_HOST,
         )
         payload = json.loads(raw)
         assert payload["allowed"] is True
@@ -404,7 +403,7 @@ class TestCriterion4HumanOnlyTransfer:
 
     async def test_view_action_is_read_only(self, story):
         _act_as_host()
-        raw = await story_ownership_tool.handler(action="owner", owner_action="view", story_id=story)
+        raw = await story_tool.handler(action="owner", owner_action="view", story_id=story)
         payload = json.loads(raw)
         assert payload["owner"] == HOST
         assert payload["may_dispatch"]["allowed"] is True
@@ -484,7 +483,7 @@ class TestTogglesRestorePreWiringBehaviour:
 
     async def test_tool_level_gate_also_off(self, _flags_off):
         _act_as_incarnation(channel="system")
-        raw = await story_create_tool.handler(action="create", entity="story", title="关开关后可以建")
+        raw = await story_tool.handler(action="create", entity="story", title="关开关后可以建")
         assert "Ownership" not in json.dumps(json.loads(raw), ensure_ascii=False)
         assert _story_count() == 1
 
