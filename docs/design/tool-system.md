@@ -81,8 +81,14 @@
 **判据（按优先级，从硬到软）**：
 
 1. **风险 / 审批是否同档**？不同 ⇒ **拆** —— 最硬的一条：审批与白名单在本仓是
-   **工具 × 动作**粒度的（见 §5.2），把审批动作与普通动作合进一个工具，等于把审批粒度粗化
-   到整个工具（"看进程"也会被拖进审批）
+   **工具 × 动作**粒度的（见 §5.2「策略粒度 = 工具 × 动作」），把审批动作与普通动作合进一个工具，
+   等于把审批粒度粗化到整个工具（"看进程"也会被拖进审批）
+   > 🔴 **联动纪律**：**合并工具是安全的，前提是策略看得见动作。**
+   > 判定入口必须吃「工具 + 动作」，否则合并 = **静默改权限** —— 名字级只能
+   > 「一起给」或「一起不给」：一起给就放出了没人想放的那个动作（静默放宽），
+   > 一起不给就把设计明文允许的动作也收掉了（`story_flow` 的 advance / complete
+   > 就是这么丢的）。⇒ 合并前先确认该工具的动作**都**在声明里分档写清（§5.2 的
+   > `"policy"` 键），并由防漂移守卫钉住。
 2. **白名单是否需要不同**？（某实例只该"看"、不该"改"）⇒ 拆
 3. **参数集重叠 < 一半**？⇒ 拆 —— 合了只会让 schema 里一半字段永远用不上，模型更容易传错
 4. **是否同一对象、同风险、动作数 ≤ 8**？⇒ **合**
@@ -92,9 +98,16 @@
 
 - `description` **逐动作写一句**（否则发现性下降 —— 外部框架把工具拆开，正是为了让每段说明独立）
 - 动作级文案 / 图标**同批登记**（§5.2），别只加动作不加登记
+- 每个动作**声明策略属性**（`risk` / `approval` / `summary_turn` / `class`），
+  与 `input_schema` 的 `enum` **同批改**（同增同减；守卫两个方向都查，见 §5.2）
 
-**现状**：共 28 个工具，审批类只有 3 个（`project_create` / `story_archive` / `story_delete`）。
-合并式已有 `cron` / `process` / `skill` / `story_approval`；拆得最散的家族是 `story_*`（12 个）。
+**现状**：共 21 个工具，审批类只有 3 个（`project_create` / `story_archive` / `story_delete`）。
+合并式已有 `cron` / `process`（五动作）/ `skill`（五动作）/ `story`（六动作，含二级动作
+`owner.view` / `owner.transfer`）/ `story_flow`（三动作）/ `story_approval`；
+`story_*` 家族已从 12 个逐动词工具收敛为 `story` + `story_flow`（**审批三类仍独立** ——
+风险不同档 ⇒ 判据 1 要求拆）。
+**全部 21 个工具都已带动作级策略声明**（`"policy"` 键，§5.2），
+防漂移守卫 `tool_policy.validate` 在装配处跑一遍（`_build_registry`）。
 合并的收益不止"省工具数"（三处登记随之变少），还有**规划友好** —— 模型一次就读到
 "这几个动作属于同一个工具"，不会再猜"能不能归档"。
 
@@ -405,6 +418,136 @@ key 集合一致 + 禁止中英混排）；判据同上。
 
 ---
 
+#### 策略粒度 = 工具 × 动作（判定入口 · 三态 · fail-closed）
+
+> 本节是上一节（`process` 的「审批粒度因此必须是 **工具 × 动作**」）的**通用化**：
+> 把那条结论从 `process` 一个工具推广成**全工具的统一判据**，并把四处各自为政的
+> 判断收敛成**一个入口**。
+
+**结论先行**：策略判定的输入是「**工具 + 动作（+ 参数）**」，不是「工具名」；
+输出是**三态** —— `allow` / `deny` / `approval`。
+
+```python
+decide(tool, action, params) -> "allow" | "deny" | "approval"
+```
+
+**为什么必须到动作级（三处已实证的病灶）**：合并工具把**多种动作**收进一个名字，
+于是「按工具名判定」的一切都**静默粗化**：
+
+- `process` —— 想「看进程」不想被「杀进程」拖进审批 ⇒ 整工具审批（看进程也被拖进去）
+  或整工具放行（`kill` 裸奔），只能二选一
+- `story_flow` —— `advance` / `complete`（设计明文允许的**调度**）与 `progress`
+  （改任务状态）同名 ⇒ 整条工具进"执行类" ⇒ 验收门实测 **31/35，第四节 4 项全挂**
+  （`handler 收到: ∅`）
+- `skill` —— `view` / `list`（读）与 `create` / `patch` / `archive`（发布）同名
+  ⇒ 整条工具禁 ⇒ 连技能都读不了
+
+**一处登记**：每个工具在自己的定义 dict 里带 `"policy"` 键（`declare()` 构造），
+与 `input_schema` **同处** —— 新增一个动作（改 `enum`）与给这个动作声明策略，
+在**同一个字面量**里改（**同增同减**，没有第二份手抄表）。声明内容：
+
+- `risk` —— `read_only` / `safe_write` / `risky_write` / `dangerous`（与
+  `security.approval.RiskLevel` **逐字一致**）
+- `approval` —— `P0` / `P1` / `P2` / `None`（要不要人点头）
+- `summary_turn` —— **必须显式写**（本轮给不给；不给默认值 —— 默认值是静默放行的来源）
+- `class` —— `read` / `report` / `dispatch` / `execute`（本轮类别与文案归因）
+- `hint` —— 拒绝文案的具体归因（如 `write-to-disk`，比笼统类名更能让模型改道）
+- `turn_rules` —— 调用级规则**按名字**挂（`outbound_target` / `dispatch_binding`），
+  规则本体住在收窄回合那一侧，工具层只用名字引用（懒解析 ⇒ 无导入环）
+
+**二级动作**：外层动作里的内层动作**也要分开声明**（如
+`story.owner.view`（读）vs `story.owner.transfer`（改归属，写））—— 只按外层
+`owner` 判 ⇒ `transfer` 被**静默放行**，正是本节要治的同一个病。
+
+**fail-closed 口径**（失败方向必须是「拦」而不是「放」）：
+
+- 工具 / 动作**没有声明** ⇒ `deny` + **大声报错**（`stderr` + `logger.error`；
+  静默拒绝与静默放行都是最坏方向）
+- 汇总回合内动作判不出来（缺选动作的参数）⇒ `deny`
+- 调用级规则取不到 / 抛异常 ⇒ `deny`
+- 审批判不出来 ⇒ **要审批**（不敢替人类说"不用审批"）
+- 声明写错（拼错的键 / 不认识的风险档 / 缺 `summary_turn`）⇒ **导入期就炸**
+  （策略写错而静默生效 = 这里最坏的失败方向）
+
+**四个消费者读这同一个入口**（原先各自为政 ⇒ 迟早打架）：
+
+1. **审批引擎**（`security/approval.py`）—— 风险档读声明；只保留两条「同一工具、
+   风险随参数走」的动态细化（`write_file` 是否在工作区内 / `terminal` 的命令文本）
+2. **汇总回合白名单**（`flow/summary_mode.py`）—— 名字级只答「可不可见」，
+   调用级按**动作**判（`EXECUTION_TOOLS` / `EXCLUDED_DESPITE_NAME` / `_CATEGORY_HINTS`
+   三张手抄表**整体撤掉**，需要「名单」的地方现算）
+3. **播报可见性**（`gateway/status.py` 的 `APPROVAL_TOOLS`）—— 派生自声明
+   （成员 = "**每一个**动作都要人点头"；混合工具如 `cron` 因此不进集合）
+4. **风险等级 / 审计**（`tools/registry.py`）—— 审计里看到的档位 = 审批据以决策的档位
+
+**与「终端命令级闸门」的边界（别混淆）**：`self_guard` 的
+`decision="approval"`（`kill` / `pkill` / `killall`）是**命令级**闸门 —— 它管
+「任意一条命令文本」。终端**没有范围限制**，所以它的闸门必须更严（进审批）。
+本节的判定管的是**工具 × 动作**，两者**不互相替代**：`process(kill)` 走本节
+（范围已限定为"只能操作自己创建的进程"⇒ 不需要人点头），终端里的 `kill` 走 `self_guard`。
+
+**防漂移守卫**：声明是**字面量**（人写），工具名与动作清单来自**代码注册**——
+两边漂移的失败方向是**静默**的（真工具被 fail-closed 挡在门外，没人知道为什么；
+拒绝文案还会把一个不存在的名字当"本轮可用"列给模型）。守卫两个方向都查：
+
+- 声明里出现**未注册**的动作名 ⇒ 报错
+- 注册表里某动作**没有声明** ⇒ 报错（新增动作必须当批声明）
+- 声明里的工具**根本没注册** ⇒ 报错
+- 二级动作的 `default` 与 schema 的 `default` 不一致 ⇒ 报错（判据与实现必须同源）
+
+守卫在**装配处**也跑一遍（`core/loop._build_registry` ⇒
+`tool_policy.report_drift(registry.tool_defs())`）：**大声报、但不抛** ——
+一个漏声明的工具应当**被拒**，而不是让整个网关起不来。
+（历史教训：白名单曾写着 `story_phase`（**文件名**），注册名是 `story_advance` /
+`story_complete` ⇒ 静默失配。这次把它变成**通用守卫**，而不是再补一条注释。）
+
+**代码位置**
+
+- `src/shepherd/tools/tool_policy.py` — 声明表 + 判定入口（`declare` / `resolve` /
+  `judge` / `decide`）+ 消费者访问器（`approval_tools` / `summary_allowed_tools` /
+  `dispatch_tools` / `execution_tools` / `audit_risk` / `approval_level`）+ 防漂移守卫
+  （`validate` / `report_drift`）
+- 各工具定义里的 `"policy"` 键（`process` / `story` / `story_flow` / `skill` / `cron` /
+  `send_message` / …——共 21 个工具，全部已声明）
+- `src/shepherd/tools/registry.py` 的 `tool_defs()`（含 `policy` 的**全量**定义，
+  守卫吃它；与给模型看的 `get_schemas()` 区分开）
+
+**两条实现纪律（改本模块前必读 · 都是实测踩出来的）**
+
+1. **工具包之外，一律不许在模块级 `from ..tools import tool_policy`。**
+   `shepherd.tools` 的包初始化会逐个 import 全部工具模块，其中 `tools.cron_tool`
+   与 `tools.send_message` 在模块级反向依赖 `shepherd.cron.scheduler` /
+   `shepherd._feishu_bridge` ⇒ 谁在**这些包的初始化链条里**拉 `tools` 包，环就闭合。
+   实测踩到两条链条：`_feishu_bridge` → `security.roles` → `security.approval`；
+   `cron.__init__` → `cron.scheduler` → `cron.delivery` → `gateway.delivery_channels`
+   → `gateway/__init__` → `gateway.status`。症状是 `import shepherd.cron` 直接
+   `ImportError`、`python -m shepherd.process.execution_body` 起不来。
+   ⇒ `security/approval.py` 与 `gateway/status.py` 都改成**惰性 import**
+   （前者函数内 import；后者的 `APPROVAL_TOOLS` 走 PEP 562 模块级 `__getattr__`
+   ＋ 缓存，值一个字不变）。判据：`tests/test_import_smoke.py`。
+2. **只在别的注册表里的工具不声明 `policy`。** 守卫的「声明里的工具根本没注册」
+   那一条只看**装配时那一个**注册表（`_build_registry`）⇒ 全局声明表里多一条
+   二级注册表的工具就会报假漂移。实例：`skill_manage` 只进 review agent 自己的
+   注册表（`gateway/review_agent.py`），且那个注册表从不装策略 ⇒ 不声明。
+   （多注册表仓库要把**全部**定义一起传给守卫，见 `validate()` 的 `tool_defs` 说明。）
+
+**验收判据（可执行）**
+
+```bash
+# 三态 + fail-closed + 动作级粒度 + 守卫咬人（含「人为造错必须被检出」）
+python -m pytest tests/test_tool_policy.py -q
+
+# 汇总回合：动作级放行/收窄的端到端判据（35 项，含出站边界与调度绑定）
+python scripts/verify-summary-turn-p25.py
+```
+
+关键判据：`process` 五动作**都不进审批**（`kill` 是 `dangerous` 但免审批）；
+`story_flow.advance` / `complete` 在汇总回合**放行到 handler**、`progress` 拒绝；
+`skill.create` / `patch` / `archive` 在汇总回合拒绝（`view` / `list` 按现状同样拒绝，
+要放开另说）；三态 `allow` / `deny` / `approval` 都能被正确表达。
+
+---
+
 ## 六、与技能体系的关系
 
 ### 6.1 位置分层（技能与工具的存放）
@@ -488,6 +631,18 @@ python3 -m pytest tests/test_status_reporter.py::TestProcessToolActionLabelsIcon
 
 # 技能工具（单工具五动作 · 读/写 · 角色门禁与审计留痕 · 旧名不再暴露）
 python3 -m pytest tests/test_skill_tool.py tests/test_skill_layer_wiring.py -q
+
+# 动作级策略（工具 × 动作）：三态 / fail-closed / 动作级与二级动作粒度 / 防漂移守卫咬人
+#   （含「人为造错必须被检出」：声明里有未注册动作、schema 里有未声明动作、
+#     工具没有声明、声明无对应注册表项、二级动作 default 与 schema 不一致）
+#   + 四个消费者读同一入口（审批引擎 / 汇总回合白名单 / 播报可见性 / 审计风险）
+python3 -m pytest tests/test_tool_policy.py -q
+
+# 汇总回合的动作级放行与收窄（端到端 · 真 registry + 真 owner 判据 · 35 项判据）
+python3 scripts/verify-summary-turn-p25.py
+
+# 旧的名字级名单已撤（summary_mode 不再有手抄表）
+python3 -m pytest tests/test_summary_mode.py tests/test_summary_turn.py -q
 
 # 全量
 python3 -m pytest tests/ -q

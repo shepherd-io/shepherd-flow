@@ -29,6 +29,10 @@ from ..tools import (
     PROJECT_LIST_TOOL_DEF,
     SKILL_TOOL_DEF,
 )
+# 动作级策略（工具 × 动作）—— 装配处跑一次防漂移守卫，见 `_build_registry` 尾部。
+# Per-action tool policy; the drift guard runs once at registry assembly (see
+# the tail of `_build_registry`).
+from ..tools import tool_policy
 from ..tools.db_query import db_query_tool
 from ..config_loader import DEFAULT_MAX_TURNS
 from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
@@ -103,6 +107,14 @@ def _build_registry() -> ToolRegistry:
             f"[registry] ⚠️ audit logger init failed: {exc}",
             file=sys.stderr, flush=True,
         )
+    # ── 防漂移守卫（声明 ↔ 注册表 · 两个方向都查）────────────────────────────
+    # 🔴 为什么在**装配处**跑：动作级策略声明是**字面量**（写在各工具定义里），
+    #    注册表是**代码注册**的 —— 两边漂移的失败方向是**静默**的（真工具被
+    #    fail-closed 挡在门外，没人知道为什么）。守卫只在测试里跑等于没跑。
+    #    这里**只报不抛**：一个漏声明的工具应当被拒，而不是让网关起不来。
+    # Policy drift guard (declarations ↔ registry, both directions). Loud, never
+    # fatal: a tool missing its declaration must be denied, not crash the gateway.
+    tool_policy.report_drift(registry.tool_defs())
     return registry
 
 

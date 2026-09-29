@@ -21,6 +21,8 @@ Design: docs/design/tool-system.md §5.2
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_EXECUTE, RISK_DANGEROUS, RISK_READ_ONLY, declare
+
 from typing import Any
 
 from . import proc_registry
@@ -288,6 +290,23 @@ _LIMITS_HINT = (
 
 process: dict[str, Any] = {
     "name": "process",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 五个动作**风险不同档**（这正是「工具 × 动作」的样板）：
+    #   list / poll / log / wait —— 只读（看进程：人类并不关心它调了哪个进程）
+    #   kill                     —— 破坏性；但**不需要人类审批**（范围已被限定为
+    #                               「只能操作自己创建、自己登记的进程」，见 §5.2）
+    # 汇总回合：五个一律不给（收窄回合的工作是收敛 + 汇报，不是管进程）。
+    "policy": declare(
+        tool="process",
+        action_param="action",
+        actions={
+            "list": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_EXECUTE},
+            "poll": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_EXECUTE},
+            "log": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_EXECUTE},
+            "wait": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_EXECUTE},
+            "kill": {"risk": RISK_DANGEROUS, "summary_turn": False, "class": CLASS_EXECUTE},
+        },
+    ),
     "description": (
         "跟进 `terminal(background=True)` 起的后台任务 —— 句柄化监督："
         "不占前台时间预算、完成 / 失败看得见。\n\n"

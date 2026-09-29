@@ -51,6 +51,10 @@ Design: docs/design/scheduling.md §九
 
 from __future__ import annotations
 
+from . import tool_policy
+
+from .tool_policy import CLASS_EXECUTE, RISK_READ_ONLY, RISK_RISKY_WRITE, declare
+
 import json
 import os
 from typing import Any
@@ -425,7 +429,9 @@ async def handler(
     async with approval_guard(
         action=REMOVE_APPROVAL_ACTION,
         target=approval_target,
-        risk_level="P0",
+        # 🔴 只有 remove 要审批 —— 这一档来自**动作级声明**（cron.remove ⇒ P0）。
+        #    「建一条定时」走不到这里：它不需要审批（这就是「工具 × 动作」的意义）。
+        risk_level=tool_policy.approval_level("cron", action="remove"),
         requester=_agent_profile or "agent:unknown",
         chat_id=_chat_id,
         context={
@@ -669,6 +675,28 @@ def _update(
 
 CRON_TOOL_DEF: dict[str, Any] = {
     "name": "cron",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 七个动作风险不同档；🔴 只有 ``remove`` 要人类审批（P0）——
+    #    这正是「工具 × 动作」的第二个样板：整条工具进 APPROVAL_TOOLS 会让
+    #    「建一条定时」也被拖进审批（2026-09-27 已把 cron 移出播报的审批类）。
+    # 汇总回合：七个一律不给（定时 = 派活，不是本轮的收敛动作）。
+    "policy": declare(
+        tool="cron",
+        action_param="action",
+        hint="create-scheduled-work",
+        actions={
+            "list": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_EXECUTE},
+            "show": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_EXECUTE},
+            "create": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "update": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "enable": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "disable": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "remove": {
+                "risk": RISK_RISKY_WRITE, "approval": "P0", "summary_turn": False,
+                "class": CLASS_EXECUTE,
+            },
+        },
+    ),
     "description": (
         "登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own "
         "periodic jobs.\n"

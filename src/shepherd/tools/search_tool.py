@@ -53,6 +53,8 @@ All output is bilingual: Chinese · English.
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
+
 import io
 import logging
 import re
@@ -1178,6 +1180,12 @@ async def search_files(
 
 search_files_tool: dict[str, Any] = {
     "name": "search_files",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 搜文件：只读、汇总回合可用。
+    "policy": declare(
+        tool="search_files",
+        sole={"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+    ),
     "description": (
         "Use this instead of grep/rg/find in terminal. "
         "搜索文件内容或文件名 · Search file contents or find files by name. "

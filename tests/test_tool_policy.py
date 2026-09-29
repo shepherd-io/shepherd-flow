@@ -1,0 +1,475 @@
+"""动作级工具策略（工具 × 动作）· Per-action tool policy — the single judgement entry.
+
+对应设计 ``docs/design/tool-system.md`` §5.2（策略粒度 = **工具 × 动作**）与
+§3.4（合并工具是安全的，**前提是策略能看见动作**）。
+
+本文件的判据分四组：
+
+  ① **三态**：``allow`` / ``deny`` / ``approval`` 都能被**正确表达**（不是「只有允许」）
+  ② **fail-closed**：没声明 ⇒ 拒 + **不静默**（报错）；判不出来 ⇒ 要审批
+  ③ **动作级 / 二级动作粒度**：同一个工具里的不同动作**分档**（``process.kill``、
+     ``story.owner.view`` vs ``.transfer``）—— 这正是本卡要治的病（粒度不够 ⇒ 静默放宽）
+  ④ **防漂移守卫会咬人**：声明 ↔ 注册表**两个方向**都要报，且「人为造错」必须被检出
+
+> 🔴 为什么守卫判据单独一组：白名单曾写着 ``story_phase``（**文件名**）而注册名是
+>    ``story_advance`` / ``story_complete`` ⇒ **静默失配**。把它变成通用守卫之后，
+>    「守卫本身不咬人」也必须可断言 —— 否则下一次漂移照样静默。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+
+import pytest
+
+from shepherd.tools import registry as registry_module
+from shepherd.tools import tool_policy as TP
+
+# 读动作 / 写动作 / 要人点头 —— 用**真工具**的真声明验三态（不是造一个平行世界）
+ALLOW_DECL = ("read_file", {})
+APPROVAL_DECL = ("story_delete", {"story_id": "story-x"})
+DENY_DECL = ("terminal", {"command": "ls"})          # 非汇总回合应放行；汇总回合拒
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 夹具 · Fixtures
+# ══════════════════════════════════════════════════════════════════════
+
+
+@contextlib.contextmanager
+def _live_registry():
+    """装配带全部内置工具的注册表 · The assembled built-in registry."""
+    loop = importlib.import_module("shepherd.core.loop")
+    yield loop.build_registry()
+
+
+@pytest.fixture
+def fake_declarations():
+    """注入假声明后**逐字复位** · Snapshot / restore the declaration table.
+
+    ⚠️ 为什么需要：声明表是**模块级 + 导入期登记**的（``declare()`` 在工具模块
+    import 时就把自己写进去）。测试往里塞假工具之后如果不还回去，就会污染**整场**
+    会话（其它用例会看见一个不存在的「本轮可用工具」）。
+
+    ⚠️ 与 ``clear_declarations()`` 的区别：那个是**清空**，而 ``_ensure_loaded``
+    只会补装一次（``_LOAD_ATTEMPTED``）⇒ 清空后**再也装不回来**，全场 fail-closed。
+    """
+    with TP._LOCK:  # noqa: SLF001 - 测试直接操作声明表：复位必须**逐字**，不接受近似
+        snapshot = {name: dict(decl) for name, decl in TP._DECLARATIONS.items()}
+    try:
+        yield TP
+    finally:
+        with TP._LOCK:  # noqa: SLF001
+            TP._DECLARATIONS.clear()
+            TP._DECLARATIONS.update(snapshot)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ① 三态 · The three verdicts
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_allow_deny_and_approval_are_all_expressible():
+    """🔴 判定的输出必须是**三态**，且三态都能真的被表达出来。
+
+    用一个显式策略声明验：同一条入口吃「工具 + 动作」吐 ``allow`` / ``deny`` /
+    ``approval`` —— 少任何一态都说明「策略只能表达放行或拒绝」，那就不叫审批。
+
+    （三态分别挂在**既有审批工具**与真工具声明上；本卡不为此新造一套策略。）
+    """
+    assert TP.VERDICTS == (TP.ALLOW, TP.DENY, TP.APPROVAL)
+
+    # allow：只读动作（常态）
+    assert TP.decide(*ALLOW_DECL) == TP.ALLOW
+    # deny：本轮不给（动作级 summary_turn=False）
+    assert TP.decide(*DENY_DECL, summary_turn=True) == TP.DENY
+    # approval：要人点头（P0 审批类工具）
+    assert TP.decide(*APPROVAL_DECL) == TP.APPROVAL
+
+    # `decide()` 只是 `judge()` 的投影 —— 归因必须一致（否则留痕与文案会打架）
+    judged = TP.judge(*APPROVAL_DECL)
+    assert judged.verdict == TP.decide(*APPROVAL_DECL)
+    assert judged.approval in TP.APPROVAL_LEVELS
+    assert judged.path == "story_delete"
+
+
+def test_explicit_synthetic_declaration_can_express_all_three(fake_declarations):
+    """显式声明的**最小样例**：三条声明分别表达三态（判据与工具名解耦）。
+
+    存在的意义：证明三态是**声明驱动的**，不是「靠几个内置工具恰好凑出来的」——
+    将来新增工具（``cron`` / ``story`` / 审批类）声明成什么样，判定就是什么样。
+    """
+    TP.declare(tool="t-read", sole={
+        "risk": TP.RISK_READ_ONLY, "summary_turn": True, "class": TP.CLASS_READ,
+    })
+    TP.declare(tool="t-ask", sole={
+        "risk": TP.RISK_DANGEROUS, "approval": "P0",
+        "summary_turn": False, "class": TP.CLASS_EXECUTE,
+    })
+    TP.declare(tool="t-blocked", sole={
+        "risk": TP.RISK_SAFE_WRITE, "summary_turn": False, "class": TP.CLASS_EXECUTE,
+    })
+
+    assert TP.decide("t-read") == TP.ALLOW
+    assert TP.decide("t-read", summary_turn=True) == TP.ALLOW
+    assert TP.decide("t-ask") == TP.APPROVAL
+    assert TP.decide("t-blocked") == TP.ALLOW          # 常态：放行
+    assert TP.decide("t-blocked", summary_turn=True) == TP.DENY   # 本轮：不给
+
+
+def test_declaration_shape_is_validated_at_import_time():
+    """声明写错 ⇒ **导入期就炸**（策略写错而静默生效 = 这里最坏的失败方向）。"""
+    with pytest.raises(ValueError):
+        TP.declare(tool="t-bad", sole={"risk": "totally-made-up", "summary_turn": True})  # 不认识的风险
+    with pytest.raises(ValueError):
+        TP.declare(tool="t-bad", sole={"risk": TP.RISK_READ_ONLY})               # 缺 summary_turn
+    with pytest.raises(ValueError):
+        TP.declare(tool="t-bad", sole={
+            "risk": TP.RISK_READ_ONLY, "summary_turn": True, "summary_typo": 1,   # 拼错的键
+        })
+    with pytest.raises(ValueError):
+        TP.declare(tool="t-bad")                                                 # 没有动作
+    with pytest.raises(ValueError):
+        TP.declare(tool="t-bad", sole={"risk": TP.RISK_READ_ONLY, "summary_turn": True},
+                   actions={"a": {"risk": TP.RISK_READ_ONLY, "summary_turn": True}})
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ② fail-closed · 没声明就拒，且绝不静默
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_undeclared_tool_is_denied_loudly(capsys):
+    """没声明的工具 ⇒ ``deny`` **且大声报错**（静默拒绝/静默放行都是最坏方向）。"""
+    assert TP.decide("no-such-tool-at-all") == TP.DENY
+    decision = TP.judge("no-such-tool-at-all")
+    assert decision.reason == TP.REASON_UNDECLARED_TOOL
+    assert decision.denied() and not decision.allowed()
+
+    err = capsys.readouterr().err
+    assert "没有声明策略" in err and "fail-closed" in err, err
+
+
+def test_undeclared_action_is_denied_loudly(capsys):
+    """声明了工具但**动作**不认识 ⇒ ``deny`` + 报错（``story`` 没有 ``destroy`` 动作）。"""
+    assert TP.decide("story", params={"action": "destroy"}) == TP.DENY
+    decision = TP.judge("story", params={"action": "destroy"})
+    assert decision.reason == TP.REASON_UNDECLARED_ACTION
+    assert decision.path == "story.destroy"
+    assert "没有声明" in capsys.readouterr().err
+
+
+def test_unresolvable_action_is_denied_not_guessed():
+    """多动作工具**没给动作** ⇒ 判不出来 ⇒ 拒（不许猜一个动作然后按它放行）。"""
+    assert TP.decide("story") == TP.DENY
+    assert TP.judge("story").reason == TP.REASON_TURN_UNRESOLVED
+    # 二级动作同理：``owner`` 给了外层、没给内层 —— 走声明里的 default（load-bearing 默认值）
+    assert TP.decide("story", params={"action": "owner"}, summary_turn=True) == TP.ALLOW
+
+
+def test_approval_judgement_fails_closed_to_asking_a_human():
+    """审批这条线上「不知道」必须落到**问人**，绝不能落到「不问」。"""
+    assert TP.approval_required("no-such-tool-at-all") is True
+    assert TP.approval_required("story_delete") is True
+    assert TP.approval_required("read_file") is False
+    # 未声明的动作 ⇒ 同样兜到「要审批」
+    assert TP.approval_required("story", params={"action": "destroy"}) is True
+
+
+def test_risk_of_an_undeclared_tool_is_unknown_not_read_only():
+    """审计风险判不出来 ⇒ ``unknown``（**不是** ``read_only``：不敢替它说「没风险」）。"""
+    assert TP.audit_risk("no-such-tool-at-all") == "unknown"
+    assert TP.audit_risk("read_file") == TP.RISK_READ_ONLY
+
+
+def test_risk_values_match_the_approval_engine_enum():
+    """两处取值必须**逐字一致**（工具层用字符串常量、审批层用枚举 ⇒ 有漂移风险）。"""
+    from shepherd.security.approval import RiskLevel
+
+    assert {level.value for level in RiskLevel} == set(TP.RISK_VALUES)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ③ 动作级 / 二级动作粒度 · Granularity down to the action
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_process_five_actions_have_different_risk_but_no_approval():
+    """``process`` 五动作**风险不同档**，但**都不需要人类审批**（裁定记录：2026-09-27）。
+
+    这正是「工具 × 动作」的样板：``kill`` 是破坏性（``dangerous``），
+    ``list/poll/log/wait`` 是只读；但范围已被限定为「只能操作自己创建的进程」，
+    所以审批**只留在终端侧**（命令级闸门 ``self_guard``），工具侧不重复拦。
+
+    ⚠️ 同时钉住「五动作都不许在汇总回合里出现」—— 收窄回合的活是收敛 + 汇报，
+       不是管进程。
+    """
+    expected = {
+        "list": TP.RISK_READ_ONLY, "poll": TP.RISK_READ_ONLY,
+        "log": TP.RISK_READ_ONLY, "wait": TP.RISK_READ_ONLY,
+        "kill": TP.RISK_DANGEROUS,
+    }
+    for action, risk in expected.items():
+        params = {"action": action}
+        assert TP.declared_risk("process", params=params) == risk, action
+        assert TP.approval_required("process", params=params) is False, action
+        assert TP.summary_turn_allows("process", params=params) is False, action
+        assert TP.decide("process", params=params) == TP.ALLOW, action
+        assert TP.decide("process", params=params, summary_turn=True) == TP.DENY, action
+
+    # 名字级问法必须**也**是「不给」（五个动作无一可用 ⇒ 整条工具不可见）
+    assert TP.summary_turn_allows_any("process") is False
+
+
+def test_sub_action_granularity_view_is_read_but_transfer_is_not():
+    """**二级动作**必须分开判：``story.owner.view``（读）vs ``.transfer``（写）。
+
+    ⚠️ 命名陷阱：``story.py`` 的 ``owner_handler`` 第一个参数**也叫** ``action``
+    （取 ``view`` / ``transfer``），与外层工具级 ``action`` 同名不同义 ——
+    声明要覆盖的是**内层** ``owner_action`` 的取值，只按外层 ``owner`` 判
+    ⇒ ``transfer`` 会被**静默放行**（改归属是写动作）。
+    """
+    view = {"action": "owner", "owner_action": "view"}
+    transfer = {"action": "owner", "owner_action": "transfer"}
+
+    assert TP.decide("story", params=view) == TP.ALLOW
+    assert TP.decide("story", params=view, summary_turn=True) == TP.ALLOW
+    assert TP.decide("story", params=transfer) == TP.ALLOW
+    assert TP.decide("story", params=transfer, summary_turn=True) == TP.DENY
+
+    # 归因必须**看得出**是哪条二级动作（否则回话说不清为什么被拒）
+    assert TP.judge("story", params=transfer, summary_turn=True).path == "story.owner.transfer"
+    assert TP.declared_risk("story", params=view) == TP.RISK_READ_ONLY
+    assert TP.declared_risk("story", params=transfer) == TP.RISK_RISKY_WRITE
+
+
+def test_merged_tools_split_read_from_write_within_one_name():
+    """合并工具里「读」「写」必须分档 —— 粒度不够就是**静默放宽**。
+
+    ``skill``（view / list 是读 · create / patch / archive 是**发布**到共享 L2）
+    与 ``story_flow``（advance / complete 可调度 · progress 改任务状态）是两例。
+
+    ⚠️ 本轮给不给（``summary_turn``）与「是什么档」（``risk`` / ``class``）是**两件事**：
+       ``skill`` 的五个动作**本轮一律不给**（保守口径，本卡不改 —— 要放开「读技能」另开卡），
+       但「读」与「发布」的**档位**仍然分开声明 —— 将来要放开读的时候，
+       改的是一处声明（读动作的 ``summary_turn``），而不是把整条 ``skill`` 一起放开。
+    """
+    for action in ("view", "list"):
+        assert TP.declared_risk("skill", params={"action": action}) == TP.RISK_READ_ONLY
+        assert TP.decide("skill", params={"action": action}, summary_turn=True) == TP.DENY
+    for action in ("create", "patch", "archive"):
+        assert TP.declared_risk("skill", params={"action": action}) == TP.RISK_RISKY_WRITE
+        assert TP.decide("skill", params={"action": action}, summary_turn=True) == TP.DENY
+        assert TP.decide("skill", params={"action": action}) == TP.ALLOW  # 常态不受限
+
+    assert TP.decide("story_flow", params={"action": "progress"}, summary_turn=True) == TP.DENY
+    for action in ("advance", "complete"):
+        decision = TP.judge("story_flow", params={"action": action}, summary_turn=True)
+        # 动作级放行，但**挂**了调用级规则（绑定自有 Story）—— 规则不满足才拒
+        assert decision.summary_turn is True
+        assert TP.declared_actions("story_flow")[f"story_flow.{action}"]["turn_rules"] == (
+            "dispatch_binding",
+        )
+
+
+def test_name_level_category_answers_the_turns_role_not_a_vague_hint():
+    """名字级问法的归因 = **这条工具在本轮里的角色**（拒绝文案据此说清为什么）。
+
+    ``story_flow`` 本轮放行的是 advance / complete（调度）⇒ 名字级判据答案是
+    ``dispatch``；若反过来先答工具级 ``hint``（``report-or-dispatch``），
+    回给模型的「你这条属于哪类动作」就模糊了 —— 模型据此改道的方向也会跟着模糊。
+    """
+    assert TP.tool_category("story_flow") == TP.CLASS_DISPATCH
+    assert TP.tool_category("story_flow", params={"action": "advance"}) == TP.CLASS_DISPATCH
+    # 被禁的动作走**具体归因**（比笼统类名更能让模型改道）
+    assert TP.tool_category("story_flow", params={"action": "progress"}) == "report-or-dispatch"
+    # 整条收窄的工具：全部动作都不可用 ⇒ 只能答工具级归因
+    assert TP.tool_category("skill") == "read-or-publish-skill"
+    assert TP.tool_category("no-such-tool") == "narrowed"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ④ 防漂移守卫 · The drift guard（必须会咬人）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_guard_is_clean_on_the_real_registry():
+    """真实注册表：声明与工具定义**两个方向**都不漂移。"""
+    with _live_registry() as reg:
+        defs = reg.tool_defs()
+        assert len(defs) > 0
+        assert TP.validate(defs) == []
+        assert TP.declared_not_registered({t["name"] for t in defs}) == set()
+        # schemas 是**策略过滤后**的投影：收窄掉的工具仍在注册表里，不该算幽灵名
+        assert len(reg.get_schemas()) <= len(defs)
+
+
+def test_guard_bites_when_an_action_is_declared_but_not_registered(fake_declarations):
+    """**人为造错 ①**：声明里出现 schema 里没有的动作名 ⇒ 必须被检出。"""
+    tool_def = {
+        "name": "t-drift-extra",
+        "input_schema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["a", "b"]},
+        }},
+        "policy": TP.declare(tool="t-drift-extra", action_param="action", actions={
+            "a": {"risk": TP.RISK_READ_ONLY, "summary_turn": True, "class": TP.CLASS_READ},
+            "b": {"risk": TP.RISK_READ_ONLY, "summary_turn": True, "class": TP.CLASS_READ},
+            "ghost": {"risk": TP.RISK_READ_ONLY, "summary_turn": True, "class": TP.CLASS_READ},
+        }),
+    }
+    problems = TP.validate([tool_def])
+    assert any("ghost" in p and "未注册" in p for p in problems), problems
+
+
+def test_guard_bites_when_an_action_is_registered_but_not_declared(fake_declarations):
+    """**人为造错 ②**：schema 里新增了动作但没声明 ⇒ 必须被检出（同增同减）。"""
+    tool_def = {
+        "name": "t-drift-missing",
+        "input_schema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["a", "b", "brand-new"]},
+        }},
+        "policy": TP.declare(tool="t-drift-missing", action_param="action", actions={
+            "a": {"risk": TP.RISK_READ_ONLY, "summary_turn": True, "class": TP.CLASS_READ},
+            "b": {"risk": TP.RISK_READ_ONLY, "summary_turn": True, "class": TP.CLASS_READ},
+        }),
+    }
+    problems = TP.validate([tool_def])
+    assert any("brand-new" in p and "没有声明" in p for p in problems), problems
+
+
+def test_guard_bites_when_a_tool_has_no_declaration(fake_declarations):
+    """**人为造错 ③**：工具没有 ``policy`` 键 ⇒ 必须被检出（它的调用会被 fail-closed）。"""
+    tool_def = {
+        "name": "t-drift-nopolicy",
+        "input_schema": {"type": "object", "properties": {"x": {"type": "string"}}},
+    }
+    problems = TP.validate([tool_def])
+    assert any("t-drift-nopolicy" in p and "没有声明策略" in p for p in problems), problems
+
+
+def test_guard_bites_when_a_declaration_has_no_registry_entry(fake_declarations):
+    """**人为造错 ④**（反方向）：声明存在但注册表里没有这个工具 ⇒ 必须被检出。"""
+    fake_declarations.declare(tool="t-drift-phantom", sole={
+        "risk": TP.RISK_READ_ONLY, "summary_turn": True, "class": TP.CLASS_READ,
+    })
+    problems = TP.validate([])   # 空注册表 ⇒ 所有声明都是幽灵
+    assert any("t-drift-phantom" in p and "注册表里没有" in p for p in problems), problems
+
+
+def test_guard_bites_when_sub_action_default_disagrees_with_the_schema(fake_declarations):
+    """**人为造错 ⑤**：二级动作的 ``default`` 与 schema 不一致 ⇒ 静默判错动作。
+
+    判据与实现各写一份默认值，差一个字符就是「同一句话被当成两个动作」。
+    """
+    tool_def = {
+        "name": "t-drift-default",
+        "input_schema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["owner"]},
+            "owner_action": {"type": "string", "enum": ["view", "transfer"], "default": "view"},
+        }},
+        "policy": TP.declare(
+            tool="t-drift-default", action_param="action",
+            actions={"owner": {"risk": TP.RISK_RISKY_WRITE, "summary_turn": False,
+                               "class": TP.CLASS_EXECUTE}},
+            sub_actions={"owner": {"action_param": "owner_action", "default": "transfer",
+                                   "actions": {
+                                       "view": {"risk": TP.RISK_READ_ONLY,
+                                                "summary_turn": True, "class": TP.CLASS_READ},
+                                       "transfer": {"risk": TP.RISK_RISKY_WRITE,
+                                                    "summary_turn": False,
+                                                    "class": TP.CLASS_EXECUTE},
+                                   }}},
+        ),
+    }
+    problems = TP.validate([tool_def])
+    assert any("二级动作默认值" in p and "不一致" in p for p in problems), problems
+
+
+def test_report_drift_shouts_but_never_raises(capsys):
+    """守卫的**生产形态**：大声报（stderr），但**不抛** —— 一个漏声明的工具应当被拒，
+    而不是让整个网关起不来。"""
+    bad = [{"name": "t-loud", "input_schema": {"properties": {}}}]
+    problems = TP.report_drift(bad)
+    assert any("t-loud" in p for p in problems), problems
+
+    err = capsys.readouterr().err
+    assert "策略声明漂移" in err, err
+
+    # 真实注册表上跑 ⇒ 一处违规都没有（同一套守卫，两个方向都查）
+    with _live_registry() as reg:
+        assert TP.report_drift(reg.tool_defs()) == []
+    assert capsys.readouterr().err == ""
+
+
+def test_drift_guard_actually_runs_at_registry_assembly(monkeypatch):
+    """守卫**真的接在生产装配路径上**（只在测试里跑 = 没跑）。
+
+    ``core.loop._build_registry`` 装配完注册表后必须跑一遍守卫，并且吃的是
+    **全量**工具定义（含 ``policy``、含被策略收窄掉的那些）。
+    """
+    seen: list[list] = []
+    real = TP.report_drift
+
+    def _spy(tool_defs):
+        seen.append(list(tool_defs))
+        return real(tool_defs)
+
+    monkeypatch.setattr(TP, "report_drift", _spy)
+    with _live_registry() as reg:
+        assert seen, "装配注册表时没有跑防漂移守卫"
+        assert all(t.get("policy") for t in seen[-1]), "守卫吃到的定义里没有 policy 键"
+        assert len(seen[-1]) == len(reg.tool_defs())
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ⑤ 四个消费者读**同一个**入口 · One entry, four consumers
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_the_handwritten_lists_are_gone():
+    """三张手抄表整体撤掉（判据 + 文案归因都不再各写一份）。"""
+    sm = importlib.import_module("shepherd.flow.summary_mode")
+
+    for name in ("EXECUTION_TOOLS", "EXCLUDED_DESPITE_NAME", "_CATEGORY_HINTS"):
+        assert not hasattr(sm, name), f"手抄表 {name} 还在"
+    # 需要「名单」的地方现算（同一个入口的投影）
+    assert sm.summary_allowed_tools() == TP.summary_allowed_tools()
+    assert sm.execution_tools() == TP.execution_tools()
+    assert sm.dispatch_tools() == TP.dispatch_tools()
+
+
+def test_broadcast_visibility_is_derived_from_the_declarations():
+    """播报可见性（``gateway.status.APPROVAL_TOOLS``）派生自动作级声明。"""
+    status = importlib.import_module("shepherd.gateway.status")
+
+    assert status.APPROVAL_TOOLS == TP.approval_tools()
+    # 「每一个动作都要人点头」才算进集合 ⇒ 混合工具（如 cron）不进来
+    assert status.APPROVAL_TOOLS == frozenset({"story_delete", "project_create", "story_archive"})
+    assert "cron" not in status.APPROVAL_TOOLS
+
+
+def test_approval_engine_reads_the_declaration(tmp_path):
+    """审批引擎的风险档**读声明**（不再按工具名硬编码），且保留两条**按参数细化**。"""
+    from shepherd.security.approval import ApprovalEngine, RiskLevel
+
+    engine = ApprovalEngine(db_path=str(tmp_path / "approval.db"),
+                            workspace=str(tmp_path / "ws"))
+
+    assert engine._classify_tool("read_file", {}) == RiskLevel.READ_ONLY
+    assert engine._classify_tool("process", {"action": "list"}) == RiskLevel.READ_ONLY
+    assert engine._classify_tool("process", {"action": "kill"}) == RiskLevel.DANGEROUS
+    assert engine._classify_tool("story_delete", {"story_id": "s"}) == RiskLevel.DANGEROUS
+    # 两条动态细化仍在场：同一条工具，风险随参数走
+    inside = tmp_path / "ws" / "a.txt"
+    assert engine._classify_tool("write_file", {"path": str(inside)}) == RiskLevel.SAFE_WRITE
+    assert engine._classify_tool("write_file", {"path": "/etc/passwd"}) == RiskLevel.RISKY_WRITE
+    # 判不出来 ⇒ 保守兜底（与改动前逐字一致）
+    assert engine._classify_tool("no-such-tool", {}) == RiskLevel.RISKY_WRITE
+
+
+def test_registry_audit_risk_comes_from_the_same_declaration():
+    """审计里看到的档位 = 审批据以决策的档位（同一处声明，两个消费者）。"""
+    assert registry_module.tool_policy is TP
+    assert TP.audit_risk("read_file") == TP.RISK_READ_ONLY
+    assert TP.audit_risk("process", params={"action": "kill"}) == TP.RISK_DANGEROUS

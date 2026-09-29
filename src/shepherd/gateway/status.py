@@ -53,9 +53,57 @@ from .delivery import MAX_MSG_LEN
 # （与 cron 同款取舍：多一条可忽略的 ⏳ 行，换来「状态先于授权卡」必达）。
 # story_archive is also per-tool granularity: only gated archives send a card, but
 # the gate cannot be evaluated at `called` time — same trade-off as `cron`.
-APPROVAL_TOOLS: frozenset[str] = frozenset(
-    {"story_delete", "project_create", "story_archive"}
-)
+#
+# 🔴 **本集合现由动作级声明派生**（P3 修订 · docs/design/tool-system.md §5.2）：
+#   判据 = 「**每一个**动作都要人类审批」（:func:`tool_policy.approval_tools`），
+#   真源在各工具定义的 ``"policy"`` 里（``approval="P0"``）。⇒ 「哪些工具进本集合」
+#   不再是一份手抄名单，也不可能与审批引擎读到的声明漂移。
+#   ⚠️ 混合工具（如 cron：只有 remove 要审批）**不进本集合** —— 与上面那条 2026-09-27
+#      的更正一致（工具级投影取「整体需授权」，动作级真源问
+#      ``tool_policy.approval_required``）。
+# This set is now **derived from the per-action declarations**: membership means
+# "every action of this tool needs a human". Mixed tools stay out.
+#
+# 🔴 **惰性求值（PEP 562）—— 模块导入期不 import ``shepherd.tools``**：
+#    ``gateway.status`` 被 ``gateway/__init__`` 导入，而 ``gateway`` 又在
+#    ``shepherd.cron`` 的初始化链条里（``cron.__init__`` → ``cron.scheduler`` →
+#    ``cron.delivery`` → ``gateway.delivery_channels`` → ``gateway/__init__``）。
+#    模块级 ``from ..tools import tool_policy`` 会在那一刻把**整个 tools 包**拉
+#    进来（``tools/__init__`` → ``tools.cron_tool`` → ``cron.scheduler``，而后者
+#    还是半初始化：它卡在自己的 ``from . import delivery``）⇒ ``ImportError``。
+#    实测症状：``import shepherd.cron`` / ``import shepherd._feishu_bridge`` 直接
+#    失败，以 ``-m`` 方式启动独立执行体也整条起不来（子进程 rc≠0），
+#    174 个模块里 8 个 import 冒烟不过。
+#    ⇒ 真源不变（仍是 :func:`shepherd.tools.tool_policy.approval_tools`），只把
+#      **读的时机**挪到调用方第一次访问 ``status.APPROVAL_TOOLS`` 那一刻，并缓存。
+# Lazy (PEP 562): importing this module must not drag the whole ``tools`` package
+# into the ``shepherd.cron`` initialisation chain (that would close an import cycle).
+_APPROVAL_TOOLS: frozenset[str] | None = None
+
+
+def approval_tools() -> frozenset[str]:
+    """审批类工具集（**派生自动作级声明**，首次调用时解析并缓存）· Lazy + cached.
+
+    ⚠️ 与 :data:`APPROVAL_TOOLS` 同一个值 —— 模块内部一律用本函数（不依赖
+       「谁先访问过模块属性」这种隐式顺序），外部消费者继续读 ``status.APPROVAL_TOOLS``。
+    """
+    global _APPROVAL_TOOLS
+    if _APPROVAL_TOOLS is None:
+        from ..tools import tool_policy
+
+        _APPROVAL_TOOLS = tool_policy.approval_tools()
+    return _APPROVAL_TOOLS
+
+
+def __getattr__(name: str) -> Any:
+    """模块级惰性属性（PEP 562）· Lazy module attribute.
+
+    让 ``from shepherd.gateway.status import APPROVAL_TOOLS``（以及 ``status.APPROVAL_TOOLS``）
+    与改前**逐字同款可用**，只是取值推迟到第一次访问。
+    """
+    if name == "APPROVAL_TOOLS":
+        return approval_tools()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # 查询类工具（db_query 形态）arg 预览正则 · Query-class arg preview regexes.
 # 目标表名提取优先级 · Target-table extraction priority:
@@ -1421,7 +1469,7 @@ class FeishuStatusReporter(StatusReporter):
         :data:`APPROVAL_TOOLS`）保留 ``⏳`` 进度行 —— 审批可见性要求
         「状态先于审批卡可见」（绕过节流窗口）。
         """
-        if tool_name in FRAMEWORK_EVENT_TOOLS and tool_name not in APPROVAL_TOOLS:
+        if tool_name in FRAMEWORK_EVENT_TOOLS and tool_name not in approval_tools():
             return
         super().tool_called(tool_name, args, force=force)
 

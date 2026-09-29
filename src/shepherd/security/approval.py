@@ -23,6 +23,24 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 
+# ⚠️ 动作级策略声明（**风险档位的真源**）在 ``tools/tool_policy`` 里 —— 但这里
+#    **不能**在模块级 import 它。方向本身没问题（``security`` → ``tools``：工具层只读
+#    声明、不反向依赖 security），坏在**时机**：``security`` 被许多早期链条先导入
+#    （``_feishu_bridge`` → ``security.roles``、``gateway.card_trace`` → ``security.roles``），
+#    模块级 ``from ..tools import tool_policy`` 会在那一刻把**整个 tools 包**拉进来
+#    （``tools/__init__`` 逐个 import 全部工具模块），于是两条**本来就存在但一直没被
+#    触发**的环被引爆：
+#      · ``_feishu_bridge`` → ``security`` → ``tools.send_message`` → ``_feishu_bridge``（半初始化）
+#      · ``cron.scheduler`` → ``gateway`` → ``security`` → ``tools.cron_tool`` → ``cron.scheduler``（半初始化）
+#    实测症状：``import shepherd._feishu_bridge`` / ``import shepherd.cron`` 直接 ImportError，
+#    以 ``-m`` 方式启动独立执行体也整条起不来（子进程 rc≠0，见 tests/test_import_smoke.py）。
+#    ⇒ 改为**函数内 import**（``_classify_tool`` 是唯一使用者）：首次调用后走 sys.modules
+#      查表，代价是一次 dict 查找；判定结果一个字都不变（``declared_risk`` 本身不变）。
+# The per-action declarations live in ``tools/tool_policy``, but importing it at module
+# level here would pull the whole ``tools`` package into early ``security`` import chains
+# and detonate two pre-existing cycles. Import it lazily inside ``_classify_tool``.
+
+
 # ── Risk Levels ────────────────────────────────────────────────────────
 
 class RiskLevel(str, enum.Enum):
@@ -195,10 +213,23 @@ class ApprovalEngine:
         return await self._request_approval(tool_name, params, risk)
 
     def _classify_tool(self, tool_name: str, params: dict[str, Any]) -> RiskLevel:
-        """Determine risk level for a tool + params combination."""
-        if tool_name == "read_file":
-            return RiskLevel.READ_ONLY
+        """Determine risk level for a tool + params combination.
 
+        🔴 **真源 = 工具自己的动作级声明**（``tools/*.py`` 的 ``"policy"`` 键 ·
+        docs/design/tool-system.md §5.2）：本方法只对**两条动态细化**保留在场
+        （它们是「同一条工具、风险随参数走」的两个特例），其余一律读声明 ——
+        与审计侧（``tools/registry`` 的 ``tool_policy.audit_risk``）同源。
+
+        保留下来的动态细化（**声明给的是基档，这里按参数细化**）：
+
+          - ``write_file``：路径在**工作区内** ⇒ ``safe_write``，区外 ⇒ ``risky_write``
+          - ``terminal``：命令文本安全 / 危险（``_classify_command``）
+
+        判不出来（未声明 / 未注册）⇒ ``RISKY_WRITE``（保守兜底，与改动前逐字一致）。
+
+        ⚠️ ``tool_policy`` 在**函数内** import（模块级会把整个 ``tools`` 包拉进早期
+           ``security`` 导入链条 ⇒ 引爆既有环，见文件头说明）。
+        """
         if tool_name == "write_file":
             path = params.get("path", "")
             if _is_in_workspace(path, self.workspace):
@@ -209,7 +240,16 @@ class ApprovalEngine:
             command = params.get("command", "")
             return _classify_command(command)
 
-        # Unknown tools: conservative
+        from ..tools import tool_policy
+
+        declared = tool_policy.declared_risk(tool_name, params=params)
+        if declared:
+            try:
+                return RiskLevel(declared)
+            except ValueError:  # pragma: no cover - declare() 已挡住非法取值
+                return RiskLevel.RISKY_WRITE
+
+        # Unknown / undeclared tools: conservative
         return RiskLevel.RISKY_WRITE
 
     def _is_workspace_op(self, tool_name: str, params: dict[str, Any]) -> bool:

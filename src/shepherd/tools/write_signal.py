@@ -6,6 +6,8 @@ source_profile 由后端根据信号结构自动设置。
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_REPORT, RISK_SAFE_WRITE, declare
+
 import json
 from typing import Any, Optional
 
@@ -84,6 +86,12 @@ def _sync_to_shared_memories(
 
 write_signal: dict[str, Any] = {
     "name": "write_signal",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 向共享层写**信号**（信息流，不是动作流）⇒ 汇总回合的「汇报」正是它。
+    "policy": declare(
+        tool="write_signal",
+        sole={"risk": RISK_SAFE_WRITE, "summary_turn": True, "class": CLASS_REPORT},
+    ),
     "description": (
         "向共享层写入一条信号，供其他 Agent 通过共享感知发现。用于 Agent 间协作。"
     ),

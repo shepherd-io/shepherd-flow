@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
+
 import asyncio
 import os
 import re
@@ -222,6 +224,12 @@ async def db_query(db: str, sql: str) -> str:
 
 db_query_tool: dict[str, Any] = {
     "name": "db_query",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 只读查询运行库：汇总回合可用（收窄回合也要能读事实）。
+    "policy": declare(
+        tool="db_query",
+        sole={"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+    ),
     "description": (
         "Use this instead of sqlite3 in terminal. "
         "只读数据库查询 · Read-only SQLite query against whitelisted framework "

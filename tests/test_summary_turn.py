@@ -503,13 +503,19 @@ class TestUrgeDuringTheTurn:
 
 class TestDispatchClass:
     def test_dispatch_tools_are_classified_as_dispatch(self):
-        for name in SM.DISPATCH_TOOLS:
+        """调度类工具（名字级投影）在本轮可见、类别为 ``dispatch``。
+
+        ⚠️ 契约变更（P3 · 卡片 TASK-0006）：调度**动作**（``story_flow`` 的
+        advance / complete）现在与执行动作同在一条工具里 ⇒ 名字级只答「可见」，
+        逐动作的放行由 :meth:`SM.SummaryPolicy.check_call` 判（见本类下面的用例）。
+        """
+        for name in SM.dispatch_tools():
             assert SM.allowed(name) is True
             assert SM.tool_category(name) == "dispatch"
 
     def test_the_allowlist_never_contains_an_execution_tool(self):
-        """守卫：**执行类**与白名单**永不相交**（白名单是 fail-closed 的那一半）。"""
-        assert SM.SUMMARY_ALLOWED & SM.EXECUTION_TOOLS == frozenset()
+        """守卫：**全部动作都不可用**的工具与白名单**永不相交**（fail-closed 的那一半）。"""
+        assert SM.summary_allowed_tools() & SM.execution_tools() == frozenset()
 
     def test_dispatch_is_visible_but_execution_is_not(self):
         """模型看到的清单：调度类在、执行类不在（两面都落在真 registry 上）。"""
@@ -518,12 +524,17 @@ class TestDispatchClass:
         registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))
         offered = {t["name"] for t in registry.get_schemas()}
 
-        for name in SM.DISPATCH_TOOLS:
+        for name in SM.dispatch_tools():
             if name in full:
                 assert name in offered, f"调度类应当可见（本体的活）: {name}"
-        for name in ("write_file", "terminal", "patch", "story"):
+        # 整条收窄的（全部动作都拿不到）
+        for name in ("write_file", "terminal", "patch", "skill", "process"):
             if name in full:
                 assert name not in offered, f"执行类不该可见: {name}"
+        # 部分动作可用的合并工具：可见，但写动作逐次拒绝（见 action_granularity 用例）
+        for name in ("story", "story_flow"):
+            if name in full:
+                assert name in offered, f"有动作本轮可用 ⇒ 必须可见: {name}"
 
     def test_the_allowlist_only_names_real_tools(self):
         """守卫：白名单里的名字**必须都是真注册的工具** · Only real tool names.
@@ -537,10 +548,10 @@ class TestDispatchClass:
         registered = {t["name"] for t in registry.get_schemas()}
 
         assert SM.allowlist_not_registered(registered) == set(), (
-            "白名单里有不是真工具的名字（fail-closed 会静默挡掉真工具；拒绝文案还会"
+            "声明里有不是真工具的名字（fail-closed 会静默挡掉真工具；拒绝文案还会"
             "把它当「本轮可用」列给模型）"
         )
-        for name in sorted(SM.DISPATCH_TOOLS):
+        for name in sorted(SM.dispatch_tools()):
             assert name in registered, f"调度类必须是真工具: {name}"
 
     def test_outbound_is_judged_by_destination_not_by_tool_name(self):
@@ -576,9 +587,15 @@ class TestDispatchClass:
             )
             assert (ok, reason) == (False, SM.REASON_OUTBOUND_PEER), target
 
-        for name in sorted(SM.DISPATCH_TOOLS - {"send_message"}):
-            ok, reason = policy.check_call(name, {"story_id": story_id})
-            assert (ok, reason) == (True, ""), f"调度类应放行（绑定自有的已有 Story）: {name}"
+        # 其余调度类（``story_flow`` 的 advance / complete）⇒ 放行，但**逐动作**问：
+        # 同一条工具里的 progress 是改状态，不在放行之列（见 ``action_granularity``）。
+        for action in ("advance", "complete"):
+            ok, reason = policy.check_call(
+                "story_flow", {"action": action, "story_id": story_id}
+            )
+            assert (ok, reason) == (True, ""), (
+                f"调度动作应放行（绑定自有的已有 Story）: story_flow.{action}"
+            )
 
     def test_origin_target_is_judged_by_where_it_lands(self, monkeypatch):
         """``target='origin'`` ⇒ 看**来源**落在哪：人类 ⇒ 放行；对端 ⇒ 拒。"""
@@ -687,34 +704,44 @@ class TestDispatchClass:
                 )
                 assert (ok, reason) == (False, expected), (target, origin)
 
-    async def test_merged_story_flow_is_narrowed_at_the_name_level(self, tmp_path):
-        """§3.4 合并后 ``story_flow`` **整条工具**进执行类 ⇒ 汇总回合一律拿不到。
+    async def test_merged_story_flow_is_narrowed_per_action(self, tmp_path):
+        """🔴 **本卡的核心（契约变更）**：``story_flow`` 逐**动作**判，不再整条工具收窄。
 
-        契约变更（本卡）：``story_flow`` 承载 progress / advance / complete 三动作，
-        名字级 fail-closed 白名单（``EXECUTION_TOOLS``）无法只放行其中一部分 ⇒
-        三个动作**一并**失去。代价是**真实的能力收窄**（有意接受）：
-        advance / complete 在汇总回合内不再可调；要拿回来必须让策略接口支持
-        **动作级**判定（另开卡），不能靠把含写动作的工具按名字放行 ——
-        后者放出去的恰好是 ``progress``（改任务状态 = 在中间插一脚）。
+        设计 §L2 原文：**✅ 允「调度类」**（给自己拥有的、已存在的 Story 派活 ——
+        这是本体的活）；❌ 不得借机开新 Story / 新会话。§3.4 合并把这个工具里的
+        ``progress``（改任务状态 = 中间插一脚）与 advance / complete（调度）放到了
+        同一个名字下 —— 名字级 fail-closed 只能「一起给」或「一起不给」：
+
+          · 一起给 ⇒ 放出去的恰好是 ``progress``（**静默放宽**，危险方向）
+          · 一起不给 ⇒ 连设计明文允许的调度也失去（**旧行为**：验收门 31/35，
+            第四节 4 项全挂：「handler 收到: ∅」）
+
+        ⇒ 本卡把判据降到动作级：``progress`` 拒（带归因）、advance / complete 放行
+        **但必须过 ``dispatch_binding``**（「已有的、自己拥有的 Story」）。
         """
-        for action in ("progress", "advance", "complete"):
+        for action, expect in (("progress", False), ("advance", True), ("complete", True)):
             SM.clear_refusals()
             registry = _build_registry()
             registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))
             out = await registry.execute(
-                "story_flow", {"action": action, "story_id": "s-any"}
+                "story_flow", {"action": action, "story_id": _owned_story()}
             )
-            assert REFUSAL_MARK in out, (action, out)
-            row = SM.refusals()[-1]
-            assert row["tool"] == "story_flow"
-            assert row["category"] == "report-or-dispatch"   # 具体归因（比笼统的 execute 更能让模型改道）
+            if expect:
+                assert REFUSAL_MARK not in out, (action, out)
+                assert "narrowed away" not in out, (action, out)
+            else:
+                assert REFUSAL_MARK in out, (action, out)
+                row = SM.refusals()[-1]
+                assert row["tool"] == "story_flow"
+                assert row["category"] == "report-or-dispatch"  # 具体归因（让模型改道）
+                assert row["reason"] == SM.REASON_TURN_ACTION
 
     async def test_dispatch_binding_judgement_still_refuses_unknown_story(self, tmp_path):
-        """调用级调度判据**保留在位**（旧「调度类」口径逐条对齐）。
+        """调用级调度判据**在位且已上线**（不再是「给将来留的」）。
 
-        名字级白名单先拦下 ``story_flow``，但判据本体没有被删：它仍是
-        「带了 story_id / 存在 / 自己拥有」三条的唯一实现，供调用级钩子使用
-        （``send_message`` 与将来的动作级策略）。
+        它是「带了 story_id / 存在 / 自己拥有」三条的唯一实现，由 ``story_flow`` 的
+        advance / complete 声明按名字挂上（``turn_rules=("dispatch_binding",)``）——
+        本卡把它从「名字级先拦下 ''story_flow'' 的兜底」变成了**调度动作的实际闸门**。
         """
         ok, reason = SM.dispatch_binding({"story_id": "story-nope"})
         assert (ok, reason) == (False, SM.REASON_DISPATCH_UNKNOWN_STORY)
@@ -731,14 +758,46 @@ class TestDispatchClass:
         assert (ok, reason) == (False, SM.REASON_DISPATCH_NOT_OWNER)
 
     def test_new_story_creation_can_never_happen_in_this_turn(self):
-        """「不得借机开新 Story」是**结构性**的：``story`` 根本不在白名单里。"""
-        assert SM.allowed("story") is False
+        """「不得借机开新 Story」是**结构性**的：``story`` 的 create 动作在本轮拿不到。
+
+        ⚠️ 契约变更（P3）：``story`` 现在**部分动作可用**（list / view / owner.view 是读）
+        ⇒ 「读得到」不等于「建得了」：判据落在**动作**上（create / bind / flow_bind 全禁）。
+        """
+        assert SM.summary_turn_allows("story", "create") is False
+        assert SM.summary_turn_allows("story", "bind") is False
+        assert SM.summary_turn_allows("story", "flow_bind") is False
+        assert SM.summary_turn_allows("story", "owner", {"owner_action": "transfer"}) is False
         assert SM.allowed("project_create") is False
+        # 反面：读动作**是**可用的（否则「读得到」就成了空话）
+        assert SM.summary_turn_allows("story", "list") is True
 
     async def test_a_non_dispatch_tool_never_sees_the_call_level_hook(self):
         """调用级钩子只对调度类生效（其余类别在名字级已经判完）。"""
         policy = SM.policy_for(agent=HOST, wake=dict(WAKE))
         assert policy.check_call("read_file", {"path": "/etc/hostname"}) == (True, "")
+
+    def test_sub_action_granularity_inside_story_owner(self):
+        """🔴 **二级动作**粒度：``story.owner.view``（读）与 ``transfer``（写）必须分开判。
+
+        为什么专门贴一条：``owner`` 的外层参数叫 ``action``、内层叫 ``owner_action``
+        —— 若策略只认外层 ``action``，两个子动作就会被**一起**放行或**一起**拒绝：
+        一起放行 ⇒ ``transfer``（改归属）被**静默放行**；一起拒绝 ⇒ 连「查归属」都不给。
+        """
+        policy = SM.policy_for(agent=HOST, wake=dict(WAKE))
+
+        ok_view, reason_view = policy.check_call(
+            "story", {"action": "owner", "owner_action": "view", "story_id": "s-any"}
+        )
+        ok_transfer, reason_transfer = policy.check_call(
+            "story",
+            {"action": "owner", "owner_action": "transfer",
+             "story_id": "s-any", "new_owner": "peer-a"},
+        )
+
+        assert (ok_view, reason_view) == (True, ""), "查归属是读 ⇒ 本轮可用"
+        assert ok_transfer is False, "转让是写 ⇒ 本轮必须拒"
+        assert reason_transfer == SM.REASON_TURN_ACTION
+        assert ok_view != ok_transfer, "两个子动作的判定**必须不同**（否则就是粒度不够）"
 
     def test_broken_binding_judgement_denies(self, monkeypatch):
         """判据层坏掉 ⇒ 拒（fail-closed），绝不静默放行一次调度。"""

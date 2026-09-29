@@ -16,6 +16,8 @@ All output is bilingual: Chinese · English.
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_EXECUTE, RISK_RISKY_WRITE, declare
+
 import os
 import re
 from pathlib import Path
@@ -316,6 +318,18 @@ async def patch(
 
 patch_tool: dict[str, Any] = {
     "name": "patch",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 改代码：汇总回合**不给**。改代码自身的闸门在 self_guard
+    # （``decision="approval"``，命令级）—— 本声明只答「本轮给不给」。
+    "policy": declare(
+        tool="patch",
+        sole={
+            "risk": RISK_RISKY_WRITE,
+            "summary_turn": False,
+            "class": CLASS_EXECUTE,
+            "hint": "write-to-disk",
+        },
+    ),
     "description": (
         "Use this instead of sed/awk in terminal. "
         "Targeted find-and-replace edits in files. Uses fuzzy matching (4 strategies) "

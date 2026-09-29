@@ -27,6 +27,8 @@ Role gate (design: SelfGuard role model) — ``create`` / ``patch`` / ``archive`
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_EXECUTE, CLASS_READ, RISK_READ_ONLY, RISK_RISKY_WRITE, declare
+
 import logging
 import os
 import re
@@ -574,6 +576,23 @@ async def skill_handler(
 
 SKILL_TOOL_DEF: dict[str, Any] = {
     "name": "skill",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 五个动作风险**不同档**（读 view/list vs 共享层发布 create/patch/archive）。
+    # 🔴 汇总回合里五个**都不给** —— 读动作一并失去是**刻意的保守口径**
+    #    （收窄回合的工作是收敛 + 汇报，不需要读技能；要放开读另说，见 §5.2）。
+    #    合并工具**能**按动作分档，靠的就是本声明看得见动作。
+    "policy": declare(
+        tool="skill",
+        action_param="action",
+        hint="read-or-publish-skill",
+        actions={
+            "view": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_READ},
+            "list": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_READ},
+            "create": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "patch": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "archive": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+        },
+    ),
     "description": (
         "读写技能集 · Read and write the skill set (one tool, five actions).\n\n"
         "ACTIONS:\n"

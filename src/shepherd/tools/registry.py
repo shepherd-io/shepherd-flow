@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
+from . import tool_policy
+
 # How close a requested name must be to a registered one before we suggest it.
 # 0.5 is deliberately loose: a typo like ``cron_tool`` → ``cron`` should be
 # caught, while unrelated names stay silent (no misleading suggestions).
@@ -345,6 +347,19 @@ class ToolRegistry:
             if self._policy_allows(t["name"])
         ]
 
+    def tool_defs(self) -> list[dict[str, Any]]:
+        """全部工具定义（**含** ``policy`` 键）· All raw tool definitions, policies included.
+
+        ⚠️ 与 :meth:`get_schemas` 的区别：schemas 是**给模型看的**（只留
+        ``name`` / ``description`` / ``input_schema``，已剥掉内部键），这里是
+        **判据用的** —— 防漂移守卫 :func:`shepherd.tools.tool_policy.validate`
+        吃的就是它（它要同时看见 ``input_schema`` 的 ``enum`` 与 ``policy``）。
+
+        ⚠️ 与 :meth:`get_schemas` 的另一处区别：这里**不受策略过滤** —— 守卫要查的
+        正是「被策略挡在外面的那些工具有没有声明」，过滤后查就等于没查。
+        """
+        return [dict(t) for t in self._tools.values()]
+
     def unknown_tool_message(self, name: str) -> str:
         """Build the model-facing reply for a **not registered** tool name.
 
@@ -526,11 +541,15 @@ class ToolRegistry:
 
         # Audit logging
         if self._audit_logger:
-            risk = "unknown"
+            # 🔴 **风险等级 = 声明驱动**（工具 × 动作 · docs/design/tool-system.md §5.2）：
+            #    真源在各工具定义的 ``"policy"`` 里（``risk`` 属性），与审批引擎
+            #    （``security.approval._classify_tool``）读的是**同一处**声明 ——
+            #    审计里看到的档位 = 审批据以决策的档位。
+            #    判不出来 ⇒ "unknown"（**不是** "read_only"：不敢替它说「没风险」）。
+            risk = tool_policy.audit_risk(name, params=params)
             approved_by = "no_engine"
             if self._approval_engine:
-                risk = self._approval_engine._classify_tool(name, params).value
-                approved_by = "auto" if risk == "read_only" else "approved"
+                approved_by = "auto" if risk == tool_policy.RISK_READ_ONLY else "approved"
 
             self._audit_logger.log_tool_call(
                 session_id=self._session_id,

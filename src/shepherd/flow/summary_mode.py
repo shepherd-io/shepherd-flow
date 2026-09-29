@@ -35,9 +35,15 @@
     只给：**读 ＋ 汇报 ＋ 调度**（调度 = 给**已有的、自己拥有的** Story 派活）
 
 🔴 **收窄 = 白名单（fail-closed）**，不是黑名单：没被显式判成「读 / 汇报 / 调度」的
-   工具一律**不给**。理由：黑名单只能拦住**已经想到**的那几个动作；新增一个会写盘的
-   工具时，黑名单**静默放行**它 —— 那正是「不是真防线，只是提醒」。白名单反过来：
-   新工具默认进不来，要进必须**显式分类**（一次有意识的决定）。
+   动作一律**不给**。理由：黑名单只能拦住**已经想到**的那几个动作；新增一个会写盘的
+   动作时，黑名单**静默放行**它 —— 那正是「不是真防线，只是提醒」。白名单反过来：
+   新动作默认进不来，要进必须**显式声明**（一次有意识的决定）。
+
+🔴 **白名单的粒度 = 工具 × 动作**（P3 修订 · 见 docs/design/tool-system.md §5.2）：
+   合并工具里「读」与「写」同在一条名字下（``story`` / ``story_flow`` / ``skill`` /
+   ``process``）⇒ 只看工具名就会**静默粗化**：要么把写动作一起放行（危险），
+   要么把读动作一起禁掉（能力白丢）。声明是逐动作的，判定也是逐动作的
+   （真源 :mod:`shepherd.tools.tool_policy`）。
 
 🔴 **附加约束要看参数**（光看工具名拦不住 —— 见 docs/design/story-authority.md）：
 
@@ -102,6 +108,8 @@ import threading
 import time
 from collections import deque
 from typing import Any, Iterable
+
+from ..tools import tool_policy
 
 logger = logging.getLogger(__name__)
 
@@ -263,83 +271,78 @@ def describe_wake(mark: dict) -> str:
 # 设计原文：**只给：读 ＋ 汇报类**。
 # 显式分类是**有意识的决定**：新增工具默认进不来 ⇒ 必须有人来分类它。
 
-#: 读类 · READ —— 只读、不改状态、不对外发起
-READ_TOOLS: frozenset[str] = frozenset({
-    "read_file",        # 读文件
-    "search_files",     # 搜索文件内容 / 名字
-    "db_query",         # 只读查询运行库
-    "web_search",       # 联网读取（只读）
-    "list_flute_agents",# 看对端名录（只读）
-    "project_list",     # 列项目（只读）
-})
+def allowed(name: str) -> bool:
+    """该工具在汇总回合内**可不可见**（≥1 个动作可用）· Is this tool visible this turn?
 
-#: 汇报类 · REPORT —— 产出**信息流**（不是动作流）
-#:
-#: ``write_signal`` 是「向共享层写**信号**供其它本体感知」⇒ 语义是**信息**
-#: （见 docs/design/story-authority.md），不是派发（它不产生 task / 不产生新会话）。
-#: 这正是本体在汇总回合内**该做**的事：把收敛到的结论落成可感知的事实。
-REPORT_TOOLS: frozenset[str] = frozenset({
-    "write_signal",
-})
+    🔴 **fail-closed**：没声明 = 不可见（未知 / 新增工具默认进不来）。
+    ⚠️ 名字级只答「可不可见」：合并工具里**部分动作**可用时工具仍可见，
+       那一次调用到底给不给由 :meth:`SummaryPolicy.check_call` 按**动作**判。
 
-#: 调度类 · DISPATCH —— **本体的活**（见 docs/design/story-authority.md）
-#:
-#:     ✅ 允「调度类」：**给自己拥有的、已存在的 Story 派活** ⇒ 因为这是本体的活
-#:
-#: 只有三个工具在语义上确凿属于「派活 / 推进」：``send_message``（出站）、
-#: ``story_flow`` 的 advance / complete（推进与完成 —— 它们自己的模块口径就是
-#: 「Advancing a Story is a dispatch action; only the owner (a host) may do it」，
-#: 且各自内部仍过 ``story_owner.may_dispatch``）。
-#:
-#: 🔴 **调用级判据在 Flute-4 分成两半**（设计 §「对外发送的边界」）：
-#:    · ``send_message`` ⇒ 判**目标通道**（:func:`allows_outbound`）：人类放行、
-#:      其他智能体拒 —— 「带上一张自己拥有的 Story 就放行」的旧口径**已废**
-#:      （它放行的恰好是「发往通信服务」那条旁路）。
-#:    · ``story_flow`` 的 advance / complete ⇒ 仍判 :func:`dispatch_binding`
-#:      （必须绑定「已有的、自己拥有的 Story」）。
-#:
-#: ⚠️ **血泪教训（早前修复）**：这里曾写作 ``story_phase`` —— 那是**文件名**，
-#:    **不是注册名**（``tools/story_phase.py`` 注册出来的是 ``story_advance`` /
-#:    ``story_complete``；两者现已被 §3.4 合并成 ``story_flow`` 一个注册名 ——
-#:    同一条规则继续适用：**白名单里的名字必须与注册表逐字对齐**，改名 / 合并
-#:    同样是漂移来源）。字面量写错 ⇒ 失败方向是**静默**的：真正该放行的调度
-#:    工具被 fail-closed 挡在门外，而拒绝文案又把那个不存在的名字当作「本轮可用」
-#:    列给模型（诱导它去调幻觉工具）。⇒ 由 :func:`allowlist_not_registered` 把它
-#:    变成**可断言的事实**（测试 / 取证脚本直接调）。
-DISPATCH_TOOLS: frozenset[str] = frozenset({
-    "send_message",
-    # ``story_flow``（advance / complete）**不在**这里 —— §3.4 合并后整条工具进
-    # 执行类，见 ``EXECUTION_TOOLS`` 的口径说明；:func:`dispatch_binding`（调用级
-    # 判据）保留在位：产品若要放回名字级白名单即可启用。
-})
+    真源 = 工具自己的声明（``tools/*.py`` 的 ``"policy"`` 键，见
+    :mod:`shepherd.tools.tool_policy`）—— 本模块**不**再维护手抄名单。
+    """
+    return tool_policy.summary_turn_allows_any(name)
 
-#: 汇总回合允许的工具集（读 ∪ 汇报 ∪ 调度）· The allow-list (fail-closed).
-SUMMARY_ALLOWED: frozenset[str] = READ_TOOLS | REPORT_TOOLS | DISPATCH_TOOLS
+
+def action_allowed(name: str, action: Any = None, params: Any = None) -> bool:
+    """**动作级**：这一次调用放行吗（含调用级规则）· Action-level judgement."""
+    return tool_policy.decide(name, action, params, summary_turn=True) != tool_policy.DENY
+
+
+def summary_turn_allows(name: str, action: Any = None, params: Any = None) -> bool:
+    """**动作级**：本轮这个动作给不给 · Is this action granted this turn?
+
+    （:func:`allowed` 的「动作版」—— 合并工具里「读放行、写拒绝」正是靠它表达。）
+    """
+    return tool_policy.summary_turn_allows(name, action, params)
+
+
+def summary_allowed_tools() -> frozenset[str]:
+    """本轮**可见**的工具集（读 ∪ 汇报 ∪ 调度 ∪ 部分可用）· Tools visible this turn."""
+    return tool_policy.summary_allowed_tools()
+
+
+def dispatch_tools() -> frozenset[str]:
+    """调度类工具（本体的活：给自己拥有的、已存在的 Story 派活）· Dispatch tools."""
+    return tool_policy.dispatch_tools()
+
+
+def execution_tools() -> frozenset[str]:
+    """本轮**全部动作都拿不到**的工具 · Fully narrowed tools.
+
+    ⚠️ 这是「执行类」的投影，不是判据本身 —— 判据一律问
+    :func:`shepherd.tools.tool_policy.decide`（动作级真源）。
+    """
+    return tool_policy.execution_tools()
+
+
+def tool_category(name: str, action: Any = None, params: Any = None) -> str:
+    """工具在本轮内的类别 / 归因（拒绝文案按它选词）· Category in this turn."""
+    return tool_policy.tool_category(name, action, params)
 
 
 def allowlist_not_registered(registered: Iterable[str]) -> set[str]:
-    """白名单里**根本不是真工具**的名字 · Allow-list names nobody registers.
+    """声明里的工具名**不是真注册的工具** · Declared names nobody registers.
 
-    🔴 为什么要这个守卫：白名单是**字面量**（人写），工具名来自**注册表**（代码
-    注册）。两边一旦漂移，失败方向是**静默的**：
+    🔴 为什么要这个守卫：声明是**字面量**（人写在工具定义里），工具名来自**注册表**
+    （代码注册）。两边一旦漂移，失败方向是**静默的**：
 
-      - 真工具被 fail-closed 挡在门外（**该放行的没放行** —— 设计说「可调度」，
-        实际调不动，而且没人会收到告警）
-      - 拒绝文案还把那个不存在的名字当「本轮可用」列给模型（诱导它调幻觉工具）
+      - 真工具被 fail-closed 挡在门外（**该放行的没放行**）
+      - 拒绝文案还把那个不存在的名字当「本轮可用」列给模型
 
     本卡（TASK-0016）实际踩到过：白名单里写的是 ``story_phase``（**文件名**），
     注册名是 ``story_advance`` / ``story_complete``（两者现已被 §3.4 合并为
-    ``story_flow`` —— 同一条漂移规则继续适用）。⇒ 把「漂移」变成**可断言的
-    事实**：测试与取证脚本都调它，返回非空即失败。
+    ``story_flow``）。⇒ 把「漂移」变成**可断言的事实**：测试与取证脚本都调它，
+    返回非空即失败；系统性守卫见
+    :func:`shepherd.tools.tool_policy.validate`（两个方向都查）。
 
     Args:
         registered: 真注册表里的工具名（如 ``registry._tools`` / ``get_schemas()``）。
 
     Returns:
-        白名单中**不在** ``registered`` 里的名字集合；空集 = 两边一致。
+        声明里**不在** ``registered`` 里的名字集合；空集 = 两边一致。
     """
-    known = {str(n) for n in registered}
-    return {str(n) for n in SUMMARY_ALLOWED if str(n) not in known}
+    return tool_policy.declared_not_registered(registered)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -379,12 +382,15 @@ FLUTE_CHANNELS: frozenset[str] = frozenset({
     "general", "bug-reports", "task-queue",
 })
 
-#: 出站类工具（**调用级**按目标通道判）· Outbound tools — judged by destination.
-OUTBOUND_TOOLS: frozenset[str] = frozenset({"send_message"})
-
 #: 拒绝归因（回话文案按它选键；留痕也按它筛）
 REASON_OUTBOUND_PEER = "outbound-peer-channel"        # 目标是**其他智能体**
 REASON_OUTBOUND_UNKNOWN = "outbound-unknown-channel"  # 目标通道**判不出来**
+
+#: 动作级归因（**真源在** :mod:`shepherd.tools.tool_policy`，这里再导出方便调用方筛）
+REASON_TURN_ACTION = tool_policy.REASON_TURN_ACTION            # 该动作本轮不给
+REASON_TURN_UNRESOLVED = tool_policy.REASON_TURN_UNRESOLVED    # 动作判不出来
+REASON_UNDECLARED_TOOL = tool_policy.REASON_UNDECLARED_TOOL    # 工具没声明
+REASON_UNDECLARED_ACTION = tool_policy.REASON_UNDECLARED_ACTION  # 动作没声明
 
 
 def _origin_channel() -> tuple[str, str]:
@@ -463,94 +469,45 @@ def allows_outbound(params: Any) -> tuple[bool, str]:
     return False, REASON_OUTBOUND_UNKNOWN
 
 
-#: 执行类（**明确不给**）· Execution tools — deliberately not granted。
-#: 只用于「拒绝文案更准确 + 取证可读」：白名单本来就把它们挡在外面（fail-closed），
-#: 列出名字是为了让拒绝的归因说得具体（「执行是分身的活」而不是「未知工具」）。
-EXECUTION_TOOLS: frozenset[str] = frozenset({
-    "write_file",     # 写盘
-    "patch",          # 改代码
-    "terminal",       # 跑命令
-    "skill_manage",   # 改 / 建技能
-    # ``skill`` 是**五动作合并工具**（§3.4）：view/list 是读，create/patch/archive
-    # 是共享层发布 ⇒ 工具**整体**进执行类（整个工具在汇总回合收窄）。
-    # 为什么不做动作级放行：本模块是**名字级 fail-closed 白名单**，让一个含写动作
-    # 的工具按名字进白名单，等于把「能不能写」交给调用级钩子兜底 —— 判错的方向是
-    # **静默放行一次共享层写**。合并工具的代价是读动作一并失去（保守方向的代价），
-    # 汇总回合的工作是「收敛 + 汇报」，不需要读技能。
-    # ``skill`` is a merged five-action tool: view/list read, create/patch/archive
-    # publish to L2 ⇒ the whole tool is execution-class (narrowed in this turn).
-    # Action-level allowance would put a writing tool on the name-level allow-list
-    # and let the call hook decide — the wrong direction is a silent L2 write.
-    "skill",
-    "cron",           # 建定时任务
-    "project_create", # 建项目
-    # 🔴 §3.4 合并（12 个逐动词需求工具 → story / story_flow）后**整个工具**进执行类 ——
-    # 与上面 ``skill`` 同一条口径：本模块是**名字级 fail-closed 白名单**，「一个工具
-    # 里既有读又有写」不能让整条工具按名字放行，把「能不能写」交给调用级钩子兜底。
-    # 合并的代价（保守方向的代价，有意接受）：
-    #   · ``story``      读动作（list / view / owner-view）与写动作（create / bind /
-    #                    flow_bind / owner-transfer）**一并**失去；其中 create 本来
-    #                    就在排除之列（建新 Story = 开新话题，本体的活也不在本轮）。
-    #   · ``story_flow`` 汇报动作（progress，本来就刻意排除）+ 调度动作（advance /
-    #                    complete）一并失去 —— 这是**真实的能力收窄**：设计里
-    #                    「✅ 允调度类」在汇总回合内不再覆盖「推进 / 完成」。
-    #                    要把它拿回来必须让策略接口支持**动作级**判定（另开卡），
-    #                    不能靠把含写动作的工具按名字放行。
-    # Whole-tool narrowing for both merged story tools, mirroring the ``skill``
-    # precedent above: the wrong failure direction would be a silent write.
-    "story",
-    "story_flow",
-    "todo",           # 排自己的活
-})
+def outbound_target_rule(tool: str, params: Any) -> tuple[bool, str]:
+    """调用级规则（声明里名字：``outbound_target``）· The outbound call-level rule.
 
-#: ⚠️ **刻意排除**（名字像汇报、实质是动作流）· Deliberately excluded.
-#: ``story_flow`` 的 progress 动作名字是「汇报进度」，但它落 ``progress_log``
-#: **并** ``update_task_status`` 改任务状态 ⇒ 语义是**动作流**（改状态），不是信息流。
-#: 汇总回合内改被分身执行着的任务状态，正是设计里说的「在中间插一脚」。
-#: 它留在白名单之外 ⇒ 收窄（fail-closed 的直接后果，不是特例）。
-#: （§3.4 合并后 ``story_progress`` 成了 ``story_flow`` 的一个动作 —— 该动作随
-#: 整个工具进执行类，见下面 ``EXECUTION_TOOLS`` 的合并口径说明。）
-EXCLUDED_DESPITE_NAME: frozenset[str] = frozenset({"story_flow"})
-
-#: 拒绝理由的一行归因（按工具名 → 类别），用于留痕可读
-_CATEGORY_HINTS: dict[str, str] = {
-    "write_file": "write-to-disk",
-    "patch": "write-to-disk",
-    "terminal": "execute-command",
-    "send_message": "dispatch-outbound",
-    "skill_manage": "write-to-disk",
-    # 合并工具的超集归因：读（view/list）与发布（create/patch/archive）同一名字
-    "skill": "read-or-publish-skill",
-    "cron": "create-scheduled-work",
-    "project_create": "create-project",
-    "story": "read-or-write-story",     # 六动作合并：读(list/view/owner-view) + 写(create/bind/flow_bind/owner-transfer)
-    "story_flow": "report-or-dispatch",  # 三动作合并：改状态(progress) + 调度(advance/complete)
-    "todo": "work-planning",
-}
-
-
-def tool_category(name: str) -> str:
-    """工具在汇总回合内的类别（读 / 汇报 / 调度 / 执行归因）· Category in this turn.
-
-    取值优先级：读 / 汇报 / 调度（白名单三类）→ **具体归因**（``_CATEGORY_HINTS``，
-    如 ``write-to-disk`` —— 比一个笼统的类名更能让模型改道）→ ``execute``
-    （执行类但没登记具体归因）→ ``narrowed``（未知 / 新增工具）。
-
-    ⚠️ :data:`EXECUTION_TOOLS` 承担两件事：① **显式登记「执行类」**（守卫断言：
-       执行类与白名单**永不相交**）② 无具体归因时的兜底类别名 —— 它**不是**拦截器
-       （拦截是白名单的职责，fail-closed）。
+    挂在 ``send_message`` 的动作声明上（``tools/send_message.py``）。为什么规则住在
+    本模块：它要读**来源探针**（``origin``）与通道判据，那是收窄回合这一侧的知识；
+    工具层只用**名字**引用它（``tool_policy._RULE_PROVIDERS`` 懒解析 ⇒ 无导入环）。
     """
-    if name in READ_TOOLS:
-        return "read"
-    if name in REPORT_TOOLS:
-        return "report"
-    if name in DISPATCH_TOOLS:
-        return "dispatch"
-    if name in _CATEGORY_HINTS:
-        return _CATEGORY_HINTS[name]
-    if name in EXECUTION_TOOLS:
-        return "execute"
-    return "narrowed"
+    return allows_outbound(params)
+
+
+def dispatch_binding_rule(tool: str, params: Any) -> tuple[bool, str]:
+    """调用级规则（声明里名字：``dispatch_binding``）· The dispatch call-level rule.
+
+    挂在 ``story_flow`` 的 advance / complete 上：汇总回合**放行调度**，但必须绑定
+    「已有的、自己拥有的 Story」（设计 §L2：✅ 允调度类 / ❌ 不得借机开新 Story）。
+    """
+    return dispatch_binding(params)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 类别 / 归因：**没有手抄名单了**（P3 修订 · 见 docs/design/tool-system.md §5.2）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 这里曾有三张手抄表：``EXECUTION_TOOLS``（执行类）、``EXCLUDED_DESPITE_NAME``
+# （名字像汇报、实为动作流）、``_CATEGORY_HINTS``（拒绝文案的归因）。
+#
+# 🔴 它们**同时**是「分类判据」与「文案归因」，于是必然出现下面这条死结：
+#    §3.4 把 12 个逐动词需求工具合并成 ``story`` / ``story_flow`` 之后，
+#    「一个工具里既有读又有写」在**名字级**无法表达 ⇒ 整条工具进执行类 ⇒
+#    汇总回合里连读动作、连**设计明文允许的调度动作**（advance / complete）一并失去。
+#    验收门实测：``verify-summary-turn-p25.py`` 31/35，第四节 4 项全挂。
+#
+# ⇒ 三张表整体撤掉，判据与归因都**逐动作**声明在工具定义里
+#    （``"policy"`` 键 → :class:`shepherd.tools.tool_policy.Declaration`）：
+#      · 类别（read / report / dispatch / execute）→ ``class`` 属性
+#      · 风险 → ``risk``；要不要人点头 → ``approval``；本轮给不给 → ``summary_turn``
+#      · 拒绝文案的归因 → ``hint``（如 ``write-to-disk``）
+#    需要「名单」的地方（守卫、取证）现算：:func:`dispatch_tools` /
+#    :func:`execution_tools` / :func:`summary_allowed_tools`。
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -579,12 +536,21 @@ def record_refusal(
 ) -> dict:
     """记录一次「汇总回合内被收窄」的工具调用 · Record one narrowed-away call.
 
+    🔴 **归因按「这一次调用」算，不按工具名算**（``tool × action``）：
+       合并工具里同一名字下的不同动作归因不同 —— ``story_flow.progress`` 是
+       ``report-or-dispatch``（名字像汇报、语义是改状态），同一条工具里的
+       ``advance`` 是 ``dispatch``（调度）。只按工具名答会把**被拒的那一次**
+       说成另一类，模型据此改道就会改错方向 ⇒ ``params`` 必传：它是看见
+       **二级动作**（如 ``owner_action``）的唯一入口。
+       （名字级问法仍问得出「这条工具本轮是什么角色」，那是给「分不出动作」的
+       调用方（拒绝文案）用的 —— 判据与归因的真源仍是同一个 :func:`tool_category`。）
+
     Returns:
         写进环形记录的那一行（调用方可直接打印 / 断言）。
     """
     row = {
         "tool": str(tool_name or ""),
-        "category": tool_category(tool_name),
+        "category": tool_category(tool_name, params=params),
         "reason": str(reason or ""),
         "wake": dict(wake or {}),
         "params_preview": _preview(params),
@@ -1174,25 +1140,18 @@ def dispatch_binding(params: Any) -> tuple[bool, str]:
 # ══════════════════════════════════════════════════════════════════════
 
 
-def allowed(name: str) -> bool:
-    """该工具在汇总回合内是否可用（白名单判定）· Is this tool allowed this turn?
-
-    🔴 **fail-closed**：不在白名单里 = 不可用（未知 / 新增工具默认进不来）。
-    """
-    return str(name or "") in SUMMARY_ALLOWED
-
-
 class SummaryPolicy:
     """汇总回合工具策略 · The summarise-turn tool policy.
 
     只做两件事：**答「能不能用」**、**给拒绝文案**。``ToolRegistry`` 负责执行
     （过滤 schema + 拦执行 + 落审计），本类**不碰 registry 内部**。
 
-    判定分两级（P2.5 修订 A）：
+    判定分两级（P3 修订 · **工具 × 动作**）：
 
-      - :meth:`allows` —— **名字级**：这条工具属于哪类动作（读 / 汇报 / 调度 / 执行）
-      - :meth:`check_call` —— **调用级**（可选钩子）：调度类还要看**参数**
-        （必须绑定「已有的、自己拥有的 Story」），光看名字拦不住。
+      - :meth:`allows` —— **名字级**：这条工具还有动作能在本轮用吗（**可不可见**）
+      - :meth:`check_call` —— **调用级**：这一次调用（工具 + 动作 + 参数）到底给不给
+        —— 动作级声明 + 调用级规则，一律走
+        :func:`shepherd.tools.tool_policy.judge` 这**一个**入口。
     """
 
     def __init__(self, *, agent: str = "", wake: dict | None = None) -> None:
@@ -1201,31 +1160,35 @@ class SummaryPolicy:
 
     # ── 判定 ──
     def allows(self, name: str) -> bool:
-        """白名单判定（fail-closed）· Allow-list decision."""
+        """名字级判定（fail-closed）· Name-level decision（is the tool visible?）."""
         return allowed(name)
 
     def check_call(self, name: str, params: Any = None) -> tuple[bool, str]:
-        """调用级判定（**可选钩子**）· Call-level check → ``(ok, reason)``.
+        """调用级判定 · Call-level check → ``(ok, reason)``.
 
-        两类需要**看参数**才判得出的约束（名字级只能答「这类动作能不能做」）：
+        🔴 **唯一判定入口**是 :func:`shepherd.tools.tool_policy.judge`（工具 × 动作）；
+        本方法只做「投影」：把三态判定翻成 ``ToolRegistry`` 要的 ``(ok, reason)``。
 
-          ① **出站类**（``send_message``）⇒ 判**目标通道**：发给**人类**放行、
-             发给**其他智能体**拒（含任意类型，含 ``chat``）—— 见
-             :func:`allows_outbound` 与 docs/design/story-authority.md 第六节
-             「对外发送的边界」。
-          ② **调度类**（``story_flow`` 的 advance / complete）⇒ 必须绑定
-             「已有的、自己拥有的 Story」（见 docs/design/story-authority.md：
-             不得借机开新 Story）。
+        ``reason`` 的来源（都直接进拒绝文案与留痕 —— 说清「哪条约束没满足」）：
+
+          ① **动作级**：该动作声明 ``summary_turn=False``
+             （如 ``story_flow.progress`` —— 名字像汇报，语义是改任务状态）
+          ② **调用级规则**（声明里按名字挂的）：
+             · ``outbound_target``（``send_message``）⇒ 判**目标通道**：发给**人类**放行、
+               发给**其他智能体**拒（含任意类型，含 ``chat``）—— 见
+               :func:`allows_outbound` 与 docs/design/story-authority.md 第六节。
+             · ``dispatch_binding``（``story_flow`` 的 advance / complete）⇒ 必须绑定
+               「已有的、自己拥有的 Story」（不得借机开新 Story）。
+          ③ **声明缺失 / 动作判不出来** ⇒ 拒（fail-closed）+ 报错。
 
         ⚠️ 返回 ``(False, reason)`` 时**不在这里**写留痕：``ToolRegistry`` 会把
            ``reason`` 交给 :meth:`on_denied` / :meth:`deny_message` 统一落痕
            （一处落痕 = 一次尝试只留一条记录）。
         """
-        if name in OUTBOUND_TOOLS:
-            return allows_outbound(params)
-        if name not in DISPATCH_TOOLS:
-            return True, ""
-        return dispatch_binding(params)
+        decision = tool_policy.judge(name, params=params, summary_turn=True)
+        if decision.verdict == tool_policy.DENY:
+            return False, decision.reason
+        return True, ""
 
     # ── 取证 ──
     def on_denied(self, name: str, *, params: Any = None, reason: str = "") -> None:
@@ -1249,7 +1212,7 @@ class SummaryPolicy:
         from shepherd.locales import LocaleManager
 
         category = tool_category(name)
-        available = ", ".join(sorted(SUMMARY_ALLOWED))
+        available = ", ".join(sorted(summary_allowed_tools()))
         key, kwargs = self._denial_key(name, reason, category, available)
         try:
             lm = LocaleManager(_lang())
@@ -1281,6 +1244,8 @@ class SummaryPolicy:
             return "tool.summary_turn_dispatch_unknown_story", {"tool": name}
         if reason == REASON_DISPATCH_NOT_OWNER:
             return "tool.summary_turn_dispatch_not_owner", {"tool": name}
+        # 动作级拒绝（``summary-turn-action`` 等）/ 声明缺失：走**通用文案** ——
+        # 文案里已经带了 category（哪个动作、为什么）与 available（能改用哪些）。
         return "tool.summary_mode_denied", {
             "tool": name, "category": category, "available": available,
         }

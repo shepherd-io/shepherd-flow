@@ -18,6 +18,8 @@ Unified messaging tool — use target prefix to route:
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_DISPATCH, RISK_RISKY_WRITE, declare
+
 import json
 import os
 import urllib.request
@@ -481,6 +483,19 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
 
 send_message: dict[str, Any] = {
     "name": "send_message",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 出站（调度类）：汇总回合**放行但要过调用级判据** ——
+    # ① ``outbound_target``：看**发给谁**（人类放行 / 其他智能体拒，
+    #    见 docs/design/story-authority.md §「对外发送的边界」）。
+    "policy": declare(
+        tool="send_message",
+        sole={
+            "risk": RISK_RISKY_WRITE,
+            "summary_turn": True,
+            "class": CLASS_DISPATCH,
+            "turn_rules": ("outbound_target",),
+        },
+    ),
     "description": (
         "Send a message. Use target='flute:agent_id' for Flute (牧笛) agents, "
         "or target='feishu:chat_id' for Feishu chats. "

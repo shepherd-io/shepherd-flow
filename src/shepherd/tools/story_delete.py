@@ -12,6 +12,10 @@ Agent 调用后通过审批引擎申请（action='story.delete', risk_level='P0'
 
 from __future__ import annotations
 
+from . import tool_policy
+
+from .tool_policy import CLASS_EXECUTE, RISK_DANGEROUS, declare
+
 import json
 from typing import Any
 
@@ -106,7 +110,9 @@ async def handler(story_id: str, reason: str = "") -> str:
     async with approval_guard(
         action="story.delete",
         target=f"Story {story_id}",
-        risk_level="P0",
+        # 🔴 要不要人类点头，由**动作级声明**决定（P0 ⇒ 发卡等人；
+        #    声明改成 None ⇒ P2「仅审计、不阻塞」）。工具不再自己写死这一档。
+        risk_level=tool_policy.approval_level("story_delete"),
         requester=_agent_profile or "agent:unknown",
         chat_id=_chat_id,
         context={
@@ -169,6 +175,19 @@ async def handler(story_id: str, reason: str = "") -> str:
 
 STORY_DELETE_TOOL_DEF: dict[str, Any] = {
     "name": "story_delete",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 删 Story（破坏性）⇒ 🔴 **必须人类审批**（P0，人类授权才执行）。
+    # 汇总回合不给（审批类动作本轮结构性拿不到 —— 那是「执行」，不是「收敛」）。
+    "policy": declare(
+        tool="story_delete",
+        sole={
+            "risk": RISK_DANGEROUS,
+            "approval": "P0",
+            "summary_turn": False,
+            "class": CLASS_EXECUTE,
+            "hint": "delete-story",
+        },
+    ),
     "description": (
         "删除 Story · Delete Story (requires user approval).\\n"
         "调用后通过审批引擎发送飞书授权卡并等待用户确认，不直接删除。\\n"

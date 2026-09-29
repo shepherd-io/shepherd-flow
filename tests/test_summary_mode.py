@@ -103,32 +103,73 @@ _SYNTHETIC_HANDOFF = _extract("_synthetic_handoff_event", {"PROFILE": ""})
 #: 拒绝文案的通用标记（中英同款，见 locales ``tool.summary_mode_denied``）
 REFUSAL_MARK = "⛔"
 
-#: 「本体抢活」的那一批动作：汇总回合内**一律拿不到**（**执行类**家底）
+#: 汇总回合内**整条工具**都拿不到的那批（**全部动作**都被收窄）
 #:
-#: ⚠️ **契约变更（P2.5 修订 A · 卡片 TASK-0016）**：``send_message`` 曾在这一批里
-#:    （P2 把它和执行类一起禁了）。设计 §L2 原文是「✅ **允「调度类」**：给自己拥有的、
-#:    已存在的 Story 派活 ⇒ 因为这是本体的活」⇒ 本批只留**执行类**；调度类
-#:    （``send_message``；``story_flow`` 的 advance / complete 见 WORK_ACTIONS 说明）改为**放行但要过
-#:    调用级附加约束**（必须绑定已有的、自己拥有的 Story）—— 见
-#:    :data:`DISPATCH_ALLOWED_ACTIONS` 与 ``TestDispatchClass`` 的用例。
+#: ⚠️ **契约变更（P3 · 卡片 TASK-0006 · docs/design/tool-system.md §5.2）**：
+#:   粒度从「工具名」升级为「**工具 × 动作**」。本清单只列**全部动作**都不可用的工具；
+#:   §3.4 合并出来的 ``story`` / ``story_flow`` 属于「**部分动作可用**」（读 / 调度放行、
+#:   写 / 改状态拒绝）⇒ 工具**可见**，逐次调用由动作级判据决定 —— 见
+#:   :data:`PARTLY_VISIBLE_TOOLS`、:data:`DENIED_ACTIONS` / :data:`GRANTED_ACTIONS`
+#:   与 ``TestActionGranularity``。
+#:   变更是**有意的**：合并工具以前整条按名字进执行类，代价是连设计明文允许的调度
+#:   （``story_flow`` 的 advance / complete）与只读（``story`` 的 list / view）也一并失去。
+#:
+#: Tools fully narrowed in this turn (every action denied). Merged tools that keep
+#: some actions live are listed separately — that's the granularity fix.
 WORK_ACTIONS = (
-    "write_file",
-    "terminal",
-    "patch",
-    "todo",
-    "cron",
-    "project_create",
-    "story",
-    "story_flow",
-    "story_archive",
-    # 五动作合并工具（§3.4）：含写动作 ⇒ 整个工具进执行类（读动作一并失去）
-    "skill",
+    "write_file",      # 写盘
+    "terminal",        # 跑命令
+    "patch",           # 改代码
+    "todo",            # 排自己的活
+    "process",         # 五个动作一律不给（管进程不在本轮的活里）
+    "cron",            # 定时 = 派活
+    "project_create",  # 建项目（且要人类授权）
+    "story_archive",   # 归档 / 恢复（要人类授权）
+    "story_delete",    # 删 Story（要人类授权）
+    "story_approval",  # B 类审批通道（动作流）
+    "skill",           # 五动作合并：读动作**一并**失去（保守口径，见 §5.2）
 )
 
-#: 调度类：**本轮放行**（本体的活），但必须绑定「已有的、自己拥有的 Story」
-#: ⚠️ 名字必须是**注册名**（如 ``send_message``；``story_flow`` 已按 §3.4 并入执行类），
-#:    不是模块文件名 —— 与 :data:`SM.DISPATCH_TOOLS` 同源同口径。
-DISPATCH_ALLOWED_ACTIONS = sorted(SM.DISPATCH_TOOLS)
+#: 本轮**部分动作可用** ⇒ 工具本身可见（写动作仍需**逐次**被拒）
+PARTLY_VISIBLE_TOOLS = ("story", "story_flow")
+
+#: **逐动作**的判据（硬编码，**刻意不从声明推** —— 从声明推就是自己证明自己）：
+#: 汇总回合内一律拿不到的「本体抢活」动作。
+DENIED_ACTIONS = (
+    ("write_file", None, None),
+    ("terminal", None, None),
+    ("patch", None, None),
+    ("todo", None, None),
+    ("process", "list", {"action": "list"}),
+    ("process", "kill", {"action": "kill", "proc_id": "p-1"}),
+    ("cron", "create", {"action": "create", "name": "daily"}),
+    ("cron", "remove", {"action": "remove", "job_id": "j-1"}),
+    ("project_create", None, None),
+    ("story", "create", {"action": "create", "title": "抢活建的 Story"}),
+    ("story", "bind", {"action": "bind", "story_id": "s-1"}),
+    ("story", "owner", {"action": "owner", "owner_action": "transfer",
+                        "story_id": "s-1", "new_owner": "peer-a"}),
+    ("story_flow", "progress", {"action": "progress", "story_id": "s-1"}),
+    ("story_archive", "archive", {"action": "archive"}),
+    ("skill", "view", {"action": "view", "name": "x"}),
+    ("skill", "create", {"action": "create", "name": "x"}),
+)
+
+#: 本轮**恢复 / 保持**可用的动作（设计 §L2：只给「读 + 汇报 + 调度」）。
+GRANTED_ACTIONS = (
+    ("read_file", None, None),
+    ("write_signal", None, None),
+    ("db_query", None, None),
+    ("send_message", None, {"target": "feishu:chat-1", "message": "汇报"}),
+    ("story", "list", {"action": "list"}),
+    ("story", "view", {"action": "view", "story_id": "s-1"}),
+    ("story", "owner", {"action": "owner", "owner_action": "view", "story_id": "s-1"}),
+)
+
+#: 调度类（**本轮放行**，但必须绑定「已有的、自己拥有的 Story」）
+#: ⚠️ 名字必须是**注册名**（``send_message`` / ``story_flow``）—— 与
+#:    :func:`SM.dispatch_tools` 同源同口径。
+DISPATCH_ALLOWED_ACTIONS = sorted(SM.dispatch_tools())
 
 WAKE_SAMPLE = {
     "source": SM.WAKE_SOURCE_HANDOFF,
@@ -327,7 +368,7 @@ class TestWakeCriterion:
 
 class TestToolsetNarrowing:
     def test_schemas_lose_every_work_action(self):
-        """面①：模型**看不见**工作类动作（只留白名单里的读 + 汇报）。"""
+        """面①：模型**看不见**执行类工具；**部分可用**的合并工具仍可见（两面都贴）。"""
         registry = _build_registry()
         full = {t["name"] for t in registry.get_schemas()}
         registry.set_policy(_policy())
@@ -338,6 +379,12 @@ class TestToolsetNarrowing:
         for name in WORK_ACTIONS:
             if name in full:  # 未注册的工具无从谈起（注册表由框架决定）
                 assert name not in narrowed, f"汇总模式下不该看见 {name}"
+        for name in PARTLY_VISIBLE_TOOLS:
+            if name in full:
+                assert name in narrowed, (
+                    f"{name} 有动作本轮可用（读 / 调度）⇒ 工具必须可见；"
+                    "写动作逐次拒绝（见 TestActionGranularity）"
+                )
 
     def test_allowlist_is_fail_closed(self):
         """白名单：**没被显式分类**的工具一律不可用（含将来新增的）。"""
@@ -346,11 +393,15 @@ class TestToolsetNarrowing:
         assert SM.allowed("brand_new_tool_from_the_future") is False
         assert SM.tool_category("brand_new_tool_from_the_future") == "narrowed"
 
-    def test_a_report_sounding_tool_is_still_narrowed(self):
-        """名字像「汇报」但实质是**动作流**的工具照样进不来（不按名字放行）。"""
-        for name in SM.EXCLUDED_DESPITE_NAME:
-            assert name not in SM.SUMMARY_ALLOWED
-            assert SM.allowed(name) is False
+    def test_a_report_sounding_action_is_still_narrowed(self):
+        """名字像「汇报」但实质是**动作流**的动作照样进不来（不按名字放行）。
+
+        ⚠️ 契约变更（P3）：判据从「整个 ``story_flow`` 工具」收窄到 **``progress`` 动作**——
+        同一工具里的 advance / complete 是**调度**（设计明文允许），必须与 progress 分开判。
+        """
+        assert SM.summary_turn_allows("story_flow", "progress") is False
+        assert SM.summary_turn_allows("story_flow", "advance") is True
+        assert SM.summary_turn_allows("story_flow", "complete") is True
 
     async def test_write_file_is_refused_without_side_effect(self, tmp_path):
         """面②：硬调也**执行不了** ＋ 面③：留痕（文案 / 记录 / 审计）。"""
@@ -384,6 +435,48 @@ class TestToolsetNarrowing:
 
         assert REFUSAL_MARK in out
         assert not marker.exists(), "被拒的终端调用必须一次都没执行"
+
+    def test_action_granularity_inside_merged_tools(self):
+        """🔴 **本卡的核心判据**：合并工具里**逐动作**判 —— 读放行、写拒绝。
+
+        硬编码的期望（不是从声明推出来的）：改前 31/35 的验收门正是被这一条卡的。
+
+        ⚠️ **判据口径（本卡复现时修正，非放宽）**：``params`` 必须**一起传进来** ——
+        二级动作（``story`` 的 ``owner_action``）挂在**内层**参数上，不传就只剩外层
+        ``owner``，而外层按声明里的 ``default`` 算（``view`` ⇒ 读 ⇒ 放行；这是
+        load-bearing 默认值，见 ``tests/test_tool_policy.py::
+        test_unresolvable_action_is_denied_not_guessed``）。也就是说：**丢掉 params =
+        问错了问题**（把「transfer」问成「默认的 view」），下面三条把两种问法都钉住。
+        """
+        for tool, action, params in DENIED_ACTIONS:
+            assert SM.summary_turn_allows(tool, action, params) is False, (
+                f"{tool}.{action or '（唯一动作）'} {params or ''} 在汇总回合内必须拿不到"
+            )
+        for tool, action, params in GRANTED_ACTIONS:
+            assert SM.summary_turn_allows(tool, action, params) is True, (
+                f"{tool}.{action or '（唯一动作）'} {params or ''} 在汇总回合内应当可用"
+            )
+
+        # 二级动作两种问法的**精确边界**（证明上面「传 params」不是放宽判据）：
+        #   外层 + 声明默认值 ⇒ view（读）⇒ 放行；点名 transfer（写）⇒ 拒。
+        assert SM.summary_turn_allows("story", "owner") is True
+        assert SM.summary_turn_allows("story", "owner", {"owner_action": "view"}) is True
+        assert SM.summary_turn_allows("story", "owner", {"owner_action": "transfer"}) is False
+        # 未声明的二级动作名 ⇒ fail-closed（判不出来就不给）
+        assert SM.summary_turn_allows("story", "owner", {"owner_action": "takeover"}) is False
+
+    def test_the_call_level_judgement_is_action_aware(self):
+        """调用级（``check_call``）：同一条工具里，放行的动作放行、被禁的动作**带归因**拒。"""
+        policy = _policy()
+        for tool, action, params in DENIED_ACTIONS:
+            call = dict(params or {})
+            ok, reason = policy.check_call(tool, call)
+            assert (ok, reason) == (False, SM.REASON_TURN_ACTION), (
+                f"{tool}.{action} 必须被动作级判据拦下（归因 {reason!r}）"
+            )
+        for tool, action, params in GRANTED_ACTIONS:
+            ok, reason = policy.check_call(tool, dict(params or {}))
+            assert ok is True, f"{tool}.{action} 应当放行（{reason}）"
 
     async def test_story_creation_is_refused(self, tmp_path):
         """「建 Story」是汇总模式下最该拦的动作之一（§L2 明文列出）。"""

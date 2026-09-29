@@ -28,6 +28,8 @@ Actions:
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_EXECUTE, CLASS_READ, RISK_READ_ONLY, RISK_RISKY_WRITE, declare
+
 import json
 import logging
 from typing import Any, Optional
@@ -854,6 +856,42 @@ async def handler(
 
 STORY_TOOL_DEF: dict[str, Any] = {
     "name": "story",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 六动作风险不同档：
+    #   读（list / view）⇒ 汇总回合可读；写（create / bind / flow_bind）⇒ 不给。
+    # 🔴 ``owner`` 是**二级动作**：``owner.view``（读归属）与 ``owner.transfer``
+    #    （改归属）风险不同档 ⇒ 必须分开声明。只按外层 ``owner`` 判，两个方向都错：
+    #    一起放行 = ``transfer`` 被**静默放行**；一起拒绝 = 连读归属都不给。
+    #    ``default="view"`` 与 ``owner_handler(owner_action="view")`` 的签名默认值、
+    #    以及 ``input_schema`` 里 ``owner_action`` 的 default 同源（守卫会校后者）。
+    "policy": declare(
+        tool="story",
+        action_param="action",
+        hint="read-or-write-story",
+        actions={
+            "create": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "list": {"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+            "view": {"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+            "bind": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "flow_bind": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "owner": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+        },
+        sub_actions={
+            "owner": {
+                "action_param": "owner_action",
+                "default": "view",
+                "actions": {
+                    "view": {
+                        "risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ,
+                    },
+                    "transfer": {
+                        "risk": RISK_RISKY_WRITE, "summary_turn": False,
+                        "class": CLASS_EXECUTE,
+                    },
+                },
+            },
+        },
+    ),
     "description": (
         "需求工具 · The story tool (one tool, six actions).\n\n"
         "ACTIONS:\n"

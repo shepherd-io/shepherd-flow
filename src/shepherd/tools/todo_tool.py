@@ -12,6 +12,8 @@ Status: pending → in_progress → completed / cancelled
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_EXECUTE, RISK_SAFE_WRITE, declare
+
 import json
 from typing import Any
 
@@ -170,6 +172,17 @@ async def _handler(
 
 todo_tool: dict[str, Any] = {
     "name": "todo",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 排自己的活：汇总回合**不给**（那是执行态的事）。
+    "policy": declare(
+        tool="todo",
+        sole={
+            "risk": RISK_SAFE_WRITE,
+            "summary_turn": False,
+            "class": CLASS_EXECUTE,
+            "hint": "work-planning",
+        },
+    ),
     "description": (
         "Manage task list for complex multi-step work. "
         "Call with no params to read current list.\n"

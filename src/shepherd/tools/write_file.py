@@ -12,6 +12,8 @@ P-Tools · 路径解析**统一走** ``flow.project_context.resolve_paths``（**
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_EXECUTE, RISK_SAFE_WRITE, declare
+
 import os
 from pathlib import Path
 from typing import Any
@@ -108,6 +110,18 @@ async def _handler(path: str = "", content: str = "") -> str:
 
 write_file: dict[str, Any] = {
     "name": "write_file",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 写盘：汇总回合**不给**（执行是分身的活）；风险按路径动态细化
+    # （工作区内 safe_write / 区外 risky_write，见 security.approval._classify_tool）。
+    "policy": declare(
+        tool="write_file",
+        sole={
+            "risk": RISK_SAFE_WRITE,
+            "summary_turn": False,
+            "class": CLASS_EXECUTE,
+            "hint": "write-to-disk",
+        },
+    ),
     "description": (
         "Use this instead of echo/cat heredoc in terminal. "
         "Write content to a file in the workspace. "

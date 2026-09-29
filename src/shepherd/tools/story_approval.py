@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_EXECUTE, RISK_RISKY_WRITE, declare
+
 import json
 import os
 from typing import Any
@@ -204,6 +206,20 @@ def _find_any(approval_id: str):
 
 STORY_APPROVAL_TOOL_DEF: dict[str, Any] = {
     "name": "story_approval",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # B 类审批通道（人类决策）：request / decide / resume / list。
+    # 汇总回合一律不给 —— 它登记的 pending 与阶段门是**动作流**，不是收敛。
+    "policy": declare(
+        tool="story_approval",
+        action_param="action",
+        hint="phase-gate-approval",
+        actions={
+            "request": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "decide": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "resume": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "list": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+        },
+    ),
     "description": (
         "B 类审批（人类决策）通道 · Class-B approval channel (human decisions).\\n"
         "用于「能等小时/天级」的放行请求（如 Phase 2 PRD / Phase 3 方案请人类确认）——"

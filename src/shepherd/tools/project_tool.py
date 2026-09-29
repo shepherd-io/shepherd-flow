@@ -35,6 +35,16 @@ Design: docs/design/flow-engine.md（Story 的上下文约束）
 
 from __future__ import annotations
 
+from . import tool_policy
+
+from .tool_policy import (
+    CLASS_EXECUTE,
+    CLASS_READ,
+    RISK_READ_ONLY,
+    RISK_RISKY_WRITE,
+    declare,
+)
+
 import json
 import logging
 from typing import Any, Optional
@@ -253,7 +263,8 @@ async def create_handler(
     async with approval_guard(
         action=ACTION_CREATE,
         target=target,
-        risk_level="P0",
+        # 🔴 人类授权（P0）由**动作级声明**给出（project_create.sole ⇒ P0）。
+        risk_level=tool_policy.approval_level("project_create"),
         requester=_agent_profile or f"agent:{_caller() or 'unknown'}",
         chat_id=_chat_id,
         context={"name": clean_name, "description": description, "paths": clean_paths},
@@ -393,6 +404,19 @@ async def list_handler() -> str:
 
 PROJECT_CREATE_TOOL_DEF: dict[str, Any] = {
     "name": "project_create",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 建项目（业务范围的声明）⇒ §13 裁定 2：**智能体可以建，但必须人类授权**
+    # （P0）。汇总回合不给。
+    "policy": declare(
+        tool="project_create",
+        sole={
+            "risk": RISK_RISKY_WRITE,
+            "approval": "P0",
+            "summary_turn": False,
+            "class": CLASS_EXECUTE,
+            "hint": "create-project",
+        },
+    ),
     "description": (
         "创建「项目」（业务范围的声明）· Create a project (a business-scope declaration).\\n"
         "🔴 **本工具需人类授权**：调用后通过审批引擎发送飞书授权卡并等待用户确认，"
@@ -434,6 +458,12 @@ PROJECT_CREATE_TOOL_DEF: dict[str, Any] = {
 
 PROJECT_LIST_TOOL_DEF: dict[str, Any] = {
     "name": "project_list",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 列项目：只读、免审批、汇总回合可用。
+    "policy": declare(
+        tool="project_list",
+        sole={"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+    ),
     "description": (
         "列出全部「项目」及其路径 · List projects and their paths (read-only).\\n"
         "只读、无需授权 —— 用来确认「有哪些项目 / 项目在哪些路径上」，"

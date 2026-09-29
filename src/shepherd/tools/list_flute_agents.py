@@ -6,6 +6,8 @@ online status, with optional filtering by display_name.
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
+
 import json
 import urllib.request
 import urllib.error
@@ -44,6 +46,12 @@ async def _handler(name: str = "") -> str:
 
 LIST_FLUTE_AGENTS_TOOL_DEF: dict[str, Any] = {
     "name": "list_flute_agents",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 看对端名录：只读、汇总回合可用。
+    "policy": declare(
+        tool="list_flute_agents",
+        sole={"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+    ),
     "description": (
         "列出牧笛 Agent 目录 · List Flute agent directory — "
         "Query all registered agents in the Flute Post system. "

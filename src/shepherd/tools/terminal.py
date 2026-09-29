@@ -13,6 +13,8 @@ P-Tools · ``workdir`` 走 ``flow.project_context.resolve_paths``（**唯一入�
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_EXECUTE, RISK_RISKY_WRITE, declare
+
 import os
 import re
 import signal
@@ -432,6 +434,20 @@ _TIMEOUT_HINT = (
 
 terminal: dict[str, Any] = {
     "name": "terminal",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 跑命令：汇总回合**不给**；风险按命令文本动态细化
+    # （安全命令 / 危险命令，见 security.approval._classify_command）。
+    # ⚠️ 终端是「命令级」闸门（self_guard 的 kill/pkill/killall 进审批）—— 那是另一条
+    #    线：它管任意命令文本，本声明管工具动作，两者不互相替代。
+    "policy": declare(
+        tool="terminal",
+        sole={
+            "risk": RISK_RISKY_WRITE,
+            "summary_turn": False,
+            "class": CLASS_EXECUTE,
+            "hint": "execute-command",
+        },
+    ),
     "description": (
         "Execute shell commands on a Linux environment.\n\n"
         "Do NOT use cat/head/tail to read files — use read_file instead.\n"

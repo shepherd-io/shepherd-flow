@@ -33,6 +33,8 @@ P-Tools · 路径解析**统一走** ``flow.project_context.resolve_paths``（**
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
+
 import logging
 import os
 import stat as stat_module
@@ -447,6 +449,12 @@ async def _handler(
 
 read_file: dict[str, Any] = {
     "name": "read_file",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 只读：汇总回合里可读、免审批。风险 = 只读（无副作用 ⇒ 直接执行）。
+    "policy": declare(
+        tool="read_file",
+        sole={"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+    ),
     "description": (
         "Use this instead of cat/head/tail in terminal. "
         "Read the contents of a file in the workspace. "

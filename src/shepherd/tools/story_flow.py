@@ -18,6 +18,8 @@ Actions:
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_DISPATCH, CLASS_EXECUTE, RISK_RISKY_WRITE, declare
+
 import json
 import logging
 from typing import Any, Optional
@@ -583,6 +585,28 @@ async def handler(
 
 STORY_FLOW_TOOL_DEF: dict[str, Any] = {
     "name": "story_flow",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    #    progress ⇒ 改任务状态（**动作流**，名字像汇报）⇒ 汇总回合不给。
+    #    advance / complete ⇒ **调度类**（设计 §L2「✅ 允调度类」）⇒ 汇总回合放行，
+    #        但必须过调用级判据 ``dispatch_binding``：绑定「已有的、自己拥有的 Story」。
+    # 🔴 §3.4 合并以前，这一条做不到：整条工具按名字进执行类 ⇒ 调度一并失去
+    #    （验收门实测 31/35）。合并**是安全的**，前提正是这里看得见动作。
+    "policy": declare(
+        tool="story_flow",
+        action_param="action",
+        hint="report-or-dispatch",
+        actions={
+            "progress": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            "advance": {
+                "risk": RISK_RISKY_WRITE, "summary_turn": True, "class": CLASS_DISPATCH,
+                "turn_rules": ("dispatch_binding",),
+            },
+            "complete": {
+                "risk": RISK_RISKY_WRITE, "summary_turn": True, "class": CLASS_DISPATCH,
+                "turn_rules": ("dispatch_binding",),
+            },
+        },
+    ),
     "description": (
         "推动需求前进 · Drive a Story through its lifecycle (one tool, three actions).\n\n"
         "ACTIONS:\n"

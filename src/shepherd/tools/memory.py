@@ -11,6 +11,8 @@ Design: docs/design/review-agent.md
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_EXECUTE, RISK_SAFE_WRITE, declare
+
 from typing import Any, Callable, Optional
 
 from ..memory_backend import MemoryBackend, MemoryRecord
@@ -94,6 +96,31 @@ def _build_handler(
 
 MEMORY_TOOL_DEF_TEMPLATE: dict[str, Any] = {
     "name": "memory",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 落记忆（复盘式实例的注册表里有它）：汇总回合**不给**。
+    "policy": declare(
+        tool="memory",
+        actions={
+            "add": {
+                "risk": RISK_SAFE_WRITE,
+                "summary_turn": False,
+                "class": CLASS_EXECUTE,
+                "hint": "write-memory",
+            },
+            "update": {
+                "risk": RISK_SAFE_WRITE,
+                "summary_turn": False,
+                "class": CLASS_EXECUTE,
+                "hint": "write-memory",
+            },
+            "remove": {
+                "risk": RISK_SAFE_WRITE,
+                "summary_turn": False,
+                "class": CLASS_EXECUTE,
+                "hint": "write-memory",
+            },
+        },
+    ),
     "description": (
         "保存持久记忆。主动判断，不要等被要求。\n\n"
         "WHEN TO SAVE:\n"

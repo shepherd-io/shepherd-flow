@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
+
 from typing import Any
 
 import httpx
@@ -52,6 +54,12 @@ async def _handler(url: str, timeout: int = 15) -> str:
 
 web_search: dict[str, Any] = {
     "name": "web_search",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作 · 联网读：只读、汇总回合可用。
+    "policy": declare(
+        tool="web_search",
+        sole={"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+    ),
     "description": (
         "Fetch the content of a web page URL and return it as plain text. "
         "HTML pages are stripped of tags for readability. "

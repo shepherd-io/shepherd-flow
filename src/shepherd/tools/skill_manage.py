@@ -196,6 +196,18 @@ def _build_handler(
 
 SKILL_MANAGE_TOOL_DEF_TEMPLATE: dict[str, Any] = {
     "name": "skill_manage",
+    # ⚠️ **刻意不声明 ``policy``**（与其它工具相反，理由如下）：
+    #    本工具**只**进 review agent 自己的注册表（``gateway/review_agent.py`` 的
+    #    ``create_skill_manage_tool`` → ``registry.register``），**不在**主注册表里；
+    #    而防漂移守卫 :func:`shepherd.tools.tool_policy.validate` 只吃**装配时那一个**
+    #    注册表的定义（``core.loop._build_registry``）⇒ 全局声明表里多一条就会报
+    #    「声明存在，但注册表里没有这个工具」（守卫④），并且连带三处守卫用例变红。
+    #    review 注册表**从不装工具策略**（无 ``set_policy`` 调用）⇒ 这条声明也没有任何
+    #    消费者：不声明不会放宽（判不出来一律 fail-closed），声明了反而制造假漂移。
+    #    将来 review 侧要上策略 ⇒ 先让守卫吃到**全部**注册表的定义（见 ``validate``
+    #    的 ``tool_defs`` 参数说明：多注册表仓库要把全部定义一起传）。
+    # Deliberately NOT declared: this tool lives only in the review agent's own registry,
+    # while the drift guard only sees the main registry's definitions.
     "description": (
         "管理技能（持久化的流程知识）。\n\n"
         "CREATE WHEN (主动，不要等被要求):\n"

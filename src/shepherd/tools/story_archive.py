@@ -28,6 +28,10 @@ set_approval_deps(engine, adapter) / set_approval_context(chat_id, agent_profile
 
 from __future__ import annotations
 
+from . import tool_policy
+
+from .tool_policy import CLASS_EXECUTE, RISK_RISKY_WRITE, declare
+
 import json
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -250,7 +254,9 @@ async def _request_archive_approval(story, story_id: str, gate: list[str]) -> st
     async with approval_guard(
         action=ACTION_ARCHIVE,
         target=target,
-        risk_level="P0",
+        # 🔴 同 story_delete：档位来自声明。archive / reopen 共用这一条申请路径、
+        #    当时分不出是哪个动作 ⇒ 用**工具级**问法（全部动作同档才算得出）。
+        risk_level=tool_policy.approval_level_any("story_archive"),
         requester=_agent_profile or "agent:unknown",
         chat_id=_chat_id,
         context={
@@ -380,6 +386,24 @@ async def handler(story_id: str = "", action: str = "archive") -> str:
 
 STORY_ARCHIVE_TOOL_DEF: dict[str, Any] = {
     "name": "story_archive",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 两个动作（archive / reopen）**同风险、同审批档** ⇒ 一起声明。
+    # 🔴 归档要人类点头（P0）—— 审批与否由**本声明**决定（工具不再自己写死）。
+    "policy": declare(
+        tool="story_archive",
+        action_param="action",
+        hint="archive-or-reopen",
+        actions={
+            "archive": {
+                "risk": RISK_RISKY_WRITE, "approval": "P0", "summary_turn": False,
+                "class": CLASS_EXECUTE,
+            },
+            "reopen": {
+                "risk": RISK_RISKY_WRITE, "approval": "P0", "summary_turn": False,
+                "class": CLASS_EXECUTE,
+            },
+        },
+    ),
     "description": (
         "归档/恢复 Story · Archive or reopen a Story.\\n"
         "归档（action='archive'）：标记 archived + 解绑会话焦点 + 记录归档时间 —— "
