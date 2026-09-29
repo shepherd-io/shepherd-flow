@@ -141,6 +141,83 @@ class TestSkillListAction:
             assert "permission denied" not in result.lower()
 
 
+class TestSkillListDefaultLayers:
+    """默认路径（**不**注入 override）⇒ 扫全层 + 同名按层优先级去重。
+
+    回归：list 动作合并后仍残留旧 ``skills_list`` 的 ``skills_dir`` 参数，
+    缺省值是**相对路径** ``"skills"`` —— 进程 cwd 下没有该目录 ⇒ 永远回
+    ``Directory not found``。上面 4 条用例全部走 ``_skills_dir_override``，
+    默认路径零覆盖，这个 bug 才漏到了线上。
+    """
+
+    @pytest.fixture
+    def _layered(self, tmp_path, monkeypatch):
+        """假 L3/L2/L1 三层 + 指向它们的 SHEPHERD_HOME / SHEPHERD_FLOW_HOME。"""
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        monkeypatch.setenv("SHEPHERD_HOME", str(home))
+        monkeypatch.setenv("SHEPHERD_FLOW_HOME", str(repo))
+        monkeypatch.setenv("SHEPHERD_PROFILE", "layer-probe")
+        l3 = home / "profiles" / "layer-probe" / "skills"
+        l2 = home / "skills"
+        l1 = repo / "src" / "shepherd" / "skills"
+        for d in (l3, l2, l1, l1 / "builtin"):
+            d.mkdir(parents=True, exist_ok=True)
+        return {"l3": l3, "l2": l2, "l1": l1}
+
+    @pytest.mark.asyncio
+    async def test_default_paths_scan_every_layer(self, _layered):
+        _make_skill_dir(_layered["l3"], "l3-skill", "From profile layer")
+        _make_skill_dir(_layered["l2"], "l2-skill", "From shared layer")
+        _make_skill_dir(_layered["l1"], "l1-skill", "From engine layer")
+
+        result = await _handler()(action="list")
+
+        assert "Directory not found" not in result
+        for name, desc in (
+            ("l3-skill", "From profile layer"),
+            ("l2-skill", "From shared layer"),
+            ("l1-skill", "From engine layer"),
+        ):
+            assert name in result, name
+            assert desc in result, desc
+
+    @pytest.mark.asyncio
+    async def test_default_paths_dedupe_higher_layer_wins(self, _layered):
+        """同名跨三层 ⇒ 只出一次，且是 L3 版本（L3 遮蔽 L2，L2 遮蔽 L1）。"""
+        _make_skill_dir(_layered["l3"], "dup-skill", "L3 version")
+        _make_skill_dir(_layered["l2"], "dup-skill", "L2 version")
+        _make_skill_dir(_layered["l1"], "dup-skill", "L1 version")
+
+        result = await _handler()(action="list")
+
+        assert "L3 version" in result
+        assert "L2 version" not in result
+        assert "L1 version" not in result
+        assert result.count("dup-skill") == 1
+
+    @pytest.mark.asyncio
+    async def test_default_paths_read_folded_description(self, _layered):
+        """YAML 折叠块 ``description: >`` ⇒ 索引里读到完整描述（不是 ``>``）。"""
+        d = _layered["l2"] / "folded-skill"
+        d.mkdir()
+        (d / "SKILL.md").write_text(
+            "---\n"
+            "name: folded-skill\n"
+            "description: >\n"
+            "  A folded description that\n"
+            "  spans two lines.\n"
+            "---\n\n"
+            "# folded-skill\n\n"
+            "Use when: testing folded descriptions.\n",
+            encoding="utf-8",
+        )
+
+        result = await _handler()(action="list")
+
+        assert "A folded description that spans two lines." in result
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 2 · 工具定义 + 注册表（模型可读面）
 # ══════════════════════════════════════════════════════════════════════
@@ -166,6 +243,12 @@ class TestToolDefinition:
         for action in SKILL_ACTIONS:
             assert action in desc, action
         assert "archive" in desc and "_archived/" in desc
+
+    def test_schema_has_no_stale_skills_dir_param(self):
+        """模型可读面不留旧 ``skills_list`` 的参数残留（相对路径 = 静默永远失败）。"""
+        props = SKILL_TOOL_DEF["input_schema"]["properties"]
+        assert "skills_dir" not in props
+        assert set(props) == {"action", "name", "content"}
 
     def test_registry_exposes_only_the_merged_name(self):
         """旧工具名不再出现在模型可读面：注册表里既没有 skill_view / skills_list /

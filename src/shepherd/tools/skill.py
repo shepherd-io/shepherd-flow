@@ -6,7 +6,8 @@
 
 Actions:
   - view    — 加载某个技能的 SKILL.md 全文（L3 实例 → L2 共享 → L1 内置）
-  - list    — 列出技能集（name + description + triggers），不加载全文
+  - list    — 列出技能集（按 L3 → L2 → L1 全层发现、同名按层优先级去重），
+              只给 name + description + triggers，不加载全文
   - create  — 发布新技能到共享层（L2）
   - patch   — 向已有共享技能追加一节（非破坏）
   - archive — 归档共享技能到 ``_archived/``（回滚通道）
@@ -116,9 +117,12 @@ def _describe_role(role: str) -> str:
 
 # ── 读：view / list ─────────────────────────────────────────────────
 
-# 当前 profile（与 gateway 一致）· Current profile (aligned with gateway)
+# 当前运行身份 profile · Current runtime profile id.
+# 收敛到 roles.py 的**单一出口**：``SHEPHERD_PROFILE`` 只在 roles 层读一次，
+# 其余模块一律转调（原先本模块自己 ``os.environ.get("SHEPHERD_PROFILE", "muyangren")``，
+# 与 gateway / 归因口径各写一份 —— 显式声明空串时两处行为还会漂移）。
 def _current_profile() -> str:
-    return os.environ.get("SHEPHERD_PROFILE", "muyangren")
+    return current_profile_id()
 
 
 def _skill_search_candidates(profile_id: str) -> list[str]:
@@ -196,43 +200,60 @@ async def _view(
 
 
 async def _list(*, directory: str = "") -> str:
-    """列出技能集 · Scan a skills directory and return an index summary.
+    """列出技能集 · Index every available skill across the layer stack.
 
     Each entry includes:
       - name
-      - description (first sentence from SKILL.md frontmatter)
-      - triggers  (prioritised list of use cases, extracted from description)
+      - description (from SKILL.md frontmatter; YAML folded blocks included)
+      - triggers  (prioritised list of use cases, extracted from the doc)
 
     Args:
-        directory: Path to the skills directory (default ``"skills"``).
+        directory: 显式单目录覆盖（测试 / 明确只要一个目录时用）。
+            缺省 ⇒ 扫**全层** L3 → L2 → L1（``resolve_skill_dirs``），
+            空目录 / 不存在目录跳过；同名技能**按层优先级去重**
+            （先见到的层胜出：L3 遮蔽 L2，L2 遮蔽 L1）。
     """
-    path = Path(directory).expanduser().resolve()
+    if directory:
+        only = Path(directory).expanduser()
+        if not only.is_dir():
+            return f"{_PREFIX} Directory not found: {only}"
+        candidates = [directory]
+    else:
+        candidates = _skill_search_candidates(_current_profile())
 
-    if not path.is_dir():
-        return f"{_PREFIX} Directory not found: {path}"
+    if not candidates:
+        return f"{_PREFIX} No SKILL.md files found in skill layers"
 
     entries: list[dict[str, str]] = []
-    for skill_dir in sorted(path.iterdir()):
-        if not skill_dir.is_dir():
+    seen: set[str] = set()  # 已出过的技能标识（目录名 + frontmatter name）
+    for layer in candidates:
+        path = Path(layer).expanduser()
+        if not path.is_dir():
             continue
-        skill_md = skill_dir / "SKILL.md"
-        if not skill_md.is_file():
-            continue
+        for skill_dir in sorted(path.iterdir(), key=lambda p: p.name):
+            if not skill_dir.is_dir() or skill_dir.name in seen:
+                continue
+            skill_md = skill_dir / "SKILL.md"
+            if not skill_md.is_file():
+                continue
 
-        try:
-            name, desc, triggers = _parse_skill_md(skill_md)
-        except Exception:
-            name = skill_dir.name
-            desc = "(parse error)"
-            triggers = ""
+            try:
+                name, desc, triggers = _parse_skill_md(skill_md)
+            except Exception:
+                name = skill_dir.name
+                desc = "(parse error)"
+                triggers = ""
 
-        entries.append({"name": name, "description": desc, "triggers": triggers})
+            if name in seen:
+                continue
+            seen.update({skill_dir.name, name})
+            entries.append({"name": name, "description": desc, "triggers": triggers})
 
     if not entries:
-        return f"{_PREFIX} No SKILL.md files found in {path}"
+        return f"{_PREFIX} No SKILL.md files found in skill layers"
 
     lines = ["# Skills Index", ""]
-    for e in entries:
+    for e in sorted(entries, key=lambda x: x["name"]):
         lines.append(f"- **{e['name']}**: {e['description']}")
         if e["triggers"]:
             lines.append(f"  Triggers: {e['triggers']}")
@@ -240,21 +261,37 @@ async def _list(*, directory: str = "") -> str:
     return "\n".join(lines)
 
 
+def _collapse(text: str) -> str:
+    """折叠空白 · Collapse all whitespace runs into single spaces."""
+    return " ".join(text.split())
+
+
+def _legacy_description(text: str) -> str:
+    """无 frontmatter 描述时的逐行回落 · Legacy single-line description fallback."""
+    m = re.search(r"^description:\s*(.+)$", text, re.MULTILINE)
+    return m.group(1).strip() if m else "(no description)"
+
+
 def _parse_skill_md(filepath: Path) -> tuple[str, str, str]:
     """Extract name, description, and triggers from a SKILL.md file.
+
+    解析走 :func:`_split_skill_doc`（YAML）而不是逐行正则 —— ``description: >`` /
+    ``|`` 这类**折叠块**用 ``^description:\\s*(.+)$`` 只能拿到 ``>`` 本身
+    （或首行），YAML 解析才拿得到完整文本；技能索引里「这个技能是干什么的」
+    正是靠这段描述。
 
     Returns:
         (name, description, triggers_string)
     """
     text = filepath.read_text(encoding="utf-8")
+    frontmatter, _body = _split_skill_doc(text)
+    fm = frontmatter or {}
 
-    # name from frontmatter or directory name
-    name_match = re.search(r"^name:\s*(.+)$", text, re.MULTILINE)
-    name = name_match.group(1).strip() if name_match else filepath.parent.name
+    # name：frontmatter 优先，缺失回落目录名
+    name = str(fm.get("name") or "").strip() or filepath.parent.name
 
-    # description from frontmatter
-    desc_match = re.search(r"^description:\s*(.+)$", text, re.MULTILINE)
-    description = desc_match.group(1).strip() if desc_match else "(no description)"
+    # description：frontmatter（含折叠块）优先，缺失回落老式单行写法
+    description = _collapse(str(fm.get("description") or "")) or _legacy_description(text)
 
     # triggers from "Use when" / "When to use" / "Triggers" sections
     triggers: list[str] = []
@@ -535,7 +572,6 @@ async def skill_handler(
     action: str = "",
     name: str = "",
     content: str = "",
-    skills_dir: str = "",
     *,
     _skills_dir_override: str = "",
     _l2_override: str = "",
@@ -547,8 +583,8 @@ async def skill_handler(
         action: view | list | create | patch | archive
         name: Skill name (view / create / patch / archive 必填 · required)
         content: create 需完整 SKILL.md（含 YAML frontmatter）；patch 为追加节
-        skills_dir: ``list`` 的目录覆盖（可选，缺省 ``skills``）· dir override
-        _skills_dir_override: 测试专用 · Test-only candidate-dir override (view)
+        _skills_dir_override: 测试专用 · Test-only candidate-dir override
+            （view 的候选目录 / list 的单目录）。
         _l2_override: 测试专用 · Test-only L2 dir override (create/patch/archive)
     """
     action = (action or "").strip().lower()
@@ -556,8 +592,9 @@ async def skill_handler(
     if action == "view":
         return await _view(name, skills_dir_override=_skills_dir_override)
     if action == "list":
-        directory = _skills_dir_override or skills_dir or "skills"
-        return await _list(directory=directory)
+        # 默认**不**再落相对路径 "skills"（旧 skills_list 的残留参数 → cwd 下必失败）：
+        # 缺省扫 resolve_skill_dirs 全层，见 _list。
+        return await _list(directory=_skills_dir_override)
     if action in PUBLISH_ACTIONS:
         return await _publish(action, name, content, l2_override=_l2_override)
 
@@ -598,7 +635,8 @@ SKILL_TOOL_DEF: dict[str, Any] = {
         "ACTIONS:\n"
         "- view: 加载某个技能的 SKILL.md 全文（按 L3 实例 → L2 共享 → L1 内置"
         " 逐层查找）· load one skill's full text\n"
-        "- list: 列出技能集（名称 + 描述 + 触发条件），不加载全文 · "
+        "- list: 列出技能集（按 L3 实例 → L2 共享 → L1 内置全层发现，同名按层"
+        " 优先级去重；只给名称 + 描述 + 触发条件），不加载全文 · "
         "index every available skill\n"
         "- create: 新建技能并发布到共享层（content = 完整 SKILL.md，含 "
         "name/description 等 YAML frontmatter）· publish a new shared skill\n"
@@ -633,13 +671,6 @@ SKILL_TOOL_DEF: dict[str, Any] = {
                 "description": (
                     "技能内容 · Skill content（create 需完整 SKILL.md 含 frontmatter；"
                     "patch 为追加节 · create: full SKILL.md; patch: section to append）"
-                ),
-            },
-            "skills_dir": {
-                "type": "string",
-                "description": (
-                    "技能目录（可选，仅 list 用；缺省 skills）· "
-                    "optional dir override for list"
                 ),
             },
         },
