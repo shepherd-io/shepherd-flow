@@ -14,54 +14,52 @@ injection_zone: reference
 收到任务类消息时，先检查当前会话是否绑定 Story。如果没绑定，根据情况主动建议：
 
 ### 情况 1：全新任务
-用户说「帮我做/写/设计/开发/实现」→ **先调 `story_list()` 确认无重复**，再 `story_create`：
+用户说「帮我做/写/设计/开发/实现」→ **先调 `story(action='list')` 确认无重复**，再 `story(action='create')`：
 ```
-story_create(entity="story", title="任务简述", flow="coding-flow")
+story(action="create", entity="story", title="任务简述", flow="coding-flow")
 ```
 建完 Story 后系统自动创建 5 个 Phase，按 Phase 逐步推进。
 
 ### 情况 2：类似之前的任务
 用户说的和之前某个 Story 相似 → **直接参考那个 Story 的 Flow 模板**创建新 Story：
 ```
-story_create(entity="story", title="新任务", flow="coding-flow")
+story(action="create", entity="story", title="新任务", flow="coding-flow")
 ```
 并在回复中告知用户：「参考了之前的 XXX，用同一个流程模板创建了新 Story」
 
 ### 情况 3：未完成的任务
 用户说「继续/还有/没做完/检查任务」→ 按以下步骤，**不要直接绑定**：
 
-1. 调 `story_list()` 获取所有活跃 Story
+1. 调 `story(action='list')` 获取所有活跃 Story
 2. 向用户列出未完成的 Story（标题 + 状态 + 进度），用清晰格式展示
 3. 询问用户：「你想继续哪个？回复序号或 ID」
-4. 等用户选择后，再调 `story_bind` 或建议 `/continue <id>`
+4. 等用户选择后，再调 `story(action='bind', story_id=...)` 或建议 `/continue <id>`
 
 ### 自检规则
 收到任何任务类消息后，第一反应不是直接干活，而是：
-1. 当前会话绑定 Story 了吗？→ 没有 → 调 `story_list()` 检查
-2. 有新任务？→ 建议 `story_create`
-3. 有未完成的？→ 建议 `/continue` 或 `story_bind`
+1. 当前会话绑定 Story 了吗？→ 没有 → 调 `story(action='list')` 检查
+2. 有新任务？→ 建议 `story(action='create')`
+3. 有未完成的？→ 建议 `/continue` 或 `story(action='bind')`
 
 ---
 
 你有 Story 实例工具和 Flow 模板工具：
 
-## Story（实例）
-- `story_create(entity="story", title="...", flow="coding-flow")` — 从模板创建 Story
-- `story_create(entity="phase", title="...", story_id="...")` — 加 Phase
-- `story_create(entity="task", title="...", story_id="...", phase_id="...")` — 加 Task
-- `story_list()` — 列出 Story
-- `story_view(story_id)` — 查看 Story 详情
-- `story_bind(story_id)` — 绑定当前会话
-- `story_flow_bind(story_id, flow="ops-flow", reason="…")` — **把 Story 绑到某个流程**并按模板建 Phase；
+## Story（实例）—— 单工具六动作 · `story(action=...)`
+- `story(action="create", entity="story", title="...", flow="coding-flow")` — 从模板创建 Story
+- `story(action="create", entity="phase", title="...", story_id="...")` — 加 Phase
+- `story(action="create", entity="task", title="...", story_id="...", phase_id="...")` — 加 Task
+- `story(action="list")` — 列出 Story
+- `story(action="view", story_id="...")` — 查看 Story 详情
+- `story(action="bind", story_id="...")` — 绑定当前会话
+- `story(action="flow_bind", story_id="...", flow="ops-flow", reason="…")` — **把 Story 绑到某个流程**并按模板建 Phase；
   用于 Story 处于「流程待选 / 未绑定流程」时（如牧笛 request 吸入的需求）：流程确定后由此显式绑定，
   **不要手工建 Phase**。已绑定同一流程时幂等（不会建第二套阶段）；未知流程名会被拒绝 —— 不要臆造流程名。
 
-## 推进
-- `story_progress(story_id, task_id, status, summary, ...)` — 更新 Task 进度
-- `story_advance(story_id)` — Phase 完成 → 推进
-
-## 完成
-- `story_complete(story_id, final_summary)` — L3 门禁检查 → 完成
+## 推进 / 完成 —— 单工具三动作 · `story_flow(action=...)`
+- `story_flow(action="progress", story_id=..., task_id=..., status="in_progress"|"done", summary="...")` — 更新 Task 进度
+- `story_flow(action="advance", story_id=...)` — Phase 完成 → 推进
+- `story_flow(action="complete", story_id=..., final_summary="...")` — L3 门禁检查 → 完成
 
 ## Flow（模板）
 - `flow_list()` — 列出可用模板

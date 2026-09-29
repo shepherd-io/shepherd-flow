@@ -1,7 +1,7 @@
 """Flow 模板 → Phase 生成 · Flow template → Phase creation.
 
 统一从 SKILL.md PROCESS_STEPS 解析 Flow 的阶段模板（标题 + 动作描述），
-供 story_create 工具与 Gateway 自动建 Story（_ensure_story）复用，
+供 story 工具（action='create'）与 Gateway 自动建 Story（_ensure_story）复用，
 避免两处各自实现导致模板漂移。
 
 Design:
@@ -95,7 +95,7 @@ def resolve_flow_phases(flow_name: str | None) -> list[tuple[str, str]]:
 def create_phases_for_flow(story_id: str, flow_name: str) -> list[FlowPhase]:
     """按 Flow 模板为 Story 创建 Phase · Create phases from a flow template.
 
-    复用入口：story_create(flow=...) 与 Gateway 自动建 Story（_ensure_story）都走这里。
+    复用入口：story(action='create', flow=...) 与 Gateway 自动建 Story（_ensure_story）都走这里。
     未知 Flow / 无模板 → 不创建（返回空列表），调用方按裸 Story 处理。
 
     Returns:

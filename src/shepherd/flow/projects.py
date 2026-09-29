@@ -281,7 +281,7 @@ def _fetch_path(path_id: int) -> ProjectPath:
 def create_project(name: str, description: str = "", created_by: str = "") -> Project:
     """建项目 · Create a project.
 
-    ``name`` 是**调用方按名引用的键**（``story_create(..., project="shepherd")``，§P3）
+    ``name`` 是**调用方按名引用的键**（``story(action='create', ..., project="shepherd")``，§P3）
     ⇒ 全局唯一（``idx_prj_name``）；重复报 :class:`ProjectConflict`。
 
     ``created_by`` 记**归属**（谁建的），与 flow_stories 的创建归属同一意图（可审计）。

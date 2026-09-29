@@ -398,7 +398,7 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
     #    「上游发来 request ⇒ 需求落地成 Story」（设计 §四①：需求方 = 人类 / 上游，
     #    上游**有权**定义需求）。那次创建不是「分身自己决定要开新活」，而是框架在
     #    替上游把需求**物化**成边界。**自我发起**的两条路径各有各的闸：
-    #    ``tools/story_create``（自己决定开新 Story）与
+    #    ``tools/story.py``（action='create'，自己决定开新 Story）与
     #    ``tools/send_message``（自己决定向对方开新会话 ⇒ 真回声入口）。
     title_clean, _truncated = flow_db.truncate_title(t.title or t.content or "", max_len=50)
     creator = resolve_creator_incarnation(t)
@@ -528,20 +528,20 @@ def build_request_intake_prompt(result: StoryTriggerResult, *, title: str = "") 
     elif result.flow_status == FLOW_STATUS_PENDING:
         lines.append("流程待选 · Flow pending: " + " / ".join(result.candidates))
         lines.append(
-            "流程确定（提出方回复流程名 / 人类选定）后用 `story_flow_bind` **显式绑定** "
+            "流程确定（提出方回复流程名 / 人类选定）后用 `story(action='flow_bind')` **显式绑定** "
             "—— 阶段按模板机械建立；**不要在等待期间手工建 Phase**。"
         )
     else:
         lines.append("未绑定流程 · Flow: unbound（无匹配，不要臆造流程名）")
         lines.append(
-            "流程由提出方 / 人类指定后，用 `story_flow_bind` **显式绑定** "
+            "流程由提出方 / 人类指定后，用 `story(action='flow_bind')` **显式绑定** "
             "—— 阶段按模板机械建立；**流程确定前不要手工建 Phase**"
             "（否则「流程名 ↔ 阶段结构」对不上）。"
         )
     lines.append("")
     lines.append(
         "这是一个**需求**，不是任务：请先把它**收敛式拆解**为可执行步骤集合"
-        "（在已建 Story 下用 story_create 建 phase/task，或按已有阶段细分），"
+        "（在已建 Story 下用 story(action='create', entity='phase'/'task') 建阶段/任务，或按已有阶段细分），"
         "再把步骤分派执行。"
     )
     lines.append(

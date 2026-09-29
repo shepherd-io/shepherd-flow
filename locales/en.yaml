@@ -77,7 +77,7 @@ tool:
   # these three spell out that premise (a blanket "tool unavailable" would just
   # make the model retry the same call).
   summary_turn_dispatch_unbound: "⛔ Summarise turn - `{tool}` is a dispatch action with no Story bound: pass `story_id` pointing at an EXISTING Story you own. Dispatching without one = opening a new Story / conversation, which is exactly what this turn blocks."
-  summary_turn_dispatch_unknown_story: "⛔ Summarise turn - the `story_id` bound to `{tool}` does not exist. Dispatch may only target an EXISTING Story: check `story_list` for the ones you own first."
+  summary_turn_dispatch_unknown_story: "⛔ Summarise turn - the `story_id` bound to `{tool}` does not exist. Dispatch may only target an EXISTING Story: check `story(action='list')` for the ones you own first."
   summary_turn_dispatch_not_owner: "⛔ Summarise turn - the Story `{tool}` tried to dispatch on is not yours (dispatch rights follow ownership). Use a Story you own, or switch to reporting / deciding the next step."
   # Outbound boundary (design: outbound boundary - split by DESTINATION CHANNEL, not
   # by tool name): the same `send_message` is allowed towards a HUMAN and refused
@@ -104,6 +104,10 @@ tool:
     execute_code: "execute_code"
     db_query: "db_query"
     delegate_task: "delegate_task"
+    # kanban tools (**implemented · not yet wired**): src/shepherd/kanban/ is a
+    # complete implementation (data / dispatcher / worker / tools · 1060 lines +
+    # tests/test_kanban.py); only core/loop.py's registry lacks them, so the model
+    # cannot see them yet. These registrations are kept ready for the wiring card.
     kanban_show: "kanban_show"
     kanban_list: "kanban_list"
     kanban_create: "kanban_create"
@@ -113,16 +117,12 @@ tool:
     kanban_heartbeat: "kanban_heartbeat"
     kanban_unblock: "kanban_unblock"
     kanban_link: "kanban_link"
-    story_create: "story_create"
+    # story family (§3.4 merge · 12 per-verb tools → 5): story / story_flow are
+    # the two merged tools; story_delete / story_archive / story_approval stay
+    # independent (approval granularity). The old nine names are NOT registered.
+    story: "story"
+    story_flow: "story_flow"
     story_delete: "story_delete"
-    story_list: "story_list"
-    story_view: "story_view"
-    story_bind: "story_bind"
-    story_flow_bind: "story_flow_bind"
-    story_phase: "story_phase"
-    story_progress: "story_progress"
-    story_advance: "story_advance"
-    story_complete: "story_complete"
     story_archive: "story_archive"
     story_approval: "story_approval"
     project_create: "project_create"
@@ -132,36 +132,32 @@ tool:
     # 后加工具（工具注册表 ↔ 图标表 ↔ 本表必须同增同减）
     list_flute_agents: "list_flute_agents"
     cron: "cron"
-    story_owner: "story_owner"
     write_signal: "write_signal"
   label_plain:                           # icon-free labels (approval tools) · 无图标 label（审批工具用）
-    story_create: "story"
     story_delete: "delete"
-    story_list: "stories"
-    story_view: "view"
-    story_bind: "bind"
-    story_flow_bind: "bind flow"
-    story_phase: "phase"
-    story_progress: "progress"
-    story_advance: "advance"
-    story_complete: "complete"
     story_archive: "archive"
     project_create: "create project"
     project_list: "projects"
     kanban_list: "boards"
   action:
-    story_create: "create {title}"
+    # story family (§3.4 merge): one tool per concept, sub-templates keyed by
+    # args["action"] · 单工具多动作（按 args[action] 分支）
+    story:
+      create: "create {title}"
+      list: "list stories ({status:all}{verbose:})"
+      # ↑ placeholder with default + adjacent-placeholder fragment group
+      #   (design §2.8.3 tool-row discriminability): see tool.arg_label below.
+      view: "view {story_id}"
+      bind: "bind {story_id}"
+      flow_bind: "bind flow {flow}"
+      # owner: view (default) and transfer (new_owner present) share one line —
+      # the transfer target rides along as an adjacent fragment.
+      owner: "view owner {story_id}{new_owner:}"
+    story_flow:
+      progress: "progress {story_id}: {summary}"
+      advance: "advance {story_id}"
+      complete: "complete {story_id}"
     story_delete: "delete {story_id}"
-    story_list: "list stories ({status:all}{verbose:})"
-    # ↑ placeholder with default + adjacent-placeholder fragment group
-    #   (design §2.8.3 tool-row discriminability): see tool.arg_label below.
-    story_view: "view {story_id}"
-    story_bind: "bind {story_id}"
-    story_flow_bind: "bind flow {flow}"
-    story_phase: "phase {story_id}"
-    story_progress: "progress {story_id}: {summary}"
-    story_advance: "advance {story_id}"
-    story_complete: "complete {story_id}"
     story_archive: "archive {story_id}"
     project_create: "create {name}"
     project_list: "list projects"
@@ -170,9 +166,6 @@ tool:
     # later-registered tools (action-level preview) · 后加工具的动作级预览
     list_flute_agents: "list agents"
     write_signal: "write {signal_type}"
-    story_owner:                     # multi-action tool · 单工具多动作（按 args[action] 分支）
-      view: "view owner {story_id}"
-      transfer: "transfer to {new_owner}"
     cron:                            # multi-action tool · 单工具多动作（按 args[action] 分支）
       list: "list jobs"
       show: "show {job_id}"
@@ -210,7 +203,7 @@ tool:
   # not field names. **Empty label = that value IS the default ⇒ not shown**
   # (verbose=false renders exactly like omitting it).
   arg_label:
-    story_list:
+    story:
       verbose:
         "true": "full titles"
         "false": ""
@@ -364,8 +357,8 @@ story:
   auto_created_flow: "· Flow: {flow} ({phases} phases)\n"
   auto_created_no_flow: "· Flow: unbound (bare container, awaiting confirmation)\n"
   advanced: "📋 Story {story_id}: advanced to Phase {phase_num} · {phase_title} (framework event)\n· Key fact: current phase = Phase {phase_num} · {phase_title}\n· ⚠️ Focus unchanged (this session still follows this requirement)\n· You can: advance to the next step ／ reply \"archive\" to undo"
-  advance_rejected: "❌ Story {story_id}: advance rejected — {reason} (framework event)\n· Key fact: nothing changed, the current phase stays put\n· ⚠️ Focus unchanged (this session still follows this requirement)\n· You can: fix the conditions and retry story_advance ／ reply \"archive\" to undo"
-  advance_all_done: "📋 Story {story_id}: all phases completed (framework event)\n· Key fact: every Phase is done\n· ⚠️ Focus unchanged (this session still follows this requirement)\n· You can: call story_complete to finish ／ reply \"archive\" to undo"
+  advance_rejected: "❌ Story {story_id}: advance rejected — {reason} (framework event)\n· Key fact: nothing changed, the current phase stays put\n· ⚠️ Focus unchanged (this session still follows this requirement)\n· You can: fix the conditions and retry `story_flow(action='advance')` ／ reply \"archive\" to undo"
+  advance_all_done: "📋 Story {story_id}: all phases completed (framework event)\n· Key fact: every Phase is done\n· ⚠️ Focus unchanged (this session still follows this requirement)\n· You can: call `story_flow(action='complete')` to finish ／ reply \"archive\" to undo"
   completed: "✅ Story {story_id} completed (framework event)\n· Key fact: terminal status done (≠ archived — focus kept, can amend/review)\n· ⚠️ Focus kept (this session still follows this requirement)\n· You can: amend/review ／ reply \"archive\" to end the topic"
   # ── Persistent tools the model invokes ⇒ framework events (design §二 source ②) ──
   # Criterion: did this call change the system's persistent state? Yes ⇒ event
@@ -457,7 +450,7 @@ flute:
     log_status: "Protocol status: {state} (class={change_class} missing={missing} extra={extra} responsibility={responsibility})"
     log_alert_channel_down: "Protocol alert could not reach Feishu (bridge not configured) - logged only"
 
-# Story-to-flow binding tool returns (tools/story_flow_bind.py)
+# Story-to-flow binding tool returns (tools/story.py · action=flow_bind)
 story_flow_bind:
   story_id_required: "story_id is required"
   flow_required: "flow is required - this tool never guesses or substitutes matching"

@@ -480,7 +480,7 @@ def story_delivery(
         final_status=final_status,
         summary=summary,
         detail=detail,
-        pointer=pointer or f"story_view {getattr(story, 'id', '')}",
+        pointer=pointer or f"story(action='view', story_id={getattr(story, 'id', '')})",
         source_type=getattr(story, "source_type", "") or "",
         source_ref=getattr(story, "source_ref", "") or "",
         reply_channel=getattr(story, "reply_channel", "none") or "none",
@@ -510,7 +510,7 @@ def flow_pending_delivery(
         summary="这条需求命中了多个已知流程，需要人类选定一个（框架不猜）· "
                 "Multiple known flows matched — human must choose",
         detail=detail,
-        pointer=f"story_view {getattr(story, 'id', '')}",
+        pointer=f"story(action='view', story_id={getattr(story, 'id', '')})",
         source_type=getattr(story, "source_type", "") or "",
         source_ref=getattr(story, "source_ref", "") or "",
         reply_channel=getattr(story, "reply_channel", "none") or "none",

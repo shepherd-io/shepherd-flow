@@ -359,7 +359,7 @@ class TestUnifiedDelivery:
             subject_title="需求 X",
             final_status=hub.STATUS_COMPLETED,
             summary="做完了",
-            pointer="story_view story-x1",
+            pointer="story(action='view', story_id='story-x1')",
         )
         base.update(kwargs)
         return hub.Delivery(**base)
@@ -717,7 +717,7 @@ TRIGGER_SITES = (
     "gateway/run_feishu.py",
     "gateway/core.py",
     "cron/story_carrier.py",
-    "tools/story_create.py",
+    "tools/story.py",
 )
 
 DELIVERY_SITES = (

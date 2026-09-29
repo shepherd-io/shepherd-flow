@@ -55,7 +55,7 @@
 | **执行** | `terminal` |
 | **网络** | `web_search` |
 | **通信与协作** | `send_message`、`list_flute_agents`、`write_signal` |
-| **需求与任务** | `story_create`、`story_view`、`story_list`、`story_bind`、`story_flow_bind`、`story_progress`、`story_advance`、`story_complete`、`story_archive`、`story_delete`、`todo` |
+| **需求与任务** | `story`（六动作：create / list / view / bind / flow_bind / owner）、`story_flow`（三动作：progress / advance / complete）、`story_archive`、`story_delete`、`todo` |
 | **技能与记忆** | `skill`（五动作：view / list / create / patch / archive）、`skill_manage`、`memory` |
 | **数据与观测** | `db_query`、`gen_inventory` |
 

@@ -492,15 +492,15 @@ class TestActionTemplate:
 
     def test_story_create_zh(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("story_create", {"entity": "story", "title": "我的需求", "flow": "coding-flow"})
+        r.tool_called("story", {"action": "create", "entity": "story", "title": "我的需求", "flow": "coding-flow"})
         out = stream.getvalue()
         assert "📋 需求" in out
-        # story_create 模板要 story_id，但创建场景没有 → 回退通用字段扫描显示 title
+        # story(action="create") 模板要 story_id，但创建场景没有 → 回退通用字段扫描显示 title
         assert "我的需求" in out
 
     def test_story_list_zh_shows_the_query_it_runs(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("story_list", {"status": "open"})
+        r.tool_called("story", {"action": "list", "status": "open"})
         out = stream.getvalue()
         assert "📋 需求" in out
         # 动作模板带默认值占位符 ⇒ 渲染出**这次查询的对象**（不再是零信息的「查看列表」）
@@ -508,59 +508,59 @@ class TestActionTemplate:
 
     def test_story_complete_en_action_template(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
-        r.tool_called("story_complete", {"story_id": "story-abc"})
+        r.tool_called("story_flow", {"action": "complete", "story_id": "story-abc"})
         out = stream.getvalue()
         assert "complete" in out
         assert "complete story-abc" in out
 
     def test_action_template_missing_key_falls_back(self, stream):
-        # story_view 需要 story_id，args 缺 story_id → 回退通用逻辑不崩溃
+        # story(action="view") 需要 story_id，args 缺 story_id → 回退通用逻辑不崩溃
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("story_view", {})
+        r.tool_called("story", {"action": "view"})
         out = stream.getvalue()
         assert "👀 需求" in out
 
     def test_action_template_missing_key_with_generic_field(self, stream):
         # 模板需要 story_id 但 args 有 query → 回退显示 query
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("story_view", {"query": "needle"})
+        r.tool_called("story", {"action": "view", "query": "needle"})
         out = stream.getvalue()
         assert "needle" in out
 
     def test_story_action_zh_locale_keys_exist(self):
         lm = LocaleManager("zh")
         assert lm.t("tool.action.story_delete") == "删除 {story_id}"
-        # 契约变更（设计 §2.8.3）：story_list 模板由静态「查看列表」改为
+        # 契约变更（设计 §2.8.3）：story(action="list") 模板由静态「查看列表」改为
         # 「带默认值占位符 + 相邻占位符片段组」，参数进入呈现。
-        assert lm.t("tool.action.story_list") == "查看列表（{status:所有}{verbose:}）"
-        assert lm.t("tool.action.story_progress") == "进度 {story_id}: {summary}"
-        assert lm.t("tool.action.story_create") == "创建 {title}"
+        assert lm.t("tool.action.story.list") == "查看列表（{status:所有}{verbose:}）"
+        assert lm.t("tool.action.story_flow.progress") == "进度 {story_id}: {summary}"
+        assert lm.t("tool.action.story.create") == "创建 {title}"
 
     def test_story_action_en_locale_keys_exist(self):
         lm = LocaleManager("en")
         assert lm.t("tool.action.story_delete") == "delete {story_id}"
-        assert lm.t("tool.action.story_list") == "list stories ({status:all}{verbose:})"
-        assert lm.t("tool.action.story_progress") == "progress {story_id}: {summary}"
-        assert lm.t("tool.action.story_create") == "create {title}"
+        assert lm.t("tool.action.story.list") == "list stories ({status:all}{verbose:})"
+        assert lm.t("tool.action.story_flow.progress") == "progress {story_id}: {summary}"
+        assert lm.t("tool.action.story.create") == "create {title}"
 
     def test_story_progress_zh_action_template_with_summary(self, stream):
         # 进度摘要：LLM 写的一句话进度，信息量最大
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called(
-            "story_progress",
-            {"story_id": "story-abc", "task_id": "task-1", "status": "in_progress",
+            "story_flow",
+            {"action": "progress", "story_id": "story-abc", "task_id": "task-1", "status": "in_progress",
              "summary": "正在处理接口联调"},
         )
         out = stream.getvalue()
-        assert "📋 需求" in out
+        assert "🚦 需求流程" in out       # story_flow 是独立工具（自带 label 与图标）
         assert "进度 story-abc: 正在处理接口联调" in out
 
     def test_story_progress_zh_empty_summary_no_crash(self, stream):
         # summary 默认 ""（可选参数）→ 显示「进度 story-xxx: 」不报错
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called(
-            "story_progress",
-            {"story_id": "story-abc", "task_id": "task-1", "status": "in_progress", "summary": ""},
+            "story_flow",
+            {"action": "progress", "story_id": "story-abc", "task_id": "task-1", "status": "in_progress", "summary": ""},
         )
         out = stream.getvalue()
         assert "进度 story-abc: " in out
@@ -568,24 +568,24 @@ class TestActionTemplate:
     def test_story_progress_zh_missing_summary_falls_back(self, stream):
         # LLM 没传 summary → 模板 KeyError → 回退通用字段扫描不崩溃
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("story_progress", {"story_id": "story-abc", "task_id": "task-1", "status": "done"})
+        r.tool_called("story_flow", {"action": "progress", "story_id": "story-abc", "task_id": "task-1", "status": "done"})
         out = stream.getvalue()
-        assert "📋 需求" in out
+        assert "🚦 需求流程" in out       # 缺参回落不崩溃（渲染出可判别的 task-1）
 
     def test_story_progress_en_action_template_with_summary(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
         r.tool_called(
-            "story_progress",
-            {"story_id": "story-abc", "task_id": "task-1", "status": "in_progress",
+            "story_flow",
+            {"action": "progress", "story_id": "story-abc", "task_id": "task-1", "status": "in_progress",
              "summary": "integrating APIs"},
         )
         out = stream.getvalue()
         assert "progress story-abc: integrating APIs" in out
 
     def test_story_create_zh_uses_title_template(self, stream):
-        # story_create 模板改为 title：创建 Story/Phase/Task 时都显示实体标题
+        # story(action="create") 模板改为 title：创建 Story/Phase/Task 时都显示实体标题
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("story_create", {"entity": "phase", "story_id": "story-abc", "title": "接口开发"})
+        r.tool_called("story", {"action": "create", "entity": "phase", "story_id": "story-abc", "title": "接口开发"})
         out = stream.getvalue()
         assert "创建 接口开发" in out
 
@@ -803,8 +803,8 @@ class TestToolDoneResultPreview:
         # advanced=True → 显示推进到的下一阶段标题
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_done(
-            "story_advance",
-            {"story_id": "story-abc"},
+            "story_flow",
+            {"action": "advance", "story_id": "story-abc"},
             elapsed_ms=123,
             result=json.dumps({
                 "advanced": True,
@@ -821,8 +821,8 @@ class TestToolDoneResultPreview:
         # rejected=True → 显示拒绝原因（门禁未过）
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_done(
-            "story_advance",
-            {"story_id": "story-abc"},
+            "story_flow",
+            {"action": "advance", "story_id": "story-abc"},
             elapsed_ms=123,
             result=json.dumps({
                 "rejected": True,
@@ -838,8 +838,8 @@ class TestToolDoneResultPreview:
         # advanced=False（所有阶段已完成）→ 显示 not advanced
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_done(
-            "story_advance",
-            {"story_id": "story-abc"},
+            "story_flow",
+            {"action": "advance", "story_id": "story-abc"},
             result=json.dumps({"advanced": False, "reason": "All phases are already done"}),
         )
         out = stream.getvalue()
@@ -848,8 +848,8 @@ class TestToolDoneResultPreview:
     def test_story_complete_done_completed_shows_title(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_done(
-            "story_complete",
-            {"story_id": "story-abc"},
+            "story_flow",
+            {"action": "complete", "story_id": "story-abc"},
             result=json.dumps({
                 "completed": True, "story_id": "story-abc", "story_title": "牧笛升级",
                 "status": "done",
@@ -861,8 +861,8 @@ class TestToolDoneResultPreview:
     def test_story_complete_done_rejected(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_done(
-            "story_complete",
-            {"story_id": "story-abc"},
+            "story_flow",
+            {"action": "complete", "story_id": "story-abc"},
             result=json.dumps({
                 "rejected": True, "hard_reject": True,
                 "reason": "Tasks without progress logs", "missing_items": ["task-9"],
@@ -875,8 +875,8 @@ class TestToolDoneResultPreview:
     def test_story_progress_done_checkpoint(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_done(
-            "story_progress",
-            {"story_id": "story-abc", "task_id": "task-1", "status": "in_progress", "summary": "正在联调"},
+            "story_flow",
+            {"action": "progress", "story_id": "story-abc", "task_id": "task-1", "status": "in_progress", "summary": "正在联调"},
             result=json.dumps({"report_id": "r-1", "task_id": "task-1", "status": "in_progress",
                                "checkpoint_status": "passed", "task_current_status": "in_progress"}),
         )
@@ -887,9 +887,9 @@ class TestToolDoneResultPreview:
         # 任意工具返回 error → ⚠️ 前缀显示错误，不显示原始 JSON
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_done(
-            "story_progress",
-            {"story_id": "story-abc", "task_id": "task-1", "status": "done"},
-            result=json.dumps({"error": "Task not found: task-1", "hint": "Use story_create first"}),
+            "story_flow",
+            {"action": "progress", "story_id": "story-abc", "task_id": "task-1", "status": "done"},
+            result=json.dumps({"error": "Task not found: task-1", "hint": "Use story(action='create') first"}),
         )
         out = stream.getvalue()
         assert "⚠️ Task not found: task-1" in out
@@ -931,7 +931,7 @@ class TestToolDoneResultPreview:
     def test_tool_done_empty_result_no_preview(self, stream):
         # 无 result → 与旧行为一致：不追加内容（消息以 action 模板结尾，无空格+预览）
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_done("story_advance", {"story_id": "story-abc"})
+        r.tool_done("story_flow", {"action": "advance", "story_id": "story-abc"})
         out = stream.getvalue()
         assert "推进 story-abc" in out
         assert "推进 story-abc " not in out  # 无 result 时不追加 " 预览"
@@ -1028,9 +1028,9 @@ class TestApprovalPlainLabel:
         assert "⏳ delete: delete story-xxx" in out
 
     def test_normal_tool_called_still_uses_icon_label(self, stream):
-        # 普通工具（story_create 不在 APPROVAL_TOOLS）仍用带图标 label
+        # 普通工具（story 不在 APPROVAL_TOOLS）仍用带图标 label
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("story_create", {"title": "我的需求"})
+        r.tool_called("story", {"action": "create", "title": "我的需求"})
         out = stream.getvalue()
         assert "📋 需求" in out  # 原图标 label 保留
         assert "⏳" not in out
@@ -1055,13 +1055,12 @@ class TestApprovalPlainLabel:
     def test_zh_label_plain_keys_exist(self):
         lm = LocaleManager("zh")
         assert lm.t("tool.label_plain.story_delete") == "需求"
-        assert lm.t("tool.label_plain.story_create") == "需求"
-        assert lm.t("tool.label_plain.story_view") == "需求"
+        assert lm.t("tool.label_plain.story_archive") == "归档需求"
 
     def test_en_label_plain_keys_exist(self):
         lm = LocaleManager("en")
         assert lm.t("tool.label_plain.story_delete") == "delete"
-        assert lm.t("tool.label_plain.story_complete") == "complete"
+        assert lm.t("tool.label_plain.story_archive") == "archive"
 
     def test_called_approval_locale_keys_exist(self):
         lm_zh = LocaleManager("zh")
@@ -1151,12 +1150,11 @@ class TestArgPreviewFriendlyList:
 # ═══════════════════════════════════════════════════════
 
 class TestNewToolIcons:
-    """切片1：4 个后加工具的图标（真源 = 代码侧 ``TOOL_ICONS``）。"""
+    """切片1：3 个后加工具的图标（真源 = 代码侧 ``TOOL_ICONS``）。"""
 
     NEW_ICONS = {
         "list_flute_agents": "🎵",
         "cron": "⏰",
-        "story_owner": "👑",
         "write_signal": "📡",
     }
 
@@ -1172,7 +1170,7 @@ class TestNewToolIcons:
 
 
 class TestNewToolLabelsZhEn:
-    """切片2：4 个后加工具的中英词 + 动作模板 + 真实渲染行。"""
+    """切片2：后加工具的中英词 + 动作模板 + 真实渲染行。"""
 
     @pytest.fixture
     def stream(self):
@@ -1182,13 +1180,13 @@ class TestNewToolLabelsZhEn:
         lm = LocaleManager("zh")
         assert lm.t("tool.label.list_flute_agents") == "牧笛"
         assert lm.t("tool.label.cron") == "定时"
-        assert lm.t("tool.label.story_owner") == "需求归属"
+        assert lm.t("tool.label.story") == "需求"
         assert lm.t("tool.label.write_signal") == "共享信号"
         assert lm.t("tool.action.list_flute_agents") == "查看智能体通讯录"
         assert lm.t("tool.action.write_signal") == "写入 {signal_type}"
         # 单工具多动作：二级模板按 args["action"] 分支
-        assert lm.t("tool.action.story_owner.view") == "查看归属 {story_id}"
-        assert lm.t("tool.action.story_owner.transfer") == "转让给 {new_owner}"
+        # story 单工具六动作：owner 的查看 / 转让共用一行（转让目标作相邻片段追加）
+        assert lm.t("tool.action.story.owner") == "查看归属 {story_id}{new_owner:}"
         cron_zh = {
             "list": "查看列表", "show": "查看 {job_id}", "create": "新建 {name}",
             "update": "更新 {job_id}", "enable": "启用 {job_id}",
@@ -1202,12 +1200,11 @@ class TestNewToolLabelsZhEn:
         # en 侧 label 沿用既有惯例：值 = 工具名字面量（便于对齐日志与工具名）
         assert lm.t("tool.label.list_flute_agents") == "list_flute_agents"
         assert lm.t("tool.label.cron") == "cron"
-        assert lm.t("tool.label.story_owner") == "story_owner"
+        assert lm.t("tool.label.story") == "story"
         assert lm.t("tool.label.write_signal") == "write_signal"
         assert lm.t("tool.action.list_flute_agents") == "list agents"
         assert lm.t("tool.action.write_signal") == "write {signal_type}"
-        assert lm.t("tool.action.story_owner.view") == "view owner {story_id}"
-        assert lm.t("tool.action.story_owner.transfer") == "transfer to {new_owner}"
+        assert lm.t("tool.action.story.owner") == "view owner {story_id}{new_owner:}"
         assert lm.t("tool.action.cron.list") == "list jobs"
         assert lm.t("tool.action.cron.remove") == "remove {job_id}"
 
@@ -1222,12 +1219,15 @@ class TestNewToolLabelsZhEn:
         assert "📡 共享信号: 写入 shared_memory" in stream.getvalue()
 
     def test_zh_line_story_owner_both_actions(self, stream):
+        """owner 的查看 / 转让共用一条动作模板（转让目标为相邻片段）。"""
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("story_owner", {"action": "view", "story_id": "story-abc"})
-        r.tool_called("story_owner", {"action": "transfer", "new_owner": "agent-x"})
+        r.tool_called("story", {"action": "owner", "owner_action": "view", "story_id": "story-abc"})
+        r.tool_called("story", {"action": "owner", "owner_action": "transfer",
+                                "story_id": "story-abc", "new_owner": "agent-x"})
         out = stream.getvalue()
-        assert "👑 需求归属: 查看归属 story-abc" in out
-        assert "👑 需求归属: 转让给 agent-x" in out
+        # 非查看类动作回落**工具图标** 📋（👑 随 story_owner 工具一并撤销）
+        assert "📋 需求: 查看归属 story-abc" in out
+        assert "📋 需求: 查看归属 story-abc · agent-x" in out
 
     def test_zh_cron_line_is_plain_tool_with_icon(self, stream):
         # 2026-09-27：cron 移出 APPROVAL_TOOLS ⇒ 走**普通工具**路径 ——
@@ -1287,7 +1287,7 @@ class TestNewToolLabelsZhEn:
 class TestToolRowDiscriminability:
     """§2.8.3：同一工具的**不同调用必须渲染出不同文本**。
 
-    起点样本 = 一次真实联调：同一会话连续 4 次 ``story_list``（``status`` 分别
+    起点样本 = 一次真实联调：同一会话连续 4 次 ``story(action="list")``（``status`` 分别
     ``open`` / ``in_progress``，后两次补 ``verbose=true``）。修前 4 次调用只产生
     **1 种**文本（``📋 需求 | 查看列表``）。完成行按 §2.8.2 ① 不发、结果预览按
     §2.8.2 ⑦ 已舍弃 ⇒ **调用行是人类唯一的判断依据**，「不显示参数」等于
@@ -1296,11 +1296,11 @@ class TestToolRowDiscriminability:
 
     #: 真实参数组合（键序刻意打乱 —— 键序不参与呈现）
     SAMPLES = (
-        ({"status": "open", "limit": 50}, "查看列表（open）"),
-        ({"status": "in_progress", "limit": 50}, "查看列表（in_progress）"),
-        ({"limit": 50, "status": "open", "verbose": True},
+        ({"action": "list", "status": "open", "limit": 50}, "查看列表（open）"),
+        ({"action": "list", "status": "in_progress", "limit": 50}, "查看列表（in_progress）"),
+        ({"action": "list", "limit": 50, "status": "open", "verbose": True},
          "查看列表（open · 含完整标题）"),
-        ({"limit": 50, "status": "in_progress", "verbose": True},
+        ({"action": "list", "limit": 50, "status": "in_progress", "verbose": True},
          "查看列表（in_progress · 含完整标题）"),
     )
 
@@ -1315,55 +1315,58 @@ class TestToolRowDiscriminability:
     def test_four_real_calls_produce_four_distinct_texts(self):
         """起点判据：4 组真实参数 ⇒ **4 种**文本（修前 1 种）。"""
         r = self._reporter()
-        texts = [r._arg_preview("story_list", args) for args, _ in self.SAMPLES]
+        texts = [r._arg_preview("story", args) for args, _ in self.SAMPLES]
         assert len(set(texts)) == len(self.SAMPLES), texts
 
     @pytest.mark.parametrize("args,expected", SAMPLES)
     def test_each_sample_renders_its_own_text(self, args, expected):
-        assert self._reporter()._arg_preview("story_list", args) == expected
+        assert self._reporter()._arg_preview("story", args) == expected
 
     def test_tool_called_lines_are_distinguishable(self, stream):
         """端到端：人类真正看到的那 4 行调用行两两不同，且就是期望的 4 种。"""
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         for args, _ in self.SAMPLES:
-            r.tool_called("story_list", args)
+            r.tool_called("story", args)
         rendered = re.findall(r"查看列表（[^）]*）", stream.getvalue())
         assert rendered == [expected for _, expected in self.SAMPLES]
 
     def test_digest_line_shares_the_same_discrimination(self):
         """摘要与进度行同一真源 ⇒ 判别力不能只在其中一处成立。"""
         r = self._reporter()
-        digests = {r.tool_digest_line("story_list", args) for args, _ in self.SAMPLES}
+        digests = {r.tool_digest_line("story", args) for args, _ in self.SAMPLES}
         assert len(digests) == len(self.SAMPLES)
 
     def test_key_order_does_not_participate(self):
         """固定参数顺序：键序不参与呈现（含通用扫描的兜底分支）。"""
         r = self._reporter()
-        assert (r._arg_preview("story_list", {"status": "open", "verbose": True})
-                == r._arg_preview("story_list", {"verbose": True, "status": "open"}))
+        assert (r._arg_preview("story", {"action": "list", "status": "open", "verbose": True})
+                == r._arg_preview("story", {"action": "list", "verbose": True, "status": "open"}))
         assert (r._arg_preview("some_tool", {"bbb": "2", "aaa": "1"})
                 == r._arg_preview("some_tool", {"aaa": "1", "bbb": "2"}))
 
     def test_value_equal_to_default_is_omitted(self):
         """默认值省略：``verbose=false`` 与不传同形，``true`` 才出现。"""
         r = self._reporter()
-        absent = r._arg_preview("story_list", {"status": "open"})
-        assert r._arg_preview("story_list", {"status": "open", "verbose": False}) == absent
-        assert r._arg_preview("story_list", {"status": "open", "verbose": True}) != absent
+        absent = r._arg_preview("story", {"action": "list", "status": "open"})
+        assert r._arg_preview("story", {"action": "list", "status": "open", "verbose": False}) == absent
+        assert r._arg_preview("story", {"action": "list", "status": "open", "verbose": True}) != absent
 
     @pytest.mark.parametrize("args", [
-        {}, None, {"limit": 50}, {"limit": 50, "order_dir": "asc"}, {"status": ""},
+        {"action": "list"},
+        {"action": "list", "limit": 50},
+        {"action": "list", "limit": 50, "order_dir": "asc"},
+        {"action": "list", "status": ""},
     ])
     def test_missing_param_takes_template_default_never_zero_info(self, args):
         """``{status:所有}``：缺参/空值 ⇒ 默认值，**不得**回落成零信息文本。"""
-        text = self._reporter()._arg_preview("story_list", args)
+        text = self._reporter()._arg_preview("story", args)
         assert text == "查看列表（所有）", (args, text)
 
     def test_en_template_discriminates_too(self):
         r = self._reporter("en")
-        texts = {r._arg_preview("story_list", args) for args, _ in self.SAMPLES}
+        texts = {r._arg_preview("story", args) for args, _ in self.SAMPLES}
         assert len(texts) == len(self.SAMPLES), texts
-        assert r._arg_preview("story_list", {}) == "list stories (all)"
+        assert r._arg_preview("story", {"action": "list"}) == "list stories (all)"
 
     def test_rendered_text_stays_one_short_line(self):
         """反向约束：不铺原始 JSON、单行 ≤ 60 字（既有上限不变）。"""
@@ -1372,7 +1375,7 @@ class TestToolRowDiscriminability:
             {"status": {"a": 1}},          # dict 取值 ⇒ 友好摘要，不是 Python repr
             {"status": "x" * 200},         # 超长 ⇒ 截断
         ]:
-            text = r._arg_preview("story_list", args)
+            text = r._arg_preview("story", args)
             assert len(text) <= 60, text
             for ch in ("{", "}", "[", "]", "'"):
                 assert ch not in text, (args, text)
@@ -1382,23 +1385,23 @@ class TestToolRowDiscriminability:
         import logging
 
         with caplog.at_level(logging.WARNING):
-            self._reporter()._arg_preview("story_list", {"status": "open"})
+            self._reporter()._arg_preview("story", {"action": "list", "status": "open"})
         assert not [r for r in caplog.records if "tool.arg_label" in str(r.message)]
 
     def test_arg_label_locale_keys_exist_zh_en(self):
         lm_zh, lm_en = LocaleManager("zh"), LocaleManager("en")
-        assert lm_zh.t("tool.arg_label.story_list.verbose.true") == "含完整标题"
-        assert lm_en.t("tool.arg_label.story_list.verbose.true") == "full titles"
+        assert lm_zh.t("tool.arg_label.story.verbose.true") == "含完整标题"
+        assert lm_en.t("tool.arg_label.story.verbose.true") == "full titles"
         # 空标签 = 该取值即默认值 ⇒ 不显示（**登记为空**，不是缺键）
         for lm in (lm_zh, lm_en):
-            assert lm.t_or_none("tool.arg_label.story_list.verbose.false") == ""
-            assert lm.t_or_none("tool.arg_label.story_list.verbose.nope") is None
+            assert lm.t_or_none("tool.arg_label.story.verbose.false") == ""
+            assert lm.t_or_none("tool.arg_label.story.verbose.nope") is None
 
     def test_required_placeholder_still_falls_back(self):
-        """不回归：``{key}``（必填）缺参仍回落通用字段扫描（story_view 无 story_id）。"""
+        """不回归：``{key}``（必填）缺参仍回落通用字段扫描（story(action="view") 无 story_id）。"""
         r = self._reporter()
-        assert r._arg_preview("story_view", {}) == ""
-        assert r._arg_preview("story_view", {"query": "needle"}) == "needle"
+        assert r._arg_preview("story", {"action": "view"}) == ""
+        assert r._arg_preview("story", {"action": "view", "query": "needle"}) == "needle"
 
 
 # ═══════════════════════════════════════════════════════
@@ -1502,7 +1505,7 @@ class TestProcessToolActionLabelsIcons:
         """
         assert self.ICONS["poll"] == TOOL_ACTION_ICONS["skill"]["view"] == "👀"
         assert self.ICONS["log"] == TOOL_ACTION_ICONS["skill"]["view"] == "👀"
-        assert self.ICONS["list"] == TOOL_ICONS["kanban_list"] == "📋"
+        assert self.ICONS["list"] == TOOL_ICONS["story"] == "📋"
 
     def test_non_view_actions_fall_back_to_tool_icon(self, stream):
         """🔴 「非查看类动作必须回落工具图标」判据（替换旧的 ``test_new_icons_are_free``）。
@@ -2090,8 +2093,8 @@ class TestCompletionLineSuppressed:
             "framework_tool_event",
             lambda self, name, args=None, **kw: bool(seen.append(name)) or True,
         )
-        r.tool_done("story_create", {"entity": "story"}, result="created")
-        assert seen == ["story_create"], "框架事件必须先于「完成行不发」判定"
+        r.tool_done("story", {"action": "create", "entity": "story"}, result="created")
+        assert seen == ["story"], "框架事件必须先于「完成行不发」判定"
         assert a.sent == [] and a.edits == [], "事件走投递层，不产出进度行"
 
     def test_cli_reporter_keeps_completion_line(self, capsys):

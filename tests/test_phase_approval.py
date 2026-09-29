@@ -549,7 +549,7 @@ class TestCriterion6AClassUnchanged:
         assert _phase_status(story.phases[2].id) == "open"  # 下一阶段未被解锁
 
     def test_story_complete_blocked_while_awaiting(self, env, story):
-        """等待审批的阶段不算完成 → story_complete 依然被 L3 硬拦截."""
+        """等待审批的阶段不算完成 → story_flow(action="complete") 依然被 L3 硬拦截."""
         for i in range(2):
             t = flow_db.create_task(story.phase2.id, story.story_id, f"T{i}", i + 1, AGENT)
             flow_db.update_task_status(t.id, "done")

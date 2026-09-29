@@ -260,7 +260,7 @@ _INJECT_RULES: list[FlowRule] = [
 # run_feishu 不再手写平行集合。
 
 # 分析型 flow：只读分析、不自动建 Story，但裸 Story 选 Flow 时应可见
-#（与 coding Side B / story_create(flow=...) 绑定语义一致）。
+#（与 coding Side B / story(action='create', flow=...) 的绑定语义一致）。
 _ANALYSIS_SELECTOR_FLOWS = frozenset({"architecture-review-flow"})
 
 

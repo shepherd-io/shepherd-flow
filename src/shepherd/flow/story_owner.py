@@ -789,8 +789,8 @@ def refusal_payload(judge: Decision, *, hint: str = "") -> str:
     只说「拒绝」它就会换个参数再试（回声链里有一部分正是这种「被拒再改道」）——
     把**为什么**说清楚，它才知道这条路根本不存在（判据是**身份**，不是参数）。
 
-    放在这里而不是各工具自己拼：三处工具（``story_create`` / ``story_advance`` /
-    ``story_complete``）的拒绝必须是**同一个形状**，否则模型要学三套。
+    放在这里而不是各工具自己拼：三个调用点（``story`` 的 create 动作 / ``story_flow``
+    的 advance 与 complete 动作）的拒绝必须是**同一个形状**，否则模型要学三套。
     """
     return json.dumps({
         "error": "Ownership refused · 所有权闸拒绝",

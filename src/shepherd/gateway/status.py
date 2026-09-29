@@ -73,7 +73,7 @@ _SQL_FROM_RE = re.compile(r"\b(?:FROM|JOIN)\s+([a-z_][a-z0-9_]*)", re.IGNORECASE
 #   ``{key:默认值}``  —— 带默认值：缺参/空值 ⇒ 取默认值（**不得**回落成「查看列表」
 #                        这类零信息文本 —— 那等于不给人类判断依据）
 # 相邻的占位符构成一个**片段组**：按 ``_ARG_FRAGMENT_SEP`` 连接、空片段丢弃。
-# 一个模板可因此承载多个「有判别价值的参数」（如 story_list 的 status + verbose）。
+# 一个模板可因此承载多个「有判别价值的参数」（如 story(action="list") 的 status + verbose）。
 _TPL_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::([^{}]*))?\}")
 
 #: 片段组连接符（仅用于相邻占位符之间；全空 ⇒ 整组为空，不留悬空分隔符）
@@ -88,6 +88,13 @@ _GENERIC_ARG_KEYS = (
     "command", "path", "query", "content", "message", "title", "url", "pattern",
     "goal", "question", "task_id",
 )
+
+#: **结构类参数**（不参与通用字段扫描）· Structural args excluded from the scan.
+#: ``action`` 是动作模板的**选择器**，已经体现在 label + 动作模板里；回落扫描再
+#: 复述一遍只是噪音（``story(action="view")`` 缺 ``story_id`` 时应回落成空串，
+#: 而不是把 "view" 当成有信息量的预览）。合并工具（§3.4）后这条口径变得**必需**：
+#: 否则每个「模板缺必填参」的调用都会在工具行尾巴上多出一个动作名。
+_STRUCTURAL_ARG_KEYS: frozenset[str] = frozenset({"action"})
 
 
 def _arg_value_token(value: Any) -> str:
@@ -122,6 +129,9 @@ TOOL_ICONS: dict[str, str] = {
     "execute_code": "🐍",
     "db_query": "🗄️",
     "delegate_task": "🤝",
+    # 看板工具（**已实现 · 未接线**）：`src/shepherd/kanban/tools.py` 是为注册表
+    # 准备的（工具面已就绪），`core/loop.py` 尚未接线 ⇒ 模型当前看不到。
+    # 图标先登记：接线一落即可用，也避免下一个读代码的人当成僵尸删掉。
     "kanban_show": "📌",
     "kanban_list": "📋",
     "kanban_create": "➕",
@@ -131,25 +141,21 @@ TOOL_ICONS: dict[str, str] = {
     "kanban_heartbeat": "💓",
     "kanban_unblock": "🔓",
     "kanban_link": "🔗",
-    "story_create": "📋",
+    # ── story 家族（§3.4 合并 · 12 个逐动词工具 → 5 个）────────────────────
+    # 只登记**工具级**图标：动作级替换见下面的 TOOL_ACTION_ICONS（查看类例外）。
+    # story 沿用旧「需求集」的 📋（六动作共用，view 由动作图标换成 👀）；
+    # story_flow 用 🚦（「流程走到哪一步」）—— 全库空闲，无撞车。
+    "story": "📋",
+    "story_flow": "🚦",
     "story_delete": "🗑️",
-    "project_create": "🏗️",
-    "project_list": "📁",
-    "story_list": "📋",
-    "story_view": "👀",
-    "story_bind": "🔗",
-    "story_flow_bind": "🔗",
-    "story_phase": "📋",
-    "story_progress": "📋",
-    "story_advance": "📋",
-    "story_complete": "✅",
     "story_archive": "🗂️",
     "story_approval": "🔐",
+    "project_create": "🏗️",
+    "project_list": "📁",
     "todo": "📋",
     # 后加工具的图标（工具注册表 ↔ 图标表必须同增同减；覆盖由单测守护）
     "cron": "⏰",
     "list_flute_agents": "🎵",
-    "story_owner": "👑",
     "write_signal": "📡",
 }
 
@@ -172,6 +178,11 @@ TOOL_ACTION_ICONS: dict[str, dict[str, str]] = {
         "decide": "✅",
         "resume": "▶️",
         "list": "📋",
+    },
+    "story": {
+        # 六动作合并工具：只把「查看一条 Story」换成 👀（查看类例外），
+        # 其余动作（create / list / bind / flow_bind / owner）回落工具图标 📋。
+        "view": "👀",
     },
     "skill": {
         "view": "👀",
@@ -200,21 +211,20 @@ TOOL_ACTION_ICONS: dict[str, dict[str, str]] = {
 #   是 ⇒ 框架事件（:func:`is_persistent_change` 为真）
 #   否（失败 / 拒绝 / 未落持久对象）⇒ 工具进度灰字（保持轻量，不升级）
 FRAMEWORK_EVENT_TOOLS: tuple[str, ...] = (
-    "story_create",
+    "story",
+    "story_flow",
     "story_archive",
-    "story_complete",
-    "story_advance",
     "story_delete",
 )
 
-# 这批工具的框架事件**已由工具自身回调发出**（``tools/story_phase._notify`` →
+# 这批工具的框架事件**已由工具自身回调发出**（``tools/story_flow._notify`` →
 # 网关 ``_deliver_out(kind=framework_event)``）⇒ 状态层只做静默（不补发第二条）：
-#   · story_advance   成 / 败两分支都发（advanced / advance_rejected）
-#   · story_complete  仅成功分支发（completed）；拒绝分支无事件 ⇒ 不成事件
+#   · story_flow(action="advance")   成 / 败两分支都发（advanced / advance_rejected）
+#   · story_flow(action="complete")  仅成功分支发（completed）；拒绝分支无事件 ⇒ 不成事件
 #     （回落路径由适配器定：逐行输出型 CLI／journald 仍打印完成行；
 #      飞书按方案 B 不发非 force 完成行 —— 拒绝理由由 Agent 回复正文承载）
 FRAMEWORK_EVENT_CALLBACK_TOOLS: frozenset[str] = frozenset(
-    {"story_advance", "story_complete"}
+    {"story_flow"}
 )
 
 #: 各工具的「持久变更」信号 · Persistent-change signals per tool.
@@ -222,15 +232,20 @@ FRAMEWORK_EVENT_CALLBACK_TOOLS: frozenset[str] = frozenset(
 #: （回落路径由适配器定：逐行输出型照打印完成行；飞书不发非 force 完成行）。
 #: 值里的候选用 ``==`` 比较（``True`` 不算命中字符串，反之亦然）。
 _PERSISTENT_CHANGE_SIGNALS: dict[str, tuple[tuple[str, tuple[Any, ...]], ...]] = {
-    # story_create 只认**建 Story**：建 phase / task 属结构细化（过程性、高频），
+    # story(action="create") 只认**建 Story**：建 phase / task 属结构细化（过程性、高频），
     # 把过程信息也做醒目 = 噪音²，反而淹没真事件 ⇒ 不成事件（故不成醒目事件）。
     # 回落路径由适配器定：逐行输出型 CLI／journald 仍打印该调用；
     # 飞书按方案 B 不发非 force 完成行 ⇒ 结构细化在飞书侧静默（有意接受）。
-    "story_create": (("created", ("story",)),),
+    #
+    # ⚠️ 信号判据是**结果字段级**（不是动作级）：合并后 ``story`` 承载六个动作，
+    #    只有 create-建-Story 的返回值带 ``created="story"`` ⇒ 其余动作
+    #    （list / view / bind / flow_bind / owner）自然不命中、不升级成事件。
+    #    ``story_flow`` 同理：progress 的返回值不含 advanced/completed ⇒ 不命中。
+    #    ⇒ 合并**没有**放宽「谁算持久变更」这条口径（判据逐条对齐旧九兄弟）。
+    "story": (("created", ("story",)),),
     "story_archive": (("status", ("archived", "reopened")),),
     "story_delete": (("status", ("deleted",)),),
-    "story_advance": (("advanced", (True,)),),
-    "story_complete": (("completed", (True,)),),
+    "story_flow": (("advanced", (True,)), ("completed", (True,))),
 }
 
 
@@ -275,12 +290,20 @@ def callback_notified(tool_name: str, data: dict | None) -> bool:
     """
     if not isinstance(data, dict):
         return False
-    if tool_name == "story_advance":
-        # ``story_phase._notify``：advanced（含 all_done）/ advance_rejected 两分支都发
-        return data.get("advanced") is not None or data.get("rejected") is True
-    if tool_name == "story_complete":
-        # 仅成功分支发（completed）；rejected 无事件 ⇒ 回落进度行（拒绝要看得见）
-        return data.get("completed") is True
+    if tool_name == "story_flow":
+        # ``story_flow._notify``：advance 成 / 败两分支都发
+        #   （advanced（含 all_done） / advance_rejected）；complete 仅成功分支发
+        #   （completed）—— complete 的**硬拒绝**不发事件 ⇒ 回落进度行（拒绝要看得见）。
+        # ⚠️ 合并后同一工具三个动作共用一个判据，判据必须**逐条对齐旧九兄弟**：
+        #    · progress 的返回值不含 advanced / completed ⇒ 自然不命中；
+        #    · advance 的拒绝与 complete 的拒绝都带 ``rejected: True``，靠
+        #      ``hard_reject``（只有 complete 的拒绝有）把两者分开 ——
+        #      否则 complete 的拒绝会被误判成「已发过事件」而静默丢失 ❌ 行。
+        if data.get("completed") is True:
+            return True
+        if data.get("advanced") is not None:
+            return True
+        return data.get("rejected") is True and data.get("hard_reject") is not True
     return False
 
 
@@ -515,12 +538,12 @@ class StatusReporter(ABC):
                     return rendered
         # 2. Generic field scan (original logic) — friendly preview for list/dict
         for key in _GENERIC_ARG_KEYS:
-            if key in args:
+            if key in args and key not in _STRUCTURAL_ARG_KEYS:
                 return self._preview_value(args[key])
         # Fallback: one representative key-value pair. **键序不参与呈现**（设计
         # §2.8.3）⇒ 按字典序取首个键，而不是 ``next(iter(args))``：同一组参数
         # 换个键序必须渲染出同一行文字。
-        for first_key in sorted(args):
+        for first_key in sorted(k for k in args if k not in _STRUCTURAL_ARG_KEYS):
             return self._preview_value(args[first_key])
         return ""
 
@@ -528,7 +551,7 @@ class StatusReporter(ABC):
         """渲染动作模板；模板**真的缺必填参数**（KeyError）时返回 ``None``。
 
         调用方据此回落通用字段扫描 —— 「缺参回落」是模板的既有语义（如
-        ``story_create`` 创建场景没有 story_id），不能静默渲染成半截文字。
+        ``story(action="create")`` 创建场景没有 story_id），不能静默渲染成半截文字。
 
         Returns:
             渲染并截断到 60 字的文本；或 ``None``（模板需要缺失的必填参数）。
@@ -746,7 +769,7 @@ class StatusReporter(ABC):
         全部取自 ``locales``（运行时单语言，禁止代码内硬编码双语）；未登记文案
         ⇒ ``None``（调用方回落进度行，绝不因缺文案丢事件内容）。
         """
-        if tool_name == "story_create":
+        if tool_name == "story":
             flow = data.get("flow") or ""
             flow_line = (
                 self.locales.t(
@@ -791,14 +814,14 @@ class StatusReporter(ABC):
     def _result_preview(self, tool_name: str, result: str) -> str:
         """Build a short result preview for the done line.
 
-        JSON 输出解析后提取关键字段（错误 / story_advance 的 advanced·rejected /
-        story_complete 的 completed·rejected / 通用 status），普通文本走 30 字符截断。
-        JSON outputs are parsed to extract key fields (errors, story_advance
-        advanced/rejected, story_complete completed/rejected, generic status);
+        JSON 输出解析后提取关键字段（错误 / story_flow 的 advanced·rejected·
+        completed·rejected·checkpoint status / 通用 status），普通文本走 30 字符截断。
+        JSON outputs are parsed to extract key fields (errors, story_flow
+        advanced/rejected/completed/checkpoint status, generic status);
         plain text falls back to 30-char truncation.
 
         Args:
-            tool_name: Tool name (drives story-specific extraction).
+            tool_name: Tool name (drives story-family extraction).
             result: Raw tool output string.
 
         Returns:
@@ -843,8 +866,10 @@ class StatusReporter(ABC):
             if len(err) > 40:
                 err = err[:37] + "..."
             return f"⚠️ {err}"
-        # 2. story_advance: advanced / rejected
-        if tool_name == "story_advance":
+        # 2. story_flow(action="advance"): advanced / rejected
+        #    合并后 advance / complete / progress 三动作共用一个分支 ——
+        #    判据是**结果字段**（三个动作的返回字段互不重叠）⇒ 行为与旧三工具逐条等价。
+        if tool_name == "story_flow":
             if data.get("advanced") is True:
                 to_phase = data.get("to_phase") or {}
                 if isinstance(to_phase, dict) and to_phase.get("title"):
@@ -854,8 +879,7 @@ class StatusReporter(ABC):
                 return "❌ " + self._clip(str(data.get("reason", "rejected")), 40)
             if data.get("advanced") is False:
                 return "❌ not advanced"
-        # 3. story_complete: completed / rejected
-        if tool_name == "story_complete":
+            # 3. story_flow(action="complete"): completed / rejected
             if data.get("completed") is True:
                 title = data.get("story_title")
                 if title:
@@ -863,8 +887,7 @@ class StatusReporter(ABC):
                 return "✓ completed"
             if data.get("rejected") is True:
                 return "❌ " + self._clip(str(data.get("reason", "rejected")), 40)
-        # 4. story_progress: checkpoint status
-        if tool_name == "story_progress":
+            # 4. story_flow(action="progress"): checkpoint status
             cs = data.get("checkpoint_status")
             if cs:
                 return f"✓ {cs}"

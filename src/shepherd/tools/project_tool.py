@@ -78,7 +78,7 @@ def set_project_context(chat_id: str, agent_profile: str) -> None:
 def _caller() -> str:
     """当前调用者 profile · Caller profile id（身份取自框架，**不取**工具参数）.
 
-    与 ``story_create`` / ``story_flow_bind`` 同款：审计里的发起方必须**可核对**，
+    与 ``story`` 工具（create / flow_bind 动作）同款：审计里的发起方必须**可核对**，
     而不是模型自述。身份不可得 ⇒ 留空（审计侧体现），不阻断申请。
     """
     try:
@@ -397,7 +397,7 @@ PROJECT_CREATE_TOOL_DEF: dict[str, Any] = {
         "创建「项目」（业务范围的声明）· Create a project (a business-scope declaration).\\n"
         "🔴 **本工具需人类授权**：调用后通过审批引擎发送飞书授权卡并等待用户确认，"
         "未批准（含拒绝 / 超时 / 无审批通道）**不创建任何东西**。\\n"
-        "项目建好后 `story_create(project=\"<name>\")` 即可把 Story 绑到该范围。\\n"
+        "项目建好后 `story(action='create', project=\"<name>\")` 即可把 Story 绑到该范围。\\n"
         "参数：name（项目名，全局唯一，调用方按名引用）/ description（可选）/ "
         "paths（**必须至少一条**，绝对路径；**第一条 = primary**，其余 secondary）"
         "—— 路径为空 ⇒ 明确报错，不建空项目。\\n"
@@ -437,7 +437,7 @@ PROJECT_LIST_TOOL_DEF: dict[str, Any] = {
     "description": (
         "列出全部「项目」及其路径 · List projects and their paths (read-only).\\n"
         "只读、无需授权 —— 用来确认「有哪些项目 / 项目在哪些路径上」，"
-        "结果可直接用于 story_create(project=...) 与路径类工具的作用域。"
+        "结果可直接用于 story(action='create', project=...) 与路径类工具的作用域。"
     ),
     "input_schema": {"type": "object", "properties": {}},
     "handler": list_handler,

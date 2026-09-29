@@ -1,14 +1,14 @@
-"""Title/Content 分离 + story_list 增强测试。
+"""Title/Content 分离 + story(action="list") 增强测试。
 
-Title/Content 分离（创建时约束）— story_create 摘要约束 +
-content 落库 + story_list 增强。
+Title/Content 分离（创建时约束）— story(action="create") 摘要约束 +
+content 落库 + story(action="list") 增强。
 
 覆盖:
 - 迁移：flow_stories 有 content 列；旧表（无 content 列）ensure_schema 后补列
 - db 层：create_story(title=摘要, content=正文) 分开落库；list_stories 排序/总数/不含 content
-- story_create 工具：title 超长截断 + 提示、content 落库、摘要约束
-- story_list 工具：order_by/order_dir 排序、title 截断 40、总数提示、无 content
-- story_view 工具：返回 content
+- story(action="create") 工具：title 超长截断 + 提示、content 落库、摘要约束
+- story(action="list") 工具：order_by/order_dir 排序、title 截断 40、总数提示、无 content
+- story(action="view") 工具：返回 content
 - 自动创建分流：_ensure_story 交给统一触发源的数据（来源/回程随 Story 落库）
 """
 
@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 import src.shepherd.flow.db as flow_db
-from src.shepherd.tools import story_create, story_list, story_view
+from src.shepherd.tools import story as story_tool
 
 
 # ── helpers ─────────────────────────────────────
@@ -229,13 +229,13 @@ class TestDbLayer:
         assert len(stories) == 1
 
 
-# ── story_create 工具 · Tool layer ───────────────
+# ── story(action="create") · Tool layer ─────────
 
 class TestStoryCreateTool:
     def test_title_overlong_truncated_with_hint(self, flow_env):
         """title 超 50 字 → 截断 + title_truncated 提示（LLM 应提炼）。"""
         long_title = "这是一个超长的需求标题" * 8  # > 50 字
-        out = json.loads(_run(story_create.handler(
+        out = json.loads(_run(story_tool.handler("create", 
             entity="story", title=long_title, content="完整需求正文在这里",
         )))
         assert out["created"] == "story"
@@ -249,7 +249,7 @@ class TestStoryCreateTool:
 
     def test_title_within_limit_no_truncation(self, flow_env):
         """title ≤50 不截断、无 title_truncated 标记。"""
-        out = json.loads(_run(story_create.handler(
+        out = json.loads(_run(story_tool.handler("create", 
             entity="story", title="一句话需求摘要", content="正文",
         )))
         assert "title_truncated" not in out
@@ -257,38 +257,38 @@ class TestStoryCreateTool:
 
     def test_content_optional(self, flow_env):
         """content 可选：不传时 result 无 content 字段、DB content 为空。"""
-        out = json.loads(_run(story_create.handler(entity="story", title="只有摘要")))
+        out = json.loads(_run(story_tool.handler("create", entity="story", title="只有摘要")))
         assert "content" not in out
         s = flow_db.get_story(out["id"])
         assert s.content == ""
 
     def test_phase_task_creation_unchanged(self, flow_env):
         """phase/task 创建不受 content 参数影响。"""
-        story_out = json.loads(_run(story_create.handler(entity="story", title="需求")))
-        phase_out = json.loads(_run(story_create.handler(
+        story_out = json.loads(_run(story_tool.handler("create", entity="story", title="需求")))
+        phase_out = json.loads(_run(story_tool.handler("create", 
             entity="phase", title="阶段一", story_id=story_out["id"],
         )))
         assert phase_out["created"] == "phase"
-        task_out = json.loads(_run(story_create.handler(
+        task_out = json.loads(_run(story_tool.handler("create", 
             entity="task", title="任务一", story_id=story_out["id"], phase_id=phase_out["id"],
         )))
         assert task_out["created"] == "task"
 
     def test_schema_declares_summary_constraint(self):
         """schema 描述明确 title=摘要、content=完整需求。"""
-        assert "一句话摘要" in story_create.STORY_CREATE_TOOL_DEF["input_schema"]["properties"]["title"]["description"]
-        assert "content" in story_create.STORY_CREATE_TOOL_DEF["input_schema"]["properties"]
-        assert "50" in story_create.STORY_CREATE_TOOL_DEF["input_schema"]["properties"]["title"]["description"]
+        assert "一句话摘要" in story_tool.STORY_TOOL_DEF["input_schema"]["properties"]["title"]["description"]
+        assert "content" in story_tool.STORY_TOOL_DEF["input_schema"]["properties"]
+        assert "50" in story_tool.STORY_TOOL_DEF["input_schema"]["properties"]["title"]["description"]
 
 
-# ── story_list 工具 · Tool layer ─────────────────
+# ── story(action="list") · Tool layer ───────────
 
 class TestStoryListTool:
     def test_compact_output_truncates_title_no_content(self, flow_env):
         """精简模式：title 截断 40、无 content 字段、总数提示。"""
         _create(flow_env, "A" * 60, status="open")
         _create(flow_env, "B", status="done")
-        out = json.loads(_run(story_list.handler(limit=1)))
+        out = json.loads(_run(story_tool.handler("list", limit=1)))
         assert out["count"] == 2
         assert out["hint"] == "共 2 条，仅显示前 1 条"
         assert len(out["stories"]) == 1
@@ -299,7 +299,7 @@ class TestStoryListTool:
     def test_verbose_returns_full_title(self, flow_env):
         """verbose=true → 完整 title。"""
         _create(flow_env, "B" * 60, status="open")
-        out = json.loads(_run(story_list.handler(verbose=True)))
+        out = json.loads(_run(story_tool.handler("list", verbose=True)))
         assert len(out["stories"][0]["title"]) == 60
         assert out["stories"][0]["title_truncated"] is False
 
@@ -307,39 +307,39 @@ class TestStoryListTool:
         """order_by=created_at + order_dir=asc → 最老的在前。"""
         _create(flow_env, "Z", status="open", created_at="2026-08-24 10:00:00")
         _create(flow_env, "A", status="open", created_at="2026-08-24 11:00:00")
-        out = json.loads(_run(story_list.handler(order_by="created_at", order_dir="asc")))
+        out = json.loads(_run(story_tool.handler("list", order_by="created_at", order_dir="asc")))
         assert [s["title"] for s in out["stories"]] == ["Z", "A"]
 
     def test_order_dir_desc_default(self, flow_env):
         """默认 order_dir=desc（updated_at desc）。"""
         _create(flow_env, "X", status="open", created_at="2026-08-24 10:00:00")
         _create(flow_env, "Y", status="open", created_at="2026-08-24 11:00:00")
-        out = json.loads(_run(story_list.handler()))
+        out = json.loads(_run(story_tool.handler("list", )))
         assert [s["title"] for s in out["stories"]] == ["Y", "X"]
 
     def test_status_filter_and_count(self, flow_env):
         """status 过滤 + count 总数。"""
         _create(flow_env, "A", status="open")
         _create(flow_env, "B", status="done")
-        out = json.loads(_run(story_list.handler(status="done")))
+        out = json.loads(_run(story_tool.handler("list", status="done")))
         assert out["count"] == 1
         assert [s["title"] for s in out["stories"]] == ["B"]
 
 
-# ── story_view 工具 · Tool layer ─────────────────
+# ── story(action="view") · Tool layer ───────────
 
 class TestStoryViewTool:
     def test_view_returns_content(self, flow_env):
-        """story_view 完整返回 title + content。"""
+        """story(action="view") 完整返回 title + content。"""
         s = flow_db.create_story(title="需求摘要", content="完整需求正文")
-        out = json.loads(_run(story_view.handler(story_id=s.id)))
+        out = json.loads(_run(story_tool.handler("view", story_id=s.id)))
         assert out["title"] == "需求摘要"
         assert out["content"] == "完整需求正文"
 
     def test_view_content_empty_ok(self, flow_env):
         """content 为空 → 返回空串不报错。"""
         s = flow_db.create_story(title="只有摘要")
-        out = json.loads(_run(story_view.handler(story_id=s.id)))
+        out = json.loads(_run(story_tool.handler("view", story_id=s.id)))
         assert out["content"] == ""
 
 

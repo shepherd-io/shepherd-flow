@@ -125,6 +125,12 @@ Agent 通过工具与看板交互：
 | 解除阻塞 | 人工/上游将阻塞任务放回可派发 |
 | 链接依赖 | 建立任务间依赖边（父→子） |
 
+**状态**：工具面**实现已就绪**（`src/shepherd/kanban/tools.py`，随 `data.py` / `dispatcher.py` /
+`worker.py` 共 1060 行，`tests/test_kanban.py` 540 行）；**注册接线未做** ——
+`core/loop.py` 的注册表里没有 `kanban_*` ⇒ 模型当前看不到、调不到。
+因此 `locales/{zh,en}.yaml` 与 `status.py` 里为这九个工具备好的文案 / 图标登记属
+「**已实现 · 未接线**」，**不是残留**，接线前不要清理。
+
 **权限**：读取类工具对所有 profile 开放；创建/完成/阻塞等写入类工具限定为具备协作职责的 profile。
 
 ---

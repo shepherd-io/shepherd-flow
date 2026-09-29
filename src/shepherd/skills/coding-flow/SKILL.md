@@ -103,7 +103,7 @@ compatibility: "Requires search/read/write/patch/terminal/todo tools"
   - 1.2 用 search_files（≥2 次）+ read_file（≥3 次）研究现有代码
   - 1.3 整理需求上下文（领域词汇 + 模块关系 + 约束条件 + 关键决策）
   - 1.4 向用户汇报理解并等待确认
-- **检查点**：用户确认了理解。调用 `story_progress` 工具记录进度 {progress: 20, phase: "Phase 1: 对齐完成", summary: "需求上下文全文（领域词汇+模块关系+约束+关键决策）"}。同时 write_file 到 `{workspace}/.story-{story_id}-context.md` 作为人类可读副本。 ✅
+- **检查点**：用户确认了理解。调用 `story_flow(action='progress')` 记录进度 {progress: 20, phase: "Phase 1: 对齐完成", summary: "需求上下文全文（领域词汇+模块关系+约束+关键决策）"}。同时 write_file 到 `{workspace}/.story-{story_id}-context.md` 作为人类可读副本。 ✅
 - **异常**：
   - 用户回答不完整 → 继续追问直到信息足够
   - 代码路径不清楚 → 扩大 search_files 范围，多读几个文件
@@ -112,7 +112,7 @@ compatibility: "Requires search/read/write/patch/terminal/todo tools"
 - **动作**：基于需求单中已注入的需求上下文 → 写 PRD → 用户审阅
 - **输入**：上下文中的【📋 需求单】块（已含需求上下文）+ 对话上下文
 - **输出**：`prd/{feature}.md`（目标+模块列表+≥3 验收标准+测试计划+最多 3 项风险，人类可读副本）
-- **检查点**：PRD 包含 ≥3 条可测试的验收标准 + 用户审阅通过 + 调用 `story_progress` {progress: 40, phase: "Phase 2: PRD 完成"} ✅
+- **检查点**：PRD 包含 ≥3 条可测试的验收标准 + 用户审阅通过 + 调用 `story_flow(action='progress')` {progress: 40, phase: "Phase 2: PRD 完成"} ✅
 - **异常**：
   - 验收标准不可测试 → 改写为可测试的
   - 用户对 PRD 有异议 → 修改后重新提交审阅
@@ -142,7 +142,7 @@ compatibility: "Requires search/read/write/patch/terminal/todo tools"
 - **动作**：全量测试 → 一致性检查（TODO/FIXME/HACK）→ 语法检查 → 查重预检（若改动了 src，跑 `npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3`）→ 写交接文档 → 标记完成
 - **输入**：所有切片的代码改动 + 测试结果
 - **输出**：`handoff/{feature}.md`（改动清单 + 验证结果 + 遗留风险 + 后续建议）
-- **检查点**：全量测试 PASS + 所有 todo completed + 交接文档已写入 + 调用 `story_progress` {progress: 100, phase: "Phase 5: 交付完成"} ✅
+- **检查点**：全量测试 PASS + 所有 todo completed + 交接文档已写入 + 调用 `story_flow(action='progress')` {progress: 100, phase: "Phase 5: 交付完成"} ✅
 - **异常**：
   - 全量测试不通过 → 回到 Phase 4 修复
   - 发现遗留 TODO/FIXME → 判断是否需要处理；需要的话回 Phase 4

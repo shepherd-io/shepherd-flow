@@ -161,8 +161,8 @@ class TestPathToolActionKeys:
     def test_story_action_keys_untouched(self):
         """不回归：既有 story_* action 模板逐字不变."""
         assert LocaleManager("zh").t("tool.action.story_archive") == "归档 {story_id}"
-        assert LocaleManager("zh").t("tool.action.story_create") == "创建 {title}"
-        assert LocaleManager("en").t("tool.action.story_complete") == "complete {story_id}"
+        assert LocaleManager("zh").t("tool.action.story.create") == "创建 {title}"
+        assert LocaleManager("en").t("tool.action.story_flow.complete") == "complete {story_id}"
 
 
 # ═══════════════════════════════════════════════════════

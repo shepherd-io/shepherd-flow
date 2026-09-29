@@ -64,7 +64,7 @@ class FlowBug:
 
 @dataclass
 class ProgressReport:
-    """Result of a story_progress call."""
+    """Result of a story_flow(action='progress') call."""
     report_id: str
     story_id: str
     task_id: str

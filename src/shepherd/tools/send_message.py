@@ -341,7 +341,7 @@ def _authority_refusal(effective_type: str, story_id: str) -> str:
     ⇒ 这就是回声链的**入口**：每轮开新 conv ⇒ 每轮的分身都是新的 ⇒
       「单会话回合数」永远达不到上限（设计 §L3 关键修正）。
 
-    两条判据（与 ``story_create`` 同一套，不另立口径）:
+    两条判据（与 ``story`` 的 create 动作同一套，不另立口径）:
 
       ① **分身无创建权 / 无开新会话权** —— 它只能回「派给它活的那一方」
       ② **非所有者无派发权** —— 带 ``story_id`` 时按该 Story 的所有者判

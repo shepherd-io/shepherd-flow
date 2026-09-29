@@ -66,7 +66,7 @@ class TestCreateFlowParse:
     def test_step1_contains_experiment_hint(self):
         """Step 1 含「试验提示」：建议先手动 Phase/Task 验证想法。"""
         content = (SKILLS_DIR / "create-flow" / "SKILL.md").read_text(encoding="utf-8")
-        assert "story_create(entity='phase'/'task')" in content
+        assert "story(action='create', entity='phase'/'task')" in content
         assert "试验" in content
 
 

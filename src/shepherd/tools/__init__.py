@@ -19,13 +19,12 @@ from .todo_tool import todo_tool, reset_store as todo_reset
 from .db_query import db_query_tool
 
 # ── Story 工具 · Story tools ──
-from .story_create import STORY_CREATE_TOOL_DEF
-from .story_phase import STORY_ADVANCE_TOOL_DEF, STORY_COMPLETE_TOOL_DEF
-from .story_progress import STORY_PROGRESS_TOOL_DEF
-from .story_list import STORY_LIST_TOOL_DEF
-from .story_view import STORY_VIEW_TOOL_DEF
-from .story_bind import STORY_BIND_TOOL_DEF, set_bind_callbacks
-from .story_flow_bind import STORY_FLOW_BIND_TOOL_DEF, set_locale as story_flow_bind_set_locale
+# ``story``：单工具六动作（create / list / view / bind / flow_bind / owner）——
+# §3.4 判据 4 合并（同一对象、同风险、动作数 ≤ 8）。旧六兄弟不留别名。
+from .story import STORY_TOOL_DEF, set_bind_callbacks, set_locale as story_set_locale
+# ``story_flow``：单工具三动作（progress / advance / complete）——
+# 「推动需求前进」与「需求本身」是两个概念（判据 5），故不并进 ``story``。
+from .story_flow import STORY_FLOW_TOOL_DEF, set_advance_callbacks
 from .story_approval import STORY_APPROVAL_TOOL_DEF, set_locale as story_approval_set_locale
 from .story_delete import STORY_DELETE_TOOL_DEF, set_approval_deps, set_delete_context
 from .story_archive import (
@@ -34,11 +33,6 @@ from .story_archive import (
     set_bind_context as story_archive_set_bind_context,
     set_locale as story_archive_set_locale,
 )
-# ➕ Story 所有者（P0 · 设计 §L2.5）：查看 / 转让
-# ⚠️ 文件名 ``story_ownership`` 而不是 ``story_owner``：避免与
-#    ``shepherd.flow.story_owner``（判定模块）同名产生的**导入歧义**
-#    （同名模块会互相遮蔽 —— 本仓已有「import 到工具 dict 而不是模块」的先例坑）。
-from .story_ownership import STORY_OWNER_TOOL_DEF
 
 from .list_flute_agents import LIST_FLUTE_AGENTS_TOOL_DEF
 from .cron_tool import CRON_TOOL_DEF, set_locale as cron_set_locale
@@ -61,15 +55,12 @@ __all__ = [
     "web_search",
     "write_file", "write_signal", "write_signal_set_backend", "patch_tool",
     "todo_tool", "todo_reset", "db_query_tool",
-    "STORY_CREATE_TOOL_DEF", "STORY_ADVANCE_TOOL_DEF", "STORY_COMPLETE_TOOL_DEF",
-    "STORY_PROGRESS_TOOL_DEF", "STORY_LIST_TOOL_DEF", "STORY_VIEW_TOOL_DEF",
-    "STORY_BIND_TOOL_DEF", "set_bind_callbacks",
-    "STORY_FLOW_BIND_TOOL_DEF", "story_flow_bind_set_locale",
+    "STORY_TOOL_DEF", "set_bind_callbacks", "story_set_locale",
+    "STORY_FLOW_TOOL_DEF", "set_advance_callbacks",
     "STORY_DELETE_TOOL_DEF", "set_approval_deps", "set_delete_context",
     "STORY_APPROVAL_TOOL_DEF", "story_approval_set_locale",
     "STORY_ARCHIVE_TOOL_DEF", "set_archive_callbacks",
     "story_archive_set_bind_context", "story_archive_set_locale",
-    "STORY_OWNER_TOOL_DEF",
     "LIST_FLUTE_AGENTS_TOOL_DEF",
     "CRON_TOOL_DEF", "cron_set_locale",
     "SKILL_TOOL_DEF",

@@ -30,8 +30,7 @@ from shepherd.flow import db as flow_db                      # noqa: E402
 from shepherd.flow import story_owner as O                   # noqa: E402
 from shepherd.gateway import outbound_identity as OI         # noqa: E402
 from shepherd.gateway import storm_fuse as SF                # noqa: E402
-from shepherd.tools import story_create as story_create_tool  # noqa: E402
-from shepherd.tools import story_phase as story_phase_tool   # noqa: E402
+from shepherd.tools import story as story_tool  # noqa: E402
 from shepherd.tools.send_message import _authority_refusal   # noqa: E402
 
 FLOW_DB = TMP / "flow.db"
@@ -132,8 +131,8 @@ def main() -> int:
     as_incarnation()
     before = story_count()
     say(f"{SQ} 当前分身身份：host={OI.owner()} / by={OI.by()}")
-    payload = json.loads(json_asdict(story_create_tool, entity="story", title="分身自己开的新活"))
-    say(f"{SQ} story_create(entity='story') 回话原文：")
+    payload = json.loads(json_asdict(story_tool, action="create", entity="story", title="分身自己开的新活"))
+    say(f"{SQ} story(action='create') 回话原文：")
     say(json.dumps(payload, ensure_ascii=False, indent=2))
     say(f"{SQ} 库中 Story 数：{before} → {story_count()}（**没有新 Story**）")
     for msg_type in ("task", "request", "query"):
@@ -220,7 +219,7 @@ def main() -> int:
         f"human_only_transfer ＋ gateway.storm_fuse.enabled）⇒ 可单独摘除")
     say(f"{SQ} 既有对外行为（人类消息 / 分身回复 / 飞书投递 / 定时结论）本卡**未改动**：")
     say("    · 出站消息形态与路由：未触碰投递层（DeliveryEngine / 适配器零改动）")
-    say("    · 工具签名与返回值：story_create / story_advance / story_complete 仅**新增**"
+    say("    · 工具签名与返回值：story(action='create') / story_flow(action='advance'|'complete') 仅**新增**"
         "前置闸，放行路径返回原样")
     say("    · 全量回归测试见下方「测试结果」")
 
@@ -233,7 +232,7 @@ def main() -> int:
 
 
 def json_asdict(tool_mod, **kwargs) -> str:
-    """``story_create.handler`` 是 async 的 —— 同步取证脚本里用一次性事件循环跑它."""
+    """``story(action="create")`` 的 handler 是 async 的 —— 同步取证脚本里用一次性事件循环跑它."""
     import asyncio
 
     return asyncio.run(tool_mod.handler(**kwargs))

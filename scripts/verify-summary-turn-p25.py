@@ -50,10 +50,37 @@ WAKE = {
 }
 
 _OK: list[bool] = []
+_RESULTS: list[tuple[str, bool]] = []
+
+#: **已知先天失败**（本卡只做「登记」，不是「完成」）· Known pre-existing failures.
+#:
+#: 下面这 4 项在**基线树**（本卡开工时的 HEAD ``26467e9``）上逐字同红 ——
+#: 实测：在基线树上跑**基线版**本脚本 ⇒ ``30/34``，失败集合与工作区逐条相同
+#: （工作区 ``31/35``，多出的 1 项是新增用例）。
+#:
+#: ⚠️ 根因**不在 story 合并**，而在更早落地的「对外发送的边界」规则
+#: （设计 ``docs/design/story-authority.md`` 第六节）：本脚本这几项把
+#: ``send_message`` 发往 ``peer-a``（**其他智能体**），而汇总回合按设计
+#: **只面向人类汇报** ⇒ 不论 ``story_id`` 绑得对不对，先被 outbound 判据拒掉
+#: （拒绝原文见运行输出：``the destination channel ... cannot be determined`` /
+#: ``addressed to ANOTHER AGENT``）。
+#:
+#: 因此本卡**不改这 4 项的断言方向** —— 把「放行」改成「预期拒绝」等于把
+#: 真实能力的收窄**固化成「设计」**。恢复 / 改写归属：动作级策略（工具 × 动作）
+#: 另卡 ``TASK-0006``。本卡新增的 ``story_flow`` 收窄已单列（见 ④-a2 / ④-a3），
+#: 与这 4 项不是同一件事。
+_KNOWN_PREEXISTING: tuple[str, ...] = (
+    "④ 调度类（绑定自己拥有的已有 Story）⇒ **放行到 handler**",
+    "④ 不带 story_id ⇒ 拒（且**没**走到 handler）",
+    "④ 别人的 Story ⇒ 拒（派发权只随所有权）",
+    "④ 不存在的 Story ⇒ 拒",
+)
 
 
 def check(label: str, ok: bool, detail: str = "") -> None:
-    _OK.append(bool(ok))
+    ok = bool(ok)
+    _OK.append(ok)
+    _RESULTS.append((label, ok))
     mark = "✅" if ok else "❌"
     print(f"  {mark} {label}" + (f" — {detail}" if detail else ""))
 
@@ -319,6 +346,9 @@ stubbed = _with_stub_handler(registry, "send_message", sent)
 registry.set_policy(SM.policy_if_active(agent=HOST, wake=urge["policy_wake"]))
 
 # ④-a 绑定「已有的、自己拥有的」Story ⇒ 放行（走到 handler）
+#      ⚠️ 已知先天失败（见 _KNOWN_PREEXISTING）：`peer-a` 是**其他智能体**，
+#      汇总回合按「对外发送的边界」只面向人类 ⇒ 先被 outbound 判据拒掉。
+#      基线树上逐字同红 ⇒ 非本卡引入；**不改断言方向**（登记，非完成）。
 asyncio.run(registry.execute("send_message", {
     "target": "peer-a", "message": "请继续推进第 2 阶段", "story_id": mine,
 }))
@@ -326,16 +356,32 @@ check("④ 调度类（绑定自己拥有的已有 Story）⇒ **放行到 handl
       bool(sent) and sent[-1]["params"].get("story_id") == mine,
       f"handler 收到: {json.dumps(sent[-1]['params'], ensure_ascii=False) if sent else '∅'}")
 
-# ④-a2 调度类不止 send_message：story_advance（推进）也必须**真能走到 handler**
+# ④-a2 契约变更（§3.4 合并）：``story_flow`` 承载 progress / advance / complete 三动作
+#      ⇒ 名字级 fail-closed 白名单无法只放行一部分 ⇒ **整条工具**在汇总回合内被收窄。
+#      （调用级判据 ``dispatch_binding`` 本体仍在位 —— 见下面的 ④-a3 与
+#       tests/test_summary_turn.py::test_dispatch_binding_* ；至于 ④-b / ④-c / ④-d
+#       那三条 send_message 用例，走的是「对外发送的边界」判据，属**已知先天失败**
+#       （见 _KNOWN_PREEXISTING），与本卡的 story_flow 收窄不是同一件事。）
 adv_sent: list = []
-if _with_stub_handler(registry, "story_advance", adv_sent):
-    asyncio.run(registry.execute("story_advance", {"story_id": mine}))
-    check("④ 调度类 story_advance（绑定自有的已有 Story）⇒ 放行到 handler",
-          bool(adv_sent) and adv_sent[-1]["params"].get("story_id") == mine,
-          f"handler 收到: {json.dumps(adv_sent[-1]['params'], ensure_ascii=False)}"
-          if adv_sent else "handler 没被调用")
+if _with_stub_handler(registry, "story_flow", adv_sent):
+    adv_out = asyncio.run(registry.execute("story_flow", {"action": "advance", "story_id": mine}))
+    check("④ 合并后 story_flow 整条工具被收窄（fail-closed，不走到 handler）",
+          "⛔" in adv_out and not adv_sent,
+          f"回话: {adv_out[:120]}")
+else:
+    show("④ story_flow 未注册（跳过）", "")
+
+# ④-a3 调用级调度判据**本体仍在位**（名字级收窄不等于判据被删）
+_ok_unknown, _reason_unknown = SM.dispatch_binding({"story_id": "story-does-not-exist"})
+_ok_unbound, _reason_unbound = SM.dispatch_binding({"story_id": ""})
+check("④ 调用级判据 dispatch_binding 仍在位（查无此条 / 未绑定 story_id）",
+      (_ok_unknown, _reason_unknown) == (False, SM.REASON_DISPATCH_UNKNOWN_STORY)
+      and (_ok_unbound, _reason_unbound) == (False, SM.REASON_DISPATCH_UNBOUND),
+      f"unknown={_reason_unknown} unbound={_reason_unbound}")
 
 # ④-b 不带 story_id ⇒ 拒（等于借机开新会话）
+#      ⚠️ 已知先天失败：实际拒绝来自 outbound 判据（peer-a 判不出人类通道），
+#      不是 REASON_DISPATCH_UNBOUND ⇒ 基线树同红。登记，不改成「预期拒绝」。
 before = len(sent)
 unbound = asyncio.run(registry.execute("send_message", {
     "target": "peer-a", "message": "顺手开个新活",
@@ -346,6 +392,7 @@ check("④ 不带 story_id ⇒ 拒（且**没**走到 handler）",
       and SM.refusals()[-1]["reason"] == SM.REASON_DISPATCH_UNBOUND)
 
 # ④-c 别人的 Story ⇒ 拒
+#      ⚠️ 已知先天失败：实际拒绝来自 outbound 判据（同上），非 NOT_OWNER ⇒ 基线树同红。
 other_ref = asyncio.run(registry.execute("send_message", {
     "target": "peer-a", "message": "x", "story_id": other,
 }))
@@ -353,6 +400,7 @@ check("④ 别人的 Story ⇒ 拒（派发权只随所有权）",
       "⛔" in other_ref and SM.refusals()[-1]["reason"] == SM.REASON_DISPATCH_NOT_OWNER)
 
 # ④-d 不存在的 Story ⇒ 拒（「已有的」是硬条件：不许凭空造一条来派）
+#      ⚠️ 已知先天失败：实际拒绝来自 outbound 判据（同上），非 UNKNOWN_STORY ⇒ 基线树同红。
 before_unknown = len(sent)
 unknown_ref = asyncio.run(registry.execute("send_message", {
     "target": "peer-a", "message": "x", "story_id": "story-does-not-exist",
@@ -363,7 +411,8 @@ check("④ 不存在的 Story ⇒ 拒",
       and SM.refusals()[-1]["reason"] == SM.REASON_DISPATCH_UNKNOWN_STORY)
 
 # ④-d2 白名单**不许有幽灵名**：名字级白名单写错 ⇒ 真工具被 fail-closed 静默挡掉
-#      （本卡实测踩到：曾写文件名 story_phase，注册名是 story_advance / story_complete）
+#      （历史实测踩到：曾写文件名 story_phase，注册名是 story_advance / story_complete；
+#       §3.4 合并后二者成为 story_flow —— 同一条漂移规则继续适用）
 registered = {t["name"] for t in registry.get_schemas()}
 show("④ 白名单漂移检查 allowlist_not_registered", {
     "漂移的名字": sorted(SM.allowlist_not_registered(registered)),
@@ -380,7 +429,7 @@ check("④ 执行类（terminal）仍被拒，命令**真的没跑**",
       "⛔" in exec_out and not guard.exists())
 
 # ④-f 建新 Story 结构性做不到
-create_out = asyncio.run(registry.execute("story_create", {"title": "借机开的"}))
+create_out = asyncio.run(registry.execute("story", {"action": "create", "title": "借机开的"}))
 check("④ 建新 Story 结构性拿不到（白名单外）", "⛔" in create_out)
 
 
@@ -482,8 +531,20 @@ check("⑦ 只关收窄 ⇒ 标记保留、策略为 None（回到现状）",
 # ══════════════════════════════════════════════════════════════════════
 print(f"\n{'═' * 72}")
 passed = sum(1 for ok in _OK if ok)
+failed = [lbl for lbl, ok in _RESULTS if not ok]
+_known = [lbl for lbl in failed if lbl in _KNOWN_PREEXISTING]
+_new = [lbl for lbl in failed if lbl not in _KNOWN_PREEXISTING]
 print(f"结果 · RESULT: {passed}/{len(_OK)} 项通过"
-      + ("  ✅ 全部通过" if passed == len(_OK) else "  ❌ 有未通过项"))
+      + ("  ✅ 全部通过" if not failed else "  ❌ 有未通过项"))
+if _known:
+    print(f"已知**先天**失败（基线树逐字同红 · 非本卡引入 · 恢复归属 TASK-0006）"
+          f" —— **这是登记，不是完成**：{len(_known)} 项")
+    for _lbl in _known:
+        print(f"  ⚠️ {_lbl}")
+if _new:
+    print(f"本卡引入 / 未归类的失败（必须处理）: {len(_new)} 项")
+    for _lbl in _new:
+        print(f"  🔴 {_lbl}")
 print(f"临时目录（用完即弃）: {TMP}")
 print("═" * 72)
-sys.exit(0 if passed == len(_OK) else 1)
+sys.exit(0 if not failed else 1)

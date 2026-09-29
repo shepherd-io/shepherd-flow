@@ -592,8 +592,8 @@ class TestFlowSelectionPromptInsurance:
         prompt = fn(matches, story_id="story-BARE", story_auto_created=True)
         assert "story-BARE" in prompt
         assert "已自动建好" in prompt
-        assert "story_create(entity=\"story\"" in prompt
-        assert "story_bind(story_id='<新 story_id>')" in prompt
+        assert "story(action='create', entity=\"story\"" in prompt
+        assert "story(action='bind', story_id='<新 story_id>')" in prompt
 
     def test_existing_story_not_claimed_auto(self):
         """已有容器（非本轮新建）→ 不谎称自动建好，仅提示容器 id + 绑定方式。"""
@@ -624,7 +624,7 @@ class TestFlowSelectionPromptInsurance:
         prompt = fn([_make_match("coding-flow", desc="编程")])
         assert "反问" in prompt
         assert "不要擅自开始任何流程" in prompt
-        assert "story_create" not in prompt
+        assert "story(action='create'" not in prompt
 
 
 # ── _prepend_user_message · user 前缀强注入公共函数 ─────────────────────

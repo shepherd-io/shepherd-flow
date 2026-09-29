@@ -9,8 +9,7 @@ process_contract:
   steps_embed_mode: html_comment
   estimated_duration: "1-3 min"
   tools_required:
-    - story_list
-    - story_create
+    - story
   min_steps: 1
   edit_permission: reviewed
 ---
@@ -21,12 +20,12 @@ process_contract:
 
 <!-- PROCESS_STEPS_BEGIN -->
 ### Step 1: 分析任务 → 绑定 Flow
-- **动作**：在 Phase 1 对齐阶段，理解用户需求后 → 匹配最合适的 Flow → 调用 story_create 绑定
+- **动作**：在 Phase 1 对齐阶段，理解用户需求后 → 匹配最合适的 Flow → 调用 story(action='create') 绑定
 - **时机**：Phase 1 结束时——已提问、已研究、已确认理解，但尚未进入 Phase 2 规划
 - **输入**：用户消息 + Story 上下文 + Phase 1 对齐结果
 - **输出**：Story 已绑定 Flow
 - **检查点**：
-  - 已调用 story_create(entity="story", title="...", flow="<选定的flow>") 绑定 Flow
+  - 已调用 story(action='create', entity="story", title="...", flow="<选定的flow>") 绑定 Flow
   - 如果现有 Flow 都不合适 → 告知用户，建议手动指定或用通用流程
 - **Flow 匹配规则**：
   - 编程/开发/写代码 → coding-flow

@@ -45,7 +45,7 @@
      发给**其他智能体**拒（含任意类型，含 ``chat``）—— 见 :func:`allows_outbound`。
      ⚠️ 旧口径（「带上一张自己拥有的 Story 就放行」）放行的正是「发往通信服务」
      那条旁路，**已废**。
-   · **调度类**（``story_advance`` / ``story_complete``）⇒ 必须绑定「已有的、
+   · **调度类**（``story_flow`` 的 advance / complete）⇒ 必须绑定「已有的、
      自己拥有的 Story」（:func:`dispatch_binding`）。
 
 ## 二·五、回合必须有**明确的结束时刻** · The turn must end（见 docs/design/story-authority.md）
@@ -269,8 +269,6 @@ READ_TOOLS: frozenset[str] = frozenset({
     "search_files",     # 搜索文件内容 / 名字
     "db_query",         # 只读查询运行库
     "web_search",       # 联网读取（只读）
-    "story_list",       # 列 Story
-    "story_view",       # 看一条 Story 的详情
     "list_flute_agents",# 看对端名录（只读）
     "project_list",     # 列项目（只读）
 })
@@ -289,7 +287,7 @@ REPORT_TOOLS: frozenset[str] = frozenset({
 #:     ✅ 允「调度类」：**给自己拥有的、已存在的 Story 派活** ⇒ 因为这是本体的活
 #:
 #: 只有三个工具在语义上确凿属于「派活 / 推进」：``send_message``（出站）、
-#: ``story_advance`` / ``story_complete``（推进与完成 —— 它们自己的模块口径就是
+#: ``story_flow`` 的 advance / complete（推进与完成 —— 它们自己的模块口径就是
 #: 「Advancing a Story is a dispatch action; only the owner (a host) may do it」，
 #: 且各自内部仍过 ``story_owner.may_dispatch``）。
 #:
@@ -297,19 +295,22 @@ REPORT_TOOLS: frozenset[str] = frozenset({
 #:    · ``send_message`` ⇒ 判**目标通道**（:func:`allows_outbound`）：人类放行、
 #:      其他智能体拒 —— 「带上一张自己拥有的 Story 就放行」的旧口径**已废**
 #:      （它放行的恰好是「发往通信服务」那条旁路）。
-#:    · ``story_advance`` / ``story_complete`` ⇒ 仍判 :func:`dispatch_binding`
+#:    · ``story_flow`` 的 advance / complete ⇒ 仍判 :func:`dispatch_binding`
 #:      （必须绑定「已有的、自己拥有的 Story」）。
 #:
 #: ⚠️ **血泪教训（早前修复）**：这里曾写作 ``story_phase`` —— 那是**文件名**，
 #:    **不是注册名**（``tools/story_phase.py`` 注册出来的是 ``story_advance`` /
-#:    ``story_complete``）。字面量写错 ⇒ 失败方向是**静默**的：真正该放行的调度
+#:    ``story_complete``；两者现已被 §3.4 合并成 ``story_flow`` 一个注册名 ——
+#:    同一条规则继续适用：**白名单里的名字必须与注册表逐字对齐**，改名 / 合并
+#:    同样是漂移来源）。字面量写错 ⇒ 失败方向是**静默**的：真正该放行的调度
 #:    工具被 fail-closed 挡在门外，而拒绝文案又把那个不存在的名字当作「本轮可用」
 #:    列给模型（诱导它去调幻觉工具）。⇒ 由 :func:`allowlist_not_registered` 把它
 #:    变成**可断言的事实**（测试 / 取证脚本直接调）。
 DISPATCH_TOOLS: frozenset[str] = frozenset({
     "send_message",
-    "story_advance",
-    "story_complete",
+    # ``story_flow``（advance / complete）**不在**这里 —— §3.4 合并后整条工具进
+    # 执行类，见 ``EXECUTION_TOOLS`` 的口径说明；:func:`dispatch_binding`（调用级
+    # 判据）保留在位：产品若要放回名字级白名单即可启用。
 })
 
 #: 汇总回合允许的工具集（读 ∪ 汇报 ∪ 调度）· The allow-list (fail-closed).
@@ -327,7 +328,8 @@ def allowlist_not_registered(registered: Iterable[str]) -> set[str]:
       - 拒绝文案还把那个不存在的名字当「本轮可用」列给模型（诱导它调幻觉工具）
 
     本卡（TASK-0016）实际踩到过：白名单里写的是 ``story_phase``（**文件名**），
-    注册名是 ``story_advance`` / ``story_complete``。⇒ 把「漂移」变成**可断言的
+    注册名是 ``story_advance`` / ``story_complete``（两者现已被 §3.4 合并为
+    ``story_flow`` —— 同一条漂移规则继续适用）。⇒ 把「漂移」变成**可断言的
     事实**：测试与取证脚本都调它，返回非空即失败。
 
     Args:
@@ -482,16 +484,33 @@ EXECUTION_TOOLS: frozenset[str] = frozenset({
     "skill",
     "cron",           # 建定时任务
     "project_create", # 建项目
-    "story_create",   # 🔴 建新 Story = 开新话题（本体的活也**不在本轮**： 附加约束）
+    # 🔴 §3.4 合并（12 个逐动词需求工具 → story / story_flow）后**整个工具**进执行类 ——
+    # 与上面 ``skill`` 同一条口径：本模块是**名字级 fail-closed 白名单**，「一个工具
+    # 里既有读又有写」不能让整条工具按名字放行，把「能不能写」交给调用级钩子兜底。
+    # 合并的代价（保守方向的代价，有意接受）：
+    #   · ``story``      读动作（list / view / owner-view）与写动作（create / bind /
+    #                    flow_bind / owner-transfer）**一并**失去；其中 create 本来
+    #                    就在排除之列（建新 Story = 开新话题，本体的活也不在本轮）。
+    #   · ``story_flow`` 汇报动作（progress，本来就刻意排除）+ 调度动作（advance /
+    #                    complete）一并失去 —— 这是**真实的能力收窄**：设计里
+    #                    「✅ 允调度类」在汇总回合内不再覆盖「推进 / 完成」。
+    #                    要把它拿回来必须让策略接口支持**动作级**判定（另开卡），
+    #                    不能靠把含写动作的工具按名字放行。
+    # Whole-tool narrowing for both merged story tools, mirroring the ``skill``
+    # precedent above: the wrong failure direction would be a silent write.
+    "story",
+    "story_flow",
     "todo",           # 排自己的活
 })
 
 #: ⚠️ **刻意排除**（名字像汇报、实质是动作流）· Deliberately excluded.
-#: ``story_progress`` 名字是「汇报进度」，但它落 ``progress_log`` **并**
-#: ``update_task_status`` 改任务状态 ⇒ 语义是**动作流**（改状态），不是信息流。
+#: ``story_flow`` 的 progress 动作名字是「汇报进度」，但它落 ``progress_log``
+#: **并** ``update_task_status`` 改任务状态 ⇒ 语义是**动作流**（改状态），不是信息流。
 #: 汇总回合内改被分身执行着的任务状态，正是设计里说的「在中间插一脚」。
 #: 它留在白名单之外 ⇒ 收窄（fail-closed 的直接后果，不是特例）。
-EXCLUDED_DESPITE_NAME: frozenset[str] = frozenset({"story_progress"})
+#: （§3.4 合并后 ``story_progress`` 成了 ``story_flow`` 的一个动作 —— 该动作随
+#: 整个工具进执行类，见下面 ``EXECUTION_TOOLS`` 的合并口径说明。）
+EXCLUDED_DESPITE_NAME: frozenset[str] = frozenset({"story_flow"})
 
 #: 拒绝理由的一行归因（按工具名 → 类别），用于留痕可读
 _CATEGORY_HINTS: dict[str, str] = {
@@ -504,7 +523,8 @@ _CATEGORY_HINTS: dict[str, str] = {
     "skill": "read-or-publish-skill",
     "cron": "create-scheduled-work",
     "project_create": "create-project",
-    "story_create": "create-story",
+    "story": "read-or-write-story",     # 六动作合并：读(list/view/owner-view) + 写(create/bind/flow_bind/owner-transfer)
+    "story_flow": "report-or-dispatch",  # 三动作合并：改状态(progress) + 调度(advance/complete)
     "todo": "work-planning",
 }
 
@@ -1193,7 +1213,7 @@ class SummaryPolicy:
              发给**其他智能体**拒（含任意类型，含 ``chat``）—— 见
              :func:`allows_outbound` 与 docs/design/story-authority.md 第六节
              「对外发送的边界」。
-          ② **调度类**（``story_advance`` / ``story_complete``）⇒ 必须绑定
+          ② **调度类**（``story_flow`` 的 advance / complete）⇒ 必须绑定
              「已有的、自己拥有的 Story」（见 docs/design/story-authority.md：
              不得借机开新 Story）。
 

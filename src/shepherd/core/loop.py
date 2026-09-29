@@ -18,13 +18,11 @@ from ..tools.registry import ToolRegistry
 from ..tools import (
     read_file, write_file, terminal, process, web_search, send_message,
     patch_tool, todo_tool, search_files_tool, write_signal,
-    STORY_CREATE_TOOL_DEF, STORY_ADVANCE_TOOL_DEF, STORY_COMPLETE_TOOL_DEF,
-    STORY_PROGRESS_TOOL_DEF, STORY_LIST_TOOL_DEF, STORY_VIEW_TOOL_DEF,
-    STORY_BIND_TOOL_DEF, STORY_DELETE_TOOL_DEF,
-    STORY_FLOW_BIND_TOOL_DEF,
+    STORY_TOOL_DEF,
+    STORY_FLOW_TOOL_DEF,
+    STORY_DELETE_TOOL_DEF,
     STORY_APPROVAL_TOOL_DEF,
     STORY_ARCHIVE_TOOL_DEF,
-    STORY_OWNER_TOOL_DEF,
     LIST_FLUTE_AGENTS_TOOL_DEF,
     CRON_TOOL_DEF,
     PROJECT_CREATE_TOOL_DEF,
@@ -64,29 +62,21 @@ def _build_registry() -> ToolRegistry:
     # role-gated inside the tool (standard callers denied, no writes).
     registry.register(SKILL_TOOL_DEF)
     # ── Story tools ──
-    registry.register(STORY_CREATE_TOOL_DEF)
-    registry.register(STORY_ADVANCE_TOOL_DEF)
-    registry.register(STORY_COMPLETE_TOOL_DEF)
-    registry.register(STORY_PROGRESS_TOOL_DEF)
-    registry.register(STORY_LIST_TOOL_DEF)
-    registry.register(STORY_VIEW_TOOL_DEF)
-    registry.register(STORY_BIND_TOOL_DEF)
-    # story_flow_bind: 流程绑定的**显式通道** —— Story 处于「流程待选 / 未绑定」
-    # （如牧笛 request 吸入的需求）时由智能体机械绑定，不再需要手工建 Phase。
-    # 四条边界在工具内强制（显式 / 已知 / 幂等 / 不静默改绑）。
-    # Explicit Story→Flow binding channel — the mechanical writer bind_flow() finally
-    # has a production entry point; boundaries are enforced inside the tool.
-    registry.register(STORY_FLOW_BIND_TOOL_DEF)
+    # story: 需求工具（单工具六动作 · §3.4 判据 4 —— 同一对象、同风险、≤ 8 动作）
+    #   create / list / view / bind / flow_bind / owner 六兄弟合并；旧名不外露。
+    # story_flow: 需求流程推进（单工具三动作 —— 「推动需求前进」与「需求本身」
+    #   是两个概念（判据 5），且 9 个非审批动作 > 8（判据 4 上限）⇒ 分两个工具）。
+    # story: the story tool (one tool, six actions — create / list / view / bind /
+    #   flow_bind / owner). story_flow: lifecycle driving (progress / advance /
+    #   complete). Old per-verb names are not exposed to the model.
+    registry.register(STORY_TOOL_DEF)
+    registry.register(STORY_FLOW_TOOL_DEF)
     registry.register(STORY_DELETE_TOOL_DEF)
     # story_approval: B 类审批（人类决策）通道 —— 登记 pending + 阶段 awaiting_approval
     # 后**立即返回、不阻塞**（与 A 类 story_delete/cron 的 600s 同步挂起是两个机制）。
     # Class-B approval channel (human decisions): register and return, never block.
     registry.register(STORY_APPROVAL_TOOL_DEF)
     registry.register(STORY_ARCHIVE_TOOL_DEF)
-    # story_owner: Story 所有权查看 / 转让（P0 · 设计 §L2.5）——
-    # 每条 Story 有且仅有一个所有者（**本体**），只有所有者可以调度；
-    # 转让**只由人类显式指定触发**（判据 = 入站通道，模型改不了它）。
-    registry.register(STORY_OWNER_TOOL_DEF)
     registry.register(LIST_FLUTE_AGENTS_TOOL_DEF)
     # cron: 智能体侧周期任务通道 —— 所有 profile 主 agent 可见（登记自己的周期工作），
     # 六条边界在工具内强制（归属=调用者 / 上限 / 执行体白名单 / 投递目标 / 递归 / 表达式）。
@@ -804,7 +794,7 @@ async def agent_loop(
                 _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool=tc_name)
                 
                 # Guard: DeepSeek 间歇性返回空 input → 退避重试
-                # 但全可选参数的工具（如 story_list）允许 input={}
+                # 但全可选参数的工具（如 story(action='list')）允许 input={}
                 # 只拦截有 required 参数但 input 为空/缺失的情况
                 if not isinstance(tc_input, dict):
                     # input 完全不是 dict（None、string 等）→ 拦截

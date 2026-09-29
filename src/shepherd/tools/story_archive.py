@@ -19,7 +19,7 @@ Story 生命周期（docs/design/flow-engine.md）：done ≠ archived。
 判据只作用于**智能体发起**的调用（本工具由模型调用）；人类显式命令（``/archive``）
 走网关的命令分支（``run_feishu`` 直接落库，不过本工具）⇒ 天然放行。
 
-会话绑定回调由 Gateway 注入（与 story_bind 同模式）：
+会话绑定回调由 Gateway 注入（与 ``story`` 工具同模式）：
 set_archive_callbacks(bind_fn, unbind_fn, get_fn)
 set_bind_context(chat_id, user_id)
 审批依赖（引擎 + 适配器 + 会话上下文）由 Gateway 注入（与 story_delete 同模式）：

@@ -57,8 +57,7 @@ process_contract:
   steps_embed_mode: html_comment
   estimated_duration: "5-30 min"
   tools_required:
-    - story_list
-    - story_view
+    - story
     - story_delete
     - db_query
   min_steps: 3

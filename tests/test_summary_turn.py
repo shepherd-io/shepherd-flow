@@ -21,7 +21,7 @@
 ② **不粘滞** —— 唤醒 ⇒ 汇报 ⇒ **必然回到常规态**（完整生命周期留痕可在一条用例里读全）。
 ③ **人类优先** —— 回合内人类追问 ⇒ **不受汇总限制**（真 ``ToolRegistry`` 上贴工具可用性）。
 ④ **收窄按「目标通道」分** —— 出站 ⇒ 发给**人类**放行 / 发给**其他智能体**拒
-   （含 ``chat``）；调度类（``story_advance`` / ``story_complete``）⇒ 绑定已有的、
+   （含 ``chat``）；调度类（曾经的 ``story_advance`` / ``story_complete``）⇒ 绑定已有的、
    自己拥有的 Story，执行类始终被拒。
 ⑤ **超时可配** —— 默认 300s，改配置即改判据。
 ⑥ **不回归** —— 无回合 ⇒ 工具集 / 行为与改动前逐字相同。
@@ -521,7 +521,7 @@ class TestDispatchClass:
         for name in SM.DISPATCH_TOOLS:
             if name in full:
                 assert name in offered, f"调度类应当可见（本体的活）: {name}"
-        for name in ("write_file", "terminal", "patch", "story_create"):
+        for name in ("write_file", "terminal", "patch", "story"):
             if name in full:
                 assert name not in offered, f"执行类不该可见: {name}"
 
@@ -529,7 +529,7 @@ class TestDispatchClass:
         """守卫：白名单里的名字**必须都是真注册的工具** · Only real tool names.
 
         🔴 P2.5（卡片 TASK-0016）修复的正是这条：白名单曾写作 ``story_phase``
-        （**文件名**），而注册名是 ``story_advance`` / ``story_complete`` ⇒
+        （**文件名**），而注册名是 ``story_advance`` / ``story_complete``（§3.4 合并后为 ``story_flow``）⇒
         fail-closed 静默挡住真正该放行的调度工具。字面量与注册表的漂移必须是
         **可断言的失败**，不是「看起来没事」。
         """
@@ -552,7 +552,7 @@ class TestDispatchClass:
             ✅ 人类目标（``feishu:<chat_id>``）⇒ 放行（**不再要求** Story 绑定）
             ❌ 对端目标（``flute:`` / ``<platform>:<agent>`` / ``dm:`` / 频道名）
                ⇒ 拒，**哪怕带了合法 Story**
-            🔴 其余调度类（``story_advance`` / ``story_complete``）仍判「绑定已有的、
+            🔴 其余调度类（``story_flow`` 的 advance / complete）仍判「绑定已有的、
                自己拥有的 Story」—— 它们没有「目标通道」这个概念。
         """
         story_id = _owned_story()
@@ -687,31 +687,52 @@ class TestDispatchClass:
                 )
                 assert (ok, reason) == (False, expected), (target, origin)
 
-    async def test_dispatch_on_an_unknown_story_is_refused(self, tmp_path):
-        """调度类（``story_advance``）：绑的 Story **查无此条** ⇒ 拒 + 归因。"""
-        registry = _build_registry()
-        registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))
+    async def test_merged_story_flow_is_narrowed_at_the_name_level(self, tmp_path):
+        """§3.4 合并后 ``story_flow`` **整条工具**进执行类 ⇒ 汇总回合一律拿不到。
 
-        out = await registry.execute("story_advance", {"story_id": "story-nope"})
+        契约变更（本卡）：``story_flow`` 承载 progress / advance / complete 三动作，
+        名字级 fail-closed 白名单（``EXECUTION_TOOLS``）无法只放行其中一部分 ⇒
+        三个动作**一并**失去。代价是**真实的能力收窄**（有意接受）：
+        advance / complete 在汇总回合内不再可调；要拿回来必须让策略接口支持
+        **动作级**判定（另开卡），不能靠把含写动作的工具按名字放行 ——
+        后者放出去的恰好是 ``progress``（改任务状态 = 在中间插一脚）。
+        """
+        for action in ("progress", "advance", "complete"):
+            SM.clear_refusals()
+            registry = _build_registry()
+            registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))
+            out = await registry.execute(
+                "story_flow", {"action": action, "story_id": "s-any"}
+            )
+            assert REFUSAL_MARK in out, (action, out)
+            row = SM.refusals()[-1]
+            assert row["tool"] == "story_flow"
+            assert row["category"] == "report-or-dispatch"   # 具体归因（比笼统的 execute 更能让模型改道）
 
-        assert REFUSAL_MARK in out
-        assert SM.refusals()[-1]["reason"] == SM.REASON_DISPATCH_UNKNOWN_STORY
+    async def test_dispatch_binding_judgement_still_refuses_unknown_story(self, tmp_path):
+        """调用级调度判据**保留在位**（旧「调度类」口径逐条对齐）。
 
-    async def test_dispatch_on_somebody_elses_story_is_refused(self, tmp_path):
-        """派发权只随所有权：**别人的** Story 调不动（真 owner 判据）。"""
+        名字级白名单先拦下 ``story_flow``，但判据本体没有被删：它仍是
+        「带了 story_id / 存在 / 自己拥有」三条的唯一实现，供调用级钩子使用
+        （``send_message`` 与将来的动作级策略）。
+        """
+        ok, reason = SM.dispatch_binding({"story_id": "story-nope"})
+        assert (ok, reason) == (False, SM.REASON_DISPATCH_UNKNOWN_STORY)
+
+        ok2, reason2 = SM.dispatch_binding({"story_id": ""})
+        assert (ok2, reason2) == (False, SM.REASON_DISPATCH_UNBOUND)
+
+    async def test_dispatch_binding_refuses_somebody_elses_story(self, tmp_path):
+        """派发权只随所有权：**别人的** Story 判不动（真 owner 判据）。"""
         other = _owned_story(owner=OTHER_HOST)
         _act_as_host(HOST)
-        registry = _build_registry()
-        registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))
 
-        out = await registry.execute("story_advance", {"story_id": other})
-
-        assert REFUSAL_MARK in out
-        assert SM.refusals()[-1]["reason"] == SM.REASON_DISPATCH_NOT_OWNER
+        ok, reason = SM.dispatch_binding({"story_id": other})
+        assert (ok, reason) == (False, SM.REASON_DISPATCH_NOT_OWNER)
 
     def test_new_story_creation_can_never_happen_in_this_turn(self):
-        """「不得借机开新 Story」是**结构性**的：story_create 根本不在白名单里。"""
-        assert SM.allowed("story_create") is False
+        """「不得借机开新 Story」是**结构性**的：``story`` 根本不在白名单里。"""
+        assert SM.allowed("story") is False
         assert SM.allowed("project_create") is False
 
     async def test_a_non_dispatch_tool_never_sees_the_call_level_hook(self):

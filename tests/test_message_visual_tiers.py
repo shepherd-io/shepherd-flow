@@ -469,7 +469,7 @@ LIFECYCLE_CASES = [
         lambda lm: dict(story_id="story-abc12345", reason="任务未完成"),
         {"关键事实": "状态未变更", "影响": "焦点未变", "撤销入口": "重试推进"},
         {"关键事实": "nothing changed", "影响": "Focus unchanged",
-         "撤销入口": "retry story_advance"},
+         "撤销入口": "retry `story_flow(action='advance')`"},
     ),
     (
         "story.advance_all_done",
@@ -832,8 +832,8 @@ class TestPersistentToolJudgement:
 
     def test_card_tools_are_declared(self):
         assert set(FRAMEWORK_EVENT_TOOLS) >= {
-            "story_create", "story_archive", "story_complete",
-            "story_advance", "story_delete",
+            "story", "story_archive", "story_flow",
+            "story_flow", "story_delete",
         }
 
     def test_callback_notified_tools_are_a_subset(self):
@@ -843,11 +843,11 @@ class TestPersistentToolJudgement:
         "tool,payload,expected",
         [
             # 建 Story ⇒ 持久对象变更
-            ("story_create", {"created": "story", "id": "s1"}, True),
+            ("story", {"action": "create", "created": "story", "id": "s1"}, True),
             # 建 phase/task ⇒ 结构细化（过程性、高频）⇒ 进度行，不升级为事件
-            ("story_create", {"created": "phase", "id": "p1"}, False),
-            ("story_create", {"created": "task", "id": "t1"}, False),
-            ("story_create", {"error": "Project not found: x"}, False),
+            ("story", {"action": "create", "created": "phase", "id": "p1"}, False),
+            ("story", {"action": "create", "created": "task", "id": "t1"}, False),
+            ("story", {"action": "create", "error": "Project not found: x"}, False),
             # 归档 / 恢复 ⇒ 生命周期变更
             ("story_archive", {"status": "archived", "story_id": "s1"}, True),
             ("story_archive", {"status": "reopened", "story_id": "s1"}, True),
@@ -859,10 +859,10 @@ class TestPersistentToolJudgement:
             ("story_delete", {"status": "rejected", "story_id": "s1"}, False),
             ("story_delete", {"status": "timeout", "story_id": "s1"}, False),
             # 推进 / 完成
-            ("story_advance", {"advanced": True}, True),
-            ("story_advance", {"rejected": True, "reason": "x"}, False),
-            ("story_complete", {"completed": True}, True),
-            ("story_complete", {"rejected": True, "hard_reject": True}, False),
+            ("story_flow", {"action": "advance", "advanced": True}, True),
+            ("story_flow", {"action": "advance", "rejected": True, "reason": "x"}, False),
+            ("story_flow", {"action": "complete", "completed": True}, True),
+            ("story_flow", {"action": "complete", "rejected": True, "hard_reject": True}, False),
             # 非持久化工具
             ("terminal", {"command": "ls"}, False),
             ("read_file", {"path": "x.py"}, False),
@@ -878,11 +878,11 @@ class TestPersistentToolJudgement:
 
     def test_callback_notified_matrix(self):
         """回调已发事件的判据（状态层静默）· Callback-already-notified judgement."""
-        assert callback_notified("story_advance", {"advanced": True}) is True
-        assert callback_notified("story_advance", {"rejected": True}) is True
-        assert callback_notified("story_advance", {"error": "boom"}) is False
-        assert callback_notified("story_complete", {"completed": True}) is True
-        assert callback_notified("story_complete", {"rejected": True}) is False
+        assert callback_notified("story_flow", {"action": "advance", "advanced": True}) is True
+        assert callback_notified("story_flow", {"action": "advance", "rejected": True}) is True
+        assert callback_notified("story_flow", {"action": "advance", "error": "boom"}) is False
+        assert callback_notified("story_flow", {"action": "complete", "completed": True}) is True
+        assert callback_notified("story_flow", {"action": "complete", "rejected": True, "hard_reject": True}) is False
 
 
 class TestPersistentToolRouting:
@@ -991,7 +991,7 @@ class TestPersistentToolRouting:
     def test_create_event_states_flow_and_phase_count(self, framework_sink):
         reporter, _ = self._reporter()
         reporter.tool_done(
-            "story_create", {"entity": "story", "title": "搭建验收流水线"},
+            "story", {"action": "create", "entity": "story", "title": "搭建验收流水线"},
             result=RESULT_CREATED,
         )
         body = framework_sink[-1][1]
@@ -1000,7 +1000,7 @@ class TestPersistentToolRouting:
         assert "本会话焦点未变" in body   # 模型层创建**不**接管焦点（如实告知）
 
         reporter.tool_done(
-            "story_create", {"entity": "story", "title": "裸需求"}, result=RESULT_CREATED_BARE
+            "story", {"action": "create", "entity": "story", "title": "裸需求"}, result=RESULT_CREATED_BARE
         )
         assert "未绑定" in framework_sink[-1][1]
 
@@ -1013,7 +1013,7 @@ class TestPersistentToolRouting:
         """
         reporter, adapter = self._reporter()
         reporter.tool_done(
-            "story_create", {"entity": "phase", "title": "需求分析"},
+            "story", {"action": "create", "entity": "phase", "title": "需求分析"},
             result=RESULT_CREATED_PHASE,
         )
         assert framework_sink == []
@@ -1037,12 +1037,12 @@ class TestPersistentToolRouting:
     @pytest.mark.parametrize(
         "tool,result,silent",
         [
-            # story_advance：成/败两分支都由回调发事件 ⇒ 状态层静默（不重复发）
-            ("story_advance", RESULT_ADVANCED, True),
-            ("story_advance", RESULT_ADVANCE_REJECTED, True),
-            # story_complete：只有成功分支回调发事件（拒绝分支 ⇒ 非 force 完成行不发）
-            ("story_complete", RESULT_COMPLETED, True),
-            ("story_complete", RESULT_COMPLETE_REJECTED, False),
+            # story_flow(action="advance")：成/败两分支都由回调发事件 ⇒ 状态层静默（不重复发）
+            ("story_flow", RESULT_ADVANCED, True),
+            ("story_flow", RESULT_ADVANCE_REJECTED, True),
+            # story_flow(action="complete")：只有成功分支回调发事件（拒绝分支 ⇒ 非 force 完成行不发）
+            ("story_flow", RESULT_COMPLETED, True),
+            ("story_flow", RESULT_COMPLETE_REJECTED, False),
         ],
     )
     def test_callback_notified_tools_never_double_send(
@@ -1059,7 +1059,7 @@ class TestPersistentToolRouting:
     def test_framework_events_bypass_throttle(self, framework_sink):
         """事件不能被 5s/60s 节流窗口吞掉（与审批工具 force 同源理由）。"""
         reporter, adapter = self._reporter(throttle_sec=60.0)
-        reporter.tool_done("story_create", {"entity": "story"}, result=RESULT_CREATED)
+        reporter.tool_done("story", {"action": "create", "entity": "story"}, result=RESULT_CREATED)
         reporter.tool_done("story_archive", {"story_id": "s1"}, result=RESULT_ARCHIVED)
         reporter.tool_done("story_delete", {"story_id": "s2"}, result=RESULT_DELETED)
         assert len(framework_sink) == 3
@@ -1232,9 +1232,12 @@ class TestArchiveLabelSemantics:
     def test_sibling_labels_untouched(self):
         """不回归：其余 story_* 标签行为不变（既有测试断言「📋 需求」仍成立）."""
         lm = LocaleManager("zh")
-        for tool in ("story_create", "story_list", "story_view", "story_progress",
-                     "story_advance", "story_complete", "story_delete"):
-            assert lm.t(f"tool.label.{tool}") == "需求"
+        for tool, label in (
+            ("story", "需求"), ("story", "需求"), ("story", "需求"),
+            ("story_flow", "需求流程"), ("story_flow", "需求流程"), ("story_flow", "需求流程"),
+            ("story_delete", "需求"),
+        ):
+            assert lm.t(f"tool.label.{tool}") == label
         assert lm.t("tool.label_plain.story_delete") == "需求"
         # 动作级模板（:102 形态）不变
         assert lm.t("tool.action.story_archive") == "归档 {story_id}"

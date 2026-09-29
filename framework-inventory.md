@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-09-27 15:01 | 模块 17 | 工具 31 | 技能 34
+> 生成时间：2026-09-29 10:03 | 模块 17 | 工具 21 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -25,7 +25,7 @@
 ### core — Core orchestration logic.
 - core/kernel.py: `TriggerKind`、`IdentityKind`、`KernelRefused`、`PersonaRequired`、`ExecutionSpec`、`ExecutionResult`、`AssembledRound`、`build_skill_loader`、`build_tool_registry`、`validate_spec`、`assemble`、`write_output`、`result_preview`、`format_run_trace`、`status_for_exception`、`run_execution`
 - core/llm.py: `LLMError`、`LLM`
-- core/loop.py: `build_registry`、`resolve_max_turns`、`set_locale`、`reminder_text`、`steer_channel_note`、`format_steer`、`is_steer_marker_text`、`last_interrupt_reason`、`last_exit_reason`、`set_progress_hook`、`agent_loop`、`agent_loop_with_audit`
+- core/loop.py: `build_registry`、`resolve_max_turns`、`set_locale`、`reminder_text`、`steer_channel_note`、`format_steer`、`is_steer_marker_text`、`last_interrupt_reason`、`last_exit_reason`、`set_progress_hook`、`sweep_background_notifications`、`agent_loop`、`agent_loop_with_audit`
 
 ### cron — Cron module — scheduled job system and synchronous delegation.
 - cron/delegate.py: `DelegationError`、`DelegationTimeout`、`DelegationBlocked`、`DelegateResult`、`delegate_task`
@@ -66,7 +66,7 @@
 - gateway/feishu_card.py: `build_card`、`build_non_self_card`、`build_approval_card`、`build_approval_resolved_card`、`render_rich`、`message_id_of_response`
 - gateway/flow_enforcer.py: `Action`、`DomainChecklistRule`、`FlowRule`、`FlowMatch`、`sort_rules_by_priority`、`selector_label`、`build_flow_selector_options`、`mask_proper_nouns`、`build_default_rules`、`FlowEnforcer`、`build_flow_instruction`、`build_checklist_instruction`
 - gateway/flow_manifest.py: `ToolCallRequirement`、`FlowManifest`、`build_manifest_from_flow`
-- gateway/flute_adapter.py: `note_inbound_receipt`、`FluteAdapter`、`create_flute_adapter`
+- gateway/flute_adapter.py: `token_cache_path`、`read_cached_token`、`write_cached_token`、`note_inbound_receipt`、`FluteAdapter`、`create_flute_adapter`
 - gateway/imprint_async.py: `imprint_defaults`、`imprint_config`、`imprint_async_enabled`、`imprint_exit_b_enabled`、`ImprintDispatcher`
 - gateway/knock_poller.py: `run_knock_poller`
 - gateway/learning_task.py: `load_last_review_at`、`record_review_tick`、`amend_review_tick`、`trace_review_outcome`、`seconds_until_due`、`ReviewDecision`、`decide_review`、`should_review_now`、`run_learning_loop`、`review_conclusion_items`
@@ -80,7 +80,7 @@
 - gateway/router.py: `AgentRouter`
 - gateway/run_feishu.py: `GatewayHardTimeout`、`on_card_action`、`on_msg`
 - gateway/silent_events.py: `SilentEventData`、`SilentEventProcessor`、`enabled`、`silent_types`、`install`、`describe`
-- gateway/status.py: `is_persistent_change`、`parse_tool_json`、`callback_notified`、`set_framework_event_sink`、`get_framework_event_sink`、`set_tool_group_break_sink`、`get_tool_group_break_sink`、`notify_tool_group_break`、`StatusReporter`、`CLIStatusReporter`、`FeishuStatusReporter`、`JournaldStatusReporter`、`NullStatusReporter`、`get_reporter`
+- gateway/status.py: `is_persistent_change`、`parse_tool_json`、`callback_notified`、`set_framework_event_sink`、`get_framework_event_sink`、`set_tool_group_break_sink`、`get_tool_group_break_sink`、`notify_tool_group_break`、`StatusReporter`、`CLIStatusReporter`、`tool_group_edit_interval`、`tool_group_flush_lines`、`FeishuStatusReporter`、`JournaldStatusReporter`、`NullStatusReporter`、`get_reporter`
 - gateway/storm_fuse.py: `pair_of`、`pair_key`、`split_pair_key`、`enabled`、`window_seconds`、`max_new_conversations`、`StormDecision`、`set_alert_sink`、`alert_sink`、`build_alert_text`、`count_in_window`、`is_fused`、`open_fuses`、`note_new_conversation`、`release`、`reset_pair`、`status`
 - gateway/system_message_log.py: `ensure_schema`、`record_outbound`、`lookup`、`ownership_of`、`is_system_message`、`prune`、`count`
 - gateway/tool_digest.py: `set_renderer`、`renderer`、`begin`、`clear`、`note`、`records`、`total`、`enabled`、`render`、`apply`
@@ -158,31 +158,26 @@
 - tools/gen_inventory.py: `InventoryResult`、`collect_modules`、`collect_tools`、`collect_skills`、`collect_migrations`、`generate_inventory`、`build_compact_summary`、`run_cli`、`main`
 - tools/memory.py: `create_memory_tool`
 - tools/patch_tool.py: `patch`
+- tools/proc_notify.py: `set_sink`、`get_sink`、`emit`、`HitState`、`Notifier`、`finish_notification`、`get_notifier`、`set_notifier`、`reset_notifier`、`note_hit`、`notify_finish`、`note_trace`
+- tools/proc_registry.py: `ProcHandleError`、`HandleExpired`、`UnknownHandle`、`TooManyProcs`、`ProcRecord`、`LogSlice`、`ProcRegistry`、`get_registry`、`set_registry`、`reset_registry`
 - tools/project_tool.py: `set_approval_deps`、`set_project_context`、`create_handler`、`list_handler`
 - tools/read_file.py: `ReadLimits`
 - tools/registry.py: `ToolCallRecord`、`ToolRegistry`
 - tools/search_tool.py: `reset_unbound_scope_hints`、`unbound_scope_hint`、`search_files`
 - tools/send_message.py: `set_delivery_sink`、`delivery_sink`
+- tools/skill.py: `skill_handler`、`create_skill_tool`
 - tools/skill_manage.py: `create_skill_manage_tool`
-- tools/skill_publish.py: `create_skill_publish_tool`
-- tools/skill_view.py: `skill_view_handler`
-- tools/skills_list.py: `skills_list_handler`
+- tools/story.py: `create_handler`、`list_handler`、`view_handler`、`set_bind_callbacks`、`set_bind_context`、`bind_handler`、`set_locale`、`flow_bind_handler`、`owner_handler`、`handler`、`create_story_tool`
 - tools/story_approval.py: `set_locale`、`handler`
 - tools/story_archive.py: `set_archive_callbacks`、`set_bind_context`、`set_approval_deps`、`set_approval_context`、`set_locale`、`story_age_minutes`、`archive_gate`、`handler`
-- tools/story_bind.py: `set_bind_callbacks`、`set_bind_context`、`handler`
-- tools/story_create.py: `handler`
 - tools/story_delete.py: `set_approval_deps`、`set_delete_context`、`set_locale`、`handler`
-- tools/story_flow_bind.py: `set_locale`、`handler`
-- tools/story_list.py: `handler`
-- tools/story_ownership.py: `handler`
-- tools/story_phase.py: `set_profile`、`set_advance_callbacks`、`story_advance_handler`、`story_complete_handler`
-- tools/story_progress.py: `handler`
-- tools/story_view.py: `handler`
+- tools/story_flow.py: `progress_handler`、`set_profile`、`set_advance_callbacks`、`advance_handler`、`complete_handler`、`handler`、`create_story_flow_tool`
 - tools/syntax_check.py: `check_syntax`、`error_fingerprints`
 - tools/todo_tool.py: `set_locale`、`TodoStore`、`reset_store`
+- tools/tool_limits.py: `env_int`、`terminal_timeout_default`、`terminal_timeout_max`、`proc_hit_cooldown`、`proc_hit_degrade_after`、`proc_watch_max`、`proc_max_concurrent`、`proc_output_limit`、`proc_handle_ttl`、`proc_wait_max`
 - tools/write_signal.py: `set_backend`
 
-## 工具 · Tools（31）
+## 工具 · Tools（21）
 
 ### cron（cron_tool.py）
 - 登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own periodic jobs. action: list | show | create | update | enable | disable | remove. 创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制： - 归属 = 调用者自己（不得代他人登记）
@@ -200,10 +195,10 @@
 - Use this instead of sed/awk in terminal. Targeted find-and-replace edits in files. Uses fuzzy matching (4 strategies) so minor whitespace/indentation differences won't break it. 项目上下文 · Project contex
 
 ### project_create（project_tool.py）
-- 创建「项目」（业务范围的声明）· Create a project (a business-scope declaration).\n🔴 **本工具需人类授权**：调用后通过审批引擎发送飞书授权卡并等待用户确认，未批准（含拒绝 / 超时 / 无审批通道）**不创建任何东西**。\n项目建好后 `story_create(project="<name>")` 即可把 Story 绑到该范围。\n参数
+- 创建「项目」（业务范围的声明）· Create a project (a business-scope declaration).\n🔴 **本工具需人类授权**：调用后通过审批引擎发送飞书授权卡并等待用户确认，未批准（含拒绝 / 超时 / 无审批通道）**不创建任何东西**。\n项目建好后 `story(action='create', project="<name>")` 即可把 Story 
 
 ### project_list（project_tool.py）
-- 列出全部「项目」及其路径 · List projects and their paths (read-only).\n只读、无需授权 —— 用来确认「有哪些项目 / 项目在哪些路径上」，结果可直接用于 story_create(project=...) 与路径类工具的作用域。
+- 列出全部「项目」及其路径 · List projects and their paths (read-only).\n只读、无需授权 —— 用来确认「有哪些项目 / 项目在哪些路径上」，结果可直接用于 story(action='create', project=...) 与路径类工具的作用域。
 
 ### read_file（read_file.py）
 - Use this instead of cat/head/tail in terminal. Read the contents of a file in the workspace. Returns the file content as a string, or an error message. 三层访问分层 · Three-tier access: ① ≤100 KB is returne
@@ -214,20 +209,14 @@
 ### send_message（send_message.py）
 - Send a message. Use target='flute:agent_id' for Flute (牧笛) agents, or target='feishu:chat_id' for Feishu chats. For Flute: flute_type=chat (FYI), task (multi-round), query (one-shot ask), answer (one-
 
+### skill（skill.py）
+- 读写技能集 · Read and write the skill set (one tool, five actions). ACTIONS: - view: 加载某个技能的 SKILL.md 全文（按 L3 实例 → L2 共享 → L1 内置 逐层查找）· load one skill's full text - list: 列出技能集（名称 + 描述 + 触发条件），不加载全文 · inde
+
 ### skill_manage（skill_manage.py）
 - 管理技能（持久化的流程知识）。 CREATE WHEN (主动，不要等被要求): - 复杂任务成功（5+工具调用） - 克服了错误/踩了坑 - 用户纠正后找到了正确做法 - 发现了非平凡的工作流 - 同一工具组合在多次会话中出现 UPDATE WHEN: - 技能指南过时或错误 - 使用了技能但发现缺失步骤 SKIP: 简单一次性操作、已覆盖的内容 created_by=agent 表示智能体自主
 
-### skill_publish（skill_publish.py）
-- 发布/更新共享层公共技能（L2）· Publish shared skills. 仅限 skill-admin / platform-admin 角色使用；无权限调用会被拒绝且不产生写操作。 Restricted to skill-admin / platform-admin roles; unauthorized calls are denied with no writes performed
-
-### skill_view（skill_view.py）
-- Load the full content of a specific skill by name. Use this after skills_list to read a skill's complete instructions. The name must match a skill directory name (e.g. 'my-skill').
-
-### skills_list（skills_list.py）
-- Scan the configured skills directory and return a markdown index of all available skills with name, description, and trigger conditions. Use this to discover what skills are installed without loading 
-
-### story_advance（story_phase.py）
-- 申请推进到下一阶段 · Request phase advancement.\n当完成当前 Phase 的所有 Task 后调用。\n系统会检查所有 Task 是否 done + 有 progress_log。\n通过 → 当前 Phase → Done，下一 Phase → In Progress。\n不通过 → 返回拒绝原因 + 缺失项列表。
+### story（story.py）
+- 需求工具 · The story tool (one tool, six actions). ACTIONS: - create: 建 Story / Phase / Task（entity='story'|'phase'|'task'，按层级顺序）—— entity='story' 时 title = 一句话摘要、content = 完整需求、可选 flow 按模板建 Phase、可选 proj
 
 ### story_approval（story_approval.py）
 - B 类审批（人类决策）通道 · Class-B approval channel (human decisions).\n用于「能等小时/天级」的放行请求（如 Phase 2 PRD / Phase 3 方案请人类确认）——与「秒级危险动作」的 A 类工具审批（story_delete / cron remove 的 600s 同步挂起）不同。\naction=request: 登记 pendin
@@ -235,35 +224,11 @@
 ### story_archive（story_archive.py）
 - 归档/恢复 Story · Archive or reopen a Story.\n归档（action='archive'）：标记 archived + 解绑会话焦点 + 记录归档时间 —— 话题真正终结时用，done 之后仍可继续对话（补充/复盘），只有归档才结束话题。\n⚠️ 归档闸门：目标未完成（open / in_progress）或为本会话新建时，归档需人类授权 —— 调用后发授权卡等待
 
-### story_bind（story_bind.py）
-- 绑定/解绑当前会话到 Story · Bind/unbind session to Story.\naction='bind': 绑定到指定 Story（需要 story_id）\naction='unbind': 解除绑定
-
-### story_complete（story_phase.py）
-- 申请完成 Story · Request story completion (L3 硬拦截).\n所有 Phase 所有 Task 完成后调用。\n系统强制检查：所有 Task 有 progress_log + 无未处理 Bug。\n不通过 → 硬拒绝（hard reject），必须修复缺失项后重试。
-
-### story_create（story_create.py）
-- 创建 Story 结构 · Create Story entity (Story/Phase/Task).\n必须先创建 Story → Phase → Task，按层级顺序。\nentity='story': title = 需求的一句话摘要（建议 ≤50 字，超 50 自动截断），完整需求描述放 content 参数（可选）；可选 flow 参数自动创建 Phase；可选 project 参数
-
 ### story_delete（story_delete.py）
 - 删除 Story · Delete Story (requires user approval).\n调用后通过审批引擎发送飞书授权卡并等待用户确认，不直接删除。\nSends a Feishu approval card via the approval engine and waits — does NOT delete directly.
 
-### story_flow_bind（story_flow_bind.py）
-- 把 Story 显式绑定到某个流程并按其模板建立阶段 · Bind a Story to a flow. 用途：Story 处于「流程待选 / 未绑定流程」状态（如牧笛 request 吸入的需求）时， 由智能体在流程确定后机械绑定 —— 可审计、可幂等，不再需要手工建 Phase。 flow 必须是**已知流程型流程**（未知名称会被拒绝并返回可选清单）—— 不要臆造流程名、不要让本工具代替匹配
-
-### story_list（story_list.py）
-- 列出 Story · List all Stories.\n可选 status 过滤（open/in_progress/done/archived）；\norder_by=created_at|updated_at（默认 updated_at），order_dir=asc|desc（默认 desc，找最老的用 asc）；\nverbose=false（默认）精简输出：title 截断 40 字、不
-
-### story_owner（story_ownership.py）
-- 查看或转让 Story 的所有权 · Inspect or transfer Story ownership. 每条 Story **有且仅有一个所有者**，且**只有所有者可以调度**（派发 / 拆解 / 推进）；所有者**必须是本体**（分身不得担任）。 action='view' → 只读：所有者 / 我有没有调度权 / 最近判定留痕 action='transfer' → 转让所有权（**
-
-### story_progress（story_progress.py）
-- 汇报 Task 进度 · Report task progress.\n在开始一个 Task 时调用（status='in_progress'），在 Task 完成时调用（status='done'）。\n如果被阻塞，在 blockers 中列出阻塞原因。\n系统会记录到 progress_log 并在 story_advance/story_complete 时验证。
-
-### story_view（story_view.py）
-- 查看 Story 详情 · View Story with Phases and Tasks.\n返回 Story 信息 + 所有 Phase + 每个 Phase 的 Task 列表。\n含 project_scope（本次范围）：已绑定项目 ⇒ project / paths / primary；未绑定 ⇒ 明确标注「未绑定项目（搜索范围 = 未限定）」
-
-### terminal（terminal.py）
-- Execute shell commands on a Linux environment. Do NOT use cat/head/tail to read files — use read_file instead. Do NOT use grep/rg/find to search — use search_files instead. Do NOT use ls to list direc
+### story_flow（story_flow.py）
+- 推动需求前进 · Drive a Story through its lifecycle (one tool, three actions). ACTIONS: - progress: 汇报 Task 进度（status='in_progress' 开始 / 'done' 完成；blockers 非空自动标 Blocked）—— 落 progress_log，推进与完成时被核验 · report 
 
 ### todo（todo_tool.py）
 - Manage task list for complex multi-step work. Call with no params to read current list. Writing: todos array to create/update. merge=true updates by id. Status: pending|in_progress|completed|cancelled

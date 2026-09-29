@@ -51,7 +51,7 @@ compatibility: "Requires write_file + read_file + terminal + search_files + patc
 
 ## 试验提示 · Experiment first
 
-> 💡 如果只是验证一个流程想法，**先不要写 SKILL.md**：用 `story_create(entity='phase'/'task')` 手动创建 Story + Phase + Task 跑一遍流程，验证可行性和门禁，通过后再用本 Flow 固化成模板。试验验证想法，create-flow 固化资产。
+> 💡 如果只是验证一个流程想法，**先不要写 SKILL.md**：用 `story(action='create', entity='phase'/'task')` 手动创建 Story + Phase + Task 跑一遍流程，验证可行性和门禁，通过后再用本 Flow 固化成模板。试验验证想法，create-flow 固化资产。
 
 ## 前置条件 · Prerequisites
 - 有明确的 Flow 需求（名称 / 触发场景 / 目标）
@@ -65,7 +65,7 @@ compatibility: "Requires write_file + read_file + terminal + search_files + patc
 - **输出**：已确认的 Flow 规格（名称、触发词、目标、与其他 Flow 的边界）
 - **检查点**：名称合法（[a-z0-9-]，≤64 字符）+ 触发场景明确 + 有清晰目标。 ✅
 - **异常**：
-  - 只是试验想法 → 提示先用 story_create(entity='phase'/'task') 手动验证，暂不写模板
+  - 只是试验想法 → 提示先用 story(action='create', entity='phase'/'task') 手动验证，暂不写模板
   - 名称不合法 → 纠正为小写字母/数字/连字符
   - 与现有 Flow 边界不清 → 参考 bug-fix-flow/coding-flow 的边界说明对齐
 

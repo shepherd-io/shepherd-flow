@@ -340,8 +340,8 @@ _REF_SEVERITY = {
 _REF_TOOL_LABEL = {
     KIND_PATH: "write_file",
     KIND_TABLE: "db_query",
-    KIND_STORY: "story_view",
-    KIND_TASK: "story_view",
+    KIND_STORY: "story",
+    KIND_TASK: "story",
     KIND_URL: "web_search",
     KIND_COMMAND: "terminal",
 }

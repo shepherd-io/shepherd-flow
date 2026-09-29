@@ -262,7 +262,7 @@ open → in_progress → done → archived（可 reopen）
 
 - **done ≠ archived**：done 后仍可对话（补充/复盘），archived 才是显式终结
 - 会话焦点：当前绑定的活跃 Story；切换需确认（确认式切换，不自动）
-- Story 任务体系：Story → Phase → Task（`story_create(entity='story'/'phase'/'task')`）
+- Story 任务体系：Story → Phase → Task（`story(action='create', entity='story'/'phase'/'task')`）
 
 ---
 

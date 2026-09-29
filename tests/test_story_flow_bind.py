@@ -1,4 +1,4 @@
-"""story_flow_bind 工具 — Story↔Flow **显式绑定通道** 验收测试。
+"""``story(action="flow_bind")`` — Story↔Flow **显式绑定通道** 验收测试。
 
 背景 · Background
 -----------------
@@ -6,7 +6,7 @@
 「回复流程名 → 框架机械写入」这条承诺只由飞书人类消息路径的
 ``run_feishu._resolve_auto_story`` 兑现。于是 ``flute-request`` 建出来的 Story
 （``flow_status = pending_selection / unbound``）没有任何正常路径可绑 ——
-智能体只能手工 ``story_create(entity="phase")`` 搭阶段。
+智能体只能手工 ``story(action="create", entity="phase")`` 搭阶段。
 
 本工具把 ``bind_flow()`` 接到**显式通道**上（可审计 / 可幂等 / 可被智能体主动调用）。
 
@@ -47,7 +47,7 @@ _REAL_MODULES = {
     for name in ("shepherd", "shepherd.flow", "shepherd.flow.db")
 }
 
-# 工具返回文案使用的全部 locale key（tools/story_flow_bind.py）
+# 工具返回文案使用的全部 locale key（tools/story.py 的 flow_bind 动作 · 命名空间沿用 story_flow_bind.*）
 _LOCALE_KEYS = (
     "story_id_required",
     "flow_required",
@@ -86,9 +86,9 @@ def flow_env(tmp_path, monkeypatch):
 @pytest.fixture
 def sfb():
     """被测工具模块。"""
-    from shepherd.tools import story_flow_bind
+    from shepherd.tools import story as _story_mod
 
-    return story_flow_bind
+    return _story_mod
 
 
 def _intake_flow(matcher=None):
@@ -111,9 +111,9 @@ def _intake_flow(matcher=None):
 
 
 def _bind(story_id, flow, reason="提出方回复流程名"):
-    from shepherd.tools import story_flow_bind
+    from shepherd.tools import story as _story_mod
 
-    return json.loads(_run(story_flow_bind.handler(story_id, flow=flow, reason=reason)))
+    return json.loads(_run(_story_mod.handler("flow_bind", story_id=story_id, flow=flow, reason=reason)))
 
 
 # ══ 验收 1 · flute-request Story 经正常路径绑上 flow ══════════════════
@@ -121,7 +121,7 @@ def _bind(story_id, flow, reason="提出方回复流程名"):
 
 class TestFluteRequestStoryBindsExplicitly:
     def test_bare_request_story_can_bind_via_tool(self, flow_env):
-        """裸 Story（unbound）→ ``story_flow_bind`` → flow 落地 + 阶段按模板建立。"""
+        """裸 Story（unbound）→ ``story(action="flow_bind")`` → flow 落地 + 阶段按模板建立。"""
         from shepherd.flow import trigger as st
 
         result = _intake_flow()
@@ -286,7 +286,7 @@ class TestBoundaries:
         """边界 1 · 显式：不代替匹配 —— 缺 flow 直接拒绝，绝不「帮它挑一个」。"""
         story_id = _intake_flow().story_id
 
-        out = json.loads(_run(sfb.handler(story_id, flow="   ")))
+        out = json.loads(_run(sfb.handler("flow_bind", story_id=story_id, flow="   ")))
 
         assert out["status"] == "rejected"
         assert out["error"] == "flow_required"
@@ -294,13 +294,13 @@ class TestBoundaries:
         assert flow_env.list_flow_bindings(story_id) == []
 
     def test_missing_story_id_is_rejected(self, flow_env, sfb):
-        out = json.loads(_run(sfb.handler("", flow="ops-flow")))
+        out = json.loads(_run(sfb.handler("flow_bind", story_id="", flow="ops-flow")))
 
         assert out["status"] == "rejected"
         assert out["error"] == "story_id_required"
 
     def test_unknown_story_is_rejected(self, flow_env, sfb):
-        out = json.loads(_run(sfb.handler("story-does-not-exist", flow="ops-flow")))
+        out = json.loads(_run(sfb.handler("flow_bind", story_id="story-does-not-exist", flow="ops-flow")))
 
         assert out["status"] == "rejected"
         assert out["error"] == "not_found"
@@ -309,7 +309,7 @@ class TestBoundaries:
         """边界 2 · 已知：未知流程名 → 拒绝 + 附可选清单（禁止凭空生成流程名）。"""
         story_id = _intake_flow().story_id
 
-        out = json.loads(_run(sfb.handler(story_id, flow="made-up-flow")))
+        out = json.loads(_run(sfb.handler("flow_bind", story_id=story_id, flow="made-up-flow")))
 
         assert out["status"] == "rejected"
         assert out["error"] == "flow_unknown"
@@ -325,7 +325,7 @@ class TestBoundaries:
         monkeypatch.setattr(st, "known_flows", lambda: [])
         story_id = _intake_flow().story_id
 
-        out = json.loads(_run(sfb.handler(story_id, flow="ops-flow")))
+        out = json.loads(_run(sfb.handler("flow_bind", story_id=story_id, flow="ops-flow")))
 
         assert out["status"] == "rejected"
         assert out["error"] == "rules_unavailable"
@@ -361,12 +361,17 @@ class TestBoundaries:
 
     def test_tool_never_accepts_auto_or_candidates(self, sfb):
         """有意不提供 · 工具只接受**确定值**：schema 里没有 auto/candidates/flow_matcher。"""
-        props = sfb.STORY_FLOW_BIND_TOOL_DEF["input_schema"]["properties"]
-        assert set(props) == {"story_id", "flow", "reason"}
-        assert sfb.STORY_FLOW_BIND_TOOL_DEF["input_schema"]["required"] == [
-            "story_id",
-            "flow",
-        ]
+        props = sfb.STORY_TOOL_DEF["input_schema"]["properties"]
+        # 合并后（§3.4）schema 承载六个动作的全部参数 ⇒ 只钉「flow_bind 三件套在场」
+        # 与「模糊输入**不在场**」两面。
+        assert {"story_id", "flow", "reason"} <= set(props)
+        for forbidden in ("auto", "candidates", "flow_matcher"):
+            assert forbidden not in props
+        assert sfb.STORY_TOOL_DEF["input_schema"]["required"] == ["action"]
+        # ↑ 契约变更（§3.4 合并）：schema 只能声明**选择器** ``action`` 为必填；
+        #   「flow_bind 必须显式给 story_id + flow」由 handler 逐动作强制
+        #   （见本文件上面两条 ``error == "flow_required"`` / ``"story_id_required"`` 用例）
+        #   —— 判据没丢，只是入口从 schema 下移到 handler。
 
 
 # ══ 验收 4 · 回归：飞书人类消息路径不变 ═══════════════════════════════
@@ -380,7 +385,7 @@ class TestHumanPathRegression:
         src = RUN_FEISHU.read_text(encoding="utf-8")
         assert "bind_flow(" not in src, (
             "run_feishu 不应直接调用 bind_flow —— 人类路径保持既有行为，"
-            "显式绑定走 story_flow_bind 工具"
+            '显式绑定走 story(action="flow_bind") 工具'
         )
 
     def test_resolve_auto_story_signature_unchanged(self):
@@ -420,8 +425,8 @@ class TestHumanPathRegression:
     def test_gateway_only_aligns_locale(self):
         """网关对工具的引用限于「语言对齐」，不改变绑定行为。"""
         src = RUN_FEISHU.read_text(encoding="utf-8")
-        assert "set_locale as story_flow_bind_set_locale" in src
-        assert "story_flow_bind_set_locale(" in src
+        assert "set_locale as story_set_locale" in src
+        assert "story_set_locale(" in src
 
 
 # ══ 契约与接线 ═══════════════════════════════════════════════════════
@@ -430,31 +435,31 @@ class TestHumanPathRegression:
 class TestWiring:
     def test_tool_registered_in_loop(self):
         src = LOOP.read_text(encoding="utf-8")
-        assert "registry.register(STORY_FLOW_BIND_TOOL_DEF)" in src
+        assert "registry.register(STORY_TOOL_DEF)" in src
 
     def test_tool_def_shape(self, sfb):
-        tool = sfb.STORY_FLOW_BIND_TOOL_DEF
-        assert tool["name"] == "story_flow_bind"
+        tool = sfb.STORY_TOOL_DEF
+        assert tool["name"] == "story"
         assert callable(tool["handler"])
         assert tool["input_schema"]["type"] == "object"
 
     def test_tool_exported_from_tools_package(self):
         import shepherd.tools as tools
 
-        assert "STORY_FLOW_BIND_TOOL_DEF" in tools.__all__
-        assert "story_flow_bind_set_locale" in tools.__all__
-        assert tools.STORY_FLOW_BIND_TOOL_DEF is not None
+        assert "STORY_TOOL_DEF" in tools.__all__
+        assert "story_set_locale" in tools.__all__
+        assert tools.STORY_TOOL_DEF is not None
 
     def test_executable_through_registry(self, flow_env, registry):
         """可被智能体主动调用：经 ToolRegistry 走一遍真实调用链。"""
         from shepherd.flow import trigger as st
-        from shepherd.tools import STORY_FLOW_BIND_TOOL_DEF
+        from shepherd.tools import STORY_TOOL_DEF
 
-        registry.register(STORY_FLOW_BIND_TOOL_DEF)
-        assert "story_flow_bind" in registry._tools
+        registry.register(STORY_TOOL_DEF)
+        assert "story" in registry._tools
 
         story_id = _intake_flow().story_id
-        raw = _run(registry.execute("story_flow_bind", {"story_id": story_id, "flow": "ops-flow"}))
+        raw = _run(registry.execute("story", {"action": "flow_bind", "story_id": story_id, "flow": "ops-flow"}))
         out = json.loads(raw)
 
         assert out["status"] == "bound"
@@ -464,7 +469,7 @@ class TestWiring:
     def test_story_skill_documents_the_tool(self):
         """技能文档提到显式绑定工具 —— 智能体据此知道「不要手工建 Phase」。"""
         text = SKILL_MD.read_text(encoding="utf-8")
-        assert "story_flow_bind" in text
+        assert 'story(action="flow_bind"' in text
 
     def test_request_intake_prompt_points_at_tool(self):
         """流程待选时，吸入提示把智能体指向本工具（而不是手工建 Phase）。"""
@@ -473,7 +478,7 @@ class TestWiring:
         result = _intake_flow(matcher=lambda _t: ["coding-flow", "test-flow"])
         prompt = st.build_request_intake_prompt(result, title="多候选需求")
 
-        assert "story_flow_bind" in prompt
+        assert "story(action='flow_bind')" in prompt
         assert "手工建 Phase" in prompt
 
     def test_unbound_intake_prompt_points_at_tool(self):
@@ -487,7 +492,7 @@ class TestWiring:
         assert result.flow_status == st.FLOW_STATUS_UNBOUND
         prompt = st.build_request_intake_prompt(result, title="无匹配需求")
 
-        assert "story_flow_bind" in prompt
+        assert "story(action='flow_bind')" in prompt
         assert "不要手工建 Phase" in prompt
 
     @pytest.mark.parametrize("lang", _TEXT_TOOLS)
@@ -501,6 +506,6 @@ class TestWiring:
 
     def test_reject_payloads_are_json(self, flow_env, sfb):
         """拒绝路径同样返回结构化 JSON（可被调用方机械判定，不用解析自然语言）。"""
-        out = json.loads(_run(sfb.handler("", flow="")))
+        out = json.loads(_run(sfb.handler("flow_bind", story_id="", flow="")))
         assert set(out) >= {"status", "error", "message"}
         assert out["status"] == "rejected"

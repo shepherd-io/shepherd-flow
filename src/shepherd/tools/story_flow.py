@@ -1,10 +1,19 @@
-"""story_advance + story_complete tools — Story 门禁验证工具.
+"""story_flow — 需求流程推进工具（单工具三动作）· The story_flow tool (three actions).
 
-story_advance: LLM 完成当前 Phase 所有 Task 后申请推进到下一 Phase。
-story_complete: LLM 申请完成 Story — 系统强制执行 L3 门禁检查。
-Knock: story_advance 成功后自动通知下游 Agent（v1.1 multi-agent knock）
+合并史 · Merge history: ``story_progress`` + ``story_advance`` + ``story_complete``
+三工具合并为 ``story_flow``（依据 docs/design/tool-system.md §3.4 判据 4：同一对象
+（Story 的生命周期推进）、同风险、动作数 ≤ 8 ⇒ 合）。**旧名不保留别名**。
 
-Design: Flow Story 工具重命名
+为什么与 ``story`` 分开（而不是合成一个）：
+  「需求本身」（建立 / 查看 / 绑定 / 归属）与「推动需求前进」（汇报 / 推进 / 完成）
+  是两个概念（§3.4 判据 5）；且 9 个非审批动作 > 8（判据 4 的动作数上限）。
+
+Actions:
+  - progress — 汇报 Task 进度（落 progress_log，后续推进 / 完成时被核验）
+  - advance  — 当前 Phase 全部 Task 完成 ⇒ 申请推进到下一 Phase
+  - complete — 申请完成 Story（L3 硬拦截：无痕迹的完成不算完成）
+
+设计 · Design: docs/design/tool-system.md §3.4（合并判据）· §5.2（动作级文案与图标）
 """
 
 from __future__ import annotations
@@ -14,19 +23,135 @@ import logging
 from typing import Any, Optional
 
 from ..flow.db import (
-    ensure_schema,
-    get_story,
-    get_story_phases,
-    get_phase_tasks,
     check_phase_done,
     check_phase_has_progress_logs,
     check_story_complete,
+    ensure_schema,
+    get_phase_tasks,
+    get_story,
+    get_story_phases,
+    get_task,
     refresh_phase_statuses,
     update_story_status,
+    update_task_status,
+    write_progress_log,
 )
 
 logger = logging.getLogger(__name__)
 
+#: 动作集合 · The three actions.
+STORY_FLOW_ACTIONS: tuple[str, ...] = ("progress", "advance", "complete")
+
+
+# ── action=progress ────────────────────────────────────────────────
+async def progress_handler(
+    story_id: str,
+    task_id: str,
+    status: str,
+    summary: str = "",
+    completed_items: list[str] | None = None,
+    current_item: str = "",
+    blockers: list[str] | None = None,
+    artifacts: list[str] | None = None,
+    estimated_remaining_minutes: int = 0,
+) -> str:
+    """汇报 Task 进度 · Report task progress.
+
+    LLM 调用此工具告诉系统「我做到了哪一步」。
+    系统记录日志并返回检查点状态。
+
+    Args:
+        story_id: Story ID（需求单 ID）
+        task_id: Task ID（当前任务 ID）
+        status: 'in_progress'（开始/进行中）或 'done'（已完成）
+        summary: 一句话进度描述（≤200 字符）
+        completed_items: 本次完成的子项列表
+        current_item: 当前正在做的子项
+        blockers: 阻塞项列表（非空时 Task 自动标 Blocked）
+        artifacts: 产出物路径列表
+        estimated_remaining_minutes: 预计剩余时间（分钟）
+
+    Returns:
+        JSON: ProgressReport {report_id, checkpoint_status, warnings}
+    """
+    try:
+        ensure_schema()
+    except Exception:
+        pass
+
+    # Validate status
+    if status not in ("in_progress", "done"):
+        return json.dumps({
+            "error": f"Invalid status: '{status}'. Must be 'in_progress' or 'done'.",
+        })
+
+    # Validate task exists
+    try:
+        task = get_task(task_id)
+    except KeyError:
+        return json.dumps({
+            "error": f"Task not found: {task_id}",
+            "hint": "Use story(action='create') to create Story/Phase/Task first.",
+        })
+
+    # Validate task belongs to story
+    if task.story_id != story_id:
+        return json.dumps({
+            "error": f"Task {task_id} does not belong to story {story_id}",
+            "task_story": task.story_id,
+        })
+
+    # Truncate summary
+    if len(summary) > 200:
+        summary = summary[:197] + "..."
+
+    # Write progress log
+    try:
+        report = write_progress_log(
+            story_id=story_id,
+            task_id=task_id,
+            status=status,
+            summary=summary,
+            completed_items=completed_items or [],
+            current_item=current_item,
+            blockers=blockers or [],
+            artifacts=artifacts or [],
+            estimated_remaining_minutes=estimated_remaining_minutes,
+        )
+    except Exception as e:
+        return json.dumps({"error": f"Failed to write progress: {e}"})
+
+    # Build response — re-query task status AFTER update to get fresh state
+    try:
+        task_after = get_task(task_id)
+    except KeyError:
+        task_after = task
+
+    result = {
+        "report_id": report.report_id,
+        "task_id": report.task_id,
+        "status": report.status,
+        "checkpoint_status": report.checkpoint_status,
+        "task_current_status": task_after.status,  # ← 更新后状态，不是更新前
+    }
+
+    if report.warnings:
+        result["warnings"] = report.warnings
+
+    if report.checkpoint_status == "idempotent_merge":
+        result["note"] = "Duplicate report (same content within 60s) — merged with existing."
+
+    if blockers:
+        result["blocked"] = True
+        result["blockers"] = blockers
+
+    return json.dumps(result, ensure_ascii=False)
+
+
+# ── Tool definitions ──────────────────────────────────
+
+
+# ── action=advance/complete ────────────────────────────────────────────────
 # ── Profile injection (set by Gateway during init) ──
 _PROFILE: str = ""
 
@@ -50,7 +175,7 @@ def set_profile(profile: str) -> None:
 def set_advance_callbacks(send_notify_fn) -> None:
     """注入推进状态通知回调 · Inject advance notification callback from Gateway.
 
-    story_advance 成功/拒绝 + story_complete 成功后框架层异步通知用户
+    story_flow 的 advance 成功/拒绝 + complete 成功后框架层异步通知用户
     （不依赖 agent 自觉，参考 run_feishu._notify_story_auto_created 模式）。
 
     Args:
@@ -95,9 +220,9 @@ def _notify(kind: str, story_id: str, data: dict | None = None) -> None:
         logger.warning("Advance notify failed (kind=%s, story=%s): %s", kind, story_id, exc)
 
 
-# ── story_advance ──────────────────────────────────────
+# ── action=advance ────────────────────────────────────
 
-async def story_advance_handler(story_id: str) -> str:
+async def advance_handler(story_id: str) -> str:
     """申请推进阶段 · Request phase advancement.
 
     LLM 完成当前 Phase 所有 Task 后调用。
@@ -152,7 +277,7 @@ async def story_advance_handler(story_id: str) -> str:
         return json.dumps({
             "advanced": False,
             "reason": "All phases are already done",
-            "hint": "Use story_complete to finish the story",
+            "hint": "Use story_flow(action='complete') to finish the story",
             "story_status": story.status,
         })
 
@@ -176,7 +301,7 @@ async def story_advance_handler(story_id: str) -> str:
             "reason": reason,
             "phase_status": current_phase.status,
             "missing_tasks": missing_details,
-            "hint": "Mark all tasks as done (via story_progress) before advancing",
+            "hint": "Mark all tasks as done (via story_flow(action='progress')) before advancing",
         }, ensure_ascii=False)
 
     # Check 2: all tasks have progress logs
@@ -196,7 +321,7 @@ async def story_advance_handler(story_id: str) -> str:
             "rejected": True,
             "reason": reason,
             "missing_progress_logs": missing_details,
-            "hint": "Call story_progress for each task before advancing",
+            "hint": "Call story_flow(action='progress') for each task before advancing",
         }, ensure_ascii=False)
 
     # All checks passed → advance
@@ -262,7 +387,7 @@ async def story_advance_handler(story_id: str) -> str:
         })
     else:
         result["all_phases_done"] = True
-        result["hint"] = "All phases are done. Use story_complete to finish the story."
+        result["hint"] = "All phases are done. Use story_flow(action='complete') to finish the story."
         _notify("advanced", story_id, {"all_done": True})
 
     return json.dumps(result, ensure_ascii=False)
@@ -323,9 +448,9 @@ def _send_knocks(
     return knocked
 
 
-# ── story_complete ────────────────────────────────────
+# ── action=complete ───────────────────────────────────
 
-async def story_complete_handler(
+async def complete_handler(
     story_id: str,
     final_summary: str = "",
 ) -> str:
@@ -374,7 +499,7 @@ async def story_complete_handler(
             "reason": reason,
             "missing_items": missing,
             "hint": (
-                "Fix all missing items above, then retry story_complete. "
+                "Fix all missing items above, then retry story_flow(action='complete'). "
                 "This is a hard gate — no exceptions."
             ),
         }, ensure_ascii=False)
@@ -402,51 +527,135 @@ async def story_complete_handler(
 
 # ── Tool definitions ──────────────────────────────────
 
-STORY_ADVANCE_TOOL_DEF: dict[str, Any] = {
-    "name": "story_advance",
-    "description": (
-        "申请推进到下一阶段 · Request phase advancement.\\n"
-        "当完成当前 Phase 的所有 Task 后调用。\\n"
-        "系统会检查所有 Task 是否 done + 有 progress_log。\\n"
-        "通过 → 当前 Phase → Done，下一 Phase → In Progress。\\n"
-        "不通过 → 返回拒绝原因 + 缺失项列表。"
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "story_id": {
-                "type": "string",
-                "description": "Story ID（需求单 ID）",
-            },
-        },
-        "required": ["story_id"],
-    },
-    "handler": story_advance_handler,
-}
 
-STORY_COMPLETE_TOOL_DEF: dict[str, Any] = {
-    "name": "story_complete",
+# ── 工具入口（单 handler · 按 args["action"] 分支）· Single entry point ──────
+
+async def handler(
+    action: str,
+    story_id: str = "",
+    task_id: str = "",
+    status: str = "",
+    summary: str = "",
+    completed_items: list[str] | None = None,
+    current_item: str = "",
+    blockers: list[str] | None = None,
+    artifacts: list[str] | None = None,
+    estimated_remaining_minutes: int = 0,
+    final_summary: str = "",
+) -> str:
+    """需求流程推进工具入口 · The single entry point of the ``story_flow`` tool.
+
+    Args:
+        action: progress | advance | complete
+        story_id: Story ID（三个动作都必填）
+        task_id: progress —— Task ID
+        status: progress —— 'in_progress' | 'done'
+        summary: progress —— 一句话进度描述
+        completed_items / current_item: progress —— 完成子项 / 当前子项
+        blockers: progress —— 阻塞项（非空 ⇒ Task 自动标 Blocked）
+        artifacts: progress —— 产出物路径列表
+        estimated_remaining_minutes: progress —— 预计剩余时间
+        final_summary: complete —— 最终总结（≤500 字符）
+    """
+    act = (action or "").strip().lower()
+
+    if act == "progress":
+        return await progress_handler(
+            story_id=story_id, task_id=task_id, status=status, summary=summary,
+            completed_items=completed_items, current_item=current_item,
+            blockers=blockers, artifacts=artifacts,
+            estimated_remaining_minutes=estimated_remaining_minutes,
+        )
+    if act == "advance":
+        return await advance_handler(story_id=story_id)
+    if act == "complete":
+        return await complete_handler(story_id=story_id, final_summary=final_summary)
+
+    if not act:
+        return f"[story_flow] ❌ 缺少 action · action is required（{' / '.join(STORY_FLOW_ACTIONS)}）"
+    return (
+        f"[story_flow] ❌ 无效 action · Invalid action: '{act}'"
+        f"（{' / '.join(STORY_FLOW_ACTIONS)}）"
+    )
+
+
+# ── tool definition for ToolRegistry ────────────────────────────────
+
+STORY_FLOW_TOOL_DEF: dict[str, Any] = {
+    "name": "story_flow",
     "description": (
-        "申请完成 Story · Request story completion (L3 硬拦截).\\n"
-        "所有 Phase 所有 Task 完成后调用。\\n"
-        "系统强制检查：所有 Task 有 progress_log + 无未处理 Bug。\\n"
-        "不通过 → 硬拒绝（hard reject），必须修复缺失项后重试。"
+        "推动需求前进 · Drive a Story through its lifecycle (one tool, three actions).\n\n"
+        "ACTIONS:\n"
+        "- progress: 汇报 Task 进度（status='in_progress' 开始 / 'done' 完成；"
+        "blockers 非空自动标 Blocked）—— 落 progress_log，推进与完成时被核验 · "
+        "report task progress\n"
+        "- advance: 当前 Phase 全部 Task 完成后申请推进到下一 Phase"
+        "（系统核验 Task 状态 + progress_log；不通过返回缺失项）· advance to the "
+        "next phase\n"
+        "- complete: 申请完成 Story（L3 硬拦截：所有 Task done + 有 progress_log "
+        "+ 无未处理 Bug；不通过硬拒绝）· complete the Story\n\n"
+        "推进 / 完成属于**调度动作**：只有 Story 所有者（且必须是本体）可以做。"
     ),
     "input_schema": {
         "type": "object",
         "properties": {
+            "action": {
+                "type": "string",
+                "enum": list(STORY_FLOW_ACTIONS),
+                "description": "操作类型 · Action: progress / advance / complete",
+            },
             "story_id": {
                 "type": "string",
-                "description": "Story ID（需求单 ID）",
+                "description": "Story ID（需求单 ID，三个动作都必填）· Story id",
+            },
+            "task_id": {
+                "type": "string",
+                "description": "Task ID（仅 progress）· task id",
+            },
+            "status": {
+                "type": "string",
+                "enum": ["in_progress", "done"],
+                "description": "progress：in_progress（开始/进行中）或 done（已完成）",
+            },
+            "summary": {
+                "type": "string",
+                "description": "progress：一句话描述当前进度（≤200 字符）· progress summary",
+            },
+            "completed_items": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "progress：本次完成的子项列表 · completed items",
+            },
+            "current_item": {
+                "type": "string",
+                "description": "progress：当前正在做的子项名称 · current item",
+            },
+            "blockers": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "progress：阻塞项列表（非空 ⇒ Task 自动标 Blocked）",
+            },
+            "artifacts": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "progress：产出物文件路径列表 · artifacts",
+            },
+            "estimated_remaining_minutes": {
+                "type": "integer",
+                "description": "progress：预计剩余时间（分钟）· ETA minutes",
+                "minimum": 0,
             },
             "final_summary": {
                 "type": "string",
-                "description": "最终总结，≤500 字符",
+                "description": "complete：最终总结（≤500 字符）· final summary",
             },
         },
-        "required": ["story_id"],
+        "required": ["action"],
     },
-    "handler": story_complete_handler,
+    "handler": handler,
 }
 
 
+def create_story_flow_tool() -> dict[str, Any]:
+    """返回 story_flow 工具定义（副本）· Return a copy of the story_flow tool def."""
+    return dict(STORY_FLOW_TOOL_DEF)

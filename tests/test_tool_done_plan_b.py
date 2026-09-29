@@ -169,7 +169,7 @@ class TestPlanBToolDoneRouting:
     def test_framework_event_still_fires_without_force(self, adapter, framework_sink):
         """验收 5：非 force 的框架事件照发（走投递点）—— 「事件优先」不被方案 B 吃掉。"""
         r = self._reporter(adapter, throttle_sec=60.0)
-        r.tool_done("story_create", {"entity": "story", "title": "搭建验收流水线"},
+        r.tool_done("story", {"action": "create", "entity": "story", "title": "搭建验收流水线"},
                     result=_PLAN_B_CREATED)
         assert len(framework_sink) == 1
         assert "已创建需求" in framework_sink[0][1]
@@ -178,7 +178,7 @@ class TestPlanBToolDoneRouting:
     def test_non_event_framework_tool_without_force_is_silent(self, adapter, framework_sink):
         """未成事件（建 phase）＋ 非 force ⇒ 零输出（方案 B 的无条件减法）。"""
         r = self._reporter(adapter, throttle_sec=60.0)
-        r.tool_done("story_create", {"entity": "phase", "title": "需求分析"},
+        r.tool_done("story", {"action": "create", "entity": "phase", "title": "需求分析"},
                     result=_PLAN_B_CREATED_PHASE)
         assert framework_sink == []
         assert adapter.send_text_sync.call_count == 0

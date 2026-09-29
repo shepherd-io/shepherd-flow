@@ -108,7 +108,7 @@ REFUSAL_MARK = "⛔"
 #: ⚠️ **契约变更（P2.5 修订 A · 卡片 TASK-0016）**：``send_message`` 曾在这一批里
 #:    （P2 把它和执行类一起禁了）。设计 §L2 原文是「✅ **允「调度类」**：给自己拥有的、
 #:    已存在的 Story 派活 ⇒ 因为这是本体的活」⇒ 本批只留**执行类**；调度类
-#:    （``send_message`` / ``story_advance`` / ``story_complete``）改为**放行但要过
+#:    （``send_message``；``story_flow`` 的 advance / complete 见 WORK_ACTIONS 说明）改为**放行但要过
 #:    调用级附加约束**（必须绑定已有的、自己拥有的 Story）—— 见
 #:    :data:`DISPATCH_ALLOWED_ACTIONS` 与 ``TestDispatchClass`` 的用例。
 WORK_ACTIONS = (
@@ -118,15 +118,15 @@ WORK_ACTIONS = (
     "todo",
     "cron",
     "project_create",
-    "story_create",
-    "story_progress",
+    "story",
+    "story_flow",
     "story_archive",
     # 五动作合并工具（§3.4）：含写动作 ⇒ 整个工具进执行类（读动作一并失去）
     "skill",
 )
 
 #: 调度类：**本轮放行**（本体的活），但必须绑定「已有的、自己拥有的 Story」
-#: ⚠️ 名字必须是**注册名**（``send_message`` / ``story_advance`` / ``story_complete``），
+#: ⚠️ 名字必须是**注册名**（如 ``send_message``；``story_flow`` 已按 §3.4 并入执行类），
 #:    不是模块文件名 —— 与 :data:`SM.DISPATCH_TOOLS` 同源同口径。
 DISPATCH_ALLOWED_ACTIONS = sorted(SM.DISPATCH_TOOLS)
 
@@ -390,11 +390,11 @@ class TestToolsetNarrowing:
         registry = _build_registry()
         registry.set_policy(_policy())
 
-        out = await registry.execute("story_create", {"title": "抢活建的 Story"})
+        out = await registry.execute("story", {"action": "create", "title": "抢活建的 Story"})
 
         assert REFUSAL_MARK in out
         record = registry.get_tool_call_records()[-1]
-        assert (record.tool_name, record.success) == ("story_create", False)
+        assert (record.tool_name, record.success) == ("story", False)
 
     async def test_refusal_lands_in_the_audit_log(self, tmp_path):
         """面③：审计可筛（``approved=False`` / ``by=summary_mode``）。"""
@@ -528,7 +528,7 @@ class TestWokenHostOnlyReports:
             _tool_calls([
                 ("write_file", {"path": str(target), "content": "本体自己写"}),
                 ("terminal", {"command": f"touch {marker}"}),
-                ("story_create", {"title": "本体自己建"}),
+                ("story", {"action": "create", "title": "本体自己建"}),
             ]),
             _text_response("已收敛：结论已收到，下一步建议派分身继续。"),
         ]

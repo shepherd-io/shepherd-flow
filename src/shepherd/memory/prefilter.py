@@ -407,6 +407,21 @@ def _message_text(msg: dict[str, Any]) -> str:
     return str(content)
 
 
+#: Story 工具名判定 · Story-tool name test.
+#:
+#: §3.4 合并后，需求工具叫**裸名** ``story``（六动作：create / list / view / bind /
+#: flow_bind / owner），另有 ``story_flow``（三动作）与三个审批工具
+#: （``story_delete`` / ``story_archive`` / ``story_approval``）。
+#:
+#: ⚠️ 只按前缀 ``story_`` 判会**静默漏掉**裸名 ``story`` —— 而那恰恰是合并后最常用
+#:    的一个（建 / 看 / 绑需求）。失败方向是安静的：``story_event`` 信号不再置位，
+#:    印记预过滤就悄悄不再识别「需求事件」了。所以这里**两种形态都要认**。
+#: （历史坑同源：曾经把文件名 ``story_phase`` 当成注册名写进白名单。）
+def _is_story_tool(name: str) -> bool:
+    """工具名是否属于需求家族 · Whether the tool name belongs to the story family."""
+    return name == "story" or name.startswith("story_")
+
+
 def _tool_uses(messages: Sequence[dict[str, Any]]) -> list[tuple[str, str]]:
     """抽取 (工具名, 参数指纹) · Extract (tool name, args fingerprint) pairs."""
     out: list[tuple[str, str]] = []
@@ -444,7 +459,7 @@ def _collect_signals(
     if uses:
         counts = Counter(uses)
         sig.tool_retry = any(n >= 2 for n in counts.values())
-        sig.story_event = any(name.startswith("story_") for name, _ in uses)
+        sig.story_event = any(_is_story_tool(name) for name, _ in uses)
 
     normalized = [_normalize(t) for t in user_texts_raw]
     normalized = [t for t in normalized if t]

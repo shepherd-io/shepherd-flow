@@ -346,7 +346,7 @@
 ## 十三、代码位置（实现索引）
 
 - `src/shepherd/flow/story_owner.py` —— Story 所有者模型
-- `src/shepherd/tools/story_ownership.py` —— 所有权相关工具
+- `src/shepherd/tools/story.py` —— 需求工具（`owner` 动作 = 所有权查看 / 转让）
 - `src/shepherd/flow/summary_mode.py` —— 汇报回合（含超时兜底、工具收窄开关）
 - `src/shepherd/tools/registry.py` —— 工具策略（名字级 ＋ 调用级；fail-closed）
 - `src/shepherd/gateway/storm_fuse.py` —— 跨会话风暴熔断

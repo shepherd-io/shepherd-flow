@@ -148,7 +148,7 @@ def sec2():
 
     must_vanish = [
         "write_file", "terminal", "patch", "todo", "cron",
-        "project_create", "story_create", "story_progress",
+        "project_create", "story", "story_flow",
     ]
     for name in must_vanish:
         if name in before:
@@ -185,7 +185,7 @@ async def sec3() -> None:
     await registry.execute("terminal", {"command": f"touch {marker}"})
     check("terminal 被拒且命令**真的没跑**", not marker.exists())
 
-    await registry.execute("story_create", {"title": "抢活建的 Story"})
+    await registry.execute("story", {"action": "create", "title": "抢活建的 Story"})
     records = registry.get_tool_call_records()
     print("\n  工具调用记录 · ToolCallRecord:")
     for r in records:
@@ -284,7 +284,7 @@ async def sec5() -> None:
         _tool_calls([
             ("write_file", {"path": str(target), "content": "本体自己写"}),
             ("terminal", {"command": f"touch {marker}"}),
-            ("story_create", {"title": "本体自己建"}),
+            ("story", {"action": "create", "title": "本体自己建"}),
         ]),
         _text("已收敛：分身结论已收到，下一步建议派分身继续。"),
     ]
@@ -305,7 +305,7 @@ async def sec5() -> None:
     check("本体只输出汇报（未下场执行）", "已收敛" in result)
     check("抢活三连（写盘 / 终端 / 建 Story）**一次都没执行**", not target.exists() and not marker.exists())
     check("工具调用清单全是「被拒」", bool(attempted) and all(not r.success for r in registry.get_tool_call_records()))
-    check("模型压根没被给到那些工具", not any(n in offered for n in ("write_file", "terminal", "story_create")))
+    check("模型压根没被给到那些工具", not any(n in offered for n in ("write_file", "terminal", "story", "story_flow")))
     check("读 / 汇报类工具仍在", "read_file" in offered and "write_signal" in offered)
 
     seen = [

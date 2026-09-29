@@ -99,6 +99,10 @@ tool:
     execute_code: "执行"
     db_query: "数据库"
     delegate_task: "委派"
+    # 看板工具（**已实现 · 未接线**）：`src/shepherd/kanban/` 有完整实现
+    # （data / dispatcher / worker / tools · 1060 行 + tests/test_kanban.py），
+    # 只是 `core/loop.py` 的注册表里还没有它们 ⇒ 模型当前看不到、调不到。
+    # 登记先于此保留：接线（另卡）一落，模型侧文案与图标即刻可用。
     kanban_show: "任务"
     kanban_list: "看板"
     kanban_create: "新建"
@@ -108,16 +112,12 @@ tool:
     kanban_heartbeat: "心跳"
     kanban_unblock: "恢复"
     kanban_link: "关联"
-    story_create: "需求"
+    # story 家族（§3.4 合并 · 12 个逐动词工具 → 5 个）：story / story_flow 两个
+    # 合并式工具 + 三个审批类（story_delete / story_archive / story_approval）独立。
+    # 旧 9 个逐动词工具名**不再登记**（模型侧看不到 —— 不留别名）。
+    story: "需求"
+    story_flow: "需求流程"
     story_delete: "需求"
-    story_list: "需求"
-    story_view: "需求"
-    story_bind: "需求"
-    story_flow_bind: "需求"
-    story_phase: "需求"
-    story_progress: "需求"
-    story_advance: "需求"
-    story_complete: "需求"
     story_archive: "归档需求"
     story_approval: "需求审批"
     project_create: "项目"
@@ -127,40 +127,34 @@ tool:
     # later-registered tools — this table grows together with TOOL_ICONS
     list_flute_agents: "牧笛"
     cron: "定时"
-    story_owner: "需求归属"
     write_signal: "共享信号"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
-    story_create: "需求"
     story_delete: "需求"
-    story_list: "需求"
-    story_view: "需求"
-    story_bind: "需求"
-    story_flow_bind: "需求"
-    story_phase: "需求"
-    story_progress: "需求"
-    story_advance: "需求"
-    story_complete: "需求"
     story_archive: "归档需求"
     project_create: "建项目"
     project_list: "项目"
     kanban_list: "看板"
   action:
-    story_create: "创建 {title}"
+    # story 家族（§3.4 合并）：单工具多动作，二级模板按 args["action"] 分支。
+    story:                            # 单工具多动作（按 args[action] 分支）· multi-action tool
+      create: "创建 {title}"
+      list: "查看列表（{status:所有}{verbose:}）"
+      # ↑ 带默认值的占位符 + 相邻占位符片段组（设计 §2.8.3 工具行的可判别性）：
+      #   {status:所有} ⇒ 缺参/空值取「所有」（**不**回落成零信息文本）；
+      #   相邻占位符按「 · 」连接、空片段丢弃 ⇒
+      #     查看列表（open）／查看列表（in_progress）／查看列表（open · 含完整标题）
+      #   verbose 的措辞见 tool.arg_label.story.verbose（空标签 = 不显示）。
+      #   与默认值同形的参数不复述（limit 不在模板里 ⇒ 不呈现）。
+      view: "查看 {story_id}"
+      bind: "绑定 {story_id}"
+      flow_bind: "绑定流程 {flow}"
+      # owner：查看归属（默认）/ 转让（带 new_owner）同一行 —— 转让目标作相邻片段追加
+      owner: "查看归属 {story_id}{new_owner:}"
+    story_flow:                       # 单工具多动作（按 args[action] 分支）· multi-action tool
+      progress: "进度 {story_id}: {summary}"
+      advance: "推进 {story_id}"
+      complete: "完成 {story_id}"
     story_delete: "删除 {story_id}"
-    story_list: "查看列表（{status:所有}{verbose:}）"
-    # ↑ 带默认值的占位符 + 相邻占位符片段组（设计 §2.8.3 工具行的可判别性）：
-    #   {status:所有} ⇒ 缺参/空值取「所有」（**不**回落成零信息文本）；
-    #   相邻占位符按「 · 」连接、空片段丢弃 ⇒
-    #     查看列表（open）／查看列表（in_progress）／查看列表（open · 含完整标题）
-    #   verbose 的措辞见 tool.arg_label.story_list.verbose（空标签 = 不显示）。
-    #   与默认值同形的参数不复述（limit 不在模板里 ⇒ 不呈现）。
-    story_view: "查看 {story_id}"
-    story_bind: "绑定 {story_id}"
-    story_flow_bind: "绑定流程 {flow}"
-    story_phase: "阶段 {story_id}"
-    story_progress: "进度 {story_id}: {summary}"
-    story_advance: "推进 {story_id}"
-    story_complete: "完成 {story_id}"
     story_archive: "归档 {story_id}"
     project_create: "创建 {name}"
     project_list: "查看列表"
@@ -170,9 +164,6 @@ tool:
     # 后加工具的动作级预览 · later-registered tools (action-level preview)
     list_flute_agents: "查看智能体通讯录"
     write_signal: "写入 {signal_type}"
-    story_owner:                     # 单工具多动作（按 args[action] 分支）· multi-action tool
-      view: "查看归属 {story_id}"
-      transfer: "转让给 {new_owner}"
     cron:                            # 单工具多动作（按 args[action] 分支）· multi-action tool
       list: "查看列表"
       show: "查看 {job_id}"
@@ -209,7 +200,7 @@ tool:
   # 人类读的是意图，不是字段名 ⇒ 技术值先查这张表，未登记才按原值显示。
   # **空标签 = 该取值即默认值 ⇒ 不显示**（verbose=false 与不传同形）。
   arg_label:
-    story_list:
+    story:
       verbose:
         "true": "含完整标题"
         "false": ""
@@ -459,7 +450,7 @@ flute:
     log_status: "协议状态：{state}（定级={change_class} 缺失={missing} 多出={extra} 责任={responsibility}）"
     log_alert_channel_down: "协议告警无法经飞书通道送达（桥接未配置）——已在日志留痕"
 
-# 流程绑定工具返回 · Story-to-flow binding tool returns (tools/story_flow_bind.py)
+# 流程绑定工具返回 · Story-to-flow binding tool returns (tools/story.py · action=flow_bind)
 story_flow_bind:
   story_id_required: "必须提供需求编号"
   flow_required: "必须显式提供流程名（本工具不代替匹配、不猜）"

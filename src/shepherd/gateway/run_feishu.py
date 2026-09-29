@@ -313,8 +313,8 @@ def _build_story_context(story_id: str) -> str | None:
             f"## 可执行操作\n"
             f"- 继续补充/复盘/微调：直接对话即可（焦点保持，上下文完整）\n"
             f"- 开始新任务：先 story_archive(story_id='{story_id}') 归档当前 Story"
-            f"（解绑焦点），再 story_create 创建新 Story 并 story_bind\n"
-            f"- 回顾详情: story_view(story_id='{story_id}') 或 /continue {story_id}\n"
+            f"（解绑焦点），再 story(action='create') 创建新 Story 并 story(action='bind')\n"
+            f"- 回顾详情: story(action='view', story_id='{story_id}') 或 /continue {story_id}\n"
         )
 
     # ── archived 焦点（防御：归档时应已解绑，此处兜底标注）──
@@ -326,7 +326,7 @@ def _build_story_context(story_id: str) -> str | None:
             f"{_origin_line}\n"
             f"## 可执行操作\n"
             f"- 继续此话题：/continue {story_id} 重新打开（archived → in_progress）\n"
-            f"- 开始新任务：story_create 创建新 Story 并 story_bind\n"
+            f"- 开始新任务：story(action='create') 创建新 Story 并 story(action='bind')\n"
         )
 
     try:
@@ -344,9 +344,9 @@ def _build_story_context(story_id: str) -> str | None:
         f"## 阶段进度\n{phase_lines}\n\n"
         f"## 操作\n"
         f"- 当前 Phase: 找到第一个 status != 'done' 的阶段继续执行\n"
-        f"- 完成任务 → story_progress(story_id='{story_id}', ...)\n"
-        f"- 阶段完成 → story_advance(story_id='{story_id}')\n"
-        f"- 全部完成 → story_complete(story_id='{story_id}')\n"
+        f"- 完成任务 → story_flow(action='progress', story_id='{story_id}', ...)\n"
+        f"- 阶段完成 → story_flow(action='advance', story_id='{story_id}')\n"
+        f"- 全部完成 → story_flow(action='complete', story_id='{story_id}')\n"
         f"- 解绑需求单: /new\n"
     )
 
@@ -565,8 +565,9 @@ def _human_turn_pending() -> bool:
 
 
 # ── 框架事件投递点注入 · Inject the framework-event sink ──────────────────
-# 模型主动调用的**持久化工具**（story_create / story_archive / story_complete /
-# story_advance / story_delete）由状态层（shepherd.gateway.status）判定为框架
+# 模型主动调用的**持久化工具**（story / story_flow / story_archive / story_delete
+# 的持久变更动作 —— 判据是**结果字段**，见 status._PERSISTENT_CHANGE_SIGNALS）
+# 由状态层（shepherd.gateway.status）判定为框架
 # 事件后，**经本投递层出站**（kind=framework_event ⇒ post+md）——不直调 adapter，
 # 与 `_notify_*` 系列同一条路径（设计 design-message-visual-tiers-v1.0 §四）。
 # ⚠️ 事故：`🗂️ 需求: 归档 story-b483744f` 曾以工具进度灰字呈现（来源②漏网）。
@@ -603,14 +604,14 @@ async def _tool_feishu_delivery(chat_id: str, text: str):
 
 set_send_message_delivery_sink(_tool_feishu_delivery)
 
-# Wire up story_bind callbacks
-from shepherd.tools.story_bind import set_bind_callbacks
-from shepherd.tools.story_flow_bind import (
-    set_locale as story_flow_bind_set_locale,
+# Wire up story bind callbacks + locale (merged into the `story` tool)
+from shepherd.tools.story import (
+    set_bind_callbacks,
+    set_locale as story_set_locale,
 )
 from shepherd.tools.story_delete import set_approval_deps, set_delete_context, set_locale
-from shepherd.tools.story_phase import (
-    set_advance_callbacks as story_phase_set_advance_callbacks,
+from shepherd.tools.story_flow import (
+    set_advance_callbacks as story_flow_set_advance_callbacks,
 )
 # ➕ 会话风暴熔断告警出口（P0 · 设计 §L2.5 兜底）—— 熔断是**持久事实**（已落库），
 #    告警是**推送动作**；出口不接 ⇒ 人类收不到（只记日志 = 可发现的缺失）。
@@ -658,14 +659,14 @@ set_archive_callbacks(_bind_fn_wrapper, _unbind_fn_wrapper, _get_story_wrapper)
 # ── P-Tools · 项目上下文：「当前 Story」注入 ──
 # 路径类工具（read_file / write_file / patch / search_files / terminal）要回答
 # 「本次任务该在哪」，唯一入口是 shepherd.flow.project_context。Gateway 在这里把
-# 「本会话焦点 Story」的取用方式注入进去（与 story_bind / story_archive 同模式）——
+# 「本会话焦点 Story」的取用方式注入进去（与 story / story_archive 同模式）——
 # 工具层因此不必知道 chat_id/user_id 的映射，也不必自己拼 SQL。
 from shepherd.flow.project_context import set_story_id_provider  # noqa: E402
 
 set_story_id_provider(_get_story_wrapper)
 
-# ── story_phase 推进状态通知 · story_advance/complete status notifications ──
-# story_advance 成功/拒绝 + story_complete 成功后框架层异步发飞书告知用户
+# ── story_flow 推进状态通知 · advance/complete status notifications ──
+# story_flow 的 advance 成功/拒绝 + complete 成功后框架层异步发飞书告知用户
 # （不依赖 agent 自觉，参考 _notify_story_auto_created 模式）。
 def _chat_ids_for_story(story_id: str) -> list[str]:
     """反向查找绑定了该 Story 的会话 chat_id（_session_story_map: chat_id:user_id → story_id）。
@@ -763,7 +764,7 @@ def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
         print(f"[story-notify] failed (kind={kind}, story={story_id}): {exc}", flush=True)
 
 
-story_phase_set_advance_callbacks(_send_story_advance_notify)
+story_flow_set_advance_callbacks(_send_story_advance_notify)
 
 
 # ── 会话风暴熔断 · 告警出口（P0 · 设计 §L2.5 兜底）──────────────────────
@@ -916,8 +917,8 @@ todo_set_locale(reporter.locales.lang)
 loop_set_locale(reporter.locales.lang)
 # cron 工具返回消息语言与 reporter 对齐 · align cron tool locale with reporter
 cron_set_locale(reporter.locales.lang)
-# story_flow_bind 返回消息语言与 reporter 对齐 · align story_flow_bind locale with reporter
-story_flow_bind_set_locale(reporter.locales.lang)
+# story 工具返回消息语言与 reporter 对齐 · align story tool locale with reporter
+story_set_locale(reporter.locales.lang)
 
 # ── Review Agent: fork review every N turns ──
 # skill_manage 默认写入 L3（profile 专属技能目录），不污染 L1 开源仓库树。
@@ -1063,7 +1064,7 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
 
     flow_name 非空（自动创建命中流程型 Flow，如 test-flow/ops-flow/coding-flow）
     → 按对应 Flow 模板生成 Phase（Story 创建即有阶段，
-    story_advance 可直接推进，不再依赖 agent 自觉调 story_create(flow=...) 建 Phase）。
+    story_flow(action='advance') 可直接推进，不再依赖 agent 自觉调 story(action='create', flow=...) 建 Phase）。
     未知 Flow / 无模板 → 仍为裸 Story（不报错，由调用方兜底）。
 
     **统一触发源**：本函数改走 ``trigger_story``（唯一入口）—— 来源类型 / 来源标识 /
@@ -1445,8 +1446,8 @@ def _build_story_confirm_prompt(current_story_id: str, new_flow: str) -> str:
         "  ① 归档当前 Story 并开新任务？\n"
         "  ② 继续讨论当前 Story（复盘/补充）？」\n"
         "若用户选 ①：先调 story_archive(story_id='<当前story_id>') 归档并解绑焦点，"
-        "再 story_create(entity='story', title='<新任务一句话摘要>', flow='<new_flow>') 创建新 Story，"
-        "然后 story_bind(story_id='<新story_id>') 绑定会话，最后按流程执行。\n"
+        "再 story(action='create', entity='story', title='<新任务一句话摘要>', flow='<new_flow>') 创建新 Story，"
+        "然后 story(action='bind', story_id='<新story_id>') 绑定会话，最后按流程执行。\n"
         f"若用户选 ②：保持当前 Story 焦点，继续讨论/复盘/补充，不创建新 Story。\n"
         f"（本次命中的新 Flow：{new_flow}）"
     )
@@ -1481,8 +1482,8 @@ def _build_low_confidence_confirm_prompt(run_flow_matches, story_id: str) -> str
         "",
         "本轮只做澄清，不要开始执行任何流程步骤：",
         f"1. 用一句话向用户说明「命中了 {flow}，但不确定是不是你要的」，并反问是否按 `{flow}` 开工；",
-        f"2. 用户确认 → story_create(entity=\"story\", title=\"<任务一句话摘要>\", flow=\"{flow}\") "
-        "创建带模板 Story，再 story_bind(story_id='<新 story_id>') 切换焦点，然后按该流程执行；",
+        f"2. 用户确认 → story(action='create', entity=\"story\", title=\"<任务一句话摘要>\", flow=\"{flow}\") "
+        "创建带模板 Story，再 story(action='bind', story_id='<新 story_id>') 切换焦点，然后按该流程执行；",
         "3. 用户否认/改口 → 按用户真实意图处理；这个裸容器用不上就 story_archive 归档（避免焦点错位）。",
         "不要擅自开始任何流程，等用户明确答复。",
     ]
@@ -1511,7 +1512,7 @@ def _build_flow_selection_prompt(run_flow_matches, story_id: str = "", story_aut
     （flow_name="" 的裸 Story，story_auto_created=True）或会话已有焦点。
     选择 prompt 通过 user 消息前缀强注入（Zone 2 易被忽略），并明确：
     - 本轮只澄清，不执行任何流程步骤
-    - 用户选定后 story_create(entity="story", flow="<所选>") 绑定容器
+    - 用户选定后 story(action='create', entity="story", flow="<所选>") 绑定容器
     """
     lines = [
         "【⚠️ 检测到多个可能的 Flow — 请先澄清用户意图】",
@@ -1526,15 +1527,15 @@ def _build_flow_selection_prompt(run_flow_matches, story_id: str = "", story_aut
         if story_auto_created:
             lines.append(
                 f"✅ Story 容器已自动建好（story_id: {story_id}，裸容器，尚未绑定 Flow）。"
-                "用户选定 Flow 后：先 story_create(entity=\"story\", title=\"<任务一句话摘要>\", "
+                "用户选定 Flow 后：先 story(action='create', entity=\"story\", title=\"<任务一句话摘要>\", "
                 "flow=\"<所选 Flow>\") 创建带模板 Story，"
-                "再 story_bind(story_id='<新 story_id>') 切换焦点，然后按所选 Flow 执行。"
+                "再 story(action='bind', story_id='<新 story_id>') 切换焦点，然后按所选 Flow 执行。"
             )
         else:
             lines.append(
                 f"（当前会话已有 Story 容器：{story_id}。若用户选定 Flow 开始新任务："
-                "先 story_create(entity=\"story\", title=\"<任务一句话摘要>\", flow=\"<所选 Flow>\") "
-                "创建带模板 Story，再 story_bind(story_id='<新 story_id>') 切换焦点。）"
+                "先 story(action='create', entity=\"story\", title=\"<任务一句话摘要>\", flow=\"<所选 Flow>\") "
+                "创建带模板 Story，再 story(action='bind', story_id='<新 story_id>') 切换焦点。）"
             )
     lines.append("本轮只做澄清：请向用户反问确认想执行哪个 Flow，不要开始执行任何流程步骤。")
     lines.append("不要擅自开始任何流程，等用户明确选择后再继续。")
@@ -3726,7 +3727,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     elif len(run_flow_matches) > 1:
         # 多 Flow 命中 → 反问用户意图，不注入任何具体流程。
         # Zone 2 保留基础选择 prompt（弱通道·辅助，design 三级强度第 1 级）；
-        # 强注入走 user 前缀（增强版含 story_id + story_create 绑定指令，
+        # 强注入走 user 前缀（增强版含 story_id + story(action='create') 绑定指令，
         # 见下方 prefix 拼装段）。容器保险：有流程型候选时 _resolve_auto_story
         # 已先裸建 Story；全部工具型候选则不建容器，本 Zone 2 为唯一反问通道。
         flow_instructions_parts.append(_build_flow_selection_prompt(run_flow_matches))
@@ -3739,7 +3740,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         flow_manifests = []
 
     # 裸 Story（无 Flow）→ 注入 flow-selector 指导选 Flow。
-    # 多命中本轮不注入通用 flow-selector：Story 刚裸建，候选列表 + story_create 绑定
+    # 多命中本轮不注入通用 flow-selector：Story 刚裸建，候选列表 + story(action='create') 绑定
     # 指令已由选择 prompt 覆盖（Zone 2 弱通道 + user 前缀强通道），避免双注入冲突
     # （防双注入风险：同一选择意图不被两条 prompt 重复强注入）。
     # story_confirm（R2/R3 低置信命中）同样不注入：容器是**猜测**建出来的，
@@ -3754,7 +3755,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 f"story_id: {story_id}\n"
                 f"当前 Story 没有绑定任何 Flow。\n"
                 f"在 Phase 1（对齐需求）结束时，根据对任务的理解选择合适的 Flow：\n"
-                f"→ story_create(entity=\"story\", title=\"{story_title}\", flow=\"<模板名>\")\n\n"
+                f"→ story(action='create', entity=\"story\", title=\"{story_title}\", flow=\"<模板名>\")\n\n"
                 f"{FLOW_SELECTOR_OPTIONS}\n"
                 f"不确定就用 coding-flow。"
             ))
@@ -3773,8 +3774,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             if fm.rule.target == "shepherd-story":
                 _unbound_story_hints.append(
                     "【⚠️ 当前会话未绑定 Story】\n"
-                    "建议先调 story_list() 查看现有 Story：\n"
-                    "- 有新任务 → story_create\n"
+                    "建议先调 story(action='list') 查看现有 Story：\n"
+                    "- 有新任务 → story(action='create')\n"
                     "- 有未完成的 → 列出并询问用户选哪个，不要直接绑定\n"
                     "- 临时咨询 → 忽略此提示\n"
                 )

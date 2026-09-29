@@ -47,7 +47,7 @@ list_flute_agents(name="agent-b")       → 查找特定 Agent
 ## 发送示例
 
 ```
-send_message(target="flute:agent-b", message="发现 story_view bug", flute_type="task", story_id="story-xxx")
+send_message(target="flute:agent-b", message="发现 story 工具 bug", flute_type="task", story_id="story-xxx")
 send_message(target="flute:agent-a", message="请帮忙加 search_files 工具", flute_type="task", story_id="story-xxx")
 send_message(target="flute:agent-b", message="已修，commit abc", flute_type="done", story_id="story-xxx")
 send_message(target="flute:agent-b", message="这个字段的语义是什么？", flute_type="feedback")

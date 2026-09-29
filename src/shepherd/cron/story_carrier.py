@@ -24,7 +24,7 @@
   （绑定模式非 none 而 flow 为空 → 创建任务时即报错，不入库）。
 - 未声明 binding 的既有任务默认 ``none``，行为与第二批完全一致（向后兼容）。
 - 写回落在 Story 的**当前阶段**下一条「执行记录」任务 + 进度日志；不调用
-  ``refresh_phase_statuses``，避免定时任务替智能体推进阶段（推进仍由 story_advance
+  ``refresh_phase_statuses``，避免定时任务替智能体推进阶段（推进仍由 story_flow 的 advance
   的检查点把关）。
 
 Design: docs/design/scheduling.md

@@ -9,7 +9,7 @@
   ① CLI 建 / 列 / 看 —— 人用入口，``created_by`` = ``cli:<OS user>``
   ② **无审批通道 ⇒ 即时拒绝** —— 不落任何项目行、不发卡、**不挂 TTL**
   ③ **有授权 ⇒ 建成** —— 且 ``created_by`` = **授权人**（``human:<open_id>``）
-  ④ 端到端 —— CLI 建的项目 **立刻** 能被 ``story_create(project=...)`` 用上
+  ④ 端到端 —— CLI 建的项目 **立刻** 能被 ``story(action="create", project=...)`` 用上
 
 ⚠️ 无项目行 = 「不留半成品」的机器判据：所有拒绝路径都必须让 ``projects`` 行数不变。
 """
@@ -478,8 +478,8 @@ class TestCli:
 @pytest.mark.asyncio
 async def test_cli_project_is_immediately_usable_by_story_create(tmp_path, monkeypatch):
     """真·端到端：**子进程**跑 ``python -m shepherd.cli project create`` ⇒
-    同一个 flow.db 上 ``story_create(project=...)`` 立刻绑得上（贴的是真输出）."""
-    from shepherd.tools.story_create import handler as story_create
+    同一个 flow.db 上 ``story(action="create", project=...)`` 立刻绑得上（贴的是真输出）."""
+    from shepherd.tools.story import handler as story_handler
 
     db_path = str(tmp_path / "e2e-flow.db")
     project_dir = tmp_path / "workspace"
@@ -502,7 +502,7 @@ async def test_cli_project_is_immediately_usable_by_story_create(tmp_path, monke
     monkeypatch.setattr(flow_db, "DB_PATH", db_path)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", db_path)
     created = json.loads(
-        await story_create(entity="story", title="用 CLI 建的项目", project="cli-e2e")
+        await story_handler(action="create", entity="story", title="用 CLI 建的项目", project="cli-e2e")
     )
 
     assert "error" not in created, created

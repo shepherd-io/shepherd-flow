@@ -37,7 +37,7 @@
   判据口径只有一处（:func:`_anchor_root` + :func:`_outside_anchor`），标注与审计不会漂移。
 
 「当前 Story」从哪来 · Where "current Story" comes from：
-  :func:`set_story_id_provider` —— 与 ``story_bind`` / ``story_archive`` 同款的**注入**模式，
+  :func:`set_story_id_provider` —— 与 ``story`` / ``story_archive`` 同款的**注入**模式，
   Gateway 启动时把「本会话焦点 Story」的取用方式注进来（见 ``gateway/run_feishu.py``）。
   没有注入时回退环境变量 ``SHEPHERD_STORY_ID``（cron / CLI 场景）。
   **两者都没有 ⇒ 返回 None**（未绑定 ⇒ 走铁律 1）。
@@ -98,7 +98,7 @@ _story_id_provider: Optional[Callable[[], Optional[str]]] = None
 def set_story_id_provider(provider: Optional[Callable[[], Optional[str]]]) -> None:
     """注入「当前 Story」的取用方式（Gateway 调用）· Inject the current-story getter.
 
-    与 ``story_bind`` / ``story_archive`` 的 ``set_*_callbacks`` 同模式：
+    与 ``story`` / ``story_archive`` 的 ``set_*_callbacks`` 同模式：
     模块**不知道**会话如何保存焦点（chat_id/user_id 映射在 Gateway 里），
     只要求一个「问它就能拿到 story_id」的函数。传 ``None`` ⇒ 撤销注入。
     """
@@ -150,7 +150,7 @@ def resolve_context(story_id: Optional[str] = None) -> Optional[StoryProjectCont
 def context_dict(ctx: Optional[StoryProjectContext]) -> Optional[dict]:
     """上下文 → 平铺字典 ``{project, paths[{name, path, role}], primary}``（展示用）.
 
-    形状照抄验收单 §①，供 ``story_view`` 一类展示面直接消费（本卡不改展示面）。
+    形状照抄验收单 §①，供 ``story`` 的 view 动作一类展示面直接消费（本卡不改展示面）。
     """
     if ctx is None:
         return None

@@ -304,11 +304,39 @@ class TestScoring:
         messages = [
             {"role": "user", "content": "这个进展记一下"},
             {"role": "assistant", "content": [
-                {"type": "tool_use", "name": "story_create", "input": {}},
+                {"type": "tool_use", "name": "story", "input": {}},
             ]},
         ]
         d = ImprintPrefilter(echo=False).evaluate(session_id="s_story", messages=messages)
         assert "B.story_event" in d.matched
+
+    def test_structural_story_family_names_all_recognized(self):
+        """§3.4 合并后：**裸名** ``story`` 与 ``story_*`` 前缀都要认。
+
+        合并前九个逐动词工具全带 ``story_`` 前缀，只按前缀判是够的；合并后最常用的
+        主工具叫**裸名** ``story`` ⇒ 只认前缀会**安静地**漏掉「建 / 看 / 绑需求」
+        这些事件（印记预过滤不再置位），而这条用例就是那份静默的守卫。
+        """
+        for name in ("story", "story_flow", "story_delete",
+                     "story_archive", "story_approval"):
+            messages = [
+                {"role": "user", "content": "这个进展记一下"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "name": name, "input": {}},
+                ]},
+            ]
+            d = ImprintPrefilter(echo=False).evaluate(
+                session_id=f"s_story_{name}", messages=messages)
+            assert "B.story_event" in d.matched, f"{name} 未被识别为需求事件"
+        # 反面：非需求工具**不得**置位（否则信号就成了噪音）
+        messages = [
+            {"role": "user", "content": "这个进展记一下"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "read_file", "input": {}},
+            ]},
+        ]
+        d = ImprintPrefilter(echo=False).evaluate(session_id="s_story_neg", messages=messages)
+        assert "B.story_event" not in d.matched
 
     def test_structural_repeated_intent(self):
         messages = _turn("再跑一遍") + _turn("再跑一遍")

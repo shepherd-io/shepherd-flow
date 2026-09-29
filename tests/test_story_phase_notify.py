@@ -1,10 +1,10 @@
 """Story 推进状态通知测试。
 
 覆盖:
-- story_advance 成功 → 回调 advanced（含下一阶段 sequence/title）
-- story_advance 拒绝（任务未完成 / 无进度日志）→ 回调 advance_rejected（含 reason）
-- story_advance 最后一阶段 → 回调 advanced（all_done=True）
-- story_complete 成功 → 回调 completed
+- story_flow(action="advance") 成功 → 回调 advanced（含下一阶段 sequence/title）
+- story_flow(action="advance") 拒绝（任务未完成 / 无进度日志）→ 回调 advance_rejected（含 reason）
+- story_flow(action="advance") 最后一阶段 → 回调 advanced（all_done=True）
+- story_flow(action="complete") 成功 → 回调 completed
 - 无回调注入 → 工具照常工作不崩溃
 - locales: story.advanced / advance_rejected / advance_all_done / completed 中英渲染
 - run_feishu 接线：set_advance_callbacks 注入 + _send_story_advance_notify 定义
@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 import shepherd.flow.db as flow_db
-from shepherd.tools import story_phase
+from shepherd.tools import story_flow as story_phase
 from shepherd.locales import LocaleManager
 
 RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
@@ -116,7 +116,7 @@ class TestAdvanceNotify:
         _mk_phase(flow_env, "story-notify-0001", "开发", 2)
         _mk_task_done_with_log(flow_env, ph1, "story-notify-0001", "写需求文档")
 
-        result = _run(story_phase.story_advance_handler("story-notify-0001"))
+        result = _run(story_phase.advance_handler("story-notify-0001"))
         data = json.loads(result)
 
         assert data["advanced"] is True
@@ -133,7 +133,7 @@ class TestAdvanceNotify:
         ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
         _mk_task_open(flow_env, ph1, "story-notify-0001", "写需求文档")
 
-        result = _run(story_phase.story_advance_handler("story-notify-0001"))
+        result = _run(story_phase.advance_handler("story-notify-0001"))
         data = json.loads(result)
 
         assert data["rejected"] is True
@@ -149,7 +149,7 @@ class TestAdvanceNotify:
         ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
         _mk_task_done_no_log(flow_env, ph1, "story-notify-0001", "写需求文档")
 
-        result = _run(story_phase.story_advance_handler("story-notify-0001"))
+        result = _run(story_phase.advance_handler("story-notify-0001"))
         data = json.loads(result)
 
         assert data["rejected"] is True
@@ -164,7 +164,7 @@ class TestAdvanceNotify:
         ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
         _mk_task_done_with_log(flow_env, ph1, "story-notify-0001", "写需求文档")
 
-        result = _run(story_phase.story_advance_handler("story-notify-0001"))
+        result = _run(story_phase.advance_handler("story-notify-0001"))
         data = json.loads(result)
 
         assert data["advanced"] is True
@@ -177,7 +177,7 @@ class TestAdvanceNotify:
 
     def test_advance_not_found_no_notify(self, flow_env, notify_collector):
         """Story 不存在 → error 返回，不触发通知。"""
-        result = _run(story_phase.story_advance_handler("story-missing"))
+        result = _run(story_phase.advance_handler("story-missing"))
         assert json.loads(result)["error"]
         assert notify_collector == []
 
@@ -197,7 +197,7 @@ class TestCompleteNotify:
         conn.commit()
         conn.close()
 
-        result = _run(story_phase.story_complete_handler("story-notify-0001", "完成了"))
+        result = _run(story_phase.complete_handler("story-notify-0001", "完成了"))
         data = json.loads(result)
 
         assert data["completed"] is True
@@ -214,7 +214,7 @@ class TestCompleteNotify:
         ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
         _mk_task_open(flow_env, ph1, "story-notify-0001", "写需求文档")
 
-        result = _run(story_phase.story_complete_handler("story-notify-0001"))
+        result = _run(story_phase.complete_handler("story-notify-0001"))
         data = json.loads(result)
 
         assert data["rejected"] is True
@@ -229,7 +229,7 @@ class TestNoCallbackSafety:
         ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
         _mk_task_done_with_log(flow_env, ph1, "story-notify-0001", "写需求文档")
 
-        result = _run(story_phase.story_advance_handler("story-notify-0001"))
+        result = _run(story_phase.advance_handler("story-notify-0001"))
         assert json.loads(result)["advanced"] is True
 
     def test_callback_raise_does_not_break_advance(self, flow_env, monkeypatch):
@@ -242,7 +242,7 @@ class TestNoCallbackSafety:
         ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
         _mk_task_done_with_log(flow_env, ph1, "story-notify-0001", "写需求文档")
 
-        result = _run(story_phase.story_advance_handler("story-notify-0001"))
+        result = _run(story_phase.advance_handler("story-notify-0001"))
         assert json.loads(result)["advanced"] is True
 
 
@@ -273,13 +273,13 @@ class TestNotifyLocales:
 class TestRunFeishuNotifyWiring:
     """run_feishu 接线（AST 源码检查，避免 import 副作用）：
 
-    - 导入 story_phase.set_advance_callbacks
+    - 导入 story_flow.set_advance_callbacks
     - 定义 _send_story_advance_notify + _chat_ids_for_story
-    - 启动时注入 story_phase_set_advance_callbacks(_send_story_advance_notify)
+    - 启动时注入 story_flow_set_advance_callbacks(_send_story_advance_notify)
     """
 
     def test_imports_set_advance_callbacks(self):
-        assert "set_advance_callbacks as story_phase_set_advance_callbacks" in RUN_FEISHU_SRC
+        assert "set_advance_callbacks as story_flow_set_advance_callbacks" in RUN_FEISHU_SRC
 
     def test_notify_sender_defined(self):
         tree = RUN_FEISHU_TREE
@@ -291,7 +291,7 @@ class TestRunFeishuNotifyWiring:
         assert "_chat_ids_for_story" in func_names
 
     def test_callback_wired_at_startup(self):
-        assert "story_phase_set_advance_callbacks(_send_story_advance_notify)" in RUN_FEISHU_SRC
+        assert "story_flow_set_advance_callbacks(_send_story_advance_notify)" in RUN_FEISHU_SRC
 
     def test_notify_uses_locale_keys(self):
         # 三种通知都走 locales 文案（zh/en 单语并轨，不硬编码双语）
