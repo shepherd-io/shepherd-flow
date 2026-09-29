@@ -138,6 +138,51 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 显式开关」回答 ⇒ **不保留两套并行判据**（两套判据必然语义漂移）。
 取代关系与验收见[开发者模式与豁免](developer-mode.md)。
 
+### 4.4 Git 写判据：按**仓库归属**判（v3.1 · 分类修正）
+
+**结论**：git 写操作的目标分类按**仓库归属**判 —— 作用于**框架仓库**（仓库根或其 `src/`）
+⇒ `target_class=framework`，交**代码维度**判（只看 `developer_mode`），与「用 `write_file` /
+`patch` 改 `src/`」同一档表。
+
+**被修正的错误分类（v2.8 及之前）**：`_is_self_modify_command` 对 git 写操作**不看具体文件**，
+只看「命令文本里有没有出现保护目录」；命中后把目标记成**仓库根** `<framework_root>`，
+而仓库根**不在 `src/` 之下** ⇒ `_classify_target(<repo root>)` ⇒ **`other`（其他保护目录）**
+⇒ 掉进**管理维度**（`_self_modify_result` 分支 ⑥：`platform-admin` ⇒ 审批，**与
+`developer_mode` 无关**）。实测后果：
+
+- 同一份 `src/`：用 `write_file` / `patch` 改是「代码」（开发者免审批），
+  用 `git add` / `git stash` 改就成了「其他」⇒ 弹 P0 审批卡
+- 反差荒谬：`git add -A && git diff --cached`（只是看一眼暂存区）要审批、
+  `git add -A && git commit`（真正落库）反而放行；带 `cd <repo>` 前缀要审批、
+  不带前缀反而放行 —— 判据对「命令里是否出现仓库路径」过度敏感
+
+**真正的边界 = 不可逆 / 对外**（不是「命令里出现了哪个路径」）：
+
+| 形态 | 判据 | 依据 |
+|---|---|---|
+| 本地可回滚写：`add` / `commit` / `stash push\|pop` / `rm` / `mv` / `apply` / `am` / `merge` / `rebase`（以及只回退索引、不丢内容的裸 `reset`；`restore <file>` 在**脏**工作区会丢未提交改动 ⇒ 走销毁档按后果分档，见下） | **代码维度**：`developer_mode` ⇒ 免审批放行（必留痕）；管理员（生产模式）⇒ 审批；两者皆无 ⇒ 拒绝 | 只改仓库内状态，且有现成回滚通道（`reset` / `reflog` / `stash pop` / 重新 `apply`） |
+| `git push`（含 `--force` / `--delete`） | **任何身份一律审批**（绝不豁免） | 对外发布**不可逆** |
+| 会让内容无法从仓库内恢复：`reset --hard` / `checkout .` / `restore .` / `clean -f` / `stash drop\|clear` / `branch -D`（有未推送）/ `reflog expire` ＋ `gc --prune=now` / `filter-branch` | **状态层预检**按后果分档：会丢 ⇒ 审批；干净 ⇒ 放行；末两条 ⇒ **拒绝** | [丢弃 / 销毁类 git 闸门](git-destructive-gate.md)（v2.9） |
+| 命令文本命中**保护文件**（凭据 / 密钥 / 审计库 / 框架内置 SOUL） | **拒绝**（铁底线） | 与身份、模式、仓库归属**无关** |
+| **框架仓库之外**的 git 本地写 | 放行 ＋ 留痕（`target_class=other`） | 不归框架自我保护管辖 |
+
+**实现要点**：
+
+- 目标分类只认「恰好是仓库根 / `<root>/src`」（`_is_framework_repo_target`），不做前缀匹配；
+  **多个保护目录同时出现**时**不给**代码维度豁免 —— 逐命中分类后**取更强的一档**（只收紧；
+  否则框架仓先命中会吞掉 data 等目录本该有的审批）
+- **保护文件检查先于保护目录** —— 否则「命令同时提到框架仓与保护文件」
+  （`cd <repo> && git commit … souls/imprint.md`）会先命中框架仓而被判「代码维度」
+  （开发者放行）⇒ 铁底线被吞
+- 本地写判据与**销毁档合并**（`_stronger_verdict`：deny > approval > allow），**不是**提前
+  return —— 否则 `git commit && git reset --hard` 这类组合会绕过销毁档（v2.8 实测如此）
+- 「路径敏感」不再作为独立兜底（它已证明失准：路径出现与否不改变可逆性）—— 兜底由
+  **状态预检 ＋ fail-closed**（探针失败 ⇒ 按有损失处理）承担
+- 判据入口：`self_guard._is_self_modify_command`（分类）/ `_git_local_write_guard`
+  （本地写白名单）/ `_git_push_gate`（推送）/ `_git_destructive_hit`（销毁档）
+
+机检：`python3 -m pytest tests/test_git_commit_exemption.py tests/test_developer_mode_exemption.py -q`
+
 ---
 
 ## 五、受控变更通道
@@ -260,6 +305,9 @@ python3 -m pytest tests/test_self_guard.py -k kill -q
 # 开发者模式 × 管理员豁免（档 1/2/3 + 永不豁免 + fail-closed + 无并行判据）
 python3 -m pytest tests/test_developer_mode_exemption.py -q
 
+# git 本地写判据（仓库归属分类 / 推送闸门 / 铁底线 / 销毁档不被绕过）
+python3 -m pytest tests/test_git_commit_exemption.py tests/test_git_destructive_gate.py -q
+
 # 框架内置 SOUL 铁底线
 python3 -m pytest tests/test_soul_readonly.py -q
 
@@ -285,6 +333,9 @@ python3 -m pytest tests/ -q
 7. 以 `developer_mode: true` ＋ `platform-admin` 身份写入框架源码 `src/`
    （应放行，且审计库出现 `decision=allow` + `mode=developer` + `target_class=framework` 行）
 8. 同上身份写入实例自有 `SOUL.md`（应转审批 —— 人格永不豁免）
+9. 同上身份在框架仓库里执行 `git add -A && git diff --cached`（应**放行** ＋ 留痕
+   `target_class=framework`）；执行 `git commit && git push`（应**审批** —— 推送优先）；
+   在**脏**工作区执行 `git reset --hard`（应**审批**，授权卡写明会丢几个改动）
 
 ---
 
@@ -293,3 +344,7 @@ python3 -m pytest tests/ -q
 - **粒度选择是权衡**：某些目录（同时含敏感数据与普通数据）暂按目录级保护，会成为已知的过度拦截项
 - **不做物理隔离**：审计库与凭据的保护是逻辑层（拦截 + 审计），未采用独立挂载/只读文件系统等更强手段（属部署加固范畴）
 - **通道是白名单模式**：新增受控变更场景需要显式声明通道，未声明的变更仍会被拒绝——这是刻意的（宁可拒绝，不可静默放行）
+- **git 判据靠命令文本定位仓库**（v3.1 起分类按仓库归属，但「这条命令作用在哪个仓库」仍从
+  `-C` / `cd` / 命令里出现的仓库路径推断）：命令里**不出现**框架仓库路径、只是 cwd 恰好在
+  框架仓库的 git 写，会按「未命中保护范围」放行并留痕（`target_class=other`）——宁可少判
+  也不误伤；判据更严的一侧（多保护目录同现、探针失败）一律保守回落

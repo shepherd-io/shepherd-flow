@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 
 import pytest
 
@@ -486,3 +487,120 @@ def test_audit_records_deny_for_soul(_hermetic_home, monkeypatch):
     assert ev["decision"] == "deny" and ev["target_class"] == "soul"
     assert ev["operator_profile"] == "std" and ev["operator_role"] == "standard"
     assert SelfIdentity.profile_id() == "std"
+
+
+# ── 验收 #9（v3.1）：git 写的目标分类**按仓库归属**判 ──────────────────
+# 真源 · Source: docs/security/self-guard.md §Git 写判据
+#
+# 动因（实测）：同一份 ``src/``，用 ``write_file`` / ``patch`` 改是「代码」（开发者免审批），
+# 用 ``git add`` / ``git stash`` 改却因「目标 = 仓库根（不在 src/ 之下）」被归成 ``other``
+# ⇒ 弹 P0 审批卡（``_self_modify_result`` 分支 ⑥，**与 developer_mode 无关**）。
+# v3.1 的分类修正：git 写作用于**框架仓库**（仓库根或其 ``src``）⇒ ``target_class=framework``
+# ⇒ 交代码维度判（与「用文件工具改 src/」同一档表）。
+# ⚠️ 边界（裁决）：真正要守的是「**不可逆 / 对外**」而不是「哪个 git 子命令」——
+#   · 本地可回滚写（白名单）⇒ 代码维度
+#   · ``git push`` ⇒ 任何身份一律审批（推送闸门，未被本修正放宽）
+#   · 丢弃 / 销毁形态 ⇒ v2.9 状态层预检按后果分档（见 tests/test_git_destructive_gate.py）
+#   · 保护文件（铁底线）与「多个保护目录同时出现」⇒ 不给代码维度豁免（保守）
+
+_GIT_ENV = ("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+            "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main")
+
+
+def _git(repo, *args) -> None:
+    subprocess.run(list(_GIT_ENV) + list(args), cwd=str(repo), check=True,
+                   capture_output=True, text=True)
+
+
+def _make_repo(path, *, dirty: bool = False):
+    """建一个**真实** git 仓库（销毁档的只读探针要跑 ``status --porcelain``）。"""
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q")
+    (path / "f.txt").write_text("one\n", encoding="utf-8")
+    _git(path, "add", "-A")
+    _git(path, "commit", "-qm", "baseline")
+    if dirty:
+        (path / "f.txt").write_text("one\ndirty\n", encoding="utf-8")
+    return path
+
+
+def test_git_write_in_other_repo_stays_out_of_framework_scope(_hermetic_home, monkeypatch, tmp_path):
+    """仓库归属边界：**其他仓库**的 git 本地写不归框架自我保护管辖（放行 ＋ 留痕口径不变）。
+
+    反过来说：目标分类只认「框架仓库」——不得把别的仓库的写也当成框架源码（那才是误伤）。
+    """
+    other = _make_repo(tmp_path / "other-repo")
+    for pid in ("dev-admin", "std"):
+        _as(monkeypatch, pid)
+        r = check_command(f"cd {other} && git add -A")
+        assert not r.blocked and r.decision == "allow", pid
+        assert r.target_class == "other", pid
+
+
+def test_protected_file_iron_rule_beats_framework_git_write(_hermetic_home, monkeypatch):
+    """🔴 铁底线：命令文本命中**框架内置 SOUL** ⇒ 带 ``cd <framework>`` 也一律 deny。
+
+    既有次序是「保护目录 → 保护文件」，框架仓一律归 ``other``（审批）时差别不显；
+    v3.1 框架仓改判「代码维度」（开发者放行）后**必须**把文件级检查提到前面，
+    否则这一句就从 approval 变成 allow ⇒ 铁底线被吞。
+    """
+    for pid in ("dev-admin", "prod-admin", "std"):
+        _as(monkeypatch, pid)
+        r = check_command(f"cd {get_framework_root()} && git commit -m x {FRAMEWORK_SOUL}")
+        assert r.blocked and r.decision == "deny", pid
+        assert r.target_class == "protected_file", pid
+        r = check_command(f"cd {get_framework_root()} && git add -A {FRAMEWORK_SOUL}")
+        assert r.blocked and r.decision == "deny", pid
+        assert r.target_class == "protected_file", pid
+
+
+def test_framework_write_touching_another_protected_dir_stays_management(_hermetic_home, monkeypatch):
+    """多个保护目录同时出现 ⇒ **不给**代码维度豁免（保守）——判据只做加法。
+
+    ``cd <framework> && git add -A <data>/runtime.db`` 里既有框架仓又有 ``data``：
+    取既有次序的第一个命中 ⇒ ``other``（管理维度）⇒ 管理员审批 / 纯开发者拒绝。
+    """
+    home = _hermetic_home
+    cmd = f"cd {get_framework_root()} && git add -A {home}/data/runtime.db"
+    _as(monkeypatch, "dev-admin")
+    r = check_command(cmd)
+    assert r.blocked and r.decision == "approval" and r.target_class == "other"
+    _as(monkeypatch, "dev-std")
+    r = check_command(cmd)
+    assert r.blocked and r.decision == "deny" and r.target_class == "other"
+
+
+def test_local_write_exemption_does_not_bypass_the_destructive_gate(
+    _hermetic_home, monkeypatch, tmp_path
+):
+    """组合命令里销毁档**优先**：``git commit && git reset --hard`` 不得被本地写豁免放行。
+
+    v2.8 的提交豁免是**提前 return**（实测：``commit && reset --hard`` ⇒ allow，销毁预检根本
+    没跑）；v3.1 改为**合并**（deny > approval > allow）⇒ 脏工作区 ⇒ approval（且挂在销毁档）；
+    干净 ⇒ 放行（状态预检证明无损失 —— 这条也是「预检仍是活的」的正向对照）。
+    """
+    dirty = _make_repo(tmp_path / "dirty-repo", dirty=True)
+    clean = _make_repo(tmp_path / "clean-repo")
+    _as(monkeypatch, "dev-admin")
+
+    monkeypatch.setenv("SHEPHERD_FLOW_HOME", str(dirty))
+    r = check_command(f"cd {dirty} && git commit -m x && git reset --hard")
+    assert r.blocked and r.decision == "approval", r.reason
+    assert r.target_class == "discard"
+
+    monkeypatch.setenv("SHEPHERD_FLOW_HOME", str(clean))
+    r = check_command(f"cd {clean} && git commit -m x && git reset --hard")
+    assert not r.blocked, r.reason
+
+
+def test_framework_git_write_forms_are_audited_when_passed(_hermetic_home, monkeypatch):
+    """放行必留痕：本地可回滚写即使未命中「拦截」也写一行 ``decision=allow``。"""
+    _as(monkeypatch, "dev-admin")
+    cmd = f"cd {get_framework_root()} && git add -A src"
+    r = check_command(cmd)
+    assert not r.blocked and r.decision == "allow"
+    ev = list_events()[0]
+    assert ev["tool_name"] == "terminal" and ev["decision"] == "allow"
+    assert ev["operator_profile"] == "dev-admin" and ev["mode"] == "developer"
+    assert ev["target_class"] == "framework"
+    assert cmd in ev["target"]

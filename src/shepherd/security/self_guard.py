@@ -136,6 +136,36 @@ v3.0 终端 kill 闸门（2026-09-29 · 设计 §5.2 定位第 3、4 条）：�
   用户裁定「运行层操作由用户执行」）。
 - 已知残留（如实登记，别当成覆盖了）：``xargs kill`` / ``bash -c 'kill …'`` /
   命令替换里的 kill 不以**段首命令词**出现 ⇒ 不进审批（与 git 闸门同一类残留）。
+v3.1 git 本地写判据归位（2026-09-30 · 判据一致性修复）：git 写操作的**目标分类**从
+「命令文本里出现了哪条路径字符串」改为「**仓库归属**」—— 作用于框架仓库 ⇒
+``target_class=framework``（交**代码维度**判），不再记成仓库根 ⇒ ``other``（管理维度）。
+- **动因（实测）**：同一份 ``src/``，用 ``write_file`` / ``patch`` 改是「代码」（开发者
+  模式免审批），用 ``git add`` / ``git stash`` 改成「其他保护目录」⇒ 弹 P0 审批卡
+  （``_self_modify_result`` 分支 ⑥，**与 developer_mode 无关**）。反差荒谬：
+  ``git add -A && git diff --cached``（只是看一眼暂存区）要审批、
+  ``git add -A && git commit``（真正落库）反而放行；带 ``cd <repo>`` 前缀要审批、
+  不带前缀反而放行 —— 判据对「命令里是否出现仓库路径」过度敏感。
+- **边界（裁决）**：真正要守的是「**不可逆 / 对外**」，不是「命令里出现了哪个路径」。
+  - 本地可回滚写（``add`` / ``commit`` / ``stash push|pop`` / ``rm`` / ``mv`` / ``apply`` /
+    ``am`` / ``merge`` / ``rebase``）⇒ **代码维度**（开发者免审批 ＋ **仍必留痕**）
+  - 会让内容无法从仓库内恢复的形态（``reset --hard`` / ``checkout .`` / ``restore .`` /
+    ``clean -f`` / ``stash drop|clear`` / ``branch -D`` / ``reflog expire`` ＋
+    ``gc --prune=now`` / ``filter-branch``）⇒ 由 v2.9 状态层预检按后果分档
+    （会丢 ⇒ approval；干净 ⇒ 放行；不可逆 ⇒ deny）
+  - 兜底改由**状态预检 ＋ fail-closed** 承担；「路径敏感」不再作为独立兜底
+    （它已证明失准：路径出现与否不改变可逆性）。
+- **改动**：
+  ① ``_is_self_modify_command`` 的 git 写分支按仓库归属分类（框架仓库 ⇒ ``tclass=framework``），
+     并把**保护文件**检查提到保护目录之前 —— 否则分类修正会把「命令同时提到框架仓与保护
+     文件」这一类从 approval 放宽成 allow（铁底线被吞）；多个保护目录同时出现时逐命中
+     分类后**取更强的一档**（只收紧 —— 不给代码维度豁免）。
+  ② ``_git_commit_guard`` 扩为 ``_git_local_write_guard``：动词白名单（``push`` 排除，
+     ``stash`` 只认 push/pop，只读形态不算写）。
+  ③ 该判据与**销毁闸门合并**（``_stronger_verdict``）而非像 v2.8 那样提前 return ——
+     否则 ``git commit && git reset --hard`` 这类组合会绕过销毁档（旧行为实测如此）。
+- 三条铁律**一条不放宽**：``git push`` 任何身份一律审批 / 保护文件（凭据 · 密钥 · 审计库 ·
+  框架内置 SOUL）铁底线 / 实例自有 SOUL 永不豁免。
+- 真源：docs/security/self-guard.md §Git 写判据。
 """
 
 from __future__ import annotations
@@ -456,6 +486,22 @@ _GIT_SUBSUB_DESTRUCTIVE: dict[str, frozenset[str]] = {
 }
 # ``stash`` 的丢弃形态（其余一律读：``list`` / ``show``）· stash destroy forms
 _GIT_STASH_DESTRUCTIVE = frozenset({"drop", "clear"})
+
+# ── v3.1「本地可回滚写」白名单 · Local-rollback-safe write verbs ─────────────
+# 判据 · Rule（真源 docs/security/self-guard.md §Git 写判据）：
+#   只改**仓库内**状态、且有现成回滚通道（``reset`` / ``reflog`` / ``stash pop`` /
+#   重新 ``apply``）⇒ 归**代码维度**（``developer_mode`` 决定，见 _git_local_write_guard）。
+#   两类形态**不在**白名单，且各有专门闸门 —— 本条不得顺带放宽它们：
+#     - ``push``（对外发布，不可逆）⇒ ``_git_push_gate``：任何身份一律审批
+#     - 「丢弃 / 销毁」形态（reset --hard / checkout . / restore . / clean -f /
+#       stash drop|clear / branch -D / reflog expire / gc --prune=now / filter-branch）
+#       ⇒ v2.9 状态层预检闸门（会丢 ⇒ approval；不可逆 ⇒ deny）
+_GIT_LOCAL_WRITE_SUBCOMMANDS = frozenset({
+    "commit", "add", "rm", "mv", "apply", "am", "merge", "rebase",
+})
+#: ``stash`` 的**可回滚**写子动作 · rollback-safe stash sub-actions
+#: （裸 ``git stash`` = ``stash push``，故空参数也算；``drop`` / ``clear`` 会丢 stash ⇒ 不算）
+_GIT_STASH_LOCAL_WRITE = frozenset({"push", "pop"})
 
 # ── git 调用定位（v2.9 · 单一实现）· One locator for every git judgement ──────
 # 修于 v2.9 的识别 bug · Defect fixed in v2.9：
@@ -1460,9 +1506,11 @@ def _self_modify_result(
       - 框架源码（``src/``）× developer_mode            → **allow（档 1 · 放行必留痕）**
       - 框架源码（``src/``）× 管理员（生产模式）          → approval（档 2 · P0）
       - 框架源码（``src/``）× 两者皆无                   → deny（档 3）
-      —— v2.8 git 判据扩展（显式 ``tclass`` 覆盖，见 ``_git_push_gate`` / ``_git_commit_guard``）——
+      —— v2.8 git 判据扩展（显式 ``tclass`` 覆盖，见 ``_git_push_gate`` / ``_git_local_write_guard``）——
       - 远程发布（``git push`` / ``_TARGET_REMOTE``）    → **任何身份 approval**（绝不豁免）
-      - 框架仓库本地提交（``git commit``）              → 代码维度：档 1 / 档 2 / 档 3（同框架源码）
+      - 框架仓库本地可回滚写（``git add / commit / stash push|pop / rm / mv / apply /
+        am / merge / rebase``，v3.1 扩自 v2.8 的 ``commit``）→ 代码维度：档 1 / 档 2 / 档 3
+        （同框架源码）；git 写操作的目标分类**按仓库归属**判（框架仓库 ⇒ ``framework``）
 
     要点 · Invariants:
       - **档 1 不要求 platform-admin**：开发者 ≠ 管理员 ⇒ 多个角色都能改代码
@@ -1994,25 +2042,40 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
                 )
         return None
 
-    # git 写操作：保护目录或其仓库根（src 的父目录）出现在命令中
+    # git 写操作：作用于**框架仓库**（仓库根或其 ``src``）⇒ 交**代码维度**判（v3.1 分类修正，
+    # 与「用文件工具改 src/ = 代码维度」语义统一）；作用于其他保护目录 ⇒ 管理维度（逐字沿用）。
+    # ⚠️ 次序（v3.1）· Order：**保护文件**（铁底线）**先于**保护目录 —— 否则「命令里同时出现
+    # 框架仓与保护文件」（如 ``cd <repo> && git commit … souls/imprint.md``）会先命中框架仓
+    # ⇒ 被判「代码维度」（开发者放行）⇒ 铁底线被吞。既有次序是反的，只因当时框架仓一律归
+    # ``other``（审批 / 拒绝）才没暴露。
+    # ⚠️ 多个保护目录同时出现时**不给**代码维度豁免 —— 逐命中分类后**取更强的一档**
+    # （只收紧，绝不放松）。否则「命令同时写到框架仓与 data 等保护目录」会因框架仓先命中
+    # 而拿到开发者放行（v3.1 前的既有判据实测如此），把另一处保护目录的审批吞掉。
     if is_git_write:
-        for d in SelfIdentity.protected_dirs():
-            if d in command:
-                return _self_modify_result(
-                    "terminal", f"框架仓库写操作 · framework repo write op: {d}",
-                    matched=d, target=d, hit_kind="dir",
-                )
-            if d.endswith("/src") and d[:-4] in command:
-                return _self_modify_result(
-                    "terminal", f"框架仓库写操作 · framework repo write op: {d[:-4]}",
-                    matched=d[:-4], target=d[:-4], hit_kind="dir",
-                )
         f_git = _protected_file_hits_in_text(command)
         if f_git:
             return _self_modify_result(
                 "terminal", f"框架仓库写操作命中受保护文件 · write op hits protected file: {f_git}",
                 matched=f_git, hit_kind="file",
             )
+        git_hits: list[str] = []
+        for d in SelfIdentity.protected_dirs():
+            if d in command:
+                git_hits.append(d)
+            elif d.endswith("/src") and d[:-4] in command:
+                git_hits.append(d[:-4])
+        git_verdict: Optional[GuardResult] = None
+        for hit in dict.fromkeys(git_hits):          # 去重、保留次序
+            git_verdict = _stronger_verdict(
+                git_verdict,
+                _self_modify_result(
+                    "terminal", f"框架仓库写操作 · framework repo write op: {hit}",
+                    matched=hit, target=hit, hit_kind="dir",
+                    tclass=(_TARGET_FRAMEWORK if _is_framework_repo_target(hit) else ""),
+                ),
+            )
+        if git_verdict is not None:
+            return git_verdict
 
     # 代码执行（python -c/-m / perl -e/-c）：路径可由代码任意拼装 → 保留字符串兜底
     # （兜底仅在此类「确认为写意图」的命令触发，cat/echo 等只读形态不再命中）
@@ -2060,13 +2123,16 @@ def _git_write_pass_result(action: str) -> GuardResult:
     )
 
 
-# ── v2.8 git 判据扩展：本地提交豁免 × 远程推送闸门 ──────────────────────
-# 真源 · Source of truth: docs/security/developer-mode.md §三·补二
+# ── v2.8 / v3.1 git 判据扩展：本地写豁免 × 远程推送闸门 ─────────────────
+# 真源 · Source of truth: docs/security/developer-mode.md §三·补二 ／
+#                        docs/security/self-guard.md §Git 写判据
 # 两条**分开判定**（互不推导、不得互相放宽）：
-#   - ``git commit``（本地提交）⇒ **代码维度**：只看 ``developer_mode``（档 1 / 2 / 3）。
-#     理由：本地提交**可回滚**（``reset`` / ``rebase`` 都可）⇒ 是开发者的基本权利。
+#   - 本地写（v2.8 的 ``git commit`` → v3.1 扩为**一类**本地可回滚写
+#     ``_git_local_write_guard``）⇒ **代码维度**：只看 ``developer_mode``（档 1 / 2 / 3）。
+#     理由：本地写**可回滚**（``reset`` / ``rebase`` / ``stash pop`` / 重新 ``apply`` 都可）
+#     ⇒ 是开发者的基本权利，与「用 write_file / patch 改 ``src/``」同一维度。
 #   - ``git push``（远程发布）⇒ **任何身份一律审批**：对外发布**不可逆** ⇒ 必须人类确认。
-#     ⇒ 组合命令（``git commit && git push``）里**推送优先**：提交的豁免不得顺带放宽推送。
+#     ⇒ 组合命令（``git commit && git push``）里**推送优先**：本地写的豁免不得顺带放宽推送。
 
 
 def _framework_repo_in(command: str) -> str:
@@ -2081,6 +2147,23 @@ def _framework_repo_in(command: str) -> str:
         if re.search(re.escape(cand) + r"(?![\w-])", command):
             return root
     return ""
+
+
+def _is_framework_repo_target(path: str) -> bool:
+    """该路径是否**就是**框架仓库（仓库根或其 ``src``）· Is `path` the framework repo itself?
+
+    用途（v3.1）· Used by：git 写操作的**目标分类**按**仓库归属**判 —— 命中框架仓库 ⇒
+    代码维度（与「用文件工具改 ``src/`` ⇒ 代码维度」同一口径）；其余保护目录仍走管理维度。
+    只认「恰好是仓库根 / ``<root>/src``」，不做前缀匹配 —— 与 :func:`_framework_repo_in`
+    的命中面一致（判得更严 ⇒ 不命中即回落既有判据，绝不放宽）。
+    """
+    root = _path_resolve(get_framework_root())
+    if root is None:
+        return False
+    base = _path_resolve(path)
+    cand = str(base) if base is not None else path
+    root_str = str(root)
+    return cand in (root_str, os.path.join(root_str, "src"))
 
 
 def _git_push_gate(command: str) -> Optional[GuardResult]:
@@ -2100,21 +2183,48 @@ def _git_push_gate(command: str) -> Optional[GuardResult]:
     )
 
 
-def _git_commit_guard(command: str) -> Optional[GuardResult]:
-    """框架仓库**本地提交** ⇒ 按代码维度判（``developer_mode``）· Repo commit → code dimension.
+def _git_local_write_form(inv: _GitInvocation) -> bool:
+    """这一处 git 调用是不是**本地可回滚写** · Is this a rollback-safe local write?
 
-    本地提交是「仓库级写」（目标不是一个 ``src/`` 文件），既有判据按保护目录把仓库根归到
-    「其他保护目录」档 ⇒ **开发者模式也拿不到代码维度的豁免**（实测：授权卡发不出去时
-    ``commit`` 直接超时、HEAD 不动）。此处显式归入代码维度：档 1（开发者 ⇒ 免审批放行 ＋
+    白名单 · Whitelist：``_GIT_LOCAL_WRITE_SUBCOMMANDS`` ＋ ``stash push|pop``（裸
+    ``git stash`` = ``stash push``）。只读形态（``add -n`` / ``apply --check`` /
+    ``stash list`` …）**不算**写；「丢弃 / 销毁」形态（``stash drop|clear`` / ``reset --hard``
+    / ``clean -f`` …）**不在**白名单 —— 它们由 v2.9 状态层预检闸门按后果分档。
+    """
+    if inv.sub == "stash":
+        if not inv.args:
+            return True                       # 裸 `git stash` = `stash push`（既有口径）
+        return inv.args[0].lower() in _GIT_STASH_LOCAL_WRITE
+    if inv.sub not in _GIT_LOCAL_WRITE_SUBCOMMANDS:
+        return False
+    return not _git_form_readonly(inv.sub, inv.args)
+
+
+def _git_local_write_guard(command: str) -> Optional[GuardResult]:
+    """框架仓库**本地可回滚写** ⇒ 按代码维度判（``developer_mode``）· Local writes → code dimension.
+
+    v2.8 只给 ``commit`` 开过口子（当时的 ``_git_commit_guard``）；v3.1 按裁决扩为
+    **一类**本地写动词：``add`` / ``commit`` / ``stash push|pop`` / ``rm`` / ``mv`` /
+    ``apply`` / ``am`` / ``merge`` / ``rebase``。
+
+    理由 · Why：git 写是「仓库级写」（目标不是一个 ``src/`` 文件），既有判据按保护目录把
+    仓库根归到「其他保护目录」档 ⇒ **开发者模式也拿不到代码维度的豁免**。而同一份 ``src/``
+    用 ``write_file`` / ``patch`` 改是「代码」、用 ``git add`` / ``git stash`` 改就成了
+    「其他」—— 这是**分类错误**（真源 docs/security/self-guard.md §Git 写判据）。
+
+    判据 · Verdict：与框架源码（``src/``）**同一档表** —— 档 1（开发者 ⇒ 免审批放行 ＋
     留痕）/ 档 2（管理员生产模式 ⇒ 审批）/ 档 3（两者皆无 ⇒ 拒绝）。
 
-    三种情形**不适用**（回落原判据，不放宽）：
-      1. 命令里没有框架仓库 ⇒ 其他仓库的提交不归框架自我保护管辖（既有行为）
-      2. 命令里有 ``git push`` ⇒ 由推送闸门处理（更强）
+    四种情形**不适用**（回落原判据，绝不放宽）：
+      1. 命令里没有框架仓库 ⇒ 其他仓库的本地写不归框架自我保护管辖（既有行为）
+      2. 命令里有 ``git push`` ⇒ 由推送闸门处理（更强；对外发布不可逆）
       3. 命令文本命中**保护文件**（框架内置 SOUL / 凭据 / 密钥 / 审计库）⇒ 铁底线优先
+      4. 没有白名单内的写动词（含只读形态与「丢弃 / 销毁」形态）⇒ 不进本判据
     """
-    subs = _git_subcommands(command)
-    if "commit" not in subs or "push" in subs:
+    invs = _git_invocations(command)
+    if any(inv.sub == "push" for inv in invs):
+        return None
+    if not any(_git_local_write_form(inv) for inv in invs):
         return None
     repo = _framework_repo_in(command)
     if not repo:
@@ -2123,7 +2233,7 @@ def _git_commit_guard(command: str) -> Optional[GuardResult]:
         return None
     return _self_modify_result(
         "terminal",
-        f"框架仓库本地提交（代码维度）· framework repo local commit: {repo}",
+        f"框架仓库本地写操作（代码维度）· framework repo local write: {repo}",
         matched=repo, target=repo, hit_kind="dir", tclass=_TARGET_FRAMEWORK,
     )
 
@@ -2231,10 +2341,11 @@ def check_command(command: str) -> GuardResult:
             matched=bypass, mode=_actor_mode(),
         )
 
-    # ── 3. git 判据（v2.8 · v2.9）· push gate / commit exemption / destructive gate ──
-    # 次序即优先级：**丢弃销毁的 deny 档 > 远程推送 > 本地提交 > 其他**；
+    # ── 3. git 判据（v2.8 · v2.9 · v3.1）· push gate / local-write exemption / destructive gate ──
+    # 次序即优先级：**丢弃销毁的 deny 档 > 远程推送 > 本地可回滚写 > 其他**；
     # 各条**分开判定**，不存在一条判据顺带放宽另一条
-    # （真源：docs/security/developer-mode.md §三·补二 ／ docs/security/git-destructive-gate.md）。
+    # （真源：docs/security/developer-mode.md §三·补二 ／ docs/security/git-destructive-gate.md
+    #  ／ docs/security/self-guard.md §Git 写判据）。
     destructive = _git_destructive_hit(command)
     if destructive is not None and destructive.tier == _GIT_DESTRUCTIVE_DENY:
         return _record_admin_pass(
@@ -2243,19 +2354,20 @@ def check_command(command: str) -> GuardResult:
     push_gate = _git_push_gate(command)
     if push_gate is not None:
         return push_gate
-    commit_guard = _git_commit_guard(command)
-    if commit_guard is not None:
-        return _record_admin_pass("terminal", command, commit_guard)
+    local_write = _git_local_write_guard(command)
 
     # ── 4. 自我修改（身份 × 目标）＋ 丢弃 / 销毁（v2.9 · 任何仓库）──
-    # 两套判据**正交**：既有 = 框架自我保护（别改坏框架仓）；本档 = 保护工作不丢。
-    # 合并**只收紧**：既有 deny 逐字保留（连探针都不跑），否则取更强的一档
-    # （deny > approval > allow；平档保留既有判据 ⇒ 既有行为逐字不变）。
+    # 三套判据**正交**：既有 = 框架自我保护（别改坏框架仓）；local_write = 仓库归属 ×
+    # 可回滚性（v3.1）；销毁档 = 保护工作不丢。合并**只收紧**：既有 deny 逐字保留
+    # （连探针都不跑），否则取更强的一档（deny > approval > allow；平档保留前一档）。
+    # ⚠️ v3.1 修：local_write **必须走合并**，不能像 v2.8 的提交豁免那样提前 return ——
+    # 否则 `git commit && git reset --hard` 这类组合会**绕过销毁档**（旧行为实测如此：
+    # 提交豁免先返回 allow，销毁预检根本没跑）。
     modify = _is_self_modify_command(command)
     if modify is not None and modify.blocked and modify.decision == "deny":
         return _record_admin_pass("terminal", command, modify)
     verdict = _stronger_verdict(
-        modify,
+        _stronger_verdict(local_write, modify),
         _git_destructive_result(command, destructive) if destructive is not None else None,
     )
     if verdict is not None:

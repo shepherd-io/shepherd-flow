@@ -8,14 +8,19 @@
     管理员（生产模式）⇒ 审批；两者皆无 ⇒ 拒绝（fail-closed）
   - ② 🔴 远程推送（``git push``）⇒ **任何身份一律审批**（含 ``developer_mode: true`` ＋
     ``platform-admin``）—— 对外发布不可逆，必须人类确认；**不依赖**命令里是否出现保护路径
-  - ③ 其余 git 写动词（``checkout / reset / rebase / merge / stash / am``）行为逐字不变
-  - ④ 铁底线不因提交豁免被放宽：命令文本命中保护文件（框架内置 SOUL）时豁免不生效
-  - ⑤ 不回归：框架仓库之外的 ``git commit`` 仍放行；读操作不受影响
+  - ③ git 本地写 ⇒ **代码维度**（v3.1 扩自 v2.8 的「只有 commit」）：白名单
+    （``add / commit / stash push|pop / rm / mv / apply / am / merge / rebase``）
+    ⇒ 档 1 放行（不限角色）/ 档 2 审批 / 档 3 拒绝；**丢弃 / 销毁形态不被豁免**
+    （由 v2.9 状态层预检按后果分档，见 tests/test_git_destructive_gate.py）
+  - ④ 铁底线不因豁免被放宽：命令文本命中保护文件（框架内置 SOUL）时一律 deny
+  - ⑤ 不回归：**框架仓库之外**的 git 本地写仍按原口径放行（留痕为 ``other``）；
+    读操作不受影响
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
 
 import pytest
 
@@ -191,27 +196,122 @@ def test_push_gate_is_traced(_hermetic_home, monkeypatch):
     assert FRAMEWORK_ROOT in ev["reason"]
 
 
-# ── ③ 其余 git 写动词：行为逐字不变 ────────────────────────────────
+# ── ③ git 本地写 ⇒ 代码维度 · Local git writes → code dimension (v3.1) ──────
+#
+# ⚠️ **契约变更（v3.1）**：v2.8 的契约是「只有 ``commit`` 纳入代码维度，其余 git 写动词
+# 行为**逐字不变**（开发者模式不放大到它们）」—— 本卡（判据一致性裁决）**取代**了它：
+# 真正要守的边界是「**不可逆 / 对外**」，不是「哪个 git 子命令」。同一份 ``src/``：
+# 用 ``write_file`` 改是「代码」（开发者免审批），用 ``git add`` 改就必须也是「代码」，
+# 否则是**分类错误**（真源 docs/security/self-guard.md §Git 写判据）。
+#
+# 因此本段守**新的**契约，分两组：
+#   - **本地可回滚写**（白名单）⇒ 代码维度：档 1 放行（不限角色）/ 档 2 审批 / 档 3 拒绝
+#   - **丢弃 / 销毁形态**（``checkout .`` / ``reset --hard`` / ``restore .`` / ``clean -f``）
+#     ⇒ 由 v2.9 状态层预检按**后果**分档 —— 判据与仓库状态强相关（逐条见
+#     tests/test_git_destructive_gate.py），本段只守两条状态无关的不变量：
+#     标准档一律 deny（分类修正不得放宽既有拦截）＋ 开发者档必须由销毁档（而不是本地写档）
+#     给出结论。
 
-@pytest.mark.parametrize("verb", [
-    "checkout -- .",
-    "reset --hard HEAD~1",
-    "rebase main",
-    "merge main",
-    "stash push",
+_LOCAL_WRITE_VERBS = (
+    "add -A src",
+    "commit -m x",
+    "stash push -m x",
+    "stash pop",
+    "rm --cached x.py",
+    "mv a.py b.py",
+    "apply -p1 /tmp/x.patch",
     "am fix.patch",
-])
-def test_other_git_write_verbs_unchanged(_hermetic_home, monkeypatch, verb):
-    """非 commit 的 git 写入不被提交豁免影响：开发者模式**不**放大到它们。"""
+    "merge main",
+    "rebase main",
+    "reset",                     # 裸 reset（只回退索引，不动工作区）⇒ 不丢内容
+)
+
+
+@pytest.mark.parametrize("verb", _LOCAL_WRITE_VERBS)
+def test_local_rollback_writes_are_code_dimension(_hermetic_home, monkeypatch, verb):
+    """本地可回滚写与框架源码 ``src/`` **同一档表**：开发者放行（**不限角色**）＋ 留痕。
+
+    对偶三档：管理员（生产模式）⇒ 审批；两者皆无 ⇒ 拒绝 —— 逐条断言，防「顺手放宽」。
+    """
+    cmd = f"cd {FRAMEWORK_ROOT} && git {verb}"
+
     _as(monkeypatch, "dev-admin")
-    r = check_command(f"cd {FRAMEWORK_ROOT} && git {verb}")
+    r = check_command(cmd)
+    assert not r.blocked and r.decision == "allow", verb
+    assert r.target_class == "framework" and r.mode == "developer", verb
+    assert r.operator == "dev-admin" and r.operator_role == "platform-admin", verb
+    ev = list_events()[0]
+    assert ev["decision"] == "allow" and ev["target_class"] == "framework", verb
+
+    _as(monkeypatch, "dev-std")              # 代码维度不看 role：纯开发者同样放行
+    assert check_command(cmd).decision == "allow", verb
+
+    _as(monkeypatch, "prod-admin")           # 档 2：管理员（生产模式）⇒ 审批
+    r = check_command(cmd)
     assert r.blocked and r.decision == "approval", verb
-    _as(monkeypatch, "dev-std")
-    r = check_command(f"cd {FRAMEWORK_ROOT} && git {verb}")
+    assert r.target_class == "framework", verb
+
+    _as(monkeypatch, "std")                  # 档 3：两者皆无 ⇒ 拒绝（fail-closed）
+    r = check_command(cmd)
+    assert r.blocked and r.decision == "deny", verb
+    assert r.target_class == "framework", verb
+
+
+_DISCARD_FORMS = ("checkout -- .", "restore README.md", "reset --hard HEAD~1", "clean -fd")
+
+
+@pytest.mark.parametrize("verb", _DISCARD_FORMS)
+def test_discard_forms_are_not_covered_by_the_write_exemption(
+    _hermetic_home, monkeypatch, verb
+):
+    """丢弃 / 销毁形态**不**吃本地写豁免：标准档一律 deny；开发者档由状态预检定档。
+
+    期望值按仓库**现场**状态推（``status --porcelain``）：脏 ⇒ 会丢东西 ⇒ approval 且必须
+    挂在销毁档；干净 ⇒ 放行（预检证明无损失）—— 判据本身不因新分类而放宽。
+    """
+    cmd = f"cd {FRAMEWORK_ROOT} && git {verb}"
+
+    _as(monkeypatch, "std")
+    r = check_command(cmd)
     assert r.blocked and r.decision == "deny", verb
 
+    dirty = subprocess.run(
+        ["git", "-C", FRAMEWORK_ROOT, "status", "--porcelain"],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    _as(monkeypatch, "dev-admin")
+    r = check_command(cmd)
+    if dirty:
+        assert r.blocked and r.decision == "approval", verb
+        assert r.target_class == "discard", verb        # 挂在销毁档，不是代码维度
+    else:
+        assert not r.blocked, verb
 
-# ── ④ 铁底线：提交豁免不覆盖保护文件 ───────────────────────────────
+
+# ── ③′ 多保护目录同现：不得因框架仓先命中而拿到代码维度豁免 ──────────────
+
+def test_multi_protected_dirs_do_not_gain_code_exemption(_hermetic_home, monkeypatch):
+    """命令同时写到框架仓与**其他**保护目录 ⇒ 取更强的一档（只收紧）。
+
+    框架仓 + data 目录同现时，若只按「第一个命中」分类（框架仓 ⇒ ``framework``）会
+    **吞掉** data 目录本该有的审批 ⇒ 开发者放行 = 放宽既有拦截。逐命中取更强档修正。
+    """
+    from shepherd.paths import get_data_dir
+
+    cmd = (
+        f"cd {FRAMEWORK_ROOT} && git add -A {get_data_dir()}/scratch/foo.json "
+        "&& git commit -m x"
+    )
+    _as(monkeypatch, "dev-admin")             # 开发者 + 管理员：框架仓是档 1，但 data 目录是审批
+    r = check_command(cmd)
+    assert r.blocked and r.decision == "approval", r.reason
+
+    _as(monkeypatch, "std")                   # 两者皆无 ⇒ data 目录档为拒绝
+    r = check_command(cmd)
+    assert r.blocked and r.decision == "deny", r.reason
+
+
+# ── ④ 铁底线：豁免不覆盖保护文件 ───────────────────────────────────
 
 @pytest.mark.parametrize("pid", ["dev-admin", "dev-std"])
 def test_commit_exemption_skips_protected_file_text(_hermetic_home, monkeypatch, pid):

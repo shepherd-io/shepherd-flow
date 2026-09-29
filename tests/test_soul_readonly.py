@@ -133,24 +133,34 @@ def test_code_exec_touching_soul_denied(_isolate):
 
 
 def test_git_commit_of_soul_path_denied(_isolate):
-    """文本兜底：git **写**操作（commit/push/…）里出现框架 SOUL 路径 → 拦。
+    """git **写**操作（commit/push/…）里出现框架 SOUL 路径 → **文件级铁底线** deny。
 
-    注意判据来源：git 写分支先按**保护目录**判（命令里出现仓库根 ⇒ 框架仓库写操作），
-    所以 ``target_class`` 是 ``other`` 而不是 ``protected_file``。两条路都拦；
-    真正针对 SOUL 的**文件级铁底线**在下面几条（write_file / patch / 重定向）——
-    那几条在有 git 语境时也不会被绕过，因为内容改写必须先落到写路径上。
+    判据来源（v3.1 起）：git 写分支**先查保护文件**、再查保护目录 —— 所以命令里出现
+    框架 SOUL 时命中的是 ``protected_files`` 铁底线（``target_class=protected_file``），
+    而不是「框架仓库写操作」（``other``）。次序是刻意的：否则框架仓先命中会把这一类
+    判成「代码维度」（开发者放行）⇒ 铁底线被吞（真源 docs/security/self-guard.md §4.4）。
+    标准身份 ⇒ deny（下面 platform-admin 用例同样 deny —— 铁底线无放行形态）。
     """
     target = os.path.join(SOULS_DIR, "imprint.md")
     r = check_command(f"git commit -m x {target}")
     assert r.blocked and r.decision == "deny"      # standard 身份 → deny
+    assert r.target_class == "protected_file"
 
 
 def test_admin_git_write_still_gated(_isolate, admin_actor):
-    """platform-admin 走 git 写 → 仍要 code.modify P0 审批（不是放行）。"""
+    """platform-admin 走 git 写 SOUL ⇒ **铁底线 deny**（不是审批，也不是放行）。
+
+    ⚠️ 契约变更（v3.1 · 判据一致性裁决）：v2.8 的「提交豁免」是**提前 return**，
+    platform-admin 的 git 写命中 SOUL 时得到 ``approval``（可被人点头放行）。
+    v3.1 把保护文件检查提到分类之前 ⇒ 与 ``write_file`` / ``patch`` / 重定向三条路径
+    **同一判据**：受保护文件（凭据 / 密钥 / 审计库 / 框架内置 SOUL）**一律 deny** ——
+    修改只能由人经 git 自行落地（本用例据此由 ``approval`` 收紧为 ``deny``）。
+    """
     target = os.path.join(SOULS_DIR, "imprint.md")
     r = check_command(f"git commit -m x {target}")
-    assert r.blocked and r.decision == "approval"
+    assert r.blocked and r.decision == "deny"
     assert r.operator_role == "platform-admin"
+    assert r.target_class == "protected_file"
 
 
 def test_git_add_is_now_managed_as_git_write(_isolate):

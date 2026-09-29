@@ -173,12 +173,17 @@ developer_mode: true    # 开发者模式
 8. **旧机制不再参与判定**（无并行判据）
 9. **留痕字段齐**（谁 × `role` × `developer_mode` × 目标文件）
 10. **不回归**：非源码路径（如 profile 配置、技能区）**行为逐字不变**
-11. 🔴 **`developer_mode: true`（不限角色）⇒ `git commit` 免审批 ＋ 留痕**（贴证据）
+11. 🔴 **`developer_mode: true`（不限角色）⇒ 框架仓库的本地可回滚写免审批 ＋ 留痕**（贴证据）
 12. 🔴🔴 **`git push` ⇒ 任何身份都需授权**（含 `developer_mode: true` ＋ `platform-admin`）
     —— 且**不得**因 11 而顺带放宽（组合命令里推送优先）
-13. 🔴 **`developer_mode` 缺省 ⇒ `git commit` ⇒ 走审批**（生产模式管理员；两者皆无 ⇒ 拒绝）
-14. 🔴 **其余 git 写动词不回归**（`checkout` / `reset` / `rebase` / `merge` / `stash` / `am`）；
-    `pytest tests/` 一次性全量通过
+13. 🔴 **`developer_mode` 缺省 ⇒ 本地可回滚写 ⇒ 走审批**（生产模式管理员；两者皆无 ⇒ 拒绝）
+14. 🔴 **git 判据的契约变更（v3.1）** —— 上一条 v2.8 的「其余 git 写动词（`checkout` /
+    `reset` / `rebase` / `merge` / `stash` / `am`）行为逐字不变」已被**判据一致性裁决**取代：
+    本地可回滚写（`add` / `commit` / `stash push|pop` / `rm` / `mv` / `apply` / `am` /
+    `merge` / `rebase`）与框架源码 `src/` **同档表**（真源：
+    [自我防护与审批](self-guard.md) §4.4）。**不放宽**的仍不放宽：
+    ① `git push` 任何身份一律审批 ② 保护文件铁底线 ③ 丢弃 / 销毁形态由状态层预检按后果
+    分档（会丢 ⇒ 审批；不可逆 ⇒ 拒绝）；`pytest tests/` 一次性全量通过
 
 ---
 
@@ -192,11 +197,13 @@ developer_mode: true    # 开发者模式
   - `_is_profile_soul_path` / `_TARGET_SOUL`：**实例自有 SOUL** 分类（框架内置 SOUL 走
     `protected_files` 铁底线）
   - `_actor_developer_mode` / `_actor_mode`：把开关读成 `mode`（production / developer）
-  - `_git_push_gate` / `_git_commit_guard`（v2.8）：git 判据扩展 —— **远程推送 ⇒ 任何身份
-    一律审批**（`check_command` 里排在自我修改判据之前，推送优先于提交）；
-    **框架仓库本地提交 ⇒ 代码维度**（显式 `tclass=_TARGET_FRAMEWORK`，走档 1 / 2 / 3）。
-    共用辅助：`_git_subcommands`（子命令识别，复用 `_RE_GIT_CALL` ＋ `_git_args_after`）、
-    `_framework_repo_in`（命令里的框架仓库线索）
+  - `_git_push_gate` / `_git_local_write_guard`（v2.8 的 `_git_commit_guard` → v3.1 扩为
+    **一类**本地可回滚写）：git 判据扩展 —— **远程推送 ⇒ 任何身份
+    一律审批**（`check_command` 里排在自我修改判据之前，推送优先于本地写）；
+    **框架仓库本地可回滚写**（`add` / `commit` / `stash push|pop` / `rm` / `mv` / `apply` /
+    `am` / `merge` / `rebase`）**⇒ 代码维度**（显式 `tclass=_TARGET_FRAMEWORK`，走档 1 / 2 / 3）。
+    共用辅助：`_git_invocations` / `_git_subcommands`（子命令识别）、
+    `_framework_repo_in` / `_is_framework_repo_target`（命令里的框架仓库线索与归属判定）
   - `_TARGET_REMOTE`：远程发布目标分类（审计 `target_class`）；`replacement_remote_approval`
     为对应的提示文案
   - `_self_modify_result(tclass=...)`：显式目标分类覆盖（路径分类表达不出判据维度时用）
