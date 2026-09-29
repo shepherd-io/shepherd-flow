@@ -473,3 +473,47 @@ def test_registry_audit_risk_comes_from_the_same_declaration():
     assert registry_module.tool_policy is TP
     assert TP.audit_risk("read_file") == TP.RISK_READ_ONLY
     assert TP.audit_risk("process", params={"action": "kill"}) == TP.RISK_DANGEROUS
+
+
+# ======================================================================
+# (5) 进程工具：处理自己的进程不免审批（口径 2026-09-29 · 设计 §5.2 定位）
+# ======================================================================
+#
+# 判据来源（裁定记录 2026-09-29）：进程工具**只允许操作「智能体自己创建的进程」**；
+# 对自己进程的处理（含 kill）**不需要人类审批** —— 它动的是**自己控制的东西**，
+# 风险已经被「范围」限住。**审批只留在终端侧**（`self_guard` 的 kill 闸门），
+# 因为那条路**没有范围限制**（同一 OS 用户下能杀别人的、框架的进程）。
+#
+# 反面同样重要：把 `process` **整个**塞进审批，会把 `list` / `poll` / `log` / `wait`
+# 一起拖进去 —— 与「看进程不需审批」直接冲突。这就是「粒度必须是**工具 × 动作**」
+# 的样板，也是本组判据要钉住的东西。
+
+
+def test_no_process_action_requires_approval():
+    """五个动作**一律**免审批：`kill` 破坏性但不问人；四个只读动作更不用说。"""
+    assert TP.approval_required("process", "kill") is False
+    for action in ("list", "poll", "log", "wait", "kill"):
+        assert TP.approval_required("process", action) is False, action
+        # 免审批档 = P2（仅审计、不阻塞）—— 不是 P0/P1（发卡等人）
+        assert TP.approval_level("process", action) == TP.APPROVAL_FREE, action
+    # 工具级投影：**不是每个动作都要审批** ⇒ 不进 `approval_tools()`（播报可见性）
+    assert "process" not in TP.approval_tools()
+    # 免审批 ≠ 低风险：风险档照旧是 dangerous（审计里看得见）—— 两者的依据不同
+    assert TP.declared_risk("process", "kill") == TP.RISK_DANGEROUS
+
+
+def test_process_tool_never_wires_the_approval_engine():
+    """源码级守卫：`process` 这条路**不得**出现审批接线.
+
+    口径一旦被「顺手加一句 approval_guard」改掉，判据会**静默**变成「要审批」——
+    而这条路的正当用途（收掉自己起飞的进程）会当场卡住。守卫钉在源码上，
+    与「调用点断言」同一思路：不是断言「函数存在」，而是断言**接线不存在**。
+    """
+    from pathlib import Path
+
+    for name in ("process_tool.py", "proc_registry.py"):
+        source = Path(TP.__file__).with_name(name).read_text(encoding="utf-8")
+        for wiring in ("approval_guard", "set_approval_deps", "request_code_modify_approval"):
+            assert wiring not in source, (
+                f"{name} 出现了审批接线 {wiring!r}（口径：处理自己的进程免审批）"
+            )

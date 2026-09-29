@@ -82,6 +82,23 @@
 
 拦截结果包含：**拒绝原因 + 正确的替代路径**（例如「应通过受控通道 X 完成」），而不是一句「操作被拒绝」。
 
+**命令级闸门分三档**（判定入口 `self_guard.check_command`；审批动作名按类别登记，
+见 `approval_action_name`）：
+
+- `deny` —— 自服务管理（`systemctl … shepherd-gateway`）· **命中框架自身进程**的
+  `pkill|killall` / `kill %1` / `kill $(pgrep <框架进程>)` · 机器级（`reboot` 等）：
+  不可讨论的底线，不给审批机会
+- `approval` —— **通用形态**的 kill 类指令（`kill <pid>` / `kill -9 <pid>` / `kill -s TERM <pid>` /
+  `pkill` / `killall`）：终端**没有范围限制**（六个实例跑在同一个 OS 用户下）⇒ 必须人类点头。
+  审批动作名 `self.process`（**不是** `code.modify` —— 终止进程不是改代码；动作名会直接
+  显示在卡片上）。`kill -l` 只列信号 ⇒ 放行。判据与残留登记见
+  [工具系统](../design/tool-system.md) §5.2「定位」第 4、6 条
+- `allow` —— 其余（**读操作永远放行**）
+
+同类别的两档必须**文案分离**（deny 说「此路不通」、approval 说「等批准，且先走
+`process(action="kill", proc_id=…)` 这条有范围限制的更安全的路」）—— 否则模型会把
+「等审批」读成「这条路彻底不通」，于是放弃正当的收尾操作。
+
 ### 4.2 判据：身份 × 开发者模式 × 目标
 
 **能否修改保护对象**由三个**正交**输入共同决定，与「当前处于什么流程」**无关**
@@ -236,6 +253,9 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 ```bash
 # 自我防护（写目标判定、拦截、豁免、误伤回归）
 python3 -m pytest tests/ -k self_guard -q
+
+# 终端 kill 闸门两档（deny 底线不回归 / 通用形态进审批 / kill -l 不拦）
+python3 -m pytest tests/test_self_guard.py -k kill -q
 
 # 开发者模式 × 管理员豁免（档 1/2/3 + 永不豁免 + fail-closed + 无并行判据）
 python3 -m pytest tests/test_developer_mode_exemption.py -q

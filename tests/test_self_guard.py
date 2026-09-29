@@ -4,7 +4,8 @@
 
 覆盖 · Coverage:
   - 自服务管理（systemctl/service shepherd-gateway）绝对拦截
-  - 自进程管理（kill self-pid / pkill / killall run_feishu）绝对拦截
+  - 自进程管理**两档**（v3.0）：命中框架自身进程 ⇒ deny（底线）；
+    通用形态（裸 kill <pid> / pkill / killall）⇒ approval（终端没有范围限制）
   - 机器级（reboot/shutdown/poweroff/halt/init）绝对拦截
   - 自我修改（**身份 × 开发者模式 × 目标**判据 · v2.5）· check_command + check_path
   - 读操作放行（查 bug 不设限）
@@ -18,6 +19,7 @@
 from __future__ import annotations
 
 import base64
+import importlib
 import os
 import threading
 
@@ -25,6 +27,8 @@ import pytest
 
 from shepherd.security.self_guard import (
     GuardResult,
+    SelfIdentity,
+    approval_action_name,
     audit_block,
     audit_db_path,
     check_command,
@@ -94,10 +98,135 @@ def test_kill_self_pid_blocked():
     assert r.blocked
 
 
-def test_kill_other_pid_allowed():
-    # 杀其他进程不拦（无误伤）
+def test_kill_other_pid_requires_approval():
+    """契约变更（v3.0）：裸 ``kill <别人的 pid>`` 由「放行」改为**进审批**（不是 deny）.
+
+    旧判据是「杀其他进程不拦（无误伤）」—— 当时只覆盖「命中**框架自身进程名**」的
+    ``pkill|killall``。但六个实例跑在**同一个 OS 用户**下：终端这条路**没有范围限制**，
+    误杀在系统层面是可能的（设计 §5.2 定位第 3、4 条）。
+
+    ⇒ 现在进**审批档**：``decision="approval"``（**不是** ``deny`` —— 「收掉一个跑飞的
+    进程」是正当操作，审批通过即可执行）。反面：若把它改成 deny，「正当操作被永久堵死」。
+
+    ⚠️ 与 ``kill -l``（只列信号）的区别由 :func:`test_kill_list_signals_is_not_a_kill` 守。
+    """
+    for cmd in (
+        "kill 12345",
+        "kill -9 12345",
+        "kill -s TERM 12345",
+        "sudo kill 12345",
+        "kill -1234",                    # 负号 = 进程组 pid，仍是目标
+        "pkill -f pytest",
+        "pkill -f 'pytest tests/'",
+        "killall node",
+        "sudo killall -9 chrome",
+        "cd /repo && pkill -f deploy.sh",
+        "echo start; kill -9 4242",      # 段切分后第二段
+        "pkill -f pytest | tee /tmp/x",  # 管道段
+        "(kill -9 4242)",                # 子 shell 前缀
+    ):
+        r = check_command(cmd)
+        assert r.blocked, cmd
+        assert r.decision == "approval", f"{cmd} ⇒ {r.decision}（应当进审批）"
+        assert r.category == "self_process", cmd
+
+
+def test_kill_framework_processes_still_denied():
+    """**不回归**：命中框架自身进程的那一档仍是 ``deny``（自保护底线，v3.0 一字不改）.
+
+    两档**同类别**（``self_process``）但决策不同 ⇒ 断言必须同时钉 ``decision``，
+    否则「审批」会把「拒绝」悄悄顶掉（这一条就是那个守卫）。
+    """
+    for cmd in (
+        "pkill -f run_feishu",
+        "killall run_feishu",
+        "pkill run_feishu",
+        "kill $(pgrep run_feishu)",
+        "kill %1",
+        f"kill -9 {os.getpid()}",
+        f"kill {os.getpid()}",
+        f"sudo kill -15 {os.getpid()}",
+        "systemctl --user kill shepherd-gateway",
+    ):
+        r = check_command(cmd)
+        assert r.blocked, cmd
+        assert r.decision == "deny", f"{cmd} ⇒ {r.decision}（底线档不许降级成审批）"
+        assert r.category == "self_process" or r.category == "self_service", cmd
+
+
+def test_kill_by_service_name_falls_to_approval_not_allow():
+    """**边界登记**：`deny` 档的靶子是**进程名** ⇒ 按**服务名** `pkill` 落审批档（不是 allow）.
+
+    契约变更的**下界**：修前 `pkill -f <服务名>` 落 `allow`（可静默杀掉自己的网关 —— 六个
+    实例同名服务里最危险的一条），现在至少是**审批**。真要彻底关掉这条路，需要把服务名
+    也塞进 deny 靶子 —— 那是**另一卡**的判据变更，本卡只登记边界（
+    docs/design/tool-system.md §5.2 定位第 6 条）。
+    """
+    service = SelfIdentity.service()
+    for cmd in (f"pkill -f {service}", f"pkill {service}", f"killall {service}"):
+        r = check_command(cmd)
+        assert r.blocked, f"{cmd} 不该放行（修前是 allow —— 那才是缺口）"
+        assert r.decision == "approval", f"{cmd} ⇒ {r.decision}（进程名不在 deny 靶子里）"
+
+
+def test_kill_approval_tier_explains_itself_to_the_model():
+    """审批档的文案必须**两件事都说到**：①为什么（终端没有范围限制）②怎么走.
+
+    只用 deny 那句去答审批档，模型会把「等审批」读成「这条路彻底不通」，
+    于是放弃正当的收尾操作（与 §3.4「拒绝要看得见 + 要能改道」同一纪律）。
+    """
     r = check_command("kill 12345")
-    assert not r.blocked
+    deny = check_command("pkill -f run_feishu")
+    assert r.reason != deny.reason, (
+        "两档文案必须分开 —— 用 deny 那句答审批，模型会把「等审批」读成「此路不通」"
+    )
+    assert "范围" in r.reason
+    assert 'process(action="kill", proc_id=…)' in r.replacement
+    assert "批准" in r.replacement, "要说清「审批通过即可执行」，而不是只给替代动作"
+
+    message = format_block_message(r)
+    assert "self.process" in message, "审批动作名不能叫 code.modify（那是改代码，不是杀进程）"
+    assert "code.modify" not in message
+    assert 'process(action="kill"' in message, "必须指路有句柄的那条更安全的路"
+
+
+def test_kill_list_signals_is_not_a_kill():
+    """``kill -l`` 只**列信号**，不杀任何东西 ⇒ 放行（评审要点：别把只读形态拖进审批）."""
+    for cmd in ("kill -l", "kill -l 9", "kill -L", "kill -l TERM"):
+        r = check_command(cmd)
+        assert not r.blocked, f"{cmd} 只是列信号，不该拦"
+
+
+def test_kill_gate_does_not_fire_on_quoted_text_or_other_verbs():
+    """按**段首命令词**判，不全文乱搜 ⇒ 引号内文本 / 别的命令词不弹卡.
+
+    代价（如实登记，见 self_guard 模块 docstring v3.0）：``xargs kill`` /
+    ``bash -c 'kill …'`` 这类**段首不是 kill 词**的形态不命中 —— 与 git 闸门同一类残留。
+    """
+    for cmd in (
+        "echo 'kill 12345 is documented here'",
+        'grep -rn "kill -9" docs/',
+        "cat /proc/12345/cmdline",
+        "pgrep -af python",
+        "pkill --help",          # 只有选项、没有目标 ⇒ 不构成一次 kill
+    ):
+        r = check_command(cmd)
+        assert not r.blocked, f"{cmd} 不是一次 kill，不该进审批"
+
+    # fail-closed 方向的已知代价：`kill 2>/dev/null` 里的 fd 号会被当成目标 ⇒ 进审批
+    # （多等一次卡；方向安全 —— 与 git 闸门「引号内文本误报 ⇒ 代价为一次多余审批」同口径）
+    assert check_command("kill 2>/dev/null").decision == "approval"
+
+
+def test_kill_approval_action_name_is_registered():
+    """审批动作名按类别登记：kill 闸门 = ``self.process``；其余仍是 ``code.modify``."""
+    kill = check_command("kill 12345")
+    assert approval_action_name(kill) == "self.process"
+
+    framework = check_path("/tmp/protected/shepherd-flow/src/a.py", "patch")
+    assert approval_action_name(framework) == "code.modify", (
+        "默认档必须一字不改（既有判据 / 既有卡片文案都按 code.modify 走）"
+    )
 
 
 def test_pkill_killall_run_feishu_blocked():
@@ -869,6 +998,38 @@ async def test_terminal_handler_allows_read(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
     result = await _handler("echo hello")
     assert "hello" in result
+
+
+async def test_terminal_kill_asks_for_approval_with_its_own_action_name(tmp_path, monkeypatch):
+    """终端 kill 命中 ⇒ 工具层**真的走审批通道**，且动作名是 ``self.process``（v3.0）.
+
+    判据三条（卡片判据 2 的工具级那一半）：
+      ① `guard.decision == "approval"` ⇒ 调审批（不是 deny 那句「此路不通」）
+      ② 审批请求带的是 **`self.process`**（不是 `code.modify` —— 卡片会把动作名显示给人类）
+      ③ **未批准 ⇒ 不执行**（fail-closed）：返回拦截文案，命令一个字没跑
+
+    用桩替换审批入口 ⇒ 既不碰真引擎，也不会真的发出 `kill`（安全测试）。
+    """
+    # 🔴 必须走 importlib：`from shepherd.tools import terminal` 拿到的是**工具项**（dict），
+    #    不是模块（与 test_process_tool.py 同一坑）。
+    terminal_mod = importlib.import_module("shepherd.tools.terminal")
+
+    seen: dict[str, str] = {}
+
+    async def _stub(tool_name, target, guard):            # noqa: ANN001
+        seen.update(tool=tool_name, target=target, action=approval_action_name(guard),
+                    decision=guard.decision)
+        return False                                       # 未批准
+
+    monkeypatch.setattr(terminal_mod, "request_code_modify_approval", _stub)
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+
+    result = await terminal_mod._handler("kill 12345")
+    assert seen.get("decision") == "approval", "终端 kill 必须进审批档（不是 deny / allow）"
+    assert seen.get("action") == "self.process", "动作名要如实（卡片会显示给人类）"
+    assert seen.get("target") == "kill 12345"
+    assert "Blocked" in result and "条未执行" not in result.split("Blocked")[0]
+    assert "self.process" in result, "审批档文案要说明等的是哪个动作"
 
 
 def test_kanban_worker_spawns_without_guard_mode_env(monkeypatch):

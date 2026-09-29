@@ -122,6 +122,20 @@ v2.9 「丢弃 / 销毁」类 git 闸门（2026-09-29）：git 判据的**新维
 - **合并原则**：与既有判据**只收紧**（`_stronger_verdict`：deny > approval > allow），
   既有 deny 逐字保留；既有判据一条都不放宽（push 闸门 / 保护文件 / 自服务 / 自进程禁止）。
 - 已知残留（挡意外与顺手，不挡蓄意绕过）与逐形态判据：docs/security/git-destructive-gate.md。
+v3.0 终端 kill 闸门（2026-09-29 · 设计 §5.2 定位第 3、4 条）：把**通用形态**的 kill 类指令
+收进**审批档**（``category="self_process"`` ＋ ``decision="approval"``，**不是** deny ——
+审批通过即可执行）。
+- **动因**：现状只挡「命中**框架自身进程名**」的 ``pkill|killall`` 与
+  ``kill %1 / $SELF_PID / $(pgrep <框架进程>)``（那是**自保护底线**，仍一字不改地 deny）；
+  **裸 ``kill <别人的 pid>`` 不挡** —— 但六个实例跑在**同一个 OS 用户**下，
+  误杀在系统层面是可能的。而 ``process`` 工具那条路**没有这个问题**（只能操作自己创建、
+  自己登记的句柄 ⇒ 范围已限定）⇒ 审批只留在**终端侧**这一条没有范围限制的路上。
+- **覆盖**：裸 ``kill <pid>`` · ``kill -9 <pid>`` · ``kill -s TERM <pid>`` · ``pkill …`` ·
+  ``killall …``（``kill -l`` 只列信号 ⇒ **不算杀**，放行）。
+- **次序**：既有 deny 档**先判**且逐字保留（框架自身进程 ⇒ 仍 deny，不回归；
+  用户裁定「运行层操作由用户执行」）。
+- 已知残留（如实登记，别当成覆盖了）：``xargs kill`` / ``bash -c 'kill …'`` /
+  命令替换里的 kill 不以**段首命令词**出现 ⇒ 不进审批（与 git 闸门同一类残留）。
 """
 
 from __future__ import annotations
@@ -1206,6 +1220,20 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
         "label": "自进程管理 · Self-process management",
         "reason": "禁止杀死/重启自身进程 · Killing own process is forbidden",
         "replacement": "运行层操作由用户执行 · Runtime ops are user-performed: 请告知用户手动重启服务",
+        # ── kill 闸门（v3.0）· 通用形态 ⇒ 审批档（deny 档逐字保留在上面）──────
+        # 同类别、**两档**：命中框架自身进程 = 底线（deny）；通用 kill = 无范围限制
+        # ⇒ 要人点头（approval）。两份文案必须分开写 —— 用 deny 那句去答审批档，
+        # 模型会把「等审批」读成「这条路彻底不通」，于是放弃正当的收尾操作。
+        "reason_kill": (
+            "终端没有被限定范围 —— 同一个 OS 用户下的任何进程都可能被误杀"
+            " · the terminal has no scope limit — any process of this OS user can be hit"
+        ),
+        "replacement_kill": (
+            "先确认是不是自己的后台任务：是 ⇒ 用 `process(action=\"kill\", proc_id=…)` 终止"
+            "（有句柄 ⇒ 范围已限定，更安全）；确实要终止别的进程 ⇒ 等用户批准后执行"
+            " · if it is your own background task, use `process(action=\"kill\", proc_id=…)`"
+            " (handle-scoped, safer); otherwise wait for user approval"
+        ),
     },
     "machine": {
         "label": "机器级操作 · Machine-level operation",
@@ -1567,6 +1595,67 @@ def _kill_targets_self(command: str) -> bool:
         except ValueError:
             continue
     return False
+
+
+# ── kill 闸门（v3.0）· 通用形态 ⇒ 审批档 ─────────────────────────────────────
+# 与上面那条 `_process_pattern`（自保护**底线** ⇒ deny）分档写：
+#   · 命中**框架自身**进程（pkill|killall <框架进程名> / kill %1 / $SELF_PID / $(pgrep <框架进程>)）
+#     ⇒ deny（既有判据一字不改 —— 那是「别把自己弄失联」的底线）
+#   · **通用形态**（裸 kill <pid> / pkill <别的模式> / killall <名字>）⇒ approval
+#     理由：终端这条路**没有范围限定**（同一 OS 用户下，六个实例互为「别人的进程」），
+#     误杀在系统层面是可能的；但「收掉一个跑飞的进程」本身是正当操作 ⇒ 不做 deny。
+# 次序在 check_command 里体现：deny 先判（见 §2 绝对拦截），本条紧随其后。
+
+#: kill 系命令词 · kill-family verbs.
+_KILL_VERBS: tuple[str, ...] = ("kill", "pkill", "killall")
+
+#: 段首命令词 + 参数（`sudo` 可有；`(` / `!` 前缀容忍子 shell 形态）
+_RE_KILL_SEG = re.compile(
+    r"^\s*[({!]*\s*(?:sudo\s+)?(?P<verb>" + "|".join(_KILL_VERBS) + r")\b(?P<rest>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+#: 「只列信号」形态（`kill -l` / `kill -L` / `kill -l 9` / `kill -l TERM` / `kill -t`）
+#: —— 不杀任何东西
+_RE_KILL_LIST_ONLY = re.compile(r"^\s*-(?:l|L|t)\s*[A-Za-z0-9]*\s*$|^\s*--list\s*[A-Za-z0-9]*\s*$")
+
+
+def _kill_rest_has_target(rest: str) -> bool:
+    """参数里有没有**目标**（而不是只有选项）· Has a target operand?
+
+    ``-9`` / ``-s TERM`` 这类是选项 ⇒ 跳过；``-1234`` 是**进程组 pid**（负号即目标）
+    ⇒ 算目标。一个目标都没有（``kill`` / ``kill -9`` 裸写）⇒ 不构成本条命中。
+    """
+    for token in str(rest or "").split():
+        if token.startswith("-") and len(token) > 1 and not re.fullmatch(r"-\d+", token):
+            continue
+        return True
+    return False
+
+
+def _kill_generic_hit(command: str) -> str:
+    """通用形态的 kill 类指令 ⇒ 命中文本（无命中 ⇒ 空串）· Generic kill-ish command.
+
+    覆盖（卡片判据 2）：裸 ``kill <pid>`` · ``kill -9 <pid>`` · ``kill -s TERM <pid>`` ·
+    ``pkill …`` · ``killall …``。``kill -l``（只列信号）**不算杀**。
+
+    按**引号感知的段**切分后只看**段首命令词**（``_split_segments`` / 段首正则）——
+    与 ``_process_pattern`` 的「全文乱搜」不同：这一条会把命中送进**审批**，
+    乱搜会让 ``echo "kill 1"`` 这类引号内文本也弹卡（代价是一次多余的等待）。
+    代价是已知残留：``xargs kill`` / ``bash -c 'kill …'`` 不以段首命令词出现 ⇒ 不命中
+    （如实登记，见模块 docstring v3.0）。
+    """
+    for seg in _split_segments(command):
+        match = _RE_KILL_SEG.match(seg)
+        if not match:
+            continue
+        rest = match.group("rest") or ""
+        if _RE_KILL_LIST_ONLY.match(rest):        # kill -l：列信号，不是杀
+            continue
+        if not _kill_rest_has_target(rest):       # 没有目标 ⇒ 不构成一次 kill
+            continue
+        return match.group(0).strip()[:120]
+    return ""
 
 
 # ── 真实写目标提取 · Real write-target extraction ────────────────────
@@ -2107,6 +2196,19 @@ def check_command(command: str) -> GuardResult:
             matched=proc_match.group(0) if proc_match else "kill self-pid",
             mode=_actor_mode(),
         )
+    # ── 2a. kill 闸门（v3.0）· 通用形态 ⇒ **审批档**（不是 deny）──────────────
+    # 次序在 deny 之后：命中框架自身进程的那一档刚在上面逐字保留（不回归）。
+    # 这一档管的是「没有范围限制」的终端 kill —— 同一个 OS 用户下的任何进程都可能被
+    # 误杀，所以要人点头；但「收掉一个跑飞的进程」是正当操作 ⇒ 审批通过即可执行。
+    # 命中后由工具层走**既有**审批通道（terminal.py: guard → 审批 → audit_block）。
+    kill_hit = _kill_generic_hit(command)
+    if kill_hit:
+        meta = _CATEGORY_META["self_process"]
+        return GuardResult(
+            blocked=True, category="self_process", decision="approval",
+            reason=meta["reason_kill"], replacement=meta["replacement_kill"],
+            matched=kill_hit, mode=_actor_mode(),
+        )
     machine_match = _RE_MACHINE.search(command)
     if machine_match:
         meta = _CATEGORY_META["machine"]
@@ -2334,6 +2436,25 @@ _engine: Any = None
 _adapter: Any = None
 APPROVAL_TTL_SECONDS = 600
 
+#: 默认审批动作名（历史口径：框架 / 运行时**改动**）· Default approval action name.
+_APPROVAL_ACTION_DEFAULT = "code.modify"
+
+#: 类别 → 审批动作名 · Per-category approval action name.
+#  kill 闸门（v3.0）是**另一件事**：终止一个进程不是改代码 ⇒ 单独登记。
+#  卡片会把动作名**直接显示**给人类（``approval.field_action``）⇒ 名不副实
+#  （拿「代码修改」的名去要一次杀进程的授权）会让人点错卡。
+_APPROVAL_ACTION_BY_CATEGORY: dict[str, str] = {
+    "self_process": "self.process",
+}
+
+
+def approval_action_name(result: GuardResult) -> str:
+    """这次审批是什么动作 · The approval action name for a guard result.
+
+    没登记的类别 ⇒ :data:`_APPROVAL_ACTION_DEFAULT`（既有判据的行为**一字不改**）。
+    """
+    return _APPROVAL_ACTION_BY_CATEGORY.get(result.category, _APPROVAL_ACTION_DEFAULT)
+
 
 def set_approval_deps(engine: Any, adapter: Any) -> None:
     """注入审批引擎 + 适配器 · Inject approval engine + adapter (Gateway startup)."""
@@ -2394,7 +2515,7 @@ async def request_code_modify_approval(
     mode = result.mode or _actor_mode()
     approved = False
     async with approval_guard(
-        action="code.modify",
+        action=approval_action_name(result),
         target=f"{tool_name}: {target[:120]}",
         risk_level="P0",
         requester=session_agent_profile() or "agent:unknown",
@@ -2434,16 +2555,19 @@ def format_block_message(result: GuardResult, *, approved: bool = False) -> str:
             f"👤 身份 · Identity: {result.operator} ({result.operator_role or 'no-role'})"
         )
     lines.append(f"🔒 原因 · Reason: {result.reason}")
+    # 替代操作**两档都给**（v3.0）：审批档只回一句「等审批」，模型会把它读成
+    # 「这条路彻底不通」⇒ 放弃正当的收尾操作。它的替代操作恰恰是**更安全的那条路**
+    #（`process(action="kill", proc_id=…)`：有句柄 ⇒ 范围已限定）。
+    if result.replacement:
+        lines.append(f"✅ 替代操作 · Instead: {result.replacement}")
     if result.decision == "approval" and not approved:
         lines.extend([
-            f"⏳ 已发送审批卡等待用户决策（code.modify P0）· Approval card sent, waiting",
+            f"⏳ 已发送审批卡等待用户决策（{approval_action_name(result)} P0）"
+            f"· Approval card sent, waiting",
             f"   批准后才执行 · Execute only after approval",
         ])
-    else:
-        if result.replacement:
-            lines.append(f"✅ 替代操作 · Instead: {result.replacement}")
-        if approved:
-            lines.append(f"✅ 已获用户批准，本次执行 · User approved, executing this time")
+    elif approved:
+        lines.append(f"✅ 已获用户批准，本次执行 · User approved, executing this time")
     return "\n".join(lines)
 
 

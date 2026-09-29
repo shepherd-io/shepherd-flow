@@ -27,6 +27,16 @@
   3. 句柄**不跨进程重启** —— 读到别的化身留下的句柄必须**明确报错**，
      不许「看起来还在跑」
 
+三道防线（设计 §5.2 定位第 4 条 —— 既然**处理自己的进程不需要人类审批**，
+「只管自己的进程」就从「辅助防线」升级为**唯一安全依据**，必须 100% 硬）：
+
+  1. **句柄格式白名单**（``^proc_[0-9a-f]{6,}$``）＋ ``resolve()`` 之后仍在 ``proc_dir`` 内
+     ⇒ 在**拼路径之前**就拒绝穿越形态（实测缺口：``proc_id="../../<别的实例>/data/proc/proc_x"``
+     曾能真的读到对方的句柄文件内容，只被第二层「不在本进程内存」挡下）
+  2. **归属校验**：只认**本化身**登记表里的句柄（:class:`HandleExpired` / :class:`UnknownHandle`）
+  3. **杀前身份核对**：比对登记命令 / 启动时刻与 ``/proc`` 里的实际值
+     ⇒ 防 **PID 复用**（旧句柄杀到新进程 = 不可逆误杀）
+
 关于纪律 2 的边界（**完成通知版**）：本模块仍**不设常驻回收线程** ——
 通知在「观察到状态迁移」的那一刻发出，观察点有三处：任何句柄交互
 （``start`` / ``get`` / ``list`` / ``kill`` / ``wait``）、``wait`` 的轮询循环、
@@ -41,6 +51,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -89,8 +100,64 @@ class UnknownHandle(ProcHandleError):
     """本会话（本进程）从没登记过这个句柄 · Handle this session never created."""
 
 
+class InvalidHandle(ProcHandleError):
+    """句柄**形状**不合法（含路径穿越形态）· Malformed / traversal-shaped handle.
+
+    这是第一道防线（§5.2 定位第 4 条的「句柄格式白名单」）：形状不对 ⇒ **当场拒绝**，
+    绝不去拼路径、绝不去读那个文件。此前这里有一条**实测缺口** ——
+
+        proc_id = "../../<别的实例>/data/proc/proc_deadbeef"
+
+    ``proc_dir() / f"{proc_id}.json"`` 会真的读到**对方的句柄文件**（pid + 命令都出来了），
+    当时只是被「不在本进程内存」挡下 —— 那是第二层的运气，不是第一层的防线。
+    """
+
+
+class IdentityMismatch(ProcHandleError):
+    """杀之前核对身份不符（PID 复用）· Identity check failed before killing.
+
+    登记是**过去时**：pid 在那个进程退出后会被内核**复用** ⇒ 不查就是「拿着旧句柄
+    杀新进程」，而这种误杀**不可逆**（同一个 OS 用户下的六个实例，谁都可能是新进程）。
+    """
+
+
 class TooManyProcs(ProcHandleError):
     """并发后台进程数已达上限（防泄漏）· Concurrent background-process cap reached."""
+
+
+#: 句柄格式白名单（**唯一放行形状**）· The only accepted handle shape.
+#: 真实句柄 = ``proc_`` + ``uuid4().hex[:8]``；``{6,}`` 留出历史 / 外部登记表的余量。
+_HANDLE_SHAPE = r"^proc_[0-9a-f]{6,}$"
+_HANDLE_RE = re.compile(_HANDLE_SHAPE)
+
+#: 杀前身份核对的启动时间容差（秒）· Tolerance when comparing process start time.
+#: ``started_at`` 记于 ``Popen()`` 返回**之后**，而 ``/proc`` 里的启动时刻在 fork 那一刻
+#: ⇒ 差异只有毫秒级；留 3s 覆盖高负载下的调度延迟。真正要抓的 PID 复用是**另一量级**
+#: （原进程已退出 ⇒ 新进程至少晚一个调度周期），所以这个容差不会把复用放过去。
+_IDENTITY_START_TOLERANCE = 3.0
+
+
+def _handle_shape_refusal(proc_id: object) -> str:
+    """形状不对的拒绝文案 —— 说清**期望形状**，且**不回显任何文件内容**."""
+    return (
+        f"❌ 句柄 {str(proc_id)[:120]!r} 形状不合法 —— 只接受 `terminal(background=True)` "
+        f"返回的 `proc_<十六进制>`（`{_HANDLE_SHAPE}`）。\n"
+        "   句柄是**标识**，不是路径：含 `/`、`..`、绝对路径、URL 编码的一律拒绝"
+        "（本条的路径不会被拼出来，也**不会读任何文件**）。**本条未执行**。\n"
+        '   用 `process(action="list")` 看本会话现有的句柄。'
+    )
+
+
+def _normalise_handle(proc_id: object) -> str:
+    """句柄格式白名单校验 · Handle-format whitelist（拼路径**之前**的唯一入口）.
+
+    Raises:
+        InvalidHandle: 形状不合法（含相对 ``..`` / 绝对路径 / 内嵌 ``/`` 等穿越形态）。
+    """
+    key = str(proc_id or "").strip()
+    if _HANDLE_RE.match(key):
+        return key
+    raise InvalidHandle(_handle_shape_refusal(proc_id))
 
 
 def _pid_alive(pid: int) -> bool:
@@ -108,6 +175,81 @@ def _pid_alive(pid: int) -> bool:
     except PermissionError:      # 存在但不属于我们 ⇒ 仍然算「活着」
         return True
     return True
+
+
+def _norm_space(text: object) -> str:
+    """折叠空白（比对 ``cmdline`` 用）· Collapse whitespace for cmdline comparison.
+
+    ``/proc/<pid>/cmdline`` 里 NUL 分隔的参数被读成空格，而登记的命令可能带换行 /
+    连续空格 ⇒ 直接 ``in`` 比对会**假报身份不符**（把正当的 kill 拒掉）。
+    """
+    return " ".join(str(text or "").split())
+
+
+#: 比对时要抹掉的引号（**两侧都抹**）· Quotes stripped on BOTH sides before comparison.
+#: 父进程登记的是 shell **源码**（``echo "a b"``），而内核里的 ``cmdline`` 有时已经是
+#: shell 优化后的 **argv**（``echo a b`` —— 引号被 shell 消化掉了）。这是同一个进程，
+#: 但逐字比对会**假报身份不符** ⇒ 把正当的 kill 拒掉。抹掉引号让两侧落在同一形态上；
+#: 真正的 PID 复用（另一个进程）不会因为抹引号就变得「像」登记的那个。
+_QUOTE_CHARS = str.maketrans("", "", "'\"")
+
+
+def _norm_cmd(text: object) -> str:
+    """命令比对用的归一（折叠空白 + 抹引号）· Normalise for cmdline comparison."""
+    return _norm_space(str(text or "").translate(_QUOTE_CHARS))
+
+
+def _cmdline_matches(record_command: object, actual_cmdline: object) -> bool:
+    """登记命令与 ``/proc/<pid>/cmdline`` 是否指向**同一个**进程 · Same process?
+
+    两种合法形状（都来自 ``terminal`` 的 ``shell=True``）：
+
+      · **整串在内**：``/bin/sh -c <登记命令>`` —— shell 没优化，argv 里就是源码整串
+      · **前缀被截**：``/bin/sh`` 优化掉了包装，``cmdline`` 只剩第一条简单命令的 argv
+        （``echo "a b" && sleep 30`` ⇒ ``echo a b``）⇒ 实际值是登记值的**前缀**
+
+    因此判据是「登记命令整套出现在实际值里 **或** 实际值是登记值的前缀」—— 不是
+    「随便一个子串」：真 PID 复用（另一个进程）不会两者都撞上，而**误拒**（把正当的
+    kill 拦下）才是这条防线最该避免的代价（这条路的存在意义就是收掉自己的进程）。
+    """
+    a, b = _norm_cmd(record_command), _norm_cmd(actual_cmdline)
+    if not a or not b:
+        return False
+    return a in b or a.startswith(b)
+
+
+def _read_cmdline(pid: int) -> str | None:
+    """读 ``/proc/<pid>/cmdline``（进程不在了 / 读不到 ⇒ ``None``）· Actual cmdline.
+
+    ``None`` 的语义是**不可核对**（进程已消失、非 Linux、权限不足）——
+    不是「不符」。**不满足时不拒绝**：杀一个已经消失的 pid 本就是 ``already-gone``。
+    """
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except (OSError, ValueError, TypeError):
+        return None
+    text = raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    return text or None
+
+
+def _read_started_at(pid: int) -> float | None:
+    """把 ``/proc/<pid>/stat`` 的 starttime 换算成**墙钟秒**（读不到 ⇒ ``None``）.
+
+    starttime 是「自开机以来的 clock ticks」（field 22）。换算：
+    ``boot = now - uptime``；``started = boot + ticks/hz``。
+    ⚠️ 解析必须**从最后一个右括号之后**切 —— ``comm`` 字段里可以有空格和括号。
+    """
+    try:
+        stat_text = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+        tail = stat_text.rsplit(")", 1)[1].split()
+        ticks = int(tail[19])                       # field 22（1-based）· starttime
+        hz = os.sysconf("SC_CLK_TCK")
+        uptime = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+    if not isinstance(hz, int) or hz <= 0:          # pragma: no cover - 平台异常
+        return None
+    return (time.time() - uptime) + ticks / hz
 
 
 def _truncate_keep_tail(text: str, limit_bytes: int) -> tuple[str, int]:
@@ -202,9 +344,33 @@ class ProcRegistry:
             return Path(self._proc_dir)
         return Path(paths.get_data_dir()) / "proc"
 
+    def _path_in_dir(self, name: str) -> Path:
+        """``<proc_dir>/<name>`` —— resolve() 之后**必须仍在 proc_dir 之内**.
+
+        第二道防线（§5.2 定位第 4 条）：句柄形状白名单是第一道，但白名单只认
+        ``proc_<hex>``；真正拼出路径之后还要再确认一次 —— **绝对路径 / ``..`` /
+        软链**都不许把读取带出 ``proc_dir``（软链是白名单管不到的那一档：
+        ``proc_dir/proc_deadbeef.json`` 本身形状合法，但它可能是个指向别处的链接）。
+        """
+        base = self.proc_dir()
+        path = base / name
+        try:
+            root = base.resolve()
+            resolved = path.resolve()
+        except OSError as exc:                      # pragma: no cover - fail-closed
+            raise InvalidHandle(
+                f"❌ 句柄路径无法解析（{exc!r}）—— **本条未执行**（fail-closed）。"
+            )
+        if resolved != root and root not in resolved.parents:
+            raise InvalidHandle(
+                f"❌ 句柄路径解析后**逃出了 proc_dir**（{name!r} → {resolved}）—— "
+                "只接受本实例 ``<SHEPHERD_HOME>/data/proc/`` 下的句柄。**本条未执行**。"
+            )
+        return path
+
     def log_path(self, proc_id: str) -> Path:
         """任务输出落盘位置 · ``<proc_dir>/<proc_id>.log``（stdout+stderr 合并）。"""
-        return self.proc_dir() / f"{proc_id}.log"
+        return self._path_in_dir(f"{_normalise_handle(proc_id)}.log")
 
     def record_path(self, proc_id: str) -> Path:
         """句柄登记文件 · ``<proc_dir>/<proc_id>.json``。
@@ -212,7 +378,7 @@ class ProcRegistry:
         它在磁盘上的**唯一用途**是让「上一次化身留下的句柄」可被识别出来
         （⇒ 明确报错），而不是假装还在跑。
         """
-        return self.proc_dir() / f"{proc_id}.json"
+        return self._path_in_dir(f"{_normalise_handle(proc_id)}.json")
 
     # ── 起任务 ────────────────────────────────────────────────────────────
     def start(
@@ -292,10 +458,12 @@ class ProcRegistry:
         """取句柄并**当场刷新状态** · Fetch a handle, refreshing its state.
 
         Raises:
+            InvalidHandle: 句柄**形状**不合法（含穿越形态）—— 在**拼路径之前**就拒绝，
+                不去读任何文件（防「读到别人的句柄文件」）。
             UnknownHandle: 本化身没登记过它，磁盘上也没有痕迹。
             HandleExpired: 本化身没登记过，但磁盘上有 —— 来自上一次化身（纪律 3）。
         """
-        key = str(proc_id or "").strip()
+        key = _normalise_handle(proc_id)
         record = self._records.get(key)
         if record is not None:
             return self.refresh(record)
@@ -511,6 +679,55 @@ class ProcRegistry:
             record = self.refresh(record)
         return record, record.state != STATE_RUNNING, time.monotonic() - started
 
+    def _verify_identity(self, record: ProcRecord) -> None:
+        """杀之前核对进程身份 · Verify the process identity **before** killing.
+
+        登记是**过去时**：``record.pid`` 在那个进程退出后会被内核**复用** ⇒ 不核对
+        就是「拿着旧句柄杀新进程」。误杀不可逆，而同一个 OS 用户下跑着六个实例 ——
+        谁都可能是那个「新进程」。
+
+        判据（两条，任一不符 ⇒ 拒绝）：
+          1. 登记命令是否仍出现在 ``/proc/<pid>/cmdline`` 里（折叠空白后比较）
+          2. ``/proc/<pid>/stat`` 的启动时刻是否与 ``record.started_at`` 一致
+             （容差 :data:`_IDENTITY_START_TOLERANCE`）
+
+        **核对不了**（进程已消失 / 非 Linux / 权限不足）⇒ 不拒绝：那时
+        ``_kill_by_pid`` 会如实返回 ``already-gone``，没有误杀风险。
+
+        Raises:
+            IdentityMismatch: 两条判据有一条不符（留痕 + 拒绝，**本条未执行**）。
+        """
+        reasons: list[str] = []
+        cmdline = _read_cmdline(record.pid)
+        if cmdline is not None and not _cmdline_matches(record.command, cmdline):
+            reasons.append(
+                f"cmdline 与登记不符（登记 `{_norm_space(record.command)[:80]}` / "
+                f"实际 `{cmdline[:80]}`）"
+            )
+        started = _read_started_at(record.pid)
+        if started is not None and abs(started - float(record.started_at)) > _IDENTITY_START_TOLERANCE:
+            reasons.append(
+                f"启动时刻与登记不符（登记 {time.strftime('%H:%M:%S', time.localtime(record.started_at))}"
+                f" / 实际 {time.strftime('%H:%M:%S', time.localtime(started))}）"
+            )
+        if not reasons:
+            return
+        detail = "；".join(reasons)
+        # 留痕（与「读到旧化身句柄」同一纪律）：调用方可能把这条错误吞掉，而
+        # 「有人差一点误杀了无关进程」本身就是排障时最想知道的那一类事实。
+        proc_notify.note_trace(
+            f"杀前身份核对失败 `{record.proc_id}`（pid={record.pid}）⇒ 已拒绝：{detail}",
+            proc_id=record.proc_id,
+        )
+        raise IdentityMismatch(
+            f"❌ 句柄 {record.proc_id} 的 pid（{record.pid}）**当前不是登记的那个进程** —— "
+            f"已拒绝终止。\n   依据：{detail}\n"
+            "   这是 PID 复用（登记过期）：那个进程早已退出，pid 被内核分给了别人 ⇒"
+            " 拿旧句柄杀它等于误杀无关进程。**本条未执行**（也没发任何信号）。\n"
+            "   要收掉现有后台任务：`process(action=\"list\")` 看本会话的句柄；"
+            "要起新的：`terminal(command=…, background=True)`。"
+        )
+
     def kill(self, proc_id: str) -> str:
         """终止任务 —— **杀整个进程组** · Terminate, killing the whole process group.
 
@@ -518,8 +735,14 @@ class ProcRegistry:
         「脚本已死、副作用还在继续」的半执行残留（§5.1 的实测事故）。
         进程组由 ``start_new_session=True`` 建立，这里复用它。
 
+        第三道防线（§5.2 定位第 4 条）：走**裸 pid 兜底**路径时，杀之前必须
+        :meth:`_verify_identity` 核对身份（防 PID 复用误杀无关进程）。
+
         Returns:
             结束标签：``killed`` / ``terminated`` / ``already-gone``。
+
+        Raises:
+            IdentityMismatch: pid 当前的持有者**不是**登记的那个进程（拒绝 + 留痕）。
         """
         record = self.get(proc_id)
         popen = self._procs.get(proc_id)
@@ -527,8 +750,11 @@ class ProcRegistry:
             # 懒导入：`terminal` 反过来要用本模块的 `start`（后台分支）⇒ 顶层互导会成环
             from .terminal import _kill_process_group
 
+            # 活着的进程对象 ⇒ 内核还没回收这个 pid ⇒ 不可能被复用
+            # （``poll() is None`` 意味着它既没退出、也没被别人 reap）⇒ 无需核对身份。
             label = _kill_process_group(popen)
         else:
+            self._verify_identity(record)
             label = self._kill_by_pid(record.pid)
         # 终止是**主动动作**（调用方要求的）⇒ 完成通知里要能看出来，
         # 否则 rc=-9 会被读成「任务自己崩了」。
