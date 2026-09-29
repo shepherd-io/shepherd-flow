@@ -266,6 +266,24 @@ def _audit_db(tmp_path: str, rows: list) -> str:
     return path
 
 
+def _usage_sidecar(dir_path: str) -> str:
+    """造一份**可读但为空**的隐式加载 sidecar（``.usage.json``），返回其路径。
+
+    复盘判据 ``available`` 是**严格**口径：显式读痕（``tool_audit``）与隐式加载
+    （``.usage.json``）**两条腿都可读**才敢判闲置。只造审计库的用例若不给
+    ``usage_json_path``，隐式腿会落到 ``$SHEPHERD_HOME/skills/.usage.json`` ——
+    全量跑时 HOME 被隔离 / 该文件不在 ⇒ 文件缺失 ⇒ ``available=False``
+    ⇒ 一律保守回落 ``keep``，断言随环境漂移（与断言「idle / 有使用」正好相反）。
+
+    「文件可读但无该技能条目」≠「不知道」，故空 ``{}`` 即「零隐式加载」
+    —— 这正是这些用例要的语义。
+    """
+    path = os.path.join(dir_path, "usage.json")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("{}")
+    return path
+
+
 @pytest.mark.asyncio
 async def test_count_skill_usage_from_audit_db(backend, tmp_path):
     """使用量取自 tool_audit：精确匹配 name；合并后只认 ``view``（写动作不算）。
@@ -283,7 +301,8 @@ async def test_count_skill_usage_from_audit_db(backend, tmp_path):
         ("skill_view", '{"name": "code-review-extra"}', now),  # 前缀相似，不得误计
         ("skills_list", '{"name": "code-review"}', now),       # 列清单 ≠ 读正文，不计
     ])
-    r = CuratorReflector(backend, str(tmp_path), "agent-a", audit_db_path=audit)
+    r = CuratorReflector(backend, str(tmp_path), "agent-a", audit_db_path=audit,
+                         usage_json_path=_usage_sidecar(str(tmp_path)))
     usage = await r._count_skill_usage("code-review")
     assert usage["available"] is True
     assert usage["total"] == 2
@@ -311,7 +330,8 @@ async def test_idle_decision_matrix(backend, tmp_path):
         ("skill_view", '{"name": "used-skill"}', (now - timedelta(hours=2)).timestamp()),
     ])
     r = CuratorReflector(backend, str(skills_root), "agent-a",
-                         audit_db_path=audit, idle_days=30)
+                         audit_db_path=audit, idle_days=30,
+                         usage_json_path=_usage_sidecar(str(tmp_path)))
     evals = {e.skill_name: e for e in await r._evaluate_skills()}
 
     assert evals["used-skill"].recommendation == "keep"
@@ -330,7 +350,8 @@ async def test_usage_older_than_idle_days_is_idle(backend, tmp_path):
         ("skill_view", '{"name": "stale-skill"}',
          (datetime.now() - timedelta(days=45)).timestamp()),
     ])
-    r = CuratorReflector(backend, str(skills_root), "agent-a", audit_db_path=audit)
+    r = CuratorReflector(backend, str(skills_root), "agent-a", audit_db_path=audit,
+                         usage_json_path=_usage_sidecar(str(tmp_path)))
     evals = {e.skill_name: e for e in await r._evaluate_skills()}
     assert evals["stale-skill"].recommendation == "idle"
     assert evals["stale-skill"].last_used
@@ -348,6 +369,47 @@ async def test_missing_audit_db_never_flags_idle(backend, tmp_path):
     assert usage["available"] is False
     evals = await r._evaluate_skills()
     assert evals and all(e.recommendation == "keep" for e in evals)
+
+
+@pytest.mark.asyncio
+async def test_either_leg_unreadable_never_flags_idle(backend, tmp_path):
+    """口径钉死：**任一条腿**不可读 ⇒ ``available=False`` ⇒ 不判闲置。
+
+    ``available`` 是刻意严格的：宁可漏判闲置，不可把在用的技能冤判归档。
+    两条腿**各自**钉一遍 —— 只造一条腿的用例证明不了另一条腿也算数，
+    而「不知道」被下一次改动当成「没用过」正是要防的那类事故：
+
+      ① 显式腿缺失（审计库路径不存在）+ 隐式腿可读 ⇒ ``available=False``
+      ② 隐式腿缺失（sidecar 路径不存在）+ 显式腿可读 ⇒ ``available=False``
+
+    两侧都**显式传路径**，因此不受 ``$SHEPHERD_HOME`` / ``HOME`` 环境影响。
+    """
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    _make_skill(str(skills_root), "lonely-skill")
+    long_ago = (datetime.now() - timedelta(days=90)).timestamp()
+    readable_audit = _audit_db(
+        str(tmp_path), [("skill_view", '{"name": "lonely-skill"}', long_ago)]
+    )
+    readable_sidecar = _usage_sidecar(str(tmp_path))
+
+    # ① 可读的隐式腿 + 缺失的显式腿 ⇒ 不知道 ⇒ 不得判闲置
+    r1 = CuratorReflector(backend, str(skills_root), "agent-a",
+                          audit_db_path=str(tmp_path / "no-such-audit.db"),
+                          usage_json_path=readable_sidecar)
+    usage1 = await r1._count_skill_usage("lonely-skill")
+    assert usage1["available"] is False
+    evals1 = await r1._evaluate_skills()
+    assert evals1 and all(e.recommendation == "keep" for e in evals1)
+
+    # ② 可读的显式腿 + 缺失的隐式腿 ⇒ 不知道 ⇒ 不得判闲置
+    r2 = CuratorReflector(backend, str(skills_root), "agent-a",
+                          audit_db_path=readable_audit,
+                          usage_json_path=str(tmp_path / "no-such-usage.json"))
+    usage2 = await r2._count_skill_usage("lonely-skill")
+    assert usage2["available"] is False
+    evals2 = await r2._evaluate_skills()
+    assert evals2 and all(e.recommendation == "keep" for e in evals2)
 
 
 @pytest.mark.asyncio
