@@ -1,0 +1,635 @@
+"""skill — 技能工具（单工具五动作）· The skill tool (one tool, five actions).
+
+合并史 · Merge history: ``skill_view`` + ``skills_list`` + ``skill_publish`` 三工具
+合并为 ``skill``（依据 docs/design/tool-system.md §3.4 判据 1：五动作**全部非审批**
+⇒ 风险同档 ⇒ 合）。**旧名不保留别名**：模型侧只暴露 ``skill``。
+
+Actions:
+  - view    — 加载某个技能的 SKILL.md 全文（L3 实例 → L2 共享 → L1 内置）
+  - list    — 列出技能集（name + description + triggers），不加载全文
+  - create  — 发布新技能到共享层（L2）
+  - patch   — 向已有共享技能追加一节（非破坏）
+  - archive — 归档共享技能到 ``_archived/``（回滚通道）
+
+Layers: L3 (profile-specific) → L2 (shared, ``$SHEPHERD_HOME/skills``) → L1 (builtin
++ engine main). Empty / non-existent directories are skipped; the first layer that
+contains the skill wins.
+
+Role gate (design: SelfGuard role model) — ``create`` / ``patch`` / ``archive`` only:
+  - Only profiles with role platform-admin / skill-admin may publish.
+  - Standard profiles are denied before any file or audit-write happens.
+  - Every publishing operation (and every denial) is recorded in audit.db's
+    ``skill_publish_events`` table（表名保留原名：审计数据连续性，不随工具改名而迁移）.
+  - Reads (``view`` / ``list``) have no gate.
+
+设计 · Design: docs/design/tool-system.md §3.4（合并判据）· §5.2（动作级文案与图标）
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+import yaml
+
+from ..paths import (
+    get_builtin_skills_dir,
+    get_profile_dir,
+    get_user_skills_dir,
+    resolve_skill_dirs,
+)
+from ..security.roles import (
+    ROLE_SKILL_ADMIN,
+    ROLE_PLATFORM_ADMIN,
+    can_publish_skills,
+    current_profile_id,
+    get_profile_role,
+)
+from ..security.self_guard import audit_db_path
+
+logger = logging.getLogger(__name__)
+
+#: 统一回执前缀（旧三工具各有一套前缀，合并后收口成一个）· One prefix, not three.
+_PREFIX = "[skill]"
+
+#: 动作集合 · The five actions.
+SKILL_ACTIONS: tuple[str, ...] = ("view", "list", "create", "patch", "archive")
+
+#: 发布类动作（角色门禁覆盖它们）· Publishing actions (role-gated).
+PUBLISH_ACTIONS: frozenset[str] = frozenset({"create", "patch", "archive"})
+
+#: 读取类动作（无门禁）· Read actions (ungated).
+READ_ACTIONS: frozenset[str] = frozenset({"view", "list"})
+
+# ── 校验 · Validation ───────────────────────────────────────────────
+
+_RE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_MAX_NAME_LEN = 64
+
+_FRONTMATTER_RE = re.compile(
+    r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL
+)
+
+
+def _valid_name(name: str) -> bool:
+    """技能名合法性 · Valid skill name (lowercase/hyphen, ≤64 chars)."""
+    return bool(name) and len(name) <= _MAX_NAME_LEN and bool(_RE_NAME.fullmatch(name))
+
+
+def _split_skill_doc(content: str) -> tuple[Optional[dict], str]:
+    """解析 SKILL.md：frontmatter dict + 正文 · Split SKILL.md frontmatter + body.
+
+    Returns (frontmatter|None, body). frontmatter is None when the content
+    does not start with a well-formed YAML block.
+    """
+    if not content or not content.startswith("---"):
+        return None, content
+    m = _FRONTMATTER_RE.match(content)
+    if not m:
+        return None, content
+    try:
+        fm = yaml.safe_load(m.group(1))
+    except Exception:
+        return None, content
+    if not isinstance(fm, dict):
+        return None, content
+    return fm, m.group(2).strip()
+
+
+def _describe_role(role: str) -> str:
+    """人类可读角色 · Human-readable role name."""
+    if role == ROLE_PLATFORM_ADMIN:
+        return "platform-admin"
+    if role == ROLE_SKILL_ADMIN:
+        return "skill-admin"
+    return role or "standard"
+
+
+# ── 读：view / list ─────────────────────────────────────────────────
+
+# 当前 profile（与 gateway 一致）· Current profile (aligned with gateway)
+def _current_profile() -> str:
+    return os.environ.get("SHEPHERD_PROFILE", "muyangren")
+
+
+def _skill_search_candidates(profile_id: str) -> list[str]:
+    """非空候选技能目录（L3 → L2 → L1 builtin → L1 main）。
+
+    Non-empty candidate skill dirs (L3 → L2 → L1 builtin → L1 main).
+    空目录 / 不存在目录直接跳过 · Skip empty or missing directories.
+    """
+    return [
+        d for d in resolve_skill_dirs(profile_id)
+        if d and os.path.isdir(d) and any(os.scandir(d))
+    ]
+
+
+async def _view(
+    name: str,
+    *,
+    skills_dir_override: str = "",
+) -> str:
+    """加载某个技能的 SKILL.md 全文 · Load the full SKILL.md content for a skill.
+
+    Args:
+        name: The skill name (must match the skill directory name).
+        skills_dir_override: 测试专用 · Test-only candidate-dir override.
+    """
+    if not name:
+        return f"{_PREFIX} Missing required parameter: name"
+
+    # 显式 override 用于测试 · Explicit override for tests
+    if skills_dir_override:
+        candidates = [skills_dir_override]
+    else:
+        candidates = _skill_search_candidates(_current_profile())
+
+    skill_md: Optional[Path] = None
+    for directory in candidates:
+        if not directory:
+            continue
+        path = Path(directory).expanduser().resolve()
+        if not path.is_dir():
+            continue
+
+        # 直接子目录命中 · Direct child dir match
+        skill_dir = path / name
+        if skill_dir.is_dir():
+            candidate_md = skill_dir / "SKILL.md"
+            if candidate_md.is_file():
+                skill_md = candidate_md
+                break
+
+        # 递归搜索嵌套技能 · Recursive search for nested skills
+        if skill_md is None:
+            for root, dirs, files in os.walk(str(path)):
+                if name in dirs:
+                    candidate = Path(root) / name / "SKILL.md"
+                    if candidate.is_file():
+                        skill_md = candidate
+                        break
+            if skill_md:
+                break
+
+    if skill_md is None:
+        return f"{_PREFIX} Skill not found: {name}"
+
+    try:
+        content = skill_md.read_text(encoding="utf-8")
+    except Exception as e:
+        return f"{_PREFIX} Error reading {skill_md}: {e}"
+
+    # Truncate very long skills to ~8000 chars to avoid blowing context
+    if len(content) > 10000:
+        content = content[:8000] + "\n\n...(truncated, use read_file for full content)"
+
+    return f"# Skill: {name}\n\n{content}"
+
+
+async def _list(*, directory: str = "") -> str:
+    """列出技能集 · Scan a skills directory and return an index summary.
+
+    Each entry includes:
+      - name
+      - description (first sentence from SKILL.md frontmatter)
+      - triggers  (prioritised list of use cases, extracted from description)
+
+    Args:
+        directory: Path to the skills directory (default ``"skills"``).
+    """
+    path = Path(directory).expanduser().resolve()
+
+    if not path.is_dir():
+        return f"{_PREFIX} Directory not found: {path}"
+
+    entries: list[dict[str, str]] = []
+    for skill_dir in sorted(path.iterdir()):
+        if not skill_dir.is_dir():
+            continue
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+
+        try:
+            name, desc, triggers = _parse_skill_md(skill_md)
+        except Exception:
+            name = skill_dir.name
+            desc = "(parse error)"
+            triggers = ""
+
+        entries.append({"name": name, "description": desc, "triggers": triggers})
+
+    if not entries:
+        return f"{_PREFIX} No SKILL.md files found in {path}"
+
+    lines = ["# Skills Index", ""]
+    for e in entries:
+        lines.append(f"- **{e['name']}**: {e['description']}")
+        if e["triggers"]:
+            lines.append(f"  Triggers: {e['triggers']}")
+
+    return "\n".join(lines)
+
+
+def _parse_skill_md(filepath: Path) -> tuple[str, str, str]:
+    """Extract name, description, and triggers from a SKILL.md file.
+
+    Returns:
+        (name, description, triggers_string)
+    """
+    text = filepath.read_text(encoding="utf-8")
+
+    # name from frontmatter or directory name
+    name_match = re.search(r"^name:\s*(.+)$", text, re.MULTILINE)
+    name = name_match.group(1).strip() if name_match else filepath.parent.name
+
+    # description from frontmatter
+    desc_match = re.search(r"^description:\s*(.+)$", text, re.MULTILINE)
+    description = desc_match.group(1).strip() if desc_match else "(no description)"
+
+    # triggers from "Use when" / "When to use" / "Triggers" sections
+    triggers: list[str] = []
+    trigger_pattern = re.compile(
+        r"(?:Use when|When to use|Triggers)[:\s]*(.+)$",
+        re.MULTILINE | re.IGNORECASE,
+    )
+    for m in trigger_pattern.finditer(text):
+        triggers.append(m.group(1).strip())
+
+    return name, description, "; ".join(triggers)
+
+
+# ── 审计 · Audit (skill_publish_events) ─────────────────────────────
+
+def _ensure_audit_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS skill_publish_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            operator_profile TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL,
+            name TEXT NOT NULL,
+            target_path TEXT NOT NULL DEFAULT '',
+            result TEXT NOT NULL DEFAULT 'ok',
+            detail TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_skill_publish_events_time
+            ON skill_publish_events(created_at);
+        """
+    )
+
+
+def _audit_event(
+    operator: str,
+    role: str,
+    action: str,
+    name: str,
+    target_path: str,
+    result: str,
+    detail: str = "",
+) -> int:
+    """记录一次发布操作 · Record one publishing operation.
+
+    Written in-process (same pattern as SelfGuard's audit_block); the db is
+    protected against tool-layer writes by SelfGuard's protected_files.
+    """
+    db_path = audit_db_path()
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        _ensure_audit_schema(conn)
+        cur = conn.execute(
+            """INSERT INTO skill_publish_events
+               (operator_profile, role, action, name, target_path, result, detail, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                operator,
+                role,
+                action,
+                name,
+                target_path[:500],
+                result,
+                detail[:1000],
+                time.time(),
+            ),
+        )
+        conn.commit()
+        return cur.lastrowid or 0
+    finally:
+        conn.close()
+
+
+def _l2_exists(name: str, l2_dir: str) -> bool:
+    return (Path(l2_dir) / name / "SKILL.md").is_file()
+
+
+def _duplicate_layers(name: str, profile: str, l2_dir: str) -> list[tuple[str, str]]:
+    """返回与 name 同名的非 L2 层目录 · Layers (other than L2 target) holding name.
+
+    Each item: (layer_kind, layer_dir) where layer_kind is
+    'profile' (L3), 'builtin' (L1 builtin), or 'engine' (L1 main).
+    Direct-child SKILL.md hit only (aligned with skill_manage semantics).
+    """
+    hits: list[tuple[str, str]] = []
+    for d in resolve_skill_dirs(profile):
+        if not d or d == l2_dir:
+            continue
+        if not (Path(d) / name / "SKILL.md").is_file():
+            continue
+        if d == get_builtin_skills_dir():
+            hits.append(("builtin", d))
+        elif d == os.path.join(get_profile_dir(profile), "skills"):
+            hits.append(("profile", d))
+        else:
+            hits.append(("engine", d))
+    return hits
+
+
+# ── 写：create / patch / archive（角色门禁）─────────────────────────
+
+async def _publish(
+    action: str,
+    name: str,
+    content: str,
+    *,
+    l2_override: str = "",
+) -> str:
+    """发布 / 更新共享层技能 · Publish or update a shared (L2) skill.
+
+    Args:
+        action: create | patch | archive
+        name: Skill name (lowercase, hyphens, ≤64 chars)
+        content: Skill content:
+            - create: full SKILL.md (YAML frontmatter + body)
+            - patch:  section text appended to the existing SKILL.md
+        l2_override: 测试专用 · Test-only override of the L2 dir.
+    """
+    operator = current_profile_id()
+    role = get_profile_role(operator)
+    l2_dir = l2_override or get_user_skills_dir()
+
+    action = (action or "").strip().lower()
+    name = (name or "").strip().lower()
+
+    # ── 角色门禁 · Role gate（deny 前不写任何文件，审计留痕）──
+    if not can_publish_skills(operator):
+        _audit_event(
+            operator, role, action or "unknown", name, l2_dir,
+            result="denied", detail="role gate: no publish permission",
+        )
+        return (
+            f"{_PREFIX} ❌ 无发布权限 · Publish permission denied\n"
+            f"requires {ROLE_SKILL_ADMIN} or {ROLE_PLATFORM_ADMIN} role · "
+            f"当前 role: {_describe_role(role)}\n"
+            f"未执行任何写操作 · No writes performed"
+        )
+
+    if not name:
+        return f"{_PREFIX} name 不能为空 · name is required"
+    if not _valid_name(name):
+        return (
+            f"{_PREFIX} ❌ 非法技能名 · Invalid skill name: {name}\n"
+            f"要求小写字母/数字/连字符，≤{_MAX_NAME_LEN} 字符 · "
+            f"lowercase letters/digits/hyphens, ≤{_MAX_NAME_LEN} chars"
+        )
+    if action not in PUBLISH_ACTIONS:
+        return f"{_PREFIX} ❌ 无效 action · Invalid action: '{action}'"
+
+    if not l2_dir:
+        return f"{_PREFIX} 技能目录不可用 · Skills directory unavailable"
+
+    skill_dir = Path(l2_dir) / name
+    skill_md = skill_dir / "SKILL.md"
+
+    # ── create ────────────────────────────────────────────────
+    if action == "create":
+        if _l2_exists(name, l2_dir):
+            _audit_event(operator, role, action, name, str(skill_md),
+                         result="error", detail="already exists in L2")
+            return (
+                f"{_PREFIX} ⚠️ 共享层已有同名技能 · Already published: {name}\n"
+                f"使用 action='patch' 更新 · Use action='patch' to update"
+            )
+        if not content:
+            return f"{_PREFIX} create 需要 content · content required for create"
+
+        fm, body = _split_skill_doc(content)
+        if fm is None:
+            return (
+                f"{_PREFIX} ❌ content 需含 YAML frontmatter · content must "
+                f"start with a YAML frontmatter block (---\\nname: ...\\n---)"
+            )
+        fm_name = str(fm.get("name", "")).strip().lower()
+        if fm_name != name:
+            return (
+                f"{_PREFIX} ❌ frontmatter name 与参数不一致 · frontmatter name "
+                f"'{fm_name}' does not match '{name}'"
+            )
+        if not fm.get("description"):
+            return (
+                f"{_PREFIX} ❌ frontmatter 缺少 description · "
+                f"frontmatter requires a description"
+            )
+
+        # 跨层查重 · Cross-layer duplicate check (outside L2 target)
+        dup_hits = _duplicate_layers(name, operator, l2_dir)
+        shadow_note = ""
+        for kind, layer_dir in dup_hits:
+            if kind == "builtin":
+                # L1 builtin 同名 → 允许但审计注明遮蔽（L2 优先级高于 L1）
+                shadow_note = (
+                    f"shadows builtin skill of the same name: {layer_dir}"
+                )
+                continue
+            _audit_event(operator, role, action, name, str(skill_md),
+                         result="error",
+                         detail=f"name collision in layer: {layer_dir}")
+            return (
+                f"{_PREFIX} ❌ 技能重名冲突 · Name collision: {name}\n"
+                f"该名称已存在于其他技能层 · Already exists in: {layer_dir}\n"
+                f"请用不同名称，或更新原层技能 · use another name or patch "
+                f"the existing layer's skill"
+            )
+
+        try:
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            skill_md.write_text(content.strip() + "\n", encoding="utf-8")
+        except OSError as exc:
+            return f"{_PREFIX} ❌ 写入失败 · Write failed: {exc}"
+
+        detail = shadow_note or "published to L2"
+        _audit_event(operator, role, action, name, str(skill_md),
+                     result="ok", detail=detail)
+        msg = f"{_PREFIX} ✅ 已发布到共享层 · Published to shared layer (L2): {name}"
+        if shadow_note:
+            msg += f"\n⚠️ 注意 · Note: {shadow_note}"
+        return msg
+
+    # ── patch ─────────────────────────────────────────────────
+    if action == "patch":
+        if not _l2_exists(name, l2_dir):
+            _audit_event(operator, role, action, name, str(skill_md),
+                         result="error", detail="not found in L2")
+            return (
+                f"{_PREFIX} ⚠️ 共享层无此技能 · Not published in L2: {name}\n"
+                f"使用 action='create' 发布 · Use action='create' to publish"
+            )
+        if not content:
+            return f"{_PREFIX} patch 需要 content · content required for patch"
+
+        existing = skill_md.read_text(encoding="utf-8")
+        updated = existing.rstrip() + "\n\n" + content.strip() + "\n"
+        try:
+            skill_md.write_text(updated, encoding="utf-8")
+        except OSError as exc:
+            return f"{_PREFIX} ❌ 写入失败 · Write failed: {exc}"
+
+        _audit_event(operator, role, action, name, str(skill_md),
+                     result="ok", detail="patched (appended)")
+        return f"{_PREFIX} ✅ 共享技能已更新 · Shared skill patched: {name}"
+
+    # ── archive ───────────────────────────────────────────────
+    if action == "archive":
+        if not skill_dir.is_dir():
+            _audit_event(operator, role, action, name, str(skill_dir),
+                         result="error", detail="not found in L2")
+            return (
+                f"{_PREFIX} ⚠️ 共享层无此技能 · Not published in L2: {name}"
+            )
+
+        archived_dir = Path(l2_dir) / "_archived"
+        archived_dir.mkdir(parents=True, exist_ok=True)
+        target = archived_dir / name
+        if target.exists():
+            # 同名旧归档保留 · Keep prior archive with a timestamp suffix
+            target = archived_dir / f"{name}.{datetime.now():%Y%m%d-%H%M%S}"
+        try:
+            shutil.move(str(skill_dir), str(target))
+        except OSError as exc:
+            return f"{_PREFIX} ❌ 归档失败 · Archive failed: {exc}"
+
+        _audit_event(operator, role, action, name, str(target),
+                     result="ok", detail="archived")
+        return (
+            f"{_PREFIX} ✅ 共享技能已归档 · Skill archived: {name}\n"
+            f"归档位置 · Archived to: {target}"
+        )
+
+    return f"{_PREFIX} ❌ 未实现 · Unreachable action: {action}"
+
+
+# ── 工具面：一个 handler 按 args["action"] 分支 ─────────────────────
+
+async def skill_handler(
+    action: str = "",
+    name: str = "",
+    content: str = "",
+    skills_dir: str = "",
+    *,
+    _skills_dir_override: str = "",
+    _l2_override: str = "",
+    **kwargs: Any,
+) -> str:
+    """技能工具入口 · The single entry point of the ``skill`` tool.
+
+    Args:
+        action: view | list | create | patch | archive
+        name: Skill name (view / create / patch / archive 必填 · required)
+        content: create 需完整 SKILL.md（含 YAML frontmatter）；patch 为追加节
+        skills_dir: ``list`` 的目录覆盖（可选，缺省 ``skills``）· dir override
+        _skills_dir_override: 测试专用 · Test-only candidate-dir override (view)
+        _l2_override: 测试专用 · Test-only L2 dir override (create/patch/archive)
+    """
+    action = (action or "").strip().lower()
+
+    if action == "view":
+        return await _view(name, skills_dir_override=_skills_dir_override)
+    if action == "list":
+        directory = _skills_dir_override or skills_dir or "skills"
+        return await _list(directory=directory)
+    if action in PUBLISH_ACTIONS:
+        return await _publish(action, name, content, l2_override=_l2_override)
+
+    if not action:
+        return (
+            f"{_PREFIX} ❌ 缺少 action · action is required"
+            f"（{' / '.join(SKILL_ACTIONS)}）"
+        )
+    return (
+        f"{_PREFIX} ❌ 无效 action · Invalid action: '{action}'"
+        f"（{' / '.join(SKILL_ACTIONS)}）"
+    )
+
+
+# ── tool definition for ToolRegistry ────────────────────────────────
+
+SKILL_TOOL_DEF: dict[str, Any] = {
+    "name": "skill",
+    "description": (
+        "读写技能集 · Read and write the skill set (one tool, five actions).\n\n"
+        "ACTIONS:\n"
+        "- view: 加载某个技能的 SKILL.md 全文（按 L3 实例 → L2 共享 → L1 内置"
+        " 逐层查找）· load one skill's full text\n"
+        "- list: 列出技能集（名称 + 描述 + 触发条件），不加载全文 · "
+        "index every available skill\n"
+        "- create: 新建技能并发布到共享层（content = 完整 SKILL.md，含 "
+        "name/description 等 YAML frontmatter）· publish a new shared skill\n"
+        "- patch: 向已有共享技能 SKILL.md 追加一节（非破坏）· append a section "
+        "to an existing shared skill\n"
+        "- archive: 归档共享技能到 _archived/（回滚通道）· archive a shared skill\n\n"
+        "create / patch / archive 仅限 skill-admin / platform-admin 角色，"
+        "standard 调用会被拒绝且不产生写操作；view / list 无门禁。\n"
+        "create / patch / archive are restricted to skill-admin / platform-admin; "
+        "unauthorized calls are denied with no writes performed. "
+        "Every publishing operation (including denials) is audited."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": list(SKILL_ACTIONS),
+                "description": (
+                    "操作类型 · Action: view / list / create / patch / archive"
+                ),
+            },
+            "name": {
+                "type": "string",
+                "description": (
+                    "技能名称 · Skill name (lowercase letters/digits/hyphens, ≤64)。"
+                    "view / create / patch / archive 必填 · required unless list"
+                ),
+            },
+            "content": {
+                "type": "string",
+                "description": (
+                    "技能内容 · Skill content（create 需完整 SKILL.md 含 frontmatter；"
+                    "patch 为追加节 · create: full SKILL.md; patch: section to append）"
+                ),
+            },
+            "skills_dir": {
+                "type": "string",
+                "description": (
+                    "技能目录（可选，仅 list 用；缺省 skills）· "
+                    "optional dir override for list"
+                ),
+            },
+        },
+        "required": ["action"],
+    },
+    "handler": skill_handler,
+}
+
+
+def create_skill_tool() -> dict[str, Any]:
+    """Create the skill tool definition · 返回 skill 工具定义（副本）."""
+    return dict(SKILL_TOOL_DEF)

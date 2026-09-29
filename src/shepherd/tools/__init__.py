@@ -43,6 +43,10 @@ from .story_ownership import STORY_OWNER_TOOL_DEF
 from .list_flute_agents import LIST_FLUTE_AGENTS_TOOL_DEF
 from .cron_tool import CRON_TOOL_DEF, set_locale as cron_set_locale
 
+# ── 技能工具 · Skill tool (§3.4 合并：view / list / create / patch / archive) ──
+# 单一工具五动作：读（view/list 无门禁）+ 发布（create/patch/archive 角色门禁）
+from .skill import SKILL_TOOL_DEF
+
 # ── 项目入口 · Project entry (§13 裁定 2) ──
 # project_create 🔴 审批工具（P0，人类授权）；project_list ✅ 只读
 from .project_tool import (
@@ -68,6 +72,7 @@ __all__ = [
     "STORY_OWNER_TOOL_DEF",
     "LIST_FLUTE_AGENTS_TOOL_DEF",
     "CRON_TOOL_DEF", "cron_set_locale",
+    "SKILL_TOOL_DEF",
     "PROJECT_CREATE_TOOL_DEF", "PROJECT_LIST_TOOL_DEF",
     "project_set_approval_deps", "set_project_context",
 ]

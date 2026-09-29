@@ -29,11 +29,9 @@ from ..tools import (
     CRON_TOOL_DEF,
     PROJECT_CREATE_TOOL_DEF,
     PROJECT_LIST_TOOL_DEF,
+    SKILL_TOOL_DEF,
 )
 from ..tools.db_query import db_query_tool
-from ..tools.skill_view import SKILL_VIEW_TOOL_DEF
-from ..tools.skills_list import SKILLS_LIST_TOOL_DEF
-from ..tools.skill_publish import SKILL_PUBLISH_TOOL_DEF
 from ..config_loader import DEFAULT_MAX_TURNS
 from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
 from ..locales import LocaleManager
@@ -57,13 +55,14 @@ def _build_registry() -> ToolRegistry:
     registry.register(search_files_tool)
     registry.register(write_signal)
     registry.register(db_query_tool)
-    registry.register(SKILL_VIEW_TOOL_DEF)
-    registry.register(SKILLS_LIST_TOOL_DEF)
-    # skill_publish: 共享 L2 技能发布通道 —— 所有 profile 主 agent 可见，
-    # 权限由工具内角色门禁控制（standard 调用被拒）
-    # Shared L2 publishing channel — visible to every main agent; the role
-    # gate inside the tool denies non-admin callers.
-    registry.register(SKILL_PUBLISH_TOOL_DEF)
+    # skill: 技能工具（单工具五动作 · §3.4 合并判据 1 —— 五动作全部非审批）。
+    #   view / list      —— 读技能（无门禁）
+    #   create / patch / archive —— 共享 L2 发布通道（工具内角色门禁：
+    #                               standard 调用被拒且不落写）
+    # skill: the skill tool (one tool, five actions — §3.4 merge on the
+    # "same risk / no approval" criterion). Reads are ungated; publishing is
+    # role-gated inside the tool (standard callers denied, no writes).
+    registry.register(SKILL_TOOL_DEF)
     # ── Story tools ──
     registry.register(STORY_CREATE_TOOL_DEF)
     registry.register(STORY_ADVANCE_TOOL_DEF)
@@ -571,7 +570,7 @@ async def agent_loop(
         injected_names: set[str] = set()
         if loader is not None:
             # With agentskills.io standard, skills are activated by the LLM
-            # (via skill_view tool) rather than trigger-word matching.
+            # (via the skill tool, action="view") rather than trigger-word matching.
             # Inject the catalog so the agent knows what's available.
             catalog_skills = loader.list_skills()
             if catalog_skills:
@@ -841,7 +840,7 @@ async def agent_loop(
                         elif strike >= 2:
                             tool_output = (
                                 f"WARNING: tool '{tc_name}' called with empty input again (attempt #{strike}). "
-                                f"You MUST provide: {', '.join(required_params)}. Check the tool schema with skill_view."
+                                f"You MUST provide: {', '.join(required_params)}. Check this tool's schema in the tool list."
                             )
                             print(f"[tool] ⚠️ '{tc_name}' empty input ×{strike} — escalated warning", flush=True)
                         else:

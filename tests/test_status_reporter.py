@@ -591,11 +591,12 @@ class TestActionTemplate:
 
 
 class TestToolMultiActionPreview:
-    """db_query / skill_publish 多语言补全：label + action 二级分支模板预览.
+    """db_query / skill 多语言补全：label + action 二级分支模板预览.
 
     - db_query: zh label「🗄️ 数据库」+ code 分支预览 "{db}.db · {查询对象}"
       → "🗄️ 数据库: audit.db · tool_audit"（sqlite_master 结构查询显示目标表名）
-    - skill_publish: 单工具多 action（create/patch/archive）按 args[action] 分支
+    - skill: 单工具五 action（view/list/create/patch/archive）按 args[action] 分支；
+      **非查看类动作回落工具图标** 📚（动作图标是例外 —— 见 §5.2 口径）
     - 缺 name / 未知 action → 回退通用扫描不崩溃；story_* 一级模板行为不变
     """
 
@@ -674,53 +675,63 @@ class TestToolMultiActionPreview:
         assert "🗄️ 数据库" in out
         assert ".db · " not in out
 
-    # ── skill_publish 三分支 ──────────────────────────────────
+    # ── skill 五动作（查看类带动作图标 / 其余回落工具图标）─────
 
-    def test_skill_publish_zh_create(self, stream):
+    def test_skill_zh_view(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("skill_publish", {"action": "create", "name": "my-skill",
-                                        "content": "很长的技能正文"})
-        out = stream.getvalue()
-        assert "✨ 技能: 创建 my-skill" in out
-        assert "技能正文" not in out    # content 不贴进预览
+        r.tool_called("skill", {"action": "view", "name": "my-skill"})
+        assert "👀 技能: 查看 my-skill" in stream.getvalue()
 
-    def test_skill_publish_zh_patch(self, stream):
+    def test_skill_zh_list(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("skill_publish", {"action": "patch", "name": "my-skill", "content": "x"})
-        out = stream.getvalue()
-        assert "⬆️ 技能: 更新 my-skill" in out
+        r.tool_called("skill", {"action": "list"})
+        assert "📋 技能: 查看列表" in stream.getvalue()
 
-    def test_skill_publish_zh_archive(self, stream):
+    def test_skill_zh_create(self, stream):
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("skill_publish", {"action": "archive", "name": "old-skill", "content": "x"})
+        r.tool_called("skill", {"action": "create", "name": "my-skill",
+                                "content": "很长的技能正文"})
         out = stream.getvalue()
-        assert "💾 技能: 备份 old-skill" in out
+        assert "📚 技能: 新建 my-skill" in out    # 非查看类 ⇒ 回落工具图标 📚
+        assert "技能正文" not in out              # content 不贴进预览
 
-    def test_skill_publish_en_branches(self, stream):
+    def test_skill_zh_patch(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("skill", {"action": "patch", "name": "my-skill", "content": "x"})
+        assert "📚 技能: 更新 my-skill" in stream.getvalue()
+
+    def test_skill_zh_archive(self, stream):
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("skill", {"action": "archive", "name": "old-skill", "content": "x"})
+        assert "📚 技能: 归档 old-skill" in stream.getvalue()
+
+    def test_skill_en_five_actions(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
-        r.tool_called("skill_publish", {"action": "create", "name": "my-skill", "content": "x"})
-        r.tool_called("skill_publish", {"action": "patch", "name": "my-skill", "content": "x"})
-        r.tool_called("skill_publish", {"action": "archive", "name": "old-skill", "content": "x"})
+        r.tool_called("skill", {"action": "view", "name": "my-skill"})
+        r.tool_called("skill", {"action": "list"})
+        r.tool_called("skill", {"action": "create", "name": "my-skill", "content": "x"})
+        r.tool_called("skill", {"action": "patch", "name": "my-skill", "content": "x"})
+        r.tool_called("skill", {"action": "archive", "name": "old-skill", "content": "x"})
         out = stream.getvalue()
-        assert "✨ skill_publish: create my-skill" in out
-        assert "⬆️ skill_publish: update my-skill" in out
-        assert "💾 skill_publish: archive old-skill" in out
+        assert "👀 skill: view my-skill" in out
+        assert "📋 skill: list skills" in out
+        assert "📚 skill: create my-skill" in out
+        assert "📚 skill: update my-skill" in out
+        assert "📚 skill: archive old-skill" in out
 
     # ── 边界回退 ──────────────────────────────────────────────
 
-    def test_skill_publish_missing_name_no_crash(self, stream):
-        # 分支模板缺 name（KeyError）→ 回退通用扫描不崩溃；label 仍取动作动态值
+    def test_skill_missing_name_no_crash(self, stream):
+        # 分支模板缺 name（KeyError）→ 回退通用扫描不崩溃；图标回落工具图标
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("skill_publish", {"action": "create"})
-        out = stream.getvalue()
-        assert "✨ 技能" in out
+        r.tool_called("skill", {"action": "create"})
+        assert "📚 技能" in stream.getvalue()
 
-    def test_skill_publish_unknown_action_no_crash(self, stream):
-        # 未知 action 无二级模板 → 回退通用扫描不崩溃
+    def test_skill_unknown_action_no_crash(self, stream):
+        # 未知 action 无二级模板 → 回退通用扫描不崩溃（图标同样回落工具图标）
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
-        r.tool_called("skill_publish", {"action": "demote", "name": "my-skill"})
-        out = stream.getvalue()
-        assert "📤 技能" in out
+        r.tool_called("skill", {"action": "demote", "name": "my-skill"})
+        assert "📚 技能" in stream.getvalue()
 
     def test_no_action_arg_skips_branch_lookup(self, stream):
         # 无 action 参数 → 不查二级模板，走原逻辑（terminal 通用扫描）
@@ -743,23 +754,23 @@ class TestToolMultiActionPreview:
         lm_en = LocaleManager("en")
         assert lm_zh.t("tool.label.db_query") == "数据库"  # db
         assert lm_en.t("tool.label.db_query") == "db_query"
-        assert lm_zh.t("tool.label.skill_publish") == "技能"  # skill
-        assert lm_en.t("tool.label.skill_publish") == "skill_publish"
+        assert lm_zh.t("tool.label.skill") == "技能"  # skill（单工具五动作）
+        assert lm_en.t("tool.label.skill") == "skill"
 
     def test_icons_code_owned_language_independent(self):
         lm_zh = LocaleManager("zh")
         lm_en = LocaleManager("en")
         # Icons live in code (language-independent); locale labels are pure words.
-        assert TOOL_ICONS["skill_publish"] == "📤"          # tool icon (outbox)
+        assert TOOL_ICONS["skill"] == "📚"                  # tool icon (books)
         assert TOOL_ICONS["db_query"] == "🗄️"        # tool icon (card index)
         assert TOOL_ICONS["read_file"] == "📖"              # tool icon (book)
-        assert TOOL_ACTION_ICONS["skill_publish"] == {
-            "create": "✨",          # action icon (sparkles)
-            "patch": "⬆️",    # action icon (up arrow)
-            "archive": "💾",     # action icon (floppy disk)
+        # 动作图标只登记「查看类」（view / list）—— 写类回落工具图标 📚
+        assert TOOL_ACTION_ICONS["skill"] == {
+            "view": "👀",       # action icon (eyes)
+            "list": "📋",       # action icon (clipboard)
         }
-        assert lm_zh.t("tool.label.skill_publish") == "技能"
-        assert lm_en.t("tool.label.skill_publish") == "skill_publish"
+        assert lm_zh.t("tool.label.skill") == "技能"
+        assert lm_en.t("tool.label.skill") == "skill"
         assert lm_zh.t("tool.label.db_query") == "数据库"
         assert lm_en.t("tool.label.db_query") == "db_query"
 
@@ -768,13 +779,17 @@ class TestToolMultiActionPreview:
         lm_en = LocaleManager("en")
         # db_query 的 arg 预览已由 status.py 代码分支生成（{db}.db · {查询对象}），
         # 不再使用 tool.action.db_query 模板 → locales 无该 key（code branch wins）
-        # skill_publish action templates carry NO icons (icons are code-owned via TOOL_ACTION_ICONS)
-        assert lm_zh.t("tool.action.skill_publish.create") == "创建 {name}"
-        assert lm_zh.t("tool.action.skill_publish.patch") == "更新 {name}"
-        assert lm_zh.t("tool.action.skill_publish.archive") == "备份 {name}"
-        assert lm_en.t("tool.action.skill_publish.create") == "create {name}"
-        assert lm_en.t("tool.action.skill_publish.patch") == "update {name}"
-        assert lm_en.t("tool.action.skill_publish.archive") == "archive {name}"
+        # skill 动作模板自身不带图标（图标归 TOOL_ACTION_ICONS 所有）
+        assert lm_zh.t("tool.action.skill.view") == "查看 {name}"
+        assert lm_zh.t("tool.action.skill.list") == "查看列表"
+        assert lm_zh.t("tool.action.skill.create") == "新建 {name}"
+        assert lm_zh.t("tool.action.skill.patch") == "更新 {name}"
+        assert lm_zh.t("tool.action.skill.archive") == "归档 {name}"
+        assert lm_en.t("tool.action.skill.view") == "view {name}"
+        assert lm_en.t("tool.action.skill.list") == "list skills"
+        assert lm_en.t("tool.action.skill.create") == "create {name}"
+        assert lm_en.t("tool.action.skill.patch") == "update {name}"
+        assert lm_en.t("tool.action.skill.archive") == "archive {name}"
 
 
 class TestToolDoneResultPreview:
@@ -1249,11 +1264,11 @@ class TestNewToolLabelsZhEn:
         """
         r = CLIStatusReporter("zh", enabled=True, stream=stream)
         r.tool_called("list_flute_agents", {})
-        r.tool_called("skills_list", {})
+        r.tool_called("skill", {"action": "list"})
         r.tool_called("project_list", {})
         out = stream.getvalue()
         assert "🎵 牧笛: 查看智能体通讯录" in out
-        assert "📚 技能: 查看列表" in out
+        assert "📋 技能: 查看列表" in out
         assert "📁 项目: 查看列表" in out
 
     def test_locales_check_green(self):
@@ -1402,8 +1417,11 @@ class TestProcessToolActionLabelsIcons:
     三条约定（§5.2）：
       1. list 类统一「查看列表」（既有裁定，**仅中文如此**；en 保留动词宾语风格）
       2. 动作词必须带对象 —— §2.8.3 硬规则：除静态 ``list`` 外都带 ``{proc_id}``
-      3. 图标按「动作类型」复用：查看类 👀 / 列表类 📋 与既有工具一致；
-         ``log`` / ``wait`` / ``kill`` 用首次出现的空闲图标（📜 ⏱️ 🛑）
+      3. 🔴 **动作图标是例外，默认显示工具图标**；只有「查看类」动作做特殊替换
+         （查看 👀 / 列表 📋 —— 与既有工具**复用**，不按工具新造）。
+         ``wait`` / ``kill`` **不登记** ⇒ 回落工具图标 ⚙️。
+         （旧口径「意义不同就替换」太宽：图标无限膨胀 + 与文案符号撞车 ——
+         ⏱️ 同时表示「等待」和「超时」；见 ``TOOL_ACTION_ICONS`` 上方注释。）
     """
 
     ACTIONS = ("list", "poll", "log", "wait", "kill")
@@ -1425,7 +1443,16 @@ class TestProcessToolActionLabelsIcons:
         "kill": "force-close {proc_id}",
     }
     #: 动作图标（代码侧真源 ``TOOL_ACTION_ICONS``；语言无关）
-    ICONS = {"list": "📋", "poll": "👀", "log": "📜", "wait": "⏱️", "kill": "🛑"}
+    #: **只登记查看类** —— ``wait`` / ``kill`` 不在表里，渲染回落工具图标 ⚙️
+    ICONS = {"list": "📋", "poll": "👀", "log": "👀"}
+
+    #: 未登记动作的回落图标 = 工具图标（§5.2：动作图标是例外）
+    FALLBACK = "⚙️"
+
+    @classmethod
+    def _icon(cls, action: str) -> str:
+        """「查看类登记的动作取动作图标，其余回落工具图标」—— 与 status.py 同口径。"""
+        return cls.ICONS.get(action, cls.FALLBACK)
 
     @staticmethod
     def _args(action: str) -> dict:
@@ -1452,7 +1479,9 @@ class TestProcessToolActionLabelsIcons:
 
     def test_action_key_sets_identical_zh_en(self):
         """中英同批：key 集合必须完全一致（漏一边 ⇒ ``locales check`` 会红）。"""
-        assert set(self.ZH) == set(self.EN) == set(self.ACTIONS) == set(self.ICONS)
+        assert set(self.ZH) == set(self.EN) == set(self.ACTIONS)
+        # 图标表**只登记查看类**：是 ACTIONS 的真子集，且恰好是 list / poll / log
+        assert set(self.ICONS) == {"list", "poll", "log"} < set(self.ACTIONS)
 
     def test_tool_level_label_kept(self):
         """工具级文案与图标不动（动作级只是覆盖，不替换）。"""
@@ -1466,23 +1495,43 @@ class TestProcessToolActionLabelsIcons:
         assert TOOL_ACTION_ICONS["process"] == self.ICONS
 
     def test_reused_icons_share_the_action_family(self):
-        """查看类 👀 / 列表类 📋 与既有工具**复用**（既有裁定），不是按工具新造。"""
-        assert self.ICONS["poll"] == TOOL_ICONS["skill_view"] == "👀"
+        """查看类 👀 / 列表类 📋 与既有工具**复用**（既有裁定），不是按工具新造。
+
+        合并 ``skill`` 之后 👀 的落脚点从 ``TOOL_ICONS["skill_view"]`` 变成
+        ``TOOL_ACTION_ICONS["skill"]["view"]``（工具级图标让位给 📚）—— 同一族。
+        """
+        assert self.ICONS["poll"] == TOOL_ACTION_ICONS["skill"]["view"] == "👀"
+        assert self.ICONS["log"] == TOOL_ACTION_ICONS["skill"]["view"] == "👀"
         assert self.ICONS["list"] == TOOL_ICONS["kanban_list"] == "📋"
 
-    def test_new_icons_are_free(self):
-        """``log`` / ``wait`` / ``kill`` 用首次出现的空闲图标（重复 ⇒ 分不清动作）。"""
-        for action in ("log", "wait", "kill"):
-            icon = self.ICONS[action]
-            tool_sharers = sorted(t for t, i in TOOL_ICONS.items() if i == icon)
-            action_sharers = sorted(
-                f"{t}.{a}"
-                for t, mapping in TOOL_ACTION_ICONS.items()
-                for a, i in mapping.items()
-                if i == icon and not (t == "process" and a == action)
-            )
-            assert tool_sharers == [], (action, icon, tool_sharers)
-            assert action_sharers == [], (action, icon, action_sharers)
+    def test_non_view_actions_fall_back_to_tool_icon(self, stream):
+        """🔴 「非查看类动作必须回落工具图标」判据（替换旧的 ``test_new_icons_are_free``）。
+
+        旧判据（``log`` / ``wait`` / ``kill`` 各占一个**新造**空闲图标）正是
+        「按动作新造图标」的口径，与新口径冲突 ⇒ 删。新判据双向钉：
+
+        - 静态侧：``wait`` / ``kill`` **不在** ``TOOL_ACTION_ICONS["process"]`` 里
+        - 渲染侧：两行都以**工具图标** ⚙️ 开头（不是各自的旧图标 📜/⏱️/🛑）
+        """
+        mapping = TOOL_ACTION_ICONS["process"]
+        assert "wait" not in mapping and "kill" not in mapping
+        assert set(mapping) == set(self.ICONS)
+
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("process", {"action": "wait", "proc_id": "proc_ab12cd"})
+        r.tool_called("process", {"action": "kill", "proc_id": "proc_ab12cd"})
+        ansi = re.compile(r"\x1b\[[0-9;]*m")
+        lines = [
+            ansi.sub("", ln.split("🔧 ", 1)[1])
+            for ln in stream.getvalue().splitlines()
+        ]
+        assert lines == [
+            f"{self.FALLBACK} 进程: {self.ZH['wait'].replace(' {proc_id}', ' proc_ab12cd')}",
+            f"{self.FALLBACK} 进程: {self.ZH['kill'].replace(' {proc_id}', ' proc_ab12cd')}",
+        ], lines
+        # 旧图标不得再出现（它们已从活动口径中移除）
+        for stale in ("📜", "⏱️", "🛑"):
+            assert stale not in stream.getvalue()
 
     # ── 3. 渲染行：五动作各渲染一行（zh / en 各一遍）──────
 
@@ -1493,9 +1542,10 @@ class TestProcessToolActionLabelsIcons:
         out = stream.getvalue()
         assert "📋 进程: 查看列表" in out
         assert "👀 进程: 查看状态 proc_ab12cd" in out
-        assert "📜 进程: 查看日志 proc_ab12cd" in out
-        assert "⏱️ 进程: 等待执行 proc_ab12cd" in out
-        assert "🛑 进程: 强制关闭 proc_ab12cd" in out
+        assert "👀 进程: 查看日志 proc_ab12cd" in out
+        # 非查看类 ⇒ 回落工具图标 ⚙️（不再是 ⏱️ / 🛑）
+        assert "⚙️ 进程: 等待执行 proc_ab12cd" in out
+        assert "⚙️ 进程: 强制关闭 proc_ab12cd" in out
 
     def test_en_five_actions_render_their_own_lines(self, stream):
         r = CLIStatusReporter("en", enabled=True, stream=stream)
@@ -1504,9 +1554,9 @@ class TestProcessToolActionLabelsIcons:
         out = stream.getvalue()
         assert "📋 process: list processes" in out
         assert "👀 process: check proc_ab12cd" in out
-        assert "📜 process: log proc_ab12cd" in out
-        assert "⏱️ process: wait proc_ab12cd" in out
-        assert "🛑 process: force-close proc_ab12cd" in out
+        assert "👀 process: log proc_ab12cd" in out
+        assert "⚙️ process: wait proc_ab12cd" in out
+        assert "⚙️ process: force-close proc_ab12cd" in out
 
     @pytest.mark.parametrize("lang", ["zh", "en"])
     def test_five_actions_are_pairwise_distinct(self, lang):
@@ -1553,7 +1603,7 @@ class TestProcessToolActionLabelsIcons:
         r = CLIStatusReporter("zh", enabled=False, stream=io.StringIO())
         for action in self.ACTIONS:
             assert r.tool_digest_line("process", self._args(action)) == (
-                f"{self.ICONS[action]} 进程: "
+                f"{self._icon(action)} 进程: "
                 + self.ZH[action].replace(" {proc_id}", " proc_ab12cd")
             )
 

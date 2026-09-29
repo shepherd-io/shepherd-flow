@@ -1,15 +1,17 @@
 """隐式加载纳入技能使用统计 · Implicit skill loading in skill-usage stats.
 
 背景：上一轮修复把复盘的「使用量」判据从一张恒空的表（``learning_events`` 的
-``skill_generated``）改成 ``tool_audit`` 的 ``skill_view`` —— 但那只覆盖**显式
-调用**。框架还有一条**隐式加载**通道：把技能**正文**注入上下文（流程步骤注入、
-领域清单注入）。它不留 ``skill_view`` 痕 ⇒ 靠流程触发的技能仍被冤判「闲置」。
+``skill_generated``）改成 ``tool_audit`` 的技能读痕（当时的工具名是 ``skill_view``，
+三工具合并后为 ``skill`` + ``action="view"``）—— 但那只覆盖**显式调用**。框架还有
+一条**隐式加载**通道：把技能**正文**注入上下文（流程步骤注入、领域清单注入）。
+它不留读痕 ⇒ 靠流程触发的技能仍被冤判「闲置」。
 
 本文件锁死三件事：
 1. ``UsageTracker.record_load`` 的语义，以及它与 ``record_hits`` 的口径边界
 2. ``build_flow_instruction`` / ``build_checklist_instruction`` 只在正文**真的
    读入**时回调（技能缺失走降级文案 ⇒ 不回调）
-3. ``CuratorReflector._count_skill_usage`` 双源合并，两个源都不可读时不冤判
+3. ``CuratorReflector._count_skill_usage`` 双源合并，两个源都不可读时不冤判；
+   显式那一源要**同时认**合并后的 ``skill(action="view")`` 与历史 ``skill_view`` 行
 """
 
 from __future__ import annotations
@@ -342,6 +344,43 @@ async def test_total_merges_both_sources_and_last_used_is_later(backend, tmp_pat
     last_dt = datetime.fromisoformat(usage["last_used"])
     assert last_dt.tzinfo is None          # 归一成本地朴素时间，避免混算 TypeError
     assert (now - last_dt).days == 1
+
+
+@pytest.mark.asyncio
+async def test_explicit_source_accepts_merged_tool_and_legacy_rows(backend, tmp_path):
+    """显式那一源的两条来路（合并后 ``skill`` / 历史 ``skill_view``）都要认。
+
+    合并工具的行**只在** ``action="view"`` 时算使用 —— 写动作（create /
+    patch / archive）不是「用过这个技能」。历史行没有 ``action`` 字段，
+    必须仍然算数（否则升级即冤判在用技能闲置）。
+    """
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    _make_skill(str(skills_root), "merged")
+    _make_skill(str(skills_root), "legacy")
+
+    now = datetime.now()
+    audit = _audit_db(tmp_path, [
+        # 合并后：读 + 三种写（只有读算使用）
+        ("skill", '{"action": "view", "name": "merged"}', (now - timedelta(hours=2)).timestamp()),
+        ("skill", '{"action": "create", "name": "merged"}', (now - timedelta(hours=1)).timestamp()),
+        ("skill", '{"action": "patch", "name": "merged"}', (now - timedelta(minutes=30)).timestamp()),
+        ("skill", '{"action": "archive", "name": "merged"}', now.timestamp()),
+        # 历史行（无 action 字段）
+        ("skill_view", '{"name": "legacy"}', (now - timedelta(hours=3)).timestamp()),
+    ])
+    r = CuratorReflector(backend, str(skills_root), "agent-a",
+                         audit_db_path=audit,
+                         usage_json_path=str(tmp_path / "no-usage.json"))
+
+    merged = r._count_explicit_views("merged")
+    assert merged["total"] == 1, merged            # 三个写动作不计
+    # last_used = 那唯一一次读（2 小时前），不是最后一条写（now）
+    read_dt = datetime.fromisoformat(merged["last_used"])
+    assert 1.9 < (now - read_dt).total_seconds() / 3600 < 2.1, merged
+
+    legacy = r._count_explicit_views("legacy")
+    assert legacy["total"] == 1, legacy
 
 
 @pytest.mark.asyncio

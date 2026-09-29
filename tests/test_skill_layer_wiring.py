@@ -1,13 +1,13 @@
 """迁移前置：技能分层接线 + 重名硬约束测试 (docs/design/skills.md).
 
-Tests for skill layer wiring (L3/L2/L1 catalog), skill_view candidate-dir
-fix, skill_manage L3 default + cross-layer duplicate rejection, and the
-startup conflict preflight.
+Tests for skill layer wiring (L3/L2/L1 catalog), the merged ``skill`` tool's
+``action="view"`` candidate-dir fix, skill_manage L3 default + cross-layer
+duplicate rejection, and the startup conflict preflight.
 
 覆盖 · Coverage:
   - resolve_skill_dirs 返回顺序 L3 > L2 > L1 builtin > L1 main
-  - skill_view 空 L2/L3 目录下仍命中 L1（回归原 bug）
-  - skill_view 命中 L3 profile 专属技能
+  - skill(action="view") 空 L2/L3 目录下仍命中 L1（回归原 bug）
+  - skill(action="view") 命中 L3 profile 专属技能
   - skill_manage create 跨层重名 → 拒绝
   - validate_skill_conflicts L2/L3 同名 → 检出；无重名 → 空
 """
@@ -21,7 +21,7 @@ import pytest
 
 from shepherd.paths import resolve_skill_dirs
 from shepherd.skills.loader import validate_skill_conflicts
-from shepherd.tools.skill_view import skill_view_handler
+from shepherd.tools.skill import skill_handler
 from shepherd.tools.skill_manage import _build_handler, create_skill_manage_tool
 
 
@@ -75,13 +75,13 @@ class TestResolveSkillDirs:
         assert dirs[0].endswith("profiles/agent-a/skills")
 
 
-# ── B. skill_view 候选目录 ──────────────────────────────
+# ── B. skill(action="view") 候选目录 ─────────────────────
 
 class TestSkillViewLayers:
     async def test_hits_l1_when_l2_l3_empty(self, layered_env):
         """空 L3/L2 下仍命中 L1（回归原 bug：空目录遮蔽）。"""
         _make_skill(layered_env["l1_main"], "alpha-skill")
-        out = await skill_view_handler("alpha-skill")
+        out = await skill_handler(action="view", name="alpha-skill")
         assert "Skill: alpha-skill" in out
         assert "Body of alpha-skill" in out
 
@@ -89,18 +89,18 @@ class TestSkillViewLayers:
         """L3 专属技能命中（且 L3 优先于 L1）。"""
         _make_skill(layered_env["l3"], "gamma-skill", "L3 version")
         _make_skill(layered_env["l1_main"], "gamma-skill", "L1 version")
-        out = await skill_view_handler("gamma-skill")
+        out = await skill_handler(action="view", name="gamma-skill")
         assert "L3 version" in out
         assert "L1 version" not in out
 
     async def test_empty_l3_dir_skips_to_l1(self, layered_env):
         """L3 存在但为空目录 → 跳过 → 命中 L1。"""
         _make_skill(layered_env["l1_main"], "delta-skill")
-        out = await skill_view_handler("delta-skill")
+        out = await skill_handler(action="view", name="delta-skill")
         assert "Skill: delta-skill" in out
 
     async def test_missing_skill_returns_not_found(self, layered_env):
-        out = await skill_view_handler("no-such-skill-xyz")
+        out = await skill_handler(action="view", name="no-such-skill-xyz")
         assert "Skill not found" in out
 
 

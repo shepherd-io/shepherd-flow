@@ -152,13 +152,17 @@
 
 | 来源 | 含义 | 落点 |
 |---|---|---|
-| **显式调用** | Agent 主动 `skill_view` 读了它 | 审计库 `tool_audit` |
+| **显式调用** | Agent 主动 `skill(action="view", name=…)` 读了它 | 审计库 `tool_audit` |
 | **隐式加载** | 框架把技能**正文**注入上下文（流程步骤注入、领域清单注入） | `.usage.json` 的 `load_count` |
 
 口径边界（易踩）：
 
 - **扫到 ≠ 用过**：`hit_count`（触发词命中 / 出现在候选清单里）**不计**使用量 ——
   「列清单」不是「加载」。只有正文真被读入上下文才计。
+- **写 ≠ 用过**：`skill` 合并工具只有 `action="view"` 计入显式使用量；
+  `create` / `patch` / `archive` 是**发布动作**，不是「读过这个技能」。
+- **升级不翻账**：合并前的历史审计行（工具名 `skill_view`，参数里没有 `action`）
+  **仍然算数** —— 否则工具一改名，所有在用的技能都会被掉回「从未使用」⇒ 冤判闲置。
 - **不在扫描范围 ≠ 没用过**：评估要覆盖 L3 → L2 → L1 全层，否则 L2/L1 技能从不进入
   复盘视野，也就不会有任何结论。
 - **不知道 ≠ 没用过**：任一数据源不可读（审计库被删、sidecar 损坏）⇒
@@ -171,12 +175,13 @@
 
 ### 7.2 工具面
 
-Agent 通过工具与技能系统交互：
+Agent 通过工具与技能系统交互（三支：`skill` 单工具五动作、`skill_manage` L3 私有层、`memory`）：
 
-- **列出技能** — 扫描技能目录，返回名称/描述/触发条件的索引
-- **查看技能** — 读取某个技能的完整内容
-- **管理技能** — 创建 / 更新 / 归档技能（含来源标记，区分人工编写与 Agent 自举）
-- **发布技能** — 把技能导出/同步到外部（含版本与动作语义）
+- **列出技能** — `skill(action="list")`：扫描技能目录，返回名称/描述/触发条件的索引
+- **查看技能** — `skill(action="view", name=…)`：读取某个技能的完整内容
+- **管理技能** — `skill_manage`：创建 / 更新 L3 私有层技能（含来源标记，区分人工编写与 Agent 自举）
+- **发布技能** — `skill(action="create"|"patch"|"archive")`：写入 / 更新 / 归档 **L2 共享层**
+  （角色门禁：仅 skill-admin / platform-admin；每次操作含被拒都留痕）
 
 ### 7.3 自举
 
@@ -215,7 +220,8 @@ Agent 通过工具与技能系统交互：
 - `src/shepherd/skills/flow_scanner.py` — 技能目录扫描（触发自声明 → 规则表 + 关键词索引）
 - `src/shepherd/skills/usage_tracker.py` — 命中统计 sidecar（命中 / 采用 / 落选 / 胜过谁）
 - `src/shepherd/context/skill_index.py` — 上下文装配用的技能索引
-- `src/shepherd/tools/skills_list.py`、`skill_view.py`、`skill_manage.py`、`skill_publish.py` — 技能工具面
+- `src/shepherd/tools/skill.py` — `skill` 工具（**单工具五动作**：view / list / create /
+  patch / archive；读无门禁，发布动作走工具内角色门禁 + 审计留痕）、`skill_manage.py` — L3 私有层管理
 - `src/shepherd/learning/skill_autocreator.py` — 技能自举
 - `src/shepherd/skills/` — 框架内置技能（含各流程模板）
 

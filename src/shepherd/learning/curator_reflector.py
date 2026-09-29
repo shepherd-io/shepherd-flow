@@ -242,7 +242,7 @@ class CuratorReflector:
         self.archive_days = archive_days
         self.runtime_db_path = os.path.expanduser(runtime_db_path)
         # 使用量数据源 · Usage sources —— 两条腿，缺一不可：
-        #   ① 显式调用：工具审计库 ``skill_view`` 留痕（agent 主动读技能）
+        #   ① 显式调用：工具审计库 ``skill``（``action="view"``）留痕（agent 主动读技能）
         #   ② 隐式加载：``.usage.json`` 的 ``load_count``（框架把正文注入上下文）
         # 只认其中一条会漏计（旧实现只认 ①，且连 ① 都没查对表）。
         # 空 ⇒ 运行时解析（SHEPHERD_AUDIT_DB_PATH / $SHEPHERD_HOME/skills/.usage.json）。
@@ -391,7 +391,7 @@ class CuratorReflector:
         """跨全部扫描根列出技能目录，按优先级去重（先到先得）。
 
         Skill dirs across **all** roots, deduped by name in priority order:
-        L3 wins over L2 wins over L1 —— 与 ``skill_view`` 的遮蔽语义一致
+        L3 wins over L2 wins over L1 —— 与 ``skill``（``action="view"``）的遮蔽语义一致
         （同名的下层技能被上层遮蔽，只评估一次）。
         """
         seen: set[str] = set()
@@ -418,7 +418,7 @@ class CuratorReflector:
 
         判据 · Rules:
           - 数据源不可用 ⇒ ``keep``（不冤判）
-          - 有使用（显式 skill_view ∪ 隐式加载）且最近一次在 ``idle_days`` 内
+          - 有使用（显式读技能 ∪ 隐式加载）且最近一次在 ``idle_days`` 内
             ⇒ ``keep``
           - 有使用但最近一次已超 ``idle_days`` ⇒ ``idle``
           - 从未使用：以 ``SKILL.md`` 的 mtime 作年龄代理，超 ``idle_days`` ⇒
@@ -627,13 +627,13 @@ class CuratorReflector:
            的事件条数 —— 该事件**全代码库只读不写**（写入侧只写
            ``reflection_run``），任何真实部署都恒为 0 ⇒ **每个技能一律被判
            「闲置」**；且 ``last_used`` 恒为空串，文案里的「30 天」纯属硬编码。
-        2. 上一版改查 ``tool_audit`` 的 ``skill_view`` —— 对了，但只覆盖
-           **显式调用**；框架**隐式加载**（流程步骤注入 / 领域清单注入）不留
-           ``skill_view`` 痕 ⇒ 靠流程触发的技能仍被冤判闲置。
+        2. 上一版改查 ``tool_audit`` 的技能读痕（当时工具名是 ``skill_view``）——
+           对了，但只覆盖**显式调用**；框架**隐式加载**（流程步骤注入 / 领域清单
+           注入）不留痕 ⇒ 靠流程触发的技能仍被冤判闲置。
 
         当前口径 · Current definition::
 
-            total     = skill_view 次数（显式） + load_count（隐式加载）
+            total     = skill(action="view") 次数（显式） + load_count（隐式加载）
             last_used = 两者较晚的那个（归一成本地时间后比较）
 
         ``available`` 语义（严格 · strict）：**所有**数据源都可读才 ``True``。
@@ -666,9 +666,21 @@ class CuratorReflector:
         }
 
     def _count_explicit_views(self, skill_name: str) -> dict:
-        """显式调用来源 —— ``tool_audit`` 里 ``skill_view`` 的调用次数。
+        """显式调用来源 —— ``tool_audit`` 里 ``skill``（``action="view"``）的次数。
 
         只读打开：复盘绝不可写审计库（审计库是铁底线保护对象）。
+
+        ⚠️ 旧工具名 ``skill_view`` 的**历史审计行仍然算数**：三工具合并成
+        ``skill`` 后，升级前的读痕若被排除，在用的技能会被从「有使用」掉回
+        「从未使用」⇒ 冤判闲置（正是本函数要防的那类错误）。
+
+        两条来路的形状**不同**，SQL 必须分别认（差一个条件就会静默漏计）：
+
+        - 历史行：``tool_name='skill_view'``，参数里**没有** ``action``
+          （读技能本来就是它的全部语义）
+        - 合并后：``tool_name='skill'``，``{"action": "view", "name": …}``
+          ⇒ 必须显式要求 ``action='view'``，否则 ``create`` / ``patch`` /
+          ``archive`` 会被当成「读过这个技能」（写操作不是使用）
         """
         path = self.audit_db_path
         if not path or not os.path.isfile(path):
@@ -681,9 +693,13 @@ class CuratorReflector:
                 row = conn.execute(
                     """SELECT COUNT(*) AS total, MAX(created_at) AS last_ts
                          FROM tool_audit
-                        WHERE tool_name = 'skill_view'
-                          AND json_valid(params_json)
-                          AND json_extract(params_json, '$.name') = ?""",
+                        WHERE json_valid(params_json)
+                          AND json_extract(params_json, '$.name') = ?
+                          AND (
+                                tool_name = 'skill_view'
+                                OR (tool_name = 'skill'
+                                    AND json_extract(params_json, '$.action') = 'view')
+                              )""",
                     (skill_name,),
                 ).fetchone()
             finally:

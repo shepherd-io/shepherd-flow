@@ -136,8 +136,8 @@ async def run_knock_poller(
                 f"请读取 Story 文档和共享记忆，开始执行你的 Task。\n"
                 f"Read the Story doc and shared memories, then start your Task.\n\n"
                 f"可用工具 · Available tools:\n"
-                f"- `skill_view(name='story_progress')` 查看进度工具\n"
-                f"- `skill_view(name='story_phase')` 查看阶段工具\n"
+                f"- `skill(action='view', name='story_progress')` 查看进度工具\n"
+                f"- `skill(action='view', name='story_phase')` 查看阶段工具\n"
                 f"- 查询 flow_tasks WHERE assignee='{agent_profile}' 找你的 Task\n"
             )
 

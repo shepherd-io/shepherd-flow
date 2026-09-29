@@ -152,7 +152,7 @@ def owner_env_scope(
 ) -> Iterator[OwnerEnvironment]:
     """在「以该归属身份执行」期间，把归属环境临时挂到进程环境上。
 
-    工具（read_file / send_message / skill_view …）从 ``os.environ`` 读
+    工具（read_file / send_message / skill …）从 ``os.environ`` 读
     ``SHEPHERD_PROFILE`` 与凭据，因此以某身份执行必须临时覆盖；退出时**原样还原**，
     不污染调度器自身环境。同一调度器串行执行任务，无需并发保护。
 

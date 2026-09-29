@@ -95,7 +95,7 @@ compatibility: "Requires shepherd CLI (profile create/validate/list) + lark-cli 
 - **动作**：① 更新通讯录 `team-directory`（新羊条目：Profile/App/领域/找我时机/通信方式）② 通知调度者（看板或消息）③ 按需更新 Wiki 成员档案/协作网络
 - **输入**：Step 1 四元组 + Step 4 App ID
 - **输出**：通讯录含新羊条目；调度者知晓
-- **检查点**：`skill_view(team-directory)` 能看到新条目。 ✅
+- **检查点**：`skill(action="view", name="team-directory")` 能看到新条目。 ✅
 - **异常**：
   - 通讯录维护者另有其人 → 提交注册请求而非直接改
 

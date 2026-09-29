@@ -1204,7 +1204,8 @@ class TestArchiveLabelSemantics:
 
     旧标签 ⇒ 渲染成 ``🗂️ 需求: 归档 story-b483744f``（「需求」既当主语又当宾语，
     读不出「谁归档了谁」）；新标签 ⇒ ``🗂️ 归档需求: 归档 story-b483744f``。
-    与「标签要有区分度」同一口径（先例：skills_list = 技能集 ≠ skill_view = 技能）。
+    与「标签要有区分度」同一口径（先例：合并后的 ``skill`` 工具 ——
+    ``list`` 动作渲染成「查看列表」≠ ``view`` 动作渲染成「查看 {name}」）。
     """
 
     @pytest.mark.parametrize("lang,expected", [("zh", "归档需求")])

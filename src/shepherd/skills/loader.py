@@ -33,7 +33,8 @@ logger = logging.getLogger(__name__)
 
 # ── 启动预检：技能重名冲突检测 · Startup preflight: name conflict scan ──
 
-_ARCHIVED_SEGMENT = "_archived"  # skill_publish rollback/archive dir — never scanned
+_ARCHIVED_SEGMENT = "_archived"  # skill archive/rollback dir — never scanned
+#（`skill` 工具的 archive 动作落点 · the archive action lands here）
 
 
 def _is_archived_path(p: Path) -> bool:
@@ -44,7 +45,7 @@ def _is_archived_path(p: Path) -> bool:
 def _iter_skill_mds(root: Path):
     """Yield ``SKILL.md`` under *root*, skipping ``_archived`` rollback dirs.
 
-    Archive dirs hold retired skill copies (skill_publish rollback path);
+    Archive dirs hold retired skill copies (`skill(action="archive")` rollback path);
     they must never count as live skills — otherwise a re-published skill
     collides with its own archived copy and the gateway refuses to start.
     """

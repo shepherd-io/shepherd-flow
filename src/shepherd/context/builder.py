@@ -89,7 +89,7 @@ class AgentContext:
 
     # 关联感知压缩新增
     loaded_skills: set[str] = field(default_factory=set)
-    """当前会话已加载的技能名（skill_view 去重）"""
+    """当前会话已加载的技能名（``skill(action="view")`` 去重）"""
 
     # P1 context-check 新增：压缩结果（供 ContextChecker 记录 compression_batches）
     compression: Any = None
@@ -436,7 +436,7 @@ class ContextBuilder:
                                 ref_lines.append("   *(已加载)*")
                             ref_lines.append("")
                         ref_lines.append(
-                            "> 需要时调用 `skill_view(name='<技能名>')` 加载全文。"
+                            "> 需要时调用 `skill(action='view', name='<技能名>')` 加载全文。"
                         )
                         ctx.system_parts.append("\n".join(ref_lines))
 
@@ -451,7 +451,7 @@ class ContextBuilder:
                                 enh_lines.append("   *(已加载)*")
                             enh_lines.append("")
                         enh_lines.append(
-                            "> 需要时调用 `skill_view(name='<技能名>')` 加载全文。"
+                            "> 需要时调用 `skill(action='view', name='<技能名>')` 加载全文。"
                         )
                         ctx.system_parts.append("\n".join(enh_lines))
             except Exception:

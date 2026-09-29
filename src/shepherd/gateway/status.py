@@ -115,9 +115,8 @@ TOOL_ICONS: dict[str, str] = {
     "send_message": "💬",
     "clarify": "❓",
     "text_to_speech": "🔊",
-    "skill_view": "👀",
-    "skills_list": "📚",
-    "skill_publish": "📤",
+    # 技能工具（单工具五动作 · §3.4 合并）—— 图标沿用原「技能集」的 📚
+    "skill": "📚",
     "fact_store": "🧠",
     "fact_feedback": "👍",
     "execute_code": "🐍",
@@ -154,27 +153,34 @@ TOOL_ICONS: dict[str, str] = {
     "write_signal": "📡",
 }
 
-# Action-level icons override the tool icon for multi-action tools whose
-# rendered meaning differs per action (e.g. skill_publish create/patch/archive).
+# 🔴 动作图标是**例外**，不是常态：默认显示**工具图标**；只有「查看类」动作
+#    做特殊替换（查看 👀 / 列表 📋 —— 与既有工具复用，不按工具新造）。
+#    为什么收窄到这个口径：按「意义不同就替换」会**无限膨胀**（每个工具每动作
+#    一个图标）且与文案符号撞车 —— ⏱️ 就同时表示「等待」和「超时」。
+#    判据：tests/test_status_reporter.py::TestProcessToolActionLabelsIcons
+#          （非查看类动作必须回落工具图标：process.wait / process.kill）
+#
+# ⚠️ 存量说明：`story_approval`（早期合并式审批工具）与已并入 `skill` 的
+#    `skill_publish` 曾登记逐动作图标 —— 属**早期存量，不再扩大**。
+#    （`skill` 合并后 `skill_publish` 那组自然消失。）
+#    Legacy note: story_approval's per-action icons predate this rule and are
+#    grandfathered; no new per-action icons beyond the view/list family.
 # The action-icon choice is language-independent (shared by zh and en).
 TOOL_ACTION_ICONS: dict[str, dict[str, str]] = {
-    "skill_publish": {
-        "create": "✨",
-        "patch": "⬆️",
-        "archive": "💾",
-    },
     "story_approval": {
         "request": "⏳",
         "decide": "✅",
         "resume": "▶️",
         "list": "📋",
     },
+    "skill": {
+        "view": "👀",
+        "list": "📋",
+    },
     "process": {
         "list": "📋",
         "poll": "👀",
-        "log": "📜",
-        "wait": "⏱️",
-        "kill": "🛑",
+        "log": "👀",
     },
 }
 
@@ -412,7 +418,8 @@ class StatusReporter(ABC):
             tool_name: Tool name for the locale word lookup and icon mapping.
             args: Tool arguments. When ``args["action"]`` matches a key in
                 ``TOOL_ACTION_ICONS[tool_name]``, the action-specific icon
-                overrides the tool icon (multi-action tools like skill_publish).
+                overrides the tool icon (查看类动作 —— 见 ``TOOL_ACTION_ICONS``
+                上方的口径：动作图标是例外，默认回落工具图标).
             plain: When True, return the icon-free label used by approval
                 tools (``tool.label_plain.{tool_name}`` first, then the plain
                 word) - the approval template's hourglass/checkmark replaces
@@ -494,8 +501,8 @@ class StatusReporter(ABC):
             if rendered is not None:
                 return rendered
         # 1b. Action sub-branch template for multi-action tools (single tool,
-        #     many actions — e.g. skill_publish → tool.action.skill_publish.create
-        #     = "✨ 创建 {name}"). Top-level template is a dict (LocaleManager returns
+        #     many actions — e.g. skill → tool.action.skill.create
+        #     = "新建 {name}"). Top-level template is a dict (LocaleManager returns
         #     the key for non-string values) or missing → branch by args["action"].
         #     单工具多动作：一级模板是 dict 或缺失时按 args[action] 分支二级模板
         action_val = args.get("action")

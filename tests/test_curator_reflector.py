@@ -268,19 +268,29 @@ def _audit_db(tmp_path: str, rows: list) -> str:
 
 @pytest.mark.asyncio
 async def test_count_skill_usage_from_audit_db(backend, tmp_path):
-    """使用量取自 tool_audit：精确匹配 name，不误计前缀相似 / 非 skill_view。"""
+    """使用量取自 tool_audit：精确匹配 name；合并后只认 ``view``（写动作不算）。
+
+    两条来路都要认，且都要**只**认读：
+      - 历史 ``skill_view`` 行（没有 ``action`` 字段）⇒ 算
+      - 合并后 ``skill`` 行 ⇒ 只有 ``action="view"`` 算，create/patch/archive 不算
+    另：前缀相似的 name 不得误计；旧的列清单工具（``skills_list``）不计。
+    """
     now = datetime.now().timestamp()
     audit = _audit_db(str(tmp_path), [
-        ("skill_view", '{"name": "code-review"}', now - 3600),
-        ("skill_view", '{"name": "code-review"}', now - 60),
+        ("skill_view", '{"name": "code-review"}', now - 3600),          # 历史行 ⇒ 算
+        ("skill", '{"action": "view", "name": "code-review"}', now - 30),  # 合并后读 ⇒ 算
+        ("skill", '{"action": "create", "name": "code-review"}', now),  # 写动作 ⇒ 不算
         ("skill_view", '{"name": "code-review-extra"}', now),  # 前缀相似，不得误计
-        ("skills_list", '{"name": "code-review"}', now),       # 非 skill_view，不计
+        ("skills_list", '{"name": "code-review"}', now),       # 列清单 ≠ 读正文，不计
     ])
     r = CuratorReflector(backend, str(tmp_path), "agent-a", audit_db_path=audit)
     usage = await r._count_skill_usage("code-review")
     assert usage["available"] is True
     assert usage["total"] == 2
-    assert usage["last_used"]  # 真实时间戳，不再是空串
+    # last_used 也只看被计入的那些行 ⇒ 是 30 秒前那次读，不是 now 那条写
+    assert usage["last_used"] == datetime.fromtimestamp(now - 30).isoformat(
+        timespec="seconds"
+    )
 
 
 @pytest.mark.asyncio
@@ -342,7 +352,7 @@ async def test_missing_audit_db_never_flags_idle(backend, tmp_path):
 
 @pytest.mark.asyncio
 async def test_multi_root_scan_dedupes_by_priority(backend, tmp_path):
-    """多根扫描：同名技能按「L3 优先」只评估一次（遮蔽语义同 skill_view）。"""
+    """多根扫描：同名技能按「L3 优先」只评估一次（遮蔽语义同 skill(action="view")）。"""
     l3 = tmp_path / "l3"
     l2 = tmp_path / "l2"
     l3.mkdir()

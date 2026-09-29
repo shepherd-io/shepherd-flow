@@ -121,7 +121,8 @@ WORK_ACTIONS = (
     "story_create",
     "story_progress",
     "story_archive",
-    "skill_publish",
+    # 五动作合并工具（§3.4）：含写动作 ⇒ 整个工具进执行类（读动作一并失去）
+    "skill",
 )
 
 #: 调度类：**本轮放行**（本体的活），但必须绑定「已有的、自己拥有的 Story」

@@ -1,24 +1,34 @@
-"""skill_publish 单测 · Shared-skill publishing (L2) tool unit tests.
+"""``skill`` 单工具五动作（view / list / create / patch / archive）单测.
+
+合并史 · Merge history: ``skill_view`` + ``skills_list`` + ``skill_publish`` 三工具
+按 ``docs/design/tool-system.md`` §3.4 判据 1（五动作**全部非审批** ⇒ 风险同档）合并为
+单一工具 ``skill``。**旧名不保留别名**。
 
 Coverage:
-  - role gate: standard denied with no writes; admin allowed
-  - create: frontmatter validation, name validation, cross-layer conflict,
-    builtin-shadow warning, duplicate-in-L2 handling
-  - patch: append semantics, not-found handling
-  - archive: move to _archived, not-found handling
-  - audit rows: ok / denied / error recorded with operator + role
+  - list: 空目录 / 单技能 / 多技能；工具定义
+  - role gate: standard 被拒且无任何写操作（审计留痕 denied）
+  - create: frontmatter 校验、名字校验、跨层冲突、builtin 遮蔽提示、L2 内重名
+  - patch: 追加语义、不存在时的处理
+  - archive: 移到 ``_archived/``、不存在时的处理
+  - audit rows: ok / denied / error 记录 operator + role
+  - 注册表：模型可读面只有 ``skill``，旧三工具名不出现
 """
 
 from __future__ import annotations
 
-import os
 import sqlite3
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from shepherd.security.self_guard import audit_db_path
-from shepherd.tools.skill_publish import SKILL_PUBLISH_TOOL_DEF
+from shepherd.tools.skill import (
+    READ_ACTIONS,
+    PUBLISH_ACTIONS,
+    SKILL_ACTIONS,
+    SKILL_TOOL_DEF,
+)
 
 SAMPLE_SKILL = """---
 name: sample-skill
@@ -51,7 +61,7 @@ def _pub_env(tmp_path, monkeypatch):
 
 
 def _handler():
-    return SKILL_PUBLISH_TOOL_DEF["handler"]
+    return SKILL_TOOL_DEF["handler"]
 
 
 def _audit_rows() -> list[dict]:
@@ -68,6 +78,121 @@ def _audit_rows() -> list[dict]:
 
 def _l2(home: Path, name: str) -> Path:
     return home / "skills" / name / "SKILL.md"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 1 · list 动作（原 skills_list 工具）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _make_skill_dir(parent: Path, name: str, description: str = "A test skill") -> Path:
+    d = parent / name
+    d.mkdir()
+    md = d / "SKILL.md"
+    md.write_text(
+        f"---\nname: {name}\ndescription: {description}\n---\n\n"
+        f"# {name}\n\nUse when: testing.\n"
+    )
+    return d
+
+
+class TestSkillListAction:
+    @pytest.mark.asyncio
+    async def test_empty_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await _handler()(
+                action="list", skills_dir="unused", _skills_dir_override=tmp,
+            )
+            assert "No SKILL.md files" in result
+
+    @pytest.mark.asyncio
+    async def test_single_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _make_skill_dir(Path(tmp), "test-skill", "A test skill")
+            result = await _handler()(
+                action="list", skills_dir="unused", _skills_dir_override=tmp,
+            )
+            assert "test-skill" in result
+            assert "A test skill" in result
+            assert "Triggers" in result
+
+    @pytest.mark.asyncio
+    async def test_multiple_skills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _make_skill_dir(base, "skill-a", "First skill")
+            _make_skill_dir(base, "skill-b", "Second skill")
+            result = await _handler()(
+                action="list", skills_dir="unused", _skills_dir_override=tmp,
+            )
+            assert "skill-a" in result
+            assert "skill-b" in result
+
+    @pytest.mark.asyncio
+    async def test_list_is_not_gated(self, _pub_env, monkeypatch):
+        """list 是读动作 ⇒ standard 角色也能列（门禁只管 create/patch/archive）。"""
+        monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
+        with tempfile.TemporaryDirectory() as tmp:
+            _make_skill_dir(Path(tmp), "readable-skill", "Readable")
+            result = await _handler()(
+                action="list", skills_dir="unused", _skills_dir_override=tmp,
+            )
+            assert "readable-skill" in result
+            assert "permission denied" not in result.lower()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 2 · 工具定义 + 注册表（模型可读面）
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestToolDefinition:
+    def test_name(self):
+        assert SKILL_TOOL_DEF["name"] == "skill"
+
+    def test_has_handler(self):
+        assert callable(SKILL_TOOL_DEF["handler"])
+
+    def test_action_enum_and_required(self):
+        schema = SKILL_TOOL_DEF["input_schema"]
+        assert schema["required"] == ["action"]
+        assert schema["properties"]["action"]["enum"] == list(SKILL_ACTIONS)
+        assert set(SKILL_ACTIONS) == set(READ_ACTIONS) | set(PUBLISH_ACTIONS)
+        assert set(SKILL_ACTIONS) == {"view", "list", "create", "patch", "archive"}
+
+    def test_description_mentions_every_action(self):
+        """§3.4 纪律：``description`` 逐动作写一句（否则「能归档」这件事读不到）。"""
+        desc = SKILL_TOOL_DEF["description"]
+        for action in SKILL_ACTIONS:
+            assert action in desc, action
+        assert "archive" in desc and "_archived/" in desc
+
+    def test_registry_exposes_only_the_merged_name(self):
+        """旧工具名不再出现在模型可读面：注册表里既没有 skill_view / skills_list /
+        skill_publish，也没有它们的别名。"""
+        from shepherd.core.loop import _build_registry
+
+        names = {s["name"] for s in _build_registry().get_schemas()}
+        assert "skill" in names
+        for stale in ("skill_view", "skills_list", "skill_publish"):
+            assert stale not in names, stale
+
+    @pytest.mark.asyncio
+    async def test_unknown_action_lists_valid_actions(self):
+        out = await _handler()(action="delete", name="x")
+        assert "Invalid action" in out
+        for action in SKILL_ACTIONS:
+            assert action in out
+
+    @pytest.mark.asyncio
+    async def test_missing_action_is_reported(self):
+        out = await _handler()()
+        assert "action is required" in out
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 3 · 发布动作（原 skill_publish 工具）
+# ══════════════════════════════════════════════════════════════════════
 
 
 async def test_standard_profile_denied_without_writes(_pub_env, monkeypatch):
@@ -213,13 +338,20 @@ async def test_archive_missing_skill_errors(_pub_env, monkeypatch):
     assert rows and rows[-1]["result"] == "error"
 
 
-async def test_invalid_action_rejected(_pub_env, monkeypatch):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "admin-a")
-    result = await _handler()(action="delete", name="sample-skill")
-    assert "Invalid action" in result
-
-
 async def test_empty_name_rejected(_pub_env, monkeypatch):
     monkeypatch.setenv("SHEPHERD_PROFILE", "admin-a")
     result = await _handler()(action="create", name="  ", content=SAMPLE_SKILL)
     assert "required" in result.lower()
+
+
+async def test_write_actions_are_role_gated_for_standard(_pub_env, monkeypatch):
+    """三个写动作都过同一道门禁（标准角色逐个被拒 + 逐个留痕 denied）。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
+    for action in sorted(PUBLISH_ACTIONS):
+        result = await _handler()(action=action, name="sample-skill",
+                                  content=SAMPLE_SKILL)
+        assert "无发布权限" in result, action
+    assert not (Path(_pub_env) / "skills" / "sample-skill").exists()
+    rows = _audit_rows()
+    assert [r["action"] for r in rows] == sorted(PUBLISH_ACTIONS)
+    assert all(r["result"] == "denied" for r in rows)

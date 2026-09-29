@@ -97,9 +97,8 @@ tool:
     send_message: "send_message"
     clarify: "clarify"
     text_to_speech: "text_to_speech"
-    skill_view: "skill_view"
-    skills_list: "skills_list"
-    skill_publish: "skill_publish"
+    # the skill tool (one tool, five actions · §3.4 merge) · 技能工具（单工具五动作）
+    skill: "skill"
     fact_store: "fact_store"
     fact_feedback: "fact_feedback"
     execute_code: "execute_code"
@@ -149,7 +148,6 @@ tool:
     story_archive: "archive"
     project_create: "create project"
     project_list: "projects"
-    skills_list: "skills"
     kanban_list: "boards"
   action:
     story_create: "create {title}"
@@ -168,7 +166,6 @@ tool:
     project_create: "create {name}"
     project_list: "list projects"
     # list-class tools · en keeps its own verb-object style (zh unifies on 查看列表)
-    skills_list: "list skills"
     kanban_list: "list boards"
     # later-registered tools (action-level preview) · 后加工具的动作级预览
     list_flute_agents: "list agents"
@@ -196,7 +193,9 @@ tool:
       decide: "decide {approval_id}"
       resume: "resume approvals"
       list: "list approvals"
-    skill_publish:                    # multi-action tool · 单工具多动作（按 args[action] 分支）
+    skill:                            # multi-action tool · 单工具多动作（按 args[action] 分支）
+      view: "view {name}"
+      list: "list skills"
       create: "create {name}"
       patch: "update {name}"
       archive: "archive {name}"

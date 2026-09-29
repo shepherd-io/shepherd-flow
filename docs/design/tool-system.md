@@ -56,7 +56,7 @@
 | **网络** | `web_search` |
 | **通信与协作** | `send_message`、`list_flute_agents`、`write_signal` |
 | **需求与任务** | `story_create`、`story_view`、`story_list`、`story_bind`、`story_flow_bind`、`story_progress`、`story_advance`、`story_complete`、`story_archive`、`story_delete`、`todo` |
-| **技能与记忆** | `skill_view`、`skills_list`、`skill_manage`、`skill_publish`、`memory` |
+| **技能与记忆** | `skill`（五动作：view / list / create / patch / archive）、`skill_manage`、`memory` |
 | **数据与观测** | `db_query`、`gen_inventory` |
 
 **新增工具时**：先确定它属于哪个工具集（决定谁能用），再声明风险等级（决定是否需审批）。
@@ -93,10 +93,20 @@
 - `description` **逐动作写一句**（否则发现性下降 —— 外部框架把工具拆开，正是为了让每段说明独立）
 - 动作级文案 / 图标**同批登记**（§5.2），别只加动作不加登记
 
-**现状**：共 30 个工具，审批类只有 3 个（`project_create` / `story_archive` / `story_delete`）。
-合并式已有 `cron` / `process` / `skill_publish` / `story_approval`；拆得最散的家族是 `story_*`（12 个）。
+**现状**：共 28 个工具，审批类只有 3 个（`project_create` / `story_archive` / `story_delete`）。
+合并式已有 `cron` / `process` / `skill` / `story_approval`；拆得最散的家族是 `story_*`（12 个）。
 合并的收益不止"省工具数"（三处登记随之变少），还有**规划友好** —— 模型一次就读到
 "这几个动作属于同一个工具"，不会再猜"能不能归档"。
+
+**已合并实例：技能家族**（`skill_view` + `skills_list` + `skill_publish` ⇒ `skill`）。
+按判据 1 走：五个动作**全部非审批**（读 view/list；写 create/patch/archive 走
+**工具内角色门禁**，`standard` 调用被拒且不落写）⇒ 风险同档 ⇒ 合。
+两条配套纪律都落到了：`description` 逐动作一句；动作级文案与图标同批登记（§5.2）。
+**旧名不保留别名** —— 注册表里只有 `skill`，模型侧看不到旧三兄弟
+（判据：`tests/test_skill_tool.py::TestToolDefinition::test_registry_exposes_only_the_merged_name`）。
+
+> 合并的边界提醒：`skill_manage` **不进这个工具** —— 它写的是 L3 私有层（各实例自主生长），
+> 与 L2 共享层发布的**治理通道**不是一回事（判据 2：白名单 / 治理要求不同）。
 
 ---
 
@@ -217,20 +227,34 @@ pgrep -f "pytest" >/dev/null && echo running              # 探活当完成判�
 
 #### 文案与图标（一处登记：locales ＋ TOOL_ICONS / TOOL_ACTION_ICONS）
 
+🔴 **图标口径（唯一真源 · 动作图标是例外）**：
+
+1. **默认显示工具图标** —— 多动作工具先取 `TOOL_ICONS[tool]`（或按工具名回落的通用图标）
+2. **只有「查看类」动作做特殊替换**：查看 👀 / 列表 📋 —— 这两个图标属于
+   **动作族**（与既有工具**复用**，不按工具新造），跨工具共享同一个语义
+3. **写动作 / 其他动作一律不登记** ⇒ 自动回落工具图标，**不**按动作新造图标
+
+为什么收窄到这个口径（旧口径是「意义不同就替换」）：**太宽的判据会让图标无限膨胀** ——
+每个工具每个动作都要一个新图标；而且在只有 emoji 的符号空间里**必然撞车**，
+⏱️ 就同时表示「等待」与「超时」，读的人反而更分不清。判据
+`tests/test_status_reporter.py::TestProcessToolActionLabelsIcons`。
+
+> 存量说明：`story_approval`（早期合并式审批工具）的逐动作图标属**早期存量，不再扩大**。
+> 已并入 `skill` 的 `skill_publish` 那组（✨ / ⬆️ / 💾）随合并自然消失。
+
 **工具级（已登记，无需新增）**：`tool.label.process` = 「进程」/`process`；
 `TOOL_ICONS["process"]` = ⚙️。
 
 **动作级（已登记）** —— 中英**同批**登记（`python -m shepherd.locales check` 校验
-key 集合一致 + 禁止中英混排）；判据
-`tests/test_status_reporter.py::TestProcessToolActionLabelsIcons`：
+key 集合一致 + 禁止中英混排）；判据同上。
 
 | action | 中文 | English | 图标 |
 |---|---|---|---|
 | `list` | 查看列表 | list processes | 📋 |
 | `poll` | 查看状态 `{proc_id}` | check `{proc_id}` | 👀 |
-| `log` | 查看日志 `{proc_id}` | log `{proc_id}` | 📜 |
-| `wait` | 等待执行 `{proc_id}` | wait `{proc_id}` | ⏱️ |
-| `kill` | 强制关闭 `{proc_id}` | force-close `{proc_id}` | 🛑 |
+| `log` | 查看日志 `{proc_id}` | log `{proc_id}` | 👀 |
+| `wait` | 等待执行 `{proc_id}` | wait `{proc_id}` | ⚙️（不登记 ⇒ 回落工具图标） |
+| `kill` | 强制关闭 `{proc_id}` | force-close `{proc_id}` | ⚙️（同上） |
 
 三条约定：
 
@@ -238,8 +262,8 @@ key 集合一致 + 禁止中英混排）；判据
    如 `list processes`）
 2. **动作词要带对象**：§2.8.3「工具行的可判别性」是硬规则 —— 同一动作不同参数必须渲染出
    **不同文本**，否则两行播报分不清是哪个进程。故除静态的 `list` 外都带 `{proc_id}`
-3. **图标按"动作类型"复用，不按工具新造**：查看类 👀 / 列表类 📋 与既有工具一致；
-   `log` / `wait` / `kill` 用首次出现的空闲图标（📜 ⏱️ 🛑，均无重复）
+3. **图标按「动作类型」复用，不按工具新造**：查看类 👀 / 列表类 📋 与既有工具一致；
+   ``log`` 也是「看一眼输出」⇒ 同样用 👀；``wait`` / ``kill`` **不登记** ⇒ 回落 ⚙️
 
 > 命名参数用 **`proc_id`**（值形如 `proc_<id>`）：**不要用 `session_id`** ——
 > 那个词在本仓已经是"对话会话"，同名会让人误读成会话句柄。
@@ -338,7 +362,8 @@ key 集合一致 + 禁止中英混排）；判据
 
 **运行层技能（L2 公共 / 各实例私有，不随仓库分发）**：扫描发现 8 处 `sleep N` 盲等
 （编排类 5 处、重启类 2 处、设计审查类 1 处），逐条「改前 → 改后」见看板卡评论。
-**这里只登记、不落笔**：L2 公共技能的唯一合法写入通道是 `skill_publish`
+**这里只登记、不落笔**：L2 公共技能的唯一合法写入通道是 `skill` 工具的
+`create` / `patch` / `archive` 动作
 （`standard` 角色不可发布 —— 见技能「公共技能发布规范」），裸写是纪律禁止项，
 故按规范起草改动交 skill-admin 评估发布。
 
@@ -423,6 +448,8 @@ key 集合一致 + 禁止中英混排）；判据
 - `src/shepherd/tools/tool_limits.py` — **工具边界登记表**（时间预算 / 输出上限 / 后台进程边界，§5.1、§5.2）
 - `src/shepherd/tools/proc_registry.py` — **后台进程句柄登记表**（句柄 / 状态 / 退出码 / 有界读取 / 杀进程组，§5.2）
 - `src/shepherd/tools/process_tool.py` — `process` 工具（`list` / `poll` / `log` / `wait` / `kill`，§5.2）
+- `src/shepherd/tools/skill.py` — **`skill` 工具**（单工具五动作：`view` / `list` / `create` /
+  `patch` / `archive`；§3.4 合并实例 —— 读无门禁，发布动作走工具内角色门禁 + 审计留痕）
 - `src/shepherd/tools/proc_notify.py` — **通知与事件限速**（完成通知的组装、命中冷却与降级、
   sink 注入；**不 import 投递层** —— 投递由网关注入，§5.2 纪律 2、5）
 - `src/shepherd/tools/` — 具体工具实现（文件系统 / 执行 / 通信 / 框架内置 / 需求与看板操作）
@@ -458,6 +485,9 @@ python3 -m pytest tests/test_proc_notify.py -q
 
 # 进程工具的动作级文案与图标（五动作各一行 · 图标 + 中英短语 · 同动作不同 proc_id 可判别）
 python3 -m pytest tests/test_status_reporter.py::TestProcessToolActionLabelsIcons -q
+
+# 技能工具（单工具五动作 · 读/写 · 角色门禁与审计留痕 · 旧名不再暴露）
+python3 -m pytest tests/test_skill_tool.py tests/test_skill_layer_wiring.py -q
 
 # 全量
 python3 -m pytest tests/ -q

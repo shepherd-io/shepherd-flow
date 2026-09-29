@@ -269,8 +269,6 @@ READ_TOOLS: frozenset[str] = frozenset({
     "search_files",     # 搜索文件内容 / 名字
     "db_query",         # 只读查询运行库
     "web_search",       # 联网读取（只读）
-    "skill_view",       # 读一个技能的正文
-    "skills_list",      # 列技能目录
     "story_list",       # 列 Story
     "story_view",       # 看一条 Story 的详情
     "list_flute_agents",# 看对端名录（只读）
@@ -471,7 +469,17 @@ EXECUTION_TOOLS: frozenset[str] = frozenset({
     "patch",          # 改代码
     "terminal",       # 跑命令
     "skill_manage",   # 改 / 建技能
-    "skill_publish",  # 发布共享技能
+    # ``skill`` 是**五动作合并工具**（§3.4）：view/list 是读，create/patch/archive
+    # 是共享层发布 ⇒ 工具**整体**进执行类（整个工具在汇总回合收窄）。
+    # 为什么不做动作级放行：本模块是**名字级 fail-closed 白名单**，让一个含写动作
+    # 的工具按名字进白名单，等于把「能不能写」交给调用级钩子兜底 —— 判错的方向是
+    # **静默放行一次共享层写**。合并工具的代价是读动作一并失去（保守方向的代价），
+    # 汇总回合的工作是「收敛 + 汇报」，不需要读技能。
+    # ``skill`` is a merged five-action tool: view/list read, create/patch/archive
+    # publish to L2 ⇒ the whole tool is execution-class (narrowed in this turn).
+    # Action-level allowance would put a writing tool on the name-level allow-list
+    # and let the call hook decide — the wrong direction is a silent L2 write.
+    "skill",
     "cron",           # 建定时任务
     "project_create", # 建项目
     "story_create",   # 🔴 建新 Story = 开新话题（本体的活也**不在本轮**： 附加约束）
@@ -492,7 +500,8 @@ _CATEGORY_HINTS: dict[str, str] = {
     "terminal": "execute-command",
     "send_message": "dispatch-outbound",
     "skill_manage": "write-to-disk",
-    "skill_publish": "publish-shared-skill",
+    # 合并工具的超集归因：读（view/list）与发布（create/patch/archive）同一名字
+    "skill": "read-or-publish-skill",
     "cron": "create-scheduled-work",
     "project_create": "create-project",
     "story_create": "create-story",

@@ -95,7 +95,7 @@ compatibility: "Requires search/read/write/patch/terminal/todo tools"
 
 <!-- PROCESS_STEPS_BEGIN -->
 ### Step 1: Phase 1 — 对齐 · Align（grill-with-docs）
-- **动作**：⚡ 写码哲学触发规则：若本需求涉及「新增函数/模块/工具」或你怀疑「可能已有等价实现」，必须先 skill_view 加载 coding-philosophy 技能，按其决策树判断「复用还是新增」，再继续后续步骤。若需求仅修改/修复/改文案，无需加载，直接继续。→ 在回复中向用户提问需求（至少 3 个问题）→ 用 search_files 研究代码 → 整理需求上下文 → 等用户确认
+- **动作**：⚡ 写码哲学触发规则：若本需求涉及「新增函数/模块/工具」或你怀疑「可能已有等价实现」，必须先 `skill(action="view", name="coding-philosophy")` 加载 coding-philosophy 技能，按其决策树判断「复用还是新增」，再继续后续步骤。若需求仅修改/修复/改文案，无需加载，直接继续。→ 在回复中向用户提问需求（至少 3 个问题）→ 用 search_files 研究代码 → 整理需求上下文 → 等用户确认
 - **输入**：用户消息、项目目录
 - **输出**：需求上下文已对齐 + 用户确认就绪
 - **详细步骤**：
@@ -151,7 +151,7 @@ compatibility: "Requires search/read/write/patch/terminal/todo tools"
 
 ## 内置技能引用 · Embedded skills
 
-以下技能保留在索引中（可手动 `skill_view()` 调用），但不再由 Flow Enforcer 独立触发——它们是 coding-flow 的子步骤：
+以下技能保留在索引中（可手动 `skill(action="view", name="<技能名>")` 调用），但不再由 Flow Enforcer 独立触发——它们是 coding-flow 的子步骤：
 
 - `plan` → Phase 2 使用（PRD 模板和规划方法论）
 - `test-driven-development` → Phase 4 使用（RED-GREEN-REFACTOR 细节）

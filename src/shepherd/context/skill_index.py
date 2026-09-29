@@ -92,7 +92,7 @@ class SkillIndexBuilder:
             lines.append("")
 
         if entries:
-            lines.append("> 需要时调用 `skill_view(name='<技能名>')` 加载全文。")
+            lines.append("> 需要时调用 `skill(action='view', name='<技能名>')` 加载全文。")
 
         return "\n".join(lines)
 

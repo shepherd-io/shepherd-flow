@@ -793,8 +793,10 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
             " · SOUL changes require explicit authorization — developer mode does not exempt them"
         ),
         "replacement_shared_skills": (
-            "共享技能（L2）请走受控通道：skill_publish 工具（角色门槛 + 全程留痕）"
-            " · Use the sanctioned channel for shared skills: the `skill_publish` tool (role gate + full audit)"
+            "共享技能（L2）请走受控通道：`skill` 工具的 create / patch / archive 动作"
+            "（角色门槛 + 全程留痕）"
+            " · Use the sanctioned channel for shared skills: the `skill` tool's"
+            " create / patch / archive actions (role gate + full audit)"
         ),
         "replacement_remote_approval": (
             "远程发布（git push）不可逆 ⇒ 必须由用户明确授权（**任何身份都不豁免**，含开发者模式）"
@@ -1058,7 +1060,7 @@ def _self_modify_result(
         )
 
     # ④ L2 共享技能：仍按 skill-admin / platform-admin 角色判 —— 保留审批闸门
-    #    （受信通道是 skill_publish 工具；工具层直写仍需人工确认）
+    #    （受信通道是 `skill` 工具的 create/patch/archive；工具层直写仍需人工确认）
     if tclass == _TARGET_SHARED_SKILLS and can_publish_skills(actor):
         return GuardResult(
             blocked=True, category="self_modify", decision="approval",

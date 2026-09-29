@@ -163,8 +163,8 @@ class UsageTracker:
           加载**（用户的裁决：列清单 ≠ 加载）。
 
         两者分别累加到 ``hit_count`` / ``load_count``，互不覆盖 —— 复盘判闲置时
-        只认「真的被用过」，所以只应采信 ``load_count``（隐式）与 ``skill_view``
-        （显式）之和，而不是 ``hit_count``。
+        只认「真的被用过」，所以只应采信 ``load_count``（隐式）与
+        ``skill(action="view")``（显式）之和，而不是 ``hit_count``。
         """
         if not names:
             return

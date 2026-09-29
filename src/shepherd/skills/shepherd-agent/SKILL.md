@@ -25,11 +25,11 @@ capabilities, and boundaries are defined by:
 ## Capabilities
 
 My toolsets are defined by the profile's `capabilities.toolsets`.
-Active tools can be queried via `skills_list`.
+Active tools can be queried via the tool list; skills via `skill(action="list")`.
 
 My skills are loaded from the three-layer skill system:
 engine → shared → profile-specific. Available skills are injected via
-progressive index into context. Use `skill_view(name)` to load full text.
+progressive index into context. Use `skill(action="view", name="<name>")` to load full text.
 
 ## Boundaries
 
