@@ -28,7 +28,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional, TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from ..memory_backend import MemoryBackend
@@ -208,6 +208,13 @@ class ReflectionReport:
 # CuratorReflector
 # ═══════════════════════════════════════════════
 
+#: 「会话窗口未指定」哨兵 · Sentinel for「caller did not pass a window」——
+#: 与显式 ``None``（= 确实没有任何历史水位线）区分开：
+#: 未指定 ⇒ 自己去读持久化复盘时钟；显式 ``None`` ⇒ 这一轮没有素材窗口。
+#: （类型上假装是 ``datetime``：运行期就是本对象的身份，判据一律用 ``is``。）
+_UNSET_WINDOW: datetime = cast(datetime, object())
+
+
 class CuratorReflector:
     """Periodic reflection: analyze, evaluate, suggest.
 
@@ -225,6 +232,7 @@ class CuratorReflector:
         runtime_db_path: str = "~/.shepherd/data/runtime.db",
         audit_db_path: str = "",
         usage_json_path: str = "",
+        window_since: "datetime | None | object" = _UNSET_WINDOW,
     ):
         self.backend = backend
         # 技能扫描根 · Skill scan roots —— 接受单个或多个目录（优先级顺序
@@ -252,6 +260,9 @@ class CuratorReflector:
         self.usage_json_path = (
             os.path.expanduser(usage_json_path) if usage_json_path else _default_usage_json_path()
         )
+        # 会话窗口起点（水位线）· Session window start —— ``_UNSET_WINDOW``
+        # ⇒ 运行时自取（见 ``_analyze_sessions``）；显式 ``None`` ⇒ 无水位线。
+        self.window_since = window_since
 
     async def reflect(self, *, period: str = "") -> ReflectionReport:
         """Run a full reflection cycle.
@@ -314,8 +325,8 @@ class CuratorReflector:
     async def _analyze_sessions(self) -> SessionPattern:
         """Analyze recent session patterns from runtime.db sessions table.
 
-        Counts sessions created since the last learning review completed,
-        or falls back to the last 6 hours on first run.
+        窗口 = 自**上次复盘**以来（水位线，与 ``gateway/learning_task`` 的触发判据
+        同源同口径），没有水位线 ⇒ 0 会话。
 
         ``avg_turns`` 口径 · Definition of a turn:
         **轮 = 一次用户输入**，即 ``messages`` 表里 ``role='user'`` 的行数
@@ -331,24 +342,34 @@ class CuratorReflector:
             logger.debug("runtime.db not found at %s, returning zero sessions", runtime_db)
             return SessionPattern(total_sessions=0, avg_turns=0.0, top_topics=[])
 
+        since = self.window_since
+        if since is _UNSET_WINDOW:
+            # 水位线只有一处实现（``learning_task.review_watermark_at``，函数内
+            # 导入避免 learning → gateway 的模块级环）。旧实现读
+            # ``cron_run_log.sys-curator`` —— 旧 cron 回路的遗迹，旧回路停摆后
+            # 窗口冻死 ⇒「会话 N 次」永远停在同一批会话上。
+            from ..gateway.learning_task import review_watermark_at
+
+            since = review_watermark_at(self.profile_id, db_path=runtime_db)
+
+        if since is None:
+            # 首次运行 / 没有任何历史水位线 ⇒ 静默 0：宁可这一轮报空，
+            # 也不用「最近 6 小时」这种滑动窗口（每轮都看见同一批会话）。
+            return SessionPattern(total_sessions=0, avg_turns=0.0, top_topics=[])
+
         conn = sqlite3.connect(runtime_db)
         conn.row_factory = sqlite3.Row
         try:
-            # Try to find the last completed review time from cron_run_log
-            last = conn.execute(
-                "SELECT completed_at FROM cron_run_log "
-                "WHERE job_id='sys-curator' AND status='ok' "
-                "ORDER BY completed_at DESC LIMIT 1"
-            ).fetchone()
-            since = last["completed_at"] if last else None
+            # 计数口径与触发判据**同源**（只数根会话、排除执行体会话）：
+            # 两个「新会话数」各算一套 = 统计行与判据对不上。
+            from ..gateway.learning_task import session_count_clause
 
-            if since:
-                window_sql = "created_at > ?"
-                window_args: tuple = (since,)
-            else:
-                # First run — no cron_run_log record yet, fallback to last 6 hours
-                window_sql = "created_at > datetime('now', '-6 hours', 'localtime')"
-                window_args = ()
+            exclude = session_count_clause(conn)
+            since_text = since.strftime("%Y-%m-%d %H:%M:%S")
+            window_sql = "created_at > ?"
+            window_args: tuple = (since_text,)
+            if exclude:
+                window_sql += " AND " + exclude
 
             row = conn.execute(
                 f"SELECT COUNT(*) as cnt FROM sessions WHERE {window_sql}",
@@ -371,7 +392,7 @@ class CuratorReflector:
                                GROUP BY session_id
                           ) u ON u.session_id = s.id
                          WHERE s.{window_sql}""",
-                    window_args,
+                    (since_text, *window_args[1:]),
                 ).fetchone()
                 if agg and agg["avg_turns"] is not None:
                     avg_turns = float(agg["avg_turns"])

@@ -24,6 +24,11 @@
   ``source``       来源（复盘周期 + 生成时刻）
   ``consumed_at``  何时被回注（取即消费 ⇒ 一批结论只回注一次，不重复打扰）
 
+🔁 **入队前按内容指纹去重** · Deduplicate before queueing（:func:`item_fingerprint`
+= profile + kind + 正文）：已存在同一结论（含已消费行）⇒ **不重复入队**，日志记
+``duplicate``。同一句建议每 6h 入队一次 = 每 6h 把同一条结论塞回上下文（实测
+收件箱里 5 行内容完全相同）；内容变了 ⇒ 指纹变了 ⇒ 照常入队。
+
 失败静默 · Fail-silent
 ----------------------
 读写失败绝不影响复盘与消息处理主链路（两侧都是旁路）。
@@ -34,10 +39,13 @@ Design: docs/design/learning-loop.md
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import time
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 #: 数据库路径覆盖（测试隔离用；缺省 = 运行时库，见 :func:`_db_path`）
 ENV_DB_PATH = "SHEPHERD_REVIEW_INSIGHT_DB_PATH"
@@ -125,6 +133,70 @@ def _clip(text: Any, limit: int = FIELD_LIMIT) -> str:
     return text[:limit] + "…"
 
 
+#: 指纹字段分隔符 · Fingerprint field separator（只在指纹内部用，不落库）
+_FP_SEP = "\x1f"
+
+
+def item_fingerprint(profile_id: str, item: dict) -> str:
+    """一条结论的**内容指纹** · Content fingerprint = profile + kind + 正文.
+
+    正文取「这条结论讲了什么」的那一栏：建议类 = ``text``，计数类
+    （矛盾 / 过时）= ``count``。同一指纹 ⇒ 同一条结论。
+
+    ⚠️ 指纹用**规范化后**的条目（:func:`normalize_items` 已去空白 / 截断），
+    于是「多说一个空格」不会被当成新结论。
+    """
+    kind = str(item.get("kind") or "")
+    if kind == "suggestion":
+        payload = str(item.get("text") or "")
+    else:
+        payload = str(item.get("count") or 0)
+    return _FP_SEP.join((str(profile_id or ""), kind, payload))
+
+
+def _known_fingerprints(conn: sqlite3.Connection, profile_id: str) -> set[str]:
+    """该 profile 已入队的结论指纹（**含已消费行**）。
+
+    含已消费行是刻意的：一批结论回注过一次之后再原样入队，等于把同一句话
+    反复塞回上下文 —— 那正是「同一结论每 6h 重复入队」的形态。内容变了 ⇒
+    指纹变了 ⇒ 照常入队（「变了就重新入队」的语义保留）。
+    """
+    known: set[str] = set()
+    rows = conn.execute(
+        "SELECT items_json FROM review_insight_inbox WHERE profile_id = ?",
+        (profile_id,),
+    ).fetchall()
+    for row in rows:
+        for item in _parse_items(row["items_json"]):
+            known.add(item_fingerprint(profile_id, item))
+    return known
+
+
+def duplicate_count(
+    profile_id: str, items: Any, *, db_path: Optional[str] = None
+) -> int:
+    """这批结论里有几条**已在收件箱**（入队时会被去重）· Duplicates in a batch.
+
+    与 :func:`deliver` 同一判据（同源：:func:`item_fingerprint`），供调用方留痕
+    「这一批为什么没入队」——「去重」不该是静默的。
+    """
+    normalized = normalize_items(items)
+    if not normalized:
+        return 0
+    try:
+        conn = _connect(db_path)
+        try:
+            conn.executescript(_SCHEMA)
+            known = _known_fingerprints(conn, profile_id)
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+    return sum(
+        1 for item in normalized if item_fingerprint(profile_id, item) in known
+    )
+
+
 def normalize_items(items: Any, *, limit: int = MAX_ITEMS) -> list[dict]:
     """规范化条目（只留合法类别、有界）· Filter + bound the item list.
 
@@ -186,6 +258,23 @@ def deliver(
         conn = _connect(db_path)
         try:
             conn.executescript(_SCHEMA)
+            # ── 入队前按**内容指纹**去重（profile + kind + 正文）──────────────
+            # 已存在同一结论 ⇒ 不重复入队：同一句话每 6h 入一次，等于每 6h 把
+            # 同一条结论塞回模型上下文（实测 `review_insight_inbox` 里 5 行内容
+            # 完全相同的建议）。含**已消费行**一起比 —— 回注过一次的结论再入队
+            # 就是重复打扰；内容变化 ⇒ 指纹变化 ⇒ 照常入队。
+            known = _known_fingerprints(conn, profile_id)
+            fresh = [
+                item for item in normalized
+                if item_fingerprint(profile_id, item) not in known
+            ]
+            if not fresh:
+                logger.info(
+                    "Review insight inbox: duplicate — %d item(s) already queued"
+                    " (profile=%s) · 同一结论不重复入队",
+                    len(normalized), profile_id,
+                )
+                return 0
             cursor = conn.execute(
                 "INSERT INTO review_insight_inbox"
                 " (profile_id, source, items_json, item_count, created_at)"
@@ -193,8 +282,8 @@ def deliver(
                 (
                     profile_id,
                     _clip(source, 200),
-                    json.dumps(normalized, ensure_ascii=False),
-                    len(normalized),
+                    json.dumps(fresh, ensure_ascii=False),
+                    len(fresh),
                     stamp,
                 ),
             )

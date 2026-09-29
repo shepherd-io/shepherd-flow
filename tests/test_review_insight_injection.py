@@ -414,6 +414,11 @@ class TestNoRegression:
 # ═══════════════════════════════════════════════════════════
 
 def _make_runtime_db(path: str, *, days_ago: int = 7) -> str:
+    """最小 runtime.db（sessions / messages / cron_run_log）。
+
+    这里的 ``cron_run_log`` 行是**旧 cron 回路的遗迹**：新回路的会话窗口取
+    持久化复盘时钟（``_seed_due_tick`` 写的 ``learning_events``），不是这一行。
+    """
     conn = sqlite3.connect(path)
     conn.executescript(
         """
@@ -641,3 +646,127 @@ class TestFailSilent:
         assert ri.deliver("agent-a", [{"kind": "suggestion", "text": "  "}]) == 0
         assert ri.deliver("", _conclusions()) == 0
         assert ri.pending_count("agent-a") == 0
+
+
+# ═══════════════════════════════════════════════════════════
+# 🔁 入队去重：同一结论不重复入队（否则每 6h 把同一句话塞回上下文）
+# ═══════════════════════════════════════════════════════════
+#
+# 实测生产：`review_insight_inbox` 里 5 行 `items_json` **完全相同**（每 6h 一行），
+# 同一句「闲置技能建议归档」至少回注进上下文 2 次，后面还排着 3 条。
+# 判据：按**内容指纹**（profile + kind + 正文）去重 —— 已存在 ⇒ 不重复入队，
+# 日志记 `duplicate`；内容变了 ⇒ 指纹变了 ⇒ 照常入队。
+
+def _inbox_rows() -> int:
+    """收件箱行数（库路径与 deliver 同源：``ri.ENV_DB_PATH``）。"""
+    conn = sqlite3.connect(os.environ[ri.ENV_DB_PATH])
+    try:
+        return int(
+            conn.execute("SELECT COUNT(*) FROM review_insight_inbox").fetchone()[0]
+        )
+    except sqlite3.OperationalError:      # 还没建表 = 零行
+        return 0
+    finally:
+        conn.close()
+
+
+class TestInboxDedup:
+
+    def test_same_batch_is_not_queued_twice(self, inbox_db):
+        """🔴 同一批结论再来一次 ⇒ 不入队（行数不增），返回值 0。"""
+        first = ri.deliver("agent-a", _conclusions(), source="第一轮")
+        assert first > 0
+        assert _inbox_rows() == 1
+
+        assert ri.deliver("agent-a", _conclusions(), source="第二轮") == 0
+        assert _inbox_rows() == 1
+        assert ri.pending_count("agent-a") == 1
+
+    def test_duplicate_count_is_the_same_judgement(self, inbox_db):
+        """``duplicate_count`` 与 deliver 同一判据：3 条全重 / 新批次 0 条。"""
+        ri.deliver("agent-a", _conclusions(), source="s1")
+        assert ri.duplicate_count("agent-a", _conclusions()) == 3
+        assert ri.duplicate_count(
+            "agent-a", [{"kind": "suggestion", "text": "另一条建议"}]
+        ) == 0
+
+    def test_consumed_conclusion_is_still_deduplicated(self, inbox_db):
+        """**已回注过**的结论也不许再入队 —— 回注两次就是重复打扰。"""
+        ri.deliver("agent-a", _conclusions(), source="s1")
+        taken = ri.take_pending("agent-a", limit=3)
+        assert taken["total"] == 3
+        assert ri.pending_count("agent-a") == 0
+
+        assert ri.deliver("agent-a", _conclusions(), source="s2") == 0
+        assert ri.pending_count("agent-a") == 0
+        assert _inbox_rows() == 1
+
+    def test_changed_content_is_queued_again(self, inbox_db):
+        """内容变了 ⇒ 指纹变了 ⇒ **照常入队**（保留「变了就重新入队」的语义）。"""
+        ri.deliver(
+            "agent-a", [{"kind": "suggestion", "text": "建议归档 agent-restart"}]
+        )
+        changed = [{"kind": "suggestion", "text": "建议归档 agent-restart（已升级为阻塞）"}]
+        assert ri.deliver("agent-a", changed) > 0
+        assert _inbox_rows() == 2
+        # 计数类：数字变了也是新结论
+        assert ri.deliver("agent-a", [{"kind": "contradiction", "count": 2}]) > 0
+        assert ri.deliver("agent-a", [{"kind": "contradiction", "count": 2}]) == 0
+        assert ri.deliver("agent-a", [{"kind": "contradiction", "count": 3}]) > 0
+
+    def test_partial_overlap_queues_only_the_new_items(self, inbox_db):
+        """半重叠批次：只入队**新**条目（旧条目不再重复占位）。"""
+        ri.deliver(
+            "agent-a",
+            [{"kind": "stale", "count": 1}, {"kind": "suggestion", "text": "甲"}],
+        )
+        rid = ri.deliver(
+            "agent-a",
+            [{"kind": "suggestion", "text": "甲"}, {"kind": "suggestion", "text": "乙"}],
+        )
+        assert rid > 0
+        assert ri.lookup(rid)["items"] == [{"kind": "suggestion", "text": "乙"}]
+
+    def test_fingerprint_is_profile_scoped(self, inbox_db):
+        """同一句话对**另一个 Agent** 是新结论（指纹含 profile）。"""
+        ri.deliver("agent-a", _conclusions())
+        assert ri.deliver("agent-b", _conclusions()) > 0
+        assert _inbox_rows() == 2
+
+    def test_whitespace_differences_are_not_new_conclusions(self, inbox_db):
+        """指纹用规范化后的条目：多打个空格不算新结论。"""
+        ri.deliver("agent-a", [{"kind": "suggestion", "text": "归档闲置技能"}])
+        assert ri.deliver(
+            "agent-a", [{"kind": "suggestion", "text": "  归档闲置技能  "}]
+        ) == 0
+
+
+class TestSecondReviewRoundDedup:
+    """判据 5（端到端）：同一批结论跑**第二轮** ⇒ 收件箱行数不增。"""
+
+    async def test_second_round_does_not_grow_the_inbox(
+        self, loop_env, tmp_path, capsys
+    ):
+        holder, path = loop_env
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock()
+
+        await _drive_one_cycle(adapter, MagicMock(spec=[]), str(tmp_path))
+        capsys.readouterr()
+        assert _inbox_rows() == 1
+        assert ri.pending_count("agent-a") == 1
+
+        # 第二轮：清掉本轮刚落的水位线 + 进程内时钟，重新造「到点 + 有新会话」
+        conn = sqlite3.connect(path)
+        conn.execute("DELETE FROM learning_events")
+        conn.commit()
+        conn.close()
+        lt._LAST_TICK_IN_PROCESS.clear()
+        _seed_due_tick(path)
+        for i in range(3):
+            _add_session(path, f"s-round2-{i}")
+
+        await _drive_one_cycle(adapter, MagicMock(spec=[]), str(tmp_path))
+
+        assert _inbox_rows() == 1, "同一批结论不得重复入队"
+        assert "duplicate" in capsys.readouterr().out, "去重要留痕（日志记 duplicate）"

@@ -47,11 +47,17 @@ def _fmt(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _make_runtime_db(path: str, *, curator_log_days_ago: int = 7) -> str:
-    """最小 runtime.db：sessions / messages / cron_run_log.
+def _make_runtime_db(path: str, *, watermark_days_ago: int | None = 7,
+                     curator_log_days_ago: int | None = 7) -> str:
+    """最小 runtime.db：sessions / messages / learning_events / cron_run_log.
 
-    **刻意不建 learning_events** —— 让自愈路径（与 migrations/012 同构）自己补。
-    窗口起点取自 cron_run_log 里 sys-curator 的最后一次成功（与生产同路径）。
+    会话窗口起点 = **持久化复盘时钟**（``learning_events`` 的 ``reflection_run``）
+    —— 与生产同源（``learning_task.review_watermark_at``）。
+    ``watermark_days_ago=None`` ⇒ 没有水位线（首次运行）。
+
+    ``curator_log_days_ago`` 刻意保留：生产里那行 ``sys-curator`` 是**旧 cron 回路
+    的遗迹**（实测停在 2026-09-27），窗口若还从它取，用例就会露出马脚 —— 这一行
+    就是给「不许再依赖它」当反证的。
     """
     conn = sqlite3.connect(path)
     conn.executescript(
@@ -77,6 +83,13 @@ def _make_runtime_db(path: str, *, curator_log_days_ago: int = 7) -> str:
             started_at   TEXT,
             completed_at TEXT
         );
+        CREATE TABLE learning_events (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type    TEXT NOT NULL,
+            profile_id    TEXT,
+            summary_json  TEXT,
+            created_at    TEXT DEFAULT (datetime('now', 'localtime'))
+        );
         """
     )
     if curator_log_days_ago is not None:
@@ -86,6 +99,15 @@ def _make_runtime_db(path: str, *, curator_log_days_ago: int = 7) -> str:
             (
                 _fmt(datetime.now() - timedelta(days=curator_log_days_ago)),
                 _fmt(datetime.now() - timedelta(days=curator_log_days_ago)),
+            ),
+        )
+    if watermark_days_ago is not None:
+        conn.execute(
+            "INSERT INTO learning_events(event_type, profile_id, summary_json, created_at) "
+            "VALUES (?, 'agent-a', '', ?)",
+            (
+                lt.REVIEW_CLOCK_EVENT,
+                _fmt(datetime.now() - timedelta(days=watermark_days_ago)),
             ),
         )
     conn.commit()
@@ -196,11 +218,18 @@ async def _drive_one_cycle(adapter, backend, skills_dir, *, profile_id="agent-a"
 
 class TestReviewClock:
 
-    def test_first_run_waits_full_interval(self, runtime_db):
+    def test_first_run_waits_full_interval(self, tmp_path, monkeypatch):
         """首次运行（无历史）等满一个 interval —— 触发间隔不回归。"""
+        path = _make_runtime_db(
+            str(tmp_path / "runtime.db"), watermark_days_ago=None
+        )
+        monkeypatch.setattr(lt, "RUNTIME_DB_PATH", path)
+        lt._LAST_TICK_IN_PROCESS.clear()
         interval = INTERVAL_HOURS * 3600
+        assert lt.review_watermark_at("agent-a") is None
         assert lt.load_last_review_at("agent-a") is None
         assert lt.seconds_until_due("agent-a", interval) == pytest.approx(interval)
+        lt._LAST_TICK_IN_PROCESS.clear()
 
     def test_tick_is_persisted_to_db(self, runtime_db):
         """一轮跑完 → 时钟落库（DB 可查到，非仅内存）。"""
@@ -209,6 +238,7 @@ class TestReviewClock:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
             "SELECT event_type, profile_id, summary_json FROM learning_events"
+            " ORDER BY id DESC LIMIT 1"
         ).fetchone()
         conn.close()
         assert row["event_type"] == lt.REVIEW_CLOCK_EVENT
@@ -482,8 +512,8 @@ class TestAvgTurns:
         assert sp.avg_turns == pytest.approx(1.0)
 
     async def test_sessions_outside_window_are_excluded(self, tmp_path):
-        """窗口外（早于上次整理）的会话不计入 —— 与 total_sessions 同一窗口。"""
-        db = _make_runtime_db(str(tmp_path / "rt.db"), curator_log_days_ago=1)
+        """窗口外（早于复盘水位线）的会话不计入 —— 与 total_sessions 同一窗口。"""
+        db = _make_runtime_db(str(tmp_path / "rt.db"), watermark_days_ago=1)
         _add_session(db, "s-in", user_turns=4)
         _add_session(db, "s-old", user_turns=99,
                      created_at=datetime.now() - timedelta(days=3))

@@ -3,7 +3,9 @@
 Runs every LEARNING_INTERVAL_HOURS (default 6).  On each tick:
   -0. Wait until due — the clock is **persisted in the DB**, so a Gateway
       restart does NOT reset it to zero (see ``seconds_until_due``)
-  0. Check sessions table for new sessions since last review
+  0. Count **root** sessions created since the last review — the watermark is the
+      **same persisted review clock** the throttle uses (``review_watermark_at``);
+      no watermark yet ⇒ 0 (never a sliding "last 6 hours" window)
   0.5 Apply the **trigger criterion** — a review round only runs when there are
       at least ``NEW_SESSION_THRESHOLD`` (3) new sessions, and never more often
       than once per interval (6h).  Below the threshold ⇒ skip this tick without
@@ -13,7 +15,8 @@ Runs every LEARNING_INTERVAL_HOURS (default 6).  On each tick:
   3. Send bilingual summary to Feishu via adapter (only if substantive)
   3.5 Queue the **conclusion items** (contradiction / stale / suggestion) into the
       review-insight inbox — the agent itself reads them back into its context
-      (``gateway/review_insight_inbox.py`` ⇒ ``run_feishu`` 注入通道 ⇒ Top N)
+      (``gateway/review_insight_inbox.py`` ⇒ ``run_feishu`` 注入通道 ⇒ Top N).
+      **内容指纹去重**：同一结论（含已回注过的）不重复入队，日志记 ``duplicate``
   4. Leave an **outcome trace**: the tick row is amended with the outcome
       (``skipped`` / ``no-insight`` / ``insight`` / ``not-delivered``) and one
       human-readable line is printed — so「正常静默」与「有见解但没送出去」分得开
@@ -85,9 +88,14 @@ REVIEW_OUTCOMES: tuple[str, ...] = (
 _LAST_TICK_IN_PROCESS: dict[str, datetime] = {}
 
 
-def _runtime_connect() -> sqlite3.Connection:
-    """Open runtime.db with the repo's usual write-lock tolerance."""
-    conn = sqlite3.connect(RUNTIME_DB_PATH, timeout=30)
+def _runtime_connect(db_path: str = "") -> sqlite3.Connection:
+    """Open runtime.db with the repo's usual write-lock tolerance.
+
+    ``db_path`` 缺省 = 本模块的 ``RUNTIME_DB_PATH``；复盘器自带 ``runtime_db_path``，
+    由它显式传入 —— 水位线只有一处实现，库路径不在这里各读各的。
+    """
+    path = os.path.expanduser(db_path) if db_path else RUNTIME_DB_PATH
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     return conn
@@ -135,16 +143,26 @@ def _parse_tick_ts(value) -> Optional[datetime]:
         return None
 
 
-def load_last_review_at(profile_id: str) -> Optional[datetime]:
-    """上次复盘时间 · Last review time — 持久在 DB，**重启不重置**。
+def review_watermark_at(profile_id: str, *, db_path: str = "") -> Optional[datetime]:
+    """复盘水位线 · Review watermark — 「自上次复盘以来」的**唯一真源**。
 
-    Returns ``None`` when this profile has never been reviewed.
+    🔴 与节流时钟**同源**：同一条持久化复盘时钟（``learning_events`` 的
+    ``reflection_run`` / ``MAX(created_at)``）。旧实现把「上次复盘时间」读自
+    ``cron_run_log`` 里 ``sys-curator`` 的最后一次成功 —— 那是**旧 cron 回路的
+    遗迹**：新回路（进程内 6h 协程）从不写它，于是水位线冻在 2026-09-27 之后再
+    也不动 ⇒「新会话数」恒为同一个数、复盘与有没有新素材彻底脱钩（每 6h 必跑）。
+    **同一个事实只能有一个来源** —— 两套时钟漂移正是这次事故的成因。
+
+    纯 DB 读（不含进程内兜底），复盘器等「只信持久层」的调用方用这个；
+    循环内的到点/节流判定用 :func:`load_last_review_at`（含兜底）。
+
+    ``db_path`` 缺省 = 本模块的 ``RUNTIME_DB_PATH``。
     """
-    remembered = _LAST_TICK_IN_PROCESS.get(profile_id)
-    if not os.path.isfile(RUNTIME_DB_PATH):
-        return remembered
+    path = os.path.expanduser(db_path) if db_path else RUNTIME_DB_PATH
+    if not os.path.isfile(path):
+        return None
     try:
-        conn = _runtime_connect()
+        conn = _runtime_connect(path)
         try:
             _ensure_review_clock_schema(conn)
             row = conn.execute(
@@ -152,12 +170,21 @@ def load_last_review_at(profile_id: str) -> Optional[datetime]:
                 "WHERE event_type = ? AND profile_id = ?",
                 (REVIEW_CLOCK_EVENT, profile_id),
             ).fetchone()
-            stored = _parse_tick_ts(row["last"] if row else None)
+            return _parse_tick_ts(row["last"] if row else None)
         finally:
             conn.close()
     except Exception as exc:
-        logger.warning("Learning clock: load failed: %s", exc)
-        stored = None
+        logger.warning("Learning clock: watermark load failed: %s", exc)
+        return None
+
+
+def load_last_review_at(profile_id: str) -> Optional[datetime]:
+    """上次复盘时间 · Last review time — 持久在 DB，**重启不重置**。
+
+    Returns ``None`` when this profile has never been reviewed.
+    """
+    remembered = _LAST_TICK_IN_PROCESS.get(profile_id)
+    stored = review_watermark_at(profile_id)
     if stored and remembered:
         return max(stored, remembered)
     return stored or remembered
@@ -508,26 +535,24 @@ async def run_learning_loop(
 
             # 已到点 —— 先落库再干活：随后任何分支（含 continue/异常/进程退出）
             # 都让时钟从这里接着算，且下一步 delay 不会再算成 0（防空转）。
-            # ⚠️ 触发判定要用的「上次复盘时间」必须是**落库之前**的值：落库之后
-            # 距离变成 0，判定会永远命中节流（throttled）。
+            # ⚠️ 触发判定 + 会话计数要用的水位线必须是**落库之前**的值：落库之后
+            # 距离变成 0（判定会永远命中节流）、窗口变成空（新会话数永远 0）。
             last_review_at = load_last_review_at(profile_id)
             tick_row = record_review_tick(
                 profile_id, detail={"interval_hours": interval_hours}
             )
 
             # ── Step 0: New session detection ─────────
-            new_session_count = _count_new_sessions()
-            if new_session_count == 0:
-                logger.info("Learning loop: no new sessions, skipping")
-                # 留痕（跳过态）—— reason 复用判据的取值集合，不另立一套判据
-                trace_review_outcome(
-                    profile_id, outcome=OUTCOME_SKIPPED, row_id=tick_row,
-                    reason=TRIGGER_NO_SESSIONS, new_sessions=0,
-                    extra={"interval_hours": interval_hours},
-                )
-                continue  # skip this cycle entirely
+            # 水位线与节流时钟**同源**（`last_review_at` 就是那条持久化复盘时钟）：
+            # 旧实现读 cron_run_log.sys-curator —— 旧回路的遗迹，停摆后计数恒为同一个
+            # 数 ⇒「无新会话照跑」。口径见 `_count_new_sessions` 的文档。
+            new_session_count = _count_new_sessions(
+                profile_id, since=last_review_at
+            )
 
             # ── Step 0.5: 触发判据（有新会话 ≥ 阈值 且 距上次复盘 ≥ 一个 interval）
+            # 四条按序判定全部走**同一条**路径（含「无新会话」）—— 一个判据一处实现，
+            # 日志只有一种形态：`review skipped (<reason>)`。
             # 不满足 ⇒ 本轮**不跑、不发**：白跑一遍模型只在产出那条不变的统计行
             # 时才被发现（那是用户眼里的定时噪音），宁可不跑。
             # 时钟已在上面落库 ⇒ 跳过不会造成 delay=0 的空转热循环。
@@ -577,6 +602,10 @@ async def run_learning_loop(
                     skills_dir=skill_scan_dirs or skills_dir,
                     profile_id=profile_id,
                     runtime_db_path=RUNTIME_DB_PATH,
+                    # 🔴 会话窗口与触发判据**同一水位线**（落库之前的那一个）：
+                    # 复盘器若自己去读时钟，读到的会是本轮刚落的那条 tick ⇒ 窗口
+                    # 变成空、报告恒 0 会话。一个事实一个来源，值由调用方传进来。
+                    window_since=last_review_at,
                 )
                 curator_report = await curator.reflect()
             except Exception as exc:
@@ -668,13 +697,20 @@ async def run_learning_loop(
             # 旁路：写失败只记日志，绝不影响复盘与消息主链路。
             queued_id: Optional[int] = None
             conclusion_count = 0
+            duplicate_items = 0     # 与既有结论内容相同 ⇒ 本轮**不重复入队**的条数
             if store_insights:
                 _conclusions = review_conclusion_items(curator_report)
                 if _conclusions:
                     conclusion_count = len(_conclusions)
                     try:
-                        from shepherd.gateway.review_insight_inbox import deliver
+                        from shepherd.gateway.review_insight_inbox import (
+                            deliver,
+                            duplicate_count,
+                        )
 
+                        # 入队前先按内容指纹比对（与 deliver 同一判据）：去重要留痕，
+                        # 否则「这一批为什么没入队」在生产里查不出来。
+                        duplicate_items = duplicate_count(profile_id, _conclusions)
                         _queued = deliver(
                             profile_id,
                             _conclusions,
@@ -685,6 +721,15 @@ async def run_learning_loop(
                             logger.info(
                                 "Review conclusions queued: %d items (row=%s) profile=%s",
                                 len(_conclusions), _queued, profile_id,
+                            )
+                        elif duplicate_items:
+                            # print 级：本仓网关不调 logging.basicConfig，logger.* 在
+                            # 生产（journald）看不见；留痕靠这一行（同 trace_review_outcome）。
+                            print(
+                                f"🔁 [learning] 复盘结论去重 · duplicate — "
+                                f"{duplicate_items}/{len(_conclusions)} 条与既有结论"
+                                f"内容相同，不重复入队 profile={profile_id}",
+                                flush=True,
                             )
                     except Exception as exc:
                         logger.warning("Review conclusion queue failed: %s", exc)
@@ -720,7 +765,8 @@ async def run_learning_loop(
                     profile_id, outcome=OUTCOME_NO_INSIGHT, row_id=tick_row,
                     new_sessions=new_session_count, insights=0,
                     extra={"interval_hours": interval_hours,
-                           "stats": len(stat_parts)},
+                           "stats": len(stat_parts),
+                           "duplicates": duplicate_items},
                 )
             elif delivered:
                 trace_review_outcome(
@@ -729,7 +775,8 @@ async def run_learning_loop(
                     insights=len(insight_parts),
                     conclusions=conclusion_count, queued_id=queued_id,
                     extra={"interval_hours": interval_hours,
-                           "stats": len(stat_parts)},
+                           "stats": len(stat_parts),
+                           "duplicates": duplicate_items},
                 )
             else:
                 trace_review_outcome(
@@ -739,7 +786,8 @@ async def run_learning_loop(
                     insights=len(insight_parts),
                     conclusions=conclusion_count, queued_id=queued_id,
                     extra={"interval_hours": interval_hours,
-                           "stats": len(stat_parts)},
+                           "stats": len(stat_parts),
+                           "duplicates": duplicate_items},
                 )
 
         except asyncio.CancelledError:
@@ -751,43 +799,93 @@ async def run_learning_loop(
             await asyncio.sleep(60)
 
 
-def _count_new_sessions() -> int:
-    """Count sessions created since the last curator review completed.
+# ── 会话计数口径 · Session counting rule ────────────────────────────────
+# 「新会话」= 自**上次复盘以来**（水位线见 :func:`review_watermark_at`）新开的
+# **根会话**。两条排除项（口径写进 docs/design/learning-loop.md 6.1）：
+#   ① ``parent_session_id IS NULL`` —— 只数根会话：派生 / 续写会话是已有素材的
+#      分支，不是新素材；
+#   ② ``id NOT LIKE 'body:%'`` —— 执行体（刻印者 / 复盘者）自己的会话标识前缀
+#      （``process/execution_body.py::session_id_for``）。不排掉就会**自证循环**：
+#      复盘造会话 ⇒ 下一轮把自己算成新素材、越跑越勤。
+# 老库可能还没有血缘分栏（migrations/016 之前）⇒ 按该库实际有的列取舍，
+# **不炸、不编数**（见 :func:`session_count_clause`）。
+SESSION_WINDOW_EXCLUDES: tuple[str, ...] = (
+    "parent_session_id IS NULL",
+    "(root_session_id IS NULL OR root_session_id = id)",
+    "id NOT LIKE 'body:%'",
+)
 
-    Queries runtime.db sessions table and cron_run_log for the last
-    'sys-curator' job completion time. Falls back to last 6 hours
-    on first run when no cron_run_log record exists.
+#: 排除项依赖的列（缺哪一列就跳过哪一条）
+_SESSION_EXCLUDE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "parent_session_id IS NULL": ("parent_session_id",),
+    "(root_session_id IS NULL OR root_session_id = id)": ("root_session_id",),
+    "id NOT LIKE 'body:%'": (),
+}
+
+
+def session_count_clause(conn: sqlite3.Connection) -> str:
+    """把计数口径编译成 SQL 片段 · Compile the counting rule for this DB.
+
+    只保留该库**真有的列**支持的排除项：老 runtime.db（migrations/016 之前）
+    没有 ``root_session_id`` / ``parent_session_id`` ⇒ 少一条排除也不报错，
+    仍然排除执行体会话。复盘器（``learning_task`` 的会话窗口）与本函数同源，
+    两个「新会话数」不会各说各话。
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    return " AND ".join(
+        clause
+        for clause, needed in _SESSION_EXCLUDE_COLUMNS.items()
+        if all(col in cols for col in needed)
+    )
+
+
+def _count_new_sessions(
+    profile_id: str = "",
+    *,
+    since: Optional[datetime] = None,
+    db_path: str = "",
+) -> int:
+    """Count **root** sessions created since the persisted review watermark.
+
+    🔴 水位线 = :func:`review_watermark_at`（与节流时钟同源）。旧实现读
+    ``cron_run_log`` 里 ``sys-curator`` 的最后一次成功 —— 那是**旧 cron 回路的
+    遗迹**，旧回路停摆后水位线冻死 ⇒ 计数恒为同一个数（实测生产：恒 9），
+    于是「无新会话照跑」：判定 ① 永远通过，只剩 6h 节流生效。
+
+    计数口径见 :data:`SESSION_WINDOW_EXCLUDES`（只数根会话、排除执行体会话）——
+    否则复盘自己造出来的会话会把下一轮的计数撑大（自证循环）。
+
+    ``since=None``（首次运行 / 没有任何历史水位线）⇒ **静默返回 0**：
+    宁可这一轮不跑，也不用「最近 6 小时」这种**滑动窗口** —— 滑动窗口每轮都会
+    看见同一批会话 ⇒ 立刻复活同一个 bug。
 
     Returns:
         Number of new sessions (0 means no new sessions to review).
     """
-    if not os.path.isfile(RUNTIME_DB_PATH):
+    if since is None and profile_id:
+        since = review_watermark_at(profile_id, db_path=db_path)
+    if since is None:
+        logger.info(
+            "_count_new_sessions: no review watermark yet — no new sessions "
+            "(首次运行宁可静默，不用滑动窗口)"
+        )
+        return 0
+
+    path = os.path.expanduser(db_path) if db_path else RUNTIME_DB_PATH
+    if not os.path.isfile(path):
         logger.debug("runtime.db not found, assuming no new sessions")
         return 0
 
-    conn = sqlite3.connect(RUNTIME_DB_PATH)
+    conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     try:
-        # Find the last completed sys-curator review
-        last = conn.execute(
-            "SELECT completed_at FROM cron_run_log "
-            "WHERE job_id='sys-curator' AND status='ok' "
-            "ORDER BY completed_at DESC LIMIT 1"
+        clause = session_count_clause(conn)
+        sql = "SELECT COUNT(*) as cnt FROM sessions WHERE created_at > ?"
+        if clause:
+            sql += " AND " + clause
+        row = conn.execute(
+            sql, (since.strftime("%Y-%m-%d %H:%M:%S"),)
         ).fetchone()
-        since = last["completed_at"] if last else None
-
-        if since:
-            row = conn.execute(
-                "SELECT COUNT(*) as cnt FROM sessions WHERE created_at > ?",
-                (since,)
-            ).fetchone()
-        else:
-            # First run — no cron_run_log record yet, fallback to last 6 hours
-            row = conn.execute(
-                "SELECT COUNT(*) as cnt FROM sessions "
-                "WHERE created_at > datetime('now', '-6 hours', 'localtime')"
-            ).fetchone()
-
         return row["cnt"] if row else 0
     except Exception as exc:
         logger.warning("_count_new_sessions: query failed: %s", exc)

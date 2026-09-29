@@ -870,7 +870,12 @@ def _fmt(dt) -> str:
 
 
 def _make_runtime_db(path: str) -> str:
-    """最小 runtime.db：sessions / messages / cron_run_log（与生产同路径）。"""
+    """最小 runtime.db：sessions / messages / cron_run_log（与生产同路径）。
+
+    ⚠️ 那一行 ``cron_run_log.sys-curator`` 是**旧 cron 回路的遗迹**（生产里它停在
+    2026-09-27）—— 新回路的会话窗口取**持久化复盘时钟**（``learning_events``，
+    见 ``_seed_due_clock``），这一行刻意留着当反证：窗口若还从它取就会数错。
+    """
     conn = sqlite3.connect(path)
     conn.executescript(
         """
@@ -897,7 +902,7 @@ def _make_runtime_db(path: str) -> str:
         );
         """
     )
-    past = _fmt(datetime.now() - timedelta(days=7))  # 新会话窗口起点
+    past = _fmt(datetime.now() - timedelta(days=7))  # 旧 cron 回路的遗迹（非窗口起点）
     conn.execute(
         "INSERT INTO cron_run_log(job_id, status, started_at, completed_at)"
         " VALUES ('sys-curator', 'ok', ?, ?)",
