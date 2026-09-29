@@ -714,14 +714,18 @@ def _owner_trigger_for(actor) -> str:
 
 
 async def owner_handler(
-    action: str = "view",
+    owner_action: str = "view",
     story_id: str = "",
     new_owner: str = "",
 ) -> str:
     """查看 / 转让 Story 所有权 · Inspect or transfer Story ownership.
 
+    ⚠️ 内层参数名是 ``owner_action``（**不是** ``action``）：与工具级 ``action`` 同名不同义，
+    动作级策略层（工具 × 动作）必须能区分 ``owner.view``（读）与 ``owner.transfer``（写）。
+    若两者都叫 ``action``，策略只能「整条 owner 一起放行/拒绝」⇒ ``transfer`` 会被静默放行。
+
     Args:
-        action: ``view``（只读）| ``transfer``（转让，仅人类显式指定可生效）
+        owner_action: ``view``（只读）| ``transfer``（转让，仅人类显式指定可生效）
         story_id: 目标 Story ID（两个动作都必填）
         new_owner: 新所有者的 **本体 agent id**（仅 ``transfer`` 用；分身形态会被拒）
 
@@ -730,7 +734,7 @@ async def owner_handler(
     """
     from ..flow import story_owner as owner_model
 
-    act = action.lower().strip() or "view"
+    act = owner_action.lower().strip() or "view"
     sid = (story_id or "").strip()
 
     if act == "view":
@@ -744,7 +748,10 @@ async def owner_handler(
 
     if act != "transfer":
         return json.dumps({
-            "error": f"Unknown action: '{action}'. Must be 'view' or 'transfer'.",
+            "error": (
+                f"Unknown owner_action: '{owner_action}'."
+                " Must be 'view' or 'transfer'."
+            ),
         }, ensure_ascii=False)
 
     if not sid or not new_owner:
@@ -775,7 +782,7 @@ async def owner_handler(
 
 async def handler(
     action: str,
-    entity: str = "",
+    entity: str = "story",
     title: str = "",
     flow: str = "",
     content: str = "",
@@ -798,7 +805,7 @@ async def handler(
 
     Args:
         action: create | list | view | bind | flow_bind | owner
-        entity: create —— 'story' | 'phase' | 'task'
+        entity: create —— 'story'（默认）| 'phase' | 'task'（省略 = story）
         title: create —— 实体标题（entity='story' 时 = 需求一句话摘要）
         flow: create / flow_bind —— 流程名
         content: create —— 完整需求描述（仅 entity='story'）
@@ -835,7 +842,7 @@ async def handler(
         return await flow_bind_handler(story_id=story_id, flow=flow, reason=reason)
     if act == "owner":
         return await owner_handler(
-            action=owner_action, story_id=story_id, new_owner=new_owner,
+            owner_action=owner_action, story_id=story_id, new_owner=new_owner,
         )
 
     if not act:
@@ -880,9 +887,10 @@ STORY_TOOL_DEF: dict[str, Any] = {
                 "type": "string",
                 "enum": ["story", "phase", "task"],
                 "description": (
-                    "create 的实体类型：story → phase → task（按层级创建）· "
-                    "entity to create"
+                    "create 的实体类型：story（**省略时的默认值**）→ phase → task"
+                    "（按层级创建）· entity to create (default: story)"
                 ),
+                "default": "story",
             },
             "title": {
                 "type": "string",
