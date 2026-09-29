@@ -33,10 +33,11 @@
 17. [design/i18n.md](design/i18n.md) — 双语与本地化
 18. [design/configuration.md](design/configuration.md) — 配置与实例管理（五层配置 / 校验 / 预设）
 19. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
-20. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
-21. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
-22. [ADR.md](ADR.md) — 关键决策及其权衡
-23. [postmortem/](postmortem/) — 事故复盘与防复发
+20. [security/git-destructive-gate.md](security/git-destructive-gate.md) — 丢弃 / 销毁类 git 闸门（别把工作弄没）
+21. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
+22. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
+23. [ADR.md](ADR.md) — 关键决策及其权衡
+24. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -61,6 +62,7 @@
 | [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py` |
 | [design/ack-and-status.md](design/ack-and-status.md) | `src/shepherd/gateway/adapter_base.py`、`feishu_adapter.py`、`core.py`、`run_feishu.py`、`status.py` |
 | [security/self-guard.md](security/self-guard.md) | `src/shepherd/security/`、`src/shepherd/approval/` |
+| [security/git-destructive-gate.md](security/git-destructive-gate.md) | `src/shepherd/security/self_guard.py`、`src/shepherd/tools/terminal.py` |
 | [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/gateway/flute_adapter.py` |
 | [ADR.md](ADR.md) | 跨模块决策（全仓库） |

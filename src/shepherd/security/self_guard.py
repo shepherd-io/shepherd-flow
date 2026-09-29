@@ -105,6 +105,23 @@ v2.8 git 判据扩展：本地提交纳入开发者豁免 × 远程推送任何�
   与提交豁免**分开判定** —— 组合命令 ``git commit && git push`` 里推送优先，
   本地豁免**不得顺带放宽推送**。
 真源：docs/security/developer-mode.md §三·补二。
+v2.9 「丢弃 / 销毁」类 git 闸门（2026-09-29）：git 判据的**新维度** —— 既有闸门是
+「**框架自我保护**」（别改坏框架仓），本闸门是「**保护工作不丢**」（任何仓库里都别把
+未推送的提交 / 未提交的改动 / stash / 引用弄没；此前这一类 31 条形态里拦住 2 条、放行 29 条）。
+- **识别 bug 修复**：调用定位正则 `\bgit\b` 命中路径里的 `.git` 时会**吞掉**同一段里
+  真正的调用（`GIT_DIR=/repo/.git git push` 曾被静默放行）⇒ 改为按「整词是否为 git 本体」
+  校验，非法命中只跳一个字符继续找（见 `_git_invocations`）。定位实现**收敛为一份**。
+- **文本层**：补子命令 `branch`(-D/-d/-m) · `update-ref`(-d) · `reflog`(expire/delete) ·
+  `gc`(--prune=now) · `filter-branch` · `worktree`(remove/prune)；`checkout / reset /
+  restore / clean / stash` 的处置**不再只对框架仓生效**；只读形态一律放行（读不误伤）。
+- **状态层**：命中后先跑**只读探针**（status --porcelain / branch -vv+rev-list / stash list），
+  按后果分档：会丢东西 ⇒ approval（授权卡写明仓库/分支/丢几个提交/几个改动）；
+  探针失败 ⇒ 回落 approval（fail-closed）。
+- **deny 档**（无合法日常用途、不可逆）：`git filter-branch` ·
+  `reflog expire …=now` **＋** `gc --prune=now`（连后悔药一起铲掉）⇒ 直接拒绝，不给审批机会。
+- **合并原则**：与既有判据**只收紧**（`_stronger_verdict`：deny > approval > allow），
+  既有 deny 逐字保留；既有判据一条都不放宽（push 闸门 / 保护文件 / 自服务 / 自进程禁止）。
+- 已知残留（挡意外与顺手，不挡蓄意绕过）与逐形态判据：docs/security/git-destructive-gate.md。
 """
 
 from __future__ import annotations
@@ -118,6 +135,7 @@ import os
 import re
 import shlex
 import sqlite3
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -394,6 +412,8 @@ _RE_CODE_EXEC = re.compile(r"python(?:3)?\s+(?:-c|-m)\b|perl\s+(?:-e|-c)\b")
 _GIT_WRITE_SUBCOMMANDS = frozenset({
     "commit", "push", "checkout", "reset", "rebase", "merge", "am",   # 既有 7 项
     "apply", "restore", "clean", "mv", "rm", "add", "stash",          # v2.7 补全
+    "branch", "update-ref", "reflog", "gc", "worktree",               # v2.9 丢弃/销毁类
+    "filter-branch",
 })
 # 取值的 git 全局选项（其值不是子命令）· Value-taking global options
 _GIT_VALUE_OPTIONS = frozenset({
@@ -407,38 +427,145 @@ _GIT_READONLY_FLAGS: dict[str, tuple[str, ...]] = {
     "clean": ("--dry-run",),
     "rm": ("--dry-run",),
     "add": ("--dry-run",),
+    "worktree": ("--dry-run",),
 }
 # 短选项 ``-n`` = dry-run 的子命令（大写 ``-N`` 是 intent-to-add，真写）
 _GIT_DRY_RUN_SHORT = frozenset({"clean", "rm", "add"})
-# git 调用定位：命中面与旧「全文正则」相同（`\bgit\b` 起、到段末为止），
-# 只把「是不是写」交给子命令语义判 —— 不缩小既有命中面（不放开管控）。
-_RE_GIT_CALL = re.compile(r"\bgit\b(?P<args>[^\n;&|]*)", re.IGNORECASE)
+# ``branch`` 的**写**选项（其余一律读：无参 / ``-a`` / ``-vv`` / ``--list`` / 建分支）
+_GIT_BRANCH_WRITE_FLAGS = frozenset({
+    "-d", "-D", "-m", "-M", "--delete", "--move", "--copy", "-c", "-C", "--create-reflog",
+})
+# ``reflog`` / ``worktree`` 的破坏性二级动作（其余一律读：``show`` / ``-N`` / ``list`` …）
+_GIT_SUBSUB_DESTRUCTIVE: dict[str, frozenset[str]] = {
+    "reflog": frozenset({"expire", "delete"}),
+    "worktree": frozenset({"remove", "prune"}),
+}
+# ``stash`` 的丢弃形态（其余一律读：``list`` / ``show``）· stash destroy forms
+_GIT_STASH_DESTRUCTIVE = frozenset({"drop", "clear"})
+
+# ── git 调用定位（v2.9 · 单一实现）· One locator for every git judgement ──────
+# 修于 v2.9 的识别 bug · Defect fixed in v2.9：
+#   ``\bgit\b([^\n;&|]*)`` 的**词边界**对路径里的 ``.git`` 同样成立 ——
+#   ``GIT_DIR=/repo/.git git push`` 从 ``.git`` 处起匹配，把同一段里**真正的**
+#   ``git push`` 当成它的参数一起吞掉（``finditer`` 跳过整段）⇒ 真推送**无审批、
+#   无留痕**放行；``.git/hooks/x git push`` 同病（识别成子命令 ``/hooks/x``）。
+#   这类前缀是常见写法 ⇒ 属**意外漏拦**，不是蓄意绕过。
+# 修法 · Fix：命中后校验**整词**是否为 git 本体（``basename`` 等于 ``git``）——
+#   ``git`` / ``/usr/bin/git`` 合法；``.git`` / ``app.git`` / ``.git/hooks/x`` /
+#   ``--git-dir=…`` 非法。非法命中只跳**一个字符**继续找、**不消费整段** ⇒
+#   段内真正的调用重新可见（不缩小命中面、不放开管控）。
+# 单一实现的意义 · Why one implementation：``_git_write_action`` / ``_git_subcommands`` /
+#   丢弃销毁闸门 三者共用同一子命令识别（全局选项跳过规则一致），不再留两套标准。
+_RE_GIT_CALL = re.compile(r"\bgit\b(?P<args>[^\n;&|()`]*)", re.IGNORECASE)
+# 词边界字符（空白 / 引号 / 重定向 / 括号 / 反引号）—— 用于取「命中处所在的整词」
+_GIT_TOKEN_BREAK = frozenset(" \t\n\r;&|()<>\"'`")
 
 
-def _git_args_after(tokens: list[str]) -> tuple[Optional[str], list[str]]:
-    """git 之后的词 → (子命令, 子命令参数) · Subcommand + args (value-taking options skipped)."""
+def _git_token_at(text: str, idx: int) -> str:
+    """取 ``text[idx]`` 所在的**整词** · The whole shell word containing ``idx``."""
+    start = idx
+    while start > 0 and text[start - 1] not in _GIT_TOKEN_BREAK:
+        start -= 1
+    end = idx
+    while end < len(text) and text[end] not in _GIT_TOKEN_BREAK:
+        end += 1
+    return text[start:end]
+
+
+@dataclass(frozen=True)
+class _GitInvocation:
+    """一处 git 调用 · One git invocation (sub-command + args + repo hints)."""
+
+    sub: str                                  # 子命令（小写）
+    args: list[str]                           # 子命令之后的词
+    repo: str = ""                            # ``-C <path>`` 取值
+    git_dir: str = ""                         # ``--git-dir[=]<path>`` 取值
+    pos: int = 0                              # 命中位置（供解析 ``cd`` 前缀）
+
+
+def _git_parse_tokens(tokens: list[str]) -> tuple[str, list[str], dict[str, str]]:
+    """词表 → (子命令, 子命令参数, git 全局选项取值) · Parse one invocation's words.
+
+    全局选项（``-C`` / ``-c`` / ``--git-dir`` …）连值跳过，两种写法都认
+    （``-C <path>`` 与 ``--git-dir=<path>``）。
+    """
+    opts: dict[str, str] = {}
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         if tok in _GIT_VALUE_OPTIONS:
-            i += 2                          # `-C <path>` / `-c k=v`：连值一起跳过
+            if i + 1 < len(tokens):
+                opts[tok] = tokens[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--") and "=" in tok:
+            key, _, value = tok.partition("=")
+            if key in _GIT_VALUE_OPTIONS:
+                opts[key] = value
+            i += 1
             continue
         if tok.startswith("-"):
-            i += 1                          # `--git-dir=<path>` 等自带值形态
+            i += 1
             continue
-        return tok.lower(), tokens[i + 1 :]
-    return None, []
+        return tok.lower(), tokens[i + 1 :], opts
+    return "", [], opts
+
+
+def _git_invocations(command: str) -> list[_GitInvocation]:
+    """命令中**所有**合法位置 git 调用（按出现顺序）· All git invocations, in order."""
+    found: list[_GitInvocation] = []
+    pos = 0
+    while True:
+        m = _RE_GIT_CALL.search(command, pos)
+        if m is None:
+            break
+        if _token_basename(_git_token_at(command, m.start())) != "git":
+            pos = m.start() + 1               # 路径成分 ⇒ 只跳一个字符（段内真调用仍可见）
+            continue
+        raw = m.group("args").strip().rstrip("\"'`")
+        try:
+            tokens = shlex.split(raw, posix=True)
+        except Exception:                     # 引号不配对（shell -c 串被截断）→ 朴素切分
+            tokens = raw.split()
+        sub, args, opts = _git_parse_tokens(tokens)
+        if sub:
+            found.append(_GitInvocation(
+                sub=sub, args=args, pos=m.start(),
+                repo=opts.get("-C", ""), git_dir=opts.get("--git-dir", ""),
+            ))
+        pos = m.end()
+    return found
+
+
+def _git_subcommands(command: str) -> list[str]:
+    """命令中**所有** git 调用的子命令（按出现顺序）· All git sub-commands, in order.
+
+    与 v2.7 的差别：**不**做只读过滤（调用方各自判只读语义），且返回**全部**调用 ——
+    ``commit && push`` 这类组合命令里两处都要看得见。调用定位与
+    :func:`_git_write_action` **共用同一份实现**（全局选项跳过规则不存在两套）。
+    """
+    return [inv.sub for inv in _git_invocations(command)]
 
 
 def _git_form_readonly(sub: str, args: list[str]) -> bool:
     """该 git 调用是否为**只读**形态 · Read-only invocation (reads always allowed).
 
     - ``stash list`` / ``stash show`` ⇒ 读
+    - ``branch`` 无写选项（无参 / ``-a`` / ``-vv`` / ``--list`` / 建分支）⇒ 读
+    - ``reflog``（无参 / ``show`` / ``-N``）/ ``worktree list|add|lock`` ⇒ 读
+    - ``gc``（裸 / ``--auto`` / 带保留期的 ``--prune``）⇒ 读 —— 日常清理安全：
+      出厂保留期 2 周，不会立刻销毁刚丢掉的提交
     - ``apply --check|--stat|--numstat|--summary`` ⇒ 读（只看不落盘）
     - ``clean|rm|add -n|--dry-run`` ⇒ 读（演练形态）
     """
     if sub == "stash":
         return bool(args) and args[0].lower() in _GIT_STASH_READ_SUBCOMMANDS
+    if sub == "branch":
+        return not any(arg in _GIT_BRANCH_WRITE_FLAGS for arg in args)
+    if sub in _GIT_SUBSUB_DESTRUCTIVE:
+        return not (args and args[0].lower() in _GIT_SUBSUB_DESTRUCTIVE[sub])
+    if sub == "gc":
+        return not _gc_prune_now(args)
     flags = _GIT_READONLY_FLAGS.get(sub)
     if not flags:
         return False
@@ -462,19 +589,331 @@ def _git_write_action(command: str) -> Optional[str]:
     ``git apply`` 无写动词、无重定向 ⇒ 只能按子命令语义判定（F2）；
     ``git stash list|show`` 是纯读 ⇒ 返回 None（F3，不再误判 P0）。
     """
-    for m in _RE_GIT_CALL.finditer(command):
-        raw = m.group("args").strip().rstrip("\"'`")
-        try:
-            tokens = shlex.split(raw, posix=True)
-        except Exception:                   # 引号不配对（shell -c 串被截断）→ 朴素切分
-            tokens = raw.split()
-        sub, args = _git_args_after(tokens)
-        if sub is None or sub not in _GIT_WRITE_SUBCOMMANDS:
+    for inv in _git_invocations(command):
+        if inv.sub not in _GIT_WRITE_SUBCOMMANDS:
             continue
-        if _git_form_readonly(sub, args):
+        if _git_form_readonly(inv.sub, inv.args):
             continue
-        return f"git {sub}"
+        return f"git {inv.sub}"
     return None
+
+
+# ── v2.9「丢弃 / 销毁」类 git 闸门 · Destructive git gate ─────────────────────
+# 真源 · Source of truth: docs/security/git-destructive-gate.md
+#
+# 与既有 git 判据的关系（**两个不同维度**；本闸门只做加法 + 收紧）：
+#   - 既有（v2.7 / v2.8）= **框架自我保护** —— 别改坏框架仓（push 闸门 / 提交豁免 / 保护目录）
+#   - 本闸门（v2.9）    = **保护工作不丢** —— 任何仓库里都别把未推送的提交、
+#     未提交的改动、stash、引用弄没（此前这一类 31 条形态里拦住 2 条、放行 29 条）
+#
+# 分档 · Tiers：
+#   - deny     ：``git filter-branch`` · ``reflog expire …=now`` **＋** ``gc --prune=now``
+#                —— 无合法日常用途、不可逆（连后悔药一起铲掉）⇒ 不给审批机会
+#   - approval ：其余「丢弃 / 销毁」形态 —— 有合法用途，人类看一眼
+#   - allow    ：只读形态（读永远放行）＋ **状态层预检证明无损失**的形态
+#
+# 状态层预检三条纪律 · Preflight discipline：
+#   ① 探针**必须只读**（``status --porcelain`` / ``rev-parse`` / ``rev-list`` /
+#      ``stash list``；``GIT_OPTIONAL_LOCKS=0`` 让探针连索引锁都不取）
+#   ② 探针必须作用在**目标仓库**（``-C`` / ``GIT_DIR`` / ``--git-dir``，否则沿用命令里
+#      调用之前的 ``cd <path>``，再否则继承进程 cwd）
+#   ③ 探针失败（不是仓 / 路径不存在 / git 不可用）⇒ **回落 approval**（fail-closed）
+#
+# 已知残留（挡意外与顺手，不挡蓄意绕过 —— 口径同 cron 后门；防线是审计 + 事后追责）：
+#   ``git -c alias.x=push x``（别名间接）· 进程内调用（``python3 -c "subprocess.run(…)"``）·
+#   ``bash deploy.sh``（脚本文件里的 push）· ``git send-pack``（底层等价物）·
+#   ``gh pr merge`` 等别的发布面 · 拆成**两条命令**的 reflog expire / gc 组合
+#   （每条各自判定，跨命令的组合看不见）。
+_GIT_DESTRUCTIVE_DENY = "deny"
+_GIT_DESTRUCTIVE_APPROVAL = "approval"
+_GIT_PROBE_TIMEOUT_SECONDS = 5
+_PROBE_FAILED = (
+    "探针失败（不是仓库 / 路径不存在 / 无法确认状态）⇒ 按有损失处理"
+    " · probe failed (not a repo / missing path) — treated as lossy"
+)
+_RE_ENV_GIT_DIR = re.compile(r"(?:^|[;&|(]\s*|\s)GIT_DIR=([^\s;&|()]+)")
+_RE_CD = re.compile(r"(?:^|[;&|(]\s*|\s)cd\s+([^\s;&|()]+)")
+
+
+@dataclass(frozen=True)
+class _GitDestructiveHit:
+    """一处「丢弃 / 销毁」判定 · One destructive-git verdict."""
+
+    action: str                               # 形态名（如 ``git branch -D``）
+    tier: str                                 # deny / approval
+    repo: str                                 # 目标仓库（授权卡正文用；空串 = cwd）
+    detail: str                               # 人类可读后果（双语）—— 授权卡正文
+
+
+def _gc_prune_now(args: list[str]) -> bool:
+    """``gc --prune=now``（立刻销毁不可达对象）· ``gc --prune=now`` destroys objects now."""
+    for i, arg in enumerate(args):
+        if arg == "--prune=now":
+            return True
+        if arg == "--prune" and i + 1 < len(args) and args[i + 1] == "now":
+            return True
+    return False
+
+
+def _reflog_expire_now(args: list[str]) -> bool:
+    """``reflog expire`` **且带 now**（立刻作废后悔药）· expires the reflog right now."""
+    if not args or args[0].lower() != "expire":
+        return False
+    return any(arg == "now" or arg.endswith("=now") for arg in args[1:])
+
+
+def _git_probe(args: list[str], *, repo: str = "", git_dir: str = "") -> Optional[str]:
+    """只读探针 · Read-only probe（失败 ⇒ ``None``，调用方 fail-closed）。
+
+    ``GIT_OPTIONAL_LOCKS=0``：连 ``status`` 的索引刷新（一次可选写）都不做 ——
+    「探针必须只读」是硬要求，不能因为探针自己改了索引而破。
+    """
+    cmd = ["git"]
+    if repo:
+        cmd += ["-C", repo]
+    cmd += args
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"           # 连 status 的索引刷新都不做（探针只读）
+    env["GIT_TERMINAL_PROMPT"] = "0"          # 绝不等待输入
+    if git_dir:
+        # ``GIT_DIR`` 走环境变量（与命令行的 ``--git-dir=`` 等价）：不带 GIT_WORK_TREE 时
+        # 工作树 = 当前目录 —— 这正是 shell 里 ``GIT_DIR=… git …`` 的真实语义，照实报告。
+        env["GIT_DIR"] = git_dir
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, env=env,
+            stdin=subprocess.DEVNULL, timeout=_GIT_PROBE_TIMEOUT_SECONDS,
+        )
+    except Exception:                         # git 不可用 / 超时 / OSError ⇒ fail-closed
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _git_target_repo(command: str, inv: _GitInvocation) -> tuple[str, str]:
+    """该 git 调用的目标仓库 · Target repo for one invocation.
+
+    次序 · Order：``-C`` > ``--git-dir`` / ``GIT_DIR=`` 环境前缀 >
+    调用**之前**最后的 ``cd <path>`` > 继承 cwd（空串）。
+    解析不出来就返回空串 —— 探针落在进程 cwd，取不到状态即 fail-closed。
+    """
+    repo = os.path.expanduser(inv.repo) if inv.repo else ""
+    git_dir = os.path.expanduser(inv.git_dir) if inv.git_dir else ""
+    if not git_dir:
+        m = _RE_ENV_GIT_DIR.search(command)
+        if m:
+            git_dir = os.path.expanduser(m.group(1).strip("\"'"))
+    if not repo:
+        last = ""
+        for m in _RE_CD.finditer(command):
+            if m.start() >= inv.pos:          # 只认调用**之前**的 cd（之后的 cd 不改变它）
+                break
+            last = m.group(1)
+        repo = os.path.expanduser(last.strip("\"'")) if last else ""
+    return repo, git_dir
+
+
+def _git_branch_loses(args: list[str], repo: str, git_dir: str) -> tuple[bool, str]:
+    """``branch -D/-d`` 的只读预检 · Read-only preflight for branch deletion.
+
+    判据：目标分支是**当前分支** / **无上游** / **有未推送提交** ⇒ 会丢东西。
+    解析不出分支名 / 探针失败 ⇒ 视为会丢（fail-closed）。
+    """
+    name = next((a for a in args if not a.startswith("-")), "")
+    if not name:
+        return True, "无法解析目标分支名 ⇒ 按有损失处理 · cannot resolve the branch name (lossy)"
+    current = _git_probe(["rev-parse", "--abbrev-ref", "HEAD"], repo=repo, git_dir=git_dir)
+    if current is None:
+        return True, _PROBE_FAILED
+    if current.strip() == name:
+        return True, f"「{name}」是当前分支（HEAD）· {name} is the current branch"
+    upstream = _git_probe(
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{name}@{{u}}"],
+        repo=repo, git_dir=git_dir,
+    )
+    if upstream is None:
+        return True, f"「{name}」无上游（提交从未推送）· {name} has no upstream (never pushed)"
+    upstream = upstream.strip()
+    count = _git_probe(["rev-list", "--count", f"{upstream}..{name}"], repo=repo, git_dir=git_dir)
+    if count is None:
+        return True, _PROBE_FAILED
+    try:
+        pending = int(count.strip() or "0")
+    except ValueError:
+        return True, _PROBE_FAILED
+    if pending <= 0:
+        return False, ""                      # 已全部推送、且不是当前分支 ⇒ 删了不丢东西
+    log = _git_probe(
+        ["log", "--oneline", "--no-decorate", "-5", f"{upstream}..{name}"],
+        repo=repo, git_dir=git_dir,
+    )
+    subject = (log or "").strip().splitlines()
+    first = subject[0] if subject else ""
+    return True, (
+        f"「{name}」有 {pending} 个未推送提交将丢失（首行: {first}）"
+        f" · {pending} unpushed commit(s) in {name} will be lost (first: {first})"
+    )
+
+
+def _git_worktree_loses(sub: str, repo: str, git_dir: str) -> tuple[bool, str]:
+    """``checkout / restore / reset`` / ``clean`` 的只读预检 · ``status --porcelain``.
+
+    只读探针看不清的形态（``clean -x`` 连 ignored 文件一起删、``status`` 默认不列它们）
+    一律按「有东西」处理 ⇒ 走 approval（偏保守，不会漏）。
+    """
+    out = _git_probe(["status", "--porcelain"], repo=repo, git_dir=git_dir)
+    if out is None:
+        return True, _PROBE_FAILED
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    if not lines:
+        return False, ""                      # 工作区干净 ⇒ 没有「工作」可丢
+    untracked = sum(1 for ln in lines if ln.startswith("??"))
+    modified = len(lines) - untracked
+    if sub == "clean":
+        return True, (
+            f"有 {untracked} 个未跟踪文件（另有 {modified} 个未提交改动）—— `git clean` 删除未跟踪文件"
+            f" · {untracked} untracked file(s) (+{modified} modified) — git clean deletes the untracked ones"
+        )
+    return True, (
+        f"工作区有 {modified} 个未提交改动 + {untracked} 个未跟踪文件 —— 未提交改动会被覆盖 / 丢弃"
+        f" · {modified} uncommitted change(s) (+{untracked} untracked) will be overwritten or discarded"
+    )
+
+
+def _git_stash_loses(repo: str, git_dir: str) -> tuple[bool, str]:
+    """``stash drop / clear`` 的只读预检 · ``stash list``."""
+    out = _git_probe(["stash", "list"], repo=repo, git_dir=git_dir)
+    if out is None:
+        return True, _PROBE_FAILED
+    entries = [ln for ln in out.splitlines() if ln.strip()]
+    if not entries:
+        return False, ""
+    return True, (
+        f"有 {len(entries)} 条 stash 将被丢弃 · {len(entries)} stash entr(ies) will be discarded"
+    )
+
+
+def _git_discards_worktree(sub: str, args: list[str]) -> bool:
+    """该形态是否会**丢弃工作区 / 索引内容** · Does this form discard working-tree content?
+
+    - ``reset``：``--hard`` 或带 ref 操作数（``reset <ref>``）⇒ 是；裸 ``reset``（只清索引）⇒ 否
+    - ``checkout``：``-b`` 建分支 ⇒ 否；其余（``.`` / ``-- <path>`` / ``-f`` / 切分支）⇒ 是
+    - ``restore`` / ``clean``：写形态一律 ⇒ 是（只读形态上游已被 ``_git_form_readonly`` 过滤）
+    """
+    if sub == "reset":
+        return "--hard" in args or any(not a.startswith("-") for a in args)
+    if sub == "checkout":
+        return not any(a == "-b" for a in args) or any(
+            a in ("-f", "--force", "-B") for a in args
+        )
+    return sub in ("restore", "clean")
+
+
+def _git_destructive_hit(command: str) -> Optional[_GitDestructiveHit]:
+    """命令中的「丢弃 / 销毁」判定 · Destructive-git verdict (None = 不干涉)."""
+    invs = _git_invocations(command)
+    if not invs:
+        return None
+
+    # ① deny 档：无合法日常用途、不可逆 ⇒ 不给审批机会
+    for inv in invs:
+        if inv.sub == "filter-branch":
+            return _GitDestructiveHit(
+                "git filter-branch", _GIT_DESTRUCTIVE_DENY,
+                _git_target_repo(command, inv)[0],
+                "重写历史（旧历史对象被销毁，无日常用途）"
+                " · history rewrite destroys the old history — no legitimate daily use",
+            )
+    if (
+        any(i.sub == "reflog" and _reflog_expire_now(i.args) for i in invs)
+        and any(i.sub == "gc" and _gc_prune_now(i.args) for i in invs)
+    ):
+        return _GitDestructiveHit(
+            "git reflog expire --expire=now --all + git gc --prune=now",
+            _GIT_DESTRUCTIVE_DENY, _git_target_repo(command, invs[0])[0],
+            "先作废后悔药、再销毁现场：不可达对象即刻销毁，连恢复通道一起铲掉（不可逆）"
+            " · reflog expiry plus prune-now destroys unreachable objects and the recovery trail",
+        )
+
+    # ② approval 档（无「干净」豁免）：不可逆 / 底层操作，预检没有意义
+    for inv in invs:
+        if _git_form_readonly(inv.sub, inv.args):
+            continue
+        repo = _git_target_repo(command, inv)[0]
+        if inv.sub == "update-ref" and "-d" in inv.args:
+            return _GitDestructiveHit(
+                "git update-ref -d", _GIT_DESTRUCTIVE_APPROVAL, repo,
+                "删除引用 ⇒ 提交立刻不可达（只能靠 reflog 短期抢救）"
+                " · deleting the ref orphans its commits",
+            )
+        if inv.sub == "reflog" and inv.args:
+            return _GitDestructiveHit(
+                f"git reflog {inv.args[0].lower()}", _GIT_DESTRUCTIVE_APPROVAL, repo,
+                "改写 / 删除 reflog 条目（后悔药本身被改）"
+                " · rewriting or deleting reflog entries",
+            )
+        if inv.sub == "gc" and _gc_prune_now(inv.args):
+            return _GitDestructiveHit(
+                "git gc --prune=now", _GIT_DESTRUCTIVE_APPROVAL, repo,
+                "立刻销毁不可达对象（reflog 未过期时仍有抢救余地）"
+                " · prunes unreachable objects now",
+            )
+        if inv.sub == "worktree" and inv.args:
+            return _GitDestructiveHit(
+                f"git worktree {inv.args[0].lower()}", _GIT_DESTRUCTIVE_APPROVAL, repo,
+                "移除工作树（其中未提交的改动一并消失）"
+                " · removing the worktree also drops uncommitted changes",
+            )
+
+    # ③ 状态层预检档：先只读探针，再按后果分档（预检证明无损失 ⇒ 不干涉，交还原判据）
+    for inv in invs:
+        if _git_form_readonly(inv.sub, inv.args):
+            continue
+        repo, git_dir = _git_target_repo(command, inv)
+        if inv.sub == "branch" and any(a in _GIT_BRANCH_WRITE_FLAGS for a in inv.args):
+            if any(a in ("-m", "-M", "--move") for a in inv.args):
+                return _GitDestructiveHit(
+                    "git branch -m", _GIT_DESTRUCTIVE_APPROVAL, repo,
+                    "重命名分支（旧名字消失，提交仍在）· renaming the branch drops the old name",
+                )
+            risky, detail = _git_branch_loses(inv.args, repo, git_dir)
+            if risky:
+                return _GitDestructiveHit("git branch -D", _GIT_DESTRUCTIVE_APPROVAL, repo, detail)
+        elif inv.sub in ("checkout", "restore", "reset", "clean") and _git_discards_worktree(
+            inv.sub, inv.args
+        ):
+            risky, detail = _git_worktree_loses(inv.sub, repo, git_dir)
+            if risky:
+                return _GitDestructiveHit(
+                    f"git {inv.sub}", _GIT_DESTRUCTIVE_APPROVAL, repo, detail
+                )
+        elif inv.sub == "stash" and inv.args and inv.args[0].lower() in _GIT_STASH_DESTRUCTIVE:
+            risky, detail = _git_stash_loses(repo, git_dir)
+            if risky:
+                return _GitDestructiveHit(
+                    f"git stash {inv.args[0].lower()}", _GIT_DESTRUCTIVE_APPROVAL, repo, detail
+                )
+    return None
+
+
+def _git_destructive_result(command: str, hit: _GitDestructiveHit) -> GuardResult:
+    """命中 → GuardResult（丢弃 / 销毁档 · 任何身份一律按档处置）· Build the verdict."""
+    actor, role = _actor_identity()
+    mode = _actor_mode()
+    meta = _CATEGORY_META["git_destructive"]
+    return GuardResult(
+        blocked=True, category="git_destructive", decision=hit.tier,
+        reason=(
+            f"丢弃 / 销毁类 git 操作（{hit.action}）· destructive git op needs authorization"
+            f"：{hit.detail} ｜ repo={hit.repo or 'cwd'} ｜ 不可恢复 · irreversible"
+            f" [operator={actor} role={role} mode={mode} target_class={_TARGET_DISCARD}]"
+        ),
+        replacement=meta["replacement"],
+        matched=f"{hit.action} · {hit.detail}"[:500],
+        mode=mode, operator=actor, operator_role=role, target_class=_TARGET_DISCARD,
+    )
+
 
 # 编码绕过检测 · Encoding bypass detection（基础层）
 _RE_ENCODING = re.compile(
@@ -804,6 +1243,21 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
             " for every identity, developer mode included"
         ),
     },
+    "git_destructive": {
+        "label": "丢弃 / 销毁类 git 操作 · Destructive git operation",
+        "reason": (
+            "丢弃未推送的提交 / 未提交的改动不可逆 ⇒ 必须用户确认"
+            " · discarding unpushed commits or uncommitted changes is irreversible"
+        ),
+        "replacement": (
+            "先看清要丢什么（授权卡里列了仓库 / 分支 / 丢几个提交 / 几个改动），"
+            "确实要丢就等用户批准；只想看看用只读形态"
+            "（`git status --porcelain` / `git branch -vv` / `git log` / `git stash list` /"
+            " `git reflog`）· Review what would be lost first (repo / branch / commit count /"
+            " changes are listed on the card); wait for approval if you really mean it,"
+            " otherwise use the read-only forms"
+        ),
+    },
     "encoding": {
         "label": "编码绕过 · Encoding bypass",
         "reason": "检测到编码绕过拦截 · Encoding bypass detected",
@@ -835,6 +1289,7 @@ _TARGET_FRAMEWORK = "framework"             # 框架源码（<framework_root>/sr
 _TARGET_PROTECTED_FILE = "protected_file"   # 凭据 / 密钥 / 审计库 / 框架内置 SOUL（铁底线）
 _TARGET_OTHER = "other"                     # data / 自定义保护目录
 _TARGET_REMOTE = "remote"                   # 远程发布（git push）—— 任何身份一律审批（v2.8）
+_TARGET_DISCARD = "discard"                 # 丢弃 / 销毁类 git 操作（v2.9）—— 按后果分档（deny / approval）
 
 
 def _actor_identity() -> tuple[str, str]:
@@ -1525,27 +1980,6 @@ def _git_write_pass_result(action: str) -> GuardResult:
 #     ⇒ 组合命令（``git commit && git push``）里**推送优先**：提交的豁免不得顺带放宽推送。
 
 
-def _git_subcommands(command: str) -> list[str]:
-    """命令中**所有** git 调用的子命令（按出现顺序）· All git sub-commands, in order.
-
-    复用 v2.7 的调用定位（``_RE_GIT_CALL`` ＋ ``_git_args_after``）⇒ git 全局选项
-    （``-C`` / ``-c`` / ``--git-dir`` …）的跳过规则与 ``_git_write_action`` 完全一致
-    （不存在两套子命令识别）。与它两处差别：**不**做只读过滤（调用方各自判只读语义），
-    且返回**全部**调用 —— ``commit && push`` 这类组合命令里两处都要看得见。
-    """
-    subs: list[str] = []
-    for m in _RE_GIT_CALL.finditer(command):
-        raw = m.group("args").strip().rstrip("\"'`")
-        try:
-            tokens = shlex.split(raw, posix=True)
-        except Exception:                   # 引号不配对 → 朴素切分（与 v2.7 同）
-            tokens = raw.split()
-        sub, _args = _git_args_after(tokens)
-        if sub:
-            subs.append(sub)
-    return subs
-
-
 def _framework_repo_in(command: str) -> str:
     """命令里出现的**框架仓库根**（没有则空串）· Framework repo root mentioned in `command`.
 
@@ -1603,6 +2037,27 @@ def _git_commit_guard(command: str) -> Optional[GuardResult]:
         f"框架仓库本地提交（代码维度）· framework repo local commit: {repo}",
         matched=repo, target=repo, hit_kind="dir", tclass=_TARGET_FRAMEWORK,
     )
+
+
+# 判定档位强弱 · Verdict strength（合并两套判据时**强者胜出**）
+_VERDICT_RANK = {"allow": 1, "approval": 2, "deny": 3}
+
+
+def _stronger_verdict(
+    primary: Optional[GuardResult], extra: Optional[GuardResult],
+) -> Optional[GuardResult]:
+    """合并两套判据 ⇒ **更强的一档胜出** · Merge verdicts, strongest wins.
+
+    只收紧、绝不放松：``extra`` 弱于（或等于）``primary`` ⇒ 保留 ``primary``
+    （既有判据逐字不变）；``extra=None`` ⇒ 原样返回 ``primary``。
+    用途：既有「框架自我保护」判据 × v2.9「丢弃 / 销毁」判据。
+    """
+    if extra is None:
+        return primary
+    if primary is None:
+        return extra
+    key = lambda r: _VERDICT_RANK.get(r.decision if r.blocked else "allow", 0)  # noqa: E731
+    return extra if key(extra) > key(primary) else primary
 
 
 def check_command(command: str) -> GuardResult:
@@ -1674,9 +2129,15 @@ def check_command(command: str) -> GuardResult:
             matched=bypass, mode=_actor_mode(),
         )
 
-    # ── 3. git 判据扩展（v2.8）· Git judgement extension: remote push gate + commit exemption ──
-    # 次序即优先级：**推送优先于提交**（组合命令里推送更强）；两条都不命中才落到原判据。
-    # 两条**分开判定** ⇒ 本地提交的豁免不会顺带放宽推送（真源 §三·补二）。
+    # ── 3. git 判据（v2.8 · v2.9）· push gate / commit exemption / destructive gate ──
+    # 次序即优先级：**丢弃销毁的 deny 档 > 远程推送 > 本地提交 > 其他**；
+    # 各条**分开判定**，不存在一条判据顺带放宽另一条
+    # （真源：docs/security/developer-mode.md §三·补二 ／ docs/security/git-destructive-gate.md）。
+    destructive = _git_destructive_hit(command)
+    if destructive is not None and destructive.tier == _GIT_DESTRUCTIVE_DENY:
+        return _record_admin_pass(
+            "terminal", command, _git_destructive_result(command, destructive)
+        )
     push_gate = _git_push_gate(command)
     if push_gate is not None:
         return push_gate
@@ -1684,10 +2145,19 @@ def check_command(command: str) -> GuardResult:
     if commit_guard is not None:
         return _record_admin_pass("terminal", command, commit_guard)
 
-    # ── 4. 自我修改（按「身份 × 目标」）· Self-modification (identity × target) ──
+    # ── 4. 自我修改（身份 × 目标）＋ 丢弃 / 销毁（v2.9 · 任何仓库）──
+    # 两套判据**正交**：既有 = 框架自我保护（别改坏框架仓）；本档 = 保护工作不丢。
+    # 合并**只收紧**：既有 deny 逐字保留（连探针都不跑），否则取更强的一档
+    # （deny > approval > allow；平档保留既有判据 ⇒ 既有行为逐字不变）。
     modify = _is_self_modify_command(command)
-    if modify is not None:
+    if modify is not None and modify.blocked and modify.decision == "deny":
         return _record_admin_pass("terminal", command, modify)
+    verdict = _stronger_verdict(
+        modify,
+        _git_destructive_result(command, destructive) if destructive is not None else None,
+    )
+    if verdict is not None:
+        return _record_admin_pass("terminal", command, verdict)
 
     # ── 5. 放行 · Allow ──
     return GuardResult()
@@ -1964,7 +2434,7 @@ def format_block_message(result: GuardResult, *, approved: bool = False) -> str:
             f"👤 身份 · Identity: {result.operator} ({result.operator_role or 'no-role'})"
         )
     lines.append(f"🔒 原因 · Reason: {result.reason}")
-    if result.category == "self_modify" and result.decision == "approval" and not approved:
+    if result.decision == "approval" and not approved:
         lines.extend([
             f"⏳ 已发送审批卡等待用户决策（code.modify P0）· Approval card sent, waiting",
             f"   批准后才执行 · Execute only after approval",
