@@ -6,7 +6,9 @@
 
 ## Related Issue
 
-<!-- Link the issue this PR addresses. If no issue exists, consider creating one first. -->
+<!-- Link the issue this PR addresses. If no issue exists, consider creating one first.
+     Use `Closes #N` / `Fixes #N` to close it on merge, `Refs #N` to reference without
+     closing. Public issue numbers only — internal identifiers never appear here. -->
 
 Fixes #
 
@@ -44,6 +46,7 @@ Fixes #
 
 - [ ] I've read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md)
 - [ ] My commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`fix(scope):`, `feat(scope):`, etc.)
+- [ ] My commit subjects cover the **full scope** of each commit (cross-module changes are split out or named in the subject)
 - [ ] My PR contains **only** changes related to this fix/feature (no unrelated commits)
 - [ ] `python -m pytest tests/ -q` passes
 - [ ] I've added tests for my changes (required for bug fixes, strongly encouraged for features)

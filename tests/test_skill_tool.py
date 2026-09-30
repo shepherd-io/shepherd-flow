@@ -217,6 +217,97 @@ class TestSkillListDefaultLayers:
 
         assert "A folded description that spans two lines." in result
 
+    @pytest.mark.asyncio
+    async def test_default_paths_display_name_collision_keeps_both(self, _layered):
+        """① 误吞回归：A 的 frontmatter ``name`` 恰好等于 B 的**目录名** ⇒ 两条都在。
+
+        修前 ``seen`` 混收目录名与 frontmatter name：``a-skill`` 先被扫到并把
+        ``b-real`` 写进 ``seen`` ⇒ 真·目录 ``b-real`` 被判成重复**整条吞掉**。
+        判据 A 之后去重键是目录名，展示名不参与 ⇒ 吞不掉；展示名 ≠ 目录名时
+        索引补标 ``(dir: …)``，顺带堵掉「列得出来、``view`` 不到」的假条目。
+        """
+        _make_skill_dir(_layered["l2"], "b-real", "真·b-real 技能")
+        collided = _layered["l2"] / "a-skill"
+        collided.mkdir()
+        (collided / "SKILL.md").write_text(
+            "---\nname: b-real\ndescription: A 的展示名故意叫 b-real\n---\n",
+            encoding="utf-8",
+        )
+
+        result = await _handler()(action="list")
+
+        assert "真·b-real 技能" in result, "真·b-real 被展示名撞掉了（去重键没归位到目录名）"
+        assert "A 的展示名故意叫 b-real" in result
+        assert "(dir: a-skill)" in result, "展示名 ≠ 目录名必须补标目录名"
+        assert result.count("**b-real**") == 2, "两条技能都该列出来"
+
+    @pytest.mark.asyncio
+    async def test_default_paths_cross_layer_shadow_uses_dir_key(self, _layered):
+        """② 跨层同名遮蔽：按**目录名**判 ⇒ L3 胜、只出一次，败者连展示名都不漏。
+
+        遮蔽键若退回 frontmatter ``name``，藏着别名展示名的下层目录就会漏出第二条。
+        """
+        _make_skill_dir(_layered["l3"], "dup-skill", "L3 version")
+        for layer in ("l2", "l1"):
+            d = _layered[layer] / "dup-skill"
+            d.mkdir()
+            (d / "SKILL.md").write_text(
+                "---\n"
+                "name: dup-skill-alias\n"
+                f"description: {layer.upper()} version\n"
+                "---\n",
+                encoding="utf-8",
+            )
+
+        result = await _handler()(action="list")
+
+        assert "L3 version" in result
+        assert "L2 version" not in result and "L1 version" not in result
+        assert "dup-skill-alias" not in result, "败者的展示名漏了出来（遮蔽没按目录名判）"
+        assert result.count("**dup-skill**") == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "indicator", [">", "|", ">-", "|-", ">+", "|+", ">2", "|2-"]
+    )
+    async def test_default_paths_block_scalar_indicator_is_no_description(
+        self, _layered, indicator
+    ):
+        """③ 块标量兜底：无 frontmatter 时 ``description: >`` 不得回落成指示符本身。
+
+        逐行正则只能拿到 ``>`` / ``|`` 这类指示符 —— 索引里描述退化为一个尖括号。
+        判据 B：指示符 ⇒ ``(no description)``。
+        """
+        d = _layered["l2"] / "legacy-skill"
+        d.mkdir()
+        (d / "SKILL.md").write_text(
+            f"# legacy-skill\n\n正文\n\ndescription: {indicator}\n  块标量正文\n",
+            encoding="utf-8",
+        )
+
+        result = await _handler()(action="list")
+
+        assert "(no description)" in result
+        assert f"**legacy-skill**: {indicator}" not in result
+
+    @pytest.mark.asyncio
+    async def test_default_paths_single_line_starting_with_gt_not_misfired(
+        self, _layered
+    ):
+        """判据 B 取「整串只由指示符字符组成」⇒ ``description: > 2 年经验`` 不误伤。
+
+        取「首字符是 ``>``」就会把这条正常单行描述也判成块标量。
+        """
+        d = _layered["l2"] / "gt-skill"
+        d.mkdir()
+        (d / "SKILL.md").write_text(
+            "# gt-skill\n\n正文\n\ndescription: > 2 年经验\n", encoding="utf-8"
+        )
+
+        result = await _handler()(action="list")
+
+        assert "**gt-skill**: > 2 年经验" in result
+
 
 # ══════════════════════════════════════════════════════════════════════
 # 2 · 工具定义 + 注册表（模型可读面）

@@ -138,8 +138,28 @@ ruff check src tests
   - `refactor(scope): description` — no behavior change
   - `docs(scope): description` — documentation
   - `chore(scope): description` — housekeeping
+  - `perf` / `test` / `style` / `build` / `revert` — also accepted by the `commit-msg` hook
+
+  `scope` is a **short identifier for the affected area** (`gateway`, `memory`,
+  `security`, `tools`, `flow`, `cli`, `paths`, `docs`) — omit it for repo-wide changes.
 
   Examples from the history: `feat(flow): Flow 命名统一 -flow 后缀`, `fix(gateway): on_msg 改 fire-and-forget`, `refactor(paths): 开源适配 - 43 处硬编码路径配置化`.
+
+  **Multi-line body** — wrap at 72 characters, one bullet per change; **link the issue**
+  with `Closes #N` (closes on merge) / `Fixes #N` (same) / `Refs #N` (reference only) in
+  the body or footer. Public issue numbers only — internal identifiers (story ids,
+  private numbering) never go into a commit message or the public repo:
+
+      fix(memory): handle NULL values in the memories table
+
+      - Guard `recall()` against rows with a NULL `content` column
+      - Add a regression test for the empty-content path
+
+      Closes #42
+
+  **One commit, one scope** — the subject must cover **everything** the commit touches.
+  A semantic change that spans modules must be split into its own commit or named in the
+  subject; otherwise an audit that reads only the subject will miss it.
 
 - User-facing strings: bilingual via `locales` (see above). Code and CLI stay English.
 

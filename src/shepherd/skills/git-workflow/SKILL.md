@@ -85,6 +85,52 @@ Types:
 - `test` — tests
 - `chore` — maintenance/dependencies/tools
 - `perf` — performance optimization
+- `style` — formatting / whitespace (no behavior change)
+- `build` — build system or external dependencies
+- `revert` — reverts a previous commit
+
+This list is the **enforced** set — the `commit-msg` hook below rejects anything
+else. Subject: imperative mood, no trailing period.
+
+### Scope (optional)
+
+`type(scope):` — scope is a **short identifier for the affected area**:
+`gateway`, `memory`, `security`, `tools`, `flow`, `cli`, `paths`, `docs`, …
+Omit it when the change really is repo-wide (`docs: …`, `chore: …`).
+
+### Multi-line Body
+
+Wrap at **72 characters**. When a commit carries more than one change, use one
+bullet per change — the body is what a reviewer reads when the subject is not
+enough:
+
+    fix(memory): handle NULL values in the memories table
+
+    - Guard `recall()` against rows with a NULL `content` column
+    - Backfill the migration for rows already written with the old shape
+    - Add a regression test for the empty-content path
+
+    Closes #42
+
+### Linking Issues
+
+In the commit body or footer:
+
+    Closes #42          # closes the issue when merged
+    Fixes #42           # same effect
+    Refs #42            # references without closing
+    Co-authored-by: Name <email>
+
+Only **public** issue numbers go in a commit message. Internal identifiers
+(story ids and any private numbering) stay in the internal tracker and never
+reach a commit message or the public repo.
+
+### One commit, one scope (project rule)
+
+**The subject must cover the full scope of the commit.** A semantic change that
+spans modules (for example the runtime-identity call site `_current_profile`)
+must be either **split into its own commit** or **named in the subject** —
+otherwise an audit that reads the subject alone will miss it.
 
 Examples:
 ```bash

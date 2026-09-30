@@ -6,7 +6,7 @@
 
 Actions:
   - view    — 加载某个技能的 SKILL.md 全文（L3 实例 → L2 共享 → L1 内置）
-  - list    — 列出技能集（按 L3 → L2 → L1 全层发现、同名按层优先级去重），
+  - list    — 列出技能集（按 L3 → L2 → L1 全层发现，**按目录名**跨层同名去重），
               只给 name + description + triggers，不加载全文
   - create  — 发布新技能到共享层（L2）
   - patch   — 向已有共享技能追加一节（非破坏）
@@ -203,15 +203,25 @@ async def _list(*, directory: str = "") -> str:
     """列出技能集 · Index every available skill across the layer stack.
 
     Each entry includes:
-      - name
-      - description (from SKILL.md frontmatter; YAML folded blocks included)
-      - triggers  (prioritised list of use cases, extracted from the doc)
+      - name        — frontmatter ``name``（**展示名** · display name）
+      - description — from SKILL.md frontmatter; YAML folded blocks included
+      - triggers    — prioritised list of use cases, extracted from the doc
+
+    去重键 = **目录名**（判据 A）· Dedupe key is the **directory** name: 技能在系统
+    里的身份就是目录 —— ``view`` 按 ``path / name`` + 递归 ``name in dirs`` 寻址，
+    ``create`` / ``patch`` / ``archive`` 同样落目录。frontmatter ``name`` 只是展示名，
+    **不参与去重**（混用会让「A 的展示名恰好等于 B 的目录名」把 B 整条吞掉）。
+
+    - **同层**内目录名不会重名（文件系统保证）⇒ 同层无需去重；
+    - **跨层**同名 ⇒ **先见者胜**（高优先层胜出：L3 遮蔽 L2，L2 遮蔽 L1），
+      与 ``view`` 的逐层查找语义一致；
+    - 展示名 ≠ 目录名 ⇒ 索引补标目录名 ``- **name** (dir: foo-bar): …``，
+      否则会出现「列得出来、``view`` 不到」的假条目。
 
     Args:
         directory: 显式单目录覆盖（测试 / 明确只要一个目录时用）。
             缺省 ⇒ 扫**全层** L3 → L2 → L1（``resolve_skill_dirs``），
-            空目录 / 不存在目录跳过；同名技能**按层优先级去重**
-            （先见到的层胜出：L3 遮蔽 L2，L2 遮蔽 L1）。
+            空目录 / 不存在目录跳过。
     """
     if directory:
         only = Path(directory).expanduser()
@@ -225,36 +235,44 @@ async def _list(*, directory: str = "") -> str:
         return f"{_PREFIX} No SKILL.md files found in skill layers"
 
     entries: list[dict[str, str]] = []
-    seen: set[str] = set()  # 已出过的技能标识（目录名 + frontmatter name）
+    seen: set[str] = set()  # 已出过的技能标识 = **目录名**（唯一稳定键）
     for layer in candidates:
         path = Path(layer).expanduser()
         if not path.is_dir():
             continue
         for skill_dir in sorted(path.iterdir(), key=lambda p: p.name):
-            if not skill_dir.is_dir() or skill_dir.name in seen:
+            dir_name = skill_dir.name
+            if not skill_dir.is_dir() or dir_name in seen:
                 continue
             skill_md = skill_dir / "SKILL.md"
             if not skill_md.is_file():
                 continue
 
             try:
-                name, desc, triggers = _parse_skill_md(skill_md)
+                display_name, desc, triggers = _parse_skill_md(skill_md)
             except Exception:
-                name = skill_dir.name
+                display_name = dir_name
                 desc = "(parse error)"
                 triggers = ""
 
-            if name in seen:
-                continue
-            seen.update({skill_dir.name, name})
-            entries.append({"name": name, "description": desc, "triggers": triggers})
+            seen.add(dir_name)
+            entries.append({
+                "dir": dir_name,
+                "name": display_name,
+                "description": desc,
+                "triggers": triggers,
+            })
 
     if not entries:
         return f"{_PREFIX} No SKILL.md files found in skill layers"
 
     lines = ["# Skills Index", ""]
-    for e in sorted(entries, key=lambda x: x["name"]):
-        lines.append(f"- **{e['name']}**: {e['description']}")
+    for e in sorted(entries, key=lambda x: (x["dir"], x["name"])):
+        label = f"- **{e['name']}**"
+        if e["name"] != e["dir"]:
+            # 展示名 ≠ 目录名：补标寻址键，否则列出来的条目 `view` 不到
+            label += f" (dir: {e['dir']})"
+        lines.append(f"{label}: {e['description']}")
         if e["triggers"]:
             lines.append(f"  Triggers: {e['triggers']}")
 
@@ -266,10 +284,27 @@ def _collapse(text: str) -> str:
     return " ".join(text.split())
 
 
+#: YAML 块标量指示符 · Block scalar indicator characters.
+#: ``description:`` 后面若写的是 ``>`` / ``|`` / ``>-`` / ``|-`` / ``>+`` / ``|+`` /
+#: ``>2`` / ``|2-`` …（首个字符 ``>`` / ``|``，其余只由指示符字符组成），逐行正则
+#: 拿到的就是**指示符本身** —— 那不是描述。判据取「整串只由指示符字符组成」而**不是**
+#: 「首字符是 ``>``」：``description: > 2 年经验`` 这类正常单行描述不能被误伤。
+_BLOCK_SCALAR_RE = re.compile(r"[>|][>|+\-0-9]*")
+
+
 def _legacy_description(text: str) -> str:
-    """无 frontmatter 描述时的逐行回落 · Legacy single-line description fallback."""
+    """无 frontmatter 描述时的逐行回落 · Legacy single-line description fallback.
+
+    块标量指示符不算描述 ⇒ 回落为 ``(no description)``（判据 B）。否则索引里会出现
+    「这个技能是干什么的」= ``>`` 的退化条目 —— 技能契约恰好普遍使用折叠块。
+    """
     m = re.search(r"^description:\s*(.+)$", text, re.MULTILINE)
-    return m.group(1).strip() if m else "(no description)"
+    if not m:
+        return "(no description)"
+    value = m.group(1).strip()
+    if _BLOCK_SCALAR_RE.fullmatch(value):
+        return "(no description)"
+    return value
 
 
 def _parse_skill_md(filepath: Path) -> tuple[str, str, str]:
@@ -635,8 +670,9 @@ SKILL_TOOL_DEF: dict[str, Any] = {
         "ACTIONS:\n"
         "- view: 加载某个技能的 SKILL.md 全文（按 L3 实例 → L2 共享 → L1 内置"
         " 逐层查找）· load one skill's full text\n"
-        "- list: 列出技能集（按 L3 实例 → L2 共享 → L1 内置全层发现，同名按层"
-        " 优先级去重；只给名称 + 描述 + 触发条件），不加载全文 · "
+        "- list: 列出技能集（按 L3 实例 → L2 共享 → L1 内置全层发现，**按目录名**"
+        " 跨层同名去重：高优先层胜出；展示名与目录名不同时补标 (dir: …)，只给名称"
+        " + 描述 + 触发条件），不加载全文 · "
         "index every available skill\n"
         "- create: 新建技能并发布到共享层（content = 完整 SKILL.md，含 "
         "name/description 等 YAML frontmatter）· publish a new shared skill\n"
