@@ -308,6 +308,174 @@ class TestSkillListDefaultLayers:
 
         assert "**gt-skill**: > 2 年经验" in result
 
+    # ── 触发词来源（声明 > 叙述）· trigger source ──────────────────
+
+    _FLOW_SKILL = (
+        "---\n"
+        "name: flow-skill\n"
+        "description: A process skill\n"
+        "process_contract:\n"
+        "  triggers:\n"
+        "    - id: main\n"
+        "      patterns:\n"
+        "        - '新建.*流程'\n"
+        "        - '流程固化'\n"
+        "      priority: 16\n"
+        "---\n\n"
+        "# flow-skill\n\n"
+        "用户说「新建流程」时触发（正文提一句 triggers 也算叙述）。\n"
+    )
+
+    @pytest.mark.asyncio
+    async def test_contract_triggers_are_the_declared_patterns(self, _layered):
+        """④ 结构化声明优先：索引展示 ``process_contract.triggers.patterns``。
+
+        语义判据：这份声明才是**引擎真正注册**的触发来源（FlowScanner 读它），
+        索引要答「什么话能触发这个技能」就该读它，而不是在正文里模糊匹配字样。
+        """
+        d = _layered["l2"] / "flow-skill"
+        d.mkdir()
+        (d / "SKILL.md").write_text(self._FLOW_SKILL, encoding="utf-8")
+
+        result = await _handler()(action="list")
+
+        assert "新建.*流程" in result and "流程固化" in result
+        assert "- id: main" not in result, "YAML 结构不是触发词（旧实现把整行当触发词了）"
+
+    @pytest.mark.asyncio
+    async def test_contract_triggers_ignore_body_prose(self, _layered):
+        """⑤ 正文里的 ``triggers`` 字样是**叙述**，不是声明 ⇒ 不进索引。
+
+        回归：旧实现扫**全文**逐行匹配 ``Triggers``（且 ``\\s*`` 能跨行），
+        于是 create-flow 正文 10 处「triggers」全被当成触发词，索引里出现
+        ``骨架占位``、``待 Step 5 定稿``、``- id: main`` 这类碎片。
+        """
+        d = _layered["l2"] / "prose-skill"
+        d.mkdir()
+        (d / "SKILL.md").write_text(
+            "---\n"
+            "name: prose-skill\n"
+            "description: P\n"
+            "process_contract:\n"
+            "  triggers:\n"
+            "    - id: main\n"
+            "      patterns:\n"
+            "        - '真触发词'\n"
+            "      priority: 16\n"
+            "---\n\n"
+            "# prose-skill\n\n"
+            "Triggers:\n"
+            "- 这里提到 triggers 只是在讲故事\n\n"
+            "Step 2 填 frontmatter（含 triggers 骨架占位）\n",
+            encoding="utf-8",
+        )
+
+        result = await _handler()(action="list")
+
+        assert "真触发词" in result
+        assert "骨架占位" not in result, "正文叙述被当成了触发词"
+        assert "在讲故事" not in result, "正文叙述被当成了触发词"
+
+    @pytest.mark.asyncio
+    async def test_contract_triggers_ordered_by_priority_desc(self, _layered):
+        """⑥ 组间按 ``priority`` 降序（高优先先匹配 ⇒ 先展示），pattern 去重保序。"""
+        d = _layered["l2"] / "ranked-skill"
+        d.mkdir()
+        (d / "SKILL.md").write_text(
+            "---\n"
+            "name: ranked-skill\n"
+            "description: R\n"
+            "process_contract:\n"
+            "  triggers:\n"
+            "    - id: low\n"
+            "      patterns: ['low-a', 'shared']\n"
+            "      priority: 10\n"
+            "    - id: high\n"
+            "      patterns: ['high-a', 'shared']\n"
+            "      priority: 90\n"
+            "---\n\n"
+            "# ranked-skill\n",
+            encoding="utf-8",
+        )
+
+        result = await _handler()(action="list")
+
+        assert result.index("high-a") < result.index("low-a"), "高优先级组该排在前面"
+        assert result.count("shared") == 1, "跨组重复 pattern 应去重"
+
+    @pytest.mark.asyncio
+    async def test_legacy_body_triggers_without_contract(self, _layered):
+        """⑦ 无结构化声明 ⇒ 回落正文老式写法（老式技能不能被这次改动打死）。"""
+        _make_skill_dir(_layered["l2"], "legacy-skill", "Legacy")
+        d = _layered["l2"] / "legacy-skill" / "SKILL.md"
+        d.write_text(
+            "---\nname: legacy-skill\ndescription: Legacy\n---\n\n"
+            "# legacy-skill\n\nUse when: 排查死锁。\n",
+            encoding="utf-8",
+        )
+
+        result = await _handler()(action="list")
+
+        assert "排查死锁" in result
+
+    @pytest.mark.asyncio
+    async def test_legacy_scan_does_not_swallow_next_line(self, _layered):
+        """⑧ 分隔符不跨行回归：``triggers:`` 换行后的 ``- id: main`` 不得被捕获。
+
+        旧实现 ``[[:\\s]\\s]*(.+)`` 里 ``\\s*`` 吃掉换行 ⇒ 触发词变成下一行的 YAML。
+        """
+        d = _layered["l2"] / "legacy-multiline"
+        d.mkdir()
+        (d / "SKILL.md").write_text(
+            "# legacy-multiline\n\n正文\n\ntriggers:\n- id: main\n"
+            "  patterns:\n    - 'foo'\n",
+            encoding="utf-8",
+        )
+
+        result = await _handler()(action="list")
+
+        assert "- id: main" not in result, "跨行正则把下一行的 YAML 结构吃成了触发词"
+
+    @pytest.mark.asyncio
+    async def test_legacy_scan_ignores_prose_mentions(self, _layered):
+        """⑨ 句中提及不是触发行：叙述里的 ``triggers`` / ``when to use`` 不算。
+
+        回归：现网 L1 的三处命中全是叙述（``Old format with `triggers`…``、
+        ``… and when to use it.``），索引里 Triggers 退化成半句话。
+        """
+        d = _layered["l2"] / "prose-legacy"
+        d.mkdir()
+        (d / "SKILL.md").write_text(
+            "# prose-legacy\n\n"
+            "- **Legacy**: Old format with `triggers`, `type` → needs conversion\n"
+            "- **Has triggers field**: Drop `triggers`, merge keywords\n"
+            "  What the skill does and when to use it. Include keywords for\n",
+            encoding="utf-8",
+        )
+
+        result = await _handler()(action="list")
+
+        assert "needs conversion" not in result, "句中提及被当成了触发词"
+        assert "Include keywords for" not in result, "句中提及被当成了触发词"
+
+    @pytest.mark.asyncio
+    async def test_legacy_scan_accepts_decorated_heading(self, _layered):
+        """⑩ 行首装饰不吃掉真声明：``## Triggers: …`` / ``- **Use when**: …`` 仍算。"""
+        d = _layered["l2"] / "decorated-legacy"
+        d.mkdir()
+        (d / "SKILL.md").write_text(
+            "# decorated-legacy\n\n"
+            "## Triggers: 触发词一\n\n"
+            "- **Use when**: 触发词二\n\n"
+            "## Triggers\n",
+            encoding="utf-8",
+        )
+
+        result = await _handler()(action="list")
+
+        assert "触发词一" in result
+        assert "触发词二" in result
+
 
 # ══════════════════════════════════════════════════════════════════════
 # 2 · 工具定义 + 注册表（模型可读面）

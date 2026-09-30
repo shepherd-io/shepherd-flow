@@ -205,7 +205,10 @@ async def _list(*, directory: str = "") -> str:
     Each entry includes:
       - name        — frontmatter ``name``（**展示名** · display name）
       - description — from SKILL.md frontmatter; YAML folded blocks included
-      - triggers    — prioritised list of use cases, extracted from the doc
+      - triggers    — 触发条件，取**声明**而非叙述：优先结构化
+        ``process_contract.triggers.patterns``（引擎注册的那份），
+        无声明时回落正文 ``Use when`` / ``When to use`` 老式写法
+        · trigger conditions, from the declared contract first, legacy body prose second
 
     去重键 = **目录名**（判据 A）· Dedupe key is the **directory** name: 技能在系统
     里的身份就是目录 —— ``view`` 按 ``path / name`` + 递归 ``name in dirs`` 寻址，
@@ -307,6 +310,98 @@ def _legacy_description(text: str) -> str:
     return value
 
 
+#: 行首装饰 · leading markdown decoration (heading / list / quote markers, bold).
+#: 用于判定「这一行本身就是触发行」——句中提及不算。
+_LEGACY_LINE_PREFIX = (
+    r"^[ \t]*(?:(?:#{1,6}|[>*+-]|\d+[.)])[ \t]+)*[ \t]*(?:\*\*)?"
+)
+
+#: 正文老式触发词写法 · Legacy in-body trigger line.
+#: 只对**没有**结构化 ``process_contract.triggers`` 声明的技能生效，且要求关键字
+#: **位于行首**（允许标题/列表/引用/粗体前缀）—— 判据是「这行是声明」而不是
+#: 「这行提到过这个词」：叙述句（``Old format with `triggers`, …``、
+#: ``… and when to use it.``）里的提及不是触发条件。
+#: 分隔符只吃**同行**空白（``[ \t]``）—— 用 ``\s*`` 会跨行吞掉下一行的
+#: ``- id: main``，把 YAML 结构当触发词渲染出来。
+_LEGACY_TRIGGER_RE = re.compile(
+    _LEGACY_LINE_PREFIX
+    + r"(?:Use when|When to use|Triggers)(?:\*\*)?[ \t]*:?[ \t]*(.+)$",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+#: 触发组缺省优先级 · Default priority for a trigger group that omits ``priority``.
+_TRIGGER_PRIORITY_DEFAULT = 0
+
+
+def _contract_triggers(fm: dict) -> list[str]:
+    """结构化触发词 · Authoritative triggers from ``process_contract.triggers``.
+
+    **语义判据**：``process_contract.triggers`` 才是引擎真正注册的触发来源
+    （``FlowScanner.validate`` 读的就是它，见 ``skills/flow_scanner.py``）——
+    技能索引要答「什么话能触发这个技能」，就该读这份声明，而不是在正文里
+    模糊匹配 ``triggers`` 这个词（正文里的同名词是**叙述**，不是**声明**）。
+
+    每组 ``{id, patterns, priority}`` 的 ``patterns`` 即触发词；组间按
+    ``priority`` **降序**（高优先级先匹配 ⇒ 先展示），同优先级保持声明顺序，
+    pattern 去重保序。
+
+    Returns:
+        触发词列表；未声明结构化 triggers ⇒ ``[]``（调用方回落正文老式写法）。
+    """
+    contract = fm.get("process_contract")
+    if not isinstance(contract, dict):
+        return []
+    groups = contract.get("triggers")
+    if isinstance(groups, dict):  # 单组速记 · single-group shorthand
+        groups = [groups]
+    if not isinstance(groups, list):
+        return []
+
+    ordered: list[tuple[int, int, list[str]]] = []
+    for idx, group in enumerate(groups):
+        if isinstance(group, dict):
+            patterns, priority = group.get("patterns"), group.get("priority")
+        else:  # 裸列表速记 · bare-list shorthand
+            patterns, priority = group, None
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        if not isinstance(patterns, list):
+            continue
+        cleaned = [str(p).strip() for p in patterns if str(p).strip()]
+        if not cleaned:
+            continue
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            priority = _TRIGGER_PRIORITY_DEFAULT
+        ordered.append((-priority, idx, cleaned))
+
+    ordered.sort(key=lambda item: (item[0], item[1]))
+
+    triggers: list[str] = []
+    seen: set[str] = set()
+    for _neg_priority, _idx, patterns in ordered:
+        for pattern in patterns:
+            if pattern not in seen:
+                seen.add(pattern)
+                triggers.append(pattern)
+    return triggers
+
+
+def _legacy_triggers(text: str) -> list[str]:
+    """正文老式触发词 · Legacy in-body trigger lines (``Use when`` / ``When to use``).
+
+    供**未声明**结构化 triggers 的技能回落（老式技能把触发说明写在正文里）。
+    两条判据：
+      - 关键字须在**行首**（允许 ``##`` / ``-`` / ``>`` / ``**`` 前缀）——句中
+        提及``triggers``的那种句子是叙述，不是触发条件；
+      - 冒号后必须有内容（``## Triggers`` 这类空标题行不算触发词）。
+    """
+    return [
+        m.group(1).strip()
+        for m in _LEGACY_TRIGGER_RE.finditer(text)
+        if m.group(1).strip()
+    ]
+
+
 def _parse_skill_md(filepath: Path) -> tuple[str, str, str]:
     """Extract name, description, and triggers from a SKILL.md file.
 
@@ -315,11 +410,15 @@ def _parse_skill_md(filepath: Path) -> tuple[str, str, str]:
     （或首行），YAML 解析才拿得到完整文本；技能索引里「这个技能是干什么的」
     正是靠这段描述。
 
+    triggers 同理取**声明**而非**叙述**（两级）：
+      1. 结构化 ``process_contract.triggers.patterns`` —— 引擎注册的那份；
+      2. 无声明时回落正文老式写法，且扫描范围限正文（不含 frontmatter）。
+
     Returns:
         (name, description, triggers_string)
     """
     text = filepath.read_text(encoding="utf-8")
-    frontmatter, _body = _split_skill_doc(text)
+    frontmatter, body = _split_skill_doc(text)
     fm = frontmatter or {}
 
     # name：frontmatter 优先，缺失回落目录名
@@ -328,14 +427,10 @@ def _parse_skill_md(filepath: Path) -> tuple[str, str, str]:
     # description：frontmatter（含折叠块）优先，缺失回落老式单行写法
     description = _collapse(str(fm.get("description") or "")) or _legacy_description(text)
 
-    # triggers from "Use when" / "When to use" / "Triggers" sections
-    triggers: list[str] = []
-    trigger_pattern = re.compile(
-        r"(?:Use when|When to use|Triggers)[:\s]*(.+)$",
-        re.MULTILINE | re.IGNORECASE,
-    )
-    for m in trigger_pattern.finditer(text):
-        triggers.append(m.group(1).strip())
+    # triggers：结构化声明优先；无声明才回落正文老式写法。
+    # 扫描范围用 body（无 frontmatter 时 _split_skill_doc 原样返回全文）——
+    # 否则 frontmatter 的 `triggers:` 键名本身就会被当成触发词。
+    triggers = _contract_triggers(fm) or _legacy_triggers(body)
 
     return name, description, "; ".join(triggers)
 
