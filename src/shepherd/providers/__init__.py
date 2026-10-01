@@ -1,4 +1,4 @@
-"""Provider package — registry, adapters, and cache monitoring.
+"""Provider package — registry, adapters, dialects, and cache monitoring.
 
 Re-exports from submodules for backward compatibility:
   from shepherd.providers import Provider, ProviderRegistry
@@ -16,6 +16,25 @@ from shepherd.providers.adapters import (
     get_adapter,
 )
 from shepherd.providers.cache_monitor import CacheMetrics, CacheMonitor
+from shepherd.providers.provider_dialect import (
+    ANTHROPIC_DIALECT,
+    DIALECTS,
+    FINISH_LENGTH,
+    FINISH_STOP,
+    FINISH_TOOL_CALLS,
+    FINISH_VOCABULARY,
+    GEMINI_DIALECT,
+    OPENAI_CHAT_DIALECT,
+    OPENAI_COMPLETION_DIALECT,
+    REASONING_BLOCK_KEYS,
+    REASONING_BLOCK_TYPES,
+    REASONING_FIELDS,
+    DialectError,
+    ProviderDialect,
+    normalise_finish_reason,
+    resolve_dialect,
+    uses_max_completion_tokens,
+)
 
 __all__ = [
     "Provider",
@@ -28,4 +47,22 @@ __all__ = [
     "get_adapter",
     "CacheMetrics",
     "CacheMonitor",
+    # 厂商方言（参数名 / 截断词汇 / 思考形态 · 契约 §7.2）
+    "ProviderDialect",
+    "DialectError",
+    "DIALECTS",
+    "ANTHROPIC_DIALECT",
+    "OPENAI_CHAT_DIALECT",
+    "OPENAI_COMPLETION_DIALECT",
+    "GEMINI_DIALECT",
+    "FINISH_LENGTH",
+    "FINISH_STOP",
+    "FINISH_TOOL_CALLS",
+    "FINISH_VOCABULARY",
+    "REASONING_FIELDS",
+    "REASONING_BLOCK_TYPES",
+    "REASONING_BLOCK_KEYS",
+    "normalise_finish_reason",
+    "resolve_dialect",
+    "uses_max_completion_tokens",
 ]

@@ -1,0 +1,261 @@
+"""厂商方言 —— 各厂商的参数名 / 截断信号词汇 / 思考形态。
+
+契约：``docs/contracts/adapter-contract.md`` §7.2（参数与响应差异）
+设计：``docs/design/llm-output-budget.md``（判据与处置）
+
+**差异只在本层声明一次**。调用点（``core/llm.py`` 的组装与解析、
+``core/loop.py`` 的截断分流）只读统一枚举与统一结构，不出现厂商特例分支。
+
+四件事都在这里（契约 §7.2「实现形态」）：
+
+1. **请求参数组装** —— 输出预算的参数名（``budget_fields``）、思考开关与预算
+2. **响应归一化** —— 截断信号词汇（:func:`normalise_finish_reason`）、
+   思考字段名（:data:`REASONING_FIELDS` / :data:`REASONING_BLOCK_TYPES`）
+3. **能力声明** —— 是否支持显式思考预算、输出预算上限
+4. **约束校验** —— 参数间依赖（思考预算 < 输出预算），违反即早响
+
+新增厂商 = 在 :data:`DIALECTS` 里加一条、在 :data:`FINISH_VOCABULARY` 里补词，
+**不改调用点**。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse
+
+# ══════════════════════════════════════════════════════════════════════
+# 统一枚举 —— 「一轮调用是怎么结束的」
+# ══════════════════════════════════════════════════════════════════════
+
+#: 输出被上限截断 · Output truncated at the output cap.
+#: ⚠️ 这是唯一必须被可靠识别的值：判错会让「预算耗尽、正文为空」
+#: 看起来像「模型没有回复」—— 静默退回「看起来正常」比不处理更危险。
+FINISH_LENGTH = "length"
+
+#: 模型自然收尾 · Natural stop.
+FINISH_STOP = "stop"
+
+#: 模型要求调用工具 · Tool call requested.
+FINISH_TOOL_CALLS = "tool_calls"
+
+#: 各协议原词 → 统一枚举 · Provider vocabulary → unified enum.
+#: 未列出的取值**原样返回**（「其它」桶）：保留厂商原词比编造一个词更有诊断
+#: 价值，也保证新厂商的未知取值不会静默落进 ``stop``。
+FINISH_VOCABULARY: dict[str, str] = {
+    # ── OpenAI 兼容（DeepSeek / Kimi / GLM / Qwen / 豆包 …）``finish_reason``
+    "stop": FINISH_STOP,
+    "length": FINISH_LENGTH,
+    "tool_calls": FINISH_TOOL_CALLS,
+    "function_call": FINISH_TOOL_CALLS,          # 旧版 function calling
+    # ── Anthropic Messages ``stop_reason``
+    "end_turn": FINISH_STOP,
+    "stop_sequence": FINISH_STOP,
+    "max_tokens": FINISH_LENGTH,                 # ⚠️ 不是 ``length``
+    "tool_use": FINISH_TOOL_CALLS,
+    # ── Gemini ``finishReason``（全大写）
+    "STOP": FINISH_STOP,
+    "MAX_TOKENS": FINISH_LENGTH,
+    # ── Bedrock Converse ``stopReason``
+    #    与 Anthropic 同词（end_turn / stop_sequence / tool_use / max_tokens）
+    #    ⇒ 已由上表覆盖，无需单列。
+}
+
+#: 大小写折算表（Gemini 全大写、Bedrock 小写，网关可能改写大小写）· Folded table.
+_FINISH_VOCABULARY_FOLDED: dict[str, str] = {
+    word.lower(): reason for word, reason in FINISH_VOCABULARY.items()
+}
+
+
+def normalise_finish_reason(raw: Any) -> str:
+    """归一化截断 / 收尾信号 · Normalise a provider finish reason.
+
+    覆盖四族词汇（OpenAI 兼容 / Anthropic Messages / Gemini / Bedrock
+    Converse）⇒ 统一枚举：:data:`FINISH_LENGTH` / :data:`FINISH_STOP` /
+    :data:`FINISH_TOOL_CALLS` / 其它原词。空值 ⇒ ``""``（未知）。
+    """
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    mapped = FINISH_VOCABULARY.get(value)
+    if mapped is None:
+        mapped = _FINISH_VOCABULARY_FOLDED.get(value.lower())
+    return mapped if mapped is not None else value
+
+
+# ── 思考（推理）内容的位置 ────────────────────────────────────────────
+
+#: 思考内容的**顶层字段**（OpenAI 兼容协议；DeepSeek 原生字段，部分网关叫
+#: ``reasoning``）· Top-level thinking fields.
+REASONING_FIELDS: tuple[str, ...] = ("reasoning_content", "reasoning")
+
+#: 思考内容以**内容块**形式出现时的块类型（Anthropic Messages 协议）
+#: · Thinking block types.
+REASONING_BLOCK_TYPES: tuple[str, ...] = ("thinking", "redacted_thinking")
+
+#: 思考块里的正文键（``redacted_thinking`` 只有加密载荷 ``data``，不可读但可计数）
+#: · Body keys inside a thinking block.
+REASONING_BLOCK_KEYS: tuple[str, ...] = ("thinking", "data")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 方言声明
+# ══════════════════════════════════════════════════════════════════════
+
+
+class DialectError(ValueError):
+    """方言约束被违反 · A provider-dialect constraint was violated.
+
+    在**配置期**抛出（构造 LLM 客户端时），不发请求 —— 参数间的依赖关系
+    （如思考预算必须小于输出预算）在本地就能判定，不必等厂商拒绝。
+    """
+
+
+@dataclass(frozen=True)
+class ProviderDialect:
+    """一家厂商的请求 / 响应方言 · One provider's request & response dialect."""
+
+    #: 方言标识（诊断用）· Dialect key.
+    name: str
+    #: 输出预算的参数名 · Payload key holding the output budget.
+    budget_param: str
+    #: 参数名的嵌套路径（空 = 顶层；Gemini 原生风格在 ``generationConfig`` 下）
+    #: · Nesting path for the budget key.
+    budget_nesting: tuple[str, ...] = ()
+    #: 参数侧是否支持**显式思考预算** · Takes an explicit thinking budget.
+    supports_thinking: bool = False
+    #: 思考参数名 · Payload key holding the thinking declaration.
+    thinking_param: str = "thinking"
+    #: 思考预算在思考参数里的键 · Key holding the budget inside the thinking block.
+    thinking_budget_field: str = "budget_tokens"
+    #: 输出预算上限（``None`` = 未声明 —— 不编造数字，由厂商校验兜底）
+    #: · Declared output-budget ceiling.
+    max_output_tokens: int | None = None
+    #: 备注（为何这样声明）· Why it is declared this way.
+    note: str = ""
+
+    def budget_fields(self, budget: int) -> dict[str, Any]:
+        """把「预算多大」组成本方言的参数片段 · Budget → payload fragment.
+
+        调用点只说「预算多大」，参数名（含嵌套位置）由方言决定 ——
+        ``max_tokens`` ↔ ``max_completion_tokens`` ↔ ``maxOutputTokens``。
+        """
+        if not self.budget_nesting:
+            return {self.budget_param: budget}
+        node: dict[str, Any] = {}
+        cursor = node
+        for part in self.budget_nesting:
+            cursor[part] = {}
+            cursor = cursor[part]
+        cursor[self.budget_param] = budget
+        return node
+
+    def thinking_fields(self, budget: int | None, max_tokens: int) -> dict[str, Any]:
+        """思考预算 → 本方言的参数片段（含约束校验）· Thinking budget → payload.
+
+        - 未声明预算（``None``）⇒ 返回空：请求里**不出现**思考参数，行为与
+          历史版本逐字一致。
+        - 方言不支持显式思考预算 ⇒ :class:`DialectError`（能力声明使然）。
+        - ``思考预算 >= 输出预算`` ⇒ :class:`DialectError`：思考与正文共享同
+          一个输出上限，Anthropic Messages 会直接拒绝这种请求 —— 本地早响
+          比等请求被拒更省事，也更容易读懂。
+        """
+        if budget is None:
+            return {}
+        if not self.supports_thinking:
+            raise DialectError(
+                f"{self.name} 方言不支持显式思考预算："
+                f"model.thinking_budget={budget}，请移除该项或改用支持思考预算的模型"
+            )
+        if budget >= max_tokens:
+            raise DialectError(
+                f"思考预算必须小于输出预算：model.thinking_budget={budget} >= "
+                f"model.max_tokens={max_tokens}；思考与正文共享同一个输出上限，"
+                f"该请求会被厂商拒绝 —— 请调小 thinking_budget 或调大 max_tokens"
+            )
+        return {self.thinking_param: {"type": "enabled", self.thinking_budget_field: budget}}
+
+
+#: Anthropic Messages 方言（``stop_reason`` / ``max_tokens`` 必填 / 思考块）
+ANTHROPIC_DIALECT = ProviderDialect(
+    name="anthropic",
+    budget_param="max_tokens",
+    supports_thinking=True,
+    note="Messages API：max_tokens 必填；思考以 thinking/redacted_thinking 块返回",
+)
+
+#: OpenAI 兼容方言（``finish_reason`` / ``max_tokens``）
+OPENAI_CHAT_DIALECT = ProviderDialect(
+    name="openai_chat",
+    budget_param="max_tokens",
+    note="Chat Completions 兼容（DeepSeek / Kimi / GLM / Qwen / 豆包 …）",
+)
+
+#: OpenAI 新模型方言（``o`` 系 / gpt-5 ⇒ 拒收 ``max_tokens``）
+OPENAI_COMPLETION_DIALECT = ProviderDialect(
+    name="openai_chat_new_model",
+    budget_param="max_completion_tokens",
+    note="新模型（o1/o3/o4/gpt-5 系）改用 max_completion_tokens，传旧名会被拒",
+)
+
+#: Gemini 原生方言（``finishReason`` / 嵌套 ``maxOutputTokens``）
+#: ⚠️ 适配器层尚未接入 Gemini 原生传输 —— 本方言只声明**词汇与参数名**，
+#: 不参与自动判定（避免把 Gemini 的 OpenAI 兼容端点误判成原生端点）。
+GEMINI_DIALECT = ProviderDialect(
+    name="gemini",
+    budget_param="maxOutputTokens",
+    budget_nesting=("generationConfig",),
+    note="原生 generateContent：预算在 generationConfig.maxOutputTokens；截断词 MAX_TOKENS",
+)
+
+#: 全部已声明方言（按标识查）· All declared dialects.
+DIALECTS: dict[str, ProviderDialect] = {
+    d.name: d for d in (
+        ANTHROPIC_DIALECT,
+        OPENAI_CHAT_DIALECT,
+        OPENAI_COMPLETION_DIALECT,
+        GEMINI_DIALECT,
+    )
+}
+
+# ── 能力判定：按**模型名 / 主机名**，不把厂商名硬编码进调用点 ──────────
+
+#: OpenAI 新模型族前缀（拒收 ``max_tokens``）· New-model prefixes.
+NEW_OPENAI_MODEL_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5")
+
+#: OpenAI 官方端点主机 · OpenAI's own host.
+_OPENAI_HOSTS: frozenset[str] = frozenset({"api.openai.com"})
+
+
+def _host_of(base_url: str) -> str:
+    """取 base_url 的主机名（小写；解析失败 ⇒ ``""``）· Host of a base URL."""
+    try:
+        return (urlparse(str(base_url or "")).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def uses_max_completion_tokens(model: str, base_url: str = "") -> bool:
+    """该模型是否必须用 ``max_completion_tokens`` · Needs the new budget key.
+
+    判据是**模型名 / 主机名**（不是厂商标签）：新模型族前缀命中，或直连
+    OpenAI 官方端点 —— 未知的中转端点只要模型名对得上也照样升级。
+    """
+    name = str(model or "").strip().lower()
+    if name.startswith(NEW_OPENAI_MODEL_PREFIXES):
+        return True
+    return _host_of(base_url) in _OPENAI_HOSTS
+
+
+def resolve_dialect(api_style: str, model: str = "", base_url: str = "") -> ProviderDialect:
+    """按 API 风格 + 模型名 / 主机名选方言 · Resolve the dialect in use.
+
+    - ``openai_chat`` 且模型属新模型族（或直连官方端点）⇒ 新模型方言
+    - ``openai_chat`` 其余 ⇒ OpenAI 兼容方言
+    - 其余风格（含未知 / 空）⇒ Anthropic Messages 方言（历史默认）
+    """
+    if str(api_style or "").strip().lower() == "openai_chat":
+        if uses_max_completion_tokens(model, base_url):
+            return OPENAI_COMPLETION_DIALECT
+        return OPENAI_CHAT_DIALECT
+    return ANTHROPIC_DIALECT

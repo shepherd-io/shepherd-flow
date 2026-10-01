@@ -62,6 +62,11 @@ DEFAULT_CONFIG: dict = {
         #    写大（如 `model.max_tokens: 8192`）—— 提高预算 = 单次调用更贵，
         #    所以**不**改默认值（设计：llm-empty-response-truncation-v1）。
         "max_tokens": 4096,
+        # ── 思考预算（Anthropic 风格显式声明）· Explicit thinking budget ──
+        # null / 缺省 ⇒ 请求里**不出现**思考参数（默认行为逐字不变）。
+        # 声明后受约束「思考预算 < 输出预算」—— 思考与正文共享同一个输出上限，
+        # 违反会在**配置期**早响（不发请求），见 docs/contracts/adapter-contract.md §7.2 ③。
+        "thinking_budget": None,
         # api_key_env 不设默认值，每个 Profile 必须显式配置
         "fallback": [],
     },

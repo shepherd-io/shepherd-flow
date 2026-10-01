@@ -3,6 +3,10 @@
 Design: docs/design/llm-output-budget.md —— 输出预算（``max_tokens``）从配置取
 （未配置 ⇒ 兜底 4096，默认行为逐字不变），并解析出 ``finish_reason`` 与思考长度
 供上层「截断分流」使用。
+
+Contract: docs/contracts/adapter-contract.md §7.2 —— 各厂商的**参数名 / 截断词汇 /
+思考形态**差异在 :mod:`shepherd.providers.provider_dialect` 里声明一次，本模块
+只**应用**那份方言（不在这里再写一套厂商判断）。
 """
 
 from __future__ import annotations
@@ -14,38 +18,24 @@ import httpx, yaml
 
 from ..config_loader import DEFAULT_MAX_TOKENS
 from ..profiles import load_profile, list_profiles as _list_profile_names
-from ..providers import ProviderRegistry
+from ..providers import (
+    FINISH_LENGTH,
+    REASONING_BLOCK_KEYS,
+    REASONING_BLOCK_TYPES,
+    REASONING_FIELDS,
+    ProviderRegistry,
+    normalise_finish_reason,
+    resolve_dialect,
+)
 
 # 输出预算兜底（配置未给 ``model.max_tokens`` 时用）· Fallback output budget.
 # 从 :mod:`shepherd.config_loader` 取（唯一真源 = ``DEFAULT_CONFIG``）——正常路径
 # 的值来自**合并后的配置**（``from_merged_config``），这里只是最后一道兜底。
 
-#: 统一的「输出被上限截断」判据值 · Normalised finish reason for output-cap truncation.
-#: 两家 API 词汇不同 —— Anthropic Messages 用 ``stop_reason="max_tokens"``，
-#: OpenAI Chat Completions 用 ``finish_reason="length"``。解析层统一归一为
-#: ``"length"``：调用方（``core/loop.py`` 的截断分流）只需认一个值，不必同时
-#: 记住两套词汇（真实样本：DeepSeek 的 Anthropic 兼容端点实测返回
-#: ``stop_reason="max_tokens"``，见 tests/test_llm_truncation.py）。
-FINISH_LENGTH = "length"
-
-#: ``stop_reason`` / ``finish_reason`` 归一表 · Normalisation table.
-_FINISH_ALIASES = {"max_tokens": FINISH_LENGTH}
-
-#: 思考块类型（Anthropic 协议）· Reasoning block types in the Messages API.
-_REASONING_BLOCK_TYPES = ("thinking", "redacted_thinking")
-
-
-def normalise_finish_reason(raw: Any) -> str:
-    """归一化 finish / stop reason · Normalise a provider finish reason.
-
-    只做**跨协议对齐**（``max_tokens`` → :data:`FINISH_LENGTH`），其余值原样返回
-    —— 保留提供方原词（``end_turn`` / ``tool_calls`` …）比编造一个统一词更有
-    诊断价值；调用方只依赖 ``"length"`` 这一个**约定值**。
-    """
-    value = str(raw or "").strip()
-    if not value:
-        return ""
-    return _FINISH_ALIASES.get(value, value)
+# ``FINISH_LENGTH`` 与 ``normalise_finish_reason`` 由 providers 方言层导入后再导出：
+# 调用点（``core/loop.py``）继续 ``from .llm import FINISH_LENGTH``，词汇表本身
+# 只有一个真源（契约 §7.2 ①：归一化只做一次，调用点只读统一枚举）。
+__all__ = ["FINISH_LENGTH", "LLM", "LLMError", "normalise_finish_reason"]
 
 
 def _coerce_max_tokens(raw: Any, fallback: int = DEFAULT_MAX_TOKENS) -> int:
@@ -61,19 +51,46 @@ def _coerce_max_tokens(raw: Any, fallback: int = DEFAULT_MAX_TOKENS) -> int:
     return value if value > 0 else fallback
 
 
+def _coerce_optional_budget(raw: Any) -> int | None:
+    """把配置里的思考预算收敛成正整数或 ``None`` · Coerce the thinking budget.
+
+    ``None`` = **未声明**（请求里不出现思考参数 ⇒ 行为逐字不变）。非法值
+    （非数字 / ≤ 0）同样回退到 ``None``：宁可退回「不声明」，不要让一个坏数字
+    变成必然被拒的请求。
+    """
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _first_value(node: Any, keys: tuple[str, ...]) -> Any:
+    """取第一个出现的键值 · First present value among *keys*.
+
+    思考内容在各界面的叫法不同（顶层字段 / 块内键）—— 取到哪个算哪个，
+    **两条路都要保留**，否则「预算被思考吃了」会被漏判。
+    """
+    for key in keys:
+        value = node.get(key)
+        if value is not None:
+            return value
+    return None
+
+
 def _reasoning_len_anthropic(blocks: Any) -> int:
     """思考块合计长度（Anthropic 协议）· Total length of reasoning blocks."""
     total = 0
     for block in blocks or []:
         if not isinstance(block, dict):
             continue
-        if block.get("type") not in _REASONING_BLOCK_TYPES:
+        if block.get("type") not in REASONING_BLOCK_TYPES:
             continue
         # ``thinking`` 是正文；``redacted_thinking`` 只有加密载荷 ``data``
         # （不可读，但**可计数** —— 至少要能看出「预算被思考吃了」）。
-        body = block.get("thinking")
-        if body is None:
-            body = block.get("data")
+        body = _first_value(block, REASONING_BLOCK_KEYS)
         total += len(str(body or ""))
     return total
 
@@ -104,6 +121,7 @@ class LLM:
         api_key: str,
         api_style: str = "anthropic",
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        thinking_budget: int | None = None,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -113,6 +131,17 @@ class LLM:
         #: 默认值 = 历史硬编码值（4096）⇒ 未配置时行为逐字不变；
         #: profile 写 ``model.max_tokens`` 即生效（见 from_merged_config）。
         self.max_tokens = _coerce_max_tokens(max_tokens)
+        #: 本模型所属**方言**（参数名 / 截断词汇 / 思考形态）· Provider dialect.
+        #: 按 api_style + 模型名 / 主机名判定，不把厂商名硬编码在这里
+        #: （契约 §7.2：能力判定按模型名或主机名）。
+        self.dialect = resolve_dialect(api_style, model, self.base_url)
+        #: 显式思考预算（``None`` = 不声明）· Explicit thinking budget.
+        self.thinking_budget = _coerce_optional_budget(thinking_budget)
+        #: 思考参数片段 —— 在**构造期**组装 ⇒ 约束（思考预算 < 输出预算）在
+        #: 配置期就报错，不必等请求被厂商拒绝（契约 §7.2 ③「违反即早响」）。
+        self._thinking_fields = self.dialect.thinking_fields(
+            self.thinking_budget, self.max_tokens
+        )
 
     @classmethod
     def from_config(cls, profile=None):
@@ -194,7 +223,9 @@ class LLM:
         # 输出预算：配置优先（``model.max_tokens``），未配置 ⇒ 兜底 4096
         # ⇒ 默认值与改动前**逐字相同**（向后兼容，见设计「默认值不动」）。
         max_tokens = _coerce_max_tokens(model_section.get("max_tokens"))
-        return cls(model, base_url, api_key, api_style, max_tokens)
+        # 思考预算：同样只在显式声明时进入请求（未声明 ⇒ 参数片段为空）
+        thinking_budget = _coerce_optional_budget(model_section.get("thinking_budget"))
+        return cls(model, base_url, api_key, api_style, max_tokens, thinking_budget)
 
     @classmethod
     def list_profiles(cls):
@@ -214,11 +245,14 @@ class LLM:
 
     async def _chat_anthropic(self, messages, tools, system, model=None):
         url = f"{self.base_url}/v1/messages"
-        payload = {
+        payload: dict[str, Any] = {
             "model": model or self.model,
             "messages": messages,
-            "max_tokens": self.max_tokens,
         }
+        # 输出预算：**参数名由方言决定**（契约 §7.2 ②）—— 调用点只说「预算多大」。
+        # 思考预算同理（未声明 ⇒ 空片段 ⇒ 请求逐字不变）。
+        payload.update(self.dialect.budget_fields(self.max_tokens))
+        payload.update(self._thinking_fields)
         if system:
             payload["system"] = system
         if tools:
@@ -263,11 +297,14 @@ class LLM:
             else:
                 text = str(content)
             msgs.append({"role": role, "content": text})
-        payload = {
+        payload: dict[str, Any] = {
             "model": model or self.model,
             "messages": msgs,
-            "max_tokens": self.max_tokens,
         }
+        # 同上：新模型族（o 系 / gpt-5）走 ``max_completion_tokens``，
+        # 其余兼容实现走 ``max_tokens`` —— 差异在方言层，不在这里判断。
+        payload.update(self.dialect.budget_fields(self.max_tokens))
+        payload.update(self._thinking_fields)
         if tools:
             payload["tools"] = [
                 {
@@ -304,10 +341,10 @@ class LLM:
             },
             # 可观测性字段（缺省 "" / 0）· Observability fields.
             "finish_reason": normalise_finish_reason(choice.get("finish_reason")),
-            # DeepSeek 走 OpenAI 协议时思考在 ``reasoning_content``（有的网关
-            # 叫 ``reasoning``）；取到哪个算哪个，取不到就是 0。
+            # 思考字段名由方言声明（DeepSeek 走 OpenAI 协议时在 ``reasoning_content``，
+            # 有的网关叫 ``reasoning``）；取到哪个算哪个，取不到就是 0。
             "reasoning_len": len(
-                str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+                str(_first_value(msg, REASONING_FIELDS) or "")
             ),
         }
 
