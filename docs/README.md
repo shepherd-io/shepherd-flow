@@ -51,6 +51,7 @@
 | [design/skills.md](design/skills.md) | `src/shepherd/skills/`、`src/shepherd/tools/` |
 | [design/tool-system.md](design/tool-system.md) | `src/shepherd/tools/`、`src/shepherd/core/loop.py` |
 | [design/core-loop.md](design/core-loop.md) | `src/shepherd/core/`、`src/shepherd/context/comparator.py`、`checker.py` |
+| [design/llm-output-budget.md](design/llm-output-budget.md) | `src/shepherd/core/llm.py`、`src/shepherd/core/loop.py`、`src/shepherd/providers/adapters.py`、`src/shepherd/config_loader.py` |
 | [design/coding-flow.md](design/coding-flow.md) | `src/shepherd/skills/coding-flow/`、`coding-philosophy/`、`code-review-flow/`、`src/shepherd/gateway/flow_enforcer.py` |
 | [design/i18n.md](design/i18n.md) | `src/shepherd/locales.py`、`locales/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/` |

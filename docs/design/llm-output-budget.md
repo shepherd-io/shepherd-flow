@@ -1,0 +1,98 @@
+# 模型输出预算与截断处理
+
+> 本文档面向所有贡献者。它描述的是**规则**（谁在什么条件下做什么），不是运维操作手册。
+
+## 一、定位
+
+长任务智能体在长轮次（turn 10+）里，偶发出现「停在一个空白回复」的现象：日志写 `exit=empty_content`，用户侧只看到空白。
+本文档定义这类现象的**判据、处置与可观测性**，覆盖四个模块：
+
+- `src/shepherd/core/llm.py` —— 请求参数与响应解析
+- `src/shepherd/core/loop.py` —— 重试、退出原因与收尾
+- `src/shepherd/providers/adapters.py` —— 请求结构的默认值
+- `src/shepherd/config_loader.py` —— 配置默认值与注入
+
+## 二、判据：为什么"模型返回为空"是一个错误归因
+
+响应里的**三个字段**决定了一切，而它们此前**都没有被读取**：
+
+- `finish_reason` —— `stop` / `length` / `tool_calls` / 其它
+- `reasoning_content` —— 思考内容（推理型模型独立字段，与 `content` 并列）
+- `usage.completion_tokens` —— 实际产出的 token 数（**含思考 token**）
+
+一个反直觉但关键的事实：**`content` 为空 ≠ 模型没有输出**。
+当输出预算被思考吃满时，形态是：
+
+```
+usage.completion_tokens == max_tokens   （预算耗尽）
+finish_reason == "length"               （被截断）
+content == ""                            （答案区为空）
+tool_calls == []                         （也没有工具调用）
+```
+
+此时模型**确实产出了 token**，只是全部落在思考里。把它记成「模型返回为空」会误导后续所有判断（包括"重试一下就好了"这种错误处置）。
+
+## 三、关键决策
+
+### 1. 可观测性先行
+
+逐轮日志必须能**一眼区分**三种情形，而不是统一记成"空"：
+
+```
+[loop] turn N: content_len=0, tool_calls=0, finish=length, reasoning_len=<n>, out_tokens=<n>, in_tokens=<n>, latency=<ms>
+```
+
+字段只增不改：既有的 `content_len` / `tool_calls` / `latency` 语义不变。
+
+### 2. 输出预算必须可配
+
+`max_tokens` 不得硬编码在调用点。它应当是**模型配置的一部分**，与 `context_length`、`reasoning_effort` 同级：
+
+- 配置未显式声明时，行为与改动前**逐字一致**（默认值不变）
+- 配置显式声明时，请求 payload 使用该值
+
+理由：**上下文长度与输出预算必须匹配**。上下文开得很大（数十万 token）而输出只有几千 token 时，推理型模型的长思考会直接吃掉全部输出预算。
+
+### 3. 截断与真·空必须分流
+
+两者病因不同，处置也必须不同：
+
+- `finish_reason == "length"` ⇒ 判为「**输出预算耗尽**」⇒ 触发**续写**（附一条"请继续输出结论"的消息），而非原样重试
+- 原样重试对"预算耗尽"**必然再犯**（同样的上下文 + 同样的预算 ⇒ 同样的截断），属于无效重试
+- 真·空（无 `finish_reason` 或非 `length`）⇒ 保留既有的一次性重试
+
+条件必须显式：**仅 `length` 触发续写**，且有次数上限，避免变成无限循环。
+
+### 4. 退出原因与用户可见反馈
+
+空返回**不得**被上报为"正常完成"——否则消费方（总结、状态播报）无从解释，用户只看到空白。
+
+- 退出原因需要与"正常收尾"区分开（独立的 `EXIT_EMPTY_CONTENT`）
+- 面向用户的收尾应当给出**可执行的解释句**（例：本轮输出预算耗尽、已完成的部分已保留），而不是空字符串或 `(empty)` 占位符
+- 正常回合的文案**逐字不变**（避免"为了解释异常而改变正常体验"）
+
+## 四、代码位置
+
+- 请求与解析：`src/shepherd/core/llm.py`（payload 构造 / 响应字段提取）
+- 逐轮日志与退出原因：`src/shepherd/core/loop.py`（逐轮日志、空返回分支、`EXIT_*` 常量）
+- 请求默认值：`src/shepherd/providers/adapters.py`
+- 配置默认与注入：`src/shepherd/config_loader.py`、`src/shepherd/gateway/run_feishu.py`
+
+## 五、验证方式
+
+1. **回归样本**：构造「`completion_tokens == max_tokens` 且 `content` 为空」的响应对照 ⇒ 断言
+   - 日志出现 `finish=length` 与 `reasoning_len > 0`
+   - **不再**出现 `exit=empty_content`（应由续写路径接管）
+2. **正向对照**：正常文本回复（`completion_tokens < max_tokens`）行为逐字不变
+3. **参数化**：配置显式声明输出预算 ⇒ payload 实测生效；不声明 ⇒ 沿用默认值
+4. **全量回归**：`pytest` 全绿 + 文档门禁（`scripts/check-docs.sh`）与内容合规检查通过
+
+## 六、已知限制
+
+- **成本**：提高输出预算会增加单次调用成本 ⇒ 默认值保持不变，仅在需要时按配置开启
+- **续写**：会多一次调用 ⇒ 必须限制为「仅截断时触发 + 次数上限」
+- **消息序列合法性**是另一类会导致空返回的土壤（非法 role 交替会让部分上游返回空内容），
+  其前置修复属于**独立议题**，不在本文档范围内
+- 上游参考实现（`conversation_loop.py` 的截断识别与续写、`turn_finalizer.py` 的异常收尾解释、
+  `agent_runtime_helpers.py` 对 `reasoning` / `reasoning_content` / `reasoning_details` 的保留与回传）
+  可作为实现时的对照，但**代码不共享**，本仓库独立实现
