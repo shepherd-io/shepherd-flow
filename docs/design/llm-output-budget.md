@@ -77,6 +77,8 @@ tool_calls == []                         （也没有工具调用）
 - 逐轮日志与退出原因：`src/shepherd/core/loop.py`（逐轮日志、空返回分支、`EXIT_*` 常量）
 - 请求默认值：`src/shepherd/providers/adapters.py`
 - 配置默认与注入：`src/shepherd/config_loader.py`、`src/shepherd/gateway/run_feishu.py`
+- **跨厂商差异的归一化契约**（预算参数名 / 截断信号 / 思考字段）：`docs/contracts/adapter-contract.md` §7.2
+  —— 本文只定义判据与处置；**厂商差异一律在适配器层归一化**，调用点不感知厂商
 
 ## 五、验证方式
 
