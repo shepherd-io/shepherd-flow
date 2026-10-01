@@ -83,6 +83,24 @@ class _StubConnect:
         return False
 
 
+class _LatchProbeWS(_StubWS):
+    """帧源：**每投一帧之前**先把去重闩置位。
+
+    这样「闩最终是 False」只可能来自**帧循环体**里那次复位 —— 连接建立时的复位
+    发生在更早，会被本桩重新盖掉 ⇒ 断言不会被 connect 路径侥幸满足。
+    """
+
+    def __init__(self, owner, frames=()):
+        super().__init__(frames)
+        self._owner = owner
+
+    async def __anext__(self):
+        if not self._frames:
+            raise StopAsyncIteration
+        self._owner._ws_stale_warned = True
+        return self._frames.pop(0)
+
+
 def _adapter():
     a = FluteAdapter(endpoint="http://127.0.0.1:8999", agent_id=AGENT, flute_token="t")
     a._running = True
@@ -166,6 +184,68 @@ async def test_watchdog_exits_when_connection_replaced(adapter, monkeypatch):
     adapter._ws_conn = new  # 已经换成新连接
     await asyncio.wait_for(asyncio.create_task(adapter._ws_health_watchdog(old)), 5)
     assert old.ping_count == 0 and old.closed is None
+
+
+# ── v4.7 F4b：同一段静默只报一次（噪声治理，不停体检）────────────────
+#
+# 事故：看门狗按「轮次」判据告警 ⇒ 每 `FLUTE_WS_HEALTH_INTERVAL`(20s) 一条，
+# 实测 4 小时窗口里三个实例各刷 658 / 715 / 719 条（全队系统性、与重启无关）。
+# 判据改成「状态」：一段静默只报一次，收到入站帧后复位。
+# 反证：把 `_ws_stale_warned` 的判据去掉（回到每轮必打）⇒ 第一条用例必须报红。
+
+
+async def test_stale_warn_is_emitted_once_per_silence_window(adapter, monkeypatch, capsys):
+    """同一段静默里 WARN 只允许出现**一次**（≈15 轮检查 ⇒ 1 条，接线前 = 15 条）。"""
+    _fast(monkeypatch, interval=0.02, timeout=0.5, stale=1)
+    ws = _StubWS()
+    adapter._ws_conn = ws
+    adapter._ws_last_rx = time.time() - 300  # 一直没人给它发消息
+
+    task = asyncio.create_task(adapter._ws_health_watchdog(ws))
+    await asyncio.sleep(0.3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    out = capsys.readouterr().out
+    assert ws.ping_count >= 5, f"去重只该省掉日志，不该省掉体检：ping={ws.ping_count}"
+    assert out.count("no inbound frame for") == 1, out
+    assert ws.closed is None, "静默只告警 —— 不得升级成断连"
+
+
+async def test_stale_warn_returns_after_the_next_silence_window(adapter, monkeypatch, capsys):
+    """复位后，下一段静默要**再报一次** —— 「每段一次」，不是「一辈子一次」。"""
+    _fast(monkeypatch, interval=0.02, timeout=0.5, stale=1)
+    ws = _StubWS()
+    adapter._ws_conn = ws
+
+    for label in ("第一段静默", "入站帧复位后的第二段静默"):
+        adapter._ws_last_rx = time.time() - 300  # 静默
+        capsys.readouterr()                      # 本段只数本段
+        task = asyncio.create_task(adapter._ws_health_watchdog(ws))
+        await asyncio.sleep(0.15)                # ≈7 轮检查
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        out = capsys.readouterr().out
+        assert out.count("no inbound frame for") == 1, f"{label}: {out}"
+        adapter._note_inbound_frame()            # 入站帧 ⇒ 复位（生产同一支方法）
+
+
+async def test_inbound_frame_resets_the_stale_warn_latch(monkeypatch):
+    """帧循环体必须复位去重闩 —— 否则「只报一次」会退化成「永不报」。"""
+    _fast(monkeypatch, interval=30)
+    a = _adapter()
+    ws = _LatchProbeWS(a, ['{"event": "connected", "data": {"agent_id": "%s"}}' % AGENT])
+    monkeypatch.setattr(flute_adapter, "_ws_lib", type("L", (), {"connect": _StubConnect(ws)}))
+
+    await a._connect_ws()
+
+    assert a._ws_stale_warned is False, "收到入站帧必须复位静默告警去重闩"
+    if a._ws_health_task is not None:  # 干净收尾，别留悬挂任务
+        a._ws_health_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await a._ws_health_task
 
 
 # ── 接线：连上即起、开关可摘 ────────────────────────────────────────

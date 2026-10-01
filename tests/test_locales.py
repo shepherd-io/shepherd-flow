@@ -125,11 +125,13 @@ class TestLanguageFallback:
 class TestPathToolActionKeys:
     """路径类工具 action 级缺键补齐（运行时日志实证：missing key 'tool.action.*'）.
 
-    三个键此前**两个语言文件都没有** ⇒ 每次调用都回落通用字段扫描 + 刷告警日志。
+    这些键此前**两个语言文件都没有** ⇒ 每次调用都回落通用字段扫描 + 刷告警日志。
+    `write_file` 是后补的一例（运行时日志实证：`[locales] missing key
+    'tool.action.write_file' (lang=zh, source=en)`)。
     """
 
-    #: 运行时日志点名的三个缺键 · Keys missing in both language files
-    MISSING_KEYS = ("terminal", "read_file", "search_files")
+    #: 运行时日志点名的缺键 · Keys missing in both language files
+    MISSING_KEYS = ("terminal", "read_file", "write_file", "search_files")
 
     @pytest.mark.parametrize("tool", MISSING_KEYS)
     def test_keys_exist_in_both_languages(self, tool):
@@ -144,7 +146,9 @@ class TestPathToolActionKeys:
         """模板只放**对象**：label 已表达动作 ⇒ 避免「读取: 读取 x」动词重复."""
         assert LocaleManager("zh").t("tool.action.terminal") == "{command}"
         assert LocaleManager("zh").t("tool.action.read_file") == "{path}"
+        assert LocaleManager("zh").t("tool.action.write_file") == "{path}"
         assert LocaleManager("zh").t("tool.action.search_files") == "{pattern}"
+        assert LocaleManager("en").t("tool.action.write_file") == "{path}"
         assert LocaleManager("en").t("tool.action.search_files") == "{pattern}"
 
     def test_lookup_with_args_logs_no_missing_key(self, caplog):

@@ -343,7 +343,9 @@ DEFAULT_CONFIG: dict = {
         # 依据：docs/design/message-reliability.md 附录「投递链路可靠性修复要求」F7。
         #   背景：飞书 App 后台默认订阅了若干本网关**并不处理**的事件
         #   （`im.chat.access_event.bot_p2p_chat_entered_v1` /
-        #    `im.message.message_read_v1` …）。lark_oapi 的 WS 客户端遇到未注册
+        #    `im.message.message_read_v1` /
+        #    `im.message.reaction.created_v1` / `im.message.reaction.deleted_v1` …）。
+        #   lark_oapi 的 WS 客户端遇到未注册
         #   处理器的事件 ⇒ 抛 EventException ⇒ `logger.error` 刷屏（实测某实例
         #    1220 条），真问题被淹没。
         # 🔴 判据是**清单**，不是猜测：哪些事件可以静默是**部署事实**（取决于
@@ -357,9 +359,14 @@ DEFAULT_CONFIG: dict = {
             # 静默清单：只列**本网关不处理**的事件类型名（不带 `p2.` 前缀）。
             # ⚠️ 只做减法**方向安全**：漏写 ⇒ 继续 ERROR（吵但不丢）；
             #    已有真实处理器的事件**绝不会**被覆盖 ⇒ 不存在「吞掉要处理的事件」。
+            #   表情回应（reaction）事件：网关只**发**回执表情，从不消费别人给的
+            #   表情 ⇒ 无 handler 属良性。此前没进清单 ⇒ 每次被点表情都打一条
+            #   `[Lark] [ERROR] … processor not found`（污染日志）。
             "types": [
                 "im.chat.access_event.bot_p2p_chat_entered_v1",
                 "im.message.message_read_v1",
+                "im.message.reaction.created_v1",
+                "im.message.reaction.deleted_v1",
             ],
         },
     },

@@ -36,7 +36,8 @@ except ImportError:
 #   开关：FLUTE_WS_HEALTH_CHECK=0 摘除（回到接线前行为）
 #   FLUTE_WS_HEALTH_INTERVAL  检查间隔（秒，默认 20）
 #   FLUTE_WS_HEALTH_TIMEOUT   等 pong 超时（秒，默认 25）⇒ 超时即判失联
-#   FLUTE_WS_HEALTH_STALE     收帧静默多久算「可疑」（秒，默认 90；只告警不断连）
+#   FLUTE_WS_HEALTH_STALE     收帧静默多久算「可疑」（秒，默认 90；只告警不断连，
+#                             同一段静默**只报一次**，收到入站帧后复位）
 _WS_HEALTH_CHECK = os.environ.get("FLUTE_WS_HEALTH_CHECK", "1") != "0"
 _WS_HEALTH_INTERVAL = float(os.environ.get("FLUTE_WS_HEALTH_INTERVAL", "20"))
 _WS_HEALTH_TIMEOUT = float(os.environ.get("FLUTE_WS_HEALTH_TIMEOUT", "25"))
@@ -297,6 +298,10 @@ class FluteAdapter(PlatformAdapter):
         # v4.6 F4: 连接健康检查（客户端自知失联的凭证）
         self._ws_health_task: asyncio.Task | None = None   # 看门狗任务
         self._ws_last_rx: float = 0.0                      # 最近一次收到任何帧的时刻
+        # v4.7 F4b: 「收帧静默超阈值」只报**一次**（同 `_alerted_negotiation` 的去重
+        # 手法）—— 同一段静默每 20 秒复读一条，实测 4 小时 658~719 条/实例，
+        # 是纯噪声；收到任何入站帧后复位，下一段静默再报一次。
+        self._ws_stale_warned: bool = False
         # ── v4.4 协议协商状态 · protocol negotiation state ──
         self._ws_conn = None                     # 当前 WS 连接（回 hello_ack 用）
         self._server_protocol_version: str = ""
@@ -595,13 +600,25 @@ class FluteAdapter(PlatformAdapter):
                 print(f"[flute] WS reconnecting in {delay:.1f}s (connection #{self._ws_connect_count})...")
                 await asyncio.sleep(delay)
 
+    def _note_inbound_frame(self) -> None:
+        """记一次「链路刚有动静」：刷新收帧新鲜度 ＋ 复位静默告警去重闩。
+
+        v4.7 F4b · 两个置位点（新连接 / 收到任一帧）都走这里，保证
+        「同一段静默只报一次」不会退化成「一辈子只报一次」—— 有帧 ⇒ 复位 ⇒
+        下一段静默重新告警。
+        """
+        self._ws_last_rx = time.time()
+        self._ws_stale_warned = False
+
     async def _ws_health_watchdog(self, ws) -> None:
         """v4.6 F4 · 客户端自知失联：定期 ping/pong 健康检查。
 
         设计依据 docs/design/message-reliability.md 附录 F4。行为：
           * 每 `_WS_HEALTH_INTERVAL` 秒发一次 WS 级 ping，在 `_WS_HEALTH_TIMEOUT` 内等 pong；
           * 等不到 ⇒ **判定失联**（ERROR 日志，带已静默时长）⇒ 主动断开 ⇒ `_ws_loop` 重连；
-          * 收帧静默超过 `_WS_HEALTH_STALE` ⇒ WARN（只提示，不断开空闲但正常的链路）。
+          * 收帧静默超过 `_WS_HEALTH_STALE` ⇒ WARN（只提示，不断开空闲但正常的链路）；
+            v4.7 F4b：**同一段静默只报一次**，收到入站帧后复位（见
+            :meth:`_note_inbound_frame`）—— 复读 600 遍不是可观测性。
 
         为什么不能只靠底层 keepalive：静默失效恰恰是「对端不发 FIN、事件循环又被打满」
         这一类场景 —— 那时底层心跳既没机会判死，也没有任何人会去重连。
@@ -638,11 +655,20 @@ class FluteAdapter(PlatformAdapter):
                 latency_ms = (time.time() - started) * 1000
                 silent = time.time() - self._ws_last_rx
                 if silent > _WS_HEALTH_STALE:
-                    print(
-                        f"[flute] WS health WARN: pong ok ({latency_ms:.0f}ms) but no "
-                        f"inbound frame for {silent:.0f}s ({self.agent_id})",
-                        flush=True,
-                    )
+                    # v4.7 F4b: **同一段静默只报一次** —— 判据是「状态」，不是「轮次」。
+                    #   轮次判据（每 interval 一条）只是把「连接健康」写成复读机：
+                    #   实测全队三实例各刷 658~719 条/4h，真问题会被自己的噪声淹没。
+                    #   复位点见 `_ws_last_rx` 的置位处（收到入站帧 ⇒ 清零重来）。
+                    if not self._ws_stale_warned:
+                        print(
+                            f"[flute] WS health WARN: pong ok ({latency_ms:.0f}ms) but no "
+                            f"inbound frame for {silent:.0f}s ({self.agent_id})",
+                            flush=True,
+                        )
+                        self._ws_stale_warned = True
+                else:
+                    # 静默未超阈值 ⇒ 回到「未告警」状态（阈值可配，允许中途改动）
+                    self._ws_stale_warned = False
             except asyncio.CancelledError:
                 raise  # 取消必须继续向上传播（_ws_loop 的 finally 会 cancel 本任务）
             except Exception as e:  # 看门狗自身异常不得弄死连接或任务
@@ -684,7 +710,7 @@ class FluteAdapter(PlatformAdapter):
         ) as ws:
             self._ws_connect_count += 1
             self._ws_last_connected = time.time()
-            self._ws_last_rx = time.time()          # v4.6 F4: 收帧新鲜度起点
+            self._note_inbound_frame()              # v4.6 F4 / v4.7 F4b: 新鲜度起点 + 复位去重闩
             self._ws_conn = ws                      # v4.4: 回 hello_ack 用
             # v4.4: 新连接 → 回到未定级，等新的 connected/hello 重新握手定为
             self._negotiation_state = NEGOTIATED_UNKNOWN
@@ -697,7 +723,7 @@ class FluteAdapter(PlatformAdapter):
             async for raw in ws:
                 if not self._running:
                     break
-                self._ws_last_rx = time.time()      # v4.6 F4: 有帧即新鲜
+                self._note_inbound_frame()          # v4.6 F4: 有帧即新鲜
                 try:
                     data = json.loads(raw)
                 except json.JSONDecodeError:

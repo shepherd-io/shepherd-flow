@@ -134,6 +134,40 @@ def test_both_default_types_are_silent(isolated_home):
         assert _dispatch(handler, event_type) is None
 
 
+def test_reaction_events_are_silent_by_default(isolated_home):
+    """表情回应事件也必须在默认清单里（网关只**发**表情，从不消费别人的）。
+
+    实证：生产日志 `[Lark] [ERROR] handle message failed, … err: processor not
+    found, type: im.message.reaction.created_v1 / deleted_v1` —— 良性事件被记成
+    ERROR。判据：这两类事件接线后**静默**，且接线前**确实**没有处理器（不是空转）。
+    """
+    reaction_types = (
+        "im.message.reaction.created_v1",
+        "im.message.reaction.deleted_v1",
+    )
+
+    # 接线前：确实抛（= 生产那条 ERROR 是真的，本次是补清单而不是重复接线）
+    for event_type in reaction_types:
+        with pytest.raises(EventException) as ei:
+            _dispatch(_handler(), event_type)
+        assert "processor not found" in str(ei.value)
+
+    handler = _handler()
+    installed = silent_events.install(handler, "")
+    for event_type in reaction_types:
+        assert event_type in installed, f"默认清单应含 {event_type}，实得 {installed}"
+        assert _dispatch(handler, event_type) is None
+
+
+def test_default_list_and_fallback_list_agree(isolated_home):
+    """默认清单（config_loader）与兜底清单（`_FALLBACK_TYPES`）同增同减。
+
+    兜底那份只在「配置整层读不到」时生效 —— 两份漂移 = 同一类事件在两种环境下
+    行为不同（一份静默、一份 ERROR），正是本层要消灭的不一致。
+    """
+    assert silent_events.silent_types("") == silent_events._FALLBACK_TYPES
+
+
 # ── D ────────────────────────────────────────────────────────────────────
 
 def test_d_real_processor_is_never_overwritten(isolated_home):

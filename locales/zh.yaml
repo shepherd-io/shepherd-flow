@@ -177,6 +177,7 @@ tool:
     #    「读取: 读取 x」式动词重复；缺参仍自动回落通用字段扫描。
     terminal: "{command}"
     read_file: "{path}"
+    write_file: "{path}"
     search_files: "{pattern}"
     story_approval:                    # 单工具多动作（按 args[action] 分支）
       request: "申请放行 {story_id}"

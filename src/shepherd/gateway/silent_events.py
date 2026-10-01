@@ -4,7 +4,9 @@
 
   飞书 App 后台默认订阅了若干**本网关并不处理**的事件
   （``im.chat.access_event.bot_p2p_chat_entered_v1`` /
-  ``im.message.message_read_v1`` …）。lark_oapi 的 WS 长连接客户端收到
+  ``im.message.message_read_v1`` /
+  ``im.message.reaction.created_v1`` / ``im.message.reaction.deleted_v1`` …）。
+  lark_oapi 的 WS 长连接客户端收到
   **未注册处理器**的事件时，走 ``dispatcher_handler`` 的
   ``do_without_validation()``（新版为 ``_do_without_validation()``）⇒ 抛
   ``EventException("processor not found, type: …")``
@@ -55,6 +57,8 @@ CONFIG_TYPES = "gateway.silent_events.types"
 _FALLBACK_TYPES: tuple[str, ...] = (
     "im.chat.access_event.bot_p2p_chat_entered_v1",
     "im.message.message_read_v1",
+    "im.message.reaction.created_v1",
+    "im.message.reaction.deleted_v1",
 )
 
 #: lark_oapi 事件分发用的键前缀（``<schema>.<event_type>``，schema 恒为 p2）
