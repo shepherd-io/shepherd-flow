@@ -267,10 +267,13 @@ class TestReviewClock:
         ) == pytest.approx(3600, abs=5)
 
         # 到点 ⇒ delay 0 ⇒ **仍然会触发**（不是「永不到点」）
+        # 用容差而非精确相等：DB 侧复盘时钟是**秒级**（``datetime('now','localtime')``），
+        # 而本用例的 t0 是微秒级 ⇒ 秒边界落在 (t0, 落库时刻] 之间时残余 = 1-frac(t0) > 0，
+        # 严格 `== 0.0` 会偶发红（线上样本 +0.005581s）。允许微秒级漂移，避免墙钟竞态。
         lt._LAST_TICK_IN_PROCESS.clear()
         assert lt.seconds_until_due(
             "agent-a", interval, now=t0 + timedelta(hours=6)
-        ) == 0.0
+        ) == pytest.approx(0, abs=0.05)
 
     def test_clock_is_per_profile(self, runtime_db):
         """时钟按 profile 隔离 —— 一个 Agent 的复盘不会推着别人走。"""
