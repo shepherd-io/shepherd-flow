@@ -8,6 +8,10 @@
 4. **失败降级**：刻印失败但会话不受影响（有日志）
 5. **小模型可配**：配置项存在 + **默认行为不变**
 6. **不回归**：接线前后「闸门回执 / 写入」行为逐字一致
+7. **转后台 ≠ 丢**：超宽限的后台刻印**跑在常驻监督循环上** —— 宿主会话循环关停
+   不再掐掉它（旧行为：当场 ``cancelled`` ⇒ 永不落盘）
+8. **四结局可区分**：`[outcome=done|cancelled|failed|timeout]` 稳定标签，
+   `done` 行带**产出条数 + 落盘位置**，四种留痕互不冒充
 
 ⚠️ 本文件同时是「一次读会话 ⇒ 两个出口」的证据：``load_messages`` 只调一次。
 
@@ -47,9 +51,11 @@ from shepherd.gateway.imprint_async import (  # noqa: E402
     IMPRINT_ASYNC_FLAG,
     IMPRINT_EXIT_B_FLAG,
     ImprintDispatcher,
+    drain_imprint_jobs,
     imprint_async_enabled,
     imprint_config,
     imprint_defaults,
+    pending_imprint_jobs,
 )
 from shepherd.gateway.markdown_compat import MarkdownCompat  # noqa: E402
 from shepherd.learning import skill_autocreator as SAC  # noqa: E402
@@ -234,42 +240,74 @@ class TestDispatcher:
         assert d2.grace_seconds == DEFAULT_GRACE_SECONDS
 
 
-class TestCancellationLeavesTrace:
-    """🔴 关停 / 取消 **必须留痕** —— 原本「被取消」是完全静默的。
+class TestBackgroundSurvivesHostLoopClose:
+    """🔴 本卡修的缺陷：超宽限转后台的刻印，**宿主会话循环关停**不得把它掐掉。
 
-    这里刻意用**独立的宿主循环**（``asyncio.run``）：既有用例全部跑在活着的
-    测试循环里（pytest-asyncio），永远走不到「循环收尾时掐掉在跑的任务」那一步
-    —— 而这正是缺陷上线的最后一环。``asyncio.run`` 返回时，CPython 的
-    ``_cancel_all_tasks`` 会取消仍 pending 的任务：对**已取消**的任务它只做
-    ``if task.cancelled(): continue``，不调异常处理器、不打任何日志。
+    ⚠️ **契约变更（本卡）**：旧行为是「转后台 ⇒ 同时被 ``asyncio.run`` 收尾时的
+    ``_cancel_all_tasks`` 当场取消 ⇒ 这一次刻印**永远不落盘**」（生产实测：近 7 天
+    45 次「转后台」，45 次与「被取消」落在**同一秒**，一次都没跑完）。
+    新契约：后台工作跑在进程级**常驻监督循环**上，会话循环关不关与它无关 ⇒
+    **跑完 + 落盘 + 留 ``outcome=done`` 痕**。
+    「被取消」留痕仍然存在，但只在**进程关停收尾**（``drain_imprint_jobs``）出现
+    —— 见 :class:`TestStopDrainLeavesTrace`。
     """
 
-    def test_cancelled_background_imprint_leaves_a_visible_trace(self, capsys):
-        """宽限期后未完成 ⇒ 转后台；宿主循环关闭 ⇒ 至少一行可见留痕。"""
+    def test_background_work_outlives_the_host_loop(self, capsys):
+        """宽限期后未完成 ⇒ 转后台；宿主循环关闭 ⇒ 后台**照旧跑完**（不是取消）。"""
+        finished: list[str] = []
+        dispatchers: list[ImprintDispatcher] = []
+
         async def _main():
             d = ImprintDispatcher(grace_seconds=0.01, timeout_seconds=30.0)
-            started = asyncio.Event()
+            dispatchers.append(d)
 
             async def _slow():
-                started.set()
-                await asyncio.sleep(30)  # 远没跑完
-                return "never"
+                await asyncio.sleep(0.3)  # 远慢于宽限期
+                finished.append("finished")
+                return "late"
 
-            assert await d.run(_slow, what="slow-imprint") is None
+            assert await d.run(_slow, what="outliving-imprint", ref="sess-live") is None
             assert d.pending_background() == 1, "本该转后台继续"
-            await asyncio.wait_for(started.wait(), timeout=1.0)
             # 宿主循环随后关闭 —— **不显式 cancel**，交给运行时（与生产同一条路）
 
         asyncio.run(_main())
 
-        out = capsys.readouterr().out
-        assert "slow-imprint" in out, f"取消没留痕：{out!r}"
-        assert "被取消" in out and "cancelled" in out, f"没说清是「取消」：{out!r}"
-        # 必须与「成功 / 失败」区分开：取消是第三种结局
-        assert "既非成功也非失败" in out, out
+        # 宿主循环已经关了：后台那一次必须自己跑完（旧实现此刻早被掐掉）
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not finished:
+            time.sleep(0.05)
 
-    def test_loop_shutdown_trace_is_not_mistaken_for_success(self, capsys):
-        """取消留痕不得冒充成功：同一行里没有成功/失败字样。"""
+        out = capsys.readouterr().out
+        assert finished == ["finished"], f"宿主循环一关，后台刻印就被掐掉了：{out!r}"
+        assert "[outcome=done]" in out, f"跑完了却没留成功痕迹：{out!r}"
+        assert "[outcome=cancelled]" not in out, f"不该被取消：{out!r}"
+        assert dispatchers[0].pending_background() == 0
+        assert pending_imprint_jobs() == 0
+
+
+class TestStopDrainLeavesTrace:
+    """进程关停收尾：窗口内跑不完 ⇒ **取消 + 留痕**（绝不静默丢弃）。"""
+
+    def test_drain_cancels_residual_and_leaves_a_locating_trace(self, capsys):
+        """关停收尾有界窗口：跑不完 ⇒ 取消 + ``outcome=cancelled`` + ``ref``（可补跑）。"""
+        async def _main():
+            d = ImprintDispatcher(grace_seconds=0.01, timeout_seconds=30.0)
+
+            async def _never():
+                await asyncio.sleep(30)  # 窗口内跑不完
+
+            assert await d.run(_never, what="cancelled-imprint", ref="sess-x") is None
+
+        asyncio.run(_main())
+        residual = drain_imprint_jobs(0.05)  # 有界窗口 0.05s ⇒ 必然跑不完
+        out = capsys.readouterr().out
+        assert residual >= 1, f"窗口内跑不完应报残余：{out!r}"
+        assert "cancelled-imprint" in out and "被取消" in out, f"取消没留痕：{out!r}"
+        assert "[outcome=cancelled]" in out, out
+        assert "sess-x" in out, "丢失留痕必须能定位到是哪一次（否则无从补跑）"
+
+    def test_cancel_trace_is_not_mistaken_for_success(self, capsys):
+        """取消留痕不得冒充成功：那一行里没有「完成 / 静默降级」字样。"""
         async def _main():
             d = ImprintDispatcher(grace_seconds=0.01, timeout_seconds=30.0)
 
@@ -279,13 +317,126 @@ class TestCancellationLeavesTrace:
             await d.run(_slow, what="cancelled-imprint")
 
         asyncio.run(_main())
+        drain_imprint_jobs(0.05)
 
-        lines = [ln for ln in capsys.readouterr().out.splitlines()
-                 if "cancelled-imprint" in ln]
-        assert lines, "取消那一行没有打出来"
-        trace = "\n".join(lines)
-        assert "被取消" in trace
+        trace = "\n".join(
+            ln for ln in capsys.readouterr().out.splitlines() if "被取消" in ln
+        )
+        assert trace, "取消那一行没有打出来"
+        assert "[outcome=cancelled]" in trace
         assert "⇒ 静默降级" not in trace and "失败 ⇒" not in trace, trace
+        assert "[outcome=done]" not in trace and "完成 · done" not in trace, trace
+
+
+class TestFourOutcomesAreDistinguishable:
+    """判据 2：日志能区分四种结局 —— 完成（含条数）/ 取消 / 失败降级 / 超时.
+
+    ``[outcome=…]`` 是**稳定标签**：只认中文词查不准 —— ``grep 完成`` 会命中
+    「未在宽限期 0.25s 内**完成**」这句里的词（假阳性，实测 122 条）。
+    """
+
+    async def test_all_four_tags_appear_and_do_not_impersonate_each_other(self, capsys):
+        d = ImprintDispatcher(grace_seconds=1.0, timeout_seconds=0.05)
+        d_slow = ImprintDispatcher(grace_seconds=0.01, timeout_seconds=30.0)
+
+        async def _ok():
+            return "summary"
+
+        async def _boom():
+            raise RuntimeError("刻印挂了")
+
+        async def _hang():
+            await asyncio.sleep(5)
+
+        async def _never():
+            await asyncio.sleep(30)
+
+        assert await d.run(
+            _ok, what="four-done", outcome=lambda r: "沉淀 2 条 / 重复 1 条 · 落盘 /x/memory.db"
+        ) == "summary"
+        assert await d.run(_boom, what="four-failed") is None
+        assert await d.run(_hang, what="four-timeout") is None
+        assert await d_slow.run(_never, what="four-cancelled") is None
+        assert drain_imprint_jobs(0.05) >= 1  # 关停收尾 ⇒ 取消残余
+
+        out = capsys.readouterr().out
+
+        def _tagged(name: str) -> str:
+            hits = [ln for ln in out.splitlines() if f"{name}:" in ln and "[outcome=" in ln]
+            assert len(hits) == 1, f"{name} 的结局行应恰好一行：{hits!r}"
+            return hits[0]
+
+        done, failed, timeout, cancelled = (
+            _tagged("four-done"), _tagged("four-failed"),
+            _tagged("four-timeout"), _tagged("four-cancelled"),
+        )
+        assert "[outcome=done]" in done and "完成 · done" in done
+        # 完成行必须带**产出条数 + 落盘位置**（否则修没修好下次还是看不出）
+        assert "沉淀 2 条" in done and "重复 1 条" in done and "落盘 /x/memory.db" in done
+        assert "[outcome=failed]" in failed and "未产出" in failed and "RuntimeError" in failed
+        assert "[outcome=timeout]" in timeout and "未产出" in timeout
+        assert "[outcome=cancelled]" in cancelled and "未产出" in cancelled
+        # 四行互不冒充：每行只带自己那一个 outcome 标签
+        for line, tag in (
+            (done, "done"), (failed, "failed"),
+            (timeout, "timeout"), (cancelled, "cancelled"),
+        ):
+            assert line.count("[outcome=") == 1, line
+            assert f"[outcome={tag}]" in line, line
+
+    async def test_done_trace_is_emitted_even_without_counts(self, capsys):
+        """成功但没给描述器 ⇒ 仍要留 ``outcome=done``（不许因为「没数据」就不留痕）。"""
+        d = ImprintDispatcher(grace_seconds=1.0)
+
+        async def _ok():
+            return None
+
+        assert await d.run(_ok, what="done-no-counts") is None
+        line = next(
+            ln for ln in capsys.readouterr().out.splitlines() if "done-no-counts:" in ln
+        )
+        assert "[outcome=done]" in line and "无（该轮无沉淀" in line, line
+
+
+class TestSuccessTraceIsWiredThroughThePipeline:
+    """接线侧：真管线跑一次 ⇒ ``outcome=done`` 那行带**条数 + 落盘位置 + 会话 ref**。"""
+
+    async def test_pipeline_done_trace_carries_counts_store_and_ref(self, capsys):
+        adapter = _SpyFeishuAdapter()
+        core = _core(
+            adapter,
+            memory_gate=_gate_stub(stored=2, duplicates=1, filtered=3),
+            imprint_dispatcher=ImprintDispatcher(grace_seconds=1.0),
+        )
+        _pipeline_stubs(core)
+        await core._run_processing_pipeline(_msg(), _user())
+
+        done = [
+            ln for ln in capsys.readouterr().out.splitlines() if "[outcome=done]" in ln
+        ]
+        assert len(done) == 1, done
+        assert "沉淀 2 条" in done[0] and "重复 1 条" in done[0] and "过滤 3 条" in done[0]
+        assert "落盘 " in done[0], done[0]
+        assert "ref=sess-1" in done[0], done[0]
+
+    async def test_pipeline_background_handoff_carries_ref(self, capsys):
+        """转后台那一行也要带 ``ref``（会话 id）—— 丢失时据此补跑。"""
+        adapter = _SpyFeishuAdapter()
+        core = _core(
+            adapter,
+            memory_gate=_gate_stub(delay=0.4),
+            imprint_dispatcher=ImprintDispatcher(grace_seconds=0.05, timeout_seconds=5.0),
+        )
+        _pipeline_stubs(core)
+        await core._run_processing_pipeline(_msg(), _user())
+
+        handoff = [
+            ln for ln in capsys.readouterr().out.splitlines() if "[phase=handoff]" in ln
+        ]
+        assert len(handoff) == 1, handoff
+        assert "转后台继续" in handoff[0] and "ref=sess-1" in handoff[0], handoff[0]
+        await asyncio.sleep(0.6)  # 后台那一次跑完（免得跨用例残留）
+
 
 
 class TestDegradationLeavesTrace:
@@ -690,3 +841,68 @@ class TestExtractionModelIsSwappable:
         assert "_imprint_settings = imprint_config(_profile_config)" in src
         assert '_gate_model = _imprint_settings["model"]' in src
         assert "ImprintDispatcher.from_profile_config(_profile_config)" in src
+
+
+def _drain_fn_from_source(drain_impl):
+    """从 ``run_feishu.py`` 源码里取 ``_drain_imprint_on_stop``（模块级重依赖，不能 import）.
+
+    只替掉 ``drain_imprint_jobs`` 这一个外部依赖：结论来自**线上那几行**，
+    而不是测试里重写的逻辑（循环论证是这类验证最常见的失效模式）。
+    """
+    tree = ast.parse(RUN_FEISHU.read_text(encoding="utf-8"))
+    wanted = ("_drain_imprint_on_stop",)
+    picked = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    assert [n.name for n in picked] == list(wanted), [n.name for n in picked]
+    ns: dict = {"drain_imprint_jobs": drain_impl}
+    exec(compile(ast.Module(body=picked, type_ignores=[]), "<rf:_drain>", "exec"), ns)
+    return ns["_drain_imprint_on_stop"]
+
+
+class TestShutdownDrainsBackgroundImprint:
+    """关停接线：后台刻印跑在**常驻循环**上 ⇒ 进程关停是它唯一可能被掐掉的时刻.
+
+    所以 ``_shutdown_handler`` 必须收尾一次（有界窗口 ⇒ 落盘 / 留痕），
+    且这个收尾**绝不许挡住退出**（失败只打印）。
+    """
+
+    def test_shutdown_handler_calls_the_drain(self):
+        tree = ast.parse(RUN_FEISHU.read_text(encoding="utf-8"))
+        fn = next(
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_shutdown_handler"
+        )
+        calls = [
+            n for n in ast.walk(fn)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "_drain_imprint_on_stop"
+        ]
+        assert calls, "关停必须收尾一次后台刻印（否则它是唯一会被静默掐掉的那个）"
+
+    def test_drain_passes_a_bounded_window_and_reports_residual(self, capsys):
+        seen: dict = {}
+
+        def _fake(seconds):
+            seen["seconds"] = seconds
+            return 2
+
+        fn = _drain_fn_from_source(_fake)
+        fn(1.5)
+        out = capsys.readouterr().out
+        assert seen == {"seconds": 1.5}, "得给一个**有界**窗口，别无限期拖住退出"
+        assert "2 次刻印未在" in out and "可据此补跑" in out, out
+
+    def test_drain_is_silent_when_nothing_is_in_flight(self, capsys):
+        fn = _drain_fn_from_source(lambda seconds: 0)
+        fn()
+        out = capsys.readouterr().out
+        assert "未在" not in out, f"无残余不该刷屏：{out!r}"
+
+    def test_drain_failure_never_blocks_the_exit(self, capsys):
+        def _boom(seconds):
+            raise RuntimeError("drain 崩了")
+
+        fn = _drain_fn_from_source(_boom)
+        fn()          # 不许抛：收尾失败也要让进程走
+        out = capsys.readouterr().out
+        assert "关停收尾失败" in out and "RuntimeError" in out, out

@@ -110,7 +110,11 @@ from shepherd.gateway.tool_use_enforcer import ToolUseEnforcer
 from shepherd.memory.gate import MemoryGate
 from shepherd.memory.capacity import CapacityManager
 from shepherd.gateway.review_agent import create_review_agent
-from shepherd.gateway.imprint_async import ImprintDispatcher, imprint_config
+from shepherd.gateway.imprint_async import (
+    ImprintDispatcher,
+    drain_imprint_jobs,
+    imprint_config,
+)
 from shepherd.learning.skill_candidates import SkillCandidateQueue
 from shepherd.core.llm import LLM
 from shepherd.config_loader import load_profile_config
@@ -4156,12 +4160,36 @@ def _notify_shutdown_feishu() -> None:
     _send_home_channel_text(reporter.locales.t("commands.shutting_down"))
 
 
+def _drain_imprint_on_stop(grace_seconds: float = 2.0) -> None:
+    """关停收尾：给在跑的刻印一个有界窗口 · Bounded imprint drain before we go.
+
+    超宽限的刻印跑在 ``imprint_async`` 的**常驻监督循环**上（脱离每条消息那次性
+    循环）⇒ 进程关停是它**唯一**可能被掐掉的时刻。窗口内跑完 ⇒ 落盘
+    （``outcome=done``）；跑不完 ⇒ 取消并留痕（``outcome=cancelled`` 带 ``ref``，
+    可据此补跑）。**绝不静默丢弃**，也绝不无限期拖住退出。
+    """
+    try:
+        residual = drain_imprint_jobs(grace_seconds)
+    except Exception as exc:  # noqa: BLE001 - 收尾失败绝不挡住退出
+        print(f"[imprint] 关停收尾失败：{type(exc).__name__}: {exc}", flush=True)
+        return
+    if residual:
+        print(
+            f"[imprint] 关停收尾：{residual} 次刻印未在 {grace_seconds:.0f}s 窗口内跑完"
+            f" ⇒ 已取消并留痕（上方有 outcome=cancelled + ref，可据此补跑）",
+            flush=True,
+        )
+
+
 def _shutdown_handler(signum, frame):
     global _shutting_down
     _shutting_down = True
     print(f"\n[SIGTERM] Gateway shutting down — profile: {PROFILE}", flush=True)
     # 消息后台 worker 优雅退出（非阻塞：投递 sentinel，不 join）
     _stop_msg_worker()
+    # 🔴 刻印收尾（本卡）：超宽限的后台刻印跑在常驻监督循环上，进程关停是它唯一
+    #    可能被掐掉的时刻 —— 先给一个有界收尾窗口（落盘 / 留痕），再启动强制退出计时。
+    _drain_imprint_on_stop()
     # 飞书关停通知移到 daemon 线程，避免信号 handler 里同步网络 I/O 卡死进程
     threading.Thread(target=_notify_shutdown_feishu, daemon=True).start()
     # 延迟 3 秒强制退出：给飞书通知 + WS ACK 留时间，os._exit 绕过可能卡住的清理

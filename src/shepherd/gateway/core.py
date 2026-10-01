@@ -2424,6 +2424,29 @@ class GatewayCore:
         #    （派发器未接线 = ``None`` ⇒ 退回同步 ``await``，既有流程逐字不变。）
         gate_summary = None  # bilingual summary for Feishu feedback
 
+        # 刻印产出计数（**成功留痕**用 · 本卡补的可观测性缺口）：闸门真跑完才有值。
+        imprint_counts: dict[str, int] = {}
+
+        def _memory_store_hint() -> str:
+            """记忆落盘位置 · Where memories land —— 留痕必须说清「落到哪」。"""
+            try:
+                from shepherd.paths import get_memory_db_path
+
+                return get_memory_db_path()
+            except Exception:  # noqa: BLE001 - 取不到位置不该影响留痕
+                return "(位置未知)"
+
+        def _imprint_outcome(_result: Any) -> str:
+            """一次刻印的产出 → 一行（``outcome=done`` 的正文）· One-line outcome."""
+            if not imprint_counts:
+                return "无沉淀（闸门未运行 / 会话未达门槛）"
+            return (
+                f"沉淀 {imprint_counts.get('stored', 0)} 条 / "
+                f"重复 {imprint_counts.get('duplicates', 0)} 条 / "
+                f"过滤 {imprint_counts.get('filtered', 0)} 条 · "
+                f"落盘 {_memory_store_hint()}"
+            )
+
         async def _imprint() -> Optional[str]:
             """刻印一段：出口 A → 出口 B → 回执 · One imprint pass."""
             summary = None
@@ -2445,6 +2468,13 @@ class GatewayCore:
                             user_id=user_id,
                         )
                     if gate_result is not None:
+                        # 成功留痕的产出计数（本卡）：**闸门真跑完**才填 ⇒
+                        # outcome=done 那一行里的「沉淀 N 条」有据可查。
+                        imprint_counts.update(
+                            stored=gate_result.stored,
+                            duplicates=gate_result.duplicates,
+                            filtered=gate_result.filtered,
+                        )
                         logger.info(
                             "MemoryGate: session %s → %d candidates, %d stored, %d duplicates",
                             session_id,
@@ -2543,7 +2573,15 @@ class GatewayCore:
         elif self._memory_gate or self._skill_candidates is not None:
             if self._imprint_dispatcher is not None:
                 # 🔴 绝不阻塞会话：宽限期内同步，超出转后台（失败静默降级）。
-                gate_summary = await self._imprint_dispatcher.run(_imprint, what="imprint")
+                #    🔴 四结局留痕（``outcome=done|cancelled|failed|timeout``）＋
+                #    ``ref=会话`` —— 没有它，「刻印到底成没成、成了几条、落到哪」
+                #    在生产日志里查不出来，「未产出」也无法据此补跑。
+                gate_summary = await self._imprint_dispatcher.run(
+                    _imprint,
+                    what="imprint",
+                    outcome=_imprint_outcome,
+                    ref=session_id,
+                )
             else:
                 gate_summary = await _imprint()
 
