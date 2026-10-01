@@ -238,14 +238,19 @@ class TestParseLayerObservability:
         assert capture.payloads[0]["max_tokens"] == 4096
 
     @pytest.mark.asyncio
-    async def test_anthropic_normal_reply_keeps_provider_word(self):
-        """正常收尾保留提供方原词（``end_turn``）+ 思考长度 0。"""
+    async def test_anthropic_normal_reply_maps_to_unified_stop(self):
+        """正常收尾归一为统一枚举 ``stop``（``end_turn`` ⇒ ``stop``）+ 思考长度 0。
+
+        词汇表按契约 §7.2 ① 扩为「四族原词 → 统一枚举」
+        （``length`` / ``stop`` / ``tool_calls`` / 其它）；此前只对齐截断词、
+        其余原样透传，调用点没有稳定的「正常收尾」值可用。
+        """
         client, capture = _llm_with_capture("anthropic", ANTHROPIC_TEXT_BODY)
         with patch.object(llm_mod.httpx, "AsyncClient", lambda **kw: capture):
             result = await client.chat([{"role": "user", "content": "hi"}])
 
         assert result["content"] == "结论：没问题"
-        assert result["finish_reason"] == "end_turn"
+        assert result["finish_reason"] == "stop"
         assert result["reasoning_len"] == 0
 
     @pytest.mark.asyncio
@@ -272,11 +277,21 @@ class TestParseLayerObservability:
         assert result["usage"] == {"input_tokens": 0, "output_tokens": 0}
 
     def test_normalise_table(self):
-        """归一表：只对齐 ``max_tokens``；其余值原样保留（诊断价值）。"""
+        """归一表：四族原词 → 统一枚举；表外的取值原样保留（「其它」桶）。
+
+        契约 §7.2 ①：截断词各家不同（Anthropic ``max_tokens``、Gemini
+        ``MAX_TOKENS``、Bedrock ``max_tokens``），收尾/工具词同样要对齐，
+        否则调用点判「正常收尾」得同时记四套词汇。表外的未知词原样返回 ——
+        静默落进 ``stop`` 会把「不认识」伪装成「正常」。
+        """
         assert normalise_finish_reason("max_tokens") == FINISH_LENGTH
         assert normalise_finish_reason("length") == FINISH_LENGTH
-        assert normalise_finish_reason("end_turn") == "end_turn"
+        assert normalise_finish_reason("MAX_TOKENS") == FINISH_LENGTH
+        assert normalise_finish_reason("end_turn") == "stop"
+        assert normalise_finish_reason("stop_sequence") == "stop"
         assert normalise_finish_reason("tool_calls") == "tool_calls"
+        assert normalise_finish_reason("tool_use") == "tool_calls"
+        assert normalise_finish_reason("safety") == "safety"
         assert normalise_finish_reason(None) == ""
         assert normalise_finish_reason("") == ""
 
