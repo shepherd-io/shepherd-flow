@@ -6,6 +6,9 @@ Each adapter knows how to:
   - extract_cache_metrics() — pull cache-hit data from the response
 
 Factory: ``get_adapter(provider_name, api_style)`` picks the right adapter.
+
+Design: docs/design/llm-output-budget.md —— ``AdapterRequest.max_tokens`` 的默认值
+单一真源 = ``config_loader.DEFAULT_CONFIG``（不在此处再硬编码一个数字）。
 """
 
 from __future__ import annotations
@@ -16,6 +19,11 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 import httpx
+
+# 输出预算兜底 = config_loader 的内置默认（单一真源）· Output-budget fallback,
+# single-sourced from config_loader. 生产路径上这个值由调用方按配置传入
+# （``model.max_tokens``）；这里的默认值只服务「调用方没给」的兜底。
+from ..config_loader import DEFAULT_MAX_TOKENS
 
 # ── adapter request / response shapes ──────────────────
 
@@ -28,7 +36,7 @@ class AdapterRequest:
     system: str  # full system prompt text
     messages: list[dict[str, Any]]
     tools: Optional[list[dict[str, Any]]] = None
-    max_tokens: int = 4096
+    max_tokens: int = DEFAULT_MAX_TOKENS
 
 
 @dataclass

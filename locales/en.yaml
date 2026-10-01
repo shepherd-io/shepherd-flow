@@ -397,6 +397,14 @@ loop:
   reminder_approaching: "[framework-reminder] You are approaching this run's turn limit.\nIf the main objective is not complete, keep working — but make sure your\nwork survives: commit or write completed work to disk before your final\nanswer. If the objective is already met, output your conclusion now."
   reminder_act_now: "[framework-reminder] 4 turns remain in this run. Complete these two things:\n  ① commit / write the work you have already completed to disk\n  ② output your current conclusions and what remains unfinished\nUnsaved work will be lost when this run ends."
   reminder_final: "[framework-reminder] 2 turns remain. Stop starting new work.\nOutput your conclusions now — anything not saved will be lost."
+  # 输出截断后的续写指令（finish_reason=length）—— 附在**下一轮**的用户槽位，
+  # 让模型直接给结论，而不是原样重试（同样的上下文 + 同样的预算必然再犯）。
+  # [framework-reminder] 是来源标注，与语言无关，两种语言下保持原样。
+  # Continuation instruction after an output-cap cutoff (finish_reason=length).
+  length_continuation: "[framework-reminder] Your previous attempt hit the output limit while still reasoning, so it produced no answer. Answer NOW: output only the conclusion / the final result for the request above. Do not repeat your reasoning, do not start new work."
+  # 空返回的用户可见解释句（投递层用它替代空白）· user-visible empty-reply explanations
+  empty_budget_exhausted: "⚠️ This turn ran out of output budget before producing any answer, so there is nothing to show. Send a short message (for example \"continue\") and I will carry on from here."
+  empty_genuine: "⚠️ This turn produced an empty reply. Please send your message again — if it keeps happening, try a shorter or more specific request."
   # Mid-turn steering channel note (system prompt) — teaches the model to trust
   # only the exact marker pair. The marker is a protocol constant (core/loop.py
   # STEER_MARKER_OPEN/CLOSE) ⇒ never hardcoded in a locale file: use the

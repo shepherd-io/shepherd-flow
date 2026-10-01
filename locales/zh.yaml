@@ -397,6 +397,14 @@ loop:
   reminder_approaching: "[framework-reminder] 接近本轮上限。如果主要目标尚未完成，可以继续，\n但请确保成果能留存：在输出最终答复前，先把已完成的工作提交或写盘。\n如果目标已经达成，现在就可以输出结论。"
   reminder_act_now: "[framework-reminder] 本轮还剩 4 轮。请完成两件事：\n  ① 把已经完成的工作提交或写盘\n  ② 输出当前结论以及尚未完成的部分\n本轮结束时未保存的工作将会丢失。"
   reminder_final: "[framework-reminder] 本轮还剩 2 轮。请勿开始新工作。\n立即输出结论 —— 未保存的内容都会丢失。"
+  # 输出截断后的续写指令（finish_reason=length）—— 附在**下一轮**的用户槽位，
+  # 让模型直接给结论，而不是原样重试（同样的上下文 + 同样的预算必然再犯）。
+  # [framework-reminder] 是来源标注，与语言无关，两种语言下保持原样。
+  # Continuation instruction after an output-cap cutoff (finish_reason=length).
+  length_continuation: "[framework-reminder] 上一次调用在思考阶段就用满了输出预算，没能产出答复。现在只做一件事：直接输出结论或最终结果。不要复述推理过程，不要开始新的工作。"
+  # 空返回的用户可见解释句（投递层用它替代空白）· user-visible empty-reply explanations
+  empty_budget_exhausted: "⚠️ 本轮在给出答复前就用满了输出预算，所以没有内容可以展示。再发一条消息（例如「继续」），我会接着往下走。"
+  empty_genuine: "⚠️ 本轮没有产出任何内容。请把消息再发一次；如果反复出现，可以把请求说得更短更具体一些。"
   # 中途注入（steering）的通道说明 —— 进系统提示，教模型只信这对标记
   # 标记常量见 core/loop.py STEER_MARKER_OPEN/CLOSE，与语言无关 ⇒ **不硬写进语言文件**：
   # 文案里只用 {marker_open} / {marker_close} 占位（窄豁免，见 locales.py

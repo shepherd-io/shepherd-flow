@@ -52,7 +52,16 @@ DEFAULT_CONFIG: dict = {
     "model": {
         "provider": "deepseek",
         "context_length": 131072,
+        # 推理强度 · Reasoning effort（provider 支持时生效）
         "reasoning_effort": "medium",
+        # ── 输出预算（单次调用的 max_tokens）· Output budget per call ──
+        # 🔴 默认值 = 历史硬编码值（4096）⇒ **默认行为逐字不变**，向后兼容。
+        #    存在的理由：上下文可以很大（如 512K），但输出预算若被**思考**吃满，
+        #    答案区就会是空的（实测：某次会话连续两轮 out=4096 + content 为空，
+        #    被误报成「模型返回为空」）。需要更长的输出时在 profile.yaml 显式
+        #    写大（如 `model.max_tokens: 8192`）—— 提高预算 = 单次调用更贵，
+        #    所以**不**改默认值（设计：llm-empty-response-truncation-v1）。
+        "max_tokens": 4096,
         # api_key_env 不设默认值，每个 Profile 必须显式配置
         "fallback": [],
     },
@@ -66,6 +75,13 @@ DEFAULT_CONFIG: dict = {
         # 本层保证始终提供该值（Profile 未显式配置时继承），Profile 级
         # runtime.max_turns 优先级更高（三层合并：profile > shared > defaults）。
         "max_turns": 60,
+        # ── 输出截断后的续写次数上限 · Continuations after an output-cap cutoff ──
+        # 场景：`finish_reason=length`（输出预算被思考吃满、答案区为空）。此时
+        # **原样重试必然再犯**（同样的上下文、同样的预算），正确处置是附一条
+        # 「请直接给结论」的框架消息再调一次 —— 次数上限 1（再多只是更贵地
+        # 重复同一件事）。`0` = 关闭续写（截断即判空）。
+        # 设计：llm-empty-response-truncation-v1（D3 截断分流）
+        "length_continuation_max": 1,
         "gateway_timeout": 600,
         "streaming": True,
         "clarify_timeout": 300,
@@ -377,6 +393,13 @@ DEFAULT_CONFIG: dict = {
 # 消费方（core/loop.py 的兜底值、config_validator.py 的告警阈值）一律引用本常量，
 # 不得各自硬编码数字：默认值调整时，兜底值与告警阈值自动跟随，不会各自漂移。
 DEFAULT_MAX_TURNS: int = DEFAULT_CONFIG["runtime"]["max_turns"]
+
+#: 兜底：单次调用的输出预算（配置未给 ``model.max_tokens`` 时）· Fallback output budget.
+#: 唯一真源 = :data:`DEFAULT_CONFIG`；``core/llm.py`` 从这里取，避免两处各写一个 4096。
+DEFAULT_MAX_TOKENS: int = DEFAULT_CONFIG["model"]["max_tokens"]
+
+#: 兜底：输出截断后的续写次数上限 · Fallback continuation cap.
+DEFAULT_LENGTH_CONTINUATION_MAX: int = DEFAULT_CONFIG["runtime"]["length_continuation_max"]
 
 
 def _resolve_base_dir(base_dir: str | None) -> str:

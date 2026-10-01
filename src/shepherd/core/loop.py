@@ -34,10 +34,10 @@ from ..tools import (
 # the tail of `_build_registry`).
 from ..tools import tool_policy
 from ..tools.db_query import db_query_tool
-from ..config_loader import DEFAULT_MAX_TURNS
+from ..config_loader import DEFAULT_LENGTH_CONTINUATION_MAX, DEFAULT_MAX_TURNS
 from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
 from ..locales import LocaleManager
-from .llm import LLM
+from .llm import FINISH_LENGTH, LLM
 from ..gateway.status import APPROVAL_TOOLS, get_reporter
 
 
@@ -150,6 +150,33 @@ def resolve_max_turns(config: dict[str, Any]) -> int:
     return DEFAULT_MAX_TURNS
 
 
+def resolve_length_continuation_max(config: dict[str, Any]) -> int:
+    """解析生效的「输出截断后续写」次数上限 · Resolve the continuation cap.
+
+    只在 ``finish_reason == "length"``（输出预算被思考吃满）时用得上：附一条
+    「直接给结论」的框架消息再调一次。次数是**防御性**参数 —— 宁可少调一次，
+    也不能让「上限」退化成无限循环。
+
+    优先级 · Precedence:
+      1. ``config["runtime"]["length_continuation_max"]`` —— 三层合并后的正式位置；
+      2. ``config["length_continuation_max"]`` —— 手工构造 config（测试夹具）的顶层写法；
+      3. :data:`DEFAULT_LENGTH_CONTINUATION_MAX` —— 兜底 = config_loader 内置默认（单一真源）。
+
+    解析结果 ``<= 0`` ⇒ **关闭续写**（截断即判空，不再多调一次）。
+    """
+    runtime = config.get("runtime")
+    raw: Any = runtime.get("length_continuation_max") if isinstance(runtime, dict) else None
+    if raw is None:
+        raw = config.get("length_continuation_max")
+    if raw is None:
+        return DEFAULT_LENGTH_CONTINUATION_MAX
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_LENGTH_CONTINUATION_MAX
+    return value if value > 0 else 0
+
+
 # ── 末段提醒 · end-of-budget reminders ────────────────────────────────
 #
 # 解决的问题：模型不知道自己何时会被切断，所以不主动收尾，产出留在工作区。
@@ -216,6 +243,21 @@ def reminder_text(remaining: int) -> str:
     if key is None:
         return ""
     return _locales.t(key)
+
+
+def length_continuation_text() -> str:
+    """输出截断后续写用的框架消息 · Continuation prompt for a truncated turn.
+
+    与末段提醒同一条纪律：文案唯一真源在 ``locales/*.yaml``
+    （``loop.length_continuation``，运行时单语言），带
+    ``[framework-reminder]`` 来源前缀（识别侧 ``is_framework_injection`` 同源）
+    —— 于是它被当作**框架注入**而不是用户输入，且不进「模型看到但日志没有」
+    的上下文对账（那会误报成 mismatch）。
+
+    Returns:
+        文案字符串。空文案 ⇒ 调用方**不注入**（绝不追加一条空消息）。
+    """
+    return _locales.t("loop.length_continuation")
 
 
 # ── Mid-turn steering 注入 · OUT-OF-BAND user message injection ─────────
@@ -335,6 +377,18 @@ EXIT_MAX_TURNS_EXHAUSTED = "max_turns_exhausted"
 #: 退出原因：显式中断（``/stop``）—— 同样是合法提前退出，交回的是部分结果。
 EXIT_INTERRUPTED = "interrupted"
 
+#: 退出原因：**模型这一轮没有给出任何文本**（无 tool_calls，重试 / 续写之后
+#: 仍为空）—— 交回去的是空字符串。
+#: 🔴 与 :data:`EXIT_COMPLETED` **必须分开**：空返回曾被一并标成「正常收尾」，
+#:    于是「输出预算被思考吃满 ⇒ 答案区为空」这一异常在用户侧既没有解释、事后
+#:    也查不到（设计：llm-empty-response-truncation-v1 §D4 判据归位）。
+EXIT_EMPTY_CONTENT = "empty_content"
+
+#: 最近一次空返回的 finish reason（``""`` = 未知 / 真·空）。
+#: 给 :func:`empty_response_explanation` 区分两种病因 —— 与 ``_last_exit_reason``
+#: 同层（模块级 / run 起点重置），依赖「单 worker 串行」这一网关前提。
+_last_empty_finish_reason: str = ""
+
 #: 最近一次 run 的**退出原因**（``None`` = 尚未跑过 run）。
 #: 与 ``_last_interrupt_reason`` 同层（模块级 / run 起点重置）—— 依赖「单 worker 串行」
 #: 这一网关前提，同进程内同一时刻只有一个 run。
@@ -349,6 +403,31 @@ def last_exit_reason() -> str | None:
     其余两种交回来的都是**中间态 / 部分结果**。
     """
     return _last_exit_reason
+
+
+def empty_response_explanation() -> str:
+    """空返回的用户可见解释句 · User-visible explanation for an empty run.
+
+    🔴 存在的理由：「这一轮什么都没有」在用户侧不能是**空白** —— 空白既说不出
+    病因（预算被思考吃满？真·空返回？），也让人没法决定下一步。消费方（网关
+    投递层）在**回复为空**且本函数返回非空时，用这句话替代空白。
+
+    只有最近一次 run **以空返回收尾**（:data:`EXIT_EMPTY_CONTENT`）时才返回文案；
+    其余情形（正常收尾 / 预算耗尽 / 中断）一律返回空串 ⇒ 正常回合的投递路径
+    **逐字不变**（零回归）。
+
+    文案唯一真源在 ``locales/*.yaml``（运行时单语言），两种病因分开说：
+      · ``finish_reason == "length"`` ⇒ 输出预算被思考吃满；
+      · 其余 ⇒ 真·空返回。
+    """
+    if _last_exit_reason != EXIT_EMPTY_CONTENT:
+        return ""
+    key = (
+        "loop.empty_budget_exhausted"
+        if _last_empty_finish_reason == FINISH_LENGTH
+        else "loop.empty_genuine"
+    )
+    return _locales.t(key)
 
 
 def _poll_interrupt(provider: Any) -> str | None:
@@ -509,10 +588,13 @@ async def agent_loop(
         The LLM's final text response.
     """
     # 每个 run 重置中断信号（模块级，供上层读取 —— 见 last_interrupt_reason）
-    global _last_interrupt_reason, _last_exit_reason
+    global _last_interrupt_reason, _last_exit_reason, _last_empty_finish_reason
     _last_interrupt_reason = None
     # 退出原因同样**run 起点重置**：上一轮的结局绝不串到这一轮（同一个前提：单 worker 串行）
     _last_exit_reason = None
+    # 空返回的 finish reason 同层重置：`empty_response_explanation()` 的解释句
+    # 只由**本次 run** 的病因决定（上一轮「预算耗尽」不得解释这一轮的空返回）。
+    _last_empty_finish_reason = ""
 
     # 每个 run 重置**本轮工具摘要**（模块级；run 起点即「本轮」的定义）
     # 🔴 与上面的中断信号同一形态：**run 起点重置** ⇒ 上一轮的事实绝不串到
@@ -603,9 +685,12 @@ async def agent_loop(
     )
 
     max_turns: int = resolve_max_turns(config)
+    #: 输出截断（``finish_reason=length``）后的续写次数上限 · Continuation cap.
+    max_continuations: int = resolve_length_continuation_max(config)
     tool_counts: dict[str, int] = {}
     empty_input_strikes: dict[str, int] = {}  # 退避：连续空 input 计数
     empty_retry_used: bool = False  # 空返回一次性重试标记：一轮对话只重试一次
+    _continuation_used: int = 0  # 截断续写已用次数（上限 max_continuations）
     content: str = ""  # 防御：max_turns 为 0 时循环不执行，确保 content 有定义
     _reminders_sent: set[int] = set()  # 末段提醒：已触发过的档位（每档只发一次）
     _last_content: str = ""  # 末段兜底：最后一段「非空」的模型输出（出口 B 用）
@@ -723,25 +808,35 @@ async def agent_loop(
 
         content: str = result["content"]
         tool_calls: list[dict[str, Any]] = result["tool_calls"]
+        # ── 可观测性字段（设计 §D1「判据先行」）────────────────────────────
+        # 缺了这两个字段，`content_len=0` 分不清「模型返回为空」与「输出预算被
+        # 思考吃满」—— 后者才是真实病因（实测：out=4096 恰好等于 max_tokens，
+        # 内容全在思考里，答案区为空）。解析层保证两键恒在（缺省 "" / 0），
+        # 这里再兜一层，兼容注入的旧版 agent_fn / 测试替身。
+        finish_reason: str = result.get("finish_reason", "") or ""
+        reasoning_len: int = int(result.get("reasoning_len", 0) or 0)
+        # token 计数（在日志前取，日志里要打印；审计用的还是同一个值）
+        tokens_in = result.get("usage", {}).get("input_tokens", 0)
+        tokens_out = result.get("usage", {}).get("output_tokens", 0)
 
         # 末段兜底：保留最后一段「非空」的模型输出 —— 出口 B（预算耗尽）用它，
         # 避免「最后一轮在调工具 → content 为空 → 模型一句话都没留下」。
         if content:
             _last_content = content
 
-        # 逐轮日志：turn / content 长度 / tool_calls 数量 / 工具名
+        # 逐轮日志：turn / content 长度 / tool_calls 数量 / 工具名 / finish /
+        # 思考长度 / token 计数 / 延迟。既有字段顺序与取值**逐字不变**，
+        # 只在中间补上新增的可观测字段（设计 §验收 2「正向对照」）。
         _tool_names = [tc["name"] for tc in tool_calls]
         print(
             f"[loop] turn {_turn + 1}: content_len={len(content or '')}, "
             f"tool_calls={len(tool_calls)}"
             + (f" ({', '.join(_tool_names)})" if _tool_names else "")
-            + f", latency={turn_latency_ms:.0f}ms",
+            + f", finish={finish_reason or 'n/a'}, reasoning_len={reasoning_len}, "
+            f"out_tokens={tokens_out}, in_tokens={tokens_in}, "
+            f"latency={turn_latency_ms:.0f}ms",
             flush=True,
         )
-
-        # Estimate token counts (Anthropic API returns usage when available)
-        tokens_in = result.get("usage", {}).get("input_tokens", 0)
-        tokens_out = result.get("usage", {}).get("output_tokens", 0)
 
         # Tier 3: metrics per turn
         if audit:
@@ -976,9 +1071,52 @@ async def agent_loop(
             continue
 
         # No tool calls — return the text response
-        # 空返回重试：DeepSeek 间歇性返回空 content + 无 tool_calls
-        # 一轮对话只重试一次（continue 复用循环体重新调 LLM），避免无限循环
-        if not content and not empty_retry_used:
+        # ── 空返回分流（设计 §D3）· Split by finish_reason ────────────────
+        # 判据是 ``finish_reason``，不是「content 为空」这一条：
+        #   ① ``length`` ⇒ **输出预算被思考吃满**（模型确实产出了 token，只是
+        #      全在思考里、答案区为空）。对这一类**原样重试必然再犯** —— 同样的
+        #      上下文、同样的预算（实测 18.0s → 18.2s，两次都撞满 4096 然后放弃）。
+        #      ⇒ 改为**续写**：附一条「直接给结论」的框架消息再调一次，
+        #      次数上限 ``runtime.length_continuation_max``（默认 1，`0` = 关闭）。
+        #   ② 其余（真·空 / 无 finish 信息）⇒ 保留原有的一次性原样重试。
+        if not content and finish_reason == FINISH_LENGTH:
+            if _continuation_used < max_continuations:
+                _continuation_used += 1
+                _continuation_text = length_continuation_text()
+                if _continuation_text:
+                    # 额外追加一条 user 消息（与末段提醒同一槽位纪律：不改写
+                    # 任何既有消息、不阻断、不带工具调用）。带框架前缀 ⇒ 被识别
+                    # 为框架注入而非用户输入。
+                    messages.append({
+                        "role": "user",
+                        "content": [{"type": "text", "text": _continuation_text}],
+                    })
+                    print(
+                        f"[loop] ✂️ output budget exhausted at turn {_turn + 1} "
+                        f"(finish=length, reasoning_len={reasoning_len}, "
+                        f"out_tokens={tokens_out}) — continuation "
+                        f"{_continuation_used}/{max_continuations}",
+                        flush=True,
+                    )
+                    if audit:
+                        audit.log_decision(
+                            session_id=session_id,
+                            turn_number=_turn + 1,
+                            decision_type="length_continuation",
+                            summary=(
+                                f"Turn {_turn + 1}: output budget exhausted "
+                                f"(finish=length, reasoning_len={reasoning_len}); "
+                                f"asked the model to answer directly "
+                                f"(continuation {_continuation_used}/"
+                                f"{max_continuations})"
+                            ),
+                            context_snapshot=_continuation_text[:STEER_MAX_CHARS],
+                            model_name=model_name,
+                        )
+                    continue
+        elif not content and not empty_retry_used:
+            # 真·空返回重试：DeepSeek 间歇性返回空 content + 无 tool_calls
+            # 一轮对话只重试一次（continue 复用循环体重新调 LLM），避免无限循环
             empty_retry_used = True
             print(
                 f"[loop] 🔁 empty response at turn {_turn + 1} — retrying once",
@@ -998,11 +1136,21 @@ async def agent_loop(
 
         _print_tool_summary(tool_counts)
         if not content:
+            # ── 空返回：**不得**标成「正常收尾」（设计 §D4 判据归位）────────
+            # 判据归位之后，消费方（网关投递层）才能回答「这一轮为什么没有内容」
+            # 并用一句解释替代空白（`empty_response_explanation`）。
+            _last_empty_finish_reason = finish_reason
+            _last_exit_reason = EXIT_EMPTY_CONTENT
+            _cause = (
+                "output budget exhausted (finish=length)"
+                if finish_reason == FINISH_LENGTH
+                else "LLM returned empty text with no tool calls (after retry)"
+            )
             print(
-                f"[loop] ⚠️ exit=empty_content at turn {_turn + 1}: "
-                f"LLM returned empty text with no tool calls (after retry)",
+                f"[loop] ⚠️ exit=empty_content at turn {_turn + 1}: {_cause}",
                 flush=True,
             )
+            return content
         # 正常收尾：模型给出了最终文本回复（只有这一条出口算「这一轮结束了」）
         _last_exit_reason = EXIT_COMPLETED
         return content

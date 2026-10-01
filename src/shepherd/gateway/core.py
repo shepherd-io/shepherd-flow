@@ -3001,6 +3001,19 @@ class GatewayCore:
             except Exception as exc:  # noqa: BLE001 - 收口层坏掉不得影响返回值
                 logger.warning("GatewayCore: summarise-turn close-out failed: %s", exc)
 
+        # ── 空返回解释句 · Explanation instead of a blank reply ──────────────
+        # 「这一轮什么都没有」在用户侧不能是**空白**：空白既说不出病因，也让人没法
+        # 决定下一步（设计：llm-empty-response-truncation-v1 §D4）。判据由 core
+        # loop 打标（``EXIT_EMPTY_CONTENT``）—— 其余出口一律返回空串 ⇒ 正常回合的
+        # 投递路径**逐字不变**（零回归）。文案以 ⚠️ 开头，``_ensure_done_prefix``
+        # 对 So 类符号幂等 ⇒ 不会给一句警告加上 ✅。
+        if not (result.get("response") or "").strip():
+            from shepherd.core.loop import empty_response_explanation
+
+            _empty_note = empty_response_explanation()
+            if _empty_note:
+                result["response"] = _empty_note
+
         # Check response for table violations too
         resp_warning = self.markdown_compat.check_table(result["response"])
         if resp_warning:
