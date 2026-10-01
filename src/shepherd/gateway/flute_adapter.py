@@ -384,6 +384,15 @@ class FluteAdapter(PlatformAdapter):
             # （本管线的响应就是这次需求的产出，含失败）；需要继续澄清的一方由 LLM
             # 显式指定 flute_type=feedback。
             msg_type = "deliver"
+            # 🔴 闭合那一刻**留一条可见提示**（交付闭合留痕）。
+            #    「交付即终态」是故意的设计（规避持续来回），但此前**闭合时无任何提示**
+            #    —— 自动继承把 request 的回复改成 deliver 后，对端**再也不能回**；
+            #    若本方其实还想澄清，就成了「提问悬空」（对端按协议回不了）。
+            #    只加留痕，**不得改变 msg_type 的选择行为**。
+            print(
+                "[flute] 已按交付闭合（终态 deliver）· 如需澄清请下轮先用 flute_type=feedback",
+                flush=True,
+            )
         else:
             msg_type = last
 

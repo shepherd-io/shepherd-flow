@@ -245,6 +245,39 @@ def _a2a_intermediate_refusal(target: str, effective_type: str) -> str:
     )
 
 
+def _http_error_excerpt(exc: Any, *, limit: int = 300) -> str:
+    """``urllib.error.HTTPError`` 响应体里的「拒绝原文」摘要（出站拒绝原文可见性）。
+
+    牧笛的拒绝信封形如 ``{"error":…, "reason":"…", "code":…}`` —— ``reason`` 就是那句
+    **给发送方模型看的话**（docs/protocol.md §6.3「拒绝时必须给出可读原因」）。
+    优先取 ``reason`` / ``error`` / ``message`` / ``msg``；取不到结构化字段时回落
+    **原始响应体**；再空则回落 ``<empty body>``。
+
+    旧行为：非 404/409 的失败只回 ``牧笛发送失败 (400)`` —— 拒绝原因被丢掉，
+    模型/运维看不出「我违反了哪一条」。
+    """
+    try:
+        raw = exc.read()
+    except Exception:  # noqa: BLE001 - 响应体读不到
+        return "<empty body>"
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    detail = str(raw or "").strip()
+    try:
+        payload = json.loads(detail)
+    except Exception:  # noqa: BLE001 - 非 JSON 响应体
+        payload = None
+    if isinstance(payload, dict):
+        for key in ("reason", "error", "message", "msg"):
+            value = payload.get(key)
+            if value:
+                detail = str(value)
+                break
+    if not detail:
+        return "<empty body>"
+    return " ".join(detail.split())[:limit]
+
+
 async def _handler(
     target: str,
     message: str,
@@ -476,7 +509,10 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
             except Exception:
                 reason = ""
             return f"❌ 状态机拒绝: {reason}" if reason else f"牧笛状态机拒绝 ({e.code})"
-        return f"牧笛发送失败 ({e.code})"
+        # 非 404/409 的失败（含 400）→ 同样带回**拒绝原文**（出站拒绝原文可见性）：
+        # 旧行为只回 `牧笛发送失败 (400)`，牧笛那句「给发送方模型看的话」被丢掉
+        # （docs/protocol.md §6.3：拒绝信息不是错误码，而是给发送方模型看的一句话）。
+        return f"牧笛发送失败 ({e.code}): {_http_error_excerpt(e)}"
     except urllib.error.URLError as e:
         return f"牧笛连接失败: {e.reason}"
 
