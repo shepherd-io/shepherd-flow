@@ -53,6 +53,10 @@ tool_calls == []                         （也没有工具调用）
 
 理由：**上下文长度与输出预算必须匹配**。上下文开得很大（数十万 token）而输出只有几千 token 时，推理型模型的长思考会直接吃掉全部输出预算。
 
+同一层级还有**思考预算**（`model.thinking_budget`，默认不声明）：只在需要显式声明思考预算的厂商上生效，
+且必须**小于**输出预算（思考与正文共享同一个输出上限）——违反该约束在**配置期**报错，不发请求。
+参数名与约束由适配器层负责（`src/shepherd/providers/provider_dialect.py`）。
+
 ### 3. 截断与真·空必须分流
 
 两者病因不同，处置也必须不同：
@@ -76,6 +80,7 @@ tool_calls == []                         （也没有工具调用）
 - 请求与解析：`src/shepherd/core/llm.py`（payload 构造 / 响应字段提取）
 - 逐轮日志与退出原因：`src/shepherd/core/loop.py`（逐轮日志、空返回分支、`EXIT_*` 常量）
 - 请求默认值：`src/shepherd/providers/adapters.py`
+- **厂商方言（声明侧）**：`src/shepherd/providers/provider_dialect.py`（预算参数名 / 截断词汇 / 思考形态 + 约束校验）
 - 配置默认与注入：`src/shepherd/config_loader.py`、`src/shepherd/gateway/run_feishu.py`
 - **跨厂商差异的归一化契约**（预算参数名 / 截断信号 / 思考字段）：`docs/contracts/adapter-contract.md` §7.2
   —— 本文只定义判据与处置；**厂商差异一律在适配器层归一化**，调用点不感知厂商

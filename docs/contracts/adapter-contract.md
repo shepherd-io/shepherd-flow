@@ -193,6 +193,7 @@
 - `src/shepherd/gateway/feishu_adapter.py`、`cli_adapter.py`、`flute_adapter.py` — 平台实现
 - `src/shepherd/providers/_registry.py` — Provider 注册表
 - `src/shepherd/providers/adapters.py` — Provider 适配器与各厂商实现
+- `src/shepherd/providers/provider_dialect.py` — 各厂商方言（预算参数名 / 截断词汇 / 思考形态 / 约束校验）
 - `src/shepherd/providers/cache_monitor.py` — 缓存指标收集与告警
 - `src/shepherd/context/append_only.py` — 前缀冻结与校验
 
@@ -206,6 +207,9 @@ python3 -m pytest tests/test_gateway_adapters.py -q
 
 # Provider 适配器与缓存监控
 python3 -m pytest tests/ -k provider -q
+
+# 厂商方言（预算参数名 / 截断词汇 / 思考预算与约束）
+python3 -m pytest tests/test_provider_dialect.py -q
 
 # 输出预算与截断判据（参数名 / 截断信号 / 思考字段）
 python3 -m pytest tests/test_llm_truncation.py -q
