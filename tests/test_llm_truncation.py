@@ -389,6 +389,9 @@ class TestTruncationSplit:
         assert "reasoning_len=3812" in out
         assert "out_tokens=4096" in out
         assert "in_tokens=1089" in out
+        # 正向对照（验收 2）：既有字段的形态**逐字保留**（新字段是插入，不是改写）
+        assert "[loop] turn 1: content_len=0, tool_calls=0," in out
+        assert ", latency=" in out
         assert "✂️ output budget exhausted at turn 1" in out
         assert "continuation 1/1" in out
         # 续写指令进上下文，且是框架注入（带来源前缀，不是冒充用户输入）
