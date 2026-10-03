@@ -467,6 +467,72 @@ class FluteAdapter(PlatformAdapter):
     def platform_name(self) -> str:
         return "flute"
 
+    # ── 生命周期契约（I3）· Lifecycle contract ──────────────────────────
+    # 连接循环**由本适配器自带**：凭据 → 运行态 → 握手/重连退避/看门狗/断连处置
+    # 全在这里。宿主（网关）只 ``run()`` / ``stop()`` —— 不再直写 ``_running``、
+    # 不再直跑 ``_ws_loop()``、也不再伸手 import 本模块的 WS 库。
+    # 契约：``docs/contracts/adapter-contract.md``「生命周期契约」。
+    # 🔴 行为**逐字保留**：旧的网关编排是
+    #    `_running = True` → `ensure_token()` →（取不到就 `_running = False` 并跳过）
+    #    → `_ws_loop()`（无连接库时走 SSE 兜底）—— 顺序与判据原样搬进来。
+
+    async def run(self) -> None:
+        """自带连接循环：确保凭据 → 置运行态 → WS（含握手 / 重连 / 看门狗）。
+
+        * 取不到凭据 ⇒ **配置类错误不按瞬时故障重试**：置 ``_running=False``、
+          留一行明确日志后返回（flute 通道降级，飞书主通道不受影响）。
+        * 有 WS 库 ⇒ :meth:`_ws_loop`；没有（``_ws_lib is None``）⇒ 既有
+          **SSE 兜底分支**（与接线前逐字一致 —— 含其「方法已随 v3.0 移除」
+          的历史形态，本次不得改判为「静默什么都不做」）。
+        * 被取消（``Task.cancel()``）⇒ ``_ws_loop`` 吞掉取消后干净退出，
+          连接看门狗在它的 ``finally`` 里一并收掉。
+        """
+        self._running = True
+        token = await self.ensure_token()
+        if not token:
+            self._running = False
+            print(
+                "[flute] 未取得凭据 ⇒ 本次跳过 flute 通道（飞书主通道不受影响）",
+                flush=True,
+            )
+            return
+        if _ws_lib is not None:
+            await self._ws_loop()
+        else:
+            # ⚠️ v3.0 起 SSE 传输已移除（无此方法）—— 本分支与接线前的网关编排
+            #    逐字一致：它当年就会以 AttributeError 收场。保留是**刻意**的
+            #    （改判成「静默什么都不做」等于改行为），见 `_ws_lib is None`
+            #    这条判据的来源：宿主不再替适配器挑传输，适配器自己认自己的库。
+            await self._sse_loop()  # type: ignore[attr-defined]
+
+    async def stop(self) -> None:
+        """请求停止连接循环（契约入口 —— 宿主不再直写 ``_running``）。
+
+        只置停止意图，**不等待**：``_ws_loop`` 在下一个检查点退出（收到帧时 /
+        重连等待前）；``run()`` 返回即停止完成。
+
+        ⚠️ 停机时机有铁律（``docs/contracts/adapter-contract.md``）：**入站收据
+        路径之前不得请求停止** —— ``_ws_loop`` 在收帧前就检查 ``_running``，抢跑
+        会让关停窗口内的入站帧**无痕丢弃**（违背「入站不处理也必须响」）。
+        """
+        self._running = False
+
+    def stats(self) -> dict:
+        """运行状态快照（状态页 / 排查用）· JSON 可序列化。"""
+        declared = self._server_declared_types
+        return {
+            "platform": self.platform_name(),
+            "running": self._running,
+            "connected": self._ws_conn is not None,
+            "connect_count": self._ws_connect_count,
+            "last_connected": self._ws_last_connected,
+            "last_rx": self._ws_last_rx,
+            "negotiation_state": self._negotiation_state,
+            "server_protocol_version": self._server_protocol_version,
+            "adapter_version": ADAPTER_VERSION,
+            "declared_types": sorted(declared) if declared else [],
+        }
+
     # ── Connection lifecycle ───────────────────────────
 
     def on_message(self, callback):
@@ -605,6 +671,11 @@ class FluteAdapter(PlatformAdapter):
                 self._negotiation_injection = ""
 
             if self._running:
+                # 🔴 D4 逐字保留项 · 重连退避曲线（实现即下一行）：
+                #    delay = 3.0 + random.uniform(0, 2.0) ⇒ 每次落在 [3.0, 5.0)。
+                #    改大 / 改小 / 去掉抖动都算改行为（瞬时故障必须继续重连）。
+                #    守门：tests/test_adapter_lifecycle_contract.py::
+                #    test_reconnect_backoff_curve_is_unchanged（3 次退避均 ∈ [3.0, 5.0)）。
                 delay = 3.0 + random.uniform(0, 2.0)
                 print(f"[flute] WS reconnecting in {delay:.1f}s (connection #{self._ws_connect_count})...")
                 await asyncio.sleep(delay)
@@ -615,6 +686,17 @@ class FluteAdapter(PlatformAdapter):
         v4.7 F4b · 两个置位点（新连接 / 收到任一帧）都走这里，保证
         「同一段静默只报一次」不会退化成「一辈子只报一次」—— 有帧 ⇒ 复位 ⇒
         下一段静默重新告警。
+
+        🔴 D4 逐字保留项 · WS 静默告警去重语义（判据定于牧羊人侧 commit
+        ``d92231d``「日志噪声治理 —— 静默告警去重」，本仓库逐字搬入）：
+          * 判据是**状态**（``_ws_stale_warned`` 闩），不是**轮次** —— 同一段静默
+            只报一条（接线前 = 每 interval 一条；实测 4h 内每实例刷 658~719 条）；
+          * 复位点 = 收到任一入站帧（以及新连接建立）；复位后下一段静默再报一次，
+            「每段一次」不等于「一辈子一次」。
+        守门：``tests/test_flute_ws_health_watchdog.py`` 的三条用例
+        （``test_stale_warn_is_emitted_once_per_silence_window`` /
+        ``test_stale_warn_returns_after_the_next_silence_window`` /
+        ``test_inbound_frame_resets_the_stale_warn_latch``）。
         """
         self._ws_last_rx = time.time()
         self._ws_stale_warned = False
@@ -644,6 +726,13 @@ class FluteAdapter(PlatformAdapter):
                 except asyncio.CancelledError:
                     raise  # 取消必须继续向上传播（否则 await task 会静默返回）
                 except (asyncio.TimeoutError, TimeoutError):
+                    # 🔴 D4 逐字保留项 · pong 超时仍按 ERROR 记录并主动断开：
+                    #   等不到 pong ⇒ 这条 FAILED 行照旧按 ERROR 记（带「已静默多久」，
+                    #   排查凭据不得降级 / 删除）；随后 `_ws_force_close` 以 code=1011
+                    #   断开 ⇒ `_ws_loop` 重连。改动「日志级别」或「断开码」都算改行为。
+                    #   守门：tests/test_flute_ws_health_watchdog.py::
+                    #   test_no_pong_is_judged_offline_and_connection_closed
+                    #   （断言 FAILED 文案 + ws.closed[0] == 1011）。
                     silent = time.time() - self._ws_last_rx
                     print(
                         f"[flute] WS health check FAILED: no pong within "
@@ -687,7 +776,13 @@ class FluteAdapter(PlatformAdapter):
 
     @staticmethod
     async def _ws_force_close(ws) -> None:
-        """主动关掉一条已被判定失联的连接（`async for` 随即结束 → `_ws_loop` 重连）。"""
+        """主动关掉一条已被判定失联的连接（`async for` 随即结束 → `_ws_loop` 重连）。
+
+        🔴 D4 逐字保留项：断开码固定 ``code=1011``、reason ``"health check timeout"``
+        —— 对端据此把「客户端判失联」与正常关闭区分开，改码算改行为。
+        守门：``tests/test_flute_ws_health_watchdog.py::
+        test_no_pong_is_judged_offline_and_connection_closed``。
+        """
         try:
             await ws.close(code=1011, reason="health check timeout")
         except Exception:

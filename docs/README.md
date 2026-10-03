@@ -64,7 +64,7 @@
 | [design/ack-and-status.md](design/ack-and-status.md) | `src/shepherd/gateway/adapter_base.py`、`feishu_adapter.py`、`core.py`、`run_feishu.py`、`status.py` |
 | [security/self-guard.md](security/self-guard.md) | `src/shepherd/security/`、`src/shepherd/approval/` |
 | [security/git-destructive-gate.md](security/git-destructive-gate.md) | `src/shepherd/security/self_guard.py`、`src/shepherd/tools/terminal.py` |
-| [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/` |
+| [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/`、`src/shepherd/plugins/` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/gateway/flute_adapter.py` |
 | [ADR.md](ADR.md) | 跨模块决策（全仓库） |
 | [postmortem/](postmortem/) | 事故相关模块 |

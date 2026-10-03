@@ -88,6 +88,7 @@ from lark_oapi.ws import Client
 from shepherd.gateway.adapter_base import (
     PROCESSING_FAILURE,
     InboundMessage,
+    run_adapter_in_thread,
 )
 from shepherd.gateway.feishu_adapter import (
     FeishuAdapter,
@@ -4289,10 +4290,18 @@ if _flute_enabled:
             }
 
             # Run through gateway
-            # ⚠️ 故意**不**传 progress_stamp：Flute（Agent↔Agent 投递）暂无进度
-            # 上报回路，这里保持旧的「墙钟总时长」语义（= 改动前逐字一致）。
-            # 若将来 Flute 也要进度感知，先给它接进展时钟，再接进 `_run_async`
-            # —— 别只在这里加参数（没有时钟 ⇒ 每次 tick 都会判成无进展）。
+            # 🔴 D4 逐字保留项 · `_run_async` 的**墙钟超时语义**（本调用点逐字保留）：
+            #    * 起算点 = 进入 `_run_async` 那一刻（其内 `start_time = time.time()`）
+            #      ⇒ timeout 量的是**墙钟总时长**，不是「连续无进展」的窗口；
+            #    * 超时时长 = `runtime.gateway_timeout`（缺省 300s），经 `timeout=` 传入；
+            #    * 超时后处置 = 判据归 `GatewayHardTimeout`（仍是 `TimeoutError`），且
+            #      **不丢成果**：线程池退出时等目标线程跑完，成果随异常带给调用方。
+            #    ⚠️ 故意**不**传 progress_stamp：Flute（Agent↔Agent 投递）暂无进度
+            #    上报回路 —— 一旦传了它，`timeout` 语义就变成「连续无进展的容忍窗口」
+            #    （见 `_run_async` 文档串）。若将来 Flute 要进度感知，先给它接进展时钟，
+            #    再接进 `_run_async` —— 别只在这里加参数。
+            #    守门：tests/test_adapter_lifecycle_contract.py::
+            #    test_flute_inbound_keeps_wall_clock_timeout_semantics。
             _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
             results = _run_async(
                 gateway.process(raw_flute),
@@ -4366,41 +4375,17 @@ if _flute_enabled:
 
     flute_adapter.on_message(_on_flute_message)
 
-    # Start flute polling in background thread
-    # v3.0: Use WebSocket if available, fall back to SSE
-    try:
-        from shepherd.gateway.flute_adapter import _ws_lib as _flute_ws_lib
-    except ImportError:
-        _flute_ws_lib = None
-
-    async def _flute_main() -> None:
-        """先确保有凭据，再进长连接。
-
-        判据（`docs/design/configuration.md` §7.3）：**配置类错误不按瞬时故障重试**。
-        取不到凭据就不进 `_ws_loop` —— 否则对端会用 4xxx 一直拒绝，日志里只剩
-        "连接失败"，真正的原因（凭据没登记上）被无限重试淹没。
-        拿不到凭据属**降级**：flute 通道跳过，飞书主通道照常。
-        """
-        token = await flute_adapter.ensure_token()
-        if not token:
-            flute_adapter._running = False
-            print(
-                "[flute] 未取得凭据 ⇒ 本次跳过 flute 通道（飞书主通道不受影响）",
-                flush=True,
-            )
-            return
-        if _flute_ws_lib is not None:
-            await flute_adapter._ws_loop()
-        else:
-            await flute_adapter._sse_loop()
-
-    def _flute_poll_thread():
-        flute_adapter._running = True
-        asyncio.run(_flute_main())
-
-    import threading
-    _flute_thread = threading.Thread(target=_flute_poll_thread, daemon=True, name="flute-poll")
-    _flute_thread.start()
+    # 连接循环**归插件自己**（契约 I3 · `docs/contracts/adapter-contract.md`）：
+    # 网关只把 ``run()`` 交给它自己的线程与事件循环 —— 不再直写 ``_running``、
+    # 不再直跑 ``_ws_loop()``、也不再伸手去适配器模块 import 它的 WS 库。
+    # 凭据登记 / 握手 / 重连退避 / 看门狗 / 断连处置全在适配器内部；
+    # 线程语义（daemon、名字 ``flute-poll``）与接线前逐字一致。
+    #
+    # ⚠️ 停机（不在此处）：本网关的停机路径是**进程退出**（daemon 线程 + 上文的
+    #    ``os._exit``），与接线前逐字一致；**不**在这里调 ``stop()`` —— 入站收据
+    #    铁律要求「收到即留痕」，抢在收据路径之前置停止意图会让关停窗口内的入站帧
+    #    无痕丢弃（见适配器 ``stop()`` 的说明）。
+    _flute_thread = run_adapter_in_thread(flute_adapter, name="flute-poll")
     print(f"[flute] Started — endpoint: {_flute_endpoint}, channels: {_flute_channels}", flush=True)
     # Report startup status with Flute connectivity
     reporter.emit("gateway", reporter.locales.t("gateway.start",

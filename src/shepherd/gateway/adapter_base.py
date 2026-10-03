@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -370,6 +371,81 @@ class PlatformAdapter(ABC):
 
         Used by the Gateway for routing and logging.
         """
+
+    # ── 生命周期 · Lifecycle（**可选能力**，默认不接管）────────────────────
+    # 谁驱动连接循环？**适配器自己**。握手 / 重连退避 / 看门狗 / 断连处置都在
+    # 适配器内部，宿主（网关）只做两件事：把 ``run()`` 跑起来、需要停时调
+    # ``stop()`` —— **不碰**适配器的任何私有状态（``adapter._running`` 一类）。
+    #
+    # 与本节其余「可选能力」同一纪律（``docs/contracts/adapter-contract.md`` §十三）：
+    # 一律**默认实现**、不往必备集合里加抽象方法 —— 连接不由自己驱动的适配器
+    # （飞书 / CLI：连接归各自的宿主）零改动可用，不会被一次打死。
+    # 契约全文见 ``docs/contracts/adapter-contract.md``「生命周期契约」一节。
+
+    async def run(self) -> None:
+        """跑适配器**自带**的连接循环（默认：本平台没有长连接 ⇒ 立即返回）。
+
+        覆写者须自带重连 / 握手 / 看门狗；``run()`` 返回即视为「连接循环已
+        结束」—— 宿主不需要、也不应该知道适配器内部是怎么连的（不读私有成员、
+        不替它编排连接前步骤）。被取消（``Task.cancel()``）必须**干净退出**：
+        不留悬挂任务、不再重连。
+
+        **默认实现 = 过渡退路**：未覆写本方法的旧子类（连接由各自的宿主驱动 ——
+        飞书的长连接在网关持有的 SDK 客户端里、CLI 没有长连接）**零改动可用**。
+        它们仍可由网关**原有路径**驱动，本方法默认立即返回、无任何副作用；
+        已覆写者（自带循环的平台，如牧笛）才由 ``run_adapter_in_thread`` 接手。
+        两种形态**可长期共存**，是否迁移由各平台自定 —— 这正是本能力落在「可选
+        钩子」而非「必备方法」的原因（见 ``docs/contracts/adapter-contract.md``
+        §4.2 / §十三）。
+        """
+
+    async def stop(self) -> None:
+        """请求停止 :meth:`run`（默认：无长连接可停 ⇒ 空操作）。
+
+        契约：宿主**只**通过本方法表达停止意图，**不得**直接写适配器状态
+        （``adapter._running = False`` 这类）。停止是**请求** —— 适配器在下一个
+        检查点退出，``run()`` 返回即停止完成。
+
+        **默认实现 = 过渡退路**：未覆写本方法的旧子类零影响 —— 宿主若仍走原有
+        停机路径（进程退出 / 自行关闭连接），本方法默认空操作、可重复调用、
+        不抛异常，也不会干扰既有停机流程。
+        """
+
+    def stats(self) -> dict:
+        """适配器运行状态快照（状态页 / 看门狗可读）· Adapter runtime stats.
+
+        默认只报「平台 + 未运行」；有连接循环的适配器覆写为真实字段。
+        返回值必须是 **JSON 可序列化**的值（不得塞集合 / 对象 / 连接句柄）。
+        """
+        return {"platform": self.platform_name(), "running": False, "connected": False}
+
+
+def run_adapter_in_thread(
+    adapter: PlatformAdapter, *, name: Optional[str] = None
+) -> threading.Thread:
+    """在独立守护线程里跑适配器自带的连接循环 · Drive an adapter's own loop.
+
+    宿主（网关）**只需要这一句**：给 ``run()`` 一个线程与它自己的事件循环
+    （``asyncio.run(adapter.run())``）。适配器内部怎么连、怎么重连、什么时候停，
+    宿主一概不参与 —— 这正是「生命周期驱动权归插件」的落地形态
+    （契约见 ``docs/contracts/adapter-contract.md``）。
+
+    线程语义（与网关既有的牧笛接线**逐字一致**）：daemon（进程退出即回收）、
+    线程名由调用方给（缺省 ``<platform>-poll``），启动即返回。
+
+    Returns:
+        已启动的守护线程。宿主可留引用做排查；**不得**用它去驱动适配器内部
+        （那正是本契约要消掉的耦合）。
+    """
+
+    def _runner() -> None:
+        asyncio.run(adapter.run())
+
+    thread = threading.Thread(
+        target=_runner, daemon=True, name=name or f"{adapter.platform_name()}-poll"
+    )
+    thread.start()
+    return thread
 
 
 # ── 能力探测 · Capability probes（纯函数，便于单测）─────────────────────

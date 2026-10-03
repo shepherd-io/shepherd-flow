@@ -44,7 +44,11 @@
 
 **要求**：`message_id` 必须是平台内的**唯一标识**（用于去重与后续操作）；`raw_payload` 保留原始负载供排障，不参与业务逻辑。
 
-## 四、可选能力：处理状态钩子
+## 四、可选能力：默认实现，覆写即启用
+
+本节的两种能力**一律是可选钩子**（基类给默认实现，不进必备集合）：方法存在即启用，缺省即降级。新增平台不必为它们付出任何改动成本，未覆写的平台也**不会**因此失效。
+
+### 4.1 处理状态钩子
 
 两个**默认空实现**的钩子，用于表达处理状态：
 
@@ -57,13 +61,45 @@
 2. **钩子失败不得影响主流程**：编排层会吞掉钩子异常
 3. **缺省即降级**：不实现 = 该平台无此反馈，不会报错
 
+### 4.2 生命周期：连接循环归适配器
+
+**谁驱动连接循环？平台适配器自己。** 握手、重连退避、看门狗、断连处置都在适配器内部；宿主（网关）对适配器的了解止于两句话：把 `run()` 跑起来、需要停时调 `stop()`。宿主**不得**读写适配器的任何私有成员（`adapter._running` 一类），也**不得**替它编排连接前步骤或挑传输库。
+
+| 方法 | 语义 | 默认实现 |
+|---|---|---|
+| `async run()` | 跑适配器**自带**的连接循环（返回 = 循环结束；被取消必须干净退出） | 立即返回（本平台无长连接） |
+| `async stop()` | 请求停止 `run()`（**请求**语义：适配器在下一个检查点退出） | 空操作 |
+| `stats()` | 运行状态快照（状态页 / 排查用，**JSON 可序列化**） | 平台名 + 未运行 |
+
+宿主侧的唯一样板（`src/shepherd/gateway/adapter_base.py`）：
+
+```python
+from shepherd.gateway.adapter_base import run_adapter_in_thread
+
+thread = run_adapter_in_thread(adapter, name="flute-poll")   # 独立守护线程 + 自建事件循环
+...
+await adapter.stop()                                          # 停机只表达意图
+```
+
+**纪律**：
+
+1. **停止时机有铁律**：适配器在**收帧前的检查点**判断停止意图，因此宿主要优雅停机，
+   必须把 `stop()` 放在**入站收据路径之后** —— 抢跑会让关停窗口内的入站帧无痕丢弃
+   （违背「入站不处理也必须响」）。进程整体退出（daemon 线程随进程回收）是另一条合法
+   路径，与是否调用 `stop()` 无关。
+2. **`run()` 返回即结束**：宿主不需要、也不应该知道适配器内部是怎么连的；重连由适配器
+   自己决定（瞬时故障继续重连、配置类错误一次即停）。
+3. **连接不由自己驱动的平台**（如飞书：长连接归网关持有的 SDK 客户端；CLI：无长连接）
+   **零改动** —— 默认实现即正确行为，这正是「可选钩子」与「必备方法」的分界。
+
 ## 五、接入新平台的清单
 
 1. 实现 `PlatformAdapter` 的六个必备方法
 2. 把平台事件映射为 `InboundMessage`（注意 `mentions` 用于群聊归属判定）
 3. 按需覆盖状态钩子（多数平台建议实现 `on_processing_start`）
-4. 在网关注册该适配器，并按平台配置提供凭据
-5. 补测试：入站解析（正常/异常负载）、出站发送（成功/失败）、钩子行为、降级路径
+4. **平台自带长连接时**：实现 `run()` / `stop()`（+ `stats()`），把握手、重连退避、看门狗、断连处置全部收进适配器内部（§4.2）；连接由宿主驱动的平台跳过本步
+5. 在网关注册该适配器，并按平台配置提供凭据
+6. 补测试：入站解析（正常/异常负载）、出站发送（成功/失败）、钩子行为、降级路径；自带连接循环的平台另补「断连后重连」「停机后 `run()` 收口」「宿主零私有访问」
 
 ---
 
@@ -189,7 +225,7 @@
 
 ## 十一、代码位置
 
-- `src/shepherd/gateway/adapter_base.py` — 平台适配器契约与统一数据结构（`PlatformAdapter`、`InboundMessage`、`PlatformUser`、`SendResult`）
+- `src/shepherd/gateway/adapter_base.py` — 平台适配器契约与统一数据结构（`PlatformAdapter`、`InboundMessage`、`PlatformUser`、`SendResult`、**生命周期契约 `run()/stop()/stats()` 与宿主侧驱动 `run_adapter_in_thread`**）
 - `src/shepherd/gateway/feishu_adapter.py`、`cli_adapter.py`、`flute_adapter.py` — 平台实现
 - `src/shepherd/providers/_registry.py` — Provider 注册表
 - `src/shepherd/providers/adapters.py` — Provider 适配器与各厂商实现
@@ -204,6 +240,9 @@
 ```bash
 # 平台适配器契约与实现
 python3 -m pytest tests/test_gateway_adapters.py -q
+
+# 生命周期契约（run/stop 归插件、默认实现不接管、宿主零私有访问、重连退避曲线）
+python3 -m pytest tests/test_adapter_lifecycle_contract.py -q
 
 # Provider 适配器与缓存监控
 python3 -m pytest tests/ -k provider -q
@@ -225,6 +264,7 @@ python3 -m pytest tests/ -q
 
 ## 十三、兼容性说明
 
-- **新增必备方法属于破坏性变更**：会使既有适配器无法实例化。扩展能力请优先用**可选钩子**（默认空实现），而不是往必备集合里加方法
+- **新增必备方法属于破坏性变更**：会使既有适配器无法实例化。扩展能力请优先用**可选钩子**（默认空实现），而不是往必备集合里加方法 —— 生命周期 `run()/stop()/stats()`（§4.2）正是按这条纪律落地的：有默认实现 ⇒ 已有适配器零改动
 - **`SendResult` 字段只增不改**：下游依赖它判断成功与否
 - **协议字段命名稳定**：`InboundMessage` 的字段名是跨平台契约，重命名需同步所有适配器与测试
+- **生命周期只有契约入口**：宿主驱动适配器**只能**走 `run() / stop() / stats()`；任何 `adapter._x` 形式的私有访问都是回归（`tests/test_adapter_lifecycle_contract.py` 有源码级判据守着）

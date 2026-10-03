@@ -248,6 +248,64 @@ async def test_inbound_frame_resets_the_stale_warn_latch(monkeypatch):
             await a._ws_health_task
 
 
+# ── D5：连接**被断开** ⇒ 退避后重连（重连判据覆盖「断连」，不只「连不上」）──
+
+
+async def test_dropped_connection_is_reconnected_after_backoff(monkeypatch, capsys):
+    """已建立的连接帧流结束（= 对端断开）⇒ 走完 断开 → 退避 → 重连 序列。
+
+    与 `test_reconnect_backoff_curve_is_unchanged` 的区别：那条走 `_connect_ws`
+    抛异常（**连不上**）的分支；本条用桩 WS 让**已建立**的连接断开，证明
+    `_ws_loop` 的重连判据同样覆盖「断连」。
+
+    D4 锚点关系：重连经由 `_connect_ws` ⇒ `_note_inbound_frame()`（复位静默去重闩、
+    刷新收帧新鲜度）与协商态归位照旧；pong 超时 `code=1011` 由本文件
+    `test_no_pong_is_judged_offline_and_connection_closed` 守门。
+    """
+    _fast(monkeypatch, enabled=False)          # 看门狗不参与，专测重连
+    a = _adapter()
+    opens = {"n": 0}
+    delays: list[float] = []
+
+    class _Lib:
+        @staticmethod
+        def connect(*args, **kwargs):
+            opens["n"] += 1
+            ws = _StubWS(['{"event": "connected", "data": {"agent_id": "%s"}}' % AGENT])
+
+            class _Ctx:
+                async def __aenter__(self_inner):
+                    return ws
+
+                async def __aexit__(self_inner, *exc):
+                    if opens["n"] >= 2:            # 第 2 条连接断开后收口，别真等第 3 次退避
+                        a._running = False
+                    else:
+                        # 断连后置位：重连（新连接）必须复位它 —— 断言才咬得住重连路径
+                        a._ws_stale_warned = True
+                    return False
+
+            return _Ctx()
+
+    async def _record_sleep(seconds):
+        delays.append(seconds)
+        return None
+
+    monkeypatch.setattr(flute_adapter, "_ws_lib", _Lib)
+    monkeypatch.setattr(flute_adapter.asyncio, "sleep", _record_sleep)
+
+    await asyncio.wait_for(a._ws_loop(), 5)
+
+    assert opens["n"] == 2, "连接被断开后必须重连（第二条连接）"
+    assert len(delays) == 1, delays
+    assert 3.0 <= delays[0] < 5.0, f"重连退避必须落在 [3.0, 5.0)：{delays}"
+    out = capsys.readouterr().out
+    assert out.count("WS stream established") == 2, out
+    assert "WS reconnecting in" in out, out
+    assert a._ws_stale_warned is False, "重连（新连接）必须复位静默告警去重闩"
+    assert a._negotiation_state == flute_adapter.NEGOTIATED_UNKNOWN
+
+
 # ── 接线：连上即起、开关可摘 ────────────────────────────────────────
 
 

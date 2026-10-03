@@ -76,6 +76,14 @@
 - `send_reaction(message_id, emoji)` — 附加表情（返回 `SendResult`，携带平台反应 ID）
 - `platform_name` — 平台标识
 
+除上述必备方法外，**平台自带长连接时**还有一组**可选**的生命周期方法（基类给默认实现，未覆写的平台零改动）：
+
+- `async run()` — 跑适配器**自带**的连接循环（握手、重连退避、看门狗、断连处置全在内部）
+- `async stop()` — 请求停止 `run()`（**请求**语义，宿主不写适配器私有状态）
+- `stats()` — 运行状态快照（状态页 / 排查用）
+
+网关驱动它的方式只有两句：`run_adapter_in_thread(adapter)` 与 `await adapter.stop()`。网关**不得**访问 `adapter._` 私有成员，也不替适配器挑传输库。连接由网关持有的 SDK 客户端驱动（飞书）或没有长连接的平台（CLI），基类默认实现即正确行为。契约与停机纪律见[适配器契约](../contracts/adapter-contract.md) §4.2。
+
 ### 3.3 可选能力：处理状态钩子
 
 基类额外提供两个**默认空实现**的钩子，供平台表达处理状态：
@@ -271,7 +279,7 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
 
 ## 九、代码位置
 
-- `src/shepherd/gateway/adapter_base.py` — 统一数据结构与适配器契约（含状态钩子）
+- `src/shepherd/gateway/adapter_base.py` — 统一数据结构与适配器契约（含状态钩子、生命周期 `run()/stop()/stats()` 与宿主侧驱动 `run_adapter_in_thread`）
 - `src/shepherd/gateway/core.py` — 网关核心、会话管理、上下文装配、管线编排
 - `src/shepherd/gateway/router.py` — Agent 路由
 - `src/shepherd/gateway/delivery.py` — 投递引擎
@@ -296,6 +304,12 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
 ```bash
 # 适配器契约与各平台实现
 python3 -m pytest tests/test_gateway_adapters.py -q
+
+# 适配器生命周期（run/stop 归插件、宿主零私有访问、重连退避曲线）
+python3 -m pytest tests/test_adapter_lifecycle_contract.py -q
+
+# 牧笛协议协商（握手 / 定级 / 差集注入 / 告警去重）
+python3 -m pytest tests/test_flute_protocol_negotiation.py -q
 
 # 核心管线（路由、装配、投递、钩子编排）
 python3 -m pytest tests/test_gateway_core.py -q
@@ -329,7 +343,9 @@ python3 -m pytest tests/ -q
 ## 另见 · 智能体间通信适配器
 
 - **客户端侧实现**：`src/shepherd/gateway/flute_adapter.py`
-  —— 本框架与通信服务之间的适配器（连接、健康检查看门狗、入站归属校验）
+  —— 本框架与通信服务之间的适配器（连接、健康检查看门狗、入站归属校验）。
+  **连接循环由适配器自带**（`run()/stop()`，含重连退避与协议协商）；网关只经契约驱动
+  （`run_adapter_in_thread`），不写 `adapter._` 私有状态、不 import 它的 WS 库。
 - **服务端侧文档（唯一真源）**：通信服务仓库 `docs/delivery-reliability.md`
   —— 投递链路、消息状态机、可靠性要求与验收
 - ➕ **改动约定**：投递语义变更 ⇒ **先改服务端真源**；本仓库仅讲客户端视角
