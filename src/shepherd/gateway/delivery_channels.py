@@ -40,6 +40,7 @@ from typing import Any, Callable, Protocol
 from shepherd.gateway import card_trace
 from shepherd.gateway.feishu_card import build_card  # noqa: F401 - 兼容再导出（结构在飞书侧）
 from shepherd.message_form import RichForm
+from shepherd.plugins import registry as plugin_registry
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +221,24 @@ class FluteTransport:
 
 
 def default_transport_factory(target: str) -> DeliveryTransport:
+    """按平台选通道 —— **查表 + 老路径兜底**（本卡行为逐字不变）。
+
+    先问注册表（平台插件登记的通道工厂）；**未登记**（或注册表为空）⇒ 原样走
+    下面的硬编码分支 —— 兜底分支**逐字保留**，因此「注册表还没被用起来」与
+    「注册表被清空」两种情况下的行为都与改动前一致（见 tests/test_plugin_registry.py
+    的兜底用例）。
+
+    🔴 登记侧只提供**通道工厂**，不提供直发句柄：出站仍必须经由投递层
+    （``DeliveryEngine`` 是唯一出口）。
+    """
     platform, _ = parse_target(target)
+    try:
+        entry = plugin_registry.get_platform(platform)
+    except plugin_registry.UnregisteredPlatformError:
+        pass
+    else:
+        return entry.transport_factory()
+    # ── 老路径兜底（逐字保留）──────────────────────────────────────────
     if platform == "flute":
         return FluteTransport()
     return FeishuTransport()

@@ -1,0 +1,59 @@
+# 牧笛平台插件清单 · Flute platform manifest
+#
+# 范围：**只登记**。网关仍按老路径逐键读取本 profile 的配置块，清单尚未参与
+# 决策；它现在的价值是**单一真源** —— 「本平台需要哪些配置、哪些是密钥」
+# 写在插件自己家里，而不是散在网关的取值代码里。
+#
+# 🔴 config_schema 必须覆盖网关老路径逐键读取的**全部**键，否则清单与运行期
+#    配置会各说各话（老路径读取处：gateway/run_feishu.py 的牧笛接线块）。
+
+name: flute
+label: 牧笛
+version: "1.0"
+
+config_schema:
+  endpoint:
+    type: str
+    required: false
+    default: "http://localhost:8765"
+    secret: false
+    description: 牧笛服务地址；与网关老路径同键同默认值
+  channels:
+    type: list
+    required: false
+    default: ["bug-reports", "task-queue", "general"]
+    secret: false
+    description: 订阅的频道；与网关老路径同键同默认值（v3.2 起点对点为主）
+  flute_token:
+    type: str
+    required: false
+    default: ""
+    secret: true
+    description: 凭据登记得到的运行期令牌；**密钥**，不得写进配置默认值或日志
+  agent_id:
+    type: str
+    required: false
+    default: ""
+    secret: false
+    description: 出站身份；留空 = shepherd:<本 profile>（原先由网关代劳拼装）
+
+# 能力声明（本卡只登记；判定侧仍走老路径）。
+# 取值逐项核对适配器实现，不臆断：
+#   rich      false ← FluteAdapter 未覆写 send_rich（牧笛无富形态）
+#   reaction  false ← send_reaction 直接返回「协议不支持 reactions」
+#   edit      false ← 未覆写 edit_message
+#   progress  false ← 未覆写 on_processing_start / on_processing_complete
+#   threading false ← 未覆写 reply_message
+#   edit_limit / max_len = 0 表示未知（与基类 edit_max_per_message=0 同口径）
+capabilities:
+  rich: false
+  reaction: false
+  edit: false
+  edit_limit: 0
+  progress: false
+  threading: false
+  max_len: 0
+
+provides_tools:
+  - send_message        # 其中 flute: 前缀这一分支由本平台拥有
+  - list_flute_agents

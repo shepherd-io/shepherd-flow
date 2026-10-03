@@ -5,6 +5,11 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# 平台插件清单随包分发 —— 注册表在**运行期**读 plugin.yaml（单一真源），
+# 只装包不带清单会让「平台凭空消失」（导入即报缺清单，属显式失败）。
+[tool.setuptools.package-data]
+"shepherd.plugins.platforms.*" = ["plugin.yaml"]
+
 [project]
 name = "shepherd"
 version = "0.1.0"

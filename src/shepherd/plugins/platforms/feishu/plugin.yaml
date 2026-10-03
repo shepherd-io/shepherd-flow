@@ -1,0 +1,45 @@
+# 飞书平台插件清单 · Feishu platform manifest
+#
+# 范围：**只登记**。飞书侧今天的接线是「模块级手工 new 适配器 + 网关直接驱动
+# 连接」，清单尚未参与决策；它先作为**单一真源**声明「这个平台需要哪些配置、
+# 哪些是密钥」。
+#
+# 注：凭据目前由本 profile 的凭据文件提供，尚未经清单下发（配置面收口属后续
+# 阶段）；此处声明的是插件**需要**什么，不改变今天的取值路径。
+
+name: feishu
+label: 飞书
+version: "1.0"
+
+config_schema:
+  app_id:
+    type: str
+    required: true
+    secret: false
+    description: 飞书应用 ID
+  app_secret:
+    type: str
+    required: true
+    secret: true
+    description: 飞书应用密钥；**密钥**，只能来自凭据登记，不得写进默认值或日志
+
+# 能力声明（本卡只登记；判定侧仍走老路径）。
+# 取值逐项核对适配器实现，不臆断：
+#   rich      true  ← 覆写 send_rich（富形态 = 交互卡片）
+#   reaction  true  ← 覆写 send_reaction
+#   edit      true  ← 覆写 edit_message
+#   edit_limit 20   ← FEISHU_EDIT_MAX_PER_MESSAGE（单条消息编辑上限，平台事实）
+#   progress  true  ← 覆写 on_processing_start / on_processing_complete
+#   threading true  ← 覆写 reply_message（话题内回复）
+#   max_len   0     = 未知
+capabilities:
+  rich: true
+  reaction: true
+  edit: true
+  edit_limit: 20
+  progress: true
+  threading: true
+  max_len: 0
+
+provides_tools:
+  - send_message

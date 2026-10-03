@@ -3,7 +3,7 @@
 设计文档 · Design: docs/design/coding-flow.md（护栏一）
 
 覆盖 · Coverage:
-  - 真实源码生成：模块 17 / 工具 ≥24 / 技能含 coding-flow + coding-philosophy
+  - 真实源码生成：模块 18 / 工具 ≥24 / 技能含 coding-flow + coding-philosophy
   - 头部新鲜度标记：生成时间 + git hash + 计数齐全
   - 确定性小树：模块职责 docstring、公开 API 跳过私有、工具 name+description、
     SKILL.md frontmatter、migrations 版本号
@@ -37,7 +37,7 @@ class TestRealTree:
         out = tmp_path / "framework-inventory.md"
         result = generate_inventory(src_dir=SRC_DIR, output_path=out)
         assert out.is_file()
-        assert result.module_count == 17          # 模块目录（含 migrations）
+        assert result.module_count == 18          # 模块目录（含 migrations + plugins）
         assert result.tool_count >= 20            # 工具 defs
         assert result.skill_count >= 30           # SKILL.md
         assert result.migration_count == 20       # 迁移 SQL
@@ -61,7 +61,7 @@ class TestRealTree:
         generate_inventory(src_dir=SRC_DIR, output_path=out)
         text = out.read_text(encoding="utf-8")
         # 模块
-        assert "## 模块 · Modules（17）" in text
+        assert "## 模块 · Modules（18）" in text
         assert "### gateway" in text
         # 工具
         assert "## 工具 · Tools" in text
@@ -84,7 +84,7 @@ class TestRealTree:
         assert "- gateway —" in summary          # 模块行
         assert "- approval —" in summary
         assert "- core —" in summary
-        assert "模块 17" in summary               # 计数
+        assert "模块 18" in summary               # 计数
         assert "framework-inventory.md" in summary  # 指针（完整清单）
 
 
