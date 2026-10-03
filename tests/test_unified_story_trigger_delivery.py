@@ -591,7 +591,8 @@ class TestSharedChannelCapability:
 
     def test_flute_has_no_rich_form(self, flow_env):
         """牧笛只支持文本 → 通道能力协商返回「降级 + 原因」。"""
-        from shepherd.gateway.delivery_channels import FluteTransport, parse_target
+        from shepherd.plugins.platforms.flute.transport import FluteTransport
+        from shepherd.gateway.delivery_channels import parse_target
 
         assert parse_target("flute:peer-agent") == ("flute", "peer-agent")
         assert FluteTransport().supports_rich is False

@@ -226,7 +226,7 @@ await adapter.stop()                                          # 停机只表达�
 ## 十一、代码位置
 
 - `src/shepherd/gateway/adapter_base.py` — 平台适配器契约与统一数据结构（`PlatformAdapter`、`InboundMessage`、`PlatformUser`、`SendResult`、**生命周期契约 `run()/stop()/stats()` 与宿主侧驱动 `run_adapter_in_thread`**）
-- `src/shepherd/gateway/feishu_adapter.py`、`cli_adapter.py`、`flute_adapter.py` — 平台实现
+- `src/shepherd/gateway/feishu_adapter.py`、`cli_adapter.py` — 平台实现；牧笛已插件化（`src/shepherd/plugins/platforms/flute/adapter.py`）
 - `src/shepherd/providers/_registry.py` — Provider 注册表
 - `src/shepherd/providers/adapters.py` — Provider 适配器与各厂商实现
 - `src/shepherd/providers/provider_dialect.py` — 各厂商方言（预算参数名 / 截断词汇 / 思考形态 / 约束校验）

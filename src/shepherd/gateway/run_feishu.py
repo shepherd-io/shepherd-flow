@@ -4233,19 +4233,20 @@ def _flute_reply_disposition(
 
 
 if _flute_enabled:
-    from shepherd.gateway.flute_adapter import FluteAdapter
+    # 组装归**插件工厂**（接口 I1）：网关不再字面量 import 具体适配器、不再逐键
+    # 解析本平台配置、不再手工 ``new``。配置按插件清单（``plugin.yaml`` 的
+    # ``config_schema``）解析后经**本 profile 的 spec** 注入；出站身份
+    # ``shepherd:<profile>`` 也在插件里拼装（原先由网关代劳）。
+    # ``_flute_config`` 即本 profile 的 ``deployment.flute`` 块（传谁的进来就解析谁的）。
+    from shepherd.plugins import registry as _plugin_registry
 
-    _flute_endpoint = _flute_config.get("endpoint", "http://localhost:8765")
-    _flute_channels = _flute_config.get("channels", ["bug-reports", "task-queue", "general"])
-    _flute_token = _flute_config.get("flute_token", "")
-    _flute_agent_id = f"shepherd:{PROFILE}"
+    _flute_entry = _plugin_registry.get_platform("flute")
+    flute_adapter = _flute_entry.build(profile=PROFILE, config=_flute_config)
 
-    flute_adapter = FluteAdapter(
-        endpoint=_flute_endpoint,
-        channels=_flute_channels,
-        agent_id=_flute_agent_id,
-        flute_token=_flute_token,
-    )
+    # 启动日志只报**适配器自己认下的**配置（公开属性）—— 网关不再另外读一遍配置，
+    # 否则「日志说的」与「实际用的」可能各说各话。
+    _flute_endpoint = flute_adapter.endpoint
+    _flute_channels = flute_adapter.channels
 
     async def _on_flute_message(inbound_msg):
         """Process inbound flute message through gateway pipeline."""

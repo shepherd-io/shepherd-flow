@@ -34,7 +34,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from shepherd.gateway.delivery_channels import ChannelDelivery, FluteTransport  # noqa: E402
+from shepherd.gateway.delivery_channels import ChannelDelivery  # noqa: E402
+from shepherd.plugins.platforms.flute.transport import FluteTransport  # noqa: E402
 
 # ⚠️ `shepherd.tools.__init__` 里 `from .send_message import send_message` 会把包属性
 #    重绑到**工具 dict** 上 —— `import shepherd.tools.send_message` 拿到的是那个 dict。

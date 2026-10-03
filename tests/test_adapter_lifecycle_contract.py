@@ -6,6 +6,7 @@
     await flute_adapter._ws_loop()              ← 直跑适配器内部循环
     from shepherd.gateway.flute_adapter import _ws_lib as _flute_ws_lib
                                                 ← 为挑传输伸手进适配器内部
+                                                （该模块现为 `plugins/platforms/flute/adapter.py`）
 
 连接循环怎么连、怎么重连、什么时候停，宿主一清二楚 ⇒ 「插件化」只停在纸面。
 **修法**：契约层（`src/shepherd/gateway/adapter_base.py`）加 `run()/stop()/stats()`，
@@ -23,13 +24,13 @@
 
 D4 · I3 逐字保留清单（四条，每条一个可指认的锚点）：
 
-1. **重连退避曲线** —— 锚点 `flute_adapter.py` 的 `delay = 3.0 + random.uniform(0, 2.0)`
+1. **重连退避曲线** —— 锚点 `plugins/platforms/flute/adapter.py` 的 `delay = 3.0 + random.uniform(0, 2.0)`
    （上一行带 D4 标记）；守门 `test_reconnect_backoff_curve_is_unchanged`（本文件）。
 2. **WS 静默告警去重**（`_ws_stale_warned` + 收帧复位，判据来自牧羊人侧 commit
-   `d92231d`）—— 锚点 `flute_adapter.py::FluteAdapter._note_inbound_frame` 文档串；
+   `d92231d`）—— 锚点 `plugins/platforms/flute/adapter.py::FluteAdapter._note_inbound_frame` 文档串；
    守门 `tests/test_flute_ws_health_watchdog.py` 的三条去重用例。
 3. **pong 超时仍 ERROR 记录 + 断开 `code=1011`** —— 锚点
-   `flute_adapter.py::FluteAdapter._ws_health_watchdog`（超时分支）与
+   `plugins/platforms/flute/adapter.py::FluteAdapter._ws_health_watchdog`（超时分支）与
    `FluteAdapter._ws_force_close`；守门
    `tests/test_flute_ws_health_watchdog.py::test_no_pong_is_judged_offline_and_connection_closed`。
 4. **`_run_async` 墙钟超时语义**（起算点 / 超时时长 / 超时后处置）—— 锚点
@@ -51,7 +52,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-import shepherd.gateway.flute_adapter as flute_adapter
+import shepherd.plugins.platforms.flute.adapter as flute_adapter
 from shepherd.gateway.adapter_base import (
     InboundMessage,
     PlatformAdapter,
@@ -59,7 +60,7 @@ from shepherd.gateway.adapter_base import (
     SendResult,
     run_adapter_in_thread,
 )
-from shepherd.gateway.flute_adapter import ADAPTER_VERSION, FluteAdapter
+from shepherd.plugins.platforms.flute.adapter import ADAPTER_VERSION, FluteAdapter
 
 AGENT = "shepherd:muyangren"
 REPO = Path(__file__).resolve().parents[1]

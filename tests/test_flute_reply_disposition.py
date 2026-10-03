@@ -5,7 +5,7 @@
 
 **拆开的判据**（本文件只测判据 B 的**投递侧**）：
 
-- 判据 A「是否进上下文」→ `flute_adapter.py` 的 `_CONTEXT_TYPES`（= 入站白名单同集合），
+- 判据 A「是否进上下文」→ `plugins/platforms/flute/adapter.py` 的 `_CONTEXT_TYPES`（= 入站白名单同集合），
   由 `tests/test_flute_inbound_receipt.py` 覆盖（answer/chat 照样派发）。
 - 判据 B「是否回话」→ 本文件覆盖：`run_feishu.py::_flute_reply_disposition`。
 

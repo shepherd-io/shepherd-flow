@@ -35,8 +35,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-import shepherd.gateway.flute_adapter as flute_adapter
-from shepherd.gateway.flute_adapter import FluteAdapter
+import shepherd.plugins.platforms.flute.adapter as flute_adapter
+from shepherd.plugins.platforms.flute.adapter import FluteAdapter
 
 AGENT = "shepherd:muyangren"
 PEER = "shepherd:agent-b"

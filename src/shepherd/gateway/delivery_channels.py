@@ -33,7 +33,6 @@ Design: docs/design/scheduling.md, docs/design/gateway.md（出站分层 · 唯�
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
@@ -151,82 +150,18 @@ class FeishuTransport:
         return await send_message(ident, text)
 
 
-def _rejection_excerpt(resp: Any, *, limit: int = 300) -> str:
-    """非 2xx 响应里的「拒绝原文」摘要 · Readable rejection reason from a failed response.
-
-    牧笛的拒绝信封形如 ``{"error":…, "reason":"…", "code":…}`` —— 其中 ``reason``
-    就是那句**给发送方模型看的话**（docs/protocol.md §6.3「拒绝时必须给出可读原因」）。
-    优先取 ``reason`` / ``error`` / ``message`` / ``msg``；取不到结构化字段时回落
-    **原始响应体**；再空则回落 ``<empty body>``（绝不退化成只有状态码）。
-
-    为什么要这一步：``httpx`` 的 ``resp.raise_for_status()`` 抛出的异常串里**
-    只有** ``Client error '400 Bad Request' for url …`` —— 拒绝原因被丢掉，agent /
-    运维**看不出「我违反了哪一条」**（2026-10-01 17:36:56 实测日志）。
-    """
-    raw = str(getattr(resp, "text", "") or "").strip()
-    detail = raw
-    try:
-        payload = resp.json()
-    except Exception:  # noqa: BLE001 - 非 JSON 响应体
-        payload = None
-    if isinstance(payload, dict):
-        for key in ("reason", "error", "message", "msg"):
-            value = payload.get(key)
-            if value:
-                detail = str(value)
-                break
-    if not detail:
-        return "<empty body>"
-    return " ".join(detail.split())[:limit]
-
-
-class FluteTransport:
-    """牧笛通道：A2A 消息只支持文本形态（富形态能力不足 → 降级并留痕）。"""
-
-    platform = "flute"
-    supports_rich = False
-
-    def __init__(self, endpoint: str | None = None):
-        self.endpoint = endpoint or os.environ.get(
-            "SHEPHERD_FLUTE_ENDPOINT", "http://localhost:8765/api/v1"
-        )
-
-    async def send_rich(self, ident: str, form: Any = None) -> dict[str, Any]:  # pragma: no cover
-        raise NotImplementedError("flute 无富形态 · no rich form on flute")
-
-    async def send_text(self, ident: str, text: str) -> dict[str, Any]:
-        import httpx
-
-        sender = f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}"
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                f"{self.endpoint}/messages/to",
-                json={"sender": sender, "target": ident, "content": text, "msg_type": "chat"},
-            )
-            # ⚠️ 不要用 resp.raise_for_status()：非 2xx 时 httpx 的异常串里**只有**
-            #    "Client error '400 Bad Request' for url …"，牧笛返回的**拒绝原文**全被丢掉
-            #    ⇒ agent / 运维看不出「我违反了哪一条」（出站拒绝原文可见性）。
-            #    这里把**响应体原文**（优先拒绝信封的 reason）带进异常串 —— 上层
-            #    ``ChannelDelivery.deliver`` 会把它记进 ``result.error`` 与 warning 日志。
-            #    注意：status_code 必须是**真的 int** 才判定（httpx.Response 恒为 int）；
-            #    非 int（测试替身 / 非 httpx 响应对象）表示「判不出状态码」，按旧行为
-            #    继续走 ``resp.json()``，不做任何新的失败判定（旧 ``raise_for_status()``
-            #    对这些对象同样是 no-op）。
-            status = getattr(resp, "status_code", None)
-            if isinstance(status, int) and status >= 400:
-                raise RuntimeError(
-                    f"牧笛投递被拒 · flute rejected: HTTP {status}: {_rejection_excerpt(resp)}"
-                )
-            return resp.json()
-
-
 def default_transport_factory(target: str) -> DeliveryTransport:
-    """按平台选通道 —— **查表 + 老路径兜底**（本卡行为逐字不变）。
+    """按平台选通道 —— **查表 + 老路径兜底**。
 
-    先问注册表（平台插件登记的通道工厂）；**未登记**（或注册表为空）⇒ 原样走
-    下面的硬编码分支 —— 兜底分支**逐字保留**，因此「注册表还没被用起来」与
-    「注册表被清空」两种情况下的行为都与改动前一致（见 tests/test_plugin_registry.py
-    的兜底用例）。
+    先问注册表（平台插件登记的通道工厂）；**未登记**、或注册表**加载失败** ⇒
+    ERROR 留痕 + 原样走下面的硬编码分支 —— 兜底分支**逐字保留**，因此「插件清单
+    损坏 / 插件目录为空 / 注册表还没被用起来」三种情况下，出站选道都与改动前一致。
+
+    🔴 F1（S2 复核发现，本卡修）：注册表发现过程会抛 :class:`PluginLoadError`
+    （插件导入失败 / ``plugin.yaml`` 坏）—— 只捕获 ``UnregisteredPlatformError``
+    会让异常**逃出本函数** ⇒ 一个插件清单的 YAML 错误就打掉**全平台**出站选道
+    （含飞书人类回复）。改动前本函数**永不抛异常**，所以这里同时捕获并降级为
+    「ERROR 日志 + 老路径」，绝不静默、绝不改道。
 
     🔴 登记侧只提供**通道工厂**，不提供直发句柄：出站仍必须经由投递层
     （``DeliveryEngine`` 是唯一出口）。
@@ -234,12 +169,24 @@ def default_transport_factory(target: str) -> DeliveryTransport:
     platform, _ = parse_target(target)
     try:
         entry = plugin_registry.get_platform(platform)
+    except plugin_registry.PluginLoadError as exc:
+        # 不静默：注册表坏了要能在日志里看见，且**不得**因此改变选道结果。
+        logger.error(
+            "平台插件加载失败，回落老路径选通道 · plugin load failed, falling back to legacy: %s",
+            exc,
+        )
     except plugin_registry.UnregisteredPlatformError:
         pass
     else:
         return entry.transport_factory()
-    # ── 老路径兜底（逐字保留）──────────────────────────────────────────
+    # ── 老路径兜底（逐字保留：尚未迁移的平台 + 注册表不可用时的生线索）──────
     if platform == "flute":
+        # 牧笛通道已随本卡搬进插件目录（``plugins/platforms/flute/transport.py``）；
+        # 注册表整体不可用时仍按老路径给出**牧笛**通道 —— 绝不改道（把牧笛会话 id
+        # 交给飞书发送接口就是 400 ``invalid receive_id`` 事故）。延迟导入：正常
+        # 路径（走注册表）不必付插件包的导入成本。
+        from shepherd.plugins.platforms.flute.transport import FluteTransport
+
         return FluteTransport()
     return FeishuTransport()
 

@@ -348,7 +348,7 @@ class TestOtherPlatformsUnaffected:
 
     def test_channel_protocol_flute_still_text_only(self):
         """牧笛通道：``supports_rich=False`` ⇒ 富形态降级文本 + 原因记录（不变）。"""
-        from shepherd.gateway.delivery_channels import FluteTransport
+        from shepherd.plugins.platforms.flute.transport import FluteTransport
 
         assert FluteTransport().supports_rich is False
         transport = _RecorderTransport(rich_ok=False)

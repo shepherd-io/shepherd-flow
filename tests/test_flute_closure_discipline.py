@@ -25,7 +25,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-import shepherd.gateway.flute_adapter as fa  # noqa: E402
+import shepherd.plugins.platforms.flute.adapter as fa  # noqa: E402
 
 # ── 桩：出站 HTTP + 飞书桥接（绝不发真消息）──────────────────────────────
 

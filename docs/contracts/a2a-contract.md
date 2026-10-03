@@ -92,7 +92,7 @@ chat ──► 不参与校验
 > `answer` = 收到对方的答复。若因为「不需要回话」而不投递，提问方**永远不知道自己问的问题被答了**
 > —— 这条消息在两个体系里都成了信息黑洞（2026-09-20 事故：某智能体 B 对牧羊人的 `answer` 整体消失）。
 >
-> 实现落点：`flute_adapter.py` 的类型表（`_CONTEXT_TYPES` / `_SILENT_TYPES` / `_AGENT_TYPES`）
+> 实现落点：`plugins/platforms/flute/adapter.py` 的类型表（`_CONTEXT_TYPES` / `_SILENT_TYPES` / `_AGENT_TYPES`）
 > ＋ 随消息下发的 `InboundMessage.suppress_reply`；投递侧据此抑制回传（`run_feishu.py` 的
 > `_flute_reply_disposition`）。判据 A 与入站白名单同集合，判据 B 只影响「回不回」。
 
@@ -118,7 +118,7 @@ chat ──► 不参与校验
 
 ## 七、代码位置
 
-- `src/shepherd/gateway/flute_adapter.py` — A2A 适配器（消息收发、身份映射、会话标识）
+- `src/shepherd/plugins/platforms/flute/adapter.py` — A2A 适配器（消息收发、身份映射、会话标识）
 - `src/shepherd/tools/send_message.py` — 通信工具（含类型校验与状态机强制）
 - `src/shepherd/skills/shepherd-flute/` — 协作协议技能（使用约定）
 

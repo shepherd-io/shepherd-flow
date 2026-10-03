@@ -29,8 +29,8 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import shepherd._feishu_bridge as feishu_bridge
-import shepherd.gateway.flute_adapter as flute_adapter
-from shepherd.gateway.flute_adapter import (
+import shepherd.plugins.platforms.flute.adapter as flute_adapter
+from shepherd.plugins.platforms.flute.adapter import (
     ADAPTER_NAME,
     ADAPTER_VERSION,
     FluteAdapter,

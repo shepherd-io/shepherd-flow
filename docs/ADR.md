@@ -34,13 +34,23 @@
 
 ---
 
+## 2026-10-03: 平台接线归工厂 —— 组装 / 配置 / 出站通道搬进插件目录
+
+- **Status**：accepted
+- **Context**：注册表（上一阶段）只被**写入**：网关仍在自己的接线块里**字面量 `import` 具体适配器、逐键解析平台配置、手工 `new`**，出站通道选路也仍硬编码。后果是「注册表」与「真实接线」两套描述并存 —— 清单退化成装饰，改一处要改两处；平台代码继续散在核心目录里，网关仍是唯一知道「怎么组装牧笛」的地方。备选方案：(a) 网关仍手工组装、只把参数改从清单读 —— 已否决：仍要改网关，等于把硬编码挪了个位置；(b) 组装、配置解析、通道实现一并搬进插件目录，网关只「问注册表 + 调工厂」（本次采用）。
+- **Decision**：`src/shepherd/plugins/platforms/flute/` 成为牧笛平台的**全部**：`adapter.py`（原 `gateway/flute_adapter.py`，对外接口签名不变）、`transport.py`（原 `delivery_channels.FluteTransport`）、`plugin.yaml`、`__init__.py`（登记适配器工厂 / 通道工厂）。网关那一段收敛为一行工厂调用：`entry = registry.get_platform("flute")` 后 `entry.build(profile=PROFILE, config=<本 profile 的 deployment.flute 块>)` —— 配置按清单 `config_schema` 解析后注入（未声明的键不进插件视野），出站身份 `shepherd:<profile>` 也由插件拼装。`default_transport_factory` 保留老路径兜底（尚未迁移的平台），并**同时捕获 `PluginLoadError`**：插件坏了只打 ERROR 日志、选道结果逐字不变（此前一个清单的 YAML 错误会打掉**全平台**出站选道，含飞书人类回复）。老落点删除，不留别名并存。
+- **Consequences**：新增一个平台 = 新目录 + 清单 + 登记，核心不改；平台与核心的边界从「约定」变成可机器判定的「目录 + 零字面量」（导入路径、`FluteAdapter(` 字面量、核心是否仍持有通道类）。守住的不变量：`DeliveryEngine` 仍是唯一出口（插件只提供**通道**，不提供直发句柄，登记面不授予 `send_handler`）；牧笛通道**不进** `system_message_log`、**不留** `card_trace`（搬迁 = 换位置，不改语义）。代价：适配器模块路径变更，按路径直接导入的调用方（测试）同步跟改；`FluteTransport` 仍按环境变量取端点，配置面收口属后续阶段。
+- **相关**：[适配器契约](contracts/adapter-contract.md)、[网关与消息管线](design/gateway.md)、`src/shepherd/plugins/platforms/flute/`、`src/shepherd/gateway/delivery_channels.py`
+
+---
+
 ## 2026-10-03: 适配器生命周期归插件 —— 只能经 `run()/stop()` 驱动
 
 - **Status**：accepted
 - **Context**：平台适配器虽已有统一契约（认证 / 解析 / 发送），但**连接循环的驱动权在宿主（网关）手里**：网关直写 `adapter._running`、直跑适配器内部循环（`_ws_loop`），还为了挑传输库伸手 `import` 适配器模块的 WS 库。后果有三：适配器内部一旦改动就是宿主与插件同时改；宿主替适配器编排「连接前步骤」（凭据、运行态），把插件行为写进了宿主；「插件化」只停在文件位置上 —— 换平台仍要读懂宿主里的私有调用。备选方案：(a) 让网关有个「统一连接管理」模块替所有平台编排 —— 已否决：平台连接形态差异大（SDK 长连接 / WS / 无连接），统一编排必然长出平台分支；(b) 把驱动权还给插件，宿主只持契约与线程（本次采用）。
 - **Decision**：在适配器契约里加**可选**生命周期 —— `async run()`（插件自带连接循环：握手 / 重连退避 / 看门狗 / 断连处置全在内部）、`async stop()`（请求停止；宿主不再写适配器私有状态）、`stats()`（状态快照，JSON 可序列化）。宿主侧唯一入口是 `run_adapter_in_thread(adapter)`（独立守护线程 + 自建事件循环）。三者一律**默认实现**（不往必备方法集合里加抽象方法），未迁移的平台零改动。网关的牧笛接线随之收敛为「回调注册 + 一行驱动」。
 - **Consequences**：宿主对适配器的了解止于契约，`adapter._x` 形式的私有访问成为可机器判定的回归（源码级判据守着）；重连 / 协商 / 看门狗行为面收进插件后有了运行时测试（含隔离实例的真实重连序列）。代价：**停机时机**要讲清楚 —— 适配器在收帧前检查停止意图，所以优雅停机必须排在入站收据路径之后，否则关停窗口内的入站帧会无痕丢弃（违背「入站不处理也必须响」）；因此本阶段网关的停机路径仍是进程退出（daemon 线程回收），`stop()` 供有收据保护时序的调用方使用。
-- **相关**：[适配器契约](contracts/adapter-contract.md)、[网关与消息管线](design/gateway.md)、`src/shepherd/gateway/adapter_base.py`、`src/shepherd/gateway/flute_adapter.py`
+- **相关**：[适配器契约](contracts/adapter-contract.md)、[网关与消息管线](design/gateway.md)、`src/shepherd/gateway/adapter_base.py`、`src/shepherd/plugins/platforms/flute/adapter.py`
 
 ---
 

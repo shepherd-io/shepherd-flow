@@ -21,7 +21,7 @@ from typing import Any
 
 import aiohttp
 
-from ..paths import get_flute_db_path, get_profiles_dir
+from ....paths import get_flute_db_path, get_profiles_dir
 
 try:
     import websockets as _ws_lib

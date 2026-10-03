@@ -42,12 +42,15 @@ from ..gateway.delivery_channels import (  # noqa: F401 - 向后兼容再导出
     DeliveryResult,
     DeliveryTransport,
     FeishuTransport,
-    FluteTransport,
     build_card,
     default_transport_factory,
     is_permission_error,
     parse_target,
 )
+
+# 牧笛通道已随插件化搬进 ``plugins/platforms/flute/transport.py``（本卡 S4）；
+# 这里仍然再导出，保持既有调用点的导入路径不变（行为逐字不变）。
+from ..plugins.platforms.flute.transport import FluteTransport  # noqa: F401 - 向后兼容再导出
 
 # 原类名保留：cron 侧既有调用点（scheduler / 测试）按 CronDelivery 构造。
 CronDelivery = ChannelDelivery

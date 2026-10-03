@@ -16,7 +16,7 @@ import stat
 
 import pytest
 
-from shepherd.gateway import flute_adapter as fa
+from shepherd.plugins.platforms.flute import adapter as fa
 
 
 @pytest.fixture(autouse=True)

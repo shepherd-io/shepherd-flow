@@ -15,16 +15,20 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from shepherd.gateway.adapter_base import InboundMessage
 from shepherd.gateway.delivery_channels import (
     FeishuTransport,
-    FluteTransport,
     default_transport_factory,
 )
 from shepherd.gateway.feishu_adapter import FeishuAdapter
-from shepherd.gateway.flute_adapter import FluteAdapter
+from shepherd.plugins.platforms.flute.adapter import FluteAdapter
+
+# 牧笛通道随插件化搬进插件目录（S4）：断言对象仍是**同一个**实现，只是换位置。
+from shepherd.plugins.platforms.flute.transport import FluteTransport
 from shepherd.plugins import manifest as plugin_manifest
 from shepherd.plugins import registry
 
@@ -229,6 +233,45 @@ def test_transport_factory_falls_back_to_legacy_path_when_registry_empty(
     registry.reset_for_tests()
     monkeypatch.setattr(registry, "_ensure_discovered", lambda: None)
     assert isinstance(default_transport_factory(target), expected)
+
+
+def test_broken_plugin_manifest_falls_back_to_legacy_path_with_error_log(
+    tmp_path, monkeypatch, caplog
+):
+    """F1 · 迁移期「新面不得拖垮老路」：插件清单坏 ⇒ **仍按老路径选通道** + 打 ERROR。
+
+    事故面（S2 复核发现）：``_ensure_discovered()`` 抛 ``PluginLoadError``，而选道只
+    捕获 ``UnregisteredPlatformError`` ⇒ **一个 ``plugin.yaml`` 的 YAML 错误打掉全平台
+    出站选道**（含飞书人类回复）。改动前 ``default_transport_factory`` **永不抛异常**。
+
+    本用例是**能失败**的守门：去掉 ``except PluginLoadError`` ⇒ 必红（异常逃出）。
+    """
+    pkg_root = tmp_path / "fakeplugins"
+    platforms_dir = pkg_root / "platforms"
+    broken = platforms_dir / "flute"
+    broken.mkdir(parents=True)
+    (pkg_root / "__init__.py").write_text("", encoding="utf-8")
+    (platforms_dir / "__init__.py").write_text("", encoding="utf-8")
+    # 「清单坏」的真实形态：YAML 解析失败（未闭合的流式序列）。
+    (broken / "plugin.yaml").write_text("name: flute\nlabel: [unterminated\n", encoding="utf-8")
+    (broken / "__init__.py").write_text(
+        "import pathlib\nimport yaml\n"
+        "yaml.safe_load(pathlib.Path(__file__).with_name('plugin.yaml').read_text())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(registry, "_PLUGIN_PACKAGE", "fakeplugins.platforms")
+    monkeypatch.setattr(registry, "PLATFORMS_DIR", platforms_dir)
+    registry.reset_for_tests()
+
+    with caplog.at_level(logging.ERROR):
+        # 老的选道结果**逐字不变**：牧笛仍给牧笛通道（绝不改道），其余仍给飞书。
+        assert isinstance(default_transport_factory("flute:peer"), FluteTransport)
+        assert isinstance(default_transport_factory("feishu:chat"), FeishuTransport)
+        assert isinstance(default_transport_factory("cli:x"), FeishuTransport)
+
+    assert "平台插件加载失败" in caplog.text, "插件坏了却没打 ERROR（静默 ⇒ 排查时无从下手）"
+    assert "falling back to legacy" in caplog.text
 
 
 # ── 清单 ──────────────────────────────────────────────────────────────

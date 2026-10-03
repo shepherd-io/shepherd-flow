@@ -286,7 +286,7 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
 - `src/shepherd/gateway/feishu_adapter.py` — 飞书适配器（含 §3.5 的只读消息查询 `list_messages`）
 - `scripts/feishu-message-audit.py` — 飞书消息审计探针（只读：按会话+时间窗捞消息、判定是否被改写）
 - `src/shepherd/gateway/cli_adapter.py` — CLI 适配器
-- `src/shepherd/gateway/flute_adapter.py` — 智能体间通信适配器
+- `src/shepherd/plugins/platforms/flute/adapter.py` — 智能体间通信适配器
 - `src/shepherd/gateway/run_feishu.py` — 飞书接入进程（事件接收、去重、命令分流、回执、超时与重试）
 - `src/shepherd/gateway/status.py` — 状态报告器（进度、心跳、工具可见性）
 - `src/shepherd/gateway/flow_enforcer.py`、`flow_manifest.py` — 流程触发与要求声明
@@ -342,7 +342,7 @@ python3 -m pytest tests/ -q
 
 ## 另见 · 智能体间通信适配器
 
-- **客户端侧实现**：`src/shepherd/gateway/flute_adapter.py`
+- **客户端侧实现**：`src/shepherd/plugins/platforms/flute/adapter.py`
   —— 本框架与通信服务之间的适配器（连接、健康检查看门狗、入站归属校验）。
   **连接循环由适配器自带**（`run()/stop()`，含重连退避与协议协商）；网关只经契约驱动
   （`run_adapter_in_thread`），不写 `adapter._` 私有状态、不 import 它的 WS 库。
