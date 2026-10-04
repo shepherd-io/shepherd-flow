@@ -18,12 +18,15 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import time
+from pathlib import Path
 
 import pytest
 
 from shepherd.gateway import card_topic
+from shepherd.gateway import card_trace
 from shepherd.gateway import non_self_card
 from shepherd.gateway.adapter_base import SendResult
 from shepherd.gateway.delivery import (
@@ -34,6 +37,10 @@ from shepherd.gateway.delivery import (
 from shepherd.locales import LocaleManager
 
 T = LocaleManager("zh").t
+
+#: ``run_feishu`` 模块级有重依赖（LLM / 监听器 / WS）——**不 import**，
+#: 按本仓既有测试模式从源码里抽函数本体（见 ``tests/test_card_trace.py``）。
+RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
 
 #: 中性测试署名（**不写任何真实实例名**）
 BYLINE = "Host·3号"
@@ -217,6 +224,154 @@ class TestVisuallyDistinct:
             assert T(non_self_card.kind_key(source)) in str(card["elements"])
         assert len(set(seen.values())) == len(non_self_card.NON_SELF_SOURCES)
         print(f"\n[② 来源可辨] {seen}")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ②b 卡片**类型事实**可辨：分身消息卡（non_self）vs 分身汇报卡（report）
+# ══════════════════════════════════════════════════════════════════════
+
+def _card_of(card_kind: str, *, source: str = non_self_card.SOURCE_AVATAR,
+             title: str = "跑了回归") -> dict:
+    """跑一遍**真**投递层，取回真实构造出的卡片 JSON（kind 事实经投递层流入）。"""
+    adapter = _CardAdapter()
+    _run(_engine().deliver(
+        adapter, CHAT, BODY, kind=KIND_FRAMEWORK_EVENT,
+        source=source, sender=BYLINE if source == non_self_card.SOURCE_AVATAR else "",
+        title=title, card_kind=card_kind,
+    ))
+    return adapter.sent[-1]["card_template"]
+
+
+def _kind_line(card: dict) -> str:
+    """卡片内「类型」行（= 第一个 div：来源行 + 类型行，取最后一行）。"""
+    return card["elements"][0]["text"]["content"].split("\n")[-1]
+
+
+def _note(card: dict) -> str:
+    """卡片脚注（最后一个 note 元素的纯文本）。"""
+    note = [e for e in card["elements"] if e.get("tag") == "note"][-1]
+    return note["elements"][0]["content"]
+
+
+def _report_egress_into(adapter, engine):
+    """抽 ``_deliver_report_card`` + ``_deliver_out_async`` **真**本体（不 import 重模块）。
+
+    只把平台出口换成捕获适配器 + 投递层换成带渲染函数的真
+    :class:`DeliveryEngine` ⇒ 调生产出站门时卡片**真的**被构造出来
+    （``card_kind=report`` 经投递层流到 ``build_card``）。
+    """
+    tree = ast.parse(RUN_FEISHU.read_text(encoding="utf-8"))
+    wanted = ("_deliver_report_card", "_deliver_out_async")
+    nodes = [
+        n for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted
+    ]
+    assert len(nodes) == len(wanted), f"run_feishu 里应有两个出站门函数：{[n.name for n in nodes]}"
+    module = ast.Module(body=nodes, type_ignores=[])
+    sentinel = object()
+    ns: dict = {
+        "_run_async": asyncio.run,
+        "KIND_FRAMEWORK_EVENT": KIND_FRAMEWORK_EVENT,
+        "KIND_RESPONSE": KIND_RESPONSE,
+        "card_trace": card_trace,
+        "Any": object,
+        "_ADAPTER_UNSET": sentinel,
+        "adapter": adapter,
+        "_DELIVERY_ENGINE": engine,
+    }
+    exec(compile(module, str(RUN_FEISHU), "exec"), ns)  # noqa: S102 - 本仓既有测试手法
+    return ns["_deliver_report_card"]
+
+
+class TestKindDistinguishable:
+    """``kind`` 是**事实**：``report`` 与 ``non_self`` 的抬头 / 类型 / 脚注**各不同**。
+
+    两张卡的 ``source`` 都是 ``avatar`` ⇒ 单靠 source 永远分不开
+    （用户裁定 R1 抬头 + 类型 + 脚注三分流，判据 = 调用方声明的 kind 事实）。
+    """
+
+    def test_report_header_differs_from_non_self(self):
+        """N1 抬头可区分：同 source、同署名下两张卡 ``header.title`` **不相等**。"""
+        report = _card_of(card_trace.KIND_REPORT)
+        plain = _card_of("")
+        report_head = report["header"]["title"]["content"]
+        plain_head = plain["header"]["title"]["content"]
+        assert report_head != plain_head
+        assert report_head == T("card.non_self_header_report", by=BYLINE)
+        assert plain_head == T("card.non_self_header", by=BYLINE)
+        print(f"\n[N1] report={report_head!r}\n     non_self={plain_head!r}")
+
+    def test_report_kind_line_differs_and_reads_as_report(self):
+        """N2 类型可区分：卡内「类型」行不同，且分别对应各自语义。"""
+        report = _kind_line(_card_of(card_trace.KIND_REPORT))
+        plain = _kind_line(_card_of(""))
+        assert report != plain
+        assert T("card.non_self_kind_report") in report
+        assert T("card.non_self_kind_avatar") in plain
+        print(f"\n[N2] report={report!r}\n     non_self={plain!r}")
+
+    def test_report_note_differs_and_is_not_the_non_self_note(self):
+        """N3 脚注可区分：``note`` 文本不同；report 脚注**不含**「这不是本体发的消息」。"""
+        report = _note(_card_of(card_trace.KIND_REPORT))
+        plain = _note(_card_of(""))
+        assert report != plain
+        assert report == T("card.non_self_boundary_report")
+        assert plain == T("card.non_self_boundary")
+        assert "这不是本体发的消息" in plain
+        assert "这不是本体发的消息" not in report
+        print(f"\n[N3] report={report!r}\n     non_self={plain!r}")
+
+    def test_kind_fact_beats_source(self):
+        """N4 kind 事实优先：``kind=report`` + ``source=system`` ⇒ 仍出 report 三件套。"""
+        card = _card_of(card_trace.KIND_REPORT, source=non_self_card.SOURCE_SYSTEM)
+        assert card["header"]["title"]["content"] == T(
+            "card.non_self_header_report", by=T("card.non_self_from_unknown"),
+        )
+        assert T("card.non_self_kind_report") in _kind_line(card)
+        assert _note(card) == T("card.non_self_boundary_report")
+        print(f"\n[N4] source=system + kind=report ⇒ 抬头={card['header']['title']['content']!r}")
+
+    @pytest.mark.parametrize("kind", ["", "non_self", "channel", "approval", "未知值"])
+    def test_undeclared_or_unregistered_kind_falls_back_verbatim(self, kind):
+        """N5 未声明 / 未登记的 kind ⇒ 落 ``non_self``，三者**与改造前逐字一致**。"""
+        card = _card_of(kind, title="")
+        assert card["header"]["title"]["content"] == T("card.non_self_header", by=BYLINE)
+        assert _kind_line(card) == T(
+            "card.non_self_kind", kind=T("card.non_self_kind_avatar"),
+        )
+        assert _note(card) == T("card.non_self_boundary")
+
+    def test_report_egress_end_to_end_reaches_build_card(self):
+        """N7 事实贯通端到端：``_deliver_report_card`` → ``build_card`` ⇒ report 抬头。"""
+        adapter = _CardAdapter()
+        report_egress = _report_egress_into(adapter, _engine())
+        card_id = report_egress(
+            "结论正文", chat_id=CHAT, source=non_self_card.SOURCE_AVATAR,
+            sender=BYLINE, title="跑了回归",
+        )
+        assert card_id == "om_1"
+        card = adapter.sent[-1]["card_template"]
+        assert card["header"]["title"]["content"] == T(
+            "card.non_self_header_report", by=BYLINE,
+        )
+        assert T("card.non_self_kind_report") in _kind_line(card)
+        assert _note(card) == T("card.non_self_boundary_report")
+        assert "结论正文" in str(card)
+        print(f"\n[N7] 出站门 → 卡片抬头={card['header']['title']['content']!r}")
+
+    def test_report_card_body_keeps_markdown_table_verbatim(self):
+        """N11 表格现状取证：正文里的 Markdown 表格**按原始文本**进卡片（方案 A）。"""
+        table = "| 场景 | 工具行 |\n|---|---|\n| on | 3 |\n| off | 0 |"
+        adapter = _CardAdapter()
+        _run(_engine().deliver(
+            adapter, CHAT, table, kind=KIND_FRAMEWORK_EVENT,
+            source=non_self_card.SOURCE_AVATAR, sender=BYLINE,
+            title="", card_kind=card_trace.KIND_REPORT,
+        ))
+        card = adapter.sent[-1]["card_template"]
+        divs = [e["text"]["content"] for e in card["elements"] if e.get("tag") == "div"]
+        assert any(div == table for div in divs), f"表格未被逐字保留：{divs}"
+        print(f"\n[N11] report 卡正文（逐字）:\n{table}")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -577,6 +732,9 @@ class TestConfigSingleSource:
             "card.non_self_kind_agent",
             "card.non_self_title",
             "card.non_self_boundary",
+            "card.non_self_header_report",
+            "card.non_self_kind_report",
+            "card.non_self_boundary_report",
         ):
             assert T(key) != key, f"缺文案：{key}"
 

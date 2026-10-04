@@ -38,6 +38,11 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Optional
 
+#: 卡片**类型事实**的词表真源（``non_self`` / ``report`` / ``channel`` / ``approval``）——
+#: 本层**只读取**，不另立字面量（设计 §6.1「单一真源」）。无循环依赖：
+#: ``card_trace`` 仅依赖 ``security.roles``。
+from shepherd.gateway import card_trace
+
 logger = logging.getLogger(__name__)
 
 # ══════════════════════════════════════════════════════════════════════
@@ -80,6 +85,24 @@ _KIND_KEYS = {
     SOURCE_AVATAR: "card.non_self_kind_avatar",
     SOURCE_SYSTEM: "card.non_self_kind_system",
     SOURCE_OTHER_AGENT: "card.non_self_kind_agent",
+}
+
+# ── 卡片**类型事实** ⇒ 框文案键（kind 专用键优先，回落现状）───────────────
+# 「哪一类卡片」是**事实**（:data:`card_trace.KIND_*`，由调用方显式声明）；
+# 这里只把它映射到**框的字样**（抬头 / 类型标签 / 脚注）—— 取值本身**不进**
+# ``locales``（与 ``source`` 同一纪律：事实不翻译，框才翻译）。
+# 未登记 / 未声明 / 未知取值 ⇒ 查不到键 ⇒ 回落 ``non_self`` 现状（零回归）。
+#: 类型事实 ⇒ 抬头文案键（回落 ``card.non_self_header``）
+_KIND_HEADER_KEYS = {
+    card_trace.KIND_REPORT: "card.non_self_header_report",
+}
+#: 类型事实 ⇒ 「类型」标签文案键（回落 :data:`_KIND_KEYS` 的 source 标签）
+_KIND_LABEL_KEYS = {
+    card_trace.KIND_REPORT: "card.non_self_kind_report",
+}
+#: 类型事实 ⇒ 脚注文案键（回落 ``card.non_self_boundary``）
+_KIND_BOUNDARY_KEYS = {
+    card_trace.KIND_REPORT: "card.non_self_boundary_report",
 }
 
 #: 来源 ⇒ 卡片头部配色 · Source → card header colour（**结构**在飞书侧渲染：
@@ -224,6 +247,7 @@ def build_card(
     byline: str = "",
     title: str = "",
     body: str = "",
+    kind: str = "",
     t: Optional[Callable[..., str]] = None,
 ) -> Optional[dict[str, Any]]:
     """构造「非本体消息」卡片（飞书 interactive）· Build the non-self message card.
@@ -244,6 +268,10 @@ def build_card(
         byline: 署名（``本体名·N号``；空 = 未署名，卡片里写「（未署名）」）
         title: 标题（空 ⇒ 不出现标题行）
         body: 正文（**逐字保留**；本体消息本来就不到这里）
+        kind: 卡片**类型事实**（:data:`card_trace.KIND_*`：``non_self`` / ``report`` /
+            …；空 / 未知 ⇒ **按 non_self 现状**）—— 决定**抬头 / 类型 / 脚注**三者：
+            先查 kind 专用文案键，查不到 ⇒ 回落现状（零回归）。
+            这是**调用方声明的事实**（与 ``source`` 同一条纪律），**不是**模型自报。
         t: 渲染函数（``LocaleManager.t`` 同形）。``None`` ⇒ 返回 ``None``
             （**回落**接线前形态：拿不到文案就不升级形态）
 
@@ -252,7 +280,7 @@ def build_card(
 
     🔴 **结构不在本层**：卡片 JSON（``config`` / ``header`` / ``elements``）由
     **飞书侧**渲染（:func:`shepherd.gateway.feishu_card.build_non_self_card`）——
-    本层只给**文案**（走 ``locales``）与**来源事实**（用户原则 2026-09-25：
+    本层只给**文案**（走 ``locales``）与**来源 / 类型事实**（用户原则 2026-09-25：
     「卡片形式也是飞书适配器这边处理的」）。其他平台**不一定是卡片**。
     """
     src = resolve_source(source, byline=byline)
@@ -263,11 +291,17 @@ def build_card(
         # 结构（卡片 JSON）在飞书侧 —— 只有文案与来源事实在本层组装
         from shepherd.gateway.feishu_card import build_non_self_card
 
+        decl_kind = kind.strip() if isinstance(kind, str) else ""
         shown_by = (byline or "").strip() or t("card.non_self_from_unknown")
-        kind_label = t(_KIND_KEYS[src])
+        # 类型标签：**kind 专用键优先**（如 report）⇒ 回落 source 标签（现状）
+        kind_label = t(_KIND_LABEL_KEYS.get(decl_kind) or _KIND_KEYS[src])
         return build_non_self_card(
             source=src,
-            head_title=t("card.non_self_header", by=shown_by),
+            # 抬头：kind 专用键优先 ⇒ 回落现状
+            head_title=t(
+                _KIND_HEADER_KEYS.get(decl_kind) or "card.non_self_header",
+                by=shown_by,
+            ),
             from_line=t("card.non_self_from", by=shown_by),
             kind_line=t("card.non_self_kind", kind=kind_label),
             title_line=(
@@ -276,7 +310,10 @@ def build_card(
                 else ""
             ),
             body=body,
-            boundary_line=t("card.non_self_boundary"),
+            # 脚注：kind 专用键优先 ⇒ 回落现状
+            boundary_line=t(
+                _KIND_BOUNDARY_KEYS.get(decl_kind) or "card.non_self_boundary"
+            ),
         )
     except Exception as exc:  # noqa: BLE001 - 构造失败 ⇒ 回落形态，绝不丢消息
         logger.warning(

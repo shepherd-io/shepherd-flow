@@ -10,7 +10,8 @@
 但它打印的是**飞书真正会收到的 payload** —— 形态转换走的是真函数
 （``feishu_adapter._content_payload``，发消息与回复消息共用同一个）。
 
-打印 6 段 —— 与卡上 6 条验收标准逐条对应，每段都打**原文**（真实 payload /
+打印 7 段 —— 第 ①–⑥ 段与卡上 6 条验收标准逐条对应，第 ①b 段是
+「卡片类型事实（kind）三分流对照」补充取证；每段都打**原文**（真实 payload /
 时序 / 卡片正文）。任一项不成立 ⇒ 退出码 1。
 """
 
@@ -36,6 +37,7 @@ os.environ["SHEPHERD_WORKSPACE"] = str(TMP / "workspace")
 (TMP / "workspace").mkdir(parents=True, exist_ok=True)
 
 from shepherd.gateway import card_topic  # noqa: E402
+from shepherd.gateway import card_trace  # noqa: E402
 from shepherd.gateway import non_self_card as NCS  # noqa: E402
 from shepherd.gateway import report_card  # noqa: E402
 from shepherd.gateway.adapter_base import SendResult  # noqa: E402
@@ -142,6 +144,84 @@ for source, call in cards.items():
 show("① 本体自己发的消息 ⇒ 飞书实收 payload（**不卡片化**）", plain.calls[-1])
 check("① 本体消息 = 普通消息（post+md，无卡片外壳）",
       plain.calls[-1]["msg_type"] == "post" and plain.calls[-1]["requested_form"] == "markdown")
+
+
+# ══════════════════════════════════════════════════════════════════════
+rule("①b 卡片**类型事实**可辨：分身消息卡（non_self）vs 分身汇报卡（report）")
+# ══════════════════════════════════════════════════════════════════════
+# ``kind`` 是**事实**（``card_trace.KIND_*``，由调用方声明）⇒ 经投递层流进
+# ``non_self_card.build_card``，决定**抬头 / 类型 / 脚注**三者。
+# 两张卡的 ``source`` 都是 ``avatar`` ⇒ 单靠 source 永远分不开（用户裁定 R1）。
+
+
+def _kind_parts(payload: dict) -> tuple[str, str, str]:
+    """从飞书实收 payload 里取 (抬头, 类型行, 脚注) —— **逐字**。"""
+    card = json.loads(payload["content"])
+    head = card["header"]["title"]["content"]
+    kind_line = card["elements"][0]["text"]["content"].split("\n")[-1]
+    note = [e for e in card["elements"] if e.get("tag") == "note"][-1]
+    return head, kind_line, note["elements"][0]["content"]
+
+
+report_adapter = _FeishuShapeAdapter()
+run(engine().deliver(
+    report_adapter, CHAT, BODY, kind=KIND_FRAMEWORK_EVENT,
+    source=NCS.SOURCE_AVATAR, sender=BYLINE, title="跑了回归",
+    card_kind=card_trace.KIND_REPORT,
+))
+report_call = report_adapter.calls[-1]
+plain_call = cards[NCS.SOURCE_AVATAR]
+show("①b 分身汇报卡（kind=report）⇒ 飞书实收 payload", report_call)
+
+r_head, r_kind, r_note = _kind_parts(report_call)
+p_head, p_kind, p_note = _kind_parts(plain_call)
+
+print("\n【三分流对照 · 同一个 source=avatar / 同一个署名】")
+print(f"  抬头  非本体: {p_head}")
+print(f"        汇报卡: {r_head}")
+print(f"  类型  非本体: {p_kind}")
+print(f"        汇报卡: {r_kind}")
+print(f"  脚注  非本体: {p_note}")
+print(f"        汇报卡: {r_note}")
+check("①b 抬头可区分（N1）", r_head != p_head and r_head == T("card.non_self_header_report", by=BYLINE))
+check("①b 类型可区分（N2）", r_kind != p_kind and T("card.non_self_kind_report") in r_kind)
+check("①b 脚注可区分（N3）",
+      r_note != p_note and r_note == T("card.non_self_boundary_report")
+      and "这不是本体发的消息" not in r_note)
+check("①b 汇报卡仍是卡片（形态未变）", report_call["msg_type"] == "interactive")
+
+# kind 事实优先：source=system + kind=report ⇒ 仍出 report 三件套（N4）
+sys_adapter = _FeishuShapeAdapter()
+run(engine().deliver(
+    sys_adapter, CHAT, BODY, kind=KIND_FRAMEWORK_EVENT,
+    source=NCS.SOURCE_SYSTEM, card_kind=card_trace.KIND_REPORT,
+))
+s_head, s_kind, s_note = _kind_parts(sys_adapter.calls[-1])
+check("①b kind 事实优先（N4：source=system 也出 report 三件套）",
+      s_head == T("card.non_self_header_report", by=T("card.non_self_from_unknown"))
+      and T("card.non_self_kind_report") in s_kind
+      and s_note == T("card.non_self_boundary_report"))
+
+# 未声明 kind ⇒ 逐字回落现状（N5）
+undeclared = _FeishuShapeAdapter()
+run(engine().deliver(
+    undeclared, CHAT, BODY, kind=KIND_FRAMEWORK_EVENT,
+    source=NCS.SOURCE_AVATAR, sender=BYLINE,
+))
+check("①b 未声明 kind ⇒ 逐字回落现状（N5）",
+      _kind_parts(undeclared.calls[-1]) == (p_head, p_kind, p_note))
+
+# N11 表格现状取证：正文里的 Markdown 表格按**原始文本**进卡片（方案 A 未改正文）
+table = "| 场景 | 工具行 |\n|---|---|\n| on | 3 |\n| off | 0 |"
+table_adapter = _FeishuShapeAdapter()
+run(engine().deliver(
+    table_adapter, CHAT, table, kind=KIND_FRAMEWORK_EVENT,
+    source=NCS.SOURCE_AVATAR, sender=BYLINE, card_kind=card_trace.KIND_REPORT,
+))
+table_card = json.loads(table_adapter.calls[-1]["content"])
+table_divs = [e["text"]["content"] for e in table_card["elements"] if e.get("tag") == "div"]
+check("①b 正文表格逐字保留（N11：方案 A 未动正文）", any(d == table for d in table_divs))
+print(f"\n[N11] 汇报卡正文（逐字，飞书卡片 JSON 1.0 不渲染表格）:\n{table}")
 
 
 # ══════════════════════════════════════════════════════════════════════

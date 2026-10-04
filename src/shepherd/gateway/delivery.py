@@ -294,9 +294,12 @@ class DeliveryEngine:
                 哪张卡片）；``""`` ⇒ 明确「不进话题」。平台不支持 / 发送失败
                 ⇒ **回落**普通投递（绝不丢消息）。
             card_kind: **卡片类型的「事实」**（``non_self``（默认）/ ``report`` /
-                ``channel`` / ``approval`` …）—— **只用于留痕**，不参与形态判定、
-                不改任何行为。调用方知道得更多（如汇报卡片）⇒ 传进来，日志里
-                就能一眼分清「这是哪一类卡片」。
+                ``channel`` / ``approval`` …）。调用方知道得更多（如汇报卡片）⇒
+                传进来：① 卡片构造器据此选**抬头 / 类型 / 脚注**（kind 专用键优先，
+                回落现状 —— 见 :func:`shepherd.gateway.non_self_card.build_card`）；
+                ② 留痕首字段就是它（日志里一眼分清「这是哪一类卡片」）。
+                它**不是**形态判据（是否升卡片仍由 ``source`` 决定），也**不是**
+                模型自报 —— 只从 :data:`card_trace.KIND_*` 取值。
 
         Returns:
             A list of ``SendResult``, one per segment sent.
@@ -333,6 +336,7 @@ class DeliveryEngine:
                     byline=byline,
                     title=title,
                     body=content,
+                    kind=card_kind,
                     t=self.translator,
                 )
                 if card_template is not None:

@@ -41,6 +41,13 @@ card:
   non_self_title: "**Subject**: {title}"
   # Boundary: **the host did not send this** — the host replies in the card thread
   non_self_boundary: "This message was NOT sent by the host — the host replies inside this card's thread, leaving the main conversation clean."
+  # Avatar **report** card (kind=report): header / kind / note all differ from a
+  # plain non-self message, so a human can tell "what the avatar said" from
+  # "the conclusion it reported back" at a glance. The judgement is a **fact**
+  # (the caller-declared kind); only the frame wording lives here.
+  non_self_header_report: "📊 Avatar report · {by}"
+  non_self_kind_report: "Avatar report (a conclusion reported back by an executor the host dispatched)"
+  non_self_boundary_report: "This is the report for this handoff — the host's follow-up reply lives in this card's thread."
 # ── Tool-call digest (P2.7, design §8 addendum) ───────────────────────────
 # 🔴 A topic reply must NOT be the conclusion alone => append the tool-call
 #    digest next to the conclusion. Reason: without the process a human cannot
