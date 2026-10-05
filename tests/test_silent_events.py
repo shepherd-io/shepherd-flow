@@ -296,15 +296,26 @@ def test_h_run_feishu_wires_install_after_handler_build():
     """
     tree = ast.parse(RUN_FEISHU.read_text(encoding="utf-8"))
 
+    # 锚定 **handler 构建点** —— `handler = (...).build()`。
+    # 不能取「任意 `.build()` 的最后一个」：`run_feishu.py` 里 handler 之后还有别处
+    # 调用 `.build()`（牧笛接线归工厂后新增 `run_feishu.py:4393 _flute_entry.build(...)`），
+    # 取最后一个会把「另一个对象的构建点」误当成 handler，判出接线顺序反了 ——
+    # 被锚定对象变了、被断言的语义（先建 handler 再接线）没变。
     build_line = install_line = None
     for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and node.value.func.attr == "build"
+            and any(isinstance(t, ast.Name) and t.id == "handler" for t in node.targets)
+        ):
+            build_line = node.value.lineno
         if not isinstance(node, ast.Call):
             continue
         func = node.func
         if not isinstance(func, ast.Attribute):
             continue
-        if func.attr == "build":
-            build_line = node.lineno
         if func.attr == "install":
             owner = func.value
             if isinstance(owner, ast.Name) and owner.id == "silent_events":

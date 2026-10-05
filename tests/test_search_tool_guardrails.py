@@ -61,6 +61,21 @@ def _fake_which(*available: str):
     return lambda name: name in available
 
 
+def _nonhidden_root() -> Path:
+    """一个**祖先也不含隐藏段**的搜索根 · a root whose ancestors are not hidden.
+
+    ``pytest`` 的 ``tmp_path`` 跟随 ``TMPDIR``，而 ``TMPDIR`` 本身可能落在某个
+    **隐藏目录**之下（隐藏段出现在路径的**祖先**里）—— 在 ``tmp_path`` 下再套子目录
+    **也去不掉祖先的隐藏性**。而 ``search_tool._relaxed_filters()`` 是按根的
+    **整条路径**判定「显式隐藏根」并据此放开隐藏排除的（设计取舍，不是 bug）。
+    这两条用例断言的是 ``_build_*_argv`` 的**纯构造规则**（不读文件系统），所以给它一个
+    **祖先不含隐藏段**的路径即可 —— 与宿主机 TMPDIR 解耦，两种 TMPDIR 下语义一致。
+    """
+    root = Path("/tmp/shepherd-search-guard-root")
+    assert S._relaxed_filters(root)[0] is False, "该根不应被判为隐藏根"
+    return root
+
+
 def _make_tree(tmp_path: Path) -> Path:
     """一个典型的「雷区树」· a typical minefield tree.
 
@@ -229,9 +244,13 @@ def test_excluded_dirs_cover_the_incident_heavyweights() -> None:
         assert name in S.EXCLUDED_DIRS, f"{name} 未被剪枝"
 
 
-def test_grep_argv_has_engine_level_exclusions(tmp_path: Path) -> None:
-    """grep 回退必须带 ``-I``（二进制）与 ``--exclude-dir='.*'``（隐藏目录）。"""
-    argv = S._build_content_argv("grep", PATTERN, tmp_path, None, "content")
+def test_grep_argv_has_engine_level_exclusions() -> None:
+    """grep 回退必须带 ``-I``（二进制）与 ``--exclude-dir='.*'``（隐藏目录）。
+
+    搜索根用 ``_nonhidden_root()`` —— 本机 TMPDIR 含隐藏段时根会被判为「显式隐藏根」
+    而按设计放开隐藏排除（见 helper 注释）。
+    """
+    argv = S._build_content_argv("grep", PATTERN, _nonhidden_root(), None, "content")
     assert "-I" in argv
     assert "--exclude-dir=.*" in argv
     assert "--exclude-dir=node_modules" in argv
@@ -247,9 +266,12 @@ def test_rg_argv_has_explicit_pruning_globs(tmp_path: Path) -> None:
     assert argv[-2:] == [PATTERN, str(tmp_path)], "pattern/path 必须在末尾（-- 之后）"
 
 
-def test_find_argv_prunes_heavy_dirs_and_sorts_by_mtime(tmp_path: Path) -> None:
-    """find 回退：剪枝 + 隐藏排除 + 交给 coreutils 按 mtime 排序取前 N。"""
-    argv = S._build_files_argv("find", "*.txt", tmp_path, head_n=51)
+def test_find_argv_prunes_heavy_dirs_and_sorts_by_mtime() -> None:
+    """find 回退：剪枝 + 隐藏排除 + 交给 coreutils 按 mtime 排序取前 N。
+
+    搜索根用 ``_nonhidden_root()``（同前：避免 TMPDIR 隐藏段触发「显式隐藏根优先」）。
+    """
+    argv = S._build_files_argv("find", "*.txt", _nonhidden_root(), head_n=51)
     assert argv[0] == "bash"
     script = argv[2]
     assert "-not -path '*/.*'" in script
