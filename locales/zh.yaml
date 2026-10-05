@@ -31,9 +31,12 @@ gateway:
   #    档案 / 平台 / 时间 三行；平台**就绪**措辞「正常」。状态来自快照，
   #    只在真就绪时才说「正常」（不是旧脚本那种写死）。
   #    {time} = 就绪时刻（北京时间）；PID 只留在就绪标记与超时告警里，不进这条消息。
+  #    ⚠️ 行首横杆用 **U+2011 不换行连字符**（``‑``），不要用 ASCII ``-``：
+  #       渲染层 markdown_compat.to_post_format 会把行首 ``- `` 换成 ``•``（点），
+  #       而 U+2011 不在 markdown 列表语法里 ⇒ 原样显示成横杆（用户裁定 · 左右空格保留）。
   #    代码：readiness.py::render_ready / render_timeout
-  ready: "{icon} {name}网关已重启完成（{elapsed}）\n- 档案：{profile}\n- 平台：{platforms}\n- 时间：{time}"
-  ready_timeout: "⚠️ {icon} {name}网关启动超时（{limit} 秒未就绪）\n- 最后阶段：{platforms}\n- 档案：{profile}\n- 进程：{pid}"
+  ready: "{icon} {name}网关已重启完成（{elapsed}）\n‑ 档案：{profile}\n‑ 平台：{platforms}\n‑ 时间：{time}"
+  ready_timeout: "⚠️ {icon} {name}网关启动超时（{limit} 秒未就绪）\n‑ 最后阶段：{platforms}\n‑ 档案：{profile}\n‑ 进程：{pid}"
   platform_sep: "、"
   platform_feishu: "飞书"
   platform_flute: "牧笛"

@@ -34,9 +34,13 @@ gateway:
   #    said when it truly is).
   #    {time} = ready instant (Beijing time); the PID stays in the readiness
   #    marker and the timeout alarm only — not in this notice.
+  #    ⚠️ The leading dash is **U+2011 non-breaking hyphen** (``‑``), not ASCII ``-``:
+  #        the render layer markdown_compat.to_post_format turns a leading ``- `` into
+  #        ``•``, while U+2011 is not markdown list syntax ⇒ it shows as a literal dash
+  #        (用户裁定 · 左右空格保留).
   #    Code: readiness.py::render_ready / render_timeout
-  ready: "{icon} {name} gateway restarted ({elapsed})\n- Profile: {profile}\n- Platforms: {platforms}\n- Time: {time}"
-  ready_timeout: "⚠️ {icon} {name} gateway startup timed out ({limit}s not ready)\n- Last stage: {platforms}\n- Profile: {profile}\n- Process: {pid}"
+  ready: "{icon} {name} gateway restarted ({elapsed})\n‑ Profile: {profile}\n‑ Platforms: {platforms}\n‑ Time: {time}"
+  ready_timeout: "⚠️ {icon} {name} gateway startup timed out ({limit}s not ready)\n‑ Last stage: {platforms}\n‑ Profile: {profile}\n‑ Process: {pid}"
   platform_sep: ", "
   platform_feishu: "Feishu"
   platform_flute: "Flute"

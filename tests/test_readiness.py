@@ -223,7 +223,8 @@ def test_ready_notice_renders_real_state_without_leftover_placeholders(lang):
     assert "{" not in out and "}" not in out, "占位符没被替换 ⇒ 文案渲染漏了参数"
     assert "example-profile" in out          # 档案
     assert "9.4s" in out                      # 头部：启动用时
-    assert "- 时间：1970-01-01 08:16:49" in out.replace("- Time: ", "- 时间：")  # 就绪时刻（CST）
+    # 行首横杆用 U+2011（ASCII 的 "- " 会被渲染层换成 "•"，见 markdown_compat）
+    assert "‑ 时间：1970-01-01 08:16:49" in out.replace("‑ Time: ", "‑ 时间：")
     assert "4321" not in out, "PID 不进这条消息（只留在就绪标记与超时告警里）"
 
 
@@ -235,17 +236,32 @@ def test_ready_notice_keeps_the_pre_change_shape(lang):
     if lang == "zh":
         assert head == "🐏 Example网关已重启完成（9.4s）"
         assert lines == [
-            "- 档案：example-profile",
-            "- 平台：飞书正常、牧笛正常",
-            "- 时间：1970-01-01 08:16:49",
+            "‑ 档案：example-profile",
+            "‑ 平台：飞书正常、牧笛正常",
+            "‑ 时间：1970-01-01 08:16:49",
         ]
     else:
         assert head == "🐏 Example gateway restarted (9.4s)"
         assert lines == [
-            "- Profile: example-profile",
-            "- Platforms: Feishu OK, Flute OK",
-            "- Time: 1970-01-01 08:16:49",
+            "‑ Profile: example-profile",
+            "‑ Platforms: Feishu OK, Flute OK",
+            "‑ Time: 1970-01-01 08:16:49",
         ]
+
+
+def test_ready_notice_keeps_a_literal_dash_through_the_markdown_layer():
+    """线上报文层：行首必须是**横杆**，不是渲染出来的圆点（用户裁定）.
+
+    渲染层 markdown_compat.to_post_format 会把行首 ``- `` 换成 ``•`` ⇒ 文案里必须
+    写 ``\\-``。这条测试把「报文里到底是横杆还是圆点」钉死，防止哪天顺手把转义去掉。
+    """
+    from shepherd.gateway.markdown_compat import MarkdownCompat
+
+    out = readiness.render_ready(_state(), LocaleManager("zh"), name="牧羊人", icon="🐏")
+    blocks = MarkdownCompat().to_post_format(out)["zh_cn"]["content"][0]
+    wire = "".join(b["text"] for b in blocks)
+    assert "•" not in wire, "行首横杆被渲染层换成了圆点"
+    assert "‑ 档案：" in wire and "‑ 平台：" in wire and "‑ 时间：" in wire
 
 
 def test_ready_notice_platform_line_comes_from_the_snapshot():
