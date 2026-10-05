@@ -4204,27 +4204,48 @@ _deployment = _profile_config.get("deployment", {})
 _flute_enabled = "flute" in _deployment.get("platforms", [])
 _flute_config = _deployment.get("flute", {})
 
+# 回投腿的**角度判据**（v4.12 换轴）：回合末响应自动回传（回投）只对人类会话成立。
+#   人类会话的 `origin` 以 `feishu:` 开头 ⇒ 有人类在等这一轮的回合末文本，回投必要且正确。
+#   `origin` 以 `flute:` 开头（另一个智能体）⇒ 没有人类在等，回合末文本是**产出物**
+#   （deliverable）而不是**回执**；对端的回执只由**显式协议消息**承担 ⇒ **无条件**不回投。
+#   归属未知 ⇒ 不发明角度，保持旧行为（与既有「归属未知不替旧键体系裁决」同纪律）。
+# 依据：docs/contracts/a2a-contract.md「回投的适用面」。
+# ⚠️ 两个前缀**刻意用字面量写在本函数内**（不抽模块常量）：本文件的两个测试都用
+#   AST 只提取被测函数、配一个空命名空间跑（`test_flute_reply_disposition.py` /
+#   `test_flute_plugin_boundary.py`）—— 函数自含才能被它们原样跑起来。
+
 
 def _flute_reply_disposition(
     msg_type: str, origin: str, suppress_reply: bool
 ) -> tuple[bool, str]:
     """牧笛出站**回话判据**：这一轮的响应要不要回传给对端？
 
-    判据统一（TASK-0008）—— 入站消息**一律进上下文**（见 ``_CONTEXT_TYPES``），
-    「是否回话」是**另一件事**，只在这里判定。两条规则，按序命中：
+    判据**换轴**（v4.12）—— 入站消息**一律进上下文**（见 ``_CONTEXT_TYPES``）；
+    「是否回话」是**另一件事**，只在这里判定。**先看角度，再看类型**：
 
-    ① ``return-to-origin``：终态消息（``deliver``/``done``/``answer``）且 ``origin``
+    ① ``no-a2a-auto-return``：**角度**判据（本卡新增，唯一的新轴）。
+       ``origin = flute:*`` ⇒ 对端是另一个智能体，回投**无条件不适用**：
+       **没有人类在旁等回合末文本**，回合末文本是**产出物**（deliverable）而不是
+       **回执** —— 对端的回执只由**显式协议消息**承担。
+       **不**叠加「本回合是否已发终态」之类的次级条件（那只是把一条语义错误的腿
+       调窄，不是修好它）。归属未知 ⇒ 不发明角度，保持旧行为。
+
+    以下两条只在**人类角度 / 归属未知**下适用，**逐字继承既有语义**：
+
+    ② ``return-to-origin``：终态消息（``deliver``/``done``/``answer``）且 ``origin``
        指向飞书人类 → 报给人类，**不回对端**（v2.1 既有行为，本次逐字保留）。
-    ② ``no-reply-type``：``InboundMessage.suppress_reply``（flute 适配器按
+    ③ ``no-reply-type``：``InboundMessage.suppress_reply``（flute 适配器按
        ``_SILENT_TYPES`` = ``answer``/``chat`` 置位）→ **进上下文但不回话**：
        ``answer`` 之后对话已闭合、``chat`` 不参与状态机，自动回传会把一次答复变成
        又一轮对话（状态机也不允许）。
 
-    其余类型一律回传（``False``），与改动前行为逐字一致。
-
     Returns:
         ``(是否抑制, 原因)``；原因只用于日志。
     """
+    # ① 角度（唯一的新轴）：对端是另一个智能体 ⇒ 回投不适用（无条件）。
+    if origin.startswith("flute:"):
+        return True, "no-a2a-auto-return"
+    # ② / ③ 人类角度 / 归属未知：既有规则逐字不变。
     if msg_type in ("deliver", "done", "answer") and origin.startswith("feishu:"):
         return True, "return-to-origin"
     if suppress_reply:
@@ -4327,7 +4348,17 @@ if _flute_enabled:
                         _ftype, _forigin, bool(getattr(inbound_msg, "suppress_reply", False))
                     )
                     if _suppress:
-                        if _why == "return-to-origin":
+                        if _why == "no-a2a-auto-return":
+                            # v4.12 角度判据：对端是另一个智能体 ⇒ 没有人类在等回合末
+                            # 文本，回投不适用（回执只由显式协议消息承担）。跳过 ≠ 静默：
+                            # 本会话未发显式回复时会留在未闭合可见面上，由智能体自己补。
+                            print(
+                                f"[flute] suppress auto-return — A2A 角度回投不适用 "
+                                f"(origin={_forigin or '-'}, type={_ftype}) · 对端是智能体，"
+                                f"无人类在等回合末文本；回执只由显式协议消息承担",
+                                flush=True,
+                            )
+                        elif _why == "return-to-origin":
                             print(
                                 f"[flute] suppress reply-to-subagent (origin={_forigin}, type={_ftype})",
                                 flush=True,

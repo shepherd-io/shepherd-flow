@@ -9,6 +9,17 @@
   由 `tests/test_flute_inbound_receipt.py` 覆盖（answer/chat 照样派发）。
 - 判据 B「是否回话」→ 本文件覆盖：`run_feishu.py::_flute_reply_disposition`。
 
+**判据换轴（v4.12）**：回合末响应自动回传（下称**回投**）的判据从「按入站**类型**」换成
+「按入站 **`origin`** 分**角度**」：
+
+- `origin` 以 `flute:` 开头（**对端是另一个智能体**）⇒ 回投**无条件不适用**：没有人类在
+  旁等回合末文本，回合末文本是**产出物**（deliverable）而不是**回执**；对端的回执只由
+  **显式协议消息**承担。**不**叠加「本回合是否已发终态」之类的次级条件。
+- `origin` 以 `feishu:` 开头（**人类会话**）⇒ 既有规则**逐字保留**（终态报人不报对端 /
+  适配器标位的静默类型不回话）。
+- **归属未知**（空 / 两者都不是）⇒ **不发明角度**，保持旧行为 —— 与「归属未知不替旧键
+  体系裁决」同一条既有纪律。
+
 背景：`run_feishu.py` 模块级有重依赖（LLM / MemoryGate / WS Client），import 会挂，
 因此用 AST 只提取被测函数（与 `tests/test_flow_action_instruction_gate.py` 同法），
 **提取的是真函数、真源码** —— 删掉/改坏那段判据，本文件必须报红。
@@ -24,6 +35,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 RUN_FEISHU = ROOT / "src/shepherd/gateway/run_feishu.py"
 SOURCE = RUN_FEISHU.read_text(encoding="utf-8")
+
+#: A2A 角度（对端是另一个智能体）与人类角度的 `origin` 形状（协议词表，见 a2a 契约）。
+A2A_ORIGIN = "flute:shepherd:muyangren"
+HUMAN_ORIGIN = "feishu:oc_deadbeef"
 
 
 # ── AST 提取 · AST extraction ─────────────────────────────────────────
@@ -62,45 +77,72 @@ def disposition():
     return _extract_function("_flute_reply_disposition")
 
 
-# ── 逐类成对取值 · Pairwise cases ─────────────────────────────────────
-# 「A 映射到 B」的验收必须逐类各一例（教训：枚举齐全 ≠ 取值可达）。
-_SILENT_BY_PROTOCOL = [("answer", "flute:shepherd:agent-b"), ("chat", "flute:shepherd:agent-b")]
-_REPLY_EXPECTED = ["task", "request", "feedback", "reply", "deliver", "done", "query"]
+# ── ① 角度判据（v4.12 · 唯一的新轴） ───────────────────────────────────
+# 枚举必须**齐全**（教训：枚举齐全 ≠ 取值可达）—— 九类全部逐一取值。
+_ALL_TYPES = ["task", "request", "feedback", "reply", "deliver", "done", "answer", "query", "chat"]
 
 
-@pytest.mark.parametrize("msg_type,origin", _SILENT_BY_PROTOCOL)
-def test_context_only_types_do_not_reply(disposition, msg_type, origin):
-    """``answer`` / ``chat``：进上下文（已派发）⇒ 投递侧**不回话**。"""
-    assert disposition(msg_type, origin, True) == (True, "no-reply-type")
+@pytest.mark.parametrize("msg_type", _ALL_TYPES)
+@pytest.mark.parametrize("suppress_reply", [False, True])
+def test_a2a_origin_never_returns(disposition, msg_type, suppress_reply):
+    """``origin = flute:*`` ⇒ 回投**零发送**，且与入站类型 / 适配器标位**无关**。
+
+    这就是本卡修的那条腿：对端是另一个智能体，回合末文本是产出物而不是回执。
+    判据**只认角度** —— 既不按类型放行，也不叠加「本回合是否已发终态」。
+    """
+    assert disposition(msg_type, A2A_ORIGIN, suppress_reply) == (True, "no-a2a-auto-return"), (
+        f"origin=flute 的回投没有被拦：type={msg_type} suppress={suppress_reply}"
+    )
 
 
-@pytest.mark.parametrize("msg_type", _REPLY_EXPECTED)
-def test_reply_expected_types_are_unchanged(disposition, msg_type):
-    """其余 7 类的回话行为**逐字不变**：照旧回传。"""
-    assert disposition(msg_type, "flute:shepherd:muyangren", False) == (False, "")
-
+# ── ② 人类角度：既有规则逐字保留 ──────────────────────────────────────
 
 @pytest.mark.parametrize("msg_type", ["deliver", "done", "answer"])
 def test_return_to_origin_still_wins(disposition, msg_type):
     """终态消息 + 飞书人类 origin ⇒ 报人不报对端（v2.1 既有行为，逐字保留）。"""
-    assert disposition(msg_type, "feishu:oc_deadbeef", False) == (True, "return-to-origin")
-    # answer 同时满足两条例 ⇒ ① 先命中（两种理由都指向「不回对端」，不歧义）
-    assert disposition(msg_type, "feishu:oc_deadbeef", True) == (True, "return-to-origin")
+    assert disposition(msg_type, HUMAN_ORIGIN, False) == (True, "return-to-origin")
+    # answer 同时满足两条例 ⇒ ② 先命中（两种理由都指向「不回对端」，不歧义）
+    assert disposition(msg_type, HUMAN_ORIGIN, True) == (True, "return-to-origin")
 
 
-def test_flag_is_the_single_source_for_rule_two(disposition):
+@pytest.mark.parametrize("msg_type", ["task", "request", "feedback", "reply", "query", "chat"])
+def test_human_origin_non_terminal_types_are_unchanged(disposition, msg_type):
+    """人类角度的非终态类型**逐字不变**：适配器没标位就照旧回传。"""
+    assert disposition(msg_type, HUMAN_ORIGIN, False) == (False, "")
+
+
+@pytest.mark.parametrize("msg_type,origin", [("answer", ""), ("chat", ""), ("chat", HUMAN_ORIGIN)])
+def test_silent_types_reply_to_nobody(disposition, msg_type, origin):
+    """适配器标位 ``suppress_reply`` ⇒ 进上下文但不回话（判据 B 的第三条例）。"""
+    assert disposition(msg_type, origin, True) == (True, "no-reply-type")
+
+
+def test_silent_types_without_the_flag_still_return(disposition):
     """判据 B 的输入**只有一个来源**（适配器置位的 ``suppress_reply``）。
 
     这里**不复制**一份类型表（避免判据分裂成两处）—— 所以未标位的 ``chat``
-    在投递侧照旧回传；「answer/chat 一定会被标位」由适配器侧用例守着。
+    照旧回传；「answer/chat 一定会被标位」由适配器侧用例守着。
     """
-    assert disposition("chat", "flute:shepherd:x", False) == (False, "")
-    assert disposition("answer", "flute:shepherd:x", False) == (False, "")
+    assert disposition("chat", HUMAN_ORIGIN, False) == (False, "")
+    assert disposition("answer", "", False) == (False, "")
 
 
-def test_non_feishu_origin_is_not_return_to_origin(disposition):
-    """前缀判据不得放大：``flute:`` / 空 origin 的 deliver 走正常回传。"""
-    assert disposition("deliver", "flute:shepherd:muyangren", False) == (False, "")
+# ── ③ 归属未知：不发明角度（保持旧行为） ──────────────────────────────
+
+@pytest.mark.parametrize("origin", ["", "shepherd:someone", "cron"])
+def test_unknown_origin_keeps_legacy_behaviour(disposition, origin):
+    """``origin`` 缺失 / 既不是 feishu 也不是 flute ⇒ **不发明角度**，走旧判据。
+
+    与既有纪律同源：归属未知不替旧键体系裁决（cron / 单机发送这类**无入站语境**的
+    出站也落在这里，它们本来就**不是回投**）。
+    """
+    assert disposition("deliver", origin, False) == (False, "")
+    assert disposition("task", origin, False) == (False, "")
+
+
+def test_non_login_origin_is_not_return_to_origin(disposition):
+    """前缀判据不得放大：只有 ``feishu:`` 才算人类角度。"""
+    assert disposition("deliver", HUMAN_ORIGIN, False) == (True, "return-to-origin")
     assert disposition("deliver", "", False) == (False, "")
 
 
@@ -119,10 +161,22 @@ def test_on_flute_message_uses_the_disposition():
 
 
 def test_judgement_is_not_duplicated_inline():
-    """判据**只有一处**：``_on_flute_message`` 里不得再内联写死类型条件。"""
+    """判据**只有一处**：``_on_flute_message`` 里不得再内联写死类型 / 角度条件。"""
     segment = _source_of("_on_flute_message")
     assert 'if _ftype in ("deliver", "done", "answer")' not in segment
-    assert "startswith(\"feishu:\")" not in segment
+    assert 'startswith("feishu:")' not in segment
+    assert 'startswith("flute:")' not in segment
+
+
+def test_a2a_suppression_is_visible_in_the_log():
+    """跳过 ≠ 静默：A2A 角度的抑制必须有一条**说清原因**的日志行（不能与其它理由混用）。"""
+    segment = _source_of("_on_flute_message")
+    assert '"no-a2a-auto-return"' in segment, "A2A 角度没有自己的抑制分支"
+    head, sep, tail = segment.partition('_why == "no-a2a-auto-return"')
+    assert sep, "A2A 角度的抑制分支必须显式命名判据（不得落进兜底 else）"
+    branch = tail.split("elif", 1)[0]
+    assert "print(" in branch, "抑制必须留痕（人可查）"
+    assert "auto-return" in branch
 
 
 # ══════════════════════════════════════════════════════════════════════
