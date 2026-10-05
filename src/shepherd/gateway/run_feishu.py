@@ -4204,6 +4204,134 @@ _deployment = _profile_config.get("deployment", {})
 _flute_enabled = "flute" in _deployment.get("platforms", [])
 _flute_config = _deployment.get("flute", {})
 
+# ── 启动就绪播报（就绪后再发 · 主路径）──────────────────────────────────
+# 「网关已重启完成」这条消息的语义，从「**进程已拉起**」改成「**网关已就绪**」：
+#
+#   主路径（本段）= **网关自己在就绪后发** —— 只有网关知道平台什么时候真连上；
+#   兜底路径      = `scripts/startup_notify.py` 轮询就绪标记，超时才发告警。
+#
+# 判据（两个都要到，缺一不算就绪）：
+#   · 飞书：SDK 自己那条 `connected to wss://…`（`watch_lark_connection`）；
+#   · 牧笛：适配器收到服务端 `connected` 首帧（`flute_adapter.on_connected`）。
+#
+# 🔴 三条约束（每条都是踩过的坑）：
+#   1. **只走投递层**（`_DELIVERY_ENGINE.deliver`）—— 与「网关 → 人类」同一出口，
+#      出站身份 / 系统消息登记 / 审计照旧生效。**不**用模块导入期就打印的
+#      `Shepherd Gateway starting`（那时平台还没连上，拿它当就绪点就是谎报），
+#      也**不**用 `_send_home_channel_text`（进程退出期的裸 HTTP 例外，会跳过
+#      身份前缀）。
+#   2. **发送异常一律吞掉** —— 播报失败绝不能让网关起不来。
+#   3. **一次性闸** —— 就绪回调至多触发一次（`ReadinessTracker._fired`）：飞书
+#      消息重投 / 牧笛重连后的二次握手都不会造成双发。
+#
+# 就绪标记文件（`profiles/<id>/gateway.ready.json`）既是**兜底脚本的判据**，
+# 也是排查现场：里面有真实的平台状态、启动用时与 PID。
+from shepherd import readiness as _readiness
+
+#: 本网关**期望**就绪的平台集合 —— 少一个就不该说「已就绪」。
+_ready_platforms = ["feishu"] + (["flute"] if _flute_enabled else [])
+
+#: 播报文案里的 agent 显示名 / 图标（profile.yaml 是单一真源，不硬编码）。
+_agent_profile = _profile_config.get("profile", {}) or {}
+_agent_name = _agent_profile.get("name") or PROFILE
+_agent_icon = _agent_profile.get("icon") or ""
+
+#: home channel 取值路径与关停通知 / learning / 牧笛桥接**同一处**（单一真源）。
+_ready_home_channel = (_deployment.get("home_channel", {}) or {}).get("feishu_chat_id", "")
+
+
+def _note_platform_ready(platform: str) -> None:
+    """记下一个平台就绪信号（并留一行日志 —— 就绪时刻要与 journal 对得上）."""
+    if _ready_tracker is None:      # 接线失败 ⇒ 静默降级，网关照常跑
+        return
+    fired = _ready_tracker.mark_ready(platform)
+    print(
+        f"[readiness] platform ready: {platform} "
+        f"(all-ready: {_ready_tracker.is_ready})"
+        + (" → notice triggered" if fired else ""),
+        flush=True,
+    )
+
+
+def _announce_ready(state: dict) -> None:
+    """就绪回调：**另起线程**发播报（绝不阻塞触发它的那条线程）."""
+    threading.Thread(
+        target=_announce_ready_sync,
+        args=(state,),
+        daemon=True,
+        name="ready-notice",
+    ).start()
+
+
+def _announce_ready_sync(state: dict) -> None:
+    """播报的**发送腿** · The send leg（独立线程 + 自己的事件循环）.
+
+    为什么要独立线程：就绪信号可能来自**已经跑着事件循环**的线程（飞书 SDK 的
+    连接线程）—— 在那里直接 ``asyncio.run`` 会当场抛「已有事件循环在跑」。
+    """
+    sent = False
+    try:
+        if not _ready_home_channel:
+            print("[readiness] home channel 未配置 ⇒ 跳过就绪播报", flush=True)
+        else:
+            text = _readiness.render_ready(
+                state, reporter.locales, name=_agent_name, icon=_agent_icon
+            )
+            results = asyncio.run(
+                _DELIVERY_ENGINE.deliver(
+                    adapter, _ready_home_channel, text, kind=KIND_FRAMEWORK_EVENT
+                )
+            )
+            sent = any(getattr(r, "success", False) for r in results)
+            print(
+                f"[readiness] ready notice {'sent' if sent else 'FAILED'} → "
+                f"home channel (ready in {state.get('ready_seconds')}s, "
+                f"pid {state.get('pid')})",
+                flush=True,
+            )
+    except Exception as exc:  # noqa: BLE001 - 播报失败绝不能让网关起不来
+        print(
+            f"[readiness] ready notice raised (ignored, gateway keeps running): "
+            f"{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+    finally:
+        try:
+            _ready_tracker.note_notice_sent(sent)
+        except Exception:  # noqa: BLE001 - 记账失败同样不许外溢
+            pass
+
+
+_ready_tracker: Any = None  # 由 `_wire_readiness()` 装配；失败保持 None（静默降级）
+
+
+def _wire_readiness() -> None:
+    """接上就绪信号（**接线失败绝不影响启动**）· Wire the startup readiness signals.
+
+    启动路径的硬约束：这段是**旁路**，任何异常都只能降级（没有播报），绝不能把
+    网关拦在启动之外。
+    """
+    global _ready_tracker
+    try:
+        _ready_tracker = _readiness.ReadinessTracker(
+            profile=PROFILE,
+            platforms=_ready_platforms,
+            on_ready=_announce_ready,
+        )
+        # 飞书就绪：挂在 SDK 自己的日志上（它第一次连上没有回调，只有这条日志）。
+        _readiness.watch_lark_connection(lambda: _note_platform_ready("feishu"))
+    except Exception as exc:  # noqa: BLE001 - 播报是旁路，绝不影响启动
+        _ready_tracker = None
+        print(
+            f"[readiness] 就绪信号接线失败（已吞掉，网关照常启动）: "
+            f"{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+
+
+_wire_readiness()
+
+
 # 回投腿的**角度判据**（v4.12 换轴）：回合末响应自动回传（回投）只对人类会话成立。
 #   人类会话的 `origin` 以 `feishu:` 开头 ⇒ 有人类在等这一轮的回合末文本，回投必要且正确。
 #   `origin` 以 `flute:` 开头（另一个智能体）⇒ 没有人类在等，回合末文本是**产出物**
@@ -4406,6 +4534,8 @@ if _flute_enabled:
             traceback.print_exc()
 
     flute_adapter.on_message(_on_flute_message)
+    # 牧笛就绪信号：服务端 `connected` 首帧（握手完成）—— 计入启动就绪播报。
+    flute_adapter.on_connected(lambda _agent_id: _note_platform_ready("flute"))
 
     # 连接循环**归插件自己**（契约 I3 · `docs/contracts/adapter-contract.md`）：
     # 网关只把 ``run()`` 交给它自己的线程与事件循环 —— 不再直写 ``_running``、

@@ -24,6 +24,22 @@ gateway:
   message_received: "Message received: {preview}"
   routing_to: "Routing to: {profile}"
   context_ready: "Context ready: {tokens} tokens ({pct}% budget)"
+  # ── Startup readiness notice ──────────────────────────────────────────
+  # 🔴 The semantics are "**the gateway is READY**" (platforms connected), not
+  #    "the process was spawned": the main path is sent by the gateway itself
+  #    once ready; the fallback script only reports a timeout.
+  #    Code: readiness.py::render_ready / render_timeout
+  ready: "✅ {icon} {name} gateway ready\n- Profile: {profile}\n- Platforms: {platforms}\n- Startup: {elapsed}\n- Process: {pid}"
+  ready_timeout: "⚠️ {icon} {name} gateway startup timed out ({limit}s not ready)\n- Last stage: {platforms}\n- Profile: {profile}\n- Process: {pid}"
+  platform_sep: ", "
+  platform_feishu: "Feishu"
+  platform_flute: "Flute"
+  platform_ready: "{platform} ready"
+  platform_pending: "{platform} not ready"
+  platform_feishu_ready: "Feishu connected"
+  platform_feishu_pending: "Feishu not connected"
+  platform_flute_ready: "Flute handshake done"
+  platform_flute_pending: "Flute handshake pending"
 # ── 非本体消息卡片（P2.6 · 设计 §L2.9）· Non-self message cards ─────────────
 # 🔴 **Non-self only**（avatar / system / another agent）—— messages the host
 #    itself sent must NOT become cards: carding those breaks the very rule

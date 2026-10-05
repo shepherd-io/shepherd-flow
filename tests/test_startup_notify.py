@@ -1,46 +1,94 @@
-"""重启通知标题的图标形态 · scripts/startup_notify.py
+"""启动播报的图标形态 · `readiness.resolve_icon` + `scripts/startup_notify.py`
 
-脚本体是「顶层即刻执行 + 真网络调用」的运维脚本（import 即发飞书）⇒ 不能 import 进来测。
-做法：从**随仓库发布的真源码**里用 AST 取出构造 `head` 的那段模块级 if/else，在隔离命名空间
-里执行 —— 测的是真源码，不是复制品，也不需要桩网络。
+图标规则的**实现**已抽到 `shepherd.readiness.resolve_icon` —— 网关主路径（就绪后
+自己发）与脚本兜底（超时告警）**共用同一处**，形态才不会两侧各写一套。故本文件
+原本「从脚本 AST 里取 `if profile_icon` 块来跑」的做法随之改为守那个纯函数。
 
-规则（用户裁定）：
+用户裁定（逐字保留）：
   ① profile.yaml 配了 icon ⇒ 只用它自己的图标（不再叠加固定图标）
   ② 未配 icon            ⇒ 回落默认羊图标
 """
 import ast
+import os
+import sys
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "startup_notify.py"
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
-GATEWAY_ICON = "\U0001F4E1"   # 固定网关图标（本卡要移除的前缀）
+from shepherd.readiness import DEFAULT_ICON, render_ready, render_timeout, resolve_icon  # noqa: E402
+from shepherd.locales import LocaleManager  # noqa: E402
+
+SCRIPT = ROOT / "scripts" / "startup_notify.py"
+
+GATEWAY_ICON = "\U0001F4E1"   # 固定网关图标（用户明确移除的前缀）
 SHEEP_ICON = "\U0001F411"     # 默认羊图标
-
-
-def _head_block() -> ast.If:
-    """源码现场解析：定位构造 head 的模块级 `if profile_icon:` 块（不硬编码行号）。"""
-    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "profile_icon":
-            return node
-    raise AssertionError("scripts/startup_notify.py 里找不到构造 head 的模块级 if profile_icon 块")
-
-
-def _render_head(icon: str, name: str = "\u793a\u4f8b\u7f8a") -> str:
-    ns = {"profile_icon": icon, "profile_name": name}
-    block = ast.Module(body=[_head_block()], type_ignores=[])
-    exec(compile(block, "<startup_notify:head>", "exec"), ns)
-    return ns["head"]
+FOX_ICON = "\U0001F98A"
 
 
 def test_icon_set_uses_agent_icon_only():
-    """配了 icon ⇒ 只显示它自己的图标，不再附加固定网关图标。"""
-    out = _render_head("\U0001F98A")
-    assert out == "\U0001F98A \u793a\u4f8b\u7f8a\u7f51\u5173\u5df2\u91cd\u542f\u5b8c\u6210"
-    assert GATEWAY_ICON not in out
-    assert out.count("\U0001F98A") == 1
+    """配了 icon ⇒ 只用它自己的图标，不附加任何固定图标。"""
+    assert resolve_icon(FOX_ICON) == FOX_ICON
+    assert resolve_icon(FOX_ICON) != GATEWAY_ICON
 
 
 def test_no_icon_falls_back_to_sheep():
     """未配 icon ⇒ 默认羊图标。"""
-    assert _render_head("") == SHEEP_ICON + " \u793a\u4f8b\u7f8a\u7f51\u5173\u5df2\u91cd\u542f\u5b8c\u6210"
+    assert resolve_icon("") == SHEEP_ICON == DEFAULT_ICON
+    assert resolve_icon(None) == SHEEP_ICON
+
+
+def _state(**over):
+    state = {
+        "profile": "example-profile",
+        "pid": 4321,
+        "started_at": 0.0,
+        "ready": True,
+        "ready_at": 10.0,
+        "ready_seconds": 9.4,
+        "expected": ["feishu", "flute"],
+        "platforms": {"feishu": "ready", "flute": "ready"},
+        "notice_sent": True,
+    }
+    state.update(over)
+    return state
+
+
+def test_ready_notice_shows_the_configured_icon_exactly_once():
+    """就绪播报里图标出现**恰好一次**（不叠加固定图标），且带真实状态。"""
+    t = LocaleManager("zh")
+    out = render_ready(_state(), t, name="\u793a\u4f8b\u7f8a", icon=FOX_ICON)
+    assert out.count(FOX_ICON) == 1
+    assert GATEWAY_ICON not in out
+    assert SHEEP_ICON not in out
+    assert "\u5df2\u5c31\u7eea" in out
+
+
+def test_timeout_notice_uses_the_same_icon_rule():
+    """超时告警与就绪播报**同一套图标规则**（兜底与主路径形态一致）。"""
+    t = LocaleManager("zh")
+    pending = _state(
+        ready=False, ready_at=0.0, ready_seconds=0.0,
+        platforms={"feishu": "ready", "flute": "pending"}, notice_sent=False,
+    )
+    assert render_timeout(pending, t, name="\u793a\u4f8b\u7f8a", icon=FOX_ICON).count(FOX_ICON) == 1
+    assert SHEEP_ICON in render_timeout(pending, t, name="\u793a\u4f8b\u7f8a", icon="")
+
+
+def test_script_routes_its_message_through_the_shared_renderer():
+    """脚本不得自己拼播报文案 —— 图标规则与措辞只在 readiness 一处定义。
+
+    判据：脚本源码里出现 `render_timeout(`（共用渲染器）与 `icon=`（把 profile.yaml
+    的图标交给共用渲染器去判），且**不**出现固定网关图标。
+    """
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert "render_timeout(" in src
+    assert "icon=icon" in src
+    assert GATEWAY_ICON not in src
+    # 旧行为的盲等只允许留在回滚路径里（开关后面），不得出现在主路径函数中
+    tree = ast.parse(src)
+    fallback = next(
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_run_fallback"
+    )
+    assert "sleep" not in ast.dump(fallback), "主路径不得再盲等"

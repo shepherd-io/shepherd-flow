@@ -280,6 +280,11 @@ class FluteAdapter(PlatformAdapter):
         self._ws_task: asyncio.Task | None = None
         self._running = False
         self._callbacks: list = []  # list[(InboundMessage) -> awaitable]
+        #: 连接就绪回调 · ``list[Callable[[str], None]]`` —— 收到服务端 ``connected``
+        #: 首帧（= 握手帧）时各触发一次。宿主（网关）用它收集**启动就绪**信号：
+        #: 「牧笛已握手」是启动播报的必要条件之一（见 ``shepherd.readiness``）。
+        #: 与 ``on_message`` 同一形态：**宿主只注册回调**，适配器不反向认识宿主。
+        self._connected_callbacks: list = []
         # v4.1: Track last inbound A2A type for reply enforcement
         # query → answer, done → chat (no reply), task/feedback/reply → inherited
         self._last_inbound_type: str = "chat"
@@ -538,6 +543,23 @@ class FluteAdapter(PlatformAdapter):
     def on_message(self, callback):
         """Register callback for inbound messages."""
         self._callbacks.append(callback)
+
+    def on_connected(self, callback):
+        """Register callback for connection handshake · 注册「连接已握手」回调.
+
+        触发点 = 收到服务端 ``connected`` 首帧（本适配器 WS 握手完成的时刻，
+        日志 ``[flute] WS confirmed: …``）。宿主据此把「牧笛已就绪」计入启动播报。
+        **回调异常一律吞掉** —— 就绪播报是旁路，绝不能让连接循环出事。
+        """
+        self._connected_callbacks.append(callback)
+
+    def _note_connected(self) -> None:
+        """通知各就绪回调（每个一次；异常吞掉）· Fire the connected callbacks."""
+        for cb in list(self._connected_callbacks):
+            try:
+                cb(self.agent_id)
+            except Exception as exc:  # noqa: BLE001 - 就绪播报是旁路
+                print(f"[flute] on_connected callback failed (ignored): {exc}", flush=True)
 
     async def connect(self) -> None:
         """Start persistent WebSocket connection. Idempotent — survives session TTL.
@@ -840,6 +862,8 @@ class FluteAdapter(PlatformAdapter):
                 if event == "connected":
                     inner = data.get("data", data)
                     print(f"[flute] WS confirmed: {inner.get('display_name', inner.get('agent_id'))}")
+                    # 握手帧 ⇒ 「牧笛已就绪」信号（启动播报用；判据与上面这行日志同点）。
+                    self._note_connected()
                     await self._handle_connected_frame(inner)
                     continue
                 if event == "protocol_status" and isinstance(data.get("data"), dict):

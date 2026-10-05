@@ -26,6 +26,28 @@
 
 两种形态共用同一套核心代码，差异只体现在「消息归属哪一个 profile」的路由判定上。
 
+### 启动就绪播报：语义是「网关已就绪」
+
+「网关已重启完成」这一类消息过去由 systemd `ExecStartPost` 的外部脚本**直发**：它只
+证明「进程被拉起来了」，既不证明网关可用，也不证明平台连通（平台状态还是脚本里写死
+的）。现在的语义是**网关已就绪**，两侧分工：
+
+- **主路径（网关自己发）**：飞书长连接建立（SDK 的 `connected to …` 日志）**且**
+  通信适配器收到握手帧（`on_connected` 回调）之后，网关经**投递层**把播报发到
+  `deployment.home_channel.feishu_chat_id` —— 与「网关 → 人类」同一出口，出站身份、
+  `system_message_log` 登记与审计照旧生效。一次性闸保证重复信号（平台重投、重连后的
+  二次握手）**不双发**；发送异常**一律吞掉**，播报失败绝不能让网关起不来。
+- **兜底（`scripts/startup_notify.py`）**：轮询就绪标记文件
+  `profiles/<id>/gateway.ready.json`（最长 `SHEPHERD_STARTUP_NOTIFY_TIMEOUT` 秒，
+  缺省 120）。就绪 ⇒ **不发**（主路径已发，避免双发）；超时 ⇒ 发**告警版**，平台
+  状态取自标记里**已经拿到**的最后阶段（卡在哪一步必须看得见），绝不发「成功」。
+- **回滚**：`SHEPHERD_STARTUP_NOTIFY_LEGACY=1` 回到改造前行为（盲等 + 脚本直发）。
+
+判据、标记文件与文案渲染集中在 `src/shepherd/readiness.py`：主路径与兜底路径**共用
+同一套文案**，两侧不会各说各话。标记文件同时是排查现场 —— 里面有真实的平台状态、
+启动用时与 PID；网关每次启动都会重写它，兜底脚本再按「PID 存活 + 落盘够新」判新鲜度，
+挡掉上一次运行的残留。
+
 ---
 
 ## 二、消息完整生命周期
@@ -296,6 +318,8 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
 - `src/shepherd/tools/send_message.py` — 消息工具（飞书出站的**唯一**出口 `_feishu_send_id`；`set_delivery_sink()` 由网关注入出口）
 - `src/shepherd/gateway/system_message_log.py` — 出站登记表（署名「by」与归属「owner」分列）
 - `src/shepherd/gateway/outbound_identity.py` — 出站身份前缀「本体名·N号」的唯一生成处
+- `src/shepherd/readiness.py` — 启动就绪判据、就绪标记文件与播报文案（网关主路径与兜底脚本共用；见 §一「启动就绪播报」）
+- `scripts/startup_notify.py` — 启动播报**兜底**：等就绪标记，超时才发告警（旧行为在 `SHEPHERD_STARTUP_NOTIFY_LEGACY` 开关后）
 
 ---
 
@@ -325,6 +349,9 @@ python3 -m pytest tests/test_avatar_handoff.py -q
 
 # 只读消息查询（§3.5：时间戳归一 / 分页 / 失败出声 / 归一化视图）
 python3 -m pytest tests/test_feishu_list_messages.py -q
+
+# 启动就绪播报（就绪判据 / 标记文件 / 文案 / 网关接线 / 兜底脚本）
+python3 -m pytest tests/test_readiness.py tests/test_startup_notify.py -q
 
 # 全量
 python3 -m pytest tests/ -q

@@ -24,6 +24,21 @@ gateway:
   message_received: "收到消息: {preview}"
   routing_to: "路由到: {profile}"
   context_ready: "上下文就绪: {tokens} 词元 ({pct}% 预算)"
+  # ── 启动就绪播报 · Startup readiness notice ───────────────────────────
+  # 🔴 语义是「**网关已就绪**」（平台已连上），不是「进程已拉起」：
+  #    主路径由网关自己在就绪后发，兜底脚本只负责超时告警。
+  #    代码：readiness.py::render_ready / render_timeout
+  ready: "✅ {icon} {name}网关已就绪\n- 档案：{profile}\n- 平台：{platforms}\n- 用时：{elapsed}\n- 进程：{pid}"
+  ready_timeout: "⚠️ {icon} {name}网关启动超时（{limit} 秒未就绪）\n- 最后阶段：{platforms}\n- 档案：{profile}\n- 进程：{pid}"
+  platform_sep: "、"
+  platform_feishu: "飞书"
+  platform_flute: "牧笛"
+  platform_ready: "{platform}已就绪"
+  platform_pending: "{platform}未就绪"
+  platform_feishu_ready: "飞书已连接"
+  platform_feishu_pending: "飞书未连接"
+  platform_flute_ready: "牧笛已握手"
+  platform_flute_pending: "牧笛未握手"
 # ── 非本体消息卡片（P2.6 · 设计 §L2.9）· Non-self message cards ─────────────
 # 🔴 只给**非本体**消息用（分身 / 系统 / 其他智能体）—— 本体自己发的消息
 #    **不得卡片化**：把本体的话也做成卡片，「卡片 = 非本体」这个判据当场失效。
