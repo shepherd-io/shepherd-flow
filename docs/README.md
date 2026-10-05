@@ -24,20 +24,21 @@
 8. [design/coding-flow.md](design/coding-flow.md) — 编码流程与写码哲学
 9. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
 10. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
-11. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
-12. [design/perception.md](design/perception.md) — 跨智能体的相关信息分发
-13. [design/scheduling.md](design/scheduling.md) — 定时与自主调度（周期任务 / 委派）
-14. [design/learning-loop.md](design/learning-loop.md) — 从执行中沉淀能力（冲突 / 自举 / 复盘）
-15. [design/review-agent.md](design/review-agent.md) — 独立审查智能体（补记忆 / 改技能）
-16. [design/approval.md](design/approval.md) — 审批与风险分级
-17. [design/i18n.md](design/i18n.md) — 双语与本地化
-18. [design/configuration.md](design/configuration.md) — 配置与实例管理（五层配置 / 校验 / 预设）
-19. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
-20. [security/git-destructive-gate.md](security/git-destructive-gate.md) — 丢弃 / 销毁类 git 闸门（别把工作弄没）
-21. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
-22. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
-23. [ADR.md](ADR.md) — 关键决策及其权衡
-24. [postmortem/](postmortem/) — 事故复盘与防复发
+11. [design/memory-write-channel.md](design/memory-write-channel.md) — Agent 的自我长期记忆（写入通道 / 注入保障 / 容量闸）
+12. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
+13. [design/perception.md](design/perception.md) — 跨智能体的相关信息分发
+14. [design/scheduling.md](design/scheduling.md) — 定时与自主调度（周期任务 / 委派）
+15. [design/learning-loop.md](design/learning-loop.md) — 从执行中沉淀能力（冲突 / 自举 / 复盘）
+16. [design/review-agent.md](design/review-agent.md) — 独立审查智能体（补记忆 / 改技能）
+17. [design/approval.md](design/approval.md) — 审批与风险分级
+18. [design/i18n.md](design/i18n.md) — 双语与本地化
+19. [design/configuration.md](design/configuration.md) — 配置与实例管理（五层配置 / 校验 / 预设）
+20. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
+21. [security/git-destructive-gate.md](security/git-destructive-gate.md) — 丢弃 / 销毁类 git 闸门（别把工作弄没）
+22. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
+23. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
+24. [ADR.md](ADR.md) — 关键决策及其权衡
+25. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -55,6 +56,7 @@
 | [design/coding-flow.md](design/coding-flow.md) | `src/shepherd/skills/coding-flow/`、`coding-philosophy/`、`code-review-flow/`、`src/shepherd/gateway/flow_enforcer.py` |
 | [design/i18n.md](design/i18n.md) | `src/shepherd/locales.py`、`locales/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/` |
+| [design/memory-write-channel.md](design/memory-write-channel.md) | `src/shepherd/tools/memory.py`、`src/shepherd/context/injector.py`、`src/shepherd/memory_backend.py`、`src/shepherd/learning/conflict_detector.py` |
 | [design/kanban-collaboration.md](design/kanban-collaboration.md) | `src/shepherd/kanban/` |
 | [design/perception.md](design/perception.md) | `src/shepherd/perception/`、`src/shepherd/memory/` |
 | [design/learning-loop.md](design/learning-loop.md) | `src/shepherd/learning/`、`src/shepherd/memory_backend.py` |

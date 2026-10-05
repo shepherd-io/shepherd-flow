@@ -18,6 +18,8 @@ Usage::
     for conflict in conflicts:
         resolution = resolver.resolve(conflict)
         await resolution.apply(backend)
+
+Design: docs/design/memory-write-channel.md
 """
 
 from __future__ import annotations

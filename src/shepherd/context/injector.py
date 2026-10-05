@@ -1,7 +1,9 @@
 """记忆注入器 — 三层记忆模型：按 tier 检索并组装为 system prompt 块。
 
 三层注入优先级
-  短期 top-3 → 衰减 top-3 → 共享长期 top-5 → 自有长期 top-3
+  短期 top-3 → 衰减 top-3 → 共享长期 top-5 → 自有长期 top-N
+
+Design: docs/design/memory-write-channel.md
 
 Usage:
     injector = MemoryInjector(backend)
