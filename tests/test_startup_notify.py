@@ -61,7 +61,7 @@ def test_ready_notice_shows_the_configured_icon_exactly_once():
     assert out.count(FOX_ICON) == 1
     assert GATEWAY_ICON not in out
     assert SHEEP_ICON not in out
-    assert "\u5df2\u5c31\u7eea" in out
+    assert "\u7f51\u5173\u5df2\u91cd\u542f\u5b8c\u6210" in out
 
 
 def test_timeout_notice_uses_the_same_icon_rule():

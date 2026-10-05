@@ -27,17 +27,21 @@ gateway:
   # ── 启动就绪播报 · Startup readiness notice ───────────────────────────
   # 🔴 语义是「**网关已就绪**」（平台已连上），不是「进程已拉起」：
   #    主路径由网关自己在就绪后发，兜底脚本只负责超时告警。
+  #    形态（用户裁定）：**恢复旧格式** —— 头部「已重启完成（用时）」，正文
+  #    档案 / 平台 / 时间 三行；平台**就绪**措辞「正常」。状态来自快照，
+  #    只在真就绪时才说「正常」（不是旧脚本那种写死）。
+  #    {time} = 就绪时刻（北京时间）；PID 只留在就绪标记与超时告警里，不进这条消息。
   #    代码：readiness.py::render_ready / render_timeout
-  ready: "✅ {icon} {name}网关已就绪\n- 档案：{profile}\n- 平台：{platforms}\n- 用时：{elapsed}\n- 进程：{pid}"
+  ready: "{icon} {name}网关已重启完成（{elapsed}）\n- 档案：{profile}\n- 平台：{platforms}\n- 时间：{time}"
   ready_timeout: "⚠️ {icon} {name}网关启动超时（{limit} 秒未就绪）\n- 最后阶段：{platforms}\n- 档案：{profile}\n- 进程：{pid}"
   platform_sep: "、"
   platform_feishu: "飞书"
   platform_flute: "牧笛"
   platform_ready: "{platform}已就绪"
   platform_pending: "{platform}未就绪"
-  platform_feishu_ready: "飞书已连接"
+  platform_feishu_ready: "飞书正常"
   platform_feishu_pending: "飞书未连接"
-  platform_flute_ready: "牧笛已握手"
+  platform_flute_ready: "牧笛正常"
   platform_flute_pending: "牧笛未握手"
 # ── 非本体消息卡片（P2.6 · 设计 §L2.9）· Non-self message cards ─────────────
 # 🔴 只给**非本体**消息用（分身 / 系统 / 其他智能体）—— 本体自己发的消息

@@ -29,6 +29,7 @@ import logging
 import os
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 # ── 公开常量 ──────────────────────────────────────────────────────────
@@ -448,10 +449,32 @@ def _pid_text(state: dict[str, Any]) -> str:
         return "?"
 
 
+#: 北京时间（播报里给人类对表用）· Beijing time for the notice's timestamp.
+_CST = timezone(timedelta(hours=8))
+
+
+def _time_text(state: dict[str, Any]) -> str:
+    """就绪时刻（北京时间）· Ready timestamp in CST.
+
+    取快照里的 ``ready_at``：人类对表要的是**就绪那一刻**，不是脚本/网关发消息那一刻
+    （两者可能差几秒，混用会让 journal 与消息对不上）。拿不到就回落当前时刻。
+    """
+    try:
+        stamp = float(state.get("ready_at") or 0.0)
+    except (TypeError, ValueError):
+        stamp = 0.0
+    moment = datetime.fromtimestamp(stamp, tz=_CST) if stamp > 0 else datetime.now(_CST)
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def render_ready(
     state: dict[str, Any], t: Any, *, name: str = "", icon: str | None = ""
 ) -> str:
-    """渲染「网关已就绪」消息 · Render the ready notice（走 locales 双基准）."""
+    """渲染「网关已重启完成（就绪）」消息 · Render the ready notice（走 locales 双基准）.
+
+    形态（用户裁定 · 恢复旧格式）：头部带启动用时，正文三行 —— 档案 / 平台 / 时间。
+    平台的**就绪**措辞是「正常」（状态来自快照，只在真就绪时才这么说）。
+    """
     return t.t(
         "gateway.ready",
         icon=resolve_icon(icon),
@@ -459,6 +482,7 @@ def render_ready(
         profile=state.get("profile") or "",
         platforms=platform_states_text(state, t),
         elapsed=_elapsed_text(state),
+        time=_time_text(state),
         pid=_pid_text(state),
     )
 

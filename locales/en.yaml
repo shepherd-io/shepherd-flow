@@ -28,17 +28,23 @@ gateway:
   # 🔴 The semantics are "**the gateway is READY**" (platforms connected), not
   #    "the process was spawned": the main path is sent by the gateway itself
   #    once ready; the fallback script only reports a timeout.
+  #    Shape (用户裁定): **the pre-change wording is restored** — header says
+  #    "restarted (elapsed)", body is Profile / Platforms / Time; a platform
+  #    that is up reads "OK" (state comes from the snapshot, so "OK" is only
+  #    said when it truly is).
+  #    {time} = ready instant (Beijing time); the PID stays in the readiness
+  #    marker and the timeout alarm only — not in this notice.
   #    Code: readiness.py::render_ready / render_timeout
-  ready: "✅ {icon} {name} gateway ready\n- Profile: {profile}\n- Platforms: {platforms}\n- Startup: {elapsed}\n- Process: {pid}"
+  ready: "{icon} {name} gateway restarted ({elapsed})\n- Profile: {profile}\n- Platforms: {platforms}\n- Time: {time}"
   ready_timeout: "⚠️ {icon} {name} gateway startup timed out ({limit}s not ready)\n- Last stage: {platforms}\n- Profile: {profile}\n- Process: {pid}"
   platform_sep: ", "
   platform_feishu: "Feishu"
   platform_flute: "Flute"
   platform_ready: "{platform} ready"
   platform_pending: "{platform} not ready"
-  platform_feishu_ready: "Feishu connected"
+  platform_feishu_ready: "Feishu OK"
   platform_feishu_pending: "Feishu not connected"
-  platform_flute_ready: "Flute handshake done"
+  platform_flute_ready: "Flute OK"
   platform_flute_pending: "Flute handshake pending"
 # ── 非本体消息卡片（P2.6 · 设计 §L2.9）· Non-self message cards ─────────────
 # 🔴 **Non-self only**（avatar / system / another agent）—— messages the host

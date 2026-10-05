@@ -222,15 +222,37 @@ def test_ready_notice_renders_real_state_without_leftover_placeholders(lang):
     out = readiness.render_ready(_state(), LocaleManager(lang), name="Example", icon="")
     assert "{" not in out and "}" not in out, "占位符没被替换 ⇒ 文案渲染漏了参数"
     assert "example-profile" in out          # 档案
-    assert "9.4s" in out                      # 启动用时
-    assert "4321" in out                      # PID
+    assert "9.4s" in out                      # 头部：启动用时
+    assert "- 时间：1970-01-01 08:16:49" in out.replace("- Time: ", "- 时间：")  # 就绪时刻（CST）
+    assert "4321" not in out, "PID 不进这条消息（只留在就绪标记与超时告警里）"
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_ready_notice_keeps_the_pre_change_shape(lang):
+    """用户裁定：恢复旧格式 —— 头部「已重启完成（用时）」＋ 档案/平台/时间 三行。"""
+    out = readiness.render_ready(_state(), LocaleManager(lang), name="Example", icon="🐏")
+    head, *lines = out.splitlines()
+    if lang == "zh":
+        assert head == "🐏 Example网关已重启完成（9.4s）"
+        assert lines == [
+            "- 档案：example-profile",
+            "- 平台：飞书正常、牧笛正常",
+            "- 时间：1970-01-01 08:16:49",
+        ]
+    else:
+        assert head == "🐏 Example gateway restarted (9.4s)"
+        assert lines == [
+            "- Profile: example-profile",
+            "- Platforms: Feishu OK, Flute OK",
+            "- Time: 1970-01-01 08:16:49",
+        ]
 
 
 def test_ready_notice_platform_line_comes_from_the_snapshot():
-    """平台一行必须**照实**说 —— 不再出现旧脚本那种写死的「飞书正常 / 牧笛离线」。"""
+    """平台一行必须**照实**说 —— 「正常」只在快照里该平台真 ready 时才出现。"""
     pending = _state(ready=False, platforms={"feishu": "ready", "flute": "pending"})
     out = readiness.render_timeout(pending, LocaleManager("zh"), limit=120)
-    assert "飞书已连接" in out
+    assert "飞书正常" in out, "已就绪的平台照快照说「正常」"
     assert "牧笛未握手" in out, "超时告警必须指出卡在哪一步"
     assert "120" in out
 
@@ -367,7 +389,7 @@ def test_fallback_alarm_reports_partial_progress_from_the_marker(tmp_path, monke
         app_id="id", app_secret="secret", home_channel="chat", name="Example",
         icon="", platforms=["feishu", "flute"],
     )
-    assert "飞书已连接" in sent[0] and "牧笛未握手" in sent[0]
+    assert "飞书正常" in sent[0] and "牧笛未握手" in sent[0]
 
 
 def test_legacy_switch_restores_the_old_direct_send(tmp_path, monkeypatch, capsys):
