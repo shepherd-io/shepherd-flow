@@ -52,16 +52,19 @@ Hermetic by construction · 隔离保证
 边界 · Boundary
 ---------------
 本测试**只覆盖 import 期会执行到的（模块级）名字**。只在函数体内使用、且该函数
-永不被调用（或被 ``try/except`` 吞掉）的未定义名字，这里抓不到 —— 已知残留一例，
-见 ``KNOWN_NON_IMPORTABLE`` 下方的「已知边界」注释块（``write_signal.py`` 的 ``os``）。
+永不被调用（或被 ``try/except`` 吞掉）的未定义名字，import 冒烟抓不到 ——
+该盲区由本文件末尾的 ``test_no_used_but_never_bound_names``（``symtable`` 递归
+扫描所有嵌套作用域）补齐，并带正反对照用例。
 """
 
 from __future__ import annotations
 
+import builtins
 import json
 import os
 import sqlite3
 import subprocess
+import symtable
 import sys
 import textwrap
 import time
@@ -94,21 +97,26 @@ PRELOAD = ("lark_oapi",)
 # 不是给「跑不起来」的模块。删除后本名单归零，冒烟 155/155 全绿、零豁免。
 KNOWN_NON_IMPORTABLE: dict[str, str] = {}
 
-# 已知边界 · Known blind spot (NOT covered by this guard)
+# 已知边界 · Known blind spot（本卡的 bug 类）
 # ------------------------------------------------------
 # 本冒烟只逐模块 import，因此只有**模块级**（import 期执行到）的 NameError 会被抓。
-# 若某个名字只在**函数体**内使用、而该函数又从不被调用（或调用被 try/except 吞掉），
-# 本护栏看不见。实测残留一例：
-#   shepherd/tools/write_signal.py::_sync_to_shared_memories 用 ``os.path``，
-#   但该模块**从未 ``import os``** ⇒ NameError 被外层 ``except Exception: pass``
-#   静默吞掉 ⇒ v1.2 的 shared_memories 同步实际从未生效。
-# **本卡未修**：修法不是补一行 ``import os`` 就完事 —— 该行还把路径硬编码成
-# ``~/.shepherd/data/memory.db``，绕过了 ``SHEPHERD_DB_PATH`` / ``paths.get_memory_db_path()``；
-# 只补 import 会让这条死路径复活并直接写**真实生产记忆库**（测试隔离失效）。
-# 属独立决策（激活行为 + 路径改造），已上报，不塞进本次 P0 修复。
-# 静态检测这一类的办法：stdlib ``symtable`` 递归所有嵌套作用域，
-# 找「被引用、是全局引用、但模块顶层从未绑定」的名字（module 顶层表只看得到顶层绑定，
-# 所以必须递归子表 —— 只扫顶层表会漏掉 write_signal 这一例）。
+# 只在**函数体**内使用、而该函数又从不被调用（或调用被 try/except 吞掉）的名字，
+# 逐模块 import 看不见。
+#
+# 历史残留（**已修**）：`shepherd/tools/write_signal.py::_sync_to_shared_memories`
+#   用了 ``os.path`` 却从未 ``import os`` ⇒ ``NameError`` 被外层
+#   ``except Exception: pass`` 静默吞掉 ⇒ v1.2 的 shared_memories 同步实际从未生效，
+#   而工具仍返回「✅ 写入成功」（**假成功**）。
+#   修法不是补一行 ``import os``：该行还把路径硬编码成 ``~/.shepherd/data/memory.db``，
+#   绕过 ``SHEPHERD_DB_PATH`` / ``paths.get_memory_db_path()`` ⇒ 只补 import 会让这条
+#   死路径复活并直写**真实生产记忆库**（测试隔离失效）。故改走统一路径出口 +
+#   失败记 WARNING（不再静默）；行为层由 ``tests/test_write_signal_shared_memory.py``
+#   覆盖。
+#
+# 静态补充（下方 ``test_no_used_but_never_bound_names``）：stdlib ``symtable`` 递归
+# 所有嵌套作用域，找「被引用、是全局引用、但模块顶层从未绑定」的名字 —— 补上逐模块
+# import 抓不到的**函数级**未定义名字。**必须递归子表**：module 顶层表只看得到顶层
+# 绑定，只在嵌套作用域里引用的名字只在子表里（只扫顶层表会漏掉 write_signal 这一例）。
 
 # ── 子进程沙箱前奏（离线 + WS 空壳）──────────────────────────────
 # 参数：sys.argv[1] = src 根目录
@@ -495,3 +503,91 @@ def test_hermetic_env_is_self_contained(tmp_path):
         candidate = home / relative
         assert candidate.is_relative_to(tmp_path), f"{relative} 跑到 tmp 外: {candidate}"
         assert candidate.exists(), f"{relative} 未预建"
+
+
+# ── 静态补充：函数级「用了但从未绑定」的名字（symtable 递归）──────────
+
+
+def _iter_symtables(table: symtable.SymbolTable):
+    """深度优先遍历 symtable 作用域树（含函数 / lambda / 推导式等嵌套子表）。"""
+    yield table
+    for child in table.get_children():
+        yield from _iter_symtables(child)
+
+
+def find_used_but_never_bound_names(root: Path) -> list[str]:
+    """``root`` 下每个 ``*.py``：找「被引用、是全局引用、但模块顶层从未绑定」的名字。
+
+    返回 ``["<仓库相对路径>:<作用域>:<名字>", ...]``（排序稳定）。
+
+    比逐模块 import 更强的一点：**递归所有嵌套作用域** —— 只在函数体里出现、
+    且该函数从不被调用（或调用被 ``try/except`` 吞掉）的名字也能抓到。
+    排除 ``__dunder__``（``__file__`` / ``__name__`` 等由运行期注入，不是缺陷）
+    与 ``builtins`` 成员。
+    """
+    builtin_names = set(dir(builtins))
+    findings: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        top = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
+        # module 顶层表只含「顶层绑定」（import / 赋值 / 形参），先收集。
+        module_bound = {
+            sym.get_name()
+            for sym in top.get_symbols()
+            if sym.is_assigned() or sym.is_imported() or sym.is_parameter()
+        }
+        try:
+            rel = path.relative_to(REPO_ROOT)
+        except ValueError:
+            rel = path
+        for table in _iter_symtables(top):
+            for sym in table.get_symbols():
+                name = sym.get_name()
+                if name in builtin_names or name in module_bound:
+                    continue
+                if name.startswith("__") and name.endswith("__"):
+                    continue
+                if not sym.is_referenced() or not sym.is_global():
+                    continue
+                if (
+                    sym.is_assigned()
+                    or sym.is_imported()
+                    or sym.is_parameter()
+                    or sym.is_free()
+                ):
+                    continue
+                findings.append(f"{rel}:{table.get_name()}:{name}")
+    return findings
+
+
+def test_no_used_but_never_bound_names():
+    """``src/shepherd/**`` 不得有「被引用但模块从未绑定」的名字。
+
+    补上逐模块 import 冒烟的盲区：**函数级** NameError（历史上
+    ``tools/write_signal.py`` 的 ``os`` 就属这一族 —— 被 ``except: pass`` 吞掉后
+    表现为「工具报成功、功能从未生效」）。
+    """
+    assert list(SHEPHERD_PKG_DIR.rglob("*.py")), "扫描目录为空 —— 护栏会假绿"
+    findings = find_used_but_never_bound_names(SHEPHERD_PKG_DIR)
+    assert not findings, (
+        "这些名字在函数/嵌套作用域里被引用，但模块从未 import/绑定 ⇒ 调用即 "
+        "NameError（若再被 except 吞掉就是静默假成功）：\n  " + "\n  ".join(findings)
+    )
+
+
+def test_symtable_guard_detects_function_body_nameerror(tmp_path):
+    """阴性/阳性对照：静态护栏必须抓「只在函数体里用了未定义名字」，且不误报健康模块。"""
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "mod.py").write_text(
+        "def f():\n    return zzz_not_defined  # noqa: F821\n", encoding="utf-8"
+    )
+    healthy = tmp_path / "healthy"
+    healthy.mkdir()
+    (healthy / "mod.py").write_text(
+        "import re\n\n\ndef f():\n    return re.compile('x')\n", encoding="utf-8"
+    )
+
+    assert any(
+        "zzz_not_defined" in f for f in find_used_but_never_bound_names(broken)
+    ), "静态护栏漏报函数级 NameError —— 护栏是假的"
+    assert find_used_but_never_bound_names(healthy) == [], "健康模块被误报"
