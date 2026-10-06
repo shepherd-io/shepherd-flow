@@ -302,6 +302,47 @@
 > 若每轮都开启新会话，则计数器每轮重置，永远达不到上限。
 > 真正的拦截点是：**源头（谁能开新会话）／入口（归属校验）／行为（工具集收窄）**。
 
+### 9.5 Story 锚点：**生命周期**与「单条消息的类型闭合」解耦
+
+**锚点** = 「这条对端此刻的**脉络**」（``story_id``）。回复时框架自动带上，对端不必从正文猜。
+
+🔴 **两条清理路径，且只有这两条**（``src/shepherd/tools/send_message.py``）：
+
+1. **Story 生命周期** —— Story 归档 / 关闭 ⇒ ``forget_story_anchor``
+   （由**唯一归档出口** ``src/shepherd/flow/db.py::archive_story`` 调用）
+2. **TTL** —— 读时判定，配置 ``flow.story.anchor_ttl_seconds``（兜「没人来清理」）
+
+🔴 **单条消息的类型闭合（入站 ``deliver`` / ``done``）一概不清锚点。**
+反例（已修）：锚点表曾与「本轮是否闭合」共用 —— 入站终态 ⇒ ``pop(sender)``
+⇒ **对端一交付，本方下一次派单就丢锚点**。
+
+### 9.6 「当前走哪条 Flow」由框架给出，不由正文承担
+
+执行方需要知道当前 Flow；此前只能从**消息正文**猜（正文里可能一个 flow 名都没有）
+⇒ 猜不到就反问对端（权限倒挂，见 §三「通信 ≠ 调度」）。
+
+⇒ 框架按 ``story_id`` 从 ``flow_stories``（**已有** ``flow`` / ``flow_status`` 两列）
+取一行注入：``[📋 Story: <标题> · 当前 Flow: <flow>（flow_status=<状态>）]``
+（``src/shepherd/gateway/core.py`` 的 Story 注入点）。取不到 ⇒ 只留 Story 行，**绝不臆造流程名**。
+
+### 9.7 桥接入站的 ``story_id`` 在信封**里层**
+
+牧笛帧经 ``run_feishu._on_flute_message`` 桥成飞书形态后，``story_id`` 在顶层
+``_flute_original`` **里面**（不是顶层）。取锚点的唯一入口
+``gateway/core.py::_extract_flute_story_id`` **两个位置都要认** —— 只读顶层会让三处
+连锁失效：Story 上下文注入缺失、``scope='flute'`` 的会话绑定不落行、
+``avatar_handoff.metadata.anchor.story_id`` 为空（本体接续只能靠 conversation_id 兜底）。
+
+⚠️ 会话级绑定落在 **runtime.db** 的 ``story_session_bindings``（``scope='flute'`` +
+``flute_conv_id``），**不在 flow.db**（照搬错库名会查不到表）。
+
+#### 验证方式
+
+```bash
+python -m pytest tests/test_flute_story_anchor.py -q   # 锚点生命周期 / Flow 可见性 / 桥接信封
+python -m pytest tests/ -k flute -q                    # 出站类型与收据行为不回归
+```
+
 ---
 
 ## 十、跨会话风暴熔断

@@ -295,6 +295,16 @@ DEFAULT_CONFIG: dict = {
             "creation_guard": True,
             # ④ 转让**仅人类显式指定**触发（关 ⇒ 回到「谁都能转」的接线前形态）
             "human_only_transfer": True,
+            # ⑤ **Story 锚点存活时长**（秒）· Story-anchor TTL
+            # 锚点 = 「这条对端的脉络」（回复时自动继承的 `story_id`）。
+            # 🔴 两条清理路径**互补**（`tools/send_message`）：
+            #   ① **Story 生命周期** —— 归档 / 关闭 ⇒ `forget_story_anchor`
+            #      （唯一归档出口 `flow.db.archive_story` 调用）
+            #   ② **TTL** —— 本项，读时判定（没人来清理时的兜底）
+            # ⚠️ **单条消息的类型闭合**（入站 `deliver`/`done`）**一概不清锚点** ——
+            #    「交付闭合」与「story 锚点」曾经焊在同一张表上：对端一交付，
+            #    本方下一次派单就丢锚点（本卡缺陷 1）。
+            "anchor_ttl_seconds": 604800,
         },
     },
     # ── 网关层（P0 · 设计 §L2.5 兜底）· Gateway-level guards ──

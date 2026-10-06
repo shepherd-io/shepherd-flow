@@ -22,6 +22,7 @@ from .tool_policy import CLASS_DISPATCH, RISK_RISKY_WRITE, declare
 
 import json
 import os
+import time
 import urllib.request
 import urllib.error
 import uuid
@@ -118,7 +119,127 @@ _pending_query_reply: set[str] = set()
 
 # v4.1: Track story_id from inbound tasks for auto-inheritance in replies.
 # Adapter populates: {sender_agent_id → story_id}. _send_flute checks + injects.
+#
+# ── Story 锚点生命周期（本卡缺陷 1 · 解耦）─────────────────────────────
+# 锚点 = 「这条对端此刻的**脉络**」，回复时自动带上，让对端不必从正文猜。
+# 🔴 它**不是**「本轮消息的闭合状态」—— 此前两条被焊在同一张表上：
+#    入站 `deliver`/`done`（终态）⇒ `pop(sender)` ⇒ **对端一交付，本方下一次
+#    派单就丢锚点**（P0 把回话改成 `deliver` 之后必然显形）。
+# 解耦后的清理规则（只有两条，**单条消息的类型闭合一概不清**）：
+#   ① **Story 生命周期** —— Story 归档 / 关闭 ⇒ :func:`forget_story_anchor`
+#      （由 ``flow.db.archive_story`` 这一**唯一归档出口**调用）
+#   ② **TTL** —— 读时判定（:func:`story_anchor`），配置
+#      ``flow.story.anchor_ttl_seconds``（默认值只在 ``config_loader.DEFAULT_CONFIG``）
 _pending_story_id: dict[str, str] = {}
+
+#: 锚点**置位时刻**（``time.monotonic()``）—— 与 ``_pending_story_id`` 同键，供 TTL 判定。
+#: 没有戳的条目（老路径 / 测试直接写 ``_pending_story_id``）视为「刚置位」，不误伤。
+_pending_story_id_at: dict[str, float] = {}
+
+#: TTL 配置项的点分路径（默认值只在 ``config_loader.DEFAULT_CONFIG`` 里写一份）
+CONFIG_STORY_ANCHOR_TTL = "flow.story.anchor_ttl_seconds"
+
+#: 读配置失败时的兜底 TTL（秒）—— 「配置自己坏掉」不该把锚点**静默**清空
+#: （那是另一种静默失败）；宁可留一个保守的存活期。
+STORY_ANCHOR_TTL_FALLBACK_SECONDS = 7 * 24 * 3600
+
+
+def anchor_ttl_seconds() -> float:
+    """生效的锚点 TTL（秒）· Effective anchor TTL（现读，不缓存）.
+
+    读取失败 / 值非法 ⇒ 回落 :data:`STORY_ANCHOR_TTL_FALLBACK_SECONDS`
+    （读失败不得让功能静默失效）。
+    """
+    try:
+        from shepherd.config_loader import load_config_value
+
+        value = float(load_config_value(CONFIG_STORY_ANCHOR_TTL))
+    except Exception:  # noqa: BLE001 - 配置层异常不拖垮发消息
+        return float(STORY_ANCHOR_TTL_FALLBACK_SECONDS)
+    return value if value > 0 else float(STORY_ANCHOR_TTL_FALLBACK_SECONDS)
+
+
+def note_story_anchor(target: str, story_id: str, *, now: Optional[float] = None) -> None:
+    """置位一条 Story 锚点（适配器写入；工具侧只读）· Record a story anchor.
+
+    Args:
+        target: 对端 agent_id（``_resolve_target_for_story`` 归一后的键）。
+        story_id: 信封里的 ``story_id``（空 ⇒ 不置位，**不覆盖**既有锚点）。
+        now: 注入时钟（测试用；缺省 ``time.monotonic()``）。
+
+    🔴 **单条消息的类型闭合**（``deliver`` / ``done`` 入站）**不得**调用任何清理 ——
+       闭合是「这一轮对话结束」，锚点是「这条脉络」，两回事。
+    """
+    target = (target or "").strip()
+    story_id = (story_id or "").strip()
+    if not target or not story_id:
+        return
+    _pending_story_id[target] = story_id
+    _pending_story_id_at[target] = time.monotonic() if now is None else float(now)
+
+
+def story_anchor(target: str, *, now: Optional[float] = None) -> str:
+    """读一条 Story 锚点（**过 TTL 即丢弃**）· Read a story anchor（TTL-aware）.
+
+    唯一读口：发消息自动继承（``_send_flute``）与 flute 适配器出站都走这里
+    ⇒ TTL 判定只有一处，不会出现「一边过期一边没过期」。
+
+    Args:
+        target: 对端 agent_id。
+        now: 注入时钟（测试用；缺省 ``time.monotonic()``）。
+
+    Returns:
+        锚点 ``story_id``；没有 / 已过期 ⇒ 空串（过期条目顺带清掉并留一行日志）。
+    """
+    target = (target or "").strip()
+    if not target:
+        return ""
+    anchor = _pending_story_id.get(target, "")
+    if not anchor:
+        return ""
+    stamped = _pending_story_id_at.get(target)
+    if stamped is None:
+        return anchor
+    current = time.monotonic() if now is None else float(now)
+    if current - stamped <= anchor_ttl_seconds():
+        return anchor
+    _pending_story_id.pop(target, None)
+    _pending_story_id_at.pop(target, None)
+    print(
+        f"[flute] story 锚点已过期（TTL={anchor_ttl_seconds():.0f}s）"
+        f"⇒ 丢弃 target={target} story={anchor}",
+        flush=True,
+    )
+    return ""
+
+
+def forget_story_anchor(story_id: str, *, reason: str = "") -> int:
+    """按 **Story 生命周期**清理锚点（归档 / 关闭时调用）· Lifecycle cleanup.
+
+    与 :func:`story_anchor` 的 TTL 是**两条互补的清理路径**：TTL 兜「没人来清理」，
+    本函数兜「Story 已经了结，不该再被后续派单继承」。
+
+    Args:
+        story_id: 已了结的 Story。
+        reason: 只进日志（如 ``archived``）。
+
+    Returns:
+        被清掉的锚点条数。
+    """
+    story_id = (story_id or "").strip()
+    if not story_id:
+        return 0
+    dropped = [key for key, value in _pending_story_id.items() if value == story_id]
+    for key in dropped:
+        _pending_story_id.pop(key, None)
+        _pending_story_id_at.pop(key, None)
+    if dropped:
+        print(
+            f"[flute] story 锚点随 Story 生命周期清理 story={story_id} "
+            f"({reason or 'lifecycle'}) target={','.join(sorted(dropped))}",
+            flush=True,
+        )
+    return len(dropped)
 
 # v4.1: Track conversation_id — {target_agent_id → current conversation_id}.
 # The A2A state machine authority now lives in Flute service (single source).
@@ -415,9 +536,12 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
         effective_type = "answer"
         _pending_query_reply.discard(target)
 
-    # v4.1: Auto-inherit story_id from inbound task context
-    if not story_id and effective_type in ("task", "feedback", "reply", "done"):
-        inherited = _pending_story_id.get(target, "")
+    # v4.1: Auto-inherit story_id from inbound task context.
+    # 口径与适配器侧 `_STORY_CARRYING_TYPES` 对齐（本卡缺陷 1）：`deliver` 是**交付闭合**
+    # 的那一条 —— 它必须**带着 story 锚点走**（对端据此把交付绑回同一条脉络），
+    # 而「闭合」本身**不再**清锚点（清理见 `story_anchor` / `forget_story_anchor`）。
+    if not story_id and effective_type in ("task", "feedback", "reply", "deliver", "done"):
+        inherited = story_anchor(target)
         if inherited:
             story_id = inherited
 

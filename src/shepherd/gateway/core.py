@@ -111,6 +111,16 @@ def _extract_flute_story_id(msg) -> str | None:
     surfaces it so the Gateway can inject it into the Agent context,
     ensuring ``kanban_create`` calls include the story_id for traceability.
 
+    🔴 **两个位置都要认**（本卡缺陷 3 · 唤醒路径丢锚点）：
+    牧笛帧经 ``run_feishu._on_flute_message`` **桥成飞书形态**后再进管线
+    （``chat_id = "flute:…"`` + 顶层 ``_flute_original``）—— 那时 ``story_id``
+    在 ``_flute_original`` **里面**，顶层没有。此前只读顶层 ⇒
+    桥接入站一律取不到 story_id ⇒ 三处连锁失效：
+
+      ① 注入给智能体的 Story 上下文缺失（执行方只能从正文猜脉络 / 猜 Flow）
+      ② ``story_session_bindings``（``scope='flute'`` + ``flute_conv_id``）从未落行
+      ③ 具现唤醒拿不到 story_id ⇒ ``avatar_handoff.metadata.anchor.story_id`` 全空
+
     Returns:
         The story_id string, or ``None`` if not present / not a Flute message.
     """
@@ -119,6 +129,10 @@ def _extract_flute_story_id(msg) -> str | None:
         return None
     # Only Flute messages carry story_id in raw_payload
     pid = raw.get('story_id', '')
+    if not (pid and isinstance(pid, str) and pid.strip()):
+        # 桥接形态（飞书形态 + 顶层 `_flute_original`）：信封在里层
+        orig = raw.get('_flute_original')
+        pid = orig.get('story_id', '') if isinstance(orig, dict) else ''
     if pid and isinstance(pid, str) and pid.strip():
         return pid.strip()
     return None
@@ -378,6 +392,44 @@ def _lookup_story_title(story_id: str) -> str:
     except Exception:
         pass
     return ""
+
+
+def _lookup_story_flow(story_id: str) -> str:
+    """``(flow, flow_status)`` → 一行可注入的「当前 Flow」文本 · Current flow.
+
+    本卡缺陷 2：**「现在走哪条 flow」不该由任务正文承担声明职责** ——
+    执行方此前只能从消息正文字里行间猜（正文里甚至一个 flow 名都没有），
+    猜不到就反问对端（问题 4 的权限倒挂）。
+
+    口径（`flow_stories` 表**已有**这两列，无需新数据）：
+      - ``flow_status='bound'``     ⇒ ``coding-flow（bound）``
+      - 未绑定（``''`` / ``unbound``）⇒ ``未绑定``（如实说，不猜一个）
+      - Story 查不到 / 读库失败      ⇒ 空串（不注入，绝不臆造流程名）
+
+    与 :func:`_lookup_story_title` **同一处读法**（flow.db，只读、失败静默回落）：
+    注入层坏掉不得阻断消息处理。
+    """
+    try:
+        import sqlite3
+        db_path = os.path.join(
+            os.environ.get("SHEPHERD_DATA_DIR",
+                           os.path.expanduser("~/.shepherd/data")),
+            "flow.db"
+        )
+        db = sqlite3.connect(db_path)
+        row = db.execute(
+            "SELECT flow, flow_status FROM flow_stories WHERE id = ?", (story_id,)
+        ).fetchone()
+        db.close()
+    except Exception:
+        return ""
+    if not row:
+        return ""
+    flow = str(row[0] or "").strip()
+    status = str(row[1] or "").strip()
+    if not flow:
+        return f"未绑定（flow_status={status or '空'}）"
+    return f"{flow}（flow_status={status or '未标'}）"
 
 
 # ═══════════════════════════════════════════════════════
@@ -2724,8 +2776,13 @@ class GatewayCore:
             ) or None
         if _flute_story_id:
             _flute_story_title = _lookup_story_title(_flute_story_id) or _flute_story_id
+            # 「当前 Flow」也一并注入（本卡缺陷 2）：执行方**不必从正文猜**脉络 ——
+            # 框架按 story_id 从 flow.db 取 `flow` / `flow_status`（与标题同一处读法）。
+            # 取不到（Story 不存在 / 读库失败）⇒ 只留 Story 行（**不臆造流程名**）。
+            _flute_story_flow = _lookup_story_flow(_flute_story_id)
+            _flow_suffix = f" · 当前 Flow: {_flute_story_flow}" if _flute_story_flow else ""
             user_message = (
-                f"[📋 Story: {_flute_story_title}]\n"
+                f"[📋 Story: {_flute_story_title}{_flow_suffix}]\n"
                 f"当创建看板任务时，请传递 story_id=\"{_flute_story_id}\" 参数给 kanban_create。\n\n"
                 f"{user_message}"
             )

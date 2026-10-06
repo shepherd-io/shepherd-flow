@@ -288,9 +288,6 @@ class FluteAdapter(PlatformAdapter):
         # v4.1: Track last inbound A2A type for reply enforcement
         # query → answer, done → chat (no reply), task/feedback/reply → inherited
         self._last_inbound_type: str = "chat"
-        # v4.1: Auto-inherit story_id from inbound task/feedback/reply/done
-        # Maps sender → story_id so replies automatically carry context
-        self._story_id_by_sender: dict[str, str] = {}
         # v4.1: Track conversation_id from inbound → {sender: conversation_id}
         # so replies reuse the same conversation (state machine key in Flute).
         self._conversation_by_target: dict[str, str] = {}
@@ -321,6 +318,34 @@ class FluteAdapter(PlatformAdapter):
         self._negotiation_injection: str = ""    # 会话注入行（正常态为空串 → 零成本）
         self._injected_negotiation_signature: str = ""  # 已注入过的差异签名（同一条只注一次）
         self._alerted_negotiation: set = set()   # 同一差异只告警一次，不刷屏
+
+    # ── Story 锚点（真源在 ``tools/send_message``）· Story anchor ──────────
+    # 🔴 **不在这里存第二份**：锚点的置位 / TTL / 生命周期清理只有一处真源
+    #    （``note_story_anchor`` / ``story_anchor`` / ``forget_story_anchor``）。
+    #    适配器只做两件事：入站**置位**、出站**读**。两份表必然发散
+    #    （一份过期一份没过期 ⇒ 出站带不带 story 说不清）。
+    @property
+    def _story_id_by_sender(self) -> dict[str, str]:
+        """适配器视角的锚点表（**只读视图**，真源 = ``tools.send_message``）.
+
+        保留这个名字是因为既有测试与日志按它观察锚点；**写入**一律走
+        :func:`shepherd.tools.send_message.note_story_anchor`。
+        """
+        from shepherd.tools.send_message import _pending_story_id
+
+        return _pending_story_id
+
+    def _story_anchor(self, sender: str) -> str:
+        """读 sender 的 story 锚点（TTL 判定同源）· Read the peer's story anchor.
+
+        清理规则（本卡缺陷 1 解耦后）：
+          - **单条消息的类型闭合**（入站 ``deliver`` / ``done``）**不清锚点**
+          - **Story 生命周期**（归档 / 关闭）⇒ ``forget_story_anchor``
+          - **TTL** ⇒ 读时丢弃（:func:`shepherd.tools.send_message.story_anchor`）
+        """
+        from shepherd.tools.send_message import story_anchor
+
+        return story_anchor(sender)
 
     # ── PlatformAdapter interface ──────────────────────
 
@@ -413,11 +438,13 @@ class FluteAdapter(PlatformAdapter):
             msg_type = last
 
         # v4.1: Auto-inherit story_id for task/request/feedback/reply/deliver replies
+        # 读口只有一处（`_story_anchor` → `tools.send_message.story_anchor`）：
+        # TTL 与生命周期清理都在那里判，适配器不另存一份。
         story_id = ""
         if msg_type in _STORY_CARRYING_TYPES:
             # Resolve target to agent_id for story_id lookup
             resolved = self._resolve_target_for_story(target)
-            story_id = self._story_id_by_sender.get(resolved, "")
+            story_id = self._story_anchor(resolved)
             if story_id:
                 print(f"[flute] Auto-injected story_id={story_id} for reply to {resolved}", flush=True)
 
@@ -913,17 +940,21 @@ class FluteAdapter(PlatformAdapter):
                     )
                     continue
 
-                # v4.1: Track story_id from inbound for auto-inheritance
+                # v4.1: Track story_id from inbound for auto-inheritance.
+                #
+                # 🔴 锚点生命周期**与单条消息的类型闭合解耦**（本卡缺陷 1）：
+                #    此前「入站 `deliver`/`done`（终态）⇒ `pop(sender)`」把
+                #    「交付闭合」与「story 锚点」焊在同一张表上 —— 对端一交付，
+                #    本方**下一次派单就丢锚点**（P0 把回话改成 `deliver` 之后必然显形）。
+                #    现在**单条消息的类型闭合一概不清锚点**，清理只走两条路
+                #    （`tools.send_message`）：
+                #      ① Story 生命周期（归档 / 关闭）⇒ `forget_story_anchor`
+                #      ② TTL ⇒ 读时判定（`flow.story.anchor_ttl_seconds`）
                 inbound_story = data.get("story_id", "")
                 if inbound_story and msg_type in _STORY_CARRYING_TYPES:
-                    self._story_id_by_sender[sender] = inbound_story
-                    # Also sync to shared state for _send_flute tool path
-                    from shepherd.tools.send_message import _pending_story_id
-                    _pending_story_id[sender] = inbound_story
-                elif msg_type in _TERMINAL_TYPES:
-                    self._story_id_by_sender.pop(sender, None)
-                    from shepherd.tools.send_message import _pending_story_id
-                    _pending_story_id.pop(sender, None)
+                    from shepherd.tools.send_message import note_story_anchor
+
+                    note_story_anchor(sender, inbound_story)
 
                 # v4.1: Track conversation_id from inbound (state machine key in Flute).
                 # Records the sender's conversation_id so our reply reuses it.

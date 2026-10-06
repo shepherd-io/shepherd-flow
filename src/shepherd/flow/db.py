@@ -1110,6 +1110,11 @@ def update_story_status(story_id: str, status: str) -> None:
 def archive_story(story_id: str) -> bool:
     """标记 Story 为已归档 + 记录归档时间 · Mark Story archived with timestamp.
 
+    🔴 **Story 归档 = 锚点生命周期终点**（唯一归档出口）：归档那一刻把「这条对端的
+    脉络」锚点清掉（``tools.send_message.forget_story_anchor``）—— 否则一条已归档的
+    Story 仍会被后续派单**静默继承**（旧锚点冒充当前脉络）。
+    与 TTL 是两条互补的清理路径（见 ``send_message`` 的锚点注释）。
+
     Returns:
         True if the story existed (row updated), False if not found.
     """
@@ -1123,7 +1128,27 @@ def archive_story(story_id: str) -> bool:
     conn.commit()
     existed = cur.rowcount > 0
     conn.close()
+    if existed:
+        _forget_story_anchors(story_id)
     return existed
+
+
+def _forget_story_anchors(story_id: str) -> None:
+    """归档后清理该 Story 的锚点（**旁路**：任何失败都不得影响归档）.
+
+    懒导入：``flow`` 层不依赖 ``tools`` 的导入期状态（同 ``summary_mode`` 先例）。
+    本模块没有 logger（低层库），失败按**不静默**的一行 ``print`` 记账。
+    """
+    try:
+        from shepherd.tools.send_message import forget_story_anchor
+
+        forget_story_anchor(story_id, reason="archived")
+    except Exception as exc:  # noqa: BLE001 - 归档已发生，收尾失败只记账
+        print(
+            f"[flow.db] archive_story: 锚点清理失败 story={story_id}"
+            f"（归档已发生，不静默）: {exc}",
+            flush=True,
+        )
 
 
 def reopen_story(story_id: str) -> bool:
