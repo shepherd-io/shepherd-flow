@@ -37,8 +37,9 @@
 21. [security/git-destructive-gate.md](security/git-destructive-gate.md) — 丢弃 / 销毁类 git 闸门（别把工作弄没）
 22. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
 23. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
-24. [ADR.md](ADR.md) — 关键决策及其权衡
-25. [postmortem/](postmortem/) — 事故复盘与防复发
+24. [design/flute-adapter.md](design/flute-adapter.md) — 牧笛平台适配器：投递归属（收尾归框架、模型只声明）
+25. [ADR.md](ADR.md) — 关键决策及其权衡
+26. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -68,6 +69,7 @@
 | [security/git-destructive-gate.md](security/git-destructive-gate.md) | `src/shepherd/security/self_guard.py`、`src/shepherd/tools/terminal.py` |
 | [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/`、`src/shepherd/plugins/` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/plugins/platforms/flute/adapter.py` |
+| [design/flute-adapter.md](design/flute-adapter.md) | `src/shepherd/plugins/platforms/flute/`、`src/shepherd/gateway/run_feishu.py` |
 | [ADR.md](ADR.md) | 跨模块决策（全仓库） |
 | [postmortem/](postmortem/) | 事故相关模块 |
 
