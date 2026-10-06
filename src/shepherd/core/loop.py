@@ -24,6 +24,7 @@ from ..tools import (
     STORY_APPROVAL_TOOL_DEF,
     STORY_ARCHIVE_TOOL_DEF,
     LIST_FLUTE_AGENTS_TOOL_DEF,
+    DECLARE_CLOSURE_TOOL_DEF,
     CRON_TOOL_DEF,
     PROJECT_CREATE_TOOL_DEF,
     PROJECT_LIST_TOOL_DEF,
@@ -82,6 +83,11 @@ def _build_registry() -> ToolRegistry:
     registry.register(STORY_APPROVAL_TOOL_DEF)
     registry.register(STORY_ARCHIVE_TOOL_DEF)
     registry.register(LIST_FLUTE_AGENTS_TOOL_DEF)
+    # declare_closure: 牧笛**收尾声明**通道（投递归属 · 设计 docs/design/flute-adapter.md）。
+    # 模型只声明（deliver / answer），框架在回合边界写出一次；闭合型直发被本地拒绝。
+    # Closure declaration channel — the model declares, the framework writes once at the
+    # round boundary; direct-sending a closure type is refused locally.
+    registry.register(DECLARE_CLOSURE_TOOL_DEF)
     # cron: 智能体侧周期任务通道 —— 所有 profile 主 agent 可见（登记自己的周期工作），
     # 六条边界在工具内强制（归属=调用者 / 上限 / 执行体白名单 / 投递目标 / 递归 / 表达式）。
     # Agent-side cron channel — visible to every main agent; the six boundaries are

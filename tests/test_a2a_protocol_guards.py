@@ -58,9 +58,15 @@ def _run(coro):
 # ══════════════════════════════════════════════════════════════════════
 
 
-@pytest.mark.parametrize("msg_type", ["task", "feedback", "reply", "done"])
+@pytest.mark.parametrize("msg_type", ["task", "feedback", "reply"])
 def test_type_requiring_story_fails_loudly_without_story(monkeypatch, msg_type):
-    """缺 story_id 的 `task/feedback/reply/done` ⇒ **报错**，不悄悄改成 chat。"""
+    """缺 story_id 的 `task/feedback/reply` ⇒ **报错**，不悄悄改成 chat。
+
+    ⚠️ 机制变更（投递归属 §3.3，设计 `docs/design/flute-adapter.md`）：`done` 是
+    **闭合型** ⇒ 在更前面就被本地拒绝（直发资格被**结构性**取消），story 闸对它
+    不可达。该类型的新契约由紧邻的
+    :func:`test_closure_types_are_refused_before_the_story_and_conversation_guards` 钉住。
+    """
     monkeypatch.setattr(sm, "get_origin", lambda: "")
 
     result = _run(sm._send_flute(PEER, "正文", msg_type, ""))
@@ -72,14 +78,39 @@ def test_type_requiring_story_fails_loudly_without_story(monkeypatch, msg_type):
 
 
 def test_conversation_bound_type_fails_loudly_without_conversation(monkeypatch):
-    """缺 `conversation_id` 的 `deliver` ⇒ **本地报错**，不发一条注定被拒的消息。"""
+    """缺 `conversation_id` 的会话内类型 ⇒ **本地报错**，不发一条注定被拒的消息。
+
+    ⚠️ 机制变更（投递归属 §3.3）：原用 `deliver` 钉这条闸；`deliver` 现在在更前面
+    就被当作**闭合型**拒绝（不可直发），会话闸对它不可达。改用语义等价、且仍可
+    直发的会话内类型 `reply`（同属 ``_CONVERSATION_REQUIRED_TYPES``）。
+    """
     monkeypatch.setattr(sm, "get_origin", lambda: "")
 
-    result = _run(sm._send_flute(PEER, "正文", "deliver", "story-1"))
+    result = _run(sm._send_flute(PEER, "正文", "reply", "story-1"))
 
     assert result.startswith("❌"), result
     assert "conversation_id" in result
-    print(f"\n[① deliver 缺会话] {result}")
+    print(f"\n[① reply 缺会话] {result}")
+
+
+@pytest.mark.parametrize("closure_type", ["deliver", "done", "answer"])
+def test_closure_types_are_refused_before_the_story_and_conversation_guards(
+    monkeypatch, closure_type
+):
+    """闭合型在**最前面**被拒（投递归属 §3.3）：正确姿势是声明，不是补 story/会话。
+
+    这三条的直发资格已被**结构性**取消 ⇒ 「缺 story_id / conversation_id」对它们
+    已是**死路**：把它们钉在 story/会话闸上等于让模型去补一条从结构上走不通的路。
+    真源 = ``flute_closure.DIRECT_SEND_TYPES``；闸在归一化之后、任何状态改动之前
+    （拒绝时一行状态都不改）。
+    """
+    monkeypatch.setattr(sm, "get_origin", lambda: "")
+
+    result = _run(sm._send_flute(PEER, "正文", closure_type, ""))
+
+    assert result.startswith("❌"), result
+    assert "declare_closure" in result
+    print(f"\n[① 闭合型 {closure_type}] {result}")
 
 
 # ══════════════════════════════════════════════════════════════════════

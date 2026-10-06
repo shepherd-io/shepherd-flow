@@ -257,6 +257,12 @@ _CONVERSATION_REQUIRED_TYPES: tuple[str, ...] = (
     "feedback", "reply", "deliver", "done", "answer",
 )
 
+# ── 🚫 闭合型**不可直发**（投递归属 · 设计 §3.3）────────────────────────
+# 真源 = ``shepherd.flute_closure.DIRECT_SEND_TYPES``（本模块不抄第二份）。
+# 闭合型 = 收尾 ⇒ 只能**声明**（``declare_closure``），由框架在回合边界写出一次。
+# 为什么在**工具层**拦：模型能伸手的只有工具；拦在这里 = 「不要重复交付」从
+# 服务端事后裁决前移为**客户端结构保证**。
+
 #: 对端最近一次入站的**类型**（``{sender → msg_type}``）—— 由 flute 适配器在入站时
 #: 写入，与 `_pending_story_id` / `_conversation_by_target` **同一形态**。
 #: 用途：判「对端是不是在等我们回一条协议消息」⇒ 见 `_a2a_intermediate_refusal`。
@@ -536,6 +542,23 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
         effective_type = "answer"
         _pending_query_reply.discard(target)
 
+    # ── 🚫 闭合型不能直发（投递归属 · 设计 §3.3）──────────────────────────
+    # 位置在**归一化之后、任何状态改动之前**：
+    #   · 归一化之后 ⇒ query→answer 这条旧路也走到本闸（它产出的正是收尾）
+    #   · 状态改动之前 ⇒ 拒绝时**一行状态都不改**（不生成 conv、不落锚点）
+    # 判据取**真源**（`shepherd.flute_closure`）—— 本模块不抄一份类型清单。
+    from shepherd import flute_closure
+
+    if effective_type in flute_closure.DIRECT_SEND_TYPES:
+        return (
+            f"❌ 闭合型 `{effective_type}` 不能直发 —— 收尾只能**声明**"
+            "（收尾单一写者：框架在回合边界写出一次，重试同键、可对账）。\n"
+            f'请改用 `declare_closure(target="{target}", '
+            f'closure_type="{"answer" if effective_type == "answer" else "deliver"}", '
+            'body="…")`：多次声明以最后一次为准；不声明 ⇒ 本轮不写，'
+            "会话留在未闭合可见面（可查、注入下一轮上下文）。"
+        )
+
     # v4.1: Auto-inherit story_id from inbound task context.
     # 口径与适配器侧 `_STORY_CARRYING_TYPES` 对齐（本卡缺陷 1）：`deliver` 是**交付闭合**
     # 的那一条 —— 它必须**带着 story 锚点走**（对端据此把交付绑回同一条脉络），
@@ -605,6 +628,13 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
         body["story_id"] = story_id
     if conversation_id:
         body["conversation_id"] = conversation_id
+    # 幂等键（投递归属 §3.4）：出站带**稳定** msg_id —— 由 `会话 ＋ 类型 ＋ 正文`
+    # 派生（不含时钟/随机）⇒ 模型重发 / 框架重投都是**同一把键**，服务端同键只处理
+    # 一次（不重复落库 / 不重复投递 / 不重复推进状态）⇒ 重投永远安全。
+    # 协议侧字段名 = `msg_id`（真源：`spec/protocol.yaml` 的 `idempotency_key`）。
+    body["msg_id"] = flute_closure.stable_msg_id(
+        conversation_id or target, effective_type, message
+    )
     # v2.1: auto-fill origin from current session source (return-to-origin closed loop).
     _origin = get_origin()
     if _origin:
@@ -616,6 +646,13 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
         with urllib.request.urlopen(req, timeout=10) as resp:
             result = json.loads(resp.read())
             msg_id = result.get("message_id", result.get("id", "unknown"))
+            # 提问-作答（异步待答形态）：`feedback` 已发出 ⇒ 该会话标「待答」并可见
+            # （对端 `reply` 到达时由适配器 clear_awaiting，下一回合继续）。
+            # 只在**发送成功后**标 —— 没发出去就不是「在等」。
+            if effective_type == "feedback":
+                flute_closure.note_awaiting(
+                    target, conversation_id=conversation_id, story_id=story_id
+                )
             # v3.2: Bridge to Feishu — summary auto-derived from story title by _feishu_bridge
             bridge_body = {"content": message}
             if story_id:
@@ -659,7 +696,9 @@ send_message: dict[str, Any] = {
     "description": (
         "Send a message. Use target='flute:agent_id' for Flute (牧笛) agents, "
         "or target='feishu:chat_id' for Feishu chats. "
-        "For Flute: flute_type=chat (FYI), task (multi-round), query (one-shot ask), answer (one-shot reply), done (deliver complete). "
+        "For Flute: flute_type=chat (FYI), task (multi-round), query (one-shot ask), feedback (ask a question, wait for reply), reply (answer a feedback). "
+        "🚫 收尾（deliver / answer / done）**不能用本工具直发**（本地拒绝）—— "
+        "用 `declare_closure` 声明，由框架在回合边界写出一次。"
         "🚫 Flute iron rule: ONLY send final results, NEVER send intermediate progress "
         "(e.g. 'I will do X', 'running command Y', 'waiting for results'). "
         "Those are LLM internal monologue — the receiver doesn't need them. "
@@ -685,13 +724,11 @@ send_message: dict[str, Any] = {
                     "A2A v4.1 Flute message type (状态机约束):\n"
                     "  task     → 分配任务，开启一轮协作（需要 story_id）\n"
                     "  request  → 提出需求，由接收方纳入其调度（不需要 story_id，开新会话）\n"
-                    "  feedback → 有疑问，请求对方回复 (上限3次)\n"
+                    "  feedback → 有疑问，请求对方回复 (上限3次)；发出后本会话标「待答」\n"
                     "  reply    → 明确回答反馈，对方用 deliver 或 feedback 继续\n"
-                    "  deliver  → 交付本次协作的产出（含失败），对话闭合\n"
                     "  query    → 一次性咨询，不需要 story_id，对方用 answer 回复一次\n"
-                    "  answer   → 回答咨询，回复后对话关闭\n"
                     "  chat     → FYI/通知，不参与状态机\n"
-                    "  done     → deprecated 别名（等同 deliver，迁移期兼容）\n"
+                    "🚫 收尾（deliver / answer / done）：**不能直发** ⇒ 用 declare_closure 声明\n"
                     "完整状态机：\n"
                     "  新对话+story_id → task ｜ 新对话−story_id → request/query/chat\n"
                     "  request → feedback/deliver ｜ task → feedback/deliver\n"

@@ -35,6 +35,10 @@ from .story_archive import (
 )
 
 from .list_flute_agents import LIST_FLUTE_AGENTS_TOOL_DEF
+# ── 收尾声明 · Closure declaration（牧笛投递归属 · 声明制）──────────────
+# 模型**只声明**（deliver / answer），框架在**回合边界写出一次**（收尾单一写者）；
+# 闭合型经 `send_message` 直发会被本地拒绝。设计：docs/design/flute-adapter.md。
+from .declare_closure import DECLARE_CLOSURE_TOOL_DEF
 from .cron_tool import CRON_TOOL_DEF, set_locale as cron_set_locale
 
 # ── 技能工具 · Skill tool (§3.4 合并：view / list / create / patch / archive) ──
@@ -62,6 +66,7 @@ __all__ = [
     "STORY_ARCHIVE_TOOL_DEF", "set_archive_callbacks",
     "story_archive_set_bind_context", "story_archive_set_locale",
     "LIST_FLUTE_AGENTS_TOOL_DEF",
+    "DECLARE_CLOSURE_TOOL_DEF",
     "CRON_TOOL_DEF", "cron_set_locale",
     "SKILL_TOOL_DEF",
     "PROJECT_CREATE_TOOL_DEF", "PROJECT_LIST_TOOL_DEF",

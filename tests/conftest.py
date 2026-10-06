@@ -168,6 +168,24 @@ def _isolate_review_insight_db(tmp_path, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _isolate_flute_closure_state():
+    """投递归属的**声明 / 待答 / 未闭合**是进程级状态（跨回合 —— 生产语义如此）。
+
+    用例之间必须隔离：它就是**进程级**的，一个用例发出的 ``feedback``（或登记的
+    声明）会在**别的**用例里被 ``closure_notice()`` 注入入站正文（实测：``待答=peer-b``
+    漏进协议协商用例，把逐字断言的正文弄脏）。逐条清干净，短命状态不跨用例。
+    """
+    try:
+        from shepherd import flute_closure
+    except Exception:  # pragma: no cover - 导入环兜底
+        yield
+        return
+    flute_closure.reset_state()
+    yield
+    flute_closure.reset_state()
+
+
 @pytest.fixture
 def registry():
     """Return an empty ToolRegistry."""

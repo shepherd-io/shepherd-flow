@@ -85,6 +85,7 @@
 
 - **自动回投判据**：按角度 / 按类型 / 按是否已闭合 / 按归属是否被接手 —— 由「单一写者」整体取代
 - **出站类型推断**：最近入站类型 ＋ 全局回落
+- **闭合型的类型前提闸**（`_STORY_REQUIRED_TYPES` 里的 `done`、`_CONVERSATION_REQUIRED_TYPES` 里的 `deliver`）：闭合型在**禁直发闸**就被拦下 ⇒ 这两条闸对闭合型**不可达**（保留给仍可直发的动作类型：`task`/`feedback`/`reply` 走 story 闸，`feedback`/`reply` 走会话闸）。旧用例（`tests/test_a2a_protocol_guards.py`、`tests/test_summary_turn.py`）已按新契约改写 —— 不再把闭合型钉在「补 story/会话」这条结构上走不通的路上。
 
 > 判据的替代关系：回投判据回答「第二条腿该不该发」；单一写者把第二条腿**去掉**，问题消失。
 
@@ -122,7 +123,64 @@ python -m pytest tests/test_flute_closure_discipline.py tests/test_flute_story_a
 
 ## 六、落地顺序
 
-1. 收尾单一写者 ＋ 禁直发闭合型（先拿住「不双写」）
-2. 幂等键（拿住「可重投」）
-3. 提问-作答原语（挂起/恢复）
+1. 收尾单一写者 ＋ 禁直发闭合型（先拿住「不双写」）—— **本轮已落地**（见 §七）
+2. 幂等键（拿住「可重投」）—— **本轮已落地**（见 §七）
+3. 提问-作答原语（挂起/恢复）—— **本轮落「异步待答形态」**（见 §七末）；回合内挂起/恢复见后续卡
 4. 摘除旧判据（兼容窗口结束）
+
+---
+
+## 七、落地进展 · What ships in this repo now
+
+实现位置（本仓）：
+
+- 状态与判据：`src/shepherd/flute_closure.py`（声明表 / 待答面 / 未闭合可见面 / 幂等键 / 单一写者）
+- 模型入口：`src/shepherd/tools/declare_closure.py`（工具 `declare_closure`，登记在 `src/shepherd/core/loop.py`）
+- 禁直发：`src/shepherd/tools/send_message.py` 的 `_send_flute`（闸取真源 `flute_closure.DIRECT_SEND_TYPES`）
+- 回合边界写者：`src/shepherd/gateway/run_feishu.py` 的 `_finalize_flute_round`（在 `process()` 返回后调一次）
+- 投递透传：`src/shepherd/gateway/delivery.py` 的 `platform_payload`（能力探测后透传，适配器不支持 ⇒ 不传）
+- 适配器：`src/shepherd/plugins/platforms/flute/adapter.py` 的 `send_message(platform_payload=…)`（**声明路径：不推断**）
+
+对照设计（§三）逐条：
+
+| 设计条目 | 落地证据 |
+|---|---|
+| 3.1 收尾走框架投递（单一写者） | `_finalize_flute_round` → 投递引擎 → 适配器声明路径；回合末文本回投对 A2A 已由 `_flute_reply_disposition` 无条件抑制 ⇒ A2A 回合末只有这一个写者 |
+| 3.2 声明制 | `declare_closure` 工具（`deliver` / `answer`；`done` 按别名归一）；同目标**最后一次为准**；**无声明 ⇒ 不出站**且进未闭合可见面 |
+| 3.3 闭合型只能声明 | `_send_flute` 对 `deliver` / `done` / `answer` **本地拒绝**并返回正确姿势（含 `query→answer` 这条旧路） |
+| 3.4 幂等键 | `stable_msg_id(会话, 类型, 正文)` ⇒ 出站信封带 `msg_id`（协议侧 `idempotency_key`），**跨重试稳定** |
+| 3.5 提问-作答（本轮） | **异步待答形态**：`feedback` 发出 ⇒ 标「待答」并可见（可查 ＋ 注入下一轮上下文）；对端 `reply` 到达 ⇒ 解除，本回合继续处理。**回合内挂起/恢复（阻塞等 reply）见后续卡** |
+| 3.6 摘除清单 | **保留但冻结**：适配器的「入站类型推断」与旧回投判据一行未加、一行未改（守门用例见下） |
+
+可见面（可查 ＋ 注入）：`flute_closure.visible_surface()`（待答 / 未闭合两张表）＋
+适配器 `closure_notice()`（入站解析时一行注入，同一份可见面只注入一次）。
+
+**禁直发的次序**（本轮定稿）：闭合型闸在**归一化之后、任何状态改动之前** ——
+`query→answer` 这条旧路产出的也是收尾，同样走到本闸；拒绝时**一行状态都不改**
+（不生成 conv、不落锚点）。因此「缺 story_id / conversation_id」这两条既有闸对闭合型
+**不可达**：正确姿势是 `declare_closure`，不是去补一条结构上走不通的前提（见 §3.6）。
+
+**本轮不做**（有意为之，见后续卡）：回合内挂起/恢复（阻塞等 `reply`，带预算与降级）、
+出站类型推断的**摘除**（兼容窗口未结束，冻结不等于已删）。
+
+---
+
+## 八、验证方式（本轮实现）
+
+```
+python -m pytest tests/test_flute_delivery_ownership.py tests/test_flute_closure_discipline.py \
+                 tests/test_flute_story_anchor.py tests/test_flow_bound_story_no_reask.py -q
+```
+
+`tests/test_flute_delivery_ownership.py` 逐条对应 §五 的新增用例：
+单一写者（同回合每会话恰好一条）、声明制（有/无/多次）、禁直发闭合型（三种类型 + 旧
+`query→answer` 路）、幂等键同键重投、待答面（feedback ⇒ 可见；reply ⇒ 解除）、
+端到端协议事实透传（真投递引擎 + 真适配器）与能力回落（适配器不认识 `platform_payload`）。
+
+**既有用例（按新契约改写，非静默丢弃）**：`tests/test_a2a_protocol_guards.py`（`done`
+从 story 闸移出、会话闸改用仍可直发的 `reply`，并新增「闭合型在最前面被拒」三条）、
+`tests/test_summary_turn.py`（409 归因改用 `reply`）、`tests/test_flute_plugin_boundary.py`
+（回合边界的真函数体并入受控命名空间）。投递归属的**进程级状态**由
+`tests/conftest.py` 的 autouse 夹具逐条清空（跨用例不串味 —— 否则一个用例发出的
+`feedback` 会把 `[flute-closure]` 注入行漏进别的用例的入站正文）。
+

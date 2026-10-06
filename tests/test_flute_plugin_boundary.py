@@ -203,17 +203,25 @@ def test_backward_compat_reexport_points_at_the_same_class():
 def _flute_handler_namespace(deliver_results, process_results):
     """把 ``run_feishu.py`` 里的**真函数体**取出来，配一个可控的命名空间跑。"""
     tree = ast.parse(RUN_FEISHU.read_text(encoding="utf-8"))
-    wanted = {"_flute_reply_disposition", "_on_flute_message"}
+    # 收尾单一写者（投递归属 §3.1/§3.2）：`_on_flute_message` 在**回合开始**调
+    # `flute_closure.begin_round()`、在**回合边界**调 `_finalize_flute_round(...)`。
+    # 第三个函数是真函数体 —— 一并取出来跑（本组用例的靶子是回话日志，但它与
+    # 回合边界在同一段处理里，取真身才能证明「日志是在真流程里产出的」）。
+    wanted = {"_flute_reply_disposition", "_on_flute_message", "_finalize_flute_round"}
     nodes = [
         n
         for n in ast.walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted
     ]
-    assert len(nodes) == 2, "牧笛处理函数在 run_feishu.py 里不见了（删掉 ≠ 修好）"
+    assert len(nodes) == 3, "牧笛处理函数在 run_feishu.py 里不见了（删掉 ≠ 修好）"
 
     seen_raw: list[dict] = []
     seen_deliver: list[dict] = []
     run_async_calls: list[dict] = []
+
+    # 投递归属：真模块（`begin_round` / 可见面是进程级状态）——回合边界写者本身
+    # 也是真身（声明为空 ⇒ 它一条都不写，不会给本组用例多造投递调用）。
+    from shepherd import flute_closure
 
     ns: dict = {
         "time": time,
@@ -222,6 +230,7 @@ def _flute_handler_namespace(deliver_results, process_results):
         "KIND_RESPONSE": "response",
         "_profile_config": {"runtime": {"gateway_timeout": 300}},
         "_last_activity": 0.0,
+        "flute_closure": flute_closure,
     }
 
     class _Gateway:

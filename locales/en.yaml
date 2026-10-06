@@ -157,6 +157,7 @@ tool:
     list_flute_agents: "list_flute_agents"
     cron: "cron"
     write_signal: "write_signal"
+    declare_closure: "declare_closure"
   label_plain:                           # icon-free labels (approval tools) · 无图标 label（审批工具用）
     story_delete: "delete"
     story_archive: "archive"
@@ -188,6 +189,7 @@ tool:
     # later-registered tools (action-level preview) · 后加工具的动作级预览
     list_flute_agents: "list agents"
     write_signal: "write {signal_type}"
+    declare_closure: "declare {closure_type}"
     cron:                            # multi-action tool · 单工具多动作（按 args[action] 分支）
       list: "list jobs"
       show: "show {job_id}"

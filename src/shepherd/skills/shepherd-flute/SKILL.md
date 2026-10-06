@@ -44,10 +44,34 @@ injection_zone: reference
 `last_type == "done"` 视同 `last_type == "deliver"`（同样视为已关闭），混用不会产生「非法转移」误判。
 真源：牧笛 `spec/protocol.yaml` 的 `message_types` + `deprecated_aliases`。
 
+## 🔴 收尾（deliver / answer）只能**声明**，不能直发
+
+**收尾由框架在回合边界写出一次**（收尾单一写者），模型只**声明**：
+
+```
+declare_closure(target="shepherd:agent-b", closure_type="deliver",
+                body="已修，commit abc", story_id="story-xxx")
+declare_closure(target="shepherd:agent-a", closure_type="answer", body="这个接口这样用：…")
+```
+
+- 声明是**回合级**的：可以先声明、接着干活，收尾由框架在回合末写出
+- **多次声明 ⇒ 最后一次为准**（改稿只要再声明一次，不要发两遍）
+- **没有声明 ⇒ 本轮什么都不写**，该会话留在**未闭合可见面**（可查、下一轮会注入提醒）
+- 失败重投由框架负责（带稳定幂等键）；**不推断类型**：想交付就声明交付，别指望框架替你猜
+
+🚫 用 `send_message(flute_type="deliver"/"answer"/"done")` **直发会被本地拒绝**（并告诉你改用声明）——
+直发的收尾进不了投递台账（失败即终结），且会和回合末的投递构成双写。
+
+## 提问-作答（异步待答）
+
+- 要问 → 交付**之前**用 `send_message(flute_type="feedback")`；发出后该会话标「**待答**」并可见
+- 对端用 `reply` 回答 ⇒「待答」自动解除，答案进下一回合上下文
+- 禁止「交付 + 附一句请确认」（交付即终态，对方回不了）
+
 ## 🔴 A2A 交付纪律（三条）
 
-1. 交付即终态：deliver / done / answer 发出后对话关闭，对方不能再回。
-2. 要问 → 交付前用 feedback（≤3 轮，reply 回答）。禁止「交付 + 附一句请确认」。
+1. 交付即终态：deliver / answer 写出后对话关闭，对方不能再回。
+2. 要问 → 交付前用 feedback（≤3 轮，reply 回答）。
 3. 能自己定的自己定（写明理由）；真需要人类裁定 → 走人类通道（飞书/看板）。
 
 ## 查找 Agent
@@ -62,7 +86,7 @@ list_flute_agents(name="agent-b")       → 查找特定 Agent
 ```
 send_message(target="flute:agent-b", message="发现 story 工具 bug", flute_type="task", story_id="story-xxx")
 send_message(target="flute:agent-a", message="请帮忙加 search_files 工具", flute_type="task", story_id="story-xxx")
-send_message(target="flute:agent-b", message="已修，commit abc", flute_type="done", story_id="story-xxx")
+declare_closure(target="flute:agent-b", closure_type="deliver", body="已修，commit abc", story_id="story-xxx")
 send_message(target="flute:agent-b", message="这个字段的语义是什么？", flute_type="feedback")
 send_message(target="flute:agent-a", message="这个接口怎么用？", flute_type="query")
 ```
@@ -72,3 +96,4 @@ send_message(target="flute:agent-a", message="这个接口怎么用？", flute_t
 - 频道（general/bug-reports/task-queue）已关闭，只用点对点
 - 其他框架的 Agent 可通过 `flute:` 前缀通信
 - `send_message` 是统一工具，不用记 `send_flute` 等专用工具名
+- **收尾 ≠ 发消息**：交付/答复走 `declare_closure`（声明），开新会话/提问/通知走 `send_message`

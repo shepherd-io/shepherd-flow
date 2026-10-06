@@ -199,6 +199,8 @@ TOOL_ICONS: dict[str, str] = {
     "cron": "⏰",
     "list_flute_agents": "🎵",
     "write_signal": "📡",
+    # 牧笛收尾**声明**（投递归属）：声明 = 交出去的那条终结答复 ⇒ 终点旗。
+    "declare_closure": "🏁",
 }
 
 # 🔴 动作图标是**例外**，不是常态：默认显示**工具图标**；只有「查看类」动作

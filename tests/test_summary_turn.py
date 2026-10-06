@@ -975,6 +975,11 @@ class TestRefusalIsFailure:
         monkeypatch.setattr(SEND, "_authority_refusal", lambda *a, **kw: "")
         monkeypatch.setattr(SEND, "_get_or_create_conv_id", lambda *a, **kw: "conv-x")
         monkeypatch.setattr(SEND, "bridge_to_feishu", lambda *a, **kw: None)
+        # 投递归属（设计 §3.3）：闭合型（deliver/answer/done）已**不可直发** ⇒
+        # 本组用例改用仍可直发的类型打到真出口。把与「被拒即失败」判定无关的两把闸
+        # 钉成放行，免得**别的用例**留下的进程级状态（入站类型 / 来源、锚点）把结果搅了。
+        monkeypatch.setattr(SEND, "_a2a_intermediate_refusal", lambda *a, **kw: "")
+        monkeypatch.setattr(SEND, "get_origin", lambda: "")
 
         if outcome == "ok":
             class _Resp:
@@ -1002,13 +1007,19 @@ class TestRefusalIsFailure:
         monkeypatch.setattr(SEND.urllib.request, "urlopen", _refuse)
 
     async def test_a_409_refusal_returns_a_failure_not_a_success(self, monkeypatch):
-        """🔴 对端 409（状态机拒绝）⇒ 返回**失败原文**；**不得**出现「已发送」。"""
+        """🔴 对端 409（状态机拒绝）⇒ 返回**失败原文**；**不得**出现「已发送」。
+
+        ⚠️ 机制变更（投递归属 §3.3）：原用 `answer`（闭合型）打这条真出口；闭合型
+        现在**不可直发**（在本地就被拦，根本到不了对端）。改用语义等价、仍可直发的
+        会话内类型 `reply`（同属 ``_CONVERSATION_REQUIRED_TYPES``）——409 的归因
+        逻辑与类型无关，本用例的靶子是**返回语义**。
+        """
         import importlib
 
         SEND = importlib.import_module("shepherd.tools.send_message")
 
         self._patch_egress(monkeypatch, outcome="refused")
-        out = await SEND._send_flute("peer-a", "正文", "answer", "")
+        out = await SEND._send_flute("peer-a", "正文", "reply", "story-1")
 
         assert "❌" in out, f"被拒必须是失败语义（❌）: {out!r}"
         assert "conversation closed" in out, "对端的拒绝原因必须原样带回来（可归因）"

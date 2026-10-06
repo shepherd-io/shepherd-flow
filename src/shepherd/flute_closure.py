@@ -1,0 +1,409 @@
+"""牧笛「投递归属」· 框架侧实现 —— Flute closure ownership (framework side).
+
+**真源**：牧笛仓库 `docs/protocol.md` §七·六「投递归属」+ `docs/delivery-reliability.md` F8。
+Design: docs/design/flute-adapter.md（本仓适配器侧实现，§3.1–§3.5）。
+
+一句话：**收尾由框架写一次，模型只声明。**
+
+本模块只管四件事（与设计 §3.1–§3.4 一一对应）：
+
+  1. **收尾单一写者** —— 回合边界把本轮声明各投**一次**
+     （:func:`write_declared_closures`，走本仓投递管线）。
+  2. **声明制** —— 模型只声明（:func:`declare_closure`）；**最后一次为准**；
+     无声明 ⇒ **什么都不写** 且该会话留在**未闭合可见面**（:func:`visible_surface`）。
+     🚫 **不得从入站类型推断收尾类型** —— 本模块里没有任何读入站类型的代码。
+  3. **禁直发闭合型** —— 闭合型清单 :data:`DIRECT_SEND_TYPES` 由**工具层**引用，
+     直发一律**本地拒绝**并返回正确姿势（见 ``tools/send_message``）。
+  4. **幂等键** —— :func:`stable_msg_id` 由 `会话 ＋ 收尾类型 ＋ 正文` 派生，
+     **跨重试稳定**（不是每次新生成）；服务端同键只处理一次 ⇒ 重投永远安全
+     （协议侧字段名 `msg_id`，`spec/protocol.yaml` 的 `idempotency_key`）。
+
+提问-作答（本轮做**异步待答形态**）：`feedback` 发出 ⇒ :func:`note_awaiting`
+（会话标「待答」并可见）；对端 `reply` 到达 ⇒ :func:`clear_awaiting`（下一回合继续）。
+**挂起 / 恢复同一回合**式（回合内阻塞等 `reply`）见**后续卡**，本模块不实现。
+
+⚠️ 状态是**进程内、回合级**的：一轮 = 一条入站消息被网关处理的那一段
+（flute 入站回调串行 ⇒ 同一进程内回合不重叠，锁只用于自保）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+from typing import Any, Awaitable, Callable, Optional
+
+# ══════════════════════════════════════════════════════════════════════
+# 类型口径 · Type vocabulary（**唯一一处**，工具层与适配器都从这里读）
+# ══════════════════════════════════════════════════════════════════════
+
+#: 可声明的**收尾类型**（设计 §3.2：声明内容 = 目标会话 ＋ 收尾类型 ＋ 正文）。
+CLOSURE_TYPES: tuple[str, ...] = ("deliver", "answer")
+
+#: 收尾类型的废弃别名（协议侧：`done` 是 `deliver` 的 deprecated 别名，等价）。
+CLOSURE_ALIASES: dict[str, str] = {"done": "deliver"}
+
+#: 🚫 **禁直发**清单（设计 §3.3：对**任何**会话直发都被本地拒绝）。
+#: 与 :data:`CLOSURE_TYPES` 的差别：这里含别名，因为「直发 `done`」同样是直发收尾。
+DIRECT_SEND_TYPES: tuple[str, ...] = ("deliver", "done", "answer")
+
+#: 对端**欠回话**的入站类型（= 本方这一轮**欠一条收尾**）· Types that open a round.
+#: 与 ``tools/send_message._REQUIRED_REPLY_TYPES`` 同口径：这些类型进来 = 对端在等我们。
+ROUND_OPENING_TYPES: tuple[str, ...] = ("task", "request", "feedback", "reply")
+
+# ══════════════════════════════════════════════════════════════════════
+# 状态 · Round-scoped + cross-round state
+# ══════════════════════════════════════════════════════════════════════
+# 回合级（`begin_round` 清空 / `finalize_round` 结算）：
+#   _declarations  本轮声明（target → 最后一次声明）
+#   _round_open    本轮「对端欠回话」的目标（未闭合面的候选）
+#   _written       本轮**已写出**收尾的目标
+# 跨回合（直到被解决）：
+#   _awaiting      「待答」：feedback 已发出，等对端 reply
+#   _unclosed      「未闭合」：本回合没写出任何收尾 ⇒ 留在可见面上
+_LOCK = threading.RLock()
+_declarations: dict[str, dict] = {}
+_round_open: dict[str, dict] = {}
+_written: set[str] = set()
+_awaiting: dict[str, dict] = {}
+_unclosed: dict[str, dict] = {}
+
+
+def _now() -> float:
+    """时钟（只用于留痕/可见面排序，**不参与幂等键** —— 键必须跨重试稳定）。"""
+    return time.time()
+
+
+def _clean(value: Any) -> str:
+    return str(value or "").strip()
+
+
+# ── 回合边界 · Round boundary ─────────────────────────────────────────
+
+def begin_round() -> None:
+    """回合开始：清掉**回合级**状态（跨回合状态保留）· Start a round.
+
+    位置必须在**模型开始干活之前**（网关在 ``process()`` 之前调用）：
+    上一轮崩在半路时留下的声明绝不该被本轮当成自己的 —— 那是「张冠李戴地
+    替上一轮写收尾」，正是本模块要治的静默错配。
+    """
+    with _LOCK:
+        _declarations.clear()
+        _round_open.clear()
+        _written.clear()
+
+
+def note_open(target: str, *, conversation_id: str = "") -> None:
+    """记「本轮对端在等我们」（未闭合面的候选）· Mark a round-opening peer.
+
+    只对 :data:`ROUND_OPENING_TYPES` 的入站调用（网关侧判类型）——
+    `chat` / `answer` / `deliver` 之类的通知不欠回话，不该被记成未闭合。
+    """
+    target = _clean(target)
+    if not target:
+        return
+    with _LOCK:
+        _round_open[target] = {
+            "target": target,
+            "conversation_id": _clean(conversation_id),
+            "since": _now(),
+        }
+
+
+def finalize_round() -> dict:
+    """回合结算：算出**未闭合**面，清掉回合级状态 · Settle the round.
+
+    未闭合 = 「本轮对端欠回话」− 「本轮写出了收尾」− 「本轮转成了待答」。
+
+    Returns:
+        ``{"written": [...], "awaiting": [...], "unclosed": [...]}`` —— 目标串列表。
+    """
+    with _LOCK:
+        written = sorted(_written)
+        awaiting = sorted(_awaiting)
+        unclosed_targets = sorted(
+            t for t in _round_open if t not in _written and t not in _awaiting
+        )
+        for target in unclosed_targets:
+            entry = dict(_round_open[target])
+            entry["reason"] = "no-declaration"
+            _unclosed.setdefault(target, entry)
+        # 已写出 / 已转待答 ⇒ 从未闭合面撤下（可见面必须跟着事实走）
+        for target in list(_unclosed):
+            if target in _written or target in _awaiting:
+                _unclosed.pop(target, None)
+        _round_open.clear()
+        _written.clear()
+        return {"written": written, "awaiting": awaiting, "unclosed": unclosed_targets}
+
+
+# ── 声明 · Declarations ───────────────────────────────────────────────
+
+def normalize_closure_type(closure_type: str) -> str:
+    """归一收尾类型（`done` → `deliver`）；**不是收尾类型 ⇒ 空串**。
+
+    只归一**收尾类型**：把一个 `chat` 传进来不是「归一成某个收尾」，
+    而是「这不是收尾」⇒ 空串（不许猜、不许回落）。
+    """
+    value = _clean(closure_type)
+    value = CLOSURE_ALIASES.get(value, value)
+    return value if value in CLOSURE_TYPES else ""
+
+
+def conversation_for(target: str) -> str:
+    """该目标当前的活跃会话 id · Active conversation id for *target*.
+
+    **唯一真源** = ``tools/send_message._conversation_by_target``（适配器入站置位、
+    工具只读）。本模块**不另存一份**会话表 —— 两份必然发散（一份过期一份没过期
+    ⇒ 收尾到底落哪个会话说不清）。懒导入避免 tools ↔ 本模块的导入环。
+    """
+    try:
+        from shepherd.tools.send_message import _conversation_by_target
+
+        return _clean(_conversation_by_target.get(_clean(target), ""))
+    except Exception:  # noqa: BLE001 - 会话表读不到 ⇒ 空串（由服务端判，不猜）
+        return ""
+
+
+def stable_msg_id(conversation_id: str, closure_type: str, body: str) -> str:
+    """出站幂等键 —— **跨重试稳定** · Stable idempotency key for one egress.
+
+    派生自 `会话 ＋ 收尾类型 ＋ 正文`（三者都是这次交付的**事实**，不含时钟/随机）
+    ⇒ 同一份交付重投多少次都是**同一把键**，服务端据此只处理一次
+    （不重复落库 / 不重复投递 / 不重复推进状态）。
+    """
+    seed = "\x1f".join((_clean(conversation_id), _clean(closure_type), str(body or "")))
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    return f"msg-{digest[:32]}"
+
+
+def declare_closure(
+    *,
+    target: str,
+    closure_type: str,
+    body: str,
+    conversation_id: str = "",
+    story_id: str = "",
+) -> dict:
+    """登记一条收尾声明（**不发送**）· Record a closure declaration.
+
+    Args:
+        target: 目标会话（对端 agent_id）。
+        closure_type: 收尾类型 —— :data:`CLOSURE_TYPES`（`done` 按别名归一）。
+        body: 正文。
+        conversation_id: 显式会话；缺省取 :func:`conversation_for`（活跃会话）。
+        story_id: 可选脉络锚点。
+
+    Returns:
+        登记下来的声明记录（含派生的 :func:`stable_msg_id`）。
+
+    Raises:
+        ValueError: 目标/正文为空，或类型**不是收尾类型** —— 调用方（工具层）
+            据此把**正确姿势**还给模型；静默忽略会让模型以为已经声明成功。
+    """
+    target = _clean(target)
+    body = str(body or "")
+    if not target:
+        raise ValueError("target 不能为空（收尾要有目标会话）")
+    if not body.strip():
+        raise ValueError("body 不能为空（收尾要有正文）")
+    canonical = normalize_closure_type(closure_type)
+    if not canonical:
+        raise ValueError(
+            f"`{_clean(closure_type)}` 不是收尾类型（只有 "
+            f"{' / '.join(CLOSURE_TYPES)} 可声明；`done` 是 `deliver` 的别名）。"
+            "其余类型（task / request / query / feedback / reply / chat）是**动作**，仍走 send_message 直发。"
+        )
+    conv = _clean(conversation_id) or conversation_for(target)
+    with _LOCK:
+        previous = _declarations.get(target)
+        count = int(previous.get("declarations", 0)) + 1 if previous else 1
+        record = {
+            "target": target,
+            "closure_type": canonical,
+            "body": body,
+            "conversation_id": conv,
+            "story_id": _clean(story_id),
+            "msg_id": stable_msg_id(conv, canonical, body),
+            "declarations": count,
+            "since": _now(),
+        }
+        _declarations[target] = record
+        return dict(record)
+
+
+def pending_declarations() -> list[dict]:
+    """本轮待写出的声明（**每目标至多一条**）· Current declarations, last-wins."""
+    with _LOCK:
+        return [dict(rec) for rec in _declarations.values()]
+
+
+def consume_declarations() -> list[dict]:
+    """取走本轮全部声明（并清空）· Consume the round's declarations."""
+    with _LOCK:
+        records = [dict(rec) for rec in _declarations.values()]
+        _declarations.clear()
+        return records
+
+
+def mark_written(target: str) -> None:
+    """标记「收尾已写出」⇒ 该会话**闭合**（未闭合面撤下、待答清除）· Closed."""
+    target = _clean(target)
+    if not target:
+        return
+    with _LOCK:
+        _written.add(target)
+        _unclosed.pop(target, None)
+        _awaiting.pop(target, None)
+
+
+# ── 待答（提问-作答 · 异步待答形态）· Awaiting a reply ────────────────
+
+def note_awaiting(
+    target: str, *, conversation_id: str = "", story_id: str = ""
+) -> None:
+    """`feedback` 已发出 ⇒ 该会话标「**待答**」并可见 · Waiting for the peer's reply."""
+    target = _clean(target)
+    if not target:
+        return
+    with _LOCK:
+        _awaiting[target] = {
+            "target": target,
+            "conversation_id": _clean(conversation_id),
+            "story_id": _clean(story_id),
+            "since": _now(),
+        }
+        _unclosed.pop(target, None)
+
+
+def clear_awaiting(target: str) -> bool:
+    """对端 `reply` 到达 ⇒ 解除「待答」（下一回合继续）· The reply arrived.
+
+    Returns: 是否真的清掉了一条（``False`` = 本来就不在等 —— 只留痕，不报错）。
+    """
+    target = _clean(target)
+    if not target:
+        return False
+    with _LOCK:
+        return _awaiting.pop(target, None) is not None
+
+
+def awaiting_sessions() -> list[dict]:
+    """当前「待答」清单（可查）· Sessions waiting for a reply."""
+    with _LOCK:
+        return [dict(rec) for rec in _awaiting.values()]
+
+
+def unclosed_sessions() -> list[dict]:
+    """当前「未闭合」清单（可查）· Sessions left visible without a closure."""
+    with _LOCK:
+        return [dict(rec) for rec in _unclosed.values()]
+
+
+# ── 收尾单一写者 · The single writer at the round boundary ───────────
+
+def _result_ok(result: Any) -> tuple[bool, str]:
+    """把投递结果归一成 ``(是否成功, 错误)``（``SendResult`` / 列表 / ``bool``）."""
+    if isinstance(result, bool):
+        return result, ""
+    if isinstance(result, (list, tuple)):
+        if not result:
+            return False, "no delivery result"
+        oks = [bool(getattr(r, "success", False)) for r in result]
+        error = next(
+            (str(getattr(r, "error", "") or "") for r in result
+             if not getattr(r, "success", False)),
+            "",
+        )
+        return all(oks), error
+    if result is None:
+        return False, "no delivery result"
+    return bool(getattr(result, "success", False)), str(getattr(result, "error", "") or "")
+
+
+async def write_declared_closures(
+    deliver: Callable[[dict], Awaitable[Any]],
+) -> list[dict]:
+    """回合边界**唯一写者**：把本轮声明各投**一次** · The single closure writer.
+
+    规则（设计 §3.1 / §3.2 / §3.4）：
+
+      - **每目标至多一条**（声明表同键覆盖 = 最后一次为准 ⇒ 结构上不可能双写）
+      - **没有声明 ⇒ 一条都不发**（不做任何推断、不留兜底）
+      - **失败即失败**：投递没成功就**不标已写** ⇒ 会话留在未闭合可见面，
+        下一轮可重投；重投带**同一把** ``msg_id``，服务端只处理一次
+      - 投递走**调用方注入**的出口（网关侧 = 本仓投递引擎）—— 本模块不自己开第二
+        条出站路径（否则署名 / 登记 / 重试三件事必然漏一处）
+
+    Args:
+        deliver: 异步出口 ``deliver(record) -> SendResult | list[SendResult] | bool``。
+
+    Returns:
+        每目标一条结果 ``{...声明, ok, error}``（供留痕与测试断言）。
+    """
+    outcomes: list[dict] = []
+    for record in consume_declarations():
+        try:
+            result = await deliver(record)
+            ok, error = _result_ok(result)
+        except Exception as exc:  # noqa: BLE001 - 单条投递炸了不影响其余
+            ok, error = False, f"{type(exc).__name__}: {exc}"
+        if ok:
+            mark_written(record["target"])
+            print(
+                f"[flute-closure] 收尾已写出 type={record['closure_type']} "
+                f"→ {record['target']} msg_id={record['msg_id']} "
+                f"conv={record['conversation_id'] or '-'}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[flute-closure] ⛔ 收尾写出失败（**不标已写**，会话仍未闭合）"
+                f" type={record['closure_type']} → {record['target']} "
+                f"msg_id={record['msg_id']}: {error or 'delivery failed'}",
+                flush=True,
+            )
+        outcomes.append({**record, "ok": ok, "error": error})
+    return outcomes
+
+
+# ── 可见面 · The visible surface ──────────────────────────────────────
+
+def visible_surface() -> dict:
+    """未闭合可见面：**可查**（状态页 / 排查 / 测试）· Queryable surface."""
+    return {
+        "awaiting": awaiting_sessions(),
+        "unclosed": unclosed_sessions(),
+    }
+
+
+def surface_notice() -> str:
+    """注入下一轮上下文的**一行**（无事 ⇒ 空串，零 token 成本）· Context notice.
+
+    与适配器的协商注入同一形态：异常态才给一行，正常态是空串。
+    机器可读格式（与 ``_local_injection_line`` 一致）—— 故不进 locales。
+    """
+    surface = visible_surface()
+    parts: list[str] = []
+    if surface["awaiting"]:
+        parts.append("待答=" + ",".join(r["target"] for r in surface["awaiting"]))
+    if surface["unclosed"]:
+        parts.append("未闭合=" + ",".join(r["target"] for r in surface["unclosed"]))
+    if not parts:
+        return ""
+    return (
+        "[flute-closure] "
+        + " · ".join(parts)
+        + " ⇒ 收尾（deliver/answer）用 declare_closure 声明，框架在回合边界写一次；"
+        "不声明 ⇒ 本轮不写"
+    )
+
+
+def reset_state() -> None:
+    """清空全部状态（**测试用**；生产路径只有回合级清空）· Test hook."""
+    with _LOCK:
+        _declarations.clear()
+        _round_open.clear()
+        _written.clear()
+        _awaiting.clear()
+        _unclosed.clear()

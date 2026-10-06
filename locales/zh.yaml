@@ -146,6 +146,7 @@ tool:
     list_flute_agents: "牧笛"
     cron: "定时"
     write_signal: "共享信号"
+    declare_closure: "声明收尾"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
     story_delete: "需求"
     story_archive: "归档需求"
@@ -180,6 +181,7 @@ tool:
     # 后加工具的动作级预览 · later-registered tools (action-level preview)
     list_flute_agents: "查看智能体通讯录"
     write_signal: "写入 {signal_type}"
+    declare_closure: "声明 {closure_type}"
     cron:                            # 单工具多动作（按 args[action] 分支）· multi-action tool
       list: "查看列表"
       show: "查看 {job_id}"

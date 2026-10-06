@@ -495,19 +495,22 @@ async def _deliver_out_async(
     source: Any = None,
     title: str = "",
     card_kind: str = "",
+    platform_payload: Any = None,
 ) -> list:
     """异步版投递入口（调用方已在事件循环里，如 Flute SSE 回包）· Async variant.
 
     ``sender`` 语义同 :func:`_deliver_out`（牧笛回包就是「唤醒段之后才投的那条」，
     身份由调用方从成果里带过来 —— 见 ``core._run_processing_pipeline``）。
     ``source`` / ``title`` / ``card_kind`` 亦同（非本体消息卡片化 · 设计 §L2.9）。
+    ``platform_payload`` = **平台协议事实**（牧笛**收尾声明**路径：类型 / 幂等键 /
+    会话）—— 只透传给接受它的适配器。
     """
     if not chat_id or not text:
         return []
     via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
     return await _DELIVERY_ENGINE.deliver(
         via, chat_id, text, kind=kind, sender=sender, source=source, title=title,
-        card_kind=card_kind,
+        card_kind=card_kind, platform_payload=platform_payload,
     )
 
 
@@ -594,6 +597,11 @@ set_framework_event_sink(
 from shepherd.tools.send_message import (
     set_delivery_sink as set_send_message_delivery_sink,
 )
+
+# ── 牧笛投递归属 · 收尾声明制（设计 docs/design/flute-adapter.md）───────────
+# 网关是**回合边界**的持有者 ⇒ 收尾的**唯一写者**落在这里：模型经 declare_closure
+# 声明，本文件在 `process()` 返回后把声明**投一次**（走同一投递层）。
+from shepherd import flute_closure
 
 
 async def _tool_feishu_delivery(chat_id: str, text: str):
@@ -4490,6 +4498,73 @@ def _flute_reply_disposition(
     return False, ""
 
 
+async def _finalize_flute_round(flute_adapter, inbound_msg) -> None:
+    """牧笛回合边界：把本轮声明的收尾**写出一次**（收尾单一写者）· Round boundary.
+
+    设计：``docs/design/flute-adapter.md`` §3.1（收尾走框架投递）/ §3.2（声明制）/
+    §3.4（幂等键）。三条判据：
+
+      ① **有声明 ⇒ 投一次**（同一投递层：重试 / 留痕 / 回落与人类渠道一致）
+      ② **没有声明 ⇒ 一条都不发** —— 该会话留在**未闭合可见面**（可查 ＋ 注入下一轮
+         上下文）；「宁可不发，不猜类型」
+      ③ **失败即失败** —— 投递没成功就不算写出（会话仍未闭合，下一轮可重投；重投带
+         **同一把** ``msg_id``，服务端只处理一次）
+
+    ⚠️ 回合末的**文本回投**对 A2A 角度已由 :func:`_flute_reply_disposition` 无条件
+    抑制（没有人类在等回合末文本）⇒ 本函数是 A2A 回合末**唯一**的写者。
+    """
+    payload = inbound_msg.raw_payload or {}
+    peer = str(inbound_msg.user_id or "")
+    if not peer:
+        return
+    conv = str(payload.get("conversation_id") or "")
+    msg_type = str(payload.get("type") or payload.get("msg_type") or "")
+    # 「对端欠回话」⇒ 本轮**欠一条收尾**（未闭合面的候选）。通知类（chat/answer/
+    # deliver）不欠回话 ⇒ 不进面（否则可见面会被无关噪声灌满）。
+    if msg_type in flute_closure.ROUND_OPENING_TYPES:
+        flute_closure.note_open(peer, conversation_id=conv)
+
+    async def _deliver(record: dict):
+        """声明 ⇒ 投递（**协议事实透传**：类型 / 幂等键 / 会话 / 脉络锚点）."""
+        return await _deliver_out_async(
+            record["target"],
+            record["body"],
+            kind=KIND_RESPONSE,
+            adapter=flute_adapter,
+            # 唤醒段在 ``process()`` 返回时已结束 ⇒ 本条无署名（``""`` 不是 None：
+            # 不说「取寄存器里还剩着的那份」，那是时序侥幸）。
+            sender="",
+            platform_payload={
+                "msg_type": record["closure_type"],
+                "msg_id": record["msg_id"],
+                "conversation_id": record["conversation_id"],
+                "story_id": record["story_id"],
+            },
+        )
+
+    outcomes = await flute_closure.write_declared_closures(_deliver)
+    report = flute_closure.finalize_round()
+    if not outcomes:
+        print(
+            f"[flute] 回合边界：**无收尾声明 ⇒ 本轮不出站**（会话留在未闭合可见面）"
+            f" peer={peer} type={msg_type or '-'} conv={conv or '-'}",
+            flush=True,
+        )
+    for outcome in outcomes:
+        if not outcome["ok"]:
+            print(
+                f"[flute] ⛔ 收尾未写出（对端**没收到**） "
+                f"type={outcome['closure_type']} → {outcome['target']} "
+                f"msg_id={outcome['msg_id']}: {outcome['error'] or 'delivery failed'}",
+                flush=True,
+            )
+    print(
+        f"[flute] 回合结算 written={report['written'] or '-'} "
+        f"awaiting={report['awaiting'] or '-'} unclosed={report['unclosed'] or '-'}",
+        flush=True,
+    )
+
+
 if _flute_enabled:
     # 组装归**插件工厂**（接口 I1）：网关不再字面量 import 具体适配器、不再逐键
     # 解析本平台配置、不再手工 ``new``。配置按插件清单（``plugin.yaml`` 的
@@ -4530,6 +4605,9 @@ if _flute_enabled:
             _content = f"[story_id: {_story_id}] {_content}"
 
         try:
+            # 🔴 回合开始（投递归属 · 声明制）：清掉**回合级**状态 —— 上一轮崩在半路
+            #    时留下的声明绝不能被本轮当成自己的（那是「张冠李戴地替上一轮写收尾」）。
+            flute_closure.begin_round()
             # Build raw payload that gateway can process
             raw_flute = {
                 "event": {
@@ -4637,6 +4715,11 @@ if _flute_enabled:
                             f"(NOT delivered): {(_err or 'delivery failed')[:200]}",
                             flush=True,
                         )
+
+            # ── 回合边界：收尾**单一写者**（投递归属 · 设计 §3.1/§3.2）────────
+            # 位置在**所有结果处理之后**：本轮的产出要么已经作为**声明**登记，
+            # 要么什么都没写 —— 这里把声明各投**一次**，无论成败都留下可见痕迹。
+            await _finalize_flute_round(flute_adapter, inbound_msg)
         except Exception as e:
             print(f"[flute] Gateway error: {e}", flush=True)
             import traceback

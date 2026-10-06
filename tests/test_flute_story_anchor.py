@@ -330,33 +330,46 @@ async def test_expired_anchor_is_not_attached_to_the_envelope(adapter):
     assert "story_id" not in body, f"过期锚点仍被贴上信封：{body}"
 
 
-async def test_tool_path_inherits_the_anchor_for_a_deliver(monkeypatch):
-    """工具侧（``_send_flute``）与适配器**同一份**锚点：``deliver`` 也继承（带 story 走）。"""
+async def test_tool_path_refuses_a_direct_deliver(monkeypatch):
+    """工具侧（``_send_flute``）**直发闭合型被本地拒绝**（投递归属 §3.3）。
+
+    ⚠️ 机制变更（本卡）：收尾（deliver/answer/done）**不再由模型经工具直发** ——
+    直发的收尾进不了投递台账（失败即终结），且与回合末的文本回投构成双写。
+    本用例钉的是**拒绝面**：有码、有理由、有**正确姿势**，且**一个字都没发出去**。
+    """
     sm.note_story_anchor(PEER, STORY)
     sent: list[dict] = []
-
-    class _Resp:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def read(self):
-            return b'{"message_id": "m-1"}'
-
-    def _urlopen(req, timeout=None):  # noqa: ANN001
-        sent.append(json.loads(req.data.decode("utf-8")))
-        return _Resp()
-
-    monkeypatch.setattr(sm.urllib.request, "urlopen", _urlopen)
-    monkeypatch.setattr(sm, "bridge_to_feishu", lambda *a, **kw: None)
-    monkeypatch.setattr(sm, "_authority_refusal", lambda *a, **kw: "")  # 派发权闸不属本卡
+    monkeypatch.setattr(sm.urllib.request, "urlopen", lambda *a, **kw: sent.append(1))
     sm._conversation_by_target[PEER] = "conv-1"
 
     out = await sm._send_flute(PEER, "交付正文", "deliver", "")
-    assert "msg_id=m-1" in out
-    assert sent[-1]["story_id"] == STORY, "交付（deliver）没带去 story 锚点"
+    assert out.startswith("❌"), f"闭合型直发没有被本地拒绝：{out}"
+    assert "declare_closure" in out, "拒绝必须给出**正确姿势**（引导改用声明）"
+    assert sent == [], "拒绝路径**不得**发出任何东西（本地拒绝 = 一个字都不发）"
+
+
+async def test_the_declared_deliver_carries_the_story_anchor(adapter):
+    """交付（deliver）走**声明路径**时照样带上 story 锚点（锚点继承没有被机制变更加丢）。
+
+    锚点读口只有一处（``tools.send_message.story_anchor``）：声明**没带** story_id 时，
+    适配器在**声明路径**上同样回落到它 ⇒ 「交付绑回同一条脉络」的不变量保持。
+    """
+    sm.note_story_anchor(PEER, STORY)
+    adapter.captured.clear()  # type: ignore[attr-defined]
+    await adapter.send_message(
+        PEER,
+        "交付正文",
+        platform_payload={
+            "msg_type": "deliver",
+            "msg_id": "msg-abc",
+            "conversation_id": "conv-1",
+            "story_id": "",
+        },
+    )
+    body = adapter.captured[-1]["body"]  # type: ignore[attr-defined]
+    assert body["msg_type"] == "deliver", "声明路径的类型被改写（不得推断）"
+    assert body["msg_id"] == "msg-abc", "幂等键没有原样带上"
+    assert body["story_id"] == STORY, "交付（deliver）没带去 story 锚点"
 
 
 @pytest.mark.parametrize("msg_type", ["answer", "chat", "query"])

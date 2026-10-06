@@ -115,6 +115,7 @@ from shepherd.gateway.adapter_base import (
     SendResult,
 )
 from shepherd._feishu_bridge import bridge_to_feishu
+from shepherd import flute_closure
 from shepherd.locales import LocaleManager
 
 # ── A2A v4.1 入站类型口径（接收方）────────────────────────────────
@@ -318,6 +319,9 @@ class FluteAdapter(PlatformAdapter):
         self._negotiation_injection: str = ""    # 会话注入行（正常态为空串 → 零成本）
         self._injected_negotiation_signature: str = ""  # 已注入过的差异签名（同一条只注一次）
         self._alerted_negotiation: set = set()   # 同一差异只告警一次，不刷屏
+        # 投递归属 · 未闭合可见面：已注入过的注入行（同一条只注入一次 —— 与
+        # `_injected_negotiation_signature` 同手法）
+        self._injected_closure_signature: str = ""
 
     # ── Story 锚点（真源在 ``tools/send_message``）· Story anchor ──────────
     # 🔴 **不在这里存第二份**：锚点的置位 / TTL / 生命周期清理只有一处真源
@@ -364,6 +368,12 @@ class FluteAdapter(PlatformAdapter):
         _neg_notice = self.negotiation_notice()
         if _neg_notice:
             content = f"{_neg_notice}\n\n{content}"
+        # 投递归属（**未闭合可见面**）：同一形态再注入一行 —— 未闭合 / 待答的会话
+        # 必须被**下一轮的模型看见**（否则「不声明 ⇒ 不写」就成了静默丢失）。
+        # 无事 ⇒ 空串（零 token 成本）；同一条只注入一次。
+        _closure_notice = self.closure_notice()
+        if _closure_notice:
+            content = f"{_closure_notice}\n\n{content}"
         msg_type = raw.get("msg_type", "text")
         created_at = raw.get("created_at", "")
 
@@ -400,48 +410,65 @@ class FluteAdapter(PlatformAdapter):
         )
 
     async def send_message(
-        self, target: str, content: str, msg_type: str = None
+        self,
+        target: str,
+        content: str,
+        msg_type: str | None = None,
+        *,
+        platform_payload: dict | None = None,
     ) -> SendResult:
-        """POST message to flute channel or direct to agent."""
-        # v4.1: Inherit last inbound type, with query→answer enforcement
-        last = self._last_inbound_type or "chat"
-        if last == "query":
-            msg_type = "answer"
-        elif last in _TERMINAL_TYPES:
-            msg_type = "chat"
-        elif last == "request":
-            # request 的回复只能是 feedback / deliver：框架层自动继承时按「交付」闭合
-            # （本管线的响应就是这次需求的产出，含失败）；需要继续澄清的一方由 LLM
-            # 显式指定 flute_type=feedback。
-            msg_type = "deliver"
-            # 🔴 闭合那一刻**留一条可见提示**（交付闭合留痕）。
-            #    「交付即终态」是故意的设计（规避持续来回），但此前**闭合时无任何提示**
-            #    —— 自动继承把 request 的回复改成 deliver 后，对端**再也不能回**；
-            #    若本方其实还想澄清，就成了「提问悬空」（对端按协议回不了）。
-            #    只加留痕，**不得改变 msg_type 的选择行为**。
-            print(
-                "[flute] 已按交付闭合（终态 deliver）· 如需澄清请下轮先用 flute_type=feedback",
-                flush=True,
-            )
-        elif last == "task":
-            # task 是**派单类型**（只能由所有者发出）。入站 task 的**回话**若原样继承
-            # `task`，对端会把「回话」当成「新派单」接力处理 ⇒ 任务链无法闭合（回声），
-            # 且每轮回话都会新开一个会话（conv id 每轮都变 ⇒ 会话风暴）。
-            # 与 request 同一闭合形态：回话按「交付」发出（本管线的响应就是这次派单
-            # 的产出，含失败）；需要继续澄清的一方由 LLM 显式指定 flute_type=feedback。
-            msg_type = "deliver"
-            print(
-                "[flute] 已按交付闭合（终态 deliver）· 如需澄清请下轮先用 flute_type=feedback",
-                flush=True,
-            )
+        """POST message to flute channel or direct to agent.
+
+        ``platform_payload`` = **声明路径**（投递归属 · 设计 §3.1/§3.2）：由**框架**在
+        回合边界写出收尾时给出，携带声明的**事实** —— ``msg_type``（收尾类型）/
+        ``msg_id``（幂等键）/ ``conversation_id`` / ``story_id``。
+        给了它 ⇒ **一律不推断**（类型来自声明的最后一次；本方法**不读入站类型**）。
+        没给 ⇒ 走原有推断路径（**冻结的兼容窗口**，摘除清单见设计 §3.6）。
+        """
+        explicit = platform_payload if isinstance(platform_payload, dict) else None
+        if explicit is not None:
+            msg_type = str(explicit.get("msg_type") or msg_type or "chat")
         else:
-            msg_type = last
+            # v4.1: Inherit last inbound type, with query→answer enforcement
+            last = self._last_inbound_type or "chat"
+            if last == "query":
+                msg_type = "answer"
+            elif last in _TERMINAL_TYPES:
+                msg_type = "chat"
+            elif last == "request":
+                # request 的回复只能是 feedback / deliver：框架层自动继承时按「交付」闭合
+                # （本管线的响应就是这次需求的产出，含失败）；需要继续澄清的一方由 LLM
+                # 显式指定 flute_type=feedback。
+                msg_type = "deliver"
+                # 🔴 闭合那一刻**留一条可见提示**（交付闭合留痕）。
+                #    「交付即终态」是故意的设计（规避持续来回），但此前**闭合时无任何提示**
+                #    —— 自动继承把 request 的回复改成 deliver 后，对端**再也不能回**；
+                #    若本方其实还想澄清，就成了「提问悬空」（对端按协议回不了）。
+                #    只加留痕，**不得改变 msg_type 的选择行为**。
+                print(
+                    "[flute] 已按交付闭合（终态 deliver）· 如需澄清请下轮先用 flute_type=feedback",
+                    flush=True,
+                )
+            elif last == "task":
+                # task 是**派单类型**（只能由所有者发出）。入站 task 的**回话**若原样继承
+                # `task`，对端会把「回话」当成「新派单」接力处理 ⇒ 任务链无法闭合（回声），
+                # 且每轮回话都会新开一个会话（conv id 每轮都变 ⇒ 会话风暴）。
+                # 与 request 同一闭合形态：回话按「交付」发出（本管线的响应就是这次派单
+                # 的产出，含失败）；需要继续澄清的一方由 LLM 显式指定 flute_type=feedback。
+                msg_type = "deliver"
+                print(
+                    "[flute] 已按交付闭合（终态 deliver）· 如需澄清请下轮先用 flute_type=feedback",
+                    flush=True,
+                )
+            else:
+                msg_type = last
 
         # v4.1: Auto-inherit story_id for task/request/feedback/reply/deliver replies
         # 读口只有一处（`_story_anchor` → `tools.send_message.story_anchor`）：
         # TTL 与生命周期清理都在那里判，适配器不另存一份。
-        story_id = ""
-        if msg_type in _STORY_CARRYING_TYPES:
+        # 声明路径：**声明里带的就是事实**（交付绑回的那条脉络），只在它为空时回落锚点。
+        story_id = str(explicit.get("story_id") or "") if explicit is not None else ""
+        if not story_id and msg_type in _STORY_CARRYING_TYPES:
             # Resolve target to agent_id for story_id lookup
             resolved = self._resolve_target_for_story(target)
             story_id = self._story_anchor(resolved)
@@ -464,13 +491,22 @@ class FluteAdapter(PlatformAdapter):
             "content": content,
             "msg_type": msg_type,
         }
+        if explicit is not None:
+            # 幂等键（设计 §3.4）：**声明给的那把**（由 会话＋类型＋正文 派生，跨重试
+            # 稳定）。框架重投同键 ⇒ 服务端只处理一次（协议侧字段名 = `msg_id`）。
+            _msg_id = str(explicit.get("msg_id") or "")
+            if _msg_id:
+                body["msg_id"] = _msg_id
         if story_id:
             body["story_id"] = story_id
         # v4.1: conversation_id — reuse inbound conv, generate for new task/query.
         # State machine authority lives in Flute; this just carries the key.
+        # 声明路径：声明里的会话就是事实（缺失/为空 ⇒ 才回落本地会话表）。
         from shepherd.tools.send_message import _get_or_create_conv_id
         conv_resolved = self._resolve_target_for_story(target)
-        conversation_id = _get_or_create_conv_id(conv_resolved, msg_type)
+        conversation_id = (
+            str(explicit.get("conversation_id") or "") if explicit is not None else ""
+        ) or _get_or_create_conv_id(conv_resolved, msg_type)
         if conversation_id:
             body["conversation_id"] = conversation_id
         # v2.1: Auto-transmit origin (return-to-origin closed loop).
@@ -491,6 +527,16 @@ class FluteAdapter(PlatformAdapter):
                 async with session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                     if resp.status in (200, 201):
                         result = await resp.json()
+                        # 提问-作答（**异步待答形态** · 设计 §3.5 的本轮形态）：
+                        # `feedback` 已发出 ⇒ 该目标标「待答」并可见；对端 `reply` 到达
+                        # 时由入站侧 clear_awaiting（下一回合继续）。
+                        # 只认**发出成功**（2xx）—— 没发出去就不是「在等」。
+                        if msg_type == "feedback":
+                            flute_closure.note_awaiting(
+                                conv_resolved,
+                                conversation_id=conversation_id,
+                                story_id=story_id,
+                            )
                         # v3.1 → v3.2: Bridge outbound to own Feishu (shared module)
                         bridge_to_feishu(body, target, msg_type, direction="outbound")
                         return SendResult(
@@ -970,6 +1016,14 @@ class FluteAdapter(PlatformAdapter):
                 from shepherd.tools.send_message import _inbound_type_by_sender
                 _inbound_type_by_sender[sender] = msg_type
 
+                # 提问-作答（异步待答形态）：对端 `reply` 到达 ⇒ **解除「待答」**
+                # （该会话不再挂在等待面上；本回合就是它的续回合 —— 照常进上下文）。
+                if msg_type == "reply" and flute_closure.clear_awaiting(sender):
+                    print(
+                        f"[flute] 待答已解除（收到 reply）· target={sender}",
+                        flush=True,
+                    )
+
                 # v2.1: Track origin from inbound for auto-transmit (return-to-origin).
                 # If the sender's message carries an origin (propagated from upstream),
                 # remember it so our reply transmits it back — LLM not involved.
@@ -1210,6 +1264,21 @@ class FluteAdapter(PlatformAdapter):
             print(f"[flute] {lm.t('flute.negotiation.log_alert_channel_down')}", flush=True)
             return
         bridge_to_feishu({"content": text}, self.agent_id, "neg_alert", direction="inbound")
+
+    def closure_notice(self) -> str:
+        """未闭合可见面的一行（注入下一轮上下文）· Closure-surface notice.
+
+        与 :meth:`negotiation_notice` 同一形态：**同一条只注入一次**（可见面一变就
+        再注入一次），避免每轮对话都复读一行；无事 ⇒ 空串（零 token 成本）。
+        """
+        line = flute_closure.surface_notice()
+        if not line:
+            self._injected_closure_signature = ""
+            return ""
+        if line == self._injected_closure_signature:
+            return ""
+        self._injected_closure_signature = line
+        return line
 
     def negotiation_notice(self) -> str:
         """被动腿 · 会话注入：异常时给出一行状态（正常态空串 → 零 token 成本）。

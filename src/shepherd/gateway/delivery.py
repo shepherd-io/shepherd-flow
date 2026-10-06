@@ -264,6 +264,7 @@ class DeliveryEngine:
         title: str = "",
         reply_to: "Optional[str]" = None,
         card_kind: str = "",
+        platform_payload: Optional[dict] = None,
     ) -> list[SendResult]:
         """Deliver a message to *target* via *adapter*.
 
@@ -300,10 +301,21 @@ class DeliveryEngine:
                 ② 留痕首字段就是它（日志里一眼分清「这是哪一类卡片」）。
                 它**不是**形态判据（是否升卡片仍由 ``source`` 决定），也**不是**
                 模型自报 —— 只从 :data:`card_trace.KIND_*` 取值。
+            platform_payload: **平台协议事实**（**可选**，透传）—— 投递归属的**声明
+                路径**用它把「类型 / 幂等键 / 会话」交给适配器（本层不解释内容，只透传：
+                适配器不支持该参数 ⇒ **不传**，本层行为逐字不变）。给了它 ⇒
+                **跳过卡片化**（与显式 ``msg_type`` 同理：调用方已经表过态）。
 
         Returns:
             A list of ``SendResult``, one per segment sent.
         """
+        if platform_payload is not None:
+            # 声明路径：类型由**声明**决定（投递归属 §3.1：「只读声明，不读入站类型」）
+            # ⇒ 本层不做形态判定，也不升级形态（卡片化会覆盖成 `card`，把协议类型吃掉）。
+            msg_type = msg_type if msg_type is not None else (
+                platform_payload.get("msg_type") or "text"
+            )
+            kind = KIND_RESPONSE
         effective_msg_type = (
             msg_type if msg_type is not None else resolve_msg_type(kind, content)
         )
@@ -396,6 +408,7 @@ class DeliveryEngine:
                 card_template=card_template,
                 reply_to=reply_to,
                 fallback_msg_type=fallback_msg_type,
+                platform_payload=platform_payload,
             )
             results.append(result)
 
@@ -617,6 +630,7 @@ class DeliveryEngine:
         card_template: "Optional[dict[str, Any]]" = None,
         reply_to: str = "",
         fallback_msg_type: str = "",
+        platform_payload: Optional[dict] = None,
     ) -> SendResult:
         """Send with exponential backoff.
 
@@ -644,6 +658,7 @@ class DeliveryEngine:
                     card_template=card_template,
                     reply_to=reply_to,
                     fallback_msg_type=fallback_msg_type,
+                    platform_payload=platform_payload,
                 )
                 if result.success:
                     return result
@@ -674,6 +689,7 @@ class DeliveryEngine:
         card_template: "Optional[dict[str, Any]]" = None,
         reply_to: str = "",
         fallback_msg_type: str = "",
+        platform_payload: Optional[dict] = None,
     ) -> SendResult:
         """单次发送（含**能力回落**）· One attempt, with capability fallbacks.
 
@@ -716,6 +732,22 @@ class DeliveryEngine:
         effective = msg_type if card_ok or card_template is None else (
             fallback_msg_type or resolve_msg_type(KIND_RESPONSE, content)
         )
+        # 平台协议事实（**声明路径**）：适配器**接受**这个参数才透传 ——
+        # 不支持 ⇒ 不传（回落逐字旧路径，绝不因「参数不认识」把消息发失败）。
+        # 用 ``getattr`` 取出口：适配器家族签名各异（卡片 / 协议事实都是可选能力），
+        # 能力探测已由 ``_accepts_param`` 做完，这里不再写死基类签名。
+        if platform_payload is not None and _accepts_param(
+            getattr(adapter, "send_message", None), "platform_payload"
+        ):
+            send_msg = getattr(adapter, "send_message")
+            if card_ok:
+                return await send_msg(
+                    target, content, effective,
+                    card_template=card_template, platform_payload=platform_payload,
+                )
+            return await send_msg(
+                target, content, effective, platform_payload=platform_payload
+            )
         if card_ok:
             return await adapter.send_message(
                 target, content, effective, card_template=card_template
