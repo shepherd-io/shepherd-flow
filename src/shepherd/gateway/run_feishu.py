@@ -1250,6 +1250,96 @@ def _drop_action_instruction_matches(run_flow_matches, text: str):
     return [fm for fm in (run_flow_matches or []) if not _is_action_instruction(fm, text)]
 
 
+# ── 两把闸门（P0.5）· Source gate + binding gate ──────────────────────────
+# 事故形态（实测）：Story 已 ``flow_status=bound``（``coding-flow``），运行时**仍被
+# 逐轮反问**「⚠️ 检测到多个可能的 Flow — 请先澄清用户意图」。
+#
+# 根因：Flow 匹配只看**本条消息正文**（``enforcer.scan_with_manifest(text)``），
+# 既不看「这条消息从哪来」，也不看「它所属 Story 早已绑了哪条 Flow」——
+# 而派单 / 回报 / 澄清 / 回执这类回话正文**天然富含触发词**（测试 / 验证 / 评审 /
+# 实现 / 修复…）⇒ 每轮多命中 ⇒ 每轮反问；正文里只要**引用 flow 名**（哪怕在说
+# 「我选 coding-flow、排除 ops-flow」）也必然多命中 ⇒ 引用 flow 名本身触发反问。
+#
+# 两道判据都放在 ``multi_hit`` 判定**之前**，各自独立、各有开关语义：
+#   ① 来源闸：入站**可确证**不是人类的新需求（协议回话 / 分身唤醒 / 对端消息）
+#      ⇒ 不跑 Flow 匹配、不反问。Flow 决策属 **Story 所有者**，不属于
+#      「谁发了这条消息」。判据复用共享的入站性质分类
+#      （``flow.summary_mode.inbound_kind``：人类 ＞ 催/唤醒 ＞ 对端 ＞ 其它）。
+#   ② 绑定闸：本条消息**所属 Story 已 bound** ⇒ 沿用绑定、不反问；只有
+#      「另起新任务」才需重选 Flow（那走 /new 或归档 —— 焦点解绑后本闸自然放行）。
+
+
+def _inbound_skips_flow_matching(raw: dict) -> bool:
+    """来源闸 · 本条入站是否**可确证**「不是人类的新需求」⇒ 跳过 Flow 匹配。
+
+    只有**能确证**为「协议回话 / 分身唤醒 / 对端消息」时才返回 ``True``：
+    判据**复用**共享分类（``flow.summary_mode.inbound_kind``，优先级
+    「人类 ＞ 催/唤醒 ＞ 对端 ＞ 其它」），取其中的 ``wake`` / ``peer`` ——
+    不另造一套判定。理由（见上方两把闸门说明）：Flow 决策属 **Story 所有者**，
+    不属于「谁发了这条消息」。
+
+    ``human`` / ``other``（载荷认不出来）/ 判据层抛异常 ⇒ 一律 ``False``
+    = **照旧跑 Flow 匹配**（回到接线前行为）：绝不因为「载荷长得不眼熟」就
+    吞掉一条可能的人类需求 —— 漏判（真需求被静默丢掉）的代价高于误反问。
+    """
+    try:
+        from shepherd.flow import summary_mode as _summary
+
+        return _summary.inbound_kind(raw) in (_summary.KIND_WAKE, _summary.KIND_PEER)
+    except Exception:  # noqa: BLE001 - 判据层故障 ⇒ 放行（不吞真需求）
+        return False
+
+
+def _bound_story_flow(story_id: str) -> str:
+    """绑定闸 · 本条消息所属 Story 已绑定的 Flow（未绑定 / 查不到 ⇒ 空串）。
+
+    口径（``flow.db`` 只读快照，与 :func:`shepherd.gateway.core._lookup_story_flow`
+    同一处读法；读库失败 / 查不到**静默回落为空串** —— 注入层不得阻断消息处理，
+    按「没有绑定」处理：不报错、也不反问）：
+
+      - ``flow_status == 'bound'`` 且 ``flow`` 非空 ⇒ 返回 flow 名（例如 ``coding-flow``）
+      - 其余（``''`` / ``unbound`` / flow 为空 / Story 不存在）⇒ ``""``
+    """
+    if not story_id:
+        return ""
+    try:
+        from shepherd.flow import db as _flow_db
+
+        story = _flow_db.get_story_opt(story_id)
+    except Exception:  # noqa: BLE001 - 读库失败 ⇒ 按「没有绑定」处理
+        return ""
+    if story is None:
+        return ""
+    flow = str(getattr(story, "flow", "") or "").strip()
+    status = str(getattr(story, "flow_status", "") or "").strip()
+    return flow if (flow and status == "bound") else ""
+
+
+def _flow_gate_plan(run_flow_matches, flow_manifests, raw: dict, story_id: str):
+    """两把闸门的**唯一入口**（P0.5）· Sole entry of the two gates.
+
+    入参 = 扫描后（已过动作指令闸门）的 RUN_FLOW 候选 + manifests + 本条入站 raw
+    + 「本条消息所属 Story」（会话焦点 Story，无则空串）。
+
+    返回 ``(候选, manifests, suppress_ask)``：
+
+      ① **来源闸**：入站可确证不是人类的新需求（协议回话 / 分身唤醒 / 对端消息）
+         ⇒ 候选清空 + manifests 清空（**不跑 Flow 匹配**）；``suppress_ask=True``。
+      ② **绑定闸**：所属 Story 已 ``flow_status=bound`` ⇒ **沿用绑定、不反问**
+         （候选保留：唯一命中仍照旧注入那条流程指令，只是不重选）；
+         ``suppress_ask=True``。
+      其余（人类新需求 + 未绑定）⇒ 候选/manifests 原样返回，``suppress_ask=False``
+      ⇒ 「多命中请澄清」行为**逐字不变**。
+
+    可测性：本函数只做决策、无副作用；``_process_message`` 是它的唯一调用点，
+    调用点在 ``_resolve_auto_story`` 与 ``multi_hit`` **之前**（源码级断言：
+    tests/test_flow_bound_story_no_reask.py）。
+    """
+    if _inbound_skips_flow_matching(raw):
+        return [], [], True
+    return list(run_flow_matches or []), flow_manifests, bool(_bound_story_flow(story_id))
+
+
 def _is_high_confidence_auto_match(fm, text: str) -> bool:
     """模式命中是否**高置信**（可直通全套 Phase）—— R2/R3 确认闸门的唯一判据。
 
@@ -3667,6 +3757,18 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     # docs/design/flow-engine.md §触发（弱 pattern 与动作指令闸门）
     run_flow_matches = _drop_action_instruction_matches(run_flow_matches, text)
 
+    # ── 两把闸门（P0.5）：来源闸 + 绑定闸 —— 都在 multi_hit 判定之前 ──────────
+    # 见上方两把闸门说明（模块级 helper `_flow_gate_plan`）。判据层坏掉一律
+    # **放行**（回到接线前）：宁可偶发一次误反问，也绝不吞掉人类的新需求 /
+    # 阻断消息处理。绑定闸的「本条消息所属 Story」= 会话焦点 Story（无焦点 ⇒
+    # 空串 ⇒ 不生效，「另起新任务」照旧可在无绑定时选 Flow）。
+    run_flow_matches, flow_manifests, _suppress_flow_ask = _flow_gate_plan(
+        run_flow_matches,
+        flow_manifests,
+        raw,
+        _get_session_story(chat_id, user_id) or "",
+    )
+
     # ── SelfGuard 会话上下文 · SelfGuard session context（docs/security/self-guard.md）──
     # ⚠️ 这里**不再**按流程推算自我防护模式（v2.5 已废弃该机制）：豁免与否只看
     #    profile.yaml 顶层 developer_mode 显式开关 × role 字段（判据唯一真源：
@@ -3735,14 +3837,21 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         # 强注入走 user 前缀（增强版含 story_id + story(action='create') 绑定指令，
         # 见下方 prefix 拼装段）。容器保险：有流程型候选时 _resolve_auto_story
         # 已先裸建 Story；全部工具型候选则不建容器，本 Zone 2 为唯一反问通道。
-        flow_instructions_parts.append(_build_flow_selection_prompt(run_flow_matches))
-        # 记录多命中候选（用户澄清后唯一命中 → 纠偏数据 miss/chosen_over）
-        _pending_flow_selection[(chat_id, user_id)] = (
-            frozenset(fm.rule.target for fm in run_flow_matches),
-            time.time(),
-        )
-        # 多命中时清空 manifests，避免 PostLoopGuard 用第一个 manifest 强制检查未确定的流程
-        flow_manifests = []
+        # 🔴 两把闸门（P0.5）：已 bound 的 Story / 非人类新需求 ⇒ **不反问**
+        #    （沿用绑定）—— 反问只对「人类 + 未绑定」成立，见上方闸门说明。
+        if _suppress_flow_ask:
+            # 不反问：清空 manifests，避免 PostLoopGuard 用第一个 manifest
+            # 强制检查一条**未确定**的流程（对齐既有清空语义）。
+            flow_manifests = []
+        else:
+            flow_instructions_parts.append(_build_flow_selection_prompt(run_flow_matches))
+            # 记录多命中候选（用户澄清后唯一命中 → 纠偏数据 miss/chosen_over）
+            _pending_flow_selection[(chat_id, user_id)] = (
+                frozenset(fm.rule.target for fm in run_flow_matches),
+                time.time(),
+            )
+            # 多命中时清空 manifests，避免 PostLoopGuard 用第一个 manifest 强制检查未确定的流程
+            flow_manifests = []
 
     # 裸 Story（无 Flow）→ 注入 flow-selector 指导选 Flow。
     # 多命中本轮不注入通用 flow-selector：Story 刚裸建，候选列表 + story(action='create') 绑定
@@ -3841,7 +3950,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             # ① 确认式切换（done 焦点 + 新 Flow 唯一命中）→ 确认提示最优先
             new_flow = run_flow_matches[0].rule.target if run_flow_matches else ""
             prefix_parts.append(_build_story_confirm_prompt(existing_story, new_flow))
-    if multi_hit:
+    if multi_hit and not _suppress_flow_ask:
         # 容器保险：选择 prompt 强注入 user 前缀（增强版：story_id + 绑定指令 +
         # 本轮只澄清不执行）。Zone 2 仅保留弱通道（见上方 flow_instructions_parts）。
         sel = _build_flow_selection_prompt(
