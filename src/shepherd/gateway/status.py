@@ -177,18 +177,12 @@ TOOL_ICONS: dict[str, str] = {
     "execute_code": "🐍",
     "db_query": "🗄️",
     "delegate_task": "🤝",
-    # 看板工具（**已实现 · 未接线**）：`src/shepherd/kanban/tools.py` 是为注册表
-    # 准备的（工具面已就绪），`core/loop.py` 尚未接线 ⇒ 模型当前看不到。
-    # 图标先登记：接线一落即可用，也避免下一个读代码的人当成僵尸删掉。
-    "kanban_show": "📌",
-    "kanban_list": "📋",
-    "kanban_create": "➕",
-    "kanban_complete": "✅",
-    "kanban_block": "🚫",
-    "kanban_comment": "💬",
-    "kanban_heartbeat": "💓",
-    "kanban_unblock": "🔓",
-    "kanban_link": "🔗",
+    # ── 看板工具图标已移除 · Kanban tool icons removed ──
+    # 曾为一个「已实现 · 未接线」的看板工具面预留 9 个图标。该能力已废弃：
+    # 工具从未接进注册表，数据表恒空，且技能/感知层持续把「看板」当既有能力
+    # 注入模型 —— 属于僵尸层。需要任务分派请走 Story → Task → 牧笛。
+    # 不保留占位：占位会让下一个读代码的人以为它只是「还没接」。
+    #
     # ── story 家族（§3.4 合并 · 12 个逐动词工具 → 5 个）────────────────────
     # 只登记**工具级**图标：动作级替换见下面的 TOOL_ACTION_ICONS（查看类例外）。
     # story 沿用旧「需求集」的 📋（六动作共用，view 由动作图标换成 👀）；

@@ -2760,8 +2760,9 @@ class GatewayCore:
             user_message = f"{_request_intake}{user_message}"
 
         # ── Flute story_id injection ──
-        # Extract story_id from Flute message raw_payload and prepend to
-        # user message so the Agent includes it when calling kanban_create.
+        # Extract story_id from Flute message raw_payload and prepend to the
+        # user message so the Agent can see which Story it is working for
+        # (title + current Flow), and can report progress against it.
         _flute_story_id = _extract_flute_story_id(msg)
         if not _flute_story_id and _flute_msg_type(msg) in _REPLY_TYPES:
             # 回复类类型（deliver/done/feedback/reply/answer）→ 绑到**既有** Story：
@@ -2783,7 +2784,7 @@ class GatewayCore:
             _flow_suffix = f" · 当前 Flow: {_flute_story_flow}" if _flute_story_flow else ""
             user_message = (
                 f"[📋 Story: {_flute_story_title}{_flow_suffix}]\n"
-                f"当创建看板任务时，请传递 story_id=\"{_flute_story_id}\" 参数给 kanban_create。\n\n"
+                f"（本条任务归属 Story `{_flute_story_id}`，推进时请按 Story 记录进度）\n\n"
                 f"{user_message}"
             )
             logger.debug("GatewayCore: injected flute story_id=%s into user_message", _flute_story_id)

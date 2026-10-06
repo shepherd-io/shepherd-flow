@@ -4,7 +4,7 @@ description: >
   代码审查标准流程 · Standard code review workflow.
   4-step checklist: design conformance → interface contracts → test
   coverage → compliance. Engine-driven with checkpoint verification
-  at each step. Results reported via kanban_comment.
+  at each step. Results reported back via send_message.
 shepherd_category: process
 process_contract:
   generates_flow:
@@ -31,7 +31,7 @@ process_contract:
   min_steps: 4
   edit_permission: reviewed
 category: devops
-compatibility: "Requires read_file + kanban tools"
+compatibility: "Requires read_file + search_files + terminal + send_message"
 ---
 
 # 代码审查 · Code Review
@@ -42,7 +42,7 @@ Process-driven with 4 checkpoint-verified steps.
 ## 前置条件 · Prerequisites
 - 设计文档路径已知 · Design document path known
 - 源代码文件路径已知 · Source file paths known
-- kanban 任务 ID (用于汇报) · Kanban task ID for reporting
+- 汇报对象已知（发起审查的 agent / 会话）· Requester to report back to
 
 <!-- PROCESS_STEPS_BEGIN -->
 ### Step 1: 设计一致性检查 · Design conformance
@@ -73,13 +73,13 @@ Process-driven with 4 checkpoint-verified steps.
   - 边界情况未覆盖 → 列出遗漏项
 
 ### Step 4: 合规检查与汇报 · Compliance & report
-- **动作**：检查命名规范、迁移文件编号、并对照现有模块查重——**「该复用的有没有复用？」**：用 search_files 对比库存清单（Inventory）与搜索结果，发现与已有模块功能重复的实现要明确指出（重复点、应复用的现成模块）、然后通过 kanban_comment 汇报
+- **动作**：检查命名规范、迁移文件编号、并对照现有模块查重——**「该复用的有没有复用？」**：用 search_files 对比库存清单（Inventory）与搜索结果，发现与已有模块功能重复的实现要明确指出（重复点、应复用的现成模块）、然后通过 send_message 汇报
 - **输入**：Step 1-3 的所有结果
-- **输出**：kanban_comment 汇报 + 飞书通知用户
-- **检查点**：审查结果已汇报，全部通过则 unblock ✅
+- **输出**：send_message 汇报（回发起方）
+- **检查点**：审查结果已汇报；全部通过给出放行结论 ✅
 - **异常**：
-  - 全部通过 → kanban_unblock(task_id)
-  - 有问题 → kanban_comment 记录 + 保持 blocked
+  - 全部通过 → send_message 交付「放行」结论
+  - 有问题 → send_message 提交问题清单，等对方修正后重审
 - **完成** ✅
 <!-- PROCESS_STEPS_END -->
 
@@ -93,5 +93,5 @@ Process-driven with 4 checkpoint-verified steps.
 
 ## 常见陷阱 · Common pitfalls
 - 不要只检查表面 — 对比设计文档逐项验证
-- 通过后必须 unblock，有问题必须保持 blocked
-- 汇报用 kanban_comment 而非 DM（走看板通知机制）
+- 通过后必须回执放行结论，有问题必须提交问题清单（不要沉默）
+- 汇报用 send_message 回原会话（走牧笛通道，不另开群聊 @人）

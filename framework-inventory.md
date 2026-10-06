@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-10-03 18:50 | 模块 18 | 工具 21 | 技能 34
+> 生成时间：2026-10-06 13:28 | 模块 18 | 工具 22 | 技能 32
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -54,19 +54,18 @@
 - flow/trigger.py: `StoryTrigger`、`StoryTriggerResult`、`match_flows`、`known_flows`、`resolve_flow_candidates`、`bind_flow`、`trigger_dedup_key`、`flute_conv_ref`、`flute_request_dedup_key`、`resolve_creator_incarnation`、`trigger_story`、`format_flow_pending_question`、`build_request_intake_prompt`
 
 ### gateway — Gateway — multi-platform message ingress and egress.
-- gateway/adapter_base.py: `InboundMessage`、`PlatformUser`、`SendResult`、`PlatformAdapter`、`has_edit_capability`、`edit_limit_per_message`
+- gateway/adapter_base.py: `InboundMessage`、`PlatformUser`、`SendResult`、`PlatformAdapter`、`run_adapter_in_thread`、`has_edit_capability`、`edit_limit_per_message`
 - gateway/card_topic.py: `bind`、`current`、`chat_id`、`bound`、`clear`
 - gateway/card_trace.py: `short_hash`、`mask_id`、`mask_target`、`body_digest`、`scrub`、`message_id_of`、`current_agent`、`note`
 - gateway/cli_adapter.py: `CLIAdapter`
 - gateway/commands.py: `group_key`、`Command`、`render_help`
 - gateway/core.py: `SessionManager`、`ContextAssembler`、`GatewayCore`、`create_gateway`
 - gateway/delivery.py: `detect_markdown`、`resolve_msg_type`、`DeliveryEngine`
-- gateway/delivery_channels.py: `is_permission_error`、`parse_target`、`DeliveryTransport`、`FeishuTransport`、`FluteTransport`、`default_transport_factory`、`DeliveryResult`、`ChannelDelivery`
+- gateway/delivery_channels.py: `is_permission_error`、`parse_target`、`DeliveryTransport`、`FeishuTransport`、`default_transport_factory`、`DeliveryResult`、`ChannelDelivery`
 - gateway/feishu_adapter.py: `classify_edit_response`、`FeishuAdapter`
 - gateway/feishu_card.py: `build_card`、`build_non_self_card`、`build_approval_card`、`build_approval_resolved_card`、`render_rich`、`message_id_of_response`
 - gateway/flow_enforcer.py: `Action`、`DomainChecklistRule`、`FlowRule`、`FlowMatch`、`sort_rules_by_priority`、`selector_label`、`build_flow_selector_options`、`mask_proper_nouns`、`build_default_rules`、`FlowEnforcer`、`build_flow_instruction`、`build_checklist_instruction`
 - gateway/flow_manifest.py: `ToolCallRequirement`、`FlowManifest`、`build_manifest_from_flow`
-- gateway/flute_adapter.py: `token_cache_path`、`read_cached_token`、`write_cached_token`、`note_inbound_receipt`、`FluteAdapter`、`create_flute_adapter`
 - gateway/imprint_async.py: `imprint_defaults`、`imprint_config`、`imprint_async_enabled`、`imprint_exit_b_enabled`、`drain_imprint_jobs`、`pending_imprint_jobs`、`ImprintDispatcher`
 - gateway/knock_poller.py: `run_knock_poller`
 - gateway/learning_task.py: `review_watermark_at`、`load_last_review_at`、`record_review_tick`、`amend_review_tick`、`trace_review_outcome`、`seconds_until_due`、`ReviewDecision`、`decide_review`、`should_review_now`、`run_learning_loop`、`session_count_clause`、`review_conclusion_items`
@@ -121,6 +120,8 @@
 
 ### plugins — 插件骨架 · Plugin skeleton —— 平台**登记自己**，核心**不认识平台名**。
 - plugins/manifest.py: `ManifestError`、`ManifestConfigError`、`ConfigField`、`PluginManifest`、`plugin_dir`、`load_manifest`、`parse_manifest`、`read_platform_config`
+- plugins/platforms/flute/adapter.py: `token_cache_path`、`read_cached_token`、`write_cached_token`、`note_inbound_receipt`、`FluteAdapter`、`create_flute_adapter`
+- plugins/platforms/flute/transport.py: `FluteTransport`
 - plugins/registry.py: `UnregisteredPlatformError`、`PluginLoadError`、`Capabilities`、`PlatformSpec`、`PlatformEntry`、`register_platform`、`get_platform`、`registered_platforms`、`enabled_platforms`、`platform_of`、`reset_for_tests`
 
 ### process — Process Engine — unified orchestration layer.
@@ -168,8 +169,9 @@
 - tools/project_tool.py: `set_approval_deps`、`set_project_context`、`create_handler`、`list_handler`
 - tools/read_file.py: `ReadLimits`
 - tools/registry.py: `ToolCallRecord`、`ToolRegistry`
+- tools/remember.py: `create_remember_tool`
 - tools/search_tool.py: `reset_unbound_scope_hints`、`unbound_scope_hint`、`search_files`
-- tools/send_message.py: `set_delivery_sink`、`delivery_sink`
+- tools/send_message.py: `set_delivery_sink`、`delivery_sink`、`anchor_ttl_seconds`、`note_story_anchor`、`story_anchor`、`forget_story_anchor`
 - tools/skill.py: `skill_handler`、`create_skill_tool`
 - tools/skill_manage.py: `create_skill_manage_tool`
 - tools/story.py: `create_handler`、`list_handler`、`view_handler`、`set_bind_callbacks`、`set_bind_context`、`bind_handler`、`set_locale`、`flow_bind_handler`、`owner_handler`、`handler`、`create_story_tool`
@@ -183,7 +185,7 @@
 - tools/tool_policy.py: `declare`、`declaration`、`declarations`、`clear_declarations`、`Decision`、`resolve`、`judge`、`decide`、`summary_turn_allows`、`summary_turn_allows_any`、`summary_turn_denies`、`summary_allowed_tools`、`execution_tools`、`tools_with_class`、`dispatch_tools`、`tool_category`、`declared_not_registered`、`declared_actions`、`declared_risk`、`audit_risk`、`approval_required`、`approval_level`、`approval_level_any`、`approval_tools`、`schema_actions`、`validate`、`report_drift`
 - tools/write_signal.py: `set_backend`
 
-## 工具 · Tools（21）
+## 工具 · Tools（22）
 
 ### cron（cron_tool.py）
 - 登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own periodic jobs. action: list | show | create | update | enable | disable | remove. 创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制： - 归属 = 调用者自己（不得代他人登记）
@@ -208,6 +210,9 @@
 
 ### read_file（read_file.py）
 - Use this instead of cat/head/tail in terminal. Read the contents of a file in the workspace. Returns the file content as a string, or an error message. 三层访问分层 · Three-tier access: ① ≤100 KB is returne
+
+### remember（remember.py）
+- 写一条属于你自己的长期记忆（锁衰减，只你可见）。 WHEN TO USE: - 你凭自己的判断得出了可复用的结论 / 教训 - 你想在往后的回合里把这条经验当作前提 NOT FOR： - 用户偏好 / 环境事实 —— 那是会话闸门的活 - 要通知其他 Agent —— 用 write_signal（那会进共享层） PREDICATE：蛇形短标签，比如 deploy_target。它同时是**去重键
 
 ### search_files（search_tool.py）
 - Use this instead of grep/rg/find in terminal. 搜索文件内容或文件名 · Search file contents or find files by name. Runs OUT-OF-PROCESS: content search uses ripgrep (rg), falling back to grep; file-name search use
@@ -248,7 +253,7 @@
 ### write_signal（write_signal.py）
 - 向共享层写入一条信号，供其他 Agent 通过共享感知发现。用于 Agent 间协作。
 
-## 技能 · Skills（34）
+## 技能 · Skills（32）
 
 ### architecture-review-flow · process
 - 架构巡检 · Architecture Review (Side B). 只分析不修改，输出改进建议清单。用户说「架构」「代码质量」「巡检」时触发。 Read-only analysis. Outputs a review report with prioritized recommendations.
@@ -291,12 +296,6 @@
 
 ### git-workflow · capability
 - Git version control workflow for Shepherd development. Covers branch strategy (develop/master), Conventional Commits, version tagging, commit-msg hooks, and release process. Use when working with git,
-
-### kanban-create-task-flow · process
-- 流程化看板任务创建 · Process-driven kanban task creation. 4-step process: clarify requirements → assign executor → create task → verify creation. Ensures tasks are created with proper assignee, body, and notif
-
-### kanban-protocol · capability
-- Multi-agent collaboration protocol via Kanban boards in the Shepherd framework. Defines handoff formats, task status usage, comment conventions, and subtask creation. Use when coordinating work betwee
 
 ### lark-cli-guide · capability
 - Guide for using lark-cli to interact with Feishu/Lark platform APIs, documents, wikis, and messaging. Teaches agents how to create docs, move content to wikis, send messages (text and post format), an

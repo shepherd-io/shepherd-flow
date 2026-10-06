@@ -81,7 +81,6 @@ Flows are **process skills** (SKILL.md with `shepherd_category: process`) trigge
 - `shared-memory-write-flow` / `shared-memory-read-flow` — cross-agent shared memory
 - `memory-confirm-flow` — promote a memory to long-term after user confirmation
 - `create-feishu-doc-flow` — create Feishu cloud docs
-- `kanban-create-task-flow` — create cross-agent kanban tasks
 - `code-review-flow` — code review checklist
 
 Create your own flow with `create-flow`.

@@ -127,19 +127,9 @@ tool:
     execute_code: "执行"
     db_query: "数据库"
     delegate_task: "委派"
-    # 看板工具（**已实现 · 未接线**）：`src/shepherd/kanban/` 有完整实现
-    # （data / dispatcher / worker / tools · 1060 行 + tests/test_kanban.py），
-    # 只是 `core/loop.py` 的注册表里还没有它们 ⇒ 模型当前看不到、调不到。
-    # 登记先于此保留：接线（另卡）一落，模型侧文案与图标即刻可用。
-    kanban_show: "任务"
-    kanban_list: "看板"
-    kanban_create: "新建"
-    kanban_complete: "完成"
-    kanban_block: "挂起"
-    kanban_comment: "备注"
-    kanban_heartbeat: "心跳"
-    kanban_unblock: "恢复"
-    kanban_link: "关联"
+    # 看板工具文案已移除：该能力已废弃 —— 工具从未接进注册表、数据表恒空，
+    # 却持续经技能层与感知层被当成既有能力注入模型（僵尸层）。
+    # 任务分派走 Story → Task → 牧笛。不保留占位文案。
     # story 家族（§3.4 合并 · 12 个逐动词工具 → 5 个）：story / story_flow 两个
     # 合并式工具 + 三个审批类（story_delete / story_archive / story_approval）独立。
     # 旧 9 个逐动词工具名**不再登记**（模型侧看不到 —— 不留别名）。
@@ -161,7 +151,6 @@ tool:
     story_archive: "归档需求"
     project_create: "建项目"
     project_list: "项目"
-    kanban_list: "看板"
   action:
     # story 家族（§3.4 合并）：单工具多动作，二级模板按 args["action"] 分支。
     story:                            # 单工具多动作（按 args[action] 分支）· multi-action tool
@@ -188,7 +177,6 @@ tool:
     project_list: "查看列表"
     # list 类工具统一动作级文案：「名字: 查看列表」（用户裁定 · 仅中文如此）
     # all list-class tools share one action phrase · zh only, en keeps its own style
-    kanban_list: "查看列表"
     # 后加工具的动作级预览 · later-registered tools (action-level preview)
     list_flute_agents: "查看智能体通讯录"
     write_signal: "写入 {signal_type}"

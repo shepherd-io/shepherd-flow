@@ -28,7 +28,6 @@ process_contract:
     - write_file
     - read_file
     - lark-cli-guide
-    - kanban-protocol
   min_steps: 5
   edit_permission: reviewed
 compatibility: "Requires shepherd CLI + systemd user services + access to source framework data dirs"
@@ -68,7 +67,7 @@ compatibility: "Requires shepherd CLI + systemd user services + access to source
   - 过时 job（脚本已删/架构已换）→ 停用并写明理由，不盲迁
 
 ### Step 3: 调度交接 · 基础设施（调度者必做）
-- **动作**：① kanban dispatcher：接班人 config `dispatch_in_gateway: true`（**先不重启**，防双跑）② 原宿主同名 cron 全部 pause ③ watchdog SUB_AGENTS 更新：原宿主条目 → 新 Shepherd profile（engine=shepherd）
+- **动作**：① 派单通道核对：接班人的牧笛（Flute）endpoint / 凭据就绪——任务派发走 **Story → Task → 牧笛**，框架无看板 dispatcher（**先不重启**，防双跑）② 原宿主同名 cron 全部 pause ③ watchdog SUB_AGENTS 更新：原宿主条目 → 新 Shepherd profile（engine=shepherd）
 - **输入**：接班人 profile + 原宿主 cron/jobs + watchdog 脚本
 - **输出**：接班人持有全部基础设施；原宿主 job 全 pause
 - **检查点**：迁移 cron 已实测跑通；无同名双跑 job。 ✅
@@ -76,7 +75,7 @@ compatibility: "Requires shepherd CLI + systemd user services + access to source
   - 接班人=自己（无独立 gateway）→ 通知调度者改派，不硬接
 
 ### Step 4: 切换 · 逐只 Cutover
-- **动作**：① **先重启接班人 gateway** → 确认日志 `kanban dispatcher: embedded in gateway`（若刚做完 Step 3）② 起新服务 `systemctl --user start shepherd-<id>-gateway.service` ③ 停旧服务 `systemctl --user disable --now <old>-gateway.service`（防 Restart=always 复活）④ journal 验证：WS connected / flute stream / 无 error
+- **动作**：① **先重启接班人 gateway** → 确认日志 `WS connected` / 牧笛 stream 就绪（若刚做完 Step 3）② 起新服务 `systemctl --user start shepherd-<id>-gateway.service` ③ 停旧服务 `systemctl --user disable --now <old>-gateway.service`（防 Restart=always 复活）④ journal 验证：WS connected / flute stream / 无 error
 - **输入**：systemd 服务模板（仓库内已有 shepherd gateway 服务模板）+ 新旧服务名
 - **输出**：新 gateway active/enabled、旧 gateway disabled/dead
 - **检查点**：新 WS connected、旧 is-enabled=disabled 且无残留进程。 ✅
@@ -85,7 +84,7 @@ compatibility: "Requires shepherd CLI + systemd user services + access to source
   - 多只 agent → **从简到繁逐只做**，每只等用户实测 OK 才下一只
 
 ### Step 5: 用户验证 + 收尾 · Verify & Wrap
-- **动作**：① 请用户在飞书原对话发消息，实测新身份能回复 ② 调度者场景：建测试 kanban 任务确认派发正常 ③ 更新通讯录/Wiki/取名日志（新身份大名）④ 更新 watchdog SUB_AGENTS 最后核对 ⑤ 记录切换时间线
+- **动作**：① 请用户在飞书原对话发消息，实测新身份能回复 ② 调度者场景：用牧笛向新身份发一条 task / query，确认派单与回执双向可通 ③ 更新通讯录/Wiki/取名日志（新身份大名）④ 更新 watchdog SUB_AGENTS 最后核对 ⑤ 记录切换时间线
 - **输入**：Step 4 结果
 - **输出**：验收确认（用户实测 OK）+ 收尾清单全勾
 - **检查点**：用户确认可对话；无旧服务残留；文档/通讯录一致。 ✅

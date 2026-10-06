@@ -39,9 +39,9 @@ SKILL_KEYWORD_MAP: dict[str, str] = {
     "review": "code-review",
     "debugging": "code-review",
     "test-driven": "code-review",
-    # Kanban protocol
-    "kanban-": "kanban-protocol",
-    "kanban": "kanban-protocol",
+    # ── 看板域已移除 · Kanban domain removed ──
+    # 同 `lens.py`：本框架无可用看板能力，`kanban-*` 技能不存在了，
+    # 不再为其派发/匹配能力域。不要重新登记。
     # API tooling
     "api-": "api-tooling",
     # Architecture / design
@@ -105,10 +105,7 @@ STEP_DOMAIN_PATTERNS: dict[str, list[str]] = {
         "流程", "process", "workflow", "步骤", "step", "自动化",
         "编排", "orchestration",
     ],
-    "kanban-protocol": [
-        "看板", "kanban", "任务", "task", "派发", "dispatch",
-        "assign", "分配",
-    ],
+    # 「看板/kanban/任务/task」不再映射到任何域（见 lens.py 同处说明）。
     "api-tooling": [
         "api", "接口", "工具", "tool", "封装", "wrap", "cli",
         "命令", "command",

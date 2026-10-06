@@ -81,7 +81,6 @@ SQLite substrate (shared memory / runtime / audit)
 - `shared-memory-write-flow` / `shared-memory-read-flow` — 跨智能体共享记忆
 - `memory-confirm-flow` — 用户确认后晋升长期记忆
 - `create-feishu-doc-flow` — 创建飞书云文档
-- `kanban-create-task-flow` — 创建跨智能体看板任务
 - `code-review-flow` — 代码审查清单
 
 用 `create-flow` 创建你自己的流程。

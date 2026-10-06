@@ -137,19 +137,10 @@ tool:
     execute_code: "execute_code"
     db_query: "db_query"
     delegate_task: "delegate_task"
-    # kanban tools (**implemented · not yet wired**): src/shepherd/kanban/ is a
-    # complete implementation (data / dispatcher / worker / tools · 1060 lines +
-    # tests/test_kanban.py); only core/loop.py's registry lacks them, so the model
-    # cannot see them yet. These registrations are kept ready for the wiring card.
-    kanban_show: "kanban_show"
-    kanban_list: "kanban_list"
-    kanban_create: "kanban_create"
-    kanban_complete: "kanban_complete"
-    kanban_block: "kanban_block"
-    kanban_comment: "kanban_comment"
-    kanban_heartbeat: "kanban_heartbeat"
-    kanban_unblock: "kanban_unblock"
-    kanban_link: "kanban_link"
+    # Kanban tool labels removed: the capability is retired — the tools were
+    # never wired into the registry and the tables stay empty, yet skills and
+    # the perception layer kept injecting kanban as an existing capability.
+    # Task dispatch goes through Story → Task → Flute. No placeholders kept.
     # story family (§3.4 merge · 12 per-verb tools → 5): story / story_flow are
     # the two merged tools; story_delete / story_archive / story_approval stay
     # independent (approval granularity). The old nine names are NOT registered.
@@ -171,7 +162,6 @@ tool:
     story_archive: "archive"
     project_create: "create project"
     project_list: "projects"
-    kanban_list: "boards"
   action:
     # story family (§3.4 merge): one tool per concept, sub-templates keyed by
     # args["action"] · 单工具多动作（按 args[action] 分支）
@@ -195,7 +185,6 @@ tool:
     project_create: "create {name}"
     project_list: "list projects"
     # list-class tools · en keeps its own verb-object style (zh unifies on 查看列表)
-    kanban_list: "list boards"
     # later-registered tools (action-level preview) · 后加工具的动作级预览
     list_flute_agents: "list agents"
     write_signal: "write {signal_type}"

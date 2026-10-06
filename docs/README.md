@@ -25,7 +25,7 @@
 9. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
 10. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
 11. [design/memory-write-channel.md](design/memory-write-channel.md) — Agent 的自我长期记忆（写入通道 / 注入保障 / 容量闸）
-12. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作
+12. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作（⚠️ **已废弃**：看板未接线；任务派发走 Story → Task → 牧笛，见 [design/flow-engine.md](design/flow-engine.md)）
 13. [design/perception.md](design/perception.md) — 跨智能体的相关信息分发
 14. [design/scheduling.md](design/scheduling.md) — 定时与自主调度（周期任务 / 委派）
 15. [design/learning-loop.md](design/learning-loop.md) — 从执行中沉淀能力（冲突 / 自举 / 复盘）

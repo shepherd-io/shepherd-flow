@@ -897,7 +897,7 @@ def build_continuation(record: Mapping[str, Any], *, home_channel: str = "") -> 
         f"（{target['reason']}）\n"
         f"请**回到该话题**继续推进，不要当成新话题。四类处置由你判断：\n"
         f"  1. **经验归档** —— 值得沉淀的结论写进记忆 / 技能\n"
-        f"  2. **bug 处理** —— 发现的问题落卡（kanban_create）\n"
+        f"  2. **bug 处理** —— 发现的问题落 Story / Task（`story` 工具）\n"
         f"  3. **向人类汇报** —— {default_report}\n"
         f"  4. **接续事务** —— 未了结的 Story / 会话接着做完\n"
     )

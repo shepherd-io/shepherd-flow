@@ -248,7 +248,7 @@ _INJECT_RULES: list[FlowRule] = [
 #   21 shepherd-story(INJECT) · 19 shepherd-flute(INJECT)
 #   16 create-flow · 15 shared-memory-write-flow · 14 shared-memory-read-flow
 #   13 memory-confirm-flow · 12 create-feishu-doc-flow
-#   11 kanban-create-task-flow · 10 code-review-flow       （一般 10-20）
+#   10 code-review-flow                                    （一般 10-20）
 #   新增: 18 migrate-agent-flow · 17 create-agent-flow  （一般 10-20）
 
 # 规则顺序语义 = priority 降序（替代数组顺序）：

@@ -30,8 +30,8 @@ Shepherd Flow 是一个**多平台、多 Profile、流程优先**的 Agent 框�
 └───────────────────────────┬──────────────────────────────────┘
                             │
 ┌───────────────────────────▼──────────────────────────────────┐
-│  编排层  gateway/core · process · flow · kanban · cron        │
-│  消息管线 · 上下文组装 · Agent 循环 · 流程引擎 · 任务看板 · 定时  │
+│  编排层  gateway/core · process · flow · cron                │
+│  消息管线 · 上下文组装 · Agent 循环 · 流程引擎 · 定时调度        │
 └───────────────────────────┬──────────────────────────────────┘
                             │
 ┌───────────────────────────▼──────────────────────────────────┐
@@ -79,7 +79,7 @@ Shepherd Flow 是一个**多平台、多 Profile、流程优先**的 Agent 框�
 - **`gateway/post_loop_guard.py`** — Agent 循环后的产出守卫（含审计拦截）
 - **`process/`** — 流程引擎：模板解析（`template.py`）、实例化（`instantiator.py`）、执行（`engine.py`）、审批（`approval.py`）、需求日志（`requirement_log.py`）
 - **`flow/`** — Story / Phase / Task 数据层与进度报告（`db.py`、`templates.py`）
-- **`kanban/`** — 任务看板：数据（`data.py`）、调度（`dispatcher.py`）、执行进程（`worker.py`）、工具面（`tools.py`）
+- **`kanban/`** — ⚠️ **已废弃**：任务看板实现（数据 / 调度 / 执行进程 / 工具面）保留在仓库中，但**从未接线到工具注册表**，数据表恒空。任务分派走 `flow/`（Story → Task）+ 牧笛通道。见 [看板协作](design/kanban-collaboration.md) 头部说明
 - **`cron/`** — 定时调度与同步委派（`scheduler.py`、`delegate.py`）
 - **`core/`** — Agent 循环与 LLM 调用（`loop.py`、`llm.py`）
 

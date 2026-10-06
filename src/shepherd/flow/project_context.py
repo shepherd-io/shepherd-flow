@@ -45,7 +45,7 @@
 边界（不做 · Out of scope，§P5）：
   - 不做项目树 / 权限（不是 GitLab，不做 ACL）
   - **不做路径硬沙箱** —— 见下面「与工具原有沙箱的关系」
-  - 不替代 kanban 的 workspace（那是任务执行目录，Project 是业务范围）
+  - 不替代任务执行目录（workspace）：那是「在哪儿干活」，Project 是「为谁干」
 
 与「工具原有沙箱」的关系 · Relation to the legacy workspace sandbox：
   改动前 ``read_file`` / ``write_file`` 用 ``SHEPHERD_WORKSPACE`` 做**单一路径**沙箱

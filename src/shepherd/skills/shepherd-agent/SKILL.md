@@ -78,6 +78,7 @@ Design: `docs/design/tool-system.md` §5.2
 
 ## Multi-Agent Collaboration
 
-- Task dispatch via kanban: `kanban_create(assignee=...)`
-- Information passing via kanban comments: `kanban_comment(task_id, body=...)`
-- Fact sharing via shared memory layer: memories auto-attributed by agent_profile
+- Task dispatch via Flute (牧笛): `send_message(target='flute:<agent_id>', flute_type='task', ...)`
+  carried by a Story → Task in the Story layer (`shepherd-story`)
+- Information passing via shared memory layer: memories auto-attributed by agent_profile
+- Cross-agent questions: `send_message(..., flute_type='query' | 'chat')`

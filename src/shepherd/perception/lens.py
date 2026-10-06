@@ -44,9 +44,17 @@ DOMAIN_KEYWORD_MAP: dict[str, str] = {
     "流程":     "process-design",  "process":     "process-design",
     "workflow": "process-design",  "编排":        "process-design",
     "orchestration": "process-design",
-    # Kanban
-    "看板":     "kanban-protocol",  "kanban":    "kanban-protocol",
-    "任务":     "kanban-protocol",  "task":      "kanban-protocol",
+    # ── 看板域已移除 · Kanban domain removed ──
+    # 本框架**没有**可用的看板能力：`src/shepherd/kanban/` 从未接线到工具注册表，
+    # 数据表恒为空。曾把「看板/kanban/任务/task」映射到 `kanban-protocol`，
+    # 后果是**每次出现「任务」二字都可能把看板技能注入上下文**，教模型调用
+    # 一个调不通的工具。同理不要把它映射到别的域：`任务` 是通用词，不足以判定
+    # 任何专业域，映射本身就是过度解读。
+    # 团队既定的任务推进方式见 `shepherd-story`（Story → Task → 牧笛派单）。
+    #
+    # Removed: the Kanban domain. The framework has no wired kanban capability,
+    # and mapping the generic word "task" to it caused constant mis-injection.
+    # Do not re-add; task routing lives in the Story/Flute path.
     # API tooling
     "工具":     "api-tooling",  "tool":     "api-tooling",
     "封装":     "api-tooling",  "wrap":     "api-tooling",

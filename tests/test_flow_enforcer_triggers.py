@@ -1,9 +1,9 @@
 """Flow 触发词修正测试 — Trigger phrase regression tests.
 
-覆盖 3 处触发词修正（flow_enforcer.py _RULES）:
+覆盖触发词修正（flow_enforcer.py _RULES）:
 1. shared-memory-write-flow: 去掉裸「共享记忆」→ 读写单命中
 2. memory-confirm-flow: 「确认这条记忆」灵活匹配
-3. kanban-create-task-flow: 「帮我建个看板任务」口语覆盖
+3. 看板 flow 已废弃：口语不再命中 kanban-create-task-flow（回归护栏）
 
 背景: Flow 命名统一 (t_xxxxxxxx, commit xxxxxxx) review 发现触发词问题。
 验收标准见任务 body。
@@ -80,28 +80,24 @@ class TestMemoryConfirm:
         assert "memory-confirm-flow" not in _run_flows("把这条写入共享记忆")
 
 
-# ── ③ kanban-create-task-flow 口语覆盖 · Colloquial kanban task creation ──
+# ── ③ 看板 flow 已废弃 · Kanban flow retired (regression guard) ──────────
+# 历史：`kanban-create-task-flow` 曾把「看板任务 / 分配任务到看板」这类口语
+# 映射到一条流程，但框架从未接线看板能力（工具未进注册表、数据表恒空）。
+# 该流程技能已删除，任务分派统一走 Story → Task → 牧笛。
+# 此断言防止这些触发词被无意中加回来。
 
-class TestKanbanCreateTask:
-    def test_help_me_create_kanban_task(self):
-        """「帮我建个看板任务」→ kanban-create-task-flow（原触发词未覆盖「建个」）。"""
-        assert _run_flows("帮我建个看板任务") == ["kanban-create-task-flow"]
-
-    def test_create_kanban_task(self):
-        """「创建一个看板任务」→ 仅 kanban-create-task-flow（不叠 coding 的「创建」）。"""
-        assert _run_flows("创建一个看板任务") == ["kanban-create-task-flow"]
-
-    def test_new_kanban_task(self):
-        """「新建一个看板任务」→ 仅 kanban-create-task-flow。"""
-        assert _run_flows("新建一个看板任务") == ["kanban-create-task-flow"]
-
-    def test_kanban_task_bare(self):
-        """「看板任务」→ kanban-create-task-flow（新触发词分支）。"""
-        assert _run_flows("看板任务") == ["kanban-create-task-flow"]
-
-    def test_assign_task_to_kanban(self):
-        """「分配任务到看板」→ kanban-create-task-flow（既有分支保持）。"""
-        assert _run_flows("分配任务到看板") == ["kanban-create-task-flow"]
+class TestKanbanFlowRetired:
+    def test_kanban_phrases_no_longer_trigger_flow(self):
+        """看板相关口语不再命中任何 RUN_FLOW。"""
+        for text in (
+            "帮我建个看板任务",
+            "创建一个看板任务",
+            "新建一个看板任务",
+            "看板任务",
+            "分配任务到看板",
+        ):
+            flows = _run_flows(text)
+            assert "kanban-create-task-flow" not in flows, f"{text} → {flows}"
 
 
 # ── ④ create-agent / migrate-agent flow 触发 · Agent lifecycle flows ──

@@ -205,10 +205,11 @@ When adding new capability, choose the highest (least-footprint) rung:
 ## Flow System
 
 Flows are **process skills** (SKILL.md with `shepherd_category: process`)
-triggered by the Flow Enforcer based on user intent. 13 built-in flows:
+triggered by the Flow Enforcer based on user intent. 12 built-in flows:
 
 - **主流程**：`coding-flow`（开发）、`ops-flow`（运维）、`bug-fix-flow`（修 bug + 领域清单）、`test-flow`（测试）、`create-flow`（新建 Flow）、`prototype-flow`（原型）、`architecture-review-flow`（架构巡检）
-- **记忆/工具**：`shared-memory-write-flow`、`shared-memory-read-flow`、`memory-confirm-flow`、`create-feishu-doc-flow`、`kanban-create-task-flow`、`code-review-flow`
+- **记忆/工具**：`shared-memory-write-flow`、`shared-memory-read-flow`、`memory-confirm-flow`、`create-feishu-doc-flow`、`code-review-flow`
+- **Agent 生命周期**：`create-agent-flow`、`migrate-agent-flow`
 
 创建新 Flow 用 `create-flow`（6 步标准化：需求确认→模板生成→内容填充→自动校验→触发注册→测试交付）。
 

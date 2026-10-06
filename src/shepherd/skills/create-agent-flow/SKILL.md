@@ -34,10 +34,9 @@ process_contract:
     - write_file
     - read_file
     - lark-cli-guide
-    - kanban-protocol
   min_steps: 6
   edit_permission: reviewed
-compatibility: "Requires shepherd CLI (profile create/validate/list) + lark-cli + kanban; assumes ~/.shepherd base"
+compatibility: "Requires shepherd CLI (profile create/validate/list) + lark-cli; assumes ~/.shepherd base"
 ---
 
 # Create Agent Flow · 从零创建 Shepherd 智能体

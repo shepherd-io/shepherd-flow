@@ -544,7 +544,7 @@ async def test_bridged_flute_task_gives_the_executor_the_story_and_the_current_f
     env, seen, _core, _runtime, _results = await _run_pipeline(tmp_path, monkeypatch)
     assert seen, "智能体没被调用（管线没跑起来）"
     injected = seen[0]
-    assert f'story_id="{env.story.id}"' in injected, f"注入缺 story_id：{injected[:200]}"
+    assert env.story.id in injected, f"注入缺 story_id：{injected[:200]}"
     assert "当前 Flow: coding-flow（flow_status=bound）" in injected, \
         f"注入缺「当前 Flow」（执行方只能从正文猜）：{injected[:300]}"
 

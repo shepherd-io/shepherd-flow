@@ -25,10 +25,10 @@ process_contract:
   estimated_duration: "1-3 min"
   tools_required:
     - fact_store
-    - kanban_comment
+    - write_signal
   min_steps: 4
   edit_permission: reviewed
-compatibility: "Requires fact_store + kanban tools"
+compatibility: "Requires fact_store + write_signal"
 ---
 
 # Shared Memory Write · 共享记忆写入

@@ -1149,7 +1149,7 @@ def _consume_pending_losers(chat_id: str, user_id: str, chosen: str) -> list[str
 # 派生自 FlowEnforcer 规则集（RUN_FLOW 且 auto_story=True）——不再手写平行集合。
 # 所有 RUN_FLOW 流程型技能在【唯一命中】时自动创建 Story 并绑定会话；
 # INJECT_SKILL 不在此列；工具型 RUN_FLOW（auto_story=False，如 shared-memory-* /
-# memory-confirm-flow / create-feishu-doc-flow / kanban-create-task-flow /
+# memory-confirm-flow / create-feishu-doc-flow /
 # code-review-flow / architecture-review-flow）是一次性动作，无 Story 跟踪，不自动建。
 AUTO_STORY_FLOWS = frozenset(enforcer.auto_story_flows)
 

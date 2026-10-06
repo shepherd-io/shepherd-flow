@@ -2,7 +2,7 @@
 
 > 框架如何约束 Agent 自身的行为边界：保护范围判定、写操作拦截、受控变更通道、权限角色与人工审批。
 > **面向读者**：修改安全策略的贡献者、部署时配置权限的管理员。
-> **前置阅读**：[架构总览](../architecture.md)、[看板协作](../design/kanban-collaboration.md)。
+> **前置阅读**：[架构总览](../architecture.md)、[工具系统](../design/tool-system.md)。
 
 ---
 

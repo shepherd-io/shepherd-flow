@@ -135,7 +135,6 @@ class TestAutoStoryFlows:
             "shared-memory-read-flow",
             "memory-confirm-flow",
             "create-feishu-doc-flow",
-            "kanban-create-task-flow",
             "code-review-flow",
             "architecture-review-flow",
         ]:

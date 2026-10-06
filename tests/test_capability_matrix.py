@@ -10,8 +10,8 @@ class TestCapabilityMatrix:
     def cm(self, tmp_path):
         """Build a CapabilityMatrix from isolated temp profiles (no real env dependency)."""
         profiles_dir = tmp_path / "profiles"
-        # agent-a: feishu/api/kanban/server skills → feishu-operations, api-tooling, kanban-protocol, devops
-        for skill in ["feishu-bot", "api-client", "kanban-flow", "server-security", "code-review"]:
+        # agent-a: feishu/api/server skills → feishu-operations, api-tooling, devops, code-review
+        for skill in ["feishu-bot", "api-client", "server-security", "code-review"]:
             d = profiles_dir / "agent-a" / "skills" / skill
             d.mkdir(parents=True)
             (d / "SKILL.md").write_text(f"---\nname: {skill}\n---\n")
@@ -76,7 +76,7 @@ class TestCapabilityMatrix:
         assert "agent-b" in profile_ids
 
     def test_agent_a_domains(self, cm):
-        """agent-a 能力域: [api-tooling, feishu-operations, code-review, kanban-protocol]"""
+        """agent-a 能力域: [api-tooling, feishu-operations, code-review, devops]"""
         profiles = cm.list_profiles_for_domain("api-tooling")
         profile_ids = [p[0] for p in profiles]
         assert "agent-a" in profile_ids
@@ -85,9 +85,14 @@ class TestCapabilityMatrix:
         profile_ids = [p[0] for p in profiles]
         assert "agent-a" in profile_ids
 
-        profiles = cm.list_profiles_for_domain("kanban-protocol")
-        profile_ids = [p[0] for p in profiles]
-        assert "agent-a" in profile_ids
+    def test_kanban_domain_no_longer_derived(self, cm):
+        """回归护栏：看板域已移除，技能扫描不再派生 ``kanban-protocol``。
+
+        历史病灶：`kanban-*` 技能目录名被映射为能力域，使看板能力看起来
+        「存在且可路由」。框架已删除看板能力（未接线的僵尸层），此断言
+        防止映射被无意中加回来。
+        """
+        assert cm.list_profiles_for_domain("kanban-protocol") == []
 
     @pytest.mark.parametrize("description,expected_profile,expected_domain", [
         ("创建飞书 Bot", "agent-a", "feishu-operations"),

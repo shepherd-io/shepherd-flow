@@ -26,7 +26,7 @@
   - 不做项目树 / 权限（不是 GitLab，不做 ACL）
   - 不做**路径硬沙箱** —— 「越界允许但标注 + 审计」的**判定与留痕在 P-Tools 层**
     （本模块只提供范围与 :meth:`StoryProjectContext.contains` 的纯词法判定）
-  - 不替代 kanban 的 workspace：那是**任务执行目录**，Project 是**业务范围**，两者并存
+  - 不替代任务执行目录（workspace）：那是**在哪儿干活**，Project 是**业务范围**，两者并存
 
 落库 · Store: ``flow.db``（与 ``flow_stories`` / ``story_flow_bindings`` 同库）。
 表结构由 ``flow/db.py::ensure_schema()`` 幂等自愈 —— flow.db 的表**不走版本化迁移**

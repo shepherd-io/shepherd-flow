@@ -14,7 +14,7 @@ class ToolCallRequirement:
     """单个工具调用需求。
 
     Attributes:
-        tool_name: 工具名（如 write_signal, kanban_create）
+        tool_name: 工具名（如 write_signal, send_message）
         step_id: 对应流程步骤号
         checkpoint: 检查点条件（如 "status: ok"），用于 R3 验证
     """
@@ -60,13 +60,6 @@ _FLOW_TOOL_MAP: dict[str, list[ToolCallRequirement]] = {
             tool_name="terminal",
             step_id=3,
             checkpoint="返回的文档 URL",
-        ),
-    ],
-    "kanban-create-task-flow": [
-        ToolCallRequirement(
-            tool_name="terminal",
-            step_id=3,
-            checkpoint="kanban create 成功",
         ),
     ],
     "code-review-flow": [
