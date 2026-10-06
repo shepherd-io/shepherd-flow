@@ -398,6 +398,17 @@ class FluteAdapter(PlatformAdapter):
                 "[flute] 已按交付闭合（终态 deliver）· 如需澄清请下轮先用 flute_type=feedback",
                 flush=True,
             )
+        elif last == "task":
+            # task 是**派单类型**（只能由所有者发出）。入站 task 的**回话**若原样继承
+            # `task`，对端会把「回话」当成「新派单」接力处理 ⇒ 任务链无法闭合（回声），
+            # 且每轮回话都会新开一个会话（conv id 每轮都变 ⇒ 会话风暴）。
+            # 与 request 同一闭合形态：回话按「交付」发出（本管线的响应就是这次派单
+            # 的产出，含失败）；需要继续澄清的一方由 LLM 显式指定 flute_type=feedback。
+            msg_type = "deliver"
+            print(
+                "[flute] 已按交付闭合（终态 deliver）· 如需澄清请下轮先用 flute_type=feedback",
+                flush=True,
+            )
         else:
             msg_type = last
 
