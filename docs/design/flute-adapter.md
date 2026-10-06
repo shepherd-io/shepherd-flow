@@ -83,6 +83,29 @@
 
 约束：受 `feedback` 次数上限限制；对端离线是常态，**不得无限挂起**。
 
+#### 3.5.1 状态键必须**折叠成 agent_id**（提问的两条腿要对得上）
+
+「发起」与「解除」是两条腿，落在**同一张跨回合状态表**上：
+
+- 发起腿：`tools/send_message._send_flute`（工具直发 `feedback` 成功后登记「待答」）
+- 解除腿：适配器入站（对端 `reply` 到达 ⇒ 按入站 `sender` 解除）
+
+宿主侧的状态表（story 锚点 / 会话表 / 入站类型 / 「待答」面）**一律按 agent_id 记**
+—— 适配器入站置位的就是 agent_id。所以出站侧**不得拿原始 `target` 当键**：
+`display_name` / `dm:<A>:<B>` 两种写法下会「登记键 ≠ 解铃键」，后果是
+「待答」**永不清除**（可见面变噪声，且回合结算会把同一目标的真实欠账**减掉**）
+与会话复用失准。
+
+判据：`_send_flute` 与适配器**同调一份**实现 —— `shepherd/flute_target.py`
+的 `canonical_target(target, self_agent_id=…)`（三种写法 ⇒ 规范键；**认不出的写法
+原样返回**，不发明归属；折叠幂等）。适配器的 `FluteAdapter._canonical_target`
+只是转发（补上自己的 agent_id —— 只有 `dm:` 形态需要它判哪侧是对端）。
+
+⚠️ **只换状态键**：寻址（URL / 信封 `to` / 飞书桥接显示的名字）仍用原始 `target`。
+
+> 更彻底的方向是**配对键改用 `conversation_id`**（按会话配对，而不是按对端）——
+> 属更大改动，另行开卡；本轮先把两腿收进**同一把**键。
+
 ### 3.6 摘除清单
 
 以下旧路径在兼容窗口内**保留但冻结**（不新增条件），窗口结束一并摘除：
@@ -141,6 +164,7 @@ python -m pytest tests/test_flute_closure_discipline.py tests/test_flute_story_a
 - 状态与判据：`src/shepherd/flute_closure.py`（声明表 / 待答面 / 未闭合可见面 / 幂等键 / 单一写者）
 - 模型入口：`src/shepherd/tools/declare_closure.py`（工具 `declare_closure`，登记在 `src/shepherd/core/loop.py`）
 - 禁直发：`src/shepherd/tools/send_message.py` 的 `_send_flute`（闸取真源 `flute_closure.DIRECT_SEND_TYPES`）
+- 规范键（状态键折叠）：`src/shepherd/flute_target.py` 的 `canonical_target`（适配器与工具腿**同调一份**，见 §3.5.1）
 - 回合边界写者：`src/shepherd/gateway/run_feishu.py` 的 `_finalize_flute_round`（在 `process()` 返回后调一次）
 - 投递透传：`src/shepherd/gateway/delivery.py` 的 `platform_payload`（能力探测后透传，适配器不支持 ⇒ 不传）
 - 适配器：`src/shepherd/plugins/platforms/flute/adapter.py` 的 `send_message(platform_payload=…)`（**声明路径：不推断**）
@@ -173,13 +197,20 @@ python -m pytest tests/test_flute_closure_discipline.py tests/test_flute_story_a
 
 ```
 python -m pytest tests/test_flute_delivery_ownership.py tests/test_flute_closure_discipline.py \
-                 tests/test_flute_story_anchor.py tests/test_flow_bound_story_no_reask.py -q
+                 tests/test_flute_story_anchor.py tests/test_flow_bound_story_no_reask.py \
+                 tests/test_flute_target_key.py -q
 ```
 
 `tests/test_flute_delivery_ownership.py` 逐条对应 §五 的新增用例：
 单一写者（同回合每会话恰好一条）、声明制（有/无/多次）、禁直发闭合型（三种类型 + 旧
 `query→answer` 路）、幂等键同键重投、待答面（feedback ⇒ 可见；reply ⇒ 解除）、
 端到端协议事实透传（真投递引擎 + 真适配器）与能力回落（适配器不认识 `platform_payload`）。
+
+`tests/test_flute_target_key.py` 钉 §3.5.1 的**规范键**：显示名 / 频道号两种写法
+登记「待答」⇒ 都被 `agent_id` 解除（含**端到端**：工具腿登记 → 适配器入站 `reply` 帧
+解除）；认不出的写法**原样**进表（不发明归属、折叠幂等）；同对端两种写法落同一把键
+且不误伤别的对端；两条腿同调 `shepherd.flute_target`（换掉实现 ⇒ 两边结果一起换）。
+注册库用**临时** sqlite（`flute_target.get_flute_db_path` 注入点），出站 HTTP 与飞书桥接全桩掉。
 
 **既有用例（按新契约改写，非静默丢弃）**：`tests/test_a2a_protocol_guards.py`（`done`
 从 story 闸移出、会话闸改用仍可直发的 `reply`，并新增「闭合型在最前面被拒」三条）、

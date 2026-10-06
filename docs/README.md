@@ -69,7 +69,7 @@
 | [security/git-destructive-gate.md](security/git-destructive-gate.md) | `src/shepherd/security/self_guard.py`、`src/shepherd/tools/terminal.py` |
 | [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/`、`src/shepherd/plugins/` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/plugins/platforms/flute/adapter.py` |
-| [design/flute-adapter.md](design/flute-adapter.md) | `src/shepherd/plugins/platforms/flute/`、`src/shepherd/flute_closure.py`、`src/shepherd/gateway/run_feishu.py` |
+| [design/flute-adapter.md](design/flute-adapter.md) | `src/shepherd/plugins/platforms/flute/`、`src/shepherd/flute_closure.py`、`src/shepherd/flute_target.py`、`src/shepherd/gateway/run_feishu.py` |
 | [ADR.md](ADR.md) | 跨模块决策（全仓库） |
 | [postmortem/](postmortem/) | 事故相关模块 |
 

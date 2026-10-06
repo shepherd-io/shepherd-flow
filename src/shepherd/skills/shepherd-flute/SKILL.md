@@ -66,6 +66,7 @@ declare_closure(target="shepherd:agent-a", closure_type="answer", body="这个�
 
 - 要问 → 交付**之前**用 `send_message(flute_type="feedback")`；发出后该会话标「**待答**」并可见
 - 对端用 `reply` 回答 ⇒「待答」自动解除，答案进下一回合上下文
+- 对端写 `agent_id` 或**显示名**都行（两种写法折成同一个对端 ⇒ 同一会话、同一「待答」面）
 - 禁止「交付 + 附一句请确认」（交付即终态，对方回不了）
 
 ## 🔴 A2A 交付纪律（三条）

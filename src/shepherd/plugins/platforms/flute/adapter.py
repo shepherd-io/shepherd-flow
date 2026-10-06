@@ -21,6 +21,7 @@ from typing import Any
 
 import aiohttp
 
+from .... import flute_target
 from ....paths import get_flute_db_path, get_profiles_dir
 
 try:
@@ -467,10 +468,11 @@ class FluteAdapter(PlatformAdapter):
         # 读口只有一处（`_story_anchor` → `tools.send_message.story_anchor`）：
         # TTL 与生命周期清理都在那里判，适配器不另存一份。
         # 声明路径：**声明里带的就是事实**（交付绑回的那条脉络），只在它为空时回落锚点。
+        # 锚点按**规范键**记/读（`_canonical_target`）：入站置位用 agent_id，
+        # 出站若拿 display_name / dm: 原样查，同一个对端也会查不到。
         story_id = str(explicit.get("story_id") or "") if explicit is not None else ""
         if not story_id and msg_type in _STORY_CARRYING_TYPES:
-            # Resolve target to agent_id for story_id lookup
-            resolved = self._resolve_target_for_story(target)
+            resolved = self._canonical_target(target)
             story_id = self._story_anchor(resolved)
             if story_id:
                 print(f"[flute] Auto-injected story_id={story_id} for reply to {resolved}", flush=True)
@@ -503,15 +505,15 @@ class FluteAdapter(PlatformAdapter):
         # State machine authority lives in Flute; this just carries the key.
         # 声明路径：声明里的会话就是事实（缺失/为空 ⇒ 才回落本地会话表）。
         from shepherd.tools.send_message import _get_or_create_conv_id
-        conv_resolved = self._resolve_target_for_story(target)
+        peer_key = self._canonical_target(target)
         conversation_id = (
             str(explicit.get("conversation_id") or "") if explicit is not None else ""
-        ) or _get_or_create_conv_id(conv_resolved, msg_type)
+        ) or _get_or_create_conv_id(peer_key, msg_type)
         if conversation_id:
             body["conversation_id"] = conversation_id
         # v2.1: Auto-transmit origin (return-to-origin closed loop).
         # Priority: inbound-recorded origin (透传) → current session origin → self-initiated.
-        origin = self._origin_by_sender.get(conv_resolved, "")
+        origin = self._origin_by_sender.get(peer_key, "")
         if not origin:
             from shepherd.origin import get_origin
             origin = get_origin()
@@ -533,7 +535,7 @@ class FluteAdapter(PlatformAdapter):
                         # 只认**发出成功**（2xx）—— 没发出去就不是「在等」。
                         if msg_type == "feedback":
                             flute_closure.note_awaiting(
-                                conv_resolved,
+                                peer_key,
                                 conversation_id=conversation_id,
                                 story_id=story_id,
                             )
@@ -1314,37 +1316,19 @@ class FluteAdapter(PlatformAdapter):
             pass
         return sender_id.split(":", 1)[-1]  # fallback: use agent_id suffix
 
-    def _resolve_target_for_story(self, target: str) -> str:
-        """Resolve a target to a canonical agent_id for story_id lookup.
+    def _canonical_target(self, target: str) -> str:
+        """对端标识 ⇒ **规范键**（= agent_id）· Canonical peer key for state tables.
 
-        target can be: display_name ("牧羊人"), agent_id ("shepherd:muyangren"),
-        or channel_id ("dm:<platform>:<agent-profile>:shepherd:<profile>").
-        Returns the agent_id suitable as a key in _story_id_by_sender.
+        target 可以是 ``display_name`` / ``agent_id`` / ``dm:<A>:<B>`` 三种写法，
+        本方法把它折成状态表用的 agent_id。
+
+        🔴 实现**只有一处**：:func:`shepherd.flute_target.canonical_target`
+        —— 工具腿（``tools/send_message._send_flute``）同调它 ⇒ **登记键 = 解铃键**
+        （此前工具腿把**原始 target** 当键，``display_name`` / ``dm:`` 写法下
+        「待答」永不清除、会话复用失准）。本方法只是适配器侧的转发（补上自己的
+        agent_id —— 只有 ``dm:`` 形态需要它判哪侧是对端）。
         """
-        # DM channel: extract the other agent's id
-        if target.startswith("dm:"):
-            parts = target.split(":")
-            if len(parts) >= 5:
-                agent_a = f"{parts[1]}:{parts[2]}"
-                agent_b = f"{parts[3]}:{parts[4]}"
-                return agent_b if self.agent_id == agent_a else agent_a
-        # agent_id format (contains colon)
-        if ":" in target and not target.startswith("dm:"):
-            return target
-        # display_name -> look up in Flute DB
-        try:
-            import sqlite3
-            db = sqlite3.connect(get_flute_db_path())
-            row = db.execute(
-                "SELECT agent_id FROM flute_agents WHERE display_name = ?",
-                (target,)
-            ).fetchone()
-            db.close()
-            if row:
-                return row[0]
-        except Exception:
-            pass
-        return target
+        return flute_target.canonical_target(target, self_agent_id=self.agent_id)
 
 
 def create_flute_adapter(

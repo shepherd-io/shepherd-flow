@@ -28,6 +28,7 @@ import urllib.error
 import uuid
 from typing import Any, Awaitable, Callable, Optional
 
+from shepherd import flute_target
 from shepherd._feishu_bridge import bridge_to_feishu
 from shepherd.origin import get_origin
 
@@ -163,7 +164,7 @@ def note_story_anchor(target: str, story_id: str, *, now: Optional[float] = None
     """置位一条 Story 锚点（适配器写入；工具侧只读）· Record a story anchor.
 
     Args:
-        target: 对端 agent_id（``_resolve_target_for_story`` 归一后的键）。
+        target: 对端 agent_id（``flute_target.canonical_target`` 归一后的键）。
         story_id: 信封里的 ``story_id``（空 ⇒ 不置位，**不覆盖**既有锚点）。
         now: 注入时钟（测试用；缺省 ``time.monotonic()``）。
 
@@ -537,10 +538,21 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     agent_id = f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}"
     effective_type = flute_type or "chat"
 
+    # ── 🔑 状态键 = **规范键**（投递归属 · 本卡）────────────────────────────
+    # 宿主侧的状态表（story 锚点 / 会话表 / 入站类型 / 「待答」面）**全部按
+    # agent_id 记**（适配器入站置位）。出站侧若拿**原始 target** 当键，
+    # `display_name` / `dm:<频道号>` 这两种写法就会「登记键 ≠ 解铃键」：
+    #   · 会话复用失准（出站按显示名建会话，入站按 agent_id 读 ⇒ 读不到）
+    #   · `feedback` 留下的「待答」**永不清除**（解铃腿按入站 `sender` 解）
+    # 实现只有一处（`shepherd.flute_target`），适配器腿同调它（不各写一份）。
+    # ⚠️ 只换**状态键**：寻址（URL / 信封 `to` / 飞书桥接的名字）仍用原始 target
+    #    —— 那是对端的真实收件地址。
+    state_key = flute_target.canonical_target(target, self_agent_id=agent_id)
+
     # v4.1: If the last inbound from this target was a query, force answer
-    if effective_type == "query" and target in _pending_query_reply:
+    if effective_type == "query" and state_key in _pending_query_reply:
         effective_type = "answer"
-        _pending_query_reply.discard(target)
+        _pending_query_reply.discard(state_key)
 
     # ── 🚫 闭合型不能直发（投递归属 · 设计 §3.3）──────────────────────────
     # 位置在**归一化之后、任何状态改动之前**：
@@ -564,7 +576,7 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     # 的那一条 —— 它必须**带着 story 锚点走**（对端据此把交付绑回同一条脉络），
     # 而「闭合」本身**不再**清锚点（清理见 `story_anchor` / `forget_story_anchor`）。
     if not story_id and effective_type in ("task", "feedback", "reply", "deliver", "done"):
-        inherited = story_anchor(target)
+        inherited = story_anchor(state_key)
         if inherited:
             story_id = inherited
 
@@ -597,7 +609,7 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     # ── 🚫 A2A 只发交付（铁律）────────────────────────────────────────
     # 对端在等协议回复时，中间消息（chat / FYI）不进对端通道 —— 位置同样在
     # **生成 conv id 之前**：拒绝时一行状态都不改。
-    mid_refusal = _a2a_intermediate_refusal(target, effective_type)
+    mid_refusal = _a2a_intermediate_refusal(state_key, effective_type)
     if mid_refusal:
         return mid_refusal
 
@@ -605,7 +617,7 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     # feedback/reply/done/answer. State machine validation happens in Flute.
     conversation_id = ""
     if effective_type != "chat":
-        conversation_id = _get_or_create_conv_id(target, effective_type)
+        conversation_id = _get_or_create_conv_id(state_key, effective_type)
 
     # 🔴 会话内类型**不得无会话发出**：缺 conversation_id 时原行为照发，由对端
     #    状态机拒（现象是"发送失败"，根因却在本地少了一个前提）——同样属「改道 /
@@ -649,9 +661,12 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
             # 提问-作答（异步待答形态）：`feedback` 已发出 ⇒ 该会话标「待答」并可见
             # （对端 `reply` 到达时由适配器 clear_awaiting，下一回合继续）。
             # 只在**发送成功后**标 —— 没发出去就不是「在等」。
+            # 🔑 键用 `state_key`（规范键）：解铃腿（适配器入站 `clear_awaiting(sender)`）
+            # 按 **agent_id** 解 —— 登记键不折叠时，`display_name` / `dm:` 写法下
+            # 「待答」永不清除（可见面变噪声，还会把真实欠账减掉）。
             if effective_type == "feedback":
                 flute_closure.note_awaiting(
-                    target, conversation_id=conversation_id, story_id=story_id
+                    state_key, conversation_id=conversation_id, story_id=story_id
                 )
             # v3.2: Bridge to Feishu — summary auto-derived from story title by _feishu_bridge
             bridge_body = {"content": message}
