@@ -39,14 +39,21 @@ PROTOCOL_TYPES = ("task", "request", "query", "feedback", "reply", "deliver", "d
 
 @pytest.fixture(autouse=True)
 def _clean_state():
-    """工具侧的三张进程级表逐条用例清干净（不串味）。"""
+    """工具侧的三张进程级表逐条用例清干净（不串味）。
+
+    F6（卡片 t_xxxxxxxx）：连同「同因连续拒绝」计数一起清 —— 它**回合级**
+    （生产路径由 ``flute_closure.begin_round`` 清零），用例之间必须归零，
+    否则一条用例的连续次数会漏进下一条。
+    """
     sm._pending_story_id.clear()
     sm._conversation_by_target.clear()
     sm._inbound_type_by_sender.clear()
+    sm.reset_refusal_streaks()
     yield
     sm._pending_story_id.clear()
     sm._conversation_by_target.clear()
     sm._inbound_type_by_sender.clear()
+    sm.reset_refusal_streaks()
 
 
 def _run(coro):
@@ -171,3 +178,65 @@ def test_other_peer_is_unaffected(peer_awaiting_reply):
 def test_peer_aliases_are_recognized(peer_awaiting_reply, target):
     """`shepherd:peer-x` / `peer-x` / `dm:…` 是**同一个对端**的三种写法。"""
     assert sm._a2a_intermediate_refusal(target, "chat").startswith("❌")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ③ F6 · 同因连续拒绝的重试刹车（卡片 t_xxxxxxxx）
+# ══════════════════════════════════════════════════════════════════════
+# 证据（review F6）：`story_owner_log` id 195–199 —— 同一被拒动作在 **12 秒内
+# 重试 5 次**（同一 Story、同一 actor），理由全是「分身无派发权」。拒绝文案已写
+# 「判据是身份不是参数」，模型仍换着写法重试。
+# ⇒ 同因**连续**拒绝计数：第 2 次起给更强指引。计数器作用域 = **一个回合**
+# （`flute_closure.begin_round` 清零）—— 不留长期状态、不跨回合记账。
+
+
+def _refuse_every_creation(monkeypatch):
+    """把创建权判据钉成**恒拒**（不碰 DB / 不写留痕），靶子只在本闸。"""
+    from shepherd.flow import story_owner
+
+    monkeypatch.setattr(sm, "get_origin", lambda: "")
+    monkeypatch.setattr(
+        story_owner,
+        "may_create_story",
+        lambda *a, **kw: story_owner.Decision(
+            allowed=False, reason="分身无创建权（测试桩）", action="create"
+        ),
+    )
+
+
+def test_same_cause_refusal_gets_a_stronger_hint_from_the_second_time(monkeypatch):
+    """第 1 次 ⇒ 原文**逐字不变**；第 2 次同因 ⇒ 附更强指引并把次数说出来。"""
+    _refuse_every_creation(monkeypatch)
+
+    first = _run(sm._send_flute(PEER, "正文", "task", "story-1"))
+    second = _run(sm._send_flute(PEER, "正文", "task", "story-1"))
+
+    assert first.startswith("❌"), first
+    assert "连续被拒" not in first, "首次拒绝就加了刹车文案（不回归被破坏）"
+    assert "连续被拒 2 次" in second, second
+    assert first in second, "第 2 次的文案必须**保留**第 1 次的原文（只是追加）"
+    print(f"\n[F6 第 2 次] {second}")
+
+
+def test_a_different_cause_starts_its_own_first_strike(monkeypatch):
+    """「同因」按**因由**计数：换一条拒绝原因 ⇒ 从第 1 次重新算。"""
+    _refuse_every_creation(monkeypatch)
+
+    _run(sm._send_flute(PEER, "正文", "task", "story-1"))          # authority.create → 1
+    other = _run(sm._send_flute(PEER, "正文", "reply", "story-1"))  # conversation_missing → 1
+
+    assert other.startswith("❌"), other
+    assert "连续被拒" not in other, other
+
+
+def test_the_round_boundary_resets_the_streak():
+    """计数器**只在回合内**：回合边界（`begin_round`）清零 ⇒ 不跨回合记账。"""
+    from shepherd import flute_closure as fc
+
+    sm.reset_refusal_streaks()
+    sm._refusal("authority.create", "❌ x")
+    sm._refusal("authority.create", "❌ x")
+
+    fc.begin_round()
+
+    assert "连续被拒" not in sm._refusal("authority.create", "❌ x")

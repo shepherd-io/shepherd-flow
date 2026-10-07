@@ -116,6 +116,34 @@
 
 > 判据的替代关系：回投判据回答「第二条腿该不该发」；单一写者把第二条腿**去掉**，问题消失。
 
+### 3.7 拒绝纪律：口径一致 · 状态不改 · 同因刹车
+
+三件事，全部落在工具层 `tools/send_message._send_flute`（A2A 安全闸全链路复查的
+F4 / F5 / F6）：
+
+- **F4 · 口径一致**：`_authority_refusal` 的注释不再承诺「分身只能回派活方」这句
+  **没有判据在执行**的话。该原则的**可执行内容** = 「不得开新会话 / 不得派发」，
+  已由 `may_create_story()` / `may_dispatch()` 落地；`target` 与唤醒方的字面比对
+  **刻意不做** —— flow 侧没有可靠单一真源（`origin` 是**透传**的：上游人类发起的
+  A2A 链 `origin=feishu:*`）⇒ **半判据比不判更危险**；唯一完全不过闸的 `chat`
+  由 `_a2a_intermediate_refusal`（对端在等协议回复时拦下）独立覆盖。口径 = 注释与
+  代码一致：本闸只判「开新会话 / 派发」，**不判 target**。
+- **F5 · 拒绝不改状态**：「欠答案」标记（`tools/send_message._pending_query_reply`）
+  **不再在 `query → answer` 转换处** discard —— 那条路产出的 `answer` 是**收尾**
+  ⇒ 闭合型闸必然拒绝 ⇒ 旧行为每次都是「先清标记、后拒绝」。现在唯一清除点 =
+  **真的写出**：`flute_closure.mark_written`（只在投递成功后调用）→
+  `tools/send_message.clear_pending_query`。被拒 ⇒ 标记仍在；写出成功 ⇒ 才消失；
+  写出失败 ⇒ 仍在（下一轮可重投，重投同键）。
+- **F6 · 同因连续拒绝刹车**：`_send_flute` 的**每一处**本地拒绝都经
+  `_refusal(cause, text)` 出口 —— **同因**（`closure` / `story_missing` /
+  `authority.create` / `authority.dispatch` / `intermediate` /
+  `conversation_missing` / `system_message`）在**本回合内连续**出现 ⇒ 第 2 次起
+  附更强指引（**保留**第 1 次原文，只追加）。计数器 `_refusal_streak` 的作用域 =
+  一个回合：由 `flute_closure.begin_round()` 清零 —— **不留长期状态、不跨回合记账**。
+
+> 三条共用一句纪律：**拒绝是可发现的事实，不是可重试的参数问题**。首次文案逐字不变
+> （不回归）；只有「同因连续」才升级。
+
 ---
 
 ## 四、边界与不变量
@@ -179,6 +207,7 @@ python -m pytest tests/test_flute_closure_discipline.py tests/test_flute_story_a
 | 3.4 幂等键 | `stable_msg_id(会话, 类型, 正文)` ⇒ 出站信封带 `msg_id`（协议侧 `idempotency_key`），**跨重试稳定** |
 | 3.5 提问-作答（本轮） | **异步待答形态**：`feedback` 发出 ⇒ 标「待答」并可见（可查 ＋ 注入下一轮上下文）；对端 `reply` 到达 ⇒ 解除，本回合继续处理。**回合内挂起/恢复（阻塞等 reply）见后续卡** |
 | 3.6 摘除清单 | **保留但冻结**：适配器的「入站类型推断」与旧回投判据一行未加、一行未改（守门用例见下） |
+| 3.7 拒绝纪律（F4 / F5 / F6） | F4：`_authority_refusal` 注释与代码一致（只判开新会话 / 派发，不判 target）；F5：`_pending_query_reply` 只在 `flute_closure.mark_written`（真写出）清除；F6：每处本地拒绝经 `_refusal(cause, text)`，同因连续第 2 次起加强指引，计数器由 `begin_round` 清零 |
 
 可见面（可查 ＋ 注入）：`flute_closure.visible_surface()`（待答 / 未闭合两张表）＋
 适配器 `closure_notice()`（入站解析时一行注入，同一份可见面只注入一次）。
@@ -211,6 +240,12 @@ python -m pytest tests/test_flute_delivery_ownership.py tests/test_flute_closure
 解除）；认不出的写法**原样**进表（不发明归属、折叠幂等）；同对端两种写法落同一把键
 且不误伤别的对端；两条腿同调 `shepherd.flute_target`（换掉实现 ⇒ 两边结果一起换）。
 注册库用**临时** sqlite（`flute_target.get_flute_db_path` 注入点），出站 HTTP 与飞书桥接全桩掉。
+
+§3.7 的拒绝纪律各有定向用例：`tests/test_flute_delivery_ownership.py` 的
+「被拒 ⇒ 欠答案标记仍在 / 写出成功才消失 / 写出失败仍在」三条（F5）；
+`tests/test_a2a_protocol_guards.py` 的「第 1 次原样、第 2 次同因加强指引」「换因由从头算」
+「回合边界清零」三条（F6）。F4 是**口径**（注释与代码一致），由 `_authority_refusal`
+的 docstring 承担，无新增行为用例。
 
 **既有用例（按新契约改写，非静默丢弃）**：`tests/test_a2a_protocol_guards.py`（`done`
 从 story 闸移出、会话闸改用仍可直发的 `reply`，并新增「闭合型在最前面被拒」三条）、

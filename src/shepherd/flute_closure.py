@@ -86,11 +86,29 @@ def begin_round() -> None:
     位置必须在**模型开始干活之前**（网关在 ``process()`` 之前调用）：
     上一轮崩在半路时留下的声明绝不该被本轮当成自己的 —— 那是「张冠李戴地
     替上一轮写收尾」，正是本模块要治的静默错配。
+
+    同时清掉**工具层**的「同因连续拒绝」计数（F6）—— 那个计数器的作用域 = 一个
+    回合，回合边界是它唯一的正确归属（见 ``tools/send_message._refusal_streak``）。
     """
     with _LOCK:
         _declarations.clear()
         _round_open.clear()
         _written.clear()
+    _reset_tool_refusal_streaks()
+
+
+def _reset_tool_refusal_streaks() -> None:
+    """清零工具层「同因连续拒绝」计数（F6）· Reset the tool-side refusal streaks.
+
+    懒导入避免 tools ↔ 本模块的导入环（同 :func:`conversation_for`）。
+    清失败**不影响回合开始**（计数没清 ≠ 业务状态；最坏是上一个回合的计数残一次）。
+    """
+    try:
+        from shepherd.tools.send_message import reset_refusal_streaks
+
+        reset_refusal_streaks()
+    except Exception:  # noqa: BLE001 - 计数没清也要让回合起得来
+        pass
 
 
 def note_open(target: str, *, conversation_id: str = "") -> None:
@@ -255,7 +273,7 @@ def mark_written(target: str) -> None:
         _written.add(target)
         _unclosed.pop(target, None)
         _awaiting.pop(target, None)
-    # F5（卡片 TASK-0010）：收尾**真的写出** ⇒ 工具侧「欠答案」标记随之清除。
+    # F5（卡片 t_xxxxxxxx）：收尾**真的写出** ⇒ 工具侧「欠答案」标记随之清除。
     # 「拒绝时一行状态都不改」的纪律在工具层（``tools/send_message._send_flute``）——
     # 那里已**不再**提前 discard；本函数（只在投递成功后调用）才是「真写出」那一刻。
     # 懒导入避免 tools ↔ 本模块的导入环（同 :func:`conversation_for`）。

@@ -117,7 +117,7 @@ async def _feishu_out(chat_id: str, content: str) -> str:
 # When adapter receives a query from agent X, it adds X here.
 # When _send_flute sees a query reply to X, it forces answer.
 #
-# 🔴 生命周期（F5 · 卡片 TASK-0010）：本标记**只在答案真的写出后**清除
+# 🔴 生命周期（F5 · 卡片 t_xxxxxxxx）：本标记**只在答案真的写出后**清除
 #    （:func:`clear_pending_query` ← ``flute_closure.mark_written``）。
 #    此前在 `query → answer` 强制转换时立即 discard —— 而那条路产出的 `answer`
 #    是**收尾**，紧接着的闭合型闸必然拒绝 ⇒ 每次都是「先清标记、后拒绝」，
@@ -304,7 +304,7 @@ def _get_or_create_conv_id(target: str, msg_type: str) -> str:
 def clear_pending_query(target: str) -> bool:
     """清「欠答案」标记 —— **只在答案真的写出之后**调用 · Clear the pending-query mark.
 
-    F5（卡片 TASK-0010）：``query`` 的欠答标记此前在 ``query → answer`` 强制转换
+    F5（卡片 t_xxxxxxxx）：``query`` 的欠答标记此前在 ``query → answer`` 强制转换
     时**立即 discard**，而紧接着的闭合型闸**必然**拒绝（``answer`` 是收尾）⇒ 这条
     路径每次都是「先清标记、后拒绝」，破了本模块其他闸门严守的纪律
     （拒绝时一行状态都不改，见 :func:`_send_flute` 的三处注释）。
@@ -327,6 +327,50 @@ def clear_pending_query(target: str) -> bool:
         return False
     _pending_query_reply.discard(key)
     return True
+
+
+# ── F6 · 同因连续拒绝的重试刹车（**回合级**）────────────────────────────
+# 证据：`story_owner_log` id 195–199 —— 同一被拒动作在 **12 秒内重试 5 次**
+#（同一 Story、同一 actor），理由全是「分身无派发权」。拒绝文案已写「判据是身份
+# 不是参数」，模型仍换着写法重试。
+# 判据（机械可保证）：**同一条拒绝因由**在**本回合内连续**出现 ⇒ 第 2 次起附上
+# 更强指引（明说重试 / 改参数不会改变结果）。
+# 🔴 作用域 = **一个回合**：计数器由回合边界清零（``flute_closure.begin_round``
+#    调 :func:`reset_refusal_streaks`）—— **不留长期状态、不跨回合记账**。
+_refusal_streak: dict[str, int] = {}
+
+
+def reset_refusal_streaks() -> None:
+    """回合边界清零「同因连续拒绝」计数（作用域 = 一个回合）· Round-scoped reset."""
+    _refusal_streak.clear()
+
+
+def _streak(cause: str) -> int:
+    """记一次「同因拒绝」并返回本回合的**连续**次数（1 = 本回合首次）。"""
+    key = (cause or "").strip() or "refused"
+    count = _refusal_streak.get(key, 0) + 1
+    _refusal_streak[key] = count
+    return count
+
+
+def _refusal(cause: str, text: str) -> str:
+    """本模块**本地拒绝**的统一出口：第 2 次同因起附更强指引（F6）。
+
+    「同因」= 拒绝的**判据因由**（``closure`` / ``story_missing`` /
+    ``authority.create`` / ``authority.dispatch`` / ``intermediate`` /
+    ``conversation_missing``）—— 与具体参数无关，所以「换个参数 / 换个 target
+    写法再试」同样被计数。
+
+    首次同因拒绝 ⇒ **原样返回**（现有文案逐字不变 ⇒ 不回归）。
+    """
+    count = _streak(cause)
+    if count < 2:
+        return text
+    return (
+        f"{text}\n🔁 本回合同一原因已连续被拒 {count} 次 —— **判据是身份与契约，"
+        "不是参数**：重试、改 target 写法、改类型都不会改变结果。"
+        "请停止这一类尝试 —— 要么按上面的正确姿势做，要么交回派活方 / 本体。"
+    )
 
 
 _SYSTEM_PATTERNS = [
@@ -545,7 +589,7 @@ def _authority_refusal(effective_type: str, story_id: str) -> str:
       ② **非所有者无派发权** —— 带 ``story_id`` 时按该 Story 的所有者判
          （``task`` / ``request`` 是派发类；``query`` 只受 ① 管）
 
-    🔴 **本闸不做「target == 唤醒方」的字面比对**（F4 口径 · 卡片 TASK-0010）：
+    🔴 **本闸不做「target == 唤醒方」的字面比对**（F4 口径 · 卡片 t_xxxxxxxx）：
        设计 §2.2 ③「一个智能体只能回派活方」在**硬约束**（§四 四条：所有权 /
        创建权 / 派发权 / 转让）里的**可执行内容只有**「不得开新会话、不得派发」
        —— 正由上面两条判据落地；它的原话是「不能向第三方**发起新任务**」，
@@ -568,14 +612,18 @@ def _authority_refusal(effective_type: str, story_id: str) -> str:
     if opens_conversation:
         judge = owner_model.may_create_story()
         if not judge.allowed:
-            return (
+            return _refusal(
+                "authority.create",
                 "❌ 分身无创建权 · incarnation may not open a new conversation: "
-                f"{judge.reason}"
+                f"{judge.reason}",
             )
     if effective_type in ("task", "request"):
         judge = owner_model.may_dispatch(story_id)
         if not judge.allowed:
-            return f"❌ 非所有者无派发权 · not the owner: {judge.reason}"
+            return _refusal(
+                "authority.dispatch",
+                f"❌ 非所有者无派发权 · not the owner: {judge.reason}",
+            )
     return ""
 
 
@@ -599,7 +647,7 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     state_key = flute_target.canonical_target(target, self_agent_id=agent_id)
 
     # v4.1: If the last inbound from this target was a query, force answer.
-    # 🔴 F5（卡片 TASK-0010）：**不在这里 discard** —— 这条路的产物是**收尾**
+    # 🔴 F5（卡片 t_xxxxxxxx）：**不在这里 discard** —— 这条路的产物是**收尾**
     #    （``answer ∈ DIRECT_SEND_TYPES``），紧接着的闭合型闸**必然**拒绝 ⇒
     #    原先的「先清标记、后拒绝」破了本模块其他闸门严守的纪律
     #    （拒绝时一行状态都不改）。「欠答案」标记改由**真的写出**清除：
@@ -615,13 +663,14 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     from shepherd import flute_closure
 
     if effective_type in flute_closure.DIRECT_SEND_TYPES:
-        return (
+        return _refusal(
+            "closure",
             f"❌ 闭合型 `{effective_type}` 不能直发 —— 收尾只能**声明**"
             "（收尾单一写者：框架在回合边界写出一次，重试同键、可对账）。\n"
             f'请改用 `declare_closure(target="{target}", '
             f'closure_type="{"answer" if effective_type == "answer" else "deliver"}", '
             'body="…")`：多次声明以最后一次为准；不声明 ⇒ 本轮不写，'
-            "会话留在未闭合可见面（可查、注入下一轮上下文）。"
+            "会话留在未闭合可见面（可查、注入下一轮上下文）。",
         )
 
     # v4.1: Auto-inherit story_id from inbound task context.
@@ -635,7 +684,10 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
 
     # v4.1: Filter system messages (gateway shutdown, restart, etc.)
     if _is_system_message(message):
-        return "❌ 此消息为系统通知，不应通过牧笛发送。Flute 仅用于 A2A Agent 通信。"
+        return _refusal(
+            "system_message",
+            "❌ 此消息为系统通知，不应通过牧笛发送。Flute 仅用于 A2A Agent 通信。",
+        )
 
     # ── 🚫 类型对齐状态机：缺前提就**直接失败**，不做静默改道（设计 §九）──────
     # 🔴 原行为是「缺 story_id ⇒ 悄悄把类型改成 chat」（v3.2 为防子智能体回声）。
@@ -645,10 +697,11 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     #    ⇒ **直接失败 ＋ 明确报错**；要不要改道由调用方**显式**决定（它才知道
     #    自己这一条到底是在推进会话、还是单纯发个通道消息）。
     if effective_type in _STORY_REQUIRED_TYPES and not story_id:
-        return (
+        return _refusal(
+            "story_missing",
             f"❌ 类型 `{effective_type}` 需要 story_id（缺 ⇒ 状态机不认）。"
             "本条**不作静默改道**：要么补齐 story_id，"
-            '要么显式用 flute_type="chat" 发普通通道消息。'
+            '要么显式用 flute_type="chat" 发普通通道消息。',
         )
 
     # ── 🚫 创建权 / 派发权闸（P0 · 设计 §L2.5）──────────────────────────
@@ -664,7 +717,7 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     # **生成 conv id 之前**：拒绝时一行状态都不改。
     mid_refusal = _a2a_intermediate_refusal(state_key, effective_type)
     if mid_refusal:
-        return mid_refusal
+        return _refusal("intermediate", mid_refusal)
 
     # v4.1: conversation_id — generated for task/query (发起方), reused for
     # feedback/reply/done/answer. State machine validation happens in Flute.
@@ -676,10 +729,11 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     #    状态机拒（现象是"发送失败"，根因却在本地少了一个前提）——同样属「改道 /
     #    把根因推给别人」。这里当场说清楚。
     if effective_type in _CONVERSATION_REQUIRED_TYPES and not conversation_id:
-        return (
+        return _refusal(
+            "conversation_missing",
             f"❌ 类型 `{effective_type}` 需要**活跃会话**（缺 conversation_id，"
             "对端状态机会拒）。"
-            '改用 flute_type="chat"，或由发起方用 task/request 开一轮。'
+            '改用 flute_type="chat"，或由发起方用 task/request 开一轮。',
         )
 
     if target.startswith("dm:") or target in ("general", "bug-reports", "task-queue"):

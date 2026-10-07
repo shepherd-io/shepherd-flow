@@ -321,7 +321,7 @@ async def test_a_query_reply_is_also_routed_to_the_declaration(monkeypatch):
 
 
 async def test_the_query_mark_is_cleared_only_when_the_closure_is_really_written():
-    """F5（卡片 TASK-0010）：标记由「**真的写出**」清除 —— 与声明制挂钩。
+    """F5（卡片 t_xxxxxxxx）：标记由「**真的写出**」清除 —— 与声明制挂钩。
 
     ``query → answer`` 被拒 ⇒ 标记仍在（上一条用例）；收尾声明经框架写出**成功**
     ⇒ 标记随之消失。改前是「转换即清」，与「真写出」无关。
