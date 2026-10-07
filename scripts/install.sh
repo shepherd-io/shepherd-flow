@@ -71,7 +71,7 @@
 #
 # 自检 · doctor（D11–D15；只读，不修）
 #   `bash <检出>/scripts/install.sh doctor`（离线可用）；
-#   机器上什么都没有时：`curl -fsSL https://mumu.studio/shepherd/install.sh | bash -s -- doctor`
+#   机器上什么都没有时：`curl -fsSL https://shepherd-flow.io/install.sh | bash -s -- doctor`
 #   （引导文件把当前 main 取成临时检出再执行安装器 ⇒ doctor 看到的仍是「一个真检出」）。
 #   为什么是安装器的子命令：智能体起不来时它**必须还能跑** ⇒ 不依赖网关进程、不 import 网关。
 #   检查分层（按「起不来」的真实因果排序）：
@@ -194,7 +194,7 @@ DEFAULT_INSTALL_DIR="$HOME/.shepherd/shepherd-flow"
 #   不依赖网关进程、**不 import 网关**（无 lark_oapi 也要能跑完）。安装器本就是
 #   「bash + 现成检出」，是最合适的宿主。两条入口：
 #     ① bash <检出>/scripts/install.sh doctor                    （离线可用）
-#     ② curl -fsSL https://mumu.studio/shepherd/install.sh | bash -s -- doctor
+#     ② curl -fsSL https://shepherd-flow.io/install.sh | bash -s -- doctor
 #        （引导文件把当前 main 取成临时检出再执行安装器 ⇒ doctor 仍看到「一个真检出」）
 #
 # 输出契约（D12）

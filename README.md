@@ -56,7 +56,7 @@ npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # dup pre
 
 ```bash
 bash ~/.shepherd/shepherd-flow/scripts/install.sh doctor                 # 本机已有检出（离线可用）
-curl -fsSL https://mumu.studio/shepherd/install.sh | bash -s -- doctor   # 机器上还什么都没有
+curl -fsSL https://shepherd-flow.io/install.sh | bash -s -- doctor   # 机器上还什么都没有
 ```
 
 ```bash

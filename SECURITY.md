@@ -4,10 +4,7 @@ Shepherd takes security seriously. This document describes how to report a vulne
 
 ## Reporting a Vulnerability
 
-**Do not open a public issue for security vulnerabilities.** Report privately via:
-
-- [GitHub Security Advisories](https://github.com/shepherd-io/shepherd-flow/security/advisories/new) (preferred)
-- Email: `security@mumu.studio`
+**Do not open a public issue for security vulnerabilities.** Report privately via [GitHub Security Advisories](https://github.com/shepherd-io/shepherd-flow/security/advisories/new).
 
 You should receive an acknowledgement within 72 hours. We do **not** currently operate a bug bounty program.
 
