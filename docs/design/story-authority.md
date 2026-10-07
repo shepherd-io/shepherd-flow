@@ -384,9 +384,78 @@ python -m pytest tests/ -k flute -q                    # 出站类型与收据�
 
 ---
 
+## 十四、入站通道判定与物化 Story 的归置（闸的三个补口）
+
+本节记录「A2A 安全闸全链路复查」里三项缺陷的修法与判据：入站通道判定的**双信号**、
+入站物化 Story 的**创建留痕**、`claim_owner` 的**分身判据**与**被拒 Story 的归置**。
+三者都落在同一条入站 `request` 路径上（`gateway` 分类 → `flow` 物化 → `story_owner` 登记）。
+
+### 14.1 入站通道判定：双信号 ＋ 两层方向纪律
+
+- **判据（两个信号任一命中 ⇒ 系统调度通道）**：`_flute_original` 载荷存在，**或** `chat_id`
+  以 `flute:` 开头（与 `_inbound_platform` 同源常量），**或** 适配器自报 `platform == 'flute'`。
+- **为什么必须双信号**：桥接同时落下两样证据（`chat_id = "flute:<...>"` ＋ `_flute_original`）。
+  只认载荷时，一条**丢了载荷**的牧笛帧会被投递层认作牧笛（不误投人类渠道）、却被权限层
+  判成 `human` ⇒ 不记分身、无署名 ⇒ `is_incarnation=False` ⇒ `may_create_story()` 放行创建权。
+- **两层方向纪律（方向相反，各自写死，禁止「统一成一套」）**：
+  - 投递层 `_inbound_platform`：判不出 ⇒ **fail-open**（照旧投递，绝不丢正文）；
+  - 权限层 `_inbound_channel`：判不出 ⇒ **fail-closed**（按 `system` 处理 ＋ 告警，
+    绝不把「本体身份」白送出去）。
+- 代码：`src/shepherd/gateway/core.py`（`_inbound_channel` / `_inbound_platform`）。
+
+### 14.2 入站物化 Story 的 `create` 留痕
+
+入站 `request` 由框架替本体物化成 Story（`story_triggers.source_type = flute-request`）。
+该路径此前只有 `claim` 行（且发起方是分身），**没有** `create` 行 —— 创建留痕与 Story
+关联不上。现在物化后补一条同口径留痕：`action='create'`、`allowed=1`、**带 `story_id`**、
+归属记在**本体**（`actor_by` 为空）。
+
+只挂 `flute-request`：工具层的创建已由 `may_create_story` 自己留痕，重复记等于
+「一行一件事写两行」。代码：`src/shepherd/flow/trigger.py`。
+
+### 14.3 `claim_owner`：发起方不得是分身
+
+所有权登记只接受**本体**形态。除既有的「候选字符串必须本体形态」外，新增一条判据：
+**发起方自己**是分身 ⇒ 拒绝 ＋ 留痕（`REASON_CLAIM_INCARNATION`），且
+**一行状态都不改** —— 拒绝的语义就是「什么都没发生」。
+
+框架替本体执行的登记（`flow/trigger.py` 的物化原语）显式以本体名义发起，不把
+「框架的登记动作」记成「某个分身在登记」。代码：`src/shepherd/flow/story_owner.py`。
+
+### 14.4 被拒 Story 的归置：待收口队列 ＋ 超时归档
+
+被拒的 Story 必须有**明确归宿**，不留永久 `open`（实证：入站物化的 Story 只由本体收口，
+分身被拒后无人推进 ⇒ 积压十几小时）。两个动作都是机械的：
+
+1. **拒后转队列**（`mark_awaiting_closure`）：`may_dispatch` 的拒绝分支里入队 ——
+   「有人想推进它、被拒了」正是「它需要所有者回来收口」的确证。**幂等**：同一 Story
+   只记一次（未了结的 `await_closure` 行存在即不再写）。
+2. **超时归档**（`expire_awaiting_closure`，阈值 `AWAIT_CLOSURE_HOURS = 12`）：
+   只扫**该本体名下**的队列；Story 仍存在、未归档、**没有任何进度日志**（有人在做就不动，
+   宁可漏也不误伤）⇒ 用 `flow.db` 现成的 `archive_story` 归档（可 reopen，不删数据），
+   并留一条 `expire` 留痕。
+
+**队列不新造存储**：队列即 `story_owner_log` 里**未了结**的 `await_closure` 行 ——
+「了结」＝ 其后有 `allowed=1` 的 `dispatch` 行（本体回来推进过）或已被 `expire` 结算。
+超时收账挂在入站 `request` 的落点（每次新 `request` 落地前顺手收一次）。
+
+### 14.5 验证方式
+
+```bash
+python -m pytest tests/test_a2a_intake_hardening.py -q          # 定向：F3 / F1 / F2
+python -m pytest tests/test_story_owner_model.py tests/test_avatar_wiring_scope.py \
+    tests/test_story_delivery_archive.py tests/test_avatar_handoff.py -q   # 受影响回归
+```
+
+证据口径：驱动**真实**模块（`gateway.core` 分类器 ＋ `flow.story_owner` ＋ 真 `flow.db`），
+断言落在 **DB 行**（`flow_stories` / `story_owner_log`）与分类器返回值上 —— 不做字符串匹配。
+
+---
+
 ## 十三、代码位置（实现索引）
 
-- `src/shepherd/flow/story_owner.py` —— Story 所有者模型
+- `src/shepherd/flow/story_owner.py` —— Story 所有者模型（＋ `mark_awaiting_closure` /
+  `expire_awaiting_closure` / `record_creation`：待收口队列与创建留痕，见 §十四）
 - `src/shepherd/tools/story.py` —— 需求工具（`owner` 动作 = 所有权查看 / 转让）
 - `src/shepherd/flow/summary_mode.py` —— 汇报回合（含超时兜底、工具收窄开关）
 - `src/shepherd/tools/registry.py` —— 工具策略（名字级 ＋ 调用级；fail-closed）
