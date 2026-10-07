@@ -34,6 +34,7 @@
 #   bash scripts/install.sh                            # 零参数：有终端 ⇒ 进交互向导
 #   bash scripts/install.sh --admin --model <模型> [--dir <落点>]          # 管理员实例
 #   bash scripts/install.sh --profile <id> --model <模型> [--dir <落点>]   # 普通实例
+#   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
 #
 # 选项
 #   --dir DIR         安装目录（检出落点；默认 $HOME/.shepherd/shepherd-flow）
@@ -68,6 +69,21 @@
 #   role=platform-admin ⇒ shepherd-listener.service；其余 ⇒ shepherd-<profile>.service
 #   bash 不自己拼名字 —— 一律向生成器 `service_unit resolve` 取（否则就是第二份真相）。
 #
+# 自检 · doctor（D11–D15；只读，不修）
+#   `bash <检出>/scripts/install.sh doctor`（离线可用）；
+#   机器上什么都没有时：`curl -fsSL https://mumu.studio/shepherd/install.sh | bash -s -- doctor`
+#   （引导文件把当前 main 取成临时检出再执行安装器 ⇒ doctor 看到的仍是「一个真检出」）。
+#   为什么是安装器的子命令：智能体起不来时它**必须还能跑** ⇒ 不依赖网关进程、不 import 网关。
+#   检查分层（按「起不来」的真实因果排序）：
+#     A 环境 → B 检出与运行环境 → C 身份与配置 → D 服务 → E 日志特征
+#                    → F 数据面 → G 出站可达性 → H 框架校验（能委托的都委托）
+#   输出：一行一检查 `[OK]/[WARN]/[FAIL] <检查项> — <结论>`；非 OK 的行附**一条**修复
+#   命令（**不自动修**）。退出码：无 FAIL ⇒ 0；有 FAIL ⇒ 1。
+#   只读：不改任何文件、不落任何值（env 只报「空 / 非空」，绝不打印值）；DB 用只读
+#   URI + 2s 超时（照 Hermes doctor：短超时让 doctor 在写者持锁时也能秒回）。
+#   doctor 的落点默认 = **脚本自己所在的检出**（跑的就是它）；--profile 未给时取
+#   SHEPHERD_PROFILE，再回落到框架默认身份。
+#
 # 零参数范式 · Zero-parameter wizard（D5–D8；对齐 Hermes 的交互取向）
 #   什么都不带、且有终端 ⇒ 进**三问向导**（身份 / 模型 / 安装目录），全部回车即用默认值；
 #   向导只负责把参数问出来，产出直接喂给同一条九阶段流程 —— 等价于显式
@@ -92,7 +108,8 @@
 #   SHEPHERD_REPO_URL         仓库来源（等价 --repo-url）
 #   SHEPHERD_INSTALL_VERBOSE  1 = 不折叠子进程输出（CI / 排障）
 #
-# 退出码: 0 = 成功; 1 = 安装失败; 2 = 用法/环境错误（含非交互缺 --model、向导输入非法 ——
+# 退出码: 0 = 成功（doctor：无 FAIL）; 1 = 安装失败 / doctor 有 FAIL;
+#         2 = 用法/环境错误（含非交互缺 --model、向导输入非法 ——
 #         **在任何落盘之前**退出 ⇒ 用法错误一个目录/文件都不产生）
 set -uo pipefail
 
@@ -112,6 +129,10 @@ UNIT_DIR=""
 SKIP_PROFILE=0
 ADMIN=0
 ENABLE=1
+#: 子命令 doctor（D11）：与安装流程**平行**的一条只读路径（见下方 doctor 段）
+DOCTOR=0
+#: --profile 是否由调用方显式给出（doctor 的身份默认值要如实说明来源）
+PROFILE_GIVEN=0
 #: 凭据为空导致自动不 enable（D10）—— 与显式 `--no-enable` 分开记，收尾文案才不说谎
 ENABLE_SKIPPED=0
 DRY_RUN=0
@@ -131,8 +152,9 @@ usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    doctor)        DOCTOR=1; shift ;;
     --dir)         INSTALL_DIR="${2:-}"; shift 2 ;;
-    --profile)     PROFILE="${2:-}"; shift 2 ;;
+    --profile)     PROFILE="${2:-}"; PROFILE_GIVEN=1; shift 2 ;;
     --name)        NAME="${2:-}"; shift 2 ;;
     --model)       MODEL="${2:-}"; shift 2 ;;
     --repo-url)    REPO_URL="${2:-}"; shift 2 ;;
@@ -163,6 +185,660 @@ UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
 # 对齐「代码库放 .shepherd 下」的目标形态（嵌套安全性已核查：仓库在
 # SHEPHERD_HOME 内不影响任何阶段 —— 数据/日志/profile 均按显式路径读写）。
 DEFAULT_INSTALL_DIR="$HOME/.shepherd/shepherd-flow"
+
+# ══ doctor · 自检（D11–D15）════════════════════════════════════════════════
+# 设计：docs/design/configuration.md §7.6「doctor 自检」（决策 D11–D15）
+#
+# 为什么是安装器的子命令（D11）
+#   用户口径：「智能体本身也没有起来的情况下，可以简单查一下」⇒ 它**必须还能跑**：
+#   不依赖网关进程、**不 import 网关**（无 lark_oapi 也要能跑完）。安装器本就是
+#   「bash + 现成检出」，是最合适的宿主。两条入口：
+#     ① bash <检出>/scripts/install.sh doctor                    （离线可用）
+#     ② curl -fsSL https://mumu.studio/shepherd/install.sh | bash -s -- doctor
+#        （引导文件把当前 main 取成临时检出再执行安装器 ⇒ doctor 仍看到「一个真检出」）
+#
+# 输出契约（D12）
+#   一行一检查 `[OK]/[WARN]/[FAIL] <检查项> — <结论>`；非 OK 的行附**一条**修复命令，
+#   一律**不自动修**（`--fix` 属 P1 议题：先「查得准」，再谈「修得对」）。
+#   退出码：无 FAIL ⇒ 0；有 FAIL ⇒ 1。
+#
+# 只读（D14）
+#   不改任何文件、不落任何值：env 文件只报「空 / 非空」（**绝不打印值**）；DB 用只读
+#   URI + 2s 超时（照 Hermes doctor：短超时让它在写者持锁时也能秒回；只读连接还保证
+#   我们不把 WAL 恢复动作变成一次写事务）。
+#
+# 委托优先（不重复实现）
+#   单元名派生 ⇒ python -m shepherd.deploy.service_unit resolve（单一真源）
+#   配置校验   ⇒ shepherd profile validate（背后是 config_validator）
+#   「飞书长连接已建立」判据 ⇒ 与 shepherd.readiness.is_lark_connected_line 同判据
+#                （`connected to ` 且**排除** `disconnected` —— 后者是同一句话的否定
+#                 形态，判成就绪会得出「刚断线 = 已连上」的反向结论）
+
+# doctor 的结论计数（只用于收尾合计与退出码）
+DOCTOR_FAILS=0
+DOCTOR_WARNS=0
+
+doctor_ok() { printf '[OK]   %s — %s\n' "$1" "$2"; }
+doctor_warn() {
+  DOCTOR_WARNS=$((DOCTOR_WARNS + 1))
+  printf '[WARN] %s — %s\n' "$1" "$2"
+  [ -n "${3:-}" ] && printf '       修复: %s\n' "$3"
+  return 0
+}
+doctor_fail() {
+  DOCTOR_FAILS=$((DOCTOR_FAILS + 1))
+  printf '[FAIL] %s — %s\n' "$1" "$2"
+  [ -n "${3:-}" ] && printf '       修复: %s\n' "$3"
+  return 0
+}
+
+# 从 env 骨架里取值：只认 `KEY=值` 形态（脚本自己生成的就是这个形态）。
+# 空 / 键不存在 / 文件不存在 ⇒ 空输出（调用方据此判「未填」）。
+env_value_of() {
+  local f="$1" k="$2"
+  [ -f "$f" ] || return 0
+  awk -v k="$k" -F= '
+    $1 == k { sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]\r]+$/, ""); print; exit }
+  ' "$f"
+}
+
+# 框架解释器：本检出 venv **且真能 import 本仓库**才算可用 —— 委托 service_unit /
+# profile validate / 读配置都要它。拿不到就逐项降级，**降级也要出结论**：不许崩、
+# 不许挂（验收判据「依赖装不上时 doctor 仍能跑完并给出结论」）。
+doctor_python() {
+  if [ -x "$VENV_PY" ] && "$VENV_PY" -c 'import shepherd' >/dev/null 2>&1; then
+    printf '%s' "$VENV_PY"
+  fi
+}
+
+# 从框架侧读一个点分配置项（**单一真源**：bash 里不另抄键名/角色映射）。
+# 无解释器 / profile 读不到 / 路径不存在 ⇒ 空输出（调用方据此降级，绝不猜）。
+doctor_cfg() {  # <解释器> <点分路径>
+  [ -n "$1" ] || return 0
+  "$1" -c '
+import sys
+try:
+    from shepherd.config_loader import load_profile_config
+    cfg = load_profile_config(sys.argv[1], sys.argv[2])
+except Exception:
+    raise SystemExit(0)
+cur = cfg
+for part in sys.argv[3].split("."):
+    cur = cur.get(part) if isinstance(cur, dict) else None
+    if cur is None:
+        raise SystemExit(0)
+print(cur if isinstance(cur, str) else "")
+' "$PROFILE" "$SHEPHERD_HOME" "$2" 2>/dev/null || true
+}
+
+# env 骨架里某个键的状态：missing（键不存在）/ empty（键在但无值）/ filled（有值）。
+# **只回状态**，绝不输出值（红线：凭据值不进屏幕、不进日志）。
+doctor_env_state() {  # <文件> <键名>
+  local f="$1" k="$2"
+  [ -f "$f" ] || { printf 'missing'; return 0; }
+  grep -qE "^[[:space:]]*${k}=" "$f" 2>/dev/null || { printf 'missing'; return 0; }
+  if [ -n "$(env_value_of "$f" "$k")" ]; then printf 'filled'; else printf 'empty'; fi
+}
+
+# 该身份在 unit-dir 下的单元文件。身份由**单元自己声明的** SHEPHERD_PROFILE 认 ——
+# 不是文件名（文件名恰恰是被检查的对象）。
+doctor_units_for_profile() {
+  local f
+  [ -d "$UNIT_DIR" ] || return 0
+  for f in "$UNIT_DIR"/*.service; do
+    [ -f "$f" ] || continue
+    grep -qxF "Environment=SHEPHERD_PROFILE=$PROFILE" "$f" 2>/dev/null && printf '%s\n' "$f"
+  done
+}
+
+# 单元文件里某个 Environment= 的值（取首个匹配）。
+doctor_unit_var() {  # <单元文件> <变量名>
+  sed -n -E "s/^Environment=$2=(.*)$/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+# 启用态的**文件系统痕迹**（`*.wants/` 下的链接）。只在 unit-dir 被重定向时用：
+# systemctl 只认它启动时固定的搜索路径，重定向它看不见该单元（与 service_unit
+# 里「刻意不调 systemctl」同一理由）。lexists 含悬空链接（链接在 = 曾 enable 过）。
+doctor_unit_enabled_fs() {  # <单元名>
+  local d
+  for d in "$UNIT_DIR"/*.wants "$UNIT_DIR"/*.requires; do
+    [ -d "$d" ] || continue
+    [ -e "$d/$1" ] || [ -L "$d/$1" ] || continue
+    return 0
+  done
+  return 1
+}
+
+# 出站原语：**只握手、不调用**（不花钱、无副作用），一律带超时（doctor 不许挂）。
+doctor_dns() { timeout 5 getent hosts "$1" >/dev/null 2>&1; }
+doctor_tcp() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" >/dev/null 2>&1; }
+doctor_tls() {
+  timeout 8 openssl s_client -connect "$1:443" -servername "$1" -brief </dev/null \
+    >/dev/null 2>&1
+}
+
+doctor_main() {
+  # 落点默认 = **脚本自己所在的检出**（跑的就是它，不必再告诉它）；脚本不在检出内
+  # ⇒ 回落到安装器默认落点（B1 行会如实报出来）。**先定落点**：下面所有路径都由它派生。
+  if [ -z "$INSTALL_DIR" ]; then
+    if [ -n "$SCRIPT_REPO" ] && git -C "$SCRIPT_REPO" rev-parse --show-toplevel >/dev/null 2>&1; then
+      INSTALL_DIR="$SCRIPT_REPO"
+    else
+      INSTALL_DIR="$DEFAULT_INSTALL_DIR"
+    fi
+  fi
+  VENV="$INSTALL_DIR/.venv"
+  VENV_PY="$VENV/bin/python"
+
+  local py="" fixpy="" f="" unit="" actual_name="" expected_name=""
+  local pyaml="$SHEPHERD_HOME/profiles/$PROFILE/profile.yaml"
+  local env_shared="$SHEPHERD_HOME/shared.env"
+  local env_profile="$SHEPHERD_HOME/profiles/$PROFILE/profile.env"
+  local role="" u_profile="" u_home="" u_sh="" key="" kstate=""
+  local mig_dir="$INSTALL_DIR/src/shepherd/migrations" mig_count=0 sqltool=""
+  local db="" val="" applied="" vout="" vrc="" h="" ws_ts="" log_recent=""
+  local -a units=() dbs=() hosts=() drift=()
+
+  fixpy="$VENV_PY"
+  [ -x "$fixpy" ] || fixpy="python3"
+
+  printf '\n🩺 Shepherd doctor · 自检（只读 · 不自动修）\n'
+  printf '   身份: %s（%s）\n' "$PROFILE" "${PROFILE_ORIGIN:---profile 显式给出}"
+  printf '   检出: %s\n' "$INSTALL_DIR"
+  printf '   数据: %s\n' "$SHEPHERD_HOME"
+  printf '   单元: %s\n\n' "$UNIT_DIR"
+
+  py="$(doctor_python)"
+
+  # ── A 环境 ──────────────────────────────────────────────────────────
+  if command -v git >/dev/null 2>&1; then
+    doctor_ok "A1 git" "$(git --version 2>&1 | head -n 1)"
+  else
+    doctor_fail "A1 git" "未安装 git" "apt-get install -y git（或用发行版包管理器）"
+  fi
+
+  if command -v python3 >/dev/null 2>&1 \
+     && python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+    doctor_ok "A2 python3 >= 3.11" "$(python3 -V 2>&1)"
+  else
+    doctor_fail "A2 python3 >= 3.11" "当前: $(python3 -V 2>&1 || printf '未安装 python3')" \
+      "安装 python3 >= 3.11"
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    doctor_ok "A3 用户级 systemd" "systemctl 可用"
+  else
+    doctor_warn "A3 用户级 systemd" "无 systemctl ⇒ 服务不会常驻（其余可用）" \
+      "装 systemd（或改为前台运行网关）"
+  fi
+
+  if command -v loginctl >/dev/null 2>&1; then
+    if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)" = "yes" ]; then
+      doctor_ok "A4 linger" "已开启（注销后用户级服务仍常驻）"
+    else
+      doctor_warn "A4 linger" "未开启：注销后用户级服务会随之停止" \
+        "sudo loginctl enable-linger $(id -un)"
+    fi
+  else
+    doctor_warn "A4 linger" "无 loginctl ⇒ 无法检查 linger（取不到）" ""
+  fi
+
+  if command -v uv >/dev/null 2>&1; then
+    doctor_ok "A5 uv" "$(uv --version 2>&1 | head -n 1)"
+  else
+    doctor_warn "A5 uv" "无 uv ⇒ 安装会回退 python3 -m venv + pip" ""
+  fi
+
+  # ── B 检出与运行环境 ────────────────────────────────────────────────
+  if git -C "$INSTALL_DIR" rev-parse --show-toplevel >/dev/null 2>&1; then
+    doctor_ok "B1 检出" "git 检出（HEAD $(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null)）"
+    if git -C "$INSTALL_DIR" rev-parse --verify --quiet "refs/remotes/origin/main" >/dev/null 2>&1; then
+      local behind=""
+      behind="$(git -C "$INSTALL_DIR" rev-list --count HEAD..origin/main 2>/dev/null || printf '?')"
+      if [ "$behind" = "0" ]; then
+        doctor_ok "B2 与 origin/main" "已同步"
+      elif [ "$behind" = "?" ]; then
+        doctor_warn "B2 与 origin/main" "比较失败（取不到）" "git -C $INSTALL_DIR fetch origin"
+      else
+        doctor_warn "B2 与 origin/main" "落后 $behind 个提交（代码不是最新，可能缺修复）" \
+          "git -C $INSTALL_DIR pull --ff-only"
+      fi
+    else
+      doctor_warn "B2 与 origin/main" "本地无 origin/main 引用 ⇒ 无法比较（取不到）" \
+        "git -C $INSTALL_DIR fetch origin"
+    fi
+  else
+    doctor_fail "B1 检出" "$INSTALL_DIR 不是 git 检出" \
+      "bash scripts/install.sh --dir <落点> --profile $PROFILE --model <模型>（或把检出放到该落点）"
+  fi
+
+  if [ -x "$VENV_PY" ]; then
+    doctor_ok "B3 解释器" "$VENV_PY（$("$VENV_PY" -V 2>&1)）"
+  else
+    doctor_fail "B3 解释器" "缺 $VENV_PY（venv 没建 / 被删）" \
+      "重跑安装器的 venv + python-deps 阶段: bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>"
+  fi
+  if [ -n "$py" ]; then
+    doctor_ok "B4 import shepherd" "解释器里已装好本仓库（editable）"
+  else
+    doctor_fail "B4 import shepherd" "解释器不能 import shepherd" \
+      "重跑安装器的 python-deps 阶段（editable 装本仓库）: bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>"
+  fi
+
+  # ── C 身份与配置 ────────────────────────────────────────────────────
+  # 只报「空 / 非空」—— **任何情况下都不打印值**（红线）。
+  if [ -f "$pyaml" ]; then
+    role="$(doctor_cfg "$py" "role")"
+    if [ -n "$py" ]; then
+      if "$py" -c '
+import sys
+from shepherd.config_loader import load_profile_config
+load_profile_config(sys.argv[1], sys.argv[2])
+' "$PROFILE" "$SHEPHERD_HOME" >/dev/null 2>&1; then
+        doctor_ok "C1 profile.yaml" "可解析${role:+（role=$role）}"
+      else
+        doctor_fail "C1 profile.yaml" "$pyaml 解析失败（YAML 语法 / 合并层出错）" \
+          "检查 $pyaml 与 $SHEPHERD_HOME/shared.yaml"
+      fi
+    else
+      doctor_warn "C1 profile.yaml" "文件在，但无框架解释器 ⇒ 无法解析校验（取不到）" ""
+    fi
+  else
+    doctor_fail "C1 profile.yaml" "身份 $PROFILE 未创建（缺 $pyaml）" \
+      "bash scripts/install.sh --profile $PROFILE --model <模型>"
+  fi
+
+  if [ ! -f "$env_shared" ]; then
+    doctor_fail "C2 shared.env 权限" "缺 $env_shared" \
+      "重跑安装器的 config 阶段（只写键名骨架）: bash scripts/install.sh --profile $PROFILE --model <模型>"
+  else
+    local shared_perm=""
+    shared_perm="$(stat -c '%a' "$env_shared" 2>/dev/null || printf '?')"
+    if [ "$shared_perm" = "600" ]; then
+      doctor_ok "C2 shared.env 权限" "600"
+    else
+      doctor_fail "C2 shared.env 权限" "当前 $shared_perm（应 600：里面是凭据）" \
+        "chmod 600 $env_shared"
+    fi
+  fi
+
+  key="$(doctor_cfg "$py" "model.api_key_env")"
+  if [ -z "$py" ]; then
+    doctor_warn "C3 模型凭据" "无框架解释器 ⇒ 取不到 api_key_env 键名（取不到）" ""
+  elif [ -z "$key" ]; then
+    doctor_warn "C3 模型凭据" "profile 未声明 model.api_key_env" \
+      "在 $pyaml 声明 model.api_key_env，或重跑安装器建身份"
+  else
+    local st_shared st_profile
+    st_shared="$(doctor_env_state "$env_shared" "$key")"
+    st_profile="$(doctor_env_state "$env_profile" "$key")"
+    kstate="$st_shared"
+    [ "$st_profile" = "filled" ] && kstate="filled"
+    case "$kstate" in
+      filled) doctor_ok "C3 模型凭据" "$key 已有值（shared.env: $st_shared · profile.env: $st_profile）" ;;
+      empty)  doctor_fail "C3 模型凭据" "$key 的值为空（未填）—— 模型调用会失败" \
+                "往 $env_shared 里给 $key 填上值" ;;
+      *)      doctor_fail "C3 模型凭据" "shared.env / profile.env 里都没有键 $key" \
+                "往 $env_shared 补一行 $key=<值>" ;;
+    esac
+  fi
+
+  key="$(doctor_cfg "$py" "deployment.feishu.app_id_env")"
+  if [ -z "$py" ]; then
+    doctor_warn "C4 飞书凭据引用" "无框架解释器 ⇒ 取不到 app_id_env 键名（取不到）" ""
+  elif [ -z "$key" ]; then
+    doctor_ok "C4 飞书凭据引用" "profile 未声明 deployment.feishu.app_id_env（非飞书实例）"
+  else
+    case "$(doctor_env_state "$env_profile" "$key")" in
+      filled) doctor_ok "C4 飞书凭据引用" "$key 在 profile.env 里已有值（与 app_id_env 同名）" ;;
+      empty)  doctor_fail "C4 飞书凭据引用" "$key 的值为空（未填）—— 飞书连接会鉴权失败" \
+                "往 $env_profile 里给 $key 填上值（与 app_secret_env 同源）" ;;
+      *)      doctor_fail "C4 飞书凭据引用" "profile.env 里没有键 $key（app_id_env 指向它）" \
+                "往 $env_profile 补一行 $key=<值>" ;;
+    esac
+  fi
+
+  # ── D 服务 ──────────────────────────────────────────────────────────
+  while IFS= read -r f; do [ -n "$f" ] && units+=("$f"); done < <(doctor_units_for_profile)
+  if [ "${#units[@]}" -eq 0 ]; then
+    doctor_fail "D1 单元" "未找到身份 $PROFILE 的单元（$UNIT_DIR 下无声明 SHEPHERD_PROFILE=$PROFILE 的 .service）" \
+      "bash scripts/install.sh --profile $PROFILE --model <模型>"
+  elif [ "${#units[@]}" -gt 1 ]; then
+    doctor_fail "D1 单元" "同一身份有多个单元（双连风险）: $(printf '%s ' "${units[@]##*/}")" \
+      "只保留一个：systemctl --user disable --now <多余的那个>"
+  else
+    unit="${units[0]}"
+    actual_name="${unit##*/}"
+    doctor_ok "D1 单元" "$actual_name"
+  fi
+
+  if [ -n "$unit" ]; then
+    expected_name=""
+    if [ -n "$py" ]; then
+      expected_name="$("$py" -m shepherd.deploy.service_unit resolve \
+        --profile "$PROFILE" --repo "$INSTALL_DIR" --venv "$VENV" \
+        --home "$HOME" --shepherd-home "$SHEPHERD_HOME" --unit-dir "$UNIT_DIR" 2>/dev/null \
+        | head -n 1)"
+      expected_name="${expected_name##*/}"
+    fi
+    if [ -z "$expected_name" ]; then
+      doctor_warn "D2 单元名与角色" "无框架解释器 ⇒ 无法派生期望单元名（实际: $actual_name，取不到）" ""
+    elif [ "$actual_name" = "$expected_name" ]; then
+      doctor_ok "D2 单元名与角色" "$actual_name 与角色派生的名字一致"
+    else
+      doctor_fail "D2 单元名与角色" "单元名 $actual_name 与角色派生的 $expected_name 不一致" \
+        "按角色重渲染单元名：bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>（已 enabled 的旧名需先 systemctl --user disable --now $actual_name）"
+    fi
+
+    if [ "$UNIT_DIR" = "$HOME/.config/systemd/user" ] && command -v systemctl >/dev/null 2>&1; then
+      if systemctl --user is-enabled "$actual_name" >/dev/null 2>&1; then
+        doctor_ok "D3 启用态" "enabled"
+      else
+        doctor_warn "D3 启用态" "未 enable（开机/登录不会自动拉起）" \
+          "systemctl --user enable --now $actual_name"
+      fi
+      local act=""
+      act="$(systemctl --user is-active "$actual_name" 2>/dev/null || true)"
+      if [ "$act" = "active" ]; then
+        doctor_ok "D4 运行态" "active"
+      else
+        doctor_warn "D4 运行态" "未运行（is-active: ${act:-unknown}）" \
+          "systemctl --user start $actual_name"
+      fi
+    else
+      if doctor_unit_enabled_fs "$actual_name"; then
+        doctor_ok "D3 启用态" "enabled（按 $UNIT_DIR 下的 .wants 链接判定）"
+      else
+        doctor_warn "D3 启用态" "未 enable（$UNIT_DIR 下无 .wants 链接）" \
+          "systemctl --user enable --now $actual_name"
+      fi
+      doctor_warn "D4 运行态" "unit-dir 被重定向 ⇒ 无从判定 systemd 运行态（取不到）" ""
+    fi
+
+    u_profile="$(doctor_unit_var "$unit" SHEPHERD_PROFILE)"
+    u_home="$(doctor_unit_var "$unit" HOME)"
+    u_sh="$(doctor_unit_var "$unit" SHEPHERD_HOME)"
+    # 只钉 HOME 不钉 SHEPHERD_HOME **不等于**漂移：框架从 HOME 派生 $HOME/.shepherd。
+    # 所以判据是「单元会解析出的 SHEPHERD_HOME」与实际是否一致（§7.4）：
+    #   钉了 SHEPHERD_HOME ⇒ 用它；否则钉了 HOME ⇒ 用 $HOME/.shepherd；
+    #   都没钉 ⇒ 服务管理器给用户的 HOME ⇒ 用 $HOME/.shepherd。
+    if [ -n "$u_sh" ]; then
+      eff_sh="${u_sh%/}"
+    elif [ -n "$u_home" ]; then
+      eff_sh="${u_home%/}/.shepherd"
+    else
+      eff_sh="${HOME%/}/.shepherd"
+    fi
+    actual_sh="${SHEPHERD_HOME%/}"
+    drift=()
+    [ -n "$u_profile" ] && [ "$u_profile" != "$PROFILE" ] \
+      && drift+=("SHEPHERD_PROFILE=$u_profile（期望 $PROFILE）")
+    [ -n "$u_home" ] && [ "${u_home%/}" != "${HOME%/}" ] \
+      && drift+=("HOME=$u_home（实际 $HOME）")
+    [ "$eff_sh" != "$actual_sh" ] \
+      && drift+=("SHEPHERD_HOME 单元口径=$eff_sh（实际 $actual_sh）")
+    if [ "${#drift[@]}" -gt 0 ]; then
+      doctor_fail "D5 单元变量" "与实际不一致（§7.4 静默陷阱）: $(printf '%s；' "${drift[@]}")" \
+        "bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>（重渲染 unit）"
+    elif [ -n "$u_sh" ]; then
+      doctor_ok "D5 单元变量" "SHEPHERD_PROFILE / HOME / SHEPHERD_HOME 与实际一致"
+    else
+      doctor_ok "D5 单元变量" "SHEPHERD_PROFILE / HOME 一致（SHEPHERD_HOME 未钉，单元按 \$HOME/.shepherd 派生 = $actual_sh）"
+    fi
+  fi
+
+  # ── E 日志特征（最有用的档）──────────────────────────────────────────
+  if [ -z "$unit" ] || ! command -v journalctl >/dev/null 2>&1; then
+    doctor_warn "E 日志特征" "无单元或本机无 journalctl ⇒ 读不到日志（取不到）" ""
+  else
+    log_recent="$(journalctl --user -u "$actual_name" -n 50 --no-pager -o short-iso 2>/dev/null || true)"
+    if [ -z "$log_recent" ]; then
+      doctor_warn "E1 日志特征" "读不到该单元的 journal（取不到，如实报）" \
+        "journalctl --user -u $actual_name -n 50 --no-pager"
+    elif printf '%s' "$log_recent" | grep -qF "Traceback"; then
+      doctor_fail "E1 日志特征" "最近 50 行有 Traceback（Python 异常）" \
+        "journalctl --user -u $actual_name -n 200 --no-pager"
+    elif printf '%s' "$log_recent" | grep -E "40[13]" 2>/dev/null \
+         | grep -qiE "(error|fail|unauthorized|forbidden|denied|鉴权|拒绝)"; then
+      doctor_fail "E1 日志特征" "最近 50 行有 401/403 鉴权失败（App ID/Secret 不匹配或权限不足）" \
+        "核对 profile.env 的飞书凭据与飞书后台该应用的权限"
+    elif printf '%s' "$log_recent" | grep -qE "(already in use|双连|冲突|conflict)"; then
+      doctor_warn "E1 日志特征" "最近 50 行有占用/冲突类字样（可能同一 App 被两个单元连）" \
+        "确认同一飞书 App 只有一个单元在连"
+    else
+      doctor_ok "E1 日志特征" "最近 50 行无异常特征"
+    fi
+    ws_ts="$(journalctl --user -u "$actual_name" -n 20000 --no-pager -o short-iso 2>/dev/null \
+      | grep -F "connected to " | grep -vF "disconnected" | tail -n 1 | awk '{print $1}')"
+    if [ -n "$ws_ts" ]; then
+      doctor_ok "E2 飞书长连接" "最近一次成功连接: $ws_ts"
+    else
+      doctor_warn "E2 飞书长连接" "journal 里没有成功连接记录（取不到：可能从未连上，或日志已轮转）" \
+        "journalctl --user -u $actual_name --no-pager | grep -F 'connected to'"
+    fi
+  fi
+
+  # ── F 数据面 ────────────────────────────────────────────────────────
+  while IFS= read -r f; do [ -n "$f" ] && dbs+=("$f"); done \
+    < <(ls -1 "$SHEPHERD_HOME"/data/*.db 2>/dev/null || true)
+  if [ "${#dbs[@]}" -eq 0 ]; then
+    doctor_warn "F1 数据库" "$SHEPHERD_HOME/data 下还没有 *.db（未启动过 / 未产生数据）" ""
+  else
+    doctor_ok "F1 数据库" "${#dbs[@]} 个: $(printf '%s ' "${dbs[@]##*/}")"
+    mig_count="$(ls -1 "$mig_dir"/*.sql 2>/dev/null | wc -l | tr -d ' ')"
+    sqltool="$py"
+    [ -n "$sqltool" ] || sqltool="$(command -v python3 || true)"
+    if [ "$mig_count" -eq 0 ]; then
+      doctor_warn "F2 迁移一致" "找不到迁移目录（$mig_dir）⇒ 无基准（取不到）" ""
+    elif [ -z "$sqltool" ]; then
+      doctor_warn "F2 迁移一致" "无 python 解释器 ⇒ 读不到 schema_version（取不到）" ""
+    else
+      # 只有**由迁移系统管理**的库（有 schema_version 表）才比对 —— 其余库
+      # （runtime.db / flow.db / audit.db）自带 schema，不归 MigrationRunner 管。
+      #
+      # 滞后怎么判：迁移 016–020 的文件头注释写明「本文件是新鲜安装与测试的权威
+      # schema；生产 runtime.db 由各模块 ensure_schema() 自愈补齐」（见 017/019/020）。
+      # 它们的载体表（sessions / cron_* / execution_body_slots）属 runtime.db。
+      # 于是「applied < 文件数」有两种截然不同的含义：
+      #   · 后续迁移要改的表**本库就有** ⇒ 真滞后（库里缺列/表）⇒ FAIL；
+      #   · 后续迁移的载体表**不在本库** ⇒ 只是早期单库时代的基线残留（生产由
+      #     各模块 ensure_schema 自愈）⇒ WARN，且**不能**建议 run_all()（会 ALTER
+      #     一张本库没有的表 ⇒ 直接报错）。
+      for db in "${dbs[@]}"; do
+        val="$("$sqltool" -c '
+import glob, os, re, sqlite3, sys
+
+db, mig_dir = sys.argv[1], sys.argv[2]
+PATTERNS = (
+    re.compile(r"create\s+table(?:\s+if\s+not\s+exists)?\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)", re.I),
+    re.compile(r"alter\s+table\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)", re.I),
+    re.compile(r"create\s+(?:unique\s+)?index(?:\s+if\s+not\s+exists)?\s+\S+\s+on\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)", re.I),
+)
+files = {}
+for path in glob.glob(os.path.join(mig_dir, "*.sql")):
+    hit = re.match(r"(\d+)", os.path.basename(path))
+    if hit:
+        files[int(hit.group(1))] = path
+try:
+    # 只读的两种口径（都无数据写入）：
+    #   · 库旁**没有** -wal ⇒ 无写者 ⇒ 用 immutable=1：读数精确，且不建 -shm/-wal
+    #     （实测：普通 mode=ro 读一个 WAL 模式的库会**新建** -shm/-wal 副文件，
+    #      见 scratch/wal_control.sh —— doctor 必须零足迹）；
+    #   · 库旁**有** -wal ⇒ 写者在场 ⇒ 用 mode=ro（副文件本已存在，读数才看到 WAL）。
+    if os.path.exists(db + "-wal"):
+        uri = "file:" + db + "?mode=ro"
+    else:
+        uri = "file:" + db + "?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    conn.execute("PRAGMA busy_timeout=2000")
+    probe = ("table", "schema_version")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?", probe).fetchone() is None:
+        print("unmanaged")
+    else:
+        applied = [r[0] for r in conn.execute("SELECT version FROM schema_version ORDER BY version")]
+        tables = {r[0].lower() for r in conn.execute("SELECT name FROM sqlite_master WHERE type = ?", ("table",))}
+        top = max(applied) if applied else 0
+        loops = sum(1 for v in range(1, top + 1) if v not in set(applied))
+        inscope = 0
+        for ver in sorted(files):
+            if ver <= top:
+                continue
+            try:
+                text = open(files[ver], encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            want = set()
+            for pat in PATTERNS:
+                want.update(m.group(1).lower() for m in pat.finditer(text))
+            if want & tables:
+                inscope += 1
+        print("applied=%d total=%d inscope=%d gaps=%d" % (top, len(files), inscope, loops))
+    conn.close()
+except Exception:
+    print("error")
+' "$db" "$mig_dir" 2>/dev/null || true)"
+        case "$val" in
+          unmanaged)
+            doctor_ok "F2 迁移一致" "${db##*/}: 非迁移系统管理（自带 schema）" ;;
+          applied=*)
+            f_applied="${val#applied=}"; f_applied="${f_applied%% *}"
+            f_total="${val#*total=}"; f_total="${f_total%% *}"
+            f_scope="${val#*inscope=}"; f_scope="${f_scope%% *}"
+            f_gaps="${val#*gaps=}"
+            if [ "$f_gaps" != "0" ]; then
+              doctor_fail "F2 迁移一致" \
+                "${db##*/}: 迁移台账不连续（applied $f_applied/$f_total，缺号 $f_gaps 个）—— 台账被改坏或库来路不明" \
+                "$fixpy -c 'import sqlite3;print(sqlite3.connect(\"file:$db?mode=ro\",uri=True).execute(\"select * from schema_version\").fetchall())'"
+            elif [ "$f_applied" -gt "$f_total" ]; then
+              doctor_fail "F2 迁移一致" \
+                "${db##*/}: schema_version 超前（$f_applied > 文件数 $f_total）—— 库来自更新的检出" \
+                "git -C $INSTALL_DIR pull --ff-only（或把库与该版本对齐）"
+            elif [ "$f_applied" -eq "$f_total" ]; then
+              doctor_ok "F2 迁移一致" "${db##*/}: schema_version $f_applied/$f_total"
+            elif [ "$f_scope" -gt 0 ]; then
+              doctor_fail "F2 迁移一致" \
+                "${db##*/}: 迁移滞后（已应用 $f_applied/$f_total），且后续迁移要改**本库已有**的表 ⇒ 库里缺列/表" \
+                "$fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'"
+            else
+              doctor_warn "F2 迁移一致" \
+                "${db##*/}: 迁移基线停在 $f_applied/$f_total（其后 $((f_total - f_applied)) 个迁移的载体表不在本库 —— 生产由各模块 ensure_schema 自愈，见 migrations/020 头注释）" \
+                "若确要补齐本库（一般不必，先确认对象归属）: $fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'"
+            fi ;;
+          *)
+            doctor_warn "F2 迁移一致" "${db##*/}: 读不出 schema_version（取不到）" "" ;;
+        esac
+      done
+    fi
+  fi
+
+  # ── G 出站可达性（只握手、不调用）────────────────────────────────────
+  if [ -z "$py" ]; then
+    doctor_warn "G 出站可达性" "无框架解释器 ⇒ 取不到目标域名（如模型端点 / 飞书域名，取不到）" ""
+  else
+    while IFS= read -r h; do [ -n "$h" ] && hosts+=("$h"); done < <("$py" -c '
+import sys
+seen = []
+try:
+    from urllib.parse import urlsplit
+    from shepherd.config_loader import load_profile_config
+    cfg = load_profile_config(sys.argv[1], sys.argv[2])
+    prov = (cfg.get("model") or {}).get("provider") or ""
+    base = ((cfg.get("providers") or {}).get(prov) or {}).get("base_url") or ""
+    if base:
+        seen.append(urlsplit(base).hostname or "")
+    from shepherd.feishu import FEISHU_BASE
+    seen.append(urlsplit(FEISHU_BASE).hostname or "")
+except Exception:
+    pass
+for item in seen:
+    if item:
+        print(item)
+' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || true)
+    if [ "${#hosts[@]}" -eq 0 ]; then
+      doctor_warn "G 出站可达性" "取不到目标域名（配置读不到）⇒ 跳过（取不到）" ""
+    else
+      for h in "${hosts[@]}"; do
+        if command -v getent >/dev/null 2>&1 && ! doctor_dns "$h"; then
+          doctor_fail "G 出站可达性" "$h: DNS 解析失败" "检查网络 / DNS（/etc/resolv.conf）"
+        elif ! doctor_tcp "$h" 443; then
+          doctor_fail "G 出站可达性" "$h: TCP 443 不可达" "检查出网与防火墙（安全组）"
+        elif ! command -v openssl >/dev/null 2>&1; then
+          doctor_ok "G 出站可达性" "$h: DNS + TCP 可达（无 openssl ⇒ 未做 TLS 握手）"
+        elif doctor_tls "$h"; then
+          doctor_ok "G 出站可达性" "$h: DNS + TCP + TLS 可达"
+        else
+          doctor_fail "G 出站可达性" "$h: TLS 握手失败" "检查是否有中间设备拦截 443（代理 / 证书）"
+        fi
+      done
+    fi
+  fi
+
+  # ── H 框架校验（与 `shepherd profile validate` **同一个校验器**）──────
+  # 为什么走库函数而不是 CLI：`shepherd profile validate` 会先构造 Registry
+  # ⇒ 在 $SHEPHERD_HOME 下落 registry.db（**副作用**，且隔离 HOME 下就是新建文件）。
+  # doctor 的只读契约优先 ⇒ 直接委托同一个 `config_validator.validate_config`
+  # （CLI 内部就是调它）+ `format_errors`（同一渲染），诊断与措辞逐字一致。
+  if [ -n "$py" ] && [ -f "$pyaml" ]; then
+    vout="$("$py" -c '
+import sys
+
+from shepherd.config_loader import load_profile_config
+from shepherd.config_validator import format_errors, validate_config
+
+profile_id, base = sys.argv[1], sys.argv[2]
+try:
+    cfg = load_profile_config(profile_id, base)
+except Exception as exc:
+    print("✗ %s: %s" % (profile_id, exc))
+    raise SystemExit(3)
+errors = validate_config(cfg)
+if errors:
+    print(format_errors(errors))
+    raise SystemExit(1 if any(e.severity == "error" for e in errors) else 0)
+print("✓ %s 配置校验通过" % profile_id)
+' "$PROFILE" "$SHEPHERD_HOME" 2>&1)"
+    vrc=$?
+    if [ "$vrc" -eq 0 ] && ! printf '%s' "$vout" | grep -qE "^\[WARNING\]"; then
+      doctor_ok "H 框架校验" "配置校验通过（config_validator）"
+    elif [ "$vrc" -eq 0 ]; then
+      doctor_warn "H 框架校验" "通过但有警告: $(printf '%s' "$vout" | grep -vE '^$' | head -n 3 | tr '\n' ' ')" \
+        "按提示调整 $pyaml（也可自行跑 shepherd profile validate $PROFILE --base-dir $SHEPHERD_HOME）"
+    else
+      doctor_fail "H 框架校验" "配置校验失败: $(printf '%s' "$vout" | grep -vE '^$' | head -n 3 | tr '\n' ' ')" \
+        "shepherd profile validate $PROFILE --base-dir $SHEPHERD_HOME"
+    fi
+  else
+    doctor_warn "H 框架校验" "无框架解释器 / 无 profile.yaml ⇒ 跳过硬校验（取不到）" ""
+  fi
+
+  # ── 收尾 ────────────────────────────────────────────────────────────
+  printf '\n— 合计: %d FAIL · %d WARN（只读检查，未改动任何东西）\n' \
+    "$DOCTOR_FAILS" "$DOCTOR_WARNS"
+  if [ "$DOCTOR_FAILS" -gt 0 ]; then
+    printf '🩺 结论: 有 FAIL ⇒ 退出码 1（每行上方附修复命令；doctor 不自动修）\n'
+    return 1
+  fi
+  printf '🩺 结论: 全绿（或仅 WARN）⇒ 退出码 0\n'
+  return 0
+}
+
+# doctor 的身份默认值（**每步都如实说明来源**，不静默猜）：--profile > SHEPHERD_PROFILE
+# > 框架默认身份（与安装器同源：roles.DEFAULT_PROFILE_ID / 牧羊人）。
+if [ "$DOCTOR" -eq 1 ]; then
+  if [ "$PROFILE_GIVEN" -eq 0 ]; then
+    if [ -n "${SHEPHERD_PROFILE:-}" ]; then
+      PROFILE="$SHEPHERD_PROFILE"
+      PROFILE_ORIGIN="取 SHEPHERD_PROFILE 环境变量"
+    else
+      PROFILE="$FRAMEWORK_DEFAULT_PROFILE"
+      PROFILE_ORIGIN="未给 --profile ⇒ 框架默认身份"
+    fi
+  else
+    PROFILE_ORIGIN="--profile 显式给出"
+  fi
+  doctor_main
+  exit $?
+fi
 
 # ══ 零参数交互向导 · Zero-parameter wizard（D5–D8）════════════════════════
 # 触发条件：**身份未声明**（既无 --admin 也无 --profile）且非 --skip-profile ——
@@ -655,16 +1331,6 @@ except Exception:
 ' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || true)"
   # 回退 = 运行期兜底键名（与 profile create 写入的引用同源；见 profile_cli/profile.py）
   printf '%s' "${k:-SHEPHERD_API_KEY}"
-}
-
-# 从 env 骨架里取值：只认 `KEY=值` 形态（脚本自己生成的就是这个形态）。
-# 空 / 键不存在 / 文件不存在 ⇒ 空输出（调用方据此判「未填」）。
-env_value_of() {
-  local f="$1" k="$2"
-  [ -f "$f" ] || return 0
-  awk -v k="$k" -F= '
-    $1 == k { sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]\r]+$/, ""); print; exit }
-  ' "$f"
 }
 
 stage_service() {

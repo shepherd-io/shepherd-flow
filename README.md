@@ -52,6 +52,13 @@ npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # dup pre
 
 面向「一台新机器装成常驻实例」：仓库自带九阶段安装器 `scripts/install.sh`（硬前置只有 `git` + `python3 ≥ 3.11`，优先用 `uv` 建 venv）。
 
+出问题先跑 `doctor`（只读自检：一行一检查、给出修复命令但**不自动修**，智能体没起来时也能跑）：
+
+```bash
+bash ~/.shepherd/shepherd-flow/scripts/install.sh doctor                 # 本机已有检出（离线可用）
+curl -fsSL https://mumu.studio/shepherd/install.sh | bash -s -- doctor   # 机器上还什么都没有
+```
+
 ```bash
 # 零参数：什么都不用带 —— 有终端就进交互向导（身份 / 模型 / 安装目录，回车即用默认值）
 git clone -b main --single-branch git@github.com:shepherd-io/shepherd-flow.git ~/.shepherd/shepherd-flow

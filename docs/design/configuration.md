@@ -275,6 +275,19 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 | 影响主通道（实例配置必填项、主通道凭据、数据目录存在且可读） | **失败即退出**，一次性说清缺什么 |
 | 不影响主通道（外部协作服务凭据等） | **降级** + 一行日志 + 尝试自动登记 |
 
+### 7.6 `doctor`：智能体起不来时的只读自检
+
+`bash scripts/install.sh doctor`（机器上还没有检出时：`curl -fsSL <分发点>/install.sh | bash -s -- doctor`）。
+它是**安装器的子命令**（与安装流程平行）：不 import 网关、不依赖网关进程 —— 「实例起不来」时它仍能跑。
+
+- **输出契约**：一行一检查 `[OK]/[WARN]/[FAIL] <检查项> — <结论>`，非 OK 附**一条**修复命令（**不自动修**）。退出码：无 FAIL ⇒ `0`；有 FAIL ⇒ `1`；用法/环境错误 ⇒ `2`（在任何落盘之前退出）。
+- **分层**（按「起不来」的因果）：A 环境 → B 检出与运行环境 → C 身份与配置 → D 服务 → E 日志特征（给出**最后一次 `WS connected` 时间**）→ F 数据面 → G 出站可达性（只握手、不调用）→ H 框架校验。
+- **只读**：env 文件只报「空 / 非空」，**绝不打印值**；DB 用只读 URI + 2s 超时。库旁**无** `-wal` 时用 `immutable=1` 读 —— 普通 `mode=ro` 读一个 WAL 模式的库会**新建** `-shm`/`-wal` 副文件（实测），doctor 必须零足迹。
+- **F 迁移一致怎么判**：迁移 016–020 的文件头注明「本文件是新鲜安装与测试的权威 schema；生产 `runtime.db` 由各模块 `ensure_schema()` 自愈补齐」。所以「`schema_version` < 迁移文件数」分两种含义：后续迁移要改的表**本库已有** ⇒ FAIL（真滞后，缺列/表）；载体表**不在本库** ⇒ WARN（早期单库时代的基线残留），且此时**不能**建议 `run_all()`（会 `ALTER` 一张本库没有的表而直接报错）。台账不连续、或库超前于检出 ⇒ FAIL。
+- **委托既有真源**：单元名与角色一致性 ⇒ `deploy/service_unit.py resolve`；飞书长连接判据 ⇒ 与 `readiness.is_lark_connected_line` 同源；配置校验 ⇒ `config_validator.validate_config`（与 `shepherd profile validate` **同一校验器**；不调那个 CLI，因为它会构造 `Registry` ⇒ 在 `$SHEPHERD_HOME` 下落 `registry.db`，违反只读）。
+
+验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例）。
+
 ---
 
 ## 八、关键决策
