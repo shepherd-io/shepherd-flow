@@ -48,6 +48,31 @@ python -m shepherd.locales check   # zh/en locale sync verification
 npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # dup pre-check (when src/ changed)
 ```
 
+## 一键安装（服务器 / 常驻实例）
+
+面向「一台新机器装成常驻实例」：仓库自带九阶段安装器 `scripts/install.sh`（硬前置只有 `git` + `python3 ≥ 3.11`，优先用 `uv` 建 venv）。
+
+```bash
+git clone -b main --single-branch git@github.com:shepherd-io/shepherd-flow.git ~/.shepherd/shepherd-flow
+
+bash ~/.shepherd/shepherd-flow/scripts/install.sh \
+  --admin --profile muyangren --name 牧羊人 --model <模型名> \
+  --dir ~/.shepherd/shepherd-flow --no-enable
+```
+
+- `--admin`：把该实例建成管理员 —— 在 `profile.yaml` **顶层**写 `role: platform-admin`（已有声明则一字不动）；单元名随之派生为 `shepherd-listener.service`（普通实例为 `shepherd-<profile>.service`，单一真源，不设独立参数）。与 `--skip-profile` 互斥（exit 2）。
+- `--dir`：检出落点，**必须显式给**（默认是 `$HOME/shepherd-flow`）。
+- `--no-enable`：装完先不 enable（填凭据前启用会反复退避重启）；想一步到位就省掉它。
+- 九阶段：`prerequisites → repository → venv → python-deps → config → profile → service → verify → complete`；日志 `$SHEPHERD_HOME/logs/install.log`（落盘前整体脱敏）。退出码 `2` = 用法/环境错，`1` = 安装失败。
+
+装完三步：
+
+1. **填值**（永不写进文档或仓库）：`~/.shepherd/shared.env` 的 `SHEPHERD_API_KEY`；`~/.shepherd/profiles/<id>/profile.env` 的飞书 App 凭证
+2. `sudo loginctl enable-linger "$USER"`，然后 `systemctl --user enable --now shepherd-listener.service`
+3. `journalctl --user -u shepherd-listener.service -n 50 --no-pager` 看到 `WS connected` = 起来了
+
+飞书侧需要**新的自建应用**（一个 App 只能被一个网关实例占用；WebSocket 出站长连 ⇒ 不需要公网 IP / 域名 / 证书 / 端口映射）。配置项与实例供给见 `docs/design/configuration.md`。
+
 ## Architecture
 
 ```
