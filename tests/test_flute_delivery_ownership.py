@@ -312,10 +312,57 @@ async def test_a_query_reply_is_also_routed_to_the_declaration(monkeypatch):
     sm._pending_query_reply.add(PEER)
     try:
         out = await sm._send_flute(PEER, "答复", "query", "story-x")
+        marked_after_refusal = PEER in sm._pending_query_reply
     finally:
         sm._pending_query_reply.discard(PEER)
     assert out.startswith("❌") and 'closure_type="answer"' in out
     assert sent == []
+    assert marked_after_refusal, "拒绝时把「欠答案」标记清掉了（F5）"
+
+
+async def test_the_query_mark_is_cleared_only_when_the_closure_is_really_written():
+    """F5（卡片 TASK-0010）：标记由「**真的写出**」清除 —— 与声明制挂钩。
+
+    ``query → answer`` 被拒 ⇒ 标记仍在（上一条用例）；收尾声明经框架写出**成功**
+    ⇒ 标记随之消失。改前是「转换即清」，与「真写出」无关。
+    """
+    sm._pending_query_reply.add(PEER)
+    try:
+        fc.begin_round()
+        fc.declare_closure(
+            target=PEER, closure_type="answer", body="答复正文", conversation_id="conv-1"
+        )
+        assert PEER in sm._pending_query_reply, "声明（未写出）时就把标记清了"
+
+        async def deliver(record):  # noqa: ANN001 - 受控出口，只报成功
+            return SendResult(success=True, message_id=record["msg_id"])
+
+        outcomes = await fc.write_declared_closures(deliver)
+        assert outcomes and outcomes[0]["ok"], outcomes
+        assert PEER not in sm._pending_query_reply, "收尾写出成功却仍挂着「欠答案」"
+    finally:
+        sm._pending_query_reply.discard(PEER)
+        fc.reset_state()
+
+
+async def test_a_failed_closure_write_keeps_the_query_mark():
+    """F5 对偶：写出**失败** ⇒ 标记**不**清除（没写出去就还是欠着）。"""
+    sm._pending_query_reply.add(PEER)
+    try:
+        fc.begin_round()
+        fc.declare_closure(
+            target=PEER, closure_type="answer", body="答复正文", conversation_id="conv-1"
+        )
+
+        async def deliver(record):  # noqa: ANN001
+            return SendResult(success=False, error="boom")
+
+        outcomes = await fc.write_declared_closures(deliver)
+        assert outcomes and not outcomes[0]["ok"]
+        assert PEER in sm._pending_query_reply, "写出失败却把标记清了"
+    finally:
+        sm._pending_query_reply.discard(PEER)
+        fc.reset_state()
 
 
 @pytest.mark.parametrize("action_type", ["chat", "task", "request", "query", "feedback", "reply"])

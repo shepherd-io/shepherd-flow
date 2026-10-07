@@ -116,6 +116,12 @@ async def _feishu_out(chat_id: str, content: str) -> str:
 # v4.1: Track pending query replies across adapter↔tool boundary.
 # When adapter receives a query from agent X, it adds X here.
 # When _send_flute sees a query reply to X, it forces answer.
+#
+# 🔴 生命周期（F5 · 卡片 TASK-0010）：本标记**只在答案真的写出后**清除
+#    （:func:`clear_pending_query` ← ``flute_closure.mark_written``）。
+#    此前在 `query → answer` 强制转换时立即 discard —— 而那条路产出的 `answer`
+#    是**收尾**，紧接着的闭合型闸必然拒绝 ⇒ 每次都是「先清标记、后拒绝」，
+#    破了本模块「拒绝时一行状态都不改」的纪律。
 _pending_query_reply: set[str] = set()
 
 # v4.1: Track story_id from inbound tasks for auto-inheritance in replies.
@@ -293,6 +299,34 @@ def _get_or_create_conv_id(target: str, msg_type: str) -> str:
         _conversation_by_target[target] = conv_id
         return conv_id
     return _conversation_by_target.get(target, "")
+
+
+def clear_pending_query(target: str) -> bool:
+    """清「欠答案」标记 —— **只在答案真的写出之后**调用 · Clear the pending-query mark.
+
+    F5（卡片 TASK-0010）：``query`` 的欠答标记此前在 ``query → answer`` 强制转换
+    时**立即 discard**，而紧接着的闭合型闸**必然**拒绝（``answer`` 是收尾）⇒ 这条
+    路径每次都是「先清标记、后拒绝」，破了本模块其他闸门严守的纪律
+    （拒绝时一行状态都不改，见 :func:`_send_flute` 的三处注释）。
+
+    现在唯一清除点是**真的写出**：收尾写出成功 ⇒ ``flute_closure.mark_written``
+    调本函数。被拒 ⇒ 标记仍在（可见面不撒谎）。
+
+    Args:
+        target: 对端标识（``agent_id`` / ``display_name`` / ``dm:…`` / 原始 target）
+            —— 与出站侧一致，先折成规范键（:func:`flute_target.canonical_target`）。
+
+    Returns:
+        ``True`` = 真的清掉一条；``False`` = 本来就不在等（或键为空）。
+    """
+    key = flute_target.canonical_target(
+        target,
+        self_agent_id=f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}",
+    )
+    if not key or key not in _pending_query_reply:
+        return False
+    _pending_query_reply.discard(key)
+    return True
 
 
 _SYSTEM_PATTERNS = [
@@ -564,10 +598,14 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     #    —— 那是对端的真实收件地址。
     state_key = flute_target.canonical_target(target, self_agent_id=agent_id)
 
-    # v4.1: If the last inbound from this target was a query, force answer
+    # v4.1: If the last inbound from this target was a query, force answer.
+    # 🔴 F5（卡片 TASK-0010）：**不在这里 discard** —— 这条路的产物是**收尾**
+    #    （``answer ∈ DIRECT_SEND_TYPES``），紧接着的闭合型闸**必然**拒绝 ⇒
+    #    原先的「先清标记、后拒绝」破了本模块其他闸门严守的纪律
+    #    （拒绝时一行状态都不改）。「欠答案」标记改由**真的写出**清除：
+    #    收尾写出成功（``flute_closure.mark_written``）→ :func:`clear_pending_query`。
     if effective_type == "query" and state_key in _pending_query_reply:
         effective_type = "answer"
-        _pending_query_reply.discard(state_key)
 
     # ── 🚫 闭合型不能直发（投递归属 · 设计 §3.3）──────────────────────────
     # 位置在**归一化之后、任何状态改动之前**：

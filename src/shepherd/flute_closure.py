@@ -247,7 +247,7 @@ def consume_declarations() -> list[dict]:
 
 
 def mark_written(target: str) -> None:
-    """标记「收尾已写出」⇒ 该会话**闭合**（未闭合面撤下、待答清除）· Closed."""
+    """标记「收尾已写出」⇒ 该会话**闭合**（未闭合面撤下、待答清除 · 欠答案清除）· Closed."""
     target = _clean(target)
     if not target:
         return
@@ -255,6 +255,16 @@ def mark_written(target: str) -> None:
         _written.add(target)
         _unclosed.pop(target, None)
         _awaiting.pop(target, None)
+    # F5（卡片 TASK-0010）：收尾**真的写出** ⇒ 工具侧「欠答案」标记随之清除。
+    # 「拒绝时一行状态都不改」的纪律在工具层（``tools/send_message._send_flute``）——
+    # 那里已**不再**提前 discard；本函数（只在投递成功后调用）才是「真写出」那一刻。
+    # 懒导入避免 tools ↔ 本模块的导入环（同 :func:`conversation_for`）。
+    try:
+        from shepherd.tools.send_message import clear_pending_query
+
+        clear_pending_query(target)
+    except Exception:  # noqa: BLE001 - 清标记失败不改变「已写出」这个判定
+        pass
 
 
 # ── 待答（提问-作答 · 异步待答形态）· Awaiting a reply ────────────────
