@@ -41,10 +41,18 @@
 #   --repo-url URL    仓库来源（默认 $SHEPHERD_REPO_URL；都没有则用本脚本所在检出）
 #   --commit SHA      锁定到某个提交（对齐「今天装的和昨天装的行为一致」）
 #   --unit-dir DIR    unit 落盘目录（测试用；默认 $HOME/.config/systemd/user）
+#   --admin           把该 profile 建成**管理员**：写 profile.yaml 顶层
+#                     `role: platform-admin`（缺才写，已声明一个字不动）。
+#                     单元名随之派生为 shepherd-listener.service —— 管理员一眼可辨。
+#                     与 --skip-profile 互斥（不建身份就无处声明角色）⇒ exit 2。
 #   --skip-profile    只装框架，不建身份（同时跳过 service 阶段）
 #   --no-enable       不执行 systemctl --user enable --now（只落 unit）
 #   --dry-run         只说明会做什么，不落盘
 #   -h | --help
+#
+# 单元名 · Unit name（**由角色派生**，单一真源，不另设参数）
+#   role=platform-admin ⇒ shepherd-listener.service；其余 ⇒ shepherd-<profile>.service
+#   bash 不自己拼名字 —— 一律向生成器 `service_unit resolve` 取（否则就是第二份真相）。
 #
 # 环境变量
 #   HOME / SHEPHERD_HOME      路径重定向（SHEPHERD_HOME 默认 $HOME/.shepherd）
@@ -66,11 +74,13 @@ REPO_URL=""
 COMMIT=""
 UNIT_DIR=""
 SKIP_PROFILE=0
+ADMIN=0
 ENABLE=1
 DRY_RUN=0
 VERBOSE="${SHEPHERD_INSTALL_VERBOSE:-0}"
 
-usage() { sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; }
+# help = 脚本头部那段连续注释（`#` 开头），从第 2 行到第一行非注释为止。
+usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -81,6 +91,7 @@ while [ $# -gt 0 ]; do
     --repo-url)    REPO_URL="${2:-}"; shift 2 ;;
     --commit)      COMMIT="${2:-}"; shift 2 ;;
     --unit-dir)    UNIT_DIR="${2:-}"; shift 2 ;;
+    --admin)       ADMIN=1; shift ;;
     --skip-profile) SKIP_PROFILE=1; shift ;;
     --no-enable)   ENABLE=0; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
@@ -89,6 +100,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# 用法错误（参数组合矛盾）⇒ 立刻 exit 2，不落到任何阶段：
+# 管理员是一个**身份**，--skip-profile 又不建身份 ⇒ 没有地方可以声明角色。
+if [ "$ADMIN" -eq 1 ] && [ "$SKIP_PROFILE" -eq 1 ]; then
+  printf '⛔ --admin 与 --skip-profile 不能同时使用（管理员 = 一个身份；--skip-profile 不建身份）\n' >&2
+  printf '   用法错误（exit 2）。\n' >&2
+  exit 2
+fi
+
 HOME="${HOME:-$(cd ~ && pwd)}"
 SHEPHERD_HOME="${SHEPHERD_HOME:-$HOME/.shepherd}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/shepherd-flow}"
@@ -96,7 +115,6 @@ UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
 [ -n "$NAME" ] || NAME="$PROFILE"
 VENV="$INSTALL_DIR/.venv"
 VENV_PY="$VENV/bin/python"
-UNIT_NAME="shepherd-$PROFILE.service"
 LOG="$SHEPHERD_HOME/logs/install.log"
 
 # 交互式把子进程输出**折叠成一行状态**；非终端 / CI 保留完整流（同脚本既能当人类
@@ -304,7 +322,14 @@ stage_config() {
 
 # ── 6 profile ─────────────────────────────────────────────────────────
 stage_profile() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "建身份 $PROFILE（已存在则不重建）"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$ADMIN" -eq 1 ]; then
+      dry_skip "建身份 $PROFILE（已存在则不重建）+ 声明 role: platform-admin"
+    else
+      dry_skip "建身份 $PROFILE（已存在则不重建）"
+    fi
+    return 0
+  fi
   if [ "$SKIP_PROFILE" -eq 1 ]; then
     printf '   ℹ️  --skip-profile：只装框架，不建身份\n'
     return 0
@@ -345,6 +370,19 @@ stage_profile() {
     } >"$soul"
     printf '   ✅ 已生成人格骨架: %s\n' "$soul"
   fi
+  # 管理员角色（**只在 --admin 时**，只补不覆盖）：写 profile.yaml 顶层
+  # `role: platform-admin`。已声明 role（含 skill-admin 等）⇒ 一个字不动 ——
+  # 防一次误跑的 --admin 把人悄悄降级。不带 --admin 时**永不**触碰 role。
+  if [ "$ADMIN" -eq 1 ]; then
+    local role_out
+    role_out="$("$VENV_PY" -m shepherd.deploy.profile_role ensure \
+      --profile-yaml "$pdir/profile.yaml" --role platform-admin 2>&1)" || {
+      printf '⛔ 无法声明管理员角色: %s\n%s\n' "$pdir/profile.yaml" "$role_out" >&2
+      return 1
+    }
+    printf '   ✅ %s\n' "$role_out"
+    printf '%s\n' "$role_out" >>"$LOG"
+  fi
   run "shepherd profile validate $PROFILE" \
     "$VENV/bin/shepherd" profile validate "$PROFILE" --base-dir "$SHEPHERD_HOME" || return 1
 }
@@ -356,15 +394,26 @@ service_unit_call() {
   local -a args=(-m shepherd.deploy.service_unit "$action"
     --profile "$PROFILE" --repo "$INSTALL_DIR" --venv "$VENV"
     --home "$HOME" --shepherd-home "$SHEPHERD_HOME"
-    --unit-dir "$UNIT_DIR" --unit-name "$UNIT_NAME")
+    --unit-dir "$UNIT_DIR")
   [ "$ENABLE" -eq 1 ] && args+=(--enable)
   [ "$DRY_RUN" -eq 1 ] && args+=(--dry-run)
   args+=("$@")
   "$VENV_PY" "${args[@]}"
 }
 
+# 单元名**由生成器按角色派生**（单一真源）—— bash 只取它的输出，不自己拼名字。
+# 否则「管理员叫 shepherd-listener」这条规则就又有一份真相。
+service_unit_resolve() {
+  "$VENV_PY" -m shepherd.deploy.service_unit resolve \
+    --profile "$PROFILE" --repo "$INSTALL_DIR" --venv "$VENV" \
+    --home "$HOME" --shepherd-home "$SHEPHERD_HOME" --unit-dir "$UNIT_DIR"
+}
+
 stage_service() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "渲染并安装网关 unit: $UNIT_DIR/$UNIT_NAME"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry_skip "渲染并安装网关 unit（单元名按 profile 角色派生）→ $UNIT_DIR"
+    return 0
+  fi
   if [ "$SKIP_PROFILE" -eq 1 ]; then
     printf '   ℹ️  --skip-profile：跳过 service 阶段（没有身份就没有网关服务）\n'
     return 0
@@ -388,7 +437,8 @@ stage_verify() {
   run "shepherd profile validate $PROFILE" \
     "$VENV/bin/shepherd" profile validate "$PROFILE" --base-dir "$SHEPHERD_HOME" || return 1
 
-  local unit="$UNIT_DIR/$UNIT_NAME"
+  local unit
+  unit="$(service_unit_resolve)" || return 1
   if [ ! -f "$unit" ]; then
     printf '⛔ unit 未生成: %s\n' "$unit" >&2
     return 1
@@ -417,15 +467,18 @@ stage_complete() {
     # 与将来的 update 复用同一段收尾：刚落完的末态 = 刚升级完的末态
     run "收尾（安装 unit + 落完成标记）" service_unit_call finalize || return 1
   fi
+  # 单元名由生成器派生（单一真源）—— 提示语里的名字也取它，不另拼一份。
+  local unit_name
+  unit_name="$(basename -- "$(service_unit_resolve)")" || return 1
   printf '\n✅ 安装完成 · %s\n' "$INSTALL_DIR"
   printf '   下一步：\n'
   printf '     - 填凭据（值由你注入；脚本只写键名）:\n'
   printf '         %s/shared.env\n' "$SHEPHERD_HOME"
   printf '         %s/profiles/%s/profile.env\n' "$SHEPHERD_HOME" "$PROFILE"
-  printf '     - 看服务: systemctl --user status %s\n' "$UNIT_NAME"
+  printf '     - 看服务: systemctl --user status %s\n' "$unit_name"
   printf '     - 真机验收（看到 WS connected ⇒ 网关已就绪，不是「进程起来了」）:\n'
-  printf '         systemctl --user is-active %s\n' "$UNIT_NAME"
-  printf '         journalctl --user -u %s -n 50 --no-pager\n' "$UNIT_NAME"
+  printf '         systemctl --user is-active %s\n' "$unit_name"
+  printf '         journalctl --user -u %s -n 50 --no-pager\n' "$unit_name"
   printf '     - 重跑本脚本 = 幂等补差（不重建 profile / 不覆盖已改 unit）\n'
 }
 

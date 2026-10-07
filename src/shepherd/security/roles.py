@@ -98,25 +98,47 @@ def profile_id_is_explicit() -> bool:
     return bool(env_profile_id())
 
 
-def _read_profile_config(profile_id: str) -> dict:
-    """读取 profile.yaml 顶层映射 · Read the profile.yaml top-level mapping.
+def _load_profile_mapping(config_path: str) -> dict:
+    """读取任意 profile.yaml 顶层映射 · Parse a profile.yaml top-level mapping.
 
     Returns ``{}`` when the file is missing, unreadable, or not a mapping.
     Never raises. **Uncached** — a config edit takes effect on the next call
     (revocation / grant is instant).
+
+    This is the **single parse point** shared by the env-based reader
+    (:func:`_read_profile_config`) and the explicit-path reader
+    (:func:`read_declared_role_at`), so the "missing / broken ⇒ fail closed"
+    rules cannot drift between the two call shapes.
     """
-    cfg = get_profile_config_path(profile_id)
-    if not os.path.isfile(cfg):
+    if not os.path.isfile(config_path):
         return {}
     try:
-        with open(cfg, "r", encoding="utf-8") as f:
+        with open(config_path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
     except Exception as exc:
-        if cfg not in _warned_paths:
-            _warned_paths.add(cfg)
-            logger.warning("roles: failed to read %s: %s", cfg, exc)
+        if config_path not in _warned_paths:
+            _warned_paths.add(config_path)
+            logger.warning("roles: failed to read %s: %s", config_path, exc)
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _read_profile_config(profile_id: str) -> dict:
+    """读取 profile.yaml 顶层映射 · Read the profile.yaml top-level mapping."""
+    return _load_profile_mapping(get_profile_config_path(profile_id))
+
+
+def _declared_role_in(config: dict) -> str | None:
+    """从已解析的顶层映射取合法 role · Declared role from a parsed mapping.
+
+    Returns None when the field is absent, not a string, or unknown — an
+    unrecognized value must never be treated as a role (fail closed).
+    """
+    role = config.get("role")
+    if not isinstance(role, str):
+        return None
+    role = role.strip()
+    return role if role in _ROLE_VALUES else None
 
 
 def _read_declared_role(profile_id: str) -> str | None:
@@ -125,11 +147,18 @@ def _read_declared_role(profile_id: str) -> str | None:
     Returns None when the field is absent, the value is unknown, or the
     file is missing/unreadable. Never raises.
     """
-    role = _read_profile_config(profile_id).get("role")
-    if not isinstance(role, str):
-        return None
-    role = role.strip()
-    return role if role in _ROLE_VALUES else None
+    return _declared_role_in(_read_profile_config(profile_id))
+
+
+def read_declared_role_at(config_path: str) -> str | None:
+    """显式路径版读取 role · Read the top-level ``role`` from an explicit path.
+
+    给**已经自己解析过数据目录**的调用方用（例如服务定义生成器在
+    ``--shepherd-home`` 被重定向时不能走 ``$SHEPHERD_HOME`` 的环境版读取）。
+    语义与 :func:`get_profile_role` 的判据同源：未知取值 / 解析失败 ⇒ ``None``
+    （**绝不**因此扩权，调用方按 standard 处置）。Uncached，never raises。
+    """
+    return _declared_role_in(_load_profile_mapping(config_path))
 
 
 def get_profile_role(profile_id: str) -> str:

@@ -30,10 +30,17 @@ ExecStartPost 的解释器选择（读本层注释即可复核这个选择）
 
 用法 · Usage
     python -m shepherd.deploy.service_unit render   --profile <id> --repo <path> --venv <path>
+    python -m shepherd.deploy.service_unit resolve  --profile <id> [--unit-dir DIR]
     python -m shepherd.deploy.service_unit install  --profile <id> --repo <path> --venv <path> \\
-        [--unit-dir DIR] [--unit-name NAME] [--enable] [--force] [--dry-run]
+        [--unit-dir DIR] [--enable] [--force] [--dry-run]
     python -m shepherd.deploy.service_unit finalize --profile <id> --repo <path> --venv <path> \\
         [--unit-dir DIR] [--enable] [--force] [--commit SHA] [--branch BR] [--dry-run]
+
+单元名**由角色派生**（单一真源，不另设参数）：读该 profile 的
+``$SHEPHERD_HOME/profiles/<id>/profile.yaml`` 顶层 ``role`` ——
+``platform-admin`` ⇒ ``shepherd-listener.service``；其余（含未声明 / 读不到）
+⇒ ``shepherd-<profile>.service``。``resolve`` 只打印派生出的单元路径，供安装器
+取用（bash 不自己拼名字，否则就是第二份真相）。
 
 Design: docs/design/configuration.md
 """
@@ -50,9 +57,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from ..paths import get_framework_root, get_shepherd_home
+from ..security.roles import ROLE_PLATFORM_ADMIN, read_declared_role_at
 
 #: unit 名模板 —— 「谁的服务」自解释（`shepherd-<profile>.service`）
 UNIT_NAME_TEMPLATE = "shepherd-{profile}.service"
+
+#: 管理员的单元名 —— 与既有实例形态一致，一眼可辨（跟普通实例**长得不一样**）
+ADMIN_UNIT_NAME = "shepherd-listener.service"
 
 #: 完成标记：文件名与结构版本（重跑幂等 / 升级判据的载体）
 COMPLETION_MARKER_NAME = ".shepherd-bootstrap-complete"
@@ -69,6 +80,114 @@ EXIT_SYSTEM = 3
 
 class UnitConfigError(RuntimeError):
     """配置类错误 —— 立刻非零退出并说清，**不进**退避重试环（configuration.md §7.5）。"""
+
+
+# ── 单元名派生 · Unit-name derivation（单一真源）─────────────────────────
+
+
+def resolve_unit_name(profile: str, shepherd_home: str) -> tuple[str, str | None]:
+    """按角色派生单元名 · Derive the unit name from the profile's declared role.
+
+    单元名**只有一个来源** —— ``profile.yaml`` 顶层的 ``role``：
+
+      - ``platform-admin`` ⇒ :data:`ADMIN_UNIT_NAME`（``shepherd-listener.service``）
+      - 其余 / 未声明 / 读不到 ⇒ :data:`UNIT_NAME_TEMPLATE`（``shepherd-<profile>.service``）
+
+    返回 ``(unit_name, note)``：读不到 profile / role 时 ``note`` 是一行**提示**
+    （调用方打印）——「不静默猜」：名字可以按普通命名走，但绝不假装读到了角色。
+    """
+    standard = UNIT_NAME_TEMPLATE.format(profile=profile)
+    config_path = os.path.join(shepherd_home, "profiles", profile, "profile.yaml")
+    if not os.path.isfile(config_path):
+        return standard, (
+            f"提示: profile 不存在（{config_path}）⇒ 按普通命名 {standard}"
+        )
+    role = read_declared_role_at(config_path)  # 绝不抛：读不到 ⇒ None
+    if role is None:
+        # 文件在、但没有合法 role ⇒ 这是**正常**的 standard 形态，不必提示。
+        return standard, None
+    if role == ROLE_PLATFORM_ADMIN:
+        return ADMIN_UNIT_NAME, None
+    return standard, None
+
+
+def _other_unit_name(profile: str, unit_name: str) -> str | None:
+    """同一身份的**另一种命名** · The other naming for the same identity.
+
+    ``unit_name`` 不在本生成器的两种命名之内（自定义名，测试或将来形态）⇒ 无从判
+    「另一种命名」，返回 ``None``（不做启发式猜测）。
+    """
+    standard = UNIT_NAME_TEMPLATE.format(profile=profile)
+    if unit_name == standard:
+        return ADMIN_UNIT_NAME
+    if unit_name == ADMIN_UNIT_NAME:
+        return standard
+    return None
+
+
+def _unit_is_enabled_in(unit_dir: str, unit_name: str) -> bool:
+    """``unit_dir`` 里该单元是否处于 enabled · Is the unit enabled in this dir.
+
+    启用态在**文件系统上唯一的痕迹**是 ``<target>.wants/`` / ``<target>.requires/``
+    下的链接（``systemctl --user enable`` 就写这个）。这里**刻意不调 systemctl**：
+
+      - systemctl 只看它启动时固定的单元搜索路径 ⇒ ``--unit-dir`` 重定向它看不见，
+        判据会与「可重定向」这条原则矛盾；
+      - 真机上可能**恰好存在同名单元**（本机就有一个 enabled 的
+        ``shepherd-listener.service``）⇒ 用 systemctl 会把别的实例误判成本次冲突。
+
+    只看 ``unit_dir`` ⇒ 判据与重定向一致、可离线复现。``lexists`` 含悬空链接
+    （链接在即「用户曾 enable 过」，改名同样不安全）。
+    """
+    try:
+        entries = os.listdir(unit_dir)
+    except OSError:
+        return False
+    for entry in entries:
+        if not (entry.endswith(".wants") or entry.endswith(".requires")):
+            continue
+        if os.path.lexists(os.path.join(unit_dir, entry, unit_name)):
+            return True
+    return False
+
+
+def _rename_conflict(params: "UnitParams") -> str | None:
+    """改名冲突（已 enabled）⇒ 报错文案；无冲突 ⇒ ``None``。
+
+    同一身份若**另一种命名**的单元已 enabled，两个单元会同时连同一个飞书 App
+    （双连：同一条消息被回两次 / 抢同一个长连接）。这里**绝不**自动停用/删除/覆盖
+    别人的单元，只把话说清楚让人来处置。
+    """
+    other = _other_unit_name(params.profile, params.unit_name)
+    if other is None:
+        return None
+    other_path = os.path.join(params.unit_dir, other)
+    if not os.path.lexists(other_path):
+        return None
+    if not _unit_is_enabled_in(params.unit_dir, other):
+        return None
+    return (
+        f"同一身份（{params.profile}）的另一种命名单元已 enabled: {other}"
+        f"（本次期望: {params.unit_name}）—— 两个单元会同时连同一个飞书 App（双连）。"
+        f"请先 `systemctl --user disable --now {other}`，再重跑；"
+        f"本安装器**绝不**自动停用 / 删除 / 覆盖别人的单元"
+    )
+
+
+def _rename_warning(params: "UnitParams") -> str | None:
+    """改名提示（存在但**未** enabled）⇒ 警告文案；否则 ``None``（警告后继续）。"""
+    other = _other_unit_name(params.profile, params.unit_name)
+    if other is None:
+        return None
+    other_path = os.path.join(params.unit_dir, other)
+    if not os.path.lexists(other_path):
+        return None
+    if _unit_is_enabled_in(params.unit_dir, other):
+        return None  # 已 enabled 走 _rename_conflict，不是警告
+    return (
+        f"同一身份的另一种命名单元已存在但**未** enabled: {other}"
+        f"（本次生成: {params.unit_name}）—— 继续；确认弃用后可自行删除旧文件"
+    )
 
 
 @dataclass(frozen=True)
@@ -205,6 +324,16 @@ def validate_for_install(params: UnitParams) -> None:
             f"（缺 {os.path.join(params.shepherd_home, 'profiles', params.profile, 'profile.yaml')}）"
         )
 
+    # 改名安全：同一身份的另一种命名单元若已 enabled ⇒ 配置类错误（**立刻停下**，
+    # 防同一飞书 App 双连）。存在但未 enabled ⇒ 警告后继续。
+    conflict = _rename_conflict(params)
+    if conflict:
+        problems.append(conflict)
+    else:
+        warning = _rename_warning(params)
+        if warning:
+            print(f"[service] ⚠️  {warning}", file=sys.stderr)
+
     if problems:
         raise UnitConfigError(
             "配置类错误（不重试，请先修配置）:\n  - " + "\n  - ".join(problems)
@@ -235,7 +364,16 @@ def install_unit(params: UnitParams) -> dict:
       - 与期望**逐字相同** ⇒ 不动（``unchanged``）
       - 与期望不同 ⇒ **不覆盖**（``kept-existing``）—— 用户改过的东西不能被重跑
         悄悄抹掉；要改走显式 ``--force``。这条与「不碰用户已改的 unit」同源。
+
+    写入前先自检**改名冲突**（同一身份的另一种命名已 enabled）—— 正常路径由
+    :func:`validate_for_install` 更早拦下，这里是**防御性冗余**：任何直接调用本函数
+    的写入路径也不允许在双连风险下落地。
     """
+    conflict = _rename_conflict(params)
+    if conflict:
+        raise UnitConfigError(
+            "配置类错误（不重试，请先处理改名冲突）:\n  - " + conflict
+        )
     text = render(params)
     path = params.unit_path
     if params.dry_run:
@@ -413,8 +551,6 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
                         help="运行时数据目录（默认：$SHEPHERD_HOME 或 <home>/.shepherd）")
     parser.add_argument("--unit-dir", default=None,
                         help="unit 落盘目录（默认：<home>/.config/systemd/user）")
-    parser.add_argument("--unit-name", default=None,
-                        help=f"unit 文件名（默认：{UNIT_NAME_TEMPLATE}）")
     parser.add_argument("--notify-python", default=None,
                         help="ExecStartPost 的解释器（默认：venv 解释器）")
     parser.add_argument("--dry-run", action="store_true", help="只说明会做什么，不落盘")
@@ -429,6 +565,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_render = sub.add_parser("render", help="只打印 unit 文本，不落盘（供测试与比对）")
     _add_common_args(p_render)
+
+    p_resolve = sub.add_parser(
+        "resolve", help="只打印按角色派生的 unit 路径（单一真源，供安装器取用）"
+    )
+    _add_common_args(p_resolve)
 
     p_install = sub.add_parser("install", help="渲染并安装 unit（幂等；不覆盖已改定义）")
     _add_common_args(p_install)
@@ -453,7 +594,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_mark.add_argument("--home", default=None)
     p_mark.add_argument("--shepherd-home", default=None)
     p_mark.add_argument("--unit-dir", default=None)
-    p_mark.add_argument("--unit-name", default=None)
     p_mark.add_argument("--notify-python", default=None)
     p_mark.add_argument("--commit", default=None)
     p_mark.add_argument("--branch", default=None)
@@ -473,6 +613,10 @@ def params_from_args(args: argparse.Namespace) -> UnitParams:
     unit_dir = os.path.abspath(
         os.path.expanduser(args.unit_dir or os.path.join(home, ".config", "systemd", "user"))
     )
+    # 单元名**由角色派生**（单一真源）：读 profile.yaml 顶层 role，不另设参数。
+    unit_name, note = resolve_unit_name(args.profile, shepherd_home)
+    if note:
+        print(f"[service] {note}", file=sys.stderr)
     return UnitParams(
         profile=args.profile,
         repo=repo,
@@ -480,7 +624,7 @@ def params_from_args(args: argparse.Namespace) -> UnitParams:
         home=home,
         shepherd_home=shepherd_home,
         unit_dir=unit_dir,
-        unit_name=args.unit_name or UNIT_NAME_TEMPLATE.format(profile=args.profile),
+        unit_name=unit_name,
         notify_python=os.path.abspath(
             os.path.expanduser(args.notify_python or os.path.join(venv, "bin", "python"))
         ),
@@ -497,6 +641,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.action == "render":
             sys.stdout.write(render(params))
+            return EXIT_OK
+
+        if args.action == "resolve":
+            print(params.unit_path)
             return EXIT_OK
 
         if args.action == "install":
