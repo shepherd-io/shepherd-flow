@@ -7,8 +7,13 @@ where = ["src"]
 
 # 平台插件清单随包分发 —— 注册表在**运行期**读 plugin.yaml（单一真源），
 # 只装包不带清单会让「平台凭空消失」（导入即报缺清单，属显式失败）。
+#
+# ⚠️ 键名形态必须是**合法模块名**或 `*`：`shepherd.plugins.platforms.*` 这种中间带
+#    通配的键会被 setuptools 的 pyproject 校验判为非法（`propertyNames` 规则），
+#    后果是**任何干净机器上 `uv sync` / 构建直接失败**（不是警告）—— 实测新解释器
+#    里 editable 装不上本仓库。`*` 对每个包生效，两个平台包各自带上自己的 plugin.yaml。
 [tool.setuptools.package-data]
-"shepherd.plugins.platforms.*" = ["plugin.yaml"]
+"*" = ["plugin.yaml"]
 
 [project]
 name = "shepherd"

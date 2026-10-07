@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+# install.sh — Shepherd 一键安装（九阶段）
+#
+# 目标：把「取代码 → 建解释器 → 装依赖 → 建配置骨架 → 建身份 → 生成并安装网关服务
+#       → 验收 → 落完成标记」压成一条命令，且**可重复跑**（幂等只补差）。
+#
+# 设计依据（本层的每一处判断都能在下面的条款里找到出处）：
+#   docs/design/configuration.md §7.1 创建 / §7.2 启动（服务定义由生成器产出）
+#   / §7.4 路径钉死 / §7.5 启动自检
+#
+# ── 阶段顺序（九阶段，固定）─────────────────────────────────────────────
+#   prerequisites → repository → venv → python-deps → config → profile
+#                 → service → verify → complete
+#
+# ── 三条不可让步的原则 ────────────────────────────────────────────────
+#   1) 单一完成路径：收尾（渲染并安装 unit + 落完成标记）是**同一个可单独调用的入口**
+#      —— 即 `python -m shepherd.deploy.service_unit finalize`。安装器只调它，
+#      不在这里自己拼 unit 文本、也不自己拼标记 JSON。
+#   2) 幂等：已存在的检出 / 配置 / profile **不重建**；`shared.env` 已存在**不覆盖**；
+#      用户改过的 unit **不覆盖**（要改走生成器的显式 `--force`）。
+#   3) 在正确的层失败：配置类错误（profile 不存在 / 解释器没 editable 装本仓 /
+#      缺环境文件）**立刻非零退出并说清**，不进退避重试；只有网络类才重试。
+#
+# ── 安全红线 ──────────────────────────────────────────────────────────
+#   · 只写**键名**占位，永不写凭据值；生成的 env 文件权限 600
+#   · 绝不出现在既有工作区上丢弃改动的 git 操作（无 clean / stash / restore，
+#     也不对既有检出强制切换版本）
+#   · 不碰数据：不删 $SHEPHERD_HOME 下任何库 / 记忆 / 会话
+#   · 可重定向：HOME / SHEPHERD_HOME / --unit-dir / --dir 全部可重定向
+#     （否则无法在隔离环境验证，也无法部署到非 ~ 场景）
+#   · 日志 $SHEPHERD_HOME/logs/install.log 落盘后整体过一遍脱敏
+#
+# 用法 · Usage
+#   bash scripts/install.sh --dir <安装目录> --profile <id> --model <模型> [选项]
+#
+# 选项
+#   --dir DIR         安装目录（检出落点；默认 $HOME/shepherd-flow）
+#   --profile ID      实例身份（默认 default）
+#   --name NAME       显示名（默认同 --profile）
+#   --model MODEL     默认模型（建身份时必填；--skip-profile 可省）
+#   --repo-url URL    仓库来源（默认 $SHEPHERD_REPO_URL；都没有则用本脚本所在检出）
+#   --commit SHA      锁定到某个提交（对齐「今天装的和昨天装的行为一致」）
+#   --unit-dir DIR    unit 落盘目录（测试用；默认 $HOME/.config/systemd/user）
+#   --skip-profile    只装框架，不建身份（同时跳过 service 阶段）
+#   --no-enable       不执行 systemctl --user enable --now（只落 unit）
+#   --dry-run         只说明会做什么，不落盘
+#   -h | --help
+#
+# 环境变量
+#   HOME / SHEPHERD_HOME      路径重定向（SHEPHERD_HOME 默认 $HOME/.shepherd）
+#   SHEPHERD_REPO_URL         仓库来源（等价 --repo-url）
+#   SHEPHERD_INSTALL_VERBOSE  1 = 不折叠子进程输出（CI / 排障）
+#
+# 退出码: 0 = 成功; 1 = 安装失败; 2 = 用法/环境错误
+set -uo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+SCRIPT_REPO="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# ── 默认值 ────────────────────────────────────────────────────────────
+INSTALL_DIR=""
+PROFILE="default"
+NAME=""
+MODEL=""
+REPO_URL=""
+COMMIT=""
+UNIT_DIR=""
+SKIP_PROFILE=0
+ENABLE=1
+DRY_RUN=0
+VERBOSE="${SHEPHERD_INSTALL_VERBOSE:-0}"
+
+usage() { sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir)         INSTALL_DIR="${2:-}"; shift 2 ;;
+    --profile)     PROFILE="${2:-}"; shift 2 ;;
+    --name)        NAME="${2:-}"; shift 2 ;;
+    --model)       MODEL="${2:-}"; shift 2 ;;
+    --repo-url)    REPO_URL="${2:-}"; shift 2 ;;
+    --commit)      COMMIT="${2:-}"; shift 2 ;;
+    --unit-dir)    UNIT_DIR="${2:-}"; shift 2 ;;
+    --skip-profile) SKIP_PROFILE=1; shift ;;
+    --no-enable)   ENABLE=0; shift ;;
+    --dry-run)     DRY_RUN=1; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    *) printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
+  esac
+done
+
+HOME="${HOME:-$(cd ~ && pwd)}"
+SHEPHERD_HOME="${SHEPHERD_HOME:-$HOME/.shepherd}"
+INSTALL_DIR="${INSTALL_DIR:-$HOME/shepherd-flow}"
+UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
+[ -n "$NAME" ] || NAME="$PROFILE"
+VENV="$INSTALL_DIR/.venv"
+VENV_PY="$VENV/bin/python"
+UNIT_NAME="shepherd-$PROFILE.service"
+LOG="$SHEPHERD_HOME/logs/install.log"
+
+# 交互式把子进程输出**折叠成一行状态**；非终端 / CI 保留完整流（同脚本既能当人类
+# 向导、也能当机器接口）。显式 VERBOSE=1 亦保留完整流。
+IS_TTY=0
+if [ -t 1 ]; then IS_TTY=1; fi
+FOLD=0
+if [ "$IS_TTY" -eq 1 ] && [ "$VERBOSE" != "1" ]; then FOLD=1; fi
+
+if [ "$DRY_RUN" -ne 1 ]; then
+  mkdir -p "$(dirname -- "$LOG")"
+  printf '\n=== install.sh 起跑 %s（profile=%s dir=%s）===\n' "$(date -Is)" "$PROFILE" "$INSTALL_DIR" >>"$LOG"
+fi
+
+# ── 输出与日志 ────────────────────────────────────────────────────────
+
+step() { printf '\n▶ %s\n' "$1"; }
+
+# run <标签> <命令...>：折叠模式只回一行状态；完整模式逐字流式（并落日志）
+run() {
+  local label="$1"; shift
+  local rc
+  if [ "$FOLD" -eq 1 ]; then
+    printf '   ⏳ %s … ' "$label"
+    "$@" >>"$LOG" 2>&1; rc=$?
+    if [ "$rc" -eq 0 ]; then printf '✅\n'; else printf '❌ (rc=%s，详见 %s)\n' "$rc" "$LOG"; fi
+  else
+    printf '   → %s\n' "$label"
+    "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
+  fi
+  return "$rc"
+}
+
+# 网络类重试（**只**用于 clone / fetch）；配置类错误绝不走这里
+retry() {
+  local n="$1"; shift
+  local i=1
+  while :; do
+    "$@" && return 0
+    [ "$i" -ge "$n" ] && return 1
+    i=$((i + 1))
+    sleep 2
+  done
+}
+
+# 日志脱敏：值一律抹掉（只保留键名/结构）。落盘后整体过一遍。
+redact_log() {
+  [ -f "$LOG" ] || return 0
+  sed -i -E \
+    -e 's/([A-Za-z0-9_]{0,32}(TOKEN|SECRET|PASSWORD|API_KEY|APP_ID)[A-Za-z0-9_]{0,32}[[:space:]]*=[[:space:]]*)[^[:space:]]+/\1***/Ig' \
+    -e 's#(https?://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
+    "$LOG" 2>/dev/null || true
+}
+
+# ── 1 prerequisites ───────────────────────────────────────────────────
+stage_prerequisites() {
+  local -a missing=() degraded=()
+  command -v git >/dev/null 2>&1 || missing+=("git（必需）")
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
+      || missing+=("python3 >= 3.11（当前 $(python3 -V 2>&1)）")
+  else
+    missing+=("python3 >= 3.11（必需）")
+  fi
+  command -v systemctl >/dev/null 2>&1 || degraded+=("systemctl —— 无用户级 systemd：服务不会常驻，其余可用")
+  command -v loginctl >/dev/null 2>&1 || degraded+=("loginctl —— 无法检查 linger")
+  command -v uv >/dev/null 2>&1 || degraded+=("uv —— 将回退 python3 -m venv + pip")
+
+  # 一次列全（对齐仓库校验器「全量收集、一次性展示」的既有取向），不是首错即停
+  if [ "${#missing[@]}" -gt 0 ]; then
+    printf '⛔ 缺少必需前提（一次列全）：\n' >&2
+    local m; for m in "${missing[@]}"; do printf '   - %s\n' "$m" >&2; done
+    return 1
+  fi
+  if [ "${#degraded[@]}" -gt 0 ]; then
+    printf '⚠️  降级项（不阻断安装）：\n'
+    local d; for d in "${degraded[@]}"; do printf '   - %s\n' "$d"; done
+  fi
+
+  # 需要 sudo 的项**显式提示**，不在脚本里静默提权
+  if command -v loginctl >/dev/null 2>&1; then
+    local linger
+    linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
+    if [ "$linger" != "yes" ]; then
+      printf '   ⚠️  linger 未开：注销后用户级服务会随之停止。需要时自行执行（本脚本不静默提权）：\n'
+      printf '        sudo loginctl enable-linger %s\n' "$(id -un)"
+    fi
+  fi
+  printf '   ✅ 前提检查通过（git / python3 >= 3.11）\n'
+}
+
+# ── 2 repository ──────────────────────────────────────────────────────
+resolve_repo_url() {
+  if [ -n "$REPO_URL" ]; then printf '%s\n' "$REPO_URL"; return 0; fi
+  if [ -n "${SHEPHERD_REPO_URL:-}" ]; then printf '%s\n' "$SHEPHERD_REPO_URL"; return 0; fi
+  # 本脚本已在某个 git 检出内 ⇒ 用该检出作为来源（本地路径，离线可用）。
+  # 参数化：脚本里**不写死**任何仓库地址（地址属部署信息）。
+  if git -C "$SCRIPT_REPO" rev-parse --show-toplevel >/dev/null 2>&1; then
+    printf '%s\n' "$SCRIPT_REPO"; return 0
+  fi
+  printf '⛔ 未指定仓库来源：请用 --repo-url 或设 SHEPHERD_REPO_URL（本脚本不在 git 检出内）\n' >&2
+  return 1
+}
+
+stage_repository() {
+  if [ -e "$INSTALL_DIR" ]; then
+    if [ ! -d "$INSTALL_DIR/.git" ]; then
+      printf '⛔ %s 已存在且不是 git 检出 —— 拒绝覆盖（换个 --dir，或自行处理该目录）\n' "$INSTALL_DIR" >&2
+      return 1
+    fi
+    printf '   ℹ️  复用既有检出（不重新 clone、不动任何本地改动）: %s\n' "$INSTALL_DIR"
+    if [ -n "$COMMIT" ]; then
+      if ! git -C "$INSTALL_DIR" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+        run "取回目标提交（网络类，最多重试 3 次）" retry 3 git -C "$INSTALL_DIR" fetch --quiet origin || true
+      fi
+      if ! git -C "$INSTALL_DIR" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+        printf '⛔ --commit %s 在既有检出里不存在且取不回来 —— 明确停下（不猜、不退回 HEAD）\n' "$COMMIT" >&2
+        return 1
+      fi
+      if [ "$(git -C "$INSTALL_DIR" rev-parse HEAD)" != "$(git -C "$INSTALL_DIR" rev-parse "${COMMIT}^{commit}")" ]; then
+        printf '   ⚠️  既有检出 HEAD 与 --commit 不一致；**不切换**（切换可能丢你的改动），请自行处理\n'
+      fi
+    fi
+    return 0
+  fi
+
+  local url
+  url="$(resolve_repo_url)" || return 1
+  printf '   ℹ️  从 %s 取代码 → %s\n' "$url" "$INSTALL_DIR"
+  mkdir -p "$(dirname -- "$INSTALL_DIR")"
+  run "git clone" retry 3 git clone --quiet "$url" "$INSTALL_DIR" || return 1
+  if [ -n "$COMMIT" ]; then
+    # 只对**本次新建的检出**做版本锁定；既有工作区一律不切换
+    run "锁定提交 $COMMIT" git -C "$INSTALL_DIR" checkout --detach "$COMMIT" || return 1
+  fi
+}
+
+# ── 3 venv ────────────────────────────────────────────────────────────
+stage_venv() {
+  if [ -x "$VENV_PY" ]; then
+    printf '   ℹ️  复用既有解释器: %s\n' "$VENV_PY"
+    return 0
+  fi
+  if command -v uv >/dev/null 2>&1; then
+    if run "uv venv（首选 3.11）" bash -c "cd '$INSTALL_DIR' && uv venv --python 3.11 '$VENV'"; then
+      return 0
+    fi
+    run "uv venv（回退本机 python）" bash -c "cd '$INSTALL_DIR' && uv venv '$VENV'" || return 1
+  else
+    run "python3 -m venv" python3 -m venv "$VENV" || return 1
+  fi
+}
+
+# ── 4 python-deps ─────────────────────────────────────────────────────
+stage_python_deps() {
+  if [ -f "$INSTALL_DIR/uv.lock" ] && command -v uv >/dev/null 2>&1; then
+    run "uv sync（按 uv.lock）" env UV_PROJECT_ENVIRONMENT="$VENV" bash -c "cd '$INSTALL_DIR' && uv sync --quiet" || return 1
+  else
+    run "pip install -e ." "$VENV_PY" -m pip install --quiet --editable "$INSTALL_DIR" || return 1
+  fi
+  # 硬闸：解释器存在 ≠ 装得上本仓库（configuration.md §7.2 点名的静默失败形态）
+  if ! "$VENV_PY" -c 'import shepherd' >/dev/null 2>&1; then
+    printf '⛔ 解释器里没有本仓库（import shepherd 失败）: %s\n' "$VENV_PY" >&2
+    return 1
+  fi
+  printf '   ✅ 依赖装齐且本仓库可导入（editable）\n'
+}
+
+# ── 5 config ──────────────────────────────────────────────────────────
+stage_config() {
+  local f="$SHEPHERD_HOME/shared.env"
+  if [ -e "$f" ]; then
+    printf '   ℹ️  %s 已存在 ⇒ 不覆盖（幂等；值是你注入的，脚本永不碰）\n' "$f"
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '   ℹ️  [dry-run] 将生成键名骨架: %s\n' "$f"
+    return 0
+  fi
+  # 键名从**代码内置 provider 注册表**推导（单一真源），不在这里另抄一份
+  local keys
+  keys="$("$VENV_PY" -c 'from shepherd.config_loader import DEFAULT_CONFIG as d; print("\n".join(sorted({(p or {}).get("api_key_env", "") for p in (d.get("providers") or {}).values()} - {""})))' 2>/dev/null || true)"
+  if [ -z "$keys" ]; then
+    keys="SHEPHERD_API_KEY"   # 推导失败时的保守兜底（默认 provider 的键名）
+  fi
+  (
+    umask 077
+    {
+      printf '# Shepherd 共享环境骨架 · shared env skeleton\n'
+      printf '# 只列**键名**：值由部署侧注入，本文件不进仓库、不进日志、权限 600。\n'
+      printf '# 键名来源：代码内置 provider 注册表（config_loader.DEFAULT_CONFIG）\n\n'
+      while IFS= read -r k; do
+        [ -n "$k" ] && printf '%s=\n' "$k"
+      done <<<"$keys"
+      printf '\n# 默认工作区（未设时由 SHEPHERD_HOME 推导）\nSHEPHERD_WORKSPACE=\n'
+    } >"$f"
+  )
+  chmod 600 "$f"
+  printf '   ✅ 已生成键名骨架（**无任何凭据值**）: %s（权限 600）\n' "$f"
+}
+
+# ── 6 profile ─────────────────────────────────────────────────────────
+stage_profile() {
+  if [ "$SKIP_PROFILE" -eq 1 ]; then
+    printf '   ℹ️  --skip-profile：只装框架，不建身份\n'
+    return 0
+  fi
+  local pdir="$SHEPHERD_HOME/profiles/$PROFILE"
+  if [ -z "$MODEL" ]; then
+    printf '⛔ 建身份需要 --model（本脚本不替你猜模型名）\n' >&2
+    return 1
+  fi
+  if [ -d "$pdir" ]; then
+    printf '   ℹ️  Profile 已存在 ⇒ 不重建: %s\n' "$PROFILE"
+  else
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '   ℹ️  [dry-run] 将创建 Profile %s（name=%s model=%s）\n' "$PROFILE" "$NAME" "$MODEL"
+    else
+      run "shepherd profile create $PROFILE" \
+        "$VENV/bin/shepherd" profile create "$PROFILE" --name "$NAME" --model "$MODEL" \
+        --gateway-mode standalone --base-dir "$SHEPHERD_HOME" || return 1
+    fi
+  fi
+  if [ "$DRY_RUN" -ne 1 ]; then
+    # 实例级环境骨架（键名 only）+ 人格骨架 —— 都已存在则不覆盖
+    local pf="$pdir/profile.env"
+    if [ ! -e "$pf" ]; then
+      (
+        umask 077
+        {
+          printf '# Shepherd 实例环境骨架 · per-profile env skeleton\n'
+          printf '# 只列**键名**：值由部署侧注入（权限 600，不进仓库、不进日志）。\n\n'
+          printf 'FEISHU_APP_ID=\nFEISHU_APP_SECRET=\n'
+        } >"$pf"
+      )
+      chmod 600 "$pf"
+      printf '   ✅ 已生成实例环境骨架: %s\n' "$pf"
+    fi
+    local soul="$pdir/soul.md"
+    if [ ! -e "$soul" ]; then
+      {
+        printf '# %s\n\n' "$NAME"
+        printf '> 人格骨架 · 按需补充（本文件由安装器生成，之后归你维护）。\n\n'
+        printf -- '- 档案 ID：%s\n' "$PROFILE"
+        printf -- '- 角色：待补充\n'
+      } >"$soul"
+      printf '   ✅ 已生成人格骨架: %s\n' "$soul"
+    fi
+    run "shepherd profile validate $PROFILE" \
+      "$VENV/bin/shepherd" profile validate "$PROFILE" --base-dir "$SHEPHERD_HOME" || return 1
+  fi
+}
+
+# ── 7 service ─────────────────────────────────────────────────────────
+# bash **只调** 生成器，不自己拼 unit 文本（单一真源）
+service_unit_call() {
+  local action="$1"; shift
+  local -a args=(-m shepherd.deploy.service_unit "$action"
+    --profile "$PROFILE" --repo "$INSTALL_DIR" --venv "$VENV"
+    --home "$HOME" --shepherd-home "$SHEPHERD_HOME"
+    --unit-dir "$UNIT_DIR" --unit-name "$UNIT_NAME")
+  [ "$ENABLE" -eq 1 ] && args+=(--enable)
+  [ "$DRY_RUN" -eq 1 ] && args+=(--dry-run)
+  args+=("$@")
+  "$VENV_PY" "${args[@]}"
+}
+
+stage_service() {
+  if [ "$SKIP_PROFILE" -eq 1 ]; then
+    printf '   ℹ️  --skip-profile：跳过 service 阶段（没有身份就没有网关服务）\n'
+    return 0
+  fi
+  if [ "$ENABLE" -eq 1 ] && [ "$DRY_RUN" -ne 1 ]; then
+    run "渲染并安装网关 unit（+ enable --now）" service_unit_call install || return 1
+  else
+    run "渲染并安装网关 unit" service_unit_call install || return 1
+  fi
+}
+
+# ── 8 verify ──────────────────────────────────────────────────────────
+stage_verify() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '   ℹ️  [dry-run] 跳过验收（没有落盘，无从验收）\n'
+    return 0
+  fi
+  # 解释器硬闸（每阶段反复确认这一条，因为它是「看起来装上了、其实跑不起来」的来源）
+  "$VENV_PY" -c 'import shepherd' >/dev/null 2>&1 || { printf '⛔ 解释器不能 import shepherd\n' >&2; return 1; }
+  if [ "$SKIP_PROFILE" -eq 1 ]; then
+    printf '   ✅ 框架解释器就绪（未建身份，跳过实例验收）\n'
+    return 0
+  fi
+  run "shepherd profile validate $PROFILE" \
+    "$VENV/bin/shepherd" profile validate "$PROFILE" --base-dir "$SHEPHERD_HOME" || return 1
+
+  local unit="$UNIT_DIR/$UNIT_NAME"
+  if [ ! -f "$unit" ]; then
+    printf '⛔ unit 未生成: %s\n' "$unit" >&2
+    return 1
+  fi
+  if command -v systemd-analyze >/dev/null 2>&1; then
+    local bad
+    bad="$(systemd-analyze verify "$unit" 2>&1 | grep -F "$unit" || true)"
+    if [ -n "$bad" ]; then
+      printf '⛔ unit 静态校验不通过:\n%s\n' "$bad" >&2
+      return 1
+    fi
+    printf '   ✅ unit 静态校验通过（systemd-analyze verify 无本单元告警）\n'
+  else
+    printf '   ⚠️  无 systemd-analyze ⇒ 跳过 unit 静态校验\n'
+  fi
+  # 起服务与「WS connected」属真机验收（需在场），**不在**本阶段做：安装器不碰运行态
+}
+
+# ── 9 complete ────────────────────────────────────────────────────────
+stage_complete() {
+  # 收尾 = 调用生成器的 finalize（渲染并安装 unit + 落完成标记，同一个入口）
+  if [ "$SKIP_PROFILE" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
+    run "落完成标记" service_unit_call mark || return 1
+  else
+    # 与将来的 update 复用同一段收尾：刚落完的末态 = 刚升级完的末态
+    run "收尾（安装 unit + 落完成标记）" service_unit_call finalize || return 1
+  fi
+  printf '\n✅ 安装完成 · %s\n' "$INSTALL_DIR"
+  printf '   下一步：\n'
+  printf '     - 填凭据（值由你注入；脚本只写键名）:\n'
+  printf '         %s/shared.env\n' "$SHEPHERD_HOME"
+  printf '         %s/profiles/%s/profile.env\n' "$SHEPHERD_HOME" "$PROFILE"
+  printf '     - 看服务: systemctl --user status %s\n' "$UNIT_NAME"
+  printf '     - 真机验收（看到 WS connected ⇒ 网关已就绪，不是「进程起来了」）:\n'
+  printf '         systemctl --user is-active %s\n' "$UNIT_NAME"
+  printf '         journalctl --user -u %s -n 50 --no-pager\n' "$UNIT_NAME"
+  printf '     - 重跑本脚本 = 幂等补差（不重建 profile / 不覆盖已改 unit）\n'
+}
+
+# ── 主流程 ────────────────────────────────────────────────────────────
+main() {
+  printf '🐑 Shepherd 一键安装 · profile=%s · dir=%s · unit-dir=%s%s\n' \
+    "$PROFILE" "$INSTALL_DIR" "$UNIT_DIR" "$([ "$DRY_RUN" -eq 1 ] && printf ' · DRY-RUN')"
+
+  step "1/9 prerequisites";  stage_prerequisites  || return 1
+  step "2/9 repository";     stage_repository     || return 1
+  step "3/9 venv";           stage_venv           || return 1
+  step "4/9 python-deps";    stage_python_deps    || return 1
+  step "5/9 config";         stage_config         || return 1
+  step "6/9 profile";        stage_profile        || return 1
+  step "7/9 service";        stage_service        || return 1
+  step "8/9 verify";         stage_verify         || return 1
+  step "9/9 complete";       stage_complete       || return 1
+}
+
+rc=0
+main || rc=$?
+redact_log
+if [ "$rc" -ne 0 ]; then
+  printf '\n❌ 安装失败（阶段 1-9 见上；日志已脱敏: %s）\n' "$LOG" >&2
+  exit "$rc"
+fi
+exit 0
