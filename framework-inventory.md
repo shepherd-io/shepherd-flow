@@ -1,10 +1,10 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-10-06 13:28 | 模块 18 | 工具 22 | 技能 32
+> 生成时间：2026-10-07 14:41 | 模块 19 | 工具 23 | 技能 32
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
-## 模块 · Modules（18）
+## 模块 · Modules（19）
 
 ### approval — 审批模块 · Approval package — 引擎 + 适配器 + 守卫.
 - approval/adapters.py: `default_home_channel`、`ApprovalCallback`、`ApprovalAdapter`、`build_approval_intent`、`intent_digest_text`、`FeishuApprovalAdapter`
@@ -36,6 +36,9 @@
 - cron/storage.py: `CronError`、`normalize_trigger_kind`、`ensure_schema`、`record_job_audit`、`audit_trail`、`get_story_binding`、`put_story_binding`、`touch_story_binding`、`list_story_bindings`、`list_run_records`
 - cron/story_carrier.py: `StoryUnavailable`、`StoryBinding`、`validate_story_declaration`、`window_key`、`binding_key`、`run_task_prefix`、`trigger_kind_of_title`、`resolve_story`、`story_exists`、`is_recurring_story`、`create_carrier_story`、`build_story_context`、`recent_failures`、`write_back`、`round_records`、`summarize_result`、`artifacts_of`、`bindings_json`
 
+### deploy — 部署供给 · Deployment provisioning.
+- deploy/service_unit.py: `UnitConfigError`、`UnitParams`、`render`、`validate_for_install`、`install_unit`、`systemctl_user_available`、`daemon_reload`、`enable_unit`、`write_completion_marker`、`finalize`、`git_field`、`build_parser`、`params_from_args`、`main`
+
 ### flow — Flow Engine — Story/Phase/Task 数据库 + 进度报告工具.
 - flow/avatar.py: `AvatarIncarnation`、`avatar_name`、`is_avatar_name`、`host_of`、`number_of`、`display_name`、`allocate`、`release`、`release_session`、`get`、`lookup`、`list_incarnations`、`AvatarLimits`、`load_limits`、`load_enabled`、`QuotaDecision`、`count_active`、`count_suspended`、`quota_snapshot`、`acquire`、`suspend`、`resume`、`set_locale`
 - flow/avatar_handoff.py: `enabled`、`ensure_schema`、`derive_todo`、`build_summary`、`record_handoff`、`record_from_delivery`、`record_recovery`、`set_verdict`、`list_handoffs`、`lookup_by_scene`、`pending_count`、`claim_handoff`、`anchor_of`、`continuation_target`、`build_continuation`、`HandoffInboxPoller`、`wait_for_idle`
@@ -48,7 +51,7 @@
 - flow/phase_approval.py: `PhaseApproval`、`request_phase_approval`、`decide_phase_approval`、`expire_stale_approvals`、`resumable_approvals`、`consume_phase_approval`、`get_phase_approval`、`list_phase_approvals`、`set_locale`
 - flow/project_context.py: `set_story_id_provider`、`current_story_id`、`resolve_context`、`context_dict`、`Resolution`、`resolve_paths`、`scope_suffix`、`annotate`、`audit_db_path`、`list_scope_events`
 - flow/projects.py: `ProjectError`、`ProjectNotFound`、`StoryNotFound`、`ProjectConflict`、`BindingConflict`、`Project`、`ProjectPath`、`StoryProjectBinding`、`StoryProjectContext`、`normalize_path`、`create_project`、`get_project_opt`、`get_project`、`list_projects`、`update_project`、`list_paths`、`add_path`、`remove_path`、`primary_path`、`bind_story`、`unbind_story`、`active_binding`、`list_bindings`、`resolve_story_project`
-- flow/story_owner.py: `owner_model_enabled`、`creation_guard_enabled`、`human_only_transfer_enabled`、`Actor`、`current_actor`、`is_host_form`、`normalize_owner`、`derive_owner_from_creator`、`Decision`、`events`、`owner_of`、`claim_owner`、`may_create_story`、`may_dispatch`、`may_transfer`、`transfer_owner`、`uniqueness_report`、`refusal_payload`、`status`
+- flow/story_owner.py: `owner_model_enabled`、`creation_guard_enabled`、`human_only_transfer_enabled`、`Actor`、`current_actor`、`is_host_form`、`normalize_owner`、`derive_owner_from_creator`、`Decision`、`events`、`owner_of`、`claim_owner`、`record_creation`、`may_create_story`、`may_dispatch`、`awaiting_closure`、`mark_awaiting_closure`、`expire_awaiting_closure`、`may_transfer`、`transfer_owner`、`uniqueness_report`、`refusal_payload`、`status`
 - flow/summary_mode.py: `enabled`、`narrow_tools_enabled`、`turn_timeout_seconds`、`wake_from_payload`、`mark_wake`、`describe_wake`、`allowed`、`action_allowed`、`summary_turn_allows`、`summary_allowed_tools`、`dispatch_tools`、`execution_tools`、`tool_category`、`allowlist_not_registered`、`target_channel`、`allows_outbound`、`outbound_target_rule`、`dispatch_binding_rule`、`record_refusal`、`refusals`、`clear_refusals`、`lifecycle`、`clear_lifecycle`、`SummaryTurn`、`chat_from_payload`、`human_sender`、`inbound_kind`、`enter_turn`、`active_turn`、`touch`、`mark_reported`、`exit_turn`、`exit_for_story`、`sweep`、`open_turns`、`reset_turns`、`story_is_final`、`dispatch_binding`、`SummaryPolicy`、`set_locale`、`policy_for`、`policy_if_active`、`block_home_reroute`、`reroute_blocked`、`note_reroute_refused`、`on_inbound`、`on_run_finished`
 - flow/templates.py: `clean_phase_title`、`resolve_flow_phases`、`create_phases_for_flow`
 - flow/trigger.py: `StoryTrigger`、`StoryTriggerResult`、`match_flows`、`known_flows`、`resolve_flow_candidates`、`bind_flow`、`trigger_dedup_key`、`flute_conv_ref`、`flute_request_dedup_key`、`resolve_creator_incarnation`、`trigger_story`、`format_flow_pending_question`、`build_request_intake_prompt`
@@ -171,7 +174,7 @@
 - tools/registry.py: `ToolCallRecord`、`ToolRegistry`
 - tools/remember.py: `create_remember_tool`
 - tools/search_tool.py: `reset_unbound_scope_hints`、`unbound_scope_hint`、`search_files`
-- tools/send_message.py: `set_delivery_sink`、`delivery_sink`、`anchor_ttl_seconds`、`note_story_anchor`、`story_anchor`、`forget_story_anchor`
+- tools/send_message.py: `set_delivery_sink`、`delivery_sink`、`anchor_ttl_seconds`、`note_story_anchor`、`story_anchor`、`forget_story_anchor`、`note_round_inbound`、`end_round`、`round_origin`、`round_conversation_for`、`round_conversation`、`active_conversation`、`inbound_type_for`、`clear_pending_query`、`query_awaiting_answer`、`reset_refusal_streaks`
 - tools/skill.py: `skill_handler`、`create_skill_tool`
 - tools/skill_manage.py: `create_skill_manage_tool`
 - tools/story.py: `create_handler`、`list_handler`、`view_handler`、`set_bind_callbacks`、`set_bind_context`、`bind_handler`、`set_locale`、`flow_bind_handler`、`owner_handler`、`handler`、`create_story_tool`
@@ -185,13 +188,16 @@
 - tools/tool_policy.py: `declare`、`declaration`、`declarations`、`clear_declarations`、`Decision`、`resolve`、`judge`、`decide`、`summary_turn_allows`、`summary_turn_allows_any`、`summary_turn_denies`、`summary_allowed_tools`、`execution_tools`、`tools_with_class`、`dispatch_tools`、`tool_category`、`declared_not_registered`、`declared_actions`、`declared_risk`、`audit_risk`、`approval_required`、`approval_level`、`approval_level_any`、`approval_tools`、`schema_actions`、`validate`、`report_drift`
 - tools/write_signal.py: `set_backend`
 
-## 工具 · Tools（22）
+## 工具 · Tools（23）
 
 ### cron（cron_tool.py）
 - 登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own periodic jobs. action: list | show | create | update | enable | disable | remove. 创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制： - 归属 = 调用者自己（不得代他人登记）
 
 ### db_query（db_query.py）
 - Use this instead of sqlite3 in terminal. 只读数据库查询 · Read-only SQLite query against whitelisted framework databases (flow/memory/runtime/audit/registry). SQL must start with SELECT/WITH; write operation
+
+### declare_closure（declare_closure.py）
+- 声明一条**收尾**（deliver / answer）交给框架在**回合边界写出一次** —— 收尾是**回合级**的：先声明完接着干活也行，多次声明以**最后一次为准**。 · deliver → 交付本次协作的产出（含失败），对话闭合 · answer → 答复对端的一次性咨询（query），对话闭合 🚫 收尾**不能**用 send_message 直发（本地会拒绝）—— 直发的收尾进不了
 
 ### list_flute_agents（list_flute_agents.py）
 - 列出牧笛 Agent 目录 · List Flute agent directory — Query all registered agents in the Flute Post system. Returns agent_id, display_name, framework, and online status for each agent. Use optional `name` para
@@ -218,7 +224,7 @@
 - Use this instead of grep/rg/find in terminal. 搜索文件内容或文件名 · Search file contents or find files by name. Runs OUT-OF-PROCESS: content search uses ripgrep (rg), falling back to grep; file-name search use
 
 ### send_message（send_message.py）
-- Send a message. Use target='flute:agent_id' for Flute (牧笛) agents, or target='feishu:chat_id' for Feishu chats. For Flute: flute_type=chat (FYI), task (multi-round), query (one-shot ask), answer (one-
+- Send a message. Use target='flute:agent_id' for Flute (牧笛) agents, or target='feishu:chat_id' for Feishu chats. For Flute: flute_type=chat (FYI), task (multi-round), query (one-shot ask), feedback (as
 
 ### skill（skill.py）
 - 读写技能集 · Read and write the skill set (one tool, five actions). ACTIONS: - view: 加载某个技能的 SKILL.md 全文（按 L3 实例 → L2 共享 → L1 内置 逐层查找）· load one skill's full text - list: 列出技能集（按 L3 实例 → L2 共享 → L1 内置全层发现，
