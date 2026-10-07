@@ -265,15 +265,56 @@ def _fallback_source_mark(msg) -> str:
 def _inbound_channel(msg) -> str:
     """入站属于哪条通道（``human`` | ``system``）· Classify the inbound channel.
 
-    判据是**入站携带的唤醒源载荷**（``_flute_original``），不是平台名字符串：
-    牧笛消息经 ``run_feishu.py`` 桥接后会以飞书形态进入管线，只有载荷能证明
-    「这是一次跨体系唤醒」。
+    **双信号**，与 :func:`_inbound_platform` **同源**（同一个事实的两次判读，
+    不许各写一套）：牧笛帧经 ``run_feishu.py::_on_flute_message`` 桥接成飞书
+    形态进入管线时**同时**落下两样东西 —— ``_flute_original`` 载荷 **和**
+    ``chat_id = f"flute:{...}"``。只认载荷就会漏掉「载荷丢了、前缀还在」那一条
+    （卡片 t_xxxxxxxx F3 实测：投递层靠前缀认得出是牧笛，通道层却判成 ``human``）。
+
+    信号（任一命中 ⇒ ``system``）:
+
+    - 带 ``_flute_original`` 载荷
+    - ``chat_id`` 以 ``flute:`` 开头（:data:`_FLUTE_CHAT_PREFIX`）
+    - ``msg.platform`` 明确是 ``flute``（适配器直连、未经桥接时的自报）
+
+    ── 方向纪律 · Which way to fall when it cannot be told ─────────────
+
+    两层判据的「判不出」方向**天然相反**，这不是两套口径，而是两条判据的
+    代价不一样 —— 两边都必须把方向写死，**不许默默 fail-open**：
+
+    - :func:`_inbound_platform`（**投递层**）：「判不出」⇒ **fail-open**，
+      照旧投递 —— **绝不因判据故障丢正文**（丢内容比投错更贵）。
+    - 本函数（**权限层**）：「判不出」⇒ **fail-closed**，按 ``system`` 处理
+      + 告警。判成 ``human`` 等于把「人类通道 = 本体」这条身份送出去
+      （``may_create_story`` 对本体**放行**创建权）⇒ 一条丢了载荷的牧笛帧
+      就拿到了创建权。宁可错当系统调度（多记一个分身、多一次署名），
+      也不降级成 ``human`` 去放行创建权。
+
+    ⇒ 取值只有三种走向：两信号命中 ⇒ ``system``；**判不出**（没有可用平台
+      字段）⇒ ``system`` + 告警；只有平台字段**明确**指向人类侧（飞书 / CLI …）
+      才判 ``human``。
     """
     from shepherd.flow import avatar_lifecycle as avatar_lifecycle
 
     if _flute_original(msg):
         return avatar_lifecycle.CHANNEL_SYSTEM
-    return avatar_lifecycle.CHANNEL_HUMAN
+    chat_id = getattr(msg, "chat_id", "") or ""
+    if isinstance(chat_id, str) and chat_id.startswith(_FLUTE_CHAT_PREFIX):
+        # 第二信号：载荷丢了也认得出（与 ``_inbound_platform`` 逐字同源）
+        return avatar_lifecycle.CHANNEL_SYSTEM
+    platform = getattr(msg, "platform", "") or ""
+    if isinstance(platform, str) and platform.strip():
+        if platform.strip().lower() == "flute":
+            return avatar_lifecycle.CHANNEL_SYSTEM
+        return avatar_lifecycle.CHANNEL_HUMAN
+    # 判不出 ⇒ 保守分支（fail-closed）：按 system + 告警，绝不降级成 human
+    logger.warning(
+        "GatewayCore: 入站通道判不出（无 _flute_original 载荷 / chat_id 无 flute: "
+        "前缀 / platform=%r 不可用）⇒ 保守按 system 处理 · unclassifiable inbound "
+        "treated as system (fail-closed: never grant host identity by default)",
+        platform,
+    )
+    return avatar_lifecycle.CHANNEL_SYSTEM
 
 
 def _system_waker(msg) -> str:
@@ -330,6 +371,15 @@ async def _flute_request_intake(msg) -> str:
     sender = str(orig.get("sender") or getattr(msg, "user_id", "") or "")
     conv_id = _flute_conv_id(msg, orig)
     content = getattr(msg, "content", "") or ""
+    # 🔴 F1② 顺手收账（卡片 t_xxxxxxxx）：入站 ``request`` 是「本体收口型 Story」的
+    #    天然节拍点 —— 每次新 request 落地**之前**，把本本体名下**待收口超时**的
+    #    Story 归档（不留永久 open）。sweep 只扫**自己名下**、永不阻断本条处理。
+    try:
+        from shepherd.flow import story_owner as story_owner
+
+        story_owner.expire_awaiting_closure(owner=story_owner.current_actor().host)
+    except Exception as exc:  # noqa: BLE001 - 收账坏掉不得连累本条 request
+        logger.warning("GatewayCore: awaiting-closure sweep failed: %s", exc)
     try:
         result = story_trigger.trigger_story(story_trigger.StoryTrigger(
             source_type=story_trigger.SOURCE_FLUTE_REQUEST,
