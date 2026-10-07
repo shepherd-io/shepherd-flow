@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -47,6 +48,10 @@ def _run_install(tmp_path: Path, *args: str, timeout: int = 120
     """在**隔离 HOME**（+ 隔离 SHEPHERD_HOME / --dir / --unit-dir）里真跑安装器。
 
     返回 ``(proc, home)``；``home`` 是该隔离环境的家目录（用于判「零落盘」）。
+
+    以 **``setsid``（无控制终端）** 形态跑：本文件的判据都是「非交互」形态的默认值 / 退出码
+    （有终端时安装器会进交互向导，那是另一层、见 ``tests/test_install_wizard.py``）。
+    显式摘掉控制终端还能保证：人类在自己的终端里跑 pytest 时，这些用例不会被向导拦住。
     """
     home = tmp_path / "home"
     home.mkdir(parents=True, exist_ok=True)
@@ -56,9 +61,12 @@ def _run_install(tmp_path: Path, *args: str, timeout: int = 120
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
     }
+    cmd = ["bash", str(INSTALL_SH), *args,
+           "--dir", str(tmp_path / "repo"), "--unit-dir", str(tmp_path / "units")]
+    if shutil.which("setsid"):
+        cmd = ["setsid", "-w", *cmd]
     proc = subprocess.run(
-        ["bash", str(INSTALL_SH), *args,
-         "--dir", str(tmp_path / "repo"), "--unit-dir", str(tmp_path / "units")],
+        cmd, stdin=subprocess.DEVNULL,
         capture_output=True, text=True, check=False, env=env, timeout=timeout,
     )
     return proc, home

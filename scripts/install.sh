@@ -31,11 +31,12 @@
 #   · 日志 $SHEPHERD_HOME/logs/install.log 落盘后整体过一遍脱敏
 #
 # 用法 · Usage
-#   bash scripts/install.sh --admin --model <模型> --dir <安装目录> [选项]         # 管理员实例
-#   bash scripts/install.sh --profile <id> --model <模型> --dir <安装目录> [选项]  # 普通实例
+#   bash scripts/install.sh                            # 零参数：有终端 ⇒ 进交互向导
+#   bash scripts/install.sh --admin --model <模型> [--dir <落点>]          # 管理员实例
+#   bash scripts/install.sh --profile <id> --model <模型> [--dir <落点>]   # 普通实例
 #
 # 选项
-#   --dir DIR         安装目录（检出落点；默认 $HOME/shepherd-flow）
+#   --dir DIR         安装目录（检出落点；默认 $HOME/.shepherd/shepherd-flow）
 #   --profile ID      实例身份（未给时的默认值见下「身份默认值」）
 #   --name NAME       显示名（未给时：取到框架默认身份 ⇒ 牧羊人；其余 ⇒ 同 --profile）
 #   --model MODEL     默认模型（建身份时必填；--skip-profile 可省）
@@ -67,12 +68,32 @@
 #   role=platform-admin ⇒ shepherd-listener.service；其余 ⇒ shepherd-<profile>.service
 #   bash 不自己拼名字 —— 一律向生成器 `service_unit resolve` 取（否则就是第二份真相）。
 #
+# 零参数范式 · Zero-parameter wizard（D5–D8；对齐 Hermes 的交互取向）
+#   什么都不带、且有终端 ⇒ 进**三问向导**（身份 / 模型 / 安装目录），全部回车即用默认值；
+#   向导只负责把参数问出来，产出直接喂给同一条九阶段流程 —— 等价于显式
+#   `--admin --model … --dir …`，两套入口不分叉。
+#     · 交互**读 fd 3**（默认 `exec 3</dev/tty`），**绝不读 stdin** —— `curl … | bash`
+#       时 stdin 就是脚本本身。调用方若已显式打开 fd 3（`3< answers.txt`）则只读它，
+#       这就是把「整条向导」做成可测试的缝（测试不需要 pty）。
+#     · 无 /dev/tty（CI / 容器）⇒ **不失败、不挂起**：跳过向导，随后由「身份默认值」
+#       块给出 exit 2 / 或按显式参数继续。
+#     · 向导**不收集凭据值**（脚本只写键名，值由人在目标机注入）。
+#     · 模型候选取自**框架侧**（供应商配置的 models / 实例配置的默认与 fallback）——
+#       bash 里不写死任何模型名；框架未声明候选 ⇒ 手输（框架无模型默认值，不替你猜）。
+#
+# 凭据门 · Credential gate（D10）
+#   装完检测 `shared.env` 里**该 profile 声明的键名**（`profile.yaml` 的
+#   `model.api_key_env`，键名从框架问出来、不在 bash 里另抄）是否有值：
+#     空 ⇒ 单元照落盘但**不 enable**（否则网关缺 key 反复退避重启），并打印启用命令；
+#     非空 ⇒ 照常 enable；显式 `--no-enable` 仍保留为覆盖开关。
+#
 # 环境变量
 #   HOME / SHEPHERD_HOME      路径重定向（SHEPHERD_HOME 默认 $HOME/.shepherd）
 #   SHEPHERD_REPO_URL         仓库来源（等价 --repo-url）
 #   SHEPHERD_INSTALL_VERBOSE  1 = 不折叠子进程输出（CI / 排障）
 #
-# 退出码: 0 = 成功; 1 = 安装失败; 2 = 用法/环境错误
+# 退出码: 0 = 成功; 1 = 安装失败; 2 = 用法/环境错误（含非交互缺 --model、向导输入非法 ——
+#         **在任何落盘之前**退出 ⇒ 用法错误一个目录/文件都不产生）
 set -uo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
@@ -91,6 +112,8 @@ UNIT_DIR=""
 SKIP_PROFILE=0
 ADMIN=0
 ENABLE=1
+#: 凭据为空导致自动不 enable（D10）—— 与显式 `--no-enable` 分开记，收尾文案才不说谎
+ENABLE_SKIPPED=0
 DRY_RUN=0
 VERBOSE="${SHEPHERD_INSTALL_VERBOSE:-0}"
 
@@ -132,6 +155,155 @@ if [ "$ADMIN" -eq 1 ] && [ "$SKIP_PROFILE" -eq 1 ]; then
   exit 2
 fi
 
+# ── 路径重定向 · Path redirection（向导之前先解析：向导的默认落点要用 HOME）──
+HOME="${HOME:-$(cd ~ && pwd)}"
+SHEPHERD_HOME="${SHEPHERD_HOME:-$HOME/.shepherd}"
+UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
+# D9 · 默认落点**单一出处**：向导提示与最终默认都取它（不写第二份字面量）。
+# 对齐「代码库放 .shepherd 下」的目标形态（嵌套安全性已核查：仓库在
+# SHEPHERD_HOME 内不影响任何阶段 —— 数据/日志/profile 均按显式路径读写）。
+DEFAULT_INSTALL_DIR="$HOME/.shepherd/shepherd-flow"
+
+# ══ 零参数交互向导 · Zero-parameter wizard（D5–D8）════════════════════════
+# 触发条件：**身份未声明**（既无 --admin 也无 --profile）且非 --skip-profile ——
+# 这正是「零参数范式」的场景；显式给了身份的调用不进向导（不把每次调用都变成问答）。
+#
+# 输入通道（D6）：真去打开 /dev/tty（不判设备节点存在 —— 容器里有节点但 open 报
+# ENXIO）；调用方若已显式打开 fd 3（`3< answers.txt`）就**只读 fd 3**。
+# **绝不读 stdin** —— `curl … | bash` 时 stdin 就是脚本本身。
+has_terminal() { (: </dev/tty) 2>/dev/null; }
+fd3_open() { (: <&3) 2>/dev/null; }
+
+wizard_wanted() {
+  [ "$SKIP_PROFILE" -eq 0 ] && [ "$ADMIN" -eq 0 ] && [ -z "$PROFILE" ]
+}
+
+# 接上一条可读的输入流；接不上 ⇒ 非交互（跳过向导，不失败、不挂起）。
+attach_wizard_input() {
+  if fd3_open; then return 0; fi          # 调用方显式给的 fd 3 优先（可测试的缝）
+  if has_terminal; then exec 3</dev/tty; return 0; fi
+  return 1
+}
+
+# ask <提示> <默认> —— 从 fd 3 读一行；空行 ⇒ 默认值（回车即用）
+ask() {
+  local prompt="$1" default="${2:-}" reply=""
+  if [ -n "$default" ]; then
+    printf '%s [%s]: ' "$prompt" "$default" >&2
+  else
+    printf '%s: ' "$prompt" >&2
+  fi
+  IFS= read -r -u 3 reply || reply=""
+  printf '%s' "${reply:-$default}"
+}
+
+# 模型候选**只从框架侧问**（供应商配置的 models / 实例配置的默认与 fallback）——
+# bash 里不写死任何模型名。用框架自己的解释器：优先安装落点里的 venv（重跑时已有），
+# 否则本机 python3 + 调用方所在检出（零参数首装时 venv 还没建 ⇒ 那一刻候选通常为空
+# ⇒ 直接手输，不造假默认）。
+# 输出：第 1 行 = 默认项（可为空），其余行 = 候选。
+model_candidates() {
+  local py="" probe_venv="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}/.venv/bin/python"
+  if [ -x "$probe_venv" ]; then py="$probe_venv"
+  elif command -v python3 >/dev/null 2>&1; then py="python3"; fi
+  [ -n "$py" ] || return 0
+  PYTHONPATH="$SCRIPT_REPO/src${PYTHONPATH:+:$PYTHONPATH}" "$py" -c '
+import sys
+try:
+    from shepherd.config_loader import load_instance_config
+except Exception:
+    raise SystemExit(0)
+cfg = load_instance_config(sys.argv[1]) or {}
+cands: list = []
+for _pname, pdata in sorted((cfg.get("providers") or {}).items()):
+    for m in ((pdata or {}).get("models") or []):
+        if m and m not in cands:
+            cands.append(m)
+model = cfg.get("model") or {}
+for m in (model.get("fallback") or []):
+    if m and m not in cands:
+        cands.append(m)
+default = model.get("default") or ""
+if default and default not in cands:
+    cands.insert(0, default)
+print(default)
+for m in cands:
+    print(m)
+' "$SHEPHERD_HOME" 2>/dev/null || true
+}
+
+run_wizard() {
+  local pick="" id="" name="" cands="" default_model="" identity_desc=""
+  printf '\n🧭 Shepherd 安装向导（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
+
+  # 问 1 · 身份（默认 = 框架默认身份，与 Python 单一真源同源）
+  printf '   1) 默认管理员 · %s（platform-admin）【默认】\n' "$FRAMEWORK_DEFAULT_NAME" >&2
+  printf '   2) 普通实例（身份是这台部署特有的）\n' >&2
+  pick="$(ask '身份 1/2' '1')"
+  case "$pick" in
+    1)
+      ADMIN=1                       # PROFILE 留给「身份默认值」块填框架默认身份
+      ;;
+    2)
+      ADMIN=0
+      id="$(ask '  实例 id（小写字母起头，只含小写字母/数字/连字符）' '')"
+      case "$id" in
+        [a-z]*) ;;
+        *) printf '⛔ 实例 id 非法: %s（须以小写字母起头）\n' "$id" >&2; return 2 ;;
+      esac
+      case "$id" in
+        *[!a-z0-9-]*) printf '⛔ 实例 id 非法: %s（只允许小写字母/数字/连字符）\n' "$id" >&2; return 2 ;;
+      esac
+      PROFILE="$id"
+      name="$(ask '  显示名' "$id")"
+      NAME="$name"
+      ;;
+    *)
+      printf '⛔ 身份只能选 1 或 2（收到: %s）\n' "$pick" >&2
+      return 2
+      ;;
+  esac
+
+  # 问 2 · 模型（候选来自框架侧；候选为空则必须手输 —— 不造假默认）
+  if [ -z "$MODEL" ]; then
+    cands="$(model_candidates)"
+    default_model="$(printf '%s\n' "$cands" | head -n 1)"
+    if [ -n "$default_model" ]; then
+      printf '   框架声明的候选模型（默认：%s）:\n' "$default_model" >&2
+      printf '%s\n' "$cands" | tail -n +2 | while IFS= read -r _m; do
+        [ -n "$_m" ] && printf '     - %s\n' "$_m" >&2
+      done
+      MODEL="$(ask '  模型名（回车 = 默认，或直接手输）' "$default_model")"
+    else
+      MODEL="$(ask '  模型名（框架未声明候选，请手输）' '')"
+    fi
+    if [ -z "$MODEL" ]; then
+      printf '⛔ 模型名不能为空：框架无模型默认值，安装器**不替你猜**（用法错误 exit 2）。\n' >&2
+      return 2
+    fi
+  fi
+
+  # 问 3 · 安装目录（默认落点单一出处：DEFAULT_INSTALL_DIR）
+  if [ -z "$INSTALL_DIR" ]; then
+    INSTALL_DIR="$(ask '安装目录' "$DEFAULT_INSTALL_DIR")"
+  fi
+
+  if [ "$ADMIN" -eq 1 ]; then
+    identity_desc="platform-admin（$FRAMEWORK_DEFAULT_PROFILE / $FRAMEWORK_DEFAULT_NAME）"
+  else
+    identity_desc="$PROFILE"
+  fi
+  printf '🧭 向导结果：身份=%s · 模型=%s · 安装目录=%s\n' "$identity_desc" "$MODEL" "$INSTALL_DIR"
+}
+
+if wizard_wanted; then
+  # 向导产出的参数直接喂给同一条九阶段流程（D7）——不另开代码路径。
+  # 接不上输入流（CI / 容器）⇒ 不进向导：随后由「身份默认值」块明确 exit 2。
+  if attach_wizard_input; then
+    run_wizard || exit $?
+  fi
+fi
+
 # ── 身份默认值 · Identity defaults（D1 / D2，同属「用法/环境错 ⇒ exit 2」口径）──
 # D1：--admin ⇒ 未显式给的身份取**框架默认身份**（roles.DEFAULT_PROFILE_ID / 牧羊人）。
 # D2：不带 --admin 又未给 --profile ⇒ exit 2 —— 消掉与框架默认身份不一致的 `default`
@@ -156,10 +328,16 @@ if [ -z "$NAME" ] && [ -n "$PROFILE" ]; then
   fi
 fi
 
-HOME="${HOME:-$(cd ~ && pwd)}"
-SHEPHERD_HOME="${SHEPHERD_HOME:-$HOME/.shepherd}"
-INSTALL_DIR="${INSTALL_DIR:-$HOME/shepherd-flow}"
-UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
+# ── 模型前置检查 · Model pre-flight（D7）─────────────────────────────────
+# 建身份必须知道用哪个模型；没有就**说清并 exit 2**（不造假默认）。放在任何落盘之前
+# ⇒ 用法错误一个目录/文件都不产生。--dry-run 只印计划、不建身份 ⇒ 不要求 --model。
+if [ "$DRY_RUN" -ne 1 ] && [ "$SKIP_PROFILE" -ne 1 ] && [ -z "$MODEL" ]; then
+  printf '⛔ 未指定 --model：建身份必须知道默认模型（框架无模型默认值，不替你猜）。\n' >&2
+  printf '   非交互环境无法进向导 ⇒ 显式给 --model <模型名>。用法错误（exit 2）。\n' >&2
+  exit 2
+fi
+
+INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
 # NAME 的默认值在「身份默认值」块里定（框架默认身份 ⇒ 牧羊人，其余 ⇒ --profile）；
 # 这里不再回落 —— 免得多出一份「显示名怎么来的」的真相。
 VENV="$INSTALL_DIR/.venv"
@@ -460,6 +638,35 @@ service_unit_resolve() {
     --home "$HOME" --shepherd-home "$SHEPHERD_HOME" --unit-dir "$UNIT_DIR"
 }
 
+# ── 凭据门 · Credential gate（D10）─────────────────────────────────────
+# 「键名为空 ⇒ 不 enable」：否则 enable 后网关会因缺 key 反复退避重启（"装了却起不来"）。
+# 键名**从 profile 配置取**（profile.yaml 的 model.api_key_env —— 框架单一真源，
+# 不在 bash 里另抄一份）；值只从安装器自己生成的 shared.env 读（脚本永不写值）。
+credential_key() {
+  local k=""
+  k="$("$VENV_PY" -c '
+import sys
+try:
+    from shepherd.config_loader import load_profile_config
+    cfg = load_profile_config(sys.argv[1], sys.argv[2])
+    print(((cfg.get("model") or {}).get("api_key_env") or ""))
+except Exception:
+    print("")
+' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || true)"
+  # 回退 = 运行期兜底键名（与 profile create 写入的引用同源；见 profile_cli/profile.py）
+  printf '%s' "${k:-SHEPHERD_API_KEY}"
+}
+
+# 从 env 骨架里取值：只认 `KEY=值` 形态（脚本自己生成的就是这个形态）。
+# 空 / 键不存在 / 文件不存在 ⇒ 空输出（调用方据此判「未填」）。
+env_value_of() {
+  local f="$1" k="$2"
+  [ -f "$f" ] || return 0
+  awk -v k="$k" -F= '
+    $1 == k { sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]\r]+$/, ""); print; exit }
+  ' "$f"
+}
+
 stage_service() {
   if [ "$DRY_RUN" -eq 1 ]; then
     dry_skip "渲染并安装网关 unit（单元名按 profile 角色派生）→ $UNIT_DIR"
@@ -468,6 +675,21 @@ stage_service() {
   if [ "$SKIP_PROFILE" -eq 1 ]; then
     printf '   ℹ️  --skip-profile：跳过 service 阶段（没有身份就没有网关服务）\n'
     return 0
+  fi
+  # D10 · 凭据为空 ⇒ 自动不 enable（替代人肉 --no-enable）：单元照落盘，
+  # 但先别让它常驻 —— 网关缺 key 只会反复退避重启。显式 --no-enable 仍照常生效。
+  if [ "$ENABLE" -eq 1 ]; then
+    local ckey cval
+    ckey="$(credential_key)"
+    cval="$(env_value_of "$SHEPHERD_HOME/shared.env" "$ckey")"
+    if [ -z "$cval" ]; then
+      ENABLE=0
+      ENABLE_SKIPPED=1
+      printf '   ⚠️  %s 尚无值（%s/shared.env）⇒ **本次不 enable**：先填值再启用，\n' "$ckey" "$SHEPHERD_HOME"
+      printf '       免得网关因缺 key 反复退避重启。\n'
+      printf '       填完值后：systemctl --user enable --now %s\n' \
+        "$(basename -- "$(service_unit_resolve 2>/dev/null)")"
+    fi
   fi
   if [ "$ENABLE" -eq 1 ]; then
     run "渲染并安装网关 unit（+ enable --now）" service_unit_call install || return 1
@@ -531,15 +753,26 @@ stage_complete() {
   local unit_name
   unit_name="$(basename -- "$(service_unit_resolve)")" || return 1
   printf '\n✅ 安装完成 · %s\n' "$INSTALL_DIR"
+  if [ "$ENABLE_SKIPPED" -eq 1 ]; then
+    printf '   注意：本次**未 enable**（凭据为空）—— 填完值再启用，见下面第 2 步。\n'
+  fi
   printf '   下一步：\n'
-  printf '     - 填凭据（值由你注入；脚本只写键名）:\n'
-  printf '         %s/shared.env\n' "$SHEPHERD_HOME"
-  printf '         %s/profiles/%s/profile.env\n' "$SHEPHERD_HOME" "$PROFILE"
-  printf '     - 看服务: systemctl --user status %s\n' "$unit_name"
-  printf '     - 真机验收（看到 WS connected ⇒ 网关已就绪，不是「进程起来了」）:\n'
-  printf '         systemctl --user is-active %s\n' "$unit_name"
-  printf '         journalctl --user -u %s -n 50 --no-pager\n' "$unit_name"
-  printf '     - 重跑本脚本 = 幂等补差（不重建 profile / 不覆盖已改 unit）\n'
+  printf '     1) 填凭据（值由你注入；脚本只写键名）:\n'
+  printf '          %s/shared.env\n' "$SHEPHERD_HOME"
+  printf '          %s/profiles/%s/profile.env\n' "$SHEPHERD_HOME" "$PROFILE"
+  if [ "$ENABLE_SKIPPED" -eq 1 ]; then
+    printf '     2) 启用服务（本次未 enable：凭据还是空的）:\n'
+    printf '          systemctl --user enable --now %s\n' "$unit_name"
+  elif [ "$ENABLE" -eq 0 ]; then
+    printf '     2) 启用服务（本次未 enable：--no-enable）:\n'
+    printf '          systemctl --user enable --now %s\n' "$unit_name"
+  else
+    printf '     2) 服务已 enable（--now 已拉起）: systemctl --user status %s\n' "$unit_name"
+  fi
+  printf '     3) 真机验收（看到 WS connected ⇒ 网关已就绪，不是「进程起来了」）:\n'
+  printf '          systemctl --user is-active %s\n' "$unit_name"
+  printf '          journalctl --user -u %s -n 50 --no-pager\n' "$unit_name"
+  printf '     重跑本脚本 = 幂等补差（不重建 profile / 不覆盖已改 unit）\n'
 }
 
 # ── 主流程 ────────────────────────────────────────────────────────────

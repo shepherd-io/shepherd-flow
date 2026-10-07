@@ -53,27 +53,26 @@ npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # dup pre
 面向「一台新机器装成常驻实例」：仓库自带九阶段安装器 `scripts/install.sh`（硬前置只有 `git` + `python3 ≥ 3.11`，优先用 `uv` 建 venv）。
 
 ```bash
+# 零参数：什么都不用带 —— 有终端就进交互向导（身份 / 模型 / 安装目录，回车即用默认值）
 git clone -b main --single-branch git@github.com:shepherd-io/shepherd-flow.git ~/.shepherd/shepherd-flow
+bash ~/.shepherd/shepherd-flow/scripts/install.sh
 
-# 管理员实例：--admin 自带框架默认身份（muyangren / 牧羊人）—— 不用再写 --profile/--name
-bash ~/.shepherd/shepherd-flow/scripts/install.sh \
-  --admin --model <模型名> --dir ~/.shepherd/shepherd-flow --no-enable
-
-# 其他实例：身份是这台部署特有的 ⇒ 显式给 --profile
-bash ~/.shepherd/shepherd-flow/scripts/install.sh \
-  --profile <实例 id> --model <模型名> --dir <检出落点>
+# 也可以显式给参数（两条等价入口，产出完全一致）
+bash ~/.shepherd/shepherd-flow/scripts/install.sh --admin --model <模型名>          # 管理员实例
+bash ~/.shepherd/shepherd-flow/scripts/install.sh --profile <实例 id> --model <模型名>   # 普通实例
 ```
 
+- **零参数向导**：不带任何参数、且有终端 ⇒ 三问（身份 / 模型 / 安装目录），每题都有默认值、回车即用。交互**读 fd 3（默认 `/dev/tty`）、绝不读 stdin**（`curl … | bash` 时 stdin 就是脚本本身）；无终端（CI / 容器）时不进向导、明确报错而不挂起。向导**不收集凭据值**（只写键名，值由你注入），模型候选只从框架侧配置里读、bash 里不写死任何模型名（框架未声明候选就手输）。
 - `--admin`：把该实例建成管理员 —— 在 `profile.yaml` **顶层**写 `role: platform-admin`（已有声明则一字不动）；单元名随之派生为 `shepherd-listener.service`（普通实例为 `shepherd-<profile>.service`，单一真源，不设独立参数）。与 `--skip-profile` 互斥（exit 2）。
 - 身份的默认值：框架自带的**默认管理员智能体身份**是 `muyangren`（可读名 `牧羊人`）。`--admin` 未给 `--profile`/`--name` 时就用它；反之**不带 `--admin` 又没给 `--profile` 会直接 exit 2** —— 框架默认身份属管理员，普通实例的身份是部署专有的，必须显式声明（安装器不替你猜，也不留下一个与框架默认不一致的 `default` 态）。显式给出的 `--profile`/`--name` 一律尊重，不被覆盖。
-- `--dir`：检出落点，**必须显式给**（默认是 `$HOME/shepherd-flow`）。
-- `--no-enable`：装完先不 enable（填凭据前启用会反复退避重启）；想一步到位就省掉它。
+- `--dir`：检出落点，默认 `$HOME/.shepherd/shepherd-flow`（显式给的照样尊重）。不传 `--model` 且是非交互调用 ⇒ exit 2（框架没有模型默认值，不替你猜）。
+- **凭据门**：装完检测 `shared.env` 里该实例声明的键名（`profile.yaml` 的 `model.api_key_env`）是否有值 —— 空就**不 enable**（免得网关缺 key 反复退避重启），并打印启用命令；填好值后重跑即自动 enable。`--no-enable` 仍可显式覆盖。
 - 九阶段：`prerequisites → repository → venv → python-deps → config → profile → service → verify → complete`；日志 `$SHEPHERD_HOME/logs/install.log`（落盘前整体脱敏）。退出码 `2` = 用法/环境错，`1` = 安装失败。
 
 装完三步：
 
 1. **填值**（永不写进文档或仓库）：`~/.shepherd/shared.env` 的 `SHEPHERD_API_KEY`；`~/.shepherd/profiles/<id>/profile.env` 的飞书 App 凭证
-2. `sudo loginctl enable-linger "$USER"`，然后 `systemctl --user enable --now shepherd-listener.service`
+2. `sudo loginctl enable-linger "$USER"`，然后 `systemctl --user enable --now shepherd-listener.service`（装的时候值已填好则可省这步）
 3. `journalctl --user -u shepherd-listener.service -n 50 --no-pager` 看到 `WS connected` = 起来了
 
 飞书侧需要**新的自建应用**（一个 App 只能被一个网关实例占用；WebSocket 出站长连 ⇒ 不需要公网 IP / 域名 / 证书 / 端口映射）。配置项与实例供给见 `docs/design/configuration.md`。

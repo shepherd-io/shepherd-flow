@@ -170,6 +170,44 @@ L0 的默认配置**随仓库分发**，因此有一条硬约束：
 - 显式给出的 `--profile` / `--name` **一律尊重**，上述默认值绝不覆盖它们
 - 一致性不靠人肉同步：bash 侧默认值与 `DEFAULT_PROFILE_ID` 由行为断言钉死（`tests/test_install_identity.py`）—— 将来 Python 改默认值，用例跟着炸
 
+**零参数范式（装完有引导）**：交付形态是「**什么参数都不带**」——取一个安装文件就跑：
+
+```bash
+curl -fsSL <分发点>/install.sh | bash      # 零参数
+```
+
+什么都不带、且**有终端** ⇒ 进**三问向导**（身份 / 模型 / 安装目录），每题都有默认值、回车即用；
+向导只负责把参数问出来，产出直接喂给**同一条九阶段流程**（等价于显式 `--admin --model … --dir …`）
+—— 两套入口不分叉。四条实现约定：
+
+- **交互读 fd 3，绝不读 stdin**：默认 `exec 3</dev/tty`；`curl … | bash` 时 **stdin 就是脚本本身**。
+  探针是**真去打开 `/dev/tty`**（判设备节点存在不够：容器里有节点但 `open` 报 `ENXIO`）。
+  调用方已显式打开 fd 3（`3< answers.txt`）则只读它 —— 这就是把整条向导做成**可测试的缝**，
+  测试不需要 pty。
+- **无终端 ⇒ 非交互降级**：跳过向导、**不失败、不挂起**；零参数 ⇒ 按 D2 退出码 2，
+  有身份但缺 `--model` ⇒ 同样**退出码 2**（下面「模型前置检查」）。
+- **不收集凭据值**：向导只问身份 / 模型 / 目录；API key 与平台凭据的值仍由人在目标机上注入
+  （脚本只写键名）。要「连 key 一起问」属改红线口径，单独立题。
+- **模型候选只从框架侧问**：候选取自框架侧配置（供应商配置声明的 `models`、实例配置的
+  `default` / `fallback`），**bash 里不写死任何模型名**；框架未声明候选 ⇒ 手输 —— 框架没有
+  模型默认值，安装器**不替你猜**（填不出来的场合就明确报错，不造默认）。
+
+**默认落点（`--dir`）**：`$HOME/.shepherd/shepherd-flow` —— 对齐「代码库放 `.shepherd` 下」的
+目标形态（仓库位于 `SHEPHERD_HOME` 内不影响任何阶段：数据 / 日志 / profile 均按显式路径读写）。
+显式给的 `--dir` 一律尊重。
+
+**凭据门：值没填就不 enable**：装完检测 `shared.env` 里**该 profile 声明的键名**
+（`profile.yaml` 的 `model.api_key_env`，键名向框架问出来、不在 bash 里另抄）是否有值：
+
+- 值为空 ⇒ 单元**照落盘**但**不 enable**，并打印「填完值再启用」与启用命令
+  —— 否则网关会因缺 key 反复退避重启（"装了却起不来"的静默失败形态）
+- 值非空 ⇒ 照常 `enable --now`
+- 显式 `--no-enable` 仍保留为覆盖开关（人在明知后果时可用）
+
+**模型前置检查**：建身份必须知道默认模型 ⇒ 非交互且缺 `--model` 一律**退出码 2**，且发生在
+**任何落盘之前**（用法错误一个目录 / 文件都不产生）。`--dry-run` 只印计划、不建身份 ⇒ 不要求
+`--model`。
+
 ### 7.2 启动：服务定义由生成器产出
 
 服务定义（systemd 单元等）**既不是仓库资产，也不是手工文件**——它由代码生成、由命令安装：
@@ -296,6 +334,20 @@ HOME=/tmp/acc-admin SHEPHERD_HOME=/tmp/acc-admin/.shepherd bash scripts/install.
 
 bash scripts/install.sh --dry-run --profile demo --model <模型> --dir /tmp/acc/repo   # 只印计划
 bash scripts/install.sh --admin --skip-profile --dir /tmp/acc/repo                    # 互斥 ⇒ exit 2
+
+# 零参数向导（零参数 + 有可读输入 ⇒ 三问向导）：答案经 **fd 3** 注入 ⇒ 整条向导可判读（不需要 pty）
+printf '\ntest-model\n\n' > /tmp/acc/answers.txt      # 首答回车=管理员；模型；目录回车=默认落点
+HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
+    --no-enable --unit-dir /tmp/acc/units 3< /tmp/acc/answers.txt
+# 判据：exit 0；stdout 含「🧭 向导结果：身份=platform-admin（muyangren / 牧羊人） · 模型=test-model」；
+#       产出与显式 --admin --model test-model --dir … 逐字一致（同 profile 目录名 / role 仅 1 行 /
+#       同单元名 / 同 sha256）；原样重跑 sha 不变
+# 不读 stdin 的判据：cat scripts/install.sh | bash -s -- --no-enable 3< answers.txt ⇒ 向导仍拿到答案
+# 无终端降级（不挂起）：setsid -w bash scripts/install.sh </dev/null ⇒ 零参数 exit 2；
+#                       有身份缺 --model ⇒ exit 2（用法错误，零落盘）
+# 凭据门：shared.env 键值为空 ⇒ unit 落盘但不 enable（输出「本次不 enable」+ 启用命令）；
+#         填上值后重跑 ⇒ enable；--no-enable 仍不 enable
+# （落盘级判据在 tests/test_install_wizard.py，用假 systemctl 记录调用 ⇒ 不碰真机用户级 systemd）
 
 # 全量
 python3 -m pytest tests/ -q
