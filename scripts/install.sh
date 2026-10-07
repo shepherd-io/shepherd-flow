@@ -31,24 +31,37 @@
 #   · 日志 $SHEPHERD_HOME/logs/install.log 落盘后整体过一遍脱敏
 #
 # 用法 · Usage
-#   bash scripts/install.sh --dir <安装目录> --profile <id> --model <模型> [选项]
+#   bash scripts/install.sh --admin --model <模型> --dir <安装目录> [选项]         # 管理员实例
+#   bash scripts/install.sh --profile <id> --model <模型> --dir <安装目录> [选项]  # 普通实例
 #
 # 选项
 #   --dir DIR         安装目录（检出落点；默认 $HOME/shepherd-flow）
-#   --profile ID      实例身份（默认 default）
-#   --name NAME       显示名（默认同 --profile）
+#   --profile ID      实例身份（未给时的默认值见下「身份默认值」）
+#   --name NAME       显示名（未给时：取到框架默认身份 ⇒ 牧羊人；其余 ⇒ 同 --profile）
 #   --model MODEL     默认模型（建身份时必填；--skip-profile 可省）
 #   --repo-url URL    仓库来源（默认 $SHEPHERD_REPO_URL；都没有则用本脚本所在检出）
 #   --commit SHA      锁定到某个提交（对齐「今天装的和昨天装的行为一致」）
 #   --unit-dir DIR    unit 落盘目录（测试用；默认 $HOME/.config/systemd/user）
-#   --admin           把该 profile 建成**管理员**：写 profile.yaml 顶层
+#   --admin           把该实例建成**管理员**：写 profile.yaml 顶层
 #                     `role: platform-admin`（缺才写，已声明一个字不动）。
 #                     单元名随之派生为 shepherd-listener.service —— 管理员一眼可辨。
-#                     与 --skip-profile 互斥（不建身份就无处声明角色）⇒ exit 2。
+#                     同时它是「框架默认身份」的开关（见下）。与 --skip-profile
+#                     互斥（不建身份就无处声明角色）⇒ exit 2。
 #   --skip-profile    只装框架，不建身份（同时跳过 service 阶段）
 #   --no-enable       不执行 systemctl --user enable --now（只落 unit）
 #   --dry-run         只说明会做什么，不落盘
 #   -h | --help
+#
+# 身份默认值 · Identity defaults（**不立第三态**；显式给的一律尊重、绝不覆盖）
+#   框架自带一个**默认管理员智能体身份**：profile id `muyangren`、可读名 `牧羊人`
+#   —— 单一真源在代码（`src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID`），
+#   本脚本的默认值靠行为断言与之钉死（tests/test_install_identity.py）。名字本身
+#   不赋权：`role: platform-admin` 仍必须由 --admin 显式声明。
+#     · --admin 且未给 --profile ⇒ profile = 框架默认身份的 id
+#     · 未给 --name ⇒ 身份取的是框架默认时 name = 牧羊人；其余 ⇒ name = --profile
+#     · 不带 --admin 又未给 --profile ⇒ 用法错误 **exit 2** —— 框架默认身份属管理员，
+#       普通实例的身份是「这台部署特有」的，必须显式声明（消掉中间的 `default` 态）
+#     · --skip-profile 不建身份 ⇒ 上述默认值不适用
 #
 # 单元名 · Unit name（**由角色派生**，单一真源，不另设参数）
 #   role=platform-admin ⇒ shepherd-listener.service；其余 ⇒ shepherd-<profile>.service
@@ -67,7 +80,9 @@ SCRIPT_REPO="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 # ── 默认值 ────────────────────────────────────────────────────────────
 INSTALL_DIR=""
-PROFILE="default"
+# 实例身份：**不设内置默认**（旧默认 `default` 是与框架默认身份 muyangren 不一致的
+# 第三态，已消除）。未显式给出时按 --admin 分流，见下方「身份默认值」。
+PROFILE=""
 NAME=""
 MODEL=""
 REPO_URL=""
@@ -78,6 +93,15 @@ ADMIN=0
 ENABLE=1
 DRY_RUN=0
 VERBOSE="${SHEPHERD_INSTALL_VERBOSE:-0}"
+
+# 框架默认身份 · Framework default identity —— **不是**本实例专有命名，属框架公开约定：
+#   profile id 与 `src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID` 对齐
+#   （单一真源在 Python 侧；一致性**不靠人肉同步**，靠 tests/test_install_identity.py
+#   的行为断言钉住 —— Python 那侧改默认值，该用例必然跟着炸）；
+#   可读名 `牧羊人`（`src/shepherd/flute_target.py` 文档示例里的对端可读名）在 Python
+#   侧**无常量**，故不为此新增常量（属另一议题），此处只加注释指回该处。
+FRAMEWORK_DEFAULT_PROFILE="muyangren"
+FRAMEWORK_DEFAULT_NAME="牧羊人"
 
 # help = 脚本头部那段连续注释（`#` 开头），从第 2 行到第一行非注释为止。
 usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
@@ -108,11 +132,36 @@ if [ "$ADMIN" -eq 1 ] && [ "$SKIP_PROFILE" -eq 1 ]; then
   exit 2
 fi
 
+# ── 身份默认值 · Identity defaults（D1 / D2，同属「用法/环境错 ⇒ exit 2」口径）──
+# D1：--admin ⇒ 未显式给的身份取**框架默认身份**（roles.DEFAULT_PROFILE_ID / 牧羊人）。
+# D2：不带 --admin 又未给 --profile ⇒ exit 2 —— 消掉与框架默认身份不一致的 `default`
+#     第三态；框架默认身份属管理员，普通实例的身份是这台部署特有的，必须显式声明。
+# 显式给出的 --profile / --name 一律尊重，**绝不覆盖**（也不在此处改写它们）。
+# 注意顺序：本块在所有落盘之前 ⇒ 用法错误时一个目录/文件都不产生。
+if [ -z "$PROFILE" ] && [ "$SKIP_PROFILE" -ne 1 ]; then
+  if [ "$ADMIN" -eq 1 ]; then
+    PROFILE="$FRAMEWORK_DEFAULT_PROFILE"
+  else
+    printf '⛔ 未指定 --profile：框架默认身份 %s（牧羊人）属管理员\n' "$FRAMEWORK_DEFAULT_PROFILE" >&2
+    printf '   —— 要建这个身份请加 --admin；否则显式给出本实例的 --profile <id>\n' >&2
+    printf '   （普通实例的身份是「这台部署特有」的，安装器不替你猜）。用法错误（exit 2）。\n' >&2
+    exit 2
+  fi
+fi
+if [ -z "$NAME" ] && [ -n "$PROFILE" ]; then
+  if [ "$ADMIN" -eq 1 ] && [ "$PROFILE" = "$FRAMEWORK_DEFAULT_PROFILE" ]; then
+    NAME="$FRAMEWORK_DEFAULT_NAME"
+  else
+    NAME="$PROFILE"
+  fi
+fi
+
 HOME="${HOME:-$(cd ~ && pwd)}"
 SHEPHERD_HOME="${SHEPHERD_HOME:-$HOME/.shepherd}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/shepherd-flow}"
 UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
-[ -n "$NAME" ] || NAME="$PROFILE"
+# NAME 的默认值在「身份默认值」块里定（框架默认身份 ⇒ 牧羊人，其余 ⇒ --profile）；
+# 这里不再回落 —— 免得多出一份「显示名怎么来的」的真相。
 VENV="$INSTALL_DIR/.venv"
 VENV_PY="$VENV/bin/python"
 LOG="$SHEPHERD_HOME/logs/install.log"
@@ -323,7 +372,9 @@ stage_config() {
 # ── 6 profile ─────────────────────────────────────────────────────────
 stage_profile() {
   if [ "$DRY_RUN" -eq 1 ]; then
-    if [ "$ADMIN" -eq 1 ]; then
+    if [ "$SKIP_PROFILE" -eq 1 ]; then
+      dry_skip "略过建身份（--skip-profile：只装框架）"
+    elif [ "$ADMIN" -eq 1 ]; then
       dry_skip "建身份 $PROFILE（已存在则不重建）+ 声明 role: platform-admin"
     else
       dry_skip "建身份 $PROFILE（已存在则不重建）"
@@ -468,6 +519,15 @@ stage_complete() {
     run "收尾（安装 unit + 落完成标记）" service_unit_call finalize || return 1
   fi
   # 单元名由生成器派生（单一真源）—— 提示语里的名字也取它，不另拼一份。
+  # 只装框架（--skip-profile）没有身份、也没有单元 ⇒ 走一段不误导的收尾文案
+  # （否则会打印出空 profile 的路径与一个并不存在的单元名）。
+  if [ "$SKIP_PROFILE" -eq 1 ]; then
+    printf '\n✅ 安装完成（只装框架，未建身份）· %s\n' "$INSTALL_DIR"
+    printf '   下一步：填凭据（值由你注入；脚本只写键名）\n'
+    printf '     - %s/shared.env\n' "$SHEPHERD_HOME"
+    printf '   重跑本脚本 = 幂等补差。\n'
+    return 0
+  fi
   local unit_name
   unit_name="$(basename -- "$(service_unit_resolve)")" || return 1
   printf '\n✅ 安装完成 · %s\n' "$INSTALL_DIR"
@@ -485,7 +545,7 @@ stage_complete() {
 # ── 主流程 ────────────────────────────────────────────────────────────
 main() {
   printf '🐑 Shepherd 一键安装 · profile=%s · dir=%s · unit-dir=%s%s\n' \
-    "$PROFILE" "$INSTALL_DIR" "$UNIT_DIR" "$([ "$DRY_RUN" -eq 1 ] && printf ' · DRY-RUN')"
+    "${PROFILE:-—}" "$INSTALL_DIR" "$UNIT_DIR" "$([ "$DRY_RUN" -eq 1 ] && printf ' · DRY-RUN')"
 
   step "1/9 prerequisites";  stage_prerequisites  || return 1
   step "2/9 repository";     stage_repository     || return 1

@@ -55,12 +55,17 @@ npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # dup pre
 ```bash
 git clone -b main --single-branch git@github.com:shepherd-io/shepherd-flow.git ~/.shepherd/shepherd-flow
 
+# 管理员实例：--admin 自带框架默认身份（muyangren / 牧羊人）—— 不用再写 --profile/--name
 bash ~/.shepherd/shepherd-flow/scripts/install.sh \
-  --admin --profile muyangren --name 牧羊人 --model <模型名> \
-  --dir ~/.shepherd/shepherd-flow --no-enable
+  --admin --model <模型名> --dir ~/.shepherd/shepherd-flow --no-enable
+
+# 其他实例：身份是这台部署特有的 ⇒ 显式给 --profile
+bash ~/.shepherd/shepherd-flow/scripts/install.sh \
+  --profile <实例 id> --model <模型名> --dir <检出落点>
 ```
 
 - `--admin`：把该实例建成管理员 —— 在 `profile.yaml` **顶层**写 `role: platform-admin`（已有声明则一字不动）；单元名随之派生为 `shepherd-listener.service`（普通实例为 `shepherd-<profile>.service`，单一真源，不设独立参数）。与 `--skip-profile` 互斥（exit 2）。
+- 身份的默认值：框架自带的**默认管理员智能体身份**是 `muyangren`（可读名 `牧羊人`）。`--admin` 未给 `--profile`/`--name` 时就用它；反之**不带 `--admin` 又没给 `--profile` 会直接 exit 2** —— 框架默认身份属管理员，普通实例的身份是部署专有的，必须显式声明（安装器不替你猜，也不留下一个与框架默认不一致的 `default` 态）。显式给出的 `--profile`/`--name` 一律尊重，不被覆盖。
 - `--dir`：检出落点，**必须显式给**（默认是 `$HOME/shepherd-flow`）。
 - `--no-enable`：装完先不 enable（填凭据前启用会反复退避重启）；想一步到位就省掉它。
 - 九阶段：`prerequisites → repository → venv → python-deps → config → profile → service → verify → complete`；日志 `$SHEPHERD_HOME/logs/install.log`（落盘前整体脱敏）。退出码 `2` = 用法/环境错，`1` = 安装失败。
