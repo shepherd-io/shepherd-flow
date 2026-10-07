@@ -128,6 +128,17 @@ def _cmd_create(args) -> int:
     merged.setdefault("deployment", {})
     merged["deployment"]["gateway_mode"] = gateway_mode
 
+    # standalone 的凭据**引用**（只写环境变量名，不写值 —— configuration.md §7.1）。
+    # 校验器要求 standalone 声明平台凭据的 env 引用；而 create 产出的配置必须**自己
+    # 能过校验**，否则「一条命令建身份」建完就是红的。名字与运行期读取一致：
+    # src/shepherd/feishu.py 读 FEISHU_APP_ID / FEISHU_APP_SECRET。
+    if gateway_mode == "standalone" and "feishu" in (
+        merged["deployment"].get("platforms") or []
+    ):
+        feishu_ref = merged["deployment"].setdefault("feishu", {})
+        feishu_ref.setdefault("app_id_env", "FEISHU_APP_ID")
+        feishu_ref.setdefault("app_secret_env", "FEISHU_APP_SECRET")
+
     # 校验
     errors = validate_config(merged)
     error_errors = [e for e in errors if e.severity == "error"]
