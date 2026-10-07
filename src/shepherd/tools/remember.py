@@ -1,0 +1,218 @@
+"""remember — Agent 自有长期记忆写入 · Agent self-authored long-term memory.
+
+主 Agent 用 ``remember`` 把「自己已经下过结论的经验」直接写进**自有长期记忆**
+（``scope='agent'`` · ``tier='long_term'`` · 锁衰减）。
+
+与既有两条写入通道的分工（docs/design/memory-write-channel.md §1）：
+
+- **闸门**（``memory/gate.py``）负责「从对话里提取」，写出的默认是短期记忆；
+- **``memory`` 工具**只挂独立审查智能体（注册表里没有它）；
+- **``write_signal``** 是**广播**（进共享层，供其他 Agent 感知）。
+
+``remember`` 补的是第三条：**Agent 主动声明自己的经验**，只写给自己看。
+
+归属锁定（§3.2）：``agent_profile`` **不在** ``input_schema`` 里，由装配时注入、
+handler 闭包持有 —— 模型不能指定「替谁写」。
+
+本片（S1）只暴露 ``action='add'``；``forget`` 与容量闸由后续片加入。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Callable, Optional
+
+from .tool_policy import CLASS_EXECUTE, RISK_SAFE_WRITE, declare
+
+from ..memory_backend import MemoryBackend, MemoryRecord
+
+#: content 长度上限（超长截断，且把「已截断」写进返回值 —— 不静默）
+CONTENT_LIMIT = 500
+
+#: 本片唯一开放的动作（forget 由后续片加入）
+_ADD = "add"
+
+
+def _now() -> str:
+    """写入时刻字符串（与 ``promote_tier`` / ``confirm_memory`` 同格式）。"""
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _build_handler(
+    backend_getter: Callable[[], Optional[MemoryBackend]],
+    agent_profile: str,
+):
+    """Return an async handler bound to *backend_getter* and *agent_profile*.
+
+    * ``backend_getter`` 是**回调范式**（对照 ``tools/memory.py``）：工具不持有
+      全局状态，测试可注入替身；未接线（返回 ``None``）时**吭声**，不静默。
+    * *agent_profile* 在装配时注入，闭包持有 —— 归属不可被模型指定。
+    """
+
+    async def _handler(
+        action: str,
+        predicate: str,
+        content: str,
+        confidence: float = 0.9,
+    ) -> str:
+        """写一条自有长期记忆。
+
+        Args:
+            action: 本版本仅支持 ``add``
+            predicate: 蛇形短标签 —— 去重键 + 注入块标题
+            content: 记忆内容（≤ 500 字符，超长截断）
+            confidence: 0.9（默认）；越界直接拒绝，不夹取
+        """
+        backend = backend_getter()
+        if backend is None:
+            return "[remember] ❌ 后端不可用 · backend not initialized"
+
+        action = (action or "").strip().lower()
+        predicate = (predicate or "").strip()
+        content = content or ""
+
+        if action != _ADD:
+            return (
+                f"[remember] ❌ 无效 action: '{action}' · 本版本仅支持 add"
+                "（forget 尚未开放）"
+            )
+
+        if not predicate:
+            return "[remember] ❌ predicate 不能为空 · predicate is required"
+
+        if not content.strip():
+            return "[remember] ❌ content 不能为空 · content is required"
+
+        # ── confidence：越界**直接拒绝**，不静默夹取 ──────────────────
+        try:
+            confidence = float(confidence)
+        except (TypeError, ValueError):
+            return (
+                f"[remember] ❌ confidence 必须是数字，得到 {confidence!r} · "
+                "rejected"
+            )
+        if confidence < 0.0 or confidence > 1.0:
+            return (
+                f"[remember] ❌ confidence 越界（{confidence}）—— 必须在 [0, 1] 之间，"
+                "已拒绝，未写入 · out of range, rejected"
+            )
+
+        # ── content：超长截断，且把「已截断」写进返回值（不静默）──────
+        truncated = len(content) > CONTENT_LIMIT
+        stored_content = content[:CONTENT_LIMIT]
+
+        # ── 幂等：先按 (agent_profile, predicate) 查 active 旧条 ──────
+        existing = await backend.find_active_by_agent_predicate(
+            predicate, agent_profile,
+        )
+        replaced_id: Optional[int] = None
+        if existing:
+            for old in existing:
+                if old.id is not None:
+                    await backend.archive(old.id)
+            replaced_id = existing[0].id
+
+        # ── 落库契约（逐项固定 · 见设计文档 §3.3）─────────────────────
+        record = MemoryRecord(
+            scope="agent",
+            user_id=None,
+            agent_profile=agent_profile,
+            source="agent",
+            category="lesson",
+            tier="long_term",
+            decay_stopped_at=_now(),
+            is_shared=False,
+            predicate=predicate,
+            object=stored_content,
+            confidence=confidence,
+        )
+        rid = await backend.store(record)
+
+        note = (
+            f"（content 超长，已截断至 {CONTENT_LIMIT} 字符）" if truncated else ""
+        )
+        if replaced_id is not None:
+            return (
+                f"[remember] ✅ 已替换 (id={rid}, 旧条 id={replaced_id} 已归档) "
+                f"· predicate={predicate}{note}"
+            )
+        return f"[remember] ✅ 已新增 (id={rid}) · predicate={predicate}{note}"
+
+    return _handler
+
+
+REMEMBER_TOOL_DEF_TEMPLATE: dict[str, Any] = {
+    "name": "remember",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
+    # 单动作（本片只有 add）· 写自己的长期记忆 ⇒ 安全写 · 汇总回合不给。
+    # S2 注册进 registry 时，防漂移守卫（tool_policy.validate）要求声明与
+    # input_schema 的 enum 同增同减 —— 本片先声明 add，S4 加 forget 时同步补。
+    "policy": declare(
+        tool="remember",
+        actions={
+            "add": {
+                "risk": RISK_SAFE_WRITE,
+                "summary_turn": False,
+                "class": CLASS_EXECUTE,
+                "hint": "write-memory",
+            },
+        },
+    ),
+    "description": (
+        "写一条属于你自己的长期记忆（锁衰减，只你可见）。\n\n"
+        "WHEN TO USE:\n"
+        "- 你凭自己的判断得出了可复用的结论 / 教训\n"
+        "- 你想在往后的回合里把这条经验当作前提\n\n"
+        "NOT FOR：\n"
+        "- 用户偏好 / 环境事实 —— 那是会话闸门的活\n"
+        "- 要通知其他 Agent —— 用 write_signal（那会进共享层）\n\n"
+        "PREDICATE：蛇形短标签，比如 deploy_target。它同时是**去重键**与注入块里的"
+        "**标题** —— 同一 predicate 再写一次 = 替换旧条（旧条归档、新条 active）。"
+        "键一变，去重就失效，请用稳定的短标签而不是整句话。\n"
+        "CONTENT：≤ 500 字符，超长会截断并在返回值里说明。\n"
+        "CONFIDENCE：0~1，缺省 0.9；越界直接拒绝。\n\n"
+        "注意：这条记忆只属于你自己，不会写进共享层。"
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["add"],
+                "description": "操作类型 · Action type（本版本仅 add）",
+            },
+            "predicate": {
+                "type": "string",
+                "description": (
+                    "蛇形短标签 —— 去重键 + 注入块标题（如 deploy_target）· "
+                    "snake_case dedup key / injection heading"
+                ),
+            },
+            "content": {
+                "type": "string",
+                "description": "记忆内容（≤ 500 字符，超长截断）· Memory content",
+            },
+            "confidence": {
+                "type": "number",
+                "default": 0.9,
+                "description": "置信度 0~1（缺省 0.9，越界拒绝）· Confidence",
+            },
+        },
+        "required": ["action", "predicate", "content"],
+    },
+}
+
+
+def create_remember_tool(
+    backend_getter: Callable[[], Optional[MemoryBackend]],
+    agent_profile: str,
+) -> dict[str, Any]:
+    """Create a remember tool definition bound to *backend_getter* / *agent_profile*.
+
+    Args:
+        backend_getter: 返回当前 ``MemoryBackend``（或 ``None`` = 未接线）的可调用。
+        agent_profile: 归属 Agent（装配时注入，**不进** input_schema）。
+    """
+    tool = dict(REMEMBER_TOOL_DEF_TEMPLATE)
+    tool["handler"] = _build_handler(backend_getter, agent_profile)
+    return tool

@@ -291,6 +291,18 @@ class MemoryBackend(ABC):
         """精确查找 predicate+object 匹配（用于跨 Agent 去重）。"""
         ...
 
+    @abstractmethod
+    async def find_active_by_agent_predicate(
+        self, predicate: str, agent_profile: str, limit: int = 10,
+    ) -> list[MemoryRecord]:
+        """按 (agent_profile, predicate) 查 active 记录（自有长期记忆去重键）。
+
+        只读。供 ``remember`` 的幂等替换使用：同一 predicate 二次写入时，
+        用它在**本 Agent 自己的** active 条目里定位旧条，
+        然后归档旧条 + 写新条（见 docs/design/memory-write-channel.md §3.4）。
+        """
+        ...
+
 
 # ═══════════════════════════════════════════════
 # SQLite implementation
@@ -1107,4 +1119,22 @@ class ImprintBackend(MemoryBackend):
                        ORDER BY confidence DESC""",
                     (predicate, object),
                 ).fetchall()
+        return self._rows_to_records(rows)
+
+    async def find_active_by_agent_predicate(
+        self, predicate: str, agent_profile: str, limit: int = 10,
+    ) -> list[MemoryRecord]:
+        """按 (agent_profile, predicate) 查 active 记忆（自有长期记忆去重键）。
+
+        只读查询：限定**同一个 Agent** 的 active 条目，供 ``remember`` 的幂等替换
+        定位旧条。排序按 confidence DESC, updated_at DESC。
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM memories
+                   WHERE predicate = ? AND agent_profile = ? AND status = 'active'
+                   ORDER BY confidence DESC, updated_at DESC
+                   LIMIT ?""",
+                (predicate, agent_profile, limit),
+            ).fetchall()
         return self._rows_to_records(rows)
