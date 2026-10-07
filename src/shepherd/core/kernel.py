@@ -427,7 +427,7 @@ async def run_execution(
     ``status=failed``。取消（``CancelledError``）同样走这一行。
     """
     started = time.monotonic()
-    # 🔴 回合边界 · 投递归属（卡片 TASK-0021）：内核跑的每一轮**都不是**
+    # 🔴 回合边界 · 投递归属：内核跑的每一轮**都不是**
     #    牧笛入站开启的回合（三类触发里没有 A2A 入站这一条 —— 牧笛回合走网关管线，
     #    ``run_feishu._on_flute_message``）。收尾声明的有效范围 = 声明者所在回合，
     #    写者只有牧笛回合的回合边界 ⇒ 这里如实置位「本回合没有写者」，声明由此在

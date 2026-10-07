@@ -367,7 +367,7 @@ _REQUIRED_REPLY_TYPES: dict[str, tuple[str, ...]] = {
 #: 是**哪一类回合**。一个回合 = 一条入站消息 ⇒ 三个值成对置位、成对清空
 #: （见 :func:`note_round_inbound`）。
 #:
-#: 🔴 **``contextvars``，不是进程级全局**（归属校验 · 卡片 TASK-0021）：
+#: 🔴 **``contextvars``，不是进程级全局**（归属校验）：
 #:    人类回合跑在 ``msg-worker`` 线程、牧笛回合跑在 ``flute-poll`` 线程，两者各自
 #:    ``_run_async`` 起执行线程 ⇒ **同一进程内两条通道可以并发**（实测：两条回调
 #:    分属不同线程，互不等待）。回合归属若记在进程级全局，并发的那条通道会把它
@@ -476,7 +476,7 @@ def round_conversation_for(peer: str) -> str:
 def round_conversation() -> str:
     """本回合的会话号（判不出 / 非牧笛回合 ⇒ 空串）· Current round's conversation id.
 
-    🔴 **归属校验用**（卡片 TASK-0021）：并发的另一条通道**不会**把自己的会话
+    🔴 **归属校验用**：并发的另一条通道**不会**把自己的会话
     写进本上下文 —— 读到的是本回合的那一个。
     """
     return _round_conversation.get() or ""

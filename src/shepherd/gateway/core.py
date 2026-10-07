@@ -2403,7 +2403,7 @@ class GatewayCore:
         # （定义在 try 之外，闸门在那之后才跑。）
         delivered_awakenings: list[Any] = []
 
-        # 🔴 回合边界 · 投递归属（卡片 TASK-0021）──────────────────────────
+        # 🔴 回合边界 · 投递归属 ──────────────────────────
         # 「本回合有没有收尾写者」是**回合级**的事实：写者只有牧笛回合的回合边界
         # （``run_feishu._on_flute_message``）。牧笛入站进管线**之前**已在自己的回调里
         # 置位（``flute_closure.begin_round``，随 ``_run_async`` 的上下文交接传进来）

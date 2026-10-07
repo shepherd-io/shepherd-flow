@@ -300,7 +300,7 @@ python -m pytest tests/test_flute_delivery_ownership.py tests/test_flute_closure
 **本回合**那一路（不是最后写入者）；回合边界清归属（下一回合不继承）；「只发交付」闸
 与「欠答案」按本会话读；键空间只有一处实现（`conv-` 字面量出现在别处即用例失败）。
 
-§3.2.1 的**回合类型**（声明的有效范围 · 卡片 TASK-0021）钉在
+§3.2.1 的**回合类型**（声明的有效范围）钉在
 `tests/test_flute_delivery_ownership.py` 末尾一节：牧笛回合声明成立；
 **人类回合 ⇒ `RoundRefusal` ＋ 一条都不登记**（`RoundRefusal` 与「参数写错」分成
 两类错误 ⇒ 工具层还的姿势不同），工具层在人类回合**不得**回「✅ 已声明」；
