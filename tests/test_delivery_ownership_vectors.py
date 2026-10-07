@@ -4,10 +4,14 @@
 （协议侧是两侧共同的上游 ⇒ 不存在「各自按自己的理解写一套测试」导致的分叉）。
 本文件只做一件事：把那份清单喂给**本仓的收尾模块 + 工具层**，一条不许少、一条不许放宽。
 
-宿主接口的翻译（本仓两个面）：
+宿主接口的翻译（本仓三个面）：
 
   · 声明 / 单一写者 / 可见面 → ``shepherd.flute_closure``
   · 直发闸（闭合型本地拒绝）→ ``shepherd.tools.send_message._send_flute``
+  · 创建权闸（clause ``CA``：开新会话 = ``task`` / ``request`` / ``query``）
+    → 同一个动作入口 ``_send_flute`` ＋ **现成判据** ``flow.story_owner.may_create_story``
+    （``_authority_refusal`` 里那一条）。本侧**不另写一套判据** —— 驱动只把本回合的
+    会话来源平台绑进身份寄存器（模拟框架每回合的绑定），判定照旧在向量里。
 
 判据：清单里属于本侧的每一条向量都要跑（条数对得上），失败信息指到条款 / 指标 / 差异。
 找不到清单（例如 CI 上没有并列的牧笛仓库）⇒ **skip**，并给出设置路径的环境变量名。
@@ -33,9 +37,35 @@ from shepherd import flute_closure
 #    `shepherd.tools.send_message` 这个**属性**是工具定义而不是模块（本仓既有测试同款口径）。
 send_message = importlib.import_module("shepherd.tools.send_message")
 
+#: 本侧判据的**唯一出处**（创建权闸 = ``may_create_story``）—— 驱动不另写判据，
+#: 只在拒绝时按它的自述措辞把结果译成向量要求的规范码（见 :data:`AUTHORITY_REFUSAL_CODE`）。
+from shepherd.flow import story_owner as story_owner_model  # noqa: E402
+
 from pathlib import Path as _Path  # noqa: F401  (保持与既有测试同款导入面)
 
 VECTORS_FILE = "delivery_ownership_vectors.py"
+
+# ══════════════════════════════════════════════════════════════════════
+# 常量 · 会话来源平台（身份的唯一真源）↔ 本仓身份寄存器
+# ══════════════════════════════════════════════════════════════════════
+#
+# 向量用 ``platform=`` 表达「本回合这条入站从哪来」—— 判据的唯一真源（设计 §9.2）。
+# 本仓对应的量是 ``gateway.outbound_identity`` 的**署名寄存器**：
+# **署名非空 ⇒ 分身**（``Actor.is_incarnation``，``flow/story_owner`` 的创建权据此判）。
+#
+# ⚠️ 驱动**只做映射与观测**，不做判定：三态取值口径与设计 §9.2 / Hermes v4.15 同序。
+
+#: A2A 入站唤醒（牧笛）⇒ 分身
+PLATFORM_FLUTE = "flute"
+#: 判不出身份（无会话语境）—— **如实记 unknown，禁止写成 human**
+ACTOR_UNKNOWN = "unknown"
+
+#: 协议规范拒绝码（clause ``CA`` 的「分身无创建权」那一条）。
+#: 🔴 本侧工具层的拒绝是**自然语言**（无机器码 —— 与 ``direct_send`` 的向量 why 同源），
+#: 而向量断言的是**协议规范码**。⇒ 由驱动把「本侧判据（``may_create_story`` 分身无创建权）
+#: 否掉了这次开新会话」这一**事实**译成规范码：判据仍是现成的那一个，驱动不新增判据、
+#: 也不放宽任何一条。
+AUTHORITY_REFUSAL_CODE = "incarnation_may_not_open_conversation"
 
 
 def _load_vectors():
@@ -152,16 +182,89 @@ class ShepherdDriver:
         self._injected_notice = ""
         self._conv = vectors.CONV
         self._att_n = 0          # turn_end 的出站游标（每条向量从 0 起）
+        # 🔴 身份寄存器复位：每场景从「**无会话语境**」出发（与 Hermes v4.15 同款纪律）——
+        #    驱动**不替向量发明身份**；需要身份的向量必须**显式**给 `platform=`。
+        #    （带号的署名若从上一条场景漏下来，CA 那几条会「假绿」。）
+        self._bind_session_identity("")
+        self._platform = ""
+        self._peer = ""
 
-    def open_turn(self, conv, inbound_type, *, origin=vectors.PEER_ORIGIN, key=""):
+    def open_turn(self, conv, inbound_type, *, origin=vectors.PEER_ORIGIN, key="",
+                  platform=None):
+        """一条入站消息开启一个回合 · A turn opened by one inbound message.
+
+        ``platform=`` 是**会话来源平台**（身份的唯一真源，设计 §9.2）—— 显式给定时
+        驱动把它绑进本仓的**身份寄存器**（模拟框架每回合的绑定）；不给 ⇒ 无会话语境
+        （``identity = unknown``）。驱动**绝不**从 ``origin`` 推身份：``origin`` 答的是
+        「这条链最初从哪开始」（且会**透传**上游的 ``feishu:``），拿它判身份就是被点名的
+        F3 形态（识别降级成 human ⇒ 闸被放行）。
+
+        ``origin`` 在本侧只作**留痕字段**（派活方），不参与判据。
+        """
         self._conv = conv
         self._seq += 1
+        self._platform = str(platform or "").strip()
+        self._bind_session_identity(self._platform)
+        # 派活方（**留痕字段**，不是判据 —— 设计 §9.2 的边界；与 Hermes 侧
+        # `counterparty_identity()` 同一处用途）：本仓驱动没有独立的「唤醒帧 sender」
+        # 寄存器，从本回合入站来源取出对端**只为报告**。
+        raw_origin = str(origin or "")
+        self._peer = raw_origin.split(":", 1)[1] if raw_origin.startswith("flute:") else ""
         send_message._conversation_by_target[TARGET] = conv
         opening = tuple(getattr(flute_closure, "ROUND_OPENING_TYPES",
                                 ("task", "request", "query", "feedback", "reply")))
         if inbound_type in opening:
             flute_closure.note_open(TARGET, conversation_id=conv)
         return {"receipt": {}}
+
+    def open_session(self, target, opening_type, body):
+        """开一轮新会话（``task`` / ``request`` / ``query``）⇒ **只报观测值**。
+
+        动作入口 = 本仓工具层的 ``_send_flute``（与 ``direct_send`` **同一条**发送腿）；
+        创建权判据在它内部（``_authority_refusal`` → ``story_owner.may_create_story``），
+        驱动**不另判一遍**。开轮类型由向量显式给出并原样透传 —— 驱动**不手抄类型菜单**
+        （菜单的真源是契约 ``state_machine.openers``，在牧笛仓那一侧）。
+
+        Returns:
+            形状对齐 ``direct_send``（``refused`` / ``code`` / ``reason`` / ``posture``）
+            ＋ 本条款要的两样：``actor``（本回合发言身份）与 ``egress`` / ``egress_count``
+            （**零出口**是「分身被拒」那一侧要钉住的观测）。
+        """
+        leg_mark, att_mark = len(self.leg.calls), len(self.attempts)
+        text = asyncio.run(send_message._send_flute(
+            target=TARGET, message=body, flute_type=opening_type, story_id=STORY))
+        text = str(text or "")
+        refused = text.startswith("❌") or "❌" in text[:4]
+        egress = self._egress_since(leg_mark, att_mark)
+        # 规范码：只在本侧**创建权判据**真的拒了这一条时给出（判据的自述措辞取
+        # `story_owner` 的常量 —— 单一出处，不手抄文案）。
+        code = (
+            AUTHORITY_REFUSAL_CODE
+            if refused and story_owner_model.REASON_CREATE_INCARNATION in text
+            else ""
+        )
+        posture_action = "declare" if "declare_closure" in text else ""
+        return {
+            "refused": refused,
+            "code": code,
+            "reason": text,
+            "posture": {"action": posture_action} if posture_action else {},
+            "actor": self.actor()["platform"],
+            "egress": egress,
+            "egress_count": len(egress),
+        }
+
+    def actor(self):
+        """本回合的发言身份（**只报观测值**）· The acting identity — observation only.
+
+        ``platform`` 与判据**同源**（本回合会话来源平台 → 身份寄存器）；
+        ``peer`` / ``conversation`` 是**留痕字段**（派活方与其会话），**不参与判据**。
+        """
+        return {
+            "platform": self._platform or ACTOR_UNKNOWN,
+            "peer": self._peer,
+            "conversation": self._conv if self._platform else "",
+        }
 
     def declare(self, target, closure_type, body, conv):
         try:
@@ -253,6 +356,33 @@ class ShepherdDriver:
         self.leg.fail_first = int(count)
 
     # ── 装置内部 ──────────────────────────────────────────────────────
+
+    def _bind_session_identity(self, platform: str) -> None:
+        """把「本回合会话来源平台」绑进本仓的**身份寄存器**（模拟框架的每回合绑定）。
+
+        真源 = ``gateway.outbound_identity``（署名寄存器）：本仓判据
+        （``flow/story_owner.may_create_story`` → ``Actor.is_incarnation``）读的就是它 ——
+        **署名非空 ⇒ 分身**。取值口径与设计 §9.2 / Hermes v4.15 三态同序：
+
+          ``flute``            ⇒ A2A 入站唤醒 ⇒ 具现出一个分身（有号）
+          非空且非 ``flute``   ⇒ 人类 / 其它平台会话 ⇒ **本体**（无号）
+          空                   ⇒ 无会话语境 ⇒ 不发明身份（本体形态，如实记 unknown）
+
+        ⚠️ 这只是**映射**（驱动在模拟框架），不是判据 —— 判据一处都不在本文件里新增。
+
+        懒导入（与 ``story_owner.current_actor`` 同款）：``gateway`` 是上层，
+        模块级 import 会形成环。
+        """
+        from shepherd.gateway import outbound_identity as identity
+
+        host = os.environ.get("SHEPHERD_PROFILE", "muyangren")
+        identity.bind_host(host)          # 框架每回合都绑归属（路由 / 审计用）
+        identity.clear()                  # 署名复位：每条入站都从「本体」开始
+        if platform == PLATFORM_FLUTE:
+            identity.bind_channel("system")
+            identity.set_avatar(host, 1)  # 真的具现 ⇒ 署名非空 = 分身
+        elif platform:
+            identity.bind_channel("human")  # 人类 / 其它平台会话 ⇒ 本体（无号）
 
     def _notice(self):
         """本仓适配器 ``closure_notice()`` 的同一形态：**同一条只注入一次**。
