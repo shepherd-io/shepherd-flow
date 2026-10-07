@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -25,7 +26,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 
+from shepherd.deploy import profile_role as pr
 from shepherd.deploy import service_unit as su
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -352,3 +355,242 @@ def test_install_sh_requires_model_when_building_a_profile(tmp_path):
     """不替用户猜模型名：缺 --model 时在 profile 阶段明确失败（而不是建个错的）。"""
     text = (REPO_ROOT / "scripts" / "install.sh").read_text()
     assert "建身份需要 --model" in text
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ⑧ 单元名按角色派生（单一真源）· Unit name derived from the declared role
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _profile_yaml_path(params: su.UnitParams) -> Path:
+    return Path(params.shepherd_home) / "profiles" / params.profile / "profile.yaml"
+
+
+def _declare_role(params: su.UnitParams, role: str) -> None:
+    """给 _make_params 造出的 profile 补一行顶层 role。"""
+    path = _profile_yaml_path(params)
+    path.write_text(path.read_text() + f"role: {role}\n")
+
+
+def _cli(params: su.UnitParams, action: str) -> list[str]:
+    return [
+        action,
+        "--profile", params.profile,
+        "--repo", params.repo,
+        "--venv", params.venv,
+        "--home", params.home,
+        "--shepherd-home", params.shepherd_home,
+        "--unit-dir", params.unit_dir,
+    ]
+
+
+def test_resolve_derives_admin_and_standard_names(tmp_path):
+    standard = _make_params(tmp_path)
+    name, note = su.resolve_unit_name(standard.profile, standard.shepherd_home)
+    assert name == "shepherd-demo.service" and note is None
+
+    admin = _make_params(tmp_path / "a")
+    _declare_role(admin, su.ROLE_PLATFORM_ADMIN)
+    name, note = su.resolve_unit_name(admin.profile, admin.shepherd_home)
+    assert name == su.ADMIN_UNIT_NAME == "shepherd-listener.service"
+    assert note is None
+
+    # 已知但非 admin 的角色 ⇒ 普通命名（不因「有 role」就变名）
+    skill = _make_params(tmp_path / "b")
+    _declare_role(skill, "skill-admin")
+    assert su.resolve_unit_name(skill.profile, skill.shepherd_home) == (
+        "shepherd-demo.service", None
+    )
+
+
+def test_resolve_notes_missing_profile_not_silent(tmp_path):
+    """读不到 profile ⇒ 普通命名 + 一行提示（**不静默猜**）。"""
+    missing = tmp_path / "empty" / ".shepherd"
+    name, note = su.resolve_unit_name("ghost", str(missing))
+    assert name == "shepherd-ghost.service"
+    assert note and "profile 不存在" in note
+
+
+def test_cli_resolve_prints_derived_path(tmp_path, capsys):
+    params = _make_params(tmp_path)
+    _declare_role(params, su.ROLE_PLATFORM_ADMIN)
+    rc = su.main(_cli(params, "resolve"))
+    out = capsys.readouterr().out.strip()
+    assert rc == su.EXIT_OK
+    assert out == os.path.join(params.unit_dir, "shepherd-listener.service")
+
+
+def test_cli_resolve_note_goes_to_stderr_only(tmp_path, capsys):
+    """提示不能污染 stdout —— 否则安装器 `$(...)` 取到的是两行。"""
+    params = _make_params(tmp_path)
+    missing_home = tmp_path / "nope" / ".shepherd"
+    rc = su.main([
+        "resolve", "--profile", "ghost", "--repo", params.repo, "--venv", params.venv,
+        "--home", params.home, "--shepherd-home", str(missing_home),
+        "--unit-dir", params.unit_dir,
+    ])
+    captured = capsys.readouterr()
+    assert rc == su.EXIT_OK
+    assert captured.out.strip().endswith("shepherd-ghost.service")
+    assert "profile 不存在" in captured.err
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ⑨ 改名不静默 · Rename safety (same identity, the other naming)
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _enable_in_dir(unit_dir: str, unit_name: str) -> None:
+    """在 unit_dir 里就地制造「已 enabled」的痕迹（systemctl enable 的等价效果）。"""
+    base = Path(unit_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    (base / unit_name).write_text("[Unit]\nDescription=old\n")
+    wants = base / "default.target.wants"
+    wants.mkdir(exist_ok=True)
+    os.symlink(base / unit_name, wants / unit_name)
+
+
+def test_install_refuses_when_other_naming_enabled(tmp_path, capsys):
+    """核心风险点：另一种命名已 enabled ⇒ 非零退出、**不** enable 新单元、报错含两个名字。"""
+    params = _make_params(tmp_path)
+    _declare_role(params, su.ROLE_PLATFORM_ADMIN)          # 期望 → shepherd-listener.service
+    _enable_in_dir(params.unit_dir, "shepherd-demo.service")  # 旧的普通命名，已 enabled
+
+    rc = su.main(_cli(params, "install"))
+    err = capsys.readouterr().err
+    assert rc == su.EXIT_CONFIG == 2
+    assert "shepherd-demo.service" in err and "shepherd-listener.service" in err
+    # 旧单元一个字没动，新单元**没有**落地（更没有 enable）
+    assert (Path(params.unit_dir) / "shepherd-demo.service").read_text().startswith("[Unit]")
+    assert not (Path(params.unit_dir) / "shepherd-listener.service").exists()
+
+
+def test_install_warns_but_proceeds_when_other_naming_not_enabled(tmp_path, capsys):
+    params = _make_params(tmp_path)
+    _declare_role(params, su.ROLE_PLATFORM_ADMIN)
+    base = Path(params.unit_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "shepherd-demo.service").write_text("[Unit]\nDescription=old\n")  # 存在，未 enable
+
+    rc = su.main(_cli(params, "install"))
+    err = capsys.readouterr().err
+    assert rc == su.EXIT_OK
+    assert "shepherd-demo.service" in err and "未** enabled" in err
+    assert (base / "shepherd-listener.service").is_file()
+
+
+def test_migration_existing_listener_does_not_create_standard_unit(tmp_path):
+    """既有 shepherd-listener.service（管理员形态）重跑 ⇒ **不产生** shepherd-<profile>.service。"""
+    params = _make_params(tmp_path)
+    _declare_role(params, su.ROLE_PLATFORM_ADMIN)
+    base = Path(params.unit_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "shepherd-listener.service").write_text("[Unit]\nDescription=legacy\n")
+
+    rc = su.main(_cli(params, "install"))
+    assert rc == su.EXIT_OK
+    assert not (base / "shepherd-demo.service").exists()      # 绝不长出第二个身份
+    assert sorted(p.name for p in base.glob("*.service")) == ["shepherd-listener.service"]
+    # 用户改过的旧定义不被覆盖（幂等只补差不覆盖）
+    assert (base / "shepherd-listener.service").read_text() == "[Unit]\nDescription=legacy\n"
+
+
+def test_repeat_install_same_name_same_sha_single_unit(tmp_path):
+    """原样重跑 2 次 ⇒ 单元内容 sha256 相同、无第二个单元、role 不重复。"""
+    params = _make_params(tmp_path)
+    _declare_role(params, su.ROLE_PLATFORM_ADMIN)
+
+    assert su.main(_cli(params, "install")) == su.EXIT_OK
+    unit = Path(params.unit_dir) / "shepherd-listener.service"
+    first = hashlib.sha256(unit.read_bytes()).hexdigest()
+    assert su.main(_cli(params, "install")) == su.EXIT_OK
+    assert hashlib.sha256(unit.read_bytes()).hexdigest() == first
+    assert sorted(p.name for p in Path(params.unit_dir).glob("*.service")) == [
+        "shepherd-listener.service"
+    ]
+    # role 不重复出现，且文件仍是合法 YAML
+    text = _profile_yaml_path(params).read_text()
+    assert len(re.findall(r"(?m)^role:", text)) == 1
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ⑩ profile.yaml 顶层 role 的补齐（只补不覆盖）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_profile_role_added_then_kept(tmp_path):
+    path = tmp_path / "profile.yaml"
+    path.write_text("profile:\n  id: muyangren\n")
+    first = pr.ensure_top_level_role(str(path), "platform-admin")
+    assert first["action"] == "added"
+    assert yaml.safe_load(path.read_text()) == {
+        "profile": {"id": "muyangren"}, "role": "platform-admin",
+    }
+
+    before = path.read_text()
+    second = pr.ensure_top_level_role(str(path), "platform-admin")
+    assert second["action"] == "kept"
+    assert path.read_text() == before
+    assert len(re.findall(r"(?m)^role:", path.read_text())) == 1
+
+
+def test_profile_role_never_downgrades_existing_declaration(tmp_path):
+    path = tmp_path / "profile.yaml"
+    path.write_text("role: skill-admin\nprofile:\n  id: x\n")
+    before = path.read_text()
+    assert pr.ensure_top_level_role(str(path), "platform-admin")["action"] == "kept"
+    assert path.read_text() == before          # 不发生平台管理员/技能管理员之间的静默改写
+
+
+def test_profile_role_append_survives_missing_trailing_newline(tmp_path):
+    path = tmp_path / "profile.yaml"
+    path.write_text("profile:\n  id: x")       # 故意不留末尾换行
+    assert pr.ensure_top_level_role(str(path), "platform-admin")["action"] == "added"
+    data = yaml.safe_load(path.read_text())
+    assert data["profile"] == {"id": "x"} and data["role"] == "platform-admin"
+
+
+def test_profile_role_cli_reports_action(tmp_path, capsys):
+    path = tmp_path / "profile.yaml"
+    path.write_text("profile:\n  id: x\n")
+    assert pr.main(["ensure", "--profile-yaml", str(path), "--role", "platform-admin"]) == 0
+    assert "[role] added" in capsys.readouterr().out
+    assert pr.main(["ensure", "--profile-yaml", str(path), "--role", "platform-admin"]) == 0
+    assert "[role] kept" in capsys.readouterr().out
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ⑪ 安装器：--admin
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_install_sh_documents_admin_flag():
+    text = (REPO_ROOT / "scripts" / "install.sh").read_text()
+    assert "--admin" in text
+    assert "platform-admin" in text
+
+
+def test_install_sh_admin_with_skip_profile_exits_2(tmp_path):
+    """用法错误：管理员 = 一个身份，--skip-profile 又不建身份 ⇒ 立刻 exit 2。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {**os.environ, "HOME": str(home),
+           "SHEPHERD_HOME": str(home / ".shepherd"), "SHEPHERD_INSTALL_VERBOSE": "1"}
+    proc = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "install.sh"),
+         "--admin", "--skip-profile", "--dir", str(tmp_path / "repo")],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert not (tmp_path / "repo").exists()
+    assert not (home / ".shepherd").exists()
+
+
+def test_install_sh_only_touches_role_when_admin():
+    """不带 --admin 时**永不**触碰 role（防误降级）—— 静态判据：写 role 的调用被 ADMIN 包住。"""
+    text = (REPO_ROOT / "scripts" / "install.sh").read_text()
+    assert "profile_role ensure" in text
+    idx = text.index("profile_role ensure")
+    guard = text[max(0, idx - 400):idx]
+    assert 'ADMIN" -eq 1' in guard or "ADMIN -eq 1" in guard
+
