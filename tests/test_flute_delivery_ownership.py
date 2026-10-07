@@ -11,15 +11,18 @@
   ③ **禁直发闭合型** —— `deliver`/`done`/`answer` 经工具直发 ⇒ 本地拒绝（有码有理由有姿势）
   ④ **幂等键** —— 同 `msg_id` 重投：键**跨重试稳定**（不是每次新生成）
   ⑤ **待答可见** —— `feedback` 发出 ⇒ 标「待答」；对端 `reply` 到达 ⇒ 解除
+  （⑥ 可见面注入见本文件末；⑦ 见文件末「声明的有效范围」）
 
 出站 HTTP / 飞书桥接**全部桩掉**（worker 环境里真桥接会去调飞书 —— 刷屏）。
 """
 
 from __future__ import annotations
 
+import contextvars
 import importlib
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -629,3 +632,179 @@ async def test_extract_message_prepends_the_surface_notice(adapter):
     })
     assert msg.content.startswith("[flute-closure]")
     assert "正文" in msg.content
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ⑦ 声明的有效范围 = 声明者所在回合（卡片 TASK-0021）
+# ══════════════════════════════════════════════════════════════════════
+# 病：收尾只有一个写者（**牧笛回合**的回合边界 `write_declared_closures`）。旧形态里
+# **人类回合**里调的 `declare_closure` 照样登记成功（模型收到「✅ 已声明成功」），
+# 而那个回合根本没有写者 ⇒ 下一个回合边界 `begin_round` 整套 `clear()` ⇒
+# **静默失效**（无写出、无告警、无痕）。
+#
+# 口径：判据 = **本回合有没有收尾写者**（= 本回合是哪一类回合，**不是**透传 `origin`）。
+#   牧笛回合 ⇒ 成立；人类 / 定时 / 执行体回合 ⇒ **本地拒** ＋ 正确姿势；
+#   判不出（不经回合边界的调用）⇒ 照合同族条款 ``CA`` 的「判不出时不挡、但必须留痕」。
+
+
+def test_a_declaration_in_a_flute_round_is_accepted(capsys):
+    """① 牧笛回合（有写者）⇒ 声明成立，且**没有**任何「判不出」留痕。"""
+    fc.begin_round(peer=PEER, conversation_id="conv-1")
+    rec = fc.declare_closure(
+        target=PEER, closure_type="deliver", body="交付", conversation_id="conv-1"
+    )
+    assert rec["closure_type"] == "deliver"
+    assert fc.round_origin() == fc.ROUND_FLUTE
+    assert "判不出回合类型" not in capsys.readouterr().out
+
+
+def test_a_declaration_in_a_human_round_is_refused_locally():
+    """② 人类回合（**没有写者**）⇒ 本地拒，且**一条都没有登记**。"""
+    fc.begin_human_round()
+    assert fc.round_origin() == fc.ROUND_HUMAN
+    with pytest.raises(fc.RoundRefusal):
+        fc.declare_closure(
+            target=PEER, closure_type="deliver", body="不该被接受", conversation_id="conv-1"
+        )
+    assert fc.pending_declarations() == [], (
+        "人类回合的声明被登记下来了 ⇒ 下一个回合边界会把它静默清掉（本卡的病灶）"
+    )
+
+
+async def test_the_tool_gives_the_human_round_posture_and_never_lies():
+    """②′ 工具层：人类回合 ⇒ ❌ ＋ 正确姿势（不是「无事发生」，更不是 ✅）。"""
+    fc.begin_human_round()
+    out = await dc._handler(target=PEER, closure_type="deliver", body="交付")
+    assert out.startswith("❌"), f"人类回合的声明被回成「已声明」：{out}"
+    assert "牧笛回合" in out and "回合末文本" in out, out
+    assert fc.pending_declarations() == []
+
+
+async def test_the_tool_receipt_states_the_precondition_in_a_flute_round():
+    """②″ 回执不得无条件说「框架会写」：牧笛回合里如实写明**本回合有写者**。"""
+    fc.begin_round(peer=PEER, conversation_id="conv-1")
+    out = await dc._handler(
+        target=PEER, closure_type="deliver", body="交付", conversation_id="conv-1"
+    )
+    assert out.startswith("✅")
+    assert "本回合是**牧笛回合**" in out, out
+    assert "回合边界写出一次" in out, out
+
+
+def test_a_dropped_declaration_leaves_a_warning_trace(capsys):
+    """③ 跨回合：没写出的声明**不得静默消失** —— 回合边界清掉它时留一条警告级痕。
+
+    场景 = 牧笛回合里声明了、但这一轮的写者没跑到（崩在半路 / 边界没到）。
+    也钉住另一半：它**不得**被下一个回合当成自己的写出去（清掉就是清掉）。
+    """
+    fc.begin_round(peer=PEER, conversation_id="conv-1")
+    fc.declare_closure(
+        target=PEER, closure_type="deliver", body="这一条没能写出去", conversation_id="conv-1"
+    )
+    capsys.readouterr()                 # 只关心回合边界那一行
+    fc.begin_round(peer=PEER_B, conversation_id="conv-2")   # 下一个回合边界
+
+    out = capsys.readouterr().out
+    assert "⚠️" in out and PEER in out and "没写出的" in out, (
+        f"清掉没写出的声明时没有留痕（静默消失）：{out!r}"
+    )
+    assert fc.pending_declarations() == [], "上一轮没写出的声明被新回合当成自己的了"
+
+
+def test_the_human_round_boundary_also_warns_before_dropping(capsys):
+    """③′ 判不出上下文里登记的声明，被**人类回合边界**清掉时同样留痕（不静默）。"""
+    fc.declare_closure(target=PEER, closure_type="deliver", body="判不出上下文里的")
+    capsys.readouterr()
+    fc.begin_human_round()
+
+    out = capsys.readouterr().out
+    assert "⚠️" in out and PEER in out, f"人类回合边界静默清掉了声明：{out!r}"
+    assert fc.pending_declarations() == []
+
+
+def test_the_round_kind_is_read_from_this_context_not_the_last_writer():
+    """④ 归属校验：判据读**本上下文**，不是「最后一次写入的值」。
+
+    真实形态：人类回合跑在 ``msg-worker`` 线程、牧笛回合跑在 ``flute-poll`` 线程
+    ⇒ 同一进程内两条通道**可以并发**（各自 ``_run_async`` 起执行线程，互不等待）。
+    回合类型若记在进程级全局，另一条通道会把它覆盖掉（张冠李戴）。
+    """
+    seen: dict = {}
+
+    def _human_round_worker() -> None:
+        fc.begin_human_round()
+        seen["origin"] = fc.round_origin()
+        try:
+            fc.declare_closure(
+                target=PEER, closure_type="deliver", body="人类回合的", conversation_id="c-h"
+            )
+            seen["refused"] = False
+        except fc.RoundRefusal:
+            seen["refused"] = True
+
+    fc.begin_round(peer=PEER, conversation_id="c-f")     # 主线程 = 牧笛回合
+    t = threading.Thread(target=_human_round_worker)
+    t.start()
+    t.join()
+
+    assert seen == {"origin": fc.ROUND_HUMAN, "refused": True}, seen
+    # 另一条通道**没有**翻掉主线程这一轮的类型 ⇒ 本轮的声明仍然成立
+    assert fc.round_origin() == fc.ROUND_FLUTE
+    assert fc.declare_closure(
+        target=PEER, closure_type="deliver", body="牧笛的", conversation_id="c-f"
+    )["closure_type"] == "deliver"
+
+
+def test_begin_human_round_never_downgrades_a_flute_round():
+    """④″ 回合边界只认一个信号源：牧笛回合里调「非牧笛回合开始」= 空操作。
+
+    网关管线与执行内核都**无条件**调它（判据只有一份，调用方不各自判一遍）——
+    这条性质是那两个调用点安全的前提：牧笛入站进管线时不能被降级成「人类回合」
+    （否则本轮的声明被误拒、未闭合面也跟着错）。
+    """
+    fc.begin_round(peer=PEER, conversation_id="conv-1")
+    fc.declare_closure(
+        target=PEER, closure_type="deliver", body="交付", conversation_id="conv-1"
+    )
+    fc.begin_human_round()
+    assert fc.round_origin() == fc.ROUND_FLUTE, "牧笛回合被降级成人类回合了"
+    assert len(fc.pending_declarations()) == 1, "牧笛回合的声明状态被清掉了"
+
+
+def test_the_round_kind_survives_the_cross_thread_handoff():
+    """④′ 归属随上下文交接（``_run_async`` 的 ``copy_context()``）。
+
+    执行线程读到的是**本回合**的值：牧笛回合的上下文交到执行线程仍判「有写者」，
+    人类回合的上下文交过去仍判「没有写者」—— 两条都不串号。
+    """
+    def _worker(ctx: contextvars.Context) -> dict:
+        out: dict = {}
+        out["origin"] = ctx.run(fc.round_origin)
+        try:
+            ctx.run(lambda: fc.declare_closure(
+                target=PEER, closure_type="deliver", body="交付", conversation_id="conv-1"
+            ))
+            out["refused"] = False
+        except fc.RoundRefusal:
+            out["refused"] = True
+        return out
+
+    def _run_in_thread(ctx: contextvars.Context) -> dict:
+        box: dict = {}
+
+        def _target() -> None:
+            box.update(_worker(ctx))
+
+        t = threading.Thread(target=_target)
+        t.start()
+        t.join()
+        return box
+
+    fc.begin_round(peer=PEER, conversation_id="conv-1")
+    flute_ctx = contextvars.copy_context()
+    fc.reset_state()
+    fc.begin_human_round()
+    human_ctx = contextvars.copy_context()
+
+    assert _run_in_thread(flute_ctx) == {"origin": fc.ROUND_FLUTE, "refused": False}
+    assert _run_in_thread(human_ctx) == {"origin": fc.ROUND_HUMAN, "refused": True}

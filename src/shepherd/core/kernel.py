@@ -59,6 +59,8 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
+from shepherd import flute_closure
+
 logger = logging.getLogger(__name__)
 
 
@@ -425,6 +427,16 @@ async def run_execution(
     ``status=failed``。取消（``CancelledError``）同样走这一行。
     """
     started = time.monotonic()
+    # 🔴 回合边界 · 投递归属（卡片 TASK-0021）：内核跑的每一轮**都不是**
+    #    牧笛入站开启的回合（三类触发里没有 A2A 入站这一条 —— 牧笛回合走网关管线，
+    #    ``run_feishu._on_flute_message``）。收尾声明的有效范围 = 声明者所在回合，
+    #    写者只有牧笛回合的回合边界 ⇒ 这里如实置位「本回合没有写者」，声明由此在
+    #    **当下**被本地拒绝（而不是登记下来、永远不写 —— 那正是「声明静默消失，
+    #    模型却收到已声明成功」的成因）。
+    #    ⚠️ 这不是按身份 / 触发分叉（内核的中立性不变）：它是**回合事实的如实置位**，
+    #    且**无条件**调用 —— 牧笛回合一进这里就原样返回（将来若有 A2A 入站驱动的
+    #    内核回合，承担者先 ``flute_closure.begin_round`` 置位即可；判据只有一份）。
+    flute_closure.begin_human_round()
     assembled = assemble(spec)
     round_runner = runner or _agent_loop_runner
 

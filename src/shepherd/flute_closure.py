@@ -23,7 +23,34 @@ Design: docs/design/flute-adapter.md（本仓适配器侧实现，§3.1–§3.5�
 **挂起 / 恢复同一回合**式（回合内阻塞等 `reply`）见**后续卡**，本模块不实现。
 
 ⚠️ 状态是**进程内、回合级**的：一轮 = 一条入站消息被网关处理的那一段
-（flute 入站回调串行 ⇒ 同一进程内回合不重叠，锁只用于自保）。
+（flute 入站回调串行 ⇒ 同一进程内**牧笛**回合不重叠；跨通道见下）。
+
+## 声明的有效范围 = 声明者所在回合（投递归属的前提）
+
+收尾只有一个写者：**牧笛回合的回合边界**（``run_feishu._on_flute_message`` 的
+:func:`write_declared_closures`）。所以一条声明的有效范围**就是**声明者所在的那个回合
+—— 没有写者的回合里声明收尾，等于登记一条**永远不会被写出**的东西（旧形态的实测
+后果：人类回合里声明 → 下一回合开始 ``begin_round`` 整套 ``clear()`` ⇒ 静默失效，
+而模型当时收到的是「✅ 已声明成功」）。
+
+判据 = **本回合有没有收尾写者**，即**本回合是哪一类回合**：
+
+  · ``ROUND_FLUTE``（牧笛入站开启）⇒ 有写者 ⇒ 声明成立
+  · ``ROUND_HUMAN``（人类 / 定时 / 执行体回合开启，没有牧笛入站）⇒ 无写者 ⇒
+    **本地拒绝**并给出正确姿势（"人类回合的回合末文本**就是**回答"）
+  · 判不出（没有回合标记：不经回合边界的直接调用）⇒ 照合同族条款 ``CA`` 的
+    「判不出时不挡，但必须留痕、不得静默降级」：放行 ＋ 留痕
+
+🚫 **不得用透传 ``origin`` 判**（它答的是「这条链最初从哪开始」，会透传上游人类链
+⇒ 判身份必误伤或误放；本模块里没有任何读 ``origin`` 的代码）。
+
+🔴 **归属校验（跨通道并发）**：人类回合跑在 ``msg-worker`` 线程、牧笛回合跑在
+``flute-poll`` 线程 ⇒ **同一进程内两条通道可以并发**（实测：两条回调分属不同线程，
+各自 ``_run_async`` 起执行线程，互不等待）。回合归属因此记在 **``contextvars``**
+（工具侧 :func:`shepherd.tools.send_message.note_round_inbound`，随
+``_run_async`` 的 ``copy_context()`` 跨线程交接）—— 不是进程级全局：全局会让
+并发的另一条通道覆盖本回合的归属（把人类回合的声明当成牧笛回合的声明写出去）。
+**判据读的是本上下文的值，不是「最后一次写入的值」。**
 
 ## 会话维度（F7 · 照 Hermes v4.7 已修形态）
 
@@ -64,6 +91,28 @@ DIRECT_SEND_TYPES: tuple[str, ...] = ("deliver", "done", "answer")
 #: 对端**欠回话**的入站类型（= 本方这一轮**欠一条收尾**）· Types that open a round.
 #: 与 ``tools/send_message._REQUIRED_REPLY_TYPES`` 同口径：这些类型进来 = 对端在等我们。
 ROUND_OPENING_TYPES: tuple[str, ...] = ("task", "request", "feedback", "reply")
+
+#: 回合类型 · Round kinds（**唯一一处** —— 置位方与判据方都从这里取）。
+#:
+#: 判的**不是**「谁在说话」，而是「**本回合有没有收尾写者**」：
+#:   · :data:`ROUND_FLUTE` —— 牧笛入站开启的回合；写者 = 回合边界（本模块）
+#:   · :data:`ROUND_HUMAN` —— 人类 / 定时 / 执行体回合开启的回合；**没有写者**
+#:     （回合末文本就是回答）⇒ 声明本地拒
+#: 取值经 ``tools/send_message.note_round_inbound(origin=…)`` 落进**回合上下文**；
+#: 判不出（没有回合标记）⇒ 空串，口径见 :func:`declare_closure`。
+ROUND_FLUTE: str = "flute"
+ROUND_HUMAN: str = "human"
+
+
+class RoundRefusal(ValueError):
+    """收尾声明被拒：**本回合不是牧笛回合**（没有收尾写者）· Not a flute round.
+
+    与「参数不是收尾类型 / 目标正文为空」分开成两个错误，是因为**救法不同**：
+    那些是**这一条调用**写错了（改参数再发即可），这一条是**这个回合**没有写者
+    （换一个回合才成立）。工具层据此把**不同的正确姿势**还给模型 —— 静默忽略会让
+    模型以为已经声明成功（那正是本卡要治的失败形态）。
+    """
+
 
 # ══════════════════════════════════════════════════════════════════════
 # 状态 · Round-scoped + cross-round state
@@ -123,7 +172,7 @@ def _label(key: tuple) -> str:
 # ── 回合边界 · Round boundary ─────────────────────────────────────────
 
 def begin_round(peer: str = "", conversation_id: str = "") -> None:
-    """回合开始：清掉**回合级**状态 ＋ 置位本轮入站归属 · Start a round.
+    """**牧笛回合**开始：清掉**回合级**状态 ＋ 置位本轮入站归属 · Start a flute round.
 
     位置必须在**模型开始干活之前**（网关在 ``process()`` 之前调用）：
     上一轮崩在半路时留下的声明绝不该被本轮当成自己的 —— 那是「张冠李戴地
@@ -134,28 +183,84 @@ def begin_round(peer: str = "", conversation_id: str = "") -> None:
 
     Args:
         peer: 本轮入站的对端（``agent_id`` / ``display_name`` / ``dm:…``）；
-            空 ⇒ 本轮不是牧笛入站（人类回合），出站退回按对端的兜底表。
+            空 ⇒ 对端未知（会话表退回按对端的兜底槽 —— 出站仍**知道**自己在牧笛
+            回合里，因为它由本函数置位）。
         conversation_id: 本轮入站携带的会话号（``conv-…``）—— F7：它让出站**知道**
             本回合在答哪一路会话（Hermes v4.7 §① 的会话键维度）。
     """
+    _start_round(ROUND_FLUTE, peer=peer, conversation_id=conversation_id)
+
+
+def begin_human_round() -> None:
+    """**非牧笛回合**开始（人类 / 定时 / 执行体）：清掉回合级状态 ＋ 标「没有写者」.
+
+    位置 = 网关的**回合边界**（``gateway/core.py::_run_processing_pipeline``，
+    每条入站进管线时）与**执行内核**的回合边界（``core/kernel.py::run_execution``，
+    时钟驱动的定时 / 执行体）—— 也就是「本回合不是由牧笛入站开启的」这件事**已知**
+    的两个地方。两处都是**无条件**调用（不各自判一遍 —— 判据只在本模块里有一份）。
+
+    🔴 **本回合已经是牧笛回合 ⇒ 空操作**（不降级、不清状态）：入站**由牧笛入站
+    开启**时，网关管线正是跑在那一轮的上下文里（``_run_async`` 的 ``copy_context()``
+    把归属交接了过来）—— 此时若把类型改成「人类」，就是**覆盖**本轮的判定
+    （收尾声明会被误拒、未闭合面也会跟着错）。判「谁在跑」的地方只看一个信号源。
+
+    为什么必须显式置位：收尾声明的有效范围 = 声明者所在回合（见模块文档头）。
+    人类回合里声明收尾**没有写者** —— 旧形态下它会被登记下来、然后在下一个回合
+    开始处被静默清掉（模型当时收到的是「已声明成功」）。本函数把「这个回合没有
+    写者」变成**明确的事实**，声明因此能在**当下**被本地拒绝并给出正确姿势。
+    """
+    if round_origin() == ROUND_FLUTE:
+        return  # 牧笛回合的判定归牧笛边界（本函数不覆盖）
+    _start_round(ROUND_HUMAN, peer="", conversation_id="")
+
+
+def _start_round(origin: str, *, peer: str, conversation_id: str) -> None:
+    """回合开始的共同部分（两类回合只差 ``origin`` 与入站归属）· Shared round start."""
+    _warn_if_dropping_declarations(origin)
     with _LOCK:
         _declarations.clear()
         _round_open.clear()
         _written.clear()
     _reset_tool_refusal_streaks()
-    _bind_round_inbound(peer, conversation_id)
+    _bind_round_inbound(peer, conversation_id, origin)
 
 
-def _bind_round_inbound(peer: str, conversation_id: str) -> None:
-    """把本轮入站归属交给工具层（唯一持有者）· Bind the round's inbound to the tool side.
+def _warn_if_dropping_declarations(origin: str) -> None:
+    """清回合级状态前：**非空**的声明表要留一条**警告级痕** · Loud, never silent.
+
+    「静默 clear」是本卡的病灶之一：一条声明登记在**没有写者**的回合里（或牧笛
+    回合崩在半路），下一个回合边界把它清掉 —— 旧形态**一行日志都没有**，事后无从
+    定位（模型当时还收到了「已声明成功」）。
+
+    这里不改变行为（回合级状态本来就该清），只把**事实**说出来：哪一条声明、
+    写到哪、被哪个回合类型清掉的。
+    """
+    with _LOCK:
+        dropped = [dict(rec) for rec in _declarations.values()]
+    for rec in dropped:
+        print(
+            f"[flute-closure] ⚠️ 回合开始丢弃了一条**没写出的**收尾声明 "
+            f"type={rec['closure_type']} → {rec['target']} "
+            f"conv={rec['conversation_id'] or '-'} msg_id={rec['msg_id']} "
+            f"（声明只在牧笛回合内成立：本回合 origin={origin or 'unknown'} "
+            f"⇒ 没有收尾写者；声明必须落在牧笛入站开启的那个回合里）",
+            flush=True,
+        )
+
+
+def _bind_round_inbound(peer: str, conversation_id: str, origin: str) -> None:
+    """把本轮入站归属（含**回合类型**）交给工具层（唯一持有者）· Bind the round.
 
     懒导入避免 tools ↔ 本模块的导入环（同 :func:`conversation_for`）。绑定失败
-    **不影响回合开始**（最坏是出站退回兜底表 —— 那正是 F7 之前的形态，不新造故障）。
+    **不影响回合开始**（最坏是出站退回兜底表、声明闸判成「判不出」——留痕放行，
+    不新造故障）。
     """
     try:
         from shepherd.tools.send_message import note_round_inbound
 
-        note_round_inbound(_clean(peer), _clean(conversation_id))
+        note_round_inbound(
+            _clean(peer), _clean(conversation_id), origin=_clean(origin)
+        )
     except Exception:  # noqa: BLE001 - 归属没置上位也要让回合起得来
         pass
 
@@ -273,6 +378,21 @@ def conversation_for(target: str) -> str:
         return ""
 
 
+def round_origin() -> str:
+    """本回合的**类型**（``flute`` / ``human`` / 空 = 判不出）· The round's kind.
+
+    🔴 **唯一真源 = 工具侧的回合上下文**（``tools/send_message.round_origin``）——
+    与 :func:`conversation_for` 同一纪律：本模块不另存一份（两份必然发散）。
+    懒导入避免 tools ↔ 本模块的导入环。
+    """
+    try:
+        from shepherd.tools.send_message import round_origin as _round_origin
+
+        return _clean(_round_origin())
+    except Exception:  # noqa: BLE001 - 读不到 ⇒ 判不出（放行 ＋ 留痕，不猜）
+        return ""
+
+
 def stable_msg_id(conversation_id: str, closure_type: str, body: str) -> str:
     """出站幂等键 —— **跨重试稳定** · Stable idempotency key for one egress.
 
@@ -306,8 +426,17 @@ def declare_closure(
         登记下来的声明记录（含派生的 :func:`stable_msg_id`）。
 
     Raises:
+        RoundRefusal: **本回合不是牧笛回合**（→ 没有收尾写者）—— 声明的有效范围
+            就是声明者所在回合（模块文档头），登记下来也永远不会被写出。
         ValueError: 目标/正文为空，或类型**不是收尾类型** —— 调用方（工具层）
             据此把**正确姿势**还给模型；静默忽略会让模型以为已经声明成功。
+
+    🔴 **判据 = 本回合有没有收尾写者**（= :func:`round_origin`，本回合的回合类型）：
+
+      · :data:`ROUND_FLUTE` ⇒ 登记（回合边界写出一次）
+      · :data:`ROUND_HUMAN` ⇒ :class:`RoundRefusal`（本地拒 ＋ 正确姿势）
+      · 空（判不出）⇒ 照同族条款 ``CA`` 的「判不出时不挡，但必须留痕」：登记
+        ＋ 一条可见留痕（**绝不静默降级**）
     """
     target = _clean(target)
     body = str(body or "")
@@ -321,6 +450,25 @@ def declare_closure(
             f"`{_clean(closure_type)}` 不是收尾类型（只有 "
             f"{' / '.join(CLOSURE_TYPES)} 可声明；`done` 是 `deliver` 的别名）。"
             "其余类型（task / request / query / feedback / reply / chat）是**动作**，仍走 send_message 直发。"
+        )
+    # ── 投递归属的前提：声明者所在回合**有没有收尾写者** ──────────────────
+    # 判据是「本回合是哪一类回合」（不是透传 origin，也不是「谁在说话」）：
+    # 只有牧笛入站开启的回合会在它的边界写出收尾（`write_declared_closures`）。
+    origin = round_origin()
+    if origin == ROUND_HUMAN:
+        raise RoundRefusal(
+            "本回合**不是牧笛回合**（人类 / 定时 / 执行体回合）—— 收尾声明只在"
+            "牧笛回合内成立：人类回合没有收尾写者，回合末文本**就是**回答，"
+            "不需要声明。等牧笛入站开启的那一轮再声明。"
+        )
+    if not origin:
+        # 判不出（不经回合边界的直接调用）—— 留痕放行（`CA` 条款同款纪律）
+        print(
+            f"[flute-closure] ⚠️ 收尾声明在**判不出回合类型**的上下文里登记了 "
+            f"type={canonical} → {target}"
+            f"（没有 flute/human 回合标记 ⇒ 只有牧笛回合的回合边界会写出它；"
+            f"请确认这条调用发生在牧笛入站开启的回合里）",
+            flush=True,
         )
     conv = _clean(conversation_id) or conversation_for(target)
     key = _state_key(target, conv)

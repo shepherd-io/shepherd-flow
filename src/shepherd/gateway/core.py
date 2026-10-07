@@ -39,6 +39,7 @@ from shepherd.gateway.delivery import (
 )
 from shepherd.gateway.markdown_compat import MarkdownCompat
 from shepherd.gateway import outbound_identity
+from shepherd import flute_closure
 from shepherd.gateway.status import StatusReporter, NullStatusReporter, get_reporter
 from shepherd.origin import set_origin, resolve_origin, build_origin_injection
 
@@ -2398,9 +2399,22 @@ class GatewayCore:
         """
         results: list[dict[str, Any]] = []
         # 本次入站真正**交付过**的唤醒（卡片 TASK-0011）：结论④「是否需经验归档」
-        # 要等记忆闸门跑完才判得出来，那时要按现场 id 反查回注记录补写 ⇒ 先收集。
+        # 要等记忆闸门跑完才判得出来，那时要按现场 id 反查回注记录再补写 ⇒ 先收集。
         # （定义在 try 之外，闸门在那之后才跑。）
         delivered_awakenings: list[Any] = []
+
+        # 🔴 回合边界 · 投递归属（卡片 TASK-0021）──────────────────────────
+        # 「本回合有没有收尾写者」是**回合级**的事实：写者只有牧笛回合的回合边界
+        # （``run_feishu._on_flute_message``）。牧笛入站进管线**之前**已在自己的回调里
+        # 置位（``flute_closure.begin_round``，随 ``_run_async`` 的上下文交接传进来）
+        # ⇒ 走到这里还要处理的是**其余一切入站**（飞书人类、合成接续…）：
+        # 本轮**没有写者**，如实标成非牧笛回合 —— 收尾声明由此在**当下**被本地拒绝，
+        # 而不是登记下来、等一个永远不会来的写者（那正是「声明静默消失、模型却收到
+        # 已声明成功」的成因）。回合类型随上下文传播（``contextvars``）⇒ 与并发的
+        # 另一条通道互不串号。
+        # ⚠️ **无条件**调用：牧笛回合一进这里就**原样返回**（判据在收尾模块里只有
+        #    一份，网关不自己判一遍 —— 否则就是「每处各写一套判据」）。
+        flute_closure.begin_human_round()
 
         # Set chat context on reporter (for Feishu tool progress)
         if hasattr(self.reporter, 'set_chat_id'):

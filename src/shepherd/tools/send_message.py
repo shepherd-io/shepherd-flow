@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from .tool_policy import CLASS_DISPATCH, RISK_RISKY_WRITE, declare
 
+import contextvars
 import json
 import os
 import time
@@ -362,10 +363,41 @@ _REQUIRED_REPLY_TYPES: dict[str, tuple[str, ...]] = {
 # 键空间只有一处实现（``flute_target``：``state_key`` / ``conversation_key`` / 
 # ``looks_like_conversation_id``）—— 本模块不另造第二套。
 
-#: 本回合正在处理的入站的**对端**（规范键）/ 它所属的**会话**（``conv-…``）。
-#: 一个回合 = 一条入站消息 ⇒ 这两个值成对置位、成对清空（见 :func:`note_round_inbound`）。
-_round_peer: str = ""
-_round_conversation: str = ""
+#: 本回合正在处理的入站的**对端**（规范键）/ 它所属的**会话**（``conv-…``）/ 它
+#: 是**哪一类回合**。一个回合 = 一条入站消息 ⇒ 三个值成对置位、成对清空
+#: （见 :func:`note_round_inbound`）。
+#:
+#: 🔴 **``contextvars``，不是进程级全局**（归属校验 · 卡片 TASK-0021）：
+#:    人类回合跑在 ``msg-worker`` 线程、牧笛回合跑在 ``flute-poll`` 线程，两者各自
+#:    ``_run_async`` 起执行线程 ⇒ **同一进程内两条通道可以并发**（实测：两条回调
+#:    分属不同线程，互不等待）。回合归属若记在进程级全局，并发的那条通道会把它
+#:    覆盖掉 ⇒ 「本轮在答哪一路 / 是牧笛还是人类」张冠李戴（收尾落到别人的会话上、
+#:    或把人类回合的声明当成牧笛回合的声明写出去）。⇒ 与
+#:    ``security/self_guard.set_session`` 同一处置：值随线程 / 任务传播
+#:    （``run_feishu._run_async`` 的 ``copy_context()`` 完成跨线程交接），
+#:    回合之间、通道之间互不串号。
+_round_peer: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "shepherd_flute_round_peer", default=""
+)
+_round_conversation: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "shepherd_flute_round_conversation", default=""
+)
+#: 本回合的**类型**（投递归属 · 声明制）· Kind of the current round.
+#:
+#:   ``"flute"``（= ``flute_closure.ROUND_FLUTE``）—— 牧笛入站开启的回合：
+#:       回合边界有**收尾写者**（``run_feishu._on_flute_message`` 的回合结算）
+#:   ``"human"``（= ``flute_closure.ROUND_HUMAN``）—— 人类（或其它非牧笛入站，
+#:       含时钟驱动的定时 / 执行体回合）开启的回合：**没有写者**，回合末文本就是回答
+#:       ⇒ 收尾声明在本回合无处可写（工具层**本地拒绝**）
+#:   ``""``      —— **判不出**（没有回合标记：不经回合边界的直接调用 / 单测）：
+#:       口径照真源 clause ``CA`` 的「判不出时不挡、但必须留痕」—— 放行 ＋ 留痕
+#:
+#: 唯一置位者 = ``flute_closure.begin_round``（牧笛回合）/ ``begin_human_round``
+#: （其余一切回合，由网关管线与执行内核在回合边界调）；唯一清除者 =
+#: ``flute_closure.finalize_round`` → :func:`end_round`。
+_round_origin: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "shepherd_flute_round_origin", default=""
+)
 
 #: story 锚点 · 按**会话**索引（``(规范对端键, 会话号) → story_id``）—— 首选；
 #: `_pending_story_id` 是会话未知时的兜底。
@@ -384,12 +416,14 @@ def _self_agent_id() -> str:
     return f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}"
 
 
-def note_round_inbound(peer: str, conversation_id: str = "") -> None:
-    """置位**本回合**的入站归属（对端 ＋ 会话）· Bind the round's inbound attribution.
+def note_round_inbound(
+    peer: str, conversation_id: str = "", *, origin: str = ""
+) -> None:
+    """置位**本回合**的入站归属（对端 ＋ 会话 ＋ 回合类型）· Bind the round's inbound.
 
-    位置 = 回合开始（``flute_closure.begin_round``，网关在 ``process()`` **之前**调）。
-    与回合级状态同一生命周期：**每个回合开始时重新置位** ⇒ 上一轮崩在半路留下的
-    归属绝不会被本轮当成自己的（判据同 ``begin_round`` 的注释）。
+    位置 = 回合开始（``flute_closure.begin_round`` / ``begin_human_round``，网关与
+    执行内核在开工**之前**调）。与回合级状态同一生命周期：**每个回合开始时重新置位**
+    ⇒ 上一轮崩在半路留下的归属绝不会被本轮当成自己的（判据同 ``begin_round`` 的注释）。
 
     🔴 这就是 Hermes v4.7 §①「会话键带 conversation_id」在本仓的落点：出站侧
     由此**知道**本回合在答哪一路会话，而不必从「最后一条入站」里猜 —— 后者正是
@@ -398,18 +432,33 @@ def note_round_inbound(peer: str, conversation_id: str = "") -> None:
     Args:
         peer: 入站的发送方（``agent_id`` / ``display_name`` / ``dm:…``）。
         conversation_id: 入站携带的会话号（非 ``conv-…`` 形状 ⇒ 视作未知）。
+        origin: 本回合的**类型**（``flute_closure.ROUND_FLUTE`` / ``ROUND_HUMAN``）；
+            缺省空串 = **判不出**（不经回合边界的直接调用）。回合类型**不由本函数
+            推断** —— 对端为空 ≠ 人类回合（牧笛帧缺 sender 时对端也是空的，但那条
+            回合仍由牧笛边界开启）；由**回合边界**（唯一知道自己是哪条通道的地方）
+            如实传入，判据处只读、不猜。
     """
-    global _round_peer, _round_conversation
     peer_key, conv = flute_target.state_key(peer, conversation_id, self_agent_id=_self_agent_id())
-    _round_peer = peer_key
-    _round_conversation = conv
+    _round_peer.set(peer_key)
+    _round_conversation.set(conv)
+    _round_origin.set(str(origin or "").strip())
 
 
 def end_round() -> None:
     """清掉本回合的入站归属（回合结束）· Clear the round's inbound attribution."""
-    global _round_peer, _round_conversation
-    _round_peer = ""
-    _round_conversation = ""
+    _round_peer.set("")
+    _round_conversation.set("")
+    _round_origin.set("")
+
+
+def round_origin() -> str:
+    """本回合的**类型**（``flute`` / ``human`` / 空 = 判不出）· The round's kind.
+
+    🔴 这是「本回合有没有收尾写者」的**唯一读口**（``flute_closure`` 的声明闸读它，
+    不另存一份）—— 读到的是**本线程 / 本任务**上下文的那个值，不是别的回合的值。
+    """
+    return _round_origin.get() or ""
+
 
 
 def round_conversation_for(peer: str) -> str:
@@ -418,9 +467,19 @@ def round_conversation_for(peer: str) -> str:
     判据 = 规范键相等（不拿原始写法比 —— 见 ``flute_target`` 文档头）。
     """
     peer_key = flute_target.canonical_target(peer, self_agent_id=_self_agent_id())
-    if peer_key and peer_key == _round_peer:
-        return _round_conversation
+    round_peer = _round_peer.get()
+    if peer_key and peer_key == round_peer:
+        return _round_conversation.get()
     return ""
+
+
+def round_conversation() -> str:
+    """本回合的会话号（判不出 / 非牧笛回合 ⇒ 空串）· Current round's conversation id.
+
+    🔴 **归属校验用**（卡片 TASK-0021）：并发的另一条通道**不会**把自己的会话
+    写进本上下文 —— 读到的是本回合的那一个。
+    """
+    return _round_conversation.get() or ""
 
 
 def active_conversation(target: str, *, conversation_id: str = "") -> str:
