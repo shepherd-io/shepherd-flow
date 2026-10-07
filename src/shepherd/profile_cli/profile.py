@@ -125,6 +125,18 @@ def _cmd_create(args) -> int:
     }
     merged.setdefault("model", {})
     merged["model"]["default"] = model
+
+    # API Key 的**环境变量引用**（只写名字，不写值）。显式写入，让「安装器往
+    # shared.env 写的占位键名」与「profile 声明的引用」**同源** —— 用户填完值即可
+    # 用，不会出现「装完模型调用失败却不知缺什么」：
+    #   · 运行期兜底就是 SHEPHERD_API_KEY（src/shepherd/core/llm.py：
+    #     `os.environ.get(api_key_env, "SHEPHERD_API_KEY")`）
+    #   · 安装器 config 阶段往 shared.env 写的键名**也正是** SHEPHERD_API_KEY
+    #     （scripts/install.sh，键名从内置 provider 注册表推导）
+    # 不做「--model → provider → 键名」的映射表：P0 只要这一个同名默认（见
+    # docs/design/configuration.md §7.1「一条命令产出全套材料」）。
+    merged["model"].setdefault("api_key_env", "SHEPHERD_API_KEY")
+
     merged.setdefault("deployment", {})
     merged["deployment"]["gateway_mode"] = gateway_mode
 
