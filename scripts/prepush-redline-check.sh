@@ -31,6 +31,8 @@
 #   · 占位符白名单（形如 oc_xxxxxxxx 的示例值不算红线）
 # [私有层] 外置文件，**不进仓库**。放项目/团队特定信息：
 #   · 内部文档编号引用、内部任务编号、团队实例名、内部部署路径前缀、内部验证用语
+#   · 中文名/中文代号**必须补「右侧接续字排除」**：中文无词边界，裸子串会撞普通词
+#     （形态 `<名字>($|[^<接续字表>])`；模板见 scripts/redline-patterns.example 示例 3b）
 #   · 路径: 环境变量 REDLINE_PRIVATE_PATTERNS
 #          （默认 <脚本目录>/redline-private.patterns）
 #   · 追加而非替换: 私有层叠加在通用层之上，配置不会削弱通用层
@@ -251,17 +253,28 @@ run_selftest() {
   printf '%s\n' \
     '示例文档编号 design-[a-z]+-v[0-9]+\.[0-9]+' \
     '@示例引用模式 docref-[0-9]{3}' \
-    '示例内部代号 acme-internal-codename' > "$TMPD/priv.patterns"
+    '示例内部代号 acme-internal-codename' \
+    '示例中文名 甲乙($|[^丙丁戊])' > "$TMPD/priv.patterns"
   load_patterns_file "$TMPD/priv.patterns" 1
-  if [ "${#PRIV_PATS[@]}" -eq 3 ] && [ "${#BLAME_PATS[@]}" -eq 1 ]; then
-    ok "私有词表解析: 3 条模式 / 1 条 @ 归属判定"
+  if [ "${#PRIV_PATS[@]}" -eq 4 ] && [ "${#BLAME_PATS[@]}" -eq 1 ]; then
+    ok "私有词表解析: 4 条模式 / 1 条 @ 归属判定"
   else
     bad "私有词表解析异常: ${#PRIV_PATS[@]} 条模式 / ${#BLAME_PATS[@]} 条归属判定"
   fi
   pp() { if printf '%s' "$2" | grep -qE "$3"; then ok "$1"; else bad "$1"; fi; }
+  pn() { if printf '%s' "$2" | grep -qE "$3"; then bad "$1"; else ok "$1"; fi; }
   pp '私有层命中: 文档编号样式'        '引用 design-alpha-v1.2 第2节' 'design-[a-z]+-v[0-9]+\.[0-9]+'   # redline-ignore
   pp '私有层命中: 内部代号'            '由 acme-internal-codename 提供' 'acme-internal-codename'
   pp '私有层命中: @ 条目（供归属判定）' '见 docref-123' 'docref-[0-9]{3}'
+
+  # ── 中文名「右侧接续字排除」形态（示例 3b 的正 / 负样本） ──
+  # 中文名无词边界 ⇒ 裸子串误报；修法是名字右侧加接续字排除（改 pattern 本身，不是白名单）
+  local CN='甲乙($|[^丙丁戊])'
+  pp '接续字排除: 后接标点 -> 仍命中'      '见 甲乙，第二节' "$CN"
+  pp '接续字排除: 后接其它汉字 -> 仍命中'  '请甲乙看一下'    "$CN"
+  pp '接续字排除: 行尾名字 -> 仍命中'      '这一步交给甲乙'  "$CN"
+  pn '接续字排除: 名字后紧跟接续字 -> 放过（普通词形态）'   '老甲乙丙丁' "$CN"
+  pn '接续字排除: 名字恰好是普通词前两字 -> 放过'           '甲乙丙的报告' "$CN"
 
   # ── 分层正确性: 私有样本不得被通用层命中 ──
   local gl=0 f
@@ -365,7 +378,7 @@ run_selftest() {
 
   rm -rf "$TMPD"
   if [ "$SF" -eq 0 ]; then
-    echo "=== 自测通过: 共 ${T_OK} 项（通用层样本 / 私有层样本 / 分层正确性 / 豁免 / 模板 / 工作区范围）==="
+    echo "=== 自测通过: 共 ${T_OK} 项（通用层样本 / 私有层样本 / 中文名接续字排除 / 分层正确性 / 豁免 / 模板 / 工作区范围）==="
     return 0
   fi
   echo "=== 自测失败: ${T_BAD} 项不达标（通过 ${T_OK} 项），词表或范围逻辑不达标，禁止用于判定 ==="
