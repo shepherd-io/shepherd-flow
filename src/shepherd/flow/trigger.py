@@ -421,7 +421,32 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
     )
     # 留痕（**登记即留证**）：写库与留痕分两步，留痕失败不影响创建
     # （``claim_owner`` 内部对失败只记 ERROR —— 审计层坏了不让业务停摆）。
-    story_owner.claim_owner(story.id, agent=new_owner, actor=actor)
+    #
+    # 🔴 ``create`` 留痕（卡片 t_xxxxxxxx F1①）：入站 ``request`` 物化出来的 Story
+    #    此前只有 ``claim`` 行、**没有 create 行**（有 create 行的只有工具层闸，
+    #    且 ``story_id`` 是空串 ⇒ 创建留痕与 Story 关联不上）。这里补**同口径**的
+    #    一条 —— 带上真 ``story_id``，归属记在**本体**（创建权归本体；记在分身名下
+    #    会与 ``may_create_story`` 在同表里形成两套口径）。
+    #    只挂 ``flute-request``（入站物化）：工具层（``agent-tool``）的创建已由
+    #    ``may_create_story`` 自己留痕，重复记会变成「一行一件事写两行」。
+    if (t.source_type or "").strip() == SOURCE_FLUTE_REQUEST:
+        story_owner.record_creation(
+            story.id,
+            host=new_owner or actor.host,
+            channel=actor.channel,
+            source_type=t.source_type or "",
+        )
+    #
+    # 🔴 登记以**本体名义**执行（卡片 t_xxxxxxxx F2）：本函数是**机械落库原语**
+    #    （替本体把上游需求物化成边界）⇒ 登记的所有者就是本体；而 ``claim_owner``
+    #    现在会拒绝**分身**作为发起方（分身不得担任所有者）。这里显式构造本体形态的
+    #    动作方（``by=""``），不把「框架替本体登记」记成「某个分身在登记」。
+    story_owner.claim_owner(
+        story.id, agent=new_owner,
+        actor=story_owner.Actor(
+            host=new_owner or actor.host, by="", channel=actor.channel,
+        ),
+    )
 
     # ④ 阶段 2：flow 绑定（可能延后 —— 取决于匹配结果）
     candidates = resolve_flow_candidates(

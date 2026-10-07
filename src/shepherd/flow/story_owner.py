@@ -56,6 +56,7 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from . import db as _db
@@ -342,6 +343,32 @@ REASON_TRANSFER_TARGET_INCARNATION = (
     "转让对象必须是本体 · target must be a host: 分身不得担任所有者"
     "（设计 §L2.5 约束 ③）"
 )
+REASON_CLAIM_INCARNATION = (
+    "分身不得担任所有者 · incarnation may not own: 所有权登记只接受「本体」形态 ——"
+    "发起方是分身时不登记（设计 §L2.5 约束 ③）"
+)
+
+# ── 待收口队列（F1② · 卡片 t_xxxxxxxx）· Owner closure queue ──────────────
+# 病：入站 ``request`` 物化出来的 Story（``source_type=flute-request``）是一条
+# **只有本体能收口**的一次性 Story —— 「执行型具现」既无权推进它、也不该终结它
+# （``db.auto_archive_reason``：未登记归属 ⇒ 不归档）⇒ 分身被拒后它**永久 open**
+# （实证：``story-cb642eb8`` >13 小时、``story-f9b9eb65`` 同）。
+#
+# ⇒ 处置分两步，都是机械的：
+#   ① **拒后转待收口队列**（:func:`mark_awaiting_closure`）—— 有人想推进、
+#      被拒了 ⇒ 记一条「待本体收口」（幂等：同一条 Story 只记一次）
+#   ② **超时自动归档**（:func:`expire_awaiting_closure`）—— 待收口超过
+#      :data:`AWAIT_CLOSURE_HOURS` 仍无人收口 ⇒ 框架归档（不留永久 open）
+#
+# 队列**不新造存储**：它就是 ``story_owner_log`` 里**未了结**的 ``await_closure``
+# 行（了结 = 其后有 ``allowed=1`` 的 ``dispatch`` 行，或已被 ``expire``）。
+# 「归档」是 ``flow.db`` 的现成出口（``archive_story``，可 reopen）—— 不发明生命周期。
+AWAIT_CLOSURE_HOURS = 12
+
+#: 拒后转「待本体收口」（留痕动作）
+ACTION_AWAIT = "await_closure"
+#: 待收口超时 ⇒ 归档（留痕动作）
+ACTION_EXPIRE = "expire"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -483,6 +510,24 @@ def claim_owner(story_id: str, *, agent: str = "", actor: Optional[Actor] = None
         return OWNER_UNKNOWN
     act = actor or current_actor()
     candidate = (agent or "").strip() or act.host
+    # 🔴 判据一（卡片 t_xxxxxxxx F2）：**发起方自己**不得是分身 ——
+    #    此前只看「传入的候选字符串」是不是本体形态，不看调用方 ⇒ 分身能完成
+    #    登记并留下 ``allowed=1`` 的痕迹（``story_owner_log`` id 192/194，
+    #    ``actor_by=牧羊人·37号``），与模块自述（本文件 ``:11``、``:467-471``）
+    #    「分身不得担任所有者」**字面冲突**，也削弱「拒绝必须可发现」的可读性。
+    #    与 :func:`may_create_story` 同款形态：留痕 + 日志 + 返回未登记，
+    #    **一行状态都不改**（拒绝的语义 = 什么都没发生）。
+    if owner_model_enabled(act.host) and act.is_incarnation:
+        _record(
+            story_id=sid, action=ACTION_CLAIM, actor=act,
+            new_owner=(candidate or ""), prev_owner="", trigger=act.channel,
+            allowed=False, reason=REASON_CLAIM_INCARNATION,
+        )
+        logger.warning(
+            "story_owner: 拒登所有者（发起方是分身 by=%s host=%s story=%s）· "
+            "incarnation may not own", act.by, act.host or "-", sid,
+        )
+        return OWNER_UNKNOWN
     normalized = normalize_owner(candidate)
     if not normalized:
         _record(
@@ -504,6 +549,44 @@ def claim_owner(story_id: str, *, agent: str = "", actor: Optional[Actor] = None
         prev_owner="", new_owner=normalized, trigger=act.channel, allowed=True,
     )
     return normalized
+
+
+def record_creation(
+    story_id: str,
+    *,
+    host: str = "",
+    channel: str = "",
+    source_type: str = "",
+) -> None:
+    """入站物化路径的 ``create`` 留痕（**带 story_id**）· Materialised-creation trace.
+
+    卡片 t_xxxxxxxx F1① —— 入站 ``request`` 物化出来的 Story 此前**只有 ``claim``
+    行、没有 ``create`` 行**（有 ``create`` 行的只有工具层闸，且 ``story_id`` 是
+    **空串** ⇒ 创建留痕与 Story 关联不上，验收时「这条 Story 是谁建的」查不到）。
+
+    口径与工具层（``may_create_story``）**同款**：
+
+      - ``action='create'`` ＋ ``allowed=1`` ⇒ **本体**发起（``actor_by`` 恒为空）
+      - 「这次创建从哪来」写进 ``reason``（物化来源），不另立列
+
+    归属为什么记在 ``host`` 而不是**当时的在跑身份**：入站这条路径是**框架替本体
+    把上游需求物化成边界**（``flow/trigger.py`` 的机械落库原语），创建权属于本体 ——
+    记在分身名下会与 ``may_create_story``（分身无创建权）在同一张表里形成两套口径。
+
+    ⚠️ 留痕失败**不改变任何状态**（``_record`` 自己只记 ERROR，绝不抛出）。
+    """
+    sid = (story_id or "").strip()
+    if not sid:
+        return
+    actor = Actor(host=normalize_owner(host), by="", channel=(channel or ""))
+    _record(
+        story_id=sid, action=ACTION_CREATE, actor=actor,
+        trigger=actor.channel, allowed=True,
+        reason=(
+            f"入站物化 · materialised by framework（source={source_type or '-'}："
+            "上游需求落成边界，创建权归本体）"
+        ),
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -580,6 +663,8 @@ def may_dispatch(story: Any, actor: Optional[Actor] = None, *, record: bool = Tr
                 story_id=sid, action=ACTION_DISPATCH, actor=act, prev_owner=owner,
                 trigger=act.channel, allowed=False, reason=REASON_DISPATCH_INCARNATION,
             )
+            # F1② · 拒后转待收口队列：分身推不动它 ⇒ 它需要**所有者**回来收口
+            mark_awaiting_closure(sid, actor=act)
         logger.warning(
             "story_owner: 拒派发（分身 by=%s story=%s）· incarnation may not dispatch",
             act.by, sid or "-",
@@ -594,6 +679,8 @@ def may_dispatch(story: Any, actor: Optional[Actor] = None, *, record: bool = Tr
                 story_id=sid, action=ACTION_DISPATCH, actor=act, prev_owner=owner,
                 trigger=act.channel, allowed=False, reason=REASON_DISPATCH_NOT_OWNER,
             )
+            # F1② · 同上：有人想推进它却没推成 ⇒ 转给它的所有者
+            mark_awaiting_closure(sid, actor=act)
         logger.warning(
             "story_owner: 拒派发（非所有者 actor=%s owner=%s story=%s）",
             act.host, owner, sid or "-",
@@ -608,6 +695,205 @@ def may_dispatch(story: Any, actor: Optional[Actor] = None, *, record: bool = Tr
             trigger=act.channel, allowed=True, reason="所有者调度 · owner dispatches",
         )
     return _allow(ACTION_DISPATCH, story_id=sid, owner=owner, actor=act.label)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ②b 待收口队列 · Owner closure queue（F1② · 卡片 t_xxxxxxxx）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 「被拒的 Story 必须有归宿」—— 见文件顶部 ``ACTION_AWAIT`` 那一段的完整缘由。
+# 这一段只有两个动作，都是机械的：
+#   ① :func:`mark_awaiting_closure`  拒后转队列（幂等）
+#   ② :func:`expire_awaiting_closure` 超时归档（不留永久 open）
+# 队列 = ``story_owner_log`` 里**未了结**的 ``await_closure`` 行 —— 不新造存储。
+# 「了结」的定义（机械）：其后有 ``allowed=1`` 的 ``dispatch`` 行（本体回来推进过），
+# 或已被 ``expire`` 结算。
+
+def _awaiting_rows(owner: str = "", story_id: str = "") -> list[dict]:
+    """未了结的「待收口」行（**唯一实现点** —— 判重与列举共用同一份 SQL）。
+
+    「未了结」＝ 该 Story 最新一条 ``await_closure`` 之后**没有** ``allowed=1`` 的
+    ``dispatch``（本体回来推进过）、也没有 ``expire``（已被结算）。
+    """
+    params: list[Any] = [ACTION_AWAIT, ACTION_AWAIT, ACTION_DISPATCH, ACTION_EXPIRE]
+    sql = (
+        "SELECT a.story_id AS story_id, a.id AS await_id, "
+        "       a.created_at AS await_at, a.new_owner AS queue_owner "
+        "FROM story_owner_log a "
+        "WHERE a.action = ? AND a.story_id <> '' "
+        "  AND a.id = (SELECT MAX(x.id) FROM story_owner_log x "
+        "               WHERE x.story_id = a.story_id AND x.action = ?) "
+        "  AND NOT EXISTS (SELECT 1 FROM story_owner_log r "
+        "                   WHERE r.story_id = a.story_id AND r.id > a.id "
+        "                     AND ((r.action = ? AND r.allowed = 1) OR r.action = ?)) "
+    )
+    if story_id:
+        sql += " AND a.story_id = ? "
+        params.append(story_id)
+    if owner:
+        sql += " AND a.new_owner = ? "
+        params.append(owner)
+    sql += " ORDER BY a.id"
+    conn = _connect()
+    try:
+        return [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
+    finally:
+        conn.close()
+
+
+def awaiting_closure(*, owner: str = "") -> list[dict]:
+    """待收口队列（**未了结**的）· The owner closure queue（只读，诊断 / 验收用）。
+
+    Args:
+        owner: 只看**这个本体**名下排队的那几条；空 = 全库（诊断用）。
+
+    Returns:
+        每行 ``{story_id, await_id, await_at, queue_owner}``（按入队顺序）。
+        读库失败 ⇒ ``[]``（可发现的缺失：记 WARNING 不抛）。
+    """
+    try:
+        return _awaiting_rows(owner=owner)
+    except Exception as exc:  # noqa: BLE001 - 队列读不到不得拖垮调用方
+        logger.warning("story_owner: 待收口队列读取失败（owner=%s）: %s", owner or "-", exc)
+        return []
+
+
+def mark_awaiting_closure(
+    story_id: str,
+    *,
+    actor: Optional[Actor] = None,
+    reason: str = "",
+) -> bool:
+    """拒后转「待本体收口」队列（**幂等**）· Park a refused Story for its owner.
+
+    调用点：:func:`may_dispatch` 的**拒绝**分支 —— 「有人想推进这条 Story，
+    被拒了」正是「它需要所有者回来收口」的确证（卡片 t_xxxxxxxx F1②；实证：
+    ``story_owner_log`` id 195-199 五连拒之后那条 Story 无人推进、永久 open）。
+
+    幂等（机械可判）：该 Story **已有一条未了结的** ``await_closure`` 行 ⇒ 不重复写
+    ⇒ 12 秒内重试 5 次也只留一行（与 F6 的重试刹车同向）。
+
+    Args:
+        story_id: 被拒的那条 Story
+        actor: 被拒的动作方（留痕用；缺省取当前身份）
+        reason: 人类可读缘由（缺省一句统一文案）
+
+    Returns:
+        ``True`` = 本次**真的入队**（写了留痕）；``False`` = 已在队列 / 无 story_id /
+        判重失败（保守：宁可少写一行留痕，也不重复入队）。
+    """
+    sid = (story_id or "").strip()
+    if not sid:
+        return False
+    act = actor or current_actor()
+    try:
+        already = bool(_awaiting_rows(story_id=sid))
+    except Exception as exc:  # noqa: BLE001 - 判重失败 ⇒ 不入队（保守）
+        logger.warning("story_owner: 待收口判重失败（story=%s）: %s", sid, exc)
+        return False
+    if already:
+        return False
+
+    owner = owner_of(sid)
+    _record(
+        story_id=sid, action=ACTION_AWAIT, actor=act, prev_owner=owner,
+        new_owner=owner, trigger=act.channel, allowed=True,
+        reason=reason or (
+            "拒后转待收口 · awaiting owner closure：只有所有者能推进它"
+            f"（超过 {AWAIT_CLOSURE_HOURS}h 无人收口 ⇒ 框架归档）"
+        ),
+    )
+    logger.warning(
+        "story_owner: Story 转入待收口队列（story=%s owner=%s 因=%s）· "
+        "parked for owner closure", sid, owner or "-", act.label,
+    )
+    return True
+
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    """``story_owner_log.created_at``（``YYYY-MM-DD HH:MM:SS``）→ ``datetime``。"""
+    text = str(value or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text[:19], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def expire_awaiting_closure(
+    *,
+    owner: str,
+    hours: int = AWAIT_CLOSURE_HOURS,
+    now: Optional[datetime] = None,
+    actor: Optional[Actor] = None,
+) -> list[str]:
+    """待收口**超时** ⇒ 框架归档（不留永久 open）· Archive stale waiting Stories.
+
+    判据（顺序即优先级，全部机械）:
+
+      1. 只扫**这个本体**名下的队列行（``owner`` 必填 —— 不替别人的 Story 做终结）
+      2. 入队时间距 ``now`` 已 ≥ ``hours``
+      3. Story 仍存在且**未归档**
+      4. 该 Story **没有任何进度日志**（有人在做 ⇒ 不归档，宁可漏也不误伤）
+
+    🔴 「归档」走 ``flow.db`` 的**现成出口** ``archive_story``（可 reopen，不删数据）；
+    每次归档都留一条 ``expire`` 留痕 —— 「谁把它结算了、凭哪条判据」看得见。
+
+    Args:
+        owner: 队列归属的本体（空 ⇒ **不扫**，直接返回 ``[]``）
+        hours: 超时阈值（默认 :data:`AWAIT_CLOSURE_HOURS`）
+        now: 「现在」（测试注入用；缺省 ``datetime.now()``）
+        actor: 执行归档的动作方（缺省取当前身份）
+
+    Returns:
+        本次真的归档了的 ``story_id`` 列表（幂等：已归档的不再出现）。
+    """
+    who = (owner or "").strip()
+    if not who:
+        return []
+    act = actor or current_actor()
+    cutoff = (now or datetime.now()) - timedelta(hours=int(hours))
+    archived: list[str] = []
+    for row in awaiting_closure(owner=who):
+        sid = str(row.get("story_id") or "").strip()
+        enqueued = _parse_ts(row.get("await_at"))
+        if not sid or enqueued is None or enqueued > cutoff:
+            continue
+        try:
+            story = _db.get_story_opt(sid)
+        except Exception as exc:  # noqa: BLE001 - 读不到 ⇒ 不归档（保守）
+            logger.warning("story_owner: 待收口结算读库失败（story=%s）: %s", sid, exc)
+            continue
+        if story is None or (getattr(story, "status", "") or "").strip() == "archived":
+            continue
+        try:
+            if _db.recent_progress_logs(sid, limit=1):
+                continue          # 有人在做 ⇒ 不是被遗弃的
+        except Exception:  # noqa: BLE001 - 判据不可读 ⇒ 保守不动
+            continue
+        try:
+            changed = _db.archive_story(sid)
+        except Exception as exc:  # noqa: BLE001 - 归档失败不抛（留痕 + 日志）
+            logger.error("story_owner: 待收口超时归档失败（story=%s）: %s", sid, exc)
+            continue
+        if not changed:
+            continue
+        _record(
+            story_id=sid, action=ACTION_EXPIRE, actor=act, prev_owner=who,
+            new_owner=who, trigger=act.channel, allowed=True,
+            reason=(
+                f"待收口超时（入队 {row.get('await_at')} > {int(hours)}h 无人收口）"
+                "⇒ 框架归档 · stale awaiting-closure archived（可 reopen）"
+            ),
+        )
+        archived.append(sid)
+        logger.warning(
+            "story_owner: 待收口超时 ⇒ 归档 story=%s（owner=%s，入队 %s）· "
+            "archived a stale awaiting-closure Story",
+            sid, who, row.get("await_at"),
+        )
+    return archived
 
 
 # ══════════════════════════════════════════════════════════════════════

@@ -194,3 +194,228 @@ class TestF3ChannelClassification:
         assert judge.allowed is False, "通道层降级成 human ⇒ 这一条会放行创建权"
         refusals = [r for r in _rows(O.ACTION_CREATE) if not r["allowed"]]
         assert refusals and refusals[0]["actor_by"] == byline
+
+
+# ══════════════════════════════════════════════════════════════════════
+# F2 · claim_owner：发起方是分身 ⇒ 拒绝 + 留痕（一行状态都不改）
+# ══════════════════════════════════════════════════════════════════════
+
+def _bare_story(title: str = "未登记") -> str:
+    """一条**未登记所有者**的 Story（直建，不经触发源）。"""
+    flow_db.ensure_schema()
+    return flow_db.create_story(title=title, content="x").id
+
+
+def _intake_story() -> str:
+    """走**真触发源**物化一条入站 request 的 Story（返回 story_id）。"""
+    result = story_trigger.trigger_story(story_trigger.StoryTrigger(
+        source_type=story_trigger.SOURCE_FLUTE_REQUEST,
+        title="上游需求", content="正文", reply_channel="flute",
+        source_ref=f"{PEER}|conv-f1",
+    ))
+    return result.story_id
+
+
+class TestF2ClaimOwnerIncarnation:
+    def test_incarnation_caller_is_refused_and_changes_nothing(self):
+        """🔴 只看「候选字符串」是本体形态不够 —— **发起方**是分身也不许登记。
+
+        （旧状：``claim_owner`` 不检查调用方 ⇒ 分身完成登记并留痕 ``allowed=1``
+        —— ``story_owner_log`` id 192/194 就是这个形态。）
+        """
+        sid = _bare_story()
+        OI.bind_host(HOST)
+        OI.clear()
+        byline = OI.set_avatar(HOST, 37)          # 分身在场
+
+        written = O.claim_owner(sid)              # 候选 = act.host（**本体形态**！）
+
+        assert written == O.OWNER_UNKNOWN
+        assert _owner_row(sid) == "", "拒绝的语义 = 什么都没发生（一行都不许改）"
+        claims = _rows(O.ACTION_CLAIM, sid)
+        assert len(claims) == 1
+        assert claims[0]["allowed"] == 0
+        assert claims[0]["actor_by"] == byline
+        assert claims[0]["reason"] == O.REASON_CLAIM_INCARNATION
+
+    def test_host_caller_behaviour_is_unchanged(self):
+        """本体 claim 逐字不变（回归面）。"""
+        sid = _bare_story()
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.bind_channel("human")
+
+        written = O.claim_owner(sid)
+
+        assert written == HOST
+        assert _owner_row(sid) == HOST
+        claims = _rows(O.ACTION_CLAIM, sid)
+        assert len(claims) == 1 and claims[0]["allowed"] == 1
+        assert claims[0]["actor_by"] == ""
+
+    def test_intake_path_never_logs_an_incarnation_claim(self):
+        """入站物化路径（当时在跑的是分身）不留「分身登记成功」的痕迹。"""
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.set_avatar(HOST, 39)
+
+        sid = _intake_story()
+
+        assert _owner_row(sid) == HOST                    # 所有者照旧登记（本体）
+        claims = _rows(O.ACTION_CLAIM, sid)
+        assert claims and claims[0]["allowed"] == 1
+        assert claims[0]["actor_by"] == "", "登记不许记在分身名下（F2 的病根）"
+        bylined = [r for r in _rows(O.ACTION_CREATE) if r["allowed"] and r["actor_by"]]
+        assert bylined == [], "allowed 的创建 / 登记动作恒为本体（actor_by 为空）"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# F1① · 入站物化路径补 create 留痕（带 story_id）
+# ══════════════════════════════════════════════════════════════════════
+
+class TestF1CreationTrace:
+    def test_flute_request_creation_leaves_a_linked_create_trace(self):
+        """⭐ 入站 request 建的 Story **有 create 留痕且 story_id 非空**。"""
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.set_avatar(HOST, 39)
+
+        sid = _intake_story()
+
+        creates = [r for r in _rows(O.ACTION_CREATE, sid)]
+        assert len(creates) == 1, "入站物化只该有一条 create 行（带上 story_id）"
+        assert creates[0]["story_id"] == sid
+        assert creates[0]["allowed"] == 1
+        assert creates[0]["actor_host"] == HOST
+        assert "flute-request" in creates[0]["reason"]
+
+    def test_other_trigger_paths_are_not_double_logged(self):
+        """工具层 / 人类触发的创建**不**在本函数重复留痕（一行一件事）。"""
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.bind_channel("human")
+
+        result = story_trigger.trigger_story(story_trigger.StoryTrigger(
+            source_type=story_trigger.SOURCE_HUMAN,
+            title="人类提的需求", content="正文",
+        ))
+
+        assert [r for r in _rows(O.ACTION_CREATE, result.story_id)] == []
+
+
+# ══════════════════════════════════════════════════════════════════════
+# F1② · 被拒 Story 的归置：拒后转待收口队列 ＋ 超时自动归档
+# ══════════════════════════════════════════════════════════════════════
+
+class TestF1RefusedStoryDisposal:
+    def test_refused_incarnation_parks_the_story(self):
+        """⭐ 构造「分身被拒」⇒ Story **入待收口队列**（有归宿，不再无人问）。"""
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.set_avatar(HOST, 39)
+        sid = _intake_story()
+
+        judge = O.may_dispatch(sid)
+
+        assert judge.allowed is False
+        queue = O.awaiting_closure(owner=HOST)
+        assert [r["story_id"] for r in queue] == [sid]
+        assert len(_rows(O.ACTION_AWAIT, sid)) == 1
+
+    def test_parking_is_idempotent_under_retry_storm(self):
+        """12 秒内重试 5 次 ⇒ 队列里仍只有**一行**（同 F6 的重试刹车方向）。"""
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.set_avatar(HOST, 39)
+        sid = _intake_story()
+
+        for _ in range(5):
+            O.may_dispatch(sid)
+
+        assert len(_rows(O.ACTION_AWAIT, sid)) == 1
+        assert len(O.awaiting_closure(owner=HOST)) == 1
+
+    def test_stale_waiting_story_is_archived_not_left_open(self):
+        """⭐ 待收口超时 ⇒ **框架归档**（Story 有明确归宿，不是长期 open）。"""
+        from datetime import datetime, timedelta
+
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.set_avatar(HOST, 39)
+        sid = _intake_story()
+        O.may_dispatch(sid)                        # 被拒 ⇒ 入队
+
+        archived = O.expire_awaiting_closure(
+            owner=HOST, hours=O.AWAIT_CLOSURE_HOURS,
+            now=datetime.now() + timedelta(hours=O.AWAIT_CLOSURE_HOURS + 1),
+        )
+
+        assert archived == [sid]
+        assert _status_row(sid) == "archived"
+        assert _rows(O.ACTION_EXPIRE, sid), "归档必须留痕（谁结算的、凭哪条判据）"
+        assert O.awaiting_closure(owner=HOST) == []   # 已结案，不再挂队
+
+    def test_fresh_waiting_story_is_not_archived(self):
+        """未超时 ⇒ **不**动（超时才是判据）。"""
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.set_avatar(HOST, 39)
+        sid = _intake_story()
+        O.may_dispatch(sid)
+
+        assert O.expire_awaiting_closure(owner=HOST) == []
+        assert _status_row(sid) == "open"
+
+    def test_owner_returning_resolves_the_queue_entry(self):
+        """本体回来推进过 ⇒ 队列条目**了结**（不再被超时归档）。"""
+        from datetime import datetime, timedelta
+
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.set_avatar(HOST, 39)
+        sid = _intake_story()
+        O.may_dispatch(sid)                        # 分身被拒 ⇒ 入队
+
+        OI.clear()                                 # 本体回来
+        assert O.may_dispatch(sid).allowed is True
+
+        assert O.awaiting_closure(owner=HOST) == []
+        assert O.expire_awaiting_closure(
+            owner=HOST,
+            now=datetime.now() + timedelta(hours=O.AWAIT_CLOSURE_HOURS + 1),
+        ) == []
+        assert _status_row(sid) == "open", "有人在做 ⇒ 不许被归档"
+
+    def test_story_with_progress_is_never_archived(self):
+        """有进度日志 ⇒ 判为「有人在做」，超时也不归档（宁可漏，不误伤）。"""
+        from datetime import datetime, timedelta
+
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.set_avatar(HOST, 39)
+        sid = _intake_story()
+        O.may_dispatch(sid)
+        flow_db.write_progress_log(sid, task_id="t1", status="in_progress", summary="在做")
+
+        assert O.expire_awaiting_closure(
+            owner=HOST,
+            now=datetime.now() + timedelta(hours=O.AWAIT_CLOSURE_HOURS + 1),
+        ) == []
+        assert _status_row(sid) == "open"
+
+    def test_sweep_is_scoped_to_the_owner(self):
+        """只扫**自己名下**的队列 —— 不替别人的 Story 做终结。"""
+        from datetime import datetime, timedelta
+
+        OI.bind_host(HOST)
+        OI.clear()
+        OI.set_avatar(HOST, 39)
+        sid = _intake_story()
+        O.may_dispatch(sid)
+
+        assert O.expire_awaiting_closure(
+            owner="someone-else",
+            now=datetime.now() + timedelta(hours=O.AWAIT_CLOSURE_HOURS + 1),
+        ) == []
+        assert _status_row(sid) == "open"
+
