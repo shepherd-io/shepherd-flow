@@ -16,16 +16,34 @@
     # 只打印（供比对 / 测试）—— 纯函数，同一组参数渲染两次逐字相同
     python -m shepherd.deploy.service_unit render   --profile <id> --repo <路径> --venv <路径>
 
+    # 只打印**派生出的**单元路径 —— 安装器取它（bash 不自己拼名字，单一真源）
+    python -m shepherd.deploy.service_unit resolve  --profile <id> [--unit-dir DIR]
+
     # 渲染 + 安装（幂等：与已安装定义逐字相同则不动；不同则**不覆盖**，要改走 --force）
     python -m shepherd.deploy.service_unit install  --profile <id> --repo <路径> --venv <路径> \
-        [--unit-dir DIR] [--unit-name NAME] [--enable]
+        [--unit-dir DIR] [--enable]
 
     # 收尾：安装 unit + 落完成标记（**单一完成路径**，一致命门：与将来的 update 共用）
     python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> --venv <路径>
 
-一键安装器 `scripts/install.sh` **只调**它，不自己拼 unit 文本：
+一键安装器 `scripts/install.sh` **只调**它，不自己拼 unit 文本、也不自己拼单元名：
 
-    bash scripts/install.sh --dir <安装目录> --profile <id> --model <模型> [--no-enable] [--dry-run]
+    bash scripts/install.sh --dir <安装目录> --profile <id> --model <模型> [--admin] [--no-enable] [--dry-run]
+
+**单元名由角色派生（单一真源）**：读实例 `profile.yaml` 顶层 `role` ——
+`platform-admin` ⇒ `shepherd-listener.service`（管理员一眼可辨），其余（未声明 / 读不到）
+⇒ `shepherd-<profile>.service`。`install` / `finalize` **不接受** `--unit-name`：
+名字只能有一个来源，否则「管理员叫什么」就有第二份真相。
+
+**改名不静默**：同一实例的**另一种命名**单元若已 `enabled` ⇒ 配置类错误、退出码 2，
+报错同时列出两个单元名并提示先 `systemctl --user disable --now <旧单元>` —— 防同一
+飞书 App 被两个单元同时连接（双连）；存在但**未** `enabled` ⇒ 警告后继续。
+**绝不**自动停用 / 删除 / 覆盖别人的单元。启用态只看 `--unit-dir` 下
+`*.wants/` / `*.requires/` 的链接：`systemctl --user` 只认它启动时固定的搜索路径
+（`--unit-dir` 重定向它看不见），且真机上可能存在同名单元 ⇒ 用 systemctl 会误判。
+
+`--admin` = 把该实例建成管理员（写 `profile.yaml` 顶层 `role: platform-admin`，**缺才写**，
+已声明任何角色一个字不动）；与 `--skip-profile` 互斥（不建身份就无处声明角色）⇒ 退出码 2。
 
 单元形态（与本机在跑的网关单元同款）：`SHEPHERD_PROFILE` **显式声明** / `HOME` 与
 `SHEPHERD_HOME` **成对钉死**（§7.4：只改 `HOME` 会静默换库）/ 两个 `EnvironmentFile`
@@ -39,13 +57,15 @@ venv** —— venv 由安装器的依赖阶段保证装全（`requests` / `yaml`
 这两个包**因发行版与机器而异**，换一台机器就会静默播报失败。要回到系统 python：
 `--notify-python /usr/bin/python3`。
 
-三条判据（用例：`tests/test_service_unit.py`）：
+判据（用例：`tests/test_service_unit.py`）：
 
 - **渲染确定性** —— 同一组参数渲染两次逐字相同（所以 `render` 只打印、不落盘）
 - **可重定向** —— `HOME` / `SHEPHERD_HOME` / `--unit-dir` 都能改；unit 里用**字面绝对路径**，
   不用 systemd 的 `%h`（`%h` 由 systemd 按部署用户解析，会把 `SHEPHERD_HOME` 的重定向吃掉）
 - **在正确的层失败** —— profile 不存在 / 解释器没 editable 装本仓库 / 环境文件缺失 ⇒
   **一次列全**并立刻以退出码 2 停下，**不进**退避重试环
+- **单元名单一真源** —— 由 `role` 派生（`resolve` 是唯一出口）；`install` / `finalize` 不再收 `--unit-name`
+- **改名不静默** —— 另一种命名已 `enabled` ⇒ 退出码 2 且报错含两个单元名（不自动停用别人的单元）
 
 验证方式：
 

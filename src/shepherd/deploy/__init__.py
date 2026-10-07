@@ -4,6 +4,7 @@
 从手工层挪进代码层。
 
 - 生成器与安装入口：``src/shepherd/deploy/service_unit.py``
+- ``profile.yaml`` 顶层 ``role`` 补齐：``src/shepherd/deploy/profile_role.py``
 
 Design: docs/design/configuration.md
 """

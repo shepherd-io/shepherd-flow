@@ -156,6 +156,13 @@ L0 的默认配置**随仓库分发**，因此有一条硬约束：
 
 **判据：新增实例不得要求人编辑任何框架文件。** 需要调整的不是实例，而是生成器的参数。
 
+**管理员实例（`--admin` 一条命令建成）**：管理员（`platform-admin`）与普通实例不同——它承担 Agent 注册、身份管理、框架级配置。安装器在建身份时写 `profile.yaml` **顶层** `role: platform-admin`：
+
+- **只补不覆盖**：已声明任何角色（含 `skill-admin`）一个字不动——防一次误跑的 `--admin` 把技能管理员悄悄降级成平台管理员
+- **不带 `--admin` 时永不触碰 `role`**（普通安装不会改任何身份的角色）
+- `--admin` 与 `--skip-profile` 互斥（不建身份就无处声明角色）⇒ 用法错误，退出码 2
+- 单元名随之派生（见 7.2）——管理员**一眼可辨**
+
 ### 7.2 启动：服务定义由生成器产出
 
 服务定义（systemd 单元等）**既不是仓库资产，也不是手工文件**——它由代码生成、由命令安装：
@@ -170,10 +177,20 @@ L0 的默认配置**随仓库分发**，因此有一条硬约束：
 
 ```sh
 python -m shepherd.deploy.service_unit render   --profile <id> --repo <路径> --venv <路径>  # 只打印，供比对
+python -m shepherd.deploy.service_unit resolve  --profile <id> [--unit-dir DIR]            # 只打印派生出的单元路径
 python -m shepherd.deploy.service_unit install  --profile <id> --repo <路径> --venv <路径>  # 渲染 + 安装
 python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> --venv <路径>  # 收尾
 ```
 
+- **单元名由角色派生（单一真源，不另设参数）**：读该实例 `profile.yaml` 顶层 `role`——
+  `platform-admin` ⇒ `shepherd-listener.service`（管理员一眼可辨），其余（含未声明 / 读不到）
+  ⇒ `shepherd-<profile>.service`。安装器不自己拼名字，一律向 `resolve` 取
+  （否则「管理员叫什么」就有第二份真相）；`install` / `finalize` 不再接受 `--unit-name`。
+  读不到实例 ⇒ 按普通命名并打一行提示（**不静默猜**）
+- **改名不静默**：同一实例的**另一种命名**单元若已 `enabled` ⇒ 配置类错误、退出码 2，
+  报错同时列出两个单元名并提示先 `systemctl --user disable --now <旧单元>`——
+  防同一飞书 App 被两个单元同时连接（双连）；存在但**未** `enabled` ⇒ 警告后继续。
+  **绝不**自动停用 / 删除 / 覆盖别人的单元
 - `install` 幂等：与已安装定义逐字相同 ⇒ 不动；**不同则不覆盖**（用户改动走显式 `--force`）
 - `finalize` 是**单一完成路径**：安装 unit + 落完成标记是同一个入口，因此一键安装
   （`scripts/install.sh`）与将来的 `update` 复用同一段收尾 —— 「刚装完」与「刚升完级」
@@ -241,6 +258,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - `src/shepherd/profiles.py` — 命名预设
 - `src/shepherd/profile_cli/` — 预设管理与维护命令
 - `src/shepherd/deploy/service_unit.py` — 服务定义生成器与安装入口（§7.2）
+- `src/shepherd/deploy/profile_role.py` — `profile.yaml` 顶层 `role` 补齐（只补不覆盖，§7.1）
 - `src/shepherd/paths.py` — 路径解析（唯一出口）
 - `src/shepherd/providers/` — 供应商注册与解析
 - `deploy/systemd/` — 执行体单元模板与启动器；网关单元不在此处（由 `src/shepherd/deploy/service_unit.py` 生成，§7.2）
@@ -260,7 +278,17 @@ python3 -m pytest tests/ -k "service or provision or startup" -q
 # 一键安装（隔离环境跑法：HOME / SHEPHERD_HOME / --unit-dir 全部重定向）
 HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
     --profile demo --model <模型> --dir /tmp/acc/repo --unit-dir /tmp/acc/units --no-enable
+
+# 管理员实例：一条命令建成 —— 写 role: platform-admin，单元名派生为 shepherd-listener.service
+HOME=/tmp/acc-admin SHEPHERD_HOME=/tmp/acc-admin/.shepherd bash scripts/install.sh \
+    --admin --profile demo --model <模型> --dir /tmp/acc-admin/repo \
+    --unit-dir /tmp/acc-admin/units --no-enable
+# 判据：exit 0；profile.yaml 含顶层 role: platform-admin；units/ 下只有 shepherd-listener.service；
+#       原样重跑 ⇒ 单元 sha256 不变、role 不重复；另造一个 enabled 的 shepherd-<profile>.service
+#       再跑 ⇒ 非零退出且报错含两个单元名
+
 bash scripts/install.sh --dry-run --profile demo --model <模型> --dir /tmp/acc/repo   # 只印计划
+bash scripts/install.sh --admin --skip-profile --dir /tmp/acc/repo                    # 互斥 ⇒ exit 2
 
 # 全量
 python3 -m pytest tests/ -q
@@ -286,3 +314,5 @@ diff /tmp/before.txt /tmp/after.txt   # 应无输出
 - **校验规则是手写的**：新增配置键时若不补校验，会以 warning/静默的方式漏过
 - **`HOME` 派生路径是隐式契约**：任何一处依赖 `HOME` 推导默认值的代码，都会在 `HOME` 改变时静默改变落点（§7.4）；新增依赖 `HOME` 的默认值必须同时进启动自检
 - **服务定义生成器需与机制同步**：生成器渲染的是"当前版本的服务定义形态"，机制变化（如新增必需环境变量）时必须同批更新，否则旧定义会被漂移检测判为"期望值之外"
+- **单元名只认一种管理员角色**：`role` 派生目前只识别 `platform-admin`（⇒ `shepherd-listener.service`），`skill-admin` 与其余取值一律普通命名；新增管理员类角色时必须同批扩展派生规则，否则「一眼可辨」会悄悄失效
+- **`--admin` 只声明角色**：它写 `role: platform-admin`（管理身份），**不含** `developer_mode`（改代码的开关）——两者正交，需要开发者模式时在 `profile.yaml` 显式声明
