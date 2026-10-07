@@ -5,6 +5,56 @@
 [定时与自主调度](../../docs/design/scheduling.md) §1.3（载体轴）。
 验证方式：`python3 -m pytest tests/test_execution_body_deployment.py -q`。
 
+---
+
+## 网关服务定义：生成与安装（不是手工文件）
+
+上面这份执行体单元是**模板 + 启动器**；网关单元走另一条路 —— 由**生成器**产出
+（设计依据：[配置与实例管理](../../docs/design/configuration.md) §7.2）。理由同 §7.2：
+模板文件一旦被复制，差异就转移到副本里；让差异成为**参数**，副本才可能不跑偏。
+
+    # 只打印（供比对 / 测试）—— 纯函数，同一组参数渲染两次逐字相同
+    python -m shepherd.deploy.service_unit render   --profile <id> --repo <路径> --venv <路径>
+
+    # 渲染 + 安装（幂等：与已安装定义逐字相同则不动；不同则**不覆盖**，要改走 --force）
+    python -m shepherd.deploy.service_unit install  --profile <id> --repo <路径> --venv <路径> \
+        [--unit-dir DIR] [--unit-name NAME] [--enable]
+
+    # 收尾：安装 unit + 落完成标记（**单一完成路径**，一致命门：与将来的 update 共用）
+    python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> --venv <路径>
+
+一键安装器 `scripts/install.sh` **只调**它，不自己拼 unit 文本：
+
+    bash scripts/install.sh --dir <安装目录> --profile <id> --model <模型> [--no-enable] [--dry-run]
+
+单元形态（与本机在跑的网关单元同款）：`SHEPHERD_PROFILE` **显式声明** / `HOME` 与
+`SHEPHERD_HOME` **成对钉死**（§7.4：只改 `HOME` 会静默换库）/ 两个 `EnvironmentFile`
+（`shared.env` + `profiles/<id>/profile.env` —— 无 `-` 前缀，缺失时单元直接起不来）/
+`ExecStart` 走本仓库 venv / `ExecStartPost` 启动播报 / `WorkingDirectory` / `Restart=always` /
+`KillSignal=SIGTERM` / `TimeoutStopSec=210`。
+
+**`ExecStartPost` 的解释器选择（有意识的选择，不是默认值）**：本机真身用的是系统
+`/usr/bin/python3`（那台机器的系统 python 恰好带 `requests` / `yaml`）；生成器**统一走仓库
+venv** —— venv 由安装器的依赖阶段保证装全（`requests` / `yaml` 都在），而系统 python 是否带
+这两个包**因发行版与机器而异**，换一台机器就会静默播报失败。要回到系统 python：
+`--notify-python /usr/bin/python3`。
+
+三条判据（用例：`tests/test_service_unit.py`）：
+
+- **渲染确定性** —— 同一组参数渲染两次逐字相同（所以 `render` 只打印、不落盘）
+- **可重定向** —— `HOME` / `SHEPHERD_HOME` / `--unit-dir` 都能改；unit 里用**字面绝对路径**，
+  不用 systemd 的 `%h`（`%h` 由 systemd 按部署用户解析，会把 `SHEPHERD_HOME` 的重定向吃掉）
+- **在正确的层失败** —— profile 不存在 / 解释器没 editable 装本仓库 / 环境文件缺失 ⇒
+  **一次列全**并立刻以退出码 2 停下，**不进**退避重试环
+
+验证方式：
+
+    python3 -m pytest tests/test_service_unit.py -q
+    # 只印计划、不落盘（dry-run 判据：INSTALL_DIR / SHEPHERD_HOME 里不新增任何东西）
+    bash scripts/install.sh --dry-run --profile demo --model <模型> --dir /tmp/x/repo
+
+---
+
 ## 为什么是「服务」而不是「timer」
 
 | 载体 | 谁算到点 | 「没跑」可计算吗 |

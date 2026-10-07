@@ -115,6 +115,10 @@ fi
 
 step() { printf '\n▶ %s\n' "$1"; }
 
+# --dry-run：只印计划，不改系统（阶段 1 前提检查仍真跑 —— 它本来就只读）。
+# 判据：dry-run 跑完，INSTALL_DIR / SHEPHERD_HOME 里不新增任何东西。
+dry_skip() { printf '   ℹ️  [dry-run] 将 %s\n' "$1"; }
+
 # run <标签> <命令...>：折叠模式只回一行状态；完整模式逐字流式（并落日志）
 run() {
   local label="$1"; shift
@@ -202,6 +206,7 @@ resolve_repo_url() {
 }
 
 stage_repository() {
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "取代码到 $INSTALL_DIR（已存在则复用，不重新 clone）"; return 0; fi
   if [ -e "$INSTALL_DIR" ]; then
     if [ ! -d "$INSTALL_DIR/.git" ]; then
       printf '⛔ %s 已存在且不是 git 检出 —— 拒绝覆盖（换个 --dir，或自行处理该目录）\n' "$INSTALL_DIR" >&2
@@ -236,6 +241,7 @@ stage_repository() {
 
 # ── 3 venv ────────────────────────────────────────────────────────────
 stage_venv() {
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "在 $VENV 建解释器（uv 优先，回退 python3 -m venv）"; return 0; fi
   if [ -x "$VENV_PY" ]; then
     printf '   ℹ️  复用既有解释器: %s\n' "$VENV_PY"
     return 0
@@ -252,6 +258,7 @@ stage_venv() {
 
 # ── 4 python-deps ─────────────────────────────────────────────────────
 stage_python_deps() {
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "按锁文件装依赖，并 editable 装本仓库"; return 0; fi
   if [ -f "$INSTALL_DIR/uv.lock" ] && command -v uv >/dev/null 2>&1; then
     run "uv sync（按 uv.lock）" env UV_PROJECT_ENVIRONMENT="$VENV" bash -c "cd '$INSTALL_DIR' && uv sync --quiet" || return 1
   else
@@ -267,13 +274,10 @@ stage_python_deps() {
 
 # ── 5 config ──────────────────────────────────────────────────────────
 stage_config() {
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "生成键名骨架（已存在则不覆盖）: $SHEPHERD_HOME/shared.env"; return 0; fi
   local f="$SHEPHERD_HOME/shared.env"
   if [ -e "$f" ]; then
     printf '   ℹ️  %s 已存在 ⇒ 不覆盖（幂等；值是你注入的，脚本永不碰）\n' "$f"
-    return 0
-  fi
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf '   ℹ️  [dry-run] 将生成键名骨架: %s\n' "$f"
     return 0
   fi
   # 键名从**代码内置 provider 注册表**推导（单一真源），不在这里另抄一份
@@ -300,6 +304,7 @@ stage_config() {
 
 # ── 6 profile ─────────────────────────────────────────────────────────
 stage_profile() {
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "建身份 $PROFILE（已存在则不重建）"; return 0; fi
   if [ "$SKIP_PROFILE" -eq 1 ]; then
     printf '   ℹ️  --skip-profile：只装框架，不建身份\n'
     return 0
@@ -312,42 +317,36 @@ stage_profile() {
   if [ -d "$pdir" ]; then
     printf '   ℹ️  Profile 已存在 ⇒ 不重建: %s\n' "$PROFILE"
   else
-    if [ "$DRY_RUN" -eq 1 ]; then
-      printf '   ℹ️  [dry-run] 将创建 Profile %s（name=%s model=%s）\n' "$PROFILE" "$NAME" "$MODEL"
-    else
-      run "shepherd profile create $PROFILE" \
-        "$VENV/bin/shepherd" profile create "$PROFILE" --name "$NAME" --model "$MODEL" \
-        --gateway-mode standalone --base-dir "$SHEPHERD_HOME" || return 1
-    fi
+    run "shepherd profile create $PROFILE" \
+      "$VENV/bin/shepherd" profile create "$PROFILE" --name "$NAME" --model "$MODEL" \
+      --gateway-mode standalone --base-dir "$SHEPHERD_HOME" || return 1
   fi
-  if [ "$DRY_RUN" -ne 1 ]; then
-    # 实例级环境骨架（键名 only）+ 人格骨架 —— 都已存在则不覆盖
-    local pf="$pdir/profile.env"
-    if [ ! -e "$pf" ]; then
-      (
-        umask 077
-        {
-          printf '# Shepherd 实例环境骨架 · per-profile env skeleton\n'
-          printf '# 只列**键名**：值由部署侧注入（权限 600，不进仓库、不进日志）。\n\n'
-          printf 'FEISHU_APP_ID=\nFEISHU_APP_SECRET=\n'
-        } >"$pf"
-      )
-      chmod 600 "$pf"
-      printf '   ✅ 已生成实例环境骨架: %s\n' "$pf"
-    fi
-    local soul="$pdir/soul.md"
-    if [ ! -e "$soul" ]; then
+  # 实例级环境骨架（键名 only）+ 人格骨架 —— 都已存在则不覆盖
+  local pf="$pdir/profile.env"
+  if [ ! -e "$pf" ]; then
+    (
+      umask 077
       {
-        printf '# %s\n\n' "$NAME"
-        printf '> 人格骨架 · 按需补充（本文件由安装器生成，之后归你维护）。\n\n'
-        printf -- '- 档案 ID：%s\n' "$PROFILE"
-        printf -- '- 角色：待补充\n'
-      } >"$soul"
-      printf '   ✅ 已生成人格骨架: %s\n' "$soul"
-    fi
-    run "shepherd profile validate $PROFILE" \
-      "$VENV/bin/shepherd" profile validate "$PROFILE" --base-dir "$SHEPHERD_HOME" || return 1
+        printf '# Shepherd 实例环境骨架 · per-profile env skeleton\n'
+        printf '# 只列**键名**：值由部署侧注入（权限 600，不进仓库、不进日志）。\n\n'
+        printf 'FEISHU_APP_ID=\nFEISHU_APP_SECRET=\n'
+      } >"$pf"
+    )
+    chmod 600 "$pf"
+    printf '   ✅ 已生成实例环境骨架: %s\n' "$pf"
   fi
+  local soul="$pdir/soul.md"
+  if [ ! -e "$soul" ]; then
+    {
+      printf '# %s\n\n' "$NAME"
+      printf '> 人格骨架 · 按需补充（本文件由安装器生成，之后归你维护）。\n\n'
+      printf -- '- 档案 ID：%s\n' "$PROFILE"
+      printf -- '- 角色：待补充\n'
+    } >"$soul"
+    printf '   ✅ 已生成人格骨架: %s\n' "$soul"
+  fi
+  run "shepherd profile validate $PROFILE" \
+    "$VENV/bin/shepherd" profile validate "$PROFILE" --base-dir "$SHEPHERD_HOME" || return 1
 }
 
 # ── 7 service ─────────────────────────────────────────────────────────
@@ -365,11 +364,12 @@ service_unit_call() {
 }
 
 stage_service() {
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "渲染并安装网关 unit: $UNIT_DIR/$UNIT_NAME"; return 0; fi
   if [ "$SKIP_PROFILE" -eq 1 ]; then
     printf '   ℹ️  --skip-profile：跳过 service 阶段（没有身份就没有网关服务）\n'
     return 0
   fi
-  if [ "$ENABLE" -eq 1 ] && [ "$DRY_RUN" -ne 1 ]; then
+  if [ "$ENABLE" -eq 1 ]; then
     run "渲染并安装网关 unit（+ enable --now）" service_unit_call install || return 1
   else
     run "渲染并安装网关 unit" service_unit_call install || return 1
@@ -378,10 +378,7 @@ stage_service() {
 
 # ── 8 verify ──────────────────────────────────────────────────────────
 stage_verify() {
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf '   ℹ️  [dry-run] 跳过验收（没有落盘，无从验收）\n'
-    return 0
-  fi
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "验收（profile validate + unit 静态校验）"; return 0; fi
   # 解释器硬闸（每阶段反复确认这一条，因为它是「看起来装上了、其实跑不起来」的来源）
   "$VENV_PY" -c 'import shepherd' >/dev/null 2>&1 || { printf '⛔ 解释器不能 import shepherd\n' >&2; return 1; }
   if [ "$SKIP_PROFILE" -eq 1 ]; then
@@ -412,9 +409,10 @@ stage_verify() {
 
 # ── 9 complete ────────────────────────────────────────────────────────
 stage_complete() {
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "落完成标记: $SHEPHERD_HOME/.shepherd-bootstrap-complete"; return 0; fi
   # 收尾 = 调用生成器的 finalize（渲染并安装 unit + 落完成标记，同一个入口）
-  if [ "$SKIP_PROFILE" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
-    run "落完成标记" service_unit_call mark || return 1
+  if [ "$SKIP_PROFILE" -eq 1 ]; then
+    run "落完成标记（只装框架、未建身份）" service_unit_call mark || return 1
   else
     # 与将来的 update 复用同一段收尾：刚落完的末态 = 刚升级完的末态
     run "收尾（安装 unit + 落完成标记）" service_unit_call finalize || return 1

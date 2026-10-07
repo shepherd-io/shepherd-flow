@@ -166,6 +166,23 @@ L0 的默认配置**随仓库分发**，因此有一条硬约束：
 
 **为什么不做成模板文件让人复制**：模板文件一旦被复制，差异就转移到副本里。让差异成为**参数**，副本就不可能跑偏。
 
+**已实现（网关单元）** —— 生成器与安装入口在 `src/shepherd/deploy/service_unit.py`：
+
+```sh
+python -m shepherd.deploy.service_unit render   --profile <id> --repo <路径> --venv <路径>  # 只打印，供比对
+python -m shepherd.deploy.service_unit install  --profile <id> --repo <路径> --venv <路径>  # 渲染 + 安装
+python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> --venv <路径>  # 收尾
+```
+
+- `install` 幂等：与已安装定义逐字相同 ⇒ 不动；**不同则不覆盖**（用户改动走显式 `--force`）
+- `finalize` 是**单一完成路径**：安装 unit + 落完成标记是同一个入口，因此一键安装
+  （`scripts/install.sh`）与将来的 `update` 复用同一段收尾 —— 「刚装完」与「刚升完级」
+  是同一个末态。完成标记落在 `$SHEPHERD_HOME/.shepherd-bootstrap-complete`
+  （`schemaVersion` / `pinnedCommit` / `pinnedBranch` / `completedAt`），重跑同版本逐字不变
+- 配置类错误（profile 不存在 / 解释器没有可编辑安装本仓库 / 环境文件缺失）**一次列全并
+  立刻以退出码 2 停下**，不进退避重试环（§7.5）
+- **尚未实现**：卸载命令、漂移检测（§七 的其余两项，属后续阶段）
+
 ### 7.3 平台登记：按需、运行期、可降级
 
 实例可以接入外部协作服务（智能体间通信）。这类服务**可能并不存在于某台机器上**，因此：
@@ -223,9 +240,10 @@ L0 的默认配置**随仓库分发**，因此有一条硬约束：
 - `src/shepherd/config_validator.py` — 校验规则与错误分级
 - `src/shepherd/profiles.py` — 命名预设
 - `src/shepherd/profile_cli/` — 预设管理与维护命令
+- `src/shepherd/deploy/service_unit.py` — 服务定义生成器与安装入口（§7.2）
 - `src/shepherd/paths.py` — 路径解析（唯一出口）
 - `src/shepherd/providers/` — 供应商注册与解析
-- `deploy/systemd/` — 服务定义的模板与生成器（§7.2）
+- `deploy/systemd/` — 执行体单元模板与启动器；网关单元不在此处（由 `src/shepherd/deploy/service_unit.py` 生成，§7.2）
 
 ---
 
@@ -236,7 +254,13 @@ L0 的默认配置**随仓库分发**，因此有一条硬约束：
 python3 -m pytest tests/ -k "config or profile" -q
 
 # 供给：服务定义生成 / 漂移检测 / 启动自检
+python3 -m pytest tests/test_service_unit.py -q          # 渲染确定性 / 幂等 / 失败分层 / 可重定向
 python3 -m pytest tests/ -k "service or provision or startup" -q
+
+# 一键安装（隔离环境跑法：HOME / SHEPHERD_HOME / --unit-dir 全部重定向）
+HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
+    --profile demo --model <模型> --dir /tmp/acc/repo --unit-dir /tmp/acc/units --no-enable
+bash scripts/install.sh --dry-run --profile demo --model <模型> --dir /tmp/acc/repo   # 只印计划
 
 # 全量
 python3 -m pytest tests/ -q

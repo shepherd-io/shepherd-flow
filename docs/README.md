@@ -82,6 +82,7 @@
 |---|---|
 | [architecture.md](architecture.md) | `src/shepherd/migrations/`、`src/shepherd/learning/`、`src/shepherd/perception/` |
 | [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py` |
+| [design/configuration.md](design/configuration.md) | `src/shepherd/deploy/` |
 | [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/sessions.py`、`src/shepherd/memory_backend.py`、`src/shepherd/migration_runner.py`、`src/shepherd/soul_registry.py` |
 | [design/learning-loop.md](design/learning-loop.md) | `src/shepherd/process/execution_body.py` |
