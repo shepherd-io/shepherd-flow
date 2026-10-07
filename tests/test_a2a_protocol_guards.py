@@ -49,11 +49,27 @@ def _clean_state():
     sm._conversation_by_target.clear()
     sm._inbound_type_by_sender.clear()
     sm.reset_refusal_streaks()
+    _clear_conversation_state()
     yield
     sm._pending_story_id.clear()
     sm._conversation_by_target.clear()
     sm._inbound_type_by_sender.clear()
     sm.reset_refusal_streaks()
+    _clear_conversation_state()
+
+
+def _clear_conversation_state() -> None:
+    """F7 · 清「会话维度」的进程级状态（键 = `(对端, 会话号)`）· Conversation-scoped state.
+
+    会话号未知时这些表与旧表**并存**（旧表 = 兜底）⇒ 逐条用例把两套一起清干净，
+    否则一路会话的类型/欠答案会漏进下一条用例（`_inbound_type_by_conv` 参与
+    「只发交付」闸的判据）。
+    """
+    sm.end_round()
+    sm._inbound_type_by_conv.clear()
+    sm._pending_query_reply_by_conv.clear()
+    sm._pending_story_id_by_conv.clear()
+    sm._pending_story_id_by_conv_at.clear()
 
 
 def _run(coro):

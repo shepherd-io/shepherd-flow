@@ -4607,7 +4607,14 @@ if _flute_enabled:
         try:
             # 🔴 回合开始（投递归属 · 声明制）：清掉**回合级**状态 —— 上一轮崩在半路
             #    时留下的声明绝不能被本轮当成自己的（那是「张冠李戴地替上一轮写收尾」）。
-            flute_closure.begin_round()
+            # 🔴 F7：同时置位**本轮入站归属**（对端 ＋ 会话号）—— 出站由此**知道**
+            #    本回合在答哪一路会话（Hermes v4.7 §① 的会话键维度），不再从
+            #    「最后一条入站」里猜 —— 后者正是「收尾 / 回投落到最后写入者」的成因。
+            _flute_inbound = inbound_msg.raw_payload or {}
+            flute_closure.begin_round(
+                peer=str(inbound_msg.user_id or ""),
+                conversation_id=str(_flute_inbound.get("conversation_id") or ""),
+            )
             # Build raw payload that gateway can process
             raw_flute = {
                 "event": {

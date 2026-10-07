@@ -138,6 +138,12 @@ class ShepherdDriver:
         flute_closure.reset_state()
         send_message._conversation_by_target.clear()
         send_message._pending_query_reply.clear()
+        # F7 · 会话维度（键 = `(对端, 会话号)`）的进程级状态一并清干净
+        send_message.end_round()
+        send_message._inbound_type_by_conv.clear()
+        send_message._pending_query_reply_by_conv.clear()
+        send_message._pending_story_id_by_conv.clear()
+        send_message._pending_story_id_by_conv_at.clear()
         flute_closure.begin_round()
         self.leg.calls.clear()
         self.leg.accepted.clear()

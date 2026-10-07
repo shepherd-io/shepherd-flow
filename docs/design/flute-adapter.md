@@ -90,11 +90,11 @@
 - 发起腿：`tools/send_message._send_flute`（工具直发 `feedback` 成功后登记「待答」）
 - 解除腿：适配器入站（对端 `reply` 到达 ⇒ 按入站 `sender` 解除）
 
-宿主侧的状态表（story 锚点 / 会话表 / 入站类型 / 「待答」面）**一律按 agent_id 记**
-—— 适配器入站置位的就是 agent_id。所以出站侧**不得拿原始 `target` 当键**：
-`display_name` / `dm:<A>:<B>` 两种写法下会「登记键 ≠ 解铃键」，后果是
+宿主侧的状态表（story 锚点 / 会话表 / 入站类型 / 「待答」面）**一律折成规范对端键**
+（`agent_id`）记 —— 适配器入站置位的就是 `agent_id`。所以出站侧**不得拿原始 `target`
+当键**：`display_name` / `dm:<A>:<B>` 两种写法下会「登记键 ≠ 解铃键」，后果是
 「待答」**永不清除**（可见面变噪声，且回合结算会把同一目标的真实欠账**减掉**）
-与会话复用失准。
+与会话复用失准。F7 起**再加一维** —— 会话（同一对端多路会话不得互相覆盖，见 §3.5.2）。
 
 判据：`_send_flute` 与适配器**同调一份**实现 —— `shepherd/flute_target.py`
 的 `canonical_target(target, self_agent_id=…)`（三种写法 ⇒ 规范键；**认不出的写法
@@ -103,8 +103,34 @@
 
 ⚠️ **只换状态键**：寻址（URL / 信封 `to` / 飞书桥接显示的名字）仍用原始 `target`。
 
-> 更彻底的方向是**配对键改用 `conversation_id`**（按会话配对，而不是按对端）——
-> 属更大改动，另行开卡；本轮先把两腿收进**同一把**键。
+> 会话维度的「更彻底方向」已由 F7 落地 —— 见 §3.5.2。
+
+#### 3.5.2 状态键必须带**会话维度**（F7 · 同一对端多路会话）
+
+同一对端**可以同时跑多路会话**。只按对端记的状态表在第二路进来时必然覆盖第一路
+⇒ 「收尾 / 待答 / 未闭合 / 欠答案落到**最后写入**的那个会话」（错配）。修法与
+**Hermes v4.7 已修形态同形**（三条腿，逐条对应）：
+
+1. **会话键带 `conversation_id`** —— 本仓的「会话键」= 一个**回合**（网关处理一条
+   入站消息的那一段，串行不重叠）。回合开始处
+   `flute_closure.begin_round(peer=…, conversation_id=…)` 置位本轮入站的归属
+   （`tools/send_message.note_round_inbound`），出站由
+   `tools/send_message.active_conversation` **知道**自己在答哪一路，不再从
+   「最后一条入站」里猜；回合结束（`finalize_round`）清归属。
+2. **按会话建索引** —— 状态表键 = `(规范对端键, 会话号)`；旧的按对端表**降为
+   兜底**（会话未知时才用）。
+3. **回投 / 收尾校验归属** —— 「只发交付」闸（`_a2a_intermediate_refusal`）与
+   「欠答案」（`query_awaiting_answer`）按**本会话**的入站类型读
+   （`inbound_type_for`），不再读「最后一条入站」。
+
+键空间只有一处实现：`shepherd/flute_target.py` 的 `canonical_target` /
+`state_key` / `conversation_key` / `looks_like_conversation_id`（适配器、工具腿、
+收尾模块**同调一份**，不各折一套）。
+
+⚠️ 会话号**只认形状**（`conv-…`）：认不出 ⇒ 视作未知 ⇒ 退回按对端的兜底槽，
+**不发明会话**（把不相干的线程标识并成同一会话，比覆盖更难查）。会话号字面量只有
+`flute_target.CONVERSATION_ID_PREFIX` 一处 —— `tests/test_flute_conversation_scope.py`
+有**静默失效防线**：别处再写 `conv-` 字面量即用例失败。
 
 ### 3.6 摘除清单
 
@@ -208,6 +234,7 @@ python -m pytest tests/test_flute_closure_discipline.py tests/test_flute_story_a
 | 3.5 提问-作答（本轮） | **异步待答形态**：`feedback` 发出 ⇒ 标「待答」并可见（可查 ＋ 注入下一轮上下文）；对端 `reply` 到达 ⇒ 解除，本回合继续处理。**回合内挂起/恢复（阻塞等 reply）见后续卡** |
 | 3.6 摘除清单 | **保留但冻结**：适配器的「入站类型推断」与旧回投判据一行未加、一行未改（守门用例见下） |
 | 3.7 拒绝纪律（F4 / F5 / F6） | F4：`_authority_refusal` 注释与代码一致（只判开新会话 / 派发，不判 target）；F5：`_pending_query_reply` 只在 `flute_closure.mark_written`（真写出）清除；F6：每处本地拒绝经 `_refusal(cause, text)`，同因连续第 2 次起加强指引，计数器由 `begin_round` 清零 |
+| 3.5.2 会话维度（F7） | 状态键 = `(规范对端键, 会话号)`（`flute_target.state_key` / `conversation_key`）；回合开始 `begin_round(peer=…, conversation_id=…)` 置位归属，出站经 `active_conversation` 取本回合会话（不落最后写入者）；「只发交付」闸与「欠答案」按 `inbound_type_for` / `query_awaiting_answer` 读本会话；`conv-` 形状只有 `CONVERSATION_ID_PREFIX` 一处 |
 
 可见面（可查 ＋ 注入）：`flute_closure.visible_surface()`（待答 / 未闭合两张表）＋
 适配器 `closure_notice()`（入站解析时一行注入，同一份可见面只注入一次）。
@@ -227,7 +254,7 @@ python -m pytest tests/test_flute_closure_discipline.py tests/test_flute_story_a
 ```
 python -m pytest tests/test_flute_delivery_ownership.py tests/test_flute_closure_discipline.py \
                  tests/test_flute_story_anchor.py tests/test_flow_bound_story_no_reask.py \
-                 tests/test_flute_target_key.py -q
+                 tests/test_flute_target_key.py tests/test_flute_conversation_scope.py -q
 ```
 
 `tests/test_flute_delivery_ownership.py` 逐条对应 §五 的新增用例：
@@ -253,4 +280,9 @@ python -m pytest tests/test_flute_delivery_ownership.py tests/test_flute_closure
 （回合边界的真函数体并入受控命名空间）。投递归属的**进程级状态**由
 `tests/conftest.py` 的 autouse 夹具逐条清空（跨用例不串味 —— 否则一个用例发出的
 `feedback` 会把 `[flute-closure]` 注入行漏进别的用例的入站正文）。
+
+`tests/test_flute_conversation_scope.py` 钉 §3.5.2 的**会话维度**（F7）：同一对端
+两路会话并存（入站类型 / story 锚点 / 待答 / 欠答案互不覆盖）；收尾与出站回投落到
+**本回合**那一路（不是最后写入者）；回合边界清归属（下一回合不继承）；「只发交付」闸
+与「欠答案」按本会话读；键空间只有一处实现（`conv-` 字面量出现在别处即用例失败）。
 

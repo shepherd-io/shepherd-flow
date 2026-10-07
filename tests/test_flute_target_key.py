@@ -153,9 +153,12 @@ async def test_a_feedback_to_a_display_name_is_keyed_by_agent_id(registry, outbo
     )
     assert fc.clear_awaiting(PEER) is True
     assert fc.awaiting_sessions() == []
-    # 反证：登记键**不是**显示名（否则清除会「碰巧」成功）
-    fc.note_awaiting(PEER, conversation_id="conv-1")
-    assert fc.clear_awaiting(PEER_DISPLAY) is False
+    # 反证：状态表里**没有**显示名这一把键（直接看表）。
+    # ⚠️ F7 起「按显示名清不掉」不再是可用反证 —— 解铃腿（`clear_awaiting`）与
+    #    登记腿走**同一把折叠**（`flute_target.state_key`），按显示名也能清到。
+    fc.note_awaiting(PEER_DISPLAY, conversation_id="conv-1")
+    keys = sorted(k[0] for k in fc._awaiting)
+    assert keys == [PEER], f"状态表登记键不是规范键（agent_id）: {keys}"
 
 
 async def test_the_display_name_wire_addressing_is_not_rewritten(registry, outbound):

@@ -20,6 +20,19 @@
 （``tools/send_message._send_flute``）同调 :func:`canonical_target` ——
 不各写一份（两份必然发散：一份折叠、一份不折叠，故障只在其中一条路上显形）。
 
+## 第二个维度：**会话**（F7 · 照 Hermes v4.7 已修形态）
+
+同一个对端**可以同时跑多路会话**。只按 `agent_id` 记的状态表在第二路进来时必然
+覆盖第一路 ⇒ 「收尾 / 回投落到**最后写入**的那个会话」（错配）。修法与 Hermes v4.7
+同形：**会话已知 ⇒ 按会话查**；会话未知 ⇒ 只有旧的按对端兜底表可依。
+
+  · :func:`conversation_key` —— ``(agent_id, conversation_id)``（形状不认 ⇒ ``None``）
+  · :func:`state_key`        —— ``(agent_id, conversation_id | "")``（未知 ⇒ 兜底槽）
+  · :func:`looks_like_conversation_id` —— 认不认得那个会话号（``conv-…``）
+
+⚠️ 会话号**只认形状**：认不出**不发明会话**（那是「把不相干的线程标识并成同一会话」，
+比覆盖更难查）。历史遗留的按对端表**保留为兜底**，不再作首选。
+
 ⚠️ 只用于**状态键**：寻址（URL / 信封里的 ``to`` / 飞书桥接的名字）仍用**原始 target**，
 那是对端的真实收件地址，不属于本模块的职责。
 
@@ -93,3 +106,92 @@ def _agent_id_for_display_name(display_name: str) -> str:
     except Exception:  # noqa: BLE001 - 注册库读不到 ⇒ 退化成「认不出」
         pass
     return ""
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 会话维度 · The conversation dimension（F7 · 照 Hermes v4.7 已修形态）
+# ══════════════════════════════════════════════════════════════════════
+
+#: 服务端会话号前缀（``conv-…``）。**只认这个形状** —— 别的语境里的 ``thread_id``
+#: （网关给其他平台塞进 metadata 的线程标识）不能被当成会话号，否则会把不相干的
+#: 东西并进同一个「会话」（比覆盖更难查的错法）。
+CONVERSATION_ID_PREFIX = "conv-"
+
+
+def new_conversation_id() -> str:
+    """生成一个新会话号（**发起方生成**，形状与真源同前缀）· Mint a conversation id.
+
+    🔴 会话号的**形状**也只有这一处实现（``CONVERSATION_ID_PREFIX``）：发起方在
+    ``task`` / ``request`` / ``query`` 上生成新会话时用它 —— 别处再写一遍
+    ``f"conv-…"`` 就是第二套键空间（``looks_like_conversation_id`` 立刻会对它
+    失效，而且失效是静默的）。
+
+    Returns:
+        形如 ``conv-<16 hex>`` 的新会话号。
+    """
+    import uuid
+
+    return f"{CONVERSATION_ID_PREFIX}{uuid.uuid4().hex[:16]}"
+
+
+def looks_like_conversation_id(value: object) -> bool:
+    """这是不是**服务端会话号**（``conv-…``）· Is this a Flute conversation id?
+
+    照 Hermes v4.7 的 ``FluteAdapter._looks_like_conversation_id`` 同形：
+    **认形状，不认「谁给的」**。认不出 ⇒ ``False`` ⇒ 调用方**不发明会话**
+    （退回按对端记的兜底表），而不是拿一个来历不明的串当会话键。
+
+    Args:
+        value: 待判的值（可能是 ``None`` / 非字符串 —— 一律 ``False``）。
+
+    Returns:
+        是会话号形状 ⇒ ``True``。
+    """
+    return isinstance(value, str) and value.startswith(CONVERSATION_ID_PREFIX)
+
+
+def state_key(peer: str, conversation_id: str = "", *, self_agent_id: str = "") -> tuple[str, str]:
+    """状态表键 ``(规范对端键, 会话号 | "")`` · Key for the host-side state tables.
+
+    第二维 = 会话号；**认不出 / 没给** ⇒ 空串 = 旧的「按对端」兜底槽
+    （``flute_target`` 文档头「第二个维度」段）。这就是本仓**唯一**的一处键空间
+    实现：适配器与工具腿都从这里取键，不各写一份。
+
+    ⚠️ 只是**状态键**：寻址仍用原始 target（见本模块文档头）。
+
+    Args:
+        peer: 对端标识（``agent_id`` / ``display_name`` / ``dm:<A>:<B>``）。
+        conversation_id: 服务端会话号（非 ``conv-…`` 形状 ⇒ 视作未知）。
+        self_agent_id: 本方 agent_id（只有 ``dm:`` 形态需要它判哪侧是对端）。
+
+    Returns:
+        ``(规范对端键, 会话号)``；对端认不出 ⇒ ``("", ...)``（调用方据此不写表）。
+    """
+    return (
+        canonical_target(peer, self_agent_id=self_agent_id),
+        str(conversation_id or "").strip() if looks_like_conversation_id(conversation_id) else "",
+    )
+
+
+def conversation_key(
+    peer: str, conversation_id: str, *, self_agent_id: str = ""
+) -> tuple[str, str] | None:
+    """会话索引键 ``(规范对端键, 会话号)``；**会话未知 ⇒ ``None``** · Conversation index key.
+
+    与 :func:`state_key` 的差别只有一个：**会话未知时不给兜底槽，给 ``None``**。
+    按会话建的**索引表**（入站类型 / story 锚点 / 会话号）用它 —— 会话未知就
+    **不写索引**（写了会往兜底槽里灌一条「其实不知道属于哪个会话」的记录，
+    读侧再分不清它是哪一路）。
+
+    Args:
+        peer: 对端标识。
+        conversation_id: 服务端会话号。
+        self_agent_id: 本方 agent_id。
+
+    Returns:
+        ``(规范对端键, 会话号)``；对端或会话认不出 ⇒ ``None``。
+    """
+    peer_key, conv = state_key(peer, conversation_id, self_agent_id=self_agent_id)
+    if not peer_key or not conv:
+        return None
+    return (peer_key, conv)

@@ -172,12 +172,21 @@ def _frame(msg_id, msg_type, *, sender=PEER, content="body", conv="conv-x", stor
 
 @pytest.fixture(autouse=True)
 def _clean_anchor_tables():
-    """锚点是**进程级**表 ⇒ 逐条用例清干净（不串味；与 ``test_a2a_protocol_guards`` 同款）。"""
-    sm._pending_story_id.clear()
-    sm._pending_story_id_at.clear()
+    """锚点是**进程级**表 ⇒ 逐条用例清干净（不串味；与 ``test_a2a_protocol_guards`` 同款）。
+
+    F7：锚点现在**两个维度**并存（按会话索引 + 按对端兜底）⇒ 两套一起清。
+    """
+    _clear_anchors()
     yield
+    _clear_anchors()
+
+
+def _clear_anchors() -> None:
+    sm.end_round()
     sm._pending_story_id.clear()
     sm._pending_story_id_at.clear()
+    sm._pending_story_id_by_conv.clear()
+    sm._pending_story_id_by_conv_at.clear()
 
 
 @pytest.fixture

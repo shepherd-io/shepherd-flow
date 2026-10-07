@@ -25,7 +25,6 @@ import os
 import time
 import urllib.request
 import urllib.error
-import uuid
 from typing import Any, Awaitable, Callable, Optional
 
 from shepherd import flute_target
@@ -166,12 +165,45 @@ def anchor_ttl_seconds() -> float:
     return value if value > 0 else float(STORY_ANCHOR_TTL_FALLBACK_SECONDS)
 
 
-def note_story_anchor(target: str, story_id: str, *, now: Optional[float] = None) -> None:
+def _read_anchor(
+    table: dict, table_at: dict, key: Any, *, now: Optional[float] = None, label: str = ""
+) -> str:
+    """TTL 感知地读**一个**锚点槽（过期 ⇒ 清掉并留一行日志）· TTL-aware slot read.
+
+    读口只有这里（``story_anchor`` 的两个维度共用）⇒ TTL 判定只有一处，
+    不会出现「一边过期一边没过期」。
+    """
+    anchor = table.get(key, "")
+    if not anchor:
+        return ""
+    stamped = table_at.get(key)
+    if stamped is None:
+        return anchor
+    current = time.monotonic() if now is None else float(now)
+    if current - stamped <= anchor_ttl_seconds():
+        return anchor
+    table.pop(key, None)
+    table_at.pop(key, None)
+    print(
+        f"[flute] story 锚点已过期（TTL={anchor_ttl_seconds():.0f}s）"
+        f"⇒ 丢弃 {label}={key} story={anchor}",
+        flush=True,
+    )
+    return ""
+
+
+def note_story_anchor(
+    target: str, story_id: str, *, conversation_id: str = "", now: Optional[float] = None
+) -> None:
     """置位一条 Story 锚点（适配器写入；工具侧只读）· Record a story anchor.
 
+    🔴 F7：**同时**写两份（与 Hermes v4.7 §② 同形）—— 按会话索引（首选）＋
+    按对端（会话未知时的兜底）。会话号形状不认识 ⇒ 只写兜底那份。
+
     Args:
-        target: 对端 agent_id（``flute_target.canonical_target`` 归一后的键）。
+        target: 对端标识（``agent_id`` / ``display_name`` / ``dm:…``）。
         story_id: 信封里的 ``story_id``（空 ⇒ 不置位，**不覆盖**既有锚点）。
+        conversation_id: 信封里的 ``conversation_id``（空 / 形状不认 ⇒ 只记兜底）。
         now: 注入时钟（测试用；缺省 ``time.monotonic()``）。
 
     🔴 **单条消息的类型闭合**（``deliver`` / ``done`` 入站）**不得**调用任何清理 ——
@@ -181,18 +213,34 @@ def note_story_anchor(target: str, story_id: str, *, now: Optional[float] = None
     story_id = (story_id or "").strip()
     if not target or not story_id:
         return
-    _pending_story_id[target] = story_id
-    _pending_story_id_at[target] = time.monotonic() if now is None else float(now)
+    agent_id = _self_agent_id()
+    key = flute_target.canonical_target(target, self_agent_id=agent_id)
+    if not key:
+        return
+    stamp = time.monotonic() if now is None else float(now)
+    _pending_story_id[key] = story_id
+    _pending_story_id_at[key] = stamp
+    conv_key = flute_target.conversation_key(target, conversation_id, self_agent_id=agent_id)
+    if conv_key:
+        _pending_story_id_by_conv[conv_key] = story_id
+        _pending_story_id_by_conv_at[conv_key] = stamp
 
 
-def story_anchor(target: str, *, now: Optional[float] = None) -> str:
+def story_anchor(
+    target: str, *, conversation_id: str = "", now: Optional[float] = None
+) -> str:
     """读一条 Story 锚点（**过 TTL 即丢弃**）· Read a story anchor（TTL-aware）.
 
     唯一读口：发消息自动继承（``_send_flute``）与 flute 适配器出站都走这里
     ⇒ TTL 判定只有一处，不会出现「一边过期一边没过期」。
 
+    🔴 F7（会话维度）：会话已知（显式给 / 本回合入站所属）⇒ **只认本会话的锚点**
+    —— 同一对端另一路会话的脉络**不得**被继承（那正是「锚点串路」）。会话未知
+    ⇒ 按对端的兜底表（旧行为，不回归）。
+
     Args:
-        target: 对端 agent_id。
+        target: 对端标识（``agent_id`` / ``display_name`` / ``dm:…``）。
+        conversation_id: 显式会话（空 ⇒ 认本回合入站所属会话，再空 ⇒ 兜底表）。
         now: 注入时钟（测试用；缺省 ``time.monotonic()``）。
 
     Returns:
@@ -201,23 +249,18 @@ def story_anchor(target: str, *, now: Optional[float] = None) -> str:
     target = (target or "").strip()
     if not target:
         return ""
-    anchor = _pending_story_id.get(target, "")
-    if not anchor:
+    agent_id = _self_agent_id()
+    conv = str(conversation_id or "").strip() or round_conversation_for(target)
+    conv_key = flute_target.conversation_key(target, conv, self_agent_id=agent_id)
+    if conv_key:
+        return _read_anchor(
+            _pending_story_id_by_conv, _pending_story_id_by_conv_at, conv_key,
+            now=now, label="conv",
+        )
+    key = flute_target.canonical_target(target, self_agent_id=agent_id)
+    if not key:
         return ""
-    stamped = _pending_story_id_at.get(target)
-    if stamped is None:
-        return anchor
-    current = time.monotonic() if now is None else float(now)
-    if current - stamped <= anchor_ttl_seconds():
-        return anchor
-    _pending_story_id.pop(target, None)
-    _pending_story_id_at.pop(target, None)
-    print(
-        f"[flute] story 锚点已过期（TTL={anchor_ttl_seconds():.0f}s）"
-        f"⇒ 丢弃 target={target} story={anchor}",
-        flush=True,
-    )
-    return ""
+    return _read_anchor(_pending_story_id, _pending_story_id_at, key, now=now, label="target")
 
 
 def forget_story_anchor(story_id: str, *, reason: str = "") -> int:
@@ -226,12 +269,15 @@ def forget_story_anchor(story_id: str, *, reason: str = "") -> int:
     与 :func:`story_anchor` 的 TTL 是**两条互补的清理路径**：TTL 兜「没人来清理」，
     本函数兜「Story 已经了结，不该再被后续派单继承」。
 
+    🔴 F7：**两个维度一起清**（按会话的索引 ＋ 按对端的兜底）—— 只清一份会留下
+    「Story 已归档、锚点还在」，后续派单照样继承它。
+
     Args:
         story_id: 已了结的 Story。
         reason: 只进日志（如 ``archived``）。
 
     Returns:
-        被清掉的锚点条数。
+        被清掉的锚点条数（两个维度合计）。
     """
     story_id = (story_id or "").strip()
     if not story_id:
@@ -240,19 +286,29 @@ def forget_story_anchor(story_id: str, *, reason: str = "") -> int:
     for key in dropped:
         _pending_story_id.pop(key, None)
         _pending_story_id_at.pop(key, None)
-    if dropped:
+    dropped_conv = [key for key, value in _pending_story_id_by_conv.items() if value == story_id]
+    for key in dropped_conv:
+        _pending_story_id_by_conv.pop(key, None)
+        _pending_story_id_by_conv_at.pop(key, None)
+    if dropped or dropped_conv:
         print(
             f"[flute] story 锚点随 Story 生命周期清理 story={story_id} "
-            f"({reason or 'lifecycle'}) target={','.join(sorted(dropped))}",
+            f"({reason or 'lifecycle'}) target={','.join(sorted(dropped))} "
+            f"conv={len(dropped_conv)}",
             flush=True,
         )
-    return len(dropped)
+    return len(dropped) + len(dropped_conv)
 
 # v4.1: Track conversation_id — {target_agent_id → current conversation_id}.
 # The A2A state machine authority now lives in Flute service (single source).
 # This dict is populated by flute_adapter on inbound (records the sender's
 # conversation_id) and by _send_flute on outbound task/query (generates new).
-# NOTE: single-mapping — one active conversation per target (v4.0 assumption).
+#
+# 🔴 F7（卡片 t_xxxxxxxx）：此前注自陈「single-mapping — one active conversation
+#    per target (v4.0 assumption)」—— **这个假设是错的**：同一对端可以同时跑多路
+#    会话，第二路入站会把第一路覆盖掉 ⇒ 收尾 / 回投落到**最后写入**的那个会话
+#    （错配）。修法与 Hermes v4.7 已修形态同形（见下面「会话维度」段）：
+#    会话已知 ⇒ 按会话查（索引表）；本表**降为「会话未知时的兜底」**。
 _conversation_by_target: dict[str, str] = {}
 
 #: 必须带 `story_id` 的类型（缺 ⇒ 状态机不认）· Types requiring a story context
@@ -273,6 +329,8 @@ _CONVERSATION_REQUIRED_TYPES: tuple[str, ...] = (
 #: 对端最近一次入站的**类型**（``{sender → msg_type}``）—— 由 flute 适配器在入站时
 #: 写入，与 `_pending_story_id` / `_conversation_by_target` **同一形态**。
 #: 用途：判「对端是不是在等我们回一条协议消息」⇒ 见 `_a2a_intermediate_refusal`。
+#: 🔴 F7：**会话已知时不当首选** —— 同一对端的第二路入站会覆盖第一路
+#:    （于是判据看的是「另一路在等什么」）。读口见 :func:`inbound_type_for`。
 _inbound_type_by_sender: dict[str, str] = {}
 
 #: 入站类型 ⇒ 本轮**该回**的协议类型（A2A 状态机）。
@@ -285,23 +343,170 @@ _REQUIRED_REPLY_TYPES: dict[str, tuple[str, ...]] = {
 }
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 会话维度 · The conversation dimension（F7 · 照 Hermes v4.7 已修形态）
+# ══════════════════════════════════════════════════════════════════════
+# 病（已核实）：宿主侧的状态表**只按对端**记 ⇒ 同一对端跑第二路会话时，第二路
+# 覆盖第一路 ⇒ 「收尾 / 回投落到最后写入的那个会话」（错配风险）。
+#
+# 修法三条腿（与 Hermes v4.7 逐条同形）：
+#   ① **会话键带 conversation_id** —— 本仓的「会话键」= 一个**回合**（网关处理
+#      一条入站消息的那一段，串行不重叠）。回合开始处把「本轮入站属于哪个会话」
+#      置位（:func:`note_round_inbound`，由 ``flute_closure.begin_round`` 调），
+#      于是出站不必去猜「活跃会话」，而是**知道本回合在答哪一路**。
+#   ② **按会话建索引** —— `(规范对端键, 会话号) → 值`（story 锚点 / 入站类型 /
+#      会话号 / 欠答案）。旧的按对端表**保留为兜底**（会话未知时才用）。
+#   ③ **回投 / 收尾校验归属** —— 已有对应物（``_a2a_intermediate_refusal`` 与
+#      终态入站不回投），它们现在按**本会话**的入站类型判，而不是「最后一条入站」。
+#
+# 键空间只有一处实现（``flute_target``：``state_key`` / ``conversation_key`` / 
+# ``looks_like_conversation_id``）—— 本模块不另造第二套。
+
+#: 本回合正在处理的入站的**对端**（规范键）/ 它所属的**会话**（``conv-…``）。
+#: 一个回合 = 一条入站消息 ⇒ 这两个值成对置位、成对清空（见 :func:`note_round_inbound`）。
+_round_peer: str = ""
+_round_conversation: str = ""
+
+#: story 锚点 · 按**会话**索引（``(规范对端键, 会话号) → story_id``）—— 首选；
+#: `_pending_story_id` 是会话未知时的兜底。
+_pending_story_id_by_conv: dict[tuple[str, str], str] = {}
+_pending_story_id_by_conv_at: dict[tuple[str, str], float] = {}
+
+#: 入站类型 · 按**会话**索引（``(规范对端键, 会话号) → msg_type``）—— 首选。
+_inbound_type_by_conv: dict[tuple[str, str], str] = {}
+
+#: 「欠答案」（``query`` 已入站、还没真的写出 ``answer``）· 按**会话**索引 —— 首选。
+_pending_query_reply_by_conv: set[tuple[str, str]] = set()
+
+
+def _self_agent_id() -> str:
+    """本方 agent_id（``shepherd:<profile>``）· Own agent id for key folding."""
+    return f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}"
+
+
+def note_round_inbound(peer: str, conversation_id: str = "") -> None:
+    """置位**本回合**的入站归属（对端 ＋ 会话）· Bind the round's inbound attribution.
+
+    位置 = 回合开始（``flute_closure.begin_round``，网关在 ``process()`` **之前**调）。
+    与回合级状态同一生命周期：**每个回合开始时重新置位** ⇒ 上一轮崩在半路留下的
+    归属绝不会被本轮当成自己的（判据同 ``begin_round`` 的注释）。
+
+    🔴 这就是 Hermes v4.7 §①「会话键带 conversation_id」在本仓的落点：出站侧
+    由此**知道**本回合在答哪一路会话，而不必从「最后一条入站」里猜 —— 后者正是
+    「收尾落到最后写入者」的成因。
+
+    Args:
+        peer: 入站的发送方（``agent_id`` / ``display_name`` / ``dm:…``）。
+        conversation_id: 入站携带的会话号（非 ``conv-…`` 形状 ⇒ 视作未知）。
+    """
+    global _round_peer, _round_conversation
+    peer_key, conv = flute_target.state_key(peer, conversation_id, self_agent_id=_self_agent_id())
+    _round_peer = peer_key
+    _round_conversation = conv
+
+
+def end_round() -> None:
+    """清掉本回合的入站归属（回合结束）· Clear the round's inbound attribution."""
+    global _round_peer, _round_conversation
+    _round_peer = ""
+    _round_conversation = ""
+
+
+def round_conversation_for(peer: str) -> str:
+    """本回合**正在答的对端**是否就是 *peer*；是 ⇒ 返回本回合的会话号，否则空串。
+
+    判据 = 规范键相等（不拿原始写法比 —— 见 ``flute_target`` 文档头）。
+    """
+    peer_key = flute_target.canonical_target(peer, self_agent_id=_self_agent_id())
+    if peer_key and peer_key == _round_peer:
+        return _round_conversation
+    return ""
+
+
+def active_conversation(target: str, *, conversation_id: str = "") -> str:
+    """该目标的**活跃会话**（出站用）· Active conversation for an egress.
+
+    优先级（与 Hermes v4.7 §①/§② 同序）：
+
+      ① 显式给的那一个（``conversation_id``）—— 调用方知道自己在哪一路（声明 / 回投）
+      ② **本回合入站所属会话**（对端一致时）—— 「一个 A2A 会话 = 一个回合」
+      ③ 按对端的兜底表（``_conversation_by_target``）—— **会话未知时**才用
+
+    ⚠️ 本函数是「活跃会话」的**唯一读口**：``flute_closure.conversation_for`` 与
+    本模块取会话处都走它（不各写一份 —— 两份必然发散）。
+
+    Args:
+        target: 对端标识（``agent_id`` / ``display_name`` / ``dm:…`` / 原始 target）。
+        conversation_id: 显式会话（空 ⇒ 走 ②③）。
+
+    Returns:
+        会话号；三档都取不到 ⇒ 空串（由服务端判，**不发明会话**）。
+    """
+    explicit = str(conversation_id or "").strip()
+    if explicit:
+        return explicit
+    peer_key = flute_target.canonical_target(target, self_agent_id=_self_agent_id())
+    if not peer_key:
+        return ""
+    round_conv = round_conversation_for(peer_key)
+    if round_conv:
+        return round_conv
+    return _conversation_by_target.get(peer_key, "")
+
+
+def inbound_type_for(target: str) -> str:
+    """该目标**在本会话**最近一条入站的类型 · Last inbound type, conversation-scoped.
+
+    优先级（同上）：① 本回合入站会话下的索引 ② 按对端兜底表（别名匹配）。
+    会话未知 ⇒ 兜底 ⇒ 行为与 F7 之前逐字一致（不回归）。
+
+    Args:
+        target: 对端标识。
+
+    Returns:
+        入站类型（``task`` / ``request`` / ``feedback`` / …）；没有 ⇒ 空串。
+    """
+    peer_key = flute_target.canonical_target(target, self_agent_id=_self_agent_id())
+    if not peer_key:
+        return ""
+    round_conv = round_conversation_for(peer_key)
+    if round_conv:
+        typed = _inbound_type_by_conv.get((peer_key, round_conv), "")
+        if typed:
+            return typed
+        # ⚠️ 会话已知但本会话没有记录 ⇒ **不读按对端的兜底**（那是别的会话的类型，
+        #    拿它判「对端欠不欠回话」正是错配）。空串 = 判不出 ⇒ 闸不开（少拦不误拦）。
+        return ""
+    target_aliases = _peer_aliases(target)
+    return next(
+        (
+            msg_type
+            for sender, msg_type in _inbound_type_by_sender.items()
+            if _peer_aliases(sender) & target_aliases
+        ),
+        "",
+    )
+
+
 def _get_or_create_conv_id(target: str, msg_type: str) -> str:
     """Return the conversation_id to send with this message.
 
     task/query/request open a new conversation → generate a fresh id (发起方生成).
-    feedback/reply/done/deliver/answer reuse the active conversation for this target.
+    feedback/reply/done/deliver/answer reuse the active conversation for this target
+    （F7：**本回合**的会话优先，会话未知才回落按对端的兜底表 —— 见
+    :func:`active_conversation`）。
     chat → empty string (no conversation_id, bypasses state machine).
     """
     if msg_type == "chat":
         return ""
     if msg_type in ("task", "query", "request"):
-        conv_id = f"conv-{uuid.uuid4().hex[:16]}"
+        conv_id = flute_target.new_conversation_id()
         _conversation_by_target[target] = conv_id
         return conv_id
-    return _conversation_by_target.get(target, "")
+    return active_conversation(target)
 
 
-def clear_pending_query(target: str) -> bool:
+def clear_pending_query(target: str, *, conversation_id: str = "") -> bool:
     """清「欠答案」标记 —— **只在答案真的写出之后**调用 · Clear the pending-query mark.
 
     F5（卡片 t_xxxxxxxx）：``query`` 的欠答标记此前在 ``query → answer`` 强制转换
@@ -312,21 +517,59 @@ def clear_pending_query(target: str) -> bool:
     现在唯一清除点是**真的写出**：收尾写出成功 ⇒ ``flute_closure.mark_written``
     调本函数。被拒 ⇒ 标记仍在（可见面不撒谎）。
 
+    🔴 F7：标记按**会话**记（同一对端两路 ``query`` 各欠各的答案）。给 ``conversation_id``
+    ⇒ 只清那一路；不给（会话未知）⇒ 清该对端的**全部**待答槽（旧行为，兜底）。
+
     Args:
         target: 对端标识（``agent_id`` / ``display_name`` / ``dm:…`` / 原始 target）
             —— 与出站侧一致，先折成规范键（:func:`flute_target.canonical_target`）。
+        conversation_id: 写出的那条收尾所属会话（空 ⇒ 该对端全部槽位）。
 
     Returns:
         ``True`` = 真的清掉一条；``False`` = 本来就不在等（或键为空）。
     """
-    key = flute_target.canonical_target(
-        target,
-        self_agent_id=f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}",
-    )
-    if not key or key not in _pending_query_reply:
+    key = flute_target.canonical_target(target, self_agent_id=_self_agent_id())
+    if not key:
+        return False
+    conv = str(conversation_id or "").strip()
+    if flute_target.looks_like_conversation_id(conv):
+        # 会话已知 ⇒ **只清这一路**（两路各欠各的答案，不许互相撤下）。
+        cleared = (key, conv) in _pending_query_reply_by_conv
+        _pending_query_reply_by_conv.discard((key, conv))
+        # 按对端的兜底槽 = 「该对端还有没有**别的**路在等答案」；没了才撤
+        # （兜底槽若留着一条已答完的欠账，会话未知的读侧就会误判「还欠」）。
+        if not any(k[0] == key for k in _pending_query_reply_by_conv):
+            _pending_query_reply.discard(key)
+        return cleared
+    # 会话未知 ⇒ 只能按对端解（旧行为）：该对端**全部**待答槽一起撤。
+    for k in [k for k in _pending_query_reply_by_conv if k[0] == key]:
+        _pending_query_reply_by_conv.discard(k)
+    if key not in _pending_query_reply:
         return False
     _pending_query_reply.discard(key)
     return True
+
+
+def query_awaiting_answer(target: str) -> bool:
+    """对端**在本会话**提过 ``query`` 且答案还没写出（「欠答案」）· Pending query in this session.
+
+    F7：会话已知 ⇒ **只认本会话的待答槽** —— 同一对端的**另一路**欠账不该把本条
+    类型强制改成 ``answer``（那会让这一路收到一个没人问过的答复）。会话未知
+    ⇒ 按对端的兜底槽（旧行为，不回归）。
+
+    Args:
+        target: 对端标识（``agent_id`` / ``display_name`` / ``dm:…`` / 原始 target）。
+
+    Returns:
+        本会话（或会话未知时的该对端）欠着一条答案 ⇒ ``True``。
+    """
+    peer_key = flute_target.canonical_target(target, self_agent_id=_self_agent_id())
+    if not peer_key:
+        return False
+    round_conv = round_conversation_for(peer_key)
+    if round_conv:
+        return (peer_key, round_conv) in _pending_query_reply_by_conv
+    return peer_key in _pending_query_reply
 
 
 # ── F6 · 同因连续拒绝的重试刹车（**回合级**）────────────────────────────
@@ -417,7 +660,9 @@ def _a2a_intermediate_refusal(target: str, effective_type: str) -> str:
     判据三合一，**缺一不拦**（宁可少拦，不可误拦）：
 
       ① 本轮**会话来源**是对端（``origin`` = ``flute:<peer>``）—— 人类会话不拦
-      ② 对端最近一条入站**欠回话**（``task``/``request``/``feedback``/``reply``）
+      ② 对端**在本会话**最近一条入站**欠回话**（``task``/``request``/``feedback``/``reply``）
+         —— F7：按**会话**读（:func:`inbound_type_for`），不再拿「最后一条入站」
+         （同一对端的另一路会话在等什么，与本条无关）
       ③ 本条类型**不是**该回的协议类型（即 ``chat`` / FYI 之类的中间消息）
 
     只拦"发给那个正等回复的对端"的消息：发给别人、发给人类、对端本来就不欠回话
@@ -432,14 +677,7 @@ def _a2a_intermediate_refusal(target: str, effective_type: str) -> str:
     if not (_peer_aliases(peer) & target_aliases):
         return ""
 
-    inbound_type = next(
-        (
-            msg_type
-            for sender, msg_type in _inbound_type_by_sender.items()
-            if _peer_aliases(sender) & target_aliases
-        ),
-        "",
-    )
+    inbound_type = inbound_type_for(target)
     allowed = _REQUIRED_REPLY_TYPES.get(inbound_type)
     if not allowed or effective_type in allowed:
         return ""
@@ -652,7 +890,7 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     #    原先的「先清标记、后拒绝」破了本模块其他闸门严守的纪律
     #    （拒绝时一行状态都不改）。「欠答案」标记改由**真的写出**清除：
     #    收尾写出成功（``flute_closure.mark_written``）→ :func:`clear_pending_query`。
-    if effective_type == "query" and state_key in _pending_query_reply:
+    if effective_type == "query" and query_awaiting_answer(state_key):
         effective_type = "answer"
 
     # ── 🚫 闭合型不能直发（投递归属 · 设计 §3.3）──────────────────────────

@@ -296,6 +296,10 @@ class FluteAdapter(PlatformAdapter):
         # v2.1: Track origin from inbound → {sender: origin}
         # so replies auto-transmit the origin (return-to-origin closed loop).
         self._origin_by_sender: dict[str, str] = {}
+        # 🔴 F7 · 按**会话**索引的 origin（``(规范对端键, conversation_id) → origin``）
+        # —— 同一对端两路会话时 origin 也不得互相覆盖（拿另一路的 origin 回投，
+        # 等于把这条交付挂到别人的来源上）。会话未知 ⇒ 用上面的 per-sender 兜底。
+        self._origin_by_conv: dict[tuple, str] = {}
         # v3.0: WebSocket connection statistics
         self._ws_connect_count = 0
         self._ws_last_connected: float = 0.0
@@ -431,7 +435,16 @@ class FluteAdapter(PlatformAdapter):
             msg_type = str(explicit.get("msg_type") or msg_type or "chat")
         else:
             # v4.1: Inherit last inbound type, with query→answer enforcement
-            last = self._last_inbound_type or "chat"
+            # 🔴 F7：优先取**本会话**的入站类型 —— 同一对端两路会话时，「最后一条
+            #    入站」可能是另一路的，那会让本路回包用错协议类型（甚至误闭合）。
+            #    取不到（会话未知 / 本会话无记录）⇒ 退回适配器级的 last（旧行为）。
+            from shepherd.tools.send_message import inbound_type_for
+
+            last = (
+                inbound_type_for(self._canonical_target(target))
+                or self._last_inbound_type
+                or "chat"
+            )
             if last == "query":
                 msg_type = "answer"
             elif last in _TERMINAL_TYPES:
@@ -512,8 +525,11 @@ class FluteAdapter(PlatformAdapter):
         if conversation_id:
             body["conversation_id"] = conversation_id
         # v2.1: Auto-transmit origin (return-to-origin closed loop).
-        # Priority: inbound-recorded origin (透传) → current session origin → self-initiated.
-        origin = self._origin_by_sender.get(peer_key, "")
+        # Priority: **本会话**记录的 origin（F7）→ 按对端记录的（旧兜底）→ current
+        # session origin → self-initiated.
+        origin = self._origin_by_conv.get((peer_key, conversation_id), "") if conversation_id else ""
+        if not origin:
+            origin = self._origin_by_sender.get(peer_key, "")
         if not origin:
             from shepherd.origin import get_origin
             origin = get_origin()
@@ -988,6 +1004,18 @@ class FluteAdapter(PlatformAdapter):
                     )
                     continue
 
+                # ── F7 · 会话归属（入站腿 · Hermes v4.7 §② 同形）────────────────
+                # 同一份入站事实**记两份**：
+                #   · 按**会话**索引 `(规范对端键, conversation_id)` —— 会话已知时的判据
+                #   · 按对端（旧表）—— 会话未知时的兜底
+                # 键空间只有一处实现（``shepherd.flute_target``：``state_key`` /
+                # ``conversation_key``）—— 本适配器不另折一套（那是本仓反复出现的病）。
+                inbound_conv = str(data.get("conversation_id", "") or "")
+                peer_key = self._canonical_target(sender)
+                conv_key = flute_target.conversation_key(
+                    sender, inbound_conv, self_agent_id=self.agent_id
+                )
+
                 # v4.1: Track story_id from inbound for auto-inheritance.
                 #
                 # 🔴 锚点生命周期**与单条消息的类型闭合解耦**（本卡缺陷 1）：
@@ -998,31 +1026,40 @@ class FluteAdapter(PlatformAdapter):
                 #    （`tools.send_message`）：
                 #      ① Story 生命周期（归档 / 关闭）⇒ `forget_story_anchor`
                 #      ② TTL ⇒ 读时判定（`flow.story.anchor_ttl_seconds`）
+                # 🔴 F7：按**会话**记（同一对端两路会话各有各的脉络，不得互相覆盖）。
                 inbound_story = data.get("story_id", "")
                 if inbound_story and msg_type in _STORY_CARRYING_TYPES:
                     from shepherd.tools.send_message import note_story_anchor
 
-                    note_story_anchor(sender, inbound_story)
+                    note_story_anchor(sender, inbound_story, conversation_id=inbound_conv)
 
                 # v4.1: Track conversation_id from inbound (state machine key in Flute).
                 # Records the sender's conversation_id so our reply reuses it.
-                inbound_conv = data.get("conversation_id", "")
                 if inbound_conv:
                     self._conversation_by_target[sender] = inbound_conv
                     from shepherd.tools.send_message import _conversation_by_target
-                    _conversation_by_target[sender] = inbound_conv
+                    _conversation_by_target[peer_key] = inbound_conv
 
                 # v4.7: Track inbound **type** per sender —— 「对端是不是在等我们回
                 # 一条协议消息」是发消息工具侧要用的判据（A2A 只发交付闸）。
                 # 与上面的 story_id / conversation_id 同一形态：适配器置位、工具只读。
+                # 🔴 F7：**同一份类型记两份** —— 按会话（首选）＋ 按对端（兜底）。
                 from shepherd.tools.send_message import _inbound_type_by_sender
-                _inbound_type_by_sender[sender] = msg_type
+                _inbound_type_by_sender[peer_key] = msg_type
+                if conv_key:
+                    from shepherd.tools.send_message import _inbound_type_by_conv
+                    _inbound_type_by_conv[conv_key] = msg_type
 
                 # 提问-作答（异步待答形态）：对端 `reply` 到达 ⇒ **解除「待答」**
                 # （该会话不再挂在等待面上；本回合就是它的续回合 —— 照常进上下文）。
-                if msg_type == "reply" and flute_closure.clear_awaiting(sender):
+                # 🔴 F7：按**会话**解 —— 同一对端两路 `feedback` 时，别把另一路的
+                #    待答一起撤下（`inbound_conv` 未知 ⇒ 退回按对端解，旧行为）。
+                if msg_type == "reply" and flute_closure.clear_awaiting(
+                    sender, conversation_id=inbound_conv
+                ):
                     print(
-                        f"[flute] 待答已解除（收到 reply）· target={sender}",
+                        f"[flute] 待答已解除（收到 reply）· target={peer_key} "
+                        f"conv={inbound_conv or '-'}",
                         flush=True,
                     )
 
@@ -1032,11 +1069,21 @@ class FluteAdapter(PlatformAdapter):
                 inbound_origin = data.get("origin", "")
                 if inbound_origin:
                     self._origin_by_sender[sender] = inbound_origin
+                    # F7：按会话再记一份（同一对端两路会话时 origin 不得互相覆盖）。
+                    if conv_key:
+                        self._origin_by_conv[conv_key] = inbound_origin
 
                 # v4.1: Track pending query replies for tool-level enforcement
+                # 🔴 F7：按**会话**记（同一对端两路 `query` 各欠各的答案）＋ 按对端兜底。
                 if msg_type == "query":
-                    from shepherd.tools.send_message import _pending_query_reply
-                    _pending_query_reply.add(sender)
+                    from shepherd.tools.send_message import (
+                        _pending_query_reply,
+                        _pending_query_reply_by_conv,
+                    )
+
+                    _pending_query_reply.add(peer_key)
+                    if conv_key:
+                        _pending_query_reply_by_conv.add(conv_key)
 
                 # v3.2: Only bridge OUTBOUND (own messages). Inbound messages
                 # are the sender's responsibility — their bridge already forwarded.
