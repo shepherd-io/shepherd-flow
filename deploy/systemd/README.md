@@ -28,7 +28,10 @@
 
 一键安装器 `scripts/install.sh` **只调**它，不自己拼 unit 文本、也不自己拼单元名：
 
-    bash scripts/install.sh --dir <安装目录> --profile <id> --model <模型> [--admin] [--no-enable] [--dry-run]
+    # 管理员实例：--admin 自带框架默认身份（muyangren / 牧羊人）⇒ 不用再给 --profile/--name
+    bash scripts/install.sh --dir <安装目录> --model <模型> --admin [--no-enable] [--dry-run]
+    # 其他实例：身份是这台部署特有的 ⇒ 必须显式 --profile（缺它即用法错误、退出码 2）
+    bash scripts/install.sh --dir <安装目录> --model <模型> --profile <id> [--no-enable] [--dry-run]
 
 **单元名由角色派生（单一真源）**：读实例 `profile.yaml` 顶层 `role` ——
 `platform-admin` ⇒ `shepherd-listener.service`（管理员一眼可辨），其余（未声明 / 读不到）
