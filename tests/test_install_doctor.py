@@ -24,6 +24,18 @@
 
 全部用例跑在 tmp 上：不碰 ``$SHEPHERD_HOME``，不碰 ``~/.config/systemd/user``。
 
+解释器口径（为什么用例要**自造 `.venv`**）
+    doctor 的「框架解释器」判据是**落点自己的** ``<检出>/.venv/bin/python`` 且
+    它能 ``import shepherd``（``scripts/install.sh`` 的 ``doctor_python()``），
+    **无兜底**：取不到就把 C1/C3/C4/D2/H/G 逐项降级成 ``[WARN] … 取不到``
+    （有意为之 —— 绝不猜）。CI 用 ``pip install -e ".[dev]"`` 装进 setup-python
+    的解释器，**从不建 `.venv`** ⇒ 凡是「落点有解释器才成立」的断言在 CI 上必红。
+    故本文件统一用 :func:`_checkout_with_venv`（tmp 里造一个 git 检出，把本测试
+    解释器软链成 ``<检出>/.venv/bin/python``）并以 ``--dir`` 指过去：让「有解释器」
+    这一态在离线 tmp 里与真机同构，**不为测试改一行生产脚本**。
+    「无 `.venv` 的检出」那一态由 :func:`test_missing_venv_is_fail_with_fix_command`
+    专门钉住（两个方向都留在文件里）。
+
 Design: docs/design/configuration.md §7.6
 """
 
@@ -35,6 +47,8 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -72,8 +86,9 @@ def _run_doctor(
 ) -> tuple[subprocess.CompletedProcess, Path]:
     """在**隔离 HOME** 里真跑 ``install.sh doctor``。
 
-    落点默认 = 脚本自己所在的检出（本仓）⇒ 不传 ``--dir`` 时 B 段判的是本仓，
-    于是「缺 venv / 缺单元 / 配置为空」这些场景可以**逐个独立**地造出来。
+    落点由 ``--dir`` 显式给出（见 :func:`_checkout_with_venv`），或默认 = 脚本自己
+    所在的检出（本仓）—— 不传 ``--dir`` 时 B 段判的是本仓，于是「缺 venv / 缺单元 /
+    配置为空」这些场景可以**逐个独立**地造出来。
     """
     home = home or (root / "home")
     home.mkdir(parents=True, exist_ok=True)
@@ -292,6 +307,51 @@ def _git_repo(path: Path) -> Path:
     return path
 
 
+def _checkout_with_venv(root: Path, *, name: str = "checkout") -> Path:
+    """造一个「**落点自带框架解释器**」的最小检出（git 检出 + 真 venv 形态的 ``.venv``）。
+
+    为什么用例要自造 ``.venv``：doctor 的框架解释器判据是**落点自己的**
+    ``<检出>/.venv/bin/python`` 且能 ``import shepherd``（见 ``scripts/install.sh``
+    的 ``doctor_python()``），**没有兜底** —— 拿不到就逐项降级为
+    ``[WARN] … 取不到``（有意为之）。CI 用 ``pip install -e ".[dev]"`` 装进
+    setup-python 的解释器，**从不建 ``.venv``**，于是「落点有解释器才成立」的断言
+    在 CI 上必红。
+
+    做法：``bin/python`` 软链到**本测试解释器**（``sys.executable``；本模块自己就
+    ``import shepherd``，故它必然能 ``import shepherd``），并补上 interpreter 定位
+    依赖的两件套 —— ``pyvenv.cfg``（venv 探测以 ``argv[0]`` 所在目录为准）与
+    ``lib/pythonX.Y/site-packages`` 软链（依赖与 editable 装的本仓库真正的来源）。
+    **裸软链不够**：少了这两样，解释器退回 base 前缀 ⇒ ``import shepherd`` 直接
+    ModuleNotFoundError（实测 2026-10-08）。另把本检出的 ``src/`` 软链进去，使 F2 的
+    迁移基准（文件数）与 ``_mig_count()`` 同源 —— **生产脚本一行不改**。
+    """
+    checkout = _git_repo(root / name)
+    os.symlink(REPO_ROOT / "src", checkout / "src")
+    venv = checkout / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    venv_py = venv / "bin" / "python"
+    os.symlink(sys.executable, venv_py)
+    ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    site = venv / "lib" / ver / "site-packages"
+    site.parent.mkdir(parents=True)
+    os.symlink(sysconfig.get_paths()["purelib"], site)
+    (venv / "pyvenv.cfg").write_text(
+        f"home = {Path(os.path.realpath(sys.executable)).parent}\n"
+        "include-system-site-packages = false\n"
+        f"version = {sys.version.split()[0]}\n"
+    )
+    # 与 doctor 同口径地验一次（同 cwd）：过不了就**当场报错**，不静默降级
+    probe = subprocess.run(
+        [str(venv_py), "-c", "import shepherd"],
+        capture_output=True, text=True, check=False, env={**os.environ}, cwd=str(root),
+    )
+    assert probe.returncode == 0, (
+        "落点解释器必须能 import shepherd（doctor 的口径；"
+        f"{venv_py} → {sys.executable}: {probe.stderr.strip()[:200]}）"
+    )
+    return checkout
+
+
 # ══════════════════════════════════════════════════════════════════════
 # D12 · 形态：一行一检查 + 分层齐全 + 退出码
 # ══════════════════════════════════════════════════════════════════════
@@ -322,20 +382,28 @@ def test_doctor_reports_one_line_per_check_across_all_layers(tmp_path):
 
 
 def test_doctor_exit_codes_follow_fail_presence(tmp_path):
-    """D12：无 FAIL ⇒ 0；有 FAIL ⇒ 1（两种都实造一次）。"""
+    """D12：无 FAIL ⇒ 0；有 FAIL ⇒ 1（两种都实造一次）。
+
+    两边都用 :func:`_checkout_with_venv` 当落点：落点自带解释器才是真机的形态，
+    好让「全绿」真的全绿、「失败」的 FAIL 只来自**缺失的身份**（C1/D1）。
+    """
     # 全绿形态
+    checkout = _checkout_with_venv(tmp_path / "ok")
     home, _sh, unit_dir = _healthy_world(tmp_path / "ok")
-    ok, _ = _run_doctor(tmp_path / "ok", "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    ok, _ = _run_doctor(
+        tmp_path / "ok", "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
     assert ok.returncode == 0, _out(ok)
     assert "[FAIL]" not in _out(ok)
     assert "退出码 0" in _out(ok)
 
     # 失败形态：身份没建（C1/D1 必红）
+    checkout2 = _checkout_with_venv(tmp_path / "bad")
     home2 = tmp_path / "bad" / "home"
     home2.mkdir(parents=True)
     bad, _ = _run_doctor(
-        tmp_path / "bad", "--profile", "ghost", "--unit-dir", tmp_path / "bad" / "units",
-        home=home2,
+        tmp_path / "bad", "--profile", "ghost", "--dir", checkout2,
+        "--unit-dir", tmp_path / "bad" / "units", home=home2,
     )
     assert bad.returncode == 1, _out(bad)
     assert "[FAIL]" in _out(bad)
@@ -375,8 +443,11 @@ def test_doctor_is_read_only(tmp_path):
 
 def test_doctor_never_prints_credential_values(tmp_path):
     """红线：env 里的**值**绝不进屏幕（只报「空 / 非空」）。"""
+    checkout = _checkout_with_venv(tmp_path)
     home, _sh, unit_dir = _healthy_world(tmp_path)
-    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
     out = _out(proc)
     assert SENTINEL not in out, "哨兵凭据值泄漏到输出里"
     # 键名可以出现（那才是给人看的信息），值不可以
@@ -405,9 +476,12 @@ def test_missing_venv_is_fail_with_fix_command(tmp_path):
 
 def test_empty_shared_env_value_is_fail_saying_not_filled(tmp_path):
     """``shared.env`` 键存在但**值为空** ⇒ FAIL，且提示「值未填」。"""
+    checkout = _checkout_with_venv(tmp_path)
     home, shepherd_home, unit_dir = _healthy_world(tmp_path)
     _write_env(shepherd_home / "shared.env", ["SHEPHERD_API_KEY="])
-    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
     line = _line(proc, "C3 模型凭据")
     assert line.startswith("[FAIL]"), line
     assert "未填" in line
@@ -416,10 +490,13 @@ def test_empty_shared_env_value_is_fail_saying_not_filled(tmp_path):
 
 def test_missing_api_key_names_the_key(tmp_path):
     """``api_key_env`` 指向的键**不存在** ⇒ FAIL 并**指名键名**。"""
+    checkout = _checkout_with_venv(tmp_path)
     home, shepherd_home, unit_dir = _healthy_world(tmp_path)
     _write_profile_yaml(shepherd_home, "demo", role="platform-admin", api_key_env="GHOST_KEY_X")
     _write_env(shepherd_home / "shared.env", ["SOME_OTHER_KEY=x"])
-    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
     line = _line(proc, "C3 模型凭据")
     assert line.startswith("[FAIL]"), line
     assert "GHOST_KEY_X" in line
@@ -427,12 +504,15 @@ def test_missing_api_key_names_the_key(tmp_path):
 
 def test_feishu_reference_empty_is_fail(tmp_path):
     """``profile.env`` 的飞书键（app_id_env 同名）为空 ⇒ FAIL，且只报空/非空。"""
+    checkout = _checkout_with_venv(tmp_path)
     home, shepherd_home, unit_dir = _healthy_world(tmp_path)
     _write_env(
         shepherd_home / "profiles" / "demo" / "profile.env",
         ["FEISHU_APP_ID=", "FEISHU_APP_SECRET=dummy"],
     )
-    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
     line = _line(proc, "C4 飞书凭据引用")
     assert line.startswith("[FAIL]"), line
     assert "FEISHU_APP_ID" in line
