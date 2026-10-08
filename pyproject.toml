@@ -20,7 +20,7 @@ name = "shepherd"
 version = "0.1.0"
 description = "Shepherd — the agent framework where processes grow"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 license = { text = "MIT" }
 dependencies = [
     "httpx",

@@ -83,6 +83,9 @@ def _run_doctor(
         "SHEPHERD_HOME": str(home / ".shepherd"),
     }
     env.pop("SHEPHERD_PROFILE", None)
+    # 自取开关不许从外层环境漏进来（否则用例的形态由运行者的 shell 决定）
+    for _k in ("SHEPHERD_UV_URL", "SHEPHERD_UV_SHA256", "SHEPHERD_UV_MIRROR"):
+        env.pop(_k, None)
     env.update(extra_env or {})
     proc = subprocess.run(
         ["bash", str(INSTALL_SH), "doctor", *[str(a) for a in args]],
@@ -300,7 +303,7 @@ def test_doctor_reports_one_line_per_check_across_all_layers(tmp_path):
     proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
     out = _out(proc)
 
-    for label in ("A1 git", "A2 python3", "A3", "A4", "A5", "A6 venv 能力",
+    for label in ("A1 git", "A2 系统 python3", "A3", "A4", "A5", "A6 venv 能力",
                   "B1 检出", "B2", "B3 解释器", "B4",
                   "C1 profile.yaml", "C2 shared.env", "C3 模型凭据", "C4 飞书凭据引用",
                   "D1 单元", "D2 单元名与角色", "D3 启用态", "D4 运行态", "D5 单元变量",
@@ -690,7 +693,25 @@ def test_doctor_usage_and_exit_code_contract_documented(tmp_path):
 # ══════════════════════════════════════════════════════════════════════
 
 
-def _bare_ubuntu_python(bin_dir: Path, *, ensurepip_ok: bool = False) -> str:
+def _fake_uname(bin_dir: Path, *, machine: str = "mips64", system: str = "Linux") -> None:
+    """装一个假 `uname`（PATH 前置）：把本机伪装成**pin 表里没有的**平台。
+
+    用途：造「自取不可得」的形态（平台无对应 uv 产物）—— 这是本卡升级「第 1 步必需项」
+    后仍必须存在的那条 FAIL 路径。它只影响 uv_bootstrap_target 的平台判定，
+    其余命令（git / tar / curl…）照常走真身。
+    """
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    p = bin_dir / "uname"
+    p.write_text(
+        "#!/bin/sh\n"
+        f"case \"$1\" in\n  -s) echo {shlex.quote(system)} ;;\n  *) echo {shlex.quote(machine)} ;;\nesac\n"
+    )
+    p.chmod(0o755)
+
+
+def _bare_ubuntu_python(
+    bin_dir: Path, *, ensurepip_ok: bool = False, no_self_fetch: bool = False
+) -> str:
     """造「裸 Ubuntu」形态的 python3 + 受限 PATH，返回该 PATH。
 
     假 python3 是一层**转发器**（其余一律交给真解释器），只对「建 venv 的能力」说不行：
@@ -701,6 +722,9 @@ def _bare_ubuntu_python(bin_dir: Path, *, ensurepip_ok: bool = False) -> str:
 
     返回的 PATH 不含 uv 所在目录（``/usr/bin:/bin`` 之外只加假 python3 的目录）
     ⇒ 「有 uv 就没有这个问题」那条路也一并断掉，正是现场那台机器的形态。
+
+    ``no_self_fetch=True`` 再多加一个**假 uname**（平台不在 pin 表内）⇒ 自取这条路
+    也不可得 —— 「自取 + 兜底都不可得」才是那个真正的必需项。
     """
     real = shutil.which("python3")
     assert real, "本用例需要真的 python3（假解释器只是一层转发）"
@@ -718,17 +742,128 @@ def _bare_ubuntu_python(bin_dir: Path, *, ensurepip_ok: bool = False) -> str:
         f'exec {shlex.quote(real)} "$@"\n'
     )
     stub.chmod(0o755)
+    if no_self_fetch:
+        _fake_uname(bin_dir)
     return f"{bin_dir}:/usr/bin:/bin"
 
 
+def _path_without_python3(bin_dir: Path) -> str:
+    """一条**没有 python3** 的 PATH（其余系统命令照常）：把 /usr/bin 的非 python* 命令软链进来。
+
+    模拟「精简发行版 / 容器里没有系统 python3」—— A2 不该因此 FAIL（安装器用 uv 自取
+    Python）；同时它也不再是第 1 步的必需项。
+    """
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    linked = 0
+    for name in sorted(os.listdir("/usr/bin")):
+        if name.startswith("python"):
+            continue
+        src = os.path.join("/usr/bin", name)
+        dst = bin_dir / name
+        if os.path.lexists(dst) or not os.path.isfile(src):
+            continue
+        try:
+            os.symlink(src, dst)
+            linked += 1
+        except OSError:
+            continue
+    assert linked > 100, f"软链进来的系统命令太少（{linked}）—— PATH 形态不成立"
+    return str(bin_dir)
+
+
+#: 假 uv 的脚本体：只实现安装器真正会用到的子命令（--version / python find / python install /
+#: venv / sync）。``venv`` 用**软链真解释器**当 bin/python（够 install.sh 判「解释器已建」）；
+#: 其余子命令一律成功返回 —— 本卡验的是「自取链路」，不是 uv 本身。
+#:
+#: ``state_dir`` + ``record`` 用来复现「托管解释器尚未安装」的时序（真机裸机形态）：
+#:   * ``python find`` —— ``<state_dir>/installed`` 不存在时**失败**（真机上此时确实找不到
+#:     Python $PY_PIN）⇒ 安装器必须走 ``python install`` —— 而那条路径内部有 UI 输出，
+#:     正是「值通道被污染」的现场；
+#:   * ``python install`` —— 记下「装好了」；
+#:   * ``venv`` —— 把收到的 argv **逐行落盘**（``record``）供断言精确比对 ``--python`` 的值。
+def _fake_uv_script(
+    real_python: str, *, state_dir: Path | None = None, record: Path | None = None
+) -> str:
+    q = shlex.quote
+    if state_dir is not None:
+        find = f'test -f {q(str(state_dir / "installed"))} && echo {q(real_python)} || exit 1'
+        install = f"mkdir -p {q(str(state_dir))}; : > {q(str(state_dir / 'installed'))}"
+    else:
+        find = f"echo {q(real_python)}"
+        install = ":"
+    lines = [
+        "#!/bin/sh",
+        'case "$1" in',
+        '  --version|-V) echo "uv 0.12.3 (fake)" ;;',
+        "  python)",
+        '    case "$2" in',
+        f"      find) {find} ;;",
+        f"      install) {install} ;;",
+        "      *) : ;;",
+        "    esac ;;",
+        "  venv)",
+    ]
+    if record is not None:
+        lines += [
+            f"    : > {q(str(record))}",
+            f"    for a in \"$@\"; do printf '%s\\n' \"$a\" >> {q(str(record))}; done",
+        ]
+    lines += [
+        '    for v in "$@"; do :; done',
+        '    mkdir -p "$v/bin"',
+        f'    ln -sf {q(real_python)} "$v/bin/python"',
+        "    ;;",
+        "esac",
+        "exit 0",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _fake_uv_tarball(root: Path, *, kind: str = "ok") -> tuple[Path, str]:
+    """造一个「uv 产物」tar.gz 并返回 ``(路径, sha256)``（现算，不写死）。
+
+    kind:
+      * ``ok``     —— 内含可运行的 ``uv``（自取成功路径）
+      * ``norun``  —— 内含**跑不起来**的 ``uv``（shebang 指向不存在的解释器 ⇒ 不可执行）
+      * ``nouvd``  —— 是合法 tar.gz 但没有 ``uv`` 文件（解包失败的另一支）
+      * ``garbage``—— 不是 tar.gz（解包失败）
+    """
+    import io
+    import tarfile
+
+    root.mkdir(parents=True, exist_ok=True)
+    real_python = shutil.which("python3") or "/usr/bin/python3"
+    archive = root / f"uv-fake-{kind}.tar.gz"
+    if kind == "garbage":
+        archive.write_bytes(b"\x1f\x8b\x08\x00this-is-not-a-real-gzip-stream\x00" * 3)
+        return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        if kind == "nouvd":
+            payload = b"#!/bin/sh\necho not-uv\n"
+            info = tarfile.TarInfo("uv-0.12.3-linux-x86_64/other")
+        elif kind == "norun":
+            payload = b"#!/nonexistent/interpreter\n"
+            info = tarfile.TarInfo("uv-0.12.3-linux-x86_64/uv")
+        else:
+            payload = _fake_uv_script(real_python).encode()
+            info = tarfile.TarInfo("uv-0.12.3-linux-x86_64/uv")
+        info.size = len(payload)
+        info.mode = 0o755
+        tar.addfile(info, io.BytesIO(payload))
+    archive.write_bytes(buf.getvalue())
+    return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
+
+
 def test_venv_capability_fails_early_on_bare_ubuntu(tmp_path):
-    """A6：无 uv 且缺 ensurepip ⇒ **A 段就 FAIL**，并给出可复制的修复命令。
+    """A6：无 uv、**无法自取**（平台不在 pin 表内）且缺 ensurepip ⇒ A 段就 FAIL 并给命令。
 
     钉的是「不把失败推迟到第 3 步」：用户该在自检里就看到「一条 apt 或一个 uv」，
     而不是到第 3 步去读 Python 的英文原文。
     """
     home, _sh, unit_dir = _healthy_world(tmp_path)
-    path = _bare_ubuntu_python(tmp_path / "fakebin")
+    path = _bare_ubuntu_python(tmp_path / "fakebin", no_self_fetch=True)
     if shutil.which("uv", path=path):
         pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— FAIL 形态无从构造")
     proc, _ = _run_doctor(
@@ -744,33 +879,63 @@ def test_venv_capability_fails_early_on_bare_ubuntu(tmp_path):
     assert proc.returncode == 1, out
 
 
-def test_venv_capability_ok_says_which_path_works(tmp_path):
-    """A6 的 OK 形态要说清**走的是哪条路**（uv / python3 -m venv），不靠读者猜。"""
+def test_venv_capability_three_states_say_which_path_works(tmp_path):
+    """A6 三态各自说清**走的是哪条路**（uv / 自取 uv / python3 -m venv），不靠读者猜。
+
+    态 ①：uv 在 PATH（本机形态）⇒ OK「建 venv 不依赖 ensurepip」
+    态 ②：无 uv 但能自取（裸 Ubuntu：有 curl、平台在 pin 表内）⇒ OK「将自取 uv <pin>」
+    态 ③：无 uv 且不能自取、但 ensurepip 就位 ⇒ OK「python3 -m venv 可用」
+    """
     home, _sh, unit_dir = _healthy_world(tmp_path)
-    has_uv = shutil.which("uv") is not None
-    has_ensurepip = (
-        subprocess.run(
-            ["python3", "-c", "import ensurepip"], capture_output=True, check=False
-        ).returncode
-        == 0
-    )
-    if not (has_uv or has_ensurepip):
-        pytest.skip("本机既无 uv 也无 ensurepip ⇒ 造不出 A6 的 OK 形态")
-    proc, _ = _run_doctor(
-        tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home, timeout=120
-    )
-    line = _line(proc, "A6 venv 能力")
-    assert line.startswith("[OK]"), line
-    assert ("不依赖 ensurepip" in line) or ("python3 -m venv 可用" in line), line
+
+    # 态 ① —— 真 uv 在 PATH 上（本机装了 uv 才有此形态；没有就跳过这一态）
+    if shutil.which("uv"):
+        proc1, _ = _run_doctor(
+            tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home, timeout=120
+        )
+        line1 = _line(proc1, "A6 venv 能力")
+        assert line1.startswith("[OK]"), line1
+        assert "不依赖 ensurepip" in line1, line1
+
+    # 态 ② —— 裸 Ubuntu（无 uv）+ 有下载工具 + 平台在 pin 表内 ⇒ 自取
+    bin2 = tmp_path / "fakebin-self"
+    path2 = _bare_ubuntu_python(bin2)
+    if not shutil.which("uv", path=path2):
+        proc2, _ = _run_doctor(
+            tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home,
+            extra_env={"PATH": path2}, timeout=120,
+        )
+        line2 = _line(proc2, "A6 venv 能力")
+        assert line2.startswith("[OK]"), line2
+        assert "将自取 uv" in line2, line2
+        # A5 同源：缺 uv 但能自取 ⇒ 说「将自取」，**不再**说「将回退」
+        assert _line(proc2, "A5 uv").startswith("[OK]"), _out(proc2)
+        assert "将自取 uv" in _line(proc2, "A5 uv"), _line(proc2, "A5 uv")
+
+    # 态 ③ —— 不能自取，但 ensurepip 就位 ⇒ 回退 python3 -m venv
+    bin3 = tmp_path / "fakebin-fallback"
+    path3 = _bare_ubuntu_python(bin3, ensurepip_ok=True, no_self_fetch=True)
+    if not shutil.which("uv", path=path3):
+        line3 = _line(
+            _run_doctor(
+                tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home,
+                extra_env={"PATH": path3}, timeout=120,
+            )[0],
+            "A6 venv 能力",
+        )
+        assert line3.startswith("[OK]"), line3
+        assert "python3 -m venv 可用" in line3, line3
 
 
 def test_installer_stage_venv_failure_keeps_stderr_and_adds_fix(tmp_path):
-    """第 3 步回退路径失败：**保留** Python 英文原文，**追加**一行可复制修复指引。
+    """第 3 步兜底路径失败：**保留** Python 英文原文，**追加**一行可复制修复指引。
 
-    真跑安装器（隔离 HOME / --dir，``--skip-profile --no-enable``）：第 3 步就失败
-    ⇒ 阶段 4 之后一概不落盘，且退出码仍是「安装失败 = 1」（三态语义不动）。
+    造的是「uv 完全不可得」（平台不在 pin 表内 + PATH 里无 uv）⇒ 安装器走
+    `python3 -m venv` 兜底，而裸 Ubuntu 上它必然失败。真跑安装器（隔离 HOME /
+    --dir，``--skip-profile --no-enable``）：第 3 步就失败 ⇒ 阶段 4 之后一概不落盘，
+    且退出码仍是「安装失败 = 1」（三态语义不动）。
     """
-    path = _bare_ubuntu_python(tmp_path / "fakebin")
+    path = _bare_ubuntu_python(tmp_path / "fakebin", no_self_fetch=True)
     if shutil.which("uv", path=path):
         pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— 回退路径无从构造")
     home = tmp_path / "home"
@@ -787,8 +952,20 @@ def test_installer_stage_venv_failure_keeps_stderr_and_adds_fix(tmp_path):
     assert not (tmp_path / "dest" / ".venv").exists(), out
 
 
-def _run_installer(root: Path, path: str, home: Path) -> subprocess.CompletedProcess:
-    """真跑安装器第 1–3 步（隔离 HOME / --dir / --repo-url 指向本仓，离线可用）。"""
+def _run_installer(
+    root: Path,
+    path: str,
+    home: Path,
+    *,
+    dest: Path | None = None,
+    extra_env: dict | None = None,
+    timeout: int = 180,
+) -> subprocess.CompletedProcess:
+    """真跑安装器（隔离 HOME / --dir / --repo-url 指向本仓，离线可用）。
+
+    默认 ``--skip-profile --no-enable`` ⇒ 只走 1–5 阶段（本卡验的是「自取工具链 → 建
+    venv」这条链）。``dest`` 已存在且是 git 检出时被**复用**（跳过 clone，省时间）。
+    """
     env = {
         **os.environ,
         "PATH": path,
@@ -797,20 +974,25 @@ def _run_installer(root: Path, path: str, home: Path) -> subprocess.CompletedPro
         "SHEPHERD_INSTALL_VERBOSE": "1",
     }
     env.pop("SHEPHERD_PROFILE", None)
+    # 自取开关一律由用例显式给出（外层环境带来的不算，见 _run_doctor 同款收敛）
+    for _k in ("SHEPHERD_UV_URL", "SHEPHERD_UV_SHA256", "SHEPHERD_UV_MIRROR"):
+        env.pop(_k, None)
+    env.update(extra_env or {})
     return subprocess.run(
-        ["bash", str(INSTALL_SH), "--dir", str(root / "dest"),
+        ["bash", str(INSTALL_SH), "--dir", str(dest or (root / "dest")),
          "--repo-url", str(REPO_ROOT), "--skip-profile", "--no-enable"],
-        capture_output=True, text=True, check=False, env=env, cwd=str(root), timeout=180,
+        capture_output=True, text=True, check=False, env=env, cwd=str(root), timeout=timeout,
     )
 
 
-def test_installer_prerequisites_stop_at_step_1_on_bare_ubuntu(tmp_path):
-    """裸 Ubuntu（无 uv、无 python3-venv）⇒ **第 1 步**就停，且**不再**宣称「将回退」。
+def test_installer_prerequisites_stop_at_step_1_when_self_fetch_impossible(tmp_path):
+    """「自取 + 兜底都不可得」⇒ **第 1 步**就停，且**不再**宣称「将回退」。
 
-    「uv 缺失 ⇒ 将回退 python3 -m venv + pip」在回退路径也不可用时是**误导**：它把
-    用户引向一条不存在的路。此时 uv 的缺失升级为必需项，且必须给出两条可复制命令。
+    「无 uv ⇒ 将回退 python3 -m venv + pip」在回退路径也不可用时是**误导**：它把用户
+    引向一条不存在的路。此处自取也不可得（平台不在 pin 表内）⇒ uv 的缺失升级为必需项，
+    且必须给出两条可复制命令。本卡把「缺 uv 且缺 ensurepip」升级为「自取 + 兜底都不可得」。
     """
-    path = _bare_ubuntu_python(tmp_path / "fakebin")
+    path = _bare_ubuntu_python(tmp_path / "fakebin", no_self_fetch=True)
     if shutil.which("uv", path=path):
         pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— 必需项形态无从构造")
     home = tmp_path / "home"
@@ -820,18 +1002,47 @@ def test_installer_prerequisites_stop_at_step_1_on_bare_ubuntu(tmp_path):
     assert proc.returncode == 1, out
     assert "缺少必需前提" in out, out
     assert "建 venv 的能力" in out, out
+    assert "无法自取" in out, out
     assert "astral.sh/uv/install.sh" in out, out
     assert "apt install -y python3" in out and "-venv" in out, out
     # 误导性降级项不许再出现（该场景下回退路径根本不存在）
     assert "将回退 python3 -m venv + pip" not in out, out
+    # 也**不许**再报「python3 >= 3.11（必需）」—— 系统 python3 已不是硬前提
+    assert "python3 >= 3.11（必需）" not in out, out
     # 停在第 1 步：第 2 步（取代码）不许开始
     assert "2/9" not in out, out
     assert not (tmp_path / "dest").exists(), out
 
 
+def test_installer_prerequisites_pass_on_bare_ubuntu_when_self_fetch_available(tmp_path):
+    """裸 Ubuntu（无 uv、无 python3-venv）但**能自取** ⇒ 第 1 步不再停：降级项改为「将自取」。
+
+    这是本卡的核心语义升级：那条旧的「必需项」现在只是「安装器自己解决」的一件事。
+    """
+    path = _bare_ubuntu_python(tmp_path / "fakebin")
+    if shutil.which("uv", path=path):
+        pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— 裸机形态无从构造")
+    home = tmp_path / "home"
+    home.mkdir()
+    dest = _git_repo(tmp_path / "dest")  # 预置检出 ⇒ 跳过 clone，直接进第 3 步
+    artifact, digest = _fake_uv_tarball(tmp_path / "artifacts", kind="ok")
+    proc = _run_installer(
+        tmp_path, path, home, dest=dest,
+        extra_env={"SHEPHERD_UV_URL": str(artifact), "SHEPHERD_UV_SHA256": digest},
+        timeout=180,
+    )
+    out = proc.stdout + proc.stderr
+    assert "缺少必需前提" not in out, out
+    assert "2/9" in out, out
+    assert "将自取 uv" in out, out
+    # 一路跑过 venv 阶段（本用例的判据止于此；其后凭据/身份类失败不属本卡）
+    assert "uv venv（Python" in out, out
+    assert (dest / ".venv" / "bin" / "python").exists(), out
+
+
 def test_installer_keeps_uv_downgrade_when_venv_fallback_works(tmp_path):
-    """缺 uv **但**回退路径可用 ⇒ 维持降级项（如实告知，不误报为必需）。"""
-    path = _bare_ubuntu_python(tmp_path / "fakebin", ensurepip_ok=True)
+    """缺 uv、**不能自取**、但兜底路径可用 ⇒ 维持降级项（如实告知，不误报为必需）。"""
+    path = _bare_ubuntu_python(tmp_path / "fakebin", ensurepip_ok=True, no_self_fetch=True)
     if shutil.which("uv", path=path):
         pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— 降级项形态无从构造")
     home = tmp_path / "home"
@@ -841,3 +1052,286 @@ def test_installer_keeps_uv_downgrade_when_venv_fallback_works(tmp_path):
     # 前提检查通过（第 3 步才失败，本用例只看第 1 步的口径）
     assert "将回退 python3 -m venv + pip" in out, out
     assert "缺少必需前提" not in out, out
+    assert "将自取 uv" not in out, out
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 自取 uv · ensure_uv（成功 / 四类失败分因 / 镜像兜底 / 复用既有 uv / 免 sudo）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _forbid_escalation(bin_dir: Path) -> None:
+    """把 sudo / apt / apt-get 换成**会尖叫的假命令**（PATH 前置）。
+
+    安装器自取工具链全程必须免 sudo；一旦它真的提权，输出里就会出现标记 ⇒ 用例当场红。
+    这比 grep 源码可靠：它验的是**真跑时的调用行为**，不是「文本里有没有 sudo」。
+    """
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for tool in ("sudo", "apt", "apt-get", "doas"):
+        p = bin_dir / tool
+        p.write_text(f"#!/bin/sh\necho 'ESCALATION-ATTEMPTED: {tool} $*' >&2\nexit 99\n")
+        p.chmod(0o755)
+
+
+def _bare_toolchain_proc(tmp_path: Path, *, extra_env: dict, timeout: int = 180):
+    """裸 PATH（无 uv）+ 预置检出 + 禁止提权的假命令：跑到第 3 步即止。
+
+    返回 ``(proc, out, dest, home)``。共用装置保证：每个自取用例都同时证明「免 sudo」。
+    """
+    bin_dir = tmp_path / "fakebin"
+    path = _bare_ubuntu_python(bin_dir)
+    if shutil.which("uv", path=path):
+        pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— 自取形态无从构造")
+    _forbid_escalation(bin_dir)
+    home = tmp_path / "home"
+    home.mkdir()
+    dest = _git_repo(tmp_path / "dest")  # 预置检出 ⇒ 跳过 clone，直接进第 3 步
+    proc = _run_installer(tmp_path, path, home, dest=dest, extra_env=extra_env, timeout=timeout)
+    out = proc.stdout + proc.stderr
+    assert "ESCALATION-ATTEMPTED" not in out, f"自取过程试图提权（必须免 sudo）:\n{out}"
+    return proc, out, dest, home
+
+
+def _store_entries(home: Path) -> list[str]:
+    store = home / ".shepherd" / "tools"
+    return sorted(p.name for p in store.iterdir()) if store.is_dir() else []
+
+
+def test_self_fetch_uv_lands_pinned_artifact_in_private_store(tmp_path):
+    """自取成功：本地产物 → **SHA256 校验** → 落到私有 store → 一路跑过 venv 阶段。
+
+    产物来源用 ``SHEPHERD_UV_URL``（本地路径，离线可跑）；摘要由 ``SHEPHERD_UV_SHA256``
+    显式给出（离线自备产物的口径 —— 校验照跑，不放宽）。
+    """
+    artifact, digest = _fake_uv_tarball(tmp_path / "artifacts", kind="ok")
+    proc, out, dest, home = _bare_toolchain_proc(
+        tmp_path, extra_env={"SHEPHERD_UV_URL": str(artifact), "SHEPHERD_UV_SHA256": digest}
+    )
+    assert "自取 uv 0.12.3" in out, out
+    assert "⛔ 自取 uv 失败" not in out, out
+    # 落点：$SHEPHERD_HOME/tools/uv-<版本>-<target>/uv，且可执行
+    entries = _store_entries(home)
+    assert any(n.startswith("uv-0.12.3-") for n in entries), entries
+    uv_bin = home / ".shepherd" / "tools" / next(n for n in entries if n.startswith("uv-0.12.3-")) / "uv"
+    assert uv_bin.is_file() and os.access(uv_bin, os.X_OK), uv_bin
+    # 自取到的 uv **真被用上**：第 3 步由它建起解释器（一路跑过 venv 阶段）
+    assert "uv venv（Python" in out, out
+    assert (dest / ".venv" / "bin" / "python").exists(), out
+
+
+def test_self_fetch_uv_download_failure_is_reported_as_download(tmp_path):
+    """下载失败（来源不可达）⇒ 文案「下载失败」+ 退出码 1 + 不落 venv。"""
+    proc, out, dest, _home = _bare_toolchain_proc(
+        tmp_path,
+        extra_env={
+            "SHEPHERD_UV_URL": str(tmp_path / "no-such-dir" / "uv.tar.gz"),
+            "SHEPHERD_UV_SHA256": "0" * 64,
+        },
+    )
+    assert proc.returncode == 1, out
+    assert "自取 uv 失败：下载失败" in out, out
+    assert "将自取 uv" in out, out  # 第 1 步的承诺
+    assert not (dest / ".venv").exists(), out
+
+
+def test_self_fetch_uv_tampered_artifact_is_rejected(tmp_path):
+    """篡改过的产物（摘要不符）⇒ **必须失败**，且文案是「校验失败」并报出期望摘要。"""
+    artifact, digest = _fake_uv_tarball(tmp_path / "artifacts", kind="ok")
+    tampered = tmp_path / "artifacts" / "tampered.tar.gz"
+    tampered.write_bytes(artifact.read_bytes() + b"# injected")
+    proc, out, dest, home = _bare_toolchain_proc(
+        tmp_path, extra_env={"SHEPHERD_UV_URL": str(tampered), "SHEPHERD_UV_SHA256": digest}
+    )
+    assert proc.returncode == 1, out
+    assert "自取 uv 失败：校验失败" in out, out
+    assert digest in out, out
+    assert _store_entries(home) == [], out
+    assert not (dest / ".venv").exists(), out
+
+
+def test_self_fetch_uv_corrupt_archive_is_reported_as_extract(tmp_path):
+    """不是合法 tar.gz（传输截断 / 产物损坏）⇒ 文案「解包失败」。"""
+    artifact, digest = _fake_uv_tarball(tmp_path / "artifacts", kind="garbage")
+    proc, out, _dest, _home = _bare_toolchain_proc(
+        tmp_path, extra_env={"SHEPHERD_UV_URL": str(artifact), "SHEPHERD_UV_SHA256": digest}
+    )
+    assert proc.returncode == 1, out
+    assert "自取 uv 失败：解包失败" in out, out
+
+
+def test_self_fetch_uv_archive_without_binary_is_extract_failure(tmp_path):
+    """压缩包里没有 uv 文件 ⇒ 仍归「解包失败」，且说清原因。"""
+    artifact, digest = _fake_uv_tarball(tmp_path / "artifacts", kind="nouvd")
+    proc, out, _dest, _home = _bare_toolchain_proc(
+        tmp_path, extra_env={"SHEPHERD_UV_URL": str(artifact), "SHEPHERD_UV_SHA256": digest}
+    )
+    assert proc.returncode == 1, out
+    assert "解包失败" in out, out
+    assert "没有 uv 可执行文件" in out, out
+
+
+def test_self_fetch_uv_not_runnable_is_reported_as_not_executable(tmp_path):
+    """解出来了但**跑不起来**（架构不匹配 / 产物损坏）⇒ 文案「不可执行」，且不留坏产物。"""
+    artifact, digest = _fake_uv_tarball(tmp_path / "artifacts", kind="norun")
+    proc, out, _dest, home = _bare_toolchain_proc(
+        tmp_path, extra_env={"SHEPHERD_UV_URL": str(artifact), "SHEPHERD_UV_SHA256": digest}
+    )
+    assert proc.returncode == 1, out
+    assert "自取 uv 失败：不可执行" in out, out
+    assert _store_entries(home) == [], out
+
+
+def _local_uv_target() -> str | None:
+    """本机在 pin 表里的 target 键（与 install.sh 的 uv_bootstrap_target 同形）。
+
+    只在 glibc Linux / macOS 上给出；musl 与未知平台返回 ``None``（用例跳过）。
+    """
+    import platform as _platform
+
+    arch = {"x86_64": "x86_64", "amd64": "x86_64",
+            "aarch64": "aarch64", "arm64": "aarch64"}.get(_platform.machine().lower())
+    if arch is None:
+        return None
+    system = _platform.system()
+    if system == "Darwin":
+        return f"darwin-{arch}"
+    if system == "Linux":
+        if os.path.exists(f"/lib/ld-musl-{arch}.so.1"):
+            return None
+        return f"linux-{arch}"
+    return None
+
+
+def _fake_curl_blocking_github(bin_dir: Path) -> None:
+    """假 curl：对 github.com 一律失败（模拟「主源网络不可达」），其余原样转发真 curl。"""
+    real = shutil.which("curl")
+    assert real, "本用例需要真的 curl（假 curl 只是一层转发）"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    p = bin_dir / "curl"
+    p.write_text(
+        "#!/bin/sh\n"
+        'for a in "$@"; do\n'
+        '  case "$a" in\n'
+        '    *github.com*) echo "curl: (6) Could not resolve host" >&2; exit 6 ;;\n'
+        "  esac\n"
+        "done\n"
+        f'exec {shlex.quote(real)} "$@"\n'
+    )
+    p.chmod(0o755)
+
+
+def test_self_fetch_uv_mirror_is_content_addressed_fallback(tmp_path):
+    """主源不可达 ⇒ 自动改走镜像，且镜像路径是**内容寻址** `<mirror>/<sha256>/uv-<ver>-<target>.tar.gz`。"""
+    target = _local_uv_target()
+    if target is None:
+        pytest.skip("本机平台不在 pin 表内 / 是 musl ⇒ 内容寻址形态无从构造")
+    artifact, digest = _fake_uv_tarball(tmp_path / "artifacts", kind="ok")
+
+    # 镜像里按内容寻址摆好产物：<mirror>/<sha256>/uv-<版本>-<target>.tar.gz
+    mirror = tmp_path / "mirror"
+    placed = mirror / digest / f"uv-0.12.3-{target}.tar.gz"
+    placed.parent.mkdir(parents=True)
+    placed.write_bytes(artifact.read_bytes())
+
+    bin_dir = tmp_path / "fakebin"
+    path = _bare_ubuntu_python(bin_dir)
+    if shutil.which("uv", path=path):
+        pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— 自取形态无从构造")
+    _forbid_escalation(bin_dir)
+    _fake_curl_blocking_github(bin_dir)
+
+    home = tmp_path / "home"
+    home.mkdir()
+    dest = _git_repo(tmp_path / "dest")
+    proc = _run_installer(
+        tmp_path, path, home, dest=dest,
+        extra_env={"SHEPHERD_UV_MIRROR": mirror.as_uri(), "SHEPHERD_UV_SHA256": digest},
+        timeout=180,
+    )
+    out = proc.stdout + proc.stderr
+    assert "ESCALATION-ATTEMPTED" not in out, out
+    assert "自取 uv 0.12.3" in out, out          # 主源失败后镜像救回来了
+    assert "下载失败" not in out, out
+    assert (dest / ".venv" / "bin" / "python").exists(), out
+
+
+def test_existing_uv_is_reused_without_downloading(tmp_path):
+    """机器上已有 uv ⇒ **直接复用**：不下载、不落私有 store（SHEPHERD_UV_URL 指到不存在的地址也不受影响）。"""
+    bin_dir = tmp_path / "fakebin"
+    path = _bare_ubuntu_python(bin_dir)
+    real_python = shutil.which("python3")
+    assert real_python
+    uv_shim = bin_dir / "uv"
+    uv_shim.write_text(_fake_uv_script(real_python))
+    uv_shim.chmod(0o755)
+
+    home = tmp_path / "home"
+    home.mkdir()
+    dest = _git_repo(tmp_path / "dest")
+    proc = _run_installer(
+        tmp_path, path, home, dest=dest,
+        extra_env={"SHEPHERD_UV_URL": str(tmp_path / "no-such-dir" / "uv.tar.gz")},
+        timeout=180,
+    )
+    out = proc.stdout + proc.stderr
+    assert "复用本机 uv" in out, out
+    assert "自取 uv 失败" not in out, out          # 一次下载都没尝试
+    assert "自取 uv 0.12.3" not in out, out
+    assert _store_entries(home) == [], out         # 没往私有 store 里放第二份
+    assert (dest / ".venv" / "bin" / "python").exists(), out
+
+
+def test_uv_venv_receives_a_clean_single_line_interpreter_path(tmp_path):
+    """回归：`uv venv --python` 收到的必须是**干净的单行路径**（真机裸机形态实测过一次）。
+
+    坑：bootstrap_python 曾用 stdout 返回解释器路径，而函数内部 `run` 的进度行**也走 stdout**
+    ⇒ 调用方 `$(bootstrap_python)` 拿到「进度行 + 下载日志 + 路径」一坨多行文本，uv 报
+    `No interpreter found at path`，安装死在**第 3 步** —— 正是本卡要消灭的那类死法。
+
+    装置把时序钉在「托管解释器尚未安装」（假 uv 的 `python find` 先失败）：
+    只有这条路径会触发函数内部的 UI 输出，也就是污染的必要条件。
+    """
+    bin_dir = tmp_path / "fakebin"
+    path = _bare_ubuntu_python(bin_dir)
+    _forbid_escalation(bin_dir)
+    real_python = shutil.which("python3")
+    assert real_python
+    record = tmp_path / "uv-argv.txt"
+    uv_shim = bin_dir / "uv"
+    uv_shim.write_text(
+        _fake_uv_script(real_python, state_dir=tmp_path / "uvstate", record=record)
+    )
+    uv_shim.chmod(0o755)
+
+    home = tmp_path / "home"
+    home.mkdir()
+    dest = _git_repo(tmp_path / "dest")
+    proc = _run_installer(tmp_path, path, home, dest=dest, timeout=180)
+    out = proc.stdout + proc.stderr
+    assert "ESCALATION-ATTEMPTED" not in out, out
+    assert "自取 Python 3.14" in out, out           # 真走了「uv 下载托管解释器」那条路
+    assert "解析不到可执行的解释器" not in out, out   # 值通道没被污染（污染时这里会先炸）
+    assert record.exists(), out
+    argv = record.read_text().splitlines()
+    assert "--python" in argv, argv
+    py_arg = argv[argv.index("--python") + 1]
+    assert py_arg == real_python, f"--python 收到的不是干净路径: {py_arg!r}"
+    assert (dest / ".venv" / "bin" / "python").exists(), out
+
+
+def test_system_python3_missing_is_warn_not_fail(tmp_path):
+    """A2：**没有系统 python3** 不再 FAIL（安装器用 uv 自取 Python）⇒ WARN + 如实说明。"""
+    home, _sh, unit_dir = _healthy_world(tmp_path)
+    path = _path_without_python3(tmp_path / "nopy")
+    assert shutil.which("python3", path=path) is None, "构造失败：PATH 里仍有 python3"
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home,
+        extra_env={"PATH": path}, timeout=120,
+    )
+    line = _line(proc, "A2 系统 python3")
+    assert line.startswith("[WARN]"), line
+    assert "将自取 Python" in line, line
+    # 也不在「必需前提」里出现（它已不是第 1 步的门槛）
+    assert "python3 >= 3.11（必需）" not in _out(proc), _out(proc)
+    # doctor 照常跑完（不崩、不挂）
+    assert "合计:" in _out(proc), _out(proc)

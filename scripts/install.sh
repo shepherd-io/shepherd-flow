@@ -103,9 +103,25 @@
 #     空 ⇒ 单元照落盘但**不 enable**（否则网关缺 key 反复退避重启），并打印启用命令；
 #     非空 ⇒ 照常 enable；显式 `--no-enable` 仍保留为覆盖开关。
 #
+# 自取工具链 · Self-bootstrapped toolchain（免 sudo；方式照 Hermes 方案）
+#   安装器**自给自足**：唯一硬前提 = `git` + 出网（见 README「前置依赖」）。uv 与 Python
+#   都由它取到**用户级**目录，不要求用户预装 uv / python3-venv：
+#     · uv     —— 按本机 <os>-<arch> 取 pinned 官方 release 产物（`UV_PIN_VERSION`），
+#                 落地前**一律 SHA256 校验**（摘要现取自官方 release ⇒ 见 UV_PIN_SHA256）
+#     · Python —— 交给 uv 托管（`uv python install`），显式钉 major.minor（`PY_PIN`），
+#                 与 pyproject 的 requires-python 窗口对齐
+#   两条兜底：机器上已有 uv ⇒ 直接复用（不重复下载）；uv 完全不可得 ⇒ `python3 -m venv`
+#   （依赖 ensurepip = python3-venv 包）。机器**有** python3 只是「可复用」，不是前提。
+#
 # 环境变量
 #   HOME / SHEPHERD_HOME      路径重定向（SHEPHERD_HOME 默认 $HOME/.shepherd）
 #   SHEPHERD_REPO_URL         仓库来源（等价 --repo-url）
+#   SHEPHERD_UV_URL           自取 uv 的下载地址（可给**本地路径 / file://**，离线与测试用）
+#   SHEPHERD_UV_SHA256        该下载物的期望 SHA256（默认取 pin 表）。给了 SHEPHERD_UV_URL
+#                             且产物与官方 release 不一致时必须同时给，否则校验必然失败
+#                             —— 这是「离线自备产物」的口径，不是放宽校验。
+#   SHEPHERD_UV_MIRROR        镜像基址：主源网络不可达时改用
+#                             `<MIRROR>/<sha256>/uv-<版本>-<target>.tar.gz`（内容寻址）
 #   SHEPHERD_INSTALL_VERBOSE  1 = 不折叠子进程输出（CI / 排障）
 #
 # 退出码: 0 = 成功（doctor：无 FAIL）; 1 = 安装失败 / doctor 有 FAIL;
@@ -146,6 +162,246 @@ VERBOSE="${SHEPHERD_INSTALL_VERBOSE:-0}"
 #   侧**无常量**，故不为此新增常量（属另一议题），此处只加注释指回该处。
 FRAMEWORK_DEFAULT_PROFILE="muyangren"
 FRAMEWORK_DEFAULT_NAME="牧羊人"
+
+# ══ 自取工具链 · Self-bootstrapped toolchain ═════════════════════════════════
+# 单一真源：uv 的版本 / URL / SHA256 与 Python 的 pin **只在本块出现**；各处引用这些
+# 变量，不另抄一份（第二份真相 = 将来换版本时漏改一处）。
+#
+# ⚠️ UV_PIN_SHA256 是**现取真值**：从官方 release 下载后用 `sha256sum` 现算写死，不是
+#    占位、不是估计。换版本时必须连同 URL 一起换（两者来自同一次下载）。
+UV_PIN_VERSION="0.12.3"
+#: Python 只钉 major.minor（补丁号由 uv 下载侧决定，不写死 3.14.x）。3.14 落在
+#: pyproject 的 requires-python 窗口（>=3.11,<3.15）之内。
+PY_PIN="3.14"
+
+# 本机 → pin 表的 target 键（`<os>-<arch>`，Linux 另分 glibc / musl）。
+# 不支持的平台 ⇒ 返回 1（调用方**明说**，不许静默降级成别的产物）。
+uv_bootstrap_target() {
+  local _os="" _arch="" _libc=""
+  case "$(uname -s)" in
+    Linux)  _os="linux" ;;
+    Darwin) _os="darwin" ;;
+    *) return 1 ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64)   _arch="x86_64" ;;
+    aarch64|arm64)  _arch="aarch64" ;;
+    *) return 1 ;;
+  esac
+  if [ "$_os" = "darwin" ]; then
+    printf 'darwin-%s\n' "$_arch"
+    return 0
+  fi
+  # Linux 分 glibc / musl 两种产物。判据照 Hermes：先看 `ldd --version` 自报，
+  # 再落到 musl 的动态加载器文件是否存在（两者都指向 musl 才选 musl）。
+  _libc="$(ldd --version 2>&1 || true)"
+  case "$_libc" in
+    *musl*) printf 'linux-%s-musl\n' "$_arch"; return 0 ;;
+  esac
+  if compgen -G '/lib/ld-musl-*.so.1' >/dev/null 2>&1; then
+    printf 'linux-%s-musl\n' "$_arch"
+    return 0
+  fi
+  printf 'linux-%s\n' "$_arch"
+}
+
+# 填 UV_PIN_URL / UV_PIN_SHA256（按 target 键）。未知 target ⇒ 返回 1。
+# SHA256 现取自官方 release（astral-sh/uv <version> 的发布产物，2026-10-08 现算）。
+uv_pin_for_target() {
+  UV_PIN_URL=""
+  UV_PIN_SHA256=""
+  local _file=""
+  case "$1" in
+    linux-x86_64)
+      _file="uv-x86_64-unknown-linux-gnu.tar.gz"
+      UV_PIN_SHA256="600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101" ;;
+    linux-aarch64)
+      _file="uv-aarch64-unknown-linux-gnu.tar.gz"
+      UV_PIN_SHA256="bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2" ;;
+    linux-x86_64-musl)
+      _file="uv-x86_64-unknown-linux-musl.tar.gz"
+      UV_PIN_SHA256="0643b9fb8c9fb27458e709ce6ff939695013c41975ff7b02d3f3b138d8d4bdb3" ;;
+    linux-aarch64-musl)
+      _file="uv-aarch64-unknown-linux-musl.tar.gz"
+      UV_PIN_SHA256="fa513fca1eb2913334c944fe9adbdd410274a1cbe8dd05d03699a9eb85311d4e" ;;
+    darwin-x86_64)
+      _file="uv-x86_64-apple-darwin.tar.gz"
+      UV_PIN_SHA256="4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b" ;;
+    darwin-aarch64)
+      _file="uv-aarch64-apple-darwin.tar.gz"
+      UV_PIN_SHA256="546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843" ;;
+    *) return 1 ;;
+  esac
+  UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/$UV_PIN_VERSION/$_file"
+  return 0
+}
+
+# 自取**是否可行**（不真下载，只判静态条件）：本平台在 pin 表内 + 有下载工具。
+# doctor 的 A5/A6 与第 1 步的前提检查**共用**这一条，口径不许漂移。
+uv_self_fetch_available() {
+  uv_bootstrap_target >/dev/null 2>&1 || return 1
+  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || return 1
+  return 0
+}
+
+# 自取失败的四类文案（下载 / 校验 / 解包 / 不可执行）—— 四者**可辨**，
+# 不把底层工具的输出直接抛给用户。
+uv_fail() { printf '⛔ 自取 uv 失败：%s\n' "$1" >&2; }
+
+# 一次下载（curl 优先，wget 兜底）。<url> 可为 http(s) / file:// / **本地路径**。
+# 本地路径（不带 scheme）先归一到 file://<绝对路径>：curl 收到裸路径会当 URL 解析并报
+# `(3) URL rejected: No host part in the URL`（离线 / 内网自备产物正是这种给法）。
+uv_fetch() {  # <url> <out>
+  local _u="$1"
+  case "$_u" in
+    *://*) : ;;
+    *) _u="file://$(readlink -f -- "$_u" 2>/dev/null || printf '%s' "$_u")" ;;
+  esac
+  if command -v curl >/dev/null 2>&1; then
+    curl -LsSf "$_u" -o "$2"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$2" "$_u"
+  else
+    return 127
+  fi
+}
+
+uv_sha256() {  # <file> → 摘要（无工具 ⇒ 空）
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" 2>/dev/null | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1
+  fi
+}
+
+# 自取 pinned uv（免 sudo）。落点：$SHEPHERD_HOME/tools/uv-<版本>-<target>/uv。
+#   ① 机器上已有 uv（PATH）⇒ 直接复用（本框架尊重既有的 uv，不重复下载）；
+#   ② 否则取官网 pinned 产物 → **SHA256 校验** → 解包 → 装进私有 store → 试跑验证。
+# 成功后被调用方通过 $UV_CMD 使用；失败返回 1 并已打印**分因**文案。
+UV_CMD=""
+ensure_uv() {
+  [ -n "$UV_CMD" ] && return 0
+  if command -v uv >/dev/null 2>&1; then
+    UV_CMD="$(command -v uv)"
+    printf '   ℹ️  复用本机 uv: %s（%s）\n' "$UV_CMD" "$("$UV_CMD" --version 2>/dev/null | head -n 1)"
+    return 0
+  fi
+
+  local _target="" _store="" _entry="" _tmp="" _primary="" _mirror="" _expect=""
+  local _from="" _digest="" _unpacked=""
+  if ! _target="$(uv_bootstrap_target)"; then
+    uv_fail "本平台（$(uname -s) $(uname -m)）没有对应的 pinned 产物 —— 请自行安装 uv 后重跑：curl -LsSf https://astral.sh/uv/install.sh | sh"
+    return 1
+  fi
+  if ! uv_pin_for_target "$_target"; then
+    uv_fail "pin 表里没有 $_target 的产物 —— 请自行安装 uv 后重跑：curl -LsSf https://astral.sh/uv/install.sh | sh"
+    return 1
+  fi
+
+  _store="$SHEPHERD_HOME/tools"
+  _entry="$_store/uv-$UV_PIN_VERSION-$_target"
+  UV_CMD="$_entry/uv"
+  # 既有产物坏了（存在但跑不起来）⇒ 清掉重取（幂等只补差，不留坏产物）
+  if [ -x "$UV_CMD" ] && ! "$UV_CMD" --version >/dev/null 2>&1; then
+    rm -rf "$_entry"
+  fi
+  if [ ! -x "$UV_CMD" ]; then
+    _expect="$UV_PIN_SHA256"
+    [ -n "${SHEPHERD_UV_SHA256:-}" ] && _expect="$SHEPHERD_UV_SHA256"
+    _primary="${SHEPHERD_UV_URL:-$UV_PIN_URL}"
+    _mirror=""
+    # 镜像只在**没显式给来源**时兜底（显式给了 URL 就尊重它，不再猜第二个地址）
+    if [ -z "${SHEPHERD_UV_URL:-}" ] && [ -n "${SHEPHERD_UV_MIRROR:-}" ]; then
+      _mirror="${SHEPHERD_UV_MIRROR%/}/$_expect/uv-$UV_PIN_VERSION-$_target.tar.gz"
+    fi
+    _tmp="$(mktemp -d 2>/dev/null || printf '%s/shepherd-uv-bootstrap.%s' "${TMPDIR:-/tmp}" "$$")"
+    mkdir -p "$_tmp"
+
+    if uv_fetch "$_primary" "$_tmp/uv.tar.gz"; then
+      _from="$_primary"
+    elif [ -n "$_mirror" ] && uv_fetch "$_mirror" "$_tmp/uv.tar.gz"; then
+      _from="$_mirror"
+    else
+      rm -rf "$_tmp"
+      uv_fail "下载失败：$_primary 取不下来（网络不可达 / 地址错误）${_mirror:+，镜像 $_mirror 同样失败}"
+      return 1
+    fi
+
+    _digest="$(uv_sha256 "$_tmp/uv.tar.gz")"
+    if [ -z "$_digest" ]; then
+      rm -rf "$_tmp"
+      uv_fail "校验失败：本机既无 sha256sum 也无 shasum，无法校验产物完整性"
+      return 1
+    fi
+    if [ "$_digest" != "$_expect" ]; then
+      rm -rf "$_tmp"
+      uv_fail "校验失败：$_from 的 SHA256 与期望不符（期望 $_expect，实得 $_digest）—— 产物被篡改或来源不对，已拒绝"
+      return 1
+    fi
+
+    if ! tar -xzf "$_tmp/uv.tar.gz" -C "$_tmp"; then
+      rm -rf "$_tmp"
+      uv_fail "解包失败：下载物不是有效的 tar.gz（传输被截断 / 产物损坏）"
+      return 1
+    fi
+    _unpacked="$(find "$_tmp" -mindepth 1 -maxdepth 2 -name uv -type f | head -n 1)"
+    if [ -z "$_unpacked" ]; then
+      rm -rf "$_tmp"
+      uv_fail "解包失败：压缩包里没有 uv 可执行文件"
+      return 1
+    fi
+    mkdir -p "$_entry"
+    mv "$_unpacked" "$UV_CMD"
+    chmod +x "$UV_CMD"
+    rm -rf "$_tmp"
+    if ! "$UV_CMD" --version >/dev/null 2>&1; then
+      # 文案带上**真实路径**（先把该说的说完，再清理变量）—— 曾经这里引用了不存在的
+      # `$_UV_CMD`，在 `set -u` 下直接以 unbound variable 中止，用户看不到分因文案。
+      uv_fail "不可执行：$UV_CMD 已落到私有 store 但跑不起来（架构不匹配 / 产物损坏）—— 已清理，重跑可重取"
+      rm -rf "$_entry"
+      UV_CMD=""
+      return 1
+    fi
+  fi
+  printf '   ✅ 自取 uv %s（%s）→ %s\n' "$UV_PIN_VERSION" "$_target" "$UV_CMD"
+  return 0
+}
+
+# 自取 / 挑选 Python（免 sudo，顺序照 Hermes）：只取 major.minor。
+# 结果写入**全局 PY_PATH**（解释器绝对路径），**不走 stdout** —— 本函数内部有 UI 输出
+# （run 的进度行 / 下载进度），stdout 一旦被 `$(...)` 捕获，UI 就会混进值里：
+# 实测 `uv venv --python "$(...)"` 收到一段多行文本 ⇒ `No interpreter found at path`。
+# 值通道与 UI 通道分离，这类污染在结构上不可能再发生。
+# 顺序：uv 已托管的同 minor → 系统里同 minor → `uv python install`（uv 自己下载托管解释器）
+#   → 校验可执行。uv 不可得（ensure_uv 失败）⇒ 返回 1，调用方走 python3 -m venv 兜底。
+PY_PATH=""
+bootstrap_python() {
+  local _py=""
+  PY_PATH=""
+  _py="$("$UV_CMD" python find --managed-python "$PY_PIN" 2>/dev/null || true)"
+  if [ -z "$_py" ]; then
+    _py="$("$UV_CMD" python find --system --no-project "$PY_PIN" 2>/dev/null || true)"
+  fi
+  if [ -z "$_py" ]; then
+    # uv 自己下载托管解释器（--no-bin：不往 PATH 里放 shim；--no-registry：不查注册表）
+    if ! run "自取 Python $PY_PIN" "$UV_CMD" python install --no-bin --no-registry "$PY_PIN"; then
+      printf '⛔ 自取 Python %s 失败：uv 下载托管解释器未成功（网络不可达 / 托管目录不可写）\n' "$PY_PIN" >&2
+      return 1
+    fi
+    _py="$("$UV_CMD" python find --managed-python "$PY_PIN" 2>/dev/null || true)"
+  fi
+  # 值必须是**单行**、且真可执行（多行 = 值通道被污染，宁可早失败也不把垃圾喂给 uv）
+  case "$_py" in
+    *"
+"*) _py="" ;;
+  esac
+  if [ -z "$_py" ] || [ ! -x "$_py" ]; then
+    printf '⛔ 自取 Python %s 失败：解析不到可执行的解释器\n' "$PY_PIN" >&2
+    return 1
+  fi
+  PY_PATH="$_py"
+  return 0
+}
 
 # help = 脚本头部那段连续注释（`#` 开头），从第 2 行到第一行非注释为止。
 usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
@@ -251,10 +507,12 @@ doctor_python() {
   fi
 }
 
-# ── venv 能力探测（A6 检查 + 第 3 步失败提示的**单一真源**）─────────────────
-# 安装器第 3 步只有两条建解释器的路：uv venv（**不经 ensurepip**）与 python3 -m venv
-# （**依赖 ensurepip**）。Debian/Ubuntu 把 ensurepip 拆进 python3-venv 包 ⇒ 裸机上
-# 两条路全断，而报错要等到第 3 步才由 Python 用英文原文抛出（实测 2026-10-08）。
+# ── venv 能力探测（A6 检查 + 第 1 步前提检查的**单一真源**）─────────────────
+# 建解释器的路按优先级有三条：① 自取 pinned uv（不经 ensurepip）；② 机器上已有的 uv；
+# ③ python3 -m venv（**依赖 ensurepip**，Debian/Ubuntu 把它拆进 python3-venv 包）。
+# 只有「① 不可得（平台无产物 / 无下载工具）**且** ③ 不可用」时第 3 步才真的无路可走 ——
+# 那一刻第 1 步 / doctor 就把结论摆出来（附可复制命令），不让用户到第 3 步去读 Python 的
+# 英文原文（实测 2026-10-08）。
 # 探针**只问「导入得到吗」**：不跑真 venv（doctor 只读、不落盘）。
 venv_ensurepip_ok() { python3 -c 'import ensurepip' >/dev/null 2>&1; }
 
@@ -378,12 +636,20 @@ doctor_main() {
     doctor_fail "A1 git" "未安装 git" "apt-get install -y git（或用发行版包管理器）"
   fi
 
-  if command -v python3 >/dev/null 2>&1 \
-     && python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-    doctor_ok "A2 python3 >= 3.11" "$(python3 -V 2>&1)"
+  # A2 · 系统 python3 —— **不再是硬前提**（没有也能装：安装器用 uv 取 PY_PIN 的托管
+  # 解释器）。有则报版本（低于 3.11 也只是提醒），没有也不 FAIL。
+  if command -v python3 >/dev/null 2>&1; then
+    local sys_py=""
+    sys_py="$(python3 -V 2>&1)"
+    if python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+      doctor_ok "A2 系统 python3" "$sys_py"
+    else
+      doctor_warn "A2 系统 python3" \
+        "$sys_py（低于 3.11）—— 不影响安装：安装器将自取 Python $PY_PIN（uv 托管）" ""
+    fi
   else
-    doctor_fail "A2 python3 >= 3.11" "当前: $(python3 -V 2>&1 || printf '未安装 python3')" \
-      "安装 python3 >= 3.11"
+    doctor_warn "A2 系统 python3" \
+      "本机无 python3 —— 不影响安装：安装器将自取 Python $PY_PIN（uv 托管，免 sudo）" ""
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
@@ -404,22 +670,30 @@ doctor_main() {
     doctor_warn "A4 linger" "无 loginctl ⇒ 无法检查 linger（取不到）" ""
   fi
 
+  # A5 · uv —— 有就报版本；没有但**能自取**（本平台有产物 + 有下载工具）也不是问题：
+  # 安装器会用 pinned 产物自取（免 sudo · SHA256 校验）。两条都不成立才 WARN。
   if command -v uv >/dev/null 2>&1; then
     doctor_ok "A5 uv" "$(uv --version 2>&1 | head -n 1)"
+  elif uv_self_fetch_available; then
+    doctor_ok "A5 uv" "本机无 uv ⇒ 安装时将自取 uv $UV_PIN_VERSION（免 sudo · SHA256 校验）"
   else
-    doctor_warn "A5 uv" "无 uv ⇒ 安装会回退 python3 -m venv + pip" ""
+    doctor_warn "A5 uv" "本机无 uv 且无法自取（平台无对应产物 / 无 curl 或 wget）" "$(venv_fix_hint)"
   fi
 
-  # A6 · **建 venv 的能力**（第 3 步的硬闸，提前到这里报）。
-  # 判序：uv 在 ⇒ 不经 ensurepip；否则看 python3 -m venv 的后端（ensurepip）在不在。
-  # 两条路全断只报一个 FAIL，且**给出可复制的修复命令** —— 不再让用户在第 3 步
-  # 只看到 Python 的英文原文（那原文其实就一句话：装 python3-venv 或 uv）。
+  # A6 · **建 venv 的能力**（第 3 步的硬闸，提前到这里报）。三态：
+  #   ① 有 uv（含安装时自取）⇒ 建 venv 不经 ensurepip ⇒ OK
+  #   ② 无 uv 且不能自取，但 ensurepip 就位 ⇒ 回退 python3 -m venv ⇒ OK
+  #   ③ 三者皆无 ⇒ FAIL（保留可复制的修复命令作最后手段）
   if command -v uv >/dev/null 2>&1; then
     doctor_ok "A6 venv 能力" "$(uv --version 2>&1 | head -n 1)（建 venv 不依赖 ensurepip）"
+  elif uv_self_fetch_available; then
+    doctor_ok "A6 venv 能力" \
+      "无 uv ⇒ 安装时将自取 uv $UV_PIN_VERSION 建 venv（免 sudo · 不依赖 ensurepip）"
   elif venv_ensurepip_ok; then
     doctor_ok "A6 venv 能力" "python3 -m venv 可用（ensurepip 就位）"
   else
-    doctor_fail "A6 venv 能力" "缺 ensurepip（python3-venv 未装）且无 uv —— 第 3 步建 venv 必失败" \
+    doctor_fail "A6 venv 能力" \
+      "无 uv、无法自取（平台无对应产物 / 无 curl 或 wget）、且缺 ensurepip（python3-venv 未装）—— 第 3 步建 venv 必失败" \
       "$(venv_fix_hint)"
   fi
 
@@ -1101,6 +1375,13 @@ retry() {
   done
 }
 
+# run_in_dir <目录> <标签> <命令...>：在指定目录里跑命令。
+# 用位置参数传目录（不拼 "cd '<dir>' && …" 字符串）⇒ 路径含空格/特殊字符也不会散架。
+run_in_dir() {
+  local _dir="$1" _label="$2"; shift 2
+  run "$_label" bash -c 'cd "$1" || exit 1; shift; exec "$@"' _ "$_dir" "$@"
+}
+
 # 日志脱敏：值一律抹掉（只保留键名/结构）。落盘后整体过一遍。
 redact_log() {
   [ -f "$LOG" ] || return 0
@@ -1114,24 +1395,30 @@ redact_log() {
 stage_prerequisites() {
   local -a missing=() degraded=()
   command -v git >/dev/null 2>&1 || missing+=("git（必需）")
+  # 自取工具链（uv + Python）让「本机有没有 python3」不再决定成败：它只在**自取与
+  # 兜底都不可得**时才升级为必需项（见下）。有则如实报版本，低于 3.11 也只是提醒。
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
-      || missing+=("python3 >= 3.11（当前 $(python3 -V 2>&1)）")
+      || degraded+=("系统 python3 $(python3 -V 2>&1) 低于 3.11 —— 将自取 Python $PY_PIN（不影响安装）")
   else
-    missing+=("python3 >= 3.11（必需）")
+    degraded+=("无系统 python3 —— 将自取 Python $PY_PIN（uv 托管，免 sudo）")
   fi
   command -v systemctl >/dev/null 2>&1 || degraded+=("systemctl —— 无用户级 systemd：服务不会常驻，其余可用")
   command -v loginctl >/dev/null 2>&1 || degraded+=("loginctl —— 无法检查 linger")
-  # uv 缺了未必是问题：只有**回退路径也不可用**（缺 ensurepip = python3-venv 未装）时，
-  # 「建 venv」才真的无路可走 ⇒ 那一刻它升级为**必需项**（第 1 步即停），而不是报
-  # 一条「将回退 python3 -m venv + pip」—— 那会把用户引向一条不存在的路（实测现场）。
-  # 判定与 doctor 的 A6 **共用同一函数**（venv_ensurepip_ok），修复文案也同源
-  # （venv_fix_hint）：两处口径不许漂移。
+  # uv 的三档：① 本机已有 ⇒ 复用；② 没有但**能自取** ⇒ 安装时自取 pinned 产物；
+  # ③ 不能自取 ⇒ 看兜底 python3 -m venv（依赖 ensurepip）。只有 ②③ 都不成立时
+  # 「建 venv」才真的无路可走 ⇒ 那一刻它升级为**必需项**（第 1 步即停），并给两条
+  # 可复制命令 —— 而不是报一条「将回退 python3 -m venv + pip」（回退路径同样不存在时
+  # 那会把用户引向一条不存在的路，实测现场）。
+  # 判定与 doctor 的 A5/A6 **共用同一函数**（uv_self_fetch_available / venv_ensurepip_ok），
+  # 修复文案也同源（venv_fix_hint）：两处口径不许漂移。
   if ! command -v uv >/dev/null 2>&1; then
-    if venv_ensurepip_ok; then
-      degraded+=("uv —— 将回退 python3 -m venv + pip")
+    if uv_self_fetch_available; then
+      degraded+=("无 uv —— 安装时将自取 uv $UV_PIN_VERSION（免 sudo · SHA256 校验）")
+    elif venv_ensurepip_ok; then
+      degraded+=("无 uv 且不能自取 —— 将回退 python3 -m venv + pip")
     else
-      missing+=("建 venv 的能力 —— 无 uv 且缺 ensurepip（python3-venv 未装）⇒ 第 3 步建 venv 必失败。修复: $(venv_fix_hint)")
+      missing+=("建 venv 的能力 —— 无 uv、无法自取（平台无对应产物 / 无 curl 或 wget）、且缺 ensurepip（python3-venv 未装）⇒ 第 3 步建 venv 必失败。修复: $(venv_fix_hint)")
     fi
   fi
 
@@ -1155,7 +1442,7 @@ stage_prerequisites() {
       printf '        sudo loginctl enable-linger %s\n' "$(id -un)"
     fi
   fi
-  printf '   ✅ 前提检查通过（git / python3 >= 3.11）\n'
+  printf '   ✅ 前提检查通过（git；uv 与 Python 由安装器自取或复用本机）\n'
 }
 
 # ── 2 repository ──────────────────────────────────────────────────────
@@ -1198,7 +1485,11 @@ stage_repository() {
   url="$(resolve_repo_url)" || return 1
   printf '   ℹ️  从 %s 取代码 → %s\n' "$url" "$INSTALL_DIR"
   mkdir -p "$(dirname -- "$INSTALL_DIR")"
-  run "git clone" retry 3 git clone --quiet "$url" "$INSTALL_DIR" || return 1
+  # 三类失败分开报：这一条是「仓库拉取失败」（区别于「自取工具链失败」「依赖安装失败」）
+  run "git clone" retry 3 git clone --quiet "$url" "$INSTALL_DIR" || {
+    printf '⛔ 仓库拉取失败：%s 取不下来（网络不可达 / 地址错误 / 无权限）\n' "$url" >&2
+    return 1
+  }
   if [ -n "$COMMIT" ]; then
     # 只对**本次新建的检出**做版本锁定；既有工作区一律不切换
     run "锁定提交 $COMMIT" git -C "$INSTALL_DIR" checkout --detach "$COMMIT" || return 1
@@ -1206,35 +1497,49 @@ stage_repository() {
 }
 
 # ── 3 venv ────────────────────────────────────────────────────────────
+# 三条路（与 doctor A6 / 第 1 步前提检查同源）：
+#   ① 自取 pinned uv + 自取 / 挑选 Python $PY_PIN ⇒ uv venv
+#   ② 本机已有 uv（ensure_uv 会复用）⇒ 同上
+#   ③ 兜底 python3 -m venv（依赖 ensurepip）
 stage_venv() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "在 $VENV 建解释器（uv 优先，回退 python3 -m venv）"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry_skip "在 $VENV 建解释器（自取 uv + Python $PY_PIN 优先，兜底 python3 -m venv）"
+    return 0
+  fi
   if [ -x "$VENV_PY" ]; then
     printf '   ℹ️  复用既有解释器: %s\n' "$VENV_PY"
     return 0
   fi
-  if command -v uv >/dev/null 2>&1; then
-    if run "uv venv（首选 3.11）" bash -c "cd '$INSTALL_DIR' && uv venv --python 3.11 '$VENV'"; then
-      return 0
-    fi
-    run "uv venv（回退本机 python）" bash -c "cd '$INSTALL_DIR' && uv venv '$VENV'" || return 1
-  else
-    # 回退路径依赖 ensurepip（Debian/Ubuntu 拆在 python3-venv 包里）。Python 的报错
-    # 是**英文原文**（要用户自己看懂「哪一条 apt」）；原样保留它，但**追加一行**
-    # 可复制的修复指引 —— 与 doctor 的 A6 同源（venv_fix_hint，措辞/包名只此一份）。
-    if ! run "python3 -m venv" python3 -m venv "$VENV"; then
-      printf '   ➜ 修复: %s\n' "$(venv_fix_hint)" >&2
-      return 1
-    fi
+  if ensure_uv; then
+    bootstrap_python || return 1
+    run_in_dir "$INSTALL_DIR" "uv venv（Python $PY_PIN）" "$UV_CMD" venv --python "$PY_PATH" "$VENV" || return 1
+    return 0
+  fi
+  # 兜底路径依赖 ensurepip（Debian/Ubuntu 拆在 python3-venv 包里）。Python 的报错
+  # 是**英文原文**（要用户自己看懂「哪一条 apt」）；原样保留它，但**追加一行**
+  # 可复制的修复指引 —— 与 doctor 的 A6 同源（venv_fix_hint，措辞/包名只此一份）。
+  if ! run "python3 -m venv" python3 -m venv "$VENV"; then
+    printf '   ➜ 修复: %s\n' "$(venv_fix_hint)" >&2
+    return 1
   fi
 }
 
 # ── 4 python-deps ─────────────────────────────────────────────────────
 stage_python_deps() {
   if [ "$DRY_RUN" -eq 1 ]; then dry_skip "按锁文件装依赖，并 editable 装本仓库"; return 0; fi
-  if [ -f "$INSTALL_DIR/uv.lock" ] && command -v uv >/dev/null 2>&1; then
-    run "uv sync（按 uv.lock）" env UV_PROJECT_ENVIRONMENT="$VENV" bash -c "cd '$INSTALL_DIR' && uv sync --quiet" || return 1
+  # 用解析到的 uv（$UV_CMD，可能是自取到私有 store 的那一个）—— 不用 `command -v uv`
+  # 判（自取落点不在 PATH 上，那样会误判成「无 uv」而走错路径）。
+  if [ -f "$INSTALL_DIR/uv.lock" ] && ensure_uv; then
+    run_in_dir "$INSTALL_DIR" "uv sync（按 uv.lock）" \
+      env UV_PROJECT_ENVIRONMENT="$VENV" "$UV_CMD" sync --quiet || {
+      printf '⛔ 依赖安装失败：uv sync 未通过（日志: %s）\n' "$LOG" >&2
+      return 1
+    }
   else
-    run "pip install -e ." "$VENV_PY" -m pip install --quiet --editable "$INSTALL_DIR" || return 1
+    run "pip install -e ." "$VENV_PY" -m pip install --quiet --editable "$INSTALL_DIR" || {
+      printf '⛔ 依赖安装失败：pip install -e 未通过（日志: %s）\n' "$LOG" >&2
+      return 1
+    }
   fi
   # 硬闸：解释器存在 ≠ 装得上本仓库（configuration.md §7.2 点名的静默失败形态）
   if ! "$VENV_PY" -c 'import shepherd' >/dev/null 2>&1; then
