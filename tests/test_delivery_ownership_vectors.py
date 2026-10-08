@@ -14,7 +14,10 @@
     会话来源平台绑进身份寄存器（模拟框架每回合的绑定），判定照旧在向量里。
 
 判据：清单里属于本侧的每一条向量都要跑（条数对得上），失败信息指到条款 / 指标 / 差异。
-找不到清单（例如 CI 上没有并列的牧笛仓库）⇒ **skip**，并给出设置路径的环境变量名。
+找不到清单（例如 CI 上没有并列的牧笛仓库）⇒ **夹具级 skip**：只摘掉真正需要清单的
+用例，并给出设置路径的环境变量名。**不依赖清单**的用例
+（``test_the_visible_surface_is_the_closure_module_truth``）照常跑 —— 退回模块级
+``pytest.skip()`` 会让**整个文件**在收集期消失、把它一起吞掉，本文件覆盖归零。
 
 跑法：``pytest tests/test_delivery_ownership_vectors.py -q``；
 清单位置可用 ``FLUTE_PROTOCOL_VECTORS`` 指定（绝对路径）。
@@ -69,7 +72,10 @@ AUTHORITY_REFUSAL_CODE = "incarnation_may_not_open_conversation"
 
 
 def _load_vectors():
-    """从牧笛仓库的 tests/ 装载向量清单（环境变量优先，其次并列目录探测）。"""
+    """从牧笛仓库的 tests/ 装载向量清单（环境变量优先，其次并列目录探测）。
+
+    找不到 ⇒ **返回 None**，不在导入期 skip（原因见 :func:`vectors` 夹具）。
+    """
     candidates = []
     env = os.environ.get("FLUTE_PROTOCOL_VECTORS")
     if env:
@@ -82,13 +88,17 @@ def _load_vectors():
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             return module
-    pytest.skip(
-        f"未找到牧笛仓库的向量清单 {VECTORS_FILE}（跨仓一致性测试）—— "
-        "把 FLUTE_PROTOCOL_VECTORS 指向它即可运行"
-    )
+    return None
 
 
-vectors = _load_vectors()
+#: 清单探测结果（模块级探一次；**缺失时为 ``None``**）。消费面一律走 :func:`vectors` 夹具。
+_vectors = _load_vectors()
+
+#: 清单缺失时的 skip 文案（单一出处，夹具与文档同源）
+_VECTORS_MISSING_REASON = (
+    f"未找到牧笛仓库的向量清单 {VECTORS_FILE}（跨仓一致性测试）—— "
+    "把 FLUTE_PROTOCOL_VECTORS 指向它即可运行"
+)
 
 #: 目标串：向量里的抽象 ``PEER`` → 本仓的 ``target``（对端 agent_id，不带 ``flute:`` 前缀）
 TARGET = "peer"
@@ -157,8 +167,9 @@ class _UrlOpenSpy:
 class ShepherdDriver:
     """向量清单 ↔ 本仓收尾模块 / 工具层之间的翻译层（**不做判定**，只报观测值）。"""
 
-    def __init__(self, leg: _UrlOpenSpy):
+    def __init__(self, leg: _UrlOpenSpy, vectors_module):
         self.leg = leg
+        self.vectors = vectors_module
         self._seq = 0
         self.reset()
 
@@ -180,7 +191,7 @@ class ShepherdDriver:
         self.leg.fail_first = 0
         self.attempts: list[dict] = []
         self._injected_notice = ""
-        self._conv = vectors.CONV
+        self._conv = self.vectors.CONV
         self._att_n = 0          # turn_end 的出站游标（每条向量从 0 起）
         # 🔴 身份寄存器复位：每场景从「**无会话语境**」出发（与 Hermes v4.15 同款纪律）——
         #    驱动**不替向量发明身份**；需要身份的向量必须**显式**给 `platform=`。
@@ -189,7 +200,7 @@ class ShepherdDriver:
         self._platform = ""
         self._peer = ""
 
-    def open_turn(self, conv, inbound_type, *, origin=vectors.PEER_ORIGIN, key="",
+    def open_turn(self, conv, inbound_type, *, origin=None, key="",
                   platform=None):
         """一条入站消息开启一个回合 · A turn opened by one inbound message.
 
@@ -205,6 +216,9 @@ class ShepherdDriver:
         self._seq += 1
         self._platform = str(platform or "").strip()
         self._bind_session_identity(self._platform)
+        if origin is None:
+            # 默认派活方取向量清单的真源（签名默认值不能引用夹具，故在此处兜底）
+            origin = self.vectors.PEER_ORIGIN
         # 派活方（**留痕字段**，不是判据 —— 设计 §9.2 的边界；与 Hermes 侧
         # `counterparty_identity()` 同一处用途）：本仓驱动没有独立的「唤醒帧 sender」
         # 寄存器，从本回合入站来源取出对端**只为报告**。
@@ -435,9 +449,27 @@ def _no_real_network(monkeypatch):
     yield leg
 
 
+@pytest.fixture(scope="module")
+def vectors():
+    """跨仓向量清单 —— **夹具级**守卫：用它的用例才 skip，其余用例照跑。
+
+    🔴 为什么不能退回**模块级** ``pytest.skip()``：即便带上
+    ``allow_module_level=True``（那是模块级 skip 的合法写法，不再是收集期错误），
+    模块级 skip 仍让**整个文件在收集期消失** —— 连本文件里**不依赖清单**的用例
+    （``test_the_visible_surface_is_the_closure_module_truth``，只读 ``flute_closure``）
+    也一并跑不到，CI 上本文件的覆盖恒为 0。「一条都没跑」伪装成「通过了」。
+
+    夹具级 skip 只摘掉真正需要清单的用例：没有并列牧笛仓库时，本文件仍产出
+    **1 条真覆盖** ＋ 若干**可见的 skip**（原因随 ``-rs`` 打印，不是静默消失）。
+    """
+    if _vectors is None:
+        pytest.skip(_VECTORS_MISSING_REASON)
+    return _vectors
+
+
 @pytest.fixture
-def driver(_no_real_network):
-    return ShepherdDriver(_no_real_network)
+def driver(_no_real_network, vectors):
+    return ShepherdDriver(_no_real_network, vectors)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -445,7 +477,7 @@ def driver(_no_real_network):
 # ══════════════════════════════════════════════════════════════════════
 
 
-def test_the_whole_vector_list_runs_on_the_host_side(driver):
+def test_the_whole_vector_list_runs_on_the_host_side(driver, vectors):
     """清单里属于本侧的每一条向量都要跑，且全绿（失败指到条款 / 指标 / 差异）。"""
     expected = vectors.vectors_for("shepherd")
     results = []
@@ -476,7 +508,7 @@ def test_the_visible_surface_is_the_closure_module_truth():
     _ = sys
 
 
-def test_the_declared_divergences_really_exist_on_this_side(driver):
+def test_the_declared_divergences_really_exist_on_this_side(driver, vectors):
     """受限适用面必须**挣得**：本侧被排除的那些场，在这里真的会红（不是把失败藏起来）。
 
     若某天本侧补齐了行为，这条会红 ⇒ 提示把向量收回 ``sides`` 并删掉 EXCLUSIONS 条目。

@@ -41,8 +41,13 @@ shepherd-body = "shepherd.process.execution_body:main"
 
 [project.optional-dependencies]
 dev = [
-    "pytest",
-    "pytest-asyncio",
+    # 🔴 pytest / pytest-asyncio **必须钉死**：测试套件的**收集期行为**（例如模块级
+    #    `pytest.skip()` 是否被判死、asyncio_mode 的收集契约）随 pytest 大版本漂移，
+    #    不钉版本 = 这类「同一份源码、不同读数」的差异会随机回来，且只在 CI 暴露。
+    #    历史上正是这一形态：收集期判死（collected ... / 1 error）与 Python 版本无关，
+    #    却足以让每次推 main 全红。钉死后升级是**显式动作**（改这一行 + 复跑 CI）。
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
     "ruff",
 ]
 
