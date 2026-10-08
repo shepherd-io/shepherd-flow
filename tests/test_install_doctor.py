@@ -58,7 +58,6 @@ from shepherd.security import roles
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
-VENV_DIR = REPO_ROOT / ".venv"
 MIGRATIONS_DIR = REPO_ROOT / "src" / "shepherd" / "migrations"
 
 FRAMEWORK_DEFAULT_PROFILE = roles.DEFAULT_PROFILE_ID
@@ -531,14 +530,20 @@ def test_shared_env_permissions_too_open_is_fail(tmp_path):
 
 def test_unit_name_role_mismatch_points_at_expected_name(tmp_path):
     """造 ``shepherd-demo.service`` 但 ``role: platform-admin`` ⇒ FAIL 指出应为
-    ``shepherd-listener.service``（名字由生成器派生，doctor **委托**它）。"""
-    if not (VENV_DIR / "bin" / "python").exists():
-        pytest.skip("需要本仓 venv 才能委托 service_unit resolve 派生单元名")
+    ``shepherd-listener.service``（名字由生成器派生，doctor **委托**它）。
+
+    落点自带解释器：用 :func:`_checkout_with_venv` 造（tmp 里的 git 检出 + 真 venv 形态的
+    ``.venv``）并以 ``--dir`` 指过去 ⇒ **无 ``.venv`` 的检出（= CI）上也真跑**，
+    不再靠宿主 ``.venv`` 运气的 skip 遮住这条判据。
+    """
+    checkout = _checkout_with_venv(tmp_path)
     home, shepherd_home, unit_dir = _healthy_world(tmp_path)
     _write_unit(unit_dir, "shepherd-demo.service", "demo", home, shepherd_home=shepherd_home)
     _enable_link(unit_dir, "shepherd-demo.service")
     (unit_dir / "shepherd-listener.service").unlink()
-    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
     line = _line(proc, "D2 单元名与角色")
     assert line.startswith("[FAIL]"), line
     assert "shepherd-listener.service" in line
