@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import tempfile
@@ -244,3 +245,100 @@ class TestEmptyMigrationsDir:
         runner = make_runner(tmp_db, empty_dir)
         pending = runner.get_pending_migrations()
         assert len(pending) == 0
+
+
+class TestCronSchemaSelfHealCollision:
+    """迁移账本 × 自愈补列 —— 两个 schema 写手写同一张 ``cron_jobs``，顺序不得决定成败。
+
+    机制：``cron/storage.py::ensure_schema()`` 是生产 runtime.db 的幂等自愈写手
+    （按 ``_ADDED_JOB_COLUMNS`` 补 017/018/019 的列），而为「新鲜安装与测试」写的
+    版本化迁移文件里是**裸** ``ALTER TABLE … ADD COLUMN``。两个写手写同一张表时，
+    自愈先跑、迁移后跑就会撞 ``duplicate column name``，把建库/迁移期直接抛。
+
+    因此**顺序必须被用例钉住**（跑一遍碰运气不算验收）：两种顺序都必须绿。
+    """
+
+    @staticmethod
+    def _ensure_cron_schema() -> None:
+        from shepherd.cron.storage import ensure_schema
+
+        ensure_schema()
+
+    def _cron_job_columns(self, path: str) -> set[str]:
+        conn = sqlite3.connect(path)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(cron_jobs)")}
+        conn.close()
+        return cols
+
+    def _assert_columns_complete(self, path: str) -> None:
+        from shepherd.cron.storage import _ADDED_JOB_COLUMNS
+
+        columns = self._cron_job_columns(path)
+        assert set(_ADDED_JOB_COLUMNS) <= columns, (
+            "cron_jobs 缺列：" + ", ".join(sorted(set(_ADDED_JOB_COLUMNS) - columns))
+        )
+        assert "owner" in columns  # 018 由 profile 重命名而来
+
+    def test_selfheal_then_migrate_is_green(self, tmp_db, migrations_dir, monkeypatch, caplog):
+        """15. 先自愈补列 → 后跑迁移：不得抛 duplicate column，且跳过必须进日志。"""
+        monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", tmp_db)
+        self._ensure_cron_schema()
+
+        runner = make_runner(tmp_db, migrations_dir)
+        with caplog.at_level(logging.WARNING, logger="shepherd.migration_runner"):
+            applied = runner.run_all()
+
+        # 账本语义不削弱：已应用的仍记、未应用的仍补（20 条一个不少）
+        assert [m.version for m in applied] == list(range(1, 21))
+        assert runner.get_applied_versions() == set(range(1, 21))
+        self._assert_columns_complete(tmp_db)
+
+        # 「跳过」这件事必须可见 —— 不许静默
+        skipped = [r.getMessage() for r in caplog.records]
+        assert any("cron_jobs.running_since" in msg for msg in skipped), skipped
+        assert any("cron_jobs.flow" in msg for msg in skipped), skipped
+        assert any("RENAME COLUMN" in msg for msg in skipped), skipped
+
+    def test_migrate_then_selfheal_is_green(self, tmp_db, migrations_dir, monkeypatch):
+        """16. 先跑迁移 → 后自愈补列：同样不得抛（自愈本身幂等）。"""
+        monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", tmp_db)
+        runner = make_runner(tmp_db, migrations_dir)
+        assert len(runner.run_all()) == 20
+
+        self._ensure_cron_schema()  # 不得抛 duplicate column
+        self._ensure_cron_schema()  # 重复自愈也幂等
+        self._assert_columns_complete(tmp_db)
+
+    def test_run_all_twice_after_selfheal(self, tmp_db, migrations_dir, monkeypatch):
+        """17. 自愈 → 迁移 → 再迁移：第二次无新迁移（避免顺序敏感）。"""
+        monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", tmp_db)
+        self._ensure_cron_schema()
+        runner = make_runner(tmp_db, migrations_dir)
+        assert len(runner.run_all()) == 20
+        assert runner.run_all() == []
+        self._assert_columns_complete(tmp_db)
+
+    def test_real_errors_still_raise(self, tmp_db, tmp_path):
+        """18. 预检只跳过「已满足」的语句 —— 真错误照旧响亮（不靠 try/except 吞异常）。"""
+        migrations = tmp_path / "migrations"
+        migrations.mkdir()
+        (migrations / "001_bogus.sql").write_text(
+            "ALTER TABLE table_that_does_not_exist ADD COLUMN x TEXT;\n",
+            encoding="utf-8",
+        )
+        runner = make_runner(tmp_db, str(migrations))
+        with pytest.raises(sqlite3.OperationalError):
+            runner.run_all()
+
+    def test_rename_with_missing_targets_still_raises(self, tmp_db, tmp_path):
+        """19. 「旧列不在、新列也不在」的重命名不是「已满足」，必须照旧抛。"""
+        migrations = tmp_path / "migrations"
+        migrations.mkdir()
+        (migrations / "001_rename.sql").write_text(
+            "CREATE TABLE t (a TEXT);\n"
+            "ALTER TABLE t RENAME COLUMN b TO c;\n",
+            encoding="utf-8",
+        )
+        runner = make_runner(tmp_db, str(migrations))
+        with pytest.raises(sqlite3.OperationalError):
+            runner.run_all()

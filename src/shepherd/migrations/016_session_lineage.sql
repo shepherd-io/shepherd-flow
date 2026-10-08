@@ -55,5 +55,6 @@ CREATE INDEX IF NOT EXISTS idx_sb_flute ON story_session_bindings(flute_conv_id)
 
 -- === 3. 存量数据回填：现存所有会话 root = 自身（它们都是各自血缘的起点） ===
 -- Backfill: every existing session becomes its own root (they are the start
--- of their own lineage). MigrationRunner executescript 多语句安全；幂等由 IS NULL 保证。
+-- of their own lineage). MigrationRunner 逐语句执行（语句边界按 sqlite3.complete_statement
+-- 判定）；幂等由 IS NULL 保证。
 UPDATE sessions SET root_session_id = id WHERE root_session_id IS NULL;

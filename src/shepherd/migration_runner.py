@@ -6,16 +6,82 @@
     applied = runner.run_all()
     print(f"Applied {len(applied)} migrations")
 
+**两个 schema 写手，一本账**：版本化迁移文件（本模块）是「新鲜安装与测试」的权威，
+而生产库里的某些表另有**幂等自愈**写手（例如 ``cron/storage.py::ensure_schema()``
+按 ``_ADDED_JOB_COLUMNS`` 补列）。两者会写同一张表 ⇒ 自愈先补列、迁移后跑时，
+裸 ``ALTER TABLE … ADD COLUMN`` 会撞「duplicate column name」把建库/迁移期直接抛。
+本模块执行前对这类语句做**存在性预检**（见 :meth:`MigrationRunner.apply`），
+使任意顺序、任意次数的运行都幂等。
+
 Design: docs/design/session-and-memory.md
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# ── 语句级预检（幂等补列 / 重命名）────────────────────────────
+# 形态仅覆盖迁移里实际出现的两种「会因重复执行而失败」的语句；其余语句原样执行，
+# 不猜语义（猜错的后果是把真实错误吞掉）。
+_ADD_COLUMN_RE = re.compile(
+    r"^ALTER\s+TABLE\s+(?P<table>[\w\"`\[\]]+)\s+ADD\s+(?:COLUMN\s+)?"
+    r"(?P<column>[\w\"`\[\]]+)(?:\s|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_RENAME_COLUMN_RE = re.compile(
+    r"^ALTER\s+TABLE\s+(?P<table>[\w\"`\[\]]+)\s+RENAME\s+COLUMN\s+"
+    r"(?P<old>[\w\"`\[\]]+)\s+TO\s+(?P<new>[\w\"`\[\]]+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _split_statements(sql: str) -> list[str]:
+    """把迁移脚本切成独立语句，顺序不变。
+
+    用 :func:`sqlite3.complete_statement` 判定边界 —— 它按 SQLite 的**词法**判断
+    （注释、字符串字面量、``CREATE TRIGGER … BEGIN … END`` 体内的分号都不会被误切），
+    比按 ``;`` 裸切安全。副作用：一个语句块可能带着它前面的注释行一起返回。
+    """
+    statements: list[str] = []
+    buffer: list[str] = []
+    for line in sql.splitlines():
+        buffer.append(line)
+        chunk = "\n".join(buffer)
+        if sqlite3.complete_statement(chunk):
+            statements.append(chunk.strip())
+            buffer = []
+    tail = "\n".join(buffer).strip()
+    if tail:
+        # 末尾缺分号的残句：仍然送进 sqlite 判定（宁可让它显式报错，也不静默丢语句）
+        statements.append(tail)
+    return statements
+
+
+def _strip_sql_comments(statement: str) -> str:
+    """去掉整行注释与空行、尾部分号与空白 —— 只用于**识别**语句形态，不用于执行。"""
+    kept = [
+        line
+        for line in statement.splitlines()
+        if line.strip() and not line.lstrip().startswith("--")
+    ]
+    return "\n".join(kept).strip().rstrip(";").strip()
+
+
+def _unquote(identifier: str) -> str:
+    """去掉 SQLite 的标识符引号（``"x"`` / ``\\`x\\``` / ``[x]``）。"""
+    ident = identifier.strip()
+    if len(ident) >= 2 and ident[0] == ident[-1] and ident[0] in "\"`":
+        return ident[1:-1]
+    if ident.startswith("[") and ident.endswith("]"):
+        return ident[1:-1]
+    return ident
 
 
 @dataclass
@@ -126,10 +192,73 @@ class MigrationRunner:
 
     # ── 执行 ─────────────────────────────────────
 
+    @staticmethod
+    def _table_columns(conn: sqlite3.Connection, table: str) -> set[str] | None:
+        """表存在 → 返回列名集合；表不存在 → ``None``（区别于「表存在但无该列」）。"""
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        if exists is None:
+            return None
+        return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+
+    def _satisfied_statement(self, conn: sqlite3.Connection, statement: str) -> str | None:
+        """语句是否**已经满足**（该做的事已经做过了）→ 返回描述；否则 ``None``（照常执行）。
+
+        只认两种形态，且判据全部来自**实际库状态**（``sqlite_master`` + ``PRAGMA
+        table_info``），不靠 try/except 吞异常：
+
+        - ``ALTER TABLE <t> ADD COLUMN <c> …``：``<c>`` 已在 ``<t>`` 里 ⇒ 跳过
+          （自愈路径或前序迁移已补齐）。
+        - ``ALTER TABLE <t> RENAME COLUMN <old> TO <new>``：``<old>`` 不在、``<new>``
+          已在 ⇒ 跳过（重命名已经发生过）。
+
+        表不存在，或「旧列在 / 新列不在」，一律**不跳过** —— 那是真错误，必须响亮。
+        """
+        sql = _strip_sql_comments(statement)
+
+        match = _ADD_COLUMN_RE.match(sql)
+        if match is not None:
+            table = _unquote(match.group("table"))
+            column = _unquote(match.group("column"))
+            columns = self._table_columns(conn, table)
+            if columns is not None and column in columns:
+                return f"column {table}.{column} already exists (ADD COLUMN)"
+            return None
+
+        match = _RENAME_COLUMN_RE.match(sql)
+        if match is not None:
+            table = _unquote(match.group("table"))
+            old = _unquote(match.group("old"))
+            new = _unquote(match.group("new"))
+            columns = self._table_columns(conn, table)
+            if columns is not None and old not in columns and new in columns:
+                return f"rename {table}.{old} → {new} already applied (RENAME COLUMN)"
+            return None
+
+        return None
+
     def apply(self, migration: Migration) -> None:
-        """执行单个迁移，成功后写入 schema_version。"""
+        """执行单个迁移，成功后写入 schema_version。
+
+        逐语句执行（而非 ``executescript`` 整块灌），执行前对每条「补列 / 重命名」语句
+        做存在性预检：已满足即**跳过该语句 + 记一条 WARN**。账本语义不削弱 ——
+        已应用的仍记进 ``schema_version``、未应用的仍照常补上；只是不再让**重复**
+        的 DDL 把建库/迁移期打断。
+        """
         with self._connect() as conn:
-            conn.executescript(migration.sql)
+            for statement in _split_statements(migration.sql):
+                satisfied = self._satisfied_statement(conn, statement)
+                if satisfied is not None:
+                    logger.warning(
+                        "迁移 %03d 跳过已满足的语句 · skipping already-satisfied "
+                        "statement: %s",
+                        migration.version,
+                        satisfied,
+                    )
+                    continue
+                conn.execute(statement)
             conn.execute(
                 "INSERT OR REPLACE INTO schema_version (version, description) VALUES (?, ?)",
                 (migration.version, migration.description),
