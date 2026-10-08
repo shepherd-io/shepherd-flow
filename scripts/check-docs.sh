@@ -9,7 +9,7 @@
 #
 # 退出码: 0 = 通过; 1 = 发现不一致; 2 = 用法/环境错误
 #
-# ── 三组检查 ────────────────────────────────────────────────────────────
+# ── 四组检查 ────────────────────────────────────────────────────────────
 # [A] 相对链接零死链
 #     扫描 docs/**/*.md、CONTRIBUTING.md、AGENTS.md、README*.md、scripts/README.md。
 #     所有 Markdown 相对链接（含图片 `![](path)`）必须能在仓库内解析。
@@ -36,6 +36,11 @@
 #     另给出统计：映射表里登记为「有文档」的 .py 中有多少已带反向指针（待补清单，不阻断；
 #     在映射表里显式声明「无（原因）」的模块不计入分母——它们本就没有文档可指）
 #
+# [D] ADR 条目顺序（倒序累积 · 最新在上）
+#     抓 docs/ADR.md 里 `^## YYYY-MM-DD:` 的日期序列，要求非递增（同日多条目允许并列）。
+#     出现递增（较新的条目排在较旧条目之后）= 失败，输出违规的两条（含行号）与可复制的修法提示。
+#     判据为机器判定：ISO 日期按字典序即时间序，不依赖人眼。
+#
 # ── 判据 ────────────────────────────────────────────────────────────────
 #   引用是否合法，取决于能否在仓库内解析（能解析 = 合法；不能解析 = 待修）。
 #   与 prepush-redline-check.sh 的分工：
@@ -60,10 +65,11 @@ usage() {
   repo-path 默认 .
   退出码: 0 = 通过; 1 = 发现不一致; 2 = 用法/环境错误
 
-三组检查:
+四组检查:
   [A] 相对链接零死链   docs/ + CONTRIBUTING.md + AGENTS.md + README*.md + scripts/README.md
   [B] 映射完整性       docs/README.md「文档 ↔ 代码映射」表 + src/shepherd 顶层模块登记
   [C] 反向指针可解析   代码里的 Design: / 设计参见: 指针（裸文件名列为待迁移）
+  [D] ADR 条目顺序     docs/ADR.md 条目日期非递增（倒序累积 · 最新在上）
 
 判据: 引用是否合法，取决于能否在仓库内解析。
 分工: prepush-redline-check.sh = 内容合规；本脚本 = 结构一致。
@@ -366,6 +372,40 @@ check_pointers() {
   return 1
 }
 
+# ═══ [D] ADR 条目顺序（倒序累积 · 最新在上） ═══════════════════════════════
+check_adr_order() {
+  local root="$1" bad=0 count=0
+  local f="$root/docs/ADR.md"
+  [ -f "$f" ] || { printf '  [X] 缺少 ADR 文件: docs/ADR.md\n'; return 1; }
+  local raw lno head date prev_date="" prev_lno="" prev_head=""
+  # 只取日期型二级标题（`## YYYY-MM-DD:`）；规范文本里的 `## YYYY-MM-DD:` 模板因非数字不匹配
+  while IFS= read -r raw; do
+    [ -n "$raw" ] || continue
+    lno="${raw%%:*}"
+    head="${raw#*:}"
+    date="${head#\#\# }"; date="${date%%:*}"
+    count=$((count + 1))
+    if [ -n "$prev_date" ] && [ "$date" \> "$prev_date" ]; then
+      bad=$((bad + 1))
+      printf '  [X] ADR 条目顺序错误（规则：倒序累积 · 最新在上）\n'
+      printf '        %s 行 %s: %s\n' "docs/ADR.md" "$prev_lno" "$prev_head"
+      printf '        %s 行 %s: %s\n' "docs/ADR.md" "$lno" "$head"
+      printf '        ↳ %s（行 %s）比 %s（行 %s）新，却排在后面\n' \
+        "$date" "$lno" "$prev_date" "$prev_lno"
+      printf '        修法: 把较新的「%s」条目整块上移到「%s」之前（只挪位置、不改文字；\n' "$date" "$prev_date"
+      printf '              整块 = 标题 + Status/Context/Decision/Consequences/相关 及其后分隔线）\n'
+    fi
+    prev_date="$date"; prev_lno="$lno"; prev_head="$head"
+  done < <(grep -nE '^## [0-9]{4}-[0-9]{2}-[0-9]{2}:' "$f" 2>/dev/null || true)
+
+  if [ "$bad" -eq 0 ]; then
+    printf '  [ok] ADR 条目 %d 条，日期非递增（倒序累积 · 最新在上）\n' "$count"
+    return 0
+  fi
+  printf '  [X] ADR 条目顺序错误 %d 处（共 %d 条）\n' "$bad" "$count"
+  return 1
+}
+
 # ═══ 自测 ═══════════════════════════════════════════════════════════════
 mk_fixture() {   # mk_fixture <dir> — 最小一致性仓库（正样本）
   local d="$1"
@@ -409,7 +449,7 @@ EOF
 }
 
 run_selftest() {
-  echo "=== 自测 (check-docs: A 链接 / B 映射完整性 / C 反向指针) ==="
+  echo "=== 自测 (check-docs: A 链接 / B 映射完整性 / C 反向指针 / D ADR 顺序) ==="
   local SF=0 TMPD
   TMPD=$(mktemp -d 2>/dev/null) || TMPD="/tmp/check-docs-selftest-$$"
   mkdir -p "$TMPD"
@@ -468,9 +508,37 @@ run_selftest() {
   printf '"""占位。\n\nDesign: legacy-bare-v1.0.md\n"""\n' > "$G/src/shepherd/gateway/legacy.py"   # docs-check-ignore
   try_check "$G" check_pointers 0 'C 遗留裸引用: 不阻断但列入待迁移' '待迁移'
 
+  G="$TMPD/d1"; mk_fixture "$G"
+  cat > "$G/docs/ADR.md" <<'EOF'
+# 架构决策记录
+
+## 2026-10-08: 较新条目
+
+- **Status**：accepted
+
+## 2026-10-05: 较旧条目
+
+- **Status**：accepted
+EOF
+  try_check "$G" check_adr_order 0 'D 正样本: 日期非递增 -> 放过'
+
+  G="$TMPD/d2"; mk_fixture "$G"
+  cat > "$G/docs/ADR.md" <<'EOF'
+# 架构决策记录
+
+## 2026-10-05: 较旧条目
+
+- **Status**：accepted
+
+## 2026-10-08: 较新条目
+
+- **Status**：accepted
+EOF
+  try_check "$G" check_adr_order 1 'D 负样本: 日期递增 -> 报错并指出违规两条' '顺序错误'
+
   rm -rf "$TMPD"
   if [ "$SF" -eq 0 ]; then
-    echo "=== 自测通过: A 2/2, B 5/5, C 3/3 ==="
+    echo "=== 自测通过: A 2/2, B 5/5, C 3/3, D 2/2 ==="
     return 0
   fi
   echo "=== 自测失败: 检查逻辑不达标，禁止用于 CI 判定 ==="
@@ -500,9 +568,12 @@ echo
 echo "--- [C] 反向指针可解析 (代码 → 文档) ---"
 check_pointers "$ROOT"; rcC=$?
 echo
-if [ "$rcA" -ne 0 ] || [ "$rcB" -ne 0 ] || [ "$rcC" -ne 0 ]; then
-  echo "=== 结论: 文档一致性检查失败 (A=$rcA B=$rcB C=$rcC) ==="
+echo "--- [D] ADR 条目顺序 (倒序累积 · 最新在上) ---"
+check_adr_order "$ROOT"; rcD=$?
+echo
+if [ "$rcA" -ne 0 ] || [ "$rcB" -ne 0 ] || [ "$rcC" -ne 0 ] || [ "$rcD" -ne 0 ]; then
+  echo "=== 结论: 文档一致性检查失败 (A=$rcA B=$rcB C=$rcC D=$rcD) ==="
   exit 1
 fi
-echo "=== 结论: 文档一致性检查通过 ✅ (A 链接 / B 映射 / C 指针全部达标) ==="
+echo "=== 结论: 文档一致性检查通过 ✅ (A 链接 / B 映射 / C 指针 / D ADR 顺序 全部达标) ==="
 exit 0

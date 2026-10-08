@@ -91,7 +91,7 @@
 | 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/registry.py` |
 | 无（原因：来源追踪（return-to-origin）是网关附属能力，暂无独立文档） | `src/shepherd/origin.py` |
 
-**机器校验**：`bash scripts/check-docs.sh` —— A 相对链接零死链 / B 映射完整性（顶层模块未登记即失败） / C 反向指针可解析；
+**机器校验**：`bash scripts/check-docs.sh` —— A 相对链接零死链 / B 映射完整性（顶层模块未登记即失败） / C 反向指针可解析 / D ADR 条目顺序（倒序累积 · 最新在上）；
 CI 见 `.github/workflows/docs-check.yml`。
 
 ## 参与贡献
