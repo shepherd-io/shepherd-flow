@@ -1,9 +1,9 @@
 """A2A 入站闸硬化（上）· Card ``t_xxxxxxxx`` —— F3 / F1 / F2.
 
-依据 · Design: 《A2A 安全闸全链路复查（2026-10-07）》§四 F1 / F2 / F3
-（飞书云文档 rev 5 ／ Obsidian ``🎨 设计部/审查-A2A安全闸全链路-2026-10-07.md``）:
-F3 入站通道分类单信号 fail-open ＋ F1 入站 request 建 Story 的留痕与归置
-＋ F2 ``claim_owner`` 缺分身判据。
+依据 · Design: docs/design/story-authority.md §十四（入站通道判定与物化 Story 的归置）
+§14.1 / §14.2 / §14.3 / §14.4:
+F3 入站通道分类**双信号**（判不出 ⇒ **fail-closed**）＋ F1 入站 request 建 Story 的
+**创建留痕**与**归置**（超时归档）＋ F2 ``claim_owner`` 的**分身判据**（发起方不得是分身）。
 
 ## 本文件守的不变式（删掉防线必须报红）
 

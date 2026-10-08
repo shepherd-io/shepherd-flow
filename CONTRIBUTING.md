@@ -239,6 +239,7 @@ Configuration (private word lists, inline exemptions) is documented in [scripts/
 5. **Open the PR** — fill out [PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Reference the issue it fixes.
 6. **CI** — tests, locales check, and lint run automatically. All must pass.
 7. **Never rewrite shared history** — `main` is **append-only**: no force-push, no rebase, no amending already-pushed commits. Rewriting is allowed only for **your own unpushed commits** and **your own unmerged branches**. Fix anything already published with a **new commit**, never by rewriting.
+8. **Automated workspaces do not push** — work executed inside an automated or card-scoped workspace stays local: it commits locally and **never pushes to `main`**. The push to `main` happens only after a human maintainer's explicit approval, and the maintainer runs it. Hand such work off as local commits (or a branch) instead of pushing it yourself.
 
 ### Checklist before requesting review
 

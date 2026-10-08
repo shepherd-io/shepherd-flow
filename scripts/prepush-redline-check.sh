@@ -20,7 +20,18 @@
 #         枚举后逐个读取内容（超大文件跳过并提示；阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）
 #   范围参数互斥，同时传多个 -> 退出码 2；输出中的步骤序号按所选范围动态编号
 #
-# 退出码: 0 = 通过; 1 = 发现红线; 2 = 用法/环境错误（所有范围一致）
+# 退出码: 0 = 通过（且已扫 N > 0 行）; 1 = 发现红线;
+#         2 = 用法 / 环境错误，**或「无待扫内容」（扫描 0 行 —— 视为未检查，不是通过）**
+#
+# ── 扫描行数（scanned lines；机器可读输出 `扫描行数: N`）──────────────────
+#   无论哪个范围都打印一行 `扫描行数: N`。N = 本次**实际交给内容扫描**的文本行数
+#   之和，按所选范围的口径定义:
+#     committed = 未推送新增行（git diff BASE..HEAD 的 `+` 行）+ 未推送 commit message 行
+#     worktree  = 未提交工作区改动行（已暂存 + 未暂存 + 未跟踪）
+#     staged    = 已暂存（index）改动行
+#     all       = committed + worktree 之和
+#   N == 0 且无命中 ⇒ 退出码 2（「无待扫内容」）。理由: 「零命中」只有伴随 N > 0
+#   才算「扫过」—— 空扫描的绿是**空转的绿**（假绿灯），不得当作「已通过」的证据。
 #
 # ── 词表分层 ────────────────────────────────────────────────────────────
 # [通用层] 内置于本脚本，随仓库分发。只放「任何使用本框架的项目都可能踩的坑」：
@@ -77,7 +88,8 @@ usage() {
   bash scripts/prepush-redline-check.sh --help
 
   repo-path 默认 . ；base-ref 默认 origin/main
-  退出码: 0 = 通过; 1 = 发现红线; 2 = 用法/环境错误
+  退出码: 0 = 通过（且已扫 N > 0 行）; 1 = 发现红线;
+          2 = 用法 / 环境错误，或「无待扫内容」（扫描 0 行 = 视为未检查，不是通过）
 
 扫描范围（scope，互斥，一次只能选一个）:
   默认        未推送提交 BASE..HEAD —— 推送门禁语义，保持不变
@@ -183,6 +195,17 @@ count_waived() { # count_waived <文本> <正则> -> 被豁免行数
   printf '%s\n' "$t" | grep -E "$re" | grep -viE "$WP" | grep -cE "$RE_IGNORE" || true
 }
 
+# ═══ 扫描行数统计（scanned lines；零内容 ⇒ 退出码 2）═════════════════════
+# SCANNED_LINES = 各步骤**实际交给内容扫描**的文本行数之和（口径见脚本头注释）
+# 恒印一行 `扫描行数: N`；N == 0 且无命中 ⇒ 结论「无待扫内容」＋ 退出码 2。
+# 禁止把这一态判成通过（空扫描的绿 = 空转的绿）。
+SCANNED_LINES=0
+count_lines() {  # count_lines <文本> -> 行数（空文本 = 0）
+  local t="$1"
+  [ -n "$t" ] || { printf '0\n'; return; }
+  printf '%s' "$t" | awk 'END { print NR + 0 }'
+}
+
 # ═══ 工作区（未提交）扫描原语 ═══════════════════════════════════════════
 # 覆盖三部分: 已暂存（index）+ 未暂存（工作树）+ 未跟踪（untracked）
 # 注意: `git diff` 不含 untracked，未跟踪文件必须单独枚举并读取内容
@@ -220,7 +243,7 @@ untracked_added() {
 
 # ═══ 自测 ═══════════════════════════════════════════════════════════════
 run_selftest() {
-  echo "=== 自测 (红线判定 v3 · 词表分层 + 豁免) ==="
+  echo "=== 自测 (红线判定 v3 · 词表分层 + 豁免 + 零待扫内容门禁) ==="
   local SF=0 TMPD
   T_OK=0; T_BAD=0
   ok()  { printf '  [ok] %s\n' "$1"; T_OK=$((T_OK + 1)); }
@@ -351,8 +374,8 @@ run_selftest() {
       ok "$what"
     }
 
-    # (a) 阴性对照: 干净工作区 -> 0
-    wt_expect 0 '工作区模式: 干净工作区 -> 退出码 0' - --worktree "$WR"
+    # (a) 阴性对照: 干净工作区 = 0 待扫行 -> 退出码 2（空转不得报「通过」）
+    wt_expect 2 '工作区模式: 干净工作区（0 待扫行）-> 退出码 2 且明示无待扫内容' '无待扫内容' --worktree "$WR"
 
     # (b) 已追踪文件「未暂存」注入 -> 1，且逐行输出指明文件与行号（行号为文件真实行号）
     printf '%s\n' "$INJ" >> "$WR/docs/tracked.md"
@@ -369,22 +392,43 @@ run_selftest() {
     git -C "$WR" add docs/staged-new.md >/dev/null 2>&1
     wt_expect 1 '工作区模式: 已暂存新文件注入红线 -> 退出码 1 且指明文件:行号' 'staged-new\.md:1:' --worktree "$WR"
 
-    # (e) 撤销全部注入 -> 复跑 0（复原能力对照）
+    # (e) 撤销全部注入 -> 复跑 2（0 待扫行 ⇒ 空转，不得报通过）
     git -C "$WR" rm -q --cached docs/staged-new.md >/dev/null 2>&1
     rm -f "$WR/docs/staged-new.md"
-    wt_expect 0 '工作区模式: 撤销注入后复跑 -> 退出码 0' - --worktree "$WR"
+    wt_expect 2 '工作区模式: 撤销注入后复跑（0 待扫行）-> 退出码 2（不得报通过）' '无待扫内容' --worktree "$WR"
 
     # (f) 范围隔离对照: 默认（未推送提交）模式不得因工作区改动而命中
     printf '%s\n' "$INJ" >> "$WR/docs/tracked.md"
     out=$(REDLINE_PRIVATE_PATTERNS="$TMPD/priv.patterns" bash "$SELF" "$WR" HEAD 2>&1); rc=$?
-    if [ "$rc" -eq 0 ]; then ok '范围隔离: 默认模式只扫未推送提交，不受工作区注入影响'
-    else bad "范围隔离失效: 默认模式被工作区改动命中（退出码 $rc）"; fi
+    if [ "$rc" -eq 2 ] && ! printf '%s' "$out" | grep -q 'acme-internal-codename'; then
+      ok '范围隔离: 默认模式只扫未推送提交（工作区注入 -> 无待扫内容 rc=2，不命中）'
+    else bad "范围隔离失效: 默认模式被工作区改动命中或未报无待扫内容（退出码 $rc）"; fi
 
     # (g) --staged 范围: 仅扫 index
     git -C "$WR" add docs/tracked.md >/dev/null 2>&1
     wt_expect 1 '--staged 范围: 命中已暂存红线并指明文件:行号' 'docs/tracked\.md:2:' --staged "$WR"
     git -C "$WR" reset -q >/dev/null 2>&1
     git -C "$WR" checkout -q -- docs/tracked.md
+
+    # ── 零待扫内容门禁（scanned-lines）: 负 / 正 / 红线 三向自证 ──
+    # 反向: 无未推送提交（干净检出）⇒ 无待扫内容 ⇒ 退出码 2（不得报「通过」）
+    # 正向: 有未推送提交且内容干净 ⇒ 退出码 0 且 `扫描行数: N`（N > 0）
+    # 红线: 未推送提交内含红线 ⇒ 退出码 1（N > 0，不是空转绿）
+    local H0
+    H0=$(git -C "$WR" rev-parse HEAD)
+    git -C "$WR" update-ref refs/remotes/origin/main "$H0" >/dev/null 2>&1
+    wt_expect 2 '空转自证: 无未推送提交 -> 退出码 2（不得报通过）' '无待扫内容' "$WR"
+    wt_expect 2 '空转自证: 输出明示「扫描行数: 0」' '扫描行数: 0' "$WR"
+
+    printf 'clean sample\n' > "$WR/docs/clean-sample.md"
+    git -C "$WR" add docs/clean-sample.md >/dev/null 2>&1
+    git -C "$WR" commit -qm 'docs: clean sample' >/dev/null 2>&1
+    wt_expect 0 '真扫自证: 有未推送提交且内容干净 -> 退出码 0' '扫描行数: [1-9][0-9]*' "$WR"
+
+    printf '%s\n' "$INJ" >> "$WR/docs/clean-sample.md"
+    git -C "$WR" add docs/clean-sample.md >/dev/null 2>&1
+    git -C "$WR" commit -qm 'docs: inject sample' >/dev/null 2>&1
+    wt_expect 1 '真红线自证: 未推送提交含红线 -> 退出码 1（非空转绿）' 'acme-internal-codename' "$WR"
   else
     bad '临时 git 仓库 fixture 创建失败（工作区模式用例无法运行）'
   fi
@@ -392,7 +436,7 @@ run_selftest() {
 
   rm -rf "$TMPD"
   if [ "$SF" -eq 0 ]; then
-    echo "=== 自测通过: 共 ${T_OK} 项（通用层样本 / 私有层样本 / 中文名接续字排除 / 编号型位数下限 / 分层正确性 / 豁免 / 模板 / 工作区范围）==="
+    echo "=== 自测通过: 共 ${T_OK} 项（通用层样本 / 私有层样本 / 中文名接续字排除 / 编号型位数下限 / 分层正确性 / 豁免 / 模板 / 工作区范围 / 零待扫内容门禁）==="
     return 0
   fi
   echo "=== 自测失败: ${T_BAD} 项不达标（通过 ${T_OK} 项），词表或范围逻辑不达标，禁止用于判定 ==="
@@ -493,6 +537,7 @@ step_committed_added() {   # 未推送提交的新增行
   echo "--- [$1/$2] 未推送新增行扫描 (git diff ${BASE}..HEAD '+') ---"
   local ADDED
   ADDED=$(git diff "${BASE}..HEAD" | grep -E '^\+' | grep -vE '^\+\+\+')
+  SCANNED_LINES=$((SCANNED_LINES + $(count_lines "$ADDED")))
   scan_common "$ADDED"
   echo
 }
@@ -501,6 +546,7 @@ step_committed_msgs() {    # 未推送 commit message
   echo "--- [$1/$2] 未推送 commit message 扫描 ---"
   local MSGS
   MSGS=$(git log "${BASE}..HEAD" --format='@@%h %s%n%b')
+  SCANNED_LINES=$((SCANNED_LINES + $(count_lines "$MSGS")))
   scan_common "$MSGS"
   echo
 }
@@ -509,6 +555,7 @@ step_worktree_changes() {  # 未提交工作区: 已暂存 + 未暂存 + 未跟�
   echo "--- [$1/$2] 未提交工作区扫描 (已暂存 + 未暂存 + 未跟踪) ---"
   local ADDED
   ADDED=$( { diff_added --cached; diff_added; untracked_added; } )
+  SCANNED_LINES=$((SCANNED_LINES + $(count_lines "$ADDED")))
   scan_common "$ADDED" 1     # 文本自带 文件:行号 前缀
   echo
 }
@@ -517,6 +564,7 @@ step_staged_changes() {    # 仅已暂存（index）
   echo "--- [$1/$2] 已暂存（index）扫描 (git diff --cached) ---"
   local ADDED
   ADDED=$(diff_added --cached)
+  SCANNED_LINES=$((SCANNED_LINES + $(count_lines "$ADDED")))
   scan_common "$ADDED" 1     # 文本自带 文件:行号 前缀
   echo
 }
@@ -611,6 +659,9 @@ for st in "${STEPS[@]}"; do
   "step_${st}" "$idx" "$TOTAL"
 done
 
+echo "扫描行数: ${SCANNED_LINES}"
+echo
+
 if [ "$hit" -eq 1 ]; then
   case "$SCOPE" in
     committed) echo "=== 结论: 发现红线 -> 禁止 push；按「去内部编号、保留语义」重写进原始提交 ===" ;;
@@ -619,8 +670,15 @@ if [ "$hit" -eq 1 ]; then
   [ "$WAIVED_TOTAL" -gt 0 ] && echo "豁免 ${WAIVED_TOTAL} 行（已跳过）"
   exit 1
 fi
+# 零内容 ⇒ 非零退出: 「零命中」只有伴随 N > 0 才算「扫过」；空扫描的绿是空转的绿
+if [ "$SCANNED_LINES" -eq 0 ]; then
+  echo "=== 结论: 无待扫内容（扫描 0 行）—— 不得作为「已通过」的证据 ==="
+  echo "    范围(${SCOPE_DESC})内没有可扫描的文本行（可能已推送到基线、或工作区无改动）；"
+  echo "    若要出「通过」结论，请先在范围内产生内容（写文档用 --worktree；提交后用默认范围）"
+  exit 2
+fi
 case "$SCOPE" in
-  committed) echo "=== 结论: 零红线 ✅ (untracked 提醒=${warn}, 豁免 ${WAIVED_TOTAL} 行（已跳过）) ===" ;;
-  *)         echo "=== 结论: 零红线 ✅ (范围=${SCOPE_DESC}, untracked 提醒=${warn}, 豁免 ${WAIVED_TOTAL} 行（已跳过）) ===" ;;
+  committed) echo "=== 结论: 零红线 ✅ (扫描行数=${SCANNED_LINES}, untracked 提醒=${warn}, 豁免 ${WAIVED_TOTAL} 行（已跳过）) ===" ;;
+  *)         echo "=== 结论: 零红线 ✅ (范围=${SCOPE_DESC}, 扫描行数=${SCANNED_LINES}, untracked 提醒=${warn}, 豁免 ${WAIVED_TOTAL} 行（已跳过）) ===" ;;
 esac
 exit 0
