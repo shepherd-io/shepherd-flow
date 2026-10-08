@@ -309,3 +309,46 @@ python -m pytest tests/test_flute_delivery_ownership.py tests/test_flute_closure
 牧笛回合判定、跨线程 `copy_context()` 交接后判据仍读本上下文、牧笛回合里调
 `begin_human_round` 是**空操作**（那正是网关管线与执行内核两处**无条件**调它的前提）。
 
+### 8.1 跨实现一致性向量：vendored 快照与刷新流程
+
+投递归属的判据不只在本仓：协议侧是**两侧共同的上游**，一份**跨实现一致性向量清单**
+（每条向量 = 场景 → 期望出站 / 期望拒绝 / 期望留痕）在三个实现上跑**同一份**清单
+（`tests/test_delivery_ownership_vectors.py`）。清单真源在对端契约仓（牧笛仓库 `shepherd-flute`）
+的 `tests/delivery_ownership_vectors.py`。
+
+**为什么要快照**：CI 上没有并列的对端 checkout ⇒ 这个文件此前**恒 skip** ——「零覆盖的假安全」：
+一条都没跑，却被算作通过。把清单 **vendored** 进本仓（`tests/vendor/delivery_ownership_vectors.py`），
+CI 才真跑这份契约。
+
+**装载优先级**（`_load_vectors()`，三档，**先命中先用**）：
+
+1. `FLUTE_PROTOCOL_VECTORS`（环境变量，绝对路径）—— **live 真源**：开发期跑上游最新版走这一档；
+2. `tests/vendor/delivery_ownership_vectors.py` —— **默认档**：CI 与本地**同跑一份快照**；
+3. 并列的牧笛仓库（`../shepherd-flute/tests/…`）—— 没有快照时的兜底。
+
+三档全落空 ⇒ **夹具级** skip（只摘掉真正需要清单的用例，原因随 `-rs` 可见）；文件里**不依赖
+清单**的用例在任何环境下照跑（模块级 skip 会让整个文件在收集期消失，覆盖归零）。
+
+**刷新流程**（谁触发 / 怎么取 / 怎么核）：
+
+- **谁触发**：上游清单变更时（对端契约仓的向量有增删改，或条款覆盖变化）。刷新是**显式动作**
+  —— 快照不会随上游自动更新（见下面「残余风险」）。
+- **怎么取**：取上游该文件的原样字节，**不重排 / 不格式化 / 不改一个字**；更新快照文件头的
+  「快照锚点」（源提交的描述性定位）、「抓取日期」与「正文 sha256」，并同步更新
+  `tests/test_delivery_ownership_vectors.py` 的 `VENDORED_PAYLOAD_SHA256`（**两处一起改**：
+  正文与 pin 只改一处，自校验用例即红）。
+- **怎么核**：
+
+  ```
+  python -m pytest tests/test_delivery_ownership_vectors.py -q -rs
+  ```
+
+  清单非空 ＋ 必需条款覆盖齐 ＋ 向量全绿 ＋ 快照正文哈希与 pin 一致 ⇒ 快照可信。哈希的用途是
+  **完整性校验**（防手改 / 腐坏 / 静默过期），**不是历史定位** —— 它答「快照有没有被动过」，
+  不答「这是哪一次提交」。
+- **残余风险（已知并接受）**：快照**不会**自动发现上游变更 ⇒ 可能过期而无人知。处置 = 上面的
+  刷新流程；等真出现「快照过期未被发现」的实例再升级（只读 token / 跨仓 checkout 会引入 CI
+  密钥管理与跨仓耦合，收益不抵成本）。
+
+⚠️ 本仓**转为公开**时快照必须重新评估（它携带对端仓内容）—— 同一条提醒写在快照文件头，
+刷新时不得删除。

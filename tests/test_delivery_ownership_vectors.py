@@ -2,6 +2,7 @@
 
 向量清单的真源**不在本仓**：它在牧笛仓库的 ``tests/delivery_ownership_vectors.py``
 （协议侧是两侧共同的上游 ⇒ 不存在「各自按自己的理解写一套测试」导致的分叉）。
+本仓持有一份**只读快照**（``tests/vendor/``，见「清单从哪来」）供 CI 真跑。
 本文件只做一件事：把那份清单喂给**本仓的收尾模块 + 工具层**，一条不许少、一条不许放宽。
 
 宿主接口的翻译（本仓三个面）：
@@ -14,17 +15,29 @@
     会话来源平台绑进身份寄存器（模拟框架每回合的绑定），判定照旧在向量里。
 
 判据：清单里属于本侧的每一条向量都要跑（条数对得上），失败信息指到条款 / 指标 / 差异。
-找不到清单（例如 CI 上没有并列的牧笛仓库）⇒ **夹具级 skip**：只摘掉真正需要清单的
-用例，并给出设置路径的环境变量名。**不依赖清单**的用例
+
+清单从哪来（三档，**先命中先用** —— 顺序即优先级，见 :func:`_load_vectors`）：
+
+1. ``FLUTE_PROTOCOL_VECTORS``（环境变量，绝对路径）—— **live 真源**：开发期要跑上游最新版用这个；
+2. ``tests/vendor/delivery_ownership_vectors.py`` —— **默认档**：本仓自带的**只读快照**
+   （出处 / 抓取日期 / 正文 sha256 写在该文件头；完整性自校验见
+   :func:`test_the_vendored_snapshot_matches_its_pinned_digest`）⇒ CI 与本地**同跑一份**，
+   「CI 上恒 skip」的零覆盖形态就此消失；
+3. 并列的牧笛仓库（``../shepherd-flute/tests/…``）—— 没有快照时的兜底。
+
+**三档全落空**（例如下游把快照删了、又没有并列 checkout）⇒ **夹具级 skip**：只摘掉真正
+需要清单的用例，并给出设置路径的环境变量名。**不依赖清单**的用例
 （``test_the_visible_surface_is_the_closure_module_truth``）照常跑 —— 退回模块级
 ``pytest.skip()`` 会让**整个文件**在收集期消失、把它一起吞掉，本文件覆盖归零。
 
-跑法：``pytest tests/test_delivery_ownership_vectors.py -q``；
-清单位置可用 ``FLUTE_PROTOCOL_VECTORS`` 指定（绝对路径）。
+跑法：``pytest tests/test_delivery_ownership_vectors.py -q -rs``。
+快照的刷新流程（谁触发 / 怎么取 / 怎么核）：见 ``docs/design/flute-adapter.md`` 的
+「跨实现一致性向量：vendored 快照与刷新流程」一节。
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -47,6 +60,20 @@ from shepherd.flow import story_owner as story_owner_model  # noqa: E402
 from pathlib import Path as _Path  # noqa: F401  (保持与既有测试同款导入面)
 
 VECTORS_FILE = "delivery_ownership_vectors.py"
+
+#: 本仓自带的**只读快照**目录 —— 默认档清单（CI 与本地同跑一份，见模块头「清单从哪来」）。
+VENDOR_DIR = Path(__file__).resolve().parent / "vendor"
+
+#: 快照文件里「注释头」与「正文」的分界标记 —— 标记行**之后**的字节 = 上游原文。
+PAYLOAD_BEGIN_MARKER = "# @vendored-payload-begin"
+
+#: 快照**正文**的 sha256 —— 用途是**完整性校验**（防手改 / 腐坏 / 静默过期），
+#: **不是历史定位**：它答「快照有没有被动过」，不答「这是哪一次提交」。
+#:
+#: 与快照文件头注释里写的 sha256 同源 ⇒ 刷新快照时**两处一起改**。行内只动一处、
+#: 或动了正文没改这里（反之亦然），
+#: :func:`test_the_vendored_snapshot_matches_its_pinned_digest` 会变红。
+VENDORED_PAYLOAD_SHA256 = "5c8216890397d36de0a77ff01d796f53aae77067ae0ce90d61ff41b89c586a64"
 
 # ══════════════════════════════════════════════════════════════════════
 # 常量 · 会话来源平台（身份的唯一真源）↔ 本仓身份寄存器
@@ -71,23 +98,68 @@ ACTOR_UNKNOWN = "unknown"
 AUTHORITY_REFUSAL_CODE = "incarnation_may_not_open_conversation"
 
 
-def _load_vectors():
-    """从牧笛仓库的 tests/ 装载向量清单（环境变量优先，其次并列目录探测）。
+def _vendored_path() -> Path:
+    """本仓自带快照的路径（存在与否都要能问 —— 装载与自校验**同调一处**）。"""
+    return VENDOR_DIR / VECTORS_FILE
 
-    找不到 ⇒ **返回 None**，不在导入期 skip（原因见 :func:`vectors` 夹具）。
+
+def _load_module(path: Path):
+    """把一份清单文件当独立模块执行（不进 ``sys.modules``：同名不同路径互不串味）。"""
+    spec = importlib.util.spec_from_file_location("delivery_ownership_vectors", path)
+    if spec is None or spec.loader is None:   # 理论不可达（只在 .py 文件上调用）
+        raise ImportError(f"无法装载清单：{path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _vendored_payload_bytes(path: Path) -> bytes:
+    """快照文件里**正文**的字节（分界标记行之后的部分）。
+
+    判据：分界标记必须**恰好一条** —— 缺了无法界定正文，多了分界有歧义（两者
+    都会让「正文 sha256」失去意义 ⇒ 直接失败，不猜）。
+    """
+    raw = path.read_bytes()
+    marker = (PAYLOAD_BEGIN_MARKER + "\n").encode("utf-8")
+    count = raw.count(marker)
+    if count != 1:
+        raise AssertionError(
+            f"快照分界标记 {PAYLOAD_BEGIN_MARKER!r} 必须恰好一条，实得 {count} 条：{path}"
+        )
+    return raw[raw.find(marker) + len(marker):]
+
+
+def _load_vectors():
+    """装载向量清单 —— **三档，先命中先用**（顺序即优先级，见模块头）。
+
+    1. ``FLUTE_PROTOCOL_VECTORS``（环境变量，绝对路径）= **live 真源**：显式覆盖，
+       开发期跑上游最新版走这一档；
+    2. 本仓自带快照 ``tests/vendor/…`` = **默认档**：CI 与本地**同跑一份**
+       （CI 上既没有环境变量、也没有并列 checkout ⇒ 这一档是 CI 唯一的来源）；
+    3. 并列的牧笛仓库 ``../shepherd-flute/tests/…`` = 没有快照时的兜底。
+
+    🔴 **导入期绝不判死**：某个候选装载失败（快照被改坏 / 不是合法 Python）只跳过它 ——
+    导入期抛异常会让**整套测试在收集期判死**（本文件历史上正是这么坑过 CI 一次）。
+    快照坏了会有更响的信号：:func:`test_the_vendored_snapshot_matches_its_pinned_digest`
+    与 :func:`test_the_snapshot_is_loadable_non_empty_and_covers_every_required_clause`
+    是无条件用例，会当场变红。
+
+    三档全落空 ⇒ **返回 None**，交给 :func:`vectors` 夹具做**夹具级** skip。
     """
     candidates = []
     env = os.environ.get("FLUTE_PROTOCOL_VECTORS")
     if env:
         candidates.append(Path(env))
+    candidates.append(_vendored_path())
     for base in Path(__file__).resolve().parents:
         candidates.append(base / "shepherd-flute" / "tests" / VECTORS_FILE)
     for candidate in candidates:
-        if candidate.is_file():
-            spec = importlib.util.spec_from_file_location("delivery_ownership_vectors", candidate)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
+        if not candidate.is_file():
+            continue
+        try:
+            return _load_module(candidate)
+        except Exception:  # noqa: BLE001 - 导入期不许判死；判定归用例（见 docstring）
+            continue
     return None
 
 
@@ -96,8 +168,9 @@ _vectors = _load_vectors()
 
 #: 清单缺失时的 skip 文案（单一出处，夹具与文档同源）
 _VECTORS_MISSING_REASON = (
-    f"未找到牧笛仓库的向量清单 {VECTORS_FILE}（跨仓一致性测试）—— "
-    "把 FLUTE_PROTOCOL_VECTORS 指向它即可运行"
+    f"未找到跨实现一致性向量清单 {VECTORS_FILE} —— 本仓自带快照（tests/vendor/）与"
+    "并列的牧笛仓库（../shepherd-flute/tests/）都不在；把 FLUTE_PROTOCOL_VECTORS "
+    "指向它即可运行"
 )
 
 #: 目标串：向量里的抽象 ``PEER`` → 本仓的 ``target``（对端 agent_id，不带 ``flute:`` 前缀）
@@ -461,6 +534,9 @@ def vectors():
 
     夹具级 skip 只摘掉真正需要清单的用例：没有并列牧笛仓库时，本文件仍产出
     **1 条真覆盖** ＋ 若干**可见的 skip**（原因随 ``-rs`` 打印，不是静默消失）。
+
+    正常情况下这一档**不会** skip：本仓自带快照（``tests/vendor/``）随仓库走
+    ⇒ CI 与本地都命中第 2 档（见模块头「清单从哪来」）。
     """
     if _vectors is None:
         pytest.skip(_VECTORS_MISSING_REASON)
@@ -477,9 +553,63 @@ def driver(_no_real_network, vectors):
 # ══════════════════════════════════════════════════════════════════════
 
 
+def test_the_vendored_snapshot_matches_its_pinned_digest():
+    """快照**完整性自校验**：手改 / 腐坏 / 静默过期一个字节就变红。
+
+    清单真源不在本仓 ⇒ 本仓只能冻结**一份快照**。没有这条用例，快照被动过也没人知道，
+    「CI 真跑清单」会退化成「CI 真跑一份来历不明的清单」—— 比恒 skip 更难发现。
+    """
+    path = _vendored_path()
+    assert path.is_file(), (
+        f"本仓自带的跨仓向量快照不在：{path} —— CI 上没有环境变量、也没有并列 checkout，"
+        "删掉快照等于让本文件退回「恒 skip」（覆盖归零）"
+    )
+    payload = _vendored_payload_bytes(path)
+    assert payload, "快照正文为空"
+    actual = hashlib.sha256(payload).hexdigest()
+    assert actual == VENDORED_PAYLOAD_SHA256, (
+        "快照正文的 sha256 与 pin 常量对不上 —— 正文被改过 / 腐坏，或刷新时正文与 pin "
+        f"只改了一处：\n  期望 {VENDORED_PAYLOAD_SHA256}\n  实得 {actual}\n"
+        "刷新流程见 docs/design/flute-adapter.md 的「跨实现一致性向量」一节"
+    )
+
+
+def test_the_snapshot_is_loadable_non_empty_and_covers_every_required_clause():
+    """快照必须**真的能跑**：非空 ＋ 名字唯一 ＋ 必需条款覆盖齐 ＋ 本侧有条数。
+
+    「清单非空」是**判据**，不是 skip 条件：一份被掏空的快照会让向量用例
+    「0 条全绿」—— 那正是「零覆盖伪装成通过」的形态，必须当场变红。
+    """
+    path = _vendored_path()
+    assert path.is_file(), f"本仓自带的跨仓向量快照不在：{path}"
+    report = _load_module(path).registry_report()
+    assert report["total"] > 0, "快照里一条向量都没有 —— 空清单必须算失败，不是跳过"
+    assert report["unique_names"] is True, "快照里向量名有重复（失败信息无法定位到唯一一条）"
+    assert report["clauses_missing"] == [], (
+        f"快照漏了必需条款：{report['clauses_missing']} —— 清单没跟上协议定稿"
+    )
+    assert report["by_side"]["shepherd"] > 0, "本侧（shepherd）一条适用向量都没有"
+
+
+def test_the_default_source_is_the_repo_snapshot(monkeypatch):
+    """默认档 = 本仓快照：本地默认跑的就是 CI 跑的那一份。
+
+    这条钉住**装载优先级**（模块头「清单从哪来」）：`FLUTE_PROTOCOL_VECTORS` 仍在更高
+    优先级（它显式覆盖，用来跑上游最新版），快照只在该变量缺席时接管。
+    """
+    monkeypatch.delenv("FLUTE_PROTOCOL_VECTORS", raising=False)
+    module = _load_vectors()
+    assert module is not None, "默认档没装载到清单 —— CI 会退回夹具级 skip（覆盖归零）"
+    loaded = Path(str(getattr(module, "__file__", ""))).resolve()
+    assert loaded == _vendored_path().resolve(), (
+        f"默认档装载的不是本仓快照：{loaded} —— 优先级被改动了？"
+    )
+
+
 def test_the_whole_vector_list_runs_on_the_host_side(driver, vectors):
     """清单里属于本侧的每一条向量都要跑，且全绿（失败指到条款 / 指标 / 差异）。"""
     expected = vectors.vectors_for("shepherd")
+    assert expected, "清单里本侧一条向量都没有 —— 空清单算失败，不是跳过（0 条全绿会伪装成通过）"
     results = []
     for vector in expected:
         results.extend(vectors.run(driver, "shepherd", only=[vector.name]))
