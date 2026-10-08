@@ -520,6 +520,28 @@ decide(tool, action, params) -> "allow" | "deny" | "approval"
 （历史教训：白名单曾写着 `story_phase`（**文件名**），注册名是 `story_advance` /
 `story_complete` ⇒ 静默失配。这次把它变成**通用守卫**，而不是再补一条注释。）
 
+**声明表的登记时机与守卫的判据口径**（2026-10-08 修 · 实测踩出来的三条）：
+
+1. **登记时机 = 工具模块被 import**。每个工具模块在自己的定义里 `declare()`，
+   而 `declare()` 是**导入期**写进**进程级模块级全局表** ⇒「表里有什么」不取决于
+   装配结果，取决于**这个进程 import 过谁**。声明表因此**不是**注册表的镜像：
+   它只是「本进程见过的工具定义」的并集。
+2. **未装配的工具不得进全局声明表**（⇒ 见下「纪律 3」）。声明只对**装配后真实存在
+   且会被调用**的工具写；表里的幽灵名字（声明了却没有任何装配点注册它）会同时污染
+   这份表的**全部消费者**：守卫报漂移、汇总回合白名单与播报可见性把它当真工具用。
+3. **守卫的真注册表读数必须在干净进程里取**（判据必须**与生产同构**）。pytest 的
+   **收集期**会 import 每个测试模块 —— `tests/test_remember_tool.py` 一旦被收进同一次
+   收集，`remember`（**生产进程从不 import** 的模块：`src/` 内零调用点）就进了表，
+   于是同一套守卫报「声明存在，但注册表里没有这个工具」，且红绿取决于**收集顺序**
+   ⇒ 那是**测试口径**造的假红，还会把真漂移淹掉。
+   口径实现：`tests/clean_registry_guard.py` —— 新进程里**只** import 装配路径上的
+   模块（`core.loop` ＋ `tool_policy` ＋ `flow.summary_mode`），在**里面**装配真注册表
+   再断言；子进程先自检「未接线的工具模块不在 `sys.modules` 里」（口径被污染 ⇒
+   读数不作数，**失败**而不是给假绿灯）。三条判据读这**同一个**子进程读数：
+   `validate`、`declared_not_registered`、`summary_mode.allowlist_not_registered`
+   （同一张表的另一个消费者）。探针自带一条**植入幽灵声明**的自证用例 ——
+   否则「读数全绿」既可能是真干净，也可能是判据空转。
+
 **代码位置**
 
 - `src/shepherd/tools/tool_policy.py` — 声明表 + 判定入口（`declare` / `resolve` /
@@ -531,7 +553,7 @@ decide(tool, action, params) -> "allow" | "deny" | "approval"
 - `src/shepherd/tools/registry.py` 的 `tool_defs()`（含 `policy` 的**全量**定义，
   守卫吃它；与给模型看的 `get_schemas()` 区分开）
 
-**两条实现纪律（改本模块前必读 · 都是实测踩出来的）**
+**三条实现纪律（改本模块前必读 · 都是实测踩出来的）**
 
 1. **工具包之外，一律不许在模块级 `from ..tools import tool_policy`。**
    `shepherd.tools` 的包初始化会逐个 import 全部工具模块，其中 `tools.cron_tool`
@@ -549,12 +571,23 @@ decide(tool, action, params) -> "allow" | "deny" | "approval"
    二级注册表的工具就会报假漂移。实例：`skill_manage` 只进 review agent 自己的
    注册表（`gateway/review_agent.py`），且那个注册表从不装策略 ⇒ 不声明。
    （多注册表仓库要把**全部**定义一起传给守卫，见 `validate()` 的 `tool_defs` 说明。）
+3. **未接线不声明（声明与装配点同片落地）。** `declare()` 在**导入期**登记，没有
+   「半声明」这种状态 —— 模块一旦被 import，名字就进全局表。所以**还没接线的工具
+   不要先写声明**：它会以「声明了却没人注册」的形态留在表里（`remember` 的实测形态：
+   S1 声明了、S2 装配从未落地 ⇒ `src/` 内零调用点），而这份表有多个消费者
+   （守卫 / 汇总回合白名单 / 播报可见性），幽灵名字会被当成真工具用。
+   分片开发时，声明随**装配点**一起落地，或者把定义与声明一起留在模块里、
+   确保**没有任何装配路径 import 它**（`remember` 现在正是后者：不 import 就不登记）。
 
 **验收判据（可执行）**
 
 ```bash
 # 三态 + fail-closed + 动作级粒度 + 守卫咬人（含「人为造错必须被检出」）
 python -m pytest tests/test_tool_policy.py -q
+
+# 守卫口径（干净进程 · 与生产同构）+ 白名单 ↔ 注册表：三条判据读同一个子进程读数
+python -m pytest tests/test_tool_policy.py tests/test_summary_turn.py \
+  -k 'clean_registry or allowlist_only_names_real_tools or guard_is_clean or report_drift or planted_ghost or import_history' -q
 
 # 汇总回合：动作级放行/收窄的端到端判据（35 项，含出站边界与调度绑定）
 python scripts/verify-summary-turn-p25.py
@@ -655,6 +688,8 @@ python3 -m pytest tests/test_skill_tool.py tests/test_skill_layer_wiring.py -q
 #   （含「人为造错必须被检出」：声明里有未注册动作、schema 里有未声明动作、
 #     工具没有声明、声明无对应注册表项、二级动作 default 与 schema 不一致）
 #   + 四个消费者读同一入口（审批引擎 / 汇总回合白名单 / 播报可见性 / 审计风险）
+#   + 守卫的**口径**（干净进程 · 与生产同构）：tests/clean_registry_guard.py
+#     （自证用例 = 植入幽灵声明必须被报出来；hermeticity 用例 = 先污染本进程再断言）
 python3 -m pytest tests/test_tool_policy.py -q
 
 # 汇总回合的动作级放行与收窄（端到端 · 真 registry + 真 owner 判据 · 35 项判据）

@@ -30,6 +30,11 @@
 真件口径：驱动**真实** ``summary_mode`` / 真 ``ToolRegistry``（``_build_registry``）/
 真 ``flow.db``（owner 判据）/ 真 ``story_owner`` 身份寄存器，证据落在**状态快照**、
 **工具可用性与拒绝原文**、**有界留痕**上。
+
+⚠️ 「白名单 ↔ 注册表」这类**守卫**判据另在**干净子进程**里评估 —— 声明表是**进程级
+全局 ＋ 导入期登记**，本进程的读数取决于「这一场会话 import 过谁」（收集顺序），
+生产进程不 import 未接线的工具模块 ⇒ 本进程读数会假红。口径见
+``tests/clean_registry_guard.py``。
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ import json
 
 import pytest
 
+from clean_registry_guard import run_clean_guard
 from shepherd.core.loop import _build_registry
 from shepherd.flow import db as flow_db
 from shepherd.flow import summary_mode as SM
@@ -543,16 +549,21 @@ class TestDispatchClass:
         （**文件名**），而注册名是 ``story_advance`` / ``story_complete``（§3.4 合并后为 ``story_flow``）⇒
         fail-closed 静默挡住真正该放行的调度工具。字面量与注册表的漂移必须是
         **可断言的失败**，不是「看起来没事」。
-        """
-        registry = _build_registry()
-        registered = {t["name"] for t in registry.get_schemas()}
 
-        assert SM.allowlist_not_registered(registered) == set(), (
+        🔴 口径（2026-10-08 修）：判据在**干净子进程**里评估。声明表是**进程级全局
+        ＋ 导入期登记** —— 本进程里 ``tests/test_remember_tool.py`` 一被收集就会把
+        ``remember``（生产从不 import 的模块）写进表，读数随之**假红**。
+        子进程建在与生产同构的 import 集上（``tests/clean_registry_guard.py``）。
+        """
+        report = run_clean_guard()
+
+        assert report.allowlist_not_registered == [], (
             "声明里有不是真工具的名字（fail-closed 会静默挡掉真工具；拒绝文案还会"
-            "把它当「本轮可用」列给模型）"
+            f"把它当「本轮可用」列给模型）: {report.allowlist_not_registered}"
         )
-        for name in sorted(SM.dispatch_tools()):
-            assert name in registered, f"调度类必须是真工具: {name}"
+        registered = set(report.registered)
+        ghosts = sorted(set(report.dispatch_tools) - registered)
+        assert ghosts == [], f"调度类必须是真工具: {ghosts}"
 
     def test_outbound_is_judged_by_destination_not_by_tool_name(self):
         """🔴 **契约变更（Flute-4 · 设计 §「对外发送的边界」）**：出站判据只看**目标通道**。

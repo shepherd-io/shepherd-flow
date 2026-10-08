@@ -11,6 +11,11 @@
      ``story.owner.view`` vs ``.transfer``）—— 这正是本卡要治的病（粒度不够 ⇒ 静默放宽）
   ④ **防漂移守卫会咬人**：声明 ↔ 注册表**两个方向**都要报，且「人为造错」必须被检出
 
+> 🔴 **判据口径（2026-10-08 修）**：守卫的真注册表读数必须在**干净子进程**里取 ——
+>   声明表是**进程级全局 ＋ 导入期登记**，「这一场会话 import 过谁」决定表里有什么，
+>   而 pytest 的收集期会把每个测试模块都 import 一遍。生产进程不会 import 未接线的
+>   工具模块 ⇒ 本进程的读数会**假红**。口径实现见 ``tests/clean_registry_guard.py``。
+
 > 🔴 为什么守卫判据单独一组：白名单曾写着 ``story_phase``（**文件名**）而注册名是
 >    ``story_advance`` / ``story_complete`` ⇒ **静默失配**。把它变成通用守卫之后，
 >    「守卫本身不咬人」也必须可断言 —— 否则下一次漂移照样静默。
@@ -23,6 +28,7 @@ import importlib
 
 import pytest
 
+from clean_registry_guard import run_clean_guard
 from shepherd.tools import registry as registry_module
 from shepherd.tools import tool_policy as TP
 
@@ -295,14 +301,29 @@ def test_name_level_category_answers_the_turns_role_not_a_vague_hint():
 
 
 def test_guard_is_clean_on_the_real_registry():
-    """真实注册表：声明与工具定义**两个方向**都不漂移。"""
-    with _live_registry() as reg:
-        defs = reg.tool_defs()
-        assert len(defs) > 0
-        assert TP.validate(defs) == []
-        assert TP.declared_not_registered({t["name"] for t in defs}) == set()
-        # schemas 是**策略过滤后**的投影：收窄掉的工具仍在注册表里，不该算幽灵名
-        assert len(reg.get_schemas()) <= len(defs)
+    """真实注册表：声明与工具定义**两个方向**都不漂移 —— 在**干净子进程**里评估。
+
+    🔴 为什么不能在**本进程**里断言（口径修复 · 2026-10-08）：声明表是**进程级全局**，
+    工具模块一被 import 就把自己登记进去。于是本进程的读数只说明「这一场会话
+    import 过谁」——``tests/test_remember_tool.py`` 被收集时，``remember``
+    （**生产进程从不 import** 的模块：它在 ``src/`` 内零调用点）就进了表，
+    守卫随即报「声明存在，但注册表里没有这个工具」。那种红是**测试口径**造的，
+    且会把真漂移淹在里面。
+
+    ⇒ 口径 ＝ **与生产同构**：新进程里只 import 装配路径上的模块
+    （``shepherd.core.loop`` ＋ ``tool_policy`` ＋ ``flow.summary_mode``），
+    在**里面**装配真注册表再跑守卫（``tests/clean_registry_guard.py``）。
+    """
+    report = run_clean_guard()
+
+    assert report.remember_imported is False, (
+        "探针口径不干净：子进程里 import 了未接线的工具模块（读数不作数）"
+    )
+    assert report.n_tools > 0
+    assert report.validate == [], f"守卫在干净进程里发现漂移: {report.validate}"
+    assert report.declared_not_registered == [], report.declared_not_registered
+    # schemas 是**策略过滤后**的投影：收窄掉的工具仍在注册表里，不该算幽灵名
+    assert report.n_schemas <= report.n_tools
 
 
 def test_guard_bites_when_an_action_is_declared_but_not_registered(fake_declarations):
@@ -396,10 +417,90 @@ def test_report_drift_shouts_but_never_raises(capsys):
     err = capsys.readouterr().err
     assert "策略声明漂移" in err, err
 
-    # 真实注册表上跑 ⇒ 一处违规都没有（同一套守卫，两个方向都查）
-    with _live_registry() as reg:
-        assert TP.report_drift(reg.tool_defs()) == []
-    assert capsys.readouterr().err == ""
+    # 真注册表上跑 ⇒ 一处违规都没有、且**一个字节都没报**（同一套守卫，两个方向都查）。
+    #   与上一条同一口径：在**干净子进程**里评估（本进程的表可能被别的测试模块污染）。
+    report = run_clean_guard()
+    assert report.report_drift == [], report.report_drift
+    assert report.report_drift_stderr == "", report.report_drift_stderr
+    # 装配路径（``core.loop._build_registry`` ⇒ report_drift）同样一声不吭
+    assert report.stderr == "", report.stderr
+
+
+def test_declarations_are_a_subset_of_the_registry_in_a_clean_process():
+    """**B-3 防回归守卫**：干净进程内 ``declarations() ⊆ build_registry()`` 的名字集。
+
+    2026-10-08 的口径修复把这条从「靠收集顺序碰巧成立」变成**可断言的失败**：
+    未接线的工具模块（声明了却没有任何 ``src/`` 调用点 ⇒ 永远不进注册表）
+    一旦被 import，就会在**进程级全局声明表**里留下一个幽灵名字。生产进程不会
+    import 它，所以幽灵只在测试口径里可见 —— 判据因此也必须落在**与生产同构的
+    干净进程**里（否则「谁先 import」决定红绿）。
+
+    判据分三面（都读同一个子进程读数）：
+      ① ``validate`` 两个方向都干净
+      ② ``declarations()`` 里没有注册表里不存在的名字（``declared_not_registered``）
+      ③ 汇总回合的 ``allowlist_not_registered``（同一张表的另一个消费者）同样为空
+    """
+    report = run_clean_guard()
+
+    assert report.validate == [], report.validate
+    assert report.declared_not_registered == [], (
+        f"声明表里有注册表里不存在的工具: {report.declared_not_registered}"
+    )
+    assert report.allowlist_not_registered == [], (
+        f"汇总回合白名单里有不是真工具的名字: {report.allowlist_not_registered}"
+    )
+    assert report.n_declarations == report.n_tools, (
+        "声明表与注册表必须同增同减（一处声明 = 一处注册）: "
+        f"{report.n_declarations} 条声明 vs {report.n_tools} 个工具"
+    )
+
+
+def test_clean_guard_bites_on_a_planted_ghost():
+    """**自证有效**：往干净口径里植入一条幽灵声明 ⇒ 守卫必须报出来。
+
+    与 `test_module_level_skip_guard.py` 的「扫描器必须抓到一条真实违规」同一思路：
+    没有这一条，「读数全绿」既可能是真干净，也可能是**判据空转**（探针根本没在看
+    那张表）。植入物是**声明了却没有装配点注册**的工具名 —— `remember` 今后面临的
+    正是这个形态。
+    """
+    ghost = "t-planted-ghost"
+
+    planted = run_clean_guard(plant=ghost)
+    assert ghost in planted.declared_not_registered, planted.declared_not_registered
+    assert any(ghost in p for p in planted.validate), planted.validate
+    assert any(ghost in p for p in planted.report_drift), planted.report_drift
+    assert "策略声明漂移" in planted.report_drift_stderr, planted.report_drift_stderr
+    # 植入只影响那一次子进程：默认口径照旧全绿（缓存读数，进程之间互不污染）
+    clean = run_clean_guard()
+    assert clean.declared_not_registered == [], clean.declared_not_registered
+
+
+def test_the_guard_conclusion_does_not_depend_on_this_process_import_history(
+    fake_declarations,
+):
+    """🔴 口径真的 hermetic：**人为在此进程 import 污染源**，干净口径照旧为真。
+
+    为什么必须钉这条：只把守卫搬进子进程、却不证明「本进程的 import 历史对它
+    没有影响」，就无法排除「碰巧这一场会话顺序好」。本用例**主动**把
+    ``shepherd.tools.remember``（未接线的工具模块）import 进来 —— 先在本进程里
+    造出那条漂移，再断言干净口径**读数不变**（全绿）。
+
+    判据两侧都要贴：① 本进程确实被污染了（否则用例空转）；② 干净进程的口径里
+    那个模块**根本没进过** ``sys.modules``。
+    """
+    loop = importlib.import_module("shepherd.core.loop")
+    importlib.import_module("shepherd.tools.remember")  # 污染源（生产从不 import）
+
+    # ① 本进程：污染已在场 —— 同一张表上的读数确实变了
+    assert "remember" in TP.declarations(), "污染源没进来 ⇒ 这条判据是空转的"
+    assert "remember" not in {t["name"] for t in loop.build_registry().tool_defs()}
+    assert any("remember" in p for p in TP.validate(loop.build_registry().tool_defs()))
+
+    # ② 干净进程：与上面的 import 历史**无关**，照旧全绿
+    report = run_clean_guard(fresh=True)
+    assert report.remember_imported is False
+    assert report.validate == [], report.validate
+    assert report.declared_not_registered == [], report.declared_not_registered
 
 
 def test_drift_guard_actually_runs_at_registry_assembly(monkeypatch):
