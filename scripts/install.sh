@@ -251,6 +251,27 @@ doctor_python() {
   fi
 }
 
+# ── venv 能力探测（A6 检查 + 第 3 步失败提示的**单一真源**）─────────────────
+# 安装器第 3 步只有两条建解释器的路：uv venv（**不经 ensurepip**）与 python3 -m venv
+# （**依赖 ensurepip**）。Debian/Ubuntu 把 ensurepip 拆进 python3-venv 包 ⇒ 裸机上
+# 两条路全断，而报错要等到第 3 步才由 Python 用英文原文抛出（实测 2026-10-08）。
+# 探针**只问「导入得到吗」**：不跑真 venv（doctor 只读、不落盘）。
+venv_ensurepip_ok() { python3 -c 'import ensurepip' >/dev/null 2>&1; }
+
+# apt 包名按**实际解释器版本**推导（python3.12-venv），不写死版本号；推导不出退回
+# 发行版通用名。命令是给用户复制粘贴的，故与 fix 提示同源、只此一份。
+venv_apt_pkg() {
+  local v=""
+  v="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+  if [ -n "$v" ]; then printf 'python%s-venv' "$v"; else printf 'python3-venv'; fi
+}
+
+# 一条可复制的修复命令（doctor 的 A6 FAIL 与第 3 步失败共用同一措辞）
+venv_fix_hint() {
+  printf 'sudo apt install -y %s（兜底 python3-venv） 或装 uv: curl -LsSf https://astral.sh/uv/install.sh | sh' \
+    "$(venv_apt_pkg)"
+}
+
 # 从框架侧读一个点分配置项（**单一真源**：bash 里不另抄键名/角色映射）。
 # 无解释器 / profile 读不到 / 路径不存在 ⇒ 空输出（调用方据此降级，绝不猜）。
 doctor_cfg() {  # <解释器> <点分路径>
@@ -387,6 +408,19 @@ doctor_main() {
     doctor_ok "A5 uv" "$(uv --version 2>&1 | head -n 1)"
   else
     doctor_warn "A5 uv" "无 uv ⇒ 安装会回退 python3 -m venv + pip" ""
+  fi
+
+  # A6 · **建 venv 的能力**（第 3 步的硬闸，提前到这里报）。
+  # 判序：uv 在 ⇒ 不经 ensurepip；否则看 python3 -m venv 的后端（ensurepip）在不在。
+  # 两条路全断只报一个 FAIL，且**给出可复制的修复命令** —— 不再让用户在第 3 步
+  # 只看到 Python 的英文原文（那原文其实就一句话：装 python3-venv 或 uv）。
+  if command -v uv >/dev/null 2>&1; then
+    doctor_ok "A6 venv 能力" "$(uv --version 2>&1 | head -n 1)（建 venv 不依赖 ensurepip）"
+  elif venv_ensurepip_ok; then
+    doctor_ok "A6 venv 能力" "python3 -m venv 可用（ensurepip 就位）"
+  else
+    doctor_fail "A6 venv 能力" "缺 ensurepip（python3-venv 未装）且无 uv —— 第 3 步建 venv 必失败" \
+      "$(venv_fix_hint)"
   fi
 
   # ── B 检出与运行环境 ────────────────────────────────────────────────
@@ -1088,7 +1122,18 @@ stage_prerequisites() {
   fi
   command -v systemctl >/dev/null 2>&1 || degraded+=("systemctl —— 无用户级 systemd：服务不会常驻，其余可用")
   command -v loginctl >/dev/null 2>&1 || degraded+=("loginctl —— 无法检查 linger")
-  command -v uv >/dev/null 2>&1 || degraded+=("uv —— 将回退 python3 -m venv + pip")
+  # uv 缺了未必是问题：只有**回退路径也不可用**（缺 ensurepip = python3-venv 未装）时，
+  # 「建 venv」才真的无路可走 ⇒ 那一刻它升级为**必需项**（第 1 步即停），而不是报
+  # 一条「将回退 python3 -m venv + pip」—— 那会把用户引向一条不存在的路（实测现场）。
+  # 判定与 doctor 的 A6 **共用同一函数**（venv_ensurepip_ok），修复文案也同源
+  # （venv_fix_hint）：两处口径不许漂移。
+  if ! command -v uv >/dev/null 2>&1; then
+    if venv_ensurepip_ok; then
+      degraded+=("uv —— 将回退 python3 -m venv + pip")
+    else
+      missing+=("建 venv 的能力 —— 无 uv 且缺 ensurepip（python3-venv 未装）⇒ 第 3 步建 venv 必失败。修复: $(venv_fix_hint)")
+    fi
+  fi
 
   # 一次列全（对齐仓库校验器「全量收集、一次性展示」的既有取向），不是首错即停
   if [ "${#missing[@]}" -gt 0 ]; then
@@ -1173,7 +1218,13 @@ stage_venv() {
     fi
     run "uv venv（回退本机 python）" bash -c "cd '$INSTALL_DIR' && uv venv '$VENV'" || return 1
   else
-    run "python3 -m venv" python3 -m venv "$VENV" || return 1
+    # 回退路径依赖 ensurepip（Debian/Ubuntu 拆在 python3-venv 包里）。Python 的报错
+    # 是**英文原文**（要用户自己看懂「哪一条 apt」）；原样保留它，但**追加一行**
+    # 可复制的修复指引 —— 与 doctor 的 A6 同源（venv_fix_hint，措辞/包名只此一份）。
+    if ! run "python3 -m venv" python3 -m venv "$VENV"; then
+      printf '   ➜ 修复: %s\n' "$(venv_fix_hint)" >&2
+      return 1
+    fi
   fi
 }
 

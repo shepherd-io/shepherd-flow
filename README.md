@@ -50,7 +50,25 @@ npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # dup pre
 
 ## 一键安装（服务器 / 常驻实例）
 
-面向「一台新机器装成常驻实例」：仓库自带九阶段安装器 `scripts/install.sh`（硬前置只有 `git` + `python3 ≥ 3.11`，优先用 `uv` 建 venv）。
+面向「一台新机器装成常驻实例」：仓库自带九阶段安装器 `scripts/install.sh`（硬前置：`git` + `python3 ≥ 3.11`，**外加一条「能建 venv」的路** —— `uv`，或 `python3-venv`/`ensurepip`，见下）。
+
+### 前置依赖 · Prerequisites
+
+Ubuntu / Debian（`python3-venv` 提供 `ensurepip` —— 少了它，回退路径 `python3 -m venv` 会直接失败）：
+
+```bash
+sudo apt update && sudo apt install -y git python3-venv
+```
+
+推荐改用 `uv`（**建 venv 不依赖 ensurepip**，装一次就免掉上面那个包）：
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+- 两条都缺时安装会停在**第 3 步（venv）**，且只能看到 Python 的英文原文 —— 所以在装之前先补一个。
+- 有 `uv` 时安装器**优先 `uv venv`**（不经 `ensurepip`）；没有才回退 `python3 -m venv`（依赖 `ensurepip` = `python3-venv` 包）。
+- 不确定缺什么：`doctor` 的 `A6 venv 能力` 一行会直接报出来，并给出上面两条可复制的命令（安装器**不替你跑** `sudo` / `apt` / 下载）。
 
 出问题先跑 `doctor`（只读自检：一行一检查、给出修复命令但**不自动修**，智能体没起来时也能跑）：
 

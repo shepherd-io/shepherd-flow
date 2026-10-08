@@ -11,6 +11,10 @@
   D14 —— 只读（不改文件、不落值；DB 只读 URI + 2s 超时）
   D15 —— 与零参数向导卡串行（同文件先后改，本用例只关心 doctor 面）
 
+另含「**建 venv 的能力**」一组（A6 ↔ 安装器第 1/3 步的**同源判据**）：裸 Ubuntu
+（无 uv、也无 ensurepip）时第 1 步就该停并给出可复制修复命令；确有 venv 能力而
+第 3 步仍失败时，保留 Python 的原始 stderr 并追加一行修复指引。
+
 分层（为什么不是全跑端到端）
     所有用例都在**隔离 HOME + 临时 --unit-dir** 里跑真 doctor；需要「systemd 视角」的
     用例用**假 systemctl / 假 journalctl**（PATH 前置）接管 —— 既不碰真机用户级
@@ -28,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shlex
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -295,7 +300,7 @@ def test_doctor_reports_one_line_per_check_across_all_layers(tmp_path):
     proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
     out = _out(proc)
 
-    for label in ("A1 git", "A2 python3", "A3", "A4", "A5",
+    for label in ("A1 git", "A2 python3", "A3", "A4", "A5", "A6 venv 能力",
                   "B1 检出", "B2", "B3 解释器", "B4",
                   "C1 profile.yaml", "C2 shared.env", "C3 模型凭据", "C4 飞书凭据引用",
                   "D1 单元", "D2 单元名与角色", "D3 启用态", "D4 运行态", "D5 单元变量",
@@ -678,3 +683,161 @@ def test_doctor_usage_and_exit_code_contract_documented(tmp_path):
     assert proc.returncode == 0
     assert "doctor" in proc.stdout
     assert "自检" in proc.stdout
+
+
+# ══════════════════════════════════════════════════════════════════════
+# A6 · 建 venv 的能力（实测 2026-10-08：裸 Ubuntu 上死在第 3 步才抛 Python 英文原文）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _bare_ubuntu_python(bin_dir: Path, *, ensurepip_ok: bool = False) -> str:
+    """造「裸 Ubuntu」形态的 python3 + 受限 PATH，返回该 PATH。
+
+    假 python3 是一层**转发器**（其余一律交给真解释器），只对「建 venv 的能力」说不行：
+
+      * ``import ensurepip`` —— Debian/Ubuntu 把 ensurepip 拆进 python3-venv 包；
+        ``ensurepip_ok=True`` 时**不**拦它（造「探针通过、第 3 步仍炸」的形态）；
+      * ``-m venv``          —— 报 Python 的英文原文并失败（两种形态都拦）。
+
+    返回的 PATH 不含 uv 所在目录（``/usr/bin:/bin`` 之外只加假 python3 的目录）
+    ⇒ 「有 uv 就没有这个问题」那条路也一并断掉，正是现场那台机器的形态。
+    """
+    real = shutil.which("python3")
+    assert real, "本用例需要真的 python3（假解释器只是一层转发）"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stub = bin_dir / "python3"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        + ("" if ensurepip_ok else '  *"import ensurepip"*)\n    exit 1 ;;\n')
+        + '  *"-m venv"*)\n'
+        "    echo 'The virtual environment was not created successfully because"
+        " ensurepip is not available.' >&2\n"
+        "    exit 1 ;;\n"
+        "esac\n"
+        f'exec {shlex.quote(real)} "$@"\n'
+    )
+    stub.chmod(0o755)
+    return f"{bin_dir}:/usr/bin:/bin"
+
+
+def test_venv_capability_fails_early_on_bare_ubuntu(tmp_path):
+    """A6：无 uv 且缺 ensurepip ⇒ **A 段就 FAIL**，并给出可复制的修复命令。
+
+    钉的是「不把失败推迟到第 3 步」：用户该在自检里就看到「一条 apt 或一个 uv」，
+    而不是到第 3 步去读 Python 的英文原文。
+    """
+    home, _sh, unit_dir = _healthy_world(tmp_path)
+    path = _bare_ubuntu_python(tmp_path / "fakebin")
+    if shutil.which("uv", path=path):
+        pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— FAIL 形态无从构造")
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home,
+        extra_env={"PATH": path}, timeout=120,
+    )
+    line = _line(proc, "A6 venv 能力")
+    assert line.startswith("[FAIL]"), line
+    out = _out(proc)
+    tail = out.split("A6 venv 能力", 1)[1]
+    assert "apt install -y python3" in tail and "-venv" in tail, out
+    assert "astral.sh/uv/install.sh" in tail, out
+    assert proc.returncode == 1, out
+
+
+def test_venv_capability_ok_says_which_path_works(tmp_path):
+    """A6 的 OK 形态要说清**走的是哪条路**（uv / python3 -m venv），不靠读者猜。"""
+    home, _sh, unit_dir = _healthy_world(tmp_path)
+    has_uv = shutil.which("uv") is not None
+    has_ensurepip = (
+        subprocess.run(
+            ["python3", "-c", "import ensurepip"], capture_output=True, check=False
+        ).returncode
+        == 0
+    )
+    if not (has_uv or has_ensurepip):
+        pytest.skip("本机既无 uv 也无 ensurepip ⇒ 造不出 A6 的 OK 形态")
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home, timeout=120
+    )
+    line = _line(proc, "A6 venv 能力")
+    assert line.startswith("[OK]"), line
+    assert ("不依赖 ensurepip" in line) or ("python3 -m venv 可用" in line), line
+
+
+def test_installer_stage_venv_failure_keeps_stderr_and_adds_fix(tmp_path):
+    """第 3 步回退路径失败：**保留** Python 英文原文，**追加**一行可复制修复指引。
+
+    真跑安装器（隔离 HOME / --dir，``--skip-profile --no-enable``）：第 3 步就失败
+    ⇒ 阶段 4 之后一概不落盘，且退出码仍是「安装失败 = 1」（三态语义不动）。
+    """
+    path = _bare_ubuntu_python(tmp_path / "fakebin")
+    if shutil.which("uv", path=path):
+        pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— 回退路径无从构造")
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = _run_installer(tmp_path, path, home)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    # 原始 stderr 仍在（用户的排错依据不许被吞掉）
+    assert "ensurepip" in out, out
+    # 且追加了可复制的修复指引（与 doctor A6 同源）
+    assert "修复" in out and "apt install -y python3" in out, out
+    assert "astral.sh/uv/install.sh" in out, out
+    # 第 3 步失败 ⇒ 后续阶段一概不落盘
+    assert not (tmp_path / "dest" / ".venv").exists(), out
+
+
+def _run_installer(root: Path, path: str, home: Path) -> subprocess.CompletedProcess:
+    """真跑安装器第 1–3 步（隔离 HOME / --dir / --repo-url 指向本仓，离线可用）。"""
+    env = {
+        **os.environ,
+        "PATH": path,
+        "HOME": str(home),
+        "SHEPHERD_HOME": str(home / ".shepherd"),
+        "SHEPHERD_INSTALL_VERBOSE": "1",
+    }
+    env.pop("SHEPHERD_PROFILE", None)
+    return subprocess.run(
+        ["bash", str(INSTALL_SH), "--dir", str(root / "dest"),
+         "--repo-url", str(REPO_ROOT), "--skip-profile", "--no-enable"],
+        capture_output=True, text=True, check=False, env=env, cwd=str(root), timeout=180,
+    )
+
+
+def test_installer_prerequisites_stop_at_step_1_on_bare_ubuntu(tmp_path):
+    """裸 Ubuntu（无 uv、无 python3-venv）⇒ **第 1 步**就停，且**不再**宣称「将回退」。
+
+    「uv 缺失 ⇒ 将回退 python3 -m venv + pip」在回退路径也不可用时是**误导**：它把
+    用户引向一条不存在的路。此时 uv 的缺失升级为必需项，且必须给出两条可复制命令。
+    """
+    path = _bare_ubuntu_python(tmp_path / "fakebin")
+    if shutil.which("uv", path=path):
+        pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— 必需项形态无从构造")
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = _run_installer(tmp_path, path, home)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "缺少必需前提" in out, out
+    assert "建 venv 的能力" in out, out
+    assert "astral.sh/uv/install.sh" in out, out
+    assert "apt install -y python3" in out and "-venv" in out, out
+    # 误导性降级项不许再出现（该场景下回退路径根本不存在）
+    assert "将回退 python3 -m venv + pip" not in out, out
+    # 停在第 1 步：第 2 步（取代码）不许开始
+    assert "2/9" not in out, out
+    assert not (tmp_path / "dest").exists(), out
+
+
+def test_installer_keeps_uv_downgrade_when_venv_fallback_works(tmp_path):
+    """缺 uv **但**回退路径可用 ⇒ 维持降级项（如实告知，不误报为必需）。"""
+    path = _bare_ubuntu_python(tmp_path / "fakebin", ensurepip_ok=True)
+    if shutil.which("uv", path=path):
+        pytest.skip("受限 PATH 里仍解析得到 uv（本机形态）—— 降级项形态无从构造")
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = _run_installer(tmp_path, path, home)
+    out = proc.stdout + proc.stderr
+    # 前提检查通过（第 3 步才失败，本用例只看第 1 步的口径）
+    assert "将回退 python3 -m venv + pip" in out, out
+    assert "缺少必需前提" not in out, out
