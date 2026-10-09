@@ -49,7 +49,7 @@
   牧笛腿的 ``_on_flute_message`` 用 ``_run_async`` **另起线程**跑
   ``gateway.process``，线程局部变量在那里必然丢。
 
-── 归属 ≠ 署名（🔴 卡片 TASK-0011 · 对外登记归本体）· Owner vs byline ──
+── 归属 ≠ 署名（🔴 docs/design/story-authority.md §八 · 对外登记归本体）· Owner vs byline ──
 
 **两件事必须分开**（用户裁定）::
 
@@ -77,7 +77,7 @@
   可发现的缺失），``owner`` 仍是本体 —— 「号数查不到」不该把消息变成**无主**的。
 
 Design: ``design-host-avatar-identity-v2.0``（本体身份与号数 · 附录 C）
-        卡片 TASK-0019（署名前缀）· 卡片 TASK-0011（归属归本体）
+        docs/design/gateway.md §8.1（署名前缀）· docs/design/story-authority.md §八（归属归本体）
 """
 
 from __future__ import annotations

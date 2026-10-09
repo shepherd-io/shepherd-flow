@@ -91,7 +91,7 @@ class ToolRegistry:
         self._audit_logger: Any = None      # AuditLogger instance
         self._session_id: str = ""
         self._tool_call_records: list[ToolCallRecord] = []
-        # ➕ 工具策略 · Tool policy（卡片 TASK-0007 · 汇总模式工具集收窄）
+        # ➕ 工具策略 · Tool policy（docs/design/story-authority.md §6.2 · 汇总模式工具集收窄）
         # ``None`` = **接线前**：不过滤、不拦截（工具集与现状逐字相同）。
         self._policy: Any = None
 
@@ -151,7 +151,7 @@ class ToolRegistry:
         """
         self._audit_logger = logger
 
-    # ── 工具策略 · Tool policy（卡片 TASK-0007 · 汇总模式）──────────────
+    # ── 工具策略 · Tool policy（docs/design/story-authority.md §6.2 · 汇总模式）──────────────
     #
     # 设计原文（§L2）：「**不是叫它别做，而是让它做不了**」。
     # 策略是一个**极小的接口**（``allows(name)`` / ``deny_message(name)``）——
@@ -486,7 +486,7 @@ class ToolRegistry:
                     "**本条未执行** —— 请按可用参数重发。"
                 )
 
-        # ── 工具策略拦截（卡片 TASK-0007 · 汇总回合）─────────────────────
+        # ── 工具策略拦截（docs/design/story-authority.md §6.2 · 汇总回合）─────────────────────
         # 🔴 位置在**已知工具分支之内、审批引擎之前**：
         #    · 之内 ⇒ 幻觉出的名字仍走「未注册」那条路（两件事不混）
         #    · 之前 ⇒ 收窄是**结构性**的，不依赖审批引擎在不在、怎么判

@@ -4,7 +4,7 @@ Unified messaging tool — use target prefix to route:
   feishu:chat_id → Feishu
   flute:agent_id  → Flute (牧笛)
 
-**飞书出站统一走投递层**（卡片 TASK-0001 ①）：``feishu:`` 目标的出站不再
+**飞书出站统一走投递层**（docs/design/gateway.md §8.1 ①）：``feishu:`` 目标的出站不再
 裸调 ``shepherd.feishu.send_message`` —— 那条路径**绕过**网关的投递层
 （``gateway.delivery.DeliveryEngine``），于是同一次来回收到的两条消息形态不一：
 工具直发的那条**无署名、不进 ``system_message_log``**（连带破坏「人类引用
@@ -818,7 +818,7 @@ async def _handler(
         return "Error: message is required"
     content = message or text
 
-    # 🔴 唯一出口：与网关出站**同一条**投递层路径（卡片 TASK-0001 ①）。
+    # 🔴 唯一出口：与网关出站**同一条**投递层路径（docs/design/gateway.md §8.1 ①）。
     return await _feishu_out(chat_id, content)
 
 
@@ -835,7 +835,7 @@ async def _send_to_origin(message: str, flute_type: str, story_id: str) -> str:
 
     if origin.startswith("feishu:"):
         feishu_chat_id = origin.split(":", 1)[1]
-        # 回落分支（origin = 飞书会话）同样走**唯一出口**（卡片 TASK-0001 ①）：
+        # 回落分支（origin = 飞书会话）同样走**唯一出口**（docs/design/gateway.md §8.1 ①）：
         # 去向不变，只是补上署名 / 登记 / 形态 / 回落四项。
         msg_id, error = await _feishu_send_id(feishu_chat_id, message)
         if msg_id:

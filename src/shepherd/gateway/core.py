@@ -204,11 +204,11 @@ def _inbound_platform(msg) -> str:
 
 
 # ── 跨平台回落：来源标记 · Cross-platform fallback: source mark ─────────────
-# 卡片 TASK-0015：非本适配器平台的入站（如牧笛 → 飞书网关）不再「只跳过」，
+# docs/design/gateway.md §8.2：非本适配器平台的入站（如牧笛 → 飞书网关）不再「只跳过」，
 # 而是**回落到该 profile 的飞书 home channel**（人类看得见的那个聊天）。回落
 # 正文必须**自带来源标记** —— 否则人类收到一条无头消息，不知道它从哪儿来的。
 #
-# ⚠️ 与出站身份前缀（卡片 TASK-0019「本体名·N号」）是**两件事**，都要有：
+# ⚠️ 与出站身份前缀（docs/design/gateway.md §8.1「本体名·N号」）是**两件事**，都要有：
 #   · 身份前缀 = **发送者身份**（这一条是哪一号在说）—— 投递层唯一生成，不动正文；
 #   · 来源标记 = **来源平台 / 对端**（这一条从哪儿来）—— 正文首行，本模块生成。
 # 两者顺序（实测）：身份前缀自成一行在最上，来源标记紧随其后，正文逐字不变。
@@ -1771,9 +1771,9 @@ class GatewayCore:
         ``dm:shepherd:a:shepherd:b`` 这类**牧笛通道 id**，把它交给飞书发送 API 就是
         拿它当 ``receive_id``：
 
-            HTTP 400 / code=230001 "invalid receive_id"    ← 2026-09-20 事故（TASK-0003）
+            HTTP 400 / code=230001 "invalid receive_id"    ← 2026-09-20 事故（docs/contracts/a2a-contract.md §四之二）
 
-        **两道判据，按序命中**（TASK-0012 补 ①）：
+        **两道判据，按序命中**（docs/design/flute-adapter.md 补 ①）：
 
         ① **载荷判据（真源）**：牧笛帧经 ``run_feishu._on_flute_message`` 桥接成
            **飞书形态**入管线（``chat_id = "flute:dm:…"`` + 顶层 ``_flute_original``），
@@ -1798,7 +1798,7 @@ class GatewayCore:
         隐式那一路（拿 ``msg.chat_id`` 直接投）对牧笛通道**没有合法收件人**，
         投出去只能是 400 —— 所以**原通道**的正确答案是**不投**，而不是「猜一个 chat_id」。
 
-        🔴 **但不是「就这样算了」**（卡片 TASK-0015 · 用户裁定 2026-09-20）：
+        🔴 **但不是「就这样算了」**（docs/design/gateway.md §8.2 · 用户裁定 2026-09-20）：
         「不投」只解决了 400，人类**仍然看不见**。判据（通道归谁）与去向（人怎么
         看到）必须**分开**：
 
@@ -1840,7 +1840,7 @@ class GatewayCore:
         自报 ``platform='feishu'``，照它打印会得到「belongs to 'feishu', not 'feishu'」
         这种自相矛盾的行（排查时反而误导）。
 
-        ⚠️ 卡片 TASK-0015 之后，本函数**只在回落也不可用**时被调用
+        ⚠️ docs/design/gateway.md §8.2 之后，本函数**只在回落也不可用**时被调用
         （:meth:`_deliver_foreign_channel_to_home`）—— 正常路径是回落到
         home_channel，那时留下的是 ``fallback …`` 那行痕。
         """
@@ -1855,7 +1855,7 @@ class GatewayCore:
             flush=True,
         )
 
-    # ── 跨平台回落 · Cross-platform fallback (卡片 TASK-0015) ────────────
+    # ── 跨平台回落 · Cross-platform fallback (docs/design/gateway.md §8.2) ────────────
 
     async def _home_channel_id(self, profile_id: str) -> str:
         """本 profile 的飞书 home channel · This profile's Feishu home channel.
@@ -1938,7 +1938,7 @@ class GatewayCore:
         """「已拒绝改道」的一行痕（**不静默**）· One trail line for a refused reroute.
 
         取不到汇总回合的文案层 ⇒ 用兜底句式（**仍然留痕** —— 静默的「没投出去」
-        才是真事故，与卡片 TASK-0015 同一纪律）。
+        才是真事故，与 docs/design/gateway.md §8.2 同一纪律）。
         """
         try:
             from shepherd.flow import summary_mode
@@ -1999,7 +1999,7 @@ class GatewayCore:
         # 本回落**把这同一条正文投给了人类** —— 判据与去向绑在一起太久。
         # ⚠️ 只拦 ``kind == KIND_RESPONSE``（Agent 的回复正文）；框架回执
         #    （记忆闸门 / 审查 / 工具进度）本来就是给人类的告知，**逐字不变**。
-        # ⚠️ 非汇报回合 ⇒ 逐字保持接线前行为（卡片 TASK-0015 的裁定不变）。
+        # ⚠️ 非汇报回合 ⇒ 逐字保持接线前行为（docs/design/gateway.md §8.2 的裁定不变）。
         if kind == KIND_RESPONSE and self._summary_reroute_blocked(profile_id):
             # 留痕要能**定位**（与 ``fallback …`` 成功行同一纪律）：哪一条 / 原目标是谁 /
             # 哪个 profile —— 否则「有一条没投出去」在现网上查不出是哪条正文。
@@ -2238,12 +2238,12 @@ class GatewayCore:
         #    （判据 = 入站是否携带唤醒源载荷），模型自述不算。与归属绑定同一处置位：
         #    都是「这条消息从哪来」的进程级事实。
         outbound_identity.bind_channel(_inbound_channel(msg))
-        # 🔴 **归属绑定（卡片 TASK-0011 ① · 对外发起者永远是本体）**：
+        # 🔴 **归属绑定（docs/design/story-authority.md §八 ① · 对外发起者永远是本体）**：
         #    ``profile_id`` 是这条入站真正归属的本体（路由/审计用）。
         #    先绑归属再清署名 ⇒ 后面的出站消息「**有主、无号**」——
         #    归属**绝不**因为「本条不是分身发的」而丢失（丢了 = 回复又悬空）。
         outbound_identity.bind_host(agent)
-        # 🔴 出站身份复位（每条入站都从**本体**开始 · 卡片 TASK-0019）：
+        # 🔴 出站身份复位（每条入站都从**本体**开始 · docs/design/gateway.md §8.1）：
         #    人类通道 ⇒ 无号；系统通道若**没真的具现**（deferred / disabled /
         #    refused）⇒ 也无号。复位放在这里而不是「唤醒成功后」—— 因为
         #    「本条入站没有分身」这件事必须先断开上一条的身份，否则上一条的
@@ -2291,7 +2291,7 @@ class GatewayCore:
                 awakening.session_id, awakening.number or "-", awakening.outcome,
                 session_id, agent,
             )
-            # 🔴 出站身份置位（卡片 TASK-0019 ①）：**真的具现出号数**才置位 ——
+            # 🔴 出站身份置位（docs/design/gateway.md §8.1 ①）：**真的具现出号数**才置位 ——
             #    推迟 / 关闭 / 拒绝（没有号数）时身份保持「本体」（无号）。
             #    置位后，唤醒段内**所有**经投递层出站的消息都自动带
             #    ``{本体名}·{N}号``（三种 kind 一视同仁，调用点不用各自加）。
@@ -2322,14 +2322,14 @@ class GatewayCore:
         ⚠️ **交付 ≠ 成功**（术语表 §9）：``failed=True`` 也是交付 —— 异常出口同样
         释放额度（走 C4 的 ``on_session_failed``），否则失败的唤醒永不结束。
 
-        🔴 出站身份也在这里**收束**（卡片 TASK-0019）：唤醒段结束 ⇒ 号数不再属于
+        🔴 出站身份也在这里**收束**（docs/design/gateway.md §8.1）：唤醒段结束 ⇒ 号数不再属于
         本进程正在发出的任何消息。放在**最先**（早于 ``awakening is None`` 早退）
         —— 未登记的会话（人类通道）本就是幂等空操作，但**复位不能是空操作**。
 
-        ⚠️ ⚠️ **只清署名，不清归属**（卡片 TASK-0011）：段后那条牧笛回包**仍然
+        ⚠️ ⚠️ **只清署名，不清归属**（docs/design/story-authority.md §八）：段后那条牧笛回包**仍然
         属于同一个本体** —— 归属跟署名一起被清掉 = 那条消息**无主** = 回复悬空。
 
-        ➕ **交付即回注**（卡片 TASK-0011 ②）：``summary``（唤醒段成果）与
+        ➕ **交付即回注**（docs/design/story-authority.md §八 ②）：``summary``（唤醒段成果）与
         ``needs_archive`` / ``bugs`` / ``archive_evidence`` 一并交给
         :func:`~shepherd.flow.avatar_wake.deliver` —— 回注在**那边**发生
         （唯一调用点 = 交付出口，三条结束路径都经它 ⇒ 没有调用方能漏掉）。
@@ -2356,7 +2356,7 @@ class GatewayCore:
     ) -> None:
         """交付**之后**才判得出来的结论要素，补写回当时的回注记录 · Late verdict.
 
-        卡片 TASK-0011 结论④「是否需经验归档」的**真正判据只有一处**：
+        docs/design/story-authority.md §八 结论④「是否需经验归档」的**真正判据只有一处**：
         记忆闸门（``MemoryGate`` 沉淀了几条）。而闸门在**唤醒段结束之后**才跑 ⇒
         交付那一刻只能写「未判」（``None``）；证据到了再补写 ——
         **绝不先写 False**（那等于替本体下了「不用归档」的结论，经验就白丢了）。
@@ -2398,7 +2398,7 @@ class GatewayCore:
         agent 层（steering + 中断）；不传时全链路与改动前逐字一致。
         """
         results: list[dict[str, Any]] = []
-        # 本次入站真正**交付过**的唤醒（卡片 TASK-0011）：结论④「是否需经验归档」
+        # 本次入站真正**交付过**的唤醒（docs/design/story-authority.md §八）：结论④「是否需经验归档」
         # 要等记忆闸门跑完才判得出来，那时要按现场 id 反查回注记录再补写 ⇒ 先收集。
         # （定义在 try 之外，闸门在那之后才跑。）
         delivered_awakenings: list[Any] = []
@@ -2471,14 +2471,14 @@ class GatewayCore:
                         steer_text=steer_text, steer_provider=steer_provider,
                         interrupt_provider=interrupt_provider,
                     )
-                    # 🔴 出站身份随成果一起交回（卡片 TASK-0019）：唤醒段
+                    # 🔴 出站身份随成果一起交回（docs/design/gateway.md §8.1）：唤醒段
                     #    （``_deliver_avatar_incarnation``）一结束身份就复位，
                     #    而**牧笛回包在 ``process()`` 返回之后才投**——
                     #    那一条不能靠「寄存器里还剩着」，要显式带着走
                     #    （``_on_flute_message`` 用 ``sender=`` 传给投递层）。
                     if isinstance(result, dict):
                         result["outbound_identity"] = outbound_identity.current()
-                        # ➕ 归属一并交回（卡片 TASK-0011 ①）：署名给人类看，
+                        # ➕ 归属一并交回（docs/design/story-authority.md §八 ①）：署名给人类看，
                         #    归属给路由/登记用 —— 两者不互相推导。
                         result["outbound_owner"] = outbound_identity.owner()
                         deliverable = str(result.get("response") or "")
@@ -2486,7 +2486,7 @@ class GatewayCore:
                 finally:
                     # ── ② 交付：唤醒段结束（**失败也是交付** · 术语表 §9）──
                     # Deliver the wake — the segment ends either way; quota never leaks.
-                    # ➕ 交付即回注（卡片 TASK-0011 ②）：成果随交付一起走，
+                    # ➕ 交付即回注（docs/design/story-authority.md §八 ②）：成果随交付一起走，
                     #    回注在 ``avatar_wake.deliver`` 内部发生（唯一调用点）。
                     self._deliver_avatar_incarnation(
                         awakening,
@@ -2520,7 +2520,7 @@ class GatewayCore:
                 self.reporter.response_ready(chars=len(r["response"]))
 
         # ── Gate: extract memories after each response ────
-        # 回执的**回落落点**（卡片 TASK-0015）：记忆闸门 / 审查回执在跨平台入站时
+        # 回执的**回落落点**（docs/design/gateway.md §8.2）：记忆闸门 / 审查回执在跨平台入站时
         # 也要能落到「本 profile 的飞书 home channel」——先取一次会话的 profile_id
         # （步骤④ 已回填），避免两处各取一遍、口径不一。
         feedback_profile_id = ""
@@ -2861,7 +2861,7 @@ class GatewayCore:
             try:
                 _raw_payload = getattr(msg, "raw_payload", None) or {}
                 _flute_orig = _raw_payload.get("_flute_original") or {}
-                # 🔴 变量名**不得**叫 `_flute_conv_id`（TASK-0012）：那会遮蔽模块级
+                # 🔴 变量名**不得**叫 `_flute_conv_id`（docs/design/flute-adapter.md）：那会遮蔽模块级
                 #    同名函数，而本函数第 2096 行正是**调用**该函数 —— Python 的作用域
                 #    以整个函数为单位 ⇒ 2096 行解析到局部变量（未赋值）⇒
                 #    `UnboundLocalError: cannot access local variable '_flute_conv_id'`。
@@ -2907,7 +2907,7 @@ class GatewayCore:
             user_message = f"{_origin_injection}\n\n{user_message}"
             logger.debug("GatewayCore: injected origin closed-loop rule (origin=%s, type=%s)", _origin, _inbound_type)
 
-        # ── 汇总回合 · 判据 + 进出（卡片 TASK-0007 / TASK-0016 · 设计 §L2 / §L2.7）─
+        # ── 汇总回合 · 判据 + 进出（docs/design/story-authority.md §6.2 / §6.3）─
         # 最锋利的判据：**本体被唤醒，是因为「有结果要处理」，而不是「有活要干」**。
         # ⇒ 唤醒本体的那一次 run 进入**汇总回合**：只收敛 / 汇报 / 决策下一步，
         #   不下场执行（「本体抢活」的机制来源正是把「信息」当成了「新任务」）。
@@ -3137,7 +3137,7 @@ class GatewayCore:
                     "PostLoopGuard: 普通对话引用核验失败（不影响回复）: %s", exc
                 )
 
-        # ── 汇总回合收口（卡片 TASK-0016 · 设计 §L2.7）─────────────────────
+        # ── 汇总回合收口（docs/design/story-authority.md §6.3）─────────────────────
         # 一次汇总 run 跑完 ⇒ 三条退出路径的落点：
         #   ② 汇报发出 ⇒ 标记「本轮完成」（**不立即退出**：留追问窗口给人类）
         #   ④ 锚点 Story 已归档 / 交付完成 ⇒ 退出
@@ -3191,13 +3191,13 @@ class GatewayCore:
             # Auto-detect Markdown → use post+md (Hermes-style inline rendering)
             # Card/interactive is reserved for explicit scenarios (approvals, reports)
             # 形态由投递层按 kind 决定（response ⇒ 内容自动判定，行为与改动前逐字一致）
-            # 📮 通道归属（TASK-0003）：非本适配器的通道**本层不投** —— 牧笛会话的
+            # 📮 通道归属（docs/contracts/a2a-contract.md §四之二）：非本适配器的通道**本层不投** —— 牧笛会话的
             # chat_id（dm:…）当飞书 receive_id 必 400（code 230001）；正文由平台
             # 调用方用该平台适配器投（牧笛腿已 await `_deliver_out_async(..., adapter=flute_adapter)`）。
             if not self._adapter_owns_channel(msg):
                 # 跨平台入站（牧笛 → 飞书网关）：**原通道不投**（牧笛 id 当飞书
                 # receive_id 必 400），改为**回落到本 profile 的飞书 home channel**
-                # —— 人类必须看得见（卡片 TASK-0015）。回落也不可用时才 skip
+                # —— 人类必须看得见（docs/design/gateway.md §8.2）。回落也不可用时才 skip
                 # + 告警（不静默）。
                 await self._deliver_foreign_channel_to_home(
                     msg, profile_id, result["response"],
@@ -3231,7 +3231,7 @@ class GatewayCore:
         🔴 steering / interrupt 参数**仅在启用时**传参：未启用时不多传任何
         kwarg，注入的 agent_fn 与旧签名逐字兼容（零回归）。
 
-        🔴 ``summary_wake`` 同款纪律（卡片 TASK-0007）：**只在本条入站确实是
+        🔴 ``summary_wake`` 同款纪律（docs/design/story-authority.md §6.2）：**只在本条入站确实是
         「唤醒本体」时**才多传这一个 kwarg —— 非汇总模式的消息与改动前**逐字
         相同**（注入的 agent_fn 也照旧收不到它）。
         """
@@ -3277,7 +3277,7 @@ class GatewayCore:
         :func:`~shepherd.core.loop.agent_loop_with_audit`；注入落 audit trail
         （``steer_injection``），中断落 ``interrupt``。
 
-        ``summary_wake``（卡片 TASK-0007）：非空 ⇒ **汇总模式**（唤醒本体），
+        ``summary_wake``（docs/design/story-authority.md §6.2）：非空 ⇒ **汇总模式**（唤醒本体），
         与 :meth:`_run_agent` 同一纪律 —— 只在启用时多传一个 kwarg。
 
         Returns:

@@ -584,7 +584,7 @@ set_framework_event_sink(
 )
 
 # ── 工具飞书出站 ⇒ 同一条投递层出口 · Route the tool's Feishu egress here ──
-# 卡片 TASK-0001 ①：``tools/send_message.py`` 对 ``feishu:`` 目标曾**裸调**
+# docs/design/gateway.md §8.1 ①：``tools/send_message.py`` 对 ``feishu:`` 目标曾**裸调**
 # ``shepherd.feishu.send_message`` ⇒ **绕过**投递层 ⇒ 同一次来回收到的两条
 # 消息形态不一（工具直发那条**无署名** ＋ **不进 ``system_message_log``**，
 # 连带破坏「人类引用系统消息 ⇒ 打标」的一致性）。
@@ -1060,7 +1060,7 @@ print(
     flush=True,
 )
 
-# ── 归属绑定（卡片 TASK-0011 ① · 对外发起者永远是本体）────────────────
+# ── 归属绑定（docs/design/story-authority.md §八 ① · 对外发起者永远是本体）────────────────
 # 本进程 = 一个本体（A1 公理）：进程一起来，**归属**就已确定，且**永不带号**。
 # ⇒ 出站登记（system_message_log）记的 owner 从第一条消息起就是它；
 #   署名（``本体名·N号``）由唤醒段临时置位 —— 两者分开，路由永不落空。
@@ -1808,7 +1808,7 @@ def _build_review_insight_injection(profile_id: str = "", *, limit: int = 0) -> 
     return "\n".join(body)
 
 
-# ── 汇总回合标记（卡片 TASK-0007 / TASK-0016 · 设计 §L2 / §L2.7）──────────
+# ── 汇总回合标记（docs/design/story-authority.md §6.2 / §6.3）──────────
 #
 # 唤醒本体 ⇒ 进入**汇总回合**：本体这一次处理的是**信息流**（结果 → 人类），
 # 不是**动作流**（任务 → 产出）。⚠️ 它是**一次性临时态**（有明确的结束时刻，
@@ -2042,7 +2042,7 @@ def _prepend_user_message(raw: dict, prefix_parts: list[str]) -> None:
 #      future 里 ⇒ 必须取出来交给调用方（`GatewayHardTimeout.result`）。
 #      只停止「等」，不停止「用」。
 # 设计：design-message-visual-tiers-v1.0 §二（整轮失败 = 框架事件）
-# 卡片：TASK-0005
+# 硬超时（进展感知）设计：docs/design/gateway.md §六
 
 #: 续期的**绝对上限**倍数 · Absolute-cap factor for progress-based extension.
 #: 上限 = ``gateway_timeout × 本倍数``（例：600s ⇒ 最多 1800s）。
@@ -2834,7 +2834,7 @@ _TASK_STATE: dict = {
 #: 进展时钟 · Progress stamp（**卡死判定的唯一硬证据**）
 #: loop 每出一轮 / 每执行一个工具都会经 ``_task_progress_hook`` 刷新它；
 #: 硬超时判据（``_await_with_progress``）据此区分「卡死」与「正常推进」——
-#: 只有**连续 N 秒不动**才算卡死（卡片 TASK-0005 缺陷①）。
+#: 只有**连续 N 秒不动**才算卡死（docs/design/gateway.md §六 缺陷①）。
 _LAST_PROGRESS_AT: float = 0.0
 
 
@@ -2999,7 +2999,7 @@ def _task_progress_hook(fields: dict) -> None:
 
     ⚠️ **进展时钟无条件刷新**（``_mark_progress``）：它是硬超时判据区分
     「卡死」与「正常推进」的唯一证据 —— 只在忙碌时刷会让「开工前的那段」
-    被误判成无进展（卡片 TASK-0005 缺陷①）。
+    被误判成无进展（docs/design/gateway.md §六 缺陷①）。
     """
     _mark_progress()
     with _STEER_LOCK:
@@ -3041,7 +3041,7 @@ def _busy_status_text() -> str:
 
 
 # ── 硬超时收尾：交付「已产出的成果」，而不是丢弃 ────────────────────────────
-# 卡片 TASK-0005 缺陷②。实测事故（PID 2263858）：turn 41 已产出 1052 字结论、
+# docs/design/gateway.md §六 缺陷②。实测事故（PID 2263858）：turn 41 已产出 1052 字结论、
 # 且该结论**已经发出**（投递层登记表 2026-09-19 13:49:35 kind=response），
 # 4 秒后仍报了「处理超时，请重试」—— 判据停在「超时」两字上，没人看「成果」。
 #
@@ -3992,7 +3992,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     if _review_part:
         prefix_parts.append(_review_part)
 
-    # ── 汇总模式标记（卡片 TASK-0007 · 设计 §L2）──────────────────────────
+    # ── 汇总模式标记（docs/design/story-authority.md §6.2）──────────────────────────
     # 唤醒本体（分身结论回注）⇒ 这一轮只做「收敛 / 汇报 / 决策下一步」。
     # 本段是**软约束**（明确告知本轮性质）；**硬约束**（工具集收窄，写盘 / 执行 /
     # 派发 / 建 Story 一律拿不到）在 core/loop.py 由**同一份载荷判据**置位 ——
@@ -4024,7 +4024,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     gateway.set_flow_manifests(flow_manifests)
 
     _gw_timeout = _profile_config.get("runtime", {}).get("gateway_timeout", 300)
-    # ── 进展感知的两条线（卡片 TASK-0005 缺陷①）─────────────────────────
+    # ── 进展感知的两条线（docs/design/gateway.md §六 缺陷①）─────────────────────────
     #   stall 窗口 = gateway_timeout：**连续**这么久没有任何进展 ⇒ 判「卡死」
     #   绝对上限   = gateway_timeout × _GW_HARD_CAP_FACTOR：有进展也不许无限续期
     # 语义变化：gateway_timeout 从「墙钟总时长」变成「无进展容忍窗口」——
@@ -4661,7 +4661,7 @@ if _flute_enabled:
                     # v2.1: return-to-origin — a terminal A2A message (done/answer)
                     # whose origin is a human Feishu chat reports to the human via
                     # send_message, NOT back to the sub-agent (avoids 向人类汇报发到子 Agent).
-                    # TASK-0008: 回话判据收进一个函数（`_flute_reply_disposition`）——
+                    # docs/contracts/a2a-contract.md §四之二: 回话判据收进一个函数（`_flute_reply_disposition`）——
                     # 「进上下文」与「回话」分开判，answer/chat 进上下文但不回话。
                     _fmsg = inbound_msg.raw_payload or {}
                     _ftype = _fmsg.get("type", _fmsg.get("msg_type", ""))
@@ -4694,7 +4694,7 @@ if _flute_enabled:
                         continue
                     # Send via flute adapter — await directly in the SSE event loop
                     # （同一投递层，仅适配器不同：kind 决定形态）
-                    # 🔴 出站身份（卡片 TASK-0019）：**唤醒段在 process() 返回时
+                    # 🔴 出站身份（docs/design/gateway.md §8.1）：**唤醒段在 process() 返回时
                     #    已结束**（身份随之复位），而这条回包是段**之后**才投的
                     #    —— 身份由成果显式带过来（``outbound_identity``），
                     #    不靠「寄存器里还剩着」（那是时序侥幸）。
@@ -4801,7 +4801,7 @@ elif _learning_chat_id and not _learning_enabled:
     print(f"[learning] loop disabled by deployment.learning_review.enabled=false ({PROFILE})", flush=True)
 
 
-# ── 分身回注消费：本体按锚点接续（卡片 TASK-0011 ③）────────────────────
+# ── 分身回注消费：本体按锚点接续（docs/design/story-authority.md §八 ③）────────────────────
 # 写方 = ``avatar_wake.deliver``（**任何**进程，三条结束路径都经它）；
 # 读方 = 本体所在的**本进程**（跨进程以数据库为信号面 —— 与 cron 唤醒消费同款）。
 #
@@ -4833,7 +4833,7 @@ def _handoff_human_user() -> str:
     这就是「本体回到原话题」在会话层面的含义（不是另开一条自说自话的会话）。
 
     ⚠️ ``allowed_users`` **未配** ⇒ 返回空串（**可发现的缺失**，别用假 id 冒充）。
-    这时接续靠 :func:`_handoff_landing` 的**回落链**落地（卡片 TASK-0001 ②）。
+    这时接续靠 :func:`_handoff_landing` 的**回落链**落地（docs/design/gateway.md §8.1 ②）。
     """
     users = sorted(u for u in _get_allowed_users() if u and u != "*")
     return users[0] if users else ""
@@ -4846,7 +4846,7 @@ _HANDOFF_FALLBACK_FLAG = "flow.avatar.handoff_channel_fallback"
 def _handoff_landing(home: str, human: str, target: dict) -> tuple[str, str]:
     """接续的**落点会话**与**会话键**（回落链）· Landing chat + session key.
 
-    卡片 TASK-0001 ② 的裁定：``allowed_users`` **未配**时，接续此前 **100%
+    docs/design/gateway.md §8.2 ② 的裁定：``allowed_users`` **未配**时，接续此前 **100%
     失败** —— ``_handoff_human_user()`` 永远取不到人类门牌号 ⇒ 新功能在现网
     默认 profile 下「上线即失效」。那是**设计缺陷**，不是「让用户去配」。
     回落链（与既有「回落」判据同一纪律：**去向**必须有，且**不得静默**）：
@@ -4889,7 +4889,7 @@ def _synthetic_handoff_event(user_id: str, chat_id: str, text: str, record: dict
     同一条管线才有 flow 识别 / 记忆闸门 / 会话焦点 / 投递分层 / 出站身份
     （另起一条 = 又一份平行实现，必漏）。
 
-    🔴 **同时打出「唤醒本体」的框架标记**（卡片 TASK-0007 · 设计 §L2）：
+    🔴 **同时打出「唤醒本体」的框架标记**（docs/design/story-authority.md §6.2）：
     这一条入站的第一性身份 = **有结果要处理**（不是有活要干）⇒ 本体这一次处理
     处于**汇总模式**：只收敛 / 汇报 / 决策下一步，不下场执行。
     标记写在**载荷**里（``summary_mode.WAKE_KEY``，与 ``_flute_original`` 同层）：
@@ -4956,7 +4956,7 @@ def _consume_handoff(record: dict) -> None:
     target = _handoff_mod.continuation_target(record, home_channel=home)
     text = _handoff_mod.build_continuation(record, home_channel=home)
     user_id = _handoff_human_user()
-    # ── 回落链（卡片 TASK-0001 ②）：allowed_users 未配 ⇒ 落 home_channel ──
+    # ── 回落链（docs/design/gateway.md §8.2 ②）：allowed_users 未配 ⇒ 落 home_channel ──
     chat_id, session_user = _handoff_landing(home, user_id, target)
     print(
         f"[handoff] consume id={hid} owner={owner} by={record.get('by')} "
@@ -4971,7 +4971,7 @@ def _consume_handoff(record: dict) -> None:
         flush=True,
     )
     if not chat_id or not session_user:
-        # ⚠️ 无处可投 ⇒ **必须告警**（绝不静默）—— 与 TASK-0015 同一纪律：
+        # ⚠️ 无处可投 ⇒ **必须告警**（绝不静默）—— 与 docs/design/gateway.md §8.2 同一纪律：
         #    「哪条结论没交到本体眼前」必须可定位。
         print(
             f"[handoff] ⚠️ 无法接续 id={hid} owner={owner or '-'} "

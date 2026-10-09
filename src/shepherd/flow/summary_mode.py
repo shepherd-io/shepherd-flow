@@ -1,7 +1,7 @@
 """汇总回合 · Summarise turn —— 唤醒本体 ⇒ 只总结、不执行（见 docs/design/story-authority.md）.
 
-卡片 · Card: ``TASK-0007``（P2 · 汇总模式 + 工具集收窄）
-         ``TASK-0016``（汇总**回合**生命周期：四条退出路径 + 调度类放行）
+Card: ``docs/design/story-authority.md §6.2``（P2 · 汇总模式 + 工具集收窄）
+         ``docs/design/story-authority.md §6.3``（汇总**回合**生命周期：四条退出路径 + 调度类放行）
 
 ── 术语 · Terminology（见 docs/design/story-authority.md）──────────────────────────────
 
@@ -330,7 +330,7 @@ def allowlist_not_registered(registered: Iterable[str]) -> set[str]:
       - 真工具被 fail-closed 挡在门外（**该放行的没放行**）
       - 拒绝文案还把那个不存在的名字当「本轮可用」列给模型
 
-    本卡（TASK-0016）实际踩到过：白名单里写的是 ``story_phase``（**文件名**），
+    docs/design/story-authority.md §6.3 实际踩到过：白名单里写的是 ``story_phase``（**文件名**），
     注册名是 ``story_advance`` / ``story_complete``（两者现已被 §3.4 合并为
     ``story_flow``）。⇒ 把「漂移」变成**可断言的事实**：测试与取证脚本都调它，
     返回非空即失败；系统性守卫见
@@ -1341,10 +1341,10 @@ def policy_if_active(*, agent: str = "", wake: dict | None = None) -> SummaryPol
 # ⇒ 本段的判据：**汇报回合内**，本体的输出只面向**人类**；
 #    一条绑在**对端通道**上的正文**不得**因为「本层投不出去」就改道给人类。
 #
-# 🔴 **只在汇报回合内生效**：非汇报回合的跨平台回落（卡片 TASK-0015 的裁定
+# 🔴 **只在汇报回合内生效**：非汇报回合的跨平台回落（docs/design/gateway.md §8.2 的裁定
 #    「人类必须看得见」）**逐字不变** —— 本层是加法，不是替换。
 #
-# 🔴 **不得静默**：不改道 ⇒ **必须告警**（与 TASK-0015 同一纪律：
+# 🔴 **不得静默**：不改道 ⇒ **必须告警**（与 docs/design/gateway.md §8.2 同一纪律：
 #    「静默的没发出去」才是真事故）。
 
 #: 「不改道」开关（默认值只写在 ``config_loader.DEFAULT_CONFIG``）——

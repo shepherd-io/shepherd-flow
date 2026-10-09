@@ -18,7 +18,7 @@
 --------------------------
 登记/查询失败**绝不影响**投递与消息处理（投递是主链路，登记是旁路）。
 
-Design: 卡片 TASK-0020（引用注入）· 上游 TASK-0004（通道分离）
+Design: docs/design/gateway.md §8.1（引用注入）· 上游 docs/design/learning-loop.md（通道分离）
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ CREATE INDEX IF NOT EXISTS idx_system_message_log_sent_at
 
 #: 归属 / 署名两列（幂等补列）· owner / by columns added in-place (idempotent).
 #:
-#: 卡片 TASK-0011（对外登记归本体）：登记表从「这条是不是系统消息」扩到
+#: docs/design/story-authority.md §八（对外登记归本体）：登记表从「这条是不是系统消息」扩到
 #: **「这条属于谁 · 署名是谁」**，且**两者分列**：
 #:
 #:   ``owner``  **归属**（路由用）= **本体** agent id（永远是它，见 outbound_identity）
@@ -162,7 +162,7 @@ def record_outbound(
         kind: 出站分层（``framework_event`` / ``tool_progress`` / ``response``）。
         text: 出站正文（入库截断到 :data:`SNIPPET_LIMIT`，引用注入时回显）。
         owner: **归属**（路由用）—— **本体** agent id（``outbound_identity.owner()``）。
-            🔴 永远是本体：分身只是执行手（卡片 TASK-0011）。
+            🔴 永远是本体：分身只是执行手（docs/design/story-authority.md §八）。
         by: **署名**（展示用）—— ``本体名·N号``；空串 = 本体（无号）。
 
     Returns:
@@ -244,7 +244,7 @@ def ownership_of(
     db_path: Optional[str] = None,
     now: Optional[float] = None,
 ) -> dict[str, str]:
-    """这条系统消息**属于谁 / 署谁的名**（卡片 TASK-0011）· Owner + byline.
+    """这条系统消息**属于谁 / 署谁的名**（docs/design/story-authority.md §八）· Owner + byline.
 
     Returns:
         ``{"owner": 本体 agent id, "by": 署名}``；查不到 ⇒ 两个空串

@@ -542,7 +542,7 @@ def ensure_schema() -> None:
         CREATE INDEX IF NOT EXISTS idx_aq_waiting ON avatar_queue(agent, state, id);
         CREATE INDEX IF NOT EXISTS idx_aq_story ON avatar_queue(story_id);
 
-        -- C5 · 回注收件箱 · Handoff inbox（卡片 TASK-0011）
+        -- C5 · 回注收件箱 · Handoff inbox（docs/design/story-authority.md §八）
         -- 依据：用户裁定「分身结束 ⇒ 把相关信息**总结回给本体**；本体也要**清楚知道
         --   这条消息来自分身**」+ 设计文档「本体身份与号数」§四（悟空类比的关键差异：
         --   猴毛散去**经验不回传**，我们要**回流**）。

@@ -583,7 +583,7 @@ async def agent_loop(
             exits immediately and returns the **partial** result (text left by
             the model after the last completed tool batch). Exceptions are
             swallowed. 不传 = 行为与改动前逐字一致（无检查点开销）。
-        summary_wake: **唤醒本体**的框架载荷（卡片 TASK-0007 · 设计 §L2）。
+        summary_wake: **唤醒本体**的框架载荷（docs/design/story-authority.md §6.2）。
             非空 ⇒ 本次 run 处于**汇总模式**：工具集按策略收窄（只给读 + 汇报类，
             「写盘 / 执行 / 派发 / 建 Story」一律拿不到），因为唤醒本体是
             **有结果要处理**，不是**有活要干**。
@@ -622,7 +622,7 @@ async def agent_loop(
     if session_id:
         registry.set_session_id(session_id)
 
-    # ── 汇总模式工具集收窄（卡片 TASK-0007 · 设计 §L2）───────────────────
+    # ── 汇总模式工具集收窄（docs/design/story-authority.md §6.2）───────────────────
     # 「唤醒本体 = 收敛信息，不是派发动作」⇒ 唤醒那一刻把工具集收窄：
     # 不给 write_file / terminal / 派发类 / Story 创建，只给读 + 汇报类。
     # 🔴 **不是叫它别做，而是让它做不了** —— 收窄是结构性的，不依赖提示词自觉。
@@ -955,7 +955,7 @@ async def agent_loop(
                     else:
                         # 全可选参数工具，{} 是合法调用 → 正常执行
                         empty_input_strikes[tc_name] = 0
-                        # 🔴 收窄的工具**不上报**（卡片 TASK-0007）：``tool_called`` 会向
+                        # 🔴 收窄的工具**不上报**（docs/design/story-authority.md §6.2）：``tool_called`` 会向
                         #    人类播报「正在执行 X」，而 X 不会执行 —— 那是不实播报。
                         #    无策略时 ``allows`` 恒 True ⇒ 行为逐字不变。
                         _report_tool = registry.allows(tc_name)

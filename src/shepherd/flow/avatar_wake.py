@@ -625,7 +625,7 @@ def deliver(
       - **一次性 Story**（具现创建 / ``per_run``）→ 归档
       - **循环 Story**（``singleton`` / ``window``）｜**人类创建**｜判不出来 → **不归档**
 
-    ── 回注本体收件箱（C5 · 卡片 TASK-0011）· Handoff ──────────────
+    ── 回注本体收件箱（C5 · docs/design/story-authority.md §八）· Handoff ──────────────
 
     「一次唤醒 → 交付结束」也是**结论回注**的必然触发点（同一条因果链）：
 
@@ -716,7 +716,7 @@ def deliver(
     # 永不抛；判据与执行见 flow/db.py，本模块只补齐「是否循环 Story」这一个输入。
     archived = _auto_archive_delivered_story(story_id)
 
-    # ── 回注本体收件箱（C5 · 卡片 TASK-0011）：**交付即回注，一条都不能漏** ──
+    # ── 回注本体收件箱（C5 · docs/design/story-authority.md §八）：**交付即回注，一条都不能漏** ──
     # 放**最后**（归档已判完 ⇒ 「Story 是否了结」这个结论要素已经确定）。
     # 🔴 三条结束路径（正常 / 挂起 / 失败）都经本函数 ⇒ 这里就是「强制」的落点：
     #    没有任何调用方**有机会**漏掉回注（漏 = 那颗猴毛的经验蒸发）。

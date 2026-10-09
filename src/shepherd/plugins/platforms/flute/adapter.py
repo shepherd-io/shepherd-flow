@@ -126,7 +126,7 @@ _INBOUND_TYPES = (
     "task", "request", "feedback", "reply", "deliver", "done", "query", "answer", "chat",
 )
 
-# ── 接收方两个判据，**必须拆开**（TASK-0008）──────────────────────
+# ── 接收方两个判据，**必须拆开**（docs/contracts/a2a-contract.md §四之二）──────────────────────
 # 事故：`answer`（某智能体 B 对 query 的答复）在收件方日志/上下文里**整个消失** ——
 # 原因是把「是否回话」当成了「是否进上下文」的唯一判据，一斧子砍掉了后者。
 #
@@ -197,7 +197,7 @@ def _json_types(types) -> str:
     return _json.dumps(sorted(str(t) for t in types), ensure_ascii=False)
 
 
-# ── 入站收据 · Inbound receipt（2026-09-20 · 卡片 TASK-0003）──────────────
+# ── 入站收据 · Inbound receipt（2026-09-20 · docs/contracts/a2a-contract.md §四之二）──────────────
 # 铁律：**出站失败要响，入站不处理也必须响。**
 # 牧笛服务端的 `pump_messages: sent #N (qsize=0)` 只能证明「消息写进了 WS 帧」，
 # **不能**证明收件方处理了。此前 `chat`/`answer` 走到路由闸门就 `continue`，
@@ -982,13 +982,13 @@ class FluteAdapter(PlatformAdapter):
                 # v4.1（第二批）：入站类型白名单 —— request 提出需求；deliver 是 done
                 # 的新名字（迁移期两者等价，同一处理）。未知类型**不再静默丢弃**：
                 # 记日志后忽略（P0.5 探测结论：静默丢弃会让发送方看到 201 却无反应）。
-                # TASK-0008：上面这条 v2.0 注释里的「chat/answer → silent」是本次事故的
+                # docs/contracts/a2a-contract.md §四之二：上面这条 v2.0 注释里的「chat/answer → silent」是本次事故的
                 # 源头措辞 —— 它把「不回话」写成了「不处理」。**判据已拆开**，见模块顶部
                 # `_CONTEXT_TYPES` / `_SILENT_TYPES`：answer/chat 照样进上下文，只是不回话。
                 msg_type = data.get("type", data.get("msg_type", "chat"))
                 self._last_inbound_type = msg_type
 
-                # 📮 入站收据（TASK-0003）：**先留痕，再决定路由** —— 未知类型、
+                # 📮 入站收据（docs/contracts/a2a-contract.md §四之二）：**先留痕，再决定路由** —— 未知类型、
                 # 已知类型（含进上下文但不回话的 answer/chat）与正常派发三类都有据可查，
                 # 杜绝「牧笛说 sent、收件方零痕迹」的不可对账状态。
                 note_inbound_receipt(
@@ -1089,7 +1089,7 @@ class FluteAdapter(PlatformAdapter):
                 # are the sender's responsibility — their bridge already forwarded.
                 # Bridging both sides causes duplicate notifications in Feishu.
 
-                # TASK-0008：判据拆开 —— 「进上下文」与「回话」不是同一件事。
+                # docs/contracts/a2a-contract.md §四之二：判据拆开 —— 「进上下文」与「回话」不是同一件事。
                 #  判据 A（进上下文）：已知入站类型**一律**交给智能体阅读，含 answer/chat。
                 #    ⚠️ 不得再用「不触发 Agent 路由」当作「不进上下文」的理由 ——
                 #    那正是本次事故（某智能体 B 的 answer 在收件方整个消失）。

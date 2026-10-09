@@ -1,6 +1,6 @@
 """回注收件箱 · Handoff inbox —— 分身结束 ⇒ 结论**强制回注本体**（带话题锚点）.
 
-卡片 · Card: ``TASK-0011``（分身 ↔ 本体的「主体 / 署名」分离与接续）
+Card: ``docs/design/story-authority.md §八``（分身 ↔ 本体的「主体 / 署名」分离与接续）
 
 ## 一、为什么需要这个模块（用户裁定）· Why
 
@@ -51,7 +51,7 @@
 但必须 ERROR + 不静默 —— 结论丢了是**可发现的缺失**。
 
 Design: ``design-host-avatar-identity-v2.0``（本体身份与号数 · §二/§四）
-        卡片 ``TASK-0011``（本模块）· ``TASK-0019``（署名）· ``TASK-0015``（回落）
+        ``docs/design/story-authority.md §八``（本模块）· ``docs/design/gateway.md §8.1``（署名）· ``docs/design/gateway.md §8.2``（回落）
 """
 
 from __future__ import annotations
@@ -848,7 +848,7 @@ def continuation_target(
       ① ``story_id``        ⇒ 回到该脉络（Story）继续推 —— 接续（续推 / 落卡）
       ② ``conversation_id`` ⇒ 回到原跨体系会话（笛子）—— 接续
       ③ 都没有              ⇒ 落**本 profile 的人类 home channel** —— 汇报
-         （与 ``TASK-0015`` 同一去向：人类必须看得到，不原地跳过）
+         （与 ``docs/design/gateway.md §8.2`` 同一去向：人类必须看得到，不原地跳过）
 
     Returns:
         ``{"kind": "story"|"conversation"|"home"|"none", "target": …, "reason": …}``。

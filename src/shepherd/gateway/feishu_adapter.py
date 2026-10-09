@@ -1011,7 +1011,7 @@ class FeishuAdapter(PlatformAdapter):
 
         # ⚠️ 不要用 resp.raise_for_status()：非 2xx 时 httpx 的异常串里**只有**
         # "Client error '400 Bad Request' for url …"，飞书返回的 code/msg 全被丢掉，
-        # 投递失败无法归因（2026-09-20 事故 TASK-0003：日志只留下 400 的 URL，
+        # 投递失败无法归因（2026-09-20 事故 docs/contracts/a2a-contract.md §四之二：日志只留下 400 的 URL，
         # 真实原因是 code=230001 invalid receive_id，查了两轮才定位）。
         # 这里把**响应体原文**带进 error，代价是错误串长一点，收益是可归因。
         # 注意：飞书 API 级错误（如 post 内容非法）是 HTTP 200 + code != 0 ⇒ 仍走
