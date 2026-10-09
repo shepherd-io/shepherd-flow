@@ -1,6 +1,6 @@
 """静态扫描：函数内「调用在前、局部赋值在后」的模块级名遮蔽 ⇒ UnboundLocalError 预检。
 
-事故（卡片 TASK-0012 · 问题 1）：``core.py`` 的 ``_process_for_profile()`` 里
+事故（docs/design/flute-adapter.md · 问题 1）：``core.py`` 的 ``_process_for_profile()`` 里
 先调用模块级函数 ``_flute_conv_id(msg, orig)``（第 2096 行），后在同一函数里
 写了 ``_flute_conv_id = ...``（第 2115 行）。Python 的作用域规则是**整个函数**
 为单位 ⇒ 第 2096 行的名字解析到**局部变量**（尚未赋值）⇒

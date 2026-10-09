@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 修复前/后 A/B 对照（卡片 TASK-0012 · 两处回归）
+# 修复前/后 A/B 对照（docs/design/flute-adapter.md · 两处回归）
 #
 # 用**真代码 + 真飞书适配器**跑同一组输入：
 #   A（修复前 = HEAD c1cb5b8 的 core.py）

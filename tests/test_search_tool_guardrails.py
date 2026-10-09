@@ -1,6 +1,6 @@
 """search_files 搜索护栏回归测试 · Search-tool guardrail regression tests.
 
-任务 · task: TASK-0017（S1–S4 搜索工具重构，对齐 Hermes）
+任务 · task: 搜索工具重构（S1–S4，对齐 Hermes）
 设计 · design: 设计文档「项目路径与搜索工具重构」· design spec (project paths & search)
 
 事故背景 · Incident（2026-09-16 18:33:57 全机 OOM）：

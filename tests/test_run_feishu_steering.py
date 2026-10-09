@@ -1,7 +1,7 @@
 """网关侧 steering（A 档排队感知回执 + B 档 steer 槽）· gateway-side steering.
 
 设计文档：docs/design/message-reliability.md（Steering — 忙碌时可注入）
-卡片 TASK-0009（A＋B 档；C 档 interrupt 另开卡）
+docs/design/message-reliability.md §七（A＋B 档；C 档 interrupt 另开卡）
 
 覆盖验收标准：
 - **A 档**：worker 忙碌时**立即回执**，带当前任务状态（elapsed / iteration / tool）
@@ -57,7 +57,7 @@ _FUNCS = [
     "_take_pending_steer",
     "_steer_provider",
     "_task_progress_hook",
-    # 硬超时卡（TASK-0005）：进度钩子/开工现在会刷新进展时钟 ⇒ 契约变更，
+    # 硬超时卡（docs/design/gateway.md §六）：进度钩子/开工现在会刷新进展时钟 ⇒ 契约变更，
     # 真实现必须同批提进命名空间（否则 `_task_progress_hook` 里 NameError）。
     "_mark_progress",
     "_busy_status_text",
@@ -65,7 +65,7 @@ _FUNCS = [
     "_steerable_reason",
     "_submit_msg",
     "_msg_worker_loop",
-    # interrupt C 档（卡片 TASK-0002）：`_submit_msg` 的显式中断闸门依赖它们，
+    # interrupt C 档（docs/design/message-reliability.md §十二）：`_submit_msg` 的显式中断闸门依赖它们，
     # 不提进命名空间就会 NameError（行为断言见 tests/test_run_feishu_interrupt.py）。
     "_interrupt_reason",
     "_interrupt_audit",
@@ -147,7 +147,7 @@ def _build_ns(*, ack=None, start_worker=None) -> dict:
             "started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": "", "tools": 0,
         },
         "_WORKER_BUSY": False,
-        # 硬超时卡（TASK-0005）：`_task_progress_hook` / `_begin_task_state` 现在
+        # 硬超时卡（docs/design/gateway.md §六）：`_task_progress_hook` / `_begin_task_state` 现在
         # 还会刷新进展时钟（卡死判定的证据）—— 契约变更，随源码一起提进命名空间。
         "_LAST_PROGRESS_AT": 0.0,
         # interrupt C 档的模块级状态（真源码里由模块加载时初始化）
@@ -433,7 +433,7 @@ class TestSlotLifecycle:
         ns = _build_ns()
         ns["_task_progress_hook"]({"iteration": 2, "max_turns": 10, "tool": "grep"})
         assert ns["_TASK_STATE"]["iteration"] == 0, "空闲时 loop 进度不该写状态"
-        # 硬超时卡（TASK-0005）契约变更：工具计数同样**只在忙碌时**累加
+        # 硬超时卡（docs/design/gateway.md §六）契约变更：工具计数同样**只在忙碌时**累加
         assert ns["_TASK_STATE"]["tools"] == 0
 
         ns["_WORKER_BUSY"] = True
@@ -443,7 +443,7 @@ class TestSlotLifecycle:
             "iteration": 2,
             "max_turns": 10,
             "tool": "grep",
-            # 契约变更（TASK-0005）：一次带工具名的上报 = 一次工具执行
+            # 契约变更（docs/design/gateway.md §六）：一次带工具名的上报 = 一次工具执行
             # （硬超时框架事件的「关键事实：N 轮 / M 次工具」靠它）
             "tools": 1,
         }
@@ -558,7 +558,7 @@ class TestWiringContract:
         assert "_set_progress_hook(_task_progress_hook)" in SOURCE
 
     def test_interrupt_stays_explicit_only(self):
-        """C 档已落地（卡片 TASK-0002）：interrupt 只由显式意图触发 ——
+        """C 档已落地（docs/design/message-reliability.md §十二）：interrupt 只由显式意图触发 ——
 
         「默认打断」不存在：登记请求只有一处（`_submit_msg` 的显式闸门内），
         普通文本仍走 steer（判定与边界断言见 tests/test_run_feishu_interrupt.py）。

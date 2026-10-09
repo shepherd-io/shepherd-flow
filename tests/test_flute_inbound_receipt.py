@@ -1,10 +1,10 @@
-"""牧笛入站收据 + 判据拆开（卡片 TASK-0003 收据 · TASK-0008 判据）· Flute inbound.
+"""牧笛入站收据 + 判据拆开（docs/contracts/a2a-contract.md §四之二 收据 · 判据）· Flute inbound.
 
-**事故 1（TASK-0003）**：某智能体 B 的 ``answer``（msg_id 4428）在牧笛侧 ``pump_messages: sent #1``、
+**事故 1（docs/contracts/a2a-contract.md §四之二）**：某智能体 B 的 ``answer``（msg_id 4428）在牧笛侧 ``pump_messages: sent #1``、
 某智能体 B 侧 ``[flute] Response sent``，但收件方（牧羊人）日志与审计**双双为零** ——
 「sent」到底落地了还是被丢了，无从对账。
 
-**事故 2（TASK-0008）**：查清「零痕迹」的真因 —— ``_connect_ws`` 的路由闸门把
+**事故 2（docs/contracts/a2a-contract.md §四之二）**：查清「零痕迹」的真因 —— ``_connect_ws`` 的路由闸门把
 「是否要求回话」当成了「是否进上下文」：
 
     if msg_type not in _AGENT_TYPES:   # ← answer/chat 既不走路由、也**不进上下文**
@@ -228,7 +228,7 @@ async def test_query_still_carries_story_for_reply(monkeypatch):
     assert adapter._story_id_by_sender == {}  # query 不在 _STORY_CARRYING_TYPES
 
 
-# ── 收据（TASK-0003 不回退）──────────────────────────────────────────
+# ── 收据（docs/contracts/a2a-contract.md §四之二 不回退）──────────────────────────────────────────
 
 
 async def test_receipts_are_still_written_for_every_known_type(monkeypatch, capsys):

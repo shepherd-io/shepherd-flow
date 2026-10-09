@@ -1,4 +1,4 @@
-"""通道归属投递测试（卡片 TASK-0003 · 问题 2）· Channel-scoped delivery.
+"""通道归属投递测试（docs/contracts/a2a-contract.md §四之二 · 问题 2）· Channel-scoped delivery.
 
 **事故**：牧笛会话（``chat_id = dm:shepherd:muyangren:shepherd:agent-b``）里
 Agent 的回复被 ``GatewayCore`` 用**飞书适配器**投递 —— 飞书发送 API 拿这个

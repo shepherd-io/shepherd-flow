@@ -121,7 +121,7 @@ class TestExtraction:
 
     def test_identifiers_urls_tables_commands(self):
         text = (
-            "需求 story-abc12345 与任务 TASK-9998 都已登记，\n"
+            "需求 story-abc12345 与任务 t_abc123 都已登记，\n"
             "详见 https://example.com/a/b 。\n"
             "```bash\n$ pytest tests/ -q\n```\n"
             "查了 `SELECT id FROM flow_stories` 一行。\n"
@@ -129,7 +129,7 @@ class TestExtraction:
         kinds = {r.kind for r in extract_references(text)}
         assert {KIND_STORY, KIND_TASK, KIND_URL, KIND_COMMAND, "table"} <= kinds
         values = [r.value for r in extract_references(text)]
-        assert "story-abc12345" in values and "TASK-9998" in values
+        assert "story-abc12345" in values and "t_abc123" in values
         assert "flow_stories" in values
 
     def test_negative_corpora_yield_no_reference(self):
@@ -177,11 +177,11 @@ class TestVerdicts:
         assert [v.state for v in verdicts] == [RefState.UNVERIFIABLE] * 2
 
     def test_story_and_task_resolution(self, tmp_path):
-        resolver = _resolver_with(tmp_path, flow_ids=["story-abc12345"], task_ids=["TASK-9998"])
+        resolver = _resolver_with(tmp_path, flow_ids=["story-abc12345"], task_ids=["t_abc123"])
         assert resolver.resolve(Reference(KIND_STORY, "story-abc12345")) is True
         assert resolver.resolve(Reference(KIND_STORY, "story-dead0000")) is False
-        assert resolver.resolve(Reference(KIND_TASK, "TASK-9998")) is True
-        assert resolver.resolve(Reference(KIND_TASK, "TASK-9999")) is False
+        assert resolver.resolve(Reference(KIND_TASK, "t_abc123")) is True
+        assert resolver.resolve(Reference(KIND_TASK, "t_abc456")) is False
 
 
 # ── 准入 · Admission ────────────────────────────────────────────────

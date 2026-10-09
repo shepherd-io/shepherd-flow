@@ -1,6 +1,6 @@
 """🏷️ 出站身份前缀「{本体名}·N号」· 验收单测 · Outbound sender identity.
 
-对应看板卡 **TASK-0019** 的 5 条验收标准：
+对应 **docs/design/gateway.md §8.1** 的 5 条验收标准：
 
 1. ⭐ **实测（贴原文）**：分身发一条 ⇒ **开头为 ``牧羊人·N号``**
    —— ``response`` ／ ``post 卡片（framework_event）`` ／ ``tool_progress`` **三种 kind**

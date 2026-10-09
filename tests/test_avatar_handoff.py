@@ -1,4 +1,4 @@
-"""分身 ↔ 本体 · 归属/署名分离 + 强制回注 + 按锚点接续（卡片 ``TASK-0011``）.
+"""分身 ↔ 本体 · 归属/署名分离 + 强制回注 + 按锚点接续（``docs/design/story-authority.md §八``）.
 
 ## 用户裁定（卡上原文要点）
 
@@ -482,7 +482,7 @@ class TestScenarioAThroughRealPipeline:
         """⭐ 场景 A：牧笛入站 → 唤醒分身（真号数 1）→ 结束 ⇒ **本体收到结论**。
 
         同时验证 ③ 的前半：达那条牧笛回包**落到了本体的飞书 home channel**
-        （`TASK-0015` 的回落）且署名在前、正文逐字不变。
+        （`docs/design/gateway.md §8.2` 的回落）且署名在前、正文逐字不变。
         """
         # 脉络锚点：真绑一条 Story 到本会话（生产里由桥接层的 _ensure_story 绑定 ——
         # 唤醒时 ``session_story_id`` 就是这么拿到脉络的）
@@ -889,7 +889,7 @@ class TestHandoffLayerIsToggleable:
         # ① 新增层：一行没有
         assert _rows(env.flow, "SELECT COUNT(*) AS n FROM avatar_handoff")[0]["n"] == 0
 
-        # ② 既有流程：出站身份（卡片 TASK-0019）照旧 —— 与回注层**无关**
+        # ② 既有流程：出站身份（docs/design/gateway.md §8.1）照旧 —— 与回注层**无关**
         assert results[0]["outbound_identity"] == BYLINE
         assert results[0]["outbound_owner"] == HOST, "归属绑定不该被开关影响（它是路由事实）"
 
@@ -1028,7 +1028,7 @@ def test_real_consume_glue_hands_the_conclusion_to_this_host_only(env):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# ④ 接续落点的**回落链**（卡片 TASK-0001 ②）—— 「上线即失效」的修复
+# ④ 接续落点的**回落链**（docs/design/gateway.md §8.2 ②）—— 「上线即失效」的修复
 #
 # 现状（实测原文 · 牧羊人两次核查 18:11:42）::
 #

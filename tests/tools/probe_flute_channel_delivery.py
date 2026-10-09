@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""真链路探针 · 牧笛通道的隐式投递（卡片 TASK-0012 · 问题 2）· Real-chain probe.
+"""真链路探针 · 牧笛通道的隐式投递（docs/design/flute-adapter.md · 问题 2）· Real-chain probe.
 
 **做什么**：拿**真的** ``FeishuAdapter``（本机某 profile 的 app 凭据）+ 真
 ``GatewayCore``，把一条真实形态的牧笛入站帧（**真桥接形状**：

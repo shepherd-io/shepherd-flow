@@ -511,7 +511,7 @@ class TestDispatchClass:
     def test_dispatch_tools_are_classified_as_dispatch(self):
         """调度类工具（名字级投影）在本轮可见、类别为 ``dispatch``。
 
-        ⚠️ 契约变更（P3 · 卡片 TASK-0006）：调度**动作**（``story_flow`` 的
+        ⚠️ 契约变更（P3 · docs/design/tool-system.md §5.2）：调度**动作**（``story_flow`` 的
         advance / complete）现在与执行动作同在一条工具里 ⇒ 名字级只答「可见」，
         逐动作的放行由 :meth:`SM.SummaryPolicy.check_call` 判（见本类下面的用例）。
         """
@@ -545,7 +545,7 @@ class TestDispatchClass:
     def test_the_allowlist_only_names_real_tools(self):
         """守卫：白名单里的名字**必须都是真注册的工具** · Only real tool names.
 
-        🔴 P2.5（卡片 TASK-0016）修复的正是这条：白名单曾写作 ``story_phase``
+        🔴 P2.5（docs/design/story-authority.md §6.3）修复的正是这条：白名单曾写作 ``story_phase``
         （**文件名**），而注册名是 ``story_advance`` / ``story_complete``（§3.4 合并后为 ``story_flow``）⇒
         fail-closed 静默挡住真正该放行的调度工具。字面量与注册表的漂移必须是
         **可断言的失败**，不是「看起来没事」。

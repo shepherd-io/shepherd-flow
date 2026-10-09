@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""真链路探针 · 跨平台回落 home channel（卡片 TASK-0015）· Real-chain probe.
+"""真链路探针 · 跨平台回落 home channel（docs/design/gateway.md §8.2）· Real-chain probe.
 
 **做什么**：拿**真的**配置加载器（``~/.shepherd/profiles/<profile>/profile.yaml`` 的
 ``deployment.home_channel.feishu_chat_id`` —— 单一真源）+ 真 ``FeishuAdapter``，把一条

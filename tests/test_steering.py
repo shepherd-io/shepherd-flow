@@ -2,7 +2,7 @@
 
 设计文档：docs/design/message-reliability.md（Steering — 忙碌时可注入）
 
-覆盖验收标准（行为用例，卡片 TASK-0009）：
+覆盖验收标准（行为用例，docs/design/message-reliability.md §七）：
 1. **注入生效** —— 用户补充挂在**下一轮 tool_result 末尾**（模型下一轮 LLM 调用可见）
 2. **不重放** —— 同一条补充只注入一次；一次性形参 `steer_text` 同理
 3. **多条拼接** —— 连发多条用 ``\\n`` 拼成一条注入（多次注入 = 每轮都能取）

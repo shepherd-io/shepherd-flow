@@ -1,7 +1,7 @@
 """网关侧显式中断（interrupt C 档）· gateway-side explicit interrupt.
 
 设计文档：docs/design/message-reliability.md §十二（中断：显式触发）
-卡片 TASK-0002（C 档）
+docs/design/message-reliability.md §十二（C 档）
 
 覆盖验收标准：
 - **仅显式触发**：``/stop`` ``/cancel`` /「停…」开头 → 中断；**普通文本绝不触发**
@@ -53,7 +53,7 @@ _FUNCS = [
     "_take_pending_steer",
     "_steer_provider",
     "_task_progress_hook",
-    # 硬超时卡（TASK-0005）：进度钩子/开工现在会刷新进展时钟 ⇒ 契约变更，
+    # 硬超时卡（docs/design/gateway.md §六）：进度钩子/开工现在会刷新进展时钟 ⇒ 契约变更，
     # 真实现必须同批提进命名空间（否则 `_task_progress_hook` 里 NameError）。
     "_mark_progress",
     "_busy_status_text",
@@ -137,7 +137,7 @@ def _build_ns(*, ack=None, start_worker=None, audit=None) -> dict:
             "started_at": 0.0, "iteration": 0, "max_turns": 0, "tool": "", "tools": 0,
         },
         "_WORKER_BUSY": False,
-        # 硬超时卡（TASK-0005）：`_task_progress_hook` / `_begin_task_state` 现在
+        # 硬超时卡（docs/design/gateway.md §六）：`_task_progress_hook` / `_begin_task_state` 现在
         # 还会刷新进展时钟（卡死判定的证据）—— 契约变更，随源码一起提进命名空间。
         "_LAST_PROGRESS_AT": 0.0,
         "_MSG_QUEUE": queue.Queue(),

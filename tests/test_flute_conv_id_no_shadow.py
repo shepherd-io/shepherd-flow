@@ -1,4 +1,4 @@
-"""``_flute_conv_id`` 局部遮蔽 ⇒ UnboundLocalError（卡片 TASK-0012 · 问题 1）。
+"""``_flute_conv_id`` 局部遮蔽 ⇒ UnboundLocalError（docs/design/flute-adapter.md · 问题 1）。
 
 **事故**（牧羊人网关 2026-09-20 07:38:37 实测原文）::
 

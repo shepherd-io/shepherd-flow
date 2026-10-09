@@ -1,7 +1,7 @@
 """中断（interrupt C 档）：检查点生效 → 部分结果返回 · Explicit interrupt in the loop.
 
 设计文档：docs/design/message-reliability.md §十二（中断：显式触发）
-卡片 TASK-0002（C 档：Interrupt 硬打断 —— 仅显式 /stop 触发 / loop 加检查点 /
+docs/design/message-reliability.md §十二（C 档：Interrupt 硬打断 —— 仅显式 /stop 触发 / loop 加检查点 /
 部分结果返回 / freshness 窗口）
 
 覆盖验收标准（行为用例）：

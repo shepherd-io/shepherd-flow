@@ -1,4 +1,4 @@
-"""引用注入：人类引用「系统消息」⇒ 才注入模型（卡片 TASK-0020）。
+"""引用注入：人类引用「系统消息」⇒ 才注入模型（docs/design/gateway.md §8.1）。
 
 三条验收对应三组断言：
 
@@ -74,7 +74,7 @@ def _module_funcs(tree: ast.Module) -> dict[str, ast.AST]:
 
 
 def _load(*names: str, extra_ns: dict | None = None) -> dict:
-    """把 run_feishu.py 里的函数/常量提取进同一命名空间（同 TASK-0004 的手法）。"""
+    """把 run_feishu.py 里的函数/常量提取进同一命名空间（同 docs/design/learning-loop.md 的手法）。"""
     body = []
     for name in names:
         node = next(

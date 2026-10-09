@@ -1,4 +1,4 @@
-"""硬超时：进展感知 + 成果不丢弃 + 框架事件形态 · Hard timeout (card TASK-0005).
+"""硬超时：进展感知 + 成果不丢弃 + 框架事件形态 · Hard timeout (docs/design/gateway.md §六).
 
 事故（2026-09-19，PID 2263858 = muyangren 网关）：
 

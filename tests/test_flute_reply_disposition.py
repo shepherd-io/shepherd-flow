@@ -1,4 +1,4 @@
-"""牧笛出站回话判据 · Flute reply disposition（卡片 TASK-0008 · 判据 B）。
+"""牧笛出站回话判据 · Flute reply disposition（docs/contracts/a2a-contract.md §四之二 · 判据 B）。
 
 **事故**：某智能体 B 对牧羊人 `query` 的 `answer` 在收件方**整个消失** —— 收件方把
 「是否要求回话」当成了唯一的判据，连带砍掉了「是否进上下文」。

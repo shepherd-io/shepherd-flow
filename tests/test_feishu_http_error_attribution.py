@@ -1,4 +1,4 @@
-"""飞书投递 HTTP 错误归因测试（卡片 TASK-0003 · 问题 2 的可观测面）.
+"""飞书投递 HTTP 错误归因测试（docs/contracts/a2a-contract.md §四之二 · 问题 2 的可观测面）.
 
 **事故**：牧笛会话的 ``chat_id``（``dm:shepherd:…``）被 ``GatewayCore`` 拿去做
 飞书 ``receive_id``，飞书答 400。日志里只剩

@@ -1,4 +1,4 @@
-"""消息视觉分层落地测试（设计 design-message-visual-tiers-v1.0 · 卡片 TASK-0014）。
+"""消息视觉分层落地测试（设计 design-message-visual-tiers-v1.0 · docs/design/ack-and-status.md §2.8）。
 
 覆盖规范 §四/§五 的四条验收：
 

@@ -1,4 +1,4 @@
-"""工具飞书出站统一走投递层（卡片 ``TASK-0001`` ①）· Tool egress shares the exit.
+"""工具飞书出站统一走投递层（``docs/design/gateway.md §8.1`` ①）· Tool egress shares the exit.
 
 **现状（本卡要修的东西）**：同一次来回产生**两条**消息，出口不同 ——
 

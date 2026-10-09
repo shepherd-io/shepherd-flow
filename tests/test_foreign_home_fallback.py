@@ -1,4 +1,4 @@
-"""跨平台回落 home channel 测试（卡片 TASK-0015）· Cross-platform fallback.
+"""跨平台回落 home channel 测试（docs/design/gateway.md §8.2）· Cross-platform fallback.
 
 **现状（本卡要修的东西）**：400 已修（``630f1da``），判据也对了 —— 但跨平台入站
 （牧笛 → 飞书网关）的答话变成了「**只跳过、不回落**」（某智能体 B 网关 2026-09-20 08:22
@@ -653,7 +653,7 @@ def test_source_mark_for_unknown_platform():
 # 本层只做**加法**：
 #   · 汇报回合内 ＋ ``kind == KIND_RESPONSE``（Agent 的回复正文）⇒ **不改道**（留痕）；
 #   · 框架回执（记忆闸门 / 审查 / 工具进度）⇒ 本来就是给人类的告知，**逐字不变**；
-#   · 非汇报回合 ⇒ 接线前行为**逐字不变**（卡片 TASK-0015 的裁定不变）；
+#   · 非汇报回合 ⇒ 接线前行为**逐字不变**（docs/design/gateway.md §8.2 的裁定不变）；
 #   · 开关 ``flow.summary_mode.block_home_reroute`` 关掉 ⇒ 可**单独摘除**。
 
 from shepherd.flow import summary_mode as SM  # noqa: E402 - 追加段落，与上文同类

@@ -54,7 +54,7 @@ def _fake_run_async(coro, *args, **kwargs):
 
 
 def _delivery_ns(extra: dict | None = None) -> dict:
-    """投递层统一入口命名空间（卡片 TASK-0014）· namespace for ``_deliver_out``.
+    """投递层统一入口命名空间（docs/design/ack-and-status.md §2.8）· namespace for ``_deliver_out``.
 
     出站收口后 ``_send_ack_text`` 不再直调 ``adapter.send_message``，而是经
     ``_deliver_out``（kind ⇒ 形态）。这里把**真实**的 ``_deliver_out`` exec 进

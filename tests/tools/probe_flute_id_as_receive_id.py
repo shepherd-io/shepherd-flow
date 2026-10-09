@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """因果对照探针：**牧笛通道 id 当飞书 receive_id** ⇒ 飞书 400 / code=230001（原文复现）。
 
-用途（卡片 TASK-0012 · 问题 2 的「根因复现」一栏）：
+用途（docs/design/flute-adapter.md · 问题 2 的「根因复现」一栏）：
 把 ``flute:dm:shepherd:muyangren:shepherd:agent-b``（**真牧笛通道 id**，与事故
 日志 07:38:13 / 07:38:24 里那条一字不差）直接喂给**真** ``FeishuAdapter.send_message``，
 把飞书返回的原文打出来 —— 这就是修复前 ``_adapter_owns_channel`` 判成「本层拥有」

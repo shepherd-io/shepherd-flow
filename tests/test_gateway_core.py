@@ -490,7 +490,7 @@ def full_mock_adapter():
     # 与 ``make_msg()`` 保持一致：本文件的消息都声明 platform="feishu"。
     # （原先自报 "mock" 而消息自报 "feishu" —— 两者从不比较时无害，但
     # GatewayCore._adapter_owns_channel 会拿它判「通道归谁投」，自相矛盾的双替身
-    # 会被判成跨平台而跳过投递。见 TASK-0003。）
+    # 会被判成跨平台而跳过投递。见 docs/contracts/a2a-contract.md §四之二。）
     adapter.platform_name.return_value = "feishu"
     adapter.verify_request = AsyncMock(return_value=True)
     adapter.extract_message = AsyncMock(return_value=make_msg())

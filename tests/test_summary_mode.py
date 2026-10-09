@@ -105,7 +105,7 @@ REFUSAL_MARK = "⛔"
 
 #: 汇总回合内**整条工具**都拿不到的那批（**全部动作**都被收窄）
 #:
-#: ⚠️ **契约变更（P3 · 卡片 TASK-0006 · docs/design/tool-system.md §5.2）**：
+#: ⚠️ **契约变更（P3 · docs/design/tool-system.md §5.2）**：
 #:   粒度从「工具名」升级为「**工具 × 动作**」。本清单只列**全部动作**都不可用的工具；
 #:   §3.4 合并出来的 ``story`` / ``story_flow`` 属于「**部分动作可用**」（读 / 调度放行、
 #:   写 / 改状态拒绝）⇒ 工具**可见**，逐次调用由动作级判据决定 —— 见
@@ -560,7 +560,7 @@ class TestToolsetNarrowing:
     def test_defaults_live_in_the_single_source(self):
         """开关 / 阈值默认值只写在 ``DEFAULT_CONFIG``（代码里不得再抄一份）。
 
-        ⚠️ **契约变更（P2.5 · 卡片 TASK-0016）**：新增 ``turn_timeout_seconds``
+        ⚠️ **契约变更（P2.5 · docs/design/story-authority.md §6.3）**：新增 ``turn_timeout_seconds``
         （设计 §L2.7 第 ③ 条「超时可配」）。
 
         ⚠️ **契约变更（Flute-4）**：新增 ``block_home_reroute``（设计 §「被拒不得
