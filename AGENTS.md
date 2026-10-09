@@ -355,6 +355,8 @@ push 前跑红线扫描（扫描未推送范围；检测密钥 / 真实平台 ID
 bash scripts/prepush-redline-check.sh
 ```
 
+门禁的绿必须附**扫描行数 > 0**：输出里的 `扫描行数: N` 为 0 时脚本以退出码 2 报「无待扫内容」（**视为未检查，不是通过**）—— 空扫描的绿是空转的绿。
+
 配置（私有词表、行内豁免）见 [scripts/README.md](scripts/README.md)。
 
 ---
