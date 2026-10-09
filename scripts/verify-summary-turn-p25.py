@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P2.5 验收取证 · 汇总**回合**生命周期（卡片 TASK-0016 · 设计 §L2 / §L2.7）.
+"""P2.5 验收取证 · 汇总**回合**生命周期（docs/design/story-authority.md §6.3）.
 
 跑法（在 shepherd-flow 仓库根）::
 
@@ -54,7 +54,7 @@ WAKE = {
 _OK: list[bool] = []
 _RESULTS: list[tuple[str, bool]] = []
 
-#: **已知先天失败** —— 本卡（TASK-0006）已把这里的 4 项**全部治好** ⇒ 空集。
+#: **已知先天失败** —— docs/design/tool-system.md §5.2 已把这里的 4 项**全部治好** ⇒ 空集。
 #:
 #: 历史：上一卡（story 家族合并）在基线树 ``26467e9`` 上实测 ``30/34``；合并后工作区
 #: ``31/35``，其中 4 项因**名字级白名单**无法表达「一个工具里既有读又有写」而挂
@@ -546,7 +546,7 @@ _new = [lbl for lbl in failed if lbl not in _KNOWN_PREEXISTING]
 print(f"结果 · RESULT: {passed}/{len(_OK)} 项通过"
       + ("  ✅ 全部通过" if not failed else "  ❌ 有未通过项"))
 if _known:
-    print(f"已知**先天**失败（基线树逐字同红 · 非本卡引入 · 恢复归属 TASK-0006）"
+    print(f"已知**先天**失败（基线树逐字同红 · 非本卡引入 · 恢复归属 docs/design/tool-system.md §5.2）"
           f" —— **这是登记，不是完成**：{len(_known)} 项")
     for _lbl in _known:
         print(f"  ⚠️ {_lbl}")

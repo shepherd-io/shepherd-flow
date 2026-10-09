@@ -50,7 +50,7 @@ gateway:
   platform_feishu_pending: "Feishu not connected"
   platform_flute_ready: "Flute OK"
   platform_flute_pending: "Flute handshake pending"
-# ── 非本体消息卡片（P2.6 · 设计 §L2.9）· Non-self message cards ─────────────
+# ── 非本体消息卡片（docs/design/story-authority.md §八）· Non-self message cards ─────────────
 # 🔴 **Non-self only**（avatar / system / another agent）—— messages the host
 #    itself sent must NOT become cards: carding those breaks the very rule
 #    "card = not from the host". The look is "email delivery": three parts,
@@ -74,7 +74,7 @@ card:
   non_self_header_report: "📊 Avatar report · {by}"
   non_self_kind_report: "Avatar report (a conclusion reported back by an executor the host dispatched)"
   non_self_boundary_report: "This is the report for this handoff — the host's follow-up reply lives in this card's thread."
-# ── Tool-call digest (P2.7, design §8 addendum) ───────────────────────────
+# ── Tool-call digest (docs/design/story-authority.md §八) ───────────────────────────
 # 🔴 A topic reply must NOT be the conclusion alone => append the tool-call
 #    digest next to the conclusion. Reason: without the process a human cannot
 #    judge how trustworthy the conclusion is (reading source / querying a DB).
@@ -100,19 +100,19 @@ tool:
   called: "{label}: {arg}"               # normal tools: no hourglass
   called_approval: "⏳ {label}: {arg}"   # approval tools: hourglass prefix (plain label)
   done: "✅ {label}: {arg}{result}"
-  # Summary-mode narrowing (card TASK-0007, design L2): host wake-up => summarise only.
+  # Summary-mode narrowing (docs/design/story-authority.md §6.2): host wake-up => summarise only.
   # A narrowed-away tool must say so on the spot (a silent refusal makes the model
   # believe it succeeded - the worst class of failure): why, which class of action,
   # and what IS available this turn, so the model reroutes instead of retrying.
   summary_mode_denied: "⛔ Summary mode - summarise only, do not execute: `{tool}` is a {category} action and is not in this turn's toolset. Switch to: consolidate the result / report to the user / decide the next step. Available this turn: {available}"
-  # Summarise turn, dispatch class (P2.5, design L2 extra rule / L2.7):
+  # Summarise turn, dispatch class (docs/design/story-authority.md §6.3):
   # "dispatch is allowed" only holds when bound to an EXISTING Story you own, so
   # these three spell out that premise (a blanket "tool unavailable" would just
   # make the model retry the same call).
   summary_turn_dispatch_unbound: "⛔ Summarise turn - `{tool}` is a dispatch action with no Story bound: pass `story_id` pointing at an EXISTING Story you own. Dispatching without one = opening a new Story / conversation, which is exactly what this turn blocks."
   summary_turn_dispatch_unknown_story: "⛔ Summarise turn - the `story_id` bound to `{tool}` does not exist. Dispatch may only target an EXISTING Story: check `story(action='list')` for the ones you own first."
   summary_turn_dispatch_not_owner: "⛔ Summarise turn - the Story `{tool}` tried to dispatch on is not yours (dispatch rights follow ownership). Use a Story you own, or switch to reporting / deciding the next step."
-  # Outbound boundary (design: outbound boundary - split by DESTINATION CHANNEL, not
+  # Outbound boundary (docs/design/story-authority.md §6.2: outbound boundary - split by DESTINATION CHANNEL, not
   # by tool name): the same `send_message` is allowed towards a HUMAN and refused
   # towards ANOTHER AGENT (including `chat`). Both texts must name the destination
   # to use instead, otherwise the model just retries the same target.
@@ -130,7 +130,7 @@ tool:
     send_message: "send_message"
     clarify: "clarify"
     text_to_speech: "text_to_speech"
-    # the skill tool (one tool, five actions · §3.4 merge) · 技能工具（单工具五动作）
+    # the skill tool (one tool, five actions · docs/design/tool-system.md §3.4 merge) · 技能工具（单工具五动作）
     skill: "skill"
     fact_store: "fact_store"
     fact_feedback: "fact_feedback"
@@ -141,7 +141,7 @@ tool:
     # never wired into the registry and the tables stay empty, yet skills and
     # the perception layer kept injecting kanban as an existing capability.
     # Task dispatch goes through Story → Task → Flute. No placeholders kept.
-    # story family (§3.4 merge · 12 per-verb tools → 5): story / story_flow are
+    # story family (docs/design/tool-system.md §3.4 merge · 12 per-verb tools → 5): story / story_flow are
     # the two merged tools; story_delete / story_archive / story_approval stay
     # independent (approval granularity). The old nine names are NOT registered.
     story: "story"
@@ -164,13 +164,13 @@ tool:
     project_create: "create project"
     project_list: "projects"
   action:
-    # story family (§3.4 merge): one tool per concept, sub-templates keyed by
+    # story family (docs/design/tool-system.md §3.4 merge): one tool per concept, sub-templates keyed by
     # args["action"] · 单工具多动作（按 args[action] 分支）
     story:
       create: "create {title}"
       list: "list stories ({status:all}{verbose:})"
       # ↑ placeholder with default + adjacent-placeholder fragment group
-      #   (design §2.8.3 tool-row discriminability): see tool.arg_label below.
+      #   (docs/design/ack-and-status.md §2.8.3 tool-row discriminability): see tool.arg_label below.
       view: "view {story_id}"
       bind: "bind {story_id}"
       flow_bind: "bind flow {flow}"
@@ -224,7 +224,7 @@ tool:
       wait: "wait {proc_id}"
       kill: "force-close {proc_id}"
   arg_list_count: "{n} items"            # list arg summary · list 参数摘要
-  # Semantic words for argument values (design §2.8.3): humans read intent,
+  # Semantic words for argument values (docs/design/ack-and-status.md §2.8.3): humans read intent,
   # not field names. **Empty label = that value IS the default ⇒ not shown**
   # (verbose=false renders exactly like omitting it).
   arg_label:
@@ -270,7 +270,7 @@ commands:
   home_channel_set: "✅ Home Channel set\n`{chat_id}`"
   tools_on: "🔊 Tool progress shown"
   tools_off: "🔇 Tool progress hidden"
-  # /storm · conversation storm fuse (design §L2.5 backstop): never auto-expires ⇒ manual release
+  # /storm · conversation storm fuse (docs/design/story-authority.md §十 backstop): never auto-expires ⇒ manual release
   storm_status_empty: "✅ No pair is currently fused"
   storm_status_header: "⛔ Fused pairs (messages for these pairs are not processed):"
   storm_status_line: "- {pair} ({count} new conversations in window / threshold {threshold} @ {window}s)"
@@ -385,7 +385,7 @@ story:
   advance_rejected: "❌ Story {story_id}: advance rejected — {reason} (framework event)\n· Key fact: nothing changed, the current phase stays put\n· ⚠️ Focus unchanged (this session still follows this requirement)\n· You can: fix the conditions and retry `story_flow(action='advance')` ／ reply \"archive\" to undo"
   advance_all_done: "📋 Story {story_id}: all phases completed (framework event)\n· Key fact: every Phase is done\n· ⚠️ Focus unchanged (this session still follows this requirement)\n· You can: call `story_flow(action='complete')` to finish ／ reply \"archive\" to undo"
   completed: "✅ Story {story_id} completed (framework event)\n· Key fact: terminal status done (≠ archived — focus kept, can amend/review)\n· ⚠️ Focus kept (this session still follows this requirement)\n· You can: amend/review ／ reply \"archive\" to end the topic"
-  # ── Persistent tools the model invokes ⇒ framework events (design §二 source ②) ──
+  # ── Persistent tools the model invokes ⇒ framework events (docs/design/ack-and-status.md §2.8 source ②) ──
   # Criterion: did this call change the system's persistent state? Yes ⇒ event
   # (post+md, high salience); no (failure/rejection/unchanged) ⇒ fall back to the
   # lightweight tool-progress line.
@@ -533,7 +533,7 @@ inject:
   review_item_stale: "- {count} conclusion(s) flagged stale: when a related topic comes up, trust the current state instead of the old conclusion."
   review_item_suggestion: "- Suggestion: {text}"
   review_insight_footer: "The above are conclusions produced by the learning review (source {source}); they are NOT this turn's user request - consult them only when relevant."
-  # Summary mode (card TASK-0007, design L2): host wake-up => summarise only, do not execute.
+  # Summary mode (docs/design/story-authority.md §6.2): host wake-up => summarise only, do not execute.
   # The two halves toggle independently: this block is the soft half (inform); toolset
   # narrowing is the hard half (cannot do it). This block only describes the turn - it
   # grants nothing and does not change where this inbound came from (not the user).

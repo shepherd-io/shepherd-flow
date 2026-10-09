@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P2 验收取证 · 汇总模式 + 工具集收窄（卡片 TASK-0007 · 设计 §L2）.
+"""P2 验收取证 · 汇总模式 + 工具集收窄（docs/design/story-authority.md §6.2）.
 
 跑法（在 shepherd-flow 仓库根）::
 

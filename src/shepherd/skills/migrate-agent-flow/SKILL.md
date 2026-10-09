@@ -58,7 +58,7 @@ compatibility: "Requires shepherd CLI + systemd user services + access to source
   - 平台技能（lark-* 等）→ 不复制，用 Shepherd 等价技能替代
 
 ### Step 2: 资产迁移 · 灌入新家
-- **动作**：① persona/记忆 → soul.md + memory.db（curator 格式，逐段保留 MEMORY.md）② 自研技能 → profile skills/ ③ 工作文档 → Obsidian/知识库归档 ④ cron 逐个注册到接班人 profile（若原宿主是调度者）⑤ .env 凭据 → profile.env（权限 600）
+- **动作**：① persona/记忆 → soul.md + memory.db（curator 格式，逐段保留 MEMORY.md）② 自研技能 → profile skills/ ③ 工作文档 → 知识库归档 ④ cron 逐个注册到接班人 profile（若原宿主是调度者）⑤ .env 凭据 → profile.env（权限 600）
 - **输入**：Step 1 清单 + 目标 profile 目录
 - **输出**：新 profile 资产齐全；`shepherd profile validate <id>` 通过
 - **检查点**：记忆条数/技能数/文档数与清单一致；validate 0 error。 ✅

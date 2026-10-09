@@ -46,7 +46,7 @@ gateway:
   platform_feishu_pending: "飞书未连接"
   platform_flute_ready: "牧笛正常"
   platform_flute_pending: "牧笛未握手"
-# ── 非本体消息卡片（P2.6 · 设计 §L2.9）· Non-self message cards ─────────────
+# ── 非本体消息卡片（docs/design/story-authority.md §八）· Non-self message cards ─────────────
 # 🔴 只给**非本体**消息用（分身 / 系统 / 其他智能体）—— 本体自己发的消息
 #    **不得卡片化**：把本体的话也做成卡片，「卡片 = 非本体」这个判据当场失效。
 #    形态是「邮件投递」，三行缺一不可：有来源 / 有标题 / 有边界。
@@ -68,7 +68,7 @@ card:
   non_self_header_report: "📊 分身汇报 · {by}"
   non_self_kind_report: "分身汇报（本体派出的执行体回报的结论）"
   non_self_boundary_report: "这是本次交接的汇报 —— 本体的接续回复见本卡片的话题。"
-# ── 工具调用摘要（P2.7 · 设计 §八 补正）· Tool-call digest ─────────────────
+# ── 工具调用摘要（docs/design/story-authority.md §八）· Tool-call digest ─────────────────
 # 🔴 **话题回复不得只有最后结论** ⇒ 追加「工具调用摘要」＋ 结论。
 #    理由：人类若不看过程，**无法判断结论的可信度**（尤其实读源码 / 实查库）。
 #    形态：精简列表（工具名 ＋ 一句话做了什么）⇒ **不贴原始输出**。
@@ -93,17 +93,17 @@ tool:
   called: "{label}: {arg}"               # 普通工具：无 ⏳ · normal tools: no hourglass
   called_approval: "⏳ {label}: {arg}"   # 审批工具：⏳ 前缀（label 用无图标版 label_plain）
   done: "✅ {label}: {arg}{result}"
-  # 汇总模式收窄（卡片 TASK-0007 · 设计 §L2）：唤醒本体 ⇒ 只总结、不执行。
+  # 汇总模式收窄（docs/design/story-authority.md §6.2）：唤醒本体 ⇒ 只总结、不执行。
   # 🔴 被收窄的工具必须**当场说清**（静默拒绝 = 模型以为做成了，那是最坏的一类失败）：
   #    给出①为什么 ②这条属于哪类动作 ③本轮能用什么 ⇒ 模型当轮改道，而不是反复重试。
   summary_mode_denied: "⛔ 汇总模式 —— 只总结、不执行：`{tool}` 属于「{category}」类动作，本轮的可用工具里没有它。请改为：收敛结果 / 向用户汇报 / 决策下一步。本轮可用：{available}"
-  # 汇总回合 · 调度类（P2.5 · 设计 §L2 附加约束 / §L2.7）：
+  # 汇总回合 · 调度类（docs/design/story-authority.md §6.3）：
   #   「✅ 允调度类」的前提是**绑定已有的、自己拥有的 Story** ⇒ 这三条把这个前提
   #   说清楚（不分青红皂白地说「工具不可用」会让模型反复重试同一条）。
   summary_turn_dispatch_unbound: "⛔ 汇总回合 —— `{tool}` 是调度类动作，但没绑 Story：必须带 `story_id`，指向**已有的、自己拥有的** Story。不带 = 借机开新 Story / 新会话，正是本轮要拦住的事。"
   summary_turn_dispatch_unknown_story: "⛔ 汇总回合 —— `{tool}` 绑的 `story_id` 查无此 Story。调度只能指向**已有的** Story：先看清自己拥有哪几条，再派活。"
   summary_turn_dispatch_not_owner: "⛔ 汇总回合 —— `{tool}` 想调的 Story 不是你拥有的（派发权只随所有权）。换成你自己拥有的 Story，或改为向用户汇报 / 决策下一步。"
-  # 对外发送的边界（设计 §「对外发送的边界」· 按**目标通道**分，不按工具名）：
+  # 对外发送的边界（docs/design/story-authority.md §6.2「对外发送的边界」· 按**目标通道**分，不按工具名）：
   #   同一个 `send_message` ⇒ 目标是**人类**放行、目标是**其他智能体**拒（含 chat）。
   #   两条文案都要**一次说清**「改发哪儿」（否则模型只会反复试同一串目标）。
   summary_turn_outbound_peer: "⛔ 汇总回合 —— `{tool}` 的目标是**其他智能体**：本体在这一轮**只面向人类汇报**，不得与其它智能体通信（含 `chat` 这类不参与状态机的通知）。要汇报 ⇒ 发往 `origin` / `home` / `feishu:<chat_id>`。"
@@ -120,7 +120,7 @@ tool:
     send_message: "发信"
     clarify: "追问"
     text_to_speech: "朗读"
-    # 技能工具（单工具五动作 · §3.4 合并）· the skill tool (one tool, five actions)
+    # 技能工具（单工具五动作 · docs/design/tool-system.md §3.4 合并）· the skill tool (one tool, five actions)
     skill: "技能"
     fact_store: "事实"
     fact_feedback: "反馈"
@@ -130,7 +130,7 @@ tool:
     # 看板工具文案已移除：该能力已废弃 —— 工具从未接进注册表、数据表恒空，
     # 却持续经技能层与感知层被当成既有能力注入模型（僵尸层）。
     # 任务分派走 Story → Task → 牧笛。不保留占位文案。
-    # story 家族（§3.4 合并 · 12 个逐动词工具 → 5 个）：story / story_flow 两个
+    # story 家族（docs/design/tool-system.md §3.4 合并 · 12 个逐动词工具 → 5 个）：story / story_flow 两个
     # 合并式工具 + 三个审批类（story_delete / story_archive / story_approval）独立。
     # 旧 9 个逐动词工具名**不再登记**（模型侧看不到 —— 不留别名）。
     story: "需求"
@@ -153,11 +153,11 @@ tool:
     project_create: "建项目"
     project_list: "项目"
   action:
-    # story 家族（§3.4 合并）：单工具多动作，二级模板按 args["action"] 分支。
+    # story 家族（docs/design/tool-system.md §3.4 合并）：单工具多动作，二级模板按 args["action"] 分支。
     story:                            # 单工具多动作（按 args[action] 分支）· multi-action tool
       create: "创建 {title}"
       list: "查看列表（{status:所有}{verbose:}）"
-      # ↑ 带默认值的占位符 + 相邻占位符片段组（设计 §2.8.3 工具行的可判别性）：
+      # ↑ 带默认值的占位符 + 相邻占位符片段组（docs/design/ack-and-status.md §2.8.3 工具行的可判别性）：
       #   {status:所有} ⇒ 缺参/空值取「所有」（**不**回落成零信息文本）；
       #   相邻占位符按「 · 」连接、空片段丢弃 ⇒
       #     查看列表（open）／查看列表（in_progress）／查看列表（open · 含完整标题）
@@ -215,7 +215,7 @@ tool:
       wait: "等待执行 {proc_id}"
       kill: "强制关闭 {proc_id}"
   arg_list_count: "{n} 项"                # list 参数摘要 · list arg summary
-  # 参数取值的语义词 · semantic words for argument values (设计 §2.8.3):
+  # 参数取值的语义词 · semantic words for argument values (docs/design/ack-and-status.md §2.8.3):
   # 人类读的是意图，不是字段名 ⇒ 技术值先查这张表，未登记才按原值显示。
   # **空标签 = 该取值即默认值 ⇒ 不显示**（verbose=false 与不传同形）。
   arg_label:
@@ -261,7 +261,7 @@ commands:
   home_channel_set: "✅ Home Channel 已设置\n`{chat_id}`"
   tools_on: "🔊 工具调用进度已开启"
   tools_off: "🔇 工具调用进度已关闭"
-  # /storm · 会话风暴熔断（P0 · 设计 §L2.5 兜底）：熔断不自动过期 ⇒ 人工解除
+  # /storm · 会话风暴熔断（docs/design/story-authority.md §十 兜底）：熔断不自动过期 ⇒ 人工解除
   storm_status_empty: "✅ 当前没有熔断中的配对"
   storm_status_header: "⛔ 当前处于熔断的配对（已停止处理这一对的消息）："
   storm_status_line: "- {pair}（窗口内触发 {count} 个新会话 / 阈值 {threshold} @ {window} 秒）"
@@ -379,7 +379,7 @@ story:
   advance_rejected: "❌ 需求 {story_id}：推进被拒 —— {reason}（框架事件）\n· 关键事实：状态未变更，当前阶段原地不动\n· ⚠️ 焦点未变（本会话仍聚焦此需求）\n· 你可以：补齐未完成项与进度日志后重试推进 ／ 回复「归档」即撤销"
   advance_all_done: "📋 需求 {story_id}：所有阶段已完成（框架事件）\n· 关键事实：全部 Phase 已完成\n· ⚠️ 焦点未变（本会话仍聚焦此需求）\n· 你可以：让我收尾这条需求 ／ 回复「归档」即撤销"
   completed: "✅ 需求 {story_id} 已完成（框架事件）\n· 关键事实：终态（≠ 归档 —— 焦点保持，可补充/复盘）\n· ⚠️ 焦点保持（本会话仍聚焦此需求）\n· 你可以：继续补充/复盘 ／ 回复「归档」即终结话题"
-  # ── 模型主动调用的持久化工具 ⇒ 框架事件（设计 §二「两个来源」之②）───────────
+  # ── 模型主动调用的持久化工具 ⇒ 框架事件（docs/design/ack-and-status.md §2.8「两个来源」之②）───────────
   # 判据：「这次调用**改变了系统的持久状态**吗？」是 ⇒ 事件（post+md 醒目）；
   #       否（失败/拒绝/未变更）⇒ 回落工具进度灰字（不是事件，不要求回应）
   # 四要素：发生了什么（可辨识）＋ 关键事实 ＋ ⚠️ 影响 ＋ 你可以（含撤销入口）
@@ -529,7 +529,7 @@ inject:
   review_item_stale: "· 有 {count} 条结论被标记过时：遇到相关主题时以现状为准，不要沿用旧结论。"
   review_item_suggestion: "· 建议：{text}"
   review_insight_footer: "以上为复盘产出的结论条目（来源 {source}）；它们不是用户本轮的要求，只在相关时参考。"
-  # 汇总模式（卡片 TASK-0007 · 设计 §L2）：唤醒本体 ⇒ 只总结、不执行。
+  # 汇总模式（docs/design/story-authority.md §6.2）：唤醒本体 ⇒ 只总结、不执行。
   # 🔴 两半各自独立可关：本段是**软约束**（告知），工具集收窄是**硬约束**（做不了）。
   # 🔴 本块只**告知**本轮的性质，不产生任何授权，也不改变本条入站的来源（不是用户发言）。
   summary_mode: "【汇总模式 —— 只总结、不执行】本体被唤醒，是因为「有结果要处理」，不是「有活要干」。本条入站是分身干完活后的结论回注（署名 {by} · 锚点 {anchor}）。本轮只做三件事：① 收敛结果 ② 向用户汇报 ③ 决策下一步。不要下场执行（不写文件、不跑命令、不派发新任务、不建 Story）；要干活就派分身。"

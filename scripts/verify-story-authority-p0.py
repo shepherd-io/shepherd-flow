@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P0 验收取证 · Story 所有者模型 + 跨会话风暴熔断（卡片 TASK-0013）。
+"""P0 验收取证 · Story 所有者模型 + 跨会话风暴熔断（docs/design/story-authority.md §四 / §十）。
 
 跑法（在 shepherd-flow 仓库根）::
 
