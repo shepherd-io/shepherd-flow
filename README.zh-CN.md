@@ -22,7 +22,7 @@ Shepherd（牧羊人）是一个会生长的智能体框架——流程是一等
 - **SelfGuard**：工具层自重启/自修改防护
 - **Story 生命周期**：`done ≠ archived` 语义，显式归档 + 切换前确认
 - **中英双语本地化**：en.yaml / zh.yaml 双基准 + CI 同步校验
-- **多平台网关**：飞书 / CLI / 牧笛（A2A 消息）
+- **多平台网关**：内置飞书 / CLI，另带**牧笛（Flute）A2A 客户端适配器**。牧笛本身是**独立仓里的独立服务**（`shepherd-io/shepherd-flute`），**本安装器不含**——要 A2A 需另行部署（见下节「牧笛（A2A 消息总线）」）。
 
 ## 快速开始
 
@@ -47,6 +47,41 @@ pytest                        # 全量测试
 python -m shepherd.locales check   # 中英双语同步校验
 npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重预检（改动 src/ 时跑）
 ```
+
+**常驻实例**（一台新机器）用仓库自带的九阶段安装器 `scripts/install.sh`：入口、参数与「装完三步」见 [README.md](README.md) 的「一键安装（服务器 / 常驻实例）」一节。**牧笛（A2A）不在该安装器内** —— 跑完收尾时会问一句「是否安装牧笛（A2A 消息总线）？y/N」（默认 N，`--with-flute` / `--skip-flute` 可直答）；要 A2A 见下节「牧笛（A2A 消息总线）」。
+
+## 牧笛（A2A 消息总线）· Flute
+
+牧笛（Flute）是跨框架的 **A2A 消息总线**，**独立仓、独立服务**：服务端在 `shepherd-io/shepherd-flute`，本仓只带**客户端侧**（适配器 `src/shepherd/plugins/platforms/flute/` + 技能 `src/shepherd/skills/shepherd-flute/`）。**本安装器不含牧笛** —— 主通道（飞书 / CLI）不依赖它；要 A2A 必须**另行部署**（见下方安装入口）。
+
+### 安装入口（牧笛仓）
+
+牧笛仓自带安装器，两个**等价**入口（单一真源是仓内 `scripts/install.sh`；对外分发地址指向它的**零逻辑引导件** `dist/bootstrap-install.sh`，参数与退出码透传）：
+
+```bash
+# 入口 A · 引导件（对外分发地址；随 main 走，不需先克隆）
+curl -fsSL https://shepherd-flow.io/flute/install.sh | bash
+
+# 入口 B · 直接用仓内安装器（适合已有检出 / 内网源）
+git clone https://github.com/shepherd-io/shepherd-flute.git && bash shepherd-flute/scripts/install.sh
+```
+
+已经装好框架、只想补装牧笛（或装失败重试）：`bash ~/.shepherd/shepherd-flow/scripts/install.sh flute` —— 与收尾那一问同一份实现，恒不改变框架安装结果。
+
+### 兼容矩阵 · Compatibility
+
+三方版本号互相独立，**不要求同号**。判定「框架能不能配这台牧笛」只看两样：**协议版本**与**框架侧适配器版本**（不看框架产品版本，也不看牧笛服务端源码注释里的改动序号）。
+
+- **协议版本**（跨仓唯一字段；真源 = 牧笛仓 `spec/protocol.yaml` → `protocol.version`）：**`4.6.0`**
+  - 取法（三处同源，任选其一）：牧笛仓一行命令 `python3 protocol_spec.py --version`／`GET /api/v1/protocol` 的 `protocol_version`／握手首帧 `connected.data.protocol_version`（及 `hello.protocol_version`）
+  - 牧笛侧**不另立产品版本号** —— 对外只讲协议版本；服务端源码注释里的 `v4.x` 是**内部改动序号**，不是协议版本，不要拿它判兼容
+- **框架侧适配器版本**（本仓自带；下限来自牧笛仓 `spec/protocol.yaml` → `adapters[]`）：
+  - `hermes` 适配器 ≥ `1.2.0`
+  - `shepherd` 适配器 ≥ `1.3.0`（本仓 `src/shepherd/plugins/platforms/flute/adapter.py` 当前 `1.3.0`，满足）
+  - 逐项核对：牧笛的 `GET /api/v1/diagnose?adapter=<name>&version=<v>` → 缺失类型 + conformance 用例 + 修复项
+- **框架产品版本**：见本仓 `pyproject.toml`；与协议版本无强绑定，**不参与**兼容判定
+- **谁该升级一眼看**：牧笛的 `GET /api/v1/agents` 每条记录带 `protocol.status`（`ok` / `adapter_stale` / `server_stale` / `breaking` / `unnegotiated`）
+- **本机自检**：`doctor` 的 `C5 牧笛` 一行报「未部署 / 端点不可达 / OK」—— 牧笛是**可选组件**，缺它只 WARN、**不 FAIL**
 
 ## 架构
 

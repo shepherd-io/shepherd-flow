@@ -22,7 +22,8 @@ Most agent frameworks treat workflows as code you write once. Shepherd treats th
 - **SelfGuard** — tool-level protection against self-restart / self-modification
 - **Story lifecycle** — task entities with `done ≠ archived` semantics, explicit archiving, and confirm-before-switch focus
 - **i18n** — bilingual (zh/en) locales with CI-verified sync
-- **Multi-platform gateway** — Feishu / CLI / Flute (A2A messaging)
+- **Multi-platform gateway** — Feishu / CLI built in, plus a **Flute (牧笛) A2A client adapter**.
+  Flute itself is a **standalone service in its own repository** (`shepherd-io/shepherd-flute`) — **this installer does not install it**; A2A requires a separate deployment (see the Flute section below).
 
 ## Quickstart
 
@@ -94,6 +95,7 @@ bash ~/.shepherd/shepherd-flow/scripts/install.sh --profile <实例 id> --model 
 - `--dir`：检出落点，默认 `$HOME/.shepherd/shepherd-flow`（显式给的照样尊重）。不传 `--model` 且是非交互调用 ⇒ exit 2（框架没有模型默认值，不替你猜）。
 - **凭据门**：装完检测 `shared.env` 里该实例声明的键名（`profile.yaml` 的 `model.api_key_env`）是否有值 —— 空就**不 enable**（免得网关缺 key 反复退避重启），并打印启用命令；填好值后重跑即自动 enable。`--no-enable` 仍可显式覆盖。
 - 九阶段：`prerequisites → repository → venv → python-deps → config → profile → service → verify → complete`；日志 `$SHEPHERD_HOME/logs/install.log`（落盘前整体脱敏）。退出码 `2` = 用法/环境错，`1` = 安装失败。
+- **可选组件 · 牧笛（A2A 消息总线）**：九阶段跑完（收尾）之后，安装器会问一句 **「是否安装牧笛（A2A 消息总线）？y/N」**（走同一条 fd 3 通道，**默认 N** —— 明确同意才装）；`--with-flute` / `--skip-flute` 是对同一问的直答。牧笛**不在本安装器内**（独立仓的独立服务，见下节「牧笛（A2A 消息总线）」）；它装不成**不影响框架安装** —— 退避退出码与输出独立，并给出一句可重试的命令。非交互（CI / 容器）不提问、不阻塞，只打印一行含安装命令的指引。
 
 装完三步：
 
@@ -102,6 +104,39 @@ bash ~/.shepherd/shepherd-flow/scripts/install.sh --profile <实例 id> --model 
 3. `journalctl --user -u shepherd-listener.service -n 50 --no-pager` 看到 `WS connected` = 起来了
 
 飞书侧需要**新的自建应用**（一个 App 只能被一个网关实例占用；WebSocket 出站长连 ⇒ 不需要公网 IP / 域名 / 证书 / 端口映射）。配置项与实例供给见 `docs/design/configuration.md`。
+
+## 牧笛（A2A 消息总线）· Flute
+
+牧笛（Flute）是跨框架的 **A2A 消息总线**，**独立仓、独立服务**：服务端在 `shepherd-io/shepherd-flute`，本仓只带**客户端侧**（适配器 `src/shepherd/plugins/platforms/flute/` + 技能 `src/shepherd/skills/shepherd-flute/`）。**本安装器不含牧笛** —— 主通道（飞书 / CLI）不依赖它；要 A2A 必须**另行部署**（见下方安装入口）。
+
+### 安装入口（牧笛仓）
+
+牧笛仓自带安装器，两个**等价**入口（单一真源是仓内 `scripts/install.sh`；对外分发地址指向它的**零逻辑引导件** `dist/bootstrap-install.sh`，参数与退出码透传）：
+
+```bash
+# 入口 A · 引导件（对外分发地址；随 main 走，不需先克隆）
+curl -fsSL https://shepherd-flow.io/flute/install.sh | bash
+
+# 入口 B · 直接用仓内安装器（适合已有检出 / 内网源）
+git clone https://github.com/shepherd-io/shepherd-flute.git && bash shepherd-flute/scripts/install.sh
+```
+
+已经装好框架、只想补装牧笛（或装失败重试）：`bash ~/.shepherd/shepherd-flow/scripts/install.sh flute` —— 与收尾那一问同一份实现，恒不改变框架安装结果。
+
+### 兼容矩阵 · Compatibility
+
+三方版本号互相独立，**不要求同号**。判定「框架能不能配这台牧笛」只看两样：**协议版本**与**框架侧适配器版本**（不看框架产品版本，也不看牧笛服务端源码注释里的改动序号）。
+
+- **协议版本**（跨仓唯一字段；真源 = 牧笛仓 `spec/protocol.yaml` → `protocol.version`）：**`4.6.0`**
+  - 取法（三处同源，任选其一）：牧笛仓一行命令 `python3 protocol_spec.py --version`／`GET /api/v1/protocol` 的 `protocol_version`／握手首帧 `connected.data.protocol_version`（及 `hello.protocol_version`）
+  - 牧笛侧**不另立产品版本号** —— 对外只讲协议版本；服务端源码注释里的 `v4.x` 是**内部改动序号**，不是协议版本，不要拿它判兼容
+- **框架侧适配器版本**（本仓自带；下限来自牧笛仓 `spec/protocol.yaml` → `adapters[]`）：
+  - `hermes` 适配器 ≥ `1.2.0`
+  - `shepherd` 适配器 ≥ `1.3.0`（本仓 `src/shepherd/plugins/platforms/flute/adapter.py` 当前 `1.3.0`，满足）
+  - 逐项核对：牧笛的 `GET /api/v1/diagnose?adapter=<name>&version=<v>` → 缺失类型 + conformance 用例 + 修复项
+- **框架产品版本**：见本仓 `pyproject.toml`；与协议版本无强绑定，**不参与**兼容判定
+- **谁该升级一眼看**：牧笛的 `GET /api/v1/agents` 每条记录带 `protocol.status`（`ok` / `adapter_stale` / `server_stale` / `breaking` / `unnegotiated`）
+- **本机自检**：`doctor` 的 `C5 牧笛` 一行报「未部署 / 端点不可达 / OK」—— 牧笛是**可选组件**，缺它只 WARN、**不 FAIL**
 
 ## Architecture
 
