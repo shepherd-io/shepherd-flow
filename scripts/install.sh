@@ -50,6 +50,8 @@
 #                     同时它是「框架默认身份」的开关（见下）。与 --skip-profile
 #                     互斥（不建身份就无处声明角色）⇒ exit 2。
 #   --skip-profile    只装框架，不建身份（同时跳过 service 阶段）
+#   --skip-flute      装完**不**问、不装牧笛（= 在向导里答「否」，也是非交互的默认行为）
+#   --with-flute      装完**委派**牧笛安装（= 在向导里答「是」）；与 --skip-flute 互斥（exit 2）
 #   --no-enable       不执行 systemctl --user enable --now（只落 unit）
 #   --dry-run         只说明会做什么，不落盘
 #   -h | --help
@@ -103,6 +105,21 @@
 #     空 ⇒ 单元照落盘但**不 enable**（否则网关缺 key 反复退避重启），并打印启用命令；
 #     非空 ⇒ 照常 enable；显式 `--no-enable` 仍保留为覆盖开关。
 #
+# 可选组件 · 牧笛（A2A 消息总线）· Optional component: Flute
+#   框架**不内置**牧笛：服务端在**另一个仓库**（`shepherd-io/shepherd-flute`），本安装器
+#   对它的全部动作 = **委派** —— `curl -fsSL "$SHEPHERD_FLUTE_INSTALL_URL" | bash`。
+#   这里不实现它的安装逻辑、也不解析它的参数（否则就是第二份真相）。
+#     · 问：九阶段跑完（收尾）之后问一句「是否安装牧笛？」，**默认 N**（明确同意才装）；
+#       走**同一条 fd 3 通道**（见上「零参数范式」），不新造输入通道。
+#       `--with-flute` / `--skip-flute` = 对同一问的直答（与向导作答**等价**，同一个
+#       开关变量，不是两套逻辑）。
+#     · 非交互（无 /dev/tty 且没有显式给的 fd 3）⇒ **不提问、不阻塞、不失败**：打印
+#       一行含安装命令的指引后继续（退出码与不问时逐字相同）。
+#     · **失败隔离**（硬要求）：牧笛装不成**不得**让框架安装失败 —— 退避退出码与输出
+#       独立，并给出**一句可重试的命令**。
+#     · 单独委派入口：`bash <检出>/scripts/install.sh flute`（与收尾那条路径同一份
+#       实现）—— 「装完再装」「失败重试」与测试都用它；恒 exit 0。
+#
 # 自取工具链 · Self-bootstrapped toolchain（免 sudo；方式照 Hermes 方案）
 #   安装器**自给自足**：唯一硬前提 = `git` + 出网（见 README「前置依赖」）。uv 与 Python
 #   都由它取到**用户级**目录，不要求用户预装 uv / python3-venv：
@@ -123,6 +140,8 @@
 #   SHEPHERD_UV_MIRROR        镜像基址：主源网络不可达时改用
 #                             `<MIRROR>/<sha256>/uv-<版本>-<target>.tar.gz`（内容寻址）
 #   SHEPHERD_INSTALL_VERBOSE  1 = 不折叠子进程输出（CI / 排障）
+#   SHEPHERD_FLUTE_INSTALL_URL 牧笛引导件地址（默认见 FLUTE_INSTALL_URL_DEFAULT）；
+#                             可给本地路径 / file:// ⇒ 测试与内网打桩
 #
 # 退出码: 0 = 成功（doctor：无 FAIL）; 1 = 安装失败 / doctor 有 FAIL;
 #         2 = 用法/环境错误（含非交互缺 --model、向导输入非法 ——
@@ -153,6 +172,13 @@ PROFILE_GIVEN=0
 ENABLE_SKIPPED=0
 DRY_RUN=0
 VERBOSE="${SHEPHERD_INSTALL_VERBOSE:-0}"
+#: 子命令 flute（可选组件的单独委派入口）：与安装流程**平行的另一条路径（见 flute 段）
+FLUTE_ONLY=0
+#: 牧笛（可选组件）的委派决定："" = 未决定（收尾时问）; "yes" / "no" = 开关直答。
+#: 开关与向导作答**写同一个变量** —— 「不成两套逻辑」就靠这一点。
+FLUTE_MODE=""
+#: 开关出现的次数（>1 ⇒ --with-flute 与 --skip-flute 同时给 = 用法错误 exit 2）
+FLUTE_FLAGS=0
 
 # 框架默认身份 · Framework default identity —— **不是**本实例专有命名，属框架公开约定：
 #   profile id 与 `src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID` 对齐
@@ -162,6 +188,15 @@ VERBOSE="${SHEPHERD_INSTALL_VERBOSE:-0}"
 #   侧**无常量**，故不为此新增常量（属另一议题），此处只加注释指回该处。
 FRAMEWORK_DEFAULT_PROFILE="muyangren"
 FRAMEWORK_DEFAULT_NAME="牧羊人"
+
+# 可选组件 · 牧笛引导件地址（**常量默认**（分发点）+ `SHEPHERD_FLUTE_INSTALL_URL` 覆盖）：
+#   单一真源 —— 只在**本处**出现一次；打印的「可重试命令」、执行、doctor 的修复提示
+#   都从 `flute_install_url()` 取，不另抄一份字面量。
+#   为什么默认值 + 可覆盖：牧笛仓与框架仓各自上线，未上线期间 / 内网 / 测试都要能打桩
+#   （测试给 `file://…/stub.sh` ⇒ 无需网络即可验收整条委派与失败隔离）。
+FLUTE_INSTALL_URL_DEFAULT="https://shepherd-flow.io/flute/install.sh"
+#: 提问的默认答案 = N（明确同意才装）
+FLUTE_QUESTION_DEFAULT="N"
 
 # ══ 自取工具链 · Self-bootstrapped toolchain ═════════════════════════════════
 # 单一真源：uv 的版本 / URL / SHA256 与 Python 的 pin **只在本块出现**；各处引用这些
@@ -409,6 +444,7 @@ usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"
 while [ $# -gt 0 ]; do
   case "$1" in
     doctor)        DOCTOR=1; shift ;;
+    flute)         FLUTE_ONLY=1; shift ;;
     --dir)         INSTALL_DIR="${2:-}"; shift 2 ;;
     --profile)     PROFILE="${2:-}"; PROFILE_GIVEN=1; shift 2 ;;
     --name)        NAME="${2:-}"; shift 2 ;;
@@ -418,6 +454,8 @@ while [ $# -gt 0 ]; do
     --unit-dir)    UNIT_DIR="${2:-}"; shift 2 ;;
     --admin)       ADMIN=1; shift ;;
     --skip-profile) SKIP_PROFILE=1; shift ;;
+    --with-flute)  FLUTE_MODE=yes; FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
+    --skip-flute)  FLUTE_MODE=no;  FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
     --no-enable)   ENABLE=0; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
@@ -429,6 +467,13 @@ done
 # 管理员是一个**身份**，--skip-profile 又不建身份 ⇒ 没有地方可以声明角色。
 if [ "$ADMIN" -eq 1 ] && [ "$SKIP_PROFILE" -eq 1 ]; then
   printf '⛔ --admin 与 --skip-profile 不能同时使用（管理员 = 一个身份；--skip-profile 不建身份）\n' >&2
+  printf '   用法错误（exit 2）。\n' >&2
+  exit 2
+fi
+
+# 同一个决定的两端同时给 ⇒ 谁赢都是猜 ⇒ 用法错误（不静默取后者）
+if [ "$FLUTE_FLAGS" -gt 1 ]; then
+  printf '⛔ --with-flute 与 --skip-flute 互斥（它们是对同一个问题「是否安装牧笛」的两种回答）\n' >&2
   printf '   用法错误（exit 2）。\n' >&2
   exit 2
 fi
@@ -594,6 +639,37 @@ doctor_tcp() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" >/dev/null 2>&1; }
 doctor_tls() {
   timeout 8 openssl s_client -connect "$1:443" -servername "$1" -brief </dev/null \
     >/dev/null 2>&1
+}
+
+# 牧笛端点（**可选组件**）：按**运行期同一口径**解析 —— `deployment.platforms` 是否
+# 含 flute + `deployment.flute.endpoint`（清单默认值参与解析：网关老路径的默认端点就是
+# 清单默认值 ⇒ 不能用「配置里没写 endpoint」当成「未部署」，那是把默认值当缺失）。
+# 输出（机器可读，一行）：
+#   disabled          未启用该平台（platforms 未含 flute）
+#   endpoint=<url>    端点（可为清单默认值）
+#   unresolved        配置读不到（无解释器 / profile 取不到）
+doctor_flute_state() {  # <解释器>
+  [ -n "$1" ] || { printf 'unresolved'; return 0; }
+  "$1" -c '
+import sys
+try:
+    from shepherd.config_loader import load_profile_config
+    cfg = load_profile_config(sys.argv[1], sys.argv[2])
+except Exception:
+    print("unresolved")
+    raise SystemExit(0)
+dep = cfg.get("deployment") or {}
+if "flute" not in (dep.get("platforms") or []):
+    print("disabled")
+    raise SystemExit(0)
+endpoint = ""
+try:
+    from shepherd.plugins.manifest import load_manifest
+    endpoint = load_manifest("flute").resolve_config(dep.get("flute") or {}).get("endpoint") or ""
+except Exception:
+    endpoint = ((dep.get("flute") or {}) or {}).get("endpoint") or ""
+print("endpoint=" + endpoint if endpoint else "endpoint-missing")
+' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || printf 'unresolved'
 }
 
 doctor_main() {
@@ -803,6 +879,49 @@ load_profile_config(sys.argv[1], sys.argv[2])
                 "往 $env_profile 里给 $key 填上值（与 app_secret_env 同源）" ;;
       *)      doctor_fail "C4 飞书凭据引用" "profile.env 里没有键 $key（app_id_env 指向它）" \
                 "往 $env_profile 补一行 $key=<值>" ;;
+    esac
+  fi
+
+  # ── C5 牧笛（**可选组件** · A2A 消息总线）────────────────────────────
+  # 未部署 / 端点不通 ⇒ **显式 WARN**（此前是静默的「未连接」）。判据分三态：
+  #   platforms 未含 flute ⇒ 未部署（未启用该平台）；端点不可达 ⇒ 未连接；可达 ⇒ OK。
+  # 🔴 **不得升级为 FAIL**：牧笛是可选组件，缺它不影响主通道（§7.3 / §7.5 的分级）。
+  # 端点按**运行期同一口径**解析（清单默认值参与）—— 否则「有默认端点」会被误报成未部署。
+  local fl_state="" fl_ep="" fl_rest="" fl_auth="" fl_host="" fl_port=""
+  if [ -z "$py" ]; then
+    doctor_warn "C5 牧笛" "无框架解释器 ⇒ 取不到端点（取不到）—— A2A 不可用（可选组件，见 README）" ""
+  else
+    fl_state="$(doctor_flute_state "$py")"
+    case "$fl_state" in
+      disabled)
+        doctor_warn "C5 牧笛" "未部署（platforms 未含 flute）—— A2A 不可用（可选组件，见 README）" \
+          "$(flute_retry_command)" ;;
+      endpoint=*)
+        fl_ep="${fl_state#endpoint=}"
+        # 只取 authority 段（路径不参与探测）：scheme://host[:port][/path]
+        fl_rest="${fl_ep#*://}"; fl_auth="${fl_rest%%/*}"
+        fl_host="${fl_auth%%:*}"
+        case "$fl_auth" in
+          *:*) fl_port="${fl_auth##*:}" ;;
+          *)   case "$fl_ep" in https://*) fl_port=443 ;; *) fl_port=80 ;; esac ;;
+        esac
+        if [ -z "$fl_host" ]; then
+          doctor_warn "C5 牧笛" "端点取不出主机名: $fl_ep —— A2A 不可用（见 README）" \
+            "$(flute_retry_command)"
+        elif command -v getent >/dev/null 2>&1 && ! doctor_dns "$fl_host"; then
+          doctor_warn "C5 牧笛" "端点主机名解析失败: $fl_host（$fl_ep）—— A2A 不可用（见 README）" \
+            "$(flute_retry_command)"
+        elif ! doctor_tcp "$fl_host" "$fl_port"; then
+          doctor_warn "C5 牧笛" "端点不可达 $fl_host:$fl_port —— A2A 不可用（未部署 / 未启动，见 README）" \
+            "启动牧笛，或重新部署: $(flute_retry_command)"
+        else
+          doctor_ok "C5 牧笛" "端点可达 $fl_host:$fl_port（$fl_ep）"
+        fi ;;
+      endpoint-missing)
+        doctor_warn "C5 牧笛" "取不到端点（deployment.flute.endpoint 缺失且无默认值）—— A2A 不可用（见 README）" \
+          "$(flute_retry_command)" ;;
+      *)
+        doctor_warn "C5 牧笛" "配置读不到 ⇒ 取不到端点（取不到）—— A2A 不可用（见 README）" "" ;;
     esac
   fi
 
@@ -1130,6 +1249,98 @@ print("✓ %s 配置校验通过" % profile_id)
   return 0
 }
 
+# ══ 可选组件 · 牧笛（A2A 消息总线）· Optional component: Flute ══════════════
+# 框架**不内置**牧笛（服务端在另一个仓库）⇒ 本安装器对它的全部动作 = **委派**：
+# `curl -fsSL "$SHEPHERD_FLUTE_INSTALL_URL" | bash`。这里不实现它的安装逻辑、也不解析
+# 它的参数（第二个真相 = 将来两仓漂移）。设计见 docs/design/configuration.md §7.3。
+#
+# 决定与委派分两处，但**同一个开关变量** FLUTE_MODE（"" = 未决定 / yes / no）：
+#   · 决定：--with-flute / --skip-flute（= 向导作答，等价）；否则收尾时问一句。
+#   · 委派：flute_delegate —— 失败隔离（恒 exit 0），不影响框架安装的退出码。
+flute_install_url() {
+  printf '%s\n' "${SHEPHERD_FLUTE_INSTALL_URL:-$FLUTE_INSTALL_URL_DEFAULT}"
+}
+
+# 一句可重试的命令：打印 / 执行 / doctor 的修复提示**同源**（URL 不另抄一份）。
+flute_retry_command() {
+  printf 'curl -fsSL "%s" | bash' "$(flute_install_url)"
+}
+
+# 「明确同意」才装（默认 N）—— 只认 y / yes / 是（大小写不敏感）。
+flute_answer_is_yes() {
+  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+    y | yes | 是) return 0 ;;
+  esac
+  return 1
+}
+
+# 委派：执行**牧笛仓自己的引导件**。恒返回 0 —— 失败隔离的落点就在这一句：
+# 牧笛装不成只影响它自己的输出与提示，**不改**调用方的退出码。
+flute_delegate() {
+  local url="" rc=0 out=""
+  url="$(flute_install_url)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # 措辞与 dry_skip 同形（本函数在子命令分派点就要可用，而 dry_skip 定义在其后）
+    printf '   ℹ️  [dry-run] 将委派牧笛引导件: %s\n' "$(flute_retry_command)"
+    return 0
+  fi
+  printf '   → 委派牧笛引导件（%s）\n' "$url"
+  # 不落日志文件：引导件的输出可能含凭据，而脱敏是安装日志那一段的事（这里只报尾行）。
+  out="$(curl -fsSL "$url" 2>&1 | bash 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '   ⚠️  牧笛未装成（引导件退出码 %s）—— **不影响框架安装**（本脚本退出码照旧）\n' "$rc"
+    printf '       可重试: %s\n' "$(flute_retry_command)"
+    if [ -n "$out" ]; then
+      printf '       引导件最后几行:\n%s\n' "$(printf '%s\n' "$out" | tail -n 5 | sed 's/^/         /')"
+    fi
+    return 0
+  fi
+  printf '   ✅ 牧笛引导件执行完成（它的后续步骤见其自身输出；需要完整输出 ⇒ 重跑: %s）\n' \
+    "$(flute_retry_command)"
+  return 0
+}
+
+# 收尾之后的一问（**不属九阶段** —— 可选组件不改变安装成败）。
+# 三条输入通道按优先级：开关直答 > 调用方显式给的 fd 3（= 向导那条可测试的缝）>
+# 真终端；都没有 ⇒ 不提问、不阻塞、不失败，只打印一行指引。
+flute_offer() {
+  printf '\n▶ 可选组件 · 牧笛（A2A 消息总线）\n'
+  if [ -n "$FLUTE_MODE" ]; then
+    printf '   ℹ️  已由开关决定（%s）\n' \
+      "$([ "$FLUTE_MODE" = yes ] && printf -- '--with-flute' || printf -- '--skip-flute')"
+  elif fd3_open; then
+    if flute_answer_is_yes "$(ask '   是否安装牧笛（A2A 消息总线）？y/N' "$FLUTE_QUESTION_DEFAULT")"; then
+      FLUTE_MODE=yes
+    else
+      FLUTE_MODE=no
+    fi
+  elif [ "$DRY_RUN" -eq 1 ]; then
+    # dry-run 只印计划：不当场问人（「不落盘」的承诺里不该混进一次交互）
+    printf '   ℹ️  [dry-run] 将询问是否安装牧笛（默认 %s；非交互时不提问、只给指引）: %s\n' \
+      "$FLUTE_QUESTION_DEFAULT" "$(flute_retry_command)"
+    return 0
+  elif has_terminal; then
+    exec 3</dev/tty
+    if flute_answer_is_yes "$(ask '   是否安装牧笛（A2A 消息总线）？y/N' "$FLUTE_QUESTION_DEFAULT")"; then
+      FLUTE_MODE=yes
+    else
+      FLUTE_MODE=no
+    fi
+  else
+    # 非交互（CI / 容器）：跳过提问，只给一行指引 —— 不阻塞、不失败
+    printf '   ℹ️  非交互（无可读输入）⇒ 不提问；需要时自行安装:\n'
+    printf '        %s\n' "$(flute_retry_command)"
+    return 0
+  fi
+  if [ "$FLUTE_MODE" = yes ]; then
+    flute_delegate
+  else
+    printf '   已跳过（框架不含牧笛；需要时: %s）\n' "$(flute_retry_command)"
+  fi
+  return 0
+}
+
 # doctor 的身份默认值（**每步都如实说明来源**，不静默猜）：--profile > SHEPHERD_PROFILE
 # > 框架默认身份（与安装器同源：roles.DEFAULT_PROFILE_ID / 牧羊人）。
 if [ "$DOCTOR" -eq 1 ]; then
@@ -1146,6 +1357,14 @@ if [ "$DOCTOR" -eq 1 ]; then
   fi
   doctor_main
   exit $?
+fi
+
+# 子命令 flute —— 可选组件的**单独委派入口**（`bash <检出>/scripts/install.sh flute`）。
+# 与安装器收尾那条路径**同一份实现**（同一 URL / 同一失败隔离 / 同一句可重试命令）：
+# 「装完再装」「失败重试」与测试都用它。恒 exit 0（失败隔离是它的契约，不是安装器的特权）。
+if [ "$FLUTE_ONLY" -eq 1 ]; then
+  flute_delegate
+  exit 0
 fi
 
 # ══ 零参数交互向导 · Zero-parameter wizard（D5–D8）════════════════════════
@@ -1811,6 +2030,8 @@ main() {
   step "7/9 service";        stage_service        || return 1
   step "8/9 verify";         stage_verify         || return 1
   step "9/9 complete";       stage_complete       || return 1
+  # 九阶段之外：可选组件（牧笛）的一问 + 委派 —— 失败隔离，不改变安装结果与退出码。
+  flute_offer
 }
 
 rc=0

@@ -255,6 +255,15 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 
 **通用判据：配置类错误不得按「瞬时故障」重试。** 重连只对"对端可达但暂时断开"有效；对"我少配了东西"应当立刻停下来说清楚——否则现象是"连接失败"，根因却在配置里，排查成本被无限抬高。
 
+#### 可选组件的口径（以牧笛 · A2A 消息总线为例）
+
+框架**不内置**牧笛：服务端在另一个仓库（`shepherd-io/shepherd-flute`），本仓只带**客户端侧**（适配器 + 技能）。因此本仓对它的全部动作是**委派 + 报告**：
+
+1. **默认不启用** —— 新建 Profile 的平台默认只有主通道（内置默认 `deployment.platforms` 不含 `flute`）；要接牧笛得**显式**把它加进 `deployment.platforms`。理由：开箱即「未连接」是噪音，而「不可发现的缺失」才有害 —— 显式声明让两者都成立（默认安静、想用时一眼可查）。`deployment.flute.endpoint` 缺省时取**插件清单**的默认端点（运行期口径，见下）。
+2. **安装 = 委派** —— `scripts/install.sh` 九阶段收尾**之后**问一句「是否安装牧笛？」，**默认 N**（明确同意才装），走与零参数向导**同一条输入通道**（fd 3，见 §十）；答「是」只执行**牧笛仓自己的引导件**（`curl -fsSL "$SHEPHERD_FLUTE_INSTALL_URL" | bash`）—— 框架不实现它的安装逻辑、也不解析它的参数（第二个真相 = 两仓将来漂移）。`--with-flute` / `--skip-flute` 是对同一问的直答（与向导作答等价，同一个开关变量）。非交互（CI / 容器 / 无 `/dev/tty`）⇒ **不提问、不阻塞、不失败**，只打印一行含安装命令的指引；`bash <检出>/scripts/install.sh flute` 是同一个委派的单独入口（装完再装 / 失败重试）。
+3. **失败隔离** —— 牧笛装不成**不得**让框架安装失败：两边的退出码与输出各自独立，并给出**一句可重试的命令**。
+4. **报告不升级** —— `doctor` 只在 `C5 牧笛` 一条上如实报三态（未部署 / 端点不通 / 可达），**永不 FAIL**（§7.5 的分级：不影响主通道 ⇒ 不阻断）。端点按**运行期同一口径**解析 —— 让插件清单的默认端点参与，免得把「有默认端点」误报成「未部署」。
+
 ### 7.4 路径钉死：`HOME` 与数据目录必须成对声明
 
 路径解析集中在一处（§三），但有两个默认值是**从 `HOME` 推导**的：运行时数据目录与外部服务数据库路径。
@@ -285,6 +294,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - **只读**：env 文件只报「空 / 非空」，**绝不打印值**；DB 用只读 URI + 2s 超时。库旁**无** `-wal` 时用 `immutable=1` 读 —— 普通 `mode=ro` 读一个 WAL 模式的库会**新建** `-shm`/`-wal` 副文件（实测），doctor 必须零足迹。
 - **F 迁移一致怎么判**：迁移 016–020 的文件头注明「本文件是新鲜安装与测试的权威 schema；生产 `runtime.db` 由各模块 `ensure_schema()` 自愈补齐」。所以「`schema_version` < 迁移文件数」分两种含义：后续迁移要改的表**本库已有** ⇒ FAIL（真滞后，缺列/表）；载体表**不在本库** ⇒ WARN（早期单库时代的基线残留），且此时**不能**建议 `run_all()`（会 `ALTER` 一张本库没有的表而直接报错）。台账不连续、或库超前于检出 ⇒ FAIL。
 - **委托既有真源**：单元名与角色一致性 ⇒ `deploy/service_unit.py resolve`；飞书长连接判据 ⇒ 与 `readiness.is_lark_connected_line` 同源；配置校验 ⇒ `config_validator.validate_config`（与 `shepherd profile validate` **同一校验器**；不调那个 CLI，因为它会构造 `Registry` ⇒ 在 `$SHEPHERD_HOME` 下落 `registry.db`，违反只读）。
+- **可选组件单独成项**：牧笛（A2A 消息总线）⇒ `C5 牧笛`。三态（`platforms` 未含 flute ⇒ 未部署 / 端点不通 ⇒ 未连接 / 端点可达 ⇒ OK）只取 **WARN 与 OK**，**不升级为 FAIL**（§7.3）；端点按**运行期同一口径**解析（插件清单默认值参与），把「默认端点」与「未部署」分开。
 
 验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例）。
 
@@ -306,6 +316,9 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 | 配置类错误不按瞬时故障重试 | 重连只对"对端可达但暂时断开"有效；对"我少配了东西"只会把根因藏起来（§7.3） |
 | `HOME` 与数据目录成对声明 | 数据目录默认从 `HOME` 推导；只改 `HOME` 会静默换库（§7.4） |
 | 外部协作服务按需登记、可降级 | 不是每台机器都装了它，因此不能成为启动前提（§7.3） |
+| 可选组件（牧笛）的安装 = **委派**，不内置 | 服务端在另一个仓库；内置即第二份真相（版本与参数迟早漂移）。框架只负责问一句 + 跑它的引导件 + 报状态（§7.3） |
+| 可选组件缺失 ⇒ **WARN，不 FAIL** | 缺它不影响主通道 ⇒ 按 §7.5 的分级只能降级报告；升级为 FAIL 会把「可选」变成「必需」（§7.3 / §7.6） |
+| 新建 Profile **默认不启用**牧笛 | 开箱即「未连接」是噪音；接入必须显式声明 —— 默认安静与「可发现」两者同时成立（§7.3） |
 
 ---
 
@@ -361,6 +374,18 @@ HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
 # 凭据门：shared.env 键值为空 ⇒ unit 落盘但不 enable（输出「本次不 enable」+ 启用命令）；
 #         填上值后重跑 ⇒ enable；--no-enable 仍不 enable
 # （落盘级判据在 tests/test_install_wizard.py，用假 systemctl 记录调用 ⇒ 不碰真机用户级 systemd）
+
+# 可选组件（牧笛 · A2A 消息总线）：收尾之后问一句，走**同一条 fd 3**（第 4 行 = 回答；默认 N）
+printf '\\ntest-model\\n\\ny\\n' > /tmp/acc/answers.txt      # 末行 y = 装；去掉/写 n = 不装
+HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \\
+    --dry-run --unit-dir /tmp/acc/units 3< /tmp/acc/answers.txt
+# 判据（dry-run 只印计划）：答 y ⇒ 打印「将委派牧笛引导件: curl …」；答 n / 缺行 ⇒ 打印「已跳过」；
+#        非交互（setsid -w … </dev/null）⇒ 不提问、不阻塞，只打印一行含安装命令的指引；退出码不变
+# 委派 + 失败隔离（URL 打桩，无需网络；恒 exit 0 —— 桩非零也不改调用方退出码，并打印可重试命令）
+SHEPHERD_FLUTE_INSTALL_URL=file:///tmp/acc/flute-stub.sh bash scripts/install.sh flute
+# doctor 三态（各一行 `C5 牧笛`，均为 WARN/OK，**无 FAIL**）：
+#   platforms 无 flute ⇒ WARN 未部署；端点不通 ⇒ WARN 不可达；端点通 ⇒ OK
+# （判据在 tests/test_install_flute.py 与 tests/test_install_doctor.py 的 C5 组）
 
 # 全量
 python3 -m pytest tests/ -q

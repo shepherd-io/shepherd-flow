@@ -133,17 +133,25 @@ def _write_profile_yaml(
     api_key_env: str = "SHEPHERD_API_KEY",
     app_id_env: str = "FEISHU_APP_ID",
     name: str = "Demo Agent",
+    platforms: list[str] | None = None,
+    flute_endpoint: str | None = None,
 ) -> Path:
-    """一份**能过框架校验**的 profile.yaml（doctor 的 C/H 段要它解析/校验）。"""
+    """一份**能过框架校验**的 profile.yaml（doctor 的 C/H 段要它解析/校验）。
+
+    ``platforms`` / ``flute_endpoint`` 供「可选组件（牧笛）」那组用例造三态：
+    默认与既有用例一致（只有主通道 + 飞书凭据引用），不改动它们的形态。
+    """
     cfg: dict = {
         "profile": {"id": profile, "name": name},
         "model": {"provider": "deepseek", "default": "test-model", "api_key_env": api_key_env},
         "deployment": {
             "gateway_mode": "standalone",
-            "platforms": ["feishu"],
+            "platforms": list(platforms) if platforms is not None else ["feishu"],
             "feishu": {"app_id_env": app_id_env, "app_secret_env": "FEISHU_APP_SECRET"},
         },
     }
+    if flute_endpoint is not None:
+        cfg["deployment"]["flute"] = {"endpoint": flute_endpoint}
     if role is not None:
         cfg["role"] = role
     path = shepherd_home / "profiles" / profile / "profile.yaml"
@@ -1420,3 +1428,88 @@ def test_system_python3_missing_is_warn_not_fail(tmp_path):
     assert "python3 >= 3.11（必需）" not in _out(proc), _out(proc)
     # doctor 照常跑完（不崩、不挂）
     assert "合计:" in _out(proc), _out(proc)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# C5 · 可选组件（牧笛）：未部署 / 不通 / 通 三态 ⇒ WARN / WARN / OK（**永不 FAIL**）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_flute_not_enabled_is_warn_not_fail(tmp_path):
+    """``platforms`` 未含 flute ⇒ 显式 WARN「未部署 · A2A 不可用」，且**不**升级为 FAIL。"""
+    checkout = _checkout_with_venv(tmp_path)
+    home, _sh, unit_dir = _healthy_world(tmp_path)
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
+    out = _out(proc)
+    line = _line(proc, "C5 牧笛")
+    assert line.startswith("[WARN]"), line
+    assert "未部署" in line and "A2A 不可用" in line, line
+    # 可选组件：其余全绿时整体仍 exit 0（WARN 不升级为 FAIL）
+    assert proc.returncode == 0, out
+    assert "[FAIL]" not in out
+
+
+def test_flute_endpoint_unreachable_is_warn_not_fail(tmp_path):
+    """显式配了端点但**不通** ⇒ 仍要报出来（WARN），不得被「平台未启用」的逻辑吞掉。"""
+    checkout = _checkout_with_venv(tmp_path)
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    _write_profile_yaml(
+        shepherd_home, "demo", role="platform-admin",
+        platforms=["feishu", "flute"], flute_endpoint="http://127.0.0.1:1",
+    )
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
+    out = _out(proc)
+    line = _line(proc, "C5 牧笛")
+    assert line.startswith("[WARN]"), line
+    assert "127.0.0.1:1" in line and "不可达" in line, line
+    assert proc.returncode == 0, out
+    assert "[FAIL]" not in out
+
+
+def test_flute_endpoint_reachable_is_ok(tmp_path):
+    """端点可达 ⇒ OK（判据是**真探一次**，不是读配置）。"""
+    import socket
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        checkout = _checkout_with_venv(tmp_path)
+        home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+        _write_profile_yaml(
+            shepherd_home, "demo", role="platform-admin",
+            platforms=["feishu", "flute"],
+            flute_endpoint=f"http://127.0.0.1:{port}",
+        )
+        proc, _ = _run_doctor(
+            tmp_path, "--profile", "demo", "--dir", checkout,
+            "--unit-dir", unit_dir, home=home,
+        )
+    finally:
+        srv.close()
+    line = _line(proc, "C5 牧笛")
+    assert line.startswith("[OK]"), line
+    assert f"127.0.0.1:{port}" in line, line
+
+
+def test_flute_endpoint_falls_back_to_manifest_default(tmp_path):
+    """声明了 flute 但**没写** endpoint ⇒ 按**运行期同一口径**取清单默认值再探（不误报未部署）。"""
+    checkout = _checkout_with_venv(tmp_path)
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    _write_profile_yaml(
+        shepherd_home, "demo", role="platform-admin", platforms=["feishu", "flute"]
+    )
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
+    line = _line(proc, "C5 牧笛")
+    assert "未部署" not in line, line
+    # 清单默认端点 = http://localhost:8765 ⇒ 本机没起牧笛时是 WARN（探过而不是「取不到」）
+    assert line.startswith(("[WARN]", "[OK]")), line
+    assert "localhost:8765" in line, line
+
