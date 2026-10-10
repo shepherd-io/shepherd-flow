@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -43,8 +44,13 @@ INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
 FRAMEWORK_DEFAULT_NAME = "牧羊人"
 
 
-def _run_install(tmp_path: Path, *args: str, timeout: int = 120
-                 ) -> tuple[subprocess.CompletedProcess, Path]:
+def _run_install(
+    tmp_path: Path,
+    *args: str,
+    timeout: int = 120,
+    extra_env: dict | None = None,
+    derive_shepherd_home: bool = False,
+) -> tuple[subprocess.CompletedProcess, Path]:
     """在**隔离 HOME**（+ 隔离 SHEPHERD_HOME / --dir / --unit-dir）里真跑安装器。
 
     返回 ``(proc, home)``；``home`` 是该隔离环境的家目录（用于判「零落盘」）。
@@ -61,6 +67,10 @@ def _run_install(tmp_path: Path, *args: str, timeout: int = 120
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
     }
+    if derive_shepherd_home:
+        # 「落点是否仍按 `$HOME` 推」的用例要**不钉** SHEPHERD_HOME（钉了就测的是入参）
+        env.pop("SHEPHERD_HOME", None)
+    env.update(extra_env or {})
     cmd = ["bash", str(INSTALL_SH), *args,
            "--dir", str(tmp_path / "repo"), "--unit-dir", str(tmp_path / "units")]
     if shutil.which("setsid"):
@@ -178,3 +188,166 @@ def test_end_to_end_admin_instance_materializes_framework_default_identity(tmp_p
     assert sorted(p.name for p in (tmp_path / "units").glob("*.service")) == [
         "shepherd-listener.service"
     ]
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 身份 ↔ 落点守卫 · identity ↔ landing guard
+#
+# 判据（与牧笛仓口径对齐、实现各自独立）：
+#   · `$HOME` != 登录 home（**passwd 口径**，不读会话 `$HOME`）⇒ 落盘之前打印显著告警，
+#     但默认语义**不变**（落点仍按 `$HOME`，不自动改写），并附可复制的修正命令；
+#   · `--allow-foreign-home` ⇒ 静默放行（CI / 容器 / 确实要装到别处）；
+#   · root 身份（`id -u` = 0）⇒ **拒绝**（exit 2，零落盘）：用户级安装器以 root 跑会
+#     静默落到 `/root/…`、服务挂到 root 的用户管理器 —— 不静默提权、也不静默降权；
+#   · 判不出登录 home ⇒ 不猜、不告警。
+#
+# 「root 身份」与「判不出登录 home」两态用**假 `id`**（PATH 前置）造出来 —— 与 doctor
+# 用例用假 `systemctl` 同一手法：不真提权，判据仍落在真调用上。
+#
+# 用例一律跑在**隔离 HOME**（= 非登录 home）里 ⇒ 天然就是「身份与落点不一致」那一态
+# （这也解释了既有用例为何不受影响：告警不改默认落点、不改退出码）。真 root 环境下主流程
+# 守卫必然拒绝 ⇒ 本组用例假定测试进程非 root（CI = 托管 runner 的非 root 用户；root 分支
+# 另由假 `id` 用例覆盖）。
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _fake_id(tmp_path: Path, *, uid: str | None = None, uname: str | None = None) -> str:
+    """造一个假 `id`（PATH 前置）并返回新的 PATH。
+
+    只接管给定的 `-u` / `-un`（未给的那侧转发真身）—— 于是「root 身份」这一态无需真
+    提权即可造出（与 doctor 用例用假 `systemctl` / 假 `journalctl` 同一手法）。
+    """
+    real = shutil.which("id")
+    assert real, "本用例需要真的 id（假 id 只是一层转发）"
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    lines = ["#!/usr/bin/env bash", 'case "$1" in']
+    if uid is not None:
+        lines.append(f'  -u) printf "%s\\n" {shlex.quote(uid)} ;;')
+    if uname is not None:
+        lines.append(f'  -un) printf "%s\\n" {shlex.quote(uname)} ;;')
+    lines.append(f'  *) exec {shlex.quote(real)} "$@" ;;')
+    lines.append("esac")
+    p = bin_dir / "id"
+    p.write_text("\n".join(lines) + "\n")
+    p.chmod(0o755)
+    return f"{bin_dir}:{os.environ.get('PATH', '')}"
+
+
+def test_home_mismatch_warns_and_landing_still_follows_home(tmp_path):
+    """`$HOME` != 登录 home ⇒ 告警出现，且落点**仍按 `$HOME`**（默认语义不变）。
+
+    刻意**不钉** SHEPHERD_HOME：让它从 `$HOME` 推 —— 若「告警」之外还改写了落点，
+    断言 `$HOME/.shepherd` 出现在计划里就会立刻炸。
+    """
+    proc, home = _run_install(
+        tmp_path, "--admin", "--no-enable", "--dry-run", derive_shepherd_home=True,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "身份与落点不一致" in out, out
+    assert f"{home}/.shepherd" in out, out
+    assert not (home / ".shepherd").exists()
+    assert not (tmp_path / "repo").exists()
+    assert not (tmp_path / "units").exists()
+
+
+def test_allow_foreign_home_is_silent(tmp_path):
+    """`--allow-foreign-home` ⇒ 静默放行：既无告警、也不拒绝。"""
+    proc, home = _run_install(
+        tmp_path, "--allow-foreign-home", "--admin", "--no-enable", "--dry-run",
+        derive_shepherd_home=True,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "身份与落点不一致" not in out, out
+    assert not (home / ".shepherd").exists()
+
+
+def test_root_identity_is_refused_before_any_landing(tmp_path):
+    """root 身份（`id -u` = 0）⇒ 拒绝（exit 2）+ 两条可复制出路 + 零落盘。"""
+    path = _fake_id(tmp_path, uid="0", uname="root")
+    proc, home = _run_install(
+        tmp_path, "--admin", "--no-enable", extra_env={"PATH": path},
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 2, out
+    assert "身份与落点不一致" in out, out
+    assert "用户级" in out, out                       # 说清「本安装器免 sudo」
+    assert "sudo -u" in out, "没给出「以登录用户重跑」那一行"
+    assert "--allow-foreign-home" in out, "没给出「显式放行」那一行"
+    # 零落盘：拒绝发生在任何写之前
+    assert not (home / ".shepherd").exists()
+    assert not (tmp_path / "repo").exists()
+    assert not (tmp_path / "units").exists()
+
+
+def test_root_identity_is_allowed_by_explicit_flag(tmp_path):
+    """root 身份 + `--allow-foreign-home` ⇒ 不再拒绝（CI / 容器场景的出路）。"""
+    path = _fake_id(tmp_path, uid="0", uname="root")
+    proc, home = _run_install(
+        tmp_path, "--allow-foreign-home", "--admin", "--no-enable", "--dry-run",
+        extra_env={"PATH": path},
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "身份与落点不一致" not in out, out
+    assert not (home / ".shepherd").exists()
+
+
+def test_unresolvable_login_home_is_not_guessed(tmp_path):
+    """判不出登录 home（用户不存在且 `~user` 展不开）⇒ 不猜、不告警。"""
+    path = _fake_id(tmp_path, uid="1000", uname="no-such-user-xyz")
+    proc, home = _run_install(
+        tmp_path, "--admin", "--no-enable", "--dry-run",
+        extra_env={"PATH": path}, derive_shepherd_home=True,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "身份与落点不一致" not in out, out
+    assert not (home / ".shepherd").exists()
+
+
+# ── 静态护栏：判据单一出处 · 守卫先于落盘 · 不读会话 HOME ─────────────────
+
+
+def test_identity_decision_is_single_source():
+    """守卫与 doctor 必须**同源**（同一份判据），不得各写一套。"""
+    src = INSTALL_SH.read_text()
+    assert src.count("identity_landing_state() {") == 1, "判据函数定义不止一处（第二份真相）"
+    assert src.count("identity_landing_state)") >= 2, (
+        "判据未被守卫与 doctor 共同引用（同源断言失去对象）"
+    )
+    assert src.count("login_home() {") == 1
+    assert src.count("is_root_identity() {") == 1
+
+
+def test_login_home_never_reads_the_session_home():
+    """登录 home 只走 passwd：判据函数体内不得出现会话 HOME 变量（它正是被检验的对象）。"""
+    src = INSTALL_SH.read_text()
+    start = src.index("login_home() {")
+    end = src.index("\n}\n", start)
+    body = src[start:end]
+    assert "$HOME" not in body and "${HOME" not in body, (
+        "login_home 里出现了会话 HOME 变量 —— 它正是被检验的对象，不能当基准"
+    )
+
+
+def test_guard_runs_before_any_landing():
+    """守卫调用点必须在**任何落盘之前**（日志落盘与九阶段之前）。"""
+    src = INSTALL_SH.read_text()
+    guard_call = src.index("identity_landing_guard || exit")
+    log_mkdir = src.index('mkdir -p "$(dirname -- "$LOG")"')
+    stages = src.index('step "1/9 prerequisites"')
+    assert guard_call < log_mkdir, "守卫晚于日志落盘（告警会落在已经写过的树上）"
+    assert guard_call < stages, "守卫晚于九阶段起点（落盘已经发生）"
+
+
+def test_usage_documents_the_identity_guard():
+    """用法头里必须出现守卫开关与语义（可发现性 —— 与 CLI 入口那张卡同款判据）。"""
+    proc = subprocess.run(
+        ["bash", str(INSTALL_SH), "--help"], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0
+    assert "--allow-foreign-home" in proc.stdout
+    assert "身份与落点" in proc.stdout

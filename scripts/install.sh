@@ -54,6 +54,11 @@
 #   --skip-flute      装完**不**问、不装牧笛（= 在向导里答「否」，也是非交互的默认行为）
 #   --with-flute      装完**委派**牧笛安装（= 在向导里答「是」）；与 --skip-flute 互斥（exit 2）
 #   --no-link         跳过 CLI 入口建链（~/.local/bin/shepherd → <落点>/.venv/bin/shepherd）
+#   --allow-foreign-home
+#                     放行「身份与落点」守卫：`$HOME` 与登录 home 不一致时**静默**继续
+#                     （CI / 容器 / 确实要装到别处）。默认：不一致 ⇒ 打印显著告警后继续
+#                     （落点仍按 `$HOME`，不自动改写）；root 身份（`id -u` = 0）⇒ **拒绝**
+#                     （exit 2，零落盘）—— 见下「身份与落点守卫」段。
 #   --no-enable       不执行 systemctl --user enable --now（只落 unit）
 #   --dry-run         只说明会做什么，不落盘
 #   -h | --help
@@ -137,6 +142,20 @@
 #   单元 + `deploy/systemd/shepherd-body-launch`（启动器自己解析解释器，**从不依赖 PATH**），
 #   它的部署也刻意不在本安装器内 —— 多一个未文档化的全局名只有坏处。
 #
+# 身份与落点守卫 · Identity ↔ landing guard（`--allow-foreign-home`）
+#   本安装器是**用户级**（免 sudo）：一切落点从 `$HOME` 推、单元进 `systemctl --user`
+#   的用户管理器 ⇒ 以谁的身份跑就装到谁家。两种「身份 ≠ 落点」的错位会**静默**发生：
+#     · `sudo` / root（HOME=/root）⇒ 落到 /root/… ，服务挂到 root 的用户管理器
+#       （登录用户侧看不到、通常没开 linger ⇒ 注销即停）；
+#     · CI / worker 把 `$HOME` 指到别处 ⇒ 落到那个 `$HOME`。
+#   守卫在**任何落盘之前**跑一次，判据以**登录 home**（passwd；**不读会话 `$HOME`**）为参照：
+#     · root 身份（`id -u` = 0）⇒ **拒绝**（exit 2，零落盘）—— 不静默提权、也不静默降权；
+#     · `$HOME` != 登录 home ⇒ **告警后继续**（默认语义不变：落点仍按 `$HOME`）；
+#     · 判不出登录 home ⇒ 不猜、不告警；
+#     · `--allow-foreign-home` ⇒ 静默放行（CI / 容器 / 确实要装到别处）。
+#   两种错位都附**可复制**的修正命令（以正确身份重跑那一行）。doctor 用同一份判据只读报
+#   一行（`A7 身份与落点`，WARN 级）—— 语义与牧笛仓对齐，实现各自独立。
+#
 # 自取工具链 · Self-bootstrapped toolchain（免 sudo；方式照 Hermes 方案）
 #   安装器**自给自足**：唯一硬前提 = `git` + 出网（见 README「前置依赖」）。uv 与 Python
 #   都由它取到**用户级**目录，不要求用户预装 uv / python3-venv：
@@ -200,6 +219,9 @@ FLUTE_FLAGS=0
 LINK=1
 #: 子命令 link（CLI 入口的**单独建链入口**，与收尾那条路径同一份实现）
 LINK_ONLY=0
+#: 身份与落点守卫的**显式放行**开关：`--allow-foreign-home` ⇒ 1（`$HOME` 与登录 home
+#: 不一致时静默继续；root 身份也不再拒绝）。见「身份与落点守卫」段。
+ALLOW_FOREIGN_HOME=0
 
 # 框架默认身份 · Framework default identity —— **不是**本实例专有命名，属框架公开约定：
 #   profile id 与 `src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID` 对齐
@@ -462,6 +484,10 @@ bootstrap_python() {
 # help = 脚本头部那段连续注释（`#` 开头），从第 2 行到第一行非注释为止。
 usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
 
+# 原始参数快照（**参数解析之前**）：守卫 / doctor 的「以正确身份重跑」提示按它重建一条
+# **可复制**的命令（`replay_install_cmd`）—— 提示里既有人话，也有一行能直接敲的命令。
+ORIG_ARGS=("$@")
+
 while [ $# -gt 0 ]; do
   case "$1" in
     doctor)        DOCTOR=1; shift ;;
@@ -480,6 +506,7 @@ while [ $# -gt 0 ]; do
     --skip-flute)  FLUTE_MODE=no;  FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
     --no-enable)   ENABLE=0; shift ;;
     --no-link)     LINK=0; shift ;;
+    --allow-foreign-home) ALLOW_FOREIGN_HOME=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *) printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
@@ -610,6 +637,124 @@ if [ "$LINK_ONLY" -eq 1 ]; then
   link_cli_entry
   exit 0
 fi
+
+# ══ 身份与落点守卫 · Identity ↔ landing guard ════════════════════════════════
+# 设计见脚本头「身份与落点守卫」段与 docs/design/configuration.md §7.1。
+#
+# 为什么必须有这一段：本安装器是**用户级**（免 sudo）—— `$SHEPHERD_HOME` / `$UNIT_DIR` /
+# 默认检出 / CLI 建链目录全部从 `$HOME` 推，单元进 `systemctl --user` 的**用户管理器**
+# ⇒ 以谁的身份跑，就装到谁家、服务就属于谁。两种错位会**静默**发生（`sudo` 一跑装到
+# /root；CI / worker 把 HOME 指到别处），事后表现为「装了却找不到服务」——最难查的那类。
+#
+# 判据一律以**登录 home**（passwd 口径）为参照：会话 HOME 变量**正是被检验的对象**，
+# 不能拿它当基准。判不出登录 home ⇒ 不猜、不告警（与「不造假默认」同源）。
+# 语义与牧笛仓的同类守卫对齐，**实现各自独立**（不做跨仓依赖）。
+
+# 登录 home（passwd 口径）：getent passwd 为主，取不到退 `~user` 展开；判不出 ⇒ 空输出。
+login_home() {  # <user>
+  local _u="${1:-}" _h="" _s=""
+  [ -n "$_u" ] || return 0
+  if command -v getent >/dev/null 2>&1; then
+    _h="$(getent passwd "$_u" 2>/dev/null | awk -F: 'NR == 1 { print $6 }')"
+  fi
+  if [ -z "$_h" ]; then
+    # 兜底 = `~user` 展开。名字先**只留安全字符**再进 eval（来源是 `id -un`，但测试 /
+    # 异常环境会用假 `id` 接管 PATH ⇒ 不信任其内容）；展不开 ⇒ 原样保留 `~name` ⇒ 判成取不到。
+    _s="$(printf '%s' "$_u" | tr -cd 'A-Za-z0-9._-')"
+    if [ -n "$_s" ]; then
+      _h="$(eval "printf '%s' ~$_s" 2>/dev/null || true)"
+      case "$_h" in "~"*) _h="" ;; esac
+    fi
+  fi
+  printf '%s' "$_h"
+}
+
+# root 身份：用 `id -u`（**不**用 `$EUID`）—— 语义同义，但走 PATH 可被假 `id` 接管
+# （与 doctor 用假 `systemctl` / 假 `journalctl` 同一手法 ⇒ 这一分支可离线验收）。
+is_root_identity() {
+  [ "$(id -u 2>/dev/null || printf '')" = "0" ]
+}
+
+# 身份 ↔ 落点状态（守卫与 doctor **同源**的唯一判据；只读、不落盘、不外传）：
+#   allow    显式放行（--allow-foreign-home）
+#   root     root 身份（id -u = 0）
+#   unknown  判不出登录 home ⇒ 不判（不猜）
+#   match    `$HOME` 与登录 home 一致
+#   foreign  `$HOME` 与登录 home 不一致
+identity_landing_state() {
+  if [ "$ALLOW_FOREIGN_HOME" -eq 1 ]; then printf 'allow'; return 0; fi
+  if is_root_identity; then printf 'root'; return 0; fi
+  local _me="" _lh=""
+  _me="$(id -un 2>/dev/null || printf '')"
+  [ -n "$_me" ] || { printf 'unknown'; return 0; }
+  _lh="$(login_home "$_me")"
+  [ -n "$_lh" ] || { printf 'unknown'; return 0; }
+  if [ "${HOME%/}" = "${_lh%/}" ]; then printf 'match'; else printf 'foreign'; fi
+}
+
+# 本安装器的路径（提示语要能被复制重跑）。`curl … | bash` 时 `$0` 是 `bash`、不可用
+# ⇒ 退回用法头里那条文档化写法。
+installer_self() {
+  if [ -f "${0:-}" ]; then printf '%s' "$0"; else printf 'scripts/install.sh'; fi
+}
+
+# 重建「照原样重跑」的**可复制**命令行：可选前缀词（如 `sudo -u <u> -H` / `env HOME=<x>`）
+# + 安装器 + **本次原始参数**（ORIG_ARGS，参数解析之前快照）。无尾随换行（调用方自己加）。
+replay_install_cmd() {  # [前缀词…]
+  local _pre="" _a=""
+  while [ $# -gt 0 ]; do _pre+="$1 "; shift; done
+  printf '%s' "$_pre"
+  printf 'bash %q' "$(installer_self)"
+  for _a in ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; do printf ' %q' "$_a"; done
+}
+
+# 守卫：**任何落盘之前**调用一次（返回 0 = 继续，2 = 拒绝）。落点语义**不因它而变**
+# （仍按 `$HOME`）—— 它只负责把错位显式说出来，并拦下 root 这条必然错位的路。
+identity_landing_guard() {
+  local _st="" _me="" _lh="" _cmd=""
+  _st="$(identity_landing_state)"
+  case "$_st" in
+    allow|match|unknown) return 0 ;;
+    root)
+      # 拒绝而非「告警后继续」：以 root 跑**必然**错位（服务挂到 root 的用户管理器），
+      # 而用户级安装器本就免 sudo ⇒ 继续下去只会静默提权。两条出路都印出来。
+      if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        _cmd="sudo -u ${SUDO_USER} -H"
+      else
+        _cmd="sudo -u <登录用户> -H"
+      fi
+      printf '\n⛔ 身份与落点不一致：本安装器正以 root 身份运行（id -u = 0）。\n' >&2
+      printf '   本安装器是**用户级**设计（免 sudo）：落点全部从 $HOME 推，单元进 `systemctl --user`\n' >&2
+      printf '   的用户管理器。以 root 跑会静默落到 /root/.shepherd 与 /root/.config/systemd/user\n' >&2
+      printf '   —— 服务属于 root 的用户管理器：登录用户侧 `systemctl --user` 看不到它，且 root 的\n' >&2
+      printf '   用户管理器通常没开 linger ⇒ 注销即停。为免静默提权，这里**拒绝**（零落盘，exit 2）。\n' >&2
+      printf '   以登录用户重跑（-H 让 HOME 指向该用户的登录 home）:\n' >&2
+      printf '     %s\n' "$(replay_install_cmd "$_cmd")" >&2
+      printf '   确实要在 root / 容器内装到这里（CI）:\n' >&2
+      printf '     %s --allow-foreign-home\n' "$(replay_install_cmd)" >&2
+      return 2
+      ;;
+    foreign)
+      # 告警后**继续**：默认语义不变（落点仍按 `$HOME`，不自动改写）—— 只把后果说清，
+      # 并给出「以登录身份重跑」那一行；CI / 容器要的就是现状 ⇒ 用开关静默。
+      _me="$(id -un 2>/dev/null || printf '')"
+      _lh="$(login_home "$_me")"
+      printf '\n⚠️  身份与落点不一致：$HOME 与登录 home 不同 ⇒ 落点会跟着 $HOME 走。\n' >&2
+      printf '     $HOME     : %s\n' "$HOME" >&2
+      printf '     登录 home : %s（用户 %s）\n' "$_lh" "$_me" >&2
+      printf '     ⇒ 默认行为不变（落点仍按 $HOME，不自动改写）:\n' >&2
+      printf '         数据 : %s\n' "$SHEPHERD_HOME" >&2
+      printf '         单元 : %s\n' "$UNIT_DIR" >&2
+      printf '     后果：服务属于 `$HOME` 这个身份的用户管理器；登录用户侧 `systemctl --user`\n' >&2
+      printf '           看不到它（该身份通常也没开 linger ⇒ 注销即停）。\n' >&2
+      printf '     若这不是你要的，用登录身份重跑（让 HOME 指向登录 home）:\n' >&2
+      printf '          %s\n' "$(replay_install_cmd "env HOME=$(printf '%q' "$_lh")")" >&2
+      printf '     CI / 容器 / 确实要装到别处 ⇒ 加 `--allow-foreign-home` 静默放行。\n' >&2
+      return 0
+      ;;
+  esac
+  return 0
+}
 
 # ══ doctor · 自检（D11–D15）════════════════════════════════════════════════
 # 设计：docs/design/configuration.md §7.6「doctor 自检」（决策 D11–D15）
@@ -896,6 +1041,43 @@ doctor_main() {
       "无 uv、无法自取（平台无对应产物 / 无 curl 或 wget）、且缺 ensurepip（python3-venv 未装）—— 第 3 步建 venv 必失败" \
       "$(venv_fix_hint)"
   fi
+
+  # A7 · 身份与落点一致性 —— 与安装器守卫**同源判据**（identity_landing_state），只读。
+  #     分级 **WARN（永不 FAIL）**：错位不挡主通道（网关照跑），但**必须被看见** ——
+  #     「装了却找不到服务」的常见根因正是「以另一个身份装到了另一个家」。
+  #     判不出登录 home ⇒ 不判、不猜（如实说明，不编结论）。
+  local il_state="" il_me="" il_lh=""
+  il_state="$(identity_landing_state)"
+  case "$il_state" in
+    allow)
+      doctor_ok "A7 身份与落点" "已显式放行（--allow-foreign-home）：落点按 \$HOME"
+      ;;
+    match)
+      doctor_ok "A7 身份与落点" "身份与落点一致（\$HOME == 登录 home: $HOME）"
+      ;;
+    unknown)
+      doctor_ok "A7 身份与落点" "判不出登录 home ⇒ 不判（不猜；落点仍按 \$HOME: $HOME）"
+      ;;
+    root)
+      il_me="${SUDO_USER:-}"
+      if [ -n "$il_me" ] && [ "$il_me" != "root" ]; then
+        doctor_warn "A7 身份与落点" \
+          "以 root 身份运行（id -u = 0）—— 本安装器是用户级（免 sudo）：装下去会落到 /root/…，服务挂在 root 的用户管理器（登录用户侧看不到、通常无 linger ⇒ 注销即停）" \
+          "$(replay_install_cmd "sudo -u $il_me -H")"
+      else
+        doctor_warn "A7 身份与落点" \
+          "以 root 身份运行（id -u = 0）—— 本安装器是用户级（免 sudo）：装下去会落到 /root/…，服务挂在 root 的用户管理器" \
+          "$(replay_install_cmd) --allow-foreign-home"
+      fi
+      ;;
+    foreign)
+      il_me="$(id -un 2>/dev/null || printf '')"
+      il_lh="$(login_home "$il_me")"
+      doctor_warn "A7 身份与落点" \
+        "\$HOME($HOME) != 登录 home($il_lh) ⇒ 落点跟着 \$HOME 走，服务属于 \$HOME 的用户管理器（登录用户侧 systemctl --user 看不到）" \
+        "$(replay_install_cmd "env HOME=$(printf '%q' "$il_lh")")"
+      ;;
+  esac
 
   # ── B 检出与运行环境 ────────────────────────────────────────────────
   if git -C "$INSTALL_DIR" rev-parse --show-toplevel >/dev/null 2>&1; then
@@ -1503,6 +1685,12 @@ if [ "$FLUTE_ONLY" -eq 1 ]; then
   flute_delegate
   exit 0
 fi
+
+# ── 身份与落点守卫调用点 · identity ↔ landing guard（**任何落盘之前**）────────
+# 位置刻意放在**向导之前**：root 不该先答完三问再被拒（守卫只看身份与 `$HOME`，与向导
+# 无关）。放行 / 一致 / 判不出 ⇒ 静默通过。子命令（doctor / flute / link）不走这里 ——
+# doctor 用同一份判据只读报一行 `A7`；另两个不落安装树（见各自段）。
+identity_landing_guard || exit $?
 
 # ══ 零参数交互向导 · Zero-parameter wizard（D5–D8）════════════════════════
 # 触发条件：**身份未声明**（既无 --admin 也无 --profile）且非 --skip-profile ——

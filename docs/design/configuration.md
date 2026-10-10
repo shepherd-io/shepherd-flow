@@ -221,6 +221,27 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
 
 验证：`pytest tests/test_install_link.py -q`。
 
+**身份与落点守卫：`sudo` 一跑不许静默装到 `/root`**（`--allow-foreign-home`）：本安装器是
+**用户级**（免 sudo）——`SHEPHERD_HOME` / 单元目录 / 默认检出 / CLI 建链目录全部从 `$HOME` 推，
+单元进 `systemctl --user` 的用户管理器 ⇒ **以谁的身份跑就装到谁家**。两种错位会**静默**发生：
+`sudo` / root（`HOME=/root`）⇒ 落到 `/root/…`，服务挂到 root 的用户管理器（登录用户侧
+`systemctl --user` 看不到、通常无 linger ⇒ 注销即停）；CI / worker 把 `$HOME` 指到别处 ⇒ 落到
+那个 `$HOME`。安装器在**任何落盘之前**跑一次守卫，判据以**登录 home**（passwd 口径；**不读会话
+`$HOME`** —— 它正是被检验的对象）为参照：
+
+- **root 身份（`id -u` = 0）⇒ 拒绝**（退出码 2，零落盘）：以 root 跑**必然**错位，而用户级安装器
+  本就免 sudo ⇒ 继续只会静默提权。两条出路都印成**可复制**命令（以登录用户 `-H` 重跑 /
+  `--allow-foreign-home`）—— 不静默提权、也不静默降权
+- **`$HOME` != 登录 home ⇒ 告警后继续**：**默认语义不变**（落点仍按 `$HOME`，不自动改写 ——
+  `$HOME` 可重定向是隔离验证与容器部署的前提），把后果与「以登录身份重跑」那一行一起说清
+- **判不出登录 home ⇒ 不猜、不告警**（与「不造假默认」同源）
+- `--allow-foreign-home` ⇒ **静默放行**（CI / 容器 / 确实要装到别处）；非交互不提问、不挂起
+
+判据同源：`doctor` 用同一份状态函数只读报一行 `A7 身份与落点`（WARN 级，**永不 FAIL**，见 §7.6）。
+与牧笛仓的同类守卫**口径对齐、实现各自独立**（不做跨仓依赖）。
+
+验证：`pytest tests/test_install_identity.py -q`（守卫四态 + 静态护栏）。
+
 **模型前置检查**：建身份必须知道默认模型 ⇒ 非交互且缺 `--model` 一律**退出码 2**，且发生在
 **任何落盘之前**（用法错误一个目录 / 文件都不产生）。`--dry-run` 只印计划、不建身份 ⇒ 不要求
 `--model`。
@@ -313,6 +334,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - **委托既有真源**：单元名与角色一致性 ⇒ `deploy/service_unit.py resolve`；飞书长连接判据 ⇒ 与 `readiness.is_lark_connected_line` 同源；配置校验 ⇒ `config_validator.validate_config`（与 `shepherd profile validate` **同一校验器**；不调那个 CLI，因为它会构造 `Registry` ⇒ 在 `$SHEPHERD_HOME` 下落 `registry.db`，违反只读）。
 - **可选组件单独成项**：牧笛（A2A 消息总线）⇒ `C5 牧笛`。三态（`platforms` 未含 flute ⇒ 未部署 / 端点不通 ⇒ 未连接 / 端点可达 ⇒ OK）只取 **WARN 与 OK**，**不升级为 FAIL**（§7.3）；端点按**运行期同一口径**解析（插件清单默认值参与），把「默认端点」与「未部署」分开。
 - **CLI 入口单独成项**：`B5 CLI 入口`（`command -v shepherd`）。解析不到 ⇒ **WARN + 一句可复制的修正命令**（建链 + PATH，与安装器 `link` 那段**同源**），**不升级为 FAIL** —— 缺它不挡网关（主通道照常），与 `C5` 同一分级哲学；但它**必须被看见**（「装了却找不到命令」正是本节要消灭的形态）。
+- **身份与落点单独成项**：`A7 身份与落点` —— 与安装器守卫**同源判据**（同一份状态函数）：`$HOME` 与登录 home 不一致 ⇒ **WARN**（附「以登录身份重跑」的修复命令）；root 身份 ⇒ **WARN**（说明落到 `/root` 的后果）；判不出登录 home ⇒ 如实报「不判」（**不猜**）；`--allow-foreign-home` ⇒ OK。**永不 FAIL**（错位不挡主通道，但必须被看见 —— 「装了却找不到服务」的常见根因正是「以另一个身份装到了另一个家」，见 §7.1）。
 
 验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）。
 
@@ -338,6 +360,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 | 可选组件缺失 ⇒ **WARN，不 FAIL** | 缺它不影响主通道 ⇒ 按 §7.5 的分级只能降级报告；升级为 FAIL 会把「可选」变成「必需」（§7.3 / §7.6） |
 | 新建 Profile **默认不启用**牧笛 | 开箱即「未连接」是噪音；接入必须显式声明 —— 默认安静与「可发现」两者同时成立（§7.3） |
 | 框架 CLI 补进 `~/.local/bin`（幂等 · 不接管用户文件 · PATH 只提示） | 补上「装了却找不到命令」与另两处全局入口（`flute` / `hermes`）的不对称；但便利设施**不接管用户文件**、**不改用户 shell rc**（§7.1） |
+| 身份 ≠ 落点 ⇒ 告警后继续（root 直接拒绝）+ `--allow-foreign-home` 放行 | 落点从 `$HOME` 推、单元进**用户管理器** ⇒ 以谁的身份跑就装到谁家：`sudo` 一跑会静默落到 `/root`（服务挂到 root 的用户管理器、登录侧看不到），事后表现为「装了却找不到服务」。默认语义不能变（`$HOME` 可重定向 = 隔离验证与容器部署的前提）⇒ 只「把错位显式说出来」并拦下**必然**错位的 root；CI / 容器用开关静默（§7.1 / §7.6） |
 
 ---
 
@@ -416,6 +439,23 @@ HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh link --di
 # doctor 侧：B5 CLI 入口（command -v shepherd）⇒ 取不到 = WARN + 同源修正命令（非 FAIL）
 # （判据在 tests/test_install_link.py 与 tests/test_install_doctor.py 的 B5 组）
 
+# 身份与落点守卫（`sudo` 一跑不许静默装到 /root）：HOME 被改写（sudo / CI / worker）⇒ 告警后继续
+env -u SHEPHERD_HOME HOME=/tmp/acc-foreign bash scripts/install.sh \
+    --admin --no-enable --dry-run --dir /tmp/acc-foreign/repo
+# 判据：exit 0；stderr 打印「身份与落点不一致」+ 后果 + 一行可复制的 `env HOME=<登录 home> …`；
+#       落点**仍按 $HOME**（消息与计划里的数据/单元目录都在 $HOME 下）；dry-run 零落盘
+env -u SHEPHERD_HOME HOME=/tmp/acc-foreign bash scripts/install.sh \
+    --allow-foreign-home --admin --no-enable --dry-run --dir /tmp/acc-foreign/repo
+# 判据：同一条命令只**多一个开关** ⇒ 静默（无告警、无拒绝）
+# root 身份 ⇒ 拒绝（用 PATH 前置的假 `id` 造态，无需真提权；本机 `unshare -r` 不可用 ⇒
+# 这也是用例造「root 身份」一态的唯一手法）
+PATH=/tmp/fakebin:$PATH HOME=/tmp/acc-foreign bash scripts/install.sh --admin --no-enable
+# 判据：exit 2；打印后果 + 两条可复制出路（`sudo -u <用户> -H …` / 同一条命令加
+#       `--allow-foreign-home`）；零落盘（一个目录都不落）
+# doctor 同源判据（一行 `A7 身份与落点`，WARN 级 · **永不 FAIL**）：不一致 / root ⇒ WARN；
+#   一致 / 判不出登录 home / `--allow-foreign-home` ⇒ OK
+# （判据在 tests/test_install_identity.py 的守卫组与 tests/test_install_doctor.py 的 A7 组）
+
 # 全量
 python3 -m pytest tests/ -q
 
@@ -439,6 +479,7 @@ diff /tmp/before.txt /tmp/after.txt   # 应无输出
 - **预设与原始配置可能分叉**：预设是快照式组合，配置结构演进后需要同步更新预设
 - **校验规则是手写的**：新增配置键时若不补校验，会以 warning/静默的方式漏过
 - **`HOME` 派生路径是隐式契约**：任何一处依赖 `HOME` 推导默认值的代码，都会在 `HOME` 改变时静默改变落点（§7.4）；新增依赖 `HOME` 的默认值必须同时进启动自检
+- **身份与落点守卫只覆盖安装主流程**：`doctor` 用同源判据只读报 `A7`（WARN）；`link` / `flute` 两个子命令**不跑守卫** —— 前者只在 `$HOME/.local/bin` 落一个软链、后者委派另一个仓库的引导件，都不落安装树（不产生「服务挂错用户管理器」这一后果）。以 root 跑这两个子命令仍会落在 `/root` 下，属已知且有意
 - **服务定义生成器需与机制同步**：生成器渲染的是"当前版本的服务定义形态"，机制变化（如新增必需环境变量）时必须同批更新，否则旧定义会被漂移检测判为"期望值之外"
 - **单元名只认一种管理员角色**：`role` 派生目前只识别 `platform-admin`（⇒ `shepherd-listener.service`），`skill-admin` 与其余取值一律普通命名；新增管理员类角色时必须同批扩展派生规则，否则「一眼可辨」会悄悄失效
 - **`--admin` 只声明角色**：它写 `role: platform-admin`（管理身份），**不含** `developer_mode`（改代码的开关）——两者正交，需要开发者模式时在 `profile.yaml` 显式声明

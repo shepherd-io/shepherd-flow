@@ -1590,3 +1590,101 @@ def test_flute_endpoint_falls_back_to_manifest_default(tmp_path):
     assert line.startswith(("[WARN]", "[OK]")), line
     assert "localhost:8765" in line, line
 
+
+# ══════════════════════════════════════════════════════════════════════
+# A7 · 身份与落点（与安装器**同源判据**；只读 · 永不 FAIL）
+#
+# 与安装器守卫同一份判据（`login_home` / `is_root_identity` / `identity_landing_state`）：
+#   · `$HOME` != 登录 home ⇒ WARN（可见但不阻断，附一条可复制修复命令）；
+#   · root 身份 ⇒ WARN（同样不 FAIL —— 错位不挡主通道，但必须被看见）；
+#   · 判不出登录 home ⇒ 不判、不猜（[OK] + 如实说明）；
+#   · `--allow-foreign-home` ⇒ [OK]（已显式放行）。
+#
+# 造「root 身份」「判得出登录 home」两态用假 `id` / 假 `getent`（PATH 前置）——
+# 与 :func:`_fake_uname` 同一手法：不真提权，判据仍落在真调用上。
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _fake_identity_tools(
+    bin_dir: Path,
+    *,
+    uid: str | None = None,
+    uname: str | None = None,
+    passwd_home: str | None = None,
+) -> None:
+    """PATH 前置目录：假 `id`（接管 `-u` / `-un`）与（可选）假 `getent passwd`。
+
+    未接管的调用一律转发真身（`getent hosts` 等仍走真身 ⇒ 不影响 G 段出站检查）。
+    """
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    real_id = shutil.which("id")
+    assert real_id, "本用例需要真的 id（假 id 只是一层转发）"
+    if uid is not None or uname is not None:
+        lines = ["#!/usr/bin/env bash", 'case "$1" in']
+        if uid is not None:
+            lines.append(f'  -u) printf "%s\\n" {shlex.quote(uid)} ;;')
+        if uname is not None:
+            lines.append(f'  -un) printf "%s\\n" {shlex.quote(uname)} ;;')
+        lines.append(f'  *) exec {shlex.quote(real_id)} "$@" ;;')
+        lines.append("esac")
+        p = bin_dir / "id"
+        p.write_text("\n".join(lines) + "\n")
+        p.chmod(0o755)
+    if passwd_home is not None:
+        real_getent = shutil.which("getent")
+        assert real_getent, "本用例需要真的 getent（假 getent 只是一层转发）"
+        p = bin_dir / "getent"
+        p.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "${1:-}" = "passwd" ]; then\n'
+            f'  printf "fakeuser:x:1000:1000::%s:/bin/bash\\n" {shlex.quote(passwd_home)}\n'
+            "  exit 0\n"
+            "fi\n"
+            f'exec {shlex.quote(real_getent)} "$@"\n'
+        )
+        p.chmod(0o755)
+
+
+def _identity_path(bin_dir: Path) -> str:
+    return f"{bin_dir}:{os.environ.get('PATH', '')}"
+
+
+def test_doctor_A7_warns_when_home_is_not_the_login_home(tmp_path):
+    """隔离 HOME（= 非登录 home）⇒ A7 是 **WARN**（可见、附修复命令，但不改退出码）。"""
+    proc, _ = _run_doctor(tmp_path)
+    line = _line(proc, "A7 身份与落点")
+    assert line.startswith("[WARN]"), line
+    assert "登录 home" in line, line
+    assert "修复" in _out(proc), _out(proc)
+    assert proc.returncode in (0, 1), _out(proc)      # WARN 不是 FAIL ⇒ 不改退出码
+
+
+def test_doctor_A7_ok_when_home_matches_login_home(tmp_path):
+    """`$HOME` == 登录 home ⇒ A7 是 OK（同源判据的另一态，方向相反）。"""
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    bin_dir = tmp_path / "fakebin"
+    _fake_identity_tools(bin_dir, uid="1000", uname="fakeuser", passwd_home=str(home))
+    proc, _ = _run_doctor(tmp_path, home=home, extra_env={"PATH": _identity_path(bin_dir)})
+    line = _line(proc, "A7 身份与落点")
+    assert line.startswith("[OK]"), line
+
+
+def test_doctor_A7_warns_on_root_identity_but_never_fails(tmp_path):
+    """root 身份 ⇒ A7 **WARN**（永不 FAIL）+ 一条可复制出路。"""
+    bin_dir = tmp_path / "fakebin"
+    _fake_identity_tools(bin_dir, uid="0", uname="root")
+    proc, _ = _run_doctor(tmp_path, extra_env={"PATH": _identity_path(bin_dir)})
+    line = _line(proc, "A7 身份与落点")
+    assert line.startswith("[WARN]"), line
+    assert "root" in line, line
+    assert "修复" in _out(proc), _out(proc)
+
+
+def test_doctor_A7_ok_when_explicitly_allowed(tmp_path):
+    """`--allow-foreign-home` ⇒ A7 报「已显式放行」，不再告警。"""
+    proc, _ = _run_doctor(tmp_path, "--allow-foreign-home")
+    line = _line(proc, "A7 身份与落点")
+    assert line.startswith("[OK]"), line
+    assert "放行" in line, line
+
