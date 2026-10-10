@@ -35,6 +35,7 @@
 #   bash scripts/install.sh --admin --model <模型> [--dir <落点>]          # 管理员实例
 #   bash scripts/install.sh --profile <id> --model <模型> [--dir <落点>]   # 普通实例
 #   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
+#   bash scripts/install.sh link [--dir <落点>]                            # 单独建 CLI 入口软链（重跑/测试）
 #
 # 选项
 #   --dir DIR         安装目录（检出落点；默认 $HOME/.shepherd/shepherd-flow）
@@ -52,6 +53,7 @@
 #   --skip-profile    只装框架，不建身份（同时跳过 service 阶段）
 #   --skip-flute      装完**不**问、不装牧笛（= 在向导里答「否」，也是非交互的默认行为）
 #   --with-flute      装完**委派**牧笛安装（= 在向导里答「是」）；与 --skip-flute 互斥（exit 2）
+#   --no-link         跳过 CLI 入口建链（~/.local/bin/shepherd → <落点>/.venv/bin/shepherd）
 #   --no-enable       不执行 systemctl --user enable --now（只落 unit）
 #   --dry-run         只说明会做什么，不落盘
 #   -h | --help
@@ -120,6 +122,21 @@
 #     · 单独委派入口：`bash <检出>/scripts/install.sh flute`（与收尾那条路径同一份
 #       实现）—— 「装完再装」「失败重试」与测试都用它；恒 exit 0。
 #
+# CLI 入口 · CLI entry（`~/.local/bin/shepherd`）
+#   为什么要有这一段：牧笛有全局 `flute`、Hermes 有 `hermes`，而框架的 CLI 只躺在
+#   `<落点>/.venv/bin/shepherd` 里 —— 装完只有敲绝对路径才用得上，与另两处**不对称**。
+#   收尾时把它补进用户的 `~/.local/bin`，装完 `command -v shepherd` 就解析得到。
+#   三条纪律（与「不做第二份真相」同源，判据见 tests/test_install_link.py）：
+#     · **幂等**：`ln -sfn`（重复跑只重指，不留第二份）；
+#     · **绝不接管用户文件**：目标已存在且**不是本安装器的软链** ⇒ **只告警、不覆盖**；
+#     · `~/.local/bin` 不在 `$PATH` ⇒ **明说**（该加什么、加到哪），**不擅自改 shell rc**。
+#   落点 = 解析出的 `$HOME/.local/bin`（与单元目录同款口径：**可重定向** —— 否则无法在
+#   隔离环境验证；不是「拿会话 `$HOME` 猜登录 home」）。`--no-link` 跳过整段（其余照旧）；
+#   子命令 `bash <检出>/scripts/install.sh link` 是**单独建链入口**（重跑 / 测试都用它）。
+#   `shepherd-body` **不**一并建链：它是框架 SOUL 执行体入口，正常调用路径是 systemd
+#   单元 + `deploy/systemd/shepherd-body-launch`（启动器自己解析解释器，**从不依赖 PATH**），
+#   它的部署也刻意不在本安装器内 —— 多一个未文档化的全局名只有坏处。
+#
 # 自取工具链 · Self-bootstrapped toolchain（免 sudo；方式照 Hermes 方案）
 #   安装器**自给自足**：唯一硬前提 = `git` + 出网（见 README「前置依赖」）。uv 与 Python
 #   都由它取到**用户级**目录，不要求用户预装 uv / python3-venv：
@@ -179,6 +196,10 @@ FLUTE_ONLY=0
 FLUTE_MODE=""
 #: 开关出现的次数（>1 ⇒ --with-flute 与 --skip-flute 同时给 = 用法错误 exit 2）
 FLUTE_FLAGS=0
+#: CLI 入口建链开关：`--no-link` ⇒ 0（**只跳过建链**，其余九阶段照旧）。见「CLI 入口」段。
+LINK=1
+#: 子命令 link（CLI 入口的**单独建链入口**，与收尾那条路径同一份实现）
+LINK_ONLY=0
 
 # 框架默认身份 · Framework default identity —— **不是**本实例专有命名，属框架公开约定：
 #   profile id 与 `src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID` 对齐
@@ -445,6 +466,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     doctor)        DOCTOR=1; shift ;;
     flute)         FLUTE_ONLY=1; shift ;;
+    link)          LINK_ONLY=1; shift ;;
     --dir)         INSTALL_DIR="${2:-}"; shift 2 ;;
     --profile)     PROFILE="${2:-}"; PROFILE_GIVEN=1; shift 2 ;;
     --name)        NAME="${2:-}"; shift 2 ;;
@@ -457,6 +479,7 @@ while [ $# -gt 0 ]; do
     --with-flute)  FLUTE_MODE=yes; FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
     --skip-flute)  FLUTE_MODE=no;  FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
     --no-enable)   ENABLE=0; shift ;;
+    --no-link)     LINK=0; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *) printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
@@ -486,6 +509,107 @@ UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
 # 对齐「代码库放 .shepherd 下」的目标形态（嵌套安全性已核查：仓库在
 # SHEPHERD_HOME 内不影响任何阶段 —— 数据/日志/profile 均按显式路径读写）。
 DEFAULT_INSTALL_DIR="$HOME/.shepherd/shepherd-flow"
+
+# ══ CLI 入口 · CLI entry（`~/.local/bin/shepherd`）═════════════════════════
+# 设计见脚本头「CLI 入口」段。三条纪律（幂等 / 不接管用户文件 / PATH 只提示不改 rc）
+# 在这里落地；子命令 `link` 与收尾那条路径**共用**下面的实现（单一真源）。
+#
+# 为什么落点按 `$HOME`（而不是按 passwd 的登录 home）：安装器的一切落点都**可重定向**
+# （HOME / SHEPHERD_HOME / --dir / --unit-dir），否则隔离环境无法验证 —— 与单元目录
+# 同款口径。真实登录 home 只在与 `$HOME` 不同这一点上**可能是**「敲不到命令」的原因，
+# 但那属于用户 shell 的 PATH 配置，本脚本不擅自处置（见下 PATH 提示）。
+
+# 落点里的框架 CLI 入口（console script，由 python-deps 阶段装出）
+cli_entry_path() { printf '%s\n' "$INSTALL_DIR/.venv/bin/shepherd"; }
+# 建链目录：用户级标准 bin（`$HOME` 可重定向 ⇒ 测试与隔离环境可用）
+cli_link_dir() { printf '%s\n' "${HOME%/}/.local/bin"; }
+cli_link_path() { printf '%s/shepherd\n' "$(cli_link_dir)"; }
+
+# 一句**可复制**的修正命令（建链 + PATH）—— 「不在 $PATH」提示与 doctor 的 B5 修复
+# **同源**（两处措辞不各写一份）。
+cli_link_fix_command() {
+  printf 'ln -sfn %s %s && export PATH="%s:$PATH"' \
+    "$(cli_entry_path)" "$(cli_link_path)" "$(cli_link_dir)"
+}
+
+# `$PATH` 里是否含某目录（按 `:` 分隔的**整段**比，不做子串匹配 —— 否则
+# `<某目录>-old` 这种同前缀的邻居会被误判成「已含该目录」）。
+path_has_dir() {  # <dir>
+  case ":${PATH:-}:" in
+    *":$1:"*) return 0 ;;
+  esac
+  return 1
+}
+
+# 「这个软链是不是本安装器建的」：判据是**目标形态** `*/.venv/bin/shepherd`
+# （本安装器的入口长这样）。判形态而不是判「等于当前落点」，是为了落点搬迁后
+# 重跑能**幂等重指**（否则旧链会被当成外来文件、永远告警）。
+is_framework_cli_link() {  # <path>
+  [ -L "$1" ] || return 1
+  local _t=""
+  _t="$(readlink -- "$1" 2>/dev/null)" || return 1
+  case "$_t" in
+    */.venv/bin/shepherd) return 0 ;;
+  esac
+  return 1
+}
+
+# 建链（幂等；失败一律**不改调用方退出码** —— 它是便利设施，网关不依赖它）。
+link_cli_entry() {
+  local _dir="" _entry="" _link=""
+  if [ "$LINK" -ne 1 ]; then
+    printf '   ℹ️  --no-link：跳过 CLI 入口建链（其余照旧）\n'
+    return 0
+  fi
+  _dir="$(cli_link_dir)"; _entry="$(cli_entry_path)"; _link="$(cli_link_path)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # 措辞与 dry_skip 同形**内联**：本函数在子命令分派点（`link`）就要可用，
+    # 而 dry_skip 定义在其后 —— 与 flute_delegate 同一处坑、同一处理。
+    printf '   ℹ️  [dry-run] 将 建 CLI 入口软链（%s → %s）\n' "$_link" "$_entry"
+    return 0
+  fi
+  # 落点里没有入口 ⇒ **不落悬空软链**（根因在第 3/4 阶段，这里不重复判死）
+  if [ ! -x "$_entry" ]; then
+    printf '   ⚠️  落点里没有 CLI 入口（%s）⇒ 跳过建链（与解释器/依赖同因）\n' "$_entry"
+    return 0
+  fi
+  if ! mkdir -p "$_dir" 2>/dev/null; then
+    printf '   ⚠️  建不了 %s ⇒ 跳过建链\n' "$_dir"
+    return 0
+  fi
+  # 幂等 + 外来文件保护：只有「不存在」或「已是本安装器的软链」才写；其余**只告警**
+  if [ -e "$_link" ] || [ -L "$_link" ]; then
+    if ! is_framework_cli_link "$_link"; then
+      printf '   ⚠️  %s 已存在且**不是本安装器的软链** ⇒ 不覆盖（它归你/别的工具管）\n' "$_link"
+      printf '       要交给本安装器管理，请先自行移除该文件或换个入口名。\n'
+      return 0
+    fi
+  fi
+  if ! ln -sfn -- "$_entry" "$_link" 2>/dev/null; then
+    printf '   ⚠️  建链失败：%s → %s\n' "$_link" "$_entry"
+    return 0
+  fi
+  printf '   ✅ CLI 入口: %s → %s\n' "$_link" "$_entry"
+  if path_has_dir "$_dir"; then
+    printf '   ℹ️  %s 已在 $PATH ⇒ 直接敲 `shepherd`\n' "$_dir"
+  else
+    # 不许静默：说清**加什么、加到哪**；**不擅自改用户的 shell rc**
+    printf '   ⚠️  %s 不在 $PATH ⇒ 现在还敲不到 `shepherd`：\n' "$_dir"
+    printf '       本 shell 立刻生效: export PATH="%s:$PATH"\n' "$_dir"
+    printf '       永久生效（本脚本**不改**你的 shell rc）: 把上一行追加到 ~/.bashrc 或 ~/.profile\n'
+  fi
+  return 0
+}
+
+# 子命令 link —— CLI 入口的**单独建链入口**（`bash <检出>/scripts/install.sh link --dir <落点>`）。
+# 与安装器收尾那条路径**同一份实现**（同一幂等 / 同一外来文件保护 / 同一 PATH 提示）：
+# 「重跑建链」与测试都用它。恒 exit 0（建链失败不改退出码 —— 便利设施，非安装成败项）。
+# `--no-link` 是**绝对**开关（给到这里也照样跳过），免得同一个词有两套含义。
+if [ "$LINK_ONLY" -eq 1 ]; then
+  INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+  link_cli_entry
+  exit 0
+fi
 
 # ══ doctor · 自检（D11–D15）════════════════════════════════════════════════
 # 设计：docs/design/configuration.md §7.6「doctor 自检」（决策 D11–D15）
@@ -807,6 +931,19 @@ doctor_main() {
   else
     doctor_fail "B4 import shepherd" "解释器不能 import shepherd" \
       "重跑安装器的 python-deps 阶段（editable 装本仓库）: bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>"
+  fi
+
+  # B5 · CLI 入口（`command -v shepherd`）—— 本卡要消灭的形态：「装完找不到命令」
+  #     （牧笛有全局 flute、Hermes 有 hermes，框架的 CLI 只在落点 venv 里）。
+  #     分级 **WARN** 而非 FAIL：缺它不挡网关（主通道照常），与 C5 牧笛同一「非阻塞
+  #     不进 FAIL」哲学；不通过时给**一句可复制**的修正命令（建链 + PATH，与安装器
+  #     `link` 那段**同源**）。
+  local cli_resolved=""
+  if cli_resolved="$(command -v shepherd 2>/dev/null)" && [ -n "$cli_resolved" ]; then
+    doctor_ok "B5 CLI 入口" "shepherd 已解析: $cli_resolved"
+  else
+    doctor_warn "B5 CLI 入口" "shepherd 不在 PATH（command -v shepherd 取不到）" \
+      "$(cli_link_fix_command)"
   fi
 
   # ── C 身份与配置 ────────────────────────────────────────────────────
@@ -1973,7 +2110,11 @@ stage_verify() {
 
 # ── 9 complete ────────────────────────────────────────────────────────
 stage_complete() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "落完成标记: $SHEPHERD_HOME/.shepherd-bootstrap-complete"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry_skip "落完成标记: $SHEPHERD_HOME/.shepherd-bootstrap-complete"
+    link_cli_entry
+    return 0
+  fi
   # 收尾 = 调用生成器的 finalize（渲染并安装 unit + 落完成标记，同一个入口）
   if [ "$SKIP_PROFILE" -eq 1 ]; then
     run "落完成标记（只装框架、未建身份）" service_unit_call mark || return 1
@@ -1981,6 +2122,8 @@ stage_complete() {
     # 与将来的 update 复用同一段收尾：刚落完的末态 = 刚升级完的末态
     run "收尾（安装 unit + 落完成标记）" service_unit_call finalize || return 1
   fi
+  # CLI 入口（与身份无关：只装框架也建链 —— 「装完敲得到 shepherd」正是这一段的事）
+  link_cli_entry
   # 单元名由生成器派生（单一真源）—— 提示语里的名字也取它，不另拼一份。
   # 只装框架（--skip-profile）没有身份、也没有单元 ⇒ 走一段不误导的收尾文案
   # （否则会打印出空 profile 的路径与一个并不存在的单元名）。

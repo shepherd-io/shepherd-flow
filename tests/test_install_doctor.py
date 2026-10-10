@@ -1431,6 +1431,83 @@ def test_system_python3_missing_is_warn_not_fail(tmp_path):
 
 
 # ══════════════════════════════════════════════════════════════════════
+# B5 · CLI 入口（`command -v shepherd`）—— 「装完找不到命令」的自检
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _path_without_shepherd(bin_dir: Path) -> str:
+    """一条**解析不到 `shepherd`** 的 PATH（其余系统命令照常）。
+
+    手法与 :func:`_path_without_python3` 同一套（把系统 bin 里的命令软链进来），
+    只是**跳过** shepherd。为什么必须自己造：CI 用 `pip install -e ".[dev]"` 装进
+    setup-python 的解释器 ⇒ `shepherd` 就在 PATH 上，直接判「取不到」在 CI 上必红。
+    """
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    linked = 0
+    for d in ("/usr/bin", "/bin"):
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            if name == "shepherd":
+                continue
+            src = os.path.join(d, name)
+            dst = bin_dir / name
+            if os.path.lexists(dst) or not os.path.isfile(src):
+                continue
+            try:
+                os.symlink(src, dst)
+                linked += 1
+            except OSError:
+                continue
+    assert linked > 100, f"软链进来的系统命令太少（{linked}）—— PATH 形态不成立"
+    return str(bin_dir)
+
+
+def test_cli_entry_absent_from_path_is_warn_with_fix_command(tmp_path):
+    """B5：`command -v shepherd` 取不到 ⇒ **WARN**（非 FAIL）+ 一句可复制的修正命令。
+
+    分级为 WARN 是本层的判断：缺 CLI 入口**不挡网关**（主通道照常），与 C5 牧笛同一
+    「非阻塞不升级为 FAIL」哲学 —— 但它必须**被看见**（这正是本卡要消灭的形态）。
+    """
+    home, _sh, unit_dir = _healthy_world(tmp_path)
+    path = _path_without_shepherd(tmp_path / "noshepherd")
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home,
+        extra_env={"PATH": path}, timeout=240,
+    )
+    out = _out(proc)
+    line = _line(proc, "B5 CLI 入口")
+    assert line.startswith("[WARN]"), line
+    assert "command -v shepherd" in line, line
+    # 修正命令可复制（建链 + PATH），且与安装器 `link` 那段**同源**（同一措辞来源）
+    assert "ln -sfn" in out, out
+    assert ".local/bin/shepherd" in out, out
+    assert 'export PATH=' in out, out
+    # 非阻塞：整份 doctor 不因它产生 FAIL
+    assert not any(
+        ln.startswith("[FAIL]") and "B5 " in ln for ln in out.splitlines()
+    ), out
+
+
+def test_cli_entry_resolved_on_path_is_ok(tmp_path):
+    """B5：`shepherd` 解析得到 ⇒ OK，并报出**解析到的路径**（不靠自述）。"""
+    home, _sh, unit_dir = _healthy_world(tmp_path)
+    bin_dir = tmp_path / "withshepherd"
+    path = _path_without_shepherd(bin_dir)
+    fake = bin_dir / "shepherd"
+    fake.write_text("#!/bin/sh\necho fake\n")
+    fake.chmod(0o755)
+
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home,
+        extra_env={"PATH": path}, timeout=240,
+    )
+    line = _line(proc, "B5 CLI 入口")
+    assert line.startswith("[OK]"), line
+    assert str(fake) in line, line
+
+
+# ══════════════════════════════════════════════════════════════════════
 # C5 · 可选组件（牧笛）：未部署 / 不通 / 通 三态 ⇒ WARN / WARN / OK（**永不 FAIL**）
 # ══════════════════════════════════════════════════════════════════════
 
