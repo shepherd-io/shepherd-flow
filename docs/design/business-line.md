@@ -308,10 +308,22 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 
 **落地接口**：`process/` 的确认闸门已有回调位（由模板静态档位决定是否请求确认），把静态档位换成**由统计推导的档位**即可 —— 这正是[技能系统](skills.md) 已知限制里「成熟度分级（按执行次数/失败率自动调整确认强度）尚在设计中」的那一环。**统计就是它的燃料。**
 
-**落地状态（批次 3a）**：置信档的**统计推导**（`recommend_track_level`：样本少 **或**
-纠正率高 ⇒ 低档；样本足 **且** 纠正率低 ⇒ 高档）与**回写**（写进定义的 `track_level`，
-经 `resolve()` 出现在装配单里）已落地。**确认闸门的消费**（`process/` 的静态档位 →
-统计档位）随 `maturity → confirmation_level` 改名一并落**批次 3b**（本批不动 `process/`）。
+**落地状态（批次 3a + 3b，已全落）**：置信档的**统计推导**（`recommend_track_level`：
+样本少 **或** 纠正率高 ⇒ 低档；样本足 **且** 纠正率低 ⇒ 高档）、**回写**（写进定义的
+`track_level`，经 `resolve()` 出现在装配单里）与**消费**（确认闸门）均已落地。
+
+**消费点（批次 3b）**：`process/engine.py::ProcessEngine._confirmation_check` 取
+`ProcessEngine.effective_confirmation_level()` —— **统计优先、静态兜底**：
+
+| 统计档 `track_level` | 确认档 `confirmation_level` | 行为 |
+|---|---|---|
+| `low` | `draft` | 每次反问（裸容器；首步直通） |
+| `high` | `stable` | 直通 |
+| 未定 / 空 / 未知 | —— | 回退模板静态档（**逐字保持旧行为**） |
+
+关联把手是**模板名 = 骨架流程技能名 = 业务线 `skeleton`**（`process/confirmation.py`）：
+一条链路，不需要第二张映射表；多条业务线共享同一骨架时取**最保守**（一条低档即低档）。
+⇒ 「改一条业务线的 `track_level`，同一条模板的**确认行为随之变化**」，而不是只改了个字符串。
 
 **回写与留痕（批次 3a）**：唯一回写入口 `apply_suggestion(suggestion, confirmed_by=…)` ——
 `confirmed_by` 为空**即拒绝**（分析器自己不得改定义）。改动落在
@@ -358,8 +370,10 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 
 **纪律**：改名必须**同步更新文档与调用点**，不留「旧名还在、语义已变」的中间态。
 
-**落地状态（批次 2 已执行）**：上表除 `maturity`（`process/`，属批次 3 的 `track_level`
-接入面）外，其余已全部落地：
+**落地状态（批次 2 + 批次 3b 已执行）**：上表**全部**已落地 —— 批次 2 落了 `.usage.json`
+的字段与方法（见下），批次 3b 补上最后一格：`maturity`（`process/`）→ `confirmation_level`
+（取值域单一真源收在 `process/confirmation.py`，全仓同步；旧名只在本表与 [ADR](../ADR.md)
+的改名记录里作为**历史**出现）：
 
 - `.usage.json` 字段：`hit_count` / `use_count` / `load_count` / `rejected_count`（落选）/
   `missed_count`（漏命中）/ `adopted_over` / `last_{hit,used,rejected,missed,loaded}_at`；
@@ -389,6 +403,7 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 - `src/shepherd/skills/flow_scanner.py` — 触发自声明编译（业务线触发并入规则表）
 - `src/shepherd/gateway/run_feishu.py` — 命中路径接线点（`plan_injection` 接入 + 采集写入 + 漏命中反问 + 环境画像判定）· **批次 2**
 - `src/shepherd/process/` — 骨架模板解析与确认闸门（`track_level` 接入点）
+- `src/shepherd/process/confirmation.py` — 确认档取值域 + 统计档折算（`track_level` → `confirmation_level`，闸门消费点）· **批次 3b**
 - `src/shepherd/flow/` — 实体层（业务线定义与 Story 实例）
 - `src/shepherd/learning/` — 归因与建议的落点
 - `src/shepherd/learning/business_line_analyzer.py` — **归因 + 建议 + 验证 + 回写留痕**（批次 3a）
@@ -397,7 +412,7 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 **已落地（批次 1）**：业务线定义与解析、四段式注入与可见回执、实体表登记与版本。
 **已落地（批次 2）**：命中事件采集（append-only JSONL）、埋点按 §七 改名接线、漏命中弱信号反问、`plan_injection` 接入消息路径（含环境画像判定）。
 **已落地（批次 3a）**：归因分析器（四类归因 · 带证据建议 · 只出建议）、验证层（按 `rule_version` 分段比对，效果为负出回滚建议）、回写与留痕（唯一入口 `apply_suggestion`，人工确认闸门）、`track_level` 的统计推导与回写、分析器开关与执行者配置。
-**待落地（批次 3b）**：`track_level` **接入确认闸门**（随 `maturity → confirmation_level` 改名）、清单归属迁移、误标清理、`outcome` 的纠正/执行信号接线。
+**已落地（批次 3b）**：**确认闸门消费统计档**（`process/confirmation.py`：`track_level` 低档 ⇒ 每次反问 / 高档 ⇒ 直通，模板静态档降为兜底）、`maturity → confirmation_level` 全仓改名（代码 / 模板 / 文档 / ADR / 测试同步，旧名只在改名记录里作历史）、**清单归属迁移解禁**（`ownership` 经同一个 `apply_suggestion` 写回 `checklists`，`rollback` 仍拒绝）。
 
 ---
 
@@ -420,7 +435,7 @@ python3 -m pytest tests/ -k usage -q
 python3 -m pytest tests/test_business_line_analyzer.py -q
 
 # 骨架模板与确认闸门（track_level 驱动确认强度）
-python3 -m pytest tests/ -k flow -q
+python3 -m pytest tests/test_process_engine.py -k "track_level or confirmation" -q
 
 # 全量
 python3 -m pytest tests/ -q

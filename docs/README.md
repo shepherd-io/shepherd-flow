@@ -52,7 +52,7 @@
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/skills.md](design/skills.md) | `src/shepherd/skills/`、`src/shepherd/tools/` |
-| [design/business-line.md](design/business-line.md) | `src/shepherd/flow/business_line.py`、`business_line_store.py`、`business_line_events.py`、`src/shepherd/gateway/business_line_injector.py`、`src/shepherd/gateway/flow_enforcer.py`、`src/shepherd/flow/db.py`、`src/shepherd/skills/usage_tracker.py` |
+| [design/business-line.md](design/business-line.md) | `src/shepherd/flow/business_line.py`、`business_line_store.py`、`business_line_events.py`、`src/shepherd/gateway/business_line_injector.py`、`src/shepherd/gateway/flow_enforcer.py`、`src/shepherd/flow/db.py`、`src/shepherd/skills/usage_tracker.py`、`src/shepherd/process/confirmation.py` |
 | [design/tool-system.md](design/tool-system.md) | `src/shepherd/tools/`、`src/shepherd/core/loop.py` |
 | [design/core-loop.md](design/core-loop.md) | `src/shepherd/core/`、`src/shepherd/context/comparator.py`、`checker.py` |
 | [design/llm-output-budget.md](design/llm-output-budget.md) | `src/shepherd/core/llm.py`、`src/shepherd/core/loop.py`、`src/shepherd/providers/adapters.py`、`src/shepherd/config_loader.py` |

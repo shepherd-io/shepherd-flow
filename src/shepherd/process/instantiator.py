@@ -96,7 +96,7 @@ class TemplateInstantiator:
             outputs={},
             step_results={},
             started_at=_now_iso(),
-            metadata={"maturity": template.maturity},
+            metadata={"confirmation_level": template.confirmation_level},
             template=template,
         )
 

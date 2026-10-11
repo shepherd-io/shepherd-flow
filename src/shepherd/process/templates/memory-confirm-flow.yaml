@@ -16,7 +16,7 @@ description: >
   确认一条记忆为长期记忆，锁定不再衰减。
   步骤1查询目标记忆，步骤2更新 tier+lock 状态，
   步骤3检测跨Agent印证，步骤4验证确认结果。
-maturity: stable
+confirmation_level: stable
 
 parameters:
   - name: memory_id

@@ -48,6 +48,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
+import yaml
+
 from ..config_loader import load_config_value, load_feature_flag
 from ..flow.business_line import (
     CONFIDENCE_LOW,
@@ -824,6 +826,27 @@ def _suggest_priority(
     return out
 
 
+def _checklist_names_for_host(line: BusinessLine, host: str) -> list[str]:
+    """由**同族既有清单**推导该 host 的清单名（host 词元替换，如
+    ``ops-check-linux-checklist`` → ``ops-check-windows-checklist``）。
+
+    只从**已绑定**的其它 host 清单推导（数据自证，不凭空命名）；无线索 ⇒ 空列表
+    （此时建议仍出，但回写会明确拒绝「需人工指定清单名」，不做半截子改动）。
+    """
+    derived: list[str] = []
+    for other, names in line.checklists.items():
+        if other == host:
+            continue
+        token = f"-{other}-"
+        for name in names:
+            if token not in name:
+                continue
+            candidate = name.replace(token, f"-{host}-")
+            if candidate not in derived:
+                derived.append(candidate)
+    return derived
+
+
 def _suggest_ownership(
     rows: list[dict[str, Any]],
     definitions: dict[str, BusinessLine],
@@ -832,7 +855,8 @@ def _suggest_ownership(
 ) -> list[Suggestion]:
     """拆清单归属：某线在某 host 上被命中，但 ``checklists`` 未覆盖该 host ⇒ 归属缺口。
 
-    ⚠️ 只**出建议** —— 清单归属迁移属**批次 3b**（硬约束 5），本批不动定义。
+    建议带上**可推导的清单名**（同族既有清单做 host 词元替换）⇒ 人工确认后可经
+    :func:`apply_suggestion` 回写（设计 §6.5 四类建议之「环境信号权重」）。
     """
     hits: dict[tuple[str, str], list[int]] = {}
     for i, row in enumerate(rows):
@@ -851,18 +875,24 @@ def _suggest_ownership(
     for (line, host), idxs in sorted(hits.items()):
         if len(idxs) < min_samples:
             continue
+        names = _checklist_names_for_host(definitions[line], host)
+        tail = (
+            f" ⇒ 建议补清单归属：{'、'.join(names)}"
+            if names
+            else " ⇒ 建议补清单归属（同族清单无线索，需人工指定清单名）"
+        )
         out.append(
             Suggestion(
                 kind=SUG_OWNERSHIP,
                 line=line,
                 summary=(
                     f"「{line}」在 host={host} 上被归属 {len(idxs)} 次，但 checklists 未覆盖该环境"
-                    f" ⇒ 建议补/拆清单归属（迁移属批次 3b，本批只出建议）"
+                    + tail
                 ),
                 rows=tuple(sorted(set(idxs))),
                 sample_count=len(idxs),
                 counter_count=0,
-                payload={"host": host, "add_checklist_for": host},
+                payload={"host": host, "add_checklists": names},
                 rule_version=str(rows[idxs[-1]].get("rule_version", "") or ""),
             )
         )
@@ -1125,9 +1155,8 @@ class WritebackResult:
         }
 
 
-#: 本批**不自动**回写的建议类（越界或需人工执行）⇒ 明确拒绝，不做半截子改动。
-_DEFERRED_KINDS = {
-    SUG_OWNERSHIP: "清单归属迁移属批次 3b（本批只出建议）· checklist ownership migration is batch 3b",
+#: 仍**拒绝**自动回写的建议类（人工动作，不做半截子改动）。
+_REFUSED_KINDS = {
     SUG_ROLLBACK: "回滚由人工执行（改回定义 / git revert）· rollback is a human action",
 }
 
@@ -1208,6 +1237,67 @@ def _set_scalar(lines: list[str], key: str, value: str) -> tuple[list[str], bool
     return lines + [f"\n{key}: {value}\n"], True
 
 
+def _top_level_key_index(lines: list[str], key: str) -> Optional[int]:
+    """找顶层键（行首 ``key:``，不带缩进）的行号。"""
+    for i, raw in enumerate(lines):
+        if re.match(rf"^{re.escape(key)}\s*:", raw):
+            return i
+    return None
+
+
+def _set_checklist_host(lines: list[str], host: str, names: Sequence[str]) -> tuple[list[str], list[str]]:
+    """在 ``checklists:`` 映射里补一条 ``host: [清单名...]``（**行级编辑 ⇒ 保留注释与排版**）。
+
+    - 无 ``checklists:`` 键 ⇒ 追加整块
+    - 已有该 host 条目 ⇒ **幂等**（返回空 ⇒ 无改动）
+    - 行内形态（``checklists: {}`` / ``checklists: {linux: [x]}``）⇒ 展开为块形态后追加
+
+    Returns:
+        ``(新行列表, 实际补入的清单名)``。
+    """
+    out = list(lines)
+    pending = [str(n).strip() for n in names if str(n).strip()]
+    start = _top_level_key_index(out, "checklists")
+
+    if start is None:
+        block = ["\n", "checklists:\n", f"  {host}:\n"] + [f"    - {n}\n" for n in pending]
+        return out + block, list(pending)
+
+    header = out[start]
+    inline = header.split(":", 1)[1].strip()
+    if inline and not inline.startswith("#"):
+        # 行内形态：展开为块形态（保留既有条目），再加新 host
+        if inline.startswith("{") or inline.startswith("["):
+            parsed = yaml.safe_load(inline) or {}
+            if not isinstance(parsed, dict):
+                raise ValueError(f"checklists 行内形态不是映射 · inline checklists is not a mapping: {inline}")
+            existing = {str(k).strip().lower(): [str(n).strip() for n in (v or [])] for k, v in parsed.items()}
+        else:
+            raise ValueError(f"checklists 行内形态无法解析 · cannot parse inline checklists: {inline}")
+        if host in existing:
+            return out, []
+        body: list[str] = []
+        for key, values in existing.items():
+            body.append(f"  {key}:\n")
+            body += [f"    - {n}\n" for n in values]
+        body += [f"  {host}:\n"] + [f"    - {n}\n" for n in pending]
+        return out[:start] + [f"{header.split(':', 1)[0]}:\n"] + body + out[start + 1:], list(pending)
+
+    # 块形态：扫到下一个顶层键为止
+    end = start + 1
+    while end < len(out) and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*:", out[end]):
+        end += 1
+    for raw in out[start + 1:end]:
+        if re.match(rf"^\s+{re.escape(host)}\s*:", raw):
+            return out, []  # 已有该 host ⇒ 幂等
+
+    insert_at = end
+    while insert_at > start + 1 and not out[insert_at - 1].strip():
+        insert_at -= 1
+    block = [f"  {host}:\n"] + [f"    - {n}\n" for n in pending]
+    return out[:insert_at] + block + out[insert_at:], list(pending)
+
+
 def _apply_to_definition(suggestion: Suggestion, path: Path) -> list[str]:
     """按建议类型改定义文件（返回实际改动描述；不做任何 IO 外的副作用）。"""
     text = path.read_text(encoding="utf-8")
@@ -1233,6 +1323,17 @@ def _apply_to_definition(suggestion: Suggestion, path: Path) -> list[str]:
             lines, changed = _set_scalar(lines, "track_level", f'"{value}"')
             if changed:
                 applied.append(f'track_level = "{value}"')
+    elif suggestion.kind == SUG_OWNERSHIP:
+        target_host = str(suggestion.payload.get("host", "") or "").strip().lower()
+        names = [str(n) for n in (suggestion.payload.get("add_checklists") or []) if str(n).strip()]
+        if not target_host:
+            raise ValueError("ownership 建议缺少 host · missing host")
+        if not names:
+            raise ValueError(
+                "ownership 建议未给出清单名（同族既有清单无线索）⇒ 需人工指定 · no checklist name derived"
+            )
+        lines, added = _set_checklist_host(lines, target_host, names)
+        applied += [f"checklists[{target_host}] += {n}" for n in added]
     else:
         raise ValueError(f"不支持的建议类型 · unsupported suggestion kind: {suggestion.kind}")
 
@@ -1305,14 +1406,14 @@ def apply_suggestion(
             reason="回写必须人工确认：confirmed_by 为空 ⇒ 拒绝（设计 §6.5 只出建议）",
         )
 
-    if suggestion.kind in _DEFERRED_KINDS:
+    if suggestion.kind in _REFUSED_KINDS:
         return WritebackResult(
             ok=False,
             kind=suggestion.kind,
             line=suggestion.line,
             rule_version_before=before,
             trail_path=trail,
-            reason=_DEFERRED_KINDS[suggestion.kind],
+            reason=_REFUSED_KINDS[suggestion.kind],
         )
 
     path = _definition_file(suggestion.line, dirs)

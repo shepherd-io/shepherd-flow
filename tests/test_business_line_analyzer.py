@@ -12,7 +12,7 @@
   2 证据说话        —— 空证据的结论构造即抛（``_finding``）
   3 回写必须人工确认 —— ``apply_suggestion(confirmed_by="")`` 拒写、零字节改动
   4 留痕可回溯      —— trail 记 建议/依据事件/确认人/改前改后/rule_version
-  5 不越界          —— ownership / rollback 明确拒绝（属批次 3b / 人工）
+  5 不越界          —— rollback 明确拒绝（人工动作）；ownership **解禁**（批次 3b 落地）
   6 只读旧件        —— 命名统一 ``track_level``（源码里不出现 ``maturity``）
   边界             —— 空语料、坏行、缺文件三种都不许炸
 """
@@ -230,11 +230,24 @@ class TestSuggestions:
 
         sug = next(s for s in report.suggestions if s.kind == AN.SUG_OWNERSHIP)
         assert sug.payload["host"] == "linux"
+        assert sug.payload["add_checklists"] == []      # 无同族清单可参照 ⇒ 不凭空命名
 
         # 已覆盖该 host ⇒ 无缺口 ⇒ 不出建议
         d2 = _defs(tmp_path / "x", hosts=("linux",), checklists={"linux": ["ops-check-linux-checklist"]})
         report2 = AN.analyze(rows, min_samples=3, dirs=[str(d2)])
         assert not [s for s in report2.suggestions if s.kind == AN.SUG_OWNERSHIP]
+
+    def test_ownership_suggestion_derives_checklist_name_from_sibling_host(self, tmp_path):
+        """同族既有清单做 host 词元替换 ⇒ 建议带上可回写的清单名（数据自证，不凭空命名）。"""
+        d = _defs(tmp_path, hosts=("linux", "windows"),
+                  checklists={"linux": ["ops-check-linux-checklist"]})
+        rows = [auto("ops-check", host="windows") for _ in range(3)]
+        report = AN.analyze(rows, min_samples=3, dirs=[str(d)])
+
+        sug = next(s for s in report.suggestions if s.kind == AN.SUG_OWNERSHIP)
+        assert sug.payload["host"] == "windows"
+        assert sug.payload["add_checklists"] == ["ops-check-windows-checklist"]
+        assert "ops-check-windows-checklist" in sug.summary
 
     def test_track_level_downgrades_on_high_correction(self, tmp_path):
         d = _defs(tmp_path)
@@ -334,15 +347,75 @@ class TestWriteback:
         assert result.ok and result.applied == ('track_level = "high"',)
         assert BL.load_all(dirs=[str(d)])["ops-check"].track_level == "high"
 
-    def test_deferred_kinds_are_refused(self, tmp_path):
-        """硬约束 5：越界的建议**明确拒绝**（不留下半截子改动）。"""
+    def test_rollback_is_still_refused(self, tmp_path):
+        """回滚仍是人工动作 ⇒ **明确拒绝**（不留下半截子改动）。"""
         d = _defs(tmp_path)
-        for kind in (AN.SUG_OWNERSHIP, AN.SUG_ROLLBACK):
-            sug = AN.Suggestion(kind=kind, line="ops-check", summary="x", rows=(0,),
-                                sample_count=9, counter_count=0, payload={})
-            result = AN.apply_suggestion(sug, confirmed_by="tester", dirs=[str(d)],
-                                         trail_path=str(tmp_path / "t.jsonl"), register=False)
-            assert result.ok is False and result.reason
+        sug = AN.Suggestion(kind=AN.SUG_ROLLBACK, line="ops-check", summary="x", rows=(0,),
+                            sample_count=9, counter_count=0, payload={})
+        result = AN.apply_suggestion(sug, confirmed_by="tester", dirs=[str(d)],
+                                     trail_path=str(tmp_path / "t.jsonl"), register=False)
+        assert result.ok is False and result.reason
+        assert not (tmp_path / "t.jsonl").exists()
+
+    def test_ownership_writeback_binds_checklist_for_host(self, tmp_path):
+        """清单归属迁移（批次 3b 解禁）：经**同一个** apply_suggestion 入口回写 + 留痕。"""
+        d = _defs(tmp_path, hosts=("linux", "windows"),
+                  checklists={"linux": ["ops-check-linux-checklist"]})
+        rows = [auto("ops-check", host="windows") for _ in range(3)]
+        report = AN.analyze(rows, min_samples=3, dirs=[str(d)])
+        sug = next(s for s in report.suggestions if s.kind == AN.SUG_OWNERSHIP)
+        trail = str(tmp_path / "trail.jsonl")
+
+        result = AN.apply_suggestion(sug, confirmed_by="tester", dirs=[str(d)],
+                                    trail_path=trail, register=False)
+
+        assert result.ok is True
+        assert result.applied == ("checklists[windows] += ops-check-windows-checklist",)
+        text = (d / "ops-check.yaml").read_text(encoding="utf-8")
+        assert "# 注释不应丢失" in text                      # 行级编辑 ⇒ 注释与排版保留
+        defs = BL.load_all(dirs=[str(d)])
+        assert defs["ops-check"].checklists["windows"] == ("ops-check-windows-checklist",)
+        assert defs["ops-check"].checklists["linux"] == ("ops-check-linux-checklist",)  # 既有归属不动
+        assert BL.resolve("ops-check", "windows", dirs=[str(d)]).checklists == (
+            "ops-check-windows-checklist",
+        )
+        assert result.rule_version_before != result.rule_version_after
+
+        entries = AN.read_trail(trail)                       # 留痕复用同一套
+        assert len(entries) == 1
+        assert entries[0]["confirmed_by"] == "tester"
+        assert entries[0]["suggestion"]["kind"] == AN.SUG_OWNERSHIP
+        assert entries[0]["evidence_rows"] == list(sug.rows)
+
+    def test_ownership_writeback_without_derivable_name_is_refused(self, tmp_path):
+        """无线索（同族没有可参照的清单名）⇒ 明确拒绝 + 还原文件，不凭空命名。"""
+        d = _defs(tmp_path, hosts=("linux",), checklists=None)
+        sug = AN.Suggestion(kind=AN.SUG_OWNERSHIP, line="ops-check", summary="x", rows=(0,),
+                            sample_count=3, counter_count=0,
+                            payload={"host": "linux", "add_checklists": []})
+        before = (d / "ops-check.yaml").read_text(encoding="utf-8")
+
+        result = AN.apply_suggestion(sug, confirmed_by="tester", dirs=[str(d)],
+                                     trail_path=str(tmp_path / "t.jsonl"), register=False)
+
+        assert result.ok is False and "已还原" in result.reason
+        assert (d / "ops-check.yaml").read_text(encoding="utf-8") == before
+        assert not (tmp_path / "t.jsonl").exists()
+
+    def test_ownership_writeback_is_idempotent(self, tmp_path):
+        d = _defs(tmp_path, hosts=("linux", "windows"),
+                  checklists={"linux": ["ops-check-linux-checklist"]})
+        rows = [auto("ops-check", host="windows") for _ in range(3)]
+        report = AN.analyze(rows, min_samples=3, dirs=[str(d)])
+        sug = next(s for s in report.suggestions if s.kind == AN.SUG_OWNERSHIP)
+        trail = str(tmp_path / "trail.jsonl")
+
+        first = AN.apply_suggestion(sug, confirmed_by="tester", dirs=[str(d)], trail_path=trail, register=False)
+        second = AN.apply_suggestion(sug, confirmed_by="tester", dirs=[str(d)], trail_path=trail, register=False)
+
+        assert first.ok and first.applied
+        assert second.ok is False and "幂等" in second.reason
+        assert len(AN.read_trail(trail)) == 1
 
     def test_failed_edit_is_reverted(self, tmp_path, monkeypatch):
         """写坏了（校验不过）⇒ 还原文件、不留痕 —— 定义是仓库内资产，不许半截。"""

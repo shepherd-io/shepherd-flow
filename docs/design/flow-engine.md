@@ -95,6 +95,7 @@ Story 可以绑定到会话（bind / unbind）：绑定后该会话的后续消�
 - **参数（Parameter）** — 实例化时填入的变量
 - **检查点（Checkpoint）** — 该阶段必须满足的条件（可多条）
 - **异常处理（Exception Handler）** — 常见失败与应对
+- **确认档（`confirmation_level`）** — 步骤确认强度：`draft`（首步直通、其余逐步确认）/ `beta`（前两步直通）/ `stable` / `mature`（直通）。**统计可用时被覆盖**：业务线（骨架名 = 模板名）的 `track_level` 低档 ⇒ 按 `draft` 询问，高档 ⇒ 按 `stable` 直通（见[业务线](business-line.md) §6.6）；无统计 / 未定 ⇒ 回退本档位。
 
 ### 3.3 模板的演化
 
@@ -357,7 +358,8 @@ Agent 有「宣布完成」的强烈倾向。仅靠提示词要求「完成前�
 - `src/shepherd/flow/templates.py` — 流程阶段解析与创建（`resolve_flow_phases`、`create_phases_for_flow`）
 - `src/shepherd/process/template.py` — 流程模板模型（步骤、参数、检查点、异常处理）与解析
 - `src/shepherd/process/instantiator.py` — 模板实例化
-- `src/shepherd/process/engine.py` — 流程执行引擎
+- `src/shepherd/process/engine.py` — 流程执行引擎（含确认闸门 `_confirmation_check`）
+- `src/shepherd/process/confirmation.py` — 确认档取值域 + 统计档折算（`track_level` → `confirmation_level`，见[业务线](business-line.md) §6.6）
 - `src/shepherd/process/approval.py` — 流程审批
 - `src/shepherd/process/requirement_log.py` — 需求日志与执行记录
 - `src/shepherd/gateway/flow_enforcer.py` — 关键词触发的流程激活
@@ -394,5 +396,5 @@ python3 -m pytest tests/ -q
 ## 十一、已知限制
 
 - **模板改进信号目前是"收集 + 建议"**：闭环 1 产出改进建议，模板的自动重写需人工确认（避免模板被单次异常执行带偏）
-- **成熟度分级（按执行次数/失败率自动调整确认强度）尚在设计中**：当前人工节点由模板显式声明，而非按成熟度自动降级
+- **确认强度已由统计驱动（已落地）**：模板的 `confirmation_level` 是**静态兜底档**；业务线 `track_level` 可用时覆盖之（低档每次反问 / 高档直通，见[业务线](business-line.md) §6.6）。仍待补的是**统计的调度接入** —— 分析器尚未挂定时器，`track_level` 的刷新依赖编排智能体触发
 - **阶段推进依赖进度日志**：这是刻意的强约束，代价是执行者必须显式汇报；工具使用纪律需要配套说明

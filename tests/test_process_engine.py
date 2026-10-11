@@ -33,6 +33,11 @@ from src.shepherd.process.engine import (
     ProcessResult,
     StepResult,
 )
+from src.shepherd.process.confirmation import (
+    business_line_confirmation_resolver,
+    confirmation_level_for_track_level,
+    track_level_for_skeleton,
+)
 
 
 # ═══════════════════════════════════════════════════════
@@ -43,7 +48,7 @@ MINIMAL_TEMPLATE_YAML = """
 name: test-process
 version: 1.0.0
 type: process
-maturity: draft
+confirmation_level: draft
 
 steps:
   - id: step1
@@ -57,7 +62,7 @@ name: create-doc
 version: 1.0.0
 type: process
 description: "创建文档流程"
-maturity: draft
+confirmation_level: draft
 
 parameters:
   - name: title
@@ -103,7 +108,7 @@ steps:
 DEPENDENCY_TEMPLATE_YAML = """
 name: dep-test
 version: 1.0.0
-maturity: stable
+confirmation_level: stable
 
 steps:
   - id: a
@@ -133,7 +138,7 @@ steps:
 TEMPLATE_WITH_HANDLERS_YAML = """
 name: handler-test
 version: 1.0.0
-maturity: stable
+confirmation_level: stable
 
 steps:
   - id: step1
@@ -160,7 +165,7 @@ exception_handlers:
 TEMPLATE_WITH_HUMAN_STEP_YAML = """
 name: approval-process
 version: 1.0.0
-maturity: draft
+confirmation_level: draft
 
 parameters:
   - name: doc_title
@@ -183,7 +188,7 @@ steps:
 CYCLE_TEMPLATE_YAML = """
 name: cycle-test
 version: 1.0.0
-maturity: stable
+confirmation_level: stable
 
 steps:
   - id: a
@@ -202,7 +207,7 @@ steps:
 MISSING_DEP_TEMPLATE_YAML = """
 name: missing-dep
 version: 1.0.0
-maturity: stable
+confirmation_level: stable
 
 steps:
   - id: step1
@@ -254,7 +259,7 @@ class TestTemplateParsing:
         """最小模板应正确解析."""
         assert minimal_template.name == "test-process"
         assert minimal_template.version == "1.0.0"
-        assert minimal_template.maturity == "draft"
+        assert minimal_template.confirmation_level == "draft"
         assert len(minimal_template.steps) == 1
         assert minimal_template.steps[0].id == "step1"
 
@@ -348,19 +353,19 @@ steps:
         with pytest.raises(TemplateValidationError, match="doesn't exist"):
             parse_template(MISSING_DEP_TEMPLATE_YAML)
 
-    def test_invalid_maturity(self):
-        """无效成熟度应报错."""
+    def test_invalid_confirmation_level(self):
+        """无效确认档应报错."""
         yaml_text = """
-name: bad-maturity
+name: bad-confirmation-level
 version: 1.0.0
-maturity: unknown
+confirmation_level: unknown
 steps:
   - id: step1
     name: "A"
     assignee: agent:current
     action: "A"
 """
-        with pytest.raises(TemplateValidationError, match="maturity"):
+        with pytest.raises(TemplateValidationError, match="confirmation_level"):
             parse_template(yaml_text)
 
     def test_invalid_exception_action(self):
@@ -555,12 +560,12 @@ class TestProcessEngineExecution:
             assert "draft" in result.instance.outputs
 
     @pytest.mark.asyncio
-    async def test_maturity_stable_auto(self, engine, instantiator):
+    async def test_confirmation_level_stable_auto(self, engine, instantiator):
         """stable 模式应自动执行."""
         template = parse_template("""
 name: stable-test
 version: 1.0.0
-maturity: stable
+confirmation_level: stable
 steps:
   - id: step1
     name: "Auto 1"
@@ -588,12 +593,12 @@ steps:
         assert len(result.instance.outputs) == 3
 
     @pytest.mark.asyncio
-    async def test_maturity_draft_confirm(self, engine, instantiator):
+    async def test_confirmation_level_draft_confirm(self, engine, instantiator):
         """draft 模式需要确认（通过 callback）."""
         template = parse_template("""
 name: draft-test
 version: 1.0.0
-maturity: draft
+confirmation_level: draft
 steps:
   - id: step1
     name: "First"
@@ -616,7 +621,7 @@ steps:
             confirm_calls.append(step_name)
             return True
 
-        engine_with_confirm = ProcessEngine(maturity_confirm=mock_confirm)
+        engine_with_confirm = ProcessEngine(confirm_step=mock_confirm)
         instance = instantiator.instantiate(
             template=template,
             params={},
@@ -762,12 +767,12 @@ class TestIntegration:
         assert result.instance.template_version == "1.0.0"
 
     @pytest.mark.asyncio
-    async def test_maturity_beta_mode(self, engine, instantiator):
+    async def test_confirmation_level_beta_mode(self, engine, instantiator):
         """beta 模式：前 2 步自动，后续确认."""
         template = parse_template("""
 name: beta-test
 version: 1.0.0
-maturity: beta
+confirmation_level: beta
 steps:
   - id: s1
     name: "Step 1"
@@ -795,7 +800,7 @@ steps:
             confirm_calls.append(step_name)
             return True
 
-        engine_with_confirm = ProcessEngine(maturity_confirm=mock_confirm)
+        engine_with_confirm = ProcessEngine(confirm_step=mock_confirm)
         instance = instantiator.instantiate(
             template=template,
             params={},
@@ -809,6 +814,162 @@ steps:
         assert "Step 4" in confirm_calls
         assert "Step 1" not in confirm_calls
         assert "Step 2" not in confirm_calls
+
+
+# ═══════════════════════════════════════════════════════
+# 5b. 确认闸门：统计档（业务线 track_level）驱动确认强度
+#     设计 §6.6 —— 统计优先、模板静态档兜底（track_level 真正改变确认行为）
+# ═══════════════════════════════════════════════════════
+
+
+class TestTrackLevelDrivesConfirmation:
+    """设计 §6.6：业务线 ``track_level`` 覆盖模板静态档 —— 低档每次反问，高档直通。"""
+
+    @staticmethod
+    def _defs(tmp_path, track_level: str):
+        """写一条骨架为 ``ops-flow`` 的业务线定义（骨架名 = 模板名 = 同一把手）。"""
+        d = tmp_path / "defs"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "ops-check.yaml").write_text(
+            "key: ops-check\n"
+            "name: 运维检查\n"
+            "skeleton: ops-flow\n"
+            "host_profiles: [linux]\n"
+            "tracking: full\n"
+            f'track_level: "{track_level}"\n'
+            "priority: 50\n",
+            encoding="utf-8",
+        )
+        return d
+
+    @staticmethod
+    def _template_yaml(*, name: str, level: str) -> str:
+        return f"""
+name: {name}
+version: 1.0.0
+confirmation_level: {level}
+steps:
+  - id: s1
+    name: "First"
+    assignee: agent:current
+    action: "do1"
+  - id: s2
+    name: "Second"
+    assignee: agent:current
+    depends_on: [s1]
+    action: "do2"
+  - id: s3
+    name: "Third"
+    assignee: agent:current
+    depends_on: [s2]
+    action: "do3"
+"""
+
+    async def _run(self, *, template_yaml, instantiator, resolver=None):
+        calls: list[str] = []
+
+        async def mock_confirm(step_name):
+            calls.append(step_name)
+            return True
+
+        engine = ProcessEngine(confirm_step=mock_confirm, confirmation_level_resolver=resolver)
+        template = parse_template(template_yaml)
+        instance = instantiator.instantiate(
+            template=template, params={}, user_id="ou_test", requirement_ticket_id="req_001"
+        )
+        result = await engine.execute(instance)
+        return engine, result, calls
+
+    @pytest.mark.asyncio
+    async def test_low_track_level_forces_confirmation_over_static_straight(self, tmp_path, instantiator):
+        """静态档说直通（stable），但业务线统计档是低档 ⇒ **仍逐步确认**（统计优先）。"""
+        d = self._defs(tmp_path, "low")
+        resolver = business_line_confirmation_resolver(dirs=[str(d)])
+
+        engine, result, calls = await self._run(
+            template_yaml=self._template_yaml(name="ops-flow", level="stable"),
+            instantiator=instantiator,
+            resolver=resolver,
+        )
+
+        assert result.completed is True
+        assert engine.effective_confirmation_level(parse_template(self._template_yaml(name="ops-flow", level="stable"))) == "draft"
+        assert calls == ["Second", "Third"]      # 首步直通，其余逐步反问
+
+    @pytest.mark.asyncio
+    async def test_high_track_level_makes_draft_template_straight_through(self, tmp_path, instantiator):
+        """静态档说逐步确认（draft），但业务线统计档是高档 ⇒ **直通**（统计优先）。"""
+        d = self._defs(tmp_path, "high")
+        resolver = business_line_confirmation_resolver(dirs=[str(d)])
+
+        _, result, calls = await self._run(
+            template_yaml=self._template_yaml(name="ops-flow", level="draft"),
+            instantiator=instantiator,
+            resolver=resolver,
+        )
+
+        assert result.completed is True
+        assert calls == []                       # 无一次反问
+
+    @pytest.mark.asyncio
+    async def test_flipping_track_level_flips_behaviour(self, tmp_path, instantiator):
+        """**同一模板**：只改业务线的 ``track_level``，确认行为随之变化（验收判据）。"""
+        yaml_text = self._template_yaml(name="ops-flow", level="stable")
+
+        low_dir = self._defs(tmp_path / "a", "low")
+        high_dir = self._defs(tmp_path / "b", "high")
+
+        _, _, low_calls = await self._run(
+            template_yaml=yaml_text, instantiator=instantiator,
+            resolver=business_line_confirmation_resolver(dirs=[str(low_dir)]),
+        )
+        _, _, high_calls = await self._run(
+            template_yaml=yaml_text, instantiator=instantiator,
+            resolver=business_line_confirmation_resolver(dirs=[str(high_dir)]),
+        )
+
+        assert low_calls == ["Second", "Third"]
+        assert high_calls == []
+
+    @pytest.mark.asyncio
+    async def test_no_business_line_falls_back_to_static_level(self, instantiator):
+        """无匹配骨架 ⇒ 空串 ⇒ 回退模板静态档（逐字保持旧行为）。"""
+        resolver = business_line_confirmation_resolver(dirs=[])
+
+        _, result, calls = await self._run(
+            template_yaml=self._template_yaml(name="no-such-skeleton", level="draft"),
+            instantiator=instantiator,
+            resolver=resolver,
+        )
+
+        assert result.completed is True
+        assert calls == ["Second", "Third"]
+
+    def test_track_level_to_confirmation_mapping(self):
+        """折算表：低档 ⇒ draft（每次反问）；高档 ⇒ stable（直通）；未定/未知 ⇒ 空（回退）。"""
+        assert confirmation_level_for_track_level("low") == "draft"
+        assert confirmation_level_for_track_level("high") == "stable"
+        assert confirmation_level_for_track_level("HIGH") == "stable"
+        assert confirmation_level_for_track_level("") == ""
+        assert confirmation_level_for_track_level("medium") == ""
+
+    def test_shared_skeleton_takes_the_most_conservative_track_level(self, tmp_path):
+        """多条业务线共享同一骨架 ⇒ 取最保守（一条低档即低档）；非 high 的取值也算低档。"""
+        d = tmp_path / "defs"
+        d.mkdir(parents=True, exist_ok=True)
+        for key, level in (("a", "high"), ("b", "high")):
+            (d / f"{key}.yaml").write_text(
+                f"key: {key}\nname: {key}\nskeleton: shared-flow\n"
+                f"host_profiles: [linux]\ntrack_level: \"{level}\"\n",
+                encoding="utf-8",
+            )
+        assert track_level_for_skeleton("shared-flow", dirs=[str(d)]) == "high"
+
+        (d / "b.yaml").write_text(
+            "key: b\nname: b\nskeleton: shared-flow\nhost_profiles: [linux]\ntrack_level: \"low\"\n",
+            encoding="utf-8",
+        )
+        assert track_level_for_skeleton("shared-flow", dirs=[str(d)]) == "low"
 
 
 # ═══════════════════════════════════════════════════════

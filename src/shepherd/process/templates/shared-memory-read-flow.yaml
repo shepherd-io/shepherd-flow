@@ -14,7 +14,7 @@ type: process
 description: >
   从共享感知层查询信号并汇报给用户。
   只能汇报实际读取到的内容，禁止编造不存在的数据。
-maturity: stable
+confirmation_level: stable
 
 parameters:
   - name: query

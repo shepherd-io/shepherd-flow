@@ -13,7 +13,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from .template import (
     ExceptionHandler,
@@ -21,6 +21,13 @@ from .template import (
     ProcessTemplate,
 )
 from .instantiator import ProcessInstance
+from .confirmation import (
+    CONFIRMATION_BETA,
+    CONFIRMATION_DRAFT,
+    CONFIRMATION_LEVELS,
+    STRAIGHT_THROUGH_LEVELS,
+    business_line_confirmation_resolver,
+)
 from . import requirement_log as rlog
 
 logger = logging.getLogger(__name__)
@@ -62,10 +69,14 @@ class ProcessEngine:
         gateway: Gateway client interface (send message, approval card).
         approval_manager: ApprovalManager for human approval workflow.
         memory: Memory backend for state persistence + shared signals.
-        maturity_confirm: Callback for maturity-based confirmation.
+        confirm_step: Callback for step confirmation.
             Signature: async def confirm(step_name: str) -> bool
         capability_matrix: CapabilityMatrix instance for auto-matching.
         agent_profile: Current agent's profile_id (for signal source tracking).
+        confirmation_level_resolver: Callable resolving the effective confirmation
+            level for a template name (business-line ``track_level`` → level).
+            ``None`` ⇒ business-line resolver (statistics drive the gate, §6.6);
+            return "" to fall back to the template's static level.
     """
 
     def __init__(
@@ -74,17 +85,26 @@ class ProcessEngine:
         gateway: Any = None,
         approval_manager: Any = None,
         memory: Any = None,
-        maturity_confirm: Callable[[str], bool] | None = None,
+        confirm_step: Callable[[str], Awaitable[bool]] | None = None,
         capability_matrix: Any = None,
         agent_profile: str = "",
+        confirmation_level_resolver: Callable[[str], str] | None = None,
     ):
         self.kanban = kanban
         self.gateway = gateway
         self.approval_manager = approval_manager
         self.memory = memory
-        self._maturity_confirm = maturity_confirm
+        self._confirm_step = confirm_step
         self.capability_matrix = capability_matrix
         self.agent_profile = agent_profile
+        # Confirmation level (statistics first, static fallback) — see
+        # process/confirmation.py; cached per template name.
+        self._confirmation_level_resolver = (
+            confirmation_level_resolver
+            if confirmation_level_resolver is not None
+            else business_line_confirmation_resolver()
+        )
+        self._confirmation_levels: dict[str, str] = {}
         # Track requirement log for this execution
         self._req_log_id: str = ""
         self._execution_id: str = ""
@@ -151,13 +171,14 @@ class ProcessEngine:
                 instance.current_step = step.id
                 return ProcessResult(paused=True, instance=instance)
 
-            # 3. Maturity check (draft mode = confirm each step)
-            if not await self._maturity_check(template, step, instance):
+            # 3. Confirmation gate (statistics level = business-line track_level;
+            #    low ⇒ confirm each step, high ⇒ straight through — design §6.6)
+            if not await self._confirmation_check(template, step, instance):
                 instance.status = "failed"
-                await self._mark_requirement("failed", error=f"Step '{step.id}' rejected by maturity check")
+                await self._mark_requirement("failed", error=f"Step '{step.id}' rejected by confirmation check")
                 return ProcessResult(
                     failed=True,
-                    error=f"Step '{step.id}' rejected by maturity check",
+                    error=f"Step '{step.id}' rejected by confirmation check",
                     instance=instance,
                 )
 
@@ -383,34 +404,60 @@ class ProcessEngine:
                 return False
         return True
 
-    # ── Maturity check ──────────────────────────────
+    # ── Confirmation gate ───────────────────────────
 
-    async def _maturity_check(
+    def effective_confirmation_level(self, template: ProcessTemplate) -> str:
+        """本次执行的确认档：**统计档优先，模板静态档兜底**（设计 §6.6）。
+
+        统计档来自业务线 ``track_level``（骨架名 = 模板名，见 ``process/confirmation.py``），
+        无统计 / 取值非法 ⇒ 用模板静态的 ``confirmation_level``。按模板名记忆，逐步不重复解析。
+        """
+        name = (template.name or "").strip()
+        if name in self._confirmation_levels:
+            return self._confirmation_levels[name]
+
+        static = (template.confirmation_level or CONFIRMATION_DRAFT).strip().lower()
+        if static not in CONFIRMATION_LEVELS:
+            static = CONFIRMATION_DRAFT
+
+        dynamic = ""
+        if self._confirmation_level_resolver is not None:
+            try:
+                dynamic = (self._confirmation_level_resolver(name) or "").strip().lower()
+            except Exception as exc:  # noqa: BLE001 - 统计缺位不得中断流程执行
+                logger.warning("确认档解析失败，回退模板静态档 · fall back to static level (%s): %s", name, exc)
+                dynamic = ""
+
+        level = dynamic if dynamic in CONFIRMATION_LEVELS else static
+        self._confirmation_levels[name] = level
+        return level
+
+    async def _confirmation_check(
         self, template: ProcessTemplate, step: ProcessStep, instance: ProcessInstance
     ) -> bool:
-        """Check if the step should proceed based on template maturity."""
-        maturity = template.maturity
+        """Check if the step should proceed based on the effective confirmation level."""
+        level = self.effective_confirmation_level(template)
 
-        if maturity in ("stable", "mature"):
+        if level in STRAIGHT_THROUGH_LEVELS:
             return True
 
-        if maturity == "draft":
-            if step.id == template.steps[0].id:
-                return True
-            if self._maturity_confirm:
-                return await self._maturity_confirm(step.name)
-            return True
-
-        if maturity == "beta":
+        if level == CONFIRMATION_BETA:
             step_index = next(
                 (i for i, s in enumerate(template.steps) if s.id == step.id), 0
             )
             if step_index < 2:
                 return True
-            if self._maturity_confirm:
-                return await self._maturity_confirm(step.name)
-            return True
+            return await self._ask_step_confirmation(step)
 
+        # draft（默认档）：首步直通，其余逐步确认
+        if step.id == template.steps[0].id:
+            return True
+        return await self._ask_step_confirmation(step)
+
+    async def _ask_step_confirmation(self, step: ProcessStep) -> bool:
+        """请求人工确认；未注入回调 ⇒ 直通（与旧行为一致）。"""
+        if self._confirm_step:
+            return await self._confirm_step(step.name)
         return True
 
     # ── Step execution ──────────────────────────────

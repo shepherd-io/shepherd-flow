@@ -13,7 +13,7 @@ type: process
 description: >
   向共享记忆层写入信号，供其他 Agent 通过共享感知发现。
   步骤1强制调用 write_signal 工具，checkpoint 验证返回值以 "✅" 开头。
-maturity: stable
+confirmation_level: stable
 
 parameters:
   - name: content

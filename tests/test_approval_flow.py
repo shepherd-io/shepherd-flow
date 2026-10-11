@@ -379,7 +379,7 @@ class TestStaticResolve:
 HUMAN_STEP_TEMPLATE = """\
 name: approval-test
 version: 1.0.0
-maturity: stable
+confirmation_level: stable
 
 parameters:
   - name: doc_title

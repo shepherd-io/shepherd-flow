@@ -11,6 +11,8 @@ from typing import Any, Optional
 
 import yaml
 
+from .confirmation import CONFIRMATION_LEVELS
+
 
 # ── Domain objects ──────────────────────────────────────
 
@@ -73,7 +75,10 @@ class ProcessTemplate:
     version: str
     type: str = "process"
     description: str = ""
-    maturity: str = "draft"       # draft | beta | stable | mature
+    # 确认档（静态兜底）· Static confirmation level:
+    #   draft | beta | stable | mature（取值域见 process/confirmation.py）
+    # 统计档（业务线 track_level）可用时**覆盖**本档位（设计 §6.6）。
+    confirmation_level: str = "draft"
     parameters: list[Parameter] = field(default_factory=list)
     steps: list[ProcessStep] = field(default_factory=list)
     exception_handlers: list[ExceptionHandler] = field(default_factory=list)
@@ -119,7 +124,7 @@ def parse_template(yaml_text: str) -> ProcessTemplate:
         version=version,
         type=raw.get("type", "process"),
         description=raw.get("description", ""),
-        maturity=raw.get("maturity", "draft"),
+        confirmation_level=raw.get("confirmation_level", "draft"),
     )
 
     # Parse parameters
@@ -219,7 +224,7 @@ def parse_template_from_skill_md(skill_path: str) -> ProcessTemplate:
         version=version,
         type="process",
         description=fm.get("description", ""),
-        maturity="beta",
+        confirmation_level="beta",
     )
 
     # ── Parse embedded steps ───────────────────────
@@ -362,11 +367,12 @@ def _validate_template(template: ProcessTemplate) -> None:
     if len(param_names) != len(set(param_names)):
         raise TemplateValidationError("Duplicate parameter names found")
 
-    # Validate maturity
-    valid_maturities = {"draft", "beta", "stable", "mature"}
-    if template.maturity not in valid_maturities:
+    # Validate confirmation level (取值域单一真源：process/confirmation.py)
+    valid_levels = set(CONFIRMATION_LEVELS)
+    if template.confirmation_level not in valid_levels:
         raise TemplateValidationError(
-            f"Invalid maturity '{template.maturity}'. Must be one of: {valid_maturities}"
+            f"Invalid confirmation_level '{template.confirmation_level}'. "
+            f"Must be one of: {sorted(valid_levels)}"
         )
 
     # Validate steps have required fields
