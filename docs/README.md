@@ -19,27 +19,28 @@
 3. [design/message-reliability.md](design/message-reliability.md) — 消息不丢、不重、不乱序；忙碌时可注入（steering）、可显式中断（interrupt）
 4. [design/flow-engine.md](design/flow-engine.md) — 任务如何被定义、分配、追踪
 5. [design/skills.md](design/skills.md) — 能力如何被组织与注入
-6. [design/tool-system.md](design/tool-system.md) — 工具如何定义、授权、执行与追溯
-7. [design/core-loop.md](design/core-loop.md) — 核心循环与上下文完整性（配对不变量）
-8. [design/coding-flow.md](design/coding-flow.md) — 编码流程与写码哲学
-9. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
-10. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
-11. [design/memory-write-channel.md](design/memory-write-channel.md) — Agent 的自我长期记忆（写入通道 / 注入保障 / 容量闸）
-12. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作（⚠️ **已废弃**：看板未接线；任务派发走 Story → Task → 牧笛，见 [design/flow-engine.md](design/flow-engine.md)）
-13. [design/perception.md](design/perception.md) — 跨智能体的相关信息分发
-14. [design/scheduling.md](design/scheduling.md) — 定时与自主调度（周期任务 / 委派）
-15. [design/learning-loop.md](design/learning-loop.md) — 从执行中沉淀能力（冲突 / 自举 / 复盘）
-16. [design/review-agent.md](design/review-agent.md) — 独立审查智能体（补记忆 / 改技能）
-17. [design/approval.md](design/approval.md) — 审批与风险分级
-18. [design/i18n.md](design/i18n.md) — 双语与本地化
-19. [design/configuration.md](design/configuration.md) — 配置与实例管理（五层配置 / 校验 / 预设）
-20. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
-21. [security/git-destructive-gate.md](security/git-destructive-gate.md) — 丢弃 / 销毁类 git 闸门（别把工作弄没）
-22. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
-23. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
-24. [design/flute-adapter.md](design/flute-adapter.md) — 牧笛平台适配器：投递归属（收尾归框架、模型只声明）
-25. [ADR.md](ADR.md) — 关键决策及其权衡
-26. [postmortem/](postmortem/) — 事故复盘与防复发
+6. [design/business-line.md](design/business-line.md) — 业务线：类型与实例的分层、装配解析、命中消歧与统计成长闭环
+7. [design/tool-system.md](design/tool-system.md) — 工具如何定义、授权、执行与追溯
+8. [design/core-loop.md](design/core-loop.md) — 核心循环与上下文完整性（配对不变量）
+9. [design/coding-flow.md](design/coding-flow.md) — 编码流程与写码哲学
+10. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
+11. [design/session-and-memory.md](design/session-and-memory.md) — 会话、上下文与记忆
+12. [design/memory-write-channel.md](design/memory-write-channel.md) — Agent 的自我长期记忆（写入通道 / 注入保障 / 容量闸）
+13. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作（⚠️ **已废弃**：看板未接线；任务派发走 Story → Task → 牧笛，见 [design/flow-engine.md](design/flow-engine.md)）
+14. [design/perception.md](design/perception.md) — 跨智能体的相关信息分发
+15. [design/scheduling.md](design/scheduling.md) — 定时与自主调度（周期任务 / 委派）
+16. [design/learning-loop.md](design/learning-loop.md) — 从执行中沉淀能力（冲突 / 自举 / 复盘）
+17. [design/review-agent.md](design/review-agent.md) — 独立审查智能体（补记忆 / 改技能）
+18. [design/approval.md](design/approval.md) — 审批与风险分级
+19. [design/i18n.md](design/i18n.md) — 双语与本地化
+20. [design/configuration.md](design/configuration.md) — 配置与实例管理（五层配置 / 校验 / 预设）
+21. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
+22. [security/git-destructive-gate.md](security/git-destructive-gate.md) — 丢弃 / 销毁类 git 闸门（别把工作弄没）
+23. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
+24. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
+25. [design/flute-adapter.md](design/flute-adapter.md) — 牧笛平台适配器：投递归属（收尾归框架、模型只声明）
+26. [ADR.md](ADR.md) — 关键决策及其权衡
+27. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -51,6 +52,7 @@
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/skills.md](design/skills.md) | `src/shepherd/skills/`、`src/shepherd/tools/` |
+| [design/business-line.md](design/business-line.md) | `src/shepherd/skills/usage_tracker.py`、`src/shepherd/gateway/flow_enforcer.py`、`src/shepherd/flow/db.py` |
 | [design/tool-system.md](design/tool-system.md) | `src/shepherd/tools/`、`src/shepherd/core/loop.py` |
 | [design/core-loop.md](design/core-loop.md) | `src/shepherd/core/`、`src/shepherd/context/comparator.py`、`checker.py` |
 | [design/llm-output-budget.md](design/llm-output-budget.md) | `src/shepherd/core/llm.py`、`src/shepherd/core/loop.py`、`src/shepherd/providers/adapters.py`、`src/shepherd/config_loader.py` |
