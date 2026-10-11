@@ -840,12 +840,12 @@ class TestProcessMessageWiring:
         assert "flow_instructions_parts.append(_build_flow_selection_prompt(run_flow_matches))" in src
 
     def test_pending_flow_selection_usage_wired(self):
-        """usage 纠偏埋点不回归：多命中候选缓存 + 唯一命中采纳 record_use(beaten=...)。"""
+        """usage 纠偏埋点不回归：多命中候选缓存 + 唯一命中采纳 record_adoption(rejected=...)。"""
         src = _process_message_source()
         assert "_pending_flow_selection[(chat_id, user_id)] = (" in src
         assert "frozenset(fm.rule.target for fm in run_flow_matches)" in src
-        assert "record_use(" in src
-        assert "beaten=_consume_pending_losers(chat_id, user_id, fm.rule.target)" in src
+        assert "record_adoption(" in src
+        assert "rejected=_consume_pending_losers(chat_id, user_id, fm.rule.target)" in src
 
 
 # ── 触发现实（真实 enforcer）· Trigger reality for container insurance ──

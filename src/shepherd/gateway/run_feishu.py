@@ -8,6 +8,7 @@ import concurrent.futures
 import contextvars
 import re
 import json, os, sys, asyncio, threading, time, signal, yaml, random, queue
+import platform
 from pathlib import Path
 
 # 框架 src 目录: SHEPHERD_FLOW_HOME 优先，否则按代码位置推导（开源适配，无硬编码路径）
@@ -659,6 +660,15 @@ from shepherd.gateway.flow_enforcer import (
 from shepherd.skills.usage_tracker import UsageTracker
 from shepherd.flow import db as flow_db
 from shepherd.flow.templates import create_phases_for_flow
+from shepherd.flow.business_line import (
+    BusinessLineError,
+    build_hit as build_business_line_hit,
+    load_all as load_business_lines,
+)
+from shepherd.flow.business_line_events import record_hit as record_business_line_event
+from shepherd.gateway.business_line_injector import (
+    plan_injection as plan_business_line_injection,
+)
 set_bind_callbacks(_bind_fn_wrapper, _unbind_fn_wrapper)
 
 # Wire up story_archive callbacks（复用同一会话绑定表 + 增加 getter）
@@ -1116,7 +1126,8 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
 
 
 # ── Flow 命中统计 sidecar · Flow usage tracking ──
-# .usage.json 记录 hit/use/miss/chosen_over；写失败/锁超时静默跳过，绝不阻塞主流程。
+# .usage.json 记录 scan 命中 / 采纳 / 落选 / 漏命中 / 隐式加载（字段语义见
+# skills/usage_tracker.py）；写失败/锁超时静默跳过，绝不阻塞主流程。
 _usage_tracker = UsageTracker()
 
 
@@ -1128,13 +1139,13 @@ def _record_skill_load(skill_name: str, *, kind: str = "flow") -> None:
     口径裁决：列清单 ≠ 加载。写失败静默跳过（``UsageTracker`` 自带降级）。
     """
     try:
-        _usage_tracker.record_load([skill_name], kind=kind)
+        _usage_tracker.record_implicit_load([skill_name], kind=kind)
     except Exception:
         pass
 
 
 # 多命中反问 → 用户澄清后选定：缓存候选集合，下一次唯一命中采纳时
-# 记为「被选 flow 击败的落选者」（miss_count / chosen_over 纠偏数据）。
+# 记为「被选 flow 击败的落选者」（rejected_count / adopted_over 纠偏数据）。
 # TTL 10 分钟，防止跨会话串扰。
 _pending_flow_selection: dict[tuple[str, str], tuple[frozenset[str], float]] = {}
 _PENDING_FLOW_TTL = 600.0
@@ -1151,6 +1162,240 @@ def _consume_pending_losers(chat_id: str, user_id: str, chosen: str) -> list[str
         return None
     losers = sorted(c for c in candidates if c != chosen)
     return losers or None
+
+
+# ── 业务线命中路径 · Business-line hit path（设计 §4.2 注入 / §5.2 消歧 / §5.6 反问 / §6.2 采集）──
+# 接线点 = 本文件（设计 §八）。一条消息的产物：
+#
+#   单命中 ⇒ 四段式装配块进 Zone 2（与流程注入同通道；一条消息**至多一块**）
+#   多命中 ⇒ 候选反问（**不出装配单**）—— 反问走 user 前缀强注入（与 flow 多命中同策）
+#   漏命中 +**弱信号** ⇒ 裸容器 + 反问（与 flow 低置信同策）
+#   任何一次判定 ⇒ **落一条事件**（append-only JSONL，字段与回执同源，见 business_line_events）
+#
+# 🔴 「不要把 ``candidates=[]`` 一律当漏命中」——未命中本身极常见（闲聊 / 提问），
+#    一律反问即噪音 ⇒ 反问必须过**弱信号判据**（下），判据复用本文件既有语义正则，
+#    不另起一套（与流程侧同一坐标）。
+
+# 业务线反问 → 下一轮答复消费（**与 flow 侧 _pending_flow_selection 同策**）：
+# 只有「本轮命中的正是上轮反问的那一条」才算反问被确认 ⇒ 落纠偏数据：
+#   · 起因 multi：多命中选定 ⇒ 采纳 + 落选（adopted_over / rejected_count）
+#   · 起因 miss ：漏命中被反问补上 ⇒ 漏命中（missed_count）
+_pending_business_line: dict[tuple[str, str], tuple[frozenset, list[dict], str, float]] = {}
+_PENDING_BUSINESS_LINE_TTL = 600.0
+_BL_ASK_MULTI = "multi"
+_BL_ASK_MISS = "miss"
+
+# 定义集进程内缓存（定义是仓库内可审阅的资产 ⇒ 每消息零 IO）
+_business_line_definitions: dict | None = None
+
+
+def _bl_now() -> str:
+    """事件时间戳（与 ``BusinessLineHit.ts`` 同格式 ⇒ 验证期可直接按窗口比对）。"""
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _environment_host() -> str:
+    """环境画像 · Environment profile —— OS 级字符串（设计 §十：当前为 OS 级）。
+
+    ``platform.system()`` 归一为小写（linux / windows / darwin）；判不出来 ⇒ 空串
+    （空 = 未判定 ⇒ 装配走 ``default_host``，见 ``flow.business_line.resolve``）。
+    """
+    try:
+        return (platform.system() or "").strip().lower()
+    except Exception:  # noqa: BLE001 - 判不出来 ⇒ 未判定（不猜）
+        return ""
+
+
+def _business_lines() -> dict:
+    """业务线定义集（进程内加载一次）· Business-line definitions (cached once).
+
+    加载失败（坏 YAML / 坏字段）⇒ **响亮打印**并停用业务线命中路径：不静默退化
+    （静默退化会带着错的清单执行），也不让一条坏定义把整个网关带不下来。
+    """
+    global _business_line_definitions
+    if _business_line_definitions is None:
+        try:
+            _business_line_definitions = load_business_lines()
+        except Exception as exc:  # noqa: BLE001 - 定义坏了 ⇒ 停用路径（可见，不静默）
+            print(f"[business-line] ⚠️ 定义加载失败 ⇒ 业务线命中路径停用: {exc}", flush=True)
+            _business_line_definitions = {}
+    return _business_line_definitions
+
+
+def _bl_lines_on_host(host: str, definitions: dict) -> list[tuple[str, str, str]]:
+    """该环境上**可反问**的业务线 ``[(key, name, tracking)]``（装配解析的对象集）。"""
+    h = (host or "").strip().lower()
+    out: list[tuple[str, str, str]] = []
+    for key in sorted(definitions):
+        line = definitions[key]
+        if h and h in line.host_profiles:
+            out.append((key, line.name, line.tracking))
+    return out
+
+
+def _bl_miss_is_weak(text: str) -> bool:
+    """漏命中是否**值得反问**（弱信号判据 · 设计 §5.6）。
+
+    「未命中」绝大多数本来就不该命中 ⇒ 不能把 ``candidates == []`` 一律当漏命中。
+    判据与流程侧**同一套**（复用本文件既有语义正则，不另起一套）：消息看起来
+    **是在要求做一件事**（提需求 / 显式点名流程 / 动作指令）才算弱信号。
+    """
+    body = text or ""
+    return bool(
+        _CREATE_SEMANTIC_RE.search(body)
+        or _EXPLICIT_FLOW_REQUEST_RE.search(body)
+        or _ACTION_VERB_PREFIX_RE.match(body)
+    )
+
+
+def _build_business_line_miss_prompt(
+    host: str, options: list[tuple[str, str, str]], story_id: str
+) -> str:
+    """漏命中反问块（user 前缀强注入）· Miss-ask prompt（§5.6 裸容器 + 询问）。"""
+    names = "、".join(f"{key}（{name}）" for key, name, _ in options)
+    lines = [
+        "【🧭 业务线漏命中 — 请先向用户确认】",
+        f"本条消息**没有命中**任何业务线（host={host}；该环境上可用：{names}）。",
+        "系统既**没有猜**、也**没有静默丢弃** —— 这是「弱信号」：消息看着是要做一件事，"
+        "但触发词与别名都没覆盖到。",
+    ]
+    if story_id:
+        lines.append(f"✅ Story 容器已自动建好（story_id: {story_id}，裸容器，尚未绑定流程）。")
+    lines += [
+        "",
+        "本轮只做澄清，不要开始执行任何流程步骤：",
+        "1. 一句话向用户核对：「你要做的是「<上列某条业务线的显示名>」吗？」—— 不要自己发挥；",
+        "2. 用户确认 → 按该业务线所属骨架流程执行，并在回复里附一条可见回执；",
+        "3. 用户否认 → 按用户真实意图处理；这个裸容器用不上就 story_archive 归档（避免焦点错位）。",
+    ]
+    return "\n".join(lines)
+
+
+def _consume_pending_business_line(
+    chat_id: str, user_id: str, chosen: str
+) -> tuple[str, list[str], list[dict]]:
+    """上一轮业务线反问的答复消费（口径同 :func:`_consume_pending_losers`）。
+
+    Returns:
+        ``(起因, 落选候选, 上轮候选集)``；没反问过 / 已过期 / 本轮没落回其中一条 ⇒ 空。
+    """
+    item = _pending_business_line.pop((chat_id, user_id), None)
+    if not item:
+        return "", [], []
+    candidates, cand_dicts, cause, at = item
+    if time.time() - at > _PENDING_BUSINESS_LINE_TTL or chosen not in candidates:
+        return "", [], []
+    return cause, sorted(c for c in candidates if c != chosen), list(cand_dicts)
+
+
+def _business_line_path(
+    text: str,
+    *,
+    chat_id: str,
+    user_id: str,
+    raw: dict,
+    story_id: str,
+    flow_asking: bool,
+) -> tuple[str, str]:
+    """业务线命中路径（采集 + 注入 + 反问）· Business-line hit path.
+
+    Returns:
+        ``(zone2_part, ask_part)`` —— 装配块走 Zone 2（与流程注入同通道）；反问块走
+        user 前缀强注入。两者可同时为空。
+
+    与流程侧**同一策略**（不另起一套）：来源闸（非人类新需求 ⇒ 不跑、不采集）→
+    命中（装配 / 候选反问 / 弱信号反问）→ 反问答复消费（纠偏 + 漏命中埋点）→
+    落一条事件。本函数**只决策与拼文本**，副作用仅限：事件日志落盘、埋点、裸容器。
+    """
+    if _inbound_skips_flow_matching(raw):
+        return "", ""          # 来源闸：协议回话 / 分身唤醒 / 对端消息 ⇒ 不跑业务线
+    if not (text or "").strip():
+        return "", ""
+    definitions = _business_lines()
+    if not definitions:
+        return "", ""
+    host = _environment_host()
+
+    # ── 装配（命中与装配同源 = 同一份定义集；装配失败**不静默退化**）──
+    try:
+        plan = plan_business_line_injection(
+            text, host, definitions=definitions, profile=PROFILE, chat_id=chat_id, ts=_bl_now()
+        )
+    except BusinessLineError as exc:
+        # 显式失败可见 + 本轮不注入（不退化到别的清单）；事件照记（采集不丢）
+        print(f"[business-line] ⚠️ 装配失败（本轮不注入）: {exc}", flush=True)
+        try:
+            record_business_line_event(
+                build_business_line_hit(
+                    text, host, definitions=definitions,
+                    profile=PROFILE, chat_id=chat_id, ts=_bl_now(),
+                )
+            )
+        except Exception:  # noqa: BLE001 - 采集是附加数据，绝不阻塞主流程
+            pass
+        return "", ""
+
+    hit = plan.hit
+    ask_part = ""
+
+    # ── 反问答复消费（上一轮反问 → 本轮答复落回其中一条）⇒ 纠偏 / 漏命中埋点 ──
+    if hit.chosen:
+        cause, losers, prev_cands = _consume_pending_business_line(chat_id, user_id, hit.chosen)
+        if cause:
+            hit.decision = "selected"
+            hit.candidates = prev_cands or hit.candidates
+            hit.rejected = losers if cause == _BL_ASK_MULTI else []
+            try:
+                if cause == _BL_ASK_MULTI:
+                    _usage_tracker.record_adoption(
+                        hit.chosen, rejected=losers, kind="business-line"
+                    )
+                else:
+                    _usage_tracker.record_missed([hit.chosen], kind="business-line")
+            except Exception:  # noqa: BLE001 - 埋点是附加数据，绝不阻塞主流程
+                pass
+
+    # ── 反问：多命中 / 漏命中弱信号（与 flow 的反问互斥 ⇒ 同一轮不出两条反问）──
+    if hit.decision == "asked":
+        # 多命中：不出装配单，列候选反问（§5.2 出错代价高，宁可让用户点一下）
+        _pending_business_line[(chat_id, user_id)] = (
+            frozenset(c.get("line", "") for c in hit.candidates),
+            list(hit.candidates),
+            _BL_ASK_MULTI,
+            time.time(),
+        )
+        ask_part = "" if flow_asking else plan.text
+    elif hit.decision == "none":
+        options = _bl_lines_on_host(host, definitions)
+        if options and not flow_asking and _bl_miss_is_weak(text):
+            # 漏命中 + 弱信号 ⇒ 裸容器 + 反问（§5.6）。
+            # 记 decision=asked：反问这一事实本身可统计（反问准确率 = 被确认 / 反问总次数）。
+            container = story_id
+            if not container and any(t == "full" for _, _, t in options):
+                try:
+                    container = _ensure_story(text, user_id, chat_id, flow_name="")
+                except Exception as exc:  # noqa: BLE001 - 建容器失败 ⇒ 仍反问（可见）
+                    print(f"[business-line] ⚠️ 漏命中裸容器创建失败: {exc}", flush=True)
+                    container = ""
+                if container:
+                    _notify_story_auto_created(chat_id, container)
+            hit.decision = "asked"
+            ask_part = _build_business_line_miss_prompt(host, options, container or "")
+            _pending_business_line[(chat_id, user_id)] = (
+                frozenset(key for key, _, _ in options),
+                [],
+                _BL_ASK_MISS,
+                time.time(),
+            )
+
+    # ── 采集：任何一次判定都落一条事件（append-only；失败静默，绝不阻塞主流程）──
+    try:
+        record_business_line_event(hit)
+    except Exception:  # noqa: BLE001
+        pass
+
+    zone2_part = plan.text if (hit.decision in ("auto", "selected") and plan.text) else ""
+    return zone2_part, ask_part
 
 
 # ── 自动创建 Story 的流程型 Flow 集合 · Auto-Story flow set ──────────
@@ -3755,7 +4000,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     inject_skill_matches = [fm for fm in flow_matches if fm.rule.action == Action.INJECT_SKILL]
 
     # Flow 命中统计埋点（scan 命中）：每消息批量一次，写失败静默跳过
-    _usage_tracker.record_hits([fm.rule.target for fm in run_flow_matches])
+    _usage_tracker.record_scan_hits([fm.rule.target for fm in run_flow_matches])
 
     # ── 动作指令闸门（R5）：剔除「把动作当成新需求」的命中 ──
     # 「归档这个 story …看下」这类消息里命中的只是动作词 ⇒ 不是新需求：
@@ -3820,10 +4065,10 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         )
         if instr:
             # 唯一命中采纳埋点：use_count；若上轮多命中反问过 → 落选者
-            # miss_count + chosen_over 纠偏。写失败静默跳过。
-            _usage_tracker.record_use(
+            # rejected_count + adopted_over 纠偏。写失败静默跳过。
+            _usage_tracker.record_adoption(
                 fm.rule.target,
-                beaten=_consume_pending_losers(chat_id, user_id, fm.rule.target),
+                rejected=_consume_pending_losers(chat_id, user_id, fm.rule.target),
             )
             if story_id and fm.rule.target in AUTO_STORY_FLOWS:
                 instr = _inject_flow_context(instr, story_id, _workspace_path)
@@ -3834,6 +4079,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 checklist_name,
                 note=fm.companion_note,
                 companion_flow=fm.rule.target,
+                # 环境画像：清单按 host 选配（无 host_profile 的老清单输出逐字符不变）
+                host=_environment_host(),
                 # 清单正文真被读入才算「用过」；技能缺失走降级文案 ⇒ 不记
                 on_inject=lambda n: _record_skill_load(n, kind="skill"),
             )
@@ -3853,7 +4100,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             flow_manifests = []
         else:
             flow_instructions_parts.append(_build_flow_selection_prompt(run_flow_matches))
-            # 记录多命中候选（用户澄清后唯一命中 → 纠偏数据 miss/chosen_over）
+            # 记录多命中候选（用户澄清后唯一命中 → 纠偏数据 rejected/adopted_over）
             _pending_flow_selection[(chat_id, user_id)] = (
                 frozenset(fm.rule.target for fm in run_flow_matches),
                 time.time(),
@@ -3881,6 +4128,24 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 f"{FLOW_SELECTOR_OPTIONS}\n"
                 f"不确定就用 coding-flow。"
             ))
+
+    # ── 业务线命中路径（设计 §八：接线点 = 本文件）────────────────────────────
+    # 单命中 ⇒ 四段式装配块（Zone 2，与流程注入同通道）；多命中 / 漏命中弱信号 ⇒
+    # 反问块（user 前缀强注入）；每一次判定都落一条事件（append-only JSONL）。
+    # 🔴 与 flow 的反问互斥：本轮 flow 已在反问（多命中 / 低置信确认 / 闸门抑制）⇒
+    #    业务线这一轮**只采集不反问** —— 同一轮两条反问会把模型带偏。
+    _bl_zone2_part, _bl_ask_part = _business_line_path(
+        text,
+        chat_id=chat_id,
+        user_id=user_id,
+        raw=raw,
+        story_id=story_id,
+        flow_asking=bool(
+            story_confirm or len(run_flow_matches) > 1 or _suppress_flow_ask
+        ),
+    )
+    if _bl_zone2_part:
+        flow_instructions_parts.append(_bl_zone2_part)
 
     if flow_instructions_parts:
         context_builder.set_flow_instructions("\n\n".join(flow_instructions_parts))
@@ -3978,6 +4243,13 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         story_ctx = _build_story_context(existing_story)
         if story_ctx:
             prefix_parts.append(story_ctx)
+
+    # ── 业务线反问（多命中 / 漏命中弱信号）⇒ user 前缀强注入 ──────────────────
+    # 与 flow 的反问同通道、同理由：Zone 2（system prompt 中段）易被忽略，
+    # 「请先向用户确认」这类反问必须走 user 前缀。本轮是否反问已在
+    # ``_business_line_path`` 里与 flow 的反问互斥判定（flow_asking）。
+    if _bl_ask_part:
+        prefix_parts.append(_bl_ask_part)
 
     # ── 复盘结论回注（只 Top N 结论条目）──────────────────────────────────
     # 学习复盘的结论性条目（矛盾 / 过时 / 建议）回注进模型上下文 —— 只有结论进来，

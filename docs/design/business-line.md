@@ -179,6 +179,20 @@
 
 **原则**：宁可漏、不可错 —— 漏了走「裸容器 + 反问」，错了会带着错的清单执行。
 
+**弱信号判据（落地口径 · 批次 2）**：反问**不与「未命中」等价** —— 未命中仍照记
+`decision = none`（采集不丢），只有过闸的弱信号才反问。四条同时成立：
+
+| 条件 | 落点 |
+|---|---|
+| 业务线零候选（`decision = none`） | `build_hit` |
+| 环境画像**已判定**，且该 host 上**存在**业务线（有可反问的对象） | `_bl_lines_on_host` |
+| 入站是**人类的新需求**（非分身唤醒 / 非对端消息） | 复用来源闸 `_inbound_skips_flow_matching` |
+| 消息含**请求语义**（提需求 / 显式点名流程 / 动作指令前缀） | 复用流程侧同一套语义正则，**不另起一套** |
+
+反问过闸即 `decision = asked`（反问这一事实本身可统计）；反问当轮建**裸容器**（仅当该
+host 上的业务线 `tracking = full`；`light` = 注入即止、不开单）。反问与流程侧的反问
+**互斥**：本轮流程已在反问 ⇒ 业务线只采集、不反问（同一轮两条反问会把模型带偏）。
+
 ---
 
 ## 六、命中率的统计闭环
@@ -195,7 +209,8 @@
 
 ### 6.2 采集：事件模型
 
-append-only JSONL，每条消息一行：
+append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_line_events.jsonl`，
+可用 `SHEPHERD_BUSINESS_LINE_EVENTS` 覆盖）：
 
 | 字段 | 含义 |
 |---|---|
@@ -212,6 +227,16 @@ append-only JSONL，每条消息一行：
 
 - **必须记候选集（含落选）** —— [技能系统](skills.md) 已判定「落选次数是最有价值的纠偏数据」。只记赢家就无从调消歧
 - **必须记消息原文** —— 挖掘「别名候选」必须知道用户原话；只留计数则无从挖起
+
+**三条落地纪律（批次 2）**：
+
+- **字段同源** —— 一行就是 `BusinessLineHit.to_dict()`，落盘模块**不定义字段**（不存在「命中 A、采集到 B」的第二次真相）
+- **语料全量** —— `msg` 原文不截断、不设时间窗口；**保留策略是配置项**（体积上限 / 保留天数），默认 = 全量（什么都不裁）
+- **采集无开关** —— 分析器可关（§6.8），采集照常（关闭分析不丢语料）；写失败静默降级（统计绝不阻塞主流程）
+
+`decision` 的四个值各有出处：单命中 `auto`；多命中 `asked`；**漏命中过弱信号闸反问**
+也记 `asked`（§5.6，反问准确率 = 被确认次数 / 反问总次数）；用户答复后当轮记 `selected`
+（并把上轮候选集与落选一并落盘）。
 
 ### 6.3 三类负样本
 
@@ -279,6 +304,9 @@ append-only JSONL，每条消息一行：
 
 - 分析器**可开关**，且**指定执行者**：默认由框架的编排智能体承担，可由配置改指或关闭（并非所有部署都启用编排智能体）
 - 采集与分析解耦：即使分析器关闭，采集仍应照常运行（关闭分析不丢语料）
+- **采集侧没有开关**（批次 2 落地）：命中路径每次都落一条事件，写失败静默降级；
+  落盘位置与保留策略两个配置项——`SHEPHERD_BUSINESS_LINE_EVENTS`（路径覆盖）与
+  `Retention(max_bytes / max_age_days)`（默认全量，见 `flow/business_line_events.py`）
 
 ---
 
@@ -299,6 +327,20 @@ append-only JSONL，每条消息一行：
 
 **纪律**：改名必须**同步更新文档与调用点**，不留「旧名还在、语义已变」的中间态。
 
+**落地状态（批次 2 已执行）**：上表除 `maturity`（`process/`，属批次 3 的 `track_level`
+接入面）外，其余已全部落地：
+
+- `.usage.json` 字段：`hit_count` / `use_count` / `load_count` / `rejected_count`（落选）/
+  `missed_count`（漏命中）/ `adopted_over` / `last_{hit,used,rejected,missed,loaded}_at`；
+  `view_count`（`hit_count` 的镜像赋值，无信息量）**删除**
+- 方法：`record_scan_hits` / `record_adoption(name, rejected=…)` / `record_missed` / `record_implicit_load`；
+  `ensure_entries` 改为**缺键则补**（老条目不再永远缺列）
+- **旧数据读取兼容**（不做静默截断）：老 `.usage.json` 里的 `miss_count` → `rejected_count`、
+  `chosen_over` → `adopted_over`、`last_miss_at` → `last_rejected_at` 由**读取迁移**完成
+  （旧名是旧语义的唯一载体，迁移表是旧名在代码里的唯一去处：`skills/usage_tracker.py`）
+- 埋点写入方 `kind="business-line"`（业务线是实体层，不是技能 ⇒ 侧车里用 `type` 区分）
+
+
 ---
 
 ## 八、代码位置
@@ -309,17 +351,19 @@ append-only JSONL，每条消息一行：
 - `src/shepherd/flow/db.py` — 表结构幂等自愈（flow.db 不走 MigrationRunner）
 - `src/shepherd/migrations/021_business_lines.sql` — 版本化迁移（新鲜安装与测试的权威）· **批次 1**
 - `src/shepherd/gateway/business_line_injector.py` — 四段式注入渲染 + 可见回执 · **批次 1**
+- `src/shepherd/flow/business_line_events.py` — 命中事件 append-only JSONL 落盘 + 读取（批次 3 分析器的语料入口）· **批次 2**
 - `src/shepherd/gateway/flow_enforcer.py` — 命中与清单注入（`build_checklist_instruction` 增 `host` 选清单）
 - `src/shepherd/skills/ops-check-{linux,windows}-checklist/` — 清单技能（由业务线持有，正文不变）· **批次 1**
-- `src/shepherd/skills/usage_tracker.py` — 埋点写入（待按 §七 修正命名与字段）
+- `src/shepherd/skills/usage_tracker.py` — 埋点写入（§七 命名与字段修正）· **批次 2**
 - `src/shepherd/skills/flow_scanner.py` — 触发自声明编译（业务线触发并入规则表）
-- `src/shepherd/gateway/run_feishu.py` — 命中路径接线点（采集写入）
+- `src/shepherd/gateway/run_feishu.py` — 命中路径接线点（`plan_injection` 接入 + 采集写入 + 漏命中反问 + 环境画像判定）· **批次 2**
 - `src/shepherd/process/` — 骨架模板解析与确认闸门（`track_level` 接入点）
 - `src/shepherd/flow/` — 实体层（业务线定义与 Story 实例）
 - `src/shepherd/learning/` — 归因与建议的落点
 
 **已落地（批次 1）**：业务线定义与解析、四段式注入与可见回执、实体表登记与版本。
-**待落地（批次 2/3）**：命中事件采集（append-only JSONL）、归因分析器、`track_level` 驱动确认强度。
+**已落地（批次 2）**：命中事件采集（append-only JSONL）、埋点按 §七 改名接线、漏命中弱信号反问、`plan_injection` 接入消息路径（含环境画像判定）。
+**待落地（批次 3）**：归因分析器（只出建议）、`track_level` 驱动确认强度、`outcome` 的纠正/执行信号接线。
 
 ---
 
@@ -329,10 +373,13 @@ append-only JSONL，每条消息一行：
 # 业务线定义与解析（解析确定 · 缺绑定显式报错）
 python3 -m pytest tests/ -k business_line -q
 
+# 命中采集 + 漏命中反问（事件一行一消息 · 字段非哑 · 弱信号判据）
+python3 -m pytest tests/test_business_line_events.py -q
+
 # 命中与消歧（多命中出候选 · 弱信号反问 · 回执字段）
 python3 -m pytest tests/ -k "flow_enforcer or scanner" -q
 
-# 埋点与统计（字段非哑 · 落选可观测 · 归因建议带证据）
+# 埋点与统计（字段非哑 · 落选可观测 · 旧名迁移不截断）
 python3 -m pytest tests/ -k usage -q
 
 # 骨架模板与确认闸门（track_level 驱动确认强度）
@@ -343,6 +390,16 @@ python3 -m pytest tests/ -q
 ```
 
 **实际操作路径**：定义一条含两种环境画像的业务线 → 以同一句话在两种环境下各触发一次 → 断言两次装配的骨架相同、清单不同 → 制造一次多命中（应出候选而不出装配单）→ 制造一次弱信号（应反问而非静默）→ 检查事件日志能回答「为什么没命中 / 为什么被否」。
+
+批次 2 的可复现检查（事件日志落地）：
+
+```bash
+# 落盘路径（可用环境变量覆盖）
+echo "$SHEPHERD_HOME/data/business_line_events.jsonl"     # 或 SHEPHERD_BUSINESS_LINE_EVENTS
+# 一行一条消息；键集 = BusinessLineHit.to_dict()
+tail -1 "$SHEPHERD_HOME/data/business_line_events.jsonl" | python3 -c \
+  "import json,sys; row=json.load(sys.stdin); print(sorted(row)); print(row['decision'], row['candidates'])"
+```
 
 **文档一致性**：`bash scripts/check-docs.sh`。
 

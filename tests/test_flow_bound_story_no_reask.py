@@ -626,6 +626,9 @@ def _build_process_message(captured: list, *, session_story, plan_override=None)
         "_unfinished_archive_note": lambda *a, **k: "",
         "_inject_flow_context": lambda instr, sid, ws: instr,
         "_consume_pending_losers": lambda *a, **k: set(),
+        # 业务线命中路径（本卡不测；桩掉 ⇒ 行为与接线前逐字相同）
+        "_business_line_path": lambda *a, **k: ("", ""),
+        "_environment_host": lambda: "linux",
         "_record_skill_load": lambda *a, **k: None,
         "_notify_story_auto_created": lambda *a, **k: None,
         "_injection_audit": lambda *a, **k: None,
@@ -655,7 +658,7 @@ def _build_process_message(captured: list, *, session_story, plan_override=None)
         "_pending_flow_selection": {},
         "_in_flight_message_ids": set(),
         "_usage_tracker": SimpleNamespace(
-            record_hits=lambda *a, **k: None, record_use=lambda *a, **k: None
+            record_scan_hits=lambda *a, **k: None, record_adoption=lambda *a, **k: None
         ),
         "_workspace_path": "/tmp/ws",
         "_profile_config": {"runtime": {"gateway_timeout": 5}, "model": {"default": "m"}},

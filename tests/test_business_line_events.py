@@ -1,0 +1,486 @@
+"""业务线命中采集（事件日志）+ 漏命中反问 —— 批次 2 验收单测。
+
+设计依据 · Design: docs/design/business-line.md
+  §6.2 采集（append-only JSONL · 字段与回执同源 · 全量语料）
+  §6.7 埋点纪律（**字段非哑**：每个字段都能改变某一次决策）
+  §5.6 漏命中：由模型反问（弱信号 + 裸容器），不静默丢弃、不静默记录
+  §七 命名一致性（旧名清零 / 旧数据读取兼容）
+
+断言 · Assertions:
+  · 事件一行一条、只追加；字段键集**恒等于** ``BusinessLineHit.to_dict()``（不另造同义字段）
+  · 语料全量：``msg`` 原文不截断、不设时间窗口（保留策略是配置项，默认全量）
+  · 四种 decision（auto / asked / selected / none）都被真实产生；candidates / chosen /
+    rejected / outcome / span / confidence 都有真实取值（非哑）
+  · 漏命中 + 弱信号 ⇒ 反问块（user 前缀）+ 裸容器 + ``decision = asked``；无弱信号 ⇒ 只记 none
+  · 反问答复当轮消费 ⇒ 落选（rejected/adopted_over）与漏命中（missed）埋点各就各位
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+
+import pytest
+
+from shepherd.flow import business_line as BL
+from shepherd.flow.business_line_events import (
+    BusinessLineEventLog,
+    Retention,
+    default_events_path,
+    hit_keys,
+    record_hit,
+)
+from shepherd.gateway.business_line_injector import plan_injection
+
+REPO = Path(__file__).resolve().parents[1]
+RUN_FEISHU = REPO / "src/shepherd/gateway/run_feishu.py"
+_SRC = RUN_FEISHU.read_text(encoding="utf-8")
+_TREE = ast.parse(_SRC)
+
+
+# ── 定义样例（自定义定义集：不依赖仓库内的 ops-check 内容）──────────────
+
+def _write_defs(tmp_path, rows, *, default_host: str = "linux") -> dict:
+    """把 ``[(key, name, triggers, tracking)]`` 落成 YAML 定义集并加载。"""
+    d = tmp_path / "defs"
+    d.mkdir(parents=True, exist_ok=True)
+    for key, name, triggers, tracking in rows:
+        trig = "[" + ", ".join(json.dumps(t, ensure_ascii=False) for t in triggers) + "]"
+        dh = f"default_host: {default_host}\n" if default_host else ""
+        (d / f"{key}.yaml").write_text(
+            f"key: {key}\nname: {name}\nskeleton: ops-flow\n"
+            f"host_profiles: [linux]\n{dh}"
+            f"tracking: {tracking}\ntriggers: {trig}\npriority: 50\n",
+            encoding="utf-8",
+        )
+    return BL.load_all(dirs=[str(d)])
+
+
+@pytest.fixture
+def single_defs(tmp_path) -> dict:
+    return _write_defs(tmp_path, [("ops-check", "运维检查", ["运维检查"], "full")])
+
+
+@pytest.fixture
+def multi_defs(tmp_path) -> dict:
+    return _write_defs(
+        tmp_path,
+        [
+            ("line-a", "甲线", ["巡检", "甲检查"], "full"),
+            ("line-b", "乙线", ["巡检", "乙检查"], "full"),
+        ],
+    )
+
+
+# ── B1 · 事件日志（append-only JSONL）─────────────────────────────
+
+class TestEventLog:
+    def test_record_one_line_per_message(self, tmp_path):
+        log = BusinessLineEventLog(path=str(tmp_path / "events.jsonl"))
+        assert log.record(BL.build_hit("帮我做一次运维检查", "linux", profile="p", chat_id="c", ts="T")) is True
+
+        rows = log.read_all()
+        assert len(rows) == 1
+        assert rows[0]["msg"] == "帮我做一次运维检查"
+        assert rows[0]["decision"] == "auto"
+        assert (tmp_path / "events.jsonl").read_text(encoding="utf-8").count("\n") == 1
+
+    def test_append_only_keeps_order(self, tmp_path):
+        log = BusinessLineEventLog(path=str(tmp_path / "events.jsonl"))
+        for i in range(3):
+            log.record(BL.build_hit(f"消息{i}", "linux", ts=f"t{i}"))
+
+        rows = log.read_all()
+        assert [r["msg"] for r in rows] == ["消息0", "消息1", "消息2"]
+
+    def test_keyset_is_exactly_the_hit_dict_keys(self, tmp_path):
+        """字段键集与回执**同源**：不新增同义字段、不漏字段（避免「命中 A、采集到 B」）。"""
+        log = BusinessLineEventLog(path=str(tmp_path / "events.jsonl"))
+        hit = BL.build_hit("运维检查", "linux", profile="p", chat_id="c", ts="T")
+        log.record(hit)
+
+        assert tuple(log.read_all()[0].keys()) == hit_keys()
+        assert tuple(hit.to_dict().keys()) == hit_keys()
+
+    def test_corpus_is_full_text_and_never_truncated(self, tmp_path):
+        """全量语料：原文（含换行 / 长文）逐字保留，不截断、不设时间窗口。"""
+        log = BusinessLineEventLog(path=str(tmp_path / "events.jsonl"))
+        text = "第一行\n第二行\n" + "长" * 5000
+        log.record(BL.build_hit(text, "linux"))
+
+        assert log.read_all()[0]["msg"] == text
+
+    def test_default_retention_is_full(self, tmp_path):
+        """默认**全量**：保留策略是配置项，未配置就什么都不裁。"""
+        log = BusinessLineEventLog(path=str(tmp_path / "events.jsonl"))
+        assert log.retention.enabled is False
+        for i in range(200):
+            log.record(BL.build_hit(f"消息{i}", "linux"))
+        assert len(log.read_all()) == 200
+
+    def test_retention_when_configured_keeps_newest(self, tmp_path):
+        """配置了体积上限才裁剪：保留最新行（默认不发生 ⇒ 全量语义不变）。"""
+        log = BusinessLineEventLog(
+            path=str(tmp_path / "events.jsonl"), retention=Retention(max_bytes=200)
+        )
+        for i in range(50):
+            log.record(BL.build_hit(f"消息-{i:03d}", "linux"))
+
+        rows = log.read_all()
+        assert 0 < len(rows) < 50
+        assert rows[-1]["msg"] == "消息-049"          # 最新那条一定在
+        assert (tmp_path / "events.jsonl").stat().st_size <= 200 + 96
+
+    def test_corrupt_line_skipped_others_kept(self, tmp_path):
+        p = tmp_path / "events.jsonl"
+        log = BusinessLineEventLog(path=str(p))
+        log.record(BL.build_hit("好行1", "linux"))
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("{半截 json\n")
+        log.record(BL.build_hit("好行2", "linux"))
+
+        assert [r["msg"] for r in log.read_all()] == ["好行1", "好行2"]
+
+    def test_write_failure_is_silent(self, tmp_path):
+        """写失败（父路径是文件）→ 返回 False，不抛异常（统计绝不阻塞主流程）。"""
+        blocker = tmp_path / "blocker"
+        blocker.write_text("i am a file", encoding="utf-8")
+        log = BusinessLineEventLog(path=str(blocker / "sub" / "events.jsonl"))
+        assert log.record(BL.build_hit("x", "linux")) is False
+
+    def test_default_path_env_override(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("SHEPHERD_BUSINESS_LINE_EVENTS", str(tmp_path / "custom.jsonl"))
+        assert default_events_path() == str(tmp_path / "custom.jsonl")
+        monkeypatch.delenv("SHEPHERD_BUSINESS_LINE_EVENTS")
+        assert default_events_path().endswith("business_line_events.jsonl")
+
+    def test_module_level_record_hit_uses_given_log(self, tmp_path):
+        log = BusinessLineEventLog(path=str(tmp_path / "events.jsonl"))
+        assert record_hit(BL.build_hit("运维检查", "linux"), log=log) is True
+        assert len(log.read_all()) == 1
+
+    def test_missing_file_reads_empty(self, tmp_path):
+        assert BusinessLineEventLog(path=str(tmp_path / "nope.jsonl")).read_all() == []
+
+
+# ── B1/B4 · 字段非哑：事件里的每个字段都有真实取值 ────────────────────
+
+class TestFieldsAreNotDumb:
+    """设计 §6.7：答不上「它改变了哪一次决策」的字段就是哑数据 ⇒ 这里逐字段证明非哑。"""
+
+    def test_single_hit_event_fields(self):
+        hit = BL.build_hit(
+            "帮我做一次运维检查", "linux", profile="probe", chat_id="oc_1", ts="2026-10-11T20:00:00+0800"
+        )
+        row = hit.to_dict()
+        assert row["ts"] and row["profile"] == "probe" and row["chat_id"] == "oc_1"
+        assert row["msg"] == "帮我做一次运维检查"     # 原文（别名挖掘的唯一依据）
+        assert row["host"] == "linux"                  # 环境画像（消歧维度）
+        assert row["decision"] == "auto"
+        assert row["chosen"] == "ops-check"            # 归属
+        assert row["outcome"] in BL.OUTCOMES
+        assert len(row["rule_version"]) == 16          # 定义集指纹（验证期比对）
+
+        cand = row["candidates"][0]
+        assert cand["line"] == "ops-check"
+        assert cand["matched_by"] == "运维检查"        # 依据哪个词
+        assert cand["span"] == [5, 9]                  # 原文坐标（可定位、可回放）
+        assert cand["confidence"] in (BL.CONFIDENCE_HIGH, BL.CONFIDENCE_LOW)
+
+    def test_span_is_original_text_coordinates(self):
+        text = "帮我做一次运维检查"
+        cand = BL.build_hit(text, "linux").candidates[0]
+        start, end = cand["span"]
+        assert text[start:end] == cand["matched_by"]
+
+    def test_decision_values_all_reachable(self, multi_defs):
+        """四种 decision 都能被真实产生（域值不是摆设）。"""
+        seen = set()
+        seen.add(BL.build_hit("帮我做一次运维检查", "linux").decision)          # auto
+        seen.add(BL.build_hit("做一次巡检", "linux", definitions=multi_defs).decision)  # asked
+        seen.add(BL.build_hit("今天天气不错", "linux").decision)                  # none
+        assert seen == {"auto", "asked", "none"}
+        assert BL.DECISIONS == frozenset({"auto", "asked", "selected", "none"})
+
+    def test_candidates_include_losers(self, multi_defs):
+        """候选集**含落选**（只记赢家就无从调消歧）。"""
+        hit = BL.build_hit("做一次巡检", "linux", definitions=multi_defs)
+        assert {c["line"] for c in hit.candidates} == {"line-a", "line-b"}
+        assert hit.chosen == ""            # 多命中不出装配单 ⇒ 未定
+        assert hit.rejected == []          # 落选要等用户选定当轮才成立（selected 事件）
+
+
+# ── AST 提取（run_feishu 不能 import）· 命中路径真源码 ──────────────────
+
+def _assignment(name: str):
+    for node in _TREE.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == name:
+                    try:
+                        return ast.literal_eval(node.value)
+                    except (ValueError, SyntaxError):
+                        ns: dict = {"re": __import__("re")}
+                        exec(compile(ast.Module(body=[node], type_ignores=[]), f"<rf:{name}>", "exec"), ns)
+                        return ns[name]
+    raise NameError(name)
+
+
+def _function(name: str, extra_ns: dict | None = None):
+    node = next(n for n in _TREE.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    ns = {"print": lambda *a, **k: None, **(extra_ns or {})}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), f"<rf:{name}>", "exec"), ns)
+    return ns[name]
+
+
+class _Sink:
+    """埋点捕获（替代真实 .usage.json）：记录调用不改盘。"""
+
+    def __init__(self) -> None:
+        self.adoptions: list[tuple[str, list[str], str]] = []
+        self.missed: list[list[str]] = []
+
+    def record_adoption(self, name, *, rejected=None, kind="flow"):
+        self.adoptions.append((name, list(rejected or []), kind))
+
+    def record_missed(self, names, *, kind="flow"):
+        self.missed.append(list(names))
+
+
+@pytest.fixture
+def bl_path(tmp_path):
+    """``_business_line_path`` 的真源码 + 受控外部件（事件/埋点/建容器捕获）。"""
+    events: list[dict] = []
+    usage = _Sink()
+    created: list[str] = []
+    prints: list[str] = []
+    definitions: dict = {}
+    host = {"value": "linux"}
+
+    # 组件层级：先建子函数（真源码），再喂给 _business_line_path 的命名空间
+    regexes = {
+        "_CREATE_SEMANTIC_RE": _assignment("_CREATE_SEMANTIC_RE"),
+        "_EXPLICIT_FLOW_REQUEST_RE": _assignment("_EXPLICIT_FLOW_REQUEST_RE"),
+        "_ACTION_VERB_PREFIX_RE": _assignment("_ACTION_VERB_PREFIX_RE"),
+    }
+    ns: dict = {
+        **regexes,
+        "time": __import__("time"),
+        "_PENDING_BUSINESS_LINE_TTL": 600.0,
+        "_pending_business_line": {},
+        "_BL_ASK_MULTI": "multi",
+        "_BL_ASK_MISS": "miss",
+        "_bl_now": lambda: "2026-10-11T20:00:00+0800",
+        "print": lambda *a, **k: prints.append(" ".join(str(x) for x in a)),
+    }
+    for fn in (
+        "_bl_miss_is_weak",
+        "_bl_lines_on_host",
+        "_build_business_line_miss_prompt",
+        "_consume_pending_business_line",
+    ):
+        ns[fn] = _function(fn, ns)
+    ns["_inbound_skips_flow_matching"] = _function("_inbound_skips_flow_matching")
+    ns.update(
+        {
+            "PROFILE": "probe",
+            "BusinessLineError": BL.BusinessLineError,
+            "plan_business_line_injection": plan_injection,
+            "build_business_line_hit": BL.build_hit,
+            "record_business_line_event": lambda hit: events.append(hit.to_dict()),
+            "_usage_tracker": usage,
+            "_business_lines": lambda: definitions,
+            "_environment_host": lambda: host["value"],
+            "_ensure_story": lambda text, user_id, chat_id, flow_name="": (
+                created.append(flow_name) or "story-1"
+            ),
+            "_notify_story_auto_created": lambda *a, **k: None,
+        }
+    )
+    fn = _function("_business_line_path", ns)
+
+    def call(text, *, chat_id="oc_1", user_id="ou_1", raw=None, story_id="", flow_asking=False):
+        return fn(
+            text,
+            chat_id=chat_id,
+            user_id=user_id,
+            raw=raw if raw is not None else {"event": {"message": {}}},
+            story_id=story_id,
+            flow_asking=flow_asking,
+        )
+
+    class Env:
+        def __init__(self) -> None:
+            self.call = call
+            self.events = events
+            self.usage = usage
+            self.created = created
+            self.prints = prints
+            self.pending = ns["_pending_business_line"]
+            self.definitions = definitions
+            self.set_host = lambda v: host.__setitem__("value", v)
+
+        def set_defs(self, defs: dict) -> None:
+            definitions.clear()
+            definitions.update(defs)
+
+    return Env()
+
+
+# ── B2/B3 · 命中路径接线（注入 + 采集 + 反问）────────────────────────
+
+class TestBusinessLinePath:
+    def test_single_hit_injects_assembly_and_records_auto(self, bl_path, single_defs):
+        bl_path.set_defs(single_defs)
+        zone2, ask = bl_path.call("帮我做一次运维检查")
+
+        assert "【业务线：运维检查" in zone2          # 四段式装配块（Zone 2）
+        assert "🧾 回执" in zone2                    # 可见回执（模型不再自我纠错的补偿）
+        assert ask == ""                             # 单命中不反问
+        assert bl_path.events[-1]["decision"] == "auto"
+        assert bl_path.events[-1]["chosen"] == "ops-check"
+        assert bl_path.events[-1]["host"] == "linux"
+        assert bl_path.events[-1]["profile"] == "probe"
+        assert bl_path.events[-1]["chat_id"] == "oc_1"
+
+    def test_multi_hit_asks_candidates_without_assembly(self, bl_path, multi_defs):
+        bl_path.set_defs(multi_defs)
+        zone2, ask = bl_path.call("做一次巡检")
+
+        assert zone2 == ""                           # 多命中不出装配单
+        assert "请确认" in ask
+        assert "line-a" in ask and "line-b" in ask
+        assert bl_path.events[-1]["decision"] == "asked"
+        assert len(bl_path.events[-1]["candidates"]) == 2
+        assert bl_path.pending[("oc_1", "ou_1")][2] == "multi"
+
+    def test_multi_hit_answer_records_adoption_and_rejected(self, bl_path, multi_defs):
+        bl_path.set_defs(multi_defs)
+        bl_path.call("做一次巡检")                   # ① 多命中反问
+        bl_path.call("甲检查")                       # ② 用户答选（只命中 line-a）
+
+        last = bl_path.events[-1]
+        assert last["decision"] == "selected"        # 反问被答上 ⇒ selected（可统计）
+        assert last["chosen"] == "line-a"
+        assert last["rejected"] == ["line-b"]        # 落选项（最有价值的纠偏数据）
+        assert len(last["candidates"]) == 2          # 上轮候选集随答案一起落盘
+        assert bl_path.usage.adoptions == [("line-a", ["line-b"], "business-line")]
+
+    def test_miss_hit_with_weak_signal_asks_and_opens_container(self, bl_path, single_defs):
+        """漏命中 + 弱信号 ⇒ 裸容器 + 反问；记 decision=asked（反问本身可统计）。"""
+        bl_path.set_defs(single_defs)
+        zone2, ask = bl_path.call("需要做一次日常维护")   # 未命中任何触发词/别名
+
+        assert zone2 == ""
+        assert "业务线漏命中" in ask
+        assert "运维检查" in ask                    # 反问对象（该 host 上可用的业务线）
+        assert "host=linux" in ask
+        assert "story-1" in ask                     # 裸容器已建（full 跟踪）
+        assert bl_path.created == [""]              # flow_name="" ⇒ 裸容器，不绑流程
+        assert bl_path.events[-1]["decision"] == "asked"
+        assert bl_path.events[-1]["candidates"] == []
+        assert bl_path.pending[("oc_1", "ou_1")][2] == "miss"
+
+    def test_miss_ask_confirmed_records_missed(self, bl_path, single_defs):
+        """反问当轮即补上 ⇒ 记漏命中（别名生长的直接燃料）。"""
+        bl_path.set_defs(single_defs)
+        bl_path.call("需要做一次日常维护")             # ① 漏命中反问
+        bl_path.call("运维检查")                       # ② 用户确认
+
+        assert bl_path.usage.missed == [["ops-check"]]
+        last = bl_path.events[-1]
+        assert last["decision"] == "selected"
+        assert last["chosen"] == "ops-check"
+
+    def test_miss_without_weak_signal_is_recorded_only(self, bl_path, single_defs):
+        """闲聊/提问 ⇒ 只记 none（**不反问**：未命中本身极常见，一律反问即噪音）。"""
+        bl_path.set_defs(single_defs)
+        zone2, ask = bl_path.call("今天天气不错")
+
+        assert (zone2, ask) == ("", "")
+        assert bl_path.events[-1]["decision"] == "none"
+        assert bl_path.events[-1]["candidates"] == []
+        assert bl_path.created == []
+        assert bl_path.pending == {}
+
+    def test_action_verb_prefix_is_weak_too(self, bl_path, single_defs):
+        """动作指令前缀（检查/排查/清理…）同样算弱信号（复用流程侧同一判据族）。"""
+        bl_path.set_defs(single_defs)
+        _, ask = bl_path.call("检查一下这台机器")
+        assert "业务线漏命中" in ask
+
+    def test_flow_already_asking_suppresses_business_line_ask(self, bl_path, multi_defs):
+        """与 flow 的反问互斥：本轮 flow 已在问 ⇒ 业务线**只采集不反问**。"""
+        bl_path.set_defs(multi_defs)
+        zone2, ask = bl_path.call("做一次巡检", flow_asking=True)
+
+        assert (zone2, ask) == ("", "")
+        assert bl_path.events[-1]["decision"] == "asked"   # 采集照记
+        assert bl_path.pending[("oc_1", "ou_1")][2] == "multi"
+
+    def test_peer_inbound_skips_everything(self, bl_path, single_defs):
+        """来源闸同策：协议回话 / 分身唤醒 / 对端消息 ⇒ 不跑、不采集、不反问。"""
+        bl_path.set_defs(single_defs)
+        zone2, ask = bl_path.call("帮我做一次运维检查", raw={"_flute_original": {"x": 1}})
+
+        assert (zone2, ask) == ("", "")
+        assert bl_path.events == []
+
+    def test_empty_text_skips(self, bl_path, single_defs):
+        bl_path.set_defs(single_defs)
+        assert bl_path.call("   ") == ("", "")
+        assert bl_path.events == []
+
+    def test_light_tracking_does_not_open_container(self, bl_path, tmp_path):
+        """``tracking: light`` = 注入即止、不开单 ⇒ 反问照发，但**不建容器**。"""
+        defs = _write_defs(tmp_path, [("ops-light", "轻量检查", ["轻量检查"], "light")])
+        bl_path.set_defs(defs)
+        _, ask = bl_path.call("需要做一次常规维护")
+
+        assert "业务线漏命中" in ask
+        assert "Story 容器" not in ask
+        assert bl_path.created == []
+
+    def test_assembly_failure_is_loud_and_does_not_degrade(self, bl_path, tmp_path):
+        """装配失败（host 未判定且无 default_host）⇒ **响亮打印 + 不注入**，事件照记。
+
+        不静默退化：绝不安静地换一套清单（那会带着错的清单执行）。
+        """
+        defs = _write_defs(tmp_path, [("ops-check", "运维检查", ["运维检查"], "full")], default_host="")
+        bl_path.set_defs(defs)
+        bl_path.set_host("")                      # 环境画像未判定
+
+        zone2, ask = bl_path.call("帮我做一次运维检查")
+
+        assert (zone2, ask) == ("", "")            # 不注入（不退化到别的清单）
+        assert any("装配失败" in p for p in bl_path.prints)   # 响亮（人能看到）
+        assert bl_path.events[-1]["decision"] == "auto"       # 采集不丢
+
+
+# ── 事件日志与命中路径的端到端（真实日志文件）─────────────────────────
+
+def test_event_log_consumable_by_analyzer_shape(tmp_path):
+    """批次 3 的分析器靠这份语料 ⇒ 用真实文件跑一遍「写 → 读 → 消费」。"""
+    log = BusinessLineEventLog(path=str(tmp_path / "events.jsonl"))
+    defs = _write_defs(
+        tmp_path,
+        [
+            ("ops-check", "运维检查", ["运维检查", "巡检"], "full"),
+            ("line-b", "乙线", ["巡检"], "full"),
+        ],
+    )
+
+    log.record(BL.build_hit("帮我做一次运维检查", "linux", definitions=defs, profile="p", chat_id="c"))
+    log.record(BL.build_hit("做一次巡检", "linux", definitions=defs, profile="p", chat_id="c"))
+    log.record(BL.build_hit("今天天气不错", "linux", definitions=defs, profile="p", chat_id="c"))
+
+    rows = log.read_all()
+    assert [r["decision"] for r in rows] == ["auto", "asked", "none"]
+    # 可回答「这条为什么没命中」：候选为空 + 环境画像在 → 触发词/别名没覆盖
+    miss = rows[2]
+    assert miss["candidates"] == [] and miss["host"] == "linux"
+    # 可回答「这条为什么被否」：多命中的候选集（含每条的依据词）都在
+    assert {c["line"] for c in rows[1]["candidates"]} == {"ops-check", "line-b"}
+    assert all(c["matched_by"] for c in rows[1]["candidates"])
+    assert set(rows[0].keys()) == set(hit_keys())

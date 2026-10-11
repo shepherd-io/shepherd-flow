@@ -226,7 +226,7 @@ Agent 通过工具与技能系统交互（三支：`skill` 单工具五动作、
 - `src/shepherd/skills/discoverer.py` — 多源发现与去重（`SkillDiscoverer`、`SkillDuplicationDetector`、`SkillFormatDetector`）
 - `src/shepherd/skills/flow_validator.py` — 流程技能校验
 - `src/shepherd/skills/flow_scanner.py` — 技能目录扫描（触发自声明 → 规则表 + 关键词索引）
-- `src/shepherd/skills/usage_tracker.py` — 命中统计 sidecar（命中 / 采用 / 落选 / 胜过谁）
+- `src/shepherd/skills/usage_tracker.py` — 命中统计 sidecar（扫到 / 采纳 / 落选 / 漏命中 / 隐式加载）
 - `src/shepherd/context/skill_index.py` — 上下文装配用的技能索引
 - `src/shepherd/tools/skill.py` — `skill` 工具（**单工具五动作**：view / list / create /
   patch / archive；读无门禁，发布动作走工具内角色门禁 + 审计留痕）、`skill_manage.py` — L3 私有层管理

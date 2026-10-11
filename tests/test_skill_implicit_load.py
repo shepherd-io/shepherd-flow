@@ -7,7 +7,7 @@
 它不留读痕 ⇒ 靠流程触发的技能仍被冤判「闲置」。
 
 本文件锁死三件事：
-1. ``UsageTracker.record_load`` 的语义，以及它与 ``record_hits`` 的口径边界
+1. ``UsageTracker.record_implicit_load`` 的语义，以及它与 ``record_scan_hits`` 的口径边界
 2. ``build_flow_instruction`` / ``build_checklist_instruction`` 只在正文**真的
    读入**时回调（技能缺失走降级文案 ⇒ 不回调）
 3. ``CuratorReflector._count_skill_usage`` 双源合并，两个源都不可读时不冤判；
@@ -119,14 +119,14 @@ def backend():
 
 
 # ═══════════════════════════════════════════════════════
-# 1. UsageTracker.record_load 语义 + 与 record_hits 的边界
+# 1. UsageTracker.record_implicit_load 语义 + 与 record_scan_hits 的边界
 # ═══════════════════════════════════════════════════════
 
 class TestRecordLoad:
     def test_load_count_and_timestamp(self, tmp_path):
         tr = _mk_tracker(tmp_path)
-        tr.record_load(["demo-flow"])
-        tr.record_load(["demo-flow"])
+        tr.record_implicit_load(["demo-flow"])
+        tr.record_implicit_load(["demo-flow"])
 
         entry = tr.load()["demo-flow"]
         assert entry["load_count"] == 2
@@ -135,29 +135,29 @@ class TestRecordLoad:
     def test_load_does_not_touch_hit_or_use(self, tmp_path):
         """加载与「命中」「采纳」是三个独立口径，互不覆盖。"""
         tr = _mk_tracker(tmp_path)
-        tr.record_load(["demo-flow"])
+        tr.record_implicit_load(["demo-flow"])
         entry = tr.load()["demo-flow"]
         assert entry["hit_count"] == 0
-        assert entry["view_count"] == 0
         assert entry["use_count"] == 0
+        assert entry["rejected_count"] == 0
 
     def test_hits_do_not_touch_load(self, tmp_path):
         """反方向同样成立：scan 命中不是加载（列清单 ≠ 加载）。"""
         tr = _mk_tracker(tmp_path)
-        tr.record_hits(["demo-flow"])
-        tr.record_use("demo-flow")
+        tr.record_scan_hits(["demo-flow"])
+        tr.record_adoption("demo-flow")
         entry = tr.load()["demo-flow"]
         assert entry["load_count"] == 0
         assert entry["last_loaded_at"] == ""
 
     def test_load_empty_is_noop(self, tmp_path):
         tr = _mk_tracker(tmp_path)
-        tr.record_load([])
+        tr.record_implicit_load([])
         assert not (tmp_path / ".usage.json").exists()
 
     def test_load_kind_skill(self, tmp_path):
         tr = _mk_tracker(tmp_path)
-        tr.record_load(["demo-checklist"], kind="skill")
+        tr.record_implicit_load(["demo-checklist"], kind="skill")
         assert tr.load()["demo-checklist"]["type"] == "skill"
 
 
@@ -447,7 +447,7 @@ class TestRunFeishuImplicitLoadWiring:
 
     def test_load_sink_records_implicit_load(self):
         full = (REPO / "src/shepherd/gateway/run_feishu.py").read_text(encoding="utf-8")
-        assert "_usage_tracker.record_load(" in full
+        assert "_usage_tracker.record_implicit_load(" in full
 
 
 @pytest.mark.asyncio
