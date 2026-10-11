@@ -1,0 +1,71 @@
+# 业务线定义 · Business line definition
+#
+# 装配样例（设计 §三.1 的 ``ops-check``）：**一条骨架服务两种环境** ——
+# skeleton 与运行环境无关（ops-flow：准备 → 执行 → 汇报），清单依赖环境
+# （Linux 看 systemctl/journalctl/ss/df，Windows 看服务管理器/事件查看器/netstat -ano）。
+#
+# 纪律：只持**引用**、不持正文 —— 骨架流程正文在 skills/ops-flow/，
+# 清单正文在 skills/ops-check-{linux,windows}-checklist/，本文件绝不复制它们。
+
+key: ops-check
+name: 运维检查
+
+# 骨架（流程技能名）：一个业务线一条骨架，加环境画像后**骨架未改、只有一份**。
+skeleton: ops-flow
+
+# 支持的环境画像（归一为小写）。
+host_profiles:
+  - linux
+  - windows
+
+# 环境画像无法判定时的兜底（必须 ∈ host_profiles）。
+default_host: linux
+
+# 清单族：host → 清单技能名[]（只登记引用，正文在各自 SKILL.md）。
+checklists:
+  linux:
+    - ops-check-linux-checklist
+  windows:
+    - ops-check-windows-checklist
+
+# 本业务需要的能力技能 / 知识技能（暂无 → 显式空表，不引用不存在的技能）。
+capabilities: []
+knowledge: []
+
+# 所需工具（供权限与审批上下文判断）。
+tools:
+  - terminal
+  - read_file
+  - search_files
+
+# full = 同时落结构、走校验；light = 注入即止、不开单。
+tracking: full
+
+# 置信档由统计推导（批次 3）；本批留空 = 未定（走保守确认）。
+track_level: ""
+
+# 强触发词：自带对象搭配的明确信号（对象是**业务名**，比动作短语更概括）。
+triggers:
+  - 运维检查
+  - 例行巡检
+  - 主机巡检
+  - 系统巡检
+
+# 别名：用户可能的不同说法（由统计闭环生长，本批为初始种子）。
+aliases:
+  - 巡检
+  - 检查服务器
+  - 查一下服务器
+  - 服务器检查
+
+# 否定词（命中即排除，治误命中）：这些是「代码类」请求，不属于运维检查。
+negative:
+  - 代码检查
+  - 代码扫描
+  - 代码审查
+  - 代码评审
+  - 接口报错
+  - 500 报错
+
+# 优先级（沿用流程规则区间约定：[0,100]，越大越先）。
+priority: 50

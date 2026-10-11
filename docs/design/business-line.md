@@ -76,7 +76,8 @@
 
 ### 3.2 存储与版本
 
-- 定义落仓库**可审阅、可 diff**；同时登记实体表以便运行时查询
+- 定义落仓库**可审阅、可 diff**（`src/shepherd/flow/business_lines/*.yaml`）；同时登记实体表
+  （`business_lines`）以便运行时查询
 - 每次改动产生**新版本号**，事件日志记录当时生效的版本（见 §6.4 验证）
 - **纪律**：业务线只持**引用**，不持正文 ⇒ 不会出现第二份真相
 
@@ -302,16 +303,23 @@ append-only JSONL，每条消息一行：
 
 ## 八、代码位置
 
+- `src/shepherd/flow/business_line.py` — 业务线定义 / 加载 / 装配解析 / 命中事件（实体层）· **批次 1**
+- `src/shepherd/flow/business_lines/*.yaml` — 定义落仓库（可审阅、可 diff；样例如 `ops-check`）· **批次 1**
+- `src/shepherd/flow/business_line_store.py` — 实体表 `business_lines` 的 CRUD（登记 + 版本）· **批次 1**
+- `src/shepherd/flow/db.py` — 表结构幂等自愈（flow.db 不走 MigrationRunner）
+- `src/shepherd/migrations/021_business_lines.sql` — 版本化迁移（新鲜安装与测试的权威）· **批次 1**
+- `src/shepherd/gateway/business_line_injector.py` — 四段式注入渲染 + 可见回执 · **批次 1**
+- `src/shepherd/gateway/flow_enforcer.py` — 命中与清单注入（`build_checklist_instruction` 增 `host` 选清单）
+- `src/shepherd/skills/ops-check-{linux,windows}-checklist/` — 清单技能（由业务线持有，正文不变）· **批次 1**
 - `src/shepherd/skills/usage_tracker.py` — 埋点写入（待按 §七 修正命名与字段）
 - `src/shepherd/skills/flow_scanner.py` — 触发自声明编译（业务线触发并入规则表）
-- `src/shepherd/gateway/flow_enforcer.py` — 命中与清单注入（`build_checklist_instruction` 增 `host` 选清单）
 - `src/shepherd/gateway/run_feishu.py` — 命中路径接线点（采集写入）
 - `src/shepherd/process/` — 骨架模板解析与确认闸门（`track_level` 接入点）
 - `src/shepherd/flow/` — 实体层（业务线定义与 Story 实例）
 - `src/shepherd/learning/` — 归因与建议的落点
-- `src/shepherd/skills/*-checklist/` — 清单技能（由业务线持有，正文不变）
 
-**待新增**：业务线定义与解析；命中事件采集；归因分析器。
+**已落地（批次 1）**：业务线定义与解析、四段式注入与可见回执、实体表登记与版本。
+**待落地（批次 2/3）**：命中事件采集（append-only JSONL）、归因分析器、`track_level` 驱动确认强度。
 
 ---
 

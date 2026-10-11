@@ -13,7 +13,7 @@ where = ["src"]
 #    后果是**任何干净机器上 `uv sync` / 构建直接失败**（不是警告）—— 实测新解释器
 #    里 editable 装不上本仓库。`*` 对每个包生效，两个平台包各自带上自己的 plugin.yaml。
 [tool.setuptools.package-data]
-"*" = ["plugin.yaml"]
+"*" = ["plugin.yaml", "business_lines/*.yaml", "business_lines/*.yml"]
 
 [project]
 name = "shepherd"

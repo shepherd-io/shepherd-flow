@@ -648,6 +648,22 @@ def ensure_schema() -> None:
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_csf_open
             ON conv_storm_fuse(pair_key) WHERE released_at IS NULL;
+
+        -- ── 业务线（实体层容器）· Business lines ──
+        -- 定义**落仓库、可审阅可 diff**（``flow/business_lines/*.yaml``）；本表是运行期
+        -- **登记 + 版本**面：每次改动产生新版本号，命中事件模型的 ``rule_version`` 与之对应。
+        -- ⚠️ 与 migrations/021_business_lines.sql **逐列一致**（迁移文件是新鲜安装与测试的
+        --    权威；flow.db 不走 MigrationRunner，靠本函数幂等自愈）—— 改一处要改两处。
+        -- ⚠️ 时间戳由写入方**显式赋值**，不依赖列 DEFAULT（生产库可能是旧形态）。
+        CREATE TABLE IF NOT EXISTS business_lines (
+            key             TEXT PRIMARY KEY,
+            name            TEXT NOT NULL DEFAULT '',
+            definition_json TEXT NOT NULL DEFAULT '{}',
+            version         INTEGER NOT NULL DEFAULT 1,
+            created_by      TEXT NOT NULL DEFAULT '',
+            created_at      TEXT,
+            updated_at      TEXT
+        );
     """)
     _ensure_story_content_column(conn)
     _ensure_story_archived_at_column(conn)

@@ -709,11 +709,31 @@ def _load_checklist_skill_md(skill_name: str) -> str | None:
     return None
 
 
+def _normalize_host_profiles(raw: Any) -> list[str]:
+    """frontmatter ``host_profile`` 归一：标量/数组 → 去空小写列表（保序、去重）。
+
+    **未声明（空）= 通用清单** —— 该清单不参与环境选单，输出与引入 host 前逐字符相同。
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        h = str(item).strip().lower()
+        if h and h not in out:
+            out.append(h)
+    return out
+
+
 def build_checklist_instruction(
     skill_name: str,
     note: str = "",
     companion_flow: str = "bug-fix-flow",
     *,
+    host: str = "",
     on_inject: "Callable[[str], None] | None" = None,
 ) -> str:
     """构建领域清单指令文本（从规则选中的清单注入增强区）。
@@ -721,10 +741,19 @@ def build_checklist_instruction(
     从 SKILL.md 加载清单正文，附上 frontmatter 的 companion_flow 声明说明。
     如果技能文件不存在（如内容尚未就绪），返回降级提示而不抛异常。
 
+    **环境画像（host）**：清单 frontmatter 的 ``host_profile``（可选）声明该清单
+    适用的环境；``host`` 为调用方（业务线装配）选定的环境画像。
+
+    - **无 ``host_profile`` 的清单 = 通用清单** ⇒ 无视 ``host``，输出与引入本参数前**逐字符
+      相同**（老技能零改动）。
+    - 声明了 ``host_profile`` 的清单 ⇒ 头部带 ``host=<host>``，并渲染适用环境与归属业务线；
+      ``host`` 不在声明内时附一致性告警（可见层一致性，同 companion_flow 校验）。
+
     Args:
         skill_name: 清单技能名（如 backend-debug-checklist）。
         note: 从规则的多领域词说明（可选）。
         companion_flow: 期望的配套流程名（校验 frontmatter 一致性）。
+        host: 选定的环境画像（业务线装配给出；空 = 未判定）。
         on_inject: **隐式加载埋点回调**（可选）。仅当清单正文**真的从 SKILL.md
             读入**时调用 ``on_inject(skill_name)``；技能缺失走降级文案 ⇒ 不调用
             （降级文案不是「加载了技能」）。默认 ``None`` ⇒ 零副作用。
@@ -745,9 +774,11 @@ def build_checklist_instruction(
         except Exception:
             pass  # 埋点是附加数据，绝不阻断清单注入
 
-    # 解析 frontmatter 获取 description + companion_flow 声明
+    # 解析 frontmatter 获取 description + companion_flow 声明 + 归属/环境画像
     fm_desc = ""
     fm_flow = ""
+    fm_owner = ""
+    host_profiles: list[str] = []
     body = md
     if md.startswith("---"):
         parts = md.split("---", 2)
@@ -757,6 +788,10 @@ def build_checklist_instruction(
                 fm = yaml.safe_load(parts[1].strip()) or {}
                 fm_desc = str(fm.get("description", "")).strip()
                 fm_flow = str(fm.get("companion_flow", "")).strip()
+                # 归属业务线（新字段）：清单归属已升级为业务线；companion_flow 保留兼容读。
+                fm_owner = str(fm.get("owner_business_line", "")).strip()
+                # 环境画像（可选）：**无此声明 = 通用清单** ⇒ 与引入 host 前逐字符相同。
+                host_profiles = _normalize_host_profiles(fm.get("host_profile"))
                 body = parts[2].strip()
             except Exception:
                 body = md
@@ -769,13 +804,27 @@ def build_checklist_instruction(
             f"{companion_flow} 不一致，请核对技能配置。"
         )
 
+    # 环境画像渲染：只有**声明了 host_profile** 的清单才参与（通用清单零改动）。
+    want_host = (host or "").strip().lower()
+    host_suffix = f" · host={want_host}" if (host_profiles and want_host) else ""
+    host_lines = ""
+    if host_profiles:
+        host_lines += f"\n> 🖥️ 适用环境 host_profile：{'、'.join(host_profiles)}"
+        if want_host and want_host not in host_profiles:
+            host_lines += (
+                f"\n⚠️ 当前 host={want_host} 不在本清单声明的 host_profile "
+                f"{host_profiles} 内，请核对清单选配。"
+            )
+    if fm_owner:
+        host_lines += f"\n> 🏷️ 归属业务线 owner_business_line：{fm_owner}"
+
     desc_line = f"\n> {fm_desc}" if fm_desc else ""
     note_line = f"\n> 📌 {note}" if note else ""
 
     return (
-        f"【领域排查清单：{skill_name} · Domain checklist】{desc_line}"
+        f"【领域排查清单：{skill_name} · Domain checklist{host_suffix}】{desc_line}"
         f"{note_line}\n"
         f"> 配合 {companion_flow} 使用：骨架步骤见流程模板，本清单提供该领域专属要点，"
-        f"每步操作对照下列清单逐项检查（可勾选）。{flow_check}\n\n"
+        f"每步操作对照下列清单逐项检查（可勾选）。{flow_check}{host_lines}\n\n"
         f"{body}"
     )
