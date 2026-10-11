@@ -13,6 +13,18 @@ from .conflict_detector import ConflictDetector, ConflictResolver, Conflict, Res
 from .skill_autocreator import SkillAutoCreator, SkillCandidate
 from .curator_reflector import CuratorReflector, ReflectionReport
 from .contradiction_detector import ContradictionDetector, Contradiction
+from .business_line_analyzer import (
+    AnalysisReport,
+    Finding,
+    Metrics,
+    Suggestion,
+    Verification,
+    analyze,
+    analyze_log,
+    apply_suggestion,
+    format_report,
+    read_trail,
+)
 
 __all__ = [
     "ConflictDetector",
@@ -25,4 +37,14 @@ __all__ = [
     "ReflectionReport",
     "ContradictionDetector",
     "Contradiction",
+    "AnalysisReport",
+    "Finding",
+    "Metrics",
+    "Suggestion",
+    "Verification",
+    "analyze",
+    "analyze_log",
+    "apply_suggestion",
+    "format_report",
+    "read_trail",
 ]

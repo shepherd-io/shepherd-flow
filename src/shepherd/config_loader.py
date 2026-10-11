@@ -174,6 +174,25 @@ DEFAULT_CONFIG: dict = {
             "timeout_seconds": 60.0,
         },
     },
+    # ── 业务线成长闭环 · Business-line growth loop ──
+    # 归因分析器（采集 → 归因 → 建议 → 人工确认 → 回写 → 验证 的第 ②③⑥ 步）。
+    # 依据：docs/design/business-line.md §6.5（归因与建议）/ §6.6（回写、验证与置信档）
+    #       / §6.8（运行位置与开关）。
+    # 🔴 三条纪律：
+    #   ① **只出建议** —— 回写必须人工确认（analyzer 自己不得改定义）；
+    #   ② **采集与分析解耦** —— 关掉分析器，采集照常（不丢语料）；
+    #   ③ **指定执行者** —— 默认框架的编排智能体（牧羊人）；Hermes 侧不接这条路径。
+    # 消费方：``learning/business_line_analyzer.py::analyzer_should_run(running_agent)``
+    "business_line": {
+        "analyzer": {
+            # 总开关（上线保险）。关 ⇒ 分析停摆，采集与命中路径**逐字不变**。
+            "enabled": True,
+            # 执行者：只有**正是这个智能体**在跑时才生效（默认牧羊人）。
+            "agent": "muyangren",
+            # 阈值门：样本数低于此值一律不出建议（少样本 ⇒ 结论不可信）。
+            "min_samples": 3,
+        },
+    },
     # ── 安全默认值 ──
     # 🔴 §13.2 裁定 3（2026-09-17）：未绑定 Project ⇒ **不做范围限制**（撤掉 workspace 默认范围）。
     #    这里曾有一个「工作区绑定」开关的默认值 —— **已删**：它全仓**零消费点**

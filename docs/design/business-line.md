@@ -276,6 +276,20 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 - 文本挖掘必须复用与流程触发**同一套结构判据**（专名遮蔽、短语边界），**不得**用裸 n-gram 重叠 —— 后者会在专名内部与跨分句处误报
 - **阈值门**：样本数低于阈值不出建议（少样本 ⇒ 结论不可信）
 
+**落地（批次 3a）**：分析器 = `learning/business_line_analyzer.py`，入口 `analyze()`
+（语料入口恒为 `BusinessLineEventLog.read_all()`）。四类归因的**判据**（结构化字段优先）：
+
+| 归因 | 判据 |
+|---|---|
+| 漏命中 `missed` | `decision == 'asked'` 且 `candidates == []`（弱信号反问的落盘形态） |
+| 落选 `rejected` | `rejected[]` 非空 ⇒ 谁击败了谁、被谁击败 |
+| 误命中 `false-hit` | `decision ∈ {auto, selected}` 且 `outcome ∈ {corrected, abandoned}` |
+| 低置信 `low-confidence` | `decision == 'auto'` 但候选 `confidence == 'low'` |
+
+**纪律落地**：每条结论/建议都带 `Evidence`（原话 + `matched_by`/`span` + `rule_version`）；
+空证据的结论**构造即抛**（`_finding`）⇒ 「无证据不输出」不是靠自觉。文本挖掘仅用于
+「别名候选」一类，且只做**标点切分 + 请求脚手架前缀剥离**（不是裸 n-gram）。
+
 ### 6.6 回写、验证与置信档
 
 **回写留痕**：每次改动记录 `effective_from` + `new_version` + 来源建议 + 样本数 + 证据。
@@ -294,6 +308,18 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 
 **落地接口**：`process/` 的确认闸门已有回调位（由模板静态档位决定是否请求确认），把静态档位换成**由统计推导的档位**即可 —— 这正是[技能系统](skills.md) 已知限制里「成熟度分级（按执行次数/失败率自动调整确认强度）尚在设计中」的那一环。**统计就是它的燃料。**
 
+**落地状态（批次 3a）**：置信档的**统计推导**（`recommend_track_level`：样本少 **或**
+纠正率高 ⇒ 低档；样本足 **且** 纠正率低 ⇒ 高档）与**回写**（写进定义的 `track_level`，
+经 `resolve()` 出现在装配单里）已落地。**确认闸门的消费**（`process/` 的静态档位 →
+统计档位）随 `maturity → confirmation_level` 改名一并落**批次 3b**（本批不动 `process/`）。
+
+**回写与留痕（批次 3a）**：唯一回写入口 `apply_suggestion(suggestion, confirmed_by=…)` ——
+`confirmed_by` 为空**即拒绝**（分析器自己不得改定义）。改动落在
+`flow/business_lines/*.yaml`（**行级编辑，保留注释与排版**；重新解析校验不过则**还原文件**）
++ 登记 `business_lines` 表；留痕落
+`$SHEPHERD_HOME/data/business_line_trail.jsonl`（可用 `SHEPHERD_BUSINESS_LINE_TRAIL` 覆盖），
+每条记「哪次建议 / 依据哪些事件行（+ 证据指纹）/ 谁确认 / 改前改后 `rule_version`」。
+
 ### 6.7 埋点纪律
 
 > **统计的目的不是「记录历史」，而是「改变下一次的判断」。**
@@ -307,6 +333,11 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 - **采集侧没有开关**（批次 2 落地）：命中路径每次都落一条事件，写失败静默降级；
   落盘位置与保留策略两个配置项——`SHEPHERD_BUSINESS_LINE_EVENTS`（路径覆盖）与
   `Retention(max_bytes / max_age_days)`（默认全量，见 `flow/business_line_events.py`）
+- **分析器开关（批次 3a 落地）**：`business_line.analyzer.enabled`（总开关，默认开）+
+  `business_line.analyzer.agent`（执行者，默认 `muyangren`）+ `business_line.analyzer.min_samples`
+  （阈值门，默认 3），默认值只写 `config_loader.DEFAULT_CONFIG`（单一真源）。
+  消费方 `learning/business_line_analyzer.py::analyzer_should_run(running_agent)` ——
+  **执行者不是指定者就不跑**（Hermes 侧不接这条路径）；关掉分析器，采集与命中路径逐字不变。
 
 ---
 
@@ -360,10 +391,13 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 - `src/shepherd/process/` — 骨架模板解析与确认闸门（`track_level` 接入点）
 - `src/shepherd/flow/` — 实体层（业务线定义与 Story 实例）
 - `src/shepherd/learning/` — 归因与建议的落点
+- `src/shepherd/learning/business_line_analyzer.py` — **归因 + 建议 + 验证 + 回写留痕**（批次 3a）
+- `src/shepherd/config_loader.py` — 分析器开关默认值（`business_line.analyzer.*`，单一真源）
 
 **已落地（批次 1）**：业务线定义与解析、四段式注入与可见回执、实体表登记与版本。
 **已落地（批次 2）**：命中事件采集（append-only JSONL）、埋点按 §七 改名接线、漏命中弱信号反问、`plan_injection` 接入消息路径（含环境画像判定）。
-**待落地（批次 3）**：归因分析器（只出建议）、`track_level` 驱动确认强度、`outcome` 的纠正/执行信号接线。
+**已落地（批次 3a）**：归因分析器（四类归因 · 带证据建议 · 只出建议）、验证层（按 `rule_version` 分段比对，效果为负出回滚建议）、回写与留痕（唯一入口 `apply_suggestion`，人工确认闸门）、`track_level` 的统计推导与回写、分析器开关与执行者配置。
+**待落地（批次 3b）**：`track_level` **接入确认闸门**（随 `maturity → confirmation_level` 改名）、清单归属迁移、误标清理、`outcome` 的纠正/执行信号接线。
 
 ---
 
@@ -381,6 +415,9 @@ python3 -m pytest tests/ -k "flow_enforcer or scanner" -q
 
 # 埋点与统计（字段非哑 · 落选可观测 · 旧名迁移不截断）
 python3 -m pytest tests/ -k usage -q
+
+# 成长闭环（四类归因 · 带证据建议 · 验证层 · 回写必须人工确认 · 空语料/坏行边界）
+python3 -m pytest tests/test_business_line_analyzer.py -q
 
 # 骨架模板与确认闸门（track_level 驱动确认强度）
 python3 -m pytest tests/ -k flow -q
