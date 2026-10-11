@@ -12,6 +12,11 @@ Runs every LEARNING_INTERVAL_HOURS (default 6).  On each tick:
       running anything or sending anything (see ``decide_review``)
   1. CuratorReflector.reflect() → analyze sessions + skills
   2. SkillAutoCreator.scan() → detect repeated patterns
+  2.5 业务线归因分析（成长闭环的执行者接线）—— **门控 + 旁路**的一步：
+      仅当 `business_line_analyzer.analyzer_should_run(profile)` 为真才跑（默认牧羊人），
+      判据是**自上次分析以来的事件条数**（不是会话数），水位线是它**自己**的
+      （`gateway/business_line_task.py`）。建议入复盘结论收件箱供回注，**绝不自动回写**；
+      失败只留痕，不影响本回路（见 docs/design/business-line.md §6.7 / §6.8）。
   3. Send bilingual summary to Feishu via adapter (only if substantive)
   3.5 Queue the **conclusion items** (contradiction / stale / suggestion) into the
       review-insight inbox — the agent itself reads them back into its context
@@ -626,6 +631,27 @@ async def run_learning_loop(
             except Exception as exc:
                 logger.debug("SkillAutoCreator not available (backend lacks get_recent): %s", exc)
 
+            # ── Step 2.5: 业务线归因分析（成长闭环的执行者接线 · 批次 4）────────
+            # 「已建好但没通电」的分析器在这里被**周期性**调用：复用本 tick，
+            # 不起第二个定时器 / 协程（多一套排班 = 多一套漂移源）。
+            # 🔴 判据**与复盘判据分开**：复盘的到点看「新会话数」，分析的到点看
+            #    「自上次分析以来的**事件条数**」—— 各数各的事实，合成一个判据会
+            #    互相绑架（复盘攒够 3 条会话时业务线语料可能一条都没有）。
+            #    ⇒ 不共用 decide_review，判据在 business_line_task 里各有一处。
+            # 🔴 旁路：分析整段失败只记日志（可查的 failed 痕由分析侧自己留），
+            #    绝不影响复盘主链路（对齐 Step 3.5「结论入收件箱」的既有旁路纪律）。
+            # 🔴 门控在函数内部（`analyzer_should_run`：默认只对牧羊人生效）；本执行者
+            #    不接这条路径 ⇒ 返回 not-applicable，连语料都不读、不打留痕。
+            business_line_run = None
+            try:
+                from shepherd.gateway.business_line_task import (
+                    run_business_line_analysis,
+                )
+
+                business_line_run = run_business_line_analysis(profile_id)
+            except Exception as exc:
+                logger.warning("Business-line analysis step failed: %s", exc)
+
             # ── Step 3: Build bilingual summary (guard: only if substantive) ────────
             # 内容分两类收集，理由见 docs/design/learning-loop.md 6.1：
             #   stat_parts    = 指标（会话数 / 平均轮次）—— 只是数字
@@ -760,13 +786,20 @@ async def run_learning_loop(
             # 三态 + 一个失败态，各一行人类可读留痕（判据见模块顶部注释）：
             #   skipped（判据不满足）/ no-insight（跑了但没料）/ insight（有料且已送）/
             #   not-delivered（有料但没送出去 —— 这才是故障，与静默必须分得开）
+            # 🔴 业务线分析那一轮的结果**捎带**进这一行（``business_line_*`` 字段）：
+            #    分析侧「跳过态」没有自己的行（水位线不前进），它的可查留痕就落在
+            #    这里；分析跑过的那一轮另有自己的行（见 gateway/business_line_task.py）。
+            bl_extra: dict = (
+                business_line_run.to_trace_extra() if business_line_run else {}
+            )
             if not parts:
                 trace_review_outcome(
                     profile_id, outcome=OUTCOME_NO_INSIGHT, row_id=tick_row,
                     new_sessions=new_session_count, insights=0,
                     extra={"interval_hours": interval_hours,
                            "stats": len(stat_parts),
-                           "duplicates": duplicate_items},
+                           "duplicates": duplicate_items,
+                           **bl_extra},
                 )
             elif delivered:
                 trace_review_outcome(
@@ -776,7 +809,8 @@ async def run_learning_loop(
                     conclusions=conclusion_count, queued_id=queued_id,
                     extra={"interval_hours": interval_hours,
                            "stats": len(stat_parts),
-                           "duplicates": duplicate_items},
+                           "duplicates": duplicate_items,
+                           **bl_extra},
                 )
             else:
                 trace_review_outcome(
@@ -787,7 +821,8 @@ async def run_learning_loop(
                     conclusions=conclusion_count, queued_id=queued_id,
                     extra={"interval_hours": interval_hours,
                            "stats": len(stat_parts),
-                           "duplicates": duplicate_items},
+                           "duplicates": duplicate_items,
+                           **bl_extra},
                 )
 
         except asyncio.CancelledError:

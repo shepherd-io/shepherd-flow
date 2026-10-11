@@ -338,6 +338,10 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 > **任何一个埋点字段，必须能回答「它改变了哪一次决策」。**
 > 答不上来的字段就是**哑数据** —— 要么接线，要么删除，不要留着制造「我们统计过了」的错觉。
 
+**落地状态（批次 4）**：分析器接入复盘调度后，埋点字段第一次有了**周期性消费方** ——
+`candidates` / `rejected` / `outcome` / `rule_version` 每轮被读进归因与建议，
+而不是「等人手动跑一次看报表」（接线细节见 §6.8「已接入调度」）。
+
 ### 6.8 运行位置与开关
 
 - 分析器**可开关**，且**指定执行者**：默认由框架的编排智能体承担，可由配置改指或关闭（并非所有部署都启用编排智能体）
@@ -350,6 +354,32 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
   （阈值门，默认 3），默认值只写 `config_loader.DEFAULT_CONFIG`（单一真源）。
   消费方 `learning/business_line_analyzer.py::analyzer_should_run(running_agent)` ——
   **执行者不是指定者就不跑**（Hermes 侧不接这条路径）；关掉分析器，采集与命中路径逐字不变。
+
+#### 已接入调度（批次 4 落地）
+
+分析器**不再是「有代码没调用方」**：`gateway/learning_task.run_learning_loop` 的
+**Step 2.5**（`CuratorReflector` 之后、发消息之前）调用
+`gateway/business_line_task.run_business_line_analysis(profile_id)`。
+
+- **复用既有 tick**：不新增定时器 / 协程 / cron 条目（多一套排班 = 多一套漂移源）
+- **判据独立**：看「自上次分析以来的**事件条数**」（阈值 = `min_samples`），**不复用**
+  复盘的 `decide_review`（它数的是**新会话**）；**没有时间节流** —— 节流由复盘的
+  6h tick 天然提供，再立一个 interval 就是给同一个事实造第二套时钟
+- **水位线独立**：`learning_events` 里 `event_type = business_line_analysis` 那一组行
+  （复盘时钟是 `reflection_run`）—— 「自上次分析以来」只有一个来源；跳过与失败都**不推**
+  水位线（那批事件留给后面的轮次）
+- **门控**：`analyzer_should_run` 为假 ⇒ **不读语料、不写收件箱、不留痕**
+  （`not-applicable` 与 `skipped` 是两件事）
+- **旁路**：分析失败只留 `failed` 痕，复盘主链路照常走完（对齐 Step 3.5 的既有旁路纪律）
+- **建议落点**：复盘结论收件箱（`review_insight_inbox`，`kind=suggestion`）⇒ 由入站侧
+  回注进模型上下文；**回写唯一入口仍是** `apply_suggestion(confirmed_by=…)`，本步**不写定义**
+  （验证层「效果为负」的回滚建议也一并入收件箱 —— 否则它谁也不到）
+- **留痕**：`ran` / `no-finding` / `skipped`（带原因）/ `failed` 四态 + `not-applicable`；
+  可查的那半 = 分析自己那一行（`learning_events`），可读的那半 = 一行 `print`；
+  「跳过态」没有自己的行，它捎带在复盘 tick 行的 `business_line_*` 字段上
+
+**验证**：`python3 -m pytest tests/test_business_line_scheduling.py tests/test_learning_loop.py -q`
+（不启任何服务、不发任何消息：直调 tick + 临时目录 + 造事件语料）。
 
 ---
 
@@ -407,12 +437,14 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 - `src/shepherd/flow/` — 实体层（业务线定义与 Story 实例）
 - `src/shepherd/learning/` — 归因与建议的落点
 - `src/shepherd/learning/business_line_analyzer.py` — **归因 + 建议 + 验证 + 回写留痕**（批次 3a）
+- `src/shepherd/gateway/business_line_task.py` — **分析器接入复盘调度**（自己的水位线 + 事件条数判据 + 建议入收件箱 + 四态留痕）· **批次 4**
 - `src/shepherd/config_loader.py` — 分析器开关默认值（`business_line.analyzer.*`，单一真源）
 
 **已落地（批次 1）**：业务线定义与解析、四段式注入与可见回执、实体表登记与版本。
 **已落地（批次 2）**：命中事件采集（append-only JSONL）、埋点按 §七 改名接线、漏命中弱信号反问、`plan_injection` 接入消息路径（含环境画像判定）。
 **已落地（批次 3a）**：归因分析器（四类归因 · 带证据建议 · 只出建议）、验证层（按 `rule_version` 分段比对，效果为负出回滚建议）、回写与留痕（唯一入口 `apply_suggestion`，人工确认闸门）、`track_level` 的统计推导与回写、分析器开关与执行者配置。
 **已落地（批次 3b）**：**确认闸门消费统计档**（`process/confirmation.py`：`track_level` 低档 ⇒ 每次反问 / 高档 ⇒ 直通，模板静态档降为兜底）、`maturity → confirmation_level` 全仓改名（代码 / 模板 / 文档 / ADR / 测试同步，旧名只在改名记录里作历史）、**清单归属迁移解禁**（`ownership` 经同一个 `apply_suggestion` 写回 `checklists`，`rollback` 仍拒绝）。
+**已落地（批次 4）**：**分析器接入复盘调度**（`gateway/business_line_task.py` + `learning_task` 的 Step 2.5：复用既有 tick、判据与水位线各自独立、门控 + 旁路、建议入复盘结论收件箱、四态留痕）—— 闭环第一次**自己在时间上跑起来**。
 
 ---
 
@@ -433,6 +465,9 @@ python3 -m pytest tests/ -k usage -q
 
 # 成长闭环（四类归因 · 带证据建议 · 验证层 · 回写必须人工确认 · 空语料/坏行边界）
 python3 -m pytest tests/test_business_line_analyzer.py -q
+
+# 接入调度（门控 · 旁路 · 三态留痕 · 不自动回写 · 自己的水位线）
+python3 -m pytest tests/test_business_line_scheduling.py tests/test_learning_loop.py -q
 
 # 骨架模板与确认闸门（track_level 驱动确认强度）
 python3 -m pytest tests/test_process_engine.py -k "track_level or confirmation" -q
@@ -463,6 +498,7 @@ tail -1 "$SHEPHERD_HOME/data/business_line_events.jsonl" | python3 -c \
 - **别名与否定词的增长是有代价的**：规则越多越难维护。防线是每条规则**可追溯到某次分析的某个样本**，且**可验证、可回滚**（§6.6）
 - **置信档的自动降档依赖纠正信号**：用户不纠正时，误命中不会被发现 ⇒ 可见回执（§5.3）是它成立的前提
 - **语料保留策略**：当前全量保留（含原文），时间窗口与体积上限留作配置项；部署侧需自行评估合规要求
+- **分析频率上限 = 复盘 tick 频率**（默认 6h）：分析器接入复盘调度后**没有独立排班**（刻意的，见 §6.8）—— 要更勤或更疏，改的是复盘的 interval，不是分析器的
 - **环境画像粒度**：当前为 OS 级字符串；若需要叠加运行形态（本地 / 云 / 容器）等多维，需升级为结构化对象
 
 ---

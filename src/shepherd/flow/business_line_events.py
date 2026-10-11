@@ -197,7 +197,7 @@ class BusinessLineEventLog:
             kept = rows
             if r.max_age_days is not None:
                 cutoff = time.time() - r.max_age_days * 86400
-                kept = [row for row in kept if _ts_epoch(row.get("ts", "")) >= cutoff]
+                kept = [row for row in kept if ts_epoch(row.get("ts", "")) >= cutoff]
             if r.max_bytes is not None:
                 size = 0
                 tail: list[dict[str, Any]] = []
@@ -220,10 +220,13 @@ class BusinessLineEventLog:
             pass
 
 
-def _ts_epoch(ts: Any) -> float:
+def ts_epoch(ts: Any) -> float:
     """解析事件 ``ts``（``%Y-%m-%dT%H:%M:%S%z`` 或 epoch 数字）→ epoch 秒。
 
     解析不出来 ⇒ 返回 ``inf``（**保留**该行：宁可多留，不可因时间戳畸形丢语料）。
+
+    **公开**（批次 4 起）：调度侧的「自上次分析以来有几条新事件」按同一份解析实现
+    计数 —— 事件时间戳只有一个解析来源（保留策略与到点判据共用本函数）。
     """
     if isinstance(ts, (int, float)):
         return float(ts)

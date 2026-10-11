@@ -14,6 +14,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,6 +23,9 @@ import pytest
 
 from shepherd.gateway import learning_task as lt
 from shepherd.gateway import review_insight_inbox as ri
+from shepherd.gateway import business_line_task as blt
+from shepherd.flow.business_line import BusinessLineHit
+from shepherd.learning import business_line_analyzer as AN
 from shepherd.learning import curator_reflector as cr
 from shepherd.memory_backend import ImprintBackend, MemoryRecord
 from shepherd.learning.conflict_detector import (
@@ -1027,7 +1031,8 @@ def spy_curator(monkeypatch):
     return {"calls": calls, "report": holder}
 
 
-async def _drive_one_cycle(adapter, *, skills_dir, timeout: float = 1.0) -> None:
+async def _drive_one_cycle(adapter, *, skills_dir, timeout: float = 1.0,
+                           profile_id: str = "agent-a") -> None:
     """跑到点、跑完一轮、取消循环。"""
     task = asyncio.create_task(
         lt.run_learning_loop(
@@ -1035,7 +1040,7 @@ async def _drive_one_cycle(adapter, *, skills_dir, timeout: float = 1.0) -> None
             chat_id="oc_fake_chat",
             backend=MagicMock(spec=[]),  # 无 get_recent ⇒ SkillAutoCreator 跳过
             skills_dir=skills_dir,
-            profile_id="agent-a",
+            profile_id=profile_id,
             interval_hours=INTERVAL_HOURS,
         )
     )
@@ -1216,3 +1221,144 @@ class TestReviewOutcomeTrace:
         )
         assert "outcome=skipped" in line and "复盘留痕" in line
         assert "复盘留痕" in capsys.readouterr().out
+
+
+# ═══════════════════════════════════════════════
+# Step 2.5 · 业务线分析接进复盘 tick（批次 4）
+# ═══════════════════════════════════════════════
+# 接入点 = `run_learning_loop` 的一步（CuratorReflector 之后、发消息之前）：
+#   · 门控：`analyzer_should_run` —— 默认只对牧羊人生效；
+#   · 判据：**自上次分析以来的事件条数**（不是会话数），水位线是它自己的；
+#   · 旁路：失败只留痕，绝不阴影响复盘主链路。
+
+BL_AGENT = AN.ANALYZER_AGENT_DEFAULT
+
+
+def _bl_ts() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _bl_row(**kw) -> dict:
+    row = BusinessLineHit().to_dict()
+    row.update(kw)
+    return row
+
+
+def _bl_alias_corpus() -> list:
+    """三对「反问 → 用户确认」⇒ 稳定产出一条补别名建议。"""
+    rows = []
+    for _ in range(3):
+        rows.append(_bl_row(
+            ts=_bl_ts(), profile="p", chat_id="c1", msg="日常维护", host="linux",
+            candidates=[], decision="asked", chosen="", rule_version="v1",
+        ))
+        rows.append(_bl_row(
+            ts=_bl_ts(), profile="p", chat_id="c1", msg="ops-check", host="linux",
+            candidates=[{"line": "ops-check", "matched_by": "ops-check",
+                         "span": [0, 2], "confidence": "high"}],
+            decision="selected", chosen="ops-check", rule_version="v1",
+        ))
+    return rows
+
+
+def _write_bl_events(path, rows: list) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+@pytest.fixture
+def business_line_env(review_env, tmp_path, monkeypatch):
+    """Step 2.5 的隔离：独立 SHEPHERD_HOME（只有内置默认配置）+ 独立事件语料。
+
+    runtime.db 与收件箱**沿用** ``review_env``（复盘与分析共用同一运行库 —— 生产同构），
+    所以这里只换配置根与语料路径。
+    """
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "bl-home"))
+    monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", review_env)
+    events = tmp_path / "bl-events.jsonl"
+    monkeypatch.setenv("SHEPHERD_BUSINESS_LINE_EVENTS", str(events))
+    return {"events": events, "home": tmp_path / "bl-home"}
+
+
+def _bl_lines(out: str) -> list:
+    return [ln for ln in out.splitlines() if "业务线留痕" in ln]
+
+
+class TestBusinessLineStep:
+    """门控 / 旁路 / 留痕捎带 —— 三件事都在**复盘 tick 的真实路径**上验。"""
+
+    @pytest.mark.asyncio
+    async def test_not_designated_profile_does_not_touch_the_corpus(
+        self, review_env, business_line_env, spy_curator, tmp_path, capsys
+    ):
+        """门控：profile 不是指定者 ⇒ 不读语料、不写收件箱、不打留痕、不占行。"""
+        _seed_due_clock(review_env)
+        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="bl")
+        _write_bl_events(business_line_env["events"], _bl_alias_corpus())
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock()
+
+        await _drive_one_cycle(adapter, skills_dir=str(tmp_path))   # profile = agent-a
+
+        assert spy_curator["calls"]["reflected"] == 1               # 复盘主链路照常
+        assert _bl_lines(capsys.readouterr().out) == []
+        assert ri.pending_count("agent-a") == 0
+        assert blt.analysis_watermark_at("agent-a") is None
+        assert "business_line_outcome" not in _tick_rows(review_env)[-1]["detail"]
+
+    @pytest.mark.asyncio
+    async def test_designated_profile_analyzes_without_touching_the_review(
+        self, review_env, business_line_env, spy_curator, tmp_path, capsys
+    ):
+        """指定者（牧羊人）⇒ 分析真跑、建议入收件箱、复盘那一侧逐字不变。"""
+        _seed_due_clock(review_env, BL_AGENT)
+        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="bl")
+        _write_bl_events(business_line_env["events"], _bl_alias_corpus())
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock()
+
+        await _drive_one_cycle(adapter, skills_dir=str(tmp_path), profile_id=BL_AGENT)
+
+        out = capsys.readouterr().out
+        bl = _bl_lines(out)
+        assert len(bl) == 1 and "outcome=ran" in bl[0], out
+        assert spy_curator["calls"]["reflected"] == 1               # 复盘照样跑
+        assert ri.pending_count(BL_AGENT) == 1                      # 建议已入收件箱
+
+        detail = _tick_rows(review_env, BL_AGENT)[-1]["detail"]
+        assert detail["outcome"] == lt.OUTCOME_NO_INSIGHT           # 复盘那边无见解
+        assert detail["business_line_outcome"] == blt.OUTCOME_RAN   # 分析那边的结果捎带
+        assert detail["business_line_suggestions"] >= 1
+
+    @pytest.mark.asyncio
+    async def test_analysis_failure_never_breaks_the_review_loop(
+        self, review_env, business_line_env, spy_curator, tmp_path, capsys, monkeypatch
+    ):
+        """旁路：分析抛异常 ⇒ 复盘主链路**照常走完**，且 failed 与静默分得开。"""
+        def boom(*_a, **_kw):
+            raise RuntimeError("语料炸了")
+
+        monkeypatch.setattr(AN, "analyze", boom)
+        _seed_due_clock(review_env, BL_AGENT)
+        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="bl")
+        _write_bl_events(business_line_env["events"], _bl_alias_corpus())
+        adapter = MagicMock()
+        adapter.send_message = AsyncMock()
+
+        await _drive_one_cycle(adapter, skills_dir=str(tmp_path), profile_id=BL_AGENT)
+
+        out = capsys.readouterr().out
+        bl = _bl_lines(out)
+        assert len(bl) == 1 and "outcome=failed" in bl[0], out
+        assert "语料炸了" in bl[0]
+        assert "outcome=no-finding" not in bl[0]        # 故障 ≠ 静默
+        # 复盘主链路照常：复盘留痕在、复盘器跑了、tick 行结果照写
+        assert "复盘留痕" in out
+        assert spy_curator["calls"]["reflected"] == 1
+        detail = _tick_rows(review_env, BL_AGENT)[-1]["detail"]
+        assert detail["outcome"] == lt.OUTCOME_NO_INSIGHT
+        assert detail["business_line_outcome"] == blt.OUTCOME_FAILED
+        # 失败不推水位线 ⇒ 这批事件留给后面的轮次
+        assert blt.analysis_watermark_at(BL_AGENT) is None

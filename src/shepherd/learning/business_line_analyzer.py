@@ -144,6 +144,16 @@ def _threshold(default: int, *, base_dir: str | None = None) -> int:
     return value if value > 0 else default
 
 
+def analyzer_min_samples(*, base_dir: str | None = None) -> int:
+    """分析器的**样本门**（设计 §6.5）：低于此值的语料一律不出建议。
+
+    与 :func:`analyze` 的 ``min_samples`` **同源**（:func:`_threshold` + 配置
+    ``business_line.analyzer.min_samples``）—— 投放侧要拿同一个数当「到点判据」
+    （批次 4 的调度接线），两处各读各的配置就会漂移出两个阈值。
+    """
+    return _threshold(MIN_SAMPLES, base_dir=base_dir)
+
+
 # ── 证据 · Evidence ─────────────────────────────────────────────────────
 
 
@@ -986,7 +996,7 @@ def analyze(
         rows = (log or default_log()).read_all()
     data = _rows_of(rows)
     if min_samples is None:
-        min_samples = _threshold(MIN_SAMPLES, base_dir=base_dir)
+        min_samples = analyzer_min_samples(base_dir=base_dir)
     if definitions is None:
         try:
             definitions = load_all(dirs=dirs)
