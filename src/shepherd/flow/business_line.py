@@ -5,6 +5,9 @@
 - **类型与实例分离**：业务线是**类型**（本模块），Story 是**实例**（``flow/db.py``）。
 - **只持引用、不持正文**：正文永远在技能里（骨架流程技能 / 清单技能），业务线只登记
   「这条骨架在这些环境上要带哪些件」⇒ 不会出现第二份真相。
+- **定义分层、与技能同构**：`L3 执行者专有 > L2 团队共享 > L1 引擎内置`（``paths``
+  同一套路径出口），同名 key **整条覆盖**（不做字段级 merge）；「生效层」可查
+  （:func:`definition_sources`），跨层覆盖留一行痕（:func:`trace_definition_override`）。
 - **装配解析 = 纯查表**：``key × host → 装配单``。不含推理、不调模型；同一
   ``key + host`` 在任意时刻解析结果**逐字节一致**（判定性要求）。
 - **缺绑定显式报错**：key 未知 / host 未判定且无 ``default_host`` / host 不在
@@ -31,6 +34,15 @@ import yaml
 # 不硬编码绝对路径；测试/多部署可用 ``dirs`` 覆盖。
 DEFINITIONS_SUBDIR = "business_lines"
 DEFINITION_SUFFIXES = (".yaml", ".yml")
+
+# ── 分层（设计 §三.2「存储与版本」：与技能分层**同一套优先级**）──────────
+# 高优先级在前；同名 key **整条覆盖**（不做字段级 merge，ADR 2026-10-12）。
+# 标签与技能侧（``skills/loader.py::validate_skill_conflicts``）同一套词汇，
+# 便于「技能 / 业务线」两份留痕并排对照。层数封顶 3 —— 层数本身就是漂移源。
+LAYER_PROFILE = "L3-profile"   # 执行者专有 · $SHEPHERD_HOME/profiles/<id>/business_lines
+LAYER_SHARED = "L2-shared"     # 团队共享 · $SHEPHERD_HOME/business_lines
+LAYER_BUILTIN = "L1-builtin"   # 引擎内置 · <repo>/src/shepherd/flow/business_lines
+_DEFINITION_LAYERS = (LAYER_PROFILE, LAYER_SHARED, LAYER_BUILTIN)
 
 # 追踪档（设计 §三.1 ``tracking``）：full = 同时落结构、走校验；light = 注入即止、不开单。
 TRACKING_FULL = "full"
@@ -226,28 +238,129 @@ def _at(source: str) -> str:
 
 
 def default_definitions_dir() -> str:
-    """定义目录缺省值：``<repo>/src/shepherd/flow/business_lines``。"""
+    """定义目录缺省值（``L1 引擎内置``）：``<repo>/src/shepherd/flow/business_lines``。"""
     return str(Path(__file__).resolve().parent / DEFINITIONS_SUBDIR)
 
 
+def _runtime_profile_id() -> str:
+    """当前**运行身份**（``SHEPHERD_PROFILE``；未声明 ⇒ 框架默认实例名）。
+
+    结构性场合（路径查找）走 ``security.roles`` 的**同一个出口** —— 不在本模块另立
+    「默认 muyangren / 默认空串」的第二套口径（``roles.py`` 的单一读取点纪律）。
+    延迟导入：``security`` 包 ``__init__`` 连带 approval / self_guard，模块级导入会给
+    ``flow`` 添一条不必要且易成环的依赖（同 ``flow/story_owner`` 的修法）。
+    """
+    from ..security.roles import current_profile_id
+
+    return current_profile_id()
+
+
+def _layer_of(index: int, *, named: bool) -> str:
+    """第 ``index`` 高位（0 起）的层标签。
+
+    ``named`` 为真（缺省分层）⇒ 具名层（``L3-profile`` / ``L2-shared`` / ``L1-builtin``）；
+    显式 ``dirs`` 传入的是**调用方自定的目录序列**，没有层名 ⇒ 如实记位次 ``#n``。
+    """
+    if named and index < len(_DEFINITION_LAYERS):
+        return _DEFINITION_LAYERS[index]
+    return f"#{index + 1}"
+
+
 def definition_dirs(dirs: Optional[Iterable[str]] = None) -> list[str]:
-    """返回定义目录列表（**高优先级在前**；同名 key 高层覆盖低层，与技能分层同构）。"""
+    """返回定义目录列表（**高优先级在前**；同名 key 高层覆盖低层，与技能分层同构）。
+
+    - ``dirs`` 显式传入 ⇒ **直接用传入值**（既有契约：测试与多部署不被分层默认值污染）
+    - 缺省 ⇒ 分层解析：``L3 执行者专有`` / ``L2 团队共享`` 取自路径出口
+      （``paths.resolve_business_line_dirs``，**不手拼路径**），``L1 引擎内置`` 仍是
+      :func:`default_definitions_dir`（模块相对定位）
+
+    目录可能不存在（L2 / L3 尚未创建）⇒ 调用方过滤（与 ``resolve_skill_dirs`` 同款）。
+    """
     if dirs is not None:
         return [str(d) for d in dirs]
-    return [default_definitions_dir()]
+    from ..paths import resolve_business_line_dirs
+
+    return [*resolve_business_line_dirs(_runtime_profile_id()), default_definitions_dir()]
 
 
-def load_all(*, dirs: Optional[Iterable[str]] = None) -> dict[str, BusinessLine]:
-    """加载全部业务线定义：``key → BusinessLine``。
+def definition_layers(*, dirs: Optional[Iterable[str]] = None) -> list[tuple[str, str]]:
+    """``(生效层标签, 目录)`` 列表，高优先级在前 —— 「生效层」与目录**同源**（设计 §三.2）。"""
+    resolved = definition_dirs(dirs)
+    named = dirs is None
+    return [(_layer_of(i, named=named), base) for i, base in enumerate(resolved)]
 
-    同名 key 只取最先遇到的层（高层覆盖低层）。单个文件解析失败 ⇒ ``BusinessLineError``
-    （定义是**仓库内可审阅的资产**，坏定义必须响亮，不能像运行时扫描那样降级）。
+
+@dataclass(frozen=True)
+class DefinitionSource:
+    """一条**生效**定义的出处 —— 「这个 key 生效的是哪一层」的答案（设计 §三.2）。
+
+    分层最典型的坑是「我改了没生效」；有了它，改的是哪一层、被哪一层压住，一次查得。
+
+    Attributes:
+        key: 业务线 key。
+        layer: 生效层标签（``L3-profile`` / ``L2-shared`` / ``L1-builtin``；显式 ``dirs`` ⇒ ``#n``）。
+        path: 生效定义文件的物理路径。
+    """
+
+    key: str
+    layer: str
+    path: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"key": self.key, "layer": self.layer, "path": self.path}
+
+
+def trace_definition_override(key: str, *, layer: str, overridden: str, path: Path | str) -> str:
+    """跨层覆盖留痕（设计 §三.2 / §3.4 第 4 条「覆盖可见」）。
+
+    Args:
+        key: 业务线 key。
+        layer: **生效层**（已收录的那一层）。
+        overridden: **被覆盖的层**（本次跳过的低层）。
+        path: **被覆盖**的那份定义文件路径。
+
+    🔀 一行里三件事齐了：哪个 key、生效在哪层、压住了哪层 —— 「改了没生效」当场有答案。
+
+    🔴 ``print`` 级而不是 ``logger.*``：本仓网关不调 ``logging.basicConfig``，
+    只靠 logger 的痕迹在生产（journald）看不见（团队约定同 ``gateway/learning_task``
+    的 ``trace_review_outcome`` / ``trace_analysis_outcome``）。
+
+    每次加载（每命中一次覆盖）都打，**不做去重**：覆盖是罕见事件，多一行可读的痕
+    比多一份「打过没打过」的隐藏状态划算（状态越多越难解释）。
+
+    Returns:
+        实际打印的那一行（测试直接断言它，不必去抓 stdout）。
+    """
+    line = (
+        f"🔀 [business-line] 业务线定义跨层覆盖 · definition override — key={key} "
+        f"生效层={layer} 被覆盖层={overridden} 出处={path} "
+        f"（同名 key 高层整条覆盖低层 · whole-entry override）"
+    )
+    print(line, flush=True)
+    return line
+
+
+def load_layered(
+    *, dirs: Optional[Iterable[str]] = None
+) -> tuple[dict[str, BusinessLine], dict[str, DefinitionSource]]:
+    """一次扫描同时给出**生效定义集**与**每条的出处**（设计 §三.2）。
+
+    顺序即优先级：第一个收录某 key 的层就是它的**生效层**；更高层再遇同名 key ⇒
+    **整条覆盖**并留痕（不做字段级 merge —— 补丁式覆盖是漂移源，ADR 2026-10-12 已否决）；
+    同层内按文件名排序（确定性）。
+
+    单个文件解析失败 ⇒ ``BusinessLineError``（定义是**仓库内可审阅的资产**，坏定义必须
+    响亮，不能像运行时扫描那样降级）—— 收录与否都先解析：被覆盖的那份同样是人的资产。
+
+    Returns:
+        ``(key → BusinessLine, key → DefinitionSource)``。
     """
     found: dict[str, BusinessLine] = {}
-    for base in definition_dirs(dirs):
+    sources: dict[str, DefinitionSource] = {}
+    for layer, base in definition_layers(dirs=dirs):
         root = Path(base)
         if not root.is_dir():
-            continue
+            continue  # L2 / L3 可能尚未创建
         for path in sorted(root.iterdir()):
             if path.suffix.lower() not in DEFINITION_SUFFIXES or not path.is_file():
                 continue
@@ -257,9 +370,26 @@ def load_all(*, dirs: Optional[Iterable[str]] = None) -> dict[str, BusinessLine]
                 raise BusinessLineError(f"业务线定义 YAML 解析失败 · invalid YAML: {exc} · 出处 {path}") from exc
             line = BusinessLine.from_dict(raw, source=str(path))
             if line.key in found:
-                continue  # 高层已收录同名 key
+                trace_definition_override(
+                    line.key,
+                    layer=sources[line.key].layer,  # 生效层（已收录的高层）
+                    overridden=layer,               # 被覆盖的层（本次跳过的低层）
+                    path=path,                      # 被覆盖的那份文件
+                )
+                continue  # 高层已收录同名 key ⇒ 整条覆盖
             found[line.key] = line
-    return found
+            sources[line.key] = DefinitionSource(key=line.key, layer=layer, path=str(path))
+    return found, sources
+
+
+def load_all(*, dirs: Optional[Iterable[str]] = None) -> dict[str, BusinessLine]:
+    """加载全部业务线定义：``key → BusinessLine``（``L3 > L2 > L1``，同名 key 高层覆盖低层）。"""
+    return load_layered(dirs=dirs)[0]
+
+
+def definition_sources(*, dirs: Optional[Iterable[str]] = None) -> dict[str, DefinitionSource]:
+    """``key → 生效层出处``：回答「这个 key 生效的是哪一层 / 哪份文件」（设计 §三.2）。"""
+    return load_layered(dirs=dirs)[1]
 
 
 def load_definition(key: str, *, dirs: Optional[Iterable[str]] = None) -> BusinessLine:

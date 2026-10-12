@@ -108,6 +108,42 @@ def get_workspace_path(profile_id: str) -> str:
     )
 
 
+def get_shared_business_lines_dir() -> str:
+    """团队共享业务线定义目录 · Team-shared business line definitions ($SHEPHERD_HOME/business_lines).
+
+    与 ``$SHEPHERD_HOME/skills``（L2 共享技能）**平行**，同一套优先级（设计 §三.2）。
+    """
+    return os.path.join(get_shepherd_home(), "business_lines")
+
+
+def get_profile_business_lines_dir(profile_id: str) -> str:
+    """执行者专有业务线定义目录 · Profile-specific business line definitions.
+
+    与 ``$SHEPHERD_HOME/profiles/<id>/skills``（L3 专属技能）**平行**（设计 §三.2）。
+    """
+    return os.path.join(get_profile_dir(profile_id), "business_lines")
+
+
+def resolve_business_line_dirs(profile_id: str) -> list[str]:
+    """按优先级返回业务线定义目录列表 · Resolve business-line definition dirs by priority.
+
+    顺序（优先级从高到低）· Order (highest priority first):
+      [L3 执行者专有 · Profile-specific]  $SHEPHERD_HOME/profiles/<id>/business_lines
+      [L2 团队共享 · Shared]              $SHEPHERD_HOME/business_lines
+
+    L1（引擎内置）**不在此处换算**：`<repo>/src/shepherd/flow/business_lines` 用的是
+    **模块相对定位**（同 ``migration_runner`` 的迁移目录先例），在 pip 安装布局下比
+    :func:`get_framework_root` 可靠 —— 由 ``flow/business_line.default_definitions_dir()`` 给出，
+    与技能侧 L1 主目录由 :func:`get_skills_dir` 给出的分工一致。
+
+    目录可能不存在（L2 / L3 尚未创建）⇒ 调用方自行过滤（与 :func:`resolve_skill_dirs` 同款）。
+    """
+    return [
+        get_profile_business_lines_dir(profile_id),  # L3 执行者专有 · Profile-specific
+        get_shared_business_lines_dir(),             # L2 团队共享 · Shared
+    ]
+
+
 def resolve_skill_dirs(profile_id: str) -> list[str]:
     """按优先级返回技能目录列表 · Resolve skill dirs by priority.
 

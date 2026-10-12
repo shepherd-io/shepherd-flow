@@ -96,7 +96,7 @@
 
 **纪律**：业务线只持**引用**，不持正文 ⇒ 不会出现第二份真相。
 
-> **落地状态**：层叠与引用闭合**尚未落地**（当前只有 `L1` 一层、默认目录单值）。本节是**已定设计**，落地分三步，见 §八「待落地」。
+> **落地状态**：**层叠已落地（批次 5a）** —— 定义目录三层通电（`L3 > L2 > L1`）、同名 key 整条覆盖、「生效层」可查、跨层覆盖留痕；**引用闭合仍待落地**（§3.4 的四条装载时硬校验）。落地分三步，见 §八。
 
 ### 3.3 清单的性质
 
@@ -458,10 +458,10 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 
 ## 八、代码位置
 
-- `src/shepherd/flow/business_line.py` — 业务线定义 / 加载 / 装配解析 / 命中事件（实体层）· **批次 1**
+- `src/shepherd/flow/business_line.py` — 业务线定义 / 加载 / 装配解析 / 命中事件（实体层；**定义分层加载** `L3 > L2 > L1` + 「生效层」可查）· **批次 1 / 5a**
 - `src/shepherd/flow/business_lines/*.yaml` — 定义落仓库（`L1 引擎内置`；可审阅、可 diff；样例如 `ops-check`）· **批次 1**
-- `$SHEPHERD_HOME/business_lines/*.yaml`（`L2 团队共享`）与 `$SHEPHERD_HOME/profiles/<id>/business_lines/*.yaml`（`L3 执行者专有`）— 与技能分层同构的定义层叠 · **待落地**
-- `src/shepherd/paths.py` — 定义 / 技能目录解析的同一出口（分层目录同源解析，不手拼路径）· **待落地**
+- `$SHEPHERD_HOME/business_lines/*.yaml`（`L2 团队共享`）与 `$SHEPHERD_HOME/profiles/<id>/business_lines/*.yaml`（`L3 执行者专有`）— 与技能分层同构的定义层叠 · **批次 5a**
+- `src/shepherd/paths.py` — 定义 / 技能目录解析的同一出口（`resolve_business_line_dirs` 与 `resolve_skill_dirs` 同源，不手拼路径）· **批次 5a**
 - `src/shepherd/flow/business_line_store.py` — 实体表 `business_lines` 的 CRUD（登记 + 版本）· **批次 1**
 - `src/shepherd/flow/db.py` — 表结构幂等自愈（flow.db 不走 MigrationRunner）
 - `src/shepherd/migrations/021_business_lines.sql` — 版本化迁移（新鲜安装与测试的权威）· **批次 1**
@@ -485,10 +485,11 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 **已落地（批次 3a）**：归因分析器（四类归因 · 带证据建议 · 只出建议）、验证层（按 `rule_version` 分段比对，效果为负出回滚建议）、回写与留痕（唯一入口 `apply_suggestion`，人工确认闸门）、`track_level` 的统计推导与回写、分析器开关与执行者配置。
 **已落地（批次 3b）**：**确认闸门消费统计档**（`process/confirmation.py`：`track_level` 低档 ⇒ 每次反问 / 高档 ⇒ 直通，模板静态档降为兜底）、`maturity → confirmation_level` 全仓改名（代码 / 模板 / 文档 / ADR / 测试同步，旧名只在改名记录里作历史）、**清单归属迁移解禁**（`ownership` 经同一个 `apply_suggestion` 写回 `checklists`，`rollback` 仍拒绝）。
 **已落地（批次 4）**：**分析器接入复盘调度**（`gateway/business_line_task.py` + `learning_task` 的 Step 2.5：复用既有 tick、判据与水位线各自独立、门控 + 旁路、建议入复盘结论收件箱、四态留痕）—— 闭环第一次**自己在时间上跑起来**。
+**已落地（批次 5a · 存储分层第 1 步）**：**层叠通电** —— 定义目录接上 `L2` / `L3`（`paths.resolve_business_line_dirs` 与 `resolve_skill_dirs` 同源解析，不手拼路径），覆盖语义 `L3 > L2 > L1` 生效（同名 key **整条覆盖**，不做字段级 merge），「**生效层**」可查（`definition_sources()` ⇒ `{layer, path}`），跨层覆盖打一行留痕（`trace_definition_override`，`print` 级）；显式 `dirs=` 契约与「只有 `L1` ⇒ 行为逐字不变」两条回归锁定。既有调用方（命中注入 / 确认闸门 / 分析器 / 回写定位）**零改动** —— `load_all` / `definition_dirs` 签名不变，缺省即分层，于是「执行者专有的业务线」在注入与闸门处**自动生效**；回写定位（`_definition_file`）顺带落到了**生效层**那份文件上。
 
-**待落地（存储分层 · 三步，按序）**：
+**待落地（存储分层 · 余两步，按序）**：
 
-1. **层叠通电** —— 定义目录接上 `L2` / `L3`，覆盖语义（`L3 > L2 > L1`）生效，「生效层」可见
+1. ~~**层叠通电**~~ —— **已落地（批次 5a）**：定义目录接上 `L2` / `L3`，覆盖语义（`L3 > L2 > L1`）生效，「生效层」可见
 2. **引用闭合** —— §3.4 的四条装载时硬校验（含补 `resolve()` 的环境画像静默缺口）
 3. **登记表与生长归位** —— 登记表补「生效层 / 归属」+ 装载时幂等登记；生长与分析产物落框架级单点；登记表获得诊断读方（同时统一 §3.2 的两条版本口径）
 
@@ -499,6 +500,9 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 ```bash
 # 业务线定义与解析（解析确定 · 缺绑定显式报错）
 python3 -m pytest tests/ -k business_line -q
+
+# 定义分层（三层同名取 L3 · L2 覆盖 L1 · 只有 L1 逐字不变 · 显式 dirs= 不被污染）
+python3 -m pytest tests/test_business_line_layers.py -q
 
 # 命中采集 + 漏命中反问（事件一行一消息 · 字段非哑 · 弱信号判据）
 python3 -m pytest tests/test_business_line_events.py -q
@@ -534,6 +538,20 @@ tail -1 "$SHEPHERD_HOME/data/business_line_events.jsonl" | python3 -c \
   "import json,sys; row=json.load(sys.stdin); print(sorted(row)); print(row['decision'], row['candidates'])"
 ```
 
+批次 5a 的可复现检查（分层通电 · 「生效层」可查 · 覆盖留痕）：
+
+```bash
+# 把 L1 那份原样放一份到 L2（团队共享）—— 应看到一行 🔀 留痕，且生效层变为 L2
+SHEPHERD_HOME="${SHEPHERD_HOME:-$HOME/.shepherd}"
+mkdir -p "$SHEPHERD_HOME/business_lines"
+cp src/shepherd/flow/business_lines/ops-check.yaml "$SHEPHERD_HOME/business_lines/ops-check.yaml"
+python3 -c "from shepherd.flow import business_line as BL; print(BL.definition_dirs()); \
+print(BL.definition_sources()['ops-check'])"
+# 预期：先一行 🔀（生效层=L2-shared 被覆盖层=L1-builtin 出处=…/business_lines/ops-check.yaml），
+#       再 DefinitionSource(key='ops-check', layer='L2-shared', path='…/business_lines/ops-check.yaml')
+# 收回：删掉那份 L2 副本 ⇒ 生效层回到 L1-builtin，且不再有留痕
+```
+
 **文档一致性**：`bash scripts/check-docs.sh`。
 
 ---
@@ -546,7 +564,7 @@ tail -1 "$SHEPHERD_HOME/data/business_line_events.jsonl" | python3 -c \
 - **语料保留策略**：当前全量保留（含原文），时间窗口与体积上限留作配置项；部署侧需自行评估合规要求
 - **分析频率上限 = 复盘 tick 频率**（默认 6h）：分析器接入复盘调度后**没有独立排班**（刻意的，见 §6.8）—— 要更勤或更疏，改的是复盘的 interval，不是分析器的
 - **环境画像粒度**：当前为 OS 级字符串；若需要叠加运行形态（本地 / 云 / 容器）等多维，需升级为结构化对象
-- **存储分层尚未落地**：§三.2 的四面归属与 §3.4 的引用闭合是**已定设计**，当前实现只有 `L1` 一层、默认目录为单值 ⇒「执行者专有的业务线」在落地前**无处安放**
+- **存储分层已通电、引用闭合尚未落地**：定义已按 `L3 > L2 > L1` 层叠、跨层覆盖留痕可查（批次 5a ⇒「执行者专有的业务线」有地方安放）。但 §3.4 的**装载时硬校验**（引用存在 / 不跨层上引 / 环境画像完整）与 §三.2 的登记表「生效层 / 归属」仍待落地 ⇒ 当下**悬空引用不会在装载时报错**，共享定义里引用了别人没有的技能时，靠部署侧自觉
 - **层数封顶 3**：不引入**补丁式覆盖**（同名 key 即整条覆盖），也不做自动化归并通道 —— 层数本身就是漂移源（本仓有过两套时钟漂移的教训）
 - **作用域不做「角色」维度**：只该某角色命中的业务线，靠**部署侧「装 / 不装」**隔离（决策见 [ADR](../ADR.md) 2026-10-12 条）
 - **纠正信号尚无生产方**：§6.6 的自动降档依赖 `outcome = corrected`，但当前埋点只产出 `unknown`（`build_hit` 无该入参）⇒ **纠正率暂不可测**。在接线前，读数时**不得把 `0` 当作「没有误命中」**；本项与降档能力一并待修
