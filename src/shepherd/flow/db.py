@@ -651,9 +651,12 @@ def ensure_schema() -> None:
 
         -- ── 业务线（实体层容器）· Business lines ──
         -- 定义**落仓库、可审阅可 diff**（``flow/business_lines/*.yaml``）；本表是运行期
-        -- **登记 + 版本**面：每次改动产生新版本号，命中事件模型的 ``rule_version`` 与之对应。
-        -- ⚠️ 与 migrations/021_business_lines.sql **逐列一致**（迁移文件是新鲜安装与测试的
-        --    权威；flow.db 不走 MigrationRunner，靠本函数幂等自愈）—— 改一处要改两处。
+        -- **登记 + 出处**面：一条 = 某 key 某次登记的「定义快照 + 生效层 + 归属 + 登记序号」。
+        -- 🔴 版本是**两条线、互不声称对应**（设计 §三.2）：事件与留痕的 ``rule_version``
+        --    = **定义集内容指纹**；本表 ``version`` = **每 key 的登记序号**（内容未变不递增）。
+        -- ⚠️ 与 migrations/021_business_lines.sql（建表）**+ 022**（补生效层 / 归属）**逐列一致**
+        --    （迁移文件是新鲜安装与测试的权威；flow.db 不走 MigrationRunner，靠本函数幂等自愈）
+        --    —— 改一处要改两处。
         -- ⚠️ 时间戳由写入方**显式赋值**，不依赖列 DEFAULT（生产库可能是旧形态）。
         CREATE TABLE IF NOT EXISTS business_lines (
             key             TEXT PRIMARY KEY,
@@ -662,7 +665,9 @@ def ensure_schema() -> None:
             version         INTEGER NOT NULL DEFAULT 1,
             created_by      TEXT NOT NULL DEFAULT '',
             created_at      TEXT,
-            updated_at      TEXT
+            updated_at      TEXT,
+            effective_layer TEXT NOT NULL DEFAULT '',
+            owner_profile   TEXT NOT NULL DEFAULT ''
         );
     """)
     _ensure_story_content_column(conn)
@@ -671,6 +676,7 @@ def ensure_schema() -> None:
     _ensure_story_creator_column(conn)
     _ensure_story_owner_column(conn)
     _ensure_avatar_state_column(conn)
+    _ensure_business_line_columns(conn)
     # ⚠️ 索引必须建在**补列之后**：老库（C1 建的表）此刻刚拿到 state 列，
     #    把它写进上面的 executescript 会在老库上炸（no such column: state）——
     #    `CREATE TABLE IF NOT EXISTS` 不会补列，索引语句却会立刻引用它。
@@ -707,6 +713,30 @@ def _ensure_avatar_state_column(conn: sqlite3.Connection) -> None:
             "UPDATE avatar_incarnations SET state = 'released' "
             "WHERE ended_at IS NOT NULL AND state != 'released'"
         )
+
+
+def _ensure_business_line_columns(conn: sqlite3.Connection) -> None:
+    """幂等迁移：为旧 ``business_lines`` 表补「生效层 / 归属」列。
+
+    与 ``_ensure_avatar_state_column`` 同模式：新库由 CREATE TABLE 直接带列；
+    旧库（021 建的表，只有 7 列）PRAGMA table_info 检测后 ALTER TABLE ADD COLUMN 补齐。
+    **列不存在时补、存在时跳过**（``ensure_schema`` 被每次读写调用，必须幂等且不报错）。
+
+    ⚠️ 迁移侧同列声明在 ``migrations/022_business_line_effective_layer.sql`` ——
+    两处 DDL **逐列一致**（列名 + 声明），改一处要改两处。
+
+    两列都**不回填**：老库的历史行没有「生效层」这个事实，ADD COLUMN 的默认空串
+    正是如实取值（「未登记过层」）。拿今天的分层结果回填历史行 = 编造当时的事实。
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(business_lines)")}
+    if not cols:
+        return  # 表尚未创建（CREATE TABLE IF NOT EXISTS 在前，正常不会走到这里）
+    for name, ddl in (
+        ("effective_layer", "TEXT NOT NULL DEFAULT ''"),
+        ("owner_profile", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE business_lines ADD COLUMN {name} {ddl}")
 
 
 def _ensure_story_trigger_columns(conn: sqlite3.Connection) -> None:

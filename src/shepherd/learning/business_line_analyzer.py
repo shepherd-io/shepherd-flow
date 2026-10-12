@@ -1484,8 +1484,14 @@ def apply_suggestion(
             from ..flow import business_line_store
 
             business_line_store.register_all(dirs=dirs, created_by=who)
-        except Exception:  # noqa: BLE001 - 登记失败不改写结论（定义已落地，可重登记）
-            pass
+            # 一行诊断（设计 §三.2 的读方）：回写之后「生效的是哪层 / 哪版 / 什么指纹」当场可查
+            business_line_store.report(suggestion.line, dirs=dirs)
+        except Exception as exc:  # noqa: BLE001 - 登记失败不改写结论（定义已落地，可重登记）
+            print(
+                "⚠️ [business-line] 登记/诊断失败 ⇒ 定义已落地、表可重登记 "
+                f"(registry sync failed): {exc}",
+                flush=True,
+            )
 
     return WritebackResult(
         ok=True,

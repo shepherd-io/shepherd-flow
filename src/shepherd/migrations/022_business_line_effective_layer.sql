@@ -1,0 +1,33 @@
+-- 022: 业务线登记表补「生效层 / 归属」
+--
+-- 背景：docs/design/business-line.md §三.2（存储与版本）+ docs/ADR.md 2026-10-12
+-- （Decision 1 分层 / Decision 4 生长不分层）。
+--
+-- 为什么补这两列：021 落表时**定义只有一层**（L1 引擎内置），「生效层」无处可记；
+-- 批次 5a 把定义目录接上三层（L3 专有 > L2 共享 > L1 内置）之后，登记行必须能回答
+-- 「这个 key 现在生效的是哪一层、归属谁」—— 否则「改了没生效」在表里查不出来
+-- （设计 §三.2：登记表的读方就是**诊断与审计**）。
+--
+-- 列语义：
+--   effective_layer  生效层（定义解析的层标签 L3-profile / L2-shared / L1-builtin；
+--                    显式目录序列没有层名 ⇒ 如实记位次 #n；未登记过层 ⇒ 空）
+--   owner_profile    归属（生效层是执行者专有时 = 该执行者 profile id；共享 / 内置 ⇒ 空）
+--
+-- 🔴 版本口径（两条线、互不声称对应，见 021 头注释 / 设计 §三.2）：
+--   本表 version = 每 key 的**登记序号**（登记内容未变不递增）—— 与事件 / 留痕里的
+--   ``rule_version``（定义集内容指纹）**不是一回事**。
+--
+-- ⚠️ 与 flow.db 的关系同 021：本文件是「新鲜安装与测试」的权威；生产 flow.db
+-- （不走 MigrationRunner）由 ``flow/db.py::ensure_schema()`` 幂等自愈补齐
+-- （``_ensure_business_line_columns``，与 ``migrations/020`` 的补列同一模式）——
+-- 两处 DDL 必须**逐列一致**（列名 + 声明），改一处要改两处。
+--
+-- ⚠️ 裸 ``ALTER TABLE … ADD COLUMN`` 本身不可重复执行：MigrationRunner 对「补列」语句做
+-- **存在性预检**（列已在 ⇒ 跳过该语句并记一条 WARN，见 docs/ADR.md 2026-10-08 条），
+-- 所以「自愈先跑、迁移后跑」不会撞 ``duplicate column name``。
+--
+-- ⚠️ 两列都**不回填**：老库的历史行没有「生效层」这个事实，默认空串正是如实取值
+-- （「未登记过层」）。拿今天的分层结果回填历史行 = 编造当时的事实。
+
+ALTER TABLE business_lines ADD COLUMN effective_layer TEXT NOT NULL DEFAULT '';
+ALTER TABLE business_lines ADD COLUMN owner_profile TEXT NOT NULL DEFAULT '';

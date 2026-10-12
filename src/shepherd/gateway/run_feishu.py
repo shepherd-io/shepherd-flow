@@ -1206,11 +1206,36 @@ def _environment_host() -> str:
         return ""
 
 
+def _register_business_lines_on_load() -> None:
+    """装载时**幂等登记** + 一行诊断 —— 「表与仓库真相同刻度」（设计 §三.2）。
+
+    为什么挂在这里：``_business_lines()`` 是生产**唯一的装载边界**（进程内缓存一次），
+    于是登记每个进程只跑一遍 —— **不给消息热路径加写库**；登记本身也是幂等的
+    （登记内容未变 ⇒ 不写库、不刷版本 ⇒ 多数进程启动只读一次表）。
+
+    🔴 失败**不影响命中路径**：定义文件是权威、登记表是旁证 —— 表写不进去也必须照常
+    命中（响亮打印一行，不静默）。
+    """
+    try:
+        from ..flow import business_line_store
+
+        business_line_store.register_all(created_by=business_line_store.CREATED_BY_LOAD)
+        business_line_store.report()  # 一行诊断：现在生效的是哪层 / 哪版 / 什么指纹
+    except Exception as exc:  # noqa: BLE001 - 旁证写不进去 ⇒ 不改命中行为（可见，不静默）
+        print(
+            f"[business-line] ⚠️ 登记/诊断失败（命中路径照常 · registry sync failed）: {exc}",
+            flush=True,
+        )
+
+
 def _business_lines() -> dict:
     """业务线定义集（进程内加载一次）· Business-line definitions (cached once).
 
     加载失败（坏 YAML / 坏字段）⇒ **响亮打印**并停用业务线命中路径：不静默退化
     （静默退化会带着错的清单执行），也不让一条坏定义把整个网关带不下来。
+
+    加载成功 ⇒ 顺手**幂等登记**进 ``flow.db`` 的 ``business_lines`` 表并打一行诊断
+    （:func:`_register_business_lines_on_load`）。
     """
     global _business_line_definitions
     if _business_line_definitions is None:
@@ -1219,6 +1244,8 @@ def _business_lines() -> dict:
         except Exception as exc:  # noqa: BLE001 - 定义坏了 ⇒ 停用路径（可见，不静默）
             print(f"[business-line] ⚠️ 定义加载失败 ⇒ 业务线命中路径停用: {exc}", flush=True)
             _business_line_definitions = {}
+            return _business_line_definitions
+        _register_business_lines_on_load()
     return _business_line_definitions
 
 
