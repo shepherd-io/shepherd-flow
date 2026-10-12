@@ -10,8 +10,12 @@
   （:func:`definition_sources`），跨层覆盖留一行痕（:func:`trace_definition_override`）。
 - **装配解析 = 纯查表**：``key × host → 装配单``。不含推理、不调模型；同一
   ``key + host`` 在任意时刻解析结果**逐字节一致**（判定性要求）。
+- **引用闭合在装载时硬校验**（设计 §3.4）：``skeleton`` / ``checklists`` / ``capabilities``
+  / ``knowledge`` 全是**技能名** —— 每个引用必须在**本层及更低层**真实存在，且低层定义
+  **不得**上引高层技能（技能枚举复用 ``skills.loader``，不另立第二套判定）。
 - **缺绑定显式报错**：key 未知 / host 未判定且无 ``default_host`` / host 不在
-  ``host_profiles`` ⇒ ``BusinessLineError``，**不静默退化**（静默退化会带着错的清单执行）。
+  ``host_profiles`` / host 已声明却无清单 ⇒ ``BusinessLineError``，**不静默退化**
+  （静默退化会带着错的清单执行）。
 - **命中回执字段在此定死**：``BusinessLineHit`` 逐字段对齐
   [业务线设计](docs/design/business-line.md) §6.2 事件模型，是采集（批次 2）的**唯一字段来源**。
 
@@ -352,11 +356,16 @@ def load_layered(
     单个文件解析失败 ⇒ ``BusinessLineError``（定义是**仓库内可审阅的资产**，坏定义必须
     响亮，不能像运行时扫描那样降级）—— 收录与否都先解析：被覆盖的那份同样是人的资产。
 
+    扫描完成后做**引用闭合硬校验**（设计 §3.4）：引用的技能必须在**本层及更低层**真实
+    存在，低层定义不得上引高层技能 ⇒ 不符即 ``BusinessLineError``（**不静默**，无跳过开关）。
+    被覆盖的低层副本同样在册 —— 它会随框架发到别的部署上，一样要闭合。
+
     Returns:
         ``(key → BusinessLine, key → DefinitionSource)``。
     """
     found: dict[str, BusinessLine] = {}
     sources: dict[str, DefinitionSource] = {}
+    parsed: list[tuple[BusinessLine, str]] = []
     for layer, base in definition_layers(dirs=dirs):
         root = Path(base)
         if not root.is_dir():
@@ -369,6 +378,7 @@ def load_layered(
             except yaml.YAMLError as exc:
                 raise BusinessLineError(f"业务线定义 YAML 解析失败 · invalid YAML: {exc} · 出处 {path}") from exc
             line = BusinessLine.from_dict(raw, source=str(path))
+            parsed.append((line, layer))
             if line.key in found:
                 trace_definition_override(
                     line.key,
@@ -379,6 +389,7 @@ def load_layered(
                 continue  # 高层已收录同名 key ⇒ 整条覆盖
             found[line.key] = line
             sources[line.key] = DefinitionSource(key=line.key, layer=layer, path=str(path))
+    validate_reference_closure(parsed, skill_layers=_skill_layers())
     return found, sources
 
 
@@ -417,6 +428,105 @@ def definitions_fingerprint(*, dirs: Optional[Iterable[str]] = None) -> str:
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+# ── 引用闭合（装载时硬校验 · 设计 §3.4）──────────────────────────
+#
+# 业务线是**「引用的集合」** —— ``skeleton`` / ``checklists`` / ``capabilities`` /
+# ``knowledge`` 全是**技能名**。技能分三层 ⇒ 一条定义能落在哪一层，是它引用技能集合的
+# 函数；于是「共享业务线只用共享技能」是**校验的必然结果**，而不是靠自觉：
+#
+#   L3 定义 → 可用 ``L3 ∪ L2 ∪ L1`` 技能；L2 → ``L2 ∪ L1``；**L1 → 只能 ``L1``**
+#
+# ``tools`` **不在引用集内**：它是**工具名**（框架 / 插件工具），不是技能名、也不分层
+# —— ``ops-check`` 的 ``[terminal, read_file, search_files]`` 即是反证；工具的存在性由
+# 工具注册表在**调用期**裁决（本模块不做第二套工具枚举）。
+
+#: 层位次（越小越高层）—— 定义侧与技能侧**同一套词汇**：``L3-profile`` < ``L2-shared`` <
+#: ``L1-builtin``；技能侧的 ``L1-engine``（引擎主目录）与 ``L1-builtin`` 同属 L1。
+#: 按 ``L<n>`` 前缀取位次 ⇒ 不必在本模块另抄一份技能侧标签表（标签由技能侧带回）。
+_LAYER_TAG_RANKS = {"L3": 0, "L2": 1, "L1": 2}
+
+
+def _layer_rank(label: str) -> Optional[int]:
+    """层标签 → 位次；非层标签（显式 ``dirs=`` 的位次 ``#n``）⇒ ``None``（无层可分）。"""
+    return _LAYER_TAG_RANKS.get(str(label or "").split("-", 1)[0])
+
+
+def _layer_label_of(rank: int) -> str:
+    """位次 → **定义侧**层标签（错误文案里说「该把定义放哪层」用）。"""
+    return _DEFINITION_LAYERS[rank]
+
+
+def _skill_references(line: BusinessLine) -> list[tuple[str, str]]:
+    """定义引用的技能 ``(字段, 技能名)`` —— 骨架 / 清单 / 能力 / 知识（保序 ⇒ 确定性）。"""
+    refs: list[tuple[str, str]] = [("skeleton", line.skeleton)]
+    for host in sorted(line.checklists):
+        for name in line.checklists[host]:
+            refs.append((f"checklists[{host}]", name))
+    for field_name, names in (("capabilities", line.capabilities), ("knowledge", line.knowledge)):
+        for name in names:
+            refs.append((field_name, name))
+    return refs
+
+
+def validate_reference_closure(
+    parsed: Iterable[tuple[BusinessLine, str]],
+    *,
+    skill_layers: list[tuple[str, frozenset[str]]],
+) -> None:
+    """装载时**引用闭合**硬校验（设计 §3.4 第 1 / 2 条）—— 悬空引用**响亮**，不静默。
+
+    判据（一条定义 = 一条引用集合）：
+
+    1. **引用存在** —— 引用的技能必须在**本层及更低层**真实存在
+    2. **不跨层上引** —— 低层定义不得引用高层技能（否则内置定义跑到没有该技能的部署上就悬空）
+
+    「本层及更低层」按层位次判定。显式 ``dirs=`` 传入的序列**没有层名**（位次 ``#n``）
+    ⇒ 只做**存在性**校验：无层可分时如实不做跨层判定，不假装有层。
+
+    Args:
+        parsed: ``(定义, 该定义的层标签)`` 序列 —— 含**被覆盖**的低层副本（它们同样是人
+            的资产，会随框架发到别的部署上）。
+        skill_layers: 技能侧分层技能名（``skills.loader.skill_names_by_layer``，高优先级在前）。
+
+    Raises:
+        BusinessLineError: 首条不符定义的全部问题**一次列出**（key / 字段 / 技能名 / 期望层 / 改法）。
+    """
+    for line, layer in parsed:
+        problems: list[str] = []
+        def_rank = _layer_rank(layer)
+        for field_name, name in _skill_references(line):
+            ranks = [
+                r
+                for r in (_layer_rank(label) for label, names in skill_layers if name in names)
+                if r is not None
+            ]
+            if not ranks:
+                problems.append(
+                    f"  · 字段 {field_name} 引用不存在的技能 '{name}' ⇒ 装配期会拿着指向空气的"
+                    f"装配单执行 · dangling reference（改法：修正引用，或先创建技能 '{name}'）"
+                )
+                continue
+            if def_rank is not None and max(ranks) < def_rank:
+                home = _layer_label_of(min(ranks))
+                problems.append(
+                    f"  · 字段 {field_name} 引用高层技能 '{name}'（只存在于 {home}）⇒ 本定义装到"
+                    f"没有该技能的部署上会悬空 · upward reference across layers"
+                    f"（改法：把定义下沉到 {home}，或改用本层及更低层的技能）"
+                )
+        if problems:
+            raise BusinessLineError(
+                f"业务线 '{line.key}'（层 {layer}）引用未闭合 · unclosed skill reference\n"
+                + "\n".join(problems)
+            )
+
+
+def _skill_layers() -> list[tuple[str, frozenset[str]]]:
+    """当前部署的技能分层清单（``skills.loader`` 单一实现；延迟导入避免 import 环）。"""
+    from ..skills.loader import skill_names_by_layer
+
+    return skill_names_by_layer(_runtime_profile_id())
 
 
 # ── 装配解析（key × host → 装配单）────────────────────────────────
@@ -465,7 +575,8 @@ def resolve(
     """``key × host → 装配单``（纯查表，无推理、无模型调用）。
 
     host 缺省（空）⇒ 取 ``default_host``；仍无 ⇒ 显式报错。host 不在 ``host_profiles``
-    ⇒ 显式报错（**不静默退化**到某套清单 —— 退化的代价是带着错的清单执行）。
+    ⇒ 显式报错（**不静默退化**到某套清单 —— 退化的代价是带着错的清单执行）。host 已声明
+    却**没配清单** ⇒ 显式报错（设计 §3.4 第 3 条「环境画像完整」—— 补掉曾经的静默空清单）。
 
     Args:
         key: 业务线 key。
@@ -477,7 +588,7 @@ def resolve(
         装配单 ``Assembly``。
 
     Raises:
-        BusinessLineError: key 未知 / host 无法判定 / host 不受支持。
+        BusinessLineError: key 未知 / host 无法判定 / host 不受支持 / 该 host 未配清单。
     """
     line = definition if definition is not None else load_definition(key, dirs=dirs)
     h = _normalize_host(host)
@@ -493,12 +604,22 @@ def resolve(
             f"业务线 '{line.key}': 不支持环境 '{h}'（host_profiles={list(line.host_profiles)}）"
             " · unsupported host"
         )
+    checklists = line.checklists.get(h)
+    if not checklists:
+        # 声明在 host_profiles 里的 host 必须配清单（设计 §3.4 第 3 条）——
+        # 曾经的 ``.get(h, ())`` 会**静默**给出一张空清单，代价是「带着空清单执行」。
+        raise BusinessLineError(
+            f"业务线 '{line.key}': 环境 '{h}' 已声明（host_profiles）但未配清单 ⇒ 装配单会带着"
+            f"空清单执行 · host declared without checklists\n"
+            f"  改法：在该定义的 checklists 下补 "
+            f"``{h}: [<清单技能名>]``（或把 '{h}' 从 host_profiles 移除）"
+        )
     return Assembly(
         key=line.key,
         name=line.name,
         host=h,
         skeleton=line.skeleton,
-        checklists=tuple(line.checklists.get(h, ())),
+        checklists=checklists,
         capabilities=line.capabilities,
         knowledge=line.knowledge,
         tools=line.tools,

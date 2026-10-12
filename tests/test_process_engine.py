@@ -959,17 +959,17 @@ steps:
         d.mkdir(parents=True, exist_ok=True)
         for key, level in (("a", "high"), ("b", "high")):
             (d / f"{key}.yaml").write_text(
-                f"key: {key}\nname: {key}\nskeleton: shared-flow\n"
+                f"key: {key}\nname: {key}\nskeleton: ops-flow\n"
                 f"host_profiles: [linux]\ntrack_level: \"{level}\"\n",
                 encoding="utf-8",
             )
-        assert track_level_for_skeleton("shared-flow", dirs=[str(d)]) == "high"
+        assert track_level_for_skeleton("ops-flow", dirs=[str(d)]) == "high"
 
         (d / "b.yaml").write_text(
-            "key: b\nname: b\nskeleton: shared-flow\nhost_profiles: [linux]\ntrack_level: \"low\"\n",
+            "key: b\nname: b\nskeleton: ops-flow\nhost_profiles: [linux]\ntrack_level: \"low\"\n",
             encoding="utf-8",
         )
-        assert track_level_for_skeleton("shared-flow", dirs=[str(d)]) == "low"
+        assert track_level_for_skeleton("ops-flow", dirs=[str(d)]) == "low"
 
 
 # ═══════════════════════════════════════════════════════

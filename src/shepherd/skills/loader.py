@@ -17,6 +17,7 @@ Progressive disclosure:
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,13 @@ _ARCHIVED_SEGMENT = "_archived"  # skill archive/rollback dir — never scanned
 def _is_archived_path(p: Path) -> bool:
     """True when any path segment is ``_archived`` (skill archive/rollback dir)."""
     return _ARCHIVED_SEGMENT in p.parts
+
+
+#: 技能分层标签（高优先级在前），与 ``resolve_skill_dirs`` 的位次**一一对应**
+#: · Skill layer labels (highest priority first), positionally paired with
+#: ``resolve_skill_dirs``. 词表是全仓共用的那一套：业务线侧的引用闭合校验
+#: （``flow/business_line.validate_reference_closure``）按同一套标签判「本层及更低层」。
+SKILL_LAYER_LABELS: tuple[str, ...] = ("L3-profile", "L2-shared", "L1-builtin", "L1-engine")
 
 
 def _iter_skill_mds(root: Path):
@@ -72,10 +80,9 @@ def validate_skill_conflicts(profile_id: str) -> list[str]:
     seen: dict[str, str] = {}      # name → first-seen layer label
     seen_phys: set[str] = set()    # resolved physical SKILL.md paths (dedup nesting)
 
-    _LAYER_LABELS = ["L3-profile", "L2-shared", "L1-builtin", "L1-engine"]
     layer_dirs = [
         (label, Path(d))
-        for label, d in zip(_LAYER_LABELS, resolve_skill_dirs(profile_id))
+        for label, d in zip(SKILL_LAYER_LABELS, resolve_skill_dirs(profile_id))
     ]
     # 每层只扫到本层自身子技能：主目录含 builtin 子目录时，物理去重避免误报。
     # L1-builtin 在 L1-engine 之前出现 → 同一文件先记 builtin，主目录再遇即跳过。
@@ -93,6 +100,42 @@ def validate_skill_conflicts(profile_id: str) -> list[str]:
             else:
                 seen[name] = layer_name
     return conflicts
+
+
+def skill_names_by_layer(profile_id: str) -> list[tuple[str, frozenset[str]]]:
+    """按层返回技能名集合 · Skill names grouped by layer (highest priority first).
+
+    返回 ``[(层标签, 本层技能名集合), ...]``，顺序与 :func:`resolve_skill_dirs` 的位次一致。
+
+    **唯一一套技能枚举实现**：目录解析复用 ``resolve_skill_dirs``，扫描复用
+    ``_iter_skill_mds``（含 ``_archived`` 跳过）—— 业务线侧的「引用是否存在」直接消费本
+    函数，**不另写一套判定**。
+
+    同一物理文件（L1 builtin ``<skills>/builtin`` 嵌套于 L1 主目录 ``<skills>``）只记一次：
+    两目录是父子关系 ⇒ 同一物理文件在两趟遍历里的**路径字符串逐字相同**，用它判同一即可。
+    此处**不做** ``resolve()``：技能目录数十个、本函数在装载路径上被反复调用，逐文件一次
+    系统调用换不来更多信息（``validate_skill_conflicts`` 是启动期预检，那里用 ``resolve()``）。
+
+    Args:
+        profile_id: 运行身份（决定 L3 专属目录）。
+
+    Returns:
+        层标签 → 该层技能名（``SKILL.md`` 所在目录名）。
+    """
+    out: list[tuple[str, frozenset[str]]] = []
+    seen_phys: set[str] = set()
+    for layer_name, layer_dir in zip(SKILL_LAYER_LABELS, resolve_skill_dirs(profile_id)):
+        names: set[str] = set()
+        root = Path(layer_dir)
+        if root.is_dir():
+            for skill_md in _iter_skill_mds(root):
+                phys = os.path.normpath(str(skill_md))
+                if phys in seen_phys:
+                    continue  # 同一物理文件已被内层目录计过（builtin ⊂ 主目录）
+                seen_phys.add(phys)
+                names.add(skill_md.parent.name)
+        out.append((layer_name, frozenset(names)))
+    return out
 
 
 @dataclass

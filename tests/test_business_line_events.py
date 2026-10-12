@@ -51,6 +51,7 @@ def _write_defs(tmp_path, rows, *, default_host: str = "linux") -> dict:
         (d / f"{key}.yaml").write_text(
             f"key: {key}\nname: {name}\nskeleton: ops-flow\n"
             f"host_profiles: [linux]\n{dh}"
+            f"checklists:\n  linux:\n    - ops-check-linux-checklist\n"
             f"tracking: {tracking}\ntriggers: {trig}\npriority: 50\n",
             encoding="utf-8",
         )

@@ -37,7 +37,7 @@ name: 演示线
 skeleton: coding-flow
 host_profiles: [linux]
 checklists:
-  linux: [demo-checklist]
+  linux: [ops-check-linux-checklist]
 triggers: [演示]
 """
 
@@ -126,6 +126,7 @@ host_profiles: [linux, windows]
         assert "default_host" in str(ei.value)
 
     def test_assembly_exposes_definition_pieces(self, tmp_path):
+        """装配单逐件透出定义里的引用（引用**必须真实存在** —— 技能名取仓库内实际技能）。"""
         d = _write_def(tmp_path / "defs", """
 key: full
 name: 全件
@@ -133,17 +134,17 @@ skeleton: ops-flow
 host_profiles: [linux, windows]
 default_host: windows
 checklists:
-  linux: [a-checklist, b-checklist]
-capabilities: [cap-a]
-knowledge: [know-a]
+  linux: [ops-check-linux-checklist, systematic-debugging]
+capabilities: [systematic-debugging]
+knowledge: [shepherd-story]
 tools: [terminal, read_file]
 tracking: light
 track_level: low
 """)
         asm = BL.resolve("full", "linux", dirs=[d])
-        assert asm.checklists == ("a-checklist", "b-checklist")
-        assert asm.capabilities == ("cap-a",)
-        assert asm.knowledge == ("know-a",)
+        assert asm.checklists == ("ops-check-linux-checklist", "systematic-debugging")
+        assert asm.capabilities == ("systematic-debugging",)
+        assert asm.knowledge == ("shepherd-story",)
         assert asm.tools == ("terminal", "read_file")
         assert asm.tracking == "light"
         assert asm.track_level == "low"
@@ -158,7 +159,7 @@ class TestDefinitionValidation:
 
     def test_minimal_ok(self, tmp_path):
         lines = self._load(tmp_path, MINIMAL_DEF)
-        assert lines["demo"].checklists["linux"] == ("demo-checklist",)
+        assert lines["demo"].checklists["linux"] == ("ops-check-linux-checklist",)
 
     @pytest.mark.parametrize("text,needle", [
         ("name: x\nskeleton: s\nhost_profiles: [linux]\n", "key"),

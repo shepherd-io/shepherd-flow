@@ -246,10 +246,10 @@ class TestLayeredRegression:
             monkeypatch,
             l2=_ops_check("团队共享").replace(
                 "  linux: [ops-check-linux-checklist]",
-                "  linux: [shared-linux-checklist]",
+                "  linux: [systematic-debugging]",
             ),
         )
-        assert BL.resolve("ops-check", "linux").checklists == ("shared-linux-checklist",)
+        assert BL.resolve("ops-check", "linux").checklists == ("systematic-debugging",)
         assert BL.resolve("ops-check", "windows").checklists == ("ops-check-windows-checklist",)
 
 

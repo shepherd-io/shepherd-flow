@@ -98,14 +98,14 @@ class TestFourSegmentInjection:
         d.mkdir(parents=True, exist_ok=True)
         (d / "one.yaml").write_text(
             "key: solo\nname: 独线\nskeleton: ops-flow\nhost_profiles: [linux]\n"
-            "checklists:\n  linux: [solo-checklist]\ntriggers: [独线检查]\n",
+            "checklists:\n  linux: [ops-check-linux-checklist]\ntriggers: [独线检查]\n",
             encoding="utf-8",
         )
         definitions = BL.load_all(dirs=[str(d)])
         plan = plan_injection("做一次独线检查", "linux", definitions=definitions)
         assert plan.hit.chosen == "solo"
-        assert plan.assembly.checklists == ("solo-checklist",)
-        assert "solo-checklist" in plan.text
+        assert plan.assembly.checklists == ("ops-check-linux-checklist",)
+        assert "ops-check-linux-checklist" in plan.text
 
     def test_no_hit_injects_nothing(self):
         plan = plan_injection("今天天气不错", "linux")
