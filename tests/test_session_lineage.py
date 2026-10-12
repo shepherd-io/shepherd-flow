@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -32,6 +33,18 @@ from shepherd.migration_runner import MigrationRunner
 MIGRATIONS_DIR = (
     os.path.join(os.path.dirname(__file__), "..", "src", "shepherd", "migrations")
 )
+
+#: 模拟「v15 库」时保留的最高迁移版本（016 会话血缘之前的历史）
+V15_MAX_VERSION = 15
+
+
+def _migration_version(filename: str) -> int | None:
+    """从迁移文件名里取版本号（``022_business_line_effective_layer.sql`` → 22）。
+
+    取不到（非 ``NNN_`` 形态）→ ``None``，由调用方决定跳过。
+    """
+    match = re.match(r"^(\d{3})_", filename)
+    return int(match.group(1)) if match else None
 
 
 # ── helpers ─────────────────────────────────────
@@ -71,10 +84,31 @@ def _row(db: str | None, session_id: str):
 class TestMigration016:
 
     def _migrations_without_016(self, tmp_path) -> str:
-        """Copy all migrations except 016/017 into a temp dir (simulate v15 DB)."""
+        """把「版本 ≤ 15」的迁移拷进临时目录（模拟一个 v15 旧库）。
+
+        过滤按**文件名里的版本号**，不手写 glob 名单 —— 名单式写法每加一个迁移都得
+        回来同步，漏一次就把未来版本的迁移混进这个「旧库」（022 就这样混进了没有 021
+        建表语句的库，补列 DDL 撞上不存在的表）。版本号过滤让 fixture 对将来的迁移
+        自动正确，不必再回来改清单。
+        """
         dst = str(tmp_path / "migrations-v15")
-        shutil.copytree(MIGRATIONS_DIR, dst, ignore=shutil.ignore_patterns("016*", "017*", "018*", "019*", "020*", "021*"))
+        os.makedirs(dst, exist_ok=True)
+        for filename in os.listdir(MIGRATIONS_DIR):
+            if not filename.endswith(".sql"):
+                continue
+            version = _migration_version(filename)
+            if version is None or version > V15_MAX_VERSION:
+                continue
+            shutil.copy2(os.path.join(MIGRATIONS_DIR, filename), dst)
         return dst
+
+    def test_v15_fixture_holds_no_migration_newer_than_15(self, tmp_path):
+        """fixture 自检：模拟出的「v15 库」里不得含任何版本 > 15 的迁移。"""
+        dst = self._migrations_without_016(tmp_path)
+        versions = sorted(
+            v for v in (_migration_version(n) for n in os.listdir(dst)) if v is not None
+        )
+        assert versions == list(range(1, V15_MAX_VERSION + 1))
 
     def test_016_backfills_existing_sessions_and_adds_bindings(self, tmp_path):
         """016 applies on a v15 DB: existing sessions become their own root and

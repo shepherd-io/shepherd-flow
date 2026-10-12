@@ -95,7 +95,7 @@ Shepherd Flow 是一个**多平台、多 Profile、流程优先**的 Agent 框�
 - **`memory/`** — 记忆刻印引擎：入库闸门（`gate.py`）、容量管理（`capacity.py`）、画像构建（`profile_builder.py`）、记忆整理（`curator.py`）、共享记忆（`shared.py`）、未读游标（`cursor.py`）
 - **`learning/`** — 学习闭环：会话复盘（`curator_reflector.py`）、技能自动创建（`skill_autocreator.py`）、冲突与矛盾检测
 - **`perception/`** — 共享上下文感知与能力路由：感知器、能力矩阵、调度器
-- **`migrations/`** — 数据库 schema 演进脚本（SQL，追加快照式迁移）；执行前对补列/重命名做**语句级「已满足」预检**（`migration_runner.py`），使「版本化迁移」（新鲜安装的权威）与各模块的**幂等自愈**（如 `cron/storage.py::ensure_schema()`，生产库路径）可以任意顺序共存而不撞车；两本真源的一致性由静态守卫把关
+- **`migrations/`** — 数据库 schema 演进脚本（SQL，追加快照式迁移）；执行前对补列/重命名做**语句级「无事可做」预检**（`migration_runner.py`：列已在、补列的表还没建出来、重命名已完成 ⇒ 跳过该语句 + WARN），使「版本化迁移」（新鲜安装的权威）与各模块的**幂等自愈**（如 `cron/storage.py::ensure_schema()`，生产库路径）可以任意顺序共存而不撞车，也让只加载了部分迁移的库（建表者还没跑）不被补列 DDL 打断；两本真源的一致性由静态守卫把关
 
 ### 治理与支撑
 

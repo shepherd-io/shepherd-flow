@@ -70,11 +70,13 @@ sqlite3.OperationalError: duplicate column name: flow
 `MigrationRunner.apply()` 由「整块灌脚本」改为**逐语句执行 + 执行前预检**：
 
 - `ALTER TABLE <t> ADD COLUMN <c> …` —— `<c>` 已在 `<t>` 里 ⇒ **跳过该语句** + 记一条
-  WARN 日志；
+  WARN 日志；`<t>` 在**本库**还不存在 ⇒ 同样跳过 + WARN（补列语义是「保证该列存在」，
+  表由建表者连同列创建；建表迁移没跑过的库上，这条补列还没轮到 —— 见 [ADR](../ADR.md)
+  2026-10-12 条目）；
 - `ALTER TABLE <t> RENAME COLUMN <旧> TO <新>` —— 旧列不在、新列已在 ⇒ 跳过 + WARN；
 - 判据只读**实际库状态**（`sqlite_master` + `PRAGMA table_info`），
-  **不靠 try/except 吞异常** —— 真错误（表不存在、拼错列名、重命名的两个列都不在）
-  照旧响亮抛出；
+  **不靠 try/except 吞异常** —— 真错误（补列/重命名之外的语句撞不存在的表、拼错列名、
+  重命名的两个列都不在）照旧响亮抛出；
 - 语句边界用 `sqlite3.complete_statement` 判定（注释、字符串字面量、
   `CREATE TRIGGER … BEGIN … END` 体内的分号都不会被误切）。
 
@@ -98,7 +100,12 @@ sqlite3.OperationalError: duplicate column name: flow
 
 - **顺序被用例钉死**（`tests/test_migration.py::TestCronSchemaSelfHealCollision`）：
   「先自愈 → 后迁移」「先迁移 → 后自愈」「自愈 → 迁移 → 再迁移」三条都必须绿；
-  「真错误照旧抛」两条例外也钉住（表不存在、重命名的两个列都不在）。
+  「真错误照旧抛」钉住两条例外（非补列/重命名形态的语句撞不存在的表、重命名的两个列
+  都不在）—— 后面那条「补列而表还不存在 ⇒ 跳过」由 `TestAddColumnOnMissingTable`
+  单独钉住（2026-10-12 补正，见 [ADR](../ADR.md)）。
+- **旧库 fixture 不手写迁移名单**：造「v15 旧库」这类部分迁移库时，按**文件名里的版本号**
+  过滤（`tests/test_session_lineage.py`），否则新增迁移会让这份「旧库」悄悄混入未来版本
+  —— 本次 `no such table` 的直接触发源就是这个手写名单漏同步。
 - **两本真源一致性**：`tests/test_migration_column_parity_guard.py`（含负向自证）。
 - **新增列的动作变成两次改动**：迁移文件 + `_ADDED_JOB_COLUMNS`；
   只改一边 ⇒ 守卫红。这是刻意的：让「漏改」在 CI 就暴露，而不是在生产。

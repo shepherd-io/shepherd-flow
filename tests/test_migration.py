@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -320,11 +321,16 @@ class TestCronSchemaSelfHealCollision:
         self._assert_columns_complete(tmp_db)
 
     def test_real_errors_still_raise(self, tmp_db, tmp_path):
-        """18. 预检只跳过「已满足」的语句 —— 真错误照旧响亮（不靠 try/except 吞异常）。"""
+        """18. 预检只跳过「无事可做」的语句 —— 其余真错误照旧响亮（不靠 try/except 吞异常）。
+
+        非「补列 / 重命名」形态的语句**不做任何形态识别**：表不存在就是项目缺迁移，
+        必须抛（否则「漏跑建表迁移 / 拼错表名」会被静默吞掉）。补列迁移的表不存在是
+        唯一的「无事可做」例外，判据见 ``TestAddColumnOnMissingTable``。
+        """
         migrations = tmp_path / "migrations"
         migrations.mkdir()
         (migrations / "001_bogus.sql").write_text(
-            "ALTER TABLE table_that_does_not_exist ADD COLUMN x TEXT;\n",
+            "CREATE INDEX idx_bogus ON table_that_does_not_exist (x);\n",
             encoding="utf-8",
         )
         runner = make_runner(tmp_db, str(migrations))
@@ -343,3 +349,90 @@ class TestCronSchemaSelfHealCollision:
         runner = make_runner(tmp_db, str(migrations))
         with pytest.raises(sqlite3.OperationalError):
             runner.run_all()
+
+
+class TestAddColumnOnMissingTable:
+    """补列迁移在「表还没建出来」的库上 = 无事可做 ⇒ 跳过，不是炸。
+
+    场景来自一条真实回归：``tests/test_session_lineage.py`` 的「v15 旧库」fixture 手写
+    ignore 名单漏了 022，于是 022 在没有 021 建表语句的库上执行 ⇒ ``no such table:
+    business_lines``（只在跑全量时才暴露）。补列语句的语义是「保证该列存在」，表由
+    建表者**连同列一起**创建 ⇒ 补列先到时**还没轮到**，跳过（见 docs/ADR.md 2026-10-12 条）。
+    """
+
+    REAL_021 = "021_business_lines.sql"
+    REAL_022 = "022_business_line_effective_layer.sql"
+    NEW_COLUMNS = {"effective_layer", "owner_profile"}
+
+    @staticmethod
+    def _partial_dir(tmp_path, names: list[str], migrations_dir: str) -> str:
+        """只把指定的真实迁移文件拷进临时目录 —— 造一个「只跑了部分迁移」的库。"""
+        dst = tmp_path / "migrations-partial"
+        dst.mkdir(exist_ok=True)
+        for name in names:
+            shutil.copy2(Path(migrations_dir) / name, dst / name)
+        return str(dst)
+
+    @staticmethod
+    def _columns(db: str, table: str) -> set[str]:
+        conn = sqlite3.connect(db)
+        cols = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+        conn.close()
+        return cols
+
+    def test_022_on_empty_db_skips_instead_of_raising(
+        self, tmp_db, tmp_path, migrations_dir, caplog
+    ):
+        """20. 没有 business_lines 表的库上应用 022 ⇒ 跳过 + WARN，不抛，账本仍记。"""
+        runner = make_runner(
+            tmp_db, self._partial_dir(tmp_path, [self.REAL_022], migrations_dir)
+        )
+        with caplog.at_level(logging.WARNING, logger="shepherd.migration_runner"):
+            applied = runner.run_all()
+
+        assert [m.version for m in applied] == [22]
+        assert runner.get_applied_versions() == {22}
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("business_lines" in m and "does not exist" in m for m in msgs), msgs
+
+        conn = sqlite3.connect(tmp_db)
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        conn.close()
+        assert "business_lines" not in tables  # 补列迁移不代建表
+
+    def test_022_on_021_database_adds_both_columns(
+        self, tmp_db, tmp_path, migrations_dir
+    ):
+        """21. 正常路径不退化：021 建表 + 022 补列 ⇒ 两列齐全。"""
+        runner = make_runner(
+            tmp_db,
+            self._partial_dir(tmp_path, [self.REAL_021, self.REAL_022], migrations_dir),
+        )
+        assert [m.version for m in runner.run_all()] == [21, 22]
+        assert self.NEW_COLUMNS <= self._columns(tmp_db, "business_lines")
+
+    def test_022_reapplied_skips_already_existing_columns(
+        self, tmp_db, tmp_path, migrations_dir, caplog
+    ):
+        """22. 原有预检没被改坏：022 再跑一遍 ⇒ 两列「已存在」各跳一次。"""
+        runner = make_runner(
+            tmp_db,
+            self._partial_dir(tmp_path, [self.REAL_021, self.REAL_022], migrations_dir),
+        )
+        runner.run_all()
+
+        again = Migration(
+            version=22,
+            name="business_line_effective_layer",
+            path=os.path.join(runner.migrations_dir, self.REAL_022),
+            description="022 (re-applied)",
+        )
+        with caplog.at_level(logging.WARNING, logger="shepherd.migration_runner"):
+            runner.apply(again)
+
+        skipped = [r.getMessage() for r in caplog.records if "already exists" in r.getMessage()]
+        assert len(skipped) == 2, skipped
+        assert self.NEW_COLUMNS <= self._columns(tmp_db, "business_lines")

@@ -13,6 +13,11 @@
 本模块执行前对这类语句做**存在性预检**（见 :meth:`MigrationRunner.apply`），
 使任意顺序、任意次数的运行都幂等。
 
+**补列不假设建表者已跑过**：``ALTER TABLE <t> ADD COLUMN …`` 而 ``<t>`` 在**本库**还不
+存在（建表迁移没在这个库上执行过，例如只加载了部分迁移的库）= 该做的事还没轮到 ⇒
+同样**跳过该语句 + 记一条 WARN**，不让「表都还没建出来」的 DDL 打断整轮迁移
+（补列迁移的语义是「保证该列存在」，表由建表者连同列一起创建；见 docs/ADR.md 2026-10-12 条）。
+
 Design: docs/design/session-and-memory.md
 """
 
@@ -204,17 +209,25 @@ class MigrationRunner:
         return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
 
     def _satisfied_statement(self, conn: sqlite3.Connection, statement: str) -> str | None:
-        """语句是否**已经满足**（该做的事已经做过了）→ 返回描述；否则 ``None``（照常执行）。
+        """语句是否**无事可做**（该做的事已经做过、或还没轮到）→ 返回描述；否则 ``None``（照常执行）。
 
         只认两种形态，且判据全部来自**实际库状态**（``sqlite_master`` + ``PRAGMA
         table_info``），不靠 try/except 吞异常：
 
-        - ``ALTER TABLE <t> ADD COLUMN <c> …``：``<c>`` 已在 ``<t>`` 里 ⇒ 跳过
-          （自愈路径或前序迁移已补齐）。
+        - ``ALTER TABLE <t> ADD COLUMN <c> …``：
+          * ``<c>`` 已在 ``<t>`` 里 ⇒ 跳过（自愈路径或前序迁移已补齐）；
+          * ``<t>`` 在**本库**根本不存在 ⇒ 也跳过（补列迁移的语义是「保证该列存在」，
+            表由建表者连同列一起创建 —— 建表迁移没在这个库上跑过时，这条补列**还没轮到**）。
         - ``ALTER TABLE <t> RENAME COLUMN <old> TO <new>``：``<old>`` 不在、``<new>``
           已在 ⇒ 跳过（重命名已经发生过）。
 
-        表不存在，或「旧列在 / 新列不在」，一律**不跳过** —— 那是真错误，必须响亮。
+        其余情况一律**不跳过** —— 那是真错误，必须响亮：重命名的表不存在、或「旧列在 /
+        新列不在」，以及任何非上述两种形态的语句。
+
+        ⚠️ 跳过只在 ``sqlite_master`` 说得出话时发生（``_table_columns`` 的 ``None``
+        专表「表不存在」，与「表存在但没有该列」严格区分）；代价是 ``ADD COLUMN`` 的
+        表名拼错也会被当作「还没轮到」，因此**表名拼错不再报错**是已知取舍
+        （见 docs/ADR.md 2026-10-12 条）。
         """
         sql = _strip_sql_comments(statement)
 
@@ -223,7 +236,9 @@ class MigrationRunner:
             table = _unquote(match.group("table"))
             column = _unquote(match.group("column"))
             columns = self._table_columns(conn, table)
-            if columns is not None and column in columns:
+            if columns is None:
+                return f"table {table} does not exist yet (ADD COLUMN {table}.{column})"
+            if column in columns:
                 return f"column {table}.{column} already exists (ADD COLUMN)"
             return None
 
@@ -243,16 +258,17 @@ class MigrationRunner:
         """执行单个迁移，成功后写入 schema_version。
 
         逐语句执行（而非 ``executescript`` 整块灌），执行前对每条「补列 / 重命名」语句
-        做存在性预检：已满足即**跳过该语句 + 记一条 WARN**。账本语义不削弱 ——
-        已应用的仍记进 ``schema_version``、未应用的仍照常补上；只是不再让**重复**
-        的 DDL 把建库/迁移期打断。
+        做存在性预检：**无事可做**（列已在 / 补列的表还没建出来 / 重命名已完成）即
+        **跳过该语句 + 记一条 WARN**。账本语义不削弱 —— 已应用的仍记进
+        ``schema_version``、未应用的仍照常补上；只是不再让**重复的** DDL 或**表还没
+        建出来**的补列把建库/迁移期打断。
         """
         with self._connect() as conn:
             for statement in _split_statements(migration.sql):
                 satisfied = self._satisfied_statement(conn, statement)
                 if satisfied is not None:
                     logger.warning(
-                        "迁移 %03d 跳过已满足的语句 · skipping already-satisfied "
+                        "迁移 %03d 跳过无事可做的语句 · skipping nothing-to-do "
                         "statement: %s",
                         migration.version,
                         satisfied,
