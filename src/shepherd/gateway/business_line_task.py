@@ -377,6 +377,10 @@ class AnalysisRun:
     duplicates: int = 0
     tick_row: Optional[int] = None
     error: str = ""
+    #: 本轮语料的**纠正率可测性**（``report.metrics.correction_rate_measurable``）。
+    #: ``None`` = 这一轮没读到语料（跳过 / 不适用）⇒ 无从谈起；``False`` = 读了，
+    #: 但结局全未知 ⇒ 纠正率与误命中不可测，读数方必须照此展示（设计 §6.4 / §十）。
+    correction_measurable: Optional[bool] = None
 
     @property
     def applicable(self) -> bool:
@@ -396,6 +400,8 @@ class AnalysisRun:
             "queued_id": self.queued_id,
             "duplicates": int(self.duplicates),
             "error": self.error or None,
+            # 可测性一并留痕：事后能回答「那一轮为什么没出档位建议」（None 被 amend 丢弃）
+            "correction_rate_measurable": self.correction_measurable,
         }
 
     def to_trace_extra(self) -> dict[str, Any]:
@@ -483,6 +489,14 @@ def trace_analysis_outcome(
     """
     amend_analysis_tick(run.tick_row, run.to_trace_payload(), db_path=db_path)
 
+    # 结局不可测的**可读**那一半（设计 §6.4 / §十）：不写这句，「跑了但没出建议」
+    # 会被读成「一切正常」—— 而它真实的含义可能是「纠正率压根没信号」。
+    blind = (
+        " · 🔴 纠正率不可测（outcome 全 unknown）⇒ 误命中无从判定、本次不出置信档建议"
+        if run.correction_measurable is False
+        else ""
+    )
+
     if run.outcome == OUTCOME_SKIPPED:
         line = (
             f"⏭️ [business-line] 业务线留痕 · analysis trace — outcome=skipped "
@@ -495,6 +509,7 @@ def trace_analysis_outcome(
             f"💤 [business-line] 业务线留痕 · analysis trace — outcome=no-finding "
             f"analyzed={int(run.analyzed)} suggestions=0 profile={profile_id} "
             f"（跑了但没出建议 ⇒ 按设计沉默 · ran, nothing to suggest）"
+            f"{blind}"
         )
     elif run.outcome == OUTCOME_FAILED:
         line = (
@@ -512,6 +527,7 @@ def trace_analysis_outcome(
             f"queued={run.queued_id if run.queued_id else '(无)'} "
             f"duplicates={int(run.duplicates)} profile={profile_id} "
             f"（建议已入复盘结论收件箱供回注；**未回写** —— 回写须人工确认）"
+            f"{blind}"
         )
     print(line, flush=True)
     return line
@@ -587,6 +603,7 @@ def run_business_line_analysis(
         report = analyzer.analyze(
             rows, dirs=dirs, min_samples=effective, base_dir=base_dir
         )
+        measurable = bool(report.metrics.correction_rate_measurable)
         # 分析跑过才推水位线（跳过 / 失败都留给后面的轮次重看这批事件）
         tick_row = record_analysis_tick(
             profile_id,
@@ -594,6 +611,9 @@ def run_business_line_analysis(
                 "analyzed": int(report.analyzed),
                 "new_events": int(new_events),
                 "threshold": int(decision.threshold),
+                # 可测性（设计 §6.4 / §十）：结局全未知 ⇒ 纠正率与误命中不可测。
+                # 落进留痕，事后能回答「那一轮为什么没有档位建议」。
+                "correction_rate_measurable": measurable,
             },
             db_path=db_path,
         )
@@ -627,6 +647,7 @@ def run_business_line_analysis(
             queued_id=queued_id,
             duplicates=duplicates,
             tick_row=tick_row,
+            correction_measurable=measurable,
         )
     except Exception as exc:  # noqa: BLE001 - 旁路：失败只留痕，绝不外抛
         logger.warning("Business-line analysis failed: %s", exc)

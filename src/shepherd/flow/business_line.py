@@ -18,6 +18,9 @@
   （静默退化会带着错的清单执行）。
 - **命中回执字段在此定死**：``BusinessLineHit`` 逐字段对齐
   [业务线设计](docs/design/business-line.md) §6.2 事件模型，是采集（批次 2）的**唯一字段来源**。
+- **结局可填、默认留白**：``outcome`` 是 ``build_hit`` 的**可选**入参（默认
+  :data:`OUTCOME_UNKNOWN`）—— 机械可观测信号可填，**没有信号就留白**；合法域
+  :data:`OUTCOMES`，坏值显式报错。本模块**不生产**结局（谁有信号谁填）。
 
 Design: docs/design/business-line.md（§三 定义 / §四 装配解析 / §五 命中 / §六 统计闭环）
 """
@@ -59,6 +62,18 @@ _KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # 事件模型取值（设计 §6.2）：decision / outcome 的合法域。
 DECISIONS = frozenset({"auto", "asked", "selected", "none"})
 OUTCOMES = frozenset({"executed", "corrected", "abandoned", "unknown"})
+
+#: 缺省结局 —— **没有结局信号**时的唯一取值（设计 §6.2 / §十）。
+#: 「未知」不是「没问题」：读数方必须把它与真实结局分开（见
+#: :mod:`shepherd.learning.business_line_analyzer` 的可测性判据）。
+OUTCOME_UNKNOWN = "unknown"
+
+#: **结局已知**的取值域 —— 读数侧「可测性」的唯一判据：结局已知的行数为 0 ⇒
+#: 纠正率**不可测**（读数必须说「不可测」，不许展示 ``0``，设计 §6.4 / §6.6）。
+KNOWN_OUTCOMES = frozenset(OUTCOMES - {OUTCOME_UNKNOWN})
+
+#: **被否定**的结局（被纠正 / 被放弃）—— 误命中与纠正率的唯一取值来源（设计 §6.3 / §6.4）。
+NEGATIVE_OUTCOMES = frozenset({"corrected", "abandoned"})
 
 # 候选置信：强触发词 = high；别名 = low（别名由统计生长，可靠性低于声明触发词）。
 CONFIDENCE_HIGH = "high"
@@ -681,7 +696,7 @@ class BusinessLineHit:
     decision: str = "none"
     chosen: str = ""
     rejected: list[str] = field(default_factory=list)
-    outcome: str = "unknown"
+    outcome: str = OUTCOME_UNKNOWN
     rule_version: str = ""
 
     def candidate_dicts(self) -> list[dict[str, Any]]:
@@ -775,6 +790,7 @@ def build_hit(
     profile: str = "",
     chat_id: str = "",
     ts: str = "",
+    outcome: str = OUTCOME_UNKNOWN,
 ) -> BusinessLineHit:
     """构建一次消息的业务线命中事件（回执字段与采集字段同源，见 §6.2）。
 
@@ -782,7 +798,24 @@ def build_hit(
     （多命中**不出装配单**，列候选反问用户 —— 设计 §5.2）。
 
     ``rule_version`` 取当前定义集指纹（``definitions_fingerprint``）。
+
+    ``outcome``（结局）是**可选**入参，默认 :data:`OUTCOME_UNKNOWN`（向后兼容 ——
+    不传时逐字段与改动前相同）：
+
+    - 只有拿到**机械可观测**的结局信号（闸门决策 / 显式否定）才允许填。**没有信号就是
+      ``unknown``**：靠猜（读自然语言「像不像在纠正」）把留白换成一个看起来像结论的取值，
+      是把「读数的假 0」换成「语料的假数据」，**更坏**（设计 §十）。
+    - 本函数只负责「结局**能被填上**」——判定行为（decision / chosen / candidates）
+      一字不改，键集也一字不增。
+    - 取值必须落在 :data:`OUTCOMES` 内，否则显式 :class:`BusinessLineError`
+      （坏值不静默落盘）。
     """
+    if outcome not in OUTCOMES:
+        raise BusinessLineError(
+            f"结局取值非法: '{outcome}'（合法域 {sorted(OUTCOMES)}）"
+            f" · illegal outcome\n"
+            f"  结局只能由机械可观测信号填；没有信号就留 '{OUTCOME_UNKNOWN}'，不要猜"
+        )
     lines = definitions if definitions is not None else load_all(dirs=dirs)
     candidates = match_candidates(text, host, definitions=lines)
     hit = BusinessLineHit(
@@ -792,6 +825,7 @@ def build_hit(
         msg=text or "",
         host=_normalize_host(host),
         candidates=[c.to_dict() for c in candidates],
+        outcome=outcome,
         rule_version=_fingerprint_of(lines),
     )
     if not candidates:

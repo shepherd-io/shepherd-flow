@@ -19,6 +19,13 @@
   **回滚建议**，不只报成功。没有这一步，闭环会退化成「不断加词，永远不知道加对了没有」。
 - **回写留痕**（设计 §6.6）：每次改动记「哪次建议 / 依据哪些事件 / 谁确认 / 改前改后 /
   ``rule_version`` 变化」，落 ``$SHEPHERD_HOME/data/business_line_trail.jsonl``。
+- **结局不可测就说不可测**（设计 §6.4 / §6.6 / §十）：纠正率的分子挂在 ``outcome`` 上，
+  而**结局字段今天没有生产方**（没有闸门决策 / 显式否定的机械信号 ⇒ 语料里全是
+  ``unknown``）。此形态下 ``corrected / with_chosen`` 恒为 ``0``，但 ``0`` 读起来正是
+  「从未被纠正 = 命中很准」——**一个看着在正常工作、实则在报喜的数字**。
+  ⇒ 本模块的读数纪律：**结局已知的行数为 0 时，纠正率与误命中一律标「不可测」，不出数字**；
+  并**不据假 0 推导置信档**（否则闭环会从「越用越可信」滑成「不可逆地越用越自信」）。
+  可测性判据的唯一来源是 :data:`~shepherd.flow.business_line.KNOWN_OUTCOMES`。
 
 归因四类判据（本批定死，下批复用）：
 
@@ -28,7 +35,8 @@
                       即「有弱信号却没有任何触发词/别名覆盖到」。**没有词面**就是缺口本身。
 落选 ``rejected``      ``rejected[]`` 非空 —— 谁击败了谁、被谁击败（§6.3 零成本负样本）。
 误命中 ``false-hit``   ``decision ∈ {auto, selected}`` 且 ``outcome ∈ {corrected, abandoned}``
-                      —— 最重要的反向指标（§6.3）。
+                      —— 最重要的反向指标（§6.3）。**结局全未知 ⇒ 无从判定**：
+                      此时报「不可测」，不得读作「0 次误命中」。
 低置信 ``low-confidence`` ``decision == "auto"`` 但候选 ``confidence == "low"``
                       —— 别名（低可靠）走了直通，应降档走反问。
 ===================  ==============================================================
@@ -53,6 +61,9 @@ import yaml
 from ..config_loader import load_config_value, load_feature_flag
 from ..flow.business_line import (
     CONFIDENCE_LOW,
+    KNOWN_OUTCOMES,
+    NEGATIVE_OUTCOMES,
+    OUTCOME_UNKNOWN,
     BusinessLine,
     definitions_fingerprint,
     load_all,
@@ -250,6 +261,9 @@ class Metrics:
     multi_selected: int = 0
     miss_asked: int = 0
     unmatched: int = 0          # decision == none（未命中，未过弱信号闸）
+    #: 有归属且**结局已知**（``outcome ∈ KNOWN_OUTCOMES``）的行数 —— 纠正率能否读数的
+    #: **唯一判据**。为 0 ⇒ 纠正率不可测（见 :attr:`correction_rate_measurable`）。
+    outcomes_known: int = 0
 
     def _rate(self, num: int, den: int) -> float:
         return (num / den) if den else 0.0
@@ -270,8 +284,27 @@ class Metrics:
         return self._rate(self.adopted_with_candidates, self.with_candidates)
 
     @property
+    def correction_unknown(self) -> int:
+        """有归属但**结局未知**的行数 —— 纠正率里「没有信号」的那部分。"""
+        return max(self.with_chosen - self.outcomes_known, 0)
+
+    @property
+    def correction_rate_measurable(self) -> bool:
+        """纠正率**是否可测**：结局已知的行数 > 0。
+
+        🔴 不可测时 :attr:`correction_rate` 的 ``0.0`` **不是「没有误命中」**，而是
+        「没人告诉我们误没误」—— 读数方必须据此走「不可测」分支（设计 §6.4 / §十），
+        不得把它当证据（尤其不得据此升置信档）。
+        """
+        return self.outcomes_known > 0
+
+    @property
     def correction_rate(self) -> float:
-        """纠正率 = 被纠正 / 有归属（高 ⇒ 命中不可信，须降档）。"""
+        """纠正率 = 被纠正 / 有归属（高 ⇒ 命中不可信，须降档）。
+
+        ⚠️ 读数前先查 :attr:`correction_rate_measurable`：不可测时本值是**下界 0**，
+        不是结论。部分行结局未知时它同样是**下界**（真值只可能更高）。
+        """
         return self._rate(self.corrected, self.with_chosen)
 
     @property
@@ -288,10 +321,17 @@ class Metrics:
             "selected": self.selected,
             "corrected": self.corrected,
             "unmatched": self.unmatched,
+            "outcomes_known": self.outcomes_known,
+            "correction_unknown": self.correction_unknown,
+            "correction_rate_measurable": self.correction_rate_measurable,
             "hit_rate": round(self.hit_rate, 4),
             "ask_hit_rate": round(self.ask_hit_rate, 4),
             "adoption_rate": round(self.adoption_rate, 4),
-            "correction_rate": round(self.correction_rate, 4),
+            # 🔴 纠正率**不可测时给 ``None``**，不给 ``0`` —— 机器读方也不该拿到一个
+            # 看着像「没有误命中」的数（同一条纪律在渲染层体现为「不可测」字样）。
+            "correction_rate": (
+                round(self.correction_rate, 4) if self.correction_rate_measurable else None
+            ),
             "disambiguation_accuracy": round(self.disambiguation_accuracy, 4),
         }
 
@@ -300,6 +340,7 @@ def _collect_metrics(rows: Sequence[dict[str, Any]]) -> Metrics:
     """把事件行攒成指标（纯函数；坏行按字段缺失宽容处理）。"""
     events = decisions = with_chosen = with_candidates = adopted = slots = 0
     asked = selected = corrected = multi_asked = multi_selected = miss_asked = unmatched = 0
+    outcomes_known = 0
     for row in rows:
         events += 1
         decision = str(row.get("decision", "") or "")
@@ -313,6 +354,8 @@ def _collect_metrics(rows: Sequence[dict[str, Any]]) -> Metrics:
             decisions += 1
         if chosen:
             with_chosen += 1
+            if outcome in KNOWN_OUTCOMES:
+                outcomes_known += 1          # 这一行的结局**有信号** ⇒ 计入可测性
         if cands:
             with_candidates += 1
             slots += len(cands)
@@ -328,7 +371,7 @@ def _collect_metrics(rows: Sequence[dict[str, Any]]) -> Metrics:
             selected += 1
             if chosen:
                 multi_selected += 1 if cands else 0
-        if chosen and outcome in ("corrected", "abandoned"):
+        if chosen and outcome in NEGATIVE_OUTCOMES:
             corrected += 1
     # 消歧准确率的分母是「多命中总次数」，不是全部 selected ⇒ 单独回填
     return Metrics(
@@ -341,6 +384,7 @@ def _collect_metrics(rows: Sequence[dict[str, Any]]) -> Metrics:
         asked=asked,
         selected=selected,
         corrected=corrected,
+        outcomes_known=outcomes_known,
         multi_asked=multi_asked,
         multi_selected=multi_selected,
         miss_asked=miss_asked,
@@ -543,6 +587,12 @@ def recommend_track_level(samples: int, correction_rate: float, *, min_samples: 
     """由统计推导置信档：样本少 **或** 纠正率高 ⇒ 低档；样本足 **且** 纠正率低 ⇒ 高档。
 
     低档 = 每次反问（裸容器）；高档 = 直通。纠正率回升 ⇒ 自动降档（安全的自动回退）。
+
+    🔴 **前置条件**：``correction_rate`` 必须是**可测的**读数
+    （:attr:`Metrics.correction_rate_measurable` 为真）。结局全未知时传入的 ``0.0``
+    是**下界**而不是「没有误命中」—— 据它升档就是把「越用越可信」变成
+    「不可逆地越用越自信」。调用方（:func:`_suggest_track_level`）必须先过这一关；
+    本函数**不替调用方猜**测性（少一个隐式兜底就少一处漂移）。
     """
     if samples < min_samples or correction_rate > CORRECTION_HIGH:
         return TRACK_LEVEL_LOW
@@ -647,13 +697,18 @@ def _find_rejected(rows: list[dict[str, Any]]) -> list[Finding]:
 
 
 def _find_false_hits(rows: list[dict[str, Any]]) -> list[Finding]:
-    """误命中：走了自动归属，但结局是 ``corrected`` / ``abandoned``（最重要的反向指标）。"""
+    """误命中：走了自动归属，但结局是 ``corrected`` / ``abandoned``（最重要的反向指标）。
+
+    🔴 结局全未知（``outcome == unknown``）时本函数返回空 —— **那不是「没有误命中」**，
+    只是「没人告诉我们」。渲染侧必须据 :attr:`Metrics.correction_rate_measurable`
+    把这个空集标成「不可测」（设计 §6.4 / §十）。
+    """
     hits = [
         (i, r)
         for i, r in enumerate(rows)
         if r.get("decision") in ("auto", "selected")
         and _chosen_of(r)
-        and str(r.get("outcome", "") or "") in ("corrected", "abandoned")
+        and str(r.get("outcome", "") or "") in NEGATIVE_OUTCOMES
     ]
     if not hits:
         return []
@@ -751,7 +806,7 @@ def _suggest_negative(rows: list[dict[str, Any]], *, min_samples: int) -> list[S
         if row.get("decision") not in ("auto", "selected"):
             continue
         line = _chosen_of(row)
-        if not line or str(row.get("outcome", "") or "") not in ("corrected", "abandoned"):
+        if not line or str(row.get("outcome", "") or "") not in NEGATIVE_OUTCOMES:
             continue
         cand = _cand_of(row, line)
         word = str((cand or {}).get("matched_by", "") or "")
@@ -915,7 +970,14 @@ def _suggest_track_level(
     *,
     min_samples: int,
 ) -> list[Suggestion]:
-    """置信档升降：按每条线自己的样本 + 纠正率推导（§6.6）。"""
+    """置信档升降：按每条线自己的样本 + 纠正率推导（§6.6）。
+
+    🔴 **纠正率不可测 ⇒ 一条档位建议都不出**（不是「不出升档」而已，是整条线的档位
+    建议都不出）：唯一判据（纠正率）缺信号时，升档与降档**同样**没有依据。这正是
+    §6.6「纠正率回升 ⇒ 自动降档」那条安全阀的现状 —— 信号没接上，安全阀就不会动作，
+    于是任何线一旦凭假 0 升到高档（直通、不再反问），**再也不会因为它开始出错了退回来**。
+    宁可不出建议（维持模板静态档），也不拿假 0 当证据。
+    """
     stats: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         line = _chosen_of(row)
@@ -927,6 +989,9 @@ def _suggest_track_level(
         metrics = _collect_metrics(line_rows)
         # 阈值门：样本不足 ⇒ 不出建议（少样本 ⇒ 结论不可信；低档本来就是保守现状）
         if metrics.with_chosen < min_samples:
+            continue
+        # 测性关：结局全未知 ⇒ 纠正率是下界而非读数 ⇒ 不出档位建议（设计 §6.4 / §十）
+        if not metrics.correction_rate_measurable:
             continue
         # 样本数 = 该线的归属次数（with_chosen）；纠正率取自同一段
         level = recommend_track_level(metrics.with_chosen, metrics.correction_rate, min_samples=min_samples)
@@ -1034,15 +1099,17 @@ def analyze(
         version = str(row.get("rule_version", "") or "") or "unknown"
         by_version.setdefault(version, []).append(row)
     metrics_by_version = {v: _collect_metrics(rs) for v, rs in by_version.items()}
+    metrics = _collect_metrics(data)
 
     return AnalysisReport(
         analyzed=len(data),
-        metrics=_collect_metrics(data),
+        metrics=metrics,
         by_version=metrics_by_version,
         findings=tuple(findings),
         suggestions=tuple(suggestions),
         verification=verify_versions(data, min_samples=min_samples),
         alias_gap_top=_alias_gap_top(findings),
+        note=_unmeasurable_note(metrics),
     )
 
 
@@ -1077,6 +1144,35 @@ _VERDICT_LABEL = {
 }
 
 
+def _unmeasurable_note(metrics: Metrics) -> str:
+    """结局不可测时的**一句话说明**（读数纪律的载体 · 设计 §6.4 / §十）。
+
+    测性可测 ⇒ 空串（正常报告不加噪音）。不可测 ⇒ 明确说「不可测」并说明为什么 ——
+    这条说明是给**人和机器读方**共用的：谁都不许把 ``correction_rate`` 的 0
+    当「没有误命中」。
+    """
+    if metrics.correction_rate_measurable:
+        return ""
+    if metrics.with_chosen:
+        reason = (
+            f"语料里 {metrics.with_chosen} 条归属行的 outcome **全为 {OUTCOME_UNKNOWN}**"
+            f"（结局已知 0 条）"
+        )
+    else:
+        reason = "语料里尚无归属行"
+    return (
+        f"结局不可测（outcome unmeasurable）：{reason} ⇒ 纠正率与误命中**不可测**"
+        f"（不得把 0 读作「没有误命中」）· 本次不出置信档建议"
+    )
+
+
+def _correction_display(metrics: Metrics) -> str:
+    """纠正率的**显示**：不可测就说「不可测」，**不许展示 0**（设计 §6.4 / §十）。"""
+    if not metrics.correction_rate_measurable:
+        return "不可测"
+    return f"{metrics.correction_rate:.0%}"
+
+
 def format_report(report: AnalysisReport, *, max_evidence: int = 3) -> str:
     """把报告渲染成人类可读文本（**效果不达预期也照报** —— 不只报成功）。"""
     if not report.analyzed:
@@ -1087,8 +1183,19 @@ def format_report(report: AnalysisReport, *, max_evidence: int = 3) -> str:
         "🧭 业务线归因报告 · Business-line analysis",
         "",
         f"样本 {report.analyzed} 条 · 命中率 {m.hit_rate:.0%} · 反问命中率 {m.ask_hit_rate:.0%}"
-        f" · 纠正率 {m.correction_rate:.0%} · 消歧准确率 {m.disambiguation_accuracy:.0%}",
+        f" · 纠正率 {_correction_display(m)} · 消歧准确率 {m.disambiguation_accuracy:.0%}",
     ]
+    if report.note:
+        # 全不可测：analyze 已备好说明（含「为什么」与「不许读作 0」）
+        lines.append("")
+        lines.append(f"🔴 {report.note}")
+    elif m.correction_unknown:
+        # 部分可测：数字照给，但**标明它是下界**（还有行没结局）
+        lines.append("")
+        lines.append(
+            f"⚠️ 结局部分可测：归属行 {m.with_chosen} 条里 {m.correction_unknown} 条 outcome 未知"
+            f" ⇒ 纠正率 {m.correction_rate:.0%} 是**下界**（真值只可能更高）"
+        )
 
     ver = report.verification
     lines.append(
@@ -1105,6 +1212,13 @@ def format_report(report: AnalysisReport, *, max_evidence: int = 3) -> str:
             where = f"#{ev.row}"
             what = f"「{ev.matched_by}」" if ev.matched_by else "（无词面）"
             lines.append(f"    - {where} {what} {ev.msg[:40]} · v={ev.rule_version}")
+    if not m.correction_rate_measurable:
+        # 误命中在「无结局信号」时必然是空集 —— 空集会被读成「一次没误命中」，
+        # 所以这里**显式占位**：不可测就是不可测，不留给读者想象空间（设计 §6.3 / §十）。
+        lines.append(
+            f"· [误命中] **不可测** —— 归因判据挂在 outcome 上，而语料里 outcome 全为 "
+            f"{OUTCOME_UNKNOWN} ⇒ 不得读作「0 次误命中」"
+        )
 
     if report.alias_gap_top:
         top = "、".join(f"{p}×{n}" for p, n in report.alias_gap_top)

@@ -34,6 +34,14 @@
 
 ---
 
+## 2026-10-13: `outcome` 只填不猜 —— 无信号源时读数标「不可测」，并撤掉由假 0 推导的升档
+
+- **Status**：accepted
+- **Context**：成长闭环的负反馈那半边全挂在事件字段 `outcome` 上（纠正率的分子、误命中归因 `false-hit`、§6.6 的置信档自动降档）。而 `build_hit()` **没有** `outcome` 入参 ⇒ 生产语料里全是 `unknown`，三处一起失效，其中最危险的是**方向相反**的一处：`corrected / with_chosen` 恒为 `0`，`0` 读起来正是「从未被纠正 = 命中很准」，于是 `recommend_track_level` 会据这个假 0 给出**升档（直通、不再反问）**建议 —— 而 §6.6 的安全阀（纠正率回升自动降档）唯一的触发条件就是纠正率，它恒 0 ⇒ 一条线一旦升到高档就**再也不会因为它开始出错了退回来**。（更糟的是当时的测试 `test_track_level_upgrades_on_low_correction` 把这条行为写成了绿灯。）本卡先调研「哪些地方**机械地、可观测地**产生纠正 / 放弃信号」：候选三条逐条核过代码 —— ① `process/` 确认闸门的拒绝 / 改写路径：`ProcessEngine` 生产**从未被实例化**（`confirm_step` 回调无接线），`process/approval.resolve_approval`（认 `N-` / `M-`）也无生产调用方；② 多命中反问「未被采纳」：`_consume_pending_business_line` 确实丢掉了它（`chosen not in candidates` 静默返回空），但它落在 `chosen == ""` 的 asked 行上，**喂不动三个消费点**，且「没选候选」也可能只是换了话题（= 猜）；③ 设计 §6.3 原话的「绑定被改 / 任务被重开」：`story_flow_bindings` / `reopen_story` 都真实存在，但事件 11 键里没有 story_id，机械归行做不到（靠 `chat_id + ts` 猜关联即造数据）。备选：(a) 用大模型 / 文本挖掘判「用户是不是在纠正」—— 否决：那只是把「读数的假 0」换成「语料的假数据」，更坏；(b) 先加一个「信号不稳定」开关兜着 —— 否决：需要开关来兜的信号本就不该用；(c) **只让结局能被填上（可选入参，默认留白）+ 读数侧如实标注不可测 + 撤掉由假 0 推导的升档**（本次采用，埋点一行不写）。
+- **Decision**：`outcome` 是 `build_hit()` 的**可选**入参（默认 `unknown`，11 键与判定行为一字不动，坏值显式报错）；合法域 / 可测域 / 否定域（`OUTCOMES` / `KNOWN_OUTCOMES` / `NEGATIVE_OUTCOMES`）在 `flow/business_line.py` 单点定义。**没有机械可观测信号就是留白**，本卡不接任何生产方。读数侧：可测性 = 「有归属且结局已知的行数 > 0」；不可测 ⇒ `Metrics.to_dict()["correction_rate"]` 给 `None`、报告渲染写「不可测」（不出现 `0`）、误命中显式占位「不可测」（空集 ≠ 一次没误命中）、**整条线的档位建议都不出**（唯一判据缺信号时升档与降档同样没有依据）；留痕（复盘 tick 行的 `correction_rate_measurable` + 一行 trace）同步标注。
+- **Consequences**：语料里的留白不再被读成「一切正常」；安全阀在缺信号时**保持不动作**（维持模板静态档）而不是被假 0 顶到高档。代价：① 在信号源接上之前，纠正率 / 误命中 / 置信档自动降档三项**功能性地不可用**（这是实情，不是回归）；② 将来接生产方时必须**先裁定**追问「结局行如何被读方消费」（本轮已定：只能 append-only 追加、`for_row` 指回原行行号；而**折叠 / 去重的读法未裁定** —— 混存时不折叠会重复计数，接线者必须先定，见设计 §十）；③ 读数处多了一处「不可测」分支，任何新增指标都必须先回答「它的信号源在哪」。
+- **相关**：[业务线设计](design/business-line.md) §6.2 / §6.4 / §6.6 / §十、`src/shepherd/flow/business_line.py`、`src/shepherd/learning/business_line_analyzer.py`、`src/shepherd/gateway/business_line_task.py`
+
 ## 2026-10-12: 补列迁移在「表还不存在」时跳过（语句级预检的第三个「无事可做」形态）
 
 - **Status**：accepted

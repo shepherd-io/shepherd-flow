@@ -297,6 +297,56 @@ class TestMatchAndHit:
         assert len(hit.rule_version) == 16
 
 
+class TestOutcomeIsFillable:
+    """D1 · ``outcome`` **能被填上**（默认留白，判定行为与键集一字不动）。
+
+    为什么单独一组：结局是成长闭环的负反馈那半边 —— 埋点入口**没有** ``outcome`` 入参时，
+    事件里的结局恒为 ``unknown``，挂在它上面的纠正率 / 误命中 / 自动降档三处一起失效。
+    本组只证明「能填」；**今天没有生产方**（无歧义的机械信号不存在，见设计 §十），
+    所以默认值必须逐字保持 ``unknown`` —— 留白好过猜。
+    """
+
+    def test_default_stays_unknown_byte_for_byte(self):
+        hit = BL.build_hit("运维检查", "linux", profile="p", chat_id="c", ts="T")
+        assert hit.outcome == BL.OUTCOME_UNKNOWN == "unknown"
+        assert hit.to_dict()["outcome"] == "unknown"        # 旧行为逐字保持
+
+    def test_filling_outcome_changes_nothing_else(self):
+        base = BL.build_hit("运维检查", "linux", profile="p", chat_id="c", ts="T")
+        filled = BL.build_hit(
+            "运维检查", "linux", profile="p", chat_id="c", ts="T", outcome="corrected"
+        )
+        assert filled.outcome == "corrected"
+        # 键集与**键序**一字不动（11 键 = 跨批硬接口）
+        assert list(filled.to_dict()) == list(base.to_dict())
+        assert set(filled.to_dict()) == {
+            "ts", "profile", "chat_id", "msg", "host",
+            "candidates", "decision", "chosen", "rejected", "outcome", "rule_version",
+        }
+        # 除 outcome 外**逐字段相同** ⇒ 判定行为未被结局影响
+        assert {
+            k: v for k, v in filled.to_dict().items() if k != "outcome"
+        } == {
+            k: v for k, v in base.to_dict().items() if k != "outcome"
+        }
+
+    def test_all_outcome_values_are_accepted(self):
+        for value in sorted(BL.OUTCOMES):
+            hit = BL.build_hit("运维检查", "linux", outcome=value)
+            assert hit.outcome == value
+
+    def test_illegal_outcome_is_an_explicit_error(self):
+        """坏值不静默落盘（显式失败 > 悄悄写一个读不出来的结局）。"""
+        with pytest.raises(BL.BusinessLineError):
+            BL.build_hit("运维检查", "linux", outcome="maybe-corrected")
+
+    def test_known_and_negative_domains_are_derived_from_outcomes(self):
+        """可测域 / 否定域**派生自** ``OUTCOMES``（单一真源，不另抄一份）。"""
+        assert BL.KNOWN_OUTCOMES == BL.OUTCOMES - {BL.OUTCOME_UNKNOWN}
+        assert BL.NEGATIVE_OUTCOMES <= BL.KNOWN_OUTCOMES
+        assert BL.OUTCOME_UNKNOWN in BL.OUTCOMES
+
+
 class TestDefinitionsFingerprint:
     def test_stable_across_calls(self):
         assert BL.definitions_fingerprint() == BL.definitions_fingerprint()

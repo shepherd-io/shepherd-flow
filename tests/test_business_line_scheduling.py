@@ -74,6 +74,18 @@ def none_row(*, minutes: int = 1, ts: str = "") -> dict:
                host="linux", candidates=[], decision="none", chosen="", rule_version="v1")
 
 
+def auto_row(line: str = "ops-check", *, minutes: int = 1, outcome: str = BL.OUTCOME_UNKNOWN,
+             chat: str = "c1") -> dict:
+    """单命中自动归属的落盘形态（有归属 ⇒ 纠正率的分母上）。
+
+    ``outcome`` 默认留白 —— 这正是**今天**生产语料的形态（无结局信号源，见设计 §十）。
+    """
+    return hit(ts=_ts_ago(minutes), profile="p", chat_id=chat, msg="运维检查", host="linux",
+               candidates=[{"line": line, "matched_by": "运维检查", "span": [0, 4],
+                            "confidence": BL.CONFIDENCE_HIGH}],
+               decision="auto", chosen=line, outcome=outcome, rule_version="v1")
+
+
 def alias_corpus() -> list[dict]:
     """三对「反问 → 用户确认」⇒ 稳定产出**一条补别名建议**（样本 3）。"""
     rows: list[dict] = []
@@ -357,6 +369,32 @@ class TestOutcomes:
         assert "outcome=no-finding" in line and "outcome=failed" not in line
         assert _clock_rows(ANALYZER_AGENT)[0]["detail"]["outcome"] == BLT.OUTCOME_NO_FINDING
         assert ri.pending_count(ANALYZER_AGENT) == 0
+
+    def test_unmeasurable_outcome_is_visible_in_the_trace(self, env, capsys):
+        """D3 · 生产读数处：结局全 unknown ⇒ 留痕与 trace **明说「不可测」**。
+
+        最要紧的一条：不看它，「跑了但没出建议」会被读成「一切正常」—— 而它真实的
+        含义可能是「纠正率压根没有信号」（今天正是如此）。档位建议也据此不出。
+        """
+        run = BLT.run_business_line_analysis(
+            ANALYZER_AGENT, events=[auto_row(minutes=3), auto_row(minutes=2), auto_row(minutes=1)]
+        )
+
+        assert run.correction_measurable is False
+        detail = _clock_rows(ANALYZER_AGENT)[0]["detail"]
+        assert detail["correction_rate_measurable"] is False        # 可查的那一半
+        assert "纠正率不可测" in _trace_lines(capsys.readouterr().out)[0]   # 可读的那一半
+
+    def test_measurable_corpus_is_not_marked_unmeasurable(self, env, capsys):
+        """有结局信号 ⇒ 不写「不可测」（标注不许滥用，否则等于没标）。"""
+        run = BLT.run_business_line_analysis(
+            ANALYZER_AGENT,
+            events=[auto_row(minutes=m, outcome="executed") for m in (3, 2, 1)],
+        )
+
+        assert run.correction_measurable is True
+        assert _clock_rows(ANALYZER_AGENT)[0]["detail"]["correction_rate_measurable"] is True
+        assert "纠正率不可测" not in _trace_lines(capsys.readouterr().out)[0]
 
     def test_ran_queues_suggestions_into_the_inbox(self, env, capsys):
         """态三：有建议 ⇒ ran；建议落在**复盘结论收件箱**（供智能体回注）。"""

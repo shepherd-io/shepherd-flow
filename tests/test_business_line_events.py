@@ -458,6 +458,22 @@ class TestBusinessLinePath:
         assert any("装配失败" in p for p in bl_path.prints)   # 响亮（人能看到）
         assert bl_path.events[-1]["decision"] == "auto"       # 采集不丢
 
+    def test_no_outcome_row_today(self, bl_path, single_defs):
+        """D4.6：D0 的诚实出口 —— 今天**没有无歧义的纠正信号** ⇒ 不写任何结局行。
+
+        一次判定**只落一条**命中行、结局留白。两条「看起来能用」的路子都不走：
+        读自然语言猜「用户是不是在纠正」（= 把假 0 换成假数据），以及把「反问没被
+        采纳」硬算成 corrected（它落在**没有归属**的行上，喂不动任何一个消费点，
+        而且「没选候选」也可能只是换了话题）。
+        """
+        bl_path.set_defs(single_defs)
+        bl_path.call("帮我做一次运维检查")            # auto（有归属）
+        bl_path.call("今天天气不错")                  # none（未命中）
+
+        assert len(bl_path.events) == 2                # 每次判定恰一条，没有追加行
+        assert [e["outcome"] for e in bl_path.events] == [BL.OUTCOME_UNKNOWN] * 2
+        assert all("for_row" not in e for e in bl_path.events)
+
 
 # ── 事件日志与命中路径的端到端（真实日志文件）─────────────────────────
 
@@ -485,3 +501,67 @@ def test_event_log_consumable_by_analyzer_shape(tmp_path):
     assert {c["line"] for c in rows[1]["candidates"]} == {"ops-check", "line-b"}
     assert all(c["matched_by"] for c in rows[1]["candidates"])
     assert set(rows[0].keys()) == set(hit_keys())
+
+
+# ── D2/D4 · 结局行：只追加 + 指向原行（读方必须容忍 unknown 与真实结局混存）──
+#
+# 🔴 今天**没有生产方**：D0 调研的结论是「不存在无歧义的纠正信号」（闸门拒绝那条路
+#    无生产接线、绑定被改 / 任务被重开无法机械归行、多命中反问未采纳又落不到有归属的行上）
+#    ⇒ 生产路径一行结局都不写（见 ``TestBusinessLinePath.test_no_outcome_row_today``）。
+#    但事件日志是**人手可编辑的 append-only JSONL**：一旦接线，结局只能**追加**在命中
+#    行之后，用 ``for_row`` 指回原行。本组把这两条不变量钉死。
+
+
+def test_outcome_row_is_appended_and_points_at_the_original(tmp_path):
+    """D4.1 + D4.4：结局行真的落盘、``for_row`` 指对原行，且**历史行逐字节不变**。"""
+    p = tmp_path / "events.jsonl"
+    log = BusinessLineEventLog(path=str(p))
+    log.record(BL.build_hit("帮我做一次运维检查", "linux", profile="p", chat_id="c", ts="T1"))
+    before = p.read_bytes()
+
+    original = log.read_all()[0]
+    outcome_row = dict(original)
+    outcome_row["outcome"] = "corrected"
+    outcome_row["for_row"] = 0                    # 行号 = read_all() 顺序（0-based）
+    assert log.record(outcome_row) is True
+
+    # ① append-only：追加不改历史 —— 原文件是**逐字节前缀**
+    after = p.read_bytes()
+    assert after.startswith(before)
+    assert len(after.splitlines()) == 2
+
+    # ② 结局行落盘、指对原行；原行仍是留白（历史**不改写**）
+    rows = log.read_all()
+    assert rows[1]["for_row"] == 0 and rows[1]["outcome"] == "corrected"
+    assert rows[0]["outcome"] == BL.OUTCOME_UNKNOWN
+    # ③ 读方必须容忍混存：语料照常被消费，结局行不炸、不丢
+    assert len(rows) == 2 and set(rows[0].keys()) == set(hit_keys())
+
+
+def test_outcome_row_round_trips_through_the_analyzer(tmp_path):
+    """D4.2 ·（语料侧）：有真实结局的语料 ⇒ 纠正率的分子**真的动**、误命中真的出现。"""
+    from shepherd.learning import business_line_analyzer as AN
+
+    p = tmp_path / "events.jsonl"
+    log = BusinessLineEventLog(path=str(p))
+    for i in range(3):
+        log.record(BL.build_hit(
+            "帮我做一次运维检查", "linux",
+            profile="p", chat_id="c", ts=f"T{i}", outcome="corrected" if i < 2 else "executed",
+        ))
+
+    report = AN.analyze(log.read_all(), min_samples=3, dirs=[])
+    assert report.metrics.correction_rate_measurable is True
+    assert report.metrics.corrected == 2 and report.metrics.correction_rate == 2 / 3
+    assert AN.ATTR_FALSE_HIT in {f.kind for f in report.findings}
+
+
+def test_unknown_outcome_is_the_only_shape_today(tmp_path):
+    """D4.6（语料侧）：**没有信号点** ⇒ 命中路径落下的每一行结局都是留白。"""
+    log = BusinessLineEventLog(path=str(tmp_path / "events.jsonl"))
+    log.record(BL.build_hit("帮我做一次运维检查", "linux", profile="p", chat_id="c"))
+    log.record(BL.build_hit("今天天气不错", "linux", profile="p", chat_id="c"))
+
+    rows = log.read_all()
+    assert [r["outcome"] for r in rows] == [BL.OUTCOME_UNKNOWN, BL.OUTCOME_UNKNOWN]
+    assert all("for_row" not in r for r in rows)      # 一条结局行都不产生

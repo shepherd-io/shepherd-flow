@@ -260,8 +260,9 @@ class TestSuggestions:
         assert "降档" in sug.summary
 
     def test_track_level_upgrades_on_low_correction(self, tmp_path):
+        """纠正率**可测**且为 0（结局已知且为 executed）⇒ 才允许升档。"""
         d = _defs(tmp_path)
-        rows = [auto("ops-check") for _ in range(3)]
+        rows = [auto("ops-check", outcome="executed") for _ in range(3)]
         report = AN.analyze(rows, min_samples=3, dirs=[str(d)])
 
         sug = next(s for s in report.suggestions if s.kind == AN.SUG_TRACK_LEVEL)
@@ -271,6 +272,85 @@ class TestSuggestions:
     def test_sample_shortage_yields_no_suggestion(self):
         report = AN.analyze([auto("line-a")], min_samples=3, dirs=[])
         assert report.suggestions == ()
+
+
+# ══ D3 · 结局不可测：读数如实标注（不许展示 0）══════════════════════════
+
+
+class TestUnmeasurableOutcome:
+    """🔴 结局不可测的读数纪律（设计 §6.4 / §6.6 / §十）。
+
+    埋点入口（``build_hit``）接纳 ``outcome``，但**今天没有生产方** ——「用户否定 /
+    绑定被改 / 任务被重开」三条都需要读自然语言或跨存储面归行，本卡裁定不猜
+    ⇒ 语料里 outcome 恒为 ``unknown``。此形态下 ``corrected / with_chosen`` 恒为 ``0``，
+    而 ``0`` 读起来正是「从未被纠正 = 命中很准」：**一个看着在正常工作、实则在报喜的
+    数字**。所以：不可测就说不可测，且**不得据假 0 升档**（否则「越用越可信」滑成
+    「不可逆地越用越自信」）。
+    """
+
+    def _unknown_rows(self, n: int = 3) -> list[dict]:
+        return [auto("ops-check") for _ in range(n)]      # outcome 默认 unknown
+
+    def test_all_unknown_is_unmeasurable_and_to_dict_gives_none(self):
+        """全 unknown ⇒ 可测性为假；机器读方拿到 ``None``（不是看起来像结论的 0）。"""
+        report = AN.analyze(self._unknown_rows(), min_samples=3, dirs=[])
+        metrics = report.metrics
+
+        assert metrics.with_chosen == 3 and metrics.corrected == 0
+        assert metrics.outcomes_known == 0
+        assert metrics.correction_unknown == 3
+        assert metrics.correction_rate_measurable is False
+
+        data = metrics.to_dict()
+        assert data["correction_rate"] is None            # 不许展示 0
+        assert data["correction_rate_measurable"] is False
+        assert data["outcomes_known"] == 0 and data["correction_unknown"] == 3
+
+    def test_report_says_unmeasurable_instead_of_zero(self):
+        """D4.3：全 ``unknown`` 时渲染「不可测」而非 ``0``（误命中同样显式占位）。"""
+        report = AN.analyze(self._unknown_rows(), min_samples=3, dirs=[])
+        text = AN.format_report(report)
+
+        assert "不可测" in text
+        assert "纠正率 0%" not in text                    # 读数处不许出现假 0
+        assert AN.OUTCOME_UNKNOWN in text                 # 「为什么不可测」要能读出来
+        assert "[误命中] **不可测**" in text              # 空集 ≠ 一次没误命中
+        assert report.note and report.note in text
+
+    def test_no_track_level_suggestion_from_a_fake_zero(self):
+        """假 0 不得推出置信档 —— 这条正是「自动降档（安全阀）」失灵的那一半。"""
+        rows = self._unknown_rows(5)                      # 样本远超阈值门
+        report = AN.analyze(rows, min_samples=3, dirs=[])
+
+        assert report.metrics.correction_rate_measurable is False
+        assert not [s for s in report.suggestions if s.kind == AN.SUG_TRACK_LEVEL]
+
+    def test_measurable_outcomes_move_the_numerator(self):
+        """D4.2：有结局信号时纠正率**不再恒 0**（分子真的动），误命中真的出现。"""
+        rows = [
+            auto("ops-check", outcome="corrected"),
+            auto("ops-check", outcome="abandoned"),
+            auto("ops-check", outcome="executed"),
+            auto("ops-check"),                            # 这一条仍无结局（下界）
+        ]
+        report = AN.analyze(rows, min_samples=3, dirs=[])
+        metrics = report.metrics
+
+        assert metrics.outcomes_known == 3 and metrics.corrected == 2
+        assert metrics.correction_rate_measurable is True
+        assert metrics.correction_rate == pytest.approx(0.5)
+        assert metrics.to_dict()["correction_rate"] == pytest.approx(0.5)
+        assert AN.ATTR_FALSE_HIT in {f.kind for f in report.findings}
+        # 可测时**不再**出现占位式「不可测」，且明说是**下界**（真值只可能更高）
+        assert "[误命中] **不可测**" not in AN.format_report(report)
+        assert "下界" in AN.format_report(report)
+
+    def test_outcome_vocabulary_is_single_sourced(self):
+        """可测性/否定结局的取值域**只有一处定义**（``flow.business_line``）。"""
+        assert AN.KNOWN_OUTCOMES == BL.KNOWN_OUTCOMES
+        assert AN.NEGATIVE_OUTCOMES <= AN.KNOWN_OUTCOMES
+        assert BL.OUTCOME_UNKNOWN not in AN.KNOWN_OUTCOMES
+        assert BL.OUTCOME_UNKNOWN in BL.OUTCOMES
 
 
 # ══ C3 · 回写与留痕（必须人工确认）═════════════════════════════════════
