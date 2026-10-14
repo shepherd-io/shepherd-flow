@@ -2,13 +2,16 @@
 
 对齐 ``docs/design/configuration.md`` §7.1 与「零参数安装范式」的四条判据：
 
-  D5 —— 零参数 + 有终端 ⇒ 走**三问向导**（身份 / 模型 / 安装目录），全部回车即用默认值
+  D5 —— 零参数 + 有终端 ⇒ 走**三问向导**，全部回车即用默认值。三问**分两处问**：
+        「安装目录」在九阶段**之前**（它是 repository 阶段的输入）；「身份」「模型」
+        在 `config` 之后、`profile` 之前（那一刻框架才装好：候选模型要向落点 venv 问）
   D6 —— 交互**读 fd 3**（默认接 ``/dev/tty``），**绝不读 stdin**（``curl … | bash`` 时
         stdin 就是脚本本身）；无 ``/dev/tty``（CI / 容器）⇒ 非交互降级：跳过向导、
         **不失败、不挂起**。这条做成**可测试的缝**：``3< answers.txt`` 即可驱动整条向导
-        （不依赖 pty）。
+        （不依赖 pty）；两处提问共用同一条缝，读取顺序 = 安装目录 → 身份 → 模型
   D7 —— 向导只把参数问出来，产出喂给**同一条九阶段流程**（等价于显式
-        ``--admin --model … --dir …``）；非交互且缺 ``--model`` ⇒ **exit 2**（不造假默认）
+        ``--admin --model … --dir …``）；非交互且缺 ``--profile`` / ``--model`` ⇒
+        **exit 2**（不造假默认），且在**任何落盘之前**收口
   D8 —— 向导**不收集凭据值**（脚本只写键名，值由人在目标机注入）
   D9 —— ``--dir`` 默认 ``$HOME/.shepherd/shepherd-flow``（显式给的一律尊重）
   D10 —— 凭据为空 ⇒ 单元照落盘但**不 enable**；填上值 ⇒ enable；``--no-enable`` 仍可覆盖
@@ -16,6 +19,14 @@
 分层设计（为什么不是全跑端到端）
     默认（无外部依赖）跑 **dry-run**：真跑安装器、真读 fd 3、真解析默认值，只是不建
     venv / 不装依赖 ⇒ 任意 CI 上都能稳定判读「向导把参数解析成了什么」。
+
+    🔴 「身份 / 模型」两问**后置到 venv 之后**（config 之后、profile 之前）⇒ 旧前提
+    「建不建 venv 都不影响判读」对这两问不再成立：真实运行里那一刻候选模型是**向落点
+    venv** 问出来的。替代就是本文件的 **dry-run 缝** —— dry-run 下前五段只印计划、不建
+    venv，两问仍被真问到、真解析（读取顺序 = 安装目录 → 身份 → 模型），于是「问答内容」
+    与「问答位置」都仍能在任意 CI 上判读；真实运行那一刻的行为由 ``SHEPHERD_INSTALL_E2E=1``
+    下的落盘级用例覆盖。位置本身另有专门用例钉住（前五段 → 两问 → profile，见下）。
+
     落盘级（真建身份、真落 unit）需要 uv/网络 ⇒ 挂在 ``SHEPHERD_INSTALL_E2E=1`` 下 ——
     它才是「向导产出 == 显式参数产出」与「凭据门」的落盘级断言。
 
@@ -129,7 +140,11 @@ def _run(
 
 
 def _write_answers(root: Path, *lines: str, name: str = "answers.txt") -> Path:
-    """答案文件：一行一答（空行 = 回车 ⇒ 用默认值）。"""
+    """答案文件：一行一答（空行 = 回车 ⇒ 用默认值）。
+
+    读取顺序 = 向导的**提问顺序**：① 安装目录（九阶段之前）② 身份（config 之后）
+    ③ 模型（config 之后）；随后（若有）才是收尾的牧笛一问。
+    """
     path = root / name
     path.write_text("".join(f"{line}\n" for line in lines))
     return path
@@ -153,17 +168,24 @@ def _role_lines(profile_yaml: Path) -> list[str]:
 
 
 def test_wizard_defaults_to_admin_and_takes_answers_from_fd3(tmp_path):
-    """零参数 + fd 3（首答回车=管理员，模型取自答案，目录回车=默认落点）。"""
-    answers = _write_answers(tmp_path, "", "test-model", "")
+    """零参数 + fd 3：首答回车 = 默认落点，次答回车 = 管理员，模型取自答案。
+
+    答案按**提问顺序**给行（安装目录 → 身份 → 模型）：早期那一问只报安装目录，
+    晚期两问只报身份 / 模型。
+    """
+    answers = _write_answers(tmp_path, "", "", "test-model")
     proc, home = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
-    # 向导结果：身份 = 框架默认身份（管理员）、模型 = 答案里的那个、目录 = D9 默认落点
-    assert "🧭 向导结果" in proc.stdout
+    # 早期那一问 = 安装目录（D9 默认落点）
+    assert "🧭 向导结果（安装目录）" in proc.stdout
+    assert f"安装目录={home}/.shepherd/shepherd-flow" in proc.stdout
+    # 晚期两问 = 身份（框架默认身份，管理员）+ 模型（答案里的那个）
+    assert "🧭 向导结果（身份 / 模型）" in proc.stdout
     assert "身份=platform-admin（muyangren / 牧羊人）" in proc.stdout
     assert "模型=test-model" in proc.stdout
-    assert f"安装目录={home}/.shepherd/shepherd-flow" in proc.stdout
-    assert f"profile={FRAMEWORK_DEFAULT_PROFILE}" in proc.stdout
+    # 解析到的身份真的喂到了建身份那一段（dry-run 的阶段 6 行里看得到 profile id）
+    assert f"建身份 {FRAMEWORK_DEFAULT_PROFILE}" in proc.stdout
 
     # 提示语走 stderr（stdout 保持机器可读），且**不问凭据值**（D8）
     assert "身份 1/2" in proc.stderr
@@ -177,18 +199,18 @@ def test_wizard_defaults_to_admin_and_takes_answers_from_fd3(tmp_path):
 
 def test_wizard_standard_instance_asks_id_and_name(tmp_path):
     """选「2) 普通实例」⇒ 再问 id 与显示名（显示名回车 = id）。"""
-    answers = _write_answers(tmp_path, "2", "demo", "", "my-model", "")
+    answers = _write_answers(tmp_path, "", "2", "demo", "", "my-model")
     proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "身份=demo" in proc.stdout
     assert "模型=my-model" in proc.stdout
     assert "platform-admin" not in proc.stdout     # 非管理员 ⇒ 不声明角色
-    assert "profile=demo" in proc.stdout
+    assert "建身份 demo" in proc.stdout
 
 
 def test_wizard_rejects_invalid_instance_id(tmp_path):
     """id 非法 ⇒ 用法错误 exit 2，且零落盘（不猜、不落半个身份）。"""
-    answers = _write_answers(tmp_path, "2", "Demo_1")
+    answers = _write_answers(tmp_path, "", "2", "Demo_1")
     proc, home = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert "实例 id 非法" in proc.stderr
@@ -197,7 +219,7 @@ def test_wizard_rejects_invalid_instance_id(tmp_path):
 
 def test_wizard_requires_a_model_when_framework_declares_none(tmp_path):
     """模型为空且框架未声明候选 ⇒ exit 2（**不造假默认**）。"""
-    answers = _write_answers(tmp_path, "1", "")
+    answers = _write_answers(tmp_path, "", "1", "")
     proc, home = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert "模型名不能为空" in proc.stderr
@@ -228,12 +250,68 @@ def test_model_candidates_come_from_framework_config(tmp_path):
         )
     )
 
-    answers = _write_answers(tmp_path, "1", "", "")
+    answers = _write_answers(tmp_path, "", "", "")
     proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     # 候选来自框架配置；默认项（model-beta）回车即用
     assert "model-alpha" in proc.stderr
     assert "模型=model-beta" in proc.stdout
+
+
+# ══════════════════════════════════════════════════════════════════════
+# D5′ · 两问的位置：安装目录在九阶段之前；身份 / 模型在 config 之后、profile 之前
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_install_dir_is_asked_before_the_first_stage(tmp_path):
+    """最早一问 = 安装目录（先于 ``1/9 prerequisites``）—— `INSTALL_DIR` 是它的输入。"""
+    answers = _write_answers(tmp_path, "", "", "test-model")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
+    out, err = proc.stdout, proc.stderr
+    assert proc.returncode == 0, out + err
+    assert out.index("🧭 向导结果（安装目录）") < out.index("▶ 1/9 prerequisites")
+    # 提示顺序 = fd 3 的读取顺序（安装目录先读，身份后读）
+    assert err.index("安装目录 [") < err.index("身份 1/2")
+
+
+def test_two_questions_come_after_config_and_before_profile(tmp_path):
+    """两问（身份 / 模型）的位置：``5/9 config`` 之后、``6/9 profile`` 之前；前五段不受影响。"""
+    answers = _write_answers(tmp_path, "", "", "test-model")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
+    out = proc.stdout
+    assert proc.returncode == 0, out + proc.stderr
+    idx_cfg = out.index("▶ 5/9 config")
+    idx_ask = out.index("🧭 向导结果（身份 / 模型）")
+    idx_prof = out.index("▶ 6/9 profile")
+    assert idx_cfg < idx_ask < idx_prof, out
+    # 前五段照旧、按原顺序跑完（搬的是两问的位置，不是阶段）
+    for i, name in enumerate(
+        ("prerequisites", "repository", "venv", "python-deps", "config"), 1
+    ):
+        assert f"▶ {i}/9 {name}" in out, out
+
+
+def test_result_lines_report_only_what_was_asked(tmp_path):
+    """结果行拆两处：早期只报安装目录、晚期只报身份 / 模型（不出现「只问两个却报三个」）。"""
+    answers = _write_answers(tmp_path, "", "", "test-model")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
+    out = proc.stdout
+    assert proc.returncode == 0, out + proc.stderr
+    early = [ln for ln in out.splitlines() if "向导结果（安装目录）" in ln]
+    late = [ln for ln in out.splitlines() if "向导结果（身份 / 模型）" in ln]
+    assert len(early) == 1 and len(late) == 1, out
+    assert "身份=" not in early[0] and "模型=" not in early[0], early
+    assert "安装目录=" not in late[0], late
+
+
+def test_non_interactive_usage_error_lands_before_any_stage(tmp_path):
+    """无 fd 3、无终端 ⇒ 非交互降级：**任何落盘之前**收口（不先白跑前五段才报用法错）。"""
+    proc, home = _run(tmp_path, no_tty=True, timeout=60)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 2, out
+    assert "未指定 --profile" in proc.stderr
+    assert "▶ 1/9 prerequisites" not in out, "用法错误不该先跑阶段再报"
+    assert not (home / ".shepherd").exists()
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -243,7 +321,7 @@ def test_model_candidates_come_from_framework_config(tmp_path):
 
 def test_wizard_reads_fd3_not_stdin(tmp_path):
     """``cat install.sh | bash`` + ``3< answers`` ⇒ 向导仍拿到答案（读的是 fd 3）。"""
-    answers = _write_answers(tmp_path, "", "pipe-model", "")
+    answers = _write_answers(tmp_path, "", "", "pipe-model")
     proc, _ = _run(tmp_path, "--dry-run", answers=answers, pipe_script=True, timeout=60)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "模型=pipe-model" in proc.stdout
@@ -327,12 +405,17 @@ def _enable_calls(log: Path) -> list[str]:
 
 @e2e_only
 def test_e2e_wizard_equals_explicit_flags_and_is_idempotent(tmp_path):
-    """D7 落盘级：零参数向导产出 == 显式 ``--admin --model … --dir …`` 产出，且幂等。"""
+    """D7 落盘级：零参数向导产出 == 显式 ``--admin --model … --dir …`` 产出，且幂等。
+
+    两问后置（config 之后）后，真实运行那一刻候选模型是**向落点 venv** 问出来的 ——
+    这条正是「真实运行路径」的落盘级证据（dry-run 缝覆盖不到 venv 已就位那一态）。
+    """
     model = "test-model"
     root_w, root_e = tmp_path / "wizard", tmp_path / "explicit"
     for root in (root_w, root_e):
         root.mkdir()
-    answers = _write_answers(tmp_path, "", model, str(root_w / "repo"))
+    # 答案按**提问顺序**：① 安装目录 ② 身份（空 = 管理员）③ 模型
+    answers = _write_answers(tmp_path, str(root_w / "repo"), "", model)
 
     proc_w, home_w = _run(
         root_w, "--no-enable", "--unit-dir", str(root_w / "units"),
@@ -380,7 +463,7 @@ def test_e2e_wizard_equals_explicit_flags_and_is_idempotent(tmp_path):
 @e2e_only
 def test_e2e_dir_default_lands_in_shepherd_home(tmp_path):
     """D9 落盘级：零参数向导 + 目录回车 ⇒ 检出落在 ``$HOME/.shepherd/shepherd-flow``。"""
-    answers = _write_answers(tmp_path, "", "test-model", "")
+    answers = _write_answers(tmp_path, "", "", "test-model")
     proc, home = _run(
         tmp_path, "--no-enable", "--unit-dir", str(tmp_path / "units"),
         answers=answers, timeout=900,
@@ -396,7 +479,7 @@ def test_e2e_dir_default_lands_in_shepherd_home(tmp_path):
 def test_e2e_empty_credentials_skip_enable(tmp_path):
     """D10：``shared.env`` 键值为空 ⇒ 单元落盘但**不 enable** + 打印下一步。"""
     bin_dir, log = _fake_systemctl(tmp_path)
-    answers = _write_answers(tmp_path, "", "test-model", str(tmp_path / "repo"))
+    answers = _write_answers(tmp_path, str(tmp_path / "repo"), "", "test-model")
     proc, home = _run(
         tmp_path, "--unit-dir", str(tmp_path / "units"), answers=answers, timeout=900,
         extra_env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
@@ -421,7 +504,7 @@ def test_e2e_filled_credentials_enable_the_unit(tmp_path):
     """D10：填上值 ⇒ 照常 enable（先「不 enable」，填值后 enable 一次）。"""
     bin_dir, log = _fake_systemctl(tmp_path)
     env = {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
-    answers = _write_answers(tmp_path, "", "test-model", str(tmp_path / "repo"))
+    answers = _write_answers(tmp_path, str(tmp_path / "repo"), "", "test-model")
     proc1, home = _run(tmp_path, "--unit-dir", str(tmp_path / "units"), answers=answers,
                        timeout=900, extra_env=env)
     assert proc1.returncode == 0, proc1.stdout[-3000:] + proc1.stderr[-3000:]
@@ -447,7 +530,7 @@ def test_e2e_no_enable_flag_still_wins(tmp_path):
     """D10 覆盖开关：值已填，显式 ``--no-enable`` 仍不 enable。"""
     bin_dir, log = _fake_systemctl(tmp_path)
     env = {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
-    answers = _write_answers(tmp_path, "", "test-model", str(tmp_path / "repo"))
+    answers = _write_answers(tmp_path, str(tmp_path / "repo"), "", "test-model")
     proc1, home = _run(tmp_path, "--unit-dir", str(tmp_path / "units"), answers=answers,
                        timeout=900, extra_env=env)
     assert proc1.returncode == 0, proc1.stdout[-3000:] + proc1.stderr[-3000:]

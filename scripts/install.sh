@@ -32,6 +32,7 @@
 #
 # 用法 · Usage
 #   bash scripts/install.sh                            # 零参数：有终端 ⇒ 进交互向导
+#                                                      #   （安装目录在取代码前问；身份/模型在 config 之后问）
 #   bash scripts/install.sh --admin --model <模型> [--dir <落点>]          # 管理员实例
 #   bash scripts/install.sh --profile <id> --model <模型> [--dir <落点>]   # 普通实例
 #   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
@@ -94,14 +95,20 @@
 #   SHEPHERD_PROFILE，再回落到框架默认身份。
 #
 # 零参数范式 · Zero-parameter wizard（D5–D8；对齐 Hermes 的交互取向）
-#   什么都不带、且有终端 ⇒ 进**三问向导**（身份 / 模型 / 安装目录），全部回车即用默认值；
+#   什么都不带、且有终端 ⇒ 进**三问向导**（安装目录 / 身份 / 模型），全部回车即用默认值；
 #   向导只负责把参数问出来，产出直接喂给同一条九阶段流程 —— 等价于显式
 #   `--admin --model … --dir …`，两套入口不分叉。
+#   三问**分两处问**（同一份产出，不是两条流程）：
+#     · 问「安装目录」在九阶段**之前** —— 它是 repository 阶段的输入（`INSTALL_DIR`
+#       要在取代码前落定），不能跟着后移；
+#     · 问「身份」「模型」在 `config` 之后、`profile` 之前 —— 那一刻框架才装好：
+#       候选模型要向**装好的解释器**（落点 venv）问，实例配置也才存在。
 #     · 交互**读 fd 3**（默认 `exec 3</dev/tty`），**绝不读 stdin** —— `curl … | bash`
 #       时 stdin 就是脚本本身。调用方若已显式打开 fd 3（`3< answers.txt`）则只读它，
-#       这就是把「整条向导」做成可测试的缝（测试不需要 pty）。
+#       这就是把「整条向导」做成可测试的缝（测试不需要 pty）；两处提问**共用**这条缝。
 #     · 无 /dev/tty（CI / 容器）⇒ **不失败、不挂起**：跳过向导，随后由「身份默认值」
-#       块给出 exit 2 / 或按显式参数继续。
+#       块给出 exit 2 / 或按显式参数继续。该收口在非交互路径上**就地**发生在九阶段
+#       之前（用法错误零落盘）—— 不先白跑完取代码 / 建 venv / 装依赖再报「缺 --model」。
 #     · 向导**不收集凭据值**（脚本只写键名，值由人在目标机注入）。
 #     · 模型候选取自**框架侧**（供应商配置的 models / 实例配置的默认与 fallback）——
 #       bash 里不写死任何模型名；框架未声明候选 ⇒ 手输（框架无模型默认值，不替你猜）。
@@ -181,7 +188,9 @@
 #
 # 退出码: 0 = 成功（doctor：无 FAIL）; 1 = 安装失败 / doctor 有 FAIL;
 #         2 = 用法/环境错误（含非交互缺 --model、向导输入非法 ——
-#         **在任何落盘之前**退出 ⇒ 用法错误一个目录/文件都不产生）
+#         非交互路径**在任何落盘之前**退出 ⇒ 一个目录/文件都不产生；
+#         交互路径的「身份 / 模型」两问在 config 之后，其用法错误最迟在
+#         **建身份之前**响亮失败 ⇒ 不产生半个 profile）
 set -uo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
@@ -204,6 +213,10 @@ ENABLE=1
 DOCTOR=0
 #: --profile 是否由调用方显式给出（doctor 的身份默认值要如实说明来源）
 PROFILE_GIVEN=0
+#: 零参数向导：输入流是否已接上（1 = 接上了 ⇒ 「身份 / 模型」两问留到 config 之后问；
+#: 0 = 接不上 / 身份已显式声明 ⇒ 非交互路径，身份默认值与模型前置检查就地收口）。
+#: 见「零参数交互向导」段的早期调用点与 main 主流程。
+WIZARD_PENDING=0
 #: 凭据为空导致自动不 enable（D10）—— 与显式 `--no-enable` 分开记，收尾文案才不说谎
 ENABLE_SKIPPED=0
 DRY_RUN=0
@@ -1699,6 +1712,15 @@ identity_landing_guard || exit $?
 # 输入通道（D6）：真去打开 /dev/tty（不判设备节点存在 —— 容器里有节点但 open 报
 # ENXIO）；调用方若已显式打开 fd 3（`3< answers.txt`）就**只读 fd 3**。
 # **绝不读 stdin** —— `curl … | bash` 时 stdin 就是脚本本身。
+#
+# 三问**分两处问**（问在哪一刻，取决于那一刻知道什么；产出仍喂同一条九阶段流程）：
+#   · 问 3「安装目录」在九阶段**之前**（见本段末尾的「早期调用点」）—— 它是
+#     repository 阶段的输入：`INSTALL_DIR` 必须在取代码前落定，不能跟着后移；
+#   · 问 1「身份」+ 问 2「模型」在 `config` 之后、`profile` 之前（见 main 主流程）
+#     —— 那一刻框架才装好：模型候选要向**装好的解释器**（落点 venv）问才读得到，
+#     实例配置也才存在。
+# 机制三件（`wizard_wanted` 触发判据 / `attach_wizard_input` 输入通道 / `ask` 读取
+# 原语）**只有一份**，两处提问共用；问的内容也不因位置而变。
 has_terminal() { (: </dev/tty) 2>/dev/null; }
 fd3_open() { (: <&3) 2>/dev/null; }
 
@@ -1726,8 +1748,9 @@ ask() {
 }
 
 # 模型候选**只从框架侧问**（供应商配置的 models / 实例配置的默认与 fallback）——
-# bash 里不写死任何模型名。用框架自己的解释器：优先安装落点里的 venv（重跑时已有），
-# 否则本机 python3 + 调用方所在检出（零参数首装时 venv 还没建 ⇒ 那一刻候选通常为空
+# bash 里不写死任何模型名。用框架自己的解释器：优先安装落点里的 venv（本函数在
+# `config` 之后才被调用 ⇒ 那一刻 venv + 依赖都已就位，这是**常规**路径），
+# 否则本机 python3 + 调用方所在检出（重跑 / 落点还没有 venv 的场合；那时候选通常为空
 # ⇒ 直接手输，不造假默认）。
 # 输出：第 1 行 = 默认项（可为空），其余行 = 候选。
 model_candidates() {
@@ -1760,9 +1783,12 @@ for m in cands:
 ' "$SHEPHERD_HOME" 2>/dev/null || true
 }
 
-run_wizard() {
+# 问 1 · 身份 + 问 2 · 模型 —— **晚期**两问（`config` 之后、`profile` 之前）。
+# 位置的理由见本段开头：候选模型要向**装好的解释器**（落点 venv）问才读得到。
+# 与早期那一问共用机制三件、共用同一条 fd 3 缝；问的内容与旧版逐字相同。
+wizard_ask_identity_and_model() {
   local pick="" id="" name="" cands="" default_model="" identity_desc=""
-  printf '\n🧭 Shepherd 安装向导（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
+  printf '\n🧭 继续向导 · 身份与模型（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
 
   # 问 1 · 身份（默认 = 框架默认身份，与 Python 单一真源同源）
   printf '   1) 默认管理员 · %s（platform-admin）【默认】\n' "$FRAMEWORK_DEFAULT_NAME" >&2
@@ -1811,24 +1837,35 @@ run_wizard() {
     fi
   fi
 
-  # 问 3 · 安装目录（默认落点单一出处：DEFAULT_INSTALL_DIR）
-  if [ -z "$INSTALL_DIR" ]; then
-    INSTALL_DIR="$(ask '安装目录' "$DEFAULT_INSTALL_DIR")"
-  fi
-
   if [ "$ADMIN" -eq 1 ]; then
     identity_desc="platform-admin（$FRAMEWORK_DEFAULT_PROFILE / $FRAMEWORK_DEFAULT_NAME）"
   else
     identity_desc="$PROFILE"
   fi
-  printf '🧭 向导结果：身份=%s · 模型=%s · 安装目录=%s\n' "$identity_desc" "$MODEL" "$INSTALL_DIR"
+  # 结果行**只报这两问**：安装目录早在九阶段之前问过、也早报过 ——
+  # 「问几个就报几个」，不出现「只问了两个却报三个」。
+  printf '🧭 向导结果（身份 / 模型）：身份=%s · 模型=%s\n' "$identity_desc" "$MODEL"
 }
 
+# 问 3 · 安装目录 —— **早期**一问（九阶段之前）。`INSTALL_DIR` 是 repository 阶段的
+# 输入（取代码前必须落定），不能跟着另两问后移。默认落点单一出处：DEFAULT_INSTALL_DIR。
+wizard_ask_install_dir() {
+  printf '\n🧭 Shepherd 安装向导（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
+  if [ -z "$INSTALL_DIR" ]; then
+    INSTALL_DIR="$(ask '安装目录' "$DEFAULT_INSTALL_DIR")"
+  fi
+  # 结果行**只报这一问**（身份 / 模型在 config 之后才问 ⇒ 到那时再报）
+  printf '🧭 向导结果（安装目录）：安装目录=%s\n' "$INSTALL_DIR"
+}
+
+# ── 早期调用点 · 问 3（**任何落盘之前**）─────────────────────────────────
+# 接了输入流 ⇒ 问安装目录，并把「身份 / 模型」两问留给 config 之后（WIZARD_PENDING=1）。
+# 接不上（CI / 容器）⇒ 不进向导，就地由下面两个判据收口 —— 用法错误**零落盘**，
+# 不用白跑完取代码 / 建 venv / 装依赖才报「未指定 --profile / --model」。
 if wizard_wanted; then
-  # 向导产出的参数直接喂给同一条九阶段流程（D7）——不另开代码路径。
-  # 接不上输入流（CI / 容器）⇒ 不进向导：随后由「身份默认值」块明确 exit 2。
   if attach_wizard_input; then
-    run_wizard || exit $?
+    WIZARD_PENDING=1
+    wizard_ask_install_dir || exit $?
   fi
 fi
 
@@ -1837,32 +1874,49 @@ fi
 # D2：不带 --admin 又未给 --profile ⇒ exit 2 —— 消掉与框架默认身份不一致的 `default`
 #     第三态；框架默认身份属管理员，普通实例的身份是这台部署特有的，必须显式声明。
 # 显式给出的 --profile / --name 一律尊重，**绝不覆盖**（也不在此处改写它们）。
-# 注意顺序：本块在所有落盘之前 ⇒ 用法错误时一个目录/文件都不产生。
-if [ -z "$PROFILE" ] && [ "$SKIP_PROFILE" -ne 1 ]; then
-  if [ "$ADMIN" -eq 1 ]; then
-    PROFILE="$FRAMEWORK_DEFAULT_PROFILE"
-  else
-    printf '⛔ 未指定 --profile：框架默认身份 %s（牧羊人）属管理员\n' "$FRAMEWORK_DEFAULT_PROFILE" >&2
-    printf '   —— 要建这个身份请加 --admin；否则显式给出本实例的 --profile <id>\n' >&2
-    printf '   （普通实例的身份是「这台部署特有」的，安装器不替你猜）。用法错误（exit 2）。\n' >&2
-    exit 2
+# 调用位置：非交互路径**就地**（本段末尾 —— 任何落盘之前 ⇒ 用法错误一个目录/文件都不
+# 产生）；交互路径在 config 之后的晚期（问完身份那一刻）—— 两处**同一份实现**，
+# 不是两份判据。
+resolve_identity_defaults() {
+  if [ -z "$PROFILE" ] && [ "$SKIP_PROFILE" -ne 1 ]; then
+    if [ "$ADMIN" -eq 1 ]; then
+      PROFILE="$FRAMEWORK_DEFAULT_PROFILE"
+    else
+      printf '⛔ 未指定 --profile：框架默认身份 %s（牧羊人）属管理员\n' "$FRAMEWORK_DEFAULT_PROFILE" >&2
+      printf '   —— 要建这个身份请加 --admin；否则显式给出本实例的 --profile <id>\n' >&2
+      printf '   （普通实例的身份是「这台部署特有」的，安装器不替你猜）。用法错误（exit 2）。\n' >&2
+      return 2
+    fi
   fi
-fi
-if [ -z "$NAME" ] && [ -n "$PROFILE" ]; then
-  if [ "$ADMIN" -eq 1 ] && [ "$PROFILE" = "$FRAMEWORK_DEFAULT_PROFILE" ]; then
-    NAME="$FRAMEWORK_DEFAULT_NAME"
-  else
-    NAME="$PROFILE"
+  if [ -z "$NAME" ] && [ -n "$PROFILE" ]; then
+    if [ "$ADMIN" -eq 1 ] && [ "$PROFILE" = "$FRAMEWORK_DEFAULT_PROFILE" ]; then
+      NAME="$FRAMEWORK_DEFAULT_NAME"
+    else
+      NAME="$PROFILE"
+    fi
   fi
-fi
+  return 0
+}
 
 # ── 模型前置检查 · Model pre-flight（D7）─────────────────────────────────
-# 建身份必须知道用哪个模型；没有就**说清并 exit 2**（不造假默认）。放在任何落盘之前
-# ⇒ 用法错误一个目录/文件都不产生。--dry-run 只印计划、不建身份 ⇒ 不要求 --model。
-if [ "$DRY_RUN" -ne 1 ] && [ "$SKIP_PROFILE" -ne 1 ] && [ -z "$MODEL" ]; then
-  printf '⛔ 未指定 --model：建身份必须知道默认模型（框架无模型默认值，不替你猜）。\n' >&2
-  printf '   非交互环境无法进向导 ⇒ 显式给 --model <模型名>。用法错误（exit 2）。\n' >&2
-  exit 2
+# 建身份必须知道用哪个模型；没有就**说清并 exit 2**（不造假默认）。
+# `--dry-run` 只印计划、不建身份 ⇒ 不要求 `--model`。
+# 调用位置与「身份默认值」同一处（非交互就地 / 交互晚期）——晚期那一刻它仍在
+# **建身份之前** ⇒ 响亮失败，且不产生半个 profile。
+require_model() {
+  if [ "$DRY_RUN" -ne 1 ] && [ "$SKIP_PROFILE" -ne 1 ] && [ -z "$MODEL" ]; then
+    printf '⛔ 未指定 --model：建身份必须知道默认模型（框架无模型默认值，不替你猜）。\n' >&2
+    printf '   非交互环境无法进向导 ⇒ 显式给 --model <模型名>。用法错误（exit 2）。\n' >&2
+    return 2
+  fi
+  return 0
+}
+
+# 非交互路径（接不上输入流 / 身份已显式声明）⇒ 两问不适用：就地收口。
+# 交互路径（WIZARD_PENDING=1）这两条在晚期走 —— 见 main 主流程 config 之后。
+if [ "$WIZARD_PENDING" -eq 0 ]; then
+  resolve_identity_defaults || exit $?
+  require_model || exit $?
 fi
 
 INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
@@ -1881,7 +1935,7 @@ if [ "$IS_TTY" -eq 1 ] && [ "$VERBOSE" != "1" ]; then FOLD=1; fi
 
 if [ "$DRY_RUN" -ne 1 ]; then
   mkdir -p "$(dirname -- "$LOG")"
-  printf '\n=== install.sh 起跑 %s（profile=%s dir=%s）===\n' "$(date -Is)" "$PROFILE" "$INSTALL_DIR" >>"$LOG"
+  printf '\n=== install.sh 起跑 %s（profile=%s dir=%s）===\n' "$(date -Is)" "${PROFILE:-—}" "$INSTALL_DIR" >>"$LOG"
 fi
 
 # ── 输出与日志 ────────────────────────────────────────────────────────
@@ -2357,6 +2411,15 @@ main() {
   step "3/9 venv";           stage_venv           || return 1
   step "4/9 python-deps";    stage_python_deps    || return 1
   step "5/9 config";         stage_config         || return 1
+  # 两问（身份 + 模型）**后置到这里**：候选模型要向装好的解释器（落点 venv）问才读得到，
+  # 实例配置也才存在（位置 = config 之后、profile 之前 —— 位置的理由见「零参数交互向导」段）。
+  # 身份默认值与模型前置检查与两问**同一处**收口：非交互路径已在早期就地收口（零落盘），
+  # 交互路径在这里收口 —— 即便走到这里，它仍在**建身份之前** ⇒ 不产生半个 profile。
+  if [ "$WIZARD_PENDING" -eq 1 ]; then
+    wizard_ask_identity_and_model || return $?
+    resolve_identity_defaults     || return $?
+    require_model                 || return $?
+  fi
   step "6/9 profile";        stage_profile        || return 1
   step "7/9 service";        stage_service        || return 1
   step "8/9 verify";         stage_verify         || return 1

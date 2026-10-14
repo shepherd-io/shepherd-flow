@@ -112,7 +112,11 @@ def _run(
 
 
 def _write_answers(root: Path, *lines: str, name: str = "answers.txt") -> Path:
-    """答案文件：一行一答（空行 = 回车 ⇒ 用默认值）。第 4 行 = 牧笛一问的回答。"""
+    """答案文件：一行一答（空行 = 回车 ⇒ 用默认值）。
+
+    前面三行是向导三答（**提问顺序**：安装目录 → 身份 → 模型；安装目录在九阶段之前问，
+    另两问在 config 之后问），**第 4 行** = 收尾的牧笛一问的回答。
+    """
     path = root / name
     path.write_text("".join(f"{line}\n" for line in lines))
     return path
@@ -140,7 +144,7 @@ def _stub_url(path: Path) -> str:
 
 def test_flute_question_defaults_to_no_when_answer_is_empty(tmp_path):
     """零参数 + fd 3（三问答完即 EOF）：牧笛一问取默认 ⇒ 不装、不委派。"""
-    answers = _write_answers(tmp_path, "", "test-model", "")
+    answers = _write_answers(tmp_path, "", "", "test-model")
     proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
     out = _out(proc)
     assert proc.returncode == 0, out
@@ -151,7 +155,7 @@ def test_flute_question_defaults_to_no_when_answer_is_empty(tmp_path):
 
 def test_flute_answer_yes_from_fd3_delegates(tmp_path):
     """同一份答案文件：第 4 行答 ``y``（明确同意）⇒ 走到委派。"""
-    answers = _write_answers(tmp_path, "", "test-model", "", "y")
+    answers = _write_answers(tmp_path, "", "", "test-model", "y")
     proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
     out = _out(proc)
     assert proc.returncode == 0, out
@@ -161,7 +165,7 @@ def test_flute_answer_yes_from_fd3_delegates(tmp_path):
 
 def test_flute_question_is_read_from_fd3_only(tmp_path):
     """判据：牧笛一问与向导读**同一条 fd 3** —— stdin 是 ``/dev/null`` 也照答。"""
-    answers = _write_answers(tmp_path, "", "test-model", "", "n")
+    answers = _write_answers(tmp_path, "", "", "test-model", "n")
     proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
     out = _out(proc)
     assert proc.returncode == 0, out

@@ -176,16 +176,25 @@ L0 的默认配置**随仓库分发**，因此有一条硬约束：
 curl -fsSL <分发点>/install.sh | bash      # 零参数
 ```
 
-什么都不带、且**有终端** ⇒ 进**三问向导**（身份 / 模型 / 安装目录），每题都有默认值、回车即用；
-向导只负责把参数问出来，产出直接喂给**同一条九阶段流程**（等价于显式 `--admin --model … --dir …`）
-—— 两套入口不分叉。四条实现约定：
+什么都不带、且**有终端** ⇒ 进**三问向导**，每题都有默认值、回车即用；向导只负责把参数问出来，
+产出直接喂给**同一条九阶段流程**（等价于显式 `--admin --model … --dir …`）—— 两套入口不分叉。
+三问**分两处问**（同一份产出，不是两条流程）：
+
+- **问「安装目录」在九阶段之前** —— 它是 `repository` 阶段的输入（`INSTALL_DIR` 要在取代码前
+  落定），不能跟着后移；
+- **问「身份」「模型」在 `config` 之后、`profile` 之前** —— 那一刻框架才装好：候选模型要向
+  **装好的解释器**（落点 venv）问才读得到，实例配置也才存在。位置晚于前五段，因此**不影响
+  环境安装**；两处的用法错误最迟在**建身份之前**响亮失败 ⇒ 不产生半个 profile。
+
+四条实现约定：
 
 - **交互读 fd 3，绝不读 stdin**：默认 `exec 3</dev/tty`；`curl … | bash` 时 **stdin 就是脚本本身**。
   探针是**真去打开 `/dev/tty`**（判设备节点存在不够：容器里有节点但 `open` 报 `ENXIO`）。
   调用方已显式打开 fd 3（`3< answers.txt`）则只读它 —— 这就是把整条向导做成**可测试的缝**，
-  测试不需要 pty。
+  测试不需要 pty；两处提问**共用**这条缝，读取顺序 = 安装目录 → 身份 → 模型。
 - **无终端 ⇒ 非交互降级**：跳过向导、**不失败、不挂起**；零参数 ⇒ 按 D2 退出码 2，
-  有身份但缺 `--model` ⇒ 同样**退出码 2**（下面「模型前置检查」）。
+  有身份但缺 `--model` ⇒ 同样**退出码 2**（下面「模型前置检查」）。两条都在**任何落盘之前**
+  就地收口 —— 不先白跑完取代码 / 建 venv / 装依赖才报用法错。
 - **不收集凭据值**：向导只问身份 / 模型 / 目录；API key 与平台凭据的值仍由人在目标机上注入
   （脚本只写键名）。要「连 key 一起问」属改红线口径，单独立题。
 - **模型候选只从框架侧问**：候选取自框架侧配置（供应商配置声明的 `models`、实例配置的
@@ -404,10 +413,13 @@ bash scripts/install.sh --dry-run --profile demo --model <模型> --dir /tmp/acc
 bash scripts/install.sh --admin --skip-profile --dir /tmp/acc/repo                    # 互斥 ⇒ exit 2
 
 # 零参数向导（零参数 + 有可读输入 ⇒ 三问向导）：答案经 **fd 3** 注入 ⇒ 整条向导可判读（不需要 pty）
-printf '\ntest-model\n\n' > /tmp/acc/answers.txt      # 首答回车=管理员；模型；目录回车=默认落点
+# 读取顺序 = 提问顺序：① 安装目录（九阶段之前）② 身份（config 之后）③ 模型（config 之后）
+printf '\n\ntest-model\n' > /tmp/acc/answers.txt      # ① 目录回车=默认落点；② 回车=管理员；③ 模型
 HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
     --no-enable --unit-dir /tmp/acc/units 3< /tmp/acc/answers.txt
-# 判据：exit 0；stdout 含「🧭 向导结果：身份=platform-admin（muyangren / 牧羊人） · 模型=test-model」；
+# 判据：exit 0；stdout 两行结果 ——「🧭 向导结果（安装目录）：安装目录=…」在 `1/9` 之前，
+#       「🧭 向导结果（身份 / 模型）：身份=platform-admin（muyangren / 牧羊人） · 模型=test-model」
+#       在 `5/9 config` 之后、`6/9 profile` 之前（一次问几个就报几个）；
 #       产出与显式 --admin --model test-model --dir … 逐字一致（同 profile 目录名 / role 仅 1 行 /
 #       同单元名 / 同 sha256）；原样重跑 sha 不变
 # 不读 stdin 的判据：cat scripts/install.sh | bash -s -- --no-enable 3< answers.txt ⇒ 向导仍拿到答案
@@ -417,8 +429,8 @@ HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
 #         填上值后重跑 ⇒ enable；--no-enable 仍不 enable
 # （落盘级判据在 tests/test_install_wizard.py，用假 systemctl 记录调用 ⇒ 不碰真机用户级 systemd）
 
-# 可选组件（牧笛 · A2A 消息总线）：收尾之后问一句，走**同一条 fd 3**（第 4 行 = 回答；默认 N）
-printf '\\ntest-model\\n\\ny\\n' > /tmp/acc/answers.txt      # 末行 y = 装；去掉/写 n = 不装
+# 可选组件（牧笛 · A2A 消息总线）：收尾之后问一句，走**同一条 fd 3**（向导三答之后的下一行 = 回答；默认 N）
+printf '\\n\\ntest-model\\ny\\n' > /tmp/acc/answers.txt      # 末行 y = 装；去掉/写 n = 不装
 HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \\
     --dry-run --unit-dir /tmp/acc/units 3< /tmp/acc/answers.txt
 # 判据（dry-run 只印计划）：答 y ⇒ 打印「将委派牧笛引导件: curl …」；答 n / 缺行 ⇒ 打印「已跳过」；
