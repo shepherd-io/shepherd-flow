@@ -45,7 +45,8 @@
 
 调用约定 · Callers
     :func:`load_catalog` 是唯一读取入口（纯函数，输入是**已加载的配置 dict**，
-    不自己碰文件系统）；:func:`main` 是给安装器内联 python 用的最小入口（``--json``）。
+    不自己碰文件系统）；:func:`main` 是给安装器内联 python 用的最小入口
+    （``--lines`` = 菜单用的行协议，:func:`render_lines`；``--json`` = 排查用的纯数据）。
     ``providers`` 包会拉起适配器依赖 ⇒ 调用方须在**装了依赖的解释器**（venv）下跑，
     否则 import 就失败 —— 「调不到 ≠ 没有」，失败必须显式说明原因（见 :func:`main`）。
 """
@@ -340,12 +341,39 @@ class Catalog:
             for g in self.groups
         }
 
+    def provider_menu_default(self) -> tuple[str, str]:
+        """**一级菜单**（提供商）的默认项 ⇒ ``(提供商 id, 来源)``；没有 ⇒ ``("", "")``。
+
+        与 :attr:`default_provider` **不是一回事**：那个说的是「全局默认**模型**落在哪个
+        分组」，这个说的是「**提供商这一级菜单**预选谁」—— 前者没有时后者仍可能给得出：
+
+          1. 有全局默认（``model.default`` 落在候选里）⇒ 就是它所在的分组，来源
+             :data:`SOURCE_INSTANCE_DEFAULT`
+          2. 否则**第一个有默认项的组**（没有 ``model.default`` 时，组默认项都来自名单的
+             ``recommended``）⇒ 来源取该组的 ``default_source``
+          3. 否则 ``("", "")`` —— **不替调用方猜**（那一级菜单就没有默认项）
+
+        为什么要有第 2 条：菜单里「回车即用默认」是给「全回车装完」用的。只认
+        ``model.default`` 会让首装（实例还没写 ``model.default``）的提供商一级**没有
+        默认项** —— 等于逼用户至少选一次，而名单里本来就有明确的第一推荐（best-first）。
+        来源一并给出，菜单才能标出「这是**谁的**偏好」，与「你自己手输的」区分开。
+        """
+        if self.default:
+            return self.default_provider, self.default_source
+        for group in self.groups:
+            if group.default:
+                return group.id, group.default_source
+        return "", ""
+
     def to_dict(self) -> dict[str, Any]:
         """给 ``--json`` / 安装器用的纯数据视图 · JSON-friendly payload."""
+        pmenu_default, pmenu_source = self.provider_menu_default()
         return {
             "default": self.default,
             "default_provider": self.default_provider,
             "default_source": self.default_source,
+            "provider_menu_default": pmenu_default,
+            "provider_menu_default_source": pmenu_source,
             "empty": self.is_empty(),
             "providers": [
                 {
@@ -630,6 +658,117 @@ EXIT_OK = 0
 #: stdout 仍给内置名单，stderr 说明原因 —— 「调不到 ≠ 没有」，不许静默降级。
 EXIT_UNREADABLE = 2
 
+# ══════════════════════════════════════════════════════════════════════
+# 行协议 —— 安装器菜单的机器接口（制表符分隔 · 纯 shell 可读，不引 jq）
+# ══════════════════════════════════════════════════════════════════════
+
+#: 行协议版本：安装器按首行判读，**改协议必须改它**（不能悄悄变义）。
+LINE_PROTOCOL_VERSION = "1"
+
+#: ``status`` 取值：名单读到（内含纯内置名单 —— 「没有实例配置」不等于「调不到」）。
+LINE_STATUS_OK = "ok"
+
+#: ``status`` 取值：**调不到**（解释器缺依赖 / 配置读不出）⇒ 另带 ``reason`` 行。
+LINE_STATUS_UNREADABLE = "unreadable"
+
+
+def _cell(value: str) -> str:
+    """协议单元格：制表符 / 换行会**撕碎行结构** ⇒ 压成空格（不静默丢内容）。"""
+    return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _flag(value: bool) -> str:
+    """布尔写成 ``0`` / ``1`` —— shell 里判空串比判 ``true`` / ``false`` 少一处漂移。"""
+    return "1" if value else "0"
+
+
+def render_lines(
+    catalog: Catalog,
+    *,
+    status: str = LINE_STATUS_OK,
+    reason: str = "",
+) -> str:
+    """把名单渲染成**行协议**（安装器菜单用）· Tab-separated view for the installer.
+
+    每行以 ``kind`` 开头、制表符分隔；其余字段一律 **``键=值``**，空值 ⇒ **该键省略**::
+
+        protocol                1
+        status                  ok | unreadable
+        reason                  <调不到的原因>              （仅 unreadable）
+        empty                   0 | 1
+        default                 model=<模型名> source=<来源>
+        provider_menu_default   id=<提供商 id> source=<来源>
+        group                   id=… label=… hint=… default=… default_source=…
+        model                   group=… id=… label=… recommended=0|1 is_default=0|1 origin=…
+
+    🔴 为什么**不用位置字段**：shell 的 ``read`` 一旦把制表符放进 ``IFS``，制表符就按
+    **空白分隔符**处理（连续两个被吞成一个、行首行尾被忽略）⇒ 只要有一个字段为空
+    （``hint`` 就常为空），后面每个字段**整体错位**（``default`` 跑到 ``hint`` 的位置）。
+    键值对没有这个陷阱，也不怕日后插字段（改义必须动 :data:`LINE_PROTOCOL_VERSION`）。
+    值里的制表符 / 换行由 :func:`_cell` 压成空格（否则会撕碎行结构）。
+
+    ``status`` 由**调用方**给（:func:`main` 知道配置读没读到）：``unreadable`` 时附带
+    ``reason`` —— 这正是「**调不到 ≠ 没有**」在协议层的落法：调用方拿 ``status`` 就能把
+    「框架明确说没有」（``ok`` + ``empty 1`` / 没有 ``model`` 行）与「调不到」分开。
+
+    空名单也给得出（``protocol`` + ``status`` + ``empty 1``，没有 ``group`` / ``model`` 行）。
+    """
+
+    def field(key: str, value: str) -> str:
+        """一个 ``键=值`` 字段（空值 ⇒ 空串，交给 :func:`row` 丢掉）· One cell."""
+        return "" if str(value) == "" else f"{key}={_cell(value)}"
+
+    def row(kind: str, *cells: str) -> str:
+        """组装一行协议：``kind`` + 各非空字段 · Assemble one protocol line."""
+        return "\t".join([kind, *[c for c in cells if c]])
+
+    pmenu_default, pmenu_source = catalog.provider_menu_default()
+    lines: list[str] = [
+        f"protocol\t{_cell(LINE_PROTOCOL_VERSION)}",
+        f"status\t{_cell(status)}",
+    ]
+    if reason:
+        lines.append(f"reason\t{_cell(reason)}")
+    lines.append(f"empty\t{_flag(catalog.is_empty())}")
+    lines.append(
+        row(
+            "default",
+            field("model", catalog.default),
+            field("source", catalog.default_source),
+        )
+    )
+    lines.append(
+        row(
+            "provider_menu_default",
+            field("id", pmenu_default),
+            field("source", pmenu_source),
+        )
+    )
+    for group in catalog.groups:
+        lines.append(
+            row(
+                "group",
+                field("id", group.id),
+                field("label", group.label),
+                field("hint", group.hint),
+                field("default", group.default),
+                field("default_source", group.default_source),
+            )
+        )
+        for model in group.models:
+            lines.append(
+                row(
+                    "model",
+                    field("group", group.id),
+                    field("id", model.id),
+                    field("label", model.label),
+                    field("recommended", _flag(model.recommended)),
+                    field("is_default", _flag(model.id == group.default)),
+                    field("origin", model.origin),
+                )
+            )
+    return "\n".join(lines)
+
 
 def _load_instance_config(base_dir: str = "") -> tuple[dict[str, Any] | None, str]:
     """读实例配置；返回 ``(cfg 或 None, 读不到的原因)``。
@@ -671,17 +810,23 @@ def _render_text(catalog: Catalog) -> str:
 def main(argv: list[str] | None = None) -> int:
     """安装器内联 python 的入口 · Entry point for the installer.
 
-    用法（安装器里只按这两行用，**不新增面向用户的命令行面**）::
+    用法（安装器里只按这三种用，**不新增面向用户的命令行面**）::
 
-        python -m shepherd.providers.model_catalog --json [--home <实例目录>]
+        python -m shepherd.providers.model_catalog --lines [--home <实例目录>]   # 菜单
+        python -m shepherd.providers.model_catalog --json  [--home <实例目录>]   # 排查
+        python -m shepherd.providers.model_catalog         [--home <实例目录>]   # 人看的
 
-    ``--home`` 不给 ⇒ 用 ``SHEPHERD_HOME``（默认实例目录）。
-    退出码：``0`` = 已读到实例配置；``2`` = **调不到**（stderr 带原因，
-    stdout 仍给内置名单）—— 让调用方能区分「调不到」与「没有候选」。
+    ``--lines`` 是**行协议**（:func:`render_lines`）：安装器菜单读它 —— 纯 shell 就能逐行
+    取字段，不必引 jq 之类的解析器。``--home`` 不给 ⇒ 用 ``SHEPHERD_HOME``（默认实例目录）。
+
+    退出码：``0`` = 已读到实例配置；``2`` = **调不到**（stderr 带原因，stdout 仍给内置名单）
+    —— 让调用方能区分「调不到」与「没有候选」；``--lines`` 里这条另写在 ``status`` /
+    ``reason`` 两行上（调用方合并了 stderr 的场合也能取到原因）。
     """
     args = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in args
-    rest = [a for a in args if a != "--json"]
+    as_lines = "--lines" in args
+    rest = [a for a in args if a not in ("--json", "--lines")]
     base_dir = ""
     if rest:
         if rest[0] in ("--home", "--dir") and len(rest) > 1:
@@ -695,7 +840,15 @@ def main(argv: list[str] | None = None) -> int:
         print("[model_catalog] 以下只含框架内置名单（不代表实例没有模型）", file=sys.stderr)
 
     catalog = load_catalog(cfg if cfg is not None else {})
-    if as_json:
+    if as_lines:
+        print(
+            render_lines(
+                catalog,
+                status=LINE_STATUS_OK if cfg is not None else LINE_STATUS_UNREADABLE,
+                reason=reason,
+            )
+        )
+    elif as_json:
         payload = catalog.to_dict()
         payload["instance_config"] = {
             "loaded": cfg is not None,

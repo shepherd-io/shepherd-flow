@@ -186,7 +186,7 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
   **装好的解释器**（落点 venv）问才读得到，实例配置也才存在。位置晚于前五段，因此**不影响
   环境安装**；两处的用法错误最迟在**建身份之前**响亮失败 ⇒ 不产生半个 profile。
 
-四条实现约定：
+五条实现约定：
 
 - **交互读 fd 3，绝不读 stdin**：默认 `exec 3</dev/tty`；`curl … | bash` 时 **stdin 就是脚本本身**。
   探针是**真去打开 `/dev/tty`**（判设备节点存在不够：容器里有节点但 `open` 报 `ENXIO`）。
@@ -197,9 +197,18 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
   就地收口 —— 不先白跑完取代码 / 建 venv / 装依赖才报用法错。
 - **不收集凭据值**：向导只问身份 / 模型 / 目录；API key 与平台凭据的值仍由人在目标机上注入
   （脚本只写键名）。要「连 key 一起问」属改红线口径，单独立题。
-- **模型候选只从框架侧问**：候选取自框架侧配置（供应商配置声明的 `models`、实例配置的
-  `default` / `fallback`），**bash 里不写死任何模型名**；框架未声明候选 ⇒ 手输 —— 框架没有
-  模型默认值，安装器**不替你猜**（填不出来的场合就明确报错，不造默认）。
+- **模型一问是两级选项菜单**：先问**提供商**（候选 = 名单里的分组），再问**该提供商下的
+  模型**。每一级都收三种答法 —— **编号选** / **直接打字**（自由答案）/ **`0) 手动输入`**
+  （切成自由文本输入，`0)` **永远是菜单里的一行**：名单不穷尽，新模型与私有部署都走它）；
+  回车 = 该级默认项。默认项来自框架侧（`model.default` 落在候选里 > 名单该组的
+  `recommended` > 无 —— 无则只给手输），并**标出来源**（框架目录推荐 / 你自己的偏好）。
+  🔴 展示用的标记**不污染取值**：落进配置的始终是**纯模型名**。
+- **名单只从框架侧问**：内容来自框架侧预设名单（`src/shepherd/providers/model_catalog.py`，
+  按提供商分组的公开模型目录 + 实例配置声明的 `models` / `fallback` / `default`）——
+  **bash 里不写死任何模型名**，也不引 `jq` / `dialog` / `fzf` 之类的解析器或 TUI（走框架的
+  行协议逐行取字段）。🔴 **「调不到」≠「没有」**：框架侧读不到（解释器缺依赖 / 配置读不出 /
+  协议版本不认识）⇒ 提示**带原因**后退回纯手输；框架明确说**没有**候选 ⇒ 是**另一句**说明。
+  两种都不静默降级、不造假默认 —— 与业务线那条「不可测 ≠ 假 0」同源。
 
 **默认落点（`--dir`）**：`$HOME/.shepherd/shepherd-flow` —— 对齐「代码库放 `.shepherd` 下」的
 目标形态（仓库位于 `SHEPHERD_HOME` 内不影响任何阶段：数据 / 日志 / profile 均按显式路径读写）。
@@ -412,9 +421,10 @@ HOME=/tmp/acc-admin SHEPHERD_HOME=/tmp/acc-admin/.shepherd bash scripts/install.
 bash scripts/install.sh --dry-run --profile demo --model <模型> --dir /tmp/acc/repo   # 只印计划
 bash scripts/install.sh --admin --skip-profile --dir /tmp/acc/repo                    # 互斥 ⇒ exit 2
 
-# 零参数向导（零参数 + 有可读输入 ⇒ 三问向导）：答案经 **fd 3** 注入 ⇒ 整条向导可判读（不需要 pty）
-# 读取顺序 = 提问顺序：① 安装目录（九阶段之前）② 身份（config 之后）③ 模型（config 之后）
-printf '\n\ntest-model\n' > /tmp/acc/answers.txt      # ① 目录回车=默认落点；② 回车=管理员；③ 模型
+# 零参数向导（零参数 + 有可读输入 ⇒ 三问向导；模型一问是**两级菜单**）：答案经 **fd 3** 注入
+# 读取顺序 = 提问顺序：① 安装目录（九阶段之前）② 身份 ③ 提供商 ④ 模型（后三问都在 config 之后）
+printf '\n\ntest-model\n' > /tmp/acc/answers.txt   # ③ 打不出提供商 ⇒ 当模型名直接采用（手输出口）
+# 或走菜单：printf '\n\n1\n2\n' ⇒ ① 目录回车 ② 回车=管理员 ③ 第 1 家提供商 ④ 该家第 2 个模型
 HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
     --no-enable --unit-dir /tmp/acc/units 3< /tmp/acc/answers.txt
 # 判据：exit 0；stdout 两行结果 ——「🧭 向导结果（安装目录）：安装目录=…」在 `1/9` 之前，
@@ -422,6 +432,10 @@ HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
 #       在 `5/9 config` 之后、`6/9 profile` 之前（一次问几个就报几个）；
 #       产出与显式 --admin --model test-model --dir … 逐字一致（同 profile 目录名 / role 仅 1 行 /
 #       同单元名 / 同 sha256）；原样重跑 sha 不变
+# 菜单判据：每级都能「编号选 / 直接打字 / 0 手输」；回车取该级默认项；`0) 手动输入` 永远在；
+#           默认项标出**来源**（框架目录推荐 / 你自己的偏好）且**标记不进取值**（落盘是纯模型名）；
+#           框架**调不到**（解释器缺依赖 / 协议版本不认识）⇒ 警告**带原因**后手输，
+#           框架明确说**没有**候选 ⇒ 另一句 —— 两种都不静默降级（「调不到」≠「没有」）
 # 不读 stdin 的判据：cat scripts/install.sh | bash -s -- --no-enable 3< answers.txt ⇒ 向导仍拿到答案
 # 无终端降级（不挂起）：setsid -w bash scripts/install.sh </dev/null ⇒ 零参数 exit 2；
 #                       有身份缺 --model ⇒ exit 2（用法错误，零落盘）

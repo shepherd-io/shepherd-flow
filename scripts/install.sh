@@ -110,8 +110,10 @@
 #       块给出 exit 2 / 或按显式参数继续。该收口在非交互路径上**就地**发生在九阶段
 #       之前（用法错误零落盘）—— 不先白跑完取代码 / 建 venv / 装依赖再报「缺 --model」。
 #     · 向导**不收集凭据值**（脚本只写键名，值由人在目标机注入）。
-#     · 模型候选取自**框架侧**（供应商配置的 models / 实例配置的默认与 fallback）——
-#       bash 里不写死任何模型名；框架未声明候选 ⇒ 手输（框架无模型默认值，不替你猜）。
+#     · 模型候选**只从框架侧问**（预设名单 `providers/model_catalog.py` + 实例配置声明的
+#       models / fallback / default）—— bash 里不写死任何模型名。候选做成**两级选项菜单**
+#       （先提供商、再该组模型；「手动输入」永远是菜单里的一行）；框架**调不到** ⇒ 提示带
+#       原因后手输，框架说**没有** ⇒ 另一句 —— 两种都不造假默认（见「模型一问」段）。
 #
 # 凭据门 · Credential gate（D10）
 #   装完检测 `shared.env` 里**该 profile 声明的键名**（`profile.yaml` 的
@@ -1747,47 +1749,362 @@ ask() {
   printf '%s' "${reply:-$default}"
 }
 
-# 模型候选**只从框架侧问**（供应商配置的 models / 实例配置的默认与 fallback）——
-# bash 里不写死任何模型名。用框架自己的解释器：优先安装落点里的 venv（本函数在
-# `config` 之后才被调用 ⇒ 那一刻 venv + 依赖都已就位，这是**常规**路径），
-# 否则本机 python3 + 调用方所在检出（重跑 / 落点还没有 venv 的场合；那时候选通常为空
-# ⇒ 直接手输，不造假默认）。
-# 输出：第 1 行 = 默认项（可为空），其余行 = 候选。
-model_candidates() {
+# ── 模型名单**只从框架侧问** · Framework catalog probe（bash 里**零模型名**）──────────
+# 真源 = `src/shepherd/providers/model_catalog.py`（本仓唯一的模型名真源）。走它的
+# **行协议**（`--lines`，见该模块 `render_lines`）：逐行制表符分隔 ⇒ 纯 shell 就能取字段，
+# 不必引 jq 之类的解析器（菜单不引外部依赖）。
+#
+# 🔴 **「调不到」≠「没有」**（与业务线那条「不可测 ≠ 假 0」同源）：
+#   · `status=unreadable`（或**压根没有 `status` 行** —— 解释器崩在 import 层）⇒ 调不到，
+#     `reason` 行带回原因，调用方必须**把原因说出来**再退回手输；
+#   · `status=ok` 且 `empty=1` / 没有 `model` 行 ⇒ 框架**明确说没有**候选。
+#   旧写法 `… 2>/dev/null || true` 把这两种压成同一条手输提示 —— 没人知道是坏了还是本来
+#   如此（名单备得再好也照样无声退回）。
+#
+# 解释器：① 安装落点的 venv（本函数在 `config` 之后才被调用 ⇒ 常规路径那一刻它已就位）
+#         ② 调用方所在检出的 venv（重跑 / dry-run：落点还没建 venv 时的可用解释器）
+#         ③ PATH 上的 python3（多半缺依赖 ⇒ 如实报「调不到」，不造假默认）
+MC_STATUS=""
+MC_REASON=""
+MC_EMPTY=""
+MC_RAW=""
+MC_DEFAULT=""
+MC_DEFAULT_SOURCE=""
+MC_PMENU_DEFAULT=""
+MC_PMENU_SOURCE=""
+MC_GROUP_ID=()
+MC_GROUP_LABEL=()
+MC_GROUP_DEFAULT=()
+MC_GROUP_SOURCE=()
+MC_MODEL_GROUP=()
+MC_MODEL_ID=()
+MC_MODEL_LABEL=()
+MC_MODEL_IS_DEFAULT=()
+MC_PICK_ID=()
+MC_PICK_LABEL=()
+
+#: 行协议版本（对齐框架侧 `LINE_PROTOCOL_VERSION`）；不认识 ⇒ 当「调不到」，不瞎猜
+MC_PROTOCOL="1"
+#: 「手动输入」**永远是菜单里的一行选项**（不是兜底提示）—— 名单不穷尽（新模型 / 私有部署）
+MC_MANUAL_NO=0
+MC_MANUAL_LABEL="手动输入"
+
+model_catalog_probe() {
+  MC_STATUS=""; MC_REASON=""; MC_EMPTY=""; MC_RAW=""
+  MC_DEFAULT=""; MC_DEFAULT_SOURCE=""; MC_PMENU_DEFAULT=""; MC_PMENU_SOURCE=""
+  MC_GROUP_ID=(); MC_GROUP_LABEL=(); MC_GROUP_DEFAULT=(); MC_GROUP_SOURCE=()
+  MC_MODEL_GROUP=(); MC_MODEL_ID=(); MC_MODEL_LABEL=(); MC_MODEL_IS_DEFAULT=()
+
   local py="" probe_venv="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}/.venv/bin/python"
   if [ -x "$probe_venv" ]; then py="$probe_venv"
+  elif [ -x "$SCRIPT_REPO/.venv/bin/python" ]; then py="$SCRIPT_REPO/.venv/bin/python"
   elif command -v python3 >/dev/null 2>&1; then py="python3"; fi
-  [ -n "$py" ] || return 0
-  PYTHONPATH="$SCRIPT_REPO/src${PYTHONPATH:+:$PYTHONPATH}" "$py" -c '
-import sys
-try:
-    from shepherd.config_loader import load_instance_config
-except Exception:
-    raise SystemExit(0)
-cfg = load_instance_config(sys.argv[1]) or {}
-cands: list = []
-for _pname, pdata in sorted((cfg.get("providers") or {}).items()):
-    for m in ((pdata or {}).get("models") or []):
-        if m and m not in cands:
-            cands.append(m)
-model = cfg.get("model") or {}
-for m in (model.get("fallback") or []):
-    if m and m not in cands:
-        cands.append(m)
-default = model.get("default") or ""
-if default and default not in cands:
-    cands.insert(0, default)
-print(default)
-for m in cands:
-    print(m)
-' "$SHEPHERD_HOME" 2>/dev/null || true
+  if [ -z "$py" ]; then
+    MC_STATUS="unreadable"
+    MC_REASON="找不到可用解释器（落点与检出都没有 .venv/bin/python，PATH 上也没有 python3）"
+    return 2
+  fi
+
+  # stdout 与 stderr **一起收**：认得住前缀的行才算协议，其余（含解释器崩掉的 traceback）
+  # 留着当「调不到」的**原因** —— 原因绝不吞掉。
+  MC_RAW="$(PYTHONPATH="$SCRIPT_REPO/src${PYTHONPATH:+:$PYTHONPATH}" "$py" \
+      -m shepherd.providers.model_catalog --lines --home "$SHEPHERD_HOME" 2>&1)"
+  model_catalog_parse "$MC_RAW"
+}
+
+# 解析行协议 ⇒ 上面的全局变量。协议**没到**（解释器崩 / 打不开）⇒ status=unreadable + 原因。
+# 字段一律 `键=值`（见框架侧 `render_lines`）—— **不用位置字段**：shell 的 `read` 一旦把
+# 制表符放进 `IFS`，制表符就按空白分隔符处理，空字段会把后面每个字段整体错位。
+model_catalog_parse() {
+  local raw="$1" line="" kind="" value="" last=""
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    kind="${line%%$'\t'*}"
+    value="${line#*$'\t'}"
+    case "$kind" in
+      protocol)
+        if [ "$value" != "$MC_PROTOCOL" ]; then
+          MC_STATUS="unreadable"
+          MC_REASON="名单行协议版本不认识：$value（本安装器认 $MC_PROTOCOL）"
+          return 2
+        fi
+        ;;
+      status)  MC_STATUS="$value" ;;
+      reason)  MC_REASON="$value" ;;
+      empty)   MC_EMPTY="$value" ;;
+      default)
+        mc_kv_scan "$line"
+        MC_DEFAULT="$KV_model"; MC_DEFAULT_SOURCE="$KV_source"
+        ;;
+      provider_menu_default)
+        mc_kv_scan "$line"
+        MC_PMENU_DEFAULT="$KV_id"; MC_PMENU_SOURCE="$KV_source"
+        ;;
+      group)
+        mc_kv_scan "$line"
+        MC_GROUP_ID+=("$KV_id"); MC_GROUP_LABEL+=("${KV_label:-$KV_id}")
+        MC_GROUP_DEFAULT+=("$KV_default"); MC_GROUP_SOURCE+=("$KV_default_source")
+        ;;
+      model)
+        mc_kv_scan "$line"
+        MC_MODEL_GROUP+=("$KV_group"); MC_MODEL_ID+=("$KV_id")
+        MC_MODEL_LABEL+=("${KV_label:-$KV_id}"); MC_MODEL_IS_DEFAULT+=("$KV_is_default")
+        ;;
+      *) [ -n "$line" ] && last="$line" ;;   # 非协议行（含 traceback）⇒ 只用来兜底报原因
+    esac
+  done <<<"$raw"
+
+  if [ -z "$MC_STATUS" ]; then
+    # 协议没到：原因取输出里**最后一条非协议行**（解释器 traceback 的末行最有用）
+    MC_STATUS="unreadable"
+    MC_REASON="框架没给出名单：${last:-没有任何输出}"
+    return 2
+  fi
+  if [ "$MC_STATUS" != ok ] && [ -z "$MC_REASON" ]; then
+    MC_REASON="框架未说明原因"
+  fi
+  return 0
+}
+
+# 键值对扫描：把一行协议里的 `键=值` 填进 `KV_<键>`（每次先清空）。
+# 只按**制表符**切字段（值里的空格是值的一部分，不许被拆开）。
+KV_id=""; KV_label=""; KV_hint=""; KV_default=""; KV_default_source=""
+KV_model=""; KV_source=""; KV_group=""; KV_is_default=""; KV_recommended=""; KV_origin=""
+mc_kv_scan() {
+  local fv="" parts=()
+  KV_id=""; KV_label=""; KV_hint=""; KV_default=""; KV_default_source=""
+  KV_model=""; KV_source=""; KV_group=""; KV_is_default=""; KV_recommended=""; KV_origin=""
+  IFS=$'\t' read -r -a parts <<<"$1"
+  for fv in "${parts[@]}"; do
+    case "$fv" in
+      id=*)             KV_id="${fv#id=}" ;;
+      label=*)          KV_label="${fv#label=}" ;;
+      hint=*)           KV_hint="${fv#hint=}" ;;
+      default=*)        KV_default="${fv#default=}" ;;
+      default_source=*) KV_default_source="${fv#default_source=}" ;;
+      model=*)          KV_model="${fv#model=}" ;;
+      source=*)         KV_source="${fv#source=}" ;;
+      group=*)          KV_group="${fv#group=}" ;;
+      is_default=*)     KV_is_default="${fv#is_default=}" ;;
+      recommended=*)    KV_recommended="${fv#recommended=}" ;;
+      origin=*)         KV_origin="${fv#origin=}" ;;
+    esac
+  done
+}
+
+# 只把**有候选的分组**放进菜单（空组选进去也没模型可挑）
+model_catalog_pickable() {
+  local i=0 j=0 gid="" count=0
+  MC_PICK_ID=(); MC_PICK_LABEL=()
+  for ((i = 0; i < ${#MC_GROUP_ID[@]}; i++)); do
+    gid="${MC_GROUP_ID[$i]}"
+    count=0
+    for ((j = 0; j < ${#MC_MODEL_ID[@]}; j++)); do
+      [ "${MC_MODEL_GROUP[$j]}" = "$gid" ] && count=$((count + 1))
+    done
+    [ "$count" -gt 0 ] || continue
+    MC_PICK_ID+=("$gid")
+    MC_PICK_LABEL+=("${MC_GROUP_LABEL[$i]}")
+  done
+}
+
+mc_group_label() {
+  local i=0
+  for ((i = 0; i < ${#MC_PICK_ID[@]}; i++)); do
+    if [ "${MC_PICK_ID[$i]}" = "$1" ]; then printf '%s' "${MC_PICK_LABEL[$i]}"; return 0; fi
+  done
+  printf '%s' "$1"
+}
+
+# 展示用标记与取值分离：`（默认 · …）` 只**展示**，落进 `MODEL` 的必须是**纯模型名**
+# （Hermes 的 `strip_recommended()` 同义 —— 标记不污染取值）
+mc_unmark() {
+  local s="$1"
+  s="${s%%（默认*}"
+  s="${s%%(Recommended)*}"
+  s="${s%%(recommended)*}"
+  printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+mc_is_number() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+# 编号归一：只收「纯数字」或菜单上照抄的「数字)」；其余一律当**文本答案**（不修剪）
+mc_number_of() {
+  local s="$1"
+  if mc_is_number "$s"; then printf '%s' "$s"; return 0; fi
+  case "$s" in
+    *')')
+      s="${s%)}"
+      if mc_is_number "$s"; then printf '%s' "$s"; return 0; fi
+      ;;
+  esac
+  return 1
+}
+
+# 忽略大小写的等值（候选 id / 展示名都可能被照抄）
+mc_ci_eq() { [ "${1,,}" = "${2,,}" ]; }
+
+# 默认项的**来源**标注 —— 与「你自己手输的」区分（取值就是框架给的 `default_source`）
+mc_source_mark() {
+  case "${1:-}" in
+    model.default) printf '你的偏好' ;;
+    catalog)       printf '框架推荐' ;;
+    *)             printf '%s' "${1:-}" ;;
+  esac
+}
+
+# 菜单渲染：**按数量自适应** —— 1–3 行平铺一行；4 行以上逐行列表（Hermes 取向）。
+# 参数 = 「编号<TAB>显示文本」若干；「手动输入」那一行也计入行数。
+# 提示一律走 stderr（stdout 只留给取值）。
+mc_render_menu() {
+  local title="$1"; shift
+  local rows=("$@") row="" no="" text="" line=""
+  if [ "${#rows[@]}" -le 3 ]; then
+    for row in "${rows[@]}"; do
+      no="${row%%$'\t'*}"; text="${row#*$'\t'}"
+      line="${line}${line:+   }${no}) ${text}"
+    done
+    printf '   %s：%s\n' "$title" "$line" >&2
+  else
+    printf '   %s：\n' "$title" >&2
+    for row in "${rows[@]}"; do
+      no="${row%%$'\t'*}"; text="${row#*$'\t'}"
+      printf '     %s) %s\n' "$no" "$text" >&2
+    done
+  fi
+}
+
+# 问 2 · 模型 —— **两级选项菜单**（先提供商、再该提供商下的模型）。stdout = 落盘用的
+# **纯模型名**（无标记）；菜单与提示走 stderr。返回 2 = 用法错误（编号越界）。
+# 每一级都收三种输入：**编号**（选那一项）/ **直接打字**（自由答案）/ `0` **手动输入**
+# （切成自由文本输入 —— 不另开一问）；回车 = 该级默认项。
+# 三种结果都分流得开：候选 / 框架明确说没有 / **调不到**（带原因）。
+mc_ask_model() {
+  local reply="" answer="" number="" found=0 i=0 no=0 def_no="" npick=0
+  local rows=() ids=() labels=() gid="" gsrc="" gmark=""
+
+  model_catalog_probe || true
+
+  if [ "$MC_STATUS" != ok ]; then
+    printf '⚠️  框架**调不到**模型候选名单：%s\n' "${MC_REASON:-未说明原因}" >&2
+    printf '    （这是「调不到」，不是「框架说没有候选」；下面退回手输，不替你猜）\n' >&2
+    ask '  模型名（框架未声明候选，请手输）' ''
+    return 0
+  fi
+  if [ "$MC_EMPTY" = 1 ]; then
+    printf 'ℹ️  框架名单里**没有候选**（框架明确说没有 —— 与「调不到」不同）。\n' >&2
+    ask '  模型名（框架未声明候选，请手输）' ''
+    return 0
+  fi
+
+  model_catalog_pickable
+  npick="${#MC_PICK_ID[@]}"
+
+  # ── 一级：提供商（候选 = 名单里的分组，带 label）──
+  gmark="$(mc_source_mark "$MC_PMENU_SOURCE")"
+  for ((i = 0; i < npick; i++)); do
+    no=$((i + 1))
+    if [ -n "$MC_PMENU_SOURCE" ] && [ "${MC_PICK_ID[$i]}" = "$MC_PMENU_DEFAULT" ]; then
+      def_no="$no"
+      rows+=("$no"$'\t'"${MC_PICK_LABEL[$i]}（默认 · $gmark）")
+    else
+      rows+=("$no"$'\t'"${MC_PICK_LABEL[$i]}")
+    fi
+  done
+  rows+=("$MC_MANUAL_NO"$'\t'"$MC_MANUAL_LABEL")
+  mc_render_menu "提供商" "${rows[@]}"
+  reply="$(ask '  选择提供商（编号 / 直接手输模型名）' "$def_no")"
+  answer="$(mc_unmark "$reply")"
+  number="$(mc_number_of "$answer")"
+
+  if [ -z "$reply" ]; then
+    # 一级没有默认项 ⇒ 回车 = 手输（不替你猜）
+    printf '   （名单里没有默认提供商 ⇒ 请手输模型名）\n' >&2
+    ask '  模型名（手动输入）' ''
+    return 0
+  fi
+  if [ -n "$number" ]; then
+    if [ "$number" = "$MC_MANUAL_NO" ]; then
+      ask '  模型名（手动输入）' ''
+      return 0
+    fi
+    if [ "$number" -ge 1 ] && [ "$number" -le "$npick" ]; then
+      gid="${MC_PICK_ID[$((number - 1))]}"
+    else
+      printf '⛔ 提供商只能选 1-%s（或 %s = 手动输入），收到: %s\n' \
+        "$npick" "$MC_MANUAL_NO" "$reply" >&2
+      return 2
+    fi
+  else
+    # 打字：先按**提供商**认（id / 展示名）⇒ 进二级；认不出 ⇒ 当作**模型名**直接采用
+    # （「没有该提供商」与「手输」是同一出口 —— 不崩、不造假默认）
+    found=0
+    for ((i = 0; i < npick; i++)); do
+      if [ "${MC_PICK_ID[$i]}" = "$answer" ] || [ "${MC_PICK_LABEL[$i]}" = "$answer" ] \
+        || mc_ci_eq "${MC_PICK_ID[$i]}" "$answer" || mc_ci_eq "${MC_PICK_LABEL[$i]}" "$answer"; then
+        gid="${MC_PICK_ID[$i]}"; found=1; break
+      fi
+    done
+    if [ "$found" -eq 0 ]; then printf '%s' "$answer"; return 0; fi
+  fi
+
+  # ── 二级：该提供商下的模型 ──
+  rows=(); ids=(); labels=(); no=0; def_no=""; gsrc=""
+  for ((i = 0; i < ${#MC_GROUP_ID[@]}; i++)); do
+    [ "${MC_GROUP_ID[$i]}" = "$gid" ] && gsrc="${MC_GROUP_SOURCE[$i]}"
+  done
+  gmark="$(mc_source_mark "$gsrc")"
+  for ((i = 0; i < ${#MC_MODEL_ID[@]}; i++)); do
+    [ "${MC_MODEL_GROUP[$i]}" = "$gid" ] || continue
+    no=$((no + 1))
+    ids+=("${MC_MODEL_ID[$i]}")
+    labels+=("${MC_MODEL_LABEL[$i]}")
+    if [ "${MC_MODEL_IS_DEFAULT[$i]}" = 1 ]; then
+      def_no="$no"
+      rows+=("$no"$'\t'"${MC_MODEL_ID[$i]}（默认 · $gmark）")
+    else
+      rows+=("$no"$'\t'"${MC_MODEL_ID[$i]}")
+    fi
+  done
+  rows+=("$MC_MANUAL_NO"$'\t'"$MC_MANUAL_LABEL")
+  mc_render_menu "$(mc_group_label "$gid") 下的模型" "${rows[@]}"
+  reply="$(ask '  选择模型（编号 / 直接手输）' "$def_no")"
+  answer="$(mc_unmark "$reply")"
+  number="$(mc_number_of "$answer")"
+
+  if [ -z "$reply" ]; then
+    # 该组无默认项 ⇒ 空模型名交回调用方（按现状收口：不造假默认，明确报错）
+    printf '%s' "$answer"
+    return 0
+  fi
+  if [ -n "$number" ]; then
+    if [ "$number" = "$MC_MANUAL_NO" ]; then
+      ask '  模型名（手动输入）' ''
+      return 0
+    fi
+    if [ "$number" -ge 1 ] && [ "$number" -le "$no" ]; then
+      printf '%s' "${ids[$((number - 1))]}"
+      return 0
+    fi
+    printf '⛔ 模型只能选 1-%s（或 %s = 手动输入），收到: %s\n' "$no" "$MC_MANUAL_NO" "$reply" >&2
+    return 2
+  fi
+  # 打字：先认**候选**（id / 展示名）⇒ 落到纯模型名；认不出 ⇒ 原样采用（自由答案）
+  for ((i = 0; i < no; i++)); do
+    if mc_ci_eq "${ids[$i]}" "$answer" || mc_ci_eq "${labels[$i]}" "$answer"; then
+      printf '%s' "${ids[$i]}"
+      return 0
+    fi
+  done
+  printf '%s' "$answer"
+  return 0
 }
 
 # 问 1 · 身份 + 问 2 · 模型 —— **晚期**两问（`config` 之后、`profile` 之前）。
 # 位置的理由见本段开头：候选模型要向**装好的解释器**（落点 venv）问才读得到。
 # 与早期那一问共用机制三件、共用同一条 fd 3 缝；问的内容与旧版逐字相同。
 wizard_ask_identity_and_model() {
-  local pick="" id="" name="" cands="" default_model="" identity_desc=""
+  local pick="" id="" name="" identity_desc="" mrc=0
   printf '\n🧭 继续向导 · 身份与模型（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
 
   # 问 1 · 身份（默认 = 框架默认身份，与 Python 单一真源同源）
@@ -1818,19 +2135,14 @@ wizard_ask_identity_and_model() {
       ;;
   esac
 
-  # 问 2 · 模型（候选来自框架侧；候选为空则必须手输 —— 不造假默认）
+  # 问 2 · 模型 —— **两级选项菜单**：先问提供商，再问该提供商下的模型。
+  #   内容来自框架侧预设名单（`model_catalog.py --lines`，bash 里零模型名）；每一级都
+  #   支持「编号选 / 直接打字 / 手动输入（0 = 永远在的那一行）」；回车 = 该级默认项。
+  #   🔴「调不到」≠「没有」：框架读不到 ⇒ 提示带**原因**；框架说没有 ⇒ 另一句 ——
+  #   两种都退回**纯手输 + 原提示语**（不崩、不造假默认）。细节见 `mc_ask_model`。
   if [ -z "$MODEL" ]; then
-    cands="$(model_candidates)"
-    default_model="$(printf '%s\n' "$cands" | head -n 1)"
-    if [ -n "$default_model" ]; then
-      printf '   框架声明的候选模型（默认：%s）:\n' "$default_model" >&2
-      printf '%s\n' "$cands" | tail -n +2 | while IFS= read -r _m; do
-        [ -n "$_m" ] && printf '     - %s\n' "$_m" >&2
-      done
-      MODEL="$(ask '  模型名（回车 = 默认，或直接手输）' "$default_model")"
-    else
-      MODEL="$(ask '  模型名（框架未声明候选，请手输）' '')"
-    fi
+    MODEL="$(mc_ask_model)" || mrc=$?
+    if [ "$mrc" -ne 0 ]; then return "$mrc"; fi
     if [ -z "$MODEL" ]; then
       printf '⛔ 模型名不能为空：框架无模型默认值，安装器**不替你猜**（用法错误 exit 2）。\n' >&2
       return 2

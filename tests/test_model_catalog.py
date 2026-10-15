@@ -9,6 +9,7 @@
   C5 红线          —— 名单里无内网端点 / 无绝对路径 / 无 http 明文端点
   C6 结构不变量    —— 重复 id、一组多条 ``recommended`` ⇒ 早响（CatalogError）
   C7 入口          —— ``main --json`` 能出机器可读结构；**调不到 ≠ 没有**
+  C8 行协议        —— ``--lines``（安装器菜单读它）：**键=值**、空字段省略、三种结果可区分
 
 不回归（正向对照）：``load_catalog(None)`` 与 ``load_catalog({})`` 必须逐字同构 ——
 「没有实例配置」与「实例配置里没有模型」是两回事，但都**不该**改变内置名单。
@@ -30,6 +31,7 @@ from shepherd.providers.model_catalog import (
     ProviderEntry,
     load_catalog,
     main,
+    render_lines,
     validate_catalog,
 )
 
@@ -553,3 +555,163 @@ class TestMainEntry:
         assert rc == mc.EXIT_UNREADABLE
         assert "no yaml module" in captured.err
         json.loads(captured.out)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# C8 · 行协议 —— 安装器菜单的机器接口（纯 shell 可读，不引 jq）
+# ══════════════════════════════════════════════════════════════════════
+
+#: 单值行（值没有键）—— 其余行的每个字段都必须是 ``键=值``
+SINGLE_VALUE_KINDS = ("protocol", "status", "reason", "empty")
+
+
+def _protocol_lines(text: str) -> list[tuple[str, dict[str, str]]]:
+    """拆行协议 ⇒ ``[(kind, 字段 dict)]``；单值行落进 ``value`` 键。
+
+    测试侧按**安装器同一套口径**解析（制表符切字段、``键=值`` 取键），于是协议一旦
+    悄悄改成位置字段、或某个值里混进制表符，这里就会先红。
+    """
+    out: list[tuple[str, dict[str, str]]] = []
+    for raw in text.splitlines():
+        if not raw:
+            continue
+        cells = raw.split("\t")
+        kind, fields = cells[0], cells[1:]
+        kv: dict[str, str] = {}
+        for cell in fields:
+            key, _, value = cell.partition("=")
+            kv[key if value else "value"] = value or key
+        out.append((kind, kv))
+    return out
+
+
+def _records(lines: list[tuple[str, dict[str, str]]], kind: str) -> list[dict[str, str]]:
+    return [kv for k, kv in lines if k == kind]
+
+
+class TestProviderMenuDefault:
+    """一级菜单（提供商）的默认项 —— 与 ``default_provider``（默认模型在哪组）分开算。"""
+
+    def test_without_instance_default_it_is_the_first_group_with_a_default(self):
+        catalog = load_catalog()
+        assert catalog.provider_menu_default() == (CATALOG[0].id, mc.SOURCE_CATALOG)
+
+    def test_instance_default_wins_and_carries_its_source(self):
+        catalog = load_catalog(
+            {"model": {"provider": "moonshot", "default": "kimi-k2"}}
+        )
+        assert catalog.provider_menu_default() == (
+            "moonshot",
+            mc.SOURCE_INSTANCE_DEFAULT,
+        )
+
+    def test_a_catalog_without_any_default_does_not_invent_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            mc, "CATALOG", (ProviderEntry(id="x", models=(mc.ModelEntry(id="m1"),)),)
+        )
+        catalog = load_catalog()
+        assert catalog.provider_menu_default() == ("", "")
+        assert [g.default for g in catalog.groups] == [""]
+
+    def test_to_dict_exposes_it(self):
+        payload = load_catalog().to_dict()
+        assert payload["provider_menu_default"] == CATALOG[0].id
+        assert payload["provider_menu_default_source"] == mc.SOURCE_CATALOG
+
+
+class TestLineProtocol:
+    def test_header_then_empty_then_defaults(self):
+        lines = _protocol_lines(render_lines(load_catalog()))
+        assert [k for k, _ in lines[:3]] == ["protocol", "status", "empty"]
+        assert _records(lines, "protocol")[0]["value"] == mc.LINE_PROTOCOL_VERSION
+        assert _records(lines, "status")[0]["value"] == mc.LINE_STATUS_OK
+        assert _records(lines, "empty")[0]["value"] == "0"
+        # 没有实例默认 ⇒ 该行只剩 kind（键省略，不写空值）
+        assert _records(lines, "default") == [{}]
+
+    def test_every_record_is_kind_plus_key_value_cells(self):
+        """🔴 回归：**位置字段**曾在 shell 侧被 IFS 的空白规则吞掉空字段 ⇒ 全用键值对。"""
+        catalog = load_catalog(
+            {"providers": {"vendor-x": {"models": ["model-alpha"]}}}
+        )
+        for raw in render_lines(catalog).splitlines():
+            assert "\t\t" not in raw, raw
+            cells = raw.split("\t")
+            assert all(cells), raw
+            if cells[0] in SINGLE_VALUE_KINDS:
+                assert len(cells) == 2 and "=" not in cells[1], raw
+                continue
+            for cell in cells[1:]:
+                key, sep, value = cell.partition("=")
+                assert sep and key and value, raw
+
+    def test_group_records_carry_id_label_and_defaults(self):
+        catalog = load_catalog({"providers": {"vendor-x": {"models": ["model-alpha"]}}})
+        groups = {r["id"]: r for r in _records(_protocol_lines(render_lines(catalog)), "group")}
+        assert groups["deepseek"]["label"] == "DeepSeek"
+        assert groups["deepseek"]["default"] == "deepseek-flash"
+        assert groups["deepseek"]["default_source"] == mc.SOURCE_CATALOG
+        # 实例声明的组没有 hint / 没有默认项 ⇒ 键省略（不是空值）
+        assert groups["vendor-x"]["label"] == "vendor-x"
+        assert "hint" not in groups["vendor-x"]
+        assert "default" not in groups["vendor-x"]
+
+    def test_model_records_carry_flags_and_origin(self):
+        catalog = load_catalog({"model": {"provider": "deepseek", "default": "deepseek-chat"}})
+        models = {r["id"]: r for r in _records(_protocol_lines(render_lines(catalog)), "model")}
+        assert models["deepseek-chat"]["group"] == "deepseek"
+        assert models["deepseek-chat"]["is_default"] == "1"
+        assert models["deepseek-flash"]["is_default"] == "0"
+        assert models["deepseek-flash"]["recommended"] == "1"
+        assert models["deepseek-flash"]["origin"] == mc.ORIGIN_CATALOG
+
+    def test_provider_menu_default_record_carries_source(self):
+        lines = _protocol_lines(render_lines(load_catalog()))
+        assert _records(lines, "provider_menu_default") == [
+            {"id": CATALOG[0].id, "source": mc.SOURCE_CATALOG}
+        ]
+
+    def test_tabs_and_newlines_in_values_never_split_a_record(self):
+        """值里的制表符 / 换行会把行结构撕碎 ⇒ 必须压成空格（绝不静默丢内容）。"""
+        catalog = load_catalog({"providers": {"x": {"models": ["a\tb", "c\nd"]}}})
+        lines = _protocol_lines(render_lines(catalog))
+        ids = [r["id"] for r in _records(lines, "model")]
+        assert "a b" in ids and "c d" in ids
+        assert all("\t" not in i and "\n" not in i for i in ids)
+
+
+class TestLinesEntry:
+    def test_lines_entry_point_emits_the_protocol(self, empty_home, capsys):
+        assert main(["--lines"]) == mc.EXIT_OK
+        lines = _protocol_lines(capsys.readouterr().out)
+        assert _records(lines, "status")[0]["value"] == mc.LINE_STATUS_OK
+        assert {r["id"] for r in _records(lines, "group")} == {p.id for p in CATALOG}
+        assert _records(lines, "model"), "候选必须随协议一起给出"
+
+    def test_unreadable_status_carries_the_reason(self, empty_home, monkeypatch, capsys):
+        """🔴「调不到 ≠ 没有」：读不到 ⇒ ``status=unreadable`` + ``reason``（原因不许丢）。"""
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("yaml is missing in this interpreter")
+
+        import shepherd.config_loader as config_loader
+
+        monkeypatch.setattr(config_loader, "load_instance_config", _boom)
+        rc = main(["--lines"])
+        lines = _protocol_lines(capsys.readouterr().out)
+        assert rc == mc.EXIT_UNREADABLE
+        assert _records(lines, "status")[0]["value"] == mc.LINE_STATUS_UNREADABLE
+        assert "yaml is missing" in _records(lines, "reason")[0]["value"]
+
+    def test_empty_catalog_is_stated_not_implied(self, empty_home, monkeypatch, capsys):
+        """框架**说没有**候选 ⇒ ``ok`` + ``empty 1``（与「调不到」分开，调用方据此分流）。"""
+        monkeypatch.setattr(mc, "CATALOG", ())
+        rc = main(["--lines"])
+        lines = _protocol_lines(capsys.readouterr().out)
+        assert rc == mc.EXIT_OK
+        assert _records(lines, "status")[0]["value"] == mc.LINE_STATUS_OK
+        assert _records(lines, "empty")[0]["value"] == "1"
+        assert _records(lines, "model") == []
+        assert _records(lines, "reason") == []

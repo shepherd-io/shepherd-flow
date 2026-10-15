@@ -162,6 +162,37 @@ def _role_lines(profile_yaml: Path) -> list[str]:
     return [ln for ln in profile_yaml.read_text().splitlines() if ln.startswith("role:")]
 
 
+def _link_framework_venv(home: Path) -> Path:
+    """把本仓 venv 软链成**安装落点**的解释器 —— 菜单要真问到框架侧才读得到候选。
+
+    模型一问走框架的名单入口（``model_catalog.py --lines``）：没有可用的解释器就只剩
+    「调不到」一态，菜单本身验不了。返回落点目录。
+    """
+    install_dir = home / ".shepherd" / "shepherd-flow"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    os.symlink(VENV_DIR, install_dir / ".venv", target_is_directory=True)
+    return install_dir
+
+
+def _stub_install_python(install_dir: Path, script: str) -> Path:
+    """在**安装落点**放一个假解释器 —— 模拟框架侧的三种结果（候选 / 说没有 / 调不到）。
+
+    落点的解释器在探测里**优先级最高**（真跑那一刻它也确实该是装好的那个）⇒ 用它就能在
+    CI 上稳定造出「框架调不到」与「框架明确说没有」两态。
+    """
+    bin_dir = install_dir / ".venv" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    py = bin_dir / "python"
+    py.write_text(script, encoding="utf-8")
+    py.chmod(0o755)
+    return py
+
+
+def _needs_framework_venv() -> None:
+    if not (VENV_DIR / "bin" / "python").exists():
+        pytest.skip("需要本仓 venv 提供框架解释器（本机未建）")
+
+
 # ══════════════════════════════════════════════════════════════════════
 # D5 · 零参数 + 可读输入 ⇒ 三问向导（全部有默认，回车即用）
 # ══════════════════════════════════════════════════════════════════════
@@ -218,29 +249,48 @@ def test_wizard_rejects_invalid_instance_id(tmp_path):
 
 
 def test_wizard_requires_a_model_when_framework_declares_none(tmp_path):
-    """模型为空且框架未声明候选 ⇒ exit 2（**不造假默认**）。"""
-    answers = _write_answers(tmp_path, "", "1", "")
-    proc, home = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
+    """候选读得到、但该组**没有任何默认项** ⇒ 空答案 exit 2（**不造假默认**）。
+
+    框架有目录之后，这条的语义按设计改为「目录读到但默认项为空」的场合（框架**说没有**
+    候选那一态另有专门用例：``test_framework_saying_no_candidates…``）。
+    """
+    install_dir = tmp_path / "repo"
+    _stub_install_python(
+        install_dir,
+        "#!/bin/sh\n"
+        "printf 'protocol\\t1\\nstatus\\tok\\nempty\\t0\\n'\n"
+        "printf 'group\\tid=z\\tlabel=Z\\nmodel\\tgroup=z\\tid=m1\\tis_default=0\\n'\n"
+        "exit 0\n",
+    )
+    answers = _write_answers(tmp_path, "1", "", "")
+    proc, home = _run(tmp_path, "--dry-run", "--dir", str(install_dir), answers=answers, timeout=60)
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert "模型名不能为空" in proc.stderr
     assert not (home / ".shepherd").exists()
 
 
+# ══════════════════════════════════════════════════════════════════════
+# D5″ · 模型一问：**两级选项菜单**（先提供商、再模型 · 照 Hermes 的问答约定）
+#   ① 「手动输入」是**一行永远在的选项**（不是兜底提示）
+#   ② 推荐项排第一、默认项标出**来源**（框架目录 / 你的偏好）
+#   ③ 🔴 标记**不污染取值**：落进 `MODEL` 的必须是纯模型名
+#   ④ 1–3 行平铺、4 行以上列表（`0) 手动输入` 也算一行）
+#   ⑤ 两种输入都收：编号 = 选项；文本 = 自由答案；选「手动输入」⇒ 切自由文本
+#   每一级的默认项来自框架侧（`model.default` > 该组 `recommended` > 无）
+# ══════════════════════════════════════════════════════════════════════
+
+
 def test_model_candidates_come_from_framework_config(tmp_path):
-    """候选**只从框架侧问**：实例配置声明的候选被列出，默认项回车即用。
+    """候选**只从框架侧问**：实例配置声明的候选出现在菜单里（一级认提供商 ⇒ 二级列模型）。
 
     这条同时钉住「bash 里不写死模型名」：候选出现在**配置文件**（框架侧合并层）里，
     安装器只是把它们问出来 —— 于是给安装落点放一个真解释器（venv 目录软链），
-    再声明 ``providers.<x>.models`` 与 ``model.default``。
+    再声明 ``providers.<x>.models``。
     """
-    if not (VENV_DIR / "bin" / "python").exists():
-        pytest.skip("需要本仓 venv 提供框架解释器（本机未建）")
-
+    _needs_framework_venv()
     home = tmp_path / "home"
-    install_dir = home / ".shepherd" / "shepherd-flow"
-    install_dir.mkdir(parents=True)
-    os.symlink(VENV_DIR, install_dir / ".venv", target_is_directory=True)
-    (home / ".shepherd").mkdir(parents=True, exist_ok=True)
+    (home / ".shepherd").mkdir(parents=True)
+    _link_framework_venv(home)
     (home / ".shepherd" / "shared.yaml").write_text(
         yaml.safe_dump(
             {
@@ -250,12 +300,216 @@ def test_model_candidates_come_from_framework_config(tmp_path):
         )
     )
 
-    answers = _write_answers(tmp_path, "", "", "")
+    # 一级打提供商 **id**（不靠编号，免得钉死出厂分组个数）⇒ 二级只剩该组候选
+    answers = _write_answers(tmp_path, "", "", "vendor-x", "1")
     proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    # 候选来自框架配置；默认项（model-beta）回车即用
+    assert "vendor-x" in proc.stderr
+    assert "vendor-x 下的模型" in proc.stderr
     assert "model-alpha" in proc.stderr
-    assert "模型=model-beta" in proc.stdout
+    assert "模型=model-alpha" in proc.stdout
+
+
+def test_model_menu_asks_provider_then_that_providers_models(tmp_path):
+    """两级问：一级 = 提供商（带 label），二级 = 该提供商下的模型；编号选即落盘。"""
+    _needs_framework_venv()
+    home = tmp_path / "home"
+    (home / ".shepherd").mkdir(parents=True)
+    _link_framework_venv(home)
+
+    # 读取顺序：① 安装目录 ② 身份 ③ 提供商 ④ 模型
+    answers = _write_answers(tmp_path, "", "", "1", "2")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    err = proc.stderr
+    # 一级：候选 = 名单里的分组（带 label），「手动输入」永远是最后一行
+    assert "提供商" in err
+    assert "DeepSeek" in err
+    assert "0) 手动输入" in err
+    # 二级：标题点明是哪家提供商下的模型（同一份名单分组）
+    assert "DeepSeek 下的模型" in err
+    assert "deepseek-v4-pro" in err
+    # ② 号选项 = 该组第 2 个候选 ⇒ 落盘的必须是**纯模型名**
+    assert "模型=deepseek-v4-pro" in proc.stdout
+
+
+def test_model_menu_enter_takes_defaults_at_both_levels(tmp_path):
+    """全回车：一级取默认提供商（无 `model.default` ⇒ 名单首个有推荐项的组），二级取该组推荐。"""
+    _needs_framework_venv()
+    home = tmp_path / "home"
+    (home / ".shepherd").mkdir(parents=True)
+    _link_framework_venv(home)
+
+    answers = _write_answers(tmp_path, "", "", "", "")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "（默认 · 框架推荐）" in proc.stderr
+    assert "模型=deepseek-flash" in proc.stdout
+
+
+def test_model_menu_default_prefers_the_instances_own_declaration(tmp_path):
+    """默认项优先级：`model.default` > 该组 `recommended`；并标出**这是谁的偏好**。"""
+    _needs_framework_venv()
+    home = tmp_path / "home"
+    (home / ".shepherd").mkdir(parents=True)
+    _link_framework_venv(home)
+    (home / ".shepherd" / "shared.yaml").write_text(
+        yaml.safe_dump(
+            {"model": {"provider": "deepseek", "default": "deepseek-chat"}}
+        )
+    )
+
+    answers = _write_answers(tmp_path, "", "", "", "")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    # 来源标注与「自己手输的」区分开：这一项来自**你自己的配置**
+    assert "（默认 · 你的偏好）" in proc.stderr
+    assert "模型=deepseek-chat" in proc.stdout
+    # 默认项换了，但该组候选一个不少（recommended 仍在名单里）
+    assert "deepseek-flash" in proc.stderr
+
+
+def test_model_menu_default_marker_never_reaches_the_recorded_value(tmp_path):
+    """🔴 展示归展示、取值归取值：照抄带标记的那一行 ⇒ 落盘的仍是**纯模型名**。"""
+    _needs_framework_venv()
+    home = tmp_path / "home"
+    (home / ".shepherd").mkdir(parents=True)
+    _link_framework_venv(home)
+
+    answers = _write_answers(tmp_path, "", "", "1", "deepseek-flash（默认 · 框架推荐）")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    result = [ln for ln in proc.stdout.splitlines() if "向导结果（身份 / 模型）" in ln]
+    assert result, proc.stdout
+    assert "模型=deepseek-flash" in result[0]
+    assert "（默认" not in result[0], result[0]
+
+
+def test_model_menu_manual_row_switches_to_free_text(tmp_path):
+    """`0)`（一级或二级）⇒ 切成自由文本输入；文本**原样**落盘（私有部署的口子）。"""
+    _needs_framework_venv()
+    home = tmp_path / "home"
+    (home / ".shepherd").mkdir(parents=True)
+    _link_framework_venv(home)
+
+    # 一级选 0 ⇒ 直接手输（不再是「另开一问」）
+    answers = _write_answers(tmp_path, "", "", "0", "my-self-hosted-model")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "模型名（手动输入）" in proc.stderr
+    assert "模型=my-self-hosted-model" in proc.stdout
+
+    # 二级选 0 ⇒ 同样切手输
+    answers2 = _write_answers(tmp_path, "", "", "1", "0", "another-model", name="answers2.txt")
+    proc2, _ = _run(tmp_path, "--dry-run", answers=answers2, timeout=120)
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    assert "模型=another-model" in proc2.stdout
+
+
+def test_model_menu_text_answer_is_taken_verbatim(tmp_path):
+    """打字 = 自由答案：认不出任何提供商 ⇒ 就当模型名（「无该提供商」与手输同一出口）。"""
+    _needs_framework_venv()
+    home = tmp_path / "home"
+    (home / ".shepherd").mkdir(parents=True)
+    _link_framework_venv(home)
+
+    answers = _write_answers(tmp_path, "", "", "my-own/llm-1")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "模型=my-own/llm-1" in proc.stdout
+
+
+def test_menu_layout_adapts_to_the_number_of_rows(tmp_path):
+    """按数量自适应：一级 8 行 ⇒ 逐行列表；某组只剩 2 行 ⇒ 平铺一行。"""
+    _needs_framework_venv()
+    home = tmp_path / "home"
+    (home / ".shepherd").mkdir(parents=True)
+    _link_framework_venv(home)
+
+    answers = _write_answers(tmp_path, "", "", "2", "1")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    err = proc.stderr
+    # 一级 ≥ 4 行 ⇒ 列表：选项各自独占一行（缩进 + 编号）
+    assert any(ln.strip().startswith("1) DeepSeek") for ln in err.splitlines())
+    # 二级 = 1 候选 + 1 手动 = 2 行 ⇒ 平铺同一行
+    flat = [ln for ln in err.splitlines() if "Moonshot / Kimi 下的模型" in ln]
+    assert flat, err
+    assert "1) kimi-k2" in flat[0] and "0) 手动输入" in flat[0]
+    assert "模型=kimi-k2" in proc.stdout
+
+
+def test_out_of_range_selection_is_a_usage_error(tmp_path):
+    """编号越界 ⇒ 用法错误 exit 2 + 零落盘（不静默当模型名）。"""
+    _needs_framework_venv()
+    home = tmp_path / "home"
+    (home / ".shepherd").mkdir(parents=True)
+    _link_framework_venv(home)
+
+    answers = _write_answers(tmp_path, "", "", "99")
+    proc, home = _run(tmp_path, "--dry-run", answers=answers, timeout=120, home=home)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "只能选 1-" in proc.stderr
+    assert not (home / ".shepherd" / "logs").exists()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 🔴「调不到」≠「没有」—— 三种结果必须可区分，第三种**说明原因**
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_unreadable_framework_reports_the_reason_and_falls_back_to_hand_typing(tmp_path):
+    """框架**调不到**：提示带原因 + 明说这不是「没有候选」，随后退回纯手输。"""
+    install_dir = tmp_path / "repo"
+    _stub_install_python(
+        install_dir,
+        "#!/bin/sh\n"
+        "printf 'boom: no module named httpx\\n' >&2\n"
+        "exit 1\n",
+    )
+    answers = _write_answers(tmp_path, "1", "hand-typed-model")
+    proc, _ = _run(
+        tmp_path, "--dry-run", "--dir", str(install_dir), answers=answers, timeout=60
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "调不到" in proc.stderr
+    assert "boom: no module named httpx" in proc.stderr     # 原因必须带出来（不许静默）
+    assert "不是「框架说没有候选」" in proc.stderr          # 与「没有」明确区分
+    assert "模型名（框架未声明候选，请手输）" in proc.stderr  # 退回手输，提示语逐字保持
+    assert "模型=hand-typed-model" in proc.stdout
+
+
+def test_framework_saying_no_candidates_is_not_reported_as_unreadable(tmp_path):
+    """框架**明确说没有**候选 ⇒ 另一句说明（与「调不到」可区分），同样退回手输。"""
+    install_dir = tmp_path / "repo"
+    _stub_install_python(
+        install_dir,
+        "#!/bin/sh\n"
+        "printf 'protocol\\t1\\nstatus\\tok\\nempty\\t1\\n'\n"
+        "exit 0\n",
+    )
+    answers = _write_answers(tmp_path, "1", "hand-typed-model")
+    proc, _ = _run(
+        tmp_path, "--dry-run", "--dir", str(install_dir), answers=answers, timeout=60
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "没有候选" in proc.stderr
+    # 「调不到」的那条警告**不出现**（两种结果说两句不同的话）
+    assert "⚠️  框架**调不到**模型候选名单" not in proc.stderr
+    assert "模型=hand-typed-model" in proc.stdout
+
+
+def test_unreadable_framework_with_empty_answer_still_exits_2(tmp_path):
+    """调不到 + 手输也为空 ⇒ 按现状收口（exit 2 · 不造假默认）。"""
+    install_dir = tmp_path / "repo"
+    _stub_install_python(install_dir, "#!/bin/sh\nexit 1\n")
+    answers = _write_answers(tmp_path, "1", "")
+    proc, home = _run(
+        tmp_path, "--dry-run", "--dir", str(install_dir), answers=answers, timeout=60
+    )
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "模型名不能为空" in proc.stderr
+    assert not (home / ".shepherd").exists()
 
 
 # ══════════════════════════════════════════════════════════════════════
