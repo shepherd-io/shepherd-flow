@@ -210,6 +210,23 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
   协议版本不认识）⇒ 提示**带原因**后退回纯手输；框架明确说**没有**候选 ⇒ 是**另一句**说明。
   两种都不静默降级、不造假默认 —— 与业务线那条「不可测 ≠ 假 0」同源。
 
+**名单的维护方式（名单必然腐坏 —— 所以给出补法）**：菜单内容来自框架侧**单一真源**
+`src/shepherd/providers/model_catalog.py` 的内置目录（按提供商分组），实例配置只做**追加**。
+**仓库文档与 `scripts/install.sh` 都不抄第二份模型名**（抄一份 = 立刻开始漂移；安装器只走框架的
+行协议逐行取字段），所以「有哪些模型」这个问题在本仓只有一个答案：
+
+- **加一条模型** = 在该提供商分组的 `models` 里加一个 `ModelEntry`（`id` 落进配置、`label` 给人看、
+  `note` 一句话定位档位 / 方言 / 限制）；**加一个提供商** = 加一个 `ProviderEntry`（`id` / `label` / `hint`）。
+- **只放有公开端点的公开供应商**：私有中转、只能手输的端点（如各家控制台生成的接入点 ID）**不进名单**
+  —— 菜单里「手动输入」那一行永远是它们的出口，名单不穷尽不是缺陷。
+- **出处与核验日期写在条目上方的注释里**（形如 `出处：…（核验：YYYY-MM-DD）`）：这是**义务，但不做
+  加载期硬校验** —— 硬报错会把「来补名单的人」卡住，名单只会更补不全。加载期只校**结构**不变量：
+  id 非空且不重复、每个提供商**至多一条** `recommended`（「默认是谁」不唯一 ⇒ 菜单不可复现 ⇒ 加载即报错）。
+- **名单可以不全，但只补核过的**：拿不准的名字宁缺勿滥 —— 腐坏名单看起来像「官方推荐」，会被放心地
+  选错，比空着更危险（同一层「不可测 ≠ 假 0」的病）。模型下线 / 改名 ⇒ **只改这一个文件**。
+- 改完跑 `pytest tests/test_model_catalog.py`（结构不变量 + 默认项优先级 + 行协议）；
+  新增条目仍受开源仓红线约束：**不许**出现内部实例名、内网端点、本机绝对路径。
+
 **默认落点（`--dir`）**：`$HOME/.shepherd/shepherd-flow` —— 对齐「代码库放 `.shepherd` 下」的
 目标形态（仓库位于 `SHEPHERD_HOME` 内不影响任何阶段：数据 / 日志 / profile 均按显式路径读写）。
 显式给的 `--dir` 一律尊重。
@@ -392,6 +409,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - `src/shepherd/deploy/profile_role.py` — `profile.yaml` 顶层 `role` 补齐（只补不覆盖，§7.1）
 - `src/shepherd/paths.py` — 路径解析（唯一出口）
 - `src/shepherd/providers/` — 供应商注册与解析
+- `src/shepherd/providers/model_catalog.py` — 模型预设定单（**模型名的唯一真源**：安装器的候选菜单与默认项都从这里问，维护方式见 §7.1）
 - `deploy/systemd/` — 执行体单元模板与启动器；网关单元不在此处（由 `src/shepherd/deploy/service_unit.py` 生成，§7.2）
 
 ---
@@ -436,6 +454,8 @@ HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
 #           默认项标出**来源**（框架目录推荐 / 你自己的偏好）且**标记不进取值**（落盘是纯模型名）；
 #           框架**调不到**（解释器缺依赖 / 协议版本不认识）⇒ 警告**带原因**后手输，
 #           框架明确说**没有**候选 ⇒ 另一句 —— 两种都不静默降级（「调不到」≠「没有」）
+# 名单维护（§7.1）：改 `model_catalog.py` 的 CATALOG 后跑 `pytest tests/test_model_catalog.py -q`
+#           （结构不变量：id 非空不重复 / 每组至多一条 recommended；默认项优先级；行协议）
 # 不读 stdin 的判据：cat scripts/install.sh | bash -s -- --no-enable 3< answers.txt ⇒ 向导仍拿到答案
 # 无终端降级（不挂起）：setsid -w bash scripts/install.sh </dev/null ⇒ 零参数 exit 2；
 #                       有身份缺 --model ⇒ exit 2（用法错误，零落盘）

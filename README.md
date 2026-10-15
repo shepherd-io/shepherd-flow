@@ -80,7 +80,7 @@ curl -fsSL https://shepherd-flow.io/install.sh | bash -s -- doctor   # 机器上
 ```
 
 ```bash
-# 零参数：什么都不用带 —— 有终端就进交互向导（安装目录在取代码前问；身份 / 模型装好框架后问，回车即用默认值）
+# 零参数：什么都不用带 —— 有终端就进交互向导（安装目录在取代码前问；身份 / 模型装好框架后问，模型一问是两级菜单，回车即用默认值）
 git clone -b main --single-branch git@github.com:shepherd-io/shepherd-flow.git ~/.shepherd/shepherd-flow
 bash ~/.shepherd/shepherd-flow/scripts/install.sh
 
@@ -89,7 +89,7 @@ bash ~/.shepherd/shepherd-flow/scripts/install.sh --admin --model <模型名>   
 bash ~/.shepherd/shepherd-flow/scripts/install.sh --profile <实例 id> --model <模型名>   # 普通实例
 ```
 
-- **零参数向导**：不带任何参数、且有终端 ⇒ 三问，每题都有默认值、回车即用。三问**分两处问**：「安装目录」在九阶段**之前**（它是取代码那一步的输入），「身份」「模型」在 `config` 之后、`profile` 之前（那一刻框架才装好，候选模型要向落点 venv 问才读得到）—— 前五段因此不受影响，且两处的用法错误最迟在建身份之前停下（不产生半个实例）。交互**读 fd 3（默认 `/dev/tty`）、绝不读 stdin**（`curl … | bash` 时 stdin 就是脚本本身）；无终端（CI / 容器）时不进向导、**在任何落盘之前**明确报错而不挂起。向导**不收集凭据值**（只写键名，值由你注入），模型候选只从框架侧配置里读、bash 里不写死任何模型名（框架未声明候选就手输）。
+- **零参数向导**：不带任何参数、且有终端 ⇒ 三问，每题都有默认值、回车即用。三问**分两处问**：「安装目录」在九阶段**之前**（它是取代码那一步的输入），「身份」「模型」在 `config` 之后、`profile` 之前（那一刻框架才装好，候选模型要向落点 venv 问才读得到）—— 前五段因此不受影响，且两处的用法错误最迟在建身份之前停下（不产生半个实例）。交互**读 fd 3（默认 `/dev/tty`）、绝不读 stdin**（`curl … | bash` 时 stdin 就是脚本本身）；无终端（CI / 容器）时不进向导、**在任何落盘之前**明确报错而不挂起。向导**不收集凭据值**（只写键名，值由你注入）。**模型一问是两级选项菜单**：先提供商、再该提供商下的模型 —— 候选只从框架侧预设名单读（`src/shepherd/providers/model_catalog.py`），bash 里不写死任何模型名；每一级都能「编号选 / 直接打字 / `0) 手动输入`」，回车即用该级默认值，默认项会标出来源（框架目录推荐 / 你自己的偏好，标记不进取值）。框架**调不到**名单 ⇒ 把**原因**说出来再退回手输；框架明确说**没有**候选 ⇒ 是另一句 ——「调不到」≠「没有」，两种都不静默降级、不造假默认。名单怎么补见 [docs/design/configuration.md](docs/design/configuration.md) §7.1。
 - `--admin`：把该实例建成管理员 —— 在 `profile.yaml` **顶层**写 `role: platform-admin`（已有声明则一字不动）；单元名随之派生为 `shepherd-listener.service`（普通实例为 `shepherd-<profile>.service`，单一真源，不设独立参数）。与 `--skip-profile` 互斥（exit 2）。
 - 身份的默认值：框架自带的**默认管理员智能体身份**是 `muyangren`（可读名 `牧羊人`）。`--admin` 未给 `--profile`/`--name` 时就用它；反之**不带 `--admin` 又没给 `--profile` 会直接 exit 2** —— 框架默认身份属管理员，普通实例的身份是部署专有的，必须显式声明（安装器不替你猜，也不留下一个与框架默认不一致的 `default` 态）。显式给出的 `--profile`/`--name` 一律尊重，不被覆盖。
 - `--dir`：检出落点，默认 `$HOME/.shepherd/shepherd-flow`（显式给的照样尊重）。不传 `--model` 且是非交互调用 ⇒ exit 2（框架没有模型默认值，不替你猜）。
