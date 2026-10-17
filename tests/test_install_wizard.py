@@ -569,6 +569,95 @@ def test_non_interactive_usage_error_lands_before_any_stage(tmp_path):
 
 
 # ══════════════════════════════════════════════════════════════════════
+# D5‴ · 首问前移：`curl … | bash` **边下边执行** ⇒ 提问必须落在文件最前面
+#   症状：屏幕全黑等很久才被问「安装目录」。根因不是流程错，是**文件位置错** ——
+#   提问原先在文件 80%（115KB）处，前面压着 doctor / 模型菜单等纯定义（只有传输在慢）。
+#   判据（结构性，不靠人眼）：
+#     ① 提问**调用点**的字节偏移 ≤ 20,000（≤ 全文 14%）
+#     ② 首条输出（banner）也在 ≤ 20,000，且走 **stderr**（stdout 是机器可读面）
+#     ③ 「安装目录」是**全文按执行序第一个**交互提示
+#     ④ 子命令（doctor / flute / link）**不进向导** —— 分派块后置后必须显式排除
+# ══════════════════════════════════════════════════════════════════════
+
+#: 首问预算：20,000 B（≈ 全文 14%）。超了就是「前一屏又是黑的」。
+ASK_OFFSET_BUDGET = 20_000
+
+
+def _byte_offset(src: str, needle: str, start: int = 0) -> int:
+    return len(src[: start + src[start:].index(needle)].encode())
+
+
+def test_install_dir_prompt_call_site_sits_in_the_first_14_percent():
+    """提问**调用点** ≤ 20,000 B ⇒ `curl … | bash` 读到第一屏就问，不用等整篇传完。"""
+    src = INSTALL_SH.read_text()
+    idx_def = src.index("wizard_ask_install_dir() {")
+    offset = _byte_offset(src, "wizard_ask_install_dir || exit", idx_def)
+    assert offset <= ASK_OFFSET_BUDGET, (
+        f"提问调用点在第 {offset} 字节（预算 {ASK_OFFSET_BUDGET}）—— "
+        "`curl … | bash` 会把这段当成纯传输等待（屏幕全黑）"
+    )
+    assert offset <= len(src.encode()) * 0.14, f"{offset / len(src.encode()):.3f} > 14%"
+
+
+def test_first_interactive_prompt_in_the_whole_file_is_the_install_dir():
+    """按**文件顺序**第一个交互提示 = 安装目录（= 按执行序第一个问出来的东西）。"""
+    src = INSTALL_SH.read_text()
+    first_ask = src.index("$(ask '")
+    install_dir_ask = src.index("$(ask '安装目录'")
+    assert first_ask == install_dir_ask, (
+        "第一个 `ask` 调用点不是安装目录："
+        f"{src[first_ask:first_ask + 60]!r}"
+    )
+    # bash 语义：定义必须早于调用（重排最容易踩的坑）
+    assert src.index("ask() {") < src.index("wizard_ask_install_dir() {")
+    assert src.index("DEFAULT_INSTALL_DIR=") < src.index("wizard_ask_install_dir() {")
+
+
+def test_first_screen_banner_is_the_very_first_output_and_goes_to_stderr(tmp_path):
+    """banner 在文件前部（≤ 20,000 B）且是**第一条输出**；走 stderr，不污染 stdout。"""
+    src = INSTALL_SH.read_text()
+    offset = _byte_offset(src, "🐑 Shepherd 安装器 · 正在读取安装脚本")
+    assert offset <= ASK_OFFSET_BUDGET, f"banner 在第 {offset} 字节（预算 {ASK_OFFSET_BUDGET}）"
+    line = next(ln for ln in src.splitlines() if "正在读取安装脚本" in ln)
+    assert ">&2" in line, "banner 必须走 stderr（stdout 是阶段进度与向导结果的输出面）"
+
+    answers = _write_answers(tmp_path, "", "", "test-model")
+    proc, _ = _run(tmp_path, "--dry-run", answers=answers, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    first = proc.stderr.splitlines()[0]
+    assert first.startswith("🐑 Shepherd 安装器"), first
+    assert "正在读取安装脚本" in first, first
+    assert "Shepherd 安装器" not in proc.stdout, "banner 不许落到 stdout"
+
+
+def test_subcommands_never_enter_the_wizard(tmp_path):
+    """`doctor` / `flute` / `link` 不进向导 —— 给了 fd 3 也不得出现任何提问。
+
+    以前靠「分派块在向导之前」保证；重排后分派块被推到后面（定义必须先于调用）⇒
+    `wizard_wanted()` 必须**显式**排除这三个子命令，否则 `doctor` 会先被问一句
+    「安装目录」再跑自检（= 行为变更，且 fd 3 会被白白吃掉一行）。
+    """
+    answers = _write_answers(tmp_path, "", "", "test-model")
+    stub = tmp_path / "flute-stub.sh"
+    stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+
+    cases = (
+        (("doctor", "--dir", str(tmp_path / "repo-doctor")), {}),
+        (("flute",), {"SHEPHERD_FLUTE_INSTALL_URL": f"file://{stub}"}),
+        (("link", "--dir", str(tmp_path / "repo-link")), {}),
+    )
+    for args, extra_env in cases:
+        proc, _ = _run(
+            tmp_path, *args, answers=answers, extra_env=extra_env, timeout=120
+        )
+        blob = proc.stdout + proc.stderr
+        assert "command not found" not in blob, (args, blob)
+        for marker in ("安装目录 [", "身份 1/2", "🧭"):
+            assert marker not in blob, (args, marker, blob)
+
+
+# ══════════════════════════════════════════════════════════════════════
 # D6 · 读 fd 3、不读 stdin；无终端 ⇒ 非交互降级（不失败、不挂起）
 # ══════════════════════════════════════════════════════════════════════
 

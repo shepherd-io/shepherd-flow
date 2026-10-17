@@ -1,202 +1,24 @@
 #!/usr/bin/env bash
 # install.sh — Shepherd 一键安装（九阶段）
 #
-# 目标：把「取代码 → 建解释器 → 装依赖 → 建配置骨架 → 建身份 → 生成并安装网关服务
-#       → 验收 → 落完成标记」压成一条命令，且**可重复跑**（幂等只补差）。
+# 一条命令把「取代码 → 建解释器 → 装依赖 → 建配置骨架 → 建身份 → 生成并安装网关服务
+# → 验收 → 落完成标记」压成一条命令，且**可重复跑**（幂等只补差）。
+# 九阶段顺序（固定）：
+#   prerequisites → repository → venv → python-deps → config → profile → service → verify → complete
+# 零参数 + 有终端 ⇒ 进交互向导：**先问安装目录**（九阶段之前），身份 / 模型在 config 之后问。
+# 完整用法（选项 / 身份默认值 / 子命令 / 安全红线 / 自取工具链 …）在文件末段的
+# `# >>> HELP` 注释块里；`-h | --help` 由 `usage()` 按起止标记抽取并逐字打印。
 #
-# 设计依据（本层的每一处判断都能在下面的条款里找到出处）：
-#   docs/design/configuration.md §7.1 创建 / §7.2 启动（服务定义由生成器产出）
-#   / §7.4 路径钉死 / §7.5 启动自检
-#
-# ── 阶段顺序（九阶段，固定）─────────────────────────────────────────────
-#   prerequisites → repository → venv → python-deps → config → profile
-#                 → service → verify → complete
-#
-# ── 三条不可让步的原则 ────────────────────────────────────────────────
-#   1) 单一完成路径：收尾（渲染并安装 unit + 落完成标记）是**同一个可单独调用的入口**
-#      —— 即 `python -m shepherd.deploy.service_unit finalize`。安装器只调它，
-#      不在这里自己拼 unit 文本、也不自己拼标记 JSON。
-#   2) 幂等：已存在的检出 / 配置 / profile **不重建**；`shared.env` 已存在**不覆盖**；
-#      用户改过的 unit **不覆盖**（要改走生成器的显式 `--force`）。
-#   3) 在正确的层失败：配置类错误（profile 不存在 / 解释器没 editable 装本仓 /
-#      缺环境文件）**立刻非零退出并说清**，不进退避重试；只有网络类才重试。
-#
-# ── 安全红线 ──────────────────────────────────────────────────────────
-#   · 只写**键名**占位，永不写凭据值；生成的 env 文件权限 600
-#   · 绝不出现在既有工作区上丢弃改动的 git 操作（无 clean / stash / restore，
-#     也不对既有检出强制切换版本）
-#   · 不碰数据：不删 $SHEPHERD_HOME 下任何库 / 记忆 / 会话
-#   · 可重定向：HOME / SHEPHERD_HOME / --unit-dir / --dir 全部可重定向
-#     （否则无法在隔离环境验证，也无法部署到非 ~ 场景）
-#   · 日志 $SHEPHERD_HOME/logs/install.log 落盘后整体过一遍脱敏
-#
-# 用法 · Usage
-#   bash scripts/install.sh                            # 零参数：有终端 ⇒ 进交互向导
-#                                                      #   （安装目录在取代码前问；身份/模型在 config 之后问）
-#   bash scripts/install.sh --admin --model <模型> [--dir <落点>]          # 管理员实例
-#   bash scripts/install.sh --profile <id> --model <模型> [--dir <落点>]   # 普通实例
-#   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
-#   bash scripts/install.sh link [--dir <落点>]                            # 单独建 CLI 入口软链（重跑/测试）
-#
-# 选项
-#   --dir DIR         安装目录（检出落点；默认 $HOME/.shepherd/shepherd-flow）
-#   --profile ID      实例身份（未给时的默认值见下「身份默认值」）
-#   --name NAME       显示名（未给时：取到框架默认身份 ⇒ 牧羊人；其余 ⇒ 同 --profile）
-#   --model MODEL     默认模型（建身份时必填；--skip-profile 可省）
-#   --repo-url URL    仓库来源（默认 $SHEPHERD_REPO_URL；都没有则用本脚本所在检出）
-#   --commit SHA      锁定到某个提交（对齐「今天装的和昨天装的行为一致」）
-#   --unit-dir DIR    unit 落盘目录（测试用；默认 $HOME/.config/systemd/user）
-#   --admin           把该实例建成**管理员**：写 profile.yaml 顶层
-#                     `role: platform-admin`（缺才写，已声明一个字不动）。
-#                     单元名随之派生为 shepherd-listener.service —— 管理员一眼可辨。
-#                     同时它是「框架默认身份」的开关（见下）。与 --skip-profile
-#                     互斥（不建身份就无处声明角色）⇒ exit 2。
-#   --skip-profile    只装框架，不建身份（同时跳过 service 阶段）
-#   --skip-flute      装完**不**问、不装牧笛（= 在向导里答「否」，也是非交互的默认行为）
-#   --with-flute      装完**委派**牧笛安装（= 在向导里答「是」）；与 --skip-flute 互斥（exit 2）
-#   --no-link         跳过 CLI 入口建链（~/.local/bin/shepherd → <落点>/.venv/bin/shepherd）
-#   --allow-foreign-home
-#                     放行「身份与落点」守卫：`$HOME` 与登录 home 不一致时**静默**继续
-#                     （CI / 容器 / 确实要装到别处）。默认：不一致 ⇒ 打印显著告警后继续
-#                     （落点仍按 `$HOME`，不自动改写）；root 身份（`id -u` = 0）⇒ **拒绝**
-#                     （exit 2，零落盘）—— 见下「身份与落点守卫」段。
-#   --no-enable       不执行 systemctl --user enable --now（只落 unit）
-#   --dry-run         只说明会做什么，不落盘
-#   -h | --help
-#
-# 身份默认值 · Identity defaults（**不立第三态**；显式给的一律尊重、绝不覆盖）
-#   框架自带一个**默认管理员智能体身份**：profile id `muyangren`、可读名 `牧羊人`
-#   —— 单一真源在代码（`src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID`），
-#   本脚本的默认值靠行为断言与之钉死（tests/test_install_identity.py）。名字本身
-#   不赋权：`role: platform-admin` 仍必须由 --admin 显式声明。
-#     · --admin 且未给 --profile ⇒ profile = 框架默认身份的 id
-#     · 未给 --name ⇒ 身份取的是框架默认时 name = 牧羊人；其余 ⇒ name = --profile
-#     · 不带 --admin 又未给 --profile ⇒ 用法错误 **exit 2** —— 框架默认身份属管理员，
-#       普通实例的身份是「这台部署特有」的，必须显式声明（消掉中间的 `default` 态）
-#     · --skip-profile 不建身份 ⇒ 上述默认值不适用
-#
-# 单元名 · Unit name（**由角色派生**，单一真源，不另设参数）
-#   role=platform-admin ⇒ shepherd-listener.service；其余 ⇒ shepherd-<profile>.service
-#   bash 不自己拼名字 —— 一律向生成器 `service_unit resolve` 取（否则就是第二份真相）。
-#
-# 自检 · doctor（D11–D15；只读，不修）
-#   `bash <检出>/scripts/install.sh doctor`（离线可用）；
-#   机器上什么都没有时：`curl -fsSL https://shepherd-flow.io/install.sh | bash -s -- doctor`
-#   （引导文件把当前 main 取成临时检出再执行安装器 ⇒ doctor 看到的仍是「一个真检出」）。
-#   为什么是安装器的子命令：智能体起不来时它**必须还能跑** ⇒ 不依赖网关进程、不 import 网关。
-#   检查分层（按「起不来」的真实因果排序）：
-#     A 环境 → B 检出与运行环境 → C 身份与配置 → D 服务 → E 日志特征
-#                    → F 数据面 → G 出站可达性 → H 框架校验（能委托的都委托）
-#   输出：一行一检查 `[OK]/[WARN]/[FAIL] <检查项> — <结论>`；非 OK 的行附**一条**修复
-#   命令（**不自动修**）。退出码：无 FAIL ⇒ 0；有 FAIL ⇒ 1。
-#   只读：不改任何文件、不落任何值（env 只报「空 / 非空」，绝不打印值）；DB 用只读
-#   URI + 2s 超时（照 Hermes doctor：短超时让 doctor 在写者持锁时也能秒回）。
-#   doctor 的落点默认 = **脚本自己所在的检出**（跑的就是它）；--profile 未给时取
-#   SHEPHERD_PROFILE，再回落到框架默认身份。
-#
-# 零参数范式 · Zero-parameter wizard（D5–D8；对齐 Hermes 的交互取向）
-#   什么都不带、且有终端 ⇒ 进**三问向导**（安装目录 / 身份 / 模型），全部回车即用默认值；
-#   向导只负责把参数问出来，产出直接喂给同一条九阶段流程 —— 等价于显式
-#   `--admin --model … --dir …`，两套入口不分叉。
-#   三问**分两处问**（同一份产出，不是两条流程）：
-#     · 问「安装目录」在九阶段**之前** —— 它是 repository 阶段的输入（`INSTALL_DIR`
-#       要在取代码前落定），不能跟着后移；
-#     · 问「身份」「模型」在 `config` 之后、`profile` 之前 —— 那一刻框架才装好：
-#       候选模型要向**装好的解释器**（落点 venv）问，实例配置也才存在。
-#     · 交互**读 fd 3**（默认 `exec 3</dev/tty`），**绝不读 stdin** —— `curl … | bash`
-#       时 stdin 就是脚本本身。调用方若已显式打开 fd 3（`3< answers.txt`）则只读它，
-#       这就是把「整条向导」做成可测试的缝（测试不需要 pty）；两处提问**共用**这条缝。
-#     · 无 /dev/tty（CI / 容器）⇒ **不失败、不挂起**：跳过向导，随后由「身份默认值」
-#       块给出 exit 2 / 或按显式参数继续。该收口在非交互路径上**就地**发生在九阶段
-#       之前（用法错误零落盘）—— 不先白跑完取代码 / 建 venv / 装依赖再报「缺 --model」。
-#     · 向导**不收集凭据值**（脚本只写键名，值由人在目标机注入）。
-#     · 模型候选**只从框架侧问**（预设名单 `providers/model_catalog.py` + 实例配置声明的
-#       models / fallback / default）—— bash 里不写死任何模型名。候选做成**两级选项菜单**
-#       （先提供商、再该组模型；「手动输入」永远是菜单里的一行）；框架**调不到** ⇒ 提示带
-#       原因后手输，框架说**没有** ⇒ 另一句 —— 两种都不造假默认（见「模型一问」段）。
-#
-# 凭据门 · Credential gate（D10）
-#   装完检测 `shared.env` 里**该 profile 声明的键名**（`profile.yaml` 的
-#   `model.api_key_env`，键名从框架问出来、不在 bash 里另抄）是否有值：
-#     空 ⇒ 单元照落盘但**不 enable**（否则网关缺 key 反复退避重启），并打印启用命令；
-#     非空 ⇒ 照常 enable；显式 `--no-enable` 仍保留为覆盖开关。
-#
-# 可选组件 · 牧笛（A2A 消息总线）· Optional component: Flute
-#   框架**不内置**牧笛：服务端在**另一个仓库**（`shepherd-io/shepherd-flute`），本安装器
-#   对它的全部动作 = **委派** —— `curl -fsSL "$SHEPHERD_FLUTE_INSTALL_URL" | bash`。
-#   这里不实现它的安装逻辑、也不解析它的参数（否则就是第二份真相）。
-#     · 问：九阶段跑完（收尾）之后问一句「是否安装牧笛？」，**默认 N**（明确同意才装）；
-#       走**同一条 fd 3 通道**（见上「零参数范式」），不新造输入通道。
-#       `--with-flute` / `--skip-flute` = 对同一问的直答（与向导作答**等价**，同一个
-#       开关变量，不是两套逻辑）。
-#     · 非交互（无 /dev/tty 且没有显式给的 fd 3）⇒ **不提问、不阻塞、不失败**：打印
-#       一行含安装命令的指引后继续（退出码与不问时逐字相同）。
-#     · **失败隔离**（硬要求）：牧笛装不成**不得**让框架安装失败 —— 退避退出码与输出
-#       独立，并给出**一句可重试的命令**。
-#     · 单独委派入口：`bash <检出>/scripts/install.sh flute`（与收尾那条路径同一份
-#       实现）—— 「装完再装」「失败重试」与测试都用它；恒 exit 0。
-#
-# CLI 入口 · CLI entry（`~/.local/bin/shepherd`）
-#   为什么要有这一段：牧笛有全局 `flute`、Hermes 有 `hermes`，而框架的 CLI 只躺在
-#   `<落点>/.venv/bin/shepherd` 里 —— 装完只有敲绝对路径才用得上，与另两处**不对称**。
-#   收尾时把它补进用户的 `~/.local/bin`，装完 `command -v shepherd` 就解析得到。
-#   三条纪律（与「不做第二份真相」同源，判据见 tests/test_install_link.py）：
-#     · **幂等**：`ln -sfn`（重复跑只重指，不留第二份）；
-#     · **绝不接管用户文件**：目标已存在且**不是本安装器的软链** ⇒ **只告警、不覆盖**；
-#     · `~/.local/bin` 不在 `$PATH` ⇒ **明说**（该加什么、加到哪），**不擅自改 shell rc**。
-#   落点 = 解析出的 `$HOME/.local/bin`（与单元目录同款口径：**可重定向** —— 否则无法在
-#   隔离环境验证；不是「拿会话 `$HOME` 猜登录 home」）。`--no-link` 跳过整段（其余照旧）；
-#   子命令 `bash <检出>/scripts/install.sh link` 是**单独建链入口**（重跑 / 测试都用它）。
-#   `shepherd-body` **不**一并建链：它是框架 SOUL 执行体入口，正常调用路径是 systemd
-#   单元 + `deploy/systemd/shepherd-body-launch`（启动器自己解析解释器，**从不依赖 PATH**），
-#   它的部署也刻意不在本安装器内 —— 多一个未文档化的全局名只有坏处。
-#
-# 身份与落点守卫 · Identity ↔ landing guard（`--allow-foreign-home`）
-#   本安装器是**用户级**（免 sudo）：一切落点从 `$HOME` 推、单元进 `systemctl --user`
-#   的用户管理器 ⇒ 以谁的身份跑就装到谁家。两种「身份 ≠ 落点」的错位会**静默**发生：
-#     · `sudo` / root（HOME=/root）⇒ 落到 /root/… ，服务挂到 root 的用户管理器
-#       （登录用户侧看不到、通常没开 linger ⇒ 注销即停）；
-#     · CI / worker 把 `$HOME` 指到别处 ⇒ 落到那个 `$HOME`。
-#   守卫在**任何落盘之前**跑一次，判据以**登录 home**（passwd；**不读会话 `$HOME`**）为参照：
-#     · root 身份（`id -u` = 0）⇒ **拒绝**（exit 2，零落盘）—— 不静默提权、也不静默降权；
-#     · `$HOME` != 登录 home ⇒ **告警后继续**（默认语义不变：落点仍按 `$HOME`）；
-#     · 判不出登录 home ⇒ 不猜、不告警；
-#     · `--allow-foreign-home` ⇒ 静默放行（CI / 容器 / 确实要装到别处）。
-#   两种错位都附**可复制**的修正命令（以正确身份重跑那一行）。doctor 用同一份判据只读报
-#   一行（`A7 身份与落点`，WARN 级）—— 语义与牧笛仓对齐，实现各自独立。
-#
-# 自取工具链 · Self-bootstrapped toolchain（免 sudo；方式照 Hermes 方案）
-#   安装器**自给自足**：唯一硬前提 = `git` + 出网（见 README「前置依赖」）。uv 与 Python
-#   都由它取到**用户级**目录，不要求用户预装 uv / python3-venv：
-#     · uv     —— 按本机 <os>-<arch> 取 pinned 官方 release 产物（`UV_PIN_VERSION`），
-#                 落地前**一律 SHA256 校验**（摘要现取自官方 release ⇒ 见 UV_PIN_SHA256）
-#     · Python —— 交给 uv 托管（`uv python install`），显式钉 major.minor（`PY_PIN`），
-#                 与 pyproject 的 requires-python 窗口对齐
-#   两条兜底：机器上已有 uv ⇒ 直接复用（不重复下载）；uv 完全不可得 ⇒ `python3 -m venv`
-#   （依赖 ensurepip = python3-venv 包）。机器**有** python3 只是「可复用」，不是前提。
-#
-# 环境变量
-#   HOME / SHEPHERD_HOME      路径重定向（SHEPHERD_HOME 默认 $HOME/.shepherd）
-#   SHEPHERD_REPO_URL         仓库来源（等价 --repo-url）
-#   SHEPHERD_UV_URL           自取 uv 的下载地址（可给**本地路径 / file://**，离线与测试用）
-#   SHEPHERD_UV_SHA256        该下载物的期望 SHA256（默认取 pin 表）。给了 SHEPHERD_UV_URL
-#                             且产物与官方 release 不一致时必须同时给，否则校验必然失败
-#                             —— 这是「离线自备产物」的口径，不是放宽校验。
-#   SHEPHERD_UV_MIRROR        镜像基址：主源网络不可达时改用
-#                             `<MIRROR>/<sha256>/uv-<版本>-<target>.tar.gz`（内容寻址）
-#   SHEPHERD_INSTALL_VERBOSE  1 = 不折叠子进程输出（CI / 排障）
-#   SHEPHERD_FLUTE_INSTALL_URL 牧笛引导件地址（默认见 FLUTE_INSTALL_URL_DEFAULT）；
-#                             可给本地路径 / file:// ⇒ 测试与内网打桩
-#
-# 退出码: 0 = 成功（doctor：无 FAIL）; 1 = 安装失败 / doctor 有 FAIL;
-#         2 = 用法/环境错误（含非交互缺 --model、向导输入非法 ——
-#         非交互路径**在任何落盘之前**退出 ⇒ 一个目录/文件都不产生；
-#         交互路径的「身份 / 模型」两问在 config 之后，其用法错误最迟在
-#         **建身份之前**响亮失败 ⇒ 不产生半个 profile）
+# 为什么头要短：`curl … | bash` 是**边下载边执行** —— 头越长，首屏空白越久。
 set -uo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
 SCRIPT_REPO="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# ── 首屏 banner · First-screen banner ─────────────────────────────────
+# 必须是**第一条输出**（`curl … | bash` 边下边执行，提问前那段是纯传输等待 ⇒ 别让人
+# 以为卡死）。走 **stderr**：stdout 是阶段进度与「向导结果」的输出面，不掺装饰。
+printf '🐑 Shepherd 安装器 · 正在读取安装脚本（随后会先问安装目录）…\n' >&2
 
 # ── 默认值 ────────────────────────────────────────────────────────────
 INSTALL_DIR=""
@@ -260,8 +82,13 @@ UV_PIN_VERSION="0.12.3"
 #: pyproject 的 requires-python 窗口（>=3.11,<3.15）之内。
 PY_PIN="3.14"
 
-# help = 脚本头部那段连续注释（`#` 开头），从第 2 行到第一行非注释为止。
-usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
+# help = 文件末段 `# >>> HELP` / `# <<< HELP` 之间的注释块（`--help` 正文的**单一出处**）。
+# 为什么不从头注释抽：头必须**短**（见脚本头「为什么头要短」），而 `--help` 正文很长
+# ⇒ 正文放到文件末段，头只留摘要；抽取按标记 ⇒ 正文放哪里都不影响「首屏多黑」，
+# `--help` 输出仍逐字不变（golden diff 为空）。
+usage() {
+  awk '/^# >>> HELP$/ { on = 1; next } /^# <<< HELP$/ { exit } on { sub(/^# ?/, ""); print }' "$0"
+}
 
 # 原始参数快照（**参数解析之前**）：守卫 / doctor 的「以正确身份重跑」提示按它重建一条
 # **可复制**的命令（`replay_install_cmd`）—— 提示里既有人话，也有一行能直接敲的命令。
@@ -2739,3 +2566,200 @@ if [ "$rc" -ne 0 ]; then
   exit "$rc"
 fi
 exit 0
+
+# >>> HELP
+# install.sh — Shepherd 一键安装（九阶段）
+#
+# 目标：把「取代码 → 建解释器 → 装依赖 → 建配置骨架 → 建身份 → 生成并安装网关服务
+#       → 验收 → 落完成标记」压成一条命令，且**可重复跑**（幂等只补差）。
+#
+# 设计依据（本层的每一处判断都能在下面的条款里找到出处）：
+#   docs/design/configuration.md §7.1 创建 / §7.2 启动（服务定义由生成器产出）
+#   / §7.4 路径钉死 / §7.5 启动自检
+#
+# ── 阶段顺序（九阶段，固定）─────────────────────────────────────────────
+#   prerequisites → repository → venv → python-deps → config → profile
+#                 → service → verify → complete
+#
+# ── 三条不可让步的原则 ────────────────────────────────────────────────
+#   1) 单一完成路径：收尾（渲染并安装 unit + 落完成标记）是**同一个可单独调用的入口**
+#      —— 即 `python -m shepherd.deploy.service_unit finalize`。安装器只调它，
+#      不在这里自己拼 unit 文本、也不自己拼标记 JSON。
+#   2) 幂等：已存在的检出 / 配置 / profile **不重建**；`shared.env` 已存在**不覆盖**；
+#      用户改过的 unit **不覆盖**（要改走生成器的显式 `--force`）。
+#   3) 在正确的层失败：配置类错误（profile 不存在 / 解释器没 editable 装本仓 /
+#      缺环境文件）**立刻非零退出并说清**，不进退避重试；只有网络类才重试。
+#
+# ── 安全红线 ──────────────────────────────────────────────────────────
+#   · 只写**键名**占位，永不写凭据值；生成的 env 文件权限 600
+#   · 绝不出现在既有工作区上丢弃改动的 git 操作（无 clean / stash / restore，
+#     也不对既有检出强制切换版本）
+#   · 不碰数据：不删 $SHEPHERD_HOME 下任何库 / 记忆 / 会话
+#   · 可重定向：HOME / SHEPHERD_HOME / --unit-dir / --dir 全部可重定向
+#     （否则无法在隔离环境验证，也无法部署到非 ~ 场景）
+#   · 日志 $SHEPHERD_HOME/logs/install.log 落盘后整体过一遍脱敏
+#
+# 用法 · Usage
+#   bash scripts/install.sh                            # 零参数：有终端 ⇒ 进交互向导
+#                                                      #   （安装目录在取代码前问；身份/模型在 config 之后问）
+#   bash scripts/install.sh --admin --model <模型> [--dir <落点>]          # 管理员实例
+#   bash scripts/install.sh --profile <id> --model <模型> [--dir <落点>]   # 普通实例
+#   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
+#   bash scripts/install.sh link [--dir <落点>]                            # 单独建 CLI 入口软链（重跑/测试）
+#
+# 选项
+#   --dir DIR         安装目录（检出落点；默认 $HOME/.shepherd/shepherd-flow）
+#   --profile ID      实例身份（未给时的默认值见下「身份默认值」）
+#   --name NAME       显示名（未给时：取到框架默认身份 ⇒ 牧羊人；其余 ⇒ 同 --profile）
+#   --model MODEL     默认模型（建身份时必填；--skip-profile 可省）
+#   --repo-url URL    仓库来源（默认 $SHEPHERD_REPO_URL；都没有则用本脚本所在检出）
+#   --commit SHA      锁定到某个提交（对齐「今天装的和昨天装的行为一致」）
+#   --unit-dir DIR    unit 落盘目录（测试用；默认 $HOME/.config/systemd/user）
+#   --admin           把该实例建成**管理员**：写 profile.yaml 顶层
+#                     `role: platform-admin`（缺才写，已声明一个字不动）。
+#                     单元名随之派生为 shepherd-listener.service —— 管理员一眼可辨。
+#                     同时它是「框架默认身份」的开关（见下）。与 --skip-profile
+#                     互斥（不建身份就无处声明角色）⇒ exit 2。
+#   --skip-profile    只装框架，不建身份（同时跳过 service 阶段）
+#   --skip-flute      装完**不**问、不装牧笛（= 在向导里答「否」，也是非交互的默认行为）
+#   --with-flute      装完**委派**牧笛安装（= 在向导里答「是」）；与 --skip-flute 互斥（exit 2）
+#   --no-link         跳过 CLI 入口建链（~/.local/bin/shepherd → <落点>/.venv/bin/shepherd）
+#   --allow-foreign-home
+#                     放行「身份与落点」守卫：`$HOME` 与登录 home 不一致时**静默**继续
+#                     （CI / 容器 / 确实要装到别处）。默认：不一致 ⇒ 打印显著告警后继续
+#                     （落点仍按 `$HOME`，不自动改写）；root 身份（`id -u` = 0）⇒ **拒绝**
+#                     （exit 2，零落盘）—— 见下「身份与落点守卫」段。
+#   --no-enable       不执行 systemctl --user enable --now（只落 unit）
+#   --dry-run         只说明会做什么，不落盘
+#   -h | --help
+#
+# 身份默认值 · Identity defaults（**不立第三态**；显式给的一律尊重、绝不覆盖）
+#   框架自带一个**默认管理员智能体身份**：profile id `muyangren`、可读名 `牧羊人`
+#   —— 单一真源在代码（`src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID`），
+#   本脚本的默认值靠行为断言与之钉死（tests/test_install_identity.py）。名字本身
+#   不赋权：`role: platform-admin` 仍必须由 --admin 显式声明。
+#     · --admin 且未给 --profile ⇒ profile = 框架默认身份的 id
+#     · 未给 --name ⇒ 身份取的是框架默认时 name = 牧羊人；其余 ⇒ name = --profile
+#     · 不带 --admin 又未给 --profile ⇒ 用法错误 **exit 2** —— 框架默认身份属管理员，
+#       普通实例的身份是「这台部署特有」的，必须显式声明（消掉中间的 `default` 态）
+#     · --skip-profile 不建身份 ⇒ 上述默认值不适用
+#
+# 单元名 · Unit name（**由角色派生**，单一真源，不另设参数）
+#   role=platform-admin ⇒ shepherd-listener.service；其余 ⇒ shepherd-<profile>.service
+#   bash 不自己拼名字 —— 一律向生成器 `service_unit resolve` 取（否则就是第二份真相）。
+#
+# 自检 · doctor（D11–D15；只读，不修）
+#   `bash <检出>/scripts/install.sh doctor`（离线可用）；
+#   机器上什么都没有时：`curl -fsSL https://shepherd-flow.io/install.sh | bash -s -- doctor`
+#   （引导文件把当前 main 取成临时检出再执行安装器 ⇒ doctor 看到的仍是「一个真检出」）。
+#   为什么是安装器的子命令：智能体起不来时它**必须还能跑** ⇒ 不依赖网关进程、不 import 网关。
+#   检查分层（按「起不来」的真实因果排序）：
+#     A 环境 → B 检出与运行环境 → C 身份与配置 → D 服务 → E 日志特征
+#                    → F 数据面 → G 出站可达性 → H 框架校验（能委托的都委托）
+#   输出：一行一检查 `[OK]/[WARN]/[FAIL] <检查项> — <结论>`；非 OK 的行附**一条**修复
+#   命令（**不自动修**）。退出码：无 FAIL ⇒ 0；有 FAIL ⇒ 1。
+#   只读：不改任何文件、不落任何值（env 只报「空 / 非空」，绝不打印值）；DB 用只读
+#   URI + 2s 超时（照 Hermes doctor：短超时让 doctor 在写者持锁时也能秒回）。
+#   doctor 的落点默认 = **脚本自己所在的检出**（跑的就是它）；--profile 未给时取
+#   SHEPHERD_PROFILE，再回落到框架默认身份。
+#
+# 零参数范式 · Zero-parameter wizard（D5–D8；对齐 Hermes 的交互取向）
+#   什么都不带、且有终端 ⇒ 进**三问向导**（安装目录 / 身份 / 模型），全部回车即用默认值；
+#   向导只负责把参数问出来，产出直接喂给同一条九阶段流程 —— 等价于显式
+#   `--admin --model … --dir …`，两套入口不分叉。
+#   三问**分两处问**（同一份产出，不是两条流程）：
+#     · 问「安装目录」在九阶段**之前** —— 它是 repository 阶段的输入（`INSTALL_DIR`
+#       要在取代码前落定），不能跟着后移；
+#     · 问「身份」「模型」在 `config` 之后、`profile` 之前 —— 那一刻框架才装好：
+#       候选模型要向**装好的解释器**（落点 venv）问，实例配置也才存在。
+#     · 交互**读 fd 3**（默认 `exec 3</dev/tty`），**绝不读 stdin** —— `curl … | bash`
+#       时 stdin 就是脚本本身。调用方若已显式打开 fd 3（`3< answers.txt`）则只读它，
+#       这就是把「整条向导」做成可测试的缝（测试不需要 pty）；两处提问**共用**这条缝。
+#     · 无 /dev/tty（CI / 容器）⇒ **不失败、不挂起**：跳过向导，随后由「身份默认值」
+#       块给出 exit 2 / 或按显式参数继续。该收口在非交互路径上**就地**发生在九阶段
+#       之前（用法错误零落盘）—— 不先白跑完取代码 / 建 venv / 装依赖再报「缺 --model」。
+#     · 向导**不收集凭据值**（脚本只写键名，值由人在目标机注入）。
+#     · 模型候选**只从框架侧问**（预设名单 `providers/model_catalog.py` + 实例配置声明的
+#       models / fallback / default）—— bash 里不写死任何模型名。候选做成**两级选项菜单**
+#       （先提供商、再该组模型；「手动输入」永远是菜单里的一行）；框架**调不到** ⇒ 提示带
+#       原因后手输，框架说**没有** ⇒ 另一句 —— 两种都不造假默认（见「模型一问」段）。
+#
+# 凭据门 · Credential gate（D10）
+#   装完检测 `shared.env` 里**该 profile 声明的键名**（`profile.yaml` 的
+#   `model.api_key_env`，键名从框架问出来、不在 bash 里另抄）是否有值：
+#     空 ⇒ 单元照落盘但**不 enable**（否则网关缺 key 反复退避重启），并打印启用命令；
+#     非空 ⇒ 照常 enable；显式 `--no-enable` 仍保留为覆盖开关。
+#
+# 可选组件 · 牧笛（A2A 消息总线）· Optional component: Flute
+#   框架**不内置**牧笛：服务端在**另一个仓库**（`shepherd-io/shepherd-flute`），本安装器
+#   对它的全部动作 = **委派** —— `curl -fsSL "$SHEPHERD_FLUTE_INSTALL_URL" | bash`。
+#   这里不实现它的安装逻辑、也不解析它的参数（否则就是第二份真相）。
+#     · 问：九阶段跑完（收尾）之后问一句「是否安装牧笛？」，**默认 N**（明确同意才装）；
+#       走**同一条 fd 3 通道**（见上「零参数范式」），不新造输入通道。
+#       `--with-flute` / `--skip-flute` = 对同一问的直答（与向导作答**等价**，同一个
+#       开关变量，不是两套逻辑）。
+#     · 非交互（无 /dev/tty 且没有显式给的 fd 3）⇒ **不提问、不阻塞、不失败**：打印
+#       一行含安装命令的指引后继续（退出码与不问时逐字相同）。
+#     · **失败隔离**（硬要求）：牧笛装不成**不得**让框架安装失败 —— 退避退出码与输出
+#       独立，并给出**一句可重试的命令**。
+#     · 单独委派入口：`bash <检出>/scripts/install.sh flute`（与收尾那条路径同一份
+#       实现）—— 「装完再装」「失败重试」与测试都用它；恒 exit 0。
+#
+# CLI 入口 · CLI entry（`~/.local/bin/shepherd`）
+#   为什么要有这一段：牧笛有全局 `flute`、Hermes 有 `hermes`，而框架的 CLI 只躺在
+#   `<落点>/.venv/bin/shepherd` 里 —— 装完只有敲绝对路径才用得上，与另两处**不对称**。
+#   收尾时把它补进用户的 `~/.local/bin`，装完 `command -v shepherd` 就解析得到。
+#   三条纪律（与「不做第二份真相」同源，判据见 tests/test_install_link.py）：
+#     · **幂等**：`ln -sfn`（重复跑只重指，不留第二份）；
+#     · **绝不接管用户文件**：目标已存在且**不是本安装器的软链** ⇒ **只告警、不覆盖**；
+#     · `~/.local/bin` 不在 `$PATH` ⇒ **明说**（该加什么、加到哪），**不擅自改 shell rc**。
+#   落点 = 解析出的 `$HOME/.local/bin`（与单元目录同款口径：**可重定向** —— 否则无法在
+#   隔离环境验证；不是「拿会话 `$HOME` 猜登录 home」）。`--no-link` 跳过整段（其余照旧）；
+#   子命令 `bash <检出>/scripts/install.sh link` 是**单独建链入口**（重跑 / 测试都用它）。
+#   `shepherd-body` **不**一并建链：它是框架 SOUL 执行体入口，正常调用路径是 systemd
+#   单元 + `deploy/systemd/shepherd-body-launch`（启动器自己解析解释器，**从不依赖 PATH**），
+#   它的部署也刻意不在本安装器内 —— 多一个未文档化的全局名只有坏处。
+#
+# 身份与落点守卫 · Identity ↔ landing guard（`--allow-foreign-home`）
+#   本安装器是**用户级**（免 sudo）：一切落点从 `$HOME` 推、单元进 `systemctl --user`
+#   的用户管理器 ⇒ 以谁的身份跑就装到谁家。两种「身份 ≠ 落点」的错位会**静默**发生：
+#     · `sudo` / root（HOME=/root）⇒ 落到 /root/… ，服务挂到 root 的用户管理器
+#       （登录用户侧看不到、通常没开 linger ⇒ 注销即停）；
+#     · CI / worker 把 `$HOME` 指到别处 ⇒ 落到那个 `$HOME`。
+#   守卫在**任何落盘之前**跑一次，判据以**登录 home**（passwd；**不读会话 `$HOME`**）为参照：
+#     · root 身份（`id -u` = 0）⇒ **拒绝**（exit 2，零落盘）—— 不静默提权、也不静默降权；
+#     · `$HOME` != 登录 home ⇒ **告警后继续**（默认语义不变：落点仍按 `$HOME`）；
+#     · 判不出登录 home ⇒ 不猜、不告警；
+#     · `--allow-foreign-home` ⇒ 静默放行（CI / 容器 / 确实要装到别处）。
+#   两种错位都附**可复制**的修正命令（以正确身份重跑那一行）。doctor 用同一份判据只读报
+#   一行（`A7 身份与落点`，WARN 级）—— 语义与牧笛仓对齐，实现各自独立。
+#
+# 自取工具链 · Self-bootstrapped toolchain（免 sudo；方式照 Hermes 方案）
+#   安装器**自给自足**：唯一硬前提 = `git` + 出网（见 README「前置依赖」）。uv 与 Python
+#   都由它取到**用户级**目录，不要求用户预装 uv / python3-venv：
+#     · uv     —— 按本机 <os>-<arch> 取 pinned 官方 release 产物（`UV_PIN_VERSION`），
+#                 落地前**一律 SHA256 校验**（摘要现取自官方 release ⇒ 见 UV_PIN_SHA256）
+#     · Python —— 交给 uv 托管（`uv python install`），显式钉 major.minor（`PY_PIN`），
+#                 与 pyproject 的 requires-python 窗口对齐
+#   两条兜底：机器上已有 uv ⇒ 直接复用（不重复下载）；uv 完全不可得 ⇒ `python3 -m venv`
+#   （依赖 ensurepip = python3-venv 包）。机器**有** python3 只是「可复用」，不是前提。
+#
+# 环境变量
+#   HOME / SHEPHERD_HOME      路径重定向（SHEPHERD_HOME 默认 $HOME/.shepherd）
+#   SHEPHERD_REPO_URL         仓库来源（等价 --repo-url）
+#   SHEPHERD_UV_URL           自取 uv 的下载地址（可给**本地路径 / file://**，离线与测试用）
+#   SHEPHERD_UV_SHA256        该下载物的期望 SHA256（默认取 pin 表）。给了 SHEPHERD_UV_URL
+#                             且产物与官方 release 不一致时必须同时给，否则校验必然失败
+#                             —— 这是「离线自备产物」的口径，不是放宽校验。
+#   SHEPHERD_UV_MIRROR        镜像基址：主源网络不可达时改用
+#                             `<MIRROR>/<sha256>/uv-<版本>-<target>.tar.gz`（内容寻址）
+#   SHEPHERD_INSTALL_VERBOSE  1 = 不折叠子进程输出（CI / 排障）
+#   SHEPHERD_FLUTE_INSTALL_URL 牧笛引导件地址（默认见 FLUTE_INSTALL_URL_DEFAULT）；
+#                             可给本地路径 / file:// ⇒ 测试与内网打桩
+#
+# 退出码: 0 = 成功（doctor：无 FAIL）; 1 = 安装失败 / doctor 有 FAIL;
+#         2 = 用法/环境错误（含非交互缺 --model、向导输入非法 ——
+#         非交互路径**在任何落盘之前**退出 ⇒ 一个目录/文件都不产生；
+#         交互路径的「身份 / 模型」两问在 config 之后，其用法错误最迟在
+#         **建身份之前**响亮失败 ⇒ 不产生半个 profile）
+# <<< HELP
