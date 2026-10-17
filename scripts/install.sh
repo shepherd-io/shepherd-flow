@@ -200,8 +200,8 @@ SCRIPT_REPO="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 # ── 默认值 ────────────────────────────────────────────────────────────
 INSTALL_DIR=""
-# 实例身份：**不设内置默认**（旧默认 `default` 是与框架默认身份 muyangren 不一致的
-# 第三态，已消除）。未显式给出时按 --admin 分流，见下方「身份默认值」。
+# 实例身份：**不设内置默认**（旧默认 `default` 是与框架默认身份 muyangren 不一致的第三态，
+# 已消除）。未显式给出时按 --admin 分流，见下方「身份默认值」。
 PROFILE=""
 NAME=""
 MODEL=""
@@ -238,263 +238,27 @@ LINK_ONLY=0
 #: 不一致时静默继续；root 身份也不再拒绝）。见「身份与落点守卫」段。
 ALLOW_FOREIGN_HOME=0
 
-# 框架默认身份 · Framework default identity —— **不是**本实例专有命名，属框架公开约定：
-#   profile id 与 `src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID` 对齐
-#   （单一真源在 Python 侧；一致性**不靠人肉同步**，靠 tests/test_install_identity.py
-#   的行为断言钉住 —— Python 那侧改默认值，该用例必然跟着炸）；
-#   可读名 `牧羊人`（`src/shepherd/flute_target.py` 文档示例里的对端可读名）在 Python
-#   侧**无常量**，故不为此新增常量（属另一议题），此处只加注释指回该处。
+# 框架默认身份 · Framework default identity —— 属框架公开约定（非本实例专有命名）：
+# profile id 与 `src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID` 对齐（单一真源在
+# Python 侧，一致性靠 tests/test_install_identity.py 的行为断言钉住）；可读名 `牧羊人`
+# 在 Python 侧无常量（见 `src/shepherd/flute_target.py` 示例），故不为此新增常量。
 FRAMEWORK_DEFAULT_PROFILE="muyangren"
 FRAMEWORK_DEFAULT_NAME="牧羊人"
 
-# 可选组件 · 牧笛引导件地址（**常量默认**（分发点）+ `SHEPHERD_FLUTE_INSTALL_URL` 覆盖）：
-#   单一真源 —— 只在**本处**出现一次；打印的「可重试命令」、执行、doctor 的修复提示
-#   都从 `flute_install_url()` 取，不另抄一份字面量。
-#   为什么默认值 + 可覆盖：牧笛仓与框架仓各自上线，未上线期间 / 内网 / 测试都要能打桩
-#   （测试给 `file://…/stub.sh` ⇒ 无需网络即可验收整条委派与失败隔离）。
+# 可选组件 · 牧笛引导件地址（常量默认 + `SHEPHERD_FLUTE_INSTALL_URL` 覆盖）：单一真源 ——
+# 打印的「可重试命令」/ 执行 / doctor 修复提示都从 `flute_install_url()` 取，不另抄字面量。
+# 可覆盖是为两仓各自上线：未上线期间 / 内网 / 测试都要能打桩（`file://…/stub.sh`）。
 FLUTE_INSTALL_URL_DEFAULT="https://shepherd-flow.io/flute/install.sh"
 #: 提问的默认答案 = N（明确同意才装）
 FLUTE_QUESTION_DEFAULT="N"
 
-# ══ 自取工具链 · Self-bootstrapped toolchain ═════════════════════════════════
-# 单一真源：uv 的版本 / URL / SHA256 与 Python 的 pin **只在本块出现**；各处引用这些
-# 变量，不另抄一份（第二份真相 = 将来换版本时漏改一处）。
-#
-# ⚠️ UV_PIN_SHA256 是**现取真值**：从官方 release 下载后用 `sha256sum` 现算写死，不是
-#    占位、不是估计。换版本时必须连同 URL 一起换（两者来自同一次下载）。
+# 自取工具链的 pin · Toolchain pins —— 单一真源：uv 版本 / URL / SHA256 与 Python 的 pin
+# 只在这里出现一次（第二份真相 = 换版本时漏改一处）。放**默认值段**而非工具链段：doctor
+# 早于工具链段就要报 pin 版本（`A2` / `A5` 结论行带版本号），且 SHA256 是现取真值（非估计）。
 UV_PIN_VERSION="0.12.3"
 #: Python 只钉 major.minor（补丁号由 uv 下载侧决定，不写死 3.14.x）。3.14 落在
 #: pyproject 的 requires-python 窗口（>=3.11,<3.15）之内。
 PY_PIN="3.14"
-
-# 本机 → pin 表的 target 键（`<os>-<arch>`，Linux 另分 glibc / musl）。
-# 不支持的平台 ⇒ 返回 1（调用方**明说**，不许静默降级成别的产物）。
-uv_bootstrap_target() {
-  local _os="" _arch="" _libc=""
-  case "$(uname -s)" in
-    Linux)  _os="linux" ;;
-    Darwin) _os="darwin" ;;
-    *) return 1 ;;
-  esac
-  case "$(uname -m)" in
-    x86_64|amd64)   _arch="x86_64" ;;
-    aarch64|arm64)  _arch="aarch64" ;;
-    *) return 1 ;;
-  esac
-  if [ "$_os" = "darwin" ]; then
-    printf 'darwin-%s\n' "$_arch"
-    return 0
-  fi
-  # Linux 分 glibc / musl 两种产物。判据照 Hermes：先看 `ldd --version` 自报，
-  # 再落到 musl 的动态加载器文件是否存在（两者都指向 musl 才选 musl）。
-  _libc="$(ldd --version 2>&1 || true)"
-  case "$_libc" in
-    *musl*) printf 'linux-%s-musl\n' "$_arch"; return 0 ;;
-  esac
-  if compgen -G '/lib/ld-musl-*.so.1' >/dev/null 2>&1; then
-    printf 'linux-%s-musl\n' "$_arch"
-    return 0
-  fi
-  printf 'linux-%s\n' "$_arch"
-}
-
-# 填 UV_PIN_URL / UV_PIN_SHA256（按 target 键）。未知 target ⇒ 返回 1。
-# SHA256 现取自官方 release（astral-sh/uv <version> 的发布产物，2026-10-08 现算）。
-uv_pin_for_target() {
-  UV_PIN_URL=""
-  UV_PIN_SHA256=""
-  local _file=""
-  case "$1" in
-    linux-x86_64)
-      _file="uv-x86_64-unknown-linux-gnu.tar.gz"
-      UV_PIN_SHA256="600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101" ;;
-    linux-aarch64)
-      _file="uv-aarch64-unknown-linux-gnu.tar.gz"
-      UV_PIN_SHA256="bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2" ;;
-    linux-x86_64-musl)
-      _file="uv-x86_64-unknown-linux-musl.tar.gz"
-      UV_PIN_SHA256="0643b9fb8c9fb27458e709ce6ff939695013c41975ff7b02d3f3b138d8d4bdb3" ;;
-    linux-aarch64-musl)
-      _file="uv-aarch64-unknown-linux-musl.tar.gz"
-      UV_PIN_SHA256="fa513fca1eb2913334c944fe9adbdd410274a1cbe8dd05d03699a9eb85311d4e" ;;
-    darwin-x86_64)
-      _file="uv-x86_64-apple-darwin.tar.gz"
-      UV_PIN_SHA256="4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b" ;;
-    darwin-aarch64)
-      _file="uv-aarch64-apple-darwin.tar.gz"
-      UV_PIN_SHA256="546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843" ;;
-    *) return 1 ;;
-  esac
-  UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/$UV_PIN_VERSION/$_file"
-  return 0
-}
-
-# 自取**是否可行**（不真下载，只判静态条件）：本平台在 pin 表内 + 有下载工具。
-# doctor 的 A5/A6 与第 1 步的前提检查**共用**这一条，口径不许漂移。
-uv_self_fetch_available() {
-  uv_bootstrap_target >/dev/null 2>&1 || return 1
-  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || return 1
-  return 0
-}
-
-# 自取失败的四类文案（下载 / 校验 / 解包 / 不可执行）—— 四者**可辨**，
-# 不把底层工具的输出直接抛给用户。
-uv_fail() { printf '⛔ 自取 uv 失败：%s\n' "$1" >&2; }
-
-# 一次下载（curl 优先，wget 兜底）。<url> 可为 http(s) / file:// / **本地路径**。
-# 本地路径（不带 scheme）先归一到 file://<绝对路径>：curl 收到裸路径会当 URL 解析并报
-# `(3) URL rejected: No host part in the URL`（离线 / 内网自备产物正是这种给法）。
-uv_fetch() {  # <url> <out>
-  local _u="$1"
-  case "$_u" in
-    *://*) : ;;
-    *) _u="file://$(readlink -f -- "$_u" 2>/dev/null || printf '%s' "$_u")" ;;
-  esac
-  if command -v curl >/dev/null 2>&1; then
-    curl -LsSf "$_u" -o "$2"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$2" "$_u"
-  else
-    return 127
-  fi
-}
-
-uv_sha256() {  # <file> → 摘要（无工具 ⇒ 空）
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" 2>/dev/null | cut -d' ' -f1
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1
-  fi
-}
-
-# 自取 pinned uv（免 sudo）。落点：$SHEPHERD_HOME/tools/uv-<版本>-<target>/uv。
-#   ① 机器上已有 uv（PATH）⇒ 直接复用（本框架尊重既有的 uv，不重复下载）；
-#   ② 否则取官网 pinned 产物 → **SHA256 校验** → 解包 → 装进私有 store → 试跑验证。
-# 成功后被调用方通过 $UV_CMD 使用；失败返回 1 并已打印**分因**文案。
-UV_CMD=""
-ensure_uv() {
-  [ -n "$UV_CMD" ] && return 0
-  if command -v uv >/dev/null 2>&1; then
-    UV_CMD="$(command -v uv)"
-    printf '   ℹ️  复用本机 uv: %s（%s）\n' "$UV_CMD" "$("$UV_CMD" --version 2>/dev/null | head -n 1)"
-    return 0
-  fi
-
-  local _target="" _store="" _entry="" _tmp="" _primary="" _mirror="" _expect=""
-  local _from="" _digest="" _unpacked=""
-  if ! _target="$(uv_bootstrap_target)"; then
-    uv_fail "本平台（$(uname -s) $(uname -m)）没有对应的 pinned 产物 —— 请自行安装 uv 后重跑：curl -LsSf https://astral.sh/uv/install.sh | sh"
-    return 1
-  fi
-  if ! uv_pin_for_target "$_target"; then
-    uv_fail "pin 表里没有 $_target 的产物 —— 请自行安装 uv 后重跑：curl -LsSf https://astral.sh/uv/install.sh | sh"
-    return 1
-  fi
-
-  _store="$SHEPHERD_HOME/tools"
-  _entry="$_store/uv-$UV_PIN_VERSION-$_target"
-  UV_CMD="$_entry/uv"
-  # 既有产物坏了（存在但跑不起来）⇒ 清掉重取（幂等只补差，不留坏产物）
-  if [ -x "$UV_CMD" ] && ! "$UV_CMD" --version >/dev/null 2>&1; then
-    rm -rf "$_entry"
-  fi
-  if [ ! -x "$UV_CMD" ]; then
-    _expect="$UV_PIN_SHA256"
-    [ -n "${SHEPHERD_UV_SHA256:-}" ] && _expect="$SHEPHERD_UV_SHA256"
-    _primary="${SHEPHERD_UV_URL:-$UV_PIN_URL}"
-    _mirror=""
-    # 镜像只在**没显式给来源**时兜底（显式给了 URL 就尊重它，不再猜第二个地址）
-    if [ -z "${SHEPHERD_UV_URL:-}" ] && [ -n "${SHEPHERD_UV_MIRROR:-}" ]; then
-      _mirror="${SHEPHERD_UV_MIRROR%/}/$_expect/uv-$UV_PIN_VERSION-$_target.tar.gz"
-    fi
-    _tmp="$(mktemp -d 2>/dev/null || printf '%s/shepherd-uv-bootstrap.%s' "${TMPDIR:-/tmp}" "$$")"
-    mkdir -p "$_tmp"
-
-    if uv_fetch "$_primary" "$_tmp/uv.tar.gz"; then
-      _from="$_primary"
-    elif [ -n "$_mirror" ] && uv_fetch "$_mirror" "$_tmp/uv.tar.gz"; then
-      _from="$_mirror"
-    else
-      rm -rf "$_tmp"
-      uv_fail "下载失败：$_primary 取不下来（网络不可达 / 地址错误）${_mirror:+，镜像 $_mirror 同样失败}"
-      return 1
-    fi
-
-    _digest="$(uv_sha256 "$_tmp/uv.tar.gz")"
-    if [ -z "$_digest" ]; then
-      rm -rf "$_tmp"
-      uv_fail "校验失败：本机既无 sha256sum 也无 shasum，无法校验产物完整性"
-      return 1
-    fi
-    if [ "$_digest" != "$_expect" ]; then
-      rm -rf "$_tmp"
-      uv_fail "校验失败：$_from 的 SHA256 与期望不符（期望 $_expect，实得 $_digest）—— 产物被篡改或来源不对，已拒绝"
-      return 1
-    fi
-
-    if ! tar -xzf "$_tmp/uv.tar.gz" -C "$_tmp"; then
-      rm -rf "$_tmp"
-      uv_fail "解包失败：下载物不是有效的 tar.gz（传输被截断 / 产物损坏）"
-      return 1
-    fi
-    _unpacked="$(find "$_tmp" -mindepth 1 -maxdepth 2 -name uv -type f | head -n 1)"
-    if [ -z "$_unpacked" ]; then
-      rm -rf "$_tmp"
-      uv_fail "解包失败：压缩包里没有 uv 可执行文件"
-      return 1
-    fi
-    mkdir -p "$_entry"
-    mv "$_unpacked" "$UV_CMD"
-    chmod +x "$UV_CMD"
-    rm -rf "$_tmp"
-    if ! "$UV_CMD" --version >/dev/null 2>&1; then
-      # 文案带上**真实路径**（先把该说的说完，再清理变量）—— 曾经这里引用了不存在的
-      # `$_UV_CMD`，在 `set -u` 下直接以 unbound variable 中止，用户看不到分因文案。
-      uv_fail "不可执行：$UV_CMD 已落到私有 store 但跑不起来（架构不匹配 / 产物损坏）—— 已清理，重跑可重取"
-      rm -rf "$_entry"
-      UV_CMD=""
-      return 1
-    fi
-  fi
-  printf '   ✅ 自取 uv %s（%s）→ %s\n' "$UV_PIN_VERSION" "$_target" "$UV_CMD"
-  return 0
-}
-
-# 自取 / 挑选 Python（免 sudo，顺序照 Hermes）：只取 major.minor。
-# 结果写入**全局 PY_PATH**（解释器绝对路径），**不走 stdout** —— 本函数内部有 UI 输出
-# （run 的进度行 / 下载进度），stdout 一旦被 `$(...)` 捕获，UI 就会混进值里：
-# 实测 `uv venv --python "$(...)"` 收到一段多行文本 ⇒ `No interpreter found at path`。
-# 值通道与 UI 通道分离，这类污染在结构上不可能再发生。
-# 顺序：uv 已托管的同 minor → 系统里同 minor → `uv python install`（uv 自己下载托管解释器）
-#   → 校验可执行。uv 不可得（ensure_uv 失败）⇒ 返回 1，调用方走 python3 -m venv 兜底。
-PY_PATH=""
-bootstrap_python() {
-  local _py=""
-  PY_PATH=""
-  _py="$("$UV_CMD" python find --managed-python "$PY_PIN" 2>/dev/null || true)"
-  if [ -z "$_py" ]; then
-    _py="$("$UV_CMD" python find --system --no-project "$PY_PIN" 2>/dev/null || true)"
-  fi
-  if [ -z "$_py" ]; then
-    # uv 自己下载托管解释器（--no-bin：不往 PATH 里放 shim；--no-registry：不查注册表）
-    if ! run "自取 Python $PY_PIN" "$UV_CMD" python install --no-bin --no-registry "$PY_PIN"; then
-      printf '⛔ 自取 Python %s 失败：uv 下载托管解释器未成功（网络不可达 / 托管目录不可写）\n' "$PY_PIN" >&2
-      return 1
-    fi
-    _py="$("$UV_CMD" python find --managed-python "$PY_PIN" 2>/dev/null || true)"
-  fi
-  # 值必须是**单行**、且真可执行（多行 = 值通道被污染，宁可早失败也不把垃圾喂给 uv）
-  case "$_py" in
-    *"
-"*) _py="" ;;
-  esac
-  if [ -z "$_py" ] || [ ! -x "$_py" ]; then
-    printf '⛔ 自取 Python %s 失败：解析不到可执行的解释器\n' "$PY_PIN" >&2
-    return 1
-  fi
-  PY_PATH="$_py"
-  return 0
-}
 
 # help = 脚本头部那段连续注释（`#` 开头），从第 2 行到第一行非注释为止。
 usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
@@ -552,118 +316,13 @@ UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
 # SHEPHERD_HOME 内不影响任何阶段 —— 数据/日志/profile 均按显式路径读写）。
 DEFAULT_INSTALL_DIR="$HOME/.shepherd/shepherd-flow"
 
-# ══ CLI 入口 · CLI entry（`~/.local/bin/shepherd`）═════════════════════════
-# 设计见脚本头「CLI 入口」段。三条纪律（幂等 / 不接管用户文件 / PATH 只提示不改 rc）
-# 在这里落地；子命令 `link` 与收尾那条路径**共用**下面的实现（单一真源）。
-#
-# 为什么落点按 `$HOME`（而不是按 passwd 的登录 home）：安装器的一切落点都**可重定向**
-# （HOME / SHEPHERD_HOME / --dir / --unit-dir），否则隔离环境无法验证 —— 与单元目录
-# 同款口径。真实登录 home 只在与 `$HOME` 不同这一点上**可能是**「敲不到命令」的原因，
-# 但那属于用户 shell 的 PATH 配置，本脚本不擅自处置（见下 PATH 提示）。
-
-# 落点里的框架 CLI 入口（console script，由 python-deps 阶段装出）
-cli_entry_path() { printf '%s\n' "$INSTALL_DIR/.venv/bin/shepherd"; }
-# 建链目录：用户级标准 bin（`$HOME` 可重定向 ⇒ 测试与隔离环境可用）
-cli_link_dir() { printf '%s\n' "${HOME%/}/.local/bin"; }
-cli_link_path() { printf '%s/shepherd\n' "$(cli_link_dir)"; }
-
-# 一句**可复制**的修正命令（建链 + PATH）—— 「不在 $PATH」提示与 doctor 的 B5 修复
-# **同源**（两处措辞不各写一份）。
-cli_link_fix_command() {
-  printf 'ln -sfn %s %s && export PATH="%s:$PATH"' \
-    "$(cli_entry_path)" "$(cli_link_path)" "$(cli_link_dir)"
-}
-
-# `$PATH` 里是否含某目录（按 `:` 分隔的**整段**比，不做子串匹配 —— 否则
-# `<某目录>-old` 这种同前缀的邻居会被误判成「已含该目录」）。
-path_has_dir() {  # <dir>
-  case ":${PATH:-}:" in
-    *":$1:"*) return 0 ;;
-  esac
-  return 1
-}
-
-# 「这个软链是不是本安装器建的」：判据是**目标形态** `*/.venv/bin/shepherd`
-# （本安装器的入口长这样）。判形态而不是判「等于当前落点」，是为了落点搬迁后
-# 重跑能**幂等重指**（否则旧链会被当成外来文件、永远告警）。
-is_framework_cli_link() {  # <path>
-  [ -L "$1" ] || return 1
-  local _t=""
-  _t="$(readlink -- "$1" 2>/dev/null)" || return 1
-  case "$_t" in
-    */.venv/bin/shepherd) return 0 ;;
-  esac
-  return 1
-}
-
-# 建链（幂等；失败一律**不改调用方退出码** —— 它是便利设施，网关不依赖它）。
-link_cli_entry() {
-  local _dir="" _entry="" _link=""
-  if [ "$LINK" -ne 1 ]; then
-    printf '   ℹ️  --no-link：跳过 CLI 入口建链（其余照旧）\n'
-    return 0
-  fi
-  _dir="$(cli_link_dir)"; _entry="$(cli_entry_path)"; _link="$(cli_link_path)"
-  if [ "$DRY_RUN" -eq 1 ]; then
-    # 措辞与 dry_skip 同形**内联**：本函数在子命令分派点（`link`）就要可用，
-    # 而 dry_skip 定义在其后 —— 与 flute_delegate 同一处坑、同一处理。
-    printf '   ℹ️  [dry-run] 将 建 CLI 入口软链（%s → %s）\n' "$_link" "$_entry"
-    return 0
-  fi
-  # 落点里没有入口 ⇒ **不落悬空软链**（根因在第 3/4 阶段，这里不重复判死）
-  if [ ! -x "$_entry" ]; then
-    printf '   ⚠️  落点里没有 CLI 入口（%s）⇒ 跳过建链（与解释器/依赖同因）\n' "$_entry"
-    return 0
-  fi
-  if ! mkdir -p "$_dir" 2>/dev/null; then
-    printf '   ⚠️  建不了 %s ⇒ 跳过建链\n' "$_dir"
-    return 0
-  fi
-  # 幂等 + 外来文件保护：只有「不存在」或「已是本安装器的软链」才写；其余**只告警**
-  if [ -e "$_link" ] || [ -L "$_link" ]; then
-    if ! is_framework_cli_link "$_link"; then
-      printf '   ⚠️  %s 已存在且**不是本安装器的软链** ⇒ 不覆盖（它归你/别的工具管）\n' "$_link"
-      printf '       要交给本安装器管理，请先自行移除该文件或换个入口名。\n'
-      return 0
-    fi
-  fi
-  if ! ln -sfn -- "$_entry" "$_link" 2>/dev/null; then
-    printf '   ⚠️  建链失败：%s → %s\n' "$_link" "$_entry"
-    return 0
-  fi
-  printf '   ✅ CLI 入口: %s → %s\n' "$_link" "$_entry"
-  if path_has_dir "$_dir"; then
-    printf '   ℹ️  %s 已在 $PATH ⇒ 直接敲 `shepherd`\n' "$_dir"
-  else
-    # 不许静默：说清**加什么、加到哪**；**不擅自改用户的 shell rc**
-    printf '   ⚠️  %s 不在 $PATH ⇒ 现在还敲不到 `shepherd`：\n' "$_dir"
-    printf '       本 shell 立刻生效: export PATH="%s:$PATH"\n' "$_dir"
-    printf '       永久生效（本脚本**不改**你的 shell rc）: 把上一行追加到 ~/.bashrc 或 ~/.profile\n'
-  fi
-  return 0
-}
-
-# 子命令 link —— CLI 入口的**单独建链入口**（`bash <检出>/scripts/install.sh link --dir <落点>`）。
-# 与安装器收尾那条路径**同一份实现**（同一幂等 / 同一外来文件保护 / 同一 PATH 提示）：
-# 「重跑建链」与测试都用它。恒 exit 0（建链失败不改退出码 —— 便利设施，非安装成败项）。
-# `--no-link` 是**绝对**开关（给到这里也照样跳过），免得同一个词有两套含义。
-if [ "$LINK_ONLY" -eq 1 ]; then
-  INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
-  link_cli_entry
-  exit 0
-fi
-
 # ══ 身份与落点守卫 · Identity ↔ landing guard ════════════════════════════════
-# 设计见脚本头「身份与落点守卫」段与 docs/design/configuration.md §7.1。
-#
-# 为什么必须有这一段：本安装器是**用户级**（免 sudo）—— `$SHEPHERD_HOME` / `$UNIT_DIR` /
-# 默认检出 / CLI 建链目录全部从 `$HOME` 推，单元进 `systemctl --user` 的**用户管理器**
-# ⇒ 以谁的身份跑，就装到谁家、服务就属于谁。两种错位会**静默**发生（`sudo` 一跑装到
-# /root；CI / worker 把 HOME 指到别处），事后表现为「装了却找不到服务」——最难查的那类。
-#
-# 判据一律以**登录 home**（passwd 口径）为参照：会话 HOME 变量**正是被检验的对象**，
-# 不能拿它当基准。判不出登录 home ⇒ 不猜、不告警（与「不造假默认」同源）。
-# 语义与牧笛仓的同类守卫对齐，**实现各自独立**（不做跨仓依赖）。
+# 设计见 `--help` 的「身份与落点守卫」段与 docs/design/configuration.md §7.1。
+# 为什么有它：本安装器是**用户级**（免 sudo）—— 全部落点从 `$HOME` 推、单元进
+# `systemctl --user` 的用户管理器 ⇒ 以谁的身份跑就装到谁家。两种错位会**静默**发生
+# （`sudo` 装到 /root；CI / worker 把 HOME 指到别处），事后表现为「装了却找不到服务」。
+# 判据以**登录 home**（passwd 口径）为参照：会话 HOME 正是被检验的对象，不能当基准；
+# 判不出 ⇒ 不猜、不告警（与「不造假默认」同源）。语义与牧笛仓同类守卫对齐，实现各自独立。
 
 # 登录 home（passwd 口径）：getent passwd 为主，取不到退 `~user` 展开；判不出 ⇒ 空输出。
 login_home() {  # <user>
@@ -673,8 +332,7 @@ login_home() {  # <user>
     _h="$(getent passwd "$_u" 2>/dev/null | awk -F: 'NR == 1 { print $6 }')"
   fi
   if [ -z "$_h" ]; then
-    # 兜底 = `~user` 展开。名字先**只留安全字符**再进 eval（来源是 `id -un`，但测试 /
-    # 异常环境会用假 `id` 接管 PATH ⇒ 不信任其内容）；展不开 ⇒ 原样保留 `~name` ⇒ 判成取不到。
+    # 兜底 = `~user` 展开；名字先**只留安全字符**再进 eval（假 `id` 可接管 PATH ⇒ 不信任其内容）。
     _s="$(printf '%s' "$_u" | tr -cd 'A-Za-z0-9._-')"
     if [ -n "$_s" ]; then
       _h="$(eval "printf '%s' ~$_s" 2>/dev/null || true)"
@@ -684,18 +342,15 @@ login_home() {  # <user>
   printf '%s' "$_h"
 }
 
-# root 身份：用 `id -u`（**不**用 `$EUID`）—— 语义同义，但走 PATH 可被假 `id` 接管
-# （与 doctor 用假 `systemctl` / 假 `journalctl` 同一手法 ⇒ 这一分支可离线验收）。
+# root 身份：用 `id -u`（**不**用 `$EUID` —— 走 PATH 可被假 `id` 接管，同 doctor 的假
+# `systemctl` 手法 ⇒ 这一分支可离线验收）。
 is_root_identity() {
   [ "$(id -u 2>/dev/null || printf '')" = "0" ]
 }
 
 # 身份 ↔ 落点状态（守卫与 doctor **同源**的唯一判据；只读、不落盘、不外传）：
-#   allow    显式放行（--allow-foreign-home）
-#   root     root 身份（id -u = 0）
-#   unknown  判不出登录 home ⇒ 不判（不猜）
-#   match    `$HOME` 与登录 home 一致
-#   foreign  `$HOME` 与登录 home 不一致
+#   allow 显式放行（--allow-foreign-home）/ root root 身份 / unknown 判不出登录 home
+#   match `$HOME` 与登录 home 一致 / foreign 不一致
 identity_landing_state() {
   if [ "$ALLOW_FOREIGN_HOME" -eq 1 ]; then printf 'allow'; return 0; fi
   if is_root_identity; then printf 'root'; return 0; fi
@@ -713,8 +368,8 @@ installer_self() {
   if [ -f "${0:-}" ]; then printf '%s' "$0"; else printf 'scripts/install.sh'; fi
 }
 
-# 重建「照原样重跑」的**可复制**命令行：可选前缀词（如 `sudo -u <u> -H` / `env HOME=<x>`）
-# + 安装器 + **本次原始参数**（ORIG_ARGS，参数解析之前快照）。无尾随换行（调用方自己加）。
+# 重建「照原样重跑」的**可复制**命令行：可选前缀词（`sudo -u <u> -H` / `env HOME=<x>`）
+# + 安装器 + **本次原始参数**（ORIG_ARGS）。无尾随换行（调用方自己加）。
 replay_install_cmd() {  # [前缀词…]
   local _pre="" _a=""
   while [ $# -gt 0 ]; do _pre+="$1 "; shift; done
@@ -770,6 +425,74 @@ identity_landing_guard() {
   esac
   return 0
 }
+
+# ── 身份与落点守卫调用点 · identity ↔ landing guard（**任何落盘之前**）────────
+# 放在**向导之前**：root 不该先答完问再被拒；放行 / 一致 / 判不出 ⇒ 静默通过。
+# 子命令（doctor / flute / link）不走这里（平行入口、不落安装树）：以前靠「分派块在
+# 守卫之前」保证，重排后分派块被推到后方 ⇒ 这里与 `wizard_wanted()` 都**显式**排除。
+if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ]; then
+  identity_landing_guard || exit $?
+fi
+
+# ══ 零参数交互向导 · Zero-parameter wizard（D5–D8）════════════════════════
+# 触发：**身份未声明**（无 --admin / 无 --profile）且非 --skip-profile；显式给了身份就
+# 不进向导（不把每次调用都变成问答）。输入通道（D6）：开 /dev/tty；调用方给了 fd 3
+# （`3< answers.txt`）就**只读 fd 3**，**绝不读 stdin**（`curl … | bash` 时 stdin 就是
+# 脚本本身）。三问分两处问（产出仍喂同一条九阶段流程）：
+#   · 问 3「安装目录」在九阶段**之前** —— repository 阶段的输入，取代码前必须落定；
+#   · 问 1「身份」+ 问 2「模型」在 `config` 之后、`profile` 之前 —— 那一刻框架才装好：
+#     候选模型要向**落点 venv** 问才读得到，实例配置也才存在。
+# 机制三件（`wizard_wanted` / `attach_wizard_input` / `ask`）**只有一份**，两处共用。
+has_terminal() { (: </dev/tty) 2>/dev/null; }
+fd3_open() { (: <&3) 2>/dev/null; }
+
+wizard_wanted() {
+  # 子命令（doctor / flute / link）**不进向导**：它们各自那条平行路径的入口，与安装
+  # 流程无关。以前靠「分派块在向导之前」保证；重排后分派块在向导之后 ⇒ 必须显式排除，
+  # 否则 `doctor` 会先被问一句「安装目录」再跑自检（= 行为变更）。
+  [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
+    && [ "$SKIP_PROFILE" -eq 0 ] && [ "$ADMIN" -eq 0 ] && [ -z "$PROFILE" ]
+}
+
+# 接上一条可读的输入流；接不上 ⇒ 非交互（跳过向导，不失败、不挂起）。
+attach_wizard_input() {
+  if fd3_open; then return 0; fi          # 调用方显式给的 fd 3 优先（可测试的缝）
+  if has_terminal; then exec 3</dev/tty; return 0; fi
+  return 1
+}
+
+# ask <提示> <默认> —— 从 fd 3 读一行；空行 ⇒ 默认值（回车即用）
+ask() {
+  local prompt="$1" default="${2:-}" reply=""
+  if [ -n "$default" ]; then
+    printf '%s [%s]: ' "$prompt" "$default" >&2
+  else
+    printf '%s: ' "$prompt" >&2
+  fi
+  IFS= read -r -u 3 reply || reply=""
+  printf '%s' "${reply:-$default}"
+}
+
+# 问 3 · 安装目录 —— **早期**一问（九阶段之前）。`INSTALL_DIR` 是 repository 阶段的输入
+# （取代码前必须落定），默认落点单一出处：DEFAULT_INSTALL_DIR。
+wizard_ask_install_dir() {
+  printf '\n🧭 Shepherd 安装向导（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
+  if [ -z "$INSTALL_DIR" ]; then
+    INSTALL_DIR="$(ask '安装目录' "$DEFAULT_INSTALL_DIR")"
+  fi
+  # 结果行**只报这一问**（身份 / 模型在 config 之后才问 ⇒ 到那时再报）
+  printf '🧭 向导结果（安装目录）：安装目录=%s\n' "$INSTALL_DIR"
+}
+
+# ── 早期调用点 · 问 3（**任何落盘之前**）─────────────────────────────────
+# 接了输入流 ⇒ 问安装目录，并把「身份 / 模型」两问留给 config 之后（WIZARD_PENDING=1）。
+# 接不上（CI / 容器）⇒ 不进向导，就地由下面两个判据收口（用法错误**零落盘**）。
+if wizard_wanted; then
+  if attach_wizard_input; then
+    WIZARD_PENDING=1
+    wizard_ask_install_dir || exit $?
+  fi
+fi
 
 # ══ doctor · 自检（D11–D15）════════════════════════════════════════════════
 # 设计：docs/design/configuration.md §7.6「doctor 自检」（决策 D11–D15）
@@ -1675,6 +1398,334 @@ flute_offer() {
   return 0
 }
 
+# ══ CLI 入口 · CLI entry（`~/.local/bin/shepherd`）═════════════════════════
+# 设计见脚本头「CLI 入口」段。三条纪律（幂等 / 不接管用户文件 / PATH 只提示不改 rc）
+# 在这里落地；子命令 `link` 与收尾那条路径**共用**下面的实现（单一真源）。
+#
+# 为什么落点按 `$HOME`（而不是按 passwd 的登录 home）：安装器的一切落点都**可重定向**
+# （HOME / SHEPHERD_HOME / --dir / --unit-dir），否则隔离环境无法验证 —— 与单元目录
+# 同款口径。真实登录 home 只在与 `$HOME` 不同这一点上**可能是**「敲不到命令」的原因，
+# 但那属于用户 shell 的 PATH 配置，本脚本不擅自处置（见下 PATH 提示）。
+
+# 落点里的框架 CLI 入口（console script，由 python-deps 阶段装出）
+cli_entry_path() { printf '%s\n' "$INSTALL_DIR/.venv/bin/shepherd"; }
+# 建链目录：用户级标准 bin（`$HOME` 可重定向 ⇒ 测试与隔离环境可用）
+cli_link_dir() { printf '%s\n' "${HOME%/}/.local/bin"; }
+cli_link_path() { printf '%s/shepherd\n' "$(cli_link_dir)"; }
+
+# 一句**可复制**的修正命令（建链 + PATH）—— 「不在 $PATH」提示与 doctor 的 B5 修复
+# **同源**（两处措辞不各写一份）。
+cli_link_fix_command() {
+  printf 'ln -sfn %s %s && export PATH="%s:$PATH"' \
+    "$(cli_entry_path)" "$(cli_link_path)" "$(cli_link_dir)"
+}
+
+# `$PATH` 里是否含某目录（按 `:` 分隔的**整段**比，不做子串匹配 —— 否则
+# `<某目录>-old` 这种同前缀的邻居会被误判成「已含该目录」）。
+path_has_dir() {  # <dir>
+  case ":${PATH:-}:" in
+    *":$1:"*) return 0 ;;
+  esac
+  return 1
+}
+
+# 「这个软链是不是本安装器建的」：判据是**目标形态** `*/.venv/bin/shepherd`
+# （本安装器的入口长这样）。判形态而不是判「等于当前落点」，是为了落点搬迁后
+# 重跑能**幂等重指**（否则旧链会被当成外来文件、永远告警）。
+is_framework_cli_link() {  # <path>
+  [ -L "$1" ] || return 1
+  local _t=""
+  _t="$(readlink -- "$1" 2>/dev/null)" || return 1
+  case "$_t" in
+    */.venv/bin/shepherd) return 0 ;;
+  esac
+  return 1
+}
+
+# 建链（幂等；失败一律**不改调用方退出码** —— 它是便利设施，网关不依赖它）。
+link_cli_entry() {
+  local _dir="" _entry="" _link=""
+  if [ "$LINK" -ne 1 ]; then
+    printf '   ℹ️  --no-link：跳过 CLI 入口建链（其余照旧）\n'
+    return 0
+  fi
+  _dir="$(cli_link_dir)"; _entry="$(cli_entry_path)"; _link="$(cli_link_path)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # 措辞与 dry_skip 同形**内联**：本函数在子命令分派点（`link`）就要可用，
+    # 而 dry_skip 定义在其后 —— 与 flute_delegate 同一处坑、同一处理。
+    printf '   ℹ️  [dry-run] 将 建 CLI 入口软链（%s → %s）\n' "$_link" "$_entry"
+    return 0
+  fi
+  # 落点里没有入口 ⇒ **不落悬空软链**（根因在第 3/4 阶段，这里不重复判死）
+  if [ ! -x "$_entry" ]; then
+    printf '   ⚠️  落点里没有 CLI 入口（%s）⇒ 跳过建链（与解释器/依赖同因）\n' "$_entry"
+    return 0
+  fi
+  if ! mkdir -p "$_dir" 2>/dev/null; then
+    printf '   ⚠️  建不了 %s ⇒ 跳过建链\n' "$_dir"
+    return 0
+  fi
+  # 幂等 + 外来文件保护：只有「不存在」或「已是本安装器的软链」才写；其余**只告警**
+  if [ -e "$_link" ] || [ -L "$_link" ]; then
+    if ! is_framework_cli_link "$_link"; then
+      printf '   ⚠️  %s 已存在且**不是本安装器的软链** ⇒ 不覆盖（它归你/别的工具管）\n' "$_link"
+      printf '       要交给本安装器管理，请先自行移除该文件或换个入口名。\n'
+      return 0
+    fi
+  fi
+  if ! ln -sfn -- "$_entry" "$_link" 2>/dev/null; then
+    printf '   ⚠️  建链失败：%s → %s\n' "$_link" "$_entry"
+    return 0
+  fi
+  printf '   ✅ CLI 入口: %s → %s\n' "$_link" "$_entry"
+  if path_has_dir "$_dir"; then
+    printf '   ℹ️  %s 已在 $PATH ⇒ 直接敲 `shepherd`\n' "$_dir"
+  else
+    # 不许静默：说清**加什么、加到哪**；**不擅自改用户的 shell rc**
+    printf '   ⚠️  %s 不在 $PATH ⇒ 现在还敲不到 `shepherd`：\n' "$_dir"
+    printf '       本 shell 立刻生效: export PATH="%s:$PATH"\n' "$_dir"
+    printf '       永久生效（本脚本**不改**你的 shell rc）: 把上一行追加到 ~/.bashrc 或 ~/.profile\n'
+  fi
+  return 0
+}
+
+# ══ 自取工具链 · Self-bootstrapped toolchain ═════════════════════════════════
+# 版本 pin（`UV_PIN_VERSION` / `PY_PIN`）与 SHA256 说明见**默认值段**（doctor 早于本段
+# 就要报版本号 ⇒ 它们是默认值，不是本段的私有常量）。本段只放取用逻辑。
+
+# 本机 → pin 表的 target 键（`<os>-<arch>`，Linux 另分 glibc / musl）。
+# 不支持的平台 ⇒ 返回 1（调用方**明说**，不许静默降级成别的产物）。
+uv_bootstrap_target() {
+  local _os="" _arch="" _libc=""
+  case "$(uname -s)" in
+    Linux)  _os="linux" ;;
+    Darwin) _os="darwin" ;;
+    *) return 1 ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64)   _arch="x86_64" ;;
+    aarch64|arm64)  _arch="aarch64" ;;
+    *) return 1 ;;
+  esac
+  if [ "$_os" = "darwin" ]; then
+    printf 'darwin-%s\n' "$_arch"
+    return 0
+  fi
+  # Linux 分 glibc / musl 两种产物。判据照 Hermes：先看 `ldd --version` 自报，
+  # 再落到 musl 的动态加载器文件是否存在（两者都指向 musl 才选 musl）。
+  _libc="$(ldd --version 2>&1 || true)"
+  case "$_libc" in
+    *musl*) printf 'linux-%s-musl\n' "$_arch"; return 0 ;;
+  esac
+  if compgen -G '/lib/ld-musl-*.so.1' >/dev/null 2>&1; then
+    printf 'linux-%s-musl\n' "$_arch"
+    return 0
+  fi
+  printf 'linux-%s\n' "$_arch"
+}
+
+# 填 UV_PIN_URL / UV_PIN_SHA256（按 target 键）。未知 target ⇒ 返回 1。
+# SHA256 现取自官方 release（astral-sh/uv <version> 的发布产物，2026-10-08 现算）。
+uv_pin_for_target() {
+  UV_PIN_URL=""
+  UV_PIN_SHA256=""
+  local _file=""
+  case "$1" in
+    linux-x86_64)
+      _file="uv-x86_64-unknown-linux-gnu.tar.gz"
+      UV_PIN_SHA256="600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101" ;;
+    linux-aarch64)
+      _file="uv-aarch64-unknown-linux-gnu.tar.gz"
+      UV_PIN_SHA256="bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2" ;;
+    linux-x86_64-musl)
+      _file="uv-x86_64-unknown-linux-musl.tar.gz"
+      UV_PIN_SHA256="0643b9fb8c9fb27458e709ce6ff939695013c41975ff7b02d3f3b138d8d4bdb3" ;;
+    linux-aarch64-musl)
+      _file="uv-aarch64-unknown-linux-musl.tar.gz"
+      UV_PIN_SHA256="fa513fca1eb2913334c944fe9adbdd410274a1cbe8dd05d03699a9eb85311d4e" ;;
+    darwin-x86_64)
+      _file="uv-x86_64-apple-darwin.tar.gz"
+      UV_PIN_SHA256="4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b" ;;
+    darwin-aarch64)
+      _file="uv-aarch64-apple-darwin.tar.gz"
+      UV_PIN_SHA256="546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843" ;;
+    *) return 1 ;;
+  esac
+  UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/$UV_PIN_VERSION/$_file"
+  return 0
+}
+
+# 自取**是否可行**（不真下载，只判静态条件）：本平台在 pin 表内 + 有下载工具。
+# doctor 的 A5/A6 与第 1 步的前提检查**共用**这一条，口径不许漂移。
+uv_self_fetch_available() {
+  uv_bootstrap_target >/dev/null 2>&1 || return 1
+  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || return 1
+  return 0
+}
+
+# 自取失败的四类文案（下载 / 校验 / 解包 / 不可执行）—— 四者**可辨**，
+# 不把底层工具的输出直接抛给用户。
+uv_fail() { printf '⛔ 自取 uv 失败：%s\n' "$1" >&2; }
+
+# 一次下载（curl 优先，wget 兜底）。<url> 可为 http(s) / file:// / **本地路径**。
+# 本地路径（不带 scheme）先归一到 file://<绝对路径>：curl 收到裸路径会当 URL 解析并报
+# `(3) URL rejected: No host part in the URL`（离线 / 内网自备产物正是这种给法）。
+uv_fetch() {  # <url> <out>
+  local _u="$1"
+  case "$_u" in
+    *://*) : ;;
+    *) _u="file://$(readlink -f -- "$_u" 2>/dev/null || printf '%s' "$_u")" ;;
+  esac
+  if command -v curl >/dev/null 2>&1; then
+    curl -LsSf "$_u" -o "$2"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$2" "$_u"
+  else
+    return 127
+  fi
+}
+
+uv_sha256() {  # <file> → 摘要（无工具 ⇒ 空）
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" 2>/dev/null | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1
+  fi
+}
+
+# 自取 pinned uv（免 sudo）。落点：$SHEPHERD_HOME/tools/uv-<版本>-<target>/uv。
+#   ① 机器上已有 uv（PATH）⇒ 直接复用（本框架尊重既有的 uv，不重复下载）；
+#   ② 否则取官网 pinned 产物 → **SHA256 校验** → 解包 → 装进私有 store → 试跑验证。
+# 成功后被调用方通过 $UV_CMD 使用；失败返回 1 并已打印**分因**文案。
+UV_CMD=""
+ensure_uv() {
+  [ -n "$UV_CMD" ] && return 0
+  if command -v uv >/dev/null 2>&1; then
+    UV_CMD="$(command -v uv)"
+    printf '   ℹ️  复用本机 uv: %s（%s）\n' "$UV_CMD" "$("$UV_CMD" --version 2>/dev/null | head -n 1)"
+    return 0
+  fi
+
+  local _target="" _store="" _entry="" _tmp="" _primary="" _mirror="" _expect=""
+  local _from="" _digest="" _unpacked=""
+  if ! _target="$(uv_bootstrap_target)"; then
+    uv_fail "本平台（$(uname -s) $(uname -m)）没有对应的 pinned 产物 —— 请自行安装 uv 后重跑：curl -LsSf https://astral.sh/uv/install.sh | sh"
+    return 1
+  fi
+  if ! uv_pin_for_target "$_target"; then
+    uv_fail "pin 表里没有 $_target 的产物 —— 请自行安装 uv 后重跑：curl -LsSf https://astral.sh/uv/install.sh | sh"
+    return 1
+  fi
+
+  _store="$SHEPHERD_HOME/tools"
+  _entry="$_store/uv-$UV_PIN_VERSION-$_target"
+  UV_CMD="$_entry/uv"
+  # 既有产物坏了（存在但跑不起来）⇒ 清掉重取（幂等只补差，不留坏产物）
+  if [ -x "$UV_CMD" ] && ! "$UV_CMD" --version >/dev/null 2>&1; then
+    rm -rf "$_entry"
+  fi
+  if [ ! -x "$UV_CMD" ]; then
+    _expect="$UV_PIN_SHA256"
+    [ -n "${SHEPHERD_UV_SHA256:-}" ] && _expect="$SHEPHERD_UV_SHA256"
+    _primary="${SHEPHERD_UV_URL:-$UV_PIN_URL}"
+    _mirror=""
+    # 镜像只在**没显式给来源**时兜底（显式给了 URL 就尊重它，不再猜第二个地址）
+    if [ -z "${SHEPHERD_UV_URL:-}" ] && [ -n "${SHEPHERD_UV_MIRROR:-}" ]; then
+      _mirror="${SHEPHERD_UV_MIRROR%/}/$_expect/uv-$UV_PIN_VERSION-$_target.tar.gz"
+    fi
+    _tmp="$(mktemp -d 2>/dev/null || printf '%s/shepherd-uv-bootstrap.%s' "${TMPDIR:-/tmp}" "$$")"
+    mkdir -p "$_tmp"
+
+    if uv_fetch "$_primary" "$_tmp/uv.tar.gz"; then
+      _from="$_primary"
+    elif [ -n "$_mirror" ] && uv_fetch "$_mirror" "$_tmp/uv.tar.gz"; then
+      _from="$_mirror"
+    else
+      rm -rf "$_tmp"
+      uv_fail "下载失败：$_primary 取不下来（网络不可达 / 地址错误）${_mirror:+，镜像 $_mirror 同样失败}"
+      return 1
+    fi
+
+    _digest="$(uv_sha256 "$_tmp/uv.tar.gz")"
+    if [ -z "$_digest" ]; then
+      rm -rf "$_tmp"
+      uv_fail "校验失败：本机既无 sha256sum 也无 shasum，无法校验产物完整性"
+      return 1
+    fi
+    if [ "$_digest" != "$_expect" ]; then
+      rm -rf "$_tmp"
+      uv_fail "校验失败：$_from 的 SHA256 与期望不符（期望 $_expect，实得 $_digest）—— 产物被篡改或来源不对，已拒绝"
+      return 1
+    fi
+
+    if ! tar -xzf "$_tmp/uv.tar.gz" -C "$_tmp"; then
+      rm -rf "$_tmp"
+      uv_fail "解包失败：下载物不是有效的 tar.gz（传输被截断 / 产物损坏）"
+      return 1
+    fi
+    _unpacked="$(find "$_tmp" -mindepth 1 -maxdepth 2 -name uv -type f | head -n 1)"
+    if [ -z "$_unpacked" ]; then
+      rm -rf "$_tmp"
+      uv_fail "解包失败：压缩包里没有 uv 可执行文件"
+      return 1
+    fi
+    mkdir -p "$_entry"
+    mv "$_unpacked" "$UV_CMD"
+    chmod +x "$UV_CMD"
+    rm -rf "$_tmp"
+    if ! "$UV_CMD" --version >/dev/null 2>&1; then
+      # 文案带上**真实路径**（先把该说的说完，再清理变量）—— 曾经这里引用了不存在的
+      # `$_UV_CMD`，在 `set -u` 下直接以 unbound variable 中止，用户看不到分因文案。
+      uv_fail "不可执行：$UV_CMD 已落到私有 store 但跑不起来（架构不匹配 / 产物损坏）—— 已清理，重跑可重取"
+      rm -rf "$_entry"
+      UV_CMD=""
+      return 1
+    fi
+  fi
+  printf '   ✅ 自取 uv %s（%s）→ %s\n' "$UV_PIN_VERSION" "$_target" "$UV_CMD"
+  return 0
+}
+
+# 自取 / 挑选 Python（免 sudo，顺序照 Hermes）：只取 major.minor。
+# 结果写入**全局 PY_PATH**（解释器绝对路径），**不走 stdout** —— 本函数内部有 UI 输出
+# （run 的进度行 / 下载进度），stdout 一旦被 `$(...)` 捕获，UI 就会混进值里：
+# 实测 `uv venv --python "$(...)"` 收到一段多行文本 ⇒ `No interpreter found at path`。
+# 值通道与 UI 通道分离，这类污染在结构上不可能再发生。
+# 顺序：uv 已托管的同 minor → 系统里同 minor → `uv python install`（uv 自己下载托管解释器）
+#   → 校验可执行。uv 不可得（ensure_uv 失败）⇒ 返回 1，调用方走 python3 -m venv 兜底。
+PY_PATH=""
+bootstrap_python() {
+  local _py=""
+  PY_PATH=""
+  _py="$("$UV_CMD" python find --managed-python "$PY_PIN" 2>/dev/null || true)"
+  if [ -z "$_py" ]; then
+    _py="$("$UV_CMD" python find --system --no-project "$PY_PIN" 2>/dev/null || true)"
+  fi
+  if [ -z "$_py" ]; then
+    # uv 自己下载托管解释器（--no-bin：不往 PATH 里放 shim；--no-registry：不查注册表）
+    if ! run "自取 Python $PY_PIN" "$UV_CMD" python install --no-bin --no-registry "$PY_PIN"; then
+      printf '⛔ 自取 Python %s 失败：uv 下载托管解释器未成功（网络不可达 / 托管目录不可写）\n' "$PY_PIN" >&2
+      return 1
+    fi
+    _py="$("$UV_CMD" python find --managed-python "$PY_PIN" 2>/dev/null || true)"
+  fi
+  # 值必须是**单行**、且真可执行（多行 = 值通道被污染，宁可早失败也不把垃圾喂给 uv）
+  case "$_py" in
+    *"
+"*) _py="" ;;
+  esac
+  if [ -z "$_py" ] || [ ! -x "$_py" ]; then
+    printf '⛔ 自取 Python %s 失败：解析不到可执行的解释器\n' "$PY_PIN" >&2
+    return 1
+  fi
+  PY_PATH="$_py"
+  return 0
+}
+
+# ══ 子命令分派 · Subcommand dispatch ═══════════════════════════════════════
+# 三条平行入口（doctor / flute / link）在**定义之后**才执行 —— 重排后它们被推到
+# 向导段之后（那里才有位置放「问目录」）。守卫与 `wizard_wanted()` 各自显式排除它们。
+
 # doctor 的身份默认值（**每步都如实说明来源**，不静默猜）：--profile > SHEPHERD_PROFILE
 # > 框架默认身份（与安装器同源：roles.DEFAULT_PROFILE_ID / 牧羊人）。
 if [ "$DOCTOR" -eq 1 ]; then
@@ -1701,52 +1752,134 @@ if [ "$FLUTE_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-# ── 身份与落点守卫调用点 · identity ↔ landing guard（**任何落盘之前**）────────
-# 位置刻意放在**向导之前**：root 不该先答完三问再被拒（守卫只看身份与 `$HOME`，与向导
-# 无关）。放行 / 一致 / 判不出 ⇒ 静默通过。子命令（doctor / flute / link）不走这里 ——
-# doctor 用同一份判据只读报一行 `A7`；另两个不落安装树（见各自段）。
-identity_landing_guard || exit $?
+# 子命令 link —— CLI 入口的**单独建链入口**（`bash <检出>/scripts/install.sh link --dir <落点>`）。
+# 与安装器收尾那条路径**同一份实现**（同一幂等 / 同一外来文件保护 / 同一 PATH 提示）：
+# 「重跑建链」与测试都用它。恒 exit 0（建链失败不改退出码 —— 便利设施，非安装成败项）。
+# `--no-link` 是**绝对**开关（给到这里也照样跳过），免得同一个词有两套含义。
+if [ "$LINK_ONLY" -eq 1 ]; then
+  INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+  link_cli_entry
+  exit 0
+fi
 
-# ══ 零参数交互向导 · Zero-parameter wizard（D5–D8）════════════════════════
-# 触发条件：**身份未声明**（既无 --admin 也无 --profile）且非 --skip-profile ——
-# 这正是「零参数范式」的场景；显式给了身份的调用不进向导（不把每次调用都变成问答）。
-#
-# 输入通道（D6）：真去打开 /dev/tty（不判设备节点存在 —— 容器里有节点但 open 报
-# ENXIO）；调用方若已显式打开 fd 3（`3< answers.txt`）就**只读 fd 3**。
-# **绝不读 stdin** —— `curl … | bash` 时 stdin 就是脚本本身。
-#
-# 三问**分两处问**（问在哪一刻，取决于那一刻知道什么；产出仍喂同一条九阶段流程）：
-#   · 问 3「安装目录」在九阶段**之前**（见本段末尾的「早期调用点」）—— 它是
-#     repository 阶段的输入：`INSTALL_DIR` 必须在取代码前落定，不能跟着后移；
-#   · 问 1「身份」+ 问 2「模型」在 `config` 之后、`profile` 之前（见 main 主流程）
-#     —— 那一刻框架才装好：模型候选要向**装好的解释器**（落点 venv）问才读得到，
-#     实例配置也才存在。
-# 机制三件（`wizard_wanted` 触发判据 / `attach_wizard_input` 输入通道 / `ask` 读取
-# 原语）**只有一份**，两处提问共用；问的内容也不因位置而变。
-has_terminal() { (: </dev/tty) 2>/dev/null; }
-fd3_open() { (: <&3) 2>/dev/null; }
-
-wizard_wanted() {
-  [ "$SKIP_PROFILE" -eq 0 ] && [ "$ADMIN" -eq 0 ] && [ -z "$PROFILE" ]
-}
-
-# 接上一条可读的输入流；接不上 ⇒ 非交互（跳过向导，不失败、不挂起）。
-attach_wizard_input() {
-  if fd3_open; then return 0; fi          # 调用方显式给的 fd 3 优先（可测试的缝）
-  if has_terminal; then exec 3</dev/tty; return 0; fi
-  return 1
-}
-
-# ask <提示> <默认> —— 从 fd 3 读一行；空行 ⇒ 默认值（回车即用）
-ask() {
-  local prompt="$1" default="${2:-}" reply=""
-  if [ -n "$default" ]; then
-    printf '%s [%s]: ' "$prompt" "$default" >&2
-  else
-    printf '%s: ' "$prompt" >&2
+# ── 身份默认值 · Identity defaults（D1 / D2，同属「用法/环境错 ⇒ exit 2」口径）──
+# D1：--admin ⇒ 未显式给的身份取**框架默认身份**（roles.DEFAULT_PROFILE_ID / 牧羊人）。
+# D2：不带 --admin 又未给 --profile ⇒ exit 2 —— 消掉与框架默认身份不一致的 `default`
+#     第三态；框架默认身份属管理员，普通实例的身份是这台部署特有的，必须显式声明。
+# 显式给出的 --profile / --name 一律尊重，**绝不覆盖**（也不在此处改写它们）。
+# 调用位置：非交互路径**就地**（本段末尾 —— 任何落盘之前 ⇒ 用法错误一个目录/文件都不
+# 产生）；交互路径在 config 之后的晚期（问完身份那一刻）—— 两处**同一份实现**，
+# 不是两份判据。
+resolve_identity_defaults() {
+  if [ -z "$PROFILE" ] && [ "$SKIP_PROFILE" -ne 1 ]; then
+    if [ "$ADMIN" -eq 1 ]; then
+      PROFILE="$FRAMEWORK_DEFAULT_PROFILE"
+    else
+      printf '⛔ 未指定 --profile：框架默认身份 %s（牧羊人）属管理员\n' "$FRAMEWORK_DEFAULT_PROFILE" >&2
+      printf '   —— 要建这个身份请加 --admin；否则显式给出本实例的 --profile <id>\n' >&2
+      printf '   （普通实例的身份是「这台部署特有」的，安装器不替你猜）。用法错误（exit 2）。\n' >&2
+      return 2
+    fi
   fi
-  IFS= read -r -u 3 reply || reply=""
-  printf '%s' "${reply:-$default}"
+  if [ -z "$NAME" ] && [ -n "$PROFILE" ]; then
+    if [ "$ADMIN" -eq 1 ] && [ "$PROFILE" = "$FRAMEWORK_DEFAULT_PROFILE" ]; then
+      NAME="$FRAMEWORK_DEFAULT_NAME"
+    else
+      NAME="$PROFILE"
+    fi
+  fi
+  return 0
+}
+
+# ── 模型前置检查 · Model pre-flight（D7）─────────────────────────────────
+# 建身份必须知道用哪个模型；没有就**说清并 exit 2**（不造假默认）。
+# `--dry-run` 只印计划、不建身份 ⇒ 不要求 `--model`。
+# 调用位置与「身份默认值」同一处（非交互就地 / 交互晚期）——晚期那一刻它仍在
+# **建身份之前** ⇒ 响亮失败，且不产生半个 profile。
+require_model() {
+  if [ "$DRY_RUN" -ne 1 ] && [ "$SKIP_PROFILE" -ne 1 ] && [ -z "$MODEL" ]; then
+    printf '⛔ 未指定 --model：建身份必须知道默认模型（框架无模型默认值，不替你猜）。\n' >&2
+    printf '   非交互环境无法进向导 ⇒ 显式给 --model <模型名>。用法错误（exit 2）。\n' >&2
+    return 2
+  fi
+  return 0
+}
+
+# 非交互路径（接不上输入流 / 身份已显式声明）⇒ 两问不适用：就地收口。
+# 交互路径（WIZARD_PENDING=1）这两条在晚期走 —— 见 main 主流程 config 之后。
+if [ "$WIZARD_PENDING" -eq 0 ]; then
+  resolve_identity_defaults || exit $?
+  require_model || exit $?
+fi
+
+INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+# NAME 的默认值在「身份默认值」块里定（框架默认身份 ⇒ 牧羊人，其余 ⇒ --profile）；
+# 这里不再回落 —— 免得多出一份「显示名怎么来的」的真相。
+VENV="$INSTALL_DIR/.venv"
+VENV_PY="$VENV/bin/python"
+LOG="$SHEPHERD_HOME/logs/install.log"
+
+# 交互式把子进程输出**折叠成一行状态**；非终端 / CI 保留完整流（同脚本既能当人类
+# 向导、也能当机器接口）。显式 VERBOSE=1 亦保留完整流。
+IS_TTY=0
+if [ -t 1 ]; then IS_TTY=1; fi
+FOLD=0
+if [ "$IS_TTY" -eq 1 ] && [ "$VERBOSE" != "1" ]; then FOLD=1; fi
+
+if [ "$DRY_RUN" -ne 1 ]; then
+  mkdir -p "$(dirname -- "$LOG")"
+  printf '\n=== install.sh 起跑 %s（profile=%s dir=%s）===\n' "$(date -Is)" "${PROFILE:-—}" "$INSTALL_DIR" >>"$LOG"
+fi
+
+# ── 输出与日志 ────────────────────────────────────────────────────────
+
+step() { printf '\n▶ %s\n' "$1"; }
+
+# --dry-run：只印计划，不改系统（阶段 1 前提检查仍真跑 —— 它本来就只读）。
+# 判据：dry-run 跑完，INSTALL_DIR / SHEPHERD_HOME 里不新增任何东西。
+dry_skip() { printf '   ℹ️  [dry-run] 将 %s\n' "$1"; }
+
+# run <标签> <命令...>：折叠模式只回一行状态；完整模式逐字流式（并落日志）
+run() {
+  local label="$1"; shift
+  local rc
+  if [ "$FOLD" -eq 1 ]; then
+    printf '   ⏳ %s … ' "$label"
+    "$@" >>"$LOG" 2>&1; rc=$?
+    if [ "$rc" -eq 0 ]; then printf '✅\n'; else printf '❌ (rc=%s，详见 %s)\n' "$rc" "$LOG"; fi
+  else
+    printf '   → %s\n' "$label"
+    "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
+  fi
+  return "$rc"
+}
+
+# 网络类重试（**只**用于 clone / fetch）；配置类错误绝不走这里
+retry() {
+  local n="$1"; shift
+  local i=1
+  while :; do
+    "$@" && return 0
+    [ "$i" -ge "$n" ] && return 1
+    i=$((i + 1))
+    sleep 2
+  done
+}
+
+# run_in_dir <目录> <标签> <命令...>：在指定目录里跑命令。
+# 用位置参数传目录（不拼 "cd '<dir>' && …" 字符串）⇒ 路径含空格/特殊字符也不会散架。
+run_in_dir() {
+  local _dir="$1" _label="$2"; shift 2
+  run "$_label" bash -c 'cd "$1" || exit 1; shift; exec "$@"' _ "$_dir" "$@"
+}
+
+# 日志脱敏：值一律抹掉（只保留键名/结构）。落盘后整体过一遍。
+redact_log() {
+  [ -f "$LOG" ] || return 0
+  sed -i -E \
+    -e 's/([A-Za-z0-9_]{0,32}(TOKEN|SECRET|PASSWORD|API_KEY|APP_ID)[A-Za-z0-9_]{0,32}[[:space:]]*=[[:space:]]*)[^[:space:]]+/\1***/Ig' \
+    -e 's#(https?://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
+    "$LOG" 2>/dev/null || true
 }
 
 # ── 模型名单**只从框架侧问** · Framework catalog probe（bash 里**零模型名**）──────────
@@ -2157,148 +2290,6 @@ wizard_ask_identity_and_model() {
   # 结果行**只报这两问**：安装目录早在九阶段之前问过、也早报过 ——
   # 「问几个就报几个」，不出现「只问了两个却报三个」。
   printf '🧭 向导结果（身份 / 模型）：身份=%s · 模型=%s\n' "$identity_desc" "$MODEL"
-}
-
-# 问 3 · 安装目录 —— **早期**一问（九阶段之前）。`INSTALL_DIR` 是 repository 阶段的
-# 输入（取代码前必须落定），不能跟着另两问后移。默认落点单一出处：DEFAULT_INSTALL_DIR。
-wizard_ask_install_dir() {
-  printf '\n🧭 Shepherd 安装向导（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
-  if [ -z "$INSTALL_DIR" ]; then
-    INSTALL_DIR="$(ask '安装目录' "$DEFAULT_INSTALL_DIR")"
-  fi
-  # 结果行**只报这一问**（身份 / 模型在 config 之后才问 ⇒ 到那时再报）
-  printf '🧭 向导结果（安装目录）：安装目录=%s\n' "$INSTALL_DIR"
-}
-
-# ── 早期调用点 · 问 3（**任何落盘之前**）─────────────────────────────────
-# 接了输入流 ⇒ 问安装目录，并把「身份 / 模型」两问留给 config 之后（WIZARD_PENDING=1）。
-# 接不上（CI / 容器）⇒ 不进向导，就地由下面两个判据收口 —— 用法错误**零落盘**，
-# 不用白跑完取代码 / 建 venv / 装依赖才报「未指定 --profile / --model」。
-if wizard_wanted; then
-  if attach_wizard_input; then
-    WIZARD_PENDING=1
-    wizard_ask_install_dir || exit $?
-  fi
-fi
-
-# ── 身份默认值 · Identity defaults（D1 / D2，同属「用法/环境错 ⇒ exit 2」口径）──
-# D1：--admin ⇒ 未显式给的身份取**框架默认身份**（roles.DEFAULT_PROFILE_ID / 牧羊人）。
-# D2：不带 --admin 又未给 --profile ⇒ exit 2 —— 消掉与框架默认身份不一致的 `default`
-#     第三态；框架默认身份属管理员，普通实例的身份是这台部署特有的，必须显式声明。
-# 显式给出的 --profile / --name 一律尊重，**绝不覆盖**（也不在此处改写它们）。
-# 调用位置：非交互路径**就地**（本段末尾 —— 任何落盘之前 ⇒ 用法错误一个目录/文件都不
-# 产生）；交互路径在 config 之后的晚期（问完身份那一刻）—— 两处**同一份实现**，
-# 不是两份判据。
-resolve_identity_defaults() {
-  if [ -z "$PROFILE" ] && [ "$SKIP_PROFILE" -ne 1 ]; then
-    if [ "$ADMIN" -eq 1 ]; then
-      PROFILE="$FRAMEWORK_DEFAULT_PROFILE"
-    else
-      printf '⛔ 未指定 --profile：框架默认身份 %s（牧羊人）属管理员\n' "$FRAMEWORK_DEFAULT_PROFILE" >&2
-      printf '   —— 要建这个身份请加 --admin；否则显式给出本实例的 --profile <id>\n' >&2
-      printf '   （普通实例的身份是「这台部署特有」的，安装器不替你猜）。用法错误（exit 2）。\n' >&2
-      return 2
-    fi
-  fi
-  if [ -z "$NAME" ] && [ -n "$PROFILE" ]; then
-    if [ "$ADMIN" -eq 1 ] && [ "$PROFILE" = "$FRAMEWORK_DEFAULT_PROFILE" ]; then
-      NAME="$FRAMEWORK_DEFAULT_NAME"
-    else
-      NAME="$PROFILE"
-    fi
-  fi
-  return 0
-}
-
-# ── 模型前置检查 · Model pre-flight（D7）─────────────────────────────────
-# 建身份必须知道用哪个模型；没有就**说清并 exit 2**（不造假默认）。
-# `--dry-run` 只印计划、不建身份 ⇒ 不要求 `--model`。
-# 调用位置与「身份默认值」同一处（非交互就地 / 交互晚期）——晚期那一刻它仍在
-# **建身份之前** ⇒ 响亮失败，且不产生半个 profile。
-require_model() {
-  if [ "$DRY_RUN" -ne 1 ] && [ "$SKIP_PROFILE" -ne 1 ] && [ -z "$MODEL" ]; then
-    printf '⛔ 未指定 --model：建身份必须知道默认模型（框架无模型默认值，不替你猜）。\n' >&2
-    printf '   非交互环境无法进向导 ⇒ 显式给 --model <模型名>。用法错误（exit 2）。\n' >&2
-    return 2
-  fi
-  return 0
-}
-
-# 非交互路径（接不上输入流 / 身份已显式声明）⇒ 两问不适用：就地收口。
-# 交互路径（WIZARD_PENDING=1）这两条在晚期走 —— 见 main 主流程 config 之后。
-if [ "$WIZARD_PENDING" -eq 0 ]; then
-  resolve_identity_defaults || exit $?
-  require_model || exit $?
-fi
-
-INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
-# NAME 的默认值在「身份默认值」块里定（框架默认身份 ⇒ 牧羊人，其余 ⇒ --profile）；
-# 这里不再回落 —— 免得多出一份「显示名怎么来的」的真相。
-VENV="$INSTALL_DIR/.venv"
-VENV_PY="$VENV/bin/python"
-LOG="$SHEPHERD_HOME/logs/install.log"
-
-# 交互式把子进程输出**折叠成一行状态**；非终端 / CI 保留完整流（同脚本既能当人类
-# 向导、也能当机器接口）。显式 VERBOSE=1 亦保留完整流。
-IS_TTY=0
-if [ -t 1 ]; then IS_TTY=1; fi
-FOLD=0
-if [ "$IS_TTY" -eq 1 ] && [ "$VERBOSE" != "1" ]; then FOLD=1; fi
-
-if [ "$DRY_RUN" -ne 1 ]; then
-  mkdir -p "$(dirname -- "$LOG")"
-  printf '\n=== install.sh 起跑 %s（profile=%s dir=%s）===\n' "$(date -Is)" "${PROFILE:-—}" "$INSTALL_DIR" >>"$LOG"
-fi
-
-# ── 输出与日志 ────────────────────────────────────────────────────────
-
-step() { printf '\n▶ %s\n' "$1"; }
-
-# --dry-run：只印计划，不改系统（阶段 1 前提检查仍真跑 —— 它本来就只读）。
-# 判据：dry-run 跑完，INSTALL_DIR / SHEPHERD_HOME 里不新增任何东西。
-dry_skip() { printf '   ℹ️  [dry-run] 将 %s\n' "$1"; }
-
-# run <标签> <命令...>：折叠模式只回一行状态；完整模式逐字流式（并落日志）
-run() {
-  local label="$1"; shift
-  local rc
-  if [ "$FOLD" -eq 1 ]; then
-    printf '   ⏳ %s … ' "$label"
-    "$@" >>"$LOG" 2>&1; rc=$?
-    if [ "$rc" -eq 0 ]; then printf '✅\n'; else printf '❌ (rc=%s，详见 %s)\n' "$rc" "$LOG"; fi
-  else
-    printf '   → %s\n' "$label"
-    "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
-  fi
-  return "$rc"
-}
-
-# 网络类重试（**只**用于 clone / fetch）；配置类错误绝不走这里
-retry() {
-  local n="$1"; shift
-  local i=1
-  while :; do
-    "$@" && return 0
-    [ "$i" -ge "$n" ] && return 1
-    i=$((i + 1))
-    sleep 2
-  done
-}
-
-# run_in_dir <目录> <标签> <命令...>：在指定目录里跑命令。
-# 用位置参数传目录（不拼 "cd '<dir>' && …" 字符串）⇒ 路径含空格/特殊字符也不会散架。
-run_in_dir() {
-  local _dir="$1" _label="$2"; shift 2
-  run "$_label" bash -c 'cd "$1" || exit 1; shift; exec "$@"' _ "$_dir" "$@"
-}
-
-# 日志脱敏：值一律抹掉（只保留键名/结构）。落盘后整体过一遍。
-redact_log() {
-  [ -f "$LOG" ] || return 0
-  sed -i -E \
-    -e 's/([A-Za-z0-9_]{0,32}(TOKEN|SECRET|PASSWORD|API_KEY|APP_ID)[A-Za-z0-9_]{0,32}[[:space:]]*=[[:space:]]*)[^[:space:]]+/\1***/Ig' \
-    -e 's#(https?://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
-    "$LOG" 2>/dev/null || true
 }
 
 # ── 1 prerequisites ───────────────────────────────────────────────────
