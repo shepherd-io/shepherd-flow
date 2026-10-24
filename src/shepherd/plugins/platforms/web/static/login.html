@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · 牧羊人</title>
+  <link rel="stylesheet" href="/ui/login.css">
+</head>
+<body>
+  <main class="card">
+    <h1>牧羊人</h1>
+    <p class="sub">这个站点是私有的，需要登录。</p>
+    <form id="login-form" autocomplete="on">
+      <label>用户名
+        <input id="username" name="username" autocomplete="username" required autofocus>
+      </label>
+      <label>口令
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button type="submit" id="submit">登录</button>
+      <p id="err" class="err" role="alert"></p>
+    </form>
+    <p class="foot">连续输错会临时锁定 15 分钟。</p>
+  </main>
+  <script src="/ui/login.js"></script>
+</body>
+</html>

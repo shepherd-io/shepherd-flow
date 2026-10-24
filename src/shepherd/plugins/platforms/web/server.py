@@ -22,8 +22,34 @@ from typing import Any
 from aiohttp import ClientSession, ClientTimeout, web
 
 from .adapter import WebAdapter, WebBus
+from .auth import (
+    COOKIE_CSRF,
+    COOKIE_SESSION,
+    FAIL_LIMIT,
+    SESSION_TTL,
+    AuthStore,
+    load_flute_token,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+#: 认证模式：``password``（默认）/ ``none``（仅本机开发）。
+WEB_AUTH = os.environ.get("WEB_AUTH", "password").strip().lower()
+#: 站点对外 origin（如 ``https://example.com``）：CSRF 校验的唯一真源。
+WEB_PUBLIC_ORIGIN = os.environ.get("WEB_PUBLIC_ORIGIN", "").rstrip("/")
+#: 账户库与令牌目录（与 SHEPHERD_HOME 同根，删目录即卸载）。
+WEB_DB = os.environ.get("WEB_DB", "")
+WEB_SECRETS_DIR = os.environ.get("WEB_SECRETS_DIR", "")
+
+#: 不需要登录的路径（登录页自己的静态资源也在内）。
+PUBLIC_PATHS = {
+    "/login",
+    "/api/login",
+    "/healthz",
+    "/favicon.ico",
+    "/ui/login.css",
+    "/ui/login.js",
+}
 
 #: 牧笛地址：只读代理用；默认本机生产实例。
 FLUTE_URL = os.environ.get("FLUTE_URL", "http://127.0.0.1:8765").rstrip("/")
@@ -164,17 +190,31 @@ def create_app(
     gateway: Any = None,
     *,
     tabs: list[dict] | None = None,
+    store: AuthStore | None = None,
+    auth: bool | None = None,
 ) -> web.Application:
     """组装 aiohttp 应用。
 
     ``gateway`` 为 ``None`` 时只提供静态页与 SSE（用于前端联调）。
+    ``WEB_AUTH=none`` 时不建账户库（仅供本机开发；公网必须用 password）。
     """
-    app = web.Application()
+    app = web.Application(middlewares=[_headers_mw, _auth_mw])
     app["adapter"] = adapter
     app["gateway"] = gateway
     app["tabs_override"] = tabs if tabs is not None else _env_tabs()
+    app["auth_enabled"] = (WEB_AUTH != "none") if auth is None else auth
+    app["store"] = store
+    if app["auth_enabled"] and app["store"] is None:
+        from shepherd.paths import get_data_dir
+
+        db_path = WEB_DB or os.path.join(get_data_dir(), "web.db")
+        app["store"] = AuthStore(db_path)
 
     app.router.add_get("/", _index)
+    app.router.add_get("/login", _login_page)
+    app.router.add_post("/api/login", _login_post)
+    app.router.add_post("/api/logout", _logout)
+    app.router.add_get("/api/me", _me)
     app.router.add_get("/healthz", _healthz)
     app.router.add_get("/api/tabs", _api_tabs)
     app.router.add_get("/api/flute/channels", _flute_channels)
@@ -189,6 +229,178 @@ def create_app(
 
 async def _index(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(STATIC_DIR / "index.html")
+
+
+# ── 认证 ────────────────────────────────────────────────
+
+
+def _client_ip(request: web.Request) -> str:
+    """只信任反代给的 X-Forwarded-For 第一段（应用只绑 127.0.0.1）。"""
+    fwd = request.headers.get("X-Forwarded-For", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.remote or ""
+
+
+def _is_secure(request: web.Request) -> bool:
+    proto = request.headers.get("X-Forwarded-Proto", "").strip().lower()
+    return proto == "https" or request.scheme == "https"
+
+
+def _wants_json(request: web.Request) -> bool:
+    path = request.path
+    return path.startswith("/api/") or path in ("/say", "/events")
+
+
+def _set_session_cookies(resp: web.StreamResponse, token: str, csrf: str, secure: bool) -> None:
+    resp.set_cookie(
+        COOKIE_SESSION, token,
+        max_age=SESSION_TTL, httponly=True, secure=secure, samesite="Lax", path="/",
+    )
+    # CSRF 令牌必须能被 JS 读到（双提交），所以不是 HttpOnly
+    resp.set_cookie(
+        COOKIE_CSRF, csrf,
+        max_age=SESSION_TTL, httponly=False, secure=secure, samesite="Lax", path="/",
+    )
+
+
+def _clear_cookies(resp: web.StreamResponse) -> None:
+    for name in (COOKIE_SESSION, COOKIE_CSRF):
+        resp.del_cookie(name, path="/")
+
+
+def _csrf_ok(request: web.Request) -> bool:
+    """Origin 精确匹配 + 双提交令牌。"""
+    origin = request.headers.get("Origin", "").rstrip("/")
+    if WEB_PUBLIC_ORIGIN and origin != WEB_PUBLIC_ORIGIN:
+        return False
+    cookie = request.cookies.get(COOKIE_CSRF, "")
+    header = request.headers.get("X-CSRF-Token", "")
+    if not cookie or not header:
+        return False
+    import secrets as _secrets
+
+    return _secrets.compare_digest(cookie, header)
+
+
+@web.middleware
+async def _headers_mw(request: web.Request, handler):
+    """安全响应头：CSP 兜住 XSS，frame-ancestors 挡住被嵌套。"""
+    try:
+        resp = await handler(request)
+    except web.HTTPException as exc:   # 重定向/错误也带上头
+        resp = exc
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.path.startswith("/panel/"):
+        # 面板要被壳的 iframe 装载 —— 只允许同源嵌套
+        resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+            "script-src 'self'; connect-src 'self'; frame-ancestors 'self'; "
+            "base-uri 'none'; form-action 'self'",
+        )
+        return resp
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+        "script-src 'self'; connect-src 'self'; frame-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    )
+    return resp
+
+
+@web.middleware
+async def _auth_mw(request: web.Request, handler):
+    if not request.app.get("auth_enabled"):
+        return await handler(request)
+    if request.path in PUBLIC_PATHS:
+        return await handler(request)
+
+    store: AuthStore | None = request.app.get("store")
+    user = store.get_session(request.cookies.get(COOKIE_SESSION, "")) if store else None
+
+    if user is None:
+        if _wants_json(request):
+            return web.json_response({"ok": False, "error": "未登录"}, status=401)
+        raise web.HTTPFound(f"/login?next={request.path_qs}")
+
+    request["user"] = user
+
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and not _csrf_ok(request):
+        return web.json_response({"ok": False, "error": "CSRF 校验失败"}, status=403)
+
+    return await handler(request)
+
+
+async def _login_page(request: web.Request) -> web.StreamResponse:
+    return web.FileResponse(STATIC_DIR / "login.html")
+
+
+async def _login_post(request: web.Request) -> web.Response:
+    store: AuthStore = request.app["store"]
+    ip = _client_ip(request)
+
+    if store.recent_fails(ip) >= FAIL_LIMIT:
+        return web.json_response(
+            {"ok": False, "error": "尝试次数过多，请 15 分钟后再试"},
+            status=429,
+        )
+
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "请求格式错误"}, status=400)
+
+    username = str(body.get("username", "")).strip()
+    password = str(body.get("password", ""))
+    if not username or not password:
+        return web.json_response({"ok": False, "error": "用户名和口令都要填"}, status=400)
+
+    user = store.verify(username, password)
+    if user is None:
+        store.record_fail(ip, username)
+        return web.json_response({"ok": False, "error": "用户名或口令不对"}, status=401)
+
+    store.clear_fails(ip)
+    token = store.new_session(
+        user.id, ip, request.headers.get("User-Agent", "")
+    )
+    import secrets as _secrets
+
+    csrf = _secrets.token_urlsafe(24)
+    resp = web.json_response({"ok": True, "user": user.as_dict()})
+    _set_session_cookies(resp, token, csrf, _is_secure(request))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+async def _logout(request: web.Request) -> web.Response:
+    store: AuthStore | None = request.app.get("store")
+    token = request.cookies.get(COOKIE_SESSION, "")
+    if store and token:
+        store.delete_session(token)
+    resp = web.json_response({"ok": True})
+    _clear_cookies(resp)
+    return resp
+
+
+async def _me(request: web.Request) -> web.Response:
+    from shepherd.paths import get_data_dir
+
+    user = request.get("user")
+    data = user.as_dict() if user else None
+    if data:
+        secrets_dir = WEB_SECRETS_DIR or os.path.join(get_data_dir(), "web-secrets")
+        data["flute_bound"] = bool(user.flute_agent) and bool(
+            load_flute_token(secrets_dir, user.username)
+        )
+    return web.json_response(
+        {"ok": True, "auth": bool(request.app.get("auth_enabled")), "user": data},
+        dumps=lambda o: json.dumps(o, ensure_ascii=False),
+    )
 
 
 async def _panel_default(request: web.Request) -> web.StreamResponse:
@@ -263,12 +475,19 @@ async def _flute_messages(request: web.Request) -> web.Response:
 
 
 async def _flute_send(request: web.Request) -> web.Response:
-    """以人类身份往牧笛发一条 —— 需要 FLUTE_TOKEN（未配则明确拒绝）。"""
-    if not FLUTE_TOKEN:
+    """以登录用户的牧笛身份发一条 —— 令牌按账户取，不再用全局令牌。"""
+    from shepherd.paths import get_data_dir
+
+    user = request.get("user")
+    secrets_dir = WEB_SECRETS_DIR or os.path.join(get_data_dir(), "web-secrets")
+    token = load_flute_token(secrets_dir, user.username) if user else ""
+    token = token or FLUTE_TOKEN
+    agent_id = getattr(user, "flute_agent", "") or ""
+    if not token or not agent_id:
         return web.json_response(
             {
                 "ok": False,
-                "error": "未配置 FLUTE_TOKEN：网页端暂不能以人类身份发牧笛消息",
+                "error": "该账户还没有绑定牧笛身份（需要 agent + token）",
             },
             status=503,
         )
@@ -281,6 +500,8 @@ async def _flute_send(request: web.Request) -> web.Response:
     text = str(body.get("text") or "").strip()
     if not channel or not text:
         return web.json_response({"ok": False, "error": "channel/text 均必填"}, status=400)
+    if len(text) > 20000:
+        return web.json_response({"ok": False, "error": "消息过长"}, status=413)
 
     payload = {"channel_id": channel, "content": text, "msg_type": "chat"}
     try:
@@ -288,7 +509,7 @@ async def _flute_send(request: web.Request) -> web.Response:
             async with session.post(
                 f"{FLUTE_URL}/api/v1/channels/{channel}/messages",
                 json=payload,
-                headers={"Authorization": f"Bearer {FLUTE_TOKEN}"},
+                headers={"Authorization": f"Bearer {token}"},
             ) as resp:
                 data = await resp.json()
                 status = resp.status
@@ -359,11 +580,12 @@ async def _say(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "text 不能为空"}, status=400)
 
     session = str(body.get("session") or body.get("tab") or "default")
+    user = request.get("user")
     raw = {
         "content": text,
         "session": session,
         "tab": str(body.get("tab") or session),
-        "user_id": str(body.get("user_id") or "local"),
+        "user_id": str(getattr(user, "username", "") or "local"),
     }
     asyncio.create_task(_run_turn(request.app["adapter"], gateway, raw, session))
     return web.json_response({"ok": True, "session": session}, status=202)

@@ -20,6 +20,16 @@ const PLACEHOLDER = {
 
 const state = { tabs: [], activeId: '', es: null, timer: null, lastStory: null };
 
+function csrfToken() {
+  const hit = document.cookie.split('; ').find((c) => c.startsWith('sh_csrf='));
+  return hit ? decodeURIComponent(hit.split('=').slice(1).join('=')) : '';
+}
+
+function needLogin(res) {
+  if (res.status === 401) { location.href = '/login'; return true; }
+  return false;
+}
+
 function el(tag, cls, text) {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -56,6 +66,7 @@ function shortSender(id) {
 
 async function loadTabs() {
   const res = await fetch('/api/tabs');
+  if (needLogin(res)) return;
   state.tabs = await res.json();
 
   tabsEl.innerHTML = '';
@@ -162,6 +173,7 @@ function startFlute(tab) {
   const tick = async () => {
     try {
       const res = await fetch(`/api/flute/messages?channel=${encodeURIComponent(tab.channel)}&limit=50`);
+      if (needLogin(res)) return;
       const data = await res.json();
       if (!data.ok) { note(data.error || '读取失败', true); return; }
 
@@ -215,7 +227,7 @@ form.addEventListener('submit', async (ev) => {
   try {
     const res = await fetch('/say', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken() },
       body: JSON.stringify({ text, tab: state.activeId, session: state.activeId }),
     });
     if (!res.ok) {
@@ -227,4 +239,26 @@ form.addEventListener('submit', async (ev) => {
   }
 });
 
+/* ── 账户 ───────────────────────────────────────────── */
+
+async function loadMe() {
+  const who = document.getElementById('who');
+  const logout = document.getElementById('logout');
+  try {
+    const res = await fetch('/api/me');
+    if (needLogin(res)) return;
+    const data = await res.json();
+    if (data.user) {
+      who.textContent = data.user.username;
+      logout.hidden = false;
+    }
+  } catch { /* 顶部显示失败不影响聊天 */ }
+
+  logout.addEventListener('click', async () => {
+    await fetch('/api/logout', { method: 'POST', headers: { 'x-csrf-token': csrfToken() } });
+    location.href = '/login';
+  });
+}
+
+loadMe();
 loadTabs();

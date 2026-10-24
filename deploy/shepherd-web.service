@@ -1,0 +1,39 @@
+[Unit]
+Description=Shepherd web channel (browser UI)
+Documentation=https://github.com/shepherd-io/shepherd-flow
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/shepherd-flow
+
+# ── 身份 ──────────────────────────────────────────────
+Environment=SHEPHERD_PROFILE=default
+Environment=HOME=%h
+
+# ── 网页通道 ──────────────────────────────────────────
+Environment=WEB_AUTH=password
+Environment=WEB_PUBLIC_ORIGIN=https://example.com
+Environment=FLUTE_URL=http://127.0.0.1:8765
+Environment=FLUTE_PINNED_CHANNELS=
+# 置顶私聊示例：dm:hermes:a:shepherd:b（逗号分隔）
+
+# ── 数据（与飞书实例分开，互不干扰）────────────────────
+Environment=SHEPHERD_HOME=%h/.shepherd
+Environment=SHEPHERD_DB_PATH=%h/.shepherd-web/data/memory.db
+Environment=SHEPHERD_RUNTIME_DB_PATH=%h/.shepherd-web/data/runtime.db
+Environment=SHEPHERD_FLOW_DB_PATH=%h/.shepherd-web/data/flow.db
+
+ExecStart=%h/shepherd-flow/.venv/bin/python -m shepherd.plugins.platforms.web.runner --port 8801
+Restart=on-failure
+RestartSec=3
+
+# ── 收敛权限 ──────────────────────────────────────────
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.shepherd-web %h/.shepherd
+
+[Install]
+WantedBy=default.target

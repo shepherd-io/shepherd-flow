@@ -49,14 +49,16 @@ def run(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1", help="绑定地址（默认仅本机）")
     parser.add_argument("--port", type=int, default=8800, help="端口（默认 8800）")
     parser.add_argument("--echo", action="store_true", help="回声模式：不调模型，只验链路")
+    parser.add_argument("--no-auth", action="store_true", help="关闭登录（只用于本机开发）")
     args = parser.parse_args(argv)
 
     adapter = WebAdapter(WebBus())
     gateway = build_gateway(adapter, echo=args.echo)
-    app = create_app(adapter, gateway)
+    app = create_app(adapter, gateway, auth=False if args.no_auth else None)
 
     scheme = "http"
-    print(f"牧羊人 · 网页通道 → {scheme}://{args.host}:{args.port}  (echo={args.echo})", flush=True)
+    mode = "无登录（仅本机）" if args.no_auth else "口令登录"
+    print(f"牧羊人 · 网页通道 → {scheme}://{args.host}:{args.port}  (echo={args.echo}, {mode})", flush=True)
     web.run_app(app, host=args.host, port=args.port, print=None)
 
 
