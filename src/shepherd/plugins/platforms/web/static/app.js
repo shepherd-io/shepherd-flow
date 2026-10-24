@@ -12,6 +12,41 @@ const form = document.getElementById('say-form');
 const input = document.getElementById('say-input');
 
 const KIND_LABEL = { agent: '智能体', flute: '牧笛', vertical: '垂类' };
+
+/* 手机：两级结构（会话列表 → 会话）。桌面端不用这套。 */
+const mqMobile = window.matchMedia('(max-width: 900px)');
+const backBtn = document.getElementById('back-btn');
+const brandEl = document.getElementById('brand');
+const topTitle = document.getElementById('top-title');
+const panelColEl = document.getElementById('col-panel');
+
+function isMobile() { return mqMobile.matches; }
+
+function enterList() {
+  if (!isMobile()) return;
+  document.body.classList.add('mobile-list');
+  document.body.classList.remove('mobile-chat');
+  state.activeId = '';
+  [...tabsEl.children].forEach((li) => li.classList.remove('active'));
+  backBtn.hidden = true;
+  brandEl.hidden = false;
+  topTitle.hidden = true;
+  if (panelColEl) panelColEl.classList.remove('open');
+  chat.innerHTML = '';
+  stopLive();
+  modeBadge.textContent = '选择会话';
+}
+
+function enterChat(tab) {
+  if (!isMobile()) return;
+  document.body.classList.remove('mobile-list');
+  document.body.classList.add('mobile-chat');
+  backBtn.hidden = false;
+  brandEl.hidden = true;
+  topTitle.hidden = false;
+  topTitle.textContent = tab.title;
+  if (panelColEl) panelColEl.classList.remove('open');
+}
 const PLACEHOLDER = {
   agent: '对牧羊人说点什么…',
   flute: '牧笛通道：当前只读（人类身份发送待接入）',
@@ -79,7 +114,11 @@ async function loadTabs() {
     tabsEl.appendChild(li);
   });
 
-  if (state.tabs.length) activate(state.tabs[0].id);
+  if (isMobile()) {
+    enterList();                       // 手机上先给会话列表，不自动进会话
+  } else if (state.tabs.length) {
+    activate(state.tabs[0].id);
+  }
 }
 
 function activate(id) {
@@ -98,6 +137,8 @@ function activate(id) {
   chat.innerHTML = '';
   state.lastStory = null;
   pushContext();
+
+  enterChat(tab);
 
   stopLive();
   if (tab.kind === 'flute') startFlute(tab);
@@ -134,6 +175,7 @@ function startChat(tab) {
 
   const es = new EventSource(`events?session=${encodeURIComponent(tab.id)}`);
   state.es = es;
+  setTimeout(() => { chat.scrollTop = chat.scrollHeight; }, 60);
 
   es.onopen = () => { modeBadge.textContent = '实时连接已建立'; };
   es.onerror = () => { modeBadge.textContent = '断开，自动重连中…'; };
@@ -295,8 +337,22 @@ const panelCol = document.getElementById('col-panel');
 const panelToggle = document.getElementById('panel-toggle');
 const panelClose = document.getElementById('panel-close');
 
+if (backBtn) backBtn.addEventListener('click', enterList);
 if (panelToggle) panelToggle.addEventListener('click', () => panelCol.classList.toggle('open'));
 if (panelClose) panelClose.addEventListener('click', () => panelCol.classList.remove('open'));
+
+/* 横竖屏 / 窗口变化：回到对应结构 */
+mqMobile.addEventListener('change', (ev) => {
+  document.body.classList.remove('mobile-list', 'mobile-chat');
+  if (backBtn) backBtn.hidden = true;
+  if (brandEl) brandEl.hidden = false;
+  if (topTitle) topTitle.hidden = true;
+  if (ev.matches) {
+    enterList();
+  } else if (state.tabs.length) {
+    activate(state.tabs[0].id);
+  }
+});
 
 loadMe();
 loadTabs();

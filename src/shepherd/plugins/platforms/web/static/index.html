@@ -4,12 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>牧羊人 · Web</title>
-  <link rel="stylesheet" href="ui/base.css?v=2">
-  <link rel="stylesheet" href="ui/theme.css?v=2">
+  <link rel="stylesheet" href="ui/base.css?v=3">
+  <link rel="stylesheet" href="ui/theme.css?v=3">
 </head>
 <body>
   <header>
+    <button class="ghost only-mobile" id="back-btn" type="button" aria-label="返回会话列表" hidden>‹</button>
     <strong id="brand">牧羊人</strong>
+    <span id="top-title" class="top-title" hidden></span>
     <span class="badge" id="mode">连接中…</span>
     <span class="spacer"></span>
     <span class="hint">左：会话 · 中：对话 · 右：Story / 垂类面板</span>
@@ -46,6 +48,6 @@
     </section>
   </main>
 
-  <script src="ui/app.js?v=2"></script>
+  <script src="ui/app.js?v=3"></script>
 </body>
 </html>

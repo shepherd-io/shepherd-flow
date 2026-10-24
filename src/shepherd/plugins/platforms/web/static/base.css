@@ -3,6 +3,8 @@
 
 * { box-sizing: border-box; }
 
+html { height: 100%; }
+
 body {
   margin: 0;
   min-height: 100vh;
@@ -58,6 +60,8 @@ main {
 .scroll {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;   /* 滚到底不把整页拖着走 */
+  -webkit-overflow-scrolling: touch;
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
@@ -255,4 +259,59 @@ button:hover { filter: brightness(1.08); }
 @media (max-width: 380px) {
   .tab { padding: 5px 8px; }
   .tab-title { font-size: 12px; }
+}
+
+/* ── 手机：两级结构（列表 → 会话）──────────────────────
+   目标：顶部固定、底部输入固定、只有中间滚动。
+   进会话后标题搬进顶栏，会话内标题不再占一行。 */
+.top-title { display: none; font-weight: 600; }
+
+@media (max-width: 900px) {
+  /* 列表页 / 会话页，二选一 */
+  body.mobile-list #col-tabs { display: flex; }
+  body.mobile-list #col-chat { display: none; }
+  body.mobile-chat #col-tabs { display: none; }
+  body.mobile-chat #col-chat { display: flex; }
+
+  body.mobile-chat .top-title { display: inline; font-size: 15px; }
+  body.mobile-chat #brand { display: none; }
+  body.mobile-chat #chat-title { display: none; }   /* 标题已搬到顶栏 */
+
+  /* 会话列表：整屏、每行可点、带类型 */
+  body.mobile-list main.shell { grid-template-rows: minmax(0, 1fr); }
+  body.mobile-list #col-tabs { border-bottom: 0; }
+  body.mobile-list .tabs {
+    flex-direction: column;
+    overflow-y: auto;
+    gap: 0;
+    padding: 4px 0;
+  }
+  body.mobile-list .tab {
+    flex: 0 0 auto;
+    flex-direction: row;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 15px 16px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+  }
+  body.mobile-list .tab.active { background: var(--bubble); border-color: var(--line); }
+  body.mobile-list .tab-title { font-size: 15px; }
+  body.mobile-list .tab-kind { display: inline; font-size: 12px; }
+  body.mobile-list #panel-toggle { display: none; }
+  body.mobile-chat .who,
+  body.mobile-chat #logout { display: none; }   /* 会话页顶栏只留返回 / 标题 / 状态 / 面板 */
+
+  /* 顶栏返回键：44px 触摸目标 */
+  #back-btn {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+    font-size: 22px;
+    line-height: 1;
+    border: 0;
+    background: transparent;
+    color: var(--fg);
+  }
 }
