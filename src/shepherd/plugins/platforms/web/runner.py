@@ -1,0 +1,64 @@
+"""网页通道启动器 · Web channel runner.
+
+用法：
+    python -m shepherd.plugins.platforms.web.runner --port 8800
+    python -m shepherd.plugins.platforms.web.runner --port 8800 --echo
+
+``--echo`` 用回声 agent 跑通链路（不调模型），用于验证接口；
+不加 ``--echo`` 时用内核默认 agent（需要有效的 profile 配置与模型凭据）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from typing import Any
+
+from aiohttp import web
+
+from shepherd.config_loader import load_profile_config
+from shepherd.gateway.core import create_gateway
+from shepherd.paths import get_memory_db_path, get_runtime_db_path
+
+from .adapter import WebAdapter, WebBus
+from .server import create_app
+
+PROFILE = os.environ.get("SHEPHERD_PROFILE", "default")
+
+
+async def _echo_agent(user_message: str, config: dict, **kwargs: Any) -> str:
+    """回声 agent：证明「HTTP → 网关 → 适配器 → SSE」这条链路，不调模型。"""
+    return f"（回声）收到：{user_message}"
+
+
+def build_gateway(adapter: WebAdapter, *, echo: bool = False):
+    """按内核既有出口构建 GatewayCore（与飞书通道同一套装配）。"""
+    return create_gateway(
+        adapter,
+        mode="standalone",
+        bound_profile=PROFILE,
+        db_path=get_memory_db_path(),
+        runtime_db_path=get_runtime_db_path(),
+        config_loader=load_profile_config,
+        agent_fn=_echo_agent if echo else None,
+    )
+
+
+def run(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="牧羊人 · 网页通道")
+    parser.add_argument("--host", default="127.0.0.1", help="绑定地址（默认仅本机）")
+    parser.add_argument("--port", type=int, default=8800, help="端口（默认 8800）")
+    parser.add_argument("--echo", action="store_true", help="回声模式：不调模型，只验链路")
+    args = parser.parse_args(argv)
+
+    adapter = WebAdapter(WebBus())
+    gateway = build_gateway(adapter, echo=args.echo)
+    app = create_app(adapter, gateway)
+
+    scheme = "http"
+    print(f"牧羊人 · 网页通道 → {scheme}://{args.host}:{args.port}  (echo={args.echo})", flush=True)
+    web.run_app(app, host=args.host, port=args.port, print=None)
+
+
+if __name__ == "__main__":
+    run()

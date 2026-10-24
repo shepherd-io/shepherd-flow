@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>牧羊人 · Web</title>
+  <link rel="stylesheet" href="/ui/base.css">
+  <link rel="stylesheet" href="/ui/theme.css">
+</head>
+<body>
+  <header>
+    <strong id="brand">牧羊人</strong>
+    <span class="badge" id="mode">连接中…</span>
+    <span class="spacer"></span>
+    <span class="hint">左：会话 · 中：对话 · 右：Story / 垂类面板</span>
+  </header>
+
+  <main class="shell">
+    <!-- 左：智能体 / 通道页签 -->
+    <aside class="col" id="col-tabs">
+      <h2>对话</h2>
+      <ul id="tabs" class="tabs"></ul>
+    </aside>
+
+    <!-- 中：聊天 -->
+    <section class="col" id="col-chat">
+      <h2 id="chat-title">牧羊人</h2>
+      <div id="chat" class="scroll"></div>
+      <form id="say-form">
+        <input id="say-input" placeholder="说点什么，回车发送" autocomplete="off">
+        <button type="submit">发送</button>
+      </form>
+    </section>
+
+    <!-- 右：Story（默认）/ 垂类面板 -->
+    <section class="col" id="col-panel">
+      <h2 id="panel-title">当前 Story</h2>
+      <iframe id="panel" src="/panel/default.html" title="面板"></iframe>
+    </section>
+  </main>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>

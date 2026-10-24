@@ -1,0 +1,388 @@
+"""网页通道 · HTTP 服务（aiohttp）。
+
+路由：
+- ``GET  /``                  平台壳
+- ``GET  /ui/*``              静态资源（壳的 CSS/JS）
+- ``GET  /panel/default.html`` 默认右栏（Story 面板）
+- ``GET  /events?session=``   SSE 下行
+- ``POST /say``               上行（立即 202，后台跑一轮）
+- ``GET  /api/tabs``          左栏页签
+- ``GET  /healthz``           健康检查
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from aiohttp import ClientSession, ClientTimeout, web
+
+from .adapter import WebAdapter, WebBus
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+#: 牧笛地址：只读代理用；默认本机生产实例。
+FLUTE_URL = os.environ.get("FLUTE_URL", "http://127.0.0.1:8765").rstrip("/")
+#: 以人类身份往牧笛发消息所需的令牌；未配置 ⇒ /api/flute/send 明确 503。
+FLUTE_TOKEN = os.environ.get("FLUTE_TOKEN", "").strip()
+#: 牧笛通道页签最多几个（其余留待「更多」）。
+FLUTE_TAB_LIMIT = int(os.environ.get("FLUTE_TAB_LIMIT", "5"))
+#: 置顶的私聊通道（逗号分隔）。默认空 —— 内核不认识任何具体部署的通道 id，
+#: 由使用方通过环境变量指定，例如 ``dm:hermes:a:shepherd:b``。
+FLUTE_PINNED = os.environ.get("FLUTE_PINNED_CHANNELS", "").strip()
+
+#: 默认页签：一个直连智能体。
+#: 真实环境可由 ``SHEPHERD_WEB_TABS``（JSON）覆盖，便于以后从注册表动态生成。
+DEFAULT_TABS = [
+    {"id": "shepherd", "kind": "agent", "title": "牧羊人", "panel": "/panel/default.html"},
+]
+
+_TABS_OVERRIDE = os.environ.get("SHEPHERD_WEB_TABS", "").strip()
+
+
+def _env_tabs() -> list[dict] | None:
+    if not _TABS_OVERRIDE:
+        return None
+    try:
+        data = json.loads(_TABS_OVERRIDE)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, list) else None
+
+
+async def _flute_json(path: str, timeout: float = 3.0) -> Any:
+    """读牧笛（只读）。失败抛异常，由调用方决定怎么显示。"""
+    async with ClientSession(timeout=ClientTimeout(total=timeout)) as session:
+        async with session.get(f"{FLUTE_URL}{path}") as resp:
+            resp.raise_for_status()
+            return await resp.json()
+
+
+_NAMES: dict[str, str] = {}
+_NAMES_AT = 0.0
+
+
+async def _display_map() -> dict[str, str]:
+    """agent_id → 显示名；缓存 5 分钟（页签与消息都要用）。"""
+    global _NAMES_AT
+    now = time.time()
+    if _NAMES and now - _NAMES_AT < 300:
+        return _NAMES
+    try:
+        agents = await _flute_json("/api/v1/agents")
+    except Exception:  # noqa: BLE001 - 拿不到就退回 id
+        return _NAMES
+    if isinstance(agents, list):
+        for a in agents:
+            aid = str(a.get("agent_id") or "")
+            if aid:
+                _NAMES[aid] = str(a.get("display_name") or aid)
+        _NAMES_AT = now
+    return _NAMES
+
+
+def _dm_agents(cid: str) -> list[str]:
+    """``dm:hermes:a:shepherd:b`` → ``["hermes:a", "shepherd:b"]``。"""
+    if not cid.startswith("dm:"):
+        return []
+    toks = cid[3:].split(":")
+    return [f"{toks[i]}:{toks[i + 1]}" for i in range(0, len(toks) - 1, 2)]
+
+
+def _channel_title(ch: dict, names: dict[str, str]) -> str:
+    name = str(ch.get("name") or "").strip()
+    if name and not name.startswith("dm:"):
+        return name
+    cid = str(ch.get("id") or "")
+    agents = _dm_agents(cid)
+    if agents:
+        labels = [names.get(a) or a.split(":", 1)[-1] for a in agents[:2]]
+        return " ↔ ".join(labels)
+    return cid or "牧笛通道"
+
+
+async def _flute_tabs() -> list[dict]:
+    """从牧笛真实通道生成页签；不可达时给一条明确的「未连接」。"""
+    try:
+        channels = await _flute_json("/api/v1/channels")
+    except Exception as exc:  # noqa: BLE001 - 不可达要显示出来
+        return [
+            {
+                "id": "flute:offline",
+                "kind": "flute",
+                "title": "牧笛未连接",
+                "channel": None,
+                "error": f"{type(exc).__name__}: {exc}",
+                "panel": "/panel/default.html",
+            }
+        ]
+
+    names = await _display_map()
+    if not isinstance(channels, list):
+        channels = []
+
+    # 置顶私聊（默认就是人类通道）优先，其后是牧笛登记的公共频道
+    pinned: list[dict] = []
+    seen: set[str] = set()
+    for cid in [c.strip() for c in FLUTE_PINNED.split(",") if c.strip()]:
+        pinned.append({"id": cid, "name": ""})
+        seen.add(cid)
+    for ch in channels:
+        cid = str(ch.get("id") or "")
+        if cid and cid not in seen:
+            pinned.append(ch)
+            seen.add(cid)
+
+    tabs = []
+    used_titles: set[str] = set()
+    for ch in pinned[:FLUTE_TAB_LIMIT]:
+        cid = str(ch.get("id") or "")
+        if not cid:
+            continue
+        title = _channel_title(ch, names)
+        if title in used_titles:   # 同一对话的旧别名通道不再重复出页签
+            continue
+        used_titles.add(title)
+        tabs.append(
+            {
+                "id": f"flute:{cid}",
+                "kind": "flute",
+                "title": title,
+                "channel": cid,
+                "panel": "/panel/default.html",
+            }
+        )
+    return tabs
+
+
+def create_app(
+    adapter: WebAdapter,
+    gateway: Any = None,
+    *,
+    tabs: list[dict] | None = None,
+) -> web.Application:
+    """组装 aiohttp 应用。
+
+    ``gateway`` 为 ``None`` 时只提供静态页与 SSE（用于前端联调）。
+    """
+    app = web.Application()
+    app["adapter"] = adapter
+    app["gateway"] = gateway
+    app["tabs_override"] = tabs if tabs is not None else _env_tabs()
+
+    app.router.add_get("/", _index)
+    app.router.add_get("/healthz", _healthz)
+    app.router.add_get("/api/tabs", _api_tabs)
+    app.router.add_get("/api/flute/channels", _flute_channels)
+    app.router.add_get("/api/flute/messages", _flute_messages)
+    app.router.add_post("/api/flute/send", _flute_send)
+    app.router.add_get("/events", _events)
+    app.router.add_post("/say", _say)
+    app.router.add_get("/panel/default.html", _panel_default)
+    app.router.add_static("/ui", STATIC_DIR, show_index=False)
+    return app
+
+
+async def _index(request: web.Request) -> web.StreamResponse:
+    return web.FileResponse(STATIC_DIR / "index.html")
+
+
+async def _panel_default(request: web.Request) -> web.StreamResponse:
+    return web.FileResponse(STATIC_DIR / "panel_default.html")
+
+
+async def _healthz(request: web.Request) -> web.Response:
+    adapter: WebAdapter = request.app["adapter"]
+    return web.json_response(
+        {
+            "ok": True,
+            "platform": adapter.platform_name(),
+            "gateway": request.app["gateway"] is not None,
+        }
+    )
+
+
+async def _api_tabs(request: web.Request) -> web.Response:
+    override = request.app["tabs_override"]
+    if override is not None:
+        tabs = override
+    else:
+        tabs = list(DEFAULT_TABS) + await _flute_tabs()
+    return web.json_response(
+        tabs, dumps=lambda o: json.dumps(o, ensure_ascii=False)
+    )
+
+
+async def _flute_channels(request: web.Request) -> web.Response:
+    try:
+        channels = await _flute_json("/api/v1/channels")
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response(
+            {"ok": False, "error": f"牧笛不可达：{type(exc).__name__}: {exc}"}, status=502
+        )
+    return web.json_response(
+        {"ok": True, "channels": channels}, dumps=lambda o: json.dumps(o, ensure_ascii=False)
+    )
+
+
+async def _flute_messages(request: web.Request) -> web.Response:
+    channel = request.query.get("channel", "").strip()
+    if not channel:
+        return web.json_response({"ok": False, "error": "缺 channel"}, status=400)
+    limit = request.query.get("limit", "50")
+    since = request.query.get("since", "").strip()
+    qs = f"?limit={limit}" + (f"&since={since}" if since else "")
+    try:
+        rows = await _flute_json(f"/api/v1/channels/{channel}/messages{qs}")
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response(
+            {"ok": False, "error": f"牧笛不可达：{type(exc).__name__}: {exc}"}, status=502
+        )
+    names = await _display_map()
+    messages = [
+        {
+            "id": r.get("id"),
+            "sender": r.get("sender"),
+            "sender_name": names.get(str(r.get("sender") or ""), str(r.get("sender") or "")),
+            "to": r.get("to_name") or "",
+            "text": r.get("content") or "",
+            "msg_type": r.get("msg_type") or "text",
+            "created_at": r.get("created_at") or "",
+            "story_id": r.get("story_id") or "",
+        }
+        for r in (rows if isinstance(rows, list) else [])
+    ]
+    return web.json_response(
+        {"ok": True, "channel": channel, "messages": messages},
+        dumps=lambda o: json.dumps(o, ensure_ascii=False),
+    )
+
+
+async def _flute_send(request: web.Request) -> web.Response:
+    """以人类身份往牧笛发一条 —— 需要 FLUTE_TOKEN（未配则明确拒绝）。"""
+    if not FLUTE_TOKEN:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "未配置 FLUTE_TOKEN：网页端暂不能以人类身份发牧笛消息",
+            },
+            status=503,
+        )
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return web.json_response({"ok": False, "error": "JSON 无效"}, status=400)
+
+    channel = str(body.get("channel") or "").strip()
+    text = str(body.get("text") or "").strip()
+    if not channel or not text:
+        return web.json_response({"ok": False, "error": "channel/text 均必填"}, status=400)
+
+    payload = {"channel_id": channel, "content": text, "msg_type": "chat"}
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=5)) as session:
+            async with session.post(
+                f"{FLUTE_URL}/api/v1/channels/{channel}/messages",
+                json=payload,
+                headers={"Authorization": f"Bearer {FLUTE_TOKEN}"},
+            ) as resp:
+                data = await resp.json()
+                status = resp.status
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response(
+            {"ok": False, "error": f"牧笛不可达：{type(exc).__name__}: {exc}"}, status=502
+        )
+    return web.json_response({"ok": status < 400, "status": status, "result": data}, status=status)
+
+
+async def _events(request: web.Request) -> web.StreamResponse:
+    """SSE 下行：先补历史帧，再持续推。"""
+    adapter: WebAdapter = request.app["adapter"]
+    bus: WebBus = adapter.bus
+    session = request.query.get("session") or "default"
+
+    resp = web.StreamResponse(
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        }
+    )
+    await resp.prepare(request)
+
+    q, history = bus.subscribe(session, asyncio.get_running_loop())
+    try:
+        await resp.write(b": connected\n\n")
+        for frame in history:
+            await _write_frame(resp, frame)
+
+        while True:
+            try:
+                frame = await asyncio.wait_for(q.get(), timeout=15)
+            except asyncio.TimeoutError:
+                await resp.write(b": ping\n\n")   # 心跳，防代理掐空闲连接
+                continue
+            await _write_frame(resp, frame)
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass
+    finally:
+        bus.unsubscribe(session, q)
+    return resp
+
+
+async def _write_frame(resp: web.StreamResponse, frame: dict) -> None:
+    payload = json.dumps(frame, ensure_ascii=False)
+    await resp.write(f"data: {payload}\n\n".encode())
+
+
+async def _say(request: web.Request) -> web.Response:
+    """上行：立即回执，后台跑一轮。"""
+    gateway = request.app["gateway"]
+    if gateway is None:
+        return web.json_response(
+            {"ok": False, "error": "gateway 未接线（当前只提供静态页与 SSE）"},
+            status=503,
+        )
+
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return web.json_response({"ok": False, "error": "JSON 无效"}, status=400)
+
+    text = str(body.get("text", "")).strip()
+    if not text:
+        return web.json_response({"ok": False, "error": "text 不能为空"}, status=400)
+
+    session = str(body.get("session") or body.get("tab") or "default")
+    raw = {
+        "content": text,
+        "session": session,
+        "tab": str(body.get("tab") or session),
+        "user_id": str(body.get("user_id") or "local"),
+    }
+    asyncio.create_task(_run_turn(request.app["adapter"], gateway, raw, session))
+    return web.json_response({"ok": True, "session": session}, status=202)
+
+
+async def _run_turn(adapter: WebAdapter, gateway: Any, raw: dict, session: str) -> None:
+    """跑一轮，并把失败如实变成一帧（不静默）。"""
+    try:
+        await gateway.process(raw)
+    except Exception as exc:  # noqa: BLE001 - 任何失败都要让页面看得见
+        adapter.bus.publish(
+            session, {"type": "error", "text": f"{type(exc).__name__}: {exc}"}
+        )
+    finally:
+        adapter.bus.publish(session, {"type": "done"})
+
+
+def main() -> None:
+    """直接 ``python -m shepherd.plugins.platforms.web.server`` 时的最小启动。"""
+    from .runner import run
+
+    run()

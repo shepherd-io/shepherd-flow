@@ -1,0 +1,230 @@
+/* 平台壳：左页签 / 中对话 / 右面板。
+   三件事：拉页签、切页签（换 SSE 会话）、发消息/看牧笛时间线。
+   右栏是 iframe —— 垂类想换面板只换 iframe 的 src，壳不用改。 */
+
+const tabsEl = document.getElementById('tabs');
+const chat = document.getElementById('chat');
+const modeBadge = document.getElementById('mode');
+const chatTitle = document.getElementById('chat-title');
+const panelTitle = document.getElementById('panel-title');
+const panel = document.getElementById('panel');
+const form = document.getElementById('say-form');
+const input = document.getElementById('say-input');
+
+const KIND_LABEL = { agent: '智能体', flute: '牧笛', vertical: '垂类' };
+const PLACEHOLDER = {
+  agent: '对牧羊人说点什么…',
+  flute: '牧笛通道：当前只读（人类身份发送待接入）',
+  vertical: '垂类面板…',
+};
+
+const state = { tabs: [], activeId: '', es: null, timer: null, lastStory: null };
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function scrollDown() { chat.scrollTop = chat.scrollHeight; }
+
+function note(text, isError) {
+  chat.appendChild(el('div', isError ? 'op err' : 'op', text));
+  scrollDown();
+}
+
+function bubble(who, text) {
+  const n = el('div', 'msg');
+  n.appendChild(el('span', 'meta', who));
+  n.appendChild(document.createTextNode(text));
+  chat.appendChild(n);
+  scrollDown();
+}
+
+function shortLabel(name, id) {
+  return (name && name !== id) ? name : shortSender(id);
+}
+
+function shortSender(id) {
+  if (!id) return '?';
+  const tail = String(id).split(':').pop();
+  return tail.replace(/-sheep$/, '羊').replace(/^shepherd-/, '');
+}
+
+/* ── 页签 ───────────────────────────────────────────── */
+
+async function loadTabs() {
+  const res = await fetch('/api/tabs');
+  state.tabs = await res.json();
+
+  tabsEl.innerHTML = '';
+  state.tabs.forEach((t) => {
+    const li = el('li', 'tab');
+    li.dataset.id = t.id;
+    li.appendChild(el('span', 'tab-title', t.title));
+    li.appendChild(el('span', 'tab-kind', KIND_LABEL[t.kind] || t.kind));
+    li.addEventListener('click', () => activate(t.id));
+    tabsEl.appendChild(li);
+  });
+
+  if (state.tabs.length) activate(state.tabs[0].id);
+}
+
+function activate(id) {
+  const tab = state.tabs.find((t) => t.id === id);
+  if (!tab) return;
+
+  state.activeId = id;
+  [...tabsEl.children].forEach((li) => li.classList.toggle('active', li.dataset.id === id));
+
+  chatTitle.textContent = tab.title;
+  panelTitle.textContent = tab.kind === 'vertical' ? '垂类面板' : '当前 Story';
+
+  const src = tab.panel || '/panel/default.html';
+  if (panel.getAttribute('src') !== src) panel.setAttribute('src', src);
+
+  chat.innerHTML = '';
+  state.lastStory = null;
+  pushContext();
+
+  stopLive();
+  if (tab.kind === 'flute') startFlute(tab);
+  else startChat(tab);
+}
+
+function pushContext() {
+  const tab = state.tabs.find((t) => t.id === state.activeId);
+  if (!tab || !panel.contentWindow) return;
+  panel.contentWindow.postMessage({ type: 'context', payload: { tab, active: state.activeId } }, '*');
+  if (state.lastStory) panel.contentWindow.postMessage({ type: 'story', payload: state.lastStory }, '*');
+}
+
+panel.addEventListener('load', pushContext);
+
+window.addEventListener('message', (ev) => {
+  const msg = ev.data;
+  if (!msg) return;
+  if (msg.type === 'activate' && msg.tabId) activate(msg.tabId);
+  if (msg.type === 'ready') pushContext();
+});
+
+/* ── 直连智能体：SSE ─────────────────────────────────── */
+
+function stopLive() {
+  if (state.es) { state.es.close(); state.es = null; }
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+}
+
+function startChat(tab) {
+  input.disabled = false;
+  input.placeholder = PLACEHOLDER.agent;
+  modeBadge.textContent = '连接中…';
+
+  const es = new EventSource(`/events?session=${encodeURIComponent(tab.id)}`);
+  state.es = es;
+
+  es.onopen = () => { modeBadge.textContent = '实时连接已建立'; };
+  es.onerror = () => { modeBadge.textContent = '断开，自动重连中…'; };
+
+  es.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.tab && m.tab !== state.activeId) return;
+
+    switch (m.type) {
+      case 'message': bubble(m.who || '牧羊人', m.text || ''); break;
+      case 'delta':   bubble('牧羊人', m.text || ''); break;
+      case 'typing':  modeBadge.textContent = m.state === 'start' ? '思考中…' : '实时连接已建立'; break;
+      case 'story':
+        state.lastStory = m.story;
+        if (panel.contentWindow) panel.contentWindow.postMessage({ type: 'story', payload: m.story }, '*');
+        break;
+      case 'error':   note(m.text || '未知错误', true); break;
+      case 'done':    modeBadge.textContent = '实时连接已建立'; break;
+    }
+  };
+}
+
+/* ── 牧笛通道：只读时间线（轮询）────────────────────── */
+
+function startFlute(tab) {
+  input.disabled = true;
+  input.placeholder = PLACEHOLDER.flute;
+  modeBadge.textContent = '牧笛 · 只读';
+
+  if (!tab.channel) {
+    note(tab.error || '牧笛通道未就绪', true);
+    return;
+  }
+
+  let rendered = '';
+  const tick = async () => {
+    try {
+      const res = await fetch(`/api/flute/messages?channel=${encodeURIComponent(tab.channel)}&limit=50`);
+      const data = await res.json();
+      if (!data.ok) { note(data.error || '读取失败', true); return; }
+
+      const sig = data.messages.map((m) => m.id).join(',');
+      if (sig === rendered) return;
+      rendered = sig;
+
+      chat.innerHTML = '';
+      if (!data.messages.length) { note('这个通道还没有消息'); return; }
+      data.messages.forEach((m) => {
+        const item = el('div', 'a2a');
+        item.dataset.type = m.msg_type || 'chat';
+        const row = el('div', 'row');
+        row.appendChild(el('span', 'from', shortLabel(m.sender_name, m.sender)));
+        if (m.to) { row.appendChild(el('span', null, '→')); row.appendChild(el('span', 'to', shortSender(m.to))); }
+        row.appendChild(el('span', 'type', (m.msg_type || '').toUpperCase()));
+        if (m.created_at) row.appendChild(el('span', 'type', m.created_at.slice(11, 16)));
+        item.appendChild(row);
+        item.appendChild(el('div', 'body', m.text));
+        chat.appendChild(item);
+      });
+      scrollDown();
+      modeBadge.textContent = `牧笛 · ${data.messages.length} 条`;
+    } catch (err) {
+      note(`读取失败：${err}`, true);
+    }
+  };
+
+  tick();
+  state.timer = setInterval(tick, 2500);
+}
+
+/* ── 发送（仅直连智能体页签）────────────────────────── */
+
+form.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const text = input.value.trim();
+  if (!text) return;
+
+  const tab = state.tabs.find((t) => t.id === state.activeId);
+  if (!tab || tab.kind === 'flute') return;
+
+  const mine = el('div', 'msg me');
+  mine.appendChild(el('span', 'meta', '我'));
+  mine.appendChild(document.createTextNode(text));
+  chat.appendChild(mine);
+  scrollDown();
+
+  input.value = '';
+
+  try {
+    const res = await fetch('/say', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text, tab: state.activeId, session: state.activeId }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      note(`上行失败 HTTP ${res.status}${err.error ? '：' + err.error : ''}`, true);
+    }
+  } catch (err) {
+    note(`上行失败：${err}`, true);
+  }
+});
+
+loadTabs();

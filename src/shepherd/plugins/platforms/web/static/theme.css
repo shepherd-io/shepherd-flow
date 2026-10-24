@@ -1,0 +1,25 @@
+/* 🎨 换脸只改这个文件 —— 结构在 base.css，不许动 */
+:root {
+  --bg: #0f1115;
+  --panel: #151920;
+  --line: #232a35;
+  --fg: #e6e9ef;
+  --muted: #8b95a5;
+  --bubble: #1b212b;
+  --bubble-me: #1d2a3d;
+  --input-bg: #10141a;
+  --accent: #4c8dff;
+  --accent-fg: #ffffff;
+  --badge-bg: #1d2a3d;
+  --badge-fg: #9dc0ff;
+  --danger: #ff6b6b;
+  --radius: 10px;
+  --font: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* A2A 类型色 */
+  --t-task: #7aa2ff;
+  --t-feedback: #ffb454;
+  --t-reply: #59d9a5;
+  --t-deliver: #b48cff;
+}

@@ -1,0 +1,45 @@
+# 网页平台插件清单 · Web platform manifest
+#
+# 范围：**只登记**。与飞书/牧笛两通道同一纪律 —— 清单声明「我需要什么配置」，
+# 判定与取值仍走网关既有路径。
+#
+# 本通道是**本机通道**：默认只绑 127.0.0.1，令牌由 HTTP 层校验；
+# 不声明公网可达的任何凭据。
+
+name: web
+label: 网页
+version: "1.0"
+
+config_schema:
+  host:
+    type: str
+    required: false
+    default: "127.0.0.1"
+    secret: false
+    description: 绑定地址；默认仅本机，改 0.0.0.0 等于把通道暴露到局域网
+  port:
+    type: int
+    required: false
+    default: 8800
+    secret: false
+    description: 监听端口
+  session_ttl:
+    type: int
+    required: false
+    default: 0
+    secret: false
+    description: 浏览器会话空闲上限（秒）；0 = 跟随内核默认
+
+# 能力声明（照适配器实现逐项核对，不臆断）：
+#   rich      false ← 没有富形态，只有文本帧
+#   reaction  false ← send_reaction 明确返回不支持
+#   edit      false ← 不做原地编辑（每次输出是一帧新增）
+#   progress  true  ← 覆写 on_processing_start / on_processing_complete
+#   threading false ← 没有话题
+capabilities:
+  rich: false
+  reaction: false
+  edit: false
+  progress: true
+  threading: false
+  max_len: 0

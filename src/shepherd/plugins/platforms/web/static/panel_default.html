@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="/ui/base.css">
+  <link rel="stylesheet" href="/ui/theme.css">
+  <style>
+    body { padding: 14px; min-height: auto; }
+    .story-title { font-size: 16px; font-weight: 700; margin: 0 0 4px; }
+    .story-meta { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+    .steps { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+    .step { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); margin-top: 6px; flex: 0 0 auto; }
+    .step[data-state="done"] .dot { background: var(--t-deliver); }
+    .step[data-state="running"] .dot { background: var(--t-feedback); }
+    .step[data-state="failed"] .dot { background: var(--danger); }
+    .empty { color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div id="root" class="empty">等待 Story…</div>
+  <script>
+    // 面板契约：接收壳推送的 {type:'context'|'story', payload}
+    let story = null;
+
+    function render() {
+      const root = document.getElementById('root');
+      if (!story) { root.className = 'empty'; root.textContent = '等待 Story…'; return; }
+      root.className = '';
+      root.innerHTML = '';
+
+      const h = document.createElement('div');
+      h.className = 'story-title';
+      h.textContent = story.title || '(未命名)';
+      root.appendChild(h);
+
+      const meta = document.createElement('div');
+      meta.className = 'story-meta';
+      meta.textContent = `${story.id || ''} · ${story.status || ''} · ${(story.steps || []).length} 步`;
+      root.appendChild(meta);
+
+      if (!(story.steps || []).length) {
+        root.appendChild(Object.assign(document.createElement('div'), {
+          className: 'empty', textContent: '还没有步骤'
+        }));
+        return;
+      }
+
+      const ul = document.createElement('ul');
+      ul.className = 'steps';
+      story.steps.forEach((s) => {
+        const li = document.createElement('li');
+        li.className = 'step';
+        li.dataset.state = s.state || 'pending';
+        li.appendChild(Object.assign(document.createElement('span'), { className: 'dot' }));
+        const body = document.createElement('div');
+        body.textContent = s.text;
+        li.appendChild(body);
+        ul.appendChild(li);
+      });
+      root.appendChild(ul);
+    }
+
+    window.addEventListener('message', (ev) => {
+      const msg = ev.data;
+      if (!msg) return;
+      if (msg.type === 'story') { story = msg.payload; render(); }
+      if (msg.type === 'context') { /* 壳告知当前页签；默认面板不需要 */ }
+    });
+
+    // 主动向壳要一次当前 story（防止 iframe 加载晚于首帧）
+    parent.postMessage({ type: 'ready' }, '*');
+  </script>
+</body>
+</html>
