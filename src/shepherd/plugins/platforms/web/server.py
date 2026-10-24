@@ -657,10 +657,20 @@ async def _say(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "session": session}, status=202)
 
 
+def _run_turn_sync(gateway: Any, raw: dict) -> None:
+    """在工作线程里跑一整轮（自带事件循环）。"""
+    asyncio.run(gateway.process(raw))
+
+
 async def _run_turn(adapter: WebAdapter, gateway: Any, raw: dict, session: str) -> None:
-    """跑一轮，并把失败如实变成一帧（不静默）。"""
+    """跑一轮，并把失败如实变成一帧（不静默）。
+
+    🔴 必须放线程里：agent 的工具（terminal / 子进程）是**同步阻塞**的，
+    直接在事件循环里跑会把 SSE、静态页、健康检查一起堵死 —— 连 agent 自己
+    ``curl`` 本机都会卡住。
+    """
     try:
-        await gateway.process(raw)
+        await asyncio.get_running_loop().run_in_executor(None, _run_turn_sync, gateway, raw)
     except Exception as exc:  # noqa: BLE001 - 任何失败都要让页面看得见
         adapter.bus.publish(
             session, {"type": "error", "text": f"{type(exc).__name__}: {exc}"}
