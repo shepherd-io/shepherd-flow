@@ -208,6 +208,34 @@ function startFlute(tab) {
 
 /* ── 发送（仅直连智能体页签）────────────────────────── */
 
+/* iOS 键盘高度：让输入区跟着键盘上移，而不是被盖住 */
+if (window.visualViewport) {
+  const syncViewport = () => {
+    document.documentElement.style.setProperty('--vvh', `${window.visualViewport.height}px`);
+  };
+  window.visualViewport.addEventListener('resize', syncViewport);
+  window.visualViewport.addEventListener('scroll', syncViewport);
+  syncViewport();
+}
+
+/* 输入框自适应高度（最多 5 行左右） */
+function autoGrow() {
+  if (!input || input.tagName !== 'TEXTAREA') return;
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 132) + 'px';
+}
+
+if (input) {
+  input.addEventListener('input', autoGrow);
+  input.addEventListener('keydown', (ev) => {
+    // 回车发送，Shift+回车换行；中文输入法组字中不拦
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      form.requestSubmit();
+    }
+  });
+}
+
 form.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const text = input.value.trim();
@@ -223,6 +251,7 @@ form.addEventListener('submit', async (ev) => {
   scrollDown();
 
   input.value = '';
+  autoGrow();
 
   try {
     const res = await fetch('say', {
