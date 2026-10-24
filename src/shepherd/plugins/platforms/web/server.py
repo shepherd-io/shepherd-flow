@@ -509,6 +509,21 @@ def _latest_web_session_id(user: str) -> str:
         return ""
 
 
+def _canonical_user(user: Any) -> str:
+    """这个人在内核里的身份：绑了别的通道就用那个 id（会话/记忆都按它走）。"""
+    if user is None:
+        return ""
+    return getattr(user, "identity_id", "") or getattr(user, "username", "")
+
+
+INJECTED_PREFIXES = ("【系统上下文", "【框架注入", "[框架注入", "[系统上下文")
+
+
+def _is_injected(text: str) -> bool:
+    """网关自己注入的上下文块不是「人说的话」，别在聊天记录里当气泡显示。"""
+    return text.lstrip().startswith(INJECTED_PREFIXES)
+
+
 async def _agent_history(
     gateway: Any, user: str, chat_id: str, limit: int = 80, store: Any = None
 ) -> list[dict]:
@@ -516,7 +531,14 @@ async def _agent_history(
     if gateway is None:
         return []
     tab = chat_id[4:] if chat_id.startswith("web:") else chat_id
-    sid = store.get_session_map(user, tab) if store else ""
+    # 绑定过的身份 → 会话由内核的 session_bindings 说了算（跨通道唯一真源）
+    sid = ""
+    try:
+        sid = gateway.session_manager.bound_session(user) or ""
+    except Exception:  # noqa: BLE001
+        sid = ""
+    if not sid and store:
+        sid = store.get_session_map(user, tab)
     if not sid:
         try:
             sid = gateway.session_manager.current_session_id(user, chat_id) or ""
@@ -535,7 +557,11 @@ async def _agent_history(
         except Exception:  # noqa: BLE001
             msgs = []
         if msgs:
-            return [m for m in msgs if m.get("role") in ("user", "assistant")]
+            return [
+                m for m in msgs
+                if m.get("role") in ("user", "assistant")
+                and not _is_injected(str(m.get("content") or ""))
+            ]
     return []
 
 
@@ -556,7 +582,7 @@ async def _history(request: web.Request) -> web.Response:
     tab = request.query.get("tab", "").strip() or "shepherd"
     limit = min(int(request.query.get("limit", "80")), 300)
     msgs = await _agent_history(
-        gateway, getattr(user, "username", ""), f"web:{tab}", limit, request.app.get("store")
+        gateway, _canonical_user(user), f"web:{tab}", limit, request.app.get("store")
     )
     return web.json_response(
         {"ok": True, "tab": tab, "messages": msgs},
@@ -576,7 +602,7 @@ async def _api_tabs(request: web.Request) -> web.Response:
     for t in tabs:
         if t.get("kind") == "agent":
             msgs = await _agent_history(
-                gateway, getattr(user, "username", ""), f"web:{t['id']}", 2,
+                gateway, _canonical_user(user), f"web:{t['id']}", 2,
                 request.app.get("store"),
             )
             if msgs:
@@ -749,7 +775,10 @@ async def _say(request: web.Request) -> web.Response:
         "content": text,
         "session": session,
         "tab": str(body.get("tab") or session),
-        "user_id": str(getattr(user, "username", "") or "local"),
+        # 绑定过身份 ⇒ 用那个人在别的通道上的 id，会话/记忆就此打通
+        "user_id": str(
+            getattr(user, "identity_id", "") or getattr(user, "username", "") or "local"
+        ),
     }
     asyncio.create_task(
         _run_turn(request.app["adapter"], gateway, raw, session, request.app.get("store"))

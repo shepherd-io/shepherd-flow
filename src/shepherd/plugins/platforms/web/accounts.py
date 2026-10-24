@@ -55,6 +55,11 @@ def main(argv: list[str] | None = None) -> int:
     p_pw.add_argument("--username", required=True)
     p_pw.add_argument("--password-stdin", action="store_true")
 
+    p_id = sub.add_parser("set-identity", help="绑定到别的通道的身份（飞书 open_id）")
+    p_id.add_argument("--username", required=True)
+    p_id.add_argument("--identity", required=True,
+                      help="对方通道的 user_id，例如飞书 ou_xxx；传空串表示解绑")
+
     p_fl = sub.add_parser("set-flute", help="绑定牧笛身份与令牌")
     p_fl.add_argument("--username", required=True)
     p_fl.add_argument("--agent", required=True, help="牧笛 agent_id，例如 human:mumu")
@@ -82,6 +87,17 @@ def main(argv: list[str] | None = None) -> int:
         print("已更新" if ok else "用户不存在")
         return 0 if ok else 1
 
+    if args.cmd == "set-identity":
+        ok = store.set_identity(args.username, args.identity)
+        if not ok:
+            print("用户不存在")
+            return 1
+        if args.identity:
+            print(f"已绑定：{args.username} ↔ {args.identity}（同一段对话、同一份记忆）")
+        else:
+            print(f"已解绑：{args.username}")
+        return 0
+
     if args.cmd == "set-flute":
         ok = store.set_flute_agent(args.username, args.agent)
         if not ok:
@@ -101,12 +117,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "list":
         with store._conn() as c:  # noqa: SLF001 - CLI 内部使用
             rows = c.execute(
-                "SELECT username, flute_agent, created_at, disabled FROM web_users ORDER BY id"
+                "SELECT username, flute_agent, identity_id, created_at, disabled FROM web_users ORDER BY id"
             ).fetchall()
         for r in rows:
             token = load_flute_token(_secrets_dir(), r["username"]) if r["flute_agent"] else ""
             print(
-                f"{r['username']}\t{r['flute_agent'] or '-'}\t"
+                f"{r['username']}\t{r['flute_agent'] or '-'}\t{r['identity_id'] or '-'}\t"
                 f"{'有令牌' if token else '无令牌'}\t"
                 f"{'停用' if r['disabled'] else '启用'}"
             )

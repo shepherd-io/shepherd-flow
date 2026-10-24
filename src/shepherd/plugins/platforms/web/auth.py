@@ -39,9 +39,16 @@ class User:
     id: int
     username: str
     flute_agent: str = ""
+    #: 这个人在别的通道上的身份（如飞书 open_id）。绑了 ⇒ 各通道共享同一段对话。
+    identity_id: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "username": self.username, "flute_agent": self.flute_agent}
+        return {
+            "id": self.id,
+            "username": self.username,
+            "flute_agent": self.flute_agent,
+            "identity_id": self.identity_id,
+        }
 
 
 # ── 口令 ────────────────────────────────────────────────
@@ -100,7 +107,8 @@ class AuthStore:
                     created_at REAL NOT NULL,
                     disabled INTEGER NOT NULL DEFAULT 0,
                     must_set_password INTEGER NOT NULL DEFAULT 0,
-                    setup_hash TEXT NOT NULL DEFAULT ''
+                    setup_hash TEXT NOT NULL DEFAULT '',
+                    identity_id TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS web_sessions (
                     token_hash TEXT PRIMARY KEY,
@@ -131,6 +139,7 @@ class AuthStore:
             for ddl in (
                 "ALTER TABLE web_users ADD COLUMN must_set_password INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE web_users ADD COLUMN setup_hash TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE web_users ADD COLUMN identity_id TEXT NOT NULL DEFAULT ''",
             ):
                 try:
                     c.execute(ddl)
@@ -213,6 +222,19 @@ class AuthStore:
             )
             return cur.rowcount > 0
 
+    def set_identity(self, username: str, identity_id: str) -> bool:
+        """把网页账号绑到另一个通道的身份（飞书 open_id）上。
+
+        绑了之后：网页和那个通道说的是同一段对话、同一个记忆。
+        """
+        identity_id = identity_id.strip()
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE web_users SET identity_id=? WHERE username=?",
+                (identity_id, username),
+            )
+            return cur.rowcount > 0
+
     def get_user(self, username: str) -> sqlite3.Row | None:
         with self._conn() as c:
             return c.execute(
@@ -229,7 +251,12 @@ class AuthStore:
             return None
         if not check_password(password, row["pw_salt"], row["pw_hash"]):
             return None
-        return User(id=row["id"], username=row["username"], flute_agent=row["flute_agent"])
+        return User(
+            id=row["id"],
+            username=row["username"],
+            flute_agent=row["flute_agent"],
+            identity_id=row["identity_id"] or "",
+        )
 
     # 会话
 
@@ -250,7 +277,7 @@ class AuthStore:
         now = time.time()
         with self._conn() as c:
             row = c.execute(
-                "SELECT s.user_id, s.expires_at, u.username, u.flute_agent "
+                "SELECT s.user_id, s.expires_at, u.username, u.flute_agent, u.identity_id "
                 "FROM web_sessions s JOIN web_users u ON u.id = s.user_id "
                 "WHERE s.token_hash=? AND u.disabled=0",
                 (_sha256(token),),
@@ -265,6 +292,7 @@ class AuthStore:
                 id=int(row["user_id"]),
                 username=row["username"],
                 flute_agent=row["flute_agent"] or "",
+                identity_id=row["identity_id"] or "",
             )
 
     def delete_session(self, token: str) -> None:

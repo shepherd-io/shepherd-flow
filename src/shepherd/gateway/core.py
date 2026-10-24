@@ -531,12 +531,69 @@ class SessionManager:
         # 内存模式下最近封存会话的 root（TTL/token 自然延续用）。DB 模式下以 DB 查询为准。
         self._last_sealed_root: dict[str, str] = {}
 
+        self._ensure_binding_table()
+
     # ── DB helpers ──────────────────────────────
 
     def _db_connect(self) -> sqlite3.Connection:
         """Open a connection to runtime.db (for sessions/messages)."""
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    # ── 身份级粘性会话 · Identity-sticky session ─────────────
+    #
+    # 同一个人在飞书 / 网页 / 桌面说的是同一段对话：会话按 user_id 绑死，
+    # 不受 30 分钟 TTL 与进程边界影响。跨通道合并的唯一支点就是这里 ——
+    # 前提是各通道对这个人的 user_id 是同一个（见 web 账户的 identity_id）。
+
+    def _ensure_binding_table(self) -> None:
+        if not self.db_path:
+            return
+        with self._db_connect() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS session_bindings (
+                    user_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+                )"""
+            )
+
+    def bound_session(self, user_id: str) -> str:
+        """该身份当前粘住的会话 id（没有 → 空串）。只读查询。"""
+        return self._bound_session(user_id) or ""
+
+    def _bound_session(self, user_id: str) -> Optional[str]:
+        if not self.db_path:
+            return None
+        with self._db_connect() as conn:
+            row = conn.execute(
+                "SELECT session_id FROM session_bindings WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        return row["session_id"] if row else None
+
+    def _bind_session(self, user_id: str, session_id: str) -> None:
+        if not self.db_path:
+            return
+        with self._db_connect() as conn:
+            conn.execute(
+                "INSERT INTO session_bindings(user_id, session_id, updated_at) "
+                "VALUES (?,?,datetime('now','localtime')) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "session_id=excluded.session_id, updated_at=excluded.updated_at",
+                (user_id, session_id),
+            )
+
+    def _unbind_session(self, user_id: str, session_id: str) -> None:
+        if not self.db_path:
+            return
+        with self._db_connect() as conn:
+            conn.execute(
+                "DELETE FROM session_bindings WHERE user_id = ? AND session_id = ?",
+                (user_id, session_id),
+            )
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
@@ -649,6 +706,8 @@ class SessionManager:
         if self.db_path:
             with self._db_connect() as conn:
                 self._mark_sealed_in_db(conn, record.session_id, reason)
+            # 会话被封存 ⇒ 解绑，下一次开新会话（/new、换 story、TTL 结束都走这里）
+            self._unbind_session(user_id, record.session_id)
         if reason in _NEW_ROOT_REASONS:
             self._new_root_request[user_id] = reason
         else:
@@ -769,6 +828,33 @@ class SessionManager:
         # 待处理「开新 root」请求 → 跳过复用，直接开新会话。
         pending_reason = self._new_root_request.pop(user_id, None)
 
+        # 0.5 Identity-sticky session: 同一个人 → 同一段对话。
+        #     优先于 TTL 与 chat 边界，这样飞书 / 网页说的是同一段历史。
+        if pending_reason is None and self.db_path:
+            bound = self._bound_session(user_id)
+            if bound:
+                with self._db_connect() as conn:
+                    row = conn.execute(
+                        "SELECT root_session_id FROM sessions "
+                        "WHERE id = ? AND ended_at IS NULL",
+                        (bound,),
+                    ).fetchone()
+                if row:
+                    record = self._sessions.get(key)
+                    if record is None or record.session_id != bound:
+                        record = _SessionRecord(
+                            session_id=bound,
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            chat_type=chat_type,
+                            last_active=now,
+                            root_session_id=row["root_session_id"] or bound,
+                        )
+                        self._sessions[key] = record
+                    record.last_active = now
+                    record.message_count += 1
+                    return bound
+
         # 1. Hot path: in-memory cache (skipped when a new-root request is pending)
         if pending_reason is None and key in self._sessions:
             record = self._sessions[key]
@@ -802,6 +888,7 @@ class SessionManager:
                     last_active=now,
                     root_session_id=row["root_session_id"] if row and row["root_session_id"] else session_id,
                 )
+                self._bind_session(user_id, session_id)
                 return session_id
             # No recoverable session — seal any stale unsealed sessions for
             # this user so they don't linger forever (and can't be mis-revived).
@@ -850,6 +937,7 @@ class SessionManager:
                 session_id, user_id, chat_id, chat_type, profile_id,
                 root_session_id=root_id, parent_session_id=parent_id,
             )
+            self._bind_session(user_id, session_id)
 
         return session_id
 
