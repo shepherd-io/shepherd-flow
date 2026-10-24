@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -224,6 +225,7 @@ def create_app(
     app.router.add_get("/api/me", _me)
     app.router.add_get("/healthz", _healthz)
     app.router.add_get("/api/tabs", _api_tabs)
+    app.router.add_get("/api/history", _history)
     app.router.add_get("/api/flute/channels", _flute_channels)
     app.router.add_get("/api/flute/messages", _flute_messages)
     app.router.add_post("/api/flute/send", _flute_send)
@@ -484,12 +486,108 @@ async def _healthz(request: web.Request) -> web.Response:
     )
 
 
+def _latest_web_session_id(user: str) -> str:
+    """读内核 runtime.db，找这个用户最近的会话（只读，失败就返回空）。
+
+    注意：sessions.platform 由 profile 配置写死，别拿它区分通道 —— 这里按
+    用户 + 更新时间取，真正的「哪次是网页」由 web_session_map 记录。
+    """
+    from shepherd.paths import get_runtime_db_path
+
+    path = get_runtime_db_path()
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT id FROM sessions WHERE user_id=? "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (user,),
+        ).fetchone()
+        conn.close()
+        return row["id"] if row else ""
+    except sqlite3.Error:
+        return ""
+
+
+async def _agent_history(
+    gateway: Any, user: str, chat_id: str, limit: int = 80, store: Any = None
+) -> list[dict]:
+    """取这个会话的历史消息（user/assistant，按时间正序）。"""
+    if gateway is None:
+        return []
+    tab = chat_id[4:] if chat_id.startswith("web:") else chat_id
+    sid = store.get_session_map(user, tab) if store else ""
+    if not sid:
+        try:
+            sid = gateway.session_manager.current_session_id(user, chat_id) or ""
+        except Exception:  # noqa: BLE001 - 冷缓存/接口变化都不该让页面白屏
+            sid = ""
+    latest = _latest_web_session_id(user)
+    candidates = [x for x in (sid, latest) if x]
+    seen: list[str] = []
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.append(cand)
+        try:
+            # 走 SessionManager：它的 db_path 才是 runtime.db（消息表在这里）
+            msgs = gateway.session_manager.load_messages(cand, limit) or []
+        except Exception:  # noqa: BLE001
+            msgs = []
+        if msgs:
+            return [m for m in msgs if m.get("role") in ("user", "assistant")]
+    return []
+
+
+async def _last_flute_message(channel: str) -> dict | None:
+    try:
+        rows = await _flute_json(f"/api/v1/channels/{channel}/messages?limit=1")
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(rows, list) and rows:
+        r = rows[-1]
+        return {"text": str(r.get("content") or ""), "at": str(r.get("created_at") or "")}
+    return None
+
+
+async def _history(request: web.Request) -> web.Response:
+    gateway = request.app["gateway"]
+    user = request.get("user")
+    tab = request.query.get("tab", "").strip() or "shepherd"
+    limit = min(int(request.query.get("limit", "80")), 300)
+    msgs = await _agent_history(
+        gateway, getattr(user, "username", ""), f"web:{tab}", limit, request.app.get("store")
+    )
+    return web.json_response(
+        {"ok": True, "tab": tab, "messages": msgs},
+        dumps=lambda o: json.dumps(o, ensure_ascii=False),
+    )
+
+
 async def _api_tabs(request: web.Request) -> web.Response:
     override = request.app["tabs_override"]
     if override is not None:
         tabs = override
     else:
         tabs = list(DEFAULT_TABS) + await _flute_tabs()
+    # 列表里显示「最后一条消息」——像飞书那样
+    gateway = request.app["gateway"]
+    user = request.get("user")
+    for t in tabs:
+        if t.get("kind") == "agent":
+            msgs = await _agent_history(
+                gateway, getattr(user, "username", ""), f"web:{t['id']}", 2,
+                request.app.get("store"),
+            )
+            if msgs:
+                t["last"] = str(msgs[-1].get("content") or "")[:100]
+                t["last_role"] = msgs[-1].get("role")
+        elif t.get("kind") == "flute" and t.get("channel"):
+            last = await _last_flute_message(str(t["channel"]))
+            if last:
+                t["last"] = last["text"][:100]
+                t["last_at"] = last["at"]
+
     return web.json_response(
         tabs, dumps=lambda o: json.dumps(o, ensure_ascii=False)
     )
@@ -653,7 +751,9 @@ async def _say(request: web.Request) -> web.Response:
         "tab": str(body.get("tab") or session),
         "user_id": str(getattr(user, "username", "") or "local"),
     }
-    asyncio.create_task(_run_turn(request.app["adapter"], gateway, raw, session))
+    asyncio.create_task(
+        _run_turn(request.app["adapter"], gateway, raw, session, request.app.get("store"))
+    )
     return web.json_response({"ok": True, "session": session}, status=202)
 
 
@@ -662,7 +762,9 @@ def _run_turn_sync(gateway: Any, raw: dict) -> None:
     asyncio.run(gateway.process(raw))
 
 
-async def _run_turn(adapter: WebAdapter, gateway: Any, raw: dict, session: str) -> None:
+async def _run_turn(
+    adapter: WebAdapter, gateway: Any, raw: dict, session: str, store: Any = None
+) -> None:
     """跑一轮，并把失败如实变成一帧（不静默）。
 
     🔴 必须放线程里：agent 的工具（terminal / 子进程）是**同步阻塞**的，
@@ -675,6 +777,11 @@ async def _run_turn(adapter: WebAdapter, gateway: Any, raw: dict, session: str) 
         adapter.bus.publish(
             session, {"type": "error", "text": f"{type(exc).__name__}: {exc}"}
         )
+        # 记下「这个页签 ↔ 内核哪个会话」，历史才找得回来
+        user = str(raw.get("user_id") or "")
+        if store is not None and user:
+            sid = _latest_web_session_id(user)
+            store.save_session_map(user, str(raw.get("tab") or session), sid)
     finally:
         adapter.bus.publish(session, {"type": "done"})
 

@@ -34,7 +34,13 @@ function enterList() {
   if (panelColEl) panelColEl.classList.remove('open');
   chat.innerHTML = '';
   stopLive();
-  modeBadge.textContent = '选择会话';
+  modeBadge.textContent = '';
+  modeBadge.hidden = true;
+  const avatar = document.getElementById('avatar');
+  if (avatar && currentUser) {
+    avatar.textContent = (currentUser.username || '?').charAt(0);
+    avatar.hidden = false;
+  }
 }
 
 function enterChat(tab) {
@@ -46,6 +52,9 @@ function enterChat(tab) {
   topTitle.hidden = false;
   topTitle.textContent = tab.title;
   if (panelColEl) panelColEl.classList.remove('open');
+  modeBadge.hidden = false;
+  const avatar = document.getElementById('avatar');
+  if (avatar) avatar.hidden = true;
 }
 const PLACEHOLDER = {
   agent: '对牧羊人说点什么…',
@@ -54,6 +63,7 @@ const PLACEHOLDER = {
 };
 
 const state = { tabs: [], activeId: '', es: null, timer: null, lastStory: null };
+let currentUser = null;
 
 function csrfToken() {
   const hit = document.cookie.split('; ').find((c) => c.startsWith('sh_csrf='));
@@ -74,13 +84,22 @@ function el(tag, cls, text) {
 
 function scrollDown() { chat.scrollTop = chat.scrollHeight; }
 
+function shortTime(raw) {
+  const s = String(raw || '');
+  const m = s.match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+  if (!m) return '';
+  const today = new Date();
+  const sameDay = Number(m[2]) === today.getMonth() + 1 && Number(m[3]) === today.getDate();
+  return sameDay ? `${m[4]}:${m[5]}` : `${m[2]}-${m[3]}`;
+}
+
 function note(text, isError) {
   chat.appendChild(el('div', isError ? 'op err' : 'op', text));
   scrollDown();
 }
 
-function bubble(who, text) {
-  const n = el('div', 'msg');
+function bubble(who, text, mine) {
+  const n = el('div', mine ? 'msg me' : 'msg');
   n.appendChild(el('span', 'meta', who));
   n.appendChild(document.createTextNode(text));
   chat.appendChild(n);
@@ -108,8 +127,18 @@ async function loadTabs() {
   state.tabs.forEach((t) => {
     const li = el('li', 'tab');
     li.dataset.id = t.id;
-    li.appendChild(el('span', 'tab-title', t.title));
-    li.appendChild(el('span', 'tab-kind', KIND_LABEL[t.kind] || t.kind));
+
+    const head = el('div', 'tab-head');
+    head.appendChild(el('span', 'tab-title', t.title));
+    head.appendChild(el('span', 'tab-kind', KIND_LABEL[t.kind] || t.kind));
+    li.appendChild(head);
+
+    if (t.last) {
+      const sum = el('div', 'tab-last', String(t.last).replace(/\s+/g, ' ').slice(0, 60));
+      if (t.last_at) sum.appendChild(el('span', 'tab-time', shortTime(t.last_at)));
+      li.appendChild(sum);
+    }
+
     li.addEventListener('click', () => activate(t.id));
     tabsEl.appendChild(li);
   });
@@ -168,10 +197,12 @@ function stopLive() {
   if (state.timer) { clearInterval(state.timer); state.timer = null; }
 }
 
-function startChat(tab) {
+async function startChat(tab) {
   input.disabled = false;
   input.placeholder = PLACEHOLDER.agent;
   modeBadge.textContent = '连接中…';
+
+  await loadHistory(tab);
 
   const es = new EventSource(`events?session=${encodeURIComponent(tab.id)}`);
   state.es = es;
@@ -197,6 +228,24 @@ function startChat(tab) {
       case 'done':    modeBadge.textContent = '实时连接已建立'; break;
     }
   };
+}
+
+/* ── 历史：进会话时把之前的对话补回来 ─────────────────── */
+
+async function loadHistory(tab) {
+  try {
+    const res = await fetch(`api/history?tab=${encodeURIComponent(tab.id)}&limit=80`);
+    if (needLogin(res)) return;
+    const data = await res.json();
+    if (!data.ok) return;
+    (data.messages || []).forEach((m) => {
+      const mine = m.role === 'user';
+      bubble(mine ? '我' : (tab.title || '牧羊人'), m.content || '', mine);
+    });
+    scrollDown();
+  } catch {
+    /* 历史读不到不影响新消息 */
+  }
 }
 
 /* ── 牧笛通道：只读时间线（轮询）────────────────────── */
@@ -320,8 +369,13 @@ async function loadMe() {
     if (needLogin(res)) return;
     const data = await res.json();
     if (data.user) {
+      currentUser = data.user;
       who.textContent = data.user.username;
       logout.hidden = false;
+      if (document.body.classList.contains('mobile-list')) {
+        const avatar = document.getElementById('avatar');
+        if (avatar) { avatar.textContent = (data.user.username || '?').charAt(0); avatar.hidden = false; }
+      }
     }
   } catch { /* 顶部显示失败不影响聊天 */ }
 

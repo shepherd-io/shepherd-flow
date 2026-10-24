@@ -3,6 +3,9 @@
 
 * { box-sizing: border-box; }
 
+/* hidden 属性必须压过 .only-mobile 的 display */
+[hidden] { display: none !important; }
+
 html { height: 100%; }
 
 body {
@@ -45,6 +48,7 @@ main {
   flex-direction: column;
   background: var(--panel);
   min-height: 0;
+  height: 100%;
 }
 
 .col h2 {
@@ -69,6 +73,7 @@ main {
 }
 
 #say-form {
+  margin-top: auto;          /* 聊天为空时，输入框也贴底 */
   display: flex;
   gap: 8px;
   padding: 10px;
@@ -314,4 +319,39 @@ button:hover { filter: brightness(1.08); }
     background: transparent;
     color: var(--fg);
   }
+}
+
+/* 头像（列表页顶栏） */
+.avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+/* 列表里的「最后一条消息」 */
+.tab-last {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab-time { font-size: 11px; color: var(--muted); margin-left: 8px; }
+
+@media (max-width: 900px) {
+  body.mobile-list .tab { flex-direction: column; align-items: stretch; }
+  body.mobile-list .tab-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  body.mobile-list .tab-last { font-size: 12.5px; }
+  body.mobile-list .avatar { display: inline-flex; }
+  body.mobile-chat .avatar { display: none; }
 }

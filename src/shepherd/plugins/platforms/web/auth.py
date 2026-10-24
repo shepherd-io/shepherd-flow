@@ -85,7 +85,9 @@ class AuthStore:
 
     def __init__(self, path: str) -> None:
         self.path = path
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with self._conn() as c:
             c.executescript(
                 """
@@ -108,6 +110,13 @@ class AuthStore:
                     expires_at REAL NOT NULL,
                     ip TEXT NOT NULL DEFAULT '',
                     ua TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS web_session_map (
+                    username TEXT NOT NULL,
+                    tab TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (username, tab)
                 );
                 CREATE TABLE IF NOT EXISTS web_login_fails (
                     ip TEXT NOT NULL,
@@ -267,6 +276,27 @@ class AuthStore:
         with self._conn() as c:
             cur = c.execute("DELETE FROM web_sessions WHERE expires_at < ?", (now,))
             return cur.rowcount
+
+    # 页签 → 内核会话 id
+
+    def save_session_map(self, username: str, tab: str, session_id: str) -> None:
+        if not session_id:
+            return
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO web_session_map(username, tab, session_id, updated_at) "
+                "VALUES (?,?,?,?) ON CONFLICT(username, tab) DO UPDATE SET "
+                "session_id=excluded.session_id, updated_at=excluded.updated_at",
+                (username, tab, session_id, time.time()),
+            )
+
+    def get_session_map(self, username: str, tab: str) -> str:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT session_id FROM web_session_map WHERE username=? AND tab=?",
+                (username, tab),
+            ).fetchone()
+        return row["session_id"] if row else ""
 
     # 失败计数
 
