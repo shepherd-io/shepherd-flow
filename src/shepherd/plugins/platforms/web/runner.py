@@ -17,8 +17,17 @@ from typing import Any
 from aiohttp import web
 
 from shepherd.config_loader import load_profile_config
+from shepherd.context.builder import ContextBuilder
 from shepherd.gateway.core import create_gateway
-from shepherd.paths import get_memory_db_path, get_runtime_db_path
+from shepherd.memory_backend import ImprintBackend
+from shepherd.paths import (
+    get_builtin_skills_dir,
+    get_memory_db_path,
+    get_profile_dir,
+    get_runtime_db_path,
+    get_skills_dir,
+    get_user_skills_dir,
+)
 
 from .adapter import WebAdapter, WebBus
 from .server import create_app
@@ -32,16 +41,37 @@ async def _echo_agent(user_message: str, config: dict, **kwargs: Any) -> str:
 
 
 def build_gateway(adapter: WebAdapter, *, echo: bool = False):
-    """按内核既有出口构建 GatewayCore（与飞书通道同一套装配）。"""
-    return create_gateway(
-        adapter,
+    """按内核既有出口构建 GatewayCore（与飞书通道同一套装配）。
+
+    ``--echo`` 时只验链路；否则必须给 **ContextBuilder** —— 缺了它会退到
+    兜底上下文，agent loop 拿不到消息结构，直接报错。
+    """
+    common = dict(
         mode="standalone",
         bound_profile=PROFILE,
         db_path=get_memory_db_path(),
         runtime_db_path=get_runtime_db_path(),
         config_loader=load_profile_config,
-        agent_fn=_echo_agent if echo else None,
     )
+
+    if echo:
+        return create_gateway(adapter, agent_fn=_echo_agent, **common)
+
+    config = load_profile_config(PROFILE)
+    model_cfg = config.get("model", {}) if isinstance(config, dict) else {}
+    builder = ContextBuilder(
+        backend=ImprintBackend(db_path=get_memory_db_path()),
+        db_path=get_memory_db_path(),
+        skills_dir=get_skills_dir(),
+        builtin_dirs=[
+            os.path.join(get_profile_dir(PROFILE), "skills"),  # L3 profile
+            get_user_skills_dir(),                            # L2 shared
+            get_builtin_skills_dir(),                         # L1 builtin
+        ],
+        context_limit=model_cfg.get("context_length", 128000),
+        compress_threshold=model_cfg.get("compress_threshold", 0.5),
+    )
+    return create_gateway(adapter, context_builder=builder, **common)
 
 
 def run(argv: list[str] | None = None) -> None:

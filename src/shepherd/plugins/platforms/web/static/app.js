@@ -6,7 +6,7 @@ const tabsEl = document.getElementById('tabs');
 const chat = document.getElementById('chat');
 const modeBadge = document.getElementById('mode');
 const chatTitle = document.getElementById('chat-title');
-const panelTitle = document.getElementById('panel-title');
+const panelTitleText = document.querySelector('#panel-title span');
 const panel = document.getElementById('panel');
 const form = document.getElementById('say-form');
 const input = document.getElementById('say-input');
@@ -26,7 +26,7 @@ function csrfToken() {
 }
 
 function needLogin(res) {
-  if (res.status === 401) { location.href = '/login'; return true; }
+  if (res.status === 401) { location.href = 'login'; return true; }
   return false;
 }
 
@@ -65,7 +65,7 @@ function shortSender(id) {
 /* ── 页签 ───────────────────────────────────────────── */
 
 async function loadTabs() {
-  const res = await fetch('/api/tabs');
+  const res = await fetch('api/tabs');
   if (needLogin(res)) return;
   state.tabs = await res.json();
 
@@ -90,9 +90,9 @@ function activate(id) {
   [...tabsEl.children].forEach((li) => li.classList.toggle('active', li.dataset.id === id));
 
   chatTitle.textContent = tab.title;
-  panelTitle.textContent = tab.kind === 'vertical' ? '垂类面板' : '当前 Story';
+  if (panelTitleText) panelTitleText.textContent = tab.kind === 'vertical' ? '垂类面板' : '当前 Story';
 
-  const src = tab.panel || '/panel/default.html';
+  const src = tab.panel || 'panel/default.html';
   if (panel.getAttribute('src') !== src) panel.setAttribute('src', src);
 
   chat.innerHTML = '';
@@ -132,7 +132,7 @@ function startChat(tab) {
   input.placeholder = PLACEHOLDER.agent;
   modeBadge.textContent = '连接中…';
 
-  const es = new EventSource(`/events?session=${encodeURIComponent(tab.id)}`);
+  const es = new EventSource(`events?session=${encodeURIComponent(tab.id)}`);
   state.es = es;
 
   es.onopen = () => { modeBadge.textContent = '实时连接已建立'; };
@@ -172,7 +172,7 @@ function startFlute(tab) {
   let rendered = '';
   const tick = async () => {
     try {
-      const res = await fetch(`/api/flute/messages?channel=${encodeURIComponent(tab.channel)}&limit=50`);
+      const res = await fetch(`api/flute/messages?channel=${encodeURIComponent(tab.channel)}&limit=50`);
       if (needLogin(res)) return;
       const data = await res.json();
       if (!data.ok) { note(data.error || '读取失败', true); return; }
@@ -225,7 +225,7 @@ form.addEventListener('submit', async (ev) => {
   input.value = '';
 
   try {
-    const res = await fetch('/say', {
+    const res = await fetch('say', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken() },
       body: JSON.stringify({ text, tab: state.activeId, session: state.activeId }),
@@ -245,7 +245,7 @@ async function loadMe() {
   const who = document.getElementById('who');
   const logout = document.getElementById('logout');
   try {
-    const res = await fetch('/api/me');
+    const res = await fetch('api/me');
     if (needLogin(res)) return;
     const data = await res.json();
     if (data.user) {
@@ -255,10 +255,19 @@ async function loadMe() {
   } catch { /* 顶部显示失败不影响聊天 */ }
 
   logout.addEventListener('click', async () => {
-    await fetch('/api/logout', { method: 'POST', headers: { 'x-csrf-token': csrfToken() } });
-    location.href = '/login';
+    await fetch('api/logout', { method: 'POST', headers: { 'x-csrf-token': csrfToken() } });
+    location.href = 'login';
   });
 }
+
+/* ── 手机：右栏抽屉 ───────────────────────────────── */
+
+const panelCol = document.getElementById('col-panel');
+const panelToggle = document.getElementById('panel-toggle');
+const panelClose = document.getElementById('panel-close');
+
+if (panelToggle) panelToggle.addEventListener('click', () => panelCol.classList.toggle('open'));
+if (panelClose) panelClose.addEventListener('click', () => panelCol.classList.remove('open'));
 
 loadMe();
 loadTabs();

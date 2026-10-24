@@ -38,7 +38,7 @@ loginForm.addEventListener('submit', async (ev) => {
   const btn = loginForm.querySelector('button');
   btn.disabled = true;
   try {
-    const { res, data } = await post('/api/login', {
+    const { res, data } = await post('api/login', {
       username: document.getElementById('username').value.trim(),
       password: document.getElementById('password').value,
     });
@@ -68,7 +68,7 @@ setupForm.addEventListener('submit', async (ev) => {
   const btn = setupForm.querySelector('button');
   btn.disabled = true;
   try {
-    const { res, data } = await post('/api/setup', {
+    const { res, data } = await post('api/setup', {
       username: document.getElementById('setup-username').value.trim(),
       setup_code: document.getElementById('setup-code').value.trim(),
       new_password: p1,

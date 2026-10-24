@@ -43,6 +43,8 @@ WEB_PUBLIC_ORIGIN = os.environ.get("WEB_PUBLIC_ORIGIN", "").rstrip("/")
 #: 账户库与令牌目录（与 SHEPHERD_HOME 同根，删目录即卸载）。
 WEB_DB = os.environ.get("WEB_DB", "")
 WEB_SECRETS_DIR = os.environ.get("WEB_SECRETS_DIR", "")
+#: 反代把应用挂在子路径时填写（如 ``/app``）；前端全部相对路径，只影响跳转前缀。
+WEB_BASE_PATH = os.environ.get("WEB_BASE_PATH", "").rstrip("/")
 
 #: 不需要登录的路径（登录页自己的静态资源也在内）。
 PUBLIC_PATHS = {
@@ -339,7 +341,9 @@ async def _auth_mw(request: web.Request, handler):
     if user is None:
         if _wants_json(request):
             return web.json_response({"ok": False, "error": "未登录"}, status=401)
-        raise web.HTTPFound(f"/login?next={request.path_qs}")
+        raise web.HTTPFound(
+            f"{WEB_BASE_PATH}/login?next={WEB_BASE_PATH}{request.path_qs}"
+        )
 
     request["user"] = user
 

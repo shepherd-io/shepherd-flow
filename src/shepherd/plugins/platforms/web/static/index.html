@@ -2,10 +2,10 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>牧羊人 · Web</title>
-  <link rel="stylesheet" href="/ui/base.css">
-  <link rel="stylesheet" href="/ui/theme.css">
+  <link rel="stylesheet" href="ui/base.css">
+  <link rel="stylesheet" href="ui/theme.css">
 </head>
 <body>
   <header>
@@ -14,6 +14,7 @@
     <span class="spacer"></span>
     <span class="hint">左：会话 · 中：对话 · 右：Story / 垂类面板</span>
     <span class="who" id="who"></span>
+    <button class="ghost only-mobile" id="panel-toggle" type="button" aria-controls="col-panel">面板</button>
     <button class="ghost" id="logout" type="button" hidden>退出</button>
   </header>
 
@@ -36,11 +37,14 @@
 
     <!-- 右：Story（默认）/ 垂类面板 -->
     <section class="col" id="col-panel">
-      <h2 id="panel-title">当前 Story</h2>
-      <iframe id="panel" src="/panel/default.html" title="面板"></iframe>
+      <h2 id="panel-title">
+        <span>当前 Story</span>
+        <button class="ghost only-mobile" id="panel-close" type="button">关闭</button>
+      </h2>
+      <iframe id="panel" src="panel/default.html" title="面板"></iframe>
     </section>
   </main>
 
-  <script src="/ui/app.js"></script>
+  <script src="ui/app.js"></script>
 </body>
 </html>
