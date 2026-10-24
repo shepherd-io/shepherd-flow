@@ -96,7 +96,9 @@ class AuthStore:
                     pw_hash TEXT NOT NULL,
                     flute_agent TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
-                    disabled INTEGER NOT NULL DEFAULT 0
+                    disabled INTEGER NOT NULL DEFAULT 0,
+                    must_set_password INTEGER NOT NULL DEFAULT 0,
+                    setup_hash TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS web_sessions (
                     token_hash TEXT PRIMARY KEY,
@@ -116,6 +118,16 @@ class AuthStore:
                 """
             )
 
+            # 老库迁移（幂等）
+            for ddl in (
+                "ALTER TABLE web_users ADD COLUMN must_set_password INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE web_users ADD COLUMN setup_hash TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    c.execute(ddl)
+                except sqlite3.OperationalError:
+                    pass
+
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=5)
         conn.row_factory = sqlite3.Row
@@ -125,20 +137,54 @@ class AuthStore:
 
     # 账户
 
-    def create_user(self, username: str, password: str, flute_agent: str = "") -> User:
+    def create_user(
+        self, username: str, password: str | None = None, flute_agent: str = "",
+        bootstrap: bool = False,
+    ) -> tuple[User, str]:
+        """建账户。``bootstrap=True`` 时不设口令，返回一次性「初始口令」。
+
+        返回 (user, setup_code)；setup_code 只在 bootstrap 时有值，**服务端不存明文**。
+        """
         username = username.strip()
         if not username or ":" in username or len(username) > 64:
             raise ValueError("用户名非法（1-64 字符，不含冒号）")
-        if len(password) < 8:
-            raise ValueError("口令至少 8 位")
-        salt, digest = hash_password(password)
+
+        if bootstrap:
+            code = "-".join(secrets.token_hex(2)[:4] for _ in range(3))
+            salt, digest = "", ""
+            must, setup_hash = 1, _sha256(code)
+        else:
+            if not password or len(password) < 8:
+                raise ValueError("口令至少 8 位")
+            code = ""
+            salt, digest = hash_password(password)
+            must, setup_hash = 0, ""
+
         with self._conn() as c:
             cur = c.execute(
-                "INSERT INTO web_users(username, pw_salt, pw_hash, flute_agent, created_at) "
-                "VALUES (?,?,?,?,?)",
-                (username, salt, digest, flute_agent, time.time()),
+                "INSERT INTO web_users(username, pw_salt, pw_hash, flute_agent, created_at, "
+                "must_set_password, setup_hash) VALUES (?,?,?,?,?,?,?)",
+                (username, salt, digest, flute_agent, time.time(), must, setup_hash),
             )
-            return User(id=int(cur.lastrowid), username=username, flute_agent=flute_agent)
+            return User(id=int(cur.lastrowid), username=username, flute_agent=flute_agent), code
+
+    def complete_setup(self, username: str, setup_code: str, new_password: str) -> bool:
+        """首次设置口令：校验一次性初始口令，写入口令并作废它。"""
+        if len(new_password) < 8:
+            return False
+        row = self.get_user(username)
+        if row is None or not row["must_set_password"] or not row["setup_hash"]:
+            return False
+        if not hmac.compare_digest(_sha256(setup_code.strip()), row["setup_hash"]):
+            return False
+        salt, digest = hash_password(new_password)
+        with self._conn() as c:
+            c.execute(
+                "UPDATE web_users SET pw_salt=?, pw_hash=?, must_set_password=0, setup_hash='' "
+                "WHERE id=?",
+                (salt, digest, row["id"]),
+            )
+        return True
 
     def set_password(self, username: str, password: str) -> bool:
         if len(password) < 8:
@@ -168,6 +214,9 @@ class AuthStore:
         row = self.get_user(username)
         if row is None:
             _dummy_check(password)       # 不泄露「用户是否存在」
+            return None
+        if row["must_set_password"]:
+            _dummy_check(password)
             return None
         if not check_password(password, row["pw_salt"], row["pw_hash"]):
             return None

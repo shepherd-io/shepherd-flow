@@ -2,14 +2,33 @@
 
 **前提**：只有一条入口 —— nginx（443）；应用本身只绑 `127.0.0.1`。
 
+## 0. 先决定要不要登录
+
+`WEB_AUTH` 三档（默认 `auto`）：
+
+- `auto` —— **声明了 `WEB_PUBLIC_ORIGIN` 就强制登录；没声明视为内网，免登录**
+- `password` —— 永远要登录
+- `none` —— 永远免登录（只给内网用）
+
+内网跑（不设 `WEB_PUBLIC_ORIGIN`）就是免登录，少一层麻烦；一旦开外网，务必设 origin 并让它走 HTTPS。
+
 ## 1. 建账户
 
 ```bash
 cd ~/shepherd-flow
+
+# 方式 A：首次登录自己设口令（推荐，口令不经过任何人的手）
+.venv/bin/python -m shepherd.plugins.platforms.web.accounts adduser \
+    --username alice --bootstrap
+
+# 方式 B：现在就把口令定下来（交互输入，不回显）
 .venv/bin/python -m shepherd.plugins.platforms.web.accounts adduser --username alice
 ```
 
-口令交互输入（不回显）。账户库在 `$SHEPHERD_HOME/data/web.db`，口令用 scrypt 加盐存储。
+方式 A 会打印一次性「初始口令」，形如 `a1b2-c3d4-e5f6`。打开登录页 → **首次设置** →
+输入用户名 + 初始口令 + 新口令；设置成功后初始口令立即作废。
+
+账户库在 `$SHEPHERD_HOME/data/web.db`，口令用 scrypt 加盐存储。
 
 改口令 / 看账户：
 

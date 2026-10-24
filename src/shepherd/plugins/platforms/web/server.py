@@ -33,8 +33,11 @@ from .auth import (
 
 STATIC_DIR = Path(__file__).parent / "static"
 
-#: 认证模式：``password``（默认）/ ``none``（仅本机开发）。
-WEB_AUTH = os.environ.get("WEB_AUTH", "password").strip().lower()
+#: 认证模式：
+#:   ``auto``（默认）—— 声明了公网 origin 就强制登录，否则免登录（内网/本机）
+#:   ``password``    —— 永远要登录
+#:   ``none``        —— 永远免登录（只允许内网；公网别用）
+WEB_AUTH = os.environ.get("WEB_AUTH", "auto").strip().lower()
 #: 站点对外 origin（如 ``https://example.com``）：CSRF 校验的唯一真源。
 WEB_PUBLIC_ORIGIN = os.environ.get("WEB_PUBLIC_ORIGIN", "").rstrip("/")
 #: 账户库与令牌目录（与 SHEPHERD_HOME 同根，删目录即卸载）。
@@ -45,6 +48,7 @@ WEB_SECRETS_DIR = os.environ.get("WEB_SECRETS_DIR", "")
 PUBLIC_PATHS = {
     "/login",
     "/api/login",
+    "/api/setup",
     "/healthz",
     "/favicon.ico",
     "/ui/login.css",
@@ -202,7 +206,7 @@ def create_app(
     app["adapter"] = adapter
     app["gateway"] = gateway
     app["tabs_override"] = tabs if tabs is not None else _env_tabs()
-    app["auth_enabled"] = (WEB_AUTH != "none") if auth is None else auth
+    app["auth_enabled"] = _auth_mode() if auth is None else auth
     app["store"] = store
     if app["auth_enabled"] and app["store"] is None:
         from shepherd.paths import get_data_dir
@@ -213,6 +217,7 @@ def create_app(
     app.router.add_get("/", _index)
     app.router.add_get("/login", _login_page)
     app.router.add_post("/api/login", _login_post)
+    app.router.add_post("/api/setup", _setup_post)
     app.router.add_post("/api/logout", _logout)
     app.router.add_get("/api/me", _me)
     app.router.add_get("/healthz", _healthz)
@@ -232,6 +237,15 @@ async def _index(request: web.Request) -> web.StreamResponse:
 
 
 # ── 认证 ────────────────────────────────────────────────
+
+
+def _auth_mode() -> bool:
+    """auto：有公网 origin 就要登录；没声明 origin 视为内网，免登录。"""
+    if WEB_AUTH == "none":
+        return False
+    if WEB_AUTH == "password":
+        return True
+    return bool(WEB_PUBLIC_ORIGIN)
 
 
 def _client_ip(request: web.Request) -> str:
@@ -372,6 +386,54 @@ async def _login_post(request: web.Request) -> web.Response:
 
     csrf = _secrets.token_urlsafe(24)
     resp = web.json_response({"ok": True, "user": user.as_dict()})
+    _set_session_cookies(resp, token, csrf, _is_secure(request))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+async def _setup_post(request: web.Request) -> web.Response:
+    """首次设置口令：用户名 + 一次性初始口令 + 新口令。"""
+    import secrets as _secrets
+
+    store: AuthStore = request.app["store"]
+    ip = _client_ip(request)
+
+    if store.recent_fails(ip) >= FAIL_LIMIT:
+        return web.json_response(
+            {"ok": False, "error": "尝试次数过多，请 15 分钟后再试"}, status=429
+        )
+
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "请求格式错误"}, status=400)
+
+    username = str(body.get("username", "")).strip()
+    code = str(body.get("setup_code", "")).strip()
+    new_password = str(body.get("new_password", ""))
+
+    if not username or not code or len(new_password) < 8:
+        return web.json_response(
+            {"ok": False, "error": "用户名、初始口令必填，新口令至少 8 位"}, status=400
+        )
+
+    if not store.complete_setup(username, code, new_password):
+        store.record_fail(ip, username)
+        return web.json_response(
+            {"ok": False, "error": "初始口令不对，或这个账户已经设置过了"}, status=401
+        )
+
+    store.clear_fails(ip)
+    row = store.get_user(username)
+    if row is None:
+        return web.json_response({"ok": False, "error": "账户不可用"}, status=403)
+
+    token = store.new_session(int(row["id"]), ip, request.headers.get("User-Agent", ""))
+    csrf = _secrets.token_urlsafe(24)
+    resp = web.json_response(
+        {"ok": True, "user": {"id": int(row["id"]), "username": username, "flute_agent": row["flute_agent"]}},
+        dumps=lambda o: json.dumps(o, ensure_ascii=False),
+    )
     _set_session_cookies(resp, token, csrf, _is_secure(request))
     resp.headers["Cache-Control"] = "no-store"
     return resp

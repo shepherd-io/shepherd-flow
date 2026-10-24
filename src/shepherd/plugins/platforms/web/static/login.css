@@ -36,7 +36,7 @@ input {
 
 input:focus { outline: 2px solid #4c7dff; outline-offset: 1px; border-color: transparent; }
 
-button {
+button.primary {
   width: 100%;
   padding: 10px 12px;
   border: 0;
@@ -51,3 +51,12 @@ button:disabled { opacity: .6; cursor: default; }
 
 .err { min-height: 20px; margin: 10px 0 0; color: #ff8a8a; font-size: 13px; }
 .foot { margin: 14px 0 0; color: #6c7686; font-size: 12px; }
+
+/* 模式切换 */
+.tabs { display: flex; gap: 6px; margin: 0 0 16px; }
+.tab {
+  flex: 1; width: auto; padding: 7px 8px; font-size: 13px;
+  background: transparent; color: #9aa3b2;
+  border: 1px solid #2c3240; border-radius: 8px; cursor: pointer;
+}
+.tab.active { color: #e6e8ee; border-color: #4c7dff; background: #1b2030; }

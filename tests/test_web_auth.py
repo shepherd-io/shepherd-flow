@@ -48,7 +48,7 @@ def test_short_password_rejected(store):
 
 
 def test_session_lifecycle(store):
-    user = store.create_user("carol", "long-enough-pw")
+    user, _ = store.create_user("carol", "long-enough-pw")
     token = store.new_session(user.id, "1.2.3.4", "pytest")
     assert store.get_session(token).username == "carol"
     store.delete_session(token)
@@ -56,7 +56,7 @@ def test_session_lifecycle(store):
 
 
 def test_session_expiry(store):
-    user = store.create_user("dave", "long-enough-pw")
+    user, _ = store.create_user("dave", "long-enough-pw")
     token = store.new_session(user.id)
     with store._conn() as c:  # noqa: SLF001 - 测试要故意把会话改过期
         c.execute("UPDATE web_sessions SET expires_at=?", (time.time() - 1,))
@@ -64,7 +64,7 @@ def test_session_expiry(store):
 
 
 def test_token_is_not_stored_plaintext(store):
-    user = store.create_user("erin", "long-enough-pw")
+    user, _ = store.create_user("erin", "long-enough-pw")
     token = store.new_session(user.id)
     with store._conn() as c:  # noqa: SLF001
         rows = c.execute("SELECT token_hash FROM web_sessions").fetchall()
@@ -85,6 +85,28 @@ def test_password_change(store):
     assert store.set_password("frank", "new-password") is True
     assert store.verify("frank", "old-password") is None
     assert store.verify("frank", "new-password") is not None
+
+
+def test_bootstrap_requires_setup(store):
+    user, code = store.create_user("grace", bootstrap=True)
+    assert user.username == "grace"
+    assert code
+    # 没设口令前，任何口令都登不上
+    assert store.verify("grace", "") is None
+    assert store.verify("grace", code) is None
+    # 错的初始口令不行
+    assert store.complete_setup("grace", "wrong-code", "new-password-1") is False
+    # 对的可以，且只能用一次
+    assert store.complete_setup("grace", code, "new-password-1") is True
+    assert store.complete_setup("grace", code, "new-password-2") is False
+    assert store.verify("grace", "new-password-1") is not None
+
+
+def test_bootstrap_code_not_stored_plaintext(store):
+    _, code = store.create_user("heidi", bootstrap=True)
+    with store._conn() as c:  # noqa: SLF001
+        row = c.execute("SELECT setup_hash FROM web_users WHERE username='heidi'").fetchone()
+    assert row["setup_hash"] and row["setup_hash"] != code
 
 
 def test_flute_token_file_permissions(tmp_path):

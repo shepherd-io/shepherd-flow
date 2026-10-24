@@ -47,6 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     p_add = sub.add_parser("adduser", help="新建账户")
     p_add.add_argument("--username", required=True)
     p_add.add_argument("--password-stdin", action="store_true")
+    p_add.add_argument("--bootstrap", action="store_true",
+                       help="不设口令，打印一次性初始口令，首次登录时自己设")
     p_add.add_argument("--flute-agent", default="")
 
     p_pw = sub.add_parser("passwd", help="改口令")
@@ -64,8 +66,15 @@ def main(argv: list[str] | None = None) -> int:
     store = AuthStore(_db_path())
 
     if args.cmd == "adduser":
-        user = store.create_user(args.username, _read_password(args), args.flute_agent)
-        print(f"已创建：{user.username} (id={user.id})")
+        if args.bootstrap:
+            user, code = store.create_user(args.username, flute_agent=args.flute_agent, bootstrap=True)
+            print(f"已创建：{user.username} (id={user.id})")
+            print(f"一次性初始口令：{code}")
+            print("打开登录页 → 选「首次设置」→ 输入用户名 + 这个初始口令 + 你想用的新口令")
+            print("设置完成后这个初始口令立即作废。")
+        else:
+            user, _ = store.create_user(args.username, _read_password(args), args.flute_agent)
+            print(f"已创建：{user.username} (id={user.id})")
         return 0
 
     if args.cmd == "passwd":

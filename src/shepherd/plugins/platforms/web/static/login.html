@@ -10,6 +10,12 @@
   <main class="card">
     <h1>牧羊人</h1>
     <p class="sub">这个站点是私有的，需要登录。</p>
+
+    <div class="tabs" role="tablist">
+      <button class="tab active" id="tab-login" type="button" role="tab">登录</button>
+      <button class="tab" id="tab-setup" type="button" role="tab">首次设置</button>
+    </div>
+
     <form id="login-form" autocomplete="on">
       <label>用户名
         <input id="username" name="username" autocomplete="username" required autofocus>
@@ -17,9 +23,26 @@
       <label>口令
         <input id="password" name="password" type="password" autocomplete="current-password" required>
       </label>
-      <button type="submit" id="submit">登录</button>
-      <p id="err" class="err" role="alert"></p>
+      <button type="submit" class="primary">登录</button>
     </form>
+
+    <form id="setup-form" autocomplete="off" hidden>
+      <label>用户名
+        <input id="setup-username" autocomplete="username" required>
+      </label>
+      <label>初始口令
+        <input id="setup-code" autocomplete="one-time-code" placeholder="形如 a1b2-c3d4-e5f6" required>
+      </label>
+      <label>新口令（至少 8 位）
+        <input id="new-password" type="password" autocomplete="new-password" minlength="8" required>
+      </label>
+      <label>再输一次
+        <input id="new-password2" type="password" autocomplete="new-password" minlength="8" required>
+      </label>
+      <button type="submit" class="primary">设置并登录</button>
+    </form>
+
+    <p id="err" class="err" role="alert"></p>
     <p class="foot">连续输错会临时锁定 15 分钟。</p>
   </main>
   <script src="/ui/login.js"></script>
