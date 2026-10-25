@@ -28,6 +28,9 @@ Environment=SHEPHERD_DB_PATH=%h/.shepherd/data/memory.db
 Environment=SHEPHERD_RUNTIME_DB_PATH=%h/.shepherd/data/runtime.db
 Environment=SHEPHERD_FLOW_DB_PATH=%h/.shepherd/data/flow.db
 
+# 脸（壳）来自独立仓 shepherd-web；不配则用包内 static/
+Environment=WEB_UI_DIR=%h/shepherd-web
+
 ExecStart=%h/shepherd-flow/.venv/bin/python -m shepherd.plugins.platforms.web.runner --port 8801
 Restart=on-failure
 RestartSec=3
