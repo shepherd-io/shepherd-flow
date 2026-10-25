@@ -35,6 +35,68 @@ from .auth import (
 
 STATIC_DIR = Path(__file__).parent / "static"
 
+# 壳契约版本：内核与「脸」之间唯一的硬约定。
+# 壳仓（shepherd-web）在 shell.json 里声明这个号；对不上就回落包内自带的壳。
+SHELL_API_VERSION = 1
+
+
+def _load_shell(ui_dir: "str | None") -> tuple[Path, dict]:
+    """决定这次用哪份「脸」。
+
+    优先级：create_app(ui_dir=) > 环境变量 WEB_UI_DIR > 包内 static/。
+    外部壳必须带 shell.json 且 api_version 匹配，否则回落并记下原因 ——
+    宁可退回自带的脸，也不要在半坏状态下白屏。
+    """
+    meta: dict = {
+        "source": "bundled",
+        "api_version": SHELL_API_VERSION,
+        "path": str(STATIC_DIR),
+    }
+    raw = (ui_dir or os.environ.get("WEB_UI_DIR") or "").strip()
+    if not raw:
+        return STATIC_DIR, meta
+
+    path = Path(raw).expanduser()
+    if not path.is_dir():
+        meta["reason"] = f"WEB_UI_DIR 不是目录：{raw}"
+        return STATIC_DIR, meta
+
+    contract_file = path / "shell.json"
+    if not contract_file.is_file():
+        meta["reason"] = f"缺少 shell.json：{contract_file}"
+        return STATIC_DIR, meta
+    try:
+        contract = json.loads(contract_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        meta["reason"] = f"shell.json 读不了：{exc}"
+        return STATIC_DIR, meta
+
+    version = contract.get("api_version")
+    if version != SHELL_API_VERSION:
+        meta["reason"] = f"api_version 不匹配：壳 {version} / 内核 {SHELL_API_VERSION}"
+        return STATIC_DIR, meta
+
+    # 只有 ui 子目录对外暴露：仓库根可以放 README / LICENSE / 脚本，不会被当成静态资源发出去
+    sub = str(contract.get("ui") or "ui").strip("/")
+    ui_path = (path / sub).resolve()
+    try:
+        ui_path.relative_to(path.resolve())
+    except ValueError:
+        meta["reason"] = f"shell.json 的 ui 指到了目录外：{sub}"
+        return STATIC_DIR, meta
+    if not (ui_path / "index.html").is_file():
+        meta["reason"] = f"壳目录里没有 index.html：{ui_path}"
+        return STATIC_DIR, meta
+
+    meta.update(
+        source="external",
+        path=str(ui_path),
+        root=str(path),
+        name=contract.get("name", ""),
+        version=contract.get("version", ""),
+    )
+    return ui_path, meta
+
 #: 认证模式：
 #:   ``auto``（默认）—— 声明了公网 origin 就强制登录，否则免登录（内网/本机）
 #:   ``password``    —— 永远要登录
@@ -201,6 +263,7 @@ def create_app(
     store: AuthStore | None = None,
     auth: bool | None = None,
     vertical: Any = None,
+    ui_dir: str | None = None,
 ) -> web.Application:
     """组装 aiohttp 应用。
 
@@ -214,6 +277,10 @@ def create_app(
     app["auth_enabled"] = _auth_mode() if auth is None else auth
     app["store"] = store
     app["vertical"] = vertical
+    # 「脸」可以是包内自带，也可以是外部仓（shepherd-web）
+    _ui_path, _ui_meta = _load_shell(ui_dir)
+    app["ui_dir"] = _ui_path
+    app["ui_meta"] = _ui_meta
     if app["auth_enabled"] and app["store"] is None:
         from shepherd.paths import get_data_dir
 
@@ -240,8 +307,9 @@ def create_app(
     app.router.add_post("/say", _say)
     app.router.add_get("/panel/default.html", _panel_default)
     app.router.add_get("/api/vertical", _api_vertical)
+    app.router.add_get("/api/ui", _api_ui)
     app.router.add_get("/vertical/{name}/{path:.*}", _vertical_file)
-    app.router.add_static("/ui", STATIC_DIR, show_index=False)
+    app.router.add_static("/ui", app["ui_dir"], show_index=False)
     return app
 
 
@@ -251,7 +319,7 @@ async def _index(request: web.Request) -> web.StreamResponse:
     只做这一处注入：换脸仍然只换一个 CSS 文件，壳本身不动。
     """
     vert = request.app.get("vertical")
-    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    html = (request.app["ui_dir"] / "index.html").read_text(encoding="utf-8")
     theme = getattr(vert, "theme", "") if vert else ""
     if theme:
         href = f"vertical/{vert.name}/{theme}"
@@ -384,7 +452,7 @@ async def _auth_mw(request: web.Request, handler):
 
 
 async def _login_page(request: web.Request) -> web.StreamResponse:
-    return web.FileResponse(STATIC_DIR / "login.html")
+    return web.FileResponse(request.app["ui_dir"] / "login.html")
 
 
 async def _login_post(request: web.Request) -> web.Response:
@@ -535,7 +603,12 @@ async def _vertical_file(request: web.Request) -> web.StreamResponse:
 
 
 async def _panel_default(request: web.Request) -> web.StreamResponse:
-    return web.FileResponse(STATIC_DIR / "panel_default.html")
+    return web.FileResponse(request.app["ui_dir"] / "panel_default.html")
+
+
+async def _api_ui(request: web.Request) -> web.Response:
+    """这份「脸」从哪来：external 还是 bundled，为什么。"""
+    return web.json_response({"ok": True, **request.app["ui_meta"]})
 
 
 async def _healthz(request: web.Request) -> web.Response:

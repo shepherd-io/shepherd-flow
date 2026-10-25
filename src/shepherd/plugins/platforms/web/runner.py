@@ -82,19 +82,36 @@ def run(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8800, help="端口（默认 8800）")
     parser.add_argument("--echo", action="store_true", help="回声模式：不调模型，只验链路")
     parser.add_argument("--no-auth", action="store_true", help="关闭登录（只用于本机开发）")
+    parser.add_argument(
+        "--ui-dir",
+        default=None,
+        help="外部「脸」目录（含 index.html 与 shell.json）；不传则用包内自带的",
+    )
     args = parser.parse_args(argv)
 
     vertical = load_vertical()
     adapter = WebAdapter(WebBus())
     gateway = build_gateway(adapter, echo=args.echo, vertical=vertical)
     app = create_app(
-        adapter, gateway, auth=False if args.no_auth else None, vertical=vertical
+        adapter,
+        gateway,
+        auth=False if args.no_auth else None,
+        vertical=vertical,
+        ui_dir=args.ui_dir,
     )
 
     scheme = "http"
     mode = "无登录（仅本机）" if args.no_auth else "口令登录"
     vert_note = f"，垂类={vertical.display_name}" if vertical else "，无垂类"
-    print(f"牧羊人 · 网页通道 → {scheme}://{args.host}:{args.port}  (echo={args.echo}, {mode}{vert_note})", flush=True)
+    ui = app["ui_meta"]
+    ui_note = f"脸={ui.get('source')}"
+    if ui.get("reason"):
+        ui_note += f"（{ui['reason']}）"
+    print(
+        f"牧羊人 · 网页通道 → {scheme}://{args.host}:{args.port}  "
+        f"(echo={args.echo}, {mode}{vert_note}，{ui_note})",
+        flush=True,
+    )
     web.run_app(app, host=args.host, port=args.port, print=None)
 
 
