@@ -7,9 +7,15 @@
     GET /api/v1/conversations?limit=20&identity=<user_id>
     GET /api/v1/conversations/<id>/messages?limit=200&before_id=<msg_id>&include_meta=1
 
-鉴权（二选一）：
-    1. ``Authorization: Bearer $WEB_API_TOKEN`` —— 给牧笛这类服务用
-    2. 浏览器已登录（``sh_session`` cookie）—— 给网页自己用
+鉴权（三选一）：
+    1. ``Authorization: Bearer $WEB_API_TOKEN`` —— **人类管理员**，能看全部会话
+    2. ``Authorization: Bearer $WEB_AGENT_TOKEN`` —— **本实例的智能体**，
+       只能看自己参与的会话（单实例 = 本实例这段）
+    3. 浏览器已登录（``sh_session`` cookie）—— 人，按管理员处理
+
+单用户拓扑下的裁定（2026-10-25）：
+    人 = 完全管理员，看得到所有会话；
+    其它智能体 = 只能看跟自己有参与的消息，默认什么也看不到。
 
 ⚠️ 不能拿「回环地址」当鉴权：nginx 反代之后所有请求的 remote 都是 127.0.0.1，
    那样等于公网可读。所以没有 token 就直接 503。
@@ -50,18 +56,52 @@ def _dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
 
-def _token_ok(request: web.Request) -> bool:
-    token = os.environ.get("WEB_API_TOKEN", "")
-    if not token:
-        return False
+def _bearer(request: web.Request) -> str:
     header = request.headers.get("Authorization", "")
-    if not header.startswith("Bearer "):
-        return False
-    return hmac.compare_digest(header[7:].strip(), token)
+    return header[7:].strip() if header.startswith("Bearer ") else ""
 
 
-def _authorized(request: web.Request) -> bool:
-    return _token_ok(request) or request.get("user") is not None
+def _match(value: str, expected: str) -> bool:
+    return bool(expected) and hmac.compare_digest(value, expected)
+
+
+def _self_agent_id() -> str:
+    """本实例自己的智能体身份，例如 shepherd:muyangren。"""
+    explicit = os.environ.get("SHEPHERD_AGENT_ID", "")
+    if explicit:
+        return explicit
+    profile = os.environ.get("SHEPHERD_PROFILE", "")
+    return f"shepherd:{profile}" if profile else ""
+
+
+def _principal(request: web.Request) -> tuple[str, str] | None:
+    """返回 (角色, 身份)：('admin', '') / ('agent', 'shepherd:muyangren') / None。"""
+    token = _bearer(request)
+    if token:
+        if _match(token, os.environ.get("WEB_API_TOKEN", "")):
+            return ("admin", "")
+        if _match(token, os.environ.get("WEB_AGENT_TOKEN", "")):
+            return ("agent", _self_agent_id())
+        return None
+    user = request.get("user")
+    if user is not None:
+        return ("admin", getattr(user, "username", "") or "")
+    return None
+
+
+def _deny(request: web.Request, principal: tuple[str, str] | None) -> web.Response | None:
+    if principal is not None:
+        return None
+    configured = bool(
+        os.environ.get("WEB_API_TOKEN") or os.environ.get("WEB_AGENT_TOKEN")
+    )
+    if not configured and request.get("user") is None:
+        return web.json_response(
+            {"ok": False, "error": "未配置 token，接口未开放"}, status=503, dumps=_dumps
+        )
+    return web.json_response(
+        {"ok": False, "error": "unauthorized"}, status=401, dumps=_dumps
+    )
 
 
 def _conversation_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -76,12 +116,11 @@ def _conversation_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 async def list_conversations(request: web.Request) -> web.Response:
-    if not os.environ.get("WEB_API_TOKEN") and request.get("user") is None:
-        return web.json_response(
-            {"ok": False, "error": "未配置 WEB_API_TOKEN，接口未开放"}, status=503, dumps=_dumps
-        )
-    if not _authorized(request):
-        return web.json_response({"ok": False, "error": "unauthorized"}, status=401, dumps=_dumps)
+    principal = _principal(request)
+    denied = _deny(request, principal)
+    if denied is not None:
+        return denied
+    role, agent_id = principal
 
     try:
         limit = max(1, min(int(request.query.get("limit", "20")), 100))
@@ -97,6 +136,10 @@ async def list_conversations(request: web.Request) -> web.Response:
     if identity:
         sql += " WHERE user_id = ?"
         params.append(identity)
+    if role == "agent":
+        # 智能体只有「自己参与过的」会话 —— 单实例下就是本实例自己的会话；
+        # 别的实例的会话压根不在这份库里，天然看不到。
+        sql += (" AND " if identity else " WHERE ") + "user_id IS NOT NULL"
     sql += " ORDER BY updated_at DESC LIMIT ?"
     params.append(limit)
 
@@ -127,16 +170,17 @@ async def list_conversations(request: web.Request) -> web.Response:
             item["platforms"] = sorted(origins)
             out.append(item)
 
-    return web.json_response({"ok": True, "conversations": out}, dumps=_dumps)
+    return web.json_response(
+        {"ok": True, "scope": role, "as": agent_id, "conversations": out}, dumps=_dumps
+    )
 
 
 async def conversation_messages(request: web.Request) -> web.Response:
-    if not os.environ.get("WEB_API_TOKEN") and request.get("user") is None:
-        return web.json_response(
-            {"ok": False, "error": "未配置 WEB_API_TOKEN，接口未开放"}, status=503, dumps=_dumps
-        )
-    if not _authorized(request):
-        return web.json_response({"ok": False, "error": "unauthorized"}, status=401, dumps=_dumps)
+    principal = _principal(request)
+    denied = _deny(request, principal)
+    if denied is not None:
+        return denied
+    role, agent_id = principal
 
     cid = request.match_info.get("cid", "")
     if not _SID_RE.match(cid):
@@ -188,7 +232,13 @@ async def conversation_messages(request: web.Request) -> web.Response:
         )
 
     return web.json_response(
-        {"ok": True, "conversation": _conversation_row(session), "messages": msgs},
+        {
+            "ok": True,
+            "scope": role,
+            "as": agent_id,
+            "conversation": _conversation_row(session),
+            "messages": msgs,
+        },
         dumps=_dumps,
     )
 

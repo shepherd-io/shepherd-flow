@@ -15,6 +15,7 @@ Environment=HOME=%h
 Environment=WEB_AUTH=password
 Environment=WEB_PUBLIC_ORIGIN=https://example.com
 # 会话接口（给牧笛等客户端读）：Bearer token，未配置时接口 503
+Environment=WEB_AGENT_TOKEN=
 Environment=WEB_API_TOKEN=
 Environment=FLUTE_URL=http://127.0.0.1:8765
 Environment=FLUTE_PINNED_CHANNELS=

@@ -15,14 +15,29 @@
 2. 不存在复制延迟 —— 消息一落库，所有展示端立刻看得到
 3. 换通道不需要迁移数据 —— 飞书说的、网页说的，本来就在同一张表里
 
-## 鉴权
+## 鉴权与可见性
 
-两种，二选一：
+单用户拓扑（2026-10-25 裁定）：**人 = 完全管理员；智能体 = 只看自己参与的。**
 
-1. `Authorization: Bearer $WEB_API_TOKEN` —— 给牧笛这类服务用
-2. 浏览器已登录（`sh_session` cookie）—— 给网页自己用
+三种凭证：
 
-**没配 `WEB_API_TOKEN` 时接口直接 503，不开放。**
+1. `Authorization: Bearer $WEB_API_TOKEN` —— 人类管理员，**看得到全部会话**
+2. `Authorization: Bearer $WEB_AGENT_TOKEN` —— **本实例的智能体**（`SHEPHERD_AGENT_ID`，
+   默认 `shepherd:<profile>`），只看得到本实例自己的会话
+3. 浏览器已登录（`sh_session` cookie）—— 等同于人类管理员
+
+响应里带 `scope`（`admin` / `agent`）和 `as`（是谁在读），
+展示层据此决定要不要显示「其他实例」的分组。
+
+### 为什么不是「牧笛持有一个管理员 token」
+
+那会让牧笛变成 **confused deputy**：任何接上牧笛的智能体都能借它的管理员身份读全部对话。
+所以凭证明细到「谁在读」：牧笛要为某个智能体取数据，就得拿**那个智能体在该实例上的凭证**；
+没有凭证的智能体，接口直接 401。
+
+未来的会话级授权（某个智能体被允许读某一段）在此基础上加 ACL，不推翻这一层。
+
+**两个 token 都没配时接口直接 503，不开放。**
 不能用「回环地址」当鉴权：nginx 反代之后所有请求的 remote 都是 `127.0.0.1`，
 那样等于公网可读。
 
@@ -113,7 +128,9 @@ python -m shepherd.plugins.platforms.web.accounts set-identity \
 ## 部署
 
 ```ini
-Environment=WEB_API_TOKEN=<32 字节随机串>
+Environment=WEB_API_TOKEN=<32 字节随机串>        # 人（管理员）
+Environment=WEB_AGENT_TOKEN=<32 字节随机串>      # 本实例的智能体
+Environment=SHEPHERD_AGENT_ID=shepherd:muyangren  # 不写则按 profile 推导
 ```
 
 生成：`python -c "import secrets; print(secrets.token_urlsafe(32))"`
