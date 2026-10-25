@@ -336,8 +336,12 @@ async def _headers_mw(request: web.Request, handler):
         resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         resp.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; style-src 'self'; "
-            "script-src 'self'; connect-src 'self'; frame-ancestors 'self'; "
+            # 面板/垂类页面允许内联样式：它们是一等一的同源文件，
+            # canvas 游戏的布局几乎都写在 <style> 里。脚本仍只放行 'self'，
+            # 所以垂类要把逻辑放进 .js 文件，不能写内联 <script>。
+            "default-src 'self'; img-src 'self' data:; "
+            "style-src 'self' 'unsafe-inline'; script-src 'self'; "
+            "connect-src 'self'; frame-ancestors 'self'; "
             "base-uri 'none'; form-action 'self'",
         )
         return resp
