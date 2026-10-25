@@ -985,11 +985,22 @@ class SessionManager:
         session_id: str,
         role: str,
         content: str,
+        origin: str = "",
     ) -> None:
-        """Persist a message to the DB (no-op when db_path is None)."""
+        """Persist a message to the DB (no-op when db_path is None).
+
+        ``origin`` = 这条消息从哪个通道来的（feishu / web / flute / cli）。
+        跨通道合并会话后，展示层要靠它区分「谁在哪个平台说的」。
+        """
         if not self.db_path:
             return
         with self._db_connect() as conn:
+            if not getattr(self, "_origin_col_checked", False):
+                try:
+                    conn.execute("ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError:
+                    pass
+                self._origin_col_checked = True
             # Get current turn number
             row = conn.execute(
                 "SELECT COALESCE(MAX(turn_number), 0) FROM messages WHERE session_id = ?",
@@ -998,9 +1009,9 @@ class SessionManager:
             turn = (row[0] if row else 0) + 1
 
             conn.execute(
-                """INSERT INTO messages (session_id, role, content, turn_number)
-                   VALUES (?, ?, ?, ?)""",
-                (session_id, role, content, turn),
+                """INSERT INTO messages (session_id, role, content, turn_number, origin)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (session_id, role, content, turn, origin or ""),
             )
             conn.execute(
                 "UPDATE sessions SET updated_at = datetime('now','localtime'), "
@@ -2588,13 +2599,17 @@ class GatewayCore:
         except Exception:
             # 崩溃兜底：处理异常时补存 user 消息，避免消息丢失
             try:
-                self.session_manager.save_message(session_id, "user", msg.content or "(empty)")
+                self.session_manager.save_message(
+                    session_id, "user", msg.content or "(empty)", origin=msg.platform
+                )
             except Exception:
                 pass
             raise
 
         # Save user message to DB（延后到所有 profile 处理结束后，确保 load 历史时当前消息未落库）
-        self.session_manager.save_message(session_id, "user", msg.content or "(empty)")
+        self.session_manager.save_message(
+            session_id, "user", msg.content or "(empty)", origin=msg.platform
+        )
 
         # Save assistant response and trigger Gate on session end
         sealed = self.session_manager.maybe_end(session_id)
@@ -2603,7 +2618,7 @@ class GatewayCore:
             if r.get("response"):
                 # Save assistant response to DB
                 self.session_manager.save_message(
-                    session_id, "assistant", r["response"]
+                    session_id, "assistant", r["response"], origin=msg.platform
                 )
                 self.reporter.response_ready(chars=len(r["response"]))
 

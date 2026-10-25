@@ -226,6 +226,10 @@ def create_app(
     app.router.add_get("/healthz", _healthz)
     app.router.add_get("/api/tabs", _api_tabs)
     app.router.add_get("/api/history", _history)
+
+    from .convapi import register as register_convapi
+
+    register_convapi(app)
     app.router.add_get("/api/flute/channels", _flute_channels)
     app.router.add_get("/api/flute/messages", _flute_messages)
     app.router.add_post("/api/flute/send", _flute_send)
@@ -335,6 +339,9 @@ async def _auth_mw(request: web.Request, handler):
     if not request.app.get("auth_enabled"):
         return await handler(request)
     if request.path in PUBLIC_PATHS:
+        return await handler(request)
+    # /api/v1/* 自带 Bearer 鉴权（给牧笛等客户端），不走 cookie 会话
+    if request.path.startswith("/api/v1/"):
         return await handler(request)
 
     store: AuthStore | None = request.app.get("store")

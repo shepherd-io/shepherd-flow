@@ -14,6 +14,8 @@ Environment=HOME=%h
 # ── 网页通道 ──────────────────────────────────────────
 Environment=WEB_AUTH=password
 Environment=WEB_PUBLIC_ORIGIN=https://example.com
+# 会话接口（给牧笛等客户端读）：Bearer token，未配置时接口 503
+Environment=WEB_API_TOKEN=
 Environment=FLUTE_URL=http://127.0.0.1:8765
 Environment=FLUTE_PINNED_CHANNELS=
 # 置顶私聊示例：dm:hermes:a:shepherd:b（逗号分隔）
