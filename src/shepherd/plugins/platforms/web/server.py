@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import sqlite3
@@ -71,7 +72,7 @@ FLUTE_PINNED = os.environ.get("FLUTE_PINNED_CHANNELS", "").strip()
 #: 默认页签：一个直连智能体。
 #: 真实环境可由 ``SHEPHERD_WEB_TABS``（JSON）覆盖，便于以后从注册表动态生成。
 DEFAULT_TABS = [
-    {"id": "shepherd", "kind": "agent", "title": "牧羊人", "panel": "/panel/default.html"},
+    {"id": "shepherd", "kind": "agent", "title": "牧羊人", "panel": "panel/default.html"},
 ]
 
 _TABS_OVERRIDE = os.environ.get("SHEPHERD_WEB_TABS", "").strip()
@@ -150,7 +151,7 @@ async def _flute_tabs() -> list[dict]:
                 "title": "牧笛未连接",
                 "channel": None,
                 "error": f"{type(exc).__name__}: {exc}",
-                "panel": "/panel/default.html",
+                "panel": "panel/default.html",
             }
         ]
 
@@ -186,7 +187,7 @@ async def _flute_tabs() -> list[dict]:
                 "kind": "flute",
                 "title": title,
                 "channel": cid,
-                "panel": "/panel/default.html",
+                "panel": "panel/default.html",
             }
         )
     return tabs
@@ -199,6 +200,7 @@ def create_app(
     tabs: list[dict] | None = None,
     store: AuthStore | None = None,
     auth: bool | None = None,
+    vertical: Any = None,
 ) -> web.Application:
     """组装 aiohttp 应用。
 
@@ -211,6 +213,7 @@ def create_app(
     app["tabs_override"] = tabs if tabs is not None else _env_tabs()
     app["auth_enabled"] = _auth_mode() if auth is None else auth
     app["store"] = store
+    app["vertical"] = vertical
     if app["auth_enabled"] and app["store"] is None:
         from shepherd.paths import get_data_dir
 
@@ -236,12 +239,26 @@ def create_app(
     app.router.add_get("/events", _events)
     app.router.add_post("/say", _say)
     app.router.add_get("/panel/default.html", _panel_default)
+    app.router.add_get("/api/vertical", _api_vertical)
+    app.router.add_get("/vertical/{name}/{path:.*}", _vertical_file)
     app.router.add_static("/ui", STATIC_DIR, show_index=False)
     return app
 
 
 async def _index(request: web.Request) -> web.StreamResponse:
-    return web.FileResponse(STATIC_DIR / "index.html")
+    """壳页面。垂类声明了主题 ⇒ 在 </head> 前插一行 <link>。
+
+    只做这一处注入：换脸仍然只换一个 CSS 文件，壳本身不动。
+    """
+    vert = request.app.get("vertical")
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    theme = getattr(vert, "theme", "") if vert else ""
+    if theme:
+        href = f"vertical/{vert.name}/{theme}"
+        html = html.replace(
+            "</head>", f'  <link rel="stylesheet" href="{href}">\n</head>', 1
+        )
+    return web.Response(text=html, content_type="text/html")
 
 
 # ── 认证 ────────────────────────────────────────────────
@@ -314,7 +331,7 @@ async def _headers_mw(request: web.Request, handler):
         resp = exc
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
-    if request.path.startswith("/panel/"):
+    if request.path.startswith("/panel/") or request.path.startswith("/vertical/"):
         # 面板要被壳的 iframe 装载 —— 只允许同源嵌套
         resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         resp.headers.setdefault(
@@ -478,6 +495,41 @@ async def _me(request: web.Request) -> web.Response:
     )
 
 
+async def _api_vertical(request: web.Request) -> web.Response:
+    """垂类元信息：壳据此决定要不要显示右栏、要不要换主题。"""
+    vert = request.app.get("vertical")
+    if vert is None:
+        return web.json_response({"ok": True, "vertical": None})
+    return web.json_response({"ok": True, "vertical": vert.public()})
+
+
+_ALLOWED_SUFFIX = {".html", ".css", ".js", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".woff2", ".json"}
+_MAX_FILE = 2 * 1024 * 1024
+
+
+async def _vertical_file(request: web.Request) -> web.StreamResponse:
+    """垂类自己的静态文件：/vertical/<name>/<path>。
+
+    只允许声明的那个垂类、只允许白名单后缀、只允许 root 内路径。
+    """
+    vert = request.app.get("vertical")
+    if vert is None or request.match_info.get("name") != vert.name:
+        raise web.HTTPNotFound()
+
+    rel = request.match_info.get("path", "")
+    target = vert.resolve(rel)
+    if target is None or not target.is_file():
+        raise web.HTTPNotFound()
+    if target.suffix.lower() not in _ALLOWED_SUFFIX:
+        raise web.HTTPNotFound()
+    if target.stat().st_size > _MAX_FILE:
+        raise web.HTTPForbidden()
+    # 垂类页面要能嵌进壳：同源 iframe
+    return web.FileResponse(
+        target, headers={"X-Frame-Options": "SAMEORIGIN", "Cache-Control": "no-cache"}
+    )
+
+
 async def _panel_default(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(STATIC_DIR / "panel_default.html")
 
@@ -600,9 +652,17 @@ async def _history(request: web.Request) -> web.Response:
 async def _api_tabs(request: web.Request) -> web.Response:
     override = request.app["tabs_override"]
     if override is not None:
-        tabs = override
+        tabs = copy.deepcopy(override)
     else:
-        tabs = list(DEFAULT_TABS) + await _flute_tabs()
+        # 深拷贝：下面会往每个 tab 里写 last/panel，浅拷贝会把全局常量改脏
+        tabs = copy.deepcopy(DEFAULT_TABS) + await _flute_tabs()
+
+    vert = request.app.get("vertical")
+    if vert is not None and vert.panel:
+        for t in tabs:
+            if t.get("kind") == "agent":
+                t["panel"] = f"vertical/{vert.name}/{vert.panel}"
+                t["vertical"] = vert.display_name
     # 列表里显示「最后一条消息」——像飞书那样
     gateway = request.app["gateway"]
     user = request.get("user")

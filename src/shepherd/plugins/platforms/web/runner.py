@@ -17,6 +17,7 @@ from typing import Any
 from aiohttp import web
 
 from shepherd.config_loader import load_profile_config
+from shepherd.vertical import load as load_vertical
 from shepherd.context.builder import ContextBuilder
 from shepherd.gateway.core import create_gateway
 from shepherd.memory_backend import ImprintBackend
@@ -40,7 +41,7 @@ async def _echo_agent(user_message: str, config: dict, **kwargs: Any) -> str:
     return f"（回声）收到：{user_message}"
 
 
-def build_gateway(adapter: WebAdapter, *, echo: bool = False):
+def build_gateway(adapter: WebAdapter, *, echo: bool = False, vertical=None):
     """按内核既有出口构建 GatewayCore（与飞书通道同一套装配）。
 
     ``--echo`` 时只验链路；否则必须给 **ContextBuilder** —— 缺了它会退到
@@ -67,7 +68,8 @@ def build_gateway(adapter: WebAdapter, *, echo: bool = False):
             os.path.join(get_profile_dir(PROFILE), "skills"),  # L3 profile
             get_user_skills_dir(),                            # L2 shared
             get_builtin_skills_dir(),                         # L1 builtin
-        ],
+        ]
+        + ([str(vertical.resolve(vertical.skills_dir))] if vertical and vertical.skills_dir else []),
         context_limit=model_cfg.get("context_length", 128000),
         compress_threshold=model_cfg.get("compress_threshold", 0.5),
     )
@@ -82,13 +84,17 @@ def run(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-auth", action="store_true", help="关闭登录（只用于本机开发）")
     args = parser.parse_args(argv)
 
+    vertical = load_vertical()
     adapter = WebAdapter(WebBus())
-    gateway = build_gateway(adapter, echo=args.echo)
-    app = create_app(adapter, gateway, auth=False if args.no_auth else None)
+    gateway = build_gateway(adapter, echo=args.echo, vertical=vertical)
+    app = create_app(
+        adapter, gateway, auth=False if args.no_auth else None, vertical=vertical
+    )
 
     scheme = "http"
     mode = "无登录（仅本机）" if args.no_auth else "口令登录"
-    print(f"牧羊人 · 网页通道 → {scheme}://{args.host}:{args.port}  (echo={args.echo}, {mode})", flush=True)
+    vert_note = f"，垂类={vertical.display_name}" if vertical else "，无垂类"
+    print(f"牧羊人 · 网页通道 → {scheme}://{args.host}:{args.port}  (echo={args.echo}, {mode}{vert_note})", flush=True)
     web.run_app(app, host=args.host, port=args.port, print=None)
 
 
