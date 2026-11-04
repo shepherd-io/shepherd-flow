@@ -40,7 +40,8 @@
 24. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
 25. [design/flute-adapter.md](design/flute-adapter.md) — 牧笛平台适配器：投递归属（收尾归框架、模型只声明）
 26. [ADR.md](ADR.md) — 关键决策及其权衡
-27. [postmortem/](postmortem/) — 事故复盘与防复发
+27. [design/bundled-runtime.md](design/bundled-runtime.md) — 内置运行时：解释器与依赖随包分发，安装不再依赖联网
+28. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -72,6 +73,7 @@
 | [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/`、`src/shepherd/plugins/` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/plugins/platforms/flute/adapter.py` |
 | [design/flute-adapter.md](design/flute-adapter.md) | `src/shepherd/plugins/platforms/flute/`、`src/shepherd/flute_closure.py`、`src/shepherd/flute_target.py`、`src/shepherd/gateway/run_feishu.py` |
+| [design/bundled-runtime.md](design/bundled-runtime.md) | `scripts/install.sh`（解释器与依赖阶段）、发布构建流程 |
 | [ADR.md](ADR.md) | 跨模块决策（全仓库） |
 | [postmortem/](postmortem/) | 事故相关模块 |
 
