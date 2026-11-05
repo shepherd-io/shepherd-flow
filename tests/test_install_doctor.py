@@ -1045,6 +1045,23 @@ def test_installer_stage_venv_failure_keeps_stderr_and_adds_fix(tmp_path):
     assert not (tmp_path / "dest" / ".venv").exists(), out
 
 
+def _isolated_installer(root: Path) -> Path:
+    """把 install.sh 复制到一个**没有兄弟 dist/** 的目录里再跑。
+
+    `bundle_resolve` 的第 ③ 级看的是 `$SCRIPT_DIR/dist` 与 `$SCRIPT_REPO/dist`——即安装器
+    自身位置，**不看 cwd**。本机若刚跑过 `scripts/bundle/build.sh`，仓库根的 `dist/` 里就躺着
+    真实 bundle ⇒ 安装器会选内置运行时而不是「自取 uv」这条链，把这些用例的前提（无 bundle
+    ⇒ 联网自取）悄悄破掉（与 test_install_bundle.py 里同款隔离要求）。
+    复制到 `<root>/iso/install.sh` ⇒ 两级 dist/ 都不存在，而成 **clone 来源**仍由
+    `--repo-url "$REPO_ROOT"` 显式给出，语义不变。
+    """
+    iso = root / "iso"
+    iso.mkdir(parents=True, exist_ok=True)
+    dst = iso / "install.sh"
+    shutil.copy(INSTALL_SH, dst)
+    return dst
+
+
 def _run_installer(
     root: Path,
     path: str,
@@ -1058,6 +1075,7 @@ def _run_installer(
 
     默认 ``--skip-profile --no-enable`` ⇒ 只走 1–5 阶段（本卡验的是「自取工具链 → 建
     venv」这条链）。``dest`` 已存在且是 git 检出时被**复用**（跳过 clone，省时间）。
+    跑的是**隔离副本**（无兄弟 dist/）⇒ 仓库里有没有建好的 bundle 都不影响这些用例。
     """
     env = {
         **os.environ,
@@ -1072,7 +1090,7 @@ def _run_installer(
         env.pop(_k, None)
     env.update(extra_env or {})
     return subprocess.run(
-        ["bash", str(INSTALL_SH), "--dir", str(dest or (root / "dest")),
+        ["bash", str(_isolated_installer(root)), "--dir", str(dest or (root / "dest")),
          "--repo-url", str(REPO_ROOT), "--skip-profile", "--no-enable"],
         capture_output=True, text=True, check=False, env=env, cwd=str(root), timeout=timeout,
     )

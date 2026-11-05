@@ -35,6 +35,13 @@ ADMIN=0
 ENABLE=1
 #: 子命令 doctor（D11）：与安装流程**平行**的一条只读路径（见下方 doctor 段）
 DOCTOR=0
+#: 子命令 bundle（内置运行时的**单独探查入口**：解析 + 校验 + 解包自证，不装）
+BUNDLE_PROBE=0
+#: 内置运行时 bundle 的来源（`--bundle` / `SHEPHERD_BUNDLE`；空 ⇒ 按解析顺序继续往下找）
+BUNDLE_PATH=""
+#: bundle 的期望摘要（`--bundle-sha256` / `SHEPHERD_BUNDLE_SHA256`；空 ⇒ 用同目录 .sha256
+#: 边车文件，仍没有则只记录实得摘要 —— 本地开发产物没有 pin 是常态）
+BUNDLE_SHA256=""
 #: --profile 是否由调用方显式给出（doctor 的身份默认值要如实说明来源）
 PROFILE_GIVEN=0
 #: 零参数向导：输入流是否已接上（1 = 接上了 ⇒ 「身份 / 模型」两问留到 config 之后问；
@@ -78,9 +85,6 @@ FLUTE_QUESTION_DEFAULT="N"
 # 只在这里出现一次（第二份真相 = 换版本时漏改一处）。放**默认值段**而非工具链段：doctor
 # 早于工具链段就要报 pin 版本（`A2` / `A5` 结论行带版本号），且 SHA256 是现取真值（非估计）。
 UV_PIN_VERSION="0.12.3"
-#: Python 只钉 major.minor（补丁号由 uv 下载侧决定，不写死 3.14.x）。3.14 落在
-#: pyproject 的 requires-python 窗口（>=3.11,<3.15）之内。
-PY_PIN="3.14"
 
 # help = 文件末段 `# >>> HELP` / `# <<< HELP` 之间的注释块（`--help` 正文的**单一出处**）。
 # 为什么不从头注释抽：头必须**短**（见脚本头「为什么头要短」），而 `--help` 正文很长
@@ -97,9 +101,12 @@ ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
     doctor)        DOCTOR=1; shift ;;
+    bundle)        BUNDLE_PROBE=1; shift ;;
     flute)         FLUTE_ONLY=1; shift ;;
     link)          LINK_ONLY=1; shift ;;
     --dir)         INSTALL_DIR="${2:-}"; shift 2 ;;
+    --bundle)      BUNDLE_PATH="${2:-}"; shift 2 ;;
+    --bundle-sha256) BUNDLE_SHA256="${2:-}"; shift 2 ;;
     --profile)     PROFILE="${2:-}"; PROFILE_GIVEN=1; shift 2 ;;
     --name)        NAME="${2:-}"; shift 2 ;;
     --model)       MODEL="${2:-}"; shift 2 ;;
@@ -257,7 +264,7 @@ identity_landing_guard() {
 # 放在**向导之前**：root 不该先答完问再被拒；放行 / 一致 / 判不出 ⇒ 静默通过。
 # 子命令（doctor / flute / link）不走这里（平行入口、不落安装树）：以前靠「分派块在
 # 守卫之前」保证，重排后分派块被推到后方 ⇒ 这里与 `wizard_wanted()` 都**显式**排除。
-if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ]; then
+if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] && [ "$BUNDLE_PROBE" -eq 0 ]; then
   identity_landing_guard || exit $?
 fi
 
@@ -277,7 +284,7 @@ wizard_wanted() {
   # 子命令（doctor / flute / link）**不进向导**：它们各自那条平行路径的入口，与安装
   # 流程无关。以前靠「分派块在向导之前」保证；重排后分派块在向导之后 ⇒ 必须显式排除，
   # 否则 `doctor` 会先被问一句「安装目录」再跑自检（= 行为变更）。
-  [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
+  [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] && [ "$BUNDLE_PROBE" -eq 0 ] \
     && [ "$SKIP_PROFILE" -eq 0 ] && [ "$ADMIN" -eq 0 ] && [ -z "$PROFILE" ]
 }
 
@@ -320,6 +327,56 @@ if wizard_wanted; then
     wizard_ask_install_dir || exit $?
   fi
 fi
+
+# ── 内置运行时（bundle）常量 · 为什么这块**不在文件头** ──────────────────
+# 文件头必须短：`curl … | bash` 是边下载边执行，「问安装目录」的调用点必须落在
+# 首屏字节预算内（tests/test_install_wizard.py 钉 ≤ 20 000 B），否则用户看到的是
+# 一整块纯传输等待。这些常量只被阶段代码用，不参与参数解析 ⇒ 放在早期提问之后，
+# 语义不变、首屏照旧很短。
+#: uv 在实例 store 里的目录名（= bundle facts.json 的 entry；安装后
+#: `$SHEPHERD_HOME/tools/$UV_ENTRY/uv`）
+UV_ENTRY="uv-0.12.3-linux-x64"
+#: uv 各 target 的产物摘要（现取自 astral-sh/uv <version> 的官方 release）。
+#: 拆成具名常量是为了**单一真源**：`scripts/bundle/build.sh` 从这里读，不再抄第二份。
+UV_SHA_LINUX_X86_64="600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101"
+UV_SHA_LINUX_AARCH64="bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2"
+UV_SHA_LINUX_X86_64_MUSL="0643b9fb8c9fb27458e709ce6ff939695013c41975ff7b02d3f3b138d8d4bdb3"
+UV_SHA_LINUX_AARCH64_MUSL="fa513fca1eb2913334c944fe9adbdd410274a1cbe8dd05d03699a9eb85311d4e"
+UV_SHA_DARWIN_X86_64="4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b"
+UV_SHA_DARWIN_AARCH64="546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843"
+#: 回落路径（联网自取）的 Python 请求：只钉 major.minor —— 补丁号由上游索引决定。
+#: 3.14 落在 pyproject 的 requires-python 窗口（>=3.11,<3.15）之内。
+PY_PIN="3.14"
+#: 内置运行时（bundle）里 Python 的**精确**版本。为什么精确到补丁号：uv 的公共索引里
+#: 3.14 只解析到 3.14.5（docs/design/bundled-runtime.md §3）⇒ 只写 3.14 不等于「统一到
+#: 一个版本」，不同机器会拿到不同补丁号。按 sha256 钉住确定产物，版本号才有意义。
+PY_PIN_VERSION="3.14.7"
+#: 上游 python-build-standalone 的 release tag（产物 URL 的一段）
+PY_PIN_RELEASE="20260901"
+#: 上游产物文件名（install_only_stripped / x86_64-unknown-linux-gnu：35.9 MB 压缩 /
+#: 解压 96 MB / 4568 个文件）
+PY_PIN_TARBALL="cpython-3.14.7+20260901-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+#: 上游产物 sha256（2026-11-05 实测现算，与设计文档 §3 一致）
+PY_PIN_SHA256="3959f92825141e04adf44982d3a83ee57af0877e893b0796e04c1468749d9b04"
+#: Python 在实例 store 里的目录名（= bundle facts.json 的 entry）
+PY_ENTRY="python-3.14.7-linux-x64"
+#: bundle 目标：只做 linux-x64（跨平台留接口不实现 —— 见设计 §9）
+BUNDLE_TARGET="linux-x64"
+#: 上游 target 三元组（产物名与 facts.json 的 target 字段）
+BUNDLE_UPSTREAM_TARGET="x86_64-unknown-linux-gnu"
+#: 运行期依赖的**顶层**清单（与 pyproject `[project].dependencies` 同集；锁定闭包由
+#: `scripts/bundle/requirements.lock.txt` 承载）。漂移闸门：两者不一致 ⇒ 测试红。
+BUNDLE_DEPS="httpx lark-oapi pyyaml requests websockets croniter aiohttp"
+#: 发布地址上的 bundle 摘要（pin）。**空 ⇒ 不接受「发布地址」这一级下载**（拒绝未校验
+#: 产物）；由 `scripts/bundle/build.sh --pin` 在发布流程里回填。
+BUNDLE_PIN_SHA256=""
+#: 发布地址（目录）—— bundle 文件名由 shepherd 版本拼出，不在这里写死
+BUNDLE_URL_BASE="${SHEPHERD_BUNDLE_URL_BASE:-https://shepherd-flow.io/dist}"
+#: 四类失败分因的**独立**退出码（设计 §5「失败分因」：各自有独立文案，不共用一句）
+EXIT_BUNDLE_DIGEST=20   # bundle 摘要不符（产物被截断 / 篡改）
+EXIT_BUNDLE_ARCHIVE=21  # 归档损坏（bundle 解不开 / dist 压缩包坏了）
+EXIT_BUNDLE_VERSION=22  # 版本不符（产物与 pin / 自证不过）
+EXIT_BUNDLE_OFFLINE=23  # 离线解析失败（uv cache 与锁定清单漂移）
 
 # ══ doctor · 自检（D11–D15）════════════════════════════════════════════════
 # 设计：docs/design/configuration.md §7.6「doctor 自检」（决策 D11–D15）
@@ -605,6 +662,65 @@ doctor_main() {
     doctor_fail "A6 venv 能力" \
       "无 uv、无法自取（平台无对应产物 / 无 curl 或 wget）、且缺 ensurepip（python3-venv 未装）—— 第 3 步建 venv 必失败" \
       "$(venv_fix_hint)"
+  fi
+
+  # A8 · 内置运行时（bundle）—— 新判据（设计 §5 第 8 步）：解释器必须落在
+  #      `$SHEPHERD_HOME/tools/` 下、版本 3.14.7；uv 版本 0.12.3。
+  #      为什么要这一条：「解释器能跑」不等于「跑的是被钉住的那一个」—— 旧路径会把
+  #      uv 托管的任意 3.14.x 装进来，版本漂移是静默的。
+  #      install.json 不存在 ⇒ **WARN 不 FAIL**：那是「旧版联网安装」或没装完，如实说明，
+  #      并给出能得到内置运行时的重跑命令（不把历史实例判死）。
+  local ij="$SHEPHERD_HOME/install.json" ijpy="" ijpyver="" ijuv="" ijuvver="" ijcache="" ijbad=0
+  if [ -f "$ij" ]; then
+    ijpy="$(json_obj_str "$ij" python path)"
+    ijpyver="$(json_obj_str "$ij" python version)"
+    ijuv="$(json_obj_str "$ij" uv path)"
+    ijuvver="$(json_obj_str "$ij" uv version)"
+    ijcache="$(awk -F'"' '/"uv_cache"/ { print $4; exit }' "$ij" 2>/dev/null)"
+    case "$ijpy" in
+      "$SHEPHERD_HOME"/tools/*) ijbad=0 ;;
+      *) ijbad=1 ;;
+    esac
+    if [ "$ijbad" -eq 1 ]; then
+      doctor_fail "A8 内置解释器" \
+        "install.json 里的解释器不在实例目录下（$ijpy）—— 内置运行时必须全部落在 \$SHEPHERD_HOME/tools/" \
+        "重跑安装器并带 bundle：$(replay_install_cmd) --bundle <产物>"
+    elif [ -n "$ijpy" ] && [ -x "$ijpy" ]; then
+      local ijreal=""
+      ijreal="$("$ijpy" -V 2>&1 | head -n 1)"
+      if [ "$ijreal" = "Python $PY_PIN_VERSION" ]; then
+        doctor_ok "A8 内置解释器" "$ijpy（$ijreal，落在 tools/ 下）"
+      else
+        doctor_fail "A8 内置解释器" \
+          "内置解释器自证为「$ijreal」，pin 要求 Python $PY_PIN_VERSION（install.json 记的是 $ijpyver）" \
+          "重装（换与该安装器同 pin 的产物）：$(replay_install_cmd) --bundle <产物>"
+      fi
+    else
+      doctor_fail "A8 内置解释器" "install.json 指向的解释器不存在 / 不可执行（$ijpy）" \
+        "重跑安装器（tools/ 被删了）：$(replay_install_cmd) --bundle <产物>"
+    fi
+    if [ -n "$ijuv" ] && [ -x "$ijuv" ]; then
+      local ijuvreal=""
+      ijuvreal="$("$ijuv" --version 2>&1 | head -n 1)"
+      case "$ijuvreal" in
+        "uv $UV_PIN_VERSION"|"uv $UV_PIN_VERSION "*) doctor_ok "A9 内置 uv" "$ijuv（$ijuvreal）" ;;
+        *) doctor_fail "A9 内置 uv" "内置 uv 自证为「$ijuvreal」，pin 要求 uv $UV_PIN_VERSION" \
+             "重装（换与该安装器同 pin 的产物）：$(replay_install_cmd) --bundle <产物>" ;;
+      esac
+    else
+      doctor_fail "A9 内置 uv" "install.json 指向的 uv 不存在 / 不可执行（$ijuv）" \
+        "重跑安装器（tools/ 被删了）：$(replay_install_cmd) --bundle <产物>"
+    fi
+    if [ -n "$ijcache" ] && [ -d "$ijcache" ]; then
+      doctor_ok "A10 离线依赖" "uv cache 在实例目录下（$ijcache）"
+    else
+      doctor_warn "A10 离线依赖" "uv cache 不在（$ijcache）—— 离线重装 / 升级会解析不到依赖" \
+        "重装并带 bundle（cache 随 bundle 分发）"
+    fi
+  else
+    doctor_warn "A8 内置解释器" \
+      "无 install.json ⇒ 不是内置运行时实例（旧版联网安装 / 没装完）：解释器可能不在实例目录下、版本不受 $PY_PIN_VERSION 约束" \
+      "重跑安装器并带 bundle：$(replay_install_cmd) --bundle <产物>"
   fi
 
   # A7 · 身份与落点一致性 —— 与安装器守卫**同源判据**（identity_landing_state），只读。
@@ -1360,22 +1476,22 @@ uv_pin_for_target() {
   case "$1" in
     linux-x86_64)
       _file="uv-x86_64-unknown-linux-gnu.tar.gz"
-      UV_PIN_SHA256="600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101" ;;
+      UV_PIN_SHA256="$UV_SHA_LINUX_X86_64" ;;
     linux-aarch64)
       _file="uv-aarch64-unknown-linux-gnu.tar.gz"
-      UV_PIN_SHA256="bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2" ;;
+      UV_PIN_SHA256="$UV_SHA_LINUX_AARCH64" ;;
     linux-x86_64-musl)
       _file="uv-x86_64-unknown-linux-musl.tar.gz"
-      UV_PIN_SHA256="0643b9fb8c9fb27458e709ce6ff939695013c41975ff7b02d3f3b138d8d4bdb3" ;;
+      UV_PIN_SHA256="$UV_SHA_LINUX_X86_64_MUSL" ;;
     linux-aarch64-musl)
       _file="uv-aarch64-unknown-linux-musl.tar.gz"
-      UV_PIN_SHA256="fa513fca1eb2913334c944fe9adbdd410274a1cbe8dd05d03699a9eb85311d4e" ;;
+      UV_PIN_SHA256="$UV_SHA_LINUX_AARCH64_MUSL" ;;
     darwin-x86_64)
       _file="uv-x86_64-apple-darwin.tar.gz"
-      UV_PIN_SHA256="4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b" ;;
+      UV_PIN_SHA256="$UV_SHA_DARWIN_X86_64" ;;
     darwin-aarch64)
       _file="uv-aarch64-apple-darwin.tar.gz"
-      UV_PIN_SHA256="546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843" ;;
+      UV_PIN_SHA256="$UV_SHA_DARWIN_AARCH64" ;;
     *) return 1 ;;
   esac
   UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/$UV_PIN_VERSION/$_file"
@@ -1549,6 +1665,433 @@ bootstrap_python() {
   return 0
 }
 
+# ══ 内置运行时 bundle · Bundled runtime ═════════════════════════════════════
+# 设计：docs/design/bundled-runtime.md（形态对齐 Hermes 的包仓库模型：store + facts + uv cache）
+#
+# 为什么要有它
+#   原先「下载」站在安装路径的关键位置上：解释器要联网取、依赖要联网解析 ⇒ 网络抖一下
+#   （大文件被截断 / 长时间无响应）安装整体失败，还被包装成「压缩包损坏」（指错方向）。
+#   现在工具链随发布产物分发：一次拿到完整包，之后**零网络**。
+#
+# 解析顺序（内置包优先，下载退到最后）
+#   ① `--bundle PATH`   ② `$SHEPHERD_BUNDLE`   ③ 安装器同目录 `dist/`
+#   ④ 发布地址（**必须**有 pinned 摘要，否则拒绝下载）  ⑤ 最后才回落到联网自取
+#
+# 失败分因（四类，各自独立文案 + 独立退出码，**不共用一句**笼统报错）
+#   20 bundle 摘要不符（截断 / 篡改 —— 在解压之前就拒绝）
+#   21 归档损坏（bundle 解不开 / 里面的 dist 压缩包坏了）
+#   22 版本不符（产物版本与本安装器 pin 不匹配 / 自证跑不过）
+#   23 离线解析失败（uv cache 与锁定清单漂移）
+
+#: 解析结果（bundle_resolve 填）—— 一处存放，别的函数只读
+BUNDLE_SRC=""        # 来源（本地路径或 URL）
+BUNDLE_FROM=""       # 人话标签（--bundle / SHEPHERD_BUNDLE / dist/ / 发布地址）
+BUNDLE_FILE=""       # 本地文件（URL 下载后也落到本地）
+BUNDLE_DIGEST=""     # 实得 sha256
+BUNDLE_EXPECT=""     # 期望 sha256（空 = 没有 pin，只记录不闸门）
+BUNDLE_ROOT=""       # 解开后的 bundle 根目录（manifest.json 所在）
+BUNDLE_BUILT_AT=""   # manifest 里的 built_at
+BUNDLE_REQ_LOCK=""   # 锁定清单（bundle 内，落地后指向 tools 下那份）
+#: 安装结果（bundle_install_toolchain 填）
+BUNDLE_USED=0
+BUNDLE_PY=""         # 内置解释器绝对路径
+BUNDLE_UV=""         # 内置 uv 绝对路径
+BUNDLE_CACHE=""      # 内置 uv-cache（绝对路径）
+
+# 四类失败的**唯一出口**：文案各写各的，退出码各是各的。
+bundle_fail() {  # <退出码> <一句话：哪一类失败 + 实情> <下一句：怎么办>
+  printf '⛔ %s\n' "$2" >&2
+  [ -n "${3:-}" ] && printf '   %s\n' "$3" >&2
+  return "$1"
+}
+
+# 从一份**我们自己生成**的 JSON 里取字符串字段（不引 jq、不要求本机有 python3）。
+# 只在 `<顶层键>` 那个对象内部找 `<字段名>` —— 否则 `version` / `entry` / `target` 在
+# uv 与 python 两个包里各有一份，会串味。够用即止：只读 build.sh 写出来的缩进形态。
+json_obj_str() {  # <文件> <顶层键> <字段名>
+  awk -v top="\"$2\":" -v field="\"$3\":" '
+    function nchr(s, c,   n, i) { n = 0; for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == c) n++; return n }
+    { lines[NR] = $0 }
+    END {
+      started = 0; depth = 0
+      for (i = 1; i <= NR; i++) {
+        l = lines[i]
+        if (!started) {
+          if (index(l, top) > 0 && nchr(l, "{") > 0) {
+            started = 1; depth = nchr(l, "{") - nchr(l, "}")
+            if (depth <= 0) exit
+          }
+          continue
+        }
+        if (index(l, field) > 0) {
+          v = l
+          sub(/^[^:]*:[ ]*"/, "", v)
+          sub(/".*$/, "", v)
+          print v; exit
+        }
+        depth += nchr(l, "{") - nchr(l, "}")
+        if (depth <= 0) exit
+      }
+    }
+  ' "$1"
+}
+
+# shepherd 版本（bundle 文件名与 install.json 用）。来源：$SHEPHERD_VERSION > 检出 pyproject；
+# 都没有 ⇒ 空（**不造**默认版本号 —— 造了就是第三份真相）。
+shepherd_version() {
+  if [ -n "${SHEPHERD_VERSION:-}" ]; then printf '%s' "$SHEPHERD_VERSION"; return 0; fi
+  local _py="$SCRIPT_REPO/pyproject.toml"
+  [ -f "$_py" ] || return 0
+  awk -F'"' '/^version[ ]*=/ { print $2; exit }' "$_py" 2>/dev/null
+}
+
+bundle_name() { printf 'shepherd-bundle-%s-%s.tar.zst' "$(shepherd_version)" "$BUNDLE_TARGET"; }
+
+# 本机是不是 bundle 的 target（只做 linux-x64；别的平台**明说**不支持，不静默降级）
+bundle_platform_ok() {
+  [ "$(uname -s)" = "Linux" ] || return 1
+  case "$(uname -m)" in x86_64|amd64) return 0 ;; *) return 1 ;; esac
+}
+
+# 期望摘要：--bundle-sha256 / $SHEPHERD_BUNDLE_SHA256 > 边车 `<bundle>.sha256` >
+# 同目录 `SHA256SUMS` > 发布地址的 pin。都没有 ⇒ 空（调用方只记录实得摘要并**明说**）。
+bundle_expected_sha() {
+  local _f="$1" _side="" _sums="" _hit=""
+  if [ -n "$BUNDLE_SHA256" ]; then printf '%s' "$BUNDLE_SHA256"; return 0; fi
+  if [ -n "${SHEPHERD_BUNDLE_SHA256:-}" ]; then printf '%s' "$SHEPHERD_BUNDLE_SHA256"; return 0; fi
+  _side="$_f.sha256"
+  if [ -f "$_side" ]; then
+    awk '{ print $1; exit }' "$_side" 2>/dev/null
+    return 0
+  fi
+  _sums="$(dirname -- "$_f")/SHA256SUMS"
+  if [ -f "$_sums" ]; then
+    _hit="$(awk -v b="$(basename -- "$_f")" '$2 == b || $2 == "*" b { print $1; exit }' "$_sums" 2>/dev/null)"
+    [ -n "$_hit" ] && { printf '%s' "$_hit"; return 0; }
+  fi
+  bundle_pin_sha
+}
+
+# 发布 pin 的**取值口**：显式 BUNDLE_PIN_SHA256 > `scripts/bundle/bundle.sha256`
+# （build.sh --pin 落盘的那一份）> 空。空 ⇒ 第 ④ 级「发布地址」拒绝下载（不校验的产物不装）。
+bundle_pin_sha() {
+  if [ -n "${BUNDLE_PIN_SHA256:-}" ]; then printf '%s' "$BUNDLE_PIN_SHA256"; return 0; fi
+  local _p="" _v=""
+  for _p in "$SCRIPT_DIR/bundle/bundle.sha256" "$SCRIPT_REPO/scripts/bundle/bundle.sha256"; do
+    [ -f "$_p" ] || continue
+    _v="$(awk 'NF { print $1; exit }' "$_p" 2>/dev/null)"
+    [ -n "$_v" ] && { printf '%s' "$_v"; return 0; }
+  done
+  printf '%s' ""
+}
+
+# 解析 bundle 来源（不下载、不校验）。返回 0 = 有候选；1 = 三级都没有（⇒ 调用方走回落）
+bundle_resolve() {
+  local _cand=""
+  BUNDLE_SRC=""; BUNDLE_FROM=""; BUNDLE_FILE=""
+  # ① --bundle（显式指定：内网 / 离线 / 测试）
+  if [ -n "$BUNDLE_PATH" ]; then
+    BUNDLE_SRC="$BUNDLE_PATH"; BUNDLE_FROM="--bundle 显式指定"; BUNDLE_FILE="$BUNDLE_PATH"
+    return 0
+  fi
+  # ② $SHEPHERD_BUNDLE
+  if [ -n "${SHEPHERD_BUNDLE:-}" ]; then
+    BUNDLE_SRC="$SHEPHERD_BUNDLE"; BUNDLE_FROM="SHEPHERD_BUNDLE 环境变量"; BUNDLE_FILE="$SHEPHERD_BUNDLE"
+    return 0
+  fi
+  # ③ 安装器同目录的 dist/（发布包形态：install.sh 与 dist/ 并排），再退到检出根的 dist/
+  local _d=""
+  for _d in "$SCRIPT_DIR/dist" "$SCRIPT_REPO/dist"; do
+    [ -d "$_d" ] || continue
+    _cand="$(ls -1t "$_d"/shepherd-bundle-*-"$BUNDLE_TARGET".tar.zst 2>/dev/null | head -n 1)"
+    if [ -n "$_cand" ]; then
+      BUNDLE_SRC="$_cand"; BUNDLE_FROM="同目录 dist/"; BUNDLE_FILE="$_cand"
+      return 0
+    fi
+  done
+  # ④ 发布地址 —— **必须**有 pinned 摘要：没有摘要的远端产物一律不装（拒绝未校验）
+  local _ver="" _name="" _url=""
+  _ver="$(shepherd_version)"
+  if [ -n "$_ver" ]; then
+    _name="shepherd-bundle-$_ver-$BUNDLE_TARGET.tar.zst"
+    _url="${BUNDLE_URL_BASE%/}/$_name"
+    if [ -z "$(bundle_pin_sha)" ]; then
+      printf '   ⚠️  发布地址上那份 bundle 没有 pinned 摘要（BUNDLE_PIN_SHA256 为空）⇒ 拒绝下载：不校验的产物不装\n'
+      printf '      （本地有产物就用 --bundle <路径>，或按 scripts/bundle/build.sh 自建并给出 .sha256 边车）\n'
+      return 1
+    fi
+    BUNDLE_SRC="$_url"; BUNDLE_FROM="发布地址（pinned 摘要）"
+    return 0
+  fi
+  return 1
+}
+
+# 把来源落到本地文件（本地路径直接用；URL 才下载）
+bundle_fetch() {
+  case "$BUNDLE_SRC" in
+    *://*) : ;;
+    *) BUNDLE_FILE="$BUNDLE_SRC"; return 0 ;;
+  esac
+  local _tmp=""
+  _tmp="$(mktemp -d 2>/dev/null || printf '%s/shepherd-bundle.%s' "${TMPDIR:-/tmp}" "$$")"
+  mkdir -p "$_tmp"
+  if ! uv_fetch "$BUNDLE_SRC" "$_tmp/$(bundle_name)"; then
+    rm -rf "$_tmp"
+    printf '⛔ bundle 取不下来：%s（网络不可达 / 地址错误）\n' "$BUNDLE_SRC" >&2
+    return 1
+  fi
+  BUNDLE_FILE="$_tmp/$(bundle_name)"
+  BUNDLE_TMPDIR="$_tmp"
+  return 0
+}
+
+# 摘要闸门（设计 §5 第 1 步 / 验收第 4 条）：**在解压之前**，不符就停。
+bundle_verify_digest() {
+  local _got="" _exp=""
+  if [ ! -f "$BUNDLE_FILE" ]; then
+    bundle_fail "$EXIT_BUNDLE_ARCHIVE" \
+      "内置运行时归档不存在：$BUNDLE_FILE（来源：$BUNDLE_FROM）" \
+      "核对 --bundle 路径 / 重新构建（scripts/bundle/build.sh）"
+    return $?
+  fi
+  _got="$(uv_sha256 "$BUNDLE_FILE")"
+  if [ -z "$_got" ]; then
+    bundle_fail "$EXIT_BUNDLE_DIGEST" \
+      "bundle 摘要算不出来：本机既无 sha256sum 也无 shasum（无法校验产物完整性）" \
+      "装 coreutils（sha256sum）后重跑"
+    return $?
+  fi
+  BUNDLE_DIGEST="$_got"
+  _exp="$(bundle_expected_sha "$BUNDLE_FILE")"
+  BUNDLE_EXPECT="$_exp"
+  if [ -z "$_exp" ]; then
+    printf '   ⚠️  bundle 没有随附摘要（无 --bundle-sha256 / *.sha256 / pin）⇒ 只记录实得摘要，摘要闸门未生效\n'
+    return 0
+  fi
+  if [ "$_got" != "$_exp" ]; then
+    bundle_fail "$EXIT_BUNDLE_DIGEST" \
+      "内置运行时 bundle 摘要不符：期望 $_exp，实得 $_got —— 产物被截断或篡改，已在**解压之前**拒绝（exit $EXIT_BUNDLE_DIGEST）" \
+      "重新取一遍产物（传输截断是常见原因）；来源：$BUNDLE_FROM $BUNDLE_SRC"
+    return $?
+  fi
+  printf '   ✅ bundle 摘要校验通过（sha256 %s…）\n' "${_got:0:12}"
+  return 0
+}
+
+# 解包 bundle 到临时目录，并读 manifest/facts（不动 $SHEPHERD_HOME）
+bundle_unpack() {
+  local _tmp="" _root=""
+  _tmp="$(mktemp -d 2>/dev/null || printf '%s/shepherd-bundle-x.%s' "${TMPDIR:-/tmp}" "$$")"
+  mkdir -p "$_tmp"
+  if ! tar --zstd -xf "$BUNDLE_FILE" -C "$_tmp" 2>>"${LOG:-/dev/null}"; then
+    rm -rf "$_tmp"
+    bundle_fail "$EXIT_BUNDLE_ARCHIVE" \
+      "内置运行时归档损坏：bundle 解不开（tar --zstd 失败）—— 只在这一类才说「包坏了」（exit $EXIT_BUNDLE_ARCHIVE）" \
+      "重新构建产物（scripts/bundle/build.sh）或换一份 bundle"
+    return $?
+  fi
+  _root="$_tmp"
+  if [ ! -f "$_root/manifest.json" ]; then
+    if [ -f "$_root/bundle/manifest.json" ]; then _root="$_tmp/bundle"; fi
+  fi
+  if [ ! -f "$_root/manifest.json" ] || [ ! -f "$_root/facts.json" ]; then
+    rm -rf "$_tmp"
+    bundle_fail "$EXIT_BUNDLE_ARCHIVE" \
+      "内置运行时归档损坏：解出来没有 manifest.json / facts.json（这不是一份内置运行时 bundle）" \
+      "用 scripts/bundle/build.sh 产出的产物；当前来源：$BUNDLE_SRC"
+    return $?
+  fi
+  BUNDLE_ROOT="$_root"
+  BUNDLE_UNPACK_TMP="$_tmp"
+  BUNDLE_BUILT_AT="$(json_obj_str "$BUNDLE_ROOT/manifest.json" manifest built_at)"
+  [ -n "$BUNDLE_BUILT_AT" ] || BUNDLE_BUILT_AT="$(awk -F'"' '/"built_at"/ { print $4; exit }' "$BUNDLE_ROOT/manifest.json" 2>/dev/null)"
+  return 0
+}
+
+# 把两个包解成 store，落到 `$SHEPHERD_HOME/tools/`（幂等：已存在且自证通过 ⇒ 不重建）
+bundle_install_toolchain() {
+  local _mf="$BUNDLE_ROOT/manifest.json" _ff="$BUNDLE_ROOT/facts.json"
+  local _py_art="" _uv_art="" _py_sha="" _uv_sha="" _py_entry="" _uv_entry=""
+  local _py_ver="" _uv_ver="" _facts_sha="" _dist="" _tools="" _cache_src=""
+
+  _py_art="$(json_obj_str "$_mf" python artifact)"
+  _uv_art="$(json_obj_str "$_mf" uv artifact)"
+  _py_entry="$(json_obj_str "$_mf" python entry)"
+  _uv_entry="$(json_obj_str "$_mf" uv entry)"
+  _py_ver="$(json_obj_str "$_mf" python version)"
+  _uv_ver="$(json_obj_str "$_mf" uv version)"
+
+  # 版本自证第一道：manifest 与 pin 必须一致（不一致 = 产物与本安装器不是一对）
+  if [ "$_py_ver" != "$PY_PIN_VERSION" ] || [ "$_uv_ver" != "$UV_PIN_VERSION" ]; then
+    bundle_fail "$EXIT_BUNDLE_VERSION" \
+      "内置运行时版本不符：bundle 里是 Python ${_py_ver:-?} / uv ${_uv_ver:-?}，本安装器 pin 是 Python $PY_PIN_VERSION / uv $UV_PIN_VERSION（exit $EXIT_BUNDLE_VERSION）" \
+      "用与该安装器同版本的产物（scripts/bundle/build.sh 从 install.sh 读 pin，不会漂）"
+    return $?
+  fi
+  # 目录名只允许**平坦**的 store 名（防 `../` 这类路径穿越写坏别处）
+  case "$_py_entry$_uv_entry" in
+    */*|*..*|"")
+      bundle_fail "$EXIT_BUNDLE_ARCHIVE" \
+        "内置运行时的 facts 里 entry 不合法（必须是平坦目录名，实得 python='$_py_entry' uv='$_uv_entry'）" \
+        "重新构建产物（build.sh 生成 facts.json）"
+      return $? ;;
+  esac
+  # 双层摘要：bundle 里 dist/*.tar.gz 的实得摘要 == facts.json 里声明的摘要
+  _dist="$BUNDLE_ROOT/dist"
+  _facts_sha="$(json_obj_str "$_ff" python "$_py_art")"
+  if [ -z "$_facts_sha" ] || [ "$(uv_sha256 "$_dist/$_py_art")" != "$_facts_sha" ]; then
+    bundle_fail "$EXIT_BUNDLE_DIGEST" \
+      "内置运行时 bundle 摘要不符：$PY_ENTRY 的产物摘要与 facts.json 声明不一致（期望 ${_facts_sha:-?}，实得 $(uv_sha256 "$_dist/$_py_art")）" \
+      "重新构建产物；bundle 内容被改动过就不再可信"
+    return $?
+  fi
+  _facts_sha="$(json_obj_str "$_ff" uv "$_uv_art")"
+  if [ -z "$_facts_sha" ] || [ "$(uv_sha256 "$_dist/$_uv_art")" != "$_facts_sha" ]; then
+    bundle_fail "$EXIT_BUNDLE_DIGEST" \
+      "内置运行时 bundle 摘要不符：uv 产物摘要与 facts.json 声明不一致（期望 ${_facts_sha:-?}，实得 $(uv_sha256 "$_dist/$_uv_art")）" \
+      "重新构建产物；bundle 内容被改动过就不再可信"
+    return $?
+  fi
+
+  _tools="$SHEPHERD_HOME/tools"
+  mkdir -p "$_tools"
+  BUNDLE_PY="$_tools/$_py_entry/bin/python3"
+  BUNDLE_UV="$_tools/$_uv_entry/uv"
+  BUNDLE_CACHE="$_tools/uv-cache"
+
+  # 幂等：解释器已就位（且跑得起来）⇒ 不重建
+  if [ -x "$BUNDLE_PY" ] && "$BUNDLE_PY" -V >/dev/null 2>&1; then
+    printf '   ℹ️  复现内置解释器：%s（%s）\n' "$BUNDLE_PY" "$("$BUNDLE_PY" -V 2>&1 | head -n 1)"
+  else
+    mkdir -p "$_tools/$_py_entry"
+    if ! tar -xzf "$_dist/$_py_art" -C "$_tools/$_py_entry" --strip-components=1 2>>"${LOG:-/dev/null}"; then
+      bundle_fail "$EXIT_BUNDLE_ARCHIVE" \
+        "内置运行时归档损坏：Python 产物解不开（$_py_art）" \
+        "重新构建产物（build.sh）"
+      return $?
+    fi
+  fi
+  if [ -x "$BUNDLE_UV" ] && "$BUNDLE_UV" --version >/dev/null 2>&1; then
+    printf '   ℹ️  复现内置 uv：%s（%s）\n' "$BUNDLE_UV" "$("$BUNDLE_UV" --version 2>&1 | head -n 1)"
+  else
+    mkdir -p "$_tools/$_uv_entry"
+    if ! tar -xzf "$_dist/$_uv_art" -C "$_tools/$_uv_entry" --strip-components=1 2>>"${LOG:-/dev/null}"; then
+      bundle_fail "$EXIT_BUNDLE_ARCHIVE" \
+        "内置运行时归档损坏：uv 产物解不开（$_uv_art）" \
+        "重新构建产物（build.sh）"
+      return $?
+    fi
+    chmod +x "$BUNDLE_UV" 2>/dev/null || true
+  fi
+  # 离线依赖：bundle 的 uv-cache 原样落地（已有则保留 —— 幂等；缺条目由 --offline 显式失败）
+  _cache_src="$BUNDLE_ROOT/uv-cache"
+  if [ -d "$_cache_src" ]; then
+    if [ -d "$BUNDLE_CACHE" ]; then
+      printf '   ℹ️  复用既有 uv cache：%s\n' "$BUNDLE_CACHE"
+    else
+      cp -a "$_cache_src" "$BUNDLE_CACHE"
+      printf '   ✅ uv cache 落地：%s\n' "$BUNDLE_CACHE"
+    fi
+  else
+    printf '   ⚠️  bundle 里没有 uv-cache ⇒ 离线解析会失败（这一类会明确报「离线解析失败」）\n'
+  fi
+  # 锁定清单（离线安装的输入）：随 bundle 走，落到 tools 下
+  if [ -f "$BUNDLE_ROOT/requirements.lock.txt" ]; then
+    cp -f "$BUNDLE_ROOT/requirements.lock.txt" "$_tools/requirements.lock.txt"
+    BUNDLE_REQ_LOCK="$_tools/requirements.lock.txt"
+  fi
+
+  # 第二道版本自证：**真跑**两个二进制（manifest 里写着什么不算数）
+  local _pv="" _uvv=""
+  _pv="$("$BUNDLE_PY" -V 2>&1 | head -n 1)"
+  _uvv="$("$BUNDLE_UV" --version 2>&1 | head -n 1)"
+  case "$_pv" in
+    "Python $PY_PIN_VERSION"|"Python $PY_PIN_VERSION "*) : ;;
+    *)
+      bundle_fail "$EXIT_BUNDLE_VERSION" \
+        "内置运行时版本不符：内置解释器自证为「$_pv」，pin 要求 Python $PY_PIN_VERSION（exit $EXIT_BUNDLE_VERSION）" \
+        "产物与本安装器不是一对（换产物或改 pin）"
+      return $? ;;
+  esac
+  case "$_uvv" in
+    "uv $UV_PIN_VERSION"|"uv $UV_PIN_VERSION "*) : ;;
+    *)
+      bundle_fail "$EXIT_BUNDLE_VERSION" \
+        "内置运行时版本不符：内置 uv 自证为「$_uvv」，pin 要求 uv $UV_PIN_VERSION（exit $EXIT_BUNDLE_VERSION）" \
+        "产物与本安装器不是一对（换产物或改 pin）"
+      return $? ;;
+  esac
+  printf '   ✅ 双自证通过：%s · %s\n' "$_pv" "$_uvv"
+  BUNDLE_USED=1
+  return 0
+}
+
+# 一站式：解析 → 取件 → 摘要闸门 → 解包 → 解成 store。
+# 返回 1 = **没有**可用 bundle（调用方走联网回落）；20/21/22 = 分因失败（不回落，直接报）。
+bundle_prepare() {
+  if ! bundle_platform_ok; then
+    printf '   ℹ️  内置运行时只发布 %s；本机是 %s %s ⇒ 用不了（不静默换成别的架构产物）\n' \
+      "$BUNDLE_TARGET" "$(uname -s)" "$(uname -m)"
+    return 1
+  fi
+  bundle_resolve || return 1
+  printf '   ℹ️  内置运行时来源：%s（%s）\n' "$BUNDLE_SRC" "$BUNDLE_FROM"
+  bundle_fetch || return 1
+  bundle_verify_digest || return $?
+  bundle_unpack || return $?
+  bundle_install_toolchain || return $?
+  return 0
+}
+
+# 清理解包临时目录（成功或失败都不留垃圾）
+bundle_cleanup() {
+  [ -n "${BUNDLE_UNPACK_TMP:-}" ] && rm -rf "$BUNDLE_UNPACK_TMP"
+  [ -n "${BUNDLE_TMPDIR:-}" ] && rm -rf "$BUNDLE_TMPDIR"
+  return 0
+}
+
+# install.json —— 安装标记（牧笛据此发现并复用解释器：见设计 §8/§9）。
+# 字段是跨仓契约：解释器绝对路径 / Python 版本 / uv 版本 / bundle 摘要，缺一不可。
+write_install_json() {
+  local _f="$SHEPHERD_HOME/install.json" _tmp="" _pv="" _uvv=""
+  _tmp="$_f.tmp.$$"
+  _pv="$("$BUNDLE_PY" -V 2>&1 | head -n 1)"; _pv="${_pv#Python }"
+  _uvv="$("$BUNDLE_UV" --version 2>&1 | head -n 1)"; _uvv="${_uvv#uv }"; _uvv="${_uvv%% *}"
+  mkdir -p "$SHEPHERD_HOME"
+  {
+    printf '{\n'
+    printf '  "schema": 1,\n'
+    printf '  "installed_at": "%s",\n' "$(date -Is)"
+    printf '  "shepherd_version": "%s",\n' "$(shepherd_version)"
+    printf '  "runtime": "bundled",\n'
+    printf '  "target": "%s",\n' "$BUNDLE_TARGET"
+    printf '  "python": {\n'
+    printf '    "version": "%s",\n' "$_pv"
+    printf '    "path": "%s",\n' "$BUNDLE_PY"
+    printf '    "entry": "%s"\n' "$(basename -- "$(dirname -- "$(dirname -- "$BUNDLE_PY")")")"
+    printf '  },\n'
+    printf '  "uv": {\n'
+    printf '    "version": "%s",\n' "$_uvv"
+    printf '    "path": "%s"\n' "$BUNDLE_UV"
+    printf '  },\n'
+    printf '  "venv": {\n'
+    printf '    "path": "%s",\n' "$VENV"
+    printf '    "python": "%s"\n' "$VENV_PY"
+    printf '  },\n'
+    printf '  "uv_cache": "%s",\n' "$BUNDLE_CACHE"
+    printf '  "requirements": "%s",\n' "$BUNDLE_REQ_LOCK"
+    printf '  "bundle": {\n'
+    printf '    "sha256": "%s",\n' "$BUNDLE_DIGEST"
+    printf '    "expected": "%s",\n' "$BUNDLE_EXPECT"
+    printf '    "source": "%s",\n' "$BUNDLE_FROM"
+    printf '    "built_at": "%s"\n' "$BUNDLE_BUILT_AT"
+    printf '  }\n'
+    printf '}\n'
+  } >"$_tmp" && mv -f "$_tmp" "$_f"
+  printf '   ✅ 写安装标记：%s（解释器 %s · Python %s · uv %s · bundle %s…）\n' \
+    "$_f" "$BUNDLE_PY" "$_pv" "$_uvv" "${BUNDLE_DIGEST:0:12}"
+}
+
 # ══ 子命令分派 · Subcommand dispatch ═══════════════════════════════════════
 # 三条平行入口（doctor / flute / link）在**定义之后**才执行 —— 重排后它们被推到
 # 向导段之后（那里才有位置放「问目录」）。守卫与 `wizard_wanted()` 各自显式排除它们。
@@ -1587,6 +2130,30 @@ if [ "$LINK_ONLY" -eq 1 ]; then
   INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
   link_cli_entry
   exit 0
+fi
+
+# 子命令 bundle —— 内置运行时的**单独探查入口**（`bash <检出>/scripts/install.sh bundle`）。
+# 做的事：解析来源 → 摘要闸门 → 解包 → 双自证，但**试装到临时目录**（不碰真实落点），
+# 于是 CI / 现场都能先问一句「这份产物到底能不能装」。退出码就是四类分因码：
+# 0 可用 · 1 没有可用 bundle（四级来源都空）· 20 摘要不符 · 21 归档损坏 · 22 版本不符。
+if [ "$BUNDLE_PROBE" -eq 1 ]; then
+  printf '🔎 内置运行时 bundle 探查（试装到临时目录，不动真实落点）\n'
+  printf '   pin：Python %s · uv %s · 目标 %s\n' "$PY_PIN_VERSION" "$UV_PIN_VERSION" "$BUNDLE_TARGET"
+  _probe_home="$(mktemp -d 2>/dev/null || printf '%s/shepherd-bundle-probe.%s' "${TMPDIR:-/tmp}" "$$")"
+  SHEPHERD_HOME="$_probe_home"
+  bundle_prepare
+  _probe_rc=$?
+  if [ "$_probe_rc" -eq 0 ]; then
+    printf '✅ bundle 可用：解释器 %s · uv %s（幂等来源可复用）\n' "$BUNDLE_PY" "$BUNDLE_UV"
+  elif [ "$_probe_rc" -eq 1 ]; then
+    printf '⛔ 没有可用的内置运行时 bundle：--bundle / SHEPHERD_BUNDLE / dist/ / 发布地址 四级都没有\n' >&2
+    printf '   安装会**回落到联网自取**（可用 scripts/bundle/build.sh 自建产物）\n' >&2
+  else
+    printf '⛔ bundle 探查失败（exit %s，分因见上）\n' "$_probe_rc" >&2
+  fi
+  bundle_cleanup
+  rm -rf "$_probe_home"
+  exit "$_probe_rc"
 fi
 
 # ── 身份默认值 · Identity defaults（D1 / D2，同属「用法/环境错 ⇒ exit 2」口径）──
@@ -2160,6 +2727,13 @@ stage_prerequisites() {
     printf '⚠️  降级项（不阻断安装）：\n'
     local d; for d in "${degraded[@]}"; do printf '   - %s\n' "$d"; done
   fi
+  # 内置运行时：**只看有没有候选来源**（不下载、不校验 —— 阶段 1 只读）
+  if bundle_platform_ok && bundle_resolve >/dev/null 2>&1; then
+    printf '   ℹ️  内置运行时：用 %s（%s）⇒ 解释器与依赖都不联网\n' "$BUNDLE_FILE" "$BUNDLE_FROM"
+  else
+    printf '   ⚠️  没有可用的内置运行时 bundle ⇒ 第 3/4 步会回落到联网下载（慢且怕断网）\n'
+    printf '      自建产物：bash scripts/bundle/build.sh（或 --bundle <产物> 指定现成的）\n'
+  fi
 
   # 需要 sudo 的项**显式提示**，不在脚本里静默提权
   if command -v loginctl >/dev/null 2>&1; then
@@ -2226,18 +2800,42 @@ stage_repository() {
 
 # ── 3 venv ────────────────────────────────────────────────────────────
 # 三条路（与 doctor A6 / 第 1 步前提检查同源）：
-#   ① 自取 pinned uv + 自取 / 挑选 Python $PY_PIN ⇒ uv venv
-#   ② 本机已有 uv（ensure_uv 会复用）⇒ 同上
+#   ① **内置运行时 bundle**（发布产物自带 Python 3.14.7 + uv 0.12.3 + uv cache）⇒ uv venv，
+#      零网络；这是**默认**路径（设计 §5）
+#   ② 本机已有 uv（ensure_uv 会复用）⇒ 自取 / 挑选 Python $PY_PIN（联网）
 #   ③ 兜底 python3 -m venv（依赖 ensurepip）
+# ① 的产物**不合格**时（20/21/22）**不回落**：回落会把产物问题掩盖成「装上了但版本不对」。
 stage_venv() {
   if [ "$DRY_RUN" -eq 1 ]; then
-    dry_skip "在 $VENV 建解释器（自取 uv + Python $PY_PIN 优先，兜底 python3 -m venv）"
+    dry_skip "在 $VENV 建解释器（内置运行时 bundle 优先；四级来源都没有才回落到联网自取 Python $PY_PIN）"
     return 0
   fi
   if [ -x "$VENV_PY" ]; then
     printf '   ℹ️  复用既有解释器: %s\n' "$VENV_PY"
     return 0
   fi
+  # ① 内置运行时
+  bundle_prepare
+  local _brc=$?
+  if [ "$_brc" -eq 0 ]; then
+    UV_CMD="$BUNDLE_UV"
+    PY_PATH="$BUNDLE_PY"
+    run "uv venv（内置解释器 Python $PY_PIN_VERSION）" \
+      env UV_CACHE_DIR="$BUNDLE_CACHE" "$UV_CMD" venv --python "$PY_PATH" "$VENV" || {
+      bundle_cleanup
+      return 1
+    }
+    bundle_cleanup
+    write_install_json
+    return 0
+  fi
+  if [ "$_brc" -ne 1 ]; then
+    bundle_cleanup
+    printf '   （不回落：产物已找到但不合格，回落只会把问题藏起来）\n' >&2
+    return "$_brc"
+  fi
+  # ②③ 回落 = 联网。这一行是**告警**，不是细节：用户要知道「这次装了还是要联网」。
+  printf '   ⚠️  回落到联网下载（没有可用的内置运行时 bundle）：解释器与依赖都要联网取\n'
   if ensure_uv; then
     bootstrap_python || return 1
     run_in_dir "$INSTALL_DIR" "uv venv（Python $PY_PIN）" "$UV_CMD" venv --python "$PY_PATH" "$VENV" || return 1
@@ -2252,12 +2850,34 @@ stage_venv() {
   fi
 }
 
+# 从 install.json 认出**已装好的**内置运行时（幂等重跑：第 3 步早退时也要认出它，
+# 否则第 4 步会退回联网的 uv sync）。
+bundle_adopt_install_marker() {
+  local _f="$SHEPHERD_HOME/install.json" _rt=""
+  [ -f "$_f" ] || return 1
+  _rt="$(awk -F'"' '/"runtime"/ { print $4; exit }' "$_f" 2>/dev/null)"
+  [ "$_rt" = "bundled" ] || return 1
+  BUNDLE_PY="$(json_obj_str "$_f" python path)"
+  BUNDLE_UV="$(json_obj_str "$_f" uv path)"
+  BUNDLE_CACHE="$(awk -F'"' '/"uv_cache"/ { print $4; exit }' "$_f" 2>/dev/null)"
+  BUNDLE_REQ_LOCK="$(awk -F'"' '/"requirements"/ { print $4; exit }' "$_f" 2>/dev/null)"
+  BUNDLE_DIGEST="$(json_obj_str "$_f" bundle sha256)"
+  # 依赖安装（第 4 步）要靠 $UV_CMD —— 幂等重跑时第 3 步早退，没人给过它
+  [ -x "$BUNDLE_UV" ] && UV_CMD="$BUNDLE_UV"
+  BUNDLE_USED=1
+  return 0
+}
+
 # ── 4 python-deps ─────────────────────────────────────────────────────
 stage_python_deps() {
   if [ "$DRY_RUN" -eq 1 ]; then dry_skip "按锁文件装依赖，并 editable 装本仓库"; return 0; fi
-  # 用解析到的 uv（$UV_CMD，可能是自取到私有 store 的那一个）—— 不用 `command -v uv`
-  # 判（自取落点不在 PATH 上，那样会误判成「无 uv」而走错路径）。
-  if [ -f "$INSTALL_DIR/uv.lock" ] && ensure_uv; then
+  # 幂等重跑（venv 已存在 ⇒ 第 3 步早退）时仍要认出「内置运行时」这个身份
+  if [ "$BUNDLE_USED" -eq 0 ]; then bundle_adopt_install_marker >/dev/null 2>&1 || true; fi
+  if [ "$BUNDLE_USED" -eq 1 ]; then
+    stage_python_deps_offline || return $?
+  elif [ -f "$INSTALL_DIR/uv.lock" ] && ensure_uv; then
+    # 用解析到的 uv（$UV_CMD，可能是自取到私有 store 的那一个）—— 不用 `command -v uv`
+    # 判（自取落点不在 PATH 上，那样会误判成「无 uv」而走错路径）。
     run_in_dir "$INSTALL_DIR" "uv sync（按 uv.lock）" \
       env UV_PROJECT_ENVIRONMENT="$VENV" "$UV_CMD" sync --quiet || {
       printf '⛔ 依赖安装失败：uv sync 未通过（日志: %s）\n' "$LOG" >&2
@@ -2275,6 +2895,38 @@ stage_python_deps() {
     return 1
   fi
   printf '   ✅ 依赖装齐且本仓库可导入（editable）\n'
+}
+
+# 内置运行时的依赖安装：**全程 --offline**（uv 在 offline 下不发任何网络请求），
+# 解析不到就**失败**（这是刻意选择：宁可失败也不悄悄下载 —— 设计 §11）。
+stage_python_deps_offline() {
+  local _lock="${BUNDLE_REQ_LOCK:-}"
+  if [ -z "$_lock" ] || [ ! -f "$_lock" ]; then
+    printf '⛔ 离线解析失败：bundle 里没有锁定清单（requirements.lock.txt）—— 无网时无法确定依赖集（exit %s）\n' "$EXIT_BUNDLE_OFFLINE" >&2
+    printf '   ➜ 修法：用 scripts/bundle/build.sh 重建 bundle（清单与 cache 一起产出）\n' >&2
+    return "$EXIT_BUNDLE_OFFLINE"
+  fi
+  if [ ! -d "$BUNDLE_CACHE" ]; then
+    printf '⛔ 离线解析失败：uv cache 不在实例目录下（%s）—— 无网时无从解析（exit %s）\n' "$BUNDLE_CACHE" "$EXIT_BUNDLE_OFFLINE" >&2
+    printf '   ➜ 修法：重装并带上 bundle（cache 随 bundle 分发），或重建 bundle 补上 uv-cache/\n' >&2
+    return "$EXIT_BUNDLE_OFFLINE"
+  fi
+  run "uv pip install --offline（锁定清单 · 零网络）" \
+    env UV_CACHE_DIR="$BUNDLE_CACHE" UV_OFFLINE=1 "$UV_CMD" pip install --offline \
+    --python "$VENV_PY" -r "$_lock" || {
+    printf '⛔ 离线解析失败：uv cache 与锁定清单漂移（cache 缺条目 / 清单里有没预热的包）—— 刻意不静默联网（exit %s）\n' "$EXIT_BUNDLE_OFFLINE" >&2
+    printf '   ➜ 修法：用 scripts/bundle/build.sh 重建 bundle —— 它按同一份清单重新预热 cache\n' >&2
+    return "$EXIT_BUNDLE_OFFLINE"
+  }
+  run "uv pip install --offline -e（本仓库 · editable · 零网络）" \
+    env UV_CACHE_DIR="$BUNDLE_CACHE" UV_OFFLINE=1 "$UV_CMD" pip install --offline \
+    --no-build-isolation --no-deps --python "$VENV_PY" -e "$INSTALL_DIR" || {
+    printf '⛔ 离线解析失败：本仓库的 editable 安装没过（构建后端不在 cache 里 / 平台缺编译工具）（exit %s）\n' "$EXIT_BUNDLE_OFFLINE" >&2
+    printf '   ➜ 修法：确认 bundle 的 cache 里有 setuptools（锁定清单里那一行），或重建 bundle\n' >&2
+    return "$EXIT_BUNDLE_OFFLINE"
+  }
+  printf '   ✅ 依赖已离线装齐（UV_CACHE_DIR=%s）\n' "$BUNDLE_CACHE"
+  return 0
 }
 
 # ── 5 config ──────────────────────────────────────────────────────────
@@ -2605,10 +3257,15 @@ exit 0
 #   bash scripts/install.sh --admin --model <模型> [--dir <落点>]          # 管理员实例
 #   bash scripts/install.sh --profile <id> --model <模型> [--dir <落点>]   # 普通实例
 #   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
+#   bash scripts/install.sh bundle [--bundle <产物>]                       # 探查内置运行时产物
 #   bash scripts/install.sh link [--dir <落点>]                            # 单独建 CLI 入口软链（重跑/测试）
 #
 # 选项
 #   --dir DIR         安装目录（检出落点；默认 $HOME/.shepherd/shepherd-flow）
+#   --bundle PATH     内置运行时 bundle（离线 / 内网 / 测试用；等价 SHEPHERD_BUNDLE）。
+#                     不给则按「SHEPHERD_BUNDLE → 同目录 dist/ → 发布地址」找，最后才回落联网
+#   --bundle-sha256 HEX
+#                     该 bundle 的期望 sha256（摘要闸门；不给则取同名 .sha256 / SHA256SUMS / pin）
 #   --profile ID      实例身份（未给时的默认值见下「身份默认值」）
 #   --name NAME       显示名（未给时：取到框架默认身份 ⇒ 牧羊人；其余 ⇒ 同 --profile）
 #   --model MODEL     默认模型（建身份时必填；--skip-profile 可省）
@@ -2734,6 +3391,26 @@ exit 0
 #   两种错位都附**可复制**的修正命令（以正确身份重跑那一行）。doctor 用同一份判据只读报
 #   一行（`A7 身份与落点`，WARN 级）—— 语义与牧笛仓对齐，实现各自独立。
 #
+# 内置运行时 · Bundled runtime（设计：docs/design/bundled-runtime.md）
+#   把「必须联网才能装」改成「一次拿到完整包，之后零网络」：工具链随**发布产物**分发，
+#   落到实例自己的目录，不与宿主上任何其它框架（含 Hermes）共享。形态对齐 Hermes 的
+#   包仓库模型三层：store（解压即用的目录）+ facts（清单）+ 离线依赖（staged uv cache）。
+#   bundle = `shepherd-bundle-<版本>-linux-x64.tar.zst`，内含
+#     manifest.json / facts.json / requirements.lock.txt / dist/*.tar.gz / uv-cache/
+#   来源解析顺序（内置优先，下载退到最后）：
+#     ① `--bundle PATH`  ② `$SHEPHERD_BUNDLE`  ③ 安装器同目录 `dist/`
+#     ④ 发布地址（**必须**有 pinned 摘要 —— `BUNDLE_PIN_SHA256` 为空则拒绝下载）
+#     ⑤ 以上都没有 ⇒ 才回落到原有的「自取 uv + `uv python install`」联网路径，并**明确告警**
+#   安装步骤：摘要闸门 → 双层摘要（bundle 内 dist/*.tar.gz == facts.json 声明）→ 解到
+#     `$SHEPHERD_HOME/tools/<entry>/` → 双自证（Python 3.14.7 / uv 0.12.3）→
+#     `uv venv --python <内置解释器>` → `uv pip install --offline -r <锁定清单>` →
+#     写 `install.json`（解释器绝对路径 / Python 版本 / uv 版本 / bundle 摘要）。
+#   幂等：tools 与 venv 已存在 ⇒ 不重建（重复跑末态一致）。
+#   独立性（硬约束）：安装与运行**不读取 Hermes 的任何目录**；解释器 / uv / venv / 依赖 /
+#     数据全部在 `$SHEPHERD_HOME` 内 —— 两个实例同机互不影响。
+#   探查入口：`bash scripts/install.sh bundle [--bundle …]` —— 试装到临时目录、不动落点，
+#     退出码就是分因码（见「退出码」）。
+#
 # 自取工具链 · Self-bootstrapped toolchain（免 sudo；方式照 Hermes 方案）
 #   安装器**自给自足**：唯一硬前提 = `git` + 出网（见 README「前置依赖」）。uv 与 Python
 #   都由它取到**用户级**目录，不要求用户预装 uv / python3-venv：
@@ -2754,6 +3431,10 @@ exit 0
 #   SHEPHERD_UV_MIRROR        镜像基址：主源网络不可达时改用
 #                             `<MIRROR>/<sha256>/uv-<版本>-<target>.tar.gz`（内容寻址）
 #   SHEPHERD_INSTALL_VERBOSE  1 = 不折叠子进程输出（CI / 排障）
+#   SHEPHERD_BUNDLE           内置运行时 bundle 的路径 / URL（等价 --bundle）
+#   SHEPHERD_BUNDLE_SHA256    该 bundle 的期望 sha256（等价 --bundle-sha256）
+#   SHEPHERD_BUNDLE_URL_BASE  发布地址的基址（默认 https://shepherd-flow.io/dist）
+#   SHEPHERD_VERSION          shepherd 版本（拼 bundle 文件名；给不出则不试「发布地址」这一级）
 #   SHEPHERD_FLUTE_INSTALL_URL 牧笛引导件地址（默认见 FLUTE_INSTALL_URL_DEFAULT）；
 #                             可给本地路径 / file:// ⇒ 测试与内网打桩
 #
@@ -2762,4 +3443,8 @@ exit 0
 #         非交互路径**在任何落盘之前**退出 ⇒ 一个目录/文件都不产生；
 #         交互路径的「身份 / 模型」两问在 config 之后，其用法错误最迟在
 #         **建身份之前**响亮失败 ⇒ 不产生半个 profile）
+#         20 = bundle 摘要不符（截断 / 篡改，在解压之前拒绝）
+#         21 = 归档损坏（bundle 解不开 / 里面的 dist 压缩包坏了）
+#         22 = 版本不符（产物与本安装器 pin 不匹配 / 自证跑不过）
+#         23 = 离线解析失败（uv cache 与锁定清单漂移 —— 刻意不静默联网）
 # <<< HELP

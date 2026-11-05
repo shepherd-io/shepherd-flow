@@ -11,6 +11,8 @@ src/shepherd.egg-info/
 dist/
 build/
 .venv/
+# 内置运行时 bundle 的构建缓存（下载的上游产物 / 解压树 / 预热的 cache）
+.bundle-cache/
 
 # 注意：uv.lock **不要**加进来 —— 它是依赖集的唯一出处，必须随仓库走。
 # 没有它，每台机器各自解析依赖 ⇒ 版本漂移（本仓库踩过一次：两个 venv 的
