@@ -1,6 +1,6 @@
 """内置运行时 bundle · 定向验收（设计 docs/design/bundled-runtime.md）
 
-覆盖的判据（与卡片 TASK-0018 的「验收」逐条对应）：
+覆盖的判据（与设计文档 §10「验收标准」逐条对应）：
 
   · 摘要闸门：bundle 被截断 1 KB ⇒ 必须失败并报「摘要不符」，且**不进入解压**（exit 20）
   · 双层摘要：bundle 内 dist/*.tar.gz 与 facts.json 声明不符 ⇒ 失败（exit 20）
