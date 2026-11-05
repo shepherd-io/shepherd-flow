@@ -2918,13 +2918,41 @@ stage_python_deps_offline() {
     printf '   ➜ 修法：用 scripts/bundle/build.sh 重建 bundle —— 它按同一份清单重新预热 cache\n' >&2
     return "$EXIT_BUNDLE_OFFLINE"
   }
-  run "uv pip install --offline -e（本仓库 · editable · 零网络）" \
-    env UV_CACHE_DIR="$BUNDLE_CACHE" UV_OFFLINE=1 "$UV_CMD" pip install --offline \
-    --no-build-isolation --no-deps --python "$VENV_PY" -e "$INSTALL_DIR" || {
-    printf '⛔ 离线解析失败：本仓库的 editable 安装没过（构建后端不在 cache 里 / 平台缺编译工具）（exit %s）\n' "$EXIT_BUNDLE_OFFLINE" >&2
-    printf '   ➜ 修法：确认 bundle 的 cache 里有 setuptools（锁定清单里那一行），或重建 bundle\n' >&2
-    return "$EXIT_BUNDLE_OFFLINE"
-  }
+  # 幂等：本仓库**已** editable 装好且版本与检出一致 ⇒ 不重装。
+  # 为什么必须跳过：`uv pip install -e` 每次都会把这个本地仓库重新打成 editable wheel 塞进
+  # `uv-cache`（`.venv` 内容确实不变，但 `tools/uv-cache` 会被无谓改写）—— 而验收要的是
+  # 「重复执行安装器**不改动**既有 tools / venv」的字节级不动。editable 的语义就是源码即装，
+  # 源码变了也不需要重装；只有 pyproject 的**元数据**变了（版本 / 依赖 / 入口）才需要 ——
+  # 依赖由上面的锁定清单覆盖，版本由这里比对。
+  local _want_ver="" _have=""
+  _want_ver="$(awk -F'"' '/^version[ ]*=/ { print $2; exit }' "$INSTALL_DIR/pyproject.toml" 2>/dev/null)"
+  _have="$("$VENV_PY" - "$INSTALL_DIR" "$_want_ver" <<'PY' 2>/dev/null
+import json, os, sys
+from importlib.metadata import distribution, version
+inst_dir, want = sys.argv[1], sys.argv[2]
+try:
+    got = version("shepherd")
+    du = json.loads(distribution("shepherd").read_text("direct_url.json") or "{}")
+except Exception:
+    raise SystemExit(1)
+url = os.path.realpath((du.get("url") or "").removeprefix("file://"))
+if (want and got != want) or not du.get("dir_info", {}).get("editable") \
+        or url != os.path.realpath(inst_dir):
+    raise SystemExit(1)
+print(got)
+PY
+)"
+  if [ -n "$_have" ]; then
+    printf '   ℹ️  本仓库已 editable 装好（shepherd %s ← %s）⇒ 不重装（幂等）\n' "$_have" "$INSTALL_DIR"
+  else
+    run "uv pip install --offline -e（本仓库 · editable · 零网络）" \
+      env UV_CACHE_DIR="$BUNDLE_CACHE" UV_OFFLINE=1 "$UV_CMD" pip install --offline \
+      --no-build-isolation --no-deps --python "$VENV_PY" -e "$INSTALL_DIR" || {
+      printf '⛔ 离线解析失败：本仓库的 editable 安装没过（构建后端不在 cache 里 / 平台缺编译工具）（exit %s）\n' "$EXIT_BUNDLE_OFFLINE" >&2
+      printf '   ➜ 修法：确认 bundle 的 cache 里有 setuptools（锁定清单里那一行），或重建 bundle\n' >&2
+      return "$EXIT_BUNDLE_OFFLINE"
+    }
+  fi
   printf '   ✅ 依赖已离线装齐（UV_CACHE_DIR=%s）\n' "$BUNDLE_CACHE"
   return 0
 }
