@@ -696,6 +696,53 @@ class SessionManager:
         """
         self._new_root_request[user_id] = reason
 
+    def _db_activity_within_ttl(self, updated_at: Optional[str], now: float) -> bool:
+        """会话在 DB 里的最后活跃是否仍在 TTL 内（与 ``_db_find_active`` 同口径：严格 ``>``）.
+
+        ``updated_at`` 由 ``save_message`` 推进，秒级（``datetime('now','localtime')``）；
+        缺失 / NULL ⇒ 视为过期（老库的 ``updated_at`` 为 NULL 时同样是「查不到活跃」）。
+        """
+        if not updated_at:
+            return False
+        cutoff_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - self.ttl))
+        return str(updated_at) > cutoff_str
+
+    def _seal_session_by_id(
+        self,
+        session_id: str,
+        user_id: str,
+        key: str,
+        root_session_id: str,
+        *,
+        chat_id: str = "",
+        chat_type: str = "dm",
+        now: float = 0.0,
+    ) -> None:
+        """按 session id 封存（TTL 到期路径）：解绑 / 血缘 / 分身收尾都复用 ``_seal_record``.
+
+        跨通道粘性下，内存里可能有**别的 chat key** 也指向这段会话 ⇒ 一并摘掉，
+        否则那些 key 的热路径会继续复用一段已封存的会话。
+        """
+        cached = [
+            (cached_key, record)
+            for cached_key, record in list(self._sessions.items())
+            if record.session_id == session_id
+        ] or [
+            (
+                key,
+                _SessionRecord(
+                    session_id=session_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    last_active=now or time.time(),
+                    root_session_id=root_session_id,
+                ),
+            )
+        ]
+        for cached_key, record in cached:
+            self._seal_record(record, END_REASON_TTL, user_id, cached_key)
+
     def _seal_record(
         self, record: _SessionRecord, reason: Optional[str], user_id: str, key: str
     ) -> None:
@@ -828,18 +875,21 @@ class SessionManager:
         # 待处理「开新 root」请求 → 跳过复用，直接开新会话。
         pending_reason = self._new_root_request.pop(user_id, None)
 
-        # 0.5 Identity-sticky session: 同一个人 → 同一段对话。
-        #     优先于 TTL 与 chat 边界，这样飞书 / 网页说的是同一段历史。
+        # 0.5 Identity-sticky session: 同一个人 → 同一段对话（跨通道：飞书 / 网页）。
+        #     ⚠️ 身份粘性**让位给 TTL**：绑定只说明「还是同一段对话」，不说明
+        #     「这段对话永不结束」。绑定会话的 DB 活跃时间（``sessions.updated_at``，
+        #     由 save_message 推进）超出 ttl ⇒ 按 TTL 封存 + 解绑，然后**继续往下走**
+        #     开新会话（口径与热路径 TTL 判定 / _db_find_active 一致）。
         if pending_reason is None and self.db_path:
             bound = self._bound_session(user_id)
             if bound:
                 with self._db_connect() as conn:
                     row = conn.execute(
-                        "SELECT root_session_id FROM sessions "
+                        "SELECT root_session_id, updated_at FROM sessions "
                         "WHERE id = ? AND ended_at IS NULL",
                         (bound,),
                     ).fetchone()
-                if row:
+                if row and self._db_activity_within_ttl(row["updated_at"], now):
                     record = self._sessions.get(key)
                     if record is None or record.session_id != bound:
                         record = _SessionRecord(
@@ -854,6 +904,17 @@ class SessionManager:
                     record.last_active = now
                     record.message_count += 1
                     return bound
+                if row:
+                    # TTL 已过 → 封存（解绑 + 分身收尾），不 return：下方流程开新会话。
+                    self._seal_session_by_id(
+                        bound,
+                        user_id,
+                        key,
+                        row["root_session_id"] or bound,
+                        chat_id=chat_id,
+                        chat_type=chat_type,
+                        now=now,
+                    )
 
         # 1. Hot path: in-memory cache (skipped when a new-root request is pending)
         if pending_reason is None and key in self._sessions:

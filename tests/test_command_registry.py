@@ -57,6 +57,39 @@ _CMD_RE = re.compile(r"^/[a-z][a-z0-9_-]*$")
 #: 这类路径字面量会被误当指令（实测假阳性 5 处）。
 _CTX_HINTS = ("text", "cmd", "command", "body", "msg", "message", "word", "head", "token")
 
+#: 赋值分支的**目标名**约束：赋值表只有在目标名含这些词根时才可能是「聊天指令表」。
+#: 没有这层约束，任何 ``/xxx`` 形态的字符串集合都会被当成指令 —— 实测
+#: ``web/server.py`` 的 ``PUBLIC_PATHS = {"/login", "/api/login", "/healthz", …}``
+#: 被当成了两条未登记指令（HTTP 路由不是聊天指令，登记进 ``COMMANDS`` 会腐坏注册表语义）。
+_ASSIGN_CMD_HINTS = ("COMMAND", "CMD")
+#: 明确**不是**指令表的目标名词根（即便碰巧含 CMD 也排除，如 ``CMD_PATHS``）：
+#: 路径 / 路由 / URL / 静态资源表描述的是 HTTP 面，与 ``/新话题`` 这类聊天指令无关。
+_ASSIGN_NON_CMD_HINTS = ("PATH", "ROUTE", "URL", "STATIC")
+
+
+def _target_names(node: ast.AST) -> list[str]:
+    """赋值目标里的名字（含解包 / 下标 / 属性形态）· Names on the left-hand side."""
+    names: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name):
+            names.append(sub.id)
+        elif isinstance(sub, ast.Attribute):
+            names.append(sub.attr)
+    return names
+
+
+def _is_command_table_target(targets: list[ast.expr]) -> bool:
+    """赋值目标名像「聊天指令表」吗 · Does the assignment target look like a command table?"""
+    for target in targets:
+        for name in _target_names(target):
+            upper = name.upper()
+            if not any(hint in upper for hint in _ASSIGN_CMD_HINTS):
+                continue
+            if any(hint in upper for hint in _ASSIGN_NON_CMD_HINTS):
+                continue
+            return True
+    return False
+
 
 def _literals(node: ast.AST) -> set[str]:
     """表达式里的字符串字面量（元组/列表/集合/字典均展开）· String literals in an expression."""
@@ -89,13 +122,17 @@ def scan_command_literals(path: Path) -> dict[str, set[tuple[str, int]]]:
     源码里实际存在的三种判定形态，逐一覆盖：
       · 比较 ``x == "/cmd"`` / ``"/cmd" in (...)`` / ``!=`` -> ``ast.Compare``
       · 前缀 ``x.startswith("/cmd")`` / ``endswith``          -> ``ast.Call``（带消息词根过滤）
-      · 常量 ``_XXX_COMMANDS = ("/cmd", ...)``                -> 赋值（任意目标名，含 AnnAssign）
+      · 常量 ``_XXX_COMMANDS = ("/cmd", ...)``                -> 赋值（目标名须像指令表，
+        见 ``_is_command_table_target``；``PUBLIC_PATHS = {"/login"}`` 这类 HTTP 路由表**不算**）
 
     换了形态的判据（如把命令表做成 ``{"new": handler}``）不会被本扫描器认出来，
     但那时**注册表里的名字在源码里就找不到判定** -> 反向断言照样报红（不静默漏掉）。
     返回 ``{字面量: {(仓库相对路径, 行号), ...}}``。
     """
-    rel = str(path.relative_to(REPO))
+    try:
+        rel = str(path.relative_to(REPO))
+    except ValueError:  # 临时探针文件（测试用，不在仓库内）→ 原样回显路径
+        rel = str(path)
     found: dict[str, set[tuple[str, int]]] = {}
 
     def _note(lit: str, lineno: int) -> None:
@@ -125,6 +162,13 @@ def scan_command_literals(path: Path) -> dict[str, set[tuple[str, int]]]:
             for lit in _literals(node.args[0]):
                 _note(lit, node.lineno)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                targets.extend(node.targets)
+            else:
+                targets.append(node.target)
+            if not _is_command_table_target(targets):
+                continue
             for lit in _literals(node.value):
                 _note(lit, node.lineno)
     return found
@@ -194,6 +238,37 @@ class TestSourceRegistryGuard:
             'if text.strip() == "/homechannel":',
         ):
             assert needle in src, f"既有命令判定被改动/删除：{needle}"
+
+    def test_http_path_table_is_not_a_command_table(self, tmp_path):
+        """回归（根因 B）：HTTP 路由表形态**不得**被计入指令判定.
+
+        线上形态就是 ``web/server.py`` 的
+        ``PUBLIC_PATHS = {"/login", "/api/login", "/api/setup", "/healthz", …}``
+        —— 那是「免登录路径」，不是聊天指令。旧扫描器对**任意目标名**的赋值都展开，
+        于是报「``/healthz``、``/login`` 未登记」，把人逼向「把路由塞进指令注册表」的错解。
+        判据：路由表零命中，而**真正的指令表**（目标名含 COMMAND/CMD）照样命中。
+        """
+        probe = tmp_path / "guard_probe_paths.py"
+        probe.write_text(
+            "\n".join(
+                [
+                    'PUBLIC_PATHS = {"/login", "/api/login", "/healthz"}',
+                    'ROUTES = ("/status",)',
+                    'STATIC_URLS = {"/ui/app.css"}',
+                    'CMD_PATHS = ("/misleading",)',
+                    '_INTERRUPT_COMMANDS = ("/stop", "/cancel")',
+                    "def dispatch(text):",
+                    '    if text.strip() == "/help":',
+                    "        return True",
+                    "    return False",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        found = scan_command_literals(probe)
+        assert set(found) == {"/stop", "/cancel", "/help"}, (
+            "HTTP 路径/路由表被当成聊天指令了（或真指令表被漏掉）：" f"{sorted(found)}"
+        )
 
 
 # ═══════════════════════════════════════════════════════════

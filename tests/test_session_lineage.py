@@ -263,6 +263,42 @@ class TestRootLineageDb:
         assert lineage["chain"] == [s2, s1]
         assert {r["id"] for r in lineage["sessions"]} == {s1, s2}
 
+    # ── 身份粘性 vs TTL（跨通道同一段对话，但**不许**压过 TTL）──────────
+    # 契约：绑定只保证「同一段对话」跨通道复用，不保证「永不结束」。
+    # 判据两端都要在：① TTL 内跨通道命中同一 session（正例）；
+    #               ② 超出 ttl 必须封存（end_reason=ttl）+ 解绑 + 开新会话（回归）。
+
+    def test_identity_sticky_across_channels_within_ttl(self, tmp_path):
+        """正例：同一 user_id 从飞书 / 网页两个 chat key 说话 → 同一 session."""
+        sm = SessionManager(db_path=str(tmp_path / "runtime.db"), ttl=3600)
+        sm.ensure_schema()
+        s_feishu = sm.get_or_create("ou_a", "oc_feishu", "dm")
+        s_web = sm.get_or_create("ou_a", "web:acc-1", "dm")
+        assert s_web == s_feishu, "身份粘性被破坏：跨通道没命中同一段对话"
+        assert sm.bound_session("ou_a") == s_feishu
+
+    def test_identity_binding_yields_to_ttl(self, tmp_path):
+        """回归（根因 A）：绑定会话的 DB 活跃时间超过 ttl ⇒ 必须封存 + 解绑 + 开新会话."""
+        sm = SessionManager(db_path=str(tmp_path / "runtime.db"), ttl=3600)
+        sm.ensure_schema()
+        s1 = sm.get_or_create("ou_a", "oc_feishu", "dm")
+        # 做旧到 ttl 之外（DB 活跃时间才是 TTL 真源，内存 last_active 不算）
+        with sm._db_connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET updated_at = datetime('now','localtime','-2 hours') "
+                "WHERE id = ?",
+                (s1,),
+            )
+        s2 = sm.get_or_create("ou_a", "oc_feishu", "dm")
+        assert s2 != s1, "身份粘性压过了 TTL：TTL 永远不触发"
+        # 封存留痕 + 解绑（下一次不再粘住旧会话）
+        row = _row(sm.db_path, s1)
+        assert row["end_reason"] == END_REASON_TTL
+        assert row["ended_at"] is not None
+        assert sm.bound_session("ou_a") == s2
+        # 血缘照旧：TTL 自然延续 → 继承 root
+        assert sm.get_root_session_id(s2) == s1
+
 
 # ── Pure in-memory mode ─────────────────────────
 
