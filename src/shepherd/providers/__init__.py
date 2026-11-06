@@ -18,11 +18,15 @@ from shepherd.providers.adapters import (
 from shepherd.providers.cache_monitor import CacheMetrics, CacheMonitor
 from shepherd.providers.provider_dialect import (
     ANTHROPIC_DIALECT,
+    API_STYLE_ENV_VAR,
+    API_STYLES,
+    BASE_URL_ENV_VAR,
     DIALECTS,
     FINISH_LENGTH,
     FINISH_STOP,
     FINISH_TOOL_CALLS,
     FINISH_VOCABULARY,
+    FULL_ENDPOINT_SUFFIXES,
     GEMINI_DIALECT,
     OPENAI_CHAT_DIALECT,
     OPENAI_COMPLETION_DIALECT,
@@ -31,7 +35,11 @@ from shepherd.providers.provider_dialect import (
     REASONING_FIELDS,
     DialectError,
     ProviderDialect,
+    infer_api_style,
     normalise_finish_reason,
+    normalize_base_url,
+    resolve_api_style,
+    resolve_base_url,
     resolve_dialect,
     uses_max_completion_tokens,
 )
@@ -65,4 +73,13 @@ __all__ = [
     "normalise_finish_reason",
     "resolve_dialect",
     "uses_max_completion_tokens",
+    # 模型端点（base URL · 设计 docs/design/provider-endpoint.md）
+    "BASE_URL_ENV_VAR",
+    "API_STYLE_ENV_VAR",
+    "API_STYLES",
+    "FULL_ENDPOINT_SUFFIXES",
+    "normalize_base_url",
+    "infer_api_style",
+    "resolve_base_url",
+    "resolve_api_style",
 ]

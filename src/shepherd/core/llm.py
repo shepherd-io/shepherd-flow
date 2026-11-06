@@ -25,6 +25,9 @@ from ..providers import (
     REASONING_FIELDS,
     ProviderRegistry,
     normalise_finish_reason,
+    normalize_base_url,
+    resolve_api_style,
+    resolve_base_url,
     resolve_dialect,
 )
 
@@ -184,42 +187,49 @@ class LLM:
         which merges ``defaults.yaml`` + ``~/.shepherd/profiles/<id>/profile.yaml``
         according to the override rules (profile overrides same-name keys).
 
-        Resolution order for ``base_url``:
-        1. Profile override (``config.model.base_url`` — takes precedence)
-        2. Provider registry (``config.providers.<provider>.base_url``)
-        3. Defaults fallback (inherited from defaults.yaml if profile omits it)
+        Resolution order for ``base_url`` (设计 ``docs/design/provider-endpoint.md`` D2):
+        1. ``SHEPHERD_BASE_URL`` (env — 部署拓扑，最高优先)
+        2. Profile override (``config.model.base_url``)
+        3. Provider registry (``config.providers.<provider>.base_url``)
+        4. 都没有 ⇒ 硬失败（不猜）
+
+        ``api_style`` 按 D3：显式（``SHEPHERD_API_STYLE`` / ``model.api_style``）
+        > 端点启发 > ``providers.<provider>.type`` > ``anthropic``。
         """
         model_section: dict = config.get("model", {})
         model = model_section.get("default", "")
         api_key_env = model_section.get("api_key_env", "SHEPHERD_API_KEY")
         api_key = os.environ.get(api_key_env, "")
 
-        # Resolve base_url: profile override → provider registry → defaults
-        provider_name = model_section.get("provider", "")
-        registry = ProviderRegistry(config)
-        provider_base = registry.resolve_base_url(provider_name)
-        profile_base = model_section.get("base_url", "")
-        # Provider takes precedence over defaults (which is the profile_base
-        # when the profile doesn't explicitly override it), but profile
-        # override wins over both.
-        base_url = profile_base or provider_base
-
         if not model:
             raise LLMError(
                 f"No model.default in merged config"
                 + (f" for profile '{profile_id}'" if profile_id else "")
             )
+
+        # 生效端点：env > model.base_url > providers.<p>.base_url（唯一真源在方言层，
+        # 与 doctor 的 G 段共用 ⇒ 「算出来的主机」不会两处漂移）。
+        providers_section = config.get("providers") or {}
+        base_url = resolve_base_url(model_section, providers_section)
         if not base_url:
             raise LLMError(
                 f"No model.base_url in merged config"
                 + (f" for profile '{profile_id}'" if profile_id else "")
+                + "（也未设 SHEPHERD_BASE_URL，provider 也没有内置端点）"
             )
+        # 归一化 + 校验（只收 http/https、禁凭据/query/fragment、去尾斜杠、
+        # 拒绝「完整端点」）—— 坏值在启动期就说清，别等请求 404。
+        base_url, url_error = normalize_base_url(base_url)
+        if url_error:
+            raise LLMError(f"模型端点配置有误：{url_error}")
         if not api_key:
             raise LLMError(
                 f"API key not found: env var {api_key_env} is not set"
             )
 
-        api_style = registry.resolve_api_style(provider_name, fallback="anthropic")
+        # 生效方言：显式 > 端点启发 > providers.<p>.type > anthropic。
+        # 非法显式值 ⇒ DialectError（配置期失败，列出合法值；不静默退回）。
+        api_style = resolve_api_style(model_section, providers_section, base_url)
         # 输出预算：配置优先（``model.max_tokens``），未配置 ⇒ 兜底 4096
         # ⇒ 默认值与改动前**逐字相同**（向后兼容，见设计「默认值不动」）。
         max_tokens = _coerce_max_tokens(model_section.get("max_tokens"))
@@ -244,7 +254,11 @@ class LLM:
         return await self._chat_anthropic(messages, tools, system, model)
 
     async def _chat_anthropic(self, messages, tools, system, model=None):
-        url = f"{self.base_url}/v1/messages"
+        # 端点以 ``/v1`` 结尾时不再重复拼一个 ``/v1``（``…/v1`` + ``/v1/messages``
+        # 会拼出 ``/v1/v1/messages``，对自建端点是必然 404）—— 官方端点
+        # （``https://api.deepseek.com/anthropic``）不含 ``/v1``，行为逐字不变。
+        suffix = "/messages" if self.base_url.endswith("/v1") else "/v1/messages"
+        url = f"{self.base_url}{suffix}"
         payload: dict[str, Any] = {
             "model": model or self.model,
             "messages": messages,

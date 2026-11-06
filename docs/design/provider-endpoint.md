@@ -124,3 +124,20 @@ bash scripts/install.sh --dry-run --admin --model <模型> --dir <落点>   # �
 - 向导第 4 问 / `--base-url` 参数（与 Key 同构，手动配置）
 - 飞书域名可配（`FEISHU_BASE` 两处写死 + 重复定义，另立卡）
 - 多端点负载均衡与故障转移（当前是单端点）
+
+## 九、实现备注（落码时定下的两处细节）
+
+两处都是「让本设计的验收例子真能跑通」的补充，不改 D1–D9 的任何决定：
+
+1. **官方 Anthropic 端点按主机名判 `anthropic`**：D3 的启发式是「路径含 `/anthropic`」，
+   而官方 Messages 端点（`https://api.anthropic.com`）路径只有 `/v1` ⇒ 只按路径会
+   把它判成 OpenAI 兼容（真正走 Messages 协议反而被误判）。故 `infer_api_style()`
+   额外认主机名 `api.anthropic.com`；其余端点仍只看路径。
+2. **端点以 `/v1` 结尾时不再重复拼 `/v1`**：`_chat_anthropic` 的 URL 是
+   `base + "/v1/messages"`，而自建端点的常见形态是 `http://host:8000/v1`
+   ⇒ 会拼出 `/v1/v1/messages`（必然 404）。实现为「`base` 以 `/v1` 结尾 ⇒ 只拼
+   `/messages`」。官方端点（`…/anthropic`，不含 `/v1`）**行为逐字不变**，
+   所以验收 3 的同一个 `base` 在两种方言下都指向正确路径。
+
+两处的判据都在 `tests/test_model_endpoint.py`（验收 1 / 3）与
+`provider_dialect.py` 的单元面里钉死。

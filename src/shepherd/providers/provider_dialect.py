@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -259,3 +261,163 @@ def resolve_dialect(api_style: str, model: str = "", base_url: str = "") -> Prov
             return OPENAI_COMPLETION_DIALECT
         return OPENAI_CHAT_DIALECT
     return ANTHROPIC_DIALECT
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 端点（base URL）—— 归一化 / 校验 / 方言推断 / 生效优先级
+#
+# 设计：``docs/design/provider-endpoint.md``（D2 优先级 / D3 方言 / D4 取值 /
+# D5 URL 校验 / D6 安全）。**唯一真源**：加载期校验（config_validator）、运行时
+# 取值（core/llm.py）、doctor 的 G 段探测都调本节的同一批函数 —— 三处各写一份
+# 判据的话，端点一改就会漂移（设计 §六「双源不一致」）。
+# ══════════════════════════════════════════════════════════════════════
+
+#: 生效端点（前缀）的环境变量名 · Env var holding the effective base URL.
+BASE_URL_ENV_VAR = "SHEPHERD_BASE_URL"
+
+#: 显式接口风格的环境变量名 · Env var holding an explicit API style.
+API_STYLE_ENV_VAR = "SHEPHERD_API_STYLE"
+
+#: 仅有的两种合法方言取值 · The only two accepted API styles.
+#: （不静默接受 ``openai`` 之类的近义写法 —— 请求路径只差一个词，错了极难查。）
+API_STYLES: tuple[str, ...] = ("anthropic", "openai_chat")
+
+#: 误填成「完整端点」的结尾判据 · Full-endpoint suffixes.
+#: 端点要填的是**前缀**（客户端自己拼 ``/v1/messages`` 或 ``/chat/completions``），
+#: 填成完整端点会拼出 ``/v1/messages/v1/messages`` 这种必然 404 的路径。
+FULL_ENDPOINT_SUFFIXES: tuple[str, ...] = (
+    "/chat/completions",
+    "/v1/chat/completions",
+    "/v1/messages",
+)
+
+#: 官方 Anthropic 端点主机 · Official Anthropic hosts.
+#: 为什么要有它：官方端点的**路径**里没有 ``/anthropic``（就是 ``/v1``），
+#: 只按路径推断会把它判成 OpenAI 兼容 ⇒ 真正走 Messages 协议反而被误判。
+_ANTHROPIC_HOSTS: frozenset[str] = frozenset({"api.anthropic.com"})
+
+
+def normalize_base_url(url: Any) -> tuple[str, str]:
+    """归一化并校验端点前缀 · Normalise & validate a base URL.
+
+    返回 ``(规范化端点, 错误文案)``：通过时错误为空串，失败时端点为空串。
+    规则（设计 D5）：
+
+    - 只接受 ``http`` / ``https``，且必须带主机名
+    - 禁止 URL 内嵌凭据（``user:pass@host``）/ query（``?``）/ fragment（``#``）
+    - 去掉尾部 ``/``（客户端按 ``base_url + "/v1/messages"`` 拼接）
+    - 以 ``/chat/completions``、``/v1/chat/completions``、``/v1/messages`` 结尾
+      ⇒ 报错并点明「这里填**前缀**」
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return "", "模型端点为空白：请填 provider 前缀（如 http://127.0.0.1:8000/v1）"
+    if any(ch.isspace() for ch in raw):
+        return "", f"模型端点里不能有空白字符：{raw!r}"
+    if "?" in raw or "#" in raw:
+        return "", f"模型端点只填前缀：不要带 query（?）或 fragment（#）（当前: {raw!r}）"
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+        _ = parsed.port  # 非法端口在这里抛 ValueError
+    except ValueError as exc:
+        return "", f"模型端点解析失败（{exc}）：{raw!r}"
+    if scheme not in ("http", "https"):
+        return "", f"模型端点必须以 http:// 或 https:// 开头（当前: {raw!r}）"
+    if not host:
+        return "", f"模型端点缺少主机名：{raw!r}"
+    if parsed.username is not None or parsed.password is not None:
+        return "", f"模型端点里不能内嵌凭据（user:pass@host）：{raw!r}"
+    path = (parsed.path or "").rstrip("/")
+    lowered = path.lower()
+    for suffix in FULL_ENDPOINT_SUFFIXES:
+        if lowered.endswith(suffix):
+            hint = path[: -len(suffix)] or "/v1"
+            return "", (
+                f"模型端点以 {suffix} 结尾 —— 这里填**前缀**，不是完整端点："
+                f"去掉 {suffix}（应填 http://{parsed.netloc}{hint}）"
+            )
+    return f"{scheme}://{parsed.netloc}{path}", ""
+
+
+def infer_api_style(base_url: Any) -> str:
+    """按端点推断方言 · Guess the API style from the endpoint.
+
+    路径含 ``/anthropic``（如 ``https://api.deepseek.com/anthropic``）⇒
+    :data:`ANTHROPIC_DIALECT` 那一族（``anthropic``）；官方 Anthropic 端点
+    （路径只有 ``/v1``）同样判 ``anthropic``；其余一律按 OpenAI 兼容
+    （自建 vLLM / SGLang / 第三方转发的主流形态）。
+
+    启发式只用在「人没明说」的时候 —— 显式 ``SHEPHERD_API_STYLE`` /
+    ``model.api_style`` 永远优先（设计 D3）。
+    """
+    try:
+        parsed = urlparse(str(base_url or ""))
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+    except ValueError:
+        return OPENAI_CHAT_DIALECT.name
+    if "/anthropic" in path or host in _ANTHROPIC_HOSTS:
+        return ANTHROPIC_DIALECT.name
+    return OPENAI_CHAT_DIALECT.name
+
+
+def resolve_base_url(
+    model_section: Mapping[str, Any] | None,
+    providers: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """生效端点：env > ``model.base_url`` > ``providers.<p>.base_url`` > 空。
+
+    空串 = 一个候选都没有（调用方**硬失败**，不猜）。这里是 D2 的唯一实现，
+    ``core/llm.py`` 与 ``scripts/install.sh`` 的 doctor G 段都调它。
+    """
+    model = model_section or {}
+    env = os.environ if environ is None else environ
+    provider_name = str(model.get("provider") or "")
+    provider_base = ((providers or {}).get(provider_name) or {}).get("base_url", "")
+    candidates = (
+        env.get(BASE_URL_ENV_VAR),
+        model.get("base_url"),
+        provider_base,
+    )
+    for candidate in candidates:
+        value = str(candidate or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def resolve_api_style(
+    model_section: Mapping[str, Any] | None,
+    providers: Mapping[str, Any] | None = None,
+    base_url: str = "",
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """生效方言：显式 > 端点启发 > ``providers.<p>.type`` > ``anthropic``。
+
+    显式来源 = ``SHEPHERD_API_STYLE``（env）或 ``model.api_style``（profile.yaml）。
+    显式值只认 :data:`API_STYLES`；其它值 ⇒ :class:`DialectError`（配置期失败并
+    列出合法值，**不**静默退回默认 —— 静默退回的后果是请求打到错误路径）。
+    """
+    model = model_section or {}
+    env = os.environ if environ is None else environ
+    explicit = str(env.get(API_STYLE_ENV_VAR) or "").strip() or str(
+        model.get("api_style") or ""
+    ).strip()
+    if explicit:
+        style = explicit.lower()
+        if style not in API_STYLES:
+            raise DialectError(
+                f"接口风格 api_style={explicit!r} 不合法：只能取 "
+                f"{' | '.join(API_STYLES)}（设置处：{API_STYLE_ENV_VAR} 或 model.api_style）"
+            )
+        return style
+    if str(base_url or "").strip():
+        return infer_api_style(base_url)
+    provider_name = str(model.get("provider") or "")
+    provider_style = str(
+        ((providers or {}).get(provider_name) or {}).get("type") or ""
+    ).strip().lower()
+    return provider_style if provider_style in API_STYLES else ANTHROPIC_DIALECT.name

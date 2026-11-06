@@ -1,4 +1,4 @@
-"""配置校验器 — 手写校验规则，零外部依赖（除 dataclasses）。
+"""配置校验器 — 手写校验规则，零第三方依赖（只用标准库 + 本仓库的目录 / 方言层）。
 
 校验规则覆盖：必填字段、格式、一致性、条件必填、安全警告。
 全量收集错误，一次性展示。
@@ -6,10 +6,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from .config_loader import DEFAULT_MAX_TURNS
+from .providers.model_catalog import CATALOG
+from .providers.provider_dialect import normalize_base_url
 
 
 # ── 数据结构 ──
@@ -25,7 +29,14 @@ class ValidationError:
 
 # ── 常量 ──
 
-KNOWN_PROVIDERS = {"deepseek", "openai", "anthropic", "google"}
+#: 内置 provider 名单 —— **唯一真源 = 模型目录**（``providers/model_catalog.py``）。
+#: 以前这里是硬编码的 4 个字面量，与目录漂移（目录有 doubao / moonshot / qwen，
+#: 校验器不认）⇒ 自家内置名反而过不了校验（设计 docs/design/provider-endpoint.md D7）。
+BUILTIN_PROVIDERS: frozenset[str] = frozenset(entry.id for entry in CATALOG)
+
+#: 兼容旧名：历史调用方 / 第三方脚本可能 ``from ... import KNOWN_PROVIDERS``。
+#: 语义已收敛为「内置名单」，与配置声明的键的并集见 :func:`known_providers`。
+KNOWN_PROVIDERS = set(BUILTIN_PROVIDERS)
 GATEWAY_MODES = {"shared", "standalone"}
 ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]*$")
 MAX_TURNS_MIN = 1
@@ -64,9 +75,81 @@ def validate_config(config: dict, registry=None) -> list[ValidationError]:
     # 条件必填
     errors.extend(_check_conditional(config))
 
+    # 模型端点（base_url 格式 + 明文过网告警）· Model endpoint.
+    errors.extend(_check_model_endpoint(config))
+
     # 安全警告
     errors.extend(_check_security_warnings(config))
 
+    return errors
+
+
+def known_providers(config: dict) -> set[str]:
+    """合法 provider 名 = ``config["providers"]`` 已声明的键 ∪ 内置名单（D7）。
+
+    为什么要「∪ 」而不是二选一：内置名必须永远合法（自家目录里的名字不能反过来
+    被校验器拒），而**自定义名**（``local-vllm`` 之类）只要在 ``providers`` 段声明过
+    或配了 ``model.base_url`` 就是部署者有意为之，不该被名字挡住。
+    """
+    declared = set(((config or {}).get("providers") or {}).keys())
+    return set(BUILTIN_PROVIDERS) | declared
+
+
+def _is_loopback_or_private_host(host: str) -> bool:
+    """主机是否环回 / 私网 / 本机名 · Loopback, private, or a local hostname.
+
+    只用于「明文 http 过公网」的**告警**判据（不阻断）：判不出来的域名一律按
+    「可能过公网」处理（保守方向 = 多提示一条 warning，而不是漏掉风险）。
+    """
+    name = str(host or "").strip().strip("[]").lower()
+    if not name:
+        return True
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_unspecified
+    )
+
+
+def _check_model_endpoint(config: dict) -> list[ValidationError]:
+    """``model.base_url``：格式校验（D5）+ 明文过网告警（D6）。
+
+    端点值也可能是 ``SHEPHERD_BASE_URL``（env）或 provider 内置端点 —— 那两处不归
+    校验器管，由运行时（``core/llm.py``）用同一个 :func:`normalize_base_url` 兜住。
+    """
+    errors: list[ValidationError] = []
+    model = config.get("model", {}) or {}
+    raw = model.get("base_url")
+    if raw is None or str(raw).strip() == "":
+        return errors
+    normalised, url_error = normalize_base_url(raw)
+    if url_error:
+        errors.append(ValidationError(
+            path="model.base_url",
+            code="FORMAT_INVALID",
+            message=url_error,
+            severity="error",
+        ))
+        return errors
+    parsed = urlparse(normalised)
+    if parsed.scheme == "http" and not _is_loopback_or_private_host(parsed.hostname or ""):
+        errors.append(ValidationError(
+            path="model.base_url",
+            code="SECURITY_RISK",
+            message=(
+                f"模型端点用明文 http 且指向公网地址 {parsed.hostname}"
+                f"{':' + str(parsed.port) if parsed.port else ''}："
+                "API Key 会明文过网（收窄风险用 https，或确认这是内网专用链路）"
+            ),
+            severity="warning",
+        ))
     return errors
 
 
@@ -142,15 +225,36 @@ def _check_format(config: dict) -> list[ValidationError]:
             pass  # 简单检查，允许大多数 emoji
         # 允许空或短字符串
 
-    # model.provider
+    # model.provider —— 合法名 = 配置已声明的键 ∪ 内置名单（D7）；
+    # 未知名但配了 base_url ⇒ 放行 + 一条「非内置」提示（自定义端点是有意为之）。
     provider = model.get("provider", "")
-    if provider and provider not in KNOWN_PROVIDERS:
-        errors.append(ValidationError(
-            path="model.provider",
-            code="VALUE_INVALID",
-            message=f"\"{provider}\" 不是已知的 provider。可选: {', '.join(sorted(KNOWN_PROVIDERS))}",
-            severity="error",
-        ))
+    if provider:
+        known = known_providers(config)
+        if provider not in known:
+            providers_cfg = config.get("providers") or {}
+            provider_entry = providers_cfg.get(provider) or {}
+            configured_base = model.get("base_url") or provider_entry.get("base_url")
+            if configured_base:
+                errors.append(ValidationError(
+                    path="model.provider",
+                    code="NOT_BUILTIN",
+                    message=(
+                        f"\"{provider}\" 不是内置 provider —— 已配 base_url，按自定义端点处理"
+                        f"（内置名单: {', '.join(sorted(BUILTIN_PROVIDERS))}）"
+                    ),
+                    severity="warning",
+                ))
+            else:
+                errors.append(ValidationError(
+                    path="model.provider",
+                    code="VALUE_INVALID",
+                    message=(
+                        f"\"{provider}\" 不是已知的 provider。可选: "
+                        f"{', '.join(sorted(known))}"
+                        "（自定义端点请同时填 model.base_url）"
+                    ),
+                    severity="error",
+                ))
 
     # runtime.max_turns
     max_turns = runtime.get("max_turns")

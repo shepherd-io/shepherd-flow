@@ -528,7 +528,7 @@ doctor_unit_enabled_fs() {  # <单元名>
 doctor_dns() { timeout 5 getent hosts "$1" >/dev/null 2>&1; }
 doctor_tcp() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" >/dev/null 2>&1; }
 doctor_tls() {
-  timeout 8 openssl s_client -connect "$1:443" -servername "$1" -brief </dev/null \
+  timeout 8 openssl s_client -connect "$1:${2:-443}" -servername "$1" -brief </dev/null \
     >/dev/null 2>&1
 }
 
@@ -583,7 +583,10 @@ doctor_main() {
   local role="" u_profile="" u_home="" u_sh="" key="" kstate=""
   local mig_dir="$INSTALL_DIR/src/shepherd/migrations" mig_count=0 sqltool=""
   local db="" val="" applied="" vout="" vrc="" h="" ws_ts="" log_recent=""
-  local -a units=() dbs=() hosts=() drift=()
+  local -a units=() dbs=() drift=()
+  # G 段（出站可达性）：一行一个目标端点
+  local g_lines=0 gkind="" glabel="" gscheme="" gh="" gport="" gtls="" gstyle=""
+  local gtarget="" gsuffix=""
 
   fixpy="$VENV_PY"
   [ -x "$fixpy" ] || fixpy="python3"
@@ -1159,44 +1162,118 @@ except Exception:
   fi
 
   # ── G 出站可达性（只握手、不调用）────────────────────────────────────
+  # 目标 = **生效端点**（env > model.base_url > provider 内置端点，与运行期**同一个
+  # 解析函数**）⇒ 端口按 scheme 取（http 默认 80 / https 默认 443，显式端口优先）、
+  # http 不做 TLS 握手。只打印 host:port（路径可能暴露内网拓扑，不上屏）。
+  # 设计：docs/design/provider-endpoint.md D9。
   if [ -z "$py" ]; then
-    doctor_warn "G 出站可达性" "无框架解释器 ⇒ 取不到目标域名（如模型端点 / 飞书域名，取不到）" ""
+    doctor_warn "G 出站可达性" "无框架解释器 ⇒ 取不到目标端点（如模型端点 / 飞书域名，取不到）" ""
   else
-    while IFS= read -r h; do [ -n "$h" ] && hosts+=("$h"); done < <("$py" -c '
-import sys
-seen = []
-try:
-    from urllib.parse import urlsplit
-    from shepherd.config_loader import load_profile_config
-    cfg = load_profile_config(sys.argv[1], sys.argv[2])
-    prov = (cfg.get("model") or {}).get("provider") or ""
-    base = ((cfg.get("providers") or {}).get(prov) or {}).get("base_url") or ""
-    if base:
-        seen.append(urlsplit(base).hostname or "")
-    from shepherd.feishu import FEISHU_BASE
-    seen.append(urlsplit(FEISHU_BASE).hostname or "")
-except Exception:
-    pass
-for item in seen:
-    if item:
-        print(item)
+    g_lines=0
+    while IFS=$'\t' read -r gkind glabel gscheme gh gport gtls gstyle; do
+      [ -n "$gkind" ] || continue
+      g_lines=$((g_lines + 1))
+      if [ "$gkind" = "!" ]; then
+        doctor_fail "G 出站可达性" "模型端点配置有误：$glabel" \
+          "修正 SHEPHERD_BASE_URL / model.base_url（填**前缀**，如 http://127.0.0.1:8000/v1）"
+        continue
+      fi
+      gtarget="$gh:$gport"
+      gsuffix=""
+      [ -n "$gstyle" ] && gsuffix="（方言 $gstyle）"
+      if command -v getent >/dev/null 2>&1 && ! doctor_dns "$gh"; then
+        doctor_fail "G 出站可达性" "$glabel $gtarget$gsuffix: DNS 解析失败" \
+          "检查网络 / DNS（/etc/resolv.conf）"
+      elif ! doctor_tcp "$gh" "$gport"; then
+        doctor_fail "G 出站可达性" "$glabel $gtarget$gsuffix: TCP $gport 不可达" \
+          "检查出网与防火墙（安全组）"
+      elif [ "$gtls" != "1" ]; then
+        doctor_ok "G 出站可达性" "$glabel $gtarget$gsuffix: DNS + TCP 可达（明文 http，未做 TLS）"
+      elif ! command -v openssl >/dev/null 2>&1; then
+        doctor_ok "G 出站可达性" "$glabel $gtarget$gsuffix: DNS + TCP 可达（无 openssl ⇒ 未做 TLS 握手）"
+      elif doctor_tls "$gh" "$gport"; then
+        doctor_ok "G 出站可达性" "$glabel $gtarget$gsuffix: DNS + TCP + TLS 可达"
+      else
+        doctor_fail "G 出站可达性" "$glabel $gtarget$gsuffix: TLS 握手失败" \
+          "检查是否有中间设备拦截 $gport（代理 / 证书）"
+      fi
+    done < <("$py" -c '
+import os, sys
+from urllib.parse import urlsplit
+
+from shepherd.config_loader import load_profile_config
+from shepherd.providers.provider_dialect import (
+    API_STYLE_ENV_VAR,
+    BASE_URL_ENV_VAR,
+    normalize_base_url,
+    resolve_api_style,
+    resolve_base_url,
+)
+
+
+def read_env(path):
+    """KEY=VALUE（# 注释 / 空行跳过）—— 只取端点两个键，不打印任何值。"""
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                key = key.strip()
+                val = val.strip()
+                quotes = (chr(34), chr(39))
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in quotes:
+                    val = val[1:-1]
+                if key:
+                    values[key] = val
+    except OSError:
+        pass
+    return values
+
+
+profile, home = sys.argv[1], sys.argv[2]
+# 生效环境：进程环境 > profile.env > shared.env（systemd 的 EnvironmentFile= 即这两份）
+env = read_env(os.path.join(home, "shared.env"))
+env.update(read_env(os.path.join(home, "profiles", profile, "profile.env")))
+for key in (BASE_URL_ENV_VAR, API_STYLE_ENV_VAR):
+    if os.environ.get(key):
+        env[key] = os.environ[key]
+
+cfg = load_profile_config(profile, home)
+model = cfg.get("model") or {}
+providers = cfg.get("providers") or {}
+provider_name = model.get("provider") or ""
+provider_base = ((providers.get(provider_name) or {}) or {}).get("base_url") or ""
+raw = resolve_base_url(model, providers, env)
+if raw:
+    base, err = normalize_base_url(raw)
+    if err:
+        print("!\t" + err)
+    else:
+        official = bool(provider_base) and base == normalize_base_url(provider_base)[0]
+        label = "官方端点" if official else "自定义端点"
+        parts = urlsplit(base)
+        scheme = (parts.scheme or "https").lower()
+        port = parts.port or (80 if scheme == "http" else 443)
+        tls = "0" if scheme == "http" else "1"
+        try:
+            style = resolve_api_style(model, providers, base, env)
+        except Exception:
+            style = "非法取值"
+        print("t\t%s\t%s\t%s\t%s\t%s\t%s" % (label, scheme, parts.hostname or "", port, tls, style))
+from shepherd.feishu import FEISHU_BASE
+
+fs = urlsplit(FEISHU_BASE)
+fs_scheme = (fs.scheme or "https").lower()
+print("t\t飞书域名\t%s\t%s\t%s\t%s\t" % (
+    fs_scheme, fs.hostname or "", fs.port or (443 if fs_scheme == "https" else 80),
+    "1" if fs_scheme == "https" else "0",
+))
 ' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || true)
-    if [ "${#hosts[@]}" -eq 0 ]; then
-      doctor_warn "G 出站可达性" "取不到目标域名（配置读不到）⇒ 跳过（取不到）" ""
-    else
-      for h in "${hosts[@]}"; do
-        if command -v getent >/dev/null 2>&1 && ! doctor_dns "$h"; then
-          doctor_fail "G 出站可达性" "$h: DNS 解析失败" "检查网络 / DNS（/etc/resolv.conf）"
-        elif ! doctor_tcp "$h" 443; then
-          doctor_fail "G 出站可达性" "$h: TCP 443 不可达" "检查出网与防火墙（安全组）"
-        elif ! command -v openssl >/dev/null 2>&1; then
-          doctor_ok "G 出站可达性" "$h: DNS + TCP 可达（无 openssl ⇒ 未做 TLS 握手）"
-        elif doctor_tls "$h"; then
-          doctor_ok "G 出站可达性" "$h: DNS + TCP + TLS 可达"
-        else
-          doctor_fail "G 出站可达性" "$h: TLS 握手失败" "检查是否有中间设备拦截 443（代理 / 证书）"
-        fi
-      done
+    if [ "$g_lines" -eq 0 ]; then
+      doctor_warn "G 出站可达性" "取不到目标端点（配置读不到）⇒ 跳过（取不到）" ""
     fi
   fi
 
@@ -3024,6 +3101,10 @@ stage_profile() {
         printf '# Shepherd 实例环境骨架 · per-profile env skeleton\n'
         printf '# 只列**键名**：值由部署侧注入（权限 600，不进仓库、不进日志）。\n\n'
         printf 'FEISHU_APP_ID=\nFEISHU_APP_SECRET=\n'
+        printf '\n# 自定义模型端点（留空 = 用 provider 内置官方端点）\n'
+        printf '# SHEPHERD_BASE_URL=http://127.0.0.1:8000/v1\n'
+        printf '# 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）\n'
+        printf '# SHEPHERD_API_STYLE=\n'
       } >"$pf"
     )
     chmod 600 "$pf"

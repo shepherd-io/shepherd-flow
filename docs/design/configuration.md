@@ -231,6 +231,56 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
 目标形态（仓库位于 `SHEPHERD_HOME` 内不影响任何阶段：数据 / 日志 / profile 均按显式路径读写）。
 显式给的 `--dir` 一律尊重。
 
+**模型端点：base URL + 接口风格（两键手册）**：同一个模型可以跑在**不同端点**上（官方 /
+第三方转发 / 自建推理服务），端点属**实例配置**，与 API Key 同构 —— 写进 `profile.env`
+（systemd `EnvironmentFile=` 加载），安装器只留**占位注释**（不写值），值由部署侧注入：
+
+```sh
+# 自定义模型端点（留空 = 用 provider 内置官方端点）
+# SHEPHERD_BASE_URL=http://127.0.0.1:8000/v1
+# 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）
+# SHEPHERD_API_STYLE=
+```
+
+- **`SHEPHERD_BASE_URL`** —— 端点**前缀**（客户端自己拼 `/v1/messages` 或
+  `/chat/completions`）。生效优先级：
+  `SHEPHERD_BASE_URL` > `model.base_url`（profile.yaml）> `providers.<provider>.base_url`
+  > 空（**硬失败**：不猜、不静默用一个「看起来像默认」的端点）
+- **`SHEPHERD_API_STYLE`** —— 只收 `anthropic` / `openai_chat`。生效优先级：
+  `SHEPHERD_API_STYLE` / `model.api_style`（显式，永远优先）> 端点推断
+  （路径含 `/anthropic`，或主机是 `api.anthropic.com`）> `providers.<provider>.type` >
+  `anthropic`（历史默认）。**其它取值 ⇒ 配置期失败并列出合法值**，不静默退回
+  —— 静默退回的后果是请求打到错误路径（404 / 解析失败），比启动失败难查得多
+- **端点格式（加载期与 doctor 共用同一个校验函数）**：只收 `http` / `https`、必须有主机名、
+  禁止 URL 内嵌凭据（`user:pass@host`）/ query（`?`）/ fragment（`#`）、去掉尾部 `/`；
+  以 `/chat/completions`、`/v1/chat/completions`、`/v1/messages` **结尾 ⇒ 报错**并点明
+  「这里填**前缀**，不是完整端点」
+- **明文 http 的边界**：`http` + 非环回且非私网地址 ⇒ **告警**（API Key 会明文过网），
+  **不阻断**（内网部署是合法形态，阻断只会逼人关掉检查）；内网 / 环回不提示
+- **安全**：日志与 doctor 只显示 `host:port`，不打印完整路径（路径可能暴露内网拓扑）
+
+**常见端点 → 方言对照表**（推断只用在「人没明说」的时候；表里任何一行都能用
+`SHEPHERD_API_STYLE` 覆盖）：
+
+| 端点前缀 | 推断出的方言 | 说明 |
+|---|---|---|
+| `https://api.deepseek.com/anthropic` | `anthropic` | 官方 DeepSeek 的 Messages 通道（内置默认） |
+| `https://api.deepseek.com` | `openai_chat` | 官方 OpenAI 兼容通道 |
+| `https://api.anthropic.com` | `anthropic` | 官方 Messages（路径只有 `/v1`，靠主机名判定） |
+| `https://ark.cn-beijing.volces.com/api/v3` | `openai_chat` | 火山方舟（内置 `doubao`） |
+| `http://127.0.0.1:8000/v1` | `openai_chat` | 自建 vLLM / SGLang / LMDeploy（OpenAI 兼容） |
+| `http://10.0.0.5:8080/anthropic` | `anthropic` | 自建 Anthropic 兼容网关（路径含 `/anthropic`） |
+| 任意第三方转发（路径不含 `/anthropic`） | `openai_chat` | 中转多为 OpenAI 兼容；实为 Messages ⇒ 显式设 `SHEPHERD_API_STYLE=anthropic` |
+
+`doctor` 的 `G 出站可达性` 按**生效端点**探测（与运行时**同一个解析函数**，不靠约定）：
+`http` 默认 80 / `https` 默认 443 / **显式端口优先**，`http` 不做 TLS 握手，输出标注
+「官方端点 / 自定义端点 `host:port`」；`profile.env` / `shared.env` 里写的值会被读到
+（进程环境优先 —— 与 systemd 的 `Environment=` / `EnvironmentFile=` 同序）。
+
+验证：`pytest tests/test_model_endpoint.py -q`（验收 1–8 的单元面）、
+`pytest tests/test_install_doctor.py -q`（G 段按端点探）、
+`pytest tests/test_install_identity.py -q`（`profile.env` 占位与权限）。
+
 **凭据门：值没填就不 enable**：装完检测 `shared.env` 里**该 profile 声明的键名**
 （`profile.yaml` 的 `model.api_key_env`，键名向框架问出来、不在 bash 里另抄）是否有值：
 

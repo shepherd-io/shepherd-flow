@@ -135,11 +135,13 @@ def _write_profile_yaml(
     name: str = "Demo Agent",
     platforms: list[str] | None = None,
     flute_endpoint: str | None = None,
+    base_url: str | None = None,
 ) -> Path:
     """一份**能过框架校验**的 profile.yaml（doctor 的 C/H 段要它解析/校验）。
 
     ``platforms`` / ``flute_endpoint`` 供「可选组件（牧笛）」那组用例造三态：
     默认与既有用例一致（只有主通道 + 飞书凭据引用），不改动它们的形态。
+    ``base_url`` 供「模型端点」那组用例造出自定义端点（G 段要按它探）。
     """
     cfg: dict = {
         "profile": {"id": profile, "name": name},
@@ -150,6 +152,8 @@ def _write_profile_yaml(
             "feishu": {"app_id_env": app_id_env, "app_secret_env": "FEISHU_APP_SECRET"},
         },
     }
+    if base_url is not None:
+        cfg["model"]["base_url"] = base_url
     if flute_endpoint is not None:
         cfg["deployment"]["flute"] = {"endpoint": flute_endpoint}
     if role is not None:
@@ -1706,3 +1710,89 @@ def test_doctor_A7_ok_when_explicitly_allowed(tmp_path):
     assert line.startswith("[OK]"), line
     assert "放行" in line, line
 
+
+
+# ══════════════════════════════════════════════════════════════════════
+# G 出站可达性 · 按「生效端点」探（设计 docs/design/provider-endpoint.md D9）
+#
+# 判据分两层：
+#   · **探哪个端口 / 要不要做 TLS** —— 假 ``getent`` / ``timeout`` / ``openssl``
+#     （PATH 前置）把真实调用记进日志 ⇒ 从**调用记录**读端口，不从输出里猜；
+#   · **认没认对端点** —— 输出里的「官方端点 / 自定义端点 host:port」。
+# 这样用例既不依赖网络（10.0.0.5 不必真的可达），也不靠自述。
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _probe_bin(root: Path, log: Path) -> dict:
+    """假 getent / timeout / openssl：记调用、不连网。
+
+    ``timeout`` 恒成功（= 对端可达）；``openssl`` 恒失败（只为暴露「被调过」）。
+    """
+    bin_dir = root / "probebin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    bodies = {
+        "getent": "#!/bin/sh\nprintf 'getent %s\\n' \"$*\" >> \"$PROBE_LOG\"\nexit 0\n",
+        "timeout": "#!/bin/sh\nprintf 'timeout %s\\n' \"$*\" >> \"$PROBE_LOG\"\nexit 0\n",
+        "openssl": "#!/bin/sh\nprintf 'openssl %s\\n' \"$*\" >> \"$PROBE_LOG\"\nexit 1\n",
+    }
+    for name, body in bodies.items():
+        path = bin_dir / name
+        path.write_text(body)
+        path.chmod(0o755)
+    return {"PATH": f"{bin_dir}:{os.environ['PATH']}", "PROBE_LOG": str(log)}
+
+
+def test_doctor_probes_effective_http_endpoint_port_without_tls(tmp_path):
+    """验收 9：``model.base_url: http://10.0.0.5:8000/v1`` ⇒ 探 8000、不做 TLS。
+
+    输出必须标「自定义端点 10.0.0.5:8000」，且只给 host:port（路径不上屏）。
+    """
+    checkout = _checkout_with_venv(tmp_path)
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    _write_profile_yaml(
+        shepherd_home, "demo", role="platform-admin", base_url="http://10.0.0.5:8000/v1"
+    )
+    log = tmp_path / "probe.log"
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir,
+        home=home, extra_env=_probe_bin(tmp_path, log),
+    )
+    line = _line(proc, "G 出站可达性")
+    assert line.startswith("[OK]"), line
+    assert "自定义端点 10.0.0.5:8000" in line, line
+    assert "/v1" not in line, f"只打印 host:port，路径不上屏: {line}"
+
+    calls = log.read_text()
+    assert "/dev/tcp/10.0.0.5/8000" in calls, calls       # 端口按显式端口取
+    # http 端点不做 TLS 握手（飞书域名是 https ⇒ 它那条仍会握手，故按目标断言）
+    assert "-connect 10.0.0.5:8000" not in calls, f"http 端点不该做 TLS 握手: {calls}"
+    assert "未做 TLS" in line, line
+
+
+def test_doctor_env_endpoint_beats_model_base_url(tmp_path):
+    """验收 5（doctor 侧）：profile.env 的 ``SHEPHERD_BASE_URL`` 胜 ``model.base_url``。
+
+    与运行时同一个解析函数 ⇒ 两处算出的主机一致（不靠约定 / 不靠人肉同步）。
+    """
+    checkout = _checkout_with_venv(tmp_path)
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    _write_profile_yaml(
+        shepherd_home, "demo", role="platform-admin", base_url="http://127.0.0.1:9000/v1"
+    )
+    _write_env(
+        shepherd_home / "profiles" / "demo" / "profile.env",
+        [
+            f"FEISHU_APP_ID={SENTINEL}",
+            "FEISHU_APP_SECRET=dummy",
+            "SHEPHERD_BASE_URL=http://10.0.0.5:8000/v1",
+        ],
+    )
+    log = tmp_path / "probe.log"
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir,
+        home=home, extra_env=_probe_bin(tmp_path, log),
+    )
+    line = _line(proc, "G 出站可达性")
+    assert "10.0.0.5:8000" in line, line
+    assert "9000" not in _out(proc), _out(proc)
+    assert "/dev/tcp/10.0.0.5/8000" in log.read_text()
