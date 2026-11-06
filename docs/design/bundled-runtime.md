@@ -66,6 +66,7 @@ $SHEPHERD_HOME/
 - bundle 里放**上游原始压缩包**，安装时解压成 store：体积比直接放解压树小一半，且来源可审（sha256 与上游一致）
 - `facts.json` 的 `artifacts` 是上游压缩包摘要，`entry` 是解压后的目录名；安装器只信摘要，不信文件名
 - `uv-cache/` 是「离线可解析」的关键：没有它，`uv pip install` 仍会尝试联网
+- `install.json` 与 `extensions.json` 是**两份独立契约**：前者描述**运行时**（解释器 / uv / bundle 摘要），后者描述**扩展**（名字 / 版本 / commit / sha256）。生命周期不同 —— 换运行时不改扩展记录，装扩展不改运行时记录；合成一份就会出现「升运行时把扩展记录写没了」（[configuration.md](configuration.md) §7.4）
 
 ## 五、安装器解析顺序（改后）
 

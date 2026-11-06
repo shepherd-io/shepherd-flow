@@ -58,6 +58,7 @@ from datetime import datetime, timezone
 
 from ..paths import get_framework_root, get_shepherd_home
 from ..security.roles import ROLE_PLATFORM_ADMIN, read_declared_role_at
+from .extensions import VERTICAL_EXTENSION, WEB_EXTENSION, extensions_dir
 
 #: unit 名模板 —— 「谁的服务」自解释（`shepherd-<profile>.service`）
 UNIT_NAME_TEMPLATE = "shepherd-{profile}.service"
@@ -205,6 +206,10 @@ class UnitParams:
     enable: bool = False
     force: bool = False
     dry_run: bool = False
+    #: 壳目录（写进 ``Environment=WEB_UI_DIR=``）；``None`` ⇒ 该行不出现
+    web_ui_dir: str | None = None
+    #: 垂类目录（写进 ``Environment=SHEPHERD_VERTICAL=``）；``None`` ⇒ 该行不出现
+    vertical: str | None = None
 
     # ── 派生路径 ──
     @property
@@ -239,12 +244,36 @@ class UnitParams:
 # ── 渲染 · Render ──────────────────────────────────────────────────────
 
 
+def _render_extension_env(params: "UnitParams") -> str:
+    """扩展环境变量那几行（没有扩展就一行都不写 —— 不多出空注释）。
+
+    为什么写在 unit 里而不是让内核自己猜：扩展落在 ``$SHEPHERD_HOME/extensions/<name>``，
+    内核只看得到环境变量。默认值来自**实例布局**（目录存在才写），而显式设置的值
+    （``--web-ui-dir`` / 环境变量）永远优先 —— 开发时挂工作区的壳只改环境变量、不改代码
+    （设计 §四）。
+    """
+    lines: list[str] = []
+    if params.web_ui_dir:
+        lines.append(f"Environment=WEB_UI_DIR={params.web_ui_dir}")
+    if params.vertical:
+        lines.append(f"Environment=SHEPHERD_VERTICAL={params.vertical}")
+    if not lines:
+        return ""
+    return (
+        "# 扩展（壳 / 垂类）落在实例内（$SHEPHERD_HOME/extensions/<name>）：\n"
+        "# 显式设置的值永远优先；没显式给才按实例里已装的扩展派生（§7.4）。\n"
+        + "\n".join(lines)
+        + "\n"
+    )
+
+
 def render(params: UnitParams) -> str:
     """按参数渲染服务定义文本 · Render the unit text.
 
     纯函数：同一组参数渲染两次**逐字相同**（判据）。文本里**没有**时间戳、随机数、
     主机名或任何未参数化的部署信息。
     """
+    ext_env = _render_extension_env(params)
     # 路径一律**字面绝对路径**（不用 systemd 的 %h 说明符）——
     # 判据「可重定向：必须支持 HOME / SHEPHERD_HOME / --unit-dir 重定向」要求
     # `SHEPHERD_HOME` 指到非 ~ 场景时 unit 跟着走；`%h` 由 systemd 按部署用户解析，
@@ -266,7 +295,7 @@ Environment=HOME={params.home}
 # 只改 HOME 不钉数据目录的后果是静默的 —— 进程会去找「新家目录下的数据目录」，
 # 找不到就新建一个，进程照跑、数据却换了地方。
 Environment=SHEPHERD_HOME={params.shepherd_home}
-EnvironmentFile={params.shared_env}
+{ext_env}EnvironmentFile={params.shared_env}
 EnvironmentFile={params.profile_env}
 # 解释器 = 本仓库自己的 venv（不借用别的项目 / 别的机器的解释器）
 ExecStart={params.venv_python} {params.gateway_entry}
@@ -553,6 +582,12 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
                         help="unit 落盘目录（默认：<home>/.config/systemd/user）")
     parser.add_argument("--notify-python", default=None,
                         help="ExecStartPost 的解释器（默认：venv 解释器）")
+    parser.add_argument("--web-ui-dir", default=None,
+                        help="壳目录（写进 Environment=WEB_UI_DIR；默认：$SHEPHERD_HOME/extensions/web"
+                             " 若存在，否则不写）")
+    parser.add_argument("--vertical", default=None,
+                        help="垂类目录（写进 Environment=SHEPHERD_VERTICAL；默认："
+                             "$SHEPHERD_HOME/extensions/game 若存在，否则不写）")
     parser.add_argument("--dry-run", action="store_true", help="只说明会做什么，不落盘")
 
 
@@ -601,6 +636,47 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _effective_ext_env(explicit: str | None, env_key: str, shepherd_home: str,
+                       name: str) -> str | None:
+    """扩展环境变量的**生效值** · Effective value for an extension env var.
+
+    优先级（**显式永远优先**，不覆盖用户配置）：命令行参数 → 进程环境变量 →
+    实例里已装的扩展（``$SHEPHERD_HOME/extensions/<name>`` 存在才算）。
+
+    ``None`` ⇒ unit 里那一行**不出现**（不写空值：空值会让内核以为「配了但配错了」）。
+    """
+    value = (explicit or os.environ.get(env_key) or "").strip()
+    if value:
+        return os.path.abspath(os.path.expanduser(value))
+    candidate = os.path.join(extensions_dir(shepherd_home), name)
+    return candidate if os.path.isdir(candidate) else None
+
+
+#: 实例扩展名 → (它给内核的环境变量, :class:`UnitParams` 上的字段)。
+#: 顺序 = unit 里的书写顺序（WEB_UI_DIR 在 SHEPHERD_VERTICAL 之前）。
+_EXT_ENV_BINDINGS = (
+    (WEB_EXTENSION, "WEB_UI_DIR", "web_ui_dir"),
+    (VERTICAL_EXTENSION, "SHEPHERD_VERTICAL", "vertical"),
+)
+
+
+def describe_extension_env(params: UnitParams) -> list[tuple[str, str, str]]:
+    """这一份 unit 会写入的扩展环境变量 ⇒ ``[(变量名, 值, 来源)]``。
+
+    安装器把结果打印出来，让人能直接核对「实际写进去的路径」，不必去读 unit 文件。
+    来源只有两种说法（**如实**）：来自实例里的扩展 / 显式设置。
+    """
+    out: list[tuple[str, str, str]] = []
+    for name, key, attr in _EXT_ENV_BINDINGS:
+        value = getattr(params, attr)
+        if not value:
+            continue
+        auto = os.path.join(extensions_dir(params.shepherd_home), name)
+        origin = f"来自实例扩展 extensions/{name}" if value == auto else "显式设置"
+        out.append((key, value, origin))
+    return out
+
+
 def params_from_args(args: argparse.Namespace) -> UnitParams:
     """把命令行参数补齐成**全显式**的 :class:`UnitParams`。"""
     home = os.path.expanduser(args.home or os.environ.get("HOME") or "~")
@@ -631,7 +707,23 @@ def params_from_args(args: argparse.Namespace) -> UnitParams:
         enable=bool(getattr(args, "enable", False)),
         force=bool(getattr(args, "force", False)),
         dry_run=bool(args.dry_run),
+        web_ui_dir=_effective_ext_env(
+            getattr(args, "web_ui_dir", None), "WEB_UI_DIR", shepherd_home, WEB_EXTENSION
+        ),
+        vertical=_effective_ext_env(
+            getattr(args, "vertical", None), "SHEPHERD_VERTICAL", shepherd_home,
+            VERTICAL_EXTENSION,
+        ),
     )
+
+
+def _print_extension_env(params: UnitParams) -> None:
+    """把**实际写进 unit** 的扩展路径打印出来（便于核对，不用去读 unit 文件）。
+
+    没有扩展就没有这一行 —— 不给「空值」留错觉。
+    """
+    for key, value, origin in describe_extension_env(params):
+        print(f"[service] {key}={value}（{origin}）")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -651,6 +743,7 @@ def main(argv: list[str] | None = None) -> int:
             validate_for_install(params)
             result = install_unit(params)
             print(f"[service] {result['action']}: {result['unit_path']}")
+            _print_extension_env(params)
             return EXIT_OK
 
         if args.action == "mark":
@@ -664,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
         result = finalize(params, commit=args.commit or None,
                           branch=args.branch or None)
         print(f"[service] {result['unit']['action']}: {result['unit']['unit_path']}")
+        _print_extension_env(params)
         print(f"[complete] {result['marker']['action']}: {result['marker']['marker_path']}")
         return EXIT_OK
     except UnitConfigError as exc:

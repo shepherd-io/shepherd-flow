@@ -432,6 +432,26 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 
 **只改 `HOME` 而不钉死数据目录的后果是静默的**：实例会去找"新家目录下的数据目录"，找不到就新建一个——进程照跑，数据却换了地方。这类失败必须在启动时被拦住（7.5）。
 
+#### 实例布局：内核 / 扩展 / 工具 三层
+
+实例自包含之后，还有一个更细的问题：**一个实例目录里，哪些是内核、哪些是内核的资产、哪些只是解释器**。判据是「有没有自己的进程与数据库」：
+
+- `shepherd-flow/` — **内核快照**：会话、工具、网关、网页通道。有自己的进程与数据。升级内核 = **整体替换**这个目录。
+- `extensions/<name>/` — **扩展**：壳（`shell.json` + 静态资源）与垂类（`vertical.yaml` + 面板 / 技能）。**没有自己的进程、也没有自己的库**，由内核加载，生命周期绑内核。
+- `tools/` — **解释器与包缓存**（Python / uv / uv-cache），由安装器落盘（见 [bundled-runtime.md](bundled-runtime.md)）；不是给人手放的目录。
+
+三条边界：
+
+1. **扩展不放 `shepherd-flow/` 里面**。升内核会整体替换 `shepherd-flow/`，混在一起就是「升内核把壳升没了」，而且扩展与内核的版本从此无法各自回滚。
+2. **扩展也不并进内核仓**（不做 monorepo）。三个仓要能独立开源、独立发版 —— `shell.json` / `vertical.yaml` 就是为此设计的**跨仓契约**，`api_version` 是其中唯一的硬约定。
+3. **扩展的开关是目录，不是账本**。内核只看到 `$SHEPHERD_HOME/extensions/<name>` 这个目录在不在 —— 手工拷进去的扩展同样生效。`extensions.json` 是**账本**（名字 / 版本 / commit / sha256 / 安装时间），不是开关：账本少一条不会让已装的扩展失效，但会失去「可 `list`、可 `remove`、能追到装的是哪个 commit」的能力。
+
+扩展进出实例走 `scripts/install.sh extensions`（判据见 §十）：`install <name> --from <dir|git-url> [--ref <commit>]` 先校验契约（`api_version` 必须与当前内核一致）再复制进 `extensions/<name>`（**不复制 `.git`**，除非 `--with-git`）并记账；同一 `source` + 同一 `commit` 且目录存在、摘要一致 ⇒ **跳过**（重跑不刷新 `installed_at`，否则幂等无从判读），要覆盖走显式 `--force`；`list` 读账本；`remove` 只删代码目录 —— `$SHEPHERD_HOME/data/` 与扩展目录内自己的 `data/` 默认**保留**并打印实际路径。
+
+服务单元与扩展的**唯一连接点**是环境变量：生成单元时，`extensions/web` 存在且未显式给 `WEB_UI_DIR` ⇒ 写 `WEB_UI_DIR=$SHEPHERD_HOME/extensions/web`；`extensions/game` 存在且未显式给 `SHEPHERD_VERTICAL` ⇒ 写同源默认值。**显式值永远优先**（开发时想挂工作区里的那份，只改环境变量、不改代码），生成后打印实际写入的路径便于核对。
+
+`doctor` 的 `D6 部署路径` 按同一口径反向检查：unit 的 `ExecStart` / `WorkingDirectory`，以及上述两个扩展变量，只要有一个落在 `$SHEPHERD_HOME` 之外 ⇒ **WARN**（不是 FAIL —— 迁移期的实例确实还在跑开发检出，不挡主通道），并给出一条可直接复制的重渲染 unit / 装扩展命令。理由就是本节的三条边界：「开发检出既是源码又是生产运行时」正是要消灭的形态。
+
 ### 7.5 启动自检
 
 实例启动前校验前提，按**是否影响主通道**分级：
@@ -585,6 +605,25 @@ PATH=/tmp/fakebin:$PATH HOME=/tmp/acc-foreign bash scripts/install.sh --admin --
 # doctor 同源判据（一行 `A7 身份与落点`，WARN 级 · **永不 FAIL**）：不一致 / root ⇒ WARN；
 #   一致 / 判不出登录 home / `--allow-foreign-home` ⇒ OK
 # （判据在 tests/test_install_identity.py 的守卫组与 tests/test_install_doctor.py 的 A7 组）
+
+# 扩展（壳 / 垂类）装进实例：契约校验 → 落目录 → 记账（extensions.json）
+HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
+    extensions install web --from /tmp/acc/src/shepherd-web
+# 判据：exit 0；$SHEPHERD_HOME/extensions/web 有内容且**不含** .git（除 --with-git）；
+#       extensions.json 一条记录（name / kind=shell / version / source / commit / sha256 / installed_at）；
+#       原样重跑 ⇒ 「无变化（同来源同提交，跳过）」且目录与 json 都不变（installed_at 不刷新）
+HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh extensions list
+# 判据：一项一行（name / kind / version / commit）；未装任何扩展 ⇒ 「未安装任何扩展」+ exit 0
+HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh extensions remove web
+# 判据：目录消失、extensions.json 无残留；$SHEPHERD_HOME/data/ 与扩展目录内 data/ 不受影响
+# 失败要分清（**落盘之前**退出，已装内容一个字节不动）：来源不存在 / 契约文件缺失 / api_version
+#   不匹配 / --ref 与来源不一致 ⇒ exit 2；目标已存在且版本不同（不带 --force）⇒ exit 3
+# 单元联动：$SHEPHERD_HOME/extensions/web 存在 ⇒ 生成的 unit 里 `grep WEB_UI_DIR` 落在
+#   $SHEPHERD_HOME/extensions/web；extensions/game ⇒ SHEPHERD_VERTICAL 同源；显式
+#   --web-ui-dir / --vertical / 环境变量永远优先（不覆盖用户配置），生成后打印实际写入的路径
+# doctor 侧：D6 部署路径 —— ExecStart / WorkingDirectory / WEB_UI_DIR / SHEPHERD_VERTICAL 落在
+#   $SHEPHERD_HOME 之外 ⇒ WARN（**非 FAIL**）+ 一条可复制的重渲染 unit / 装扩展命令；落在实例内 ⇒ OK
+# （判据在 tests/test_install_extensions.py 与 tests/test_install_doctor.py 的 D6 组）
 
 # 全量
 python3 -m pytest tests/ -q

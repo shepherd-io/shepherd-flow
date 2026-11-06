@@ -66,6 +66,9 @@ LINK_ONLY=0
 #: 身份与落点守卫的**显式放行**开关：`--allow-foreign-home` ⇒ 1（`$HOME` 与登录 home
 #: 不一致时静默继续；root 身份也不再拒绝）。见「身份与落点守卫」段。
 ALLOW_FOREIGN_HOME=0
+#: 子命令 extensions（实例扩展：壳 / 垂类）—— 早段只识别，解析见 `extensions_parse_args`。
+EXTENSIONS_ONLY=0
+EXT_ARGS=()
 
 # 框架默认身份 · Framework default identity —— 属框架公开约定（非本实例专有命名）：
 # profile id 与 `src/shepherd/security/roles.py` 的 `DEFAULT_PROFILE_ID` 对齐（单一真源在
@@ -98,8 +101,13 @@ usage() {
 # **可复制**的命令（`replay_install_cmd`）—— 提示里既有人话，也有一行能直接敲的命令。
 ORIG_ARGS=("$@")
 
+# ── 子命令 extensions：这里只**原样收走**整段参数（`extensions_parse_args` 再解析）──
+# 为什么不在最前面全解：`curl … | bash` 边下边跑，首屏提问前每多一行都是黑屏
+# （tests/test_install_wizard.py 用字节预算钉住）；通用循环届时看到空参数表。
+
 while [ $# -gt 0 ]; do
   case "$1" in
+    extensions)    EXTENSIONS_ONLY=1; shift; EXT_ARGS=("$@"); break ;;
     doctor)        DOCTOR=1; shift ;;
     bundle)        BUNDLE_PROBE=1; shift ;;
     flute)         FLUTE_ONLY=1; shift ;;
@@ -264,7 +272,8 @@ identity_landing_guard() {
 # 放在**向导之前**：root 不该先答完问再被拒；放行 / 一致 / 判不出 ⇒ 静默通过。
 # 子命令（doctor / flute / link）不走这里（平行入口、不落安装树）：以前靠「分派块在
 # 守卫之前」保证，重排后分派块被推到后方 ⇒ 这里与 `wizard_wanted()` 都**显式**排除。
-if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] && [ "$BUNDLE_PROBE" -eq 0 ]; then
+if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
+   && [ "$BUNDLE_PROBE" -eq 0 ] && [ "$EXTENSIONS_ONLY" -eq 0 ]; then
   identity_landing_guard || exit $?
 fi
 
@@ -285,6 +294,7 @@ wizard_wanted() {
   # 流程无关。以前靠「分派块在向导之前」保证；重排后分派块在向导之后 ⇒ 必须显式排除，
   # 否则 `doctor` 会先被问一句「安装目录」再跑自检（= 行为变更）。
   [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] && [ "$BUNDLE_PROBE" -eq 0 ] \
+    && [ "$EXTENSIONS_ONLY" -eq 0 ] \
     && [ "$SKIP_PROFILE" -eq 0 ] && [ "$ADMIN" -eq 0 ] && [ -z "$PROFILE" ]
 }
 
@@ -510,6 +520,22 @@ doctor_units_for_profile() {
 # 单元文件里某个 Environment= 的值（取首个匹配）。
 doctor_unit_var() {  # <单元文件> <变量名>
   sed -n -E "s/^Environment=$2=(.*)$/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+# 单元文件里任意**行首键**的值（ExecStart / WorkingDirectory 等；首个匹配）。
+doctor_unit_key() {  # <单元文件> <键名>
+  sed -n -E "s/^$2=(.*)$/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+# 路径是否落在某个根之内（**字面**比较，尾斜杠归一）。
+# 不解析符号链接、不做 realpath：这是「显眼提示」不是权限判据 —— 解析符号链接会让
+# 判据随机器上的链接布局而变（同一份 unit 在两台机器上给出两种结论）。
+doctor_path_within() {  # <path> <root>
+  local p="${1%/}" r="${2%/}"
+  [ -n "$p" ] && [ -n "$r" ] || return 1
+  [ "$p" = "$r" ] && return 0
+  case "$p" in "$r"/*) return 0 ;; esac
+  return 1
 }
 
 # 启用态的**文件系统痕迹**（`*.wants/` 下的链接）。只在 unit-dir 被重定向时用：
@@ -1015,6 +1041,55 @@ load_profile_config(sys.argv[1], sys.argv[2])
       doctor_ok "D5 单元变量" "SHEPHERD_PROFILE / HOME / SHEPHERD_HOME 与实际一致"
     else
       doctor_ok "D5 单元变量" "SHEPHERD_PROFILE / HOME 一致（SHEPHERD_HOME 未钉，单元按 \$HOME/.shepherd 派生 = $actual_sh）"
+    fi
+
+    # D6 · 部署路径自检（实例自包含）—— 只 WARN，不 FAIL。
+    # 判据：unit 的 ExecStart / WorkingDirectory 与扩展变量（WEB_UI_DIR /
+    # SHEPHERD_VERTICAL）都只允许落在 $SHEPHERD_HOME 之内。落在外面说明「这台实例
+    # 仍在跑工作区（开发检出）」—— 迁移期的常态，不挡主通道，但必须被看见：
+    # 开发时改一行代码就影响生产，正是「工作区 ≠ 实例」要消灭的形态（§7.4）。
+    # 输出要能**直接抄下来改**：给一条按实例路径重渲染 unit 的命令 + 一条装扩展的命令。
+    local d6_tok="" d6_off=() d6_env_off=() d6_exec="" d6_wd="" d6_web="" d6_vert=""
+    local d6_self="" d6_repo="" d6_fix_unit="" d6_fix_web="" d6_fix_vert=""
+    d6_exec="$(doctor_unit_key "$unit" ExecStart)"
+    d6_wd="$(doctor_unit_key "$unit" WorkingDirectory)"
+    for d6_tok in $d6_exec $d6_wd; do
+      [ -n "$d6_tok" ] || continue
+      case "$d6_tok" in /*) ;; *) continue ;; esac   # 只判绝对路径
+      doctor_path_within "$d6_tok" "${SHEPHERD_HOME%/}" && continue
+      d6_off+=("$d6_tok")
+    done
+    d6_web="$(doctor_unit_var "$unit" WEB_UI_DIR)"
+    d6_vert="$(doctor_unit_var "$unit" SHEPHERD_VERTICAL)"
+    if [ -n "$d6_web" ] && ! doctor_path_within "$d6_web" "${SHEPHERD_HOME%/}"; then
+      d6_env_off+=("WEB_UI_DIR=$d6_web")
+    fi
+    if [ -n "$d6_vert" ] && ! doctor_path_within "$d6_vert" "${SHEPHERD_HOME%/}"; then
+      d6_env_off+=("SHEPHERD_VERTICAL=$d6_vert")
+    fi
+    if [ "${#d6_off[@]}" -gt 0 ]; then
+      d6_repo="${SHEPHERD_HOME%/}/shepherd-flow"
+      d6_fix_unit="$fixpy -m shepherd.deploy.service_unit install --profile $PROFILE --repo $d6_repo --venv $d6_repo/.venv --shepherd-home ${SHEPHERD_HOME%/} --force && systemctl --user daemon-reload"
+      doctor_warn "D6 部署路径" \
+        "该实例仍跑在实例目录之外（开发检出？）: $(printf '%s ' "${d6_off[@]}")—— 期望落在 ${SHEPHERD_HOME%/} 之内" \
+        "$d6_fix_unit"
+    elif [ -z "$d6_exec" ]; then
+      doctor_ok "D6 部署路径" "单元没有 ExecStart（自定义形态）⇒ 无从判部署路径（取不到）"
+    else
+      doctor_ok "D6 部署路径" "ExecStart / WorkingDirectory 都在实例目录内（${SHEPHERD_HOME%/}）"
+    fi
+    if [ "${#d6_env_off[@]}" -gt 0 ]; then
+      d6_self="$(installer_self)"
+      d6_fix_web="bash $d6_self extensions install web --from <壳仓目录> --force（或显式设 WEB_UI_DIR=${SHEPHERD_HOME%/}/extensions/web）"
+      d6_fix_vert="bash $d6_self extensions install game --from <垂类仓目录> --force（或显式设 SHEPHERD_VERTICAL=${SHEPHERD_HOME%/}/extensions/game）"
+      for d6_tok in "${d6_env_off[@]}"; do
+        case "$d6_tok" in
+          WEB_UI_DIR=*)       doctor_warn "D6 扩展变量" "$d6_tok 指向实例目录之外（期望 ${SHEPHERD_HOME%/}/extensions/web）—— 壳仍是工作区里的那份" "$d6_fix_web" ;;
+          SHEPHERD_VERTICAL=*) doctor_warn "D6 扩展变量" "$d6_tok 指向实例目录之外（期望 ${SHEPHERD_HOME%/}/extensions/game）—— 垂类仍是工作区里的那份" "$d6_fix_vert" ;;
+        esac
+      done
+    elif [ -n "$d6_web" ] || [ -n "$d6_vert" ]; then
+      doctor_ok "D6 扩展变量" "$(printf '%s ' ${d6_web:+"WEB_UI_DIR=$d6_web"} ${d6_vert:+"SHEPHERD_VERTICAL=$d6_vert"})都在实例目录内"
     fi
   fi
 
@@ -2217,9 +2292,161 @@ write_install_json() {
     "$_f" "$BUNDLE_PY" "$_pv" "$_uvv" "${BUNDLE_DIGEST:0:12}"
 }
 
+# ══ 子命令 extensions · 实例扩展（壳 / 垂类）═══════════════════════════════
+# 为什么是安装器的子命令而不是第二个脚本：扩展是**内核的资产**，装在哪、认不认，
+# 由同一套实例布局决定（`$SHEPHERD_HOME/extensions/<name>` + `extensions.json`）。
+# 两条路分开写 ⇒ 迟早出现「安装器装到 A、脚本装到 B」—— 那就又是手工拷贝漂移。
+#
+# 分工（与 flute 同款哲学）：**bash 只转参数**。契约校验（shell.json / vertical.yaml
+# 的 api_version）、复制（不带 .git）、摘要（sha256）、幂等判定、`extensions.json` 的
+# 读写全部在 `src/shepherd/deploy/extensions.py` —— 那里是唯一真源，bash 不抄第二份。
+
+extensions_usage() {
+  cat <<'USAGE'
+用法:
+  bash scripts/install.sh extensions install <name> --from <dir|git-url> [选项]
+  bash scripts/install.sh extensions list
+  bash scripts/install.sh extensions remove <name>
+
+  install 选项:
+    --from <dir|git-url>  来源（壳要 shell.json；垂类要 vertical.yaml）
+    --ref <commit>        来源提交（本地目录必须正好在该提交）
+    --kind shell|vertical 只用于「两种声明并存」的消歧（默认按声明文件判断）
+    --force               目标已存在且版本不同时覆盖（默认拒绝）
+    --with-git            连 .git 一起复制（默认不带）
+    --shepherd-home DIR   实例数据目录（默认 $SHEPHERD_HOME / $HOME/.shepherd）
+    --dry-run             只说明会做什么，不落盘
+
+  落点: $SHEPHERD_HOME/extensions/<name> · 账本: $SHEPHERD_HOME/extensions.json
+  退出码: 0 成功（含「同来源同提交 ⇒ 跳过」）· 2 用法/来源/契约错误 · 3 版本冲突
+USAGE
+}
+
+extensions_parse_args() {
+  # 解析 `extensions <action> [name] [选项]`（整段参数由早段原样收进 `EXT_ARGS`）。
+  # 为什么放在文件后段：早段每多一行都会推迟首屏提问（`curl … | bash` 边下边跑，
+  # 字节预算由 tests/test_install_wizard.py 钉住）。这里已是执行期，不再有那个代价。
+  EXT_ACTION=""; EXT_NAME=""; EXT_FROM=""; EXT_REF=""; EXT_KIND=""
+  EXT_FORCE=0; EXT_WITH_GIT=0; EXT_HELP=0; EXT_SHEPHERD_HOME=""
+
+  case "${1:-}" in
+    install|list|remove) EXT_ACTION="$1"; shift ;;
+    ""|-h|--help)        EXT_HELP=1; return 0 ;;
+    *)
+      printf '⛔ extensions 的子命令只有 install / list / remove（给的是 %s）\n' "$1" >&2
+      printf '   用法错误（exit 2）。\n' >&2
+      exit 2
+      ;;
+  esac
+  if [ "$EXT_ACTION" = "install" ] || [ "$EXT_ACTION" = "remove" ]; then
+    EXT_NAME="${1:-}"
+    [ $# -gt 0 ] && shift
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from)          EXT_FROM="${2:-}"; shift 2 ;;
+      --ref)           EXT_REF="${2:-}"; shift 2 ;;
+      --kind)          EXT_KIND="${2:-}"; shift 2 ;;
+      --shepherd-home) EXT_SHEPHERD_HOME="${2:-}"; shift 2 ;;
+      --force)         EXT_FORCE=1; shift ;;
+      --with-git)      EXT_WITH_GIT=1; shift ;;
+      --dry-run)       DRY_RUN=1; shift ;;
+      -h|--help)       EXT_HELP=1; shift ;;
+      *)
+        printf '⛔ extensions 不认识这个参数: %s\n' "$1" >&2
+        printf '   用法: install.sh extensions install <name> --from <dir|git-url> [--ref C] [--force] [--with-git]\n' >&2
+        printf '         install.sh extensions list | remove <name>\n' >&2
+        printf '   用法错误（exit 2）。\n' >&2
+        exit 2
+        ;;
+    esac
+  done
+  [ "$EXT_HELP" -eq 1 ] && return 0
+  # 缺必填项 ⇒ 用法错误（在**调用 python 之前**收口：不留给下游猜）
+  case "$EXT_ACTION" in
+    install)
+      [ -n "$EXT_NAME" ] || {
+        printf '⛔ extensions install 缺扩展名（例: extensions install web --from <目录>）。用法错误（exit 2）。\n' >&2
+        exit 2
+      }
+      [ -n "$EXT_FROM" ] || {
+        printf '⛔ extensions install 缺 --from（来源目录或 git 地址）。用法错误（exit 2）。\n' >&2
+        exit 2
+      }
+      ;;
+    remove)
+      [ -n "$EXT_NAME" ] || {
+        printf '⛔ extensions remove 缺扩展名。用法错误（exit 2）。\n' >&2
+        exit 2
+      }
+      ;;
+  esac
+}
+
+# 找能 `import shepherd` 的解释器（扩展的契约版本从**内核代码**读，不能猜）：
+#   ① --dir 落点的 venv  ② 本脚本所在检出（安装器通常就在这里跑） ③ PATH 里的 python3
+extensions_python() {
+  local cand=""
+  for cand in "${INSTALL_DIR%/}/.venv/bin/python" "$SCRIPT_REPO/.venv/bin/python"; do
+    [ -n "$cand" ] || continue
+    [ -x "$cand" ] || continue
+    "$cand" -c 'import shepherd' >/dev/null 2>&1 && { printf '%s' "$cand"; return 0; }
+  done
+  cand="$(command -v python3 2>/dev/null || true)"
+  if [ -n "$cand" ] && "$cand" -c 'import shepherd' >/dev/null 2>&1; then
+    printf '%s' "$cand"
+    return 0
+  fi
+  return 1
+}
+
+extensions_main() {
+  extensions_parse_args "${EXT_ARGS[@]}"
+  if [ "$EXT_HELP" -eq 1 ]; then
+    extensions_usage
+    return 0
+  fi
+  INSTALL_DIR="${INSTALL_DIR:-$SCRIPT_REPO}"
+  if [ -n "$EXT_SHEPHERD_HOME" ]; then
+    SHEPHERD_HOME="$EXT_SHEPHERD_HOME"
+  fi
+  local py="" args=()
+  py="$(extensions_python)" || {
+    printf '⛔ 找不到能 import shepherd 的解释器 —— 扩展的契约版本必须从内核代码读（不猜）。\n' >&2
+    printf '   试过: %s/.venv/bin/python、%s/.venv/bin/python、PATH 里的 python3\n' \
+      "${INSTALL_DIR%/}" "${SCRIPT_REPO%/}" >&2
+    printf '   先跑一次安装器（建 venv），或用 --dir 指向已装好的实例。用法/环境错误（exit 2）。\n' >&2
+    return 2
+  }
+
+  args=("$EXT_ACTION")
+  case "$EXT_ACTION" in
+    install)
+      args+=("$EXT_NAME" --from "$EXT_FROM")
+      [ -n "$EXT_REF" ] && args+=(--ref "$EXT_REF")
+      [ -n "$EXT_KIND" ] && args+=(--kind "$EXT_KIND")
+      [ "$EXT_FORCE" -eq 1 ] && args+=(--force)
+      [ "$EXT_WITH_GIT" -eq 1 ] && args+=(--with-git)
+      ;;
+    remove) args+=("$EXT_NAME") ;;
+    list) ;;
+  esac
+  [ "$DRY_RUN" -eq 1 ] && args+=(--dry-run)
+  args+=(--shepherd-home "$SHEPHERD_HOME")
+
+  printf '🐑 Shepherd 扩展 · %s · 实例 %s\n' "$EXT_ACTION" "$SHEPHERD_HOME" >&2
+  "$py" -m shepherd.deploy.extensions "${args[@]}"
+}
+
 # ══ 子命令分派 · Subcommand dispatch ═══════════════════════════════════════
 # 三条平行入口（doctor / flute / link）在**定义之后**才执行 —— 重排后它们被推到
 # 向导段之后（那里才有位置放「问目录」）。守卫与 `wizard_wanted()` 各自显式排除它们。
+
+# 子命令 extensions —— 实例扩展的装 / 列 / 卸（不落安装树，也不进向导）。
+if [ "$EXTENSIONS_ONLY" -eq 1 ]; then
+  extensions_main
+  exit $?
+fi
 
 # doctor 的身份默认值（**每步都如实说明来源**，不静默猜）：--profile > SHEPHERD_PROFILE
 # > 框架默认身份（与安装器同源：roles.DEFAULT_PROFILE_ID / 牧羊人）。
