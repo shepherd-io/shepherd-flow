@@ -868,28 +868,66 @@ def _path_without_python3(bin_dir: Path) -> str:
     return str(bin_dir)
 
 
+#: 托管解释器桩（假 uv 的 `python find` 交出来的那个解释器）。
+#:
+#: 兜底路径现在按**精确补丁号**自证（`python -V` 必须自报 PY_PIN_VERSION = 3.14.7），
+#: 所以假 uv 必须交出一个「真 3.14.7」的托管解释器形态 —— 否则用例会先被自证闸门拦下，
+#: 而那些用例要验的是自取链路，不是版本闸门（闸门本身另有专门用例：把 ``reported``
+#: 改成别的补丁号即构造出真实失败态）。
+#: 其余参数一律转发给真解释器 ⇒ 建 venv 之后的行为与真机同构。
+def _managed_python_stub(dir: Path, real_python: str, *, reported: str = "3.14.7") -> Path:
+    dir.mkdir(parents=True, exist_ok=True)
+    stub = dir / f"managed-python-{reported}"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        f"  -V|--version|-VV) echo 'Python {reported}' ;;\n"
+        f'  *) exec {shlex.quote(real_python)} "$@" ;;\n'
+        "esac\n"
+    )
+    stub.chmod(0o755)
+    return stub
+
+
 #: 假 uv 的脚本体：只实现安装器真正会用到的子命令（--version / python find / python install /
 #: venv / sync）。``venv`` 用**软链真解释器**当 bin/python（够 install.sh 判「解释器已建」）；
 #: 其余子命令一律成功返回 —— 本卡验的是「自取链路」，不是 uv 本身。
 #:
 #: ``state_dir`` + ``record`` 用来复现「托管解释器尚未安装」的时序（真机裸机形态）：
 #:   * ``python find`` —— ``<state_dir>/installed`` 不存在时**失败**（真机上此时确实找不到
-#:     Python $PY_PIN）⇒ 安装器必须走 ``python install`` —— 而那条路径内部有 UI 输出，
+#:     Python 3.14.7）⇒ 安装器必须走 ``python install`` —— 而那条路径内部有 UI 输出，
 #:     正是「值通道被污染」的现场；
-#:   * ``python install`` —— 记下「装好了」；
+#:   * ``python install`` —— 记下「装好了」；``install_ok=False`` 时**失败**（造「上游
+#:     没有该精确版本资产」的现场：请求 3.14.7 而索引只到 3.14.5）；
 #:   * ``venv`` —— 把收到的 argv **逐行落盘**（``record``）供断言精确比对 ``--python`` 的值。
+#: ``record_all`` 把**每次调用的完整命令行**追加落盘（一行一次）⇒ 可以断言「兜底路径请求的
+#: 到底是 3.14 还是 3.14.7」，而不必从人类可读的输出里猜。
 def _fake_uv_script(
-    real_python: str, *, state_dir: Path | None = None, record: Path | None = None
+    real_python: str,
+    *,
+    managed_python: Path,
+    state_dir: Path | None = None,
+    record: Path | None = None,
+    record_all: Path | None = None,
+    install_ok: bool = True,
 ) -> str:
     q = shlex.quote
     if state_dir is not None:
-        find = f'test -f {q(str(state_dir / "installed"))} && echo {q(real_python)} || exit 1'
+        find = (
+            f"test -f {q(str(state_dir / 'installed'))} && echo {q(str(managed_python))} || exit 1"
+        )
+    else:
+        find = f"echo {q(str(managed_python))}"
+    if not install_ok:
+        install = "echo 'error: no Python 3.14.7 available for download' >&2; exit 1"
+    elif state_dir is not None:
         install = f"mkdir -p {q(str(state_dir))}; : > {q(str(state_dir / 'installed'))}"
     else:
-        find = f"echo {q(real_python)}"
         install = ":"
-    lines = [
-        "#!/bin/sh",
+    lines = ["#!/bin/sh"]
+    if record_all is not None:
+        lines += [f"printf '%s\\n' \"$*\" >> {q(str(record_all))}"]
+    lines += [
         'case "$1" in',
         '  --version|-V) echo "uv 0.12.3 (fake)" ;;',
         "  python)",
@@ -944,7 +982,10 @@ def _fake_uv_tarball(root: Path, *, kind: str = "ok") -> tuple[Path, str]:
             payload = b"#!/nonexistent/interpreter\n"
             info = tarfile.TarInfo("uv-0.12.3-linux-x86_64/uv")
         else:
-            payload = _fake_uv_script(real_python).encode()
+            payload = _fake_uv_script(
+                real_python,
+                managed_python=_managed_python_stub(root / f"managed-{kind}", real_python),
+            ).encode()
             info = tarfile.TarInfo("uv-0.12.3-linux-x86_64/uv")
         info.size = len(payload)
         info.mode = 0o755
@@ -1377,7 +1418,8 @@ def test_existing_uv_is_reused_without_downloading(tmp_path):
     real_python = shutil.which("python3")
     assert real_python
     uv_shim = bin_dir / "uv"
-    uv_shim.write_text(_fake_uv_script(real_python))
+    managed = _managed_python_stub(tmp_path / "uvmanaged", real_python)
+    uv_shim.write_text(_fake_uv_script(real_python, managed_python=managed))
     uv_shim.chmod(0o755)
 
     home = tmp_path / "home"
@@ -1412,9 +1454,10 @@ def test_uv_venv_receives_a_clean_single_line_interpreter_path(tmp_path):
     real_python = shutil.which("python3")
     assert real_python
     record = tmp_path / "uv-argv.txt"
+    managed = _managed_python_stub(tmp_path / "uvmanaged", real_python)
     uv_shim = bin_dir / "uv"
     uv_shim.write_text(
-        _fake_uv_script(real_python, state_dir=tmp_path / "uvstate", record=record)
+        _fake_uv_script(real_python, managed_python=managed, state_dir=tmp_path / "uvstate", record=record)
     )
     uv_shim.chmod(0o755)
 
@@ -1424,14 +1467,95 @@ def test_uv_venv_receives_a_clean_single_line_interpreter_path(tmp_path):
     proc = _run_installer(tmp_path, path, home, dest=dest, timeout=180)
     out = proc.stdout + proc.stderr
     assert "ESCALATION-ATTEMPTED" not in out, out
-    assert "自取 Python 3.14" in out, out           # 真走了「uv 下载托管解释器」那条路
+    assert "自取 Python 3.14.7" in out, out          # 真走了「uv 下载托管解释器」那条路
     assert "解析不到可执行的解释器" not in out, out   # 值通道没被污染（污染时这里会先炸）
+    assert "兜底自取 Python" not in out, out         # 版本自证通过（托管解释器自报 3.14.7）
     assert record.exists(), out
     argv = record.read_text().splitlines()
     assert "--python" in argv, argv
     py_arg = argv[argv.index("--python") + 1]
-    assert py_arg == real_python, f"--python 收到的不是干净路径: {py_arg!r}"
+    assert py_arg == str(managed), f"--python 收到的不是干净路径: {py_arg!r}"
     assert (dest / ".venv" / "bin" / "python").exists(), out
+
+
+def _installer_with_fake_uv(tmp_path, *, managed: Path, **uv_kwargs) -> tuple:
+    """装置：机器上**已有 uv**（假 uv，可按用例定制 `python find/install` 的行为）。
+
+    ⇒ 安装器走第 3 步的「本机已有 uv ⇒ 自取 / 挑选 Python」那条路（不下载 uv、不落
+    私有 store），于是兜底 Python 路径可以独立于 uv 自取链路被钉住。
+    """
+    bin_dir = tmp_path / "fakebin"
+    path = _bare_ubuntu_python(bin_dir)
+    _forbid_escalation(bin_dir)
+    uv_shim = bin_dir / "uv"
+    real_python = shutil.which("python3")
+    assert real_python
+    uv_shim.write_text(_fake_uv_script(real_python, managed_python=managed, **uv_kwargs))
+    uv_shim.chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    dest = _git_repo(tmp_path / "dest")
+    proc = _run_installer(tmp_path, path, home, dest=dest, timeout=180)
+    return proc, proc.stdout + proc.stderr, dest
+
+
+def test_fallback_requests_exact_patch_and_hard_fails_when_upstream_lacks_it(tmp_path):
+    """兜底自取请求的是**精确补丁号 3.14.7**；上游取不到 ⇒ 硬失败 + 两条出路（不回落）。
+
+    现场形态：机器有 uv，但 uv 的索引里没有 3.14.7（只有 3.14.5）。旧行为请求 ``3.14``
+    ⇒ 装成 3.14.5，同一台机器上出现两个补丁号，「统一到 3.14.7」恰在兜底场景失效。
+    新行为：请求 3.14.7，取不到就**停**，并写清两条出路（装 bundle / 确认上游有该版本）。
+    """
+    real_python = shutil.which("python3")
+    assert real_python
+    managed = _managed_python_stub(tmp_path / "uvmanaged", real_python)
+    calls = tmp_path / "uv-calls.txt"
+    proc, out, dest = _installer_with_fake_uv(
+        tmp_path,
+        managed=managed,
+        state_dir=tmp_path / "uvstate",
+        record_all=calls,
+        install_ok=False,
+    )
+    assert "ESCALATION-ATTEMPTED" not in out, out
+
+    # ① 请求的是精确补丁号（真调用记录，不看自述）
+    call_lines = calls.read_text().splitlines()
+    assert "python find --managed-python 3.14.7" in call_lines, call_lines
+    assert "python install --no-bin --no-registry 3.14.7" in call_lines, call_lines
+    assert "python find --managed-python 3.14" not in call_lines, call_lines
+
+    # ② 硬失败 + 两条出路（含 bundle）
+    assert proc.returncode != 0, out
+    assert "兜底自取 Python 3.14.7 失败" in out, out
+    assert "两条出路" in out, out
+    assert "--bundle" in out, out
+    assert "uv python install 3.14.7" in out, out
+    assert "不回落" in out, out
+
+    # ③ 没有偷偷换一条路装个别的版本：venv 一个都没建
+    assert not (dest / ".venv").exists(), out
+
+
+def test_fallback_version_self_check_rejects_other_patch(tmp_path):
+    """拿到的解释器自报 **3.14.5**（当前上游索引值）⇒ 自证不过即失败，不拿它建 venv。
+
+    「uv 说它是 3.14.7」不算数：真正跑一遍 ``python -V``，自报不是精确 pin 就停。
+    这条是「统一版本」的最后一道闸门 —— 没有它，前面请求写得再精确也白搭。
+    """
+    real_python = shutil.which("python3")
+    assert real_python
+    managed = _managed_python_stub(
+        tmp_path / "uvmanaged", real_python, reported="3.14.5"
+    )
+    proc, out, dest = _installer_with_fake_uv(tmp_path, managed=managed)
+
+    assert proc.returncode != 0, out
+    assert "兜底自取 Python 3.14.7 失败" in out, out
+    assert "3.14.5" in out, out                     # 如实报出它自证成了什么
+    assert "两条出路" in out and "--bundle" in out, out
+    assert "uv venv" not in out, out                # 没拿不合规的解释器往下走
+    assert not (dest / ".venv").exists(), out
 
 
 def test_system_python3_missing_is_warn_not_fail(tmp_path):

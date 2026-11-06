@@ -344,12 +344,13 @@ UV_SHA_LINUX_X86_64_MUSL="0643b9fb8c9fb27458e709ce6ff939695013c41975ff7b02d3f3b1
 UV_SHA_LINUX_AARCH64_MUSL="fa513fca1eb2913334c944fe9adbdd410274a1cbe8dd05d03699a9eb85311d4e"
 UV_SHA_DARWIN_X86_64="4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b"
 UV_SHA_DARWIN_AARCH64="546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843"
-#: 回落路径（联网自取）的 Python 请求：只钉 major.minor —— 补丁号由上游索引决定。
-#: 3.14 落在 pyproject 的 requires-python 窗口（>=3.11,<3.15）之内。
-PY_PIN="3.14"
-#: 内置运行时（bundle）里 Python 的**精确**版本。为什么精确到补丁号：uv 的公共索引里
-#: 3.14 只解析到 3.14.5（docs/design/bundled-runtime.md §3）⇒ 只写 3.14 不等于「统一到
-#: 一个版本」，不同机器会拿到不同补丁号。按 sha256 钉住确定产物，版本号才有意义。
+#: Python 的**唯一**版本锚点：bundle / 兜底自取 / doctor / install.json 全用这一个精确
+#: 补丁号，**不保留浮动的 major.minor**。
+#: 为什么必须精确到补丁号：uv 的公共索引里 3.14 只解析到 3.14.5（docs/design/
+#: bundled-runtime.md §3）⇒ 只写 3.14 时，兜底路径装到的补丁号由「哪天装的」决定，
+#: 同一台机器会出现两个 3.14.x ——「统一版本」恰在最需要它兜底的场景失效。
+#: 取不到这个精确版本 ⇒ 硬失败（两条出路：装 bundle / 确认上游有该版本资产），
+#: 绝不退回 3.14 再装一个别的补丁号。
 PY_PIN_VERSION="3.14.7"
 #: 上游 python-build-standalone 的 release tag（产物 URL 的一段）
 PY_PIN_RELEASE="20260901"
@@ -606,7 +607,7 @@ doctor_main() {
     doctor_fail "A1 git" "未安装 git" "apt-get install -y git（或用发行版包管理器）"
   fi
 
-  # A2 · 系统 python3 —— **不再是硬前提**（没有也能装：安装器用 uv 取 PY_PIN 的托管
+  # A2 · 系统 python3 —— **不再是硬前提**（没有也能装：安装器用 uv 取 PY_PIN_VERSION 的托管
   # 解释器）。有则报版本（低于 3.11 也只是提醒），没有也不 FAIL。
   if command -v python3 >/dev/null 2>&1; then
     local sys_py=""
@@ -615,11 +616,11 @@ doctor_main() {
       doctor_ok "A2 系统 python3" "$sys_py"
     else
       doctor_warn "A2 系统 python3" \
-        "$sys_py（低于 3.11）—— 不影响安装：安装器将自取 Python $PY_PIN（uv 托管）" ""
+        "$sys_py（低于 3.11）—— 不影响安装：安装器将自取 Python $PY_PIN_VERSION（uv 托管）" ""
     fi
   else
     doctor_warn "A2 系统 python3" \
-      "本机无 python3 —— 不影响安装：安装器将自取 Python $PY_PIN（uv 托管，免 sudo）" ""
+      "本机无 python3 —— 不影响安装：安装器将自取 Python $PY_PIN_VERSION（uv 托管，免 sudo）" ""
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
@@ -1529,7 +1530,7 @@ link_cli_entry() {
 }
 
 # ══ 自取工具链 · Self-bootstrapped toolchain ═════════════════════════════════
-# 版本 pin（`UV_PIN_VERSION` / `PY_PIN`）与 SHA256 说明见**默认值段**（doctor 早于本段
+# 版本 pin（`UV_PIN_VERSION` / `PY_PIN_VERSION`）与 SHA256 说明见**默认值段**（doctor 早于本段
 # 就要报版本号 ⇒ 它们是默认值，不是本段的私有常量）。本段只放取用逻辑。
 
 # 本机 → pin 表的 target 键（`<os>-<arch>`，Linux 另分 glibc / musl）。
@@ -1725,28 +1726,47 @@ ensure_uv() {
   return 0
 }
 
-# 自取 / 挑选 Python（免 sudo，顺序照 Hermes）：只取 major.minor。
+# 自取 / 挑选 Python（免 sudo，顺序照 Hermes）：请求**精确补丁号** $PY_PIN_VERSION
+# （= 3.14.7，与 bundle 同一个版本常量）。为什么不再只钉 major.minor：补丁号由上游索引
+# 决定的时代已经结束 —— 3.14 现在解析到 3.14.5，只写 3.14 时兜底装到的补丁号随「装的
+# 那天」漂移，「统一到 3.14.7」在兜底场景就失效了（而这正是最需要它的时候）。
 # 结果写入**全局 PY_PATH**（解释器绝对路径），**不走 stdout** —— 本函数内部有 UI 输出
 # （run 的进度行 / 下载进度），stdout 一旦被 `$(...)` 捕获，UI 就会混进值里：
 # 实测 `uv venv --python "$(...)"` 收到一段多行文本 ⇒ `No interpreter found at path`。
 # 值通道与 UI 通道分离，这类污染在结构上不可能再发生。
-# 顺序：uv 已托管的同 minor → 系统里同 minor → `uv python install`（uv 自己下载托管解释器）
-#   → 校验可执行。uv 不可得（ensure_uv 失败）⇒ 返回 1，调用方走 python3 -m venv 兜底。
+# 顺序：uv 已托管的同版本 → 系统里同版本 → `uv python install`（uv 自己下载托管解释器）
+#   → 校验可执行 + **版本自证**（`python -V` 必须自报 $PY_PIN_VERSION）。
+# 取不到 / 自证不符 ⇒ 返回 1（**硬失败**）：不回落、不降级到别的补丁号 —— 降级只会
+# 让同一台机器出现两个 3.14.x，把「版本统一」变成一句空话。
+# 注意：uv 不可得（ensure_uv 失败）不走这里 ⇒ 调用方仍可用 python3 -m venv 兜底。
 PY_PATH=""
+
+#: 兜底路径失败的唯一文案出口：**两条出路** + 「不回落」的明确说明。
+#: 两条出路必须都写：① 装 bundle（零网络、版本随产物固定）；② 确认上游确有该精确
+#: 版本的资产再重跑。只说「失败」而不给出路，用户只能猜。
+bootstrap_python_fail() {
+  printf '⛔ 兜底自取 Python %s 失败：%s\n' "$PY_PIN_VERSION" "$1" >&2
+  printf '   两条出路：\n' >&2
+  printf '     ① 装 bundle（内置运行时，零网络、版本随产物固定）：bash scripts/install.sh --bundle <bundle 路径>\n' >&2
+  printf '     ② 确认上游有 Python %s 资产后重跑：uv python install %s 应能取到（python-build-standalone %s）\n' \
+    "$PY_PIN_VERSION" "$PY_PIN_VERSION" "$PY_PIN_RELEASE" >&2
+  printf '   不回落：不会退回 3.14 再装一个别的补丁号（那会让同机出现两个 3.14.x，「统一版本」失效）\n' >&2
+}
+
 bootstrap_python() {
-  local _py=""
+  local _py="" _pv=""
   PY_PATH=""
-  _py="$("$UV_CMD" python find --managed-python "$PY_PIN" 2>/dev/null || true)"
+  _py="$("$UV_CMD" python find --managed-python "$PY_PIN_VERSION" 2>/dev/null || true)"
   if [ -z "$_py" ]; then
-    _py="$("$UV_CMD" python find --system --no-project "$PY_PIN" 2>/dev/null || true)"
+    _py="$("$UV_CMD" python find --system --no-project "$PY_PIN_VERSION" 2>/dev/null || true)"
   fi
   if [ -z "$_py" ]; then
     # uv 自己下载托管解释器（--no-bin：不往 PATH 里放 shim；--no-registry：不查注册表）
-    if ! run "自取 Python $PY_PIN" "$UV_CMD" python install --no-bin --no-registry "$PY_PIN"; then
-      printf '⛔ 自取 Python %s 失败：uv 下载托管解释器未成功（网络不可达 / 托管目录不可写）\n' "$PY_PIN" >&2
+    if ! run "自取 Python $PY_PIN_VERSION" "$UV_CMD" python install --no-bin --no-registry "$PY_PIN_VERSION"; then
+      bootstrap_python_fail "uv 下载托管解释器未成功（网络不可达 / 上游没有 $PY_PIN_VERSION 资产 / 托管目录不可写）"
       return 1
     fi
-    _py="$("$UV_CMD" python find --managed-python "$PY_PIN" 2>/dev/null || true)"
+    _py="$("$UV_CMD" python find --managed-python "$PY_PIN_VERSION" 2>/dev/null || true)"
   fi
   # 值必须是**单行**、且真可执行（多行 = 值通道被污染，宁可早失败也不把垃圾喂给 uv）
   case "$_py" in
@@ -1754,9 +1774,18 @@ bootstrap_python() {
 "*) _py="" ;;
   esac
   if [ -z "$_py" ] || [ ! -x "$_py" ]; then
-    printf '⛔ 自取 Python %s 失败：解析不到可执行的解释器\n' "$PY_PIN" >&2
+    bootstrap_python_fail "解析不到可执行的解释器"
     return 1
   fi
+  # 版本自证（与 bundle 路径同一判据）：**真跑**解释器，自报必须是精确的 pin 版本。
+  # 只信 `python -V`，不信「uv 说它是 3.14.7」—— 白拿到的可能是系统里另一个 3.14.x。
+  _pv="$("$_py" -V 2>&1 | head -n 1)"
+  case "$_pv" in
+    "Python $PY_PIN_VERSION"|"Python $PY_PIN_VERSION "*) : ;;
+    *)
+      bootstrap_python_fail "解释器自证为「${_pv:-取不到版本}」，不是 Python $PY_PIN_VERSION"
+      return 1 ;;
+  esac
   PY_PATH="$_py"
   return 0
 }
@@ -2790,9 +2819,9 @@ stage_prerequisites() {
   # 兜底都不可得**时才升级为必需项（见下）。有则如实报版本，低于 3.11 也只是提醒。
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
-      || degraded+=("系统 python3 $(python3 -V 2>&1) 低于 3.11 —— 将自取 Python $PY_PIN（不影响安装）")
+      || degraded+=("系统 python3 $(python3 -V 2>&1) 低于 3.11 —— 将自取 Python $PY_PIN_VERSION（不影响安装）")
   else
-    degraded+=("无系统 python3 —— 将自取 Python $PY_PIN（uv 托管，免 sudo）")
+    degraded+=("无系统 python3 —— 将自取 Python $PY_PIN_VERSION（uv 托管，免 sudo）")
   fi
   command -v systemctl >/dev/null 2>&1 || degraded+=("systemctl —— 无用户级 systemd：服务不会常驻，其余可用")
   command -v loginctl >/dev/null 2>&1 || degraded+=("loginctl —— 无法检查 linger")
@@ -2898,12 +2927,13 @@ stage_repository() {
 # 三条路（与 doctor A6 / 第 1 步前提检查同源）：
 #   ① **内置运行时 bundle**（发布产物自带 Python 3.14.7 + uv 0.12.3 + uv cache）⇒ uv venv，
 #      零网络；这是**默认**路径（设计 §5）
-#   ② 本机已有 uv（ensure_uv 会复用）⇒ 自取 / 挑选 Python $PY_PIN（联网）
-#   ③ 兜底 python3 -m venv（依赖 ensurepip）
+#   ② 本机已有 uv（ensure_uv 会复用）⇒ 自取 / 挑选 Python $PY_PIN_VERSION（联网；精确补丁号，
+#      取不到就硬失败 —— 与 bundle 版本必须一致）
+#   ③ 兜底 python3 -m venv（依赖 ensurepip；仅当 uv 完全不可得）
 # ① 的产物**不合格**时（20/21/22）**不回落**：回落会把产物问题掩盖成「装上了但版本不对」。
 stage_venv() {
   if [ "$DRY_RUN" -eq 1 ]; then
-    dry_skip "在 $VENV 建解释器（内置运行时 bundle 优先；四级来源都没有才回落到联网自取 Python $PY_PIN）"
+    dry_skip "在 $VENV 建解释器（内置运行时 bundle 优先；四级来源都没有才回落到联网自取 Python $PY_PIN_VERSION）"
     return 0
   fi
   if [ -x "$VENV_PY" ]; then
@@ -2934,7 +2964,7 @@ stage_venv() {
   printf '   ⚠️  回落到联网下载（没有可用的内置运行时 bundle）：解释器与依赖都要联网取\n'
   if ensure_uv; then
     bootstrap_python || return 1
-    run_in_dir "$INSTALL_DIR" "uv venv（Python $PY_PIN）" "$UV_CMD" venv --python "$PY_PATH" "$VENV" || return 1
+    run_in_dir "$INSTALL_DIR" "uv venv（Python $PY_PIN_VERSION）" "$UV_CMD" venv --python "$PY_PATH" "$VENV" || return 1
     return 0
   fi
   # 兜底路径依赖 ensurepip（Debian/Ubuntu 拆在 python3-venv 包里）。Python 的报错
@@ -3546,8 +3576,11 @@ exit 0
 #   都由它取到**用户级**目录，不要求用户预装 uv / python3-venv：
 #     · uv     —— 按本机 <os>-<arch> 取 pinned 官方 release 产物（`UV_PIN_VERSION`），
 #                 落地前**一律 SHA256 校验**（摘要现取自官方 release ⇒ 见 UV_PIN_SHA256）
-#     · Python —— 交给 uv 托管（`uv python install`），显式钉 major.minor（`PY_PIN`），
-#                 与 pyproject 的 requires-python 窗口对齐
+#     · Python —— 交给 uv 托管（`uv python install`），钉**精确补丁号**
+#                 （`PY_PIN_VERSION` = 3.14.7，与 bundle 同一个版本常量）。
+#                 兜底路径也必须是这个版本：取不到 ⇒ 硬失败并给两条出路（装 bundle /
+#                 确认上游有该版本资产），**不**退回 3.14 再装个别的补丁号 ——
+#                 否则同机会出现两个 3.14.x，「统一版本」在兜底场景失效。
 #   两条兜底：机器上已有 uv ⇒ 直接复用（不重复下载）；uv 完全不可得 ⇒ `python3 -m venv`
 #   （依赖 ensurepip = python3-venv 包）。机器**有** python3 只是「可复用」，不是前提。
 #

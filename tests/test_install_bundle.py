@@ -407,6 +407,23 @@ def test_pin_single_source_in_installer():
     assert len(pins["UV_SHA_LINUX_X86_64"]) == 64
 
 
+def test_no_floating_minor_python_pin_in_installer():
+    """**兜底自取路径也不许有浮动 minor**：`PY_PIN`（= "3.14"）这份第二真相必须消失。
+
+    为什么单列一条：``PY_PIN_VERSION="3.14.7"`` 早就存在，但它原先只服务 bundle 路径；
+    兜底路径用 ``PY_PIN="3.14"`` 请求 uv ⇒ 装到上游索引当时的补丁号（3.14.5），
+    同机两个 3.14.x。断言用词边界匹配 ``PY_PIN``：``PY_PIN_VERSION`` / ``PY_PIN_SHA256``
+    这些精确版本常量**不算**命中。
+    """
+    import re
+
+    text = INSTALL_SH.read_text(encoding="utf-8")
+    hits = [ln for ln in text.splitlines() if re.search(r"\bPY_PIN\b", ln)]
+    assert not hits, f"install.sh 里仍有浮动 minor 锚点 PY_PIN：{hits}"
+    # 兜底路径必须按变量名引用精确版本（不写死字面量 ⇒ 换版本只改一处）
+    assert text.count('"$PY_PIN_VERSION"') >= 4, "兜底自取路径没有引用 $PY_PIN_VERSION"
+
+
 def test_failure_classes_have_distinct_exit_codes_and_wording():
     """四类失败各有独立退出码与独立文案（不共用一句）。"""
     text = INSTALL_SH.read_text(encoding="utf-8")
