@@ -3196,7 +3196,15 @@ service_unit_call() {
     --profile "$PROFILE" --repo "$INSTALL_DIR" --venv "$VENV"
     --home "$HOME" --shepherd-home "$SHEPHERD_HOME"
     --unit-dir "$UNIT_DIR")
-  [ "$ENABLE" -eq 1 ] && args+=(--enable)
+  # `--enable` **只属于**「装 unit 并启服务」的子命令（install / finalize）。
+  # `mark` 只落完成标记（`--skip-profile` 的收尾走它），它的 argparse **不认** `--enable` ——
+  # 无条件追加会让「前 8 阶段全绿、venv 建好、install.json 已写」的最后一步挂成
+  # `unrecognized arguments: --enable`（看起来像装失败，其实只差一个完成标记）。
+  case "$action" in
+    install|finalize)
+      if [ "$ENABLE" -eq 1 ]; then args+=(--enable); fi
+      ;;
+  esac
   [ "$DRY_RUN" -eq 1 ] && args+=(--dry-run)
   args+=("$@")
   "$VENV_PY" "${args[@]}"
