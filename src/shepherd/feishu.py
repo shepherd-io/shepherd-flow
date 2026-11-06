@@ -1,24 +1,71 @@
 """Feishu (Lark) integration — tenant token and IM message delivery.
 
-Reads FEISHU_APP_ID and FEISHU_APP_SECRET from environment variables.
+Reads ``FEISHU_APP_ID`` / ``FEISHU_APP_SECRET`` from environment variables, and
+``FEISHU_BASE_URL`` for the API **domain**（Lark 国际版 / 自建网关 —— 留空 = 官方
+开放平台域名）。
 
-Design: docs/design/gateway.md
+设计：``docs/design/configuration.md`` §7.1「飞书域名」。
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from typing import Optional
 
 import json as _json
 
 import httpx
 
+from shepherd.providers.provider_dialect import normalize_base_url
+
+#: 官方飞书开放平台域名（默认值）· Official Feishu OpenAPI base URL.
+#: 🔴 本仓官方飞书域名的**唯一**字面量出处 —— 其它模块一律从这里取
+#: （抄第二份 ⇒ 改一处漏一处，Lark 国际版就会「鉴权失败」得莫名其妙）。
 FEISHU_BASE = "https://open.feishu.cn/open-apis"
+
+#: 飞书域名覆盖的环境变量名 · Env var overriding the Feishu base URL.
+#: 与模型端点（``SHEPHERD_BASE_URL``）**同构**：属实例配置，写进 ``profile.env``
+#: （systemd ``EnvironmentFile=`` 加载），安装器只留占位注释、不写值。
+FEISHU_BASE_ENV_VAR = "FEISHU_BASE_URL"
 
 
 class FeishuError(Exception):
     """Raised when a Feishu API call fails."""
+
+
+class FeishuConfigError(FeishuError):
+    """``FEISHU_BASE_URL`` 取值非法 · The configured Feishu base URL is invalid.
+
+    在**启动期**（构造适配器）或**首次出站前**抛出，**绝不**静默退回官方域名：
+    Lark 国际版实例退回官方域名的现象是「鉴权失败」，与真正的原因
+    （域名填错）隔着一层，反而更难查。
+    """
+
+
+def resolve_feishu_base(environ: Mapping[str, str] | None = None) -> str:
+    """生效飞书域名（前缀）· Effective Feishu base URL.
+
+    ``FEISHU_BASE_URL``（归一化 + 校验后）> :data:`FEISHU_BASE`（官方域名，留空时）。
+    归一化 / 校验**复用** :func:`shepherd.providers.provider_dialect.normalize_base_url`
+    —— http/https、必须有主机名、禁 URL 内嵌凭据 / query / fragment、去尾 ``/``。
+    判据只写一份，doctor 与运行时不会漂移。
+
+    Raises:
+        FeishuConfigError: 取值非法（错误文案点明原因 + 改法），不静默退回默认值。
+    """
+    env = os.environ if environ is None else environ
+    raw = str(env.get(FEISHU_BASE_ENV_VAR) or "").strip()
+    if not raw:
+        return FEISHU_BASE
+    base, error = normalize_base_url(raw, label="飞书域名")
+    if error:
+        raise FeishuConfigError(
+            f"{FEISHU_BASE_ENV_VAR} 取值非法：{error}"
+            f"（留空 = 官方域名 {FEISHU_BASE}；"
+            "Lark 国际版示例 https://open.larksuite.com/open-apis）"
+        )
+    return base
 
 
 async def get_tenant_token() -> str:
@@ -38,7 +85,7 @@ async def get_tenant_token() -> str:
             "FEISHU_APP_ID and FEISHU_APP_SECRET must be set in environment"
         )
 
-    url = f"{FEISHU_BASE}/auth/v3/tenant_access_token/internal"
+    url = f"{resolve_feishu_base()}/auth/v3/tenant_access_token/internal"
     payload = {"app_id": app_id, "app_secret": app_secret}
 
     async with httpx.AsyncClient() as client:
@@ -72,7 +119,7 @@ async def send_message(chat_id: str, text: str) -> dict:
     """
     token = await get_tenant_token()
 
-    url = f"{FEISHU_BASE}/im/v1/messages"
+    url = f"{resolve_feishu_base()}/im/v1/messages"
     params = {"receive_id_type": "chat_id"}
     payload = {
         "receive_id": chat_id,
@@ -115,7 +162,7 @@ async def send_interactive_card(chat_id: str, card_json: dict) -> dict:
     """
     token = await get_tenant_token()
 
-    url = f"{FEISHU_BASE}/im/v1/messages"
+    url = f"{resolve_feishu_base()}/im/v1/messages"
     params = {"receive_id_type": "chat_id"}
     payload = {
         "receive_id": chat_id,

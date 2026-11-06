@@ -20,6 +20,7 @@ _src_dir = os.path.join(
 )
 sys.path.append(_src_dir)
 
+from shepherd.feishu import resolve_feishu_base  # noqa: E402
 from shepherd.paths import (  # noqa: E402
     get_builtin_skills_dir,
     get_memory_db_path,
@@ -4560,11 +4561,11 @@ def _send_home_channel_text(text: str) -> None:
         hc = _profile_config.get('deployment', {}).get('home_channel', {}).get('feishu_chat_id', '')
         if not hc:
             return
-        tok = _r.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+        tok = _r.post(f"{resolve_feishu_base()}/auth/v3/tenant_access_token/internal",
             json={"app_id": APP_ID, "app_secret": APP_SECRET}, timeout=5).json().get("tenant_access_token", "")
         if not tok:
             return
-        _r.post("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+        _r.post(f"{resolve_feishu_base()}/im/v1/messages?receive_id_type=chat_id",
             headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
             json={"receive_id": hc, "msg_type": "text",
                   "content": json.dumps({"text": text})}, timeout=5)

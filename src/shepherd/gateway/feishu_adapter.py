@@ -26,6 +26,7 @@ import re as _re
 
 import httpx
 
+from shepherd.feishu import resolve_feishu_base
 from shepherd.gateway.adapter_base import (
     PROCESSING_FAILURE,
     InboundMessage,
@@ -36,7 +37,9 @@ from shepherd.gateway.adapter_base import (
 
 # ── constants ─────────────────────────────────────────
 
-FEISHU_BASE = "https://open.feishu.cn/open-apis"
+#: 官方域名（默认值）的**唯一真源**在 :mod:`shepherd.feishu`（``FEISHU_BASE``）——
+#: 适配器这里**不再**写第二份字面量；生效域名（``FEISHU_BASE_URL`` 覆盖）在
+#: :meth:`FeishuAdapter.__init__` 解析一次（启动期校验 ⇒ 取值非法即启动失败）。
 
 # LRU cache size for fetched message text (reply-to context)
 _FEISHU_MESSAGE_TEXT_CACHE_SIZE = 512
@@ -153,7 +156,7 @@ async def _fetch_tenant_token(app_id: str, app_secret: str) -> str:
     if _token_cache["token"] and _token_cache["expires_at"] > now + 60:
         return _token_cache["token"]
 
-    url = f"{FEISHU_BASE}/auth/v3/tenant_access_token/internal"
+    url = f"{resolve_feishu_base()}/auth/v3/tenant_access_token/internal"
     payload = {"app_id": app_id, "app_secret": app_secret}
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
@@ -646,6 +649,10 @@ class FeishuAdapter(PlatformAdapter):
     def __init__(self, app_id: str, app_secret: str):
         self.app_id = app_id
         self.app_secret = app_secret
+        #: 生效飞书域名（``FEISHU_BASE_URL`` > 官方域名）—— 在这里解析**一次**：
+        #: 取值非法 ⇒ :class:`shepherd.feishu.FeishuConfigError` 直接从构造期抛出
+        #: ⇒ 网关**启动即失败**（而不是带着错域名跑起来、到出站时才「鉴权失败」）。
+        self.base_url: str = resolve_feishu_base()
         self._message_text_cache: OrderedDict[str, Optional[str]] = OrderedDict()
         # message_id → reaction_id for in-progress (Typing) reactions.
         # LRU-capped so a failed removal can never grow unbounded.
@@ -704,7 +711,7 @@ class FeishuAdapter(PlatformAdapter):
         # 2. Call API
         try:
             token = await _fetch_tenant_token(self.app_id, self.app_secret)
-            url = f"{FEISHU_BASE}/im/v1/messages/{message_id}"
+            url = f"{self.base_url}/im/v1/messages/{message_id}"
             headers = {
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json; charset=utf-8",
@@ -803,7 +810,7 @@ class FeishuAdapter(PlatformAdapter):
                 params["page_token"] = page_token
             async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
                 resp = await client.get(
-                    f"{FEISHU_BASE}/im/v1/messages", params=params, headers=headers
+                    f"{self.base_url}/im/v1/messages", params=params, headers=headers
                 )
                 data = resp.json()
             code = data.get("code")
@@ -998,7 +1005,7 @@ class FeishuAdapter(PlatformAdapter):
         else:
             receive_id_type = "chat_id"
 
-        url = f"{FEISHU_BASE}/im/v1/messages"
+        url = f"{self.base_url}/im/v1/messages"
         params = {"receive_id_type": receive_id_type}
 
         try:
@@ -1132,7 +1139,7 @@ class FeishuAdapter(PlatformAdapter):
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json; charset=utf-8",
         }
-        url = f"{FEISHU_BASE}/im/v1/messages/{message_id}/reply"
+        url = f"{self.base_url}/im/v1/messages/{message_id}/reply"
 
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
@@ -1191,7 +1198,7 @@ class FeishuAdapter(PlatformAdapter):
         except Exception as exc:
             return SendResult(success=False, error=f"Auth failed: {exc}")
 
-        url = f"{FEISHU_BASE}/im/v1/messages/{message_id}/reactions"
+        url = f"{self.base_url}/im/v1/messages/{message_id}/reactions"
         payload = {"reaction_type": {"emoji_type": emoji}}
         headers = {
             "Authorization": f"Bearer {token}",
@@ -1237,7 +1244,7 @@ class FeishuAdapter(PlatformAdapter):
             return False
 
         url = (
-            f"{FEISHU_BASE}/im/v1/messages/{message_id}"
+            f"{self.base_url}/im/v1/messages/{message_id}"
             f"/reactions/{reaction_id}"
         )
         headers = {"Authorization": f"Bearer {token}"}
@@ -1370,7 +1377,7 @@ class FeishuAdapter(PlatformAdapter):
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json; charset=utf-8",
         }
-        url = f"{FEISHU_BASE}/im/v1/messages/{message_id}"
+        url = f"{self.base_url}/im/v1/messages/{message_id}"
 
         for attempt in range(EDIT_MAX_ATTEMPTS):
             outcome = "transient"

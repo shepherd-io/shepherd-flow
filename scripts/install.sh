@@ -1162,10 +1162,13 @@ except Exception:
   fi
 
   # ── G 出站可达性（只握手、不调用）────────────────────────────────────
-  # 目标 = **生效端点**（env > model.base_url > provider 内置端点，与运行期**同一个
-  # 解析函数**）⇒ 端口按 scheme 取（http 默认 80 / https 默认 443，显式端口优先）、
-  # http 不做 TLS 握手。只打印 host:port（路径可能暴露内网拓扑，不上屏）。
-  # 设计：docs/design/provider-endpoint.md D9。
+  # 目标 = **生效端点 / 生效域名**（与运行期**同一个解析函数**）：
+  #   · 模型端点：env > model.base_url > provider 内置端点
+  #   · 飞书域名：FEISHU_BASE_URL > 官方域名（docs/design/configuration.md §7.1）
+  # ⇒ 端口按 scheme 取（http 默认 80 / https 默认 443，显式端口优先）、http 不做
+  # TLS 握手。只打印 host:port（路径可能暴露内网拓扑，不上屏）。取值非法 ⇒ FAIL 并
+  # 点明原因 + 改法（**不**静默退回默认值：退回了就是「鉴权失败」那种难查的现象）。
+  # 设计：docs/design/provider-endpoint.md D9 / configuration.md §7.1。
   if [ -z "$py" ]; then
     doctor_warn "G 出站可达性" "无框架解释器 ⇒ 取不到目标端点（如模型端点 / 飞书域名，取不到）" ""
   else
@@ -1173,11 +1176,16 @@ except Exception:
     while IFS=$'\t' read -r gkind glabel gscheme gh gport gtls gstyle; do
       [ -n "$gkind" ] || continue
       g_lines=$((g_lines + 1))
-      if [ "$gkind" = "!" ]; then
-        doctor_fail "G 出站可达性" "模型端点配置有误：$glabel" \
-          "修正 SHEPHERD_BASE_URL / model.base_url（填**前缀**，如 http://127.0.0.1:8000/v1）"
-        continue
-      fi
+      case "$gkind" in
+        '!model')
+          doctor_fail "G 出站可达性" "模型端点配置有误：$glabel" \
+            "修正 SHEPHERD_BASE_URL / model.base_url（填**前缀**，如 http://127.0.0.1:8000/v1）"
+          continue ;;
+        '!feishu')
+          doctor_fail "G 出站可达性" "飞书域名配置有误：$glabel" \
+            "修正 FEISHU_BASE_URL（填 http(s)://<host>[/<path>] 前缀，留空 = 官方开放平台域名）"
+          continue ;;
+      esac
       gtarget="$gh:$gport"
       gsuffix=""
       [ -n "$gstyle" ] && gsuffix="（方言 $gstyle）"
@@ -1202,6 +1210,12 @@ import os, sys
 from urllib.parse import urlsplit
 
 from shepherd.config_loader import load_profile_config
+from shepherd.feishu import (
+    FEISHU_BASE,
+    FEISHU_BASE_ENV_VAR,
+    FeishuConfigError,
+    resolve_feishu_base,
+)
 from shepherd.providers.provider_dialect import (
     API_STYLE_ENV_VAR,
     BASE_URL_ENV_VAR,
@@ -1237,7 +1251,7 @@ profile, home = sys.argv[1], sys.argv[2]
 # 生效环境：进程环境 > profile.env > shared.env（systemd 的 EnvironmentFile= 即这两份）
 env = read_env(os.path.join(home, "shared.env"))
 env.update(read_env(os.path.join(home, "profiles", profile, "profile.env")))
-for key in (BASE_URL_ENV_VAR, API_STYLE_ENV_VAR):
+for key in (BASE_URL_ENV_VAR, API_STYLE_ENV_VAR, FEISHU_BASE_ENV_VAR):
     if os.environ.get(key):
         env[key] = os.environ[key]
 
@@ -1250,7 +1264,7 @@ raw = resolve_base_url(model, providers, env)
 if raw:
     base, err = normalize_base_url(raw)
     if err:
-        print("!\t" + err)
+        print("!model\t" + err)
     else:
         official = bool(provider_base) and base == normalize_base_url(provider_base)[0]
         label = "官方端点" if official else "自定义端点"
@@ -1263,14 +1277,19 @@ if raw:
         except Exception:
             style = "非法取值"
         print("t\t%s\t%s\t%s\t%s\t%s\t%s" % (label, scheme, parts.hostname or "", port, tls, style))
-from shepherd.feishu import FEISHU_BASE
-
-fs = urlsplit(FEISHU_BASE)
-fs_scheme = (fs.scheme or "https").lower()
-print("t\t飞书域名\t%s\t%s\t%s\t%s\t" % (
-    fs_scheme, fs.hostname or "", fs.port or (443 if fs_scheme == "https" else 80),
-    "1" if fs_scheme == "https" else "0",
-))
+try:
+    fs_base = resolve_feishu_base(env)
+except FeishuConfigError as exc:
+    print("!feishu\t" + str(exc).replace("\t", " "))
+else:
+    fs = urlsplit(fs_base)
+    fs_scheme = (fs.scheme or "https").lower()
+    print("t\t%s\t%s\t%s\t%s\t%s\t" % (
+        "官方域名" if fs_base == FEISHU_BASE else "自定义域名",
+        fs_scheme, fs.hostname or "",
+        fs.port or (443 if fs_scheme == "https" else 80),
+        "1" if fs_scheme == "https" else "0",
+    ))
 ' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || true)
     if [ "$g_lines" -eq 0 ]; then
       doctor_warn "G 出站可达性" "取不到目标端点（配置读不到）⇒ 跳过（取不到）" ""
@@ -3101,6 +3120,8 @@ stage_profile() {
         printf '# Shepherd 实例环境骨架 · per-profile env skeleton\n'
         printf '# 只列**键名**：值由部署侧注入（权限 600，不进仓库、不进日志）。\n\n'
         printf 'FEISHU_APP_ID=\nFEISHU_APP_SECRET=\n'
+        printf '\n# 飞书域名（留空 = 官方 open.feishu.cn；Lark 国际版填 https://open.larksuite.com/open-apis）\n'
+        printf '# FEISHU_BASE_URL=\n'
         printf '\n# 自定义模型端点（留空 = 用 provider 内置官方端点）\n'
         printf '# SHEPHERD_BASE_URL=http://127.0.0.1:8000/v1\n'
         printf '# 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）\n'

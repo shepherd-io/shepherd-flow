@@ -297,7 +297,7 @@ FULL_ENDPOINT_SUFFIXES: tuple[str, ...] = (
 _ANTHROPIC_HOSTS: frozenset[str] = frozenset({"api.anthropic.com"})
 
 
-def normalize_base_url(url: Any) -> tuple[str, str]:
+def normalize_base_url(url: Any, *, label: str = "模型端点") -> tuple[str, str]:
     """归一化并校验端点前缀 · Normalise & validate a base URL.
 
     返回 ``(规范化端点, 错误文案)``：通过时错误为空串，失败时端点为空串。
@@ -308,35 +308,39 @@ def normalize_base_url(url: Any) -> tuple[str, str]:
     - 去掉尾部 ``/``（客户端按 ``base_url + "/v1/messages"`` 拼接）
     - 以 ``/chat/completions``、``/v1/chat/completions``、``/v1/messages`` 结尾
       ⇒ 报错并点明「这里填**前缀**」
+
+    ``label`` 只影响错误文案里的称呼（默认「模型端点」）：飞书域名（``FEISHU_BASE_URL``）
+    复用同一套规则时传「飞书域名」，判据一份、称呼各说各的。**默认值逐字保持原样**
+    （既有文案与用例不受影响）。
     """
     raw = str(url or "").strip()
     if not raw:
-        return "", "模型端点为空白：请填 provider 前缀（如 http://127.0.0.1:8000/v1）"
+        return "", f"{label}为空白：请填 provider 前缀（如 http://127.0.0.1:8000/v1）"
     if any(ch.isspace() for ch in raw):
-        return "", f"模型端点里不能有空白字符：{raw!r}"
+        return "", f"{label}里不能有空白字符：{raw!r}"
     if "?" in raw or "#" in raw:
-        return "", f"模型端点只填前缀：不要带 query（?）或 fragment（#）（当前: {raw!r}）"
+        return "", f"{label}只填前缀：不要带 query（?）或 fragment（#）（当前: {raw!r}）"
     try:
         parsed = urlparse(raw)
         scheme = (parsed.scheme or "").lower()
         host = parsed.hostname or ""
         _ = parsed.port  # 非法端口在这里抛 ValueError
     except ValueError as exc:
-        return "", f"模型端点解析失败（{exc}）：{raw!r}"
+        return "", f"{label}解析失败（{exc}）：{raw!r}"
     if scheme not in ("http", "https"):
-        return "", f"模型端点必须以 http:// 或 https:// 开头（当前: {raw!r}）"
+        return "", f"{label}必须以 http:// 或 https:// 开头（当前: {raw!r}）"
     if not host:
-        return "", f"模型端点缺少主机名：{raw!r}"
+        return "", f"{label}缺少主机名：{raw!r}"
     if parsed.username is not None or parsed.password is not None:
-        return "", f"模型端点里不能内嵌凭据（user:pass@host）：{raw!r}"
+        return "", f"{label}里不能内嵌凭据（user:pass@host）：{raw!r}"
     path = (parsed.path or "").rstrip("/")
     lowered = path.lower()
     for suffix in FULL_ENDPOINT_SUFFIXES:
         if lowered.endswith(suffix):
             hint = path[: -len(suffix)] or "/v1"
             return "", (
-                f"模型端点以 {suffix} 结尾 —— 这里填**前缀**，不是完整端点："
-                f"去掉 {suffix}（应填 http://{parsed.netloc}{hint}）"
+                f"{label}以 {suffix} 结尾 —— 这里填**前缀**，不是完整端点："
+                f"去掉 {suffix}（应填 {scheme}://{parsed.netloc}{hint}）"
             )
     return f"{scheme}://{parsed.netloc}{path}", ""
 

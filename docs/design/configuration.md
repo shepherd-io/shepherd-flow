@@ -281,6 +281,40 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
 `pytest tests/test_install_doctor.py -q`（G 段按端点探）、
 `pytest tests/test_install_identity.py -q`（`profile.env` 占位与权限）。
 
+**飞书域名：`FEISHU_BASE_URL`（一键手册）**：飞书开放平台的**域名**也可能不是官方
+`open.feishu.cn` —— **Lark 国际版**是 `open.larksuite.com`，自建网关/反代又各自不同。
+域名属**实例配置**，与 API Key、模型端点**同构**：写进 `profile.env`（systemd
+`EnvironmentFile=` 加载），安装器只留**占位注释**（不写值），值由部署侧注入：
+
+```sh
+# 飞书域名（留空 = 官方 open.feishu.cn；Lark 国际版填 https://open.larksuite.com/open-apis）
+# FEISHU_BASE_URL=
+```
+
+- **`FEISHU_BASE_URL`** —— 飞书开放平台 API 的**前缀**（客户端自己拼
+  `/auth/v3/tenant_access_token/internal`、`/im/v1/messages`）。生效优先级：
+  `FEISHU_BASE_URL` > 官方域名（`src/shepherd/feishu.py` 的 `FEISHU_BASE`，留空时）。
+  **默认值逐字不变**：不设变量 ⇒ 仍打 `https://open.feishu.cn/open-apis`
+- **单一真源**：官方域名只在 `src/shepherd/feishu.py` 声明一次（`FEISHU_BASE`），
+  适配器、关停通知、doctor 一律**引用**它 —— 以前适配器里另有一份同值常量，
+  改一处漏一处的形态（`git grep -c 'open.feishu.cn' -- src` 必须为 1）
+- **格式校验与模型端点共用同一个函数**（`providers.provider_dialect.normalize_base_url`）：
+  只收 `http` / `https`、必须有主机名、禁 URL 内嵌凭据（`user:pass@host`）/ query（`?`）/
+  fragment（`#`）、去掉尾部 `/`
+- **非法取值 ⇒ 启动期硬失败**（`FeishuConfigError`，在网关构造适配器时抛出），
+  错误文案点明原因与改法。**不**静默退回官方域名：Lark 国际版实例退回 `open.feishu.cn`
+  的现象是「鉴权失败」（应用在这个平台上不存在），与真原因隔着一层，极难查
+- **`doctor` 的 `G 出站可达性`** 按**生效域名**探测（与运行时同一个解析函数，读
+  `process env > profile.env > shared.env`）：`https` 默认 443 / `http` 默认 80、
+  显式端口优先、`http` 不做 TLS 握手，输出标注「官方域名 / 自定义域名 `host:port`」
+  （只给 `host:port`，路径不上屏）；取值非法 ⇒ `[FAIL]` 并给修正命令
+- **一处已知边界**：`lark_oapi` 的 **WebSocket 长连接**域名（`Client(domain=…)`）不由
+  本键控制 —— 走 Lark 国际版时事件通道另需按 SDK 的 `LARK_DOMAIN` 接线（后续卡事项）
+
+验证：`pytest tests/test_feishu_base_url.py -q`（默认/覆盖/非法取值 + 单一真源）、
+`pytest tests/test_install_doctor.py -q`（G 段按域名探）、
+`pytest tests/test_install_identity.py -q`（`profile.env` 占位与权限）。
+
 **凭据门：值没填就不 enable**：装完检测 `shared.env` 里**该 profile 声明的键名**
 （`profile.yaml` 的 `model.api_key_env`，键名向框架问出来、不在 bash 里另抄）是否有值：
 
