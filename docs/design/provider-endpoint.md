@@ -193,6 +193,14 @@ bash scripts/install.sh --dry-run --admin --model <模型> --dir <落点>   # �
 - 运行时兜底：`LLM.from_merged_config` 在 `normalize_base_url` 成功后打同一份判据，
   同进程同 `(端点, 方言, 码)` 只打一次；**只记日志**，不改任何返回值或异常语义
   （执行体 / 网关不经 `profile validate`，日志是它们唯一的可见面）。
+- doctor 面（本轮回填）：`scripts/install.sh` 的 G 段内嵌 python 也调同一份
+  `endpoint_warnings`，每条打一行 `w <码> <文案>`，bash 侧渲染成
+  `[WARN] G 端点形态 — [<码>] <文案>` + 一句改法。**先形态、后可达性**（形态结论与
+  连通性无关，「TCP 通、路径错」正是原来漏掉的那类）；形态行**只告警**，不改退出码、
+  不新增 FAIL、不落任何文件。计数口径：**只有 `t` 行**算「取到了一条端点」，
+  `w` 行与 `!model` / `!feishu` 行都不算。
+  验证：`pytest tests/test_install_doctor.py -q -k "endpoint or shape or cannot_resolve"`
+  （正例三条 + 噪点检查两条 + 取不到端点一条）。
 - 验证：`pytest tests/test_endpoint_checks.py -q`（配置期 7 条 + 运行时 3 条）、
   `pytest tests/test_model_endpoint.py -q`（既有验收 1–8 保持全绿）。
 

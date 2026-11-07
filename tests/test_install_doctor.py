@@ -131,6 +131,7 @@ def _write_profile_yaml(
     *,
     role: str | None = None,
     api_key_env: str = "SHEPHERD_API_KEY",
+    provider: str = "deepseek",
     app_id_env: str = "FEISHU_APP_ID",
     name: str = "Demo Agent",
     platforms: list[str] | None = None,
@@ -145,7 +146,7 @@ def _write_profile_yaml(
     """
     cfg: dict = {
         "profile": {"id": profile, "name": name},
-        "model": {"provider": "deepseek", "default": "test-model", "api_key_env": api_key_env},
+        "model": {"provider": provider, "default": "test-model", "api_key_env": api_key_env},
         "deployment": {
             "gateway_mode": "standalone",
             "platforms": list(platforms) if platforms is not None else ["feishu"],
@@ -1920,3 +1921,122 @@ def test_doctor_env_endpoint_beats_model_base_url(tmp_path):
     assert "10.0.0.5:8000" in line, line
     assert "9000" not in _out(proc), _out(proc)
     assert "/dev/tcp/10.0.0.5/8000" in log.read_text()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# G 端点**形态**（`providers/endpoint_checks.py` 接进 doctor）
+#
+# 为什么必须接：改端点的人是**手工改 `profile.env`** 的，改完只会来跑 doctor。
+# 判据已在 config_validator（配置期）与 core/llm.py（运行时日志）上了，但 doctor
+# 原先只探 TCP ——「少个 /v1」与「明文 http 过公网」在它眼里都是 OK。
+#
+# 形态行（`w`）与可达性行（`t`）**分开**：
+#   · 形态 = 结论独立于连通性（先报形态、后报可达性）；
+#   · 计数口径 —— **只有 `t` 行**算「取到了一条端点」，`w` 不算。
+# ══════════════════════════════════════════════════════════════════════
+
+ENDPOINT_SHAPE = "G 端点形态"
+
+
+def _endpoint_world(
+    tmp_path: Path,
+    *,
+    base_url: str | None = None,
+    api_style: str | None = None,
+    provider: str = "deepseek",
+    feishu_base: str | None = None,
+    extra_env: dict | None = None,
+    probe: bool = True,
+) -> subprocess.CompletedProcess:
+    """造「他刚改完 ``profile.env`` 里的端点，来跑 doctor」的形态（隔离 HOME + 临时 home）。
+
+    端点写在 ``profile.env``（**用户真正会改的那个文件**），不是 profile.yaml ——
+    这正是原缺口所在。``probe=True`` 时用假 getent/timeout/openssl（记调用、不连网），
+    于是形态断言不被网络状况左右。
+    """
+    checkout = _checkout_with_venv(tmp_path)
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    if provider != "deepseek":
+        _write_profile_yaml(shepherd_home, "demo", role="platform-admin", provider=provider)
+
+    lines = [f"FEISHU_APP_ID={SENTINEL}", "FEISHU_APP_SECRET=dummy"]
+    if base_url is not None:
+        lines.append(f"SHEPHERD_BASE_URL={base_url}")
+    if api_style is not None:
+        lines.append(f"SHEPHERD_API_STYLE={api_style}")
+    if feishu_base is not None:
+        lines.append(f"FEISHU_BASE_URL={feishu_base}")
+    _write_env(shepherd_home / "profiles" / "demo" / "profile.env", lines)
+
+    env = _probe_bin(tmp_path, tmp_path / "probe.log") if probe else {}
+    env.update(extra_env or {})
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout,
+        "--unit-dir", unit_dir, home=home, extra_env=env,
+    )
+    return proc
+
+
+def test_doctor_reports_openai_chat_missing_version_segment(tmp_path):
+    """验收 1：``openai_chat`` 前缀缺版本段 ⇒ WARN，且**带出实际会请求的 URL**。
+
+    ``http://127.0.0.1:8000`` + ``openai_chat`` 会拼出 ``/chat/completions``（不是
+    ``/v1/chat/completions``）—— 这是「TCP 通、路径错」那一类死法，连通性检查看不见。
+    """
+    proc = _endpoint_world(
+        tmp_path, base_url="http://127.0.0.1:8000", api_style="openai_chat"
+    )
+    out = _out(proc)
+    line = _line(proc, ENDPOINT_SHAPE)
+    assert line.startswith("[WARN]"), line
+    assert "ENDPOINT_MAYBE_MISSING_VERSION" in line, line
+    assert "http://127.0.0.1:8000/chat/completions" in line, line
+    # 形态与可达性是两行：端点本身仍照探（不然只剩一条 WARN，用户以为没探）
+    assert _line(proc, "G 出站可达性").startswith(("[OK]", "[WARN]", "[FAIL]")), out
+
+
+def test_doctor_reports_plaintext_http_to_public_host(tmp_path):
+    """验收 2：``http://8.8.8.8:8000/v1`` ⇒ WARN 明文过公网，点名主机。"""
+    proc = _endpoint_world(tmp_path, base_url="http://8.8.8.8:8000/v1")
+    line = _line(proc, ENDPOINT_SHAPE)
+    assert line.startswith("[WARN]"), line
+    assert "SECURITY_RISK" in line, line
+    assert "明文" in line, line
+    assert "8.8.8.8" in line, line
+
+
+def test_doctor_silent_on_healthy_https_endpoint(tmp_path):
+    """验收 3（噪点检查）：正规 https 端点 ⇒ **没有**形态行。"""
+    proc = _endpoint_world(tmp_path, base_url="https://api.deepseek.com/anthropic")
+    out = _out(proc)
+    assert ENDPOINT_SHAPE not in out, out
+    assert _line(proc, "G 出站可达性")  # 可达性那行仍在（没被形态告警吞掉）
+
+
+def test_doctor_silent_on_private_http_with_version_segment(tmp_path):
+    """验收 4（噪点检查）：内网 http + 有版本段 ⇒ 无形态行（内网明文是合法部署形态）。"""
+    proc = _endpoint_world(
+        tmp_path, base_url="http://127.0.0.1:8000/v1", api_style="openai_chat"
+    )
+    out = _out(proc)
+    assert ENDPOINT_SHAPE not in out, out
+    assert "127.0.0.1:8000" in _line(proc, "G 出站可达性")
+
+
+def test_doctor_still_says_cannot_resolve_when_no_endpoint_at_all(tmp_path):
+    """验收 5：一条端点都取不到 ⇒ 仍是原来那条「取不到目标端点」WARN。
+
+    钉的是**计数口径**：`w`（形态）行与 `!model` / `!feishu`（配置有误）行都**不**
+    算「取到了端点」，只有 `t` 行算。这里造的是「模型端点解析不出（未知 provider）
+    + 飞书域名非法」⇒ 零 `t` 行，WARN 必须照旧出现（`w` 行不能把它顶掉）。
+    """
+    proc = _endpoint_world(
+        tmp_path,
+        base_url=None,
+        provider="ghost-provider",
+        feishu_base="not-a-url",
+        probe=False,
+    )
+    out = _out(proc)
+    assert "取不到目标端点" in out, out
+    assert ENDPOINT_SHAPE not in out, out

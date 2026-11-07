@@ -611,8 +611,8 @@ doctor_main() {
   local mig_dir="$INSTALL_DIR/src/shepherd/migrations" mig_count=0 sqltool=""
   local db="" val="" applied="" vout="" vrc="" h="" ws_ts="" log_recent=""
   local -a units=() dbs=() drift=()
-  # G 段（出站可达性）：一行一个目标端点
-  local g_lines=0 gkind="" glabel="" gscheme="" gh="" gport="" gtls="" gstyle=""
+  # G 段（出站可达性）：一行一个目标端点；`w` 行 = 端点**形态**告警（不是可达性结论）
+  local g_t_lines=0 gkind="" glabel="" gscheme="" gh="" gport="" gtls="" gstyle=""
   local gtarget="" gsuffix=""
 
   fixpy="$VENV_PY"
@@ -1339,11 +1339,17 @@ except Exception:
   if [ -z "$py" ]; then
     doctor_warn "G 出站可达性" "无框架解释器 ⇒ 取不到目标端点（如模型端点 / 飞书域名，取不到）" ""
   else
-    g_lines=0
+    g_t_lines=0
     while IFS=$'\t' read -r gkind glabel gscheme gh gport gtls gstyle; do
       [ -n "$gkind" ] || continue
-      g_lines=$((g_lines + 1))
       case "$gkind" in
+        'w')
+          # 端点**形态** → WARN（不是可达性结论）：判据与 config_validator、core/llm.py
+          # 同一份（providers/endpoint_checks.py）。字段序：w <码> <文案>，码进消息前缀、
+          # 文案进消息体（承重信息一条不丢）。
+          doctor_warn "G 端点形态" "[$glabel] $gscheme" \
+            "见 docs/design/provider-endpoint.md §十"
+          continue ;;
         '!model')
           doctor_fail "G 出站可达性" "模型端点配置有误：$glabel" \
             "修正 SHEPHERD_BASE_URL / model.base_url（填**前缀**，如 http://127.0.0.1:8000/v1）"
@@ -1353,6 +1359,10 @@ except Exception:
             "修正 FEISHU_BASE_URL（填 http(s)://<host>[/<path>] 前缀，留空 = 官方开放平台域名）"
           continue ;;
       esac
+      # 只有 `t` 行才算「取到了一条端点」（`w` 是形态告警，不是端点结论）
+      if [ "$gkind" = "t" ]; then
+        g_t_lines=$((g_t_lines + 1))
+      fi
       gtarget="$gh:$gport"
       gsuffix=""
       [ -n "$gstyle" ] && gsuffix="（方言 $gstyle）"
@@ -1383,6 +1393,7 @@ from shepherd.feishu import (
     FeishuConfigError,
     resolve_feishu_base,
 )
+from shepherd.providers.endpoint_checks import endpoint_warnings
 from shepherd.providers.provider_dialect import (
     API_STYLE_ENV_VAR,
     BASE_URL_ENV_VAR,
@@ -1443,6 +1454,11 @@ if raw:
             style = resolve_api_style(model, providers, base, env)
         except Exception:
             style = "非法取值"
+        # 端点**形态**（明文 http 过公网 / openai_chat 缺版本段 / Azure 形态）：
+        # 判据与 config_validator、core/llm.py 是**同一份**（providers/endpoint_checks.py）。
+        # 先形态、后可达性 —— 连通 != 路径对（验收见 docs/design/provider-endpoint.md §十 P2）。
+        for code, message in endpoint_warnings(base, style):
+            print("w\t%s\t%s" % (code, " ".join(str(message).split())))
         print("t\t%s\t%s\t%s\t%s\t%s\t%s" % (label, scheme, parts.hostname or "", port, tls, style))
 try:
     fs_base = resolve_feishu_base(env)
@@ -1458,7 +1474,7 @@ else:
         "1" if fs_scheme == "https" else "0",
     ))
 ' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || true)
-    if [ "$g_lines" -eq 0 ]; then
+    if [ "$g_t_lines" -eq 0 ]; then
       doctor_warn "G 出站可达性" "取不到目标端点（配置读不到）⇒ 跳过（取不到）" ""
     fi
   fi
