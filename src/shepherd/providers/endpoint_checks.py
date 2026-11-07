@@ -1,6 +1,6 @@
 """端点判据 — 校验器与运行时**共用**的一组纯函数 · Shared endpoint predicates.
 
-存在理由（设计 ``docs/design/provider-endpoint.md`` §十 P2-1 / P2-2 / P2-3）：
+存在理由（设计 ``docs/design/provider-endpoint.md`` §十 三条端点形态）：
 三条「静默失败」的判据原先或缺失、或只活在校验器里，导致
 
 - ``SHEPHERD_BASE_URL``（env，安装器向导走的就是这条）绕过明文 http 告警；
@@ -14,7 +14,7 @@
 
 本模块**只做纯函数**：不读 ``os.environ``、不打日志、不抛异常。
 
-Design: docs/design/provider-endpoint.md（§十 P2-1 / P2-2 / P2-3）
+Design: docs/design/provider-endpoint.md（§十 三条端点形态）
 """
 
 from __future__ import annotations

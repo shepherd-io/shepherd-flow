@@ -146,7 +146,7 @@ bash scripts/install.sh --dry-run --admin --model <模型> --dir <落点>   # �
 
 设计里说得对、但**实现边界比文档窄**的两处，记在这里，免得下次照着上文以为已经覆盖：
 
-### P1 · 执行体读不到 `profile.env`（已修：启动器补载）
+### 执行体读不到 `profile.env`（已修：启动器补载）
 
 - **现象**：按 D1 把 `SHEPHERD_BASE_URL` 写进实例环境文件 `profile.env` 后，**网关**按自定义端点
   跑，而框架 SOUL **执行体**（`deploy/systemd/shepherd-body-launch`）仍打到官方端点 —— 同一个
@@ -161,26 +161,26 @@ bash scripts/install.sh --dry-run --admin --model <模型> --dir <落点>   # �
   文件不存在则安静跳过。
 - **验证**：`pytest tests/test_body_env_profile.py -q`。
 
-### P2 · 端点形态三处「静默失败」（本轮回填：已收敛）
+### 端点形态三处「静默失败」（本轮回填：已收敛）
 
 判据收敛到单一模块 `src/shepherd/providers/endpoint_checks.py`
 （`is_private_host` / `endpoint_warnings`）：校验器（配置期）与运行时（`core/llm.py`
 兜底）各调**同一份**，不留下两处会各自漂移的实现。
 
-- **P2-2 · env 端点绕过明文告警（已收敛）** —— 原先 `config_validator._check_model_endpoint`
+- **env 端点绕过明文告警（已收敛）** —— 原先 `config_validator._check_model_endpoint`
   只看 `profile.yaml` 的 `model.base_url`，于是安装器写进 `profile.env` 的
   `SHEPHERD_BASE_URL` **完全绕过** D6 的明文告警 —— 而向导用户走的正是 env 这条。
   现在判的是**生效端点**（`resolve_base_url`：env > yaml > providers），报错路径跟着来源走
   （env ⇒ `SHEPHERD_BASE_URL`，yaml ⇒ `model.base_url`），env 来源的格式错误同样报
   `FORMAT_INVALID`（仍是 `error`，`profile validate` 会拦住）。
-- **P2-1 · `openai_chat` 前缀缺版本段（已收敛）** —— 代码只拼 `/chat/completions`、
+- **`openai_chat` 前缀缺版本段（已收敛）** —— 代码只拼 `/chat/completions`、
   **不补** `/v1`；`base_url=http://host:8000` 会拼出 `/chat/completions`（多数自建
   OpenAI 兼容服务 404），而运行时与 doctor 都不吭声（doctor 只探 `host:port`，连通 ≠ 路径对）。
   现在「方言 = `openai_chat` 且路径最后一段不匹配 `^v[0-9]`」⇒ **warning**，文案直接带
   **实际会请求的完整 URL**（`<base>/chat/completions`）—— 那是唯一能让人一眼判断对错的信息。
   `v1` / `v1beta1` / `/openai/v1` 都算有版本段。误报面：少数服务端确实挂在
   `<path>/chat/completions` 的形态 —— 文案里写明「可忽略」，且 warning 不阻断。
-- **P2-3 · Azure 形态（本轮回填：明确不支持）** —— `*.openai.azure.com`（或带
+- **Azure 形态（本轮回填：明确不支持）** —— `*.openai.azure.com`（或带
   `?api-version=`）⇒ **error**。Azure 需要 `api-version` 拼接与 `api-key` 头，而内核按
   `base + 路径`拼接且用 `Bearer` 鉴权，**属独立方言**；要支持就得新造一套 provider 方言，
   不在本轮范围。`normalize_base_url` 的「不要带 query」对**通用 query 逐字保留**，命中

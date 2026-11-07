@@ -113,7 +113,7 @@ def _check_model_endpoint(
     config: dict,
     environ: Mapping[str, str] | None = None,
 ) -> list[ValidationError]:
-    """**生效端点**的格式校验（D5）+ 三条形态判据（P2-1 / P2-2 / P2-3）。
+    """**生效端点**的格式校验（D5）+ 三条形态判据（明文 http / 缺版本段 / Azure）。
 
     判的是生效端点而不是 ``model.base_url`` —— 安装器向导把端点写进
     ``profile.env`` 的 ``SHEPHERD_BASE_URL``（env 优先级最高），只看 YAML 会让

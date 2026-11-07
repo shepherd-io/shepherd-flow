@@ -336,7 +336,7 @@ def normalize_base_url(url: Any, *, label: str = "模型端点") -> tuple[str, s
     if "?" in raw or "#" in raw:
         # 带 query / fragment 一律是用法错误（端点填的是**前缀**），但 Azure 形态
         # 的错因不同：`?api-version=` 正是 Azure 的必需参数，说明「不是填错了，
-        # 是内核不支持这种方言」（设计 §十 P2-3）。文案换一句，判据不变。
+        # 是内核不支持这种方言」（设计 §十 Azure 形态）。文案换一句，判据不变。
         if looks_like_azure(raw):
             return "", azure_unsupported_message(_azure_label(raw))
         return "", f"{label}只填前缀：不要带 query（?）或 fragment（#）（当前: {raw!r}）"
