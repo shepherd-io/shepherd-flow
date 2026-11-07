@@ -81,8 +81,6 @@ FRAMEWORK_DEFAULT_NAME="牧羊人"
 # 打印的「可重试命令」/ 执行 / doctor 修复提示都从 `flute_install_url()` 取，不另抄字面量。
 # 可覆盖是为两仓各自上线：未上线期间 / 内网 / 测试都要能打桩（`file://…/stub.sh`）。
 FLUTE_INSTALL_URL_DEFAULT="https://shepherd-flow.io/flute/install.sh"
-#: 提问的默认答案 = N（明确同意才装）
-FLUTE_QUESTION_DEFAULT="N"
 
 # 自取工具链的 pin · Toolchain pins —— 单一真源：uv 版本 / URL / SHA256 与 Python 的 pin
 # 只在这里出现一次（第二份真相 = 换版本时漏改一处）。放**默认值段**而非工具链段：doctor
@@ -108,6 +106,7 @@ ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
     extensions)    EXTENSIONS_ONLY=1; shift; EXT_ARGS=("$@"); break ;;
+    optional)      OPTIONAL_ONLY=1; shift ;;
     doctor)        DOCTOR=1; shift ;;
     bundle)        BUNDLE_PROBE=1; shift ;;
     flute)         FLUTE_ONLY=1; shift ;;
@@ -125,6 +124,7 @@ while [ $# -gt 0 ]; do
     --skip-profile) SKIP_PROFILE=1; shift ;;
     --with-flute)  FLUTE_MODE=yes; FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
     --skip-flute)  FLUTE_MODE=no;  FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
+    --optional)    OPTIONAL_SELECTION="${2:-}"; OPTIONAL_GIVEN=1; shift 2 ;;
     --no-enable)   ENABLE=0; shift ;;
     --no-link)     LINK=0; shift ;;
     --allow-foreign-home) ALLOW_FOREIGN_HOME=1; shift ;;
@@ -273,7 +273,7 @@ identity_landing_guard() {
 # 子命令（doctor / flute / link）不走这里（平行入口、不落安装树）：以前靠「分派块在
 # 守卫之前」保证，重排后分派块被推到后方 ⇒ 这里与 `wizard_wanted()` 都**显式**排除。
 if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
-   && [ "$BUNDLE_PROBE" -eq 0 ] && [ "$EXTENSIONS_ONLY" -eq 0 ]; then
+   && [ "$BUNDLE_PROBE" -eq 0 ] && [ "$EXTENSIONS_ONLY" -eq 0 ] && [ "${OPTIONAL_ONLY:-0}" -eq 0 ]; then
   identity_landing_guard || exit $?
 fi
 
@@ -294,7 +294,7 @@ wizard_wanted() {
   # 流程无关。以前靠「分派块在向导之前」保证；重排后分派块在向导之后 ⇒ 必须显式排除，
   # 否则 `doctor` 会先被问一句「安装目录」再跑自检（= 行为变更）。
   [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] && [ "$BUNDLE_PROBE" -eq 0 ] \
-    && [ "$EXTENSIONS_ONLY" -eq 0 ] \
+    && [ "$EXTENSIONS_ONLY" -eq 0 ] && [ "${OPTIONAL_ONLY:-0}" -eq 0 ] \
     && [ "$SKIP_PROFILE" -eq 0 ] && [ "$ADMIN" -eq 0 ] && [ -z "$PROFILE" ]
 }
 
@@ -1438,13 +1438,9 @@ flute_retry_command() {
   printf 'curl -fsSL "%s" | bash' "$(flute_install_url)"
 }
 
-# 「明确同意」才装（默认 N）—— 只认 y / yes / 是（大小写不敏感）。
-flute_answer_is_yes() {
-  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
-    y | yes | 是) return 0 ;;
-  esac
-  return 1
-}
+# 收尾那一步（**不属九阶段** —— 可选组件不改变安装成败）见后段「可选组件 · 多选菜单」：
+# 旧的单问 `flute_offer` 已由 `optional_offer`（牧笛 / Web 壳 / Game 垂类一次多选）取代，
+# 委派实现 `flute_delegate` 与可重试命令 `flute_retry_command` 一字未动。
 
 # 委派：执行**牧笛仓自己的引导件**。恒返回 0 —— 失败隔离的落点就在这一句：
 # 牧笛装不成只影响它自己的输出与提示，**不改**调用方的退出码。
@@ -1473,45 +1469,6 @@ flute_delegate() {
   return 0
 }
 
-# 收尾之后的一问（**不属九阶段** —— 可选组件不改变安装成败）。
-# 三条输入通道按优先级：开关直答 > 调用方显式给的 fd 3（= 向导那条可测试的缝）>
-# 真终端；都没有 ⇒ 不提问、不阻塞、不失败，只打印一行指引。
-flute_offer() {
-  printf '\n▶ 可选组件 · 牧笛（A2A 消息总线）\n'
-  if [ -n "$FLUTE_MODE" ]; then
-    printf '   ℹ️  已由开关决定（%s）\n' \
-      "$([ "$FLUTE_MODE" = yes ] && printf -- '--with-flute' || printf -- '--skip-flute')"
-  elif fd3_open; then
-    if flute_answer_is_yes "$(ask '   是否安装牧笛（A2A 消息总线）？y/N' "$FLUTE_QUESTION_DEFAULT")"; then
-      FLUTE_MODE=yes
-    else
-      FLUTE_MODE=no
-    fi
-  elif [ "$DRY_RUN" -eq 1 ]; then
-    # dry-run 只印计划：不当场问人（「不落盘」的承诺里不该混进一次交互）
-    printf '   ℹ️  [dry-run] 将询问是否安装牧笛（默认 %s；非交互时不提问、只给指引）: %s\n' \
-      "$FLUTE_QUESTION_DEFAULT" "$(flute_retry_command)"
-    return 0
-  elif has_terminal; then
-    exec 3</dev/tty
-    if flute_answer_is_yes "$(ask '   是否安装牧笛（A2A 消息总线）？y/N' "$FLUTE_QUESTION_DEFAULT")"; then
-      FLUTE_MODE=yes
-    else
-      FLUTE_MODE=no
-    fi
-  else
-    # 非交互（CI / 容器）：跳过提问，只给一行指引 —— 不阻塞、不失败
-    printf '   ℹ️  非交互（无可读输入）⇒ 不提问；需要时自行安装:\n'
-    printf '        %s\n' "$(flute_retry_command)"
-    return 0
-  fi
-  if [ "$FLUTE_MODE" = yes ]; then
-    flute_delegate
-  else
-    printf '   已跳过（框架不含牧笛；需要时: %s）\n' "$(flute_retry_command)"
-  fi
-  return 0
-}
 
 # ══ CLI 入口 · CLI entry（`~/.local/bin/shepherd`）═════════════════════════
 # 设计见脚本头「CLI 入口」段。三条纪律（幂等 / 不接管用户文件 / PATH 只提示不改 rc）
@@ -2438,6 +2395,425 @@ extensions_main() {
   "$py" -m shepherd.deploy.extensions "${args[@]}"
 }
 
+# ══ 可选组件 · 多选菜单（牧笛 / Web 壳 / Game 垂类）════════════════════════
+# 位置：收尾（第 9 阶段之后），与旧的牧笛一问**同位置**。为什么不前移到 service
+# 之前：网关 unit 里的 `WEB_UI_DIR` / `SHEPHERD_VERTICAL` **没有消费者**（gateway/
+# run_feishu.py 不起 HTTP 服务、也不 import WebAdapter）；真正读它们的是**独立的**
+# `shepherd-web.service`（plugins/platforms/web/server.py）。前移没有收益，只会白改
+# 一个不生效的文件。设计依据：docs/design/configuration.md §7.3。
+#
+# 五条纪律（与旧牧笛一问同源，「不成两套逻辑」）：
+#   · 输入通道只有一条 —— fd 3（`curl … | bash` 时 stdin 就是脚本本身）；
+#     不做方向键 / raw tty 的复选框：那会同时破坏可测试性与非交互降级。
+#   · 非交互（无 fd 3 且无 /dev/tty）⇒ 不提问、不阻塞、不失败，只给三条可复制命令。
+#   · 失败隔离：任何组件装不成都**不改**安装器退出码（组件不是安装成败项）。
+#   · 成功判定**不看 rc**：牧笛委派恒 0、扩展的 unchanged 也是 0 ⇒ 装完必须**回读**。
+#   · 不自动改用户的 `shepherd-web.service`：缺变量只给一行修法。
+
+#: 显式选择（`--optional` / `SHEPHERD_OPTIONAL`）与「给过」这件事分开记：
+#: 后者决定要不要问人（给了开关就不该再问）。变量在文件早段就被赋值，
+#: 这里只补环境变量来源与默认值（`set -u` 下必须先有定义）。
+OPTIONAL_SELECTION="${OPTIONAL_SELECTION:-${SHEPHERD_OPTIONAL:-}}"
+[ -n "$OPTIONAL_SELECTION" ] && OPTIONAL_GIVEN=1
+: "${OPTIONAL_GIVEN:=0}"
+: "${OPTIONAL_ONLY:=0}"
+#: 牧笛这一次委派的结果（`flute_delegate` 恒 0 ⇒ 只能看它自己的失败行；不猜）
+OPT_FLUTE_RESULT="yes"
+
+# 显示名（菜单 / 计划 / 汇总同一份口径）
+optional_name() {  # <id>
+  case "$1" in
+    flute) printf '牧笛' ;;
+    web)   printf 'Web 壳' ;;
+    game)  printf 'Game 垂类' ;;
+    *)     printf '%s' "$1" ;;
+  esac
+}
+
+# 一句话描述（菜单专用）
+optional_describe() {  # <id>
+  case "$1" in
+    flute) printf 'A2A 消息总线 · 智能体之间的消息通道' ;;
+    web)   printf 'Web 界面：会话 / 对话 / 面板槽' ;;
+    game)  printf '右栏可玩网页游戏（依赖 Web 壳）' ;;
+  esac
+}
+
+# 已装判据 = **目录存在**（扩展是内核的资产，内核只看得到目录；账本只是记录）。
+# 牧笛的状态在它自己的账本里 ⇒ 不猜（返回 1，菜单里显示成「见其自身安装账本」）。
+optional_installed() {  # <id>
+  case "$1" in
+    web|game) [ -d "$SHEPHERD_HOME/extensions/$1" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# 回读信息：`<yes|no>\t<版本>\t<commit>`（一次调用读契约 + 账本；读不到就留空，不编造）
+optional_probe() {  # <id>
+  local py=""
+  case "$1" in web|game) ;; *) return 0 ;; esac
+  py="$(extensions_python 2>/dev/null)" || return 0
+  "$py" - "$SHEPHERD_HOME" "$1" <<'PY' 2>/dev/null
+import json, os, sys
+
+home, name = sys.argv[1], sys.argv[2]
+folder = "shell.json" if name == "web" else "vertical.yaml"
+target = os.path.join(home, "extensions", name)
+contract = os.path.join(target, folder)
+version = ""
+if os.path.isfile(contract):
+    try:
+        with open(contract, encoding="utf-8") as fh:
+            raw = fh.read()
+        if folder.endswith(".json"):
+            version = str((json.loads(raw) or {}).get("version") or "")
+        else:
+            for line in raw.splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() == "version" and value.strip():
+                    version = value.strip().strip("\"'")
+                    break
+    except Exception:
+        version = ""
+commit = ""
+try:
+    with open(os.path.join(home, "extensions.json"), encoding="utf-8") as fh:
+        for item in (json.load(fh) or {}).get("extensions") or []:
+            if item.get("name") == name:
+                commit = str(item.get("commit") or "")
+                break
+except Exception:
+    commit = ""
+print("%s\t%s\t%s" % ("yes" if os.path.isdir(target) else "no", version, commit))
+PY
+}
+
+# 当前状态的一格（菜单用）
+optional_state_label() {  # <id>
+  local info="" ver=""
+  case "$1" in
+    flute) printf '见其自身安装账本'; return 0 ;;
+  esac
+  if ! optional_installed "$1"; then printf '未装'; return 0; fi
+  info="$(optional_probe "$1")"
+  ver="$(printf '%s' "$info" | awk -F'\t' 'NR == 1 { print $2 }')"
+  printf '已装%s' "${ver:+ $ver}"
+}
+
+# 菜单（一次多选，而不是三次追问）
+optional_menu() {
+  printf '▶ 可选组件 · 牧笛 · Web 壳 · Game 垂类（可多选，回车 = 都不装）\n'
+  printf '   1) 牧笛 Flute    %s\n' "$(optional_describe flute)"
+  printf '   2) Web 壳        %s\n' "$(optional_describe web)"
+  printf '   3) Game 垂类     %s\n' "$(optional_describe game)"
+  printf '   当前状态：Web 壳 %s · Game %s · 牧笛 见其自身安装账本\n' \
+    "$(optional_state_label web)" "$(optional_state_label game)"
+}
+
+# 纯字符串 → id 列表（按声明顺序）；非法 ⇒ 2（**不猜、不静默取前缀**）。
+# 规则：空 = 都不装；a/all/全部 = 全装；0/n/no/否/none = 都不装；
+#       y/yes/是 = 只装牧笛（兼容旧答案）；1,3 / "1 3" / 1、3 = 集合；名字（flute/web/game）也认。
+optional_parse_selection() {
+  local raw="" tok="" ids="" out="" x=""
+  raw="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  raw="$(printf '%s' "$raw" | sed 's/[,，、]/ /g' | tr -s '[:space:]' ' ')"
+  raw="${raw# }"; raw="${raw% }"
+  case "$raw" in
+    "")             return 0 ;;
+    a|all|全部)     printf 'flute web game'; return 0 ;;
+    0|n|no|否|none) return 0 ;;
+    y|yes|是)       printf 'flute'; return 0 ;;
+  esac
+  for tok in $raw; do
+    case "$tok" in
+      1|flute) ids="$ids flute" ;;
+      2|web)   ids="$ids web" ;;
+      3|game)  ids="$ids game" ;;
+      *) return 2 ;;
+    esac
+  done
+  for x in flute web game; do
+    case " $ids " in *" $x "*) out="$out$x " ;; esac
+  done
+  printf '%s' "${out% }"
+}
+
+# 依赖补全：Game 垂类的 `ui.mode: shell` ⇒ 面板挂在 Web 壳里，没有壳就没有地方安放。
+# 选了 game 而没选 web ⇒ 自动补 web 并**明说**（不静默、也不拒绝）。
+# 输出最终 id 列表（声明顺序 = 执行顺序：flute → web → game）；提示走 stderr
+# （本函数的 stdout 是 id 列表，调用方要原样捕获）。
+optional_resolve_deps() {
+  local ids=" ${1:-} " out="" x=""
+  case "$ids" in
+    *" game "*) case "$ids" in
+      *" web "*) ;;
+      *) ids="$ids web "
+         printf '   ℹ️  Game 依赖 Web 壳，已自动一并安装\n' >&2 ;;
+    esac ;;
+  esac
+  for x in flute web game; do
+    case "$ids" in *" $x "*) out="$out$x " ;; esac
+  done
+  printf '%s' "${out% }"
+}
+
+# 计划文案：`牧笛 → Web 壳 → Game 垂类`（dry-run 与真装同一份口径）
+optional_plan_text() {  # <id list>
+  local id="" out=""
+  for id in ${1:-}; do
+    if [ -n "$out" ]; then out="$out → "; fi
+    out="$out$(optional_name "$id")"
+  done
+  printf '%s' "$out"
+}
+
+# 来源 / 版本（默认私有 SSH —— 与框架本身同一条前提：目标机要有读权限）
+optional_source() {  # <id>
+  case "$1" in
+    web)  printf '%s' "${SHEPHERD_EXT_SRC_WEB:-git@github.com:shepherd-io/shepherd-web.git}" ;;
+    game) printf '%s' "${SHEPHERD_EXT_SRC_GAME:-git@github.com:shepherd-io/shepherd-game.git}" ;;
+  esac
+}
+
+optional_ref() {  # <id>（空 = 跟随默认分支）
+  case "$1" in
+    web)  printf '%s' "${SHEPHERD_EXT_REF_WEB:-}" ;;
+    game) printf '%s' "${SHEPHERD_EXT_REF_GAME:-}" ;;
+  esac
+}
+
+# 一句可复制的重试命令（失败行 / 已跳过行 / 非交互指引**同源**）
+optional_retry_command() {  # <id> [rc]
+  local id="$1" rc="${2:-0}" src="" ref="" cmd=""
+  case "$id" in
+    flute) flute_retry_command ;;
+    web|game)
+      src="$(optional_source "$id")"
+      ref="$(optional_ref "$id")"
+      cmd="bash $SCRIPT_REPO/scripts/install.sh extensions install $id --from $src"
+      if [ -n "$ref" ]; then cmd="$cmd --ref $ref"; fi
+      # rc=3 = 版本冲突：重试必须显式 --force（默认拒绝覆盖是刻意的）
+      if [ "$rc" = "3" ]; then cmd="$cmd --force"; fi
+      printf '%s' "$cmd"
+      ;;
+  esac
+}
+
+# 装一个组件。**失败隔离**：调用方只看 rc，不看这里怎么失败。
+optional_run_one() {  # <id>
+  local id="$1" src="" ref="" fout=""
+  case "$id" in
+    flute)
+      # 直接调既有委派（URL 单一真源 / 恒 0 / 可重试命令**一字不动**）。
+      # 输出原样转给用户；同时按它**自己那条失败行**记下这一趟的成败 ——
+      # 委派恒 0，rc 判不了，但汇总里的 ✅ 不能替它撒谎。
+      fout="$(flute_delegate 2>&1)"
+      [ -n "$fout" ] && printf '%s\n' "$fout"
+      case "$fout" in
+        *"牧笛未装成"*) OPT_FLUTE_RESULT=no ;;
+        *)             OPT_FLUTE_RESULT=yes ;;
+      esac
+      return 0
+      ;;
+    web|game)
+      src="$(optional_source "$id")"
+      ref="$(optional_ref "$id")"
+      if [ "$DRY_RUN" -eq 1 ]; then
+        # dry-run 只印计划：**不调** extensions_main —— 它会给 URL 来源建临时目录，
+        # 那已经算落盘（「不落盘」的承诺里不该混进一个 mkdtemp）。
+        printf '        ℹ️  [dry-run] 将安装 %s（来源 %s%s）\n' \
+          "$(optional_name "$id")" "$src" "${ref:+ · ref $ref}"
+        return 0
+      fi
+      # extensions_main 自己解析 `EXT_ARGS`，并把 DRY_RUN **透传**下去（不再手拼 --dry-run）
+      EXT_ARGS=(install "$id" --from "$src")
+      if [ -n "$ref" ]; then EXT_ARGS+=(--ref "$ref"); fi
+      extensions_main
+      return $?
+      ;;
+  esac
+  return 2
+}
+
+# 回读校验（rc = 0 **不算**成功）：目录在 + 契约文件存在且非空。
+# 牧笛不在这里判（委派给自己的引导件，状态在它自己的账本里 —— 不猜）。
+optional_verify() {  # <id> → 0 = 通过
+  local id="$1" contract=""
+  case "$id" in
+    flute) return 0 ;;
+    web)   contract=shell.json ;;
+    game)  contract=vertical.yaml ;;
+    *)     return 1 ;;
+  esac
+  [ -d "$SHEPHERD_HOME/extensions/$id" ] || return 1
+  [ -s "$SHEPHERD_HOME/extensions/$id/$contract" ] || return 1
+  return 0
+}
+
+# 装完文件的「最后一公里」：消费者是**网页服务**，不是网关。
+# 只 try-restart **已存在**的单元（未运行则不启动）；不生成、不改用户的 unit。
+optional_restart_web() {
+  local unit="${UNIT_DIR:-$HOME/.config/systemd/user}/shepherd-web.service" rc=0
+  if [ ! -f "$unit" ]; then
+    printf '   ℹ️  Web 壳已就位，但本机没有 shepherd-web.service —— 浏览器端不会出现。部署见 deploy/README.md §3\n'
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '   ℹ️  [dry-run] 将重启网页服务: systemctl --user try-restart shepherd-web.service\n'
+    return 0
+  fi
+  systemctl --user try-restart shepherd-web.service >/dev/null 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '   ⚠️  网页服务重启失败（exit %s）—— 手动跑一行: systemctl --user try-restart shepherd-web.service\n' "$rc"
+  else
+    printf '   ✅ 网页服务已重启（shepherd-web.service）—— 新装的壳 / 垂类已加载\n'
+  fi
+  # 装了垂类但网页服务没挂它 ⇒ 只给一行修法（**绝不**自动改用户的 unit）
+  if optional_installed game && ! grep -q 'SHEPHERD_VERTICAL=' "$unit" 2>/dev/null; then
+    printf '   ℹ️  垂类已装，但 shepherd-web.service 没挂载它；在 unit 里加一行后重跑上面那条重启命令:\n'
+    printf '        Environment=SHEPHERD_VERTICAL=%s\n' "$SHEPHERD_HOME/extensions/game"
+  fi
+  return 0
+}
+
+# 稍后再装的一句命令（非交互 / 非法输入两次都指到它）
+optional_switch_hint() {
+  printf 'bash %s/scripts/install.sh optional --optional all' "$SCRIPT_REPO"
+}
+
+# 用法错误：同一个决定不能有两个来源（`--optional` 与 flute 两开关），以及
+# `--optional` 的值必须认得。调用点在 main() 的第一步与非交互的身份收口之前
+# ⇒ **任何落盘之前**（用法错误一个目录 / 文件都不产生）。
+optional_check_flags() {
+  if [ "$OPTIONAL_GIVEN" -eq 1 ] && [ "$FLUTE_FLAGS" -gt 0 ]; then
+    printf '⛔ --optional 与 --with-flute / --skip-flute 不能同时使用（它们是对同一个问题「装哪些可选组件」的两种来源）\n' >&2
+    printf '   用法错误（exit 2）。\n' >&2
+    exit 2
+  fi
+  if [ "$OPTIONAL_GIVEN" -eq 1 ]; then
+    if ! optional_parse_selection "$OPTIONAL_SELECTION" >/dev/null; then
+      printf '⛔ --optional 的值不认识：%s（可用 flute,web,game / 1,2,3 / all / none）\n' \
+        "$OPTIONAL_SELECTION" >&2
+      printf '   用法错误（exit 2）。\n' >&2
+      exit 2
+    fi
+  fi
+}
+
+# 入口：显式选择 → 直接执行；有输入通道 → 一次菜单；都没有 → 只给命令。
+optional_offer() {
+  local ids="" raw="" attempt=0 id="" total=0 i=0 rc=0 summary="" sep="" web_ok=0
+  local info="" ver="" commit=""
+  optional_check_flags
+
+  if [ "$OPTIONAL_GIVEN" -eq 1 ] || [ -n "$FLUTE_MODE" ]; then
+    # ── ① 显式选择（开关 / 环境变量）⇒ **不提问**，直接执行 ──
+    printf '\n▶ 可选组件 · 牧笛 · Web 壳 · Game 垂类\n'
+    if [ "$OPTIONAL_GIVEN" -eq 1 ]; then
+      printf '   ℹ️  已由开关决定（--optional %s）\n' "${OPTIONAL_SELECTION:-none}"
+      # 值已在 optional_check_flags 里收口（用法错误零落盘）⇒ 这里只取值
+      ids="$(optional_parse_selection "$OPTIONAL_SELECTION")" || ids=""
+    else
+      printf '   ℹ️  已由开关决定（%s）\n' \
+        "$([ "$FLUTE_MODE" = yes ] && printf -- '--with-flute' || printf -- '--skip-flute')"
+      if [ "$FLUTE_MODE" = yes ]; then ids="flute"; fi
+    fi
+  elif fd3_open || has_terminal; then
+    # ── ② 交互：一次菜单（复用同一条 fd 3 通道；绝不读 stdin）──
+    fd3_open || exec 3</dev/tty
+    printf '\n'
+    optional_menu
+    while :; do
+      raw="$(ask '   选择 [1-3，逗号分隔，如 1,3；a = 全部；? = 重看]' '')"
+      case "$raw" in
+        '?'|'？') optional_menu; continue ;;
+      esac
+      if ids="$(optional_parse_selection "$raw")"; then break; fi
+      attempt=$((attempt + 1))
+      if [ "$attempt" -ge 3 ]; then
+        printf '   ⚠️  输入仍不合法（%s）⇒ 按「都不装」继续；稍后可: %s\n' \
+          "$raw" "$(optional_switch_hint)"
+        ids=""
+        break
+      fi
+      printf '   ⚠️  输入不合法：%s（1-3 的集合 / 逗号分隔 / a = 全部 / 回车 = 都不装）\n' "$raw"
+    done
+  else
+    # ── ③ 非交互（CI / 容器）：不提问、不阻塞、不失败，只给三条可复制命令 ──
+    printf '\n▶ 可选组件 · 牧笛 · Web 壳 · Game 垂类（可多选，回车 = 都不装）\n'
+    printf '   ℹ️  非交互（无可读输入）⇒ 不提问；需要时自行安装:\n'
+    printf '        %s\n' "$(optional_retry_command flute)"
+    printf '        %s\n' "$(optional_retry_command web)"
+    printf '        %s\n' "$(optional_retry_command game)"
+    return 0
+  fi
+
+  # ── 依赖补全 + 计划 ──
+  if [ -n "$ids" ]; then ids="$(optional_resolve_deps "$ids")"; fi
+  if [ -z "$ids" ]; then
+    for id in flute web game; do
+      printf '   ⏭ %s 已跳过（需要时: %s）\n' "$(optional_name "$id")" "$(optional_retry_command "$id")"
+    done
+    printf '\n▶ 可选组件结果\n   都没装（框架不含可选组件）\n   网页端：本次未装壳 ⇒ 无需重启\n'
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '   ℹ️  [dry-run] 将安装 %s\n' "$(optional_plan_text "$ids")"
+  else
+    printf '   ▶ 安装顺序：%s\n' "$(optional_plan_text "$ids")"
+  fi
+
+  # ── 顺序执行：声明顺序 = 执行顺序；单个失败不影响其它，也不影响退出码 ──
+  for id in $ids; do total=$((total + 1)); done
+  for id in $ids; do
+    i=$((i + 1))
+    printf '   [%s/%s] %s\n' "$i" "$total" "$(optional_name "$id")"
+    rc=0
+    optional_run_one "$id" || rc=$?
+    if [ "$DRY_RUN" -eq 1 ]; then
+      summary="${summary}${sep}$(optional_name "$id")（dry-run）"; sep=" · "
+      continue
+    fi
+    if [ "$id" = flute ]; then
+      # 委派恒 0 ⇒ 成败取它自己那条失败行（不看 rc，也不替它说「装成」）
+      if [ "$OPT_FLUTE_RESULT" = no ]; then
+        summary="${summary}${sep}⚠️ 牧笛 未装（引导件失败，命令见上）"; sep=" · "
+      else
+        summary="${summary}${sep}✅ 牧笛（已委派，状态见其自身账本）"; sep=" · "
+      fi
+      continue
+    fi
+    if optional_verify "$id"; then
+      info="$(optional_probe "$id")"
+      ver="$(printf '%s' "$info" | awk -F'\t' 'NR == 1 { print $2 }')"
+      commit="$(printf '%s' "$info" | awk -F'\t' 'NR == 1 { print $3 }')"
+      summary="${summary}${sep}✅ $(optional_name "$id")${ver:+ $ver}"; sep=" · "
+      if [ -n "$commit" ]; then
+        printf '        ✅ 回读通过：commit=%s\n' "${commit:0:12}"
+      fi
+      case "$id" in web|game) web_ok=1 ;; esac
+    else
+      summary="${summary}${sep}⚠️ $(optional_name "$id") 未装（exit ${rc}）"; sep=" · "
+      printf '        ⚠️  %s 未装（exit %s）\n' "$(optional_name "$id")" "$rc"
+      printf '        重试: %s\n' "$(optional_retry_command "$id" "$rc")"
+    fi
+  done
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '   ℹ️  [dry-run] 未执行、未落盘（去掉 --dry-run 即真装）\n'
+    return 0
+  fi
+
+  printf '\n▶ 可选组件结果\n   %s\n' "$summary"
+  if [ "$web_ok" -eq 1 ]; then
+    optional_restart_web
+  else
+    printf '   网页端：本次未装壳 ⇒ 无需重启\n'
+  fi
+  return 0
+}
+
 # ══ 子命令分派 · Subcommand dispatch ═══════════════════════════════════════
 # 三条平行入口（doctor / flute / link）在**定义之后**才执行 —— 重排后它们被推到
 # 向导段之后（那里才有位置放「问目录」）。守卫与 `wizard_wanted()` 各自显式排除它们。
@@ -2445,6 +2821,14 @@ extensions_main() {
 # 子命令 extensions —— 实例扩展的装 / 列 / 卸（不落安装树，也不进向导）。
 if [ "$EXTENSIONS_ONLY" -eq 1 ]; then
   extensions_main
+  exit $?
+fi
+
+# 子命令 optional —— 可选组件的**单独入口**（`bash <检出>/scripts/install.sh optional --optional all`）。
+# 与收尾那条路径**同一份实现**（同一份菜单 / 同一份依赖补全 / 同一份失败隔离）：
+# 「装完再装」「失败重试」与测试都用它。恒 exit 0（组件失败不改退出码）。
+if [ "$OPTIONAL_ONLY" -eq 1 ]; then
+  optional_offer
   exit $?
 fi
 
@@ -2554,6 +2938,9 @@ require_model() {
 # 非交互路径（接不上输入流 / 身份已显式声明）⇒ 两问不适用：就地收口。
 # 交互路径（WIZARD_PENDING=1）这两条在晚期走 —— 见 main 主流程 config 之后。
 if [ "$WIZARD_PENDING" -eq 0 ]; then
+  # 用法错误优先于身份收口：`--optional` 与 flute 两开关同时给 ⇒ exit 2（**零落盘**）。
+  # （交互路径由 main() 的第一步收口 —— 两条路都在任何阶段之前。）
+  optional_check_flags
   resolve_identity_defaults || exit $?
   require_model || exit $?
 fi
@@ -3580,6 +3967,8 @@ stage_complete() {
 
 # ── 主流程 ────────────────────────────────────────────────────────────
 main() {
+  # 用法错误（`--optional` 与 flute 两开关同时给）必须在**任何落盘之前**收口。
+  optional_check_flags
   printf '🐑 Shepherd 一键安装 · profile=%s · dir=%s · unit-dir=%s%s\n' \
     "${PROFILE:-—}" "$INSTALL_DIR" "$UNIT_DIR" "$([ "$DRY_RUN" -eq 1 ] && printf ' · DRY-RUN')"
 
@@ -3601,8 +3990,9 @@ main() {
   step "7/9 service";        stage_service        || return 1
   step "8/9 verify";         stage_verify         || return 1
   step "9/9 complete";       stage_complete       || return 1
-  # 九阶段之外：可选组件（牧笛）的一问 + 委派 —— 失败隔离，不改变安装结果与退出码。
-  flute_offer
+  # 九阶段之外：可选组件（牧笛 / Web 壳 / Game 垂类）一次多选 + 顺序安装 ——
+  # 失败隔离，不改变安装结果与退出码。
+  optional_offer
 }
 
 rc=0
@@ -3654,6 +4044,7 @@ exit 0
 #   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
 #   bash scripts/install.sh bundle [--bundle <产物>]                       # 探查内置运行时产物
 #   bash scripts/install.sh link [--dir <落点>]                            # 单独建 CLI 入口软链（重跑/测试）
+#   bash scripts/install.sh optional [--optional <list>] [--dry-run]       # 单独装可选组件（装完再装 / 重试）
 #
 # 选项
 #   --dir DIR         安装目录（检出落点；默认 $HOME/.shepherd/shepherd-flow）
@@ -3673,8 +4064,13 @@ exit 0
 #                     同时它是「框架默认身份」的开关（见下）。与 --skip-profile
 #                     互斥（不建身份就无处声明角色）⇒ exit 2。
 #   --skip-profile    只装框架，不建身份（同时跳过 service 阶段）
-#   --skip-flute      装完**不**问、不装牧笛（= 在向导里答「否」，也是非交互的默认行为）
-#   --with-flute      装完**委派**牧笛安装（= 在向导里答「是」）；与 --skip-flute 互斥（exit 2）
+#   --skip-flute      装完**不**问、只装框架（= 对「可选组件」一问答「都不装」的牧笛部分；
+#                     也是非交互的默认行为）
+#   --with-flute      装完**委派**牧笛安装（= 只装牧笛、不装 Web 壳 / Game 垂类）；
+#                     与 --skip-flute 互斥（exit 2）
+#   --optional LIST   装完直接装可选组件，**不问人**：LIST ∈ flute,web,game（逗号分隔）、
+#                     all、none（等价 SHEPHERD_OPTIONAL）。与 --with-flute / --skip-flute
+#                     互斥（exit 2，零落盘）。例：--optional web,game
 #   --no-link         跳过 CLI 入口建链（~/.local/bin/shepherd → <落点>/.venv/bin/shepherd）
 #   --allow-foreign-home
 #                     放行「身份与落点」守卫：`$HOME` 与登录 home 不一致时**静默**继续
@@ -3742,20 +4138,34 @@ exit 0
 #     空 ⇒ 单元照落盘但**不 enable**（否则网关缺 key 反复退避重启），并打印启用命令；
 #     非空 ⇒ 照常 enable；显式 `--no-enable` 仍保留为覆盖开关。
 #
-# 可选组件 · 牧笛（A2A 消息总线）· Optional component: Flute
-#   框架**不内置**牧笛：服务端在**另一个仓库**（`shepherd-io/shepherd-flute`），本安装器
-#   对它的全部动作 = **委派** —— `curl -fsSL "$SHEPHERD_FLUTE_INSTALL_URL" | bash`。
-#   这里不实现它的安装逻辑、也不解析它的参数（否则就是第二份真相）。
-#     · 问：九阶段跑完（收尾）之后问一句「是否安装牧笛？」，**默认 N**（明确同意才装）；
-#       走**同一条 fd 3 通道**（见上「零参数范式」），不新造输入通道。
-#       `--with-flute` / `--skip-flute` = 对同一问的直答（与向导作答**等价**，同一个
-#       开关变量，不是两套逻辑）。
-#     · 非交互（无 /dev/tty 且没有显式给的 fd 3）⇒ **不提问、不阻塞、不失败**：打印
-#       一行含安装命令的指引后继续（退出码与不问时逐字相同）。
-#     · **失败隔离**（硬要求）：牧笛装不成**不得**让框架安装失败 —— 退避退出码与输出
-#       独立，并给出**一句可重试的命令**。
-#     · 单独委派入口：`bash <检出>/scripts/install.sh flute`（与收尾那条路径同一份
-#       实现）—— 「装完再装」「失败重试」与测试都用它；恒 exit 0。
+# 可选组件 · 多选菜单（牧笛 / Web 壳 / Game 垂类）
+#   九阶段跑完之后问**一次**（不是三次追问），读的是同一条 fd 3：
+#     ▶ 可选组件 · 牧笛 · Web 壳 · Game 垂类（可多选，回车 = 都不装）
+#       1) 牧笛 Flute    A2A 消息总线 · 智能体之间的消息通道
+#       2) Web 壳        Web 界面：会话 / 对话 / 面板槽
+#       3) Game 垂类     右栏可玩网页游戏（依赖 Web 壳）
+#   答案解析（纯字符串逻辑，用例钉住）：
+#     空 = 都不装 · a/all/全部 = 全装 · 0/n/no/否/none = 都不装 ·
+#     y/yes/是 = 只装牧笛（兼容旧答案）· 1,3 / 1 3 / 1、3 = 集合 ·
+#     ? = 重印菜单（不消耗重试）· 非法 ⇒ 提示后重问，最多 3 次；仍非法 ⇒ 都不装（exit 0）。
+#   Game 依赖 Web 壳（垂类的 ui.mode: shell ⇒ 面板挂在壳里）：只选 Game 会自动补 Web
+#   并**明说**「Game 依赖 Web 壳，已自动一并安装」。
+#   顺序固定 flute → web → game；单个组件失败只影响它自己（⚠️ + 一行可复制重试命令），
+#   **不改**安装器退出码。
+#   非交互（无 fd 3 且无 /dev/tty）⇒ 不提问、不阻塞、不失败，只打印三条可复制命令。
+#   --dry-run ⇒ 只打印计划（「将安装 牧笛 → Web 壳 → Game 垂类」），不执行、不落盘。
+#   成功判定**不看 rc**（牧笛委派恒 0、扩展的 unchanged 也是 0）：装完回读
+#   `$SHEPHERD_HOME/extensions/<name>` + 契约文件（shell.json / vertical.yaml），
+#   版本与 commit 从 extensions.json 取（用落点解释器读账本，不 grep 目录猜）。
+#   网页端 · shepherd-web.service
+#     Web 壳 / 垂类由**独立的** `shepherd-web.service` 消费（网关进程不起 HTTP 服务，
+#     unit 里的 WEB_UI_DIR / SHEPHERD_VERTICAL 没有消费者）⇒ 装完只做：
+#     单元存在 ⇒ `systemctl --user try-restart shepherd-web.service`（未运行则不启动），
+#     不存在 ⇒ 告知「壳已就位，但本机没有 shepherd-web.service —— 浏览器端不会出现」
+#     并指向 deploy/README.md §3。**不生成**、也**不自动改**用户的 unit；
+#     装了垂类但 unit 缺 SHEPHERD_VERTICAL ⇒ 只给一行修法。
+#   单独入口：`bash <检出>/scripts/install.sh optional [--optional …]`
+#     （与收尾那条路径同一份实现 —— 装完再装 / 失败重试 / 测试都用它；恒 exit 0）。
 #
 # CLI 入口 · CLI entry（`~/.local/bin/shepherd`）
 #   为什么要有这一段：牧笛有全局 `flute`、Hermes 有 `hermes`，而框架的 CLI 只躺在
@@ -3835,6 +4245,11 @@ exit 0
 #   SHEPHERD_VERSION          shepherd 版本（拼 bundle 文件名；给不出则不试「发布地址」这一级）
 #   SHEPHERD_FLUTE_INSTALL_URL 牧笛引导件地址（默认见 FLUTE_INSTALL_URL_DEFAULT）；
 #                             可给本地路径 / file:// ⇒ 测试与内网打桩
+#   SHEPHERD_OPTIONAL         可选组件清单（等价 --optional：flute,web,game / all / none）
+#   SHEPHERD_EXT_SRC_WEB      Web 壳来源（默认 git@github.com:shepherd-io/shepherd-web.git）
+#   SHEPHERD_EXT_SRC_GAME     Game 垂类来源（默认 git@github.com:shepherd-io/shepherd-game.git）
+#   SHEPHERD_EXT_REF_WEB / SHEPHERD_EXT_REF_GAME
+#                             可选：钉到某提交 / tag（默认跟随默认分支；发布版建议钉版本）
 #
 # 退出码: 0 = 成功（doctor：无 FAIL）; 1 = 安装失败 / doctor 有 FAIL;
 #         2 = 用法/环境错误（含非交互缺 --model、向导输入非法 ——

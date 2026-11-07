@@ -437,17 +437,24 @@ def _clone_to_temp(url: str, ref: str, workdir: str) -> Path:
     """
     tmp = Path(tempfile.mkdtemp(prefix=".shepherd-ext-src-", dir=workdir))
     src = tmp / "src"
+    # 私有仓 + https 地址时，git 会**停在终端里**问用户名 / 密码 —— 安装器看起来像卡死。
+    # 这里一律置为「不交互、立刻失败」：失败走隔离路径，给出可重试命令与来源覆盖变量。
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/true"}
     proc = subprocess.run(
         ["git", "clone", "--quiet", url, str(src)],
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=git_env,
     )
     if proc.returncode != 0:
         shutil.rmtree(tmp, ignore_errors=True)
         raise ExtensionUsageError(
-            f"取不到来源：git clone {url} 失败（{proc.stderr.strip()[:400]}）"
+            f"取不到来源：git clone {url} 失败（{proc.stderr.strip()[:400]}）；"
+            "若是私有仓，通常是本机**无读权限 / 需要 deploy key** —— "
+            "安装器不会在终端等待输入（已设 GIT_TERMINAL_PROMPT=0）。"
+            "改用有权限的地址或覆盖来源变量（如 SHEPHERD_EXT_SRC_WEB）后重试"
         )
     if ref:
         checkout = subprocess.run(
