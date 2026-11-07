@@ -49,13 +49,31 @@ cd ~/shepherd-flow
 
 ## 3. 起服务
 
+**先看清这一步的前提**：壳与垂类是**可选组件**，用 `bash <检出>/scripts/install.sh --optional web,game`
+装进 `$SHEPHERD_HOME/extensions/web` / `$SHEPHERD_HOME/extensions/game`。**安装器只复制扩展文件，
+不生成网页服务单元**（它只会对**已存在**的 `shepherd-web.service` 做一次 `try-restart`）—— 浏览器端
+要真的出现，必须由部署者按本节手工起这个单元：
+
 ```bash
-cp deploy/shepherd-web.service ~/.config/systemd/user/
+# 单元落点固定是用户级 systemd 的 unit 目录（要重定向安装器识别的那一份也放这里）
+cp deploy/shepherd-web.service ~/.config/systemd/user/shepherd-web.service
 # 按需修改文件里的 SHEPHERD_PROFILE / WEB_PUBLIC_ORIGIN / 端口
 systemctl --user daemon-reload
 systemctl --user enable --now shepherd-web.service
 systemctl --user status shepherd-web.service --no-pager
 ```
+
+装过可选组件时，单元里这两行要与扩展的实际落点对上（**网页服务才是它们的消费者**，写进网关单元
+没有用）：
+
+```ini
+Environment=WEB_UI_DIR=%h/.shepherd/extensions/web
+Environment=SHEPHERD_VERTICAL=%h/.shepherd/extensions/game
+```
+
+对不上不会崩，只会**静默回落**（壳回落到包内自带的那份、垂类不加载）—— 所以装完跑一次
+`bash scripts/install.sh doctor`：`D7 网页端` / `D7 网页壳` / `D7 网页垂类` 会把「服务没部署 /
+没启用 / 没指向」逐条报出来（只 WARN，**不会**替你改 unit）。
 
 健康检查：`curl -s http://127.0.0.1:8801/healthz`
 

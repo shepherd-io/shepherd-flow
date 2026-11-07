@@ -48,7 +48,27 @@ python -m shepherd.locales check   # 中英双语同步校验
 npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重预检（改动 src/ 时跑）
 ```
 
-**常驻实例**（一台新机器）用仓库自带的九阶段安装器 `scripts/install.sh`：入口、参数与「装完三步」见 [README.md](README.md) 的「一键安装（服务器 / 常驻实例）」一节。**牧笛（A2A）不在该安装器内** —— 跑完收尾时会问一句「是否安装牧笛（A2A 消息总线）？y/N」（默认 N，`--with-flute` / `--skip-flute` 可直答）；要 A2A 见下节「牧笛（A2A 消息总线）」。
+**常驻实例**（一台新机器）用仓库自带的九阶段安装器 `scripts/install.sh`：入口、参数与「装完三步」见 [README.md](README.md) 的「一键安装（服务器 / 常驻实例）」一节。**牧笛（A2A）/ Web 壳 / Game 垂类都是可选组件，不在主安装流程内** —— 收尾时会问**一次多选菜单**（可多选，默认「都不装」；`--optional flute,web,game` 可直答），详见下节「可选组件」；牧笛的 A2A 细节见「牧笛（A2A 消息总线）」。
+
+## 可选组件（`--optional`）：牧笛 / Web 壳 / Game 垂类
+
+主安装流程只保证框架本身能起来。三个组件在**收尾之后**问一次多选菜单（默认都不装，明确选了才装）：
+
+```bash
+# 一条命令装全部（不问人）
+bash scripts/install.sh --optional flute,web,game        # 也可 all / none
+
+# 装完再补 / 装失败重试（与收尾那一问同一份实现，恒不改框架安装结果）
+bash <检出>/scripts/install.sh optional --optional web,game
+```
+
+- **怎么答**：`1,3` / `1 3`（集合）、`a`（全部）、回车（都不装）、`?`（重看）；旧答案 `y` 仍按「只装牧笛」兼容
+- **非交互**（CI / 容器 / 无终端）：不提问、不阻塞、不失败，只打印三条可复制命令
+- **顺序与时序**：恒为 `flute → web → game`；选 `game` 会**自动补 `web`**（垂类要壳才看得见），并明说补了什么
+- **来源可覆盖**：`SHEPHERD_EXT_SRC_WEB` / `SHEPHERD_EXT_SRC_GAME`（内网镜像 / 本地目录 / 指定 commit）
+- **失败隔离**：单个组件装不成**不改**安装器退出码 —— 只标该行 + 给一条可复制的重试命令
+- **网页端还要一步**：壳 / 垂类的消费者是**独立的** `shepherd-web.service`（网关进程不起 HTTP 服务，unit 里的 `WEB_UI_DIR` / `SHEPHERD_VERTICAL` 对它没有意义）。安装器只对**已存在**的该单元做 `try-restart`，不存在就明说「未部署」—— 部署见 [deploy/README.md](deploy/README.md) §3
+- **自检**：`doctor` 的 `D7 网页端` / `D7 网页壳` / `D7 网页垂类` 报「网页服务在不在 / 启用没启用 / 指向对不对」；可选组件一律**只 WARN 不 FAIL**
 
 ## 牧笛（A2A 消息总线）· Flute
 

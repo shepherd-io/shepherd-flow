@@ -272,6 +272,20 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
 | `http://10.0.0.5:8080/anthropic` | `anthropic` | 自建 Anthropic 兼容网关（路径含 `/anthropic`） |
 | 任意第三方转发（路径不含 `/anthropic`） | `openai_chat` | 中转多为 OpenAI 兼容；实为 Messages ⇒ 显式设 `SHEPHERD_API_STYLE=anthropic` |
 
+**两种方言的前缀对照（同一个 `base_url`，拼出来的请求路径不同）**：`base_url` 是**前缀**，
+版本段由谁补取决于方言 —— 这是「照 Anthropic 的经验填 OpenAI 端点」最容易踩的一格：
+
+- `anthropic` —— **代码补版本段**：`base` 不以 `/v1` 结尾 ⇒ 拼 `/v1/messages`；以 `/v1`
+  结尾 ⇒ 只拼 `/messages`（否则 `/v1/v1/messages`，必然 404）。于是
+  `https://api.deepseek.com/anthropic`（官方）与 `http://127.0.0.1:8000/v1`（自建）都成立。
+- `openai_chat` —— **前缀必须自带版本段**：代码只拼 `/chat/completions`，**不再补 `/v1`**。
+  `http://127.0.0.1:8000/v1` ⇒ `/v1/chat/completions`（对）；
+  漏掉版本段（`http://127.0.0.1:8000`）⇒ 拼出 `/chat/completions`，
+  多数自建 OpenAI 兼容服务在这一路径上直接 404。
+  即：**填 `openai_chat` 时把 `/v1`（或 `/api/v3` 这类等价版本段）写进 `base_url`。**
+
+验证：`pytest tests/test_model_endpoint.py -q`（两种方言的路径拼接都在用例里钉死）。
+
 `doctor` 的 `G 出站可达性` 按**生效端点**探测（与运行时**同一个解析函数**，不靠约定）：
 `http` 默认 80 / `https` 默认 443 / **显式端口优先**，`http` 不做 TLS 握手，输出标注
 「官方端点 / 自定义端点 `host:port`」；`profile.env` / `shared.env` 里写的值会被读到
@@ -417,9 +431,13 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 框架**不内置**牧笛：服务端在另一个仓库（`shepherd-io/shepherd-flute`），本仓只带**客户端侧**（适配器 + 技能）。因此本仓对它的全部动作是**委派 + 报告**：
 
 1. **默认不启用** —— 新建 Profile 的平台默认只有主通道（内置默认 `deployment.platforms` 不含 `flute`）；要接牧笛得**显式**把它加进 `deployment.platforms`。理由：开箱即「未连接」是噪音，而「不可发现的缺失」才有害 —— 显式声明让两者都成立（默认安静、想用时一眼可查）。`deployment.flute.endpoint` 缺省时取**插件清单**的默认端点（运行期口径，见下）。
-2. **安装 = 委派** —— `scripts/install.sh` 九阶段收尾**之后**问一句「是否安装牧笛？」，**默认 N**（明确同意才装），走与零参数向导**同一条输入通道**（fd 3，见 §十）；答「是」只执行**牧笛仓自己的引导件**（`curl -fsSL "$SHEPHERD_FLUTE_INSTALL_URL" | bash`）—— 框架不实现它的安装逻辑、也不解析它的参数（第二个真相 = 两仓将来漂移）。`--with-flute` / `--skip-flute` 是对同一问的直答（与向导作答等价，同一个开关变量）。非交互（CI / 容器 / 无 `/dev/tty`）⇒ **不提问、不阻塞、不失败**，只打印一行含安装命令的指引；`bash <检出>/scripts/install.sh flute` 是同一个委派的单独入口（装完再装 / 失败重试）。
-3. **失败隔离** —— 牧笛装不成**不得**让框架安装失败：两边的退出码与输出各自独立，并给出**一句可重试的命令**。
-4. **报告不升级** —— `doctor` 只在 `C5 牧笛` 一条上如实报三态（未部署 / 端点不通 / 可达），**永不 FAIL**（§7.5 的分级：不影响主通道 ⇒ 不阻断）。端点按**运行期同一口径**解析 —— 让插件清单的默认端点参与，免得把「有默认端点」误报成「未部署」。
+2. **安装 = 委派 / 复制 + 回读** —— `scripts/install.sh` 九阶段收尾**之后**问**一次多选菜单**（牧笛 / Web 壳 / Game 垂类，**默认「都不装」**），走与零参数向导**同一条输入通道**（fd 3，见 §十）：空 / 「否」= 都不装、`a` = 全部、`1,3` / `1 3` = 集合、`?` = 重看、旧答案 `y` = 只装牧笛（兼容）；非法输入重问 3 次后按「都不装」收口且**不改**安装器退出码。`--optional <list|all|none>` / `SHEPHERD_OPTIONAL` 是同一问的直答（与 `--with-flute` / `--skip-flute` **互斥**：同时给 ⇒ `exit 2`、零落盘）。三条组件的安装语义各不相同：
+   - **牧笛** —— 只执行**牧笛仓自己的引导件**（`curl -fsSL "$SHEPHERD_FLUTE_INSTALL_URL" | bash`）：框架不实现它的安装逻辑、也不解析它的参数（第二个真相 = 两仓将来漂移）。
+   - **Web 壳 / Game 垂类** —— 走本仓的 `extensions install`（判据见 §7.4）：校验契约 → 复制进 `$SHEPHERD_HOME/extensions/<name>` → 记账 `extensions.json`。来源默认 `git@github.com:shepherd-io/shepherd-web.git` / `…/shepherd-game.git`，可用 `SHEPHERD_EXT_SRC_WEB` / `SHEPHERD_EXT_SRC_GAME` 覆盖（内网镜像 / 本地目录）。装 **Game 会自动补 Web**（垂类要壳才看得见），顺序恒为 `flute → web → game`。
+   - **成功判定不看退出码而是回读**：牧笛委派恒 0（取它自己那条失败行），扩展则回读 `extensions/<name>` + 契约文件；单组件失败只标该行 + 给可复制的重试命令，**不改**安装器退出码。
+   - **生效还要一步**：壳 / 垂类的消费者是**独立的** `shepherd-web.service`（网关进程不起 HTTP）。安装器只对**已存在**的该单元做 `try-restart`，不存在则明说「未部署，见 `deploy/README.md` §3」—— **不生成、不改写**用户的 unit。
+3. **失败隔离** —— 可选组件装不成**不得**让框架安装失败：两边的退出码与输出各自独立，并给出**一句可重试的命令**（`bash <检出>/scripts/install.sh optional --optional <id>`）。
+4. **报告不升级** —— `doctor` 只如实报，**永不 FAIL**（§7.5 的分级：不影响主通道 ⇒ 不阻断）：牧笛在 `C5 牧笛` 一条上报三态（未部署 / 端点不通 / 可达）；网页端在 `D7 网页端` / `D7 网页壳` / `D7 网页垂类` 上报「服务在不在 / 启用没启用 / 指向对不对」（§7.4）。端点按**运行期同一口径**解析 —— 让插件清单的默认端点参与，免得把「有默认端点」误报成「未部署」。
 
 ### 7.4 路径钉死：`HOME` 与数据目录必须成对声明
 
@@ -438,6 +456,8 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 
 - `shepherd-flow/` — **内核快照**：会话、工具、网关、网页通道。有自己的进程与数据。升级内核 = **整体替换**这个目录。
 - `extensions/<name>/` — **扩展**：壳（`shell.json` + 静态资源）与垂类（`vertical.yaml` + 面板 / 技能）。**没有自己的进程、也没有自己的库**，由内核加载，生命周期绑内核。
+
+  唯一例外是**消费它的那个进程**：网页端由**独立的** `shepherd-web.service` 起 HTTP 服务并加载壳 / 垂类（网关进程不起 HTTP 服务、也不 import `WebAdapter`，见 §7.3）。扩展代码本身仍无生命周期（删目录即失效），但「装完什么时候生效」取决于这个单元是否在、是否 enable —— 所以它必须被 `doctor` 看见（`D7 网页端`）。
 - `tools/` — **解释器与包缓存**（Python / uv / uv-cache），由安装器落盘（见 [bundled-runtime.md](bundled-runtime.md)）；不是给人手放的目录。
 
 三条边界：
@@ -450,7 +470,11 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 
 服务单元与扩展的**唯一连接点**是环境变量：生成单元时，`extensions/web` 存在且未显式给 `WEB_UI_DIR` ⇒ 写 `WEB_UI_DIR=$SHEPHERD_HOME/extensions/web`；`extensions/game` 存在且未显式给 `SHEPHERD_VERTICAL` ⇒ 写同源默认值。**显式值永远优先**（开发时想挂工作区里的那份，只改环境变量、不改代码），生成后打印实际写入的路径便于核对。
 
+**这里的「服务单元」指网页服务（`shepherd-web.service`），不是网关单元。** 网关进程不起 HTTP 服务、也不 import `WebAdapter`，所以写进**网关单元**的 `WEB_UI_DIR` / `SHEPHERD_VERTICAL` 目前**没有消费者** —— 改了不会生效，且「网关单元里有这两个变量」更不能当成「网页端已接好」。判「浏览器端看不看得到」只能看网页服务那个单元（`doctor` 的 `D7 网页端`），这也是本卡（可选组件上线）后的接线口径。
+
 `doctor` 的 `D6 部署路径` 按同一口径反向检查：unit 的 `ExecStart` / `WorkingDirectory`，以及上述两个扩展变量，只要有一个落在 `$SHEPHERD_HOME` 之外 ⇒ **WARN**（不是 FAIL —— 迁移期的实例确实还在跑开发检出，不挡主通道），并给出一条可直接复制的重渲染 unit / 装扩展命令。理由就是本节的三条边界：「开发检出既是源码又是生产运行时」正是要消灭的形态。
+
+`doctor` 的 `D7 网页端` 补上另一半（**接线**，同样只 WARN）：装了 `extensions/web` 却没有 `shepherd-web.service`、网页服务未 enable、`WEB_UI_DIR` 为空或指向不存在的目录、装了 `extensions/game` 但 unit 缺 `SHEPHERD_VERTICAL` —— 每种都给一行改法，**绝不改写用户的 unit**。什么都没装 ⇒ OK「未部署（可选组件）」。同一身份下的「网关单元 + 网页端单元」**不算双连**（`D1` 按 `ExecStart` 里有没有 `plugins.platforms.web.runner` 分流：网页端只装配 `WebAdapter`，不连飞书）。
 
 ### 7.5 启动自检
 

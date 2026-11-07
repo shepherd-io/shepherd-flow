@@ -5,6 +5,11 @@
 **不放** ``shepherd-flow/`` 里面：升内核会整体替换 ``shepherd-flow/``，混在一起就会出现
 「升内核把壳升没了」。
 
+注意「没有自己的进程」不等于「装完立即生效」：壳 / 垂类的消费者是**独立的**
+``shepherd-web.service``（网关进程不起 HTTP 服务，也不 import ``WebAdapter``）。本模块只负责
+落盘与记账（``extensions/<name>`` + ``extensions.json``），**不生成、不改写**该单元 —— 接线
+是否正确由 ``doctor`` 的 ``D7`` 判（见 docs/design/configuration.md §7.4）。
+
 这两份声明就是全部契约（``api_version`` 是唯一的硬约定）::
 
     shell.json      # 壳（web）：{"api_version": N, "name": …, "version": …}

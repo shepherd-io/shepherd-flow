@@ -957,16 +957,34 @@ load_profile_config(sys.argv[1], sys.argv[2])
 
   # ── D 服务 ──────────────────────────────────────────────────────────
   while IFS= read -r f; do [ -n "$f" ] && units+=("$f"); done < <(doctor_units_for_profile)
-  if [ "${#units[@]}" -eq 0 ]; then
-    doctor_fail "D1 单元" "未找到身份 $PROFILE 的单元（$UNIT_DIR 下无声明 SHEPHERD_PROFILE=$PROFILE 的 .service）" \
+  # 「同一身份的多个单元 = 双连风险」只对**跑网关的**单元成立。可选组件上线后，同一个
+  # 身份下合法地存在第二个单元：`shepherd-web.service` 跑的是网页通道
+  # （`-m shepherd.plugins.platforms.web.runner`，只装配 WebAdapter、不连飞书）。
+  # 按 **ExecStart 的内容**分流（不按文件名判：文件名恰恰可能是被检查的对象），把网页端
+  # 单元从双连判据里摘出去 —— 否则「照 deploy/README §3 起了网页端」会被判成双连 FAIL，
+  # 恰好把 D7 要报的缺口盖住（同一个身份下两个进程，一个连飞书、一个起 HTTP）。
+  local -a gw_units=() web_units=()
+  for f in ${units[@]+"${units[@]}"}; do
+    if doctor_unit_key "$f" ExecStart 2>/dev/null | grep -q 'plugins\.platforms\.web\.runner'; then
+      web_units+=("$f")
+    else
+      gw_units+=("$f")
+    fi
+  done
+  if [ "${#gw_units[@]}" -eq 0 ]; then
+    doctor_fail "D1 单元" "未找到身份 $PROFILE 的网关单元（$UNIT_DIR 下无声明 SHEPHERD_PROFILE=$PROFILE 的 .service，或其中只有网页端单元）" \
       "bash scripts/install.sh --profile $PROFILE --model <模型>"
-  elif [ "${#units[@]}" -gt 1 ]; then
-    doctor_fail "D1 单元" "同一身份有多个单元（双连风险）: $(printf '%s ' "${units[@]##*/}")" \
+  elif [ "${#gw_units[@]}" -gt 1 ]; then
+    doctor_fail "D1 单元" "同一身份有多个网关单元（双连风险）: $(printf '%s ' "${gw_units[@]##*/}")" \
       "只保留一个：systemctl --user disable --now <多余的那个>"
   else
-    unit="${units[0]}"
+    unit="${gw_units[0]}"
     actual_name="${unit##*/}"
-    doctor_ok "D1 单元" "$actual_name"
+    if [ "${#web_units[@]}" -gt 0 ]; then
+      doctor_ok "D1 单元" "$actual_name（另有网页端单元 $(printf '%s ' "${web_units[@]##*/}")—— 跑网页通道，不计入双连判据）"
+    else
+      doctor_ok "D1 单元" "$actual_name"
+    fi
   fi
 
   if [ -n "$unit" ]; then
@@ -1090,6 +1108,79 @@ load_profile_config(sys.argv[1], sys.argv[2])
       done
     elif [ -n "$d6_web" ] || [ -n "$d6_vert" ]; then
       doctor_ok "D6 扩展变量" "$(printf '%s ' ${d6_web:+"WEB_UI_DIR=$d6_web"} ${d6_vert:+"SHEPHERD_VERTICAL=$d6_vert"})都在实例目录内"
+    fi
+  fi
+
+  # D7 · 网页端接线 —— 只 WARN，不 FAIL。
+  # 判据**必须指向真正消费扩展的那个进程**：`shepherd-web.service`
+  # （plugins/platforms/web/server.py 读 WEB_UI_DIR / SHEPHERD_VERTICAL）。网关进程
+  # 不起 HTTP 服务、也不 import WebAdapter ⇒ 网关 unit 里的这两个变量**没有消费者**；
+  # 拿网关 unit 判「浏览器端看不看得到」会得出反向结论（§7.3 / §7.4）。
+  # 与 D6 的分工：D6 判「路径在不在实例内」，D7 判「网页服务在不在、启用没启用、指对没
+  # 指对」。要抓的静默失败有两种：装了壳却没有网页服务（浏览器端看不到）、网页服务在但
+  # 没启用 / 没指向已装的壳或垂类（改了没生效）。
+  # 网页端不是主通道 ⇒ **一律 WARN**；且**绝不改写用户的 unit**（只给一行修法）。
+  # 一处有意的收窄：unit 存在但 WEB_UI_DIR 为空、且**没装**壳 ⇒ 是「用包内自带的脸」这个
+  # 合法形态（server.py 的 _load_shell 明确回落），不 WARN —— 只有「装了壳却没指」才是缺口。
+  local d7_unit="${UNIT_DIR%/}/shepherd-web.service"
+  local d7_web_dir="${SHEPHERD_HOME%/}/extensions/web"
+  local d7_vert_dir="${SHEPHERD_HOME%/}/extensions/game"
+  local d7_reload="systemctl --user daemon-reload && systemctl --user try-restart shepherd-web.service"
+  local d7_has_web=0 d7_has_vert=0 d7_enabled=0
+  local d7_webui="" d7_vert="" d7_en=""
+  [ -d "$d7_web_dir" ] && d7_has_web=1
+  [ -d "$d7_vert_dir" ] && d7_has_vert=1
+  if [ ! -f "$d7_unit" ]; then
+    if [ "$d7_has_web" -eq 1 ] || [ "$d7_has_vert" -eq 1 ]; then
+      doctor_warn "D7 网页端" \
+        "壳已装（${SHEPHERD_HOME%/}/extensions），网页服务未部署（浏览器端看不到）—— 缺 $d7_unit" \
+        "cp $SCRIPT_REPO/deploy/shepherd-web.service ${UNIT_DIR%/}/ && systemctl --user daemon-reload && systemctl --user enable --now shepherd-web.service（见 deploy/README.md §3）"
+    else
+      doctor_ok "D7 网页端" "未部署（可选组件：没有 extensions/web，也没有 $d7_unit）"
+    fi
+  else
+    # 启用态：unit-dir 被重定向时 systemctl 看不见该单元（同 D3 的理由），改看 .wants 链接。
+    # 真 systemd 下按**输出**判（is-enabled 对 disabled 也返回 0，只看退出码会判反）。
+    if [ "$UNIT_DIR" = "$HOME/.config/systemd/user" ] && command -v systemctl >/dev/null 2>&1; then
+      d7_en="$(systemctl --user is-enabled shepherd-web.service 2>/dev/null || true)"
+      case "$d7_en" in enabled|enabled-runtime|static|alias) d7_enabled=1 ;; esac
+    else
+      doctor_unit_enabled_fs shepherd-web.service && d7_enabled=1
+    fi
+    d7_webui="$(doctor_unit_var "$d7_unit" WEB_UI_DIR)"
+    d7_vert="$(doctor_unit_var "$d7_unit" SHEPHERD_VERTICAL)"
+    if [ "$d7_enabled" -ne 1 ]; then
+      doctor_warn "D7 网页端" \
+        "网页服务未启用（$d7_unit 不在 enabled 状态 ⇒ 开机 / 登录不会拉起）" \
+        "systemctl --user enable --now shepherd-web.service"
+    else
+      doctor_ok "D7 网页端" "shepherd-web.service 已启用"
+    fi
+    if [ "$d7_has_web" -eq 1 ] && [ -z "$d7_webui" ]; then
+      doctor_warn "D7 网页壳" \
+        "网页服务没指向已装的壳（unit 未设 WEB_UI_DIR ⇒ 静默回落到包内自带的壳）" \
+        "在 $d7_unit 里加一行 Environment=WEB_UI_DIR=$d7_web_dir，然后 $d7_reload"
+    elif [ -n "$d7_webui" ] && [ ! -d "$d7_webui" ]; then
+      doctor_warn "D7 网页壳" \
+        "网页服务指向不存在的目录（$d7_webui ⇒ 静默回落到包内自带的壳）" \
+        "把 unit 的 WEB_UI_DIR 改成 $d7_web_dir（或删掉该行用包内自带的壳），然后 $d7_reload"
+    elif [ -n "$d7_webui" ]; then
+      doctor_ok "D7 网页壳" "WEB_UI_DIR=$d7_webui"
+    else
+      doctor_ok "D7 网页壳" "未装壳（用包内自带的壳，unit 未设 WEB_UI_DIR）"
+    fi
+    if [ "$d7_has_vert" -eq 1 ]; then
+      if [ -z "$d7_vert" ]; then
+        doctor_warn "D7 网页垂类" \
+          "垂类已装（$d7_vert_dir），网页服务未挂载（unit 没有 SHEPHERD_VERTICAL）" \
+          "在 $d7_unit 里加一行 Environment=SHEPHERD_VERTICAL=$d7_vert_dir，然后 $d7_reload"
+      elif [ ! -d "$d7_vert" ]; then
+        doctor_warn "D7 网页垂类" \
+          "网页服务的 SHEPHERD_VERTICAL 指向不存在的目录（$d7_vert）" \
+          "把它改成 $d7_vert_dir，然后 $d7_reload"
+      else
+        doctor_ok "D7 网页垂类" "SHEPHERD_VERTICAL=$d7_vert"
+      fi
     fi
   fi
 

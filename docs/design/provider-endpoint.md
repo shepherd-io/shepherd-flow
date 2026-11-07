@@ -141,3 +141,39 @@ bash scripts/install.sh --dry-run --admin --model <模型> --dir <落点>   # �
 
 两处的判据都在 `tests/test_model_endpoint.py`（验收 1 / 3）与
 `provider_dialect.py` 的单元面里钉死。
+
+## 十、勘误与遗留（上线后回填）
+
+设计里说得对、但**实现边界比文档窄**的两处，记在这里，免得下次照着上文以为已经覆盖：
+
+### P1 · 执行体读不到 `profile.env`（已修：启动器补载）
+
+- **现象**：按 D1 把 `SHEPHERD_BASE_URL` 写进实例环境文件 `profile.env` 后，**网关**按自定义端点
+  跑，而框架 SOUL **执行体**（`deploy/systemd/shepherd-body-launch`）仍打到官方端点 —— 同一个
+  实例里两个进程读到两套端点，表现为「对话正常、执行体里的调用 404 / 401」。
+- **根因**：端点属**实例环境文件**（D1），而执行体启动器那时只继承 systemd 给的环境变量，**不读**
+  `profile.env`。于是「端点属实例配置」这条对执行体那条路径根本没生效 —— 不是端点解析错，是
+  **环境没进来**。
+- **修法**：启动器按 `SHEPHERD_PROFILE` 补载 `<SHEPHERD_HOME>/profiles/<id>/profile.env`
+  （`set -a` 全量导出；语义与 systemd 的 `Environment=` / `EnvironmentFile=` 同序 —— **后加载者
+  覆盖先加载者**，故 profile.env 覆盖 shared.env）。带守卫：必须是普通文件、属主为当前用户、
+  group/other 不可写；不满足只打**一行 stderr WARN 并继续**（不静默、也不因一个 env 文件拒绝启动），
+  文件不存在则安静跳过。
+- **验证**：`pytest tests/test_body_env_profile.py -q`。
+
+### P2 · 两种「没人告警」的端点形态（遗留）
+
+- **`openai_chat` 前缀缺版本段**：代码只拼 `/chat/completions`（`core/llm.py` `_chat_openai`），
+  **不补** `/v1`。于是 `base_url=http://host:8000`（漏了 `/v1`）会拼出 `/chat/completions` ——
+  多数自建 OpenAI 兼容服务在这个路径上 404，而**运行时与 doctor 都不告警**（doctor 只探
+  `host:port` 的连通性，连通 ≠ 路径对）。当前兜底只有文档（
+  [configuration.md](configuration.md) §7.1「两种方言的前缀对照」）。要在代码侧收口，需要
+  「方言 = openai_chat 且 base 路径无版本段 ⇒ 启动期 warning」这条判据（会误报少数不需要版本段的
+  服务，故留待单独定夺，不夹带在本次）。
+- **env 端点绕过明文 http 告警**：D6 的告警在 `config_validator._check_model_endpoint` 里，只覆盖
+  **`profile.yaml` 的 `model.base_url`**；`SHEPHERD_BASE_URL`（env）在运行时用同一个
+  `normalize_base_url` 归一，但**不做**「明文 http 过公网」的告警 —— 同一个风险，写 YAML 会
+  warning、写 env 不会（校验器 docstring 里已明说「那两处不归校验器管」）。补齐需要把告警挪到
+  「生效端点」拿到之后（`LLM.from_merged_config`），属独立改动。
+- **不作为**：这两条都不阻断启动（内网明文 http 是合法场景；版本段也可能由对端容错），且都不
+  属于「端点能否配置」的路径 —— 只影响归因成本。
