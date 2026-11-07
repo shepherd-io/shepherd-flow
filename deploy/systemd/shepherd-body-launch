@@ -18,9 +18,66 @@
 # `-m shepherd...` 会以 ModuleNotFoundError 退出 —— 那是一种「看起来在跑、
 # 其实一行职责都没执行」的静默失败。宁可在这里明确退出 2。
 #
+# 实例环境补载 · per-profile env（profile.env）：
+#   为什么会缺这一环：安装器把「自定义模型端点」两键写在
+#   <SHEPHERD_HOME>/profiles/<id>/profile.env；**网关**单元把它当
+#   EnvironmentFile 加载，**执行体**单元却没有（它是 `shepherd-body@.service`，
+#   一个单元服务两个执行体）。执行体不是空跑：定时 / 排班轮次一样会走
+#   `core/loop.py` 的 `LLM.from_merged_config` → `resolve_base_url()`，而后者读的
+#   是 `os.environ`。于是网关走自定义端点、后台任务仍打官方端点 ——
+#   主对话正常、刻印 / 复盘 401/404，日志里还看不出来。
+#
+#   为什么是 source 而不是 EnvironmentFile：
+#   systemd 的 `%i` 是**执行体名**（imprint / review），不是 profile id；
+#   `EnvironmentFile=` 只接受字面路径，不能按变量拼。执行体属于哪个 profile
+#   只有 `body-%i.env` 里的 `SHEPHERD_PROFILE` 才知道，所以只能在启动器里拼出
+#   `<SHEPHERD_HOME>/profiles/<SHEPHERD_PROFILE>/profile.env` 再加载。
+#   语义与 systemd 的 EnvironmentFile 一致：**后面的覆盖前面的**
+#   （profile.env 覆盖 shared.env 的模型/凭据占位），故用 `set -a` 全量导出。
+#
+#   安全守卫（先判再 source）：这份文件里放的是模型端点与凭据，故要求
+#   「普通文件 ＋ 属主是当前用户 ＋ group/other 不可写」。任一不满足 ⇒
+#   只打一行 WARN 到 stderr（带路径与原因），**不加载、继续执行**：
+#   这种环境问题不该让执行体整个起不来（起不来就连主对话路径都没了）。
+#   文件不存在 ⇒ 静默跳过（保持今天的可用性）。
+#
 # 退出码与执行体本体一致：2 = 环境问题（重启没有意义 ⇒ 由单元的
 # RestartPreventExitStatus=2 3 明确停下，不进退避重试）。
 set -eu
+
+# ── 按 SHEPHERD_PROFILE 补载 profile.env ────────────────────────────────
+# 注：这里的目录只用于**定位**本文件，不在这里 export SHEPHERD_HOME ——
+#     执行体自己的 paths.py 负责解析 SHEPHERD_HOME，加变量属于行为变更。
+_shepherd_home="${SHEPHERD_HOME:-$HOME/.shepherd}"
+if [ -n "${SHEPHERD_PROFILE:-}" ]; then
+    _profile_env="$_shepherd_home/profiles/$SHEPHERD_PROFILE/profile.env"
+
+    _warn_profile_env() {
+        echo "⚠️ [body] profile.env 未加载 · not loaded: $_profile_env — $1" >&2
+    }
+
+    if [ -e "$_profile_env" ] && [ ! -f "$_profile_env" ]; then
+        _warn_profile_env "不是普通文件 · not a regular file"
+    elif [ -f "$_profile_env" ]; then
+        _env_owner=$(stat -c %u "$_profile_env" 2>/dev/null || echo "")
+        _env_mode=$(stat -c %a "$_profile_env" 2>/dev/null || echo "")
+        _self_uid=$(id -u)
+        if [ -z "$_env_owner" ] || [ -z "$_env_mode" ]; then
+            _warn_profile_env "无法读取属主/权限 · stat failed"
+        elif [ "$_env_owner" != "$_self_uid" ]; then
+            _warn_profile_env "属主不是当前用户（owner uid=$_env_owner, current uid=$_self_uid）"
+        elif [ $(( (_env_mode / 10 % 10) & 2 )) -ne 0 ] || [ $(( (_env_mode % 10) & 2 )) -ne 0 ]; then
+            # 八进制末两位含写位（2/3/6/7）⇒ group 或 other 可写
+            _warn_profile_env "group/other 可写 · writable by group or other（mode=$_env_mode）"
+        else
+            set -a
+            # shellcheck disable=SC1090  # 路径按 SHEPHERD_PROFILE 现拼
+            . "$_profile_env" || _warn_profile_env "解析失败 · source failed"
+            set +a
+        fi
+    fi
+    # 文件不存在 ⇒ 静默跳过（没有 profile.env 的机器照常能跑）
+fi
 
 PY="${SHEPHERD_BODY_PYTHON:-python3}"
 
