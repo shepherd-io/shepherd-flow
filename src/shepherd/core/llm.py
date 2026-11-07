@@ -11,6 +11,7 @@ Contract: docs/contracts/adapter-contract.md §7.2 —— 各厂商的**参数�
 
 from __future__ import annotations
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,9 @@ from ..providers import (
     resolve_base_url,
     resolve_dialect,
 )
+from ..providers.endpoint_checks import endpoint_warnings
+
+logger = logging.getLogger(__name__)
 
 # 输出预算兜底（配置未给 ``model.max_tokens`` 时用）· Fallback output budget.
 # 从 :mod:`shepherd.config_loader` 取（唯一真源 = ``DEFAULT_CONFIG``）——正常路径
@@ -97,6 +101,26 @@ def _reasoning_len_anthropic(blocks: Any) -> int:
         total += len(str(body or ""))
     return total
 
+
+#: 已打过的端点判据 —— 同一进程内同一 ``(端点, 方言, 码)`` **只打一次**。
+#: ``from_merged_config`` 每次构造客户端都会走一遍；没有这层去重，网关每次重连
+#: 就把同一条警告再刷一行，警告会退化成噪音（进而被忽略）。
+_WARNED_ENDPOINTS: set[tuple[str, str, str]] = set()
+
+
+def _emit_endpoint_warnings(base_url: str, api_style: str) -> None:
+    """运行时兜底：把端点形态判据打进日志（**只记日志**，不改任何返回 / 异常语义）。
+
+    为什么运行时也要来一遍：执行体、网关这类入口**不经过** ``profile validate``，
+    配置期那条路覆盖不到（设计 ``docs/design/provider-endpoint.md`` §十）。
+    判据与校验器同一份（:func:`endpoint_checks.endpoint_warnings`）。
+    """
+    for code, message in endpoint_warnings(base_url, api_style):
+        key = (base_url, api_style, code)
+        if key in _WARNED_ENDPOINTS:
+            continue
+        _WARNED_ENDPOINTS.add(key)
+        logger.warning("模型端点 [%s]：%s", code, message)
 
 
 def _load_config() -> dict[str, Any]:
@@ -230,6 +254,8 @@ class LLM:
         # 生效方言：显式 > 端点启发 > providers.<p>.type > anthropic。
         # 非法显式值 ⇒ DialectError（配置期失败，列出合法值；不静默退回）。
         api_style = resolve_api_style(model_section, providers_section, base_url)
+        # 端点形态兜底（明文过公网 / openai_chat 缺版本段 / Azure）：只记日志。
+        _emit_endpoint_warnings(base_url, api_style)
         # 输出预算：配置优先（``model.max_tokens``），未配置 ⇒ 兜底 4096
         # ⇒ 默认值与改动前**逐字相同**（向后兼容，见设计「默认值不动」）。
         max_tokens = _coerce_max_tokens(model_section.get("max_tokens"))

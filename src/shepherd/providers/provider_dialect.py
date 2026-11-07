@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
+from .endpoint_checks import azure_unsupported_message, looks_like_azure
+
 # ══════════════════════════════════════════════════════════════════════
 # 统一枚举 —— 「一轮调用是怎么结束的」
 # ══════════════════════════════════════════════════════════════════════
@@ -297,6 +299,19 @@ FULL_ENDPOINT_SUFFIXES: tuple[str, ...] = (
 _ANTHROPIC_HOSTS: frozenset[str] = frozenset({"api.anthropic.com"})
 
 
+def _azure_label(raw: str) -> str:
+    """错误文案里的 Azure 主体：``host[:port]``（不印完整路径）。"""
+    try:
+        parsed = urlparse(raw)
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        return str(raw or "")
+    if not host:
+        return str(raw or "")
+    return f"{host}:{port}" if port else host
+
+
 def normalize_base_url(url: Any, *, label: str = "模型端点") -> tuple[str, str]:
     """归一化并校验端点前缀 · Normalise & validate a base URL.
 
@@ -319,6 +334,11 @@ def normalize_base_url(url: Any, *, label: str = "模型端点") -> tuple[str, s
     if any(ch.isspace() for ch in raw):
         return "", f"{label}里不能有空白字符：{raw!r}"
     if "?" in raw or "#" in raw:
+        # 带 query / fragment 一律是用法错误（端点填的是**前缀**），但 Azure 形态
+        # 的错因不同：`?api-version=` 正是 Azure 的必需参数，说明「不是填错了，
+        # 是内核不支持这种方言」（设计 §十 P2-3）。文案换一句，判据不变。
+        if looks_like_azure(raw):
+            return "", azure_unsupported_message(_azure_label(raw))
         return "", f"{label}只填前缀：不要带 query（?）或 fragment（#）（当前: {raw!r}）"
     try:
         parsed = urlparse(raw)

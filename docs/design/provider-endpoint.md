@@ -161,19 +161,38 @@ bash scripts/install.sh --dry-run --admin --model <模型> --dir <落点>   # �
   文件不存在则安静跳过。
 - **验证**：`pytest tests/test_body_env_profile.py -q`。
 
-### P2 · 两种「没人告警」的端点形态（遗留）
+### P2 · 端点形态三处「静默失败」（本轮回填：已收敛）
 
-- **`openai_chat` 前缀缺版本段**：代码只拼 `/chat/completions`（`core/llm.py` `_chat_openai`），
-  **不补** `/v1`。于是 `base_url=http://host:8000`（漏了 `/v1`）会拼出 `/chat/completions` ——
-  多数自建 OpenAI 兼容服务在这个路径上 404，而**运行时与 doctor 都不告警**（doctor 只探
-  `host:port` 的连通性，连通 ≠ 路径对）。当前兜底只有文档（
-  [configuration.md](configuration.md) §7.1「两种方言的前缀对照」）。要在代码侧收口，需要
-  「方言 = openai_chat 且 base 路径无版本段 ⇒ 启动期 warning」这条判据（会误报少数不需要版本段的
-  服务，故留待单独定夺，不夹带在本次）。
-- **env 端点绕过明文 http 告警**：D6 的告警在 `config_validator._check_model_endpoint` 里，只覆盖
-  **`profile.yaml` 的 `model.base_url`**；`SHEPHERD_BASE_URL`（env）在运行时用同一个
-  `normalize_base_url` 归一，但**不做**「明文 http 过公网」的告警 —— 同一个风险，写 YAML 会
-  warning、写 env 不会（校验器 docstring 里已明说「那两处不归校验器管」）。补齐需要把告警挪到
-  「生效端点」拿到之后（`LLM.from_merged_config`），属独立改动。
-- **不作为**：这两条都不阻断启动（内网明文 http 是合法场景；版本段也可能由对端容错），且都不
-  属于「端点能否配置」的路径 —— 只影响归因成本。
+判据收敛到单一模块 `src/shepherd/providers/endpoint_checks.py`
+（`is_private_host` / `endpoint_warnings`）：校验器（配置期）与运行时（`core/llm.py`
+兜底）各调**同一份**，不留下两处会各自漂移的实现。
+
+- **P2-2 · env 端点绕过明文告警（已收敛）** —— 原先 `config_validator._check_model_endpoint`
+  只看 `profile.yaml` 的 `model.base_url`，于是安装器写进 `profile.env` 的
+  `SHEPHERD_BASE_URL` **完全绕过** D6 的明文告警 —— 而向导用户走的正是 env 这条。
+  现在判的是**生效端点**（`resolve_base_url`：env > yaml > providers），报错路径跟着来源走
+  （env ⇒ `SHEPHERD_BASE_URL`，yaml ⇒ `model.base_url`），env 来源的格式错误同样报
+  `FORMAT_INVALID`（仍是 `error`，`profile validate` 会拦住）。
+- **P2-1 · `openai_chat` 前缀缺版本段（已收敛）** —— 代码只拼 `/chat/completions`、
+  **不补** `/v1`；`base_url=http://host:8000` 会拼出 `/chat/completions`（多数自建
+  OpenAI 兼容服务 404），而运行时与 doctor 都不吭声（doctor 只探 `host:port`，连通 ≠ 路径对）。
+  现在「方言 = `openai_chat` 且路径最后一段不匹配 `^v[0-9]`」⇒ **warning**，文案直接带
+  **实际会请求的完整 URL**（`<base>/chat/completions`）—— 那是唯一能让人一眼判断对错的信息。
+  `v1` / `v1beta1` / `/openai/v1` 都算有版本段。误报面：少数服务端确实挂在
+  `<path>/chat/completions` 的形态 —— 文案里写明「可忽略」，且 warning 不阻断。
+- **P2-3 · Azure 形态（本轮回填：明确不支持）** —— `*.openai.azure.com`（或带
+  `?api-version=`）⇒ **error**。Azure 需要 `api-version` 拼接与 `api-key` 头，而内核按
+  `base + 路径`拼接且用 `Bearer` 鉴权，**属独立方言**；要支持就得新造一套 provider 方言，
+  不在本轮范围。`normalize_base_url` 的「不要带 query」对**通用 query 逐字保留**，命中
+  Azure 时换成「不支持 + 前置 OpenAI 兼容网关」的说明 —— 让人知道不是填错了。
+
+级别取舍与兜底：
+
+- 两条形态判据只做 **warning**，**不升级成 error**：内网明文 http 与「版本段由对端容错」
+  都是合法部署形态，升级会让存量部署起不来。
+- 运行时兜底：`LLM.from_merged_config` 在 `normalize_base_url` 成功后打同一份判据，
+  同进程同 `(端点, 方言, 码)` 只打一次；**只记日志**，不改任何返回值或异常语义
+  （执行体 / 网关不经 `profile validate`，日志是它们唯一的可见面）。
+- 验证：`pytest tests/test_endpoint_checks.py -q`（配置期 7 条 + 运行时 3 条）、
+  `pytest tests/test_model_endpoint.py -q`（既有验收 1–8 保持全绿）。
+

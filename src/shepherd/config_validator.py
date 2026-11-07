@@ -6,14 +6,22 @@
 
 from __future__ import annotations
 
-import ipaddress
+import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from urllib.parse import urlparse
 
 from .config_loader import DEFAULT_MAX_TURNS
+from .providers.endpoint_checks import CODE_AZURE_UNSUPPORTED, endpoint_warnings
 from .providers.model_catalog import CATALOG
-from .providers.provider_dialect import normalize_base_url
+from .providers.provider_dialect import (
+    BASE_URL_ENV_VAR,
+    DialectError,
+    infer_api_style,
+    normalize_base_url,
+    resolve_api_style,
+    resolve_base_url,
+)
 
 
 # ── 数据结构 ──
@@ -51,12 +59,18 @@ GATEWAY_TIMEOUT_MAX = 3600
 
 # ── 主入口 ──
 
-def validate_config(config: dict, registry=None) -> list[ValidationError]:
+def validate_config(
+    config: dict,
+    registry=None,
+    environ: Mapping[str, str] | None = None,
+) -> list[ValidationError]:
     """校验合并后的配置。
 
     参数:
         config: 合并后的完整配置 dict
         registry: 注册表实例（可选，用于检查 ID 唯一性等）
+        environ: 端点判据读的环境（默认 ``os.environ``）—— 生效端点 = env > yaml，
+            注入一份固定映射可让用例与调用者的 shell 环境解耦
 
     返回:
         list[ValidationError]: 空列表 = 通过
@@ -75,8 +89,8 @@ def validate_config(config: dict, registry=None) -> list[ValidationError]:
     # 条件必填
     errors.extend(_check_conditional(config))
 
-    # 模型端点（base_url 格式 + 明文过网告警）· Model endpoint.
-    errors.extend(_check_model_endpoint(config))
+    # 模型端点（生效端点：格式 + 明文过网 / 缺版本段 / Azure 形态）· Model endpoint.
+    errors.extend(_check_model_endpoint(config, environ))
 
     # 安全警告
     errors.extend(_check_security_warnings(config))
@@ -95,60 +109,59 @@ def known_providers(config: dict) -> set[str]:
     return set(BUILTIN_PROVIDERS) | declared
 
 
-def _is_loopback_or_private_host(host: str) -> bool:
-    """主机是否环回 / 私网 / 本机名 · Loopback, private, or a local hostname.
+def _check_model_endpoint(
+    config: dict,
+    environ: Mapping[str, str] | None = None,
+) -> list[ValidationError]:
+    """**生效端点**的格式校验（D5）+ 三条形态判据（P2-1 / P2-2 / P2-3）。
 
-    只用于「明文 http 过公网」的**告警**判据（不阻断）：判不出来的域名一律按
-    「可能过公网」处理（保守方向 = 多提示一条 warning，而不是漏掉风险）。
-    """
-    name = str(host or "").strip().strip("[]").lower()
-    if not name:
-        return True
-    if name == "localhost" or name.endswith(".localhost"):
-        return True
-    try:
-        addr = ipaddress.ip_address(name)
-    except ValueError:
-        return False
-    return (
-        addr.is_loopback
-        or addr.is_private
-        or addr.is_link_local
-        or addr.is_unspecified
-    )
+    判的是生效端点而不是 ``model.base_url`` —— 安装器向导把端点写进
+    ``profile.env`` 的 ``SHEPHERD_BASE_URL``（env 优先级最高），只看 YAML 会让
+    这条路径**完全绕过**明文告警（设计 ``docs/design/provider-endpoint.md`` §十）。
 
+    级别：格式错误 / Azure 形态 = ``error``（``profile validate`` 会拦住），
+    其余两条 = ``warning``（**绝不阻断** —— 内网明文 http 与「版本段由对端容错」
+    都是合法部署形态，升级成 error 会让存量部署起不来）。
 
-def _check_model_endpoint(config: dict) -> list[ValidationError]:
-    """``model.base_url``：格式校验（D5）+ 明文过网告警（D6）。
-
-    端点值也可能是 ``SHEPHERD_BASE_URL``（env）或 provider 内置端点 —— 那两处不归
-    校验器管，由运行时（``core/llm.py``）用同一个 :func:`normalize_base_url` 兜住。
+    判据本身在 :mod:`shepherd.providers.endpoint_checks`（运行时同一份）。
     """
     errors: list[ValidationError] = []
     model = config.get("model", {}) or {}
-    raw = model.get("base_url")
-    if raw is None or str(raw).strip() == "":
+    env = os.environ if environ is None else environ
+    providers = config.get("providers") or {}
+
+    raw = resolve_base_url(model, providers, env)
+    if not str(raw or "").strip():
         return errors
+
+    # 生效来源决定报错路径：env 命中 ⇒ 告警指向 SHEPHERD_BASE_URL（照 YAML 找会白找）。
+    env_value = str(env.get(BASE_URL_ENV_VAR) or "").strip()
+    from_env = bool(env_value) and str(raw).strip() == env_value
+    path = BASE_URL_ENV_VAR if from_env else "model.base_url"
+
     normalised, url_error = normalize_base_url(raw)
     if url_error:
         errors.append(ValidationError(
-            path="model.base_url",
+            path=path,
             code="FORMAT_INVALID",
             message=url_error,
             severity="error",
         ))
         return errors
-    parsed = urlparse(normalised)
-    if parsed.scheme == "http" and not _is_loopback_or_private_host(parsed.hostname or ""):
+
+    # 方言：显式优先，启发式兜底。非法显式值不在这里抛 —— 校验器的职责是
+    # **收集**问题，`DialectError` 留给运行时（`LLM.from_merged_config`）报。
+    try:
+        api_style = resolve_api_style(model, providers, normalised, env)
+    except DialectError:
+        api_style = infer_api_style(normalised)
+
+    for code, message in endpoint_warnings(normalised, api_style):
         errors.append(ValidationError(
-            path="model.base_url",
-            code="SECURITY_RISK",
-            message=(
-                f"模型端点用明文 http 且指向公网地址 {parsed.hostname}"
-                f"{':' + str(parsed.port) if parsed.port else ''}："
-                "API Key 会明文过网（收窄风险用 https，或确认这是内网专用链路）"
-            ),
-            severity="warning",
+            path=path,
+            code=code,
+            message=message,
+            severity="error" if code == CODE_AZURE_UNSUPPORTED else "warning",
         ))
     return errors
 

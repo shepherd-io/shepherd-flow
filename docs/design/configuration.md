@@ -284,7 +284,23 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
   多数自建 OpenAI 兼容服务在这一路径上直接 404。
   即：**填 `openai_chat` 时把 `/v1`（或 `/api/v3` 这类等价版本段）写进 `base_url`。**
 
-验证：`pytest tests/test_model_endpoint.py -q`（两种方言的路径拼接都在用例里钉死）。
+**什么时机会告警**（`profile validate` 与运行时共用同一份判据
+`src/shepherd/providers/endpoint_checks.py`；判的是**生效端点** = `SHEPHERD_BASE_URL` >
+`model.base_url` > `providers.<p>.base_url`，所以写进 `profile.env` 的那条**同样**会判）：
+
+- 明文 `http` 且指向公网地址 ⇒ **warning**（API Key 会明文过网），**不阻断**
+- `openai_chat` 的端点路径最后一段不是版本段 ⇒ **warning**，文案里直接给出**实际会请求的
+  URL**（`<base>/chat/completions`）—— 对错一眼可辨；`v1` / `v1beta1` / `/openai/v1` 都算有
+- Azure 形态（`*.openai.azure.com`，或带 `?api-version=`）⇒ **error**，**不支持**：内核按
+  `base+路径`拼接且用 `Bearer`，Azure 需要 `api-version` 拼接 + `api-key` 头，属独立方言；
+  请前置一层 OpenAI 兼容网关
+
+两条 warning 只提示、**不升级为 error**（内网明文与「版本段由对端容错」都是合法形态，
+升级会让存量部署起不来）。不经 `profile validate` 的入口（执行体 / 网关）由运行时
+（`LLM.from_merged_config`）把同一条打进日志，同进程同端点只打一次。
+
+验证：`pytest tests/test_model_endpoint.py -q`（两种方言的路径拼接都在用例里钉死）、
+`pytest tests/test_endpoint_checks.py -q`（三条形态判据：env 明文 / 缺版本段 / Azure）。
 
 `doctor` 的 `G 出站可达性` 按**生效端点**探测（与运行时**同一个解析函数**，不靠约定）：
 `http` 默认 80 / `https` 默认 443 / **显式端口优先**，`http` 不做 TLS 握手，输出标注

@@ -193,10 +193,15 @@ def test_public_plaintext_http_is_a_warning_not_an_error():
 
 
 def test_private_or_loopback_http_is_not_warned():
-    """内网 / 环回是合法部署形态 ⇒ 不提示（否则告警会变成噪音被忽略）。"""
+    """内网 / 环回是合法部署形态 ⇒ **明文风险**不提示（否则告警会变成噪音被忽略）。
+
+    P2-1 收敛后，缺版本段的 ``openai_chat`` 端点会另有 ``ENDPOINT_MAYBE_MISSING_VERSION``
+    一条 —— 那是**另一条判据**（路径正确性，与是否过公网无关）。这里只钉明文风险，
+    两条判据各钉各的，避免互相掩盖。
+    """
     for url in ("http://127.0.0.1:8000/v1", "http://10.0.0.5:8000/v1", "http://localhost:8000"):
         errors = validate_config(_cfg(base_url=url))
-        assert not [e for e in errors if e.path == "model.base_url"], url
+        assert not [e for e in errors if e.code == "SECURITY_RISK"], url
 
 
 # ══════════════════════════════════════════════════════════════════════
