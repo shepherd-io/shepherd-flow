@@ -486,10 +486,61 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
    - **牧笛** —— 只执行**牧笛仓自己的引导件**（`curl -fsSL "$SHEPHERD_FLUTE_INSTALL_URL" | bash`）：框架不实现它的安装逻辑、也不解析它的参数（第二个真相 = 两仓将来漂移）。
    - **Web 壳 / Game 垂类** —— 走本仓的 `extensions install`（判据见 §7.4）：校验契约 → 复制进 `$SHEPHERD_HOME/extensions/<name>` → 记账 `extensions.json`。来源默认 `git@github.com:shepherd-io/shepherd-web.git` / `…/shepherd-game.git`，可用 `SHEPHERD_EXT_SRC_WEB` / `SHEPHERD_EXT_SRC_GAME` 覆盖（内网镜像 / 本地目录）。装 **Game 会自动补 Web**（垂类要壳才看得见），顺序恒为 `flute → web → game`。
    - **成功判定 = 退出码 0 且回读通过**：牧笛委派恒 0（取它自己那条失败行），扩展则看 `extensions install` 的 rc（`rc≠0` 一律算没装成）**加**回读 `extensions/<name>` + 契约文件非空；单组件失败只标该行 + 给可复制的重试命令，**不改**安装器退出码。只看目录会把「冲突被拒」也印成 ✅（假绿）。
-   - **重装时的更新策略**（本次所选里有**已装**的 Web 壳 / Game 时才问一次；一个都没装 ⇒ 不问）：`1) 更新到最新（跟随 main）` / `2) 保持不更新`，选项摘要 `已装组件：Web 壳 0.1.0 · Game 0.1.0` 同屏。`1` = **显式授权覆盖**：上游有新提交 ⇒ `extensions install --force`，装完打印 `0.1.0 (a1b2c3d) → 0.2.0 (e4f5g6h)`（版本取自契约、commit 取自 `extensions.json`）；上游提交与已装相同 ⇒ 只报「已是最新（0.1.0 · a1b2c3d），未改动」，**不产生无谓覆盖**。`2` = 不 clone、不调 `extensions install`，只报「⏭ Web 壳 保持 0.1.0（未更新）」，仍计为已装、不算失败。非法输入重问 3 次后按 `2` 收口（**非法输入绝不触发覆盖**）；非交互不问、默认 `latest`；`--ext-version latest|keep` / `SHEPHERD_EXT_VERSION` 是同一问的直答（其它值 ⇒ `exit 2`、零落盘）。**换源**（`extensions.json` 里的 source 与本次 source 不一致）**不自动覆盖** —— 只报原因 + 带 `--force` 的命令，覆盖与否要人看一眼。
+   - **重装时的更新策略**（**一个决策贯穿全程**，见 §7.3.1）：不再由扩展阶段单独发问，而是开头问**一次**（框架 / Web 壳 / Game 共用一个 `UPDATE_MODE`），扩展阶段只**读**。`latest` = **显式授权覆盖**：已装且上游有新提交 ⇒ `extensions install --force`，装完打印 `0.1.0 (a1b2c3d) → 0.2.0 (e4f5g6h)`（版本取自契约、commit 取自 `extensions.json`）；上游提交与已装相同 ⇒ 只报「已是最新（0.1.0 · a1b2c3d），未改动」，**不产生无谓覆盖**。`keep` = 不 clone、不调 `extensions install`，只报「⏭ Web 壳 保持 0.1.0（未更新）」，仍计为已装、不算失败。`--ext-version latest|keep` / `SHEPHERD_EXT_VERSION` 保留为**别名**（更具体，优先级更高；其它值 ⇒ `exit 2`、零落盘）。**换源**（`extensions.json` 里的 source 与本次 source 不一致）**不自动覆盖** —— 只报原因 + 带 `--force` 的命令，覆盖与否要人看一眼。
    - **生效还要一步**：壳 / 垂类的消费者是**独立的** `shepherd-web.service`（网关进程不起 HTTP）。安装器只对**已存在**的该单元做 `try-restart`，不存在则明说「未部署，见 `deploy/README.md` §3」—— **不生成、不改写**用户的 unit。
 3. **失败隔离** —— 可选组件装不成**不得**让框架安装失败：两边的退出码与输出各自独立，并给出**一句可重试的命令**（`bash <检出>/scripts/install.sh optional --optional <id>`）。
 4. **报告不升级** —— `doctor` 只如实报，**永不 FAIL**（§7.5 的分级：不影响主通道 ⇒ 不阻断）：牧笛在 `C5 牧笛` 一条上报三态（未部署 / 端点不通 / 可达）；网页端在 `D7 网页端` / `D7 网页壳` / `D7 网页垂类` 上报「服务在不在 / 启用没启用 / 指向对不对」（§7.4）。端点按**运行期同一口径**解析 —— 让插件清单的默认端点参与，免得把「有默认端点」误报成「未部署」。
+
+#### 7.3.1 安装物的更新策略：一个决策贯穿全程
+
+安装器碰到的每个 git 安装物都是一个 **unit**，规则一致（不按仓库各写一份）：
+
+- **框架** —— `$INSTALL_DIR`（`shepherd-flow` 检出）
+- **扩展** —— `$SHEPHERD_HOME/extensions/web|game`
+- **牧笛** —— 委派给它自己的安装器（本次只**透传**决定，不改它的引导件）
+
+**一个决策** —— 开头问**一次**（`main()` 的第一件事，任何落盘之前；仅当至少有一个已装 unit）：
+
+```
+已装：框架 edffe37 · Web 0.2.0 · Game 0.1.0
+  1) 全部更新到最新
+  2) 全部保持不更新
+选择 [1-2，回车 = 1]:
+```
+
+- 结果写 `UPDATE_MODE=latest|keep`，并 `export SHEPHERD_UPDATE_MODE` 给后续所有阶段与子进程；
+- 扩展阶段**不再单独提问**，直接读同一个变量（`--ext-version` / `SHEPHERD_EXT_VERSION` 保留为**别名**，行为不变、更具体 ⇒ 优先级更高）；
+- 显式：`--update latest|keep`（总开关）/ `SHEPHERD_UPDATE_MODE`（给了就不问人）；其它值 ⇒ `exit 2`、零落盘；
+- 非交互（无 fd 3 且无 `/dev/tty`）⇒ 不问，默认 `latest`；
+- 首次安装（一个已装 unit 都没有）⇒ 不问，`keep`（无副作用）；
+- 非法输入重问 3 次 ⇒ `keep`（**非法输入绝不触发覆盖**）+ 一行可复制命令。
+
+**三条守卫**（每个 unit 一律，缺一不可）：
+
+1. **是 git 检出** —— 不是（tarball / 手工拷贝）⇒ 跳过该 unit，明说原因，不失败；
+2. **工作区干净** —— `git status --porcelain` 非空 ⇒ 跳过并报「有 N 处未提交改动」；**不 stash、不 reset、不 clean**；
+3. **只做快进** —— `git merge --ff-only`（先 `git fetch --prune`）；分叉（本地有自己的提交）⇒ 拒绝并给一条可复制的 `git pull --rebase`，**不 rebase、不猜**。
+
+**框架自更新必须用独立脚本**（`scripts/self_update.sh`，纯 bash，不依赖 venv / python）：
+
+`install.sh` 正在被执行时被 git 改写，bash 会按旧偏移读到错位字节 —— 所以更新动作在**另一个进程**里做，成功后只做一件事：`exec bash "$INSTALL_DIR/scripts/install.sh" "$@"` 用**新代码**重跑，带 `SHEPHERD_SELF_UPDATED=1` 防环（重跑不再提问，但 `UPDATE_MODE` 继续生效 ⇒ 扩展仍按它执行）。只有正在执行的脚本**在 `$INSTALL_DIR` 内**才自动重跑；来自别处（`curl | bash` 的临时文件）⇒ 只更新目录 + 提示「从新目录重跑」，不 exec、不死循环。
+
+`self_update.sh` 的分因码（调用方按码做控制流，**不靠解析文案**）：`0` 已更新 · `10` 已是最新 · `11` 跳过（keep / dry-run / 非 git / 脏 / 空检出）· `12` 分叉 · `2` 真错误。
+
+**一种输出**（三类 unit 同一格式）：
+
+```
+🔄 框架 edffe37 → 4a1b2c3（已快进）
+✅ 框架 已是最新（edffe37），未改动
+⏭ 框架 保持 edffe37（未更新）
+⚠️ 框架 未更新：工作区有 3 处未提交改动
+⛔ 框架 未更新：本地与上游已分叉（本地 2 个提交），不自动合并
+🔄 0.1.0 (a1b2c3d) → 0.2.0 (e4f5g6h)      ← 扩展沿用这一行
+```
+
+**更新失败不影响安装**：除「已更新」外的任何结果都只打一行提示，安装继续用当前代码完成（安装器退出码不变）。
+
+**边界**（明确不做）：不做 tag / 稳定版 / 指定标签（以后再说，届时只加一个选项）；不改 `extensions` 的冲突语义（**换源**仍需人工 `--force`）；不碰牧笛自己的引导件；不改 `stage_repository` 对**新建**检出的 `--commit` 锁定逻辑（只改「既有检出」分支）。
 
 ### 7.4 路径钉死：`HOME` 与数据目录必须成对声明
 

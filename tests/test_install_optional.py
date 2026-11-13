@@ -19,6 +19,9 @@
         ``try-restart``；不存在 ⇒ 告知未部署（浏览器端不会出现）且 rc=0。
   O10 —— 首屏提问偏移仍 ≤ 20 000 B（``test_install_wizard.py`` 的预算用例必须绿）。
   O11 —— ``y`` 兼容：fd 3 第 4 行答 ``y`` ⇒ 只装牧笛，与旧单问逐字一致。
+  O12 —— 重装兜底：更新策略（「更新到最新 / 保持不更新」）**只问一次**，在开头、
+        任何落盘之前；框架与扩展共用同一个 ``UPDATE_MODE``，扩展阶段只**读**不再问
+        （`--ext-version` 保留为别名）。
 
 分层
     交互 / 解析 / 计划：默认跑 **dry-run**（真跑安装器、真读 fd 3、真解析决定，
@@ -649,58 +652,62 @@ def test_ext_version_keep_still_installs_when_nothing_is_installed(tmp_path):
 
 
 def test_update_prompt_absent_when_nothing_is_installed(tmp_path):
-    """一个已装组件都没有 ⇒ **不出**「更新策略」这一问（问了也没有对象）。"""
+    """一个已装 unit 都没有（首次安装）⇒ **不出**「更新策略」这一问（问了也没有对象）。"""
     answers = _write_answers(tmp_path, "", "", "test-model", "2")
     proc, home = _run(tmp_path, *_wizard_args(), answers=answers, timeout=120)
     out = _out(proc)
 
     assert proc.returncode == 0, out
-    assert "选择 [1-2" not in out, f"没有已装组件却问了更新策略:\n{out}"
-    assert "已装组件" not in out, out
+    assert "选择 [1-2" not in out, f"没有已装 unit 却问了更新策略:\n{out}"
+    assert "1) 全部更新到最新" not in out, out
     assert "将安装 Web 壳" in out, out
-    assert not (home / ".shepherd").exists()
+    assert not (home / ".shepherd").exists(), out
 
 
 def test_update_prompt_asks_once_for_installed_components(tmp_path):
-    """本次所选里有已装的 web ⇒ 问**一次**更新策略（同一道 fd 3，不读 stdin）。"""
+    """有已装 unit ⇒ 开头问**一次**更新策略（同一道 fd 3，不读 stdin），扩展阶段不再问。
+
+    提问顺序 = 更新策略 → 组件菜单（决策在任何落盘之前，菜单在九阶段之后）。
+    """
     repo, _head = _git_shell_src(tmp_path / "web-repo")
     home = tmp_path / "home"
     _install_web(tmp_path, repo, home)
     _bump_shell(repo, version="0.2.0")
 
-    # 第 1 行答组件菜单（2 = Web 壳），第 2 行答更新策略（1 = 更新到最新）
-    answers = _write_answers(tmp_path, "2", "1")
+    # 第 1 行答更新策略（1 = 全部更新到最新），第 2 行答组件菜单（2 = Web 壳）
+    answers = _write_answers(tmp_path, "1", "2")
     proc, _ = _run(tmp_path, "--admin", "--model", "test-model", "--dry-run",
                    answers=answers, extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)},
                    home=home, timeout=120)
     out = _out(proc)
 
     assert proc.returncode == 0, out
-    assert "已装组件：Web 壳 0.1.0" in out, out
-    assert "1) 更新到最新（跟随 main）" in out and "2) 保持不更新" in out, out
+    assert "已装：Web 壳 0.1.0" in out, out
+    assert "1) 全部更新到最新" in out and "2) 全部保持不更新" in out, out
     assert proc.stderr.count("选择 [1-2") == 1, proc.stderr[-400:]
     assert "[dry-run] 将更新 Web 壳" in out, out
     assert "更新策略：更新到最新" in out, out
 
 
 def test_invalid_update_answer_three_times_falls_back_to_keep(tmp_path):
-    """更新策略非法 3 次 ⇒ 按「保持不更新」收口（**非法输入绝不触发覆盖**），rc 仍为 0。"""
+    """更新策略非法 3 次 ⇒ 按「全部保持不更新」收口（**非法输入绝不触发覆盖**），rc 仍为 0。"""
     repo, _head = _git_shell_src(tmp_path / "web-repo")
     home = tmp_path / "home"
     _install_web(tmp_path, repo, home)
     _bump_shell(repo, version="0.2.0")
 
-    answers = _write_answers(tmp_path, "2", "x", "x", "x")   # 菜单 web；策略三次非法
+    # 更新策略三次非法；第 4 行才是组件菜单（2 = Web 壳）
+    answers = _write_answers(tmp_path, "x", "x", "x", "2")
     proc, _ = _run(tmp_path, "--admin", "--model", "test-model", "--dry-run",
                    answers=answers, extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)},
                    home=home, timeout=120)
     out = _out(proc)
 
     assert proc.returncode == 0, out
-    assert proc.stderr.count("选择 [1-2") == 3, proc.stderr[-400:]   # 首问 + 两次重问（与组件菜单同一节奏：3 次机会）
+    assert proc.stderr.count("选择 [1-2") == 3, proc.stderr[-400:]   # 首问 + 两次重问（3 次机会）
     assert out.count("输入不合法") == 2, out
     assert "输入仍不合法" in out, out
-    assert "按「保持不更新」继续" in out, out
+    assert "按「全部保持不更新」继续" in out, out
     assert "⏭ Web 壳 保持 0.1.0" in out, out
     assert "[dry-run] 将更新" not in out, f"非法输入不得触发覆盖:\n{out}"
 

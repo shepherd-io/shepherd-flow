@@ -44,9 +44,8 @@ BUNDLE_PATH=""
 BUNDLE_SHA256=""
 #: --profile 是否由调用方显式给出（doctor 的身份默认值要如实说明来源）
 PROFILE_GIVEN=0
-#: 零参数向导：输入流是否已接上（1 = 接上了 ⇒ 「身份 / 模型」两问留到 config 之后问；
-#: 0 = 接不上 / 身份已显式声明 ⇒ 非交互路径，身份默认值与模型前置检查就地收口）。
-#: 见「零参数交互向导」段的早期调用点与 main 主流程。
+#: 零参数向导：输入流是否已接上（1 = 接上了 ⇒ 「身份 / 模型」两问留到 config 之后；
+#: 0 = 接不上 ⇒ 非交互路径就地收口）。见「零参数交互向导」段与 main 主流程。
 WIZARD_PENDING=0
 #: enable 前置预检未过导致自动不 enable（D10 演化）—— 与显式 `--no-enable` 分开记
 ENABLE_SKIPPED=0
@@ -100,8 +99,8 @@ usage() {
 ORIG_ARGS=("$@")
 
 # ── 子命令 extensions：这里只**原样收走**整段参数（`extensions_parse_args` 再解析）──
-# 为什么不在最前面全解：`curl … | bash` 边下边跑，首屏提问前每多一行都是黑屏
-# （tests/test_install_wizard.py 用字节预算钉住）；通用循环届时看到空参数表。
+# 为什么不在最前面全解：`curl … | bash` 边下边跑，首屏提问前每行都是黑屏
+# （tests/test_install_wizard.py 钉字节预算）；通用循环届时看到空参数表。
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -125,6 +124,7 @@ while [ $# -gt 0 ]; do
     --with-flute)  FLUTE_MODE=yes; FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
     --skip-flute)  FLUTE_MODE=no;  FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
     --optional)    OPTIONAL_SELECTION="${2:-}"; OPTIONAL_GIVEN=1; shift 2 ;;
+    --update)      UPDATE_MODE="${2:-}"; shift 2 ;;
     --ext-version) EXT_VERSION_MODE="${2:-}"; shift 2 ;;
     --no-enable)   ENABLE=0; shift ;;
     --no-link)     LINK=0; shift ;;
@@ -2767,10 +2767,10 @@ optional_version_short() {  # <version> <commit>
   fi
 }
 
-# 更新策略的一句可复制命令（非法输入收口 / 已是最新提示 同源）
-optional_update_hint() {  # [id list]
-  printf 'bash %s/scripts/install.sh optional --optional %s --ext-version latest' \
-    "$SCRIPT_REPO" "${1:-web}"
+# 「稍后要更新」的一句可复制命令（非法输入收口 / 各阶段提示 同源）。
+# 用 `--update latest`（总开关）而不是 `--ext-version`：它一次管住框架 + 扩展。
+update_later_hint() {
+  printf 'bash %s/scripts/install.sh --update latest' "$SCRIPT_REPO"
 }
 
 # 来源是否与账本记录一致 ⇒ **覆盖与否的分界线**：
@@ -2836,51 +2836,29 @@ optional_upstream_commit() {  # <id>
   printf '%s' "${out:0:40}"
 }
 
-# ── 更新策略：重装时**问一次**（「更新到最新 / 保持不更新」）────────────────────
-# 决定顺序（先到先得）：
-#   ① `--ext-version` / `SHEPHERD_EXT_VERSION` 显式给出 ⇒ 不问人（直答）；
-#   ② 本次所选里**没有已装的 web/game** ⇒ 不问（没有可更新的东西）；
-#   ③ 无可读输入（CI / 容器 / `curl … | bash` 无 tty）⇒ 不问，默认 latest；
-#   ④ 有输入通道（fd 3 或 /dev/tty）⇒ 问一次；非法输入重问，3 次仍非法 ⇒ **keep** 收口
-#      （非法输入**绝不**触发覆盖）+ 一行可复制命令。
-# 结果写进全局（不靠 stdout 传值：提示要按顺序出现在用户眼前）：
+# ── 更新策略：**只读**（决策已在开头做过一次：update_ask_once）────────────────
+# 扩展阶段**不再单独提问** —— 这就是「一个决定贯穿全程」的落点：框架与扩展读同一个
+# `UPDATE_MODE`。取值顺序（更具体的先到先得）：
+#   ① `--ext-version` / `SHEPHERD_EXT_VERSION`（旧开关，保留为别名，行为不变）
+#   ② `--update` / `SHEPHERD_UPDATE_MODE` / 开头那次问答的结果
+#   ③ 都没有（理论上到不了：两个入口都会先决定）⇒ latest 兜底
+# 结果写进全局（不靠 stdout 传值）：
 #   OPT_UPDATE_MODE = latest|keep · OPT_UPDATE_INSTALLED = 有已装的 id 列表（可能为空）
 optional_update_mode() {  # <id list>
-  local ids="${1:-}" id="" ver="" sep=""
-  OPT_UPDATE_MODE=""; OPT_UPDATE_INSTALLED=""; OPT_UPDATE_LISTED=""
+  local ids="${1:-}" id=""
+  OPT_UPDATE_MODE=""; OPT_UPDATE_INSTALLED=""
   for id in $ids; do
     case "$id" in web|game) ;; *) continue ;; esac
     optional_installed "$id" || continue
     OPT_UPDATE_INSTALLED="${OPT_UPDATE_INSTALLED}${id} "
-    ver="$(optional_ledger_field "$id" 2)"
-    OPT_UPDATE_LISTED="${OPT_UPDATE_LISTED}${sep}$(optional_name "$id") ${ver:-（版本未记录）}"
-    sep=" · "
   done
   case "${EXT_VERSION_MODE:-}" in
     latest|keep) OPT_UPDATE_MODE="$EXT_VERSION_MODE"; return 0 ;;
   esac
-  if [ -z "$OPT_UPDATE_INSTALLED" ]; then OPT_UPDATE_MODE=keep; return 0; fi
-  if ! fd3_open && ! has_terminal; then OPT_UPDATE_MODE=latest; return 0; fi
-  fd3_open || exec 3</dev/tty
-  local raw="" attempt=0
-  printf '   已装组件：%s\n' "$OPT_UPDATE_LISTED"
-  printf '     1) 更新到最新（跟随 main）\n'
-  printf '     2) 保持不更新\n'
-  while :; do
-    raw="$(ask '   选择 [1-2，回车 = 1]' '1')"
-    case "$raw" in
-      1|latest|更新|更新到最新) OPT_UPDATE_MODE=latest; return 0 ;;
-      2|keep|不更新|保持|保持不更新) OPT_UPDATE_MODE=keep; return 0 ;;
-    esac
-    attempt=$((attempt + 1))
-    if [ "$attempt" -ge 3 ]; then
-      printf '   ⚠️  输入仍不合法（%s）⇒ 按「保持不更新」继续（不覆盖已装文件）\n' "$raw"
-      printf '        稍后要更新: %s\n' "$(optional_update_hint "$ids")"
-      OPT_UPDATE_MODE=keep
-      return 0
-    fi
-    printf '   ⚠️  输入不合法：%s（1 = 更新到最新 / 2 = 保持不更新 / 回车 = 1）\n' "$raw"
-  done
+  case "${UPDATE_MODE:-}" in
+    latest|keep) OPT_UPDATE_MODE="$UPDATE_MODE"; return 0 ;;
+  esac
+  OPT_UPDATE_MODE=latest
 }
 
 # 装一个组件。**失败隔离**：调用方只看 rc，不看这里怎么失败。
@@ -3090,9 +3068,18 @@ optional_switch_hint() {
 }
 
 # 用法错误：同一个决定不能有两个来源（`--optional` 与 flute 两开关），以及
-# `--optional` 的值必须认得。调用点在 main() 的第一步与非交互的身份收口之前
+# `--update` / `--optional` 的值必须认得。调用点在 main() 的第一步与非交互的身份收口之前
 # ⇒ **任何落盘之前**（用法错误一个目录 / 文件都不产生）。
 optional_check_flags() {
+  case "${UPDATE_MODE:-}" in
+    ""|latest|keep) ;;
+    *)
+      printf '⛔ --update / SHEPHERD_UPDATE_MODE 的值不认识：%s（可用 latest, keep）\n' \
+        "$UPDATE_MODE" >&2
+      printf '   用法错误（exit 2）。\n' >&2
+      exit 2
+      ;;
+  esac
   case "${EXT_VERSION_MODE:-}" in
     ""|latest|keep) ;;
     *)
@@ -3243,6 +3230,148 @@ optional_offer() {
   return 0
 }
 
+# ══ 更新策略 · 一个决策贯穿全程（框架 + 扩展同一套）══════════════════════════
+#
+# 设计：`docs/design/configuration.md` §7.3「安装物的更新策略」。
+# 为什么放在这里（而不是跟着各阶段各问一次）：安装器碰到的每一个 git 安装物——
+#   · 框架 `$INSTALL_DIR`（shepherd-flow 检出）
+#   · 扩展 `$SHEPHERD_HOME/extensions/web|game`
+#   · 牧笛（委派给它自己的引导件，本次只透传决定）
+# ——用的是**同一个决定、同一套守卫、同一种输出**。三次追问、三份判据 = 三种行为。
+#
+# 决定顺序（先到先得，只有 ④ 会问人）：
+#   ① `--update latest|keep`（总开关）⇒ 不问
+#   ② `SHEPHERD_UPDATE_MODE`（等价：同一问的直答，也是 exec 重跑的传递通道）⇒ 不问
+#   ③ 一个已装 unit 都没有（首次安装）⇒ 不问，keep（无副作用：没东西可更新）
+#   ④ 无可读输入（CI / 容器 / 无 tty）⇒ 不问，默认 latest
+#   ⑤ 有输入通道（fd 3 或 /dev/tty）⇒ 问**一次**；非法输入重问，3 次仍非法 ⇒ keep
+#      （非法输入**绝不**触发覆盖）
+# 结果写 `UPDATE_MODE` 并 `export SHEPHERD_UPDATE_MODE` 给子进程（扩展阶段、exec 重跑）。
+# 扩展阶段的 `--ext-version` / `SHEPHERD_EXT_VERSION` 保留为**别名**（更具体，优先级更高）。
+
+# 框架是不是一个 git 检出（`.git` 目录，或 worktree 的指针文件）
+framework_installed() { [ -e "$INSTALL_DIR/.git" ]; }
+
+# 框架当前提交的短 sha（7 位，与 self_update.sh 的输出同口径；拿不到 ⇒ 空）
+framework_head_short() {
+  local _h=""
+  _h="$(git -C "$INSTALL_DIR" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" || _h=""
+  printf '%s' "${_h:0:7}"
+}
+
+# 「已装」一行：`框架 edffe37 · Web 壳 0.2.0 · Game 0.1.0`（没有已装 unit ⇒ 空输出）。
+# `scope=ext` 只列扩展（`install.sh optional` 是可选组件的单独入口，它不动框架）。
+update_units_describe() {  # <all|ext>
+  local scope="${1:-all}" out="" ver="" id=""
+  if [ "$scope" = all ] && framework_installed; then
+    out="框架 $(framework_head_short)"
+  fi
+  for id in web game; do
+    optional_installed "$id" || continue
+    ver="$(optional_ledger_field "$id" 2)"
+    if [ -n "$out" ]; then out="${out} · "; fi
+    out="${out}$(optional_name "$id")${ver:+ $ver}"
+  done
+  printf '%s' "$out"
+}
+
+# 问一次（或直答）⇒ 写 UPDATE_MODE 并导出。
+update_ask_once() {  # <all|ext>
+  local scope="${1:-all}" listed="" raw="" attempt=0
+  # exec 重跑（框架刚被快进过）：**不再提问**，但 UPDATE_MODE 继续生效
+  # （扩展阶段仍按它执行 —— 这就是「一个决定管两头」）。
+  if [ "${SHEPHERD_SELF_UPDATED:-0}" = 1 ]; then
+    UPDATE_MODE="${UPDATE_MODE:-${SHEPHERD_UPDATE_MODE:-latest}}"
+    export SHEPHERD_UPDATE_MODE="$UPDATE_MODE"
+    return 0
+  fi
+  UPDATE_MODE="${UPDATE_MODE:-${SHEPHERD_UPDATE_MODE:-}}"
+  case "$UPDATE_MODE" in
+    latest|keep) export SHEPHERD_UPDATE_MODE="$UPDATE_MODE"; return 0 ;;
+  esac
+  listed="$(update_units_describe "$scope")"
+  if [ -z "$listed" ]; then
+    # 首次安装：没有任何已装 unit ⇒ 不问（keep 在这里无副作用）
+    UPDATE_MODE=keep
+    export SHEPHERD_UPDATE_MODE="$UPDATE_MODE"
+    return 0
+  fi
+  if ! fd3_open && ! has_terminal; then
+    UPDATE_MODE=latest
+    export SHEPHERD_UPDATE_MODE="$UPDATE_MODE"
+    return 0
+  fi
+  fd3_open || exec 3</dev/tty
+  printf '已装：%s\n' "$listed"
+  printf '  1) 全部更新到最新\n'
+  printf '  2) 全部保持不更新\n'
+  while :; do
+    raw="$(ask '选择 [1-2，回车 = 1]' '1')"
+    case "$raw" in
+      1|latest|更新|更新到最新) UPDATE_MODE=latest; break ;;
+      2|keep|不更新|保持|保持不更新) UPDATE_MODE=keep; break ;;
+    esac
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 3 ]; then
+      printf '   ⚠️  输入仍不合法（%s）⇒ 按「全部保持不更新」继续（不覆盖已装文件）\n' "$raw"
+      printf '        稍后要更新: %s\n' "$(update_later_hint)"
+      UPDATE_MODE=keep
+      break
+    fi
+    printf '   ⚠️  输入不合法：%s（1 = 全部更新到最新 / 2 = 全部保持不更新 / 回车 = 1）\n' "$raw"
+  done
+  export SHEPHERD_UPDATE_MODE="$UPDATE_MODE"
+}
+
+# 框架自更新 —— 唯一有**真实危险**的一处：`install.sh` 正在被执行时被 git 改写，
+# bash 会按旧偏移量读新文件的字节（读到错位内容）。因此动作全部交给
+# `scripts/self_update.sh`（纯 bash、另一进程），成功后**只做**一件事：exec 一份新的
+# bash 重跑安装器。
+#   · 只有正在执行的脚本**位于 `$INSTALL_DIR` 内**才 exec —— 来自别处（`curl | bash`
+#     的临时文件）时只更新目录并提示「从新目录重跑」，不死循环；
+#   · 重跑带 `SHEPHERD_SELF_UPDATED=1`（不再提问、不再更新 ⇒ 防环），
+#     `SHEPHERD_UPDATE_MODE` 原样传下去（扩展阶段仍按它执行）；
+#   · 任何非 0 结果都只是**一行提示**：安装继续用当前代码完成（更新失败 ≠ 装不上）。
+framework_update_apply() {
+  local rc=0 out="" self="" args=()
+  [ "${SHEPHERD_SELF_UPDATED:-0}" = 1 ] && return 0
+  framework_installed || return 0
+  if [ ! -f "$SCRIPT_DIR/self_update.sh" ]; then
+    printf '   ⚠️  框架自更新脚本缺失（%s/self_update.sh）⇒ 跳过框架更新\n' "$SCRIPT_DIR"
+    return 0
+  fi
+  args=(--dir "$INSTALL_DIR" --mode "${UPDATE_MODE:-latest}")
+  if [ "$DRY_RUN" -eq 1 ]; then args+=(--dry-run); fi
+  out="$(bash "$SCRIPT_DIR/self_update.sh" "${args[@]}" 2>&1)"
+  rc=$?
+  [ -n "$out" ] && printf '%s\n' "$out"
+  case "$rc" in
+    0)
+      self="$(realpath -- "${0:-}" 2>/dev/null || true)"
+      case "$self" in
+        "${INSTALL_DIR%/}"/*)
+          printf '↻ 框架已更新 ⇒ 用新代码重跑安装（不再提问）\n\n'
+          export SHEPHERD_SELF_UPDATED=1 SHEPHERD_UPDATE_MODE="${UPDATE_MODE:-latest}"
+          # 带上已经落定的 `--dir`：零参数向导里安装目录是**问**出来的，不在原始参数里
+          # ⇒ 不带它重跑会再问一次（「重跑不再提问」就破了）。
+          exec bash "$INSTALL_DIR/scripts/install.sh" --dir "$INSTALL_DIR" \
+            ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+          ;;
+        *)
+          printf '   ℹ️  本次运行的脚本不在 %s 内（curl | bash 的临时文件）⇒ 不自动重跑；\n' \
+            "$INSTALL_DIR"
+          printf '       从新目录重跑: bash %s/scripts/install.sh\n' "$INSTALL_DIR"
+          ;;
+      esac
+      ;;
+    10|11|12) : ;;   # 已是最新 / 跳过（keep · 脏 · 非 git）/ 分叉 —— self_update.sh 已说清
+    *)
+      printf '   ⚠️  框架更新没跑成（exit %s）⇒ 用当前代码继续安装（不影响安装结果）\n' "$rc"
+      ;;
+  esac
+  return 0
+}
+
 # ══ 子命令分派 · Subcommand dispatch ═══════════════════════════════════════
 # 三条平行入口（doctor / flute / link）在**定义之后**才执行 —— 重排后它们被推到
 # 向导段之后（那里才有位置放「问目录」）。守卫与 `wizard_wanted()` 各自显式排除它们。
@@ -3257,6 +3386,10 @@ fi
 # 与收尾那条路径**同一份实现**（同一份菜单 / 同一份依赖补全 / 同一份失败隔离）：
 # 「装完再装」「失败重试」与测试都用它。恒 exit 0（组件失败不改退出码）。
 if [ "$OPTIONAL_ONLY" -eq 1 ]; then
+  # 更新策略仍是「一次决定」：这个入口的安装物只有扩展 ⇒ 只列扩展（不动框架）。
+  # 用法错误（--update / --optional 的值不认识）仍要在**问人之前**收口。
+  optional_check_flags
+  update_ask_once ext
   optional_offer
   exit $?
 fi
@@ -4436,6 +4569,11 @@ stage_complete() {
 main() {
   # 用法错误（`--optional` 与 flute 两开关同时给）必须在**任何落盘之前**收口。
   optional_check_flags
+  # **一个决定贯穿全程**：更新到最新 / 保持不更新，只在这里问**一次**
+  # （在任何落盘之前 ⇒ 更新后重跑是安全的：前面没有任何阶段做过事）。
+  update_ask_once all
+  # 框架自更新（独立脚本 + exec 重跑）：更新成功时本函数**不返回**。
+  framework_update_apply
   printf '🐑 Shepherd 一键安装 · profile=%s · dir=%s · unit-dir=%s%s\n' \
     "${PROFILE:-—}" "$INSTALL_DIR" "$UNIT_DIR" "$([ "$DRY_RUN" -eq 1 ] && printf ' · DRY-RUN')"
 
@@ -4511,7 +4649,7 @@ exit 0
 #   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
 #   bash scripts/install.sh bundle [--bundle <产物>]                       # 探查内置运行时产物
 #   bash scripts/install.sh link [--dir <落点>]                            # 单独建 CLI 入口软链（重跑/测试）
-#   bash scripts/install.sh optional [--optional <list>] [--ext-version latest|keep] [--dry-run]   # 单独装可选组件（装完再装 / 重试）
+#   bash scripts/install.sh optional [--optional <list>] [--update latest|keep] [--dry-run]   # 单独装可选组件（装完再装 / 重试）
 #
 # 选项
 #   --dir DIR         安装目录（检出落点；默认 $HOME/.shepherd/shepherd-flow）
@@ -4538,10 +4676,15 @@ exit 0
 #   --optional LIST   装完直接装可选组件，**不问人**：LIST ∈ flute,web,game（逗号分隔）、
 #                     all、none（等价 SHEPHERD_OPTIONAL）。与 --with-flute / --skip-flute
 #                     互斥（exit 2，零落盘）。例：--optional web,game
-#   --ext-version V   已装扩展的**更新策略**（等价 SHEPHERD_EXT_VERSION）：
-#                     `latest` = 更新到最新（跟随 main；上游无新提交只报「已是最新」）、
-#                     `keep` = 保持不更新（一个字节都不碰、不 clone）。给了就不问人；
-#                     非交互默认 latest。其它值 ⇒ 用法错误（exit 2，零落盘）
+#   --update V        安装物的**更新策略**（总开关；等价 SHEPHERD_UPDATE_MODE）：
+#                     `latest` = 全部更新到最新（框架快进 + 扩展跟随 main）、
+#                     `keep` = 全部保持不更新（一个字节都不碰、不 clone、不 fetch）。
+#                     不给时：有已装 unit 且可交互 ⇒ 开头问一次；非交互 ⇒ latest；
+#                     首次安装（没有任何已装 unit）⇒ keep（无副作用）。
+#                     其它值 ⇒ 用法错误（exit 2，零落盘）
+#   --ext-version V   同上，但**只**管已装扩展（`latest` / `keep`）。保留为别名：
+#                     给了它就不问人；与 `--update` 同时给时以它为准（更具体）。
+#                     其它值 ⇒ 用法错误（exit 2，零落盘）
 #   --no-link         跳过 CLI 入口建链（~/.local/bin/shepherd → <落点>/.venv/bin/shepherd）
 #   --allow-foreign-home
 #                     放行「身份与落点」守卫：`$HOME` 与登录 home 不一致时**静默**继续
@@ -4614,6 +4757,41 @@ exit 0
 #   并打印**具体缺哪项 + 补法**；安装退出码仍为 0（缺值是部署侧的事，不是安装失败）。
 #   显式 `--no-enable` 依旧完全跳过这一段。
 #
+# 更新策略 · 一个决策贯穿全程（框架 / 扩展同一套）
+#   安装器碰到的每个 git 安装物都是一个 **unit**：框架（`$INSTALL_DIR`）、扩展
+#   （`$SHEPHERD_HOME/extensions/web|game`）、牧笛（委派给它自己的安装器，本次只透传
+#   决定）。三者的**决定 / 守卫 / 输出**是同一套 —— 不按仓库各写一份。
+#   问**一次**（在任何落盘之前；仅当至少有一个已装 unit）：
+#     已装：框架 edffe37 · Web 0.2.0 · Game 0.1.0
+#       1) 全部更新到最新
+#       2) 全部保持不更新
+#     选择 [1-2，回车 = 1]：
+#   结果写 `UPDATE_MODE` 并导出 `SHEPHERD_UPDATE_MODE` 给子进程（扩展阶段 / exec 重跑）。
+#   显式：`--update latest|keep` / `SHEPHERD_UPDATE_MODE`（给了就不问）；扩展另有更具体的
+#   别名 `--ext-version` / `SHEPHERD_EXT_VERSION`（行为不变，优先级更高）。
+#   非交互（无 fd 3 且无 /dev/tty）⇒ 不问，默认 `latest`；首次安装（没有任何已装 unit）
+#   ⇒ 不问，`keep`（无副作用）。非法输入重问 3 次 ⇒ `keep`（**绝不**因非法输入触发覆盖）。
+#   守卫（每个 unit 一律三条，缺一不可）：
+#     1) 是 git 检出 —— 不是（tarball / 手工拷贝）⇒ 跳过，明说原因，不失败
+#     2) 工作区干净 —— `git status --porcelain` 非空 ⇒ 跳过并报「有 N 处未提交改动」；
+#        **不 stash、不 reset、不 clean**
+#     3) 只做快进 —— `git merge --ff-only`（先 `git fetch --prune`）；分叉（本地有自己的
+#        提交）⇒ 拒绝并给一条可复制命令，**不 rebase、不猜**
+#   框架自更新**必须**走独立脚本 `scripts/self_update.sh`（纯 bash，不依赖 venv / python）：
+#   `install.sh` 正在被执行时被 git 改写，bash 会按旧偏移读到错位字节 ⇒ 更新成功后
+#   `exec bash "$INSTALL_DIR/scripts/install.sh" "$@"` 用**新代码**重跑，带
+#   `SHEPHERD_SELF_UPDATED=1` 防环（重跑不再提问，但 `UPDATE_MODE` 继续生效）。
+#   只有正在执行的脚本**在 `$INSTALL_DIR` 内**才自动重跑；来自别处（`curl | bash` 的
+#   临时文件）⇒ 只更新目录 + 提示「从新目录重跑」，不 exec、不死循环。
+#   输出（所有 unit 一种格式）：
+#     🔄 框架 edffe37 → 4a1b2c3（已快进）        ✅ 框架 已是最新（edffe37），未改动
+#     ⏭ 框架 保持 edffe37（未更新）              ⚠️ 框架 未更新：工作区有 3 处未提交改动
+#     ⛔ 框架 未更新：本地与上游已分叉（本地 2 个提交），不自动合并
+#     🔄 0.1.0 (a1b2c3d) → 0.2.0 (e4f5g6h)     （扩展沿用这一行）
+#   更新失败**不影响安装**：除「已更新」外的任何结果都只打一行提示，安装继续用当前代码
+#   完成（安装器退出码不变）。分因码见 `bash scripts/self_update.sh --help`
+#   （0 已更新 / 10 已是最新 / 11 跳过 / 12 分叉 / 2 真错误）。
+#
 # 可选组件 · 多选菜单（牧笛 / Web 壳 / Game 垂类）
 #   九阶段跑完之后问**一次**（不是三次追问），读的是同一条 fd 3：
 #     ▶ 可选组件 · 牧笛 · Web 壳 · Game 垂类（可多选，回车 = 都不装）
@@ -4634,17 +4812,11 @@ exit 0
 #   `extensions install` 的 rc **加**回读 `$SHEPHERD_HOME/extensions/<name>` +
 #   契约文件（shell.json / vertical.yaml）非空 —— 只看目录会把「⛔ 冲突」也印成 ✅。
 #   版本与 commit 从 extensions.json 取（用落点解释器读账本，不 grep 目录猜）。
-#   重装时的**更新策略**（本次所选里有已装的 Web 壳 / Game 时问一次；一个都没装就不问）：
-#     已装组件：Web 壳 0.1.0 · Game 0.1.0
-#       1) 更新到最新（跟随 main）        2) 保持不更新
-#     选择 [1-2，回车 = 1]：
-#     · 1 = **显式授权覆盖**：上游有新提交 ⇒ `extensions install --force`，装完打印
-#       `0.1.0 (a1b2c3d) → 0.2.0 (e4f5g6h)`；上游提交与已装相同 ⇒「已是最新」，不覆盖；
-#     · 2 = 不 clone、不调 extensions install，只报「⏭ Web 壳 保持 0.1.0（未更新）」
-#       （仍计为已装，不算失败）；
-#     · 非法输入重问，3 次仍非法 ⇒ 按「保持不更新」收口（非法输入**绝不**触发覆盖）+ 一行命令；
-#     · 非交互不问、默认 latest；`--ext-version latest|keep` / `SHEPHERD_EXT_VERSION` 直答；
-#     · 来源与账本不一致（换源）⇒ 不自动覆盖，只报原因 + 带 `--force` 的命令。
+#   重装时的**更新策略**不在这里问 —— 决策在开头**一次**定下（见「更新策略」段），
+#   扩展阶段只是**读** `UPDATE_MODE`：`latest` ⇒ 已装且上游有新提交时显式授权覆盖
+#   （`extensions install --force`，打印 `0.1.0 (a1b2c3d) → 0.2.0 (e4f5g6h)`）；
+#   `keep` ⇒ 不 clone、不调 extensions install，只报「⏭ Web 壳 保持 0.1.0（未更新）」。
+#   来源与账本不一致（换源）⇒ 不自动覆盖，只报原因 + 带 `--force` 的命令。
 #   网页端 · shepherd-web.service
 #     Web 壳 / 垂类由**独立的** `shepherd-web.service` 消费（网关进程不起 HTTP 服务，
 #     unit 里的 WEB_UI_DIR / SHEPHERD_VERTICAL 没有消费者）⇒ 装完只做：
@@ -4734,6 +4906,10 @@ exit 0
 #   SHEPHERD_FLUTE_INSTALL_URL 牧笛引导件地址（默认见 FLUTE_INSTALL_URL_DEFAULT）；
 #                             可给本地路径 / file:// ⇒ 测试与内网打桩
 #   SHEPHERD_OPTIONAL         可选组件清单（等价 --optional：flute,web,game / all / none）
+#   SHEPHERD_UPDATE_MODE      安装物的更新策略（等价 --update：latest / keep）。
+#                             也是 exec 重跑时把「开头那次问答」传给新进程的通道
+#   SHEPHERD_SELF_UPDATED     1 = 框架刚被自更新过（安装器自己设；重跑时不再提问、
+#                             不再更新 —— 防环）。不要手工设，除非在复现这条路径
 #   SHEPHERD_EXT_VERSION      已装扩展的更新策略（等价 --ext-version：latest / keep）
 #   SHEPHERD_EXT_SRC_WEB      Web 壳来源（默认 git@github.com:shepherd-io/shepherd-web.git）
 #   SHEPHERD_EXT_SRC_GAME     Game 垂类来源（默认 git@github.com:shepherd-io/shepherd-game.git）
