@@ -26,7 +26,7 @@ FEISHU_BASE = "https://open.feishu.cn/open-apis"
 
 #: 飞书域名覆盖的环境变量名 · Env var overriding the Feishu base URL.
 #: 与模型端点（``SHEPHERD_BASE_URL``）**同构**：属实例配置，写进 ``profile.env``
-#: （systemd ``EnvironmentFile=`` 加载），安装器只留占位注释、不写值。
+#: （systemd ``EnvironmentFile=`` 加载），安装器只留键名（生效空行）、不写值。
 FEISHU_BASE_ENV_VAR = "FEISHU_BASE_URL"
 
 

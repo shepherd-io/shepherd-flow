@@ -3818,11 +3818,32 @@ PY
 }
 
 # ── 5 config ──────────────────────────────────────────────────────────
+# env 骨架**齐全性**补齐 · 单一入口（新装与重装走同一段，避免两套逻辑）
+# 为什么需要：重装时两份 env 只做「存在就跳过」⇒ 老实例的骨架停在生成那天，后来新增
+# 的键（SHEPHERD_BASE_URL / SHEPHERD_API_STYLE / FEISHU_BASE_URL …）永远补不进来。
+# 这里只**追加缺失的键**（追加到文件末尾的标记块），已有行一个字不动；
+# 也**永不**让安装失败（判据是「骨架是否齐全」，不是「凭据是否填好」——后者是 enable 预检的事）。
+env_skeleton_align() {
+  local target="$1" out="" rc=0 line=""
+  out="$("$VENV_PY" -m shepherd.deploy.env_skeleton check \
+      --target "$target" --profile "${PROFILE:-}" \
+      --shepherd-home "$SHEPHERD_HOME" --repair 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '   ⚠️  %s.env 骨架检查没跑起来（rc=%s）⇒ 跳过（不影响安装）\n' "$target" "$rc"
+    return 0
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] && printf '%s\n' "   $line"
+  done <<<"$out"
+  return 0
+}
+
 stage_config() {
   if [ "$DRY_RUN" -eq 1 ]; then dry_skip "生成键名骨架（已存在则不覆盖）: $SHEPHERD_HOME/shared.env"; return 0; fi
   local f="$SHEPHERD_HOME/shared.env"
   if [ -e "$f" ]; then
     printf '   ℹ️  %s 已存在 ⇒ 不覆盖（幂等；值是你注入的，脚本永不碰）\n' "$f"
+    env_skeleton_align shared
     return 0
   fi
   # 键名从**代码内置 provider 注册表**推导（单一真源），不在这里另抄一份
@@ -3845,6 +3866,8 @@ stage_config() {
   )
   chmod 600 "$f"
   printf '   ✅ 已生成键名骨架（**无任何凭据值**）: %s（权限 600）\n' "$f"
+  # 新装也走同一入口：骨架刚写完就体检一次（两套分支一套逻辑）
+  env_skeleton_align shared
 }
 
 # ── 6 profile ─────────────────────────────────────────────────────────
@@ -3875,7 +3898,8 @@ stage_profile() {
       "$VENV/bin/shepherd" profile create "$PROFILE" --name "$NAME" --model "$MODEL" \
       --gateway-mode standalone --base-dir "$SHEPHERD_HOME" || return 1
   fi
-  # 实例级环境骨架（键名 only）+ 人格骨架 —— 都已存在则不覆盖
+  # 实例级环境骨架（键名 only）+ 人格骨架 —— 已存在的**值**一律不覆盖（骨架齐全性补齐
+  # 只追加缺失的键，见 env_skeleton_align）
   local pf="$pdir/profile.env"
   if [ ! -e "$pf" ]; then
     (
@@ -3885,16 +3909,21 @@ stage_profile() {
         printf '# 只列**键名**：值由部署侧注入（权限 600，不进仓库、不进日志）。\n\n'
         printf 'FEISHU_APP_ID=\nFEISHU_APP_SECRET=\n'
         printf '\n# 飞书域名（留空 = 官方 open.feishu.cn；Lark 国际版填 https://open.larksuite.com/open-apis）\n'
-        printf '# FEISHU_BASE_URL=\n'
-        printf '\n# 自定义模型端点（留空 = 用 provider 内置官方端点）\n'
-        printf '# SHEPHERD_BASE_URL=http://127.0.0.1:8000/v1\n'
+        printf 'FEISHU_BASE_URL=\n'
+        printf '\n# 自定义模型端点（留空 = 用 provider 内置官方端点；填前缀，如 http://127.0.0.1:8000/v1）\n'
+        printf 'SHEPHERD_BASE_URL=\n'
         printf '# 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）\n'
-        printf '# SHEPHERD_API_STYLE=\n'
+        printf 'SHEPHERD_API_STYLE=\n'
       } >"$pf"
     )
     chmod 600 "$pf"
     printf '   ✅ 已生成实例环境骨架: %s\n' "$pf"
   fi
+  # 骨架齐全性补齐（**新装与重装同一入口**）：只追加缺失的键，已有行不动。
+  # 这里**再查一次 shared**：profile.yaml 现在才存在 ⇒ 自定义 `model.api_key_env`
+  # （provider 注册表里没有的键名）此刻才判得出来（stage 5 时还判不出）。
+  env_skeleton_align shared
+  env_skeleton_align profile
   local soul="$pdir/soul.md"
   if [ ! -e "$soul" ]; then
     {

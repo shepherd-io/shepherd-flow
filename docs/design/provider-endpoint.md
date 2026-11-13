@@ -32,7 +32,7 @@ DeepSeek 的权重是开源的，实际部署里至少有三种端点形态：
 ## 三、设计决策
 
 **D1 · 端点属实例配置，与 API Key 同构（手动配置）**
-不新增向导问题、不新增 `--base-url` 参数。端点和 key 一样，写进实例环境文件（`profile.env`，由 systemd `EnvironmentFile=` 加载），安装器只写**占位注释**，值由部署侧注入。
+不新增向导问题、不新增 `--base-url` 参数。端点和 key 一样，写进实例环境文件（`profile.env`，由 systemd `EnvironmentFile=` 加载），安装器只写**键名**（生效空行，不写值），值由部署侧注入。
 
 理由：端点是部署拓扑的一部分（哪台机器、哪个端口、有没有反代），不是每个装框架的人都需要回答的问题；把它塞进向导会让「三问路径」和它的测试全部变长，收益不成比例。
 
@@ -69,15 +69,22 @@ SHEPHERD_API_STYLE / model.api_style（显式）
 **D7 · provider 名单不再硬编码**
 合法 provider 名 = `providers` 段已声明的键 ∪ 内置名单。未知名但配了 `base_url` ⇒ 允许，给一条「非内置 provider」提示。
 
-**D8 · 安装器只写占位**
-`profile.env` 骨架追加两行（注释形态，不产生空值变量）：
+**D8 · 安装器只写键名（生效空行，不写值）**
+`profile.env` 骨架给出**键 + 一行说明**，值是空的（`KEY=`，不是注释）：空值语义 = 未设置
+（`resolve_base_url` 空串跳过、`config_validator.from_env = bool(value) and …`）⇒ 用户不必先
+把 `#` 摘掉就能就地填值，安装器的「骨架齐全性」检查也因此**补 0 项**：
 
 ```
-# 自定义模型端点（留空 = 用 provider 内置官方端点）
-# SHEPHERD_BASE_URL=http://127.0.0.1:8000/v1
+# 自定义模型端点（留空 = 用 provider 内置官方端点；填前缀，如 http://127.0.0.1:8000/v1）
+SHEPHERD_BASE_URL=
 # 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）
-# SHEPHERD_API_STYLE=
+SHEPHERD_API_STYLE=
 ```
+
+⚠️ 反例 —— **不要**把模型 key 也写进 `profile.env`：unit 里两个 `EnvironmentFile=` 都加载、
+**后者覆盖前者**，而 `SHEPHERD_API_KEY=` 这种空赋值会把 `shared.env` 的真 key **置空**
+（systemd 实测：`K1=real` 在前、`K1=` 在后 ⇒ 进程里 `K1=""`）。所以模型 key 只出现在
+`shared.env`（见 `src/shepherd/deploy/env_skeleton.py`）。
 
 **D9 · doctor G 按端点探**
 从「生效端点」解析 scheme / host / port：`http` 默认 80、`https` 默认 443，显式端口优先；`http` 不做 TLS 握手；输出标注「官方端点 / 自定义端点」。

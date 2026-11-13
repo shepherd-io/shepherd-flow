@@ -5,6 +5,7 @@
 
 - 生成器与安装入口：``src/shepherd/deploy/service_unit.py``
 - ``profile.yaml`` 顶层 ``role`` 补齐：``src/shepherd/deploy/profile_role.py``
+- 两份 env 骨架的**齐全性检查与幂等补齐**：``src/shepherd/deploy/env_skeleton.py``
 
 Design: docs/design/configuration.md
 """

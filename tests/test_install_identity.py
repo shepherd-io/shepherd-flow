@@ -184,21 +184,25 @@ def test_end_to_end_admin_instance_materializes_framework_default_identity(tmp_p
     assert config["role"] == roles.ROLE_PLATFORM_ADMIN        # 名字不赋权：role 必须显式写
     assert config["profile"]["name"] == FRAMEWORK_DEFAULT_NAME
 
-    # 实例环境骨架：只写键名 + 模型端点的**占位注释**（不写值，权限 600）
+    # 实例环境骨架：只写键名 + 模型端点的**生效空行**（不写值，权限 600）
     # —— 端点是部署拓扑，与 API Key 同构，由部署侧注入
     # （设计 docs/design/provider-endpoint.md D8）。
     profile_env = profile_dir / "profile.env"
     skeleton = profile_env.read_text()
     assert "FEISHU_APP_ID=\n" in skeleton
-    # 飞书域名占位（设计 docs/design/configuration.md §7.1）：两行注释、不写值
+    # 飞书域名占位（设计 docs/design/configuration.md §7.1）：一行注释 + 生效空行
     assert "# 飞书域名（留空 = 官方 open.feishu.cn；Lark 国际版填 https://open.larksuite.com/open-apis）\n" in skeleton
-    assert "# FEISHU_BASE_URL=\n" in skeleton
-    assert "# SHEPHERD_BASE_URL=http://127.0.0.1:8000/v1\n" in skeleton
-    assert "# SHEPHERD_API_STYLE=\n" in skeleton
-    # 占位是**注释**：不产生空值变量（空值变量会被 systemd 当真值加载）
-    assert "\nSHEPHERD_BASE_URL=" not in skeleton
-    assert "\nSHEPHERD_API_STYLE=" not in skeleton
-    assert "\nFEISHU_BASE_URL=" not in skeleton
+    assert "\nFEISHU_BASE_URL=\n" in skeleton
+    # 端点键是**生效空行**（不是注释）：空值 = 未设置，消费者逐条核对过 ——
+    # `resolve_base_url` 空串跳过、`config_validator.from_env = bool(value) and …`
+    # ⇒ 用户可以「看见键名」又能直接就地填值；骨架因此自足（安装器的骨架齐全性
+    # 检查跑完补 0 项）。理由见 `src/shepherd/deploy/env_skeleton.py` 模块头。
+    assert "\nSHEPHERD_BASE_URL=\n" in skeleton
+    assert "\nSHEPHERD_API_STYLE=\n" in skeleton
+    assert "# 自定义模型端点（留空 = 用 provider 内置官方端点；填前缀，如 http://127.0.0.1:8000/v1）\n" in skeleton
+    assert "# 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）\n" in skeleton
+    # 模型 key **不**进 profile.env：它是后加载的那份，空赋值会把 shared.env 的真 key 清掉
+    assert "\nSHEPHERD_API_KEY=\n" not in skeleton
     assert (profile_env.stat().st_mode & 0o777) == 0o600
 
     # 单元名由角色派生（管理员形态），单一真源在生成器

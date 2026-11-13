@@ -233,14 +233,19 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
 
 **模型端点：base URL + 接口风格（两键手册）**：同一个模型可以跑在**不同端点**上（官方 /
 第三方转发 / 自建推理服务），端点属**实例配置**，与 API Key 同构 —— 写进 `profile.env`
-（systemd `EnvironmentFile=` 加载），安装器只留**占位注释**（不写值），值由部署侧注入：
+（systemd `EnvironmentFile=` 加载），安装器只留**键名**（生效空行，不写值），值由部署侧注入：
 
 ```sh
-# 自定义模型端点（留空 = 用 provider 内置官方端点）
-# SHEPHERD_BASE_URL=http://127.0.0.1:8000/v1
+# 自定义模型端点（留空 = 用 provider 内置官方端点；填前缀，如 http://127.0.0.1:8000/v1）
+SHEPHERD_BASE_URL=
 # 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）
-# SHEPHERD_API_STYLE=
+SHEPHERD_API_STYLE=
 ```
+
+空值 = 未设置（`resolve_base_url` 空串跳过、`config_validator.from_env = bool(value) and …`），
+所以生效空行与「没写」等价，用户不必先摘 `#` 就能填。**重装时**安装器还会比对一次期望键
+集合、把缺失的键追加到文件末尾的标记块里（只追加、不改任何已有行；幂等）——
+见 `src/shepherd/deploy/env_skeleton.py`。
 
 - **`SHEPHERD_BASE_URL`** —— 端点**前缀**（客户端自己拼 `/v1/messages` 或
   `/chat/completions`）。生效优先级：
@@ -314,11 +319,11 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
 **飞书域名：`FEISHU_BASE_URL`（一键手册）**：飞书开放平台的**域名**也可能不是官方
 `open.feishu.cn` —— **Lark 国际版**是 `open.larksuite.com`，自建网关/反代又各自不同。
 域名属**实例配置**，与 API Key、模型端点**同构**：写进 `profile.env`（systemd
-`EnvironmentFile=` 加载），安装器只留**占位注释**（不写值），值由部署侧注入：
+`EnvironmentFile=` 加载），安装器只留**键名**（生效空行，不写值），值由部署侧注入：
 
 ```sh
 # 飞书域名（留空 = 官方 open.feishu.cn；Lark 国际版填 https://open.larksuite.com/open-apis）
-# FEISHU_BASE_URL=
+FEISHU_BASE_URL=
 ```
 
 - **`FEISHU_BASE_URL`** —— 飞书开放平台 API 的**前缀**（客户端自己拼
@@ -358,6 +363,15 @@ bash 只调它，不自己判）：
 
 任一项不满足 ⇒ 单元**照落盘**但**不 enable**，并打印**缺哪项 + 补法**；安装退出码仍为 `0`
 （缺值是部署侧的事，不是安装失败）。显式 `--no-enable` 仍保留为覆盖开关（人在明知后果时可用）。
+
+**env 骨架齐全性 · 每次安装都查**（`src/shepherd/deploy/env_skeleton.py`）：期望键集合从**代码**
+推，不在 bash 里另抄一份 —— `shared.env` = provider 注册表 `api_key_env` 全集 ∪ 该 profile 的
+`model.api_key_env` ∪ `SHEPHERD_WORKSPACE`；`profile.env` = 飞书凭据两键（仅飞书实例）+ 三项端点键
+（`FEISHU_BASE_URL` / `SHEPHERD_BASE_URL` / `SHEPHERD_API_STYLE`）。**新装**骨架写完就跑一次
+（骨架自足 ⇒ 补 0 项）；**重装**时缺失的键**追加**到文件末尾的标记块里 —— 只追加、不改任何已有行
+（值 / 注释 / 顺序都不动），连跑两次幂等，权限与属主保持 `600`。必填为空只报告 + 打印补法
+（那是 enable 预检的事），这一阶段**永不**让安装失败。
+⚠️ 模型 key **不**进 `profile.env`：它是后加载的那份，`KEY=` 空赋值会把 `shared.env` 的真 key 置空。
 
 **凭据解析 · 单一真源**（`src/shepherd/feishu_credentials.py`）：网关（`run_feishu.py`）、
 启动播报（`scripts/startup_notify.py`）、审计脚本（`scripts/feishu-message-audit.py`）、
