@@ -56,15 +56,23 @@ if not profile_id_is_explicit():
         flush=True,
     )
 SHEPHERD_HOME = get_shepherd_home()
-CREDS_FILE = os.path.join(SHEPHERD_HOME, f"feishu-creds-{PROFILE}.json")
-if not os.path.exists(CREDS_FILE):
-    CREDS_FILE = os.path.join(SHEPHERD_HOME, "feishu-creds.json")
 
-with open(CREDS_FILE) as f:
-    creds = json.load(f)
-vals = list(creds.values())
-APP_ID = vals[0]
-APP_SECRET = vals[1]
+# ── 飞书凭据：**单一真源**（env → per-profile JSON → 全局 JSON）─────────────
+# 解析顺序与 doctor / 启动播报 / 审计脚本**共用** ``shepherd.feishu_credentials``
+# —— 此前本文件只认 JSON，而安装器只写 env 键名骨架 ⇒「环境里有凭据、网关仍崩在
+# FileNotFoundError」。解析失败属**配置类错误**：打印可直接照做的人话后以 2 退出
+# （unit 侧 ``RestartPreventExitStatus=2`` ⇒ 确定性错误不再进重启风暴），
+# 且**绝不**抛 traceback（那不是给人看的东西）。
+from shepherd.feishu_credentials import (  # noqa: E402
+    CredentialError,
+    resolve_feishu_credentials,
+)
+
+try:
+    APP_ID, APP_SECRET = resolve_feishu_credentials(PROFILE, home=SHEPHERD_HOME)
+except CredentialError as exc:
+    print(f"[{PROFILE}] ⛔ {exc}", file=sys.stderr, flush=True)
+    sys.exit(2)
 
 from lark_oapi.core.const import FEISHU_DOMAIN
 from lark_oapi.core.json import JSON as LarkJSON

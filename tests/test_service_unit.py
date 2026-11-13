@@ -131,6 +131,8 @@ def test_required_unit_directives_present(tmp_path):
         "ExecStartPost=",
         "WorkingDirectory=",
         "Restart=always",
+        # 配置类退出码（2）不重启：确定性错误不许进重启风暴（实测重启 462 次的现场）
+        "RestartPreventExitStatus=2",
         "KillSignal=SIGTERM",
         "TimeoutStopSec=210",
     ):

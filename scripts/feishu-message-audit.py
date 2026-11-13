@@ -46,6 +46,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
+from shepherd.feishu_credentials import (  # noqa: E402
+    CredentialError,
+    resolve_feishu_credentials,
+)
 from shepherd.gateway.feishu_adapter import FeishuAdapter
 from shepherd.gateway.status import TOOL_ACTION_ICONS, TOOL_ICONS
 
@@ -75,24 +79,21 @@ _RE_PROGRESS_LINE = _progress_line_re()
 # ── 凭据 / 会话 ──────────────────────────────────────────────────────────────
 
 
-def _resolve_paths(profile: str, shepherd_home: str) -> tuple[Path, Path]:
-    """→ ``(凭据文件, profile 目录)``：与 ``run_feishu`` **同一套解析顺序**."""
-    home = Path(shepherd_home)
-    creds = home / f"feishu-creds-{profile}.json"
-    if not creds.exists():
-        creds = home / "feishu-creds.json"
-    return creds, home / "profiles" / profile
+def _resolve_paths(profile: str, shepherd_home: str) -> Path:
+    """→ profile 目录（凭据解析已收口到 ``shepherd.feishu_credentials``）."""
+    return Path(shepherd_home) / "profiles" / profile
 
 
-def _load_credentials(creds_file: Path) -> tuple[str, str]:
-    """读凭据（``run_feishu`` 用的是**位置取值**：第 1 个 app_id、第 2 个 secret）."""
-    if not creds_file.exists():
-        raise SystemExit(f"❌ 找不到凭据文件：{creds_file}")
-    with open(creds_file) as f:
-        vals = list(json.load(f).values())
-    if len(vals) < 2:
-        raise SystemExit(f"❌ 凭据文件字段不足（需要 app_id + app_secret）：{creds_file}")
-    return str(vals[0]), str(vals[1])
+def _load_credentials(profile: str, shepherd_home: str) -> tuple[str, str]:
+    """凭据 —— 与网关 / 启动播报**同一个** resolver（env → per-profile JSON → 全局 JSON）.
+
+    此前这里只认 JSON，于是「环境里配好了凭据」的实例在审计脚本里看不了消息 ——
+    同一个仓里第 2/3 套口径必然漂移，故统一走 resolver；缺凭据 ⇒ 用它的人话退出。
+    """
+    try:
+        return resolve_feishu_credentials(profile, home=shepherd_home)
+    except CredentialError as exc:
+        raise SystemExit(f"❌ {exc}") from exc
 
 
 def _chat_from_profile(profile_dir: Path) -> str:
@@ -188,8 +189,8 @@ async def _run(args: argparse.Namespace) -> int:
     if not profile:
         raise SystemExit("❌ 需要 --profile（或用 SHEPHERD_PROFILE / --chat 直接指定会话）")
 
-    creds_file, profile_dir = _resolve_paths(profile, shepherd_home)
-    app_id, app_secret = _load_credentials(creds_file)
+    profile_dir = _resolve_paths(profile, shepherd_home)
+    app_id, app_secret = _load_credentials(profile, shepherd_home)
 
     chat_id = args.chat or _chat_from_profile(profile_dir)
     if not chat_id:

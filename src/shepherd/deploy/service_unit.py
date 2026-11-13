@@ -303,6 +303,10 @@ ExecStart={params.venv_python} {params.gateway_entry}
 ExecStartPost={params.notify_python} {params.startup_notify} {params.profile}
 WorkingDirectory={params.repo}
 Restart=always
+# 配置类退出码（2 = 缺凭据 / 技能重名等「重试一万次也一样」的错误）**不重启**：
+# 否则一次确定的配置错误会变成每 5 秒一次的无限重启（实测重启计数 462），
+# 日志刷屏之外，还让 `systemctl status` 永远停在 activating。运维层失败（1）照旧重试。
+RestartPreventExitStatus=2
 RestartSec=5
 RestartMaxDelaySec=60
 RestartSteps=3

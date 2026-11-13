@@ -92,3 +92,59 @@ def test_script_routes_its_message_through_the_shared_renderer():
         if isinstance(n, ast.FunctionDef) and n.name == "_run_fallback"
     )
     assert "sleep" not in ast.dump(fallback), "主路径不得再盲等"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# $MAINPID 止损：主进程已退出 ⇒ 不等 120 s
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _load_script_module():
+    """把 ``scripts/startup_notify.py`` 当模块载入（它自带 ``__main__`` 守卫）。"""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("startup_notify_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _dead_pid() -> int:
+    """拿一个**确定已退出**的进程号（fork 一个立刻退出的子进程并 wait 掉）。"""
+    import subprocess
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait(timeout=60)
+    return proc.pid
+
+
+def test_main_pid_unset_keeps_old_behaviour(monkeypatch):
+    """手工运行（无 ``$MAINPID``）⇒ 不误判，照常等标记。"""
+    mod = _load_script_module()
+    monkeypatch.delenv("MAINPID", raising=False)
+    assert mod._main_pid() is None
+    assert mod._main_pid_gone() is None
+
+
+def test_main_pid_alive_is_not_treated_as_gone(monkeypatch):
+    mod = _load_script_module()
+    monkeypatch.setenv("MAINPID", str(os.getpid()))
+    assert mod._main_pid_gone() is None
+
+
+def test_run_fallback_returns_immediately_when_main_pid_is_gone(monkeypatch, capsys):
+    """主进程已退出 ⇒ 立即收工（退出码 0），**不**去轮询就绪标记。"""
+    mod = _load_script_module()
+    monkeypatch.setenv("MAINPID", str(_dead_pid()))
+
+    def _boom(*args, **kwargs):  # pragma: no cover - 调用即失败
+        raise AssertionError("主进程都没了，不该等就绪标记")
+
+    monkeypatch.setattr(mod, "poll_ready", _boom)
+    rc = mod._run_fallback(
+        app_id="", app_secret="", home_channel="", name="demo", icon="", platforms=[]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "已退出" in captured.out

@@ -515,7 +515,7 @@ def test_missing_api_key_names_the_key(tmp_path):
 
 
 def test_feishu_reference_empty_is_fail(tmp_path):
-    """``profile.env`` 的飞书键（app_id_env 同名）为空 ⇒ FAIL，且只报空/非空。"""
+    """``profile.env`` 的飞书键（app_id_env 同名）为空且无凭据 JSON ⇒ FAIL，并说清网关读哪两种形态。"""
     checkout = _checkout_with_venv(tmp_path)
     home, shepherd_home, unit_dir = _healthy_world(tmp_path)
     _write_env(
@@ -527,8 +527,10 @@ def test_feishu_reference_empty_is_fail(tmp_path):
     )
     line = _line(proc, "C4 飞书凭据引用")
     assert line.startswith("[FAIL]"), line
+    # 判据走运行期同一个 resolver ⇒ 文案按**来源**说话（不再是「profile.env 里没填」）：
+    # 断言语义两段（读不到凭据 + 指名缺的键），不锁具体措辞。
+    assert "网关读不到凭据" in line
     assert "FEISHU_APP_ID" in line
-    assert "未填" in line
 
 
 def test_shared_env_permissions_too_open_is_fail(tmp_path):

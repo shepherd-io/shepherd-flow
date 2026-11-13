@@ -32,8 +32,12 @@ if os.path.join(_ROOT, "src") not in sys.path:
 import requests  # noqa: E402
 import yaml  # noqa: E402
 
+from shepherd.feishu_credentials import (  # noqa: E402
+    CredentialError,
+    resolve_feishu_credentials,
+)
 from shepherd.locales import LocaleManager  # noqa: E402
-from shepherd.paths import get_profile_config_path  # noqa: E402
+from shepherd.paths import get_profile_config_path, get_shepherd_home  # noqa: E402
 from shepherd.readiness import (  # noqa: E402
     DEFAULT_TIMEOUT_SECONDS,
     is_fresh_marker,
@@ -56,29 +60,27 @@ PLATFORM_NAMES = {
     "cli": "命令行",
 }
 
-SHEPHERD_HOME = os.path.expanduser("~/.shepherd")
+SHEPHERD_HOME = get_shepherd_home()
 
 
 # ── 配置与凭据 · Config & credentials ─────────────────────────────────
 
 
 def _load_credentials() -> tuple[str, str]:
-    """(app_id, app_secret) —— per-profile 凭据文件优先，其次环境变量。"""
-    creds_file = os.path.join(SHEPHERD_HOME, f"feishu-creds-{PROFILE}.json")
-    if not os.path.exists(creds_file):
-        creds_file = os.path.join(SHEPHERD_HOME, "feishu-creds.json")
-    app_id = app_secret = ""
-    if os.path.exists(creds_file):
-        try:
-            with open(creds_file) as fh:
-                creds = json.load(fh)
-            app_id = creds.get("app_id", "")
-            app_secret = creds.get("app_secret", "")
-        except Exception:
-            pass
-    return app_id or os.environ.get("FEISHU_APP_ID", ""), (
-        app_secret or os.environ.get("FEISHU_APP_SECRET", "")
-    )
+    """(app_id, app_secret) —— 走**运行期同一个** resolver（env → per-profile JSON → 全局 JSON）。
+
+    此前是「JSON → env 兜底」，与网关（只认 JSON）**不同源** —— 两份口径各自漂移，
+    才会出现「安装器只写 env 骨架、网关只读 JSON」。现在三处调用方（网关 / 本脚本 /
+    审计脚本）共用 ``shepherd.feishu_credentials``，解析顺序只有一处定义。
+
+    ⚠️ 本脚本是 ``ExecStartPost``，退出码恒为 0：解析失败只打印一行**可照做**的人话
+    并返回空串（发送侧自然跳过播报），绝不向上抛。
+    """
+    try:
+        return resolve_feishu_credentials(PROFILE, home=SHEPHERD_HOME)
+    except CredentialError as exc:
+        print(f"[{PROFILE}] ⚠️ {exc}", flush=True)
+        return "", ""
 
 
 def _load_profile() -> tuple[str, str, str, list[str]]:
@@ -184,6 +186,45 @@ def _send_text(text: str, *, app_id: str, app_secret: str, home_channel: str) ->
 # ── 主路径：等就绪标记，超时才告警 · Wait for the marker; alarm on timeout ──
 
 
+def _main_pid() -> int | None:
+    """systemd 给的 ``$MAINPID`` —— 只在 unit 控制的进程里才有（未设 ⇒ ``None``）.
+
+    实测 systemd 255：``ExecStartPost`` 里 ``$MAINPID`` **可用**（与其他控制进程一致）。
+    手工跑本脚本时该变量不存在 ⇒ ``None`` ⇒ 保持既有行为（照常等标记）。
+    """
+    raw = (os.environ.get("MAINPID") or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    """进程是否还在（``kill(pid, 0)``；EPERM 说明存在但不是我的 ⇒ 仍算活着）."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _main_pid_gone() -> int | None:
+    """主进程已退出 ⇒ 返回它的 pid；仍在 / 不知道 ⇒ ``None``。
+
+    为什么要这一条：网关因**配置类错误**（缺凭据 / 技能重名）以 2 退出时，本脚本是
+    ``ExecStartPost``，unit 还停在 ``activating (start-post)``，傻等满 120 s 才收工 ——
+    期间 unit 既没失败也没起来，重启计数却不动。主进程都没了，「等就绪」没有任何意义。
+    """
+    pid = _main_pid()
+    if pid is None:
+        return None
+    return None if _pid_alive(pid) else pid
+
+
 def _timeout_state(profile: str, platforms: list[str]) -> dict:
     """超时时的「最后阶段」状态 · Last-known state for the alarm.
 
@@ -211,6 +252,14 @@ def _run_fallback(*, app_id: str, app_secret: str, home_channel: str, name: str,
                   icon: str, platforms: list[str]) -> int:
     timeout = _timeout_seconds()
     marker = ready_marker_path(PROFILE)
+    gone = _main_pid_gone()
+    if gone is not None:
+        # 主进程已退出（配置类错误 / 启动即崩）⇒ 不等标记，立即收工（退出码仍恒 0）
+        print(
+            f"[{PROFILE}] 主进程 {gone} 已退出 ⇒ 不等就绪标记（从阶段: {marker}）",
+            flush=True,
+        )
+        return 0
     print(
         f"[{PROFILE}] 兜底：等待就绪标记（最长 {timeout:.0f}s）— {marker}",
         flush=True,

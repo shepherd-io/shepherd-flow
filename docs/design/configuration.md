@@ -345,13 +345,34 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
 `pytest tests/test_install_doctor.py -q`（G 段按域名探）、
 `pytest tests/test_install_identity.py -q`（`profile.env` 占位与权限）。
 
-**凭据门：值没填就不 enable**：装完检测 `shared.env` 里**该 profile 声明的键名**
-（`profile.yaml` 的 `model.api_key_env`，键名向框架问出来、不在 bash 里另抄）是否有值：
+**enable 前置预检：三项真判据（不再是「只看 shared.env 有没有值」）**：`enable` 之前跑
+`python -m shepherd.deploy.enable_preflight`（退出码 `0` = 可启用 / `3` = 缺前置但不致命；
+bash 只调它，不自己判）：
 
-- 值为空 ⇒ 单元**照落盘**但**不 enable**，并打印「填完值再启用」与启用命令
-  —— 否则网关会因缺 key 反复退避重启（"装了却起不来"的静默失败形态）
-- 值非空 ⇒ 照常 `enable --now`
-- 显式 `--no-enable` 仍保留为覆盖开关（人在明知后果时可用）
+1. **模型 key**：`shared.env` **或** `profiles/<id>/profile.env` 任一有值即可 ——
+   systemd 对 unit 里的两个 `EnvironmentFile=` 都加载（后者覆盖前者）。
+   只认 `shared.env` 的旧判据会把「key 写在 `profile.env`」误判成没 key，明明能起却不启用。
+2. **飞书凭据**：走运行期同一个 resolver（见下「凭据解析 · 单一真源」）；非飞书实例
+   （profile 未声明 `deployment.feishu`）跳过。
+3. **框架解释器**：`venv/bin/python -c "import shepherd"` 真跑一次（不是「文件存在」）。
+
+任一项不满足 ⇒ 单元**照落盘**但**不 enable**，并打印**缺哪项 + 补法**；安装退出码仍为 `0`
+（缺值是部署侧的事，不是安装失败）。显式 `--no-enable` 仍保留为覆盖开关（人在明知后果时可用）。
+
+**凭据解析 · 单一真源**（`src/shepherd/feishu_credentials.py`）：网关（`run_feishu.py`）、
+启动播报（`scripts/startup_notify.py`）、审计脚本（`scripts/feishu-message-audit.py`）、
+`doctor` 的 `C4` 与 enable 预检**全部**走 `resolve_feishu_credentials()`，顺序为
+
+`profile.yaml` 的 `deployment.feishu.app_id_env` / `app_secret_env`（缺省 `FEISHU_APP_ID` /
+`FEISHU_APP_SECRET`）指向的**环境变量** → `<SHEPHERD_HOME>/feishu-creds-<profile>.json` →
+`<SHEPHERD_HOME>/feishu-creds.json` → `CredentialError`。
+
+同仓曾有三套口径（网关只认 JSON / 启动播报 JSON→env / 审计脚本只认 JSON），而安装器只写 env
+**键名骨架**、从不生成凭据 JSON —— 于是「环境里有凭据，网关仍崩在
+`FileNotFoundError: feishu-creds.json`」。解析失败属**配置类错误**：`run_feishu.py` 打印可直接
+照做的人话后以 **2** 退出（无 traceback），unit 侧 `RestartPreventExitStatus=2` ⇒ 确定性错误
+**不进重启风暴**（此前 `Restart=always` + `StartLimitIntervalSec=0` 曾把一次配置错误变成
+每 5 秒一次、计数 462 的重启）。凭据**值**绝不出现在日志 / 异常 / doctor 输出里（只报键名与路径）。
 
 **CLI 入口：装完敲得到 `shepherd`**（`~/.local/bin/shepherd` → `<落点>/.venv/bin/shepherd`）：
 牧笛有全局 `flute`、Hermes 有 `hermes`，而框架的 CLI 只躺在落点的 venv 里 —— 装完只有敲绝对
@@ -603,7 +624,8 @@ HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \
 # 不读 stdin 的判据：cat scripts/install.sh | bash -s -- --no-enable 3< answers.txt ⇒ 向导仍拿到答案
 # 无终端降级（不挂起）：setsid -w bash scripts/install.sh </dev/null ⇒ 零参数 exit 2；
 #                       有身份缺 --model ⇒ exit 2（用法错误，零落盘）
-# 凭据门：shared.env 键值为空 ⇒ unit 落盘但不 enable（输出「本次不 enable」+ 启用命令）；
+# enable 前置预检：模型 key（shared.env 或 profile.env 任一有值）/ 飞书凭据（同一 resolver）/
+#         框架解释器（import shepherd）三项未过 ⇒ unit 落盘但不 enable（输出「缺哪项 + 补法」）；
 #         填上值后重跑 ⇒ enable；--no-enable 仍不 enable
 # （落盘级判据在 tests/test_install_wizard.py，用假 systemctl 记录调用 ⇒ 不碰真机用户级 systemd）
 

@@ -48,7 +48,7 @@ PROFILE_GIVEN=0
 #: 0 = 接不上 / 身份已显式声明 ⇒ 非交互路径，身份默认值与模型前置检查就地收口）。
 #: 见「零参数交互向导」段的早期调用点与 main 主流程。
 WIZARD_PENDING=0
-#: 凭据为空导致自动不 enable（D10）—— 与显式 `--no-enable` 分开记，收尾文案才不说谎
+#: enable 前置预检未过导致自动不 enable（D10 演化）—— 与显式 `--no-enable` 分开记
 ENABLE_SKIPPED=0
 DRY_RUN=0
 VERBOSE="${SHEPHERD_INSTALL_VERBOSE:-0}"
@@ -903,12 +903,25 @@ load_profile_config(sys.argv[1], sys.argv[2])
   elif [ -z "$key" ]; then
     doctor_ok "C4 飞书凭据引用" "profile 未声明 deployment.feishu.app_id_env（非飞书实例）"
   else
-    case "$(doctor_env_state "$env_profile" "$key")" in
-      filled) doctor_ok "C4 飞书凭据引用" "$key 在 profile.env 里已有值（与 app_id_env 同名）" ;;
-      empty)  doctor_fail "C4 飞书凭据引用" "$key 的值为空（未填）—— 飞书连接会鉴权失败" \
-                "往 $env_profile 里给 $key 填上值（与 app_secret_env 同源）" ;;
-      *)      doctor_fail "C4 飞书凭据引用" "profile.env 里没有键 $key（app_id_env 指向它）" \
-                "往 $env_profile 补一行 $key=<值>" ;;
+    # `profile.env` 里有那一行**不等于**网关读得到：网关真正读的只有两种形态 ——
+    #   ① systemd 经 EnvironmentFile=（shared.env → profile.env）注进来的**环境变量**；
+    #   ② 凭据 JSON：feishu-creds-<profile>.json → feishu-creds.json。
+    # 旧判据只看 profile.env 的键有没有值 ⇒ 假绿（文件为空却报 OK / 值在 JSON 里却报
+    # 缺值）。判据统一走运行期同一个 resolver（经框架解释器），按**来源**报告。
+    local csrc=""
+    csrc="$("$py" -m shepherd.feishu_credentials describe --profile "$PROFILE" \
+      --shepherd-home "$SHEPHERD_HOME" \
+      --env-file "$env_shared" --env-file "$env_profile" 2>/dev/null || true)"
+    case "$csrc" in
+      env:*)
+        doctor_ok "C4 飞书凭据引用" \
+          "来源=环境变量 ${csrc#env:}（shared.env / profile.env 经 systemd 注入）" ;;
+      json:*)
+        doctor_ok "C4 飞书凭据引用" "来源=凭据文件 ${csrc#json:}" ;;
+      *)
+        doctor_fail "C4 飞书凭据引用" \
+          "网关读不到凭据：环境变量 $key 为空，且 $SHEPHERD_HOME 下无 feishu-creds-$PROFILE.json / feishu-creds.json（网关只认这两种形态）" \
+          "往 $env_profile 填 $key 与其 secret 键的值，或生成 $SHEPHERD_HOME/feishu-creds-$PROFILE.json（app_id + app_secret，chmod 600）" ;;
     esac
   fi
 
@@ -3939,25 +3952,15 @@ service_unit_resolve() {
     --home "$HOME" --shepherd-home "$SHEPHERD_HOME" --unit-dir "$UNIT_DIR"
 }
 
-# ── 凭据门 · Credential gate（D10）─────────────────────────────────────
-# 「键名为空 ⇒ 不 enable」：否则 enable 后网关会因缺 key 反复退避重启（"装了却起不来"）。
-# 键名**从 profile 配置取**（profile.yaml 的 model.api_key_env —— 框架单一真源，
-# 不在 bash 里另抄一份）；值只从安装器自己生成的 shared.env 读（脚本永不写值）。
-credential_key() {
-  local k=""
-  k="$("$VENV_PY" -c '
-import sys
-try:
-    from shepherd.config_loader import load_profile_config
-    cfg = load_profile_config(sys.argv[1], sys.argv[2])
-    print(((cfg.get("model") or {}).get("api_key_env") or ""))
-except Exception:
-    print("")
-' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || true)"
-  # 回退 = 运行期兜底键名（与 profile create 写入的引用同源；见 profile_cli/profile.py）
-  printf '%s' "${k:-SHEPHERD_API_KEY}"
-}
-
+# ── enable 前置 · Real preflight（取代只看 shared.env 的旧凭据门）──────────────
+# 旧门只判一件事（shared.env 里模型 key 有没有值），由此产生三种**假结论**：
+#   · key 只在 profile.env（systemd 两个 EnvironmentFile 都加载）⇒ 被误判「没 key」；
+#   · key 齐但**飞书凭据缺** ⇒ 照 enable，网关随即
+#     `FileNotFoundError: feishu-creds.json` 每 5 秒重启一次（实测 462 次）；
+#   · 解释器存在但 `import shepherd` 失败 ⇒ 同样进重启风暴。
+# 现在三项判据与运行期**同源**（模型 key 看两份 env、飞书凭据走同一个 resolver、
+# 解释器真跑一次 import），并抽成可单跑的 `python -m shepherd.deploy.enable_preflight`
+# （退出码 0 = 可启用 / 3 = 缺前置但不致命）。bash 只调它，不自己判。
 stage_service() {
   if [ "$DRY_RUN" -eq 1 ]; then
     dry_skip "渲染并安装网关 unit（单元名按 profile 角色派生）→ $UNIT_DIR"
@@ -3967,20 +3970,38 @@ stage_service() {
     printf '   ℹ️  --skip-profile：跳过 service 阶段（没有身份就没有网关服务）\n'
     return 0
   fi
-  # D10 · 凭据为空 ⇒ 自动不 enable（替代人肉 --no-enable）：单元照落盘，
-  # 但先别让它常驻 —— 网关缺 key 只会反复退避重启。显式 --no-enable 仍照常生效。
+  # 预检未过 ⇒ 单元照落盘、**不 enable**，并打印「缺哪项 + 补法」；安装退出码仍为 0
+  # （缺值是部署侧的事，不是安装失败）。显式 --no-enable 依旧完全跳过这一段。
   if [ "$ENABLE" -eq 1 ]; then
-    local ckey cval
-    ckey="$(credential_key)"
-    cval="$(env_value_of "$SHEPHERD_HOME/shared.env" "$ckey")"
-    if [ -z "$cval" ]; then
-      ENABLE=0
-      ENABLE_SKIPPED=1
-      printf '   ⚠️  %s 尚无值（%s/shared.env）⇒ **本次不 enable**：先填值再启用，\n' "$ckey" "$SHEPHERD_HOME"
-      printf '       免得网关因缺 key 反复退避重启。\n'
-      printf '       填完值后：systemctl --user enable --now %s\n' \
-        "$(basename -- "$(service_unit_resolve 2>/dev/null)")"
-    fi
+    local pf_out="" pf_rc=0
+    pf_out="$("$VENV_PY" -m shepherd.deploy.enable_preflight \
+      --profile "$PROFILE" --shepherd-home "$SHEPHERD_HOME" \
+      --venv-python "$VENV_PY" 2>&1)" || pf_rc=$?
+    # 0 = 三项全过；3 = 缺前置 —— 这两个都说明「预检真跑完了」。
+    # 其它退出码 = 预检自己都起不来（`import shepherd` 就挂了）⇒ 那就是解释器那一项没过，
+    # 不能把 Python 的 traceback 当成「缺哪项」丢给人看。
+    case "$pf_rc" in
+      0|3)
+        if [ "$pf_rc" -ne 0 ]; then
+          ENABLE=0
+          ENABLE_SKIPPED=1
+          printf '   ⚠️  enable 前置预检未通过 ⇒ **本次不 enable**（单元照落盘）：\n'
+          [ -n "$pf_out" ] && printf '%s\n' "$pf_out" | sed 's/^/       /'
+          printf '       按上面每项「补法」补齐后：systemctl --user enable --now %s\n' \
+            "$(basename -- "$(service_unit_resolve 2>/dev/null)")"
+        elif [ -n "$pf_out" ]; then
+          printf '%s\n' "$pf_out" | sed 's/^/   /'
+        fi
+        ;;
+      *)
+        ENABLE=0
+        ENABLE_SKIPPED=1
+        printf '   ⚠️  enable 前置预检**跑不起来**（退出码 %s）⇒ **本次不 enable**（单元照落盘）：\n' "$pf_rc"
+        [ -n "$pf_out" ] && printf '%s\n' "$pf_out" | tail -n 3 | sed 's/^/       /'
+        printf '       缺项：框架解释器 —— %s 跑不了 `import shepherd`\n' "$VENV_PY"
+        printf '       补法：重跑安装器的 python-deps 阶段（该解释器必须 editable 安装本仓库）\n'
+        ;;
+    esac
   fi
   if [ "$ENABLE" -eq 1 ]; then
     run "渲染并安装网关 unit（+ enable --now）" service_unit_call install || return 1
@@ -4051,14 +4072,15 @@ stage_complete() {
   unit_name="$(basename -- "$(service_unit_resolve)")" || return 1
   printf '\n✅ 安装完成 · %s\n' "$INSTALL_DIR"
   if [ "$ENABLE_SKIPPED" -eq 1 ]; then
-    printf '   注意：本次**未 enable**（凭据为空）—— 填完值再启用，见下面第 2 步。\n'
+    printf '   注意：本次**未 enable**（enable 前置预检未过：缺模型 key / 飞书凭据 / 解释器，见 service 阶段）\n'
+    printf '         —— 补齐后按下面第 2 步启用。\n'
   fi
   printf '   下一步：\n'
   printf '     1) 填凭据（值由你注入；脚本只写键名）:\n'
   printf '          %s/shared.env\n' "$SHEPHERD_HOME"
   printf '          %s/profiles/%s/profile.env\n' "$SHEPHERD_HOME" "$PROFILE"
   if [ "$ENABLE_SKIPPED" -eq 1 ]; then
-    printf '     2) 启用服务（本次未 enable：凭据还是空的）:\n'
+    printf '     2) 启用服务（本次未 enable：enable 前置预检未过）:\n'
     printf '          systemctl --user enable --now %s\n' "$unit_name"
   elif [ "$ENABLE" -eq 0 ]; then
     printf '     2) 启用服务（本次未 enable：--no-enable）:\n'
@@ -4239,11 +4261,16 @@ exit 0
 #       （先提供商、再该组模型；「手动输入」永远是菜单里的一行）；框架**调不到** ⇒ 提示带
 #       原因后手输，框架说**没有** ⇒ 另一句 —— 两种都不造假默认（见「模型一问」段）。
 #
-# 凭据门 · Credential gate（D10）
-#   装完检测 `shared.env` 里**该 profile 声明的键名**（`profile.yaml` 的
-#   `model.api_key_env`，键名从框架问出来、不在 bash 里另抄）是否有值：
-#     空 ⇒ 单元照落盘但**不 enable**（否则网关缺 key 反复退避重启），并打印启用命令；
-#     非空 ⇒ 照常 enable；显式 `--no-enable` 仍保留为覆盖开关。
+# enable 前置预检 · Pre-enable preflight
+#   enable 之前跑 `python -m shepherd.deploy.enable_preflight`（与运行期同源的**三项**判据）：
+#     1) 模型 key：`shared.env` **或** `profiles/<id>/profile.env` 任一有值即可
+#        （systemd 对两个 EnvironmentFile 都加载）；
+#     2) 飞书凭据：走运行期同一个 resolver（环境变量 → feishu-creds-<profile>.json →
+#        feishu-creds.json），非飞书实例跳过；
+#     3) 解释器：`venv/bin/python -c "import shepherd"` 真跑一次。
+#   任一项不满足 ⇒ 单元照落盘但**不 enable**（否则网关缺凭据/解释器只会反复重启），
+#   并打印**具体缺哪项 + 补法**；安装退出码仍为 0（缺值是部署侧的事，不是安装失败）。
+#   显式 `--no-enable` 依旧完全跳过这一段。
 #
 # 可选组件 · 多选菜单（牧笛 / Web 壳 / Game 垂类）
 #   九阶段跑完之后问**一次**（不是三次追问），读的是同一条 fd 3：
