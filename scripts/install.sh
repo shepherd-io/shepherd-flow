@@ -125,6 +125,7 @@ while [ $# -gt 0 ]; do
     --with-flute)  FLUTE_MODE=yes; FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
     --skip-flute)  FLUTE_MODE=no;  FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
     --optional)    OPTIONAL_SELECTION="${2:-}"; OPTIONAL_GIVEN=1; shift 2 ;;
+    --ext-version) EXT_VERSION_MODE="${2:-}"; shift 2 ;;
     --no-enable)   ENABLE=0; shift ;;
     --no-link)     LINK=0; shift ;;
     --allow-foreign-home) ALLOW_FOREIGN_HOME=1; shift ;;
@@ -2527,8 +2528,14 @@ extensions_main() {
 #     不做方向键 / raw tty 的复选框：那会同时破坏可测试性与非交互降级。
 #   · 非交互（无 fd 3 且无 /dev/tty）⇒ 不提问、不阻塞、不失败，只给三条可复制命令。
 #   · 失败隔离：任何组件装不成都**不改**安装器退出码（组件不是安装成败项）。
-#   · 成功判定**不看 rc**：牧笛委派恒 0、扩展的 unchanged 也是 0 ⇒ 装完必须**回读**。
+#   · 成功判定 = **rc == 0 且回读通过**：牧笛委派恒 0（取它自己那条失败行），
+#     扩展看 `extensions install` 的 rc **加**回读（目录 + 契约文件非空）——
+#     只看目录就会「⛔ 冲突」与「✅ 回读通过」并存（假绿）。
 #   · 不自动改用户的 `shepherd-web.service`：缺变量只给一行修法。
+#
+# 重装时的**第二个决定**（更新策略）：已装的 web / game 要不要跟随 main 升级 ——
+#   `--ext-version latest|keep` / `SHEPHERD_EXT_VERSION` 直答；否则有输入通道就问一次；
+#   keep = 一个字节不碰；latest = 显式授权覆盖（`--force`），上游无新提交只报「已是最新」。
 
 #: 显式选择（`--optional` / `SHEPHERD_OPTIONAL`）与「给过」这件事分开记：
 #: 后者决定要不要问人（给了开关就不该再问）。变量在文件早段就被赋值，
@@ -2537,6 +2544,10 @@ OPTIONAL_SELECTION="${OPTIONAL_SELECTION:-${SHEPHERD_OPTIONAL:-}}"
 [ -n "$OPTIONAL_SELECTION" ] && OPTIONAL_GIVEN=1
 : "${OPTIONAL_GIVEN:=0}"
 : "${OPTIONAL_ONLY:=0}"
+#: 已装扩展的更新策略（重装时才用得上）：`latest` = 更新到最新（跟随 main）/ `keep` = 保持不更新。
+#: 空 = **未决定** —— 由输入通道决定（有可读输入 ⇒ 问一次；非交互 ⇒ latest 兜底）。
+#: 显式来源：`--ext-version latest|keep` > `SHEPHERD_EXT_VERSION`（同一问的直答，给了就不问人）。
+EXT_VERSION_MODE="${EXT_VERSION_MODE:-${SHEPHERD_EXT_VERSION:-}}"
 #: 牧笛这一次委派的结果（`flute_delegate` 恒 0 ⇒ 只能看它自己的失败行；不猜）
 OPT_FLUTE_RESULT="yes"
 
@@ -2568,7 +2579,8 @@ optional_installed() {  # <id>
   esac
 }
 
-# 回读信息：`<yes|no>\t<版本>\t<commit>`（一次调用读契约 + 账本；读不到就留空，不编造）
+# 回读信息：`<yes|no>\t<版本>\t<commit>\t<来源>`（一次调用读契约 + 账本；读不到就留空，不编造）
+# 第 4 列「来源」是**覆盖与否的分界线**：source 变了 ⇒ 覆盖要人工确认（见 optional_source_same）。
 optional_probe() {  # <id>
   local py=""
   case "$1" in web|game) ;; *) return 0 ;; esac
@@ -2596,16 +2608,24 @@ if os.path.isfile(contract):
     except Exception:
         version = ""
 commit = ""
+source = ""
 try:
     with open(os.path.join(home, "extensions.json"), encoding="utf-8") as fh:
         for item in (json.load(fh) or {}).get("extensions") or []:
             if item.get("name") == name:
                 commit = str(item.get("commit") or "")
+                source = str(item.get("source") or "")
                 break
 except Exception:
     commit = ""
-print("%s\t%s\t%s" % ("yes" if os.path.isdir(target) else "no", version, commit))
+    source = ""
+print("%s\t%s\t%s\t%s" % ("yes" if os.path.isdir(target) else "no", version, commit, source))
 PY
+}
+
+# 账本某一列（1 = 已装 / 2 = 版本 / 3 = commit / 4 = 来源）—— 少一处手写 awk
+optional_ledger_field() {  # <id> <列号>
+  optional_probe "$1" | awk -F'\t' -v n="${2:-1}" 'NR == 1 { print $n }'
 }
 
 # 当前状态的一格（菜单用）
@@ -2719,9 +2739,155 @@ optional_retry_command() {  # <id> [rc]
   esac
 }
 
+# 版本一格的文案：`0.1.0 (a1b2c3d)`；缺哪一半就只写另一半（不编造缺失的那半）
+optional_version_line() {  # <version> <commit>
+  local ver="${1:-}" commit="${2:-}"
+  if [ -n "$ver" ] && [ -n "$commit" ]; then
+    printf '%s (%s)' "$ver" "${commit:0:7}"
+  elif [ -n "$ver" ]; then
+    printf '%s' "$ver"
+  elif [ -n "$commit" ]; then
+    printf '（版本未记录）(%s)' "${commit:0:7}"
+  else
+    printf '（未记录）'
+  fi
+}
+
+# 版本一格的紧凑文案：`0.1.0 · a1b2c3d`（「已是最新」这类句子用；缺哪一半就只写另一半）
+optional_version_short() {  # <version> <commit>
+  local ver="${1:-}" commit="${2:-}"
+  if [ -n "$ver" ] && [ -n "$commit" ]; then
+    printf '%s · %s' "$ver" "${commit:0:7}"
+  elif [ -n "$ver" ]; then
+    printf '%s' "$ver"
+  elif [ -n "$commit" ]; then
+    printf '（版本未记录） · %s' "${commit:0:7}"
+  else
+    printf '（未记录）'
+  fi
+}
+
+# 更新策略的一句可复制命令（非法输入收口 / 已是最新提示 同源）
+optional_update_hint() {  # [id list]
+  printf 'bash %s/scripts/install.sh optional --optional %s --ext-version latest' \
+    "$SCRIPT_REPO" "${1:-web}"
+}
+
+# 来源是否与账本记录一致 ⇒ **覆盖与否的分界线**：
+# 同源 + 有新提交 = 「跟随 main 更新」（可自动 --force）；
+# 换源（内部镜像 / 换目录 / 换 fork）= **真需要人判断**的场景 ⇒ 只报原因 + 命令，不替人按。
+# 返回：0 = 一致 · 1 = 不一致 · 2 = 判不了（没有能读账本的解释器 —— 交给安装去报真因）
+optional_source_same() {  # <id>
+  local id="$1" src="" py=""
+  src="$(optional_source "$id")"
+  [ -n "$src" ] || return 2
+  py="$(extensions_python 2>/dev/null)" || return 2
+  [ -n "$py" ] || return 2
+  "$py" - "$SHEPHERD_HOME" "$id" "$src" <<'PY' >/dev/null 2>&1
+import json, os, sys
+
+home, name, given = sys.argv[1], sys.argv[2], sys.argv[3]
+recorded = ""
+try:
+    with open(os.path.join(home, "extensions.json"), encoding="utf-8") as fh:
+        for item in (json.load(fh) or {}).get("extensions") or []:
+            if item.get("name") == name:
+                recorded = str(item.get("source") or "")
+                break
+except Exception:
+    sys.exit(2)
+if not recorded:
+    sys.exit(1)          # 目录在但没记账（手工拷贝？）⇒ 一样要人看一眼
+if recorded == given:
+    sys.exit(0)
+
+
+def _looks_remote(value: str) -> bool:
+    if "://" in value:
+        return True
+    # scp 风格：git@host:path —— 只有 @ 后面带冒号才算（本地路径不会长这样）
+    return "@" in value and ":" in value.split("@", 1)[1]
+
+
+if not _looks_remote(recorded) and not _looks_remote(given):
+    sys.exit(0 if os.path.realpath(recorded) == os.path.realpath(given) else 1)
+sys.exit(1)
+PY
+}
+
+# 上游当前提交（**只读探测，不克隆**）：目录来源取 HEAD / `<ref>`，URL 来源用 `git ls-remote`。
+# 读不到 ⇒ 空 = 未知（调用方走保守路径：先不 force，冲突再说）。
+optional_upstream_commit() {  # <id>
+  local id="$1" src="" ref="" out=""
+  command -v git >/dev/null 2>&1 || return 0
+  src="$(optional_source "$id")"
+  ref="$(optional_ref "$id")"
+  [ -n "$src" ] || return 0
+  if [ -d "$src" ]; then
+    git -C "$src" rev-parse --git-dir >/dev/null 2>&1 || return 0
+    if [ -n "$ref" ]; then
+      out="$(git -C "$src" rev-parse --verify --quiet "${ref}^{commit}" 2>/dev/null)"
+    else
+      out="$(git -C "$src" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)"
+    fi
+  else
+    out="$(git ls-remote "$src" "${ref:-HEAD}" 2>/dev/null | awk 'NR == 1 { print $1 }')"
+  fi
+  printf '%s' "${out:0:40}"
+}
+
+# ── 更新策略：重装时**问一次**（「更新到最新 / 保持不更新」）────────────────────
+# 决定顺序（先到先得）：
+#   ① `--ext-version` / `SHEPHERD_EXT_VERSION` 显式给出 ⇒ 不问人（直答）；
+#   ② 本次所选里**没有已装的 web/game** ⇒ 不问（没有可更新的东西）；
+#   ③ 无可读输入（CI / 容器 / `curl … | bash` 无 tty）⇒ 不问，默认 latest；
+#   ④ 有输入通道（fd 3 或 /dev/tty）⇒ 问一次；非法输入重问，3 次仍非法 ⇒ **keep** 收口
+#      （非法输入**绝不**触发覆盖）+ 一行可复制命令。
+# 结果写进全局（不靠 stdout 传值：提示要按顺序出现在用户眼前）：
+#   OPT_UPDATE_MODE = latest|keep · OPT_UPDATE_INSTALLED = 有已装的 id 列表（可能为空）
+optional_update_mode() {  # <id list>
+  local ids="${1:-}" id="" ver="" sep=""
+  OPT_UPDATE_MODE=""; OPT_UPDATE_INSTALLED=""; OPT_UPDATE_LISTED=""
+  for id in $ids; do
+    case "$id" in web|game) ;; *) continue ;; esac
+    optional_installed "$id" || continue
+    OPT_UPDATE_INSTALLED="${OPT_UPDATE_INSTALLED}${id} "
+    ver="$(optional_ledger_field "$id" 2)"
+    OPT_UPDATE_LISTED="${OPT_UPDATE_LISTED}${sep}$(optional_name "$id") ${ver:-（版本未记录）}"
+    sep=" · "
+  done
+  case "${EXT_VERSION_MODE:-}" in
+    latest|keep) OPT_UPDATE_MODE="$EXT_VERSION_MODE"; return 0 ;;
+  esac
+  if [ -z "$OPT_UPDATE_INSTALLED" ]; then OPT_UPDATE_MODE=keep; return 0; fi
+  if ! fd3_open && ! has_terminal; then OPT_UPDATE_MODE=latest; return 0; fi
+  fd3_open || exec 3</dev/tty
+  local raw="" attempt=0
+  printf '   已装组件：%s\n' "$OPT_UPDATE_LISTED"
+  printf '     1) 更新到最新（跟随 main）\n'
+  printf '     2) 保持不更新\n'
+  while :; do
+    raw="$(ask '   选择 [1-2，回车 = 1]' '1')"
+    case "$raw" in
+      1|latest|更新|更新到最新) OPT_UPDATE_MODE=latest; return 0 ;;
+      2|keep|不更新|保持|保持不更新) OPT_UPDATE_MODE=keep; return 0 ;;
+    esac
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 3 ]; then
+      printf '   ⚠️  输入仍不合法（%s）⇒ 按「保持不更新」继续（不覆盖已装文件）\n' "$raw"
+      printf '        稍后要更新: %s\n' "$(optional_update_hint "$ids")"
+      OPT_UPDATE_MODE=keep
+      return 0
+    fi
+    printf '   ⚠️  输入不合法：%s（1 = 更新到最新 / 2 = 保持不更新 / 回车 = 1）\n' "$raw"
+  done
+}
+
 # 装一个组件。**失败隔离**：调用方只看 rc，不看这里怎么失败。
-optional_run_one() {  # <id>
-  local id="$1" src="" ref="" fout=""
+# `force=1` = 调用方已拿到「更新到最新」的显式授权 ⇒ 才允许覆盖已装目标
+# （默认拒绝覆盖的语义**不动**，见 extensions.py 的 ExtensionConflictError）。
+optional_run_one() {  # <id> [force 0|1]
+  local id="$1" force="${2:-0}" src="" ref="" fout=""
   case "$id" in
     flute)
       # 直接调既有委派（URL 单一真源 / 恒 0 / 可重试命令**一字不动**）。
@@ -2748,6 +2914,7 @@ optional_run_one() {  # <id>
       # extensions_main 自己解析 `EXT_ARGS`，并把 DRY_RUN **透传**下去（不再手拼 --dry-run）
       EXT_ARGS=(install "$id" --from "$src")
       if [ -n "$ref" ]; then EXT_ARGS+=(--ref "$ref"); fi
+      if [ "$force" = 1 ]; then EXT_ARGS+=(--force); fi
       extensions_main
       return $?
       ;;
@@ -2755,16 +2922,136 @@ optional_run_one() {  # <id>
   return 2
 }
 
-# 回读校验（rc = 0 **不算**成功）：目录在 + 契约文件存在且非空。
+# 装 / 更新一个扩展（web|game）—— 「已装 ⇒ 更新 / 保持」两条分支都在这里。
+# 回显：OPT_EXT_STATE（installed|updated|latest|kept|failed|dry）/ OPT_EXT_VER / OPT_EXT_NOTE /
+#       OPT_EXT_CHANGED（1 = 目录真的变了 ⇒ 网页服务要重启）。调用方据此写汇总。
+#
+# 三条纪律：
+#   · keep  ⇒ **不 clone、不调 extensions install**，一个字节都不碰，只报「保持 X（未更新）」；
+#   · latest ⇒ 「更新到最新」**就是**显式授权覆盖：上游有新提交 ⇒ 带 `--force`；
+#              上游提交与已装相同 ⇒ 「已是最新」，不产生无谓覆盖；
+#   · 换源（source 与账本不一致）⇒ 不自动覆盖，只报原因 + 带 `--force` 的命令（要人看一眼）。
+optional_apply_ext() {  # <id> <latest|keep>
+  local id="$1" mode="$2" installed_before=0 force=0 rc=0 info="" src="" ref=""
+  local old_ver="" old_commit="" new_ver="" new_commit="" upstream="" recorded_src="" src_rc=0
+  OPT_EXT_STATE=""; OPT_EXT_VER=""; OPT_EXT_NOTE=""; OPT_EXT_CHANGED=0
+  optional_installed "$id" && installed_before=1
+  old_ver="$(optional_ledger_field "$id" 2)"
+  old_commit="$(optional_ledger_field "$id" 3)"
+
+  # ── ① 保持不更新：直接收口（不 clone、不调 extensions install）──
+  if [ "$installed_before" -eq 1 ] && [ "$mode" = keep ]; then
+    printf '        ⏭ %s 保持 %s（未更新）\n' \
+      "$(optional_name "$id")" "${old_ver:-（版本未记录）}"
+    OPT_EXT_STATE=kept; OPT_EXT_VER="$old_ver"; OPT_EXT_NOTE="（保持未更新）"
+    return 0
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    src="$(optional_source "$id")"; ref="$(optional_ref "$id")"
+    if [ "$installed_before" -eq 1 ]; then
+      printf '        ℹ️  [dry-run] 将更新 %s（来源 %s%s）\n' \
+        "$(optional_name "$id")" "$src" "${ref:+ · ref $ref}"
+    else
+      printf '        ℹ️  [dry-run] 将安装 %s（来源 %s%s）\n' \
+        "$(optional_name "$id")" "$src" "${ref:+ · ref $ref}"
+    fi
+    OPT_EXT_STATE=dry
+    return 0
+  fi
+
+  if [ "$installed_before" -eq 1 ]; then
+    recorded_src="$(optional_ledger_field "$id" 4)"
+    src_rc=0
+    optional_source_same "$id" || src_rc=$?
+    if [ "$src_rc" -eq 1 ]; then
+      printf '        ⛔ 未更新：来源与已装记录不同（覆盖需人工确认）\n'
+      printf '        原因：账本 source=%s · 本次 source=%s\n' \
+        "${recorded_src:-（未记录）}" "$(optional_source "$id")"
+      printf '        确认覆盖: %s\n' "$(optional_retry_command "$id" 3)"
+      OPT_EXT_STATE=failed; OPT_EXT_NOTE="未更新（来源不同）"; OPT_EXT_VER="$old_ver"
+      return 0
+    fi
+    upstream="$(optional_upstream_commit "$id")"
+    if [ -n "$upstream" ] && [ "$upstream" = "$old_commit" ]; then
+      printf '        ✅ 已是最新（%s），未改动\n' \
+        "$(optional_version_short "$old_ver" "$old_commit")"
+      OPT_EXT_STATE=latest; OPT_EXT_VER="$old_ver"; OPT_EXT_NOTE="（已是最新）"
+      return 0
+    fi
+    # 上游确实有新提交 ⇒ 这就是「更新到最新」的显式授权
+    if [ -n "$upstream" ]; then force=1; fi
+  fi
+
+  optional_run_one "$id" "$force"; rc=$?
+  if [ "$rc" -eq 3 ] && [ "$installed_before" -eq 1 ] && [ "$force" -eq 0 ]; then
+    # 同源同提交、内容却不同（目录被改过 / 未提交的改动）⇒ 仍属「更新到最新」的授权范围
+    printf '        ℹ️  内容与已装不同（同提交）⇒ 按「更新到最新」授权覆盖重试（--force）\n'
+    optional_run_one "$id" 1; rc=$?
+  fi
+
+  # ── 假绿修复：rc ≠ 0 **一律**走失败分支（不看目录在不在）──
+  if ! optional_verify "$id" "$rc"; then
+    if [ "$installed_before" -eq 1 ]; then
+      OPT_EXT_NOTE="未更新（exit ${rc}）"
+    else
+      OPT_EXT_NOTE="未装（exit ${rc}）"
+    fi
+    printf '        ⚠️  %s %s\n' "$(optional_name "$id")" "$OPT_EXT_NOTE"
+    if [ "$rc" -eq 0 ]; then
+      printf '        原因：rc=0 但回读不到（目录缺 / 契约文件为空）—— 不算装成\n'
+    elif [ "$rc" -eq 3 ]; then
+      printf '        原因：目标已存在且版本/内容不同（默认拒绝覆盖）\n'
+    else
+      printf '        原因：extensions install 退出码 %s（原始错误见上）\n' "$rc"
+    fi
+    printf '        重试: %s\n' "$(optional_retry_command "$id" "$rc")"
+    OPT_EXT_STATE=failed; OPT_EXT_VER="$old_ver"
+    return 0
+  fi
+
+  new_ver="$(optional_ledger_field "$id" 2)"
+  new_commit="$(optional_ledger_field "$id" 3)"
+  OPT_EXT_VER="${new_ver:-$old_ver}"
+  if [ -n "$new_commit" ]; then
+    printf '        ✅ 回读通过：commit=%s\n' "${new_commit:0:12}"
+  else
+    printf '        ✅ 回读通过（账本无 commit：非 git 来源）\n'
+  fi
+  if [ "$installed_before" -eq 1 ]; then
+    if [ -n "$new_commit" ] && [ "$new_commit" = "$old_commit" ]; then
+      printf '        ✅ 已是最新（%s），未改动\n' \
+        "$(optional_version_short "$new_ver" "$new_commit")"
+      OPT_EXT_STATE=latest; OPT_EXT_NOTE="（已是最新）"
+      return 0
+    fi
+    if [ -z "$new_commit" ] && [ -z "$old_commit" ]; then
+      printf '        🔄 已重装（%s；非 git 来源 ⇒ 无 commit 可比）\n' \
+        "$(optional_version_line "$new_ver" "$old_ver")"
+    else
+      printf '        🔄 %s → %s\n' \
+        "$(optional_version_line "$old_ver" "$old_commit")" \
+        "$(optional_version_line "$new_ver" "$new_commit")"
+    fi
+    OPT_EXT_STATE=updated; OPT_EXT_CHANGED=1
+    return 0
+  fi
+  OPT_EXT_STATE=installed; OPT_EXT_CHANGED=1
+  return 0
+}
+
+# 回读校验（**rc = 0 不算成功** —— 假绿正是从这里来的）：
+#   `rc == 0` **且** 目录在 **且** 契约文件存在且非空。
 # 牧笛不在这里判（委派给自己的引导件，状态在它自己的账本里 —— 不猜）。
-optional_verify() {  # <id> → 0 = 通过
-  local id="$1" contract=""
+optional_verify() {  # <id> [rc] → 0 = 通过
+  local id="$1" rc="${2:-0}" contract=""
   case "$id" in
     flute) return 0 ;;
     web)   contract=shell.json ;;
     game)  contract=vertical.yaml ;;
     *)     return 1 ;;
   esac
+  [ "$rc" -eq 0 ] || return 1
   [ -d "$SHEPHERD_HOME/extensions/$id" ] || return 1
   [ -s "$SHEPHERD_HOME/extensions/$id/$contract" ] || return 1
   return 0
@@ -2806,6 +3093,15 @@ optional_switch_hint() {
 # `--optional` 的值必须认得。调用点在 main() 的第一步与非交互的身份收口之前
 # ⇒ **任何落盘之前**（用法错误一个目录 / 文件都不产生）。
 optional_check_flags() {
+  case "${EXT_VERSION_MODE:-}" in
+    ""|latest|keep) ;;
+    *)
+      printf '⛔ --ext-version / SHEPHERD_EXT_VERSION 的值不认识：%s（可用 latest, keep）\n' \
+        "$EXT_VERSION_MODE" >&2
+      printf '   用法错误（exit 2）。\n' >&2
+      exit 2
+      ;;
+  esac
   if [ "$OPTIONAL_GIVEN" -eq 1 ] && [ "$FLUTE_FLAGS" -gt 0 ]; then
     printf '⛔ --optional 与 --with-flute / --skip-flute 不能同时使用（它们是对同一个问题「装哪些可选组件」的两种来源）\n' >&2
     printf '   用法错误（exit 2）。\n' >&2
@@ -2823,8 +3119,8 @@ optional_check_flags() {
 
 # 入口：显式选择 → 直接执行；有输入通道 → 一次菜单；都没有 → 只给命令。
 optional_offer() {
-  local ids="" raw="" attempt=0 id="" total=0 i=0 rc=0 summary="" sep="" web_ok=0
-  local info="" ver="" commit=""
+  local ids="" raw="" attempt=0 id="" total=0 i=0 summary="" sep=""
+  local web_changed=0 web_kept=0 opt_mode="latest"
   optional_check_flags
 
   if [ "$OPTIONAL_GIVEN" -eq 1 ] || [ -n "$FLUTE_MODE" ]; then
@@ -2869,7 +3165,7 @@ optional_offer() {
     return 0
   fi
 
-  # ── 依赖补全 + 计划 ──
+  # ── 依赖补全 + 更新策略 + 计划 ──
   if [ -n "$ids" ]; then ids="$(optional_resolve_deps "$ids")"; fi
   if [ -z "$ids" ]; then
     for id in flute web game; do
@@ -2878,10 +3174,24 @@ optional_offer() {
     printf '\n▶ 可选组件结果\n   都没装（框架不含可选组件）\n   网页端：本次未装壳 ⇒ 无需重启\n'
     return 0
   fi
+  # 已装的 web / game 要不要升级，是本轮**唯一**一个「覆盖已装文件」的决定 ⇒ 问一次
+  # （显式 --ext-version / 环境变量 ⇒ 不问；非交互 ⇒ latest 兜底；非法输入 ⇒ keep）。
+  OPT_UPDATE_MODE=""; OPT_UPDATE_INSTALLED=""
+  optional_update_mode "$ids"
+  opt_mode="${OPT_UPDATE_MODE:-latest}"
+  case "$opt_mode" in latest|keep) ;; *) opt_mode=keep ;; esac
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '   ℹ️  [dry-run] 将安装 %s\n' "$(optional_plan_text "$ids")"
   else
     printf '   ▶ 安装顺序：%s\n' "$(optional_plan_text "$ids")"
+  fi
+  # 没有已装组件就没什么可「更新/保持」的 ⇒ 不印策略行（避免凭空多一句）
+  if [ -n "${OPT_UPDATE_INSTALLED:-}" ]; then
+    if [ "$opt_mode" = keep ]; then
+      printf '   ℹ️  更新策略：保持不更新（已装的组件原样保留；未装的照常安装）\n'
+    else
+      printf '   ℹ️  更新策略：更新到最新（已装的跟随 main；上游无新提交则不动）\n'
+    fi
   fi
 
   # ── 顺序执行：声明顺序 = 执行顺序；单个失败不影响其它，也不影响退出码 ──
@@ -2889,35 +3199,32 @@ optional_offer() {
   for id in $ids; do
     i=$((i + 1))
     printf '   [%s/%s] %s\n' "$i" "$total" "$(optional_name "$id")"
-    rc=0
-    optional_run_one "$id" || rc=$?
-    if [ "$DRY_RUN" -eq 1 ]; then
-      summary="${summary}${sep}$(optional_name "$id")（dry-run）"; sep=" · "
-      continue
-    fi
     if [ "$id" = flute ]; then
       # 委派恒 0 ⇒ 成败取它自己那条失败行（不看 rc，也不替它说「装成」）
-      if [ "$OPT_FLUTE_RESULT" = no ]; then
+      optional_run_one flute
+      if [ "$DRY_RUN" -eq 1 ]; then
+        summary="${summary}${sep}$(optional_name "$id")（dry-run）"; sep=" · "
+      elif [ "$OPT_FLUTE_RESULT" = no ]; then
         summary="${summary}${sep}⚠️ 牧笛 未装（引导件失败，命令见上）"; sep=" · "
       else
         summary="${summary}${sep}✅ 牧笛（已委派，状态见其自身账本）"; sep=" · "
       fi
       continue
     fi
-    if optional_verify "$id"; then
-      info="$(optional_probe "$id")"
-      ver="$(printf '%s' "$info" | awk -F'\t' 'NR == 1 { print $2 }')"
-      commit="$(printf '%s' "$info" | awk -F'\t' 'NR == 1 { print $3 }')"
-      summary="${summary}${sep}✅ $(optional_name "$id")${ver:+ $ver}"; sep=" · "
-      if [ -n "$commit" ]; then
-        printf '        ✅ 回读通过：commit=%s\n' "${commit:0:12}"
-      fi
-      case "$id" in web|game) web_ok=1 ;; esac
-    else
-      summary="${summary}${sep}⚠️ $(optional_name "$id") 未装（exit ${rc}）"; sep=" · "
-      printf '        ⚠️  %s 未装（exit %s）\n' "$(optional_name "$id")" "$rc"
-      printf '        重试: %s\n' "$(optional_retry_command "$id" "$rc")"
-    fi
+    optional_apply_ext "$id" "$opt_mode"
+    case "$OPT_EXT_STATE" in
+      dry)
+        summary="${summary}${sep}$(optional_name "$id")（dry-run）" ;;
+      installed|updated)
+        summary="${summary}${sep}✅ $(optional_name "$id")${OPT_EXT_VER:+ $OPT_EXT_VER}"
+        case "$id" in web|game) web_changed=1 ;; esac ;;
+      latest|kept)
+        summary="${summary}${sep}✅ $(optional_name "$id")${OPT_EXT_VER:+ $OPT_EXT_VER}${OPT_EXT_NOTE}"
+        case "$id" in web|game) web_kept=1 ;; esac ;;
+      *)
+        summary="${summary}${sep}⚠️ $(optional_name "$id") ${OPT_EXT_NOTE}" ;;
+    esac
+    sep=" · "
   done
 
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -2926,8 +3233,10 @@ optional_offer() {
   fi
 
   printf '\n▶ 可选组件结果\n   %s\n' "$summary"
-  if [ "$web_ok" -eq 1 ]; then
+  if [ "$web_changed" -eq 1 ]; then
     optional_restart_web
+  elif [ "$web_kept" -eq 1 ]; then
+    printf '   网页端：本次未更新壳 / 垂类 ⇒ 无需重启\n'
   else
     printf '   网页端：本次未装壳 ⇒ 无需重启\n'
   fi
@@ -4202,7 +4511,7 @@ exit 0
 #   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
 #   bash scripts/install.sh bundle [--bundle <产物>]                       # 探查内置运行时产物
 #   bash scripts/install.sh link [--dir <落点>]                            # 单独建 CLI 入口软链（重跑/测试）
-#   bash scripts/install.sh optional [--optional <list>] [--dry-run]       # 单独装可选组件（装完再装 / 重试）
+#   bash scripts/install.sh optional [--optional <list>] [--ext-version latest|keep] [--dry-run]   # 单独装可选组件（装完再装 / 重试）
 #
 # 选项
 #   --dir DIR         安装目录（检出落点；默认 $HOME/.shepherd/shepherd-flow）
@@ -4229,6 +4538,10 @@ exit 0
 #   --optional LIST   装完直接装可选组件，**不问人**：LIST ∈ flute,web,game（逗号分隔）、
 #                     all、none（等价 SHEPHERD_OPTIONAL）。与 --with-flute / --skip-flute
 #                     互斥（exit 2，零落盘）。例：--optional web,game
+#   --ext-version V   已装扩展的**更新策略**（等价 SHEPHERD_EXT_VERSION）：
+#                     `latest` = 更新到最新（跟随 main；上游无新提交只报「已是最新」）、
+#                     `keep` = 保持不更新（一个字节都不碰、不 clone）。给了就不问人；
+#                     非交互默认 latest。其它值 ⇒ 用法错误（exit 2，零落盘）
 #   --no-link         跳过 CLI 入口建链（~/.local/bin/shepherd → <落点>/.venv/bin/shepherd）
 #   --allow-foreign-home
 #                     放行「身份与落点」守卫：`$HOME` 与登录 home 不一致时**静默**继续
@@ -4317,9 +4630,21 @@ exit 0
 #   **不改**安装器退出码。
 #   非交互（无 fd 3 且无 /dev/tty）⇒ 不提问、不阻塞、不失败，只打印三条可复制命令。
 #   --dry-run ⇒ 只打印计划（「将安装 牧笛 → Web 壳 → Game 垂类」），不执行、不落盘。
-#   成功判定**不看 rc**（牧笛委派恒 0、扩展的 unchanged 也是 0）：装完回读
-#   `$SHEPHERD_HOME/extensions/<name>` + 契约文件（shell.json / vertical.yaml），
+#   成功判定 = **rc == 0 且回读通过**：牧笛委派恒 0（取它自己那条失败行）；扩展看
+#   `extensions install` 的 rc **加**回读 `$SHEPHERD_HOME/extensions/<name>` +
+#   契约文件（shell.json / vertical.yaml）非空 —— 只看目录会把「⛔ 冲突」也印成 ✅。
 #   版本与 commit 从 extensions.json 取（用落点解释器读账本，不 grep 目录猜）。
+#   重装时的**更新策略**（本次所选里有已装的 Web 壳 / Game 时问一次；一个都没装就不问）：
+#     已装组件：Web 壳 0.1.0 · Game 0.1.0
+#       1) 更新到最新（跟随 main）        2) 保持不更新
+#     选择 [1-2，回车 = 1]：
+#     · 1 = **显式授权覆盖**：上游有新提交 ⇒ `extensions install --force`，装完打印
+#       `0.1.0 (a1b2c3d) → 0.2.0 (e4f5g6h)`；上游提交与已装相同 ⇒「已是最新」，不覆盖；
+#     · 2 = 不 clone、不调 extensions install，只报「⏭ Web 壳 保持 0.1.0（未更新）」
+#       （仍计为已装，不算失败）；
+#     · 非法输入重问，3 次仍非法 ⇒ 按「保持不更新」收口（非法输入**绝不**触发覆盖）+ 一行命令；
+#     · 非交互不问、默认 latest；`--ext-version latest|keep` / `SHEPHERD_EXT_VERSION` 直答；
+#     · 来源与账本不一致（换源）⇒ 不自动覆盖，只报原因 + 带 `--force` 的命令。
 #   网页端 · shepherd-web.service
 #     Web 壳 / 垂类由**独立的** `shepherd-web.service` 消费（网关进程不起 HTTP 服务，
 #     unit 里的 WEB_UI_DIR / SHEPHERD_VERTICAL 没有消费者）⇒ 装完只做：
@@ -4409,6 +4734,7 @@ exit 0
 #   SHEPHERD_FLUTE_INSTALL_URL 牧笛引导件地址（默认见 FLUTE_INSTALL_URL_DEFAULT）；
 #                             可给本地路径 / file:// ⇒ 测试与内网打桩
 #   SHEPHERD_OPTIONAL         可选组件清单（等价 --optional：flute,web,game / all / none）
+#   SHEPHERD_EXT_VERSION      已装扩展的更新策略（等价 --ext-version：latest / keep）
 #   SHEPHERD_EXT_SRC_WEB      Web 壳来源（默认 git@github.com:shepherd-io/shepherd-web.git）
 #   SHEPHERD_EXT_SRC_GAME     Game 垂类来源（默认 git@github.com:shepherd-io/shepherd-game.git）
 #   SHEPHERD_EXT_REF_WEB / SHEPHERD_EXT_REF_GAME

@@ -69,7 +69,8 @@ def _base_env(home: Path, extra: dict | None = None) -> dict:
         "SHEPHERD_OPTIONAL": "",
     }
     for key in ("SHEPHERD_FLUTE_INSTALL_URL", "SHEPHERD_EXT_SRC_WEB",
-                "SHEPHERD_EXT_SRC_GAME", "SHEPHERD_EXT_REF_WEB", "SHEPHERD_EXT_REF_GAME"):
+                "SHEPHERD_EXT_SRC_GAME", "SHEPHERD_EXT_REF_WEB", "SHEPHERD_EXT_REF_GAME",
+                "SHEPHERD_EXT_VERSION"):
         env.pop(key, None)
     env.update(extra or {})
     return env
@@ -412,7 +413,12 @@ def test_failure_is_isolated_to_the_failing_component(tmp_path):
 
 
 def test_rerun_with_same_source_is_idempotent(tmp_path):
-    """同来源同提交重跑 ⇒ ``无变化（跳过）``（不重克隆、不重复制）。"""
+    """同来源同提交重跑 ⇒ 「已是最新，未改动」（不重克隆、不重复制）。
+
+    这一条按「重装兜底」卡改写：旧实现靠 ``extensions install`` 的 ``unchanged``
+    （``无变化（同来源同提交，跳过）``），现在先在 bash 侧比上游 commit，**相同就不再
+    调 extensions install** —— 判据从「靠下游报无变化」前移到「不产生无谓覆盖」。
+    """
     repo, _head = _git_shell_src(tmp_path / "web-repo")
     home = tmp_path / "home"
     env = {"SHEPHERD_EXT_SRC_WEB": str(repo)}
@@ -421,13 +427,17 @@ def test_rerun_with_same_source_is_idempotent(tmp_path):
                     timeout=300)
     assert first.returncode == 0, _out(first)
     manifest_before = (home / ".shepherd" / "extensions.json").read_bytes()
+    shell_before = (home / ".shepherd" / "extensions" / "web" / "shell.json").read_bytes()
 
     second, _ = _run(tmp_path, "optional", "--optional", "web", extra_env=env, home=home,
                      timeout=300)
     out = _out(second)
     assert second.returncode == 0, out
-    assert "无变化（同来源同提交，跳过）" in out, out
+    assert "已是最新" in out and "未改动" in out, out
+    assert "（已是最新）" in out, out  # 汇总也如实写「已是最新」，不写成「刚装好」
+    assert "→" not in out, f"不该产生无谓覆盖:\n{out}"
     assert (home / ".shepherd" / "extensions.json").read_bytes() == manifest_before
+    assert (home / ".shepherd" / "extensions" / "web" / "shell.json").read_bytes() == shell_before
 
 
 def test_flute_delegate_failure_is_marked_and_isolated(tmp_path):
@@ -536,3 +546,253 @@ def test_optional_section_is_defined_after_extensions_main():
     assert src.index("optional_offer() {") < src.index("\nmain() {")
     # 收尾调用已换成新入口（旧单问不再被定义 / 调用；注释里提到名字不算）
     assert "flute_offer()" not in src
+
+
+# ══════════════════════════════════════════════════════════════════════
+# O12 · 重装兜底：已装扩展「更新到最新 / 保持不更新」二选一 + verify 不看 rc
+# ══════════════════════════════════════════════════════════════════════
+# 旧行为的两处自相矛盾（见卡「重装兜底」）：
+#   ① 目标已存在且 commit/内容不同 ⇒ extensions install 拒绝覆盖（rc=3），而安装器
+#      不传 --force ⇒ **首次重装必然冲突**；
+#   ② 回读只看「目录在 + 契约文件非空」，不看 rc ⇒ 冲突时同一个组件既打 ⛔ 又打 ✅。
+# 新口径：keep = 一个字节不碰；latest = 显式授权覆盖（上游无新提交只报「已是最新」）；
+#         verify = rc == 0 **且** 回读通过。
+
+
+def _bump_shell(repo: Path, *, version: str) -> str:
+    """在同一个仓里再造一个提交（模拟上游发版），返回新 commit。"""
+    (repo / "shell.json").write_text(
+        json.dumps({"api_version": 1, "name": "demo-shell", "version": version, "ui": "ui"}),
+        encoding="utf-8",
+    )
+    (repo / "ui" / "app.js").write_text(f"// {version}\n", encoding="utf-8")
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", version], check=True,
+                   capture_output=True, env=env)
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _install_web(tmp_path: Path, repo: Path, home: Path) -> str:
+    """先把 web 壳装进 tmp HOME（真装，本地 git 来源），返回第一次的 commit。"""
+    proc, _ = _run(tmp_path, "optional", "--optional", "web",
+                   extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)}, home=home, timeout=300)
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert "✅ Web 壳 0.1.0" in out, out
+    entry = json.loads((home / ".shepherd" / "extensions.json").read_text(encoding="utf-8"))
+    return entry["extensions"][0]["commit"]
+
+
+def _web_version(home: Path) -> str:
+    target = home / ".shepherd" / "extensions" / "web" / "shell.json"
+    return json.loads(target.read_text(encoding="utf-8"))["version"]
+
+
+def test_reinstall_latest_updates_and_prints_transition(tmp_path):
+    """已装 0.1.0、上游 0.2.0、选「更新到最新」⇒ 目录与账本都到 0.2.0，并打印迁移行。"""
+    repo, head1 = _git_shell_src(tmp_path / "web-repo")
+    home = tmp_path / "home"
+    assert _install_web(tmp_path, repo, home) == head1
+    head2 = _bump_shell(repo, version="0.2.0")
+
+    proc, _ = _run(tmp_path, "optional", "--optional", "web", "--ext-version", "latest",
+                   extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)}, home=home, timeout=300)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert _web_version(home) == "0.2.0"
+    entry = json.loads((home / ".shepherd" / "extensions.json").read_text(encoding="utf-8"))
+    entry = entry["extensions"][0]
+    assert entry["version"] == "0.2.0" and entry["commit"] == head2
+    assert f"0.1.0 ({head1[:7]}) → 0.2.0 ({head2[:7]})" in out, out
+    assert "✅ Web 壳 0.2.0" in out, out
+    assert "回读通过" in out, out
+
+
+def test_reinstall_keep_leaves_dir_and_ledger_untouched(tmp_path):
+    """已装 0.1.0、上游 0.2.0、选「保持不更新」⇒ 目录与账本一个字节不变，不算失败。"""
+    repo, _head1 = _git_shell_src(tmp_path / "web-repo")
+    home = tmp_path / "home"
+    _install_web(tmp_path, repo, home)
+    manifest_before = (home / ".shepherd" / "extensions.json").read_bytes()
+    shell_before = (home / ".shepherd" / "extensions" / "web" / "shell.json").read_bytes()
+    _bump_shell(repo, version="0.2.0")
+
+    proc, _ = _run(tmp_path, "optional", "--optional", "web", "--ext-version", "keep",
+                   extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)}, home=home, timeout=300)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert "⏭ Web 壳 保持 0.1.0" in out and "（未更新）" in out, out
+    assert "（保持未更新）" in out, out          # 仍计入「已装」汇总
+    assert "⚠️" not in out, f"保持不更新不是失败:\n{out}"
+    assert "0.2.0" not in out, f"不该提到上游版本（没 clone、没装）:\n{out}"
+    assert "[extensions] " not in out, f"不该调 extensions install:\n{out}"
+    assert (home / ".shepherd" / "extensions.json").read_bytes() == manifest_before
+    assert (home / ".shepherd" / "extensions" / "web" / "shell.json").read_bytes() == shell_before
+
+
+def test_ext_version_keep_still_installs_when_nothing_is_installed(tmp_path):
+    """keep 只对**已装**组件生效：未装过 ⇒ 照常安装（不是「一律不装」）。"""
+    repo, _head = _git_shell_src(tmp_path / "web-repo")
+    home = tmp_path / "home"
+    proc, _ = _run(tmp_path, "optional", "--optional", "web", "--ext-version", "keep",
+                   extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)}, home=home, timeout=300)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert _web_version(home) == "0.1.0"
+    assert "✅ Web 壳 0.1.0" in out, out
+
+
+def test_update_prompt_absent_when_nothing_is_installed(tmp_path):
+    """一个已装组件都没有 ⇒ **不出**「更新策略」这一问（问了也没有对象）。"""
+    answers = _write_answers(tmp_path, "", "", "test-model", "2")
+    proc, home = _run(tmp_path, *_wizard_args(), answers=answers, timeout=120)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert "选择 [1-2" not in out, f"没有已装组件却问了更新策略:\n{out}"
+    assert "已装组件" not in out, out
+    assert "将安装 Web 壳" in out, out
+    assert not (home / ".shepherd").exists()
+
+
+def test_update_prompt_asks_once_for_installed_components(tmp_path):
+    """本次所选里有已装的 web ⇒ 问**一次**更新策略（同一道 fd 3，不读 stdin）。"""
+    repo, _head = _git_shell_src(tmp_path / "web-repo")
+    home = tmp_path / "home"
+    _install_web(tmp_path, repo, home)
+    _bump_shell(repo, version="0.2.0")
+
+    # 第 1 行答组件菜单（2 = Web 壳），第 2 行答更新策略（1 = 更新到最新）
+    answers = _write_answers(tmp_path, "2", "1")
+    proc, _ = _run(tmp_path, "--admin", "--model", "test-model", "--dry-run",
+                   answers=answers, extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)},
+                   home=home, timeout=120)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert "已装组件：Web 壳 0.1.0" in out, out
+    assert "1) 更新到最新（跟随 main）" in out and "2) 保持不更新" in out, out
+    assert proc.stderr.count("选择 [1-2") == 1, proc.stderr[-400:]
+    assert "[dry-run] 将更新 Web 壳" in out, out
+    assert "更新策略：更新到最新" in out, out
+
+
+def test_invalid_update_answer_three_times_falls_back_to_keep(tmp_path):
+    """更新策略非法 3 次 ⇒ 按「保持不更新」收口（**非法输入绝不触发覆盖**），rc 仍为 0。"""
+    repo, _head = _git_shell_src(tmp_path / "web-repo")
+    home = tmp_path / "home"
+    _install_web(tmp_path, repo, home)
+    _bump_shell(repo, version="0.2.0")
+
+    answers = _write_answers(tmp_path, "2", "x", "x", "x")   # 菜单 web；策略三次非法
+    proc, _ = _run(tmp_path, "--admin", "--model", "test-model", "--dry-run",
+                   answers=answers, extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)},
+                   home=home, timeout=120)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert proc.stderr.count("选择 [1-2") == 3, proc.stderr[-400:]   # 首问 + 两次重问（与组件菜单同一节奏：3 次机会）
+    assert out.count("输入不合法") == 2, out
+    assert "输入仍不合法" in out, out
+    assert "按「保持不更新」继续" in out, out
+    assert "⏭ Web 壳 保持 0.1.0" in out, out
+    assert "[dry-run] 将更新" not in out, f"非法输入不得触发覆盖:\n{out}"
+
+
+def test_changed_source_is_reported_not_forced(tmp_path):
+    """换源（source 与账本不一致）⇒ 不自动覆盖：只报原因 + 带 --force 的命令，目录不动。"""
+    repo_a, _head_a = _git_shell_src(tmp_path / "web-a")
+    home = tmp_path / "home"
+    _install_web(tmp_path, repo_a, home)
+    repo_b, _head_b = _git_shell_src(tmp_path / "web-b", version="0.2.0")
+
+    proc, _ = _run(tmp_path, "optional", "--optional", "web", "--ext-version", "latest",
+                   extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo_b)}, home=home, timeout=300)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert "⛔ 未更新：来源与已装记录不同" in out, out
+    assert "原因：账本 source=" in out, out
+    assert "--force" in out, f"要给出显式覆盖的命令:\n{out}"
+    assert "✅" not in out, f"未更新不得打勾:\n{out}"
+    assert "回读通过" not in out, out
+    assert _web_version(home) == "0.1.0", "换源后目录不许被静默覆盖"
+
+
+def test_failed_reinstall_never_prints_check_mark(tmp_path):
+    """rc ≠ 0（上游坏掉）⇒ 「未更新 + 原因 + 命令」，**不再**打印 ✅ 回读通过（假绿修复）。"""
+    repo, _head1 = _git_shell_src(tmp_path / "web-repo")
+    home = tmp_path / "home"
+    _install_web(tmp_path, repo, home)
+
+    # 上游坏掉：契约文件消失 ⇒ detect_kind 直接拒（换了提交、--force 也不该打勾）
+    (repo / "shell.json").unlink()
+    (repo / "ui" / "app.js").write_text("// broken\n", encoding="utf-8")
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "break"], check=True,
+                   capture_output=True, env=env)
+
+    proc, _ = _run(tmp_path, "optional", "--optional", "web", "--ext-version", "latest",
+                   extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)}, home=home, timeout=300)
+    out = _out(proc)
+
+    assert proc.returncode == 0, f"组件失败不改安装器退出码:\n{out}"
+    assert "⚠️  Web 壳 未更新（exit " in out, out
+    assert "原因：" in out, out
+    retry = f"重试: bash {REPO_ROOT}/scripts/install.sh extensions install web --from {repo}"
+    assert retry in out, out
+    assert "✅ 回读通过" not in out, f"rc≠0 不得打勾:\n{out}"
+    assert "✅ Web 壳" not in out, f"汇总不得替它说装成:\n{out}"
+    assert _web_version(home) == "0.1.0", "失败不得破坏已装内容"
+
+
+def test_reinstall_conflict_is_force_overwritten_when_latest(tmp_path):
+    """非 git 来源（无 commit 可比）内容变了再重装 ⇒ 先冲突（rc=3），按「更新到最新」授权 --force。
+
+    这正是卡里报的「首次重装必然冲突」：旧代码从不传 --force。现在 latest 就是显式授权，
+    但仍然**先撞一次冲突**再覆盖（内容一致时不该无谓覆盖，见上一条用例）。
+    """
+    src = _shell_src(tmp_path, version="0.1.0")
+    home = tmp_path / "home"
+    first, _ = _run(tmp_path, "optional", "--optional", "web",
+                    extra_env={"SHEPHERD_EXT_SRC_WEB": str(src)}, home=home, timeout=300)
+    assert first.returncode == 0, _out(first)
+    assert _web_version(home) == "0.1.0"
+
+    # 上游内容变了：同一个目录、不是 git ⇒ 没有 commit 可比，只能撞 digest 冲突
+    (src / "shell.json").write_text(
+        json.dumps({"api_version": 1, "name": "demo-shell", "version": "0.2.0", "ui": "ui"}),
+        encoding="utf-8",
+    )
+    (src / "ui" / "app.js").write_text("// 0.2.0\n", encoding="utf-8")
+
+    proc, _ = _run(tmp_path, "optional", "--optional", "web", "--ext-version", "latest",
+                   extra_env={"SHEPHERD_EXT_SRC_WEB": str(src)}, home=home, timeout=300)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert _web_version(home) == "0.2.0", "选了「更新到最新」就该覆盖到 0.2.0"
+    assert "内容与已装不同（同提交）⇒ 按「更新到最新」授权覆盖重试（--force）" in out, out
+    assert "未更新" not in out, f"最终是装成了，不该报未更新:\n{out}"
+    assert "⚠️" not in out, out
+    assert "已重装（0.2.0" in out, out
+
+
+def test_unknown_ext_version_value_is_usage_error(tmp_path):
+    """``--ext-version`` 的值不认识 ⇒ 用法错误 exit 2（零落盘），不猜成 latest/keep。"""
+    proc, home = _run(tmp_path, *_explicit_args("--ext-version", "newest"), timeout=120)
+    out = _out(proc)
+
+    assert proc.returncode == 2, out
+    assert "--ext-version" in out and "不认识" in out, out
+    assert "用法错误（exit 2）" in out, out
+    assert not (home / ".shepherd").exists(), "用法错误却落了盘"
+
