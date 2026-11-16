@@ -28,13 +28,23 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
 
+from shepherd import paths
+
 # ── 默认数据库路径 · Default DB path ──
-DEFAULT_DB_PATH = os.path.expanduser("~/.shepherd/data/flow.db")
+# **单一真源**：审批库与流程库是同一个文件，路径只从 `paths` 出口取
+# （`$SHEPHERD_HOME/data/flow.db`，`SHEPHERD_FLOW_DB_PATH` 覆盖）。
+# 此处**禁止**再手拼 `~/.shepherd/...`：那会让 `SHEPHERD_HOME` 只搬走一半数据
+# （记忆库/运行时库搬了、审批库没搬），且全新机器上父目录根本不存在 ⇒
+# 首次启动 `unable to open database file`。
+
+
+class ApprovalStorageError(RuntimeError):
+    """审批库不可用 —— 配置类错误（文案可直接照做：说清路径 + 给一行修法）。"""
 
 
 def default_db_path() -> str:
-    """返回审批库路径：优先 SHEPHERD_FLOW_DB_PATH（与 flow.db 同一文件）。"""
-    return os.environ.get("SHEPHERD_FLOW_DB_PATH", DEFAULT_DB_PATH)
+    """返回审批库路径（与 flow.db 同一文件）· Flow DB path from the single outlet."""
+    return paths.get_flow_db_path()
 
 
 # ── 常量 · Constants ──
@@ -104,11 +114,53 @@ class ApprovalRequest:
         return self.status == "timeout"
 
 
+def _unusable_message(detail: str, exc_detail: str) -> str:
+    """「审批库不可用」的人话 —— 说清路径 + 一行修法（照做就能修好）。"""
+    data_dir = os.path.join(paths.get_shepherd_home(), "data")
+    return (
+        f"审批库不可用：{detail}（{exc_detail}）。"
+        f"审批库与流程库共用 {os.path.join(data_dir, 'flow.db')}"
+        f"（当前 SHEPHERD_HOME={paths.get_shepherd_home()}）。"
+        f"补法：mkdir -p {data_dir} && chmod 700 {data_dir}"
+        f"（或设 SHEPHERD_FLOW_DB_PATH 指向可写路径）。"
+    )
+
+
+def _ensure_parent_dir(path: str) -> None:
+    """建库前保证父目录存在 · Ensure the DB's parent dir exists.
+
+    SQLite **不会**创建父目录 —— 全新机器上 `$SHEPHERD_HOME/data` 不存在时
+    `sqlite3.connect` 直接 `unable to open database file`（首次启动即崩的根因）。
+    这里只建目录、**不改**既有目录的权限（`exist_ok=True` 对已存在目录不 chmod），
+    失败则抛人话错误（说清路径 + 修法），不把裸 `OSError` 抛给上层。
+    """
+    parent = os.path.dirname(os.path.abspath(os.path.expanduser(path)))
+    if not parent:
+        return
+    try:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise ApprovalStorageError(
+            _unusable_message(f"无法创建数据目录 {parent}", str(exc))
+        ) from exc
+
+
 def _connect(db_path: str | None = None) -> sqlite3.Connection:
-    """打开 SQLite 连接 · Open SQLite connection (WAL)."""
-    conn = sqlite3.connect(db_path or default_db_path())
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    """打开 SQLite 连接 · Open SQLite connection (WAL).
+
+    父目录先建；建目录 / 打开失败 ⇒ :class:`ApprovalStorageError`（人话：路径 + 修法），
+    **不**把裸 `OperationalError` 抛给上层 —— 那条英文报错完全看不出该做什么。
+    """
+    path = os.path.expanduser(db_path or default_db_path())
+    _ensure_parent_dir(path)
+    try:
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError as exc:
+        raise ApprovalStorageError(
+            _unusable_message(f"无法打开数据库 {path}", str(exc))
+        ) from exc
     return conn
 
 

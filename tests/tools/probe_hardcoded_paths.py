@@ -50,8 +50,7 @@ def probe(label: str, path: str) -> None:
 
 # ① 模块级常量
 engine = importlib.import_module("shepherd.approval.engine")
-probe("approval/engine.py DEFAULT_DB_PATH", engine.DEFAULT_DB_PATH)
-probe("approval/engine.py 取库路径（含 env 腿）", engine._db_path() if hasattr(engine, "_db_path") else engine.DEFAULT_DB_PATH)
+probe("approval/engine.py default_db_path()", engine.default_db_path())
 
 cron_storage = importlib.import_module("shepherd.cron.storage")
 probe("cron/storage.py RUNTIME_DB_PATH（常量）", cron_storage.RUNTIME_DB_PATH)

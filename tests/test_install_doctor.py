@@ -379,7 +379,7 @@ def test_doctor_reports_one_line_per_check_across_all_layers(tmp_path):
                   "B1 检出", "B2", "B3 解释器", "B4",
                   "C1 profile.yaml", "C2 shared.env", "C3 模型凭据", "C4 飞书凭据引用",
                   "D1 单元", "D2 单元名与角色", "D3 启用态", "D4 运行态", "D5 单元变量",
-                  "E2 飞书长连接", "F1 数据库", "G 出站可达性", "H 框架校验"):
+                  "E2 飞书长连接", "F0 数据目录", "F1 数据库", "G 出站可达性", "H 框架校验"):
         assert _line(proc, label), f"缺检查项 {label}"
 
     check_lines = [
@@ -420,6 +420,35 @@ def test_doctor_exit_codes_follow_fail_presence(tmp_path):
     assert bad.returncode == 1, _out(bad)
     assert "[FAIL]" in _out(bad)
     assert "退出码 1" in _out(bad)
+
+
+def test_doctor_warns_when_data_dir_missing_and_reports_ok_when_present(tmp_path):
+    """F0 数据目录：缺失 ⇒ WARN + 一行修法；存在且可写 ⇒ OK（**不** WARN、不 FAIL）。
+
+    为什么要有这一项：审批库 / 流程库共用 `<SHEPHERD_HOME>/data/flow.db`，而 SQLite
+    **不会**创建父目录 ⇒ 目录缺失时网关**首次启动**直接 `unable to open database file`
+    （systemd `Restart=always` 反复重启）。doctor 是「起不来时也能跑」的那条只读路径，
+    所以它必须在启动前就把这一项摆出来。分级 **WARN 不 FAIL**：目录缺失不挡其他检查。
+    """
+    # 缺失形态：只有 HOME，没有 .shepherd/data
+    home = tmp_path / "gone" / "home"
+    home.mkdir(parents=True)
+    missing, _ = _run_doctor(tmp_path / "gone", "--profile", "demo", home=home)
+    line = _line(missing, "F0 数据目录")
+    assert line.startswith("[WARN]"), _out(missing)
+    assert "data" in line, line
+    out = _out(missing)
+    assert "修复: mkdir -p" in out, out            # 一行修法（可复制）
+    assert "chmod 700" in out, out
+    # 只 WARN：退出码仍由**其他** FAIL 决定，F0 自己不进 FAIL 计数
+    assert "[FAIL] F0" not in out, out
+
+    # 正常形态：`_healthy_world` 已建 data/（有 memory.db）⇒ OK，且不 WARN
+    home2, _sh, unit_dir = _healthy_world(tmp_path / "ok")
+    ok, _ = _run_doctor(tmp_path / "ok", "--profile", "demo", "--unit-dir", unit_dir, home=home2)
+    ok_line = _line(ok, "F0 数据目录")
+    assert ok_line.startswith("[OK]"), _out(ok)
+    assert "可写" in ok_line, ok_line
 
 
 def test_doctor_identity_defaults_are_declared_not_silent(tmp_path):

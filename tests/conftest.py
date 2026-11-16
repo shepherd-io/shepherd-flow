@@ -21,8 +21,9 @@ from shepherd.tools.registry import ToolRegistry
 #
 # 🔴 为什么**必须连 `HOME` 一起改**：框架里还有一批模块把默认值写成了
 # `expanduser("~/.shepherd/data/…")`，**不走 paths 出口**
-# （`approval/engine.py`、`process/requirement_log.py`、`cron/storage.py`、
-# `context/builder.py` …）—— 只钉 `SHEPHERD_*` 环境变量挡不住它们。
+# （`process/requirement_log.py`、`cron/storage.py`、`context/builder.py` …）——
+# 只钉 `SHEPHERD_*` 环境变量挡不住它们。（`approval/engine.py` 已收口到 paths 出口
+# 并自建父目录，不再在手拼簇里 —— 那条路径正是「全新机器首次启动即崩」的根因。）
 # 这条隔离保证与 `test_import_smoke` 顶部那段**同源**（那里是同一问题的局部修法：
 # "HOME → 临时目录，这一条不可省"），这里把它**推广到整个测试会话**。
 #

@@ -611,6 +611,7 @@ doctor_main() {
   local role="" u_profile="" u_home="" u_sh="" key="" kstate=""
   local mig_dir="$INSTALL_DIR/src/shepherd/migrations" mig_count=0 sqltool=""
   local db="" val="" applied="" vout="" vrc="" h="" ws_ts="" log_recent=""
+  local ddir="" ddir_perm=""
   local -a units=() dbs=() drift=()
   # G 段（出站可达性）：一行一个目标端点；`w` 行 = 端点**形态**告警（不是可达性结论）
   local g_t_lines=0 gkind="" glabel="" gscheme="" gh="" gport="" gtls="" gstyle=""
@@ -1230,6 +1231,24 @@ load_profile_config(sys.argv[1], sys.argv[2])
   fi
 
   # ── F 数据面 ────────────────────────────────────────────────────────
+  # F0 · 数据目录（**只 WARN 不 FAIL**）—— 网关首次启动就要在这个目录里建库
+  #     （审批库与流程库共用 data/flow.db），而 SQLite **不会**创建父目录 ⇒
+  #     目录缺失 / 不可写时启动即 `unable to open database file`（systemd 反复重启）。
+  #     为什么不当 FAIL：目录缺失不挡其他所有检查，且安装器的 config 阶段现在会建它
+  #     ⇒ 老实例缺这一项目录属于「可修复的历史形态」，WARN + 一行修法足够。
+  ddir="${SHEPHERD_HOME%/}/data"
+  ddir_perm="$(stat -c '%a' "$ddir" 2>/dev/null || printf '?')"
+  if [ ! -d "$ddir" ]; then
+    doctor_warn "F0 数据目录" \
+      "$ddir 不存在 —— 网关首次启动要在这里建库（data/flow.db），启动会失败" \
+      "mkdir -p $ddir && chmod 700 $ddir"
+  elif [ ! -w "$ddir" ]; then
+    doctor_warn "F0 数据目录" \
+      "$ddir 不可写（属主 $(stat -c '%U' "$ddir" 2>/dev/null || printf '?')，权限 $ddir_perm）—— 建库会失败" \
+      "chown -R $(id -un) $ddir && chmod 700 $ddir"
+  else
+    doctor_ok "F0 数据目录" "$ddir（可写，权限 $ddir_perm）"
+  fi
   while IFS= read -r f; do [ -n "$f" ] && dbs+=("$f"); done \
     < <(ls -1 "$SHEPHERD_HOME"/data/*.db 2>/dev/null || true)
   if [ "${#dbs[@]}" -eq 0 ]; then
@@ -4281,7 +4300,20 @@ env_skeleton_align() {
 }
 
 stage_config() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "生成键名骨架（已存在则不覆盖）: $SHEPHERD_HOME/shared.env"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry_skip "建数据目录（权限 700）: $SHEPHERD_HOME/data"
+    dry_skip "生成键名骨架（已存在则不覆盖）: $SHEPHERD_HOME/shared.env"
+    return 0
+  fi
+  # 数据目录必须先存在：审批库 / 流程库（<SHEPHERD_HOME>/data/flow.db）在**首次启动**
+  # 就要建库，而 SQLite **不会**创建父目录 ⇒ 缺这个目录时网关首次启动直接
+  # `unable to open database file` + systemd 反复重启（全新机器上的实测形态）。
+  # 权限 700：里面有 flow.db / memory.db / runtime.db（会话来痕与审计）。
+  if ! mkdir -p "$SHEPHERD_HOME/data" || ! chmod 700 "$SHEPHERD_HOME/data"; then
+    printf '⛔ 无法创建数据目录（磁盘 / 权限）: %s/data\n' "$SHEPHERD_HOME" >&2
+    printf '   ➜ 修法：mkdir -p %s/data && chmod 700 %s/data\n' "$SHEPHERD_HOME" "$SHEPHERD_HOME" >&2
+    return 1
+  fi
   local f="$SHEPHERD_HOME/shared.env"
   if [ -e "$f" ]; then
     printf '   ℹ️  %s 已存在 ⇒ 不覆盖（幂等；值是你注入的，脚本永不碰）\n' "$f"

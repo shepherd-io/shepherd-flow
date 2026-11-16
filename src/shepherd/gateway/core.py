@@ -428,12 +428,10 @@ def _lookup_story_title(story_id: str) -> str:
     """
     try:
         import sqlite3
-        db_path = os.path.join(
-            os.environ.get("SHEPHERD_DATA_DIR",
-                           os.path.expanduser("~/.shepherd/data")),
-            "flow.db"
-        )
-        db = sqlite3.connect(db_path)
+
+        from shepherd.paths import get_flow_db_path
+
+        db = sqlite3.connect(get_flow_db_path())
         row = db.execute(
             "SELECT title FROM flow_stories WHERE id = ?", (story_id,)
         ).fetchone()
@@ -462,12 +460,10 @@ def _lookup_story_flow(story_id: str) -> str:
     """
     try:
         import sqlite3
-        db_path = os.path.join(
-            os.environ.get("SHEPHERD_DATA_DIR",
-                           os.path.expanduser("~/.shepherd/data")),
-            "flow.db"
-        )
-        db = sqlite3.connect(db_path)
+
+        from shepherd.paths import get_flow_db_path
+
+        db = sqlite3.connect(get_flow_db_path())
         row = db.execute(
             "SELECT flow, flow_status FROM flow_stories WHERE id = ?", (story_id,)
         ).fetchone()

@@ -12,6 +12,7 @@
 
 import asyncio
 import json
+import os
 import sqlite3
 
 import pytest
@@ -19,6 +20,8 @@ import pytest
 from src.shepherd.approval.engine import (
     ApprovalEngine,
     ApprovalRequest,
+    ApprovalStorageError,
+    default_db_path,
     migrate_story_approvals,
     ensure_schema,
 )
@@ -350,3 +353,132 @@ class TestRecordAudit:
     def test_record_audit_invalid_risk_level_raises(self, engine):
         with pytest.raises(ValueError):
             engine.record_audit("a", "t", risk_level="P9")
+
+
+# ── 库路径单一真源 + 父目录自建 · Single-source DB path & parent dir ──
+#
+# 现场形态（全新机器首次启动即崩）：审批库默认路径曾**手拼** `~/.shepherd/data/flow.db`，
+# 且 `sqlite3.connect` 之前没人建父目录 => `sqlite3.OperationalError: unable to open
+# database file` -> systemd `Restart=always` 反复重启。下面这组用例钉住四条：
+#   (1) 路径只从 `paths` 出口取（跟着 `SHEPHERD_HOME` 搬）
+#   (2) 父目录在连接前被建（700）
+#   (3) `SHEPHERD_FLOW_DB_PATH` 仍优先
+#   (4) 老实例不被改动
+
+
+def test_default_db_path_comes_from_the_single_outlet(monkeypatch, tmp_path):
+    """(1) 默认库路径 = `paths.get_flow_db_path()`（不再自己拼 `~/.shepherd/...`）。"""
+    from shepherd import paths
+
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "x"))
+    monkeypatch.delenv("SHEPHERD_FLOW_DB_PATH", raising=False)
+
+    assert default_db_path() == paths.get_flow_db_path()
+    assert default_db_path() == str(tmp_path / "x" / "data" / "flow.db")
+
+
+def test_empty_instance_bootstraps_missing_data_dir_as_700(monkeypatch, tmp_path):
+    """(2) 空实例（没有 data/）=> 初始化成功，且目录被建为 700（真实首次启动形态）。"""
+    home = tmp_path / "home"
+    shepherd_home = home / ".shepherd"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SHEPHERD_HOME", str(shepherd_home))
+    monkeypatch.delenv("SHEPHERD_FLOW_DB_PATH", raising=False)
+    assert not (shepherd_home / "data").exists(), "前置：data/ 必须不存在"
+
+    eng = ApprovalEngine()                       # 崩溃点（原实现这里是 OperationalError）
+
+    data_dir = shepherd_home / "data"
+    assert data_dir.is_dir()
+    assert (data_dir / "flow.db").is_file()
+    assert os.stat(data_dir).st_mode & 0o777 == 0o700
+    assert eng._db_path == str(data_dir / "flow.db")
+    # 表真的建出来了（不是只连上）
+    assert eng.list_pending() == []
+
+
+def test_custom_shepherd_home_moves_the_db(monkeypatch, tmp_path):
+    """(1) `SHEPHERD_HOME=<tmp>/x` => 库落在 `x/data/flow.db`，不落 `~/.shepherd`。"""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "x"))
+    monkeypatch.delenv("SHEPHERD_FLOW_DB_PATH", raising=False)
+
+    ApprovalEngine()
+
+    assert (tmp_path / "x" / "data" / "flow.db").is_file()
+    assert not (tmp_path / "home" / ".shepherd").exists()
+
+
+def test_flow_db_path_env_still_wins(monkeypatch, tmp_path):
+    """(3) `SHEPHERD_FLOW_DB_PATH` 仍优先生效（且不去碰 SHEPHERD_HOME/data）。"""
+    target = tmp_path / "y" / "f.db"
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "x"))
+    monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", str(target))
+
+    ApprovalEngine()
+
+    assert target.is_file()
+    assert not (tmp_path / "x" / "data").exists()
+
+
+def test_existing_instance_keeps_rows_and_permissions(monkeypatch, tmp_path):
+    """(4) 老实例（目录已存在、有数据）：不报错、行数不变、权限不被改动。"""
+    data_dir = tmp_path / "old" / "data"
+    data_dir.mkdir(parents=True)
+    os.chmod(data_dir, 0o755)                    # 刻意不是 700：不能被「顺手修」成 700
+    db_path = data_dir / "flow.db"
+    ensure_schema(str(db_path))
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO approval_requests (id, action, target, status) "
+            "VALUES ('keep-me', 'story.delete', 'Story old', 'approved')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "old"))
+    monkeypatch.delenv("SHEPHERD_FLOW_DB_PATH", raising=False)
+
+    eng = ApprovalEngine()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT count(*) FROM approval_requests").fetchone()[0] == 1
+    finally:
+        conn.close()
+    assert os.stat(data_dir).st_mode & 0o777 == 0o755, "既有目录权限被改了"
+    assert eng.get("keep-me") is not None
+
+
+def test_undirectoryable_path_raises_human_error(monkeypatch, tmp_path):
+    """父目录建不出来 => 人话错误（路径 + `mkdir -p`），不是裸 OperationalError。"""
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")                      # 用它当父目录 => makedirs 必失败
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("SHEPHERD_FLOW_DB_PATH", raising=False)
+
+    with pytest.raises(ApprovalStorageError) as excinfo:
+        ApprovalEngine(db_path=str(blocker / "data" / "flow.db"))
+
+    msg = str(excinfo.value)
+    assert "审批库不可用" in msg
+    assert str(blocker / "data") in msg, msg      # 说清路径
+    assert "mkdir -p" in msg, msg                 # 给一行修法
+    assert not isinstance(excinfo.value, sqlite3.OperationalError)
+
+
+def test_connect_failure_is_translated_to_human_error(monkeypatch, tmp_path):
+    """连接阶段失败（目录在但打不开）同样翻译成人话 —— 不把英文原文抛给上层。"""
+    def _boom(*_a, **_kw):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(sqlite3, "connect", _boom)
+
+    with pytest.raises(ApprovalStorageError) as excinfo:
+        ApprovalEngine(db_path=str(tmp_path / "home" / "data" / "flow.db"))
+
+    assert "审批库不可用" in str(excinfo.value)
+    assert "mkdir -p" in str(excinfo.value)

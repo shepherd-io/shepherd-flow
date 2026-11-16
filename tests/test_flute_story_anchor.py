@@ -469,8 +469,10 @@ def _make_env(tmp_path, monkeypatch, *, story_flow=("coding-flow", "bound")):
             continue
         monkeypatch.setattr(module, "DB_PATH", flow_path)
         monkeypatch.setattr(module, "FLOW_DB_PATH", flow_path)
-    # `_lookup_story_title` / `_lookup_story_flow` 默认拼 `SHEPHERD_DATA_DIR/flow.db`
-    monkeypatch.setenv("SHEPHERD_DATA_DIR", str(data_dir))
+    # `_lookup_story_title` / `_lookup_story_flow` 走 paths 出口：`$SHEPHERD_HOME/data/flow.db`
+    # （`SHEPHERD_FLOW_DB_PATH` 覆盖）。⚠️ 契约变更：**不再认** `SHEPHERD_DATA_DIR` ——
+    # 那是个只有注入层在看的旁路开关，换个 `SHEPHERD_HOME` 就会读到老家（半迁移）。
+    monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", flow_path)
 
     memory_path = str(tmp_path / "memory.db")
     monkeypatch.setenv("SHEPHERD_DB_PATH", memory_path)
@@ -653,7 +655,7 @@ def test_lookup_story_flow_reports_unbound_and_missing_stories(tmp_path, monkeyp
             continue
         monkeypatch.setattr(module, "DB_PATH", flow_path)
         monkeypatch.setattr(module, "FLOW_DB_PATH", flow_path)
-    monkeypatch.setenv("SHEPHERD_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", flow_path)
     flow_db.ensure_schema()
 
     bound = flow_db.create_story("已绑", flow="coding-flow", flow_status="bound")

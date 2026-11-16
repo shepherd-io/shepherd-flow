@@ -438,6 +438,30 @@ def test_fresh_install_creates_complete_skeleton_with_no_topup_block(tmp_path):
         assert f"\n{key}=\n" in shared_text, f"{key} 没进新装骨架"
 
 
+def test_fresh_install_creates_data_dir_with_700(tmp_path):
+    """R4 · 全新装 ⇒ `<SHEPHERD_HOME>/data` 存在且 **700**（真实安装器，离线世界实跑）。
+
+    为什么是安装器的责任：审批库 / 流程库共用 `<SHEPHERD_HOME>/data/flow.db`，网关
+    **首次启动**就要建库，而 SQLite **不会**创建父目录 ⇒ 目录缺失时启动即
+    `unable to open database file`（systemd `Restart=always` 反复重启）。
+    权限 700：里面是 flow.db / memory.db / runtime.db（会话来痕与审计）。
+    """
+    world = _world(tmp_path)
+    data_dir = world["shepherd_home"] / "data"
+    assert not data_dir.exists(), "前置：全新实例不该已有 data/"
+
+    proc = _run(world)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out[-4000:]
+
+    assert data_dir.is_dir(), f"安装器没建数据目录: {data_dir}"
+    assert os.stat(data_dir).st_mode & 0o777 == 0o700, oct(os.stat(data_dir).st_mode & 0o777)
+    # 重装幂等：目录已在也不再报错、权限不变
+    again = _run(world)
+    assert again.returncode == 0, (again.stdout + again.stderr)[-4000:]
+    assert os.stat(data_dir).st_mode & 0o777 == 0o700
+
+
 def test_reinstall_twice_adds_nothing_the_second_time(tmp_path):
     """R2 · 重装两次 ⇒ 第二次零新增（两份文件字节不变）。"""
     world = _world(tmp_path)
