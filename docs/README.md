@@ -42,7 +42,7 @@
 26. [ADR.md](ADR.md) — 关键决策及其权衡
 27. [design/bundled-runtime.md](design/bundled-runtime.md) — 内置运行时：解释器与依赖随包分发，安装不再依赖联网
 28. [design/provider-endpoint.md](design/provider-endpoint.md) — 模型端点可配置：自建 / 第三方 base URL 与接口方言
-29. [design/account-identity.md](design/account-identity.md) — 账号 / profile / agent_id：跨机部署的身份命名与注册
+29. [design/account-identity.md](design/account-identity.md) — 智能体独立 ID（16 位）与主子关系：身份、寻址、注册与迁移
 30. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
