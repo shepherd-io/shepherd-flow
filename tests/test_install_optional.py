@@ -116,10 +116,22 @@ def _run(
     return proc, home
 
 
-def _write_answers(root: Path, *lines: str, name: str = "answers.txt") -> Path:
-    """答案文件：一行一答。前三行是向导三答（安装目录 / 身份 / 模型），第 4 行 = 组件菜单。"""
+def _write_answers(
+    root: Path, *lines: str, name: str = "answers.txt", suffix_at: int = 1
+) -> Path:
+    """答案文件：一行一答。
+
+    读取顺序 = ① 安装目录（走向导时问）② 本机 handle 后缀（装一次问清的那一问）③ 身份
+    ④ 模型 ⑤ 更新策略 / 组件菜单（由调用方给）。
+
+    「本机 handle 后缀」那一答**由本函数补**（默认回车 ⇒ 按主机名派生），``suffix_at``
+    指定它插在第几个下标：默认 1（紧跟安装目录）；给了 ``--dir`` ⇒ 0；``--admin`` 且在
+    扩展重装路径上 ⇒ 放在更新策略那一答之后。
+    """
+    seq = list(lines)
+    seq.insert(suffix_at, "")
     path = root / name
-    path.write_text("".join(f"{line}\n" for line in lines))
+    path.write_text("".join(f"{line}\n" for line in seq))
     return path
 
 
@@ -675,7 +687,7 @@ def test_update_prompt_asks_once_for_installed_components(tmp_path):
     _bump_shell(repo, version="0.2.0")
 
     # 第 1 行答更新策略（1 = 全部更新到最新），第 2 行答组件菜单（2 = Web 壳）
-    answers = _write_answers(tmp_path, "1", "2")
+    answers = _write_answers(tmp_path, "1", "2", suffix_at=1)
     proc, _ = _run(tmp_path, "--admin", "--model", "test-model", "--dry-run",
                    answers=answers, extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)},
                    home=home, timeout=120)
@@ -697,7 +709,7 @@ def test_invalid_update_answer_three_times_falls_back_to_keep(tmp_path):
     _bump_shell(repo, version="0.2.0")
 
     # 更新策略三次非法；第 4 行才是组件菜单（2 = Web 壳）
-    answers = _write_answers(tmp_path, "x", "x", "x", "2")
+    answers = _write_answers(tmp_path, "x", "x", "x", "2", suffix_at=3)
     proc, _ = _run(tmp_path, "--admin", "--model", "test-model", "--dry-run",
                    answers=answers, extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo)},
                    home=home, timeout=120)

@@ -65,6 +65,10 @@ LINK_ONLY=0
 #: 身份与落点守卫的**显式放行**开关：`--allow-foreign-home` ⇒ 1（`$HOME` 与登录 home
 #: 不一致时静默继续；root 身份也不再拒绝）。见「身份与落点守卫」段。
 ALLOW_FOREIGN_HOME=0
+#: 身份物料（装一次问清）：handle 后缀 + 注册口令（🔴 密钥：不进日志 / 不回显）+ `--force`。
+#: 取值 / 落盘 / 校验见「本机 handle 后缀」段。
+HANDLE_SUFFIX=""; HANDLE_SUFFIX_SRC=""; HANDLE_SUFFIX_GIVEN=0
+INVITE_TOKEN=""; INVITE_TOKEN_GIVEN=0; FORCE_IDENTITY=0
 #: 子命令 extensions（实例扩展：壳 / 垂类）—— 早段只识别，解析见 `extensions_parse_args`。
 EXTENSIONS_ONLY=0
 EXT_ARGS=()
@@ -129,6 +133,9 @@ while [ $# -gt 0 ]; do
     --no-enable)   ENABLE=0; shift ;;
     --no-link)     LINK=0; shift ;;
     --allow-foreign-home) ALLOW_FOREIGN_HOME=1; shift ;;
+    --handle-suffix) HANDLE_SUFFIX="${2:-}"; HANDLE_SUFFIX_GIVEN=1; HANDLE_SUFFIX_SRC="--handle-suffix"; shift 2 ;;
+    --invite-token) INVITE_TOKEN="${2:-}"; INVITE_TOKEN_GIVEN=1; shift 2 ;;
+    --force)       FORCE_IDENTITY=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *) printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
@@ -160,12 +167,9 @@ UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
 DEFAULT_INSTALL_DIR="$HOME/.shepherd/shepherd-flow"
 
 # ══ 身份与落点守卫 · Identity ↔ landing guard ════════════════════════════════
-# 设计见 `--help` 的「身份与落点守卫」段与 docs/design/configuration.md §7.1。
-# 为什么有它：本安装器是**用户级**（免 sudo）—— 全部落点从 `$HOME` 推、单元进
-# `systemctl --user` 的用户管理器 ⇒ 以谁的身份跑就装到谁家。两种错位会**静默**发生
-# （`sudo` 装到 /root；CI / worker 把 HOME 指到别处），事后表现为「装了却找不到服务」。
-# 判据以**登录 home**（passwd 口径）为参照：会话 HOME 正是被检验的对象，不能当基准；
-# 判不出 ⇒ 不猜、不告警（与「不造假默认」同源）。语义与牧笛仓同类守卫对齐，实现各自独立。
+# 为什么有它：本安装器是**用户级**（免 sudo）—— 落点全从 `$HOME` 推、单元进
+# `systemctl --user`；`sudo` 或 CI 改 HOME 会让它**静默**装到别处。判据以登录 home
+# （passwd 口径）为参照；判不出 ⇒ 不猜不告警。设计见 `--help` 与该守卫段。
 
 # 登录 home（passwd 口径）：getent passwd 为主，取不到退 `~user` 展开；判不出 ⇒ 空输出。
 login_home() {  # <user>
@@ -211,14 +215,25 @@ installer_self() {
   if [ -f "${0:-}" ]; then printf '%s' "$0"; else printf 'scripts/install.sh'; fi
 }
 
-# 重建「照原样重跑」的**可复制**命令行：可选前缀词（`sudo -u <u> -H` / `env HOME=<x>`）
-# + 安装器 + **本次原始参数**（ORIG_ARGS）。无尾随换行（调用方自己加）。
+# 重建「照原样重跑」的**可复制**命令行：前缀词（`sudo -u <u> -H` / `env HOME=<x>`）+
+# 安装器 + 本次原始参数（ORIG_ARGS），无尾随换行；🔴 密钥类参数（`--invite-token`）在这里
+# 打码 —— 提示语会进屏幕、也可能被复制进 issue / 日志。
 replay_install_cmd() {  # [前缀词…]
-  local _pre="" _a=""
+  local _pre="" _a="" _i=0 _skip=0
+  local -a _orig=(${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"})
   while [ $# -gt 0 ]; do _pre+="$1 "; shift; done
   printf '%s' "$_pre"
   printf 'bash %q' "$(installer_self)"
-  for _a in ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; do printf ' %q' "$_a"; done
+  while [ "$_i" -lt "${#_orig[@]}" ]; do
+    _a="${_orig[_i]}"
+    if [ "$_skip" -eq 1 ]; then _skip=0; _i=$((_i + 1)); continue; fi
+    case "$_a" in
+      --invite-token) printf ' %s %s' "--invite-token" "***"; _skip=1 ;;
+      --invite-token=*) printf ' %s' "--invite-token=***" ;;
+      *) printf ' %q' "$_a" ;;
+    esac
+    _i=$((_i + 1))
+  done
 }
 
 # 守卫：**任何落盘之前**调用一次（返回 0 = 继续，2 = 拒绝）。落点语义**不因它而变**
@@ -269,31 +284,24 @@ identity_landing_guard() {
   return 0
 }
 
-# ── 身份与落点守卫调用点 · identity ↔ landing guard（**任何落盘之前**）────────
-# 放在**向导之前**：root 不该先答完问再被拒；放行 / 一致 / 判不出 ⇒ 静默通过。
-# 子命令（doctor / flute / link）不走这里（平行入口、不落安装树）：以前靠「分派块在
-# 守卫之前」保证，重排后分派块被推到后方 ⇒ 这里与 `wizard_wanted()` 都**显式**排除。
+# ── 守卫调用点（**任何落盘之前**；root 不该先答完问再被拒）──────────────────
+# 子命令（doctor / flute / link 等平行入口）显式排除：以前靠「分派块在守卫之前」保证。
 if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
    && [ "$BUNDLE_PROBE" -eq 0 ] && [ "$EXTENSIONS_ONLY" -eq 0 ] && [ "${OPTIONAL_ONLY:-0}" -eq 0 ]; then
   identity_landing_guard || exit $?
 fi
 
 # ══ 零参数交互向导 · Zero-parameter wizard（D5–D8）════════════════════════
-# 触发：**身份未声明**（无 --admin / 无 --profile）且非 --skip-profile；显式给了身份就
-# 不进向导（不把每次调用都变成问答）。输入通道（D6）：开 /dev/tty；调用方给了 fd 3
-# （`3< answers.txt`）就**只读 fd 3**，**绝不读 stdin**（`curl … | bash` 时 stdin 就是
-# 脚本本身）。三问分两处问（产出仍喂同一条九阶段流程）：
-#   · 问 3「安装目录」在九阶段**之前** —— repository 阶段的输入，取代码前必须落定；
-#   · 问 1「身份」+ 问 2「模型」在 `config` 之后、`profile` 之前 —— 那一刻框架才装好：
-#     候选模型要向**落点 venv** 问才读得到，实例配置也才存在。
-# 机制三件（`wizard_wanted` / `attach_wizard_input` / `ask`）**只有一份**，两处共用。
+# 触发：身份未声明（无 --admin / --profile）且非 --skip-profile。输入通道（D6）：只读
+# fd 3（`3< answers.txt`，默认 /dev/tty），**绝不读 stdin**（`curl … | bash` 时 stdin 是
+# 脚本本身）。四问分两处：①安装目录（九阶段之前）②handle 后缀（紧跟更新决策）
+# ③身份 ④模型（config 之后 —— 那时才问得到落点 venv 的候选）。机制三件只有一份。
 has_terminal() { (: </dev/tty) 2>/dev/null; }
 fd3_open() { (: <&3) 2>/dev/null; }
 
 wizard_wanted() {
-  # 子命令（doctor / flute / link）**不进向导**：它们各自那条平行路径的入口，与安装
-  # 流程无关。以前靠「分派块在向导之前」保证；重排后分派块在向导之后 ⇒ 必须显式排除，
-  # 否则 `doctor` 会先被问一句「安装目录」再跑自检（= 行为变更）。
+  # 子命令（doctor / flute / link 等）**不进向导**：平行入口，与安装流程无关。
+  # 以前靠「分派块在向导之前」保证；重排后必须显式排除（否则 doctor 先被问一句）。
   [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] && [ "$BUNDLE_PROBE" -eq 0 ] \
     && [ "$EXTENSIONS_ONLY" -eq 0 ] && [ "${OPTIONAL_ONLY:-0}" -eq 0 ] \
     && [ "$SKIP_PROFILE" -eq 0 ] && [ "$ADMIN" -eq 0 ] && [ -z "$PROFILE" ]
@@ -338,6 +346,259 @@ if wizard_wanted; then
     wizard_ask_install_dir || exit $?
   fi
 fi
+
+# ── 身份物料来源 · Identity materials（CLI > 环境变量）────────────────────
+# 后缀优先级：`--handle-suffix` > `SHEPHERD_HANDLE_SUFFIX` > shared.yaml 已有值 > 交互问一次。
+# 口令优先级：`--invite-token` > `SHEPHERD_AGENT_INVITE`（**不**问人：密钥不进交互通道）。
+# 环境变量是「非交互路径」的直答口子：给了就不再问，**默认一律为空**（不配 / 不写）。
+# 这一段刻意放在首问调用点**之后**：首屏字节预算（≤ 20 KB 就要问出安装目录）是硬约束。
+if [ "$HANDLE_SUFFIX_GIVEN" -eq 0 ] && [ -n "${SHEPHERD_HANDLE_SUFFIX:-}" ]; then
+  HANDLE_SUFFIX="$SHEPHERD_HANDLE_SUFFIX"
+  HANDLE_SUFFIX_GIVEN=1
+  HANDLE_SUFFIX_SRC="SHEPHERD_HANDLE_SUFFIX"
+fi
+if [ "$INVITE_TOKEN_GIVEN" -eq 0 ] && [ -n "${SHEPHERD_AGENT_INVITE:-}" ]; then
+  INVITE_TOKEN="$SHEPHERD_AGENT_INVITE"
+  INVITE_TOKEN_GIVEN=1
+fi
+
+# ── 身份物料校验 · Identity materials validation（**任何落盘之前**）───────────
+# 后缀形状（与 Python 侧 `deploy/agent_provisioning.SUFFIX_PATTERN` 同一条）：
+# 只允许小写字母 / 数字 / 连字符，最长 8 位；`-` 结尾会拼出双连字符（如 `-a-` + 名字）
+# ⇒ 直接判非法。空串 = 「不配」，合法。
+handle_suffix_valid() {  # <后缀>
+  case "$1" in
+    "") return 0 ;;
+    -) return 1 ;;
+    *-) return 1 ;;
+  esac
+  printf '%s' "$1" | grep -Eq '^[a-z0-9-]{0,8}$'
+}
+
+# 归一人手输入：去首尾空白；漏了前导 `-` 的（如 `a`）补成 `-a`。
+# 只做这两件**可解释**的修正；大小写 / 非法字符一律不偷偷改（交给校验去拒）。
+normalize_handle_suffix() {  # <原值>
+  local v="${1:-}"
+  v="$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  case "$v" in
+    ""|-*) ;;
+    *) v="-$v" ;;
+  esac
+  printf '%s' "$v"
+}
+
+# 用法错误收口：直答值（CLI / 环境变量）形状不对 ⇒ exit 2，**零落盘**。
+# 只对安装路径生效（doctor 等子命令不认这两个开关，也不该因环境变量里的脏值报错）。
+identity_materials_validate() {
+  if [ "$HANDLE_SUFFIX_GIVEN" -eq 1 ]; then
+    HANDLE_SUFFIX="$(normalize_handle_suffix "$HANDLE_SUFFIX")"
+    if ! handle_suffix_valid "$HANDLE_SUFFIX"; then
+      printf '⛔ handle 后缀非法（%s）: %s\n' "$HANDLE_SUFFIX_SRC" "${HANDLE_SUFFIX:-<空>}" >&2
+      printf '   规则：只允许小写字母 / 数字 / 连字符，最长 8 位，不能以 `-` 结尾（如 `-a`）。\n' >&2
+      printf '   用法错误（exit 2，未落任何东西）。\n' >&2
+      return 2
+    fi
+  fi
+  if [ "$INVITE_TOKEN_GIVEN" -eq 1 ] && [ -z "$INVITE_TOKEN" ]; then
+    printf '⛔ --invite-token 不能为空（不想写就别给这条开关；口令不会再有别的入口）\n' >&2
+    printf '   用法错误（exit 2，未落任何东西）。\n' >&2
+    return 2
+  fi
+  return 0
+}
+
+# 校验本身仍在「任何落盘之前」（首问只问不写）；子命令平行路径不受环境变量脏值影响。
+if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
+   && [ "$BUNDLE_PROBE" -eq 0 ] && [ "$EXTENSIONS_ONLY" -eq 0 ] && [ "${OPTIONAL_ONLY:-0}" -eq 0 ]; then
+  identity_materials_validate || exit $?
+fi
+
+# ══ 本机 handle 后缀 · This machine's handle suffix ══════════════════════════
+# 为什么在**安装期**问：7 个智能体要批量上机，handle = `<profile><后缀>`。后缀装机时
+# 定一次（落在共享层），同机所有 profile 共用一个后缀 ⇒ 多机之间互不冲突，不必一个
+# 实例一个实例起名。客户端侧只读（`shepherd.identity.handle_suffix`），不再猜主机名。
+#
+# 位置：紧挨 `update_ask_once` 那次一次性决策（见 main）—— 两件「装一次就该答完」的
+# 事在同一处问清，之后重跑不再问（shared.yaml 已有值 ⇒ 沿用）。
+#
+# 取值顺序：`--handle-suffix` > `SHEPHERD_HANDLE_SUFFIX` > shared.yaml 已有值 > 交互问一次。
+# 交互形态（fd 3，编号或直接输入，无方向键；回车 = 默认）：
+#   1) 默认后缀（按主机名派生，如 `-a`）  2) 不要后缀  0) 手动输入
+#
+# 主机名派生规则（**只在这里**）：取首标签（点号前）、小写；有连字符取**末段**（云主机名
+# 的区分位通常在后半段：`shepherd-a` ⇒ `a`、`ip-10-0-0-5` ⇒ `5`），没有连字符取末 6 位；
+# 最后拼成 `-<token>`。判不出 / 派生的形状不合格 ⇒ 退回 `-agent`。
+handle_suffix_default() {
+  local host="" tok=""
+  host="$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || true)"
+  host="${host%%.*}"
+  host="$(printf '%s' "$host" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-' '\n' | awk 'NF { last = $0 } END { print last }')"
+  if [ -z "$host" ]; then
+    tok="agent"
+  else
+    tok="${host##*-}"
+    if [ "$tok" = "$host" ]; then
+      tok="${host: -6}"          # 没有连字符 ⇒ 取末 6 位（区分位通常在后面）
+    fi
+    tok="${tok: -6}"
+    tok="$(printf '%s' "$tok" | sed -e 's/^-*//' -e 's/-*$//')"
+    [ -n "$tok" ] || tok="agent"
+  fi
+  local candidate="-$tok"
+  if handle_suffix_valid "$candidate"; then printf '%s' "$candidate"; else printf '%s' "-agent"; fi
+}
+
+# 读 shared.yaml 里**已有**的后缀（安装早期还没有 venv ⇒ 不借 Python）。
+# 只认 `agent:` 块的直接子键；行内映射（`agent: {…}`）也认。读不到 / 键不存在 ⇒ 空输出。
+shared_handle_suffix() {  # <shared.yaml>
+  local f="${1:-}"
+  [ -f "$f" ] || return 0
+  awk '
+    function strip(s) {
+      gsub(/^[[:space:]]+/, "", s); gsub(/[[:space:]]+$/, "", s)
+      gsub(/^["\047]/, "", s); gsub(/["\047]$/, "", s)
+      return s
+    }
+    /^[^[:space:]#]/ {
+      if ($0 ~ /^agent[[:space:]]*:/) {
+        if (index($0, "handle_suffix") > 0) {
+          v = $0
+          sub(/^.*handle_suffix[[:space:]]*:[[:space:]]*/, "", v)
+          sub(/[[:space:]]*[,}].*$/, "", v)
+          print strip(v); exit
+        }
+        inagent = 1; next
+      }
+      inagent = 0; next
+    }
+    inagent && /^[[:space:]]+handle_suffix[[:space:]]*:/ {
+      v = $0
+      sub(/^[[:space:]]+handle_suffix[[:space:]]*:[[:space:]]*/, "", v)
+      print strip(v); exit
+    }
+  ' "$f"
+}
+
+# 问一次（fd 3；编号或直接输入；非法值重问，3 次仍非法 ⇒ 按默认收口）。
+ask_handle_suffix() {
+  local default="" value="" raw="" attempt=0
+  default="$(handle_suffix_default)"
+  printf '📛 本机 handle 后缀 —— 本机**所有**智能体的 handle 都带它（如 `muyangren%s`）\n' "$default" >&2
+  printf '   1) 用默认后缀 %s【默认】  2) 不要后缀（纯 profile 名）  0) 手动输入\n' "$default" >&2
+  printf '   规则：小写字母 / 数字 / 连字符，最长 8 位，不能以 `-` 结尾（漏了前导 `-` 会自动补）。\n' >&2
+  while :; do
+    raw="$(ask '  本机 handle 后缀（编号或直接输入）' '1')"
+    case "$raw" in
+      1) value="$default" ;;
+      2) value="" ;;
+      0) value="$(normalize_handle_suffix "$(ask '  后缀（空 = 不要后缀）' "$default")")" ;;
+      *) value="$(normalize_handle_suffix "$raw")" ;;
+    esac
+    if handle_suffix_valid "$value"; then
+      printf '%s' "$value"
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 3 ]; then
+      printf '   ⚠️  输入仍不合法（%s）⇒ 按默认后缀 %s 继续\n' "$raw" "$default" >&2
+      printf '%s' "$default"
+      return 0
+    fi
+    printf '   ⚠️  后缀不合法：%s（只允许小写字母 / 数字 / 连字符，最长 8 位，不能以 `-` 结尾）\n' "$raw" >&2
+  done
+}
+
+# 决定「这一跑要不要写后缀」并把结论放进 `HANDLE_SUFFIX_WANT`（空 = 不写）。
+# 调用点：main 里**紧挨** `update_ask_once`（见下）。
+identity_materials_prepare() {
+  local shared="$SHEPHERD_HOME/shared.yaml" existing=""
+
+  # ① 直答（CLI / 环境变量）—— 给了就不再问；`--skip-profile` 也照样记下
+  #    （只装框架时为下次建身份预备，换个说法：值不因「这次没身份」而被丢掉）
+  if [ "$HANDLE_SUFFIX_GIVEN" -eq 1 ]; then
+    HANDLE_SUFFIX_WANT="$HANDLE_SUFFIX"
+    printf '📛 本机 handle 后缀：%s（来源 %s）\n' "${HANDLE_SUFFIX_WANT:-（不配）}" "$HANDLE_SUFFIX_SRC"
+    export SHEPHERD_HANDLE_SUFFIX="$HANDLE_SUFFIX_WANT"   # exec 重跑（框架自更新）不再问
+    return 0
+  fi
+
+  # ② 已有配置 ⇒ 沿用（「只问一次」就靠这一条；要换走 --force）
+  existing="$(shared_handle_suffix "$shared")"
+  if [ -n "$existing" ]; then
+    HANDLE_SUFFIX_WANT="$existing"
+    printf '📛 本机 handle 后缀：%s（沿用 %s 已有值；要改用 --force）\n' "$existing" "$shared"
+    export SHEPHERD_HANDLE_SUFFIX="$existing"
+    return 0
+  fi
+
+  # ③ 不建身份（--skip-profile）⇒ 没有 handle 可言，不问
+  if [ "$SKIP_PROFILE" -eq 1 ]; then
+    HANDLE_SUFFIX_WANT=""
+    return 0
+  fi
+
+  # ④ 非交互（CI / 容器 / 无 tty）⇒ 不猜主机名、不问：不配
+  if ! fd3_open && ! has_terminal; then
+    HANDLE_SUFFIX_WANT=""
+    return 0
+  fi
+
+  # ⑤ 交互 ⇒ 问**一次**
+  fd3_open || exec 3</dev/tty
+  HANDLE_SUFFIX_WANT="$(ask_handle_suffix)"
+  printf '🧭 向导结果（handle 后缀）：后缀=%s\n' "${HANDLE_SUFFIX_WANT:-（不配）}"
+  export SHEPHERD_HANDLE_SUFFIX="$HANDLE_SUFFIX_WANT"
+}
+
+# 口令打码：只报长度，**任何情况下都不回显值**。
+mask_invite() {
+  printf '***(%s 位)' "${#1}"
+}
+
+# 落盘（config 阶段调用；在此之前没有任何写入 —— 用法错误必须零落盘）。
+# 两件事各自独立失败：后缀写不进去 = 配置坏了（YAML 都解析不了），必须停下；
+# 口令写不进去 = 磁盘/权限问题，也必须停下（否则首次注册会静默不生效）。
+identity_materials_apply() {
+  local shared="$SHEPHERD_HOME/shared.yaml" out="" rc=0 inv="" tmp=""
+
+  # 日志是排障入口：这一跑**总要**留一行 —— 即使两件材料都没给（不能「有时有日志有时没有」）。
+  # 口令只记「给没给」，值一概不落盘。
+  printf '%s identity-materials: handle_suffix=%s invite=%s\n' \
+    "$(date -Is 2>/dev/null || true)" "${HANDLE_SUFFIX_WANT:-}" \
+    "$([ -n "${INVITE_TOKEN:-}" ] && printf given || printf none)" >>"${LOG:-/dev/null}" 2>/dev/null || true
+
+  if [ -n "${HANDLE_SUFFIX_WANT:-}" ]; then
+    local -a _args=(ensure-handle-suffix --home "$SHEPHERD_HOME" "--suffix=$HANDLE_SUFFIX_WANT")
+    [ "$FORCE_IDENTITY" -eq 1 ] && _args+=(--force)
+    out="$("$VENV_PY" -m shepherd.deploy.agent_provisioning "${_args[@]}" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      printf '⛔ 本机 handle 后缀写入失败（exit %s）\n%s\n' "$rc" "$out" >&2
+      printf '   修法：修好 %s 的 YAML，或手工加一行 `agent: {handle_suffix: "%s"}`\n' \
+        "$shared" "$HANDLE_SUFFIX_WANT" >&2
+      return 1
+    fi
+    printf '%s\n' "$out" >>"$LOG"
+    printf '   %s\n' "$out"
+  fi
+
+  if [ -n "${INVITE_TOKEN:-}" ]; then
+    inv="$SHEPHERD_HOME/agent-invite"
+    if [ -s "$inv" ]; then
+      # 已存在 ⇒ **保留现值**（口令是密钥：安装器不替人换代）
+      printf '   ℹ️  %s 已存在 ⇒ 沿用已有口令（不覆盖；要换口令删掉该文件后重跑）\n' "$inv"
+    else
+      tmp="$SHEPHERD_HOME/.agent-invite.tmp.$$"
+      if (umask 077; printf '%s\n' "$INVITE_TOKEN" >"$tmp") && chmod 600 "$tmp" && mv -f "$tmp" "$inv"; then
+        printf '   ✅ 已写入注册口令（打码 %s，权限 600）: %s\n' "$(mask_invite "$INVITE_TOKEN")" "$inv"
+      else
+        rm -f "$tmp" 2>/dev/null || true
+        printf '⛔ 注册口令写入失败: %s（磁盘 / 权限）\n' "$inv" >&2
+        return 1
+      fi
+    fi
+  fi
+  return 0
+}
 
 # ── 内置运行时（bundle）常量 · 为什么这块**不在文件头** ──────────────────
 # 文件头必须短：`curl … | bash` 是边下载边执行，「问安装目录」的调用点必须落在
@@ -505,6 +766,46 @@ doctor_env_state() {  # <文件> <键名>
   [ -f "$f" ] || { printf 'missing'; return 0; }
   grep -qE "^[[:space:]]*${k}=" "$f" 2>/dev/null || { printf 'missing'; return 0; }
   if [ -n "$(env_value_of "$f" "$k")" ]; then printf 'filled'; else printf 'empty'; fi
+}
+
+# 从一份**扁平** JSON 里取字符串字段（`agent.json` 就是这个形态）。不引 jq、不要求
+# python3（doctor 的降级契约：解释器拿不到时这些检查也得给结论）。
+doctor_json_str() {  # <文件> <字段名>
+  local f="${1:-}" key="${2:-}"
+  [ -f "$f" ] && [ -n "$key" ] || return 0
+  grep -o "\"$key\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$f" 2>/dev/null \
+    | head -n 1 \
+    | sed -E "s/^\"$key\"[[:space:]]*:[[:space:]]*\"//; s/\"$//"
+}
+
+# 同一实例里**共用同一 uid** 的 profile（复制目录的典型后果）。
+# 输出：每行 `<uid>: <profile> / <profile>`；没有重复 ⇒ 空输出。
+doctor_duplicate_uids() {
+  local f="" pid="" uid=""
+  for f in "$SHEPHERD_HOME"/profiles/*/agent.json; do
+    [ -f "$f" ] || continue
+    pid="${f%/agent.json}"; pid="${pid##*/}"
+    uid="$(doctor_json_str "$f" uid)"
+    [ -n "$uid" ] || continue
+    printf '%s\t%s\n' "$uid" "$pid"
+  done | awk -F'\t' '
+    { owners[$1] = (owners[$1] == "" ? $2 : owners[$1] " / " $2); n[$1]++ }
+    END { for (u in n) if (n[u] > 1) printf "%s: %s\n", u, owners[u] }
+  '
+}
+
+# 「重启该身份的网关单元」—— 单元名从生成器取（单一真源）；取不到就明确写占位符。
+doctor_restart_hint() {
+  local unit_path="" unit_name=""
+  # 与 D1 同源：从 unit-dir 里找出**声明了本 profile** 的网关单元（doctor 场景下
+  # $VENV_PY 可能不可用，故不依赖 service_unit_resolve）
+  unit_path="$(doctor_units_for_profile 2>/dev/null | head -n 1)"
+  if [ -z "$unit_path" ]; then
+    unit_path="$(service_unit_resolve 2>/dev/null | head -n 1)"
+  fi
+  unit_name="${unit_path##*/}"
+  [ -n "$unit_name" ] || unit_name="<单元名>"
+  printf 'systemctl --user restart %s' "$unit_name"
 }
 
 # 该身份在 unit-dir 下的单元文件。身份由**单元自己声明的** SHEPHERD_PROFILE 认 ——
@@ -968,6 +1269,81 @@ load_profile_config(sys.argv[1], sys.argv[2])
       *)
         doctor_warn "C5 牧笛" "配置读不到 ⇒ 取不到端点（取不到）—— A2A 不可用（见 README）" "" ;;
     esac
+  fi
+
+  # ── C6–C8 身份物料（agent.json / 注册口令 / uid 唯一）—— **只 WARN，不 FAIL** ──
+  # 为什么单列一组：注册决定的是**跨机通信**（uid / handle / agent_key），不是主通道。
+  # 未注册时网关照跑（`agent_id` 有 legacy 兜底）⇒ 一律 WARN；但「有端点却缺物料」会让
+  # A2A **静默**不可用 —— 必须被看见，并给一行可复制的下一步。
+  # 判据与客户端 `shepherd.identity` 同一口径（uid = 16 位 Crockford Base32、文件 0600、
+  # 口令是实例级 0600 文件），但**不 import 它**：doctor 不许因依赖缺失而崩（D11），
+  # 故这里只读文件 + 正则；绝不打印口令值（只报空 / 非空）。
+  local aj="$SHEPHERD_HOME/profiles/$PROFILE/agent.json"
+  local inv="$SHEPHERD_HOME/agent-invite"
+  local aj_uid="" aj_perm="" inv_perm="" ep_configured=0 restart_hint=""
+  case "${fl_state:-}" in
+    endpoint=*|endpoint-missing) ep_configured=1 ;;
+  esac
+  restart_hint="$(doctor_restart_hint)"
+
+  if [ -f "$aj" ]; then
+    aj_uid="$(doctor_json_str "$aj" uid)"
+    aj_perm="$(stat -c '%a' "$aj" 2>/dev/null || printf '?')"
+    if [ -z "$aj_uid" ]; then
+      doctor_warn "C6 agent.json" \
+        "没有 uid（首次启动才会写入；或文件被手工改坏）" "$restart_hint"
+    elif ! printf '%s' "$aj_uid" | grep -Eq '^[0-9A-HJKMNP-TV-Z]{16}$'; then
+      doctor_warn "C6 agent.json" \
+        "uid 形状不合格（$aj_uid）—— 合法值是 16 位 Crockford Base32（不含 I / L / O / U）" \
+        "删掉后重启网关重新注册: rm -f $aj && $restart_hint"
+    elif [ "$aj_perm" != "600" ]; then
+      doctor_warn "C6 agent.json" \
+        "权限 $aj_perm（应 600：文件里有出站凭据 agent_key）" "chmod 600 $aj"
+    else
+      doctor_ok "C6 agent.json" "uid $aj_uid · 权限 600"
+    fi
+  elif [ "$ep_configured" -eq 1 ]; then
+    # 有端点 = 跨机通信是部署意图 ⇒ 缺哪一项都说清（agent.json / agent-invite）
+    if [ -s "$inv" ]; then
+      doctor_warn "C6 agent.json" \
+        "未注册（无 agent.json）—— 跨机通信不可用；口令已就位 ⇒ 重启网关即自动注册" "$restart_hint"
+    else
+      doctor_warn "C6 agent.json" \
+        "未注册（无 agent.json）—— 跨机通信不可用；还缺 agent-invite（注册口令）" \
+        "printf '%s\\n' <邀请码> > $inv && chmod 600 $inv，然后 $restart_hint"
+    fi
+  else
+    doctor_ok "C6 agent.json" "未注册（无 agent.json）—— 未启用牧笛 ⇒ 不需要跨机身份"
+  fi
+
+  if [ -f "$inv" ]; then
+    inv_perm="$(stat -c '%a' "$inv" 2>/dev/null || printf '?')"
+    if [ ! -s "$inv" ]; then
+      doctor_warn "C7 注册口令" "空文件 $inv（首次注册会读不到口令）" \
+        "printf '%s\\n' <邀请码> > $inv && chmod 600 $inv"
+    elif [ "$inv_perm" != "600" ]; then
+      doctor_warn "C7 注册口令" "权限 $inv_perm（应 600：里面是邀请码）" "chmod 600 $inv"
+    else
+      doctor_ok "C7 注册口令" "$inv（0600 · 非空 · 值不回显）"
+    fi
+  elif [ "$ep_configured" -eq 1 ] && [ ! -f "$aj" ]; then
+    doctor_warn "C7 注册口令" \
+      "缺 $inv —— 有牧笛端点却没有注册口令 ⇒ 首次启动无法注册（跨机通信不可用）" \
+      "printf '%s\\n' <邀请码> > $inv && chmod 600 $inv"
+  elif [ "$ep_configured" -eq 1 ]; then
+    doctor_ok "C7 注册口令" "未配置（已注册 ⇒ 不再需要；要换身份时再写）"
+  else
+    doctor_ok "C7 注册口令" "未配置（未启用牧笛 ⇒ 不需要）"
+  fi
+
+  local dup_uids=""
+  dup_uids="$(doctor_duplicate_uids)"
+  if [ -n "$dup_uids" ]; then
+    doctor_warn "C8 uid 唯一" \
+      "同一实例里有 profile 共用同一 uid（复制目录的典型后果）: $(printf '%s' "$dup_uids" | tr '\n' ';')" \
+      "删掉复制来的 agent.json（rm -f $SHEPHERD_HOME/profiles/<被复制的>/agent.json）后重启，让各自注册"
+  else
+    doctor_ok "C8 uid 唯一" "各 profile 的 uid 互不相同（或未注册）"
   fi
 
   # ── D 服务 ──────────────────────────────────────────────────────────
@@ -3594,6 +3970,22 @@ redact_log() {
     -e 's/([A-Za-z0-9_]{0,32}(TOKEN|SECRET|PASSWORD|API_KEY|APP_ID)[A-Za-z0-9_]{0,32}[[:space:]]*=[[:space:]]*)[^[:space:]]+/\1***/Ig' \
     -e 's#(https?://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
     "$LOG" 2>/dev/null || true
+  # 注册口令是**密钥**：按**字面值**逐字抹掉（不依赖它是否以 `KEY=` 的形态出现）。
+  # 用 awk 的 index/substr 而不是 sed：口令里可能有 `/`、`.`、`*` 等正则元字符。
+  local _tok="${INVITE_TOKEN:-${SHEPHERD_AGENT_INVITE:-}}"
+  if [ -n "$_tok" ]; then
+    awk -v tok="$_tok" '
+      {
+        line = ""
+        while ((i = index($0, tok)) > 0) {
+          line = line substr($0, 1, i - 1) "***"
+          $0 = substr($0, i + length(tok))
+        }
+        print line $0
+      }
+    ' "$LOG" >"$LOG.redacted" 2>/dev/null && mv -f "$LOG.redacted" "$LOG"
+    rm -f "$LOG.redacted" 2>/dev/null || true
+  fi
 }
 
 # ── 模型名单**只从框架侧问** · Framework catalog probe（bash 里**零模型名**）──────────
@@ -4303,6 +4695,8 @@ stage_config() {
   if [ "$DRY_RUN" -eq 1 ]; then
     dry_skip "建数据目录（权限 700）: $SHEPHERD_HOME/data"
     dry_skip "生成键名骨架（已存在则不覆盖）: $SHEPHERD_HOME/shared.env"
+    [ -n "${HANDLE_SUFFIX_WANT:-}" ] && dry_skip "写 shared.yaml · agent.handle_suffix=${HANDLE_SUFFIX_WANT}（已存在则不覆盖，--force 才覆盖）"
+    [ -n "${INVITE_TOKEN:-}" ] && dry_skip "写 $SHEPHERD_HOME/agent-invite（0600 · 口令不回显；已存在则沿用）"
     return 0
   fi
   # 数据目录必须先存在：审批库 / 流程库（<SHEPHERD_HOME>/data/flow.db）在**首次启动**
@@ -4314,6 +4708,9 @@ stage_config() {
     printf '   ➜ 修法：mkdir -p %s/data && chmod 700 %s/data\n' "$SHEPHERD_HOME" "$SHEPHERD_HOME" >&2
     return 1
   fi
+  # 身份物料（handle 后缀 · 注册口令）—— 问过就落，没问/没给就一个字节都不写。
+  # 位置与数据目录同一处：`$SHEPHERD_HOME` 到这里才保证存在。
+  identity_materials_apply || return 1
   local f="$SHEPHERD_HOME/shared.env"
   if [ -e "$f" ]; then
     printf '   ℹ️  %s 已存在 ⇒ 不覆盖（幂等；值是你注入的，脚本永不碰）\n' "$f"
@@ -4604,6 +5001,9 @@ main() {
   # **一个决定贯穿全程**：更新到最新 / 保持不更新，只在这里问**一次**
   # （在任何落盘之前 ⇒ 更新后重跑是安全的：前面没有任何阶段做过事）。
   update_ask_once all
+  # 第二件「装一次就该问完」的事：本机 handle 后缀（紧挨上面那次一次性决策）。
+  # 没有任何写入 —— 落盘在 config 阶段（`identity_materials_apply`）。
+  identity_materials_prepare
   # 框架自更新（独立脚本 + exec 重跑）：更新成功时本函数**不返回**。
   framework_update_apply
   printf '🐑 Shepherd 一键安装 · profile=%s · dir=%s · unit-dir=%s%s\n' \
@@ -4724,6 +5124,17 @@ exit 0
 #                     （落点仍按 `$HOME`，不自动改写）；root 身份（`id -u` = 0）⇒ **拒绝**
 #                     （exit 2，零落盘）—— 见下「身份与落点守卫」段。
 #   --no-enable       不执行 systemctl --user enable --now（只落 unit）
+#   --handle-suffix S 本机 handle 后缀（等价 SHEPHERD_HANDLE_SUFFIX；如 `-a`）：
+#                     落到 `$SHEPHERD_HOME/shared.yaml` 的 `agent.handle_suffix`，
+#                     同机**所有** profile 的 handle 都是 `<profile><后缀>` ⇒ 多机批量
+#                     安装互不冲突。规则：小写字母/数字/连字符，最长 8 位，不能以 `-`
+#                     结尾；空 = 不配。已存在**不覆盖**（要改加 --force）。不给且可交互
+#                     ⇒ 安装时问一次（默认按主机名派生）；非交互且不给 ⇒ 不配。
+#   --invite-token T  注册口令（等价 SHEPHERD_AGENT_INVITE）：写 `$SHEPHERD_HOME/agent-invite`
+#                     （0600）—— 首次启动据此向牧笛注册（拿 uid / handle / agent_key）。
+#                     🔴 密钥：回显与日志一律打码；文件已存在 ⇒ **沿用已有口令**不覆盖。
+#   --force           覆盖「已存在」的身份物料（目前只影响 `agent.handle_suffix`）。
+#                     显式授权语义：不给就永不覆盖用户写过的值。
 #   --dry-run         只说明会做什么，不落盘
 #   -h | --help
 #

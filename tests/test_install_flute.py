@@ -111,14 +111,21 @@ def _run(
     return proc, home
 
 
-def _write_answers(root: Path, *lines: str, name: str = "answers.txt") -> Path:
+def _write_answers(
+    root: Path, *lines: str, name: str = "answers.txt", suffix_at: int = 1
+) -> Path:
     """答案文件：一行一答（空行 = 回车 ⇒ 用默认值）。
 
-    前面三行是向导三答（**提问顺序**：安装目录 → 身份 → 模型；安装目录在九阶段之前问，
-    另两问在 config 之后问），**第 4 行** = 收尾的牧笛一问的回答。
+    向导提问顺序：安装目录（九阶段之前）→ 本机 handle 后缀（紧跟更新决策）→ 身份 → 模型
+    （后三问在 config 之后），随后才是收尾的牧笛一问。
+
+    「本机 handle 后缀」那一答**由本函数补**（默认回车 ⇒ 按主机名派生）：它只落共享配置，
+    与各用例想验的身份 / 模型 / 牧笛答案无关 ⇒ 调用方仍按「目录 / 身份 / 模型 / 牧笛」写。
     """
+    seq = list(lines)
+    seq.insert(suffix_at, "")
     path = root / name
-    path.write_text("".join(f"{line}\n" for line in lines))
+    path.write_text("".join(f"{line}\n" for line in seq))
     return path
 
 

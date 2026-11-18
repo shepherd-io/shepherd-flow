@@ -139,14 +139,23 @@ def _run(
     return proc, home
 
 
-def _write_answers(root: Path, *lines: str, name: str = "answers.txt") -> Path:
+def _write_answers(
+    root: Path, *lines: str, name: str = "answers.txt", suffix_at: int = 1
+) -> Path:
     """答案文件：一行一答（空行 = 回车 ⇒ 用默认值）。
 
-    读取顺序 = 向导的**提问顺序**：① 安装目录（九阶段之前）② 身份（config 之后）
-    ③ 模型（config 之后）；随后（若有）才是收尾的牧笛一问。
+    读取顺序 = 向导的**提问顺序**：① 安装目录（九阶段之前；给了 ``--dir`` 就不问 ⇒
+    ``suffix_at=0``）② 本机 handle 后缀 ③ 身份 ④ 模型（三者都在 config 之后）；
+    随后（若有）才是收尾的牧笛一问。
+
+    「本机 handle 后缀」那一答**由本函数补**（默认回车 = 按主机名派生）：它是安装期固定
+    的一问，与各用例想验的身份 / 模型答案无关 ⇒ 调用方仍只需按「目录 / 身份 / 模型」写。
+    ``suffix_at`` 指定这一答插在第几个下标（默认 1 = 紧跟安装目录）。
     """
+    seq = list(lines)
+    seq.insert(suffix_at, "")
     path = root / name
-    path.write_text("".join(f"{line}\n" for line in lines))
+    path.write_text("".join(f"{line}\n" for line in seq))
     return path
 
 
@@ -262,7 +271,7 @@ def test_wizard_requires_a_model_when_framework_declares_none(tmp_path):
         "printf 'group\\tid=z\\tlabel=Z\\nmodel\\tgroup=z\\tid=m1\\tis_default=0\\n'\n"
         "exit 0\n",
     )
-    answers = _write_answers(tmp_path, "1", "", "")
+    answers = _write_answers(tmp_path, "1", "", "", suffix_at=0)
     proc, home = _run(tmp_path, "--dry-run", "--dir", str(install_dir), answers=answers, timeout=60)
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert "模型名不能为空" in proc.stderr
@@ -467,7 +476,7 @@ def test_unreadable_framework_reports_the_reason_and_falls_back_to_hand_typing(t
         "printf 'boom: no module named httpx\\n' >&2\n"
         "exit 1\n",
     )
-    answers = _write_answers(tmp_path, "1", "hand-typed-model")
+    answers = _write_answers(tmp_path, "1", "hand-typed-model", suffix_at=0)
     proc, _ = _run(
         tmp_path, "--dry-run", "--dir", str(install_dir), answers=answers, timeout=60
     )
@@ -488,7 +497,7 @@ def test_framework_saying_no_candidates_is_not_reported_as_unreadable(tmp_path):
         "printf 'protocol\\t1\\nstatus\\tok\\nempty\\t1\\n'\n"
         "exit 0\n",
     )
-    answers = _write_answers(tmp_path, "1", "hand-typed-model")
+    answers = _write_answers(tmp_path, "1", "hand-typed-model", suffix_at=0)
     proc, _ = _run(
         tmp_path, "--dry-run", "--dir", str(install_dir), answers=answers, timeout=60
     )
@@ -503,7 +512,7 @@ def test_unreadable_framework_with_empty_answer_still_exits_2(tmp_path):
     """调不到 + 手输也为空 ⇒ 按现状收口（exit 2 · 不造假默认）。"""
     install_dir = tmp_path / "repo"
     _stub_install_python(install_dir, "#!/bin/sh\nexit 1\n")
-    answers = _write_answers(tmp_path, "1", "")
+    answers = _write_answers(tmp_path, "1", "", suffix_at=0)
     proc, home = _run(
         tmp_path, "--dry-run", "--dir", str(install_dir), answers=answers, timeout=60
     )
