@@ -30,6 +30,8 @@ MODEL=""
 REPO_URL=""
 COMMIT=""
 UNIT_DIR=""
+#: doctor 的源仓库显式落点（`--repo`）：部署拷贝按**同名**仓库比对（见 D8）
+REPO_REF=""
 SKIP_PROFILE=0
 ADMIN=0
 ENABLE=1
@@ -123,6 +125,7 @@ while [ $# -gt 0 ]; do
     --repo-url)    REPO_URL="${2:-}"; shift 2 ;;
     --commit)      COMMIT="${2:-}"; shift 2 ;;
     --unit-dir)    UNIT_DIR="${2:-}"; shift 2 ;;
+    --repo)        REPO_REF="${2:-}"; shift 2 ;;
     --admin)       ADMIN=1; shift ;;
     --skip-profile) SKIP_PROFILE=1; shift ;;
     --with-flute)  FLUTE_MODE=yes; FLUTE_FLAGS=$((FLUTE_FLAGS + 1)); shift ;;
@@ -838,6 +841,74 @@ doctor_path_within() {  # <path> <root>
   [ "$p" = "$r" ] && return 0
   case "$p" in "$r"/*) return 0 ;; esac
   return 1
+}
+
+# ── D8 取数原语：unit 跑的是**哪个目录里的代码** ─────────────────────────────
+# `python <脚本>` ⇒ 第二个 token 是脚本路径。只认这一种形态：`-m <模块>`（拿不到文件
+# 路径）、`hermes …` / `/bin/bash <脚本>`（不是本实例的部署拷贝）一律不出结论 —— 不猜。
+doctor_python_script() {  # <单元文件>
+  local unit="$1" exec_start="" tok1="" tok2=""
+  exec_start="$(doctor_unit_key "$unit" ExecStart)"
+  case "$exec_start" in *" "*) ;; *) return 0 ;; esac   # 只有解释器、没有脚本 ⇒ 不判
+  tok1="${exec_start%% *}"
+  tok2="${exec_start#* }"
+  tok2="${tok2%% *}"
+  case "${tok1##*/}" in
+    python|python3|python[0-9]*|python[0-9]*.[0-9]*) ;;
+    *) return 0 ;;
+  esac
+  case "$tok2" in
+    /*) printf '%s' "$tok2" ;;
+  esac
+}
+
+# 从脚本路径向上找**最近的** `.git` ⇒ 部署目录（只读、不解析符号链接）。
+# 以 `$HOME` 为界：再往上就是 /home、/ —— 「部署拷贝」的语义到那里就没了。
+doctor_deploy_root() {  # <脚本路径>
+  local dir="${1%/*}" i=0
+  [ -n "$dir" ] || dir="/"
+  while [ "$i" -lt 40 ]; do
+    if [ -e "$dir/.git" ]; then printf '%s' "$dir"; return 0; fi
+    [ "$dir" = "${HOME%/}" ] && return 0
+    doctor_path_within "$dir" "${HOME%/}" || return 0
+    dir="${dir%/*}"
+    [ -n "$dir" ] || dir="/"
+    i=$((i + 1))
+  done
+  return 0
+}
+
+# 检出对应的**项目名**：取 origin 的仓库名（`git@host:org/repo.git` 与 URL 同解），
+# 没有 origin ⇒ 用目录名。只读本地 git 配置，**不联网**。
+doctor_repo_name() {  # <检出目录>
+  local d="${1%/}" url="" name=""
+  url="$(git -C "$d" config --get remote.origin.url 2>/dev/null || true)"
+  if [ -n "$url" ]; then
+    name="${url%/}"
+    name="${name%.git}"
+    name="${name##*[:/]}"
+  else
+    name="${d##*/}"
+  fi
+  printf '%s' "$name"
+}
+
+# 部署拷贝对应的**源仓库**（你改代码的那份）：按**同名**在几个固定落点里找，
+# 找不到不猜（宁可报「无从比对」，也不拿另一个项目的 HEAD 去比）。
+# 顺序：`--repo` 显式（同名才认）→ 本检出 `$INSTALL_DIR`（同名才认）
+#       → `$SHEPHERD_HOME/<名>` → `$HOME/<名>`。
+doctor_source_repo() {  # <部署目录>
+  local d="${1%/}" name="" cand=""
+  name="$(doctor_repo_name "$d")"
+  [ -n "$name" ] || return 0
+  for cand in "${REPO_REF%/}" "${INSTALL_DIR%/}" "${SHEPHERD_HOME%/}/$name" "${HOME%/}/$name"; do
+    [ -n "$cand" ] || continue
+    [ "$cand" = "$d" ] && continue
+    [ -e "$cand/.git" ] || continue
+    [ "$(doctor_repo_name "$cand")" = "$name" ] || continue
+    printf '%s' "$cand"
+    return 0
+  done
 }
 
 # 启用态的**文件系统痕迹**（`*.wants/` 下的链接）。只在 unit-dir 被重定向时用：
@@ -1573,6 +1644,98 @@ load_profile_config(sys.argv[1], sys.argv[2])
         doctor_ok "D7 网页垂类" "SHEPHERD_VERTICAL=$d7_vert"
       fi
     fi
+  fi
+
+  # D8 · 部署拷贝与仓库 commit 的一致性 —— 只 WARN，不 FAIL。
+  # 要抓的静默坑：改完代码、重启服务，接口还是旧行为 —— 重启不报错、日志正常、端口也
+  # 200，**唯一**的症状是「新接口不存在」。根因是 systemd 跑的是**另一份拷贝**：unit 的
+  # ExecStart 指向一个独立 clone，而你在另一个检出里改代码（实测：两边差 11 天，排查成本
+  # 极高 —— 所以必须由 doctor 主动说出来）。
+  # 只读：不 fetch、不 merge、不改任何 unit（副作用留给人和 runbook）。
+  # 判据：ExecStart 的脚本 → 向上找最近的 `.git` ⇒ 部署目录；与「你改代码的那份」
+  #   （`--repo` 显式，或同名仓库：本检出 / `$SHEPHERD_HOME/<名>` / `$HOME/<名>`）比 HEAD。
+  # 范围只限**本实例相关**的单元：声明了 `SHEPHERD_PROFILE` 的单元，或部署目录与某个同名
+  #   仓库成对存在的单元 —— 同机的 dashboard / 定时脚本不归本 doctor 管（不制造噪音）。
+  local -a d8_roots=()
+  local d8_unit="" d8_script="" d8_root="" d8_own=0 d8_ref="" d8_copy=""
+  local d8_dfull="" d8_rfull="" d8_dhead="" d8_rhead="" d8_behind="" d8_ahead=""
+  local d8_rel="" d8_short="" d8_fix=""
+  if command -v git >/dev/null 2>&1 && [ -d "$UNIT_DIR" ]; then
+    for d8_unit in "$UNIT_DIR"/*.service; do
+      [ -f "$d8_unit" ] || continue
+      d8_script="$(doctor_python_script "$d8_unit")"
+      [ -n "$d8_script" ] || continue
+      d8_short="${d8_unit##*/}"
+      d8_root="$(doctor_deploy_root "$d8_script")"
+      # 本实例的网关单元（D1 解析出的那个）= 「这个身份跑的是哪份代码」，它的结论必须出；
+      # 同机其它单元（别的身份 / dashboard / 定时脚本 / 牧笛）只在**能对上同名仓库**时
+      # 才判 —— 否则会替不归本 doctor 管的服务制造噪音。
+      d8_own=0
+      if [ -n "$unit" ] && [ "$d8_unit" = "$unit" ]; then d8_own=1; fi
+
+      if [ -z "$d8_root" ]; then
+        [ "$d8_own" -eq 1 ] || continue       # 不是本实例的服务 ⇒ 不归它管
+        doctor_warn "D8 部署与仓库" \
+          "$d8_short: 部署目录无版本信息（${d8_script%/*} 及上层都不是 git 检出）—— 无法确认跑的是哪份代码" \
+          "把该服务改成从 git 检出启动（bash scripts/install.sh --dir <检出> --profile $PROFILE --model <模型> 重渲染 unit）"
+        continue
+      fi
+      # 同一部署目录只报一次（listener / web / 多身份网关常常指向同一份拷贝）
+      case " ${d8_roots[*]-} " in *" $d8_root "*) continue ;; esac
+      d8_roots+=("$d8_root")
+      d8_dhead="$(git -C "$d8_root" rev-parse --short HEAD 2>/dev/null || true)"
+
+      # 部署目录**就是**本检出（没有第二份拷贝）⇒ 漂移无从发生，报清楚就够。
+      # 判在「找源仓库」之后：`--repo` 若指同一项目，就该按它比（医生可以拿一份更新
+      # 的检出当参照），只有**找不到第二份**时才落到这句。
+      d8_ref="$(doctor_source_repo "$d8_root")"
+      if [ -z "$d8_ref" ]; then
+        if [ "${d8_root%/}" = "${INSTALL_DIR%/}" ]; then
+          doctor_ok "D8 部署与仓库" "$d8_short: 部署目录就是本检出（${d8_dhead:-HEAD 取不到}）"
+        elif [ "$d8_own" -eq 1 ]; then
+          doctor_ok "D8 部署与仓库" \
+            "$d8_short: 部署目录 $d8_root（${d8_dhead:-HEAD 取不到}），未找到同名仓库副本 ⇒ 无从比对"
+        fi
+        continue
+      fi
+      d8_rhead="$(git -C "$d8_ref" rev-parse --short HEAD 2>/dev/null || true)"
+      if [ -z "$d8_dhead" ] || [ -z "$d8_rhead" ]; then
+        doctor_warn "D8 部署与仓库" \
+          "$d8_short: 读不到 HEAD（部署 $d8_root / 仓库 $d8_ref，取不到）" \
+          "git -C $d8_root rev-parse --short HEAD; git -C $d8_ref rev-parse --short HEAD"
+        continue
+      fi
+      d8_copy=""
+      [ "${d8_root%/}" = "${d8_ref%/}" ] \
+        || d8_copy="；两者是独立副本（$d8_root ≠ $d8_ref），更新后需同步"
+      if [ "$d8_dhead" = "$d8_rhead" ]; then
+        doctor_ok "D8 部署与仓库" "$d8_short: 部署与仓库同版本（$d8_dhead）$d8_copy"
+        continue
+      fi
+      # 差几个提交？在**源仓库**里数（部署拷贝是旧 clone，常常还没有新提交的对象）：
+      d8_dfull="$(git -C "$d8_root" rev-parse HEAD 2>/dev/null || true)"
+      d8_rfull="$(git -C "$d8_ref" rev-parse HEAD 2>/dev/null || true)"
+      if [ -n "$d8_dfull" ] && [ -n "$d8_rfull" ]; then
+        d8_behind="$(git -C "$d8_ref" rev-list --count "$d8_dfull..$d8_rfull" 2>/dev/null || true)"
+        d8_ahead="$(git -C "$d8_ref" rev-list --count "$d8_rfull..$d8_dfull" 2>/dev/null || true)"
+      fi
+      if [ -n "$d8_behind" ] && [ "$d8_behind" -gt 0 ] 2>/dev/null; then
+        d8_rel="落后 $d8_behind 个提交"
+      elif [ -n "$d8_ahead" ] && [ "$d8_ahead" -gt 0 ] 2>/dev/null; then
+        d8_rel="领先 $d8_ahead 个提交"
+      else
+        d8_rel="提交不同（数不出差距：两边历史无关 / 对方仓库没有这个提交）"
+      fi
+      d8_fix="git -C $d8_root fetch $d8_ref main && git -C $d8_root merge --ff-only FETCH_HEAD"
+      doctor_warn "D8 部署与仓库" \
+        "$d8_short: 部署拷贝$d8_rel（部署 $d8_dhead ≠ 仓库 $d8_rhead）—— 重启不会生效$d8_copy" \
+        "$d8_fix"
+    done
+  fi
+  if [ "${#d8_roots[@]}" -eq 0 ]; then
+    # 没有可判的对象也要出结论（doctor 的契约：降级也要给一行，不许静默）
+    doctor_ok "D8 部署与仓库" \
+      "没有可比的部署单元（无 git，或没有单元以「python <脚本>」形态启动）⇒ 无从比对（取不到）"
   fi
 
   # ── E 日志特征（最有用的档）──────────────────────────────────────────
@@ -5095,6 +5258,9 @@ exit 0
 #   --repo-url URL    仓库来源（默认 $SHEPHERD_REPO_URL；都没有则用本脚本所在检出）
 #   --commit SHA      锁定到某个提交（对齐「今天装的和昨天装的行为一致」）
 #   --unit-dir DIR    unit 落盘目录（测试用；默认 $HOME/.config/systemd/user）
+#   --repo DIR        仅 doctor：**源仓库**（你改代码的那份）显式落点 —— 部署拷贝的
+#                     HEAD 按它比对（`D8 部署与仓库`）。不给则按同名仓库找：
+#                     $INSTALL_DIR / $SHEPHERD_HOME/<repo> / $HOME/<repo>
 #   --admin           把该实例建成**管理员**：写 profile.yaml 顶层
 #                     `role: platform-admin`（缺才写，已声明一个字不动）。
 #                     单元名随之派生为 shepherd-listener.service —— 管理员一眼可辨。

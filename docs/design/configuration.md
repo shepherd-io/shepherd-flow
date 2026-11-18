@@ -579,6 +579,8 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 
 `doctor` 的 `D7 网页端` 补上另一半（**接线**，同样只 WARN）：装了 `extensions/web` 却没有 `shepherd-web.service`、网页服务未 enable、`WEB_UI_DIR` 为空或指向不存在的目录、装了 `extensions/game` 但 unit 缺 `SHEPHERD_VERTICAL` —— 每种都给一行改法，**绝不改写用户的 unit**。什么都没装 ⇒ OK「未部署（可选组件）」。同一身份下的「网关单元 + 网页端单元」**不算双连**（`D1` 按 `ExecStart` 里有没有 `plugins.platforms.web.runner` 分流：网页端只装配 `WebAdapter`，不连飞书）。
 
+`doctor` 的 `D8 部署与仓库` 判的是**「重启不生效」那个静默坑**（同样只 WARN）：`ExecStart` 指向的目录向上找最近的 `.git` ⇒ 部署目录，再与「你改代码的那份」（`--repo` 显式，或同名仓库：本检出 / `$SHEPHERD_HOME/<名>` / `$HOME/<名>`）比 `HEAD`。两边 commit 不同 ⇒ WARN「部署拷贝落后 / 领先 N 个提交（部署 `a` ≠ 仓库 `b`）—— 重启不会生效」+ 一条可复制的 `git -C <部署> fetch <仓库> main && git -C <部署> merge --ff-only FETCH_HEAD`；部署目录不是 git ⇒ WARN「无版本信息，无法确认跑的是哪份代码」；两者路径不同 ⇒ 额外提示「独立副本，更新后需同步」。**只读**：doctor 自己**不** fetch / merge（副作用留给人 / runbook）。范围只限本实例相关单元（`D1` 解析出的网关单元 + 能对上同名仓库的单元）—— 同机的 dashboard / 定时脚本不归它管。
+
 ### 7.5 启动自检
 
 实例启动前校验前提，按**是否影响主通道**分级：
@@ -601,8 +603,9 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - **可选组件单独成项**：牧笛（A2A 消息总线）⇒ `C5 牧笛`。三态（`platforms` 未含 flute ⇒ 未部署 / 端点不通 ⇒ 未连接 / 端点可达 ⇒ OK）只取 **WARN 与 OK**，**不升级为 FAIL**（§7.3）；端点按**运行期同一口径**解析（插件清单默认值参与），把「默认端点」与「未部署」分开。
 - **CLI 入口单独成项**：`B5 CLI 入口`（`command -v shepherd`）。解析不到 ⇒ **WARN + 一句可复制的修正命令**（建链 + PATH，与安装器 `link` 那段**同源**），**不升级为 FAIL** —— 缺它不挡网关（主通道照常），与 `C5` 同一分级哲学；但它**必须被看见**（「装了却找不到命令」正是本节要消灭的形态）。
 - **身份与落点单独成项**：`A7 身份与落点` —— 与安装器守卫**同源判据**（同一份状态函数）：`$HOME` 与登录 home 不一致 ⇒ **WARN**（附「以登录身份重跑」的修复命令）；root 身份 ⇒ **WARN**（说明落到 `/root` 的后果）；判不出登录 home ⇒ 如实报「不判」（**不猜**）；`--allow-foreign-home` ⇒ OK。**永不 FAIL**（错位不挡主通道，但必须被看见 —— 「装了却找不到服务」的常见根因正是「以另一个身份装到了另一个家」，见 §7.1）。
+- **部署拷贝与仓库一致性单独成项**：`D8 部署与仓库`（§7.4）—— `ExecStart` 的 `python <脚本>` 向上找最近的 `.git` ⇒ 部署目录，与源仓库（`--repo` 显式，或**同名**仓库：本检出 / `$SHEPHERD_HOME/<名>` / `$HOME/<名>`）比 `HEAD`。不同 ⇒ WARN「落后 / 领先 N 个提交（部署 `a` ≠ 仓库 `b`）—— 重启不会生效」+ 一条 `fetch` + `merge --ff-only`；部署目录非 git ⇒ WARN「无版本信息」；路径不同 ⇒ 附「独立副本，更新后需同步」。**只读**（doctor 不 fetch、不 merge、不改 unit），**永不 FAIL**（不挡主通道，但这是「改了代码重启还是不生效」的唯一可见线索）。
 
-验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）。
+验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）。
 
 ---
 
@@ -752,6 +755,12 @@ HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh extension
 # doctor 侧：D6 部署路径 —— ExecStart / WorkingDirectory / WEB_UI_DIR / SHEPHERD_VERTICAL 落在
 #   $SHEPHERD_HOME 之外 ⇒ WARN（**非 FAIL**）+ 一条可复制的重渲染 unit / 装扩展命令；落在实例内 ⇒ OK
 # （判据在 tests/test_install_extensions.py 与 tests/test_install_doctor.py 的 D6 组）
+# doctor 侧：D8 部署与仓库 —— unit 的 `python <脚本>` 向上找最近的 .git ⇒ 部署目录，与源仓库比 HEAD：
+#   bash scripts/install.sh doctor            # 一致 ⇒ OK「同版本/就是本检出」；不同 ⇒ WARN 两个短 sha
+#   bash scripts/install.sh doctor --repo <源仓库>   # 源仓库不在默认落点时显式给
+# # 判据：WARN 行含「落后 N 个提交（部署 a ≠ 仓库 b）—— 重启不会生效」+ fetch / merge --ff-only 修法；
+#   部署目录非 git ⇒ WARN「无版本信息」；退出码恒 0（只 WARN），且 doctor 不 fetch / 不 merge / 不改 unit
+# （判据在 tests/test_install_doctor_deploy_sync.py，用例自己 clone 出「独立副本」）
 
 # 全量
 python3 -m pytest tests/ -q
