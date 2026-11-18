@@ -345,6 +345,17 @@ def _api_base(endpoint: str) -> str:
     return base + FLUTE_API_SUFFIX
 
 
+def api_base(endpoint: str) -> str:
+    """**对外**：端点 ⇒ HTTP 接口根（注册 / 自测 / 运维脚本同一口径）。
+
+    运维脚本（``scripts/identity_rollout.py``）要自己发请求核对解析结果，接口根
+    的归一规则**只能有一处** —— 别在脚本里再拼一次 ``/api/v1``（拼错就是
+    「注册走了 A 口、自测走了 B 口」，两次结论没法互相对上）。
+    """
+    return _api_base(endpoint)
+
+
+
 # ── 注册口令 · Invite code ────────────────────────────────────────────
 
 

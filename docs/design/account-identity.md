@@ -201,6 +201,9 @@ POST /api/v1/messages/to          Authorization: Bearer <发送方 agent_key>
 
 ## 八、迁移
 
+> 具体切换步骤（含回滚与观察期阈值）见 [`../runbooks/identity-rollout.md`](../runbooks/identity-rollout.md)；
+> 工具是 `scripts/identity_rollout.py`（`--check` / `--register` / `--verify` / `--legacy-report` / `--rollback`）。
+
 1. 服务端上线新表；存量记录分配 uid，旧 `agent_id` 全量写入 `agent_aliases`
 2. 客户端升级后首次启动：用配置里的旧身份换 uid，写回实例配置
 3. 收发双向解析别名；**新消息只写 uid**

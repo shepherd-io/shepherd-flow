@@ -176,7 +176,7 @@ def _profile_specs(profile: str | None, shepherd_home: str | None) -> list[KeySp
         KeySpec(
             "FEISHU_BASE_URL",
             required=False,
-            comment="飞书域名（留空 = 官方 open.feishu.cn；Lark 国际版填国际版地址）",
+            comment="飞书域名（留空 = 官方域名；Lark 国际版填国际版地址）",
             example="https://open.larksuite.com/open-apis",
         )
     )
