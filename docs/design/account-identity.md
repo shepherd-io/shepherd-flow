@@ -46,7 +46,7 @@
 四个概念，各自独立：
 
 - **agent_uid** —— 16 位、不可变、全局唯一、无结构。**所有内部引用只用它。**
-- **handle** —— 人类可读的短名（如 `muyangren`），唯一、可改（有冷却），寻址时作为便捷别名
+- **handle** —— 人类可读的短名（如 `muyangren`），**全局唯一**（不按主账号分域）、可改（冷却 30 天），寻址时作为便捷别名
 - **display_name** —— 纯展示，**不唯一**，允许两台机器都叫「牧羊人」
 - **relation** —— 主子/归属关系，单独一张表，**只表达关联，不授予任何权限**
 
@@ -119,6 +119,10 @@ agent_aliases(
 
 唯一性由注册中心保证，不靠命名约定：`uid` 主键、`handle` 唯一；`display_name` **不设唯一约束**（两台机器都叫「牧羊人」是正常情况）。冲突一律 409，不做静默覆盖。
 
+**handle 的唯一性是全局的，不是「主账号内唯一」。** 一旦按主账号分域，跨账号寻址就得写成 `handle@主账号`，等于把刚删掉的复合身份又请回来；而且删掉一条主子关系会连带改变可达性，正是要避免的功能耦合。
+
+同名需求由 `display_name` 满足：两台机器显示都叫「牧羊人」，handle 用 `muyangren-a` / `muyangren-b` 区分。人眼看到的是显示名，机器寻址用的是 uid。
+
 ---
 
 ## 六、API
@@ -146,6 +150,14 @@ GET /api/v1/agents?handle=muyangren
 → { "uid": "...", "handle": "...", "display_name": "...", "status": "active" }
 ```
 
+**改 handle**（冷却 30 天，旧 handle 自动进别名表）
+
+```
+POST /api/v1/agents/self/handle     Authorization: Bearer <agent_key>
+{ "handle": "muyangren-a" }
+→ 200；30 天内再次改名 ⇒ 429
+```
+
 **关系**
 
 ```
@@ -170,7 +182,7 @@ POST /api/v1/messages/to          Authorization: Bearer <发送方 agent_key>
 
 ### 7.1 身份只有一个出口
 
-`identity.uid()` 从实例配置读 uid（首次注册后写回 `$SHEPHERD_HOME/shared.yaml`；profile 级不再各自持有身份）。
+`identity.uid()` 读**本 profile** 的身份文件 `$SHEPHERD_HOME/profiles/<profile>/agent.json`（0600，含 `uid` / `handle` / `agent_key`）。每个智能体一个 uid，所以身份天然是 profile 级；实例级只放**注册凭据**（邀请口令），不放身份。
 
 现有三处拼装（适配器工厂、出站通道、消息工具）全部改为调用它，并加一条断言守住：仓库内不再出现第二处 `f"shepherd:{...}"` 形式的身份拼接。
 
@@ -220,3 +232,5 @@ POST /api/v1/messages/to          Authorization: Bearer <发送方 agent_key>
 8. 旧 `shepherd:<profile>` 经别名表可正常投递
 9. 无凭据的公网请求被拒；本机回环兼容路径仍可用
 10. 生成 10 万个 uid 无重复，且全部匹配 `^[0-9A-HJKMNP-TV-Z]{16}$`
+11. **不同主账号下的两个智能体**用同一 handle 注册 ⇒ 第二个 409（证明作用域是全局，不是账号内）
+12. 改 handle 后旧值可继续投递；冷却期内再次改名 ⇒ 429
