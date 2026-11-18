@@ -398,8 +398,11 @@ def register(
     endpoint: str | None = None,
     invite: str | None = None,
     timeout: float = REGISTER_TIMEOUT,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """注册本 profile 并**原子**写 ``agent.json``（0600）· Register & persist.
+
+    注册时申报 ``legacy_id = shepherd:<profile>``：牧笛侧已有该存量账号时**接管**
+    （复用既有 uid、轮换凭据），不会产生第二套身份；响应带 ``adopted: true``。
 
     Args:
         profile_id: 要注册的 profile（缺省 = 本进程运行 profile）。
@@ -408,7 +411,7 @@ def register(
         timeout: HTTP 超时秒数。
 
     Returns:
-        ``{uid, handle, display_name, profile}`` —— 🔴 **不含** ``agent_key``
+        ``{uid, handle, display_name, profile, adopted}`` —— 🔴 **不含** ``agent_key``
         （凭据只落文件，不随返回值四处流传，避免被顺手打进日志）。
 
     Raises:
@@ -429,6 +432,9 @@ def register(
         "display_name": profile_display_name(pid),
         "framework": DEFAULT_FRAMEWORK,
         "invite": token,
+        # 申报存量身份：牧笛侧若已有该 `shepherd:<profile>` 的账号（回填产物），
+        # 就**接管**它（轮换凭据、复用既有 uid），而不是再建第二套身份。
+        "legacy_id": LEGACY_ID_PREFIX + pid,
     }
     url = f"{base}/agents"
     try:
@@ -456,6 +462,9 @@ def register(
     if not isinstance(data, dict):
         raise IdentityError(f"注册响应顶层不是对象：{type(data).__name__}")
 
+    # 接管标记：牧笛侧把「申报的 legacy_id 已存在」折成一次接管（不新建账号）
+    adopted = bool(data.get("adopted"))
+
     uid_value = normalize_uid(str(data.get("uid") or ""), source=f"注册响应 {url}")
     key = str(data.get("agent_key") or "").strip()
     if not key:
@@ -470,12 +479,22 @@ def register(
     }
     _write_agent_file(pid, record)
     # 🔴 只打 uid 与 handle（凭据 / 口令一律不进日志）。
-    logger.info("[identity] 已注册 profile=%s uid=%s handle=%s", pid, record["uid"], record["handle"])
+    if adopted:
+        logger.info(
+            "[identity] 接管既有身份 profile=%s uid=%s handle=%s"
+            "（牧笛侧已存在 %s 的账号，本次未新建；凭据已轮换）",
+            pid, record["uid"], record["handle"], payload["legacy_id"],
+        )
+    else:
+        logger.info(
+            "[identity] 已注册 profile=%s uid=%s handle=%s", pid, record["uid"], record["handle"]
+        )
     return {
         "uid": record["uid"],
         "handle": record["handle"],
         "display_name": record["display_name"],
         "profile": pid,
+        "adopted": adopted,
     }
 
 
@@ -505,7 +524,7 @@ def _write_agent_file(profile_id: str, record: dict[str, str]) -> str:
 
 def ensure_registered(
     profile_id: str | None = None, *, endpoint: str | None = None
-) -> dict[str, str] | None:
+) -> dict[str, Any] | None:
     """**首次启动注册**（幂等、永不抛错、不阻塞网关启动）· First-start registration.
 
     触发条件（三条全中才发请求）：
@@ -514,11 +533,15 @@ def ensure_registered(
     2. 牧笛端点已配（:func:`flute_endpoint` 非空）
     3. 存在注册口令 ``$SHEPHERD_HOME/agent-invite``（0600）
 
+    请求体申报 ``legacy_id = shepherd:<profile>``：牧笛侧若已回填出该存量账号
+    （handle ``shepherd-<profile>``、无凭据），本次注册就是**接管**它（复用 uid、
+    轮换凭据），响应 ``adopted: true`` —— 一个智能体永远只有一套身份。
+
     任何一步失败 ⇒ 只 WARN 一次并说清**缺什么**，返回 ``None``（网关照常启动）；
     已注册 ⇒ 干净返回（**不**碰网络）。
 
     Returns:
-        ``{uid, handle, display_name, profile}`` 或 ``None``（跳过 / 失败）。
+        ``{uid, handle, display_name, profile, adopted}`` 或 ``None``（跳过 / 失败）。
     """
     pid = profile_id or current_profile()
     try:
@@ -534,6 +557,7 @@ def ensure_registered(
             "handle": handle(pid),
             "display_name": display_name(pid),
             "profile": pid,
+            "adopted": False,
         }
 
     base = _api_base(endpoint or flute_endpoint(pid))

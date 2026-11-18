@@ -135,6 +135,32 @@ POST /api/v1/agents
 → 201 { "uid": "9F2KQ7M4XPRT6VWZ", "handle": "muyangren", "agent_key": "<一次性明文>" }
 ```
 
+**接管既有身份**（申报 `legacy_id`：能解析到账号就接管，**不新建** —— 重复注册幂等）
+
+```
+POST /api/v1/agents
+{ "legacy_id": "shepherd:muyangren", "handle": "muyangren-a",
+  "display_name": "牧羊人", "framework": "shepherd" }
+→ 201 { "uid": "<既有 uid>", "handle": "<既有 handle>", "agent_key": "<新明文>",
+        "adopted": true }
+```
+
+判定顺序：`legacy_id` 解析得到既有账号 ⇒ 接管（复用 uid、轮换凭据、账号总数不变）；
+解析不到 ⇒ 走普通新建（`handle` 冲突仍然 `409`）。
+
+### 6.1 接管鉴权边界
+
+- **回环来源**（`127.0.0.1` / `::1`）**且**该账号尚无任何 `agent_key` ⇒ 邀请码即可接管
+  （装机首启的常态：回填账号先建、客户端首启再来接管）
+- **公网来源**，或**该账号已有 key** ⇒ 必须 `admin token`；只有邀请码 ⇒ `403`
+  （`adoption_requires_admin` / `identity_already_claimed`）
+- 已有 key 的账号不再被「顺手」接管：否则任何拿到邀请码的人都能把在线身份挤下线
+- **名字守卫**：`handle` 必须是该存量身份自己的名字（`muyangren` / `shepherd-muyangren`
+  或 `<前缀>-…`）；`shepherd:muyangren` 配 `other-agent-a` ⇒ `400`。它防的是身份混淆，
+  **不是**鉴权边界 —— 鉴权只看凭据
+- 接管**不改** `handle` / `display_name`（改名走 `POST /api/v1/agents/self/handle`），
+  旧 `shepherd:<profile>` 别名照旧可投递
+
 **轮换凭据**
 
 ```
@@ -185,6 +211,8 @@ POST /api/v1/messages/to          Authorization: Bearer <发送方 agent_key>
 `identity.uid()` 读**本 profile** 的身份文件 `$SHEPHERD_HOME/profiles/<profile>/agent.json`（0600，含 `uid` / `handle` / `agent_key`）。每个智能体一个 uid，所以身份天然是 profile 级；实例级只放**注册凭据**（邀请口令），不放身份。
 
 现有三处拼装（适配器工厂、出站通道、消息工具）全部改为调用它，并加一条断言守住：仓库内不再出现第二处 `f"shepherd:{...}"` 形式的身份拼接。
+
+**首启注册申报存量身份**：`identity.ensure_registered()` 的请求体带 `legacy_id = shepherd:<profile>`。牧笛侧若已回填出该账号（handle `shepherd-<profile>`、无凭据），服务端就**接管**它（复用 uid、轮换凭据、不新建）；响应 `adopted: true` 时客户端照常原子写 `agent.json`（0600），日志标注「接管既有身份」。这样「回填 → 首启注册」是幂等的，不会出现一个智能体两套身份。
 
 ### 7.2 出站必须带凭据
 

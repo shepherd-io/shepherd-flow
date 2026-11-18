@@ -368,6 +368,7 @@ def test_first_start_registration_writes_agent_json_0600(home, monkeypatch, capl
     assert info is not None, "注册应当成功"
     assert info["uid"] == UID
     assert info["handle"] == "probe-agent-a"
+    assert info["adopted"] is False, "没走接管时不该标接管"
     assert "agent_key" not in info, "凭据不随返回值四处流传"
 
     posts = [r for r in server.record if r["path"] == "/api/v1/agents"]
@@ -395,6 +396,43 @@ def test_first_start_registration_writes_agent_json_0600(home, monkeypatch, capl
     logged = "\n".join(r.getMessage() for r in caplog.records)
     assert KEY not in logged
     assert "invite-abc-123" not in logged
+
+
+def test_first_start_register_declares_legacy_id_and_logs_adoption(home, monkeypatch, caplog):
+    """申报 ``legacy_id``：服务端接管既有身份时照常原子写 0600，日志标注「接管」。"""
+    write_invite(home, "invite-abc-123")
+    (home / "shared.yaml").write_text(
+        "agent:\n  handle_suffix: \"-a\"\n", encoding="utf-8"
+    )
+    reply = register_reply(handle="shepherd-probe-agent", adopted=True)
+    with fake_flute(reply=reply) as (server, api_base):
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", api_base)
+        with caplog.at_level("INFO"):
+            info = identity.ensure_registered()
+
+    assert info is not None, "接管也应当被当成注册成功"
+    assert info["adopted"] is True
+    assert info["uid"] == UID
+    assert info["handle"] == "shepherd-probe-agent", "handle 用服务端回显的既有值"
+
+    posts = [r for r in server.record if r["path"] == "/api/v1/agents"]
+    assert len(posts) == 1
+    body = posts[0]["body"]
+    assert body["legacy_id"] == LEGACY, "无 agent.json 时必须申报存量身份（否则会建第二套）"
+    assert body["handle"] == "probe-agent-a", "申报的 handle 仍是 <profile><后缀>"
+
+    path = home / "profiles" / "probe-agent" / "agent.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600, "接管写盘同样必须 0600"
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "uid": UID,
+        "handle": "shepherd-probe-agent",
+        "agent_key": KEY,
+        "display_name": "探针羊",
+    }
+
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "接管既有身份" in logged, logged
+    assert KEY not in logged and "invite-abc-123" not in logged
 
 
 def test_registration_is_idempotent_and_never_touches_network_when_registered(
