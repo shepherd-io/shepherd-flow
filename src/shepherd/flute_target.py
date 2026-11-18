@@ -52,7 +52,9 @@ def canonical_target(target: str, *, self_agent_id: str = "") -> str:
     三种形态（与适配器入站置位的键空间一致）：
 
       ① ``dm:<A>:<B>`` —— 频道号 ⇒ 折出**对端**那一侧的 agent_id
-         （按 *self_agent_id* 判哪一侧是自己；形态不完整 ⇒ 落到 ③）
+         （按 *self_agent_id* 判哪一侧是自己；形态不完整 ⇒ 落到 ③）。
+         两种形状都认：存量 ``dm:shepherd:a:shepherd:b``（五段）与
+         v5.0 的 ``dm:<uid>:<uid>``（三段 —— uid 不含 ``:``）。
       ② 含 ``:`` 的裸 ``agent_id`` ⇒ **原样**（它已经是规范键）
       ③ 其余（``display_name``）⇒ 查牧笛注册库 ``flute_agents.display_name``；
          **查不到 ⇒ 原样返回**（认不出的形状不发明归属：宁可让「解铃」需要
@@ -74,6 +76,12 @@ def canonical_target(target: str, *, self_agent_id: str = "") -> str:
 
     if raw.startswith("dm:"):
         parts = raw.split(":")
+        if len(parts) == 3:
+            # v5.0 新形态：uid 里**没有** ``:`` ⇒ ``dm:<uid_a>:<uid_b>`` 只有三段。
+            # （16 位 uid 是 Crockford Base32，不含分隔符；这不是「猜结构」，是
+            #  频道 id 的两种合法形状之一 —— 长度不同即形状不同。）
+            agent_a, agent_b = parts[1], parts[2]
+            return agent_b if self_agent_id == agent_a else agent_a
         if len(parts) >= 5:
             agent_a = f"{parts[1]}:{parts[2]}"
             agent_b = f"{parts[3]}:{parts[4]}"
@@ -81,6 +89,14 @@ def canonical_target(target: str, *, self_agent_id: str = "") -> str:
     elif ":" in raw:
         # 裸 agent_id：已经是规范键（不再查库 —— 键空间本来就是这个）
         return raw
+
+    # v5.0：uid 不含 ``:``，但它**本身就是规范键**（不是 display_name）
+    # ⇒ 直接原样返回，不进目录查询（否则每条消息多一次 sqlite 查询，且
+    #   万一某台机器把 display_name 设成同形状的串就会误判归属）。
+    from . import identity as _identity
+
+    if _identity.is_uid(raw):
+        return raw.upper()
 
     resolved = _agent_id_for_display_name(raw)
     return resolved or raw

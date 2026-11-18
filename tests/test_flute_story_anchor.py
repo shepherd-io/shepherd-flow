@@ -150,8 +150,8 @@ class _FakeSession:
     async def __aexit__(self, *exc):
         return False
 
-    def post(self, url, json=None, timeout=None):  # noqa: ANN001
-        self._captured.append({"url": url, "body": json})
+    def post(self, url, json=None, timeout=None, headers=None):  # noqa: ANN001
+        self._captured.append({"url": url, "body": json, "headers": headers})
         return _FakeCtx(self._resp)
 
 

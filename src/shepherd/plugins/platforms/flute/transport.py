@@ -63,11 +63,19 @@ class FluteTransport:
     async def send_text(self, ident: str, text: str) -> dict[str, Any]:
         import httpx
 
-        sender = f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}"
+        from shepherd import identity as _identity
+
+        # 出站身份 / 凭据的**唯一出口**（真源 §七.1 / §七.2）：
+        #   · sender = uid（已注册）或存量回落 ``shepherd:<profile>``
+        #   · 有 agent_key 才带 ``Authorization: Bearer`` —— 无 key 的存量部署
+        #     保持原行为（服务端只在本机回环放行无凭据路径）
+        sender = _identity.agent_id()
+        headers = _identity.auth_headers()
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 f"{self.endpoint}/messages/to",
                 json={"sender": sender, "target": ident, "content": text, "msg_type": "chat"},
+                headers=headers,
             )
             # ⚠️ 不要用 resp.raise_for_status()：非 2xx 时 httpx 的异常串里**只有**
             #    "Client error '400 Bad Request' for url …"，牧笛返回的**拒绝原文**全被丢掉

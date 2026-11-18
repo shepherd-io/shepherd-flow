@@ -10,8 +10,9 @@
 三个登记项（接口 I1 / I5）
 -------------------------
 1. ``factory``           —— 适配器工厂：**复用现成的** :func:`create_flute_adapter`
-   （不再另起一套构造路径）；出站身份 ``shepherd:<profile>`` 在这里拼，
-   不再由网关代劳。
+   （不再另起一套构造路径）；出站身份走**唯一出口**
+   :func:`shepherd.identity.agent_id`（uid，或存量回落 ``shepherd:<profile>``），
+   不再由网关 / 本文件各拼一份。
 2. ``transport_factory`` —— 出站通道工厂（``DeliveryEngine`` 是唯一出口；
    插件只提供通道，不提供直发句柄）。
 3. ``send_handler``      —— 工具面转发，暂留 ``None``（老路径仍是唯一出口）。
@@ -36,13 +37,15 @@ def adapter_factory(spec: PlatformSpec):
 
     配置面：``spec.config`` 是**本 profile** 的 ``deployment.flute`` 块，按清单
     ``config_schema`` 解析（未声明的键不进插件视野）；缺键取清单默认值（与网关
-    老路径同键同默认值）；``agent_id`` 留空 ⇒ ``shepherd:<profile>``（原先由网关
-    代劳拼装，现归插件）。
+    老路径同键同默认值）；身份走**唯一出口** :func:`shepherd.identity.agent_id`
+    —— 有 ``agent.json`` ⇒ uid；没有 ⇒ 存量回落 ``shepherd:<profile>``
+    （回落定义只在 ``identity.py`` 一处，本文件不再拼身份）。
     """
+    from shepherd import identity as _identity
     from .adapter import create_flute_adapter
 
     cfg = MANIFEST.resolve_config(spec.config)
-    agent_id = cfg.get("agent_id") or f"shepherd:{spec.profile or 'unknown'}"
+    agent_id = _identity.agent_id(spec.profile, explicit=cfg.get("agent_id") or "")
     return create_flute_adapter(
         endpoint=cfg["endpoint"],
         channels=cfg["channels"] or [],

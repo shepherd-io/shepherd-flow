@@ -142,10 +142,14 @@ def _clean(value: Any) -> str:
 
 
 def _self_agent_id() -> str:
-    """本方 agent_id（``shepherd:<profile>``）· Own agent id for key folding."""
-    import os
+    """本方 agent_id（uid，或存量回落 ``shepherd:<profile>``）· Own agent id.
 
-    return f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}"
+    身份**只有一处出口**（:func:`shepherd.identity.agent_id`）—— 键空间的两端
+    （入站置位 / 出站折叠）必须用同一个值，所以也不在这里拼。
+    """
+    from . import identity
+
+    return identity.agent_id()
 
 
 def _state_key(target: str, conversation_id: str = "") -> tuple:

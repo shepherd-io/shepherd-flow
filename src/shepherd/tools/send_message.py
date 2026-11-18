@@ -412,8 +412,14 @@ _pending_query_reply_by_conv: set[tuple[str, str]] = set()
 
 
 def _self_agent_id() -> str:
-    """本方 agent_id（``shepherd:<profile>``）· Own agent id for key folding."""
-    return f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}"
+    """本方 agent_id（uid，或存量回落 ``shepherd:<profile>``）· Own agent id.
+
+    身份**只有一处出口**（:func:`shepherd.identity.agent_id`）—— 本模块不再自己拼，
+    否则「注册成 A、发消息自称 B」会在这条腿上重现（真源 §七.1）。
+    """
+    from .. import identity
+
+    return identity.agent_id()
 
 
 def note_round_inbound(
@@ -929,7 +935,10 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
     if not target or not message:
         return "错误：target 和 message 都是必填参数"
 
-    agent_id = f"shepherd:{os.environ.get('SHEPHERD_PROFILE', 'muyangren')}"
+    # 出站身份走**唯一出口**（真源 §七.1）：uid（已注册）或存量回落 ``shepherd:<profile>``。
+    from .. import identity as _identity
+
+    agent_id = _identity.agent_id()
     effective_type = flute_type or "chat"
 
     # ── 🔑 状态键 = **规范键**（投递归属 · 本卡）────────────────────────────
@@ -1057,8 +1066,12 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
         body["origin"] = _origin
 
     try:
+        # 出站凭据（真源 §七.2「一律带 Authorization」）：有 agent_key 才带，
+        # 无 key 的存量部署保持原行为（本机回环兼容路径仍可用）。
+        _headers = {"Content-Type": "application/json"}
+        _headers.update(_identity.auth_headers())
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
-                                     method="POST", headers={"Content-Type": "application/json"})
+                                     method="POST", headers=_headers)
         with urllib.request.urlopen(req, timeout=10) as resp:
             result = json.loads(resp.read())
             msg_id = result.get("message_id", result.get("id", "unknown"))

@@ -1087,6 +1087,22 @@ from shepherd.gateway import outbound_identity as _outbound_identity  # noqa: E4
 
 _outbound_identity.bind_host(PROFILE)
 
+# ── 首次启动注册（身份单一出口 · docs/design/account-identity.md §七）────────────
+# 触发条件（三条全中）：无 agent.json、牧笛端点已配、存在注册口令
+# ``$SHEPHERD_HOME/agent-invite``（0600）。成功 ⇒ 原子写 profile 的 agent.json（0600）。
+# 🔴 **失败绝不阻塞网关启动**：identity.ensure_registered 自身永不抛错（只 WARN 一次
+#    并说清缺什么）；这里再兜一层，防的是 import / 配置读取这类意外。
+from shepherd import identity as _identity  # noqa: E402
+
+try:
+    _identity.ensure_registered(PROFILE)
+except Exception as exc:  # noqa: BLE001 - 注册是增强，不是启动前提
+    print(
+        f"[identity] ⚠️ 首次启动注册异常（已忽略，网关照常启动）: "
+        f"{type(exc).__name__}: {exc}",
+        flush=True,
+    )
+
 
 def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
     """Create a Story and (optionally) phases from a Flow template, return story_id.

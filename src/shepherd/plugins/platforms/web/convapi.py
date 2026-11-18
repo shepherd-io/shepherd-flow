@@ -66,12 +66,18 @@ def _match(value: str, expected: str) -> bool:
 
 
 def _self_agent_id() -> str:
-    """本实例自己的智能体身份，例如 shepherd:muyangren。"""
+    """本实例自己的智能体身份：显式 ``SHEPHERD_AGENT_ID`` 优先，否则走身份唯一出口。
+
+    ``SHEPHERD_AGENT_ID`` 是本平台既有的显式覆盖口（面板/Web 通道部署用），保留；
+    其余一律由 :func:`shepherd.identity.agent_id` 决定（uid，或存量回落
+    ``shepherd:<profile>``）。
+    """
     explicit = os.environ.get("SHEPHERD_AGENT_ID", "")
     if explicit:
         return explicit
-    profile = os.environ.get("SHEPHERD_PROFILE", "")
-    return f"shepherd:{profile}" if profile else ""
+    from shepherd import identity
+
+    return identity.agent_id()
 
 
 def _principal(request: web.Request) -> tuple[str, str] | None:

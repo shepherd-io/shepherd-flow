@@ -102,8 +102,9 @@ class Capabilities:
 class PlatformSpec:
     """「**本 profile 的这一份**平台配置」—— 交给插件工厂的输入。
 
-    ``profile`` 让插件自己拼运行期身份（如出站身份 ``shepherd:<profile>``），
-    不再由网关代劳；``config`` 是**插件清单声明过的**字段（解析由插件自己完成）。
+    ``profile`` 让插件知道「这是哪个 profile 的这一份配置」（身份不在这里拼 ——
+    出站身份一律走 :func:`shepherd.identity.agent_id`）；``config`` 是**插件清单
+    声明过的**字段（解析由插件自己完成）。
     """
 
     name: str

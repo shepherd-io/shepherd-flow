@@ -271,11 +271,18 @@ class FluteAdapter(PlatformAdapter):
         self,
         endpoint: str = "http://localhost:8765",
         channels: list[str] | None = None,
-        agent_id: str = "shepherd:unknown",
+        agent_id: str = "",
         flute_token: str = "",
     ):
         self.endpoint = endpoint.rstrip("/")
         self.channels = channels or []  # v3.2: Public channels removed (Flute v2.2+), point-to-point only
+        # 身份唯一出口（docs/design/account-identity.md §七.1）：显式传入优先，
+        # 否则由 identity.agent_id() 决定（uid / 存量回落 shepherd:<profile>）。
+        # 这里不再写死 "shepherd:unknown" —— 那正是「自称与注册不一致」的来源之一。
+        if not agent_id:
+            from .... import identity as _identity
+
+            agent_id = _identity.agent_id()
         self.agent_id = agent_id
         self.flute_token = flute_token
         self._session: aiohttp.ClientSession | None = None
@@ -541,8 +548,17 @@ class FluteAdapter(PlatformAdapter):
             body["to"] = target
 
         try:
+            # 出站凭据（真源 §七.2「一律带 Authorization」）：有 agent_key 才带，
+            # 无 key 的存量部署保持原行为（空 dict ⇒ aiohttp 不加该头）。
+            from .... import identity as _identity
+
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                async with session.post(
+                    url,
+                    json=body,
+                    headers=_identity.auth_headers(),
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
                     if resp.status in (200, 201):
                         result = await resp.json()
                         # 提问-作答（**异步待答形态** · 设计 §3.5 的本轮形态）：
@@ -1381,10 +1397,13 @@ class FluteAdapter(PlatformAdapter):
 def create_flute_adapter(
     endpoint: str = "http://localhost:8765",
     channels: list[str] | None = None,
-    agent_id: str = "shepherd:unknown",
+    agent_id: str = "",
     flute_token: str = "",
 ) -> FluteAdapter:
-    """Factory function for FluteAdapter (v3.1 WebSocket + Feishu bridge)."""
+    """Factory function for FluteAdapter (v3.1 WebSocket + Feishu bridge).
+
+    ``agent_id`` 留空 ⇒ 由适配器构造时走身份唯一出口（``identity.agent_id()``）。
+    """
     return FluteAdapter(
         endpoint=endpoint,
         channels=channels or [],  # v3.2: Public channels removed (Flute v2.2+), point-to-point only

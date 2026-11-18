@@ -182,10 +182,16 @@ async def _display_map() -> dict[str, str]:
 
 
 def _dm_agents(cid: str) -> list[str]:
-    """``dm:hermes:a:shepherd:b`` → ``["hermes:a", "shepherd:b"]``。"""
+    """``dm:hermes:a:shepherd:b`` → ``["hermes:a", "shepherd:b"]``。
+
+    v5.0 身份换成 16 位 uid（**不含** ``:``）后，同一形态写成 ``dm:<uid>:<uid>``
+    ⇒ 三段。两种形状都认（段数不同即形状不同，不是猜结构）。
+    """
     if not cid.startswith("dm:"):
         return []
     toks = cid[3:].split(":")
+    if len(toks) == 2:
+        return [t for t in toks if t]
     return [f"{toks[i]}:{toks[i + 1]}" for i in range(0, len(toks) - 1, 2)]
 
 
