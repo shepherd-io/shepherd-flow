@@ -17,6 +17,7 @@ import asyncio
 import json
 import os
 import secrets
+import socket
 import time
 from typing import Any
 from urllib.parse import quote
@@ -127,23 +128,53 @@ def ensure_device_id(profile_id: str) -> str:
     重收一遍历史，所以失败只返回空串（服务端会按 legacy 设备处理），不致命。
     """
     path = device_id_path(profile_id)
+    host = _host_tag()
     try:
         with open(path, encoding="utf-8") as fh:
-            existing = fh.read().strip()
+            raw = fh.read().strip()
+        parts = raw.split()
+        existing, owner = (parts[0], parts[1] if len(parts) > 1 else "") if parts else ("", "")
         if 0 < len(existing) <= _DEVICE_ID_MAX:
-            return existing
+            if not owner:
+                # 旧格式（只有 id）⇒ 补记本机名，id 不变（不打断已有进度）
+                _write_device_file(path, existing, host)
+                return existing
+            if owner == host:
+                return existing
+            # 换了机器（profile 目录被拷过来）：同一账号、不同设备 —— 必须换 id，
+            # 否则两台机器共用一个设备桶，会互相顶掉连接，消息只剩一边收得到。
+            print(
+                f"[flute] 设备标识属于 {owner}，本机是 {host} ⇒ 生成新的设备标识"
+                f"（账号与历史不变）",
+                flush=True,
+            )
     except OSError:
         pass
     generated = f"shepherd-{secrets.token_hex(6)}"
+    if not _write_device_file(path, generated, host):
+        return ""
+    return generated
+
+
+def _host_tag() -> str:
+    """本机标识（只用来判断「这份 profile 是不是被拷到了另一台机器」）。"""
+    try:
+        return socket.gethostname()[:64] or "unknown"
+    except Exception:  # noqa: BLE001 - 取不到主机名不该影响连接
+        return "unknown"
+
+
+def _write_device_file(path: str, device_id: str, host: str) -> bool:
+    """写 `id host` 两列（0600）。失败只返回 False。"""
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(generated)
-        return generated
+            handle.write(f"{device_id} {host}\n")
+        return True
     except OSError as exc:
         print(f"[flute] 设备标识落盘失败（按 legacy 设备连接）: {exc}", flush=True)
-        return ""
+        return False
 
 
 def read_sync_cursors(profile_id: str) -> dict:

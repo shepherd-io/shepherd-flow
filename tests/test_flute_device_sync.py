@@ -104,6 +104,18 @@ def test_device_id_is_stable_and_private(_isolated_profiles):
     assert oct(os.stat(path).st_mode & 0o777) == "0o600"
 
 
+def test_copied_profile_on_another_machine_gets_a_new_device_id(
+    monkeypatch, _isolated_profiles,
+):
+    """同一账号在两台机器上 = 两个设备：共用一个 id 会互相顶连接。"""
+    first = flute_adapter.ensure_device_id("agent-a")
+    monkeypatch.setattr(flute_adapter.socket, "gethostname", lambda: "another-host")
+    second = flute_adapter.ensure_device_id("agent-a")
+    assert second != first
+    # 账号身份不在这里 —— 换设备不影响 uid/历史，只是另开一个投递桶
+    assert second.startswith("shepherd-")
+
+
 @pytest.mark.asyncio
 async def test_ws_url_carries_device_id(monkeypatch, _isolated_profiles):
     captured: dict = {}
