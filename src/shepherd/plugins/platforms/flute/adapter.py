@@ -16,8 +16,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import time
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -95,6 +97,88 @@ def write_cached_token(profile_id: str, token: str) -> bool:
         return True
     except OSError as exc:
         print(f"[flute] 凭据落盘失败（不影响本次会话）: {exc}", flush=True)
+        return False
+
+
+# ── 设备标识 · Device id ────────────────────────────────────────────────────
+# 作用域是**账号内**：uid 回答「你是谁」，device_id 回答「你的哪一台客户端」。
+# 服务端按 (uid, device_id) 分桶维护投递队列与已读游标，所以同一账号的多台设备
+# 各收一份、各自记进度。它没有语义、不跨账号唯一、也不需要注册 —— 客户端生成
+# 一次、长期复用；换设备/重装就是新 id（旧设备的队列会自然过期）。
+_DEVICE_ID_FILENAME = "device_id"
+_SYNC_CURSORS_FILENAME = "flute-sync.json"
+_DEVICE_ID_MAX = 64
+
+
+def device_id_path(profile_id: str) -> str:
+    """设备标识落盘位置（与凭据同目录，但不含任何秘密）。"""
+    return os.path.join(get_profiles_dir(), profile_id, _DEVICE_ID_FILENAME)
+
+
+def sync_cursors_path(profile_id: str) -> str:
+    """已读游标落盘位置（`{conversation_id: seq}`）。"""
+    return os.path.join(get_profiles_dir(), profile_id, _SYNC_CURSORS_FILENAME)
+
+
+def ensure_device_id(profile_id: str) -> str:
+    """读设备标识；没有就生成一个（0600 落盘）。
+
+    凭据、账号都能重建，设备标识只影响「这台客户端自己的进度」—— 丢了最多
+    重收一遍历史，所以失败只返回空串（服务端会按 legacy 设备处理），不致命。
+    """
+    path = device_id_path(profile_id)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            existing = fh.read().strip()
+        if 0 < len(existing) <= _DEVICE_ID_MAX:
+            return existing
+    except OSError:
+        pass
+    generated = f"shepherd-{secrets.token_hex(6)}"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(generated)
+        return generated
+    except OSError as exc:
+        print(f"[flute] 设备标识落盘失败（按 legacy 设备连接）: {exc}", flush=True)
+        return ""
+
+
+def read_sync_cursors(profile_id: str) -> dict:
+    """读已读游标 `{conversation_id: seq}`；坏文件 → 空表（宁多收不漏收）。"""
+    try:
+        with open(sync_cursors_path(profile_id), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for conv_id, seq in raw.items():
+        try:
+            value = int(seq)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(conv_id, str) and conv_id and value >= 0:
+            out[conv_id] = value
+    return out
+
+
+def write_sync_cursors(profile_id: str, cursors: dict) -> bool:
+    """原子落盘游标（临时文件 + rename，避免半截 JSON）。写失败只返回 False。"""
+    path = sync_cursors_path(profile_id)
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cursors, fh, ensure_ascii=False, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return True
+    except OSError as exc:
+        print(f"[flute] 游标落盘失败（下次重连会多补一点）: {exc}", flush=True)
         return False
 
 
@@ -285,6 +369,15 @@ class FluteAdapter(PlatformAdapter):
             agent_id = _identity.agent_id()
         self.agent_id = agent_id
         self.flute_token = flute_token
+        # ── P2 多设备：设备标识 + 已读游标 ──────────────────────────────
+        # profile 名只用来定位落盘位置（与凭据同目录）；没有 profile 时留空，
+        # 服务端按 `legacy-<agent_id>` 分配固定设备 id —— 行为与接线前一致。
+        self.profile_id = agent_id.split(":", 1)[-1] if ":" in agent_id else agent_id
+        self.device_id = ensure_device_id(self.profile_id) if self.profile_id else ""
+        self._sync_cursors: dict = (
+            read_sync_cursors(self.profile_id) if self.profile_id else {}
+        )
+        self._cursors_saved_at: float = 0.0
         self._session: aiohttp.ClientSession | None = None
         self._ws_task: asyncio.Task | None = None
         self._running = False
@@ -935,6 +1028,10 @@ class FluteAdapter(PlatformAdapter):
         """
         # Derive WS endpoint
         ws_endpoint = self.endpoint.replace("http://", "ws://").replace("https://", "wss://")
+        query = f"token={self.flute_token}"
+        if self.device_id:
+            # 设备标识只做分桶键：服务端据此给这台客户端单独的队列与游标。
+            query += f"&device_id={quote(self.device_id, safe='')}"
         if ":" in ws_endpoint.split("//")[-1].split("/")[0]:
             parts = ws_endpoint.split("//", 1)
             host_part = parts[1].split("/", 1)
@@ -942,9 +1039,9 @@ class FluteAdapter(PlatformAdapter):
             ws_port = int(port_str) + 1
             ws_host = f"{host}:{ws_port}"
             path = "/" + host_part[1] if len(host_part) > 1 else ""
-            url = f"{parts[0]}//{ws_host}{path}/ws?token={self.flute_token}"
+            url = f"{parts[0]}//{ws_host}{path}/ws?{query}"
         else:
-            url = f"{ws_endpoint}/ws?token={self.flute_token}"
+            url = f"{ws_endpoint}/ws?{query}"
 
         async with _ws_lib.connect(
             url,
@@ -983,6 +1080,8 @@ class FluteAdapter(PlatformAdapter):
                     # 握手帧 ⇒ 「牧笛已就绪」信号（启动播报用；判据与上面这行日志同点）。
                     self._note_connected()
                     await self._handle_connected_frame(inner)
+                    # P2：握手后按本地游标补发 —— 重连不漏、也不重复打扰。
+                    await self._send_sync_frame()
                     continue
                 if event == "protocol_status" and isinstance(data.get("data"), dict):
                     self._handle_protocol_status(data["data"])
@@ -1019,6 +1118,17 @@ class FluteAdapter(PlatformAdapter):
                         flush=True,
                     )
                     continue
+
+                # ── P2 多设备：进度游标（服务端 P1 起每行都带 unified_conv_id/seq）──
+                # 老服务端没有这两个字段 ⇒ 恒为 0 ⇒ 不发回执、不改游标，行为不变。
+                cursor_conv = str(data.get("unified_conv_id") or "")
+                try:
+                    cursor_seq = int(data.get("seq") or 0)
+                except (TypeError, ValueError):
+                    cursor_seq = 0
+                if cursor_conv and cursor_seq > 0:
+                    # 设备级「收到了」—— 账号的其它设备看到的是另一个桶，互不影响
+                    await self._send_receipt(cursor_conv, cursor_seq, "delivered")
 
                 # ── F7 · 会话归属（入站腿 · Hermes v4.7 §② 同形）────────────────
                 # 同一份入站事实**记两份**：
@@ -1123,6 +1233,11 @@ class FluteAdapter(PlatformAdapter):
                     except Exception as e:
                         print(f"[flute] Callback error: {e}")
 
+                # P2：进过上下文 = 已读（账号级）；同时记本机进度，重连时据此补发。
+                if cursor_conv and cursor_seq > 0:
+                    self._remember_cursor(cursor_conv, cursor_seq)
+                    await self._send_receipt(cursor_conv, cursor_seq, "read")
+
     # ── v4.4 协议协商：握手 / 分级 / 告警 · Protocol negotiation ────────
 
     async def _handle_connected_frame(self, data: dict) -> None:
@@ -1196,21 +1311,71 @@ class FluteAdapter(PlatformAdapter):
         }
         await self._send_ws_frame(frame, what="hello_ack")
 
-    async def _send_ws_frame(self, frame: dict, *, what: str) -> bool:
-        """向当前 WS 连接发一帧（失败只记日志，绝不影响读循环）。"""
+    async def _send_ws_frame(self, frame: dict, *, what: str, quiet: bool = False) -> bool:
+        """向当前 WS 连接发一帧（失败只记日志，绝不影响读循环）。
+
+        ``quiet=True`` 用于 sync / receipt 这类**高频**帧：它们成功时不该占用
+        握手那行日志（否则一次重连补发几百条会把 journal 刷满）。
+        """
         ws = self._ws_conn
         if ws is None:
             return False
         try:
             await ws.send(json.dumps(frame, ensure_ascii=False))
-            print(
-                f"[flute] {_lm().t('flute.negotiation.log_ack_sent', adapter=ADAPTER_NAME, version=ADAPTER_VERSION)}",
-                flush=True,
-            )
+            if not quiet:
+                print(
+                    f"[flute] {_lm().t('flute.negotiation.log_ack_sent', adapter=ADAPTER_NAME, version=ADAPTER_VERSION)}",
+                    flush=True,
+                )
             return True
         except Exception as e:  # noqa: BLE001 - 握手失败不能弄死连接
             print(f"[flute] failed to send {what}: {e}", flush=True)
             return False
+
+    # ── P2 多设备：sync 游标 / 回执 / 进度落盘 ───────────────────────────
+
+    async def _send_sync_frame(self) -> None:
+        """把本地已读游标交给服务端，由它补发 `cursor+1` 之后的消息。
+
+        游标是客户端的事：服务端不猜我们看到了哪儿。没有游标（首次连接）就
+        不发 —— 空对象等于「什么都不用补」，省一次往返。
+        """
+        if not self._sync_cursors:
+            return
+        sent = await self._send_ws_frame(
+            {"type": "sync", "cursors": dict(self._sync_cursors)},
+            what="sync", quiet=True,
+        )
+        if sent:
+            print(
+                f"[flute] sync: 上报 {len(self._sync_cursors)} 个会话游标"
+                f"（device={self.device_id or 'legacy'}）",
+                flush=True,
+            )
+
+    def _remember_cursor(self, conversation_id: str, seq: int) -> None:
+        """记一条进度（只在前进时写），并按 5 秒节流落盘。"""
+        if not conversation_id or seq <= 0:
+            return
+        if seq <= self._sync_cursors.get(conversation_id, 0):
+            return
+        self._sync_cursors[conversation_id] = seq
+        now = time.time()
+        if now - self._cursors_saved_at < 5.0:
+            return
+        self._cursors_saved_at = now
+        if self.profile_id:
+            write_sync_cursors(self.profile_id, self._sync_cursors)
+
+    async def _send_receipt(self, conversation_id: str, seq: int, state: str) -> None:
+        """账号内进度回执：`delivered` 是设备级，`read` 是账号级（会让对端看到已读）。"""
+        if not conversation_id or seq <= 0:
+            return
+        await self._send_ws_frame(
+            {"type": "receipt", "conversation_id": conversation_id,
+             "seq": seq, "state": state},
+            what="receipt", quiet=True,
+        )
 
     def _handle_protocol_status(self, report: dict) -> None:
         """服务端回算的差集与定级 → 适配器状态 + 告警（同一差异只推一次）。"""
