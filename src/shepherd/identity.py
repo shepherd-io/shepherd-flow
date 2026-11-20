@@ -45,6 +45,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 from typing import Any
 
@@ -54,6 +55,19 @@ logger = logging.getLogger(__name__)
 
 #: uid 校验式（与牧笛侧 ``identity.UID_PATTERN`` 同一真源口径）· uid shape.
 UID_PATTERN = re.compile(r"^[0-9A-HJKMNP-TV-Z]{16}$")
+
+#: uid 字母表（Crockford Base32，去掉 I L O U）· uid alphabet.
+UID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def mint_uid() -> str:
+    """铸造一个 uid —— **内核是唯一铸币者**（统一 UID 设计 §3）。
+
+    只为「本 profile 还没有身份」时使用：先铸、带号注册、以服务端返回为准落盘。
+    服务端若已存在同一 legacy 身份的账号，会接管并返回既有 uid（``adopted``），
+    此时本地候选号作废 —— 绝不覆盖既有身份。
+    """
+    return "".join(secrets.choice(UID_ALPHABET) for _ in range(16))
 
 #: 本 profile 的身份文件（0600）· Per-profile identity file.
 AGENT_FILE_NAME = "agent.json"
@@ -436,6 +450,13 @@ def register(
         # 就**接管**它（轮换凭据、复用既有 uid），而不是再建第二套身份。
         "legacy_id": LEGACY_ID_PREFIX + pid,
     }
+    # 带号注册（统一 UID 设计 §3）：本 profile 已有 uid ⇒ 申报既有值（幂等）；
+    # 还没有 ⇒ 现铸一个候选。服务端若已存在同 legacy 的账号，会接管并回既有 uid，
+    # 此时候选号作废 —— 以服务端返回为准，绝不覆盖既有身份。
+    try:
+        payload["uid"] = uid(pid) or mint_uid()
+    except IdentityError:
+        payload["uid"] = mint_uid()
     url = f"{base}/agents"
     try:
         import httpx
@@ -464,6 +485,12 @@ def register(
 
     # 接管标记：牧笛侧把「申报的 legacy_id 已存在」折成一次接管（不新建账号）
     adopted = bool(data.get("adopted"))
+    ignored = str(data.get("uid_proposed_ignored") or "").strip()
+    if ignored:
+        logger.info(
+            "身份已存在：本地候选 uid=%s 作废，沿用服务端 uid=%s（adopted=%s）",
+            ignored, data.get("uid"), adopted,
+        )
 
     uid_value = normalize_uid(str(data.get("uid") or ""), source=f"注册响应 {url}")
     key = str(data.get("agent_key") or "").strip()

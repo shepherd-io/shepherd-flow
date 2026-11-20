@@ -587,3 +587,62 @@ def test_state_key_uses_identity_uid(home):
     assert flute_closure._state_key(UID_B, "") == (UID_B, "")
     dm = f"dm:{UID}:{UID_B}"
     assert flute_closure._state_key(dm, "conv-1") == (UID_B, "conv-1")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ⑨ 铸币归位：内核先铸号，再带号注册（统一 UID 设计 §3）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_mint_uid_shape_and_uniqueness():
+    """内核铸的号必须是 16 位合法 uid，且不重复。"""
+    minted = {identity.mint_uid() for _ in range(2000)}
+    assert len(minted) == 2000
+    assert all(identity.is_uid(u) for u in minted)
+
+
+def test_registration_declares_a_minted_uid(home, monkeypatch):
+    """首次注册必须带上内核铸的 uid —— 不是等牧笛发号。"""
+    write_invite(home, "invite-abc-123")
+    (home / "shared.yaml").write_text(
+        "agent:\n  handle_suffix: \"-a\"\n", encoding="utf-8"
+    )
+    with fake_flute(reply=register_reply(handle="probe-agent-a")) as (server, api_base):
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", api_base)
+        identity.ensure_registered()
+
+    body = [r for r in server.record if r["path"] == "/api/v1/agents"][0]["body"]
+    assert identity.is_uid(body["uid"]), f"注册载荷缺合法 uid：{body.get('uid')!r}"
+
+
+def test_registration_reuses_existing_uid_when_already_identified(home, monkeypatch):
+    """已有身份时申报既有 uid（幂等）—— 不铸新号、不换号。"""
+    write_invite(home, "invite-abc-123")
+    (home / "shared.yaml").write_text(
+        "agent:\n  handle_suffix: \"-a\"\n", encoding="utf-8"
+    )
+    write_agent(home)
+    with fake_flute(reply=register_reply(handle="probe-agent-a")) as (server, api_base):
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", api_base)
+        identity.register()
+
+    body = [r for r in server.record if r["path"] == "/api/v1/agents"][0]["body"]
+    assert body["uid"] == UID
+
+
+def test_adoption_ignores_local_candidate_and_keeps_server_uid(home, monkeypatch):
+    """接管时以服务端既有 uid 为准：本地候选号作废，落盘的也是服务端值。"""
+    write_invite(home, "invite-abc-123")
+    (home / "shared.yaml").write_text(
+        "agent:\n  handle_suffix: \"-a\"\n", encoding="utf-8"
+    )
+    reply = register_reply(handle="shepherd-probe-agent", adopted=True,
+                           uid_proposed_ignored="ZZZZZZZZZZZZZZZZ")
+    with fake_flute(reply=reply) as (_server, api_base):
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", api_base)
+        info = identity.ensure_registered()
+
+    assert info["uid"] == UID
+    record = json.loads(
+        (home / "profiles" / "probe-agent" / "agent.json").read_text(encoding="utf-8"))
+    assert record["uid"] == UID, "绝不能把本地候选号写进身份文件"
