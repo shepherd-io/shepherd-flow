@@ -62,7 +62,8 @@ uid 只能有一个生成者：**框架内核**。双铸币必然导致同一个
 ```
 uid           TEXT PRIMARY KEY   -- 16 位 Crockford Base32，不可变、不复用
 kind          TEXT               -- human | agent
-handle        TEXT UNIQUE        -- 人类可读地址，改名有冷却期
+handle        TEXT               -- 人类可读地址；**空是合法状态**（部分唯一索引：
+                                 -- 只对非空 handle 生效，第二个无 handle 的身份不会撞唯一）
 display_name  TEXT               -- 允许重名，不参与寻址
 status        TEXT               -- active | disabled
 framework     TEXT               -- 该智能体运行的框架（人类为空）
@@ -75,11 +76,18 @@ created_at / updated_at
 channel       TEXT   -- 渠道名，如 feishu / web / telegram
 claim         TEXT   -- 这条标识是什么：union_id / open_id / user_id / username
 external_id   TEXT   -- 标识值
-uid           TEXT   -- 指向 identities.uid
+uid           TEXT   -- 指向 identities.uid（外键：悬挂绑定写不进来）
+scope         TEXT   -- 稳定范围，缺省按 claim 推导（见下）
 label         TEXT   -- 备注（人类可读，不参与匹配）
 created_by / created_at / updated_at / revoked_at
 PRIMARY KEY (channel, claim, external_id)
 ```
+
+`scope` 由 claim 推导，未登记的 claim 一律按 `app`（最保守：不拿它承担身份）：
+`user_id` / `uid` / `phone` / `email` → `global`；`union_id` / `member_id` → `tenant`；
+`open_id` / `openid` → `app`；`username` / `login` / `local_id` → `local`
+（完整表见 `identity_store.SCOPE_BY_CLAIM`）。显式传 `scope=` 可以覆盖推导值，
+但只能在 `global / tenant / app / local` 里取值。
 
 解绑是软删（写 `revoked_at`），不删行：历史消息仍要能追溯当时的归属。
 
@@ -93,11 +101,20 @@ channel / claim / external_id / first_seen / last_seen / hits
 
 ### 4.4 绑定历史 `account_binding_history`
 
-改绑与解绑都要留痕：`(channel, claim, external_id, old_uid, new_uid, reason, acted_at)`。绑定表只保留当前归属，历史查询走这张表——否则「这条消息当时算谁的」无法回答。
+改绑与解绑都要留痕，**存的是那一行的完整旧状态**（不是 `old_uid/new_uid` 两列）：
+`(history_id, channel, claim, external_id, uid, scope, label, created_by, created_at,
+updated_at, revoked_at, recorded_at, reason)`。
+
+`reason` 只有两种取值：`move`（改绑到另一 uid）/ `unbind`（软删）。绑定表只保留当前归属，
+「这条消息当时算谁的」查这张表 —— 否则改绑成功后旧归属就被覆盖掉了。
 
 ### 4.5 存量别名 `identity_legacy_aliases`
 
-迁移期把旧身份（`<framework>:<profile>`）映射到 uid：`(framework, profile, uid, created_at)`。收发双向解析别名，新写入只写 uid；稳定后只读保留，供老对端继续寻址。
+迁移期把旧身份（`<framework>:<profile>`）映射到 uid：`(framework, profile, uid, created_at, updated_at)`，
+主键 `(framework, profile)`。收发双向解析别名，新写入只写 uid；稳定后只读保留，供老对端继续寻址。
+
+> 五张表是一个整体：`identity_store.IdentityStore()` 首次连接即 `CREATE TABLE IF NOT EXISTS`
+> 全部建好（纯加法，不 ALTER 任何既有库）。
 
 ---
 
@@ -106,19 +123,25 @@ channel / claim / external_id / first_seen / last_seen / hits
 ```
 渠道事件
   → 适配器取 claims（按稳定范围从强到弱）
+  → uid 直通 / handle 匹配（binding_only=True 时整体跳过，见 §六）
   → 逐个 (channel, claim, external_id) 查绑定
-  → 命中：返回 uid
-  → 未命中：内核铸 uid → 写 identities → 写绑定 → 返回 uid
-  → 任何一步失败：返回 None 并写 identity_unresolved
+  → 命中：返回 uid（matched_by=binding）
+  → legacy 别名（<framework>:<profile>）命中：返回 uid（matched_by=legacy_alias）
+  → 未命中且 allow_create=True：内核铸 uid → 写 identities → 写绑定 → 返回 uid
+  → 未命中且 allow_create=False（**默认**）：返回 None，并写一行 identity_unresolved
+  → 解析链任何一步抛错：返回 None 并写 identity_unresolved（绝不把消息丢掉）
 ```
+
+「未命中要不要铸号」由调用方声明：入口（飞书 / Web 首次登录）传 `allow_create=True`，
+离线核对与只读巡检传 `False` —— 否则「查一下这人是谁」会凭空造出身份。
 
 判定顺序固定，命中即停：
 
-1. 输入本身是 uid（形状校验）→ 直通
+1. 输入本身是 uid（形状校验，**不要求账本里已有这一行**：远端智能体的 uid 是合法地址）→ 直通
 2. 输入是 handle → `identities.handle`
 3. 按渠道申报的 claim 顺序查绑定（强 → 弱）
 4. legacy 别名（`<framework>:<profile>`）→ 别名表
-5. 皆无 → `None`
+5. 皆无 → `None`（`allow_create=True` 时才铸号）
 
 返回值至少包含 `uid`、`matched_by`（`uid` / `handle` / `binding` / `legacy_alias`）、原样的 `channel` 与 `external_id`，便于审计。
 
@@ -158,7 +181,9 @@ uid 与 handle 是全局命名空间，一个恰好长得像 uid 的用户名不
 
 迁移分三档，风险从低到高：
 
-1. **账本层（必做）**：建 `identities` / `account_bindings` / `identity_unresolved`，把存量智能体账号导入。纯加法
+1. **账本层（必做）**：建五张表（`identities` / `account_bindings` / `identity_unresolved` /
+   `account_binding_history` / `identity_legacy_aliases`），把存量智能体账号导入。纯加法。
+   一次到位：`python3 scripts/verify_unified_identity.py --apply`（建表 + 导入 `agent.json` 身份与别名，幂等）
 2. **入口层（改代码不动数据）**：入口解析改为「claims → uid」，新写入只写 uid；旧键保留一段双读期
 3. **历史数据（暂缓）**：批量改写历史会话与记忆的归属键。归属不明的记录（群会话、智能体之间的对话）不具备「人」的语义，改写等于编造，应先分类再决定
 
@@ -200,6 +225,55 @@ uid 与 handle 是全局命名空间，一个恰好长得像 uid 的用户名不
 uid / 只有 `open_id` ⇒ `app` 级绑定 / 缺 claim ⇒ 不崩溃且进 `identity_unresolved` /
 会话键与记忆键写 uid / 旧键双读仍命中历史会话与历史路由绑定）。
 
+### 8.3 牧笛侧落地（P2-B3）
+
+通信层（牧笛仓）只做两件事：**认内核带来的 uid**（注册接管，占用回 409），
+以及把「外部标识 → uid」的映射落到自己的绑定表。绑定行按 `(channel, claim, external_id)`
+唯一，`claim` / `scope` 列与内核同口径。
+
+| 位置 | 内容 |
+| --- | --- |
+| `account_bindings` | 主键升为 `(channel, claim, external_id)`，加 `claim` / `scope`（`claim` 缺省空串，旧代码仍可写） |
+| `identity_unresolved` | 认不出的入站不丢：`(channel, claim, external_id, first_seen, last_seen, hits)`，同键 `hits` 累加 |
+| `resolve_identity(conn, channel, claims)` | 按 claim 顺序**强 → 弱**命中即停；全未命中只记**最强** claim 一行（不把整串 claims 写进审计） |
+| 老行回填 | 按 `external_id` 形状判 `claim`：`on_…` ⇒ `union_id`(tenant)、`ou_…` ⇒ `open_id`(app)、其余 ⇒ `username`(local)；**判不出的留空**，在线解析永不命中，需人工 bind |
+| 改绑 | 默认拒绝（`already_bound` / 409）；`allow_move` 才改，旧归属进历史表。同一 `external_id` 在别的 claim 下指向别人 ⇒ `claim_conflict` / 409 |
+| 迁移 | 牧笛仓 `scripts/migrate_bindings_claim.py`：`--check` 连接上 `PRAGMA query_only=ON`（一个字节不写）、`--apply` 用 `BEGIN IMMEDIATE` 包住重建，幂等 |
+
+**验证**：牧笛仓 `tests/test_bindings_claim.py`（14 例：主键重建 / 形状回填 / 改绑拒绝与
+跨 claim 冲突 / 强→弱命中顺序 / 未识别累加）；本仓 `scripts/verify_unified_identity.py`
+在只读体检里核对牧笛侧主键是否已升级（未升级 ⇒ 结论 `未就绪`）。
+
+### 8.4 观察期判据与实测
+
+工具：`scripts/verify_unified_identity.py`（**默认只读**；唯一写操作是 `--apply` 建账本）。
+操作手册：[`../runbooks/identity-uid-cutover.md`](../runbooks/identity-uid-cutover.md)。
+
+体检给出的六条判据（全部成立才允许删旧键）：
+
+1. 账本已建表且**有活绑定**（`identities>0` 且 `account_bindings` 活行 `>0`）
+2. 牧笛绑定表已升到三元组主键
+3. 观察窗口内**有 uid 写入**（> 0）—— 否则「旧键为 0」是空转的绿
+4. 观察窗口内**旧格式新增行数 = 0**（`ou_` / `on_` / `un_` 与 `<framework>:<profile>`；`oc_` 群会话键不计入）
+5. 观察窗口内**旧键行没有被更新**（活跃会话不再挂在旧键上）
+6. Web 用户 `uid` 待回填 = 0
+
+结论只有四种取值：`未就绪` / `尚需观察` / `可以移除旧键` / `数据不一致`（悬挂绑定）。
+退出码 `0` 跑完 / `1` 数据不一致 / `2` 参数或路径错 / `3` `--strict` 且未达成收敛。
+
+**实测（2026-11-21，本机只读，窗口 7 天）**
+
+| 观测 | 数值 |
+| --- | --- |
+| 内核账本 | `identity.db` 不存在 ⇒ 未建表（入口代码已合入，网关进程仍是旧版） |
+| 牧笛 | `accounts=10`；`account_bindings=0 行`，主键仍 `(channel, external_id)` ⇒ 未升级 |
+| 旧键存量 | `sessions` 34 行（旧键 22 / 群键 12）、`memories` 442 行（旧键 326）、`skill_candidates` 442 行（旧键 261） |
+| 近 7 天写入 | uid 新增 0；旧键新增 16（`sessions` 8 + `skill_candidates` 8） |
+| Web | `web_users` 2 行，无 `uid` 列 |
+| 结论 | `未就绪`（符合「代码已合入、尚未重启上线」的事实） |
+
+这份数字就是**上线前的基线**：切流后第 3 条应立刻由 0 变正，第 4/5 条再逐日归零。
+
 ---
 
 ## 九、边界（明确不做）
@@ -217,9 +291,10 @@ uid / 只有 `open_id` ⇒ `app` 级绑定 / 缺 claim ⇒ 不崩溃且进 `iden
 
 1. 同一人经两个不同应用接入 ⇒ 解析到同一个 uid（前提：两应用能提供同一 `tenant` 级 claim）
 2. 同一人经两个无共同强 claim 的渠道接入 ⇒ 得到两个 uid，且不自动合并
-3. 渠道标识只出现在绑定表；`sessions` / `memories` 中不再出现 `open_id` 形态的键
+3. 渠道标识只出现在绑定表；`sessions` / `memories` 的**新写入**不再出现 `open_id` 形态的键（历史行按 §八.3 暂缓，只读保留）
 4. 未识别入站 ⇒ 消息不丢、`identity_unresolved` 记一行、`hits` 累加
 5. 绑定冲突（同一 `(channel, claim, external_id)` 指向另一 uid）⇒ 默认拒绝，显式允许才改绑
 6. 解绑后历史消息归属不变（软删，不删行）
 7. 新增一个渠道只加绑定与适配器声明，内核无改动
 8. 智能体注册仍幂等：同一 uid 重复注册不新建账号；uid 被他人占用 ⇒ 409
+9. 只读体检 `scripts/verify_unified_identity.py` 在存量实例上跑通：输出账本计数、跨渠道同一人证据、旧键反查三类数字，且结论与实际状态一致（未上线 ⇒ `未就绪`；已收敛 ⇒ `可以移除旧键`）
