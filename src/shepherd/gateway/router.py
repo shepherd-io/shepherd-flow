@@ -87,7 +87,8 @@ class AgentRouter:
         """Bind a platform user to an agent profile (shared mode only).
 
         Args:
-            user_id: Platform user identifier (e.g., open_id).
+            user_id: 统一用户键（新身份体系下是 16 位 uid；旧部署历史行可能是
+                ``open_id`` —— 路由侧双读兼容，见 :meth:`_route_shared`）。
             profile_name: Agent profile name.
         """
         import sqlite3
@@ -147,6 +148,17 @@ class AgentRouter:
         binding = await self.get_binding(msg.user_id)
         if binding and binding in self._profile_names:
             return [binding]
+
+        # 双读期 · Dual-read window：历史绑定按旧键（飞书 ``open_id``）存 ——
+        # 统一身份后 ``msg.user_id`` 是 uid，命中不到就按 ``identity_aliases``
+        # 再查一次（**只读**：写路径只写 uid，见 ``docs/design/unified-uid.md`` §八）。
+        # 不补这一条会把老部署的 DM 绑定全部静默降级成 default_profile（错路由）。
+        for alias in getattr(msg, "identity_aliases", ()) or ():
+            if not alias or alias == msg.user_id:
+                continue
+            binding = await self.get_binding(alias)
+            if binding and binding in self._profile_names:
+                return [binding]
 
         # Fallback to default profile
         if self.default_profile:

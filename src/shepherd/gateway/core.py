@@ -713,11 +713,15 @@ class SessionManager:
         chat_id: str = "",
         chat_type: str = "dm",
         now: float = 0.0,
+        alias_ids: tuple[str, ...] = (),
     ) -> None:
         """按 session id 封存（TTL 到期路径）：解绑 / 血缘 / 分身收尾都复用 ``_seal_record``.
 
         跨通道粘性下，内存里可能有**别的 chat key** 也指向这段会话 ⇒ 一并摘掉，
         否则那些 key 的热路径会继续复用一段已封存的会话。
+
+        ``alias_ids`` = 双读期旧键：同一段历史会话可能还挂着旧键的绑定行，封存时
+        一并摘掉，免得它在下一次解析里反复命中一段已结束的会话。
         """
         cached = [
             (cached_key, record)
@@ -738,6 +742,10 @@ class SessionManager:
         ]
         for cached_key, record in cached:
             self._seal_record(record, END_REASON_TTL, user_id, cached_key)
+        if alias_ids and self.db_path:
+            for alias in alias_ids:
+                if alias and alias != user_id:
+                    self._unbind_session(alias, session_id)
 
     def _seal_record(
         self, record: _SessionRecord, reason: Optional[str], user_id: str, key: str
@@ -851,20 +859,29 @@ class SessionManager:
         chat_id: str,
         chat_type: str = "dm",
         profile_id: str = "",
+        legacy_user_ids: tuple[str, ...] = (),
     ) -> str:
         """Return an existing session id or create a new one.
 
         Args:
-            user_id: Platform user identifier.
+            user_id: 统一用户键（新身份体系下是 16 位 uid）。
             chat_id: Chat/channel identifier.
             chat_type: ``'dm'`` or ``'group'``.
             profile_id: Agent profile id (stored in DB for routing context).
+            legacy_user_ids: **双读期旧键**（如飞书 ``open_id``）。按 uid 查不到时
+                再按它们读历史会话；**写路径永不写这些键**（设计 §八）。
 
         Returns:
             A session id string (UUID).
         """
         key = f"{user_id}:{chat_id}"
         now = time.time()
+        # 双读期：读候选键（uid 在前，旧键其后；写入一律只写 uid）
+        read_keys = [user_id] + [
+            str(alias)
+            for alias in (legacy_user_ids or ())
+            if alias and alias != user_id
+        ]
 
         # 0. Pending explicit new-root request (manual_new / story_switch / model_suggested)
         #    → always open a brand-new session (even if a reuse candidate exists).
@@ -877,7 +894,13 @@ class SessionManager:
         #     由 save_message 推进）超出 ttl ⇒ 按 TTL 封存 + 解绑，然后**继续往下走**
         #     开新会话（口径与热路径 TTL 判定 / _db_find_active 一致）。
         if pending_reason is None and self.db_path:
-            bound = self._bound_session(user_id)
+            bound = ""
+            bound_key = user_id
+            for read_key in read_keys:
+                bound = self._bound_session(read_key)
+                if bound:
+                    bound_key = read_key
+                    break
             if bound:
                 with self._db_connect() as conn:
                     row = conn.execute(
@@ -899,6 +922,9 @@ class SessionManager:
                         self._sessions[key] = record
                     record.last_active = now
                     record.message_count += 1
+                    if bound_key != user_id:
+                        # 旧键命中的历史会话 ⇒ 补一条 uid 绑定（**只写 uid**）
+                        self._bind_session(user_id, bound)
                     return bound
                 if row:
                     # TTL 已过 → 封存（解绑 + 分身收尾），不 return：下方流程开新会话。
@@ -910,6 +936,7 @@ class SessionManager:
                         chat_id=chat_id,
                         chat_type=chat_type,
                         now=now,
+                        alias_ids=tuple(read_keys[1:]),
                     )
 
         # 1. Hot path: in-memory cache (skipped when a new-root request is pending)
@@ -923,11 +950,16 @@ class SessionManager:
             self._seal_record(record, END_REASON_TTL, user_id, key)
 
         # 2. Cold path: check DB for active session (if persistence enabled)
+        #    双读期：先按 uid 找，找不到再按旧键（open_id …）找 —— 写路径始终只写 uid。
         if pending_reason is None and self.db_path:
-            session_id = self._db_find_active(user_id, chat_id, now)
-            if not session_id:
-                # ②b. TTL 外但未结束 → 判定为中断，恢复（仅限 48h 窗口内）
-                session_id = self._db_find_interrupted(user_id)
+            session_id = ""
+            for read_key in read_keys:
+                session_id = self._db_find_active(read_key, chat_id, now)
+                if not session_id:
+                    # ②b. TTL 外但未结束 → 判定为中断，恢复（仅限 48h 窗口内）
+                    session_id = self._db_find_interrupted(read_key)
+                if session_id:
+                    break
             if session_id:
                 # Restore to memory cache
                 row = None
@@ -2580,11 +2612,14 @@ class GatewayCore:
         self.reporter.message_received(msg.content or "(empty)")
 
         # ── ③ Session ───────────────────────────────
+        # 键 = uid + chat_id（设计 §三.3：会话 / 记忆 / 回执一律写 uid）；
+        # ``identity_aliases`` = 双读期旧键（如飞书 open_id），**只用于读**历史会话。
         session_id = self.session_manager.get_or_create(
             user_id=user.user_id,
             chat_id=msg.chat_id,
             chat_type=msg.chat_type,
             profile_id="",  # filled after routing
+            legacy_user_ids=tuple(getattr(msg, "identity_aliases", ()) or ()),
         )
 
         # ── ④ Route ─────────────────────────────────

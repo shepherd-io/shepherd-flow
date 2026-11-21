@@ -47,7 +47,10 @@ class InboundMessage:
     """Globally unique message ID from the platform."""
 
     user_id: str
-    """Unified user identifier (open_id, username, etc.)."""
+    """统一用户标识：有新身份体系时是 16 位 uid；未识别 / 旧渠道回落渠道键。
+
+    Design: ``docs/design/unified-uid.md`` §三.3（会话、记忆、回执一律写 uid）
+    """
 
     chat_id: str
     """Conversation / chat identifier."""
@@ -60,6 +63,13 @@ class InboundMessage:
 
     content_type: str = "text"
     """``'text'`` | ``'image'`` | ``'file'`` | ``'post'``."""
+
+    identity_aliases: list[str] = field(default_factory=list)
+    """双读期的**旧键**（如飞书 ``open_id``）—— 只用于读历史会话，绝不写。
+
+    新写入只写 :attr:`user_id`（uid）；``SessionManager.get_or_create`` 拿它做
+    「按 uid 查不到 ⇒ 再按旧键查」的兼容读取（设计 ``docs/design/unified-uid.md`` §八）。
+    """
 
     mentions: list[str] = field(default_factory=list)
     """List of user IDs mentioned (``@``-tagged) in the message.

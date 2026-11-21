@@ -48,6 +48,9 @@ for _env_var, _file_name in (
     ("SHEPHERD_RUNTIME_DB_PATH", "runtime.db"),
     ("SHEPHERD_FLOW_DB_PATH", "flow.db"),
     ("SHEPHERD_AUDIT_DB_PATH", "audit.db"),
+    # 身份账本：飞书入口解析（union_id → uid）会建号 / 写绑定 —— 测试绝不能落进
+    # 真实 `~/.shepherd/data/identity.db`（那会把 `ou_test` 之类写进生产账本）。
+    ("SHEPHERD_IDENTITY_DB", "identity.db"),
 ):
     os.environ[_env_var] = os.path.join(_TEST_DATA_DIR, _file_name)
 

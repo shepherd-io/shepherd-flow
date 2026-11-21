@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from shepherd import identity
 from shepherd.gateway.adapter_base import (
     PROCESSING_FAILURE,
     PROCESSING_SUCCESS,
@@ -325,7 +326,11 @@ class TestFeishuAdapterExtractUser:
             }
         }
         user = asyncio.run(feishu_adapter.extract_user(raw))
-        assert user.user_id == "ou_user1"
+        # 统一身份（P2-B1）：只有 open_id 的事件 ⇒ 首次出现铸号，
+        # ``user_id`` 是 16 位 uid；open_id 只做路由 / 显示名（见
+        # tests/test_feishu_identity_claims.py 与 docs/design/unified-uid.md §六）。
+        assert identity.is_uid(user.user_id)
+        assert user.user_id != "ou_user1"
         assert user.display_name == "Alice"
         assert user.platform == "feishu"
 

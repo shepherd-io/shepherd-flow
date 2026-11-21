@@ -159,6 +159,10 @@ _last_activity = time.time()
 _session_story_map: dict[str, str] = {}  # {"chat_id:user_id": story_id}
 _current_bind_context: dict[str, str] = {"chat_id": "", "user_id": ""}
 
+# 双读期：uid → 渠道旧键（飞书 open_id）。历史焦点按 open_id 存在上面的 map 里，
+# 新消息用 uid 查 ⇒ 命中不到时按旧键再查一次（读旧、写新，设计 §八）。
+_identity_open_ids: dict[str, str] = {}
+
 
 def _session_manager():
     """Return the active SessionManager (global gateway set at import time).
@@ -182,6 +186,13 @@ def _bind_session_story(chat_id: str, user_id: str, story_id: str) -> None:
     """
     key = f"{chat_id}:{user_id}"
     existing = _session_story_map.get(key)
+    # 双读期：焦点可能还挂在旧键（open_id）下 —— 一并算作「本会话已有焦点」，
+    # 否则 story 切换的封存语义（A→B）会漏掉。
+    legacy_key = ""
+    alias = _identity_open_ids.get(user_id)
+    if existing is None and alias and alias != user_id:
+        legacy_key = f"{chat_id}:{alias}"
+        existing = _session_story_map.get(legacy_key)
     sm = _session_manager()
     # Capture the live session id *before* any switch seal (sealing pops the
     # cache, so the binding would otherwise lose its session reference).
@@ -197,6 +208,9 @@ def _bind_session_story(chat_id: str, user_id: str, story_id: str) -> None:
             except Exception as e:
                 print(f"[story-bind] switch A→B seal failed: {e}", flush=True)
     _session_story_map[key] = story_id
+    if legacy_key:
+        # 旧键上的焦点已由本次绑定取代 ⇒ 摘掉，避免双读命中旧 Story
+        _session_story_map.pop(legacy_key, None)
     if sm is not None:
         try:
             sm.bind_story(
@@ -212,8 +226,19 @@ def _bind_session_story(chat_id: str, user_id: str, story_id: str) -> None:
 
 
 def _get_session_story(chat_id: str, user_id: str) -> str | None:
-    """Get bound Story ID for session."""
-    return _session_story_map.get(f"{chat_id}:{user_id}")
+    """Get bound Story ID for session.
+
+    双读期：``user_id`` 是 uid 时，历史焦点可能还挂在旧键（open_id）下 ——
+    命中不到就按旧键再查一次（**读旧、写新**）。
+    """
+    key = f"{chat_id}:{user_id}"
+    found = _session_story_map.get(key)
+    if found is not None:
+        return found
+    alias = _identity_open_ids.get(user_id)
+    if alias and alias != user_id:
+        return _session_story_map.get(f"{chat_id}:{alias}")
+    return None
 
 
 def _unbind_session_story(chat_id: str, user_id: str) -> str | None:
@@ -224,6 +249,9 @@ def _unbind_session_story(chat_id: str, user_id: str) -> str | None:
     """
     key = f"{chat_id}:{user_id}"
     old = _session_story_map.pop(key, None)
+    alias = _identity_open_ids.get(user_id)
+    if old is None and alias and alias != user_id:
+        old = _session_story_map.pop(f"{chat_id}:{alias}", None)
     sm = _session_manager()
     if sm is not None:
         try:
@@ -2616,9 +2644,15 @@ def _ack_inbound_from_raw(message_id: str, chat_id: str, sender: dict) -> Inboun
     """构造最小 InboundMessage（超时/异常分支补 complete 用）。"""
     _uid = ""
     try:
-        _uid = (sender or {}).get("sender_id", {}).get("open_id", "")
+        from shepherd.gateway.feishu_identity import resolve_sender as _resolve_sender
+
+        _ident = _resolve_sender(sender)
+        _uid = _ident.user_id
     except Exception:
-        _uid = ""
+        try:
+            _uid = (sender or {}).get("sender_id", {}).get("open_id", "")
+        except Exception:
+            _uid = ""
     return InboundMessage(
         platform="feishu",
         message_id=message_id,
@@ -3772,6 +3806,23 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     except Exception:
         pass
 
+    # ── 身份：union_id 做身份、open_id 做路由（docs/design/unified-uid.md §六）──
+    # 解析成功 ⇒ ``user_id`` 是 16 位 uid：会话 / 记忆 / Story 焦点 / 回执键一律用它；
+    # ``open_id`` 只留在回发与 ``_display_name`` 缓存里。解析失败（未识别）⇒
+    # ``user_id`` 回落 ``open_id`` —— 消息照常路由，绝不丢。
+    try:
+        from shepherd.gateway.feishu_identity import resolve_sender as _resolve_sender
+
+        _identity = _resolve_sender(sender)
+        user_id = _identity.user_id
+        open_id = _identity.open_id
+        if _identity.uid and open_id:
+            # 双读期别名（只用于读历史焦点 / 历史绑定，绝不写）
+            _identity_open_ids[_identity.uid] = open_id
+    except Exception:  # noqa: BLE001 - 身份链故障不得挡住入站
+        open_id = (sender or {}).get("sender_id", {}).get("open_id", "")
+        user_id = open_id
+
     # ── /restart: trigger clean restart ──
     if text.strip() == "/restart":
         _shutting_down = True
@@ -3785,7 +3836,6 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
 
     # ── /new command: force-end current session and unbind Story ──
     if text.strip() == "/new":
-        user_id = sender.get("sender_id", {}).get("open_id", "")
         if chat_id and user_id:
             try:
                 _run_async(gateway.end_session(user_id, chat_id))
@@ -3839,7 +3889,6 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
 
     # ── /continue <story_id>: rebind session to Story（done 回顾 + archived reopen）──
     if text.strip().startswith("/continue"):
-        user_id = sender.get("sender_id", {}).get("open_id", "")
         t = reporter.locales.t
         parts = text.strip().split()
         if len(parts) >= 2:
@@ -3913,7 +3962,6 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
 
     # ── /archive [story_id]: 显式归档 Story（done ≠ archived — 归档才终结话题）──
     if text.strip().startswith("/archive"):
-        user_id = sender.get("sender_id", {}).get("open_id", "")
         t = reporter.locales.t
         parts = text.strip().split()
         target_id = parts[1] if len(parts) >= 2 else _get_session_story(chat_id, user_id)
@@ -4044,7 +4092,6 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         return
 
     # ── Flow Enforcer: scan for keyword triggers ──
-    user_id = sender.get("sender_id", {}).get("open_id", "")
     flow_matches, flow_manifests = enforcer.scan_with_manifest(text)
 
     # 分离 RUN_FLOW 与 INJECT_SKILL 匹配
@@ -4237,7 +4284,6 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     # prompt 中段，Agent 常忽略）。Story 上下文 / 确认式切换 / 多命中选择 prompt
     # 统一在此拼装，由公共函数 _prepend_user_message 注入
     # （反问提示必须走 user 前缀强注入，不走 Zone 2）。
-    user_id = sender.get("sender_id", {}).get("open_id", "")
     _current_bind_context["chat_id"] = chat_id
     _current_bind_context["user_id"] = user_id
     set_delete_context(chat_id, PROFILE)

@@ -27,6 +27,7 @@ import re as _re
 import httpx
 
 from shepherd.feishu import resolve_feishu_base
+from shepherd.gateway import feishu_identity
 from shepherd.gateway.adapter_base import (
     PROCESSING_FAILURE,
     InboundMessage,
@@ -856,7 +857,10 @@ class FeishuAdapter(PlatformAdapter):
         message_id = msg.get("message_id", "")
         chat_id = msg.get("chat_id", "")
         chat_type = msg.get("chat_type", "dm")
-        sender_id = sender.get("sender_id", {}).get("open_id", "")
+        # 身份 = uid（union_id 强 claim 解析）；open_id 只做路由（docs/design/unified-uid.md §六）
+        identity = feishu_identity.resolve_sender(sender)
+        user_id = identity.user_id
+        sender_id = identity.open_id
 
         # Parse content — v2.1 unified extraction with @mention resolution
         content_str = msg.get("content", "")
@@ -892,7 +896,8 @@ class FeishuAdapter(PlatformAdapter):
         return InboundMessage(
             platform="feishu",
             message_id=message_id,
-            user_id=sender_id,
+            user_id=user_id,
+            identity_aliases=list(identity.legacy_ids),
             chat_id=chat_id,
             chat_type=chat_type,
             content=text_content,
@@ -909,7 +914,11 @@ class FeishuAdapter(PlatformAdapter):
     async def extract_user(self, raw: dict) -> PlatformUser:
         """Extract sender identity from a Feishu event.
 
-        Uses ``event.sender.sender_id.open_id`` as the canonical user ID.
+        身份用 ``union_id``（tenant 级）解析成 uid —— 同一自然人在多个自建应用里
+        得到**同一个** user_id；``open_id``（app 级）只做路由 / 显示名缓存。解析
+        失败 ⇒ 回落 ``open_id``（消息不丢，账本已记 ``identity_unresolved``）。
+
+        Design: ``docs/design/unified-uid.md`` §六
         """
         # Marshal SDK objects if needed
         try:
@@ -919,13 +928,13 @@ class FeishuAdapter(PlatformAdapter):
             event_data = raw if isinstance(raw, dict) else {}
 
         sender = event_data.get("event", {}).get("sender", {})
-        sender_id = sender.get("sender_id", {})
+        sender_id = sender.get("sender_id", {}) or {}
 
-        user_id = sender_id.get("open_id", "")
+        identity = feishu_identity.resolve_sender(sender)
         display_name = sender_id.get("name", "")
 
         return PlatformUser(
-            user_id=user_id,
+            user_id=identity.user_id,
             display_name=display_name,
             platform="feishu",
             raw=sender,

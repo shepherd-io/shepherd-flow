@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from shepherd import identity
 from shepherd.gateway.adapter_base import InboundMessage, SendResult
 from shepherd.gateway.delivery import (
     DeliveryEngine,
@@ -181,7 +182,9 @@ class TestAckInboundFromRaw:
         assert inbound.platform == "feishu"
         assert inbound.message_id == "om_1"
         assert inbound.chat_id == "oc_chat"
-        assert inbound.user_id == "ou_u"
+        # 统一身份（P2-B1）：回执 / 清理用的最小 InboundMessage 也走 uid
+        # —— 否则 reaction 收尾会按旧键找个不回同一段会话（docs/design/unified-uid.md §六）
+        assert identity.is_uid(inbound.user_id)
 
     def test_missing_sender_graceful(self):
         inbound = _ack_inbound_from_raw("om_1", "oc_chat", None)
