@@ -138,6 +138,10 @@ channel / claim / external_id / first_seen / last_seen / hits
 - 单 ID 渠道（`global`）：那一个标识同时是身份与路由，只存一条绑定
 - Web：`username(local)`；用户名可改可重名，**身份用 uid，用户名只做登录路由**
 
+`local` 级 claim 解析时必须**跳过「uid 直通」与「handle 匹配」两级**（`UIDRes.resolve(binding_only=True)`）：
+uid 与 handle 是全局命名空间，一个恰好长得像 uid 的用户名不是某个人的全局地址，
+直通等于把登录名当成身份（`web_users.uid` 与 `web/username` 绑定才是归属真源）。
+
 ---
 
 ## 七、与智能体身份的关系
@@ -159,6 +163,42 @@ channel / claim / external_id / first_seen / last_seen / hits
 3. **历史数据（暂缓）**：批量改写历史会话与记忆的归属键。归属不明的记录（群会话、智能体之间的对话）不具备「人」的语义，改写等于编造，应先分类再决定
 
 **双读期**：读路径同时接受 uid 与旧渠道键，写路径只写 uid。收敛后再移除旧键。
+
+### 8.1 Web 入口落地（P2-B2）
+
+| 位置 | 内容 |
+| --- | --- |
+| `web_users.uid` | 纯加法列（`ALTER TABLE ... NOT NULL DEFAULT ''`），存量行留空 |
+| 登录 / 首次设置口令 | 解析 uid 并写回：`identity_id` →（OpenAPI）`union_id` → `uid_res.resolve("feishu", [union_id, open_id], allow_create=True)`；拿不到飞书身份才走 `resolve("web", [("username", …)], binding_only=True)`，并 `bind("web", "username", …)` |
+| 读路径 | `User.identity_key` = `uid or identity_id`；`accounts list`、`convapi` principal 同口径（双读） |
+| 上行 | 入站 `user_id` 只写 uid；旧键（`open_id` / 用户名）放进 `identity_aliases`，只供 `SessionManager.get_or_create` 读历史会话 |
+| 失败 | 解析失败一律不挡登录（身份是加值，不是登录前置）；`identity_unresolved` 由 `UIDRes` 记账 |
+
+### 8.2 飞书入口落地（P2-B1）
+
+入口只有一处翻译：`src/shepherd/gateway/feishu_identity.py` 把 `event.sender.sender_id`
+变成一条 uid。适配器 / 会话 / 路由 / 记忆只拿结果，不各自解析（否则又是「每处一套判据」）。
+
+| 位置 | 内容 |
+| --- | --- |
+| `feishu_identity.resolve_sender()` | claims 顺序固定 `union_id → open_id → user_id`；`UIDRes.resolve("feishu", claims, allow_create=True)`；进程内复用一条解析链 + LRU 缓存（同一 sender 每条消息会被 `extract_message` / `extract_user` 各问一次） |
+| `feishu_adapter.extract_message` / `extract_user` | `user_id` = uid；`open_id` 只留在回发与 `_display_name` 缓存；旧键进 `InboundMessage.identity_aliases`（**只读**） |
+| `SessionManager.get_or_create(legacy_user_ids=…)` | 先按 uid 查绑定 / 活跃会话 / 中断会话，全落空再按旧键查；旧键命中 ⇒ 补一条 uid 绑定，旧键绑定行不动 |
+| `AgentRouter._route_shared` | DM 绑定双读：uid 命中不到时按 `identity_aliases` 再查一次（只读），否则老部署的 DM 绑定会静默降级到 `default_profile`（错路由） |
+| `run_feishu._process_message` | 身份解析一次，`user_id` 全链路用 uid（Story 焦点 / 命令分支 / 回执）；`_session_story_map` 命中不到 uid 时按旧 `open_id` 键再读 |
+| 未识别 | `user_id` 回落 `open_id`（消息照常路由、能回发），`identity_unresolved` 由 `UIDRes` 记账；解析链抛错也只 WARN 回落，绝不丢消息 |
+| 回滚开关 | `SHEPHERD_IDENTITY_LEGACY_FEISHU=1` ⇒ 旧行为（身份 = `open_id`，不铸号、不碰账本），无需改代码 |
+
+**写路径只写 uid**：`sessions.user_id` / `memories.user_id`（刻印闸门的 `user_id` 入参）/
+`session_bindings.user_id` / `user_bindings.user_id` 一律写 uid；旧键只出现在读路径。
+
+**已知边界**：群聊 @ 提及的 `mentions` 是 `open_id`（事件里没有 `union_id`），
+群内按提及选 profile 仍以 `open_id` 查绑定 —— 群成员映射本就不在「人」的语义内（§九），
+待群主体模型落地再处理。
+
+**验证**：`tests/test_feishu_identity_claims.py`（14 例：同一 `union_id` 不同 `open_id` ⇒ 同
+uid / 只有 `open_id` ⇒ `app` 级绑定 / 缺 claim ⇒ 不崩溃且进 `identity_unresolved` /
+会话键与记忆键写 uid / 旧键双读仍命中历史会话与历史路由绑定）。
 
 ---
 
