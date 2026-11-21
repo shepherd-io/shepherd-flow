@@ -350,7 +350,7 @@ def test_post_message_uses_device_key_and_client_msg_id(secrets, user, bound, mo
     assert body["message"]["seq"] == 1
     method, path, payload, token = calls[0]
     assert (method, path) == ("POST", "/api/v1/messages")
-    assert payload == {"to": PEER, "msg_type": "request", "content": "你好", "msg_id": "cmid-1"}
+    assert payload == {"to": PEER, "msg_type": "chat", "content": "你好", "msg_id": "cmid-1"}
     assert token == bound
 
 

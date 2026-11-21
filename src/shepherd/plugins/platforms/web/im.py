@@ -412,9 +412,9 @@ async def post_message(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "消息过长"}, status=413)
 
     client_msg_id = str(body.get("client_msg_id") or "").strip() or uuid.uuid4().hex
-    # 网页默认 request：chat 是「通知/闲聊」，按协议**不触发回复**（`chat` 不参与状态机），
-    # 一个要对话的窗口必须发 request（接收方纳入调度，回 feedback / deliver）。
-    msg_type = str(body.get("msg_type") or "request").strip()
+    # 网页是 IM，不是 A2A：默认 chat。人发的 chat 在适配器侧按「对话」派发
+    # （要回话），但不进 A2A 状态机；task/request/query 只留给智能体之间协作。
+    msg_type = str(body.get("msg_type") or "chat").strip()
     if msg_type not in _HUMAN_MSG_TYPES:
         return web.json_response(
             {"ok": False, "error": f"msg_type 只能是 {'/'.join(sorted(_HUMAN_MSG_TYPES))}"},
