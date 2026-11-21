@@ -1,7 +1,7 @@
 """StatusReporter — multi-platform status output layer with i18n.
 
 Provides an abstract base for emitting gateway status events with
-pluggable platform adapters (CLI, Feishu, Journald, Null) and
+pluggable platform adapters (CLI, Feishu, Flute, Journald, Null) and
 locale-aware translations.
 
 LocaleManager 已抽到 `shepherd.locales`（含 en 回退 + `locales check` 同步校验）。
@@ -13,13 +13,16 @@ Design: docs/design/ack-and-status.md
 
 from __future__ import annotations
 
+import contextvars
 import json
+import logging
 import os
 import re
 import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from ..locales import LocaleManager
@@ -27,6 +30,8 @@ from ..message_form import CONTENT_MARKDOWN
 from . import card_topic
 from .adapter_base import edit_limit_per_message, has_edit_capability
 from .delivery import MAX_MSG_LEN
+
+logger = logging.getLogger(__name__)
 
 # 审批类工具列表：状态必须提前可见（绕过节流窗口）· Approval-gated tools whose
 # status must be visible BEFORE the approval card (bypass the throttle window).
@@ -419,6 +424,110 @@ def notify_tool_group_break(kind: str = "", target: str = "") -> None:
         sink(kind, target)
     except Exception:
         pass
+
+
+# ═══════════════════════════════════════════════════════
+# 回合归属（过程面选路）· Turn origin — which channel/conversation this turn is
+# ═══════════════════════════════════════════════════════
+#
+# 为什么需要它：报告器是**进程级**的（一个网关一个实例），而工具行该去哪一路
+# **每回合不同** —— 飞书报告器能硬绑 `chat_id`，牧笛不能（牧笛的会话号每条入站
+# 都不一样，而且入站里那个 `conversation_id` 是**状态机会话号**，拿来上报进度必然
+# 404；进度要用服务端的**统一会话号** `cv_…`）。
+#
+# 所以「本回合是哪条通道、哪个会话、对端是人还是智能体」必须随**上下文**走：
+#
+#   · 飞书 / 定时 / 单测回合 ⇒ 取默认值（``platform=""``）⇒ 牧笛报告器 **no-op**
+#   · 牧笛入站 ⇒ ``run_feishu._on_flute_message`` 置位（对端 ＋ 会话 ＋ 角度）
+#
+# 🔴 **``contextvars``，不是进程级全局**：同一进程里两条通道可以并发（实测：人类
+#   回合跑 ``msg-worker`` 线程、牧笛回合跑 ``flute-poll`` 线程），进程级全局会被
+#   另一条通道覆盖 ⇒ 工具行落到别人的会话上。与 ``tools.send_message._round_*``
+#   同一处置：值随线程 / 任务传播（``run_feishu._run_async`` 的
+#   ``copy_context()`` 完成跨线程交接）。
+# 🔴 报告器实例上**不存可变状态**：它是共享单例，存了就等于把并发隔离拆掉。
+
+
+@dataclass(frozen=True)
+class TurnOrigin:
+    """本回合的入站归属（过程面选路用）· Where this turn came from.
+
+    Attributes:
+        platform: ``"flute"`` = 牧笛入站；``""`` = 判不出 / 非牧笛（默认）。
+        chat_id: 牧笛对端（发消息用的 target 形态）；会话号未知时的兜底解析入口。
+        conversation_id: **统一会话号** ``cv_…``（服务端进度接口的键）；未知 ⇒ ``""``。
+        peer_is_agent: 对端是**另一个智能体**（A2A）⇒ 过程面没有人类观众。
+    """
+
+    platform: str = ""
+    chat_id: str = ""
+    conversation_id: str = ""
+    peer_is_agent: bool = False
+
+    def has_audience(self) -> bool:
+        """这一路**有没有人**看得见过程面 · Is there a human on this turn?
+
+        三个条件同时成立才算「有观众」：① 牧笛通道 ② 拿得到会话（会话号或对端，
+        交给适配器解析 —— 本层**不发明会话**）③ 对端不是智能体。
+        """
+        if self.platform != "flute":
+            return False
+        if self.peer_is_agent:
+            return False
+        return bool(self.conversation_id or self.chat_id)
+
+
+_NO_TURN = TurnOrigin()
+
+#: 本回合的入站归属（唯一置位者 = 牧笛入站的回合边界，见模块注释）。
+_turn_origin: contextvars.ContextVar[TurnOrigin] = contextvars.ContextVar(
+    "shepherd_status_turn_origin", default=_NO_TURN
+)
+
+
+def note_turn_origin(
+    platform: str,
+    *,
+    chat_id: str = "",
+    conversation_id: str = "",
+    peer_is_agent: bool = False,
+) -> Any:
+    """置位**本回合**的入站归属，返回要交还 :func:`clear_turn_origin` 的 token.
+
+    位置 = 回合开始（入站回调里、把活交给执行线程**之前**）。每个回合重新置位
+    ⇒ 上一轮崩在半路留下的归属绝不会被本轮当成自己的。
+    """
+    return _turn_origin.set(
+        TurnOrigin(
+            platform=str(platform or ""),
+            chat_id=str(chat_id or ""),
+            conversation_id=str(conversation_id or ""),
+            peer_is_agent=bool(peer_is_agent),
+        )
+    )
+
+
+def clear_turn_origin(token: Any) -> None:
+    """清掉本回合的入站归属（回合结束，``token`` = :func:`note_turn_origin` 的返回）.
+
+    传 ``None`` / 无效 token ⇒ 静默忽略（旁路清理失败不该炸回合）。
+    """
+    if token is None:
+        return
+    try:
+        _turn_origin.reset(token)
+    except (ValueError, RuntimeError):
+        # token 已被别的上下文 reset 过（或跨上下文交还）⇒ 终态已是「无归属」
+        pass
+
+
+def current_turn_origin() -> TurnOrigin:
+    """本回合的入站归属（判不出来 ⇒ 空归属，``has_audience()`` 为 False）。
+
+    🔴 读到的是**本线程 / 本任务**上下文的那个值 —— 并发的另一条通道不会把自己的
+    会话写进这里（与 ``tools.send_message.round_conversation()`` 同一条纪律）。
+    """
+    return _turn_origin.get()
 
 
 # ═══════════════════════════════════════════════════════
@@ -995,10 +1104,12 @@ class StatusReporter(ABC):
         """Create a platform-appropriate StatusReporter.
 
         Args:
-            platform: ``'cli'`` | ``'feishu'`` | ``'journald'`` | ``'null'``
+            platform: ``'cli'`` | ``'feishu'`` | ``'flute'`` | ``'journald'`` | ``'null'``
             locale: ``'en'`` or ``'zh'``.
-            adapter: Required for ``'feishu'`` — the FeishuAdapter instance.
+            adapter: Required for ``'feishu'`` / ``'flute'`` — the platform
+                adapter instance (``flute`` 需它声明 ``report_tool_progress``).
             chat_id: Required for ``'feishu'`` — the target chat ID.
+                （``'flute'`` 不收：牧笛的目标会话**每回合不同**，来自回合上下文。）
             throttle_sec: Throttle window in seconds (feishu only).
             enabled: If False, the reporter is silent.
             stream: Output stream (cli/journald only).
@@ -1010,6 +1121,10 @@ class StatusReporter(ABC):
             return CLIStatusReporter(locale=locale, enabled=enabled, stream=stream or sys.stderr)
         elif platform == "feishu":
             return FeishuStatusReporter(locale=locale, adapter=adapter, chat_id=chat_id, throttle_sec=throttle_sec)
+        elif platform == "flute":
+            # 牧笛：目标会话**不在这里定**（每回合不同）—— 归 回合上下文
+            # （``note_turn_origin`` / ``current_turn_origin``）决定。
+            return FluteStatusReporter(locale=locale, adapter=adapter)
         elif platform == "journald":
             return JournaldStatusReporter(locale=locale, enabled=enabled, stream=stream or sys.stderr)
         elif platform == "null":
@@ -1583,6 +1698,266 @@ class FeishuStatusReporter(StatusReporter):
         # 工具进度 ⇒ **通道协议**的文本形态（平台决定渲染；不再直调
         # ``send_message_sync`` 原语 —— 用户原则 2026-09-25：出站途径必须统一）
         self._send_line(message)
+
+
+# ═══════════════════════════════════════════════════════
+# FluteStatusReporter
+# ═══════════════════════════════════════════════════════
+
+#: 一条工具进度行的上报超时（秒）。牧笛服务端在本机（POST localhost）⇒ 正常在
+#: 几毫秒内返回；取 2s 是「正常延迟的几十倍」，同时把「服务端挂了」的代价钉死在
+#: 每行 2s（进度是旁路：一行写不进去，丢掉比拖慢回合划算）。适配器自己的 HTTP
+#: 超时是 5s —— 这里是**外层上限**，不是替它重设。
+_FLUTE_PROGRESS_TIMEOUT = 2.0
+
+
+def _run_awaitable_sync(factory: Callable[[], Any], *, timeout: float) -> Any:
+    """同步上下文跑一个协程（独立线程 ＋ 自建事件循环）· Run a coroutine synchronously.
+
+    与 ``PlatformAdapter.send_text_sync`` 同一实现策略（进程内已有先例）：状态上报
+    发生在**同步上下文**（工具执行线程），而适配器的过程通道是 ``async``。
+    传的是**构造函数**而不是协程对象 —— 线程没起来 / 提前放弃时不会留下「从未
+    await 的协程」（那会在 GC 时抛 RuntimeWarning，把一条旁路的失败变成别人的噪音）。
+
+    🔴 ``shutdown(wait=False)`` 是**这条超时能成立的前提**：用 ``with`` 退出会走
+    ``shutdown(wait=True)`` ⇒ 超时抛出后仍在原地等那个线程跑完（适配器自己的
+    HTTP 超时也是 5s，两段还会叠加）—— 那就不是「超时」而是「等两遍」。
+    放弃之后线程自行收尾（内部仍有 5s 上限），调用方立刻返回。
+    """
+    import asyncio
+    import concurrent.futures
+
+    def _run() -> Any:
+        return asyncio.run(factory())
+
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="flute-progress"
+    )
+    try:
+        return pool.submit(_run).result(timeout=timeout)
+    finally:
+        # 不等待：超时后调用方（工具执行线程 / 回合）必须立刻拿到控制权
+        pool.shutdown(wait=False)
+
+
+class FluteStatusReporter(StatusReporter):
+    """牧笛过程面 —— 工具行上报到**事件账本**，一条事件一行，不占消息面。
+
+    与飞书的分工由**平台能力**决定，不是偏好差异：
+
+    - 牧笛**没有可编辑消息** ⇒ 不做工具组（``break_tool_group`` 保持基类 no-op）：
+      一条事件一行；「同一次调用恒一行」由下面的 ``tool_done`` 承担。
+    - 牧笛会话**每回合不同** ⇒ 目标**不写死在实例上**（飞书硬绑 ``chat_id``），
+      而是读回合上下文 :func:`current_turn_origin`（入站时置位，随
+      ``copy_context()`` 跨线程交接）。
+    - 取不到回合归属 ⇒ **no-op**（宁可少一行，也不猜会话 —— 与 Hermes 侧同一口径）。
+    - 对端是**智能体**（A2A）⇒ **no-op**（服务端 204 已兜底，这里再做一层是防
+      「将来换服务端实现」；A2A 没有人类观众，过程面不该往对端灌）。
+    - 上报失败**静默** —— 过程面是旁路，绝不拖累回合。
+
+    Args:
+        locale: Language code.
+        adapter: 牧笛适配器（须声明 ``report_tool_progress``；没声明 ⇒ 全程静默）。
+    """
+
+    def __init__(self, locale: str = "en", *, adapter: Any = None):
+        super().__init__(locale=locale)
+        self.adapter = adapter
+
+    # ── 选路 · Turn selection ─────────────────────
+
+    def owns_turn(self) -> bool:
+        """本回合的过程面**归牧笛**吗 · Does this turn's process lane belong to Flute?
+
+        判据全在回合上下文里（实例上不存可变状态 ⇒ 并发两条通道互不串号）。
+        供分流层（:func:`route_tool_lines_to`）在**调用之前**先问一句：否则飞书
+        报告器的 ``tool_called`` 会先把这条行处理掉（它有自己的框架事件规则）。
+        """
+        return current_turn_origin().has_audience()
+
+    # ── 过程面出口 · Process-lane egress ──────────
+
+    def emit(self, level: str, message: str, **kwargs: Any) -> None:
+        """只认 ``tool`` 这一层 · Only the tool lane exists on Flute.
+
+        其它层（``error`` / ``gateway`` / ``memory`` …）在牧笛通道**没有对应形态**：
+        牧笛的过程面只有「工具进度事件」一条，硬塞会把状态行伪装成工具行。
+        """
+        if level != "tool":
+            return
+        self._report(
+            str(message or ""),
+            tool=str(kwargs.get("tool") or ""),
+            state=str(kwargs.get("state") or "running"),
+        )
+
+    def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False) -> None:
+        """工具开始 —— 行**复用基类构造**（同一对渲染函数 ＋ 同一套文案）.
+
+        与基类唯一的差别：把**工具真名**一并交给上报 —— 适配器的过程通道本来就
+        优先用结构化工具名（「网关知道真名，别拿正则猜」），标签是中文、
+        ledger 里的 ``tool`` 该是英文真名。
+        """
+        if force:
+            line = self.locales.t(
+                "tool.called_approval",
+                label=self._tool_label(tool_name, args, plain=True),
+                arg=self._arg_preview(tool_name, args),
+            )
+        else:
+            line = self.locales.t(
+                "tool.called",
+                label=self._tool_label(tool_name, args),
+                arg=self._arg_preview(tool_name, args),
+            )
+        self._report(line, tool=tool_name)
+
+    def tool_done(
+        self,
+        tool_name: str,
+        args: dict | None = None,
+        *,
+        elapsed_ms: float = 0,
+        result: str = "",
+        force: bool = False,
+    ) -> None:
+        """完成行分层 —— **非 ``force`` 不发**（与飞书方案 B 同一条纪律）.
+
+        ``tool_called`` 已经报过那一条 ⇒ 同一次调用**恒 1 行**（否则「一行变两行」）。
+        ``force=True``（审批类工具）照发：**状态先于授权卡可见**不可失。
+        """
+        if not force:
+            return
+        line = self.locales.t(
+            "tool.done",
+            label=self._tool_label(tool_name, args, plain=True),
+            arg=self._arg_preview(tool_name, args),
+            result=self._result_preview(tool_name, result),
+        )
+        self._report(line, tool=tool_name, state="ok")
+
+    # ── 上报 · Report ────────────────────────────
+
+    def _report(self, line: str, *, tool: str = "", state: str = "running") -> None:
+        """一条过程行 ⇒ ``adapter.report_tool_progress``（失败静默）.
+
+        会话解析**归适配器**（``thread_id`` 优先：统一会话号 ``cv_…``；否则它按
+        ``chat_id`` 查自己的表）—— 本层只递**它知道的事实**，不发明会话。
+        """
+        text = str(line or "").strip()
+        if not text:
+            return
+        turn = current_turn_origin()
+        if not turn.has_audience():
+            return
+        report = getattr(self.adapter, "report_tool_progress", None)
+        if not callable(report):
+            # 适配器没声明这个过程通道（旧部署 / 别的平台）⇒ 静默：
+            # 过程面**没有回落面**，回落成消息就等于把过程漏进对话。
+            return
+        try:
+            _run_awaitable_sync(
+                lambda: report(
+                    text,
+                    chat_id=turn.chat_id,
+                    thread_id=turn.conversation_id,
+                    tool=tool,
+                    state=state,
+                ),
+                timeout=_FLUTE_PROGRESS_TIMEOUT,
+            )
+        except Exception:  # noqa: BLE001 - 旁路：丢一行进度无所谓，绝不拖累回合
+            logger.debug(
+                "[flute] 工具进度上报失败（已静默）line=%r", text[:80], exc_info=True
+            )
+
+
+def route_tool_lines_to(reporter: StatusReporter, side: Optional[StatusReporter]) -> None:
+    """把报告器的**工具行**按回合分流到牧笛（其余逐字走原报告器）· Route tool lines.
+
+    形态与 ``run_feishu._tracked_emit`` 同一处置（**换的是实例上的 ``emit``**）：
+
+    - 不新增投递点：工具行仍然只从报告器出口出去，只是**出口前先问一句归谁**；
+    - **不改** ``FeishuStatusReporter`` —— 飞书回合调到的还是原来那个 emit
+      （含 ``_tracked_emit`` 的活动时间戳刷新，行为逐字不变）；
+    - 牧笛回合 ⇒ 交给 ``side``（它自己再判一次归属，取不到会话就 no-op）。
+
+    摘除 = 再调一次并传 ``None``（见下），或把原来的 emit 换回去 —— 摘掉只是
+    「牧笛看不到过程行」，飞书与回合本身不受影响。
+
+    Args:
+        reporter: 进程级报告器（**原地换 emit ＋ tool_called ＋ tool_done**）。
+        side: 牧笛报告器（须有 ``owns_turn()`` —— 即 :class:`FluteStatusReporter`）；
+            ``None`` ⇒ 恢复接线前的实现（摘除用）。
+    """
+    base_emit = getattr(reporter, "_pre_flute_emit", None) or reporter.emit
+    base_called = getattr(reporter, "_pre_flute_tool_called", None) or reporter.tool_called
+    base_done = getattr(reporter, "_pre_flute_tool_done", None) or reporter.tool_done
+    if side is None:
+        reporter.emit = base_emit  # type: ignore[method-assign]
+        reporter.tool_called = base_called  # type: ignore[method-assign]
+        reporter.tool_done = base_done  # type: ignore[method-assign]
+        return
+
+    # 「这一路归牧笛吗」的判据在牧笛报告器上（它读回合上下文）；取不到就当没有
+    owns_turn = getattr(side, "owns_turn", None)
+
+    def _owns() -> bool:
+        return bool(callable(owns_turn) and owns_turn())
+
+    def _tools_visible() -> bool:
+        # `/tools off` 只置**报告器实例**上的 ``show_tools``（run_feishu 的命令分支）
+        # ⇒ 分流必须吃同一个开关：否则牧笛回合会绕过全局「工具进度关闭」
+        # （§2.8.2 ⑥「工具进度开关关闭 ⇒ 工具行零输出」是一条全局边界）。
+        return bool(getattr(reporter, "show_tools", True))
+
+    def _emit(level: str, message: str, **kwargs: Any) -> Any:
+        if level == "tool" and _owns() and _tools_visible():
+            side.emit(level, message, **kwargs)
+            return None
+        return base_emit(level, message, **kwargs)
+
+    def _tool_called(
+        tool_name: str, args: dict | None = None, *, force: bool = False
+    ) -> Any:
+        # 🔴 在 **tool_called 这一层**截，而不是等 emit：只有这里拿得到**工具真名**。
+        #    适配器的过程通道优先用结构化工具名（别让它从中文标签里正则猜）。
+        if _owns() and _tools_visible():
+            side.tool_called(tool_name, args, force=force)
+            return None
+        return base_called(tool_name, args, force=force)
+
+    def _tool_done(
+        tool_name: str,
+        args: dict | None = None,
+        *,
+        elapsed_ms: float = 0,
+        result: str = "",
+        force: bool = False,
+    ) -> Any:
+        # 完成行同理**整条**交给 ``side``：非 ``force`` 静默（方案 B，同一次调用恒
+        # 一行）；``force``（审批类）出 ✅ 行 —— 交给 ``side.tool_done`` 才拿得到
+        # ``state="ok"`` 与**工具真名**（基类只有 ``emit`` 一个出口，两者都会丢：
+        # ✅ 行会被标成 running，`tool` 只能从中文标签里猜）。
+        # 框架事件工具的完成事件（飞书侧 ``framework_tool_event``）本来就是**飞书
+        # 会话**的通道；牧笛回合的报告器 chat 是牧笛对端，那条路径打不到任何人 ⇒
+        # 不截它只是在替一个必然失败的发送做组装。
+        if _owns() and _tools_visible():
+            side.tool_done(
+                tool_name, args, elapsed_ms=elapsed_ms, result=result, force=force
+            )
+            return None
+        return base_done(
+            tool_name, args, elapsed_ms=elapsed_ms, result=result, force=force
+        )
+
+    # 记住接线前的实现 ⇒ 重复接线 / 摘除都不会把包装层叠起来
+    reporter._pre_flute_emit = base_emit  # type: ignore[attr-defined]
+    reporter._pre_flute_tool_called = base_called  # type: ignore[attr-defined]
+    reporter._pre_flute_tool_done = base_done  # type: ignore[attr-defined]
+    reporter.emit = _emit  # type: ignore[method-assign]
+    reporter.tool_called = _tool_called  # type: ignore[method-assign]
+    reporter.tool_done = _tool_done  # type: ignore[method-assign]
 
 
 # ═══════════════════════════════════════════════════════

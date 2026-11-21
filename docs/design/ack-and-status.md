@@ -317,6 +317,36 @@ A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适�
 规范对端」另记一份 `unified_conv_id`，取不到就**跳过上报**（宁可没有进度，
 也不猜一个会话）。两种形状都认（`cv_` 与历史 `conv-`）。
 
+### 2.11 牧笛报告器：工具行按**回合**分流（`FluteStatusReporter`）
+
+§2.10 只解决了「投递层不把过程当消息发」，还有一个洞：**网关的报告器是进程级的**，
+飞书报告器硬绑 `chat_id`，牧笛的会话却**每回合不同** ⇒ 牧笛发起的回合，工具行一路
+都没有（或者全落到飞书那条会话上）。
+
+**做法（最小侵入，不改编排层）**：
+
+- **回合归属进上下文**（`status.note_turn_origin` / `current_turn_origin`，
+  `contextvars`）：牧笛入站回调在回合开始写入「平台 ＋ 对端 ＋ **统一会话号** ＋
+  角度（对端是不是智能体）」，回合末 `clear_turn_origin` 清掉。走 `contextvars`
+  而不是进程级全局 —— 同一进程里两条通道可以并发，全局会被另一条覆盖（与
+  `tools.send_message` 的回合上下文同一处置，值随 `_run_async` 的
+  `copy_context()` 跨线程交接）。
+- **分流层只换出口**（`status.route_tool_lines_to`）：工具行仍只从报告器出去，
+  出口前先问一句「这一路归谁」—— 牧笛回合交给 `FluteStatusReporter`，其余回合
+  逐字走原报告器。**`FeishuStatusReporter` 一个字不改**（飞书回合行为逐字不变）。
+- **一行一事件**：牧笛没有可编辑消息 ⇒ **不做工具组**（`break_tool_group` 保持基类
+  no-op），一条事件一行；`tool_called` 报一行、非 `force` 的 `tool_done` **不发**
+  （与 §2.8.2 方案 B 同一条纪律：同一次调用恒 1 行），`force=True`（审批类）照发。
+- **行构造复用基类**（`_tool_label` / `_arg_preview` / `_result_preview`）——
+  标签逻辑不复制，两个平台的行必须长得一样。
+- **不猜会话**：回合上下文取不到会话 ⇒ no-op；会话解析交给适配器（`thread_id`
+  优先，否则按 `chat_id` 查它自己的表）。
+- **A2A 零上报**：对端是另一个智能体 ⇒ no-op（服务端 `204` 已兜底，这里再做一层是
+  防「将来换服务端实现」）。
+- **失败静默 ＋ 有界**：上报异常只留 debug；每行外层 2s 上限（`shutdown(wait=False)`，
+  否则 `with ThreadPoolExecutor` 退出时会等线程跑完 —— 超时形同虚设，一行能把回合
+  拖两遍适配器自身的 5s）。
+
 ---
 
 ## 三、关键决策与理由
@@ -336,6 +366,7 @@ A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适�
 | 编辑失败降级为逐条发 | 宁可条数回到逐条，也不静默丢内容 |
 | 工具行必须显示判别性参数（§2.8.3） | 完成行不发、结果预览已舍弃 ⇒ **调用行是人类唯一的判断依据**；两次不同的调用若产生同一行文字，人类就无从判断它在做什么 |
 | 过程面交给适配器（§2.10） | 适配器声明 `report_tool_progress` ⇒ 进度只进事件账本：不写消息表、不推 seq、A2A 对端收不到；没有该能力的平台旧行为逐字不变 |
+| 工具行按**回合**分流，报告器实例上不存可变状态（§2.11） | 报告器是进程级的、牧笛会话每回合不同；归属放 `contextvars` 才能让并发的两条通道各报各的（实例上存字段 = 并发即串号）。分流只换出口、不新增投递点 ⇒ 飞书回合逐字不变 |
 
 ---
 
@@ -352,6 +383,10 @@ A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适�
 - `src/shepherd/plugins/platforms/flute/adapter.py` — 牧笛适配器上报实现
   （`report_tool_progress` / `_progress_conversation_id` / `_split_progress_line`）
 - `src/shepherd/flute_target.py` — 会话号形状（`cv_` 与历史 `conv-` 都认）
+- `src/shepherd/gateway/status.py` — **`FluteStatusReporter`（§2.11）＋ 回合归属
+  （`TurnOrigin` / `note_turn_origin` / `current_turn_origin`）＋ 工具行分流
+  （`route_tool_lines_to`）**；接线点在牧笛入站块（`run_feishu._on_flute_message`
+  置位、模块级 `route_tool_lines_to(reporter, …)`）
 
 ---
 
@@ -374,6 +409,10 @@ python3 -m pytest tests/test_status_reporter.py -q
 
 # 过程面出口（§2.10）：投递层路由 ＋ 适配器上报 ＋ 会话号形状
 python3 -m pytest tests/test_flute_tool_progress.py -q
+
+# 牧笛报告器（§2.11）：一行一事件 / 完成行分层 / 不猜会话 / A2A 零上报 /
+#   并发不串台 / 失败静默且有界 / 飞书分流回归与摘除 / 接线源码守门
+python3 -m pytest tests/test_flute_status_reporter.py -q
 ```
 
 ---

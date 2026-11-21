@@ -205,15 +205,22 @@ def _flute_handler_namespace(deliver_results, process_results):
     tree = ast.parse(RUN_FEISHU.read_text(encoding="utf-8"))
     # 收尾单一写者（投递归属 §3.1/§3.2）：`_on_flute_message` 在**回合开始**调
     # `flute_closure.begin_round()`、在**回合边界**调 `_finalize_flute_round(...)`。
-    # 第三个函数是真函数体 —— 一并取出来跑（本组用例的靶子是回话日志，但它与
-    # 回合边界在同一段处理里，取真身才能证明「日志是在真流程里产出的」）。
-    wanted = {"_flute_reply_disposition", "_on_flute_message", "_finalize_flute_round"}
+    #    第三个函数是真函数体 —— 一并取出来跑（本组用例的靶子是回话日志，但它与
+    #    回合边界在同一段处理里，取真身才能证明「日志是在真流程里产出的」）。
+    #    第四个 `_flute_origin_is_agent` 同理：回合开始用它判「对端是不是智能体」
+    #    （A2A 角度 ⇒ 过程面不上报），从回调里摘出来取真身，行为与线上逐字一致。
+    wanted = {
+        "_flute_reply_disposition",
+        "_on_flute_message",
+        "_finalize_flute_round",
+        "_flute_origin_is_agent",
+    }
     nodes = [
         n
         for n in ast.walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted
     ]
-    assert len(nodes) == 3, "牧笛处理函数在 run_feishu.py 里不见了（删掉 ≠ 修好）"
+    assert len(nodes) == 4, "牧笛处理函数在 run_feishu.py 里不见了（删掉 ≠ 修好）"
 
     seen_raw: list[dict] = []
     seen_deliver: list[dict] = []
@@ -223,6 +230,11 @@ def _flute_handler_namespace(deliver_results, process_results):
     # 也是真身（声明为空 ⇒ 它一条都不写，不会给本组用例多造投递调用）。
     from shepherd import flute_closure
 
+    # 过程面归属（工具行分流）：`_on_flute_message` 在回合开始 `note_turn_origin(...)`、
+    # 回合末 `clear_turn_origin(...)` —— 用**真函数**（只动 contextvars，无进程级副作用；
+    # 替身反而会掩盖「置位/清理没成对」这类接线错误）。
+    from shepherd.gateway.status import clear_turn_origin, note_turn_origin
+
     ns: dict = {
         "time": time,
         "json": json,
@@ -231,6 +243,9 @@ def _flute_handler_namespace(deliver_results, process_results):
         "_profile_config": {"runtime": {"gateway_timeout": 300}},
         "_last_activity": 0.0,
         "flute_closure": flute_closure,
+        # 过程面归属：回合上下文（contextvars）置位 / 清理 —— 真函数，见上。
+        "note_turn_origin": note_turn_origin,
+        "clear_turn_origin": clear_turn_origin,
     }
 
     class _Gateway:

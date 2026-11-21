@@ -111,6 +111,7 @@ from shepherd.gateway.core import (
     END_REASON_STORY_SWITCH,
 )
 from shepherd.gateway.status import StatusReporter
+from shepherd.gateway.status import clear_turn_origin, note_turn_origin, route_tool_lines_to
 from shepherd.gateway.commands import render_help as _render_help
 from shepherd.gateway.status import set_framework_event_sink
 from shepherd.gateway.status import notify_tool_group_break, set_tool_group_break_sink
@@ -4868,6 +4869,19 @@ def _flute_reply_disposition(
     return False, ""
 
 
+def _flute_origin_is_agent(origin: str) -> bool:
+    """``origin`` 是否指向**另一个智能体**（A2A 角度）· Is the peer an agent?
+
+    判据与 :func:`_flute_reply_disposition` ① **同一个轴**（`origin` 前缀），但那个
+    判据函数因测试要 AST 单独提取而**必须自含**（它的 ① 分支仍写字面量）；
+    本函数给**其它读方**用 —— 目前是状态层的「过程面归属」（工具行要不要上报）：
+    A2A 没有人类观众，过程面不上报。
+
+    归属未知（空串 / 其它前缀）⇒ ``False``（**不发明角度**，与判据函数同一条纪律）。
+    """
+    return str(origin or "").startswith("flute:")
+
+
 async def _finalize_flute_round(flute_adapter, inbound_msg) -> None:
     """牧笛回合边界：把本轮声明的收尾**写出一次**（收尾单一写者）· Round boundary.
 
@@ -4951,6 +4965,19 @@ if _flute_enabled:
     _flute_endpoint = flute_adapter.endpoint
     _flute_channels = flute_adapter.channels
 
+    # ── 牧笛工具行 · 过程面接线（工具行按**回合平台**分流）─────────────────
+    # 进程级报告器仍是**同一个实例、同一个对象**（飞书逐字不变）：只在**牧笛回合**
+    # 把 `level=="tool"` 的行交给牧笛报告器 —— 上报事件账本（人看得到、A2A 对端
+    # 收不到、不占 seq、不产生消息）；其余回合、其余 level 逐字走原路
+    # （含 `_tracked_emit` 的活动时间戳刷新）。
+    # 判定依据是**回合上下文**（本文件 `_on_flute_message` 置位），不是「最后一条
+    # 入站」—— 两条通道并发时后者会串号。
+    # 摘除：`route_tool_lines_to(reporter, None)` ⇒ 牧笛看不到过程行，飞书不变。
+    route_tool_lines_to(
+        reporter,
+        StatusReporter.create(platform="flute", locale="zh", adapter=flute_adapter),
+    )
+
     async def _on_flute_message(inbound_msg):
         """Process inbound flute message through gateway pipeline."""
         global _last_activity
@@ -4974,6 +5001,8 @@ if _flute_enabled:
         if _story_id:
             _content = f"[story_id: {_story_id}] {_content}"
 
+        # 回合归属的清理凭据（置位在 try 内；异常早退时保持 None ⇒ 清理静默）
+        _turn_token = None
         try:
             # 🔴 回合开始（投递归属 · 声明制）：清掉**回合级**状态 —— 上一轮崩在半路
             #    时留下的声明绝不能被本轮当成自己的（那是「张冠李戴地替上一轮写收尾」）。
@@ -4984,6 +5013,22 @@ if _flute_enabled:
             flute_closure.begin_round(
                 peer=str(inbound_msg.user_id or ""),
                 conversation_id=str(_flute_inbound.get("conversation_id") or ""),
+            )
+            # 🔴 过程面归属（工具行去哪一路）：本回合是**牧笛**回合 ⇒ 置位
+            #    「平台 ＋ 对端 ＋ 统一会话号 ＋ 角度」。工具行由状态层在**执行线程**
+            #    里产出，值随 `_run_async` 的 `contextvars.copy_context()` 交接过去
+            #    （与本函数上面的 `begin_round` 同一处置，回合末在 `finally` 清掉）。
+            #    · 会话号取 **`unified_conv_id`**（服务端统一模型 `cv_…`）—— 入站里
+            #      那个 `conversation_id` 是**状态机会话号**，拿它上报进度必然 404；
+            #      取不到就交给适配器按对端（`chat_id`）查自己的表 —— 本层**不猜会话**。
+            #    · 角度：对端是另一个**智能体**（A2A）⇒ 过程面没有人类观众，不上报
+            #      （判据 `_flute_origin_is_agent` 与 `_flute_reply_disposition` ①
+            #      同一个轴 —— 那边判「回投」，这边判「过程面」）。
+            _turn_token = note_turn_origin(
+                "flute",
+                chat_id=str(inbound_msg.user_id or ""),
+                conversation_id=str(_flute_inbound.get("unified_conv_id") or ""),
+                peer_is_agent=_flute_origin_is_agent(_flute_inbound.get("origin") or ""),
             )
             # Build raw payload that gateway can process
             raw_flute = {
@@ -5101,6 +5146,11 @@ if _flute_enabled:
             print(f"[flute] Gateway error: {e}", flush=True)
             import traceback
             traceback.print_exc()
+        finally:
+            # 回合末清掉过程面归属：回合之外产生的状态行（心跳 / 收尾 / 别的通道）
+            # 不该被当成这一路会话的 —— 与本函数的 `begin_round`／`finalize_round`
+            # 同一生命周期（成对置位、成对清空）。清理本身失败不炸回合。
+            clear_turn_origin(_turn_token)
 
     flute_adapter.on_message(_on_flute_message)
     # 牧笛就绪信号：服务端 `connected` 首帧（握手完成）—— 计入启动就绪播报。
