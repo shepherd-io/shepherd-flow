@@ -30,8 +30,10 @@ from .auth import (
     FAIL_LIMIT,
     SESSION_TTL,
     AuthStore,
+    User,
     load_flute_token,
 )
+from .identity_link import ensure_uid
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -461,6 +463,24 @@ async def _login_page(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(request.app["ui_dir"] / "login.html")
 
 
+async def _link_identity(store: AuthStore, user: Any) -> str:
+    """登录时补齐内核 uid（幂等）· Attach the account to its kernel uid.
+
+    用户名只做登录路由；身份由内核铸币（``docs/design/unified-uid.md`` §六）。
+    **任何失败都不挡登录**：:func:`ensure_uid` 内部已吞掉异常并返回空串，
+    这里再包一层是防止「写 uid」以外的意外（例如账户行读失败）。
+    """
+    if user is None:
+        return ""
+    try:
+        uid = await ensure_uid(store, getattr(user, "username", "") or "")
+    except Exception:  # noqa: BLE001 - 身份解析失败不许把登录挡在门外
+        return ""
+    if uid:
+        user.uid = uid
+    return uid
+
+
 async def _login_post(request: web.Request) -> web.Response:
     store: AuthStore = request.app["store"]
     ip = _client_ip(request)
@@ -487,6 +507,8 @@ async def _login_post(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "用户名或口令不对"}, status=401)
 
     store.clear_fails(ip)
+    # 身份：把网页账号接到内核 uid（失败不挡登录；uid 随 user.as_dict() 回给壳）
+    await _link_identity(store, user)
     token = store.new_session(
         user.id, ip, request.headers.get("User-Agent", "")
     )
@@ -536,10 +558,20 @@ async def _setup_post(request: web.Request) -> web.Response:
     if row is None:
         return web.json_response({"ok": False, "error": "账户不可用"}, status=403)
 
+    user = User(
+        id=int(row["id"]),
+        username=username,
+        flute_agent=row["flute_agent"] or "",
+        identity_id=row["identity_id"] or "",
+        uid=row["uid"] or "",
+    )
+    # 首次使用就是「第一次拿到账户」的时刻：补齐内核 uid（失败不挡登录）
+    await _link_identity(store, user)
+
     token = store.new_session(int(row["id"]), ip, request.headers.get("User-Agent", ""))
     csrf = _secrets.token_urlsafe(24)
     resp = web.json_response(
-        {"ok": True, "user": {"id": int(row["id"]), "username": username, "flute_agent": row["flute_agent"]}},
+        {"ok": True, "user": user.as_dict()},
         dumps=lambda o: json.dumps(o, ensure_ascii=False),
     )
     _set_session_cookies(resp, token, csrf, _is_secure(request))
@@ -651,11 +683,27 @@ def _latest_web_session_id(user: str) -> str:
         return ""
 
 
-def _canonical_user(user: Any) -> str:
-    """这个人在内核里的身份：绑了别的通道就用那个 id（会话/记忆都按它走）。"""
+def _identity_keys(user: Any) -> list[str]:
+    """这个人在内核里的身份键，强 → 弱：``uid`` → ``identity_id`` → ``username``。
+
+    写路径只写第一个（uid）；后面的旧键**只用于读**历史会话（双读期）。用户名
+    是 ``local`` 登录路由，不是身份 —— 排最后，仅作「还没解析出 uid 的老账户」
+    的兜底（``docs/design/unified-uid.md`` §八）。
+    """
     if user is None:
-        return ""
-    return getattr(user, "identity_id", "") or getattr(user, "username", "")
+        return []
+    keys: list[str] = []
+    for field in ("uid", "identity_id", "username"):
+        value = str(getattr(user, field, "") or "")
+        if value and value not in keys:
+            keys.append(value)
+    return keys
+
+
+def _canonical_user(user: Any) -> str:
+    """这个人在内核里的身份：uid 优先，为空才回落旧键（双读）。"""
+    keys = _identity_keys(user)
+    return keys[0] if keys else ""
 
 
 INJECTED_PREFIXES = ("【系统上下文", "【框架注入", "[框架注入", "[系统上下文")
@@ -667,26 +715,49 @@ def _is_injected(text: str) -> bool:
 
 
 async def _agent_history(
-    gateway: Any, user: str, chat_id: str, limit: int = 80, store: Any = None
+    gateway: Any,
+    user: str,
+    chat_id: str,
+    limit: int = 80,
+    store: Any = None,
+    legacy_users: tuple[str, ...] = (),
 ) -> list[dict]:
-    """取这个会话的历史消息（user/assistant，按时间正序）。"""
+    """取这个会话的历史消息（user/assistant，按时间正序）。
+
+    双读期：``user`` 是内核 uid，历史会话却可能还挂在旧键（飞书 ``open_id`` /
+    用户名）下 —— 按 uid 查不到时**逐级回落旧键**（读旧、写新，设计 §八）。
+    """
     if gateway is None:
         return []
     tab = chat_id[4:] if chat_id.startswith("web:") else chat_id
+    read_keys = [k for k in (user, *legacy_users) if k]
     # 绑定过的身份 → 会话由内核的 session_bindings 说了算（跨通道唯一真源）
     sid = ""
     try:
-        sid = gateway.session_manager.bound_session(user) or ""
+        for key in read_keys:
+            sid = gateway.session_manager.bound_session(key) or ""
+            if sid:
+                break
     except Exception:  # noqa: BLE001
         sid = ""
     if not sid and store:
-        sid = store.get_session_map(user, tab)
+        for key in read_keys:
+            sid = store.get_session_map(key, tab) or ""
+            if sid:
+                break
     if not sid:
         try:
-            sid = gateway.session_manager.current_session_id(user, chat_id) or ""
+            for key in read_keys:
+                sid = gateway.session_manager.current_session_id(key, chat_id) or ""
+                if sid:
+                    break
         except Exception:  # noqa: BLE001 - 冷缓存/接口变化都不该让页面白屏
             sid = ""
-    latest = _latest_web_session_id(user)
+    latest = ""
+    for key in read_keys:
+        latest = _latest_web_session_id(key)
+        if latest:
+            break
     candidates = [x for x in (sid, latest) if x]
     seen: list[str] = []
     for cand in candidates:
@@ -723,8 +794,14 @@ async def _history(request: web.Request) -> web.Response:
     user = request.get("user")
     tab = request.query.get("tab", "").strip() or "shepherd"
     limit = min(int(request.query.get("limit", "80")), 300)
+    keys = _identity_keys(user)
     msgs = await _agent_history(
-        gateway, _canonical_user(user), f"web:{tab}", limit, request.app.get("store")
+        gateway,
+        keys[0] if keys else "",
+        f"web:{tab}",
+        limit,
+        request.app.get("store"),
+        legacy_users=tuple(keys[1:]),
     )
     return web.json_response(
         {"ok": True, "tab": tab, "messages": msgs},
@@ -749,11 +826,16 @@ async def _api_tabs(request: web.Request) -> web.Response:
     # 列表里显示「最后一条消息」——像飞书那样
     gateway = request.app["gateway"]
     user = request.get("user")
+    keys = _identity_keys(user)
     for t in tabs:
         if t.get("kind") == "agent":
             msgs = await _agent_history(
-                gateway, _canonical_user(user), f"web:{t['id']}", 2,
+                gateway,
+                keys[0] if keys else "",
+                f"web:{t['id']}",
+                2,
                 request.app.get("store"),
+                legacy_users=tuple(keys[1:]),
             )
             if msgs:
                 t["last"] = str(msgs[-1].get("content") or "")[:100]
@@ -901,6 +983,24 @@ async def _write_frame(resp: web.StreamResponse, frame: dict) -> None:
     await resp.write(f"data: {payload}\n\n".encode())
 
 
+def _say_payload(user: Any, text: str, session: str, tab: str) -> dict:
+    """上行入站的 raw（身份 = uid，旧键只作双读别名随行）。
+
+    写路径**只写 uid**（``user_id``）：同一自然人不论从网页还是飞书进来，落在
+    同一段会话、同一份记忆。旧键（飞书 ``open_id`` / 用户名）放进
+    ``identity_aliases``，网关 ``SessionManager.get_or_create`` 只在**读**历史
+    会话时用它们（设计 §八「双读期」）。
+    """
+    keys = _identity_keys(user)
+    return {
+        "content": text,
+        "session": session,
+        "tab": tab,
+        "user_id": keys[0] if keys else "local",
+        "identity_aliases": keys[1:],
+    }
+
+
 async def _say(request: web.Request) -> web.Response:
     """上行：立即回执，后台跑一轮。"""
     gateway = request.app["gateway"]
@@ -921,15 +1021,9 @@ async def _say(request: web.Request) -> web.Response:
 
     session = str(body.get("session") or body.get("tab") or "default")
     user = request.get("user")
-    raw = {
-        "content": text,
-        "session": session,
-        "tab": str(body.get("tab") or session),
-        # 绑定过身份 ⇒ 用那个人在别的通道上的 id，会话/记忆就此打通
-        "user_id": str(
-            getattr(user, "identity_id", "") or getattr(user, "username", "") or "local"
-        ),
-    }
+    raw = _say_payload(
+        user, text, session, str(body.get("tab") or session)
+    )
     asyncio.create_task(
         _run_turn(request.app["adapter"], gateway, raw, session, request.app.get("store"))
     )

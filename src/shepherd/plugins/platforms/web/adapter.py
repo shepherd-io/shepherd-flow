@@ -109,10 +109,14 @@ class WebAdapter(PlatformAdapter):
     async def extract_message(self, raw: dict) -> InboundMessage:
         text = str(raw.get("content", ""))
         session = str(raw.get("session") or "default")
+        # 双读期：``user_id`` 是内核 uid；旧键（飞书 open_id / 用户名）只随行给
+        # 网关读历史会话用，**不写**（文档 docs/design/unified-uid.md §八）。
+        aliases = [str(a) for a in (raw.get("identity_aliases") or ()) if a]
         return InboundMessage(
             platform="web",
             message_id=f"web-{uuid.uuid4().hex[:12]}",
             user_id=str(raw.get("user_id") or "local"),
+            identity_aliases=aliases,
             chat_id=f"web:{session}",
             chat_type="dm",
             content=text,

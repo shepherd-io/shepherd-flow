@@ -4,15 +4,22 @@
     python -m shepherd.plugins.platforms.web.accounts passwd  --username mumu
     python -m shepherd.plugins.platforms.web.accounts set-flute --username mumu \
         --agent human:mumu --token-stdin
+    python -m shepherd.plugins.platforms.web.accounts link    --username mumu
+    python -m shepherd.plugins.platforms.web.accounts set-uid --username mumu --uid <16位>
     python -m shepherd.plugins.platforms.web.accounts list
 
 库位置：``$SHEPHERD_HOME/data/web.db``（可用 ``WEB_DB`` 覆盖）
 令牌目录：``$SHEPHERD_HOME/data/web-secrets``（0600，明文，靠文件权限保护）
+
+身份：用户名只做**登录路由**，身份是内核铸的 uid（``web_users.uid``）。
+``link`` 把账户接到身份账本（登录时也会自动做一次，这里给运维补跑）；
+``set-uid`` 是人工指定 uid 的兜底口（拿不到 union_id 时用）。
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import getpass
 import os
 import sys
@@ -20,6 +27,7 @@ import sys
 from shepherd.paths import get_data_dir
 
 from .auth import AuthStore, load_flute_token, save_flute_token
+from .identity_link import ensure_uid
 
 
 def _db_path() -> str:
@@ -55,10 +63,17 @@ def main(argv: list[str] | None = None) -> int:
     p_pw.add_argument("--username", required=True)
     p_pw.add_argument("--password-stdin", action="store_true")
 
-    p_id = sub.add_parser("set-identity", help="绑定到别的通道的身份（飞书 open_id）")
+    p_id = sub.add_parser("set-identity", help="申报别的通道身份（飞书 open_id），登录时解析成 uid")
     p_id.add_argument("--username", required=True)
     p_id.add_argument("--identity", required=True,
                       help="对方通道的 user_id，例如飞书 ou_xxx；传空串表示解绑")
+
+    p_link = sub.add_parser("link", help="解析并写回内核 uid（登录时也会自动做）")
+    p_link.add_argument("--username", required=True)
+
+    p_uid = sub.add_parser("set-uid", help="人工指定内核 uid（拿不到 union_id 时的兜底口）")
+    p_uid.add_argument("--username", required=True)
+    p_uid.add_argument("--uid", required=True, help="16 位 Crockford Base32 uid")
 
     p_fl = sub.add_parser("set-flute", help="绑定牧笛身份与令牌")
     p_fl.add_argument("--username", required=True)
@@ -93,9 +108,26 @@ def main(argv: list[str] | None = None) -> int:
             print("用户不存在")
             return 1
         if args.identity:
-            print(f"已绑定：{args.username} ↔ {args.identity}（同一段对话、同一份记忆）")
+            print(f"已申报：{args.username} ↔ {args.identity}（登录时解析成 uid）")
+            print("现在跑一次 link 就能立刻写回 uid，不必等下次登录。")
         else:
             print(f"已解绑：{args.username}")
+        return 0
+
+    if args.cmd == "link":
+        uid = asyncio.run(ensure_uid(store, args.username))
+        if not uid:
+            print("未解析到 uid（账户不存在 / 绑定已解绑 / 身份库不可写）")
+            return 1
+        print(f"已接入身份账本：{args.username} → uid={uid}")
+        return 0
+
+    if args.cmd == "set-uid":
+        ok = store.set_uid(args.username, args.uid)
+        if not ok:
+            print("用户不存在，或 uid 为空")
+            return 1
+        print(f"已指定：{args.username} → uid={args.uid.strip()}")
         return 0
 
     if args.cmd == "set-flute":
@@ -117,12 +149,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "list":
         with store._conn() as c:  # noqa: SLF001 - CLI 内部使用
             rows = c.execute(
-                "SELECT username, flute_agent, identity_id, created_at, disabled FROM web_users ORDER BY id"
+                "SELECT username, flute_agent, identity_id, uid, created_at, disabled "
+                "FROM web_users ORDER BY id"
             ).fetchall()
         for r in rows:
             token = load_flute_token(_secrets_dir(), r["username"]) if r["flute_agent"] else ""
+            # 双读：uid 优先，为空时回落旧 identity_id（未 link 的老账户）
+            identity = r["uid"] or r["identity_id"] or "-"
             print(
-                f"{r['username']}\t{r['flute_agent'] or '-'}\t{r['identity_id'] or '-'}\t"
+                f"{r['username']}\t{r['flute_agent'] or '-'}\t{identity}\t"
                 f"{'有令牌' if token else '无令牌'}\t"
                 f"{'停用' if r['disabled'] else '启用'}"
             )

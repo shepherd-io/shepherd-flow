@@ -136,6 +136,7 @@ class UIDRes:
         display_name: str = "",
         handle: str | None = None,
         created_by: str = "",
+        binding_only: bool = False,
     ) -> ResolveResult:
         """解析一条入站事件的归属 · Resolve an inbound event to a uid.
 
@@ -148,6 +149,9 @@ class UIDRes:
             display_name: 新建身份的展示名（允许重名，不参与寻址）。
             handle: 新建身份的人类可读地址（撞了不抢，降级为无 handle）。
             created_by: 记进绑定行的创建者（运维线索）。
+            binding_only: 跳过「uid 直通」与「handle 匹配」两级，**只认绑定**。
+                ``local`` 级 claim（如 Web 用户名）必须开它：uid 与 handle 是全局
+                命名空间，一个恰好长得像 uid 的用户名不该被当成某个人的全局地址。
 
         Returns:
             :class:`ResolveResult` —— ``uid is None`` 表示未识别（已记审计行）。
@@ -160,29 +164,32 @@ class UIDRes:
 
         # 1. uid 直通：形状合格即认（账本可能还没有行 —— 远端智能体的 uid
         #    在本实例账本里不存在，但它是合法地址，不该被当成「未识别」）。
-        for claim, value in pairs:
-            if identity.is_uid(value):
-                return ResolveResult(
-                    uid=identity.normalize_uid(value),
-                    matched_by="uid",
-                    created=False,
-                    channel=channel_value,
-                    claim=claim,
-                    external_id=value,
-                )
-
         # 2. handle（人类可读地址；大小写不敏感）
-        for claim, value in pairs:
-            found = store.find_by_handle(value)
-            if found is not None:
-                return ResolveResult(
-                    uid=found.uid,
-                    matched_by="handle",
-                    created=False,
-                    channel=channel_value,
-                    claim=claim,
-                    external_id=value,
-                )
+        #    两级都是**全局命名空间**的匹配；``binding_only`` 时整体跳过
+        #    （local claim 不是全局地址：一个长得像 uid 的用户名不许直通）。
+        if not binding_only:
+            for claim, value in pairs:
+                if identity.is_uid(value):
+                    return ResolveResult(
+                        uid=identity.normalize_uid(value),
+                        matched_by="uid",
+                        created=False,
+                        channel=channel_value,
+                        claim=claim,
+                        external_id=value,
+                    )
+
+            for claim, value in pairs:
+                found = store.find_by_handle(value)
+                if found is not None:
+                    return ResolveResult(
+                        uid=found.uid,
+                        matched_by="handle",
+                        created=False,
+                        channel=channel_value,
+                        claim=claim,
+                        external_id=value,
+                    )
 
         # 3. 绑定（按传入顺序 = 强 → 弱，命中即停；弱 claim 永远不会盖掉强 claim）
         for claim, value in pairs:
@@ -369,6 +376,7 @@ def resolve(
     display_name: str = "",
     handle: str | None = None,
     created_by: str = "",
+    binding_only: bool = False,
     store: IdentityStore | None = None,
     db_path: str | None = None,
 ) -> ResolveResult:
@@ -385,6 +393,7 @@ def resolve(
             display_name=display_name,
             handle=handle,
             created_by=created_by,
+            binding_only=binding_only,
         )
 
 

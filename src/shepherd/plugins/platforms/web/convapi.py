@@ -80,8 +80,22 @@ def _self_agent_id() -> str:
     return identity.agent_id()
 
 
+def _web_identity(user: Any) -> str:
+    """登录用户在内核里的身份键 · Identity key of a logged-in web user.
+
+    **双读期**：优先 ``uid``（内核铸币，全系统唯一），为空才回落旧键
+    ``identity_id``（飞书 open_id）/ ``username`` —— 老会话、老库还没解析出
+    uid 时必须仍然能读（``docs/design/unified-uid.md`` §八「双读期」）。
+    """
+    for field in ("uid", "identity_id", "username"):
+        value = getattr(user, field, "") or ""
+        if value:
+            return str(value)
+    return ""
+
+
 def _principal(request: web.Request) -> tuple[str, str] | None:
-    """返回 (角色, 身份)：('admin', '') / ('agent', 'shepherd:muyangren') / None。"""
+    """返回 (角色, 身份)：('admin', uid) / ('agent', 'shepherd:muyangren') / None。"""
     token = _bearer(request)
     if token:
         if _match(token, os.environ.get("WEB_API_TOKEN", "")):
@@ -91,7 +105,7 @@ def _principal(request: web.Request) -> tuple[str, str] | None:
         return None
     user = request.get("user")
     if user is not None:
-        return ("admin", getattr(user, "username", "") or "")
+        return ("admin", _web_identity(user))
     return None
 
 

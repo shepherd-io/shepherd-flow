@@ -33,6 +33,18 @@ FAIL_LIMIT = 5                   # 窗口内允许的失败次数
 COOKIE_SESSION = "sh_session"
 COOKIE_CSRF = "sh_csrf"
 
+#: ``web_users`` 的增量列迁移 · Additive column migrations.
+#: 纯加法 + 幂等：老库打开时逐条 ``ALTER TABLE``，列已存在 ⇒ SQLite 抛
+#: ``duplicate column name`` ⇒ 忽略。**不改既有列、不重写数据**：新列一律带
+#: ``DEFAULT``，存量行自动取默认值（``uid`` 为空 ⇒ 读路径回落旧键，见
+#: :attr:`User.identity_key`）。
+_MIGRATIONS = (
+    "ALTER TABLE web_users ADD COLUMN must_set_password INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE web_users ADD COLUMN setup_hash TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE web_users ADD COLUMN identity_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE web_users ADD COLUMN uid TEXT NOT NULL DEFAULT ''",
+)
+
 
 @dataclass
 class User:
@@ -41,6 +53,18 @@ class User:
     flute_agent: str = ""
     #: 这个人在别的通道上的身份（如飞书 open_id）。绑了 ⇒ 各通道共享同一段对话。
     identity_id: str = ""
+    #: 内核身份账本里的 uid（16 位）。**读路径优先用它**；为空 ⇒ 老库尚未解析，
+    #: 回落旧键（双读期，见 :attr:`identity_key`）。
+    uid: str = ""
+
+    @property
+    def identity_key(self) -> str:
+        """内核里的身份键 · Canonical identity key.
+
+        uid 优先；为空时回落旧 ``identity_id``（双读期）。**写路径只写 uid**
+        （:meth:`AuthStore.set_uid`），旧键只读。
+        """
+        return self.uid or self.identity_id
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +72,7 @@ class User:
             "username": self.username,
             "flute_agent": self.flute_agent,
             "identity_id": self.identity_id,
+            "uid": self.uid,
         }
 
 
@@ -108,7 +133,8 @@ class AuthStore:
                     disabled INTEGER NOT NULL DEFAULT 0,
                     must_set_password INTEGER NOT NULL DEFAULT 0,
                     setup_hash TEXT NOT NULL DEFAULT '',
-                    identity_id TEXT NOT NULL DEFAULT ''
+                    identity_id TEXT NOT NULL DEFAULT '',
+                    uid TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS web_sessions (
                     token_hash TEXT PRIMARY KEY,
@@ -135,12 +161,8 @@ class AuthStore:
                 """
             )
 
-            # 老库迁移（幂等）
-            for ddl in (
-                "ALTER TABLE web_users ADD COLUMN must_set_password INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE web_users ADD COLUMN setup_hash TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE web_users ADD COLUMN identity_id TEXT NOT NULL DEFAULT ''",
-            ):
+            # 老库迁移（幂等，只加列）
+            for ddl in _MIGRATIONS:
                 try:
                     c.execute(ddl)
                 except sqlite3.OperationalError:
@@ -226,12 +248,30 @@ class AuthStore:
         """把网页账号绑到另一个通道的身份（飞书 open_id）上。
 
         绑了之后：网页和那个通道说的是同一段对话、同一个记忆。
+
+        这条只写**旧键**（申报用），供登录时解析成 uid；身份归属仍是
+        ``web_users.uid``（见 :meth:`set_uid`）。
         """
         identity_id = identity_id.strip()
         with self._conn() as c:
             cur = c.execute(
                 "UPDATE web_users SET identity_id=? WHERE username=?",
                 (identity_id, username),
+            )
+            return cur.rowcount > 0
+
+    def set_uid(self, username: str, uid: str) -> bool:
+        """写入内核 uid —— **只写 uid 列**，不碰用户名与旧 ``identity_id``。
+
+        ``uid`` 空串 ⇒ 拒绝（清空 uid 等于放弃归属，要走绑定的解绑流程，
+        不能在账户表里偷偷抹掉）。
+        """
+        uid = (uid or "").strip()
+        if not uid:
+            return False
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE web_users SET uid=? WHERE username=?", (uid, username)
             )
             return cur.rowcount > 0
 
@@ -256,6 +296,7 @@ class AuthStore:
             username=row["username"],
             flute_agent=row["flute_agent"],
             identity_id=row["identity_id"] or "",
+            uid=row["uid"] or "",
         )
 
     # 会话
@@ -277,7 +318,7 @@ class AuthStore:
         now = time.time()
         with self._conn() as c:
             row = c.execute(
-                "SELECT s.user_id, s.expires_at, u.username, u.flute_agent, u.identity_id "
+                "SELECT s.user_id, s.expires_at, u.username, u.flute_agent, u.identity_id, u.uid "
                 "FROM web_sessions s JOIN web_users u ON u.id = s.user_id "
                 "WHERE s.token_hash=? AND u.disabled=0",
                 (_sha256(token),),
@@ -293,6 +334,7 @@ class AuthStore:
                 username=row["username"],
                 flute_agent=row["flute_agent"] or "",
                 identity_id=row["identity_id"] or "",
+                uid=row["uid"] or "",
             )
 
     def delete_session(self, token: str) -> None:
