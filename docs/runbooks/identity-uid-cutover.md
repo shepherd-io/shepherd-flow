@@ -65,8 +65,16 @@
 PY=.venv/bin/python
 export SHEPHERD_HOME="${SHEPHERD_HOME:-$HOME/.shepherd}"
 FLUTE_DB="${SHEPHERD_FLUTE_DB:-$HOME/.shepherd-flute/data/flute.db}"
-FLUTE_REPO="${FLUTE_REPO:?牧笛仓路径，例如 ../shepherd-flute}"
+# 🔴 必须指向「服务正在跑的那份 clone」，不是仓库外那份开发 clone。
+# 判断方法：systemctl --user show -p ExecStart shepherd-flute 里的路径。
+FLUTE_REPO="${FLUTE_REPO:-$HOME/.shepherd-flute/app}"
 ```
+
+> ⚠️ **两份 clone 的坑**（2026-11-21 实测踩过）：牧笛仓常常存在两份 ——
+> 服务跑的 `~/.shepherd-flute/app`，以及仓库外的 `~/shepherd-flute`。
+> 在后者提交的代码**重启也不生效**，因为 systemd unit 指向前者。
+> 所以 `FLUTE_REPO` 一律填 `ExecStart` 里那个路径；迁移脚本也只认它。
+> 内核侧同理：`ExecStart` 指向 `~/.shepherd/shepherd-flow`，不要另建副本。
 
 Web 库路径**不要猜**：它常被 systemd unit 里的 `WEB_DB` 指到别处。取法：
 
