@@ -19,7 +19,8 @@ import json
 import os
 
 import pytest
-from aiohttp.test_utils import make_mocked_request
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from shepherd.plugins.platforms.web import im, server
 from shepherd.plugins.platforms.web.auth import (
@@ -466,3 +467,238 @@ def test_agent_visible_hides_configured_and_nameless(monkeypatch):
     assert not agent_visible({"uid": "u2", "handle": "hermes-tester", "display_name": "测试机器人"})
     assert not agent_visible({"uid": "junk-uid", "handle": "x", "display_name": "占位"})
     assert not agent_visible({"uid": "u3", "handle": "y", "display_name": "  "})
+
+
+# ── 10. 事件账本转发（P0-B）────────────────────────────
+
+
+def test_events_forwards_after_id_and_returns_ledger(secrets, user, bound, monkeypatch):
+    """``after_id`` / ``limit`` 原样带给牧笛，事件列表不在这里改形。"""
+    calls = _fake_flute(
+        monkeypatch,
+        routes={"/api/v1/conversations/c1/events": (200, {
+            "conversation_id": "c1",
+            "after_id": 4,
+            "events": [
+                {"id": 5, "conversation_id": "c1", "kind": "message",
+                 "payload": {"msg_id": "m5", "seq": 5, "content": "嗯"},
+                 "created_at": "2026-11-21 16:10:00"},
+            ],
+            "has_more": False,
+        })},
+    )
+    request = _request(
+        "GET", "/api/im/events", user=user,
+        query={"conversation_id": "c1", "after_id": "4", "limit": "50"},
+    )
+    response = _run(im.events(request))
+    assert response.status == 200
+    body = _body(response)
+    assert body["ok"] is True
+    assert body["events"][0]["kind"] == "message"
+    assert body["events"][0]["payload"]["msg_id"] == "m5"
+    method, path, _payload, token = calls[0]
+    assert (method, path) == ("GET", "/api/v1/conversations/c1/events?after_id=4&limit=50")
+    assert token == bound
+
+
+def test_events_rejects_bad_cursor_without_calling_upstream(secrets, user, bound, monkeypatch):
+    """非法 ``after_id`` 在本地就是 400（与牧笛同口径），不拿脏游标去试探上游。"""
+    calls = _fake_flute(monkeypatch, routes={})
+    request = _request(
+        "GET", "/api/im/events", user=user,
+        query={"conversation_id": "c1", "after_id": "abc"},
+    )
+    response = _run(im.events(request))
+    assert response.status == 400
+    assert "after_id" in _body(response)["error"]
+    assert calls == []
+
+
+def test_events_without_credential_is_503(secrets, user):
+    request = _request("GET", "/api/im/events", user=user, query={"conversation_id": "c1"})
+    response = _run(im.events(request))
+    assert response.status == 503
+    assert _body(response)["error"] == UNBOUND_ERROR
+
+
+# ── 11. 事件流透传（P0-B）──────────────────────────────
+
+
+def _stream_apps(user, upstream_handler):
+    """铺一对真服务：上游假牧笛 + 被测代理（中间件只做 ``request["user"]``）。"""
+
+    @web.middleware
+    async def _user_mw(request, handler):
+        request["user"] = user
+        return await handler(request)
+
+    up_app = web.Application()
+    up_app.router.add_get("/api/v1/conversations/{cid}/stream", upstream_handler)
+
+    proxy_app = web.Application(middlewares=[_user_mw])
+    proxy_app.router.add_get("/api/im/stream", im.stream_events)
+    return TestServer(up_app), TestClient(TestServer(proxy_app))
+
+
+def test_stream_relays_first_frame_verbatim(secrets, user, bound, monkeypatch):
+    """首帧原样到达：``event:`` / ``id:`` / ``data:`` 一个字符都不改写。"""
+    seen: dict = {}
+
+    async def _case():
+        async def upstream_stream(request):
+            seen["after_id"] = request.query.get("after_id")
+            seen["auth"] = request.headers.get("Authorization")
+            resp = web.StreamResponse(
+                headers={"Content-Type": "text/event-stream; charset=utf-8"}
+            )
+            await resp.prepare(request)
+            await resp.write(
+                b'id: 7\nevent: message\ndata: {"msg_id":"m7","content":"\xe5\x93\xbc"}\n\n'
+            )
+            await resp.write_eof()
+            return resp
+
+        up, client = _stream_apps(user, upstream_stream)
+        await up.start_server()
+        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        await client.start_server()
+        try:
+            resp = await client.get("/api/im/stream?conversation_id=c1&after_id=7")
+            assert resp.status == 200
+            assert resp.headers["Content-Type"].startswith("text/event-stream")
+            assert resp.headers["X-Accel-Buffering"] == "no"
+            frame = await resp.content.readuntil(b"\n\n")
+            assert b"id: 7" in frame
+            assert b"event: message" in frame
+            assert b'"msg_id":"m7"' in frame
+            assert seen["after_id"] == "7"
+            # 上游认的是这个登录用户自己的 device_key
+            assert seen["auth"] == f"Bearer {bound}"
+        finally:
+            await client.close()
+            await up.close()
+
+    _run(_case())
+
+
+def test_stream_upstream_rejection_is_json_not_a_broken_stream(secrets, user, bound, monkeypatch):
+    """上游拒绝时头还没发出去 ⇒ 如实回 JSON（浏览器 EventSource 才能据此降级）。"""
+
+    async def _case():
+        async def upstream_stream(request):
+            return web.json_response({"error": "凭据无效"}, status=401)
+
+        up, client = _stream_apps(user, upstream_stream)
+        await up.start_server()
+        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        await client.start_server()
+        try:
+            resp = await client.get("/api/im/stream?conversation_id=c1&after_id=0")
+            assert resp.status == 503
+            body = await resp.json()
+            assert body["ok"] is False
+            assert body["error"] == UNBOUND_ERROR
+            assert body["upstream_status"] == 401
+        finally:
+            await client.close()
+            await up.close()
+
+    _run(_case())
+
+
+def test_stream_releases_upstream_when_browser_disconnects(secrets, user, bound, monkeypatch):
+    """浏览器断开 ⇒ 代理必须在秒级内关掉上游（否则牧笛侧订阅泄漏）。
+
+    判据是**上游自己看到了断开**（它的 transport 被关），不是代理自报。
+    用裸 TCP 客户端而不是 TestClient：后者的 ``resp.close()`` 只是把连接放回池子，
+    不会真的发 FIN —— 那样永远测不到「浏览器关页面」这件事。
+    """
+    state = {"closed": False}
+
+    async def _case():
+        async def upstream_stream(request):
+            resp = web.StreamResponse(
+                headers={"Content-Type": "text/event-stream; charset=utf-8"}
+            )
+            await resp.prepare(request)
+            await resp.write(b'id: 1\nevent: message\ndata: {"msg_id":"m1"}\n\n')
+            for _ in range(80):              # 最多 8s，正常应在 1~2s 内退出
+                await asyncio.sleep(0.1)
+                transport = request.transport
+                if transport is None or transport.is_closing():
+                    state["closed"] = True
+                    break
+                try:
+                    await resp.write(b": ping\n\n")
+                except (ConnectionResetError, RuntimeError):
+                    state["closed"] = True
+                    break
+            return resp
+
+        @web.middleware
+        async def _user_mw(request, handler):
+            request["user"] = user
+            return await handler(request)
+
+        up_app = web.Application()
+        up_app.router.add_get("/api/v1/conversations/{cid}/stream", upstream_stream)
+        up_runner = web.AppRunner(up_app)
+        await up_runner.setup()
+        up_site = web.TCPSite(up_runner, "127.0.0.1", 0)
+        await up_site.start()
+        monkeypatch.setattr(
+            im, "FLUTE_URL", f"http://127.0.0.1:{up_runner.addresses[0][1]}"
+        )
+
+        proxy_app = web.Application(middlewares=[_user_mw])
+        proxy_app.router.add_get("/api/im/stream", im.stream_events)
+        proxy_runner = web.AppRunner(proxy_app)
+        await proxy_runner.setup()
+        proxy_site = web.TCPSite(proxy_runner, "127.0.0.1", 0)
+        await proxy_site.start()
+        proxy_port = proxy_runner.addresses[0][1]
+
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+            writer.write(
+                b"GET /api/im/stream?conversation_id=c1&after_id=0 HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n\r\n"
+            )
+            await writer.drain()
+            head = await reader.readuntil(b"\r\n\r\n")
+            assert b"200 OK" in head
+            assert b"text/event-stream" in head
+            await reader.readuntil(b"\n\n")          # 首帧到了 ⇒ 流真的建起来了
+            writer.close()                            # 浏览器关页面（真的 FIN）
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            for _ in range(40):                       # ≤4s
+                await asyncio.sleep(0.1)
+                if state["closed"]:
+                    break
+            assert state["closed"] is True
+        finally:
+            await proxy_runner.cleanup()
+            await up_runner.cleanup()
+
+    _run(_case())
+
+
+def test_stream_without_credential_is_503(secrets, user):
+    request = _request("GET", "/api/im/stream", user=user, query={"conversation_id": "c1"})
+    response = _run(im.stream_events(request))
+    assert response.status == 503
+    assert _body(response)["error"] == UNBOUND_ERROR
+
+
+def test_register_wires_events_and_stream():
+    """路由真的挂上了（漏登记 = 页面 404，单测也替他兜住）。"""
+    app = web.Application()
+    im.register(app)
+    paths = {resource.canonical for resource in app.router.resources()}
+    assert "/api/im/events" in paths
+    assert "/api/im/stream" in paths
+

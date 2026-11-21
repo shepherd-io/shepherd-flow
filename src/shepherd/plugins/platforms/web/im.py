@@ -11,18 +11,23 @@
 - ``GET  /api/im/conversations/{peer_uid}``      打开联系人 ⇒ 会话 + 最近历史
 - ``GET  /api/im/messages?conversation_id=&after_seq=&limit=``   增量拉
 - ``POST /api/im/messages``                      ``{to, content, client_msg_id}``
+- ``GET  /api/im/events?conversation_id=&after_id=&limit=``     事件账本增量读
+- ``GET  /api/im/stream?conversation_id=&after_id=``            事件流（SSE 透传）
 
 对牧笛上游一律走 ``/api/v1/*``（B1 已交付）：``agents`` / ``conversations`` /
-``conversations/{cid}/messages`` / ``messages``。鉴权用该用户的 device_key，
-**没有凭据就 503**，不回落到进程级 ``FLUTE_TOKEN``。
+``conversations/{cid}/messages`` / ``messages`` / ``conversations/{cid}/events`` /
+``conversations/{cid}/stream``。鉴权用该用户的 device_key，**没有凭据就 503**，
+不回落到进程级 ``FLUTE_TOKEN``。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
 from typing import Any
+from urllib.parse import quote
 
 from aiohttp import ClientSession, ClientTimeout, web
 
@@ -32,10 +37,12 @@ __all__ = [
     "UNBOUND_ERROR",
     "contact_view",
     "credential_for",
+    "events",
     "message_view",
     "pick_conversation",
     "register",
     "secrets_dir",
+    "stream_events",
 ]
 
 #: 牧笛地址（只读/发送都走它）；默认本机生产实例。
@@ -46,6 +53,12 @@ UPSTREAM_TIMEOUT = 5.0
 MAX_MESSAGE_CHARS = 20000
 #: 一条会话一次最多拉多少条历史。
 DEFAULT_HISTORY_LIMIT = 80
+#: 事件账本一页多少条（牧笛 MAX_LIMIT 也是 500，这里留默认 200）。
+DEFAULT_EVENT_LIMIT = 200
+#: 事件流是长连接：只限制**建连**，读不能设总超时（否则 5s 就被我们自己掐掉）。
+STREAM_CONNECT_TIMEOUT = 10.0
+#: 客户端断开的探测间隔（秒）。上游 15s 一个 ``: ping``，只靠写失败兜底太慢。
+STREAM_DISCONNECT_PROBE = 1.0
 
 UNBOUND_ERROR = "该账号未绑定牧笛身份（缺 device_key）"
 
@@ -458,8 +471,185 @@ async def post_message(request: web.Request) -> web.Response:
     )
 
 
+# ── 事件账本 / 事件流（P0-B：把牧笛的过程面接进网页）─────────
+
+
+def _event_cursor(value: Any) -> int:
+    """``after_id`` 解析：缺省 0；非法 ⇒ ``ValueError``（由调用方翻成 400）。
+
+    与牧笛 ``im_events.parse_cursor`` 同口径 —— 两个入口对同一个游标给出同一种判读，
+    不然「网页说 400、牧笛说 200」会让人以为是两条不同的账本。
+    """
+    if value is None or value == "":
+        return 0
+    try:
+        cursor = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"after_id 必须是非负整数，收到 {value!r}")
+    if cursor < 0:
+        raise ValueError(f"after_id 必须是非负整数，收到 {value!r}")
+    return cursor
+
+
+def _conversation_id(request: web.Request) -> str:
+    return str(request.query.get("conversation_id", "")).strip()
+
+
+async def events(request: web.Request) -> web.Response:
+    """``GET /api/im/events`` —— 事件账本的增量读（转发牧笛，不在这里另存一份）。
+
+    ``after_id`` 是**事件 id**（单调递增），不是消息 ``seq``：靠它断线补齐，
+    重连时给同一个游标就不会漏、也不会重复。
+    """
+    _user, token, error = _need_user(request)
+    if error is not None:
+        return error
+
+    cid = _conversation_id(request)
+    if not cid:
+        return web.json_response({"ok": False, "error": "缺 conversation_id"}, status=400)
+    try:
+        after_id = _event_cursor(request.query.get("after_id"))
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    limit = min(max(_int(request.query.get("limit"), DEFAULT_EVENT_LIMIT), 1), 500)
+
+    status, page = await flute_call(
+        "GET",
+        f"/api/v1/conversations/{quote(cid, safe='')}/events"
+        f"?after_id={after_id}&limit={limit}",
+        token=token,
+    )
+    if status != 200 or not isinstance(page, dict):
+        return _upstream_error(status, page)
+
+    body = {"ok": True}
+    body.update(page)
+    return web.json_response(body, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
+def _sse_response() -> web.StreamResponse:
+    """SSE 响应头：与牧笛侧同口径（``X-Accel-Buffering`` 让 nginx 不攒帧）。"""
+    return web.StreamResponse(
+        headers={
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        }
+    )
+
+
+async def _client_gone(request: web.Request) -> None:
+    """轮询浏览器这一端还在不在：断了就返回，让转发立刻收尾。
+
+    只靠 ``resp.write`` 抛 ``ConnectionResetError`` 也能收尾，但要等到下一次写 ——
+    上游心跳 15s 一次，于是「用户关页面」到「牧笛退订」最坏滞后 15s。1s 探测把
+    订阅泄漏的窗口压到一个探针周期。
+    """
+    while True:
+        await asyncio.sleep(STREAM_DISCONNECT_PROBE)
+        transport = request.transport
+        if transport is None or transport.is_closing():
+            return
+
+
+async def _relay(upstream: Any, resp: web.StreamResponse, request: web.Request) -> None:
+    """把上游 SSE 的**字节原样**搬到浏览器，任意一侧断开就结束。
+
+    为什么原样搬：上游已经按 ``id:`` / ``event:`` / ``data:`` 分好帧了。在这里
+    重新分帧只会引入两种错误 —— 把多字节 UTF-8 切在中间，或把 ``event:`` 丢掉
+    导致 ``kind=typing`` 之类的事件退化成默认 message。
+    """
+
+    async def _pump() -> None:
+        async for chunk in upstream.content.iter_any():
+            await resp.write(chunk)
+
+    pump = asyncio.create_task(_pump(), name="im-sse-pump")
+    probe = asyncio.create_task(_client_gone(request), name="im-sse-probe")
+    try:
+        done, pending = await asyncio.wait(
+            {pump, probe}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        for task in done:
+            task.result()          # 真实异常（客户端断开 / 上游断）交给调用方
+    finally:
+        for task in (pump, probe):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(pump, probe, return_exceptions=True)
+
+
+async def stream_events(request: web.Request) -> web.StreamResponse:
+    """``GET /api/im/stream`` —— 代理牧笛 ``/stream``，逐块透传 ``text/event-stream``。
+
+    三条纪律（与上游同构）：
+
+    1. **鉴权在发头之前** —— 头一旦发出去，失败就只能断流，浏览器拿不到原因。
+    2. **不做缓冲** —— ``StreamResponse`` + 逐块 ``write``；攒一攒就等于把 SSE
+       退化成「慢轮询」。
+    3. **客户端断开必须关掉上游** —— ``finally`` 里关闭响应与 session，否则牧笛侧
+       的订阅队列常驻（A 卡的 ``im_stream_subscribers`` 会一直不落）。
+    """
+    _user, token, error = _need_user(request)
+    if error is not None:
+        return error
+
+    cid = _conversation_id(request)
+    if not cid:
+        return web.json_response({"ok": False, "error": "缺 conversation_id"}, status=400)
+    try:
+        after_id = _event_cursor(request.query.get("after_id"))
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    url = (
+        f"{FLUTE_URL}/api/v1/conversations/{quote(cid, safe='')}/stream"
+        f"?after_id={after_id}"
+    )
+    timeout = ClientTimeout(total=None, connect=STREAM_CONNECT_TIMEOUT)
+    session = ClientSession(timeout=timeout)
+    try:
+        upstream = await session.get(
+            url,
+            headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
+        )
+    except Exception as exc:  # noqa: BLE001 - 上游不可达要变成可判读的 502
+        await session.close()
+        return web.json_response(
+            {"ok": False, "error": f"牧笛不可达：{type(exc).__name__}: {exc}"}, status=502
+        )
+
+    if upstream.status != 200:
+        # 头还没发出去 ⇒ 能如实回 JSON（浏览器 EventSource 会据此降级）
+        upstream_status = upstream.status
+        try:
+            payload: Any = await upstream.json(content_type=None)
+        except (ValueError, json.JSONDecodeError):
+            payload = await upstream.text()
+        upstream.close()
+        await session.close()
+        return _upstream_error(upstream_status, payload)
+
+    resp = _sse_response()
+    try:
+        await resp.prepare(request)
+        await _relay(upstream, resp, request)
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass                        # 浏览器关了页面 / 连接被掐：正常收尾
+    finally:
+        upstream.close()
+        await session.close()
+    return resp
+
+
 def register(app: web.Application) -> None:
     app.router.add_get("/api/im/contacts", get_contacts)
     app.router.add_get("/api/im/conversations/{peer_uid}", open_conversation)
     app.router.add_get("/api/im/messages", get_messages)
     app.router.add_post("/api/im/messages", post_message)
+    app.router.add_get("/api/im/events", events)
+    app.router.add_get("/api/im/stream", stream_events)
