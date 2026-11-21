@@ -91,6 +91,14 @@ channel / claim / external_id / first_seen / last_seen / hits
 
 入站解析失败时不丢消息，按匿名来源处理并记一行，运维据此补绑定。
 
+### 4.4 绑定历史 `account_binding_history`
+
+改绑与解绑都要留痕：`(channel, claim, external_id, old_uid, new_uid, reason, acted_at)`。绑定表只保留当前归属，历史查询走这张表——否则「这条消息当时算谁的」无法回答。
+
+### 4.5 存量别名 `identity_legacy_aliases`
+
+迁移期把旧身份（`<framework>:<profile>`）映射到 uid：`(framework, profile, uid, created_at)`。收发双向解析别名，新写入只写 uid；稳定后只读保留，供老对端继续寻址。
+
 ---
 
 ## 五、解析流程
