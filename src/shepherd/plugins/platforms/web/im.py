@@ -49,6 +49,9 @@ DEFAULT_HISTORY_LIMIT = 80
 
 UNBOUND_ERROR = "该账号未绑定牧笛身份（缺 device_key）"
 
+# 人能发的类型：request（要对方办/回）、query（一问一答）、chat（纯通知，不触发回复）
+_HUMAN_MSG_TYPES = frozenset({"request", "query", "chat"})
+
 
 def secrets_dir() -> str:
     """凭据目录：显式 ``WEB_SECRETS_DIR``，否则 ``<data_dir>/web-secrets``。"""
@@ -384,9 +387,17 @@ async def post_message(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "消息过长"}, status=413)
 
     client_msg_id = str(body.get("client_msg_id") or "").strip() or uuid.uuid4().hex
+    # 网页默认 request：chat 是「通知/闲聊」，按协议**不触发回复**（`chat` 不参与状态机），
+    # 一个要对话的窗口必须发 request（接收方纳入调度，回 feedback / deliver）。
+    msg_type = str(body.get("msg_type") or "request").strip()
+    if msg_type not in _HUMAN_MSG_TYPES:
+        return web.json_response(
+            {"ok": False, "error": f"msg_type 只能是 {'/'.join(sorted(_HUMAN_MSG_TYPES))}"},
+            status=400,
+        )
     payload: dict[str, Any] = {
         "to": to,
-        "msg_type": str(body.get("msg_type") or "chat"),
+        "msg_type": msg_type,
         "content": content,
         "msg_id": client_msg_id,
     }

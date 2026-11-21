@@ -350,7 +350,7 @@ def test_post_message_uses_device_key_and_client_msg_id(secrets, user, bound, mo
     assert body["message"]["seq"] == 1
     method, path, payload, token = calls[0]
     assert (method, path) == ("POST", "/api/v1/messages")
-    assert payload == {"to": PEER, "msg_type": "chat", "content": "你好", "msg_id": "cmid-1"}
+    assert payload == {"to": PEER, "msg_type": "request", "content": "你好", "msg_id": "cmid-1"}
     assert token == bound
 
 
@@ -435,3 +435,23 @@ def test_csrf_accepts_each_configured_origin(monkeypatch):
         headers={"Origin": "https://evil.example", "X-CSRF-Token": "t", "Cookie": "sh_csrf=t"},
     )
     assert server._csrf_ok(request) is False  # noqa: SLF001
+
+def test_post_message_rejects_chat_only_when_asked_and_bad_type(secrets, user, bound, monkeypatch):
+    """显式 chat 照发（通知类）；非法类型 400 —— 不允许前端塞任意类型进状态机。"""
+    calls = _fake_flute(
+        monkeypatch,
+        routes={"/api/v1/messages": (201, {"msg_id": "c9", "conversation_id": "c1", "seq": 2})},
+    )
+    ok = _run(post_message(_request(
+        "POST", "/api/im/messages", user=user,
+        body={"to": PEER, "content": "FYI", "msg_type": "chat", "client_msg_id": "c9"},
+    )))
+    assert ok.status == 201
+    assert calls[0][2]["msg_type"] == "chat"
+
+    bad = _run(post_message(_request(
+        "POST", "/api/im/messages", user=user,
+        body={"to": PEER, "content": "x", "msg_type": "deliver"},
+    )))
+    assert bad.status == 400
+    assert len(calls) == 1
