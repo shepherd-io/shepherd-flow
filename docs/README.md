@@ -46,6 +46,7 @@
 29. [design/account-identity.md](design/account-identity.md) — 智能体独立 ID（16 位）与主子关系：身份、寻址、注册与迁移
 30. [design/unified-uid.md](design/unified-uid.md) — 统一身份：内核铸币与渠道绑定（人 / 智能体同一账本，渠道 ID 只做绑定）
 31. [design/web-chat-multi-agent.md](design/web-chat-multi-agent.md) — 网页聊天多智能体入口：以牧笛客户端身份收发，联系人=活 agent，会话按 seq 增量
+32. [design/embed-chat.md](design/embed-chat.md) — 可嵌入对话窗：iframe + 租户签名令牌，工作台只提供入口
 31. [runbooks/identity-rollout.md](runbooks/identity-rollout.md) — 身份迁移切换：先服务端后客户端、观察期阈值、单 profile 回滚
 32. [runbooks/identity-uid-cutover.md](runbooks/identity-uid-cutover.md) — 渠道入口改 uid 上线/回滚：备份 → 建账本 → 升牧笛表 → 切流 → 双读观察 → 收敛
 33. [postmortem/](postmortem/) — 事故复盘与防复发
