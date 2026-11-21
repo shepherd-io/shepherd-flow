@@ -208,6 +208,29 @@ def _conversation_summary(conv: dict) -> dict:
 # ── 处理器 ──────────────────────────────────────────────
 
 
+def _hidden_agents() -> set[str]:
+    """``WEB_IM_AGENT_HIDDEN``：逗号分隔的 handle / uid / agent_id。
+
+    联系人列表是「能聊的人」，不是「库里有几行账号」—— 测试机器人、占位账号
+    不该出现在人的通讯录里。隐藏名单是**配置**，不是写死的名字。
+    """
+    raw = os.environ.get("WEB_IM_AGENT_HIDDEN", "")
+    return {x.strip().lower() for x in raw.split(",") if x.strip()}
+
+
+def agent_visible(agent: dict) -> bool:
+    """这个账号该不该出现在联系人列表里。"""
+    hidden = _hidden_agents()
+    keys = {
+        str(agent.get("handle") or "").lower(),
+        str(agent.get("uid") or "").lower(),
+        str(agent.get("agent_id") or "").lower(),
+    }
+    if keys & hidden:
+        return False
+    return bool(str(agent.get("display_name") or "").strip())
+
+
 async def fetch_contacts(token: str) -> tuple[int, list[dict] | None, dict[str, dict]]:
     """联系人 + 「与每个联系人的会话摘要」。返回 ``(status, contacts, by_peer)``。
 
@@ -218,7 +241,9 @@ async def fetch_contacts(token: str) -> tuple[int, list[dict] | None, dict[str, 
     if status != 200 or not isinstance(agents, list):
         return status, None, {}
 
-    contacts = [c for c in (contact_view(a) for a in agents) if c]
+    contacts = [
+        c for c in (contact_view(a) for a in agents if agent_visible(a)) if c
+    ]
 
     # 最后一条消息：一次会话列表就够（不要每个联系人各拉一次）
     status, convs = await flute_call("GET", "/api/v1/conversations", token=token)

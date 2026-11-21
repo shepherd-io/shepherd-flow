@@ -455,3 +455,14 @@ def test_post_message_rejects_chat_only_when_asked_and_bad_type(secrets, user, b
     )))
     assert bad.status == 400
     assert len(calls) == 1
+
+
+def test_agent_visible_hides_configured_and_nameless(monkeypatch):
+    """测试机器人/占位账号不进通讯录：按配置隐藏，空显示名也隐藏。"""
+    from shepherd.plugins.platforms.web.im import agent_visible
+
+    monkeypatch.setenv("WEB_IM_AGENT_HIDDEN", "hermes-tester, JUNK-UID")
+    assert agent_visible({"uid": "u1", "handle": "agent-a", "display_name": "甲"})
+    assert not agent_visible({"uid": "u2", "handle": "hermes-tester", "display_name": "测试机器人"})
+    assert not agent_visible({"uid": "junk-uid", "handle": "x", "display_name": "占位"})
+    assert not agent_visible({"uid": "u3", "handle": "y", "display_name": "  "})
