@@ -8,8 +8,10 @@
 浏览器侧接口（cookie 会话 + CSRF，由 ``server._auth_mw`` 统一守）：
 
 - ``GET  /api/im/contacts``                     联系人 = 活着的智能体
-- ``GET  /api/im/conversations/{peer_uid}``      打开联系人 ⇒ 会话 + 最近历史
-- ``GET  /api/im/messages?conversation_id=&after_seq=&limit=``   增量拉
+- ``GET  /api/im/conversations/{peer_uid}``      打开联系人 ⇒ 会话 + 最近 20 条历史
+- ``GET  /api/im/messages?conversation_id=&after_seq=&limit=``   增量拉（补新）
+- ``GET  /api/im/messages?conversation_id=&before_seq=&limit=``  上滑翻旧
+- ``POST /api/im/receipts``                      ``{conversation_id, seq}`` 已读回执
 - ``POST /api/im/messages``                      ``{to, content, client_msg_id}``
 - ``GET  /api/im/events?conversation_id=&after_id=&limit=``     事件账本增量读
 - ``GET  /api/im/stream?conversation_id=&after_id=``            事件流（SSE 透传）
@@ -51,8 +53,9 @@ FLUTE_URL = os.environ.get("FLUTE_URL", "http://127.0.0.1:8765").rstrip("/")
 UPSTREAM_TIMEOUT = 5.0
 #: 消息正文上限，与飞书侧一致（20k）。
 MAX_MESSAGE_CHARS = 20000
-#: 一条会话一次最多拉多少条历史。
-DEFAULT_HISTORY_LIMIT = 80
+#: 一条会话首屏多少条历史（设计 §14：够填满一屏半，打开即到底）。
+#: 翻旧靠 ``before_seq`` 再取 20 条 —— 绝不一次拉全量。
+DEFAULT_HISTORY_LIMIT = 20
 #: 事件账本一页多少条（牧笛 MAX_LIMIT 也是 500，这里留默认 200）。
 DEFAULT_EVENT_LIMIT = 200
 #: 事件流是长连接：只限制**建连**，读不能设总超时（否则 5s 就被我们自己掐掉）。
@@ -347,6 +350,8 @@ async def open_conversation(request: web.Request) -> web.Response:
                 "peer_uid": peer_uid,
                 "conversation_id": "",
                 "last_seq": 0,
+                "last_read_seq": 0,
+                "has_more": False,
                 "messages": [],
             },
             dumps=lambda o: json.dumps(o, ensure_ascii=False),
@@ -354,29 +359,26 @@ async def open_conversation(request: web.Request) -> web.Response:
 
     summary = _conversation_summary(conv)
     cid = summary["conversation_id"]
+    last_seq = summary["last_seq"]
+    # 已读到哪：账号级回执里的 read_seq（网页是这个账号唯一的读回执写入方，
+    # 所以它就是「这台设备的读游标」；从没读过就是 0）。页面拿它画未读分隔线。
+    last_read_seq = max(_int(conv.get("read_seq")), 0)
     rows: list[dict] = []
-    if cid:
-        # 历史要的是**最近** limit 条，不是最早 limit 条。
-        # 牧笛的 `?limit=N` 是「seq 升序取前 N 条」（after_seq 的补齐语义），
-        # 直接用它会让长会话永远看不到新消息 —— 只能翻到底再截尾。
-        collected: list[dict] = []
-        cursor = 0
-        for _ in range(20):                     # 上限 20 页（4000 条），防跑飞
-            status, page = await flute_call(
-                "GET",
-                f"/api/v1/conversations/{cid}/messages?after_seq={cursor}&limit=200",
-                token=token,
-            )
-            if status != 200 or not isinstance(page, dict):
-                return _upstream_error(status, page)
-            batch = [m for m in (page.get("messages") or []) if isinstance(m, dict)]
-            collected.extend(batch)
-            if not page.get("has_more") or not batch:
-                break
-            cursor = _int(batch[-1].get("seq"))
-            if cursor <= 0:
-                break
-        rows = [message_view(m) for m in collected[-limit:]]
+    has_more = False
+    if cid and last_seq > 0:
+        # 首屏要的是**最近** limit 条：`before_seq=last_seq+1` 一步到位
+        # （牧笛倒序取一页再翻回升序），不再像以前那样从头翻到底再截尾。
+        status, page = await flute_call(
+            "GET",
+            f"/api/v1/conversations/{cid}/messages"
+            f"?before_seq={last_seq + 1}&limit={limit}",
+            token=token,
+        )
+        if status != 200 or not isinstance(page, dict):
+            return _upstream_error(status, page)
+        rows = [message_view(m) for m in (page.get("messages") or [])
+                if isinstance(m, dict)]
+        has_more = bool(page.get("has_more"))
 
     peer = conv.get("peer") or {}
     return web.json_response(
@@ -385,15 +387,38 @@ async def open_conversation(request: web.Request) -> web.Response:
             "peer_uid": peer_uid,
             "peer": contact_view({**peer, "kind": peer.get("kind") or "agent"}) or {},
             "conversation_id": cid,
-            "last_seq": summary["last_seq"],
+            "last_seq": last_seq,
+            "last_read_seq": last_read_seq,
+            "has_more": has_more,
             "messages": rows,
         },
         dumps=lambda o: json.dumps(o, ensure_ascii=False),
     )
 
 
+def _seq_cursor(value: Any, name: str) -> "int | None":
+    """``after_seq`` / ``before_seq`` 解析：缺省 ``None``（= 没给这个方向）。
+
+    非法 ⇒ ``ValueError``（由调用方翻成 400）。**不把脏游标当 0** —— 那会让
+    「翻旧」悄悄退化成「从头补新」，页面看到的是彻底无关的一页。
+    """
+    if value is None or value == "":
+        return None
+    try:
+        cursor = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} 必须是非负整数，收到 {value!r}")
+    if cursor < 0:
+        raise ValueError(f"{name} 必须是非负整数，收到 {value!r}")
+    return cursor
+
+
 async def get_messages(request: web.Request) -> web.Response:
-    """增量拉：``after_seq`` 之后的消息（页面可见时 3 秒一次，不全量重拉）。"""
+    """增量拉：``after_seq`` 之后的消息（页面可见时 3 秒一次，不全量重拉）。
+
+    上滑翻旧走同一个入口的另一个方向：``before_seq``（当前最旧一条的 seq）。
+    两个游标互斥 —— 同时给就 400，与牧笛同一口径。
+    """
     _user, token, error = _need_user(request)
     if error is not None:
         return error
@@ -401,14 +426,25 @@ async def get_messages(request: web.Request) -> web.Response:
     cid = str(request.query.get("conversation_id", "")).strip()
     if not cid:
         return web.json_response({"ok": False, "error": "缺 conversation_id"}, status=400)
-    after_seq = max(_int(request.query.get("after_seq"), 0), 0)
+    try:
+        after_seq = _seq_cursor(request.query.get("after_seq"), "after_seq")
+        before_seq = _seq_cursor(request.query.get("before_seq"), "before_seq")
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    if after_seq is not None and before_seq is not None:
+        return web.json_response(
+            {"ok": False, "error": "after_seq 与 before_seq 互斥，只能给一个"}, status=400
+        )
     limit = min(max(_int(request.query.get("limit"), 50), 1), 200)
 
-    status, page = await flute_call(
-        "GET",
-        f"/api/v1/conversations/{cid}/messages?after_seq={after_seq}&limit={limit}",
-        token=token,
-    )
+    upstream = f"/api/v1/conversations/{quote(cid, safe='')}/messages"
+    after_cursor = after_seq or 0
+    if before_seq is not None:
+        upstream += f"?before_seq={before_seq}&limit={limit}"
+    else:
+        upstream += f"?after_seq={after_cursor}&limit={limit}"
+
+    status, page = await flute_call("GET", upstream, token=token)
     if status != 200 or not isinstance(page, dict):
         return _upstream_error(status, page)
 
@@ -417,13 +453,57 @@ async def get_messages(request: web.Request) -> web.Response:
         {
             "ok": True,
             "conversation_id": cid,
-            "after_seq": after_seq,
+            "after_seq": _int(page.get("after_seq"), after_cursor),
+            "before_seq": _int(page.get("before_seq"), 0),
             "last_seq": _int(page.get("last_seq")),
             "has_more": bool(page.get("has_more")),
             "messages": rows,
         },
         dumps=lambda o: json.dumps(o, ensure_ascii=False),
     )
+
+
+async def post_receipt(request: web.Request) -> web.Response:
+    """``POST /api/im/receipts`` —— ``{conversation_id, seq}`` ⇒ 读到 ``seq``（设计 §14）。
+
+    只在页面**停在底部**时调用：滚到中途不该替用户推进游标。state 由这里固定成
+    ``read``（网页只有这一种回执语义，收到与否由读接口自己的 delivered 记账负责，
+    见牧笛 ``_ack_http_pull``）。转发到 ``POST /api/v1/conversations/{id}/receipts``。
+    """
+    _user, token, error = _need_user(request)
+    if error is not None:
+        return error
+
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return web.json_response({"ok": False, "error": "JSON 无效"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+
+    cid = str(body.get("conversation_id") or "").strip()
+    if not cid:
+        return web.json_response({"ok": False, "error": "缺 conversation_id"}, status=400)
+    seq = _int(body.get("seq"), -1)
+    if seq < 0:
+        return web.json_response({"ok": False, "error": "seq 必须是正整数"}, status=400)
+    if seq <= 0:
+        # seq=0 = 「这条会话我一条都还没读到」 —— 没有可推进的游标，成功但不动
+        return web.json_response({"ok": True, "conversation_id": cid,
+                                  "seq": 0, "read_seq": 0})
+
+    status, result = await flute_call(
+        "POST",
+        f"/api/v1/conversations/{quote(cid, safe='')}/receipts",
+        token=token,
+        body={"seq": seq, "state": "read"},
+        timeout=UPSTREAM_TIMEOUT,
+    )
+    if status != 200 or not isinstance(result, dict):
+        return _upstream_error(status, result)
+    out = {"ok": True, "conversation_id": cid}
+    out.update(result)
+    return web.json_response(out, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
 
 async def post_message(request: web.Request) -> web.Response:
@@ -775,6 +855,8 @@ def register(app: web.Application) -> None:
     app.router.add_get("/api/im/conversations/{peer_uid}", open_conversation)
     app.router.add_get("/api/im/messages", get_messages)
     app.router.add_post("/api/im/messages", post_message)
+    # 已读回执（设计 §14）：页面停在底部时推进 read_seq
+    app.router.add_post("/api/im/receipts", post_receipt)
     # 表情回应（设计 §七）：转发到牧笛，聚合真源在那边
     app.router.add_post("/api/im/messages/{msg_id}/reactions", post_reaction)
     app.router.add_delete(

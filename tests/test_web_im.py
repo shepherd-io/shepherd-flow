@@ -40,6 +40,7 @@ from shepherd.plugins.platforms.web.im import (
     pick_conversation,
     post_message,
     post_reaction,
+    post_receipt,
 )
 
 UID = "HUMANAAAA0000001"
@@ -285,12 +286,13 @@ def test_open_conversation_existing_returns_history(secrets, user, bound, monkey
 
 
 def test_open_conversation_returns_tail_not_head(secrets, user, bound, monkeypatch):
-    """长会话要**最近** 80 条，不是最早 80 条。
+    """长会话首屏要**最近** 20 条，不是最早 20 条（设计 §14）。
 
     回归：`?limit=N` 在牧笛侧是「seq 升序取前 N 条」，直接把 limit 透传会把
-    新消息全部截掉 —— 用户看到的是几小时前的历史，最后一条是别人的旧消息。
+    新消息全部截掉 —— 用户看到的是几小时前的历史。现在用 `before_seq=last_seq+1`
+    一步拿到尾页，**一次请求**，不再从头翻页。
     """
-    total = 250
+    total = 105
     paths: list[str] = []
 
     async def _call(method, path, *, token, body=None, timeout=None):
@@ -298,25 +300,52 @@ def test_open_conversation_returns_tail_not_head(secrets, user, bound, monkeypat
         if not path.startswith("/api/v1/conversations/c1/messages"):
             return 200, {"conversations": [
                 {"conversation_id": "c1", "peer": {"uid": PEER},
-                 "last_seq": total, "last_message_at": "2026-11-21 13:00:00"},
+                 "last_seq": total, "read_seq": 100,
+                 "last_message_at": "2026-11-21 13:00:00"},
             ]}
-        after = int(parse_qs(urlparse(path).query).get("after_seq", ["0"])[0])
-        limit = int(parse_qs(urlparse(path).query).get("limit", ["200"])[0])
-        upper = min(after + limit, total)
+        query = parse_qs(urlparse(path).query)
+        before = int(query["before_seq"][0])
+        limit = int(query.get("limit", ["20"])[0])
+        upper = min(before - 1, total)
+        lower = max(1, upper - limit + 1)
         rows = [{"seq": s, "msg_id": f"m{s}", "sender_uid": PEER, "content": str(s)}
-                for s in range(after + 1, upper + 1)]
-        return 200, {"conversation_id": "c1", "messages": rows,
-                     "last_seq": total, "has_more": upper < total}
+                for s in range(lower, upper + 1)]
+        return 200, {"conversation_id": "c1", "messages": rows, "last_seq": total,
+                     "before_seq": before, "has_more": lower > 1}
 
     monkeypatch.setattr(im, "flute_call", _call)
-    request = _request("GET", f"/api/im/conversations/{PEER}?limit=80", user=user)
+    request = _request("GET", f"/api/im/conversations/{PEER}", user=user)
     request.match_info["peer_uid"] = PEER
     body = _body(_run(open_conversation(request)))
     seqs = [m["seq"] for m in body["messages"]]
-    assert len(seqs) == 80
-    assert seqs[-1] == total
-    assert seqs[0] == total - 79
-    assert len(paths) >= 2          # 翻过页，不是只读第一屏
+    assert len(seqs) == 20                     # 默认首屏 20 条（不再是 80）
+    assert seqs[0] == 86 and seqs[-1] == total  # 尾页
+    assert body["last_read_seq"] == 100         # 未读分隔线要用它
+    assert body["has_more"] is True             # 还有更旧的
+    assert "before_seq=106" in paths[-1]
+    assert len(paths) == 2                      # conversations + messages，一次到尾
+
+
+def test_open_conversation_last_read_seq_defaults_to_zero(secrets, user, bound, monkeypatch):
+    """从没读过（没有回执行）⇒ `last_read_seq` 是 0，不是缺字段。"""
+    _fake_flute(
+        monkeypatch,
+        routes={
+            "/api/v1/conversations/c1/messages": (200, {
+                "conversation_id": "c1",
+                "messages": [{"seq": 1, "msg_id": "m1", "sender_uid": PEER, "content": "咩"}],
+                "last_seq": 1, "before_seq": 2, "has_more": False,
+            }),
+            "/api/v1/conversations": (200, {"conversations": [
+                {"conversation_id": "c1", "peer": {"uid": PEER}, "last_seq": 1},
+            ]}),
+        },
+    )
+    request = _request("GET", f"/api/im/conversations/{PEER}", user=user)
+    request.match_info["peer_uid"] = PEER
+    body = _body(_run(open_conversation(request)))
+    assert body["last_read_seq"] == 0
+    assert body["has_more"] is False
 
 
 def test_open_conversation_without_history_is_empty_thread(secrets, user, bound, monkeypatch):
@@ -365,6 +394,101 @@ def test_get_messages_requires_conversation_id(secrets, user, bound):
     request = _request("GET", "/api/im/messages", user=user)
     response = _run(get_messages(request))
     assert response.status == 400
+
+
+def test_get_messages_before_seq_pages_older(secrets, user, bound, monkeypatch):
+    """上滑翻旧：`before_seq` 原样带给牧笛，页面拿到的是升序的一页旧消息。"""
+    calls = _fake_flute(
+        monkeypatch,
+        routes={"/api/v1/conversations/c1/messages": (200, {
+            "conversation_id": "c1", "last_seq": 105, "before_seq": 86,
+            "messages": [{"seq": 66, "msg_id": "m66", "sender_uid": PEER, "content": "旧"}],
+            "has_more": True,
+        })},
+    )
+    request = _request(
+        "GET", "/api/im/messages", user=user,
+        query={"conversation_id": "c1", "before_seq": "86", "limit": "20"},
+    )
+    body = _body(_run(get_messages(request)))
+    assert body["messages"][0]["seq"] == 66
+    assert body["before_seq"] == 86
+    assert body["has_more"] is True
+    assert calls[0][1] == "/api/v1/conversations/c1/messages?before_seq=86&limit=20"
+
+
+def test_get_messages_rejects_both_cursors(secrets, user, bound, monkeypatch):
+    """两个游标互斥：本地就 400，不拿脏请求去试探上游。"""
+    calls = _fake_flute(monkeypatch, routes={})
+    request = _request(
+        "GET", "/api/im/messages", user=user,
+        query={"conversation_id": "c1", "after_seq": "4", "before_seq": "86"},
+    )
+    response = _run(get_messages(request))
+    assert response.status == 400
+    assert calls == []
+
+
+def test_get_messages_rejects_dirty_before_seq(secrets, user, bound, monkeypatch):
+    calls = _fake_flute(monkeypatch, routes={})
+    request = _request(
+        "GET", "/api/im/messages", user=user,
+        query={"conversation_id": "c1", "before_seq": "abc"},
+    )
+    response = _run(get_messages(request))
+    assert response.status == 400
+    assert calls == []
+
+
+# ── 7. 已读回执（设计 §14）──────────────────────────────
+
+
+def test_post_receipt_marks_read_upstream(secrets, user, bound, monkeypatch):
+    calls = _fake_flute(
+        monkeypatch,
+        routes={"/api/v1/conversations/c1/receipts": (200, {
+            "conversation_id": "c1", "uid": UID, "seq": 105,
+            "delivered_seq": 105, "read_seq": 105, "state": "read", "device_id": "",
+        })},
+    )
+    request = _request("POST", "/api/im/receipts", user=user,
+                       body={"conversation_id": "c1", "seq": 105})
+    response = _run(post_receipt(request))
+    assert response.status == 200
+    body = _body(response)
+    assert body["ok"] is True and body["read_seq"] == 105
+    method, path, payload, token = calls[0]
+    assert (method, path) == ("POST", "/api/v1/conversations/c1/receipts")
+    assert payload == {"seq": 105, "state": "read"}
+    assert token == bound
+
+
+def test_post_receipt_zero_seq_is_noop_success(secrets, user, bound, monkeypatch):
+    """seq=0 = 还没读到任何一条：成功但不打扰上游。"""
+    calls = _fake_flute(monkeypatch, routes={})
+    request = _request("POST", "/api/im/receipts", user=user,
+                       body={"conversation_id": "c1", "seq": 0})
+    response = _run(post_receipt(request))
+    assert response.status == 200
+    assert _body(response)["read_seq"] == 0
+    assert calls == []
+
+
+def test_post_receipt_requires_conversation_and_seq(secrets, user, bound):
+    missing_cid = _run(post_receipt(_request(
+        "POST", "/api/im/receipts", user=user, body={"seq": 3})))
+    assert missing_cid.status == 400
+    bad_seq = _run(post_receipt(_request(
+        "POST", "/api/im/receipts", user=user,
+        body={"conversation_id": "c1", "seq": "abc"})))
+    assert bad_seq.status == 400
+
+
+def test_post_receipt_without_credential_is_503(secrets, user):
+    request = _request("POST", "/api/im/receipts", user=user,
+                       body={"conversation_id": "c1", "seq": 1})
+    response = _run(post_receipt(request))
+    assert response.status == 503
 
 
 # ── 7. 发送 ────────────────────────────────────────────
