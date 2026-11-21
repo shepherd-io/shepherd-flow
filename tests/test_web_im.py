@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import time
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from aiohttp import web
@@ -281,6 +282,41 @@ def test_open_conversation_existing_returns_history(secrets, user, bound, monkey
     assert body["conversation_id"] == "c1"
     assert [m["seq"] for m in body["messages"]] == [1, 2]
     assert body["last_seq"] == 2
+
+
+def test_open_conversation_returns_tail_not_head(secrets, user, bound, monkeypatch):
+    """长会话要**最近** 80 条，不是最早 80 条。
+
+    回归：`?limit=N` 在牧笛侧是「seq 升序取前 N 条」，直接把 limit 透传会把
+    新消息全部截掉 —— 用户看到的是几小时前的历史，最后一条是别人的旧消息。
+    """
+    total = 250
+    paths: list[str] = []
+
+    async def _call(method, path, *, token, body=None, timeout=None):
+        paths.append(path)
+        if not path.startswith("/api/v1/conversations/c1/messages"):
+            return 200, {"conversations": [
+                {"conversation_id": "c1", "peer": {"uid": PEER},
+                 "last_seq": total, "last_message_at": "2026-11-21 13:00:00"},
+            ]}
+        after = int(parse_qs(urlparse(path).query).get("after_seq", ["0"])[0])
+        limit = int(parse_qs(urlparse(path).query).get("limit", ["200"])[0])
+        upper = min(after + limit, total)
+        rows = [{"seq": s, "msg_id": f"m{s}", "sender_uid": PEER, "content": str(s)}
+                for s in range(after + 1, upper + 1)]
+        return 200, {"conversation_id": "c1", "messages": rows,
+                     "last_seq": total, "has_more": upper < total}
+
+    monkeypatch.setattr(im, "flute_call", _call)
+    request = _request("GET", f"/api/im/conversations/{PEER}?limit=80", user=user)
+    request.match_info["peer_uid"] = PEER
+    body = _body(_run(open_conversation(request)))
+    seqs = [m["seq"] for m in body["messages"]]
+    assert len(seqs) == 80
+    assert seqs[-1] == total
+    assert seqs[0] == total - 79
+    assert len(paths) >= 2          # 翻过页，不是只读第一屏
 
 
 def test_open_conversation_without_history_is_empty_thread(secrets, user, bound, monkeypatch):

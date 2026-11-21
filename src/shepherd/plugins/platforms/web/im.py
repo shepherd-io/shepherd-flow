@@ -356,14 +356,27 @@ async def open_conversation(request: web.Request) -> web.Response:
     cid = summary["conversation_id"]
     rows: list[dict] = []
     if cid:
-        status, page = await flute_call(
-            "GET",
-            f"/api/v1/conversations/{cid}/messages?limit={limit}",
-            token=token,
-        )
-        if status != 200 or not isinstance(page, dict):
-            return _upstream_error(status, page)
-        rows = [message_view(m) for m in (page.get("messages") or []) if isinstance(m, dict)]
+        # 历史要的是**最近** limit 条，不是最早 limit 条。
+        # 牧笛的 `?limit=N` 是「seq 升序取前 N 条」（after_seq 的补齐语义），
+        # 直接用它会让长会话永远看不到新消息 —— 只能翻到底再截尾。
+        collected: list[dict] = []
+        cursor = 0
+        for _ in range(20):                     # 上限 20 页（4000 条），防跑飞
+            status, page = await flute_call(
+                "GET",
+                f"/api/v1/conversations/{cid}/messages?after_seq={cursor}&limit=200",
+                token=token,
+            )
+            if status != 200 or not isinstance(page, dict):
+                return _upstream_error(status, page)
+            batch = [m for m in (page.get("messages") or []) if isinstance(m, dict)]
+            collected.extend(batch)
+            if not page.get("has_more") or not batch:
+                break
+            cursor = _int(batch[-1].get("seq"))
+            if cursor <= 0:
+                break
+        rows = [message_view(m) for m in collected[-limit:]]
 
     peer = conv.get("peer") or {}
     return web.json_response(
