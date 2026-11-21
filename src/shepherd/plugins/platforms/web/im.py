@@ -184,7 +184,18 @@ def contact_view(agent: dict) -> dict | None:
 
 def message_view(row: dict) -> dict:
     """一条牧笛消息 ⇒ 页面气泡需要的字段（uid 是身份，handle 只作显示）。"""
+
+    def _reactions(value: Any) -> list[dict]:
+        """表情聚合原样透传：``[{emoji, count, mine, system}]``（设计 §7.3）。
+
+        壳不认识表情也不该丢它们 —— 旧页面忽略这个字段即可（向前兼容）。
+        """
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, dict)]
+
     return {
+        "id": _int(row.get("id")),
         "seq": _int(row.get("seq")),
         "msg_id": str(row.get("msg_id") or ""),
         "sender_uid": str(row.get("sender_uid") or ""),
@@ -193,6 +204,7 @@ def message_view(row: dict) -> dict:
         "msg_type": str(row.get("msg_type") or "chat"),
         "content": str(row.get("content") or ""),
         "created_at": str(row.get("created_at") or ""),
+        "reactions": _reactions(row.get("reactions")),
     }
 
 
@@ -474,6 +486,87 @@ async def post_message(request: web.Request) -> web.Response:
     )
 
 
+# ── 表情回应（设计 §七）：只是转发，聚合与真源都在牧笛 ──────────
+
+
+def _reaction_ref(request: web.Request) -> str:
+    """路径里的 ``{msg_id}``：ULID 或数值行号，牧笛两种都认。"""
+    return str(request.match_info.get("msg_id") or "").strip()
+
+
+def _reaction_response(status: int, payload: Any) -> web.Response:
+    """把牧笛的表情回包如实转给页面（含 ``reactions`` 聚合）。
+
+    ⚠️ 不套 :func:`_upstream_error` 的「401/403 ⇒ 未绑定」映射：表情接口的 403
+    是**语义拒绝**（A2A 会话不给加表情），凭据本身是有效的。把它说成「未绑定」
+    会让页面提示一条完全不相干的错误。
+    """
+    if status == 200 and isinstance(payload, dict):
+        body = {"ok": True}
+        body.update(payload)
+        return web.json_response(body, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+    if status == 403 and isinstance(payload, dict):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": str(payload.get("error") or "不允许这个操作"),
+                "upstream_status": 403,
+                "upstream_code": str(payload.get("code") or ""),
+            },
+            status=403,
+            dumps=lambda o: json.dumps(o, ensure_ascii=False),
+        )
+    return _upstream_error(status, payload)
+
+
+async def post_reaction(request: web.Request) -> web.Response:
+    """``POST /api/im/messages/{msg_id}/reactions`` —— ``{emoji}`` 加一个表情。
+
+    壳不做聚合、不做校验：白名单、会话参与者、A2A 门禁全在牧笛侧 ——
+    两边各判一次就会出现「页面能加、真源没有」的分裂。
+    """
+    _user, token, error = _need_user(request)
+    if error is not None:
+        return error
+
+    ref = _reaction_ref(request)
+    if not ref:
+        return web.json_response({"ok": False, "error": "缺 msg_id"}, status=400)
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return web.json_response({"ok": False, "error": "JSON 无效"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+
+    status, payload = await flute_call(
+        "POST",
+        f"/api/v1/messages/{quote(ref, safe='')}/reactions",
+        token=token,
+        body={"emoji": body.get("emoji")},
+    )
+    return _reaction_response(status, payload)
+
+
+async def delete_reaction(request: web.Request) -> web.Response:
+    """``DELETE /api/im/messages/{msg_id}/reactions/{emoji}`` —— 取消自己加的表情。"""
+    _user, token, error = _need_user(request)
+    if error is not None:
+        return error
+
+    ref = _reaction_ref(request)
+    emoji = str(request.match_info.get("emoji") or "").strip()
+    if not ref or not emoji:
+        return web.json_response({"ok": False, "error": "缺 msg_id 或 emoji"}, status=400)
+
+    status, payload = await flute_call(
+        "DELETE",
+        f"/api/v1/messages/{quote(ref, safe='')}/reactions/{quote(emoji, safe='')}",
+        token=token,
+    )
+    return _reaction_response(status, payload)
+
+
 # ── 事件账本 / 事件流（P0-B：把牧笛的过程面接进网页）─────────
 
 
@@ -669,5 +762,10 @@ def register(app: web.Application) -> None:
     app.router.add_get("/api/im/conversations/{peer_uid}", open_conversation)
     app.router.add_get("/api/im/messages", get_messages)
     app.router.add_post("/api/im/messages", post_message)
+    # 表情回应（设计 §七）：转发到牧笛，聚合真源在那边
+    app.router.add_post("/api/im/messages/{msg_id}/reactions", post_reaction)
+    app.router.add_delete(
+        "/api/im/messages/{msg_id}/reactions/{emoji}", delete_reaction
+    )
     app.router.add_get("/api/im/events", events)
     app.router.add_get("/api/im/stream", stream_events)

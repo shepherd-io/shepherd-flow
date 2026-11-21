@@ -31,12 +31,14 @@ from shepherd.plugins.platforms.web.auth import (
 from shepherd.plugins.platforms.web.im import (
     UNBOUND_ERROR,
     contact_view,
+    delete_reaction,
     get_contacts,
     get_messages,
     message_view,
     open_conversation,
     pick_conversation,
     post_message,
+    post_reaction,
 )
 
 UID = "HUMANAAAA0000001"
@@ -768,3 +770,106 @@ def test_shutdown_releases_live_stream_instead_of_waiting_out(secrets, user, bou
             await up_runner.cleanup()
 
     _run(_case())
+
+
+# ── 9. 表情回应（设计 §七）：只转发，聚合真源在牧笛 ──────────
+
+
+def test_message_view_passes_reactions_through():
+    view = message_view(
+        {
+            "seq": 3,
+            "msg_id": "m1",
+            "reactions": [
+                {"emoji": "👍", "count": 2, "mine": True, "system": False},
+                {"emoji": "👀", "count": 1, "mine": False, "system": True},
+            ],
+        }
+    )
+    assert [r["emoji"] for r in view["reactions"]] == ["👍", "👀"]
+    assert view["reactions"][1]["system"] is True
+    assert view["id"] == 0          # 缺 id 时退化到 0，不炸读接口
+
+
+def test_message_view_without_reactions_is_empty_list():
+    assert message_view({"seq": 1, "reactions": None})["reactions"] == []
+    assert message_view({"seq": 1})["reactions"] == []
+
+
+def _rx_request(method, path, *, user=None, body=None, **match_info):
+    """带 ``match_info`` 的假请求（``request.match_info`` 是只读缓存属性，不能后赋）。"""
+    request = make_mocked_request(method, path, match_info=match_info)
+    if user is not None:
+        request["user"] = user
+    if body is not None:
+
+        async def _json():
+            return body
+
+        request.json = _json  # type: ignore[method-assign]
+    return request
+
+
+def test_post_reaction_forwards_emoji_and_credential(secrets, user, bound, monkeypatch):
+    calls = _fake_flute(
+        monkeypatch,
+        routes={"/api/v1/messages/m1/reactions": (200, {
+            "ok": True, "action": "add", "msg_id": "m1", "message_id": 11,
+            "reactions": [{"emoji": "👍", "count": 1, "mine": True, "system": False}],
+        })},
+    )
+    request = _rx_request("POST", "/api/im/messages/m1/reactions", user=user,
+                          body={"emoji": "👍"}, msg_id="m1")
+    response = _run(post_reaction(request))
+
+    assert response.status == 200
+    body = _body(response)
+    assert body["action"] == "add"
+    assert body["reactions"][0]["mine"] is True
+    method, path, payload, token = calls[0]
+    assert (method, path) == ("POST", "/api/v1/messages/m1/reactions")
+    assert payload == {"emoji": "👍"}
+    assert token == bound
+
+
+def test_delete_reaction_percent_encodes_emoji(secrets, user, bound, monkeypatch):
+    calls = _fake_flute(
+        monkeypatch,
+        routes={"/api/v1/messages/m1/reactions/": (200, {
+            "ok": True, "action": "remove", "msg_id": "m1", "reactions": [],
+        })},
+    )
+    request = _rx_request("DELETE", "/api/im/messages/m1/reactions/x", user=user,
+                          msg_id="m1", emoji="👍")
+    response = _run(delete_reaction(request))
+
+    assert response.status == 200
+    assert _body(response)["action"] == "remove"
+    method, path, _payload, _token = calls[0]
+    assert method == "DELETE"
+    assert path == "/api/v1/messages/m1/reactions/%F0%9F%91%8D", path
+
+
+def test_post_reaction_propagates_a2a_rejection(secrets, user, bound, monkeypatch):
+    _fake_flute(
+        monkeypatch,
+        routes={"/api/v1/messages/m1/reactions": (403, {
+            "error": "A2A 会话不支持表情回应（表情只给人看）",
+            "code": "a2a_not_supported",
+        })},
+    )
+    request = _rx_request("POST", "/api/im/messages/m1/reactions", user=user,
+                          body={"emoji": "👍"}, msg_id="m1")
+    response = _run(post_reaction(request))
+
+    assert response.status == 403
+    body = _body(response)
+    assert body["ok"] is False
+    assert body["upstream_code"] == "a2a_not_supported"
+
+
+def test_reaction_requires_bound_credential(secrets, user):
+    request = _rx_request("POST", "/api/im/messages/m1/reactions", user=user,
+                          body={"emoji": "👍"}, msg_id="m1")
+    response = _run(post_reaction(request))
+    assert response.status == 503
