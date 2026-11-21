@@ -419,3 +419,55 @@ def load_flute_token(secrets_dir: str, username: str) -> str:
             return f.read().strip()
     except OSError:
         return ""
+
+
+# ── 牧笛人类凭据（device_key）────────────────────────────
+#
+# ``web-secrets/<username>.json``，内容是一枚牧笛 ``device_key``（明文）：
+#
+#     {"device_key": "dk_…", "uid": "K8PM…", "label": "web"}
+#
+# 这份文件就是「这个网页账号在牧笛上的身份」。**它只按用户取** —— 绝不由
+# 全局 ``FLUTE_TOKEN`` 兜底：那会把网页消息署名为管理员，等于所有人共用一
+# 个身份（设计 §4）。文件权限 0600，不写日志、不进仓库。
+
+CREDENTIAL_FILE_SUFFIX = ".json"
+
+
+def credential_path(secrets_dir: str, username: str) -> str:
+    safe = "".join(c for c in username if c.isalnum() or c in "-_")
+    return os.path.join(secrets_dir, f"{safe}{CREDENTIAL_FILE_SUFFIX}")
+
+
+def load_flute_credential(secrets_dir: str, username: str) -> str:
+    """取该用户的牧笛凭据（device_key）。没有 ⇒ 空串（调用方回 503）。
+
+    兼容两种形状（都只在**该用户自己的文件**里）：
+      · ``<username>.json``  —— 现代形状，``device_key`` 字段（也认 ``token``）
+      · ``<username>.flute-token`` —— B1 之前的单用户令牌文件，纯文本
+    两条都按用户名隔离；任何情况下都不读进程级 ``FLUTE_TOKEN``。
+    """
+    if not username:
+        return ""
+    path = credential_path(secrets_dir, username)
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        raw = ""
+    if raw:
+        if raw.startswith("{"):
+            import json as _json
+
+            try:
+                data = _json.loads(raw)
+            except ValueError:
+                return ""
+            if isinstance(data, dict):
+                for key in ("device_key", "token", "agent_key"):
+                    value = str(data.get(key) or "").strip()
+                    if value:
+                        return value
+            return ""
+        return raw                      # 允许直接写一行凭据
+    return load_flute_token(secrets_dir, username)

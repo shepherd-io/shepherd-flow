@@ -11,7 +11,7 @@ const panel = document.getElementById('panel');
 const form = document.getElementById('say-form');
 const input = document.getElementById('say-input');
 
-const KIND_LABEL = { agent: '智能体', flute: '牧笛', vertical: '垂类' };
+const KIND_LABEL = { agent: '智能体', im: '智能体', flute: '牧笛', vertical: '垂类' };
 
 /* 手机：两级结构（会话列表 → 会话）。桌面端不用这套。 */
 const mqMobile = window.matchMedia('(max-width: 900px)');
@@ -58,12 +58,18 @@ function enterChat(tab) {
 }
 const PLACEHOLDER = {
   agent: '对牧羊人说点什么…',
+  im: '说点什么…',
   flute: '牧笛通道：当前只读（人类身份发送待接入）',
   vertical: '垂类面板…',
 };
 
-const state = { tabs: [], activeId: '', es: null, timer: null, lastStory: null };
+const state = {
+  tabs: [], activeId: '', es: null, timer: null, lastStory: null,
+  // 当前打开的一对一会话：conversation_id / 已渲染到的 seq / 已见过的 msg_id
+  im: { uid: '', cid: '', seq: 0, seen: new Set(), polling: false },
+};
 let currentUser = null;
+let imMode = false;
 
 function csrfToken() {
   const hit = document.cookie.split('; ').find((c) => c.startsWith('sh_csrf='));
@@ -124,11 +130,20 @@ async function loadTabs() {
   state.tabs = await res.json();
 
   tabsEl.innerHTML = '';
+  imMode = state.tabs.some((t) => t.kind === 'im');
+  document.body.classList.toggle('im-mode', imMode);
   state.tabs.forEach((t) => {
     const li = el('li', 'tab');
     li.dataset.id = t.id;
+    if (t.kind === 'im') li.dataset.online = t.online ? '1' : '0';
 
     const head = el('div', 'tab-head');
+    if (t.kind === 'im') {
+      // 在线绿点 / 离线灰点：联系人列表一眼看出谁在
+      const dot = el('span', 'dot');
+      dot.title = t.online ? '在线' : '离线（消息会补达）';
+      head.appendChild(dot);
+    }
     head.appendChild(el('span', 'tab-title', t.title));
     head.appendChild(el('span', 'tab-kind', KIND_LABEL[t.kind] || t.kind));
     li.appendChild(head);
@@ -170,7 +185,8 @@ function activate(id) {
   enterChat(tab);
 
   stopLive();
-  if (tab.kind === 'flute') startFlute(tab);
+  if (tab.kind === 'im') startIm(tab);
+  else if (tab.kind === 'flute') startFlute(tab);
   else startChat(tab);
 }
 
@@ -297,6 +313,111 @@ function startFlute(tab) {
   state.timer = setInterval(tick, 2500);
 }
 
+/* ── 一对一会话（牧笛 IM）：历史 + 3 秒增量轮询 ───────── */
+
+const IM_POLL_MS = 3000;
+
+function imReset() {
+  state.im = { uid: '', cid: '', seq: 0, seen: new Set() };
+}
+
+function imMessageNode(m, tab) {
+  const mine = !!(m.sender_uid && currentUser && m.sender_uid === currentUser.uid);
+  return bubble(mine ? '我' : (m.sender_handle || tab.title), m.content || '', mine);
+}
+
+/* 同一条消息只画一次：乐观插入与轮询/回包靠 msg_id 去重 */
+function imAppend(m, tab) {
+  const key = m.msg_id || ('seq:' + m.seq);
+  if (key && state.im.seen.has(key)) return false;
+  if (key) state.im.seen.add(key);
+  if (typeof m.seq === 'number' && m.seq > state.im.seq) state.im.seq = m.seq;
+  imMessageNode(m, tab);
+  return true;
+}
+
+async function imLoad(tab) {
+  imReset();
+  state.im.uid = tab.uid;
+  if (tab.error || !tab.uid) {
+    input.disabled = true;
+    modeBadge.textContent = '未绑定';
+    note(tab.error || '这个联系人没有牧笛 uid', true);
+    return;
+  }
+  input.disabled = false;
+  input.placeholder = PLACEHOLDER.im;
+  modeBadge.textContent = tab.online ? '在线' : '离线 · 消息会补达';
+
+  try {
+    const res = await fetch(`api/im/conversations/${encodeURIComponent(tab.uid)}?limit=80`);
+    if (needLogin(res)) return;
+    const data = await res.json();
+    if (!data.ok) { note(data.error || '会话读取失败', true); return; }
+    state.im.cid = data.conversation_id || '';
+    state.im.seq = data.last_seq || 0;
+    (data.messages || []).forEach((m) => imAppend(m, tab));
+    if (!(data.messages || []).length) note('还没有消息，说第一句吧');
+  } catch (err) {
+    note(`会话读取失败：${err}`, true);
+  }
+  scrollDown();
+}
+
+async function imTick(tab) {
+  if (!state.im.cid) return;                          // 会话要等第一条消息才建出来
+  if (document.visibilityState !== 'visible') return;  // 页面不可见不轮询
+  try {
+    const res = await fetch(
+      `api/im/messages?conversation_id=${encodeURIComponent(state.im.cid)}&after_seq=${state.im.seq}&limit=50`
+    );
+    if (needLogin(res)) return;
+    const data = await res.json();
+    if (!data.ok) return;
+    (data.messages || []).forEach((m) => imAppend(m, tab));
+  } catch { /* 下一轮再试，不打扰用户 */ }
+}
+
+function startIm(tab) {
+  imLoad(tab);
+  state.timer = setInterval(() => imTick(tab), IM_POLL_MS);
+}
+
+/* 发送：先乐观插入，再等回包；失败要说清楚（503 = 该账号未绑定牧笛身份） */
+async function sendIm(tab, text) {
+  const clientMsgId = (window.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `${Date.now()}${Math.random().toString(16).slice(2)}`;
+  imAppend({ msg_id: clientMsgId, seq: 0, sender_uid: (currentUser && currentUser.uid) || '', content: text }, tab);
+
+  input.value = '';
+  autoGrow();
+
+  try {
+    const res = await fetch('api/im/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken() },
+      body: JSON.stringify({
+        to: tab.uid,
+        content: text,
+        client_msg_id: clientMsgId,
+        conversation_id: state.im.cid || undefined,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      note(`发送失败 HTTP ${res.status}${data.error ? '：' + data.error : ''}`, true);
+      return;
+    }
+    if (data.conversation_id) state.im.cid = data.conversation_id;
+    const msg = data.message || {};
+    if (msg.msg_id) state.im.seen.add(msg.msg_id);
+    if (typeof msg.seq === 'number' && msg.seq > state.im.seq) state.im.seq = msg.seq;
+  } catch (err) {
+    note(`发送失败：${err}`, true);
+  }
+}
+
 /* ── 发送（仅直连智能体页签）────────────────────────── */
 
 /* iOS 键盘高度：让输入区跟着键盘上移，而不是被盖住 */
@@ -333,7 +454,14 @@ form.addEventListener('submit', async (ev) => {
   if (!text) return;
 
   const tab = state.tabs.find((t) => t.id === state.activeId);
-  if (!tab || tab.kind === 'flute') return;
+  if (!tab) return;
+  // 一对一会话：走牧笛（以登录者 uid 署名）
+  if (tab.kind === 'im') {
+    if (input.disabled) return;
+    await sendIm(tab, text);
+    return;
+  }
+  if (tab.kind === 'flute') return;
 
   const mine = el('div', 'msg me');
   mine.appendChild(el('span', 'meta', '我'));
@@ -392,7 +520,14 @@ const panelToggle = document.getElementById('panel-toggle');
 const panelClose = document.getElementById('panel-close');
 
 if (backBtn) backBtn.addEventListener('click', enterList);
-if (panelToggle) panelToggle.addEventListener('click', () => panelCol.classList.toggle('open'));
+if (panelToggle) panelToggle.addEventListener('click', () => {
+  // 双栏 IM 形态下，桌面的「面板」是把右栏收/放出来（不挤掉会话）
+  if (!isMobile() && document.body.classList.contains('im-mode')) {
+    document.body.classList.toggle('im-panel');
+    return;
+  }
+  panelCol.classList.toggle('open');
+});
 if (panelClose) panelClose.addEventListener('click', () => panelCol.classList.remove('open'));
 
 /* 横竖屏 / 窗口变化：回到对应结构 */

@@ -166,6 +166,31 @@ button:hover { filter: brightness(1.08); }
 .tab-title { font-size: 14px; }
 .tab-kind { font-size: 11px; color: var(--muted); }
 
+/* ── 联系人（B2）：在线状态点 + 双栏 ── */
+.tab-head { display: flex; align-items: center; gap: 6px; }
+.tab .dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  opacity: .55;
+}
+.tab[data-online="1"] .dot {
+  background: #3ecf8e;
+  opacity: 1;
+  box-shadow: 0 0 0 2px rgba(62, 207, 142, .18);
+}
+
+/* 企业 IM 双栏：左边联系人、右边会话；右栏面板收进「面板」按钮 */
+@media (min-width: 901px) {
+  body.im-mode main.shell { grid-template-columns: 232px minmax(0, 1fr); }
+  body.im-mode #col-panel { display: none; }
+  body.im-mode #panel-toggle { display: inline-flex; }
+  body.im-mode.im-panel main.shell { grid-template-columns: 232px minmax(0, 1fr) 380px; }
+  body.im-mode.im-panel #col-panel { display: flex; }
+}
+
 /* ── 右栏面板 ── */
 #col-panel { overflow: hidden; }
 

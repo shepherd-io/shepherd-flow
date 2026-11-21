@@ -31,6 +31,7 @@ from .auth import (
     SESSION_TTL,
     AuthStore,
     User,
+    load_flute_credential,
     load_flute_token,
 )
 from .identity_link import ensure_uid
@@ -105,7 +106,12 @@ def _load_shell(ui_dir: "str | None") -> tuple[Path, dict]:
 #:   ``none``        —— 永远免登录（只允许内网；公网别用）
 WEB_AUTH = os.environ.get("WEB_AUTH", "auto").strip().lower()
 #: 站点对外 origin（如 ``https://example.com``）：CSRF 校验的唯一真源。
+#: 一个实例可能被多个域名访问（``…/app/`` 挂在两个域名下），因此这里接受
+#: **逗号分隔的一组**；哪个域名来的请求都行，但必须逐个精确匹配。
 WEB_PUBLIC_ORIGIN = os.environ.get("WEB_PUBLIC_ORIGIN", "").rstrip("/")
+WEB_PUBLIC_ORIGINS = tuple(
+    o.strip().rstrip("/") for o in WEB_PUBLIC_ORIGIN.split(",") if o.strip()
+)
 #: 账户库与令牌目录（与 SHEPHERD_HOME 同根，删目录即卸载）。
 WEB_DB = os.environ.get("WEB_DB", "")
 WEB_SECRETS_DIR = os.environ.get("WEB_SECRETS_DIR", "")
@@ -125,8 +131,11 @@ PUBLIC_PATHS = {
 
 #: 牧笛地址：只读代理用；默认本机生产实例。
 FLUTE_URL = os.environ.get("FLUTE_URL", "http://127.0.0.1:8765").rstrip("/")
-#: 以人类身份往牧笛发消息所需的令牌；未配置 ⇒ /api/flute/send 明确 503。
-FLUTE_TOKEN = os.environ.get("FLUTE_TOKEN", "").strip()
+#: ⚠️ 历史遗留：进程级「人类令牌」。B2 起**不再使用** —— 网页消息必须以
+#: **登录者自己的** device_key 署名（``web-secrets/<username>.json``），
+#: 用全局令牌等于把所有人的消息都署成管理员。这里只读出来做「是否仍配置」
+#: 的可见性，任何发送路径都不许回落到它。
+FLUTE_TOKEN_LEGACY_CONFIGURED = bool(os.environ.get("FLUTE_TOKEN", "").strip())
 #: 牧笛通道页签最多几个（其余留待「更多」）。
 FLUTE_TAB_LIMIT = int(os.environ.get("FLUTE_TAB_LIMIT", "5"))
 #: 置顶的私聊通道（逗号分隔）。默认空 —— 内核不认识任何具体部署的通道 id，
@@ -263,6 +272,61 @@ async def _flute_tabs() -> list[dict]:
     return tabs
 
 
+async def _im_tabs(user: Any) -> list[dict]:
+    """左栏 = 活着的智能体（企业 IM 的联系人语义，设计 §3）。
+
+    - 有凭据 + 牧笛可达 ⇒ 每个活 agent 一条页签，带 ``online`` 与最后一条消息
+    - 没有凭据 ⇒ 一条明确的「未绑定牧笛身份」（不许假成功、不许空列表装死）
+    - 牧笛不可达 ⇒ 一条「牧笛未连接」
+    """
+    from . import im
+
+    token = im.credential_for(user) if user is not None else ""
+    if not token:
+        return [
+            {
+                "id": "im:unbound",
+                "kind": "im",
+                "title": "未绑定牧笛身份",
+                "uid": "",
+                "online": False,
+                "error": im.UNBOUND_ERROR,
+                "panel": "panel/default.html",
+            }
+        ]
+
+    status, contacts, _by_peer = await im.fetch_contacts(token)
+    if contacts is None:
+        return [
+            {
+                "id": "im:offline",
+                "kind": "im",
+                "title": "牧笛未连接",
+                "uid": "",
+                "online": False,
+                "error": f"牧笛返回 {status}",
+                "panel": "panel/default.html",
+            }
+        ]
+
+    return [
+        {
+            "id": f"im:{c['uid']}",
+            "kind": "im",
+            "title": c["display_name"],
+            "uid": c["uid"],
+            "handle": c["handle"],
+            "online": bool(c.get("online")),
+            "conversation_id": c.get("conversation_id", ""),
+            "last_seq": c.get("last_seq", 0),
+            "last": c.get("last_text", ""),
+            "last_at": c.get("last_at", ""),
+            "panel": "panel/default.html",
+        }
+        for c in contacts
+    ]
+
+
 def create_app(
     adapter: WebAdapter,
     gateway: Any = None,
@@ -308,6 +372,11 @@ def create_app(
     from .convapi import register as register_convapi
 
     register_convapi(app)
+
+    # B2：网页 = 牧笛的人类客户端（联系人 / 1:1 会话 / 按用户凭据收发）
+    from . import im as im_module
+
+    im_module.register(app)
     app.router.add_get("/api/flute/channels", _flute_channels)
     app.router.add_get("/api/flute/messages", _flute_messages)
     app.router.add_post("/api/flute/send", _flute_send)
@@ -387,7 +456,7 @@ def _clear_cookies(resp: web.StreamResponse) -> None:
 def _csrf_ok(request: web.Request) -> bool:
     """Origin 精确匹配 + 双提交令牌。"""
     origin = request.headers.get("Origin", "").rstrip("/")
-    if WEB_PUBLIC_ORIGIN and origin != WEB_PUBLIC_ORIGIN:
+    if WEB_PUBLIC_ORIGINS and origin not in WEB_PUBLIC_ORIGINS:
         return False
     cookie = request.cookies.get(COOKIE_CSRF, "")
     header = request.headers.get("X-CSRF-Token", "")
@@ -593,11 +662,12 @@ async def _me(request: web.Request) -> web.Response:
     from shepherd.paths import get_data_dir
 
     user = request.get("user")
-    data = user.as_dict() if user else None
-    if data:
+    data = user.as_dict() if user is not None else None
+    if user is not None and data is not None:
         secrets_dir = WEB_SECRETS_DIR or os.path.join(get_data_dir(), "web-secrets")
-        data["flute_bound"] = bool(user.flute_agent) and bool(
-            load_flute_token(secrets_dir, user.username)
+        # 「绑定」= 有 uid + 有一枚只属于这个账号的牧笛凭据（device_key）。
+        data["flute_bound"] = bool(user.uid) and bool(
+            load_flute_credential(secrets_dir, user.username)
         )
     return web.json_response(
         {"ok": True, "auth": bool(request.app.get("auth_enabled")), "user": data},
@@ -811,11 +881,16 @@ async def _history(request: web.Request) -> web.Response:
 
 async def _api_tabs(request: web.Request) -> web.Response:
     override = request.app["tabs_override"]
+    user = request.get("user")
     if override is not None:
         tabs = copy.deepcopy(override)
-    else:
-        # 深拷贝：下面会往每个 tab 里写 last/panel，浅拷贝会把全局常量改脏
+    elif not request.app.get("auth_enabled"):
+        # 免登录形态（本机开发 / echo 模式）保留旧的直连页签：没有登录者，
+        # 就没有「以谁的身份上牧笛」可言。
         tabs = copy.deepcopy(DEFAULT_TABS) + await _flute_tabs()
+    else:
+        # 登录态：网页是牧笛的人类客户端，左栏是联系人（活着的智能体）
+        tabs = await _im_tabs(user)
 
     vert = request.app.get("vertical")
     if vert is not None and vert.panel:
@@ -897,19 +972,22 @@ async def _flute_messages(request: web.Request) -> web.Response:
 
 
 async def _flute_send(request: web.Request) -> web.Response:
-    """以登录用户的牧笛身份发一条 —— 令牌按账户取，不再用全局令牌。"""
+    """以登录用户的牧笛身份发一条（旧的频道语义）。
+
+    B2 起凭据**只按用户取**：``web-secrets/<username>.json`` 里的 device_key。
+    没有就是 503 —— 绝不回落到进程级 ``FLUTE_TOKEN``（那会把消息署成管理员）。
+    """
     from shepherd.paths import get_data_dir
 
     user = request.get("user")
     secrets_dir = WEB_SECRETS_DIR or os.path.join(get_data_dir(), "web-secrets")
-    token = load_flute_token(secrets_dir, user.username) if user else ""
-    token = token or FLUTE_TOKEN
+    token = load_flute_credential(secrets_dir, user.username) if user is not None else ""
     agent_id = getattr(user, "flute_agent", "") or ""
     if not token or not agent_id:
         return web.json_response(
             {
                 "ok": False,
-                "error": "该账户还没有绑定牧笛身份（需要 agent + token）",
+                "error": "该账号未绑定牧笛身份（缺 device_key / 牧笛 uid）",
             },
             status=503,
         )
