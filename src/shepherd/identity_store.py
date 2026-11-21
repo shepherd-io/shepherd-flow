@@ -1,0 +1,981 @@
+"""内核身份账本 · Identity ledger — uid 的**唯一落账位置**。
+
+真源：``docs/design/unified-uid.md`` §四（数据模型）/ §八（迁移第 1 档）
+
+问题 · Why
+----------
+内核侧此前**没有任何身份表**：``runtime.db`` 只有 ``user_bindings`` /
+``session_bindings``，两者存的是渠道 ID 字符串；智能体身份只在
+``profiles/<p>/agent.json``（凭据快照），人类没有任何落账位置。
+
+于是「同一个人在不同应用里是不同的人」成为结构性事实 —— 渠道标识被当成了身份。
+本模块把「**这个人是谁**」（``identities.uid``）与「**怎么找到这个人**」
+（``account_bindings``）彻底分开。
+
+表 · Tables
+------------
+===============  ==========================================================
+identities       uid 真源：``kind`` / ``handle`` / ``display_name`` / ``status``
+account_bindings ``(channel, claim, external_id) → uid``，PK 三列；解绑软删
+identity_unresolved 解析失败的审计行（不丢消息，按匿名来源处理）
+account_binding_history 绑定行的**状态变迁留痕**（改绑 / 解绑）
+identity_legacy_aliases ``<framework>:<profile>`` → uid 的存量别名
+===============  ==========================================================
+
+为什么多两张表（设计文档只列了三张）
+------------------------------------
+- ``account_binding_history``：设计文档 §十.6 要求「解绑后历史消息归属不变」，
+  而 :func:`IdentityStore.bind` 的改绑（``allow_move=True``）必须**改**那一行
+  （PK 是三元组，同一键不可能有两条活行）——旧归属只能进历史表，否则「改绑成功后
+  历史行仍在」无法成立。
+- ``identity_legacy_aliases``：设计文档 §五 第 4 步要求解析 ``<framework>:<profile>``
+  别名。把它塞进 ``account_bindings``（``channel='legacy'``）会污染「渠道绑定」的
+  语义，且会被 :func:`IdentityStore.list_bindings` 当成真实渠道回显。
+
+纪律 · Discipline
+-----------------
+- **只做加法**：本模块只 ``CREATE TABLE IF NOT EXISTS`` 自己的表，不 ALTER 任何
+  既有库（``runtime.db`` / ``memory.db`` / ``flute.db`` 一律不碰）。
+- **路径在调用期解析**（:func:`get_identity_db_path`）：导入期读环境变量会让
+  「测试换了临时目录、模块还指着生产库」这种半迁移状态复活（``paths.py`` §三）。
+- **uid 不可变**：没有任何方法改写 ``identities.uid``；写入一律 ``INSERT`` 一次。
+- **弱标识不自动合并**：``app`` / ``local`` 之间的合并必须人工确认 —— 本模块提供
+  的是「拒绝 + 显式 ``allow_move``」，不是「猜一个最像的」。
+
+Design: ``docs/design/unified-uid.md`` §四 · §五 · §八
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Self
+
+from . import identity, paths
+
+logger = logging.getLogger(__name__)
+
+#: 库路径覆盖变量 · DB path override（缺省 ``$SHEPHERD_HOME/data/identity.db``）。
+IDENTITY_DB_ENV = "SHEPHERD_IDENTITY_DB"
+#: 缺省文件名 · Default file name under ``$SHEPHERD_HOME/data``.
+IDENTITY_DB_FILE = "identity.db"
+#: 合法的身份种类 · Allowed identity kinds.
+KINDS = ("human", "agent")
+#: 合法的账号状态 · Allowed statuses.
+STATUSES = ("active", "disabled")
+#: claim 的稳定范围（强 → 弱）· Claim stability scopes (strongest first).
+CLAIM_SCOPES = ("global", "tenant", "app", "local")
+#: 常见 claim 名 ⇒ 稳定范围 · Well-known claims → scope.
+#: 未登记的 claim 按 ``app`` 处理（「某个应用里的标识」是最常见也最保守的假设）。
+SCOPE_BY_CLAIM = {
+    "user_id": "global",
+    "uid": "global",
+    "phone": "global",
+    "email": "global",
+    "union_id": "tenant",
+    "open_id": "app",
+    "openid": "app",
+    "member_id": "tenant",
+    "username": "local",
+    "login": "local",
+    "local_id": "local",
+}
+#: SQLite 忙等上限（毫秒）· Busy timeout for concurrent writers.
+BUSY_TIMEOUT_MS = 5000
+#: 单条字段的长度上限（防把整段响应体写进账本）· Field length guard.
+_FIELD_MAX = 512
+
+
+class IdentityStoreError(RuntimeError):
+    """账本层的**显式**失败（参数不合格 / 身份不存在 / 冲突）。"""
+
+
+class BindingConflict(IdentityStoreError):
+    """同一 ``(channel, claim, external_id)`` 已指向另一个 uid（默认拒绝改绑）。"""
+
+
+def _now() -> str:
+    """时间戳（与 flow 层同一口径）· Timestamp, local time."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_identity_db_path() -> str:
+    """身份库路径：``SHEPHERD_IDENTITY_DB`` 覆盖，缺省 ``$SHEPHERD_HOME/data/identity.db``.
+
+    **调用期解析**（不在模块导入期取）——测试 / 多实例切换靠它生效。
+    """
+    override = os.environ.get(IDENTITY_DB_ENV)
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(paths.get_data_dir(), IDENTITY_DB_FILE)
+
+
+def claim_scope(claim: str) -> str:
+    """claim 名 ⇒ 稳定范围；未登记的一律 ``app``（保守：不拿它承担身份）."""
+    return SCOPE_BY_CLAIM.get((claim or "").strip().lower(), "app")
+
+
+def _clean(value: Any, *, field: str, required: bool = True) -> str:
+    """归一化一个账本字段：``strip`` + 长度上限 + 必填校验。"""
+    text = str(value or "").strip()
+    if required and not text:
+        raise IdentityStoreError(f"{field} 不能为空")
+    if len(text) > _FIELD_MAX:
+        raise IdentityStoreError(f"{field} 过长（>{_FIELD_MAX} 字符）")
+    return text
+
+
+# ── 行对象 · Row objects ──────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Identity:
+    """一条身份流水 · One identity row."""
+
+    uid: str
+    kind: str
+    handle: str
+    display_name: str
+    status: str
+    framework: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class Binding:
+    """一条账号绑定 · One channel binding."""
+
+    channel: str
+    claim: str
+    external_id: str
+    uid: str
+    scope: str
+    label: str
+    created_by: str
+    created_at: str
+    updated_at: str
+    revoked_at: str = ""
+
+    @property
+    def revoked(self) -> bool:
+        return bool(self.revoked_at)
+
+
+def _identity_from_row(row: sqlite3.Row) -> Identity:
+    return Identity(
+        uid=row["uid"],
+        kind=row["kind"],
+        handle=row["handle"] or "",
+        display_name=row["display_name"] or "",
+        status=row["status"] or "",
+        framework=row["framework"] or "",
+        created_at=row["created_at"] or "",
+        updated_at=row["updated_at"] or "",
+    )
+
+
+def _binding_from_row(row: sqlite3.Row) -> Binding:
+    return Binding(
+        channel=row["channel"],
+        claim=row["claim"],
+        external_id=row["external_id"],
+        uid=row["uid"],
+        scope=row["scope"] or "",
+        label=row["label"] or "",
+        created_by=row["created_by"] or "",
+        created_at=row["created_at"] or "",
+        updated_at=row["updated_at"] or "",
+        revoked_at=row["revoked_at"] or "",
+    )
+
+
+# ── Schema ────────────────────────────────────────────────────────────
+
+_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS identities (
+        uid          TEXT PRIMARY KEY,
+        kind         TEXT NOT NULL DEFAULT 'human',
+        handle       TEXT,
+        display_name TEXT NOT NULL DEFAULT '',
+        status       TEXT NOT NULL DEFAULT 'active',
+        framework    TEXT NOT NULL DEFAULT '',
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL
+    )
+    """,
+    # handle 唯一 —— 但「没有 handle」是合法状态（人类可能只有 uid）。
+    # 用**部分唯一索引**而不是列级 UNIQUE：列级 UNIQUE 会把空串当成一个值，
+    # 第二个无 handle 的身份就撞「唯一」了。
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_identities_handle
+        ON identities(handle)
+        WHERE handle IS NOT NULL AND handle <> ''
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS account_bindings (
+        channel     TEXT NOT NULL,
+        claim       TEXT NOT NULL,
+        external_id TEXT NOT NULL,
+        uid         TEXT NOT NULL,
+        scope       TEXT NOT NULL DEFAULT 'app',
+        label       TEXT NOT NULL DEFAULT '',
+        created_by  TEXT NOT NULL DEFAULT '',
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL,
+        revoked_at  TEXT,
+        PRIMARY KEY (channel, claim, external_id),
+        -- 悬挂绑定（指向账本里没有的 uid）是数据损坏：宁可写不进去。
+        FOREIGN KEY (uid) REFERENCES identities(uid)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_account_bindings_uid
+        ON account_bindings(uid)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS identity_unresolved (
+        channel     TEXT NOT NULL,
+        claim       TEXT NOT NULL,
+        external_id TEXT NOT NULL,
+        first_seen  TEXT NOT NULL,
+        last_seen   TEXT NOT NULL,
+        hits        INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (channel, claim, external_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS account_binding_history (
+        history_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel     TEXT NOT NULL,
+        claim       TEXT NOT NULL,
+        external_id TEXT NOT NULL,
+        uid         TEXT NOT NULL,
+        scope       TEXT NOT NULL DEFAULT '',
+        label       TEXT NOT NULL DEFAULT '',
+        created_by  TEXT NOT NULL DEFAULT '',
+        created_at  TEXT NOT NULL DEFAULT '',
+        updated_at  TEXT NOT NULL DEFAULT '',
+        revoked_at  TEXT,
+        recorded_at TEXT NOT NULL,
+        reason      TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_binding_history_key
+        ON account_binding_history(channel, claim, external_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS identity_legacy_aliases (
+        framework  TEXT NOT NULL,
+        profile    TEXT NOT NULL,
+        uid        TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (framework, profile)
+    )
+    """,
+)
+
+
+class IdentityStore:
+    """内核身份账本 · Kernel identity ledger.
+
+    线程/进程安全：每次 :meth:`bind` / :meth:`unbind` / :meth:`record_unresolved`
+    都在 ``BEGIN IMMEDIATE`` 里完成 —— 同一 claim 的并发建号只有一个赢家，
+    输家重查绑定后拿赢家的 uid（见 :meth:`uid_res.UIDRes.resolve`）。
+
+    Usage::
+
+        store = IdentityStore()          # 缺省 $SHEPHERD_HOME/data/identity.db
+        store.create_identity("human", handle="alice")
+        store.bind("feishu", "union_id", "on_xxx", uid)
+        store.close()
+    """
+
+    def __init__(
+        self,
+        path: str | None = None,
+        *,
+        busy_timeout_ms: int = BUSY_TIMEOUT_MS,
+    ) -> None:
+        # 路径**在构造期**解析（调用期 = 测试/多实例可切），不是模块导入期。
+        self.path = os.path.abspath(os.path.expanduser(path or get_identity_db_path()))
+        self.busy_timeout_ms = int(busy_timeout_ms)
+        self._conn: sqlite3.Connection | None = None
+        self._depth = 0  # 显式事务嵌套深度（内层不重复 BEGIN）
+
+    # ── 连接 ──────────────────────────────────────────────────────
+
+    def _make_connection(self) -> sqlite3.Connection:
+        directory = os.path.dirname(self.path)
+        if directory:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        conn = sqlite3.connect(
+            self.path,
+            timeout=self.busy_timeout_ms / 1000.0,
+            isolation_level=None,  # 事务由 _transaction() 显式管
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        self._restrict_permissions()
+        return conn
+
+    def _restrict_permissions(self) -> None:
+        """库文件 0600（WAL/SHM 边车同样收口）——身份账本不对外可读。"""
+        for suffix in ("", "-wal", "-shm"):
+            candidate = self.path + suffix
+            if not os.path.exists(candidate):
+                continue
+            try:
+                os.chmod(candidate, 0o600)
+            except OSError as exc:  # 权限收不紧不阻断启动，只告警
+                logger.warning("[identity][WARN] ⚠️ 收不紧 %s 的权限：%s", candidate, exc)
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """懒连接（首次访问即建表）· Lazy connection with schema bootstrap."""
+        if self._conn is None:
+            self._conn = self._make_connection()
+            self._ensure_schema(self._conn)
+        return self._conn
+
+    @staticmethod
+    def _ensure_schema(conn: sqlite3.Connection) -> None:
+        for statement in _SCHEMA:
+            conn.execute(statement)
+
+    def close(self) -> None:
+        """关闭连接（数据已落盘，重开仍在）· Close & flush."""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+                self._depth = 0
+
+    def __enter__(self) -> Self:
+        _ = self.connection  # 触发建库 + 建表（首次启动自动建表）
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """``BEGIN IMMEDIATE`` 事务（可嵌套：内层是空操作）.
+
+        为什么是 IMMEDIATE：并发解析时先拿写锁再「查有无绑定 → 建号 → 写绑定」，
+        否则两个进程会同时看到「没有」并各铸一个 uid（双铸币）。
+        """
+        conn = self.connection
+        if self._depth:
+            self._depth += 1
+            try:
+                yield conn
+            finally:
+                self._depth -= 1
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        self._depth = 1
+        try:
+            yield conn
+        except BaseException:
+            self._depth = 0
+            conn.execute("ROLLBACK")
+            raise
+        else:
+            self._depth = 0
+            conn.execute("COMMIT")
+
+    # ── identities ────────────────────────────────────────────────
+
+    @staticmethod
+    def _check_kind(kind: str) -> str:
+        value = (kind or "").strip().lower()
+        if value not in KINDS:
+            raise IdentityStoreError(f"kind 必须是 {'/'.join(KINDS)}（收到 {kind!r}）")
+        return value
+
+    @staticmethod
+    def _check_status(status: str) -> str:
+        value = (status or "").strip().lower()
+        if value not in STATUSES:
+            raise IdentityStoreError(f"status 必须是 {'/'.join(STATUSES)}（收到 {status!r}）")
+        return value
+
+    def create_identity(
+        self,
+        kind: str = "human",
+        *,
+        uid: str | None = None,
+        handle: str | None = None,
+        display_name: str = "",
+        framework: str = "",
+        status: str = "active",
+    ) -> Identity:
+        """新建一条身份（uid 缺省由内核铸造）· Insert a new identity.
+
+        uid **不可变**：本方法只 ``INSERT``，同 uid 再建一律报错（不覆盖既有身份）。
+
+        Raises:
+            IdentityStoreError: uid 形状不合格 / 已存在 / handle 被占用 / 参数非法。
+        """
+        resolved_uid = identity.mint_uid() if uid is None else identity.normalize_uid(uid)
+        kind_value = self._check_kind(kind)
+        status_value = self._check_status(status)
+        handle_value = _clean(handle, field="handle", required=False) or None
+        display_value = _clean(display_name, field="display_name", required=False)
+        framework_value = _clean(framework, field="framework", required=False)
+        now = _now()
+        with self.transaction() as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO identities"
+                    " (uid, kind, handle, display_name, status, framework, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        resolved_uid,
+                        kind_value,
+                        handle_value,
+                        display_value,
+                        status_value,
+                        framework_value,
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                detail = str(exc)
+                if "identities.handle" in detail or "idx_identities_handle" in detail:
+                    raise IdentityStoreError(
+                        f"handle 已被占用：{handle_value!r}（handle 全局唯一）"
+                    ) from exc
+                raise IdentityStoreError(
+                    f"uid 已存在：{resolved_uid}（uid 不可变，不覆盖既有身份）"
+                ) from exc
+        logger.debug(
+            "[identity] 新建身份 uid=%s kind=%s handle=%s", resolved_uid, kind_value, handle_value
+        )
+        return self.get_identity(resolved_uid)  # type: ignore[return-value]
+
+    def get_identity(self, uid: str) -> Identity | None:
+        """按 uid 取身份（形状不合格 ⇒ ``None``，不抛错）· Lookup by uid."""
+        try:
+            normalized = identity.normalize_uid(uid)
+        except identity.IdentityError:
+            return None
+        row = self.connection.execute(
+            "SELECT * FROM identities WHERE uid = ?", (normalized,)
+        ).fetchone()
+        return _identity_from_row(row) if row else None
+
+    def find_by_handle(self, handle: str) -> Identity | None:
+        """按 handle 取身份（大小写不敏感：handle 是小写地址）· Lookup by handle."""
+        value = str(handle or "").strip().lower()
+        if not value:
+            return None
+        row = self.connection.execute(
+            "SELECT * FROM identities WHERE handle = ?", (value,)
+        ).fetchone()
+        return _identity_from_row(row) if row else None
+
+    def list_identities(self, *, kind: str = "", status: str = "") -> list[Identity]:
+        """列身份（可按 kind / status 过滤）· List identities."""
+        sql = "SELECT * FROM identities WHERE 1=1"
+        params: list[Any] = []
+        if kind:
+            sql += " AND kind = ?"
+            params.append(self._check_kind(kind))
+        if status:
+            sql += " AND status = ?"
+            params.append(self._check_status(status))
+        sql += " ORDER BY created_at, uid"
+        return [_identity_from_row(r) for r in self.connection.execute(sql, params)]
+
+    def upsert_identity(
+        self,
+        uid: str,
+        *,
+        kind: str = "human",
+        handle: str | None = None,
+        display_name: str = "",
+        framework: str = "",
+    ) -> Identity:
+        """幂等导入一条存量身份 · Idempotent import of an existing identity.
+
+        - uid 不存在 ⇒ 新建
+        - uid 已存在 ⇒ **只补空字段**（不改 uid、不抢别人占用的 handle）
+        - 重复执行不新增行（:func:`import_agent_profiles` 的幂等基准）
+
+        Raises:
+            IdentityStoreError: uid 形状不合格。
+        """
+        resolved_uid = identity.normalize_uid(uid)
+        existing = self.get_identity(resolved_uid)
+        if existing is None:
+            try:
+                return self.create_identity(
+                    kind,
+                    uid=resolved_uid,
+                    handle=handle,
+                    display_name=display_name,
+                    framework=framework,
+                )
+            except IdentityStoreError as exc:
+                # handle 被别人占用：身份本身仍要落账（handle 不是真源），
+                # 只是不抢 —— 这是「重复执行」与「两个 profile 撞名」的分界。
+                if "handle 已被占用" not in str(exc):
+                    raise
+                logger.warning(
+                    "[identity][WARN] ⚠️ uid=%s 的 handle %r 已被占用，身份照落账但不写 handle",
+                    resolved_uid,
+                    handle,
+                )
+                return self.create_identity(
+                    kind, uid=resolved_uid, display_name=display_name, framework=framework
+                )
+        handle_value = (handle or "").strip().lower()
+        if handle_value and not existing.handle:
+            owner = self.find_by_handle(handle_value)
+            if owner is None:
+                self.connection.execute(
+                    "UPDATE identities SET handle = ?, updated_at = ? WHERE uid = ?",
+                    (handle_value, _now(), resolved_uid),
+                )
+        display_value = str(display_name or "").strip()
+        framework_value = str(framework or "").strip()
+        if display_value and display_value != existing.display_name:
+            self.connection.execute(
+                "UPDATE identities SET display_name = ?, updated_at = ? WHERE uid = ?",
+                (display_value, _now(), resolved_uid),
+            )
+        if framework_value and framework_value != existing.framework:
+            self.connection.execute(
+                "UPDATE identities SET framework = ?, updated_at = ? WHERE uid = ?",
+                (framework_value, _now(), resolved_uid),
+            )
+        return self.get_identity(resolved_uid)  # type: ignore[return-value]
+
+    def set_status(self, uid: str, status: str) -> bool:
+        """改状态（停用不回收，uid 永不复用）· Update status."""
+        normalized = identity.normalize_uid(uid)
+        value = self._check_status(status)
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE identities SET status = ?, updated_at = ? WHERE uid = ?",
+                (value, _now(), normalized),
+            )
+        return cur.rowcount > 0
+
+    # ── account_bindings ──────────────────────────────────────────
+
+    def lookup_binding(
+        self,
+        channel: str,
+        claim: str,
+        external_id: str,
+        *,
+        include_revoked: bool = False,
+    ) -> Binding | None:
+        """按三元组取一条绑定（缺省只看活行）· Lookup one binding."""
+        row = self.connection.execute(
+            "SELECT * FROM account_bindings WHERE channel = ? AND claim = ? AND external_id = ?",
+            (
+                _clean(channel, field="channel"),
+                _clean(claim, field="claim"),
+                _clean(external_id, field="external_id"),
+            ),
+        ).fetchone()
+        if row is None:
+            return None
+        binding = _binding_from_row(row)
+        if binding.revoked and not include_revoked:
+            return None
+        return binding
+
+    def list_bindings(self, uid: str, *, include_revoked: bool = False) -> list[Binding]:
+        """列某 uid 的全部绑定（缺省不含已解绑）· List bindings of a uid."""
+        normalized = identity.normalize_uid(uid)
+        sql = "SELECT * FROM account_bindings WHERE uid = ?"
+        if not include_revoked:
+            sql += " AND revoked_at IS NULL"
+        sql += " ORDER BY channel, claim, external_id"
+        return [_binding_from_row(r) for r in self.connection.execute(sql, (normalized,))]
+
+    def bind(
+        self,
+        channel: str,
+        claim: str,
+        external_id: str,
+        uid: str,
+        *,
+        scope: str | None = None,
+        label: str = "",
+        created_by: str = "",
+        allow_move: bool = False,
+    ) -> Binding:
+        """把一条渠道标识绑到 uid · Bind a channel claim to a uid.
+
+        状态机（同一三元组只有一行，PK 决定）：
+
+        - 无行 ⇒ 新建
+        - 活行、同 uid ⇒ 幂等（只刷新 label / scope 等元数据）
+        - 已解绑、同 uid ⇒ 复用（清 ``revoked_at``）
+        - 指向**另一个** uid ⇒ 默认 :class:`BindingConflict`；
+          ``allow_move=True`` 才改绑，且旧状态先写进 ``account_binding_history``
+
+        Raises:
+            BindingConflict: 该三元组已指向另一 uid 而 ``allow_move=False``。
+            IdentityStoreError: uid 不存在 / 参数非法（空串、超长）。
+        """
+        channel_value = _clean(channel, field="channel")
+        claim_value = _clean(claim, field="claim")
+        external_value = _clean(external_id, field="external_id")
+        target = identity.normalize_uid(uid)
+        if self.get_identity(target) is None:
+            raise IdentityStoreError(
+                f"绑定目标 uid 不在账本里：{target}（先 create_identity 再 bind）"
+            )
+        scope_value = (scope or claim_scope(claim_value)).strip().lower()
+        if scope_value not in CLAIM_SCOPES:
+            raise IdentityStoreError(f"scope 必须是 {'/'.join(CLAIM_SCOPES)}（收到 {scope!r}）")
+        label_value = _clean(label, field="label", required=False)
+        by_value = _clean(created_by, field="created_by", required=False)
+        now = _now()
+
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM account_bindings"
+                " WHERE channel = ? AND claim = ? AND external_id = ?",
+                (channel_value, claim_value, external_value),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO account_bindings"
+                    " (channel, claim, external_id, uid, scope, label, created_by,"
+                    "  created_at, updated_at, revoked_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                    (
+                        channel_value,
+                        claim_value,
+                        external_value,
+                        target,
+                        scope_value,
+                        label_value,
+                        by_value,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                current = _binding_from_row(row)
+                if current.uid != target and not allow_move:
+                    raise BindingConflict(
+                        f"绑定冲突：{channel_value}/ {claim_value}/{external_value}"
+                        f" 已指向 {current.uid}，本次请求 {target}。"
+                        " 改绑必须显式传 allow_move=True（弱标识不自动合并）。"
+                    )
+                if current.uid != target:
+                    # 改绑：旧归属进历史表（PK 决定这一行只能有一个 uid）
+                    self._archive(conn, current, reason="move", now=now)
+                    conn.execute(
+                        "UPDATE account_bindings"
+                        " SET uid = ?, scope = ?, label = ?, updated_at = ?, revoked_at = NULL"
+                        " WHERE channel = ? AND claim = ? AND external_id = ?",
+                        (
+                            target,
+                            scope_value,
+                            label_value,
+                            now,
+                            channel_value,
+                            claim_value,
+                            external_value,
+                        ),
+                    )
+                elif current.revoked:
+                    # 解绑后原主重新接入 ⇒ 复用这一行（不新建，历史不重写）
+                    conn.execute(
+                        "UPDATE account_bindings"
+                        " SET revoked_at = NULL, scope = ?, label = ?, updated_at = ?"
+                        " WHERE channel = ? AND claim = ? AND external_id = ?",
+                        (
+                            scope_value,
+                            label_value,
+                            now,
+                            channel_value,
+                            claim_value,
+                            external_value,
+                        ),
+                    )
+                elif scope_value != current.scope or label_value != current.label:
+                    conn.execute(
+                        "UPDATE account_bindings SET scope = ?, label = ?, updated_at = ?"
+                        " WHERE channel = ? AND claim = ? AND external_id = ?",
+                        (
+                            scope_value,
+                            label_value,
+                            now,
+                            channel_value,
+                            claim_value,
+                            external_value,
+                        ),
+                    )
+        return self.lookup_binding(channel_value, claim_value, external_value, include_revoked=True)  # type: ignore[return-value]
+
+    def unbind(self, channel: str, claim: str, external_id: str) -> bool:
+        """解绑（**软删**：写 ``revoked_at``，不删行）· Revoke a binding.
+
+        Returns:
+            ``True`` = 本次确实解绑了一条活行；``False`` = 本来就没有活行。
+
+        历史消息的归属靠这一行保留（设计 §十.6），所以这里**永不 DELETE**。
+        """
+        channel_value = _clean(channel, field="channel")
+        claim_value = _clean(claim, field="claim")
+        external_value = _clean(external_id, field="external_id")
+        now = _now()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM account_bindings"
+                " WHERE channel = ? AND claim = ? AND external_id = ?"
+                "   AND revoked_at IS NULL",
+                (channel_value, claim_value, external_value),
+            ).fetchone()
+            if row is None:
+                return False
+            self._archive(conn, _binding_from_row(row), reason="unbind", now=now)
+            conn.execute(
+                "UPDATE account_bindings SET revoked_at = ?, updated_at = ?"
+                " WHERE channel = ? AND claim = ? AND external_id = ?",
+                (now, now, channel_value, claim_value, external_value),
+            )
+        return True
+
+    @staticmethod
+    def _archive(conn: sqlite3.Connection, binding: Binding, *, reason: str, now: str) -> None:
+        """把一行绑定的**当前状态**留痕进 ``account_binding_history``."""
+        conn.execute(
+            "INSERT INTO account_binding_history"
+            " (channel, claim, external_id, uid, scope, label, created_by,"
+            "  created_at, updated_at, revoked_at, recorded_at, reason)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                binding.channel,
+                binding.claim,
+                binding.external_id,
+                binding.uid,
+                binding.scope,
+                binding.label,
+                binding.created_by,
+                binding.created_at,
+                binding.updated_at,
+                binding.revoked_at or None,
+                now,
+                reason,
+            ),
+        )
+
+    def binding_history(
+        self, channel: str = "", claim: str = "", external_id: str = ""
+    ) -> list[dict[str, Any]]:
+        """绑定历史（改绑 / 解绑留痕）· Binding change history."""
+        sql = "SELECT * FROM account_binding_history WHERE 1=1"
+        params: list[Any] = []
+        for column, value in (
+            ("channel", channel),
+            ("claim", claim),
+            ("external_id", external_id),
+        ):
+            if value:
+                sql += f" AND {column} = ?"
+                params.append(_clean(value, field=column))
+        sql += " ORDER BY history_id"
+        return [dict(r) for r in self.connection.execute(sql, params)]
+
+    # ── identity_unresolved ───────────────────────────────────────
+
+    def record_unresolved(self, channel: str, claim: str, external_id: str) -> int:
+        """记一条「认不出」的入站（同键累加 hits）· Record an unresolved claim.
+
+        Returns:
+            该键当前累计命中次数。
+
+        入站解析失败**不丢消息**：调用方按匿名来源继续处理，这里只做运维线索
+        （设计 §4.3）。因此本方法不抛错以外的副作用都不会打断消息流。
+        """
+        channel_value = _clean(channel, field="channel")
+        claim_value = _clean(claim, field="claim")
+        external_value = _clean(external_id, field="external_id")
+        now = _now()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO identity_unresolved"
+                " (channel, claim, external_id, first_seen, last_seen, hits)"
+                " VALUES (?, ?, ?, ?, ?, 1)"
+                " ON CONFLICT(channel, claim, external_id)"
+                " DO UPDATE SET last_seen = excluded.last_seen, hits = hits + 1",
+                (channel_value, claim_value, external_value, now, now),
+            )
+            row = conn.execute(
+                "SELECT hits FROM identity_unresolved"
+                " WHERE channel = ? AND claim = ? AND external_id = ?",
+                (channel_value, claim_value, external_value),
+            ).fetchone()
+        return int(row["hits"]) if row else 1
+
+    def list_unresolved(self, limit: int = 100) -> list[dict[str, Any]]:
+        """列未识别审计行（按最近出现倒序）· Unresolved audit rows."""
+        rows = self.connection.execute(
+            "SELECT * FROM identity_unresolved ORDER BY last_seen DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        return [dict(r) for r in rows]
+
+    # ── legacy 别名 · Legacy aliases ──────────────────────────────
+
+    def set_legacy_alias(self, framework: str, profile: str, uid: str) -> None:
+        """登记 ``<framework>:<profile>`` → uid（存量别名，幂等）· Set alias."""
+        framework_value = _clean(framework, field="framework")
+        profile_value = _clean(profile, field="profile")
+        target = identity.normalize_uid(uid)
+        if self.get_identity(target) is None:
+            raise IdentityStoreError(f"别名目标 uid 不在账本里：{target}")
+        now = _now()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO identity_legacy_aliases"
+                " (framework, profile, uid, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(framework, profile) DO UPDATE SET"
+                "   uid = excluded.uid, updated_at = excluded.updated_at",
+                (framework_value, profile_value, target, now, now),
+            )
+
+    def lookup_legacy_alias(self, framework: str, profile: str) -> str:
+        """按 ``<framework>:<profile>`` 取 uid（无 ⇒ ``""``）· Lookup alias."""
+        row = self.connection.execute(
+            "SELECT uid FROM identity_legacy_aliases WHERE framework = ? AND profile = ?",
+            (
+                str(framework or "").strip(),
+                str(profile or "").strip(),
+            ),
+        ).fetchone()
+        return str(row["uid"]) if row else ""
+
+    # ── 存量导入 · Import existing agents ─────────────────────────
+
+    def import_agent_profiles(self, profiles_dir: str | None = None) -> dict[str, Any]:
+        """把 ``profiles/*/agent.json`` 的存量身份导入账本 · Import existing agents.
+
+        幂等：重复执行**不新增**行（uid 是主键，handle / display_name 只补空）。
+        无 ``agent.json`` / 未注册（无 uid）的 profile 跳过并计入报告 —— 静默跳过
+        会让「为什么这个 agent 不在账本里」无从回答。
+
+        Returns:
+            ``{"profiles": 扫描到几个身份文件, "identities": 落账几个,
+            "aliases": 登记几个别名, "skipped": [(profile, 原因), ...]}``
+        """
+        root = os.path.abspath(os.path.expanduser(profiles_dir or paths.get_profiles_dir()))
+        report: dict[str, Any] = {"profiles": 0, "identities": 0, "aliases": 0, "skipped": []}
+        if not os.path.isdir(root):
+            report["skipped"].append((root, "profile 目录不存在"))
+            return report
+        for entry in sorted(os.listdir(root)):
+            path = os.path.join(root, entry, identity.AGENT_FILE_NAME)
+            if not os.path.isfile(path):
+                continue
+            report["profiles"] += 1
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, json.JSONDecodeError) as exc:
+                report["skipped"].append((entry, f"identity 文件读不了：{exc}"))
+                continue
+            if not isinstance(data, dict):
+                report["skipped"].append((entry, "identity 文件顶层不是对象"))
+                continue
+            raw_uid = str(data.get("uid") or "").strip()
+            if not raw_uid:
+                report["skipped"].append((entry, "未注册（无 uid）"))
+                continue
+            try:
+                record = self.upsert_identity(
+                    raw_uid,
+                    kind="agent",
+                    handle=str(data.get("handle") or "").strip() or None,
+                    display_name=str(data.get("display_name") or "").strip(),
+                    framework=str(data.get("framework") or "").strip()
+                    or identity.DEFAULT_FRAMEWORK,
+                )
+            except (IdentityStoreError, identity.IdentityError) as exc:
+                report["skipped"].append((entry, f"身份不合格：{exc}"))
+                continue
+            report["identities"] += 1
+            self.set_legacy_alias(record.framework or identity.DEFAULT_FRAMEWORK, entry, record.uid)
+            report["aliases"] += 1
+        return report
+
+
+# ── 便捷入口 · Convenience ────────────────────────────────────────────
+
+
+def import_agent_profiles(
+    profiles_dir: str | None = None, *, db_path: str | None = None
+) -> dict[str, Any]:
+    """一次性导入存量智能体身份（脚本 / 首次启动调用）· One-shot import."""
+    with IdentityStore(db_path) as store:
+        return store.import_agent_profiles(profiles_dir)
+
+
+def split_claims(claims: Sequence[Any]) -> list[tuple[str, str]]:
+    """归一化 claims 入参：``[(claim, value), ...]``，丢掉空值、保序.
+
+    接受 ``[(claim, value)]`` / ``[[claim, value]]``；其它形状 = 调用方写错了，
+    响亮报错（安静地当成「没有 claim」会让未识别审计里查不到原因）。
+    """
+    if claims is None:
+        raise IdentityStoreError("claims 不能为空（至少一条 (claim, value)）")
+    if isinstance(claims, (str, bytes)):
+        raise IdentityStoreError("claims 必须是 [(claim, value), ...]，不是字符串")
+    normalized: list[tuple[str, str]] = []
+    for item in claims:
+        if not isinstance(item, Iterable) or isinstance(item, (str, bytes)):
+            raise IdentityStoreError(f"claims 的元素必须是 (claim, value) 二元组：{item!r}")
+        pair = list(item)
+        if len(pair) != 2:
+            raise IdentityStoreError(f"claims 的元素必须是二元组：{item!r}")
+        claim, value = _clean(pair[0], field="claim"), str(pair[1] or "").strip()
+        if not value:
+            continue
+        normalized.append((claim, value))
+    if not normalized:
+        raise IdentityStoreError("claims 里没有非空值")
+    return normalized
+
+
+__all__ = [
+    "CLAIM_SCOPES",
+    "IDENTITY_DB_ENV",
+    "SCOPE_BY_CLAIM",
+    "Binding",
+    "BindingConflict",
+    "Identity",
+    "IdentityStore",
+    "IdentityStoreError",
+    "claim_scope",
+    "get_identity_db_path",
+    "import_agent_profiles",
+    "split_claims",
+]
