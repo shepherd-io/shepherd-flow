@@ -44,8 +44,9 @@
 27. [design/bundled-runtime.md](design/bundled-runtime.md) — 内置运行时：解释器与依赖随包分发，安装不再依赖联网
 28. [design/provider-endpoint.md](design/provider-endpoint.md) — 模型端点可配置：自建 / 第三方 base URL 与接口方言
 29. [design/account-identity.md](design/account-identity.md) — 智能体独立 ID（16 位）与主子关系：身份、寻址、注册与迁移
-30. [runbooks/identity-rollout.md](runbooks/identity-rollout.md) — 身份迁移切换：先服务端后客户端、观察期阈值、单 profile 回滚
-31. [postmortem/](postmortem/) — 事故复盘与防复发
+30. [design/unified-uid.md](design/unified-uid.md) — 统一身份：内核铸币与渠道绑定（人 / 智能体同一账本，渠道 ID 只做绑定）
+31. [runbooks/identity-rollout.md](runbooks/identity-rollout.md) — 身份迁移切换：先服务端后客户端、观察期阈值、单 profile 回滚
+32. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
@@ -78,6 +79,7 @@
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/plugins/platforms/flute/adapter.py` |
 | [design/flute-adapter.md](design/flute-adapter.md) | `src/shepherd/plugins/platforms/flute/`、`src/shepherd/flute_closure.py`、`src/shepherd/flute_target.py`、`src/shepherd/gateway/run_feishu.py` |
 | [design/account-identity.md](design/account-identity.md) | `src/shepherd/plugins/platforms/flute/`、`src/shepherd/tools/send_message.py` |
+| [design/unified-uid.md](design/unified-uid.md) | `src/shepherd/identity.py`、`src/shepherd/gateway/run_feishu.py`、`src/shepherd/plugins/platforms/web/`、`src/shepherd/gateway/core.py` |
 | [runbooks/identity-rollout.md](runbooks/identity-rollout.md) | `scripts/identity_rollout.py`、`src/shepherd/identity.py` |
 | [design/bundled-runtime.md](design/bundled-runtime.md) | `scripts/install.sh`（解释器与依赖阶段）、发布构建流程 |
 | [design/provider-endpoint.md](design/provider-endpoint.md) | `src/shepherd/providers/provider_dialect.py`、`src/shepherd/providers/endpoint_checks.py`、`src/shepherd/core/llm.py`、`src/shepherd/config_validator.py`、`scripts/install.sh`（身份/doctor 阶段） |
