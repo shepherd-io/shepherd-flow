@@ -12,7 +12,9 @@
 - ``GET  /api/im/messages?conversation_id=&after_seq=&limit=``   增量拉（补新）
 - ``GET  /api/im/messages?conversation_id=&before_seq=&limit=``  上滑翻旧
 - ``POST /api/im/receipts``                      ``{conversation_id, seq}`` 已读回执
-- ``POST /api/im/messages``                      ``{to, content, client_msg_id}``
+- ``POST /api/im/messages``                      ``{to, content, client_msg_id, meta?}``
+- ``POST /api/im/files``                         附件上传（multipart **流式**转发给牧笛）
+- ``GET  /api/im/files/{file_id}``               附件下载（鉴权后**流式**转发字节）
 - ``GET  /api/im/events?conversation_id=&after_id=&limit=``     事件账本增量读
 - ``GET  /api/im/stream?conversation_id=&after_id=``            事件流（SSE 透传）
 
@@ -37,11 +39,16 @@ from .auth import load_flute_credential
 
 __all__ = [
     "UNBOUND_ERROR",
+    "attachments_of",
+    "attachment_view",
     "contact_view",
     "credential_for",
     "events",
+    "get_file",
     "message_view",
+    "parse_meta_attachments",
     "pick_conversation",
+    "post_file",
     "register",
     "secrets_dir",
     "stream_events",
@@ -53,6 +60,18 @@ FLUTE_URL = os.environ.get("FLUTE_URL", "http://127.0.0.1:8765").rstrip("/")
 UPSTREAM_TIMEOUT = 5.0
 #: 消息正文上限，与飞书侧一致（20k）。
 MAX_MESSAGE_CHARS = 20000
+#: 单个附件上限（与牧笛默认同口径；只用于**本地预检**与中文文案 —— 真源判据在牧笛，
+#: 它按 ``FLUTE_MAX_FILE_BYTES`` 读，运维调过之后这里最多只是文案不准，不会放行超限）
+MAX_FILE_BYTES = 25 * 1024 * 1024
+#: multipart 边界与部件头的字节余量：声明长度超过「上限 + 这个数」才在本地就 413。
+#: 给余量是为了让「刚过线的文件」仍由牧笛读完再回它自己那句 413（而不是我们替它猜）。
+UPLOAD_OVERHEAD_BYTES = 1024 * 1024
+#: 上传的总超时（秒）：25MB 在慢链路上也要发完，别用 5s 的读超时去掐它。
+UPLOAD_TIMEOUT = 120.0
+#: 下载流式转发：只限制建连与**读空闲**，不设总超时（大文件 + 慢链路会读很久）。
+DOWNLOAD_READ_TIMEOUT = 60.0
+#: `meta.attachments` 单项只认这几个字段（白名单，见 :func:`attachment_view`）。
+ATTACHMENT_FIELDS = ("file_id", "name", "mime", "size", "kind")
 #: 一条会话首屏多少条历史（设计 §14：够填满一屏半，打开即到底）。
 #: 翻旧靠 ``before_seq`` 再取 20 条 —— 绝不一次拉全量。
 DEFAULT_HISTORY_LIMIT = 20
@@ -185,6 +204,95 @@ def contact_view(agent: dict) -> dict | None:
     }
 
 
+def _positive_int(value: Any) -> "int | None":
+    """像整数的值 ⇒ 非负 int；其余（bool / 字符串 / None）⇒ ``None``。
+
+    ``size`` 来自客户端（上传时由牧笛填、发送时由页面转发），只要不是数字就**不写**
+    这个字段 —— 写个 ``"NaN"`` 到库/页面里，最后难受的是读的地方。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = int(value)
+    return number if number >= 0 else None
+
+
+def attachment_view(item: Any) -> dict | None:
+    """`meta.attachments` 里的一项 ⇒ 页面要的形状（**白名单字段**，其余一律丢）。
+
+    为什么白名单而不是黑名单：这个对象会被页面渲染、被上游存进 `meta`。客户端的
+    任意 JSON 一旦原样透传，等于让浏览器决定「库里存什么」，下次别的客户端（飞书 /
+    智能体）读到就要跟着防一遍。只留展示与下载必需的五个字段。
+    没有 `file_id` 的项不是附件（无法下载）⇒ ``None``。
+    """
+    if not isinstance(item, dict):
+        return None
+    file_id = str(item.get("file_id") or "").strip()
+    if not file_id:
+        return None
+    view: dict[str, Any] = {"file_id": file_id}
+    for key in ("name", "mime", "kind"):
+        value = str(item.get(key) or "").strip()
+        if value:
+            view[key] = value
+    size = _positive_int(item.get("size"))
+    if size is not None:
+        view["size"] = size
+    return view
+
+
+def attachments_of(meta: Any) -> list[dict]:
+    """`meta` ⇒ 附件列表（**读路径**：形状不对就空表，绝不抛）。
+
+    历史消息的 `meta` 可能是字符串、缺字段、甚至被人手改坏。读接口不该因为一条
+    旧数据整页 500 —— 读的人看不到那几个附件，比看不到整段历史好得多。
+    写路径另有严格判据，见 :func:`parse_meta_attachments`。
+    """
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except (ValueError, json.JSONDecodeError):
+            return []
+    if not isinstance(meta, dict):
+        return []
+    items = meta.get("attachments")
+    if not isinstance(items, list):
+        return []
+    return [view for view in (attachment_view(item) for item in items) if view]
+
+
+def parse_meta_attachments(meta: Any) -> list[dict]:
+    """`meta` ⇒ 白名单过滤后的附件列表（**写路径**：形状不对就 ``ValueError``）。
+
+    与读路径的两处区别都是故意的：
+
+    1. `meta.attachments` 不是数组 ⇒ 拒绝（不是「当没有」）—— 静默吞掉会让前端
+       以为自己发出去了，实际上附件丢了；
+    2. 数组里每一项都必须是带 `file_id` 的对象 ⇒ 拒绝，理由同上。
+
+    白名单以外的键（例如客户端多塞的 `evil: 1`）**不报错，直接丢**：多一个字段是
+    客户端多事，不是恶意请求；只保留 :data:`ATTACHMENT_FIELDS` 里的五个。
+    """
+    if meta is None or meta == "":
+        return []
+    if not isinstance(meta, dict):
+        raise ValueError("meta 必须是 JSON 对象")
+    items = meta.get("attachments")
+    if items is None or items == []:
+        return []
+    if not isinstance(items, list):
+        raise ValueError("meta.attachments 必须是数组")
+
+    views: list[dict] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"meta.attachments[{index}] 必须是对象")
+        view = attachment_view(item)
+        if view is None:
+            raise ValueError(f"meta.attachments[{index}].file_id 必填")
+        views.append(view)
+    return views
+
+
 def message_view(row: dict) -> dict:
     """一条牧笛消息 ⇒ 页面气泡需要的字段（uid 是身份，handle 只作显示）。"""
 
@@ -197,6 +305,10 @@ def message_view(row: dict) -> dict:
             return []
         return [item for item in value if isinstance(item, dict)]
 
+    # 附件（设计 §五）：只把白名单字段交给页面。老消息没有 meta ⇒ 空对象，
+    # 页面按「纯文字」渲染（形状稳定，前端不必判 undefined）。
+    attachments = attachments_of(row.get("meta"))
+    meta: dict[str, Any] = {"attachments": attachments} if attachments else {}
     return {
         "id": _int(row.get("id")),
         "seq": _int(row.get("seq")),
@@ -208,6 +320,7 @@ def message_view(row: dict) -> dict:
         "content": str(row.get("content") or ""),
         "created_at": str(row.get("created_at") or ""),
         "reactions": _reactions(row.get("reactions")),
+        "meta": meta,
     }
 
 
@@ -507,10 +620,14 @@ async def post_receipt(request: web.Request) -> web.Response:
 
 
 async def post_message(request: web.Request) -> web.Response:
-    """发一条：``{to: <agent uid/handle>, content, client_msg_id?}``。
+    """发一条：``{to: <agent uid/handle>, content, client_msg_id?, meta?}``。
 
     ``client_msg_id`` 是页面的幂等键（重试不会发第二条）。缺了就现造一枚 ——
     宁可要一条能发出去的消息，也不要因为前端偷懒而 400。
+
+    ``meta.attachments``（设计 §五）只做**白名单透传**：形状在这里判死，内容归牧笛
+    （归属、条数、合计大小都在上游的事务里校验）。注意 ``content`` 的要求一个字没
+    松动 —— 纯附件消息由前端填占位文案，服务端不接受空正文。
     """
     _user, token, error = _need_user(request)
     if error is not None:
@@ -532,6 +649,11 @@ async def post_message(request: web.Request) -> web.Response:
     if len(content) > MAX_MESSAGE_CHARS:
         return web.json_response({"ok": False, "error": "消息过长"}, status=413)
 
+    try:
+        attachments = parse_meta_attachments(body.get("meta"))
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
     client_msg_id = str(body.get("client_msg_id") or "").strip() or uuid.uuid4().hex
     # 网页是 IM，不是 A2A：默认 chat。人发的 chat 在适配器侧按「对话」派发
     # （要回话），但不进 A2A 状态机；task/request/query 只留给智能体之间协作。
@@ -547,6 +669,10 @@ async def post_message(request: web.Request) -> web.Response:
         "content": content,
         "msg_id": client_msg_id,
     }
+    if attachments:
+        # 只放 attachments：客户端 meta 里的其它键（reply_to 之类）不是网页该替
+        # 智能体决定的东西，一个都不转发。
+        payload["meta"] = {"attachments": attachments}
     conversation_id = str(body.get("conversation_id") or "").strip()
     if conversation_id:
         payload["conversation_id"] = conversation_id
@@ -566,6 +692,7 @@ async def post_message(request: web.Request) -> web.Response:
         "msg_type": str(result.get("msg_type") or "chat"),
         "content": content,
         "created_at": str(result.get("created_at") or ""),
+        "meta": {"attachments": attachments} if attachments else {},
     }
     return web.json_response(
         {
@@ -577,6 +704,221 @@ async def post_message(request: web.Request) -> web.Response:
         status=201 if status == 201 else 200,
         dumps=lambda o: json.dumps(o, ensure_ascii=False),
     )
+
+
+# ── 附件（设计 §五）：上传 / 下载**流式**代理 ─────────────────────
+#
+# 网页只跟同源 `/api/im/*` 打交道：不直连牧笛 8765，前端也不持有 device_key。
+# 所以字节要在这里过一道 —— 这一层只做三件事：鉴权（沿用登录用户的凭据）、
+# 转发、把上游的错**翻成中文**。判据（谁能下、多大算超限）全在牧笛，不在壳里。
+
+
+def _file_limit_bytes() -> int:
+    """本地看到的单文件上限（``FLUTE_MAX_FILE_BYTES`` 可覆盖，仅用于预检与文案）。"""
+    raw = os.environ.get("FLUTE_MAX_FILE_BYTES", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return MAX_FILE_BYTES
+
+
+def human_size(value: int) -> str:
+    """``26214400`` ⇒ ``25MB``（只用于错误文案）。"""
+    return f"{max(1, round(value / (1024 * 1024)))}MB"
+
+
+def _json_error(status: int, error: str, **extra: Any) -> web.Response:
+    """中文错误回包（``ok: false`` + 一句人话）。"""
+    body: dict[str, Any] = {"ok": False, "error": error}
+    body.update(extra)
+    return web.json_response(body, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
+def _file_error(status: int, payload: Any, *, action: str) -> web.Response:
+    """上游失败 ⇒ 本地中文文案（**不把上游原文/内部细节甩给使用者**）。
+
+    映射表（设计 §五）：
+
+    - ``413`` ⇒ 本地 ``413``「文件超过 25MB」（上限按 :func:`_file_limit_bytes` 算）
+    - ``401`` ⇒ 本地 ``401`` + ``login_required``（页面据此跳登录，而不是提示「未绑定」）
+    - ``403`` ⇒ 本地 ``403``：上传「你没有权限上传附件」/ 下载「你没有权限查看这个附件」
+    - ``404`` ⇒ 本地 ``404``「附件不存在或已被删除」
+    - 其它 ⇒ 本地 ``502``/原码 + 一句通用中文（``牧笛返回 N`` 不进正文，只进日志可用字段）
+    """
+    limit = human_size(_file_limit_bytes())
+    if status == 413:
+        return _json_error(
+            413, f"文件超过 {limit}，请压缩或分次发送",
+            max_bytes=_file_limit_bytes(), upstream_status=413,
+        )
+    if status == 401:
+        return _json_error(
+            401, "登录已失效，请重新登录", login_required=True, upstream_status=401,
+        )
+    if status == 403:
+        message = ("你没有权限查看这个附件" if action == "download"
+                   else "你没有权限上传附件")
+        return _json_error(403, message, upstream_status=403)
+    if status == 404:
+        return _json_error(404, "附件不存在或已被删除", upstream_status=404)
+    if status == 400:
+        message = ("上传失败：文件表单不完整（需要 multipart/form-data，字段名 file）"
+                   if action == "upload" else "附件请求不合法")
+        return _json_error(400, message, upstream_status=400)
+    return _json_error(
+        502, "附件服务暂时不可用，请稍后重试", upstream_status=status,
+    )
+
+
+async def _read_upstream_json(resp: Any) -> Any:
+    """读上游回包（JSON 优先，别的回落文本）。**不抛**。"""
+    try:
+        return await resp.json(content_type=None)
+    except (ValueError, json.JSONDecodeError):
+        try:
+            return await resp.text()
+        except Exception:  # noqa: BLE001 - 读不出正文不该变成 500
+            return ""
+
+
+async def flute_upload(
+    token: str, content_type: str, stream: Any, length: int
+) -> tuple[int, Any]:
+    """把浏览器的 multipart 体**原样流式**转给 ``POST /api/v1/files``。
+
+    为什么不自己重新组装 multipart：边界、文件名编码、部件的 Content-Type 全在
+    浏览器发来的这段字节里。原样转发 ⇒ 解析在真源那一侧做一次，少一层「我们以为的
+    文件名 / 实际到达的文件名」不一致的余地；顺带 25MB 也不进本进程内存。
+
+    ``flute_call`` 只发 JSON（``json=body``），上传用不了它 —— 这就是单独一个函数
+    的理由，不是绕开它。
+    """
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": content_type,
+        "Content-Length": str(length),
+        "Accept": "application/json",
+    }
+    timeout = ClientTimeout(total=UPLOAD_TIMEOUT, connect=STREAM_CONNECT_TIMEOUT)
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            async with session.post(
+                f"{FLUTE_URL}/api/v1/files", data=stream, headers=headers
+            ) as resp:
+                return resp.status, await _read_upstream_json(resp)
+    except Exception as exc:  # noqa: BLE001 - 上游不可达要变成可判读的 502
+        return 502, {"error": f"牧笛不可达：{type(exc).__name__}"}
+
+
+async def post_file(request: web.Request) -> web.Response:
+    """``POST /api/im/files`` —— 附件上传代理（``multipart/form-data``，字段名 file）。
+
+    成功回 ``{ok, file_id, name, mime, size}``（``sha256`` 若有也一并给）——
+    页面只需要这四个字段拼 ``meta.attachments``，其余不猜。
+
+    ``Content-Length`` 必须给出：上游是「先看声明长度、再有界读」，没有它就没法
+    区分「空上传」与「超大上传」。浏览器发文件表单一定带它，缺了就是请求有问题。
+    """
+    _user, token, error = _need_user(request)
+    if error is not None:
+        return error
+
+    content_type = request.headers.get("Content-Type", "")
+    if not content_type.lower().startswith("multipart/form-data"):
+        return _json_error(400, "上传需要 multipart/form-data（文件字段名 file）")
+
+    length = request.content_length
+    if not length or length <= 0:
+        return _json_error(400, "上传体为空（缺 Content-Length）")
+    limit = _file_limit_bytes()
+    if length > limit + UPLOAD_OVERHEAD_BYTES:
+        # 本地就挡掉：10GB 的请求不值得为它往上游搬一遍字节（上游也会 413）
+        return _json_error(
+            413, f"文件超过 {human_size(limit)}，请压缩或分次发送",
+            max_bytes=limit,
+        )
+
+    status, payload = await flute_upload(token, content_type, request.content, length)
+    if status not in (200, 201) or not isinstance(payload, dict):
+        return _file_error(status, payload, action="upload")
+
+    out: dict[str, Any] = {"ok": True}
+    for key in ("file_id", "name", "mime", "size", "sha256"):
+        if key in payload:
+            out[key] = payload[key]
+    if not str(out.get("file_id") or "").strip():
+        return _json_error(502, "上传失败：牧笛没有返回文件标识")
+    return web.json_response(out, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
+async def get_file(request: web.Request) -> web.StreamResponse:
+    """``GET /api/im/files/{file_id}`` —— 附件下载代理（同源 + cookie 鉴权）。
+
+    页面可以直接把它塞进 ``<img src>`` / ``<a href>``：浏览器带 cookie 来，壳换成
+    登录用户的 device_key 去牧笛取字节。**流式转发**（不整读进内存）：
+    ``Content-Type`` / ``Content-Disposition`` / ``Content-Length`` 原样透传 ——
+    决定「图片 inline 看、其它点开下」的是上游按落库 mime 算出来的那份头，不是壳。
+    """
+    _user, token, error = _need_user(request)
+    if error is not None:
+        return error
+
+    file_id = str(request.match_info.get("file_id") or "").strip()
+    if not file_id:
+        return _json_error(400, "缺 file_id")
+
+    timeout = ClientTimeout(
+        total=None, connect=STREAM_CONNECT_TIMEOUT, sock_read=DOWNLOAD_READ_TIMEOUT
+    )
+    session = ClientSession(timeout=timeout)
+    try:
+        upstream = await session.get(
+            f"{FLUTE_URL}/api/v1/files/{quote(file_id, safe='')}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    except Exception as exc:  # noqa: BLE001 - 上游不可达要变成可判读的 502
+        await session.close()
+        return _json_error(
+            502, "附件服务暂时不可用，请稍后重试",
+            detail=f"{type(exc).__name__}",
+        )
+
+    if upstream.status != 200:
+        # 头还没发出去 ⇒ 能如实回 JSON（浏览器 <img> 会走 onerror 占位）
+        payload = await _read_upstream_json(upstream)
+        upstream.close()
+        await session.close()
+        return _file_error(upstream.status, payload, action="download")
+
+    resp = web.StreamResponse()
+    for name in ("Content-Type", "Content-Disposition"):
+        value = upstream.headers.get(name)
+        if value:
+            resp.headers[name] = value
+    length = upstream.headers.get("Content-Length")
+    if length:
+        resp.headers["Content-Length"] = length
+    # 上传的字节按记录的类型回，并禁止浏览器猜类型（同源存储型 XSS 的防线，
+    # 与牧笛侧同一口径；`Content-Disposition` 缺省也要兜成 attachment）
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers.setdefault("Content-Disposition", 'attachment; filename="file"')
+    resp.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+
+    try:
+        await resp.prepare(request)
+        async for chunk in upstream.content.iter_any():
+            await resp.write(chunk)
+        await resp.write_eof()
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass                             # 浏览器关了页面 / 连接被掐：正常收尾
+    finally:
+        upstream.close()
+        await session.close()
+    return resp
 
 
 # ── 表情回应（设计 §七）：只是转发，聚合与真源都在牧笛 ──────────
@@ -855,6 +1197,9 @@ def register(app: web.Application) -> None:
     app.router.add_get("/api/im/conversations/{peer_uid}", open_conversation)
     app.router.add_get("/api/im/messages", get_messages)
     app.router.add_post("/api/im/messages", post_message)
+    # 附件（设计 §五）：上传 / 下载都走同源代理，前端不碰牧笛地址与 device_key
+    app.router.add_post("/api/im/files", post_file)
+    app.router.add_get("/api/im/files/{file_id}", get_file)
     # 已读回执（设计 §14）：页面停在底部时推进 read_seq
     app.router.add_post("/api/im/receipts", post_receipt)
     # 表情回应（设计 §七）：转发到牧笛，聚合真源在那边
