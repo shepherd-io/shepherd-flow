@@ -60,6 +60,9 @@ STREAM_CONNECT_TIMEOUT = 10.0
 #: 客户端断开的探测间隔（秒）。上游 15s 一个 ``: ping``，只靠写失败兜底太慢。
 STREAM_DISCONNECT_PROBE = 1.0
 
+#: app 上的关停信号键（SSE 长连接在 shutdown 时立刻收尾）
+STREAM_STOP_KEY = "im_stream_stop"
+
 UNBOUND_ERROR = "该账号未绑定牧笛身份（缺 device_key）"
 
 # 人能发的类型：request（要对方办/回）、query（一问一答）、chat（纯通知，不触发回复）
@@ -554,7 +557,9 @@ async def _client_gone(request: web.Request) -> None:
             return
 
 
-async def _relay(upstream: Any, resp: web.StreamResponse, request: web.Request) -> None:
+async def _relay(
+    upstream: Any, resp: web.StreamResponse, request: web.Request, stop: Any = None
+) -> None:
     """把上游 SSE 的**字节原样**搬到浏览器，任意一侧断开就结束。
 
     为什么原样搬：上游已经按 ``id:`` / ``event:`` / ``data:`` 分好帧了。在这里
@@ -566,21 +571,24 @@ async def _relay(upstream: Any, resp: web.StreamResponse, request: web.Request) 
         async for chunk in upstream.content.iter_any():
             await resp.write(chunk)
 
-    pump = asyncio.create_task(_pump(), name="im-sse-pump")
-    probe = asyncio.create_task(_client_gone(request), name="im-sse-probe")
+    tasks = {
+        asyncio.create_task(_pump(), name="im-sse-pump"),
+        asyncio.create_task(_client_gone(request), name="im-sse-probe"),
+    }
+    if stop is not None:
+        # 服务关停信号：长连接不等 shutdown_timeout（默认 60s），立刻收尾
+        tasks.add(asyncio.create_task(stop.wait(), name="im-sse-stop"))
     try:
-        done, pending = await asyncio.wait(
-            {pump, probe}, return_when=asyncio.FIRST_COMPLETED
-        )
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
         for task in done:
             task.result()          # 真实异常（客户端断开 / 上游断）交给调用方
     finally:
-        for task in (pump, probe):
+        for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(pump, probe, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def stream_events(request: web.Request) -> web.StreamResponse:
@@ -637,7 +645,7 @@ async def stream_events(request: web.Request) -> web.StreamResponse:
     resp = _sse_response()
     try:
         await resp.prepare(request)
-        await _relay(upstream, resp, request)
+        await _relay(upstream, resp, request, request.app.get(STREAM_STOP_KEY))
     except (ConnectionResetError, asyncio.CancelledError):
         pass                        # 浏览器关了页面 / 连接被掐：正常收尾
     finally:
@@ -647,6 +655,16 @@ async def stream_events(request: web.Request) -> web.StreamResponse:
 
 
 def register(app: web.Application) -> None:
+    # 关停信号：长连接（SSE）必须能被 shutdown 唤醒，否则 aiohttp 会等满
+    # shutdown_timeout（默认 60s）才强杀 —— 重启看起来像卡死。
+    stop = asyncio.Event()
+    app[STREAM_STOP_KEY] = stop
+
+    async def _stop_streams(_app: web.Application) -> None:
+        stop.set()
+
+    app.on_shutdown.append(_stop_streams)
+
     app.router.add_get("/api/im/contacts", get_contacts)
     app.router.add_get("/api/im/conversations/{peer_uid}", open_conversation)
     app.router.add_get("/api/im/messages", get_messages)

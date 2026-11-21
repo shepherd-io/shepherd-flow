@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 
 import pytest
 from aiohttp import web
@@ -702,3 +703,68 @@ def test_register_wires_events_and_stream():
     assert "/api/im/events" in paths
     assert "/api/im/stream" in paths
 
+
+
+def test_shutdown_releases_live_stream_instead_of_waiting_out(secrets, user, bound, monkeypatch):
+    """服务关停 ⇒ 活着的 SSE 必须被唤醒收尾（否则 restart 等满 60s，看着像卡死）。"""
+    state = {"closed": False}
+
+    async def _case():
+        async def upstream_stream(request):
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            await resp.write(b'id: 1\nevent: message\ndata: {"msg_id":"m1"}\n\n')
+            for _ in range(100):
+                await asyncio.sleep(0.1)
+                transport = request.transport
+                if transport is None or transport.is_closing():
+                    state["closed"] = True
+                    break
+                await resp.write(b": ping\n\n")
+            return resp
+
+        @web.middleware
+        async def _user_mw(request, handler):
+            request["user"] = user
+            return await handler(request)
+
+        up_app = web.Application()
+        up_app.router.add_get("/api/v1/conversations/{cid}/stream", upstream_stream)
+        up_runner = web.AppRunner(up_app)
+        await up_runner.setup()
+        await web.TCPSite(up_runner, "127.0.0.1", 0).start()
+        monkeypatch.setattr(im, "FLUTE_URL", f"http://127.0.0.1:{up_runner.addresses[0][1]}")
+
+        proxy_app = web.Application(middlewares=[_user_mw])
+        im.register(proxy_app)                      # 真注册：带上 on_shutdown 的关停信号
+        proxy_runner = web.AppRunner(proxy_app)
+        await proxy_runner.setup()
+        await web.TCPSite(proxy_runner, "127.0.0.1", 0).start()
+
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", proxy_runner.addresses[0][1]
+        )
+        writer.write(
+            b"GET /api/im/stream?conversation_id=c1&after_id=0 HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n\r\n"
+        )
+        await writer.drain()
+        await reader.readuntil(b"\r\n\r\n")
+        await reader.readuntil(b"\n\n")             # 流已建立
+        try:
+            started = time.monotonic()
+            await asyncio.wait_for(proxy_runner.cleanup(), timeout=5)
+            elapsed = time.monotonic() - started
+            assert elapsed < 3, f"关停等了 {elapsed:.1f}s（应为亚秒级）"
+            # 上游是 0.1s 一轮才探测 socket，断言前给它一个轮次（不是放宽标准，
+            # 是避免用「同一瞬间」的采样去判定另一个进程的收尾）
+            for _ in range(30):
+                if state["closed"]:
+                    break
+                await asyncio.sleep(0.1)
+            assert state["closed"] is True
+        finally:
+            writer.close()
+            await up_runner.cleanup()
+
+    _run(_case())
