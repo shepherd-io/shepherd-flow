@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
 import secrets
 import socket
 import time
@@ -26,6 +28,8 @@ import aiohttp
 
 from .... import flute_target
 from ....paths import get_flute_db_path, get_profiles_dir
+
+logger = logging.getLogger(__name__)
 
 try:
     import websockets as _ws_lib
@@ -424,6 +428,14 @@ class FluteAdapter(PlatformAdapter):
         # v4.1: Track conversation_id from inbound → {sender: conversation_id}
         # so replies reuse the same conversation (state machine key in Flute).
         self._conversation_by_target: dict[str, str] = {}
+        # ── 工具进度上报的会话号 · Unified conversation for progress ─────────
+        # 🔴 **与上面那张表不是一回事**：`_conversation_by_target` 记的是**状态机会话号**
+        #    （A2A 的 `conversation_id`，人发来的 chat 根本没有这一段），而进度接口
+        #    （`POST /api/v1/conversations/{id}/progress`）只认**统一会话号**（`cv_…`，
+        #    见服务端 `unified_messages.require_conversation`）—— 拿状态机会话号去上报
+        #    必然 404。入站每帧都带 `unified_conv_id`（P1 起），就在这里记一份，
+        #    只给进度用，不参与任何回包 / 状态机判定。
+        self._unified_conv_by_target: dict[str, str] = {}
         # v2.1: Track origin from inbound → {sender: origin}
         # so replies auto-transmit the origin (return-to-origin closed loop).
         self._origin_by_sender: dict[str, str] = {}
@@ -710,6 +722,132 @@ class FluteAdapter(PlatformAdapter):
     async def send_reaction(self, message_id: str, emoji: str) -> SendResult:
         """Flute does not support reactions — no-op."""
         return SendResult(success=False, error="Flute protocol does not support reactions")
+
+    # ── 工具进度上报（过程面）· Tool progress → event ledger ─────────────────
+    # 一句话：**「正在调工具」是过程，走事件账本；正式回复才是内容，走 send_message。**
+    # 三条纪律（缺一条都会把过程面漏进消息面）：
+    #   1. **绝不走 `send_message`** —— 那会写 `flute_messages`、推进 seq、污染上下文，
+    #      A2A 对端还会收到一条「智能体在调工具」的正式消息（本卡要修的漏点）。
+    #   2. **会话取不到就跳过** —— 没有会话号就没有观众，**不发明会话**。
+    #   3. **失败静默**（只记 debug）—— 丢一条进度无所谓，绝不能影响正式回复。
+    # 服务端契约：`POST /api/v1/conversations/{id}/progress` 只写 `events.db`；
+    #   除上报方外没有真人 ⇒ 204（A2A 一律不落库），本适配器把它当**成功**。
+    async def report_tool_progress(
+        self,
+        line: str,
+        *,
+        chat_id: str = "",
+        thread_id: str = "",
+        tool: str = "",
+        state: str = "running",
+        turn_id: str = "",
+    ) -> bool:
+        """把一条工具进度行报成 `agent_progress` 事件（`POST …/progress`）。
+
+        `line` 是网关给的成品行（如 `🔧 terminal: "ls -la"`）；`tool` 有结构化工具名时
+        优先用它（网关知道真名，别拿正则猜），没有就从行里解析。返回是否上报成功。
+
+        只写事件账本：不碰 `_conversation_by_target` / 不写 `flute_messages` /
+        不推 seq / 不动 story —— 进度不是一次「发送」，它不该有消息面副作用。
+        """
+        text = str(line or "").strip()
+        if not text:
+            return False
+        conversation_id = self._progress_conversation_id(chat_id, thread_id)
+        if not conversation_id:
+            return False        # 会话未知 ⇒ 跳过（宁可没有进度，也不猜一个会话）
+        tool_name, summary = self._split_progress_line(text, tool)
+        # 服务端只认三值（running / ok / error）；别把别的词灌进去换一个 400。
+        state_value = str(state or "running").strip().lower()
+        if state_value not in ("running", "ok", "error"):
+            state_value = "running"
+        body = {
+            "tool": tool_name,
+            "state": state_value,
+            "summary": summary,
+            "turn_id": str(turn_id or ""),
+        }
+        url = (
+            f"{self.endpoint}/api/v1/conversations/"
+            f"{quote(conversation_id, safe='')}/progress"
+        )
+        # 凭据与发消息同一出口（`identity.auth_headers()`）；没有 key 的存量部署
+        # 给空 dict —— 与 `send_message` 的既有行为一致。
+        from .... import identity as _identity
+
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=5)
+            ) as session:
+                async with session.post(
+                    url, json=body, headers=_identity.auth_headers()
+                ) as resp:
+                    if resp.status in (200, 204):
+                        # 200 = 已落事件账本；204 = 会话里除我之外没有真人
+                        # （服务端门禁，A2A 一律如此）—— 正常路径，不重试、不告警。
+                        return True
+                    # 403/404 = 会话不认我 / 不是统一会话号：重试无意义，只留 debug，
+                    # 也不该让模型看见（进度是旁路）。
+                    logger.debug(
+                        "[flute] 进度上报未写入 HTTP %s conv=%s tool=%s",
+                        resp.status, conversation_id, tool_name,
+                    )
+                    return False
+        except Exception as exc:   # 网络 / 超时 / 序列化：一律静默
+            logger.debug("[flute] 进度上报失败 conv=%s: %s", conversation_id, exc)
+            return False
+
+    def _progress_conversation_id(self, chat_id: str, thread_id: str) -> str:
+        """这一轮进度该报给哪个会话（取不到 ⇒ 空串，调用方跳过）。
+
+        顺序（**只认形状，不认「谁给的」**）：
+
+          1. `thread_id` —— 网关若已把它当会话号传下来，最准；
+          2. `chat_id` 及其**规范对端键**在 `_unified_conv_by_target` 里的统一会话号
+             （入站时从 `unified_conv_id` 记下的 `cv_…`）—— 人发来的 chat 只有这一份；
+          3. 同一个键在 `_conversation_by_target` 里的值（状态机会话号，旧服务端形态）。
+
+        都认不出 ⇒ 空串（宁可没有进度，也不猜一个会话）。
+        """
+        if flute_target.looks_like_conversation_id(thread_id):
+            return str(thread_id)
+        peer = self._canonical_target(chat_id) if chat_id else ""
+        for table in (self._unified_conv_by_target, self._conversation_by_target):
+            for key in (chat_id, peer):
+                if not key:
+                    continue
+                conv = table.get(key, "")
+                if flute_target.looks_like_conversation_id(conv):
+                    return str(conv)
+        return ""
+
+    @staticmethod
+    def _split_progress_line(line: str, tool: str = "") -> "tuple[str, str]":
+        """进度行 → (工具名 ≤40, 摘要 ≤200) · Split a progress line.
+
+        网关的几种形状：
+
+          `🔧 terminal: "ls -la"`            → terminal / `"ls -la"`
+          `🔧 terminal`                      → terminal / ''（摘要空 = 只报「在调它」）
+          `🔍 Searching the web for “x”`     → Searching / the web for “x”
+          `⏳ 处理中… 3 分钟`                → 处理中… / 3 分钟（非工具行也照报，不特判）
+
+        另有去重后缀 `（×2）`，只影响正文，不影响工具名。`tool` 显式给了就以它为准
+        （摘要仍从行里取，去掉工具名与分隔符）。
+        """
+        text = str(line or "").strip()
+        # 去掉行首 emoji / 符号（`🔧 ` `⚙️ ` `⏳ `）—— 工具名从第一个词开始
+        body = re.sub(r"^[^\w\u4e00-\u9fff]+", "", text).strip()
+        body = re.sub(r"\s*[（(]×\d+[)）]\s*$", "", body).strip()
+        name = str(tool or "").strip()
+        if not name:
+            match = re.match(r"^([A-Za-z0-9_.\-]{2,40})\s*[:\uff1a]", body)
+            name = match.group(1) if match else (body.split()[0] if body.split() else "")
+        name = (name or "tool")[:40]
+        summary = body
+        if summary.startswith(name):
+            summary = summary[len(name):].lstrip(" :\uff1a").strip()
+        return name, summary[:200]
 
     def platform_name(self) -> str:
         return "flute"
@@ -1169,6 +1307,12 @@ class FluteAdapter(PlatformAdapter):
                 # ``conversation_key``）—— 本适配器不另折一套（那是本仓反复出现的病）。
                 inbound_conv = str(data.get("conversation_id", "") or "")
                 peer_key = self._canonical_target(sender)
+                # 进度上报的会话号（**统一会话号** `cv_…`）：只给人看的过程面要用它，
+                # 状态机会话号（上一条）拿去做进度上报必然 404 —— 两张表分开记。
+                if cursor_conv and flute_target.looks_like_conversation_id(cursor_conv):
+                    self._unified_conv_by_target[sender] = cursor_conv
+                    if peer_key:
+                        self._unified_conv_by_target[peer_key] = cursor_conv
                 conv_key = flute_target.conversation_key(
                     sender, inbound_conv, self_agent_id=self.agent_id
                 )

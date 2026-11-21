@@ -292,6 +292,31 @@ Hermes 节流的是 **token 流式预览**（服务打字机手感，依据是 T
 **与 §八「工具调用摘要」的分工**：摘要是**在结论末尾追加**（只对结论生效）；
 本条是把工具行/框架事件**原样投进话题**。两者是两件事，不互相替代。
 
+### 2.10 过程面不占消息面：适配器声明 `report_tool_progress`
+
+**判据：投递层的 `kind` × 适配器能力**（与 Hermes 侧同一套做法）。
+
+- `kind == "tool_progress"` **且**适配器提供 `report_tool_progress` ⇒ **交给它上报**，
+  本层**一条消息都不发**：不进 `send_message`、不写消息表、不推 seq、不记投递台账、
+  不封工具组（`on_delivered` 不触发）
+- 适配器**没有**该能力 ⇒ 旧行为**逐字不变**（逐条发 / 一条消息演进，见 §2.8）
+- **声明即拥有**：上报返回 `False` 或抛异常 ⇒ 静默（debug 日志）＋ **不回落到消息面**
+  —— 本仓投递层没有第二条过程通道，回落只能是消息，等于把过程漏进对话
+
+**为什么**：工具进度是「过程」，观众只有人（服务端门禁：会话里除上报方外没有真人
+⇒ `204`，一个字都不落库）。把它当消息发会同时坏三件事：① 写进消息表并推进 seq ⇒
+污染上下文与会话状态机；② A2A 对端收到「智能体在调工具」的正式消息（回声）；
+③ 人类会话被过程行刷屏。**过程进事件账本，内容进消息表。**
+
+**契约**：适配器把成品行归一化成 `{tool, state, summary, turn_id}`
+（`tool` ≤ 40、`summary` ≤ 200 字符，落库前截断），`POST /api/v1/conversations/{id}/progress`；
+`200` / `204` 都算成功（`204` = A2A 门禁生效），其他状态只留 debug、不重试。
+
+**会话号**：进度接口只认**统一会话号**（`cv_` + ULID），与状态机会话号（`conv-…`，
+A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适配器入站时按「发送方 /
+规范对端」另记一份 `unified_conv_id`，取不到就**跳过上报**（宁可没有进度，
+也不猜一个会话）。两种形状都认（`cv_` 与历史 `conv-`）。
+
 ---
 
 ## 三、关键决策与理由
@@ -310,6 +335,7 @@ Hermes 节流的是 **token 流式预览**（服务打字机手感，依据是 T
 | 编辑累积按「中断事件」分组 | 组内演进、组间分隔 ⇒ 时间线顺，避免两组工具调用交错 |
 | 编辑失败降级为逐条发 | 宁可条数回到逐条，也不静默丢内容 |
 | 工具行必须显示判别性参数（§2.8.3） | 完成行不发、结果预览已舍弃 ⇒ **调用行是人类唯一的判断依据**；两次不同的调用若产生同一行文字，人类就无从判断它在做什么 |
+| 过程面交给适配器（§2.10） | 适配器声明 `report_tool_progress` ⇒ 进度只进事件账本：不写消息表、不推 seq、A2A 对端收不到；没有该能力的平台旧行为逐字不变 |
 
 ---
 
@@ -321,6 +347,11 @@ Hermes 节流的是 **token 流式预览**（服务打字机手感，依据是 T
 - `src/shepherd/gateway/run_feishu.py` — 回执策略分发（reaction 探测 → 文本降级）、硬超时补 `complete(failure)` 与成员守卫
 - `src/shepherd/gateway/status.py` — 状态报告器（含长任务心跳）；**工具进度的工具组状态（组消息 id / 累积行 / 编辑节流）与封组判定**
 - `src/shepherd/config_loader.py` — `runtime.ack` 默认值
+- `src/shepherd/gateway/delivery.py` — 投递层：`kind=tool_progress` ＋ 适配器声明
+  `report_tool_progress` ⇒ 交给它（§2.10，`DeliveryEngine._report_tool_progress`）
+- `src/shepherd/plugins/platforms/flute/adapter.py` — 牧笛适配器上报实现
+  （`report_tool_progress` / `_progress_conversation_id` / `_split_progress_line`）
+- `src/shepherd/flute_target.py` — 会话号形状（`cv_` 与历史 `conv-` 都认）
 
 ---
 
@@ -340,6 +371,9 @@ python3 -m pytest tests/test_gateway_core.py -q
 #   ＋ 工具行的可判别性（§2.8.3：不同参数组合 ⇒ 不同显示文本）
 #   ＋ 节流参数（§2.8.2 ②-补：间隔 3s / 攒够 5 行立刻刷 / env 可配 / 封组留痕）
 python3 -m pytest tests/test_status_reporter.py -q
+
+# 过程面出口（§2.10）：投递层路由 ＋ 适配器上报 ＋ 会话号形状
+python3 -m pytest tests/test_flute_tool_progress.py -q
 ```
 
 ---

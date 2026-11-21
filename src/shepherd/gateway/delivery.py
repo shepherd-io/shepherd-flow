@@ -309,6 +309,17 @@ class DeliveryEngine:
         Returns:
             A list of ``SendResult``, one per segment sent.
         """
+        # ── 过程面出口 · The tool-progress lane（**必须先于任何形态判定**）────────
+        # 适配器**声明**了 ``report_tool_progress`` ⇒ 这条通道归它：进度只进事件账本
+        # （人看得到、A2A 对端收不到），本层**一条消息都不发** —— 不进
+        # ``send_message``、不推 seq、不记投递台账、不封工具组、不碰卡片/话题。
+        # 声明即拥有：返回值只影响它自己的成败判断，**不回落**到消息面
+        # （回落就等于把过程漏进对话，这正是本卡要修的漏点）。
+        # 没声明的适配器 ⇒ 旧行为逐字不变（别的平台不受影响）。
+        if kind == KIND_TOOL_PROGRESS and await self._report_tool_progress(
+            adapter, target, content
+        ):
+            return []
         if platform_payload is not None:
             # 声明路径：类型由**声明**决定（投递归属 §3.1：「只读声明，不读入站类型」）
             # ⇒ 本层不做形态判定，也不升级形态（卡片化会覆盖成 `card`，把协议类型吃掉）。
@@ -432,6 +443,41 @@ class DeliveryEngine:
         self._note_system_message(adapter, target, kind, content, results)
         self._notify_delivered(kind, target)
         return results
+
+    async def _report_tool_progress(
+        self, adapter: PlatformAdapter, target: str, content: str
+    ) -> bool:
+        """工具进度交给适配器上报（``True`` = 本层不得再发消息）· Out-of-band handoff.
+
+        语义与 Hermes 侧 ``gateway/run_turn_runner.py::_report_tool_progress`` 同形：
+        **适配器声明了就交出去**。差别只有一处 —— 那边回落进 ``progress_queue``
+        （本身也是一条过程通道）；本仓投递层没有过程通道，回落只能是**消息**，
+        所以这里**不回落**：上报失败静默（debug 日志），宁可少一条进度，
+        也绝不把过程漏进消息面。
+
+        参数：``target`` 是收件目标（原样交给适配器，由它自己解析会话号）；
+        ``content`` 是成品进度行（适配器负责归一化成 ``{tool,state,summary,turn_id}``）。
+        """
+        report = getattr(adapter, "report_tool_progress", None)
+        if not callable(report):
+            return False        # 没有这个过程通道 ⇒ 保留旧行为（别的平台不受影响）
+        try:
+            result = report(content, chat_id=target)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:
+            # 进度是旁路：异常绝不外抛（不得影响正式回复），也不回落到消息面。
+            logger.debug(
+                "DeliveryEngine: tool-progress handoff failed (target=%s)",
+                target, exc_info=True,
+            )
+            return True
+        if result is not True:
+            logger.debug(
+                "DeliveryEngine: tool-progress not recorded (target=%s, result=%r)",
+                target, result,
+            )
+        return True
 
     def _notify_delivered(self, kind: str, target: str) -> None:
         """回传出站**事实**（钩子异常静默）· Report "a message was delivered".

@@ -128,10 +128,17 @@ def _agent_id_for_display_name(display_name: str) -> str:
 # 会话维度 · The conversation dimension（F7 · 照 Hermes v4.7 已修形态）
 # ══════════════════════════════════════════════════════════════════════
 
-#: 服务端会话号前缀（``conv-…``）。**只认这个形状** —— 别的语境里的 ``thread_id``
+#: 服务端会话号前缀（**发起方生成**时用这个形状）。别的语境里的 ``thread_id``
 #: （网关给其他平台塞进 metadata 的线程标识）不能被当成会话号，否则会把不相干的
 #: 东西并进同一个「会话」（比覆盖更难查的错法）。
 CONVERSATION_ID_PREFIX = "conv-"
+
+#: 服务端会话号**可识别的形状**。服务端统一模型（``app/unified_model.py``）的会话号
+#: 是 ``cv_`` + ULID（另有归集会话 ``cv_legacy``），历史形状 ``conv-…`` 仍要认 ——
+#: 线上真实会话号就在入站的 ``conversation_id`` / ``unified_conv_id`` 里，只认一种
+#: 形状会让会话维度**整条失效**（进度归属、按会话的状态表全靠它认得出）。
+#: 照 Hermes 侧 ``_CONV_ID_PREFIXES`` 同形：两边都认，认不出照旧不发明会话。
+CONVERSATION_ID_PREFIXES: tuple[str, ...] = ("cv_", CONVERSATION_ID_PREFIX)
 
 
 def new_conversation_id() -> str:
@@ -151,11 +158,14 @@ def new_conversation_id() -> str:
 
 
 def looks_like_conversation_id(value: object) -> bool:
-    """这是不是**服务端会话号**（``conv-…``）· Is this a Flute conversation id?
+    """这是不是**服务端会话号**（``cv_…`` / ``conv-…``）· Is this a Flute conversation id?
 
     照 Hermes v4.7 的 ``FluteAdapter._looks_like_conversation_id`` 同形：
     **认形状，不认「谁给的」**。认不出 ⇒ ``False`` ⇒ 调用方**不发明会话**
     （退回按对端记的兜底表），而不是拿一个来历不明的串当会话键。
+
+    🔴 **两种形状都认**（Hermes 侧已按此修）：服务端统一模型的会话号是 ``cv_`` + ULID，
+    历史形状是 ``conv-…``。只认后者 ⇒ 线上会话号判不出来 ⇒ 会话维度静默失效。
 
     Args:
         value: 待判的值（可能是 ``None`` / 非字符串 —— 一律 ``False``）。
@@ -163,7 +173,7 @@ def looks_like_conversation_id(value: object) -> bool:
     Returns:
         是会话号形状 ⇒ ``True``。
     """
-    return isinstance(value, str) and value.startswith(CONVERSATION_ID_PREFIX)
+    return isinstance(value, str) and value.startswith(CONVERSATION_ID_PREFIXES)
 
 
 def state_key(peer: str, conversation_id: str = "", *, self_agent_id: str = "") -> tuple[str, str]:
