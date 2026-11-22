@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════════
-#  shepherd-flow 升级 · Upgrade an existing install
+#  shepherd-flow 升级 · 只更新代码，不重放配置
 #
-#  装过之后再更新，不要重跑 install.sh —— 安装器会**复用既有检出**、
-#  不拉代码（`stage_repository` 刻意不 pull，避免动到本地改动）。
-#  升级是另一件事：拉快进 → 依赖变了才装 → 重启 → 体检。
+#  两条路，别混：
+#    · 本脚本   —— 拉快进 → 依赖变了才装 → 重启在跑的服务。不需要 --profile，
+#                  不改配置、不碰单元定义。日常更新服务用这条。
+#    · install.sh —— 开头会 self_update（默认 --update latest）快进代码，然后
+#                  用新代码重跑整个安装（重放配置与单元），需要 --profile。
+#                  改了配置 / 加了扩展时才用它。
 #
 #  用法:
 #    bash scripts/upgrade.sh --check        # 只看落后多少，不动手
