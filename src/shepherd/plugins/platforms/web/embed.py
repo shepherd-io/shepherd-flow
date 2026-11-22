@@ -1,0 +1,1141 @@
+"""网页通道 · 可嵌入对话窗（第三方工作台接入）· P0
+
+真源：``docs/design/embed-chat.md`` §4（身份模型）/ §6（服务端落点）/ §10（决定记录）
+
+一段 iframe + 一枚短时签名令牌
+------------------------------
+对接方在自己的后端用**租户密钥**签一枚 HS256 JWT，塞进 ``<iframe src="…/embed?token=…">``。
+我们校验令牌 → 把 ``(tenant, sub)`` 映射成内核 uid → 以**这个 uid 的身份**在牧笛里
+收发（与网页聊天同一条链路，只是换了一个入口和一层鉴权）。
+
+四条纪律 · Discipline
+---------------------
+- **身份由绑定推导**：请求里**没有** uid 参数，只有 ``sub``；uid 一律来自
+  ``identity_store`` 的 ``(workbench:<tenant>, user_id, <sub>)`` 绑定，首次见到才铸
+  （``kind=human``）。「撤销绑定 = 换人」是有意的行为，不是 bug。
+- **失败不解释**：令牌不合规一律 403 + 一句话，具体原因（签名/过期/aud/未知租户）
+  只进日志。否则错误文案就成了给攻击者的免费提示。
+- **两套边界不混**：嵌入选项走 ``Authorization: Bearer <租户令牌>``，不读也不发
+  cookie —— 网页聊天的登录会话与这里互不相干。
+- **壳页零依赖**：``GET /embed`` 的 HTML 内联自己的 CSS/JS，不引用 ``/ui/*`` 或
+  ``/app``；改壳不需要对接方发版，也不会因为壳仓升级而白屏。
+
+路由 · Routes
+-------------
+- ``GET  /embed?token=…``                        iframe 壳页（HTML，403 页不含任何目录信息）
+- ``POST /embed/api/session``                    ``{peer_uid, conversation_id, agent:{…}, last_seq}``
+- ``GET  /embed/api/messages?conversation_id=&after_seq=``
+- ``POST /embed/api/send``                       ``{conversation_id?, text, client_msg_id?}``
+
+配置 · Configuration（全部在调用期读环境变量，便于测试与多实例）
+------------------------------------------------------------------------
+- ``EMBED_TENANT_KEYS``       ``{"acme": "<secret>"}``（也可写成
+  ``{"acme": {"key": "<secret>", "agents": [...], "origins": [...]}}``）
+- ``EMBED_TENANT_AGENTS``     ``{"acme": ["agent-a"]}`` 或 ``{"acme": "*"}``；**缺省 = 全拒**
+- ``EMBED_TENANT_ORIGINS``    ``{"acme": ["https://workbench.acme.com"]}``；缺省 =
+  ``frame-ancestors 'none'``（配置错了就是嵌不进来，而不是「先放开再说」）
+- ``EMBED_IDENTITY_DB``       身份库路径覆盖（缺省 ``SHEPHERD_IDENTITY_DB`` / data dir）
+- ``EMBED_FLUTE_ADMIN_TOKEN`` / ``EMBED_FLUTE_ADMIN_TOKEN_FILE``
+  首次为嵌入用户签发牧笛 ``device_key`` 用的运维令牌（**只在服务端**，不进页面）
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from aiohttp import web
+
+from shepherd.identity_store import (
+    BindingConflict,
+    IdentityStore,
+    IdentityStoreError,
+)
+
+from . import im
+from .im import MAX_MESSAGE_CHARS, flute_call, message_view, pick_conversation
+
+logger = logging.getLogger(__name__)
+
+#: JWT 受众：令牌只能用于嵌入窗，不能拿去调别的接口。
+AUDIENCE = "embed"
+#: 映射三键（设计 §4 / §10）：channel = workbench:<tenant>、claim = user_id、scope = tenant
+CHANNEL_PREFIX = "workbench:"
+CLAIM = "user_id"
+SCOPE = "tenant"
+#: 落进绑定行的创建者（运维据此分辨「谁建的绑定」）。
+CREATED_BY = "embed"
+#: 令牌长度上限：正常 JWT 几百字节；超长的先挡在解析之前。
+MAX_TOKEN_CHARS = 4096
+#: ``sub`` / ``agent`` / ``name`` 的长度上限（绑定表字段上限是 512，这里留足余量）。
+MAX_SUB_CHARS = 256
+MAX_AGENT_CHARS = 128
+MAX_NAME_CHARS = 128
+#: 一次拉多少条历史（与网页首屏同口径）。
+DEFAULT_HISTORY_LIMIT = 20
+#: 一条消息里 ``meta`` 之类不该出现在嵌入窗的东西一律不转发（P0 只有纯文本）。
+GENERIC_403 = "令牌无效或已过期，请让父页面重新获取令牌"
+
+
+# ══════════════════════════════════════════════════════════════════
+#  配置（调用期读，不在导入期）
+# ══════════════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True)
+class TenantConfig:
+    """一个租户的密钥、可聊智能体白名单与可嵌入域名。"""
+
+    tenant: str
+    secret: str
+    agents: tuple[str, ...]
+    allow_all_agents: bool
+    origins: tuple[str, ...]
+
+
+def _json_map(name: str) -> dict[str, Any]:
+    """读一个 JSON 对象型环境变量；坏值 ⇒ 空表 + 告警（不抛）。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        logger.warning("[embed][WARN] ⚠️ %s 不是合法 JSON（本次按空配置处理）：%s", name, exc)
+        return {}
+    if not isinstance(data, dict):
+        logger.warning("[embed][WARN] ⚠️ %s 必须是 JSON 对象（收到 %s）", name, type(data).__name__)
+        return {}
+    return data
+
+
+def _as_str_list(value: Any) -> list[str]:
+    """``"a,b"`` / ``["a", "b"]`` ⇒ ``["a", "b"]``；其余 ⇒ 空表。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [x.strip() for x in value.split(",") if x.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    return []
+
+
+def _lookup(mapping: dict[str, Any], tenant: str) -> Any:
+    """按租户名取值：先精确、再小写（配置里写成 ``Acme`` 不该让整条链路静默失效）。"""
+    if tenant in mapping:
+        return mapping[tenant]
+    return mapping.get(tenant.lower())
+
+
+def _normalize_origin(value: str) -> str:
+    """域名归一化：去尾斜杠、小写 scheme/host。``*`` 一律丢弃（设计 §4：不许放开全部）。"""
+    origin = str(value or "").strip().rstrip("/")
+    if not origin or origin == "*":
+        return ""
+    if not re.match(r"^https?://[^/\s]+$", origin, re.IGNORECASE):
+        logger.warning("[embed][WARN] ⚠️ 忽略不合法的允许域名：%r（需要 http(s)://host[:port]）", value)
+        return ""
+    return origin.lower()
+
+
+def tenants() -> dict[str, TenantConfig]:
+    """当前生效的租户表（每次调用重算：改环境变量即生效，测试可注入）。"""
+    keys = _json_map("EMBED_TENANT_KEYS")
+    agents_cfg = _json_map("EMBED_TENANT_AGENTS")
+    origins_cfg = _json_map("EMBED_TENANT_ORIGINS")
+
+    out: dict[str, TenantConfig] = {}
+    for raw_tenant, raw_value in keys.items():
+        tenant = str(raw_tenant or "").strip().lower()
+        if not tenant:
+            continue
+        extra: dict[str, Any] = {}
+        if isinstance(raw_value, dict):
+            extra = raw_value
+            secret = str(raw_value.get("key") or raw_value.get("secret") or "").strip()
+        else:
+            secret = str(raw_value or "").strip()
+        if not secret:
+            # 没密钥的租户 = 不存在。**不**给默认密钥兜底（那样一个配置笔误就成了旁路）。
+            logger.warning("[embed][WARN] ⚠️ 租户 %s 没有密钥，按「一律 403」处理", tenant)
+            continue
+
+        agents_value = _lookup(agents_cfg, tenant)
+        if agents_value is None:
+            agents_value = extra.get("agents")
+        allow_all = isinstance(agents_value, str) and agents_value.strip() == "*"
+        agents = () if allow_all else tuple(a.lower() for a in _as_str_list(agents_value))
+
+        origins_value = _lookup(origins_cfg, tenant)
+        if origins_value is None:
+            origins_value = extra.get("origins")
+        origins = tuple(
+            origin for origin in (_normalize_origin(o) for o in _as_str_list(origins_value)) if origin
+        )
+        out[tenant] = TenantConfig(
+            tenant=tenant,
+            secret=secret,
+            agents=agents,
+            allow_all_agents=allow_all,
+            origins=origins,
+        )
+    return out
+
+
+def tenant_config(tenant: str) -> TenantConfig | None:
+    return tenants().get(str(tenant or "").strip().lower())
+
+
+def agent_allowed(tenant: str, agent: str) -> bool:
+    """这个租户能不能跟这个智能体聊（handle / uid 两种写法都认，大小写不敏感）。"""
+    cfg = tenant_config(tenant)
+    if cfg is None:
+        return False
+    if cfg.allow_all_agents:
+        return True
+    wanted = str(agent or "").strip().lower()
+    return bool(wanted) and wanted in cfg.agents
+
+
+def frame_ancestors(tenant: str) -> str:
+    """``frame-ancestors`` 指令值：只允许该租户登记的域名，缺省全拒。"""
+    cfg = tenant_config(tenant)
+    origins = cfg.origins if cfg else ()
+    return " ".join(origins) if origins else "'none'"
+
+
+# ══════════════════════════════════════════════════════════════════
+#  令牌校验（HS256，手写：本仓不引 JWT 依赖，且只需认一种算法）
+# ══════════════════════════════════════════════════════════════════
+
+
+class EmbedAuthError(Exception):
+    """令牌不合规。``reason`` **只进日志**，绝不进响应体。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class EmbedPrincipal:
+    """一枚校验通过的令牌所声明的身份（租户视角）。"""
+
+    tenant: str
+    sub: str
+    display_name: str
+    agent: str
+    exp: int
+
+
+def _b64url_decode(part: str) -> bytes:
+    """base64url 解码（补足 padding）；形状不对 ⇒ :class:`EmbedAuthError`。"""
+    if not isinstance(part, str) or not part:
+        raise EmbedAuthError("分段为空")
+    try:
+        return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+    except (binascii.Error, ValueError) as exc:
+        raise EmbedAuthError(f"分段不是 base64url（{type(exc).__name__}）") from exc
+
+
+def _json_segment(raw: bytes, name: str) -> dict[str, Any]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EmbedAuthError(f"{name} 不是 JSON（{type(exc).__name__}）") from exc
+    if not isinstance(data, dict):
+        raise EmbedAuthError(f"{name} 顶层不是对象")
+    return data
+
+
+def sign_token(payload: dict[str, Any], secret: str) -> str:
+    """签一枚令牌（**给对接方/单测用**，本模块自己不签）。
+
+    对接方照着这里的三行就能在他们后端实现；我们这边只需要会验。
+    """
+    header = {"alg": "HS256", "typ": "JWT"}
+    encoded_header = base64.urlsafe_b64encode(
+        json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).rstrip(b"=")
+    encoded_payload = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).rstrip(b"=")
+    signing_input = encoded_header + b"." + encoded_payload
+    signature = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return (
+        signing_input.decode("ascii")
+        + "."
+        + base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
+    )
+
+
+def verify_token(token: str, *, now: int | None = None) -> EmbedPrincipal:
+    """校验令牌并取出身份。任何不合规 ⇒ :class:`EmbedAuthError`（原因只进日志）。
+
+    判据顺序是有讲究的：先按 ``tenant`` 选密钥（未验证的 payload 只用来**选密钥**，
+    不承担任何鉴权决定），验签通过之后才看 ``aud`` / ``exp`` / ``agent``。
+    """
+    raw = str(token or "").strip()
+    if not raw:
+        raise EmbedAuthError("缺令牌")
+    if len(raw) > MAX_TOKEN_CHARS:
+        raise EmbedAuthError("令牌过长")
+    parts = raw.split(".")
+    if len(parts) != 3:
+        raise EmbedAuthError("令牌形状不对（需要 header.payload.signature）")
+
+    header = _json_segment(_b64url_decode(parts[0]), "header")
+    alg = str(header.get("alg") or "")
+    if alg != "HS256":
+        # alg=none / RS256 之类一律拒绝：只认一种算法，才不会有人拿算法协商做花样。
+        raise EmbedAuthError(f"alg 不是 HS256：{alg!r}")
+
+    payload = _json_segment(_b64url_decode(parts[1]), "payload")
+    tenant = str(payload.get("tenant") or "").strip().lower()
+    cfg = tenant_config(tenant)
+    if cfg is None:
+        raise EmbedAuthError(f"未知租户：{tenant!r}（没有配置密钥）")
+
+    expected = hmac.new(
+        cfg.secret.encode("utf-8"),
+        f"{parts[0]}.{parts[1]}".encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    actual = _b64url_decode(parts[2])
+    if not hmac.compare_digest(expected, actual):
+        raise EmbedAuthError("签名不对")
+
+    if str(payload.get("aud") or "") != AUDIENCE:
+        raise EmbedAuthError(f"aud 不是 {AUDIENCE!r}：{payload.get('aud')!r}")
+
+    exp_raw = payload.get("exp")
+    if isinstance(exp_raw, bool) or not isinstance(exp_raw, (int, float)):
+        raise EmbedAuthError("exp 缺失或不是数字")
+    exp = int(exp_raw)
+    if exp <= int(time.time() if now is None else now):
+        raise EmbedAuthError("令牌已过期")
+
+    sub = str(payload.get("sub") or "").strip()
+    if not sub:
+        raise EmbedAuthError("缺 sub")
+    if len(sub) > MAX_SUB_CHARS:
+        raise EmbedAuthError("sub 过长")
+    agent = str(payload.get("agent") or "").strip()
+    if not agent:
+        raise EmbedAuthError("缺 agent（一个令牌只对一个智能体）")
+    if len(agent) > MAX_AGENT_CHARS:
+        raise EmbedAuthError("agent 过长")
+    name = str(payload.get("name") or "").strip()[:MAX_NAME_CHARS]
+
+    return EmbedPrincipal(tenant=tenant, sub=sub, display_name=name, agent=agent, exp=exp)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  身份映射：``(tenant, sub)`` → uid（绑定推导，绝不接受请求里的 uid）
+# ══════════════════════════════════════════════════════════════════
+
+
+class EmbedIdentityError(Exception):
+    """映射失败（账本不可写 / 绑定冲突且查不到赢家）。"""
+
+
+def identity_db_path() -> str | None:
+    """身份库路径覆盖（``EMBED_IDENTITY_DB``）；空 ⇒ 用内核缺省解析。"""
+    explicit = os.environ.get("EMBED_IDENTITY_DB", "").strip()
+    return os.path.expanduser(explicit) if explicit else None
+
+
+def channel_for(tenant: str) -> str:
+    return f"{CHANNEL_PREFIX}{tenant}"
+
+
+def _display_name_for(principal: EmbedPrincipal) -> str:
+    return principal.display_name or f"{principal.tenant}:{principal.sub}"
+
+
+def _touch_display_name(store: IdentityStore, uid: str, name: str) -> None:
+    """``name`` 只做展示、可变：变了就更新，失败不影响这次请求（Next 次再说）。"""
+    if not name:
+        return
+    try:
+        current = store.get_identity(uid)
+        if current is not None and current.display_name != name:
+            store.upsert_identity(uid, kind=current.kind or "human", display_name=name)
+    except Exception as exc:  # noqa: BLE001 - 展示名写不进去不该挡会话
+        logger.info("[embed] 更新展示名失败（不影响会话）：%s", exc)
+
+
+def resolve_uid(principal: EmbedPrincipal, *, db_path: str | None = None) -> str:
+    """``(workbench:<tenant>, user_id, sub)`` → uid；没有就铸一个 ``human`` 并落绑定。
+
+    整段在 ``BEGIN IMMEDIATE`` 里：并发首个入站只会有一个 uid（另一个重查到赢家）。
+    这也是「撤销绑定 = 换人」的实现底座 —— 解绑后再来会重新铸号，历史归旧 uid。
+    """
+    channel = channel_for(principal.tenant)
+    name = _display_name_for(principal)
+    label = f"{principal.tenant}/{principal.sub}"[:200]
+
+    with IdentityStore(db_path or identity_db_path()) as store:
+        existing = store.lookup_binding(channel, CLAIM, principal.sub)
+        if existing is not None:
+            _touch_display_name(store, existing.uid, name)
+            return existing.uid
+
+        try:
+            with store.transaction():
+                winner = store.lookup_binding(channel, CLAIM, principal.sub)
+                if winner is not None:      # 并发赢家已经建好了
+                    return winner.uid
+                record = store.create_identity("human", display_name=name)
+                store.bind(
+                    channel,
+                    CLAIM,
+                    principal.sub,
+                    record.uid,
+                    scope=SCOPE,
+                    label=label,
+                    created_by=CREATED_BY,
+                )
+                logger.info(
+                    "[embed] 已为租户 %s 的用户铸号 uid=%s（sub 哈希 %s）",
+                    principal.tenant,
+                    record.uid,
+                    hashlib.sha256(principal.sub.encode("utf-8")).hexdigest()[:8],
+                )
+                return record.uid
+        except (BindingConflict, IdentityStoreError) as exc:
+            # 唯一约束兜底：冲突 ⇒ 重查赢家（幂等），查不到才是真失败
+            winner = store.lookup_binding(channel, CLAIM, principal.sub)
+            if winner is not None:
+                return winner.uid
+            raise EmbedIdentityError(str(exc)) from exc
+
+
+# ══════════════════════════════════════════════════════════════════
+#  牧笛凭据：嵌入用户也是「牧笛的人类客户端」，但账号由我们代签
+# ══════════════════════════════════════════════════════════════════
+
+
+class EmbedProvisionError(Exception):
+    """签发牧笛凭据失败（缺运维令牌 / 上游拒绝）。文案可给使用者看（不含内部细节）。"""
+
+
+def secrets_root() -> str:
+    """凭据目录：与网页账号同一根（``WEB_SECRETS_DIR``），嵌入凭据放 ``embed/`` 子目录。"""
+    explicit = os.environ.get("WEB_SECRETS_DIR", "").strip()
+    if explicit:
+        return explicit
+    from shepherd.paths import get_data_dir
+
+    return os.path.join(get_data_dir(), "web-secrets")
+
+
+def credential_path(tenant: str, sub: str) -> str:
+    """凭据文件路径：``<secrets>/embed/<tenant>/<sha256(sub)[:32]>.json``。
+
+    文件名用 ``sub`` 的哈希而不是原值：``sub`` 可能是邮箱 / 手机号一类的标识，
+    直接写进文件名等于把租户的用户目录摊在磁盘上。
+    """
+    slug = re.sub(r"[^a-z0-9_.-]+", "_", str(tenant or "").lower())[:32].strip("._-") or "tenant"
+    digest = hashlib.sha256(str(sub or "").encode("utf-8")).hexdigest()[:32]
+    return os.path.join(secrets_root(), "embed", slug, f"{digest}.json")
+
+
+def embed_handle(tenant: str, sub: str) -> str:
+    """生成一个合法的牧笛 handle（``^[a-z0-9][a-z0-9-]{2,31}$``）。
+
+    形状要求来自牧笛的 ``identity.normalize_handle``：小写字母/数字/连字符，
+    3–32 位。用 ``wb-<tenant>-<sub哈希8>``：可读、可追溯、不与真人 handle 抢名额。
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{tenant}-{sub}".lower()).strip("-")
+    digest = hashlib.sha256(str(sub or "").encode("utf-8")).hexdigest()[:8]
+    handle = f"wb-{slug[:20].strip('-')}-{digest}"
+    handle = handle[:32].strip("-")
+    return handle if len(handle) >= 3 else f"wb-{digest}"
+
+
+def load_credential(tenant: str, sub: str, uid: str) -> str:
+    """读已落盘的 ``device_key``；uid 对不上（换了人）⇒ 空串。**0600 之外的权限一律不读**。"""
+    path = credential_path(tenant, sub)
+    try:
+        if os.stat(path).st_mode & 0o077:      # 权限松了：不读（宁可重签，也不留隐患）
+            logger.warning("[embed][WARN] ⚠️ %s 权限不是 0600，忽略并要求重签", path)
+            return ""
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict) or str(data.get("uid") or "") != uid:
+        return ""
+    return str(data.get("device_key") or "")
+
+
+def _save_credential(tenant: str, sub: str, record: dict[str, Any]) -> None:
+    """原子写凭据文件（目录 0700 / 文件 0600，先临时文件再 ``os.replace``）。"""
+    path = credential_path(tenant, sub)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:  # pragma: no cover - 权限收不紧不阻断（文件本身仍是 0600）
+        pass
+    tmp = f"{path}.tmp-{uuid.uuid4().hex}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _drop_credential(tenant: str, sub: str) -> None:
+    try:
+        os.remove(credential_path(tenant, sub))
+    except OSError:
+        pass
+
+
+def _admin_token() -> str:
+    """签发凭据用的运维令牌：环境变量优先，其次文件。**只留服务端**。"""
+    token = os.environ.get("EMBED_FLUTE_ADMIN_TOKEN", "").strip()
+    if token:
+        return token
+    path = os.environ.get("EMBED_FLUTE_ADMIN_TOKEN_FILE", "").strip()
+    if not path:
+        return ""
+    try:
+        return Path(os.path.expanduser(path)).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        logger.warning("[embed][WARN] ⚠️ 读不到运维令牌文件（%s）：%s", path, exc)
+        return ""
+
+
+async def ensure_credential(principal: EmbedPrincipal, uid: str) -> str:
+    """拿到这个嵌入用户在牧笛里的 ``device_key``（没有就代签一枚并落盘 0600）。
+
+    人不是在我们这套体系里登录的，所以账号只能由我们代建：先按内核 uid 注册
+    ``kind=human``（牧笛只是身份的投影，见 ``account-identity.md``），再签一枚不过期的
+    ``device_key`` 存进凭据目录 —— 之后每次请求复用，不重复签。
+    """
+    cached = load_credential(principal.tenant, principal.sub, uid)
+    if cached:
+        return cached
+
+    admin = _admin_token()
+    if not admin:
+        raise EmbedProvisionError("嵌入用户还没有可用的对话通道（服务端未配置签发令牌）")
+
+    display_name = _display_name_for(principal)
+    status, payload = await flute_call(
+        "POST",
+        "/api/v1/accounts",
+        token=admin,
+        body={
+            "kind": "human",
+            "uid": uid,
+            "handle": embed_handle(principal.tenant, principal.sub),
+            "display_name": display_name,
+        },
+    )
+    if status not in (200, 201):
+        detail = str((payload or {}).get("error") if isinstance(payload, dict) else "")
+        logger.warning("[embed][WARN] ⚠️ 注册嵌入用户失败：%s %s", status, detail)
+        raise EmbedProvisionError("嵌入用户还没有可用的对话通道（注册失败）")
+
+    status, issued = await flute_call(
+        "POST",
+        f"/api/v1/accounts/{quote(uid, safe='')}/device-keys",
+        token=admin,
+        body={"label": f"embed:{principal.tenant}"[:64], "ttl_days": 0},
+    )
+    device_key = ""
+    if isinstance(issued, dict):
+        device_key = str(issued.get("device_key") or "").strip()
+    if status != 201 or not device_key:
+        logger.warning("[embed][WARN] ⚠️ 签发嵌入凭据失败：%s", status)
+        raise EmbedProvisionError("嵌入用户还没有可用的对话通道（签发失败）")
+
+    _save_credential(
+        principal.tenant,
+        principal.sub,
+        {
+            "device_key": device_key,
+            "uid": uid,
+            "label": f"embed:{principal.tenant}"[:64],
+            "key_id": str(issued.get("key_id") or ""),
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        },
+    )
+    logger.info("[embed] 已为 uid=%s（租户 %s）签发牧笛凭据", uid, principal.tenant)
+    return device_key
+
+
+async def _call(
+    method: str,
+    path: str,
+    *,
+    principal: EmbedPrincipal,
+    uid: str,
+    body: dict[str, Any] | None = None,
+) -> tuple[int, Any]:
+    """以嵌入用户身份调牧笛一次；401 时丢缓存重签**一次**（凭据被吊销/过期）。"""
+    token = await ensure_credential(principal, uid)
+    status, payload = await flute_call(method, path, token=token, body=body)
+    if status != 401:
+        return status, payload
+    _drop_credential(principal.tenant, principal.sub)
+    token = await ensure_credential(principal, uid)
+    return await flute_call(method, path, token=token, body=body)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  响应
+# ══════════════════════════════════════════════════════════════════
+
+
+def _forbidden() -> web.Response:
+    """统一的 403：一句话，**不带**任何原因细节。"""
+    return web.json_response(
+        {"ok": False, "error": GENERIC_403}, status=403, dumps=_dumps
+    )
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _not_found(what: str) -> web.Response:
+    return web.json_response(
+        {"ok": False, "error": what}, status=404, dumps=_dumps
+    )
+
+
+def _upstream_error(status: int, payload: Any) -> web.Response:
+    """把上游失败翻成可判读的响应（不回显上游原文里的内部细节）。"""
+    if status in (401, 403):
+        return web.json_response(
+            {"ok": False, "error": "对话通道暂不可用（凭据未被接受）"}, status=503, dumps=_dumps
+        )
+    if status == 400:
+        return web.json_response({"ok": False, "error": "请求不合法"}, status=400, dumps=_dumps)
+    if status == 404:
+        return _not_found("会话不存在")
+    if status == 413:
+        return web.json_response({"ok": False, "error": "消息过长"}, status=413, dumps=_dumps)
+    if status == 429:
+        return web.json_response({"ok": False, "error": "太频繁，请稍后再试"}, status=429, dumps=_dumps)
+    detail = ""
+    if isinstance(payload, dict):
+        detail = str(payload.get("error") or "").strip()
+    logger.info("[embed] 上游返回 %s：%s", status, detail)
+    return web.json_response(
+        {"ok": False, "error": "对话服务暂时不可用，请稍后重试"}, status=502, dumps=_dumps
+    )
+
+
+def _html_response(html: str, *, tenant: str, status: int = 200) -> web.Response:
+    """壳页响应：自带 CSP（frame-ancestors 按租户白名单）+ 不发 cookie。"""
+    csp = (
+        "default-src 'none'; "
+        "img-src 'self' data:; "
+        "style-src 'unsafe-inline'; "
+        # 壳页的 CSS/JS 全内联（设计 §6：不依赖 /app 资源），因此必须放行内联；
+        # 页面本身不含任何服务端拼进来的变量（令牌由 JS 从 location 读），
+        # 所以「内联」不等于「可注入」。
+        "script-src 'unsafe-inline'; "
+        "connect-src 'self'; "
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        f"frame-ancestors {frame_ancestors(tenant)}"
+    )
+    resp = web.Response(text=html, content_type="text/html", status=status)
+    resp.headers["Content-Security-Policy"] = csp
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+# ══════════════════════════════════════════════════════════════════
+#  请求 → 身份
+# ══════════════════════════════════════════════════════════════════
+
+
+def _bearer(request: web.Request) -> str:
+    header = request.headers.get("Authorization", "")
+    if header.lower().startswith("bearer "):
+        return header[7:].strip()
+    return ""
+
+
+def _principal(request: web.Request) -> tuple[EmbedPrincipal | None, web.Response | None]:
+    """从请求头取令牌并校验；失败一律 403（原因只进日志）。"""
+    try:
+        return verify_token(_bearer(request)), None
+    except EmbedAuthError as exc:
+        logger.info("[embed] 拒绝 %s %s：%s", request.method, request.path, exc.reason)
+        return None, _forbidden()
+
+
+def _resolve_or_error(
+    principal: EmbedPrincipal,
+) -> tuple[str, web.Response | None]:
+    try:
+        return resolve_uid(principal), None
+    except EmbedIdentityError as exc:
+        logger.warning("[embed][WARN] ⚠️ 身份映射失败（租户 %s）：%s", principal.tenant, exc)
+        return "", web.json_response(
+            {"ok": False, "error": "身份服务暂时不可用，请稍后重试"}, status=503, dumps=_dumps
+        )
+
+
+async def _agent(
+    principal: EmbedPrincipal, uid: str
+) -> tuple[dict | None, web.Response | None]:
+    """令牌里的 ``agent`` → 牧笛目录里的那个智能体（含白名单复核）。"""
+    if not agent_allowed(principal.tenant, principal.agent):
+        logger.info(
+            "[embed] 越权：租户 %s 请求了白名单外的智能体（%s）",
+            principal.tenant,
+            principal.agent,
+        )
+        return None, _forbidden()
+
+    status, payload = await _call(
+        "GET", "/api/v1/agents", principal=principal, uid=uid
+    )
+    if status != 200 or not isinstance(payload, list):
+        return None, _upstream_error(status, payload)
+
+    wanted = principal.agent.strip().lower()
+    for row in payload:
+        contact = im.contact_view(row) if isinstance(row, dict) else None
+        if not contact:
+            continue
+        if wanted not in (contact["uid"].lower(), contact["handle"].lower()):
+            continue
+        # 白名单可能写的是 uid 也可能写的是 handle —— 两种写法都认，复核用解析出的
+        # 真实身份再做一次（令牌里的 ``agent`` 只是一个名字）。
+        if not (
+            agent_allowed(principal.tenant, contact["uid"])
+            or agent_allowed(principal.tenant, contact["handle"])
+        ):
+            return None, _forbidden()
+        return contact, None
+    return None, _not_found("智能体不在目录里")
+
+
+# ══════════════════════════════════════════════════════════════════
+#  处理器
+# ══════════════════════════════════════════════════════════════════
+
+
+async def get_page(request: web.Request) -> web.StreamResponse:
+    """``GET /embed?token=…`` —— iframe 壳页（非法令牌 ⇒ 403 页，不泄露任何信息）。"""
+    try:
+        principal = verify_token(request.query.get("token", ""))
+    except EmbedAuthError as exc:
+        logger.info("[embed] 拒绝壳页请求：%s", exc.reason)
+        return _html_response(_ERROR_HTML, tenant="", status=403)
+    if tenant_config(principal.tenant) is None:      # 双重保险：验签已保证存在
+        return _html_response(_ERROR_HTML, tenant="", status=403)
+    return _html_response(_SHELL_HTML, tenant=principal.tenant)
+
+
+async def post_session(request: web.Request) -> web.Response:
+    """``POST /embed/api/session`` —— 打开窗口：我是谁、跟谁聊、会话到哪了。
+
+    会话不存在时**不建**（``conversation_id`` 为空）：牧笛的会话 id 是首次发送时分配
+    的服务端 id，网页/嵌入都不在本地造 id。
+    """
+    principal, error = _principal(request)
+    if principal is None:
+        return error if error is not None else _forbidden()
+    uid, error = _resolve_or_error(principal)
+    if error is not None:
+        return error
+    agent, error = await _agent(principal, uid)
+    if agent is None:
+        return error if error is not None else _not_found("智能体不在目录里")
+
+    status, convs = await _call("GET", "/api/v1/conversations", principal=principal, uid=uid)
+    if status != 200 or not isinstance(convs, dict):
+        return _upstream_error(status, convs)
+
+    conv = pick_conversation(convs.get("conversations"), agent["uid"])
+    return web.json_response(
+        {
+            "ok": True,
+            "tenant": principal.tenant,
+            "peer_uid": agent["uid"],
+            "conversation_id": str((conv or {}).get("conversation_id") or ""),
+            "agent": {
+                "handle": agent["handle"],
+                "name": agent["display_name"],
+                "online": bool(agent.get("online")),
+            },
+            "last_seq": int((conv or {}).get("last_seq") or 0),
+        },
+        dumps=_dumps,
+    )
+
+
+async def get_messages(request: web.Request) -> web.Response:
+    """``GET /embed/api/messages`` —— 增量拉（``after_seq`` 之后）。
+
+    归属校验是**这一层**的事：会话必须是「本 uid ↔ 令牌里那个 agent」的那一条。
+    牧笛自己也会按参与者鉴权，但两处都判一次才对得上「越权不许存在性探测」。
+    """
+    principal, error = _principal(request)
+    if principal is None:
+        return error if error is not None else _forbidden()
+    uid, error = _resolve_or_error(principal)
+    if error is not None:
+        return error
+    agent, error = await _agent(principal, uid)
+    if agent is None:
+        return error if error is not None else _not_found("智能体不在目录里")
+
+    cid = str(request.query.get("conversation_id") or "").strip()
+    after_raw = request.query.get("after_seq")
+    try:
+        after_seq = 0 if after_raw in (None, "") else int(after_raw)
+        if after_seq < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return web.json_response(
+            {"ok": False, "error": "after_seq 必须是非负整数"}, status=400, dumps=_dumps
+        )
+    limit = min(max(int(request.query.get("limit") or DEFAULT_HISTORY_LIMIT), 1), 200)
+
+    if not cid:      # 还没有会话：空线程，不是错误
+        return web.json_response(
+            {
+                "ok": True,
+                "conversation_id": "",
+                "after_seq": after_seq,
+                "last_seq": 0,
+                "has_more": False,
+                "messages": [],
+            },
+            dumps=_dumps,
+        )
+
+    status, conv = await _call(
+        "GET", f"/api/v1/conversations/{quote(cid, safe='')}", principal=principal, uid=uid
+    )
+    if status != 200 or not isinstance(conv, dict):
+        return _upstream_error(status, conv)
+    peer_uid = str((conv.get("peer") or {}).get("uid") or "")
+    if peer_uid != agent["uid"]:
+        logger.info("[embed] 越权：会话 %s 的对端不是令牌里的智能体", cid)
+        return _forbidden()
+
+    status, page = await _call(
+        "GET",
+        f"/api/v1/conversations/{quote(cid, safe='')}/messages"
+        f"?after_seq={after_seq}&limit={limit}",
+        principal=principal,
+        uid=uid,
+    )
+    if status != 200 or not isinstance(page, dict):
+        return _upstream_error(status, page)
+
+    rows = [message_view(m) for m in (page.get("messages") or []) if isinstance(m, dict)]
+    return web.json_response(
+        {
+            "ok": True,
+            "conversation_id": cid,
+            "after_seq": int(page.get("after_seq") or after_seq),
+            "last_seq": int(page.get("last_seq") or 0),
+            "has_more": bool(page.get("has_more")),
+            "messages": rows,
+        },
+        dumps=_dumps,
+    )
+
+
+async def post_send(request: web.Request) -> web.Response:
+    """``POST /embed/api/send`` —— 以该 uid 的身份发一条（``msg_type=chat``，与网页同一条链路）。"""
+    principal, error = _principal(request)
+    if principal is None:
+        return error if error is not None else _forbidden()
+    uid, error = _resolve_or_error(principal)
+    if error is not None:
+        return error
+    agent, error = await _agent(principal, uid)
+    if agent is None:
+        return error if error is not None else _not_found("智能体不在目录里")
+
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return web.json_response({"ok": False, "error": "JSON 无效"}, status=400, dumps=_dumps)
+    if not isinstance(body, dict):
+        return web.json_response(
+            {"ok": False, "error": "请求体必须是对象"}, status=400, dumps=_dumps
+        )
+
+    text = str(body.get("text") or "")
+    if not text.strip():
+        return web.json_response(
+            {"ok": False, "error": "text 不能为空"}, status=400, dumps=_dumps
+        )
+    if len(text) > MAX_MESSAGE_CHARS:
+        return web.json_response({"ok": False, "error": "消息过长"}, status=413, dumps=_dumps)
+
+    client_msg_id = str(body.get("client_msg_id") or "").strip()[:128] or uuid.uuid4().hex
+    payload: dict[str, Any] = {
+        "to": agent["uid"],
+        "msg_type": "chat",     # 人发的 chat：要回话，但不进 A2A 状态机
+        "content": text,
+        "msg_id": client_msg_id,
+    }
+    conversation_id = str(body.get("conversation_id") or "").strip()
+    if conversation_id:
+        payload["conversation_id"] = conversation_id
+
+    status, result = await _call(
+        "POST", "/api/v1/messages", principal=principal, uid=uid, body=payload
+    )
+    if status not in (200, 201) or not isinstance(result, dict):
+        return _upstream_error(status, result)
+
+    message = {
+        "seq": int(result.get("seq") or 0),
+        "msg_id": str(result.get("msg_id") or client_msg_id),
+        "sender_uid": str(result.get("sender_uid") or uid),
+        "sender_handle": str(result.get("sender_handle") or ""),
+        "sender_kind": "human",
+        "msg_type": str(result.get("msg_type") or "chat"),
+        "content": text,
+        "created_at": str(result.get("created_at") or ""),
+        "meta": {},
+    }
+    return web.json_response(
+        {
+            "ok": True,
+            "duplicate": bool(result.get("duplicate")),
+            "conversation_id": str(result.get("conversation_id") or conversation_id),
+            "message": message,
+        },
+        status=201 if status == 201 else 200,
+        dumps=_dumps,
+    )
+
+
+def register(app: web.Application) -> None:
+    """挂上嵌入窗的四个入口（鉴权与 CSP 都由本模块自己负责）。"""
+    app.router.add_get("/embed", get_page)
+    app.router.add_post("/embed/api/session", post_session)
+    app.router.add_get("/embed/api/messages", get_messages)
+    app.router.add_post("/embed/api/send", post_send)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  壳页（内联 CSS/JS，不依赖 /ui、/app）
+# ══════════════════════════════════════════════════════════════════
+
+_ERROR_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>对话窗</title>
+<style>
+  html,body{height:100%;margin:0;background:#f5f6f8;color:#3c4043;
+    font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  .wrap{height:100%;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}
+  .tip{max-width:22em;color:#8a8f98}
+</style></head>
+<body><div class="wrap"><p class="tip">对话窗暂不可用（链接可能已失效，请刷新页面重试）。</p></div></body>
+</html>"""
+
+_SHELL_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>对话窗</title>
+<style>
+  :root{--bg:#fff;--muted:#8a8f98;--line:#eceef1;--me:#2f7cf6;--them:#f2f3f5;--err:#d93025}
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{display:flex;flex-direction:column;background:var(--bg);color:#202124;
+    font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);flex:0 0 auto}
+  .dot{width:8px;height:8px;border-radius:50%;background:#c4c7cc;flex:0 0 auto}
+  .dot.on{background:#34a853}
+  h1{font-size:14px;font-weight:600;margin:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .who{color:var(--muted);font-size:12px}
+  main{flex:1 1 auto;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px}
+  .row{display:flex}
+  .row.me{justify-content:flex-end}
+  .bubble{max-width:78%;padding:8px 12px;border-radius:12px;background:var(--them);
+    white-space:pre-wrap;word-break:break-word}
+  .row.me .bubble{background:var(--me);color:#fff}
+  .meta{font-size:11px;color:var(--muted);margin:0 4px 2px}
+  .row.me .meta{text-align:right}
+  footer{flex:0 0 auto;border-top:1px solid var(--line);padding:10px;display:flex;gap:8px;align-items:flex-end}
+  textarea{flex:1 1 auto;resize:none;min-height:38px;max-height:120px;padding:9px 10px;border:1px solid var(--line);
+    border-radius:10px;font:inherit;outline:none}
+  textarea:focus{border-color:#c6d4ef}
+  button{flex:0 0 auto;height:38px;padding:0 14px;border:0;border-radius:10px;background:var(--me);color:#fff;
+    font:inherit;cursor:pointer}
+  button:disabled{opacity:.45;cursor:default}
+  .hint{padding:6px 14px;color:var(--err);font-size:12px;display:none}
+  .empty{margin:auto;color:var(--muted);text-align:center;font-size:13px}
+</style></head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <h1 id="name">对话</h1>
+  <span class="who" id="who"></span>
+</header>
+<main id="list"><div class="empty" id="empty">正在连接…</div></main>
+<div class="hint" id="hint"></div>
+<footer>
+  <textarea id="input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+  <button id="send" disabled>发送</button>
+</footer>
+<script>
+(function(){
+  "use strict";
+  var TOKEN_KEY = "embed.token";
+  var token = "";
+  var convId = "";
+  var lastSeq = 0;
+  var peerUid = "";
+  var seen = Object.create(null);
+  var polling = false;
+  var timer = null;
+
+  var $ = function(id){ return document.getElementById(id); };
+  var list = $("list"), hint = $("hint"), input = $("input"), sendBtn = $("send");
+
+  // 令牌只留在内存 / sessionStorage：地址栏里的那一份用完就抹掉，
+  // 免得进浏览器历史、Referer 或截图。
+  var urlToken = new URLSearchParams(location.search).get("token") || "";
+  if (urlToken) {
+    try { sessionStorage.setItem(TOKEN_KEY, urlToken); } catch (e) {}
+    token = urlToken;
+    try { history.replaceState(null, "", location.pathname); } catch (e) {}
+  } else {
+    try { token = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (e) { token = ""; }
+  }
+
+  function fail(msg){
+    hint.textContent = msg;
+    hint.style.display = "block";
+  }
+
+  function api(path, options){
+    options = options || {};
+    options.headers = Object.assign({
+      "Authorization": "Bearer " + token,
+      "Accept": "application/json"
+    }, options.body ? {"Content-Type": "application/json"} : {}, options.headers || {});
+    return fetch(path, options).then(function(resp){
+      return resp.json().catch(function(){ return {}; }).then(function(data){
+        if (resp.status === 403) { throw new Error(data.error || "令牌已失效，请刷新页面"); }
+        if (!resp.ok) { throw new Error(data.error || ("请求失败（" + resp.status + "）")); }
+        return data;
+      });
+    });
+  }
+
+  function bubble(row){
+    var wrap = document.createElement("div");
+    wrap.className = "row" + (row.sender_uid && row.sender_uid !== peerUid ? " me" : "");
+    var box = document.createElement("div");
+    var meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = row.sender_uid && row.sender_uid !== peerUid ? "我" : ($("name").textContent || "");
+    var body = document.createElement("div");
+    body.className = "bubble";
+    body.textContent = row.content || "";
+    box.appendChild(meta);
+    box.appendChild(body);
+    wrap.appendChild(box);
+    return wrap;
+  }
+
+  function append(rows){
+    var added = 0;
+    rows.forEach(function(row){
+      var key = String(row.seq || row.id || "");
+      if (key && seen[key]) { return; }
+      if (key) { seen[key] = true; }
+      var empty = $("empty");
+      if (empty) { empty.remove(); }
+      list.appendChild(bubble(row));
+      if (row.seq) { lastSeq = Math.max(lastSeq, row.seq); }
+      added += 1;
+    });
+    if (added) { list.scrollTop = list.scrollHeight; }
+  }
+
+  function loadNew(){
+    if (!convId || polling) { return Promise.resolve(); }
+    polling = true;
+    return api("/embed/api/messages?conversation_id=" + encodeURIComponent(convId) +
+               "&after_seq=" + lastSeq)
+      .then(function(data){
+        if (data.messages && data.messages.length) { append(data.messages); }
+      })
+      .catch(function(err){ fail(err.message); })
+      .then(function(){ polling = false; });
+  }
+
+  function open(){
+    if (!token) { fail("缺少令牌，请让父页面重新打开对话窗"); return; }
+    api("/embed/api/session", {method: "POST"}).then(function(data){
+      peerUid = data.peer_uid || "";
+      convId = data.conversation_id || "";
+      lastSeq = Number(data.last_seq || 0);
+      var agent = data.agent || {};
+      $("name").textContent = agent.name || agent.handle || "对话";
+      $("who").textContent = agent.online ? "在线" : "离线";
+      if (agent.online) { $("dot").classList.add("on"); }
+      hint.style.display = "none";
+      sendBtn.disabled = false;
+      $("empty").textContent = "还没有消息，先说句话吧";
+      if (convId) { loadNew(); }
+      timer = setInterval(loadNew, 3000);
+    }).catch(function(err){ fail(err.message); });
+  }
+
+  function submit(){
+    var text = input.value.trim();
+    if (!text || sendBtn.disabled) { return; }
+    sendBtn.disabled = true;
+    input.value = "";
+    api("/embed/api/send", {
+      method: "POST",
+      body: JSON.stringify({conversation_id: convId, text: text,
+                            client_msg_id: "embed-" + Date.now() + "-" + Math.random().toString(36).slice(2)})
+    }).then(function(data){
+      convId = data.conversation_id || convId;
+      if (data.message) { append([data.message]); }
+      return loadNew();
+    }).catch(function(err){ fail(err.message); input.value = text; })
+      .then(function(){ sendBtn.disabled = false; input.focus(); });
+  }
+
+  sendBtn.addEventListener("click", submit);
+  input.addEventListener("keydown", function(ev){
+    if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); submit(); }
+  });
+  input.addEventListener("input", function(){
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 120) + "px";
+  });
+  open();
+})();
+</script>
+</body></html>"""

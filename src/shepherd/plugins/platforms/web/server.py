@@ -373,6 +373,11 @@ def create_app(
 
     register_convapi(app)
 
+    # 可嵌入对话窗（设计 docs/design/embed-chat.md）：租户令牌鉴权，与 cookie 会话互不相干
+    from . import embed as embed_module
+
+    embed_module.register(app)
+
     # B2：网页 = 牧笛的人类客户端（联系人 / 1:1 会话 / 按用户凭据收发）
     from . import im as im_module
 
@@ -476,6 +481,11 @@ async def _headers_mw(request: web.Request, handler):
         resp = exc
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.path == "/embed" or request.path.startswith("/embed/"):
+        # 嵌入窗的 frame-ancestors 由 embed 模块**按租户**决定（CSP）；这里既不能盖
+        # 成 'none'，也不能补一条 X-Frame-Options: DENY —— 否则「白名单配好了还是被
+        # 浏览器挡掉」会被误读成代码没生效。其余头（nosniff / referrer）照旧。
+        return resp
     if request.path.startswith("/panel/") or request.path.startswith("/vertical/"):
         # 面板要被壳的 iframe 装载 —— 只允许同源嵌套
         resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
@@ -505,6 +515,10 @@ async def _auth_mw(request: web.Request, handler):
     if not request.app.get("auth_enabled"):
         return await handler(request)
     if request.path in PUBLIC_PATHS:
+        return await handler(request)
+    # /embed 自带租户令牌鉴权（Authorization: Bearer <JWT>，不读 cookie 会话）——
+    # 两套边界（设计 §4「别混」）：嵌入不许借用网页登录态，也不许反过来。
+    if request.path == "/embed" or request.path.startswith("/embed/"):
         return await handler(request)
     # /api/v1/* 自带 Bearer 鉴权（给牧笛等客户端），不走 cookie 会话
     if request.path.startswith("/api/v1/"):

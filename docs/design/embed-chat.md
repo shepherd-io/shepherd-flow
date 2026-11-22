@@ -140,3 +140,51 @@
 - **P0**：令牌校验（HS256 + aud/exp）→ 绑定/铸 uid → `/embed` 壳页 → session / messages / send 三个接口 → 单测。不含 postMessage 换令牌，不含 unread 事件
 - **P1**：`embed:need-token` / `embed:token` 续期、`embed:unread`、父页高度自适应
 - **P2**：租户管理（签发 / 轮换 / 吊销密钥，白名单后台可改）
+
+## 11. P0 实现落地（2026-11-22）
+
+代码：`src/shepherd/plugins/platforms/web/embed.py`（新增）+ 该目录 `server.py`（两处接线）；
+单测：`tests/test_web_embed.py`。
+
+### 11.1 配置（环境变量，全部调用期读取）
+
+- `EMBED_TENANT_KEYS` —— `{"acme": "<secret>"}`；无密钥的租户按「一律 403」处理，**不给默认密钥兜底**
+- `EMBED_TENANT_AGENTS` —— `{"acme": ["agent-a"]}` 或 `{"acme": "*"}`；**缺省 = 全拒**（fail closed）
+- `EMBED_TENANT_ORIGINS` —— `{"acme": ["https://workbench.acme.com"]}`；缺省 = `frame-ancestors 'none'`。
+  含 `*` 的项在归一化时被丢弃（§5：不许放开全部）
+- `EMBED_IDENTITY_DB` —— 身份库路径覆盖（缺省走 `SHEPHERD_IDENTITY_DB` / `data/identity.db`）
+- `EMBED_FLUTE_ADMIN_TOKEN` / `EMBED_FLUTE_ADMIN_TOKEN_FILE` —— 代签牧笛凭据用的运维令牌
+
+未配置任何租户时，`/embed` 上线即**全关**（403 + `frame-ancestors 'none'`）：功能未开，
+但路由与安全头已经就位，不需要再改代码。
+
+### 11.2 一条设计文档没写、但闭环必需的事：代签牧笛凭据
+
+嵌入用户不是在这套体系里登录的，**手上没有 `device_key`**；而发消息那条链路要求
+「人 → 牧笛」必须带一枚属于本人的凭据（`web-chat-multi-agent.md` §6 B1）。
+因此首次见到 `(tenant, sub)` 时多做一步（只做一次，之后复用）：
+
+1. 按内核 uid 在牧笛注册 `kind=human` 账号（牧笛是身份的投影，不自铸 uid）
+2. 签一枚 `ttl_days=0`（不过期）的 `device_key`
+3. 落到 `<WEB_SECRETS_DIR>/embed/<tenant>/<sha256(sub)[:32]>.json`，目录 `0700` / 文件 `0600`
+
+文件名用 `sub` 的哈希而不是原值 —— `sub` 可能是邮箱/手机号，不该摊在目录名上。
+上游 401（被吊销/过期）时丢缓存重签**一次**，不循环。
+
+### 11.3 与既有中间件的关系
+
+- `_auth_mw`：`/embed` 与其子路径**跳过 cookie 会话**（自带 Bearer 令牌鉴权），两套边界不混
+- `_headers_mw`：`/embed` 的 `frame-ancestors` 由本模块按租户决定，中间件既不再盖
+  `frame-ancestors 'none'`，也不补 `X-Frame-Options: DENY`（两条策略并存会让「白名单配
+  好了还是被挡」看起来像代码没生效）
+
+### 11.4 验证方式
+
+```bash
+python -m pytest tests/test_web_embed.py -q          # 33 例：令牌 5+ / 映射幂等 / 越权 / 接口形状 / 凭据
+bash scripts/prepush-redline-check.sh --worktree .   # 红线零命中 + 「私有词表已加载 … 7 条」
+```
+
+端到端（临时租户 + 临时 agent，不碰真实用户 uid）：壳页 200 → session → send →
+临时 agent 从牧笛读到并回一条 → `/embed/api/messages` 读回，`client_msg_id` 重放只落一条。
+
