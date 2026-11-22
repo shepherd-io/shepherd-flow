@@ -12,13 +12,19 @@
    无令牌 ⇒ 403 页
 6. 接口形状：session / messages / send（复用 ``message_view``、``msg_type=chat``）
 7. 发送路径不吃请求里的 ``uid`` —— uid 一律由绑定推导
+8. P1：壳页带租户域名（``postMessage`` 不用 ``*``）/ 令牌续期触发时机（node 跑壳页
+   的纯函数区）/ 未读口径 ``last_seq - last_read_seq`` / 回执推进游标
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import re
+import shutil
+import subprocess
 import time
 
 import pytest
@@ -575,3 +581,320 @@ def test_provision_registers_human_then_issues_key(monkeypatch):
     assert seen[1][2]["ttl_days"] == 0                 # 嵌入用户不跟着设备过期
     # 已经落盘，下一次不再签（只发一次明文）
     assert embed.load_credential(TENANT, "u_10293", uid) == "dk_fresh"
+
+
+# ── 8. P1：令牌续期 / 未读 / 回执 ─────────────────────
+
+
+def test_shell_carries_tenant_origins_and_never_targets_wildcard():
+    """壳页的 ``postMessage`` 目标与 origin 白名单都来自租户配置，绝不写 ``*``。"""
+    response = _run(embed.get_page(_request("GET", "/embed", query={"token": _token()})))
+    page = response.text
+    assert '<meta name="embed-origins" content="' + ORIGIN + '">' in page
+    assert "__EMBED_ORIGINS__" not in page
+    # 发消息必须写死 targetOrigin（"*" 会送到任意监听方）
+    assert 'postMessage(msg, "*")' not in page
+    assert "postMessage(msg, origins[i])" in page
+    # 收消息先过白名单：白名单外的 origin 直接丢弃
+    assert "P.originAllowed(ev.origin, origins)" in page
+    assert "droppedMessages += 1" in page
+
+
+def test_shell_escapes_hostile_origin(monkeypatch):
+    """配置里混进引号/尖括号也只会变成一段无害文本（不破 meta、不进脚本）。"""
+    import shepherd.plugins.platforms.web.embed as module
+
+    monkeypatch.setattr(
+        module,
+        "tenants",
+        lambda: {
+            TENANT: module.TenantConfig(
+                tenant=TENANT,
+                secret=SECRET,
+                agents=(),
+                allow_all_agents=True,
+                origins=('https://evil.test"><script>alert(1)</script>',),
+            )
+        },
+    )
+    page = embed._shell_html(TENANT)
+    assert '<script>alert(1)</script>' not in page
+    assert "&quot;&gt;&lt;script&gt;" in page
+
+
+def test_shell_carries_throttle_constants():
+    """两个节流常量来自 Python 常量（单一真源），壳页里没有占位符。"""
+    page = embed._shell_html(TENANT)
+    assert "__NEED_TOKEN_LEAD_MS__" not in page
+    assert "__RESIZE_MIN_INTERVAL_MS__" not in page
+    assert f"NEED_TOKEN_LEAD_MS = {embed.NEED_TOKEN_LEAD_SECONDS * 1000};" in page
+    assert f"RESIZE_MIN_INTERVAL_MS = {embed.RESIZE_MIN_INTERVAL_MS};" in page
+
+
+def _node_pure_functions() -> dict:
+    """在 node 里跑壳页的「纯函数区」，把判据结果带回来（没有 node ⇒ 跳过）。
+
+    纯函数区不碰 DOM，所以只需给 ``window`` 一个 ``atob`` 就能跑；这样 origin 校验与
+    need-token 时机是**真的被执行过**，而不是只在 Python 里断言字符串出现。
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("没有 node，跳过壳页纯函数的执行级验证")
+    node = str(node)
+
+    page = embed._shell_html(TENANT)
+    block = re.findall(r"<script>(.*?)</script>", page, re.S)[0]
+    token = _token(exp=1795320000)
+    harness = f"""
+const vm = require("vm");
+const sandbox = {{window: {{atob: (value) => Buffer.from(value, "base64").toString("binary")}}}};
+vm.runInNewContext({json.dumps(block)}, sandbox);
+const P = sandbox.window.__embedPure;
+const token = {json.dumps(token)};
+const out = {{
+  lead: P.NEED_TOKEN_LEAD_MS,
+  resize: P.RESIZE_MIN_INTERVAL_MS,
+  gap: P.NEED_TOKEN_MIN_GAP_MS,
+  exp: P.tokenExp(token),
+  expBad: P.tokenExp("not-a-jwt"),
+  allowExact: P.originAllowed({json.dumps(ORIGIN)}, [{json.dumps(ORIGIN)}]),
+  denyOther: P.originAllowed("https://evil.test", [{json.dumps(ORIGIN)}]),
+  denyPrefix: P.originAllowed({json.dumps(ORIGIN + ".evil.test")}, [{json.dumps(ORIGIN)}]),
+  denySlash: P.originAllowed({json.dumps(ORIGIN + "/")}, [{json.dumps(ORIGIN)}]),
+  denyEmpty: P.originAllowed("", [{json.dumps(ORIGIN)}]),
+  denyNoList: P.originAllowed({json.dumps(ORIGIN)}, []),
+  delayAt60: P.needTokenDelayMs(1000, 1000 * 1000 - P.NEED_TOKEN_LEAD_MS),
+  delayAt61: P.needTokenDelayMs(1000, 1000 * 1000 - P.NEED_TOKEN_LEAD_MS - 1000),
+  delayFar: P.needTokenDelayMs(1600, 1000 * 1000),
+  delayUnknown: P.needTokenDelayMs(0, 0),
+  waitFirst: P.resizeWaitMs(1000, 1000),
+  waitWithin: P.resizeWaitMs(1000, 1100),
+  waitAfter: P.resizeWaitMs(1000, 1300)
+}};
+console.log(JSON.stringify(out));
+"""
+    result = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_shell_pure_origin_gate_rejects_foreign_origins():
+    data = _node_pure_functions()
+    assert data["allowExact"] is True
+    assert data["denyOther"] is False          # 别的站点
+    assert data["denyPrefix"] is False         # 前缀相同的伪造域名
+    assert data["denySlash"] is False          # 带尾斜杠不算同一个 origin
+    assert data["denyEmpty"] is False
+    assert data["denyNoList"] is False         # 没配白名单 ⇒ 全拒（fail closed）
+
+
+def test_shell_pure_need_token_timing():
+    data = _node_pure_functions()
+    assert data["lead"] == 60_000              # exp 前 60 秒
+    assert data["exp"] == 1795320000           # 壳页自己解得出 exp
+    assert data["expBad"] == 0                 # 解不出 ⇒ 不排期
+    assert data["delayAt60"] == 0              # 正好在窗口边缘：立刻要
+    assert data["delayAt61"] == 1000           # 还有 61 秒：1 秒后要
+    assert data["delayFar"] == 600_000 - 60_000
+    assert data["delayUnknown"] == -1
+
+
+def test_shell_pure_resize_throttle_is_under_six_per_second():
+    data = _node_pure_functions()
+    assert data["resize"] >= 200               # 验收：节流 ≥ 200ms
+    assert math.floor(1000 / data["resize"]) + 1 <= 6   # 1 秒最多 5 次
+    assert data["waitFirst"] == data["resize"]
+    assert data["waitWithin"] == data["resize"] - 100
+    assert data["waitAfter"] == 0
+
+
+def test_unread_is_last_seq_minus_read_seq():
+    assert embed.unread_of({"last_seq": 7, "read_seq": 3}) == 4
+    assert embed.unread_of({"last_seq": 3, "read_seq": 5}) == 0        # 游标超前 ⇒ 0，不出现负数
+    assert embed.unread_of({"last_seq": 7, "read_seq": 3, "unread_count": 2}) == 2
+    assert embed.unread_of({"last_seq": 7}) == 7                       # 从没读过
+    assert embed.unread_of(None) == 0
+    assert embed.unread_of({"last_seq": "7", "read_seq": "3"}) == 4    # 上游给字符串也认
+    assert embed.last_read_seq_of({"read_seq": -2}) == 0
+
+
+def test_session_reports_unread(monkeypatch):
+    _fake_call(
+        monkeypatch,
+        {
+            "/api/v1/agents": (200, [_agent_row()]),
+            "/api/v1/conversations": (
+                200,
+                {
+                    "conversations": [
+                        {
+                            "conversation_id": "c-1",
+                            "peer": {"uid": AGENT_UID},
+                            "last_seq": 7,
+                            "read_seq": 4,
+                        }
+                    ]
+                },
+            ),
+        },
+    )
+    response = _run(embed.post_session(_request("POST", "/embed/api/session", token=_token())))
+    body = _body(response)
+    assert body["last_read_seq"] == 4
+    assert body["unread"] == 3
+
+
+def test_messages_reports_unread_and_last_read_seq(monkeypatch):
+    _fake_call(
+        monkeypatch,
+        {
+            "/api/v1/agents": (200, [_agent_row()]),
+            "/api/v1/conversations/c-1/messages": (
+                200,
+                {
+                    "messages": [
+                        {"id": 8, "seq": 8, "sender_uid": AGENT_UID, "content": "在吗"},
+                    ],
+                    "last_seq": 8,
+                    "after_seq": 7,
+                    "has_more": False,
+                },
+            ),
+            "/api/v1/conversations/c-1": (
+                200,
+                {
+                    "conversation_id": "c-1",
+                    "peer": {"uid": AGENT_UID},
+                    "last_seq": 8,
+                    "read_seq": 6,
+                    "unread_count": 2,
+                },
+            ),
+        },
+    )
+    request = _request(
+        "GET",
+        "/embed/api/messages",
+        token=_token(),
+        query={"conversation_id": "c-1", "after_seq": "7"},
+    )
+    body = _body(_run(embed.get_messages(request)))
+    assert body["unread"] == 2
+    assert body["last_read_seq"] == 6
+
+
+def test_messages_before_seq_returns_latest_page(monkeypatch):
+    calls = _fake_call(
+        monkeypatch,
+        {
+            "/api/v1/agents": (200, [_agent_row()]),
+            "/api/v1/conversations/c-1/messages": (
+                200,
+                {
+                    "messages": [{"id": 99, "seq": 99, "sender_uid": AGENT_UID, "content": "最新一条"}],
+                    "last_seq": 100,
+                    "before_seq": 101,
+                    "has_more": True,
+                },
+            ),
+            "/api/v1/conversations/c-1": (
+                200,
+                {"conversation_id": "c-1", "peer": {"uid": AGENT_UID}, "last_seq": 100, "read_seq": 97},
+            ),
+        },
+    )
+    request = _request(
+        "GET",
+        "/embed/api/messages",
+        token=_token(),
+        query={"conversation_id": "c-1", "before_seq": "101", "limit": "20"},
+    )
+    body = _body(_run(embed.get_messages(request)))
+    assert body["messages"][0]["content"] == "最新一条"
+    assert body["before_seq"] == 101
+    assert body["unread"] == 3
+    upstream = [path for _, path, _, _ in calls if "/messages" in path][-1]
+    assert "before_seq=101" in upstream and "after_seq" not in upstream
+
+
+def test_messages_rejects_both_cursors(monkeypatch):
+    _fake_call(monkeypatch, {"/api/v1/agents": (200, [_agent_row()])})
+    request = _request(
+        "GET",
+        "/embed/api/messages",
+        token=_token(),
+        query={"conversation_id": "c-1", "after_seq": "1", "before_seq": "5"},
+    )
+    response = _run(embed.get_messages(request))
+    assert response.status == 400
+
+
+def test_receipt_advances_read_cursor(monkeypatch):
+    calls = _fake_call(
+        monkeypatch,
+        {
+            "/api/v1/agents": (200, [_agent_row()]),
+            "/api/v1/conversations/c-1/receipts": (200, {"read_seq": 11, "delivered_seq": 11}),
+            "/api/v1/conversations/c-1": (
+                200,
+                {"conversation_id": "c-1", "peer": {"uid": AGENT_UID}, "last_seq": 11, "read_seq": 8},
+            ),
+        },
+    )
+    request = _request(
+        "POST",
+        "/embed/api/receipts",
+        token=_token(),
+        body={"conversation_id": "c-1", "seq": 11},
+    )
+    body = _body(_run(embed.post_receipt(request)))
+    assert body["read_seq"] == 11
+    assert body["unread"] == 0
+    upstream = [call for call in calls if call[1].endswith("/receipts")][-1]
+    assert upstream[0] == "POST"
+    assert upstream[2] == {"seq": 11, "state": "read"}      # 只写 read，没有别的语义
+
+
+def test_receipt_rejects_foreign_conversation(monkeypatch):
+    calls = _fake_call(
+        monkeypatch,
+        {
+            "/api/v1/agents": (200, [_agent_row()]),
+            "/api/v1/conversations/c-9": (
+                200,
+                {"conversation_id": "c-9", "peer": {"uid": "SOMEONEELSE000001"}, "last_seq": 3},
+            ),
+        },
+    )
+    request = _request(
+        "POST",
+        "/embed/api/receipts",
+        token=_token(),
+        body={"conversation_id": "c-9", "seq": 3},
+    )
+    response = _run(embed.post_receipt(request))
+    assert response.status == 403
+    assert not [call for call in calls if call[1].endswith("/receipts")]
+
+
+def test_receipt_requires_positive_seq(monkeypatch):
+    calls = _fake_call(monkeypatch, {"/api/v1/agents": (200, [_agent_row()])})
+    for seq in (0, -1, "abc"):
+        request = _request(
+            "POST",
+            "/embed/api/receipts",
+            token=_token(),
+            body={"conversation_id": "c-1", "seq": seq},
+        )
+        response = _run(embed.post_receipt(request))
+        assert response.status == 400
+    # 参数不合规：**没有**转发到回执接口（只做了身份/目录解析）
+    assert not [call for call in calls if call[1].endswith("/receipts")]
+
+
+def test_receipt_without_token_is_403(monkeypatch):
+    calls = _fake_call(monkeypatch, {})
+    request = _request("POST", "/embed/api/receipts", body={"conversation_id": "c-1", "seq": 1})
+    response = _run(embed.post_receipt(request))
+    assert response.status == 403
+    assert calls == []

@@ -1,6 +1,7 @@
-"""网页通道 · 可嵌入对话窗（第三方工作台接入）· P0
+"""网页通道 · 可嵌入对话窗（第三方工作台接入）· P0 + P1
 
 真源：``docs/design/embed-chat.md`` §4（身份模型）/ §6（服务端落点）/ §10（决定记录）
+/ §12（P1：令牌续期 + 未读事件 + 高度自适应）
 
 一段 iframe + 一枚短时签名令牌
 ------------------------------
@@ -19,13 +20,17 @@
   cookie —— 网页聊天的登录会话与这里互不相干。
 - **壳页零依赖**：``GET /embed`` 的 HTML 内联自己的 CSS/JS，不引用 ``/ui/*`` 或
   ``/app``；改壳不需要对接方发版，也不会因为壳仓升级而白屏。
+- **事件只出不进**（P1）：壳页发 ``embed:ready`` / ``embed:resize`` / ``embed:unread`` /
+  ``embed:need-token``，**只**收 ``embed:token``，且发送方 ``origin`` 必须在租户登记域名表里，
+  否则一律丢弃（伪造令牌连解析都不做）。
 
 路由 · Routes
 -------------
 - ``GET  /embed?token=…``                        iframe 壳页（HTML，403 页不含任何目录信息）
-- ``POST /embed/api/session``                    ``{peer_uid, conversation_id, agent:{…}, last_seq}``
-- ``GET  /embed/api/messages?conversation_id=&after_seq=``
+- ``POST /embed/api/session``                    ``{peer_uid, conversation_id, agent:{…}, last_seq, last_read_seq, unread}``
+- ``GET  /embed/api/messages?conversation_id=&after_seq=|before_seq=``
 - ``POST /embed/api/send``                       ``{conversation_id?, text, client_msg_id?}``
+- ``POST /embed/api/receipts``                   ``{conversation_id, seq}`` ⇒ 读到 ``seq``（推进未读游标）
 
 配置 · Configuration（全部在调用期读环境变量，便于测试与多实例）
 ------------------------------------------------------------------------
@@ -45,6 +50,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -85,6 +91,10 @@ MAX_AGENT_CHARS = 128
 MAX_NAME_CHARS = 128
 #: 一次拉多少条历史（与网页首屏同口径）。
 DEFAULT_HISTORY_LIMIT = 20
+#: 壳页索要新令牌的提前量（秒）：``exp`` 前 60 秒发 ``embed:need-token``。
+NEED_TOKEN_LEAD_SECONDS = 60
+#: 壳页高度事件的节流下限（毫秒）：1 秒最多 5 次（验收要求 ≤ 6 次）。
+RESIZE_MIN_INTERVAL_MS = 220
 #: 一条消息里 ``meta`` 之类不该出现在嵌入窗的东西一律不转发（P0 只有纯文本）。
 GENERIC_403 = "令牌无效或已过期，请让父页面重新获取令牌"
 
@@ -598,6 +608,59 @@ async def _call(
 
 
 # ══════════════════════════════════════════════════════════════════
+#  会话读数：未读口径 = ``last_seq - last_read_seq``
+# ══════════════════════════════════════════════════════════════════
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    """宽容转 int：``None`` / 脏值 / bool 一律走 ``default``（不让上游脏数据抛 500）。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def last_read_seq_of(conv: Any) -> int:
+    """这条会话读到哪了（牧笛 peek 会话的 ``read_seq``，即该账号的读游标）。
+
+    牧笛的 ``unread_count`` 就是 ``last_seq - read_seq``；它把回执记在账号级
+    ``receipts.read_seq``，网页是该账号唯一的读回执写入方，所以它就是这台设备的
+    「读游标」（多设备 ``device_cursors.last_read_seq`` 目前没有 HTTP 读口）。
+    """
+    if not isinstance(conv, dict):
+        return 0
+    return max(0, _as_int(conv.get("read_seq")))
+
+
+def unread_of(conv: Any) -> int:
+    """未读数：优先用牧笛算好的 ``unread_count``，没有再自己减；负数归零。"""
+    if not isinstance(conv, dict):
+        return 0
+    if conv.get("unread_count") is not None:
+        return max(0, _as_int(conv.get("unread_count")))
+    return max(0, _as_int(conv.get("last_seq")) - last_read_seq_of(conv))
+
+
+def _seq_cursor(value: Any, name: str) -> int | None:
+    """``after_seq`` / ``before_seq`` 解析：缺省 ``None``（= 没给这个方向）。
+
+    非法 ⇒ ``ValueError``（由调用方翻成 400）。**不把脏游标当 0** —— 那会让
+    「翻旧」悄悄退化成「从头补新」，页面看到的是彻底无关的一页（与网页聊天同口径）。
+    """
+    if value is None or value == "":
+        return None
+    try:
+        cursor = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} 必须是非负整数，收到 {value!r}") from None
+    if cursor < 0:
+        raise ValueError(f"{name} 必须是非负整数，收到 {value!r}")
+    return cursor
+
+
+# ══════════════════════════════════════════════════════════════════
 #  响应
 # ══════════════════════════════════════════════════════════════════
 
@@ -748,7 +811,7 @@ async def get_page(request: web.Request) -> web.StreamResponse:
         return _html_response(_ERROR_HTML, tenant="", status=403)
     if tenant_config(principal.tenant) is None:      # 双重保险：验签已保证存在
         return _html_response(_ERROR_HTML, tenant="", status=403)
-    return _html_response(_SHELL_HTML, tenant=principal.tenant)
+    return _html_response(_shell_html(principal.tenant), tenant=principal.tenant)
 
 
 async def post_session(request: web.Request) -> web.Response:
@@ -784,13 +847,19 @@ async def post_session(request: web.Request) -> web.Response:
                 "online": bool(agent.get("online")),
             },
             "last_seq": int((conv or {}).get("last_seq") or 0),
+            "last_read_seq": last_read_seq_of(conv),
+            "unread": unread_of(conv),
         },
         dumps=_dumps,
     )
 
 
 async def get_messages(request: web.Request) -> web.Response:
-    """``GET /embed/api/messages`` —— 增量拉（``after_seq`` 之后）。
+    """``GET /embed/api/messages`` —— 增量拉（``after_seq`` 之后）或翻最近一页（``before_seq``）。
+
+    两个游标互斥（与牧笛、网页聊天同一口径）：``after_seq`` = 「补新」，``before_seq`` =
+    「取 ``seq < before_seq`` 的最近 ``limit`` 条」（首屏用 ``last_seq + 1`` 一次拿到最新一页，
+    不必从头翻到底）。
 
     归属校验是**这一层**的事：会话必须是「本 uid ↔ 令牌里那个 agent」的那一条。
     牧笛自己也会按参与者鉴权，但两处都判一次才对得上「越权不许存在性探测」。
@@ -806,24 +875,29 @@ async def get_messages(request: web.Request) -> web.Response:
         return error if error is not None else _not_found("智能体不在目录里")
 
     cid = str(request.query.get("conversation_id") or "").strip()
-    after_raw = request.query.get("after_seq")
     try:
-        after_seq = 0 if after_raw in (None, "") else int(after_raw)
-        if after_seq < 0:
-            raise ValueError
-    except (TypeError, ValueError):
+        after_seq = _seq_cursor(request.query.get("after_seq"), "after_seq")
+        before_seq = _seq_cursor(request.query.get("before_seq"), "before_seq")
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400, dumps=_dumps)
+    if after_seq is not None and before_seq is not None:
         return web.json_response(
-            {"ok": False, "error": "after_seq 必须是非负整数"}, status=400, dumps=_dumps
+            {"ok": False, "error": "after_seq 与 before_seq 互斥，只能给一个"},
+            status=400,
+            dumps=_dumps,
         )
-    limit = min(max(int(request.query.get("limit") or DEFAULT_HISTORY_LIMIT), 1), 200)
+    limit = min(max(_as_int(request.query.get("limit"), DEFAULT_HISTORY_LIMIT), 1), 200)
 
     if not cid:      # 还没有会话：空线程，不是错误
         return web.json_response(
             {
                 "ok": True,
                 "conversation_id": "",
-                "after_seq": after_seq,
+                "after_seq": 0,
+                "before_seq": 0,
                 "last_seq": 0,
+                "last_read_seq": 0,
+                "unread": 0,
                 "has_more": False,
                 "messages": [],
             },
@@ -840,13 +914,12 @@ async def get_messages(request: web.Request) -> web.Response:
         logger.info("[embed] 越权：会话 %s 的对端不是令牌里的智能体", cid)
         return _forbidden()
 
-    status, page = await _call(
-        "GET",
-        f"/api/v1/conversations/{quote(cid, safe='')}/messages"
-        f"?after_seq={after_seq}&limit={limit}",
-        principal=principal,
-        uid=uid,
-    )
+    upstream = f"/api/v1/conversations/{quote(cid, safe='')}/messages"
+    if before_seq is not None:
+        upstream += f"?before_seq={before_seq}&limit={limit}"
+    else:
+        upstream += f"?after_seq={after_seq or 0}&limit={limit}"
+    status, page = await _call("GET", upstream, principal=principal, uid=uid)
     if status != 200 or not isinstance(page, dict):
         return _upstream_error(status, page)
 
@@ -855,8 +928,11 @@ async def get_messages(request: web.Request) -> web.Response:
         {
             "ok": True,
             "conversation_id": cid,
-            "after_seq": int(page.get("after_seq") or after_seq),
+            "after_seq": int(page.get("after_seq") or after_seq or 0),
+            "before_seq": int(page.get("before_seq") or before_seq or 0),
             "last_seq": int(page.get("last_seq") or 0),
+            "last_read_seq": last_read_seq_of(conv),
+            "unread": unread_of(conv),
             "has_more": bool(page.get("has_more")),
             "messages": rows,
         },
@@ -933,17 +1009,106 @@ async def post_send(request: web.Request) -> web.Response:
     )
 
 
+async def post_receipt(request: web.Request) -> web.Response:
+    """``POST /embed/api/receipts`` —— 读到 ``seq``：推进未读游标（``state=read``）。
+
+    壳页**停在底部且可见**时才调用（与网页聊天 §14 同一语义）：滚在中途不该替用户
+    推进游标。未读口径复用牧笛会话的 ``last_seq - last_read_seq``，回执成功后把新的
+    ``unread`` 一并带回，壳页据此把父页红点清零。
+    """
+    principal, error = _principal(request)
+    if principal is None:
+        return error if error is not None else _forbidden()
+    uid, error = _resolve_or_error(principal)
+    if error is not None:
+        return error
+    agent, error = await _agent(principal, uid)
+    if agent is None:
+        return error if error is not None else _not_found("智能体不在目录里")
+
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return web.json_response({"ok": False, "error": "JSON 无效"}, status=400, dumps=_dumps)
+    if not isinstance(body, dict):
+        return web.json_response(
+            {"ok": False, "error": "请求体必须是对象"}, status=400, dumps=_dumps
+        )
+
+    cid = str(body.get("conversation_id") or "").strip()
+    if not cid:
+        return web.json_response({"ok": False, "error": "缺 conversation_id"}, status=400, dumps=_dumps)
+    seq = _as_int(body.get("seq"), -1)
+    if seq <= 0:
+        return web.json_response(
+            {"ok": False, "error": "seq 必须是正整数"}, status=400, dumps=_dumps
+        )
+
+    # 归属校验（与拉消息同一条判据）：会话必须是「本 uid ↔ 令牌里那个 agent」的那一条。
+    status, conv = await _call(
+        "GET", f"/api/v1/conversations/{quote(cid, safe='')}", principal=principal, uid=uid
+    )
+    if status != 200 or not isinstance(conv, dict):
+        return _upstream_error(status, conv)
+    if str((conv.get("peer") or {}).get("uid") or "") != agent["uid"]:
+        logger.info("[embed] 越权：会话 %s 的对端不是令牌里的智能体", cid)
+        return _forbidden()
+
+    status, result = await _call(
+        "POST",
+        f"/api/v1/conversations/{quote(cid, safe='')}/receipts",
+        principal=principal,
+        uid=uid,
+        body={"seq": seq, "state": "read"},
+    )
+    if status != 200 or not isinstance(result, dict):
+        return _upstream_error(status, result)
+
+    read_seq = max(0, _as_int(result.get("read_seq"), seq))
+    last_seq = max(_as_int(conv.get("last_seq")), read_seq)
+    return web.json_response(
+        {
+            "ok": True,
+            "conversation_id": cid,
+            "seq": seq,
+            "read_seq": read_seq,
+            "last_seq": last_seq,
+            "unread": max(0, last_seq - read_seq),
+        },
+        dumps=_dumps,
+    )
+
+
 def register(app: web.Application) -> None:
-    """挂上嵌入窗的四个入口（鉴权与 CSP 都由本模块自己负责）。"""
+    """挂上嵌入窗的入口（鉴权与 CSP 都由本模块自己负责）。"""
     app.router.add_get("/embed", get_page)
     app.router.add_post("/embed/api/session", post_session)
     app.router.add_get("/embed/api/messages", get_messages)
     app.router.add_post("/embed/api/send", post_send)
+    app.router.add_post("/embed/api/receipts", post_receipt)
 
 
 # ══════════════════════════════════════════════════════════════════
 #  壳页（内联 CSS/JS，不依赖 /ui、/app）
 # ══════════════════════════════════════════════════════════════════
+
+
+def _shell_html(tenant: str) -> str:
+    """壳页 HTML：把该租户的登记域名（与 ``frame-ancestors`` 同一份）与两个节流常量注进去。
+
+    域名走 ``<meta name="embed-origins">`` 而不是 JS 字面量：``content`` 属性由
+    :func:`html.escape` 转义，配置里就算混进怪字符也只会变成一段无害文本。
+    壳页拿它做两件事 —— ``postMessage`` 的 ``targetOrigin``（**绝不写 ``*``**）和
+    收消息时的 origin 白名单。
+    """
+    cfg = tenant_config(tenant)
+    origins = cfg.origins if cfg else ()
+    return (
+        _SHELL_HTML.replace("__EMBED_ORIGINS__", html.escape(" ".join(origins), quote=True))
+        .replace("__NEED_TOKEN_LEAD_MS__", str(NEED_TOKEN_LEAD_SECONDS * 1000))
+        .replace("__RESIZE_MIN_INTERVAL_MS__", str(RESIZE_MIN_INTERVAL_MS))
+    )
+
 
 _ERROR_HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -958,9 +1123,10 @@ _ERROR_HTML = """<!doctype html>
 <body><div class="wrap"><p class="tip">对话窗暂不可用（链接可能已失效，请刷新页面重试）。</p></div></body>
 </html>"""
 
-_SHELL_HTML = """<!doctype html>
+_SHELL_HTML = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="embed-origins" content="__EMBED_ORIGINS__">
 <title>对话窗</title>
 <style>
   :root{--bg:#fff;--muted:#8a8f98;--line:#eceef1;--me:#2f7cf6;--them:#f2f3f5;--err:#d93025}
@@ -1004,22 +1170,142 @@ _SHELL_HTML = """<!doctype html>
   <button id="send" disabled>发送</button>
 </footer>
 <script>
+/* ── 纯函数区（无 DOM 依赖）─────────────────────────────────────
+   两个验收判据都在这里：令牌续期的触发时机、origin 白名单（精确匹配）。
+   单测用 node 直接跑这一段（见 tests/test_web_embed.py）。 */
+(function(g){
+  "use strict";
+  var NEED_TOKEN_LEAD_MS = __NEED_TOKEN_LEAD_MS__;
+  var RESIZE_MIN_INTERVAL_MS = __RESIZE_MIN_INTERVAL_MS__;
+  var NEED_TOKEN_MIN_GAP_MS = 5000;
+
+  function num(value){ var n = Number(value); return isFinite(n) ? n : 0; }
+
+  g.__embedPure = {
+    NEED_TOKEN_LEAD_MS: NEED_TOKEN_LEAD_MS,
+    RESIZE_MIN_INTERVAL_MS: RESIZE_MIN_INTERVAL_MS,
+    NEED_TOKEN_MIN_GAP_MS: NEED_TOKEN_MIN_GAP_MS,
+
+    /* 令牌里的过期时刻（秒）：只解码不验签（验签是服务端的事）；读不出 ⇒ 0 */
+    tokenExp: function(jwt){
+      try {
+        var part = String(jwt || "").split(".")[1] || "";
+        if (!part) { return 0; }
+        var b64 = part.replace(/-/g, "+").replace(/_/g, "/");
+        while (b64.length % 4) { b64 += "="; }
+        var payload = JSON.parse(g.atob(b64));
+        var exp = num(payload && payload.exp);
+        return exp > 0 ? exp : 0;
+      } catch (e) { return 0; }
+    },
+
+    /* 距「该向父页索要新令牌」还有多少毫秒：<0 = 不排期，0 = 现在就发 */
+    needTokenDelayMs: function(expSec, nowMs){
+      var exp = num(expSec);
+      if (exp <= 0) { return -1; }
+      var delay = exp * 1000 - NEED_TOKEN_LEAD_MS - num(nowMs);
+      return delay > 0 ? delay : 0;
+    },
+
+    /* 只认租户登记域名：精确匹配（不做前缀、不做通配、不用反查） */
+    originAllowed: function(origin, allowed){
+      if (typeof origin !== "string" || !origin) { return false; }
+      var list = allowed || [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] === origin) { return true; }
+      }
+      return false;
+    },
+
+    /* 高度事件的最小间隔（毫秒）：保证 1 秒内不超过 5 次 */
+    resizeWaitMs: function(lastSentAt, nowMs){
+      var wait = RESIZE_MIN_INTERVAL_MS - (num(nowMs) - num(lastSentAt));
+      return wait > 0 ? wait : 0;
+    }
+  };
+})(window);
+</script>
+<script>
 (function(){
   "use strict";
+  var P = window.__embedPure;
   var TOKEN_KEY = "embed.token";
+
   var token = "";
   var convId = "";
   var lastSeq = 0;
+  var lastReadSeq = 0;
   var peerUid = "";
   var seen = Object.create(null);
   var polling = false;
   var timer = null;
+  var tokenTimer = null;
+  var needTokenAt = 0;
+  var lastUnread = -1;
+  var tokensAdopted = 0;
+  var droppedMessages = 0;
+  var resizeTimer = null;
+  var resizeSentAt = 0;
+  var lastHeight = 0;
 
   var $ = function(id){ return document.getElementById(id); };
   var list = $("list"), hint = $("hint"), input = $("input"), sendBtn = $("send");
 
-  // 令牌只留在内存 / sessionStorage：地址栏里的那一份用完就抹掉，
-  // 免得进浏览器历史、Referer 或截图。
+  /* 租户登记域名（与本页 CSP 的 frame-ancestors 同一份配置） */
+  var origins = (function(){
+    var meta = document.querySelector('meta[name="embed-origins"]');
+    var raw = meta ? String(meta.getAttribute("content") || "") : "";
+    return raw.split(/\s+/).filter(function(item){ return !!item; });
+  })();
+
+  function post(msg){
+    /* 只发给租户登记域名：targetOrigin 精确匹配，绝不写 "*" */
+    for (var i = 0; i < origins.length; i++) {
+      try { window.parent.postMessage(msg, origins[i]); } catch (e) {}
+    }
+  }
+
+  /* ── 令牌：排期索要 / 换新（换新不刷新页面） ─────────────── */
+
+  function requestToken(){
+    var now = Date.now();
+    if (needTokenAt && now - needTokenAt < P.NEED_TOKEN_MIN_GAP_MS) { return; }
+    needTokenAt = now;
+    post({type: "embed:need-token"});
+  }
+
+  function scheduleToken(){
+    if (tokenTimer) { clearTimeout(tokenTimer); tokenTimer = null; }
+    var delay = P.needTokenDelayMs(P.tokenExp(token), Date.now());
+    if (delay < 0) { return; }
+    if (delay === 0) { requestToken(); return; }
+    tokenTimer = setTimeout(requestToken, delay);
+  }
+
+  function adoptToken(value){
+    if (typeof value !== "string" || !value || value === token) { return false; }
+    token = value;
+    try { sessionStorage.setItem(TOKEN_KEY, value); } catch (e) {}
+    tokensAdopted += 1;
+    hint.style.display = "none";        /* 旧令牌 403 的提示，换到新令牌就该撤 */
+    scheduleToken();
+    if (!timer) { open(); }             /* 从没打开成功过：用新令牌重试 */
+    return true;
+  }
+
+  window.addEventListener("message", function(ev){
+    /* 只认租户登记域名；其余（含伪造的 embed:token）一律丢弃，连解析都不做 */
+    if (!P.originAllowed(ev.origin, origins)) {
+      droppedMessages += 1;
+      try { console.warn("[embed] 丢弃非白名单 origin 的消息：" + ev.origin); } catch (e) {}
+      return;
+    }
+    var data = ev.data || {};
+    if (data && data.type === "embed:token") { adoptToken(data.token); }
+  });
+
+  /* 令牌只留在内存 / sessionStorage：地址栏里的那一份用完就抹掉，
+     免得进浏览器历史、Referer 或截图。 */
   var urlToken = new URLSearchParams(location.search).get("token") || "";
   if (urlToken) {
     try { sessionStorage.setItem(TOKEN_KEY, urlToken); } catch (e) {}
@@ -1029,9 +1315,22 @@ _SHELL_HTML = """<!doctype html>
     try { token = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (e) { token = ""; }
   }
 
+  /* ── 与后端的唯一通道 ─────────────────────────────────── */
+
   function fail(msg){
     hint.textContent = msg;
     hint.style.display = "block";
+    scheduleResize();
+  }
+
+  function noteError(err){
+    if (err && err.auth) {
+      /* 令牌过期：绝不清空已渲染的消息，只是要一枚新的 */
+      fail("令牌已过期，正在向页面申请新令牌…");
+      requestToken();
+      return;
+    }
+    fail((err && err.message) || "请求失败");
   }
 
   function api(path, options){
@@ -1042,12 +1341,18 @@ _SHELL_HTML = """<!doctype html>
     }, options.body ? {"Content-Type": "application/json"} : {}, options.headers || {});
     return fetch(path, options).then(function(resp){
       return resp.json().catch(function(){ return {}; }).then(function(data){
-        if (resp.status === 403) { throw new Error(data.error || "令牌已失效，请刷新页面"); }
+        if (resp.status === 403) {
+          var err = new Error(data.error || "令牌已失效");
+          err.auth = true;
+          throw err;
+        }
         if (!resp.ok) { throw new Error(data.error || ("请求失败（" + resp.status + "）")); }
         return data;
       });
     });
   }
+
+  /* ── 渲染 ────────────────────────────────────────────── */
 
   function bubble(row){
     var wrap = document.createElement("div");
@@ -1078,19 +1383,108 @@ _SHELL_HTML = """<!doctype html>
       added += 1;
     });
     if (added) { list.scrollTop = list.scrollHeight; }
+    if (added) { scheduleResize(); }
+  }
+
+  /* ── 高度自适应：内容高度报给父页（节流 ≥ 220ms） ────────── */
+
+  function contentHeight(){
+    var header = document.querySelector("header");
+    var footer = document.querySelector("footer");
+    var h = (header ? header.offsetHeight : 0) + (footer ? footer.offsetHeight : 0);
+    h += list ? list.scrollHeight : 0;
+    if (hint && hint.style.display !== "none") { h += hint.offsetHeight; }
+    h = Math.ceil(h);
+    if (!isFinite(h) || h <= 0) { return 0; }
+    return Math.min(Math.max(h, 160), 4096);
+  }
+
+  function flushResize(){
+    resizeTimer = null;
+    var height = contentHeight();
+    if (!height || height === lastHeight) { return; }
+    resizeSentAt = Date.now();
+    lastHeight = height;
+    post({type: "embed:resize", height: height});
+  }
+
+  function scheduleResize(){
+    if (resizeTimer) { return; }        /* 已排队：合并成一次（节流） */
+    resizeTimer = setTimeout(flushResize, P.resizeWaitMs(resizeSentAt, Date.now()));
+  }
+
+  /* ── 未读：口径 = last_seq - last_read_seq（服务端算，壳页只转发） ── */
+
+  function setUnread(value){
+    var count = Math.max(0, Number(value) || 0);
+    if (count === lastUnread) { return; }
+    lastUnread = count;
+    post({type: "embed:unread", count: count});
+  }
+
+  function visible(){ return document.visibilityState !== "hidden"; }
+
+  function atBottom(){
+    if (!list) { return true; }
+    if (!list.scrollHeight) { return true; }
+    return (list.scrollHeight - list.scrollTop - list.clientHeight) <= 48;
+  }
+
+  /* 停在底部且可见 ⇒ 推进读游标（滚在中途不替用户做主） */
+  function markRead(){
+    if (!convId || !visible() || !lastSeq || lastSeq <= lastReadSeq) { return Promise.resolve(); }
+    if (!atBottom()) { return Promise.resolve(); }
+    var seq = lastSeq;
+    return api("/embed/api/receipts", {
+      method: "POST",
+      body: JSON.stringify({conversation_id: convId, seq: seq})
+    }).then(function(data){
+      lastReadSeq = Math.max(lastReadSeq, Number(data.read_seq || seq));
+      setUnread(Number(data.unread || 0));
+    }).catch(function(err){
+      if (err && err.auth) { requestToken(); }   /* 换了令牌下次再推，不打扰用户 */
+    });
+  }
+
+  /* ── 拉取 ────────────────────────────────────────────── */
+
+  /* 首屏：一次拿最新一页（before_seq = last_seq + 1），长会话也不从旧消息开始 */
+  function loadRecent(){
+    if (!convId) { return Promise.resolve(); }
+    return api("/embed/api/messages?conversation_id=" + encodeURIComponent(convId) +
+               "&before_seq=" + (Number(lastSeq) + 1) + "&limit=20")
+      .then(function(data){
+        if (data.messages && data.messages.length) { append(data.messages); }
+        if (typeof data.last_read_seq === "number") {
+          lastReadSeq = Math.max(lastReadSeq, data.last_read_seq);
+        }
+        setUnread(Number(data.unread || 0));
+      })
+      .catch(noteError);
+  }
+
+  /* 增量：after_seq 之后，一次最多补三页（避免 20 条上限把积压吃掉一段） */
+  function pull(pagesLeft){
+    return api("/embed/api/messages?conversation_id=" + encodeURIComponent(convId) +
+               "&after_seq=" + lastSeq)
+      .then(function(data){
+        if (data.messages && data.messages.length) { append(data.messages); }
+        if (data.has_more && pagesLeft > 1) { return pull(pagesLeft - 1); }
+        return data;
+      });
   }
 
   function loadNew(){
     if (!convId || polling) { return Promise.resolve(); }
     polling = true;
-    return api("/embed/api/messages?conversation_id=" + encodeURIComponent(convId) +
-               "&after_seq=" + lastSeq)
-      .then(function(data){
-        if (data.messages && data.messages.length) { append(data.messages); }
-      })
-      .catch(function(err){ fail(err.message); })
-      .then(function(){ polling = false; });
+    return pull(3).then(function(data){
+      if (!data) { return; }
+      if (visible() && atBottom()) { return markRead(); }
+      setUnread(Number(data.unread || 0));
+    }).catch(noteError).then(function(){ polling = false; });
   }
+
+  /* ── 打开 ────────────────────────────────────────────── */
 
   function open(){
     if (!token) { fail("缺少令牌，请让父页面重新打开对话窗"); return; }
@@ -1098,16 +1492,25 @@ _SHELL_HTML = """<!doctype html>
       peerUid = data.peer_uid || "";
       convId = data.conversation_id || "";
       lastSeq = Number(data.last_seq || 0);
+      lastReadSeq = Number(data.last_read_seq || 0);
       var agent = data.agent || {};
       $("name").textContent = agent.name || agent.handle || "对话";
       $("who").textContent = agent.online ? "在线" : "离线";
       if (agent.online) { $("dot").classList.add("on"); }
       hint.style.display = "none";
       sendBtn.disabled = false;
-      $("empty").textContent = "还没有消息，先说句话吧";
-      if (convId) { loadNew(); }
-      timer = setInterval(loadNew, 3000);
-    }).catch(function(err){ fail(err.message); });
+      var empty = $("empty");
+      if (empty) { empty.textContent = "还没有消息，先说句话吧"; }
+      setUnread(Number(data.unread || 0));
+      /* boot = 本文档的 timeOrigin：父页据此判断「换令牌有没有刷新页面」 */
+      post({type: "embed:ready",
+            boot: (window.performance && window.performance.timeOrigin) || Date.now()});
+      scheduleResize();
+      return loadRecent();
+    }).then(function(){
+      if (!timer) { timer = setInterval(loadNew, 3000); }
+      if (visible() && atBottom()) { return markRead(); }
+    }).catch(noteError);
   }
 
   function submit(){
@@ -1115,6 +1518,7 @@ _SHELL_HTML = """<!doctype html>
     if (!text || sendBtn.disabled) { return; }
     sendBtn.disabled = true;
     input.value = "";
+    scheduleResize();
     api("/embed/api/send", {
       method: "POST",
       body: JSON.stringify({conversation_id: convId, text: text,
@@ -1122,8 +1526,9 @@ _SHELL_HTML = """<!doctype html>
     }).then(function(data){
       convId = data.conversation_id || convId;
       if (data.message) { append([data.message]); }
-      return loadNew();
-    }).catch(function(err){ fail(err.message); input.value = text; })
+      return markRead();
+    }).then(function(){ return loadNew(); })
+      .catch(function(err){ input.value = text; noteError(err); })
       .then(function(){ sendBtn.disabled = false; input.focus(); });
   }
 
@@ -1134,7 +1539,33 @@ _SHELL_HTML = """<!doctype html>
   input.addEventListener("input", function(){
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, 120) + "px";
+    scheduleResize();
   });
+  window.addEventListener("resize", scheduleResize);
+
+  /* 回到前台：立即补一次（隐藏期间浏览器会把定时器降频），再决定是否推进已读 */
+  document.addEventListener("visibilitychange", function(){
+    if (!visible()) { return; }
+    loadNew().then(function(){ return markRead(); });
+    scheduleResize();
+  });
+
+  /* 同源诊断口（跨域父页拿不到）：自动化与嵌入方排查用 */
+  window.__embedState = function(){
+    return {
+      boot: (window.performance && window.performance.timeOrigin) || 0,
+      convId: convId,
+      lastSeq: lastSeq,
+      lastReadSeq: lastReadSeq,
+      tokens: tokensAdopted,
+      dropped: droppedMessages,
+      unread: lastUnread,
+      exp: P.tokenExp(token),
+      origins: origins.slice()
+    };
+  };
+
+  scheduleToken();   /* exp 已在 60 秒内 ⇒ 立刻要新令牌，不等第一次请求 403 */
   open();
 })();
 </script>
