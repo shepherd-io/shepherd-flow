@@ -597,13 +597,25 @@ async def _call(
     uid: str,
     body: dict[str, Any] | None = None,
 ) -> tuple[int, Any]:
-    """以嵌入用户身份调牧笛一次；401 时丢缓存重签**一次**（凭据被吊销/过期）。"""
-    token = await ensure_credential(principal, uid)
+    """以嵌入用户身份调牧笛一次；401 时丢缓存重签**一次**（凭据被吊销/过期）。
+
+    签发凭据失败（服务端没配运维令牌 / 牧笛拒绝注册）⇒ ``503``，**不是 500**：
+    这是「通道还没准备好」的事实，页面应当能读出一句人话，而不是一张崩掉的栈。
+    """
+    try:
+        token = await ensure_credential(principal, uid)
+    except EmbedProvisionError as exc:
+        logger.warning("[embed][WARN] ⚠️ 嵌入用户凭据不可用（uid=%s）：%s", uid, exc)
+        return 503, {"error": "嵌入用户还没有可用的对话通道"}
     status, payload = await flute_call(method, path, token=token, body=body)
     if status != 401:
         return status, payload
     _drop_credential(principal.tenant, principal.sub)
-    token = await ensure_credential(principal, uid)
+    try:
+        token = await ensure_credential(principal, uid)
+    except EmbedProvisionError as exc:
+        logger.warning("[embed][WARN] ⚠️ 重签嵌入凭据失败（uid=%s）：%s", uid, exc)
+        return 503, {"error": "嵌入用户还没有可用的对话通道"}
     return await flute_call(method, path, token=token, body=body)
 
 

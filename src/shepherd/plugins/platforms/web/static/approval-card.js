@@ -163,8 +163,13 @@
       parts.state.hidden = true;
       parts.state.textContent = "";
     } else {
+      // 用**推导出来的** status：到了 expires_at 但服务端巡检还没落库时，
+      // 卡片已经变灰，文案也必须是「已超时」而不是库里那个旧的 pending。
+      var shown = {};
+      for (var key in (approval || {})) { shown[key] = approval[key]; }
+      shown.status = status;
       parts.state.hidden = false;
-      parts.state.textContent = decisionText(approval, ctx.viewerUid);
+      parts.state.textContent = decisionText(shown, ctx.viewerUid);
     }
 
     var busy = !!parts.busy;
