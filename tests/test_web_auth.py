@@ -7,6 +7,8 @@ import time
 import pytest
 
 from shepherd.plugins.platforms.web.auth import (
+    COOKIE_MAX_AGE,
+    SESSION_TTL,
     AuthStore,
     check_password,
     hash_password,
@@ -114,3 +116,42 @@ def test_flute_token_file_permissions(tmp_path):
     assert oct(path and __import__("os").stat(path).st_mode & 0o777) == "0o600"
     assert load_flute_token(str(tmp_path), "alice") == "tok-123"
     assert load_flute_token(str(tmp_path), "nobody") == ""
+
+
+def test_cookie_outlives_idle_window():
+    """浏览器 cookie 比服务端空闲窗口长 —— 先别让浏览器把票扔了。"""
+    assert COOKIE_MAX_AGE > SESSION_TTL
+
+
+def test_refresh_cookies_pushes_browser_deadline():
+    """每次打开页面都把寿命往后推，长期在用的人不会撞上硬上限。"""
+    from aiohttp import web
+
+    from shepherd.plugins.platforms.web.server import _refresh_cookies
+
+    class _Req:
+        headers = {}
+        scheme = "http"
+        cookies = {"sh_session": "tok", "sh_csrf": "csrf-tok"}
+
+    resp = web.Response(text="ok")
+    _refresh_cookies(_Req(), resp)
+
+    assert resp.cookies["sh_session"].value == "tok"
+    assert resp.cookies["sh_session"]["max-age"] == str(COOKIE_MAX_AGE)
+    assert resp.cookies["sh_csrf"].value == "csrf-tok"
+
+
+def test_refresh_cookies_noop_without_session():
+    from aiohttp import web
+
+    from shepherd.plugins.platforms.web.server import _refresh_cookies
+
+    class _Req:
+        headers = {}
+        scheme = "http"
+        cookies = {}
+
+    resp = web.Response(text="ok")
+    _refresh_cookies(_Req(), resp)
+    assert not resp.cookies

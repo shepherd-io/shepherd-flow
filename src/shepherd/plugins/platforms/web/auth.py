@@ -26,7 +26,8 @@ SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
 
-SESSION_TTL = 12 * 3600          # 会话有效期（秒）
+SESSION_TTL = 12 * 3600          # 会话空闲有效期（秒；每次请求滑动续期）
+COOKIE_MAX_AGE = 30 * 86400      # 浏览器里那份 cookie 的寿命（30 天）
 FAIL_WINDOW = 15 * 60            # 失败计数窗口
 FAIL_LIMIT = 5                   # 窗口内允许的失败次数
 

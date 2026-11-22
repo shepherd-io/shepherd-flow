@@ -16,6 +16,7 @@ import asyncio
 import copy
 import json
 import os
+import secrets
 import sqlite3
 import time
 from pathlib import Path
@@ -28,6 +29,7 @@ from .auth import (
     COOKIE_CSRF,
     COOKIE_SESSION,
     FAIL_LIMIT,
+    COOKIE_MAX_AGE,
     SESSION_TTL,
     AuthStore,
     User,
@@ -444,13 +446,26 @@ def _wants_json(request: web.Request) -> bool:
 def _set_session_cookies(resp: web.StreamResponse, token: str, csrf: str, secure: bool) -> None:
     resp.set_cookie(
         COOKIE_SESSION, token,
-        max_age=SESSION_TTL, httponly=True, secure=secure, samesite="Lax", path="/",
+        max_age=COOKIE_MAX_AGE, httponly=True, secure=secure, samesite="Lax", path="/",
     )
     # CSRF 令牌必须能被 JS 读到（双提交），所以不是 HttpOnly
     resp.set_cookie(
         COOKIE_CSRF, csrf,
-        max_age=SESSION_TTL, httponly=False, secure=secure, samesite="Lax", path="/",
+        max_age=COOKIE_MAX_AGE, httponly=False, secure=secure, samesite="Lax", path="/",
     )
+
+
+def _refresh_cookies(request: web.Request, resp: web.StreamResponse) -> None:
+    """打开页面时把两份 cookie 的寿命往后推 —— 人在用，浏览器里就不会过期。
+
+    服务端另有一道 12 小时**空闲**闸门（``SESSION_TTL``，每次请求滑动）：
+    cookie 活 30 天只是「别让浏览器先扔掉」，真正判过期的是会话表。
+    """
+    token = request.cookies.get(COOKIE_SESSION, "")
+    if not token:
+        return
+    csrf = request.cookies.get(COOKIE_CSRF, "") or secrets.token_urlsafe(16)
+    _set_session_cookies(resp, token, csrf, _is_secure(request))
 
 
 def _clear_cookies(resp: web.StreamResponse) -> None:
@@ -539,7 +554,11 @@ async def _auth_mw(request: web.Request, handler):
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and not _csrf_ok(request):
         return web.json_response({"ok": False, "error": "CSRF 校验失败"}, status=403)
 
-    return await handler(request)
+    resp = await handler(request)
+    # 只推页面（HTML），静态资源不带 Set-Cookie —— 否则每个 js 都刷一次头
+    if request.method == "GET" and not request.path.startswith(("/api/", "/ui/")):
+        _refresh_cookies(request, resp)
+    return resp
 
 
 async def _login_page(request: web.Request) -> web.StreamResponse:
