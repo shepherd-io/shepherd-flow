@@ -141,3 +141,56 @@ python3 -m pytest tests/ -k approval -q
 - **命令模式匹配有固有局限**：安全白名单与危险清单是前缀/模式判定，复杂的命令组合（管道、子 shell、别名）可能被低估风险——工具层拦截（SelfGuard 的真实写目标解析）是兜底
 - **审批在平台侧依赖交互能力**：不支持交互卡片的平台只能退化为文本确认或直接拒绝
 - **阻塞语义带来排队**：审批期间后续消息排队等待（单线程串行，见[消息可靠性](message-reliability.md)）
+
+---
+
+## 十一、牧笛客户端呈现（网页 / 嵌入窗）
+
+内核的审批发生在 agent 侧；牧笛只是**呈现与决策通道**。三层契约：
+
+### 11.1 授权是服务端对象，不是一条消息
+
+```
+approvals(
+  approval_id TEXT PK, conversation_id TEXT, agent_uid TEXT,
+  title TEXT, body TEXT, actions TEXT(JSON), created_at TEXT,
+  expires_at TEXT, status TEXT(pending|approved|denied|expired),
+  decided_by TEXT, decided_at TEXT, choice TEXT
+)
+```
+
+- 落库在牧笛（`flute.db`），不写进 `flute_messages`（不占 seq、不进 A2A 状态机）
+- 状态变化发**新事件**（`approval_request` / `approval_resolved`），事件账本里可追溯
+- **只有 human 能决策**：agent 只能申请，`system` 不能决策
+
+### 11.2 接口
+
+```
+POST /api/v1/conversations/{id}/approvals                     agent 申请 → 201 {approval_id, expires_at}
+GET  /api/v1/conversations/{id}/approvals?status=pending      人查待办
+POST /api/v1/conversations/{id}/approvals/{aid}/resolve       human 决策 {choice} → 200
+```
+
+- 申请方必须是该会话的 agent 参与者；决策方必须是该会话的 human 参与者，越权 403
+- 重复决策 ⇒ 409（已决策的不可改）；`expires_at` 已过 ⇒ 410，按 fail-closed 记 `expired`
+- 超时由服务端巡检推进（与内核 §4.1 fail-closed 一致：超时 = 拒绝，不默认放行）
+
+### 11.3 回传给执行方
+
+决策后向申请方 agent 推一帧控制消息（不进消息流、不占 seq）：
+
+```json
+{"type": "approval_result", "approval_id": "...", "choice": "allow_once", "decided_by": "<uid>", "status": "approved"}
+```
+
+适配器收到后调用内核的 `resolve_gateway_approval`，把结果交回正在等待的回合；超时由服务端先推 `status=expired`，适配器按拒绝处理。
+
+### 11.4 客户端表现
+
+- 网页 / 嵌入窗：会话内渲染卡片（标题、命令摘要、风险等级、按钮组），决策后就地变灰显示「已批准 · 由谁 · 时间」
+- 卡片按 `actions` 渲染，不写死按钮文案（与飞书侧 `ea_action_labels` 同源）
+- SSR 无、无 JS 环境下退化为文本：「该操作需要人工确认，请在网页端处理」——**不允许**静默通过
+
+### 11.5 第三方只读场景
+
+只读分析多数不触发审批；但**只要有写操作、命令执行，就必须有卡片入口**，否则回合会阻塞到超时，体验断在这里。因此哪怕对接方以只读为主，这条也要做。
