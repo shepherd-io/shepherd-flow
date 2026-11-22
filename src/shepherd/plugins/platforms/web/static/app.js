@@ -110,6 +110,7 @@ function bubble(who, text, mine) {
   n.appendChild(document.createTextNode(text));
   chat.appendChild(n);
   scrollDown();
+  return n;
 }
 
 function shortLabel(name, id) {
@@ -331,6 +332,16 @@ const imApprovals = window.ShellApprovals ? window.ShellApprovals.create({
   listUrl: (cid) => `api/im/approvals?conversation_id=${encodeURIComponent(cid)}`,
   resolveUrl: 'api/im/approvals/resolve',
   headers: () => ({ 'x-csrf-token': csrfToken() }),
+  // 卡片落在申请发生的那一刻，不跟到最后一条消息后面。
+  anchorFor: (createdAt) => {
+    if (!createdAt) return null;
+    const nodes = chat.querySelectorAll('.im-msg[data-created-at]');
+    for (const n of nodes) {
+      const ts = n.getAttribute('data-created-at');
+      if (ts && ts > createdAt) return n;
+    }
+    return null;
+  },
   onError: (text) => note(text, true),
   onLayout: () => {
     // 只在本来就贴着底部时跟随；往上翻历史的人不该被拽回来
@@ -340,7 +351,14 @@ const imApprovals = window.ShellApprovals ? window.ShellApprovals.create({
 
 function imMessageNode(m, tab) {
   const mine = !!(m.sender_uid && currentUser && m.sender_uid === currentUser.uid);
-  return bubble(mine ? '我' : (m.sender_handle || tab.title), m.content || '', mine);
+  const n = bubble(mine ? '我' : (m.sender_handle || tab.title), m.content || '', mine);
+  if (n) {
+    // 时间轴锚点：授权卡按 created_at 插到「第一条比它新的消息」之前。
+    // 字符串比较即可 —— `YYYY-MM-DD HH:MM:SS` 定长零填充，字典序 = 时间序。
+    if (m.created_at) n.setAttribute('data-created-at', m.created_at);
+    n.classList.add('im-msg');
+  }
+  return n;
 }
 
 /* 同一条消息只画一次：乐观插入与轮询/回包靠 msg_id 去重 */

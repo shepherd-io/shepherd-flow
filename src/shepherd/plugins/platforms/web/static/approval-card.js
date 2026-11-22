@@ -336,7 +336,19 @@
       ctl.parts.onResize = layout;
       cards[approval.approval_id] = { approval: approval, node: ctl.node, parts: ctl.parts };
       order.push(approval.approval_id);
-      mount.appendChild(ctl.node);
+      // 时间轴锚定：卡片属于「申请发生的那一刻」，不是永远待在列表末尾。
+      // 锚点由外壳给（它才知道消息节点），这里只管插；没有锚点就追加。
+      var anchor = null;
+      try {
+        anchor = (typeof opts.anchorFor === "function") ? opts.anchorFor(approval.created_at) : null;
+      } catch (err) {
+        anchor = null;
+      }
+      if (anchor && typeof mount.insertBefore === "function") {
+        mount.insertBefore(ctl.node, anchor);
+      } else {
+        mount.appendChild(ctl.node);
+      }
       syncCollapse(ctl.parts);
       layout();
     }

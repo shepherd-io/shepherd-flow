@@ -823,6 +823,13 @@ El.prototype.appendChild = function (child) {
   this.children.push(child);
   return child;
 };
+El.prototype.insertBefore = function (child, ref) {
+  child.parentNode = this;
+  const i = ref ? this.children.indexOf(ref) : -1;
+  if (i < 0) { this.children.push(child); return child; }
+  this.children.splice(i, 0, child);
+  return child;
+};
 El.prototype.removeChild = function (child) {
   const i = this.children.indexOf(child);
   if (i >= 0) { this.children.splice(i, 1); child.parentNode = null; }
@@ -1025,6 +1032,38 @@ const PENDING = {
   ctl.reset();
   out.afterReset = { count: ctl.count(), cards: mount.children.length };
 
+  // ── 时间轴锚定：卡片插在「比它新的那条消息」之前，而不是永远在末尾 ──
+  const mount2 = new El("div");
+  const newer = new El("div");
+  newer.setAttribute("data-created-at", "2026-11-22 14:30:00");
+  mount2.appendChild(newer);
+  globalThis.fetch = function () {
+    return Promise.resolve({ ok: true, status: 200, json: function () {
+      return Promise.resolve({ ok: true, server_now: "2026-11-22 14:00:00", approvals: [PENDING] });
+    } });
+  };
+  const ctl2 = A.create({
+    mount: mount2, document: doc,
+    viewerUid: function () { return "u_1"; },
+    listUrl: function () { return "/x"; },
+    resolveUrl: "/resolve",
+    headers: function () { return {}; },
+    now: function () { return NOON; },
+    anchorFor: function (createdAt) {
+      for (let i = 0; i < mount2.children.length; i++) {
+        const ts = mount2.children[i].getAttribute("data-created-at");
+        if (ts && ts > createdAt) { return mount2.children[i]; }
+      }
+      return null;
+    }
+  });
+  ctl2.setConversation("c_1");
+  await new Promise(function (r) { setTimeout(r, 20); });
+  out.anchor = {
+    first: mount2.children[0].className,
+    second: mount2.children[1].getAttribute("data-created-at")
+  };
+
   console.log(JSON.stringify(out));
 })().catch(function (err) {
   console.error(err && err.stack ? err.stack : String(err));
@@ -1111,3 +1150,10 @@ def test_card_controller_sends_one_request_per_decision():
     assert after["disabled"] == [True, True]
     assert data["afterPoll"]["status"] == "approved"  # 轮询刷新不把已决议的卡片改回 pending
     assert data["afterReset"] == {"count": 0, "cards": 0}
+
+
+def test_card_is_anchored_at_apply_time_not_list_tail():
+    """卡片要落在申请发生的那一刻：插到第一条比它新的消息之前。"""
+    anchor = _run_card_js()["anchor"]
+    assert anchor["first"] == "approval-card"          # 卡片在更早的位置
+    assert anchor["second"] == "2026-11-22 14:30:00"   # 更新的那条消息被推到后面
