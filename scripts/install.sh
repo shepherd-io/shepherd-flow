@@ -1176,7 +1176,7 @@ doctor_main() {
         doctor_warn "B2 与 origin/main" "比较失败（取不到）" "git -C $INSTALL_DIR fetch origin"
       else
         doctor_warn "B2 与 origin/main" "落后 $behind 个提交（代码不是最新，可能缺修复）" \
-          "git -C $INSTALL_DIR pull --ff-only"
+          "bash $INSTALL_DIR/scripts/upgrade.sh --check（确认后去掉 --check）"
       fi
     else
       doctor_warn "B2 与 origin/main" "本地无 origin/main 引用 ⇒ 无法比较（取不到）" \

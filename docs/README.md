@@ -49,7 +49,8 @@
 32. [design/embed-chat.md](design/embed-chat.md) — 可嵌入对话窗：iframe + 租户签名令牌，工作台只提供入口
 31. [runbooks/identity-rollout.md](runbooks/identity-rollout.md) — 身份迁移切换：先服务端后客户端、观察期阈值、单 profile 回滚
 32. [runbooks/identity-uid-cutover.md](runbooks/identity-uid-cutover.md) — 渠道入口改 uid 上线/回滚：备份 → 建账本 → 升牧笛表 → 切流 → 双读观察 → 收敛
-33. [postmortem/](postmortem/) — 事故复盘与防复发
+33. [runbooks/upgrade.md](runbooks/upgrade.md) — 装过之后怎么更新：内核 / 牧笛 / 扩展壳 / 适配器四块分开升，含验收与回滚
+34. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 文档 ↔ 代码映射
 
