@@ -258,8 +258,8 @@ def test_read_only_does_not_touch_any_db(env):
 
 def test_classification_keeps_group_chat_out_of_legacy_bucket():
     module = _load_script_module()
-    assert module.classify("oc_0123456789abcdef0123456789abcdef") == module.CLS_CHAT
-    assert module.classify("ou_0123456789abcdef0123456789abcdef") == module.CLS_FEISHU
+    assert module.classify("oc_demo_chat_1") == module.CLS_CHAT
+    assert module.classify("ou_demo_user_1") == module.CLS_FEISHU
     assert module.classify("on_abc12345") == module.CLS_FEISHU
     assert module.classify("shepherd:example-agent") == module.CLS_ALIAS
     assert module.classify("hermes:example-agent") == module.CLS_ALIAS
