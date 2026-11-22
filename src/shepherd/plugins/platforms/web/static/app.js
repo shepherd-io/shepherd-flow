@@ -319,7 +319,24 @@ const IM_POLL_MS = 3000;
 
 function imReset() {
   state.im = { uid: '', cid: '', seq: 0, seen: new Set() };
+  if (imApprovals) imApprovals.reset();   // 切会话：旧会话的卡片不能留在页面上
 }
+
+/* ── 授权卡片（设计 approval.md §11.4）────────────────
+   授权是服务端对象、不是一条消息：状态以 GET ?status= 为真源，进入会话拉一次、
+   每轮轮询顺带刷新；按钮文案全部来自 actions（这里不写死任何决策文案）。 */
+const imApprovals = window.ShellApprovals ? window.ShellApprovals.create({
+  mount: chat,
+  viewerUid: () => (currentUser && currentUser.uid) || '',
+  listUrl: (cid) => `api/im/approvals?conversation_id=${encodeURIComponent(cid)}`,
+  resolveUrl: 'api/im/approvals/resolve',
+  headers: () => ({ 'x-csrf-token': csrfToken() }),
+  onError: (text) => note(text, true),
+  onLayout: () => {
+    // 只在本来就贴着底部时跟随；往上翻历史的人不该被拽回来
+    if (chat.scrollHeight - chat.scrollTop - chat.clientHeight < 80) scrollDown();
+  },
+}) : null;
 
 function imMessageNode(m, tab) {
   const mine = !!(m.sender_uid && currentUser && m.sender_uid === currentUser.uid);
@@ -358,6 +375,8 @@ async function imLoad(tab) {
     state.im.seq = data.last_seq || 0;
     (data.messages || []).forEach((m) => imAppend(m, tab));
     if (!(data.messages || []).length) note('还没有消息，说第一句吧');
+    // 会话说得出来才可能有待决授权：拉一次卡片（状态真源在服务端）
+    if (imApprovals) imApprovals.setConversation(state.im.cid);
   } catch (err) {
     note(`会话读取失败：${err}`, true);
   }
@@ -375,6 +394,7 @@ async function imTick(tab) {
     const data = await res.json();
     if (!data.ok) return;
     (data.messages || []).forEach((m) => imAppend(m, tab));
+    if (imApprovals) imApprovals.refresh();   // 顺带刷卡片：新申请/别处决策都要跟上
   } catch { /* 下一轮再试，不打扰用户 */ }
 }
 

@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 import uuid
 from typing import Any
 from urllib.parse import quote
@@ -39,6 +40,7 @@ from .auth import load_flute_credential
 
 __all__ = [
     "UNBOUND_ERROR",
+    "approval_view",
     "attachments_of",
     "attachment_view",
     "contact_view",
@@ -1002,6 +1004,181 @@ async def delete_reaction(request: web.Request) -> web.Response:
     return _reaction_response(status, payload)
 
 
+# ── 授权对象（设计 approval.md §11：授权是服务端对象，不是一条消息）──
+#
+# 网页 / 嵌入窗只做两件事：把牧笛的 `approvals` 读出来渲染成卡片，把人的决策转
+# 回去。**状态判断全在牧笛**（pending / approved / denied / expired 与超时巡检），
+# 这里不缓存、不改写：刷新页面后卡片状态只能来自 `GET ?status=`。
+
+#: 按钮风格（未知值按 default 渲染：多一个样式不该让整张卡片画不出来）
+APPROVAL_STYLES = ("default", "primary", "danger")
+#: 四个状态（牧笛是唯一真源；这里只用于查询参数的本地预检，不参与判状态）
+APPROVAL_STATUSES = ("pending", "approved", "denied", "expired")
+#: 失败时原样透传的上游字段（页面据此把卡片就地改成「已决议 / 已过期」）
+APPROVAL_ERROR_FIELDS = (
+    "code", "approval_id", "status", "choice", "decided_by", "allowed",
+)
+
+
+def _clip(value: Any, limit: int) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def approval_action_view(item: Any) -> dict | None:
+    """`actions[i]` ⇒ 页面按钮。没有 `choice` 的项不是按钮（决策值无从回传）。"""
+    if not isinstance(item, dict):
+        return None
+    choice = _clip(item.get("choice"), 64)
+    if not choice:
+        return None
+    label = _clip(item.get("label"), 40) or choice
+    style = _clip(item.get("style"), 16).lower()
+    return {
+        "label": label,
+        "choice": choice,
+        "style": style if style in APPROVAL_STYLES else "default",
+    }
+
+
+def approval_view(row: Any) -> dict | None:
+    """一条授权 ⇒ 卡片的形状（**白名单**：库里多出来的字段不进页面）。"""
+    if not isinstance(row, dict):
+        return None
+    approval_id = _clip(row.get("approval_id"), 64)
+    if not approval_id:
+        return None
+    actions = [a for a in (approval_action_view(i) for i in (row.get("actions") or [])) if a]
+    return {
+        "approval_id": approval_id,
+        "conversation_id": _clip(row.get("conversation_id"), 128),
+        "agent_uid": _clip(row.get("agent_uid"), 128),
+        "title": _clip(row.get("title"), 120),
+        "body": str(row.get("body") or "")[:2000],
+        "actions": actions,
+        "created_at": _clip(row.get("created_at"), 32),
+        "expires_at": _clip(row.get("expires_at"), 32),
+        "status": _clip(row.get("status"), 16) or "pending",
+        "decided_by": _clip(row.get("decided_by"), 128),
+        "decided_at": _clip(row.get("decided_at"), 32),
+        "choice": _clip(row.get("choice"), 64),
+    }
+
+
+def _approval_error(status: int, payload: Any) -> web.Response:
+    """授权的失败：**状态码原样透传**（403 越权 / 409 已决议 / 410 已过期）。
+
+    与 :func:`_upstream_error` 唯一的差别：这里不把 403 改写成 503 —— 页面要靠
+    这三个码把卡片就地改成「已决议 / 已过期」，改写等于把信息丢掉。401 仍然是
+    「凭据不被接受」⇒ 未绑定（另一回事，与网页其余接口同口径）。
+    """
+    if status == 401:
+        return _unbound()
+    body = payload if isinstance(payload, dict) else {}
+    out: dict[str, Any] = {
+        "ok": False,
+        "error": _clip(body.get("error"), 300) or f"牧笛返回 {status}",
+        "upstream_status": status,
+    }
+    for key in APPROVAL_ERROR_FIELDS:
+        value = body.get(key)
+        if value not in (None, "", []):
+            out[key] = value
+    return web.json_response(out, status=status if 400 <= status < 600 else 502)
+
+
+async def list_approvals(request: web.Request) -> web.Response:
+    """``GET /api/im/approvals?conversation_id=&status=`` —— 读会话里的授权（转发牧笛）。
+
+    ``status`` 省略 = 全部（刷新页面后靠它恢复已有卡片）；``pending`` = 只要待办。
+    ``server_now`` 一并回给页面：倒计时按服务端时钟算，浏览器时钟偏了也不会把
+    「还有 4 分钟」显示成「已超时」。
+    """
+    _user, token, error = _need_user(request)
+    if error is not None:
+        return error
+
+    cid = _conversation_id(request)
+    if not cid:
+        return web.json_response({"ok": False, "error": "缺 conversation_id"}, status=400)
+    wanted = str(request.query.get("status", "") or "").strip()
+    if wanted and wanted not in APPROVAL_STATUSES:
+        return web.json_response(
+            {"ok": False,
+             "error": "status 必须是 pending / approved / denied / expired 之一"},
+            status=400,
+        )
+
+    upstream = f"/api/v1/conversations/{quote(cid, safe='')}/approvals"
+    if wanted:
+        upstream += f"?status={quote(wanted, safe='')}"
+    status, page = await flute_call("GET", upstream, token=token)
+    if status != 200 or not isinstance(page, dict):
+        return _approval_error(status, page)
+
+    items = [v for v in (approval_view(r) for r in (page.get("approvals") or [])) if v]
+    return web.json_response(
+        {
+            "ok": True,
+            "conversation_id": cid,
+            "viewer_uid": str(page.get("viewer_uid") or ""),
+            "status": wanted,
+            "count": len(items),
+            "server_now": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "approvals": items,
+        }
+    )
+
+
+async def resolve_approval(request: web.Request) -> web.Response:
+    """``POST /api/im/approvals/resolve`` —— 人的决策（唯一的写入口）。
+
+    这里只做「三个参数齐不齐」的预检；**决策值合不合法、是否已决议、是否已过期
+    全由牧笛判定**，结论原样回传（409 / 410 的 `status` 页面直接拿来改卡片）。
+    """
+    _user, token, error = _need_user(request)
+    if error is not None:
+        return error
+
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return web.json_response({"ok": False, "error": "JSON 无效"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+
+    cid = _clip(body.get("conversation_id"), 128)
+    approval_id = _clip(body.get("approval_id"), 64)
+    choice = _clip(body.get("choice"), 64)
+    if not cid or not approval_id or not choice:
+        return web.json_response(
+            {"ok": False, "error": "缺 conversation_id / approval_id / choice"},
+            status=400,
+        )
+
+    upstream = (
+        f"/api/v1/conversations/{quote(cid, safe='')}"
+        f"/approvals/{quote(approval_id, safe='')}/resolve"
+    )
+    status, payload = await flute_call(
+        "POST", upstream, token=token, body={"choice": choice}
+    )
+    if status != 200 or not isinstance(payload, dict):
+        return _approval_error(status, payload)
+
+    return web.json_response(
+        {
+            "ok": True,
+            "approval_id": str(payload.get("approval_id") or approval_id),
+            "conversation_id": str(payload.get("conversation_id") or cid),
+            "status": str(payload.get("status") or ""),
+            "choice": str(payload.get("choice") or choice),
+            "decided_by": str(payload.get("decided_by") or ""),
+            "decided_at": str(payload.get("decided_at") or ""),
+            "server_now": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    )
+
+
 # ── 事件账本 / 事件流（P0-B：把牧笛的过程面接进网页）─────────
 
 
@@ -1209,3 +1386,6 @@ def register(app: web.Application) -> None:
     )
     app.router.add_get("/api/im/events", events)
     app.router.add_get("/api/im/stream", stream_events)
+    # 授权对象（设计 §11.4）：卡片读 + 决策写；状态判断全在牧笛
+    app.router.add_get("/api/im/approvals", list_approvals)
+    app.router.add_post("/api/im/approvals/resolve", resolve_approval)

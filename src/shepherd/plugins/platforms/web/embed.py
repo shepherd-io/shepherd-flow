@@ -705,6 +705,40 @@ def _upstream_error(status: int, payload: Any) -> web.Response:
     )
 
 
+def _approval_error(status: int, payload: Any) -> web.Response:
+    """授权接口的失败：**状态码原样透传**（403 / 404 / 409 / 410），文案自己给。
+
+    页面靠这三个码把卡片就地改成「已决议 / 已过期」，所以不能像
+    :func:`_upstream_error` 那样把 403 折成 503。嵌入窗面向第三方 ⇒ 只回一句
+    中文，**不回显**上游原文（原文进日志）。
+    """
+    if status == 401:
+        return _upstream_error(status, payload)      # 凭据不被接受 ⇒ 503，与其余接口同口径
+    messages = {
+        400: "请求不合法",
+        403: "无权处理这条授权",
+        404: "授权不存在",
+        409: "这条授权已经处理过",
+        410: "这条授权已过期",
+    }
+    body = payload if isinstance(payload, dict) else {}
+    out: dict[str, Any] = {
+        "ok": False,
+        "error": messages.get(status, "授权服务暂时不可用，请稍后重试"),
+        "upstream_status": status,
+    }
+    # `status` 这里指**授权状态**（approved / denied / expired），不是 HTTP 码
+    for key in ("status", "choice", "decided_by", "approval_id"):
+        value = body.get(key)
+        if isinstance(value, str) and value:
+            out[key] = value
+    logger.info("[embed] 授权接口上游返回 %s：%s", status,
+                str(body.get("error") or "")[:200])
+    return web.json_response(
+        out, status=status if 400 <= status < 600 else 502, dumps=_dumps
+    )
+
+
 def _html_response(html: str, *, tenant: str, status: int = 200) -> web.Response:
     """壳页响应：自带 CSP（frame-ancestors 按租户白名单）+ 不发 cookie。"""
     csp = (
@@ -797,6 +831,24 @@ async def _agent(
     return None, _not_found("智能体不在目录里")
 
 
+async def _own_conversation(
+    principal: EmbedPrincipal, uid: str, agent: dict, cid: str
+) -> tuple[dict | None, web.Response | None]:
+    """会话必须是「本 uid ↔ 令牌里那个智能体」的那一条（与消息/回执同一条判据）。
+
+    牧笛自己也会按参与者鉴权，但两处都判一次才对得上「越权不许存在性探测」。
+    """
+    status, conv = await _call(
+        "GET", f"/api/v1/conversations/{quote(cid, safe='')}", principal=principal, uid=uid
+    )
+    if status != 200 or not isinstance(conv, dict):
+        return None, _upstream_error(status, conv)
+    if str((conv.get("peer") or {}).get("uid") or "") != agent["uid"]:
+        logger.info("[embed] 越权：会话 %s 的对端不是令牌里的智能体", cid)
+        return None, _forbidden()
+    return conv, None
+
+
 # ══════════════════════════════════════════════════════════════════
 #  处理器
 # ══════════════════════════════════════════════════════════════════
@@ -839,6 +891,7 @@ async def post_session(request: web.Request) -> web.Response:
         {
             "ok": True,
             "tenant": principal.tenant,
+            "uid": uid,
             "peer_uid": agent["uid"],
             "conversation_id": str((conv or {}).get("conversation_id") or ""),
             "agent": {
@@ -1079,6 +1132,130 @@ async def post_receipt(request: web.Request) -> web.Response:
     )
 
 
+async def get_approvals(request: web.Request) -> web.Response:
+    """``GET /embed/api/approvals?conversation_id=&status=`` —— 授权卡片的数据源。
+
+    与消息同一条归属判据（会话必须是「本 uid ↔ 令牌里那个 agent」）：嵌入窗只认
+    令牌里的那一个智能体，别的会话一律 403，不做存在性探测。还没有会话 ⇒ 空表
+    （不是错误，与 ``/embed/api/messages`` 同口径）。
+    """
+    principal, error = _principal(request)
+    if principal is None:
+        return error if error is not None else _forbidden()
+    uid, error = _resolve_or_error(principal)
+    if error is not None:
+        return error
+    agent, error = await _agent(principal, uid)
+    if agent is None:
+        return error if error is not None else _not_found("智能体不在目录里")
+
+    cid = str(request.query.get("conversation_id") or "").strip()
+    wanted = str(request.query.get("status") or "").strip()
+    if wanted and wanted not in im.APPROVAL_STATUSES:
+        return web.json_response(
+            {"ok": False, "error": "status 不合法"}, status=400, dumps=_dumps
+        )
+    if not cid:
+        return web.json_response(
+            {"ok": True, "conversation_id": "", "status": wanted, "count": 0,
+             "server_now": time.strftime("%Y-%m-%d %H:%M:%S"), "approvals": []},
+            dumps=_dumps,
+        )
+
+    _conv, error = await _own_conversation(principal, uid, agent, cid)
+    if error is not None:
+        return error
+
+    upstream = f"/api/v1/conversations/{quote(cid, safe='')}/approvals"
+    if wanted:
+        upstream += f"?status={quote(wanted, safe='')}"
+    status, page = await _call("GET", upstream, principal=principal, uid=uid)
+    if status != 200 or not isinstance(page, dict):
+        return _approval_error(status, page)
+
+    items = []
+    for row in page.get("approvals") or []:
+        view = im.approval_view(row) if isinstance(row, dict) else None
+        if view:
+            items.append(view)
+    return web.json_response(
+        {
+            "ok": True,
+            "conversation_id": cid,
+            "status": wanted,
+            "count": len(items),
+            "server_now": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "approvals": items,
+        },
+        dumps=_dumps,
+    )
+
+
+async def post_approval_resolve(request: web.Request) -> web.Response:
+    """``POST /embed/api/approvals/resolve`` —— 嵌入窗里的决策（走 device_key 身份）。
+
+    与网页那条代理**同一套语义**：状态码原样透传（409 已决议 / 410 已过期），页面
+    据此就地改卡片；文案用我们自己的（嵌入窗面向第三方，不回显上游原文）。
+    """
+    principal, error = _principal(request)
+    if principal is None:
+        return error if error is not None else _forbidden()
+    uid, error = _resolve_or_error(principal)
+    if error is not None:
+        return error
+    agent, error = await _agent(principal, uid)
+    if agent is None:
+        return error if error is not None else _not_found("智能体不在目录里")
+
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return web.json_response({"ok": False, "error": "JSON 无效"}, status=400, dumps=_dumps)
+    if not isinstance(body, dict):
+        return web.json_response(
+            {"ok": False, "error": "请求体必须是对象"}, status=400, dumps=_dumps
+        )
+
+    cid = str(body.get("conversation_id") or "").strip()[:128]
+    approval_id = str(body.get("approval_id") or "").strip()[:64]
+    choice = str(body.get("choice") or "").strip()[:64]
+    if not cid or not approval_id or not choice:
+        return web.json_response(
+            {"ok": False, "error": "缺 conversation_id / approval_id / choice"},
+            status=400,
+            dumps=_dumps,
+        )
+
+    _conv, error = await _own_conversation(principal, uid, agent, cid)
+    if error is not None:
+        return error
+
+    status, payload = await _call(
+        "POST",
+        f"/api/v1/conversations/{quote(cid, safe='')}"
+        f"/approvals/{quote(approval_id, safe='')}/resolve",
+        principal=principal,
+        uid=uid,
+        body={"choice": choice},
+    )
+    if status != 200 or not isinstance(payload, dict):
+        return _approval_error(status, payload)
+
+    return web.json_response(
+        {
+            "ok": True,
+            "approval_id": str(payload.get("approval_id") or approval_id),
+            "conversation_id": str(payload.get("conversation_id") or cid),
+            "status": str(payload.get("status") or ""),
+            "choice": str(payload.get("choice") or choice),
+            "decided_by": str(payload.get("decided_by") or ""),
+            "decided_at": str(payload.get("decided_at") or ""),
+            "server_now": time.strftime("%Y-%m-%d %H:%M:%S"),
+        },
+        dumps=_dumps,
+    )
+
+
 def register(app: web.Application) -> None:
     """挂上嵌入窗的入口（鉴权与 CSP 都由本模块自己负责）。"""
     app.router.add_get("/embed", get_page)
@@ -1086,11 +1263,37 @@ def register(app: web.Application) -> None:
     app.router.add_get("/embed/api/messages", get_messages)
     app.router.add_post("/embed/api/send", post_send)
     app.router.add_post("/embed/api/receipts", post_receipt)
+    # 授权卡片（设计 §11.4）：只读数据 + 人的决策；agent 只能申请，不走这两条
+    app.router.add_get("/embed/api/approvals", get_approvals)
+    app.router.add_post("/embed/api/approvals/resolve", post_approval_resolve)
 
 
 # ══════════════════════════════════════════════════════════════════
 #  壳页（内联 CSS/JS，不依赖 /ui、/app）
 # ══════════════════════════════════════════════════════════════════
+
+
+#: 共用组件的源码缓存（读一次就够；读不到 ⇒ 空串，壳页照常可用）
+_APPROVAL_CARD_JS: "str | None" = None
+
+
+def _approval_card_js() -> str:
+    """授权卡片的渲染/决策逻辑：与网页壳**同一份文件**（``static/approval-card.js``）。
+
+    壳页刻意不依赖 ``/ui``、``/app``（设计 §6：内联 CSS/JS），所以这里把源码内联
+    进页面 —— 逻辑只有一份，两个壳不会各写一套、各修一遍。
+    读不到文件 ⇒ 空串（卡片不出现，聊天/未读/续期一切照旧）。
+    """
+    global _APPROVAL_CARD_JS
+    if _APPROVAL_CARD_JS is None:
+        try:
+            _APPROVAL_CARD_JS = (
+                Path(__file__).parent / "static" / "approval-card.js"
+            ).read_text(encoding="utf-8")
+        except OSError:
+            logger.warning("[embed] 读不到 static/approval-card.js：授权卡片不可用")
+            _APPROVAL_CARD_JS = ""
+    return _APPROVAL_CARD_JS
 
 
 def _shell_html(tenant: str) -> str:
@@ -1104,7 +1307,8 @@ def _shell_html(tenant: str) -> str:
     cfg = tenant_config(tenant)
     origins = cfg.origins if cfg else ()
     return (
-        _SHELL_HTML.replace("__EMBED_ORIGINS__", html.escape(" ".join(origins), quote=True))
+        _SHELL_HTML.replace("__APPROVAL_CARD_JS__", _approval_card_js())
+        .replace("__EMBED_ORIGINS__", html.escape(" ".join(origins), quote=True))
         .replace("__NEED_TOKEN_LEAD_MS__", str(NEED_TOKEN_LEAD_SECONDS * 1000))
         .replace("__RESIZE_MIN_INTERVAL_MS__", str(RESIZE_MIN_INTERVAL_MS))
     )
@@ -1129,7 +1333,7 @@ _SHELL_HTML = r"""<!doctype html>
 <meta name="embed-origins" content="__EMBED_ORIGINS__">
 <title>对话窗</title>
 <style>
-  :root{--bg:#fff;--muted:#8a8f98;--line:#eceef1;--me:#2f7cf6;--them:#f2f3f5;--err:#d93025}
+  :root{--bg:#fff;--muted:#8a8f98;--line:#eceef1;--me:#2f7cf6;--them:#f2f3f5;--err:#d93025;--panel:#fff;--badge-bg:#f1f3f4}
   *{box-sizing:border-box}
   html,body{height:100%;margin:0}
   body{display:flex;flex-direction:column;background:var(--bg);color:#202124;
@@ -1156,6 +1360,33 @@ _SHELL_HTML = r"""<!doctype html>
   button:disabled{opacity:.45;cursor:default}
   .hint{padding:6px 14px;color:var(--err);font-size:12px;display:none}
   .empty{margin:auto;color:var(--muted);text-align:center;font-size:13px}
+  /* 授权卡片（设计 approval.md §11.4）：与网页壳同一套类名，窄容器不溢出 */
+  .approval-card{align-self:stretch;max-width:100%;min-width:0;padding:10px 12px;
+    border:1px solid var(--line);border-radius:12px;background:var(--panel);
+    display:flex;flex-direction:column;gap:8px}
+  .approval-card.decided{border-color:var(--line);color:var(--muted)}
+  .ap-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+  .ap-title{flex:1 1 auto;min-width:0;font-weight:600;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap}
+  .ap-risk{flex:0 0 auto;font-size:11px;line-height:1.6;padding:1px 8px;border-radius:999px;
+    background:#fdecea;border:1px solid #f6cfcb;color:#c5221f}
+  .approval-card.decided .ap-risk{background:var(--badge-bg);border-color:transparent;color:var(--muted)}
+  .ap-body{font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word;
+    overflow-wrap:anywhere}
+  .ap-body.ap-folded{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;
+    overflow:hidden}
+  .ap-more{align-self:flex-start;padding:0;border:0;background:none;color:var(--me);
+    font:inherit;font-size:12px;cursor:pointer}
+  .ap-actions{display:flex;gap:8px;flex-wrap:wrap}
+  .ap-btn{flex:1 1 auto;min-width:0;padding:8px 12px;border:1px solid var(--line);
+    border-radius:9px;background:var(--panel);color:inherit;font:inherit;font-size:13px;
+    cursor:pointer;white-space:normal;word-break:break-word}
+  .ap-btn-primary{background:var(--me);border-color:var(--me);color:#fff}
+  .ap-btn-danger{border-color:#e0b4b0;color:#c5221f}
+  .ap-btn:disabled{opacity:.5;cursor:default}
+  .ap-foot{display:flex;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+  .ap-countdown{font-variant-numeric:tabular-nums}
+  .ap-state{font-size:12px;color:var(--muted)}
 </style></head>
 <body>
 <header>
@@ -1226,6 +1457,9 @@ _SHELL_HTML = r"""<!doctype html>
 })(window);
 </script>
 <script>
+__APPROVAL_CARD_JS__
+</script>
+<script>
 (function(){
   "use strict";
   var P = window.__embedPure;
@@ -1250,6 +1484,8 @@ _SHELL_HTML = r"""<!doctype html>
 
   var $ = function(id){ return document.getElementById(id); };
   var list = $("list"), hint = $("hint"), input = $("input"), sendBtn = $("send");
+  var approvals = null;      // 授权卡片（共用组件；没有会话时不动）
+  var selfUid = "";          // 本 uid：把 decided_by 显示成「我」
 
   /* 租户登记域名（与本页 CSP 的 frame-ancestors 同一份配置） */
   var origins = (function(){
@@ -1479,9 +1715,29 @@ _SHELL_HTML = r"""<!doctype html>
     polling = true;
     return pull(3).then(function(data){
       if (!data) { return; }
+      if (approvals) { approvals.refresh(); }    // 新申请 / 别处决策都要跟上
       if (visible() && atBottom()) { return markRead(); }
       setUnread(Number(data.unread || 0));
     }).catch(noteError).then(function(){ polling = false; });
+  }
+
+  /* 授权卡片：宿主只给容器 + 两个地址 + 请求头；状态判断与渲染都在组件里 */
+  function startApprovals(){
+    if (!window.ShellApprovals) { return; }      // 组件没内联进来：聊天照常，不报错
+    if (!approvals) {
+      approvals = window.ShellApprovals.create({
+        mount: list,
+        viewerUid: function(){ return selfUid; },
+        listUrl: function(cid){
+          return "/embed/api/approvals?conversation_id=" + encodeURIComponent(cid);
+        },
+        resolveUrl: "/embed/api/approvals/resolve",
+        headers: function(){ return {"Authorization": "Bearer " + token}; },
+        onError: fail,
+        onLayout: scheduleResize
+      });
+    }
+    approvals.setConversation(convId);
   }
 
   /* ── 打开 ────────────────────────────────────────────── */
@@ -1495,6 +1751,7 @@ _SHELL_HTML = r"""<!doctype html>
       lastReadSeq = Number(data.last_read_seq || 0);
       var agent = data.agent || {};
       $("name").textContent = agent.name || agent.handle || "对话";
+      selfUid = String(data.uid || "");
       $("who").textContent = agent.online ? "在线" : "离线";
       if (agent.online) { $("dot").classList.add("on"); }
       hint.style.display = "none";
@@ -1506,6 +1763,7 @@ _SHELL_HTML = r"""<!doctype html>
       post({type: "embed:ready",
             boot: (window.performance && window.performance.timeOrigin) || Date.now()});
       scheduleResize();
+      startApprovals();
       return loadRecent();
     }).then(function(){
       if (!timer) { timer = setInterval(loadNew, 3000); }
