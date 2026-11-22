@@ -521,7 +521,7 @@ def _table_names(conn: sqlite3.Connection) -> set[str]:
 #:   · ``sender`` / ``to_name`` 逐字相等 —— 过渡期双写保留了旧值
 #:   · 私聊频道 ``dm:<a>:<b>`` 的两个端点（按目录里的已知 id 切分）
 #: 为什么不用 ``channel_id LIKE '%alias%'``：别名 ``muyangren`` 会把
-#: ``shepherd:muyangren`` 的消息全算成它的命中（实测：整张表的量都记到 handle 头上）。
+#: ``shepherd:example-agent`` 的消息全算成它的命中（实测：整张表的量都记到 handle 头上）。
 #: 也不能只用 ``LIKE 'dm:%:' || alias``：``probe-a`` 会匹配到 ``…:shepherd:probe-a``
 #: 的尾巴。歧义只能靠「已知 id 集合」消解 —— 两个端点都必须是目录里的完整 id。
 

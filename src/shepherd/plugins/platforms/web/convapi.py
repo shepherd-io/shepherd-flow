@@ -95,7 +95,7 @@ def _web_identity(user: Any) -> str:
 
 
 def _principal(request: web.Request) -> tuple[str, str] | None:
-    """返回 (角色, 身份)：('admin', uid) / ('agent', 'shepherd:muyangren') / None。"""
+    """返回 (角色, 身份)：('admin', uid) / ('agent', 'shepherd:example-agent') / None。"""
     token = _bearer(request)
     if token:
         if _match(token, os.environ.get("WEB_API_TOKEN", "")):

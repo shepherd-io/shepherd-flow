@@ -117,7 +117,7 @@ def _make_runtime(path: str, rows: list[tuple[str, int]], *, bound_at: dict[str,
         stamp = _stamp(days_ago)
         conn.execute(
             "INSERT INTO sessions (id, profile_id, user_id, platform, created_at, updated_at)"
-            " VALUES (?, 'agent-d', ?, 'feishu', ?, ?)",
+            " VALUES (?, 'demo-agent', ?, 'feishu', ?, ?)",
             (f"s{index}", user_id, stamp, stamp),
         )
     for user_id, days in (bound_at or {}).items():
@@ -156,7 +156,7 @@ def _make_memory(path: str, rows: list[tuple[str, int]]) -> None:
         conn.execute(
             "INSERT INTO memories (scope, user_id, agent_profile, category, predicate, object,"
             " source, status, layer, tier, created_at, updated_at)"
-            " VALUES ('user', ?, 'agent-d', 'fact', 'demo', ?, 'manual', 'active', 'long', 'short', ?, ?)",
+            " VALUES ('user', ?, 'demo-agent', 'fact', 'demo', ?, 'manual', 'active', 'long', 'short', ?, ?)",
             (user_id, f"o{index}", stamp, stamp),
         )
     conn.commit()
@@ -261,8 +261,8 @@ def test_classification_keeps_group_chat_out_of_legacy_bucket():
     assert module.classify("oc_0123456789abcdef0123456789abcdef") == module.CLS_CHAT
     assert module.classify("ou_0123456789abcdef0123456789abcdef") == module.CLS_FEISHU
     assert module.classify("on_abc12345") == module.CLS_FEISHU
-    assert module.classify("shepherd:muyangren") == module.CLS_ALIAS
-    assert module.classify("hermes:agent-a") == module.CLS_ALIAS
+    assert module.classify("shepherd:example-agent") == module.CLS_ALIAS
+    assert module.classify("hermes:example-agent") == module.CLS_ALIAS
     assert module.classify("KPX63VBCSAFCV802") == module.CLS_UID
     assert module.classify("kpx63vbcsvfcv802") == module.CLS_UID_LOWER
     assert module.classify("test_user_005") == module.CLS_OTHER
@@ -312,7 +312,7 @@ def _converged_env(env: dict[str, str]) -> str:
     uids = _make_ledger(get_identity_db_path(), people=1)
     uid = uids[0]
     _make_runtime(str(env["SHEPHERD_RUNTIME_DB_PATH"]), [(uid, 0), ("ou_demo0app", 40)])
-    _make_memory(str(env["SHEPHERD_DB_PATH"]), [(uid, 0), ("shepherd:muyangren", 40)])
+    _make_memory(str(env["SHEPHERD_DB_PATH"]), [(uid, 0), ("shepherd:example-agent", 40)])
     _make_web(str(env["WEB_DB"]), uid=uid)
     _make_flute(env["SHEPHERD_FLUTE_DB"], upgraded=True)
     return uid

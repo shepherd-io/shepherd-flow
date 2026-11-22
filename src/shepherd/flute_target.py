@@ -2,7 +2,7 @@
 
 对端在牧笛里有三种写法，指向**同一个 agent**：
 
-  · ``agent_id``     —— ``<framework>:<profile>``（如 ``shepherd:muyangren``）
+  · ``agent_id``     —— ``<framework>:<profile>``（如 ``shepherd:example-agent``）
   · ``display_name`` —— 目录里的可读名（如 ``牧羊人``）
   · ``channel_id``   —— 私聊频道号 ``dm:<A>:<B>``
 

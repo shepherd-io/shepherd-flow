@@ -73,7 +73,7 @@ CLS_UID_LOWER = "uid_lower"
 CLS_FEISHU = "legacy_feishu"
 #: 飞书群会话键（``oc_`` chat_id）—— 群不映射到个人（设计 §九），**不要求收敛**
 CLS_CHAT = "legacy_chat"
-#: ``<framework>:<profile>`` 存量别名（``shepherd:muyangren`` / ``hermes:agent-a``）
+#: ``<framework>:<profile>`` 存量别名（``shepherd:example-agent`` / ``hermes:example-agent``）
 CLS_ALIAS = "legacy_alias"
 #: 其它（测试账号、手工写入的名字等）—— 既不是 uid 也不是已知旧键
 CLS_OTHER = "other"

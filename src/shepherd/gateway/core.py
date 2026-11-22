@@ -242,7 +242,7 @@ def _flute_peer(msg) -> str:
 def _fallback_source_mark(msg) -> str:
     """回落正文的来源标记 · Source banner for a fallback message.
 
-    ``📨 来自牧笛（来自 shepherd:muyangren）`` —— 平台名 + 对端 agent_id；
+    ``📨 来自牧笛（来自 shepherd:example-agent）`` —— 平台名 + 对端 agent_id；
     对端判不出来时退化为 ``📨 来自牧笛``（标记本身绝不因缺字段而消失）。
     """
     src = _inbound_platform(msg) or "?"
