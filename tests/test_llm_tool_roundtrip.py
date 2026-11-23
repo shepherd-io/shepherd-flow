@@ -21,7 +21,6 @@ import pytest
 from shepherd.core.llm import LLM
 from shepherd.core.loop import (
     EXIT_TOOL_LOOP_REPEATED,
-    TOOL_REPEAT_LIMIT,
     agent_loop,
     last_exit_reason,
 )
@@ -143,14 +142,34 @@ async def _drive(responses: list[dict], max_turns: int) -> tuple[str, _FakeLLM]:
 
 
 @pytest.mark.asyncio
-async def test_identical_tool_calls_trip_the_breaker():
-    """同样工具、同样参数连调 3 次 ⇒ 第 3 次不再执行，直接收尾并说明理由。"""
-    result, llm = await _drive([_tool_call(f"t{i}") for i in range(10)], max_turns=10)
+async def test_identical_tool_calls_escalate_then_halt():
+    """同参重复：3/5 次提醒 → 8 次不执行 → 12 次收手（不是一上来就杀）。"""
+    result, llm = await _drive([_tool_call(f"t{i}") for i in range(30)], max_turns=30)
 
-    assert len(llm.snapshots) == TOOL_REPEAT_LIMIT, "熔断后不该再调模型"
+    from shepherd.core.tool_loop_guard import HALT_AFTER_CONSECUTIVE
+
+    assert len(llm.snapshots) == HALT_AFTER_CONSECUTIVE, "收手后不该再调模型"
     assert "已自动停止" in result
     assert "echo" in result
     assert last_exit_reason() == EXIT_TOOL_LOOP_REPEATED
+
+    # 第 3 次的结果末尾带提醒（追加，不替换真实结果）
+    third = llm.snapshots[3]  # 第 4 次调用时看到的上下文
+    results = [
+        b for m in third if isinstance(m.get("content"), list)
+        for b in m["content"] if b.get("type") == "tool_result"
+    ]
+    assert any("[framework-note]" in str(b.get("content")) for b in results)
+    # 真实工具输出仍在（提醒是追加，不是替换）
+    assert any("echo: same" in str(b.get("content")) for b in results)
+    # 第 8 次起不执行，回的是 BLOCKED 合成结果
+    assert any("BLOCKED" in str(b.get("content")) for b in results) is False  # 还不到 8
+    later = llm.snapshots[8]
+    later_results = [
+        b for m in later if isinstance(m.get("content"), list)
+        for b in m["content"] if b.get("type") == "tool_result"
+    ]
+    assert any("BLOCKED" in str(b.get("content")) for b in later_results)
 
 
 @pytest.mark.asyncio

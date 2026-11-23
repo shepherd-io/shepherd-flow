@@ -7,7 +7,6 @@ Design: docs/design/tool-system.md
 
 from __future__ import annotations
 
-import json
 import sys
 import time
 from typing import Any
@@ -37,6 +36,7 @@ from ..tools import (
 from ..tools import tool_policy
 from ..tools.db_query import db_query_tool
 from ..config_loader import DEFAULT_LENGTH_CONTINUATION_MAX, DEFAULT_MAX_TURNS
+from .tool_loop_guard import ToolLoopGuard, canonical_args
 from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
 from ..locales import LocaleManager
 from .llm import FINISH_LENGTH, LLM
@@ -397,9 +397,6 @@ EXIT_EMPTY_CONTENT = "empty_content"
 #: 参数一改就重新计数 —— 正常的分页 / 重试不会误伤。
 EXIT_TOOL_LOOP_REPEATED = "tool_loop_repeated"
 
-#: 连续同参调用的熔断阈值（次）。第 N 次**不再执行**，直接收尾并告知用户。
-TOOL_REPEAT_LIMIT = 3
-
 #: 最近一次空返回的 finish reason（``""`` = 未知 / 真·空）。
 #: 给 :func:`empty_response_explanation` 区分两种病因 —— 与 ``_last_exit_reason``
 #: 同层（模块级 / run 起点重置），依赖「单 worker 串行」这一网关前提。
@@ -753,11 +750,10 @@ async def agent_loop(
     _interrupt_reason: str | None = None
     _interrupt_turn: int = 0
 
-    # ── 空转熔断状态（本次 run 内）──────────────────────────────
-    # 「同一工具 + 同一参数」连续调用到 TOOL_REPEAT_LIMIT 次 ⇒ 不再执行、直接收尾。
-    # 参数一变就重置：分页 / 轮询 / 逐步重试都还是正常用法。
-    _last_tool_key: str | None = None
-    _repeat_streak: int = 0
+    # ── 空转守卫（本次 run 内）──────────────────────────────────
+    # 分级：连续 3/5 次提醒 → 连续 8 次或累计 10 次不执行 → 连续 12 次/累计 14 次收手。
+    # 计数逻辑与文案都在 core/tool_loop_guard.py（有单测），这里只接线。
+    _tool_loop_guard = ToolLoopGuard()
     _tool_loop_notice: str = ""
 
     for _turn in range(max_turns):
@@ -926,30 +922,25 @@ async def agent_loop(
                 tool_start = time.time()
                 tc_input = tc.get("input", {})
                 tc_name = tc["name"]
-                # ── 空转熔断：同一工具 + 同一参数连续 N 次 ⇒ 停止空转 ──
+                # ── 空转守卫（分级 · 见 core/tool_loop_guard.py）───────────
                 # 现场：模型拿不到工具结果（协议层丢消息）时会**原样再调一次**，
-                # 一路跑到 max_turns。这里把「原样」当作停止信号：参数有任何变化
-                # 都重新计数，所以正常的分页 / 轮询不会被打断。
-                try:
-                    _sig = json.dumps(tc_input, sort_keys=True, ensure_ascii=False, default=str)
-                except Exception:
-                    _sig = repr(tc_input)
-                _tool_key = f"{tc_name}:{_sig}"
-                if _tool_key == _last_tool_key:
-                    _repeat_streak += 1
-                else:
-                    _last_tool_key, _repeat_streak = _tool_key, 1
-                if _repeat_streak >= TOOL_REPEAT_LIMIT:
+                # 一路跑到 max_turns。守卫按「工具 + 规范化参数」双计数：
+                # 连续 3/5 次只提醒；连续 8 次或累计 10 次不执行（回合成结果）；
+                # 连续 12 次或累计 14 次才真的收手。
+                _verdict = _tool_loop_guard.observe(tc_name, tc_input)
+                if _verdict.halted:
                     _tool_loop_notice = (
-                        f"已自动停止：工具 `{tc_name}` 用相同参数连续调用了 "
-                        f"{_repeat_streak} 次，没有任何进展。\n"
-                        f"参数：`{_sig[:300]}`\n"
+                        f"已自动停止：工具 `{tc_name}` 用相同参数已经调用 "
+                        f"{_verdict.count} 次（本次 run 内累计 {_verdict.total} 次），"
+                        f"没有任何新信息。\n"
+                        f"参数：`{canonical_args(tc_input)[:300]}`\n"
                         f"这通常意味着工具返回值没有让模型拿到有效信息（或工具本身"
                         f"在空转）。请换一种做法，或把工具输出贴给用户确认。"
                     )
                     print(
-                        f"[loop] 🛑 tool repeat ×{_repeat_streak} "
-                        f"({tc_name}, same args) at turn {_turn + 1} — aborting",
+                        f"[loop] 🛑 tool loop halt ×{_verdict.count} "
+                        f"(total={_verdict.total}, {tc_name}, same args) "
+                        f"at turn {_turn + 1}",
                         flush=True,
                     )
                     if audit:
@@ -959,12 +950,39 @@ async def agent_loop(
                             decision_type="tool_loop_breaker",
                             summary=(
                                 f"Turn {_turn + 1}: {tc_name} called "
-                                f"{_repeat_streak}× with identical args; aborted"
+                                f"{_verdict.count}× identical (total "
+                                f"{_verdict.total}); run halted"
                             ),
-                            context_snapshot=_sig[:STEER_MAX_CHARS],
+                            context_snapshot=canonical_args(tc_input)[:STEER_MAX_CHARS],
                             model_name=model_name,
                         )
                     break
+                if _verdict.denied:
+                    # 不执行，但**不杀 run**：回一条合成结果，让模型自己改路。
+                    print(
+                        f"[loop] ⛔ tool loop blocked ×{_verdict.count} "
+                        f"(total={_verdict.total}, {tc_name}, same args) "
+                        f"at turn {_turn + 1}",
+                        flush=True,
+                    )
+                    if audit:
+                        audit.log_decision(
+                            session_id=session_id,
+                            turn_number=_turn + 1,
+                            decision_type="tool_loop_blocked",
+                            summary=(
+                                f"Turn {_turn + 1}: {tc_name} blocked after "
+                                f"{_verdict.count}× identical (total {_verdict.total})"
+                            ),
+                            context_snapshot=canonical_args(tc_input)[:STEER_MAX_CHARS],
+                            model_name=model_name,
+                        )
+                    tool_result_blocks.append({
+                        "type": "tool_result",
+                        "tool_use_id": tc["id"],
+                        "content": _verdict.reminder,
+                    })
+                    continue
                 # 进度上报：当前正在执行的工具（忙碌回执的 `running: {tool}` 用）
                 _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool=tc_name)
                 
@@ -1044,6 +1062,11 @@ async def agent_loop(
                         tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
                     if _report_tool:
                         _reporter.tool_done(tc_name, tc_input, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
+                # 结果回传守卫：结果变了 ⇒ 拿到了新信息，累计计数清零；
+                # 连续第 3/5 次则把提醒**追加**在结果之后（不替换真实输出）。
+                _tool_loop_guard.note_result(tc_name, tc_input, tool_output)
+                if _verdict.reminder:
+                    tool_output = f"{tool_output}\n\n{_verdict.reminder}"
                 tool_result_blocks.append({
                     "type": "tool_result",
                     "tool_use_id": tc["id"],
@@ -1234,8 +1257,7 @@ async def agent_loop(
         _print_tool_summary(tool_counts)
         _last_exit_reason = EXIT_TOOL_LOOP_REPEATED
         print(
-            f"[loop] 🛑 exit=tool_loop_repeated at turn {_turn + 1} "
-            f"(streak={_repeat_streak})",
+            f"[loop] 🛑 exit=tool_loop_repeated at turn {_turn + 1}",
             flush=True,
         )
         return _tool_loop_notice
