@@ -27,3 +27,15 @@ done
 echo
 echo "验证: git config --get core.hooksPath   # => .githooks"
 echo "临时绕过: git push --no-verify（会绕过所有 hook，慎用）"
+
+# 私有词表：不进仓库，但缺了会让红线检查**静默降级**成只跑通用规则 —— 必须说出来
+PRIV="$REPO_ROOT/scripts/redline-private.patterns"
+if [ -n "${REDLINE_PRIVATE_PATTERNS:-}" ] && [ -f "${REDLINE_PRIVATE_PATTERNS}" ]; then
+    echo "✅ 私有词表: ${REDLINE_PRIVATE_PATTERNS}"
+elif [ -e "$PRIV" ]; then
+    echo "✅ 私有词表: $PRIV"
+else
+    echo "⚠️ 未发现私有词表 —— 红线检查只会跑通用规则（凭据 / 长 ID / 绝对路径）"
+    echo "   配置: export REDLINE_PRIVATE_PATTERNS=/path/to/patterns，"
+    echo "   或 ln -s /path/to/patterns $PRIV"
+fi
