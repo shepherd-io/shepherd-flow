@@ -10,7 +10,14 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOOK="$REPO_ROOT/.git/hooks/post-commit"
+# 与 `core.hooksPath` 保持一致：设了 .githooks 就写在那里，否则写在 .git/hooks。
+# （设了 hooksPath 之后 .git/hooks 下的 hook **不会**被执行 —— 写错地方 = 静默失效。）
+if [ "$(git -C "$REPO_ROOT" config --get core.hooksPath 2>/dev/null || true)" = ".githooks" ]; then
+    mkdir -p "$REPO_ROOT/.githooks"
+    HOOK="$REPO_ROOT/.githooks/post-commit"
+else
+    HOOK="$REPO_ROOT/.git/hooks/post-commit"
+fi
 
 cat > "$HOOK" <<'EOF'
 #!/usr/bin/env bash

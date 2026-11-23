@@ -10,7 +10,7 @@
 
 ```bash
 cd <repo>
-git config core.hooksPath .githooks
+bash scripts/install-git-hooks.sh      # 设置 core.hooksPath=.githooks
 ```
 
 装完验证：
@@ -18,6 +18,9 @@ git config core.hooksPath .githooks
 ```bash
 git config --get core.hooksPath      # => .githooks
 ```
+
+⚠️ 设了 `core.hooksPath` 之后，`.git/hooks/` 下的 hook **不会**再被执行 ——
+`scripts/install-inventory-hook.sh` 已经跟着这条规则走（写进 `.githooks/post-commit`）。
 
 ## 它做什么
 
