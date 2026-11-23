@@ -132,9 +132,14 @@ def bridge_to_feishu(
         if not bridge_enabled or not chat_id:
             return
 
-        bridge_mode = os.environ.get("FLUTE_BRIDGE_MODE", "verbose").lower()
-        if bridge_mode not in ("verbose", "compact", "result-only"):
-            bridge_mode = "compact"
+        # 牧笛自身已经是 IM：对话内容默认**不再镜像**到宿主飞书（``off``）。
+        # 想恢复旧行为：``FLUTE_BRIDGE_MODE=verbose|compact|result-only``。
+        # 协议告警不是对话内容，``off`` 也照常送达（否则会连带静音运维告警）。
+        bridge_mode = os.environ.get("FLUTE_BRIDGE_MODE", "off").lower()
+        if bridge_mode not in ("off", "verbose", "compact", "result-only"):
+            bridge_mode = "off"
+        if bridge_mode == "off" and msg_type != "neg_alert":
+            return
 
         type_labels = {
             "task":     "🎵 牧笛任务消息",
