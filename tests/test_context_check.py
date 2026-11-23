@@ -665,7 +665,9 @@ class TestLoopIntegration:
             return {
                 "content": "",  # 每轮都是工具调用 → 一路跑到预算耗尽
                 "tool_calls": [
-                    {"id": f"t{calls['n']}", "name": "echo", "input": {"text": "x"}}
+                    # 参数逐轮不同：本用例测的是末段提醒，不是空转熔断
+                    # （同参连续 3 次会被熔断，见 tests/test_llm_tool_roundtrip.py）
+                    {"id": f"t{calls['n']}", "name": "echo", "input": {"text": f"x{calls['n']}"}}
                 ],
                 "usage": {"input_tokens": 10, "output_tokens": 3},
             }
