@@ -100,3 +100,34 @@ def test_above_default_warns():
     assert issues[0].severity == "warning"
     assert issues[0].code == "RESOURCE_WARNING"
     assert str(DEFAULT_MAX_TURNS) in issues[0].message
+
+
+# ── 工具空转守卫阈值（runtime.tool_loop_guardrails）────────────────────
+
+def _guard_issues(guard: dict) -> list:
+    cfg = _cfg()
+    cfg["runtime"]["tool_loop_guardrails"] = guard
+    return [e for e in validate_config(cfg)
+            if e.path.startswith("runtime.tool_loop_guardrails")]
+
+
+def test_guard_defaults_absent_ok():
+    assert _guard_issues({}) == []
+
+
+def test_guard_valid_block_ok():
+    assert _guard_issues({
+        "remind_at": [3, 5],
+        "block_after_consecutive": 8,
+        "halt_after_consecutive": 12,
+    }) == []
+
+
+def test_guard_wrong_type_rejected():
+    issues = _guard_issues({"remind_at": "3,5"})
+    assert any(e.severity == "error" for e in issues)
+
+
+def test_guard_order_violation_rejected():
+    issues = _guard_issues({"block_after_total": 14, "halt_after_total": 10})
+    assert any(e.severity == "error" for e in issues)

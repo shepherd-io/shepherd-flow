@@ -291,6 +291,76 @@ def _check_format(config: dict) -> list[ValidationError]:
                 severity="error",
             ))
 
+    # runtime.tool_loop_guardrails（工具空转守卫阈值，见 core/tool_loop_guard.py）
+    guard = runtime.get("tool_loop_guardrails")
+    if guard is not None:
+        if not isinstance(guard, dict):
+            errors.append(ValidationError(
+                path="runtime.tool_loop_guardrails",
+                code="TYPE_INVALID",
+                message="必须是对象（键见 docs/design/core-loop.md §十）",
+                severity="error",
+            ))
+        else:
+            remind = guard.get("remind_at")
+            if remind is not None and (
+                not isinstance(remind, list)
+                or not remind
+                or any(
+                    not isinstance(v, int) or isinstance(v, bool) or v < 2
+                    for v in remind
+                )
+            ):
+                errors.append(ValidationError(
+                    path="runtime.tool_loop_guardrails.remind_at",
+                    code="VALUE_INVALID",
+                    message="必须是 ≥2 的整数列表，例如 [3, 5]",
+                    severity="error",
+                ))
+            for key in (
+                "block_after_consecutive",
+                "block_after_total",
+                "halt_after_consecutive",
+                "halt_after_total",
+            ):
+                value = guard.get(key)
+                if value is not None and (
+                    not isinstance(value, int) or isinstance(value, bool) or value < 2
+                ):
+                    errors.append(ValidationError(
+                        path=f"runtime.tool_loop_guardrails.{key}",
+                        code="VALUE_INVALID",
+                        message=f"必须是 ≥2 的整数，当前值: {value}",
+                        severity="error",
+                    ))
+            preview = guard.get("args_preview_chars")
+            if preview is not None and (
+                not isinstance(preview, int) or isinstance(preview, bool)
+                or not 50 <= preview <= 4000
+            ):
+                errors.append(ValidationError(
+                    path="runtime.tool_loop_guardrails.args_preview_chars",
+                    code="VALUE_INVALID",
+                    message=f"必须在 50-4000 之间，当前值: {preview}",
+                    severity="error",
+                ))
+            bc, hc = guard.get("block_after_consecutive"), guard.get("halt_after_consecutive")
+            bt, ht = guard.get("block_after_total"), guard.get("halt_after_total")
+            if isinstance(bc, int) and isinstance(hc, int) and bc >= hc:
+                errors.append(ValidationError(
+                    path="runtime.tool_loop_guardrails",
+                    code="VALUE_INVALID",
+                    message="block_after_consecutive 必须小于 halt_after_consecutive",
+                    severity="error",
+                ))
+            if isinstance(bt, int) and isinstance(ht, int) and bt >= ht:
+                errors.append(ValidationError(
+                    path="runtime.tool_loop_guardrails",
+                    code="VALUE_INVALID",
+                    message="block_after_total 必须小于 halt_after_total",
+                    severity="error",
+                ))
+
     # deployment.gateway_mode
     gw_mode = deployment.get("gateway_mode", "")
     if gw_mode and gw_mode not in GATEWAY_MODES:

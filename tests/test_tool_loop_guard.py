@@ -82,3 +82,63 @@ def test_identical_result_keeps_counting():
         guard.note_result("poll", {"job": "x"}, "status=running")
     verdict = guard.observe("poll", {"job": "x"})
     assert verdict.denied
+
+
+# ── 配置覆盖（runtime.tool_loop_guardrails）────────────────────────────
+
+from shepherd.core.tool_loop_guard import ToolLoopLimits, limits_from_config
+
+
+def test_defaults_when_absent():
+    assert limits_from_config({}) == ToolLoopLimits()
+    assert limits_from_config({"runtime": {}}) == ToolLoopLimits()
+
+
+def test_custom_thresholds_applied():
+    cfg = {"runtime": {"tool_loop_guardrails": {
+        "remind_at": [2, 4],
+        "block_after_consecutive": 5,
+        "block_after_total": 6,
+        "halt_after_consecutive": 7,
+        "halt_after_total": 8,
+        "args_preview_chars": 120,
+    }}}
+    lim = limits_from_config(cfg)
+    assert lim.remind_at == (2, 4)
+    assert lim.block_after_consecutive == 5
+    assert lim.args_preview_chars == 120
+
+
+def test_top_level_section_also_accepted():
+    """手工构造的配置（测试夹具）常把段放在顶层 —— 也要认。"""
+    lim = limits_from_config({"tool_loop_guardrails": {"halt_after_consecutive": 20}})
+    assert lim.halt_after_consecutive == 20
+
+
+def test_custom_limits_drive_behaviour():
+    guard = ToolLoopGuard(limits=ToolLoopLimits(
+        remind_at=(2,), block_after_consecutive=4, block_after_total=6,
+        halt_after_consecutive=5, halt_after_total=8,
+    ))
+    verdicts = [guard.observe("echo", {"t": "x"}) for _ in range(5)]
+    assert verdicts[1].reminder, "第 2 次应提醒（自定义档位）"
+    assert verdicts[3].action == "deny", "第 4 次应阻断（自定义档位）"
+    assert verdicts[4].action == "halt", "第 5 次应收手（自定义档位）"
+
+
+def test_invalid_values_fall_back_and_warn(capsys):
+    """坏值只回落那一项，不拖垮整条链路。"""
+    lim = limits_from_config({"runtime": {"tool_loop_guardrails": {
+        "remind_at": "3,5",
+        "block_after_consecutive": 0,
+    }}})
+    assert lim.remind_at == ToolLoopLimits().remind_at
+    assert lim.block_after_consecutive == ToolLoopLimits().block_after_consecutive
+    assert "配置有问题" in capsys.readouterr().err
+
+
+def test_order_violation_falls_back_to_defaults():
+    lim = limits_from_config({"runtime": {"tool_loop_guardrails": {
+        "block_after_consecutive": 12, "halt_after_consecutive": 8,
+    }}})
+    assert lim.block_after_consecutive < lim.halt_after_consecutive

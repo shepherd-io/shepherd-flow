@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -52,6 +53,112 @@ HALT_AFTER_TOTAL: int = 14
 
 #: 参数预览长度（进提醒与阻止文案，避免把整段参数抄进上下文）。
 ARGS_PREVIEW_CHARS: int = 300
+
+
+@dataclass(frozen=True)
+class ToolLoopLimits:
+    """一套阈值（默认值见模块常量，可按 profile 覆盖）。"""
+
+    remind_at: tuple[int, ...] = REMIND_AT_CONSECUTIVE
+    block_after_consecutive: int = BLOCK_AFTER_CONSECUTIVE
+    block_after_total: int = BLOCK_AFTER_TOTAL
+    halt_after_consecutive: int = HALT_AFTER_CONSECUTIVE
+    halt_after_total: int = HALT_AFTER_TOTAL
+    args_preview_chars: int = ARGS_PREVIEW_CHARS
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "remind_at": tuple(self.remind_at),
+            "block_after_consecutive": self.block_after_consecutive,
+            "block_after_total": self.block_after_total,
+            "halt_after_consecutive": self.halt_after_consecutive,
+            "halt_after_total": self.halt_after_total,
+            "args_preview_chars": self.args_preview_chars,
+        }
+
+
+def _as_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def limits_from_config(config: Mapping[str, Any] | None) -> ToolLoopLimits:
+    """从 profile 配置读阈值 · Read thresholds from the profile config.
+
+    位置：``runtime.tool_loop_guardrails``（四层合并后的正式位置），兼容顶层
+    ``tool_loop_guardrails``（手工构造的配置 / 测试夹具）。
+
+    ```yaml
+    runtime:
+      tool_loop_guardrails:
+        remind_at: [3, 5]
+        block_after_consecutive: 8
+        block_after_total: 10
+        halt_after_consecutive: 12
+        halt_after_total: 14
+        args_preview_chars: 300
+    ```
+
+    **坏值只影响自己那一项**：非法值回落默认并打一行警告，不让一个写错的阈值
+    把整条链路带下来（守卫是兜底设施，不能成为新的故障点）。
+    """
+    cfg = config or {}
+    runtime = cfg.get("runtime") if isinstance(cfg.get("runtime"), dict) else {}
+    raw = runtime.get("tool_loop_guardrails")
+    if not isinstance(raw, dict):
+        raw = cfg.get("tool_loop_guardrails")
+    if not isinstance(raw, dict) or not raw:
+        return ToolLoopLimits()
+
+    defaults = ToolLoopLimits()
+    limits = defaults.as_dict()
+    problems: list[str] = []
+
+    remind = raw.get("remind_at")
+    if remind is not None:
+        if isinstance(remind, (list, tuple)) and all(
+            isinstance(v, int) and not isinstance(v, bool) and v >= 2 for v in remind
+        ):
+            limits["remind_at"] = tuple(sorted(set(remind)))
+        else:
+            problems.append("remind_at 需要 ≥2 的整数列表")
+
+    for key in (
+        "block_after_consecutive",
+        "block_after_total",
+        "halt_after_consecutive",
+        "halt_after_total",
+    ):
+        if key in raw:
+            value = _as_int(raw.get(key))
+            if value is not None and value >= 2:
+                limits[key] = value
+            else:
+                problems.append(f"{key} 需要 ≥2 的整数")
+
+    if "args_preview_chars" in raw:
+        value = _as_int(raw.get("args_preview_chars"))
+        if value is not None and 50 <= value <= 4000:
+            limits["args_preview_chars"] = value
+        else:
+            problems.append("args_preview_chars 需要在 50-4000 之间")
+
+    # 顺序约束：提醒 < 阻断 < 收手（连续与累计各自成立）
+    if limits["block_after_consecutive"] >= limits["halt_after_consecutive"]:
+        problems.append("block_after_consecutive 必须小于 halt_after_consecutive")
+        limits["block_after_consecutive"] = defaults.block_after_consecutive
+        limits["halt_after_consecutive"] = defaults.halt_after_consecutive
+    if limits["block_after_total"] >= limits["halt_after_total"]:
+        problems.append("block_after_total 必须小于 halt_after_total")
+        limits["block_after_total"] = defaults.block_after_total
+        limits["halt_after_total"] = defaults.halt_after_total
+
+    if problems:
+        print(
+            "[tool-loop-guard] ⚠️ 配置有问题，相关项回落默认值: " + "；".join(problems),
+            file=sys.stderr,
+            flush=True,
+        )
+    return ToolLoopLimits(**limits)
 
 
 def canonical_args(args: Any) -> str:
@@ -123,7 +230,8 @@ class ToolLoopGuard:
     - ``note_result()``：调用真的执行完后把结果交给它 —— 结果变了就清零累计。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, limits: ToolLoopLimits | None = None) -> None:
+        self.limits = limits or ToolLoopLimits()
         self._chain_sig: str | None = None
         self._chain: int = 0
         self._total: dict[str, int] = {}
@@ -141,11 +249,12 @@ class ToolLoopGuard:
             self._chain_sig, self._chain = sig, 1
         total = self._total[sig] = self._total.get(sig, 0) + 1
 
-        preview = canonical_args(args)[:ARGS_PREVIEW_CHARS]
-        if self._chain >= HALT_AFTER_CONSECUTIVE or total >= HALT_AFTER_TOTAL:
+        lim = self.limits
+        preview = canonical_args(args)[:lim.args_preview_chars]
+        if self._chain >= lim.halt_after_consecutive or total >= lim.halt_after_total:
             self.last_blocked = (tool_name, self._chain, total)
             return ToolLoopVerdict("halt", self._chain, total=total)
-        if self._chain >= BLOCK_AFTER_CONSECUTIVE or total >= BLOCK_AFTER_TOTAL:
+        if self._chain >= lim.block_after_consecutive or total >= lim.block_after_total:
             self.last_blocked = (tool_name, self._chain, total)
             return ToolLoopVerdict(
                 "deny", self._chain,
@@ -153,9 +262,14 @@ class ToolLoopGuard:
                 total=total,
             )
         reminder = ""
-        if self._chain in REMIND_AT_CONSECUTIVE:
+        if self._chain in lim.remind_at:
             reminder = _reminder_text(tool_name, self._chain, preview, total)
         return ToolLoopVerdict("allow", self._chain, reminder=reminder, total=total)
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any] | None) -> "ToolLoopGuard":
+        """按 profile 配置建一个守卫（阈值见 :func:`limits_from_config`）。"""
+        return cls(limits_from_config(config))
 
     def note_result(self, tool_name: str, args: Any, result: Any) -> None:
         """结果和上次不一样 ⇒ 拿到了新信息 ⇒ 该签名的累计清零。

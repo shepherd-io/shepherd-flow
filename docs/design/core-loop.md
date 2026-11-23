@@ -155,3 +155,20 @@ python3 -m pytest tests/ -q
 
 实现在 `src/shepherd/core/tool_loop_guard.py`（判据与文案有独立单测
 `tests/test_tool_loop_guard.py`），`loop.py` 只接线。
+
+**阈值可覆盖**（写进 profile.yaml；不写就用默认值）：
+
+```yaml
+runtime:
+  tool_loop_guardrails:
+    remind_at: [3, 5]              # 连续第几次追加提醒
+    block_after_consecutive: 8     # 连续第几次不再执行
+    block_after_total: 10          # 同签名累计第几次不再执行（补交替调用）
+    halt_after_consecutive: 12     # 连续第几次收手
+    halt_after_total: 14           # 累计第几次收手
+    args_preview_chars: 300        # 提醒里参数预览长度（50-4000）
+```
+
+坏值**只回落那一项**并打一行警告（守卫是兜底设施，不能因为一个写错的阈值
+变成新的故障点）；`block_*` 必须小于对应的 `halt_*`，否则这两项一起回落默认。
+`profile validate` 会把类型错误与顺序错误报成 `error`。

@@ -753,7 +753,7 @@ async def agent_loop(
     # ── 空转守卫（本次 run 内）──────────────────────────────────
     # 分级：连续 3/5 次提醒 → 连续 8 次或累计 10 次不执行 → 连续 12 次/累计 14 次收手。
     # 计数逻辑与文案都在 core/tool_loop_guard.py（有单测），这里只接线。
-    _tool_loop_guard = ToolLoopGuard()
+    _tool_loop_guard = ToolLoopGuard.from_config(config)
     _tool_loop_notice: str = ""
 
     for _turn in range(max_turns):
