@@ -299,11 +299,17 @@ class LLM:
             payload["tools"] = tools
         data = await self._post(url, payload)
         text_parts, tool_calls = [], []
+        # 思考块要**原样留着**：带 thinking 的 Anthropic 协议里，assistant 的
+        # tool_use 回合必须把 thinking 块（含 signature）一起回传，否则下一轮
+        # 直接 400 —— 工具调用链就断在这里。这里只收集，回传由 loop 拼。
+        thinking_blocks: list[dict[str, Any]] = []
         for block in data.get("content", []):
             # 思考块（type="thinking"）**不进 content** —— 那是模型的内部推理，
             # 不是给用户的答复；但它的长度必须被**计数**（见 reasoning_len），
             # 否则「预算被思考吃满 ⇒ 答案区为空」会被误读成「模型返回为空」。
-            if block.get("type") == "text":
+            if block.get("type") in ("thinking", "redacted_thinking"):
+                thinking_blocks.append(block)
+            elif block.get("type") == "text":
                 text_parts.append(block.get("text", ""))
             elif block.get("type") == "tool_use":
                 tool_calls.append(
@@ -320,6 +326,8 @@ class LLM:
             # 可观测性字段（缺省 "" / 0）· Observability fields.
             "finish_reason": normalise_finish_reason(data.get("stop_reason")),
             "reasoning_len": _reasoning_len_anthropic(data.get("content")),
+            # 思考块原样带回（含 signature）—— loop 要把它拼回 assistant 消息
+            "thinking_blocks": thinking_blocks,
         }
 
     async def _chat_openai(self, messages, tools, system, model=None):
@@ -331,12 +339,53 @@ class LLM:
             role = m.get("role", "user")
             content = m.get("content", "")
             if isinstance(content, list):
-                text = " ".join(
-                    b.get("text", "") for b in content if b.get("type") == "text"
+                _parts = [b for b in content if isinstance(b, dict)]
+                text = "\n".join(
+                    str(b.get("text", "")) for b in _parts
+                    if b.get("type") == "text" and b.get("text")
                 )
+                _tool_uses = [b for b in _parts if b.get("type") == "tool_use"]
+                _tool_results = [b for b in _parts if b.get("type") == "tool_result"]
+                # 思考块（Anthropic 协议专有）：OpenAI 协议侧**不回传**
+                # （DeepSeek 等会直接 400：不接受 reasoning_content 入参）。
+                if role == "assistant" and _tool_uses:
+                    # 🔴 模型自己的工具调用必须原样回传：丢了这一段，模型下一轮
+                    # 只看到「空 assistant + 空 user」，会以为工具没调过 ⇒ 同一
+                    # 个工具同样的参数再调一次，直到 max_turns（实测循环 60 轮）。
+                    msgs.append({
+                        "role": "assistant",
+                        "content": text or None,
+                        "tool_calls": [
+                            {
+                                "id": str(b.get("id") or ""),
+                                "type": "function",
+                                "function": {
+                                    "name": str(b.get("name") or ""),
+                                    "arguments": json.dumps(
+                                        b.get("input") or {}, ensure_ascii=False
+                                    ),
+                                },
+                            }
+                            for b in _tool_uses
+                        ],
+                    })
+                    continue
+                if _tool_results:
+                    # 工具结果在 OpenAI 协议里是独立的 ``tool`` 消息，靠
+                    # ``tool_call_id`` 认领 —— 也必须原样回传，否则模型永远
+                    # 看不到执行结果。
+                    for b in _tool_results:
+                        msgs.append({
+                            "role": "tool",
+                            "tool_call_id": str(b.get("tool_use_id") or ""),
+                            "content": str(b.get("content") or ""),
+                        })
+                    if text:
+                        msgs.append({"role": role, "content": text})
+                    continue
+                msgs.append({"role": role, "content": text})
             else:
-                text = str(content)
-            msgs.append({"role": role, "content": text})
+                msgs.append({"role": role, "content": str(content)})
         payload: dict[str, Any] = {
             "model": model or self.model,
             "messages": msgs,

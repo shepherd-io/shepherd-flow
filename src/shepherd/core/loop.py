@@ -7,6 +7,7 @@ Design: docs/design/tool-system.md
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from typing import Any
@@ -390,6 +391,15 @@ EXIT_INTERRUPTED = "interrupted"
 #:    也查不到（设计：llm-empty-response-truncation-v1 §D4 判据归位）。
 EXIT_EMPTY_CONTENT = "empty_content"
 
+#: 退出原因：**同一工具 + 同一参数连续 N 次**（默认 3）—— 空转熔断。
+#: 现场：两个工具互相触发、同样的入参反复调用，一路跑到 ``max_turns``（实测 60 轮）
+#: 才退出，烧掉几十万 tokens 却没有任何进展。判据只认「连续且完全同参」，
+#: 参数一改就重新计数 —— 正常的分页 / 重试不会误伤。
+EXIT_TOOL_LOOP_REPEATED = "tool_loop_repeated"
+
+#: 连续同参调用的熔断阈值（次）。第 N 次**不再执行**，直接收尾并告知用户。
+TOOL_REPEAT_LIMIT = 3
+
 #: 最近一次空返回的 finish reason（``""`` = 未知 / 真·空）。
 #: 给 :func:`empty_response_explanation` 区分两种病因 —— 与 ``_last_exit_reason``
 #: 同层（模块级 / run 起点重置），依赖「单 worker 串行」这一网关前提。
@@ -743,6 +753,13 @@ async def agent_loop(
     _interrupt_reason: str | None = None
     _interrupt_turn: int = 0
 
+    # ── 空转熔断状态（本次 run 内）──────────────────────────────
+    # 「同一工具 + 同一参数」连续调用到 TOOL_REPEAT_LIMIT 次 ⇒ 不再执行、直接收尾。
+    # 参数一变就重置：分页 / 轮询 / 逐步重试都还是正常用法。
+    _last_tool_key: str | None = None
+    _repeat_streak: int = 0
+    _tool_loop_notice: str = ""
+
     for _turn in range(max_turns):
         # ── 中断检查点 1/2：本轮 LLM 调用前 ──
         # 请求已生效 ⇒ 立刻退出（不再浪费一次推理），返回部分结果。
@@ -876,6 +893,12 @@ async def agent_loop(
 
             # Build assistant message with text (if any) and tool-use blocks
             assistant_blocks: list[dict[str, Any]] = []
+            # Anthropic 带 thinking 时：thinking 块（含 signature）必须**原样**
+            # 放在 assistant 消息最前面回传 —— 少一块，下一轮回 tool_use 请求会被
+            # 直接拒（400），工具链断在半路。OpenAI 方言不产出该字段，天然为空。
+            _thinking = result.get("thinking_blocks") or []
+            if isinstance(_thinking, list):
+                assistant_blocks.extend(b for b in _thinking if isinstance(b, dict))
             if content:
                 assistant_blocks.append({"type": "text", "text": content})
             for tc in tool_calls:
@@ -903,6 +926,45 @@ async def agent_loop(
                 tool_start = time.time()
                 tc_input = tc.get("input", {})
                 tc_name = tc["name"]
+                # ── 空转熔断：同一工具 + 同一参数连续 N 次 ⇒ 停止空转 ──
+                # 现场：模型拿不到工具结果（协议层丢消息）时会**原样再调一次**，
+                # 一路跑到 max_turns。这里把「原样」当作停止信号：参数有任何变化
+                # 都重新计数，所以正常的分页 / 轮询不会被打断。
+                try:
+                    _sig = json.dumps(tc_input, sort_keys=True, ensure_ascii=False, default=str)
+                except Exception:
+                    _sig = repr(tc_input)
+                _tool_key = f"{tc_name}:{_sig}"
+                if _tool_key == _last_tool_key:
+                    _repeat_streak += 1
+                else:
+                    _last_tool_key, _repeat_streak = _tool_key, 1
+                if _repeat_streak >= TOOL_REPEAT_LIMIT:
+                    _tool_loop_notice = (
+                        f"已自动停止：工具 `{tc_name}` 用相同参数连续调用了 "
+                        f"{_repeat_streak} 次，没有任何进展。\n"
+                        f"参数：`{_sig[:300]}`\n"
+                        f"这通常意味着工具返回值没有让模型拿到有效信息（或工具本身"
+                        f"在空转）。请换一种做法，或把工具输出贴给用户确认。"
+                    )
+                    print(
+                        f"[loop] 🛑 tool repeat ×{_repeat_streak} "
+                        f"({tc_name}, same args) at turn {_turn + 1} — aborting",
+                        flush=True,
+                    )
+                    if audit:
+                        audit.log_decision(
+                            session_id=session_id,
+                            turn_number=_turn + 1,
+                            decision_type="tool_loop_breaker",
+                            summary=(
+                                f"Turn {_turn + 1}: {tc_name} called "
+                                f"{_repeat_streak}× with identical args; aborted"
+                            ),
+                            context_snapshot=_sig[:STEER_MAX_CHARS],
+                            model_name=model_name,
+                        )
+                    break
                 # 进度上报：当前正在执行的工具（忙碌回执的 `running: {tool}` 用）
                 _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool=tc_name)
                 
@@ -987,6 +1049,10 @@ async def agent_loop(
                     "tool_use_id": tc["id"],
                     "content": tool_output,
                 })
+
+            if _tool_loop_notice:
+                # 熔断：这一批工具不再执行，跳出主循环统一收尾
+                break
 
             if _tool_interrupted:
                 # 工具批次半途中断 → 跳出主循环，统一走下面的「中断出口」
@@ -1160,6 +1226,19 @@ async def agent_loop(
         # 正常收尾：模型给出了最终文本回复（只有这一条出口算「这一轮结束了」）
         _last_exit_reason = EXIT_COMPLETED
         return content
+
+    # ── 空转熔断出口 · Tool-loop breaker exit ─────────────────────────────
+    # 不给「最后一段文本」：那会让用户误以为这一轮正常结束。直接给停下来的理由
+    # 与可核对的事实（工具名 + 参数），让人能判断是工具坏了还是模型跑偏了。
+    if _tool_loop_notice:
+        _print_tool_summary(tool_counts)
+        _last_exit_reason = EXIT_TOOL_LOOP_REPEATED
+        print(
+            f"[loop] 🛑 exit=tool_loop_repeated at turn {_turn + 1} "
+            f"(streak={_repeat_streak})",
+            flush=True,
+        )
+        return _tool_loop_notice
 
     # ── 中断出口（显式 /stop）· Interrupt exit ────────────────────────────
     # 返回**部分结果**：模型最后留下的文本（没有则回退到最近一段非空输出）。

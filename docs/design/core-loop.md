@@ -111,3 +111,30 @@ python3 -m pytest tests/ -q
 - **校验的是结构完整性，不是语义正确性**：成对的调用也可能"调了但结果无意义"——语义质量靠审查与验收
 - **并行场景依赖上游正确写 id**：如果上游生成的 id 本身重复或缺失，校验会报"重复/孤儿"而非根因——排错时要结合原始会话记录
 - **回放扫描依赖历史数据保留**：会话记录被清理后，历史窗口随之消失
+
+## 十、工具消息回传与空转熔断
+
+两条不变量，缺一条就会「模型以为工具没调过，于是原样再调一次」。
+
+**① 工具调用与结果必须原样回传给模型**
+
+- **Anthropic 协议**：`assistant` 消息里带上 `tool_use` 块，`user` 消息里带上
+  `tool_result` 块，靠 `tool_use_id` 配对。
+- **OpenAI 协议**：`assistant.tool_calls`（`function.name` + `arguments` JSON 串）
+  + 独立的 `role="tool"` 消息（`tool_call_id`）。**不能拍平成文本** —— 拍平就等于
+  把这一轮工具调用和结果整段抹掉。
+- **thinking 块**：Anthropic 带思考时，`thinking` / `redacted_thinking` 必须
+  **原样**（含 `signature`）放在 `assistant` 消息最前面回传；OpenAI 方言**不回传**
+  `reasoning_content`（DeepSeek 等会 400）。
+
+现场（2026-11-23）：OpenAI 方言侧把块拍平成文本，`tool_use` / `tool_result` 全丢，
+模型每轮看到空的 assistant + 空的 user，同一个工具同样参数一路调到 `max_turns`
+（60 轮）才退出。
+
+**② 同一工具 + 同一参数连续 3 次 ⇒ 熔断**
+
+- 判据：`(工具名, 规范化的参数 JSON)` 连续相同，`TOOL_REPEAT_LIMIT = 3`
+- 第 3 次**不再执行**，直接以 `exit=tool_loop_repeated` 收尾，返回一句人能看懂
+  的说明（工具名 + 参数 + 可能原因），不再烧 token
+- 参数一变就重新计数 —— 分页、轮询、逐步重试都不受影响
+- 落 audit（`decision_type="tool_loop_breaker"`）：事后能查「是哪次 run 被熔断」
