@@ -255,13 +255,36 @@ _INBOUND_TYPES = (
 #      就等于提问方永远不知道自己问的问题被答了（吸收不了 = 信息黑洞）。
 #      判据 A 与 `_INBOUND_TYPES` **同集合**，这正是「不许静默丢弃」的自然表述。
 #  判据 B「是否要求回话」——要不要它再回一句？
-#    ⇒ 按类型另判：`answer`（对话已闭合）/ `chat`（不参与状态机）**不回话**。
+#    ⇒ 按类型**和发送方**另判：
+#       · `answer` —— 对话已闭合，**永远不回话**；
+#       · `chat`   —— 看**谁发的**：人发的 chat 是对话（要回话），
+#                     智能体发的 chat 是通知（不回话）。判据在
+#                     :func:`suppress_reply_for`，别处不许再写死类型名。
 #      送入智能体时随消息带 `suppress_reply=True`，由投递侧抑制回传。
 _CONTEXT_TYPES = _INBOUND_TYPES
 # 静默回话类型（进上下文，但不要求回话）· Context-only, no-reply-expected.
+# ⚠️ `chat` 是**条件**静默：只有智能体发的不回话，人发的要回话 —— 见 `suppress_reply_for`。
 _SILENT_TYPES = ("answer", "chat")
 # 要求回话的类型（= 原 `_AGENT_TYPES` 语义：触发智能体产出回复）
 _AGENT_TYPES = tuple(t for t in _CONTEXT_TYPES if t not in _SILENT_TYPES)
+
+
+def suppress_reply_for(msg_type: str, sender_kind: str) -> bool:
+    """这一条入站要不要**抑制回合末回传**（判据 B 的唯一出处）。
+
+    为什么 chat 要看发送方：同一个类型名在两种会话模式里语义相反 ——
+    人 ↔ 智能体的 `chat` 是**对话**（人在等回答），智能体 ↔ 智能体的 `chat`
+    是**通知**（FYI，没有人在等）。只看类型名会把人的问话一起静音
+    —— 嵌入窗/网页里表现就是「发出去了，永远没有回复」。
+
+    ``sender_kind`` 由牧笛推送时给出（``accounts.kind``）；缺失/未知 ⇒ 按
+    「不是人」处理，保持旧行为（旧服务端不推这个字段时语义不变）。
+    """
+    if msg_type == "answer":
+        return True
+    if msg_type == "chat":
+        return str(sender_kind or "").strip().lower() != "human"
+    return False
 # 携带 story_id 需继承的类型
 _STORY_CARRYING_TYPES = ("task", "request", "feedback", "reply", "deliver", "done")
 # 闭合类型：清掉本目标的 Story 绑定
@@ -1271,6 +1294,9 @@ class FluteAdapter(PlatformAdapter):
                 # `_CONTEXT_TYPES` / `_SILENT_TYPES`：answer/chat 照样进上下文，只是不回话。
                 msg_type = data.get("type", data.get("msg_type", "chat"))
                 self._last_inbound_type = msg_type
+                # 会话模式判据：同一个 `chat`，人发的是对话（要回话），
+                # 智能体发的是通知（不回话）—— 判据看**发送方 kind**。
+                sender_kind = str(data.get("sender_kind") or "").strip().lower()
 
                 # 📮 入站收据（docs/contracts/a2a-contract.md §四之二）：**先留痕，再决定路由** —— 未知类型、
                 # 已知类型（含进上下文但不回话的 answer/chat）与正常派发三类都有据可查，
@@ -1278,7 +1304,8 @@ class FluteAdapter(PlatformAdapter):
                 note_inbound_receipt(
                     self.agent_id, data, sender, msg_type,
                     routing=msg_type in _CONTEXT_TYPES,
-                    reply=msg_type in _AGENT_TYPES,
+                    reply=(msg_type in _CONTEXT_TYPES
+                           and not suppress_reply_for(msg_type, sender_kind)),
                 )
 
                 if msg_type not in _INBOUND_TYPES:
@@ -1401,7 +1428,8 @@ class FluteAdapter(PlatformAdapter):
 
                 # Dispatch to callbacks
                 inbound = await self.extract_message(data)
-                inbound.suppress_reply = msg_type in _SILENT_TYPES
+                # 判据 B 的唯一出处：chat 要看发送方（人 = 对话，智能体 = 通知）
+                inbound.suppress_reply = suppress_reply_for(msg_type, sender_kind)
                 for cb in self._callbacks:
                     try:
                         await cb(inbound)
