@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# 推送前红线检查 · pre-push gate
+#
+# 为什么放在 hook 里：红线脚本靠人记得手动跑，忘一次就漏一次。挂到 pre-push 之后
+# 「忘」不再是一条路径 —— 未推送提交里出现红线，push 直接失败。
+#
+# 安装（每个仓库一次）：git config core.hooksPath .githooks
+# 临时绕过：git push --no-verify（会绕过所有 hook，请只在明确知道后果时用）
+set -u
+
+root=$(git rev-parse --show-toplevel)
+check="$root/scripts/prepush-redline-check.sh"
+
+if [ ! -f "$check" ]; then
+    echo "[pre-push] 跳过：仓库里没有 scripts/prepush-redline-check.sh" >&2
+    exit 0
+fi
+
+exec bash "$check" "$root"
