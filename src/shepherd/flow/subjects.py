@@ -46,6 +46,7 @@ from typing import Any, Callable
 
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz
+from shepherd.flow import credentials as credential_store
 
 # ── 四级（顺序即判定顺序）──
 
@@ -93,6 +94,10 @@ class Credential:
     ``verified`` 由通信层断言（``key_hash`` 比对通过）。本模块**不重算**哈希：
     拿不到明文，任何「重算」都是假动作。``authz_epoch`` 是签发时的纪元，
     账号侧纪元更高 ⇒ 这把凭据已作废。
+
+    ``owner_uid`` 是这把令牌**登记的责任主体**（``agent_keys.owner_uid``，030 起）。
+    生产 ``flow.db`` 没有 ``accounts`` 表 ⇒ 这是归属的**唯一**可用载体；
+    空串 = 未登记，需要归属的判定一律 fail closed（``owner_unknown``），不猜。
     """
 
     uid: str
@@ -100,6 +105,7 @@ class Credential:
     device_label: str = ""
     authz_epoch: int = 0
     verified: bool = True
+    owner_uid: str = ""
 
     @property
     def normalized_uid(self) -> str:
@@ -109,6 +115,7 @@ class Credential:
         """对外形状：**不含**任何凭据材料（没有哈希、没有明文）。"""
         return {
             "uid": self.normalized_uid,
+            "owner_uid": str(self.owner_uid or "").strip(),
             "key_label": self.key_label,
             "device_label": self.device_label,
             "authz_epoch": int(self.authz_epoch or 0),
@@ -347,16 +354,20 @@ def resolve_owner(
     conn: sqlite3.Connection | None = None,
     account: Account | None = None,
     owner_resolver: Callable[[str], str] | None = None,
+    credential_owner_uid: str = "",
 ) -> str:
     """责任主体 uid（验收独立性判据）。**查不到就是空串**，不给默认值。
 
-    顺序：显式注入的 ``owner_resolver``（接口层可从牧笛库解析）→ 账号行的
-    ``owner_uid`` → ``agent_relations`` 的 owner 边 → 空串。
+    顺序：显式注入的 ``owner_resolver``（接口层可从牧笛库解析）→ **凭据行登记的
+    ``owner_uid``**（``agent_keys.owner_uid``，030 起）→ 账号行的 ``owner_uid`` →
+    ``agent_keys`` 按 uid 查（同一主体别的令牌登记过）→ ``agent_relations`` 的
+    owner 边 → 空串。
 
-    ⚠️ 已知缺口：内核 ``flow.db`` 与身份账本都**没有** ``owner_uid`` 列，
-    归属在牧笛侧（``accounts.owner_uid`` / ``agent_relations``）。批 3 的适配器
-    必须注入 ``owner_resolver``，否则独立验收会按 ``owner_unknown`` 全拒
-    （fail closed 是有意的：宁可不放，也不能把「同一个人」验成两个人）。
+    🔴 生产 ``flow.db`` **没有** ``accounts`` 表（归属原先只在牧笛侧），所以凭据行
+    是内核库里唯一可靠的归属载体：`python -m shepherd.flow.credentials mint
+    --owner-uid ...` 登记，认证时随 :class:`Credential` 传到判定处。
+    老令牌没登记归属 ⇒ 空串 ⇒ ``owner_unknown``（fail closed）；
+    **绝不**退化成「owner = uid」的 uid 级比较 —— 那会把一个人的两个分身验成两个人。
     """
     target = str(uid or "").strip()
     if not target:
@@ -368,12 +379,18 @@ def resolve_owner(
             return ""
         if resolved:
             return resolved
+    registered = str(credential_owner_uid or "").strip()
+    if registered:
+        return registered
     if account is not None and account.owner_uid:
         return account.owner_uid
     if conn is not None:
         account_row = _read_account(conn, target, "accounts")
         if account_row is not None and account_row.owner_uid:
             return account_row.owner_uid
+        key_owner = credential_store.owner_uid_for(conn, target)
+        if key_owner:
+            return key_owner
         return _owner_from_relations(conn, target)
     return ""
 
@@ -635,7 +652,11 @@ def _evaluate(
         )
 
     owner_uid = resolve_owner(
-        uid, conn=conn, account=acct, owner_resolver=owner_resolver
+        uid,
+        conn=conn,
+        account=acct,
+        owner_resolver=owner_resolver,
+        credential_owner_uid=credential.owner_uid if credential is not None else "",
     )
     subject_kwargs: dict[str, Any] = {
         "uid": uid,

@@ -212,6 +212,13 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 
 > 验收人 uid 不同于交付人 uid，**且** 两者 `owner_uid` 不同。
 
+归属从哪来（2026-11 适配）：内核 `flow.db` 没有 `accounts` 表，责任主体记在**凭据行**
+`agent_keys.owner_uid`（迁移 030）。铸令牌时 `mint --owner-uid` 登记；认证链
+（`api/auth.py::_row_to_facts` → `subjects.Credential.owner_uid` → `resolve_owner`）把它
+带到判定处。老令牌没登记归属 ⇒ 空串 ⇒ `owner_unknown`（fail closed），
+**不允许**退化成 uid 级比较；补登记用 `key rotate --key <旧> --owner-uid <主体>`。
+`python -m shepherd.api --check` 会把 owner 为空的 active 凭据列成 WARN（只列 uid）。
+
 副作用要说清：一个人加一个智能体的团队无法完成最终验收。同一 owner 下的结论只能标 `self_review`，不推进状态，只能作预检。
 
 ### 8.3 结论不可覆盖

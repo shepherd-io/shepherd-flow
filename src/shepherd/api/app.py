@@ -1186,13 +1186,19 @@ _SUBJECT_FORBIDDEN_CODES: frozenset[str] = frozenset(
 
 
 def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
-    """认证结果 ⇒ 命令服务要的凭据对象（已验签，**不重算哈希**）。"""
+    """认证结果 ⇒ 命令服务要的凭据对象（已验签，**不重算哈希**）。
+
+    ``owner_uid`` 必须原样带过去：它是验收独立性的判据来源（``agent_keys.owner_uid``，
+    由 ``api/auth.py::_row_to_facts`` 读出）—— 丢了它，授权链就只剩 uid，
+    建验收会以 ``owner_unknown`` 全拒。
+    """
     return flow_subjects.Credential(
         uid=who.uid,
         key_label=who.key_label,
         device_label=who.device_label,
         authz_epoch=who.authz_epoch,
         verified=True,
+        owner_uid=who.owner_uid,
     )
 
 

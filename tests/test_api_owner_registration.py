@@ -1,0 +1,506 @@
+"""owner 适配（030）· 验收独立性的归属来自 ``agent_keys.owner_uid``。
+
+生产故障（卡片背景）：``POST /v1/deliveries/{id}/acceptances`` 判 owner 级独立性，
+而生产 ``flow.db`` **没有 accounts 表**、``agent_keys`` 也没有归属列 ⇒ owner 永远解析不到
+⇒ 一律 403 ``owner_unknown``。
+
+本文件把**生产形态**造出来（没有 accounts 表，只有 identities + agent_keys），逐条验收：
+
+1. 令牌登记了 owner ⇒ 建验收 201（归属随凭据一路传到判定处）；
+2. 令牌没登记 owner ⇒ 403 ``owner_unknown``，消息说明「令牌未登记归属」，
+   且不泄露对方 uid；库里不落任何验收行（fail closed 不是「记一半」）；
+3. 同一 owner 的两个 uid 互相验收 ⇒ 仍 403 ``self_acceptance_denied``（没有降级成 uid 比较）；
+4. 不同 owner ⇒ 201；
+5. 生产库**副本**：老形态 ``agent_keys``（无 owner 列）+ 老行 ⇒ ``mint --owner-uid``
+   自愈补列、老行默认空串、新令牌可建验收；
+6. ``api --check`` 报告里有归属检查项，owner 为空列 uid、不打印哈希；
+7. CLI ``rotate`` = 铸新 + 吊销旧（归属继承），``revoke`` 幂等可辨。
+
+机器约束（卡片）：定向测试，``.venv/bin/python -m pytest``，不跑全量。
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from typing import Any
+
+import pytest
+from _api_world import AUDIENCE, CURSOR_SECRET, World
+
+from shepherd.api import auth as api_auth
+from shepherd.api import db as api_db
+from shepherd.api import errors as api_errors
+from shepherd.api.app import ApiApp, Config
+from shepherd.flow import authz
+from shepherd.flow import credentials
+
+PRJ = "prj-owner"
+STORY = "story-owner"
+PHASE = "phase-owner"
+TASK = "task-owner"
+
+UID_A = "uid-a"      # 交付人
+UID_A2 = "uid-a2"    # A 的分身：同 owner，用来验「自己验自己」
+UID_B = "uid-b"      # 独立验收人
+UID_C = "uid-c"      # 另一个独立验收人（不同 owner）
+OWNER_A = "human-h1"
+OWNER_B = "human-h2"
+OWNER_C = "human-h3"
+
+ARTIFACT = {"kind": "git_commit", "uri": "repo@deadbeef", "sha256": "a" * 64}
+
+#: 生产形态的旧 ``agent_keys``（025 的 DDL，**没有** owner_uid 列）。
+OLD_AGENT_KEYS_DDL = """
+CREATE TABLE agent_keys (
+  key_hash      TEXT PRIMARY KEY,
+  uid           TEXT NOT NULL,
+  label         TEXT NOT NULL DEFAULT '',
+  aud           TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active','revoked')),
+  authz_epoch   INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER,
+  revoked_at_ms INTEGER
+)
+"""
+
+
+# ── 造「生产形态」的库：没有 accounts / agent_relations，归属只可能在 agent_keys ──
+
+
+def _production_shaped(world: World) -> None:
+    """把 ``World`` 的库改成生产形态。
+
+    - 删掉 ``accounts`` / ``agent_relations``（生产 ``flow.db`` 里没有；契约测试才建）；
+    - 建 ``identities``（生产身份账本在 flow.db 侧看到的就是这张，且**没有 owner_uid 列**）。
+    """
+    conn = world.writer()
+    try:
+        conn.execute("DROP TABLE IF EXISTS accounts")
+        conn.execute("DROP TABLE IF EXISTS agent_relations")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS identities ("
+            " uid TEXT PRIMARY KEY,"
+            " kind TEXT NOT NULL DEFAULT 'agent',"
+            " handle TEXT NOT NULL DEFAULT '',"
+            " display_name TEXT NOT NULL DEFAULT '',"
+            " status TEXT NOT NULL DEFAULT 'active',"
+            " framework TEXT NOT NULL DEFAULT ''"
+            ")"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _mint(world: World, uid: str, owner: str, *, role: str, label: str = "") -> str:
+    """登记身份行 + 铸凭据（归属只写在凭据行上）+ 给项目角色。"""
+    conn = world.writer()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO identities (uid, kind, status) VALUES (?, 'agent', 'active')",
+            (uid,),
+        )
+        token = credentials.mint_key(
+            conn, uid, aud=AUDIENCE, label=label or uid, owner_uid=owner
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    world.add_member(uid, role, project_id=PRJ)
+    return token
+
+
+def _seed_project(world: World) -> None:
+    world.add_project(PRJ)
+    world.add_story(STORY, PRJ)
+    world.add_phase(PHASE, STORY)
+    world.add_task(TASK, phase_id=PHASE, story_id=STORY)
+
+
+def _call(app: Any, method: str, target: str, token: str, body: dict[str, Any] | None = None):
+    headers = {"Authorization": f"Bearer {token}"}
+    payload = b""
+    if body is not None:
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Idempotency-Key"] = "idem-" + uuid.uuid4().hex
+    return app.handle(method, target, headers, payload)
+
+
+def _deliver(app: Any, token: str) -> dict[str, Any]:
+    claimed = _call(app, "POST", f"/v1/tasks/{TASK}/claims", token, {"lease_seconds": 300})
+    assert claimed.status == 201, claimed.payload
+    delivered = _call(
+        app,
+        "POST",
+        f"/v1/tasks/{TASK}/deliveries",
+        token,
+        {"fence": claimed.payload["fence"], "artifacts": [dict(ARTIFACT)]},
+    )
+    assert delivered.status == 201, delivered.payload
+    return delivered.payload
+
+
+def _accept(app: Any, token: str, delivery_id: str, assignee_uid: str):
+    return _call(
+        app,
+        "POST",
+        f"/v1/deliveries/{delivery_id}/acceptances",
+        token,
+        {"assignee_uid": assignee_uid, "criteria_version": "v1"},
+    )
+
+
+def _count(world: World, sql: str, params: tuple[Any, ...] = ()) -> int:
+    conn = sqlite3.connect(world.db_path)
+    try:
+        return int(conn.execute(sql, params).fetchone()[0])
+    finally:
+        conn.close()
+
+
+def _owner_of(world: World, uid: str) -> str:
+    conn = sqlite3.connect(world.db_path)
+    try:
+        return authz.owner_uid_of(uid, conn=conn)
+    finally:
+        conn.close()
+
+
+@pytest.fixture()
+def world(tmp_path, monkeypatch):
+    """生产形态的 World：有 identities、没有 accounts，归属只在 agent_keys。"""
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
+    w = World(tmp_path)
+    _production_shaped(w)
+    _seed_project(w)
+    try:
+        yield w
+    finally:
+        w.close()
+
+
+# ── ① / ④ 有归属 ⇒ 201 ────────────────────────────────────────────────────
+
+
+def test_acceptance_succeeds_when_both_tokens_register_owner(world: World) -> None:
+    token_a = _mint(world, UID_A, OWNER_A, role="developer")
+    token_b = _mint(world, UID_B, OWNER_B, role="maintainer")
+    assert _owner_of(world, UID_A) == OWNER_A
+    assert _owner_of(world, UID_B) == OWNER_B
+
+    delivery = _deliver(world.app, token_a)
+    created = _accept(world.app, token_b, delivery["delivery_id"], UID_B)
+
+    assert created.status == 201, created.payload
+    assert created.payload["state"] == "open"
+    assert created.payload["assignee_uid"] == UID_B
+    # 归属确实来自凭据行（没有 accounts 表也能判）
+    row = sqlite3.connect(world.db_path).execute(
+        "SELECT uid, owner_uid, status FROM agent_keys ORDER BY uid"
+    ).fetchall()
+    assert (UID_A, OWNER_A, "active") in row
+    assert (UID_B, OWNER_B, "active") in row
+
+
+def test_different_owner_is_accepted(world: World) -> None:
+    """④ 不同 owner（第三方主体）⇒ 201（与 ① 同一判据，换一对主体避免同一条路径的自证）。"""
+    token_a = _mint(world, UID_A, OWNER_A, role="developer")
+    token_c = _mint(world, UID_C, OWNER_C, role="maintainer")
+    delivery = _deliver(world.app, token_a)
+
+    created = _accept(world.app, token_c, delivery["delivery_id"], UID_C)
+    assert created.status == 201, created.payload
+    assert created.payload["assignee_uid"] == UID_C
+
+
+# ── ② 无归属 ⇒ 403 owner_unknown（fail closed，不降级）────────────────────
+
+
+def test_token_without_owner_fails_closed_and_leaks_nobody(world: World) -> None:
+    token_a = _mint(world, UID_A, OWNER_A, role="developer")
+    token_b = _mint(world, UID_B, "", role="maintainer")  # 老令牌：没登记归属
+    assert _owner_of(world, UID_B) == ""
+
+    delivery = _deliver(world.app, token_a)
+    denied = _accept(world.app, token_b, delivery["delivery_id"], UID_B)
+
+    assert denied.status == 403, denied.payload
+    assert denied.payload["code"] == "owner_unknown"
+    # 消息说明「令牌未登记归属」，并给出补登记的办法
+    message = str(denied.payload.get("message") or "")
+    assert "owner" in message and "owner_uid" in message, message
+    # 🔴 不泄露他人信息：交付人 uid 不出现在信封里（details / message 都不许）
+    envelope = json.dumps(denied.payload, ensure_ascii=False)
+    assert UID_A not in envelope, envelope
+    assert denied.payload.get("details", {}) == {}, denied.payload
+    # fail closed：一行验收都没落
+    assert _count(world, "SELECT COUNT(*) FROM acceptance_tasks") == 0
+
+
+def test_missing_owner_never_degrades_to_uid_comparison(world: World) -> None:
+    """两个不同 uid、都缺归属 ⇒ 不能因为「uid 不同」就放行（严禁 uid 级降级）。"""
+    token_a = _mint(world, UID_A, "", role="developer")
+    token_b = _mint(world, UID_B, "", role="maintainer")
+
+    delivery = _deliver(world.app, token_a)
+    denied = _accept(world.app, token_b, delivery["delivery_id"], UID_B)
+
+    assert denied.status == 403, denied.payload
+    assert denied.payload["code"] == "owner_unknown"
+    assert denied.payload["code"] != "self_acceptance_denied"
+    assert _count(world, "SELECT COUNT(*) FROM acceptance_tasks") == 0
+
+
+# ── ③ 同 owner 的两个 uid 互相验收 ⇒ 仍拒 ────────────────────────────────
+
+
+def test_same_owner_two_uids_still_denied(world: World) -> None:
+    token_a = _mint(world, UID_A, OWNER_A, role="developer")
+    token_a2 = _mint(world, UID_A2, OWNER_A, role="maintainer")
+
+    delivery = _deliver(world.app, token_a)
+    denied = _accept(world.app, token_a2, delivery["delivery_id"], UID_A2)
+
+    assert denied.status == 403, denied.payload
+    assert denied.payload["code"] == "self_acceptance_denied"
+    assert _count(world, "SELECT COUNT(*) FROM acceptance_tasks") == 0
+
+
+# ── ⑤ 生产库副本：老表自愈 + mint 带 owner ⇒ 建验收成功 ──────────────────
+
+LEGACY_TOKEN = "shepk_legacy_without_owner"
+LEGACY_UID = "uid-legacy"
+
+
+def test_production_copy_self_heals_and_accepts(world: World, tmp_path, capsys) -> None:
+    """把库降成 025 形态（agent_keys 无 owner 列 + 一条老 active 行），再复制一份当生产副本。"""
+    conn = world.writer()
+    try:
+        conn.execute("DROP TABLE agent_keys")
+        conn.executescript(OLD_AGENT_KEYS_DDL)
+        conn.execute(
+            "INSERT INTO agent_keys (key_hash, uid, label, aud, status, authz_epoch,"
+            " created_at_ms) VALUES (?, ?, 'legacy', ?, 'active', 0, 1)",
+            (credentials.hash_api_key(LEGACY_TOKEN), LEGACY_UID, AUDIENCE),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO identities (uid, kind, status) VALUES (?, 'agent', 'active')",
+            (LEGACY_UID,),
+        )
+        for uid in (UID_A, UID_B):
+            conn.execute(
+                "INSERT OR REPLACE INTO identities (uid, kind, status)"
+                " VALUES (?, 'agent', 'active')",
+                (uid,),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    copy_path = str(tmp_path / "flow-prod-copy.db")
+    world.add_member(UID_A, "developer", project_id=PRJ)
+    world.add_member(UID_B, "maintainer", project_id=PRJ)
+    source = sqlite3.connect(world.db_path)
+    target = sqlite3.connect(copy_path)
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+
+    # CLI：给两个主体铸带归属的令牌（老库上自愈补列）
+    # 先确认「列还没补」时 --check 的同款报告会 WARN（不是静默放过）
+    pre_conn, pre_readonly = api_db.connect_readonly(copy_path)
+    try:
+        pre_report = api_db.readiness(pre_conn, strict_readonly=pre_readonly)
+    finally:
+        api_db.close_quietly(pre_conn)
+    assert pre_report["agent_key_owner"]["column_present"] is False
+    assert pre_report["agent_key_owner"]["missing_owner_uids"] == [LEGACY_UID]
+    assert any("column_missing" in item for item in pre_report["warnings"])
+
+    for uid, owner, label in ((UID_A, OWNER_A, "a"), (UID_B, OWNER_B, "b")):
+        code = credentials.main(
+            [
+                "mint",
+                "--db",
+                copy_path,
+                "--uid",
+                uid,
+                "--owner-uid",
+                owner,
+                "--aud",
+                AUDIENCE,
+                "--label",
+                label,
+            ]
+        )
+        assert code == 0
+    printed = capsys.readouterr().out.strip().splitlines()
+    token_a, token_b = printed[-2], printed[-1]
+    assert token_a.startswith(credentials.API_KEY_PREFIX)
+
+    copy_conn = sqlite3.connect(copy_path)
+    copy_conn.row_factory = sqlite3.Row
+    try:
+        columns = {row[1] for row in copy_conn.execute("PRAGMA table_info(agent_keys)")}
+        assert "owner_uid" in columns
+        legacy = copy_conn.execute(
+            "SELECT owner_uid, status FROM agent_keys WHERE uid = ?", (LEGACY_UID,)
+        ).fetchone()
+        assert dict(legacy) == {"owner_uid": "", "status": "active"}  # 老行如实空串
+        # 老令牌没有归属 ⇒ 仍然不可用（绝不给默认值）
+        assert credentials.owner_uid_for(copy_conn, LEGACY_UID) == ""
+        # 新令牌的归属落库
+        assert credentials.owner_uid_for(copy_conn, UID_A) == OWNER_A
+    finally:
+        copy_conn.close()
+
+    app = ApiApp(
+        Config(
+            db_path=copy_path,
+            audience=AUDIENCE,
+            cursor_secret=CURSOR_SECRET,
+            audit_path=str(tmp_path / "copy-audit.db"),
+        )
+    )
+    delivery = _deliver(app, token_a)
+    created = _accept(app, token_b, delivery["delivery_id"], UID_B)
+    assert created.status == 201, created.payload
+
+    # 老令牌仍然过不了认证之后的归属判定（owner_uid 空 ⇒ owner_unknown）
+    copy_conn = sqlite3.connect(copy_path)
+    try:
+        assert authz.owner_uid_of(LEGACY_UID, conn=copy_conn) == ""
+    finally:
+        copy_conn.close()
+
+
+# ── ⑥ api --check / readiness：WARN 并列出 uid，不打印哈希 ────────────────
+
+
+def test_readiness_warns_about_keys_without_owner(world: World) -> None:
+    _mint(world, UID_A, OWNER_A, role="developer")
+    _mint(world, UID_B, "", role="maintainer")
+
+    conn, readonly = api_db.connect_readonly(world.db_path)
+    try:
+        report = api_db.readiness(conn, strict_readonly=readonly)
+    finally:
+        api_db.close_quietly(conn)
+
+    assert report["agent_key_owner"]["checked"] is True
+    assert report["agent_key_owner"]["column_present"] is True
+    assert report["agent_key_owner"]["missing_owner_uids"] == [UID_B]
+    joined = " ".join(report["warnings"])
+    assert "agent_keys_owner_missing" in joined and UID_B in joined
+    assert UID_A not in joined
+    # 只是 WARN：就绪结论不受影响
+    assert report["ready"] is True
+
+    # ``python -m shepherd.api --check`` 走同一份报告
+    from shepherd.api.__main__ import _readiness
+
+    cli_report = _readiness(Config(db_path=world.db_path, audience=AUDIENCE))
+    assert cli_report["agent_key_owner"]["missing_owner_uids"] == [UID_B]
+    assert any("agent_keys_owner_missing" in item for item in cli_report["warnings"])
+
+
+# ── ⑦ CLI rotate / revoke：轮换 = 铸新 + 吊销旧（归属继承）────────────────
+
+
+def test_rotate_mints_new_revokes_old_and_keeps_owner(world: World, capsys) -> None:
+    conn = world.writer()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO identities (uid, kind, status) VALUES (?, 'agent', 'active')",
+            (UID_A,),
+        )
+        old = credentials.mint_key(
+            conn,
+            UID_A,
+            aud=AUDIENCE,
+            label="box-1",
+            owner_uid=OWNER_A,
+            ttl_seconds=3600,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    code = credentials.main(["rotate", "--db", world.db_path, "--key", old])
+    assert code == 0
+    fresh = capsys.readouterr().out.strip().splitlines()[-1]
+    assert fresh.startswith(credentials.API_KEY_PREFIX) and fresh != old
+
+    conn = world.writer()
+    try:
+        old_row = conn.execute(
+            "SELECT status, revoked_at_ms FROM agent_keys WHERE key_hash = ?",
+            (credentials.hash_api_key(old),),
+        ).fetchone()
+        assert old_row["status"] == "revoked" and old_row["revoked_at_ms"]
+        new_row = conn.execute(
+            "SELECT uid, owner_uid, label, status, expires_at_ms FROM agent_keys"
+            " WHERE key_hash = ?",
+            (credentials.hash_api_key(fresh),),
+        ).fetchone()
+        assert new_row["uid"] == UID_A
+        assert new_row["owner_uid"] == OWNER_A  # 归属继承，不因轮换丢失
+        assert new_row["label"] == "box-1"
+        assert new_row["status"] == "active"
+        assert new_row["expires_at_ms"] is not None  # 有效期继承（不会变成不过期）
+
+        # 新令牌可认证并带出归属；旧令牌 key_revoked（1 级就拒，连账号都不用查）
+        credential = api_auth.resolve_credential(conn, fresh, audience=AUDIENCE)
+        assert credential.owner_uid == OWNER_A
+        with pytest.raises(api_errors.ApiError) as excinfo:
+            api_auth.resolve_credential(conn, old, audience=AUDIENCE)
+        assert excinfo.value.code == "unauthorized"
+        assert excinfo.value.details.get("reason") == "key_revoked"
+    finally:
+        conn.close()
+
+    # 已吊销的旧令牌不能再轮换；revoke 幂等给出可辨输出
+    assert credentials.main(["rotate", "--db", world.db_path, "--key", old]) == 1
+    capsys.readouterr()
+    assert credentials.main(["revoke", "--db", world.db_path, "--key", fresh]) == 0
+    assert "revoked" in capsys.readouterr().out
+    assert credentials.main(["revoke", "--db", world.db_path, "--key", fresh]) == 1
+    assert "not_found" in capsys.readouterr().out
+
+    # list 不打印哈希，但要看得见归属
+    assert credentials.main(["list", "--db", world.db_path, "--uid", UID_A]) == 0
+    listing = json.loads(capsys.readouterr().out)
+    assert listing and all(row["owner_uid"] == OWNER_A for row in listing)
+    assert all("key_hash" not in row for row in listing)
+
+
+def test_rotate_refuses_expired_key(world: World, capsys) -> None:
+    conn = world.writer()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO identities (uid, kind, status) VALUES (?, 'agent', 'active')",
+            (UID_A,),
+        )
+        expired = credentials.mint_key(
+            conn,
+            UID_A,
+            aud=AUDIENCE,
+            owner_uid=OWNER_A,
+            ttl_seconds=60,
+            now_ms=1_700_000_000_000,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert credentials.main(["rotate", "--db", world.db_path, "--key", expired]) == 1
+    assert "过期" in capsys.readouterr().err
+    # 旧令牌原样保留（没被吊销、也没铸出新的）
+    assert _count(world, "SELECT COUNT(*) FROM agent_keys") == 1

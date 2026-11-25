@@ -294,7 +294,8 @@ def test_owner_unknown_stays_empty_string(env):
 
 def test_credential_to_dict_has_no_secret_material():
     payload = _cred("agent-a", device_label="box-1").to_dict()
-    assert set(payload) == {"uid", "key_label", "device_label", "authz_epoch"}
+    # 030 起多一个 identity 事实 owner_uid（责任主体）；仍然不许出现凭据材料。
+    assert set(payload) == {"uid", "owner_uid", "key_label", "device_label", "authz_epoch"}
     assert "key" not in payload and "hash" not in payload
 
 

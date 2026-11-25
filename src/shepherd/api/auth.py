@@ -111,6 +111,7 @@ def _row_to_facts(row: sqlite3.Row) -> dict[str, Any]:
 
     return {
         "uid": text("uid"),
+        "owner_uid": text("owner_uid"),
         "label": text("label"),
         "aud": text("aud"),
         "status": text("status") or credential_store.STATUS_ACTIVE,
@@ -158,6 +159,7 @@ def resolve_credential(
         device_label=facts["label"],
         authz_epoch=int(facts["authz_epoch"]),
         verified=True,
+        owner_uid=facts["owner_uid"],
     )
 
 

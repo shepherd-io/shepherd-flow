@@ -94,6 +94,7 @@ agent_keys(
   uid        TEXT NOT NULL,
   key_hash   TEXT NOT NULL,                -- 只存哈希
   label      TEXT,
+  owner_uid  TEXT NOT NULL DEFAULT '',     -- 责任主体（验收独立性判据；030 起）
   created_at TEXT NOT NULL
 )
 

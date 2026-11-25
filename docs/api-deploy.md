@@ -310,13 +310,24 @@ sudo -u shepherd sqlite3 -readonly /var/lib/shepherd/data/identity.db \
 ```
 
 ```bash
+# CLI（一条命令，明文只输出一次；owner-uid 是验收独立性判据的责任主体）
+sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.flow.credentials mint \
+  --db /var/lib/shepherd/data/flow.db --uid "<uid>" --owner-uid "<责任主体uid>" \
+  --aud shepherd-kernel-api --label curl-once
+
+# 或 Python（同一套函数）
 sudo -u shepherd /opt/shepherd-flow/.venv/bin/python - <<'PY'
 from shepherd.flow import credentials
 conn = credentials.connect_for_write("/var/lib/shepherd/data/flow.db")
-print(credentials.mint_key(conn, uid="<uid>", aud="shepherd-kernel-api", label="curl-once"))
+print(credentials.mint_key(conn, uid="<uid>", owner_uid="<责任主体uid>",
+                           aud="shepherd-kernel-api", label="curl-once"))
 conn.commit(); conn.close()
 PY
 ```
+
+🔴 **`owner_uid` 必给**：生产 `flow.db` 没有 `accounts` 表，责任主体只记在凭据行上。
+不给的话令牌能过认证，但建验收 / 落结论会 `403 owner_unknown`（
+`python -m shepherd.api --check` 的 `warnings` 会点名这些 uid）。
 
 **认证的三级判定会查账号**（`identities` → `accounts` → 内核身份账本）。三处都查不到
 ⇒ `unauthorized`（fail closed，理由 `账号不在账上`）；查到了但 `status` 不是 active

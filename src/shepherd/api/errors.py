@@ -176,7 +176,7 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_DELIVERY_NOT_FOUND: "delivery not found",
     CODE_ACCEPTANCE_NOT_FOUND: "acceptance not found",
     CODE_SELF_ACCEPTANCE_DENIED: "acceptance must be independent of the submitter",
-    CODE_OWNER_UNKNOWN: "owner of submitter or acceptor is unknown",
+    CODE_OWNER_UNKNOWN: "credential has no registered owner (owner_uid); mint the key with --owner-uid",
     CODE_ACCEPTANCE_CLOSED: "this acceptance is already decided or superseded",
     CODE_OPERATION_NOT_FOUND: "no completed operation for this key",
 }

@@ -159,6 +159,71 @@ def applied_versions(conn: sqlite3.Connection | None) -> set[int] | None:
     return applied
 
 
+def agent_key_owner_report(conn: sqlite3.Connection | None) -> dict[str, Any]:
+    """``agent_keys`` 的归属体检（**只读**，不打印哈希）。
+
+    为什么放在就绪报告里：生产 ``flow.db`` 没有 ``accounts`` 表，责任主体只记在
+    凭据行（``agent_keys.owner_uid``，030 起）。owner 为空的 active 行**仍然能认证**，
+    但需要归属的判定（验收独立性）会按 ``owner_unknown`` fail closed —— 这是
+    「服务能起但业务走不通」的形态，必须让人在启动前看得见，所以是 WARN。
+
+    Returns:
+        ``{"checked", "column_present", "active_keys", "missing_owner_uids", "error"}``。
+        表不存在 ⇒ ``checked=False``（没有凭据面，不是归属缺口）。
+    """
+    report: dict[str, Any] = {
+        "checked": False,
+        "column_present": False,
+        "active_keys": 0,
+        "missing_owner_uids": [],
+        "error": "",
+    }
+    if conn is None or not guard.has_table(conn, "agent_keys"):
+        return report
+    report["checked"] = True
+    report["column_present"] = "owner_uid" in guard.table_columns(conn, "agent_keys")
+    try:
+        report["active_keys"] = int(
+            conn.execute("SELECT COUNT(*) FROM agent_keys WHERE status = 'active'").fetchone()[0]
+        )
+        if report["column_present"]:
+            rows = conn.execute(
+                "SELECT DISTINCT uid FROM agent_keys"
+                " WHERE status = 'active' AND (owner_uid IS NULL OR owner_uid = '')"
+                " ORDER BY uid"
+            ).fetchall()
+        else:
+            # 列还没补（老库 + 没跑过 ensure_schema）⇒ 所有 active 行都「归属不可得」。
+            rows = conn.execute(
+                "SELECT DISTINCT uid FROM agent_keys WHERE status = 'active' ORDER BY uid"
+            ).fetchall()
+    except sqlite3.Error as exc:  # 脏表不打断就绪探针，如实报错误
+        report["error"] = str(exc)
+        return report
+    report["missing_owner_uids"] = [str(row[0] or "") for row in rows if str(row[0] or "")]
+    return report
+
+
+def _owner_warnings(owner_report: dict[str, Any]) -> list[str]:
+    """归属体检 ⇒ WARN 文案（不出现哈希；uid 本来就是运维要看的东西）。"""
+    if not owner_report.get("checked"):
+        return []
+    warnings: list[str] = []
+    if not owner_report.get("column_present"):
+        warnings.append(
+            "agent_keys_owner_column_missing: 该列还没补（跑 ensure_schema / 迁移 030）"
+        )
+    uids = list(owner_report.get("missing_owner_uids") or [])
+    if uids:
+        warnings.append(
+            "agent_keys_owner_missing: "
+            f"{len(uids)} 个 active 凭据的 owner_uid 为空（验收会 403 owner_unknown）："
+            + ", ".join(uids)
+            + "  ⇒ 用 `key mint/rotate --owner-uid` 补登记"
+        )
+    return warnings
+
+
 def readiness(
     conn: sqlite3.Connection | None,
     *,
@@ -169,6 +234,10 @@ def readiness(
 
     账本表不存在时按**读面**判定（仓储内 ``ensure_schema()`` 路径从不写账本，
     拿账本缺失当不健康会给出假阴性），但响应里 ``basis`` 必须写明是 ``surface``。
+
+    另附**归属体检**（``agent_key_owner`` + ``warnings``）：``agent_keys`` 里 owner 为空的
+    active 行**不影响就绪**（认证照旧），但会让验收独立性按 ``owner_unknown`` 全拒 ——
+    所以它是 WARN，不是 FAIL；只列 uid，**不打印哈希**。
     """
     report: dict[str, Any] = {
         "database": bool(conn is not None),
@@ -176,7 +245,10 @@ def readiness(
         "basis": "ledger",
         "missing": [],
         "missing_migrations": [],
+        "agent_key_owner": agent_key_owner_report(conn),
+        "warnings": [],
     }
+    report["warnings"] = _owner_warnings(report["agent_key_owner"])
     missing = missing_surface(conn)
     report["missing"] = missing
     if conn is None:
@@ -201,6 +273,7 @@ __all__ = [
     "LEDGER_TABLE",
     "REQUIRED_COLUMNS",
     "REQUIRED_TABLES",
+    "agent_key_owner_report",
     "applied_versions",
     "close_quietly",
     "connect_readonly",

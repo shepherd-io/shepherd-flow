@@ -348,6 +348,8 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 026（deleted_at_ms 可空 —— 与迁移逐列一致；非空 = 已软删）
     ("flow_stories", "deleted_at_ms", "INTEGER"),
     ("flow_stories", "archived_override_reason", "TEXT NOT NULL DEFAULT ''"),
+    # 030（归属适配：验收独立性判据的责任主体；存量行默认空串 = 未登记，fail closed）
+    ("agent_keys", "owner_uid", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 本版本**运行时必需**的列（由 :data:`_RUNTIME_COLUMN_DDL` 派生，不另写一份）。
@@ -1340,6 +1342,7 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           key_hash      TEXT PRIMARY KEY,
           uid           TEXT NOT NULL,
           label         TEXT NOT NULL DEFAULT '',
+          owner_uid     TEXT NOT NULL DEFAULT '',
           aud           TEXT NOT NULL,
           status        TEXT NOT NULL DEFAULT 'active'
                         CHECK (status IN ('active','revoked')),

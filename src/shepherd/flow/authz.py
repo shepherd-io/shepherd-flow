@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import credentials as credential_store
 
 # ── 角色 ──
 
@@ -284,17 +285,26 @@ def may(
 
 
 def owner_uid_of(uid: str, *, conn: sqlite3.Connection | None = None) -> str:
-    """责任主体 uid；``accounts.owner_uid`` 查不到 ⇒ **空串**（不取自身做默认值）。
+    """责任主体 uid；查不到 ⇒ **空串**（不取自身做默认值）。
 
-    只做一件事：把 ``accounts.owner_uid`` 读出来（指向人类账号，向上没有 owner，
-    因此只收敛一层）。**不给默认值** —— 空串就是「归属不可得」，调用方必须自己
-    fail closed（:func:`acceptance_independence` 的严格路径即如此）。
+    取数优先级（两条证据链，都是只读）：
+
+    1. ``accounts.owner_uid`` —— 显式账号归属（牧笛侧身份账本，若可见）；
+    2. ``agent_keys.owner_uid`` —— **凭据登记归属**（030 起；生产 ``flow.db``
+       没有 ``accounts`` 表，这是唯一可用的那一份）。
+
+    **不给默认值** —— 空串就是「归属不可得」，调用方必须自己 fail closed
+    （:func:`acceptance_independence` 的严格路径即如此）。老令牌没登记归属 ⇒ 空串，
+    绝不退化成 uid 级比较。
     """
     if not uid:
         return ""
     conn, owned = _conn_or_none(conn)
     try:
-        return _owner_uid(conn, str(uid)) or ""
+        account_owner = _owner_uid(conn, str(uid)) or ""
+        if account_owner:
+            return account_owner
+        return credential_store.owner_uid_for(conn, str(uid))
     finally:
         if owned:
             guard.close_quietly(conn)

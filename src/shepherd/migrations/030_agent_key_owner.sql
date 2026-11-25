@@ -1,0 +1,30 @@
+-- 归属适配 · agent_keys 增加 owner_uid（验收独立性判据的责任主体）· 迁移编号 030
+--
+-- 对应设计：docs/design/api-and-state-integrity.md §8.2（独立验收按 owner 级判定）
+--           docs/design/account-identity.md §五（凭据 = agent_keys 一行：uid + key_hash + label）
+-- 对应代码：src/shepherd/flow/credentials.py（mint / rotate / owner_uid_for）
+--           src/shepherd/api/auth.py::_row_to_facts（凭据行 → 主体事实）
+--
+-- requires-table: agent_keys
+--
+-- 为什么需要：`POST /v1/deliveries/{id}/acceptances` 判「验收人与交付人是否同一个人」，
+-- 判的是责任主体（owner_uid）而不是 uid —— 一个人可以有两把令牌、两个 uid。
+-- 归属原来只存在于牧笛侧 accounts.owner_uid / agent_relations，而生产 flow.db
+-- 没有 accounts 表 ⇒ owner 永远解析不到 ⇒ 建验收一律 403 owner_unknown。
+-- 令牌是内核库里唯一由运维显式登记的凭据行，把责任主体记在这一行上，
+-- 认证链（凭据 → 主体）就能把 owner 一路带下去。
+--
+-- 🔴 存量行不回填：老令牌没有「归属」这个事实，ADD COLUMN 的默认空串就是如实取值。
+--    空串 ⇒ 需要归属的判定 fail closed（owner_unknown 403），**不允许**退化成
+--    uid 级比较（那等于把「同一个人」验成两个人）。补归属用：
+--        python -m shepherd.flow.credentials rotate --key <旧令牌> --owner-uid <责任主体>
+--    或重新 mint 一把带 --owner-uid 的令牌并吊销旧的。
+--
+-- 幂等性：ALTER TABLE ... ADD COLUMN 由 MigrationRunner 做存在性预检（重跑跳过）。
+-- 🔴 运行时由 ensure_schema 自愈：生产 flow.db **不跑** MigrationRunner，本文件是
+--    可审阅的契约与 repair 基线；同一列在
+--    src/shepherd/flow/db.py::_RUNTIME_COLUMN_DDL 与 CREATE TABLE agent_keys 里各有一份
+--    （**改一处要改三处**：这里、flow/db.py 的 CREATE、_RUNTIME_COLUMN_DDL）。
+--    credentials.ensure_schema() 另有一份写侧兜底（老库上直接 CLI 铸令牌也能成）。
+
+ALTER TABLE agent_keys ADD COLUMN owner_uid TEXT NOT NULL DEFAULT '';

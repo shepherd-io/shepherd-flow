@@ -2233,6 +2233,18 @@ def _open_acceptance(
         conn, delivery, acceptor_uid, acceptor_owner
     )
     if not independence.allowed:
+        if independence.code == CODE_OWNER_UNKNOWN:
+            # 归属没登记：**说明怎么补**，但不把对方 uid / 令牌材料写进信封 ——
+            # 「谁缺归属」是运维事实，走审计与日志，不向调用方泄露他人身份。
+            return (
+                _fail(
+                    CODE_OWNER_UNKNOWN,
+                    "令牌未登记归属（owner_uid 不可得）：请先用 `key mint --owner-uid` "
+                    "登记交付人与验收人的责任主体",
+                ),
+                "",
+                [],
+            )
         return (
             _fail(
                 independence.code or CODE_SELF_ACCEPTANCE_DENIED,
