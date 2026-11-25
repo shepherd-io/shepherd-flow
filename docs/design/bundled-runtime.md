@@ -127,6 +127,10 @@ $SHEPHERD_HOME/
 ## 九、构建与发布
 
 - 发布流程一次性构建 bundle，随 release 上传；安装器 pin 表记录 bundle 的 sha256
+- **发布是一个动作，不是一句「随 release 上传」**：`build.sh --publish --publish-dir <站点 dist 目录>` 会构建 → 落盘 → 线上验收，漏发会被验收直接拦住（退出码 25）
+- 站点路径按实例注入（`--publish-dir` 或 `SHEPHERD_PUBLISH_DIR`），仓库不写死绝对路径；站点基址用 `SHEPHERD_PUBLISH_URL_BASE` 覆盖（默认 `https://shepherd-flow.io`）
+- 发布后三个入口必须同时 200：`/install.sh`、`/flute/install.sh`、`/dist/<bundle>`。引导文件校验首行 shebang（防被反代或错误页顶替），bundle 校验体积 + 边车摘要；`--verify-full` 会整包下载复核 sha256
+- 只补发布已有产物：`--publish-only`；只做线上验收：`--verify-publish`（可挂 CI 或定时巡检）
 - 构建在 CI 完成：下载上游产物 → 校验 sha256 → 预热 uv cache → 生成 `facts.json` / `manifest.json`
 - 跨平台：先只做 `linux-x64`；`darwin-arm64` / `win32-x64` 各自一份 bundle，`facts.json` 结构不变
 - 版本升级 = 改 pin（Python 或 uv）+ 重建 bundle + 复跑全部验收，不手工改 store

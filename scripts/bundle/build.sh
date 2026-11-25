@@ -23,6 +23,15 @@
 #   bash scripts/bundle/build.sh --lock-only     # 只重生成 requirements.lock.txt
 #   bash scripts/bundle/build.sh --out dist --work .bundle-cache
 #   bash scripts/bundle/build.sh --pin           # 构建后把摘要写进 scripts/bundle/bundle.sha256
+#   bash scripts/bundle/build.sh --publish --publish-dir <站点 dist 目录>
+#                                                # 构建 → 发布 → 线上验收（引导地址 + bundle）
+#   bash scripts/bundle/build.sh --publish-only --publish-dir <站点 dist 目录>
+#                                                # 不重建，只补发布已有产物 + 线上验收
+#   bash scripts/bundle/build.sh --verify-publish # 只做线上验收（不构建、不发布）
+#
+# 发布相关环境变量（避免把实例路径写进仓库）：
+#   SHEPHERD_PUBLISH_DIR       站点上 dist/ 的绝对路径（等价 --publish-dir）
+#   SHEPHERD_PUBLISH_URL_BASE  线上站点基址（默认 https://shepherd-flow.io）
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,20 +43,38 @@ PIN_FILE="$SCRIPT_DIR/bundle.sha256"
 
 OUT_DIR="$REPO_ROOT/dist"
 WORK_DIR="$REPO_ROOT/.bundle-cache"
-MODE="build"          # build | drift | lock
+MODE="build"          # build | drift | lock | publish | verify
 DO_PIN=0
+DO_PUBLISH=0
+VERIFY_FULL=0
+PUBLISH_DIR="${SHEPHERD_PUBLISH_DIR:-}"
+PUBLISH_URL_BASE="${SHEPHERD_PUBLISH_URL_BASE:-https://shepherd-flow.io}"
+BUNDLE_NAME=""
+BUNDLE_SHA=""
+BUNDLE_BYTES=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --out)          OUT_DIR="${2:-}"; shift 2 ;;
-    --work)         WORK_DIR="${2:-}"; shift 2 ;;
-    --check-drift)  MODE="drift"; shift ;;
-    --lock-only)    MODE="lock"; shift ;;
-    --pin)          DO_PIN=1; shift ;;
-    -h|--help)      sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --out)           OUT_DIR="${2:-}"; shift 2 ;;
+    --work)          WORK_DIR="${2:-}"; shift 2 ;;
+    --check-drift)   MODE="drift"; shift ;;
+    --lock-only)     MODE="lock"; shift ;;
+    --pin)           DO_PIN=1; shift ;;
+    --publish)       DO_PUBLISH=1; shift ;;
+    --publish-only)  MODE="publish"; shift ;;
+    --publish-dir)   PUBLISH_DIR="${2:-}"; DO_PUBLISH=1; shift 2 ;;
+    --publish-url)   PUBLISH_URL_BASE="${2:-}"; shift 2 ;;
+    --verify-publish) MODE="verify"; shift ;;
+    --verify-full)   VERIFY_FULL=1; shift ;;
+    -h|--help)       sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
   esac
 done
+
+# 互斥：漂移检查 / 锁定清单不产出 bundle，不能顺带发布
+if [ "$MODE" = "drift" ] || [ "$MODE" = "lock" ]; then
+  [ "$DO_PUBLISH" -eq 0 ] || { printf '⛔ --publish 不能与 --check-drift / --lock-only 同用\n' >&2; exit 2; }
+fi
 
 die() { printf '⛔ %s\n' "$1" >&2; exit "${2:-1}"; }
 say() { printf '%s\n' "$*"; }
@@ -305,14 +332,185 @@ PY
 
 dir_bytes() { du -sb "$1" 2>/dev/null | cut -f1; }
 
+# ── 发布（产物 → 站点 dist/）──────────────────────────────────────────────
+# 防复发：发布不是「记得手动 cp」的动作，而是构建流水线的一部分。
+# 站点路径按实例配置（--publish-dir / SHEPHERD_PUBLISH_DIR），仓库不写死绝对路径。
+publish_artifact() {
+  [ -n "$PUBLISH_DIR" ] || die "发布需要目标目录：--publish-dir <dir> 或 SHEPHERD_PUBLISH_DIR=<dir>" 2
+  local src="$OUT_DIR/$BUNDLE_NAME"
+  [ -f "$src" ] || die "产物不存在：$src（先构建；若用了 --out，请指向同一目录）" 1
+
+  local sha="" bytes=""
+  sha="$(sha256sum "$src" | cut -d' ' -f1)"
+  bytes="$(stat -c %s "$src")"
+
+  # 产物与 pin 必须是一对：否则安装器会在摘要闸门拒绝，此时不该先发上去
+  if [ -f "$PIN_FILE" ]; then
+    local pin=""
+    pin="$(awk 'NF { print $1; exit }' "$PIN_FILE")"
+    [ "$pin" = "$sha" ] || die "产物与 pin 不一致：产物 $sha ≠ pin $pin（先 --pin 或换产物）" 1
+  fi
+
+  mkdir -p "$PUBLISH_DIR"
+  local dst="$PUBLISH_DIR/$BUNDLE_NAME"
+  local tmp="$dst.part.$$"
+  cp -f "$src" "$tmp"
+  local got=""
+  got="$(sha256sum "$tmp" | cut -d' ' -f1)"
+  if [ "$got" != "$sha" ]; then
+    rm -f "$tmp"
+    die "发布副本摘要不符：$got ≠ $sha（已拒绝落盘）" 1
+  fi
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$dst"
+
+  # 边车摘要与产物同批写入（临时文件 + 原子替换，避免读到半个文件）
+  printf '%s  %s\n' "$sha" "$BUNDLE_NAME" >"$dst.sha256.part.$$"
+  chmod 644 "$dst.sha256.part.$$"
+  mv -f "$dst.sha256.part.$$" "$dst.sha256"
+
+  BUNDLE_SHA="$sha"
+  BUNDLE_BYTES="$bytes"
+  say ""
+  say "✓ 已发布：$dst"
+  say "  sha256：$sha"
+}
+
+# ── 线上验收（发布地址真能下载才算发完）────────────────────────────────────
+# 覆盖三个入口：牧羊人引导 / 牧笛引导 / bundle 本体。只看 200 不够：
+#   - 引导文件校验首行 shebang（防被反代或错误页顶替）
+#   - bundle 校验体积 + 边车摘要（防旧文件、截断、发错版本）
+http_code() {  # <url>
+  local c=""
+  c="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -I "$1" 2>/dev/null || true)"
+  printf '%s' "${c:-000}"
+}
+
+http_length() {  # <url> -> Content-Length（取不到则为空）
+  curl -sS -I --max-time 20 "$1" 2>/dev/null \
+    | awk 'BEGIN { IGNORECASE=1 } /^content-length:/ { gsub("\r", "", $2); print $2; exit }'
+}
+
+verify_publish() {
+  command -v curl >/dev/null 2>&1 || die "线上验收需要 curl" 1
+  local base="${PUBLISH_URL_BASE%/}"
+  local url_boot="$base/install.sh"
+  local url_flute="$base/flute/install.sh"
+  local url_bundle="$base/dist/$BUNDLE_NAME"
+  local url_sidecar="$url_bundle.sha256"
+  local rc=0
+
+  # 期望摘要：本次发布值 → 本地产物 → pin
+  local local_file="$OUT_DIR/$BUNDLE_NAME"
+  local want_sha="${BUNDLE_SHA:-}" want_bytes="${BUNDLE_BYTES:-}"
+  if [ -z "$want_sha" ] && [ -f "$local_file" ]; then
+    want_sha="$(sha256sum "$local_file" | cut -d' ' -f1)"
+    want_bytes="$(stat -c %s "$local_file")"
+  fi
+  if [ -z "$want_sha" ] && [ -f "$PIN_FILE" ]; then
+    want_sha="$(awk 'NF { print $1; exit }' "$PIN_FILE")"
+  fi
+  [ -n "$want_sha" ] || die "验收缺少期望摘要：本地既无 $local_file 也没有 $PIN_FILE" 1
+
+  say ""
+  say "── 线上验收：$base"
+  say "   产物：$BUNDLE_NAME"
+
+  # ① 两个引导文件
+  local u code body
+  for u in "$url_boot" "$url_flute"; do
+    code="$(http_code "$u")"
+    body="$(curl -sS --max-time 20 "$u" 2>/dev/null | head -c 64 || true)"
+    if [ "$code" != "200" ]; then
+      say "   ✗ $u → HTTP $code"
+      rc=1
+    elif ! printf '%s' "$body" | grep -q '^#!/usr/bin/env bash'; then
+      say "   ✗ $u → 200 但内容不是 bash 引导脚本（错误页 / 反代遮蔽？）"
+      rc=1
+    else
+      say "   ✓ $u → 200（引导脚本）"
+    fi
+  done
+
+  # ② bundle 本体：200 + 体积
+  code="$(http_code "$url_bundle")"
+  local got_len=""
+  got_len="$(http_length "$url_bundle")"
+  if [ "$code" != "200" ]; then
+    say "   ✗ $url_bundle → HTTP $code"
+    rc=1
+  elif [ -n "$want_bytes" ] && [ -n "$got_len" ] && [ "$got_len" != "$want_bytes" ]; then
+    say "   ✗ bundle 体积不符：线上 $got_len B ≠ 本地 $want_bytes B（旧文件 / 截断）"
+    rc=1
+  else
+    say "   ✓ bundle → 200（${got_len:-?} B）"
+  fi
+
+  # ③ 边车摘要：内容必须与期望摘要一致
+  code="$(http_code "$url_sidecar")"
+  local served_sha=""
+  served_sha="$(curl -sS --max-time 20 "$url_sidecar" 2>/dev/null | awk 'NF { print $1; exit }' || true)"
+  if [ "$code" != "200" ]; then
+    say "   ✗ $url_sidecar → HTTP $code"
+    rc=1
+  elif [ "$served_sha" != "$want_sha" ]; then
+    say "   ✗ 线上摘要与期望不符：${served_sha:-空} ≠ $want_sha"
+    rc=1
+  else
+    say "   ✓ 边车摘要一致（${want_sha:0:12}…）"
+  fi
+
+  # ④ 可选：整包下载后算摘要（--verify-full，慢但最硬）
+  if [ "$VERIFY_FULL" -eq 1 ]; then
+    local tmp=""
+    tmp="$(mktemp "${TMPDIR:-/tmp}/shepherd-verify.XXXXXX")"
+    if curl -sS --max-time 600 "$url_bundle" -o "$tmp"; then
+      local got_sha=""
+      got_sha="$(sha256sum "$tmp" | cut -d' ' -f1)"
+      if [ "$got_sha" = "$want_sha" ]; then
+        say "   ✓ 整包下载摘要一致（$(numfmt --to=iec "$(stat -c %s "$tmp")" 2>/dev/null || stat -c %s "$tmp")）"
+      else
+        say "   ✗ 整包下载摘要不符：$got_sha ≠ $want_sha"
+        rc=1
+      fi
+    else
+      say "   ✗ 整包下载失败：$url_bundle"
+      rc=1
+    fi
+    rm -f "$tmp"
+  fi
+
+  if [ "$rc" -eq 0 ]; then
+    say "✅ 发布验收通过"
+  else
+    say "⛔ 发布验收未通过（见上）"
+  fi
+  return "$rc"
+}
+
 # ── main ─────────────────────────────────────────────────────────────────
 say "🐑 Shepherd 内置运行时 bundle · 构建"
 say "   pin：Python ${PY_VERSION}（${PY_RELEASE}）· uv ${UV_VERSION} · target ${BUNDLE_TARGET}"
 say "   仓库：$REPO_ROOT"
 say ""
 
+BUNDLE_NAME="shepherd-bundle-$(read_pyproject version)-${BUNDLE_TARGET}.tar.zst"
+
 if [ "$MODE" = "drift" ]; then
   check_drift
+  exit $?
+fi
+
+# --verify-publish：不构建、不发布，只按当前版本名做线上验收
+if [ "$MODE" = "verify" ]; then
+  verify_publish
+  exit $?
+fi
+
+# --publish-only：补发布已有产物（产物在 --out 指定目录）
+if [ "$MODE" = "publish" ]; then
+  publish_artifact
+  verify_publish
   exit $?
 fi
 
@@ -374,7 +572,6 @@ json_manifest "$WORK_DIR/bundle/manifest.json" "$PY_DIST_SHA" "$UV_DIST_SHA" "$L
   0 "$(dir_bytes "$WORK_DIR/bundle/dist")" "$(dir_bytes "$WORK_DIR/bundle/uv-cache")" "$TOOLS_BYTES"
 
 # 5) 打包（可复现：固定排序 / mtime / 属主）
-BUNDLE_NAME="shepherd-bundle-$(read_pyproject version)-${BUNDLE_TARGET}.tar.zst"
 say ""
 say "── 打包 $BUNDLE_NAME（zstd -19）"
 ( cd "$WORK_DIR/bundle" && tar -cf - --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner . ) \
@@ -406,3 +603,9 @@ say "   产物：$OUT_DIR/$BUNDLE_NAME（$(numfmt --to=iec "$BUNDLE_BYTES" 2>/de
 say "   sha256：$BUNDLE_SHA"
 say "   明细：dist=$(du -sh "$WORK_DIR/bundle/dist" | cut -f1) · uv-cache=$(du -sh "$WORK_DIR/bundle/uv-cache" | cut -f1) · 解压后 tools=$(du -sh "$WORK_DIR/py-${PY_VERSION}" | cut -f1)+$(du -sh "$WORK_DIR/uv-${UV_VERSION}" | cut -f1)"
 say "   自检：bash scripts/install.sh bundle --bundle '$OUT_DIR/$BUNDLE_NAME'"
+
+# 6) 发布 + 线上验收（--publish；构建即发布，避免产物停在本地没人发）
+if [ "$DO_PUBLISH" -eq 1 ]; then
+  publish_artifact
+  verify_publish || die "发布完成但线上验收失败：产物已在站点目录，先按上面逐条排（不要宣布发版成功）" 25
+fi
