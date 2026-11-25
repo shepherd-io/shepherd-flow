@@ -1,0 +1,740 @@
+openapi: 3.1.0
+info:
+  title: Shepherd 项目管理 API
+  version: 1.0.0
+  description: |
+    牧羊人内核对外暴露的项目/Story/Flow/任务接口（P0）。
+
+    三条全局约定：
+    1. 时间统一 UTC epoch 毫秒（`*_at_ms`），响应另附 ISO8601 字符串副本。
+    2. 所有写操作必须带 `Idempotency-Key`；资源级并发用 `If-Match: "rev=N"`（claim 用 fence）。
+    3. 错误统一信封，`code` 是稳定枚举，客户端**按 code 分支**，不要按 message 匹配。
+
+    权限：服务端按「凭据 → 主体 → 项目成员角色 → 任务职责」四级判定，
+    任何一级不过都返回对应 code。项目不存在与无权限统一返回 404，避免探测。
+servers:
+  - url: https://shepherd.internal/api
+    description: 内网
+security:
+  - bearerAuth: []
+tags:
+  - name: read
+  - name: claim
+  - name: run
+  - name: delivery
+  - name: ops
+
+paths:
+  /health:
+    get:
+      tags: [ops]
+      security: []
+      summary: liveness
+      responses:
+        "200": {description: ok}
+  /ready:
+    get:
+      tags: [ops]
+      security: []
+      summary: readiness（DB 可读 + 迁移已应用）
+      responses:
+        "200": {description: ready}
+        "503": {description: not ready}
+
+  /v1/projects:
+    get:
+      tags: [read]
+      summary: 当前主体可见的项目
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectPage"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /v1/projects/{projectId}/stories:
+    get:
+      tags: [read]
+      summary: 项目内 Story（服务端按成员关系过滤，客户端不得传 uid）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: status
+          in: query
+          schema: {type: string, description: 原值透传，不做映射}
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StoryPage"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/stories/{storyId}:
+    get:
+      tags: [read]
+      summary: Story 详情（含 phases 与 tasks）
+      parameters:
+        - $ref: "#/components/parameters/StoryId"
+      responses:
+        "200":
+          description: ok
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StoryDetail"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/stories/{storyId}/flow:
+    get:
+      tags: [read]
+      summary: Flow 实例（名称、版本、绑定状态）
+      parameters:
+        - $ref: "#/components/parameters/StoryId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/FlowInstance"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/stories/{storyId}/events:
+    get:
+      tags: [read]
+      summary: 审计事件增量读（append-only）
+      parameters:
+        - $ref: "#/components/parameters/StoryId"
+        - name: after
+          in: query
+          schema: {type: integer, minimum: 0, default: 0}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EventPage"}
+
+  /v1/tasks/{taskId}/claims:
+    post:
+      tags: [claim]
+      summary: 领取任务（指定派发也走这里）
+      description: |
+        BEGIN IMMEDIATE 事务内依次校验：If-Match 版本、assignee、依赖、
+        项目角色 ≥ developer、无 active claim；然后 fence = max(fence)+1。
+        并发只允许一方成功，另一方 409 already_claimed。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_seconds]
+              properties:
+                lease_seconds: {type: integer, minimum: 60, maximum: 3600}
+                device_label: {type: string, description: 机器标识，仅用于展示与审计}
+      responses:
+        "201":
+          description: 领取成功
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Claim"}
+        "409":
+          description: 已被领取 / 版本冲突 / 依赖未满足
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+
+  /v1/claims/{claimId}:
+    delete:
+      tags: [claim]
+      summary: 释放 / 撤回领取
+      parameters:
+        - name: claimId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: string, enum: [released, revoked, expired, reassigned]}
+                note: {type: string}
+      responses:
+        "200": {description: ok}
+        "409":
+          description: fence 不匹配（不是本次领取）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/claims/{claimId}/runs:
+    post:
+      tags: [run]
+      summary: 登记一次执行 Run
+      parameters:
+        - name: claimId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fence, branch]
+              properties:
+                fence: {type: integer}
+                branch: {type: string, example: "task/task-1a2b3c4d/r-run-9f8e7d6c"}
+                device_label: {type: string}
+      responses:
+        "201":
+          description: 已登记
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Run"}
+        "409":
+          description: stale_fence
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/runs/{runId}/heartbeat:
+    post:
+      tags: [run]
+      summary: 心跳（返回服务端时间用于校正）
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fence]
+              properties:
+                fence: {type: integer}
+                client_time_ms: {type: integer, description: 仅诊断，不参与判定}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  server_time_ms: {type: integer}
+                  lease_expires_at_ms: {type: integer}
+                  state: {type: string}
+        "409":
+          description: stale_fence / run 已终止
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/runs/{runId}/block:
+    post:
+      tags: [run]
+      summary: 报告阻塞
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fence, reason]
+              properties:
+                fence: {type: integer}
+                reason: {type: string}
+      responses:
+        "200": {description: ok}
+
+  /v1/runs/{runId}/stop-request:
+    post:
+      tags: [run]
+      summary: 请求停止（不改状态，只置位并通知）
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      responses:
+        "200": {description: ok}
+
+  /v1/runs/{runId}/stop-confirm:
+    post:
+      tags: [run]
+      summary: 停止确认（执行者回报已停）
+      description: 只有确认过的 run 才能被安全接管；未确认时接管报告带 stop_confirmed=false。
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fence]
+              properties:
+                fence: {type: integer}
+      responses:
+        "200": {description: ok}
+
+  /v1/tasks/{taskId}/deliveries:
+    post:
+      tags: [delivery]
+      summary: 提交不可变交付
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DeliveryInput"}
+      responses:
+        "201":
+          description: 已登记（同内容重复提交返回同一 delivery_id）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Delivery"}
+        "409":
+          description: stale_fence / 无有效领取 / 内容与已有交付冲突
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/deliveries/{deliveryId}/acceptances:
+    post:
+      tags: [delivery]
+      summary: 创建独立验收任务
+      parameters:
+        - name: deliveryId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [assignee_uid, criteria_version]
+              properties:
+                assignee_uid: {type: string}
+                criteria_version: {type: string}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Acceptance"}
+        "403":
+          description: self_acceptance_denied
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/acceptances/{acceptanceId}/verdict:
+    post:
+      tags: [delivery]
+      summary: 提交验收结论
+      description: verdict 写入后不可修改；退回后需新建一次交付与验收。
+      parameters:
+        - name: acceptanceId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [verdict]
+              properties:
+                verdict: {type: string, enum: [pass, reject, undecidable]}
+                note: {type: string}
+                evidence: {type: object, additionalProperties: true}
+      responses:
+        "200": {description: ok}
+        "403":
+          description: 非本验收任务接单身份
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 已判定过
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/tasks/{taskId}/reassign:
+    post:
+      tags: [claim]
+      summary: 改派（撤权后的继承入口）
+      description: |
+        取该任务最后一条被钩子放行的 pushed_commits 作为 base_ref；
+        无可用 commit 时 inherited=false，回落到任务原基线。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to_uid, reason]
+              properties:
+                to_uid: {type: string}
+                reason: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  inherited: {type: boolean}
+                  base_ref: {type: string}
+                  handoff_commit: {type: string}
+        "409":
+          description: 任务仍有 active claim / 无权限
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/operations/{key}:
+    get:
+      tags: [ops]
+      summary: 幂等结果查询（不重放副作用）
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: 当时的响应
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status_code: {type: integer}
+                  response: {type: object}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 通信层签发的 agent key（只存哈希）。高风险动作会在线内省身份端点。
+
+  parameters:
+    StoryId:
+      name: storyId
+      in: path
+      required: true
+      schema: {type: string}
+    TaskId:
+      name: taskId
+      in: path
+      required: true
+      schema: {type: string}
+    RunId:
+      name: runId
+      in: path
+      required: true
+      schema: {type: string}
+    Cursor:
+      name: cursor
+      in: query
+      description: 不透明 keyset 游标（base64 + HMAC），禁止 offset
+      schema: {type: string}
+    Limit:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, minLength: 8, maxLength: 128}
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: '形如 "rev=7"'
+      schema: {type: string, pattern: '^"rev=[0-9]+"$'}
+
+  headers:
+    ETag:
+      description: '当前版本，形如 "rev=7"'
+      schema: {type: string}
+
+  responses:
+    Unauthorized:
+      description: 凭据无效 / 过期 / 账号停用
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Forbidden:
+      description: 已认证但无项目权限或角色不足
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    NotFound:
+      description: 不存在，或存在但无权查看（不区分，避免探测）
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+
+  schemas:
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: string
+          enum:
+            - unauthorized
+            - token_expired
+            - account_disabled
+            - forbidden_project
+            - forbidden_role
+            - not_task_responsible
+            - project_not_found
+            - story_not_found
+            - task_not_found
+            - already_claimed
+            - no_active_claim
+            - stale_fence
+            - lease_expired
+            - dependency_unmet
+            - version_conflict
+            - idempotency_mismatch
+            - self_acceptance_denied
+            - gate_blocked
+            - acceptance_closed
+            - author_mismatch
+            - unbound_git_identity
+            - git_identity_mismatch
+            - agent_without_owner
+            - rate_limited
+            - internal_error
+        message: {type: string}
+        request_id: {type: string}
+        retryable: {type: boolean}
+        details: {type: object, additionalProperties: true}
+
+    Project:
+      type: object
+      properties:
+        id: {type: string}
+        name: {type: string}
+        role: {type: string, enum: [reporter, developer, maintainer, owner]}
+        created_at_ms: {type: integer}
+
+    ProjectPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Project"}
+        next_cursor: {type: [string, "null"]}
+
+    Story:
+      type: object
+      properties:
+        id: {type: string}
+        project_id: {type: string}
+        title: {type: string}
+        status: {type: string, description: 原值透传}
+        revision: {type: integer}
+        story_owner: {type: string, description: 派发权归属，与项目 owner 角色无关}
+        assignee: {type: string}
+        flow: {type: string}
+        updated_at_ms: {type: integer}
+        created_at_ms: {type: integer}
+
+    StoryPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Story"}
+        next_cursor: {type: [string, "null"]}
+
+    Phase:
+      type: object
+      properties:
+        id: {type: string}
+        title: {type: string}
+        sequence: {type: integer}
+        status: {type: string}
+
+    Task:
+      type: object
+      properties:
+        id: {type: string}
+        phase_id: {type: string}
+        title: {type: string}
+        sequence: {type: integer}
+        status: {type: string}
+        assignee: {type: string}
+        revision: {type: integer}
+        verified_delivery_id: {type: string}
+        metadata: {type: object, additionalProperties: true}
+        depends_on:
+          type: array
+          items: {type: string}
+
+    StoryDetail:
+      allOf:
+        - $ref: "#/components/schemas/Story"
+        - type: object
+          properties:
+            phases:
+              type: array
+              items: {$ref: "#/components/schemas/Phase"}
+            tasks:
+              type: array
+              items: {$ref: "#/components/schemas/Task"}
+
+    FlowInstance:
+      type: object
+      properties:
+        story_id: {type: string}
+        flow: {type: string}
+        flow_version: {type: string}
+        flow_digest: {type: string}
+        bound_at_ms: {type: integer}
+        phases:
+          type: array
+          items: {$ref: "#/components/schemas/Phase"}
+
+    Event:
+      type: object
+      properties:
+        id: {type: integer}
+        occurred_at_ms: {type: integer}
+        action: {type: string}
+        actor_uid: {type: string}
+        actor_agent: {type: string}
+        resource_type: {type: string}
+        resource_id: {type: string}
+        fence: {type: [integer, "null"]}
+        payload: {type: object, additionalProperties: true}
+
+    EventPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Event"}
+        next_after: {type: integer}
+
+    Claim:
+      type: object
+      properties:
+        claim_id: {type: string}
+        task_id: {type: string}
+        fence: {type: integer}
+        lease_expires_at_ms: {type: integer}
+        state: {type: string}
+        run_token:
+          type: string
+          description: 短 TTL，绑定 run + fence；执行期内所有写操作用它
+
+    Run:
+      type: object
+      properties:
+        run_id: {type: string}
+        task_id: {type: string}
+        claim_id: {type: string}
+        fence: {type: integer}
+        branch: {type: string}
+        state: {type: string, enum: [running, blocked, cancel_requested, stopped, orphaned, expired]}
+        started_at_ms: {type: integer}
+        heartbeat_at_ms: {type: integer}
+        stop_confirmed_at_ms: {type: [integer, "null"]}
+
+    Artifact:
+      type: object
+      required: [kind, uri]
+      properties:
+        kind: {type: string, enum: [git_commit, build, asset, config, external_ref]}
+        uri: {type: string}
+        sha256: {type: string}
+        size: {type: integer}
+        lfs_oid: {type: string, description: LFS 的 oid 本身就是内容 sha256}
+
+    DeliveryInput:
+      type: object
+      required: [fence, artifacts]
+      properties:
+        fence: {type: integer}
+        artifacts:
+          type: array
+          minItems: 1
+          items: {$ref: "#/components/schemas/Artifact"}
+        env:
+          type: object
+          additionalProperties: true
+          description: 工具链指纹（引擎/运行时/lock 哈希）
+        commands:
+          type: array
+          items:
+            type: object
+            properties:
+              cmd: {type: string}
+              exit: {type: integer}
+              output_sha256: {type: string}
+        note: {type: string}
+
+    Delivery:
+      type: object
+      properties:
+        delivery_id: {type: string}
+        task_id: {type: string}
+        run_id: {type: string}
+        manifest_digest: {type: string}
+        state: {type: string, enum: [submitted, accepted, rejected, undecidable, superseded]}
+        submitted_at_ms: {type: integer}
+
+    Acceptance:
+      type: object
+      properties:
+        acceptance_id: {type: string}
+        delivery_id: {type: string}
+        criteria_version: {type: string}
+        assignee_uid: {type: string}
+        state: {type: string, enum: [open, in_review, done, cancelled]}
+        verdict: {type: [string, "null"], enum: [pass, reject, undecidable, null]}
+        self_review: {type: boolean, description: 同 owner 时只能预检，不算最终通过}

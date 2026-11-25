@@ -53,6 +53,15 @@
 34. [runbooks/git-hooks.md](runbooks/git-hooks.md) — 把红线检查挂成 pre-push：装一次，之后漏跑不再可能
 34. [postmortem/](postmortem/) — 事故复盘与防复发
 
+## 项目管理基座
+
+面向「把 Story/Flow 托管给外部智能体团队」的一组文档。**当前处于设计阶段，尚未实现**。
+
+- [design/pm-foundation.md](design/pm-foundation.md) — 权威边界、身份模型、领取与租约、交付验收、发布门禁、风险取舍
+- [contracts/pm-release-gate.md](contracts/pm-release-gate.md) — 门禁契约：release_gate / gate_token / 触发器兜底 / 代码托管钩子契约
+- [contracts/pm-api-v1.yaml](contracts/pm-api-v1.yaml) — 对外 API v1（OpenAPI 3.1，19 个操作）
+- [contracts/pm-schema-v1.sql](contracts/pm-schema-v1.sql) — schema 契约草案（13 张表 + 9 个触发器，**未启用**）
+
 ## 文档 ↔ 代码映射
 
 | 文档 | 对应源码 |
