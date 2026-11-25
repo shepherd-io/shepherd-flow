@@ -117,7 +117,8 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
-#: 批次 D：交付 / 建验收 / 落结论三个；批次 E：改派一个）。
+#: 批次 D：交付 / 建验收 / 落结论三个；批次 E：改派一个；
+#: 指派三态补齐：拒绝一个）。
 #: 命中后：鉴权 → 传输解析 → ``flow/commands.py``（事务与 SQL 全在那边）。
 _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/claims", "claim_task", body_required=True),
@@ -136,10 +137,12 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "POST", "/v1/acceptances/{acceptanceId}/verdict", "record_verdict", body_required=True
     ),
     RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
+    # 拒绝指派（指派三态的第三态）：契约里 requestBody 非必填（reason 可选）
+    RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
-#: 契约 19/19 全覆盖之后这张表是**空的**；保留它是因为「差集 == 占位表」这条判据
+#: 契约 20/20 全覆盖之后这张表是**空的**；保留它是因为「差集 == 占位表」这条判据
 #: 还要继续用 —— 契约以后新增操作，差集立刻非空，那时才又有东西要登记。
 #: 命中后：鉴权 → 传输解析（Content-Type / JSON body / Idempotency-Key / If-Match）
 #: → 统一 501 ``not_implemented``。
@@ -706,13 +709,28 @@ class ApiApp:
         result = flow_commands.reassign(
             credential,
             task_id=request.path_params.get("taskId", ""),
-            to_uid=_require_text(body, "to_uid"),
+            to_uid=_required_text_allow_empty(body, "to_uid"),
             reason=_optional_text(body, "reason"),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
         return _command_response(result, _REASSIGN_FIELDS)
+
+    def _decline_task(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/tasks/{taskId}/decline`` —— 被派人拒绝（200 / 403 / 404 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.decline(
+            credential,
+            task_id=request.path_params.get("taskId", ""),
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _DECLINE_FIELDS)
 
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
 
@@ -1049,6 +1067,10 @@ VERDICTS: tuple[str, ...] = ("pass", "reject", "undecidable")
 #: 契约这一小节没声明，就不许外泄。
 _REASSIGN_FIELDS: tuple[str, ...] = ("inherited", "base_ref", "handoff_commit")
 
+#: ``POST /v1/tasks/{taskId}/decline`` 的 200 schema（新增契约操作）：三样事实。
+#: 不把 ``from_uid`` 外泄 —— 契约这一小节只声明这三个字段（`assignee` 恒为空串）。
+_DECLINE_FIELDS: tuple[str, ...] = ("task_id", "assignee", "revision")
+
 #: 契约 ``lease_seconds`` 的边界（命令层还有一道，两道都要）。
 LEASE_SECONDS_MIN = 60
 LEASE_SECONDS_MAX = 3600
@@ -1091,6 +1113,20 @@ def _require_text(body: Mapping[str, Any], name: str) -> str:
     if not value:
         raise errors.invalid_argument(f"{name}_required", field=name)
     return value
+
+
+def _required_text_allow_empty(body: Mapping[str, Any], name: str) -> str:
+    """必填字符串，但**允许空串**（空串是有语义的动作，不是「没填」）。
+
+    用在 ``reassign.to_uid``：契约 ``required: [to_uid]`` + ``minLength: 0``，
+    缺字段 ⇒ 400 ``{name}_required``；给了空串 ⇒ 撤回成无主。
+    """
+    value = body.get(name, _MISSING)
+    if value is _MISSING:
+        raise errors.invalid_argument(f"{name}_required", field=name)
+    if not isinstance(value, str):
+        raise errors.invalid_argument(f"{name}_not_string", field=name)
+    return value.strip()
 
 
 def _lease_seconds(body: Mapping[str, Any]) -> int:
@@ -1247,7 +1283,11 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(code=code, http_status=403, details=details)
     if code in (flow_commands.CODE_ACCEPTANCE_CLOSED,):
         return errors.ApiError(code=code, http_status=409, details=details)
-    if code == flow_subjects.CODE_NOT_TASK_RESPONSIBLE:
+    if code in (
+        flow_subjects.CODE_NOT_TASK_RESPONSIBLE,
+        flow_subjects.CODE_NOT_TASK_ASSIGNEE,
+    ):
+        # 两个 403 的语义不同（责任 / 被派人），客户端按 code 分支，不合并
         return errors.ApiError(code=code, http_status=403, details=details)
     if code == flow_commands.CODE_INVALID_ARGUMENT:
         return errors.ApiError(
@@ -1276,6 +1316,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "create_acceptance": ApiApp._create_acceptance,
     "record_verdict": ApiApp._record_verdict,
     "reassign_task": ApiApp._reassign_task,
+    "decline_task": ApiApp._decline_task,
 }
 
 
@@ -1345,7 +1386,7 @@ def contract_operations(path: str | Path | None = None) -> frozenset[str]:
 
 
 def served_operations() -> frozenset[str]:
-    """**真正实现**了的操作：读侧 + 已接上命令服务的写侧（批次 E 之后 19/19）。"""
+    """**真正实现**了的操作：读侧 + 已接上命令服务的写侧（指派三态补齐之后 20/20）。"""
     return frozenset(spec.key for spec in _READ_ROUTES + _IMPLEMENTED_WRITE_ROUTES)
 
 

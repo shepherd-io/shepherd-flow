@@ -398,6 +398,11 @@ paths:
       description: |
         取该任务最后一条被钩子放行的 pushed_commits 作为 base_ref；
         无可用 commit 时 inherited=false，回落到任务原基线。
+
+        `to_uid` 允许空串（minLength: 0）：**空串 = 撤回成无主**，不指定新人。
+        字段仍然必填 —— 缺字段是 400，空串是一个明确定义的撤回动作。
+        撤回同样要求任务无 active 领取（否则 409 already_claimed），
+        继承基点的计算与落点逻辑与改派完全一致。
       parameters:
         - $ref: "#/components/parameters/TaskId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -409,7 +414,10 @@ paths:
               type: object
               required: [to_uid, reason]
               properties:
-                to_uid: {type: string}
+                to_uid:
+                  type: string
+                  minLength: 0
+                  description: 新接单人；空串 = 撤回成无主（不指定新人）
                 reason: {type: string}
       responses:
         "200":
@@ -424,6 +432,53 @@ paths:
                   handoff_commit: {type: string}
         "409":
           description: 任务仍有 active claim / 无权限
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/tasks/{taskId}/decline:
+    post:
+      tags: [claim]
+      summary: 拒绝指派（被派人把任务退回无主）
+      description: |
+        指派三态的第三态：dispatch（派）→ claim（接）→ decline（拒）。
+
+        - 只有该任务**当前 assignee 本人**可拒（Story owner、项目角色、持租约者都不能代替）；
+          不满足 ⇒ 403 `not_task_assignee`。
+        - 任务仍有未过期的 active 领取 ⇒ 409 `already_claimed`（先
+          `DELETE /v1/claims/{claimId}` 再拒）；已过期的租约先落 `expired`，不挡拒绝。
+        - 效果：`assignee=''`、`revision + 1`、写一条 `task.declined` 事件（payload 带 reason）。
+        - 拒绝**不删任何历史**：领取行、交付、验收、事件全部留账；`status` 不动。
+        - 拒绝后任务回到「无主可领取」：任何满足项目角色的主体都可 claim。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: {type: string}
+      responses:
+        "200":
+          description: 已退回无主
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task_id: {type: string}
+                  assignee: {type: string}
+                  revision: {type: integer}
+        "403":
+          description: 不是该任务的被派人（not_task_assignee）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 任务仍有 active 领取（already_claimed）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -529,6 +584,7 @@ components:
             - forbidden_project
             - forbidden_role
             - not_task_responsible
+            - not_task_assignee
             - project_not_found
             - story_not_found
             - task_not_found

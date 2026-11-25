@@ -20,7 +20,9 @@
 
 - ``release_claim`` —— ``DELETE /v1/claims/{claimId}``（释放 / 撤回）
 - ``revoke_claims`` —— 撤权配套（账号停用后在途领取一律标 ``revoked``）
-- ``reassign`` —— ``POST /v1/tasks/{taskId}/reassign``（改派 + 交出继承基点）
+- ``reassign`` —— ``POST /v1/tasks/{taskId}/reassign``（改派 + 交出继承基点；
+  ``to_uid=""`` = 撤回成无主）
+- ``decline`` —— ``POST /v1/tasks/{taskId}/decline``（被派人拒绝，任务回到无主）
 - ``start_run`` —— ``POST /v1/claims/{claimId}/runs``（登记一次执行；只写 ``runs``）
 
 ## 三条不可让步的纪律
@@ -92,6 +94,7 @@ _IDEM_PATH = {
     "create_story": "flow.commands.create_story",
     "dispatch": "flow.commands.dispatch",
     "reassign": "flow.commands.reassign",
+    "decline": "flow.commands.decline",
     "claim": "flow.commands.claim",
     "submit_delivery": "flow.commands.submit_delivery",
     "create_acceptance": "flow.commands.create_acceptance",
@@ -112,6 +115,7 @@ _REQUIRED_TABLES = {
     "create_story": ("project_members", "domain_events"),
     "dispatch": ("project_members", "domain_events"),
     "reassign": ("project_members", "task_claims", "domain_events"),
+    "decline": ("project_members", "task_claims", "domain_events"),
     "claim": ("project_members", "task_claims", "domain_events"),
     "submit_delivery": ("project_members", "task_claims", "delivery_manifests", "domain_events"),
     "create_acceptance": (
@@ -148,6 +152,7 @@ _HTTP_STATUS: dict[str, int] = {
     subjects.CODE_FORBIDDEN_PROJECT: 403,
     subjects.CODE_FORBIDDEN_ROLE: 403,
     subjects.CODE_NOT_TASK_RESPONSIBLE: 403,
+    subjects.CODE_NOT_TASK_ASSIGNEE: 403,
     subjects.CODE_UNKNOWN_ACTION: 400,
     subjects.CODE_AUTHZ_UNAVAILABLE: 503,
     CODE_STORY_NOT_FOUND: 404,
@@ -769,6 +774,10 @@ def reassign(
     从哪个 commit 起步**。撤权 / 换人之后，旧人已经推上来的成果要能被继承
     （继承的是 commit，不是 claim、不是交付记录、更不是验收结论）。
 
+    ``to_uid=""`` 是**撤回**（收回成无主，不指定新人）：同样要求无 active 领取，
+    继承基点逻辑一字不改 —— 它记的是「这条任务上一个人干到哪」，与下一个是谁无关。
+    空串与「缺字段」不同：缺字段仍是 400，空串是一个明确定义的动作。
+
     三道判据：
 
     1. **任务仍有未过期的 active 领取 ⇒ 409 ``already_claimed``** —— 先按
@@ -790,8 +799,8 @@ def reassign(
     reason_s = str(reason or "").strip()
     if not task_s:
         return _fail(CODE_INVALID_ARGUMENT, "task_id 必填")
-    if not target:
-        return _fail(CODE_INVALID_ARGUMENT, "to_uid 必填")
+    # 空串不是「没填」：它是撤回成无主。缺字段由接口层挡成 400（契约 required 仍在）。
+    withdrawn = not target
     now = _now(now_ms)
     body = {"task_id": task_s, "to_uid": target, "reason": reason_s}
     try:
@@ -808,7 +817,8 @@ def reassign(
             )
             if not subject.verified:
                 return _from_subject(subject)
-            if subjects.resolve_account(target, conn=conn) is None:
+            # 撤回（to_uid=""）不指定新人 ⇒ 不去账上找这个「账号」；换人才校验目标存在。
+            if not withdrawn and subjects.resolve_account(target, conn=conn) is None:
                 return _fail(CODE_INVALID_ARGUMENT, "目标账号不在账上", to_uid=target)
 
             key, early = _idem_begin(conn, credential, "reassign", body, idempotency_key)
@@ -876,6 +886,7 @@ def reassign(
                     "from_uid": previous,
                     "to_uid": target,
                     "reason": reason_s,
+                    "withdrawn": withdrawn,
                     "inherited": inherited,
                     "base_ref": base_ref,
                     "handoff_commit": handoff_commit,
@@ -897,6 +908,134 @@ def reassign(
                     "handoff_commit": handoff_commit,
                     "revision": current + 1,
                 },
+                revision=current + 1,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ②c decline（被派人拒绝 —— 任务回到无主可领取）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def decline(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """拒绝指派（``POST /v1/tasks/{taskId}/decline``）。
+
+    指派三态里的第三态：``dispatch``（派）→ ``claim``（接）→ ``decline``（拒）。
+    拒绝**只有一个身份判据**：你就是 ``flow_tasks.assignee`` 本人。
+    Story 的 ``owner``、项目角色、持没持租约都不能代替这个身份 ——
+    「谁能代表被派人」若有两个答案，拒绝就变成了越权清空派单的口子。
+
+    判定顺序（顺序即判据）：
+
+    1. 任务不存在 ⇒ 404 ``task_not_found``；凭据/账号不合法 ⇒ 401。
+    2. 不是当前 ``assignee`` ⇒ 403 ``not_task_assignee``（任务已无主也是这个码：
+       空 assignee 与「派给了别人」对外一样处理，不额外泄露「现在没人」）。
+    3. 仍有未过期的 active 领取 ⇒ 409 ``already_claimed`` —— 先 ``DELETE
+       /v1/claims/{claimId}`` 放开，再拒绝（与改派同一口径）。
+       已经过期的租约由本命令先落成 ``expired``，不挡拒绝。
+
+    效果：``assignee=''``、``revision + 1``、写一条 ``task.declined``
+    （payload 带 ``reason`` / ``from_uid`` / ``expired_claims``）。
+    **不删任何历史**：claim 行、交付、验收、事件全部留在账上 ——
+    拒绝只改「现在归谁」，不改「曾经发生过什么」。
+    ``status`` 不动（状态机仍归 claim / release / verdict 推）。
+    """
+    task_s = str(task_id or "").strip()
+    reason_s = str(reason or "").strip()
+    if not task_s:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 必填")
+    now = _now(now_ms)
+    body = {"task_id": task_s, "reason": reason_s}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "decline")
+            if broken is not None:
+                return broken
+            task = _read_task(conn, task_s)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            # 只判身份与账号两级（action 留空 = 不判项目角色）：
+            # 「是不是项目成员」不能代替「是不是被派人」，反之亦然。
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+
+            # 幂等登记放在身份判定**之前**：同一个键的重放必须能拿回上次的 200，
+            # 而不能因为「任务已经被拒成无主」翻成 403（重试的客户端会误判成越权）。
+            key, early = _idem_begin(conn, credential, "decline", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current_assignee = str(task["assignee"] or "").strip()
+            if not current_assignee or current_assignee != subject.uid:
+                return _fail(
+                    subjects.CODE_NOT_TASK_ASSIGNEE,
+                    f"任务当前 assignee={current_assignee or '(空)'}，不是 {subject.uid}",
+                    assignee=current_assignee,
+                )
+
+            # 过期租约先落终态（与 claim / reassign 同一口径），不挡拒绝。
+            expired = _expire_claims(conn, task_s, now=now, subject=subject, project=project)
+            if expired:
+                task = _read_task(conn, task_s) or task
+
+            held = subjects.active_claim(conn, task_s, now_ms=now)
+            if held is not None:
+                return _fail(
+                    CODE_ALREADY_CLAIMED,
+                    f"任务仍有有效领取 uid={held['uid']} fence={held['fence']}；先 release 再拒绝",
+                    claim_id=str(held["claim_id"]),
+                    holder_uid=str(held["uid"]),
+                    fence=int(held["fence"] or 0),
+                )
+
+            current = _revision_of(task)
+            updated = conn.execute(
+                "UPDATE flow_tasks SET assignee = '', revision = revision + 1 "
+                "WHERE id = ? AND revision = ?",
+                (task_s, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(CODE_VERSION_CONFLICT, "任务在判定后被改动", current_revision=current)
+
+            _emit(
+                conn,
+                "task.declined",
+                "task",
+                task_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                payload={
+                    "reason": reason_s,
+                    "from_uid": current_assignee,
+                    "expired_claims": [str(item["claim_id"]) for item in expired],
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"task_id": task_s, "assignee": "", "revision": current + 1},
                 revision=current + 1,
             )
             _idem_finish(conn, credential, key, result)
@@ -3216,6 +3355,7 @@ __all__ = [
     "complete",
     "create_acceptance",
     "create_story",
+    "decline",
     "dispatch",
     "http_status_for",
     "reassign",

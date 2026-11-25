@@ -71,6 +71,10 @@ CODE_UNAUTHORIZED = "unauthorized"
 CODE_TOKEN_EXPIRED = "token_expired"
 CODE_ACCOUNT_DISABLED = "account_disabled"
 CODE_NOT_TASK_RESPONSIBLE = "not_task_responsible"
+#: 「你不是这条任务的被派人」——**拒绝指派**（decline）专用的身份判据。
+#: 与 ``not_task_responsible``（派给我的人 / 持有效租约者都能写）刻意分开：
+#: 拒绝只认 ``flow_tasks.assignee`` 本人，租约/Story owner 都不能代替这个身份。
+CODE_NOT_TASK_ASSIGNEE = "not_task_assignee"
 CODE_TASK_NOT_FOUND = "task_not_found"
 CODE_INVALID_ARGUMENT = "invalid_argument"
 #: 复用 authz 的码（同一件事只有一个码，不在这里另起名字）
@@ -709,6 +713,7 @@ __all__ = [
     "CODE_FORBIDDEN_PROJECT",
     "CODE_FORBIDDEN_ROLE",
     "CODE_INVALID_ARGUMENT",
+    "CODE_NOT_TASK_ASSIGNEE",
     "CODE_NOT_TASK_RESPONSIBLE",
     "CODE_TASK_NOT_FOUND",
     "CODE_TOKEN_EXPIRED",

@@ -31,6 +31,9 @@ PROJECT = "proj-smoke"
 STORY = "story-smoke"
 PHASE = "phase-smoke"
 TASK = "task-smoke"
+#: 指派三态冒烟用的两条独立任务（主 TASK 那时已被领取 ⇒ 拒绝/撤回都会被 409 挡住）
+TASK_DECLINE = "task-smoke-decline"
+TASK_WITHDRAW = "task-smoke-withdraw"
 UID_DEV = "uid-smoke-dev"
 UID_REV = "uid-smoke-rev"
 
@@ -52,6 +55,8 @@ def main() -> int:
     world.add_story(STORY, PROJECT, title="smoke story", status="in_progress")
     world.add_phase(PHASE, STORY, title="smoke phase")
     world.add_task(TASK, phase_id=PHASE, story_id=STORY, assignee=UID_DEV)
+    world.add_task(TASK_DECLINE, phase_id=PHASE, story_id=STORY, assignee=UID_DEV, sequence=2)
+    world.add_task(TASK_WITHDRAW, phase_id=PHASE, story_id=STORY, assignee=UID_DEV, sequence=3)
 
     tok_dev = world.mint(UID_DEV)
     tok_rev = world.mint(UID_REV)
@@ -178,6 +183,36 @@ def main() -> int:
 
         st, foreign = call("GET", "/v1/operations/smoke-claim-1", token=tok_rev)
         check("别人的 key 查不到（404，不泄露存在性）", st == 404, str(foreign)[:90])
+
+        # ── 指派三态：拒绝（decline）/ 撤回（reassign to_uid=""）────────────
+        st, dec = call("POST", f"/v1/tasks/{TASK_DECLINE}/decline",
+                       {"reason": "smoke decline"}, tok_dev,
+                       {"Idempotency-Key": "smoke-decline-1"})
+        check("decline 200 且 assignee 清空",
+              st == 200 and dec.get("assignee") == "", str(dec)[:110])
+
+        st, dec_again = call("POST", f"/v1/tasks/{TASK_DECLINE}/decline",
+                             {"reason": "again"}, tok_dev,
+                             {"Idempotency-Key": "smoke-decline-2"})
+        check("已经无主后再拒 403 not_task_assignee",
+              st == 403 and dec_again.get("code") == "not_task_assignee", str(dec_again)[:110])
+
+        st, reclaimed = call("POST", f"/v1/tasks/{TASK_DECLINE}/claims",
+                             {"lease_seconds": 120}, tok_rev,
+                             {"Idempotency-Key": "smoke-decline-claim"})
+        check("拒绝后他人可 claim 201", st == 201, str(reclaimed)[:110])
+
+        st, withdrawn = call("POST", f"/v1/tasks/{TASK_WITHDRAW}/reassign",
+                             {"to_uid": "", "reason": "smoke withdraw"}, tok_rev,
+                             {"Idempotency-Key": "smoke-withdraw-1"})
+        check("reassign 空串 200（撤回成无主）", st == 200, str(withdrawn)[:110])
+
+        st, declined_after = call("POST", f"/v1/tasks/{TASK_WITHDRAW}/decline",
+                                  {"reason": "nobody"}, tok_dev,
+                                  {"Idempotency-Key": "smoke-withdraw-decline"})
+        check("撤回后（无主）再拒 403 not_task_assignee",
+              st == 403 and declined_after.get("code") == "not_task_assignee",
+              str(declined_after)[:110])
 
         st, _ = call("GET", f"/v1/stories/{STORY}", token=tok_dev)
         check("读侧仍正常", st == 200)

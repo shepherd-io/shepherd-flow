@@ -54,6 +54,9 @@ CODE_DEPENDENCY_UNMET = "dependency_unmet"
 CODE_VERSION_CONFLICT = "version_conflict"
 CODE_IDEMPOTENCY_MISMATCH = "idempotency_mismatch"
 CODE_NOT_TASK_RESPONSIBLE = "not_task_responsible"
+#: 拒绝指派（decline）专用：调用者不是该任务当前 ``assignee``。
+#: 契约 ``Error.code`` enum 已回填（本批扩展契约，非漂移）。
+CODE_NOT_TASK_ASSIGNEE = "not_task_assignee"
 #: ⚠️ 与 ``not_implemented`` 同类：``idempotency_in_progress``（同一把幂等键的首次
 #: 请求仍在执行中）**不在**契约 enum 里，但它是 ``flow/idempotency.py`` 已有的真实
 #: 分支，写侧一接线就会发出。如实登记漂移，不拿 ``idempotency_mismatch`` 冒充
@@ -99,6 +102,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_IDEMPOTENCY_MISMATCH,
         CODE_IDEMPOTENCY_IN_PROGRESS,
         CODE_NOT_TASK_RESPONSIBLE,
+        CODE_NOT_TASK_ASSIGNEE,
         CODE_DELIVERY_NOT_FOUND,
         CODE_ACCEPTANCE_NOT_FOUND,
         CODE_SELF_ACCEPTANCE_DENIED,
