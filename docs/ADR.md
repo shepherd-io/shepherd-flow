@@ -34,10 +34,10 @@
 
 ---
 
-## 2026-11-25: 项目管理的权威落在三处 —— 唯一写入口、数据库级唯一性、触发器门禁
+## 2026-11-25: 状态权威落在三处 —— 唯一写入口、数据库级唯一性、触发器门禁
 
 - **Status**：accepted（设计已定，尚未实现）
-- **Context**：把 Story/Flow 托管给外部智能体团队，带来三个新前提：执行体不在本机（不可观察、不可终止）、操作者不是本实例进程（需要可验证身份）、交付物不只是代码。现有实现在三处撑不住：任务没有领取记录（`update_task_status()` 是无条件 UPDATE）、完成判定只看阶段与任务状态、归档有四条口径不同的路径（其中待收口超时会归档未完成的 Story）。再叠加一层对外接口，就是第五条口径。
+- **Context**：Story / Flow 通过接口对外开放时，出现三个新前提：执行体可能不在本机（不可观察、不可终止）、操作者不是本实例进程（需要可验证身份）、交付物不只是代码。现有实现在三处撑不住：任务没有领取记录（`update_task_status()` 是无条件 UPDATE）、完成判定只看阶段与任务状态、归档有四条口径不同的路径（其中待收口超时会归档未完成的 Story）。再叠加一层对外接口，就是第五条口径。
 - **Decision**：
   1. **写路径收敛**：所有状态变更走单一命令服务，接口层只做认证、校验、转发，禁止出现写 SQL 字面量。原子性只能在进程内的单一事务边界里做。
   2. **唯一性落库**：任务唯一有效领取用部分唯一索引（`WHERE state='active'`）、Story 唯一有效项目绑定、验收结论不可覆盖用触发器。不靠调用方自觉。
@@ -48,7 +48,7 @@
   - 存量测试会红（归档与完成相关断言），这是门禁真的生效的证据，不是回归
   - SQLite 单写者成为并发上限；内部平台量级够用，多租户化前需把方言隔离在一层
   - 跨机场景下平台只能保证权威状态不被旧执行者污染，不能保证它没有产生副作用；该限制须写入产品语义
-- **相关**：[design/pm-foundation.md](design/pm-foundation.md)、[contracts/pm-release-gate.md](contracts/pm-release-gate.md)、[contracts/pm-schema-v1.sql](contracts/pm-schema-v1.sql)
+- **相关**：[design/api-and-state-integrity.md](design/api-and-state-integrity.md)、[contracts/release-gate.md](contracts/release-gate.md)、[contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql)
 
 ## 2026-10-15: 安装器「身份 / 模型」两问后置 + 模型一问改两级菜单 —— 名单会腐坏，所以「调不到」≠「没有」
 

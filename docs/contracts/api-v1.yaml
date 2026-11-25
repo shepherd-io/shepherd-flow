@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: Shepherd 项目管理 API
+  title: Shepherd Kernel API
   version: 1.0.0
   description: |
-    牧羊人内核对外暴露的项目/Story/Flow/任务接口（P0）。
+    内核对外暴露的 Story / Flow / 任务接口。
 
     三条全局约定：
     1. 时间统一 UTC epoch 毫秒（`*_at_ms`），响应另附 ISO8601 字符串副本。

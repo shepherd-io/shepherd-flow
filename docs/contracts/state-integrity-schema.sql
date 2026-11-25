@@ -1,12 +1,12 @@
--- 项目管理基座 · 权威表与门禁（P0，不含 Git 钩子）
+-- 状态完整性与发布门禁 · 权威表（草案，不含 Git 钩子）
 --
--- 对应设计：docs/design/pm-foundation.md
--- 门禁契约：docs/contracts/pm-release-gate.md
+-- 对应设计：docs/design/api-and-state-integrity.md
+-- 门禁契约：docs/contracts/release-gate.md
 --
 -- ⚠️ 本文件当前是**契约草案**，不放在 src/shepherd/migrations/ 下，不会被自动应用。
---    评审通过后改名 021_pm_foundation.sql 移入 migrations/。
+--    评审通过后改名 021_state_integrity.sql 移入 migrations/。
 --    注意：其中的归档/完成触发器一旦生效，存量「已完成但未验收」的 Story 会立即
---    无法归档 —— 必须先按 docs/design/pm-foundation.md §9.5 的灰度三步执行。
+--    无法归档 —— 必须先按 docs/design/api-and-state-integrity.md §9.5 的灰度三步执行。
 --
 -- 三条纪律（贯穿本文件）：
 --   1. 时间一律 INTEGER UTC epoch 毫秒，列名 *_at_ms。不复用现有本地时间字符串列。
@@ -24,7 +24,7 @@
 ALTER TABLE flow_stories ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE flow_tasks   ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
 
--- 任务级扩展位（垂类应用自定义字段；内核不解释）
+-- 任务级扩展位（上层应用自定义字段；内核不解释）
 ALTER TABLE flow_tasks ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}';
 
 -- 任务上"当前被认可的交付"。只有 release_gate 认它，历史 delivery 不覆盖。
@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS pending_grants (
 );
 CREATE INDEX IF NOT EXISTS idx_pg_pending ON pending_grants(state, created_at_ms);
 
--- 垂类应用的扩展字段定义（Owner 维护）
+-- 上层应用的扩展字段定义（Owner 维护）
 CREATE TABLE IF NOT EXISTS project_field_defs (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id   TEXT NOT NULL,

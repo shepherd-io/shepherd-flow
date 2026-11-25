@@ -1,8 +1,8 @@
 # 发布门禁契约 · release_gate 与 gate_token
 
 > 状态：设计中（契约已冻结，尚未实现）
-> 对应设计：[pm-foundation.md](../design/pm-foundation.md) §9
-> 对应 schema：[pm-schema-v1.sql](pm-schema-v1.sql)
+> 对应设计：[api-and-state-integrity.md](../design/api-and-state-integrity.md) §9
+> 对应 schema：[state-integrity-schema.sql](state-integrity-schema.sql)
 
 ---
 
