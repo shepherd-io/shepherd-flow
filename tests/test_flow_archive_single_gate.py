@@ -1,12 +1,16 @@
-"""归档门禁「单一入口」收口（操作者复核要求）。
+"""归档门禁「单一入口 · 阻断态」收口（批次 4）。
 
-复核背景：批次 1 把影子门禁挂在**四个调用点**上。挂点是脆的 —— 第 5 个调用者一定漏。
-本批把 ``gate.observe`` 收进 ``flow.db.archive_story``（唯一公开归档入口），调用点只传
-``surface``，因此：
+历史：批次 1 把影子门禁挂在**四个调用点**上；批次 2 把 ``gate.observe`` 收进
+``flow.db.archive_story``（唯一公开归档入口）；**批次 4 把影子换成阻断** ——
+``observe`` 已删除，不通过就抛 :class:`shepherd.flow.gate.GateBlocked`，调用点
+显式处理（自动归档不动 / 工具回 blocked / 飞书回报 + 人类覆盖 / 待收口交人工）。
 
-- ``grep -rn "_gate.observe" src/`` 只剩一处（``flow/db.py`` 的 ``_observe_archive_gate``）
-- 四个既有入口各自声明 surface，**不**自己再问一次
-- 同一次归档只产生**一条**影子记录（开启态下恰好一条 WARN，不多不少）
+因此本文件的判据是：
+
+- 全仓**没有** ``observe``（它已经不存在了，留着它就是第二套判据）
+- 四个既有入口各自声明 surface，**不**自己判断能不能归档（判定只在唯一入口里）
+- 归档入口每次只问一次门禁（``gate.release_gate``）；关闭态一行都不写
+- 开启态不通过 ⇒ **抛异常且一行状态都不写**
 """
 
 from __future__ import annotations
@@ -38,33 +42,42 @@ def _sources() -> list[pathlib.Path]:
     ]
 
 
-def test_only_one_observe_call_site_in_src():
+def test_gate_observe_is_gone_everywhere() -> None:
+    """批次 4 收口：``observe``（只记录不阻断）必须彻底消失。
+
+    留着它 = 两条路径两种语义（有人还会调它「只记录」）⇒ 门禁看起来开着却是假绿。
+    """
     hits: list[tuple[str, int]] = []
     for path in _sources():
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if "_gate.observe" in line:
+            if "gate.observe" in line or "flow.gate.observe" in line:
                 hits.append((path.relative_to(SRC).as_posix(), number))
-    assert len(hits) == 1, f"门禁影子应当只有一处调用点，实际：{hits}"
-    relpath, line_no = hits[0]
-    assert relpath == "flow/db.py"
+    assert hits == [], f"observe 应当已被删除，实际还在：{hits}"
+    assert "observe" not in gate.__all__
 
-    # 那一处必须在 _observe_archive_gate 里（不是散落在别处）
-    lines = (SRC / relpath).read_text(encoding="utf-8").splitlines()
-    owners = [
-        index
-        for index, line in enumerate(lines[:line_no], 1)
-        if line.startswith("def ")
-    ]
-    assert lines[owners[-1] - 1].startswith("def _observe_archive_gate(")
+
+def test_archive_gate_is_asked_only_from_the_single_entry() -> None:
+    """归档判定只允许出现在 ``flow/db.py::archive_story`` 的入口函数里。"""
+    hits: list[str] = []
+    for path in _sources():
+        rel = path.relative_to(SRC).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if "_require_archive_gate(" in text and rel != "flow/db.py":
+            hits.append(f"{rel}（不该自己判归档）")
+    assert hits == [], hits
+
+    text = (SRC / "flow" / "db.py").read_text(encoding="utf-8")
+    assert text.count("def _require_archive_gate(") == 1
+    # 判定点必须被 archive_story 调用（而不是又挂回调用点）
+    assert "_require_archive_gate(sid, conn=working, surface=surface)" in text
 
 
 @pytest.mark.parametrize("relpath, surface", SURFACES)
-def test_each_archive_path_declares_surface_and_does_not_observe_itself(relpath, surface):
+def test_each_archive_path_declares_surface(relpath, surface):
     text = (SRC / relpath).read_text(encoding="utf-8")
     assert f'surface="{surface}"' in text, f"{relpath} 没把发起面传下去"
-    # db.py 是唯一入口本身（恰一处 observe）；其余调用点一处都不许有
-    expected = 1 if relpath == "flow/db.py" else 0
-    assert text.count("_gate.observe") == expected, f"{relpath} 的 observe 数量不对"
+    # 调用点只声明发起面，不许自己 observe / 自己发 token
+    assert "gate.observe" not in text, f"{relpath} 还在用已删除的 observe"
 
 
 @pytest.fixture()
@@ -88,58 +101,62 @@ def _story(conn, *, story_id: str, creator: str = "human") -> str:
     return story_id
 
 
-def test_archive_story_asks_gate_exactly_once(db, monkeypatch):
+def _spy_release(monkeypatch) -> list[tuple[str, str]]:
     calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        gate,
-        "observe",
-        lambda story_id, action, *, surface="", conn=None, path=None: calls.append(
-            (story_id, surface)
-        ),
-    )
+    real = gate.release_gate
+
+    def _spy(story_id, action, **kwargs):
+        calls.append((story_id, action))
+        return real(story_id, action, **kwargs)
+
+    monkeypatch.setattr(gate, "release_gate", _spy)
+    return calls
+
+
+def test_archive_story_asks_gate_exactly_once(db, monkeypatch):
+    calls = _spy_release(monkeypatch)
     _story(db, story_id="story-1")
     assert flow_db.archive_story("story-1") is True
-    assert calls == [("story-1", "db.archive_story")]
+    assert calls == [("story-1", "archive")]
 
 
-def test_auto_archive_path_records_once_not_twice(db, monkeypatch):
-    """自动归档经 archive_story ⇒ 只问一次（批次 1 是两处各自问，会记两条）。"""
-    calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        gate,
-        "observe",
-        lambda story_id, action, *, surface="", conn=None, path=None: calls.append(
-            (story_id, surface)
-        ),
-    )
+def test_auto_archive_path_asks_once_and_archives_when_closed(db, monkeypatch):
+    """关闭态（无 policy 行）：自动归档照旧成功，只问一次。"""
+    calls = _spy_release(monkeypatch)
     _story(db, story_id="story-auto", creator="agent-x#2")
     reason = flow_db.auto_archive_delivered_story("story-auto", recurring=False)
     assert reason == flow_db.ARCHIVE_REASON_INCARNATION
-    assert calls == [("story-auto", "db.auto_archive_delivered_story")]
+    assert calls == [("story-auto", "archive")]
     assert db.execute("SELECT status FROM flow_stories WHERE id='story-auto'").fetchone()[0] == "archived"
 
 
-def test_policy_enabled_shadow_logs_exactly_one_warning(db, caplog):
-    """开启态 + 有 blocker ⇒ 恰好一条 WARN（证明没有重复记账）。"""
+def test_enforced_gate_blocks_and_writes_nothing(db, caplog):
+    """开启态 + 有 blocker ⇒ 抛 GateBlocked，**一行状态都不写**。"""
     db.executescript(
         "CREATE TABLE IF NOT EXISTS gate_policy (project_id TEXT PRIMARY KEY, enforce INTEGER"
         " NOT NULL DEFAULT 0)"
     )
     db.execute("INSERT INTO gate_policy (project_id, enforce) VALUES ('', 1)")
-    _story(db, story_id="story-shadow", creator="agent-x#2")
+    _story(db, story_id="story-blocked", creator="agent-x#2")
     db.execute(
         "INSERT INTO flow_phases (id, story_id, title, sequence, status)"
-        " VALUES ('ph-shadow', 'story-shadow', 'P', 1, 'open')"
+        " VALUES ('ph-blocked', 'story-blocked', 'P', 1, 'open')"
     )
     db.commit()
 
-    with caplog.at_level(logging.WARNING, logger="shepherd.flow.gate"):
-        flow_db.archive_story("story-shadow", surface="db.archive_story")
+    with caplog.at_level(logging.WARNING, logger="shepherd.flow.gate"), pytest.raises(
+        gate.GateBlocked
+    ) as caught:
+        flow_db.archive_story("story-blocked", surface="db.archive_story")
 
-    shadow = [r for r in caplog.records if "release_gate shadow" in r.getMessage()]
-    assert len(shadow) == 1, [r.getMessage() for r in shadow]
-    assert "unfinished_phase" in shadow[0].getMessage()
-    # 影子模式不阻断：默认态照旧归档
+    assert caught.value.surface == "db.archive_story"
+    assert caught.value.result.codes == ("unfinished_phase",)
+    assert caught.value.result.can_override is True
     assert db.execute(
-        "SELECT status FROM flow_stories WHERE id='story-shadow'"
-    ).fetchone()[0] == "archived"
+        "SELECT status FROM flow_stories WHERE id='story-blocked'"
+    ).fetchone()[0] == "open"
+    # 归档没发生 ⇒ 也没有写入任何「归档时间」痕迹
+    assert db.execute(
+        "SELECT archived_at FROM flow_stories WHERE id='story-blocked'"
+    ).fetchone()[0] is None
+

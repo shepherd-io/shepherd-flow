@@ -77,6 +77,65 @@ from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模�
 
 logger = logging.getLogger("shepherd.cron")
 
+#: 批次 1/2 加进 flow.db 的**状态完整性新表**（14 张 = 023 的 12 + 024 的 2）。
+#: 备份脚本逐张核对：只拷贝文件不足以说明「装全了」，缺表要响亮地说出来。
+NEW_STATE_TABLES: tuple[str, ...] = (
+    "project_members",
+    "pending_grants",
+    "project_field_defs",
+    "task_dependencies",
+    "task_claims",
+    "runs",
+    "git_identities",
+    "pushed_commits",
+    "delivery_manifests",
+    "acceptance_tasks",
+    "domain_events",
+    "idempotency_keys",
+    "gate_policy",
+    "gate_tokens",
+)
+
+
+def _backup_sqlite(src_path: str, dst_path: str) -> None:
+    """用 SQLite backup API 做**一致性**副本（WAL 安全；不要用 ``cp`` 拷在写的库）。"""
+    src = sqlite3.connect(src_path)
+    dst = sqlite3.connect(dst_path)
+    try:
+        src.backup(dst)
+    finally:
+        src.close()
+        dst.close()
+
+
+def _rotate_backups(backup_dir: str, pattern: str, keep: int = 7) -> None:
+    """同一族备份只留最近 ``keep`` 份（按文件名时间戳排序）。"""
+    backups = sorted(Path(backup_dir).glob(pattern))
+    for old in backups[:-keep]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def _missing_tables(db_path: str, tables: tuple[str, ...]) -> list[str]:
+    """副本里缺了哪些表（打不开库 ⇒ 全部算缺，不静默通过）。"""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return list(tables)
+    try:
+        present = {
+            str(row[0])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    except sqlite3.Error:
+        return list(tables)
+    finally:
+        conn.close()
+    return [name for name in tables if name not in present]
+
+
 # Default check interval: 60 seconds
 DEFAULT_CHECK_INTERVAL = 60
 
@@ -1416,41 +1475,79 @@ class CronScheduler:
         }
 
     async def _run_backup(self) -> dict[str, Any]:
-        """备份 **memory.db**（核心资产，不可丢失）到 ``<data>/backups/``。
+        """备份 **memory.db + flow.db** 到 ``<data>/backups/``（各留最近 7 份）。
 
-        用 SQLite backup API（WAL 安全），保留最近 7 份。runtime.db 按数据分层
-        定位为「可随时重建」，不参与备份（见 docs/architecture.md 数据分层）。
+        用 SQLite backup API（WAL 安全）。runtime.db 按数据分层定位为「可随时重建」，
+        不参与备份（见 docs/architecture.md 数据分层）。
+
+        🔴 **flow.db 的备份要能证明「新表在里面」**：批次 1/2 在本库里加了 14 张
+        状态完整性表（``NEW_STATE_TABLES``）。只拷贝文件不足以说明装全了 —— 备份后
+        逐表核对，缺任一张就在返回值里响亮地标 ``missing_tables``（不静默）。
         """
-        from ..paths import get_memory_db_path
+        from ..paths import get_flow_db_path, get_memory_db_path
 
+        results: dict[str, Any] = {"status": "ok", "dbs": {}}
         try:
-            db_path = get_memory_db_path()
-            if not os.path.isfile(db_path):
-                return {"status": "error", "reason": f"memory.db 不存在 · not found: {db_path}"}
-
-            backup_dir = os.path.join(os.path.dirname(db_path), "backups")
+            backup_dir = os.path.join(os.path.dirname(get_memory_db_path()), "backups")
             os.makedirs(backup_dir, exist_ok=True)
-
             timestamp = _now().strftime("%Y%m%d_%H%M%S")
-            backup_path = os.path.join(backup_dir, f"memory_{timestamp}.db")
-
-            src = sqlite3.connect(db_path)
-            dst = sqlite3.connect(backup_path)
-            try:
-                src.backup(dst)
-            finally:
-                src.close()
-                dst.close()
-
-            # Cleanup old backups (keep last 7)
-            backups = sorted(Path(backup_dir).glob("memory_*.db"))
-            for old in backups[:-7]:
-                old.unlink()
-
-            logger.info("Backup: memory.db → %s", backup_path)
-            return {"status": "ok", "path": backup_path, "source": db_path}
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             return {"status": "error", "reason": str(e)}
+
+        memory_path = get_memory_db_path()
+        if not os.path.isfile(memory_path):
+            results["dbs"]["memory"] = {
+                "status": "error",
+                "reason": f"memory.db 不存在 · not found: {memory_path}",
+            }
+        else:
+            try:
+                dst = os.path.join(backup_dir, f"memory_{timestamp}.db")
+                _backup_sqlite(memory_path, dst)
+                _rotate_backups(backup_dir, "memory_*.db")
+                results["dbs"]["memory"] = {"status": "ok", "path": dst, "source": memory_path}
+                logger.info("Backup: memory.db → %s", dst)
+            except Exception as e:  # noqa: BLE001
+                results["dbs"]["memory"] = {"status": "error", "reason": str(e)}
+
+        flow_path = get_flow_db_path()
+        if not os.path.isfile(flow_path):
+            # 纯 memory 内核实例可以没有 flow.db —— 这不算备份失败（只是没有可备份的）
+            results["dbs"]["flow"] = {
+                "status": "skipped",
+                "reason": f"flow.db 不存在 · not found: {flow_path}",
+            }
+        else:
+            try:
+                dst = os.path.join(backup_dir, f"flow_{timestamp}.db")
+                _backup_sqlite(flow_path, dst)
+                _rotate_backups(backup_dir, "flow_*.db")
+                missing = _missing_tables(dst, NEW_STATE_TABLES)
+                results["dbs"]["flow"] = {
+                    "status": "ok" if not missing else "incomplete",
+                    "path": dst,
+                    "source": flow_path,
+                    "tables_checked": len(NEW_STATE_TABLES),
+                    "missing_tables": list(missing),
+                }
+                logger.info(
+                    "Backup: flow.db → %s（%d 张状态表，缺 %d）",
+                    dst, len(NEW_STATE_TABLES), len(missing),
+                )
+            except Exception as e:  # noqa: BLE001
+                results["dbs"]["flow"] = {"status": "error", "reason": str(e)}
+
+        bad = [name for name, info in results["dbs"].items() if info.get("status") == "error"]
+        incomplete = [name for name, info in results["dbs"].items() if info.get("status") == "incomplete"]
+        if bad:
+            results["status"] = "error"
+            results["reason"] = f"备份失败: {', '.join(bad)}"
+        elif incomplete:
+            results["status"] = "incomplete"
+            results["reason"] = (
+                f"备份已成但缺状态表（迁移没跑完）: {', '.join(incomplete)}"
+            )
+        return results
 
     async def _run_cleanup(self) -> dict[str, Any]:
         """清理 30 天前已结束的会话。"""

@@ -355,3 +355,20 @@ WHEN EXISTS (
 BEGIN
   SELECT RAISE(ABORT, 'task_has_delivery: archive instead of delete');
 END;
+
+-- ─────────────────────────────────────────────────────────────
+-- 十四、批 4 增量（迁移 026）：软删 + 人类覆盖留痕
+--
+--     deleted_at_ms            —— 非空 = 已软删（UTC epoch 毫秒）
+--     archived_override_reason —— 非空 = 这次归档是人类显式覆盖（永久显示）
+--
+--     软删只对**已开闸项目**生效；未开闸项目仍走物理删除（行为不变）。
+-- ─────────────────────────────────────────────────────────────
+
+ALTER TABLE flow_stories ADD COLUMN deleted_at_ms INTEGER;
+ALTER TABLE flow_stories ADD COLUMN archived_override_reason TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_fs_alive_page
+  ON flow_stories(project_id, updated_at, id) WHERE deleted_at_ms IS NULL;
+CREATE INDEX IF NOT EXISTS idx_fs_deleted
+  ON flow_stories(deleted_at_ms) WHERE deleted_at_ms IS NOT NULL;

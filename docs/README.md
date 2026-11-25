@@ -111,6 +111,7 @@
 | 文档 | 对应源码 |
 |---|---|
 | [architecture.md](architecture.md) | `src/shepherd/migrations/`、`src/shepherd/learning/`、`src/shepherd/perception/` |
+| [design/api-and-state-integrity.md](design/api-and-state-integrity.md)、[api-deploy.md](api-deploy.md) | `src/shepherd/api/` |
 | [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py`、`src/shepherd/providers/model_catalog.py` |
 | [design/configuration.md](design/configuration.md) | `src/shepherd/deploy/` |
 | [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/` |

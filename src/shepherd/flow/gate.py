@@ -1,27 +1,32 @@
-"""发布门禁 · ``release_gate`` 与一次性 ``gate_token``（批 1 · **影子模式**）。
+"""发布门禁 · ``release_gate`` 与一次性 ``gate_token``（批 4 · **阻断态**）。
 
 依据：``docs/contracts/release-gate.md``（契约）与
 ``docs/design/api-and-state-integrity.md`` §9（设计）。
 
 ## 这一批做到哪一步
 
-设计里的灰度分四步（§9.5）。本模块是**第 2 步**的代码：
+设计里的灰度分四步（§9.5）。本模块现在是**第 3/4 步**的代码：
 
 1. 装 schema（``023`` 核心 + ``024`` 门禁）—— 已完成，``gate_policy`` 空表 ⇒ 全关
-2. **改调用方为影子模式**：先问门禁，**只记录 blockers、不阻断**（本模块 + 四条归档路径）
-3. 切阻断 + 置 ``enforce=1``（下一批）
-4. 收口：旧分支判断删掉，gate 成为唯一判据（更后）
+2. 影子模式：只记录 blockers、不阻断 —— 已完成
+3. **切阻断**：调用方（``flow.db.archive_story`` / ``flow.commands.complete``）改为
+   「不通过就不写」；不通过时抛 :class:`GateBlocked`（本模块）
+4. 收口：``observe``（只记录）已删除，gate 成为唯一判据
 
-所以本模块的默认行为是**绝不阻断**：``release_gate`` 只读、只签发 token，
-``observe`` 只写日志。任何异常都在 ``observe`` 里被吞掉并记 WARN ——
-影子期不允许门禁把原路径搞挂。
+## 仍然不改变任何既有行为
+
+- **开关是数据行**：``gate_policy`` 没有 ``enforce=1`` 的行 ⇒ 第一时间返回 ok，
+  不计算 blocker、不写表、不抛异常。**未开闸的项目行为与改动前完全一致。**
+- 只在**已开闸项目**上才可能抛 :class:`GateBlocked`。
+- 装 schema ≠ 启用；开闸仍需**人类显式指定项目**后插一行 policy（不由智能体自行开启）。
 
 ## 两条硬纪律
 
-1. **开关是数据行**：``gate_policy`` 没有 ``enforce=1`` 的行 ⇒ **第一时间返回 ok**。
-   不在关闭态计算任何 blocker（性能与日志都不能污染原路径），也不写任何表。
-2. **纯读**：不写业务状态、不写 ``domain_events``。唯一写入是「通过时签发
-   ``gate_token``」，而且只在**启用态**才可能发生。
+1. **纯读**：``release_gate`` 不写业务状态。唯一写入是「通过时签发 ``gate_token``」，
+   而且只在**启用态**才可能发生。
+2. **人类 override 不是绕过**（契约 §5）：``override_gate`` 必须带非空
+   ``override_reason``，token 永久留痕（``gate_tokens.override_reason``）且写
+   ``domain_events`` 审计；调用方再把原因落到 Story 上（``archived_override_reason``）。
 
 ## blocker 编码（稳定枚举，顺序即返回顺序）
 
@@ -142,6 +147,8 @@ class GateResult:
     snapshot: dict[str, Any] | None = None
     token: str = ""
     enabled: bool = False
+    #: 存在 blockers 且项目已开闸 ⇒ 人类可以显式覆盖（不是绕过：要写原因 + 审计）
+    can_override: bool = False
 
     @property
     def codes(self) -> tuple[str, ...]:
@@ -153,10 +160,30 @@ class GateResult:
             "action": self.action,
             "ok": self.ok,
             "enabled": self.enabled,
+            "can_override": self.can_override,
             "token": self.token,
             "blockers": [b.to_dict() for b in self.blockers],
             "snapshot": dict(self.snapshot or {}),
         }
+
+
+class GateBlocked(RuntimeError):
+    """门禁拦下了一次状态推进（**只有已开闸项目**才会抛）。
+
+    调用方必须显式处理它：要么放弃推进（智能体路径），要么走
+    :func:`override_gate` 拿到带 ``override_reason`` 的人类覆盖 token 再推进。
+    刻意用异常而不是返回码：漏处理的调用方会**响亮地**失败，而不是静默地
+    「看起来成功了但状态没变」。
+    """
+
+    def __init__(self, result: GateResult, *, surface: str = "") -> None:
+        self.result = result
+        self.surface = surface or "-"
+        codes = ",".join(result.codes) or "-"
+        super().__init__(
+            f"gate_blocked[{self.surface}]: story={result.story_id} "
+            f"action={result.action} blockers={codes}"
+        )
 
 
 # ── 连接与路径 ───────────────────────────────────────────────────────────
@@ -205,6 +232,29 @@ def policy_enabled(project_id: str = "", *, conn: sqlite3.Connection | None = No
         return bool(row and int(row[0] or 0) == 1)
     except Exception:
         return False
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def story_project_id(
+    story_id: str, *, conn: sqlite3.Connection | None = None, path: str | None = None
+) -> str:
+    """Story 的项目归属（真相在 ``story_project_bindings``；判不出 ⇒ ``""``）。
+
+    公开这一条是为了让**别的模块按同一口径判项目**（例如 ``db.delete_story`` 决定软删
+    还是物理删）—— 各写一份「我认为的项目」就会有两套判据，那是这类门禁最典型的漏点。
+    """
+    sid = str(story_id or "").strip()
+    if not sid:
+        return ""
+    conn, owned = _open(conn, path)
+    try:
+        if conn is None:
+            return ""
+        return _project_id(conn, sid)
+    except Exception:
+        return ""
     finally:
         if owned:
             guard.close_quietly(conn)
@@ -637,49 +687,116 @@ def release_gate(
             snapshot=snapshot,
             token=token,
             enabled=enabled,
+            # 只有「按 policy 判定的启用态」才给人开覆盖口子；显式 checks 是老硬门
+            can_override=bool(gated and enabled and not ok),
         )
     finally:
         if owned:
             guard.close_quietly(conn)
 
 
-def observe(
+def override_gate(
     story_id: str,
-    action: str = ACTION_ARCHIVE,
+    action: str,
     *,
-    surface: str = "",
+    reason: str,
+    issued_by: str = "",
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
-) -> GateResult | None:
-    """**影子模式**：问一次门禁，把结论记进日志，**永不阻断、永不抛**。
+    now_ms: int | None = None,
+) -> GateResult:
+    """**人类显式覆盖**：检查照跑，原因必须留痕（契约 §5）。
 
-    四条归档路径统一走这个入口（每个调用点一行）：
+    与 :func:`release_gate` 的区别只有一处：``ok=False`` 时**仍然**签发 token，
+    并把 ``reason`` 写进 ``gate_tokens.override_reason`` + ``domain_events``。
 
-    - 关闭态 ⇒ 门禁什么都没算，``ok=True`` ⇒ 这里**一行日志都不写**（不污染原路径）
-    - 启用态但不通过 ⇒ 一条 WARN，带全部 blocker 编码与明细；调用方**照旧执行**
-    - 求值异常 ⇒ 一条 WARN，返回 ``None``
+    🔴 不给 AI 留暗门：reason 为空一律 ``ValueError``（「确认原因」这一步不能省），
+    且调用方必须是人（飞书 ``/archive <id> <原因>`` / 运维脚本），智能体工具不接这条。
 
     Returns:
-        门禁结论；求值失败 ⇒ ``None``。
+        :class:`GateResult`，``ok=True``、``token`` 非空、``snapshot['policy']='override'``。
+
+    Raises:
+        ValueError: ``action`` 非法或 ``reason`` 为空
+        RuntimeError: 库打不开 / ``gate_tokens`` 不存在（覆盖必须留痕，不能静默变成绕过）
     """
+    sid = str(story_id or "").strip()
+    act = str(action or "").strip().lower()
+    if act not in ACTIONS:
+        raise ValueError(f"unknown action: {action!r} (expect one of {ACTIONS})")
+    why = str(reason or "").strip()
+    if not why:
+        raise ValueError("override_gate: override_reason 必填（人类覆盖必须留痕）")
+    now = int(now_ms if now_ms is not None else guard.now_ms())
+
+    conn, owned = _open(conn, path)
     try:
-        result = release_gate(story_id, action, conn=conn, path=path)
-    except Exception as exc:  # noqa: BLE001 - 影子期绝不允许门禁搞挂原路径
-        logger.warning(
-            "release_gate shadow[%s]: 求值失败（不影响原路径）story=%s action=%s: %s",
-            surface or "-", story_id, action, exc,
+        if conn is None:
+            raise RuntimeError("override_gate: flow.db 打不开，拒绝签发覆盖 token")
+        base = release_gate(
+            sid, act, conn=conn, issue_token=False, issued_by=issued_by, now_ms=now
         )
-        return None
-    if not result.ok:
-        logger.warning(
-            "release_gate shadow[%s]: story=%s action=%s blockers=%s %s",
-            surface or "-",
-            story_id,
-            action,
-            ",".join(result.codes) or "-",
-            [b.items for b in result.blockers],
+        token = _issue_token(conn, sid, act, now, issued_by or "", override_reason=why)
+        if not token:
+            raise RuntimeError(
+                "override_gate: gate_tokens 表不存在或写入失败 —— 覆盖必须留痕，拒绝放行"
+            )
+        try:
+            from shepherd.flow import events as _events
+
+            _events.append(
+                {
+                    "action": "gate.override",
+                    "resource_type": "story",
+                    "resource_id": sid,
+                    "actor_agent": issued_by or "",
+                    "project_id": str((base.snapshot or {}).get("project_id") or ""),
+                    "payload": {
+                        "action": act,
+                        "override_reason": why,
+                        "blocker_codes": list(base.codes),
+                        "blockers": [b.to_dict() for b in base.blockers],
+                        "gate_token": token,
+                    },
+                    "occurred_at_ms": now,
+                },
+                conn=conn,
+            )
+        except Exception as exc:  # noqa: BLE001 - 审计写失败必须响亮（覆盖是特批）
+            logger.error("override_gate: 审计写入失败 story=%s: %s", sid, exc)
+            if owned:
+                conn.rollback()
+            raise RuntimeError(f"override_gate: 审计写入失败，拒绝放行: {exc}") from exc
+        if owned:
+            conn.commit()
+
+        snapshot = dict(base.snapshot or {})
+        snapshot.update(
+            {
+                "policy": "override",
+                "override_reason": why,
+                "blocker_codes": list(base.codes),
+                "can_override": True,
+                "checked_at_ms": now,
+            }
         )
-    return result
+        logger.warning(
+            "release_gate override: story=%s action=%s by=%s blockers=%s reason=%s",
+            sid, act, issued_by or "-", ",".join(base.codes) or "-", why,
+        )
+        return GateResult(
+            story_id=sid,
+            action=act,
+            ok=True,
+            blockers=base.blockers,
+            snapshot=snapshot,
+            token=token,
+            enabled=base.enabled,
+            can_override=True,
+        )
+    finally:
+        if owned:
+            guard.close_quietly(conn)
 
 
 __all__ = [
@@ -688,9 +805,11 @@ __all__ = [
     "ACTIONS",
     "BLOCKER_CODES",
     "Blocker",
+    "GateBlocked",
     "GateResult",
     "TOKEN_TTL_MS",
-    "observe",
+    "override_gate",
     "policy_enabled",
     "release_gate",
+    "story_project_id",
 ]

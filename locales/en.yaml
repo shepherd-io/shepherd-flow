@@ -292,6 +292,10 @@ commands:
   archive_unfinished_note_zero_progress: "· ⚠️ Note: no progress has been recorded yet (zero progress)"
   archive_done: "🗂️ Story archived: {title} ({id}) (framework event)\n· Key fact: archived (topic closed), session focus released\n· ⚠️ Session focus released (the next message starts a new requirement)\n· You can: /continue {id} to reopen and undo the archive"
   archive_already: "Story already archived: {title} ({id})"
+  archive_gate_blocked: "🚫 Archiving blocked by the release gate: {title} ({id}) — nothing changed"
+  archive_gate_blockers: "· Not passing: {codes}"
+  archive_gate_override_hint: "· A human can override explicitly: /archive {id} <reason> (the reason is recorded and shown on the Story, and audited)"
+  archive_override_note: "· ⚠️ Human override: {reason} (recorded on the Story + audited)"
   shutting_down: "⚠️ Gateway shutting down, current task will be interrupted."
   busy_shutting_down: "⚠️ Gateway is shutting down, cannot process requests."
   # Busy acks (steering A/B) — status is assembled by the gateway
@@ -374,6 +378,7 @@ story:
   archive_reason_fresh: "This Story was created in this session ({minutes} min ago)"
   archive_reason_fresh_unknown: "This Story's creation time is unknown (treated as created in this session)"
   archived: "✅ Story archived"
+  archive_gate_blocked: "🚫 Archive blocked by the release gate (unfinished / unverified) — nothing changed. A human can override with /archive <id> <reason>."
   archived_already: "Story already archived"
   reopened: "✅ Story reopened"
   reopen_not_archived: "Only archived Stories can be reopened (current status: {status})"

@@ -278,11 +278,16 @@ def _ts(age_minutes: int) -> str:
     return (datetime.now() - timedelta(minutes=age_minutes)).strftime("%Y-%m-%d %H:%M:%S")
 
 
-# ══ ③ 人类显式 /archive ⇒ 放行（天然显式）════════════════════════════
+# ══ ③ 未开闸项目：人类显式 /archive ⇒ 直接放行（回归对照）════════════
 
 class TestHumanCommandStaysAllowed:
-    def test_human_archive_path_is_direct_and_ungated(self, flow_env):
-        """人类命令走 ``flow_db.archive_story``（网关命令分支）⇒ 不经工具闸门."""
+    def test_human_archive_path_is_direct_when_policy_disabled(self, flow_env):
+        """未开闸项目：人类命令直接 ``flow_db.archive_story``（不经工具闸门、不阻断）。
+
+        ⚠️ 批次 4 起「人类命令不检查」不再成立 —— 已开闸项目会先回报 blockers、
+        需要带原因显式覆盖（见 ``tests/test_flow_gate_blocking.py``）。这条用例守的是
+        **未开闸项目的回归对照**：行为与改动前一致。
+        """
         _mk_story("story-human", "open", age_minutes=0)   # 未完成 + 新鲜
         assert flow_db.archive_story("story-human") is True
         assert _status("story-human") == "archived"

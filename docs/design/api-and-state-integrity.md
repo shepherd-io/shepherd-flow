@@ -335,9 +335,17 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 
 ## 十五、未决事项
 
-- 删除语义：`delete_story()` 目前是物理删除 + CASCADE。有交付记录与审计后必须改软删，且已归档 Story 禁止删除
+- ~~删除语义~~ **已定（批次 4）**：已开闸项目 `delete_story()` 走**软删**
+  （`flow_stories.deleted_at_ms` + `status='deleted'`，关联行保留、读方视同不存在）；
+  未开闸项目保持物理删除；**有交付证据**时物理删除被拒（`StoryDeleteRefused`，
+  提示改用归档）。软删不删行 ⇒ 证据仍在，所以有交付记录也允许软删。
+- ~~人类 override~~ **已定（批次 4）**：飞书 `/archive <id> <原因>` ⇒ 检查照跑、
+  原因必填、token 带 `override_reason`、写 `domain_events(gate.override)`、
+  原因永久留在 `flow_stories.archived_override_reason`（见 `flow/human_archive.py`）
 - 待办提醒：派发后多久未接单要提醒谁
 - 验收标准的表结构（当前只定义了 `criteria_version` 字段）
 - 调用方的登录态如何换 API token
-- 备份脚本要纳入新增表
+- ~~备份脚本要纳入新增表~~ **已定（批次 4）**：`cron/scheduler._run_backup` 覆盖
+  `memory.db` + `flow.db`，并在副本上**逐表核对** 14 张状态完整性表（缺表 ⇒
+  `status=incomplete` + `missing_tables`，不静默通过）
 - Git 服务端钩子的实现（契约已冻结，待主流程稳定后接入）

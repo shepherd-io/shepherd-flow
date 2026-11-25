@@ -469,7 +469,11 @@ class TestExecutors:
         assert result["status"] == "error"
 
     async def test_backup_backs_up_memory_db(self, _isolated_dbs):
-        """备份内容必须是 **memory.db**（不是 runtime.db）。"""
+        """备份内容必须是 **memory.db**（不是 runtime.db）。
+
+        ⚠️ 契约变更（批次 4）：返回值改为 ``{"status", "dbs": {memory, flow}}``
+        （一份备份现在覆盖两个库，flow.db 还逐表核对 14 张状态表）。
+        """
         memory, runtime = _isolated_dbs["memory"], _isolated_dbs["runtime"]
         for db, marker in ((memory, "memory-marker"), (runtime, "runtime-marker")):
             conn = sqlite3.connect(str(db))
@@ -480,13 +484,63 @@ class TestExecutors:
 
         result = await S.CronScheduler()._run_backup()
         assert result["status"] == "ok"
-        assert str(memory) == result["source"]
+        entry = result["dbs"]["memory"]
+        assert entry["status"] == "ok"
+        assert str(memory) == entry["source"]
 
-        conn = sqlite3.connect(result["path"])
+        conn = sqlite3.connect(entry["path"])
         values = [r[0] for r in conn.execute("SELECT v FROM marker").fetchall()]
         conn.close()
         assert "memory-marker" in values
         assert "runtime-marker" not in values
+
+    async def test_backup_covers_flow_db_and_checks_new_tables(self, _isolated_dbs, tmp_path, monkeypatch):
+        """flow.db 也要备份，并**逐表核对**批次 1/2 加进库的 14 张状态表。
+
+        库要按生产形态造：先 ``ensure_schema()``（存量表），再跑版本化迁移 ——
+        裸库上直接跑迁移会让带 ``requires-table`` 前置的文件整份跳过。
+        """
+        flow_db = tmp_path / "flow.db"
+        monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", str(flow_db))
+        import shepherd.flow.db as flow_mod
+
+        monkeypatch.setattr(flow_mod, "DB_PATH", str(flow_db), raising=False)
+        flow_mod.ensure_schema()
+        MigrationRunner(
+            db_path=str(flow_db),
+            migrations_dir=str(FRAMEWORK_ROOT / "src" / "shepherd" / "migrations"),
+        ).run_all()
+
+        result = await S.CronScheduler()._run_backup()
+        entry = result["dbs"]["flow"]
+        assert entry["status"] == "ok", entry
+        assert entry["tables_checked"] == len(S.NEW_STATE_TABLES) == 14
+        assert entry["missing_tables"] == []
+        # 副本本身真的带着这些表（不是只看文件名）
+        conn = sqlite3.connect(entry["path"])
+        present = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        conn.close()
+        assert set(S.NEW_STATE_TABLES) <= present
+
+    async def test_backup_flags_missing_state_tables(self, _isolated_dbs, tmp_path, monkeypatch):
+        """迁移没跑完的 flow.db ⇒ 备份照样成，但**响亮**地标 incomplete + 缺表名。"""
+        flow_db = tmp_path / "flow.db"
+        monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", str(flow_db))
+        sqlite3.connect(str(flow_db)).close()  # 空库：一张表都没有
+        result = await S.CronScheduler()._run_backup()
+        assert result["status"] == "incomplete"
+        entry = result["dbs"]["flow"]
+        assert entry["status"] == "incomplete"
+        assert set(entry["missing_tables"]) == set(S.NEW_STATE_TABLES)
+
+    async def test_backup_without_flow_db_is_skipped_not_error(self, _isolated_dbs, tmp_path, monkeypatch):
+        """没有 flow.db 的纯 memory 实例：skip，不算备份失败。"""
+        monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", str(tmp_path / "absent" / "flow.db"))
+        result = await S.CronScheduler()._run_backup()
+        assert result["status"] == "ok"
+        assert result["dbs"]["flow"]["status"] == "skipped"
 
     async def test_backup_missing_memory_db_is_error(self, monkeypatch, tmp_path):
         monkeypatch.setenv("SHEPHERD_DB_PATH", str(tmp_path / "nope" / "memory.db"))

@@ -182,9 +182,33 @@ def _archive_now(
     approval_id: str = "",
     approved_by: str = "",
 ) -> str:
-    """执行归档（授权通过 / 无需授权）· Perform the archive."""
-    # 🚪 门禁（影子模式）在 archive_story 里统一问（唯一归档入口），这里只传发起面
-    archived = archive_story(story_id, surface="tools.story_archive")
+    """执行归档（授权通过 / 无需授权）· Perform the archive.
+
+    🚪 门禁（**阻断态**）在 ``archive_story`` 里统一问（唯一归档入口）。已开闸项目不通过
+    时抛 :class:`shepherd.flow.gate.GateBlocked` ⇒ 这里返回 ``status='blocked'``：
+    **智能体路径不给覆盖口子**（覆盖是人类的动作：飞书 ``/archive <id> <原因>``）。
+    """
+    from ..flow.gate import GateBlocked
+
+    try:
+        archived = archive_story(story_id, surface="tools.story_archive")
+    except GateBlocked as blocked:
+        result = blocked.result
+        return json.dumps({
+            "status": "blocked",
+            "error": "gate_blocked",
+            "story_id": story_id,
+            "story_title": getattr(story, "title", ""),
+            "blocker_codes": list(result.codes),
+            "blockers": [b.to_dict() for b in result.blockers],
+            "can_override": bool(result.can_override),
+            "approval_id": approval_id,
+            "message": _locales.t("story.archive_gate_blocked"),
+            "hint": (
+                "A human can override explicitly: /archive <story_id> <reason> "
+                "(reason is recorded and shown on the Story). AI cannot override."
+            ),
+        }, ensure_ascii=False)
     if not archived:
         return json.dumps({
             "status": "not_found",

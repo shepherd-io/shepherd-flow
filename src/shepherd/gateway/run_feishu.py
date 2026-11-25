@@ -415,6 +415,32 @@ def _unfinished_archive_note(story_id: str, story, t) -> str:
         note += "\n" + t("commands.archive_unfinished_note_zero_progress")
     return note
 
+
+def _archive_blocked_note(result, t) -> str:
+    """门禁拦下的人类可读正文（含「怎么显式覆盖」）· Gate-blocked reply text.
+
+    只说三件事：拦下了、哪些项没过、人类怎么显式覆盖 —— 不劝、不解释策略。
+    """
+    title = getattr(result, "story_title", "") or ""
+    story_id = getattr(result, "story_id", "") or ""
+    lines = [t("commands.archive_gate_blocked", title=title, id=story_id)]
+    codes = ", ".join(getattr(result, "blocker_codes", ()) or ())
+    if codes:
+        lines.append(t("commands.archive_gate_blockers", codes=codes))
+    for blocker in list(getattr(result, "blockers", ()) or ())[:5]:
+        for item in list(getattr(blocker, "items", ()) or ())[:3]:
+            lines.append(f"· {item}")
+    lines.append(t("commands.archive_gate_override_hint", id=story_id))
+    return "\n".join(lines)
+
+
+def _archive_override_note(result, t) -> str:
+    """人类覆盖归档的附注（原因永久留痕）· Override note (reason is permanent)."""
+    reason = getattr(result, "override_reason", "") or ""
+    if not reason:
+        return ""
+    return "\n" + t("commands.archive_override_note", reason=reason)
+
 # ── 消息视觉分层：kind ⇒ 形态（设计 design-message-visual-tiers-v1.0）──
 from shepherd.gateway.delivery import (  # noqa: E402
     DeliveryEngine,
@@ -3961,48 +3987,69 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         _mark_processed(message_id)
         return
 
-    # ── /archive [story_id]: 显式归档 Story（done ≠ archived — 归档才终结话题）──
+    # ── /archive [story_id] [原因]: 显式归档 Story（done ≠ archived — 归档才终结话题）──
+    #    人类命令 = **检查后可以显式覆盖**：门禁不通过 ⇒ 先回报 blockers；
+    #    带上原因再发一次 ⇒ 签发带 override_reason 的 token、写审计、原因永久留痕。
     if text.strip().startswith("/archive"):
         t = reporter.locales.t
-        parts = text.strip().split()
+        parts = text.strip().split(maxsplit=2)
         target_id = parts[1] if len(parts) >= 2 else _get_session_story(chat_id, user_id)
+        override_reason = parts[2].strip() if len(parts) >= 3 else ""
         if not target_id:
             _deliver_out(chat_id, t("commands.archive_no_focus"), kind=KIND_RESPONSE)
         else:
             try:
-                from shepherd.flow.db import get_story_opt, ensure_schema, archive_story
+                from shepherd.flow.db import get_story_opt, ensure_schema
+                from shepherd.flow.human_archive import (
+                    STATUS_ALREADY,
+                    STATUS_BLOCKED,
+                    STATUS_NOT_FOUND,
+                    archive_as_human,
+                )
                 ensure_schema()
                 story = get_story_opt(target_id)
                 if story is None:
                     _deliver_out(chat_id, t("commands.story_not_found", id=target_id), kind=KIND_RESPONSE)
-                elif story.status == "archived":
-                    _deliver_out(
-                        chat_id,
-                        t("commands.archive_already", title=story.title, id=target_id),
-                        kind=KIND_RESPONSE,
-                    )
                 else:
-                    # 🚪 门禁（影子模式）在 archive_story 里统一问（唯一归档入口），
-                    #    这里只传发起面（飞书 /archive 的「人类显式放行」行为本批不动）
-                    archived = archive_story(target_id, surface="gateway.feishu.archive")
-                    if archived:
+                    result = archive_as_human(
+                        target_id,
+                        reason=override_reason,
+                        issued_by=user_id,
+                        surface="gateway.feishu.archive",
+                    )
+                    if result.status == STATUS_ALREADY:
+                        _deliver_out(
+                            chat_id,
+                            t("commands.archive_already", title=story.title, id=target_id),
+                            kind=KIND_RESPONSE,
+                        )
+                    elif result.status == STATUS_NOT_FOUND:
+                        _deliver_out(chat_id, t("commands.story_not_found", id=target_id), kind=KIND_RESPONSE)
+                    elif result.status == STATUS_BLOCKED:
+                        # 🚪 门禁启用且不通过：状态未变，只回报清单 + 覆盖方式
+                        _deliver_out(
+                            chat_id, _archive_blocked_note(result, t), kind=KIND_RESPONSE
+                        )
+                    elif result.ok:
                         # 若归档的是当前焦点 → 解绑会话焦点
                         current = _get_session_story(chat_id, user_id)
                         if current == target_id:
                             _unbind_session_story(chat_id, user_id)
                         # 框架事件：Story 归档（终结话题 —— 生命周期通知族）
-                        # 人类显式命令 ⇒ 放行（不要求授权），但**未完成**要提示：
-                        # 归档已执行 + 撤销入口（闸门只拦智能体发起的归档）
                         _deliver_out(
                             chat_id,
                             t("commands.archive_done", title=story.title, id=target_id)
-                            + _unfinished_archive_note(target_id, story, t),
+                            + (
+                                _archive_override_note(result, t)
+                                if result.overrode
+                                else _unfinished_archive_note(target_id, story, t)
+                            ),
                             kind=KIND_FRAMEWORK_EVENT,
                         )
                     else:
                         _deliver_out(
                             chat_id,
-                            t("commands.story_invalid", id=target_id, error="archive failed"),
+                            t("commands.story_invalid", id=target_id, error=result.error or "archive failed"),
                             kind=KIND_RESPONSE,
                         )
             except Exception as e:

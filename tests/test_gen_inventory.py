@@ -37,10 +37,10 @@ class TestRealTree:
         out = tmp_path / "framework-inventory.md"
         result = generate_inventory(src_dir=SRC_DIR, output_path=out)
         assert out.is_file()
-        assert result.module_count == 19          # 模块目录（含 migrations + plugins）
+        assert result.module_count == 20          # 模块目录（含 migrations + plugins + api）
         assert result.tool_count >= 20            # 工具 defs
         assert result.skill_count >= 30           # SKILL.md
-        assert result.migration_count == 24      # 迁移 SQL（021/022 business_lines + 023 核心 + 024 门禁）
+        assert result.migration_count == 26      # 迁移 SQL（023 核心 + 024 门禁 + 025 keys + 026 软删/覆盖）
         assert result.lines > 100
 
     def test_header_has_freshness_marker(self, tmp_path):
@@ -61,7 +61,7 @@ class TestRealTree:
         generate_inventory(src_dir=SRC_DIR, output_path=out)
         text = out.read_text(encoding="utf-8")
         # 模块
-        assert "## 模块 · Modules（19）" in text
+        assert "## 模块 · Modules（20）" in text
         assert "### gateway" in text
         # 工具
         assert "## 工具 · Tools" in text
@@ -72,10 +72,11 @@ class TestRealTree:
         assert "### coding-flow · process" in text
         assert "### coding-philosophy · capability" in text
         # 迁移
-        assert "## 迁移 · Migrations（24）" in text
+        assert "## 迁移 · Migrations（26）" in text
         assert "001_initial_schema.sql" in text
         assert "016_session_lineage.sql" in text
         assert "024_release_gate.sql" in text
+        assert "026_soft_delete_and_override.sql" in text
 
     def test_compact_summary_lists_module_duties(self):
         """compact 摘要：模块名 → 一行职责（供 coding-flow 注入，实时现算）。"""
@@ -85,7 +86,7 @@ class TestRealTree:
         assert "- gateway —" in summary          # 模块行
         assert "- approval —" in summary
         assert "- core —" in summary
-        assert "模块 19" in summary               # 计数
+        assert "模块 20" in summary               # 计数
         assert "framework-inventory.md" in summary  # 指针（完整清单）
 
 

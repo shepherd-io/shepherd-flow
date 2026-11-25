@@ -444,12 +444,18 @@ class TestProcessMessageWiring:
         assert "_build_story_confirm_prompt(existing_story, new_flow)" in src
 
     def test_archive_command_wired(self):
-        """/archive 命令：显式归档（默认当前焦点）+ 归档后解绑焦点。"""
+        """/archive 命令：显式归档（默认当前焦点）+ 归档后解绑焦点。
+
+        ⚠️ 契约变更（批次 4）：人类路径改走 :func:`shepherd.flow.human_archive.archive_as_human`
+        —— 先检查、不通过则回报 blockers，带原因再发一次即**显式覆盖**（原因永久留痕）。
+        因此这里不再断言直接调 ``archive_story``，而是断言「走人类归档编排」。
+        """
         src = _process_message_source()
         assert 'text.strip().startswith("/archive")' in src
         assert "archive_no_focus" in src
         assert "archive_done" in src
-        assert "archive_story(target_id" in src
+        assert "archive_as_human(" in src
+        assert "override_reason" in src
         assert "_unbind_session_story(chat_id, user_id)" in src
 
     def test_continue_handles_done_and_archived(self):

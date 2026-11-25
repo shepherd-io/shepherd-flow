@@ -840,6 +840,10 @@ def expire_awaiting_closure(
     🔴 「归档」走 ``flow.db`` 的**现成出口** ``archive_story``（可 reopen，不删数据）；
     每次归档都留一条 ``expire`` 留痕 —— 「谁把它结算了、凭哪条判据」看得见。
 
+    🚪 **已开闸项目例外**：门禁不通过时**不归档**，改记一条 ``allowed=0`` 的
+    ``expire`` 留痕（「待人工处理」）并退出该 Story 的队列 —— 自动归档不能绕过
+    最终验收与人类门禁。未开闸项目的老行为（超时即归档）保持不动。
+
     Args:
         owner: 队列归属的本体（空 ⇒ **不扫**，直接返回 ``[]``）
         hours: 超时阈值（默认 :data:`AWAIT_CLOSURE_HOURS`）
@@ -872,8 +876,34 @@ def expire_awaiting_closure(
                 continue          # 有人在做 ⇒ 不是被遗弃的
         except Exception:  # noqa: BLE001 - 判据不可读 ⇒ 保守不动
             continue
-        # 🚪 门禁（影子模式）在 archive_story 里统一问（唯一归档入口），这里只传发起面
-        #    （本函数「超时即归档」的老行为本批不动 —— 单独使用的实例仍靠它清理）
+        # 🚪 门禁（**阻断态**）：已开闸项目**不再「超时即归档」** —— 改为标记待人工处理；
+        #    未开闸项目保持老行为（超时归档；单独使用的实例仍靠它清理，行为一字未改）。
+        try:
+            from shepherd.flow import gate as _gate
+
+            verdict = _gate.release_gate(
+                sid, _gate.ACTION_ARCHIVE, issue_token=False
+            )
+        except Exception as exc:  # noqa: BLE001 - 判不出来 ⇒ 走原路径（与改动前一致）
+            logger.warning("story_owner: 待收口结算门禁求值失败（story=%s）: %s", sid, exc)
+            verdict = None
+        if verdict is not None and verdict.enabled and not verdict.ok:
+            codes = ",".join(verdict.codes) or "-"
+            _record(
+                story_id=sid, action=ACTION_EXPIRE, actor=act, prev_owner=who,
+                new_owner=who, trigger=act.channel, allowed=False,
+                reason=(
+                    f"待收口超时但门禁未通过（blockers={codes}）"
+                    "⇒ 标记待人工处理，未归档（已开闸项目不自动归档）"
+                ),
+            )
+            logger.warning(
+                "story_owner: 待收口超时 ⇒ 交人工处理 story=%s（门禁 blockers=%s）· "
+                "gated project: left for a human, NOT archived",
+                sid, codes,
+            )
+            continue
+        # 🚪 通过（或未开闸）⇒ 走 archive_story（唯一归档入口，门禁在那里再问一次并签发 token）
         try:
             changed = _db.archive_story(
                 sid, surface="story_owner.expire_awaiting_closure"

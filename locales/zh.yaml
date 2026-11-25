@@ -284,6 +284,10 @@ commands:
   archive_unfinished_note_zero_progress: "· ⚠️ 注意：尚无任何进展记录（零进展）"
   archive_done: "🗂️ Story 已归档: {title} ({id})（框架事件）\n· 关键事实：已归档（话题终结）、会话焦点已解绑\n· ⚠️ 本会话焦点已释放（下一条消息将新建需求）\n· 你可以：/continue {id} 重新打开即撤销归档"
   archive_already: "Story 已处于归档状态: {title} ({id})"
+  archive_gate_blocked: "🚫 归档被发布门禁拦下：{title}（{id}）—— 状态未变"
+  archive_gate_blockers: "· 未通过项：{codes}"
+  archive_gate_override_hint: "· 人类可以显式覆盖：/archive {id} <原因>（原因会永久留在 Story 上并写审计）"
+  archive_override_note: "· ⚠️ 人类覆盖归档，原因：{reason}（已留在 Story 上 + 写审计）"
   shutting_down: "⚠️ 网关正在关闭，当前任务将被中断。"
   busy_shutting_down: "⚠️ 网关正在关闭，无法执行其他操作。"
   # 忙碌回执（steering A 档 · 排队感知）—— status 由网关拼（elapsed/iteration/tool）
@@ -368,6 +372,7 @@ story:
   archive_reason_fresh: "该 Story 由本会话新建（创建于 {minutes} 分钟前）"
   archive_reason_fresh_unknown: "该 Story 的创建时间未知（按本会话新建处理）"
   archived: "✅ Story 已归档"
+  archive_gate_blocked: "🚫 归档被发布门禁拦下（未完成 / 未验收）—— 状态未变。人类可用 /archive <id> <原因> 显式覆盖。"
   archived_already: "Story 已处于归档状态"
   reopened: "✅ Story 已恢复"
   reopen_not_archived: "只有已归档的 Story 可以恢复（当前状态: {status}）"

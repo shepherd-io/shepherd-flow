@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 from shepherd.paths import get_flow_db_path
 
@@ -35,6 +35,9 @@ class FlowStory:
     reply_channel: str = "none"  # 结果回哪里：feishu | flute | none
     flow: str = ""              # 绑定的已知流程模板名；空 = 未绑定
     flow_status: str = ""       # '' | bound | unbound | pending_selection | awaiting_human
+    # ── 批 4：删除与人类覆盖留痕（迁移 026）──
+    deleted_at_ms: int = 0      # 非空 = 已软删（只对已开闸项目生效）
+    archived_override_reason: str = ""  # 非空 = 这次归档是人类显式覆盖（永久显示）
 
 @dataclass
 class FlowPhase:
@@ -265,8 +268,19 @@ def auto_archive_delivered_story(story_id: str, *, recurring: bool | None) -> st
         return ""
     if (story.status or "").strip() == "archived":
         return ""
-    # 🚪 门禁（影子模式）在 archive_story 里统一问（唯一归档入口），这里只传发起面
-    archive_story(sid, surface="db.auto_archive_delivered_story")
+    # 🚪 门禁（**阻断态**）在 archive_story 里统一问（唯一归档入口），这里只传发起面。
+    #    已开闸项目不通过 ⇒ **不归档**、返回 ""（本次没有归档发生），不向上抛 ——
+    #    自动归档是旁路，拦下是常态，不是异常。
+    from shepherd.flow.gate import GateBlocked
+
+    try:
+        archive_story(sid, surface="db.auto_archive_delivered_story")
+    except GateBlocked as exc:
+        print(
+            f"[flow.db] auto_archive_delivered_story: 门禁未放行，未归档 story={sid}: {exc}",
+            flush=True,
+        )
+        return ""
     return reason
 
 
@@ -1055,7 +1069,7 @@ def find_story_by_trigger(dedup_key: str) -> FlowStory | None:
     row = conn.execute(
         "SELECT s.* FROM flow_stories s "
         "JOIN story_triggers t ON t.story_id = s.id "
-        "WHERE t.dedup_key = ? ORDER BY t.id LIMIT 1",
+        "WHERE t.dedup_key = ?" + _alive_filter(conn, "s.") + " ORDER BY t.id LIMIT 1",
         (key,),
     ).fetchone()
     conn.close()
@@ -1081,8 +1095,15 @@ def list_stories(
         order_dir = "desc"
 
     conn = _connect()
-    where = "WHERE status = ?" if status else ""
-    params: tuple = (status,) if status else ()
+    clauses: list[str] = []
+    params_list: list[object] = []
+    if status:
+        clauses.append("status = ?")
+        params_list.append(status)
+    if _soft_delete_supported(conn):
+        clauses.append("deleted_at_ms IS NULL")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params = tuple(params_list)
 
     total = conn.execute(
         f"SELECT COUNT(*) FROM flow_stories {where}", params
@@ -1112,7 +1133,9 @@ def list_stories(
 
 def get_story(story_id: str) -> FlowStory:
     conn = _connect()
-    row = conn.execute("SELECT * FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
+    row = conn.execute(
+        f"SELECT * FROM flow_stories WHERE id = ?{_alive_filter(conn)}", (story_id,)
+    ).fetchone()
     conn.close()
     if not row:
         raise KeyError(f"Story not found: {story_id}")
@@ -1120,9 +1143,14 @@ def get_story(story_id: str) -> FlowStory:
 
 
 def get_story_opt(story_id: str) -> FlowStory | None:
-    """Get Story by ID; returns None instead of raising when not found."""
+    """Get Story by ID; returns None instead of raising when not found.
+
+    已软删的 Story 与「不存在」同义（``deleted_at_ms IS NOT NULL`` ⇒ ``None``）。
+    """
     conn = _connect()
-    row = conn.execute("SELECT * FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
+    row = conn.execute(
+        f"SELECT * FROM flow_stories WHERE id = ?{_alive_filter(conn)}", (story_id,)
+    ).fetchone()
     conn.close()
     if not row:
         return None
@@ -1154,20 +1182,78 @@ def update_story_status(story_id: str, status: str) -> None:
     conn.close()
 
 
-def _observe_archive_gate(
+def _require_archive_gate(
     story_id: str, *, conn: sqlite3.Connection | None = None, surface: str = ""
-) -> None:
-    """🚪 门禁（影子模式）：归档前问一次，**只记日志、永不阻断**（旁路）。
+) -> str:
+    """🚪 门禁（**阻断态**）：归档前问一次，不通过就抛 :class:`gate.GateBlocked`。
 
     刻意放在 :func:`archive_story` 里而不是各调用点：归档入口只有一个，将来第 N 个
-    调用者不需要（也不应该）记得自己再问一次。关闭态 ``release_gate`` 第一时间放行，
-    这里一行日志都不写；求值异常也只记 WARN。
-    """
-    try:
-        from shepherd.flow import gate as _gate
+    调用者不需要（也不应该）记得自己再问一次。**关闭态** ``release_gate`` 第一时间放行
+    —— 未开闸的项目零开销、零日志、行为与改动前完全一致。
 
-        _gate.observe(story_id, _gate.ACTION_ARCHIVE, surface=surface or "db.archive_story", conn=conn)
-    except Exception:  # noqa: BLE001 - 门禁是旁路，任何失败都不得影响归档
+    Returns:
+        通过时签发的一次性 token（未启用 / 无 gate_tokens 表 ⇒ ``""``）。
+    """
+    from shepherd.flow import gate as _gate
+
+    result = _gate.release_gate(story_id, _gate.ACTION_ARCHIVE, conn=conn)
+    if not result.ok:
+        raise _gate.GateBlocked(result, surface=surface or "db.archive_story")
+    return result.token
+
+
+def _now_ms() -> int:
+    """当前 UTC epoch 毫秒（与契约的 ``*_at_ms`` 同口径）。"""
+    from . import _sqlite_guard as _guard
+
+    return _guard.now_ms()
+
+
+def _consume_archive_token(
+    conn: sqlite3.Connection, token: str, *, now_ms: int
+) -> str:
+    """兑现一次 token：返回它的 ``override_reason``（空 = 普通放行）。
+
+    触发器（024）在 UPDATE 时已经消费过 token；这里只补「没有触发器」的场景
+    （例如库里没装 024），保证 token 仍然一次性。
+    """
+    if not token:
+        return ""
+    try:
+        from . import _sqlite_guard as _guard
+
+        if not _guard.has_table(conn, "gate_tokens"):
+            return ""
+        row = conn.execute(
+            "SELECT override_reason FROM gate_tokens WHERE token = ?", (token,)
+        ).fetchone()
+        reason = str(row[0] or "") if row is not None else ""
+        conn.execute(
+            "UPDATE gate_tokens SET consumed_at_ms = ? "
+            "WHERE token = ? AND consumed_at_ms IS NULL",
+            (int(now_ms), token),
+        )
+        return reason
+    except Exception:  # noqa: BLE001 - 凭证收尾失败不改变已经发生的归档
+        return ""
+
+
+def _mark_archive_override(
+    conn: sqlite3.Connection, story_id: str, reason: str
+) -> None:
+    """把人类覆盖原因落到 Story 上（**永久显示**；列不存在则跳过）。"""
+    if not reason:
+        return
+    try:
+        from . import _sqlite_guard as _guard
+
+        if "archived_override_reason" not in _guard.table_columns(conn, "flow_stories"):
+            return
+        conn.execute(
+            "UPDATE flow_stories SET archived_override_reason = ? WHERE id = ?",
+            (reason, story_id),
+        )
+    except Exception:  # noqa: BLE001 - 留痕失败不改变归档结论
         pass
 
 
@@ -1180,7 +1266,8 @@ def _archive_unchecked(conn: sqlite3.Connection, story_id: str) -> bool:
     cur = conn.execute(
         "UPDATE flow_stories SET status = 'archived', "
         "archived_at = datetime('now', 'localtime'), "
-        "updated_at = datetime('now', 'localtime') WHERE id = ?",
+        "updated_at = datetime('now', 'localtime') WHERE id = ?"
+        + _alive_filter(conn),
         (story_id,),
     )
     return cur.rowcount > 0
@@ -1191,6 +1278,7 @@ def archive_story(
     *,
     conn: sqlite3.Connection | None = None,
     surface: str = "db.archive_story",
+    gate_token: str = "",
 ) -> bool:
     """标记 Story 为已归档 + 记录归档时间 · Mark Story archived with timestamp.
 
@@ -1199,18 +1287,27 @@ def archive_story(
     Story 仍会被后续派单**静默继承**（旧锚点冒充当前脉络）。
     与 TTL 是两条互补的清理路径（见 ``send_message`` 的锚点注释）。
 
-    🚪 门禁（影子模式）也在这里问一次（:func:`_observe_archive_gate`）：四条既有归档
+    🚪 门禁（**阻断态**）也在这里问一次（:func:`_require_archive_gate`）：四条既有归档
     路径（自动归档 / 待收口超时 / 工具 / 飞书命令）与命令服务都经由本函数，
     ``surface`` 由调用方显式传入（默认 ``db.archive_story``），审计里看得出是谁归档的。
+    **未开闸的项目行为与改动前完全一致**；已开闸项目不通过时抛
+    :class:`gate.GateBlocked` 且**一行状态都不写**。
 
     Args:
         story_id: Story id
         conn: 复用调用方连接（**事务归调用方**：不提交、不关连接、不清锚点 ——
             调用方提交后自己调 :func:`forget_story_anchors`）
         surface: 归档发起面（只进日志/审计，不参与判定）
+        gate_token: 已经签发的门禁凭证（**人类覆盖路径专用**：``gate.override_gate``
+            签发后传入）。校验「未消费 + 未过期 + 同 Story 同 action」，不合法一律
+            ``ValueError``；空 = 由本函数自己问门禁。
 
     Returns:
         True if the story existed (row updated), False if not found.
+
+    Raises:
+        gate.GateBlocked: 该项目已开闸且门禁不通过（没有任何写入）。
+        ValueError: 传入的 ``gate_token`` 不存在 / 已消费 / 已过期 / 不匹配。
     """
     sid = str(story_id or "").strip()
     if not sid:
@@ -1219,8 +1316,20 @@ def archive_story(
     working = conn if conn is not None else _connect()
     existed = False
     try:
-        _observe_archive_gate(sid, conn=working, surface=surface)
+        if gate_token:
+            if not _gate_token_usable(
+                working, gate_token, sid, "archive", now_ms=_now_ms()
+            ):
+                raise ValueError(
+                    "archive_story: gate_token 不存在 / 已消费 / 已过期 / 不匹配"
+                )
+            token = gate_token
+        else:
+            token = _require_archive_gate(sid, conn=working, surface=surface)
         existed = _archive_unchecked(working, sid)
+        if existed:
+            override_reason = _consume_archive_token(working, token, now_ms=_now_ms())
+            _mark_archive_override(working, sid, override_reason)
         if owned:
             working.commit()
     finally:
@@ -1278,7 +1387,7 @@ def reopen_story(story_id: str) -> bool:
 def _row_to_story(row: sqlite3.Row) -> FlowStory:
     keys = row.keys()
 
-    def _col(name: str, default: str = "") -> str:
+    def _col(name: str, default: Any = "") -> Any:
         return row[name] if name in keys else default
 
     return FlowStory(
@@ -1296,6 +1405,8 @@ def _row_to_story(row: sqlite3.Row) -> FlowStory:
         reply_channel=_col("reply_channel", "none"),
         flow=_col("flow"),
         flow_status=_col("flow_status"),
+        deleted_at_ms=int(_col("deleted_at_ms", 0) or 0),
+        archived_override_reason=_col("archived_override_reason"),
     )
 
 
@@ -1605,27 +1716,153 @@ def current_phase(story_id: str) -> Optional[FlowPhase]:
 
 # ── Story deletion · 删除 Story ──
 
-def delete_story(story_id: str) -> bool:
-    """Delete a Story and all related phases, tasks, bugs, and progress logs.
+class StoryDeleteRefused(RuntimeError):
+    """删除被拒（有交付证据 ⇒ 不能物理删除，否则证据一起没了）。
 
-    Returns True if the story existed and was deleted, False if not found.
+    ``code`` 是稳定枚举（调用方按 code 分支），``hint`` 是人可读的下一步建议。
     """
+
+    def __init__(self, code: str, message: str, *, hint: str = "") -> None:
+        self.code = code
+        self.hint = hint or ""
+        super().__init__(f"{code}: {message}" + (f" — {hint}" if hint else ""))
+
+
+def story_has_delivery(story_id: str) -> bool:
+    """这条 Story 有没有**未被顶替的交付证据**（有 ⇒ 只能归档，不能物理删除）。"""
     conn = _connect()
-    row = conn.execute("SELECT id FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
-    if not row:
+    try:
+        return _story_has_delivery(conn, story_id)
+    finally:
         conn.close()
+
+
+def _story_has_delivery(conn: sqlite3.Connection, story_id: str) -> bool:
+    from . import _sqlite_guard as _guard
+
+    if not _guard.has_table(conn, "delivery_manifests"):
         return False
-    conn.execute("DELETE FROM flow_progress_log WHERE story_id = ?", (story_id,))
-    conn.execute("DELETE FROM flow_bugs WHERE story_id = ?", (story_id,))
-    conn.execute("DELETE FROM flow_tasks WHERE story_id = ?", (story_id,))
-    conn.execute("DELETE FROM flow_phases WHERE story_id = ?", (story_id,))
-    conn.execute("DELETE FROM flow_stories WHERE id = ?", (story_id,))
-    conn.execute("DELETE FROM story_approvals WHERE story_id = ?", (story_id,))
-    # B 类审批对象随 Story 一起清（FK CASCADE 兜底，这里显式删以防 PRAGMA 未生效）
-    conn.execute("DELETE FROM story_phase_approvals WHERE story_id = ?", (story_id,))
-    conn.commit()
-    conn.close()
-    return True
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM delivery_manifests d JOIN flow_tasks t ON t.id = d.task_id "
+            "WHERE t.story_id = ? AND d.state != 'superseded' LIMIT 1",
+            (story_id,),
+        ).fetchone()
+        return row is not None
+    except Exception:  # noqa: BLE001 - 判不出来按「没有」处理（老库没有交付表）
+        return False
+
+
+def _soft_delete_supported(conn: sqlite3.Connection) -> bool:
+    from . import _sqlite_guard as _guard
+
+    return "deleted_at_ms" in _guard.table_columns(conn, "flow_stories")
+
+
+def _gate_token_usable(
+    conn: sqlite3.Connection, token: str, story_id: str, action: str, *, now_ms: int
+) -> bool:
+    """这只 token 能不能用于本次推进（未消费、未过期、同 Story 同 action）。"""
+    if not token:
+        return False
+    try:
+        from . import _sqlite_guard as _guard
+
+        if not _guard.has_table(conn, "gate_tokens"):
+            return False
+        row = conn.execute(
+            "SELECT 1 FROM gate_tokens WHERE token = ? AND story_id = ? AND action = ? "
+            "AND consumed_at_ms IS NULL AND expires_at_ms > ?",
+            (token, story_id, action, int(now_ms)),
+        ).fetchone()
+        return row is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _alive_filter(conn: sqlite3.Connection, alias: str = "") -> str:
+    """软删过滤片段（``"AND <alias>deleted_at_ms IS NULL"``；列未装 ⇒ ``""``）。
+
+    软删只在**已开闸项目**上发生（``delete_story``），所以未装 026 的库/未开闸的项目
+    读出来的结果与改动前完全一致。
+    """
+    return f" AND {alias}deleted_at_ms IS NULL" if _soft_delete_supported(conn) else ""
+
+
+def delete_story(story_id: str) -> bool:
+    """删除 Story · Delete a Story（**已开闸项目走软删**）。
+
+    判据（顺序即优先级）:
+
+    1. Story 不存在 / 已软删 ⇒ ``False``（幂等）
+    2. **项目已开闸** ⇒ 软删：写 ``deleted_at_ms`` + ``status='deleted'``，关联行全部保留
+       （审计要读得回；对读方等同「不存在」，见 :func:`get_story_opt` / :func:`list_stories`）
+    3. **有交付证据**（未被顶替的 ``delivery_manifests``）⇒ 抛
+       :class:`StoryDeleteRefused`（``task_has_delivery``）—— **物理**删除会把证据一起
+       抹掉；023 的触发器已兜底，这里补**应用层提示**（``hint`` 直接告诉调用方改用归档）
+    4. 未开闸项目 ⇒ 老行为（物理删除 + 关联清理），一行不变
+
+    🔴 顺序说明：软删**不删行**，证据仍在 ⇒ 有交付记录也允许软删（第 2 项先于第 3 项）。
+    「禁止删除」针对的是**物理删除**，不是「禁止从列表里拿掉」。
+
+    Returns:
+        True if a row was deleted (or soft-deleted), False if not found.
+
+    Raises:
+        StoryDeleteRefused: 有交付证据且只能物理删除（未开闸项目）
+    """
+    sid = str(story_id or "").strip()
+    if not sid:
+        return False
+    conn = _connect()
+    try:
+        from . import _sqlite_guard as _guard
+
+        has_soft = "deleted_at_ms" in _guard.table_columns(conn, "flow_stories")
+        row = conn.execute("SELECT id, status FROM flow_stories WHERE id = ?", (sid,)).fetchone()
+        if row is None:
+            return False
+        if has_soft:
+            gone = conn.execute(
+                "SELECT deleted_at_ms FROM flow_stories WHERE id = ?", (sid,)
+            ).fetchone()
+            if gone is not None and gone[0]:
+                return False
+
+        gated = False
+        if has_soft:
+            from shepherd.flow import gate as _gate
+
+            # 项目归属按**唯一真相**（story_project_bindings，经 gate 的同一口径）
+            project_id = _gate.story_project_id(sid, conn=conn)
+            gated = _gate.policy_enabled(project_id, conn=conn)
+        if gated:
+            conn.execute(
+                "UPDATE flow_stories SET deleted_at_ms = ?, status = 'deleted', "
+                "updated_at = datetime('now', 'localtime') WHERE id = ?",
+                (_now_ms(), sid),
+            )
+            conn.commit()
+            return True
+
+        if _story_has_delivery(conn, sid):
+            raise StoryDeleteRefused(
+                "task_has_delivery",
+                "该 Story 已有交付记录，物理删除会连证据一起抹掉",
+                hint="改用归档（story_archive / POST /v1/stories/{id}/archive）",
+            )
+        conn.execute("DELETE FROM flow_progress_log WHERE story_id = ?", (sid,))
+        conn.execute("DELETE FROM flow_bugs WHERE story_id = ?", (sid,))
+        conn.execute("DELETE FROM flow_tasks WHERE story_id = ?", (sid,))
+        conn.execute("DELETE FROM flow_phases WHERE story_id = ?", (sid,))
+        conn.execute("DELETE FROM flow_stories WHERE id = ?", (sid,))
+        conn.execute("DELETE FROM story_approvals WHERE story_id = ?", (sid,))
+        # B 类审批对象随 Story 一起清（FK CASCADE 兜底，这里显式删以防 PRAGMA 未生效）
+        conn.execute("DELETE FROM story_phase_approvals WHERE story_id = ?", (sid,))
+        conn.commit()
+        return True
+    finally:
+        conn.close()
 
 
 # ── Approval CRUD · 审批挂起 ──

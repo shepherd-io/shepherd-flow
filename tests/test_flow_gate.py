@@ -1,4 +1,4 @@
-"""批 1 · 发布门禁：``flow/gate.py`` + 迁移 023/024（影子模式）。
+"""发布门禁：``flow/gate.py`` + 迁移 023/024（批次 4 · **阻断态**）。
 
 覆盖三件事：
 
@@ -6,8 +6,8 @@
    不算 blockers、不写任何表。
 2. **开关有效**：插一行 ``enforce=1`` ⇒ 同一句 ``UPDATE`` 被触发器 ``RAISE(ABORT)``；
    ``release_gate`` 通过时签发的一次性 token 能被消费且不能复用。
-3. **接线不阻断**：四条归档路径走 ``observe``，只记日志；``check_story_complete``
-   保持老签名/老返回形状。
+3. **接线会阻断**：四条归档路径走唯一入口 ``archive_story``，不通过 ⇒ 抛
+   ``GateBlocked``（**一行状态都不写**）；``check_story_complete`` 保持老签名/老返回形状。
 """
 
 from __future__ import annotations
@@ -456,63 +456,47 @@ class TestLegacyL3:
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 五、影子模式接线：observe 不阻断、不抛、不乱写日志
+# 五、阻断态接线：不通过就**不写**（批次 4 把影子换成阻断）
 # ══════════════════════════════════════════════════════════════════════
 
 
-class TestShadowObserve:
-    def test_observe_silent_when_closed(self, env, caplog):
+class TestBlockingWiring:
+    def test_closed_gate_archives_as_before(self, env):
+        """关闭态 ⇒ 归档照旧成功（未开闸项目行为与改动前一致）。"""
         _story(env)
-        with caplog.at_level("WARNING", logger="shepherd.flow.gate"):
-            result = gate.observe("s1", gate.ACTION_ARCHIVE, surface="test")
-        assert result is not None and result.ok is True
-        assert [r for r in caplog.records if "release_gate shadow" in r.getMessage()] == []
+        _phase(env, "s1", status="open")
+        assert env.db.archive_story("s1") is True
+        assert env.db.get_story_opt("s1").status == "archived"
 
-    def test_observe_warns_but_does_not_raise_when_blocked(self, env, caplog):
+    def test_enforced_gate_raises_and_leaves_status_alone(self, env):
         _story(env)
         _phase(env, "s1", status="open")
         _enforce(env)
-        with caplog.at_level("WARNING", logger="shepherd.flow.gate"):
-            result = gate.observe("s1", gate.ACTION_ARCHIVE, surface="test")
-        assert result is not None and result.ok is False
-        assert any("unfinished_phase" in r.getMessage() for r in caplog.records)
+        with pytest.raises(gate.GateBlocked) as caught:
+            env.db.archive_story("s1", surface="test")
+        assert caught.value.surface == "test"
+        assert "unfinished_phase" in caught.value.result.codes
+        assert env.db.get_story_opt("s1").status == "in_progress"
 
-    def test_observe_swallows_errors(self, env, monkeypatch):
-        def _boom(*args, **kwargs):
-            raise RuntimeError("gate exploded")
-
-        monkeypatch.setattr(gate, "release_gate", _boom)
-        assert gate.observe("s1", gate.ACTION_ARCHIVE, surface="test") is None
-
-    def test_auto_archive_path_calls_gate_but_still_archives(self, env, monkeypatch):
-        """交付后自动归档：门禁被问过一次，且**照旧归档**（影子模式不阻断）。"""
+    def test_auto_archive_path_returns_empty_and_keeps_story(self, env):
+        """交付后自动归档：已开闸项目被拦 ⇒ 返回 ""、Story 不动（不向上抛）。"""
         _story(env)
         env.conn.execute(
             "UPDATE flow_stories SET created_by_incarnation='agent-a#1' WHERE id='s1'"
         )
         env.conn.commit()
         _phase(env, "s1", status="open")  # 未完成 ⇒ 门禁（启用态）会报 blockers
+        _enforce(env)
 
-        seen: list[tuple[str, str]] = []
-        real_observe = gate.observe
-
-        def _spy(story_id, action=gate.ACTION_ARCHIVE, **kwargs):
-            seen.append((story_id, action))
-            return real_observe(story_id, action, **kwargs)
-
-        monkeypatch.setattr(gate, "observe", _spy)
-        reason = env.db.auto_archive_delivered_story("s1", recurring=False)
-
-        assert reason == env.db.ARCHIVE_REASON_INCARNATION
-        assert seen == [("s1", "archive")]
-        assert env.db.get_story_opt("s1").status == "archived"
+        assert env.db.auto_archive_delivered_story("s1", recurring=False) == ""
+        assert env.db.get_story_opt("s1").status == "in_progress"
 
     def test_four_archive_paths_are_wired(self):
-        """四条归档路径都必须问门禁 —— 但**只经单一入口**（批 2 收口）。
+        """四条归档路径都必须把「发起面」传进唯一归档入口。
 
-        批次 1 的写法是「每个调用点各自 ``_gate.observe``」，第 5 个调用者一定漏。
-        现在 observe 收进 ``flow.db.archive_story``，调用点只声明 ``surface``：
-        断言变成「四条路径都传了 surface」+「除唯一入口外没人自己 observe」。
+        批次 1 的写法是「每个调用点各自 ``_gate.observe``」，第 5 个调用者一定漏；
+        批次 2 收进 ``flow.db.archive_story``；批次 4 删除 ``observe``（改为阻断）。
+        断言：四条路径都传了 surface + 没有任何调用点自己 observe。
         """
         surfaces = {
             "flow/db.py": "db.auto_archive_delivered_story",
@@ -523,8 +507,7 @@ class TestShadowObserve:
         for rel, surface in surfaces.items():
             text = (REPO_ROOT / "src" / "shepherd" / rel).read_text(encoding="utf-8")
             assert f'surface="{surface}"' in text, f"{rel} 的归档路径没把发起面传下去"
-            if rel != "flow/db.py":
-                assert "_gate.observe(" not in text, f"{rel} 不该自己再问门禁（会重复记账）"
+            assert "gate.observe" not in text, f"{rel} 还在用已删除的 observe"
 
 
 # ══════════════════════════════════════════════════════════════════════

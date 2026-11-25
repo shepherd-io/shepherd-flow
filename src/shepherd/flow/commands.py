@@ -1512,9 +1512,17 @@ def archive(
                     current_revision=current,
                 )
             already = str(story["status"] or "").strip().lower() == "archived"
-            existed = flow_db.archive_story(
-                story_s, conn=conn, surface="flow.commands.archive"
-            )
+            try:
+                existed = flow_db.archive_story(
+                    story_s, conn=conn, surface="flow.commands.archive"
+                )
+            except gate.GateBlocked as blocked:
+                return _fail(
+                    CODE_GATE_BLOCKED,
+                    "归档被门禁拦下",
+                    blockers=[b.to_dict() for b in blocked.result.blockers],
+                    blocker_codes=list(blocked.result.codes),
+                )
             if not existed:
                 return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
             conn.execute(
