@@ -121,6 +121,24 @@ def _adapter(*, token="tok") -> FluteAdapter:
     return a
 
 
+@pytest.fixture(autouse=True)
+def _isolated_shepherd_home(tmp_path, monkeypatch):
+    """把 `SHEPHERD_HOME` 指到临时目录 —— **本模块不得读真实数据目录**。
+
+    根因：`FluteAdapter.__init__` 由 `agent_id`（`shepherd:muyangren`）推出
+    `profile_id=muyangren`，随后 `read_sync_cursors()` 读
+    `$SHEPHERD_HOME/profiles/muyangren/flute-sync.json`。真跑过网关的机器上该文件
+    有游标 ⇒ 适配器在握手后补发一帧 `{"type":"sync","cursors":{...}}`，把「只断言
+    hello_ack / 老服务端零发送」的用例打成假红（与本次改动无关，属环境依赖红）。
+
+    与 `test_flute_device_sync.py` 的 `_isolated_profiles` 同源手法：路径是**调用期**
+    解析（`paths.get_profiles_dir()`），所以 monkeypatch 环境变量即生效。这里隔离
+    整个模块（autouse），不只两条用例 —— 免得以后新加用例再踩同一个坑。
+    """
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    yield tmp_path
+
+
 async def _drive(monkeypatch, frames: list[str], *, received: list | None = None):
     ws = _FakeWS(frames)
     monkeypatch.setattr(

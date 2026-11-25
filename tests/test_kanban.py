@@ -409,18 +409,46 @@ class TestCronScheduler:
             count = conn.execute("SELECT COUNT(*) FROM cron_jobs").fetchone()[0]
         assert count == 3  # still 3, no duplicates
 
-    def test_backup_creates_file(self):
-        """31. Backup job creates a backup file."""
+    def test_backup_creates_file(self, tmp_path, monkeypatch):
+        """31. Backup job covers both memory.db and flow.db.
+
+        契约（批次 4，`_run_backup`）：返回 `{"status", "dbs": {"memory", "flow"}}`
+        —— 一份备份覆盖两个库，**没有顶层 `path`**（两个库的语义下它自己是歧义的；
+        生产侧无人读它，见批次 4b 裁定）。flow 侧还要逐表核对状态表。
+        """
         from shepherd.cron.scheduler import CronScheduler
+        import shepherd.flow.db as flow_mod
+
+        # 库要按生产形态造：先 `ensure_schema()`（存量表），再跑版本化迁移 ——
+        # 裸库直接跑迁移会让带 requires-table 前置的文件整份跳过（缺表 ⇒ incomplete）。
+        flow_db = tmp_path / "flow.db"
+        monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", str(flow_db))
+        monkeypatch.setattr(flow_mod, "DB_PATH", str(flow_db), raising=False)
+        flow_mod.ensure_schema()
+        MigrationRunner(
+            db_path=str(flow_db),
+            migrations_dir=str(
+                Path(__file__).parent.parent / "src" / "shepherd" / "migrations"
+            ),
+        ).run_all()
 
         scheduler = CronScheduler()
         result = asyncio.run(scheduler._run_backup())
-        assert result["status"] == "ok"
-        assert "path" in result
-        assert os.path.isfile(result["path"])
+
+        assert result["status"] == "ok", result
+
+        memory = result["dbs"]["memory"]
+        assert memory["status"] == "ok", memory
+        assert os.path.isfile(memory["path"])
+
+        flow = result["dbs"]["flow"]
+        assert flow["status"] == "ok", flow
+        assert flow["missing_tables"] == []
+        assert os.path.isfile(flow["path"])
 
         # Cleanup
-        os.unlink(result["path"])
+        os.unlink(memory["path"])
+        os.unlink(flow["path"])
 
     def test_cleanup_no_crash(self):
         """32. Cleanup job runs without errors."""
