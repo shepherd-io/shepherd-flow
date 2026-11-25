@@ -1,0 +1,528 @@
+"""``flow/commands.py`` 单测（批 2）。
+
+覆盖卡片验收项：
+
+1. **并发领取** —— 20 轮 × 2 进程同时 claim 同一任务，成功数恒为 1，另一个 409
+   ``already_claimed``
+2. **幂等重放** —— 同一 ``Idempotency-Key`` 重放 5 次，只产生 1 个 claim / 1 个 delivery
+3. **旧 fence** —— 旧租约的写一律 409，新执行者状态不变
+4. **验收独立性** —— A 交付、A 的另一个分身验收 ⇒ 403 ``self_acceptance_denied``
+5. 每条成功命令写一条 ``domain_events``；冲突码可区分
+
+机器约束（卡片评论）：本文件是**定向**测试，不起 gateway、不跑全量。
+"""
+
+from __future__ import annotations
+
+import multiprocessing as mp
+import sqlite3
+
+import _flow_foundation_db as fx
+import pytest
+
+from shepherd.flow import commands, db as flow_db, events, subjects
+
+PRJ = "prj-1"
+OWNER = "human-h1"
+
+
+@pytest.fixture()
+def world(tmp_path, monkeypatch):
+    """一张小世界：一个项目 + 两个 owner 下的三个 agent。"""
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
+    path = tmp_path / "flow-commands.db"
+    conn = fx.make_db(path)
+    fx.add_project(conn, PRJ)
+    # A 与 A2 同一个 owner（h1）—— 验收独立性的反例；B 属另一个 owner（h2）
+    fx.add_account(conn, "agent-a", owner_uid=OWNER)
+    fx.add_account(conn, "agent-a2", owner_uid=OWNER)
+    fx.add_account(conn, "agent-b", owner_uid="human-h2")
+    fx.add_account(conn, OWNER, kind="human")
+    fx.add_member(conn, "agent-a", "developer")
+    fx.add_member(conn, "agent-a2", "maintainer")
+    fx.add_member(conn, "agent-b", "maintainer")
+    fx.add_member(conn, OWNER, "owner")
+    yield SimpleWorld(conn, str(path))
+    conn.close()
+
+
+class SimpleWorld:
+    """测试用世界：造 Story / Phase / Task，并提供三条主体的凭据。"""
+
+    def __init__(self, conn: sqlite3.Connection, path: str) -> None:
+        self.conn = conn
+        self.path = path
+        self.cred = {
+            "agent-a": subjects.Credential("agent-a", key_label="k-a", device_label="box-a"),
+            "agent-a2": subjects.Credential("agent-a2", key_label="k-a2"),
+            "agent-b": subjects.Credential("agent-b", key_label="k-b"),
+            OWNER: subjects.Credential(OWNER, key_label="k-h", verified=True),
+        }
+        self._phase_seq = 0
+
+    # ── 造数据 ──────────────────────────────────────────────
+    def story(self, title: str = "S") -> str:
+        result = commands.create_story(
+            self.cred["agent-a"], project_id=PRJ, title=title, content="c"
+        )
+        assert result.ok, result.to_dict()
+        return result.data["story_id"]
+
+    def task(self, story_id: str, *, assignee: str = "", title: str = "T") -> str:
+        self._phase_seq += 1
+        phase = flow_db.create_phase(story_id, f"P{self._phase_seq}", self._phase_seq)
+        task = flow_db.create_task(
+            phase.id, story_id, title, sequence=self._phase_seq, assignee=assignee
+        )
+        return task.id
+
+    def claim(self, uid: str, task_id: str, **kwargs) -> commands.CommandResult:
+        return commands.claim(self.cred[uid], task_id=task_id, lease_seconds=120, **kwargs)
+
+    def deliver(self, uid: str, task_id: str, fence: int, **kwargs) -> commands.CommandResult:
+        return commands.submit_delivery(
+            self.cred[uid],
+            task_id=task_id,
+            fence=fence,
+            artifacts=[{"kind": "git_commit", "uri": "repo@deadbeef", "sha256": "a" * 64}],
+            **kwargs,
+        )
+
+    # ── 查数据 ──────────────────────────────────────────────
+    def one(self, sql: str, params: tuple = ()) -> sqlite3.Row:
+        row = self.conn.execute(sql, params).fetchone()
+        assert row is not None, sql
+        return row
+
+    def count(self, sql: str, params: tuple = ()) -> int:
+        return int(self.conn.execute(sql, params).fetchone()[0])
+
+
+# ── 七条命令：端到端 ────────────────────────────────────────────────────
+
+
+def test_seven_commands_happy_path_and_events(world):
+    story_id = world.story()
+    task_id = world.task(story_id)
+
+    dispatched = commands.dispatch(world.cred["agent-b"], task_id=task_id, to_uid="agent-a")
+    assert dispatched.ok, dispatched.to_dict()
+    assert dispatched.data["assignee"] == "agent-a"
+
+    claimed = world.claim("agent-a", task_id)
+    assert claimed.ok and claimed.http_status == 201
+    fence = claimed.data["fence"]
+    assert fence == 1
+    assert world.one("SELECT status FROM flow_tasks WHERE id = ?", (task_id,))["status"] == "in_progress"
+
+    delivered = world.deliver("agent-a", task_id, fence)
+    assert delivered.ok and delivered.http_status == 201
+    assert delivered.data["evidence_level"] == "verified"
+
+    accepted = commands.accept(world.cred["agent-b"], delivery_id=delivered.data["delivery_id"])
+    assert accepted.ok, accepted.to_dict()
+    assert accepted.data["verdict"] == "pass"
+    task_row = world.one("SELECT status, verified_delivery_id FROM flow_tasks WHERE id = ?", (task_id,))
+    assert task_row["status"] == "done"
+    assert task_row["verified_delivery_id"] == delivered.data["delivery_id"]
+
+    completed = commands.complete(world.cred["agent-b"], story_id=story_id)
+    assert completed.ok, completed.to_dict()
+    assert completed.data["status"] == "done"
+
+    archived = commands.archive(world.cred[OWNER], story_id=story_id, reason="验收通过")
+    assert archived.ok, archived.to_dict()
+    assert world.one("SELECT status FROM flow_stories WHERE id = ?", (story_id,))["status"] == "archived"
+
+    actions = [e.action for e in events.list_after(0, conn=world.conn)]
+    assert actions == [
+        "story.created",
+        "task.dispatched",
+        "task.claimed",
+        "delivery.submitted",
+        "acceptance.decided",
+        "story.completed",
+        "story.archived",
+    ]
+
+
+def test_create_story_requires_project_membership(world):
+    world.conn.execute("DELETE FROM project_members WHERE uid = 'agent-a2'")
+    world.conn.commit()
+    result = commands.create_story(world.cred["agent-a2"], project_id=PRJ, title="X")
+    assert result.ok is False
+    assert result.code == subjects.CODE_FORBIDDEN_PROJECT
+    assert result.http_status == 403
+
+
+def test_create_story_unknown_project_is_indistinguishable_from_forbidden(world):
+    """不存在与无权限**不区分**（避免探测）：命令层一律 ``forbidden_project``，
+    接口层再统一映射成 404（设计 §12「项目不可见与不存在统一 404」）。"""
+    result = commands.create_story(world.cred["agent-a"], project_id="prj-missing", title="X")
+    assert result.code == subjects.CODE_FORBIDDEN_PROJECT
+    assert result.http_status == 403
+
+
+def test_dispatch_rejects_unknown_target(world):
+    story_id = world.story()
+    task_id = world.task(story_id)
+    result = commands.dispatch(world.cred["agent-b"], task_id=task_id, to_uid="ghost")
+    assert result.code == commands.CODE_INVALID_ARGUMENT
+
+
+# ── ① 并发领取：20 轮 × 2 进程 ──────────────────────────────────────────
+
+
+def _claim_worker(db_path: str, task_id: str, uid: str, barrier, queue) -> None:
+    """子进程：连自己的连接 → 与对手同点起跑 → 领取 → 回传结果。"""
+    conn = sqlite3.connect(
+        f"file:{db_path}?mode=rw", uri=True, timeout=30.0, isolation_level=None
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    try:
+        barrier.wait(timeout=60)
+        result = commands.claim(
+            subjects.Credential(uid), task_id=task_id, lease_seconds=120, conn=conn
+        )
+        queue.put((uid, result.ok, result.code, result.http_status))
+    finally:
+        conn.close()
+
+
+def test_concurrent_claim_only_one_wins(world):
+    ctx = mp.get_context("fork")
+    story_id = world.story("并发领取")
+    rounds = 20
+    for index in range(rounds):
+        task_id = world.task(story_id, title=f"T{index}")
+        barrier = ctx.Barrier(2)
+        queue = ctx.Queue()
+        procs = [
+            ctx.Process(target=_claim_worker, args=(world.path, task_id, uid, barrier, queue))
+            for uid in ("agent-a", "agent-b")
+        ]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(timeout=60)
+            assert proc.exitcode == 0, f"round {index}: worker 崩了 exitcode={proc.exitcode}"
+        results = [queue.get(timeout=30), queue.get(timeout=30)]
+
+        winners = [item for item in results if item[1]]
+        assert len(winners) == 1, f"round {index}: {results}"
+        losers = [item for item in results if not item[1]]
+        assert losers[0][2] == commands.CODE_ALREADY_CLAIMED, f"round {index}: {results}"
+        assert losers[0][3] == 409
+
+        assert world.count(
+            "SELECT COUNT(*) FROM task_claims WHERE task_id = ? AND state = 'active'", (task_id,)
+        ) == 1
+
+
+# ── ② 幂等重放 ──────────────────────────────────────────────────────────
+
+
+def test_idempotent_claim_replay_five_times(world):
+    story_id = world.story("幂等")
+    task_id = world.task(story_id)
+    first = world.claim("agent-a", task_id, idempotency_key="idem-claim-fixed")
+    assert first.ok and first.replayed is False
+    keys = [first.data["claim_id"], first.data["fence"]]
+    replays = [
+        world.claim("agent-a", task_id, idempotency_key="idem-claim-fixed") for _ in range(4)
+    ]
+    for replay in replays:
+        assert replay.ok is True
+        assert replay.replayed is True
+        assert replay.data["claim_id"] == first.data["claim_id"]
+    assert world.count("SELECT COUNT(*) FROM task_claims WHERE task_id = ?", (task_id,)) == 1
+    assert world.count(
+        "SELECT COUNT(*) FROM idempotency_keys WHERE key = 'idem-claim-fixed'"
+    ) == 1
+    assert keys[1] == 1
+
+
+def test_idempotent_key_with_different_body_is_mismatch(world):
+    story_id = world.story("幂等冲突")
+    task_id = world.task(story_id)
+    assert world.claim("agent-a", task_id, idempotency_key="idem-shared").ok
+    other = commands.claim(
+        world.cred["agent-a"],
+        task_id=task_id,
+        lease_seconds=300,  # 同一把键、不同请求体
+        idempotency_key="idem-shared",
+    )
+    assert other.ok is False
+    assert other.code == commands.CODE_IDEMPOTENCY_MISMATCH
+    assert other.http_status == 409
+
+
+def test_idempotent_delivery_replay_five_times(world):
+    story_id = world.story("交付幂等")
+    task_id = world.task(story_id)
+    fence = world.claim("agent-a", task_id).data["fence"]
+    first = world.deliver("agent-a", task_id, fence, idempotency_key="idem-delivery-fixed")
+    assert first.ok
+    for _ in range(4):
+        replay = world.deliver("agent-a", task_id, fence, idempotency_key="idem-delivery-fixed")
+        assert replay.ok is True
+        assert replay.data["delivery_id"] == first.data["delivery_id"]
+    assert world.count(
+        "SELECT COUNT(*) FROM delivery_manifests WHERE task_id = ?", (task_id,)
+    ) == 1
+
+
+# ── ③ 旧 fence ──────────────────────────────────────────────────────────
+
+
+def test_old_fence_is_rejected_and_new_holder_untouched(world):
+    story_id = world.story("旧 fence")
+    task_id = world.task(story_id)
+    t0 = 1_800_000_000_000
+    first = world.claim("agent-a", task_id, now_ms=t0)
+    assert first.ok and first.data["fence"] == 1
+
+    # 租约过期后换人领取：fence 单调 +1，旧 claim 落 expired
+    second = world.claim("agent-b", task_id, now_ms=t0 + 121_000)
+    assert second.ok, second.to_dict()
+    assert second.data["fence"] == 2
+    assert world.one(
+        "SELECT state FROM task_claims WHERE claim_id = ?", (first.data["claim_id"],)
+    )["state"] == "expired"
+
+    stale = world.deliver("agent-a", task_id, first.data["fence"], now_ms=t0 + 130_000)
+    assert stale.ok is False
+    assert stale.code == commands.CODE_STALE_FENCE, stale.to_dict()
+    assert stale.http_status == 409
+
+    assert world.count(
+        "SELECT COUNT(*) FROM delivery_manifests WHERE task_id = ?", (task_id,)
+    ) == 0
+    task_row = world.one("SELECT status, verified_delivery_id FROM flow_tasks WHERE id = ?", (task_id,))
+    assert task_row["status"] == "in_progress"
+    assert task_row["verified_delivery_id"] == ""
+    assert world.one(
+        "SELECT state FROM task_claims WHERE claim_id = ?", (second.data["claim_id"],)
+    )["state"] == "active"
+
+
+def test_expired_lease_blocks_delivery_and_reopens_task(world):
+    story_id = world.story("租约过期")
+    task_id = world.task(story_id)
+    t0 = 1_800_000_000_000
+    claimed = world.claim("agent-a", task_id, now_ms=t0)
+    late = world.deliver("agent-a", task_id, claimed.data["fence"], now_ms=t0 + 121_000)
+    assert late.ok is False
+    assert late.code == commands.CODE_LEASE_EXPIRED, late.to_dict()
+    assert world.one(
+        "SELECT state FROM task_claims WHERE claim_id = ?", (claimed.data["claim_id"],)
+    )["state"] == "expired"
+    assert world.one("SELECT status FROM flow_tasks WHERE id = ?", (task_id,))["status"] == "open"
+
+
+def test_delivery_without_claim_is_no_active_claim(world):
+    story_id = world.story("无领取")
+    task_id = world.task(story_id, assignee="agent-a")
+    result = world.deliver("agent-a", task_id, 1)
+    assert result.code == commands.CODE_NO_ACTIVE_CLAIM
+    assert result.http_status == 409
+
+
+def test_delivery_requires_content_hash(world):
+    story_id = world.story("无哈希")
+    task_id = world.task(story_id)
+    fence = world.claim("agent-a", task_id).data["fence"]
+    result = commands.submit_delivery(
+        world.cred["agent-a"],
+        task_id=task_id,
+        fence=fence,
+        artifacts=[{"kind": "build", "uri": "s3://bucket/app.apk"}],
+    )
+    assert result.code == commands.CODE_INVALID_ARGUMENT
+
+
+# ── ④ 验收独立性（owner 级）────────────────────────────────────────────
+
+
+def test_self_acceptance_denied_across_incarnations(world):
+    """A 交付、A 的另一个分身（同 owner）验收 ⇒ 403 self_acceptance_denied。"""
+    story_id = world.story("自验")
+    task_id = world.task(story_id)
+    fence = world.claim("agent-a", task_id).data["fence"]
+    delivery_id = world.deliver("agent-a", task_id, fence).data["delivery_id"]
+
+    denied = commands.accept(world.cred["agent-a2"], delivery_id=delivery_id)
+    assert denied.ok is False
+    assert denied.code == commands.CODE_SELF_ACCEPTANCE_DENIED
+    assert denied.http_status == 403
+    assert world.count(
+        "SELECT COUNT(*) FROM acceptance_tasks WHERE delivery_id = ?", (delivery_id,)
+    ) == 0
+
+    allowed = commands.accept(world.cred["agent-b"], delivery_id=delivery_id)
+    assert allowed.ok is True
+    assert allowed.data["verdict"] == "pass"
+
+
+def test_acceptance_verdict_is_not_overwritable(world):
+    story_id = world.story("结论不可覆盖")
+    task_id = world.task(story_id)
+    fence = world.claim("agent-a", task_id).data["fence"]
+    delivery_id = world.deliver("agent-a", task_id, fence).data["delivery_id"]
+    assert commands.accept(world.cred["agent-b"], delivery_id=delivery_id).ok
+    again = commands.accept(world.cred["agent-b"], delivery_id=delivery_id, verdict="reject")
+    assert again.code == commands.CODE_ACCEPTANCE_CLOSED
+    assert again.http_status == 409
+
+
+def test_reject_clears_verified_delivery(world):
+    story_id = world.story("退回")
+    task_id = world.task(story_id)
+    fence = world.claim("agent-a", task_id).data["fence"]
+    delivery_id = world.deliver("agent-a", task_id, fence).data["delivery_id"]
+    rejected = commands.accept(world.cred["agent-b"], delivery_id=delivery_id, verdict="reject")
+    assert rejected.ok is True
+    assert world.one("SELECT state FROM delivery_manifests WHERE delivery_id = ?", (delivery_id,))[
+        "state"
+    ] == "rejected"
+    assert world.one(
+        "SELECT verified_delivery_id FROM flow_tasks WHERE id = ?", (task_id,)
+    )["verified_delivery_id"] == ""
+
+
+# ── 冲突码可分：依赖 / 版本 ─────────────────────────────────────────────
+
+
+def test_dependency_unmet(world):
+    story_id = world.story("依赖")
+    upstream = world.task(story_id, title="upstream")
+    downstream = world.task(story_id, title="downstream")
+    world.conn.execute(
+        "INSERT INTO task_dependencies (task_id, depends_on, created_at_ms) VALUES (?, ?, 1)",
+        (downstream, upstream),
+    )
+    world.conn.commit()
+    blocked = world.claim("agent-a", downstream)
+    assert blocked.ok is False
+    assert blocked.code == commands.CODE_DEPENDENCY_UNMET
+    assert blocked.data["pending"] == [upstream]
+
+    # 上游 done 之后可领
+    world.conn.execute("UPDATE flow_tasks SET status = 'done' WHERE id = ?", (upstream,))
+    world.conn.commit()
+    assert world.claim("agent-a", downstream).ok is True
+
+
+def test_version_conflict(world):
+    story_id = world.story("版本")
+    task_id = world.task(story_id)
+    result = world.claim("agent-a", task_id, expected_revision=7)
+    assert result.code == commands.CODE_VERSION_CONFLICT
+    assert result.http_status == 409
+    assert result.data["current_revision"] == 0
+
+
+# ── 门禁：完成判定只问一次（关闭态放行 / 启用态拦）────────────────────
+
+
+def test_complete_passes_when_gate_disabled(world):
+    story_id = world.story("门禁关闭")
+    world.task(story_id)
+    result = commands.complete(world.cred["agent-b"], story_id=story_id)
+    assert result.ok is True
+    assert result.data["gate"]["policy"] == "disabled"
+
+
+def test_complete_blocked_when_gate_enforced(world):
+    world.conn.executescript(
+        "CREATE TABLE IF NOT EXISTS gate_policy ("
+        " project_id TEXT PRIMARY KEY, enforce INTEGER NOT NULL DEFAULT 0)"
+    )
+    world.conn.execute("INSERT INTO gate_policy (project_id, enforce) VALUES (?, 1)", (PRJ,))
+    world.conn.commit()
+    story_id = world.story("门禁启用")
+    world.task(story_id)  # 未完成的任务 ⇒ unfinished_task / unfinished_phase
+    result = commands.complete(world.cred["agent-b"], story_id=story_id)
+    assert result.ok is False
+    assert result.code == commands.CODE_GATE_BLOCKED
+    assert result.http_status == 409
+    assert "unfinished_task" in result.data["blocker_codes"]
+    assert world.one("SELECT status FROM flow_stories WHERE id = ?", (story_id,))["status"] == "open"
+
+
+# ── 归档权限 ────────────────────────────────────────────────────────────
+
+
+def test_archive_requires_project_owner(world):
+    story_id = world.story("归档权限")
+    denied = commands.archive(world.cred["agent-b"], story_id=story_id)
+    assert denied.code == subjects.CODE_FORBIDDEN_ROLE
+    assert denied.http_status == 403
+    assert world.one("SELECT status FROM flow_stories WHERE id = ?", (story_id,))["status"] == "open"
+    assert commands.archive(world.cred[OWNER], story_id=story_id).ok is True
+
+
+# ── 撤权：在途 claim 标 revoked ─────────────────────────────────────────
+
+
+def test_revoke_claims_marks_in_flight_claims_revoked(world):
+    story_id = world.story("撤权")
+    task_one = world.task(story_id, title="T1")
+    task_two = world.task(story_id, title="T2")
+    assert world.claim("agent-a", task_one).ok
+    assert world.claim("agent-a", task_two).ok
+
+    result = commands.revoke_claims("agent-a", actor_uid="human-h1", note="账号停用")
+    assert result.ok is True
+    assert result.data["count"] == 2
+    assert world.count(
+        "SELECT COUNT(*) FROM task_claims WHERE uid = 'agent-a' AND state = 'revoked'"
+    ) == 2
+    assert world.count(
+        "SELECT COUNT(*) FROM flow_tasks WHERE id IN (?, ?) AND status = 'open'",
+        (task_one, task_two),
+    ) == 2
+    # 新执行者可以接手（撤权释放租约，不阻塞）
+    assert world.claim("agent-b", task_one).ok is True
+
+
+def test_release_claim_by_self_then_other_can_claim(world):
+    story_id = world.story("释放")
+    task_id = world.task(story_id)
+    claim = world.claim("agent-a", task_id)
+    released = commands.release_claim(
+        world.cred["agent-a"], claim_id=claim.data["claim_id"], reason="released"
+    )
+    assert released.ok, released.to_dict()
+    assert world.one("SELECT status FROM flow_tasks WHERE id = ?", (task_id,))["status"] == "open"
+    assert world.claim("agent-b", task_id).data["fence"] == 2
+
+
+def test_release_claim_by_other_subject_is_denied(world):
+    story_id = world.story("代释放")
+    task_id = world.task(story_id)
+    claim = world.claim("agent-a", task_id)
+    denied = commands.release_claim(
+        world.cred["agent-b"], claim_id=claim.data["claim_id"], reason="released"
+    )
+    assert denied.ok is False
+    assert denied.http_status in (403, 409)
+
+
+# ── 迁移前置：缺表显式失败，不静默降级 ─────────────────────────────────
+
+
+def test_missing_migration_is_explicit(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent.db"))
+    conn = fx.make_db(tmp_path / "legacy.db", with_contract=False)
+    result = commands.create_story(
+        subjects.Credential("agent-a"),
+        project_id=PRJ,
+        title="X",
+        conn=conn,
+    )
+    conn.close()
+    assert result.ok is False
+    assert result.code == commands.CODE_INTERNAL_ERROR
+    assert "023" in result.data["message"]

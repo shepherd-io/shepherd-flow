@@ -508,18 +508,23 @@ class TestShadowObserve:
         assert env.db.get_story_opt("s1").status == "archived"
 
     def test_four_archive_paths_are_wired(self):
-        """四条归档路径都必须显式问门禁（源码级断言，防被顺手删掉）。"""
-        targets = {
-            "flow/db.py": ("def auto_archive_delivered_story", "# ── DB connection ──"),
-            "flow/story_owner.py": ("def expire_awaiting_closure", "# ④ 转让 · Transfer"),
-            "tools/story_archive.py": ("def _archive_now", "def _denied_no_channel"),
-            "gateway/run_feishu.py": ("# ── /archive [story_id]", "# ── /tools on|off"),
+        """四条归档路径都必须问门禁 —— 但**只经单一入口**（批 2 收口）。
+
+        批次 1 的写法是「每个调用点各自 ``_gate.observe``」，第 5 个调用者一定漏。
+        现在 observe 收进 ``flow.db.archive_story``，调用点只声明 ``surface``：
+        断言变成「四条路径都传了 surface」+「除唯一入口外没人自己 observe」。
+        """
+        surfaces = {
+            "flow/db.py": "db.auto_archive_delivered_story",
+            "flow/story_owner.py": "story_owner.expire_awaiting_closure",
+            "tools/story_archive.py": "tools.story_archive",
+            "gateway/run_feishu.py": "gateway.feishu.archive",
         }
-        for rel, (start, end) in targets.items():
+        for rel, surface in surfaces.items():
             text = (REPO_ROOT / "src" / "shepherd" / rel).read_text(encoding="utf-8")
-            begin = text.index(start)
-            body = text[begin : text.index(end, begin)]
-            assert "_gate.observe(" in body, f"{rel} 的归档路径没接门禁"
+            assert f'surface="{surface}"' in text, f"{rel} 的归档路径没把发起面传下去"
+            if rel != "flow/db.py":
+                assert "_gate.observe(" not in text, f"{rel} 不该自己再问门禁（会重复记账）"
 
 
 # ══════════════════════════════════════════════════════════════════════

@@ -19,9 +19,11 @@ CONTRACT_SQL = REPO_ROOT / "docs" / "contracts" / "state-integrity-schema.sql"
 
 IDENTITY_DDL = """
 CREATE TABLE IF NOT EXISTS accounts (
-  uid        TEXT PRIMARY KEY,
-  kind       TEXT NOT NULL DEFAULT 'agent',   -- human | agent
-  owner_uid  TEXT NOT NULL DEFAULT ''         -- 归属关系：agent 归哪个人类
+  uid         TEXT PRIMARY KEY,
+  kind        TEXT NOT NULL DEFAULT 'agent',   -- human | agent
+  status      TEXT NOT NULL DEFAULT 'active',  -- active | disabled（设计 §4.4 账号级撤权）
+  owner_uid   TEXT NOT NULL DEFAULT '',        -- 归属关系：agent 归哪个人类
+  authz_epoch INTEGER NOT NULL DEFAULT 0       -- 授权纪元：账号侧抬高 ⇒ 旧凭据作废
 );
 CREATE TABLE IF NOT EXISTS agent_relations (
   parent_uid TEXT NOT NULL,

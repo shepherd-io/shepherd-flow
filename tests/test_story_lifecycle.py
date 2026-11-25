@@ -449,7 +449,7 @@ class TestProcessMessageWiring:
         assert 'text.strip().startswith("/archive")' in src
         assert "archive_no_focus" in src
         assert "archive_done" in src
-        assert "archive_story(target_id)" in src
+        assert "archive_story(target_id" in src
         assert "_unbind_session_story(chat_id, user_id)" in src
 
     def test_continue_handles_done_and_archived(self):

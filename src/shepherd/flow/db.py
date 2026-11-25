@@ -265,14 +265,8 @@ def auto_archive_delivered_story(story_id: str, *, recurring: bool | None) -> st
         return ""
     if (story.status or "").strip() == "archived":
         return ""
-    # 🚪 门禁（影子模式）：只问一次、只记日志，**不阻断** —— 关闭态一行日志都不写
-    try:
-        from shepherd.flow import gate as _gate
-
-        _gate.observe(sid, _gate.ACTION_ARCHIVE, surface="db.auto_archive_delivered_story")
-    except Exception:  # noqa: BLE001 - 门禁是旁路，任何失败都不得影响归档
-        pass
-    archive_story(sid)
+    # 🚪 门禁（影子模式）在 archive_story 里统一问（唯一归档入口），这里只传发起面
+    archive_story(sid, surface="db.auto_archive_delivered_story")
     return reason
 
 
@@ -1160,37 +1154,92 @@ def update_story_status(story_id: str, status: str) -> None:
     conn.close()
 
 
-def archive_story(story_id: str) -> bool:
-    """标记 Story 为已归档 + 记录归档时间 · Mark Story archived with timestamp.
+def _observe_archive_gate(
+    story_id: str, *, conn: sqlite3.Connection | None = None, surface: str = ""
+) -> None:
+    """🚪 门禁（影子模式）：归档前问一次，**只记日志、永不阻断**（旁路）。
 
-    🔴 **Story 归档 = 锚点生命周期终点**（唯一归档出口）：归档那一刻把「这条对端的
-    脉络」锚点清掉（``tools.send_message.forget_story_anchor``）—— 否则一条已归档的
-    Story 仍会被后续派单**静默继承**（旧锚点冒充当前脉络）。
-    与 TTL 是两条互补的清理路径（见 ``send_message`` 的锚点注释）。
-
-    Returns:
-        True if the story existed (row updated), False if not found.
+    刻意放在 :func:`archive_story` 里而不是各调用点：归档入口只有一个，将来第 N 个
+    调用者不需要（也不应该）记得自己再问一次。关闭态 ``release_gate`` 第一时间放行，
+    这里一行日志都不写；求值异常也只记 WARN。
     """
-    conn = _connect()
+    try:
+        from shepherd.flow import gate as _gate
+
+        _gate.observe(story_id, _gate.ACTION_ARCHIVE, surface=surface or "db.archive_story", conn=conn)
+    except Exception:  # noqa: BLE001 - 门禁是旁路，任何失败都不得影响归档
+        pass
+
+
+def _archive_unchecked(conn: sqlite3.Connection, story_id: str) -> bool:
+    """**私有**：只写 ``status='archived'``，不判门禁、不提交、不清理锚点。
+
+    公开面只有 :func:`archive_story`（门禁 + 事务 + 锚点收尾都在那里）。
+    命令服务在**自己的事务**里调它，因此这里的提交与收尾必须留给调用方。
+    """
     cur = conn.execute(
         "UPDATE flow_stories SET status = 'archived', "
         "archived_at = datetime('now', 'localtime'), "
         "updated_at = datetime('now', 'localtime') WHERE id = ?",
         (story_id,),
     )
-    conn.commit()
-    existed = cur.rowcount > 0
-    conn.close()
-    if existed:
-        _forget_story_anchors(story_id)
+    return cur.rowcount > 0
+
+
+def archive_story(
+    story_id: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+    surface: str = "db.archive_story",
+) -> bool:
+    """标记 Story 为已归档 + 记录归档时间 · Mark Story archived with timestamp.
+
+    🔴 **Story 归档 = 锚点生命周期终点**（唯一公开归档出口）：归档那一刻把「这条对端的
+    脉络」锚点清掉（``tools.send_message.forget_story_anchor``）—— 否则一条已归档的
+    Story 仍会被后续派单**静默继承**（旧锚点冒充当前脉络）。
+    与 TTL 是两条互补的清理路径（见 ``send_message`` 的锚点注释）。
+
+    🚪 门禁（影子模式）也在这里问一次（:func:`_observe_archive_gate`）：四条既有归档
+    路径（自动归档 / 待收口超时 / 工具 / 飞书命令）与命令服务都经由本函数，
+    ``surface`` 由调用方显式传入（默认 ``db.archive_story``），审计里看得出是谁归档的。
+
+    Args:
+        story_id: Story id
+        conn: 复用调用方连接（**事务归调用方**：不提交、不关连接、不清锚点 ——
+            调用方提交后自己调 :func:`forget_story_anchors`）
+        surface: 归档发起面（只进日志/审计，不参与判定）
+
+    Returns:
+        True if the story existed (row updated), False if not found.
+    """
+    sid = str(story_id or "").strip()
+    if not sid:
+        return False
+    owned = conn is None
+    working = conn if conn is not None else _connect()
+    existed = False
+    try:
+        _observe_archive_gate(sid, conn=working, surface=surface)
+        existed = _archive_unchecked(working, sid)
+        if owned:
+            working.commit()
+    finally:
+        if owned:
+            working.close()
+    # 锚点清理只在「自己开的连接」路径做（外部连接由调用方在提交后调 forget_story_anchors）
+    if owned and existed:
+        forget_story_anchors(sid)
     return existed
 
 
-def _forget_story_anchors(story_id: str) -> None:
+def forget_story_anchors(story_id: str) -> None:
     """归档后清理该 Story 的锚点（**旁路**：任何失败都不得影响归档）.
 
     懒导入：``flow`` 层不依赖 ``tools`` 的导入期状态（同 ``summary_mode`` 先例）。
     本模块没有 logger（低层库），失败按**不静默**的一行 ``print`` 记账。
+
+    公开化原因：命令服务在**自己的事务**里归档（``archive_story(conn=...)``），
+    提交成功之后才该清锚点 —— 它需要这个函数，而不是自己再抄一份。
     """
     try:
         from shepherd.tools.send_message import forget_story_anchor

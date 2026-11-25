@@ -1,0 +1,712 @@
+"""主体核验 —— 凭据 → 主体，四级判定逐级分离（批 2）。
+
+依据（唯一权威）：
+
+- ``docs/design/api-and-state-integrity.md`` §4.3（四级判定）/ §4.4（撤权三粒度）
+- ``docs/contracts/api-v1.yaml``（错误码枚举）
+- ``docs/design/account-identity.md``（凭据 = ``agent_keys``：一机一把、只存哈希）
+
+为什么单独一个模块：命令服务（``flow/commands.py``）与接口层（批 3）必须用**同一套**
+判定，且拒绝时要能说出「卡在第几级」。把四级拆成四个独立 :class:`Check` 是唯一同时
+满足这两点的形状 —— 一个布尔值答不了「为什么拒的」。
+
+四级（顺序固定，失败即停，错误码不可复用）：
+
+1. ``authenticated`` —— uid 可解析 + 凭据已由通信层验签 + 签发纪元未过期
+2. ``account_active`` —— 账号存在且未停用
+3. ``project_authorized`` —— 项目成员且角色够（直接复用 :func:`shepherd.flow.authz.may`）
+4. ``task_responsible`` —— 是这条任务的派发对象，或持有该任务未过期的租约
+
+🔴 **「在线」不参与任何一级**（``ONLINE_IS_NOT_A_LEVEL``，写死在代码里）：
+本模块**不读**任何存活表、连接表、上报表。执行体随时可以下线，状态推进不该取决于
+「它现在连不连得上」—— 租约（``task_claims.lease_expires_at_ms``）才是唯一的时限依据。
+
+**不新造凭据概念**（卡片硬边界）：
+
+- 凭据就是 ``agent_keys`` 的一行（``uid`` + ``key_hash`` + ``label``）。
+- **哈希比对归通信层**：本模块拿不到明文，也不该拿。通信层比对通过后构造
+  :class:`Credential`（``verified=True``）再进来；本模块只判「这把凭据还该不该被承认」。
+- ``authz_epoch``：账号侧的授权纪元。凭据的纪元**小于**账号当前纪元 ⇒ 该凭据已被
+  后续轮换/撤权作废（``token_expired``）。两侧任一侧没有这一列 ⇒ 不做纪元判定
+  （没有这个概念就不能假装比较过）。
+
+降级口径（与批 0/1 一致，写路径一律 fail closed）：
+
+- 账号行查不到 ⇒ ``unauthorized``（凭据可能有效，但账号不在账上 ⇒ 不能承认）。
+- ``status`` 列不可得 ⇒ ``unauthorized`` 并写明「fail closed」，**不**假定 active。
+- ``project_members`` 表不存在 ⇒ ``authz_unavailable``（拒绝，不放过）。
+- 任务行查不到 ⇒ ``task_not_found``。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import authz
+
+# ── 四级（顺序即判定顺序）──
+
+LEVEL_AUTHENTICATED = "authenticated"
+LEVEL_ACCOUNT_ACTIVE = "account_active"
+LEVEL_PROJECT_AUTHORIZED = "project_authorized"
+LEVEL_TASK_RESPONSIBLE = "task_responsible"
+LEVELS: tuple[str, ...] = (
+    LEVEL_AUTHENTICATED,
+    LEVEL_ACCOUNT_ACTIVE,
+    LEVEL_PROJECT_AUTHORIZED,
+    LEVEL_TASK_RESPONSIBLE,
+)
+
+#: 🔴 写死的纪律：连接/存活状态不是一级判定。**代码里没有任何一处**读存活表；
+#: 本常量只作为可断言的出口（测试直接断言它，防止将来有人「加一级」）。
+ONLINE_IS_NOT_A_LEVEL = True
+
+# ── 稳定错误码（不可复用；前四个与 api-v1.yaml 一致）──
+
+CODE_UNAUTHORIZED = "unauthorized"
+CODE_TOKEN_EXPIRED = "token_expired"
+CODE_ACCOUNT_DISABLED = "account_disabled"
+CODE_NOT_TASK_RESPONSIBLE = "not_task_responsible"
+CODE_TASK_NOT_FOUND = "task_not_found"
+CODE_INVALID_ARGUMENT = "invalid_argument"
+#: 复用 authz 的码（同一件事只有一个码，不在这里另起名字）
+CODE_FORBIDDEN_PROJECT = authz.CODE_FORBIDDEN_PROJECT
+CODE_FORBIDDEN_ROLE = authz.CODE_FORBIDDEN_ROLE
+CODE_UNKNOWN_ACTION = authz.CODE_UNKNOWN_ACTION
+CODE_AUTHZ_UNAVAILABLE = authz.CODE_AUTHZ_UNAVAILABLE
+
+#: 账号状态的两种口径（大小写不敏感）。空串 = 老数据未填 ⇒ 视为 active。
+_DISABLED_STATUSES = frozenset({"disabled", "suspended", "revoked", "locked", "deleted"})
+_ACTIVE_STATUSES = frozenset({"active", "enabled", "ok", ""})
+
+#: 账号表可能落在两个地方，按顺序探测（都只读）。
+_ACCOUNT_TABLES = ("accounts", "identities")
+
+
+@dataclass(frozen=True)
+class Credential:
+    """已由通信层验签的凭据（``agent_keys`` 的一行）。
+
+    ``verified`` 由通信层断言（``key_hash`` 比对通过）。本模块**不重算**哈希：
+    拿不到明文，任何「重算」都是假动作。``authz_epoch`` 是签发时的纪元，
+    账号侧纪元更高 ⇒ 这把凭据已作废。
+    """
+
+    uid: str
+    key_label: str = ""
+    device_label: str = ""
+    authz_epoch: int = 0
+    verified: bool = True
+
+    @property
+    def normalized_uid(self) -> str:
+        return str(self.uid or "").strip()
+
+    def to_dict(self) -> dict[str, Any]:
+        """对外形状：**不含**任何凭据材料（没有哈希、没有明文）。"""
+        return {
+            "uid": self.normalized_uid,
+            "key_label": self.key_label,
+            "device_label": self.device_label,
+            "authz_epoch": int(self.authz_epoch or 0),
+        }
+
+
+@dataclass(frozen=True)
+class Account:
+    """账号事实（分级取数的结果）。``source`` 说明从哪张表读到的（可审计）。"""
+
+    uid: str
+    kind: str = ""
+    status: str = ""
+    owner_uid: str = ""
+    handle: str = ""
+    authz_epoch: int = 0
+    source: str = ""
+
+    @property
+    def active(self) -> bool:
+        """``status`` 为空视为 active（老数据）；停用一类的值一律 False。"""
+        return str(self.status or "").strip().lower() not in _DISABLED_STATUSES
+
+    @property
+    def status_known(self) -> bool:
+        return str(self.status or "").strip().lower() in (
+            _ACTIVE_STATUSES | _DISABLED_STATUSES
+        )
+
+
+@dataclass(frozen=True)
+class Check:
+    """一级判定的结论。``level`` + ``ok`` + 稳定 ``code``（通过时为空串）。"""
+
+    level: str
+    ok: bool
+    code: str = ""
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.level,
+            "ok": self.ok,
+            "code": self.code,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class Subject:
+    """核验后的主体 —— 命令服务与接口层唯一该信任的入参形状。
+
+    ``owner_uid`` 是**责任主体**（验收独立性判据，设计 §8.2）；拿不到就是空串，
+    调用方必须按 ``owner_unknown`` fail closed（:func:`authz.acceptance_independence`
+    的严格路径即如此）。
+    """
+
+    uid: str
+    owner_uid: str = ""
+    kind: str = ""
+    handle: str = ""
+    project_id: str = ""
+    project_role: str = ""
+    story_id: str = ""
+    task_id: str = ""
+    task_status: str = ""
+    claim_id: str = ""
+    claim_fence: int | None = None
+    checks: tuple[Check, ...] = field(default_factory=tuple)
+
+    @property
+    def verified(self) -> bool:
+        """四级全部评估过且全部通过。**没有评估过的一级不算通过。**"""
+        return bool(self.checks) and all(check.ok for check in self.checks)
+
+    @property
+    def evaluated_levels(self) -> tuple[str, ...]:
+        return tuple(check.level for check in self.checks)
+
+    @property
+    def failed(self) -> Check | None:
+        """第一级失败（逐级返回：命中的就是最靠前的那一级）。"""
+        for check in self.checks:
+            if not check.ok:
+                return check
+        return None
+
+    @property
+    def code(self) -> str:
+        check = self.failed
+        return check.code if check is not None else ""
+
+    @property
+    def failed_level(self) -> str:
+        check = self.failed
+        return check.level if check is not None else ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "uid": self.uid,
+            "owner_uid": self.owner_uid,
+            "kind": self.kind,
+            "handle": self.handle,
+            "project_id": self.project_id,
+            "project_role": self.project_role,
+            "story_id": self.story_id,
+            "task_id": self.task_id,
+            "task_status": self.task_status,
+            "claim_id": self.claim_id,
+            "claim_fence": self.claim_fence,
+            "verified": self.verified,
+            "code": self.code,
+            "failed_level": self.failed_level,
+            "checks": [check.to_dict() for check in self.checks],
+        }
+
+
+class AuthzSubject:
+    """给 :func:`shepherd.flow.authz.acceptance_independence` 用的最小形状。
+
+    ``str`` 入参不携带归属，那条严格路径会直接拒（``owner_unknown``）；这里把
+    已解析到的 ``uid`` + ``owner_uid`` 一起递过去，**不**让 authz 自己猜。
+    """
+
+    __slots__ = ("uid", "owner_uid")
+
+    def __init__(self, uid: str, owner_uid: str = "") -> None:
+        self.uid = str(uid or "").strip()
+        self.owner_uid = str(owner_uid or "").strip()
+
+
+# ── 取数：账号 / 归属 ────────────────────────────────────────────────────
+
+def _row_to_account(row: sqlite3.Row, source: str, columns: set[str]) -> Account:
+    def value(name: str) -> str:
+        return str(row[name] or "").strip() if name in columns else ""
+
+    epoch = 0
+    if "authz_epoch" in columns:
+        try:
+            epoch = int(row["authz_epoch"] or 0)
+        except (TypeError, ValueError):
+            epoch = 0
+    return Account(
+        uid=value("uid"),
+        kind=value("kind"),
+        status=value("status"),
+        owner_uid=value("owner_uid"),
+        handle=value("handle"),
+        authz_epoch=epoch,
+        source=source,
+    )
+
+
+def _read_account(conn: sqlite3.Connection, uid: str, table: str) -> Account | None:
+    columns = guard.table_columns(conn, table)
+    if not columns or "uid" not in columns:
+        return None
+    try:
+        row = conn.execute(f"SELECT * FROM {table} WHERE uid = ?", (uid,)).fetchone()
+    except Exception:  # noqa: BLE001 - 脏 schema 不打断判定，按「查不到」处理
+        return None
+    if row is None:
+        return None
+    return _row_to_account(row, table, columns)
+
+
+def _identity_ledger_conn() -> sqlite3.Connection | None:
+    """打开**已存在**的内核身份账本（只读，绝不建库）。
+
+    路径解析复用 :func:`shepherd.identity_store.get_identity_db_path`（同一口径，不抄
+    一份），但**不经** ``IdentityStore`` 连接 —— 那个连接会 ``CREATE TABLE`` 建库。
+    """
+    try:
+        from shepherd.identity_store import get_identity_db_path
+
+        path = get_identity_db_path()
+    except Exception:  # noqa: BLE001 - 身份层不可 import ⇒ 降级
+        return None
+    return guard.connect_existing(path)
+
+
+def resolve_account(uid: str, *, conn: sqlite3.Connection | None = None) -> Account | None:
+    """账号事实：``accounts`` → ``identities``（同一连接）→ 内核身份账本。
+
+    三处都查不到 ⇒ ``None``（调用方按 ``unauthorized`` fail closed）。
+    """
+    target = str(uid or "").strip()
+    if not target:
+        return None
+    if conn is not None:
+        for table in _ACCOUNT_TABLES:
+            account = _read_account(conn, target, table)
+            if account is not None:
+                return account
+    ledger = _identity_ledger_conn()
+    try:
+        if ledger is not None:
+            for table in _ACCOUNT_TABLES:
+                account = _read_account(ledger, target, table)
+                if account is not None:
+                    return account
+        return None
+    finally:
+        guard.close_quietly(ledger)
+
+
+def _owner_from_relations(conn: sqlite3.Connection, uid: str) -> str:
+    """``agent_relations`` 里指向某人的父账号（``relation='owner'`` 优先）。
+
+    该表在设计里已有父子边（``account-identity.md`` §五）。列名两种常见命名都认，
+    都没有 ⇒ 返回空串（不猜）。
+    """
+    columns = guard.table_columns(conn, "agent_relations")
+    if not columns:
+        return ""
+    pairs = (("parent_uid", "child_uid"), ("parent", "child"))
+    for parent_col, child_col in pairs:
+        if parent_col in columns and child_col in columns:
+            clause = " AND relation = 'owner'" if "relation" in columns else ""
+            try:
+                row = conn.execute(
+                    f"SELECT {parent_col} FROM agent_relations "
+                    f"WHERE {child_col} = ?{clause} LIMIT 1",
+                    (uid,),
+                ).fetchone()
+            except Exception:  # noqa: BLE001 - 脏表不打断判定
+                return ""
+            return str(row[0] or "").strip() if row is not None else ""
+    return ""
+
+
+def resolve_owner(
+    uid: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+    account: Account | None = None,
+    owner_resolver: Callable[[str], str] | None = None,
+) -> str:
+    """责任主体 uid（验收独立性判据）。**查不到就是空串**，不给默认值。
+
+    顺序：显式注入的 ``owner_resolver``（接口层可从牧笛库解析）→ 账号行的
+    ``owner_uid`` → ``agent_relations`` 的 owner 边 → 空串。
+
+    ⚠️ 已知缺口：内核 ``flow.db`` 与身份账本都**没有** ``owner_uid`` 列，
+    归属在牧笛侧（``accounts.owner_uid`` / ``agent_relations``）。批 3 的适配器
+    必须注入 ``owner_resolver``，否则独立验收会按 ``owner_unknown`` 全拒
+    （fail closed 是有意的：宁可不放，也不能把「同一个人」验成两个人）。
+    """
+    target = str(uid or "").strip()
+    if not target:
+        return ""
+    if owner_resolver is not None:
+        try:
+            resolved = str(owner_resolver(target) or "").strip()
+        except Exception:  # noqa: BLE001 - 解析器坏掉不得变成放行
+            return ""
+        if resolved:
+            return resolved
+    if account is not None and account.owner_uid:
+        return account.owner_uid
+    if conn is not None:
+        account_row = _read_account(conn, target, "accounts")
+        if account_row is not None and account_row.owner_uid:
+            return account_row.owner_uid
+        return _owner_from_relations(conn, target)
+    return ""
+
+
+# ── 判定 ──────────────────────────────────────────────────────────────────
+
+def _check_authenticated(
+    credential: Credential | None, account: Account | None
+) -> Check:
+    if credential is None:
+        return Check(LEVEL_AUTHENTICATED, False, CODE_UNAUTHORIZED, "未携带凭据")
+    uid = credential.normalized_uid
+    if not uid:
+        return Check(LEVEL_AUTHENTICATED, False, CODE_UNAUTHORIZED, "凭据不含 uid")
+    if not credential.verified:
+        return Check(LEVEL_AUTHENTICATED, False, CODE_UNAUTHORIZED, "凭据未验签")
+    if account is not None and account.authz_epoch:
+        # 账号侧纪元更高 ⇒ 这把凭据签发于「上一次授权状态」，已被轮换作废。
+        if int(credential.authz_epoch or 0) < int(account.authz_epoch):
+            return Check(
+                LEVEL_AUTHENTICATED,
+                False,
+                CODE_TOKEN_EXPIRED,
+                f"authz_epoch {credential.authz_epoch} < {account.authz_epoch}",
+            )
+    return Check(LEVEL_AUTHENTICATED, True, "", f"uid={uid}")
+
+
+def _check_account_active(credential: Credential | None, account: Account | None) -> Check:
+    if credential is None or not credential.normalized_uid:
+        return Check(LEVEL_ACCOUNT_ACTIVE, False, CODE_UNAUTHORIZED, "无主体")
+    if account is None:
+        return Check(
+            LEVEL_ACCOUNT_ACTIVE,
+            False,
+            CODE_UNAUTHORIZED,
+            "账号不在账上（fail closed，不假定 active）",
+        )
+    if not account.status_known:
+        return Check(
+            LEVEL_ACCOUNT_ACTIVE,
+            False,
+            CODE_UNAUTHORIZED,
+            f"status 不可得 source={account.source or '-'}（fail closed）",
+        )
+    if not account.active:
+        return Check(
+            LEVEL_ACCOUNT_ACTIVE,
+            False,
+            CODE_ACCOUNT_DISABLED,
+            f"status={account.status}",
+        )
+    return Check(LEVEL_ACCOUNT_ACTIVE, True, "", f"kind={account.kind or '-'}")
+
+
+def _check_project(uid: str, project_id: str, action: str, conn: sqlite3.Connection | None) -> Check:
+    decision = authz.may(uid, project_id, action, conn=conn)
+    if decision.allowed:
+        return Check(
+            LEVEL_PROJECT_AUTHORIZED, True, "", f"role={decision.role} action={action}"
+        )
+    return Check(
+        LEVEL_PROJECT_AUTHORIZED,
+        False,
+        decision.code,
+        f"action={action} role={decision.role or '-'} {decision.detail}".strip(),
+    )
+
+
+def active_claim(
+    conn: sqlite3.Connection | None,
+    task_id: str,
+    *,
+    uid: str = "",
+    now_ms: int = 0,
+) -> sqlite3.Row | None:
+    """该任务**未过期**的 active 领取（``uid`` 给了就只看这个人的）。
+
+    时间判定用服务端时间（设计 §7.1）：调用方把「现在」传进来，本函数不读时钟。
+    """
+    if conn is None or not task_id or not guard.has_table(conn, "task_claims"):
+        return None
+    now = int(now_ms or guard.now_ms())
+    sql = (
+        "SELECT claim_id, task_id, uid, agent_id, fence, lease_expires_at_ms, state "
+        "FROM task_claims WHERE task_id = ? AND state = 'active' AND lease_expires_at_ms > ?"
+    )
+    params: list[Any] = [str(task_id), now]
+    if uid:
+        sql += " AND uid = ?"
+        params.append(str(uid))
+    sql += " ORDER BY fence DESC LIMIT 1"
+    try:
+        return conn.execute(sql, tuple(params)).fetchone()
+    except Exception:  # noqa: BLE001 - 脏表按「没有有效租约」处理
+        return None
+
+
+def _check_task_responsible(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    uid: str,
+    now_ms: int,
+) -> tuple[Check, sqlite3.Row | None, sqlite3.Row | None]:
+    """判「这条任务该不该你做」：派发对象，或持有效租约的接管者。
+
+    🔴 只看 ``flow_tasks.assignee`` 与 ``task_claims``（含租约到期时间）。
+    **不看**执行体是否连着、是否在跑 —— 那是执行面的事实，不是权威面的判据。
+    """
+    if not guard.has_table(conn, "flow_tasks"):
+        return (
+            Check(LEVEL_TASK_RESPONSIBLE, False, CODE_TASK_NOT_FOUND, "flow_tasks 不存在"),
+            None,
+            None,
+        )
+    try:
+        task = conn.execute(
+            "SELECT id, assignee, status, story_id FROM flow_tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+    except Exception:  # noqa: BLE001
+        task = None
+    if task is None:
+        return (
+            Check(LEVEL_TASK_RESPONSIBLE, False, CODE_TASK_NOT_FOUND, f"task={task_id}"),
+            None,
+            None,
+        )
+
+    assignee = str(task["assignee"] or "").strip()
+    if not assignee:
+        return (
+            Check(LEVEL_TASK_RESPONSIBLE, True, "", "未派发（assignee 空）"),
+            task,
+            None,
+        )
+    if assignee == uid:
+        return Check(LEVEL_TASK_RESPONSIBLE, True, "", "派发对象"), task, None
+
+    claim = active_claim(conn, task_id, uid=uid, now_ms=now_ms)
+    if claim is not None:
+        return (
+            Check(
+                LEVEL_TASK_RESPONSIBLE,
+                True,
+                "",
+                f"接管者 claim={claim['claim_id']} fence={claim['fence']}",
+            ),
+            task,
+            claim,
+        )
+    return (
+        Check(
+            LEVEL_TASK_RESPONSIBLE,
+            False,
+            CODE_NOT_TASK_RESPONSIBLE,
+            f"assignee={assignee} 且无本主体有效租约",
+        ),
+        task,
+        None,
+    )
+
+
+def project_of_story(conn: sqlite3.Connection | None, story_id: str) -> str:
+    """Story 的项目归属 —— 真相在 ``story_project_bindings``，``project_id`` 只是投影。"""
+    if conn is None or not story_id or not guard.has_table(conn, "story_project_bindings"):
+        return ""
+    try:
+        row = conn.execute(
+            "SELECT project_id FROM story_project_bindings "
+            "WHERE story_id = ? AND unbound_at IS NULL ORDER BY id DESC LIMIT 1",
+            (story_id,),
+        ).fetchone()
+        return str(row[0] or "").strip() if row is not None else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# ── 对外唯一入口 ──────────────────────────────────────────────────────────
+
+def verified_subject(
+    credential: Credential | None,
+    *,
+    conn: sqlite3.Connection | None = None,
+    project_id: str = "",
+    action: str = "",
+    task_id: str = "",
+    now_ms: int | None = None,
+    account: Account | None = None,
+    owner_resolver: Callable[[str], str] | None = None,
+) -> Subject:
+    """凭据 → 主体。四级逐级判定，**失败即停**，返回已评估的那几级。
+
+    Args:
+        credential: 通信层验签后的凭据（``None`` ⇒ 必然第一级就拒）
+        conn: 复用调用方连接（**命令服务在事务内调用它**，判定与写入同一事务）
+        project_id: 给了才判第 3 级（``action`` 也必须给）
+        action: ``authz.ACTION_MIN_ROLE`` 里的动作名
+        task_id: 给了才判第 4 级
+        now_ms: 「现在」（租约过期判定用；测试可注入）
+        account: 显式账号事实（接口层已解析时直接传，避免重复取数）
+        owner_resolver: 责任主体解析器（牧笛侧归属的唯一注入点）
+
+    Returns:
+        :class:`Subject`。``verified`` 为真才允许继续写；否则看 ``code`` / ``failed_level``。
+    """
+    # 第 3/4 级要读任务与成员表：没有外部连接时自己开一个**只读**的（绝不建库）。
+    owned_conn = conn is None
+    conn = conn if conn is not None else guard.connect_existing()
+    try:
+        return _evaluate(
+            credential,
+            conn=conn,
+            project_id=project_id,
+            action=action,
+            task_id=task_id,
+            now_ms=now_ms,
+            account=account,
+            owner_resolver=owner_resolver,
+        )
+    finally:
+        if owned_conn:
+            guard.close_quietly(conn)
+
+
+def _evaluate(
+    credential: Credential | None,
+    *,
+    conn: sqlite3.Connection | None,
+    project_id: str,
+    action: str,
+    task_id: str,
+    now_ms: int | None,
+    account: Account | None,
+    owner_resolver: Callable[[str], str] | None,
+) -> Subject:
+    """四级判定的实现体（连接由 :func:`verified_subject` 负责开合）。"""
+    uid = credential.normalized_uid if credential is not None else ""
+    checks: list[Check] = []
+
+    acct = account if account is not None else (resolve_account(uid, conn=conn) if uid else None)
+
+    authenticated = _check_authenticated(credential, acct)
+    checks.append(authenticated)
+    if not authenticated.ok:
+        return Subject(uid=uid, project_id=project_id, task_id=task_id, checks=tuple(checks))
+
+    active = _check_account_active(credential, acct)
+    checks.append(active)
+    if not active.ok:
+        return Subject(
+            uid=uid,
+            kind=acct.kind if acct else "",
+            handle=acct.handle if acct else "",
+            project_id=project_id,
+            task_id=task_id,
+            checks=tuple(checks),
+        )
+
+    owner_uid = resolve_owner(
+        uid, conn=conn, account=acct, owner_resolver=owner_resolver
+    )
+    subject_kwargs: dict[str, Any] = {
+        "uid": uid,
+        "owner_uid": owner_uid,
+        "kind": acct.kind if acct else "",
+        "handle": acct.handle if acct else "",
+        "project_id": project_id,
+        "task_id": task_id,
+    }
+
+    if project_id and action:
+        project_check = _check_project(uid, project_id, action, conn)
+        checks.append(project_check)
+        if not project_check.ok:
+            return Subject(**subject_kwargs, project_role="", checks=tuple(checks))
+        subject_kwargs["project_role"] = _role_of(uid, project_id, conn)
+
+    if task_id:
+        now = int(now_ms if now_ms is not None else guard.now_ms())
+        task_check, task_row, claim_row = _check_task_responsible(
+            conn, task_id=task_id, uid=uid, now_ms=now
+        )
+        checks.append(task_check)
+        if not task_check.ok:
+            return Subject(**subject_kwargs, checks=tuple(checks))
+        if task_row is not None:
+            subject_kwargs["story_id"] = str(task_row["story_id"] or "")
+            subject_kwargs["task_status"] = str(task_row["status"] or "")
+            if not subject_kwargs["project_id"]:
+                subject_kwargs["project_id"] = project_of_story(
+                    conn, subject_kwargs["story_id"]
+                )
+        if claim_row is not None:
+            subject_kwargs["claim_id"] = str(claim_row["claim_id"] or "")
+            subject_kwargs["claim_fence"] = int(claim_row["fence"] or 0)
+
+    return Subject(**subject_kwargs, checks=tuple(checks))
+
+
+def _role_of(uid: str, project_id: str, conn: sqlite3.Connection | None) -> str:
+    try:
+        return authz.role_of(uid, project_id, conn=conn) or ""
+    except Exception:  # noqa: BLE001 - 角色读不到不影响「已授权」这一结论
+        return ""
+
+
+__all__ = [
+    "CODE_ACCOUNT_DISABLED",
+    "CODE_AUTHZ_UNAVAILABLE",
+    "CODE_FORBIDDEN_PROJECT",
+    "CODE_FORBIDDEN_ROLE",
+    "CODE_INVALID_ARGUMENT",
+    "CODE_NOT_TASK_RESPONSIBLE",
+    "CODE_TASK_NOT_FOUND",
+    "CODE_TOKEN_EXPIRED",
+    "CODE_UNAUTHORIZED",
+    "CODE_UNKNOWN_ACTION",
+    "LEVELS",
+    "LEVEL_ACCOUNT_ACTIVE",
+    "LEVEL_AUTHENTICATED",
+    "LEVEL_PROJECT_AUTHORIZED",
+    "LEVEL_TASK_RESPONSIBLE",
+    "ONLINE_IS_NOT_A_LEVEL",
+    "active_claim",
+    "Account",
+    "AuthzSubject",
+    "Check",
+    "Credential",
+    "Subject",
+    "project_of_story",
+    "resolve_account",
+    "resolve_owner",
+    "verified_subject",
+]

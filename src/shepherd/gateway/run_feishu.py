@@ -3982,15 +3982,9 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                         kind=KIND_RESPONSE,
                     )
                 else:
-                    # 🚪 门禁（影子模式）：人类归档前先问一次，只记日志、**不阻断**
-                    #    （飞书 /archive 的「人类显式放行」行为本批不动）
-                    try:
-                        from shepherd.flow import gate as _gate
-
-                        _gate.observe(target_id, _gate.ACTION_ARCHIVE, surface="gateway.feishu.archive")
-                    except Exception:  # noqa: BLE001 - 门禁是旁路
-                        pass
-                    archived = archive_story(target_id)
+                    # 🚪 门禁（影子模式）在 archive_story 里统一问（唯一归档入口），
+                    #    这里只传发起面（飞书 /archive 的「人类显式放行」行为本批不动）
+                    archived = archive_story(target_id, surface="gateway.feishu.archive")
                     if archived:
                         # 若归档的是当前焦点 → 解绑会话焦点
                         current = _get_session_story(chat_id, user_id)

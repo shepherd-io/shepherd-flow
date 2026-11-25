@@ -1,0 +1,1782 @@
+"""命令服务 —— **单一事务边界**上的写命令（批 2）。
+
+依据（唯一权威）：
+
+- ``docs/design/api-and-state-integrity.md`` §3.2（唯一写入口）/ §6（领取与租约）/
+  §7（Run 与接管）/ §8（交付与验收）/ §10（审计与幂等）
+- ``docs/contracts/api-v1.yaml``（路径、参数、错误码枚举）
+- ``docs/contracts/state-integrity-schema.sql``（表结构；本模块**不建表**）
+
+## 为什么必须先有这一层
+
+同一个事实若有两个写入口，原子性就无处安放 —— 不可能在 HTTP 层做跨语句事务。
+因此本模块是**判定与写入的唯一事务边界**：接口层（批 3）只做认证、参数校验与调用，
+**不允许**出现任何 ``INSERT`` / ``UPDATE`` / ``DELETE`` 字面量。
+
+## 七条业务命令
+
+``create_story`` / ``dispatch`` / ``claim`` / ``submit_delivery`` / ``accept`` /
+``complete`` / ``archive``。另加两条**契约要求**的辅助入口（不是第 8/9 条业务命令）：
+
+- ``release_claim`` —— ``DELETE /v1/claims/{claimId}``（释放 / 撤回）
+- ``revoke_claims`` —— 撤权配套（账号停用后在途领取一律标 ``revoked``）
+
+## 三条不可让步的纪律
+
+1. **每条命令一个 ``BEGIN IMMEDIATE`` 事务**，判定读与写入在同一事务内。
+   ``deferred`` 不可用：升级写锁时才拿锁，判定上下文已经过期（设计 §6.2）。
+2. **唯一性落在索引上**，不靠应用层自觉：同一任务同时只能一条 ``active`` 领取
+   （``idx_tc_active``）；并发输家由 ``IntegrityError`` 兜底成 ``already_claimed``。
+3. **每条成功命令写一条 ``domain_events``**（只增账本，``events.append`` 不 commit）。
+
+## 幂等
+
+写操作接受 ``idempotency_key``：作用域 ``(subject_uid, method, path, key)``，
+``method="COMMAND"`` / ``path="flow.commands.<name>"``。冲突返回**可区分**的结果：
+``idempotency_mismatch`` / ``idempotency_in_progress``；命中已完成的同一请求直接回放
+上次响应（``replayed=True``），**不再产生副作用**。
+
+## 冲突码（客户端按 code 分支，不按 message）
+
+``already_claimed`` / ``stale_fence`` / ``version_conflict`` / ``dependency_unmet``
+（设计 §6.2 四类，互不替代）+ ``no_active_claim`` / ``lease_expired`` /
+``acceptance_closed`` / ``gate_blocked`` / ``self_acceptance_denied`` / ``owner_unknown``。
+
+## 边界
+
+- 不推送、不启门禁（``gate_policy`` 保持空表；``complete`` 只**问**一次，关闭态直接放行）
+- 不建表、不改 schema：缺迁移（023/024）时**显式失败**（``internal_error`` + 原因），
+  绝不静默降级成「看起来成功了」
+- 时间一律服务端 ``now_ms``；客户端时间不参与任何判定（设计 §7.1）
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any, Iterator
+
+from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import authz, events, gate, idempotency, subjects
+from shepherd.flow import db as flow_db
+
+# ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
+
+CODE_INVALID_ARGUMENT = "invalid_argument"
+CODE_STORY_NOT_FOUND = "story_not_found"
+CODE_TASK_NOT_FOUND = "task_not_found"
+CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
+CODE_PROJECT_NOT_FOUND = "project_not_found"
+CODE_ALREADY_CLAIMED = "already_claimed"
+CODE_NO_ACTIVE_CLAIM = "no_active_claim"
+CODE_STALE_FENCE = "stale_fence"
+CODE_LEASE_EXPIRED = "lease_expired"
+CODE_DEPENDENCY_UNMET = "dependency_unmet"
+CODE_VERSION_CONFLICT = "version_conflict"
+CODE_SELF_ACCEPTANCE_DENIED = "self_acceptance_denied"
+CODE_OWNER_UNKNOWN = "owner_unknown"
+CODE_GATE_BLOCKED = "gate_blocked"
+CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
+CODE_IDEMPOTENCY_MISMATCH = "idempotency_mismatch"
+CODE_IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
+CODE_INTERNAL_ERROR = "internal_error"
+
+#: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
+_IDEM_PATH = {
+    "create_story": "flow.commands.create_story",
+    "dispatch": "flow.commands.dispatch",
+    "claim": "flow.commands.claim",
+    "submit_delivery": "flow.commands.submit_delivery",
+    "accept": "flow.commands.accept",
+    "complete": "flow.commands.complete",
+    "archive": "flow.commands.archive",
+    "release_claim": "flow.commands.release_claim",
+}
+
+#: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
+_REQUIRED_TABLES = {
+    "create_story": ("project_members", "domain_events"),
+    "dispatch": ("project_members", "domain_events"),
+    "claim": ("project_members", "task_claims", "domain_events"),
+    "submit_delivery": ("project_members", "task_claims", "delivery_manifests", "domain_events"),
+    "accept": ("project_members", "delivery_manifests", "acceptance_tasks", "domain_events"),
+    "complete": ("project_members", "domain_events"),
+    "archive": ("project_members", "domain_events"),
+    "release_claim": ("project_members", "task_claims", "domain_events"),
+}
+
+#: 交付物至少要有一种可复核的内容哈希（设计 §8.1）
+_HASH_KEYS = ("sha256", "lfs_oid")
+
+_HTTP_STATUS: dict[str, int] = {
+    CODE_INVALID_ARGUMENT: 400,
+    subjects.CODE_UNAUTHORIZED: 401,
+    subjects.CODE_TOKEN_EXPIRED: 401,
+    subjects.CODE_ACCOUNT_DISABLED: 401,
+    subjects.CODE_FORBIDDEN_PROJECT: 403,
+    subjects.CODE_FORBIDDEN_ROLE: 403,
+    subjects.CODE_NOT_TASK_RESPONSIBLE: 403,
+    subjects.CODE_UNKNOWN_ACTION: 400,
+    subjects.CODE_AUTHZ_UNAVAILABLE: 503,
+    CODE_STORY_NOT_FOUND: 404,
+    CODE_TASK_NOT_FOUND: 404,
+    CODE_DELIVERY_NOT_FOUND: 404,
+    CODE_PROJECT_NOT_FOUND: 404,
+    CODE_ALREADY_CLAIMED: 409,
+    CODE_NO_ACTIVE_CLAIM: 409,
+    CODE_STALE_FENCE: 409,
+    CODE_LEASE_EXPIRED: 409,
+    CODE_DEPENDENCY_UNMET: 409,
+    CODE_VERSION_CONFLICT: 409,
+    CODE_SELF_ACCEPTANCE_DENIED: 403,
+    CODE_OWNER_UNKNOWN: 403,
+    CODE_GATE_BLOCKED: 409,
+    CODE_ACCEPTANCE_CLOSED: 409,
+    CODE_IDEMPOTENCY_MISMATCH: 409,
+    CODE_IDEMPOTENCY_IN_PROGRESS: 409,
+    CODE_INTERNAL_ERROR: 500,
+}
+
+
+def http_status_for(code: str) -> int:
+    """稳定错误码 → HTTP 状态（接口层直接用，不再各自映射）。"""
+    return _HTTP_STATUS.get(str(code or ""), 400 if code else 200)
+
+
+class _Unavailable(RuntimeError):
+    """库打不开（**不是**「查不到」）—— 由命令翻译成 ``internal_error``。"""
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """命令的统一返回形状。接口层把它翻译成响应信封，不要自己拼。"""
+
+    ok: bool
+    code: str = ""
+    http_status: int = 200
+    data: dict[str, Any] = field(default_factory=dict)
+    revision: int | None = None
+    replayed: bool = False
+
+    def __bool__(self) -> bool:  # 允许 `if result:`
+        return self.ok
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "code": self.code,
+            "http_status": self.http_status,
+            "revision": self.revision,
+            "replayed": self.replayed,
+            "data": self.data,
+        }
+
+
+def _fail(code: str, message: str = "", **extra: Any) -> CommandResult:
+    payload: dict[str, Any] = {"message": message or code}
+    payload.update(extra)
+    return CommandResult(False, code, http_status_for(code), payload)
+
+
+def _from_subject(subject: subjects.Subject) -> CommandResult:
+    """把主体核验的失败**原样**转成命令结果（带上是哪一级失败的）。"""
+    failed = subject.failed
+    code = subject.code or subjects.CODE_UNAUTHORIZED
+    return _fail(
+        code,
+        failed.detail if failed is not None else "主体未通过核验",
+        failed_level=subject.failed_level,
+        checks=[check.to_dict() for check in subject.checks],
+    )
+
+
+# ── 连接 / 事务 ───────────────────────────────────────────────────────────
+
+def _db_path(path: str | None = None) -> str | None:
+    """flow.db 路径：显式 → 已加载的 ``flow.db.DB_PATH``（测试会改它）→ 框架出口。"""
+    if path:
+        return str(path)
+    module = flow_db
+    candidate = getattr(module, "DB_PATH", None) or getattr(module, "FLOW_DB_PATH", None)
+    if candidate:
+        return str(candidate)
+    return guard.flow_db_path()
+
+
+def _connect(path: str | None = None) -> sqlite3.Connection:
+    """打开**已存在**的 flow.db（``mode=rw``，绝不建库），``isolation_level=None``。
+
+    ``isolation_level=None`` 是为了能手写 ``BEGIN IMMEDIATE``；``busy_timeout`` 给足，
+    并发领取得排队而不是立刻 ``database is locked``。
+    """
+    resolved = _db_path(path)
+    if not resolved or not os.path.exists(resolved):
+        raise _Unavailable(f"flow.db 不存在或不可用：{resolved or '-'}")
+    conn = sqlite3.connect(
+        f"file:{resolved}?mode=rw",
+        uri=True,
+        timeout=15.0,
+        isolation_level=None,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+@contextmanager
+def _transaction(
+    conn: sqlite3.Connection | None, *, path: str | None = None
+) -> Iterator[sqlite3.Connection]:
+    """``BEGIN IMMEDIATE`` 事务（判定与写入在同一事务内）。
+
+    外部传入连接时：**它不能在事务中**（在事务中说明调用方自己管边界，那就由它提交；
+    这里只补一个 ``BEGIN IMMEDIATE`` 并把提交也留给它 —— 见各命令的 ``conn`` 文档）。
+    自己开的连接自己开事务、自己提交、自己关闭。
+    """
+    owned = conn is None
+    working = conn
+    if owned:
+        working = _connect(path)
+    assert working is not None  # noqa: S101 - 上一行要么给出连接要么抛 _Unavailable
+    started = False
+    try:
+        if not working.in_transaction:
+            working.execute("BEGIN IMMEDIATE")
+            started = True
+        yield working
+    except BaseException:
+        if started:
+            try:
+                working.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+    else:
+        if started:
+            working.execute("COMMIT")
+    finally:
+        if owned:
+            try:
+                working.close()
+            except sqlite3.Error:
+                pass
+
+
+def _now(now_ms: int | None = None) -> int:
+    return int(now_ms if now_ms is not None else guard.now_ms())
+
+
+# ── 小工具 ────────────────────────────────────────────────────────────────
+
+def _precondition(conn: sqlite3.Connection, command: str) -> CommandResult | None:
+    """迁移前置检查：缺表 / 缺列 ⇒ 显式失败（不静默绕过）。"""
+    missing = [name for name in _REQUIRED_TABLES.get(command, ()) if not guard.has_table(conn, name)]
+    if missing:
+        return _fail(
+            CODE_INTERNAL_ERROR,
+            f"迁移未应用（缺表 {','.join(missing)}）—— 命令服务要求 023/024 已装",
+            missing_tables=missing,
+        )
+    if "revision" not in guard.table_columns(conn, "flow_stories"):
+        return _fail(CODE_INTERNAL_ERROR, "flow_stories.revision 不存在（迁移 023 未装）")
+    if "revision" not in guard.table_columns(conn, "flow_tasks"):
+        return _fail(CODE_INTERNAL_ERROR, "flow_tasks.revision 不存在（迁移 023 未装）")
+    return None
+
+
+def _read_task(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
+    try:
+        return conn.execute(
+            "SELECT * FROM flow_tasks WHERE id = ?", (str(task_id),)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def _read_story(conn: sqlite3.Connection, story_id: str) -> sqlite3.Row | None:
+    try:
+        return conn.execute(
+            "SELECT * FROM flow_stories WHERE id = ?", (str(story_id),)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def _revision_of(row: sqlite3.Row | None) -> int:
+    if row is None:
+        return 0
+    try:
+        return int(row["revision"] or 0)
+    except (IndexError, KeyError, TypeError):
+        return 0
+
+
+def _project_exists(conn: sqlite3.Connection, project_id: str) -> bool:
+    try:
+        row = conn.execute("SELECT 1 FROM projects WHERE id = ?", (str(project_id),)).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def _next_fence(conn: sqlite3.Connection, task_id: str) -> int:
+    """``fence = COALESCE(MAX(fence),0)+1``（per task 单调，永不复用）。"""
+    row = conn.execute(
+        "SELECT COALESCE(MAX(fence), 0) FROM task_claims WHERE task_id = ?", (str(task_id),)
+    ).fetchone()
+    return int(row[0] or 0) + 1
+
+
+def _pending_dependencies(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """未完成的依赖（表不存在 ⇒ 空：老库没有依赖边这个概念，不阻断）。"""
+    if not guard.has_table(conn, "task_dependencies"):
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT d.depends_on, t.status FROM task_dependencies d "
+            "LEFT JOIN flow_tasks t ON t.id = d.depends_on WHERE d.task_id = ?",
+            (str(task_id),),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [
+        str(row["depends_on"])
+        for row in rows
+        if str(row["status"] or "").strip().lower() != "done"
+    ]
+
+
+def _verify(
+    credential: subjects.Credential | None,
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int,
+    project_id: str = "",
+    action: str = "",
+    task_id: str = "",
+    owner_resolver: Any = None,
+) -> subjects.Subject:
+    return subjects.verified_subject(
+        credential,
+        conn=conn,
+        project_id=project_id,
+        action=action,
+        task_id=task_id,
+        now_ms=now_ms,
+        owner_resolver=owner_resolver,
+    )
+
+
+def _emit(
+    conn: sqlite3.Connection,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    *,
+    subject: subjects.Subject,
+    project_id: str = "",
+    before_rev: int | None = None,
+    after_rev: int | None = None,
+    fence: int | None = None,
+    payload: dict[str, Any] | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    now_ms: int = 0,
+) -> int | None:
+    """成功命令的审计流水（``domain_events`` 只增；表缺失 ⇒ ``None``，不抛）。"""
+    return events.append(
+        events.DomainEvent(
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            actor_uid=subject.uid,
+            actor_agent=subject.handle or subject.kind,
+            on_behalf=subject.owner_uid,
+            project_id=project_id,
+            before_rev=before_rev,
+            after_rev=after_rev,
+            fence=fence,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            payload=dict(payload or {}),
+            occurred_at_ms=now_ms,
+        ),
+        conn=conn,
+    )
+
+
+def _idem_begin(
+    conn: sqlite3.Connection,
+    credential: subjects.Credential | None,
+    command: str,
+    body: dict[str, Any],
+    key: str,
+) -> tuple[str, CommandResult | None]:
+    """幂等登记。返回 ``(要回写的 key, 立即返回的结果)``。
+
+    - ``("", None)``：没有幂等键 / 表缺失（降级）⇒ 照常执行
+    - ``(key, None)``：首次请求 ⇒ 执行完必须 :func:`_idem_finish`
+    - ``(key, CommandResult)``：重放 / 冲突 ⇒ 直接返回，**不再写业务表**
+    """
+    key_s = str(key or "").strip()
+    if not key_s:
+        return "", None
+    uid = credential.normalized_uid if isinstance(credential, subjects.Credential) else ""
+    outcome = idempotency.begin(
+        key_s,
+        uid,
+        "COMMAND",
+        _IDEM_PATH.get(command, f"flow.commands.{command}"),
+        idempotency.hash_body(body),
+        conn=conn,
+    )
+    if outcome.proceed():
+        return key_s, None
+    if outcome.replayable():
+        stored = outcome.response if isinstance(outcome.response, dict) else {}
+        inner = stored.get("data")
+        data = dict(inner) if isinstance(inner, dict) else dict(stored)
+        status = int(outcome.status_code or stored.get("http_status") or 200)
+        revision = stored.get("revision", data.get("revision"))
+        return key_s, CommandResult(
+            True,
+            "",
+            status,
+            data,
+            revision=revision if isinstance(revision, int) else None,
+            replayed=True,
+        )
+    if outcome.degraded:
+        # 幂等表缺失：不假装做过，也不阻断（接口层会在 023 装上后立刻恢复）
+        return "", None
+    return key_s, CommandResult(False, outcome.code, outcome.http_status, {"message": outcome.code})
+
+
+def _idem_finish(
+    conn: sqlite3.Connection,
+    credential: subjects.Credential | None,
+    key: str,
+    result: CommandResult,
+) -> None:
+    if not key or not result.ok:
+        return
+    uid = credential.normalized_uid if isinstance(credential, subjects.Credential) else ""
+    idempotency.finish(key, result.http_status or 200, result.to_dict(), subject_uid=uid, conn=conn)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ① create_story
+# ══════════════════════════════════════════════════════════════════════════
+
+def create_story(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    title: str,
+    content: str = "",
+    assignee: str = "",
+    story_owner: str = "",
+    flow: str = "",
+    source_type: str = "",
+    source_ref: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """建 Story 并绑项目（``story:create`` = reporter）。
+
+    项目必填：对外接口的 Story 一律落在某个项目下（``/v1/projects/{id}/stories``）；
+    没有项目归属的 Story 走既有 CLI / 工具路径，不走命令服务。
+    """
+    title_s = str(title or "").strip()
+    project_s = str(project_id or "").strip()
+    if not project_s or not title_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 title 必填")
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "title": title_s,
+        "content": content,
+        "assignee": assignee,
+        "story_owner": story_owner,
+        "flow": flow,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "create_story")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now, project_id=project_s, action="story:create")
+            if not subject.verified:
+                return _from_subject(subject)
+            if not _project_exists(conn, project_s):
+                return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            key, early = _idem_begin(conn, credential, "create_story", body, idempotency_key)
+            if early is not None:
+                return early
+
+            story_id = f"story-{uuid.uuid4().hex[:8]}"
+            owner_s = str(story_owner or "").strip() or subject.uid
+            conn.execute(
+                "INSERT INTO flow_stories "
+                "(id, title, content, status, assignee, user_id, source_type, source_ref,"
+                " created_by_incarnation, owner, reply_channel, flow, flow_status,"
+                " created_at, updated_at, revision, project_id) "
+                "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, '',"
+                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, '')",
+                (
+                    story_id,
+                    title_s,
+                    str(content or ""),
+                    str(assignee or ""),
+                    subject.uid,
+                    str(source_type or ""),
+                    str(source_ref or ""),
+                    owner_s,
+                    str(flow or ""),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO story_project_bindings "
+                "(story_id, project_id, bound_by, reason, source, created_at) "
+                "VALUES (?, ?, ?, '', 'api', datetime('now', 'localtime'))",
+                (story_id, project_s, subject.uid),
+            )
+            _emit(
+                conn,
+                "story.created",
+                "story",
+                story_id,
+                subject=subject,
+                project_id=project_s,
+                after_rev=0,
+                payload={"title": title_s, "flow": str(flow or "")},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "story_id": story_id,
+                    "project_id": project_s,
+                    "title": title_s,
+                    "status": "open",
+                    "story_owner": owner_s,
+                    "revision": 0,
+                },
+                revision=0,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, f"约束冲突：{exc}")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ② dispatch（派发 / 改派）
+# ══════════════════════════════════════════════════════════════════════════
+
+def dispatch(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    to_uid: str,
+    note: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """把任务派给 ``to_uid``（``task:dispatch`` = maintainer）。"""
+    task_s = str(task_id or "").strip()
+    target = str(to_uid or "").strip()
+    if not task_s or not target:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 与 to_uid 必填")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "dispatch")
+            if broken is not None:
+                return broken
+            task = _read_task(conn, task_s)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:dispatch"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            if subjects.resolve_account(target, conn=conn) is None:
+                return _fail(CODE_INVALID_ARGUMENT, f"目标账号不在账上：{target}")
+
+            key, early = _idem_begin(
+                conn,
+                credential,
+                "dispatch",
+                {"task_id": task_s, "to_uid": target, "note": note},
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(task)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+            if str(task["assignee"] or "").strip() == target:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"task_id": task_s, "assignee": target, "revision": current, "changed": False},
+                    revision=current,
+                )
+                _idem_finish(conn, credential, key, result)
+                return result
+
+            updated = conn.execute(
+                "UPDATE flow_tasks SET assignee = ?, revision = revision + 1 "
+                "WHERE id = ? AND revision = ?",
+                (target, task_s, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(CODE_VERSION_CONFLICT, "任务在判定后被改动", current_revision=current)
+            _emit(
+                conn,
+                "task.dispatched",
+                "task",
+                task_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                payload={"to_uid": target, "from_uid": str(task["assignee"] or ""), "note": note},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"task_id": task_s, "assignee": target, "revision": current + 1, "changed": True},
+                revision=current + 1,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ③ claim（原子领取）
+# ══════════════════════════════════════════════════════════════════════════
+
+def claim(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    lease_seconds: int = 90,
+    device_label: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """原子领取：校验 revision / assignee / 依赖 / 角色 → ``fence = MAX+1`` → INSERT → 改状态。
+
+    并发只允许一方成功：先 ``BEGIN IMMEDIATE`` 排他，再由 ``idx_tc_active`` 兜底。
+    输家拿到 ``already_claimed``（不是 ``version_conflict``）—— 两者语义不同。
+    """
+    task_s = str(task_id or "").strip()
+    if not task_s:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 必填")
+    try:
+        lease = int(lease_seconds)
+    except (TypeError, ValueError):
+        return _fail(CODE_INVALID_ARGUMENT, "lease_seconds 必须是整数")
+    if not 60 <= lease <= 3600:
+        return _fail(CODE_INVALID_ARGUMENT, "lease_seconds 必须在 60..3600")
+
+    now = _now(now_ms)
+    body = {"task_id": task_s, "lease_seconds": lease, "device_label": device_label}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "claim")
+            if broken is not None:
+                return broken
+            task = _read_task(conn, task_s)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            # 第 3 级（项目角色）在这里判；第 4 级「任务职责」**不**交给 subjects ——
+            # 领取的职责判定与冲突判定必须分清：并发输家要先看到 already_claimed（409），
+            # 而不是「assignee 是别人」（403，会让客户端以为该换账号）。
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:claim"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "claim", body, idempotency_key)
+            if early is not None:
+                return early
+
+            # 过期租约先落终态：否则 state='active' 的旧行会挡住部分唯一索引。
+            # 这一步会顺带 bump 任务 revision，所以必须**在**版本判定之前做。
+            if _expire_claims(conn, task_s, now=now, subject=subject, project=project):
+                task = _read_task(conn, task_s) or task
+
+            current = _revision_of(task)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+
+            held = subjects.active_claim(conn, task_s, now_ms=now)
+            if held is not None:
+                return _fail(
+                    CODE_ALREADY_CLAIMED,
+                    f"已被领取 uid={held['uid']} fence={held['fence']}",
+                    claim_id=str(held["claim_id"]),
+                    holder_uid=str(held["uid"]),
+                    fence=int(held["fence"] or 0),
+                )
+
+            # 第 4 级在**冲突判定之后**：没人持有租约时，才轮到「这条任务是否派给了别人」
+            assignee = str(task["assignee"] or "").strip()
+            if assignee and assignee != subject.uid:
+                return _fail(
+                    subjects.CODE_NOT_TASK_RESPONSIBLE,
+                    f"任务已派给 {assignee}（需 maintainer 改派）",
+                    assignee=assignee,
+                )
+
+            pending = _pending_dependencies(conn, task_s)
+            if pending:
+                return _fail(CODE_DEPENDENCY_UNMET, f"依赖未完成：{pending}", pending=pending)
+
+            fence = _next_fence(conn, task_s)
+            claim_id = f"claim-{uuid.uuid4().hex[:12]}"
+            lease_expires = now + lease * 1000
+            try:
+                conn.execute(
+                    "INSERT INTO task_claims "
+                    "(claim_id, task_id, uid, agent_id, fence, state, lease_expires_at_ms,"
+                    " created_at_ms, released_at_ms, release_reason, handoff_commit) "
+                    "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL, '', '')",
+                    (
+                        claim_id,
+                        task_s,
+                        subject.uid,
+                        device_label or subject.handle or "",
+                        fence,
+                        lease_expires,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                # 🔴 部分唯一索引兜底：同时刻只允许一条 active 领取
+                held = subjects.active_claim(conn, task_s, now_ms=now)
+                return _fail(
+                    CODE_ALREADY_CLAIMED,
+                    f"部分唯一索引拒绝：{exc}",
+                    claim_id=str(held["claim_id"]) if held is not None else "",
+                    fence=int(held["fence"] or 0) if held is not None else 0,
+                )
+
+            updated = conn.execute(
+                "UPDATE flow_tasks SET status = 'in_progress', assignee = ?, "
+                "revision = revision + 1 WHERE id = ? AND revision = ?",
+                (subject.uid, task_s, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(CODE_VERSION_CONFLICT, "任务在判定后被改动", current_revision=current)
+
+            _emit(
+                conn,
+                "task.claimed",
+                "task",
+                task_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                fence=fence,
+                payload={
+                    "claim_id": claim_id,
+                    "lease_expires_at_ms": lease_expires,
+                    "device_label": device_label,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "claim_id": claim_id,
+                    "task_id": task_s,
+                    "fence": fence,
+                    "uid": subject.uid,
+                    "state": "active",
+                    "lease_expires_at_ms": lease_expires,
+                    "revision": current + 1,
+                },
+                revision=current + 1,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ④ submit_delivery（不可变交付）
+# ══════════════════════════════════════════════════════════════════════════
+
+def submit_delivery(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    fence: int,
+    artifacts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    env: dict[str, Any] | None = None,
+    commands: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    note: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """提交一份不可变交付。``fence`` 必须等于**当前**有效领取的 fence。
+
+    旧 fence 的写一律 409 ``stale_fence``（设计 §7.4：过期不可补交，不许事后翻案）。
+    同内容（``manifest_digest`` 相同）重复提交 ⇒ 返回同一个 ``delivery_id``（不刷版本）。
+    """
+    task_s = str(task_id or "").strip()
+    if not task_s:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 必填")
+    try:
+        fence_i = int(fence)
+    except (TypeError, ValueError):
+        return _fail(CODE_INVALID_ARGUMENT, "fence 必须是整数")
+    items = [dict(item) for item in (artifacts or [])]
+    invalid = _invalid_artifacts(items)
+    if invalid:
+        return _fail(CODE_INVALID_ARGUMENT, invalid)
+
+    now = _now(now_ms)
+    env_d = dict(env or {})
+    commands_l = [dict(item) for item in (commands or [])]
+    body = {
+        "task_id": task_s,
+        "fence": fence_i,
+        "artifacts": items,
+        "env": env_d,
+        "commands": commands_l,
+        "note": note,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "submit_delivery")
+            if broken is not None:
+                return broken
+            task = _read_task(conn, task_s)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            # 只判第 3 级：第 4 级（谁该写这条任务）在下面按**冲突优先**的顺序判 ——
+            # 旧 fence 必须先拿到 409 stale_fence（设计 §7.4「过期不可补交」），
+            # 否则退化成 403 会让客户端以为换个账号就行。
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="delivery:submit"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "submit_delivery", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current = _revision_of(task)
+            held = subjects.active_claim(conn, task_s, now_ms=now)
+            if held is None:
+                expired = _expire_claims(
+                    conn, task_s, now=now, subject=subject, project=project
+                )
+                if expired:
+                    return _fail(
+                        CODE_LEASE_EXPIRED,
+                        f"租约已过期（claim={expired[0]['claim_id']}）",
+                        expired=expired,
+                    )
+                return _fail(CODE_NO_ACTIVE_CLAIM, "没有有效领取（先 claim）")
+            # 🔴 先判 fence 再判归属：旧租约的写一律 409 stale_fence（设计 §7.4 ——
+            #    「过期不可补交」；先报 403 会让客户端以为是权限问题而重试）
+            if int(held["fence"] or 0) != fence_i:
+                return _fail(
+                    CODE_STALE_FENCE,
+                    f"fence {fence_i} 不是当前租约（当前 {held['fence']}）",
+                    current_fence=int(held["fence"] or 0),
+                    holder_uid=str(held["uid"]),
+                )
+            if str(held["uid"]) != subject.uid:
+                return _fail(
+                    subjects.CODE_NOT_TASK_RESPONSIBLE,
+                    f"有效领取属于 {held['uid']}（fence={held['fence']}）",
+                    holder_uid=str(held["uid"]),
+                    fence=int(held["fence"] or 0),
+                )
+
+            digest = _manifest_digest(items, env_d, commands_l)
+            same = conn.execute(
+                "SELECT delivery_id, state FROM delivery_manifests "
+                "WHERE task_id = ? AND manifest_digest = ? AND state != 'superseded' LIMIT 1",
+                (task_s, digest),
+            ).fetchone()
+            if same is not None:
+                result = CommandResult(
+                    True,
+                    "",
+                    201,
+                    {
+                        "delivery_id": str(same["delivery_id"]),
+                        "task_id": task_s,
+                        "manifest_digest": digest,
+                        "state": str(same["state"]),
+                        "revision": current,
+                        "deduplicated": True,
+                    },
+                    revision=current,
+                    replayed=True,
+                )
+                _idem_finish(conn, credential, key, result)
+                return result
+
+            superseded = conn.execute(
+                "UPDATE delivery_manifests SET state = 'superseded' "
+                "WHERE task_id = ? AND state IN ('submitted', 'accepted')",
+                (task_s,),
+            ).rowcount
+            if int(superseded or 0) > 0:
+                conn.execute(
+                    "UPDATE flow_tasks SET verified_delivery_id = '', revision = revision + 1 "
+                    "WHERE id = ? AND verified_delivery_id != ''",
+                    (task_s,),
+                )
+
+            delivery_id = f"dlv-{uuid.uuid4().hex[:12]}"
+            evidence_level = "verified" if all(_artifact_hashed(item) for item in items) else "declared"
+            conn.execute(
+                "INSERT INTO delivery_manifests "
+                "(delivery_id, task_id, run_id, claim_id, fence, artifacts_json, env_json,"
+                " commands_json, manifest_digest, evidence_level, submitted_by_uid,"
+                " submitted_at_ms, state) "
+                "VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitted')",
+                (
+                    delivery_id,
+                    task_s,
+                    str(held["claim_id"]),
+                    fence_i,
+                    guard.dumps(items),
+                    guard.dumps(env_d),
+                    guard.dumps(commands_l),
+                    digest,
+                    evidence_level,
+                    subject.uid,
+                    now,
+                ),
+            )
+            _emit(
+                conn,
+                "delivery.submitted",
+                "delivery",
+                delivery_id,
+                subject=subject,
+                project_id=project,
+                after_rev=current,
+                fence=fence_i,
+                payload={
+                    "task_id": task_s,
+                    "manifest_digest": digest,
+                    "evidence_level": evidence_level,
+                    "artifacts": len(items),
+                    "note": note,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "delivery_id": delivery_id,
+                    "task_id": task_s,
+                    "fence": fence_i,
+                    "manifest_digest": digest,
+                    "evidence_level": evidence_level,
+                    "state": "submitted",
+                    "revision": current,
+                },
+                revision=current,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def _invalid_artifacts(items: list[dict[str, Any]]) -> str:
+    """交付物校验：开放集合（kind 不枚举），但结构必须完整。"""
+    if not items:
+        return "artifacts 至少一条"
+    for index, item in enumerate(items):
+        if not str(item.get("kind") or "").strip():
+            return f"artifacts[{index}].kind 必填"
+        if not str(item.get("uri") or "").strip():
+            return f"artifacts[{index}].uri 必填"
+    if not any(_artifact_hashed(item) for item in items):
+        return "至少一条 artifact 必须有 sha256（或 lfs_oid）"
+    return ""
+
+
+def _artifact_hashed(item: dict[str, Any]) -> bool:
+    return any(str(item.get(key) or "").strip() for key in _HASH_KEYS)
+
+
+def _manifest_digest(
+    artifacts: list[dict[str, Any]],
+    env: dict[str, Any],
+    commands: list[dict[str, Any]],
+) -> str:
+    """规范化摘要：验收绑定它，不绑定某一种交付物类型（设计 §8.1）。"""
+    return idempotency.hash_body(
+        {"artifacts": artifacts, "env": env, "commands": commands}
+    )
+
+
+def _expire_claims(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    now: int,
+    subject: subjects.Subject | None = None,
+    project: str = "",
+) -> list[dict[str, Any]]:
+    """把该任务**已过租期**的 active 领取标 ``expired`` 并解锁任务。
+
+    「过期」是**服务端**按 ``lease_expires_at_ms`` 判的（设计 §7.1/§7.4）：
+    客户端时钟、执行体是否还连着都不参与。解锁后 fence 继续单调（下一个是 MAX+1），
+    所以旧持有者拿着旧 fence 写一律 409 ``stale_fence``。
+    """
+    rows = conn.execute(
+        "SELECT claim_id, uid, fence FROM task_claims "
+        "WHERE task_id = ? AND state = 'active' AND lease_expires_at_ms <= ?",
+        (str(task_id), int(now)),
+    ).fetchall()
+    expired: list[dict[str, Any]] = []
+    for row in rows:
+        conn.execute(
+            "UPDATE task_claims SET state = 'expired', released_at_ms = ?, "
+            "release_reason = 'expired' WHERE claim_id = ? AND state = 'active'",
+            (now, str(row["claim_id"])),
+        )
+        expired.append(
+            {
+                "claim_id": str(row["claim_id"]),
+                "uid": str(row["uid"]),
+                "fence": int(row["fence"] or 0),
+            }
+        )
+        # 领取人自己声明过的 assignee 随租约一起释放（任务回到可领取状态）；
+        # 由 maintainer 显式派发的任务（assignee 与之不同）保持不动。
+        conn.execute(
+            "UPDATE flow_tasks SET status = CASE WHEN status = 'in_progress' THEN 'open' "
+            "ELSE status END, assignee = CASE WHEN assignee = ? THEN '' ELSE assignee END, "
+            "revision = revision + 1 WHERE id = ?",
+            (str(row["uid"]), str(task_id)),
+        )
+        if subject is not None:
+            _emit(
+                conn,
+                "claim.expired",
+                "task",
+                str(task_id),
+                subject=subject,
+                project_id=project,
+                fence=int(row["fence"] or 0),
+                payload={"claim_id": str(row["claim_id"]), "expired_uid": str(row["uid"])},
+                now_ms=now,
+            )
+    return expired
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑤ accept（独立验收 + 结论）
+# ══════════════════════════════════════════════════════════════════════════
+
+_VERDICTS = ("pass", "reject", "undecidable")
+#: 结论 → ``delivery_manifests.state``（CHECK 约束用的是过去分词；``reject`` ≠ ``rejected``）
+_VERDICT_STATE = {
+    "pass": "accepted",
+    "reject": "rejected",
+    "undecidable": "undecidable",
+}
+
+
+def accept(
+    credential: subjects.Credential | None,
+    *,
+    delivery_id: str,
+    verdict: str = "pass",
+    criteria_version: str = "default",
+    evidence: dict[str, Any] | None = None,
+    note: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """验收一份交付并落结论（``acceptance:accept`` = maintainer）。
+
+    两件事（建验收任务 + 落结论）在**同一事务**里完成：中间态对外没有意义，
+    而且「开了验收却没结论」会让 ``idx_at_open`` 卡住下一次验收。
+
+    独立验收判据在 **owner 级**（设计 §8.2）：``authz.acceptance_independence``，
+    ``owner_uid`` 任一方不可得 ⇒ ``owner_unknown``（fail closed，不退回 uid 比较）。
+    """
+    delivery_s = str(delivery_id or "").strip()
+    verdict_s = str(verdict or "").strip().lower()
+    if not delivery_s:
+        return _fail(CODE_INVALID_ARGUMENT, "delivery_id 必填")
+    if verdict_s not in _VERDICTS:
+        return _fail(CODE_INVALID_ARGUMENT, f"verdict 必须是 {'/'.join(_VERDICTS)}")
+
+    now = _now(now_ms)
+    evidence_d = dict(evidence or {})
+    body = {
+        "delivery_id": delivery_s,
+        "verdict": verdict_s,
+        "criteria_version": criteria_version,
+        "note": note,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "accept")
+            if broken is not None:
+                return broken
+            delivery = conn.execute(
+                "SELECT delivery_id, task_id, state, submitted_by_uid, manifest_digest "
+                "FROM delivery_manifests WHERE delivery_id = ?",
+                (delivery_s,),
+            ).fetchone()
+            if delivery is None:
+                return _fail(CODE_DELIVERY_NOT_FOUND, f"delivery={delivery_s}")
+            task_s = str(delivery["task_id"] or "")
+            task = _read_task(conn, task_s)
+            story_s = str(task["story_id"] or "") if task is not None else ""
+            project = subjects.project_of_story(conn, story_s)
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="acceptance:accept"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "accept", body, idempotency_key)
+            if early is not None:
+                return early
+
+            submitter_uid = str(delivery["submitted_by_uid"] or "")
+            submitter_owner = authz.owner_uid_of(submitter_uid, conn=conn)
+            independence = authz.acceptance_independence(
+                subjects.AuthzSubject(submitter_uid, submitter_owner),
+                subjects.AuthzSubject(subject.uid, subject.owner_uid),
+            )
+            if not independence.allowed:
+                return _fail(
+                    independence.code or CODE_SELF_ACCEPTANCE_DENIED,
+                    independence.detail or "验收独立性不成立",
+                    submitter_uid=submitter_uid,
+                )
+
+            state = str(delivery["state"] or "")
+            if state == "superseded":
+                return _fail(CODE_ACCEPTANCE_CLOSED, "该交付已被顶替（新的交付替代它）")
+            decided = conn.execute(
+                "SELECT acceptance_id, verdict FROM acceptance_tasks "
+                "WHERE delivery_id = ? AND state = 'done' LIMIT 1",
+                (delivery_s,),
+            ).fetchone()
+            if decided is not None:
+                return _fail(
+                    CODE_ACCEPTANCE_CLOSED,
+                    "该交付已有结论（结论不可覆盖：要再验须新建交付）",
+                    acceptance_id=str(decided["acceptance_id"]),
+                    verdict=str(decided["verdict"] or ""),
+                )
+
+            self_review = 0
+            acceptance_id = f"acc-{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                "INSERT INTO acceptance_tasks "
+                "(acceptance_id, delivery_id, criteria_version, assignee_uid, state, verdict,"
+                " self_review, evidence_json, created_at_ms, decided_at_ms) "
+                "VALUES (?, ?, ?, ?, 'done', ?, ?, ?, ?, ?)",
+                (
+                    acceptance_id,
+                    delivery_s,
+                    str(criteria_version or "default"),
+                    subject.uid,
+                    verdict_s,
+                    self_review,
+                    guard.dumps(evidence_d),
+                    now,
+                    now,
+                ),
+            )
+
+            current = _revision_of(task)
+            if verdict_s == "pass":
+                conn.execute(
+                    "UPDATE delivery_manifests SET state = 'accepted' WHERE delivery_id = ?",
+                    (delivery_s,),
+                )
+                conn.execute(
+                    "UPDATE delivery_manifests SET state = 'superseded' "
+                    "WHERE task_id = ? AND delivery_id != ? AND state IN ('submitted', 'accepted')",
+                    (task_s, delivery_s),
+                )
+                conn.execute(
+                    "UPDATE flow_tasks SET status = 'done', verified_delivery_id = ?, "
+                    "completed_at = datetime('now', 'localtime'), revision = revision + 1 "
+                    "WHERE id = ?",
+                    (delivery_s, task_s),
+                )
+            else:
+                conn.execute(
+                    "UPDATE delivery_manifests SET state = ? WHERE delivery_id = ?",
+                    (_VERDICT_STATE[verdict_s], delivery_s),
+                )
+                conn.execute(
+                    "UPDATE flow_tasks SET verified_delivery_id = '', revision = revision + 1 "
+                    "WHERE id = ?",
+                    (task_s,),
+                )
+
+            _emit(
+                conn,
+                "acceptance.decided",
+                "delivery",
+                delivery_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                payload={
+                    "acceptance_id": acceptance_id,
+                    "task_id": task_s,
+                    "verdict": verdict_s,
+                    "criteria_version": str(criteria_version or "default"),
+                    "note": note,
+                    "submitter_uid": submitter_uid,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "acceptance_id": acceptance_id,
+                    "delivery_id": delivery_s,
+                    "task_id": task_s,
+                    "verdict": verdict_s,
+                    "state": "done",
+                    "task_status": "done" if verdict_s == "pass" else str(
+                        (task["status"] if task is not None else "") or ""
+                    ),
+                    "verified_delivery_id": delivery_s if verdict_s == "pass" else "",
+                    "revision": current + 1,
+                },
+                revision=current + 1,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑥ complete（Story 完成判定）
+# ══════════════════════════════════════════════════════════════════════════
+
+def complete(
+    credential: subjects.Credential | None,
+    *,
+    story_id: str,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """把 Story 判为 ``done``（``task:update_status`` = maintainer）。
+
+    完成判定只问门禁**一次**（:func:`gate.release_gate`）：``gate_policy`` 空表 ⇒
+    关闭态第一时间放行（装 ≠ 启用）；一旦某项目 ``enforce=1``，blockers 原样返回
+    （``gate_blocked``），不做「遇到第一个就停」。
+    """
+    story_s = str(story_id or "").strip()
+    if not story_s:
+        return _fail(CODE_INVALID_ARGUMENT, "story_id 必填")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "complete")
+            if broken is not None:
+                return broken
+            story = _read_story(conn, story_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+            project = subjects.project_of_story(conn, story_s)
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:update_status"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(
+                conn, credential, "complete", {"story_id": story_s}, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(story)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+            if str(story["status"] or "").strip().lower() == "done":
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"story_id": story_s, "status": "done", "revision": current, "changed": False},
+                    revision=current,
+                )
+                _idem_finish(conn, credential, key, result)
+                return result
+
+            gate_result = gate.release_gate(story_s, gate.ACTION_COMPLETE, conn=conn)
+            if not gate_result.ok:
+                return _fail(
+                    CODE_GATE_BLOCKED,
+                    "完成被门禁拦下",
+                    blockers=[blocker.to_dict() for blocker in gate_result.blockers],
+                    blocker_codes=list(gate_result.codes),
+                )
+
+            updated = conn.execute(
+                "UPDATE flow_stories SET status = 'done', revision = revision + 1, "
+                "updated_at = datetime('now', 'localtime') WHERE id = ? AND revision = ?",
+                (story_s, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(CODE_VERSION_CONFLICT, "Story 在判定后被改动", current_revision=current)
+            _emit(
+                conn,
+                "story.completed",
+                "story",
+                story_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                payload={"gate": gate_result.snapshot},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "story_id": story_s,
+                    "status": "done",
+                    "revision": current + 1,
+                    "changed": True,
+                    "gate": gate_result.snapshot,
+                },
+                revision=current + 1,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑦ archive（Story 归档）
+# ══════════════════════════════════════════════════════════════════════════
+
+def archive(
+    credential: subjects.Credential | None,
+    *,
+    story_id: str,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """归档 Story（有项目 ⇒ ``story:archive`` = owner）。
+
+    写实现仍走 ``flow.db.archive_story``（**唯一公开归档入口**，门禁影子在那里问一次），
+    本命令只负责鉴权、版本校验与审计流水。没有项目归属的老 Story 只判前两级
+    —— 它们不在项目角色体系里，强行要求项目角色会让存量数据无法归档。
+    """
+    story_s = str(story_id or "").strip()
+    if not story_s:
+        return _fail(CODE_INVALID_ARGUMENT, "story_id 必填")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "archive")
+            if broken is not None:
+                return broken
+            story = _read_story(conn, story_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+            project = subjects.project_of_story(conn, story_s)
+            subject = _verify(
+                credential,
+                conn,
+                now_ms=now,
+                project_id=project,
+                action="story:archive" if project else "",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(
+                conn, credential, "archive", {"story_id": story_s, "reason": reason}, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(story)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+            already = str(story["status"] or "").strip().lower() == "archived"
+            existed = flow_db.archive_story(
+                story_s, conn=conn, surface="flow.commands.archive"
+            )
+            if not existed:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+            conn.execute(
+                "UPDATE flow_stories SET revision = revision + 1 WHERE id = ?", (story_s,)
+            )
+            _emit(
+                conn,
+                "story.archived",
+                "story",
+                story_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                payload={"reason": str(reason or ""), "already_archived": already},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "story_id": story_s,
+                    "status": "archived",
+                    "revision": current + 1,
+                    "changed": not already,
+                },
+                revision=current + 1,
+            )
+            _idem_finish(conn, credential, key, result)
+        # 🔴 事务已提交后才清锚点：回滚时锚点必须还在（否则已归档判断会「半生效」）
+        flow_db.forget_story_anchors(story_s)
+        return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 辅助入口（契约要求，不是第 8/9 条业务命令）
+# ══════════════════════════════════════════════════════════════════════════
+
+_RELEASE_REASONS = ("released", "revoked", "expired", "reassigned")
+
+
+def release_claim(
+    credential: subjects.Credential | None,
+    *,
+    claim_id: str,
+    reason: str = "released",
+    fence: int | None = None,
+    note: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """释放 / 撤回一条领取（``DELETE /v1/claims/{claimId}``）。
+
+    - ``released``：领取者自己放手 ⇒ 判任务职责（``task:claim``）
+    - ``revoked`` / ``reassigned``：管理员收回 ⇒ 判项目角色（``task:reassign``）
+
+    撤权**不删账号、不删 claim 行**：只把状态置为终态，历史可审计。
+    """
+    claim_s = str(claim_id or "").strip()
+    reason_s = str(reason or "").strip().lower()
+    if not claim_s:
+        return _fail(CODE_INVALID_ARGUMENT, "claim_id 必填")
+    if reason_s not in _RELEASE_REASONS:
+        return _fail(CODE_INVALID_ARGUMENT, f"reason 必须是 {'/'.join(_RELEASE_REASONS)}")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "release_claim")
+            if broken is not None:
+                return broken
+            row = conn.execute(
+                "SELECT claim_id, task_id, uid, fence, state FROM task_claims WHERE claim_id = ?",
+                (claim_s,),
+            ).fetchone()
+            if row is None:
+                return _fail(CODE_NO_ACTIVE_CLAIM, f"claim={claim_s} 不存在")
+            if str(row["state"] or "") != "active":
+                return _fail(
+                    CODE_NO_ACTIVE_CLAIM, f"claim={claim_s} 已不是 active（state={row['state']}）"
+                )
+            task_s = str(row["task_id"] or "")
+            task = _read_task(conn, task_s)
+            project = subjects.project_of_story(
+                conn, str(task["story_id"] or "") if task is not None else ""
+            )
+            admin_release = reason_s in ("revoked", "reassigned")
+            subject = _verify(
+                credential,
+                conn,
+                now_ms=now,
+                project_id=project,
+                action="task:reassign" if admin_release else "task:claim",
+                task_id="" if admin_release else task_s,
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(
+                conn,
+                credential,
+                "release_claim",
+                {"claim_id": claim_s, "reason": reason_s, "note": note},
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+            if fence is not None and int(fence) != int(row["fence"] or 0):
+                return _fail(
+                    CODE_STALE_FENCE,
+                    f"fence {fence} != {row['fence']}",
+                    current_fence=int(row["fence"] or 0),
+                )
+
+            conn.execute(
+                "UPDATE task_claims SET state = ?, released_at_ms = ?, release_reason = ? "
+                "WHERE claim_id = ? AND state = 'active'",
+                (reason_s, now, str(note or ""), claim_s),
+            )
+            conn.execute(
+                "UPDATE flow_tasks SET status = CASE WHEN status = 'in_progress' THEN 'open' "
+                "ELSE status END, assignee = CASE WHEN assignee = ? THEN '' ELSE assignee END, "
+                "revision = revision + 1 WHERE id = ?",
+                (str(row["uid"] or ""), task_s),
+            )
+            _emit(
+                conn,
+                "claim.released",
+                "task",
+                task_s,
+                subject=subject,
+                project_id=project,
+                fence=int(row["fence"] or 0),
+                payload={
+                    "claim_id": claim_s,
+                    "reason": reason_s,
+                    "holder_uid": str(row["uid"] or ""),
+                    "note": str(note or ""),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "claim_id": claim_s,
+                    "task_id": task_s,
+                    "reason": reason_s,
+                    "state": reason_s,
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def revoke_claims(
+    uid: str,
+    *,
+    actor_uid: str = "",
+    note: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """撤权配套：把某人名下**在途**领取全部标 ``revoked``（账号本身不动）。
+
+    账号状态由身份层（``IdentityStore.set_status``）负责 —— 这里**只**处理
+    「已有租约立刻失效」，与设计 §4.4「账号级撤权」配套。**不删账号、不删 claim 行**：
+    历史仍可审计，新接单者继承的是 commit（不是 claim、不是交付记录）。
+    """
+    target = str(uid or "").strip()
+    if not target:
+        return _fail(CODE_INVALID_ARGUMENT, "uid 必填")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            if not guard.has_table(conn, "task_claims"):
+                return _fail(CODE_INTERNAL_ERROR, "task_claims 不存在（迁移 023 未装）")
+            rows = conn.execute(
+                "SELECT claim_id, task_id, fence FROM task_claims "
+                "WHERE uid = ? AND state = 'active'",
+                (target,),
+            ).fetchall()
+            revoked: list[dict[str, Any]] = []
+            for row in rows:
+                conn.execute(
+                    "UPDATE task_claims SET state = 'revoked', released_at_ms = ?, "
+                    "release_reason = ? WHERE claim_id = ? AND state = 'active'",
+                    (now, str(note or "account revoked"), str(row["claim_id"])),
+                )
+                conn.execute(
+                    "UPDATE flow_tasks SET status = CASE WHEN status = 'in_progress' "
+                    "THEN 'open' ELSE status END, assignee = CASE WHEN assignee = ? THEN '' "
+                    "ELSE assignee END, revision = revision + 1 WHERE id = ?",
+                    (target, str(row["task_id"])),
+                )
+                _emit(
+                    conn,
+                    "claim.revoked",
+                    "task",
+                    str(row["task_id"]),
+                    subject=subjects.Subject(uid=str(actor_uid or target), handle="ops"),
+                    fence=int(row["fence"] or 0),
+                    payload={
+                        "claim_id": str(row["claim_id"]),
+                        "holder_uid": target,
+                        "note": str(note or ""),
+                    },
+                    now_ms=now,
+                )
+                revoked.append(
+                    {"claim_id": str(row["claim_id"]), "task_id": str(row["task_id"])}
+                )
+            return CommandResult(
+                True,
+                "",
+                200,
+                {"uid": target, "revoked": revoked, "count": len(revoked)},
+            )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+__all__ = [
+    "CODE_ACCEPTANCE_CLOSED",
+    "CODE_ALREADY_CLAIMED",
+    "CODE_DELIVERY_NOT_FOUND",
+    "CODE_DEPENDENCY_UNMET",
+    "CODE_GATE_BLOCKED",
+    "CODE_IDEMPOTENCY_MISMATCH",
+    "CODE_INTERNAL_ERROR",
+    "CODE_INVALID_ARGUMENT",
+    "CODE_LEASE_EXPIRED",
+    "CODE_NO_ACTIVE_CLAIM",
+    "CODE_OWNER_UNKNOWN",
+    "CODE_PROJECT_NOT_FOUND",
+    "CODE_SELF_ACCEPTANCE_DENIED",
+    "CODE_STALE_FENCE",
+    "CODE_STORY_NOT_FOUND",
+    "CODE_TASK_NOT_FOUND",
+    "CODE_VERSION_CONFLICT",
+    "CommandResult",
+    "accept",
+    "archive",
+    "claim",
+    "complete",
+    "create_story",
+    "dispatch",
+    "http_status_for",
+    "release_claim",
+    "revoke_claims",
+    "submit_delivery",
+]
