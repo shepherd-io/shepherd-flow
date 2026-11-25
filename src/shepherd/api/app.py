@@ -1219,6 +1219,9 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         errors.CODE_IDEMPOTENCY_MISMATCH,
         errors.CODE_IDEMPOTENCY_IN_PROGRESS,
         errors.CODE_TAKEOVER_UNCONFIRMED,
+        # 验收还开着、但它挂着的交付已被新版本取代 ⇒ 409（不是 403：人没问题，
+        # 这张验收的前提没了；客户端要换最新交付而不是换人）
+        errors.CODE_DELIVERY_SUPERSEDED,
     }
 )
 

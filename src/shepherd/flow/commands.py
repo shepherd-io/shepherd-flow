@@ -44,7 +44,8 @@
 
 ``already_claimed`` / ``stale_fence`` / ``version_conflict`` / ``dependency_unmet``
 （设计 §6.2 四类，互不替代）+ ``no_active_claim`` / ``lease_expired`` /
-``acceptance_closed`` / ``gate_blocked`` / ``self_acceptance_denied`` / ``owner_unknown``。
+``acceptance_closed`` / ``delivery_superseded`` / ``gate_blocked`` /
+``self_acceptance_denied`` / ``owner_unknown``。
 
 ## 边界
 
@@ -85,6 +86,12 @@ CODE_SELF_ACCEPTANCE_DENIED = "self_acceptance_denied"
 CODE_OWNER_UNKNOWN = "owner_unknown"
 CODE_GATE_BLOCKED = "gate_blocked"
 CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
+#: 被顶替交付（设计 §8「不可变交付 / 结论不可覆盖」）：这张交付已被同一任务的
+#: **新版本交付**取代。与 ``acceptance_closed`` 同一 409 但**不是**同一件事 ——
+#: ``acceptance_closed`` 说的是「这张验收已有结论 / 已被同交付的新验收取代」（动作：
+#: 别再判了）；这里说的是「验收还没结论，但它挂着的交付已经作废」（动作：对**最新
+#: 交付**新建验收）。客户端按 code 分支，合并会让第一种情形被误导成第二种。
+CODE_DELIVERY_SUPERSEDED = "delivery_superseded"
 CODE_IDEMPOTENCY_MISMATCH = "idempotency_mismatch"
 CODE_IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
 #: 接管前置检查（设计 ``docs/design/takeover.md``）：租约过期 ≠ 旧进程停了。
@@ -175,6 +182,7 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_OWNER_UNKNOWN: 403,
     CODE_GATE_BLOCKED: 409,
     CODE_ACCEPTANCE_CLOSED: 409,
+    CODE_DELIVERY_SUPERSEDED: 409,
     CODE_IDEMPOTENCY_MISMATCH: 409,
     CODE_IDEMPOTENCY_IN_PROGRESS: 409,
     CODE_TAKEOVER_UNCONFIRMED: 409,
@@ -2148,6 +2156,13 @@ def submit_delivery(
 
     旧 fence 的写一律 409 ``stale_fence``（设计 §7.4：过期不可补交，不许事后翻案）。
     同内容（``manifest_digest`` 相同）重复提交 ⇒ 返回同一个 ``delivery_id``（不刷版本）。
+
+    这次的交付会顶替同任务在途（``submitted`` / ``accepted``）的旧交付：旧交付标
+    ``superseded``，**同时**把旧交付上 ``open`` / ``in_review`` 的验收一并标
+    ``superseded``（事件 ``acceptance.superseded``，``reason=delivery_superseded``）。
+    两半必须同事务落 —— 只标交付会留下「挂在死交付上的 open 行」，而那条行正是绕过
+    ``record_verdict`` 交付态闸门的入口（设计 §8.4）。已判定行（``done`` + ``verdict``）
+    不参与取代。
     """
     task_s = str(task_id or "").strip()
     if not task_s:
@@ -2249,6 +2264,17 @@ def submit_delivery(
                 _idem_finish(conn, credential, key, result)
                 return result
 
+            # 取代语义**两半必须一起落**（P0 状态机缺口）：只标交付不标验收，就会留下
+            # 一条挂在已作废交付上的 open 行 —— 那是绕过「被顶替交付不可判」的后门。
+            # 先取 id 再 UPDATE：改完 state 就取不回来了。
+            superseded_ids = [
+                str(row["delivery_id"])
+                for row in conn.execute(
+                    "SELECT delivery_id FROM delivery_manifests "
+                    "WHERE task_id = ? AND state IN ('submitted', 'accepted')",
+                    (task_s,),
+                ).fetchall()
+            ]
             superseded = conn.execute(
                 "UPDATE delivery_manifests SET state = 'superseded' "
                 "WHERE task_id = ? AND state IN ('submitted', 'accepted')",
@@ -2259,6 +2285,19 @@ def submit_delivery(
                     "UPDATE flow_tasks SET verified_delivery_id = '', revision = revision + 1 "
                     "WHERE id = ? AND verified_delivery_id != ''",
                     (task_s,),
+                )
+                # 同一事务内把被顶替交付上**未完成**的验收一并标 superseded：
+                # 已判定行（done + verdict）一个字不动，历史结论不改写。
+                _supersede_pending_acceptances(
+                    conn,
+                    delivery_ids=superseded_ids,
+                    task_id=task_s,
+                    subject=subject,
+                    project=project,
+                    reason="delivery_superseded",
+                    now=now,
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
                 )
 
             delivery_id = f"dlv-{uuid.uuid4().hex[:12]}"
@@ -2425,6 +2464,80 @@ _ACCEPTANCE_PENDING_STATES = ("open", "in_review")
 #: 被同一交付的下一次验收顶替掉的终态。023 的 CHECK 里没有这个值 —— 由 029 迁移补上
 #: （``flow/db.py::ensure_schema`` 与 ``docs/contracts/state-integrity-schema.sql`` 同步）。
 _ACCEPTANCE_SUPERSEDED = "superseded"
+#: 交付侧的同一个字面量（``delivery_manifests.state``，CHECK 里本来就有这个值）。
+#: 两处都用它表达「被新版本替代」，所以不各写一个字符串常量再去同步。
+_DELIVERY_SUPERSEDED = "superseded"
+
+
+def _supersede_pending_acceptances(
+    conn: sqlite3.Connection,
+    *,
+    delivery_ids: list[str],
+    task_id: str,
+    subject: subjects.Subject,
+    project: str,
+    reason: str,
+    now: int,
+    request_id: str,
+    idempotency_key: str,
+) -> list[str]:
+    """把**被顶替交付**上未完成的验收标 ``superseded``（不删行、不动已判定行）。
+
+    「交付被新版本替代」与「这张验收随之作废」是同一件事的两半：只标交付不标验收，
+    库里就留下一条挂在已作废交付上的 ``open`` 行 —— 它既是 ``idx_at_open`` 的残留，
+    也是「用旧交付的验收把旧交付扶正」的潜在入口（P0 状态机缺口）。
+
+    只碰 ``open`` / ``in_review``：``done`` + ``verdict`` 是历史结论，一行都不改写
+    （设计 §8「结论不可覆盖」）。返回被标掉的 ``acceptance_id``（按 id 升序）。
+    """
+    ids = [str(item) for item in delivery_ids if str(item or "").strip()]
+    if not ids:
+        return []
+    # ``submit_delivery`` 的前置检查只要交付表（老库可以没有验收表）：缺表就没事可做，
+    # 不在这里把一条本该成功的交付打成 500。
+    if not guard.has_table(conn, "acceptance_tasks"):
+        return []
+    delivery_ph = ",".join("?" for _ in ids)
+    pending_ph = ",".join("?" for _ in _ACCEPTANCE_PENDING_STATES)
+    rows = conn.execute(
+        f"SELECT acceptance_id, delivery_id, assignee_uid, state FROM acceptance_tasks "
+        f"WHERE delivery_id IN ({delivery_ph}) AND state IN ({pending_ph}) "
+        f"ORDER BY acceptance_id",
+        (*ids, *_ACCEPTANCE_PENDING_STATES),
+    ).fetchall()
+    moved: list[str] = []
+    for row in rows:
+        acceptance_id = str(row["acceptance_id"])
+        # 应用层以 ``state IN (pending)`` 作更新前置：并发下别人已经判掉的行不改
+        updated = conn.execute(
+            f"UPDATE acceptance_tasks SET state = ? WHERE acceptance_id = ? "
+            f"AND state IN ({pending_ph})",
+            (_ACCEPTANCE_SUPERSEDED, acceptance_id, *_ACCEPTANCE_PENDING_STATES),
+        ).rowcount
+        if int(updated or 0) != 1:
+            continue
+        moved.append(acceptance_id)
+        _emit(
+            conn,
+            "acceptance.superseded",
+            "delivery",
+            str(row["delivery_id"]),
+            subject=subject,
+            project_id=project,
+            payload={
+                "acceptance_id": acceptance_id,
+                "task_id": task_id,
+                "assignee_uid": str(row["assignee_uid"] or ""),
+                "previous_state": str(row["state"] or ""),
+                # 与 ``_open_acceptance`` 的取代区分开：那边是「同一交付的下一次验收」，
+                # 这边是「这张交付本身被新版本取代」
+                "reason": reason,
+            },
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            now_ms=now,
+        )
+    return moved
 
 
 def _delivery_context(
@@ -2527,7 +2640,7 @@ def _open_acceptance(
             [],
         )
 
-    if str(delivery["state"] or "") == _ACCEPTANCE_SUPERSEDED:
+    if str(delivery["state"] or "") == _DELIVERY_SUPERSEDED:
         return _fail(CODE_ACCEPTANCE_CLOSED, "该交付已被顶替（新的交付替代它）"), "", []
     decided = conn.execute(
         "SELECT acceptance_id, verdict FROM acceptance_tasks "
@@ -2667,10 +2780,32 @@ def _decide_acceptance(
             "UPDATE delivery_manifests SET state = 'accepted' WHERE delivery_id = ?",
             (delivery_s,),
         )
+        # 同一条取代语义的另一半：这里的 pass 会把同任务其它在途交付标 superseded，
+        # 那些交付上若还挂着未完成的验收，也必须一起作废（否则同样是「挂在死交付上
+        # 的 open 行」）。已判定行不碰。
+        stale_delivery_ids = [
+            str(row["delivery_id"])
+            for row in conn.execute(
+                "SELECT delivery_id FROM delivery_manifests "
+                "WHERE task_id = ? AND delivery_id != ? AND state IN ('submitted', 'accepted')",
+                (task_s, delivery_s),
+            ).fetchall()
+        ]
         conn.execute(
             "UPDATE delivery_manifests SET state = 'superseded' "
             "WHERE task_id = ? AND delivery_id != ? AND state IN ('submitted', 'accepted')",
             (task_s, delivery_s),
+        )
+        _supersede_pending_acceptances(
+            conn,
+            delivery_ids=stale_delivery_ids,
+            task_id=task_s,
+            subject=subject,
+            project=project,
+            reason="delivery_superseded",
+            now=now,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
         )
         conn.execute(
             "UPDATE flow_tasks SET status = 'done', verified_delivery_id = ?, "
@@ -2845,12 +2980,15 @@ def record_verdict(
 ) -> CommandResult:
     """给一条 open 验收落结论（``acceptance:verdict`` = maintainer）。
 
-    三条判据：
+    四条判据：
 
     1. **接单身份** —— 只有 ``assignee_uid`` 本人能落结论，别人 ⇒ 403
        ``not_task_responsible``（``reason=not_acceptance_assignee``）。
     2. **未判定过** —— ``verdict`` 非空 ⇒ 409 ``acceptance_closed``。
-    3. **不可变** —— 应用层以 ``verdict IS NULL`` 为更新前置，库层
+    3. **交付还在** —— 交付已被同任务的新版本顶替 ⇒ 409 ``delivery_superseded``，
+       **一行都不写**（交付态 / 任务态 / 事件 / 验收行全不碰）。没有这道闸，更早建好的
+       ``open`` 行就是绕过「被顶替交付不可验」的后门：判 ``pass`` 能把旧交付扶正。
+    4. **不可变** —— 应用层以 ``verdict IS NULL`` 为更新前置，库层
        ``trg_verdict_immutable`` 兜底；两边都不假设对方一定生效。
     """
     acceptance_s = str(acceptance_id or "").strip()
@@ -2901,6 +3039,23 @@ def record_verdict(
                     "该验收已有结论（结论不可覆盖：要再验须新建验收）",
                     acceptance_id=acceptance_s,
                     verdict=str(acceptance["verdict"] or ""),
+                )
+            # 🔴 被顶替交付上的验收**不许落结论**（P0 状态机缺口）：建验收时挡了
+            #    superseded 交付，但更早建好的 open 行曾是绕过闸门的后门 —— 判 pass 能把
+            #    旧交付扶正、把新交付打成 superseded、任务标 done 且 verified_delivery_id
+            #    指回旧版本。这里在**写下任何一行**之前读交付态并拒绝（交付态 / 任务态 /
+            #    事件一律不写，连 acceptance 行都不碰）。
+            #    顺序：先判「已有结论」（不可变），再判「交付被顶替」（还没结论，但挂了
+            #    死交付）—— 前者客户端不该再动这张验收，后者该去对最新交付新建验收。
+            if str(delivery["state"] or "") == _DELIVERY_SUPERSEDED:
+                return _fail(
+                    CODE_DELIVERY_SUPERSEDED,
+                    "该交付已被顶替（新的交付替代它）：请对最新交付新建验收",
+                    acceptance_id=acceptance_s,
+                    delivery_id=str(delivery["delivery_id"] or ""),
+                    delivery_state=_DELIVERY_SUPERSEDED,
+                    task_id=str(delivery["task_id"] or ""),
+                    hint="对最新交付新建验收（旧交付的结论不可补写）",
                 )
             if str(acceptance["state"] or "") not in _ACCEPTANCE_PENDING_STATES:
                 return _fail(

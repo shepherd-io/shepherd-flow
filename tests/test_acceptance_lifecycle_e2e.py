@@ -377,3 +377,248 @@ def test_unverified_v1_is_superseded_when_v2_lands(world: World):
     assert final_task["verified_delivery_id"] == delivery_v2
     # 历史仍在：被顶替的 v1 行留着，且不参与「已验证交付」的指向
     assert _delivery_row(world, delivery_v1)["state"] == "superseded"
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# P0 状态机缺口：被顶替交付上的 open 验收仍可判 pass（把旧交付扶正）
+# ══════════════════════════════════════════════════════════════════════════
+#
+# 缺口（修复前，已独立复现）：
+#
+#     v2 落地后：v1=superseded, v2=submitted, task=in_progress
+#     对 v1 那条**早先建好**的 open 验收判 pass ⇒ 200
+#     判完：     v1=accepted,    v2=superseded, task=done, verified_delivery_id=v1
+#
+# 两条根因（都已补闸）：
+#   ① ``record_verdict`` 落结论前不读 ``delivery_manifests.state``；
+#   ② 顶替交付时没把该交付上 open/in_review 的验收一起标 ``superseded``（悬空 open 行）。
+#
+# 这两条恰好互相掩盖：闸门在「建验收」一侧（superseded 交付 ⇒ 409），但更早建好的
+# open 行是绕过它的后门。
+
+
+def _db_snapshot(world: World) -> dict[str, Any]:
+    """可观测状态的整体快照 —— 「一行都不许写」不能只断言某一列。
+
+    交付态、任务态（含 ``revision`` / ``completed_at``）、验收行、事件条数、领取态
+    全在快照里：任何一处被写都算破功。
+    """
+    return {
+        "deliveries": tuple(
+            tuple(row)
+            for row in _query(
+                world,
+                "SELECT delivery_id, state FROM delivery_manifests ORDER BY delivery_id",
+            )
+        ),
+        "task": tuple(
+            _one(
+                world,
+                "SELECT status, verified_delivery_id, revision, completed_at"
+                " FROM flow_tasks WHERE id = ?",
+                (TASK,),
+            )
+        ),
+        "acceptances": tuple(
+            tuple(row)
+            for row in _query(
+                world,
+                "SELECT acceptance_id, state, verdict, decided_at_ms"
+                " FROM acceptance_tasks ORDER BY acceptance_id",
+            )
+        ),
+        "claims": tuple(
+            tuple(row) for row in _query(world, "SELECT claim_id, state FROM task_claims ORDER BY claim_id")
+        ),
+        "events": _count(world, "SELECT COUNT(*) FROM domain_events"),
+    }
+
+
+def _event_payloads(world: World, action: str) -> list[dict[str, Any]]:
+    return [
+        json.loads(row["payload_json"])
+        for row in _query(
+            world,
+            "SELECT payload_json FROM domain_events WHERE action = ? ORDER BY id",
+            (action,),
+        )
+    ]
+
+
+def test_open_acceptance_on_superseded_delivery_cannot_be_decided(world: World):
+    """完整缺口链路：对**被顶替**交付上的 open 验收判 pass ⇒ 409 ``delivery_superseded``。
+
+    断言三件事，缺一不可：
+    1. 拒绝码是 ``delivery_superseded``（不是 ``acceptance_closed``：验收没有结论，
+       作废的是它底下的交付；客户端的补救动作是「换最新交付」而不是「别再判」）；
+    2. 事后 v1 仍 ``superseded``、v2 仍 ``submitted``、任务**不是** ``done``、
+       ``verified_delivery_id`` 仍是空 —— 且整库快照**逐字不变**（交付态 / 任务态 /
+       验收行 / 事件全不写）；
+    3. 对最新交付新建验收 → ``pass`` ⇒ 正常收口（闸门不是死路）。
+    """
+    _project(world)
+    developer = _token(world, UID_A, role="developer", owner=OWNER_A)
+    reviewer = _token(world, UID_B, role="maintainer", owner=OWNER_B)
+
+    # ── ① v1 落地 + 在 v1 上建一条 open 验收 ──────────────────────────────
+    claim = _claim(world, developer)
+    assert claim.status == 201, claim.payload
+    fence = claim.payload["fence"]
+    assert _start_run(world, developer, claim.payload, "task/task-1/p0-v1").status == 201
+
+    delivered_v1 = _deliver(world, developer, fence, ARTIFACT_V1)
+    assert delivered_v1.status == 201, delivered_v1.payload
+    delivery_v1 = delivered_v1.payload["delivery_id"]
+
+    created = _acceptance(world, reviewer, delivery_v1, assignee=UID_B, criteria="v1")
+    assert created.status == 201, created.payload
+    assert created.payload["state"] == "open"
+    acceptance_v1 = created.payload["acceptance_id"]
+
+    # ── ② v2 落地：v1 被顶替，那条 open 验收必须随之作废（不留悬空 open）──
+    delivered_v2 = _deliver(world, developer, fence, ARTIFACT_V2)
+    assert delivered_v2.status == 201, delivered_v2.payload
+    delivery_v2 = delivered_v2.payload["delivery_id"]
+    assert delivery_v2 != delivery_v1
+
+    assert _delivery_row(world, delivery_v1)["state"] == "superseded"
+    assert _delivery_row(world, delivery_v2)["state"] == "submitted"
+    row = _one(
+        world,
+        "SELECT state, verdict FROM acceptance_tasks WHERE acceptance_id = ?",
+        (acceptance_v1,),
+    )
+    assert (row["state"], row["verdict"]) == ("superseded", None)
+    assert _count(
+        world,
+        "SELECT COUNT(*) FROM acceptance_tasks WHERE delivery_id = ? AND state IN ('open','in_review')",
+        (delivery_v1,),
+    ) == 0
+
+    # ── ③ 对旧交付的验收判 pass ⇒ 必须 409，且一行都不写 ─────────────────
+    before = _db_snapshot(world)
+    refused = _verdict(world, reviewer, acceptance_v1, "pass", note="对旧版判通过")
+    after = _db_snapshot(world)
+
+    assert refused.status == 409, refused.payload
+    assert refused.payload["code"] == "delivery_superseded"
+    details = refused.payload.get("details") or {}
+    assert details["acceptance_id"] == acceptance_v1
+    assert details["delivery_id"] == delivery_v1
+    assert details["delivery_state"] == "superseded"
+    assert details["hint"]  # 说得出「接下来该做什么」
+
+    assert after == before, "被拒的落结论不得写任何一行（交付态 / 任务态 / 验收 / 事件）"
+    assert _task_row(world)["status"] != "done"
+    assert _task_row(world)["verified_delivery_id"] == ""
+    assert _delivery_row(world, delivery_v1)["state"] == "superseded"
+    assert _delivery_row(world, delivery_v2)["state"] == "submitted"
+
+    # ── ④ 对**最新**交付新建验收 → pass ⇒ 正常收口 ───────────────────────
+    fresh = _acceptance(world, reviewer, delivery_v2, assignee=UID_B, criteria="v2")
+    assert fresh.status == 201, fresh.payload
+    passed = _verdict(world, reviewer, fresh.payload["acceptance_id"], "pass")
+    assert passed.status == 200, passed.payload
+    assert passed.payload["task_status"] == "done"
+    assert passed.payload["verified_delivery_id"] == delivery_v2
+
+    final_task = _task_row(world)
+    assert final_task["status"] == "done"
+    assert final_task["verified_delivery_id"] == delivery_v2
+    assert _delivery_row(world, delivery_v1)["state"] == "superseded"
+    assert _delivery_row(world, delivery_v2)["state"] == "accepted"
+    # 旧验收仍是那条 superseded 行（既没被删，也没被改成结论）
+    old = _one(
+        world,
+        "SELECT state, verdict FROM acceptance_tasks WHERE acceptance_id = ?",
+        (acceptance_v1,),
+    )
+    assert (old["state"], old["verdict"]) == ("superseded", None)
+
+
+def test_pending_acceptance_is_superseded_when_new_delivery_lands(world: World):
+    """顶替时刻的账：``acceptance_tasks.state`` 变 ``superseded``，事件写清原因。
+
+    取代语义是**两半**：交付标 ``superseded`` 的同时，它上面 ``open`` / ``in_review``
+    的验收一起作废。只做前半，就留下一条挂在死交付上的 open 行 —— 那正是 ③ 里那张
+    验收能在新交付落地后被判 pass 的入口。
+    """
+    _project(world)
+    developer = _token(world, UID_A, role="developer", owner=OWNER_A)
+    reviewer = _token(world, UID_B, role="maintainer", owner=OWNER_B)
+
+    claim = _claim(world, developer)
+    assert claim.status == 201, claim.payload
+    fence = claim.payload["fence"]
+
+    delivery_v1 = _deliver(world, developer, fence, ARTIFACT_V1).payload["delivery_id"]
+    acceptance_v1 = _acceptance(
+        world, reviewer, delivery_v1, assignee=UID_B, criteria="v1"
+    ).payload["acceptance_id"]
+
+    delivery_v2 = _deliver(world, developer, fence, ARTIFACT_V2).payload["delivery_id"]
+
+    row = _one(
+        world,
+        "SELECT state, verdict, decided_at_ms FROM acceptance_tasks WHERE acceptance_id = ?",
+        (acceptance_v1,),
+    )
+    # 作废 ≠ 判定：状态让位，但绝不伪造结论（verdict 仍是 NULL、没有判定时间）
+    assert (row["state"], row["verdict"], row["decided_at_ms"]) == ("superseded", None, None)
+
+    events = _query(
+        world,
+        "SELECT resource_id, payload_json FROM domain_events"
+        " WHERE action = 'acceptance.superseded' ORDER BY id",
+    )
+    assert [row["resource_id"] for row in events] == [delivery_v1]  # resource = 交付行
+    payload = json.loads(events[0]["payload_json"])
+    assert payload["acceptance_id"] == acceptance_v1
+    assert payload["reason"] == "delivery_superseded"
+    assert payload["previous_state"] == "open"
+
+    # 新交付上照常建验收（idx_at_open 没被占死，闸门也不是死路）
+    fresh = _acceptance(world, reviewer, delivery_v2, assignee=UID_B, criteria="v2")
+    assert fresh.status == 201, fresh.payload
+
+
+def test_rejected_history_is_not_rewritten_when_new_delivery_lands(world: World):
+    """**历史结论一字不动**：v1 已被 reject ⇒ 新交付落地后仍是 reject，verdict 不变。
+
+    取代语义只碰 ``submitted`` / ``accepted`` 交付与 ``open`` / ``in_review`` 验收；
+    ``done`` + ``verdict`` 是历史，不参与任何改写（设计 §8「结论不可覆盖」）。
+    """
+    _project(world)
+    developer = _token(world, UID_A, role="developer", owner=OWNER_A)
+    reviewer = _token(world, UID_B, role="maintainer", owner=OWNER_B)
+
+    claim = _claim(world, developer)
+    assert claim.status == 201, claim.payload
+    fence = claim.payload["fence"]
+
+    delivery_v1 = _deliver(world, developer, fence, ARTIFACT_V1).payload["delivery_id"]
+    acceptance_v1 = _acceptance(
+        world, reviewer, delivery_v1, assignee=UID_B, criteria="v1"
+    ).payload["acceptance_id"]
+    rejected = _verdict(world, reviewer, acceptance_v1, "reject", note="证据不足")
+    assert rejected.status == 200, rejected.payload
+
+    snapshot = _acceptance_snapshot(world, acceptance_v1)
+    assert (snapshot[4], snapshot[5]) == ("done", "reject")
+    were_superseded_events = _event_payloads(world, "acceptance.superseded")
+
+    delivery_v2 = _deliver(world, developer, fence, ARTIFACT_V2).payload["delivery_id"]
+    assert delivery_v2 != delivery_v1
+
+    # 交付侧：``rejected`` 是终态，不被翻成 ``superseded``（历史保留）
+    assert _delivery_row(world, delivery_v1)["state"] == "rejected"
+    assert _delivery_row(world, delivery_v2)["state"] == "submitted"
+    # 验收侧：整行逐字不变，也没有多出「被取代」事件
+    assert _acceptance_snapshot(world, acceptance_v1) == snapshot
+    assert _event_payloads(world, "acceptance.superseded") == were_superseded_events
+
+    # 再判一次仍是 409（结论不可覆盖），且走的是 acceptance_closed
+    again = _verdict(world, reviewer, acceptance_v1, "pass")
+    assert again.status == 409, again.payload
+    assert again.payload["code"] == "acceptance_closed"
+    assert _acceptance_snapshot(world, acceptance_v1) == snapshot

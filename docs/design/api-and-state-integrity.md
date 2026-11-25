@@ -231,6 +231,31 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 
 新交付顶替旧交付时，旧的 `accepted` 变 `superseded`，但门禁只认任务上 `verified_delivery_id` 指向的那一条。「曾经通过过」不算。
 
+### 8.4 被顶替的交付不可再产生结论（2026-11 补丁 · P0）
+
+8.3 的「结论不可覆盖」只挡住了**已判定**的行。补丁前存在一个反向缺口：**还没判定**的
+验收行。若一条验收在新交付落地**之前**就建好了（`state='open'`，交付当时还是
+`submitted`），新交付落地后它仍可被判 `pass` —— 于是一条旧交付被扶正、新交付被打成
+`superseded`、任务标 `done` 且 `verified_delivery_id` 指回旧版本；门禁的
+`superseded_delivery` 看不到任何异常（它检查的正是这个字段）。
+
+两条闸一起补，缺一条都会被另一半绕过：
+
+1. **取代语义两半一起落**。交付被顶替（`submit_delivery` 里旧 `delivered` → `superseded`；
+   `pass` 时同任务其它在途交付 → `superseded`）的同一事务内，把这些交付上
+   `open` / `in_review` 的验收一并标 `superseded`（事件 `acceptance.superseded` 带
+   `reason=delivery_superseded`）。不删行、不动 `done` + `verdict` 的历史。
+2. **落结论前读交付态**。`record_verdict` 在写下任何一行之前读
+   `delivery_manifests.state`：`superseded` ⇒ `409 delivery_superseded`，交付态、任务态、
+   事件、验收行全部不写。这是第一道闸的兜底（存量数据、并发窗口都靠它）。
+
+为什么是独立错误码而不是复用 `acceptance_closed`：那个码表达「这张验收已有结论 / 已被
+同交付的新验收取代」，客户端该做的事是「别再判」；这里验收**没有结论**，作废的是它底下
+的交付，客户端该做的是「对最新交付新建验收」。动作不同，合并会让客户端走错分支。
+
+验证：`tests/test_acceptance_lifecycle_e2e.py` 的三条用例（缺口链路 409 + 整库快照不变、
+顶替时刻的状态与事件、`reject` 历史逐字不变）。
+
 ---
 
 ## 九、门禁

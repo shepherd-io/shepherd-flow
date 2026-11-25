@@ -365,7 +365,15 @@ paths:
     post:
       tags: [delivery]
       summary: 提交验收结论
-      description: verdict 写入后不可修改；退回后需新建一次交付与验收。
+      description: |
+        verdict 写入后不可修改；退回后需新建一次交付与验收。
+
+        🔴 **被顶替交付上的验收不许落结论**：这张验收还没结论、但它挂着的交付已被同
+        任务的新版本交付取代 ⇒ 409 `delivery_superseded`。此时**一行都不写**（交付态、
+        任务态、事件、验收行全部不动）—— 否则对旧交付判 `pass` 会把旧交付扶正、把新
+        交付打成 `superseded`、任务标 `done` 且 `verified_delivery_id` 指回旧版本。
+        补救动作是对**最新交付**新建验收。与 `acceptance_closed` 的区别：那个是「结论
+        已有 / 已被同交付的新验收取代」（别再判了），这个是「交付没了」（换最新交付）。
       parameters:
         - name: acceptanceId
           in: path
@@ -391,7 +399,7 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
         "409":
-          description: 已判定过
+          description: 已判定过（acceptance_closed）/ 交付已被顶替（delivery_superseded）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -620,6 +628,7 @@ components:
             - owner_unknown
             - gate_blocked
             - acceptance_closed
+            - delivery_superseded
             - delivery_not_found
             - acceptance_not_found
             - operation_not_found
