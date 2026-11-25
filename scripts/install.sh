@@ -653,6 +653,7 @@ EXIT_BUNDLE_DIGEST=20   # bundle 摘要不符（产物被截断 / 篡改）
 EXIT_BUNDLE_ARCHIVE=21  # 归档损坏（bundle 解不开 / dist 压缩包坏了）
 EXIT_BUNDLE_VERSION=22  # 版本不符（产物与 pin / 自证不过）
 EXIT_BUNDLE_OFFLINE=23  # 离线解析失败（uv cache 与锁定清单漂移）
+EXIT_BUNDLE_TOOL=24     # 解压工具缺失/不可用（zstd、tar --zstd）—— 环境问题，不得报「包坏了」
 
 # ══ doctor · 自检（D11–D15）════════════════════════════════════════════════
 # 设计：docs/design/configuration.md §7.6「doctor 自检」（决策 D11–D15）
@@ -2715,17 +2716,53 @@ bundle_verify_digest() {
 }
 
 # 解包 bundle 到临时目录，并读 manifest/facts（不动 $SHEPHERD_HOME）
+# 解压能力：优先 zstd 管道（不依赖 tar 版本），其次 tar 自带 --zstd。
+# 两者都没有是**环境问题**，不是产物问题 —— 绝不能报「包坏了」。
+bundle_has_zstd() { command -v zstd >/dev/null 2>&1; }
+bundle_tar_supports_zstd() { tar --help 2>/dev/null | grep -q -- '--zstd'; }
+bundle_extract_supported() { bundle_has_zstd || bundle_tar_supports_zstd; }
+
 bundle_unpack() {
-  local _tmp="" _root=""
+  local _tmp="" _root="" _err="" _why="" _tail=""
   _tmp="$(mktemp -d 2>/dev/null || printf '%s/shepherd-bundle-x.%s' "${TMPDIR:-/tmp}" "$$")"
   mkdir -p "$_tmp"
-  if ! tar --zstd -xf "$BUNDLE_FILE" -C "$_tmp" 2>>"${LOG:-/dev/null}"; then
-    rm -rf "$_tmp"
-    bundle_fail "$EXIT_BUNDLE_ARCHIVE" \
-      "内置运行时归档损坏：bundle 解不开（tar --zstd 失败）—— 只在这一类才说「包坏了」（exit $EXIT_BUNDLE_ARCHIVE）" \
-      "重新构建产物（scripts/bundle/build.sh）或换一份 bundle"
-    return $?
+  _err="$(mktemp 2>/dev/null || printf '%s/shepherd-bundle-err.%s' "${TMPDIR:-/tmp}" "$$")"
+
+  # ① 有 zstd：走管道，不依赖 tar 是否支持 --zstd（GNU tar < 1.31 / BusyBox 也能解）
+  if bundle_has_zstd; then
+    zstd -dc "$BUNDLE_FILE" 2>"$_err" | tar -xf - -C "$_tmp" 2>>"$_err" || _why="zstd 管道解压失败"
+  # ② 没有 zstd 但 tar 支持 --zstd（部分 bsdtar 自带 libzstd）
+  elif bundle_tar_supports_zstd; then
+    tar --zstd -xf "$BUNDLE_FILE" -C "$_tmp" 2>"$_err" || _why="tar --zstd 解压失败"
+  # ③ 两者都没有：先装工具，别冤枉产物
+  else
+    rm -rf "$_tmp"; rm -f "$_err"
+    bundle_fail "$EXIT_BUNDLE_TOOL" \
+      "缺少解压工具：本机没有 zstd，tar 也不支持 --zstd（通常 GNU tar < 1.31 / BusyBox）" \
+      "装 zstd（apt-get install -y zstd；dnf/yum install -y zstd）或升级 tar 后重跑；产物未损坏"
+    return "$EXIT_BUNDLE_TOOL"
   fi
+
+  if [ -n "$_why" ]; then
+    _tail="$(tail -n 3 "$_err" 2>/dev/null | tr '\n' ' ')"
+    rm -rf "$_tmp"; rm -f "$_err"
+    case "$_tail" in
+      # zstd/tar 自己都说了「找不到可执行文件」⇒ 仍是环境问题（例如 tar --zstd 需要外部 zstd）
+      *"Cannot exec"*|*"not found"*|*"No such file"*)
+        bundle_fail "$EXIT_BUNDLE_TOOL" \
+          "解压工具不可用：$_why（${_tail% }）" \
+          "装/修好 zstd 或用 GNU tar >= 1.31 重跑；产物已通过摘要校验，不是包坏了"
+        return "$EXIT_BUNDLE_TOOL"
+        ;;
+      *)
+        bundle_fail "$EXIT_BUNDLE_ARCHIVE" \
+          "内置运行时归档损坏：bundle 解不开（$_why${_tail:+：$_tail}）" \
+          "重新构建产物（scripts/bundle/build.sh）或换一份 bundle"
+        return "$EXIT_BUNDLE_ARCHIVE"
+        ;;
+    esac
+  fi
+  rm -f "$_err"
   _root="$_tmp"
   if [ ! -f "$_root/manifest.json" ]; then
     if [ -f "$_root/bundle/manifest.json" ]; then _root="$_tmp/bundle"; fi
@@ -2871,6 +2908,13 @@ bundle_prepare() {
     return 1
   fi
   bundle_resolve || return 1
+  # 先问工具再问网络：没有 zstd 的机器不该先下 68MB 再报「包坏了」
+  if ! bundle_extract_supported; then
+    bundle_fail "$EXIT_BUNDLE_TOOL" \
+      "缺少解压工具：本机没有 zstd，tar 也不支持 --zstd（通常 GNU tar < 1.31 / BusyBox）" \
+      "装 zstd（apt-get install -y zstd；dnf/yum install -y zstd）或升级 tar 后重跑；产物本身无需重做"
+    return "$EXIT_BUNDLE_TOOL"
+  fi
   printf '   ℹ️  内置运行时来源：%s（%s）\n' "$BUNDLE_SRC" "$BUNDLE_FROM"
   bundle_fetch || return 1
   bundle_verify_digest || return $?
@@ -3991,7 +4035,7 @@ fi
 # 子命令 bundle —— 内置运行时的**单独探查入口**（`bash <检出>/scripts/install.sh bundle`）。
 # 做的事：解析来源 → 摘要闸门 → 解包 → 双自证，但**试装到临时目录**（不碰真实落点），
 # 于是 CI / 现场都能先问一句「这份产物到底能不能装」。退出码就是四类分因码：
-# 0 可用 · 1 没有可用 bundle（四级来源都空）· 20 摘要不符 · 21 归档损坏 · 22 版本不符。
+# 0 可用 · 1 没有可用 bundle（四级来源都空）· 20 摘要不符 · 21 归档损坏 · 22 版本不符 · 24 解压工具缺失。
 if [ "$BUNDLE_PROBE" -eq 1 ]; then
   printf '🔎 内置运行时 bundle 探查（试装到临时目录，不动真实落点）\n'
   printf '   pin：Python %s · uv %s · 目标 %s\n' "$PY_PIN_VERSION" "$UV_PIN_VERSION" "$BUNDLE_TARGET"

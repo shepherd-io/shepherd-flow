@@ -131,6 +131,7 @@ $SHEPHERD_HOME/
 - 站点路径按实例注入（`--publish-dir` 或 `SHEPHERD_PUBLISH_DIR`），仓库不写死绝对路径；站点基址用 `SHEPHERD_PUBLISH_URL_BASE` 覆盖（默认 `https://shepherd-flow.io`）
 - 发布后三个入口必须同时 200：`/install.sh`、`/flute/install.sh`、`/dist/<bundle>`。引导文件校验首行 shebang（防被反代或错误页顶替），bundle 校验体积 + 边车摘要；`--verify-full` 会整包下载复核 sha256
 - 只补发布已有产物：`--publish-only`；只做线上验收：`--verify-publish`（可挂 CI 或定时巡检）
+- **解压前提**：目标机需要 `zstd`（推荐，安装器走 `zstd -dc | tar -x`，不依赖 tar 版本）；没有 zstd 但 bsdtar 自带 `--zstd` 也可。两者都缺按退出码 24 报「缺少解压工具」，**不得判定为产物损坏**（摘要闸门在解压之前，能走到解压说明字节与 pin 一致）
 - 构建在 CI 完成：下载上游产物 → 校验 sha256 → 预热 uv cache → 生成 `facts.json` / `manifest.json`
 - 跨平台：先只做 `linux-x64`；`darwin-arm64` / `win32-x64` 各自一份 bundle，`facts.json` 结构不变
 - 版本升级 = 改 pin（Python 或 uv）+ 重建 bundle + 复跑全部验收，不手工改 store
