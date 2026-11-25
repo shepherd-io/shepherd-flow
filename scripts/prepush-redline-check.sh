@@ -69,6 +69,9 @@
 #   · 反例文本本身就是真阳性模式 → 用 redline-ignore 标注，不改写措辞
 #   · 禁止用白名单做「整行免检」来消除误报 —— 必须改 pattern 本身
 #   · 未推送历史逐提交零红线；清理须重写进原始提交，禁叠 chore
+#   · **作者 = 提交人 = 同一人类账号**（智能体借所属人类账号提交）：
+#     author 与 committer 不一致 ⇒ 红线；机器默认身份（Ubuntu / root / localhost.localdomain）
+#     不得入库 ⇒ 红线。逐提交校验，不做白名单豁免（改写方式: filter-branch --env-filter）
 #   · 已推送历史不追溯（仅记录）
 #   · 改写原则: 去掉内部编号，保留语义
 #
@@ -429,6 +432,38 @@ run_selftest() {
     git -C "$WR" add docs/clean-sample.md >/dev/null 2>&1
     git -C "$WR" commit -qm 'docs: inject sample' >/dev/null 2>&1
     wt_expect 1 '真红线自证: 未推送提交含红线 -> 退出码 1（非空转绿）' 'acme-internal-codename' "$WR"
+
+    # ── 身份红线: 作者≠提交人 / 机器默认身份 ──
+    # 两者都必须被拦: 「谁写的」与「谁提交的」不是同一个人 = 签名不可信；
+    # 机器默认身份（Ubuntu/root）不代表人类账号，等同于无主提交
+    git -C "$WR" reset -q --hard "$H0"
+    printf 'id sample\n' > "$WR/docs/id-sample.md"
+    git -C "$WR" add docs/id-sample.md >/dev/null 2>&1
+    GIT_AUTHOR_NAME=Alice GIT_AUTHOR_EMAIL=alice@invalid.local \
+    GIT_COMMITTER_NAME=Bob GIT_COMMITTER_EMAIL=bob@invalid.local \
+      git -C "$WR" commit -qm 'docs: id mismatch' >/dev/null 2>&1
+    wt_expect 1 '身份红线: 作者≠提交人 -> 退出码 1' '作者≠提交人' "$WR"
+
+    git -C "$WR" reset -q --hard "$H0"
+    printf 'ph sample\n' > "$WR/docs/ph-sample.md"
+    git -C "$WR" add docs/ph-sample.md >/dev/null 2>&1
+    GIT_AUTHOR_NAME=Ubuntu GIT_AUTHOR_EMAIL=ubuntu@localhost.localdomain \
+    GIT_COMMITTER_NAME=Ubuntu GIT_COMMITTER_EMAIL=ubuntu@localhost.localdomain \
+      git -C "$WR" commit -qm 'docs: placeholder identity' >/dev/null 2>&1
+    wt_expect 1 '身份红线: 机器默认身份（Ubuntu@localhost）-> 退出码 1' '占位身份' "$WR"
+
+    # 阴性对照: 同一人类身份（author=committer）-> 不因身份被判红
+    git -C "$WR" reset -q --hard "$H0"
+    printf 'same sample\n' > "$WR/docs/same-id.md"
+    git -C "$WR" add docs/same-id.md >/dev/null 2>&1
+    GIT_AUTHOR_NAME=Mumuian GIT_AUTHOR_EMAIL=mumu.studio@outlook.com \
+    GIT_COMMITTER_NAME=Mumuian GIT_COMMITTER_EMAIL=mumu.studio@outlook.com \
+      git -C "$WR" commit -qm 'docs: same identity' >/dev/null 2>&1
+    out=$(REDLINE_PRIVATE_PATTERNS="$TMPD/priv.patterns" bash "$SELF" "$WR" 2>&1); rc=$?
+    if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -q '作者≠提交人'; then
+      ok '身份红线: 作者=提交人且非占位身份 -> 不误报'
+    else bad "身份红线误报: 同身份提交被判红（退出码 $rc）"; fi
+    git -C "$WR" reset -q --hard "$H0"
   else
     bad '临时 git 仓库 fixture 创建失败（工作区模式用例无法运行）'
   fi
@@ -645,13 +680,48 @@ step_bak_files() {          # 备份文件兜底扫描（.bak 不得入仓 / 不
   fi
 }
 
+# 机器默认身份（不是人类账号）: 由 REDLINE_BAD_IDENTITIES 覆盖（追加而非替换语义:
+# 传了就用自定义正则，默认仍是这一组 —— 默认覆盖的是「任何机器默认都该拦」的形态）
+BAD_IDENTITIES="${REDLINE_BAD_IDENTITIES:-Ubuntu <ubuntu@localhost\.localdomain>|localhost\.localdomain|root@}"
+
+step_identity() {           # 逐提交校验 author / committer
+  local i="$1" t="$2" rows n mis ph
+  printf -- '--- [%s/%s] 作者 / 提交人一致性（逐提交）---\n' "$i" "$t"
+  rows=$(git log "${BASE}..HEAD" --format='%h|%an <%ae>|%cn <%ce>')
+  n=$(printf '%s' "$rows" | grep -c . || true)
+  if [ "${n:-0}" -eq 0 ]; then
+    printf '  [i] 范围内无提交，本步跳过\n\n'; return
+  fi
+  # 1) author 与 committer 必须是同一个「名字 <邮箱>」
+  mis=$(printf '%s\n' "$rows" | awk -F'|' '$2 != $3 { printf "      %s  A:%s  C:%s\n", $1, $2, $3 }')
+  if [ -n "$mis" ]; then
+    printf '  [X] 作者≠提交人 命中（同一提交必须同一个人签名）:\n'
+    printf '%s\n' "$mis"
+    hit=1
+  else
+    printf '  [ok] 作者=提交人（%s 个提交）\n' "$n"
+  fi
+  # 2) 不得是机器默认身份（形如 Ubuntu <ubuntu@localhost.localdomain> / root@...）
+  ph=$(printf '%s\n' "$rows" | grep -E "$BAD_IDENTITIES" | sed 's/^/      /')
+  if [ -n "$ph" ]; then
+    printf '  [X] 占位身份 命中（机器默认身份不是人类账号）:\n'
+    printf '%s\n' "$ph"
+    hit=1
+  else
+    printf '  [ok] 占位身份 零命中\n'
+  fi
+  # 3) 身份清单（便于人工核对「这批提交署的谁」）
+  printf '%s\n' "$rows" | awk -F'|' '{print $2}' | sort | uniq -c | sed 's/^/      /'
+  printf '\n'
+}
+
 # ── 步骤编排: 按范围选择步骤，序号动态计算 ──────────────────────────────
-# committed 范围的步骤与顺序与旧版完全一致（门禁输出不变）
+# committed / all 增加「作者=提交人」逐提交校验（身份红线）；worktree / staged 无提交，不适用
 case "$SCOPE" in
-  committed) STEPS=(committed_added committed_msgs worktree_blame hist_msgs untracked_trap bak_files) ;;
+  committed) STEPS=(committed_added committed_msgs identity worktree_blame hist_msgs untracked_trap bak_files) ;;
   worktree)  STEPS=(worktree_changes worktree_blame untracked_trap bak_files) ;;
   staged)    STEPS=(staged_changes bak_files) ;;
-  all)       STEPS=(committed_added committed_msgs worktree_changes worktree_blame hist_msgs untracked_trap bak_files) ;;
+  all)       STEPS=(committed_added committed_msgs identity worktree_changes worktree_blame hist_msgs untracked_trap bak_files) ;;
 esac
 TOTAL=${#STEPS[@]}; idx=0
 for st in "${STEPS[@]}"; do
