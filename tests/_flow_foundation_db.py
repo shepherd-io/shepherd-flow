@@ -1,0 +1,110 @@
+"""批 0 地基模块测试共用的临时库（**不是** test_*.py，pytest 不收集）。
+
+做法：先用**真实**的 ``flow_db.ensure_schema()`` 建出存量表（不手抄 DDL，
+避免测试与生产 schema 漂移），再执行 ``docs/contracts/state-integrity-schema.sql``
+（权威契约文件）装上新表。
+
+``accounts`` / ``agent_relations`` 不在契约文件里（设计文档假设它们已存在，
+但仓库内目前没有这两张表）—— 这里按设计语义最小化建出来，只用于验证
+「子 agent 授予」「owner 级自验」两条判定的取数路径。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONTRACT_SQL = REPO_ROOT / "docs" / "contracts" / "state-integrity-schema.sql"
+
+IDENTITY_DDL = """
+CREATE TABLE IF NOT EXISTS accounts (
+  uid        TEXT PRIMARY KEY,
+  kind       TEXT NOT NULL DEFAULT 'agent',   -- human | agent
+  owner_uid  TEXT NOT NULL DEFAULT ''         -- 归属关系：agent 归哪个人类
+);
+CREATE TABLE IF NOT EXISTS agent_relations (
+  parent_uid TEXT NOT NULL,
+  child_uid  TEXT NOT NULL,
+  PRIMARY KEY (parent_uid, child_uid)
+);
+"""
+
+
+def make_db(path: str | Path, *, with_contract: bool = True) -> sqlite3.Connection:
+    """在 ``path`` 建库：存量 schema（+ 可选契约新表），返回可用的连接。"""
+    from shepherd.flow import db as flow_db
+
+    db_path = str(path)
+    flow_db.DB_PATH = db_path
+    flow_db.FLOW_DB_PATH = db_path
+    flow_db.ensure_schema()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    if with_contract:
+        conn.executescript(CONTRACT_SQL.read_text(encoding="utf-8"))
+    conn.executescript(IDENTITY_DDL)
+    conn.commit()
+    return conn
+
+
+def add_project(conn: sqlite3.Connection, project_id: str = "prj-1") -> str:
+    conn.execute(
+        "INSERT OR IGNORE INTO projects (id, name, description, created_by) "
+        "VALUES (?, ?, '', 'tester')",
+        (project_id, f"name-{project_id}"),
+    )
+    conn.commit()
+    return project_id
+
+
+def add_member(
+    conn: sqlite3.Connection,
+    uid: str,
+    role: str,
+    *,
+    project_id: str = "prj-1",
+    granted_by: str = "human-admin",
+    revoked: bool = False,
+) -> None:
+    conn.execute(
+        "INSERT INTO project_members (project_id, uid, role, granted_by, granted_at_ms, "
+        "revoked_at_ms, revoked_by) VALUES (?, ?, ?, ?, ?, ?, '')",
+        (
+            project_id,
+            uid,
+            role,
+            granted_by,
+            1_700_000_000_000,
+            1_700_000_001_000 if revoked else None,
+        ),
+    )
+    conn.commit()
+
+
+def add_account(
+    conn: sqlite3.Connection, uid: str, *, kind: str = "agent", owner_uid: str = ""
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO accounts (uid, kind, owner_uid) VALUES (?, ?, ?)",
+        (uid, kind, owner_uid),
+    )
+    conn.commit()
+
+
+def add_relation(conn: sqlite3.Connection, parent_uid: str, child_uid: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_relations (parent_uid, child_uid) VALUES (?, ?)",
+        (parent_uid, child_uid),
+    )
+    conn.commit()
+
+
+class Subject:
+    """最小主体替身（``uid`` + ``owner_uid``），与未来 ``flow/subjects.py`` 同形。"""
+
+    def __init__(self, uid: str, owner_uid: str = "") -> None:
+        self.uid = uid
+        self.owner_uid = owner_uid

@@ -540,6 +540,7 @@ components:
             - version_conflict
             - idempotency_mismatch
             - self_acceptance_denied
+            - owner_unknown
             - gate_blocked
             - acceptance_closed
             - author_mismatch

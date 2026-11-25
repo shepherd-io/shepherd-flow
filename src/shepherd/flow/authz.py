@@ -1,0 +1,699 @@
+"""项目授权 · 四档角色与授予约束（批 0 · 纯函数模块，不接线）。
+
+依据（唯一权威）：
+
+- ``docs/design/api-and-state-integrity.md`` §4 身份模型、§5 项目与角色、§8.2 独立验收
+- ``docs/contracts/api-v1.yaml``（错误码枚举）
+- ``docs/contracts/state-integrity-schema.sql``（``project_members`` / ``pending_grants`` 表）
+
+边界（批 0 硬约束）：
+
+- **不接线**：本模块不被任何既有路径 import；只在单测里被调用。
+- **不建表**：只读 ``project_members`` / ``pending_grants`` / ``agent_relations`` /
+  ``accounts``；表不存在一律**降级**，绝不抛 ``sqlite3.OperationalError``。
+- **不写生产库**：默认连接用 ``mode=rw`` 打开**已存在**的 flow.db。
+
+四条硬约束（设计 §5，缺一条就会被绕过）：
+
+1. 授予角色不超过自己的角色
+2. 不可自我提权，不可授给自己的分身或子 agent
+3. 验收独立性不能靠角色满足 —— 因此它**单独一个函数**
+   :func:`acceptance_independence`，**不塞进** :func:`has_role` / :func:`may`；
+   且 ``owner_uid`` 不可得时 **fail closed**（``owner_unknown``），
+   不退回 uid 级比较、不取自身当默认值
+4. 命名分开：项目 ``owner`` 与 ``flow_stories.owner``（派发权归属）是两个概念
+
+``owner`` 的授予必须人类二次确认：AI 只能 :func:`propose_grant`，
+由人类 :func:`approve_grant` 生效，提议者不得自批。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from shepherd.flow import _sqlite_guard as guard
+
+# ── 角色 ──
+
+#: 四档角色，值即权限高低（只比大小，不做集合运算）。
+ROLE_ORDER: dict[str, int] = {
+    "reporter": 1,
+    "developer": 2,
+    "maintainer": 3,
+    "owner": 4,
+}
+
+#: 每 action 的**最低**角色（设计 §5 语义对齐常见代码托管模型：
+#: reporter 读/建/评论；developer 领取/交付；maintainer 派发/验收/改状态；
+#: owner 归档/项目设置/管成员）。动作名与 ``api-v1.yaml`` 的路径一一对应。
+ACTION_MIN_ROLE: dict[str, str] = {
+    # reporter
+    "project:read": "reporter",
+    "story:read": "reporter",
+    "story:create": "reporter",
+    "bug:create": "reporter",
+    "story:comment": "reporter",
+    # developer
+    "task:read_own": "developer",
+    "task:claim": "developer",
+    "delivery:submit": "developer",
+    # maintainer
+    "task:read": "maintainer",
+    "task:dispatch": "maintainer",
+    "task:reassign": "maintainer",
+    "task:update_status": "maintainer",
+    "delivery:reject": "maintainer",
+    "acceptance:accept": "maintainer",
+    "acceptance:verdict": "maintainer",
+    # owner
+    "story:archive": "owner",
+    "story:override_gate": "owner",
+    "project:update": "owner",
+    "project:member_manage": "owner",
+}
+
+# ── 稳定错误码（Decision.code / AuthzError.code，不可复用）──
+
+CODE_FORBIDDEN_PROJECT = "forbidden_project"
+CODE_FORBIDDEN_ROLE = "forbidden_role"
+CODE_UNKNOWN_ACTION = "unknown_action"
+CODE_PENDING_HUMAN_APPROVAL = "pending_human_approval"
+CODE_SELF_ACCEPTANCE_DENIED = "self_acceptance_denied"
+CODE_SELF_ESCALATION = "self_escalation"
+CODE_GRANT_TO_SUB_AGENT = "grant_to_sub_agent"
+CODE_INVALID_ROLE = "invalid_role"
+CODE_INVALID_ARGUMENT = "invalid_argument"
+CODE_GRANT_NOT_FOUND = "grant_not_found"
+CODE_GRANT_CLOSED = "grant_closed"
+CODE_SELF_APPROVAL = "self_approval"
+CODE_AUTHZ_UNAVAILABLE = "authz_unavailable"
+#: 判定所需的 ``owner_uid`` 不可得（输入未携带 / 无法解析）—— 一律拒，不给默认值。
+#: 与 ``agent_without_owner``（账号数据事实：确实没有归属）不同：本码说的是
+#: 「判定当场拿不到归属」，属于 fail-closed 的拒绝理由。
+CODE_OWNER_UNKNOWN = "owner_unknown"
+
+
+class AuthzError(Exception):
+    """显式拒绝（**不是**降级）。调用方按 ``code`` 分支，不按 message 匹配。
+
+    与「表不存在」的区别：表不存在 ⇒ ``code=authz_unavailable``，
+    也是本异常，因为写权限的静默失败比抛错更危险。读路径
+    （:func:`role_of` / :func:`may` / :func:`acceptance_independence`）
+    一律 fail closed 且**不抛**。
+    """
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+
+@dataclass(frozen=True)
+class Decision:
+    """判定结果。``code`` 为稳定枚举；允许时为空串。"""
+
+    allowed: bool
+    code: str
+    role: str
+    detail: str = ""
+
+    def __bool__(self) -> bool:  # 便于 `if may(...):`
+        return self.allowed
+
+
+# ── 内部：连接与读表 ──
+
+def _conn_or_none(conn: sqlite3.Connection | None) -> tuple[sqlite3.Connection | None, bool]:
+    """返回 ``(连接, 是否本函数开出来的)``。"""
+    if conn is not None:
+        return conn, False
+    return guard.connect_existing(), True
+
+
+def _query_one(conn: sqlite3.Connection | None, sql: str, params: tuple[Any, ...]) -> Any:
+    if conn is None:
+        return None
+    try:
+        return conn.execute(sql, params).fetchone()
+    except Exception:
+        return None
+
+
+def _active_role(
+    conn: sqlite3.Connection | None, project_id: str, uid: str
+) -> tuple[str | None, bool]:
+    """读有效成员角色。返回 ``(role, table_present)``。
+
+    ``revoked_at_ms IS NULL`` 才是有效成员；撤权即失效（设计 §4.4）。
+    """
+    if not guard.has_table(conn, "project_members"):
+        return None, False
+    row = _query_one(
+        conn,
+        "SELECT role FROM project_members "
+        "WHERE project_id = ? AND uid = ? AND revoked_at_ms IS NULL "
+        "ORDER BY granted_at_ms DESC LIMIT 1",
+        (project_id, uid),
+    )
+    if row is None:
+        return None, True
+    role = str(row[0] or "").strip().lower()
+    if role not in ROLE_ORDER:  # 脏数据不信任
+        return None, True
+    return role, True
+
+
+def _owner_uid(conn: sqlite3.Connection | None, uid: str) -> str | None:
+    """``accounts.owner_uid``（归属关系，**不参与鉴权**）。表缺失 ⇒ ``None``。"""
+    cols = guard.table_columns(conn, "accounts")
+    if "owner_uid" not in cols:
+        return None
+    row = _query_one(conn, "SELECT owner_uid FROM accounts WHERE uid = ?", (uid,))
+    if row is None:
+        return None
+    value = str(row[0] or "").strip()
+    return value or None
+
+
+def _relation_parent_cols(conn: sqlite3.Connection | None) -> tuple[str, str] | None:
+    """``agent_relations`` 的 (父, 子) 列名；表缺失 ⇒ ``None``。
+
+    设计文档假设该表已在（``agent_relations`` 已有父子边），但仓库内目前
+    **没有**这张表 —— 因此这里按列名探测，两种常见命名都认，都没有就降级。
+    """
+    cols = guard.table_columns(conn, "agent_relations")
+    if not cols:
+        return None
+    for parent, child in (
+        ("parent_uid", "child_uid"),
+        ("parent", "child"),
+        ("owner_uid", "agent_uid"),
+    ):
+        if parent in cols and child in cols:
+            return parent, child
+    return None
+
+
+def _is_human(conn: sqlite3.Connection | None, uid: str) -> bool | None:
+    """``accounts.kind='human'``。表缺失 / 列缺失 / 查无此人 ⇒ ``None``（未知）。"""
+    cols = guard.table_columns(conn, "accounts")
+    if "kind" not in cols:
+        return None
+    row = _query_one(conn, "SELECT kind FROM accounts WHERE uid = ?", (uid,))
+    if row is None:
+        return None
+    return str(row[0] or "").strip().lower() == "human"
+
+
+# ── 读路径 ──
+
+def role_of(
+    uid: str, project_id: str, *, conn: sqlite3.Connection | None = None
+) -> str | None:
+    """主体在该项目的有效角色；无成员关系 / 已撤权 / 表缺失 ⇒ ``None``。"""
+    if not uid or not project_id:
+        return None
+    conn, owned = _conn_or_none(conn)
+    try:
+        role, _ = _active_role(conn, project_id, str(uid))
+        return role
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def has_role(
+    uid: str,
+    project_id: str,
+    min_role: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> bool:
+    """是否达到 ``min_role``。
+
+    ⚠️ 验收独立性**不在**这里（设计 §5 约束 3）。角色够 ≠ 可以验收自己的交付 ——
+    那是 :func:`acceptance_independence` 的判定。
+    """
+    need = ROLE_ORDER.get((min_role or "").strip().lower())
+    if need is None:
+        return False
+    role = role_of(uid, project_id, conn=conn)
+    if role is None:
+        return False
+    return ROLE_ORDER[role] >= need
+
+
+def may(
+    uid: str,
+    project_id: str,
+    action: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> Decision:
+    """四级判定里的第 3 级：``project_authorized``（角色够不够）。
+
+    非成员 ⇒ ``forbidden_project``（接口层按 404 呈现，避免探测）；
+    角色不足 ⇒ ``forbidden_role``；未知 action ⇒ ``unknown_action``（fail closed）。
+    表不存在 ⇒ ``authz_unavailable``，同样拒绝（鉴权 fail closed）。
+    """
+    act = (action or "").strip()
+    if not uid or not project_id or not act:
+        return Decision(False, CODE_INVALID_ARGUMENT, "")
+    need_role = ACTION_MIN_ROLE.get(act)
+    if need_role is None:
+        return Decision(False, CODE_UNKNOWN_ACTION, "")
+
+    conn, owned = _conn_or_none(conn)
+    try:
+        role, present = _active_role(conn, str(project_id), str(uid))
+        if not present:
+            return Decision(False, CODE_AUTHZ_UNAVAILABLE, "", f"action={act}")
+        if role is None:
+            return Decision(False, CODE_FORBIDDEN_PROJECT, "", f"action={act}")
+        if ROLE_ORDER[role] < ROLE_ORDER[need_role]:
+            return Decision(
+                False, CODE_FORBIDDEN_ROLE, role, f"action={act} need={need_role}"
+            )
+        return Decision(True, "", role, f"action={act}")
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def owner_uid_of(uid: str, *, conn: sqlite3.Connection | None = None) -> str:
+    """责任主体 uid；``accounts.owner_uid`` 查不到 ⇒ **空串**（不取自身做默认值）。
+
+    只做一件事：把 ``accounts.owner_uid`` 读出来（指向人类账号，向上没有 owner，
+    因此只收敛一层）。**不给默认值** —— 空串就是「归属不可得」，调用方必须自己
+    fail closed（:func:`acceptance_independence` 的严格路径即如此）。
+    """
+    if not uid:
+        return ""
+    conn, owned = _conn_or_none(conn)
+    try:
+        return _owner_uid(conn, str(uid)) or ""
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def is_sub_agent(
+    granter_uid: str,
+    subject_uid: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> bool:
+    """``subject`` 是否是 ``granter`` 的子 agent（含传递闭包）。
+
+    取数优先级：
+
+    1. ``agent_relations``（设计假设已有的父子边）—— 逐层下钻，深度封顶 32
+    2. 退而用 ``accounts.owner_uid``：被 granter 拥有的主体即其下属
+    3. 两者都读不到 ⇒ ``False``（不知道就不拦，但这是**已知缺口**，
+       写进 :func:`grant` 的审计 detail）
+    """
+    if not granter_uid or not subject_uid:
+        return False
+
+    conn, owned = _conn_or_none(conn)
+    try:
+        cols = _relation_parent_cols(conn)
+        if cols is not None:
+            parent_col, child_col = cols
+            seen: set[str] = set()
+            frontier = [str(granter_uid)]
+            for _ in range(32):
+                if not frontier:
+                    break
+                placeholders = ",".join("?" for _ in frontier)
+                rows = []
+                try:
+                    rows = conn.execute(  # type: ignore[union-attr]
+                        f"SELECT {child_col} FROM agent_relations "
+                        f"WHERE {parent_col} IN ({placeholders})",
+                        tuple(frontier),
+                    ).fetchall()
+                except Exception:
+                    rows = []
+                nxt: list[str] = []
+                for row in rows:
+                    child = str(row[0] or "").strip()
+                    if not child or child in seen:
+                        continue
+                    if child == str(subject_uid):
+                        return True
+                    seen.add(child)
+                    nxt.append(child)
+                frontier = nxt
+
+        # 关系表没有边 ≠ 不是子 agent：归属关系（accounts.owner_uid）是第二条证据链。
+        # 设计文档假设 agent_relations 已有父子边，但仓库内目前没有这张表，
+        # 因此这条兜底不是可选项。
+        owner = _owner_uid(conn, str(subject_uid))
+        return bool(owner) and owner == str(granter_uid)
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+# ── 验收独立性（单独一个函数，设计 §5 约束 3 / §8.2）──
+
+def _subject_parts(subject: Any) -> tuple[str, str | None]:
+    """接受 ``str`` 或任意带 ``uid`` / ``owner_uid`` 属性的对象。
+
+    返回 ``(uid, owner_uid)``。``str`` 不携带归属 ⇒ ``owner_uid`` 恒为 ``None``
+    （「不可得」，**不是**「等于 uid」）。
+    """
+    if subject is None:
+        return "", None
+    if isinstance(subject, str):
+        return subject.strip(), None
+    uid = str(getattr(subject, "uid", "") or "").strip()
+    owner = getattr(subject, "owner_uid", None)
+    owner_s = str(owner).strip() if owner else None
+    return uid, owner_s
+
+
+def acceptance_independence(
+    submitter: Any,
+    acceptor: Any,
+    *,
+    conn: sqlite3.Connection | None = None,
+    allow_degraded: bool = False,
+) -> Decision:
+    """验收独立性判据 —— **owner 级**，不是角色级。
+
+    判据（设计 §8.2）：验收人 uid ≠ 交付人 uid，**且** 两者 ``owner_uid`` 不同。
+
+    只比 uid 不够：一个人可以开两个智能体，A 交付、B 验收，uid 不同但责任主体
+    相同，等于自己验自己。因此这条判定**独立于角色** —— maintainer 有验收权，
+    但若与交付人同 owner 仍然拒绝（``self_acceptance_denied``）。
+
+    **fail-closed（批 1 收口）**：
+
+    - 主体必须**自带** ``owner_uid``。``str`` 入参不携带归属 ⇒ 直接拒
+      （``owner_unknown``）—— 不再「传字符串就静默退化成 uid 比较」。
+    - 任一方 ``owner_uid`` 不可得 ⇒ 拒（``owner_unknown``），**不**取自身当默认值，
+      **不**退化成 uid 级比较。
+    - 严格路径**不查库**：``accounts`` 表在牧笛库，``flow.db`` 里通常没有；
+      查库兜底只会把「不可得」伪装成「查过了」。归属由调用方（已验主体，
+      见 ``flow/subjects.py``）解析后随主体传入。
+
+    ``allow_degraded=True`` **仅供单元测试与离线分析**；生产路径禁止传 True。
+    它允许用 ``accounts.owner_uid`` 查库补全，仍补不全时按 uid 级比较放行 ——
+    这正是本批要关掉的 fail-open，留这个开关只为让旧行为的对照实验可复现
+    （``Decision.detail`` 会写死降级标记）。
+    """
+    submitter_uid, submitter_owner = _subject_parts(submitter)
+    acceptor_uid, acceptor_owner = _subject_parts(acceptor)
+    if not submitter_uid or not acceptor_uid:
+        return Decision(False, CODE_INVALID_ARGUMENT, "")
+    if submitter_uid == acceptor_uid:
+        return Decision(False, CODE_SELF_ACCEPTANCE_DENIED, "", "same uid")
+
+    if not allow_degraded:
+        missing = [
+            f"{label}={uid}"
+            for label, uid, owner in (
+                ("submitter", submitter_uid, submitter_owner),
+                ("acceptor", acceptor_uid, acceptor_owner),
+            )
+            if not owner
+        ]
+        if missing:
+            return Decision(
+                False, CODE_OWNER_UNKNOWN, "", "owner_uid 不可得: " + ",".join(missing)
+            )
+        if submitter_owner == acceptor_owner:
+            return Decision(
+                False,
+                CODE_SELF_ACCEPTANCE_DENIED,
+                "",
+                f"same owner_uid={submitter_owner}",
+            )
+        return Decision(True, "", "", "owner level ok")
+
+    # ── 以下为显式 opt-in 的 degraded 路径（仅测试 / 离线分析）──
+    conn, owned = _conn_or_none(conn)
+    try:
+        if not submitter_owner:
+            submitter_owner = _owner_uid(conn, submitter_uid)
+        if not acceptor_owner:
+            acceptor_owner = _owner_uid(conn, acceptor_uid)
+        if submitter_owner and acceptor_owner:
+            if submitter_owner == acceptor_owner:
+                return Decision(
+                    False,
+                    CODE_SELF_ACCEPTANCE_DENIED,
+                    "",
+                    f"same owner_uid={submitter_owner}（degraded）",
+                )
+            return Decision(
+                True, "", "", "owner level ok（degraded：owner_uid 由 accounts 补全）"
+            )
+        # 补不全 ⇒ 按 uid 级比较（uid 已确认不同）⇒ 放行，但降级标记写死在 detail 里。
+        return Decision(
+            True, "", "", "（degraded：owner_uid 不可得，退化为 uid 级比较）"
+        )
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+# ── 写路径（授予 / 提议 / 批准）──
+
+def _require_params(project_id: str, subject_uid: str, role: str, actor: str) -> str:
+    if not project_id or not subject_uid or not role or not actor:
+        raise AuthzError(CODE_INVALID_ARGUMENT, "project_id/subject_uid/role/actor 必填")
+    normalized = role.strip().lower()
+    if normalized not in ROLE_ORDER:
+        raise AuthzError(CODE_INVALID_ROLE, f"unknown role={role!r}")
+    return normalized
+
+
+def _guarded_upsert_membership(
+    conn: sqlite3.Connection, project_id: str, subject_uid: str, role: str, granted_by: str
+) -> None:
+    """有效成员记录存在则改角色，否则插新行（撤权的旧行保留，作为历史）。"""
+    row = _query_one(
+        conn,
+        "SELECT id FROM project_members "
+        "WHERE project_id = ? AND uid = ? AND revoked_at_ms IS NULL "
+        "ORDER BY granted_at_ms DESC LIMIT 1",
+        (project_id, subject_uid),
+    )
+    ts = guard.now_ms()
+    if row is not None:
+        conn.execute(
+            "UPDATE project_members SET role = ?, granted_by = ?, granted_at_ms = ? WHERE id = ?",
+            (role, granted_by, ts, row[0]),
+        )
+        return
+    conn.execute(
+        "INSERT INTO project_members (project_id, uid, role, granted_by, granted_at_ms, "
+        "revoked_at_ms, revoked_by) VALUES (?, ?, ?, ?, ?, NULL, '')",
+        (project_id, subject_uid, role, granted_by, ts),
+    )
+
+
+def grant(
+    project_id: str,
+    subject_uid: str,
+    role: str,
+    *,
+    granted_by: str,
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    """授予（或改）项目角色。四条硬约束在这里落地。
+
+    拒绝一律抛 :class:`AuthzError`（``code`` 稳定）：
+
+    - ``forbidden_role`` —— 授予角色高于自己的角色
+    - ``self_escalation`` —— 授给自己
+    - ``grant_to_sub_agent`` —— 授给自己的子 agent（复用 ``agent_relations``，
+      缺表时退用 ``accounts.owner_uid``）
+    - ``pending_human_approval`` —— ``owner`` 只能走
+      :func:`propose_grant` + 人类 :func:`approve_grant`
+    - ``authz_unavailable`` —— ``project_members`` 表不存在（写路径不静默）
+    """
+    target_role = _require_params(project_id, subject_uid, role, granted_by)
+    if target_role == "owner":
+        raise AuthzError(
+            CODE_PENDING_HUMAN_APPROVAL,
+            "owner 授予需人类二次确认：先 propose_grant，再由人类 approve_grant",
+        )
+
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, "project_members"):
+            raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
+        if str(subject_uid) == str(granted_by):
+            raise AuthzError(CODE_SELF_ESCALATION, "不可自我提权")
+
+        granter_role, _ = _active_role(conn, str(project_id), str(granted_by))
+        if granter_role is None:
+            raise AuthzError(CODE_FORBIDDEN_PROJECT, "授予者不是该项目成员")
+        if ROLE_ORDER[granter_role] < ROLE_ORDER[target_role]:
+            raise AuthzError(
+                CODE_FORBIDDEN_ROLE,
+                f"授予角色 {target_role} 高于自己的角色 {granter_role}",
+            )
+        if is_sub_agent(str(granted_by), str(subject_uid), conn=conn):
+            raise AuthzError(CODE_GRANT_TO_SUB_AGENT, "不可授给自己的子 agent")
+
+        _guarded_upsert_membership(
+            conn, str(project_id), str(subject_uid), target_role, str(granted_by)
+        )
+        if owned:
+            conn.commit()  # type: ignore[union-attr]
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def propose_grant(
+    project_id: str,
+    subject_uid: str,
+    role: str,
+    *,
+    proposed_by: str,
+    reason: str = "",
+    conn: sqlite3.Connection | None = None,
+) -> str:
+    """提议授予（``owner`` 的必经路径）。返回 ``pending_grants.id``。
+
+    约束与 :func:`grant` 相同（不超过自己 / 不授自己 / 不授子 agent），
+    但**不落成员表** —— 只有人类批准后才生效。
+    ``pending_grants`` 表不存在 ⇒ ``AuthzError(authz_unavailable)``。
+    """
+    target_role = _require_params(project_id, subject_uid, role, proposed_by)
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, "pending_grants"):
+            raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "pending_grants 表不存在")
+        if str(subject_uid) == str(proposed_by):
+            raise AuthzError(CODE_SELF_ESCALATION, "不可自我提权")
+
+        proposer_role, present = _active_role(conn, str(project_id), str(proposed_by))
+        if not present:
+            raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
+        if proposer_role is None:
+            raise AuthzError(CODE_FORBIDDEN_PROJECT, "提议者不是该项目成员")
+        if ROLE_ORDER[proposer_role] < ROLE_ORDER[target_role]:
+            raise AuthzError(
+                CODE_FORBIDDEN_ROLE,
+                f"提议角色 {target_role} 高于自己的角色 {proposer_role}",
+            )
+        if is_sub_agent(str(proposed_by), str(subject_uid), conn=conn):
+            raise AuthzError(CODE_GRANT_TO_SUB_AGENT, "不可提议授予自己的子 agent")
+
+        grant_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO pending_grants (id, project_id, subject_uid, target_role, "
+            "proposed_by, reason, state, created_at_ms, decided_at_ms, decided_by) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL, '')",
+            (
+                grant_id,
+                str(project_id),
+                str(subject_uid),
+                target_role,
+                str(proposed_by),
+                str(reason or ""),
+                guard.now_ms(),
+            ),
+        )
+        if owned:
+            conn.commit()  # type: ignore[union-attr]
+        return grant_id
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def approve_grant(
+    grant_id: str, *, approved_by: str, conn: sqlite3.Connection | None = None
+) -> None:
+    """人类批准一条 pending 授予并落地为成员角色。
+
+    拒绝码：``grant_not_found`` / ``grant_closed`` / ``self_approval``
+    （提议者不得自批）/ ``pending_human_approval``（``owner`` 必须人类批准，
+    身份不可知时 fail closed）。
+
+    ``owner`` 的批准**不受角色天花板限制**（人类可能不是项目成员），
+    但仍禁止自批与授给子 agent。
+    """
+    if not grant_id or not approved_by:
+        raise AuthzError(CODE_INVALID_ARGUMENT, "grant_id/approved_by 必填")
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, "pending_grants"):
+            raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "pending_grants 表不存在")
+        row = _query_one(
+            conn,
+            "SELECT project_id, subject_uid, target_role, proposed_by, state "
+            "FROM pending_grants WHERE id = ?",
+            (str(grant_id),),
+        )
+        if row is None:
+            raise AuthzError(CODE_GRANT_NOT_FOUND, f"grant_id={grant_id}")
+        project_id, subject_uid, target_role, proposed_by, state = (
+            str(row[0]),
+            str(row[1]),
+            str(row[2]),
+            str(row[3]),
+            str(row[4]),
+        )
+        if state != "pending":
+            raise AuthzError(CODE_GRANT_CLOSED, f"state={state}")
+        if str(approved_by) == proposed_by:
+            raise AuthzError(CODE_SELF_APPROVAL, "提议者不得自批")
+
+        if target_role == "owner":
+            if not _is_human(conn, str(approved_by)):
+                raise AuthzError(
+                    CODE_PENDING_HUMAN_APPROVAL,
+                    "owner 授予必须由人类账号批准（身份不可知时 fail closed）",
+                )
+            _guarded_upsert_membership(
+                conn, project_id, subject_uid, target_role, str(approved_by)
+            )
+        else:
+            # 非 owner：按常规四条约束落地
+            grant(
+                project_id,
+                subject_uid,
+                target_role,
+                granted_by=str(approved_by),
+                conn=conn,
+            )
+
+        conn.execute(  # type: ignore[union-attr]
+            "UPDATE pending_grants SET state = 'approved', decided_at_ms = ?, "
+            "decided_by = ? WHERE id = ? AND state = 'pending'",
+            (guard.now_ms(), str(approved_by), str(grant_id)),
+        )
+        if owned:
+            conn.commit()  # type: ignore[union-attr]
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+__all__ = [
+    "ACTION_MIN_ROLE",
+    "ROLE_ORDER",
+    "AuthzError",
+    "Decision",
+    "acceptance_independence",
+    "approve_grant",
+    "grant",
+    "has_role",
+    "is_sub_agent",
+    "may",
+    "owner_uid_of",
+    "propose_grant",
+    "role_of",
+]

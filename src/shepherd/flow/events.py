@@ -1,0 +1,269 @@
+"""审计账本 · ``domain_events`` 追加写与增量读回（批 0 · 不接线）。
+
+依据：``docs/design/api-and-state-integrity.md`` §10（先只做「写得进、读得回、改不了」）
+与 ``docs/contracts/state-integrity-schema.sql`` 的 ``domain_events`` 定义
+（``trg_de_no_update`` / ``trg_de_no_delete`` 保证不可改）。
+
+本批的边界：
+
+- **只提供函数**，不接到任何既有路径（不 import 本模块的既有代码 = 零行为变更）。
+- **不建表**：``domain_events`` 由批次 1 的迁移（023）创建。表不存在时
+  :func:`append` 返回 ``None``、:func:`list_after` 返回 ``[]`` —— 降级不抛异常。
+- **不写生产库**：默认连接用 ``mode=rw`` 打开**已存在**的 flow.db；不存在则
+  ``append`` 直接返回 ``None``，绝不创建空库。
+- **不提供 UPDATE / DELETE**：账本是只增的。想改说明当初写错了，补一条新事件。
+
+增量读回用**自增 id 游标**（``after``），不用时间戳：同一毫秒内多条事件用
+时间戳会漏读或重读，id 单调且无并列。这也是对外接口 ``/v1/stories/{id}/events``
+的 ``after`` 语义。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass, field
+from typing import Any
+
+from shepherd.flow import _sqlite_guard as guard
+
+TABLE = "domain_events"
+LIMIT_DEFAULT = 100
+LIMIT_MAX = 200
+
+
+@dataclass(frozen=True)
+class DomainEvent:
+    """一条领域事件。字段与 ``domain_events`` 表一一对应，``id`` 由库分配。"""
+
+    action: str
+    resource_type: str
+    resource_id: str
+    actor_uid: str = ""
+    actor_agent: str = ""
+    on_behalf: str = ""
+    project_id: str = ""
+    before_rev: int | None = None
+    after_rev: int | None = None
+    fence: int | None = None
+    request_id: str = ""
+    idempotency_key: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+    occurred_at_ms: int = 0
+    id: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "occurred_at_ms": self.occurred_at_ms,
+            "actor_uid": self.actor_uid,
+            "actor_agent": self.actor_agent,
+            "on_behalf": self.on_behalf,
+            "action": self.action,
+            "resource_type": self.resource_type,
+            "resource_id": self.resource_id,
+            "project_id": self.project_id,
+            "before_rev": self.before_rev,
+            "after_rev": self.after_rev,
+            "fence": self.fence,
+            "request_id": self.request_id,
+            "idempotency_key": self.idempotency_key,
+            "payload": self.payload,
+        }
+
+
+_COLUMNS = (
+    "occurred_at_ms, actor_uid, actor_agent, on_behalf, action, resource_type, "
+    "resource_id, project_id, before_rev, after_rev, fence, request_id, "
+    "idempotency_key, payload_json"
+)
+
+
+def _conn_or_none(conn: sqlite3.Connection | None) -> tuple[sqlite3.Connection | None, bool]:
+    if conn is not None:
+        return conn, False
+    return guard.connect_existing(), True
+
+
+def _clamp(limit: Any, *, default: int = LIMIT_DEFAULT, maximum: int = LIMIT_MAX) -> int:
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, maximum))
+
+
+def _as_event(source: DomainEvent | dict[str, Any]) -> DomainEvent | None:
+    """把 dict 归一成事件；缺关键字段 ⇒ ``None``（调用方 bug，降级不抛）。"""
+    if isinstance(source, DomainEvent):
+        event = source
+    elif isinstance(source, dict):
+        try:
+            event = DomainEvent(
+                action=str(source.get("action", "") or ""),
+                resource_type=str(source.get("resource_type", "") or ""),
+                resource_id=str(source.get("resource_id", "") or ""),
+                actor_uid=str(source.get("actor_uid", "") or ""),
+                actor_agent=str(source.get("actor_agent", "") or ""),
+                on_behalf=str(source.get("on_behalf", "") or ""),
+                project_id=str(source.get("project_id", "") or ""),
+                before_rev=source.get("before_rev"),
+                after_rev=source.get("after_rev"),
+                fence=source.get("fence"),
+                request_id=str(source.get("request_id", "") or ""),
+                idempotency_key=str(source.get("idempotency_key", "") or ""),
+                payload=dict(source.get("payload") or {}),
+                occurred_at_ms=int(source.get("occurred_at_ms") or 0),
+            )
+        except Exception:
+            return None
+    else:
+        return None
+    if not event.action or not event.resource_type or not event.resource_id:
+        return None
+    return event
+
+
+def append(
+    event: DomainEvent | dict[str, Any],
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> int | None:
+    """追加一条事件，返回新行 ``id``。
+
+    降级（**返回 ``None``，不抛**）：
+
+    - 缺 ``action`` / ``resource_type`` / ``resource_id``
+    - ``domain_events`` 表不存在（批次 1 迁移前）
+    - 数据库打不开 / 写失败
+    """
+    normalized = _as_event(event)
+    if normalized is None:
+        return None
+    when = normalized.occurred_at_ms or guard.now_ms()
+
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, TABLE):
+            return None
+        cursor = conn.execute(
+            f"INSERT INTO {TABLE} ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                when,
+                normalized.actor_uid,
+                normalized.actor_agent,
+                normalized.on_behalf,
+                normalized.action,
+                normalized.resource_type,
+                normalized.resource_id,
+                normalized.project_id,
+                normalized.before_rev,
+                normalized.after_rev,
+                normalized.fence,
+                normalized.request_id,
+                normalized.idempotency_key,
+                guard.dumps(normalized.payload),
+            ),
+        )
+        new_id = int(cursor.lastrowid or 0)
+        if owned:
+            conn.commit()
+        return new_id
+    except Exception:
+        return None
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def _row_to_event(row: sqlite3.Row) -> DomainEvent:
+    keys = row.keys()
+    payload = guard.loads(row["payload_json"], {}) if "payload_json" in keys else {}
+    return DomainEvent(
+        action=str(row["action"] or ""),
+        resource_type=str(row["resource_type"] or ""),
+        resource_id=str(row["resource_id"] or ""),
+        actor_uid=str(row["actor_uid"] or ""),
+        actor_agent=str(row["actor_agent"] or ""),
+        on_behalf=str(row["on_behalf"] or ""),
+        project_id=str(row["project_id"] or ""),
+        before_rev=row["before_rev"],
+        after_rev=row["after_rev"],
+        fence=row["fence"],
+        request_id=str(row["request_id"] or ""),
+        idempotency_key=str(row["idempotency_key"] or ""),
+        payload=payload if isinstance(payload, dict) else {},
+        occurred_at_ms=int(row["occurred_at_ms"] or 0),
+        id=int(row["id"] or 0),
+    )
+
+
+def list_after(
+    after_id: int = 0,
+    *,
+    resource_type: str | None = None,
+    resource_id: str | None = None,
+    limit: Any = LIMIT_DEFAULT,
+    conn: sqlite3.Connection | None = None,
+) -> list[DomainEvent]:
+    """增量读回：``id > after_id`` 的事件，按 id 升序，最多 ``limit`` 条。
+
+    ``resource_type`` / ``resource_id`` 可选过滤。表不存在 ⇒ ``[]``（降级不抛）。
+    调用方拿最后一条的 ``id`` 当下一轮的 ``after_id`` 即可持续跟进。
+    """
+    where: list[str] = ["id > ?"]
+    params: list[Any] = [int(after_id or 0)]
+    if resource_type:
+        where.append("resource_type = ?")
+        params.append(str(resource_type))
+    if resource_id:
+        where.append("resource_id = ?")
+        params.append(str(resource_id))
+    params.append(_clamp(limit))
+
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, TABLE):
+            return []
+        rows = conn.execute(
+            f"SELECT * FROM {TABLE} WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+        return [_row_to_event(row) for row in rows]
+    except Exception:
+        return []
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def latest_id(
+    *,
+    resource_type: str | None = None,
+    resource_id: str | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> int:
+    """当前最大事件 id（读起点/水位线用）。表不存在或空表 ⇒ ``0``。"""
+    where: list[str] = []
+    params: list[Any] = []
+    if resource_type:
+        where.append("resource_type = ?")
+        params.append(str(resource_type))
+    if resource_id:
+        where.append("resource_id = ?")
+        params.append(str(resource_id))
+    clause = f" WHERE {' AND '.join(where)}" if where else ""
+
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, TABLE):
+            return 0
+        row = conn.execute(f"SELECT MAX(id) FROM {TABLE}{clause}", tuple(params)).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+    except Exception:
+        return 0
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+__all__ = ["TABLE", "DomainEvent", "append", "latest_id", "list_after"]
