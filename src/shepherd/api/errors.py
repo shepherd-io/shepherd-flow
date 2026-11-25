@@ -43,6 +43,22 @@ CODE_OFFSET_NOT_SUPPORTED = "offset_not_supported"
 #: 又是本批的硬判据。这是**已记账的漂移**：契约侧补 enum 由契约 owner 在写侧
 #: 批次一并处理；在那之前这里如实登记，不靠「悄悄复用别的 code」蒙混过去。
 CODE_NOT_IMPLEMENTED = "not_implemented"
+#: 写侧冲突码（批次 B）：命令服务的 ``flow/commands.py`` 会发出它们。
+#: 除 ``idempotency_in_progress`` 外**都在** ``api-v1.yaml`` 的 ``Error.code``
+#: enum 里 —— 这一批只是把「命令层的码」接到「信封的码」上，不是新增语义。
+CODE_ALREADY_CLAIMED = "already_claimed"
+CODE_NO_ACTIVE_CLAIM = "no_active_claim"
+CODE_STALE_FENCE = "stale_fence"
+CODE_LEASE_EXPIRED = "lease_expired"
+CODE_DEPENDENCY_UNMET = "dependency_unmet"
+CODE_VERSION_CONFLICT = "version_conflict"
+CODE_IDEMPOTENCY_MISMATCH = "idempotency_mismatch"
+CODE_NOT_TASK_RESPONSIBLE = "not_task_responsible"
+#: ⚠️ 与 ``not_implemented`` 同类：``idempotency_in_progress``（同一把幂等键的首次
+#: 请求仍在执行中）**不在**契约 enum 里，但它是 ``flow/idempotency.py`` 已有的真实
+#: 分支，写侧一接线就会发出。如实登记漂移，不拿 ``idempotency_mismatch`` 冒充
+#: （那是「同键不同请求」，客户端处理方式不同）。
+CODE_IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -60,7 +76,22 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_INVALID_CURSOR,
         CODE_OFFSET_NOT_SUPPORTED,
         CODE_NOT_IMPLEMENTED,
+        CODE_ALREADY_CLAIMED,
+        CODE_NO_ACTIVE_CLAIM,
+        CODE_STALE_FENCE,
+        CODE_LEASE_EXPIRED,
+        CODE_DEPENDENCY_UNMET,
+        CODE_VERSION_CONFLICT,
+        CODE_IDEMPOTENCY_MISMATCH,
+        CODE_IDEMPOTENCY_IN_PROGRESS,
+        CODE_NOT_TASK_RESPONSIBLE,
     }
+)
+
+#: 已记账的漂移：本服务会发、但契约 ``Error.code`` enum 里**还没有**的码。
+#: 契约是真源且本批禁止改它 ⇒ 漂移显式登记在案（测试拿它当唯一豁免）。
+CONTRACT_DRIFT_CODES: frozenset[str] = frozenset(
+    {CODE_NOT_IMPLEMENTED, CODE_IDEMPOTENCY_IN_PROGRESS}
 )
 
 #: 本项目角色不足 ⇒ 403；非成员 ⇒ 同样对外 403 语义，但 HTTP 上统一 404。
@@ -255,18 +286,28 @@ def from_subject_code(code: str, *, level: str) -> ApiError:
 
 __all__ = [
     "CODE_ACCOUNT_DISABLED",
+    "CODE_ALREADY_CLAIMED",
+    "CODE_DEPENDENCY_UNMET",
     "CODE_FORBIDDEN_PROJECT",
     "CODE_FORBIDDEN_ROLE",
+    "CODE_IDEMPOTENCY_IN_PROGRESS",
+    "CODE_IDEMPOTENCY_MISMATCH",
     "CODE_INTERNAL_ERROR",
     "CODE_INVALID_ARGUMENT",
     "CODE_INVALID_CURSOR",
+    "CODE_LEASE_EXPIRED",
+    "CODE_NO_ACTIVE_CLAIM",
     "CODE_NOT_IMPLEMENTED",
+    "CODE_NOT_TASK_RESPONSIBLE",
     "CODE_OFFSET_NOT_SUPPORTED",
     "CODE_PROJECT_NOT_FOUND",
+    "CODE_STALE_FENCE",
     "CODE_STORY_NOT_FOUND",
     "CODE_TASK_NOT_FOUND",
     "CODE_TOKEN_EXPIRED",
     "CODE_UNAUTHORIZED",
+    "CODE_VERSION_CONFLICT",
+    "CONTRACT_DRIFT_CODES",
     "ENVELOPE_CODES",
     "ApiError",
     "account_disabled",

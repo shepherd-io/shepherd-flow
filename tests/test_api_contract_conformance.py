@@ -1,19 +1,22 @@
-"""契约 ↔ 实现一致性 · 写路由骨架（批次 A）。
+"""契约 ↔ 实现一致性 · 写侧（批次 A 骨架 + 批次 B 三个 claims 操作）。
 
 真源只有一个：``docs/contracts/api-v1.yaml``（19 个操作）。本文件把它当**账本**逐条
-对账，判据分三层：
+对账，判据分四层：
 
-1. **每个契约操作都得有归属** —— 要么在实现位（读侧 handler），要么登记进
-   :data:`PENDING_WRITE_OPS`。两张表都算不到的 ⇒ 红（契约新增操作、实现没跟上，
-   **不许静默 skip**）。
+1. **每个契约操作都得有归属** —— 要么在实现位（读侧 handler / 已接命令服务的写侧），
+   要么登记进 :data:`PENDING_WRITE_OPS`。两张表都算不到的 ⇒ 红（契约新增操作、
+   实现没跟上，**不许静默 skip**）。
 2. **清单与差集逐字相等** —— ``PENDING_WRITE_OPS`` 不是注释而是账本：多一个
    （早已实现却没销账）或少一个（契约新加却没登记）都红。
-3. **12 个未实现操作当前稳定 501** —— 鉴权在前（无凭据 401）、传输校验居中
+3. **未实现的 9 个操作当前稳定 501** —— 鉴权在前（无凭据 401）、传输校验居中
    （``Content-Type`` 415 / body 非法 400）、读侧零回归、库里零写入。
+4. **已落地的 3 个 claims 操作不再是 501** —— 请求真的进了命令服务（拿到业务码），
+   而不是停在占位层。
 
-「12」的构成：契约里 11 个写操作（POST/DELETE）+ 幂等结果查询
-``GET /v1/operations/{key}``。后者读的是写侧落的那本幂等账，与写侧同批落地，
-所以一并算在未实现清单里 —— 但它**不是**「写侧有 handler」的意思，运行期一律 501。
+清单的构成变化（批次 B）：批次 A 的 12 个未实现 = 11 个写 + 幂等结果查询
+``GET /v1/operations/{key}``；批次 B 接上 claims 三件后剩 **9 个**（8 个写 + 那 1 个读）。
+幂等结果查询读的正是写侧落的那本幂等账，与写侧同批落地 —— 它**不是**「写侧有
+handler」的意思，未接上之前运行期一律 501。
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ import yaml
 from _api_world import AUDIENCE, World
 
 from shepherd.api import app as app_module
+from shepherd.api import errors
 from shepherd.api.app import Config
 
 #: 契约文件当前声明的操作总数（标尺，不是覆盖率结论）。
@@ -36,10 +40,7 @@ CONTRACT_OPERATIONS_EXPECTED = 19
 #: 契约新加操作 ⇒ 这里少一条 ⇒ 红；实现已接上 ⇒ 这里多一条 ⇒ 也红。
 PENDING_WRITE_OPS: frozenset[str] = frozenset(
     {
-        # ── 11 个写操作 ───────────────────────────────────────────────
-        "POST /v1/tasks/{taskId}/claims",
-        "DELETE /v1/claims/{claimId}",
-        "POST /v1/claims/{claimId}/runs",
+        # ── 8 个写操作（批次 C 及以后）────────────────────────────────
         "POST /v1/runs/{runId}/heartbeat",
         "POST /v1/runs/{runId}/block",
         "POST /v1/runs/{runId}/stop-request",
@@ -48,8 +49,18 @@ PENDING_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/deliveries/{deliveryId}/acceptances",
         "POST /v1/acceptances/{acceptanceId}/verdict",
         "POST /v1/tasks/{taskId}/reassign",
-        # ── 第 12 个：幂等结果查询（读的是写侧账本，随写侧批次落地）─────
+        # ── 第 9 个：幂等结果查询（读的是写侧账本，随写侧批次落地）─────
         "GET /v1/operations/{key}",
+    }
+)
+
+#: 批次 B **已销账**的三个写操作（claims 三件）。它们必须出现在
+#: :func:`shepherd.api.app.served_operations` 里，且不能再出现在 ``PENDING_WRITE_OPS``。
+IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
+    {
+        "POST /v1/tasks/{taskId}/claims",
+        "DELETE /v1/claims/{claimId}",
+        "POST /v1/claims/{claimId}/runs",
     }
 )
 
@@ -60,12 +71,6 @@ UNCONTRACTED_SERVED: frozenset[str] = frozenset({"GET /v1/meta/status-semantics"
 #: 每个待实现操作一条样例请求：``(具体路径, body)``。``body=None`` ⇒ 契约里没有
 #: ``requestBody``（本批只校验传输形状，不校验业务字段）。
 SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {
-    "POST /v1/tasks/{taskId}/claims": ("/v1/tasks/task-1/claims", {"lease_seconds": 300}),
-    "DELETE /v1/claims/{claimId}": ("/v1/claims/claim-1", {"reason": "released"}),
-    "POST /v1/claims/{claimId}/runs": (
-        "/v1/claims/claim-1/runs",
-        {"fence": 2, "branch": "task/task-1a2b3c4d/r-run-1"},
-    ),
     "POST /v1/runs/{runId}/heartbeat": ("/v1/runs/run-1/heartbeat", {"fence": 2}),
     "POST /v1/runs/{runId}/block": ("/v1/runs/run-1/block", {"fence": 2, "reason": "need-review"}),
     "POST /v1/runs/{runId}/stop-request": ("/v1/runs/run-1/stop-request", None),
@@ -89,12 +94,28 @@ SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {
     "GET /v1/operations/{key}": ("/v1/operations/op-1", None),
 }
 
-#: 该操作在 ``_WRITE_ROUTES`` / ``_PENDING_READ_ROUTES`` 里的 handler 名
+#: 已销账的三个操作各自的「契约合法」样例（用来证明它们**不再是 501**）。
+IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "POST /v1/tasks/{taskId}/claims": (
+        "POST",
+        "/v1/tasks/task-1/claims",
+        {"lease_seconds": 300},
+    ),
+    "DELETE /v1/claims/{claimId}": (
+        "DELETE",
+        "/v1/claims/claim-1",
+        {"reason": "released"},
+    ),
+    "POST /v1/claims/{claimId}/runs": (
+        "POST",
+        "/v1/claims/claim-1/runs",
+        {"fence": 2, "branch": "task/task-1a2b3c4d/r-run-1"},
+    ),
+}
+
+#: 待实现操作在 ``_PENDING_WRITE_ROUTES`` / ``_PENDING_READ_ROUTES`` 里的 handler 名
 #: （501 的 ``details.operation`` 必须点名到它，便于客户端与日志定位）。
 HANDLERS: dict[str, str] = {
-    "POST /v1/tasks/{taskId}/claims": "claim_task",
-    "DELETE /v1/claims/{claimId}": "release_claim",
-    "POST /v1/claims/{claimId}/runs": "start_run",
     "POST /v1/runs/{runId}/heartbeat": "run_heartbeat",
     "POST /v1/runs/{runId}/block": "run_block",
     "POST /v1/runs/{runId}/stop-request": "run_stop_request",
@@ -203,12 +224,22 @@ def test_implementation_does_not_serve_uncontracted_operations_beyond_known():
 def test_samples_and_handlers_cover_the_whole_pending_list():
     assert set(SAMPLES) == PENDING_WRITE_OPS, "每个待实现操作都必须有一条可执行的样例请求"
     assert set(HANDLERS) == PENDING_WRITE_OPS
+    assert set(IMPLEMENTED_SAMPLES) == IMPLEMENTED_WRITE_OPS
 
 
-def test_contract_coverage_is_seven_of_nineteen():
+def test_implemented_claims_operations_are_sold_off():
+    """批次 B 的三个 claims 操作已销账：在实现位、不在未实现清单、样例齐备。"""
+    assert app_module.implemented_write_operations() == IMPLEMENTED_WRITE_OPS
+    assert IMPLEMENTED_WRITE_OPS <= app_module.served_operations()
+    assert IMPLEMENTED_WRITE_OPS.isdisjoint(PENDING_WRITE_OPS)
+    # 路由表里也还在（销账 ≠ 拆路由）
+    assert IMPLEMENTED_WRITE_OPS <= app_module.routed_operations()
+
+
+def test_contract_coverage_is_ten_of_nineteen():
     coverage = app_module.contract_coverage()
-    assert coverage["contract_covered"] == "7/19"
-    assert len(coverage["covered"]) == 7
+    assert coverage["contract_covered"] == "10/19"
+    assert len(coverage["covered"]) == 10
     assert coverage["pending"] == sorted(PENDING_WRITE_OPS)
     assert coverage["uncontracted"] == sorted(UNCONTRACTED_SERVED)
 
@@ -221,7 +252,7 @@ def test_coverage_is_computed_from_the_contract_file(tmp_path):
     copy.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
 
     coverage = app_module.contract_coverage(copy)
-    assert coverage["contract_covered"] == "7/20"
+    assert coverage["contract_covered"] == "10/20"
     assert "GET /v1/ghosts" in coverage["pending"]
 
 
@@ -233,10 +264,21 @@ def test_check_report_prints_contract_coverage(world: World):
         Config(db_path=world.db_path, audience=AUDIENCE, audit_path=world.audit_path)
     )
     assert report["ready"] is True
-    assert report["contract_covered"] == "7/19"
+    assert report["contract_covered"] == "10/19"
 
 
-# ── 2. 12 个未实现操作：稳定 501、错误信封、库里零写入 ──────────────────
+def test_envelope_codes_are_contract_codes_or_registered_drift():
+    """信封里能出现的 code 必须在契约 enum 里，**唯一豁免**是显式登记的漂移。"""
+    document = yaml.safe_load(app_module.contract_path().read_text(encoding="utf-8"))
+    contract_codes = set(document["components"]["schemas"]["Error"]["properties"]["code"]["enum"])
+
+    unknown = errors.ENVELOPE_CODES - contract_codes - errors.CONTRACT_DRIFT_CODES
+    assert unknown == frozenset(), f"这些 code 既不在契约 enum、也没登记漂移：{sorted(unknown)}"
+    # 漂移清单本身不许「顺手」变大：每一笔都得说得出理由
+    assert errors.CONTRACT_DRIFT_CODES == {"not_implemented", "idempotency_in_progress"}
+
+
+# ── 2. 9 个未实现操作：稳定 501、错误信封、库里零写入 ──────────────────
 
 
 @pytest.mark.parametrize("operation", sorted(PENDING_WRITE_OPS))
@@ -305,14 +347,18 @@ def test_unimplemented_operation_rejects_wrong_method_with_405(world: World, ope
     assert details["read_only"] is False
 
 
-# ── 3. 传输层：Content-Type 415 / body 400（本批就生效，下一批直接复用）────
+# ── 3. 传输层：Content-Type 415 / body 400（批次 A 生效，批次 B 复用）────
+
+_CLAIM_TARGET = "/v1/tasks/task-1/claims"
+_CLAIM_BODY: dict[str, Any] = {"lease_seconds": 300}
 
 
 def test_body_requires_json_content_type(world: World):
     token = _seed(world)
-    target, body = SAMPLES["POST /v1/tasks/{taskId}/claims"]
 
-    wrong = _call(world, "POST", target, token=token, body=body, content_type="text/plain")
+    wrong = _call(
+        world, "POST", _CLAIM_TARGET, token=token, body=_CLAIM_BODY, content_type="text/plain"
+    )
     assert wrong.status == 415, wrong.payload
     assert wrong.payload["code"] == "invalid_argument"
     assert wrong.payload["details"] == {
@@ -320,34 +366,33 @@ def test_body_requires_json_content_type(world: World):
         "expected": "application/json",
     }
 
-    missing = _call(world, "POST", target, token=token, body=body, content_type=None)
+    missing = _call(world, "POST", _CLAIM_TARGET, token=token, body=_CLAIM_BODY, content_type=None)
     assert missing.status == 415, missing.payload
 
 
 def test_json_content_type_with_charset_is_accepted(world: World):
     token = _seed(world)
-    target, body = SAMPLES["POST /v1/tasks/{taskId}/claims"]
     response = _call(
-        world, "POST", target, token=token, body=body,
+        world, "POST", _CLAIM_TARGET, token=token, body=_CLAIM_BODY,
         content_type="application/json; charset=utf-8",
     )
-    # 形状合法 ⇒ 走到 501（而不是 415）
-    assert response.status == 501, response.payload
+    # 形状合法 ⇒ 进到命令服务（task-1 不存在 ⇒ 404 task_not_found），**不是** 415/501
+    assert response.status == 404, response.payload
+    assert response.payload["code"] == "task_not_found"
 
 
 def test_malformed_body_is_400(world: World):
     token = _seed(world)
-    target, _body = SAMPLES["POST /v1/tasks/{taskId}/claims"]
 
-    broken = _call(world, "POST", target, token=token, raw_body=b"{not-json")
+    broken = _call(world, "POST", _CLAIM_TARGET, token=token, raw_body=b"{not-json")
     assert broken.status == 400, broken.payload
     assert broken.payload["details"]["reason"] == "malformed_json_body"
 
-    array = _call(world, "POST", target, token=token, raw_body=b"[1,2,3]")
+    array = _call(world, "POST", _CLAIM_TARGET, token=token, raw_body=b"[1,2,3]")
     assert array.status == 400, array.payload
     assert array.payload["details"]["reason"] == "json_body_not_object"
 
-    empty = _call(world, "POST", target, token=token, body=None)
+    empty = _call(world, "POST", _CLAIM_TARGET, token=token, body=None)
     assert empty.status == 400, empty.payload
     assert empty.payload["details"]["reason"] == "missing_body"
 
@@ -357,6 +402,32 @@ def test_operation_without_request_body_accepts_empty_body(world: World):
     target, _body = SAMPLES["POST /v1/runs/{runId}/stop-request"]
     response = _call(world, "POST", target, token=token, body=None)
     assert response.status == 501, response.payload
+
+
+# ── 3b. 已销账的三个操作：真的进了命令服务（不再是 501）──────────────────
+
+
+@pytest.mark.parametrize("operation", sorted(IMPLEMENTED_WRITE_OPS))
+def test_implemented_operation_is_no_longer_501(world: World, operation: str):
+    """契约合法的请求必须落到业务判定（400/403/404/409/2xx），不能停在占位层。"""
+    method, target, body = IMPLEMENTED_SAMPLES[operation]
+    token = _seed(world)
+
+    response = _call(
+        world,
+        method,
+        target,
+        token=token,
+        body=body,
+        headers={"Idempotency-Key": "idem-sold-off-01"},
+    )
+
+    assert response.status != 501, response.payload
+    assert (response.payload or {}).get("code") != "not_implemented"
+    assert response.status in {200, 201, 400, 403, 404, 409}, response.payload
+    # 信封逐字同构：Content-Type + X-Request-Id 都在
+    assert response.headers["Content-Type"].startswith("application/json")
+    assert response.headers["X-Request-Id"] == response.payload["request_id"]
 
 
 # ── 4. 入参对象：Idempotency-Key / If-Match 已被读进结构（本批不消费）──────

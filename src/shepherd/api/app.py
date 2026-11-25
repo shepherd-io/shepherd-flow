@@ -5,12 +5,12 @@
 1. **认证** —— 只读 ``Authorization``，其余一切（query / body / 普通 Header）不参与。
 2. **参数校验** —— 只认白名单参数；``offset`` / 客户端自带 ``project_ids`` / ``uid`` 一律拒。
 3. **调用读模型** —— SQL 全在 :mod:`shepherd.api.reads`；本层没有一条 SQL。
-4. **写侧传输骨架**（批次 A）—— 契约里的 12 个写操作
-   **路由已在**、业务**还没写**：命中即「鉴权 → 解析传输（``Content-Type`` /
-   JSON body / ``Idempotency-Key`` / ``If-Match``）→ 统一 501 ``not_implemented``」。
-   用 501 而不是 404 是刻意的：404 说的是「这个路由不存在」，501 说的是「路由在、
-   动作未落地」，客户端据此区分「升级服务端」与「URL 写错了」。本层**永不写库**，
-   写侧批次把每个 handler 接到 :mod:`shepherd.flow.commands` 上。
+4. **写侧** —— 契约里的 11 个写操作**路由全在**；其中 claims 三个（领取 /
+   释放 / 开跑）已接到 :mod:`shepherd.flow.commands`（批次 B），其余 8 个仍是
+   「解析传输 → 统一 501 ``not_implemented``」的占位（批次 A）。用 501 而不是 404
+   是刻意的：404 说的是「这个路由不存在」，501 说的是「路由在、动作未落地」，
+   客户端据此区分「升级服务端」与「URL 写错了」。🔴 **本层一条 SQL 都没有**：
+   写库全部发生在命令服务的 ``BEGIN IMMEDIATE`` 事务里。
 
 刻意不依赖任何 web 框架：传输层（``server.py``）用标准库，``import shepherd.cli``
 不会连带引入 web 依赖。响应对象是纯数据（``Response``），因此契约测试可以绕开
@@ -32,7 +32,9 @@ from urllib.parse import parse_qs, urlsplit
 from shepherd.api import audit as audit_sink
 from shepherd.api import auth, db as db_access, errors, reads, status_semantics
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import commands as flow_commands
 from shepherd.flow import pagination
+from shepherd.flow import subjects as flow_subjects
 
 SERVICE_NAME = "shepherd-api"
 SERVICE_VERSION = "1.0.0"
@@ -110,13 +112,18 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/stories/{storyId}/events", "story_events"),
 )
 
-#: 写侧骨架（批次 A）：路由**在**、业务**不在**。
-#: 命中后：鉴权 → 传输解析（Content-Type / JSON body / Idempotency-Key / If-Match）
-#: → 统一 501 ``not_implemented``。下一批把 handler 逐个接到 ``flow/commands.py``。
-_WRITE_ROUTES: tuple[RouteSpec, ...] = (
+#: 写侧**已接业务**的路由（批次 B）：claims 三个操作。
+#: 命中后：鉴权 → 传输解析 → ``flow/commands.py``（事务与 SQL 全在那边）。
+_IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/claims", "claim_task", body_required=True),
     RouteSpec("DELETE", "/v1/claims/{claimId}", "release_claim", body_required=True),
     RouteSpec("POST", "/v1/claims/{claimId}/runs", "start_run", body_required=True),
+)
+
+#: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
+#: 命中后：鉴权 → 传输解析（Content-Type / JSON body / Idempotency-Key / If-Match）
+#: → 统一 501 ``not_implemented``。
+_PENDING_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/runs/{runId}/heartbeat", "run_heartbeat", body_required=True),
     RouteSpec("POST", "/v1/runs/{runId}/block", "run_block", body_required=True),
     RouteSpec("POST", "/v1/runs/{runId}/stop-request", "run_stop_request"),
@@ -131,23 +138,27 @@ _WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
 )
 
-#: 契约里有、实现里还没有的最后一个操作：幂等结果查询。
+#: 全部写路由（已实现 + 占位）——路由匹配只认这一张表。
+_WRITE_ROUTES: tuple[RouteSpec, ...] = _IMPLEMENTED_WRITE_ROUTES + _PENDING_WRITE_ROUTES
+
+#: 契约里有、实现里还没有的那个读操作：幂等结果查询。
 #: 它读的正是写侧落的那本幂等账（``Idempotency-Key`` 表），所以与写侧同批落地 ——
-#: 计数上它是「12 个未实现操作」里的第 12 个（11 个写 + 这 1 个读）。
+#: 批次 A 的「12 个未实现」里它是第 12 个（11 个写 + 这 1 个读）；批次 B 落掉
+#: 3 个 claims 操作后，未实现清单剩 9 个（8 个写 + 这 1 个读）。
 _PENDING_READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/operations/{key}", "idempotency_result"),
 )
 
-#: 全部已进路由表的操作（读侧实现 + 写侧占位）。
+#: 全部已进路由表的操作（读侧实现 + 写侧：已实现 / 占位）。
 _ROUTES: tuple[RouteSpec, ...] = _READ_ROUTES + _WRITE_ROUTES + _PENDING_READ_ROUTES
 
 
 @dataclass(frozen=True)
 class WriteRequest:
-    """一次写请求的**传输层入参**（本批只解析、不消费）。
+    """一次写请求的**传输层入参**。
 
-    下一批的 handler 从这里取 ``body`` / ``idempotency_key`` /
-    ``expected_revision``；今天它们只是「备好的刹车」，没有任何副作用。
+    批次 A 只解析、不消费；批次 B 起，已接上命令服务的 handler 从这里取
+    ``body`` / ``path_params`` / ``idempotency_key`` / ``expected_revision``。
     """
 
     operation: str
@@ -256,7 +267,7 @@ class ApiApp:
             if write is None:
                 # 路径在表里、方法不对 ⇒ 405；连路径都不认识 ⇒ 404（不泄露存在性）。
                 raise _unrouted(method, path)
-            return self._pending_operations(method, path, headers, body, request_id)
+            return self._write_operation(write[0], path, headers, body, request_id)
 
         spec, params = read
         if spec.public:
@@ -288,32 +299,38 @@ class ApiApp:
         finally:
             db_access.close_quietly(conn)
 
-    def _pending_operations(
+    def _write_operation(
         self,
-        method: str,
+        spec: RouteSpec,
         path: str,
         headers: Mapping[str, str] | None,
         body: bytes | None,
         request_id: str,
     ) -> Response:
-        """已进路由表、尚未落地的操作：鉴权 → 传输解析 → **501**。
+        """已进路由表的写操作：鉴权 → 传输解析 → 命令服务（未接上的走 501）。
 
         🔴 顺序是判据：**鉴权先于一切**（没配 agent_keys 时 ``/v1/*`` 仍 401，
-        写路由不得成为绕过口），传输校验（415/400）先于 501 —— 这样下一批接业务
-        时「请求形状对不对」这一层已经被证明过了。
+        写路由不得成为绕过口），传输校验（415/400）先于业务 —— 形状不对的请求
+        根本不该进命令服务。
 
-        🔴 本层**不写库**：连接只用于鉴权且以 ``mode=ro`` 打开。真正写库的批次
-        从 ``flow/commands.py`` 拿可写连接，HTTP 层永远没有一条 SQL。
+        🔴 本层**没有一条 SQL**：这里的连接只用于解析凭据，且以 ``mode=ro`` 打开；
+        写库发生在 :mod:`shepherd.flow.commands` 的 ``BEGIN IMMEDIATE`` 事务里。
         """
         conn, _readonly = db_access.connect_readonly(self.config.resolved_db_path())
         if conn is None:
             raise errors.internal_error("flow_db_unavailable")
         try:
-            self._authenticate(conn, headers)
-            request = build_write_request(method, path, headers, body, request_id=request_id)
+            who = self._authenticate(conn, headers)
+            request = build_write_request(
+                spec.method, path, headers, body, request_id=request_id
+            )
         finally:
             db_access.close_quietly(conn)
-        raise errors.not_implemented(request.route, operation=request.operation)
+        handler = _WRITE_HANDLERS.get(request.operation)
+        if handler is None:
+            # 批次 A 的占位：路由在、动作未落地（501，不是 404）
+            raise errors.not_implemented(request.route, operation=request.operation)
+        return handler(self, request, _credential_of(who))
 
     def _authenticate(
         self,
@@ -453,6 +470,62 @@ class ApiApp:
         limit = pagination.clamp_limit(_single(query, "limit") or pagination.LIMIT_DEFAULT)
         payload = reads.story_events(conn, ident, after=_single(query, "after") or 0, limit=limit)
         return _json(200, payload)
+
+    # ── 写操作（批次 B：claims 三件）──────────────────────────────────────
+
+    def _claim_task(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/tasks/{taskId}/claims`` —— 原子领取（201 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.claim(
+            credential,
+            task_id=request.path_params.get("taskId", ""),
+            lease_seconds=_lease_seconds(body),
+            device_label=_optional_text(body, "device_label"),
+            # 不传 If-Match ⇒ 不校验版本（``None``），不能默认当 rev=0
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _CLAIM_FIELDS)
+
+    def _release_claim(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``DELETE /v1/claims/{claimId}`` —— 释放 / 撤回（200 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.release_claim(
+            credential,
+            claim_id=request.path_params.get("claimId", ""),
+            reason=_release_reason(body),
+            # 契约的 release body 只声明了 reason/note；``fence`` 是本批加的**可选**
+            # 栅栏（不传就不校验），用来让「不是本次领取」的释放拿到 409。
+            fence=_optional_int(body, "fence"),
+            note=_optional_text(body, "note"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _CLAIM_RELEASE_FIELDS)
+
+    def _start_run(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/claims/{claimId}/runs`` —— 登记一次执行（201 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.start_run(
+            credential,
+            claim_id=request.path_params.get("claimId", ""),
+            fence=_require_int(body, "fence"),
+            branch=_require_text(body, "branch"),
+            device_label=_optional_text(body, "device_label"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _RUN_FIELDS)
 
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
 
@@ -649,7 +722,12 @@ def _require_json_object(body: bytes) -> dict[str, Any]:
 
 
 def _expected_revision(if_match: str) -> int | None:
-    """``If-Match: "rev=7"`` ⇒ ``7``。解析不出就给 ``None``（本批**不消费**，不打回）。"""
+    """``If-Match: "rev=7"`` ⇒ ``7``。解析不出就给 ``None`` ⇒ **不做版本校验**。
+
+    「形状不合约」的 ``If-Match`` 不退化成「当作 rev=0」：那会把「没看懂」变成
+    「你过期了」，客户端会去重读而不是改请求。``None`` 在这里的语义是「客户端
+    没有表达版本意图」。
+    """
     found = _IF_MATCH_REV.match((if_match or "").strip())
     return int(found.group("rev")) if found else None
 
@@ -662,7 +740,7 @@ def build_write_request(
     *,
     request_id: str = "",
 ) -> WriteRequest:
-    """把一次写请求的**传输层形状**解析成入参对象（本批只解析、不消费）。
+    """把一次写请求的**传输层形状**解析成入参对象。
 
     三条判据：
 
@@ -670,8 +748,8 @@ def build_write_request(
     - 请求体必须是 JSON 对象，语法/形状不对 ⇒ **400**；
     - 契约声明 ``requestBody.required`` 而请求体为空 ⇒ **400** ``missing_body``。
 
-    ``Idempotency-Key`` / ``If-Match`` 一律照收（后者转成 ``expected_revision``），
-    **不在本批校验**：幂等与版本语义属于写侧业务批次，先让它们有个稳定的落点。
+    ``Idempotency-Key`` / ``If-Match`` 照收（后者转成 ``expected_revision``）；
+    幂等与版本**语义**由命令服务落实，这里只负责把值原样搬过去。
     """
     matched = _match(_WRITE_ROUTES + _PENDING_READ_ROUTES, method, path)
     if matched is None:
@@ -701,6 +779,190 @@ def build_write_request(
         expected_revision=_expected_revision(if_match),
         request_id=request_id,
     )
+
+
+# ── 写操作：入参校验 / 响应投影 / 命令结果翻译 ──────────────────────────
+
+#: 契约 ``components.schemas.Claim`` 的字段。响应**只投影这些** —— 多一个字段就是
+#: 一份「实现自己的形状」，按 schema 解析的客户端迟早对不上。
+_CLAIM_FIELDS: tuple[str, ...] = (
+    "claim_id",
+    "task_id",
+    "fence",
+    "lease_expires_at_ms",
+    "state",
+    "run_token",
+)
+#: ``DELETE /v1/claims/{claimId}`` 的回执（契约只写了 ``200: ok``，没有 schema）。
+_CLAIM_RELEASE_FIELDS: tuple[str, ...] = ("claim_id", "task_id", "reason", "state")
+#: 契约 ``components.schemas.Run`` 的字段。
+_RUN_FIELDS: tuple[str, ...] = (
+    "run_id",
+    "task_id",
+    "claim_id",
+    "fence",
+    "branch",
+    "state",
+    "started_at_ms",
+    "heartbeat_at_ms",
+    "stop_confirmed_at_ms",
+)
+
+#: 契约 ``lease_seconds`` 的边界（命令层还有一道，两道都要）。
+LEASE_SECONDS_MIN = 60
+LEASE_SECONDS_MAX = 3600
+#: 契约 ``Release.reason`` 的枚举（命令层还有一道）。
+RELEASE_REASONS: tuple[str, ...] = ("released", "revoked", "expired", "reassigned")
+
+_MISSING = object()
+
+
+def _require_int(body: Mapping[str, Any], name: str) -> int:
+    """必填整数（``bool`` 不算整数：``true`` 不是 1）。缺失/类型错 ⇒ 400。"""
+    value = body.get(name, _MISSING)
+    if value is _MISSING:
+        raise errors.invalid_argument(f"{name}_required", field=name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise errors.invalid_argument(f"{name}_not_integer", field=name)
+    return value
+
+
+def _optional_int(body: Mapping[str, Any], name: str) -> int | None:
+    value = body.get(name, None)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise errors.invalid_argument(f"{name}_not_integer", field=name)
+    return value
+
+
+def _optional_text(body: Mapping[str, Any], name: str) -> str:
+    value = body.get(name, "")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise errors.invalid_argument(f"{name}_not_string", field=name)
+    return value
+
+
+def _require_text(body: Mapping[str, Any], name: str) -> str:
+    value = _optional_text(body, name).strip()
+    if not value:
+        raise errors.invalid_argument(f"{name}_required", field=name)
+    return value
+
+
+def _lease_seconds(body: Mapping[str, Any]) -> int:
+    """``lease_seconds`` 缺失或越界 ⇒ 400（契约 ``minimum: 60 / maximum: 3600``）。"""
+    lease = _require_int(body, "lease_seconds")
+    if not LEASE_SECONDS_MIN <= lease <= LEASE_SECONDS_MAX:
+        raise errors.invalid_argument(
+            "lease_seconds_out_of_range",
+            minimum=LEASE_SECONDS_MIN,
+            maximum=LEASE_SECONDS_MAX,
+        )
+    return lease
+
+
+def _release_reason(body: Mapping[str, Any]) -> str:
+    reason = body.get("reason", _MISSING)
+    if reason is _MISSING:
+        raise errors.invalid_argument("reason_required", field="reason")
+    if not isinstance(reason, str) or reason not in RELEASE_REASONS:
+        raise errors.invalid_argument("reason_not_allowed", allowed=list(RELEASE_REASONS))
+    return reason
+
+
+#: 命令层冲突码 → 信封（客户端按 code 分支；状态码取命令给的那个）。
+_CONFLICT_CODES: frozenset[str] = frozenset(
+    {
+        errors.CODE_ALREADY_CLAIMED,
+        errors.CODE_NO_ACTIVE_CLAIM,
+        errors.CODE_STALE_FENCE,
+        errors.CODE_LEASE_EXPIRED,
+        errors.CODE_DEPENDENCY_UNMET,
+        errors.CODE_VERSION_CONFLICT,
+        errors.CODE_IDEMPOTENCY_MISMATCH,
+        errors.CODE_IDEMPOTENCY_IN_PROGRESS,
+    }
+)
+
+_SUBJECT_FORBIDDEN_CODES: frozenset[str] = frozenset(
+    {
+        flow_subjects.CODE_FORBIDDEN_PROJECT,
+        flow_subjects.CODE_FORBIDDEN_ROLE,
+        errors.CODE_PROJECT_NOT_FOUND,
+    }
+)
+
+
+def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
+    """认证结果 ⇒ 命令服务要的凭据对象（已验签，**不重算哈希**）。"""
+    return flow_subjects.Credential(
+        uid=who.uid,
+        key_label=who.key_label,
+        device_label=who.device_label,
+        authz_epoch=who.authz_epoch,
+        verified=True,
+    )
+
+
+def _command_response(
+    result: flow_commands.CommandResult,
+    fields: tuple[str, ...],
+) -> Response:
+    """命令结果 ⇒ 响应：成功按契约 schema **投影**，失败翻成错误信封。"""
+    if result.ok:
+        payload = {name: result.data[name] for name in fields if name in result.data}
+        return _json(int(result.http_status or 200), payload)
+    raise _command_error(result)
+
+
+def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
+    """命令失败 ⇒ :class:`errors.ApiError`（**一处**映射，调用点不各自翻译）。
+
+    ``message`` 不进信封：命令层的 message 面向运维（可能带 uid），而契约规定
+    message 面向人、identity 不进 message。机器可读的事实全部走 ``details``。
+    """
+    code = str(result.code or "")
+    data = dict(result.data or {})
+    details = {key: value for key, value in data.items() if key != "message"}
+
+    if code in _SUBJECT_FORBIDDEN_CODES:
+        # 与读侧同一口径：项目不可见与不存在**逐字相同**（404），真实原因进审计
+        return errors.project_hidden(
+            code, level=str(data.get("failed_level") or "project_authorized")
+        )
+    if code in (
+        flow_subjects.CODE_UNAUTHORIZED,
+        flow_subjects.CODE_TOKEN_EXPIRED,
+        flow_subjects.CODE_ACCOUNT_DISABLED,
+    ):
+        return errors.from_subject_code(code, level="authenticated")
+    if code == flow_commands.CODE_TASK_NOT_FOUND:
+        return errors.ApiError(code=errors.CODE_TASK_NOT_FOUND, http_status=404)
+    if code == flow_subjects.CODE_NOT_TASK_RESPONSIBLE:
+        return errors.ApiError(code=code, http_status=403, details=details)
+    if code == flow_commands.CODE_INVALID_ARGUMENT:
+        return errors.ApiError(
+            code=errors.CODE_INVALID_ARGUMENT, http_status=400, details=details
+        )
+    if code in _CONFLICT_CODES:
+        return errors.ApiError(
+            code=code, http_status=int(result.http_status or 409), details=details
+        )
+    if code == flow_commands.CODE_INTERNAL_ERROR:
+        return errors.internal_error(str(data.get("message") or ""))
+    # 未登记的码不猜：500 + 点名，宁可显眼也别拿别的码蒙混（客户端会走错分支）
+    return errors.internal_error(f"unmapped_command_code:{code or 'empty'}")
+
+
+#: 已接上命令服务的 handler（**唯一**注册点：路由表里的 handler 名 → 方法）。
+_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
+    "claim_task": ApiApp._claim_task,
+    "release_claim": ApiApp._release_claim,
+    "start_run": ApiApp._start_run,
+}
 
 
 #: 契约真源在仓储里的相对位置（安装后也可用 ``SHEPHERD_API_CONTRACT_PATH`` 覆盖）。
@@ -734,18 +996,23 @@ def contract_operations(path: str | Path | None = None) -> frozenset[str]:
 
 
 def served_operations() -> frozenset[str]:
-    """**真正实现**了的操作。写侧目前只有 501 占位，不算实现。"""
-    return frozenset(spec.key for spec in _READ_ROUTES)
+    """**真正实现**了的操作：读侧 + 已接上命令服务的写侧（批次 B 之后是 10/19）。"""
+    return frozenset(spec.key for spec in _READ_ROUTES + _IMPLEMENTED_WRITE_ROUTES)
+
+
+def implemented_write_operations() -> frozenset[str]:
+    """已接上 ``flow/commands.py`` 的写操作（**不是**路由表里全部写操作）。"""
+    return frozenset(spec.key for spec in _IMPLEMENTED_WRITE_ROUTES)
 
 
 def routed_operations() -> frozenset[str]:
-    """路由表里**有处理器**的全部操作（读侧实现 + 写侧 501 占位）。"""
+    """路由表里**有处理器**的全部操作（读侧实现 + 写侧：已实现 / 501 占位）。"""
     return frozenset(spec.key for spec in _ROUTES)
 
 
 def pending_operations() -> frozenset[str]:
-    """契约里已声明、实现里尚未落地的操作。"""
-    return frozenset(spec.key for spec in _WRITE_ROUTES + _PENDING_READ_ROUTES)
+    """契约里已声明、实现里尚未落地的操作（写侧占位 + 幂等结果查询）。"""
+    return frozenset(spec.key for spec in _PENDING_WRITE_ROUTES + _PENDING_READ_ROUTES)
 
 
 def contract_coverage(path: str | Path | None = None) -> dict[str, Any]:
@@ -781,6 +1048,9 @@ __all__ = [
     "CONTRACT_RELPATH",
     "Config",
     "FORBIDDEN_PARAMS",
+    "LEASE_SECONDS_MAX",
+    "LEASE_SECONDS_MIN",
+    "RELEASE_REASONS",
     "Response",
     "RouteSpec",
     "SERVICE_NAME",
@@ -790,6 +1060,7 @@ __all__ = [
     "contract_coverage",
     "contract_operations",
     "contract_path",
+    "implemented_write_operations",
     "pending_operations",
     "routed_operations",
     "served_operations",

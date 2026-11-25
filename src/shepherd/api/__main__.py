@@ -1,4 +1,4 @@
-"""``python -m shepherd.api`` —— 启动只读接口服务。
+"""``python -m shepherd.api`` —— 启动接口服务（读侧 + claims 三个写操作）。
 
 两种用法：
 
@@ -13,7 +13,9 @@
 - ``SHEPHERD_CURSOR_HMAC_KEY``（不配则退化为进程内临时密钥 ⇒ 重启后旧游标作废）
 - ``SHEPHERD_API_AUDIT_DB``（拒绝审计库路径）
 
-日志只写 stderr；本进程**不写** flow.db（连接以 ``mode=ro`` 打开）。
+日志只写 stderr。**读请求不写库**（连接以 ``mode=ro`` 打开）；写请求（批次 B 起的
+claims 三个操作）由 :mod:`shepherd.flow.commands` 在自开的 ``BEGIN IMMEDIATE``
+事务里落库 —— 起服务前仍需 :func:`_readiness` 证明库可读、迁移已应用。
 """
 
 from __future__ import annotations

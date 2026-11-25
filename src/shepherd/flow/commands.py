@@ -16,10 +16,11 @@
 ## 七条业务命令
 
 ``create_story`` / ``dispatch`` / ``claim`` / ``submit_delivery`` / ``accept`` /
-``complete`` / ``archive``。另加两条**契约要求**的辅助入口（不是第 8/9 条业务命令）：
+``complete`` / ``archive``。另加契约要求、但不是第 8/9 条业务命令的入口：
 
 - ``release_claim`` —— ``DELETE /v1/claims/{claimId}``（释放 / 撤回）
 - ``revoke_claims`` —— 撤权配套（账号停用后在途领取一律标 ``revoked``）
+- ``start_run`` —— ``POST /v1/claims/{claimId}/runs``（登记一次执行；只写 ``runs``）
 
 ## 三条不可让步的纪律
 
@@ -94,6 +95,7 @@ _IDEM_PATH = {
     "complete": "flow.commands.complete",
     "archive": "flow.commands.archive",
     "release_claim": "flow.commands.release_claim",
+    "start_run": "flow.commands.start_run",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -106,6 +108,7 @@ _REQUIRED_TABLES = {
     "complete": ("project_members", "domain_events"),
     "archive": ("project_members", "domain_events"),
     "release_claim": ("project_members", "task_claims", "domain_events"),
+    "start_run": ("project_members", "task_claims", "runs", "domain_events"),
 }
 
 #: 交付物至少要有一种可复核的内容哈希（设计 §8.1）
@@ -849,6 +852,172 @@ def claim(
                     "revision": current + 1,
                 },
                 revision=current + 1,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ③b start_run（登记一次执行 —— 只写 runs）
+# ══════════════════════════════════════════════════════════════════════════
+
+def start_run(
+    credential: subjects.Credential | None,
+    *,
+    claim_id: str,
+    fence: int,
+    branch: str,
+    device_label: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """登记一次执行（``POST /v1/claims/{claimId}/runs``）。
+
+    三道闸门，**顺序即判据**：
+
+    1. claim 存在且仍是 ``active`` —— 否则 ``no_active_claim``；租约已过期先把它
+       落成 ``expired``（顺带解锁任务）再回 ``lease_expired``
+    2. ``fence`` 等于这条 claim 的 fence —— 旧 fence 一律 ``stale_fence``
+    3. 领取人就是当前主体 —— 否则 ``not_task_responsible``
+
+    🔴 **只写 ``runs`` 一张表**：任务状态与 ``revision`` 归 claim / release 管。
+    Run 的生命周期只落 ``run.*`` 事件，不回写 ``flow_tasks`` —— 同一个事实若有两个
+    写入口，事务边界就摊薄了（设计 §3.2「唯一写入口」）。
+
+    时间一律服务端 ``now_ms``：``started_at_ms == heartbeat_at_ms == now``，
+    客户端时间不参与任何判定（设计 §7.1）。
+    """
+    claim_s = str(claim_id or "").strip()
+    branch_s = str(branch or "").strip()
+    if not claim_s:
+        return _fail(CODE_INVALID_ARGUMENT, "claim_id 必填")
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch 必填")
+    try:
+        fence_i = int(fence)
+    except (TypeError, ValueError):
+        return _fail(CODE_INVALID_ARGUMENT, "fence 必须是整数")
+
+    now = _now(now_ms)
+    label = str(device_label or "")
+    body = {
+        "claim_id": claim_s,
+        "fence": fence_i,
+        "branch": branch_s,
+        "device_label": label,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "start_run")
+            if broken is not None:
+                return broken
+            claim_row = conn.execute(
+                "SELECT claim_id, task_id, uid, fence, state, lease_expires_at_ms "
+                "FROM task_claims WHERE claim_id = ?",
+                (claim_s,),
+            ).fetchone()
+            if claim_row is None:
+                return _fail(CODE_NO_ACTIVE_CLAIM, f"claim={claim_s} 不存在")
+            task_s = str(claim_row["task_id"] or "")
+            task = _read_task(conn, task_s)
+            project = subjects.project_of_story(
+                conn, str(task["story_id"] or "") if task is not None else ""
+            )
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:claim"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "start_run", body, idempotency_key)
+            if early is not None:
+                return early
+
+            state = str(claim_row["state"] or "")
+            if state != "active":
+                return _fail(
+                    CODE_NO_ACTIVE_CLAIM, f"claim={claim_s} 已不是 active（state={state}）"
+                )
+            if int(claim_row["lease_expires_at_ms"] or 0) <= now:
+                # 过期就先落终态：否则这条 claim 一直「看起来 active」，
+                # 下一个接单者只能靠 _expire_claims 顺带清理。
+                _expire_claims(conn, task_s, now=now, subject=subject, project=project)
+                return _fail(CODE_LEASE_EXPIRED, "租约已过期，不能开始新的 Run")
+            # 🔴 fence 先于归属：旧租约的写必须是 409 stale_fence（设计 §7.4），
+            #    先报 403 会让客户端以为换个账号就行。
+            if fence_i != int(claim_row["fence"] or 0):
+                return _fail(
+                    CODE_STALE_FENCE,
+                    f"fence {fence_i} 不是当前租约（当前 {claim_row['fence']}）",
+                    current_fence=int(claim_row["fence"] or 0),
+                    holder_uid=str(claim_row["uid"] or ""),
+                )
+            if str(claim_row["uid"] or "") != subject.uid:
+                return _fail(
+                    subjects.CODE_NOT_TASK_RESPONSIBLE,
+                    f"有效领取属于 {claim_row['uid']}（fence={claim_row['fence']}）",
+                    holder_uid=str(claim_row["uid"] or ""),
+                    fence=int(claim_row["fence"] or 0),
+                )
+
+            run_id = f"run-{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                "INSERT INTO runs "
+                "(run_id, task_id, claim_id, fence, uid, agent_id, device_label, branch,"
+                " state, started_at_ms, heartbeat_at_ms, stop_requested_at_ms,"
+                " stop_confirmed_at_ms, ended_at_ms, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL, NULL, NULL, '')",
+                (
+                    run_id,
+                    task_s,
+                    claim_s,
+                    fence_i,
+                    subject.uid,
+                    subject.handle or subject.kind,
+                    label,
+                    branch_s,
+                    now,
+                    now,
+                ),
+            )
+            _emit(
+                conn,
+                "run.started",
+                "run",
+                run_id,
+                subject=subject,
+                project_id=project,
+                fence=fence_i,
+                payload={
+                    "task_id": task_s,
+                    "claim_id": claim_s,
+                    "branch": branch_s,
+                    "device_label": label,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "run_id": run_id,
+                    "task_id": task_s,
+                    "claim_id": claim_s,
+                    "fence": fence_i,
+                    "branch": branch_s,
+                    "state": "running",
+                    "started_at_ms": now,
+                    "heartbeat_at_ms": now,
+                    "stop_confirmed_at_ms": None,
+                },
             )
             _idem_finish(conn, credential, key, result)
             return result
@@ -1786,5 +1955,6 @@ __all__ = [
     "http_status_for",
     "release_claim",
     "revoke_claims",
+    "start_run",
     "submit_delivery",
 ]

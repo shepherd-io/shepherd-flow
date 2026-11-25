@@ -535,3 +535,142 @@ def test_missing_migration_is_explicit(tmp_path, monkeypatch):
     assert result.ok is False
     assert result.code == commands.CODE_INTERNAL_ERROR
     assert "023" in result.data["message"]
+
+
+# ── start_run：登记一次执行（只写 runs）────────────────────────────────
+
+
+def test_start_run_registers_a_running_row_and_emits_event(world):
+    story_id = world.story("开跑")
+    task_id = world.task(story_id)
+    t0 = 1_900_000_000_000
+    claimed = world.claim("agent-a", task_id, now_ms=t0)
+    assert claimed.ok, claimed.to_dict()
+    fence = claimed.data["fence"]
+
+    started = commands.start_run(
+        world.cred["agent-a"],
+        claim_id=claimed.data["claim_id"],
+        fence=fence,
+        branch="task/x/r-run-1",
+        device_label="box-a",
+        now_ms=t0 + 1_000,
+    )
+
+    assert started.ok, started.to_dict()
+    assert started.http_status == 201
+    row = world.one("SELECT * FROM runs WHERE run_id = ?", (started.data["run_id"],))
+    assert row["task_id"] == task_id
+    assert row["claim_id"] == claimed.data["claim_id"]
+    assert row["fence"] == fence
+    assert row["uid"] == "agent-a"
+    assert row["branch"] == "task/x/r-run-1"
+    assert row["device_label"] == "box-a"
+    assert row["state"] == "running"
+    # 服务端时间：开跑即打一次心跳，两者相等
+    assert row["started_at_ms"] == row["heartbeat_at_ms"] == t0 + 1_000
+    assert row["stop_confirmed_at_ms"] is None
+    assert row["ended_at_ms"] is None
+
+    actions = [event.action for event in events.list_after(0, conn=world.conn)]
+    assert actions[-1] == "run.started"
+    # 只写 runs：任务状态与 revision 归 claim 管，开跑不动它
+    task_row = world.one("SELECT status, revision FROM flow_tasks WHERE id = ?", (task_id,))
+    assert task_row["status"] == "in_progress"
+    assert task_row["revision"] == 1
+
+
+def test_start_run_with_stale_fence_writes_nothing(world):
+    story_id = world.story("开跑旧 fence")
+    task_id = world.task(story_id)
+    first = world.claim("agent-a", task_id)
+    assert first.ok
+
+    stale = commands.start_run(
+        world.cred["agent-a"],
+        claim_id=first.data["claim_id"],
+        fence=int(first.data["fence"]) + 1,
+        branch="task/x/r-run-1",
+    )
+    assert stale.ok is False
+    assert stale.code == commands.CODE_STALE_FENCE
+    assert stale.http_status == 409
+    assert world.count("SELECT COUNT(*) FROM runs") == 0
+
+
+def test_start_run_after_lease_expiry_is_lease_expired(world):
+    story_id = world.story("开跑过期")
+    task_id = world.task(story_id)
+    t0 = 1_900_000_000_000
+    claimed = world.claim("agent-a", task_id, now_ms=t0)
+
+    late = commands.start_run(
+        world.cred["agent-a"],
+        claim_id=claimed.data["claim_id"],
+        fence=claimed.data["fence"],
+        branch="task/x/r-run-1",
+        now_ms=t0 + 121_000,
+    )
+    assert late.ok is False
+    assert late.code == commands.CODE_LEASE_EXPIRED
+    assert late.http_status == 409
+    assert world.count("SELECT COUNT(*) FROM runs") == 0
+    assert world.one(
+        "SELECT state FROM task_claims WHERE claim_id = ?", (claimed.data["claim_id"],)
+    )["state"] == "expired"
+
+
+def test_start_run_after_release_is_no_active_claim(world):
+    story_id = world.story("开跑无领取")
+    task_id = world.task(story_id)
+    claimed = world.claim("agent-a", task_id)
+    assert commands.release_claim(
+        world.cred["agent-a"], claim_id=claimed.data["claim_id"], reason="released"
+    ).ok
+
+    result = commands.start_run(
+        world.cred["agent-a"],
+        claim_id=claimed.data["claim_id"],
+        fence=claimed.data["fence"],
+        branch="task/x/r-run-1",
+    )
+    assert result.code == commands.CODE_NO_ACTIVE_CLAIM
+    assert result.http_status == 409
+    assert world.count("SELECT COUNT(*) FROM runs") == 0
+
+
+def test_start_run_is_idempotent_on_the_same_key(world):
+    story_id = world.story("开跑幂等")
+    task_id = world.task(story_id)
+    claimed = world.claim("agent-a", task_id)
+    kwargs = {
+        "claim_id": claimed.data["claim_id"],
+        "fence": claimed.data["fence"],
+        "branch": "task/x/r-run-1",
+        "idempotency_key": "idem-run-fixed",
+    }
+    first = commands.start_run(world.cred["agent-a"], **kwargs)
+    assert first.ok and first.replayed is False
+
+    replay = commands.start_run(world.cred["agent-a"], **kwargs)
+    assert replay.ok is True
+    assert replay.replayed is True
+    assert replay.data["run_id"] == first.data["run_id"]
+    assert world.count("SELECT COUNT(*) FROM runs") == 1
+
+
+def test_start_run_by_another_subject_is_denied(world):
+    story_id = world.story("开跑越权")
+    task_id = world.task(story_id)
+    claimed = world.claim("agent-a", task_id)
+
+    denied = commands.start_run(
+        world.cred["agent-b"],
+        claim_id=claimed.data["claim_id"],
+        fence=claimed.data["fence"],
+        branch="task/x/r-run-1",
+    )
+    assert denied.ok is False
+    assert denied.code == subjects.CODE_NOT_TASK_RESPONSIBLE
+    assert denied.http_status == 403
+    assert world.count("SELECT COUNT(*) FROM runs") == 0
