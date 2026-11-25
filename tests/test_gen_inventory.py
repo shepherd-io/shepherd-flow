@@ -30,6 +30,7 @@ from shepherd.paths import get_framework_root
 
 SRC_DIR = Path(get_framework_root()) / "src" / "shepherd"
 MIGRATIONS_DIR = SRC_DIR / "migrations"
+RUNTIME_MIGRATIONS_DIR = SRC_DIR / "migrations-runtime"
 
 
 def migration_files() -> list[str]:
@@ -42,6 +43,21 @@ def migration_files() -> list[str]:
     return sorted(p.name for p in MIGRATIONS_DIR.glob("*.sql"))
 
 
+def runtime_migration_files() -> list[str]:
+    """运行时库（``runtime.db``）专属迁移清单 —— 同样从磁盘现算。"""
+    return sorted(p.name for p in RUNTIME_MIGRATIONS_DIR.glob("*.sql"))
+
+
+def section(text: str, heading_prefix: str) -> str:
+    """截出某个 ``## `` 小节正文（到下一个 ``## `` 为止）；缺节 ⇒ 空串。"""
+    start = text.find(heading_prefix)
+    if start < 0:
+        return ""
+    rest = text[start + len(heading_prefix):]
+    nxt = rest.find("\n## ")
+    return rest if nxt < 0 else rest[:nxt]
+
+
 # ── 真实源码生成 · Real source tree ──────────────────────────────────
 
 class TestRealTree:
@@ -49,13 +65,22 @@ class TestRealTree:
         out = tmp_path / "framework-inventory.md"
         result = generate_inventory(src_dir=SRC_DIR, output_path=out)
         assert out.is_file()
-        assert result.module_count == 20          # 模块目录（含 migrations + plugins + api）
+        # 模块数是**派生物**（每加一个模块目录就 +1）：钉下界 + 钉「该数到的目录都数到了」，
+        # 不写死数字（写死等于让合法的新模块变成下一位作者的回归）
+        assert result.module_count >= 20
+        counted = {m["name"] for m in collect_modules(SRC_DIR)}
+        assert {"migrations", "migrations-runtime", "gateway", "approval"} <= counted
         assert result.tool_count >= 20            # 工具 defs
         assert result.skill_count >= 30           # SKILL.md
         # 迁移数从 src/shepherd/migrations/*.sql 现算（不含硬编码）
         expected_migrations = migration_files()
         assert expected_migrations                 # 目录不该突然变空 ⇒ 防止断言恒真
         assert result.migration_count == len(expected_migrations)
+        # 运行时迁移单独计数（同样现算；两条迁移搬到 migrations-runtime 后这里必须非空）
+        expected_runtime = runtime_migration_files()
+        assert expected_runtime                    # 防止「目录被删空 ⇒ 断言恒真」
+        assert result.runtime_migration_count == len(expected_runtime)
+        assert "migrations-runtime" in {m["name"] for m in result.modules}
         assert result.lines > 100
 
     def test_header_has_freshness_marker(self, tmp_path):
@@ -73,11 +98,12 @@ class TestRealTree:
 
     def test_content_has_modules_tools_skills(self, tmp_path):
         out = tmp_path / "framework-inventory.md"
-        generate_inventory(src_dir=SRC_DIR, output_path=out)
+        result = generate_inventory(src_dir=SRC_DIR, output_path=out)
         text = out.read_text(encoding="utf-8")
-        # 模块
-        assert "## 模块 · Modules（20）" in text
+        # 模块（计数随磁盘现算，不写死数字）
+        assert f"## 模块 · Modules（{result.module_count}）" in text
         assert "### gateway" in text
+        assert "### migrations-runtime" in text   # 载体专属迁移目录也是一个模块目录
         # 工具
         assert "## 工具 · Tools" in text
         assert "### search_files" in text
@@ -96,7 +122,39 @@ class TestRealTree:
         missing = [name for name in migrations if name not in text]
         assert missing == [], f"迁移清单漏列：{missing}"
 
-    def test_compact_summary_lists_module_duties(self):
+    def test_migration_sections_are_split_by_carrier(self, tmp_path):
+        """迁移小节按载体分开列：默认目录（memory/flow）与 runtime 专属各一节。
+
+        不变量（不是快照）：
+        - 两节的标题计数各自等于磁盘上对应目录的 .sql 条数；
+        - 两节正文**互不串** —— 默认节里不出现 runtime 文件，runtime 节里不出现默认文件，
+          且两节合起来覆盖两个目录的全部文件（防止「挪走 = 从清单消失」）。
+        """
+        out = tmp_path / "framework-inventory.md"
+        generate_inventory(src_dir=SRC_DIR, output_path=out)
+        text = out.read_text(encoding="utf-8")
+
+        baseline_names = migration_files()
+        runtime_names = runtime_migration_files()
+
+        baseline_head = f"## 迁移 · Migrations（{len(baseline_names)}）"
+        runtime_head = f"## 运行时迁移 · Runtime Migrations（{len(runtime_names)}）"
+        baseline = section(text, baseline_head)
+        runtime = section(text, runtime_head)
+        assert baseline, f"缺基线迁移小节：{baseline_head}"
+        assert runtime, f"缺运行时迁移小节：{runtime_head}"
+
+        # 载体归属写在小节里（不是只靠目录名）
+        assert "memory.db" in baseline and "flow.db" in baseline
+        assert "runtime.db" in runtime
+
+        assert [n for n in baseline_names if n not in baseline] == []
+        assert [n for n in runtime_names if n not in runtime] == []
+        # 互不串：runtime 文件不得出现在默认节，反之亦然
+        assert [n for n in runtime_names if n in baseline] == []
+        assert [n for n in baseline_names if n in runtime] == []
+
+    def test_compact_summary_lists_module_duties(self, tmp_path):
         """compact 摘要：模块名 → 一行职责（供 coding-flow 注入，实时现算）。"""
         summary = build_compact_summary()
         assert summary.startswith("【代码地图")
@@ -104,7 +162,11 @@ class TestRealTree:
         assert "- gateway —" in summary          # 模块行
         assert "- approval —" in summary
         assert "- core —" in summary
-        assert "模块 20" in summary               # 计数
+        # 计数随磁盘现算：与同一次运行生成器数到的模块数一致（不写死数字）
+        counted = generate_inventory(
+            src_dir=SRC_DIR, output_path=tmp_path / "inventory.md"
+        ).module_count
+        assert f"模块 {counted}" in summary
         assert "framework-inventory.md" in summary  # 指针（完整清单）
 
 

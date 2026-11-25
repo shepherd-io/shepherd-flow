@@ -56,11 +56,13 @@ class InventoryResult:
     tool_count: int = 0
     skill_count: int = 0
     migration_count: int = 0
+    runtime_migration_count: int = 0
     lines: int = 0
     modules: list[dict] = field(default_factory=list)
     tools: list[dict] = field(default_factory=list)
     skills: list[dict] = field(default_factory=list)
     migrations: list[str] = field(default_factory=list)
+    runtime_migrations: list[str] = field(default_factory=list)
 
 
 # ── AST 工具函数 · AST helpers ────────────────────────────────────────
@@ -81,7 +83,9 @@ def _module_docstring_first_line(path: Path) -> str:
 def _dir_duty(dir_path: Path) -> str:
     """模块目录职责：__init__.py docstring 首行 → 目录同名 .py → 第一个有 docstring 的 .py。"""
     if dir_path.name == "migrations":
-        return "数据库迁移 · SQL migration scripts（schema 演进史）"
+        return "数据库迁移 · SQL migration scripts（schema 演进史；载体 memory.db / flow.db）"
+    if dir_path.name == "migrations-runtime":
+        return "运行时库迁移 · runtime.db only（载体专属，不参与 memory/flow 基线）"
     init_py = dir_path / "__init__.py"
     if init_py.is_file():
         line = _module_docstring_first_line(init_py)
@@ -307,10 +311,22 @@ def _render(result: InventoryResult) -> str:
             lines.append(f"- {skill['description']}")
         lines.append("")
 
-    # ── 迁移 ──
+    # ── 迁移（分载体列，不混成一个数字）──
     lines.append(f"## 迁移 · Migrations（{result.migration_count}）")
     lines.append("")
+    lines.append("> 载体 · Carrier: `memory.db` / `flow.db`（默认迁移目录 `src/shepherd/migrations/`）")
+    lines.append("")
     for name in result.migrations:
+        lines.append(f"- {name}")
+    lines.append("")
+    lines.append(f"## 运行时迁移 · Runtime Migrations（{result.runtime_migration_count}）")
+    lines.append("")
+    lines.append(
+        "> 载体 · Carrier: `runtime.db` 专属（`src/shepherd/migrations-runtime/`，"
+        "文件头 `-- carrier-db: runtime`；在其他已知载体库上整文件跳过）"
+    )
+    lines.append("")
+    for name in result.runtime_migrations:
         lines.append(f"- {name}")
     lines.append("")
     return "\n".join(lines)
@@ -339,6 +355,7 @@ def generate_inventory(
     tools = collect_tools(src_dir / "tools")
     skills = collect_skills(src_dir / "skills")
     migrations = collect_migrations(src_dir / "migrations")
+    runtime_migrations = collect_migrations(src_dir / "migrations-runtime")
 
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     result = InventoryResult(
@@ -352,6 +369,8 @@ def generate_inventory(
         tools=tools,
         skills=skills,
         migrations=migrations,
+        runtime_migrations=runtime_migrations,
+        runtime_migration_count=len(runtime_migrations),
     )
     content = _render(result)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -382,6 +401,7 @@ def build_compact_summary(src_dir: Optional[Path] = None, max_duty: int = 80) ->
         tools = collect_tools(src_dir / "tools")
         skills = collect_skills(src_dir / "skills")
         migrations = collect_migrations(src_dir / "migrations")
+        runtime_migrations = collect_migrations(src_dir / "migrations-runtime")
     except Exception:
         return ""
     if not modules:
@@ -398,7 +418,8 @@ def build_compact_summary(src_dir: Optional[Path] = None, max_duty: int = 80) ->
     lines.append("")
     lines.append(
         f"（模块 {len(modules)} · 工具 {len(tools)} · 技能 {len(skills)} · "
-        f"迁移 {len(migrations)}；完整逐文件清单见 {root}/framework-inventory.md，"
+        f"迁移 {len(migrations)} · 运行时迁移 {len(runtime_migrations)}；"
+        f"完整逐文件清单见 {root}/framework-inventory.md，"
         "可 `shepherd inventory --refresh` 重生成）"
     )
     return "\n".join(lines)
@@ -421,6 +442,7 @@ def run_cli(refresh: bool = False, output: Optional[str] = None, compact: bool =
         f"  时间 timestamp: {result.timestamp}\n"
         f"  模块 modules: {result.module_count} | 工具 tools: {result.tool_count} "
         f"| 技能 skills: {result.skill_count} | 迁移 migrations: {result.migration_count} "
+        f"| 运行时迁移 runtime migrations: {result.runtime_migration_count} "
         f"| 行 lines: {result.lines}"
     )
     return 0

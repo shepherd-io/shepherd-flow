@@ -17,8 +17,17 @@
 存在（建表迁移没在这个库上执行过，例如只加载了部分迁移的库）= 该做的事还没轮到 ⇒
 同样**跳过该语句 + 记一条 WARN**，不让「表都还没建出来」的 DDL 打断整轮迁移
 （补列迁移的语义是「保证该列存在」，表由建表者连同列一起创建；见 docs/ADR.md 2026-10-12 条）。
-同一条纪律也适用于 ``CREATE INDEX … ON <t>`` / ``CREATE TRIGGER … ON <t>``：
-索引与触发器都挂在表上，表不在本库 ⇒ 同样跳过（见 docs/ADR.md 2026-11-25 条）。
+
+**索引 / 触发器语句不在此列**（``CREATE INDEX … ON <t>`` / ``CREATE TRIGGER … ON <t>``
+缺表 = 真错误，照旧抛）：逐句跳过它们等于把「拼错表名」一起吞掉，ADR 2026-11-25 已否决；
+挂在别人表上的文件要在**文件头声明依赖**（下面两条），整文件决定去留。
+
+**两条文件头声明（任一不满足 ⇒ 整文件跳过 + WARN，``schema_version`` 照记账本）**：
+
+- ``-- requires-table: a, b`` —— 库上缺其中任一张 ⇒ 跳过（表级依赖，见 ADR 2026-11-25）。
+- ``-- carrier-db: runtime`` —— 文件属于**哪个载体库**；目标库是**另一个已知载体**
+  （``memory.db`` / ``flow.db`` / ``runtime.db``）⇒ 跳过（载体级错配，见 ADR 2026-11-26）。
+  载体由库文件名判定（未知名字 ⇒ 不拦，宁可放行也不误杀测试临时库）。
 
 Design: docs/design/session-and-memory.md
 """
@@ -53,6 +62,27 @@ _REQUIRES_TABLE_RE = re.compile(
     r"^--\s*requires-table\s*:\s*(?P<tables>[A-Za-z_][\w$]*(?:\s*,\s*[A-Za-z_][\w$]*)*)\s*$",
     re.IGNORECASE,
 )
+# 文件头载体声明：`-- carrier-db: runtime`
+# 目标库是**另一个已知载体** ⇒ 整个文件跳过（载体错配，见 MigrationRunner.apply）。
+_CARRIER_DB_RE = re.compile(
+    r"^--\s*carrier-db\s*:\s*(?P<carrier>[A-Za-z][\w-]*)\s*$",
+    re.IGNORECASE,
+)
+
+#: 已知的载体库名（取库文件名第一个点之前的部分）。只认这三个 —— 其余名字
+#: （测试临时库、手工副本）不参与载体判定：误杀一条本该应用的迁移，比误放代价更大。
+_KNOWN_CARRIERS = ("memory", "runtime", "flow")
+
+
+def _db_carrier(db_path: str) -> str | None:
+    """目标库的载体名（``…/runtime.db`` → ``runtime``）；认不出 ⇒ ``None``（不拦）。
+
+    取**文件名**去掉扩展名后的首段：``runtime.db`` → ``runtime``、
+    ``flow.db.bak-pre-cleanup-…`` → ``flow``（备份副本仍认得出自己是谁）、
+    ``tmpab12cd.db`` → ``None``（测试临时库 ⇒ 不参与判定，全部迁移照跑）。
+    """
+    stem = Path(db_path).name.split(".")[0].lower()
+    return stem if stem in _KNOWN_CARRIERS else None
 
 
 def _split_statements(sql: str) -> list[str]:
@@ -117,6 +147,9 @@ class MigrationRunner:
         self.db_path: str = os.path.expanduser(db_path)
         if migrations_dir is None:
             # 默认 migrations 目录在同级 src/shepherd/migrations/
+            # 这里只放**迁移账本库**（memory.db / 新鲜安装与测试基线）的迁移集。
+            # 运行时库（runtime.db）专属的迁移在同级 `migrations-runtime/`，
+            # 必须显式传 migrations_dir 才会跑到（载体声明见 Migration.apply）。
             migrations_dir = str(
                 Path(__file__).parent / "migrations"
             )
@@ -262,33 +295,55 @@ class MigrationRunner:
 
         return None
 
-    # ── 文件头声明式依赖 ───────────────────────
+    # ── 文件头声明式依赖 / 载体 ──────────────────
 
     @staticmethod
-    def _declared_required_tables(migration: Migration) -> list[str]:
-        """读文件头 ``-- requires-table: a, b`` 声明的依赖表（无声明 ⇒ ``[]``）。
+    def _header_lines(migration: Migration) -> list[str]:
+        """文件头注释行（**第一条语句之前**的注释区，空行跳过）。
 
-        **只认文件头**（第一条语句之前的注释区）—— 正文里的同名注释不参与，
-        避免「说明文字被当成依赖」。
+        **只认文件头** —— 正文里的同名注释不参与，避免「说明文字被当成依赖 /
+        载体声明」。
         """
-        tables: list[str] = []
-        seen_statement = False
+        lines: list[str] = []
         for line in migration.sql.splitlines():
             stripped = line.strip()
             if not stripped:
                 continue
             if stripped.startswith("--"):
-                if seen_statement:
-                    continue
-                match = _REQUIRES_TABLE_RE.match(stripped)
-                if match is not None:
-                    tables.extend(
-                        part.strip() for part in match.group("tables").split(",")
-                    )
+                lines.append(stripped)
                 continue
-            seen_statement = True
+            break
+        return lines
+
+    @staticmethod
+    def _declared_required_tables(migration: Migration) -> list[str]:
+        """读文件头 ``-- requires-table: a, b`` 声明的依赖表（无声明 ⇒ ``[]``）。"""
+        tables: list[str] = []
+        for line in MigrationRunner._header_lines(migration):
+            match = _REQUIRES_TABLE_RE.match(line)
+            if match is not None:
+                tables.extend(
+                    part.strip() for part in match.group("tables").split(",")
+                )
         # 去重且保序
         return list(dict.fromkeys(tables))
+
+    @staticmethod
+    def _declared_carrier(migration: Migration) -> str | None:
+        """读文件头 ``-- carrier-db: <name>`` 声明的载体库（无声明 ⇒ ``None``）。"""
+        for line in MigrationRunner._header_lines(migration):
+            match = _CARRIER_DB_RE.match(line)
+            if match is not None:
+                return match.group("carrier").strip().lower()
+        return None
+
+    @staticmethod
+    def _record_applied(conn: sqlite3.Connection, migration: Migration) -> None:
+        """跳过与成功共用的账本写入（``INSERT OR REPLACE``，重复应用不报错）。"""
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_version (version, description) VALUES (?, ?)",
+            (migration.version, migration.description),
+        )
 
     def apply(self, migration: Migration) -> None:
         """执行单个迁移，成功后写入 schema_version。
@@ -305,8 +360,29 @@ class MigrationRunner:
         半执行会留下错位结构。为什么需要这个：``flow.db`` 的表由
         ``flow/db.py::ensure_schema()`` 幂等自愈（不走迁移），而 ``memory.db`` 走迁移
         ⇒ 同一套迁移文件会落到「表根本不在」的库上。没有声明的文件行为**完全不变**。
+
+        **文件头载体声明**（``-- carrier-db: runtime``）：文件属于哪个载体库。
+        目标库是**另一个已知载体**（``memory.db`` / ``flow.db``）⇒ 同样整文件跳过 +
+        WARN —— 这类文件跑错库不是「无事可做」而是**事故**（例如 ``CREATE TABLE
+        session_bindings`` 会把运行时表建进 flow.db）。载体按库文件名判定，认不出的
+        名字（测试临时库、手工副本）不参与判定 ⇒ 行为与没有这条声明时一致。
+        判据是「声明 ≠ 目标」，**不猜**文件里到底挂在哪张表上。
         """
         with self._connect() as conn:
+            carrier = self._declared_carrier(migration)
+            target_carrier = _db_carrier(self.db_path)
+            if carrier is not None and target_carrier is not None and carrier != target_carrier:
+                logger.warning(
+                    "迁移 %03d 跳过整个文件 · 载体库不匹配 (carrier mismatch): "
+                    "本文件属于 %s 载体，目标库是 %s 载体（%s）—— 该文件的 DDL 不属于"
+                    "本库；若确认对象归属有变，改文件头的 `-- carrier-db:` 再重跑",
+                    migration.version,
+                    carrier,
+                    target_carrier,
+                    os.path.basename(self.db_path),
+                )
+                self._record_applied(conn, migration)
+                return
             required = self._declared_required_tables(migration)
             missing = [t for t in required if self._table_columns(conn, t) is None]
             if missing:
@@ -317,10 +393,7 @@ class MigrationRunner:
                     migration.version,
                     ", ".join(missing),
                 )
-                conn.execute(
-                    "INSERT OR REPLACE INTO schema_version (version, description) VALUES (?, ?)",
-                    (migration.version, migration.description),
-                )
+                self._record_applied(conn, migration)
                 return
             for statement in _split_statements(migration.sql):
                 satisfied = self._satisfied_statement(conn, statement)
@@ -333,10 +406,7 @@ class MigrationRunner:
                     )
                     continue
                 conn.execute(statement)
-            conn.execute(
-                "INSERT OR REPLACE INTO schema_version (version, description) VALUES (?, ?)",
-                (migration.version, migration.description),
-            )
+            self._record_applied(conn, migration)
 
     def run_all(self) -> list[Migration]:
         """按序执行所有未应用迁移。返回已执行的迁移列表。"""

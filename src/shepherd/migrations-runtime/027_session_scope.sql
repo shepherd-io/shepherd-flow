@@ -2,6 +2,15 @@
 --      + session_bindings 主键由 user_id 改为 (profile_id, user_id)
 -- Session scope: sessions.chat_id + 3-column index; bindings keyed per agent.
 --
+-- carrier-db: runtime
+--
+-- 载体 · Carrier: 本文件的 DDL 全挂在**运行时库**（`runtime.db`）的 `sessions` /
+-- `session_bindings` 上，不属于 `memory.db`（迁移账本库）也不属于 `flow.db`。
+-- 跑错库不是「无事可做」而是**事故**：028 的 CREATE TABLE 会把 `session_bindings`
+-- 建进 flow.db。故 `MigrationRunner` 按本行判定载体：目标库是另一个**已知载体**
+-- （`memory.db` / `flow.db`）⇒ 整文件跳过 + WARN（见 docs/ADR.md 2026-11-26 条）。
+-- Runtime carrier only. On another known carrier db the whole file is skipped (WARN).
+--
 -- 背景 · Why: 飞书入口的身份键从 open_id 改成跨应用统一的 uid 后，所有智能体看到
 -- 同一个 user_id ⇒ 只按 user_id 找会话必然串号（新建的智能体读到默认智能体（牧羊人）
 -- 的会话）。会话的「同一段对话」必须由三维共同定义：

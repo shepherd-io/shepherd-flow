@@ -445,3 +445,164 @@ class TestAddColumnOnMissingTable:
         skipped = [r.getMessage() for r in caplog.records if "already exists" in r.getMessage()]
         assert len(skipped) == 2, skipped
         assert self.NEW_COLUMNS <= self._columns(tmp_db, "business_lines")
+
+
+# ── 载体归属 · Carrier scope ────────────────────────────────
+
+RUNTIME_MIGRATIONS_DIR = Path(__file__).parent.parent / "src" / "shepherd" / "migrations-runtime"
+
+
+class TestCarrierScope:
+    """运行时库（``runtime.db``）专属迁移不得在 flow.db / memory.db 上落地。
+
+    来由：``027_session_scope.sql`` / ``028_binding_chat_type.sql`` 讲的是 ``sessions`` /
+    ``session_bindings``（运行时库的表），原先却放在 ``migrations/``（迁移账本库的基线）。
+    于是手工 ``MigrationRunner(flow.db).run_all()`` 会在 027 的
+    ``CREATE INDEX … ON sessions`` 上炸（表不在本库），而 028 的 ``CREATE TABLE``
+    更糟 —— 它会在 flow.db 里**建出**运行时表。现在两条纪律：
+
+    1. 文件搬家 —— 载体专属迁移住 ``migrations-runtime/``，默认目录（flow/memory 基线）
+       不再看得到它们；
+    2. 文件头 ``-- carrier-db: runtime`` —— 万一有人拿着 runtime 目录去跑别的库，
+       ``MigrationRunner`` 按「声明载体 ≠ 目标载体」整文件跳过 + WARN（ADR 2026-11-26）。
+    """
+
+    @staticmethod
+    def _tables(db: Path) -> set[str]:
+        conn = sqlite3.connect(str(db))
+        try:
+            return {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _columns(db: Path, table: str) -> set[str]:
+        conn = sqlite3.connect(str(db))
+        try:
+            return {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _make_flow_db(path: Path) -> None:
+        """造一个 **flow.db 形状**的库：用真实的 ``flow/db.py::ensure_schema()``（不手抄 DDL）。"""
+        from shepherd.flow import db as flow_db
+
+        old = (flow_db.DB_PATH, flow_db.FLOW_DB_PATH)
+        flow_db.DB_PATH = flow_db.FLOW_DB_PATH = str(path)
+        try:
+            flow_db.ensure_schema()
+        finally:
+            flow_db.DB_PATH, flow_db.FLOW_DB_PATH = old
+
+    @staticmethod
+    def _make_runtime_db(path: Path) -> None:
+        """造一个 **runtime.db 形状**的库（老结构：sessions 没有 chat_id、无 session_bindings）。"""
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    profile_id TEXT NOT NULL,
+                    user_id TEXT,
+                    platform TEXT DEFAULT 'feishu',
+                    mode TEXT DEFAULT 'daily',
+                    title TEXT,
+                    message_count INTEGER DEFAULT 0,
+                    token_count INTEGER DEFAULT 0,
+                    compression_count INTEGER DEFAULT 0,
+                    created_at TEXT DEFAULT (datetime('now','localtime')),
+                    updated_at TEXT DEFAULT (datetime('now','localtime')),
+                    ended_at TEXT
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT DEFAULT (datetime('now','localtime'))
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_flow_db_copy_runs_default_dir_without_error(self, tmp_path, migrations_dir):
+        """23. 默认迁移目录在 flow.db 副本上跑完不抛（027/028 已迁出 ⇒ 不再炸）。"""
+        db = tmp_path / "flow.db"
+        self._make_flow_db(db)
+
+        runner = make_runner(str(db), migrations_dir)
+        applied = runner.run_all()
+
+        assert [m.version for m in applied] == expected_versions(migrations_dir)
+        assert not ({27, 28} & runner.get_applied_versions())
+        assert "session_bindings" not in self._tables(db)  # 没有运行时表混进来
+
+    def test_runtime_dir_on_flow_db_skips_both_with_warn(self, tmp_path, caplog):
+        """24. 载体错配 ⇒ 两个文件都整文件跳过：不建表、不炸、账本照记、WARN 点名载体。"""
+        db = tmp_path / "flow.db"
+        self._make_flow_db(db)
+        runner = make_runner(str(db), str(RUNTIME_MIGRATIONS_DIR))
+
+        with caplog.at_level(logging.WARNING, logger="shepherd.migration_runner"):
+            applied = runner.run_all()
+
+        assert [m.version for m in applied] == [27, 28]
+        assert runner.get_applied_versions() == {27, 28}  # 账本语义不削弱
+        assert "session_bindings" not in self._tables(db)
+
+        warns = [r.getMessage() for r in caplog.records]
+        carrier_warns = [m for m in warns if "载体库不匹配" in m]
+        assert len(carrier_warns) == 2, warns
+        assert all("runtime" in m and "flow" in m for m in carrier_warns), carrier_warns
+
+    def test_runtime_dir_on_runtime_db_applies_both(self, tmp_path):
+        """25. 载体匹配 ⇒ 原语义不变：sessions 补 chat_id + session_bindings 三列主键。"""
+        db = tmp_path / "runtime.db"
+        self._make_runtime_db(db)
+        runner = make_runner(str(db), str(RUNTIME_MIGRATIONS_DIR))
+
+        assert [m.version for m in runner.run_all()] == [27, 28]
+        assert "chat_id" in self._columns(db, "sessions")
+        assert {"profile_id", "user_id", "chat_type"} <= self._columns(db, "session_bindings")
+        # 二次运行不重复执行（账本生效）
+        assert runner.run_all() == []
+
+    def test_unknown_db_name_is_not_blocked(self, tmp_path):
+        """26. 认不出的库名（测试临时库 / 手工副本）⇒ 不参与载体判定，照跑。
+
+        取舍：误杀一条本该应用的迁移，比误放一条代价更大 —— 临时库本来就该跑全部迁移。
+        """
+        db = tmp_path / "tmpab12cd.db"
+        self._make_runtime_db(db)
+        runner = make_runner(str(db), str(RUNTIME_MIGRATIONS_DIR))
+        assert [m.version for m in runner.run_all()] == [27, 28]
+
+    def test_every_runtime_migration_declares_its_carrier(self):
+        """27. 静态守卫：``migrations-runtime/`` 里每个文件都必须声明 ``carrier-db``。
+
+        没有这条断言，「新加运行时迁移忘了写载体」会让上一条纪律静默失效
+        （文件照样会被拿到错的库上去跑）。
+        """
+        assert RUNTIME_MIGRATIONS_DIR.is_dir()
+        files = sorted(RUNTIME_MIGRATIONS_DIR.glob("*.sql"))
+        assert files, "migrations-runtime/ 不该为空（否则本类断言恒真）"
+
+        missing = []
+        for path in files:
+            migration = Migration(
+                version=int(path.name[:3]),
+                name=path.stem,
+                path=str(path),
+                description=path.stem,
+            )
+            if MigrationRunner._declared_carrier(migration) != "runtime":
+                missing.append(path.name)
+        assert not missing, f"缺 `-- carrier-db: runtime` 声明: {missing}"
+

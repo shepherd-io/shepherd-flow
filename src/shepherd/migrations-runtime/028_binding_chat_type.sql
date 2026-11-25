@@ -2,6 +2,13 @@
 --      (profile_id, user_id) → (profile_id, user_id, chat_type)
 -- Binding key gains the context dimension: group vs. DM never share a session.
 --
+-- carrier-db: runtime
+--
+-- 载体 · Carrier: 本文件重建的是**运行时库**（`runtime.db`）的 `session_bindings`。
+-- 在 flow.db / memory.db 上执行不是「无事可做」而是**事故**（会在错库建表），
+-- 故文件头声明载体，`MigrationRunner` 对已知的其他载体库整文件跳过 + WARN
+-- （见 docs/ADR.md 2026-11-26 条）。Runtime carrier only; skipped on other carriers.
+--
 -- 背景 · Why: 绑定的目的只有一条 —— **跨通道**连续（飞书 ↔ 网页 ↔ 桌面），
 -- 不是跨**语境**连续。私聊和群聊是不同受众；把群聊上下文粘进一对一私聊是
 -- 隐私问题，比丢粘性严重得多。chat_type 恰好是「跨通道稳定、跨语境不同」的
