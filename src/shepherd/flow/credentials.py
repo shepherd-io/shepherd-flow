@@ -44,6 +44,7 @@ import time
 from typing import Any, Sequence
 
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import flute_identity
 
 #: 明文前缀：只为肉眼可辨与日志脱敏；**不参与**校验（校验只认整串哈希）。
 API_KEY_PREFIX = "shepk_"
@@ -311,6 +312,9 @@ def build_parser() -> argparse.ArgumentParser:
     mint.add_argument("--aud", default=AUDIENCE_KERNEL_API, help="受众，须与服务端逐字相等")
     mint.add_argument("--label", default="", help="机器标识（一机一把）")
     mint.add_argument("--ttl-seconds", type=int, default=None, help="有效秒数；不给 = 不过期")
+    mint.add_argument("--flute-db", default="", help="牧笛账本路径（默认 ~/.shepherd-flute/data/flute.db）")
+    mint.add_argument("--allow-unregistered", action="store_true",
+                      help="跳过牧笛核对（应急用；会在凭据 label 前缀记 unverified:）")
 
     rotate = sub.add_parser("rotate", parents=[common], help="轮换：铸新 + 吊销旧（事务内）")
     rotate.add_argument("--key", required=True, help="旧明文或 key_hash")
@@ -318,6 +322,10 @@ def build_parser() -> argparse.ArgumentParser:
     rotate.add_argument("--owner-uid", default=None, help="责任主体（默认继承旧值）")
     rotate.add_argument("--aud", default=None, help="受众（默认继承）")
     rotate.add_argument("--ttl-seconds", type=int, default=None, help="新有效期秒数（默认继承剩余时长）")
+
+    sync = sub.add_parser("sync-flute", parents=[common], help="按牧笛账本对账吊销（停用 / 注销的账号）")
+    sync.add_argument("--flute-db", default="", help="牧笛账本路径（默认 ~/.shepherd-flute/data/flute.db）")
+    sync.add_argument("--dry-run", action="store_true", help="只报告，不写库")
 
     revoke = sub.add_parser("revoke", parents=[common], help="吊销（置 revoked，不删行）")
     revoke.add_argument("--key", required=True, help="明文或 key_hash")
@@ -340,12 +348,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         ensure_schema(conn)
         if args.action == "mint":
+            owner_uid = args.owner_uid
+            if getattr(args, "allow_unregistered", False):
+                label = f"unverified:{args.label}" if args.label else "unverified"
+                print("[warn] 已跳过牧笛核对（--allow-unregistered）", file=sys.stderr)
+            else:
+                account = flute_identity.require_usable(args.uid, args.flute_db)
+                label = args.label
+                if not owner_uid and account.owner_uid:
+                    owner_uid = account.owner_uid
             token = mint_key(
                 conn,
                 args.uid,
                 aud=args.aud,
-                label=args.label,
-                owner_uid=args.owner_uid,
+                label=label,
+                owner_uid=owner_uid,
                 ttl_seconds=args.ttl_seconds,
             )
             conn.commit()
@@ -368,6 +385,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             conn.commit()
             print("revoked" if revoked else "not_found")
             return 0 if revoked else 1
+        if args.action == "sync-flute":
+            if getattr(args, "dry_run", False):
+                report = flute_identity.sync_revocations(conn, args.flute_db)
+                conn.rollback()
+            else:
+                report = flute_identity.sync_revocations(conn, args.flute_db)
+                conn.commit()
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+            return 0
         if args.action == "list":
             rows = list_keys(conn, args.uid)
             print(json.dumps(rows, ensure_ascii=False, sort_keys=True))
