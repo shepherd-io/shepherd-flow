@@ -58,9 +58,14 @@
 
 ## 降级
 
-- 打不开库 / 表不存在 / 列不存在 ⇒ 关闭态语义（``ok=True``，``enabled=False``）
-- 某个 blocker 求值抛异常 ⇒ 记 WARN 并跳过该项（影子期必须 fail-open）；
-  显式 ``checks=`` 的调用**不吞异常**（那是老硬门，错误必须响亮）
+- **打不开库 ⇒ fail-closed**（``ok=False`` + ``gate_unavailable``）：**判不了就不许放行**。
+  风险不在「返回不 ok」，而在**判库 ≠ 写库** —— 若门禁打不开库 A、写入发生在库 B
+  （路径配错 / ``SHEPHERD_DB_PATH`` 指错 / 传了别的 ``conn``），空库上判「关闭态」就会
+  放行一次本该被拦的写入。确需「库还没建、只想确认门禁不拦」的场景（一次性运维脚本），
+  必须**显式**传 ``allow_unavailable=True``，默认不放行。
+- 表不存在 / 列不存在 ⇒ 关闭态语义（``ok=True``，``enabled=False``）：那是「没装门禁层」，
+  与「判不出来」不是一回事。
+- 某个 blocker 求值抛异常 ⇒ 记 WARN 并跳过该项；显式 ``checks=`` 的调用**不吞异常**（那是老硬门，错误必须响亮）
 - ``gate_tokens`` 表不存在 ⇒ 不签发 token（返回空串），不报错
 """
 
@@ -95,6 +100,13 @@ B_PENDING_HUMAN_APPROVAL = "pending_human_approval"
 B_SELF_ACCEPTANCE = "self_acceptance"
 B_REVOCATION_INCOMPLETE = "revocation_incomplete"
 B_DEPENDENCY_UNMET = "dependency_unmet"
+
+#: 「库不可得 ⇒ 判不了」的专用编码。
+#:
+#: **刻意不进** :data:`BLOCKER_CODES`：它不是一个业务检查项，而是门禁根本没跑起来
+#: （没有可用的库）。进枚举会改变默认 ``checks`` 的数量、返回顺序与 ``checked`` 计数，
+#: 那是把「跑不了」伪装成「跑过了」。
+B_GATE_UNAVAILABLE = "gate_unavailable"
 
 BLOCKER_CODES: tuple[str, ...] = (
     B_UNFINISHED_PHASE,
@@ -616,6 +628,7 @@ def release_gate(
     issue_token: bool | None = None,
     issued_by: str = "",
     now_ms: int | None = None,
+    allow_unavailable: bool = False,
 ) -> GateResult:
     """问一次门禁：这条 Story 能不能 ``complete`` / ``archive``。
 
@@ -629,10 +642,14 @@ def release_gate(
         issue_token: 通过时是否签发 token；缺省「policy 门控模式签、显式 checks 不签」
         issued_by: 签发人（进 ``gate_tokens.issued_by``）
         now_ms: 「现在」（测试注入用）
+        allow_unavailable: 库打不开时是否**放行**。缺省 ``False`` = fail-closed
+            （``ok=False`` + ``gate_unavailable``）：**判不了就不许放行** —— 否则
+            「判库 ≠ 写库」时门禁会在空库上判「关闭态」，放行一次本该被拦的写入。
+            只有「库还没建、只想确认门禁不拦」的显式场景才传 ``True``。
 
     Returns:
-        :class:`GateResult`。**关闭态第一时间返回 ok**（不算 blockers、不写任何表）。
-    """
+        :class:`GateResult`。**关闭态第一时间返回 ok**（不算 blockers、不写任何表）；
+        **库打不开默认不 ok**（见 ``allow_unavailable``）。"""
     sid = str(story_id or "").strip()
     act = str(action or "").strip().lower()
     if act not in ACTIONS:
@@ -653,8 +670,25 @@ def release_gate(
     conn, owned = _open(conn, path)
     try:
         if conn is None:
-            # 库都打不开 ⇒ 关闭态语义（影子期 fail-open）
-            return GateResult(sid, act, True, (), {"policy": "unavailable"}, enabled=False)
+            # 🔴 库打不开 ⇒ **判不了就不许放行**（默认 fail-closed）。
+            #    旧的 fail-open 在「判库 ≠ 写库」时会放行一次本该被拦的写入：
+            #    门禁打不开库 A、写入落在库 B ⇒ 空库上判「关闭态」⇒ 假绿。
+            if allow_unavailable:
+                return GateResult(sid, act, True, (), {"policy": "unavailable"}, enabled=False)
+            return GateResult(
+                story_id=sid,
+                action=act,
+                ok=False,
+                blockers=(
+                    Blocker(
+                        B_GATE_UNAVAILABLE,
+                        "flow.db 打不开 ⇒ 门禁无法判定，默认不放行"
+                        "（确需放行请显式传 allow_unavailable=True）",
+                    ),
+                ),
+                snapshot={"policy": "unavailable", "checked_at_ms": now},
+                enabled=False,
+            )
 
         project_id = _project_id(conn, sid)
         enabled = policy_enabled(project_id, conn=conn)
@@ -803,6 +837,7 @@ __all__ = [
     "ACTION_ARCHIVE",
     "ACTION_COMPLETE",
     "ACTIONS",
+    "B_GATE_UNAVAILABLE",
     "BLOCKER_CODES",
     "Blocker",
     "GateBlocked",

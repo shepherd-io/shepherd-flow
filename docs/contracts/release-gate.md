@@ -61,6 +61,17 @@ release_gate(story_id, action) -> GateResult
 
 **返回全部 blockers，不是遇到第一个就停。** 修一个跑一次、再发现下一个，体验很差。
 
+### 终态写入者必须自己问（2026-11 补丁）
+
+Python 层有**两条**会写终态的路径，两条都在**写入方**问门禁，不在调用点问：
+
+- `flow.db.archive_story()` —— 唯一归档出口（`action=archive`）。`update_story_status(id, 'archived')`
+  只做转发，不再自己写 `UPDATE status='archived'`
+- `flow.db.update_story_status(id, 'done')` —— 完成写入（`action=complete`）
+
+触发器是「最后一道」，不是「第一道」：Python 层漏问时它兜底，但审计里看不出是谁漏的，
+也挡不住「判库 ≠ 写库」。所以两个终态 status 同权，不能一个管一个不管。
+
 ---
 
 ## 三、gate_token 生命周期
@@ -72,6 +83,18 @@ release_gate(story_id, action) -> GateResult
 - **过期**：过期即废，需重新跑 gate
 
 token 不是通行证，是「这次检查的快照凭证」。5 分钟足够从检查走到写入，又短到不会掩盖中途变化。
+
+### 库不可得 ⇒ 默认不放行（fail-closed）
+
+`release_gate` 打不开库时返回 `ok=false` + blocker `gate_unavailable`，**不签发 token**。
+
+原因不是「保守」，而是**判库 ≠ 写库**：门禁打不开库 A、写入落在库 B（路径配错 /
+环境变量指错 / 传了别的 `conn`）时，空库上判「关闭态」会放行一次本该被拦的写入。
+真需要放行的场景（库还没建、只想确认门禁不拦的一次性运维脚本）必须**显式**传
+`allow_unavailable=True`。
+
+`gate_unavailable` 刻意**不在** blocker 枚举里：它不是一项业务检查，而是门禁根本没跑起来；
+进枚举会把「跑不了」伪装成「跑过了」（改变 `checked` 计数与返回顺序）。
 
 ---
 

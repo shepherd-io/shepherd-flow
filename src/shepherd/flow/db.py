@@ -1158,47 +1158,81 @@ def get_story_opt(story_id: str) -> FlowStory | None:
 
 
 def update_story_status(story_id: str, status: str) -> None:
-    """更新 Story 状态 · Update Story status.
+    """更新 Story 状态 · Update Story status。
 
-    archived 兼容：status='archived' 时记录归档时间；非 archived 状态清除
-    归档时间（reopen 走 reopen_story / update_story_status 均可）。
+    🚪 **不再是「第二条终态写入路」**（2026-11 补丁）：
+
+    - ``status='archived'`` ⇒ 直接交给 :func:`archive_story`（**唯一公开归档出口** ——
+      门禁、token 兑现、人类覆盖留痕、锚点收尾都在那里），本函数只做转发，不再自己写
+      ``UPDATE flow_stories SET status='archived'``。曾经这里绕过门禁，全靠 ``024`` 的
+      触发器兜底；那是「最后一道」，不该当「第一道」用。
+    - ``status='done'`` ⇒ 先问一次门禁（:func:`_require_story_gate`，``ACTION_COMPLETE``），
+      不通过抛 :class:`shepherd.flow.gate.GateBlocked` 且**一行状态都不写**。曾经
+      ``update_story_status(id, 'done')`` 完全不受 ``gate_policy`` 约束。
+    - 其余状态 = 回退语义（清 ``archived_at``），不推进终态，不过门禁。
+
+    未开闸的项目行为与改动前完全一致（关闭态门禁第一时间放行、零开销）。
     """
+    sid = str(story_id or "").strip()
+    if not sid:
+        return
+    norm = str(status or "").strip().lower()
+
+    if norm == "archived":
+        archive_story(sid, surface="db.update_story_status")
+        return
+
     conn = _connect()
-    if status == "archived":
-        conn.execute(
-            "UPDATE flow_stories SET status = 'archived', "
-            "archived_at = datetime('now', 'localtime'), "
-            "updated_at = datetime('now', 'localtime') WHERE id = ?",
-            (story_id,),
-        )
-    else:
+    try:
+        if norm == "done":
+            # Story 不存在 ⇒ 保持老的「静默无事发生」（不为一颗幽灵 Story 签 token）
+            if conn.execute(
+                "SELECT 1 FROM flow_stories WHERE id = ?", (sid,)
+            ).fetchone() is None:
+                return
+            from shepherd.flow import gate as _gate
+
+            _require_story_gate(
+                sid, _gate.ACTION_COMPLETE, conn=conn, surface="db.update_story_status"
+            )
         conn.execute(
             "UPDATE flow_stories SET status = ?, "
             "archived_at = NULL, "
             "updated_at = datetime('now', 'localtime') WHERE id = ?",
-            (status, story_id),
+            (status, sid),
         )
-    conn.commit()
-    conn.close()
+        conn.commit()
+    finally:
+        conn.close()
 
 
-def _require_archive_gate(
-    story_id: str, *, conn: sqlite3.Connection | None = None, surface: str = ""
+def _require_story_gate(
+    story_id: str, action: str, *, conn: sqlite3.Connection | None = None, surface: str = ""
 ) -> str:
-    """🚪 门禁（**阻断态**）：归档前问一次，不通过就抛 :class:`gate.GateBlocked`。
+    """🚪 门禁（**阻断态**）：推进 Story 终态前问一次，不通过就抛 :class:`gate.GateBlocked`。
 
-    刻意放在 :func:`archive_story` 里而不是各调用点：归档入口只有一个，将来第 N 个
-    调用者不需要（也不应该）记得自己再问一次。**关闭态** ``release_gate`` 第一时间放行
-    —— 未开闸的项目零开销、零日志、行为与改动前完全一致。
+    刻意放在**写入方**（:func:`archive_story` / :func:`update_story_status`）而不是各调用点：
+    终态推进的入口只有这几处，将来第 N 个调用者不需要（也不应该）记得自己再问一次。
+    **关闭态** ``release_gate`` 第一时间放行 —— 未开闸的项目零开销、零日志、行为与改动前
+    完全一致。
+
+    Args:
+        action: :data:`gate.ACTION_ARCHIVE` | :data:`gate.ACTION_COMPLETE` —— 判据不同，
+            但「谁写入谁负责问」这条纪律一致（两个 status 同属终态，不能一个管一个不管）。
+        conn: 复用调用方连接 —— **判库必须就是写库**：不给 conn 会按默认路径另开一个库，
+            路径配错时就会在空库上判「关闭态」而放行。
 
     Returns:
         通过时签发的一次性 token（未启用 / 无 gate_tokens 表 ⇒ ``""``）。
+
+    Raises:
+        gate.GateBlocked: 该项目已开闸且门禁不通过。
     """
     from shepherd.flow import gate as _gate
 
-    result = _gate.release_gate(story_id, _gate.ACTION_ARCHIVE, conn=conn)
+    result = _gate.release_gate(story_id, action, conn=conn)
     if not result.ok:
-        raise _gate.GateBlocked(result, surface=surface or "db.archive_story")
+        raise _gate.GateBlocked(result, surface=surface or "db.story_gate")
     return result.token
 
 
@@ -1287,9 +1321,11 @@ def archive_story(
     Story 仍会被后续派单**静默继承**（旧锚点冒充当前脉络）。
     与 TTL 是两条互补的清理路径（见 ``send_message`` 的锚点注释）。
 
-    🚪 门禁（**阻断态**）也在这里问一次（:func:`_require_archive_gate`）：四条既有归档
+    🚪 门禁（**阻断态**）也在这里问一次（:func:`_require_story_gate`）：四条既有归档
     路径（自动归档 / 待收口超时 / 工具 / 飞书命令）与命令服务都经由本函数，
     ``surface`` 由调用方显式传入（默认 ``db.archive_story``），审计里看得出是谁归档的。
+    同一条纪律也约束 :func:`update_story_status`：它把 ``status='archived'`` 转发到这里，
+    不再自己写终态（唯一的归档写入者就是本函数）。
     **未开闸的项目行为与改动前完全一致**；已开闸项目不通过时抛
     :class:`gate.GateBlocked` 且**一行状态都不写**。
 
@@ -1325,7 +1361,11 @@ def archive_story(
                 )
             token = gate_token
         else:
-            token = _require_archive_gate(sid, conn=working, surface=surface)
+            from shepherd.flow import gate as _gate
+
+            token = _require_story_gate(
+                sid, _gate.ACTION_ARCHIVE, conn=working, surface=surface
+            )
         existed = _archive_unchecked(working, sid)
         if existed:
             override_reason = _consume_archive_token(working, token, now_ms=_now_ms())

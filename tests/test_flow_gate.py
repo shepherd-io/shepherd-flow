@@ -525,11 +525,34 @@ class TestDegrade:
         assert result.ok is True
         assert result.enabled is False
 
-    def test_gate_with_missing_db_returns_ok(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(flow_db, "DB_PATH", str(tmp_path / "nope.db"), raising=False)
-        monkeypatch.setattr(flow_db, "FLOW_DB_PATH", str(tmp_path / "nope.db"), raising=False)
-        result = gate.release_gate("s1", gate.ACTION_ARCHIVE)
+    def test_gate_with_missing_db_fails_closed(self, tmp_path, monkeypatch):
+        """库打不开 ⇒ **判不了就不许放行**（默认 fail-closed）。
+
+        风险不在「返回不 ok」，而在**判库 ≠ 写库**：门禁打不开库 A、写入落在库 B
+        （路径配错 / 传了别的 conn）时，旧行为会在空库上判「关闭态」而放行一次本该
+        被拦的写入。
+        """
+        missing = str(tmp_path / "nope.db")
+        monkeypatch.setattr(flow_db, "DB_PATH", missing, raising=False)
+        monkeypatch.setattr(flow_db, "FLOW_DB_PATH", missing, raising=False)
+        result = gate.release_gate("s1", gate.ACTION_ARCHIVE, path=missing)
+        assert result.ok is False
+        assert result.enabled is False
+        assert result.codes == (gate.B_GATE_UNAVAILABLE,)
+        assert result.can_override is False      # 判不了不该给人开覆盖口子
+        assert result.snapshot["policy"] == "unavailable"
+        assert not (tmp_path / "nope.db").exists(), "门禁绝不能创建库"
+
+    def test_missing_db_may_be_allowed_explicitly(self, tmp_path, monkeypatch):
+        """要放行必须**显式**说 ``allow_unavailable=True``（一次性运维脚本场景）。"""
+        missing = str(tmp_path / "nope.db")
+        monkeypatch.setattr(flow_db, "DB_PATH", missing, raising=False)
+        monkeypatch.setattr(flow_db, "FLOW_DB_PATH", missing, raising=False)
+        result = gate.release_gate(
+            "s1", gate.ACTION_ARCHIVE, path=missing, allow_unavailable=True
+        )
         assert result.ok is True
+        assert result.enabled is False
         assert result.snapshot["policy"] == "unavailable"
         assert not (tmp_path / "nope.db").exists(), "门禁绝不能创建库"
 

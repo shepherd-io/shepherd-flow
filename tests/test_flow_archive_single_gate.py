@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import ast
 import logging
 import pathlib
 
@@ -42,6 +43,15 @@ def _sources() -> list[pathlib.Path]:
     ]
 
 
+def _function_source(text: str, name: str) -> str:
+    """取 ``flow/db.py`` 里某个顶层函数的源码（结构断言用，比找字面量稳）。"""
+    tree = ast.parse(text)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return ast.get_source_segment(text, node) or ""
+    raise AssertionError(f"flow/db.py 里找不到 {name}()")
+
+
 def test_gate_observe_is_gone_everywhere() -> None:
     """批次 4 收口：``observe``（只记录不阻断）必须彻底消失。
 
@@ -57,19 +67,31 @@ def test_gate_observe_is_gone_everywhere() -> None:
 
 
 def test_archive_gate_is_asked_only_from_the_single_entry() -> None:
-    """归档判定只允许出现在 ``flow/db.py::archive_story`` 的入口函数里。"""
+    """终态判定只允许出现在 ``flow/db.py`` 的**写入方**里（不许挂回调用点）。
+
+    2026-11 补丁：``_require_archive_gate`` 泛化为 ``_require_story_gate``（带 ``action``），
+    因为 ``update_story_status(id,'done')`` 曾经也是一条不受 ``gate_policy`` 约束的终态写入路。
+    """
     hits: list[str] = []
     for path in _sources():
         rel = path.relative_to(SRC).as_posix()
         text = path.read_text(encoding="utf-8")
-        if "_require_archive_gate(" in text and rel != "flow/db.py":
-            hits.append(f"{rel}（不该自己判归档）")
+        if "_require_story_gate(" in text and rel != "flow/db.py":
+            hits.append(f"{rel}（不该自己判归档/完成）")
     assert hits == [], hits
 
     text = (SRC / "flow" / "db.py").read_text(encoding="utf-8")
-    assert text.count("def _require_archive_gate(") == 1
-    # 判定点必须被 archive_story 调用（而不是又挂回调用点）
-    assert "_require_archive_gate(sid, conn=working, surface=surface)" in text
+    assert text.count("def _require_story_gate(") == 1
+    # 判定点必须被**两个终态写入方**自己调用（而不是又挂回调用点）：
+    #   archive_story       → ACTION_ARCHIVE
+    #   update_story_status → ACTION_COMPLETE（archived 则转发给 archive_story）
+    for writer, action in (
+        ("archive_story", "ACTION_ARCHIVE"),
+        ("update_story_status", "ACTION_COMPLETE"),
+    ):
+        body = _function_source(text, writer)
+        assert "_require_story_gate(" in body, f"{writer} 是终态写入方，必须自己问门禁"
+        assert action in body, f"{writer} 问门禁时用错了 action（应为 {action}）"
 
 
 @pytest.mark.parametrize("relpath, surface", SURFACES)
@@ -118,6 +140,34 @@ def test_archive_story_asks_gate_exactly_once(db, monkeypatch):
     _story(db, story_id="story-1")
     assert flow_db.archive_story("story-1") is True
     assert calls == [("story-1", "archive")]
+
+
+def test_update_story_status_archived_forwards_to_archive_story(db, monkeypatch):
+    """``update_story_status(id,'archived')`` 不是第二个归档写入者：转发 + 只问一次门禁。
+
+    曾经它自己写 ``UPDATE ... status='archived'``，绕过门禁全靠 024 触发器兜底 ——
+    那是「最后一道」，不该当「第一道」用。
+    """
+    calls = _spy_release(monkeypatch)
+    _story(db, story_id="story-via-status")
+    flow_db.update_story_status("story-via-status", "archived")
+    assert calls == [("story-via-status", "archive")]
+    row = db.execute(
+        "SELECT status, archived_at FROM flow_stories WHERE id='story-via-status'"
+    ).fetchone()
+    assert row[0] == "archived"
+    assert row[1]                    # 归档时间仍然落上（老的兼容语义不变）
+
+
+def test_update_story_status_done_asks_complete_gate(db, monkeypatch):
+    """``update_story_status(id,'done')`` 现在也受 ``gate_policy`` 约束（问的是 complete）。"""
+    calls = _spy_release(monkeypatch)
+    _story(db, story_id="story-done")
+    flow_db.update_story_status("story-done", "done")
+    assert calls == [("story-done", "complete")]
+    assert db.execute(
+        "SELECT status FROM flow_stories WHERE id='story-done'"
+    ).fetchone()[0] == "done"
 
 
 def test_auto_archive_path_asks_once_and_archives_when_closed(db, monkeypatch):

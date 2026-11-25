@@ -265,6 +265,19 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 
 回滚是一行 SQL：`UPDATE gate_policy SET enforce=0`。不需要重启，也不影响已签发的 token（它本来就 5 分钟过期）。
 
+### 9.6 两条收口纪律（2026-11 补丁）
+
+**① 终态写入者自己问门禁，调用点不问。** Python 层写 `done` / `archived` 的只有两处：
+`archive_story()`（唯一归档出口）与 `update_story_status(id, 'done')`。两者都在写入方问一次
+`release_gate`，`update_story_status(id, 'archived')` 只转发给 `archive_story()`。
+触发器是「最后一道」，不是「第一道」：它兜底手工改库与未来新路径，但不能替代 Python 层的
+第一道判定，否则审计里看不出是谁漏的。
+
+**② 库不可得 ⇒ fail-closed。** `release_gate` 打不开库时返回 `ok=false`（blocker
+`gate_unavailable`），不签发 token。判据不是「保守」，而是**判库必须就是写库**：
+若门禁打不开库 A、写入落在库 B（路径配错 / 传了别的 `conn`），空库上判「关闭态」就会
+放行一次本该被拦的写入。确需放行的场景必须显式传 `allow_unavailable=True`。
+
 ---
 
 ## 十、审计与幂等

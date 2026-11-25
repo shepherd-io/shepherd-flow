@@ -38,6 +38,7 @@ from ..flow.db import (
     update_task_status,
     write_progress_log,
 )
+from ..flow.gate import GateBlocked as _GateBlocked
 
 logger = logging.getLogger(__name__)
 
@@ -508,6 +509,24 @@ async def complete_handler(
 
     try:
         update_story_status(story_id, "done")
+    except _GateBlocked as blocked:
+        # 🚪 门禁（**阻断态**）：已完成但门禁不通过（missing_evidence / open_bug / …）。
+        # 智能体路径**不给覆盖口子** —— 覆盖是人类的动作（飞书 /archive <id> <原因>）。
+        gate_result = blocked.result
+        return json.dumps({
+            "completed": False,
+            "blocked": True,
+            "error": "gate_blocked",
+            "story_id": story_id,
+            "story_title": story.title,
+            "blocker_codes": list(gate_result.codes),
+            "blockers": [b.to_dict() for b in gate_result.blockers],
+            "can_override": bool(gate_result.can_override),
+            "hint": (
+                "A human can handle this explicitly (archive with a recorded reason). "
+                "AI cannot override the gate."
+            ),
+        }, ensure_ascii=False)
     except Exception as e:
         return json.dumps({"error": f"Failed to update story status: {e}"})
 

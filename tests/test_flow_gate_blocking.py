@@ -403,3 +403,91 @@ class TestRollback:
         _enforce(env, enforce=0)
         assert env.db.archive_story("s-roll") is True
         assert _status(env, "s-roll") == "archived"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 五、单入口补丁：``update_story_status`` 不再是第二条终态写入路
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestUpdateStoryStatusRespectsTheGate:
+    """``update_story_status(id, 'archived'|'done')`` 也必须被门禁拦得住。
+
+    补丁前它自己写 ``UPDATE flow_stories SET status='archived'``，门禁只能靠 024 触发器兜底；
+    ``'done'`` 更是完全不受 ``gate_policy`` 约束。现在：archived 转发给唯一入口
+    ``archive_story``，done 自己先问 ``ACTION_COMPLETE``。
+    """
+
+    def test_gated_project_blocks_archived(self, env):
+        project = _project(env)
+        _story(env, "s-status", project=project)
+        _phase(env, "s-status", status="open")
+        _enforce(env, project_id=project)
+
+        with pytest.raises(gate.GateBlocked) as caught:
+            env.db.update_story_status("s-status", "archived")
+
+        assert caught.value.surface == "db.update_story_status"
+        assert caught.value.result.action == "archive"
+        assert caught.value.result.codes == ("unfinished_phase",)
+        assert _status(env, "s-status") == "in_progress"
+        # 一行归档痕迹都不该有（archived_at 逐个路径都要空）
+        assert env.conn.execute(
+            "SELECT archived_at FROM flow_stories WHERE id='s-status'"
+        ).fetchone()[0] is None
+
+    def test_gated_project_blocks_done(self, env):
+        project = _project(env)
+        _story(env, "s-status-done", project=project)
+        _phase(env, "s-status-done", status="open")
+        _enforce(env, project_id=project)
+
+        with pytest.raises(gate.GateBlocked) as caught:
+            env.db.update_story_status("s-status-done", "done")
+
+        assert caught.value.result.action == "complete"
+        assert caught.value.result.codes == ("unfinished_phase",)
+        assert _status(env, "s-status-done") == "in_progress"
+
+    def test_ungated_project_keeps_old_behaviour(self, env):
+        """未开闸 ⇒ 与改动前逐字一致（archived 仍写状态 + 归档时间）。"""
+        _story(env, "s-status-open")
+        env.db.update_story_status("s-status-open", "archived")
+        assert _status(env, "s-status-open") == "archived"
+        assert env.conn.execute(
+            "SELECT archived_at FROM flow_stories WHERE id='s-status-open'"
+        ).fetchone()[0]
+
+    def test_gated_project_passes_when_clean(self, env):
+        """已开闸且没有 blocker ⇒ 照常推进（token 由门禁签发、触发器兑现）。
+
+        ``flow_stories.project_id`` 一并写上，让 024 的 ``trg_story_complete_gate`` 真的
+        进入判定 —— 只写绑定表时触发器不触发，「token 有没有兑现」这条就验不到。
+        """
+        project = _project(env)
+        _story(env, "s-status-ok", project=project)
+        env.conn.execute(
+            "UPDATE flow_stories SET project_id = ? WHERE id = 's-status-ok'", (project,)
+        )
+        _phase(env, "s-status-ok", status="done")
+        env.conn.execute(
+            "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status) "
+            "VALUES ('t-ok', 'ph-s-status-ok', 's-status-ok', 'T', 1, 'done')"
+        )
+        env.conn.commit()
+        env.conn.execute(
+            "INSERT INTO flow_progress_log (report_id, story_id, task_id, status) "
+            "VALUES ('r-ok', 's-status-ok', 't-ok', 'done')"
+        )
+        env.conn.commit()
+        _enforce(env, project_id=project)
+
+        env.db.update_story_status("s-status-ok", "done")
+
+        assert _status(env, "s-status-ok") == "done"
+        # 触发器消费了那只 token ⇒ 没有未消费的残留
+        assert env.conn.execute(
+            "SELECT COUNT(*) FROM gate_tokens WHERE story_id='s-status-ok'"
+            " AND consumed_at_ms IS NULL"
+        ).fetchone()[0] == 0
+
