@@ -353,6 +353,8 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 031（实例固定模板版本：绑定时刻的快照；存量行默认空串 = 老行，读侧标 legacy）
     ("story_flow_bindings", "flow_version", "TEXT NOT NULL DEFAULT ''"),
     ("story_flow_bindings", "flow_digest", "TEXT NOT NULL DEFAULT ''"),
+    # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
+    ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 本版本**运行时必需**的列（由 :data:`_RUNTIME_COLUMN_DDL` 派生，不另写一份）。
@@ -1100,6 +1102,9 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           agent_id             TEXT NOT NULL DEFAULT '',
           device_label         TEXT NOT NULL DEFAULT '',
           branch               TEXT NOT NULL DEFAULT '',
+          -- 执行侧自报的工作区标识（迁移 032）：平台不分配、不校验，
+          -- 只用来在接管时告诉下一个人「上一个人可能还占着这个目录」。
+          workspace_id         TEXT NOT NULL DEFAULT '',
           state                TEXT NOT NULL
                                CHECK (state IN ('running','blocked','cancel_requested','stopped','orphaned','expired')),
           started_at_ms        INTEGER NOT NULL,

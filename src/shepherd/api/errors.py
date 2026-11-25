@@ -76,6 +76,11 @@ CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
 #: 与 ``delivery_not_found`` / ``acceptance_not_found`` 同一口径 —— 一个资源
 #: 不存在就用它自己的码，客户端才能按 code 分支（本批已回填契约 enum）。
 CODE_OPERATION_NOT_FOUND = "operation_not_found"
+#: 接管前置检查（接管安全批）：租约过期 ≠ 旧进程已停。旧 run 的心跳还在静默窗口内
+#: ⇒ 409 ``takeover_unconfirmed``。**不是** ``already_claimed``（那只判未过期的
+#: active 租约）：客户端的一步动作不同 —— 前者要 stop-confirm 或等窗口，后者要
+#: 先 release。契约 ``Error.code`` enum 已同批回填（本批扩展契约，非漂移）。
+CODE_TAKEOVER_UNCONFIRMED = "takeover_unconfirmed"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -109,6 +114,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,
         CODE_OPERATION_NOT_FOUND,
+        CODE_TAKEOVER_UNCONFIRMED,
     }
 )
 

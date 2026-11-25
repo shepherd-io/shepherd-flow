@@ -381,7 +381,13 @@ def test_reassign_with_empty_to_uid_withdraws_the_assignment(world: World):
     response = _reassign(world, maintainer, to_uid="")
 
     assert response.status == 200, response.payload
-    assert set(response.payload) == {"inherited", "base_ref", "handoff_commit"}
+    assert set(response.payload) == {
+        "inherited",
+        "base_ref",
+        "handoff_commit",
+        "previous_workspace_id",
+    }
+    assert response.payload["previous_workspace_id"] == ""  # 没有历史 run ⇒ 空串
     task = _one(world, "SELECT assignee, revision FROM flow_tasks WHERE id = ?", (TASK,))
     assert task["assignee"] == ""
     assert int(task["revision"]) == before + 1

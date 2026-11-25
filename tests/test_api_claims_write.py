@@ -542,11 +542,13 @@ def test_start_run_creates_a_running_row(world: World):
         "claim_id",
         "fence",
         "branch",
+        "workspace_id",
         "state",
         "started_at_ms",
         "heartbeat_at_ms",
         "stop_confirmed_at_ms",
     }
+    assert body["workspace_id"] == ""  # 没申报 ⇒ 空串（可选字段，空 = 未申报）
     assert body["state"] == "running"
     assert body["task_id"] == TASK
     assert body["claim_id"] == claim.payload["claim_id"]

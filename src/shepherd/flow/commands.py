@@ -87,6 +87,11 @@ CODE_GATE_BLOCKED = "gate_blocked"
 CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
 CODE_IDEMPOTENCY_MISMATCH = "idempotency_mismatch"
 CODE_IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
+#: 接管前置检查（设计 ``docs/design/takeover.md``）：租约过期 ≠ 旧进程停了。
+#: 旧 run 的心跳还在静默窗口内时，服务端**没有证据**说它已停 ⇒ 拒绝改派，
+#: 逼调用方先 ``stop-confirm`` 或等窗口过去。不是「任务仍被领取」的那一档
+#: （``already_claimed`` 只判未过期的 active 租约），所以单独立码。
+CODE_TAKEOVER_UNCONFIRMED = "takeover_unconfirmed"
 CODE_INTERNAL_ERROR = "internal_error"
 
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
@@ -172,6 +177,7 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_ACCEPTANCE_CLOSED: 409,
     CODE_IDEMPOTENCY_MISMATCH: 409,
     CODE_IDEMPOTENCY_IN_PROGRESS: 409,
+    CODE_TAKEOVER_UNCONFIRMED: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -789,6 +795,20 @@ def reassign(
     3. 无可用 commit ⇒ ``inherited=False``，两字段都是空串。空串的语义是
        **「沿用任务原基线」** —— 内核不保存仓库基线分支名，所以不编一个出来。
 
+    🔴 **接管前置检查**（第四道，见 ``docs/design/takeover.md``）：租约过期只说明
+    「租约不再权威」，不说明「旧进程停了」。旧 run 还没进终止态、且最近一次心跳
+    距 ``now`` 不到 :func:`takeover_silence_ms`（默认 300000ms，env
+    ``SHEPHERD_TAKEOVER_SILENCE_MS`` 可覆盖）⇒ 409 ``takeover_unconfirmed``
+    （``details`` 带 ``run_id`` / ``silent_for_ms`` / ``silence_window_ms`` /
+    ``hint``）。静默超窗 ⇒ 放行，并在 ``task.reassigned`` 的 payload 里记
+    ``takeover_silent_for_ms`` —— 那是「我们凭什么认为它停了」的唯一证据。
+    已 ``stop-confirm`` 的 run 是终止态 ⇒ 不进这一步，直接放行。
+    没有 run、或 run 已结束 ⇒ 不拦（与加这道检查之前的行为一致）。
+
+    响应里带 ``previous_workspace_id``（上一条 run 申报的工作区标识，空串 = 未申报）：
+    新执行者据此判断要不要换目录 —— 服务端**不**替他分配工作区（规则②：一人一
+    worktree 是执行侧的纪律，平台只把事实传下去）。
+
     继承基点的落点是**上一条领取行**的 ``handoff_commit``（该列的用途就是
     「撤权/改派时的继承基点」）；一条历史领取行都没有时，只体现在事件与响应里。
 
@@ -840,7 +860,30 @@ def reassign(
                     fence=int(held["fence"] or 0),
                 )
 
+            # ── 接管前置检查（docs/design/takeover.md 规则①）─────────────────
+            # 租约刚过期 ≠ 旧进程停了：旧 run 若还在窗口内报过活，服务端就没有证据
+            # 说它已经停 —— 此时换人，两个人会同时动同一份工作区。宁可让调用方先
+            # stop-confirm（或等窗口过去），也不假装我们能杀进程（§7.3 能力边界）。
+            window = takeover_silence_ms()
+            live_run = _live_run_of_task(conn, task_s)
+            takeover_silent_for_ms: int | None = None
+            if live_run is not None:
+                silent_for = max(0, now - int(live_run["heartbeat_at_ms"] or 0))
+                if silent_for < window:
+                    return _fail(
+                        CODE_TAKEOVER_UNCONFIRMED,
+                        f"旧执行者 run={live_run['run_id']} 的心跳只静默 {silent_for}ms"
+                        f"（窗口 {window}ms）：没证据说它已停，不能接管",
+                        run_id=str(live_run["run_id"]),
+                        silent_for_ms=silent_for,
+                        silence_window_ms=window,
+                        hint="先 stop-confirm 或等静默窗口",
+                    )
+                # 静默超窗口 ⇒ 允许接管，但把「我们凭什么认为它停了」记进事件。
+                takeover_silent_for_ms = silent_for
+
             previous = str(task["assignee"] or "").strip()
+            previous_workspace_id = _last_run_workspace_id(conn, task_s)
             handoff = _last_released_commit(conn, task_s)
             if handoff is None:
                 inherited = False
@@ -891,6 +934,14 @@ def reassign(
                     "base_ref": base_ref,
                     "handoff_commit": handoff_commit,
                     "expired_claims": [str(item["claim_id"]) for item in expired],
+                    "previous_workspace_id": previous_workspace_id,
+                    # 只在「有一条没终止的旧 run 被判定为静默超窗」时出现：
+                    # 0 也是有意义的值（窗口配成 0 的紧急接管）。
+                    **(
+                        {"takeover_silent_for_ms": takeover_silent_for_ms}
+                        if takeover_silent_for_ms is not None
+                        else {}
+                    ),
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
@@ -906,6 +957,7 @@ def reassign(
                     "inherited": inherited,
                     "base_ref": base_ref,
                     "handoff_commit": handoff_commit,
+                    "previous_workspace_id": previous_workspace_id,
                     "revision": current + 1,
                 },
                 revision=current + 1,
@@ -1225,6 +1277,7 @@ def start_run(
     fence: int,
     branch: str,
     device_label: str = "",
+    workspace_id: str = "",
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
@@ -1239,6 +1292,11 @@ def start_run(
        落成 ``expired``（顺带解锁任务）再回 ``lease_expired``
     2. ``fence`` 等于这条 claim 的 fence —— 旧 fence 一律 ``stale_fence``
     3. 领取人就是当前主体 —— 否则 ``not_task_responsible``
+
+    ``workspace_id`` 是**执行侧自报**的工作区标识（worktree 路径 / 目录名，由执行者
+    自己生成）：平台不分配、不校验、不去磁盘上看它存不存在 —— 它只把「这一次执行
+    在哪干活」记下来，好用在后来的接管里告诉下一个人「可能要换目录」
+    （见 ``docs/design/takeover.md`` 规则②）。空串 = 没申报，读侧如实返回空串。
 
     🔴 **只写 ``runs`` 一张表**：任务状态与 ``revision`` 归 claim / release 管。
     Run 的生命周期只落 ``run.*`` 事件，不回写 ``flow_tasks`` —— 同一个事实若有两个
@@ -1260,11 +1318,13 @@ def start_run(
 
     now = _now(now_ms)
     label = str(device_label or "")
+    workspace = str(workspace_id or "").strip()
     body = {
         "claim_id": claim_s,
         "fence": fence_i,
         "branch": branch_s,
         "device_label": label,
+        "workspace_id": workspace,
     }
     try:
         with _transaction(conn, path=path) as conn:
@@ -1324,9 +1384,9 @@ def start_run(
             conn.execute(
                 "INSERT INTO runs "
                 "(run_id, task_id, claim_id, fence, uid, agent_id, device_label, branch,"
-                " state, started_at_ms, heartbeat_at_ms, stop_requested_at_ms,"
+                " workspace_id, state, started_at_ms, heartbeat_at_ms, stop_requested_at_ms,"
                 " stop_confirmed_at_ms, ended_at_ms, note) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL, NULL, NULL, '')",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL, NULL, NULL, '')",
                 (
                     run_id,
                     task_s,
@@ -1336,6 +1396,7 @@ def start_run(
                     subject.handle or subject.kind,
                     label,
                     branch_s,
+                    workspace,
                     now,
                     now,
                 ),
@@ -1353,6 +1414,7 @@ def start_run(
                     "claim_id": claim_s,
                     "branch": branch_s,
                     "device_label": label,
+                    "workspace_id": workspace,
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
@@ -1368,6 +1430,7 @@ def start_run(
                     "claim_id": claim_s,
                     "fence": fence_i,
                     "branch": branch_s,
+                    "workspace_id": workspace,
                     "state": "running",
                     "started_at_ms": now,
                     "heartbeat_at_ms": now,
@@ -1398,6 +1461,72 @@ RUN_LEASE_DEFAULT_MS = 90_000
 #: run 的**终止态**：进入之后任何 run 写操作都是 409 —— 平台无法拦住旧执行者
 #: 继续干活，能保证的只有「它的写不再改权威状态」（设计 §7.3）。
 TERMINAL_RUN_STATES = ("stopped", "orphaned", "expired")
+
+#: 接管静默窗口的默认长度：旧 run 的心跳停在这个窗口**之内** ⇒ 不能断言它已停。
+#: 设计见 ``docs/design/takeover.md``（租约过期 ≠ 进程停止）。
+#: 窗口取值要对齐「心跳 15 秒 / 容忍连续丢 4 次」的同一套假设（§7.2）：4 × 15s = 60s
+#: 是心跳级判断，而接管是**换人**，代价高得多 ⇒ 默认给到 5 分钟。
+TAKEOVER_SILENCE_MS_DEFAULT = 300_000
+#: 现场与测试可覆盖（``SHEPHERD_TAKEOVER_SILENCE_MS``）：窗口是策略参数，不是事实。
+TAKEOVER_SILENCE_MS_ENV = "SHEPHERD_TAKEOVER_SILENCE_MS"
+
+
+def takeover_silence_ms() -> int:
+    """接管静默窗口（毫秒）。env 覆盖；非法或负数 ⇒ 退回默认值（不炸、不放水）。
+
+    0 是**合法**值：等于「只要心跳不在当前这一刻就算停」——测试与紧急运维用，
+    生产不该设 0（那等于取消前置检查）。
+    """
+    raw = str(os.environ.get(TAKEOVER_SILENCE_MS_ENV, "") or "").strip()
+    if not raw:
+        return TAKEOVER_SILENCE_MS_DEFAULT
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return TAKEOVER_SILENCE_MS_DEFAULT
+    return value if value >= 0 else TAKEOVER_SILENCE_MS_DEFAULT
+
+
+def _live_run_of_task(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
+    """该任务最近一条**还没终止**的 run（``stopped`` / ``orphaned`` / ``expired`` 不算）。
+
+    取「最近打过心跳」的那条：一个任务可能有多次执行（换人、重跑），真正可能还在
+    动同一份代码目录的是**心跳最新**的那个。表不存在 ⇒ ``None``（老库不拦改派）。
+    """
+    marks = ",".join("?" for _ in TERMINAL_RUN_STATES)
+    try:
+        return conn.execute(
+            "SELECT * FROM runs WHERE task_id = ? "
+            f"AND state NOT IN ({marks}) "
+            "ORDER BY heartbeat_at_ms DESC, started_at_ms DESC LIMIT 1",
+            (str(task_id), *TERMINAL_RUN_STATES),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def _workspace_id_of_run(run: sqlite3.Row | None) -> str:
+    """run 上申报的工作区标识；列不存在（032 之前的老库）⇒ 空串，不猜。"""
+    if run is None or "workspace_id" not in run.keys():
+        return ""
+    return str(run["workspace_id"] or "")
+
+
+def _last_run_workspace_id(conn: sqlite3.Connection, task_id: str) -> str:
+    """该任务**最后一次**执行申报的工作区标识（改派响应里的 ``previous_workspace_id``）。
+
+    取「最近开始的那条 run」，与上面按心跳取值不同：这里要回答的是「上一个人在哪
+    干活的」，不是「谁可能还活着」。两条 run 都可能是同一条，但判据不同就不共用查询。
+    """
+    try:
+        row = conn.execute(
+            "SELECT * FROM runs WHERE task_id = ? "
+            "ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+            (str(task_id),),
+        ).fetchone()
+    except sqlite3.Error:
+        return ""
+    return _workspace_id_of_run(row)
 
 
 def _read_run(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
@@ -1546,7 +1675,7 @@ def _renew_lease(conn: sqlite3.Connection, claim: sqlite3.Row, *, now: int) -> i
 
 def _run_payload(run: sqlite3.Row, *, state: str) -> dict[str, Any]:
     """契约 ``components.schemas.Run`` 的字段集（block / stop-confirm 的回执）。"""
-    return {
+    payload: dict[str, Any] = {
         "run_id": str(run["run_id"] or ""),
         "task_id": str(run["task_id"] or ""),
         "claim_id": str(run["claim_id"] or ""),
@@ -1561,6 +1690,10 @@ def _run_payload(run: sqlite3.Row, *, state: str) -> dict[str, Any]:
             else int(run["stop_confirmed_at_ms"])
         ),
     }
+    # 032 之前的老库没有这一列：如实缺席（读侧也不编空串字段，见迁移 032 头注释）。
+    if "workspace_id" in run.keys():
+        payload["workspace_id"] = str(run["workspace_id"] or "")
+    return payload
 
 
 def heartbeat(

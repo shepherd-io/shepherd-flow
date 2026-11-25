@@ -358,11 +358,13 @@ def test_block_sets_state_and_emits_an_event(world: World):
         "claim_id",
         "fence",
         "branch",
+        "workspace_id",
         "state",
         "started_at_ms",
         "heartbeat_at_ms",
         "stop_confirmed_at_ms",
     }
+    assert body["workspace_id"] == ""  # 没申报 ⇒ 空串（契约：可选字段，空 = 未申报）
     assert body["state"] == "blocked"
     assert body["run_id"] == run["run_id"]
 

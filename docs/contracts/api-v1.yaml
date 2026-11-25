@@ -208,6 +208,12 @@ paths:
                 fence: {type: integer}
                 branch: {type: string, example: "task/task-1a2b3c4d/r-run-9f8e7d6c"}
                 device_label: {type: string}
+                workspace_id:
+                  type: string
+                  description: >-
+                    执行侧自报的工作区标识（worktree 路径 / 目录名）。平台不分配、
+                    不校验，只落账；用于接管时告诉下一个执行者可能要换目录。
+                    空串/缺省 = 没申报。
       responses:
         "201":
           description: 已登记
@@ -403,6 +409,14 @@ paths:
         字段仍然必填 —— 缺字段是 400，空串是一个明确定义的撤回动作。
         撤回同样要求任务无 active 领取（否则 409 already_claimed），
         继承基点的计算与落点逻辑与改派完全一致。
+
+        🔴 **接管前置检查**：租约过期 ≠ 旧进程停了。该任务若还有一条没结束的 run
+        （state 不在 stopped/orphaned/expired），且它最近一次心跳距今不到静默窗口
+        （默认 300000ms，`SHEPHERD_TAKEOVER_SILENCE_MS` 可覆盖）⇒ 409
+        `takeover_unconfirmed`。先 `POST /v1/runs/{runId}/stop-confirm`，或等心跳
+        静默超过窗口再改派。静默超窗时放行，事件 `task.reassigned` 的 payload 记
+        `takeover_silent_for_ms`（「凭什么认为它停了」的唯一证据）。
+        没有 run、run 已结束、或 run 已 stop-confirm ⇒ 不拦。
       parameters:
         - $ref: "#/components/parameters/TaskId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -430,8 +444,15 @@ paths:
                   inherited: {type: boolean}
                   base_ref: {type: string}
                   handoff_commit: {type: string}
+                  previous_workspace_id:
+                    type: string
+                    description: >-
+                      该任务最后一条 run 申报的工作区标识（空串 = 没申报）。
+                      新执行者据此判断要不要换目录 —— 平台不分配工作区。
         "409":
-          description: 任务仍有 active claim / 无权限
+          description: >-
+            任务仍有 active claim（already_claimed）/ 旧执行者未被确认停止
+            （takeover_unconfirmed）/ 无权限
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -592,6 +613,7 @@ components:
             - no_active_claim
             - stale_fence
             - lease_expired
+            - takeover_unconfirmed
             - dependency_unmet
             - version_conflict
             - idempotency_mismatch
@@ -757,6 +779,11 @@ components:
         claim_id: {type: string}
         fence: {type: integer}
         branch: {type: string}
+        workspace_id:
+          type: string
+          description: >-
+            执行侧自报的工作区标识（空串 = 没申报）。平台不分配、不校验 ——
+            它是坐标，不是权限；接管时用来提醒新执行者可能要换目录。
         state: {type: string, enum: [running, blocked, cancel_requested, stopped, orphaned, expired]}
         started_at_ms: {type: integer}
         heartbeat_at_ms: {type: integer}

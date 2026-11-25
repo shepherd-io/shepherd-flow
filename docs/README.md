@@ -58,6 +58,7 @@
 面向「把 Story/Flow 通过接口开放出去」的一组文档。**只读读面已实现（部署件见 `deploy/` 与 [api-deploy.md](api-deploy.md)）；写面仍在设计阶段**。
 
 - [design/api-and-state-integrity.md](design/api-and-state-integrity.md) — 权威边界、身份四级判定、领取与租约、交付与独立验收、发布门禁、风险取舍
+- [design/takeover.md](design/takeover.md) — 接管安全：租约过期 ≠ 进程停止（前置检查 `takeover_unconfirmed` / 静默窗口 / 工作区标识 / 服务端能力边界）
 - [design/release-gate.md](design/release-gate.md) — 门禁 fail-closed 细则：判不了 = 不放行（`check_error`）、三种「判不了」的处置、可观测性与 doctor F4
 - [contracts/release-gate.md](contracts/release-gate.md) — 门禁契约：release_gate / gate_token / 触发器兜底 / 代码托管钩子契约
 - [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，20 个操作）
@@ -74,6 +75,7 @@
 | [design/message-reliability.md](design/message-reliability.md) | `src/shepherd/gateway/run_feishu.py`、`core.py`、`router.py` |
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
+| [design/takeover.md](design/takeover.md) | `src/shepherd/flow/commands.py`、`src/shepherd/api/app.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/032_run_workspace_id.sql` |
 | [design/skills.md](design/skills.md) | `src/shepherd/skills/`、`src/shepherd/tools/` |
 | [design/business-line.md](design/business-line.md) | `src/shepherd/flow/business_line.py`、`business_line_store.py`、`business_line_events.py`、`src/shepherd/gateway/business_line_injector.py`、`src/shepherd/gateway/business_line_task.py`、`src/shepherd/learning/business_line_analyzer.py`、`src/shepherd/gateway/flow_enforcer.py`、`src/shepherd/flow/db.py`、`src/shepherd/skills/usage_tracker.py`、`src/shepherd/process/confirmation.py` |
 | [design/tool-system.md](design/tool-system.md) | `src/shepherd/tools/`、`src/shepherd/core/loop.py` |

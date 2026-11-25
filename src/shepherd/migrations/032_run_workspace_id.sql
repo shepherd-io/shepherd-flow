@@ -1,0 +1,34 @@
+-- 032: 接管安全 —— runs 增加执行侧自报的工作区标识
+-- Takeover safety · Self-reported workspace identity on every run.
+--
+-- 对应设计：docs/design/takeover.md（规则②：一人一 worktree，服务端不共享工作区）
+-- 对应契约：docs/contracts/api-v1.yaml → components.schemas.Run.workspace_id
+--           POST /v1/claims/{claimId}/runs 的 requestBody.workspace_id（可选）
+--           POST /v1/tasks/{taskId}/reassign 的 200.previous_workspace_id
+-- 对应代码：src/shepherd/flow/commands.py::start_run（写）
+--           src/shepherd/flow/commands.py::reassign（读，回给新执行者）
+--
+-- requires-table: runs
+--
+-- 为什么需要：租约过期后接管只是「换人 + 换 fence」，旧进程可能仍在同一份代码
+-- 目录里改文件 —— 服务端拦不住它（设计 api-and-state-integrity.md §7.3）。能做的
+-- 只有两件事：① 没证据说它停了就别接管（takeover_unconfirmed，见 commands.reassign）；
+-- ② 把「上一次执行在哪干活」记下来，让新执行者知道自己该换目录。
+-- 本列就是第 ② 件事的落点。
+--
+-- 口径（自报，不校验）：
+--   workspace_id = **执行侧**自己生成的工作区标识（worktree 路径 / 目录名）
+--   🔴 平台不分配、不校验、也不去磁盘上看它存不存在 —— 它是坐标，不是权限。
+--      服务端一旦开始「管理」工作区，就变成了它做不到的承诺（跨机、跨运行时）。
+--   空串 = 没申报（老客户端 / 老行），读侧如实返回空串。
+--
+-- 🔴 存量行不回填：032 之前的 run 行没有「当时在哪干活」这个事实，ADD COLUMN 的
+--    默认空串就是如实取值。拿今天的目录去回填历史执行 = 编造当时的事实。
+--
+-- 幂等性：ALTER TABLE ... ADD COLUMN 由 MigrationRunner 做存在性预检（重跑跳过）。
+-- 🔴 运行时由 ensure_schema 自愈：生产 flow.db **不跑** MigrationRunner，本文件是
+--    可审阅的契约与 repair 基线；同一列在
+--    src/shepherd/flow/db.py::_RUNTIME_COLUMN_DDL 与 CREATE TABLE runs
+--    里各有一份（**改一处要改三处**：这里、flow/db.py 的 CREATE、_RUNTIME_COLUMN_DDL）。
+
+ALTER TABLE runs ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';

@@ -176,6 +176,10 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 
 接管时新建工作区（分支名含 `run_id`），不原地复用；旧工作区只读保留供取证；主干只接受当前 fence 的合并。
 
+**落地细则见 [takeover.md](takeover.md)**：接管前的确认检查（`409 takeover_unconfirmed`）、
+静默窗口（`SHEPHERD_TAKEOVER_SILENCE_MS`）、`runs.workspace_id` 与改派响应里的
+`previous_workspace_id`，以及「服务端能力边界」那张表。
+
 ### 7.4 过期不可补交
 
 旧 fence 的交付一律拒绝，且不允许「事后补交证据」翻案。否则 fence 形同虚设。

@@ -237,8 +237,12 @@ def test_reassign_switches_assignee_and_reports_the_three_facts(world: World):
     response = _reassign(world, maintainer)
 
     assert response.status == 200, response.payload
-    assert set(response.payload) == {"inherited", "base_ref", "handoff_commit"}
-    assert response.payload == {"inherited": False, "base_ref": "", "handoff_commit": ""}
+    assert set(response.payload) == {
+        "inherited", "base_ref", "handoff_commit", "previous_workspace_id"
+    }
+    assert response.payload == {
+        "inherited": False, "base_ref": "", "handoff_commit": "", "previous_workspace_id": ""
+    }
 
     task = _one(world, "SELECT assignee, revision FROM flow_tasks WHERE id = ?", (TASK,))
     assert task["assignee"] == DEVELOPER2

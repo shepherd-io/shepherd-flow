@@ -576,6 +576,8 @@ class ApiApp:
             fence=_require_int(body, "fence"),
             branch=_require_text(body, "branch"),
             device_label=_optional_text(body, "device_label"),
+            # 执行侧自报的工作区标识（可缺省）：平台不分配、不校验，只落账
+            workspace_id=_optional_text(body, "workspace_id"),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
@@ -1007,6 +1009,7 @@ _RUN_FIELDS: tuple[str, ...] = (
     "claim_id",
     "fence",
     "branch",
+    "workspace_id",
     "state",
     "started_at_ms",
     "heartbeat_at_ms",
@@ -1064,8 +1067,14 @@ VERDICTS: tuple[str, ...] = ("pass", "reject", "undecidable")
 
 #: ``POST /v1/tasks/{taskId}/reassign`` 的 200 schema（批次 E）：三样事实，
 #: 一个不多一个不少 —— ``assignee`` / ``revision`` 是命令层给接口层自用的，
-#: 契约这一小节没声明，就不许外泄。
-_REASSIGN_FIELDS: tuple[str, ...] = ("inherited", "base_ref", "handoff_commit")
+#: 契约这一小节没声明，就不许外泄。``previous_workspace_id`` 是接管事实：
+#: 上一条 run 申报的工作区标识（空串 = 没申报），让新执行者判断要不要换目录。
+_REASSIGN_FIELDS: tuple[str, ...] = (
+    "inherited",
+    "base_ref",
+    "handoff_commit",
+    "previous_workspace_id",
+)
 
 #: ``POST /v1/tasks/{taskId}/decline`` 的 200 schema（新增契约操作）：三样事实。
 #: 不把 ``from_uid`` 外泄 —— 契约这一小节只声明这三个字段（`assignee` 恒为空串）。
@@ -1209,6 +1218,7 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         errors.CODE_VERSION_CONFLICT,
         errors.CODE_IDEMPOTENCY_MISMATCH,
         errors.CODE_IDEMPOTENCY_IN_PROGRESS,
+        errors.CODE_TAKEOVER_UNCONFIRMED,
     }
 )
 
