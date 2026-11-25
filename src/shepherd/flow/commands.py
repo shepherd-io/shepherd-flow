@@ -70,6 +70,7 @@ CODE_INVALID_ARGUMENT = "invalid_argument"
 CODE_STORY_NOT_FOUND = "story_not_found"
 CODE_TASK_NOT_FOUND = "task_not_found"
 CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
+CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
 CODE_PROJECT_NOT_FOUND = "project_not_found"
 CODE_ALREADY_CLAIMED = "already_claimed"
 CODE_NO_ACTIVE_CLAIM = "no_active_claim"
@@ -91,6 +92,8 @@ _IDEM_PATH = {
     "dispatch": "flow.commands.dispatch",
     "claim": "flow.commands.claim",
     "submit_delivery": "flow.commands.submit_delivery",
+    "create_acceptance": "flow.commands.create_acceptance",
+    "record_verdict": "flow.commands.record_verdict",
     "accept": "flow.commands.accept",
     "complete": "flow.commands.complete",
     "archive": "flow.commands.archive",
@@ -108,6 +111,18 @@ _REQUIRED_TABLES = {
     "dispatch": ("project_members", "domain_events"),
     "claim": ("project_members", "task_claims", "domain_events"),
     "submit_delivery": ("project_members", "task_claims", "delivery_manifests", "domain_events"),
+    "create_acceptance": (
+        "project_members",
+        "delivery_manifests",
+        "acceptance_tasks",
+        "domain_events",
+    ),
+    "record_verdict": (
+        "project_members",
+        "delivery_manifests",
+        "acceptance_tasks",
+        "domain_events",
+    ),
     "accept": ("project_members", "delivery_manifests", "acceptance_tasks", "domain_events"),
     "complete": ("project_members", "domain_events"),
     "archive": ("project_members", "domain_events"),
@@ -135,6 +150,7 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_STORY_NOT_FOUND: 404,
     CODE_TASK_NOT_FOUND: 404,
     CODE_DELIVERY_NOT_FOUND: 404,
+    CODE_ACCEPTANCE_NOT_FOUND: 404,
     CODE_PROJECT_NOT_FOUND: 404,
     CODE_ALREADY_CLAIMED: 409,
     CODE_NO_ACTIVE_CLAIM: 409,
@@ -1930,7 +1946,7 @@ def _expire_claims(
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# ⑤ accept（独立验收 + 结论）
+# ⑤ 验收（两步：create_acceptance / record_verdict；一次成型：accept）
 # ══════════════════════════════════════════════════════════════════════════
 
 _VERDICTS = ("pass", "reject", "undecidable")
@@ -1940,6 +1956,502 @@ _VERDICT_STATE = {
     "reject": "rejected",
     "undecidable": "undecidable",
 }
+#: 验收的「未完成」态：``idx_at_open`` 只对这组状态生效（同一交付至多一条 open）。
+_ACCEPTANCE_PENDING_STATES = ("open", "in_review")
+#: 被同一交付的下一次验收顶替掉的终态。023 的 CHECK 里没有这个值 —— 由 029 迁移补上
+#: （``flow/db.py::ensure_schema`` 与 ``docs/contracts/state-integrity-schema.sql`` 同步）。
+_ACCEPTANCE_SUPERSEDED = "superseded"
+
+
+def _delivery_context(
+    conn: sqlite3.Connection, delivery_id: str
+) -> tuple[sqlite3.Row | None, sqlite3.Row | None, str]:
+    """交付行 + 所属任务 + 项目（两步验收共用的取数前置）。"""
+    delivery = conn.execute(
+        "SELECT delivery_id, task_id, state, submitted_by_uid, manifest_digest "
+        "FROM delivery_manifests WHERE delivery_id = ?",
+        (str(delivery_id),),
+    ).fetchone()
+    if delivery is None:
+        return None, None, ""
+    task = _read_task(conn, str(delivery["task_id"] or ""))
+    story_s = str(task["story_id"] or "") if task is not None else ""
+    return delivery, task, subjects.project_of_story(conn, story_s)
+
+
+def _acceptance_row(conn: sqlite3.Connection, acceptance_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT acceptance_id, delivery_id, criteria_version, assignee_uid, state,"
+        " verdict, self_review, evidence_json, created_at_ms, decided_at_ms "
+        "FROM acceptance_tasks WHERE acceptance_id = ?",
+        (str(acceptance_id),),
+    ).fetchone()
+
+
+def _acceptance_independence(
+    conn: sqlite3.Connection,
+    delivery: sqlite3.Row,
+    acceptor_uid: str,
+    acceptor_owner: str,
+) -> tuple[str, authz.Decision]:
+    """验收独立性判据（**沿用** :func:`authz.acceptance_independence`，不另造口径）。
+
+    ``acceptor_owner`` 由调用方给：已验主体自带归属（``subject.owner_uid``）时直接用它，
+    不为「再查一次库」造第二个口径；只有「指定别人来验收」的场景才用
+    :func:`authz.owner_uid_of` 取归属（查不到 ⇒ 空串 ⇒ fail closed ``owner_unknown``）。
+
+    返回 ``(交付人 uid, 判定)``；判定只表达「能不能由这个人验收这份交付」。
+    """
+    submitter_uid = str(delivery["submitted_by_uid"] or "")
+    submitter_owner = authz.owner_uid_of(submitter_uid, conn=conn)
+    decision = authz.acceptance_independence(
+        subjects.AuthzSubject(submitter_uid, submitter_owner),
+        subjects.AuthzSubject(acceptor_uid, acceptor_owner),
+    )
+    return submitter_uid, decision
+
+
+def _open_acceptance(
+    conn: sqlite3.Connection,
+    *,
+    delivery: sqlite3.Row,
+    project: str,
+    subject: subjects.Subject,
+    acceptor_uid: str,
+    acceptor_owner: str,
+    criteria_version: str,
+    evidence: dict[str, Any],
+    now: int,
+    request_id: str,
+    idempotency_key: str,
+    emit_created: bool,
+) -> tuple[CommandResult | None, str, list[str]]:
+    """在当前事务内建一条 **open** 验收（不建事务 / 不做幂等 / 不验凭据）。
+
+    返回 ``(未通过的结果, acceptance_id, 被顶替的旧 acceptance_id)``：成功时结果位是
+    ``None``（注意 ``CommandResult.__bool__`` 是 ``ok``，所以调用方必须判 ``is not None``）。
+
+    **取代语义**（设计裁定 2026-11-25）：同一交付**再建**验收时，先把旧的未完成行标
+    ``superseded``（并写一条事件），再插新行 —— ``idx_at_open`` 因此既不删，也不会把
+    第二次验收永久锁死在 409 上。「至多一条 open」仍由索引兜底。
+    """
+    delivery_s = str(delivery["delivery_id"])
+    task_s = str(delivery["task_id"] or "")
+    submitter_uid, independence = _acceptance_independence(
+        conn, delivery, acceptor_uid, acceptor_owner
+    )
+    if not independence.allowed:
+        return (
+            _fail(
+                independence.code or CODE_SELF_ACCEPTANCE_DENIED,
+                independence.detail or "验收独立性不成立",
+                submitter_uid=submitter_uid,
+            ),
+            "",
+            [],
+        )
+
+    if str(delivery["state"] or "") == _ACCEPTANCE_SUPERSEDED:
+        return _fail(CODE_ACCEPTANCE_CLOSED, "该交付已被顶替（新的交付替代它）"), "", []
+    decided = conn.execute(
+        "SELECT acceptance_id, verdict FROM acceptance_tasks "
+        "WHERE delivery_id = ? AND state = 'done' LIMIT 1",
+        (delivery_s,),
+    ).fetchone()
+    if decided is not None:
+        return (
+            _fail(
+                CODE_ACCEPTANCE_CLOSED,
+                "该交付已有结论（结论不可覆盖：要再验须新建交付）",
+                acceptance_id=str(decided["acceptance_id"]),
+                verdict=str(decided["verdict"] or ""),
+            ),
+            "",
+            [],
+        )
+
+    placeholders = ",".join("?" for _ in _ACCEPTANCE_PENDING_STATES)
+    superseded: list[str] = []
+    stale = conn.execute(
+        f"SELECT acceptance_id, assignee_uid, state FROM acceptance_tasks "
+        f"WHERE delivery_id = ? AND state IN ({placeholders})",
+        (delivery_s, *_ACCEPTANCE_PENDING_STATES),
+    ).fetchall()
+    for row in stale:
+        old_id = str(row["acceptance_id"])
+        conn.execute(
+            f"UPDATE acceptance_tasks SET state = ? WHERE acceptance_id = ? "
+            f"AND state IN ({placeholders})",
+            (_ACCEPTANCE_SUPERSEDED, old_id, *_ACCEPTANCE_PENDING_STATES),
+        )
+        superseded.append(old_id)
+        _emit(
+            conn,
+            "acceptance.superseded",
+            "delivery",
+            delivery_s,
+            subject=subject,
+            project_id=project,
+            payload={
+                "acceptance_id": old_id,
+                "task_id": task_s,
+                "assignee_uid": str(row["assignee_uid"] or ""),
+                "previous_state": str(row["state"] or ""),
+            },
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            now_ms=now,
+        )
+
+    acceptance_id = f"acc-{uuid.uuid4().hex[:12]}"
+    conn.execute(
+        "INSERT INTO acceptance_tasks "
+        "(acceptance_id, delivery_id, criteria_version, assignee_uid, state, verdict,"
+        " self_review, evidence_json, created_at_ms, decided_at_ms) "
+        "VALUES (?, ?, ?, ?, 'open', NULL, 0, ?, ?, NULL)",
+        (
+            acceptance_id,
+            delivery_s,
+            str(criteria_version or "default"),
+            str(acceptor_uid),
+            guard.dumps(evidence),
+            now,
+        ),
+    )
+    if emit_created:
+        _emit(
+            conn,
+            "acceptance.created",
+            "delivery",
+            delivery_s,
+            subject=subject,
+            project_id=project,
+            payload={
+                "acceptance_id": acceptance_id,
+                "task_id": task_s,
+                "criteria_version": str(criteria_version or "default"),
+                "assignee_uid": str(acceptor_uid),
+                "submitted_by_uid": submitter_uid,
+                "superseded": superseded,
+            },
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            now_ms=now,
+        )
+    # 建验收不动任务状态（revision 只在落结论时 +1）
+    return None, acceptance_id, superseded
+
+
+def _decide_acceptance(
+    conn: sqlite3.Connection,
+    *,
+    acceptance: sqlite3.Row,
+    delivery: sqlite3.Row,
+    task: sqlite3.Row | None,
+    project: str,
+    subject: subjects.Subject,
+    verdict: str,
+    note: str,
+    evidence: dict[str, Any],
+    now: int,
+    request_id: str,
+    idempotency_key: str,
+) -> CommandResult:
+    """在当前事务内落结论（不建事务 / 不做幂等 / 不验凭据）。
+
+    🔴 **两道闸，互不假设**：应用层用 ``verdict IS NULL`` 作为更新前置（更新不到就是
+    409，靠 ``rowcount`` 说话）；库层 ``trg_verdict_immutable`` 拦住任何「改已判定值」的
+    直接 UPDATE。应用层不因为「反正是触发器管」而省掉检查，触发器也不假设应用层先查过。
+    """
+    acceptance_id = str(acceptance["acceptance_id"])
+    delivery_s = str(acceptance["delivery_id"] or delivery["delivery_id"])
+    task_s = str(delivery["task_id"] or "")
+    criteria_version = str(acceptance["criteria_version"] or "default")
+    submitter_uid = str(delivery["submitted_by_uid"] or "")
+    current = _revision_of(task)
+
+    stored = guard.loads(acceptance["evidence_json"], {}) or {}
+    merged: dict[str, Any] = dict(stored) if isinstance(stored, dict) else {}
+    merged.update(dict(evidence or {}))
+
+    updated = conn.execute(
+        "UPDATE acceptance_tasks SET state = 'done', verdict = ?, evidence_json = ?,"
+        " decided_at_ms = ? WHERE acceptance_id = ? AND verdict IS NULL",
+        (verdict, guard.dumps(merged), now, acceptance_id),
+    ).rowcount
+    if int(updated or 0) != 1:
+        return _fail(
+            CODE_ACCEPTANCE_CLOSED,
+            "该验收已有结论（结论不可覆盖：要再验须新建验收）",
+            acceptance_id=acceptance_id,
+        )
+
+    if verdict == "pass":
+        conn.execute(
+            "UPDATE delivery_manifests SET state = 'accepted' WHERE delivery_id = ?",
+            (delivery_s,),
+        )
+        conn.execute(
+            "UPDATE delivery_manifests SET state = 'superseded' "
+            "WHERE task_id = ? AND delivery_id != ? AND state IN ('submitted', 'accepted')",
+            (task_s, delivery_s),
+        )
+        conn.execute(
+            "UPDATE flow_tasks SET status = 'done', verified_delivery_id = ?, "
+            "completed_at = datetime('now', 'localtime'), revision = revision + 1 "
+            "WHERE id = ?",
+            (delivery_s, task_s),
+        )
+    else:
+        conn.execute(
+            "UPDATE delivery_manifests SET state = ? WHERE delivery_id = ?",
+            (_VERDICT_STATE[verdict], delivery_s),
+        )
+        conn.execute(
+            "UPDATE flow_tasks SET verified_delivery_id = '', revision = revision + 1 "
+            "WHERE id = ?",
+            (task_s,),
+        )
+
+    _emit(
+        conn,
+        "acceptance.decided",
+        "delivery",
+        delivery_s,
+        subject=subject,
+        project_id=project,
+        before_rev=current,
+        after_rev=current + 1,
+        payload={
+            "acceptance_id": acceptance_id,
+            "task_id": task_s,
+            "verdict": verdict,
+            "criteria_version": criteria_version,
+            "note": note,
+            "submitter_uid": submitter_uid,
+        },
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        now_ms=now,
+    )
+    return CommandResult(
+        True,
+        "",
+        200,
+        {
+            "acceptance_id": acceptance_id,
+            "delivery_id": delivery_s,
+            "task_id": task_s,
+            "verdict": verdict,
+            "state": "done",
+            "criteria_version": criteria_version,
+            "task_status": "done"
+            if verdict == "pass"
+            else str((task["status"] if task is not None else "") or ""),
+            "verified_delivery_id": delivery_s if verdict == "pass" else "",
+            "revision": current + 1,
+        },
+        revision=current + 1,
+    )
+
+
+def create_acceptance(
+    credential: subjects.Credential | None,
+    *,
+    delivery_id: str,
+    assignee_uid: str,
+    criteria_version: str = "default",
+    evidence: dict[str, Any] | None = None,
+    note: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """建一条 **open** 验收（``verdict`` 为空，等 :func:`record_verdict` 落结论）。
+
+    ``acceptance:accept`` = maintainer：建验收是「把验收派给谁」，不是判定本身。
+
+    ``assignee_uid`` 是**接单人**，独立性判据拿它和交付人比（owner 级）。不拿「谁调用了
+    这个接口」比 —— 否则同 owner 的分身可以互相派活、再由自己那一侧判定，等于自己验
+    自己（设计 §8.2）。接单人归属取不到 ⇒ ``owner_unknown``（fail closed）。
+
+    同一交付再建一次：旧的未完成行标 ``superseded`` 后插入新行（不报 409）。
+    """
+    delivery_s = str(delivery_id or "").strip()
+    assignee_s = str(assignee_uid or "").strip()
+    if not delivery_s:
+        return _fail(CODE_INVALID_ARGUMENT, "delivery_id 必填")
+    if not assignee_s:
+        return _fail(CODE_INVALID_ARGUMENT, "assignee_uid 必填")
+    criteria_s = str(criteria_version or "").strip() or "default"
+    evidence_d = dict(evidence or {})
+    body = {
+        "delivery_id": delivery_s,
+        "assignee_uid": assignee_s,
+        "criteria_version": criteria_s,
+        "note": note,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "create_acceptance")
+            if broken is not None:
+                return broken
+            delivery, task, project = _delivery_context(conn, delivery_s)
+            if delivery is None:
+                return _fail(CODE_DELIVERY_NOT_FOUND, f"delivery={delivery_s}")
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="acceptance:accept"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "create_acceptance", body, idempotency_key)
+            if early is not None:
+                return early
+
+            failed, acceptance_id, superseded = _open_acceptance(
+                conn,
+                delivery=delivery,
+                project=project,
+                subject=subject,
+                acceptor_uid=assignee_s,
+                # 「派给别人」⇒ 归属只能从账号账本取；取不到就是 owner_unknown
+                acceptor_owner=authz.owner_uid_of(assignee_s, conn=conn),
+                criteria_version=criteria_s,
+                evidence=evidence_d,
+                now=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                emit_created=True,
+            )
+            if failed is not None:
+                return failed
+
+            current = _revision_of(task)
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "acceptance_id": acceptance_id,
+                    "delivery_id": delivery_s,
+                    "task_id": str(delivery["task_id"] or ""),
+                    "criteria_version": criteria_s,
+                    "assignee_uid": assignee_s,
+                    "state": "open",
+                    "verdict": None,
+                    "self_review": False,
+                    "superseded": superseded,
+                    "revision": current,
+                },
+                revision=current,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def record_verdict(
+    credential: subjects.Credential | None,
+    *,
+    acceptance_id: str,
+    verdict: str,
+    note: str = "",
+    evidence: dict[str, Any] | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """给一条 open 验收落结论（``acceptance:verdict`` = maintainer）。
+
+    三条判据：
+
+    1. **接单身份** —— 只有 ``assignee_uid`` 本人能落结论，别人 ⇒ 403
+       ``not_task_responsible``（``reason=not_acceptance_assignee``）。
+    2. **未判定过** —— ``verdict`` 非空 ⇒ 409 ``acceptance_closed``。
+    3. **不可变** —— 应用层以 ``verdict IS NULL`` 为更新前置，库层
+       ``trg_verdict_immutable`` 兜底；两边都不假设对方一定生效。
+    """
+    acceptance_s = str(acceptance_id or "").strip()
+    verdict_s = str(verdict or "").strip().lower()
+    if not acceptance_s:
+        return _fail(CODE_INVALID_ARGUMENT, "acceptance_id 必填")
+    if verdict_s not in _VERDICTS:
+        return _fail(CODE_INVALID_ARGUMENT, f"verdict 必须是 {'/'.join(_VERDICTS)}")
+
+    now = _now(now_ms)
+    evidence_d = dict(evidence or {})
+    body = {"acceptance_id": acceptance_s, "verdict": verdict_s, "note": note}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "record_verdict")
+            if broken is not None:
+                return broken
+            acceptance = _acceptance_row(conn, acceptance_s)
+            if acceptance is None:
+                return _fail(CODE_ACCEPTANCE_NOT_FOUND, f"acceptance={acceptance_s}")
+            delivery, task, project = _delivery_context(
+                conn, str(acceptance["delivery_id"] or "")
+            )
+            if delivery is None:
+                return _fail(
+                    CODE_DELIVERY_NOT_FOUND,
+                    f"delivery={acceptance['delivery_id']}（验收挂在一份不存在的交付上）",
+                )
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="acceptance:verdict"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "record_verdict", body, idempotency_key)
+            if early is not None:
+                return early
+
+            if str(acceptance["assignee_uid"] or "") != subject.uid:
+                return _fail(
+                    subjects.CODE_NOT_TASK_RESPONSIBLE,
+                    "不是本验收的接单人",
+                    reason="not_acceptance_assignee",
+                    acceptance_id=acceptance_s,
+                )
+            if acceptance["verdict"] is not None or str(acceptance["state"] or "") == "done":
+                return _fail(
+                    CODE_ACCEPTANCE_CLOSED,
+                    "该验收已有结论（结论不可覆盖：要再验须新建验收）",
+                    acceptance_id=acceptance_s,
+                    verdict=str(acceptance["verdict"] or ""),
+                )
+            if str(acceptance["state"] or "") not in _ACCEPTANCE_PENDING_STATES:
+                return _fail(
+                    CODE_ACCEPTANCE_CLOSED,
+                    f"验收状态是 {acceptance['state']}，不能落结论",
+                    acceptance_id=acceptance_s,
+                    state=str(acceptance["state"] or ""),
+                )
+
+            decided = _decide_acceptance(
+                conn,
+                acceptance=acceptance,
+                delivery=delivery,
+                task=task,
+                project=project,
+                subject=subject,
+                verdict=verdict_s,
+                note=note,
+                evidence=evidence_d,
+                now=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+            )
+            _idem_finish(conn, credential, key, decided)
+            return decided
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
 def accept(
@@ -1956,13 +2468,17 @@ def accept(
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """验收一份交付并落结论（``acceptance:accept`` = maintainer）。
+    """一次成型：建验收 + 落结论，**同一个事务**（``acceptance:accept`` = maintainer）。
 
-    两件事（建验收任务 + 落结论）在**同一事务**里完成：中间态对外没有意义，
-    而且「开了验收却没结论」会让 ``idx_at_open`` 卡住下一次验收。
+    拆分的两步形态是 :func:`create_acceptance` / :func:`record_verdict`；这里保留组合是
+    为了「一句话验收」的既有调用方（CLI / 测试）。**行为逐字不变**：
 
-    独立验收判据在 **owner 级**（设计 §8.2）：``authz.acceptance_independence``，
-    ``owner_uid`` 任一方不可得 ⇒ ``owner_unknown``（fail closed，不退回 uid 比较）。
+    - 只写一条 ``acceptance.decided``（中间态没有对外存在过，就不造 ``acceptance.created``）；
+    - 返回同一份 data（含 ``task_status`` / ``verified_delivery_id`` / ``revision``）；
+    - 幂等作用域仍是 ``flow.commands.accept``，老键照旧可重放。
+
+    取代语义与两步形态共用同一段实现（旧 open 行先标 ``superseded``）。独立验收判据在
+    **owner 级**（设计 §8.2）：``owner_uid`` 任一方不可得 ⇒ ``owner_unknown``（fail closed）。
     """
     delivery_s = str(delivery_id or "").strip()
     verdict_s = str(verdict or "").strip().lower()
@@ -1973,10 +2489,11 @@ def accept(
 
     now = _now(now_ms)
     evidence_d = dict(evidence or {})
+    criteria_s = str(criteria_version or "default")
     body = {
         "delivery_id": delivery_s,
         "verdict": verdict_s,
-        "criteria_version": criteria_version,
+        "criteria_version": criteria_s,
         "note": note,
     }
     try:
@@ -1984,17 +2501,9 @@ def accept(
             broken = _precondition(conn, "accept")
             if broken is not None:
                 return broken
-            delivery = conn.execute(
-                "SELECT delivery_id, task_id, state, submitted_by_uid, manifest_digest "
-                "FROM delivery_manifests WHERE delivery_id = ?",
-                (delivery_s,),
-            ).fetchone()
+            delivery, task, project = _delivery_context(conn, delivery_s)
             if delivery is None:
                 return _fail(CODE_DELIVERY_NOT_FOUND, f"delivery={delivery_s}")
-            task_s = str(delivery["task_id"] or "")
-            task = _read_task(conn, task_s)
-            story_s = str(task["story_id"] or "") if task is not None else ""
-            project = subjects.project_of_story(conn, story_s)
             subject = _verify(
                 credential, conn, now_ms=now, project_id=project, action="acceptance:accept"
             )
@@ -2005,121 +2514,39 @@ def accept(
             if early is not None:
                 return early
 
-            submitter_uid = str(delivery["submitted_by_uid"] or "")
-            submitter_owner = authz.owner_uid_of(submitter_uid, conn=conn)
-            independence = authz.acceptance_independence(
-                subjects.AuthzSubject(submitter_uid, submitter_owner),
-                subjects.AuthzSubject(subject.uid, subject.owner_uid),
-            )
-            if not independence.allowed:
-                return _fail(
-                    independence.code or CODE_SELF_ACCEPTANCE_DENIED,
-                    independence.detail or "验收独立性不成立",
-                    submitter_uid=submitter_uid,
-                )
-
-            state = str(delivery["state"] or "")
-            if state == "superseded":
-                return _fail(CODE_ACCEPTANCE_CLOSED, "该交付已被顶替（新的交付替代它）")
-            decided = conn.execute(
-                "SELECT acceptance_id, verdict FROM acceptance_tasks "
-                "WHERE delivery_id = ? AND state = 'done' LIMIT 1",
-                (delivery_s,),
-            ).fetchone()
-            if decided is not None:
-                return _fail(
-                    CODE_ACCEPTANCE_CLOSED,
-                    "该交付已有结论（结论不可覆盖：要再验须新建交付）",
-                    acceptance_id=str(decided["acceptance_id"]),
-                    verdict=str(decided["verdict"] or ""),
-                )
-
-            self_review = 0
-            acceptance_id = f"acc-{uuid.uuid4().hex[:12]}"
-            conn.execute(
-                "INSERT INTO acceptance_tasks "
-                "(acceptance_id, delivery_id, criteria_version, assignee_uid, state, verdict,"
-                " self_review, evidence_json, created_at_ms, decided_at_ms) "
-                "VALUES (?, ?, ?, ?, 'done', ?, ?, ?, ?, ?)",
-                (
-                    acceptance_id,
-                    delivery_s,
-                    str(criteria_version or "default"),
-                    subject.uid,
-                    verdict_s,
-                    self_review,
-                    guard.dumps(evidence_d),
-                    now,
-                    now,
-                ),
-            )
-
-            current = _revision_of(task)
-            if verdict_s == "pass":
-                conn.execute(
-                    "UPDATE delivery_manifests SET state = 'accepted' WHERE delivery_id = ?",
-                    (delivery_s,),
-                )
-                conn.execute(
-                    "UPDATE delivery_manifests SET state = 'superseded' "
-                    "WHERE task_id = ? AND delivery_id != ? AND state IN ('submitted', 'accepted')",
-                    (task_s, delivery_s),
-                )
-                conn.execute(
-                    "UPDATE flow_tasks SET status = 'done', verified_delivery_id = ?, "
-                    "completed_at = datetime('now', 'localtime'), revision = revision + 1 "
-                    "WHERE id = ?",
-                    (delivery_s, task_s),
-                )
-            else:
-                conn.execute(
-                    "UPDATE delivery_manifests SET state = ? WHERE delivery_id = ?",
-                    (_VERDICT_STATE[verdict_s], delivery_s),
-                )
-                conn.execute(
-                    "UPDATE flow_tasks SET verified_delivery_id = '', revision = revision + 1 "
-                    "WHERE id = ?",
-                    (task_s,),
-                )
-
-            _emit(
+            failed, acceptance_id, _superseded = _open_acceptance(
                 conn,
-                "acceptance.decided",
-                "delivery",
-                delivery_s,
+                delivery=delivery,
+                project=project,
                 subject=subject,
-                project_id=project,
-                before_rev=current,
-                after_rev=current + 1,
-                payload={
-                    "acceptance_id": acceptance_id,
-                    "task_id": task_s,
-                    "verdict": verdict_s,
-                    "criteria_version": str(criteria_version or "default"),
-                    "note": note,
-                    "submitter_uid": submitter_uid,
-                },
+                acceptor_uid=subject.uid,
+                acceptor_owner=subject.owner_uid,
+                criteria_version=criteria_s,
+                evidence=evidence_d,
+                now=now,
                 request_id=request_id,
                 idempotency_key=idempotency_key,
-                now_ms=now,
+                emit_created=False,
             )
-            result = CommandResult(
-                True,
-                "",
-                200,
-                {
-                    "acceptance_id": acceptance_id,
-                    "delivery_id": delivery_s,
-                    "task_id": task_s,
-                    "verdict": verdict_s,
-                    "state": "done",
-                    "task_status": "done" if verdict_s == "pass" else str(
-                        (task["status"] if task is not None else "") or ""
-                    ),
-                    "verified_delivery_id": delivery_s if verdict_s == "pass" else "",
-                    "revision": current + 1,
-                },
-                revision=current + 1,
+            if failed is not None:
+                return failed
+            acceptance = _acceptance_row(conn, acceptance_id)
+            if acceptance is None:  # pragma: no cover - 同一事务里刚插进去的行不会消失
+                return _fail(CODE_INTERNAL_ERROR, "验收行写入后读不回来")
+
+            result = _decide_acceptance(
+                conn,
+                acceptance=acceptance,
+                delivery=delivery,
+                task=task,
+                project=project,
+                subject=subject,
+                verdict=verdict_s,
+                note=note,
+                evidence=evidence_d,
+                now=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
             )
             _idem_finish(conn, credential, key, result)
             return result
@@ -2561,6 +2988,7 @@ def revoke_claims(
 
 __all__ = [
     "CODE_ACCEPTANCE_CLOSED",
+    "CODE_ACCEPTANCE_NOT_FOUND",
     "CODE_ALREADY_CLAIMED",
     "CODE_DELIVERY_NOT_FOUND",
     "CODE_DEPENDENCY_UNMET",
@@ -2582,9 +3010,11 @@ __all__ = [
     "archive",
     "claim",
     "complete",
+    "create_acceptance",
     "create_story",
     "dispatch",
     "http_status_for",
+    "record_verdict",
     "release_claim",
     "revoke_claims",
     "start_run",

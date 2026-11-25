@@ -811,6 +811,8 @@ def ensure_schema() -> None:
     # 不该为此多拿写锁（同 _ensure_avatar_state_column 的「只在刚补时写」理由）。
     if any(_missing_runtime_schema(conn).values()):
         _ensure_state_integrity_schema(conn)
+    # 批 D · 029：存量库的 acceptance_tasks.state CHECK 补 'superseded'（重建表，只在缺时做）
+    _ensure_acceptance_state_superseded(conn)
     # ⚠️ 索引必须建在**补列之后**：老库（C1 建的表）此刻刚拿到 state 列，
     #    把它写进上面的 executescript 会在老库上炸（no such column: state）——
     #    `CREATE TABLE IF NOT EXISTS` 不会补列，索引语句却会立刻引用它。
@@ -871,6 +873,95 @@ def _ensure_business_line_columns(conn: sqlite3.Connection) -> None:
     ):
         if name not in cols:
             conn.execute(f"ALTER TABLE business_lines ADD COLUMN {name} {ddl}")
+
+
+def _ensure_acceptance_state_superseded(conn: sqlite3.Connection) -> None:
+    """幂等迁移：给 ``acceptance_tasks.state`` 的 CHECK 补 ``'superseded'``（批 D · 029）。
+
+    **为什么需要重建表**：SQLite 改不了 ``CHECK``，只能「建新表 → 搬数据 → 删旧表 →
+    改名 → 重建索引与触发器」。所以判断条件读的是 ``sqlite_master.sql`` 里有没有这个值，
+    而不是列是否存在（列一直都在）。
+
+    **为什么必须在运行时自愈**：本仓约定 ``flow.db`` 的表由 ``ensure_schema()`` 幂等
+    自愈、**不跑** MigrationRunner（见 migrations/020 头注释与 install.sh 的 doctor
+    说明）。只写进 ``migrations/029_*.sql`` 的老问题就是「测试绿、生产炸」：
+    存量库的 CHECK 还是四个值，命令服务写 ``superseded`` 会撞约束。
+    ``migrations/029_acceptance_superseded.sql`` 是同一件事的可审阅副本 —— **改一处要改两处**。
+
+    ``ensure_schema()`` 被每次读写调用 ⇒ 健康库上只多一条 ``sqlite_master`` 查询，
+    不拿写锁；重建只在「真的缺这个值」时发生一次。
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'acceptance_tasks'"
+    ).fetchone()
+    if row is None or "'superseded'" in str(row[0] or ""):
+        return  # 表还没建（上面的 CREATE 会带新值）/ 已经带新值（重建过即返回）
+
+    # 先把前面几步已补的 DDL 落地，再显式拿写锁；拿到锁后**重查一次**，
+    # 避免两个进程同时自愈时后者按过期快照再重建一遍（重建本身也无损，但没必要）。
+    conn.commit()
+    # 重建期间关掉 FK 校验（SQLite 官方建议的做法）：这里**只搬不改**，
+    # 不该因为存量的孤儿行让整个自愈失败（那会把「能起的库」变成「起不来」）。
+    # PRAGMA 在事务内是空操作 ⇒ 必须在 BEGIN 之前发。
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        fresh = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'acceptance_tasks'"
+        ).fetchone()
+        if fresh is None or "'superseded'" in str(fresh[0] or ""):
+            conn.commit()
+            return
+        conn.execute("DROP TABLE IF EXISTS acceptance_tasks__new")
+        conn.execute(
+            """
+            CREATE TABLE acceptance_tasks__new (
+              acceptance_id    TEXT PRIMARY KEY,
+              delivery_id      TEXT NOT NULL,
+              criteria_version TEXT NOT NULL,
+              assignee_uid     TEXT NOT NULL,
+              state            TEXT NOT NULL DEFAULT 'open'
+                               CHECK (state IN ('open','in_review','done','cancelled','superseded')),
+              verdict          TEXT CHECK (verdict IN ('pass','reject','undecidable')),
+              self_review      INTEGER NOT NULL DEFAULT 0,
+              evidence_json    TEXT NOT NULL DEFAULT '{}',
+              created_at_ms    INTEGER NOT NULL,
+              decided_at_ms    INTEGER,
+              FOREIGN KEY (delivery_id) REFERENCES delivery_manifests(delivery_id) ON DELETE CASCADE
+            )
+            """
+        )
+        # 按列名搬（不写 SELECT *）—— 列顺序变了也不会错位。
+        conn.execute(
+            "INSERT INTO acceptance_tasks__new "
+            "(acceptance_id, delivery_id, criteria_version, assignee_uid, state, verdict,"
+            " self_review, evidence_json, created_at_ms, decided_at_ms) "
+            "SELECT acceptance_id, delivery_id, criteria_version, assignee_uid, state, verdict,"
+            " self_review, evidence_json, created_at_ms, decided_at_ms FROM acceptance_tasks"
+        )
+        conn.execute("DROP TABLE acceptance_tasks")  # 连带丢掉旧索引与触发器（下面重建）
+        conn.execute("ALTER TABLE acceptance_tasks__new RENAME TO acceptance_tasks")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_at_open "
+            "ON acceptance_tasks(delivery_id) WHERE state IN ('open','in_review')"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_at_assignee ON acceptance_tasks(assignee_uid, state)"
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_verdict_immutable
+            BEFORE UPDATE OF verdict ON acceptance_tasks
+            WHEN OLD.verdict IS NOT NULL AND NEW.verdict IS NOT NULL AND NEW.verdict != OLD.verdict
+            BEGIN SELECT RAISE(ABORT, 'verdict is immutable; create a new acceptance attempt'); END
+            """
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
 
 
 def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
@@ -1075,7 +1166,7 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           criteria_version TEXT NOT NULL,
           assignee_uid     TEXT NOT NULL,
           state            TEXT NOT NULL DEFAULT 'open'
-                           CHECK (state IN ('open','in_review','done','cancelled')),
+                           CHECK (state IN ('open','in_review','done','cancelled','superseded')),
           verdict          TEXT CHECK (verdict IN ('pass','reject','undecidable')),
           self_review      INTEGER NOT NULL DEFAULT 0,
           evidence_json    TEXT NOT NULL DEFAULT '{}',

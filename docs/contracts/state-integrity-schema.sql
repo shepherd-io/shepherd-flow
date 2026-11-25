@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS acceptance_tasks (
   criteria_version TEXT NOT NULL,               -- 绑定验收标准版本，不是"最新"
   assignee_uid     TEXT NOT NULL,
   state            TEXT NOT NULL DEFAULT 'open'
-                   CHECK (state IN ('open','in_review','done','cancelled')),
+                   CHECK (state IN ('open','in_review','done','cancelled','superseded')),
   verdict          TEXT CHECK (verdict IN ('pass','reject','undecidable')),
   self_review      INTEGER NOT NULL DEFAULT 0, -- 同 owner：只能当预检，不能推进状态
   evidence_json    TEXT NOT NULL DEFAULT '{}',
@@ -372,3 +372,17 @@ CREATE INDEX IF NOT EXISTS idx_fs_alive_page
   ON flow_stories(project_id, updated_at, id) WHERE deleted_at_ms IS NULL;
 CREATE INDEX IF NOT EXISTS idx_fs_deleted
   ON flow_stories(deleted_at_ms) WHERE deleted_at_ms IS NOT NULL;
+
+-- ─────────────────────────────────────────────────────────────
+-- 十五、批 D 增量（迁移 029）：验收取代语义
+--
+--     acceptance_tasks.state 增加 superseded —— 同一交付**重新建**验收时，旧的未完成行
+--     标 superseded 再插新行（idx_at_open 保留：同一交付仍至多一条 open）。
+--     verdict 仍然不可覆盖；superseded 行没有结论（verdict IS NULL）。
+--
+--     SQLite 改不了 CHECK ⇒ 该值由「重建表」落地：
+--       · 新库：flow/db.py::ensure_schema() 的 CREATE TABLE 直接带新 CHECK；
+--       · 存量库：运行时 _ensure_acceptance_state_superseded() 自愈
+--                 （可审阅副本 = migrations/029_acceptance_superseded.sql）。
+--     本文件的上方 CREATE TABLE 已同步为新 CHECK；此处不再重复可执行 DDL。
+-- ─────────────────────────────────────────────────────────────

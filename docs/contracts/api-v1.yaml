@@ -543,6 +543,8 @@ components:
             - owner_unknown
             - gate_blocked
             - acceptance_closed
+            - delivery_not_found
+            - acceptance_not_found
             - author_mismatch
             - unbound_git_identity
             - git_identity_mismatch

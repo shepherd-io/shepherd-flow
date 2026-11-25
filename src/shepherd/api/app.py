@@ -112,7 +112,8 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/stories/{storyId}/events", "story_events"),
 )
 
-#: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个操作）。
+#: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
+#: 批次 D：交付 / 建验收 / 落结论三个）。
 #: 命中后：鉴权 → 传输解析 → ``flow/commands.py``（事务与 SQL 全在那边）。
 _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/claims", "claim_task", body_required=True),
@@ -123,19 +124,19 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     # 契约这一小节**没有** requestBody（只是通知，没有 fence 可比）⇒ 空 body 合法
     RouteSpec("POST", "/v1/runs/{runId}/stop-request", "run_stop_request"),
     RouteSpec("POST", "/v1/runs/{runId}/stop-confirm", "run_stop_confirm", body_required=True),
+    RouteSpec("POST", "/v1/tasks/{taskId}/deliveries", "submit_delivery", body_required=True),
+    RouteSpec(
+        "POST", "/v1/deliveries/{deliveryId}/acceptances", "create_acceptance", body_required=True
+    ),
+    RouteSpec(
+        "POST", "/v1/acceptances/{acceptanceId}/verdict", "record_verdict", body_required=True
+    ),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
 #: 命中后：鉴权 → 传输解析（Content-Type / JSON body / Idempotency-Key / If-Match）
 #: → 统一 501 ``not_implemented``。
 _PENDING_WRITE_ROUTES: tuple[RouteSpec, ...] = (
-    RouteSpec("POST", "/v1/tasks/{taskId}/deliveries", "submit_delivery", body_required=True),
-    RouteSpec(
-        "POST", "/v1/deliveries/{deliveryId}/acceptances", "create_acceptance", body_required=True
-    ),
-    RouteSpec(
-        "POST", "/v1/acceptances/{acceptanceId}/verdict", "submit_verdict", body_required=True
-    ),
     RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
 )
 
@@ -589,6 +590,62 @@ class ApiApp:
         )
         return _command_response(result, _RUN_FIELDS)
 
+    # ── 写操作（批次 D：交付 / 建验收 / 落结论）──────────────────────────
+
+    def _submit_delivery(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/tasks/{taskId}/deliveries`` —— 不可变交付（201 / 404 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.submit_delivery(
+            credential,
+            task_id=request.path_params.get("taskId", ""),
+            fence=_require_int(body, "fence"),
+            artifacts=_require_artifacts(body),
+            env=_optional_object(body, "env"),
+            commands=_optional_objects(body, "commands"),
+            note=_optional_text(body, "note"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _DELIVERY_FIELDS)
+
+    def _create_acceptance(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/deliveries/{deliveryId}/acceptances`` —— 建 open 验收（201 / 403 / 404 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.create_acceptance(
+            credential,
+            delivery_id=request.path_params.get("deliveryId", ""),
+            assignee_uid=_require_text(body, "assignee_uid"),
+            criteria_version=_require_text(body, "criteria_version"),
+            evidence=_optional_object(body, "evidence"),
+            note=_optional_text(body, "note"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _ACCEPTANCE_FIELDS)
+
+    def _record_verdict(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/acceptances/{acceptanceId}/verdict`` —— 落结论（200 / 403 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.record_verdict(
+            credential,
+            acceptance_id=request.path_params.get("acceptanceId", ""),
+            verdict=_require_verdict(body),
+            note=_optional_text(body, "note"),
+            evidence=_optional_object(body, "evidence"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _VERDICT_FIELDS)
+
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
 
     def _ensure_project_visible(
@@ -882,6 +939,42 @@ _STOP_REQUEST_FIELDS: tuple[str, ...] = (
     "state",
     "stop_requested_at_ms",
 )
+#: 契约 ``components.schemas.Delivery`` 的字段（批次 D）。命令层多给的
+#: ``fence`` / ``evidence_level`` / ``revision`` 是内部事实，**不进**响应 ——
+#: 按 schema 解析的客户端不该见到「实现自己的形状」。
+_DELIVERY_FIELDS: tuple[str, ...] = (
+    "delivery_id",
+    "task_id",
+    "run_id",
+    "manifest_digest",
+    "state",
+    "submitted_at_ms",
+)
+#: 契约 ``components.schemas.Acceptance`` 的字段（批次 D）。``verdict`` 允许 ``null``
+#: （两步形态的第一段就是「建了验收、还没有结论」）。
+_ACCEPTANCE_FIELDS: tuple[str, ...] = (
+    "acceptance_id",
+    "delivery_id",
+    "criteria_version",
+    "assignee_uid",
+    "state",
+    "verdict",
+    "self_review",
+)
+#: ``POST /v1/acceptances/{acceptanceId}/verdict`` 的回执（契约只写 ``200: ok``）。
+#: 落结论**同时**推进交付与任务，所以回执带这三样结果，客户端不必再查一次。
+_VERDICT_FIELDS: tuple[str, ...] = (
+    "acceptance_id",
+    "delivery_id",
+    "task_id",
+    "verdict",
+    "state",
+    "task_status",
+    "verified_delivery_id",
+    "revision",
+)
+#: 契约 ``verdict.enum``（命令层还有一道同样的枚举校验）。
+VERDICTS: tuple[str, ...] = ("pass", "reject", "undecidable")
 
 #: 契约 ``lease_seconds`` 的边界（命令层还有一道，两道都要）。
 LEASE_SECONDS_MIN = 60
@@ -937,6 +1030,54 @@ def _lease_seconds(body: Mapping[str, Any]) -> int:
             maximum=LEASE_SECONDS_MAX,
         )
     return lease
+
+
+def _require_artifacts(body: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """``artifacts`` 必须是**非空的对象数组**（结构合法性由命令层继续判）。
+
+    HTTP 层只判「传输形状」：是不是数组、元素是不是对象 —— 缺 ``kind`` / 缺哈希这些
+    **业务判据**留给 :func:`shepherd.flow.commands.submit_delivery`（一处口径）。
+    """
+    value = body.get("artifacts", _MISSING)
+    if value is _MISSING or value is None:
+        raise errors.invalid_argument("artifacts_required", field="artifacts")
+    if not isinstance(value, list):
+        raise errors.invalid_argument("artifacts_not_array", field="artifacts")
+    if not value:
+        raise errors.invalid_argument("artifacts_empty", field="artifacts")
+    if any(not isinstance(item, dict) for item in value):
+        raise errors.invalid_argument("artifacts_item_not_object", field="artifacts")
+    return [dict(item) for item in value]
+
+
+def _optional_object(body: Mapping[str, Any], name: str) -> dict[str, Any]:
+    """可选的对象字段（缺失 ⇒ 空 dict；给了但不是对象 ⇒ 400）。"""
+    value = body.get(name, None)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise errors.invalid_argument(f"{name}_not_object", field=name)
+    return dict(value)
+
+
+def _optional_objects(body: Mapping[str, Any], name: str) -> list[dict[str, Any]]:
+    """可选的对象数组字段（缺失 ⇒ 空列表；给了但不是对象数组 ⇒ 400）。"""
+    value = body.get(name, None)
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise errors.invalid_argument(f"{name}_not_object_array", field=name)
+    return [dict(item) for item in value]
+
+
+def _require_verdict(body: Mapping[str, Any]) -> str:
+    """``verdict`` 必填且必须是契约枚举之一（``pass`` / ``reject`` / ``undecidable``）。"""
+    verdict = _optional_text(body, "verdict").strip().lower()
+    if not verdict:
+        raise errors.invalid_argument("verdict_required", field="verdict")
+    if verdict not in VERDICTS:
+        raise errors.invalid_argument("verdict_not_allowed", allowed=list(VERDICTS))
+    return verdict
 
 
 def _release_reason(body: Mapping[str, Any]) -> str:
@@ -1016,6 +1157,17 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.from_subject_code(code, level="authenticated")
     if code == flow_commands.CODE_TASK_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_TASK_NOT_FOUND, http_status=404)
+    # 批次 D：交付 / 验收资源不存在（404 与「不支持这个动作」严格区分）
+    if code == flow_commands.CODE_DELIVERY_NOT_FOUND:
+        return errors.ApiError(code=errors.CODE_DELIVERY_NOT_FOUND, http_status=404)
+    if code == flow_commands.CODE_ACCEPTANCE_NOT_FOUND:
+        return errors.ApiError(code=errors.CODE_ACCEPTANCE_NOT_FOUND, http_status=404)
+    # 批次 D：验收语义码。403 两码都是「人不对」，409 是「这张验收已经结束」——
+    # 客户端按 code 分支（403 换人，409 换一张验收），所以不许合并成一个码。
+    if code in (flow_commands.CODE_SELF_ACCEPTANCE_DENIED, flow_commands.CODE_OWNER_UNKNOWN):
+        return errors.ApiError(code=code, http_status=403, details=details)
+    if code in (flow_commands.CODE_ACCEPTANCE_CLOSED,):
+        return errors.ApiError(code=code, http_status=409, details=details)
     if code == flow_subjects.CODE_NOT_TASK_RESPONSIBLE:
         return errors.ApiError(code=code, http_status=403, details=details)
     if code == flow_commands.CODE_INVALID_ARGUMENT:
@@ -1041,6 +1193,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "run_block": ApiApp._run_block,
     "run_stop_request": ApiApp._run_stop_request,
     "run_stop_confirm": ApiApp._run_stop_confirm,
+    "submit_delivery": ApiApp._submit_delivery,
+    "create_acceptance": ApiApp._create_acceptance,
+    "record_verdict": ApiApp._record_verdict,
 }
 
 
@@ -1075,7 +1230,7 @@ def contract_operations(path: str | Path | None = None) -> frozenset[str]:
 
 
 def served_operations() -> frozenset[str]:
-    """**真正实现**了的操作：读侧 + 已接上命令服务的写侧（批次 B 之后是 10/19）。"""
+    """**真正实现**了的操作：读侧 + 已接上命令服务的写侧（批次 D 之后 17/19）。"""
     return frozenset(spec.key for spec in _READ_ROUTES + _IMPLEMENTED_WRITE_ROUTES)
 
 

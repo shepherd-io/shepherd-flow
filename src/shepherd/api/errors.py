@@ -59,6 +59,15 @@ CODE_NOT_TASK_RESPONSIBLE = "not_task_responsible"
 #: 分支，写侧一接线就会发出。如实登记漂移，不拿 ``idempotency_mismatch`` 冒充
 #: （那是「同键不同请求」，客户端处理方式不同）。
 CODE_IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
+#: 交付 / 验收资源不存在（批次 D）。**命令层早就有** ``CODE_DELIVERY_NOT_FOUND``，
+#: 契约 enum 当时缺它 ⇒ 本批回填契约（交付验收路由接线后必然会发出这两个码）。
+CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
+CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
+#: 验收语义码（批次 D）：``self_acceptance_denied`` / ``owner_unknown`` / ``acceptance_closed``
+#: **都在**契约 enum 里 —— 这里只是把命令层的码接到信封上（不是新增语义）。
+CODE_SELF_ACCEPTANCE_DENIED = "self_acceptance_denied"
+CODE_OWNER_UNKNOWN = "owner_unknown"
+CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -85,6 +94,11 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_IDEMPOTENCY_MISMATCH,
         CODE_IDEMPOTENCY_IN_PROGRESS,
         CODE_NOT_TASK_RESPONSIBLE,
+        CODE_DELIVERY_NOT_FOUND,
+        CODE_ACCEPTANCE_NOT_FOUND,
+        CODE_SELF_ACCEPTANCE_DENIED,
+        CODE_OWNER_UNKNOWN,
+        CODE_ACCEPTANCE_CLOSED,
     }
 )
 
@@ -153,6 +167,11 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_INVALID_ARGUMENT: "invalid argument",
     CODE_INVALID_CURSOR: "cursor is malformed or belongs to another query",
     CODE_OFFSET_NOT_SUPPORTED: "offset pagination is forbidden; use keyset cursor",
+    CODE_DELIVERY_NOT_FOUND: "delivery not found",
+    CODE_ACCEPTANCE_NOT_FOUND: "acceptance not found",
+    CODE_SELF_ACCEPTANCE_DENIED: "acceptance must be independent of the submitter",
+    CODE_OWNER_UNKNOWN: "owner of submitter or acceptor is unknown",
+    CODE_ACCEPTANCE_CLOSED: "this acceptance is already decided or superseded",
 }
 
 
@@ -285,8 +304,11 @@ def from_subject_code(code: str, *, level: str) -> ApiError:
 
 
 __all__ = [
+    "CODE_ACCEPTANCE_CLOSED",
+    "CODE_ACCEPTANCE_NOT_FOUND",
     "CODE_ACCOUNT_DISABLED",
     "CODE_ALREADY_CLAIMED",
+    "CODE_DELIVERY_NOT_FOUND",
     "CODE_DEPENDENCY_UNMET",
     "CODE_FORBIDDEN_PROJECT",
     "CODE_FORBIDDEN_ROLE",

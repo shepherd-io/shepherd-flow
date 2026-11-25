@@ -93,6 +93,7 @@ RESOURCES: dict[str, dict[str, Any]] = {
             "in_review": _value("验收中"),
             "done": _value("已出结论", terminal=True),
             "cancelled": _value("已取消", terminal=True),
+            "superseded": _value("被同一交付的下一次验收顶替（终态，无结论）", terminal=True),
             "pass": _value("结论：通过", terminal=True),
             "reject": _value("结论：退回", terminal=True),
             "undecidable": _value("结论：无法判定", terminal=True),
