@@ -1,0 +1,104 @@
+# 内核 MCP 接入层（设计与用法）
+
+> 一句话：智能体不拿内核令牌，用**牧笛身份**连 MCP；MCP 把身份映射成内核 uid，
+> 以该 uid 铸短 TTL 凭据代其调用。内核看到的始终是智能体自己。
+
+---
+
+## 一、为什么是 MCP，而不是「再来一套 REST 客户端」
+
+- **身份不发散**：令牌不再分发到每个智能体，撤销一处（牧笛停用 → 解绑 + 吊销）即全员生效
+- **能力在服务端裁剪**：工具是一个个具名操作，不存在「万能 HTTP 转发」把整面接口暴露给模型
+- **少往返**：`get_task_context` 一次拿到任务 + 故事 + 依赖 + 租约状态
+- **重试安全**：写工具强制幂等键与 `If-Match`，抢单失败变成可判定的 `conflict` 而不是静默覆盖
+
+MCP 不缓存任何状态：真源永远只有内核一个。
+
+---
+
+## 二、身份链
+
+1. 智能体在牧笛注册（`flute_agents.agent_id`）
+2. 内核侧建立一次性映射：`credentials bind-flute --uid <内核 uid> --flute-uid <牧笛 uid>`
+3. 启动 MCP 时给出牧笛身份，MCP 读 `account_bindings(channel='flute')` 解析出内核 uid
+4. MCP 为该内核 uid 铸一把短 TTL 凭据（**不是**服务账号代所有人办事）
+5. 内核鉴权、审计、权限判定全部按这个 uid 走 —— 没有「代理身份」这一层需要额外信任
+
+凭据临期（60 秒内）自动续铸；牧笛侧停用后映射被解除，MCP 下一次解析即失败。
+
+---
+
+## 三、跑法
+
+```bash
+SHEPHERD_MCP_AGENT=<牧笛 uid 或内核 uid> \
+SHEPHERD_MCP_FLUTE_TOKEN=<牧笛令牌> \
+SHEPHERD_API_URL=http://127.0.0.1:8767 \
+python -m shepherd.mcp.server
+```
+
+自检（不进入 MCP 循环，只验证身份解析）：
+
+```bash
+python -m shepherd.mcp.server --agent <uid> --self-check
+```
+
+客户端配置（以 stdio 型 MCP 客户端为例）：
+
+```json
+{
+  "mcpServers": {
+    "shepherd": {
+      "command": "python",
+      "args": ["-m", "shepherd.mcp.server"],
+      "env": {
+        "SHEPHERD_MCP_AGENT": "<牧笛 uid>",
+        "SHEPHERD_MCP_FLUTE_TOKEN": "<牧笛令牌>",
+        "SHEPHERD_API_URL": "http://127.0.0.1:8767"
+      }
+    }
+  }
+}
+```
+
+**一个智能体一个进程**：身份来自进程环境，不共享、不串号。若要多智能体共用，
+就为每个智能体各起一个实例（同机部署，成本就是几个进程）。
+
+---
+
+## 四、工具面（21 个）
+
+**读**：`whoami`、`list_projects`、`list_stories`、`get_story`、`get_story_flow`、
+`get_story_events`、`get_task_context`、`get_operation`、`status_semantics`
+
+**写**：`claim_task`、`release_claim`、`start_run`、`heartbeat_run`、`block_run`、
+`stop_request_run`、`stop_confirm_run`、`submit_delivery`、`create_acceptance`、
+`record_verdict`、`reassign_task`、`decline_task`
+
+约定：
+
+- 写工具都接受 `idempotency_key`（不给则 MCP 生成）；重试前可先 `get_operation` 查结果
+- 需要版本比对的工具接受 `expected_revision`，透传为 `If-Match`
+- 失败按语义返回：`denied` / `conflict` / `invalid` / `not_found` / `unavailable` / `internal`，
+  附内核原始 `error` 信封（含 `request_id`，排障时直接给运维）
+
+---
+
+## 五、边界与已知限制
+
+- MCP 只暴露工具，不实现资源、提示词与采样（多一分面就多一分风险）
+- 传输只有 stdio：一个进程一个身份。要「一条连接服务多身份」得走流式 HTTP + 请求级鉴权，
+  那是下一步的事，不要现在混进来
+- 工具参数里的 `body` 直通契约字段（未逐字段建模的部分），契约以
+  `docs/contracts/api-v1.yaml` 为准；建模过的字段（claim / release / verdict）有独立参数
+- MCP 不判断业务对错：独立性、门禁、状态机全在内核，MCP 只做透传与错误翻译
+
+---
+
+## 六、验收
+
+- 单测：`tests/test_mcp.py`（工具面、幂等透传、错误映射、身份解析）
+- 端到端：临时库 + 真 HTTP —— `initialize` → `tools/list`（21）→ `whoami` →
+  `list_projects` → `claim_task`（拿到 `claim_id` / `fence`）→ `release_claim`（`released`）→
+  `get_task_context`（任务 + 故事）
+- 身份链路：`--self-check` 应打印解析出的内核 uid
