@@ -1,4 +1,4 @@
-"""契约 ↔ 实现一致性 · 写侧（批次 A 骨架 + 批次 B 三个 claims 操作）。
+"""契约 ↔ 实现一致性 · 写侧（批次 A 骨架 + 批次 B claims 三件 + 批次 C run 四件）。
 
 真源只有一个：``docs/contracts/api-v1.yaml``（19 个操作）。本文件把它当**账本**逐条
 对账，判据分四层：
@@ -8,13 +8,14 @@
    实现没跟上，**不许静默 skip**）。
 2. **清单与差集逐字相等** —— ``PENDING_WRITE_OPS`` 不是注释而是账本：多一个
    （早已实现却没销账）或少一个（契约新加却没登记）都红。
-3. **未实现的 9 个操作当前稳定 501** —— 鉴权在前（无凭据 401）、传输校验居中
+3. **未实现的 5 个操作当前稳定 501** —— 鉴权在前（无凭据 401）、传输校验居中
    （``Content-Type`` 415 / body 非法 400）、读侧零回归、库里零写入。
-4. **已落地的 3 个 claims 操作不再是 501** —— 请求真的进了命令服务（拿到业务码），
-   而不是停在占位层。
+4. **已落地的 7 个写操作不再是 501** —— claims 三件（批次 B）+ run 四件（批次 C）
+   都真的进了命令服务（拿到业务码），而不是停在占位层。
 
-清单的构成变化（批次 B）：批次 A 的 12 个未实现 = 11 个写 + 幂等结果查询
-``GET /v1/operations/{key}``；批次 B 接上 claims 三件后剩 **9 个**（8 个写 + 那 1 个读）。
+清单的构成变化：批次 A 的 12 个未实现 = 11 个写 + 幂等结果查询
+``GET /v1/operations/{key}``；批次 B 接上 claims 三件后剩 9 个；批次 C 接上 run
+四件后剩 **5 个**（4 个写 + 那 1 个读）。
 幂等结果查询读的正是写侧落的那本幂等账，与写侧同批落地 —— 它**不是**「写侧有
 handler」的意思，未接上之前运行期一律 501。
 """
@@ -40,27 +41,27 @@ CONTRACT_OPERATIONS_EXPECTED = 19
 #: 契约新加操作 ⇒ 这里少一条 ⇒ 红；实现已接上 ⇒ 这里多一条 ⇒ 也红。
 PENDING_WRITE_OPS: frozenset[str] = frozenset(
     {
-        # ── 8 个写操作（批次 C 及以后）────────────────────────────────
-        "POST /v1/runs/{runId}/heartbeat",
-        "POST /v1/runs/{runId}/block",
-        "POST /v1/runs/{runId}/stop-request",
-        "POST /v1/runs/{runId}/stop-confirm",
+        # ── 4 个写操作（批次 D 及以后）────────────────────────────────
         "POST /v1/tasks/{taskId}/deliveries",
         "POST /v1/deliveries/{deliveryId}/acceptances",
         "POST /v1/acceptances/{acceptanceId}/verdict",
         "POST /v1/tasks/{taskId}/reassign",
-        # ── 第 9 个：幂等结果查询（读的是写侧账本，随写侧批次落地）─────
+        # ── 第 5 个：幂等结果查询（读的是写侧账本，随写侧批次落地）─────
         "GET /v1/operations/{key}",
     }
 )
 
-#: 批次 B **已销账**的三个写操作（claims 三件）。它们必须出现在
+#: 批次 B **已销账**的 claims 三件 + 批次 C **已销账**的 run 四件。它们必须出现在
 #: :func:`shepherd.api.app.served_operations` 里，且不能再出现在 ``PENDING_WRITE_OPS``。
 IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
     {
         "POST /v1/tasks/{taskId}/claims",
         "DELETE /v1/claims/{claimId}",
         "POST /v1/claims/{claimId}/runs",
+        "POST /v1/runs/{runId}/heartbeat",
+        "POST /v1/runs/{runId}/block",
+        "POST /v1/runs/{runId}/stop-request",
+        "POST /v1/runs/{runId}/stop-confirm",
     }
 )
 
@@ -71,10 +72,6 @@ UNCONTRACTED_SERVED: frozenset[str] = frozenset({"GET /v1/meta/status-semantics"
 #: 每个待实现操作一条样例请求：``(具体路径, body)``。``body=None`` ⇒ 契约里没有
 #: ``requestBody``（本批只校验传输形状，不校验业务字段）。
 SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {
-    "POST /v1/runs/{runId}/heartbeat": ("/v1/runs/run-1/heartbeat", {"fence": 2}),
-    "POST /v1/runs/{runId}/block": ("/v1/runs/run-1/block", {"fence": 2, "reason": "need-review"}),
-    "POST /v1/runs/{runId}/stop-request": ("/v1/runs/run-1/stop-request", None),
-    "POST /v1/runs/{runId}/stop-confirm": ("/v1/runs/run-1/stop-confirm", {"fence": 2}),
     "POST /v1/tasks/{taskId}/deliveries": (
         "/v1/tasks/task-1/deliveries",
         {"fence": 2, "artifacts": [{"kind": "git_commit", "uri": "git:deadbeef"}]},
@@ -94,8 +91,8 @@ SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {
     "GET /v1/operations/{key}": ("/v1/operations/op-1", None),
 }
 
-#: 已销账的三个操作各自的「契约合法」样例（用来证明它们**不再是 501**）。
-IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any]]] = {
+#: 已销账的七个操作各自的「契约合法」样例（用来证明它们**不再是 501**）。
+IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
     "POST /v1/tasks/{taskId}/claims": (
         "POST",
         "/v1/tasks/task-1/claims",
@@ -111,15 +108,20 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any]]] = {
         "/v1/claims/claim-1/runs",
         {"fence": 2, "branch": "task/task-1a2b3c4d/r-run-1"},
     ),
+    "POST /v1/runs/{runId}/heartbeat": ("POST", "/v1/runs/run-1/heartbeat", {"fence": 2}),
+    "POST /v1/runs/{runId}/block": (
+        "POST",
+        "/v1/runs/run-1/block",
+        {"fence": 2, "reason": "need-review"},
+    ),
+    # 契约这一小节没有 requestBody ⇒ 样例的 body 必须是 None（空 body 合法）
+    "POST /v1/runs/{runId}/stop-request": ("POST", "/v1/runs/run-1/stop-request", None),
+    "POST /v1/runs/{runId}/stop-confirm": ("POST", "/v1/runs/run-1/stop-confirm", {"fence": 2}),
 }
 
 #: 待实现操作在 ``_PENDING_WRITE_ROUTES`` / ``_PENDING_READ_ROUTES`` 里的 handler 名
 #: （501 的 ``details.operation`` 必须点名到它，便于客户端与日志定位）。
 HANDLERS: dict[str, str] = {
-    "POST /v1/runs/{runId}/heartbeat": "run_heartbeat",
-    "POST /v1/runs/{runId}/block": "run_block",
-    "POST /v1/runs/{runId}/stop-request": "run_stop_request",
-    "POST /v1/runs/{runId}/stop-confirm": "run_stop_confirm",
     "POST /v1/tasks/{taskId}/deliveries": "submit_delivery",
     "POST /v1/deliveries/{deliveryId}/acceptances": "create_acceptance",
     "POST /v1/acceptances/{acceptanceId}/verdict": "submit_verdict",
@@ -228,7 +230,7 @@ def test_samples_and_handlers_cover_the_whole_pending_list():
 
 
 def test_implemented_claims_operations_are_sold_off():
-    """批次 B 的三个 claims 操作已销账：在实现位、不在未实现清单、样例齐备。"""
+    """批次 B/C 已销账的七个写操作：在实现位、不在未实现清单、样例齐备。"""
     assert app_module.implemented_write_operations() == IMPLEMENTED_WRITE_OPS
     assert IMPLEMENTED_WRITE_OPS <= app_module.served_operations()
     assert IMPLEMENTED_WRITE_OPS.isdisjoint(PENDING_WRITE_OPS)
@@ -236,10 +238,10 @@ def test_implemented_claims_operations_are_sold_off():
     assert IMPLEMENTED_WRITE_OPS <= app_module.routed_operations()
 
 
-def test_contract_coverage_is_ten_of_nineteen():
+def test_contract_coverage_is_fourteen_of_nineteen():
     coverage = app_module.contract_coverage()
-    assert coverage["contract_covered"] == "10/19"
-    assert len(coverage["covered"]) == 10
+    assert coverage["contract_covered"] == "14/19"
+    assert len(coverage["covered"]) == 14
     assert coverage["pending"] == sorted(PENDING_WRITE_OPS)
     assert coverage["uncontracted"] == sorted(UNCONTRACTED_SERVED)
 
@@ -252,7 +254,7 @@ def test_coverage_is_computed_from_the_contract_file(tmp_path):
     copy.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
 
     coverage = app_module.contract_coverage(copy)
-    assert coverage["contract_covered"] == "10/20"
+    assert coverage["contract_covered"] == "14/20"
     assert "GET /v1/ghosts" in coverage["pending"]
 
 
@@ -264,7 +266,7 @@ def test_check_report_prints_contract_coverage(world: World):
         Config(db_path=world.db_path, audience=AUDIENCE, audit_path=world.audit_path)
     )
     assert report["ready"] is True
-    assert report["contract_covered"] == "10/19"
+    assert report["contract_covered"] == "14/19"
 
 
 def test_envelope_codes_are_contract_codes_or_registered_drift():
@@ -398,13 +400,16 @@ def test_malformed_body_is_400(world: World):
 
 
 def test_operation_without_request_body_accepts_empty_body(world: World):
+    """契约里没有 ``requestBody`` 的写操作（stop-request）收空 body：不是 400 ``missing_body``。"""
     token = _seed(world)
-    target, _body = SAMPLES["POST /v1/runs/{runId}/stop-request"]
+    target, _body = IMPLEMENTED_SAMPLES["POST /v1/runs/{runId}/stop-request"][1:]
     response = _call(world, "POST", target, token=token, body=None)
-    assert response.status == 501, response.payload
+    # 形状合法 ⇒ 进到命令服务（run-1 不存在 ⇒ 409 run_not_found），**不是** 400/501
+    assert response.status == 409, response.payload
+    assert response.payload["details"]["reason"] == "run_not_found"
 
 
-# ── 3b. 已销账的三个操作：真的进了命令服务（不再是 501）──────────────────
+# ── 3b. 已销账的七个操作：真的进了命令服务（不再是 501）──────────────────
 
 
 @pytest.mark.parametrize("operation", sorted(IMPLEMENTED_WRITE_OPS))

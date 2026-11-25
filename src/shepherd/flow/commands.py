@@ -96,6 +96,10 @@ _IDEM_PATH = {
     "archive": "flow.commands.archive",
     "release_claim": "flow.commands.release_claim",
     "start_run": "flow.commands.start_run",
+    "heartbeat": "flow.commands.heartbeat",
+    "block_run": "flow.commands.block_run",
+    "request_stop": "flow.commands.request_stop",
+    "confirm_stop": "flow.commands.confirm_stop",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -109,6 +113,10 @@ _REQUIRED_TABLES = {
     "archive": ("project_members", "domain_events"),
     "release_claim": ("project_members", "task_claims", "domain_events"),
     "start_run": ("project_members", "task_claims", "runs", "domain_events"),
+    "heartbeat": ("project_members", "task_claims", "runs", "domain_events"),
+    "block_run": ("project_members", "task_claims", "runs", "domain_events"),
+    "request_stop": ("project_members", "task_claims", "runs", "domain_events"),
+    "confirm_stop": ("project_members", "task_claims", "runs", "domain_events"),
 }
 
 #: 交付物至少要有一种可复核的内容哈希（设计 §8.1）
@@ -1017,6 +1025,618 @@ def start_run(
                     "started_at_ms": now,
                     "heartbeat_at_ms": now,
                     "stop_confirmed_at_ms": None,
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ② Run 生命周期：心跳 / 阻塞 / 停止请求 / 停止确认
+#
+# 契约 ``api-v1.yaml`` 的四小节（heartbeat / block / stop-request /
+# stop-confirm）。设计依据：§7.1（时间以服务端为准）、§7.2（心跳丢失 ≠ 进程死亡）、
+# §7.3（接管能力边界 = 只让旧 fence 的写失败）、§7.4（过期不可补交）。
+#
+# 🔴 一个统一闸门 :func:`_guard_run_write`，顺序即判据。四个操作里除
+# ``request_stop``（无 body、无 fence，只置位通知）之外，全部走同一条判定链 ——
+# 「谁算当前执行者」只允许有一个答案，分散成四份就会在某个分支上漂移。
+# ══════════════════════════════════════════════════════════════════════════
+
+#: Run 心跳续租的默认长度：设计 §7.2「心跳 15 秒、租约 90 秒」。
+RUN_LEASE_DEFAULT_MS = 90_000
+
+#: run 的**终止态**：进入之后任何 run 写操作都是 409 —— 平台无法拦住旧执行者
+#: 继续干活，能保证的只有「它的写不再改权威状态」（设计 §7.3）。
+TERMINAL_RUN_STATES = ("stopped", "orphaned", "expired")
+
+
+def _read_run(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
+    try:
+        return conn.execute(
+            "SELECT * FROM runs WHERE run_id = ?", (str(run_id),)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def _claim_of_run(conn: sqlite3.Connection, run: sqlite3.Row) -> sqlite3.Row | None:
+    """run 所属的那条领取（``runs.claim_id``）：租约的唯一落点在 ``task_claims``。"""
+    try:
+        return conn.execute(
+            "SELECT claim_id, task_id, uid, fence, state, lease_expires_at_ms "
+            "FROM task_claims WHERE claim_id = ?",
+            (str(run["claim_id"] or ""),),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def _task_fence(conn: sqlite3.Connection, task_id: str) -> int:
+    """任务当前的 fence 水位（``MAX(fence)``）：旧执行者最想知道的那个数。"""
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(fence), 0) FROM task_claims WHERE task_id = ?",
+            (str(task_id),),
+        ).fetchone()
+        return int(row[0] or 0)
+    except sqlite3.Error:
+        return 0
+
+
+def _project_of_run(conn: sqlite3.Connection, run: sqlite3.Row) -> str:
+    """run → task → story → project（run 行不存 project，不复制这份事实）。"""
+    task = _read_task(conn, str(run["task_id"] or ""))
+    return subjects.project_of_story(
+        conn, str(task["story_id"] or "") if task is not None else ""
+    )
+
+
+def _guard_run_write(
+    conn: sqlite3.Connection,
+    run: sqlite3.Row,
+    *,
+    fence_i: int,
+    subject: subjects.Subject,
+    now: int,
+) -> tuple[sqlite3.Row | None, CommandResult | None]:
+    """run 写操作的统一闸门。返回 ``(当前领取行, None)`` 或 ``(None, 失败结果)``。
+
+    顺序即判据：
+
+    1. ``fence`` 等于 run 的 fence —— 旧 fence 先出局（409 ``stale_fence``）。
+       与 :func:`start_run` 同一条纪律：先报 403 会让客户端以为「换个账号就行」。
+    2. run 属于本主体 —— 否则 403 ``not_task_responsible``
+    3. run 未进终止态 —— 否则 409 ``no_active_claim``（``reason=run_terminated``）
+    4. 领取仍是**当前租约**：存在、``active``、fence 与 run 一致、未过期。
+       任一不成立 ⇒ 409（``stale_fence`` / ``lease_expired``）
+
+    🔴 第 4 条里租约已过期时**只拒绝、不改库**：过期是读出来的事实，把它落成
+    ``expired`` 是 claim 侧（:func:`_expire_claims` / :func:`claim`）的职责。
+    一个被拒的心跳不该顺手改状态机 —— 否则「过期即拒」这条验收就变成了
+    「过期即写」。
+    """
+    if fence_i != int(run["fence"] or 0):
+        return None, _fail(
+            CODE_STALE_FENCE,
+            f"fence {fence_i} 不是本次执行（run 的 fence 是 {run['fence']}）",
+            reason="fence_not_current",
+            current_fence=int(run["fence"] or 0),
+        )
+    if str(run["uid"] or "") != subject.uid:
+        return None, _fail(
+            subjects.CODE_NOT_TASK_RESPONSIBLE,
+            f"run 属于 {run['uid']}（fence={run['fence']}）",
+            reason="run_not_owned",
+            holder_uid=str(run["uid"] or ""),
+            fence=int(run["fence"] or 0),
+        )
+    state = str(run["state"] or "")
+    if state in TERMINAL_RUN_STATES:
+        return None, _fail(
+            CODE_NO_ACTIVE_CLAIM,
+            f"run 已终止（state={state}）",
+            reason="run_terminated",
+            state=state,
+        )
+    claim = _claim_of_run(conn, run)
+    if claim is None:
+        return None, _fail(
+            CODE_STALE_FENCE,
+            "run 的领取不存在",
+            reason="claim_missing",
+            current_fence=_task_fence(conn, str(run["task_id"] or "")),
+        )
+    claim_state = str(claim["state"] or "")
+    if claim_state != "active":
+        return None, _fail(
+            CODE_STALE_FENCE,
+            f"run 的领取已不是 active（state={claim_state}）",
+            reason="claim_not_active",
+            claim_id=str(claim["claim_id"] or ""),
+            claim_state=claim_state,
+            current_fence=_task_fence(conn, str(run["task_id"] or "")),
+        )
+    if int(claim["fence"] or 0) != int(run["fence"] or 0):
+        return None, _fail(
+            CODE_STALE_FENCE,
+            "任务已被重新领取，本次执行是旧的",
+            reason="claim_fence_moved",
+            current_fence=int(claim["fence"] or 0),
+        )
+    lease = int(claim["lease_expires_at_ms"] or 0)
+    if lease <= now:
+        return None, _fail(
+            CODE_LEASE_EXPIRED,
+            "租约已过期，本次执行不能再写",
+            reason="lease_expired",
+            lease_expires_at_ms=lease,
+        )
+    return claim, None
+
+
+def _renew_lease(conn: sqlite3.Connection, claim: sqlite3.Row, *, now: int) -> int:
+    """把领取租约续到 ``max(原租约, now + RUN_LEASE_DEFAULT_MS)``，返回新到期时刻。
+
+    ⚠️ 023 的表里**没有**「本次租约长度」这一列（``task_claims`` 只存到期时刻，
+    ``runs`` 连租约列都没有），所以心跳还原不出「当初申请的 ``lease_seconds``」，
+    只能按设计 §7.2 的 90 秒基线续；``max`` 保证**绝不缩短**已有租约 ——
+    一个心跳把 300 秒的租约缩成 90 秒是比不续租更坏的 bug。
+
+    缺列已按卡片要求用 comment 报回（``runs.lease_ms`` / ``task_claims.lease_seconds``
+    才能做到「now + 当初申请的租约」逐字对应）。
+    """
+    current = int(claim["lease_expires_at_ms"] or 0)
+    renewed = max(current, int(now) + RUN_LEASE_DEFAULT_MS)
+    conn.execute(
+        "UPDATE task_claims SET lease_expires_at_ms = ? WHERE claim_id = ? AND state = 'active'",
+        (renewed, str(claim["claim_id"] or "")),
+    )
+    return renewed
+
+
+def _run_payload(run: sqlite3.Row, *, state: str) -> dict[str, Any]:
+    """契约 ``components.schemas.Run`` 的字段集（block / stop-confirm 的回执）。"""
+    return {
+        "run_id": str(run["run_id"] or ""),
+        "task_id": str(run["task_id"] or ""),
+        "claim_id": str(run["claim_id"] or ""),
+        "fence": int(run["fence"] or 0),
+        "branch": str(run["branch"] or ""),
+        "state": state,
+        "started_at_ms": int(run["started_at_ms"] or 0),
+        "heartbeat_at_ms": int(run["heartbeat_at_ms"] or 0),
+        "stop_confirmed_at_ms": (
+            None
+            if run["stop_confirmed_at_ms"] is None
+            else int(run["stop_confirmed_at_ms"])
+        ),
+    }
+
+
+def heartbeat(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    fence: int,
+    client_time_ms: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """心跳 + 续租（``POST /v1/runs/{runId}/heartbeat``）。
+
+    - ``lease_expires_at_ms = max(原租约, 服务端 now + 租约)``，见 :func:`_renew_lease`
+    - 返回 ``server_time_ms``：客户端据它校正时钟（设计 §7.1「客户端不得自判过期」）
+    - ``client_time_ms`` **只落审计**（``run.heartbeat`` 事件的 ``client_skew_ms``），
+      不参与任何判定 —— 跨机漂移分钟级，拿它判过期等于把权威状态交给执行者
+    - 租约过期 / run 已终止 / fence 不符 / 领取不再当前 ⇒ 409（见 ``_guard_run_write``）
+
+    ⚠️ 心跳**不**改 ``runs.state``：``blocked`` 的执行者照样能报活（它只是等人），
+    返回的 ``state`` 是库里那条真值。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id 必填")
+    try:
+        fence_i = int(fence)
+    except (TypeError, ValueError):
+        return _fail(CODE_INVALID_ARGUMENT, "fence 必须是整数")
+    client_i: int | None = None
+    if client_time_ms is not None:
+        try:
+            client_i = int(client_time_ms)
+        except (TypeError, ValueError):
+            return _fail(CODE_INVALID_ARGUMENT, "client_time_ms 必须是整数")
+
+    now = _now(now_ms)
+    body = {"run_id": run_s, "fence": fence_i, "client_time_ms": client_i}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "heartbeat")
+            if broken is not None:
+                return broken
+            run = _read_run(conn, run_s)
+            if run is None:
+                return _fail(
+                    CODE_NO_ACTIVE_CLAIM,
+                    f"run={run_s} 不存在",
+                    reason="run_not_found",
+                    run_id=run_s,
+                )
+            project = _project_of_run(conn, run)
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:claim"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "heartbeat", body, idempotency_key)
+            if early is not None:
+                return early
+
+            claim, failed = _guard_run_write(
+                conn, run, fence_i=fence_i, subject=subject, now=now
+            )
+            # ⚠️ 不能写 ``return failed or _fail(...)``：CommandResult.__bool__ 是 ok，
+            # 失败结果在这里是 falsy，`or` 会把真正的 409 换成兜底 500。
+            if failed is not None:
+                return failed
+            if claim is None:
+                return _fail(CODE_INTERNAL_ERROR, "run 闸门未给出判定")
+
+            state = str(run["state"] or "")
+            lease = _renew_lease(conn, claim, now=now)
+            conn.execute(
+                "UPDATE runs SET heartbeat_at_ms = ? WHERE run_id = ?", (now, run_s)
+            )
+            _emit(
+                conn,
+                "run.heartbeat",
+                "run",
+                run_s,
+                subject=subject,
+                project_id=project,
+                fence=fence_i,
+                payload={
+                    "task_id": str(run["task_id"] or ""),
+                    "claim_id": str(run["claim_id"] or ""),
+                    "lease_expires_at_ms": lease,
+                    "lease_ms": RUN_LEASE_DEFAULT_MS,
+                    # 客户端时间只做诊断：正数=客户端快，负数=客户端慢
+                    "client_time_ms": client_i,
+                    "client_skew_ms": None if client_i is None else client_i - now,
+                    "state": state,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "server_time_ms": now,
+                    "lease_expires_at_ms": lease,
+                    "state": state,
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def block_run(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    fence: int,
+    reason: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """报告阻塞（``POST /v1/runs/{runId}/block``）：``state='blocked'`` + 事件。
+
+    ``reason`` 同时落 ``runs.note``（人可读）与 ``run.blocked`` 事件 payload
+    （机器可读）—— 「为什么卡住」是阻塞唯一的产出，丢在日志里等于没报。
+
+    阻塞**不续租**：``blocked`` 只是状态，不是活着的证明；要活命就继续打心跳
+    （心跳对 ``blocked`` 的 run 是放行的）。
+    """
+    run_s = str(run_id or "").strip()
+    reason_s = str(reason or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id 必填")
+    if not reason_s:
+        return _fail(CODE_INVALID_ARGUMENT, "reason 必填（阻塞必须说清等什么）")
+    try:
+        fence_i = int(fence)
+    except (TypeError, ValueError):
+        return _fail(CODE_INVALID_ARGUMENT, "fence 必须是整数")
+
+    now = _now(now_ms)
+    body = {"run_id": run_s, "fence": fence_i, "reason": reason_s}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "block_run")
+            if broken is not None:
+                return broken
+            run = _read_run(conn, run_s)
+            if run is None:
+                return _fail(
+                    CODE_NO_ACTIVE_CLAIM,
+                    f"run={run_s} 不存在",
+                    reason="run_not_found",
+                    run_id=run_s,
+                )
+            project = _project_of_run(conn, run)
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:claim"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "block_run", body, idempotency_key)
+            if early is not None:
+                return early
+
+            _claim, failed = _guard_run_write(
+                conn, run, fence_i=fence_i, subject=subject, now=now
+            )
+            if failed is not None:
+                return failed
+
+            conn.execute(
+                "UPDATE runs SET state = 'blocked', heartbeat_at_ms = ?, note = ? "
+                "WHERE run_id = ? AND fence = ?",
+                (now, reason_s, run_s, fence_i),
+            )
+            _emit(
+                conn,
+                "run.blocked",
+                "run",
+                run_s,
+                subject=subject,
+                project_id=project,
+                fence=fence_i,
+                payload={
+                    "task_id": str(run["task_id"] or ""),
+                    "claim_id": str(run["claim_id"] or ""),
+                    "reason": reason_s,
+                    "previous_state": str(run["state"] or ""),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                _run_payload(run, state="blocked") | {"heartbeat_at_ms": now},
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def request_stop(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """请求停止（``POST /v1/runs/{runId}/stop-request``，**无 body**）。
+
+    🔴 **不改 ``runs.state``**（契约这一小节的 summary 逐字如此）：这里只做两件事 ——
+    置位 ``stop_requested_at_ms``、发一条通知事件。状态从 ``running`` 变 ``stopped``
+    的唯一入口是执行者的 :func:`confirm_stop`；平台无法停止远端进程（设计 §7.3），
+    把「有人请求停」写成「它已经停了」就是在伪造证据。
+
+    ``stop_requested_at_ms`` 用 ``COALESCE`` 保留**第一次**请求的时刻：
+    「谁最先叫停」是要能查的，后来的重复请求不许覆盖它。
+
+    谁能请求：该 run 的执行者本人，或项目 ``maintainer`` 及以上（改派权同一档）。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id 必填")
+
+    now = _now(now_ms)
+    body = {"run_id": run_s}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "request_stop")
+            if broken is not None:
+                return broken
+            run = _read_run(conn, run_s)
+            if run is None:
+                return _fail(
+                    CODE_NO_ACTIVE_CLAIM,
+                    f"run={run_s} 不存在",
+                    reason="run_not_found",
+                    run_id=run_s,
+                )
+            project = _project_of_run(conn, run)
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:claim"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "request_stop", body, idempotency_key)
+            if early is not None:
+                return early
+
+            # 无 body ⇒ 没有 fence 可比。授权退一步：本人，或维护者（改派同档）。
+            if str(run["uid"] or "") != subject.uid and not authz.has_role(
+                subject.uid, project, "maintainer", conn=conn
+            ):
+                return _fail(
+                    subjects.CODE_NOT_TASK_RESPONSIBLE,
+                    f"只有执行者本人或项目维护者能叫停（run 属于 {run['uid']}）",
+                    reason="stop_not_allowed",
+                    holder_uid=str(run["uid"] or ""),
+                )
+
+            already = run["stop_requested_at_ms"] is not None
+            conn.execute(
+                "UPDATE runs SET stop_requested_at_ms = COALESCE(stop_requested_at_ms, ?) "
+                "WHERE run_id = ?",
+                (now, run_s),
+            )
+            requested_at = (
+                int(run["stop_requested_at_ms"])
+                if run["stop_requested_at_ms"] is not None
+                else now
+            )
+            state = str(run["state"] or "")
+            _emit(
+                conn,
+                "run.stop_requested",
+                "run",
+                run_s,
+                subject=subject,
+                project_id=project,
+                fence=int(run["fence"] or 0),
+                payload={
+                    "task_id": str(run["task_id"] or ""),
+                    "claim_id": str(run["claim_id"] or ""),
+                    "stop_requested_at_ms": requested_at,
+                    "repeat": already,
+                    "state": state,  # 只是顺带记下当时的状态，本命令不改它
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "run_id": run_s,
+                    "state": state,
+                    "stop_requested_at_ms": requested_at,
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def confirm_stop(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    fence: int,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """停止确认（``POST /v1/runs/{runId}/stop-confirm``）：执行者回报「我停了」。
+
+    落 ``state='stopped'`` + ``stop_confirmed_at_ms`` + ``ended_at_ms``。
+    「确认过」是接管报告里 ``stop_confirmed`` 的唯一来源（设计 §7.3）：
+    没确认过的 run 被接管时，报告必须写 ``stop_confirmed=false`` ——
+    平台不知道旧进程死没死，所以它不能替执行者说「已经停了」。
+
+    🔴 只关 run，**不碰** ``task_claims`` / ``flow_tasks``：领取的释放走
+    ``DELETE /v1/claims/{claimId}``（同一个事实只允许一个写入口，设计 §3.2）。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id 必填")
+    try:
+        fence_i = int(fence)
+    except (TypeError, ValueError):
+        return _fail(CODE_INVALID_ARGUMENT, "fence 必须是整数")
+
+    now = _now(now_ms)
+    body = {"run_id": run_s, "fence": fence_i}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "confirm_stop")
+            if broken is not None:
+                return broken
+            run = _read_run(conn, run_s)
+            if run is None:
+                return _fail(
+                    CODE_NO_ACTIVE_CLAIM,
+                    f"run={run_s} 不存在",
+                    reason="run_not_found",
+                    run_id=run_s,
+                )
+            project = _project_of_run(conn, run)
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:claim"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "confirm_stop", body, idempotency_key)
+            if early is not None:
+                return early
+
+            _claim, failed = _guard_run_write(
+                conn, run, fence_i=fence_i, subject=subject, now=now
+            )
+            if failed is not None:
+                return failed
+
+            conn.execute(
+                "UPDATE runs SET state = 'stopped', stop_confirmed_at_ms = ?, "
+                "heartbeat_at_ms = ?, ended_at_ms = ? WHERE run_id = ? AND fence = ?",
+                (now, now, now, run_s, fence_i),
+            )
+            _emit(
+                conn,
+                "run.stop_confirmed",
+                "run",
+                run_s,
+                subject=subject,
+                project_id=project,
+                fence=fence_i,
+                payload={
+                    "task_id": str(run["task_id"] or ""),
+                    "claim_id": str(run["claim_id"] or ""),
+                    "stop_requested_at_ms": (
+                        None
+                        if run["stop_requested_at_ms"] is None
+                        else int(run["stop_requested_at_ms"])
+                    ),
+                    "stop_confirmed_at_ms": now,
+                    "previous_state": str(run["state"] or ""),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                _run_payload(run, state="stopped")
+                | {
+                    "heartbeat_at_ms": now,
+                    "stop_confirmed_at_ms": now,
                 },
             )
             _idem_finish(conn, credential, key, result)

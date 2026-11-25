@@ -112,22 +112,23 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/stories/{storyId}/events", "story_events"),
 )
 
-#: 写侧**已接业务**的路由（批次 B）：claims 三个操作。
+#: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个操作）。
 #: 命中后：鉴权 → 传输解析 → ``flow/commands.py``（事务与 SQL 全在那边）。
 _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/claims", "claim_task", body_required=True),
     RouteSpec("DELETE", "/v1/claims/{claimId}", "release_claim", body_required=True),
     RouteSpec("POST", "/v1/claims/{claimId}/runs", "start_run", body_required=True),
+    RouteSpec("POST", "/v1/runs/{runId}/heartbeat", "run_heartbeat", body_required=True),
+    RouteSpec("POST", "/v1/runs/{runId}/block", "run_block", body_required=True),
+    # 契约这一小节**没有** requestBody（只是通知，没有 fence 可比）⇒ 空 body 合法
+    RouteSpec("POST", "/v1/runs/{runId}/stop-request", "run_stop_request"),
+    RouteSpec("POST", "/v1/runs/{runId}/stop-confirm", "run_stop_confirm", body_required=True),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
 #: 命中后：鉴权 → 传输解析（Content-Type / JSON body / Idempotency-Key / If-Match）
 #: → 统一 501 ``not_implemented``。
 _PENDING_WRITE_ROUTES: tuple[RouteSpec, ...] = (
-    RouteSpec("POST", "/v1/runs/{runId}/heartbeat", "run_heartbeat", body_required=True),
-    RouteSpec("POST", "/v1/runs/{runId}/block", "run_block", body_required=True),
-    RouteSpec("POST", "/v1/runs/{runId}/stop-request", "run_stop_request"),
-    RouteSpec("POST", "/v1/runs/{runId}/stop-confirm", "run_stop_confirm", body_required=True),
     RouteSpec("POST", "/v1/tasks/{taskId}/deliveries", "submit_delivery", body_required=True),
     RouteSpec(
         "POST", "/v1/deliveries/{deliveryId}/acceptances", "create_acceptance", body_required=True
@@ -144,7 +145,7 @@ _WRITE_ROUTES: tuple[RouteSpec, ...] = _IMPLEMENTED_WRITE_ROUTES + _PENDING_WRIT
 #: 契约里有、实现里还没有的那个读操作：幂等结果查询。
 #: 它读的正是写侧落的那本幂等账（``Idempotency-Key`` 表），所以与写侧同批落地 ——
 #: 批次 A 的「12 个未实现」里它是第 12 个（11 个写 + 这 1 个读）；批次 B 落掉
-#: 3 个 claims 操作后，未实现清单剩 9 个（8 个写 + 这 1 个读）。
+#: 3 个 claims 操作、批次 C 落掉 4 个 run 操作后，未实现清单剩 5 个（4 个写 + 这 1 个读）。
 _PENDING_READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/operations/{key}", "idempotency_result"),
 )
@@ -527,6 +528,67 @@ class ApiApp:
         )
         return _command_response(result, _RUN_FIELDS)
 
+    # ── 写操作（批次 C：run 生命周期四件）────────────────────────────────
+
+    def _run_heartbeat(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/runs/{runId}/heartbeat`` —— 报活 + 续租（200 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.heartbeat(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            fence=_require_int(body, "fence"),
+            # 只落审计（事件里的 client_skew_ms），不参与任何判定
+            client_time_ms=_optional_int(body, "client_time_ms"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _HEARTBEAT_FIELDS)
+
+    def _run_block(self, request: WriteRequest, credential: flow_subjects.Credential) -> Response:
+        """``POST /v1/runs/{runId}/block`` —— 报告阻塞（200 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.block_run(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            fence=_require_int(body, "fence"),
+            reason=_require_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _RUN_FIELDS)
+
+    def _run_stop_request(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/runs/{runId}/stop-request`` —— 只置位 + 通知，**不改状态**。"""
+        result = flow_commands.request_stop(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _STOP_REQUEST_FIELDS)
+
+    def _run_stop_confirm(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/runs/{runId}/stop-confirm`` —— 执行者回报已停（200 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.confirm_stop(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            fence=_require_int(body, "fence"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _RUN_FIELDS)
+
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
 
     def _ensure_project_visible(
@@ -807,6 +869,19 @@ _RUN_FIELDS: tuple[str, ...] = (
     "heartbeat_at_ms",
     "stop_confirmed_at_ms",
 )
+#: ``POST /v1/runs/{runId}/heartbeat`` 的回执（契约这一小节自己写了 schema，**不是** Run）。
+_HEARTBEAT_FIELDS: tuple[str, ...] = (
+    "server_time_ms",
+    "lease_expires_at_ms",
+    "state",
+)
+#: ``POST /v1/runs/{runId}/stop-request`` 的回执（契约只写 ``200: ok``，没有 schema）。
+#: 只回置位事实，**不**带 state 之外的东西：这一小节不改状态机。
+_STOP_REQUEST_FIELDS: tuple[str, ...] = (
+    "run_id",
+    "state",
+    "stop_requested_at_ms",
+)
 
 #: 契约 ``lease_seconds`` 的边界（命令层还有一道，两道都要）。
 LEASE_SECONDS_MIN = 60
@@ -962,6 +1037,10 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "claim_task": ApiApp._claim_task,
     "release_claim": ApiApp._release_claim,
     "start_run": ApiApp._start_run,
+    "run_heartbeat": ApiApp._run_heartbeat,
+    "run_block": ApiApp._run_block,
+    "run_stop_request": ApiApp._run_stop_request,
+    "run_stop_confirm": ApiApp._run_stop_confirm,
 }
 
 
