@@ -113,7 +113,7 @@
 
 | 文档 | 对应源码 |
 |---|---|
-| [architecture.md](architecture.md) | `src/shepherd/migrations/`、`src/shepherd/learning/`、`src/shepherd/perception/` |
+| [architecture.md](architecture.md) | `src/shepherd/migrations/`、`src/shepherd/migrations-runtime/`（载体专属：runtime.db 的 027/028）、`src/shepherd/learning/`、`src/shepherd/perception/` |
 | [design/api-and-state-integrity.md](design/api-and-state-integrity.md)、[api-deploy.md](api-deploy.md) | `src/shepherd/api/` |
 | [design/release-gate.md](design/release-gate.md)、[contracts/release-gate.md](contracts/release-gate.md) | `src/shepherd/flow/gate.py`、`src/shepherd/migrations/023_state_integrity.sql`、`024_release_gate.sql`、`scripts/install.sh`（doctor F4） |
 | [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py`、`src/shepherd/providers/model_catalog.py` |

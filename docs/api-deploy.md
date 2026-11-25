@@ -616,3 +616,53 @@ grep -rnE '/(home|Users)/[a-z]' deploy/ docs/api-deploy.md && echo "发现 home 
 | 写侧空闲 | 同上，写侧关闭（`-wal`/`-shm` 消失） | `/ready` 503（`missing` 列全部表）、读接口 500 `OperationalError` ⇒ §7 排障第 2 条 的缺口 |
 | 只读替代口径 | `mode=ro&immutable=1`，无 `-wal` | 读得到（30 行），且不新建 `-shm` |
 | 账号账本 | `SHEPHERD_IDENTITY_DB` 指向真身份库 + active uid | `/v1/projects` 200；换未登记 uid ⇒ 401 |
+
+---
+
+## 9. 可写形态（`--writable`）：给外部团队调写接口时
+
+前面 1–8 节讲的是**只读**形态 —— 那是对外推荐形态，能读不能写。当外部智能体团队
+（如Partner工作台）需要走 HTTP 做领取 / 交付 / 验收时，用同一份生成器加 `--writable`：
+
+```bash
+python -m shepherd.deploy.service_unit api-render  --repo <代码目录> --venv <venv> --writable
+python -m shepherd.deploy.service_unit api-install --repo <代码目录> --venv <venv> --writable  # 需 root
+```
+
+### 9.1 写面只有一处：`flow.db`
+
+- `ReadWritePaths=<data>/flow.db` 以及 `-wal` / `-shm` 两个副文件（`-` 前缀允许启动时尚不存在）
+- `ReadOnlyPaths=<data>/identity.db` —— **身份账本仍然只读**
+- 其余的 `ProtectSystem=strict` 全部保留；`ReadWritePaths=<data_dir>`（整个目录）是**禁止**的，
+  测试 `test_render_writable_surface_is_flow_db_only` 会把这类改动判红
+
+为什么 identity.db 一定要只读：能写身份账本的接口进程等于**能给自己铸凭据**，
+「接口」与「铸凭据」必须留给不同主体（§1 的同一条理由）。
+
+### 9.2 三个必须同时满足的前置条件
+
+1. `flow.db` 的文件模式是 `0640`，属组为 `--read-group`（缺省 `shepherd-flow`），
+   服务账号通过 `SupplementaryGroups=` 拿到组写权限
+2. **可写形态的 `UMask` 是 `0007`，不是 `0077`** —— 接口进程新建的 `-wal` 必须让写侧
+   （另一个用户）也能读写；`0077` 会让写侧随后打不开库
+3. 数据落在 `/home` 下时 `--protect-home read-only`（缺省 `yes` 会把整个 `/home` 藏起来，
+   服务起不来）；写面此时完全由 `ReadWritePaths` 决定
+
+### 9.3 与只读形态的差别（一眼能看出）
+
+- `Description` 从 `read-only API` 变成 `read + write: flow.db`
+- 多出三行 `ReadWritePaths`（flow.db / -wal / -shm）与一行 `ReadOnlyPaths`（identity.db）
+- `UMask` 从 `0077` 变 `0007`
+- 其余（用户隔离、`ProtectSystem=strict`、`ExecStartPre=--check`、限流、审计）逐字相同
+
+### 9.4 验收（装完必跑）
+
+```bash
+systemctl status shepherd-api --no-pager | head -5
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8767/ready     # 期望 200
+# 写面证明：用一把真凭据 claim 一个任务（见 scripts/smoke_api.py 的调用序列）
+```
+
+只读形态下 `POST /v1/projects` 会回 `405 details.reason=method_not_allowed, read_only=true`；
+可写形态下同样是 404（路由不存在），但**claims / deliveries / acceptances 这条链必须能写通** ——
+否则就是权限没配好（`attempt to write a readonly database`）。

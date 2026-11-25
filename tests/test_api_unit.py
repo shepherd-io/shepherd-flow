@@ -218,6 +218,37 @@ def test_render_read_group_optional(tmp_path):
     assert "SupplementaryGroups=" not in without
 
 
+def test_render_writable_surface_is_flow_db_only(tmp_path):
+    """可写形态：写面只有 flow.db（含 WAL 副文件），identity.db 仍只读。
+
+    这条是「可写接口」的安全判据：一旦有人把 ``ReadOnlyPaths`` 整段删掉换成
+    ``ReadWritePaths={data_dir}``，整个数据目录（含 identity.db / 审计库）都可写，
+    接口进程就能给自己铸凭据 —— 必须红。
+    """
+    params = _make_api_params(tmp_path, writable=True, protect_home="read-only")
+    text = su.render_api(params)
+    assert "Read + write" in text or "read + write" in text
+    assert f"ReadWritePaths={params.flow_db}\n" in text
+    assert f"ReadWritePaths=-{params.flow_db}-wal\n" in text
+    assert f"ReadWritePaths=-{params.flow_db}-shm\n" in text
+    assert f"ReadOnlyPaths={params.identity_db}\n" in text
+    # 整个数据目录不许可写
+    assert f"ReadWritePaths={params.data_dir}\n" not in text
+    # WAL 由本进程创建 ⇒ umask 必须给组留写位，否则写侧打不开库
+    assert "UMask=0007\n" in text
+    assert "ProtectHome=read-only\n" in text
+
+
+def test_render_readonly_is_still_the_default(tmp_path):
+    """不传 --writable 时行为逐字不变（只读是默认，写形态必须显式开）。"""
+    default = su.render_api(_make_api_params(tmp_path))
+    assert "read-only API" in default
+    assert "ReadWritePaths=" not in default
+    assert "UMask=0077\n" in default
+    assert default == su.render_api(_make_api_params(tmp_path, writable=False))
+
+
+
 def test_exec_start_first_arg_is_literal(tmp_path):
     """systemd.service(5)：ExecStart 的第一个参数不能是变量。"""
     text = su.render_api(_make_api_params(tmp_path))

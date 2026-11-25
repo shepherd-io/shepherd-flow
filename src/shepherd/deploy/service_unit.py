@@ -553,6 +553,13 @@ class ApiUnitParams:
     group: str = ""
     #: 只读库所属组（``SupplementaryGroups=``）；空 ⇒ 该行不出现（不挂组）
     read_group: str = "shepherd-flow"
+    #: 可写形态（``--writable``）。默认 **False = 只读**：写面越窄越好，只有明确要给
+    #: 外部团队调写接口时才开。开时写面只放开 ``flow.db``（含 WAL 副文件），
+    #: ``identity.db`` 仍然只读 —— 身份账本被接口进程写入等于能给自己铸凭据。
+    writable: bool = False
+    #: ``ProtectHome`` 取值。数据落点不在 ``/home`` 下时用 ``yes``（缺省）；
+    #: 落点在 ``/home/...`` 下时只能 ``read-only``（此时写面完全由 ReadWritePaths 决定）。
+    protect_home: str = "yes"
     #: 写侧的数据落点（``flow.db`` / ``identity.db`` 在它的 ``data/`` 下）
     data_dir: str = "/var/lib/shepherd"
     #: StateDirectory 的**名字**（systemd 只接受名字，落点固定 /var/lib/<name>）
@@ -653,14 +660,41 @@ def render_api(params: ApiUnitParams) -> str:
     read_group = (
         f"SupplementaryGroups={params.read_group}\n" if params.read_group else ""
     )
+    if params.writable:
+        unit_note = ("内核接口（读写面：flow.db 可写，identity.db 仍只读）。"
+                     "**本文件由生成器渲染** —— 不是仓库资产、不要手改：")
+        description = "Shepherd kernel API (read + write: flow.db)"
+        perm_comment = (
+            "# 写面收敛：只有 flow.db（含 WAL 副文件）可写，其余数据目录仍然只读。\n"
+            "# identity.db 不在写面里 —— 能写身份账本的接口进程等于能给自己铸凭据。\n"
+            "# 文件权限由部署方保证：flow.db 0640 <写侧用户>:shepherd-flow，"
+            "本服务用户属 shepherd-flow 组。\n"
+        )
+        perm_lines = (
+            f"ReadWritePaths={params.flow_db}\n"
+            f"ReadWritePaths=-{params.flow_db}-wal\n"
+            f"ReadWritePaths=-{params.flow_db}-shm\n"
+            f"ReadOnlyPaths={params.identity_db}\n"
+        )
+    else:
+        unit_note = ("只读内核接口（flow / story 读面）。"
+                     "**本文件由生成器渲染** —— 不是仓库资产、不要手改：")
+        description = "Shepherd kernel read-only API (flow / story reads)"
+        perm_comment = (
+            "# 审计库目录由 systemd 创建（0750，属主 {user}）；除它之外全盘只读。\n"
+        ).format(user=params.user)
+        perm_lines = f"ReadOnlyPaths={params.data_dir}\n"
+    # 可写形态下 WAL 副文件按 UMask 生成：0077 会让 API 新建的 -wal 只有自己可读，
+    # 写侧（另一个用户）随后打不开库。组内可读写、组外不可见 ⇒ 0007。
+    umask = "0007" if params.writable else "0077"
     text = f"""\
 [Unit]
-# 只读内核接口（flow / story 读面）。**本文件由生成器渲染** —— 不是仓库资产、不要手改：
+# {unit_note}
 #   预览: python -m shepherd.deploy.service_unit api-render  --repo <代码目录> --venv <venv>
 #   安装: python -m shepherd.deploy.service_unit api-install --repo <代码目录> --venv <venv>（需 root）
 #   校验: python -m shepherd.deploy.service_unit api-check   ... --unit <已装单元>
 # 部署与排障见 docs/api-deploy.md §4.2。
-Description=Shepherd kernel read-only API (flow / story reads)
+Description={description}
 Documentation=https://github.com/shepherd-io/shepherd-flow/blob/main/docs/api-deploy.md
 After=network.target
 # 反复起不来时不要无限重启：先 `python -m shepherd.api --check` 找原因，
@@ -669,8 +703,9 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-# 独立用户：API 与写侧（CLI / 网关）不同账号，flow.db 对它只有 r 位。
-# 组 {params.read_group or params.group} 只为「读得到 0640 的库」，不含任何写权限。
+# 独立用户：API 与写侧（CLI / 网关）不同账号。
+# 组 {params.read_group or params.group} 用于「读得到 0640 的库」；可写形态下
+# flow.db 是 0640 且属组 {params.read_group or params.group} ⇒ 组员可写，identity.db 仍 0640 只读。
 Type=exec
 User={params.user}
 Group={params.group}
@@ -711,17 +746,16 @@ TimeoutStartSec=30
 TimeoutStopSec=20
 
 # ── 权限收敛 ───────────────────────────────────────────────────────
-# 审计库目录由 systemd 创建（0750，属主 {params.user}）；除它之外全盘只读。
-StateDirectory={params.state_name}
+{perm_comment}StateDirectory={params.state_name}
 StateDirectoryMode=0750
-ReadOnlyPaths={params.data_dir}
+{perm_lines}
 # 本进程只产出一个文件（拒绝审计库，里面有 uid）—— 不对任何其他人开放。
-UMask=0077
+UMask={umask}
 
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome={params.protect_home}
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
@@ -909,6 +943,8 @@ def api_params_from_args(args: argparse.Namespace) -> ApiUnitParams:
         user=args.user or "shepherd-api",
         group=args.group or "",
         read_group="shepherd-flow" if args.read_group is None else args.read_group,
+        writable=bool(getattr(args, "writable", False)),
+        protect_home=getattr(args, "protect_home", None) or "yes",
         data_dir=os.path.abspath(os.path.expanduser(args.data_dir or "/var/lib/shepherd")),
         state_name=args.state_name or "shepherd-api",
         env_file=os.path.abspath(
@@ -1061,6 +1097,11 @@ def _add_api_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--group", default=None, help="主组（默认：与服务账号同名）")
     parser.add_argument("--read-group", default=None,
                         help="只读库所属组（默认：shepherd-flow；传空串 ⇒ 不挂组）")
+    parser.add_argument("--writable", action="store_true",
+                        help="可写形态：只有 flow.db（含 -wal/-shm）可写，identity.db 仍只读。"
+                             "默认只读；给外部团队调写接口时才开")
+    parser.add_argument("--protect-home", default=None, choices=["yes", "read-only", "no"],
+                        help="ProtectHome 取值（默认 yes；数据落点在 /home 下时用 read-only）")
     parser.add_argument("--data-dir", default=None,
                         help="写侧数据落点（flow.db/identity.db 在它的 data/ 下；"
                              "默认：/var/lib/shepherd）")
