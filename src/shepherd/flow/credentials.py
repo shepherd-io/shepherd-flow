@@ -312,9 +312,9 @@ def build_parser() -> argparse.ArgumentParser:
     mint.add_argument("--aud", default=AUDIENCE_KERNEL_API, help="受众，须与服务端逐字相等")
     mint.add_argument("--label", default="", help="机器标识（一机一把）")
     mint.add_argument("--ttl-seconds", type=int, default=None, help="有效秒数；不给 = 不过期")
-    mint.add_argument("--flute-db", default="", help="牧笛账本路径（默认 ~/.shepherd-flute/data/flute.db）")
-    mint.add_argument("--allow-unregistered", action="store_true",
-                      help="跳过牧笛核对（应急用；会在凭据 label 前缀记 unverified:）")
+    mint.add_argument("--verify-flute", action="store_true",
+                      help="铸造前额外核对牧笛账本（**可选**：内核身份是权威，牧笛不可用不该挡住发凭据）")
+    mint.add_argument("--flute-db", default="", help="牧笛账本路径（配合 --verify-flute）")
 
     rotate = sub.add_parser("rotate", parents=[common], help="轮换：铸新 + 吊销旧（事务内）")
     rotate.add_argument("--key", required=True, help="旧明文或 key_hash")
@@ -323,7 +323,16 @@ def build_parser() -> argparse.ArgumentParser:
     rotate.add_argument("--aud", default=None, help="受众（默认继承）")
     rotate.add_argument("--ttl-seconds", type=int, default=None, help="新有效期秒数（默认继承剩余时长）")
 
-    sync = sub.add_parser("sync-flute", parents=[common], help="按牧笛账本对账吊销（停用 / 注销的账号）")
+    bind = sub.add_parser("bind-flute", parents=[common],
+                          help="一次性映射：牧笛 uid → 内核 uid（内核身份是权威）")
+    bind.add_argument("--uid", required=True, help="内核 uid（identities 里已存在）")
+    bind.add_argument("--flute-uid", required=True, help="该智能体在牧笛的 uid")
+    bind.add_argument("--claim", default="default", help="映射作用域（默认 default）")
+    bind.add_argument("--flute-db", default="", help="牧笛账本路径（默认 ~/.shepherd-flute/data/flute.db）")
+    bind.add_argument("--skip-flute-check", action="store_true",
+                      help="牧笛此刻不可达时仍建映射（事后用 sync-flute 对账）")
+
+    sync = sub.add_parser("sync-flute", parents=[common], help="对账：牧笛停用 ⇒ 解绑 + 吊销凭据")
     sync.add_argument("--flute-db", default="", help="牧笛账本路径（默认 ~/.shepherd-flute/data/flute.db）")
     sync.add_argument("--dry-run", action="store_true", help="只报告，不写库")
 
@@ -349,12 +358,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ensure_schema(conn)
         if args.action == "mint":
             owner_uid = args.owner_uid
-            if getattr(args, "allow_unregistered", False):
-                label = f"unverified:{args.label}" if args.label else "unverified"
-                print("[warn] 已跳过牧笛核对（--allow-unregistered）", file=sys.stderr)
-            else:
+            label = args.label
+            if getattr(args, "verify_flute", False):
                 account = flute_identity.require_usable(args.uid, args.flute_db)
-                label = args.label
                 if not owner_uid and account.owner_uid:
                     owner_uid = account.owner_uid
             token = mint_key(
@@ -385,13 +391,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             conn.commit()
             print("revoked" if revoked else "not_found")
             return 0 if revoked else 1
+        if args.action == "bind-flute":
+            if not getattr(args, "skip_flute_check", False):
+                flute_identity.require_usable(args.flute_uid, args.flute_db)
+            from shepherd.identity_store import IdentityStore, get_identity_db_path
+
+            store = IdentityStore(get_identity_db_path())
+            binding = store.bind("flute", args.claim, args.flute_uid, args.uid,
+                                 label="one-time mapping", created_by="credentials")
+            conn.commit()
+            print(json.dumps({"uid": binding.uid, "external_id": binding.external_id,
+                              "claim": binding.claim, "channel": binding.channel},
+                             ensure_ascii=False, sort_keys=True))
+            return 0
         if args.action == "sync-flute":
-            if getattr(args, "dry_run", False):
-                report = flute_identity.sync_revocations(conn, args.flute_db)
-                conn.rollback()
-            else:
-                report = flute_identity.sync_revocations(conn, args.flute_db)
-                conn.commit()
+            from shepherd.identity_store import get_identity_db_path
+
+            dry = bool(getattr(args, "dry_run", False))
+            report = flute_identity.sync_bindings(
+                conn, get_identity_db_path(), args.flute_db, apply=not dry
+            )
+            conn.commit() if not dry else conn.rollback()
             print(json.dumps(report, ensure_ascii=False, sort_keys=True))
             return 0
         if args.action == "list":

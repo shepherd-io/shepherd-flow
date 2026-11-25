@@ -139,31 +139,70 @@ def require_usable(uid: str, flute_db: str = "") -> FluteAccount:
     return account
 
 
-def sync_revocations(conn: sqlite3.Connection, flute_db: str = "") -> dict:
-    """把「牧笛侧已不可用」的 uid 的内核凭据全部吊销。
+def sync_bindings(
+    flow_conn: sqlite3.Connection,
+    identity_db: str,
+    flute_db: str = "",
+    *,
+    revoke_keys: bool = True,
+    apply: bool = True,
+) -> dict:
+    """牧笛侧不可用 ⇒ 解除映射（并默认同时吊销该内核 uid 的凭据）。
 
-    返回 ``{"revoked": [...], "kept": n, "flute_db": path}``；不做任何写入以外的动作
-    （不删行、不改归属）。库读不动时**不吊销任何东西**并如实报告 —— 宁可漏一轮，
-    也不能因为牧笛不可达就把全员踢下线。
+    口径（产品决定）：**严格联动** —— 牧笛停用/注销即视为内核侧停用，映射与凭据一起收。
+    理由：牧笛侧已经不承认这个主体，内核还认它 = 两个系统说两套话。
+
+    两条安全阀：
+    - 牧笛库读不动 ⇒ **一条都不动**，报告 ``flute_db_unavailable``
+      （宁可漏一轮，也不能因为对不上账就把全员踢下线）
+    - ``apply=False`` ⇒ 只报告 ``revoke`` / ``unbind`` 计划，不写库
+
+    映射只认 ``account_bindings`` 里 ``channel='flute'`` 的活行；内核 uid 本身不动
+    （身份不可变），只是这条映射失效、凭据作废。
     """
     target = flute_db or DEFAULT_FLUTE_DB
+    report: dict = {"unbound": [], "revoked": [], "kept": 0, "flute_db": target}
     if not os.path.isfile(target):
-        return {"revoked": [], "kept": 0, "flute_db": target, "error": "flute_db_unavailable"}
-    rows = conn.execute(
-        "SELECT DISTINCT uid FROM agent_keys WHERE revoked_at_ms IS NULL"
-    ).fetchall()
-    revoked: list[str] = []
-    kept = 0
+        report["error"] = "flute_db_unavailable"
+        return report
+
+    conn = sqlite3.connect(f"file:{identity_db}?mode=ro", uri=True, timeout=2.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT uid, channel, claim, external_id FROM account_bindings"
+            " WHERE channel = 'flute' AND (revoked_at IS NULL OR revoked_at = '')"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        report["error"] = f"identity_db_unreadable: {exc}"
+        return report
+    finally:
+        conn.close()
+
+    from shepherd.identity_store import IdentityStore
+
+    store = IdentityStore(identity_db)
     for row in rows:
-        uid = str(row[0])
-        account = lookup(uid, target)
+        uid = str(row["uid"])
+        external = str(row["external_id"])
+        claim = str(row["claim"])
+        account = lookup(external, target)
         if account is not None and account.usable:
-            kept += 1
+            report["kept"] += 1
             continue
-        conn.execute(
-            "UPDATE agent_keys SET revoked_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000"
-            " WHERE uid = ? AND revoked_at_ms IS NULL",
-            (uid,),
-        )
-        revoked.append(uid)
-    return {"revoked": revoked, "kept": kept, "flute_db": target}
+        report["revoked"].append(uid)
+        report["unbound"].append({"uid": uid, "claim": claim, "external_id": external})
+        if not apply:
+            continue
+        try:
+            store.unbind("flute", claim, external)
+        except Exception as exc:  # noqa: BLE001 - 单条失败不打断整轮
+            report.setdefault("errors", []).append(f"unbind {uid}: {exc}")
+        if revoke_keys:
+            flow_conn.execute(
+                "UPDATE agent_keys SET revoked_at_ms ="
+                " CAST(strftime('%s','now') AS INTEGER) * 1000"
+                " WHERE uid = ? AND revoked_at_ms IS NULL",
+                (uid,),
+            )
+    return report

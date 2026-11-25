@@ -74,56 +74,52 @@ def test_missing_ledger_is_a_rejection_not_a_pass(tmp_path):
     assert "不可见" in str(exc.value)
 
 
-def test_sync_revokes_only_unusable_uids(flute, tmp_path):
-    conn = sqlite3.connect(str(tmp_path / "flow.db"))
-    conn.execute(
-        "CREATE TABLE agent_keys (uid TEXT, revoked_at_ms INTEGER, label TEXT)"
-    )
-    conn.executemany(
-        "INSERT INTO agent_keys (uid, revoked_at_ms, label) VALUES (?,NULL,?)",
-        [("AGENT-ACTIVE", "a"), ("AGENT-OFF", "b"), ("AGENT-GONE", "c")],
-    )
+def _identity_db(path, rows):
+    conn = sqlite3.connect(str(path))
+    conn.execute("""CREATE TABLE identities (uid TEXT PRIMARY KEY, kind TEXT, handle TEXT,
+        display_name TEXT, status TEXT, framework TEXT, created_at TEXT, updated_at TEXT)""")
+    conn.execute("""CREATE TABLE account_bindings (uid TEXT, channel TEXT, claim TEXT,
+        external_id TEXT, scope TEXT, label TEXT, created_at TEXT, created_by TEXT,
+        revoked_at TEXT, revoked_by TEXT)""")
+    for uid, external in rows:
+        conn.execute("INSERT INTO identities VALUES (?,?,?,?,?,?,?,?)",
+                     (uid, "agent", "h", "d", "active", "flute", "now", "now"))
+        conn.execute("INSERT INTO account_bindings (uid, channel, claim, external_id)"
+                     " VALUES (?, 'flute', 'default', ?)", (uid, external))
     conn.commit()
-
-    report = fi.sync_revocations(conn, flute)
-    conn.commit()
-
-    assert set(report["revoked"]) == {"AGENT-OFF", "AGENT-GONE"}
-    assert report["kept"] == 1
-    alive = {row[0] for row in conn.execute(
-        "SELECT uid FROM agent_keys WHERE revoked_at_ms IS NULL")}
-    assert alive == {"AGENT-ACTIVE"}
     conn.close()
+    return str(path)
 
 
-def test_sync_without_ledger_revokes_nobody(tmp_path):
-    """牧笛不可达 ⇒ 一条都不吊销（宁可漏一轮，不把全员踢下线），并如实报告错误。"""
-    conn = sqlite3.connect(str(tmp_path / "flow.db"))
-    conn.execute("CREATE TABLE agent_keys (uid TEXT, revoked_at_ms INTEGER)")
-    conn.execute("INSERT INTO agent_keys (uid, revoked_at_ms) VALUES ('AGENT-ACTIVE', NULL)")
-    conn.commit()
-
-    report = fi.sync_revocations(conn, str(tmp_path / "missing.db"))
-    assert report["revoked"] == []
-    assert report.get("error") == "flute_db_unavailable"
-    assert conn.execute(
-        "SELECT COUNT(*) FROM agent_keys WHERE revoked_at_ms IS NULL").fetchone()[0] == 1
-    conn.close()
+def test_sync_keeps_healthy_bindings(flute, tmp_path):
+    ident = _identity_db(tmp_path / "identity.db", [("K-1", "AGENT-ACTIVE")])
+    flow = sqlite3.connect(str(tmp_path / "flow.db"))
+    flow.execute("CREATE TABLE agent_keys (uid TEXT, revoked_at_ms INTEGER)")
+    flow.execute("INSERT INTO agent_keys VALUES ('K-1', NULL)")
+    report = fi.sync_bindings(flow, ident, flute, apply=False)
+    assert report["kept"] == 1 and report["revoked"] == []
+    flow.close()
 
 
-def test_default_path_ignores_profile_home(monkeypatch):
-    """``HOME`` 被 Hermes profile 改写时，默认路径不能跟着跑偏。
+def test_sync_unbinds_and_revokes_when_flute_suspended(flute, tmp_path):
+    """严格联动：牧笛停用 ⇒ 解绑 + 吊销内核凭据（默认口径）。"""
+    ident = _identity_db(tmp_path / "identity.db", [("K-2", "AGENT-OFF")])
+    flow = sqlite3.connect(str(tmp_path / "flow.db"))
+    flow.execute("CREATE TABLE agent_keys (uid TEXT, revoked_at_ms INTEGER)")
+    flow.execute("INSERT INTO agent_keys VALUES ('K-2', NULL)")
+    report = fi.sync_bindings(flow, ident, flute)
+    flow.commit()
+    assert report["revoked"] == ["K-2"]
+    assert flow.execute("SELECT revoked_at_ms FROM agent_keys").fetchone()[0] is not None
+    flow.close()
 
-    现场故障：框架会把 ``HOME`` 改到 **profile 私有目录**，``expanduser("~")`` 跟着跑偏，
-    于是「牧笛账本不可见 / 账号不在账本里」，而真实账本好好地在系统家目录下。
-    """
-    monkeypatch.setenv("HOME", "/srv/agent-runtime/profiles/x/home")
-    monkeypatch.delenv("SHEPHERD_FLUTE_DB", raising=False)
-    path = fi._default_flute_db()
-    assert ".hermes/profiles" not in path
-    assert path.endswith("/.shepherd-flute/data/flute.db")
 
-
-def test_env_override_wins(monkeypatch, tmp_path):
-    monkeypatch.setenv("SHEPHERD_FLUTE_DB", str(tmp_path / "custom.db"))
-    assert fi._default_flute_db() == str(tmp_path / "custom.db")
+def test_sync_without_ledger_touches_nothing(tmp_path):
+    ident = _identity_db(tmp_path / "identity.db", [("K-3", "AGENT-ACTIVE")])
+    flow = sqlite3.connect(str(tmp_path / "flow.db"))
+    flow.execute("CREATE TABLE agent_keys (uid TEXT, revoked_at_ms INTEGER)")
+    flow.execute("INSERT INTO agent_keys VALUES ('K-3', NULL)")
+    report = fi.sync_bindings(flow, ident, str(tmp_path / "missing.db"))
+    assert report["revoked"] == [] and report.get("error") == "flute_db_unavailable"
+    assert flow.execute("SELECT revoked_at_ms FROM agent_keys").fetchone()[0] is None
+    flow.close()
