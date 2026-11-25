@@ -2071,3 +2071,62 @@ def test_doctor_still_says_cannot_resolve_when_no_endpoint_at_all(tmp_path):
     out = _out(proc)
     assert "取不到目标端点" in out, out
     assert ENDPOINT_SHAPE not in out, out
+
+
+# ══════════════════════════════════════════════════════════════════════
+# F4 · 门禁策略（fail-closed 的可见性）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _gate_world(root: Path, enforce: list[str]) -> subprocess.CompletedProcess:
+    """造一个 ``data/flow.db``（含 ``gate_policy``）并把 doctor 跑一遍。
+
+    ``enforce`` = 要置 ``enforce=1`` 的 project_id 列表（``""`` = 全局行）。
+    判据只钉 F4 那一行的**内容**：F3 会在这个只有门禁表的库上 FAIL（缺运行期必需
+    表），那是另一个用例的事，不影响本组断言。
+    """
+    checkout = _checkout_with_venv(root)
+    home = root / "home"
+    db = home / ".shepherd" / "data" / "flow.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE gate_policy ("
+        " project_id TEXT PRIMARY KEY,"
+        " enforce INTEGER NOT NULL DEFAULT 0,"
+        " updated_at_ms INTEGER NOT NULL DEFAULT 0,"
+        " updated_by TEXT NOT NULL DEFAULT '')"
+    )
+    for project in enforce:
+        conn.execute(
+            "INSERT INTO gate_policy (project_id, enforce) VALUES (?, 1)", (project,)
+        )
+    conn.commit()
+    conn.close()
+    proc, _ = _run_doctor(
+        root, "--profile", "demo", "--dir", checkout, "--unit-dir", root / "units", home=home
+    )
+    return proc
+
+
+def test_f4_reports_enforced_projects_and_fail_closed(tmp_path):
+    """已开闸 ⇒ WARN：点名列出的项目 + 「判不了 = 不放行」+ 一行可复制回滚。
+
+    为什么是 WARN 而不是 FAIL：开闸是**人的选择**，不是故障。doctor 只负责让
+    「为什么归档被拦」这件事在排障时一眼可见，并给出撤销路径。
+    """
+    proc = _gate_world(tmp_path, ["prj-x", ""])
+    line = _line(proc, "F4 门禁策略")
+    assert line.startswith("[WARN]"), _out(proc)
+    assert "prj-x" in line and "(全局)" in line, line
+    assert "判不了 = 不放行" in line, line
+    assert "check_error" in line, line
+    assert "UPDATE gate_policy SET enforce=0" in _out(proc), _out(proc)
+
+
+def test_f4_reports_closed_gate_as_ok(tmp_path):
+    """装了门禁层但没开闸 ⇒ OK（行为与改动前一致，不许标红吓人）。"""
+    proc = _gate_world(tmp_path, [])
+    line = _line(proc, "F4 门禁策略")
+    assert line.startswith("[OK]"), _out(proc)
+    assert "未开闸" in line, line

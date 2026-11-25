@@ -58,6 +58,7 @@
 面向「把 Story/Flow 通过接口开放出去」的一组文档。**只读读面已实现（部署件见 `deploy/` 与 [api-deploy.md](api-deploy.md)）；写面仍在设计阶段**。
 
 - [design/api-and-state-integrity.md](design/api-and-state-integrity.md) — 权威边界、身份四级判定、领取与租约、交付与独立验收、发布门禁、风险取舍
+- [design/release-gate.md](design/release-gate.md) — 门禁 fail-closed 细则：判不了 = 不放行（`check_error`）、三种「判不了」的处置、可观测性与 doctor F4
 - [contracts/release-gate.md](contracts/release-gate.md) — 门禁契约：release_gate / gate_token / 触发器兜底 / 代码托管钩子契约
 - [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，19 个操作）
 - [contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql) — 核心 schema（纯增量，13 张表，**默认安全**）
@@ -112,6 +113,7 @@
 |---|---|
 | [architecture.md](architecture.md) | `src/shepherd/migrations/`、`src/shepherd/learning/`、`src/shepherd/perception/` |
 | [design/api-and-state-integrity.md](design/api-and-state-integrity.md)、[api-deploy.md](api-deploy.md) | `src/shepherd/api/` |
+| [design/release-gate.md](design/release-gate.md)、[contracts/release-gate.md](contracts/release-gate.md) | `src/shepherd/flow/gate.py`、`src/shepherd/migrations/023_state_integrity.sql`、`024_release_gate.sql`、`scripts/install.sh`（doctor F4） |
 | [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py`、`src/shepherd/providers/model_catalog.py` |
 | [design/configuration.md](design/configuration.md) | `src/shepherd/deploy/` |
 | [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/` |

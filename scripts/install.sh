@@ -1948,6 +1948,50 @@ print("ok" if not missing else "missing=" + ",".join(missing))
           fi ;;
       esac
     done
+
+    # ── F4 门禁 fail-closed（flow.db 专项）──────────────────────────────
+    # 为什么单列一项：门禁是**数据行开关**（``gate_policy``）。一旦某项目
+    # ``enforce=1``，任何一项 blocker 求值失败都会以 ``check_error`` 拦下 ——
+    # **判不了 = 不放行**（见 docs/design/release-gate.md）。排障时最常见的困惑
+    # 正是「为什么归档被拦」，答案常常是「这个项目开了闸」或「结构漂移导致某项
+    # 判不了」。这里只报事实 + 一行回滚，不替人做决定（开闸是人的选择）。
+    # 判据只写一份：``shepherd.flow.gate.policy_snapshot``，bash 不另抄 SQL。
+    for db in "${dbs[@]}"; do
+      case "${db##*/}" in
+        flow.db)
+          if [ -z "$py" ]; then
+            doctor_warn "F4 门禁策略" \
+              "${db##*/}: 无框架解释器 ⇒ 盘不出开闸项目（取不到）" ""
+          else
+            f4="$("$py" -c '
+import sys
+from shepherd.flow.gate import policy_snapshot
+snap = policy_snapshot(path=sys.argv[1])
+print(str(snap.get("state") or "unresolved"))
+print(",".join(snap.get("enforced_projects") or []))
+' "$db" 2>/dev/null || true)"
+            f4_state="$(printf '%s\n' "$f4" | sed -n '1p')"
+            f4_list="$(printf '%s\n' "$f4" | sed -n '2p')"
+            case "$f4_state" in
+              not_installed)
+                doctor_ok "F4 门禁策略" \
+                  "${db##*/}: 未装门禁层（gate_policy 不存在）⇒ 不拦任何 Story" ;;
+              closed)
+                doctor_ok "F4 门禁策略" \
+                  "${db##*/}: 未开闸（gate_policy 无 enforce=1）⇒ 行为与改动前一致" ;;
+              enforced)
+                doctor_warn "F4 门禁策略" \
+                  "${db##*/}: 已开闸 [$f4_list] —— 任一项检查求值失败即以 check_error 拦下（判不了 = 不放行）" \
+                  "关闸（一行 SQL，不需重启）：sqlite3 $db \"UPDATE gate_policy SET enforce=0\"" ;;
+              absent)
+                : ;;   # 没有 flow.db 就没有门禁层；F1 已报「还没有库」
+              *)
+                doctor_warn "F4 门禁策略" \
+                  "${db##*/}: 盘不出开闸状态（取不到）" "" ;;
+            esac
+          fi ;;
+      esac
+    done
   fi
 
   # ── G 出站可达性（只握手、不调用）────────────────────────────────────

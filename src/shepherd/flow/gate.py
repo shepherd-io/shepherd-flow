@@ -65,7 +65,10 @@
   必须**显式**传 ``allow_unavailable=True``，默认不放行。
 - 表不存在 / 列不存在 ⇒ 关闭态语义（``ok=True``，``enabled=False``）：那是「没装门禁层」，
   与「判不出来」不是一回事。
-- 某个 blocker 求值抛异常 ⇒ 记 WARN 并跳过该项；显式 ``checks=`` 的调用**不吞异常**（那是老硬门，错误必须响亮）
+- 某个 blocker 求值抛异常 ⇒ **判不了就不放行**：该检查记一条 ``check_error`` blocker
+  （``ok=False``），``logger.error`` 记录，明细进 ``snapshot.errors``。
+  显式 ``checks=`` 的调用**照旧不吞异常**（老硬门，错误必须响亮地抛出去）
+- 关闭态（policy 未启用）**连求值都不发生** ⇒ 求值异常在这个项目上不可能拦人
 - ``gate_tokens`` 表不存在 ⇒ 不签发 token（返回空串），不报错
 """
 
@@ -76,6 +79,7 @@ import secrets
 import sqlite3
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from shepherd.flow import _sqlite_guard as guard
@@ -107,6 +111,17 @@ B_DEPENDENCY_UNMET = "dependency_unmet"
 #: （没有可用的库）。进枚举会改变默认 ``checks`` 的数量、返回顺序与 ``checked`` 计数，
 #: 那是把「跑不了」伪装成「跑过了」。
 B_GATE_UNAVAILABLE = "gate_unavailable"
+
+#: 「某项检查判不了 ⇒ 不放行」的专用编码（fail-closed）。
+#:
+#: 与 :data:`B_GATE_UNAVAILABLE` 同款取舍：**刻意不进** :data:`BLOCKER_CODES` ——
+#: 它不是业务检查项，而是「这一项没判出来」。进枚举会改变默认 ``checks`` 的数量、
+#: 返回顺序与 ``checked`` 计数，把「判不了」伪装成「跑过了」。
+#:
+#: 语义只有一条：**判不了 ≠ 没问题**。表结构漂移 / SQL 报错时，旧行为是
+#: ``logger.warning`` 后跳过该项（静默放行），现在改为产出本 blocker 并 ``ok=False``。
+#: 明细（哪一项、什么异常类型）进 :attr:`GateResult.snapshot` 的 ``errors``。
+B_CHECK_ERROR = "check_error"
 
 BLOCKER_CODES: tuple[str, ...] = (
     B_UNFINISHED_PHASE,
@@ -554,11 +569,37 @@ _EVIDENCE_CODES = (B_MISSING_EVIDENCE, B_UNVERIFIED_DELIVERY, B_SUPERSEDED_DELIV
 
 def _collect(
     conn: sqlite3.Connection, story_id: str, wanted: Iterable[str], *, strict: bool
-) -> list[Blocker]:
-    """按 ``wanted`` 求值，返回**按 BLOCKER_CODES 顺序**排好的 blockers。"""
+) -> tuple[list[Blocker], list[dict[str, str]]]:
+    """按 ``wanted`` 求值，返回 ``(按 BLOCKER_CODES 顺序排好的 blockers, errors)``。
+
+    两条口径，取舍见模块文档「降级」一节：
+
+    - ``strict=True``（显式 ``checks=`` 的老硬门）⇒ 求值异常**原样抛出**。
+    - ``strict=False``（policy 门禁模式）⇒ 异常**不再跳过**，收进 ``errors``
+      （``[{check, error_type}]``）。调用方据此产出 ``check_error`` blocker 并
+      ``ok=False`` —— **判不了就不放行**。静默跳过等于在表结构漂移时假绿。
+    """
     wanted_set = set(wanted)
     found: dict[str, Blocker] = {}
-    tasks = _load_tasks(conn, story_id)
+    errors: list[dict[str, str]] = []
+
+    try:
+        tasks = _load_tasks(conn, story_id)
+    except Exception as exc:
+        if strict:
+            raise
+        # 连任务清单都读不出来 ⇒ 所有想要的检查都判不了（宁可全拦，不猜）
+        logger.error(
+            "release_gate: 任务清单读取失败 ⇒ check_error（判不了就不放行）story=%s: %s",
+            story_id,
+            exc,
+            exc_info=True,
+        )
+        return [], [
+            {"check": code, "error_type": type(exc).__name__}
+            for code in BLOCKER_CODES
+            if code in wanted_set
+        ]
 
     if wanted_set & set(_EVIDENCE_CODES):
         try:
@@ -567,7 +608,18 @@ def _collect(
         except Exception as exc:
             if strict:
                 raise
-            logger.warning("release_gate: missing_evidence 求值失败（跳过）story=%s: %s", story_id, exc)
+            logger.error(
+                "release_gate: 证据面求值失败 ⇒ check_error（判不了就不放行）story=%s: %s",
+                story_id,
+                exc,
+                exc_info=True,
+            )
+            # 一次扫描出三条 ⇒ 三条都算没判出来（不挑一条假装判过了）
+            errors.extend(
+                {"check": code, "error_type": type(exc).__name__}
+                for code in _EVIDENCE_CODES
+                if code in wanted_set
+            )
 
     for code in BLOCKER_CODES:
         if code not in wanted_set or code in _EVIDENCE_CODES:
@@ -577,13 +629,20 @@ def _collect(
         except Exception as exc:
             if strict:
                 raise
-            logger.warning("release_gate: blocker %s 求值失败（跳过）story=%s: %s", code, story_id, exc)
+            logger.error(
+                "release_gate: blocker %s 求值失败 ⇒ check_error（判不了就不放行）story=%s: %s",
+                code,
+                story_id,
+                exc,
+                exc_info=True,
+            )
+            errors.append({"check": code, "error_type": type(exc).__name__})
             continue
         if blocker is not None:
             found[code] = blocker
 
     # 只按编码顺序返回（影子模式与 strict 都一样）—— 顺序稳定，日志可比对
-    return [found[code] for code in BLOCKER_CODES if code in found]
+    return [found[code] for code in BLOCKER_CODES if code in found], errors
 
 
 # ── token ────────────────────────────────────────────────────────────────
@@ -697,8 +756,21 @@ def release_gate(
         if gated and not enabled:
             return GateResult(sid, act, True, (), {"policy": "disabled", "project_id": project_id}, enabled=False)
 
-        blockers = tuple(_collect(conn, sid, wanted, strict=not gated))
-        ok = not blockers
+        found, errors = _collect(conn, sid, wanted, strict=not gated)
+        blockers = list(found)
+        if errors:
+            # 🔴 判不了 ≠ 没问题：任何检查求值失败都拦下（policy 模式）。
+            #    明细进 items（人读）+ snapshot.errors（机读），日志走 logger.error。
+            blockers.append(
+                Blocker(
+                    code=B_CHECK_ERROR,
+                    detail=f"{len(errors)} check(s) 求值失败 ⇒ 判不了就不放行",
+                    items=tuple(f"{e['check']} — {e['error_type']}" for e in errors),
+                    refs=tuple(e["check"] for e in errors),
+                )
+            )
+        blockers_t = tuple(blockers)
+        ok = not blockers_t
 
         token = ""
         if ok and sign:
@@ -706,10 +778,15 @@ def release_gate(
             if owned and token:
                 conn.commit()
 
+        codes_in_order = [b.code for b in blockers_t]
         snapshot = {
             "policy": "enforced" if enabled else "explicit-checks",
             "project_id": project_id,
-            "blocker_codes": list(code for code in BLOCKER_CODES if code in {b.code for b in blockers}),
+            # 业务检查按枚举顺序在前；非枚举码（check_error）追加在后 —— 顺序仍稳定
+            "blocker_codes": [c for c in BLOCKER_CODES if c in codes_in_order]
+            + [c for c in codes_in_order if c not in BLOCKER_CODES],
+            # 求值失败明细（空列表 = 全部判出来了）。键恒在，消费方不必判存在性。
+            "errors": errors,
             "checked_at_ms": now,
             "checked": len(wanted),
         }
@@ -717,7 +794,7 @@ def release_gate(
             story_id=sid,
             action=act,
             ok=ok,
-            blockers=blockers,
+            blockers=blockers_t,
             snapshot=snapshot,
             token=token,
             enabled=enabled,
@@ -833,10 +910,57 @@ def override_gate(
             guard.close_quietly(conn)
 
 
+def policy_snapshot(
+    *, conn: sqlite3.Connection | None = None, path: str | None = None
+) -> dict[str, Any]:
+    """门禁层的**只读**状态（``doctor`` / 运维脚本用，一律不抛异常）。
+
+    为什么单列一个函数：doctor 是 bash，若让 bash 自己拼 SQL 判「开没开闸」，
+    判据就会和运行期分叉（正是「两套判据 = 最典型的漏点」）。这里与
+    :func:`policy_enabled` 读同一张表、同一列。
+
+    ``state`` 取值：
+
+    - ``absent`` — 库文件不存在（还没产生数据，不算问题）
+    - ``not_installed`` — 库在，但没 ``gate_policy`` 表 ⇒ 关闭态
+    - ``closed`` — 装了门禁层但没有 ``enforce=1`` 的行 ⇒ 行为与改动前一致
+    - ``enforced`` — 至少一行 ``enforce=1`` ⇒ **已开闸：判不了就不放行**
+    - ``unreadable`` — 库在但读不出来（取不到，不猜）
+    """
+    resolved = str(path or _resolve_db_path() or "")
+    if not resolved or not Path(resolved).exists():
+        return {"state": "absent", "path": resolved, "enforced_projects": []}
+
+    own = conn is None
+    if conn is None:
+        conn = guard.connect_existing(resolved)
+    if conn is None:
+        return {"state": "unreadable", "path": resolved, "enforced_projects": []}
+    try:
+        if not guard.has_table(conn, "gate_policy"):
+            return {"state": "not_installed", "path": resolved, "enforced_projects": []}
+        rows = conn.execute(
+            "SELECT project_id FROM gate_policy WHERE enforce = 1 ORDER BY project_id"
+        ).fetchall()
+        # 全局行 project_id='' → 用可读标签（doctor 上屏，空串看不出来是什么）
+        projects = [str(row[0] or "(全局)") for row in rows]
+        return {
+            "state": "enforced" if projects else "closed",
+            "path": resolved,
+            "enforced_projects": projects,
+        }
+    except Exception:
+        return {"state": "unreadable", "path": resolved, "enforced_projects": []}
+    finally:
+        if own:
+            guard.close_quietly(conn)
+
+
 __all__ = [
     "ACTION_ARCHIVE",
     "ACTION_COMPLETE",
     "ACTIONS",
+    "B_CHECK_ERROR",
     "B_GATE_UNAVAILABLE",
     "BLOCKER_CODES",
     "Blocker",
@@ -845,6 +969,7 @@ __all__ = [
     "TOKEN_TTL_MS",
     "override_gate",
     "policy_enabled",
+    "policy_snapshot",
     "release_gate",
     "story_project_id",
 ]

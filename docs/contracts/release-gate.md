@@ -61,6 +61,22 @@ release_gate(story_id, action) -> GateResult
 
 **返回全部 blockers，不是遇到第一个就停。** 修一个跑一次、再发现下一个，体验很差。
 
+### 两个「非业务」编码：`gate_unavailable` / `check_error`
+
+上面十项是**业务检查**，顺序即返回顺序。另有两个编码**刻意不在**枚举里 ——
+它们表达的不是「Story 有问题」，而是「这一套/这一项没判出来」：
+
+- `gate_unavailable` —— 库打不开（见下节）；
+- `check_error` —— 已开闸项目上某一项 blocker 求值抛异常（2026-11 新增，见
+  [design/release-gate.md](../design/release-gate.md) §二/§三）。
+
+不放进枚举的理由相同：进枚举会改变默认 `checks` 的数量、返回顺序与
+`snapshot.checked` 计数，把「跑不了」伪装成「跑过了」。两者出现时
+`snapshot.blocker_codes` 里排在业务编码之后。
+
+`check_error` 明细写进 `snapshot.errors = [{"check": "<业务编码>", "error_type":
+"<异常类名>"}]`（键恒在，空列表 = 全部判出来了），日志等级 `logger.error`。
+
 ### 终态写入者必须自己问（2026-11 补丁）
 
 Python 层有**两条**会写终态的路径，两条都在**写入方**问门禁，不在调用点问：
@@ -95,6 +111,25 @@ token 不是通行证，是「这次检查的快照凭证」。5 分钟足够从
 
 `gate_unavailable` 刻意**不在** blocker 枚举里：它不是一项业务检查，而是门禁根本没跑起来；
 进枚举会把「跑不了」伪装成「跑过了」（改变 `checked` 计数与返回顺序）。
+
+### 某项检查判不了 ⇒ 同样不放行（`check_error`）
+
+已开闸项目上，某一项 blocker 求值抛异常（表结构漂移、SQL 报错、半迁移）时，
+返回 `ok=false` + blocker `check_error`，**不签发 token**。
+
+旧行为是 `logger.warning` 后**跳过该项** —— 于是这条检查静默通过，Story 可能被放行。
+「完成门禁」唯一会静默放行的地方就是这里，必须堵死。
+
+口径边界：
+
+- **关闭态不变**：未开闸项目连求值都不发生 ⇒ 同一注入下仍 `ok=true`（零行为改变）；
+- **显式 `checks=` 不变**：`check_story_complete` 那条老硬门照旧**抛异常**（不吞）；
+- **人类仍是出口**：`can_override=true`，`override_gate(reason=...)` 可显式承担后果，
+  审计里记下当时的 blocker 清单（含 `check_error`）；
+- 明细进 `snapshot.errors`（`{check, error_type}`），日志走 `logger.error`；
+- `doctor` 的 `F4 门禁策略` 报出「哪些项目开了闸」，并在开闸时提示本纪律 + 一行回滚 SQL。
+
+设计说明见 [design/release-gate.md](../design/release-gate.md)。
 
 ---
 

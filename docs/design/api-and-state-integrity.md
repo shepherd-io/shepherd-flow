@@ -285,6 +285,22 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 若门禁打不开库 A、写入落在库 B（路径配错 / 传了别的 `conn`），空库上判「关闭态」就会
 放行一次本该被拦的写入。确需放行的场景必须显式传 `allow_unavailable=True`。
 
+### 9.7 判不了 = 不放行（2026-11 补丁 · `check_error`）
+
+同一个道理推到**单项检查**：已开闸项目上，某一项 blocker 求值抛异常（表结构漂移、
+半迁移、SQL 报错）⇒ 返回 `ok=false` + 非枚举编码 `check_error`，明细进
+`snapshot.errors = [{check, error_type}]`，日志走 `logger.error`。
+
+旧行为是「记一条 warning 后跳过该项」——那条检查静默通过，Story 可能被放行，
+这是「完成门禁」唯一会静默放行的地方。
+
+边界：关闭态（policy 未启用）连求值都不发生 ⇒ 零行为改变；显式 `checks=`
+（`check_story_complete`）照旧抛异常；人类仍是出口（`can_override` + 写原因的
+`override_gate`）。`check_error` **不进** `BLOCKER_CODES`：它不是业务检查项，
+进枚举会改 `checked` 计数与返回顺序。
+
+细则见 [release-gate.md](release-gate.md)。
+
 ---
 
 ## 十、审计与幂等
