@@ -378,6 +378,28 @@ sudo -u shepherd-api sqlite3 -readonly /var/lib/shepherd-api/api_audit.db \
 审计写不进去时**响应不变**（仍然 404，设计如此：审计失败不得把 404 变成 500），
 只在 journal 留 `[api][audit][WARN]` —— 所以这一步要真的跑，别只看 `/ready`。
 
+**写侧同样落账**（`action=write.denied`，资源是路径里的主资源 id）：
+
+```bash
+# 同一个「不是成员」的账号去打写接口（claim）—— 对外 404，审计里应是 403 + 真实原因
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  -H "Authorization: Bearer ***" -H 'Content-Type: application/json' \
+  -d '{"lease_seconds":120}' \
+  http://127.0.0.1:8767/v1/tasks/<别人的任务>/claims
+
+sudo -u shepherd-api sqlite3 -readonly /var/lib/shepherd-api/api_audit.db \
+  "SELECT id, action, resource_type, resource_id, actor_uid,
+          json_extract(payload_json,'$.code'), json_extract(payload_json,'$.level'), request_id
+     FROM domain_events ORDER BY id DESC LIMIT 5;"
+```
+
+期望一行 `write.denied | task | <task-id> | <uid> | forbidden_project | project_authorized | <request-id>`。
+覆盖全部写操作（claim / release / start_run / heartbeat / block / stop-* /
+delivery / acceptance / verdict / reassign / decline）—— 记账点在
+`ApiApp._command_response`（**唯一**一条写侧路径），不是各 handler 自己补。
+业务冲突（409）与「资源不存在」（404 `task_not_found`）**不记**：账本只记拒绝，
+不记「没东西」。
+
 ---
 
 ## 7. `/health` 与 `/ready` 的判据与排障

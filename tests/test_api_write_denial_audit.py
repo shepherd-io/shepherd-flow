@@ -1,0 +1,293 @@
+"""写侧项目级拒绝**必须落审计**（api_audit.db 一行），响应仍是不泄露存在性的 404。
+
+背景（C7 收口时发现）：非成员用「账号正常」的凭据调写接口，对外 404
+``project_not_found``，但 ``api_audit.db`` 零行 —— ``errors.project_hidden()``
+只负责响应，``record_denial()`` 的调用点全在**读侧**
+（``_authenticate_project`` / ``_ensure_project_visible`` / ``_deny_story``）。
+后果：设计 §4.3「每次拒绝都要说明是哪一级失败」在写侧不成立，命令层的真实原因
+（``forbidden_project`` / ``forbidden_role`` / ``project_not_found``）丢失，
+运维分不清「打错 id」与「在探别人的项目」。
+
+本文件锁住四条判据：
+
+1. 非成员写操作 ⇒ **404 且审计恰好一行**，``code`` / ``failed_level`` 正确；
+2. 参数化覆盖四类写入入口（claim / delivery / verdict / reassign）—— 不是只补 claim 一处；
+3. 读侧拒绝行为不变，**不重复记两次**（读一条 + 写一条 = 两行，各一条）；
+4. 业务冲突（409）与「资源不存在」（404 ``task_not_found``）**不进拒绝账本** ——
+   账本只记「拒绝」，不记「没东西」。
+
+机器约束：定向测试，不起 gateway、不跑全量。
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+from typing import Any
+
+import pytest
+from _api_world import World
+
+PRJ = "prj-w"
+STORY = "story-w"
+PHASE = "phase-w1"
+TASK = "task-w1"
+
+UID_INSIDER = "uid-insider"
+UID_OUTSIDER = "uid-outsider"
+#: 归属分开：内人建交付/验收，外人来撞门。
+OWNER_INSIDER, OWNER_ACCEPTOR, OWNER_OUTSIDER = "human-h1", "human-h2", "human-h3"
+UID_ACCEPTOR = "uid-acceptor"
+
+ARTIFACT = {"kind": "git_commit", "uri": "repo@deadbeef", "sha256": "a" * 64}
+
+#: 每个写入口一条：``(名字, 方法, 路径模板, 请求体, 期望的审计资源类型)``。
+#: 路径里的 ``{task}`` / ``{acceptance}`` 在用例里替换。
+WRITE_PROBES: tuple[tuple[str, str, str, dict[str, Any] | None, str], ...] = (
+    (
+        "claim",
+        "POST",
+        "/v1/tasks/{task}/claims",
+        {"lease_seconds": 120},
+        "task",
+    ),
+    (
+        "delivery",
+        "POST",
+        "/v1/tasks/{task}/deliveries",
+        {"fence": 1, "artifacts": [dict(ARTIFACT)]},
+        "task",
+    ),
+    (
+        "verdict",
+        "POST",
+        "/v1/acceptances/{acceptance}/verdict",
+        {"verdict": "pass"},
+        "acceptance",
+    ),
+    (
+        "reassign",
+        "POST",
+        "/v1/tasks/{task}/reassign",
+        {"to_uid": "uid-new"},
+        "task",
+    ),
+)
+
+
+@pytest.fixture()
+def world(tmp_path, monkeypatch):
+    """真 schema + 真凭据 + 真 app（``World`` 自带，不手抄 DDL）。"""
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
+    w = World(tmp_path)
+    try:
+        yield w
+    finally:
+        w.close()
+
+
+# ── 请求 / 造数 ────────────────────────────────────────────────────────────
+
+def _call(
+    world: World,
+    method: str,
+    target: str,
+    *,
+    token: str | None = None,
+    body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+):
+    merged = dict(headers or {})
+    if token is not None:
+        merged["Authorization"] = f"Bearer {token}"
+    payload = b"" if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+    if payload:
+        merged["Content-Type"] = "application/json"
+    return world.app.handle(method, target, merged, payload)
+
+
+def _project(world: World) -> None:
+    world.add_project(PRJ)
+    world.add_story(STORY, PRJ)
+    world.add_phase(PHASE, STORY)
+    world.add_task(TASK, phase_id=PHASE, story_id=STORY)
+
+
+def _mint(world: World, uid: str, *, owner: str, role: str | None = None) -> str:
+    token = world.mint(uid, label=uid)
+    world.add_account(uid, owner_uid=owner)
+    if role is not None:
+        world.add_member(uid, role, project_id=PRJ)
+    return token
+
+
+def _audit(world: World) -> list[dict[str, Any]]:
+    """审计账本 ⇒ 行字典列表（``payload_json`` 解析开，便于断言）。"""
+    rows: list[dict[str, Any]] = []
+    for row in world.audit_events():
+        item = dict(row)
+        item["payload"] = json.loads(item.get("payload_json") or "{}")
+        rows.append(item)
+    return rows
+
+
+def _seed_acceptance(world: World) -> tuple[str, str]:
+    """内人走完 claim → delivery → acceptance，返回 ``(内人令牌, acceptance_id)``。"""
+    insider = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
+    claim = _call(
+        world, "POST", f"/v1/tasks/{TASK}/claims", token=insider, body={"lease_seconds": 120}
+    )
+    assert claim.status == 201, claim.payload
+    delivered = _call(
+        world,
+        "POST",
+        f"/v1/tasks/{TASK}/deliveries",
+        token=insider,
+        body={"fence": int(claim.payload["fence"]), "artifacts": [dict(ARTIFACT)]},
+    )
+    assert delivered.status == 201, delivered.payload
+    acceptor = _mint(world, UID_ACCEPTOR, owner=OWNER_ACCEPTOR, role="maintainer")
+    created = _call(
+        world,
+        "POST",
+        f"/v1/deliveries/{delivered.payload['delivery_id']}/acceptances",
+        token=acceptor,
+        body={"assignee_uid": UID_ACCEPTOR, "criteria_version": "v1"},
+    )
+    assert created.status == 201, created.payload
+    return insider, str(created.payload["acceptance_id"])
+
+
+# ── ① 四类写入口：非成员 ⇒ 404 + 恰好一行审计 ────────────────────────────
+
+@pytest.mark.parametrize("name,method,template,body,resource_type", WRITE_PROBES)
+def test_non_member_write_is_404_and_audited_once(
+    world: World,
+    name: str,
+    method: str,
+    template: str,
+    body: dict[str, Any] | None,
+    resource_type: str,
+) -> None:
+    _project(world)
+    _, acceptance_id = _seed_acceptance(world)
+    outsider = _mint(world, UID_OUTSIDER, owner=OWNER_OUTSIDER)  # 账号正常，但**不是成员**
+
+    target = template.format(task=TASK, acceptance=acceptance_id)
+    request_id = f"req-{name}-001"
+    response = _call(
+        world,
+        method,
+        target,
+        token=outsider,
+        body=body,
+        headers={"X-Request-Id": request_id},
+    )
+
+    # 1.1 对外：404 + 逐字不泄露存在性的信封
+    assert response.status == 404, response.payload
+    assert response.payload["code"] == "project_not_found", response.payload
+    assert response.payload["details"] == {"reason": "not_visible"}, response.payload
+    assert response.payload["request_id"] == request_id
+
+    # 1.2 对内：账本里**恰好一行**，且原因/层级/资源/请求号全在
+    rows = _audit(world)
+    assert len(rows) == 1, f"{name}: 期望一行拒绝审计，实际 {rows}"
+    row = rows[0]
+    expected_resource_id = acceptance_id if resource_type == "acceptance" else TASK
+    assert row["action"] == "write.denied", row
+    assert row["resource_type"] == resource_type, row
+    assert row["resource_id"] == expected_resource_id, row
+    assert row["actor_uid"] == UID_OUTSIDER, row
+    assert row["request_id"] == request_id, row
+
+    payload = row["payload"]
+    assert payload["code"] == "forbidden_project", payload
+    assert payload["level"] == "project_authorized", payload
+    assert payload["method"] == method, payload
+    assert payload["endpoint"] == target, payload
+    assert payload["response_status"] == 404, payload
+    # 审计上记的是真实拒绝（403 语义），不是对外那个 404
+    assert payload["audit_status"] == 403, payload
+
+
+# ── ② 读侧拒绝行为不变，且不与写侧重复记两次 ──────────────────────────────
+
+def test_read_and_write_denials_do_not_double_record(world: World) -> None:
+    _project(world)
+    _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
+    outsider = _mint(world, UID_OUTSIDER, owner=OWNER_OUTSIDER)
+
+    read = _call(world, "GET", f"/v1/stories/{STORY}", token=outsider)
+    assert read.status == 404, read.payload
+    after_read = _audit(world)
+    assert [row["action"] for row in after_read] == ["read.denied"], after_read
+
+    write = _call(
+        world,
+        "POST",
+        f"/v1/tasks/{TASK}/claims",
+        token=outsider,
+        body={"lease_seconds": 120},
+    )
+    assert write.status == 404, write.payload
+    after_write = _audit(world)
+    assert [row["action"] for row in after_write] == ["read.denied", "write.denied"], after_write
+    assert len(after_write) == 2, after_write
+
+
+# ── ③ 业务冲突 / 资源不存在不进拒绝账本 ───────────────────────────────────
+
+def test_business_conflict_is_not_audited(world: World) -> None:
+    """成员二次领取 ⇒ 409 already_claimed：人没问题，账本不该长行。"""
+    _project(world)
+    insider = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
+
+    first = _call(
+        world, "POST", f"/v1/tasks/{TASK}/claims", token=insider, body={"lease_seconds": 120}
+    )
+    assert first.status == 201, first.payload
+    second = _call(
+        world, "POST", f"/v1/tasks/{TASK}/claims", token=insider, body={"lease_seconds": 120}
+    )
+    assert second.status == 409, second.payload
+    assert _audit(world) == []
+
+
+def test_unknown_task_is_not_audited(world: World) -> None:
+    """任务不存在 ⇒ 404 task_not_found：没有拒绝发生，只是没有东西（与读侧同一口径）。"""
+    _project(world)
+    insider = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
+
+    response = _call(
+        world,
+        "POST",
+        "/v1/tasks/task-ghost/claims",
+        token=insider,
+        body={"lease_seconds": 120},
+    )
+    assert response.status == 404, response.payload
+    assert response.payload["code"] == "task_not_found", response.payload
+    assert _audit(world) == []
+
+
+# ── ④ 结构性不变量：每个写 handler 都必须走记账那条路 ──────────────────────
+
+def test_every_registered_write_handler_goes_through_the_audited_path() -> None:
+    """``_WRITE_HANDLERS`` 里的每个 handler 都必须调 ``self._command_result``。
+
+    这是「避免只补一处」的机械保证：新加一个写 handler 却直接调模块级
+    ``_command_response`` 时，它不会落审计，而本用例会立刻点名。断言的是
+    「是否经过唯一记账点」这条不变量，不是 handler 的数量 —— 增删 handler 不会让它失效。
+    """
+    from shepherd.api import app as app_module
+
+    offenders = sorted(
+        name
+        for name, handler in app_module._WRITE_HANDLERS.items()
+        if "self._command_result(" not in inspect.getsource(handler)
+    )
+    assert offenders == [], (
+        "这些写 handler 没走 ApiApp._command_result ⇒ 项目级拒绝不会落审计："
+        f"{offenders}"
+    )

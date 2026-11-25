@@ -544,7 +544,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _CLAIM_FIELDS)
+        return self._command_result(request, credential, result, _CLAIM_FIELDS)
 
     def _release_claim(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -563,7 +563,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _CLAIM_RELEASE_FIELDS)
+        return self._command_result(request, credential, result, _CLAIM_RELEASE_FIELDS)
 
     def _start_run(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -582,7 +582,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _RUN_FIELDS)
+        return self._command_result(request, credential, result, _RUN_FIELDS)
 
     # ── 写操作（批次 C：run 生命周期四件）────────────────────────────────
 
@@ -601,7 +601,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _HEARTBEAT_FIELDS)
+        return self._command_result(request, credential, result, _HEARTBEAT_FIELDS)
 
     def _run_block(self, request: WriteRequest, credential: flow_subjects.Credential) -> Response:
         """``POST /v1/runs/{runId}/block`` —— 报告阻塞（200 / 409）。"""
@@ -615,7 +615,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _RUN_FIELDS)
+        return self._command_result(request, credential, result, _RUN_FIELDS)
 
     def _run_stop_request(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -628,7 +628,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _STOP_REQUEST_FIELDS)
+        return self._command_result(request, credential, result, _STOP_REQUEST_FIELDS)
 
     def _run_stop_confirm(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -643,7 +643,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _RUN_FIELDS)
+        return self._command_result(request, credential, result, _RUN_FIELDS)
 
     # ── 写操作（批次 D：交付 / 建验收 / 落结论）──────────────────────────
 
@@ -664,7 +664,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _DELIVERY_FIELDS)
+        return self._command_result(request, credential, result, _DELIVERY_FIELDS)
 
     def _create_acceptance(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -682,7 +682,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _ACCEPTANCE_FIELDS)
+        return self._command_result(request, credential, result, _ACCEPTANCE_FIELDS)
 
     def _record_verdict(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -699,7 +699,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _VERDICT_FIELDS)
+        return self._command_result(request, credential, result, _VERDICT_FIELDS)
 
     # ── 写操作（批次 E：改派 —— 撤权后的继承入口）──────────────────────────
 
@@ -717,7 +717,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _REASSIGN_FIELDS)
+        return self._command_result(request, credential, result, _REASSIGN_FIELDS)
 
     def _decline_task(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -732,9 +732,39 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
-        return _command_response(result, _DECLINE_FIELDS)
+        return self._command_result(request, credential, result, _DECLINE_FIELDS)
 
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
+
+    def _command_result(
+        self,
+        request: WriteRequest,
+        credential: flow_subjects.Credential,
+        result: flow_commands.CommandResult,
+        fields: tuple[str, ...],
+    ) -> Response:
+        """命令结果 ⇒ 响应；失败时**写侧的项目级拒绝**在这里落一条审计。
+
+        🔴 写侧原来只有映射（``_command_error``）没有账本：非成员 claim / delivery /
+        verdict / reassign … 对外统一 404，``api_audit.db`` 零行 ⇒ 运维分不清
+        「打错 id」与「在探别人的项目」（设计 §4.3「每次拒绝都要说明是哪一级失败」
+        在写侧不成立）。读侧的记账点在 `_authenticate_project` /
+        `_ensure_project_visible` / `_deny_story`，写侧不经过它们 ——
+        所以这里是**唯一**一条写侧记账路，不会与读侧重复记两次。
+
+        只记「看不见这个项目」这一族（``project_hidden`` / ``story_hidden``，
+        带 ``audit_details.reason``）；其余 403/409 是业务冲突，不进拒绝账本。
+        """
+        if result.ok:
+            return _command_response(result, fields)
+        error = _command_error(result)
+        _record_write_denial(
+            error,
+            request,
+            actor_uid=credential.uid,
+            audit_path=self.config.resolved_audit_path(),
+        )
+        raise error
 
     def _ensure_project_visible(
         self,
@@ -1314,6 +1344,74 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.internal_error(str(data.get("message") or ""))
     # 未登记的码不猜：500 + 点名，宁可显眼也别拿别的码蒙混（客户端会走错分支）
     return errors.internal_error(f"unmapped_command_code:{code or 'empty'}")
+
+
+#: 写请求的路径参数 → 审计里的资源类型。按「主资源」优先级排列：一条路径上只取
+#: 第一个命中的参数（任务级写操作即使下面挂着 delivery/acceptance，也记到 task 上）。
+_WRITE_RESOURCE_PARAMS: tuple[tuple[str, str], ...] = (
+    ("taskId", "task"),
+    ("deliveryId", "delivery"),
+    ("acceptanceId", "acceptance"),
+    ("runId", "run"),
+    ("claimId", "claim"),
+    ("storyId", "story"),
+)
+
+
+def _write_resource(request: WriteRequest) -> tuple[str, str]:
+    """写请求 ⇒ ``(resource_type, resource_id)``（只从路径参数取名）。
+
+    拒绝发生时项目可能压根解析不到（``project_not_found``），所以不能指望命令层
+    回传资源 id —— 路径参数是唯一在拒绝之前就确定的事实。
+    """
+    for param, resource_type in _WRITE_RESOURCE_PARAMS:
+        value = str(request.path_params.get(param) or "")
+        if value:
+            return resource_type, value
+    return "request", ""
+
+
+def _record_write_denial(
+    error: errors.ApiError,
+    request: WriteRequest,
+    *,
+    actor_uid: str,
+    audit_path: str | None,
+) -> None:
+    """写侧的项目级拒绝 ⇒ 一条 ``write.denied`` 审计（**不改变响应**）。
+
+    ``audit_details`` 是真实原因（``forbidden_project`` / ``forbidden_role`` /
+    ``project_not_found``）与失败层级（``failed_level``）的唯一来源 —— 它们本来就在
+    :func:`errors.project_hidden` 里算好了，这里只负责原样搬进账本（字段够用，
+    表结构不动）。
+
+    **没有** ``audit_details.reason`` ⇒ 不记：那不是「看不见这个项目」，而是业务
+    冲突（409）或别的 403，混进拒绝账本只会把信号稀释成噪声。
+
+    审计写失败不影响响应（``audit_sink.record_denial`` 自己降级成 WARNING）——
+    与读侧同一纪律：审计不得把 404 变成 500。
+    """
+    reason = str(error.audit_details.get("reason") or "")
+    if not reason:
+        return
+    resource_type, resource_id = _write_resource(request)
+    audit_sink.record_denial(
+        action="write.denied",
+        resource_type=resource_type,
+        resource_id=resource_id,
+        actor_uid=actor_uid,
+        # 命令失败路径不保证带 project_id（``_from_subject`` 只回 failed_level）；
+        # 有则记、无则空串 —— 不为了填这一格在拒绝路径上再查一次库。
+        project_id=str(error.audit_details.get("project_id") or ""),
+        request_id=request.request_id,
+        code=reason,
+        endpoint=request.path,
+        method=request.method,
+        http_status=int(error.http_status),
+        audit_status=int(error.audit_status or 403),
+        level=str(error.audit_details.get("failed_level") or ""),
+        path=audit_path,
+    )
 
 
 #: 已接上命令服务的 handler（**唯一**注册点：路由表里的 handler 名 → 方法）。
