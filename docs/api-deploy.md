@@ -1,0 +1,516 @@
+# 只读接口部署：独立用户 + 只读库 + 内网反代
+
+把 `python -m shepherd.api` 装成一台机器上的**只读服务** —— 独立 unix 用户、对 `flow.db`
+只有读权限、唯一可写落点是自己的拒绝审计库、对外只经内网 nginx。
+
+> 面向读者：在这台机器上执行命令的部署者/运维。
+> 前置阅读：[接口与状态完整性](design/api-and-state-integrity.md)（权威边界与四级判定）、
+> [API v1 契约](contracts/api-v1.yaml)（端点与错误信封）。
+> 交付物：`deploy/shepherd-api.service`（systemd unit）、
+> `deploy/nginx-shepherd-api.conf`（内网反代）。
+
+本文里的 `/opt/shepherd-flow`、`/var/lib/shepherd`、`/var/lib/shepherd-api`、`/etc/shepherd`
+都是**部署选择**（不是框架常量）：改路径时 unit 里的 `WorkingDirectory` / `ExecStart` /
+`Environment=` 与本文命令一起改。`shepherd`（写侧用户）与 `shepherd-api`（读侧用户）同理。
+
+---
+
+## 0. 形态：谁写、谁读
+
+```
+CLI / 网关（用户 shepherd）              API（用户 shepherd-api）
+        │ 唯一写者                             │ 只读
+        ▼                                      ▼
+   flow.db  ──── 0640，组 shepherd-flow ────  r--（mode=ro）
+   identity.db ─ 0640，组 shepherd-flow ────  r--（账号账本，认证要用）
+        │                                      │
+        └── *.db-wal / *.db-shm（写侧创建）     └── api_audit.db  0600（自己的 StateDirectory）
+
+nginx（内网地址:8080） → 127.0.0.1:8767
+```
+
+三件事只有**分开**才成立：
+
+- 写侧仍然独占 `flow.db` / `identity.db`（含迁移、铸凭据、归档等一切写动作）；
+- 读侧只读这两个库，`/ready` 会如实回报 `readonly: true`；
+- 拒绝审计落在**另一个库文件**（`SHEPHERD_API_AUDIT_DB`），读写两侧因此各有各的权限面。
+
+> **部署前必读的一处现实边界**：只读连接用的是 `mode=ro`，而 SQLite 的 WAL 库在没有
+> `-wal` / `-shm` 副文件时**读不动**（写侧空闲 = 副文件被删）。当前代码只在这时回退
+> `mode=rw`，而本部署下 API 用户没有 w 位 ⇒ 回退也失败。实测症状与修法见 §7 排障第 2 条。
+
+---
+
+## 1. 为什么必须独立 unix 用户
+
+这不是「风格偏好」，而是三条保证在**同用户下直接失效**：
+
+1. **「不直连 flow.db 写」会退化成口头约定。**
+   `shepherd/api/db.py` 用 `mode=ro` + `PRAGMA query_only=1` 自律；但同用户下
+   `sqlite3.connect("<flow.db>")`（REPL、临时脚本、将来的插件）拿到的是**可写**连接。
+   代码自律只能挡住走 `connect_readonly()` 的那条路，挡不住任何旁路。
+   独立用户下 API 进程对库**没有 w 位**：旁路也会在操作系统层被拒（显式报错），
+   不会静默污染数据。
+
+2. **只读面与铸凭据必须不同人。**
+   `shepherd/flow/credentials.py` 的 `mint_key()` 直接写 `agent_keys` 表，而认证正是信这张表。
+   如果 API 用户能写库，它就等于能给自己铸凭据 —— 「只读接口」的边界从根上没了。
+   权限面把这两件事分开后，这件事在物理上做不到。
+
+3. **审计要可写、领域状态要只读，这是两套权限。**
+   拒绝审计（`api_audit.db`）落在 API 侧且必须可写；`flow.db` 必须只读。
+   同用户下这条分离只剩下 systemd `ReadOnlyPaths=` 一层配置自律
+   （一次 `systemctl edit`、换个容器跑、或直接在 shell 里起进程就绕过了），
+   而且 `ProtectHome=` / `ProtectSystem=strict` 也没法只套在「读的那一半」上 ——
+   套上去写侧 CLI 一起被锁死。
+
+4. **最小权限：API 不需要的东西，就别给它看见。**
+   飞书/模型密钥、Profile、SOUL、会话库都在写侧用户的家目录里。独立用户 +
+   `ProtectHome=yes` 让这些**根本不在 API 进程的可见范围**内，出事时也少一处怀疑面。
+
+5. **归因。** `ps -o user=`、`ls -l`、journal 的用户字段是事故第一手线索；
+   一个用户跑所有角色，日志里就只有「ubuntu 干的」。
+
+---
+
+## 2. 前置条件
+
+- **库已跑完迁移（023 / 024 / 025）**。API 侧**永远不跑迁移**（连接是 `mode=ro`，没有写路径）；
+  `/ready` 会把没应用的版本逐条列出来。
+- **身份账本可读**（`identity.db`，或 flow.db 里已建 `accounts` 表）。认证的第三级判定要查
+  账号是否在账上，查不到一律 `unauthorized`（fail closed）—— 这是设计如此，不是 bug。
+  API 用 `SHEPHERD_IDENTITY_DB` 指路，**必须指到写侧真正在用的那份**。
+- 机器上有 systemd（系统级 unit）与 nginx。
+- 写侧用户与库路径已知（下面用 `shepherd` 与 `/var/lib/shepherd/data/flow.db` 占位）。
+
+先做一次就绪自检（用写侧身份，只读打开，不改库）。
+
+不用 `python -m shepherd.migration_runner` —— 该模块**没有** `__main__` 入口，正确写法是
+进程内调 `MigrationRunner`（与 `scripts/install.sh` 的 doctor 建议同一句）：
+
+```bash
+# 只自检（不写库）：ready 必须是 true
+python -m shepherd.api --check --db /var/lib/shepherd/data/flow.db
+
+# 若 --check 报 missing_migrations: [23,24,25] ⇒ 在**写侧**补迁移（可重复执行，幂等）
+sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+  'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+```
+
+期望：`--check` 退出码 `0`，且输出里 `"ready": true`、`"missing": []`、
+`"missing_migrations": []`。`ready: false` 时**先补迁移**，不要继续部署
+（否则服务起不来，见 §4 的 `ExecStartPre`）。
+
+> ⚠️ 反过来的假阴性也要认识：写侧**没有**任何连接在场（库目录里没有 `-wal`/`-shm`）时，
+> 只读连接会读不动，`--check` 会把「七张表全缺」报成 `ready:false` —— 那是 §7 排障第 2 条 的
+> WAL 缺口，不是迁移问题。写侧在跑的时候做这一步。
+
+---
+
+## 3. 用户、组与权限（照抄）
+
+```bash
+# 1) 两个组：写侧组（共用 flow.db / identity.db）、读侧组（API 自己）
+sudo groupadd --system shepherd-flow
+sudo groupadd --system shepherd-api
+
+# 2) 读侧用户：系统账号、无登录 shell、无家目录
+sudo useradd --system --gid shepherd-api --groups shepherd-flow \
+     --no-create-home --home-dir /var/lib/shepherd-api --shell /usr/sbin/nologin shepherd-api
+
+# 3) 数据目录与两个库（写侧属主，组可读）
+sudo install -d -m 0750 -o shepherd -g shepherd-flow /var/lib/shepherd/data
+sudo chown shepherd:shepherd-flow /var/lib/shepherd/data/flow.db /var/lib/shepherd/data/identity.db
+sudo chmod 0640 /var/lib/shepherd/data/flow.db /var/lib/shepherd/data/identity.db
+# 写侧正在跑时还有两份副文件（WAL 模式下读它们才看得到未 checkpoint 的内容）
+sudo chmod 0640 /var/lib/shepherd/data/*.db-wal /var/lib/shepherd/data/*.db-shm 2>/dev/null || true
+```
+
+### 3.1 权限台账
+
+| 路径 | 属主:组 | 模式 | API 用户 | 写侧用户 |
+|---|---|---|---|---|
+| `/var/lib/shepherd/data` | `shepherd:shepherd-flow` | `0750` | `r-x`（穿越 + 列目录） | `rwx` |
+| `/var/lib/shepherd/data/flow.db` | `shepherd:shepherd-flow` | `0640` | `r--` | `rw-` |
+| `/var/lib/shepherd/data/identity.db` | `shepherd:shepherd-flow` | `0640` | `r--`（认证要查账号） | `rw-` |
+| `.../*.db-wal`、`.../*.db-shm` | `shepherd:shepherd-flow` | `0640` | `r--` | `rw-` |
+| `/var/lib/shepherd-api` | `shepherd-api:shepherd-api` | `0750` | `rwx`（unit 的 `StateDirectory`） | 无 |
+| `/var/lib/shepherd-api/api_audit.db` | `shepherd-api:shepherd-api` | `0600` | `rw-` | 无（要查证据用 `sudo`） |
+| `/etc/shepherd/api.env` | `root:shepherd-api` | `0640` | `r--` | 无（写侧也不需要） |
+
+### 3.2 `0640 / 0750` 为什么这样定
+
+- **目录 0750**：组内可穿越、可列目录，但**不能创建文件**。API 用户因此不能在库里
+  创建 `-shm` —— 这正是我们要的（它不该写任何东西）。
+- **库 0640**：组（`shepherd-api` 在组里）能读，其他用户读不到。`0644` 是错的：
+  等于把全部 Story / 权限数据给机器上任何账号。
+- **`-wal` / `-shm` 也要 0640**：WAL 模式下的写入先落在 `-wal` 里，
+  这两个文件由**写侧**创建，权限由创建者的 umask 决定。写侧必须 `umask 0027`
+  （systemd 单元加 `UMask=0027`，手工跑就 `umask 0027`），否则它们会是 `0644`（多余暴露）。
+
+**实测（本机复现，文件 0440 / 目录 0550，即无任何 w 位）**：
+
+- 写侧连接在场（`-wal`、`-shm` 都在）⇒ `mode=ro` **能读**，且能读到 `-wal` 里还没
+  checkpoint 的行（插入 50 行后读 50，追加 1 行后读 51）。
+- 写侧一关闭（SQLite 删除 `-wal` / `-shm`）⇒ `mode=ro` 连接**能建立**，但第一条查询报
+  `attempt to write a readonly database`（`SQLITE_READONLY_CANTINIT`）。
+  **这是 WAL 的固有行为，不是权限配错了**；症状与修法见 §7 排障第 2 条。
+
+所以「只读」不需要给 API 用户任何 w 位，但**代码侧**必须处理「没有副文件」的情形
+（`mode=ro&immutable=1` 在本机实测可读且不会新建 `-shm`；`scripts/install.sh` 的
+db doctor 已经用这个口径）。
+
+---
+
+## 4. 装服务
+
+### 4.1 游标 HMAC 密钥
+
+分页游标用 HMAC 签名。不配会用**进程内临时密钥** —— 重启后客户端手里的
+`next_cursor` 全部失效（不报错，客户端从头取）。所以必须给一个稳定的：
+
+```bash
+sudo install -d -m 0750 /etc/shepherd
+printf 'SHEPHERD_CURSOR_HMAC_KEY=%s\n' "$(openssl rand -hex 32)" \
+  | sudo tee /etc/shepherd/api.env >/dev/null
+sudo chown root:shepherd-api /etc/shepherd/api.env
+sudo chmod 0640 /etc/shepherd/api.env
+```
+
+### 4.2 单元
+
+```bash
+sudo install -m 0644 deploy/shepherd-api.service /etc/systemd/system/shepherd-api.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now shepherd-api.service
+systemctl status shepherd-api.service --no-pager
+journalctl -u shepherd-api.service -n 30 --no-pager
+```
+
+装之前按本机改 5 处（都在 `[Service]`）：
+
+- `/opt/shepherd-flow` —— 检出与 venv 的落点（`WorkingDirectory` / `ExecStartPre` / `ExecStart`）
+- `/var/lib/shepherd/data/flow.db` —— `SHEPHERD_FLOW_DB_PATH`
+- `/var/lib/shepherd/data/identity.db` —— `SHEPHERD_IDENTITY_DB`（**漏了它 = 所有凭据都 401**）
+- `SHEPHERD_API_AUDIENCE` —— 必须与铸凭据时的 `aud` **逐字相等**（默认 `shepherd-kernel-api`）
+- `/etc/shepherd/api.env` —— 密钥文件路径
+
+**为什么是系统级单元而不是 `--user`**：`--user` 单元跑的还是同一个 uid，
+「独立用户」这个前提直接消失。同样，别用 `User=` 指向写侧账号做「临时上线」。
+
+单元里的几个关键取舍：
+
+- `ExecStartPre=... --check`：库读不到或迁移没跑完就**不起服务**（宁可没有服务，
+  也不要一个 `/ready` 一直 503 的半残服务）。反复起不来时 systemd 会因
+  `StartLimitBurst` 停在 failed —— 先 `--check` 找原因，修完 `systemctl reset-failed`。
+- `StateDirectory=shepherd-api`：`/var/lib/shepherd-api` 由 systemd 建（0750，属主对），
+  是**唯一**可写落点。
+- `ReadOnlyPaths=/var/lib/shepherd` + `ProtectSystem=strict`：除审计库外全盘只读，
+  代码目录也读不到写句柄。
+- `Environment=PYTHONDONTWRITEBYTECODE=1`：代码目录只读，别让解释器去 `.pyc` 上试写。
+- `UMask=0077`：本进程只产出一个文件（审计库，里面有 uid），不对任何人开放。
+- `ProtectHome=yes`：写侧家目录（飞书/模型密钥、Profile、SOUL、会话库）**根本不在**
+  API 进程的可见范围里 —— 这也意味着 `identity.db` 不能留在家目录，必须在
+  `/var/lib/shepherd`（见 §3）。
+
+---
+
+## 5. 装反代
+
+```bash
+sudo install -m 0644 deploy/nginx-shepherd-api.conf /etc/nginx/conf.d/shepherd-api.conf
+sudo vi /etc/nginx/conf.d/shepherd-api.conf     # 把 192.0.2.10 换成内网地址
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+- 文件里有 `map` / `limit_req_zone` / `upstream` —— 只能出现在 `http` 上下文，
+  所以落点是 `conf.d/`（或 `sites-enabled/`），**不要**塞进 `server` 块。
+- **为什么不用 `0.0.0.0`**：这个面没有 TLS、没有 2FA，暴露面越小越好；
+  内网地址 + 防火墙（只放调用方网段）。
+- **限流**：读 60 次/分、写 20 次/分，按客户端 IP 分桶。非 `GET/HEAD` 先在
+  `location /` 里 `rewrite` 到内部前缀 `/__write/`（写桶），上游看到的路径不变
+  （`internal` 挡住外部直接访问该前缀）。只读面下上游对非 GET 只回 405，但限额先兜住 ——
+  将来加写接口时这层不用改。
+- **429 也是信封形状**（`code=rate_limited`，与 `api/errors.py` 同形）。它是 nginx
+  自己出的（上游根本没被调用），`request_id` 来自同一个变量，与响应头逐字相同。
+- **`X-Request-Id` 透传**：客户端带的（1–128 字符、字符集 `[A-Za-z0-9_.:-]`）原样上行并回写；
+  缺失或不合规时由 nginx 生成 32 位十六进制。判据与 `api/app.py` 的 `_request_id` 一致，
+  所以**响应头里的 id 与响应体里的 `request_id` 永远相同**。
+
+---
+
+## 6. 验证（可照抄）
+
+先铸一把凭据（写侧身份；明文只在本次输出里出现一次）。`uid` 必须是**身份账本里
+status=active 的账号**，先列出来挑一个：
+
+```bash
+sudo -u shepherd sqlite3 -readonly /var/lib/shepherd/data/identity.db \
+  "SELECT uid, kind, status FROM identities WHERE status='active' LIMIT 5;"
+```
+
+```bash
+sudo -u shepherd /opt/shepherd-flow/.venv/bin/python - <<'PY'
+from shepherd.flow import credentials
+conn = credentials.connect_for_write("/var/lib/shepherd/data/flow.db")
+print(credentials.mint_key(conn, uid="<uid>", aud="shepherd-kernel-api", label="curl-once"))
+conn.commit(); conn.close()
+PY
+```
+
+**认证的三级判定会查账号**（`identities` → `accounts` → 内核身份账本）。三处都查不到
+⇒ `unauthorized`（fail closed，理由 `账号不在账上`）；查到了但 `status` 不是 active
+⇒ `account_disabled`。所以两件事必须同时成立，缺一就是 401：
+
+1. 铸凭据时用的 `uid` 在账本里且 active；
+2. **服务进程**能把账本读到 —— unit 的 `SHEPHERD_IDENTITY_DB` 指向它（§4.2）。
+
+本机实测：同一个 schema 齐备的库，`uid` 不在账上 → `/v1/projects` 401；
+换成账本里 active 的 uid → 200（`{"items":[],"next_cursor":null}`）。
+
+```bash
+# 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
+sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+#    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
+#           "ready":true,"service":"shepherd-api","version":"1.0.0"}  退出码 0
+
+# 2) 存活 / 就绪
+curl -s http://127.0.0.1:8767/health; echo
+curl -s http://127.0.0.1:8767/ready;  echo
+
+# 3) 无凭据 => 401 信封
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8767/v1/projects
+
+# 4) 带凭据 => 200（把 <token> 换成上一步的明文）
+curl -s -H "Authorization: Bearer <token>" http://127.0.0.1:8767/v1/projects
+
+# 5) 只读面：非 GET => 405 信封（details.read_only=true）
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8767/v1/projects
+
+# 6) 经 nginx（换成你的内网地址）；-D 看响应头里的 X-Request-Id
+curl -s -D - -H "Authorization: Bearer <token>" http://<内网地址>:8080/v1/projects -o /dev/null
+```
+
+**审计链路自测**（拒绝必须落账，且落的是真实原因）：
+
+```bash
+# 用一个「不是成员的 project id」打一次项目级读 —— 对外 404，审计里应是 403
+curl -s -o /dev/null -w '%{http_code}\n' \
+  -H "Authorization: Bearer <token>" http://127.0.0.1:8767/v1/projects/<别的项目>/stories
+
+sudo -u shepherd-api sqlite3 -readonly /var/lib/shepherd-api/api_audit.db \
+  "SELECT id, action, resource_id, actor_uid, json_extract(payload_json,'$.code'), request_id
+     FROM domain_events ORDER BY id DESC LIMIT 5;"
+```
+
+期望一行 `read.denied | <project> | <uid> | forbidden_project | <request-id>`。
+审计写不进去时**响应不变**（仍然 404，设计如此：审计失败不得把 404 变成 500），
+只在 journal 留 `[api][audit][WARN]` —— 所以这一步要真的跑，别只看 `/ready`。
+
+---
+
+## 7. `/health` 与 `/ready` 的判据与排障
+
+| 端点 | 判据 | 注意 |
+|---|---|---|
+| `/health` | 进程能应答（**不碰库**，恒 200） | 200 只证明「线程活着」，不证明能服务 |
+| `/ready` | 库能只读打开 **且** 读面齐全 **且** 迁移已应用 | 任一不成立 ⇒ 503，body 里逐项说明 |
+
+`/ready` 的字段含义：
+
+- `database` —— 能不能打开 `flow.db`（不存在 / 权限 / 目录穿越都会是 `false`）
+- `readonly` —— 是不是**严格**只读（`mode=ro`）。`false` = 回退到了 `mode=rw` + `query_only`
+- `basis` —— `ledger`（按迁移账本判定）/ `surface`（账本表不存在，按读面判定）
+- `missing` —— `table:xxx` / `column:table.col` 缺什么
+- `missing_migrations` —— 本包携带、库里没应用的迁移号（只从 23 起算）
+- `ready` —— 以上全过
+
+### 排障路径
+
+1. **503 且 `database: false`**
+   - 路径写错：`sudo -u shepherd-api test -r /var/lib/shepherd/data/flow.db && echo readable`
+   - 目录穿越失败（某一级缺 `x`）：`namei -l /var/lib/shepherd/data/flow.db`
+   - 组没挂上：`id shepherd-api`（应含 `shepherd-flow`），`ls -l` 看库的组
+   - SELinux/AppArmor 拦了：`journalctl -k | tail -20`、`ausearch -m avc -ts recent`（装了 auditd 才有）
+
+2. **写侧空闲 ⇒ 全盘不可读（当前代码的已知缺口，**上线前必须确认**）**
+   症状（本机实测，真 schema 库 + 无 w 位 + 写侧没有打开连接）：
+
+   - `/health` **200**（它不碰库，说明进程是活的）；
+   - `/ready` **503**，`database: true`、`readonly: true`，但 `missing` 把
+     `projects / project_members / flow_stories / …` 七张表**全列了一遍**，
+     `missing_migrations: []`、`basis: surface`；
+   - 带凭据的读接口 **500** `internal_error`，`details.reason=OperationalError`。
+
+   **别按「迁移没跑完」去查** —— 库是对的。根因是 WAL：`connect_readonly()` 用
+   `mode=ro`，写侧一空闲 SQLite 就把 `-wal`/`-shm` 删掉，只读连接随后第一条查询报
+   `attempt to write a readonly database`（`SQLITE_READONLY_CANTINIT`）。
+   判定方法（一眼分真假）：
+
+   ```bash
+   ls -l /var/lib/shepherd/data/flow.db*     # 没有 -wal / -shm ⇒ 就是这个坑
+   ```
+
+   让一个写侧连接在场，症状立刻消失（同库同权限，`/ready` 变 200、`basis: ledger`）。
+
+   **正确修法（代码侧，不属本部署件）**：`shepherd/api/db.py::connect_readonly()`
+   在「没有 `-wal`」时应改用 `mode=ro&immutable=1`（本机实测：可读、且不会新建 `-shm`；
+   `scripts/install.sh` 的 db doctor 已是这个口径），或在 `mode=ro` 首查失败后回退。
+   **在修复落地前不要把这套服务接生产流量**。
+   只想先验证链路（临时、不要长期用）：由写侧常驻一个持有连接的进程，例如
+
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'import sqlite3, time; c = sqlite3.connect("/var/lib/shepherd/data/flow.db"); \
+      c.execute("PRAGMA journal_mode=WAL"); c.execute("SELECT 1 FROM flow_stories").fetchone(); \
+      time.sleep(86400)'
+   ```
+
+   代价：`-wal` 会长留（写侧自动 checkpoint 仍在跑，但库目录多两个文件），
+   且它一死接口就又全 500 —— 所以它只是取证/联调手段，不是运维方案。
+
+3. **`readonly: false`**
+   库层回退到了 `mode=rw`（`db.connect_readonly()` 的第二条路）。两种可能，先分清：
+
+   - **API 用户对库/目录有写位** ⇒ 权限面松了。回去核 §3.1 的台账，
+     常见原因是「为了修上一个问题，顺手给 API 用户开了写权限」。
+   - **`-wal`/`-shm` 不在、而 API 用户恰好有写位** ⇒ 它替写侧新建了副文件。
+     同样是权限配错（API 不该能建文件），按 §3 收紧。
+
+   两种情况都要修成「`readonly: true`」，不接受 `false`。
+
+4. **`ready: false` + `missing: [...]` 或 `missing_migrations: [23,…]`**
+   （且 `-wal`/`-shm` 在场，排除第 2 条之后）读面缺表/缺列 = 迁移没跑完。
+   在**写侧**补：
+
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+
+   （`python -m shepherd.migration_runner` 不可用 —— 该模块没有 `__main__`。）
+   API 侧不要做任何写动作。
+
+5. **`basis: "surface"`**
+   迁移账本表 `schema_version` 不存在（存量库）。此时按读面判定，`ready` 可能为 true；
+   但「迁移到哪一版」无从判断 —— 在写侧补齐账本（第 4 条同一条命令）后
+   `basis` 才会是 `ledger`。
+
+6. **`/ready` 200，接口却 401**
+   凭据面问题，`details.reason` 直接说卡在哪一级：`missing_credentials`（没带 Bearer）、
+   `unknown_key`（不是这个库铸的）、`key_revoked`、`token_expired`（含授权纪元抬高）、
+   `audience_mismatch`（两侧 `aud` 不逐字相等）、账号不在账上/停用（fail closed）。
+   **账号这一级最常见的原因是 `SHEPHERD_IDENTITY_DB` 没指对**（指到了空位置 ⇒
+   账号查不到 ⇒ 全 401），先 `sudo -u shepherd-api test -r /var/lib/shepherd/data/identity.db`。
+
+7. **审计查不到东西**
+   先确认 `SHEPHERD_API_AUDIT_DB` 指向 StateDirectory 里的路径（不配的话默认落在
+   `$SHEPHERD_HOME/data/` —— 那里对 API 用户只读，审计会以 WARNING 静默降级）。
+   再 `journalctl -u shepherd-api | grep '\[api\]\[audit\]\[WARN\]'`。
+
+8. **单元反复起不来**
+   `StartLimitBurst` 用尽后 systemd 不再重启：先看
+   `journalctl -u shepherd-api -n 50`（`ExecStartPre` 会把 `--check` 的 JSON 打出来），
+   修完 `sudo systemctl reset-failed shepherd-api.service` 再 `start`。
+
+---
+
+## 8. 回滚
+
+顺序是**先摘入口、再停进程**，避免一段 5xx 窗口：
+
+```bash
+# 1) 摘掉外部入口
+sudo rm /etc/nginx/conf.d/shepherd-api.conf
+sudo nginx -t && sudo systemctl reload nginx
+
+# 2) 停服务、取消开机启动
+sudo systemctl disable --now shepherd-api.service
+sudo systemctl status shepherd-api.service --no-pager   # 期望 inactive (dead)
+
+# 3) 移除单元
+sudo rm /etc/systemd/system/shepherd-api.service
+sudo systemctl daemon-reload
+
+# 4) 确认端口没人听
+ss -ltnp | grep 8767 || echo "8767 已无监听"
+```
+
+- **保留** `/var/lib/shepherd-api/api_audit.db` —— 拒绝审计是运行证据，不是垃圾。
+  确认不再需要后再 `sudo rm -rf /var/lib/shepherd-api`。
+- **保留** `flow.db` 与 023–025 迁移：它们是纯增量的，写侧照常工作；**迁移不回退**。
+- `identity.db` 内容不动（部署只加了组读位 `0640`）；确认要收紧就
+  `sudo chmod 0600 /var/lib/shepherd/data/identity.db`。
+- 用户/组保留（删用户会让文件失去属主语义）。确认这台机器不再部署这个服务后，
+  再 `sudo userdel shepherd-api && sudo groupdel shepherd-api`（先归档审计库）。
+- `/etc/shepherd/api.env` 可以直接删（密钥随服务一起作废）；若客户端手里有游标，
+  换密钥后它们会失效，客户端会从第一页重新取（不会报错）。
+
+---
+
+## 9. 已知边界
+
+- **⚠️ 写侧空闲时接口不可用（代码侧缺口，先修再上线）**：`connect_readonly()` 只走
+  `mode=ro`，没有「无 `-wal` 时改 `immutable=1`」的回退 ⇒ 写侧不开连接时 `/ready` 503、
+  读接口 500。症状、判定、修法与临时手段见 §7 排障第 2 条。**这一条是本套部署件的上线前置条件**。
+- **只读**：写接口尚未实现，非 `GET/HEAD` 一律 405（`invalid_argument` +
+  `details.reason=method_not_allowed`、`details.read_only=true`）。
+- **认证要求账号在账上**：`identity.db`（`identities` / `accounts`）里没有的 uid 一律 401，
+  即使凭据本身是有效的 —— 这是 fail closed 的设计，不是 bug（§6）。
+- **无 TLS**：只允许内网；对外必须再套一层 TLS 终结。
+- **限流是 nginx 内存桶**：`reload`/重启后清零；多实例不共享计数。
+- **`/ready` 不检查审计库可写性**：审计失败只降级为 WARNING（§6 的自测是唯一验证手段）。
+- **单进程线程模型**：`ThreadingHTTPServer`，每请求一条只读连接；读够用，不是高吞吐网关。
+- **未设 `IPAddressDeny/Allow`**：部分内核上不可用会让单元起不来，需要时自行写 drop-in。
+- **游标密钥只在环境文件里**：换密钥 ⇒ 所有客户端游标失效（静默从头取）。
+- **没有 `local_ms` 之外的时间兜底**：库里的 `*_at` 文本按本地时区解析（`db.py` 的
+  `local_ms`）；机器时区变了，`*_at_ms` 的绝对值会跟着变。
+
+---
+
+## 10. 验证方式（自动化）
+
+```bash
+# 只读接口本身（13 用例：跨项目探测 + 分页并发）
+python -m pytest tests/test_api_auth.py tests/test_api_reads.py -q
+
+# 单元语法（/opt 落点存在时直接跑；否则见下面的替换法）
+systemd-analyze verify deploy/shepherd-api.service
+
+# 没有 /opt 落点时：把路径换成仓库里的 venv 再校验（只改校验副本，不改交付件）
+sed "s#/opt/shepherd-flow/.venv/bin/python#$PWD/.venv/bin/python#g" \
+    deploy/shepherd-api.service > /tmp/shepherd-api-verify.service
+systemd-analyze verify /tmp/shepherd-api-verify.service
+systemd-analyze security --offline=true /tmp/shepherd-api-verify.service   # 期望 1.9 OK
+
+# 反代语法（已装到 conf.d 之后，本机直接测）
+sudo nginx -t
+
+# 还没装也能测：拷到临时前缀，只换 listen 与日志路径（不改交付件）
+T=$(mktemp -d) && mkdir -p "$T/logs" "$T/conf"
+sed -e 's#listen 192.0.2.10:8080#listen 127.0.0.1:18080#' \
+    -e "s#/var/log/nginx#$T/logs#g" \
+    deploy/nginx-shepherd-api.conf > "$T/conf/shepherd-api.conf"
+printf 'pid %s/nginx.pid;\nerror_log %s/logs/error.log;\nevents {}\nhttp { access_log off; include %s/conf/shepherd-api.conf; }\n' \
+  "$T" "$T" "$T" > "$T/nginx.conf"
+nginx -t -p "$T" -c "$T/nginx.conf"
+
+# 红线：不写 home 绝对路径（模式本身不自我命中）
+grep -rnE '/(home|Users)/[a-z]' deploy/ docs/api-deploy.md && echo "发现 home 路径，需改写" || echo "零命中"
+```
+
+### 本机实测记录（交付时跑的，不是推测）
+
+| 项 | 命令/手段 | 结果 |
+|---|---|---|
+| 单元语法 | `systemd-analyze verify`（把 `/opt/.../python` 换成本仓 `.venv`） | exit 0 |
+| 单元安全分 | `systemd-analyze security --offline=true` | `1.9 OK` |
+| 反代语法 | 临时前缀 `nginx -t`（nginx 1.24.0） | `syntax is ok` |
+| 反代行为 | 临时 nginx + 真 API，60 次快速 GET | 32×200 后 429，body `code=rate_limited`，`X-Request-Id` 与 body `request_id` 逐字相同 |
+| 写桶 | 20 次快速 POST | 6×405 后 429（`burst=5`，写桶 20r/m） |
+| `X-Request-Id` 透传 | 合规 id 原样回写；`bad id !!` 被换成 32 位十六进制 | 与 body 一致 |
+| 405 | `POST /v1/projects` | 405 + `details.reason=method_not_allowed, read_only=true` |
+| 只读可行性 | 0440 文件 / 0550 目录 + 写侧在场 | `mode=ro` 读到未 checkpoint 的行（50 → 51） |
+| 写侧空闲 | 同上，写侧关闭（`-wal`/`-shm` 消失） | `/ready` 503（`missing` 列全部表）、读接口 500 `OperationalError` ⇒ §7 排障第 2 条 的缺口 |
+| 只读替代口径 | `mode=ro&immutable=1`，无 `-wal` | 读得到（30 行），且不新建 `-shm` |
+| 账号账本 | `SHEPHERD_IDENTITY_DB` 指向真身份库 + active uid | `/v1/projects` 200；换未登记 uid ⇒ 401 |

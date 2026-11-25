@@ -1,5 +1,8 @@
 # 部署：把一个网页实例放到公网（TLS 必选）
 
+> 本目录还放**只读内核接口**的部署件（`shepherd-api.service` / `nginx-shepherd-api.conf`）——
+> 那是另一条部署面（独立用户 + 只读库 + 内网反代），见 [api-deploy.md](../docs/api-deploy.md)。
+
 **前提**：只有一条入口 —— nginx（443）；应用本身只绑 `127.0.0.1`。
 
 ## 0. 先决定要不要登录

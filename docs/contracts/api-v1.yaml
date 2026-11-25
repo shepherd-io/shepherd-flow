@@ -547,6 +547,9 @@ components:
             - unbound_git_identity
             - git_identity_mismatch
             - agent_without_owner
+            - invalid_argument
+            - invalid_cursor
+            - offset_not_supported
             - rate_limited
             - internal_error
         message: {type: string}
