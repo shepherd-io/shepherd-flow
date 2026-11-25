@@ -228,12 +228,11 @@ def test_render_writable_surface_is_flow_db_only(tmp_path):
     params = _make_api_params(tmp_path, writable=True, protect_home="read-only")
     text = su.render_api(params)
     assert "Read + write" in text or "read + write" in text
-    assert f"ReadWritePaths={params.flow_db}\n" in text
-    assert f"ReadWritePaths=-{params.flow_db}-wal\n" in text
-    assert f"ReadWritePaths=-{params.flow_db}-shm\n" in text
+    # 目录可写（WAL 的 -shm 必须在库目录里创建），但每个「不许写」的库逐个 ReadOnlyPaths
+    assert f"ReadWritePaths={params.data_dir}\n" in text
     assert f"ReadOnlyPaths={params.identity_db}\n" in text
-    # 整个数据目录不许可写
-    assert f"ReadWritePaths={params.data_dir}\n" not in text
+    assert f"ReadOnlyPaths=-{params.data_subdir}/memory.db\n" in text
+    assert f"ReadOnlyPaths=-{params.data_subdir}/audit.db\n" in text
     # WAL 由本进程创建 ⇒ umask 必须给组留写位，否则写侧打不开库
     assert "UMask=0007\n" in text
     assert "ProtectHome=read-only\n" in text

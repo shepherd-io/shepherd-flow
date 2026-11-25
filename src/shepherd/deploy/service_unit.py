@@ -670,11 +670,14 @@ def render_api(params: ApiUnitParams) -> str:
             "# 文件权限由部署方保证：flow.db 0640 <写侧用户>:shepherd-flow，"
             "本服务用户属 shepherd-flow 组。\n"
         )
+        # 写面只能给**目录**：SQLite 的 WAL 模式即便只读打开，也需要在库所在目录
+        # 创建/映射 -shm；目录只读时 mode=ro 会直接失败，退到 immutable 又会丢掉
+        # -wal 里的新行（读到旧快照）。所以目录可写、把「不许写」的库逐个 ReadOnlyPaths。
         perm_lines = (
-            f"ReadWritePaths={params.flow_db}\n"
-            f"ReadWritePaths=-{params.flow_db}-wal\n"
-            f"ReadWritePaths=-{params.flow_db}-shm\n"
+            f"ReadWritePaths={params.data_dir}\n"
             f"ReadOnlyPaths={params.identity_db}\n"
+            f"ReadOnlyPaths=-{params.data_subdir}/memory.db\n"
+            f"ReadOnlyPaths=-{params.data_subdir}/audit.db\n"
         )
     else:
         unit_note = ("只读内核接口（flow / story 读面）。"

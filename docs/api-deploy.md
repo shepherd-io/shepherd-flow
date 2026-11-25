@@ -666,3 +666,14 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8767/ready     # 期�
 只读形态下 `POST /v1/projects` 会回 `405 details.reason=method_not_allowed, read_only=true`；
 可写形态下同样是 404（路由不存在），但**claims / deliveries / acceptances 这条链必须能写通** ——
 否则就是权限没配好（`attempt to write a readonly database`）。
+
+### 9.5 实机踩到的两个坑（装完才发现，写下来省下一次）
+
+1. **`identity.db` 的 `-wal` / `-shm` 也要对服务用户可读**：认证要读账号，只读打开 WAL 库
+   仍然需要 `-shm` 可读写。若这两个副文件是 `0600` 直属写侧用户，接口侧会读不到账号，
+   症状是**凭据刚铸好、请求一律 401 `unauthorized`**（日志里没有任何报错）。
+   最省事的解法是让服务用户与写侧同一个 unix 用户（写面仍由 `ReadOnlyPaths` 收住），
+   次选是保证 `-wal/-shm` 对服务用户可读写。
+2. **单元换参数后必须确认真的换了进程**：`systemctl restart` 失败会被 StartLimit 挡住，
+   老进程继续在跑，于是「改了没生效」。判定方法是 `systemctl show -p MainPID -p
+   ExecMainStartTimestamp`，时间戳必须是刚才。
