@@ -1,19 +1,19 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-11-25 18:48 | 模块 20 | 工具 23 | 技能 34
+> 生成时间：2026-11-26 03:03 | 模块 21 | 工具 23 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
-## 模块 · Modules（20）
+## 模块 · Modules（21）
 
 ### api — 对外 API · 只读接口包（设计：``docs/design/api-and-state-integrity.md``）。
 - api/__main__.py: `build_parser`、`main`
-- api/app.py: `Response`、`Config`、`ApiApp`
+- api/app.py: `RouteSpec`、`WriteRequest`、`Response`、`Config`、`ApiApp`、`build_write_request`、`contract_path`、`openapi_document`、`contract_operations`、`served_operations`、`implemented_write_operations`、`routed_operations`、`pending_operations`、`contract_coverage`
 - api/audit.py: `audit_db_path`、`record_denial`
 - api/auth.py: `Authenticated`、`expected_audience`、`bearer_token`、`resolve_credential`、`authenticate`
-- api/db.py: `local_ms`、`connect_readonly`、`close_quietly`、`missing_surface`、`shipped_migration_versions`、`applied_versions`、`readiness`
-- api/errors.py: `ApiError`、`unauthorized`、`account_disabled`、`token_expired`、`project_hidden`、`story_hidden`、`invalid_argument`、`invalid_cursor`、`offset_not_supported`、`method_not_allowed`、`internal_error`、`from_subject_code`
-- api/reads.py: `roles_at_least`、`decode_keyset`、`authorized_project_ids`、`role_in_project`、`project_of_story`、`story_exists`、`list_projects`、`list_stories`、`get_story`、`get_story_flow`、`story_events`
+- api/db.py: `local_ms`、`connect_readonly`、`close_quietly`、`missing_surface`、`shipped_migration_versions`、`applied_versions`、`agent_key_owner_report`、`gate_report`、`readiness`
+- api/errors.py: `ApiError`、`unauthorized`、`account_disabled`、`token_expired`、`project_hidden`、`forbidden_role`、`story_hidden`、`invalid_argument`、`invalid_cursor`、`offset_not_supported`、`unsupported_media_type`、`not_implemented`、`method_not_allowed`、`operation_not_found`、`internal_error`、`from_subject_code`
+- api/reads.py: `roles_at_least`、`decode_keyset`、`authorized_project_ids`、`role_in_project`、`project_of_story`、`story_exists`、`list_projects`、`list_stories`、`get_story`、`get_story_flow`、`story_events`、`operation_result`
 - api/server.py: `ApiServer`、`ApiRequestHandler`、`serve`
 - api/status_semantics.py: `payload`
 
@@ -54,7 +54,7 @@
 - deploy/env_skeleton.py: `KeySpec`、`expected`、`env_path`、`sibling_path`、`inspect`、`plan`、`repair`、`FileScan`、`scan`、`report`、`build_parser`、`main`
 - deploy/extensions.py: `ExtensionError`、`ExtensionUsageError`、`ExtensionConflictError`、`extensions_dir`、`extension_dir`、`manifest_path`、`auto_env_value`、`detect_kind`、`read_contract`、`tree_digest`、`ExtensionEntry`、`read_manifest`、`write_manifest`、`install`、`list_extensions`、`remove`、`build_parser`、`main`
 - deploy/profile_role.py: `ProfileRoleError`、`read_top_level_role`、`ensure_top_level_role`、`build_parser`、`main`
-- deploy/service_unit.py: `UnitConfigError`、`resolve_unit_name`、`UnitParams`、`render`、`validate_for_install`、`install_unit`、`systemctl_user_available`、`daemon_reload`、`enable_unit`、`write_completion_marker`、`finalize`、`git_field`、`build_parser`、`describe_extension_env`、`params_from_args`、`main`
+- deploy/service_unit.py: `UnitConfigError`、`resolve_unit_name`、`UnitParams`、`render`、`validate_for_install`、`install_unit`、`systemctl_user_available`、`daemon_reload`、`enable_unit`、`ApiUnitParams`、`assert_paths_derived_from_params`、`render_api`、`validate_api_params`、`install_api_unit`、`system_daemon_reload`、`api_check`、`api_params_from_args`、`write_completion_marker`、`finalize`、`git_field`、`build_parser`、`describe_extension_env`、`params_from_args`、`main`
 
 ### flow — Flow Engine — Story/Phase/Task 数据库 + 进度报告工具.
 - flow/_sqlite_guard.py: `flow_db_path`、`connect_existing`、`has_table`、`table_columns`、`now_ms`、`dumps`、`loads`、`close_quietly`
@@ -68,12 +68,12 @@
 - flow/business_line.py: `BusinessLineError`、`BusinessLine`、`default_definitions_dir`、`definition_dirs`、`definition_layers`、`DefinitionSource`、`trace_definition_override`、`load_layered`、`load_all`、`definition_sources`、`load_definition`、`definitions_fingerprint`、`validate_reference_closure`、`Assembly`、`resolve`、`Candidate`、`BusinessLineHit`、`match_candidates`、`build_hit`
 - flow/business_line_events.py: `hit_keys`、`Retention`、`default_events_path`、`BusinessLineEventLog`、`ts_epoch`、`default_log`、`record_hit`
 - flow/business_line_store.py: `BusinessLineRecord`、`upsert`、`register`、`register_all`、`get`、`list_all`、`delete`、`Diagnosis`、`diagnose`、`report`、`main`
-- flow/commands.py: `http_status_for`、`CommandResult`、`create_story`、`dispatch`、`claim`、`submit_delivery`、`accept`、`complete`、`archive`、`release_claim`、`revoke_claims`
-- flow/credentials.py: `hash_api_key`、`connect_for_write`、`mint_key`、`revoke_key`、`list_keys`
-- flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`incarnation_ref`、`normalize_creator`、`is_incarnation_creator`、`auto_archive_reason`、`auto_archive_delivered_story`、`ensure_schema`、`truncate_title`、`create_story`、`set_story_owner`、`set_story_flow`、`record_flow_binding`、`list_flow_bindings`、`record_story_trigger`、`find_story_by_trigger`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`forget_story_anchors`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`recent_progress_logs`、`current_phase`、`StoryDeleteRefused`、`story_has_delivery`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
+- flow/commands.py: `http_status_for`、`CommandResult`、`create_story`、`dispatch`、`reassign`、`decline`、`claim`、`start_run`、`takeover_silence_ms`、`heartbeat`、`block_run`、`request_stop`、`confirm_stop`、`submit_delivery`、`create_acceptance`、`record_verdict`、`accept`、`complete`、`archive`、`release_claim`、`revoke_claims`
+- flow/credentials.py: `hash_api_key`、`connect_for_write`、`ensure_schema`、`mint_key`、`revoke_key`、`rotate_key`、`owner_uid_for`、`list_keys`、`build_parser`、`main`
+- flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`incarnation_ref`、`normalize_creator`、`is_incarnation_creator`、`auto_archive_reason`、`auto_archive_delivered_story`、`missing_runtime_schema`、`ensure_schema`、`truncate_title`、`create_story`、`set_story_owner`、`set_story_flow`、`record_flow_binding`、`list_flow_bindings`、`record_story_trigger`、`find_story_by_trigger`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`forget_story_anchors`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`recent_progress_logs`、`current_phase`、`StoryDeleteRefused`、`story_has_delivery`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
 - flow/delivery.py: `normalize_status`、`Delivery`、`DeliveryOutcome`、`owner_target`、`resolve_targets`、`delivery_dedup_key`、`find_delivery`、`list_deliveries`、`find_delivery_safe`、`record_delivery_safe`、`delivery_title`、`delivery_body`、`deliver`、`story_delivery`、`flow_pending_delivery`、`make_deliverer`
 - flow/events.py: `DomainEvent`、`append`、`list_after`、`list_for_resources`、`latest_id`
-- flow/gate.py: `Blocker`、`GateResult`、`GateBlocked`、`policy_enabled`、`story_project_id`、`release_gate`、`override_gate`
+- flow/gate.py: `Blocker`、`GateResult`、`GateBlocked`、`policy_enabled`、`story_project_id`、`release_gate`、`override_gate`、`policy_snapshot`、`GatePolicyError`、`PolicyRow`、`PolicyChange`、`normalize_project_id`、`project_label`、`list_policies`、`policy_view`、`resolve_project_id`、`set_policy`
 - flow/human_archive.py: `HumanArchiveResult`、`archive_as_human`
 - flow/idempotency.py: `IdempotencyOutcome`、`hash_body`、`begin`、`finish`、`lookup`、`purge_expired`
 - flow/pagination.py: `PageError`、`CursorError`、`secret_is_ephemeral`、`encode_cursor`、`decode_cursor`、`clamp_limit`、`reject_offset`、`page`
@@ -83,7 +83,7 @@
 - flow/story_owner.py: `owner_model_enabled`、`creation_guard_enabled`、`human_only_transfer_enabled`、`Actor`、`current_actor`、`is_host_form`、`normalize_owner`、`derive_owner_from_creator`、`Decision`、`events`、`owner_of`、`claim_owner`、`record_creation`、`may_create_story`、`may_dispatch`、`awaiting_closure`、`mark_awaiting_closure`、`expire_awaiting_closure`、`may_transfer`、`transfer_owner`、`uniqueness_report`、`refusal_payload`、`status`
 - flow/subjects.py: `Credential`、`Account`、`Check`、`Subject`、`AuthzSubject`、`resolve_account`、`resolve_owner`、`active_claim`、`project_of_story`、`verified_subject`
 - flow/summary_mode.py: `enabled`、`narrow_tools_enabled`、`turn_timeout_seconds`、`wake_from_payload`、`mark_wake`、`describe_wake`、`allowed`、`action_allowed`、`summary_turn_allows`、`summary_allowed_tools`、`dispatch_tools`、`execution_tools`、`tool_category`、`allowlist_not_registered`、`target_channel`、`allows_outbound`、`outbound_target_rule`、`dispatch_binding_rule`、`record_refusal`、`refusals`、`clear_refusals`、`lifecycle`、`clear_lifecycle`、`SummaryTurn`、`chat_from_payload`、`human_sender`、`inbound_kind`、`enter_turn`、`active_turn`、`touch`、`mark_reported`、`exit_turn`、`exit_for_story`、`sweep`、`open_turns`、`reset_turns`、`story_is_final`、`dispatch_binding`、`SummaryPolicy`、`set_locale`、`policy_for`、`policy_if_active`、`block_home_reroute`、`reroute_blocked`、`note_reroute_refused`、`on_inbound`、`on_run_finished`
-- flow/templates.py: `clean_phase_title`、`resolve_flow_phases`、`create_phases_for_flow`
+- flow/templates.py: `clean_phase_title`、`resolve_flow_phases`、`normalize_template_text`、`template_digest`、`resolve_template_snapshot`、`create_phases_for_flow`
 - flow/trigger.py: `StoryTrigger`、`StoryTriggerResult`、`match_flows`、`known_flows`、`resolve_flow_candidates`、`bind_flow`、`trigger_dedup_key`、`flute_conv_ref`、`flute_request_dedup_key`、`resolve_creator_incarnation`、`trigger_story`、`format_flow_pending_question`、`build_request_intake_prompt`
 
 ### gateway — Gateway — multi-platform message ingress and egress.
@@ -145,7 +145,10 @@
 - memory/shared.py: `DuplicateError`、`InvalidScopeError`、`SharedMemory`、`SharedMemoryManager`
 - memory/signal_store.py: `ContextSignal`
 
-### migrations — 数据库迁移 · SQL migration scripts（schema 演进史）
+### migrations — 数据库迁移 · SQL migration scripts（schema 演进史；载体 memory.db / flow.db）
+- （无公开函数/类）
+
+### migrations-runtime — 运行时库迁移 · runtime.db only（载体专属，不参与 memory/flow 基线）
 - （无公开函数/类）
 
 ### perception — Perception layer — shared context perception and capability routing.
@@ -409,7 +412,9 @@
 ### test-flow · process
 - 独立测试与验证 · Independent Testing & Verification. 验证已有功能是否按预期工作，只报告不修改生产代码。用户说「测试」「验证」「验收」「回归」时触发。 Verify existing functionality against expectations. Report only — never change production code.
 
-## 迁移 · Migrations（26）
+## 迁移 · Migrations（30）
+
+> 载体 · Carrier: `memory.db` / `flow.db`（默认迁移目录 `src/shepherd/migrations/`）
 
 - 001_initial_schema.sql
 - 002_memories.sql
@@ -437,3 +442,14 @@
 - 024_release_gate.sql
 - 025_api_keys.sql
 - 026_soft_delete_and_override.sql
+- 029_acceptance_superseded.sql
+- 030_agent_key_owner.sql
+- 031_story_flow_binding_snapshot.sql
+- 032_run_workspace_id.sql
+
+## 运行时迁移 · Runtime Migrations（2）
+
+> 载体 · Carrier: `runtime.db` 专属（`src/shepherd/migrations-runtime/`，文件头 `-- carrier-db: runtime`；在其他已知载体库上整文件跳过）
+
+- 027_session_scope.sql
+- 028_binding_chat_type.sql
