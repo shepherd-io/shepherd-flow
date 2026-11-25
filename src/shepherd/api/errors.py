@@ -1,0 +1,245 @@
+"""对外 API · 错误信封（唯一形状出口）。
+
+契约：``docs/contracts/api-v1.yaml`` → ``components.schemas.Error``
+
+    ``{code, message, request_id, retryable?, details?}``
+
+三条纪律：
+
+1. **``code`` 是稳定枚举，客户端按 code 分支** —— 因此这里的
+   :data:`ENVELOPE_CODES` 与 ``api-v1.yaml`` 的 enum 必须一一对得上
+   （``tests/test_api_contract.py`` 直接读 yaml 比对，漂移即红）。
+2. **identity 不进 message**。message 面向人，``details`` 放机器可读的补充；
+   两者都不许出现凭据明文、哈希、token。
+3. **HTTP 状态与 code 不是一一对应**：非成员访问项目返回 404（不泄露存在性），
+   而审计里记的是真实的 403 —— 这对不对称是刻意的，见 :func:`denial_status`。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+# ── 契约枚举（子集：批 3 只读接口会发出的那些）────────────────────────────
+
+CODE_UNAUTHORIZED = "unauthorized"
+CODE_TOKEN_EXPIRED = "token_expired"
+CODE_ACCOUNT_DISABLED = "account_disabled"
+CODE_FORBIDDEN_PROJECT = "forbidden_project"
+CODE_FORBIDDEN_ROLE = "forbidden_role"
+CODE_PROJECT_NOT_FOUND = "project_not_found"
+CODE_STORY_NOT_FOUND = "story_not_found"
+CODE_TASK_NOT_FOUND = "task_not_found"
+CODE_INTERNAL_ERROR = "internal_error"
+#: 400 族（2026-11-25 批 3 补入契约 enum：批 0 的 ``flow/pagination.py`` 与批 2 的
+#: ``flow/subjects.py`` 早已在用这几个码，而契约 enum 当时缺它们 —— 缺一行 enum
+#: 就是「实现里有、契约里没有」的静默漂移，补在这里并在批 3 交付说明中标注。）
+CODE_INVALID_ARGUMENT = "invalid_argument"
+CODE_INVALID_CURSOR = "invalid_cursor"
+CODE_OFFSET_NOT_SUPPORTED = "offset_not_supported"
+
+#: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
+ENVELOPE_CODES: frozenset[str] = frozenset(
+    {
+        CODE_UNAUTHORIZED,
+        CODE_TOKEN_EXPIRED,
+        CODE_ACCOUNT_DISABLED,
+        CODE_FORBIDDEN_PROJECT,
+        CODE_FORBIDDEN_ROLE,
+        CODE_PROJECT_NOT_FOUND,
+        CODE_STORY_NOT_FOUND,
+        CODE_TASK_NOT_FOUND,
+        CODE_INTERNAL_ERROR,
+        CODE_INVALID_ARGUMENT,
+        CODE_INVALID_CURSOR,
+        CODE_OFFSET_NOT_SUPPORTED,
+    }
+)
+
+#: 本项目角色不足 ⇒ 403；非成员 ⇒ 同样对外 403 语义，但 HTTP 上统一 404。
+_FORBIDDEN_CODES = frozenset({CODE_FORBIDDEN_PROJECT, CODE_FORBIDDEN_ROLE})
+
+
+@dataclass(frozen=True)
+class ApiError(Exception):
+    """一次拒绝：HTTP 状态 + 稳定 code + 机器可读 details。
+
+    ``http_status`` 与 ``audit_status`` 分开：对外 404 的探测防护，不能在审计里
+    也写成 404 —— 否则「某人反复打某个不存在的项目」与「某人反复探测别人的项目」
+    在账本上长得一模一样（设计 §4.3「每次拒绝都要说明是哪一级失败」）。
+
+    ``details`` 会进响应体，因此**必须是「不泄露存在性」的那一份**；
+    真实原因放在 :attr:`audit_details`（只落审计）。
+    """
+
+    code: str
+    message: str = ""
+    http_status: int = 400
+    details: dict[str, Any] = field(default_factory=dict)
+    retryable: bool = False
+    audit_status: int = 0
+    audit_details: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:  # dataclass(frozen=True) 下用 object.__setattr__
+        if self.code not in ENVELOPE_CODES:
+            raise ValueError(f"未登记的 code：{self.code!r}（先加进 ENVELOPE_CODES 与 api-v1.yaml）")
+        if not self.audit_status:
+            object.__setattr__(self, "audit_status", self.http_status)
+        if not self.message:
+            object.__setattr__(self, "message", _DEFAULT_MESSAGES.get(self.code, self.code))
+        object.__setattr__(self, "details", dict(self.details or {}))
+        object.__setattr__(self, "audit_details", dict(self.audit_details or {}))
+
+    def envelope(self, request_id: str) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "code": self.code,
+            "message": self.message,
+            "request_id": request_id,
+            "retryable": bool(self.retryable),
+        }
+        if self.details:
+            body["details"] = dict(self.details)
+        return body
+
+
+_DEFAULT_MESSAGES: dict[str, str] = {
+    CODE_UNAUTHORIZED: "credential missing or not recognized",
+    CODE_TOKEN_EXPIRED: "credential expired; mint a new key",
+    CODE_ACCOUNT_DISABLED: "account is not active",
+    CODE_FORBIDDEN_PROJECT: "not a member of this project",
+    CODE_FORBIDDEN_ROLE: "project role is below the required level",
+    CODE_PROJECT_NOT_FOUND: "project not found",
+    CODE_STORY_NOT_FOUND: "story not found",
+    CODE_TASK_NOT_FOUND: "task not found",
+    CODE_INTERNAL_ERROR: "internal error",
+    CODE_INVALID_ARGUMENT: "invalid argument",
+    CODE_INVALID_CURSOR: "cursor is malformed or belongs to another query",
+    CODE_OFFSET_NOT_SUPPORTED: "offset pagination is forbidden; use keyset cursor",
+}
+
+
+# ── 构造器（调用点只表达「发生了什么」，状态映射集中在这里）──────────────
+
+def unauthorized(reason: str, *, status: int = 401) -> ApiError:
+    """凭据不成立。``reason`` 进 details，**不进** message（避免泄露线索）。"""
+    return ApiError(
+        code=CODE_UNAUTHORIZED,
+        http_status=status,
+        details={"reason": reason},
+        retryable=False,
+    )
+
+
+def account_disabled(reason: str = "account_disabled") -> ApiError:
+    return ApiError(code=CODE_ACCOUNT_DISABLED, http_status=401, details={"reason": reason})
+
+
+def token_expired(reason: str = "expired") -> ApiError:
+    return ApiError(code=CODE_TOKEN_EXPIRED, http_status=401, details={"reason": reason})
+
+
+def project_hidden(reason: str, *, level: str = "project_authorized") -> ApiError:
+    """项目不可见 ⇒ **对外 404**，审计记 403（设计 §4.3 + 契约 NotFound 说明）。
+
+    🔴 响应体对「不存在」与「无权」**逐字相同**（``details.reason = "not_visible"``）：
+    真实原因只进 ``audit_details``，否则客户端能靠 details 差异探出项目是否存在。
+    """
+    return ApiError(
+        code=CODE_PROJECT_NOT_FOUND,
+        http_status=404,
+        audit_status=403,
+        details={"reason": "not_visible"},
+        audit_details={"reason": reason, "failed_level": level},
+    )
+
+
+def story_hidden(reason: str, *, level: str = "project_authorized") -> ApiError:
+    """Story 不可见 ⇒ 对外 404（同上：响应体不区分「不存在」与「无权」）。"""
+    return ApiError(
+        code=CODE_STORY_NOT_FOUND,
+        http_status=404,
+        audit_status=403,
+        details={"reason": "not_visible"},
+        audit_details={"reason": reason, "failed_level": level},
+    )
+
+
+def invalid_argument(reason: str, **extra: Any) -> ApiError:
+    return ApiError(
+        code=CODE_INVALID_ARGUMENT,
+        http_status=400,
+        details={"reason": reason, **extra},
+    )
+
+
+def invalid_cursor(reason: str = "malformed") -> ApiError:
+    return ApiError(code=CODE_INVALID_CURSOR, http_status=400, details={"reason": reason})
+
+
+def offset_not_supported() -> ApiError:
+    return ApiError(code=CODE_OFFSET_NOT_SUPPORTED, http_status=400, details={"reason": "offset"})
+
+
+def method_not_allowed(method: str) -> ApiError:
+    """[只读] 版本没有写接口：GET 以外一律 405（不是 404，避免让客户端以为路由写错）。"""
+    return ApiError(
+        code=CODE_INVALID_ARGUMENT,
+        http_status=405,
+        details={"reason": "method_not_allowed", "method": method, "read_only": True},
+    )
+
+
+def internal_error(detail: str = "") -> ApiError:
+    return ApiError(
+        code=CODE_INTERNAL_ERROR,
+        http_status=500,
+        details={"reason": detail} if detail else {},
+        retryable=True,
+    )
+
+
+def from_subject_code(code: str, *, level: str) -> ApiError:
+    """把 ``flow/subjects`` 的四级判定码翻成 API 信封（逐级返回，不合并）。"""
+    if code == CODE_ACCOUNT_DISABLED:
+        return account_disabled()
+    if code == CODE_TOKEN_EXPIRED:
+        return token_expired("authz_epoch")
+    if code in _FORBIDDEN_CODES:
+        return project_hidden(code, level=level)
+    if code == CODE_PROJECT_NOT_FOUND:
+        return project_hidden(code, level=level)
+    if code == CODE_STORY_NOT_FOUND:
+        return story_hidden(code, level=level)
+    if code == CODE_TASK_NOT_FOUND:
+        return ApiError(code=CODE_TASK_NOT_FOUND, http_status=404)
+    return unauthorized(code or "unauthenticated")
+
+
+__all__ = [
+    "CODE_ACCOUNT_DISABLED",
+    "CODE_FORBIDDEN_PROJECT",
+    "CODE_FORBIDDEN_ROLE",
+    "CODE_INTERNAL_ERROR",
+    "CODE_INVALID_ARGUMENT",
+    "CODE_INVALID_CURSOR",
+    "CODE_OFFSET_NOT_SUPPORTED",
+    "CODE_PROJECT_NOT_FOUND",
+    "CODE_STORY_NOT_FOUND",
+    "CODE_TASK_NOT_FOUND",
+    "CODE_TOKEN_EXPIRED",
+    "CODE_UNAUTHORIZED",
+    "ENVELOPE_CODES",
+    "ApiError",
+    "account_disabled",
+    "from_subject_code",
+    "internal_error",
+    "invalid_argument",
+    "invalid_cursor",
+    "invalid_limit",
+    "method_not_allowed",
+    "offset_not_supported",
+    "project_hidden",
+    "story_hidden",
+    "token_expired",
+    "unauthorized",
+]

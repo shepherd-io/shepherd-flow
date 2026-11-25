@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -236,6 +237,51 @@ def list_after(
             guard.close_quietly(conn)
 
 
+def list_for_resources(
+    resource_ids: Sequence[str],
+    *,
+    after_id: int = 0,
+    resource_types: Sequence[str] | None = None,
+    limit: Any = LIMIT_DEFAULT,
+    conn: sqlite3.Connection | None = None,
+) -> list[DomainEvent]:
+    """一条 Story 及其任务的事件流（``id IN (...)``，按 id 升序，最多 ``limit`` 条）。
+
+    为什么加在这里而不是接口层：批 3 的 ``/v1/stories/{id}/events`` 要同时看到
+    Story 自身与它名下任务的事件，而 :func:`list_after` 只接受**单个** ``resource_id``。
+    接口层若自己写一份查询与字段映射，就等于给「事件长什么样」造了第二个副本 ——
+    这里复用同一个 :func:`_row_to_event`，形状只有一处定义。
+
+    ``resource_ids`` 为空 ⇒ ``[]``（不拼 ``IN ()`` 这种非法 SQL）。
+    ``resource_types`` 给了才额外按类型过滤（``None`` = 不按类型过滤）。
+    """
+    ids = [str(item or "").strip() for item in resource_ids if str(item or "").strip()]
+    if not ids:
+        return []
+    where: list[str] = ["id > ?", f"resource_id IN ({','.join('?' for _ in ids)})"]
+    params: list[Any] = [int(after_id or 0), *ids]
+    types = [str(item or "").strip() for item in (resource_types or []) if str(item or "").strip()]
+    if types:
+        where.append(f"resource_type IN ({','.join('?' for _ in types)})")
+        params.extend(types)
+    params.append(_clamp(limit))
+
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, TABLE):
+            return []
+        rows = conn.execute(
+            f"SELECT * FROM {TABLE} WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+        return [_row_to_event(row) for row in rows]
+    except Exception:
+        return []
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
 def latest_id(
     *,
     resource_type: str | None = None,
@@ -266,4 +312,4 @@ def latest_id(
             guard.close_quietly(conn)
 
 
-__all__ = ["TABLE", "DomainEvent", "append", "latest_id", "list_after"]
+__all__ = ["TABLE", "DomainEvent", "append", "latest_id", "list_after", "list_for_resources"]
