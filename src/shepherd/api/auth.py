@@ -192,6 +192,7 @@ def authenticate(
         raise errors.from_subject_code(
             subject.code or "unauthorized",
             level=subject.failed_level or subjects.LEVEL_AUTHENTICATED,
+            project_id=subject.project_id,
         )
     return Authenticated(
         uid=subject.uid,

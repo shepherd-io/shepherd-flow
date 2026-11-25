@@ -35,6 +35,9 @@ AUDIT_DB_ENV = "SHEPHERD_API_AUDIT_DB"
 #: 缺省文件名（与 flow.db 同目录，但**不同文件**）。
 AUDIT_DB_FILE = "api_audit.db"
 
+#: 读侧拒绝的缺省 note（404 对外不泄露存在性，账本记真实原因）。
+DEFAULT_DENIAL_NOTE = "对外 404 为不泄露存在性；审计记录真实拒绝原因"
+
 #: 与迁移 023 的 ``domain_events`` 同形（含两条只增触发器）。
 #:
 #: ⚠️ 这里是 DDL，不是 DML：接口目录禁止的是 ``INSERT/UPDATE/DELETE`` 语句字面量，
@@ -115,9 +118,13 @@ def record_denial(
     http_status: int = 404,
     audit_status: int = 403,
     level: str = "",
+    note: str = "",
     path: str | None = None,
 ) -> int | None:
     """记一条拒绝事件；**永不抛**（审计失败不能把 404 变成 500）。
+
+    ``note`` 由调用点按口径填（404 不泄露存在性 / 403 角色不足），缺省用读侧那句
+    —— 账本要能自解释，读账的人不该去翻代码猜「这个 404 是哪一族」。
 
     Returns:
         新事件 id；写不进去（磁盘只读 / 无权限）⇒ ``None`` 且留 WARNING 日志。
@@ -129,7 +136,7 @@ def record_denial(
         "endpoint": endpoint,
         "response_status": int(http_status),
         "audit_status": int(audit_status),
-        "note": "对外 404 为不泄露存在性；审计记录真实拒绝原因",
+        "note": note or DEFAULT_DENIAL_NOTE,
     }
     event = {
         "action": action,
@@ -158,4 +165,11 @@ def record_denial(
                 pass
 
 
-__all__ = ["AUDIT_DB_ENV", "AUDIT_DB_FILE", "SCHEMA_SQL", "audit_db_path", "record_denial"]
+__all__ = [
+    "AUDIT_DB_ENV",
+    "AUDIT_DB_FILE",
+    "DEFAULT_DENIAL_NOTE",
+    "SCHEMA_SQL",
+    "audit_db_path",
+    "record_denial",
+]

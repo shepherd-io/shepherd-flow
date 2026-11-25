@@ -13,6 +13,9 @@
    两者都不许出现凭据明文、哈希、token。
 3. **HTTP 状态与 code 不是一一对应**：非成员访问项目返回 404（不泄露存在性），
    而审计里记的是真实的 403 —— 这对不对称是刻意的，见 :func:`denial_status`。
+   分界线是「调用方知不知道这个项目存在」：**非成员 / 项目不存在** ⇒ 404
+   ``project_not_found``；**已是成员、只是角色不足** ⇒ 403 ``forbidden_role``
+   （他本来就知道项目存在，再回 404 只会让他以为打错了 id，见 :func:`forbidden_role`）。
 """
 
 from __future__ import annotations
@@ -222,18 +225,53 @@ def token_expired(reason: str = "expired") -> ApiError:
     return ApiError(code=CODE_TOKEN_EXPIRED, http_status=401, details={"reason": reason})
 
 
-def project_hidden(reason: str, *, level: str = "project_authorized") -> ApiError:
+def project_hidden(
+    reason: str, *, level: str = "project_authorized", project_id: str = ""
+) -> ApiError:
     """项目不可见 ⇒ **对外 404**，审计记 403（设计 §4.3 + 契约 NotFound 说明）。
 
     🔴 响应体对「不存在」与「无权」**逐字相同**（``details.reason = "not_visible"``）：
     真实原因只进 ``audit_details``，否则客户端能靠 details 差异探出项目是否存在。
+
+    ``project_id`` 只进 ``audit_details``（拒绝账本按项目聚合时要这一格）；它同时
+    出现在响应体里会泄露「这个 id 存在」，所以**不**进 ``details``。
     """
     return ApiError(
         code=CODE_PROJECT_NOT_FOUND,
         http_status=404,
         audit_status=403,
         details={"reason": "not_visible"},
-        audit_details={"reason": reason, "failed_level": level},
+        audit_details={"reason": reason, "failed_level": level, "project_id": project_id},
+    )
+
+
+def forbidden_role(
+    reason: str = CODE_FORBIDDEN_ROLE,
+    *,
+    level: str = "project_authorized",
+    project_id: str = "",
+    details: dict[str, Any] | None = None,
+) -> ApiError:
+    """**成员但角色不足** ⇒ 403 ``forbidden_role``（不是 404）。
+
+    与 :func:`project_hidden` 的分界是「调用方知不知道这个项目存在」：
+
+    - 非成员 ⇒ 404 —— 404 保护的是「这个项目存不存在」这条信息；
+    - 成员但角色不足 ⇒ **403** —— 他本来就是成员，项目存在这件事他早就知道，
+      再回 404 只会让他以为打错了 id（anti-enumeration 挡的是**非成员**）。
+
+    设计 §4.3「每次拒绝都要说明是哪一级失败，错误码不可复用」也要求这一级有自己的
+    码：``forbidden_role`` 不能被 404 吞掉（那样审计与客户端都分不清「不是成员」
+    与「角色不够」）。
+
+    与 :func:`project_hidden` 一样，真实原因与 ``project_id`` 走 ``audit_details``
+    （拒绝账本按项目聚合要用），``details`` 里给客户端的是「你缺的是角色」这一层事实。
+    """
+    return ApiError(
+        code=CODE_FORBIDDEN_ROLE,
+        http_status=403,
+        details=dict(details or {"reason": reason, "failed_level": level}),
+        audit_details={"reason": reason, "failed_level": level, "project_id": project_id},
     )
 
 
@@ -326,16 +364,22 @@ def internal_error(detail: str = "") -> ApiError:
     )
 
 
-def from_subject_code(code: str, *, level: str) -> ApiError:
-    """把 ``flow/subjects`` 的四级判定码翻成 API 信封（逐级返回，不合并）。"""
+def from_subject_code(code: str, *, level: str, project_id: str = "") -> ApiError:
+    """把 ``flow/subjects`` 的四级判定码翻成 API 信封（逐级返回，不合并）。
+
+    ``forbidden_role`` 单独走 403（调用方已是成员 ⇒ 他知道项目存在，没有信息可保护）；
+    其余「看不见这个项目」的码仍是 404 ``project_not_found``（不泄露存在性）。
+    """
     if code == CODE_ACCOUNT_DISABLED:
         return account_disabled()
     if code == CODE_TOKEN_EXPIRED:
         return token_expired("authz_epoch")
+    if code == CODE_FORBIDDEN_ROLE:
+        return forbidden_role(code, level=level, project_id=project_id)
     if code in _FORBIDDEN_CODES:
-        return project_hidden(code, level=level)
+        return project_hidden(code, level=level, project_id=project_id)
     if code == CODE_PROJECT_NOT_FOUND:
-        return project_hidden(code, level=level)
+        return project_hidden(code, level=level, project_id=project_id)
     if code == CODE_STORY_NOT_FOUND:
         return story_hidden(code, level=level)
     if code == CODE_TASK_NOT_FOUND:
@@ -375,6 +419,7 @@ __all__ = [
     "ENVELOPE_CODES",
     "ApiError",
     "account_disabled",
+    "forbidden_role",
     "from_subject_code",
     "internal_error",
     "invalid_argument",

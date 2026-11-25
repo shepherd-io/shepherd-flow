@@ -8,13 +8,15 @@
 （``forbidden_project`` / ``forbidden_role`` / ``project_not_found``）丢失，
 运维分不清「打错 id」与「在探别人的项目」。
 
-本文件锁住四条判据：
+本文件锁住五条判据：
 
-1. 非成员写操作 ⇒ **404 且审计恰好一行**，``code`` / ``failed_level`` 正确；
+1. 非成员写操作 ⇒ **404 且审计恰好一行**，``code`` / ``failed_level`` / ``project_id`` 正确；
 2. 参数化覆盖四类写入入口（claim / delivery / verdict / reassign）—— 不是只补 claim 一处；
 3. 读侧拒绝行为不变，**不重复记两次**（读一条 + 写一条 = 两行，各一条）；
 4. 业务冲突（409）与「资源不存在」（404 ``task_not_found``）**不进拒绝账本** ——
-   账本只记「拒绝」，不记「没东西」。
+   账本只记「拒绝」，不记「没东西」；
+5. **成员但角色不足** ⇒ 403 ``forbidden_role``（不是 404）且也进拒绝账本 ——
+   ``project_id`` 在任务归属确定时非空，按项目聚合拒绝事件不会漏掉写侧。
 
 机器约束：定向测试，不起 gateway、不跑全量。
 """
@@ -200,6 +202,8 @@ def test_non_member_write_is_404_and_audited_once(
     assert row["resource_id"] == expected_resource_id, row
     assert row["actor_uid"] == UID_OUTSIDER, row
     assert row["request_id"] == request_id, row
+    # 拒绝账本按项目聚合时靠这一格；非成员也解得出来（任务归属在拒绝前就定了）
+    assert row["project_id"] == PRJ, row
 
     payload = row["payload"]
     assert payload["code"] == "forbidden_project", payload
@@ -211,7 +215,50 @@ def test_non_member_write_is_404_and_audited_once(
     assert payload["audit_status"] == 403, payload
 
 
-# ── ② 读侧拒绝行为不变，且不与写侧重复记两次 ──────────────────────────────
+# ── ② 成员但角色不足：403 forbidden_role，也进拒绝账本 ────────────────────
+
+def test_member_with_low_role_is_403_and_audited_with_project_id(world: World) -> None:
+    """成员但角色不足 ⇒ **403 forbidden_role**（不是 404），账本一行且 ``project_id`` 非空。
+
+    404 保护的是「项目存不存在」这条信息；调用方本来就是 p1 的成员，项目存在他早就
+    知道 —— 再回 404 只会让他以为打错了 task id。这一族进账本的目的是「按项目聚合
+    拒绝事件时不能漏掉写侧」，所以 ``project_id`` 必须是真项目 id 而不是空串。
+    """
+    _project(world)
+    developer = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
+    request_id = "req-role-001"
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/tasks/{TASK}/reassign",  # task:reassign 要 maintainer
+        token=developer,
+        body={"to_uid": "uid-new"},
+        headers={"X-Request-Id": request_id},
+    )
+
+    # 2.1 对外：403 + 他自己的角色这一级失败（不是「项目不存在」）
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == "forbidden_role", response.payload
+    assert response.payload["details"]["failed_level"] == "project_authorized"
+    assert response.payload["request_id"] == request_id
+
+    # 2.2 对内：同一族拒绝也落一行，project_id 解得出来
+    rows = _audit(world)
+    assert len(rows) == 1, f"期望一行拒绝审计，实际 {rows}"
+    row = rows[0]
+    assert row["action"] == "write.denied", row
+    assert row["resource_type"] == "task", row
+    assert row["resource_id"] == TASK, row
+    assert row["actor_uid"] == UID_INSIDER, row
+    assert row["project_id"] == PRJ, row
+    assert row["payload"]["code"] == "forbidden_role", row
+    assert row["payload"]["level"] == "project_authorized", row
+    assert row["payload"]["response_status"] == 403, row
+    assert row["payload"]["audit_status"] == 403, row
+
+
+# ── ③ 读侧拒绝行为不变，且不与写侧重复记两次 ──────────────────────────────
 
 def test_read_and_write_denials_do_not_double_record(world: World) -> None:
     _project(world)

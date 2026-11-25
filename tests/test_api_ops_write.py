@@ -394,12 +394,19 @@ def test_reassign_expires_a_stale_lease_instead_of_blocking(world: World):
 
 
 def test_reassign_requires_maintainer(world: World):
+    """成员但角色不足 ⇒ **403 forbidden_role**（不是 404 —— 他知道项目存在）。
+
+    404 只保护「项目存不存在」这条信息；调用方本来就是该项目成员，再回 404 只会
+    让他以为打错了 task id。非成员的情形是另一条用例（404 project_not_found，
+    见 ``test_api_write_denial_audit.py``），两条一起构成契约里 403 / 404 的分界。
+    """
     _project(world)
     developer = _token(world, DEVELOPER, role="developer")
     response = _reassign(world, developer)
-    # 与读侧同一口径：非成员 / 角色不够对外都是 404 project_not_found（不泄露存在性）
-    assert response.status == 404, response.payload
-    assert response.payload["code"] == "project_not_found"
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == "forbidden_role"
+    assert response.payload["details"]["failed_level"] == "project_authorized"
 
 
 def test_reassign_validates_body_and_targets(world: World):

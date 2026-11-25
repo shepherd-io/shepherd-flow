@@ -365,6 +365,8 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 - 写操作必须 `Idempotency-Key`；资源级并发用 `If-Match: "rev=N"`，claim 用 fence
 - 错误统一信封，`code` 是稳定枚举，客户端按 code 分支
 - 项目不可见与不存在统一 404，避免探测
+  （「不可见」= 非成员 / 项目不存在；**成员但角色不足** 是 403 `forbidden_role` ——
+  他本来就知道项目存在，没有信息可保护，见 `errors.forbidden_role`）
 - 分页用 keyset 游标（HMAC 防篡改），禁止 offset
 - 状态原值透传，语义字典单独提供，接口层不做映射
 

@@ -752,8 +752,9 @@ class ApiApp:
         `_ensure_project_visible` / `_deny_story`，写侧不经过它们 ——
         所以这里是**唯一**一条写侧记账路，不会与读侧重复记两次。
 
-        只记「看不见这个项目」这一族（``project_hidden`` / ``story_hidden``，
-        带 ``audit_details.reason``）；其余 403/409 是业务冲突，不进拒绝账本。
+        只记「项目级拒绝」这一族（404 ``project_hidden`` / ``story_hidden`` 与
+        403 ``forbidden_role``，都带 ``audit_details.reason``）；其余 403/409 是
+        业务冲突（不是项目身份/角色问题），不进拒绝账本。
         """
         if result.ok:
             return _command_response(result, fields)
@@ -774,7 +775,13 @@ class ApiApp:
         path: str,
         request_id: str,
     ) -> None:
-        """项目不可见 ⇒ 404（响应体与「不存在」逐字相同）+ 审计 403。"""
+        """项目不可见 ⇒ 404（响应体与「不存在」逐字相同）+ 审计 403。
+
+        ⚠️ 读侧的动作都是 reporter 级（``ACTION_STORY_READ``），任何成员都过，
+        所以下面的 ``forbidden_role`` 这一格**今天到不了**。将来若出现门槛更高的
+        读接口，这里要跟写侧一样拆成 403 ``forbidden_role``（见
+        :func:`errors.forbidden_role`）—— 成员角色不足**不是**「项目不可见」。
+        """
         role = reads.role_in_project(conn, who.uid, project_id)
         allowed = set(reads.roles_at_least(reads.ACTION_STORY_READ))
         if role and role in allowed:
@@ -1303,10 +1310,17 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
     details = {key: value for key, value in data.items() if key != "message"}
 
     if code in _SUBJECT_FORBIDDEN_CODES:
-        # 与读侧同一口径：项目不可见与不存在**逐字相同**（404），真实原因进审计
-        return errors.project_hidden(
-            code, level=str(data.get("failed_level") or "project_authorized")
-        )
+        # 分界是「调用方知不知道这个项目存在」（见 errors.forbidden_role）：
+        # 非成员 / 项目不存在 ⇒ 404，响应体逐字不泄露存在性；
+        # **已是成员、只是角色不足** ⇒ 403 forbidden_role —— 再回 404 只会让他
+        # 以为打错了 id，而审计与客户端都需要「缺的是角色」这条事实。
+        level = str(data.get("failed_level") or "project_authorized")
+        project_id = str(data.get("project_id") or "")
+        if code == flow_subjects.CODE_FORBIDDEN_ROLE:
+            return errors.forbidden_role(
+                code, level=level, project_id=project_id, details=details
+            )
+        return errors.project_hidden(code, level=level, project_id=project_id)
     if code in (
         flow_subjects.CODE_UNAUTHORIZED,
         flow_subjects.CODE_TOKEN_EXPIRED,
@@ -1378,15 +1392,19 @@ def _record_write_denial(
     actor_uid: str,
     audit_path: str | None,
 ) -> None:
-    """写侧的项目级拒绝 ⇒ 一条 ``write.denied`` 审计（**不改变响应**）。
+    """写侧的**项目级拒绝** ⇒ 一条 ``write.denied`` 审计（**不改变响应**）。
 
     ``audit_details`` 是真实原因（``forbidden_project`` / ``forbidden_role`` /
-    ``project_not_found``）与失败层级（``failed_level``）的唯一来源 —— 它们本来就在
-    :func:`errors.project_hidden` 里算好了，这里只负责原样搬进账本（字段够用，
-    表结构不动）。
+    ``project_not_found``）、失败层级（``failed_level``）与 ``project_id`` 的唯一
+    来源 —— 它们本来就在 :func:`errors.project_hidden` / :func:`errors.forbidden_role`
+    里算好了，这里只负责原样搬进账本（字段够用，表结构不动）。
 
-    **没有** ``audit_details.reason`` ⇒ 不记：那不是「看不见这个项目」，而是业务
-    冲突（409）或别的 403，混进拒绝账本只会把信号稀释成噪声。
+    ``project_id`` 从 ``audit_details`` 来（命令层把主体核验时的项目 id 带回来了）：
+    按项目聚合拒绝事件时缺这一格就等于漏掉整条写侧。解不出就是空串 ——
+    拒绝路径上不再查库、不猜。
+
+    **没有** ``audit_details.reason`` ⇒ 不记：那不是「项目身份/角色」这一层的拒绝，
+    而是业务冲突（409）或别的 403，混进拒绝账本只会把信号稀释成噪声。
 
     审计写失败不影响响应（``audit_sink.record_denial`` 自己降级成 WARNING）——
     与读侧同一纪律：审计不得把 404 变成 500。
@@ -1395,13 +1413,14 @@ def _record_write_denial(
     if not reason:
         return
     resource_type, resource_id = _write_resource(request)
+    # 404 的那一族对外/对内状态不同（对外 404 不泄露存在性）；403 的那一族内对外
+    # 都是 403，账本上不必再区分——note 如实写明，读账的人不用去猜口径。
+    hidden = int(error.http_status) == 404
     audit_sink.record_denial(
         action="write.denied",
         resource_type=resource_type,
         resource_id=resource_id,
         actor_uid=actor_uid,
-        # 命令失败路径不保证带 project_id（``_from_subject`` 只回 failed_level）；
-        # 有则记、无则空串 —— 不为了填这一格在拒绝路径上再查一次库。
         project_id=str(error.audit_details.get("project_id") or ""),
         request_id=request.request_id,
         code=reason,
@@ -1410,6 +1429,11 @@ def _record_write_denial(
         http_status=int(error.http_status),
         audit_status=int(error.audit_status or 403),
         level=str(error.audit_details.get("failed_level") or ""),
+        note=(
+            "对外 404 为不泄露存在性；审计记录真实拒绝原因"
+            if hidden
+            else "对外 403：调用方已是项目成员，拒绝只说明角色不足"
+        ),
         path=audit_path,
     )
 

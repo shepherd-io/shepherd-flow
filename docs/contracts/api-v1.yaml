@@ -11,7 +11,10 @@ info:
     3. 错误统一信封，`code` 是稳定枚举，客户端**按 code 分支**，不要按 message 匹配。
 
     权限：服务端按「凭据 → 主体 → 项目成员角色 → 任务职责」四级判定，
-    任何一级不过都返回对应 code。项目不存在与无权限统一返回 404，避免探测。
+    任何一级不过都返回该级自己的 code，不合并、不复用。404 与 403 的分界是
+    **调用方知不知道这个项目存在**：项目不存在或**不是成员** ⇒ 404 `project_not_found`
+    （`details.reason = "not_visible"`，逐字不区分，避免探测）；**已是成员、只是角色
+    不足** ⇒ 403 `forbidden_role`（他本来就知道项目存在，再回 404 只会让他以为打错了 id）。
 servers:
   - url: https://shepherd.internal/api
     description: 内网
@@ -185,6 +188,7 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
 
   /v1/claims/{claimId}/runs:
     post:
@@ -224,6 +228,7 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
 
   /v1/runs/{runId}/heartbeat:
     post:
@@ -257,6 +262,7 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
 
   /v1/runs/{runId}/block:
     post:
@@ -276,6 +282,7 @@ paths:
                 reason: {type: string}
       responses:
         "200": {description: ok}
+        "403": {$ref: "#/components/responses/Forbidden"}
 
   /v1/runs/{runId}/stop-request:
     post:
@@ -285,6 +292,7 @@ paths:
         - $ref: "#/components/parameters/RunId"
       responses:
         "200": {description: ok}
+        "403": {$ref: "#/components/responses/Forbidden"}
 
   /v1/runs/{runId}/stop-confirm:
     post:
@@ -304,6 +312,7 @@ paths:
                 fence: {type: integer}
       responses:
         "200": {description: ok}
+        "403": {$ref: "#/components/responses/Forbidden"}
 
   /v1/tasks/{taskId}/deliveries:
     post:
@@ -328,6 +337,7 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
 
   /v1/deliveries/{deliveryId}/acceptances:
     post:
@@ -456,10 +466,17 @@ paths:
                     description: >-
                       该任务最后一条 run 申报的工作区标识（空串 = 没申报）。
                       新执行者据此判断要不要换目录 —— 平台不分配工作区。
+        "403":
+          description: >-
+            成员但角色不足（forbidden_role：`task:reassign` 需要 maintainer）。
+            他知道项目存在，所以不是 404 —— 非成员仍走 404 project_not_found
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
         "409":
           description: >-
             任务仍有 active claim（already_claimed）/ 旧执行者未被确认停止
-            （takeover_unconfirmed）/ 无权限
+            （takeover_unconfirmed）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -588,7 +605,9 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     Forbidden:
-      description: 已认证但无项目权限或角色不足
+      description: >-
+        已认证、且**是该项目的成员**，但角色不足（`forbidden_role`）。
+        非成员 / 项目不存在不走这里 —— 那是 404 `project_not_found`（不区分，避免探测）。
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}

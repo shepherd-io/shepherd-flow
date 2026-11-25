@@ -231,13 +231,19 @@ def _fail(code: str, message: str = "", **extra: Any) -> CommandResult:
 
 
 def _from_subject(subject: subjects.Subject) -> CommandResult:
-    """把主体核验的失败**原样**转成命令结果（带上是哪一级失败的）。"""
+    """把主体核验的失败**原样**转成命令结果（带上是哪一级失败的）。
+
+    ``project_id`` 也带回来：接口层把项目级拒绝落审计时要这一格（按项目聚合拒绝
+    事件），而失败路径不再有机会查库 —— 主体核验时已经知道它了，不带就是白丢。
+    解不出（任务没绑项目 / 第一级就拒）时是空串，接口层保持空串，不猜。
+    """
     failed = subject.failed
     code = subject.code or subjects.CODE_UNAUTHORIZED
     return _fail(
         code,
         failed.detail if failed is not None else "主体未通过核验",
         failed_level=subject.failed_level,
+        project_id=subject.project_id,
         checks=[check.to_dict() for check in subject.checks],
     )
 
