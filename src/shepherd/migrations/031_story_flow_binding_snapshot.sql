@@ -1,0 +1,37 @@
+-- 031: 实例固定模板版本 —— story_flow_bindings 增加绑定时刻的模板快照
+-- Fix the template version of a Story instance · Snapshot columns on the binding row.
+--
+-- 对应设计：docs/design/flow-engine.md §3.4「实例固定模板版本」
+-- 对应契约：docs/contracts/api-v1.yaml → components.schemas.FlowInstance
+--           （flow_version / flow_digest / snapshot_source）
+-- 对应代码：src/shepherd/flow/templates.py::resolve_template_snapshot（写侧算一次）
+--           src/shepherd/flow/db.py::record_flow_binding（落行）
+--           src/shepherd/api/reads.py::get_story_flow（读行，不现算）
+--
+-- requires-table: story_flow_bindings
+--
+-- 为什么需要：`GET /v1/stories/{id}/flow` 的 flow_version / flow_digest 原来是
+-- 硬编码空串（api/reads.py），binding 行上也只有 flow 名字。模板是持续演化的资产
+-- （§3.3）——模板一更新，进行中 Story 的语义就静默变了，且无从追溯「当时是哪一版」。
+-- 需求 P1 明确要求「确认 Flow 模板及实例如何固定准确版本」。
+--
+-- 口径（写侧快照，读侧只读）：
+--   flow_version = 模板 SKILL.md frontmatter 声明的版本
+--                  （process_contract.generates_flow.version，退到顶层 version）
+--   flow_digest  = 模板文件**规范化内容**的 sha256
+--                  （CRLF/CR → LF、逐行去尾空白、末尾恰好一个换行）
+--   🔴 只在**绑定那一刻**算一次并落行；模板事后更新**不回写**已有绑定行。
+--      读时现算 = 语义跟着模板漂移，正是本迁移要消灭的坑。
+--
+-- 🔴 存量行不回填：031 之前写入的绑定行没有「当时是哪一版」这个事实，ADD COLUMN
+--    的默认空串就是如实取值。读侧据此返回空串并标 snapshot_source="legacy"
+--    （不报错、不猜）。需要追溯的 Story 只能重新绑定（新行带快照）。
+--
+-- 幂等性：ALTER TABLE ... ADD COLUMN 由 MigrationRunner 做存在性预检（重跑跳过）。
+-- 🔴 运行时由 ensure_schema 自愈：生产 flow.db **不跑** MigrationRunner，本文件是
+--    可审阅的契约与 repair 基线；同一列在
+--    src/shepherd/flow/db.py::_RUNTIME_COLUMN_DDL 与 CREATE TABLE story_flow_bindings
+--    里各有一份（**改一处要改三处**：这里、flow/db.py 的 CREATE、_RUNTIME_COLUMN_DDL）。
+
+ALTER TABLE story_flow_bindings ADD COLUMN flow_version TEXT NOT NULL DEFAULT '';
+ALTER TABLE story_flow_bindings ADD COLUMN flow_digest TEXT NOT NULL DEFAULT '';

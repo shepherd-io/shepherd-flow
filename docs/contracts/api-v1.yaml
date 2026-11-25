@@ -639,8 +639,22 @@ components:
       properties:
         story_id: {type: string}
         flow: {type: string}
-        flow_version: {type: string}
-        flow_digest: {type: string}
+        flow_version:
+          type: string
+          description: >-
+            绑定时刻模板声明的版本（快照，落在 story_flow_bindings 行上）。
+            模板后续更新**不改变**本值；老行（031 之前）为空串。
+        flow_digest:
+          type: string
+          description: >-
+            绑定时刻模板文件规范化内容的 sha256（快照）。模板后续更新**不改变**本值；
+            老行（031 之前）为空串。读侧不现算。
+        snapshot_source:
+          type: string
+          enum: [binding, legacy, unbound]
+          description: >-
+            flow_version / flow_digest 的来源：binding = 绑定行带快照；
+            legacy = 老行（两列为空，无快照可追溯）；unbound = 这条 Story 没有绑定行。
         bound_at_ms: {type: integer}
         phases:
           type: array

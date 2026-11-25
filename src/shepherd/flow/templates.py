@@ -12,6 +12,7 @@ Design:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from typing import Any
@@ -90,6 +91,91 @@ def resolve_flow_phases(flow_name: str | None) -> list[tuple[str, str]]:
             )
 
     return list(_FALLBACK_PHASES.get(flow_clean, []))
+
+
+# ── 模板快照（实例固定模板版本）· Template snapshot at bind time ────────────
+#
+# 🔴 为什么要快照：模板是**持续演化的资产**（§3.3）。若 Story 读的是「此刻的模板」，
+#    模板一改，进行中的 Story 语义就静默变了，且无从追溯「当时是哪一版」。
+#    所以**绑定那一刻**把 version + 内容摘要写进 ``story_flow_bindings`` 行
+#    （迁移 031），之后模板怎么改都不回写老 Story。
+# 🔴 快照只在写侧算一次：读侧**绝不**现算冒充快照（那正是需求里说的坑）。
+
+
+def normalize_template_text(text: str) -> str:
+    """模板内容的规范化形态 —— digest 的唯一输入口径。
+
+    - 换行统一为 ``\\n``（CRLF / CR → LF）：同一模板在 Windows 检出不该换摘要
+    - 每行去尾部空白（编辑器/保存器差异不该换摘要）
+    - 去掉尾部空行，末尾保留**恰好一个** ``\\n``
+    - 不折叠行内空白、不改大小写：模板内容本身有语义
+
+    ⚠️ 改这里等于改 digest 口径 —— 已绑定的行不会重算（历史事实），新旧行将不可比。
+       要动先写迁移说明。
+    """
+    unified = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in unified.split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines) + "\n"
+
+
+def template_digest(text: str) -> str:
+    """规范化内容的 sha256（小写十六进制）· sha256 of the normalized content."""
+    return hashlib.sha256(normalize_template_text(text).encode("utf-8")).hexdigest()
+
+
+def _declared_version(content: str) -> str:
+    """模板声明的版本；未声明 ⇒ 空串（不编造）。
+
+    口径：``process_contract.generates_flow.version``（与
+    ``process.template.parse_template_from_skill_md`` 同源），退到顶层 ``version``。
+    """
+    if not content.startswith("---"):
+        return ""
+    parts = content.split("---", 2)
+    if len(parts) < 3:
+        return ""
+    try:
+        import yaml
+
+        front = yaml.safe_load(parts[1].strip()) or {}
+    except Exception:  # noqa: BLE001 - 坏 frontmatter ⇒ 版本未知，不猜
+        return ""
+    if not isinstance(front, dict):
+        return ""
+    contract = front.get("process_contract")
+    flow_meta = contract.get("generates_flow") if isinstance(contract, dict) else None
+    version = flow_meta.get("version") if isinstance(flow_meta, dict) else None
+    return str(version or front.get("version") or "").strip()
+
+
+def resolve_template_snapshot(flow_name: str | None) -> tuple[str, str]:
+    """绑定时刻的模板快照 · Snapshot of the template **in force right now**.
+
+    Returns:
+        ``(version, digest)``：
+        - ``version`` — 模板声明的版本（无声明 ⇒ 空串）
+        - ``digest``  — 模板文件规范化内容的 sha256（:func:`template_digest`）
+        - 模板文件不存在 / 读不出来 ⇒ ``("", "")``（「没有模板可固定」，不伪造摘要）
+    """
+    flow_clean = (flow_name or "").lower().strip()
+    if not flow_clean:
+        return ("", "")
+    path = _find_skill_md(flow_clean)
+    if not path:
+        return ("", "")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            content = handle.read()
+    except OSError as exc:
+        print(
+            f"[flow-templates] template snapshot unreadable for {flow_clean}: {exc}; "
+            "recording no snapshot",
+            flush=True,
+        )
+        return ("", "")
+    return (_declared_version(content), template_digest(content))
 
 
 def create_phases_for_flow(story_id: str, flow_name: str) -> list[FlowPhase]:

@@ -364,24 +364,54 @@ def get_story(
 # ── /v1/stories/{id}/flow ────────────────────────────────────────────────
 
 def get_story_flow(conn: sqlite3.Connection, story_id: str, uid: str) -> dict[str, Any] | None:
-    """Flow 实例：名称 / 版本 / 绑定状态 + 阶段。不可见或不存在 ⇒ ``None``。"""
+    """Flow 实例：名称 / **绑定时刻的模板快照** / 绑定状态 + 阶段。
+
+    ``flow_version`` / ``flow_digest`` 读的是绑定行上的快照（迁移 031），
+    **不读现在的模板文件** —— 模板后续演化不得改变已绑定 Story 的语义。
+    ``snapshot_source`` 如实交代这份值的来源：
+
+    - ``binding`` — 绑定行带快照（本次及以后写的新行）
+    - ``legacy`` — 绑定行是老行（031 之前写的，两列都是空串）：无快照可追溯
+    - ``unbound`` — 这条 Story 根本没有绑定行（``flow`` 可能是空串）
+
+    不可见或不存在 ⇒ ``None``。
+    """
     story = get_story(conn, story_id, uid)
     if story is None:
         return None
-    binding = conn.execute(
-        "SELECT flow, created_at FROM story_flow_bindings WHERE story_id = ?"
-        " ORDER BY id DESC LIMIT 1",
-        (story_id,),
-    ).fetchone()
-    flow_name = str(binding["flow"] or "") if binding is not None else ""
+    try:
+        binding = conn.execute(
+            "SELECT flow, created_at, flow_version, flow_digest FROM story_flow_bindings"
+            " WHERE story_id = ? ORDER BY id DESC LIMIT 1",
+            (story_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        # 031 之前的库：列还不存在 ⇒ 按老行读（不报错、也不假装有快照）。
+        binding = conn.execute(
+            "SELECT flow, created_at FROM story_flow_bindings WHERE story_id = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (story_id,),
+        ).fetchone()
+
+    if binding is None:
+        flow_name = flow_version = flow_digest = ""
+        snapshot_source = "unbound"
+        bound_at_ms = 0
+    else:
+        keys = set(binding.keys())
+        flow_name = str(binding["flow"] or "")
+        flow_version = str(binding["flow_version"] or "") if "flow_version" in keys else ""
+        flow_digest = str(binding["flow_digest"] or "") if "flow_digest" in keys else ""
+        snapshot_source = "binding" if (flow_version or flow_digest) else "legacy"
+        bound_at_ms = db_access.local_ms(binding["created_at"])
     return {
         "story_id": story["id"],
         "flow": flow_name or story["flow"],
-        # flow_version / flow_digest：当前模板注册表没有这两个概念（flow/templates.py
-        # 只解析阶段），**不编造**：返回空串，等模板层真的带版本时再填。
-        "flow_version": "",
-        "flow_digest": "",
-        "bound_at_ms": db_access.local_ms(binding["created_at"]) if binding is not None else 0,
+        # 绑定时刻的快照（固化在绑定行上）；老库/老行如实返回空串。
+        "flow_version": flow_version,
+        "flow_digest": flow_digest,
+        "snapshot_source": snapshot_source,
+        "bound_at_ms": bound_at_ms,
         "phases": story["phases"],
     }
 

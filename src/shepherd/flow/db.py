@@ -350,6 +350,9 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("flow_stories", "archived_override_reason", "TEXT NOT NULL DEFAULT ''"),
     # 030（归属适配：验收独立性判据的责任主体；存量行默认空串 = 未登记，fail closed）
     ("agent_keys", "owner_uid", "TEXT NOT NULL DEFAULT ''"),
+    # 031（实例固定模板版本：绑定时刻的快照；存量行默认空串 = 老行，读侧标 legacy）
+    ("story_flow_bindings", "flow_version", "TEXT NOT NULL DEFAULT ''"),
+    ("story_flow_bindings", "flow_digest", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 本版本**运行时必需**的列（由 :data:`_RUNTIME_COLUMN_DDL` 派生，不另写一份）。
@@ -534,6 +537,12 @@ def ensure_schema() -> None:
             bound_by    TEXT NOT NULL DEFAULT '',
             reason      TEXT NOT NULL DEFAULT '',
             source      TEXT NOT NULL DEFAULT '',
+            -- 🔴 绑定时刻的**模板快照**（迁移 031）：模板是持续演化的资产，
+            --    进行中的 Story 语义必须固定在当时那一版，模板事后怎么改都不回写。
+            --    空串 = 本次写入时没有模板可固定（或 031 之前写的老行）——
+            --    读侧据「两列全空」如实标 ``legacy``，不现算冒充快照。
+            flow_version TEXT NOT NULL DEFAULT '',
+            flow_digest  TEXT NOT NULL DEFAULT '',
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             FOREIGN KEY (story_id) REFERENCES flow_stories(id) ON DELETE CASCADE
         );
@@ -1638,23 +1647,51 @@ def record_flow_binding(
     bound_by: str = "",
     reason: str = "",
     source: str = "",
+    flow_version: str | None = None,
+    flow_digest: str | None = None,
 ) -> None:
-    """记录一次 flow 绑定历史（谁绑的 / 何时 / 为什么：自动匹配 or 人类选择）。"""
+    """记录一次 flow 绑定历史（谁绑的 / 何时 / 为什么：自动匹配 or 人类选择）。
+
+    ``flow_version`` / ``flow_digest`` = **绑定时刻的模板快照**（迁移 031）：
+
+    - 默认（``None``）在**写入这一刻**从模板文件现算：version = 模板声明的版本，
+      digest = 模板文件规范化内容的 sha256。算完就落成行上的一级事实。
+    - 🔴 读侧**绝不**现算 —— 模板事后更新，老 Story 的快照不变（这正是需求要的
+      「实例固定模板版本」；读时现算 = 语义静默跟着模板漂移）。
+    - 显式传空串 = 明确写「无快照」（只用于构造/校验收到的老行形态）。
+    """
+    if flow_version is None or flow_digest is None:
+        # ⚠️ 延迟导入：``flow.templates`` 顶部 import 本模块 —— 模块级互导会成环。
+        from .templates import resolve_template_snapshot
+
+        snap_version, snap_digest = resolve_template_snapshot(flow)
+        if flow_version is None:
+            flow_version = snap_version
+        if flow_digest is None:
+            flow_digest = snap_digest
+
     conn = _connect()
     conn.execute(
-        "INSERT INTO story_flow_bindings (story_id, flow, bound_by, reason, source) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (story_id, flow, bound_by, reason, source),
+        "INSERT INTO story_flow_bindings"
+        " (story_id, flow, bound_by, reason, source, flow_version, flow_digest)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (story_id, flow, bound_by, reason, source, flow_version, flow_digest),
     )
     conn.commit()
     conn.close()
 
 
 def list_flow_bindings(story_id: str) -> list[dict]:
-    """Story 的 flow 绑定历史（按时间升序）。"""
+    """Story 的 flow 绑定历史（按时间升序，含绑定时刻的模板快照）。"""
     conn = _connect()
+    columns = _table_columns(conn, "story_flow_bindings")
+    snapshot_cols = (
+        "flow_version, flow_digest"
+        if {"flow_version", "flow_digest"} <= columns
+        else "'' AS flow_version, '' AS flow_digest"  # 031 之前的库：如实给空串
+    )
     rows = conn.execute(
-        "SELECT story_id, flow, bound_by, reason, source, created_at "
+        f"SELECT story_id, flow, bound_by, reason, source, created_at, {snapshot_cols} "
         "FROM story_flow_bindings WHERE story_id = ? ORDER BY id",
         (story_id,),
     ).fetchall()

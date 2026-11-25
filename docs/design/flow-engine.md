@@ -112,6 +112,43 @@ Story 可以绑定到会话（bind / unbind）：绑定后该会话的后续消�
                 └── Story 实例 → 执行反馈 → 改进模板
 ```
 
+### 3.4 实例固定模板版本
+
+模板会演化，但**已经绑定的 Story 不能跟着漂**——否则「这个 Story 当时按哪一版流程走」
+永远说不清，复盘和验收都失去基准。所以版本与内容摘要在**绑定那一刻**固定下来：
+
+- **快照写在哪**：`story_flow_bindings` 行的 `flow_version` / `flow_digest` 两列（迁移 031）
+- **什么时候算**：只在**写侧算一次**（`record_flow_binding` 默认调
+  `templates.resolve_template_snapshot`），随绑定行一起落库
+- **算什么**
+  - `flow_version` — 模板 SKILL.md frontmatter 声明的版本
+    （`process_contract.generates_flow.version`，退到顶层 `version`；未声明 ⇒ 空串）
+  - `flow_digest` — 模板文件**规范化内容**的 sha256：换行统一为 `\n`、逐行去尾部空白、
+    末尾恰好一个换行（口径见 `templates.normalize_template_text`）。规范化是为了让
+    「Windows 检出 / 编辑器顺手删空格」这类非语义差异不改变摘要
+- **模板更新不回写**：改模板文件、升版本号，已绑定 Story 的 `flow_version` /
+  `flow_digest` **一字不变**；新建 Story 才拿到新版
+- **读侧不现算**：`GET /v1/stories/{id}/flow` 只读绑定行上的快照，不读当前模板文件。
+  「读时现算」等于让语义随模板静默漂移，正是本节要消灭的
+- **无快照怎么交代**：`snapshot_source` 如实标来源
+  - `binding` — 绑定行带快照（031 之后的正常形态）
+  - `legacy` — 老行（031 之前写入，两列都是空串；或库里还没这两列）：**空串 + legacy**，
+    不报错、不回填。要追溯只能重新绑定（产生一条带快照的新行）
+  - `unbound` — 这条 Story 根本没有绑定行
+
+**为什么存在行上而不是另建版本表**：绑定行本身就是「某 Story 在某时刻绑了某 Flow」的
+事件行，版本/摘要属于这条事件的事实；一行三列即可追溯，多一张表只多一次 join。
+
+**为什么存量行不回填**：老行写入时没有「当时是哪一版」这个事实，用当前模板回填等于
+把猜测固化成审计证据。空串是如实取值，`legacy` 是如实标签。
+
+**验证方式**（`tests/test_flow_template_snapshot.py`）：
+
+1. 绑定 → 读 `/flow` 有 version + digest（digest 与模板文件规范化内容的 sha256 相等）
+2. 改模板文件（版本 + 内容）→ 再读**不变**；新 Story 绑到新版本
+3. 老行 → 空串 + `snapshot_source="legacy"`，不报错（含「库里还没有这两列」的形态）
+4. 生产 `flow.db` 副本上跑 `ensure_schema()`：新列出现、原有行 version 为空、行数不变
+
 ---
 
 ## 四、流程触发：从消息到流程
@@ -355,7 +392,7 @@ Agent 有「宣布完成」的强烈倾向。仅靠提示词要求「完成前�
 ## 九、代码位置
 
 - `src/shepherd/flow/db.py` — Story / Phase / Task / Bug / 进度日志 / 审批的数据层与状态流转
-- `src/shepherd/flow/templates.py` — 流程阶段解析与创建（`resolve_flow_phases`、`create_phases_for_flow`）
+- `src/shepherd/flow/templates.py` — 流程阶段解析与创建（`resolve_flow_phases`、`create_phases_for_flow`）+ 绑定时刻的模板快照（`resolve_template_snapshot`，§3.4）
 - `src/shepherd/process/template.py` — 流程模板模型（步骤、参数、检查点、异常处理）与解析
 - `src/shepherd/process/instantiator.py` — 模板实例化
 - `src/shepherd/process/engine.py` — 流程执行引擎（含确认闸门 `_confirmation_check`）
@@ -378,6 +415,9 @@ python3 -m pytest tests/ -k flow -q
 
 # 流程技能与模板解析
 python3 -m pytest tests/test_flow_* -q
+
+# 实例固定模板版本（§3.4：绑定快照 / 模板更新不改老 Story / legacy 老行）
+python3 -m pytest tests/test_flow_template_snapshot.py -q
 
 # 流程触发与守卫
 python3 -m pytest tests/test_flow_enforcer_triggers.py tests/test_flow_scanner_triggers.py -q
