@@ -872,6 +872,14 @@ def expire_awaiting_closure(
                 continue          # 有人在做 ⇒ 不是被遗弃的
         except Exception:  # noqa: BLE001 - 判据不可读 ⇒ 保守不动
             continue
+        # 🚪 门禁（影子模式）：超时归档前先问一次，只记日志、**不阻断**
+        #    （本函数「超时即归档」的老行为本批不动 —— 单独使用的实例仍靠它清理）
+        try:
+            from shepherd.flow import gate as _gate
+
+            _gate.observe(sid, _gate.ACTION_ARCHIVE, surface="story_owner.expire_awaiting_closure")
+        except Exception:  # noqa: BLE001 - 门禁是旁路
+            pass
         try:
             changed = _db.archive_story(sid)
         except Exception as exc:  # noqa: BLE001 - 归档失败不抛（留痕 + 日志）

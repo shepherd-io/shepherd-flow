@@ -40,7 +40,7 @@ class TestRealTree:
         assert result.module_count == 19          # 模块目录（含 migrations + plugins）
         assert result.tool_count >= 20            # 工具 defs
         assert result.skill_count >= 30           # SKILL.md
-        assert result.migration_count == 22      # 迁移 SQL
+        assert result.migration_count == 24      # 迁移 SQL（021/022 business_lines + 023 核心 + 024 门禁）
         assert result.lines > 100
 
     def test_header_has_freshness_marker(self, tmp_path):
@@ -72,9 +72,10 @@ class TestRealTree:
         assert "### coding-flow · process" in text
         assert "### coding-philosophy · capability" in text
         # 迁移
-        assert "## 迁移 · Migrations（22）" in text
+        assert "## 迁移 · Migrations（24）" in text
         assert "001_initial_schema.sql" in text
         assert "016_session_lineage.sql" in text
+        assert "024_release_gate.sql" in text
 
     def test_compact_summary_lists_module_duties(self):
         """compact 摘要：模块名 → 一行职责（供 coding-flow 注入，实时现算）。"""

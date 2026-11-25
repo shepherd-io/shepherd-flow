@@ -1,12 +1,12 @@
--- 状态完整性与发布门禁 · 权威表（草案，不含 Git 钩子）
+-- 状态完整性 · 核心层（权威契约；可执行副本 = ``src/shepherd/migrations/023_state_integrity.sql``）
 --
 -- 对应设计：docs/design/api-and-state-integrity.md
--- 门禁契约：docs/contracts/release-gate.md
+-- 门禁契约：docs/contracts/release-gate.md（门禁层见 release-gate-schema.sql / 迁移 024）
 --
--- ⚠️ 本文件当前是**契约草案**，不放在 src/shepherd/migrations/ 下，不会被自动应用。
---    评审通过后改名 021_state_integrity.sql 移入 migrations/。
---    注意：其中的归档/完成触发器一旦生效，存量「已完成但未验收」的 Story 会立即
---    无法归档 —— 必须先按 docs/design/api-and-state-integrity.md §9.5 的灰度三步执行。
+-- ⚠️ 迁移编号：021 / 022 已被 business_lines 占用 ⇒ 核心层是 **023**、门禁层是 **024**。
+--    本文件只做增量；门禁默认不生效（gate_policy 空表 ⇒ 触发器 WHEN 恒假）。
+--    归档/完成门禁一旦默认生效，存量「已完成但未验收」的 Story 会立即无法归档 ——
+--    必须先按 docs/design/api-and-state-integrity.md §9.5 的灰度三步执行。
 --
 -- 三条纪律（贯穿本文件）：
 --   1. 时间一律 INTEGER UTC epoch 毫秒，列名 *_at_ms。不复用现有本地时间字符串列。

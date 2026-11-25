@@ -17,6 +17,8 @@
 存在（建表迁移没在这个库上执行过，例如只加载了部分迁移的库）= 该做的事还没轮到 ⇒
 同样**跳过该语句 + 记一条 WARN**，不让「表都还没建出来」的 DDL 打断整轮迁移
 （补列迁移的语义是「保证该列存在」，表由建表者连同列一起创建；见 docs/ADR.md 2026-10-12 条）。
+同一条纪律也适用于 ``CREATE INDEX … ON <t>`` / ``CREATE TRIGGER … ON <t>``：
+索引与触发器都挂在表上，表不在本库 ⇒ 同样跳过（见 docs/ADR.md 2026-11-25 条）。
 
 Design: docs/design/session-and-memory.md
 """
@@ -43,6 +45,12 @@ _ADD_COLUMN_RE = re.compile(
 _RENAME_COLUMN_RE = re.compile(
     r"^ALTER\s+TABLE\s+(?P<table>[\w\"`\[\]]+)\s+RENAME\s+COLUMN\s+"
     r"(?P<old>[\w\"`\[\]]+)\s+TO\s+(?P<new>[\w\"`\[\]]+)\s*$",
+    re.IGNORECASE,
+)
+# 文件头声明式依赖：`-- requires-table: flow_stories, flow_tasks`
+# 库上缺其中任一张 ⇒ **整个文件跳过**（见 MigrationRunner.apply 的说明）。
+_REQUIRES_TABLE_RE = re.compile(
+    r"^--\s*requires-table\s*:\s*(?P<tables>[A-Za-z_][\w$]*(?:\s*,\s*[A-Za-z_][\w$]*)*)\s*$",
     re.IGNORECASE,
 )
 
@@ -254,6 +262,34 @@ class MigrationRunner:
 
         return None
 
+    # ── 文件头声明式依赖 ───────────────────────
+
+    @staticmethod
+    def _declared_required_tables(migration: Migration) -> list[str]:
+        """读文件头 ``-- requires-table: a, b`` 声明的依赖表（无声明 ⇒ ``[]``）。
+
+        **只认文件头**（第一条语句之前的注释区）—— 正文里的同名注释不参与，
+        避免「说明文字被当成依赖」。
+        """
+        tables: list[str] = []
+        seen_statement = False
+        for line in migration.sql.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("--"):
+                if seen_statement:
+                    continue
+                match = _REQUIRES_TABLE_RE.match(stripped)
+                if match is not None:
+                    tables.extend(
+                        part.strip() for part in match.group("tables").split(",")
+                    )
+                continue
+            seen_statement = True
+        # 去重且保序
+        return list(dict.fromkeys(tables))
+
     def apply(self, migration: Migration) -> None:
         """执行单个迁移，成功后写入 schema_version。
 
@@ -262,8 +298,30 @@ class MigrationRunner:
         **跳过该语句 + 记一条 WARN**。账本语义不削弱 —— 已应用的仍记进
         ``schema_version``、未应用的仍照常补上；只是不再让**重复的** DDL 或**表还没
         建出来**的补列把建库/迁移期打断。
+
+        **文件头声明式依赖**（``-- requires-table: a, b``）：库上缺其中任一张表 ⇒
+        **整个文件跳过**（记 WARN + 照记账本），一条语句都不执行。为什么整文件跳过
+        而不是逐语句：一个迁移里的 DDL 常常互相依赖（加列 → 建索引 → 建触发器），
+        半执行会留下错位结构。为什么需要这个：``flow.db`` 的表由
+        ``flow/db.py::ensure_schema()`` 幂等自愈（不走迁移），而 ``memory.db`` 走迁移
+        ⇒ 同一套迁移文件会落到「表根本不在」的库上。没有声明的文件行为**完全不变**。
         """
         with self._connect() as conn:
+            required = self._declared_required_tables(migration)
+            missing = [t for t in required if self._table_columns(conn, t) is None]
+            if missing:
+                logger.warning(
+                    "迁移 %03d 跳过整个文件 · skipping migration: required table(s) "
+                    "not in this db: %s（本库不承载这些表；若这是 flow.db，先建 flow "
+                    "表再重跑本迁移）",
+                    migration.version,
+                    ", ".join(missing),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_version (version, description) VALUES (?, ?)",
+                    (migration.version, migration.description),
+                )
+                return
             for statement in _split_statements(migration.sql):
                 satisfied = self._satisfied_statement(conn, statement)
                 if satisfied is not None:

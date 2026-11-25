@@ -265,6 +265,13 @@ def auto_archive_delivered_story(story_id: str, *, recurring: bool | None) -> st
         return ""
     if (story.status or "").strip() == "archived":
         return ""
+    # 🚪 门禁（影子模式）：只问一次、只记日志，**不阻断** —— 关闭态一行日志都不写
+    try:
+        from shepherd.flow import gate as _gate
+
+        _gate.observe(sid, _gate.ACTION_ARCHIVE, surface="db.auto_archive_delivered_story")
+    except Exception:  # noqa: BLE001 - 门禁是旁路，任何失败都不得影响归档
+        pass
     archive_story(sid)
     return reason
 
@@ -1375,29 +1382,33 @@ def check_phase_has_progress_logs(phase_id: str) -> tuple[bool, list[str]]:
 
 
 def check_story_complete(story_id: str) -> tuple[bool, str, list[str]]:
-    """L3 gate: can the story be completed?"""
-    conn = _connect()
-    phases = conn.execute(
-        "SELECT id, title, status FROM flow_phases WHERE story_id = ? ORDER BY sequence",
-        (story_id,)
-    ).fetchall()
-    incomplete_phases = [f"Phase '{p['title']}' — {p['status']}" for p in phases if p["status"] != "done"]
-    if incomplete_phases:
-        conn.close()
-        return False, f"{len(incomplete_phases)} phase(s) not done", incomplete_phases
-    all_incomplete_tasks = []
-    for p in phases:
-        tasks = conn.execute(
-            "SELECT id, title, status FROM flow_tasks WHERE phase_id = ?", (p["id"],)
-        ).fetchall()
-        all_incomplete_tasks.extend(
-            f"Task '{t['title']}' — {t['status']}" for t in tasks if t["status"] != "done"
-        )
-    if all_incomplete_tasks:
-        conn.close()
-        return False, f"{len(all_incomplete_tasks)} task(s) not done", all_incomplete_tasks
-    conn.close()
-    return True, "All phases and tasks done", []
+    """L3 gate: can the story be completed?
+
+    🔴 **薄封装**：判定与取数都在 :func:`shepherd.flow.gate.release_gate`，
+    这里只做「老口径 + 老返回形状」的映射 —— 签名与返回值**逐字兼容**：
+
+    - ``(True, "All phases and tasks done", [])``
+    - ``(False, "N phase(s) not done", ["Phase 'x' — open", ...])``
+    - ``(False, "N task(s) not done", ["Task 'y' — done", ...])``
+
+    只看「阶段 / 任务是否完成」两项（显式 ``checks=`` ⇒ 不受 ``gate_policy``
+    门控）。它们是**硬门**，与门禁开关无关 —— 单独使用内核的实例照旧拦住未完成的
+    Story。其余八项 blocker 只在门禁启用后由 :func:`release_gate` 默认口径求值。
+    """
+    from shepherd.flow import gate as _gate
+
+    result = _gate.release_gate(
+        story_id,
+        _gate.ACTION_COMPLETE,
+        checks=(_gate.B_UNFINISHED_PHASE, _gate.B_UNFINISHED_TASK),
+    )
+    if result.ok:
+        return True, "All phases and tasks done", []
+    for blocker in result.blockers:
+        if blocker.code in (_gate.B_UNFINISHED_PHASE, _gate.B_UNFINISHED_TASK):
+            return False, blocker.detail, list(blocker.items)
+    # 显式 checks 只可能产出上面两项；留一条兜底（形状不变）
+    return False, "gate blocked", [item for b in result.blockers for item in b.items]
 
 
 def refresh_phase_statuses(story_id: str) -> None:

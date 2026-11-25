@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-10-07 14:41 | 模块 19 | 工具 23 | 技能 32
+> 生成时间：2026-11-25 17:12 | 模块 19 | 工具 23 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -8,7 +8,7 @@
 
 ### approval — 审批模块 · Approval package — 引擎 + 适配器 + 守卫.
 - approval/adapters.py: `default_home_channel`、`ApprovalCallback`、`ApprovalAdapter`、`build_approval_intent`、`intent_digest_text`、`FeishuApprovalAdapter`
-- approval/engine.py: `default_db_path`、`ApprovalRequest`、`ensure_schema`、`ApprovalEngine`、`migrate_story_approvals`
+- approval/engine.py: `ApprovalStorageError`、`default_db_path`、`ApprovalRequest`、`ensure_schema`、`ApprovalEngine`、`migrate_story_approvals`
 - approval/guard.py: `configure`、`ApprovalDenied`、`approval_guard`
 
 ### context — Context management — Builder, Budget, Compressor, Injector, SkillIndex,
@@ -26,6 +26,7 @@
 - core/kernel.py: `TriggerKind`、`IdentityKind`、`KernelRefused`、`PersonaRequired`、`ExecutionSpec`、`ExecutionResult`、`AssembledRound`、`build_skill_loader`、`build_tool_registry`、`validate_spec`、`assemble`、`write_output`、`result_preview`、`format_run_trace`、`status_for_exception`、`run_execution`
 - core/llm.py: `LLMError`、`LLM`
 - core/loop.py: `build_registry`、`resolve_max_turns`、`resolve_length_continuation_max`、`set_locale`、`reminder_text`、`length_continuation_text`、`steer_channel_note`、`format_steer`、`is_steer_marker_text`、`last_interrupt_reason`、`last_exit_reason`、`empty_response_explanation`、`set_progress_hook`、`sweep_background_notifications`、`agent_loop`、`agent_loop_with_audit`
+- core/tool_loop_guard.py: `ToolLoopLimits`、`limits_from_config`、`canonical_args`、`ToolLoopVerdict`、`ToolLoopGuard`
 
 ### cron — Cron module — scheduled job system and synchronous delegation.
 - cron/delegate.py: `DelegationError`、`DelegationTimeout`、`DelegationBlocked`、`DelegateResult`、`delegate_task`
@@ -37,17 +38,31 @@
 - cron/story_carrier.py: `StoryUnavailable`、`StoryBinding`、`validate_story_declaration`、`window_key`、`binding_key`、`run_task_prefix`、`trigger_kind_of_title`、`resolve_story`、`story_exists`、`is_recurring_story`、`create_carrier_story`、`build_story_context`、`recent_failures`、`write_back`、`round_records`、`summarize_result`、`artifacts_of`、`bindings_json`
 
 ### deploy — 部署供给 · Deployment provisioning.
-- deploy/service_unit.py: `UnitConfigError`、`UnitParams`、`render`、`validate_for_install`、`install_unit`、`systemctl_user_available`、`daemon_reload`、`enable_unit`、`write_completion_marker`、`finalize`、`git_field`、`build_parser`、`params_from_args`、`main`
+- deploy/agent_provisioning.py: `AgentProvisioningError`、`validate_suffix`、`read_handle_suffix`、`ensure_handle_suffix`、`build_parser`、`main`
+- deploy/enable_preflight.py: `Check`、`check_model_key`、`check_feishu_credentials`、`check_interpreter`、`run_preflight`、`build_parser`、`main`
+- deploy/env_skeleton.py: `KeySpec`、`expected`、`env_path`、`sibling_path`、`inspect`、`plan`、`repair`、`FileScan`、`scan`、`report`、`build_parser`、`main`
+- deploy/extensions.py: `ExtensionError`、`ExtensionUsageError`、`ExtensionConflictError`、`extensions_dir`、`extension_dir`、`manifest_path`、`auto_env_value`、`detect_kind`、`read_contract`、`tree_digest`、`ExtensionEntry`、`read_manifest`、`write_manifest`、`install`、`list_extensions`、`remove`、`build_parser`、`main`
+- deploy/profile_role.py: `ProfileRoleError`、`read_top_level_role`、`ensure_top_level_role`、`build_parser`、`main`
+- deploy/service_unit.py: `UnitConfigError`、`resolve_unit_name`、`UnitParams`、`render`、`validate_for_install`、`install_unit`、`systemctl_user_available`、`daemon_reload`、`enable_unit`、`write_completion_marker`、`finalize`、`git_field`、`build_parser`、`describe_extension_env`、`params_from_args`、`main`
 
 ### flow — Flow Engine — Story/Phase/Task 数据库 + 进度报告工具.
+- flow/_sqlite_guard.py: `flow_db_path`、`connect_existing`、`has_table`、`table_columns`、`now_ms`、`dumps`、`loads`、`close_quietly`
+- flow/authz.py: `AuthzError`、`Decision`、`role_of`、`has_role`、`may`、`owner_uid_of`、`is_sub_agent`、`acceptance_independence`、`grant`、`propose_grant`、`approve_grant`
 - flow/avatar.py: `AvatarIncarnation`、`avatar_name`、`is_avatar_name`、`host_of`、`number_of`、`display_name`、`allocate`、`release`、`release_session`、`get`、`lookup`、`list_incarnations`、`AvatarLimits`、`load_limits`、`load_enabled`、`QuotaDecision`、`count_active`、`count_suspended`、`quota_snapshot`、`acquire`、`suspend`、`resume`、`set_locale`
 - flow/avatar_handoff.py: `enabled`、`ensure_schema`、`derive_todo`、`build_summary`、`record_handoff`、`record_from_delivery`、`record_recovery`、`set_verdict`、`list_handoffs`、`lookup_by_scene`、`pending_count`、`claim_handoff`、`anchor_of`、`continuation_target`、`build_continuation`、`HandoffInboxPoller`、`wait_for_idle`
 - flow/avatar_lifecycle.py: `is_managed_channel`、`StartOutcome`、`clear_toggle_freeze`、`read_toggle`、`session_enabled`、`open_incarnations`、`waiting_entry`、`has_pending_approval`、`on_session_start`、`on_session_end`、`on_session_failed`、`reclaim_orphans`
 - flow/avatar_queue.py: `QueuedAvatar`、`PromotionResult`、`EndOutcome`、`enqueue`、`enqueue_deferred`、`get`、`list_entries`、`pending`、`count_waiting`、`head`、`promote_next`、`cancel`、`end_incarnation`、`set_locale`
 - flow/avatar_wake.py: `new_scene_id`、`WakeResult`、`wake`、`deliver`
 - flow/avatar_wake_tree.py: `WakeTreeLimits`、`load_wake_tree_limits`、`effective_wake_tree_limits`、`WakeTreeMetrics`、`WakeTreePosition`、`WakeRefusal`、`ensure_schema`、`tree_metrics`、`admit`、`record_position`、`list_tree`、`wake_chain`、`list_refusals`
+- flow/business_line.py: `BusinessLineError`、`BusinessLine`、`default_definitions_dir`、`definition_dirs`、`definition_layers`、`DefinitionSource`、`trace_definition_override`、`load_layered`、`load_all`、`definition_sources`、`load_definition`、`definitions_fingerprint`、`validate_reference_closure`、`Assembly`、`resolve`、`Candidate`、`BusinessLineHit`、`match_candidates`、`build_hit`
+- flow/business_line_events.py: `hit_keys`、`Retention`、`default_events_path`、`BusinessLineEventLog`、`ts_epoch`、`default_log`、`record_hit`
+- flow/business_line_store.py: `BusinessLineRecord`、`upsert`、`register`、`register_all`、`get`、`list_all`、`delete`、`Diagnosis`、`diagnose`、`report`、`main`
 - flow/db.py: `FlowStory`、`FlowPhase`、`FlowTask`、`FlowBug`、`ProgressReport`、`StoryApproval`、`incarnation_ref`、`normalize_creator`、`is_incarnation_creator`、`auto_archive_reason`、`auto_archive_delivered_story`、`ensure_schema`、`truncate_title`、`create_story`、`set_story_owner`、`set_story_flow`、`record_flow_binding`、`list_flow_bindings`、`record_story_trigger`、`find_story_by_trigger`、`list_stories`、`get_story`、`get_story_opt`、`update_story_status`、`archive_story`、`reopen_story`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`write_progress_log`、`recent_progress_logs`、`current_phase`、`delete_story`、`create_approval`、`get_approval`、`update_approval_status`
 - flow/delivery.py: `normalize_status`、`Delivery`、`DeliveryOutcome`、`owner_target`、`resolve_targets`、`delivery_dedup_key`、`find_delivery`、`list_deliveries`、`find_delivery_safe`、`record_delivery_safe`、`delivery_title`、`delivery_body`、`deliver`、`story_delivery`、`flow_pending_delivery`、`make_deliverer`
+- flow/events.py: `DomainEvent`、`append`、`list_after`、`latest_id`
+- flow/gate.py: `Blocker`、`GateResult`、`policy_enabled`、`release_gate`、`observe`
+- flow/idempotency.py: `IdempotencyOutcome`、`hash_body`、`begin`、`finish`、`lookup`、`purge_expired`
+- flow/pagination.py: `PageError`、`CursorError`、`secret_is_ephemeral`、`encode_cursor`、`decode_cursor`、`clamp_limit`、`reject_offset`、`page`
 - flow/phase_approval.py: `PhaseApproval`、`request_phase_approval`、`decide_phase_approval`、`expire_stale_approvals`、`resumable_approvals`、`consume_phase_approval`、`get_phase_approval`、`list_phase_approvals`、`set_locale`
 - flow/project_context.py: `set_story_id_provider`、`current_story_id`、`resolve_context`、`context_dict`、`Resolution`、`resolve_paths`、`scope_suffix`、`annotate`、`audit_db_path`、`list_scope_events`
 - flow/projects.py: `ProjectError`、`ProjectNotFound`、`StoryNotFound`、`ProjectConflict`、`BindingConflict`、`Project`、`ProjectPath`、`StoryProjectBinding`、`StoryProjectContext`、`normalize_path`、`create_project`、`get_project_opt`、`get_project`、`list_projects`、`update_project`、`list_paths`、`add_path`、`remove_path`、`primary_path`、`bind_story`、`unbind_story`、`active_binding`、`list_bindings`、`resolve_story_project`
@@ -58,6 +73,8 @@
 
 ### gateway — Gateway — multi-platform message ingress and egress.
 - gateway/adapter_base.py: `InboundMessage`、`PlatformUser`、`SendResult`、`PlatformAdapter`、`run_adapter_in_thread`、`has_edit_capability`、`edit_limit_per_message`
+- gateway/business_line_injector.py: `render_receipt`、`render_assembly`、`render_candidates`、`InjectionPlan`、`plan_injection`
+- gateway/business_line_task.py: `runtime_db_path`、`analysis_watermark_at`、`record_analysis_tick`、`amend_analysis_tick`、`AnalysisDecision`、`count_new_events`、`decide_business_line_analysis`、`AnalysisRun`、`suggestion_item`、`suggestion_items`、`trace_analysis_outcome`、`run_business_line_analysis`
 - gateway/card_topic.py: `bind`、`current`、`chat_id`、`bound`、`clear`
 - gateway/card_trace.py: `short_hash`、`mask_id`、`mask_target`、`body_digest`、`scrub`、`message_id_of`、`current_agent`、`note`
 - gateway/cli_adapter.py: `CLIAdapter`
@@ -67,6 +84,7 @@
 - gateway/delivery_channels.py: `is_permission_error`、`parse_target`、`DeliveryTransport`、`FeishuTransport`、`default_transport_factory`、`DeliveryResult`、`ChannelDelivery`
 - gateway/feishu_adapter.py: `classify_edit_response`、`FeishuAdapter`
 - gateway/feishu_card.py: `build_card`、`build_non_self_card`、`build_approval_card`、`build_approval_resolved_card`、`render_rich`、`message_id_of_response`
+- gateway/feishu_identity.py: `FeishuIdentity`、`enabled`、`claims_from_sender_id`、`reset_cache`、`resolve_sender_id`、`resolve_sender`
 - gateway/flow_enforcer.py: `Action`、`DomainChecklistRule`、`FlowRule`、`FlowMatch`、`sort_rules_by_priority`、`selector_label`、`build_flow_selector_options`、`mask_proper_nouns`、`build_default_rules`、`FlowEnforcer`、`build_flow_instruction`、`build_checklist_instruction`
 - gateway/flow_manifest.py: `ToolCallRequirement`、`FlowManifest`、`build_manifest_from_flow`
 - gateway/imprint_async.py: `imprint_defaults`、`imprint_config`、`imprint_async_enabled`、`imprint_exit_b_enabled`、`drain_imprint_jobs`、`pending_imprint_jobs`、`ImprintDispatcher`
@@ -82,7 +100,7 @@
 - gateway/router.py: `AgentRouter`
 - gateway/run_feishu.py: `GatewayHardTimeout`、`on_card_action`、`on_msg`
 - gateway/silent_events.py: `SilentEventData`、`SilentEventProcessor`、`enabled`、`silent_types`、`install`、`describe`
-- gateway/status.py: `approval_tools`、`is_persistent_change`、`parse_tool_json`、`callback_notified`、`set_framework_event_sink`、`get_framework_event_sink`、`set_tool_group_break_sink`、`get_tool_group_break_sink`、`notify_tool_group_break`、`StatusReporter`、`CLIStatusReporter`、`tool_group_edit_interval`、`tool_group_flush_lines`、`FeishuStatusReporter`、`JournaldStatusReporter`、`NullStatusReporter`、`get_reporter`
+- gateway/status.py: `approval_tools`、`is_persistent_change`、`parse_tool_json`、`callback_notified`、`set_framework_event_sink`、`get_framework_event_sink`、`set_tool_group_break_sink`、`get_tool_group_break_sink`、`notify_tool_group_break`、`TurnOrigin`、`note_turn_origin`、`clear_turn_origin`、`current_turn_origin`、`StatusReporter`、`CLIStatusReporter`、`tool_group_edit_interval`、`tool_group_flush_lines`、`FeishuStatusReporter`、`FluteStatusReporter`、`route_tool_lines_to`、`JournaldStatusReporter`、`NullStatusReporter`、`get_reporter`
 - gateway/storm_fuse.py: `pair_of`、`pair_key`、`split_pair_key`、`enabled`、`window_seconds`、`max_new_conversations`、`StormDecision`、`set_alert_sink`、`alert_sink`、`build_alert_text`、`count_in_window`、`is_fused`、`open_fuses`、`note_new_conversation`、`release`、`reset_pair`、`status`
 - gateway/system_message_log.py: `ensure_schema`、`record_outbound`、`lookup`、`ownership_of`、`is_system_message`、`prune`、`count`
 - gateway/tool_digest.py: `set_renderer`、`renderer`、`begin`、`clear`、`note`、`records`、`total`、`enabled`、`render`、`apply`
@@ -95,6 +113,7 @@
 - kanban/worker.py: `Worker`、`main`
 
 ### learning — 学习闭环 — Agent 自进化。
+- learning/business_line_analyzer.py: `analyzer_agent`、`analyzer_enabled`、`analyzer_should_run`、`analyzer_min_samples`、`Evidence`、`Metrics`、`Finding`、`Suggestion`、`alias_clauses`、`Verification`、`verify_versions`、`recommend_track_level`、`AnalysisReport`、`analyze`、`analyze_log`、`format_report`、`default_trail_path`、`WritebackResult`、`read_trail`、`apply_suggestion`
 - learning/conflict_detector.py: `Conflict`、`Resolution`、`ConflictDetector`、`ConflictResolver`
 - learning/contradiction_detector.py: `Contradiction`、`ContradictionDetector`
 - learning/curator_reflector.py: `SessionPattern`、`SkillEvaluation`、`DuplicateGroup`、`ReflectionReport`、`CuratorReflector`
@@ -123,12 +142,22 @@
 
 ### plugins — 插件骨架 · Plugin skeleton —— 平台**登记自己**，核心**不认识平台名**。
 - plugins/manifest.py: `ManifestError`、`ManifestConfigError`、`ConfigField`、`PluginManifest`、`plugin_dir`、`load_manifest`、`parse_manifest`、`read_platform_config`
-- plugins/platforms/flute/adapter.py: `token_cache_path`、`read_cached_token`、`write_cached_token`、`note_inbound_receipt`、`FluteAdapter`、`create_flute_adapter`
+- plugins/platforms/flute/adapter.py: `token_cache_path`、`read_cached_token`、`write_cached_token`、`device_id_path`、`sync_cursors_path`、`ensure_device_id`、`read_sync_cursors`、`write_sync_cursors`、`suppress_reply_for`、`note_inbound_receipt`、`FluteAdapter`、`create_flute_adapter`
 - plugins/platforms/flute/transport.py: `FluteTransport`
+- plugins/platforms/web/accounts.py: `main`
+- plugins/platforms/web/adapter.py: `WebBus`、`WebAdapter`
+- plugins/platforms/web/auth.py: `User`、`hash_password`、`check_password`、`AuthStore`、`token_path`、`save_flute_token`、`load_flute_token`、`credential_path`、`load_flute_credential`
+- plugins/platforms/web/convapi.py: `list_conversations`、`conversation_messages`、`register`
+- plugins/platforms/web/embed.py: `TenantConfig`、`tenants`、`tenant_config`、`agent_allowed`、`frame_ancestors`、`EmbedAuthError`、`EmbedPrincipal`、`sign_token`、`verify_token`、`EmbedIdentityError`、`identity_db_path`、`channel_for`、`resolve_uid`、`EmbedProvisionError`、`secrets_root`、`credential_path`、`embed_handle`、`load_credential`、`ensure_credential`、`last_read_seq_of`、`unread_of`、`get_page`、`post_session`、`get_messages`、`post_send`、`post_receipt`、`get_approvals`、`post_approval_resolve`、`register`
+- plugins/platforms/web/identity_link.py: `feishu_union_id`、`resolve_uid`、`ensure_uid`、`web_binding_uid`
+- plugins/platforms/web/im.py: `secrets_dir`、`credential_for`、`flute_call`、`contact_view`、`attachment_view`、`attachments_of`、`parse_meta_attachments`、`message_view`、`pick_conversation`、`agent_visible`、`fetch_contacts`、`get_contacts`、`open_conversation`、`get_messages`、`post_receipt`、`post_message`、`human_size`、`flute_upload`、`post_file`、`get_file`、`post_reaction`、`delete_reaction`、`approval_action_view`、`approval_view`、`list_approvals`、`resolve_approval`、`events`、`stream_events`、`register`
+- plugins/platforms/web/runner.py: `build_gateway`、`run`
+- plugins/platforms/web/server.py: `create_app`、`main`
 - plugins/registry.py: `UnregisteredPlatformError`、`PluginLoadError`、`Capabilities`、`PlatformSpec`、`PlatformEntry`、`register_platform`、`get_platform`、`registered_platforms`、`enabled_platforms`、`platform_of`、`reset_for_tests`
 
 ### process — Process Engine — unified orchestration layer.
 - process/approval.py: `ApprovalRequest`、`ApprovalManager`
+- process/confirmation.py: `confirmation_level_for_track_level`、`track_level_for_skeleton`、`confirmation_level_for_skeleton`、`business_line_confirmation_resolver`
 - process/engine.py: `StepResult`、`ProcessResult`、`ProcessEngine`
 - process/execution_body.py: `BodySpec`、`BodyError`、`BodyUnknown`、`PersonaUnavailable`、`IdentityUnavailable`、`BodyDisabled`、`BodyConfig`、`body_block`、`independent_body_enabled`、`adopted_by_independent_body`、`resolve_body`、`Persona`、`load_persona`、`BodyIdentity`、`load_identity`、`ensure_slot_schema`、`load_last_slot`、`record_slot`、`load_slots`、`BodyPlan`、`plan_body_run`、`BodyContext`、`session_id_for`、`agent_turn_driver`、`register_driver`、`get_driver`、`startup_lines`、`cycle_lines`、`run_slot`、`run_body_cycle`、`run_body_loop`、`build_parser`、`main`
 - process/instantiator.py: `ProcessInstance`、`InstantiationError`、`TemplateInstantiator`
@@ -143,12 +172,14 @@
 - providers/_registry.py: `Provider`、`ProviderRegistry`
 - providers/adapters.py: `AdapterRequest`、`AdapterResponse`、`ProviderAdapter`、`OpenAICompatibleAdapter`、`DeepSeekAdapter`、`OpenAIAdapter`、`AnthropicAdapter`、`GenericAdapter`、`get_adapter`
 - providers/cache_monitor.py: `CacheMetrics`、`CacheMonitor`
-- providers/provider_dialect.py: `normalise_finish_reason`、`DialectError`、`ProviderDialect`、`uses_max_completion_tokens`、`resolve_dialect`
+- providers/endpoint_checks.py: `is_private_host`、`is_azure_host`、`looks_like_azure`、`azure_unsupported_message`、`endpoint_warnings`
+- providers/model_catalog.py: `CatalogError`、`ModelEntry`、`ProviderEntry`、`CatalogModel`、`CatalogGroup`、`Catalog`、`validate_catalog`、`load_catalog`、`render_lines`、`main`
+- providers/provider_dialect.py: `normalise_finish_reason`、`DialectError`、`ProviderDialect`、`uses_max_completion_tokens`、`resolve_dialect`、`normalize_base_url`、`infer_api_style`、`resolve_base_url`、`resolve_api_style`
 
 ### security — Shepherd Security — approval engine, audit logging, and SelfGuard.
 - security/approval.py: `RiskLevel`、`ApprovalMode`、`ApprovalEngine`
 - security/audit.py: `AuditLogger`、`create_audit_logger`
-- security/roles.py: `env_profile_id`、`current_profile_id`、`profile_id_is_explicit`、`get_profile_role`、`can_publish_skills`、`get_profile_developer_mode`、`is_admin_role`、`list_admin_profile_ids`
+- security/roles.py: `env_profile_id`、`current_profile_id`、`profile_id_is_explicit`、`read_declared_role_at`、`get_profile_role`、`can_publish_skills`、`get_profile_developer_mode`、`is_admin_role`、`list_admin_profile_ids`
 - security/self_guard.py: `SelfIdentity`、`GuardResult`、`check_command`、`check_path`、`audit_db_path`、`audit_block`、`audit_allow`、`list_events`、`approval_action_name`、`set_approval_deps`、`set_session`、`session_chat_id`、`session_agent_profile`、`request_code_modify_approval`、`format_block_message`、`summarize`
 
 ### skills — Skills system — load, match, and inject skill content into agent context.
@@ -157,7 +188,7 @@
 - skills/flow_scanner.py: `ScannedTrigger`、`ScanIssue`、`FlowScanReport`、`load_proper_nouns`、`TriggerValidator`、`FlowScanner`
 - skills/flow_validator.py: `FlowSkillValidator`
 - skills/injector.py: `inject_skills`
-- skills/loader.py: `validate_skill_conflicts`、`Skill`、`SkillLoader`
+- skills/loader.py: `validate_skill_conflicts`、`skill_names_by_layer`、`Skill`、`SkillLoader`
 - skills/skill_index.py: `build_skill_index`、`write_skill_index`、`load_skill_index`
 - skills/usage_tracker.py: `UsageTracker`
 
@@ -259,7 +290,7 @@
 ### write_signal（write_signal.py）
 - 向共享层写入一条信号，供其他 Agent 通过共享感知发现。用于 Agent 间协作。
 
-## 技能 · Skills（32）
+## 技能 · Skills（34）
 
 ### architecture-review-flow · process
 - 架构巡检 · Architecture Review (Side B). 只分析不修改，输出改进建议清单。用户说「架构」「代码质量」「巡检」时触发。 Read-only analysis. Outputs a review report with prioritized recommendations.
@@ -315,6 +346,12 @@
 ### migrate-agent-flow · process
 - 把已有智能体（Hermes/其他框架）完整迁移到 Shepherd 的流程：资产盘点 → profile 就绪 → 切换 → 收尾。 Migrate an existing agent (Hermes/other framework) into Shepherd as a full migration: inventory → profile → cutover → wrap-up. 当用户说「迁
 
+### ops-check-linux-checklist · capability
+- Linux 环境运维检查清单。使用场景：系统巡检、服务/端口/磁盘/内存核查、 日志异常定位。配合 ops-flow 骨架使用（同一骨架的 Windows 清单见 ops-check-windows-checklist）。 Use when running an ops check on a Linux host — services, ports, disk, memory, logs. Che
+
+### ops-check-windows-checklist · capability
+- Windows 环境运维检查清单。使用场景：系统巡检、服务/端口/磁盘/内存核查、 事件日志异常定位。配合 ops-flow 骨架使用（同一骨架的 Linux 清单见 ops-check-linux-checklist）。 Use when running an ops check on a Windows host — services, ports, disk, memory, event l
+
 ### ops-flow · process
 - 运维/维护类简单任务流程。使用场景：删除废弃 Story、清理遗留数据、处理掉线告警、 批量维护操作等日常运维工作。比 coding-flow 轻量，不涉及代码开发。 Ops/maintenance workflow for simple recurring tasks — cleanup, deletion, offline alerts, batch maintenance. Lighter 
 
@@ -357,7 +394,7 @@
 ### test-flow · process
 - 独立测试与验证 · Independent Testing & Verification. 验证已有功能是否按预期工作，只报告不修改生产代码。用户说「测试」「验证」「验收」「回归」时触发。 Verify existing functionality against expectations. Report only — never change production code.
 
-## 迁移 · Migrations（20）
+## 迁移 · Migrations（24）
 
 - 001_initial_schema.sql
 - 002_memories.sql
@@ -379,3 +416,7 @@
 - 018_cron_ownership_delivery.sql
 - 019_cron_story_orchestration.sql
 - 020_execution_body_slots.sql
+- 021_business_lines.sql
+- 022_business_line_effective_layer.sql
+- 023_state_integrity.sql
+- 024_release_gate.sql

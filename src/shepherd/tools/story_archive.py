@@ -183,6 +183,13 @@ def _archive_now(
     approved_by: str = "",
 ) -> str:
     """执行归档（授权通过 / 无需授权）· Perform the archive."""
+    # 🚪 门禁（影子模式）：归档前先问一次，只记日志、**不阻断**
+    try:
+        from shepherd.flow import gate as _gate
+
+        _gate.observe(story_id, _gate.ACTION_ARCHIVE, surface="tools.story_archive")
+    except Exception:  # noqa: BLE001 - 门禁是旁路，任何失败都不得影响归档
+        pass
     archived = archive_story(story_id)
     if not archived:
         return json.dumps({

@@ -37,6 +37,15 @@ def make_runner(db_path: str, migrations_dir: str) -> MigrationRunner:
     return MigrationRunner(db_path=db_path, migrations_dir=migrations_dir)
 
 
+def expected_versions(migrations_dir: str) -> list[int]:
+    """目录里的迁移版本号（按序）—— 不写死条数：加迁移不该让测试变成改数字。"""
+    return sorted(
+        int(name[:3])
+        for name in os.listdir(migrations_dir)
+        if len(name) > 4 and name[:3].isdigit() and name.endswith(".sql")
+    )
+
+
 # ── tests ───────────────────────────────────────
 
 class TestSchemaVersionTable:
@@ -74,8 +83,8 @@ class TestMigrationDiscovery:
         """4. 空数据库上所有迁移都是 pending。"""
         runner = make_runner(tmp_db, migrations_dir)
         pending = runner.get_pending_migrations()
-        assert len(pending) == 22
-        assert [m.version for m in pending] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+        assert len(pending) == len(expected_versions(migrations_dir))
+        assert [m.version for m in pending] == expected_versions(migrations_dir)
 
 
 class TestMigrationExecution:
@@ -84,7 +93,7 @@ class TestMigrationExecution:
         """5. run_all 创建所有表。"""
         runner = make_runner(tmp_db, migrations_dir)
         applied = runner.run_all()
-        assert len(applied) == 22
+        assert len(applied) == len(expected_versions(migrations_dir))
 
         conn = sqlite3.connect(tmp_db)
         tables = conn.execute(
@@ -117,13 +126,13 @@ class TestMigrationExecution:
         ).fetchall()
         conn.close()
 
-        assert [r[0] for r in rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+        assert [r[0] for r in rows] == expected_versions(migrations_dir)
 
     def test_run_all_idempotent(self, tmp_db, migrations_dir):
         """7. 二次 run_all 不重复执行迁移。"""
         runner = make_runner(tmp_db, migrations_dir)
         first = runner.run_all()
-        assert len(first) == 22
+        assert len(first) == len(expected_versions(migrations_dir))
 
         second = runner.run_all()
         assert len(second) == 0  # 无新迁移
@@ -290,9 +299,9 @@ class TestCronSchemaSelfHealCollision:
         with caplog.at_level(logging.WARNING, logger="shepherd.migration_runner"):
             applied = runner.run_all()
 
-        # 账本语义不削弱：已应用的仍记、未应用的仍补（22 条一个不少）
-        assert [m.version for m in applied] == list(range(1, 23))
-        assert runner.get_applied_versions() == set(range(1, 23))
+        # 账本语义不削弱：已应用的仍记、未应用的仍补（一条不少）
+        assert [m.version for m in applied] == expected_versions(migrations_dir)
+        assert runner.get_applied_versions() == set(expected_versions(migrations_dir))
         self._assert_columns_complete(tmp_db)
 
         # 「跳过」这件事必须可见 —— 不许静默
@@ -305,7 +314,7 @@ class TestCronSchemaSelfHealCollision:
         """16. 先跑迁移 → 后自愈补列：同样不得抛（自愈本身幂等）。"""
         monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", tmp_db)
         runner = make_runner(tmp_db, migrations_dir)
-        assert len(runner.run_all()) == 22
+        assert len(runner.run_all()) == len(expected_versions(migrations_dir))
 
         self._ensure_cron_schema()  # 不得抛 duplicate column
         self._ensure_cron_schema()  # 重复自愈也幂等
@@ -316,7 +325,7 @@ class TestCronSchemaSelfHealCollision:
         monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", tmp_db)
         self._ensure_cron_schema()
         runner = make_runner(tmp_db, migrations_dir)
-        assert len(runner.run_all()) == 22
+        assert len(runner.run_all()) == len(expected_versions(migrations_dir))
         assert runner.run_all() == []
         self._assert_columns_complete(tmp_db)
 
