@@ -22,6 +22,9 @@ CREATE INDEX IF NOT EXISTS idx_sessions_scope
     ON sessions(profile_id, user_id, chat_id, updated_at);
 
 -- === 2. session_bindings：联合主键 = 智能体 + 身份 ===
+-- ⚠️ 下一代结构见 028：主键再补 chat_type（(profile_id, user_id, chat_type)）——
+--    这一版建的表在 028 里会被重建。保留本段只为「按版本顺序重放迁移」可复现。
+-- ⚠️ Superseded by 028: the primary key gains chat_type there. Kept for replay.
 -- 新鲜安装建的就是新结构。**老库的换表由 gateway 自愈路径完成**
 -- （``SessionManager._ensure_binding_table``）—— 它必须记「作废了多少条」的日志，
 -- 而 SQL 迁移没有日志出口。老表（user_id PRIMARY KEY）无法 ALTER 主键，只能重建。

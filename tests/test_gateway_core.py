@@ -636,6 +636,121 @@ class TestGatewayCore:
         assert "Agent error" in results[0]["response"]
 
 
+class TestPipelineSessionScope:
+    """管线级会话作用域（卡片 会话作用域改造（二））· Session scope at the pipeline level.
+
+    判据：**先路由，再建会话**。
+    - 一条消息路由给 N 个智能体 ⇒ N 段**独立**会话（各自的 ``load_messages`` 互不可见）
+    - 路由没有结果（就绪通知 / 系统消息）⇒ **不建任何会话**（不再每次启动留空壳）
+    """
+
+    class _FixedRouter:
+        """最小路由替身：按给定清单返回（模拟群聊多智能体 / 无匹配）。"""
+
+        def __init__(self, profiles):
+            self._profiles = list(profiles)
+
+        async def route(self, msg):
+            return list(self._profiles)
+
+    def _core(self, adapter, profiles, sm):
+        async def fake_agent(user_message, config, **kwargs):
+            return f"回复[{config.get('profile_tag', '')}] {user_message}"
+
+        def fake_config_loader(profile_id):
+            return {
+                "model": {"default": "test"},
+                "profile_tag": profile_id,
+            }
+
+        return GatewayCore(
+            adapter=adapter,
+            router=self._FixedRouter(profiles),
+            delivery=DeliveryEngine(),
+            session_manager=sm,
+            context_assembler=ContextAssembler(),
+            agent_fn=fake_agent,
+            profile_config_loader=fake_config_loader,
+        )
+
+    def _sm(self, tmp_path):
+        db = str(tmp_path / "runtime.db")
+        sm = SessionManager(db_path=db, ttl=999999)
+        sm.ensure_schema()
+        return sm, db
+
+    @pytest.mark.asyncio
+    async def test_one_message_two_profiles_gets_two_sessions(
+        self, full_mock_adapter, tmp_path
+    ):
+        """验收 #1：一条消息 → 两个 profile → 两段互不可见的会话。"""
+        sm, db = self._sm(tmp_path)
+        core = self._core(full_mock_adapter, ["agent-a", "agent-b"], sm)
+
+        results = await core.process({})
+
+        assert [r["profile"] for r in results] == ["agent-a", "agent-b"]
+        sids = {r["profile"]: r["session_id"] for r in results}
+        assert sids["agent-a"] != sids["agent-b"], "两个智能体共用了一段会话（串号）"
+
+        # 每段会话自带自己的 user + assistant，且读不到对方的内容
+        for pid, sid in sids.items():
+            contents = [m["content"] for m in sm.load_messages(sid)]
+            assert len(contents) == 2, contents
+            assert contents[0] == "hello"
+            assert f"回复[{pid}]" in contents[1]
+            for other_pid, other_sid in sids.items():
+                if other_pid == pid:
+                    continue
+                other = [m["content"] for m in sm.load_messages(other_sid)]
+                assert contents[1] not in other
+
+        # 两端都真的落了 profile 维度（不是内存里的假象）
+        conn = sqlite3.connect(db)
+        rows = dict(conn.execute("SELECT id, profile_id FROM sessions"))
+        empty = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE profile_id = ''"
+        ).fetchone()[0]
+        conn.close()
+        assert rows == {sids["agent-a"]: "agent-a", sids["agent-b"]: "agent-b"}
+        assert empty == 0, "路由前的空 profile 空壳又出现了"
+
+    @pytest.mark.asyncio
+    async def test_no_profile_inbound_creates_no_session(
+        self, full_mock_adapter, tmp_path
+    ):
+        """验收 #3：无 profile 的入站（就绪通知 / 系统消息）→ sessions 行数不增加。"""
+        sm, db = self._sm(tmp_path)
+        core = self._core(full_mock_adapter, [], sm)
+
+        results = await core.process({})
+
+        assert results == []
+        conn = sqlite3.connect(db)
+        total = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        conn.close()
+        assert total == 0, "路由无结果的入站仍然建了会话（每次启动多一条空壳）"
+
+    @pytest.mark.asyncio
+    async def test_empty_profile_count_does_not_grow_across_inbounds(
+        self, full_mock_adapter, tmp_path
+    ):
+        """验收 #4：连续入站（有路由 / 无路由混合）后 ``profile_id=''`` 仍为 0。"""
+        sm, db = self._sm(tmp_path)
+        await self._core(full_mock_adapter, ["agent-a"], sm).process({})
+        await self._core(full_mock_adapter, [], sm).process({})
+        await self._core(full_mock_adapter, ["agent-a"], sm).process({})
+
+        conn = sqlite3.connect(db)
+        empty = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE profile_id = ''"
+        ).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        conn.close()
+        assert empty == 0
+        assert total == 1, "同一 profile 的连续入站应复用一段会话"
+
+
 class TestUnknownToolDoesNotFailGateway:
     """事故复现（2026-09-13）：模型幻觉出工具名 `sandbox` → 用户收到
     ``(Agent error: 'sandbox')``。

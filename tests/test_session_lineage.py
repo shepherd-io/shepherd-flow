@@ -616,19 +616,27 @@ class TestSessionScope:
         sm.save_message(s_dm, "user", "私聊里的话")
         assert sm.load_messages(s_group) == []
 
-    def test_identity_binding_still_merges_chats_within_profile(self, tmp_path):
-        """现状（已知限制，已提请裁定）：粘性绑定按 (profile, user) 命中，不看 chat。
+    def test_identity_binding_merges_within_chat_type_only(self, tmp_path):
+        """粘性绑定 = 智能体 + 身份 + **语境**：同语境跨通道合并，跨语境不合并。
 
-        身份粘性 = 「同一个人在飞书 / 网页说的是同一段对话」的既有契约（另有
-        ``test_identity_sticky_across_channels_within_ttl`` 盯着它）。它与验收 #2
-        「不同 chat 不串」在**同一段对话是否等于同一个人**这一点上冲突：群 / 私聊
-        混用时，私聊会话会被群消息续上。要按 chat 分家就得把 chat 放进绑定主键，
-        那是产品取舍，不在本卡擅自改判（卡片范围 #3 明确要求 (profile_id, user_id)）。
+        绑定的目的只有一条 —— **跨通道**连续（飞书 ↔ 网页 ↔ 桌面），不是跨
+        **语境**连续。私聊和群聊是不同受众：把群聊上下文粘进一对一私聊是隐私
+        问题，比丢粘性严重得多 ⇒ ``chat_type`` 进绑定主键（会话作用域改造（二） 裁定）。
         """
         sm, _ = self._sm(tmp_path)
         u = "uid-1"
-        s_dm = sm.get_or_create(u, "oc_dm", "dm", "agent-a")
-        assert sm.get_or_create(u, "oc_group", "group", "agent-a") == s_dm
+        # ① 同 chat_type（dm）跨通道：飞书 DM 与网页 DM 共用同一段会话
+        s_feishu_dm = sm.get_or_create(u, "oc_feishu_dm", "dm", "agent-a")
+        assert sm.get_or_create(u, "web_dm", "dm", "agent-a") == s_feishu_dm
+        # ② 跨 chat_type（dm ↔ group）：各自独立会话，谁也不能续上谁
+        s_group = sm.get_or_create(u, "oc_group", "group", "agent-a")
+        assert s_group != s_feishu_dm, "群聊复用了私聊会话（群内容会被粘进一对一对话）"
+        assert sm.get_or_create(u, "oc_feishu_dm", "dm", "agent-a") == s_feishu_dm
+        assert sm.get_or_create(u, "oc_group", "group", "agent-a") == s_group
+        # ③ 内容不串：群消息在私聊会话里读不到（反之亦然）
+        sm.save_message(s_group, "user", "群里说的话")
+        assert [m["content"] for m in sm.load_messages(s_feishu_dm)] == []
+        assert [m["content"] for m in sm.load_messages(s_group)] == ["群里说的话"]
 
     def test_empty_profile_never_reuses(self, tmp_path):
         """③ 空 profile（路由前）：不复用任何旧会话，必定新建。"""
@@ -674,7 +682,8 @@ class TestSessionScope:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(session_bindings)")}
         left = conn.execute("SELECT COUNT(*) FROM session_bindings").fetchone()[0]
         conn.close()
-        assert "profile_id" in cols, "老表没有换成 (profile_id, user_id) 主键"
+        assert "profile_id" in cols, "老表没有换成 (profile_id, user_id, chat_type) 主键"
+        assert "chat_type" in cols, "老表没有补语境维度（群/私聊会被粘到一起）"
         assert left == 0, "存量绑定没有被作废"
 
         # 换表之后：同一 profile 正常重建绑定

@@ -3,10 +3,10 @@
 Ties together all gateway modules:
   ① Authenticate   (PlatformAdapter.verify_request)
   ② Extract        (message + user parsing)
-  ③ Session        (30-min TTL session reuse)
-  ④ Route          (shared / standalone dual mode)
+  ③ Route          (shared / standalone dual mode — **before** any session)
+  ④ Session        (per routed profile: TTL reuse, key = profile × user × chat)
   ⑤ Agent          (LLM reasoning via agent_loop/ContextBuilder)
-  ⑥ Deliver        (DeliveryEngine with retry)
+  ⑥ Deliver        (DeliveryEngine with retry + per-session finalize)
 
 Design: docs/design/gateway.md
 Design: docs/design/message-reliability.md
@@ -551,42 +551,56 @@ class SessionManager:
         """热缓存键：智能体 + 身份 + 对话（三维缺一不可，缺就是串号）。"""
         return f"{profile_id}:{user_id}:{chat_id}"
 
-    #: session_bindings 现行结构：联合主键 = 智能体 + 身份
+    #: session_bindings 现行结构：联合主键 = 智能体 + 身份 + **语境**
+    #:
+    #: ⚠️ 2026-11-25（会话作用域改造（二））起键里**带 chat_type**：绑定的目的是**跨通道**
+    #:    连续（飞书 ↔ 网页 ↔ 桌面），不是跨**语境**连续。私聊和群聊是不同受众
+    #:    —— 把群里的话题粘进一对一私聊是**隐私问题**，比丢粘性严重得多。
+    #:    ``chat_type`` 恰好是「跨通道稳定、跨语境不同」的那一维；``chat_id``
+    #:    不能进主键（同一个人的飞书 DM 和网页会话 chat_id 不同，进主键就
+    #:    杀掉跨通道连续性）。
     _BINDINGS_DDL = """CREATE TABLE IF NOT EXISTS session_bindings (
                     profile_id TEXT NOT NULL DEFAULT '',
                     user_id TEXT NOT NULL,
+                    chat_type TEXT NOT NULL DEFAULT 'dm',
                     session_id TEXT NOT NULL,
                     updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-                    PRIMARY KEY (profile_id, user_id)
+                    PRIMARY KEY (profile_id, user_id, chat_type)
                 )"""
 
     def _ensure_binding_table(self) -> None:
-        """幂等建表 / 换表：``session_bindings`` 主键由 ``user_id`` 改为 ``(profile_id, user_id)``。
+        """幂等建表 / 换表：``session_bindings`` 主键 = ``(profile_id, user_id, chat_type)``。
 
-        SQLite 改不了主键 ⇒ 老表重建。存量行**一律作废**：写它们的时候没有智能体
-        维度，归属哪个 profile 无从判断，回填默认 profile 等于把「串号」固化成
-        「合法的串号」。作废条数写日志（运维需要知道丢了多少条）。
+        SQLite 改不了主键 ⇒ 老表重建。存量行**一律作废**：旧结构里没有智能体
+        维度（更没有语境维度），归属哪个 profile / 哪个语境无从判断，回填默认值
+        等于把「串号」固化成「合法的串号」。作废条数写日志（运维需要知道丢了多少条）。
         """
         if not self.db_path:
             return
         with self._db_connect() as conn:
             has_sessions = self._ensure_session_scope_columns(conn)
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(session_bindings)")]
+            # 两代旧结构都要换：只有 user_id（首代）/ 有 profile 但无 chat_type（二代）
+            needs_rebuild = bool(cols) and (
+                "profile_id" not in cols or "chat_type" not in cols
+            )
             if not cols:
                 conn.execute(self._BINDINGS_DDL)
-            elif "profile_id" not in cols:
+            elif needs_rebuild:
                 dropped = conn.execute(
                     "SELECT COUNT(*) AS n FROM session_bindings"
                 ).fetchone()["n"]
                 conn.execute("DROP TABLE session_bindings")
                 conn.execute(self._BINDINGS_DDL)
                 logger.warning(
-                    "SessionManager: session_bindings 换主键为 (profile_id, user_id) —— "
-                    "作废存量绑定 %d 条（旧行没有智能体维度，无法归属，不回填）",
+                    "SessionManager: session_bindings 换主键为 "
+                    "(profile_id, user_id, chat_type) —— 作废存量绑定 %d 条"
+                    "（旧行缺智能体/语境维度，无法归属，不回填）",
                     dropped,
                 )
-            # 空 profile + 0 消息 + 未封存 = 启动路径「先建会话 → 路由 → 回填」
-            # 没回填成功留下的空壳（每次启动一行）。删掉不损失任何内容；
+            # 空 profile + 0 消息 + 未封存 = 旧版本启动路径「先建会话 → 路由 →
+            # 回填」没回填成功留下的空壳（每次启动一行）。路由前移后新代码不再
+            # 产生这种行；这里清的是历史残留。删掉不损失任何内容；
             # 有消息的空 profile 会话保留（路由失败但消息已存，需要人看）。
             if has_sessions:
                 cur = conn.execute(
@@ -621,58 +635,78 @@ class SessionManager:
         )
         return True
 
-    def bound_session(self, user_id: str, profile_id: str = "") -> str:
+    def bound_session(
+        self, user_id: str, profile_id: str = "", chat_type: str = ""
+    ) -> str:
         """该身份当前粘住的会话 id（没有 → 空串）。只读查询。
 
         ``profile_id`` 为空 = 「不限智能体，取最近更新的那条」（网页聊天历史只按
-        身份查，不知道 profile）。空 profile 的绑定行是路由前的临时账，**不算答案**
-        —— 否则网页会把「还没路由成功的空壳会话」当成这个人的对话。
+        身份查，不知道 profile）。空 profile 的绑定行**读不回来**（本查询与
+        :meth:`_bound_session` 都要求 profile 非空）；网关的路由前路径也不再
+        建会话、不写这种行。
+
+        ``chat_type`` 为空 = 「不限语境，取最近更新的那条」；给定时按语境取
+        （同一个人的私聊 / 群聊各有一段绑定，互不覆盖）。
         """
         if profile_id:
-            return self._bound_session(profile_id, user_id) or ""
+            return self._bound_session(profile_id, user_id, chat_type) or ""
         if not self.db_path:
             return ""
+        sql = (
+            "SELECT session_id FROM session_bindings "
+            "WHERE user_id = ? AND profile_id <> ''"
+        )
+        params: list[Any] = [user_id]
+        if chat_type:
+            sql += " AND chat_type = ?"
+            params.append(chat_type)
+        sql += " ORDER BY updated_at DESC LIMIT 1"
         with self._db_connect() as conn:
-            row = conn.execute(
-                "SELECT session_id FROM session_bindings "
-                "WHERE user_id = ? AND profile_id <> '' "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (user_id,),
-            ).fetchone()
+            row = conn.execute(sql, tuple(params)).fetchone()
         return row["session_id"] if row else ""
 
-    def _bound_session(self, profile_id: str, user_id: str) -> Optional[str]:
-        """``(profile_id, user_id)`` 的粘性会话。**空 profile 一律不命中**。
+    def _bound_session(
+        self, profile_id: str, user_id: str, chat_type: str
+    ) -> Optional[str]:
+        """``(profile_id, user_id, chat_type)`` 的粘性会话。**空 profile 一律不命中**。
 
         空 profile 的入站发生在路由之前：它只知道「谁」，不知道「哪个智能体」。
         允许它命中就是「谁先建谁占坑」—— 新智能体会读到默认智能体的会话。
+        ``chat_type`` 缺省空串只用于「不限语境」的只读查询（见 :meth:`bound_session`）。
         """
         if not self.db_path or not profile_id:
             return None
+        sql = (
+            "SELECT session_id FROM session_bindings "
+            "WHERE profile_id = ? AND user_id = ?"
+        )
+        params: list[Any] = [profile_id, user_id]
+        if chat_type:
+            sql += " AND chat_type = ?"
+            params.append(chat_type)
         with self._db_connect() as conn:
-            row = conn.execute(
-                "SELECT session_id FROM session_bindings "
-                "WHERE profile_id = ? AND user_id = ?",
-                (profile_id, user_id),
-            ).fetchone()
+            row = conn.execute(sql, tuple(params)).fetchone()
         return row["session_id"] if row else None
 
-    def _bind_session(self, profile_id: str, user_id: str, session_id: str) -> None:
-        """写粘性绑定。
+    def _bind_session(
+        self, profile_id: str, user_id: str, session_id: str, chat_type: str = "dm"
+    ) -> None:
+        """写粘性绑定（智能体 + 身份 + 语境）。
 
-        空 profile 的行**照写**（``profile_id=''``）：它永远读不回来（``_bound_session``
-        拒空 profile），但存量账本「session_bindings 只写 uid」的核对口径要保住 ——
-        路由前不写会让这条账突然断掉，看起来像「新写入消失了」。
+        ``chat_type`` 缺省 ``'dm'`` 只为兼容不传语境的调用方（网关内所有调用点
+        都显式传 ``msg.chat_type``）。空 profile 的行照写但永远读不回来 ——
+        网关正常路径（路由前移后）不会再产生这种行。
         """
         if not self.db_path:
             return
         with self._db_connect() as conn:
             conn.execute(
-                "INSERT INTO session_bindings(profile_id, user_id, session_id, updated_at) "
-                "VALUES (?,?,?,datetime('now','localtime')) "
-                "ON CONFLICT(profile_id, user_id) DO UPDATE SET "
+                "INSERT INTO session_bindings"
+                "(profile_id, user_id, chat_type, session_id, updated_at) "
+                "VALUES (?,?,?,?,datetime('now','localtime')) "
+                "ON CONFLICT(profile_id, user_id, chat_type) DO UPDATE SET "
                 "session_id=excluded.session_id, updated_at=excluded.updated_at",
-                (profile_id, user_id, session_id),
+                (profile_id, user_id, chat_type or "dm", session_id),
             )
 
     def _unbind_session(self, user_id: str, session_id: str) -> None:
@@ -969,6 +1003,8 @@ class SessionManager:
             A session id string (UUID).
         """
         profile_id = (profile_id or "").strip()
+        # 语境维度是绑定主键的一部分 ⇒ 空值归一成 'dm'（不留 '' 与 'dm' 两个键）。
+        chat_type = (chat_type or "dm").strip() or "dm"
         # 三维键：哪个智能体 + 谁 + 哪个对话。缺一维就不是「同一段对话」。
         key = self._cache_key(profile_id, user_id, chat_id)
         now = time.time()
@@ -997,7 +1033,7 @@ class SessionManager:
             bound = ""
             bound_key = user_id
             for read_key in read_keys:
-                bound = self._bound_session(profile_id, read_key)
+                bound = self._bound_session(profile_id, read_key, chat_type)
                 if bound:
                     bound_key = read_key
                     break
@@ -1024,7 +1060,7 @@ class SessionManager:
                     record.message_count += 1
                     if bound_key != user_id:
                         # 旧键命中的历史会话 ⇒ 补一条 uid 绑定（**只写 uid**）
-                        self._bind_session(profile_id, user_id, bound)
+                        self._bind_session(profile_id, user_id, bound, chat_type)
                     return bound
                 if row:
                     # TTL 已过 → 封存（解绑 + 分身收尾），不 return：下方流程开新会话。
@@ -1078,7 +1114,7 @@ class SessionManager:
                     last_active=now,
                     root_session_id=row["root_session_id"] if row and row["root_session_id"] else session_id,
                 )
-                self._bind_session(profile_id, user_id, session_id)
+                self._bind_session(profile_id, user_id, session_id, chat_type)
                 return session_id
             # No recoverable session — seal any stale unsealed sessions for
             # this **(profile, user, chat)** so they don't linger forever (and
@@ -1132,7 +1168,7 @@ class SessionManager:
                 session_id, user_id, chat_id, chat_type, profile_id,
                 root_session_id=root_id, parent_session_id=parent_id,
             )
-            self._bind_session(profile_id, user_id, session_id)
+            self._bind_session(profile_id, user_id, session_id, chat_type)
 
         return session_id
 
@@ -1427,7 +1463,11 @@ class SessionManager:
         return None
 
     def update_session_profile(self, session_id: str, profile_id: str) -> None:
-        """Update the profile_id on an existing session row."""
+        """Update the profile_id on an existing session row.
+
+        ⚠️ 管线**不再依赖它**：路由已前移到建会话之前（会话创建时就带 profile）。
+        保留给数据修复（历史行 / 早期空壳）与需要人为改归属的测试场景。
+        """
         if not self.db_path:
             return
         with self._db_connect() as conn:
@@ -2025,10 +2065,10 @@ class GatewayCore:
 
         ① Authenticate  — verify_request (signature validation)
         ② Extract       — message + user parsing
-        ③ Session       — get_or_create (TTL reuse)
-        ④ Route          — dual-mode agent routing
-        ⑤ Agent          — LLM reasoning per profile
-        ⑥ Deliver        — send response with retry
+        ③ Route         — dual-mode agent routing（**在建会话之前**：归属只有路由知道）
+        ④ Session       — get_or_create per profile (TTL reuse; key = profile×user×chat)
+        ⑤ Agent         — LLM reasoning per profile
+        ⑥ Deliver       — send response with retry + per-session finalize
 
     Args:
         adapter: The platform adapter to use for this message.
@@ -2710,7 +2750,10 @@ class GatewayCore:
         steer_provider: Any = None,
         interrupt_provider: Any = None,
     ) -> list[dict[str, Any]]:
-        """Session → route → agent → gate/review side effects for one message.
+        """Route → per-session agent → gate/review side effects for one message.
+
+        🔴 顺序是「**先路由，再建会话**」：归属（哪个智能体）只有路由回答得了。
+        一条入站路由给 N 个智能体 ⇒ N 段独立会话；路由无结果 ⇒ 一段都不建。
 
         Separated from ``process()`` so the processing-status hooks can be
         wrapped in try/finally exactly once per inbound message.
@@ -2719,10 +2762,10 @@ class GatewayCore:
         agent 层（steering + 中断）；不传时全链路与改动前逐字一致。
         """
         results: list[dict[str, Any]] = []
-        # 本次入站真正**交付过**的唤醒（docs/design/story-authority.md §八）：结论④「是否需经验归档」
-        # 要等记忆闸门跑完才判得出来，那时要按现场 id 反查回注记录再补写 ⇒ 先收集。
-        # （定义在 try 之外，闸门在那之后才跑。）
-        delivered_awakenings: list[Any] = []
+        # 唤醒（具现）按**段**收集：一条入站 N 段会话，每段的唤醒归本段收尾
+        # （docs/design/story-authority.md §八 结论④「是否需经验归档」要按现场 id
+        #  反查回注记录，不能把 A 段的现场算进 B 段的账）。见循环里的
+        # ``delivered_awakenings=[awakening]``。
 
         # 🔴 回合边界 · 投递归属 ──────────────────────────
         # 「本回合有没有收尾写者」是**回合级**的事实：写者只有牧笛回合的回合边界
@@ -2744,36 +2787,26 @@ class GatewayCore:
         # 🔵 收到消息
         self.reporter.message_received(msg.content or "(empty)")
 
-        # ── ③ Session ───────────────────────────────
-        # 键 = uid + chat_id（设计 §三.3：会话 / 记忆 / 回执一律写 uid）；
-        # ``identity_aliases`` = 双读期旧键（如飞书 open_id），**只用于读**历史会话。
-        session_id = self.session_manager.get_or_create(
-            user_id=user.user_id,
-            chat_id=msg.chat_id,
-            chat_type=msg.chat_type,
-            profile_id="",  # filled after routing
-            legacy_user_ids=tuple(getattr(msg, "identity_aliases", ()) or ()),
-        )
+        # ── ③ Route（**先路由，再建会话**）─────────────────────────────
+        # 归属 = 「哪个智能体」，这只有路由回答得了。旧形态「先建会话 → 路由 →
+        # 回填 profile」留下两个病：
+        #   ① 路由没有结果（就绪通知 / 系统消息）⇒ 每次启动多一条 profile='' 的空壳；
+        #   ② 一条消息路由给 N 个智能体 ⇒ N 个 profile 共用同一个会话 id ——
+        #      各自的回复写进同一段对话（``load_messages`` 互相可见）＝ 串号。
+        # ⇒ 路由在前；会话按 profile **各建一段**（一条入站 ⇒ N 段独立会话）。
+        profiles = await self.router.route(msg)
+        if not profiles:
+            logger.debug("GatewayCore: no profile matched for message %s", msg.message_id)
+            return results
 
-        # ── ④ Route ─────────────────────────────────
+        sealed_any = False
+        current_session_id = ""
         try:
-            profiles = await self.router.route(msg)
-            if not profiles:
-                logger.debug("GatewayCore: no profile matched for message %s", msg.message_id)
-                return results
-
-            # Backfill profile_id on session after routing
-            if profiles:
-                self.session_manager.update_session_profile(session_id, profiles[0])
-
-            # 🔄 路由到（单 profile 部署时不需要通知）
-            # self.reporter.routing_to(", ".join(profiles))
-
-            # ── ⑤ Agent (per profile) ───────────────────
             for profile_id in profiles:
                 # ── ⓪ 兜底闸：跨会话风暴熔断（P0 · 设计 §L2.5）─────────────
                 # 熔断期间**停止处理这一对的消息**：不发号、不进模型、不回复。
-                # 位置在唤醒之前 —— 「发号再拦」等于拦了但资源已经花掉。
+                # 位置在唤醒之前 —— 「发号再拦」等于拦了但资源已经花掉；也放在
+                # **建会话之前**：被熔断的入站不该在库里留下会话痕迹。
                 storm = self._storm_gate(msg, profile_id)
                 if storm is not None and not storm.allowed:
                     logger.warning(
@@ -2782,6 +2815,21 @@ class GatewayCore:
                         storm.pair_key,
                     )
                     continue
+
+                # ── ③ Session（本 profile 的独立会话）──────────────────
+                # 键 = 智能体 + uid + chat_id（设计 §三.3：会话 / 记忆 / 回执一律写 uid）；
+                # ``identity_aliases`` = 双读期旧键（如飞书 open_id），**只用于读**历史会话。
+                session_id = self.session_manager.get_or_create(
+                    user_id=user.user_id,
+                    chat_id=msg.chat_id,
+                    chat_type=msg.chat_type,
+                    profile_id=profile_id,  # 路由已定 ⇒ 直接建成「本智能体的」会话
+                    legacy_user_ids=tuple(getattr(msg, "identity_aliases", ()) or ()),
+                )
+                current_session_id = session_id
+
+                # 🔄 路由到（单 profile 部署时不需要通知）
+                # self.reporter.routing_to(", ".join(profiles))
 
                 # ── ① 产生：系统调度入站 → 唤醒一个一次性具现（人类通道不唤醒）──
                 # Creation path: a system-scheduled inbound wakes a one-shot incarnation.
@@ -2818,20 +2866,72 @@ class GatewayCore:
                         note="" if processed else "gateway processing failed",
                         summary=deliverable,
                     )
-                    if awakening is not None:
-                        delivered_awakenings.append(awakening)
                 results.append(result)
+
+                # ── ⑥ 收尾（**本段**会话）：落库 → 封存 → 刻印 → 审查 ────
+                # 一条入站 N 段会话 ⇒ 收尾也必须 N 次，各自带自己的 session_id。
+                if await self._finalize_profile_session(
+                    msg, user, session_id, profile_id, result,
+                    delivered_awakenings=(
+                        [awakening] if awakening is not None else []
+                    ),
+                ):
+                    sealed_any = True
         except Exception:
-            # 崩溃兜底：处理异常时补存 user 消息，避免消息丢失
-            try:
-                self.session_manager.save_message(
-                    session_id, "user", msg.content or "(empty)", origin=msg.platform
-                )
-            except Exception:
-                pass
+            # 崩溃兜底：补存 user 消息到**当前**会话，避免消息丢失
+            if current_session_id:
+                try:
+                    self.session_manager.save_message(
+                        current_session_id, "user", msg.content or "(empty)",
+                        origin=msg.platform,
+                    )
+                except Exception:
+                    pass
             raise
 
-        # Save user message to DB（延后到所有 profile 处理结束后，确保 load 历史时当前消息未落库）
+        # ── 容量：封存后按**用户**口径检查（一个入站只跑一次，不按 profile 重复）──
+        if sealed_any and self._capacity_manager:
+            try:
+                archived = await self._capacity_manager.check_and_evict(
+                    user_id=user.user_id,
+                )
+                if archived:
+                    logger.info(
+                        "CapacityManager: archived %d memories for %s",
+                        archived, user.user_id,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "CapacityManager.check_and_evict failed for %s: %s",
+                    user.user_id, exc,
+                )
+
+        return results
+
+    async def _finalize_profile_session(
+        self,
+        msg: InboundMessage,
+        user: PlatformUser,
+        session_id: str,
+        profile_id: str,
+        result: Any,
+        *,
+        delivered_awakenings: list[Any],
+    ) -> bool:
+        """一段（智能体 × 会话）的收尾 · Finalize ONE per-agent session.
+
+        「一条消息 ⇒ N 段会话」把原来的「一次收尾」拆成每段一次：落库、封存、
+        刻印、审查都必须跟着**本段**的 ``session_id`` 走 —— 共用一次收尾等于把
+        A 的回复写进 B 的会话。
+
+        Args:
+            result: 本段 ``_process_for_profile`` 的返回值（assistant 回复在里面）。
+            delivered_awakenings: 本段交付过的唤醒（结论④补判按现场 id 反查）。
+
+        Returns:
+            本段是否在本次收尾被封存（容量检查据此触发，一个入站只跑一次）。
+        """
+        # Save user message to DB（延后到本段处理结束后，确保 load 历史时当前消息未落库）
         self.session_manager.save_message(
             session_id, "user", msg.content or "(empty)", origin=msg.platform
         )
@@ -2839,13 +2939,12 @@ class GatewayCore:
         # Save assistant response and trigger Gate on session end
         sealed = self.session_manager.maybe_end(session_id)
 
-        for r in results:
-            if r.get("response"):
-                # Save assistant response to DB
-                self.session_manager.save_message(
-                    session_id, "assistant", r["response"], origin=msg.platform
-                )
-                self.reporter.response_ready(chars=len(r["response"]))
+        if isinstance(result, dict) and result.get("response"):
+            # Save assistant response to DB
+            self.session_manager.save_message(
+                session_id, "assistant", result["response"], origin=msg.platform
+            )
+            self.reporter.response_ready(chars=len(result["response"]))
 
         # ── Gate: extract memories after each response ────
         # 回执的**回落落点**（docs/design/gateway.md §8.2）：记忆闸门 / 审查回执在跨平台入站时
@@ -3005,7 +3104,7 @@ class GatewayCore:
         # （docs/design/learning-loop.md §6.3「与网关解耦」）。
         # 缺省（未配 / 读不到 / 自查失败）一律 False ⇒ 既有路径逐字不变。
         if self._imprint_handed_over(
-            feedback_profile_id, fallback=(profiles[0] if profiles else "")
+            feedback_profile_id, fallback=feedback_profile_id
         ):
             # ⚠️ print 级而不是 ``logger.*``：本仓网关不调 ``logging.basicConfig``，
             # 只靠 logger 的痕迹在生产（journald）看不见。「谁没跑」必须看得见。
@@ -3083,23 +3182,9 @@ class GatewayCore:
                 what="review-agent feedback", kind=KIND_TOOL_PROGRESS,
             )
 
-        if sealed and self._capacity_manager:
-            try:
-                archived = await self._capacity_manager.check_and_evict(
-                    user_id=user.user_id,
-                )
-                if archived:
-                    logger.info(
-                        "CapacityManager: archived %d memories for %s",
-                        archived, user.user_id,
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "CapacityManager.check_and_evict failed for %s: %s",
-                    user.user_id, exc,
-                )
-
-        return results
+        # 容量检查**不在这里**：封存是每段会话的事实，而额度是**用户级**的 ——
+        # 由一个入站触发 N 次检查等于重复归档同一个人。调用方按 sealed 汇总后跑一次。
+        return sealed
 
     async def _process_for_profile(
         self,
@@ -3650,12 +3735,12 @@ class GatewayCore:
 
         四条纪律：
         1. 读配置走**网关自己的** loader（不新辟配置入口）；
-        2. **profile 必须先落到一个非空值**：会话行的 ``profile_id`` 在**首条消息**
-           时可能还没回填（``update_session_profile`` 是对既有行的 UPDATE，行还没
-           落库就是空转）⇒ 用本轮**实际路由到的** profile 兜底。拿不到落到空串时
-           自查恒为 ``False`` —— 那就是**最危险**的形态：网关照旧跑刻印，与独立
-           执行体并行，而现场一声不响（卡片要求「同一职责没有并行运行」正是要堵死
-           这条）。故不靠 ``$SHEPHERD_PROFILE`` 的环境兜底当唯一退路。
+        2. **profile 必须先落到一个非空值**：路由已前移到建会话之前（会话行创建时
+           就带 profile），正常路径取得到；仍保留「本轮实际路由到的 profile」兜底
+           —— 数据修复 / 历史行（早期版本的 `profile_id=''` 空壳）仍可能取不到。
+           拿不到落到空串时自查恒为 ``False`` —— 那就是**最危险**的形态：网关照旧
+           跑刻印，与独立执行体并行，而现场一声不响（卡片要求「同一职责没有并行
+           运行」正是要堵死这条）。故不靠 ``$SHEPHERD_PROFILE`` 的环境兜底当唯一退路。
         3. 缺省 / 读不到 / 未知执行体 / 自查异常 ⇒ ``False``（宁可不接管，
            绝不因为一个自查把既有路径改掉）；
         4. 开关是**部署级**的（``deployment.execution_bodies.imprint.enabled``），
