@@ -1,0 +1,331 @@
+"""批 3 验收测试的「最小真实世界」：真 schema + 真凭据 + 真 app。
+
+原则：**不手抄 DDL**。表结构来自两处真源 —— 仓储内 ``flow_db.ensure_schema()``
+（存量表）与版本化迁移 023/024/025（合同表、凭据表、迁移账本）。手抄一份
+schema 只会让测试与生产在两个方向同时漂移。
+
+隔离：每个 ``World`` 在 ``tmp_path`` 下自建 ``flow.db`` / ``api_audit.db``，
+绝不碰 ``$SHEPHERD_HOME`` 的真实库（tests/conftest.py 已把 ``HOME`` 摘到临时目录，
+这里再加一层「显式路径」保证）。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import sqlite3
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import _flow_foundation_db as foundation  # tests/ 在 sys.path（pytest rootdir 约定）
+
+from shepherd.api.app import ApiApp, Config, Response
+from shepherd.flow import credentials, pagination
+from shepherd.migration_runner import MigrationRunner
+
+#: 测试受众：铸凭据与验凭据都用它（精确相等比较，故必须是一处常量）。
+AUDIENCE = "shepherd-kernel-api-test"
+#: 游标签名密钥：显式注入 ⇒ 不依赖进程内临时密钥（重启后可解）。
+CURSOR_SECRET = "batch3-test-cursor-hmac-key"
+
+TS0 = "2026-11-25 10:00:00"
+
+
+class World:
+    """一个临时 flow.db + 一个 app + 若干主体/项目/Story。"""
+
+    def __init__(self, root: str | Path) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.db_path = str(self.root / "flow.db")
+        self.audit_path = str(self.root / "api_audit.db")
+
+        # 1) 存量表（ensure_schema）+ 合同表（state-integrity 契约 SQL）
+        with _quiet():
+            conn = foundation.make_db(self.db_path)
+            conn.close()
+            # 2) 版本化迁移：023/024/025（含迁移账本 ⇒ /ready 判据成立）
+            MigrationRunner(self.db_path).run_all()
+
+        self._conn = sqlite3.connect(self.db_path)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.commit()
+
+        self.app = ApiApp(
+            Config(
+                db_path=self.db_path,
+                audience=AUDIENCE,
+                cursor_secret=CURSOR_SECRET,
+                audit_path=self.audit_path,
+            )
+        )
+
+    # ── 生命周期 ────────────────────────────────────────────────────────
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._conn.close()
+
+    def writer(self) -> sqlite3.Connection:
+        """另开一条**可写**连接（并发写入用；与 app 的只读连接互不共享）。"""
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    # ── 造数 ────────────────────────────────────────────────────────────
+
+    def add_account(
+        self,
+        uid: str,
+        *,
+        kind: str = "agent",
+        status: str = "active",
+        owner_uid: str = "",
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        target = conn or self._conn
+        target.execute(
+            "INSERT OR REPLACE INTO accounts (uid, kind, status, owner_uid) VALUES (?, ?, ?, ?)",
+            (uid, kind, status, owner_uid),
+        )
+        target.commit()
+
+    def mint(self, uid: str, *, aud: str = AUDIENCE, label: str = "test", **kwargs: Any) -> str:
+        """铸一把凭据并把账号登记为 active（否则四级判定 fail closed）。"""
+        self.add_account(uid)
+        token = credentials.mint_key(self._conn, uid, aud=aud, label=label, **kwargs)
+        self._conn.commit()
+        return token
+
+    def add_project(self, project_id: str, *, name: str | None = None) -> str:
+        self._conn.execute(
+            "INSERT OR IGNORE INTO projects (id, name, description, created_by)"
+            " VALUES (?, ?, '', 'test')",
+            (project_id, name or f"name-{project_id}"),
+        )
+        self._conn.commit()
+        return project_id
+
+    def add_member(
+        self,
+        uid: str,
+        role: str,
+        *,
+        project_id: str,
+        granted_at_ms: int = 1_700_000_000_000,
+        revoked: bool = False,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO project_members (project_id, uid, role, granted_by, granted_at_ms,"
+            " revoked_at_ms, revoked_by) VALUES (?, ?, ?, 'test', ?, ?, '')",
+            (
+                project_id,
+                uid,
+                role,
+                granted_at_ms,
+                granted_at_ms + 1_000 if revoked else None,
+            ),
+        )
+        self._conn.commit()
+
+    def add_story(
+        self,
+        story_id: str,
+        project_id: str,
+        *,
+        title: str = "",
+        status: str = "open",
+        updated_at: str = TS0,
+        created_at: str = TS0,
+        flow: str = "",
+        revision: int = 0,
+        conn: sqlite3.Connection | None = None,
+    ) -> str:
+        """Story + 有效项目绑定（写绑定表，project_id 由触发器投影到 flow_stories）。"""
+        target = conn or self._conn
+        target.execute(
+            "INSERT INTO flow_stories (id, title, status, owner, assignee, flow,"
+            " created_at, updated_at, revision) VALUES (?, ?, ?, 'owner-x', '', ?, ?, ?, ?)",
+            (story_id, title or f"title-{story_id}", status, flow, created_at, updated_at, revision),
+        )
+        target.execute(
+            "INSERT INTO story_project_bindings (story_id, project_id, bound_by, reason, source,"
+            " created_at, unbound_at) VALUES (?, ?, 'test', '', 'test', ?, NULL)",
+            (story_id, project_id, created_at),
+        )
+        target.commit()
+        return story_id
+
+    def add_phase(
+        self,
+        phase_id: str,
+        story_id: str,
+        *,
+        title: str = "",
+        sequence: int = 1,
+        status: str = "open",
+        conn: sqlite3.Connection | None = None,
+    ) -> str:
+        target = conn or self._conn
+        target.execute(
+            "INSERT INTO flow_phases (id, story_id, title, sequence, status)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (phase_id, story_id, title or f"phase-{phase_id}", sequence, status),
+        )
+        target.commit()
+        return phase_id
+
+    def add_task(
+        self,
+        task_id: str,
+        *,
+        phase_id: str,
+        story_id: str,
+        title: str = "",
+        sequence: int = 1,
+        status: str = "open",
+        assignee: str = "",
+        conn: sqlite3.Connection | None = None,
+    ) -> str:
+        target = conn or self._conn
+        target.execute(
+            "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status, assignee)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (task_id, phase_id, story_id, title or f"task-{task_id}", sequence, status, assignee),
+        )
+        target.commit()
+        return task_id
+
+    def add_event(
+        self,
+        action: str,
+        *,
+        resource_type: str = "story",
+        resource_id: str = "",
+        project_id: str = "",
+        actor_uid: str = "actor",
+        payload: Mapping[str, Any] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        target = conn or self._conn
+        cursor = target.execute(
+            "INSERT INTO domain_events (occurred_at_ms, actor_uid, action, resource_type,"
+            " resource_id, project_id, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                1_700_000_000_000,
+                actor_uid,
+                action,
+                resource_type,
+                resource_id,
+                project_id,
+                "{}" if payload is None else _json(payload),
+            ),
+        )
+        target.commit()
+        return int(cursor.lastrowid or 0)
+
+    def add_flow_binding(self, story_id: str, flow: str, *, conn: sqlite3.Connection | None = None) -> None:
+        target = conn or self._conn
+        target.execute(
+            "INSERT INTO story_flow_bindings (story_id, flow, bound_by, reason, source)"
+            " VALUES (?, ?, 'test', '', 'test')",
+            (story_id, flow),
+        )
+        target.commit()
+
+    # ── 请求（绕开 socket，直接打 app）──────────────────────────────────
+
+    def request(
+        self,
+        method: str,
+        target: str,
+        *,
+        token: str | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> Response:
+        merged = dict(headers or {})
+        if token is not None:
+            merged["Authorization"] = f"Bearer {token}"
+        return self.app.handle(method, target, merged)
+
+    def get(self, target: str, *, token: str | None = None, headers: Mapping[str, str] | None = None) -> Response:
+        return self.request("GET", target, token=token, headers=headers)
+
+    # ── 审计 ────────────────────────────────────────────────────────────
+
+    def audit_events(self) -> list[sqlite3.Row]:
+        """读拒绝审计账本（不存在 ⇒ 空列表）。"""
+        path = Path(self.audit_path)
+        if not path.exists():
+            return []
+        conn = sqlite3.connect(self.audit_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            return conn.execute("SELECT * FROM domain_events ORDER BY id").fetchall()
+        finally:
+            conn.close()
+
+    # ── 分页辅助 ────────────────────────────────────────────────────────
+
+    def walk(
+        self,
+        target: str,
+        *,
+        token: str,
+        limit: int = 7,
+        max_pages: int = 200,
+    ) -> list[str]:
+        """从一个 keyset 列表接口翻到「没有下一页」，返回全部 ``id``（按到达顺序）。"""
+        collected: list[str] = []
+        cursor: str | None = None
+        for _ in range(max_pages):
+            url = f"{target}?limit={limit}"
+            if cursor:
+                url += f"&cursor={_quote(cursor)}"
+            response = self.get(url, token=token)
+            assert response.status == 200, response.payload
+            body = response.payload or {}
+            collected.extend(str(item.get("id") or "") for item in body.get("items") or [])
+            cursor = body.get("next_cursor")
+            if not cursor:
+                return collected
+        raise AssertionError(f"pagination did not terminate within {max_pages} pages")
+
+
+# ── 小工具 ───────────────────────────────────────────────────────────────
+
+
+def _json(value: Mapping[str, Any]) -> str:
+    import json
+
+    return json.dumps(dict(value), ensure_ascii=False)
+
+
+def _quote(value: str) -> str:
+    from urllib.parse import quote
+
+    return quote(value, safe="")
+
+
+@contextlib.contextmanager
+def _quiet():
+    """迁移器会把「跳过无事可做的语句」写到 stdout；测试里不需要这份噪声。"""
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        yield
+
+
+def envelope_of(response: Response) -> dict[str, Any]:
+    """错误信封去掉 ``request_id``（它天然每请求不同，其余必须逐字一致）。"""
+    body = dict(response.payload or {})
+    body.pop("request_id", None)
+    return body
+
+
+def cursor_is_stable() -> bool:
+    """自证：游标密钥来自显式注入而非进程内临时密钥。"""
+    return not pagination.secret_is_ephemeral(CURSOR_SECRET)

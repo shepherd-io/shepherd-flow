@@ -1,0 +1,119 @@
+"""``python -m shepherd.api`` —— 启动只读接口服务。
+
+两种用法：
+
+- ``python -m shepherd.api --check``：只做就绪自检（不开端口、不写库），退出码
+  0/1 —— 给 systemd 的 ``ExecStartPre`` 用，起服务前先证明「库读得到、迁移已应用」。
+- ``python -m shepherd.api``：监听并服务。默认 ``127.0.0.1:8767``，对外由 nginx 终结。
+
+环境变量（都只在没有命令行参数时生效）：
+
+- ``SHEPHERD_API_HOST`` / ``SHEPHERD_API_PORT``
+- ``SHEPHERD_API_AUDIENCE``（凭据受众，必须与铸凭据时的 ``aud`` 逐字相等）
+- ``SHEPHERD_CURSOR_HMAC_KEY``（不配则退化为进程内临时密钥 ⇒ 重启后旧游标作废）
+- ``SHEPHERD_API_AUDIT_DB``（拒绝审计库路径）
+
+日志只写 stderr；本进程**不写** flow.db（连接以 ``mode=ro`` 打开）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import threading
+from collections.abc import Sequence
+
+from shepherd.api import db as db_access
+from shepherd.api.app import SERVICE_VERSION, ApiApp, Config
+from shepherd.api.server import DEFAULT_HOST, DEFAULT_PORT, serve
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, "").strip() or default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m shepherd.api",
+        description="Shepherd 只读 API（health / ready / projects / stories / events / flow）",
+    )
+    parser.add_argument("--host", default=_env("SHEPHERD_API_HOST", DEFAULT_HOST))
+    parser.add_argument("--port", type=int, default=_env_int("SHEPHERD_API_PORT", DEFAULT_PORT))
+    parser.add_argument("--db", default="", help="flow.db 路径（默认走 SHEPHERD_HOME 解析）")
+    parser.add_argument("--audience", default="", help="凭据受众（默认 SHEPHERD_API_AUDIENCE）")
+    parser.add_argument("--audit-db", default="", help="拒绝审计库路径（默认走数据目录）")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="只做就绪自检后退出（不监听端口）",
+    )
+    parser.add_argument("--quiet", action="store_true", help="不输出访问日志")
+    parser.add_argument("--version", action="version", version=f"shepherd-api {SERVICE_VERSION}")
+    return parser
+
+
+def _readiness(config: Config) -> dict:
+    conn, readonly = db_access.connect_readonly(config.resolved_db_path())
+    try:
+        report = db_access.readiness(conn, strict_readonly=readonly)
+    finally:
+        db_access.close_quietly(conn)
+    report.update({"service": config.service, "version": SERVICE_VERSION})
+    return report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    config = Config(
+        db_path=args.db or None,
+        audience=args.audience or None,
+        audit_path=args.audit_db or None,
+    )
+
+    if args.check:
+        report = _readiness(config)
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+        return 0 if report.get("ready") else 1
+
+    log_sink = None if args.quiet else (lambda line: print(line, file=sys.stderr, flush=True))
+    server = serve(ApiApp(config), host=args.host, port=args.port, log_sink=log_sink)
+    host, port = server.server_address[:2]
+
+    def _stop(_signum: int, _frame: object) -> None:
+        # shutdown() 必须由另一个线程调用（serve_forever 占着主线程）。
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _stop)
+        except (ValueError, OSError):  # 非主线程 / 不支持的平台
+            pass
+
+    print(
+        f"shepherd-api {SERVICE_VERSION} listening on {host}:{port} "
+        f"db={config.resolved_db_path()} audience={config.resolved_audience()}",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

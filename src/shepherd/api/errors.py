@@ -235,7 +235,6 @@ __all__ = [
     "internal_error",
     "invalid_argument",
     "invalid_cursor",
-    "invalid_limit",
     "method_not_allowed",
     "offset_not_supported",
     "project_hidden",
