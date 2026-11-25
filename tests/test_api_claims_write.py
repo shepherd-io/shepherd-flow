@@ -368,6 +368,50 @@ def test_release_claim_returns_200_and_reopens_the_task(world: World):
     assert again.payload["fence"] == 2
 
 
+@pytest.mark.parametrize(
+    ("reason", "stored_state"),
+    [
+        ("released", "released"),
+        ("expired", "expired"),
+        ("revoked", "revoked"),
+        # 023 的 task_claims.state CHECK 没有 reassigned ⇒ 库里落 revoked，
+        # 真实理由留在事件 payload 与响应体的 reason 上。
+        ("reassigned", "revoked"),
+    ],
+)
+def test_release_accepts_every_reason_in_the_enum(
+    world: World, reason: str, stored_state: str
+):
+    """契约 ``Release.reason`` 的四个值都必须成功，且不撞 ``state`` 的 CHECK。"""
+    _project(world)
+    dev = _token(world, "uid-a")
+    admin = world.mint("uid-owner", label="box-owner")
+    world.add_member("uid-owner", "owner", project_id=PRJ)
+    claim = _claim(world, dev)
+    assert claim.status == 201, claim.payload
+
+    response = _call(
+        world,
+        "DELETE",
+        f"/v1/claims/{claim.payload['claim_id']}",
+        token=dev if reason in ("released", "expired") else admin,
+        body={"reason": reason, "note": f"probe-{reason}"},
+    )
+    assert response.status == 200, response.payload
+    assert response.payload["reason"] == reason
+    assert response.payload["state"] == stored_state
+    row = _one(
+        world,
+        "SELECT state, release_reason, released_at_ms FROM task_claims WHERE claim_id = ?",
+        (claim.payload["claim_id"],),
+    )
+    assert row["state"] == stored_state
+    assert row["release_reason"] == f"probe-{reason}"
+    assert row["released_at_ms"] is not None
+    event = _one(world, "SELECT payload_json FROM domain_events WHERE action = 'claim.released'")
+    assert f'"reason": "{reason}"' in event["payload_json"]
+
+
 @pytest.mark.parametrize("reason", ["done", "RELEASED", "released "])
 def test_release_rejects_reason_outside_the_enum(world: World, reason: str):
     _project(world)

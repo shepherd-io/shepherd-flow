@@ -1737,6 +1737,18 @@ def archive(
 
 _RELEASE_REASONS = ("released", "revoked", "expired", "reassigned")
 
+#: 契约 ``Release.reason`` → ``task_claims.state``。
+#: 023 的 ``state`` CHECK 只有 ``active/released/expired/revoked/revoked_no_artifact``
+#: —— **没有 reassigned**：改派在库里等于「这条领取被收回」（历史行不可删），
+#: 所以落 ``revoked``，真实理由留在 ``claim.released`` 事件的 payload 与响应体的
+#: ``reason`` 里。硬把 ``reassigned`` 塞进 ``state`` 会被 CHECK 拒绝成 500。
+_RELEASE_STATE = {
+    "released": "released",
+    "revoked": "revoked",
+    "expired": "expired",
+    "reassigned": "revoked",
+}
+
 
 def release_claim(
     credential: subjects.Credential | None,
@@ -1816,7 +1828,7 @@ def release_claim(
             conn.execute(
                 "UPDATE task_claims SET state = ?, released_at_ms = ?, release_reason = ? "
                 "WHERE claim_id = ? AND state = 'active'",
-                (reason_s, now, str(note or ""), claim_s),
+                (_RELEASE_STATE[reason_s], now, str(note or ""), claim_s),
             )
             conn.execute(
                 "UPDATE flow_tasks SET status = CASE WHEN status = 'in_progress' THEN 'open' "
@@ -1850,7 +1862,7 @@ def release_claim(
                     "claim_id": claim_s,
                     "task_id": task_s,
                     "reason": reason_s,
-                    "state": reason_s,
+                    "state": _RELEASE_STATE[reason_s],
                 },
             )
             _idem_finish(conn, credential, key, result)
