@@ -25,6 +25,7 @@ from shepherd.api import errors
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz
 from shepherd.flow import events as event_store
+from shepherd.flow import idempotency
 from shepherd.flow import pagination
 
 #: 读动作名（与 ``authz.ACTION_MIN_ROLE`` 对应）。
@@ -420,6 +421,43 @@ def story_events(
     return {"items": items, "next_after": next_after}
 
 
+# ── /v1/operations/{key} ─────────────────────────────────────────────────
+
+def operation_result(
+    conn: sqlite3.Connection,
+    key: str,
+    uid: str,
+    *,
+    now_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """幂等结果查询（**只读幂等表，不重放副作用**）。
+
+    返回 ``{"status_code": 当时的状态码, "response": 当时的响应体}``；
+    查不到 / 键已过 TTL / 表不存在 ⇒ ``None``（接口层回 404）。
+
+    三条边界：
+
+    - **作用域按主体**：只查 ``subject_uid = uid`` 的行。别人用同一个键跑的
+      操作对本次调用方等于不存在（幂等表主键就是 ``(key, subject_uid)``）。
+    - **过期即不存在**：TTL 到了这个键可以被重新占用，历史值不再代表「这次操
+      作」⇒ 与「查不到」同一处理（不返回一条会误导客户端重放的新旧混血结果）。
+    - ``status_code == 0`` 表示首次请求**仍在执行**（账已登记、结果未写回）。
+      接口层据此回 409 ``idempotency_in_progress``，而不是拿 0 冒充「当时那次
+      响应」。
+    """
+    outcome = idempotency.lookup(str(key or ""), subject_uid=str(uid or ""), conn=conn)
+    if outcome is None:
+        return None
+    now = int(now_ms if now_ms is not None else guard.now_ms())
+    if outcome.expires_at_ms and outcome.expires_at_ms <= now:
+        return None
+    stored = outcome.response
+    body = stored.get("data") if isinstance(stored, dict) else None
+    if not isinstance(body, dict):
+        body = stored if isinstance(stored, dict) else None
+    return {"status_code": int(outcome.status_code or 0), "response": body}
+
+
 __all__ = [
     "ACTION_PROJECT_READ",
     "ACTION_STORY_READ",
@@ -429,6 +467,7 @@ __all__ = [
     "get_story_flow",
     "list_projects",
     "list_stories",
+    "operation_result",
     "project_of_story",
     "role_in_project",
     "roles_at_least",

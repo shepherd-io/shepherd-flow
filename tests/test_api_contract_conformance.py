@@ -1,4 +1,4 @@
-"""契约 ↔ 实现一致性 · 写侧（批次 A 骨架 + B claims 三件 + C run 四件 + D 交付验收三件）。
+"""契约 ↔ 实现一致性 · 写侧（批次 A 骨架 + B claims + C run + D 交付验收 + E 改派/查询）。
 
 真源只有一个：``docs/contracts/api-v1.yaml``（19 个操作）。本文件把它当**账本**逐条
 对账，判据分四层：
@@ -8,17 +8,15 @@
    实现没跟上，**不许静默 skip**）。
 2. **清单与差集逐字相等** —— ``PENDING_WRITE_OPS`` 不是注释而是账本：多一个
    （早已实现却没销账）或少一个（契约新加却没登记）都红。
-3. **未实现的 2 个操作当前稳定 501** —— 鉴权在前（无凭据 401）、传输校验居中
-   （``Content-Type`` 415 / body 非法 400）、读侧零回归、库里零写入。
-4. **已落地的 10 个写操作不再是 501** —— claims 三件（批次 B）+ run 四件（批次 C）
-   + 交付 / 建验收 / 落结论三件（批次 D）都真的进了命令服务（拿到业务码），而不是
-   停在占位层。
+3. **已落地的 11 个写操作不再是 501** —— claims 三件（批次 B）+ run 四件（批次 C）
+   + 交付 / 建验收 / 落结论三件（批次 D）+ 改派一件（批次 E）都真的进了命令服务
+   （拿到业务码），而不是停在占位层。
+4. **``/openapi.json`` 与真源逐字同构** —— 服务出去的 JSON 必须与 yaml 解析结果
+   **深度相等**（不许手抄第二份，也不许顺手裁剪/补全）。
 
-清单的构成变化：批次 A 的 12 个未实现 = 11 个写 + 幂等结果查询
-``GET /v1/operations/{key}``；批次 B 接上 claims 三件后剩 9 个；批次 C 接上 run
-四件后剩 5 个；批次 D 接上交付 / 验收三件后剩 **2 个**（1 个写 + 那 1 个读）。
-幂等结果查询读的正是写侧落的那本幂等账，与写侧同批落地 —— 它**不是**「写侧有
-handler」的意思，未接上之前运行期一律 501。
+清单的构成变化：批次 A 的 12 个未实现 = 11 个写 + 幂等结果查询；批次 B 接上 claims
+三件后剩 9 个；批次 C 接上 run 四件后剩 5 个；批次 D 接上交付 / 验收三件后剩 2 个；
+批次 E 接上改派 + 幂等结果查询后剩 **0 个** —— 契约 19/19 全覆盖，占位表清空。
 """
 
 from __future__ import annotations
@@ -36,23 +34,14 @@ from shepherd.api import app as app_module
 from shepherd.api import errors
 from shepherd.api.app import Config
 
-#: 契约文件当前声明的操作总数（标尺，不是覆盖率结论）。
-CONTRACT_OPERATIONS_EXPECTED = 19
-
 #: 🔴 未实现清单（显式账本）。差集与它必须**逐字相等**：
 #: 契约新加操作 ⇒ 这里少一条 ⇒ 红；实现已接上 ⇒ 这里多一条 ⇒ 也红。
-PENDING_WRITE_OPS: frozenset[str] = frozenset(
-    {
-        # ── 1 个写操作（批次 E 及以后）────────────────────────────────
-        "POST /v1/tasks/{taskId}/reassign",
-        # ── 第 2 个：幂等结果查询（读的是写侧账本，随写侧批次落地）─────
-        "GET /v1/operations/{key}",
-    }
-)
+#: 批次 E 之后为空集：契约里的 19 个操作全部有实现位。
+PENDING_WRITE_OPS: frozenset[str] = frozenset()
 
 #: 批次 B **已销账**的 claims 三件 + 批次 C **已销账**的 run 四件 + 批次 D
-#: **已销账**的交付 / 建验收 / 落结论三件。它们必须出现在
-#: :func:`shepherd.api.app.served_operations` 里，且不能再出现在 ``PENDING_WRITE_OPS``。
+#: **已销账**的交付 / 建验收 / 落结论三件 + 批次 E **已销账**的改派。它们必须出现
+#: 在 :func:`shepherd.api.app.served_operations` 里，且不能再出现在 ``PENDING_WRITE_OPS``。
 IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
     {
         "POST /v1/tasks/{taskId}/claims",
@@ -65,6 +54,7 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/tasks/{taskId}/deliveries",
         "POST /v1/deliveries/{deliveryId}/acceptances",
         "POST /v1/acceptances/{acceptanceId}/verdict",
+        "POST /v1/tasks/{taskId}/reassign",
     }
 )
 
@@ -83,21 +73,17 @@ def _expected_coverage(path: str | Path | None = None) -> str:
     return f"{len(covered)}/{len(operations)}"
 
 
-#: 契约外、但实现里**在服务**的读面（历史遗留：状态语义自查表）。
+#: 契约外、但实现里**在服务**的读面（历史遗留：状态语义自查表）与公开的契约文档。
 #: 两个方向都要留痕：实现多出来的接口，未来必须回填契约或被删除。
-UNCONTRACTED_SERVED: frozenset[str] = frozenset({"GET /v1/meta/status-semantics"})
+UNCONTRACTED_SERVED: frozenset[str] = frozenset(
+    {"GET /v1/meta/status-semantics", "GET /openapi.json"}
+)
 
 #: 每个待实现操作一条样例请求：``(具体路径, body)``。``body=None`` ⇒ 契约里没有
 #: ``requestBody``（本批只校验传输形状，不校验业务字段）。
-SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {
-    "POST /v1/tasks/{taskId}/reassign": (
-        "/v1/tasks/task-1/reassign",
-        {"to_uid": "uid-2", "reason": "handoff"},
-    ),
-    "GET /v1/operations/{key}": ("/v1/operations/op-1", None),
-}
+SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {}
 
-#: 已销账的十个操作各自的「契约合法」样例（用来证明它们**不再是 501**）。
+#: 已销账的十一个操作各自的「契约合法」样例（用来证明它们**不再是 501**）。
 IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
     "POST /v1/tasks/{taskId}/claims": (
         "POST",
@@ -140,14 +126,19 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "/v1/acceptances/acc-1/verdict",
         {"verdict": "pass"},
     ),
+    # 批次 E：改派（task-1 不存在 ⇒ 404，只证明「不是 501」；继承语义由
+    # test_api_ops_write.py 正面覆盖）
+    "POST /v1/tasks/{taskId}/reassign": (
+        "POST",
+        "/v1/tasks/task-1/reassign",
+        {"to_uid": "uid-2", "reason": "handoff"},
+    ),
 }
 
 #: 待实现操作在 ``_PENDING_WRITE_ROUTES`` / ``_PENDING_READ_ROUTES`` 里的 handler 名
 #: （501 的 ``details.operation`` 必须点名到它，便于客户端与日志定位）。
-HANDLERS: dict[str, str] = {
-    "POST /v1/tasks/{taskId}/reassign": "reassign_task",
-    "GET /v1/operations/{key}": "idempotency_result",
-}
+#: 批次 E 之后没有待实现操作 ⇒ 空表。
+HANDLERS: dict[str, str] = {}
 
 
 @pytest.fixture()
@@ -208,11 +199,19 @@ def _call(
 # ── 1. 契约账本：每个操作都有归属，差集与清单逐字相等 ───────────────────
 
 
-def test_contract_file_still_declares_19_operations():
+def test_contract_operations_are_exactly_served_plus_pending():
+    """契约里的操作 == 实现位 ∪ 未实现账本（**不写死总数**）。
+
+    这一条取代了原来的「契约必须正好 19 个操作」标尺：总数不是判据，
+    「每一个契约操作都有归属」才是。往契约加一个操作 ⇒ 它既不在实现位、
+    也不在账本 ⇒ 这里和 :func:`test_pending_list_matches_the_exact_difference`
+    同时红。
+    """
     operations = app_module.contract_operations()
-    assert len(operations) == CONTRACT_OPERATIONS_EXPECTED, (
-        "契约操作数变了 —— 先确认是不是刻意新增/删除，再改 PENDING_WRITE_OPS 与标尺：\n"
-        + "\n".join(sorted(operations))
+    accounted = (app_module.served_operations() - UNCONTRACTED_SERVED) | PENDING_WRITE_OPS
+    assert operations == accounted, (
+        "契约里有既没实现、也没登记的操作：\n"
+        + "\n".join(sorted(operations - accounted))
     )
 
 
@@ -561,3 +560,44 @@ def test_read_side_is_unchanged(world: World):
     unknown = _call(world, "POST", "/v1/nowhere", token=token, body={})
     assert unknown.status == 404, unknown.payload
     assert unknown.payload["details"]["reason"] == "unknown_route"
+
+
+# ── 6. /openapi.json：公开、单一真源、与 yaml 深度相等 ────────────────────
+
+
+def test_openapi_json_is_public_and_deeply_equal_to_the_contract(world: World):
+    """不需要凭据，且**逐字段等于** yaml 解析结果（不裁剪、不补全、不手抄）。"""
+    response = world.get("/openapi.json")
+    assert response.status == 200, response.payload
+    assert response.headers["Content-Type"].startswith("application/json")
+
+    source = yaml.safe_load(app_module.contract_path().read_text(encoding="utf-8"))
+    assert response.payload == source, "服务出去的文档与真源分叉了"
+
+    # 路径集合也对得上「契约里声明的操作」——两边算，不写死名字
+    assert set(response.payload["paths"]) == {
+        operation.split(" ", 1)[1] for operation in app_module.contract_operations()
+    }
+
+
+def test_openapi_json_follows_the_contract_file(world: World, tmp_path, monkeypatch):
+    """换一份契约文件，端点输出**跟着变** —— 证明它读的是文件，不是常量。"""
+    document = yaml.safe_load(app_module.contract_path().read_text(encoding="utf-8"))
+    document["paths"]["/v1/ghosts"] = {
+        "get": {"responses": {"200": {"description": "ok"}}}
+    }
+    copy = tmp_path / "api-v1.yaml"
+    copy.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    monkeypatch.setenv("SHEPHERD_API_CONTRACT_PATH", str(copy))
+
+    response = world.get("/openapi.json")
+    assert response.status == 200, response.payload
+    assert "/v1/ghosts" in response.payload["paths"]
+    assert response.payload == yaml.safe_load(copy.read_text(encoding="utf-8"))
+
+
+def test_openapi_json_ignores_authorization_header(world: World):
+    """公开端点：带一把假凭据也照常 200（不鉴权 = 不会因为凭据坏掉而 401）。"""
+    response = world.get("/openapi.json", token="not-a-real-token")
+    assert response.status == 200, response.payload
+    assert "openapi" in response.payload

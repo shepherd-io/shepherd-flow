@@ -68,6 +68,11 @@ CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
 CODE_SELF_ACCEPTANCE_DENIED = "self_acceptance_denied"
 CODE_OWNER_UNKNOWN = "owner_unknown"
 CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
+#: 幂等结果查询（批次 E）：``GET /v1/operations/{key}`` 查不到 ⇒ 404。
+#: 契约的 404 复用 ``NotFound``，但它的 enum 里没有「操作不存在」这一档；
+#: 与 ``delivery_not_found`` / ``acceptance_not_found`` 同一口径 —— 一个资源
+#: 不存在就用它自己的码，客户端才能按 code 分支（本批已回填契约 enum）。
+CODE_OPERATION_NOT_FOUND = "operation_not_found"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -99,6 +104,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_SELF_ACCEPTANCE_DENIED,
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,
+        CODE_OPERATION_NOT_FOUND,
     }
 )
 
@@ -172,6 +178,7 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_SELF_ACCEPTANCE_DENIED: "acceptance must be independent of the submitter",
     CODE_OWNER_UNKNOWN: "owner of submitter or acceptor is unknown",
     CODE_ACCEPTANCE_CLOSED: "this acceptance is already decided or superseded",
+    CODE_OPERATION_NOT_FOUND: "no completed operation for this key",
 }
 
 
@@ -277,6 +284,19 @@ def method_not_allowed(method: str, *, read_only: bool = True) -> ApiError:
     )
 
 
+def operation_not_found(reason: str = "not_found") -> ApiError:
+    """404：这个幂等键名下没有「已完成的操作」（没跑过 / 已过 TTL / 不是本主体）。
+
+    三种情形合并成同一个响应：幂等表按 ``(key, subject_uid)`` 划作用域，
+    「别人的键」对本次调用方就是不存在 —— 分开说会泄露别人用过哪些键。
+    """
+    return ApiError(
+        code=CODE_OPERATION_NOT_FOUND,
+        http_status=404,
+        details={"reason": reason},
+    )
+
+
 def internal_error(detail: str = "") -> ApiError:
     return ApiError(
         code=CODE_INTERNAL_ERROR,
@@ -322,6 +342,7 @@ __all__ = [
     "CODE_NOT_IMPLEMENTED",
     "CODE_NOT_TASK_RESPONSIBLE",
     "CODE_OFFSET_NOT_SUPPORTED",
+    "CODE_OPERATION_NOT_FOUND",
     "CODE_PROJECT_NOT_FOUND",
     "CODE_STALE_FENCE",
     "CODE_STORY_NOT_FOUND",
@@ -340,6 +361,7 @@ __all__ = [
     "method_not_allowed",
     "not_implemented",
     "offset_not_supported",
+    "operation_not_found",
     "project_hidden",
     "story_hidden",
     "token_expired",

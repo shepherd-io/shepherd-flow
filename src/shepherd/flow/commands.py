@@ -20,6 +20,7 @@
 
 - ``release_claim`` —— ``DELETE /v1/claims/{claimId}``（释放 / 撤回）
 - ``revoke_claims`` —— 撤权配套（账号停用后在途领取一律标 ``revoked``）
+- ``reassign`` —— ``POST /v1/tasks/{taskId}/reassign``（改派 + 交出继承基点）
 - ``start_run`` —— ``POST /v1/claims/{claimId}/runs``（登记一次执行；只写 ``runs``）
 
 ## 三条不可让步的纪律
@@ -90,6 +91,7 @@ CODE_INTERNAL_ERROR = "internal_error"
 _IDEM_PATH = {
     "create_story": "flow.commands.create_story",
     "dispatch": "flow.commands.dispatch",
+    "reassign": "flow.commands.reassign",
     "claim": "flow.commands.claim",
     "submit_delivery": "flow.commands.submit_delivery",
     "create_acceptance": "flow.commands.create_acceptance",
@@ -109,6 +111,7 @@ _IDEM_PATH = {
 _REQUIRED_TABLES = {
     "create_story": ("project_members", "domain_events"),
     "dispatch": ("project_members", "domain_events"),
+    "reassign": ("project_members", "task_claims", "domain_events"),
     "claim": ("project_members", "task_claims", "domain_events"),
     "submit_delivery": ("project_members", "task_claims", "delivery_manifests", "domain_events"),
     "create_acceptance": (
@@ -705,6 +708,195 @@ def dispatch(
                 "",
                 200,
                 {"task_id": task_s, "assignee": target, "revision": current + 1, "changed": True},
+                revision=current + 1,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ②b reassign（改派 —— 撤权 / 换人后的继承入口）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 改派响应的三个事实（契约 ``/v1/tasks/{taskId}/reassign`` 的 200 schema）。
+_REASSIGN_FIELDS = ("inherited", "base_ref", "handoff_commit")
+
+
+def _last_released_commit(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
+    """该任务**最后一条被钩子放行**的提交（``pushed_commits`` 只收放行记录）。
+
+    只认 ``author_mismatch = 0``：作者与推送账号不一致的行虽然在表里（钩子放行
+    但打了标记），却不能当继承基点 —— 继承的是「这个人产出的代码」，作者对不上
+    的提交说不清是谁的产出。
+
+    表缺失 / 读失败 ⇒ ``None``（老库没装后台钩子，改派照常可用，只是没有可继承
+    的 commit）。
+    """
+    columns = guard.table_columns(conn, "pushed_commits")
+    if not {"ref", "commit_sha"} <= columns:
+        return None
+    where = " WHERE task_id = ?"
+    params: list[Any] = [str(task_id)]
+    if "author_mismatch" in columns:
+        where += " AND author_mismatch = 0"
+    try:
+        return conn.execute(
+            "SELECT ref, commit_sha, fence, accepted_at_ms FROM pushed_commits"
+            f"{where} ORDER BY accepted_at_ms DESC, id DESC LIMIT 1",
+            tuple(params),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def reassign(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    to_uid: str,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改派（``POST /v1/tasks/{taskId}/reassign``，``task:reassign`` = maintainer）。
+
+    与 :func:`dispatch` 的差别只有一件事，但它是本质差别：改派**同时回答新接单者
+    从哪个 commit 起步**。撤权 / 换人之后，旧人已经推上来的成果要能被继承
+    （继承的是 commit，不是 claim、不是交付记录、更不是验收结论）。
+
+    三道判据：
+
+    1. **任务仍有未过期的 active 领取 ⇒ 409 ``already_claimed``** —— 先按
+       ``DELETE /v1/claims/{claimId}``（``reason=reassigned``）收回，再改派。
+       已经过期的租约由本命令先落成 ``expired``（与 :func:`claim` 同一口径），
+       不挡改派。
+    2. ``base_ref`` / ``handoff_commit`` 取**最后一条被钩子放行**的
+       ``pushed_commits``（见 :func:`_last_released_commit`）。
+    3. 无可用 commit ⇒ ``inherited=False``，两字段都是空串。空串的语义是
+       **「沿用任务原基线」** —— 内核不保存仓库基线分支名，所以不编一个出来。
+
+    继承基点的落点是**上一条领取行**的 ``handoff_commit``（该列的用途就是
+    「撤权/改派时的继承基点」）；一条历史领取行都没有时，只体现在事件与响应里。
+
+    不改 ``status``：改派只换人，任务状态机仍归 claim / release / verdict 推。
+    """
+    task_s = str(task_id or "").strip()
+    target = str(to_uid or "").strip()
+    reason_s = str(reason or "").strip()
+    if not task_s:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 必填")
+    if not target:
+        return _fail(CODE_INVALID_ARGUMENT, "to_uid 必填")
+    now = _now(now_ms)
+    body = {"task_id": task_s, "to_uid": target, "reason": reason_s}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "reassign")
+            if broken is not None:
+                return broken
+            task = _read_task(conn, task_s)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:reassign"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            if subjects.resolve_account(target, conn=conn) is None:
+                return _fail(CODE_INVALID_ARGUMENT, "目标账号不在账上", to_uid=target)
+
+            key, early = _idem_begin(conn, credential, "reassign", body, idempotency_key)
+            if early is not None:
+                return early
+
+            # 过期租约先落终态：state='active' 的旧行不该把改派挡成 409。
+            expired = _expire_claims(conn, task_s, now=now, subject=subject, project=project)
+            if expired:
+                task = _read_task(conn, task_s) or task
+
+            held = subjects.active_claim(conn, task_s, now_ms=now)
+            if held is not None:
+                return _fail(
+                    CODE_ALREADY_CLAIMED,
+                    f"任务仍有有效领取 uid={held['uid']} fence={held['fence']}；先 release 再改派",
+                    claim_id=str(held["claim_id"]),
+                    holder_uid=str(held["uid"]),
+                    fence=int(held["fence"] or 0),
+                )
+
+            previous = str(task["assignee"] or "").strip()
+            handoff = _last_released_commit(conn, task_s)
+            if handoff is None:
+                inherited = False
+                base_ref = ""
+                handoff_commit = ""
+                handoff_fence: int | None = None
+            else:
+                inherited = True
+                handoff_commit = str(handoff["commit_sha"] or "").strip()
+                # 没有 ref 的脏行退化成用 commit 本身当基点，仍然可用。
+                base_ref = str(handoff["ref"] or "").strip() or handoff_commit
+                handoff_fence = int(handoff["fence"] or 0) if "fence" in handoff.keys() else None
+
+            current = _revision_of(task)
+            updated = conn.execute(
+                "UPDATE flow_tasks SET assignee = ?, revision = revision + 1 "
+                "WHERE id = ? AND revision = ?",
+                (target, task_s, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(CODE_VERSION_CONFLICT, "任务在判定后被改动", current_revision=current)
+
+            # 继承基点写到上一条领取行（历史行不删、只补这一格）。
+            if inherited:
+                conn.execute(
+                    "UPDATE task_claims SET handoff_commit = ? WHERE claim_id = ("
+                    "SELECT claim_id FROM task_claims WHERE task_id = ? "
+                    "ORDER BY fence DESC, created_at_ms DESC LIMIT 1)",
+                    (handoff_commit, task_s),
+                )
+
+            _emit(
+                conn,
+                "task.reassigned",
+                "task",
+                task_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                fence=handoff_fence,
+                payload={
+                    "from_uid": previous,
+                    "to_uid": target,
+                    "reason": reason_s,
+                    "inherited": inherited,
+                    "base_ref": base_ref,
+                    "handoff_commit": handoff_commit,
+                    "expired_claims": [str(item["claim_id"]) for item in expired],
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "task_id": task_s,
+                    "assignee": target,
+                    "inherited": inherited,
+                    "base_ref": base_ref,
+                    "handoff_commit": handoff_commit,
+                    "revision": current + 1,
+                },
                 revision=current + 1,
             )
             _idem_finish(conn, credential, key, result)
@@ -3014,6 +3206,7 @@ __all__ = [
     "create_story",
     "dispatch",
     "http_status_for",
+    "reassign",
     "record_verdict",
     "release_claim",
     "revoke_claims",

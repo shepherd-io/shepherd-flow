@@ -5,12 +5,11 @@
 1. **认证** —— 只读 ``Authorization``，其余一切（query / body / 普通 Header）不参与。
 2. **参数校验** —— 只认白名单参数；``offset`` / 客户端自带 ``project_ids`` / ``uid`` 一律拒。
 3. **调用读模型** —— SQL 全在 :mod:`shepherd.api.reads`；本层没有一条 SQL。
-4. **写侧** —— 契约里的 11 个写操作**路由全在**；其中 claims 三个（领取 /
-   释放 / 开跑）已接到 :mod:`shepherd.flow.commands`（批次 B），其余 8 个仍是
-   「解析传输 → 统一 501 ``not_implemented``」的占位（批次 A）。用 501 而不是 404
-   是刻意的：404 说的是「这个路由不存在」，501 说的是「路由在、动作未落地」，
-   客户端据此区分「升级服务端」与「URL 写错了」。🔴 **本层一条 SQL 都没有**：
-   写库全部发生在命令服务的 ``BEGIN IMMEDIATE`` 事务里。
+4. **写侧** —— 契约里的 11 个写操作**全部接上** ``flow/commands.py``（批次 B claims
+   三件 / C run 四件 / D 交付验收三件 / E 改派一件）；契约里唯一的读操作
+   ``GET /v1/operations/{key}`` 读的正是写侧落的那本幂等账，与写侧同批落地。
+   ``/openapi.json`` 把契约文件**原样**转成 JSON 对外发布（单一真源，不手抄第二份）。
+   🔴 **本层一条 SQL 都没有**：写库全部发生在命令服务的 ``BEGIN IMMEDIATE`` 事务里。
 
 刻意不依赖任何 web 框架：传输层（``server.py``）用标准库，``import shepherd.cli``
 不会连带引入 web 依赖。响应对象是纯数据（``Response``），因此契约测试可以绕开
@@ -102,6 +101,9 @@ class RouteSpec:
 _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/health", "health", public=True),
     RouteSpec("GET", "/ready", "ready", public=True),
+    #: 公开的契约文档（与 /health /ready 同级：不需要鉴权 —— 它就是「怎么调」本身）。
+    #: 内容**从 api-v1.yaml 原样转出**，不做第二份手抄（见 :func:`openapi_document`）。
+    RouteSpec("GET", "/openapi.json", "openapi", public=True),
     RouteSpec("GET", "/v1/projects", "projects"),
     # 契约外（未进 api-v1.yaml）：状态语义自查表。刻意保留，并在一致性测试里
     # 显式登记为 UNCONTRACTED_SERVED ——「实现多出来的接口」也必须留痕。
@@ -110,10 +112,12 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/stories/{storyId}", "story_detail"),
     RouteSpec("GET", "/v1/stories/{storyId}/flow", "story_flow"),
     RouteSpec("GET", "/v1/stories/{storyId}/events", "story_events"),
+    #: 幂等结果查询（批次 E）：只读幂等表，**不重放副作用**。
+    RouteSpec("GET", "/v1/operations/{key}", "idempotency_result"),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
-#: 批次 D：交付 / 建验收 / 落结论三个）。
+#: 批次 D：交付 / 建验收 / 落结论三个；批次 E：改派一个）。
 #: 命中后：鉴权 → 传输解析 → ``flow/commands.py``（事务与 SQL 全在那边）。
 _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/claims", "claim_task", body_required=True),
@@ -131,25 +135,23 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec(
         "POST", "/v1/acceptances/{acceptanceId}/verdict", "record_verdict", body_required=True
     ),
+    RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
+#: 契约 19/19 全覆盖之后这张表是**空的**；保留它是因为「差集 == 占位表」这条判据
+#: 还要继续用 —— 契约以后新增操作，差集立刻非空，那时才又有东西要登记。
 #: 命中后：鉴权 → 传输解析（Content-Type / JSON body / Idempotency-Key / If-Match）
 #: → 统一 501 ``not_implemented``。
-_PENDING_WRITE_ROUTES: tuple[RouteSpec, ...] = (
-    RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
-)
+_PENDING_WRITE_ROUTES: tuple[RouteSpec, ...] = ()
 
 #: 全部写路由（已实现 + 占位）——路由匹配只认这一张表。
 _WRITE_ROUTES: tuple[RouteSpec, ...] = _IMPLEMENTED_WRITE_ROUTES + _PENDING_WRITE_ROUTES
 
-#: 契约里有、实现里还没有的那个读操作：幂等结果查询。
-#: 它读的正是写侧落的那本幂等账（``Idempotency-Key`` 表），所以与写侧同批落地 ——
-#: 批次 A 的「12 个未实现」里它是第 12 个（11 个写 + 这 1 个读）；批次 B 落掉
-#: 3 个 claims 操作、批次 C 落掉 4 个 run 操作后，未实现清单剩 5 个（4 个写 + 这 1 个读）。
-_PENDING_READ_ROUTES: tuple[RouteSpec, ...] = (
-    RouteSpec("GET", "/v1/operations/{key}", "idempotency_result"),
-)
+#: 契约里已声明、实现里还没有的读操作。批次 A 的「12 个未实现」里它是第 12 个
+#: （11 个写 + 这 1 个读）；批次 B/C/D 落掉 10 个写操作、批次 E 落掉改派之后，
+#: 只剩它 —— 它读的正是写侧落的那本幂等账，所以与写侧同批落地（批次 E）。
+_PENDING_READ_ROUTES: tuple[RouteSpec, ...] = ()
 
 #: 全部已进路由表的操作（读侧实现 + 写侧：已实现 / 占位）。
 _ROUTES: tuple[RouteSpec, ...] = _READ_ROUTES + _WRITE_ROUTES + _PENDING_READ_ROUTES
@@ -295,6 +297,15 @@ class ApiApp:
             if spec.handler == "status_semantics":
                 self._authenticate(conn, headers)
                 return _json(200, status_semantics.payload())
+            if spec.handler == "idempotency_result":
+                who = self._authenticate(conn, headers)
+                return self._operation_result(
+                    conn,
+                    who,
+                    key=params.get("key", ""),
+                    path=path,
+                    request_id=request_id,
+                )
             return self._story_route(conn, who_headers=headers, route=spec.handler,
                                      ident=params.get("storyId") or params.get("projectId", ""),
                                      query=query, path=path, request_id=request_id)
@@ -386,11 +397,17 @@ class ApiApp:
     # ── 端点实现 ────────────────────────────────────────────────────────
 
     def _ops(self, path: str, request_id: str) -> Response:
+        del request_id
         if path == "/health":
             return _json(
                 200,
                 {"status": "ok", "service": self.config.service, "version": SERVICE_VERSION},
             )
+        if path == "/openapi.json":
+            # 契约文档：**没有鉴权、没有过滤、没有重写** —— 就是把 yaml 解析成
+            # JSON 发出去。任何「顺手裁剪/补全」都会立刻让 /openapi.json 与
+            # 真源分叉，而客户端会拿这份分叉去生成代码。
+            return _json(200, openapi_document())
         conn, readonly = db_access.connect_readonly(self.config.resolved_db_path())
         try:
             report = db_access.readiness(conn, strict_readonly=readonly)
@@ -398,6 +415,39 @@ class ApiApp:
             db_access.close_quietly(conn)
         report.update({"service": self.config.service, "version": SERVICE_VERSION})
         return _json(200 if report.get("ready") else 503, report)
+
+    def _operation_result(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        *,
+        key: str,
+        path: str,
+        request_id: str,
+    ) -> Response:
+        """``GET /v1/operations/{key}`` —— 幂等结果查询（**只读，不重放副作用**）。
+
+        - 查不到 / 已过 TTL / 不是本主体的键 ⇒ 404 ``operation_not_found``
+          （三者对外同一形状：幂等表按主体划作用域，分开说会泄露别人的键）
+        - 键在、结果未写回（首次请求仍在执行）⇒ 409 ``idempotency_in_progress``
+        - 其余 ⇒ 200 ``{status_code, response}``，就是当时那次的状态码与响应体
+        """
+        del path  # 审计只记拒绝，这里没有拒绝
+        record = reads.operation_result(conn, key, who.uid, now_ms=self._now())
+        if record is None:
+            raise errors.operation_not_found()
+        status_code = int(record.get("status_code") or 0)
+        if status_code <= 0:
+            raise errors.ApiError(
+                code=errors.CODE_IDEMPOTENCY_IN_PROGRESS,
+                http_status=409,
+                details={"reason": "in_progress"},
+                retryable=True,
+            )
+        return _json(
+            200,
+            {"status_code": status_code, "response": record.get("response")},
+        )
 
     def _list_projects(
         self,
@@ -645,6 +695,24 @@ class ApiApp:
             path=self.config.resolved_db_path(),
         )
         return _command_response(result, _VERDICT_FIELDS)
+
+    # ── 写操作（批次 E：改派 —— 撤权后的继承入口）──────────────────────────
+
+    def _reassign_task(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/tasks/{taskId}/reassign`` —— 换人 + 交出继承基点（200 / 400 / 403 / 404 / 409）。"""
+        body = dict(request.body or {})
+        result = flow_commands.reassign(
+            credential,
+            task_id=request.path_params.get("taskId", ""),
+            to_uid=_require_text(body, "to_uid"),
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return _command_response(result, _REASSIGN_FIELDS)
 
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
 
@@ -976,6 +1044,11 @@ _VERDICT_FIELDS: tuple[str, ...] = (
 #: 契约 ``verdict.enum``（命令层还有一道同样的枚举校验）。
 VERDICTS: tuple[str, ...] = ("pass", "reject", "undecidable")
 
+#: ``POST /v1/tasks/{taskId}/reassign`` 的 200 schema（批次 E）：三样事实，
+#: 一个不多一个不少 —— ``assignee`` / ``revision`` 是命令层给接口层自用的，
+#: 契约这一小节没声明，就不许外泄。
+_REASSIGN_FIELDS: tuple[str, ...] = ("inherited", "base_ref", "handoff_commit")
+
 #: 契约 ``lease_seconds`` 的边界（命令层还有一道，两道都要）。
 LEASE_SECONDS_MIN = 60
 LEASE_SECONDS_MAX = 3600
@@ -1196,6 +1269,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "submit_delivery": ApiApp._submit_delivery,
     "create_acceptance": ApiApp._create_acceptance,
     "record_verdict": ApiApp._record_verdict,
+    "reassign_task": ApiApp._reassign_task,
 }
 
 
@@ -1208,6 +1282,41 @@ def contract_path() -> Path:
     if override:
         return Path(override)
     return Path(__file__).resolve().parents[3] / CONTRACT_RELPATH
+
+
+#: ``/openapi.json`` 的解析缓存：``(路径, mtime_ns, 字节数, 文档)``。
+#: 只按文件指纹失效 —— 换契约文件 / 改内容立刻重读，不做「进程内永久缓存」
+#: （那等于把真源钉在启动那一刻）。线程安全：整体赋值是原子的，最坏情况是
+#: 两个请求各解析一次。
+_OPENAPI_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
+
+
+def openapi_document(path: str | Path | None = None) -> dict[str, Any]:
+    """把契约 yaml **原样**转成 JSON 可序列化的文档（``/openapi.json`` 的唯一来源）。
+
+    单一真源：这里**不增删任何字段、不改写任何值**。手抄第二份契约的后果不是
+    「文档过期」，而是客户端照着分叉的文档生成代码，然后对着一台正确的服务
+    「调不通」。
+
+    解析失败 ⇒ 500 ``internal_error``（宁可显眼，也不发一份残缺契约）。
+    """
+    import yaml  # 延迟导入：服务运行期只有这个端点需要 yaml
+
+    target = Path(path) if path is not None else contract_path()
+    stat = target.stat()
+    fingerprint = (str(target), int(stat.st_mtime_ns), int(stat.st_size))
+    global _OPENAPI_CACHE
+    cached = _OPENAPI_CACHE
+    if cached is not None and cached[:3] == fingerprint:
+        return cached[3]
+    try:
+        document = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+    except Exception as exc:  # noqa: BLE001 - 契约坏了要显式报，不静默降级
+        raise errors.internal_error(f"contract_unreadable:{type(exc).__name__}") from exc
+    if not isinstance(document, dict):
+        raise errors.internal_error("contract_not_an_object")
+    _OPENAPI_CACHE = (*fingerprint, document)
+    return document
 
 
 def contract_operations(path: str | Path | None = None) -> frozenset[str]:
@@ -1230,7 +1339,7 @@ def contract_operations(path: str | Path | None = None) -> frozenset[str]:
 
 
 def served_operations() -> frozenset[str]:
-    """**真正实现**了的操作：读侧 + 已接上命令服务的写侧（批次 D 之后 17/19）。"""
+    """**真正实现**了的操作：读侧 + 已接上命令服务的写侧（批次 E 之后 19/19）。"""
     return frozenset(spec.key for spec in _READ_ROUTES + _IMPLEMENTED_WRITE_ROUTES)
 
 
@@ -1245,7 +1354,7 @@ def routed_operations() -> frozenset[str]:
 
 
 def pending_operations() -> frozenset[str]:
-    """契约里已声明、实现里尚未落地的操作（写侧占位 + 幂等结果查询）。"""
+    """契约里已声明、实现里尚未落地的操作（批次 E 之后为空集）。"""
     return frozenset(spec.key for spec in _PENDING_WRITE_ROUTES + _PENDING_READ_ROUTES)
 
 
@@ -1295,6 +1404,7 @@ __all__ = [
     "contract_operations",
     "contract_path",
     "implemented_write_operations",
+    "openapi_document",
     "pending_operations",
     "routed_operations",
     "served_operations",
