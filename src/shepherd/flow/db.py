@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -302,6 +303,119 @@ def _connect() -> sqlite3.Connection:
 
 
 # ── Schema ──
+
+#: 本版本**运行时必需**的表 · Runtime-required tables of this release.
+#:
+#: 口径（本仓既定）：``flow.db`` 的表**不在启动时跑迁移文件**，而由本模块
+#: ``ensure_schema()`` 幂等自愈（见 migrations/020 头注释与 install.sh 的 doctor
+#: 说明）。``migrations/023`` / ``024`` / ``025`` 的建表 DDL 因此必须在**这里**
+#: 有一份；``migrations/*.sql`` 保留为可审阅的契约与 repair 基线。
+#:
+#: 🔴 这张清单是「缺表」判据的**唯一真源**：``python -m shepherd.api --check``、
+#:    ``scripts/install.sh doctor``（F3）与 ``ensure_schema`` 的补 DDL 闸门都读它。
+#:    加表时**两处一起改**（迁移文件 + 这里），否则生产库会出现「静默缺表」——
+#:    ``api/`` 起不来、``flow/commands.py`` 一调就 ``no such table``。
+RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
+    # 023_state_integrity.sql · 核心层（纯增量）
+    "project_members",
+    "pending_grants",
+    "project_field_defs",
+    "task_dependencies",
+    "task_claims",
+    "runs",
+    "git_identities",
+    "pushed_commits",
+    "delivery_manifests",
+    "acceptance_tasks",
+    "domain_events",
+    "idempotency_keys",
+    # 024_release_gate.sql · 可选层（表建出来 = 开关**数据**化；空表 = 全关）
+    "gate_policy",
+    "gate_tokens",
+    # 025_api_keys.sql · 对外 API 凭据（只存哈希）
+    "agent_keys",
+)
+
+#: 新增列的声明（表, 列, DDL）—— 023 / 026 的增量。
+#: 新库由上方 ``CREATE TABLE`` 直接带列；老库走 ``ALTER TABLE ADD COLUMN``。
+_RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
+    # 023
+    ("flow_stories", "revision", "INTEGER NOT NULL DEFAULT 0"),
+    ("flow_stories", "project_id", "TEXT NOT NULL DEFAULT ''"),
+    ("flow_tasks", "revision", "INTEGER NOT NULL DEFAULT 0"),
+    ("flow_tasks", "metadata", "TEXT NOT NULL DEFAULT '{}'"),
+    ("flow_tasks", "verified_delivery_id", "TEXT NOT NULL DEFAULT ''"),
+    # 026（deleted_at_ms 可空 —— 与迁移逐列一致；非空 = 已软删）
+    ("flow_stories", "deleted_at_ms", "INTEGER"),
+    ("flow_stories", "archived_override_reason", "TEXT NOT NULL DEFAULT ''"),
+)
+
+#: 本版本**运行时必需**的列（由 :data:`_RUNTIME_COLUMN_DDL` 派生，不另写一份）。
+RUNTIME_REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = tuple(
+    (table, column) for table, column, _ in _RUNTIME_COLUMN_DDL
+)
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """表的列名集合（``PRAGMA table_info``；表不存在 ⇒ 空集，不抛）。"""
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _missing_runtime_schema(conn: sqlite3.Connection) -> dict[str, list[str]]:
+    """在**已打开的连接**上盘点缺哪些本版本必需的表/列。
+
+    表都没有时**只报表**（不重复报它的列 —— 一条缺失不拆成两条）。
+    """
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    missing_tables = [name for name in RUNTIME_REQUIRED_TABLES if name not in tables]
+    missing_columns = [
+        f"{table}.{column}"
+        for table, column in RUNTIME_REQUIRED_COLUMNS
+        if table in tables and column not in _table_columns(conn, table)
+    ]
+    return {"missing_tables": missing_tables, "missing_columns": missing_columns}
+
+
+def missing_runtime_schema(db_path: str | None = None) -> dict[str, Any]:
+    """**只读**盘点 flow.db：本版本必需的表/列缺哪些 · Read-only runtime schema audit.
+
+    给 ``doctor`` 与 ``--check`` 用 —— 「缺表」必须在**启动前**可见，而不是等到
+    ``api/`` 起不来或 ``flow/commands.py`` 抛 ``no such table`` 才发现。
+
+    只读纪律（与 doctor 同款）：库旁没有 ``-wal`` ⇒ 用 ``immutable=1``（读数精确、
+    不建副文件）；有 ``-wal`` ⇒ 写者在场，用 ``mode=ro``（副文件本已存在）。
+    **绝不**用默认 ``connect()`` —— 那会在路径缺失时创建一个空库。
+
+    Returns:
+        ``{"db", "exists", "missing_tables", "missing_columns", "error"}``。
+        库不存在 ⇒ ``exists=False`` 且两个缺失清单为空（「没有库」不是「缺表」）。
+    """
+    path = str(db_path or DB_PATH)
+    report: dict[str, Any] = {
+        "db": path,
+        "exists": os.path.exists(path),
+        "missing_tables": [],
+        "missing_columns": [],
+        "error": "",
+    }
+    if not report["exists"]:
+        return report
+    uri = f"file:{path}?mode=ro"
+    if not os.path.exists(f"{path}-wal"):
+        uri += "&immutable=1"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    except sqlite3.Error as exc:
+        report["error"] = str(exc)
+        return report
+    try:
+        report.update(_missing_runtime_schema(conn))
+    except sqlite3.Error as exc:  # noqa: BLE001 - 盘不出结论就如实报，不猜「齐了」
+        report["error"] = str(exc)
+    finally:
+        conn.close()
+    return report
+
 
 def ensure_schema() -> None:
     conn = _connect()
@@ -692,6 +806,11 @@ def ensure_schema() -> None:
     _ensure_story_owner_column(conn)
     _ensure_avatar_state_column(conn)
     _ensure_business_line_columns(conn)
+    # 023 / 024 / 025 / 026 的运行时落地（migrations 同号文件是契约与 repair 基线）。
+    # 只在**盘点出缺失**时才跑那一大段幂等 DDL：本函数被每次读写调用，健康的库
+    # 不该为此多拿写锁（同 _ensure_avatar_state_column 的「只在刚补时写」理由）。
+    if any(_missing_runtime_schema(conn).values()):
+        _ensure_state_integrity_schema(conn)
     # ⚠️ 索引必须建在**补列之后**：老库（C1 建的表）此刻刚拿到 state 列，
     #    把它写进上面的 executescript 会在老库上炸（no such column: state）——
     #    `CREATE TABLE IF NOT EXISTS` 不会补列，索引语句却会立刻引用它。
@@ -752,6 +871,416 @@ def _ensure_business_line_columns(conn: sqlite3.Connection) -> None:
     ):
         if name not in cols:
             conn.execute(f"ALTER TABLE business_lines ADD COLUMN {name} {ddl}")
+
+
+def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
+    """幂等落地 023 / 024 / 025 / 026 的运行时 schema · Runtime schema for the integrity layer.
+
+    **为什么在这里而不是只留在 migrations/**：本仓约定 ``flow.db`` 的表由各模块
+    ``ensure_schema()`` 自愈（见 migrations/020 头注释、``scripts/install.sh`` 的
+    doctor 说明）—— 迁移文件是新鲜安装与 repair 的基线，**生产库不跑 MigrationRunner**
+    （``run_all()`` 会 ALTER 本库没有的表）。之前这一层的 DDL 只写进了迁移文件，
+    结果是：``api/`` 在任何真实安装上都起不来（认证要 ``agent_keys``、读模型要
+    ``project_members``），``flow/commands.py`` 一调就 ``no such table``。
+
+    三条纪律（与迁移文件逐条一致，**不改语义**）:
+
+    1. 列：``PRAGMA table_info`` 检测后再 ``ALTER TABLE ADD COLUMN``（幂等）。
+    2. 表 / 索引 / 触发器：一律 ``CREATE … IF NOT EXISTS``。
+    3. **024 只建表与触发器，绝不插入 ``gate_policy`` 行** —— 空表 = 全关；
+       触发器的 ``WHEN EXISTS(enforce=1)`` 在空表上恒假，装完对现有行为零影响。
+
+    ⚠️ 触发器与 ``idx_fs_*_page`` 索引引用 023 / 026 新增的列（``project_id`` /
+    ``deleted_at_ms``）⇒ 必须先补列、后跑这段脚本（本函数内就是这个顺序）。
+    ⚠️ 与 migrations/023·024·025·026 的 DDL **逐条一致**（列名、约束、索引、触发器
+    body），改一处要改两处。
+    """
+    added: set[str] = set()
+    for table, column, ddl in _RUNTIME_COLUMN_DDL:
+        columns = _table_columns(conn, table)
+        if columns and column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            added.add(f"{table}.{column}")
+
+    # jscpd:ignore-start
+    # ↑ 有意副本：这段 DDL 与 ``migrations/023·024·025`` 逐条一致 —— 迁移文件是
+    #   可审阅的契约与 repair 基线，这里是**运行时落地**（flow.db 不跑
+    #   MigrationRunner）。两处必须同步改，重复是设计的一部分，不是抄写失误。
+    conn.executescript(
+        """
+        -- ═════ 023_state_integrity.sql · 核心层 ═════
+
+        -- 一、项目成员与角色（四档：reporter / developer / maintainer / owner）
+        CREATE TABLE IF NOT EXISTS project_members (
+          id            INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id    TEXT NOT NULL,
+          uid           TEXT NOT NULL,
+          role          TEXT NOT NULL CHECK (role IN ('reporter','developer','maintainer','owner')),
+          granted_by    TEXT NOT NULL,
+          granted_at_ms INTEGER NOT NULL,
+          revoked_at_ms INTEGER,
+          revoked_by    TEXT NOT NULL DEFAULT '',
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pm_active
+          ON project_members(project_id, uid) WHERE revoked_at_ms IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_pm_uid ON project_members(uid, revoked_at_ms);
+
+        -- Owner 授予必须人类二次确认：AI 只能提议
+        CREATE TABLE IF NOT EXISTS pending_grants (
+          id             TEXT PRIMARY KEY,
+          project_id     TEXT NOT NULL,
+          subject_uid    TEXT NOT NULL,
+          target_role    TEXT NOT NULL CHECK (target_role IN ('reporter','developer','maintainer','owner')),
+          proposed_by    TEXT NOT NULL,
+          reason         TEXT NOT NULL DEFAULT '',
+          state          TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (state IN ('pending','approved','rejected','expired')),
+          created_at_ms  INTEGER NOT NULL,
+          decided_at_ms  INTEGER,
+          decided_by     TEXT NOT NULL DEFAULT '',
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_pg_pending ON pending_grants(state, created_at_ms);
+
+        -- 上层应用的扩展字段定义（Owner 维护）
+        CREATE TABLE IF NOT EXISTS project_field_defs (
+          id           INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id   TEXT NOT NULL,
+          key          TEXT NOT NULL,
+          type         TEXT NOT NULL CHECK (type IN ('string','number','bool','enum','date')),
+          required     INTEGER NOT NULL DEFAULT 0,
+          enum_json    TEXT NOT NULL DEFAULT '[]',
+          created_at_ms INTEGER NOT NULL,
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pfd_key ON project_field_defs(project_id, key);
+
+        -- 二、任务依赖（领取时校验）
+        CREATE TABLE IF NOT EXISTS task_dependencies (
+          task_id     TEXT NOT NULL,
+          depends_on  TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          PRIMARY KEY (task_id, depends_on),
+          FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY (depends_on) REFERENCES flow_tasks(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_td_dep ON task_dependencies(depends_on);
+
+        -- 三、任务领取（唯一有效领取由部分唯一索引保证）
+        CREATE TABLE IF NOT EXISTS task_claims (
+          claim_id             TEXT PRIMARY KEY,
+          task_id              TEXT NOT NULL,
+          uid                  TEXT NOT NULL,
+          agent_id             TEXT NOT NULL DEFAULT '',
+          fence                INTEGER NOT NULL,
+          state                TEXT NOT NULL
+                               CHECK (state IN ('active','released','expired','revoked','revoked_no_artifact')),
+          lease_expires_at_ms  INTEGER NOT NULL,
+          created_at_ms        INTEGER NOT NULL,
+          released_at_ms       INTEGER,
+          release_reason       TEXT NOT NULL DEFAULT '',
+          handoff_commit       TEXT NOT NULL DEFAULT '',
+          FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_tc_active
+          ON task_claims(task_id) WHERE state = 'active';
+        CREATE INDEX IF NOT EXISTS idx_tc_uid ON task_claims(uid, state);
+        CREATE INDEX IF NOT EXISTS idx_tc_lease ON task_claims(state, lease_expires_at_ms);
+
+        -- 四、Run（执行实例）与接管
+        CREATE TABLE IF NOT EXISTS runs (
+          run_id               TEXT PRIMARY KEY,
+          task_id              TEXT NOT NULL,
+          claim_id             TEXT NOT NULL,
+          fence                INTEGER NOT NULL,
+          uid                  TEXT NOT NULL,
+          agent_id             TEXT NOT NULL DEFAULT '',
+          device_label         TEXT NOT NULL DEFAULT '',
+          branch               TEXT NOT NULL DEFAULT '',
+          state                TEXT NOT NULL
+                               CHECK (state IN ('running','blocked','cancel_requested','stopped','orphaned','expired')),
+          started_at_ms        INTEGER NOT NULL,
+          heartbeat_at_ms      INTEGER NOT NULL,
+          stop_requested_at_ms INTEGER,
+          stop_confirmed_at_ms INTEGER,
+          ended_at_ms          INTEGER,
+          note                 TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_run_task ON runs(task_id, state);
+        CREATE INDEX IF NOT EXISTS idx_run_claim ON runs(claim_id);
+        CREATE INDEX IF NOT EXISTS idx_run_hb ON runs(state, heartbeat_at_ms);
+
+        -- 五、Git 身份绑定（人类持有 Git 账号；agent 借用）
+        CREATE TABLE IF NOT EXISTS git_identities (
+          id               INTEGER PRIMARY KEY AUTOINCREMENT,
+          gitlab_user      TEXT NOT NULL,
+          human_uid        TEXT NOT NULL,
+          email            TEXT NOT NULL DEFAULT '',
+          ssh_fingerprint   TEXT NOT NULL DEFAULT '',
+          bound_at_ms      INTEGER NOT NULL,
+          bound_by         TEXT NOT NULL,
+          revoked_at_ms    INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_gi_user
+          ON git_identities(gitlab_user) WHERE revoked_at_ms IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_gi_human ON git_identities(human_uid);
+
+        -- 被钩子放行的提交。append-only，只增不删。
+        CREATE TABLE IF NOT EXISTS pushed_commits (
+          id             INTEGER PRIMARY KEY AUTOINCREMENT,
+          run_id         TEXT NOT NULL,
+          task_id        TEXT NOT NULL,
+          ref            TEXT NOT NULL,
+          commit_sha     TEXT NOT NULL,
+          parent_sha     TEXT NOT NULL DEFAULT '',
+          author_name    TEXT NOT NULL DEFAULT '',
+          author_email   TEXT NOT NULL DEFAULT '',
+          pusher_uid     TEXT NOT NULL,
+          pusher_gitlab  TEXT NOT NULL DEFAULT '',
+          fence          INTEGER NOT NULL,
+          accepted_at_ms INTEGER NOT NULL,
+          hook_version   TEXT NOT NULL DEFAULT '',
+          author_mismatch INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pc_run_sha ON pushed_commits(run_id, commit_sha);
+        CREATE INDEX IF NOT EXISTS idx_pc_task ON pushed_commits(task_id, accepted_at_ms);
+
+        -- 六、交付与独立验收
+        CREATE TABLE IF NOT EXISTS delivery_manifests (
+          delivery_id      TEXT PRIMARY KEY,
+          task_id          TEXT NOT NULL,
+          run_id           TEXT NOT NULL,
+          claim_id         TEXT NOT NULL,
+          fence            INTEGER NOT NULL,
+          artifacts_json   TEXT NOT NULL,
+          env_json         TEXT NOT NULL DEFAULT '{}',
+          commands_json    TEXT NOT NULL DEFAULT '[]',
+          manifest_digest  TEXT NOT NULL,
+          evidence_level   TEXT NOT NULL DEFAULT 'verified'
+                           CHECK (evidence_level IN ('verified','declared')),
+          submitted_by_uid TEXT NOT NULL,
+          submitted_at_ms  INTEGER NOT NULL,
+          state            TEXT NOT NULL DEFAULT 'submitted'
+                           CHECK (state IN ('submitted','accepted','rejected','undecidable','superseded')),
+          FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_digest
+          ON delivery_manifests(task_id, manifest_digest) WHERE state NOT IN ('superseded');
+        CREATE INDEX IF NOT EXISTS idx_dm_task ON delivery_manifests(task_id, submitted_at_ms);
+
+        CREATE TABLE IF NOT EXISTS acceptance_tasks (
+          acceptance_id    TEXT PRIMARY KEY,
+          delivery_id      TEXT NOT NULL,
+          criteria_version TEXT NOT NULL,
+          assignee_uid     TEXT NOT NULL,
+          state            TEXT NOT NULL DEFAULT 'open'
+                           CHECK (state IN ('open','in_review','done','cancelled')),
+          verdict          TEXT CHECK (verdict IN ('pass','reject','undecidable')),
+          self_review      INTEGER NOT NULL DEFAULT 0,
+          evidence_json    TEXT NOT NULL DEFAULT '{}',
+          created_at_ms    INTEGER NOT NULL,
+          decided_at_ms    INTEGER,
+          FOREIGN KEY (delivery_id) REFERENCES delivery_manifests(delivery_id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_at_open
+          ON acceptance_tasks(delivery_id) WHERE state IN ('open','in_review');
+        CREATE INDEX IF NOT EXISTS idx_at_assignee ON acceptance_tasks(assignee_uid, state);
+
+        -- 七、审计与幂等
+        CREATE TABLE IF NOT EXISTS domain_events (
+          id              INTEGER PRIMARY KEY AUTOINCREMENT,
+          occurred_at_ms  INTEGER NOT NULL,
+          actor_uid       TEXT NOT NULL DEFAULT '',
+          actor_agent     TEXT NOT NULL DEFAULT '',
+          on_behalf       TEXT NOT NULL DEFAULT '',
+          action          TEXT NOT NULL,
+          resource_type   TEXT NOT NULL,
+          resource_id     TEXT NOT NULL,
+          project_id      TEXT NOT NULL DEFAULT '',
+          before_rev      INTEGER,
+          after_rev       INTEGER,
+          fence           INTEGER,
+          request_id      TEXT NOT NULL DEFAULT '',
+          idempotency_key TEXT NOT NULL DEFAULT '',
+          payload_json    TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_de_resource ON domain_events(resource_type, resource_id, id);
+        CREATE INDEX IF NOT EXISTS idx_de_project ON domain_events(project_id, id);
+
+        CREATE TRIGGER IF NOT EXISTS trg_de_no_update
+        BEFORE UPDATE ON domain_events
+        BEGIN SELECT RAISE(ABORT, 'domain_events is append-only'); END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_de_no_delete
+        BEFORE DELETE ON domain_events
+        BEGIN SELECT RAISE(ABORT, 'domain_events is append-only'); END;
+
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+          key            TEXT NOT NULL,
+          subject_uid    TEXT NOT NULL,
+          method         TEXT NOT NULL,
+          path           TEXT NOT NULL,
+          body_hash      TEXT NOT NULL,
+          status_code    INTEGER NOT NULL DEFAULT 0,
+          response_json  TEXT NOT NULL DEFAULT '',
+          created_at_ms  INTEGER NOT NULL,
+          expires_at_ms  INTEGER NOT NULL,
+          PRIMARY KEY (key, subject_uid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ik_expiry ON idempotency_keys(expires_at_ms);
+
+        -- 验收结论不可覆盖：退回后再验是**新一行**，不是改旧行
+        CREATE TRIGGER IF NOT EXISTS trg_verdict_immutable
+        BEFORE UPDATE OF verdict ON acceptance_tasks
+        WHEN OLD.verdict IS NOT NULL AND NEW.verdict IS NOT NULL AND NEW.verdict != OLD.verdict
+        BEGIN SELECT RAISE(ABORT, 'verdict is immutable; create a new acceptance attempt'); END;
+
+        -- 八、project_id 投影同步（真相仍是 story_project_bindings）
+        CREATE TRIGGER IF NOT EXISTS trg_spb_after_insert
+        AFTER INSERT ON story_project_bindings
+        WHEN NEW.unbound_at IS NULL
+        BEGIN
+          UPDATE flow_stories SET project_id = NEW.project_id WHERE id = NEW.story_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_spb_after_unbind
+        AFTER UPDATE OF unbound_at ON story_project_bindings
+        WHEN NEW.unbound_at IS NOT NULL
+        BEGIN
+          UPDATE flow_stories
+             SET project_id = COALESCE((
+                   SELECT b.project_id FROM story_project_bindings b
+                    WHERE b.story_id = NEW.story_id AND b.unbound_at IS NULL
+                    ORDER BY b.id DESC LIMIT 1), '')
+           WHERE id = NEW.story_id;
+        END;
+
+        -- 九、分页索引
+        CREATE INDEX IF NOT EXISTS idx_fs_project_page
+          ON flow_stories(project_id, updated_at, id);
+        CREATE INDEX IF NOT EXISTS idx_ft_story_page
+          ON flow_tasks(story_id, sequence, id);
+
+        -- 十、有交付记录的任务禁止物理删除（数据条件触发器，不依赖任何开关）
+        CREATE TRIGGER IF NOT EXISTS trg_task_no_delete_with_delivery
+        BEFORE DELETE ON flow_tasks
+        WHEN EXISTS (
+          SELECT 1 FROM delivery_manifests d
+           WHERE d.task_id = OLD.id AND d.state != 'superseded'
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'task_has_delivery: archive instead of delete');
+        END;
+
+        -- ═════ 024_release_gate.sql · 可选层（**空表 = 全关**）═════
+
+        -- 一、开关：按项目生效，project_id = '' 表示全局
+        CREATE TABLE IF NOT EXISTS gate_policy (
+          project_id    TEXT PRIMARY KEY,
+          enforce       INTEGER NOT NULL DEFAULT 0 CHECK (enforce IN (0,1)),
+          updated_at_ms INTEGER NOT NULL,
+          updated_by    TEXT NOT NULL
+        );
+        -- 刻意**不插入默认行**：空表 = 全关。
+
+        -- 二、门禁凭证
+        CREATE TABLE IF NOT EXISTS gate_tokens (
+          token           TEXT PRIMARY KEY,
+          story_id        TEXT NOT NULL,
+          action          TEXT NOT NULL CHECK (action IN ('complete','archive')),
+          issued_by       TEXT NOT NULL,
+          issued_at_ms    INTEGER NOT NULL,
+          expires_at_ms   INTEGER NOT NULL,
+          consumed_at_ms  INTEGER,
+          override_reason TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_gt_story ON gate_tokens(story_id, action);
+        CREATE INDEX IF NOT EXISTS idx_gt_open
+          ON gate_tokens(story_id, action, expires_at_ms)
+          WHERE consumed_at_ms IS NULL;
+
+        -- 三、触发器：只在对应项目启用时拦截
+        CREATE TRIGGER IF NOT EXISTS trg_story_archive_gate
+        BEFORE UPDATE OF status ON flow_stories
+        WHEN NEW.status = 'archived'
+         AND COALESCE(OLD.status,'') != 'archived'
+         AND EXISTS (
+           SELECT 1 FROM gate_policy p
+            WHERE p.enforce = 1 AND p.project_id IN (NEW.project_id, '')
+         )
+        BEGIN
+          SELECT RAISE(ABORT, 'gate_blocked: archive requires gate_token')
+          WHERE NOT EXISTS (
+            SELECT 1 FROM gate_tokens
+             WHERE story_id = NEW.id
+               AND action = 'archive'
+               AND consumed_at_ms IS NULL
+               AND expires_at_ms > CAST(strftime('%s','now') AS INTEGER) * 1000
+          );
+          UPDATE gate_tokens SET consumed_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000
+           WHERE story_id = NEW.id AND action = 'archive' AND consumed_at_ms IS NULL;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_story_complete_gate
+        BEFORE UPDATE OF status ON flow_stories
+        WHEN NEW.status = 'done'
+         AND COALESCE(OLD.status,'') != 'done'
+         AND EXISTS (
+           SELECT 1 FROM gate_policy p
+            WHERE p.enforce = 1 AND p.project_id IN (NEW.project_id, '')
+         )
+        BEGIN
+          SELECT RAISE(ABORT, 'gate_blocked: complete requires gate_token')
+          WHERE NOT EXISTS (
+            SELECT 1 FROM gate_tokens
+             WHERE story_id = NEW.id
+               AND action = 'complete'
+               AND consumed_at_ms IS NULL
+               AND expires_at_ms > CAST(strftime('%s','now') AS INTEGER) * 1000
+          );
+          UPDATE gate_tokens SET consumed_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000
+           WHERE story_id = NEW.id AND action = 'complete' AND consumed_at_ms IS NULL;
+        END;
+
+        -- ═════ 025_api_keys.sql · 对外 API 凭据（一机一把、只存哈希）═════
+
+        CREATE TABLE IF NOT EXISTS agent_keys (
+          key_hash      TEXT PRIMARY KEY,
+          uid           TEXT NOT NULL,
+          label         TEXT NOT NULL DEFAULT '',
+          aud           TEXT NOT NULL,
+          status        TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','revoked')),
+          authz_epoch   INTEGER NOT NULL DEFAULT 0,
+          created_at_ms INTEGER NOT NULL,
+          expires_at_ms INTEGER,
+          revoked_at_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_keys_uid ON agent_keys(uid, status);
+
+        -- ═════ 026_soft_delete_and_override.sql · 软删与人类覆盖留痕 ═════
+
+        CREATE INDEX IF NOT EXISTS idx_fs_alive_page
+          ON flow_stories(project_id, updated_at, id) WHERE deleted_at_ms IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_fs_deleted
+          ON flow_stories(deleted_at_ms) WHERE deleted_at_ms IS NOT NULL;
+        """
+    )
+    # jscpd:ignore-end
+
+    # 投影列**只在刚补上**时回填（同 _ensure_story_creator_column 的理由：
+    # ensure_schema 被每次读调用，无条件 UPDATE 等于让只读路径每次抢写锁）。
+    # 023 的触发器只保证**此后**的绑定同步 project_id；存量绑定行的投影得补一次，
+    # 否则 api 的 stories 列表读出来是空串 —— 真相（绑定表）明明在。
+    if "flow_stories.project_id" in added:
+        conn.execute(
+            "UPDATE flow_stories SET project_id = COALESCE(("
+            "  SELECT b.project_id FROM story_project_bindings b"
+            "   WHERE b.story_id = flow_stories.id AND b.unbound_at IS NULL"
+            "   ORDER BY b.id DESC LIMIT 1), '')"
+            " WHERE project_id = ''"
+        )
 
 
 def _ensure_story_trigger_columns(conn: sqlite3.Connection) -> None:

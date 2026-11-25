@@ -1,8 +1,9 @@
 """批 0 地基模块测试共用的临时库（**不是** test_*.py，pytest 不收集）。
 
-做法：先用**真实**的 ``flow_db.ensure_schema()`` 建出存量表（不手抄 DDL，
-避免测试与生产 schema 漂移），再执行 ``docs/contracts/state-integrity-schema.sql``
-（权威契约文件）装上新表。
+做法：先用**真实**的 ``flow_db.ensure_schema()`` 建库（不手抄 DDL，避免测试与
+生产 schema 漂移）。``ensure_schema()`` 现在自己就落地 023/024/025/026 的
+表与新增列，所以 ``docs/contracts/state-integrity-schema.sql`` 只作**兜底**：
+列已齐就一条都不执行（再跑一遍 ``ALTER TABLE ... ADD COLUMN`` 会 duplicate column）。
 
 ``accounts`` / ``agent_relations`` 不在契约文件里（设计文档假设它们已存在，
 但仓库内目前没有这两张表）—— 这里按设计语义最小化建出来，只用于验证
@@ -46,7 +47,13 @@ def make_db(path: str | Path, *, with_contract: bool = True) -> sqlite3.Connecti
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     if with_contract:
-        conn.executescript(CONTRACT_SQL.read_text(encoding="utf-8"))
+        # 🔴 契约层已由 ``ensure_schema()`` 自己落地（023/025/026 的部署缺口修复：
+        #    生产 flow.db 不跑 MigrationRunner，表必须在运行时自愈）。这里的契约文件
+        #    因此从「必装的第二步」降级为**兜底**：列已齐就一条都不执行 ——
+        #    再跑一遍 ``ALTER TABLE ... ADD COLUMN`` 会 ``duplicate column name``。
+        story_cols = {row[1] for row in conn.execute("PRAGMA table_info(flow_stories)")}
+        if "revision" not in story_cols or "deleted_at_ms" not in story_cols:
+            conn.executescript(CONTRACT_SQL.read_text(encoding="utf-8"))
     conn.executescript(IDENTITY_DDL)
     conn.commit()
     return conn

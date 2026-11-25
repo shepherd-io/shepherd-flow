@@ -10,6 +10,13 @@
 --
 -- 迁移编号纪律：021 / 022 已被 business_lines 占用，本文件用 023、门禁用 024。
 --
+-- 🔴 运行时由 ensure_schema 落地：本文件是**可审阅的契约与 repair 基线**；
+--    生产 ``flow.db`` 不跑 MigrationRunner（``run_all()`` 会 ALTER 本库没有的表），
+--    这些 DDL 由 ``src/shepherd/flow/db.py::_ensure_state_integrity_schema()``
+--    在运行时幂等补齐（同 migrations/020 的口径）。**改本文件必须同步改那里**，
+--    否则会出现「迁移有表、生产库没有」的静默缺表（api/ 起不来、commands 报
+--    ``no such table``）。
+--
 -- 表还没建出来时：本文件头声明了 ``requires-table`` —— 库上缺其中任一张
 -- （例如只装迁移账本的 memory.db），MigrationRunner 会**整个文件跳过**并记 WARN，
 -- 一条语句都不执行（见 migration_runner.py 的 apply 说明）。

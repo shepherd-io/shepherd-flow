@@ -435,11 +435,15 @@ def test_complete_passes_when_gate_disabled(world):
 
 
 def test_complete_blocked_when_gate_enforced(world):
-    world.conn.executescript(
-        "CREATE TABLE IF NOT EXISTS gate_policy ("
-        " project_id TEXT PRIMARY KEY, enforce INTEGER NOT NULL DEFAULT 0)"
+    # ``gate_policy`` 由 024 的运行时落地（ensure_schema）建好 —— 空表 = 全关，
+    # 所以「开闸」就是插一行 enforce=1。**不再自己拼一张简化表**：那张表与 024 的
+    # 真实列（updated_at_ms / updated_by NOT NULL）打架，CREATE IF NOT EXISTS 会
+    # 变成空操作，随后 INSERT 撞 NOT NULL。
+    world.conn.execute(
+        "INSERT INTO gate_policy (project_id, enforce, updated_at_ms, updated_by) "
+        "VALUES (?, 1, 1, 'tester')",
+        (PRJ,),
     )
-    world.conn.execute("INSERT INTO gate_policy (project_id, enforce) VALUES (?, 1)", (PRJ,))
     world.conn.commit()
     story_id = world.story("门禁启用")
     world.task(story_id)  # 未完成的任务 ⇒ unfinished_task / unfinished_phase
@@ -515,7 +519,12 @@ def test_release_claim_by_other_subject_is_denied(world):
 
 def test_missing_migration_is_explicit(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent.db"))
-    conn = fx.make_db(tmp_path / "legacy.db", with_contract=False)
+    conn = fx.make_db(tmp_path / "legacy.db")
+    # ensure_schema 现在会**自己**落地契约层（023/025/026 的部署缺口修复）⇒
+    # 「迁移未装」的老库形态得显式拆掉契约表，否则这条用例的前提不成立
+    # （缺表判据根本没机会触发）。
+    conn.executescript("DROP TABLE project_members; DROP TABLE domain_events;")
+    conn.commit()
     result = commands.create_story(
         subjects.Credential("agent-a"),
         project_id=PRJ,

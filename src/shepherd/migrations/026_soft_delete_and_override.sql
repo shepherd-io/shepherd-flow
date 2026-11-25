@@ -5,6 +5,11 @@
 --
 -- requires-table: flow_stories
 --
+-- 🔴 运行时由 ensure_schema 落地：本文件是**可审阅的契约与 repair 基线**；生产
+--    ``flow.db`` 不跑 MigrationRunner，这两列与两个部分索引由
+--    ``src/shepherd/flow/db.py::_ensure_state_integrity_schema()`` 在运行时幂等补齐
+--    （同 migrations/020 的口径）。**改本文件必须同步改那里**。
+--
 -- 两个列，都是 nullable / 带默认值，存量读取路径按列名取值 ⇒ 忽略新列：
 --
 --   deleted_at_ms            INTEGER  —— 非空 = 已软删（UTC epoch 毫秒，列名守 *_at_ms 纪律）

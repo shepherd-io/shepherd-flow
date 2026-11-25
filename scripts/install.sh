@@ -1899,6 +1899,55 @@ except Exception:
         esac
       done
     fi
+
+    # ── F3 运行时 schema（flow.db 专项）────────────────────────────────
+    # 为什么单列一项：``flow.db`` **不归** MigrationRunner 管 —— 它的表由
+    # ``flow/db.py::ensure_schema()`` 在运行期幂等自愈（见 migrations/020 头注释与
+    # 本函数 F2 段的说明）。所以 F2 对它只能报「非迁移系统管理」，**看不出缺表**；
+    # 而缺表的真实表现是 api/ 起不来（认证要 agent_keys、读模型要 project_members）、
+    # flow/commands.py 一调就 ``no such table``，且都在**启动之后**才炸。
+    # 这里按「本版本必需表/列清单」提前点名 —— 清单的唯一真源是
+    # ``src/shepherd/flow/db.py`` 的 RUNTIME_REQUIRED_TABLES / _RUNTIME_COLUMN_DDL，
+    # bash 侧不另抄一份（抄一份就会随版本漂移）。
+    for db in "${dbs[@]}"; do
+      case "${db##*/}" in
+        flow.db)
+          if [ -z "$py" ]; then
+            doctor_warn "F3 运行时 schema" \
+              "${db##*/}: 无框架解释器 ⇒ 盘不出本版本必需表（取不到）" ""
+          else
+            f3="$("$py" -c '
+import sys
+try:
+    from shepherd.flow.db import missing_runtime_schema
+except Exception:
+    print("unresolved")
+    raise SystemExit(0)
+report = missing_runtime_schema(sys.argv[1])
+if report.get("error"):
+    print("unresolved")
+    raise SystemExit(0)
+missing = ["table:" + name for name in report.get("missing_tables") or []]
+missing += ["column:" + name for name in report.get("missing_columns") or []]
+print("ok" if not missing else "missing=" + ",".join(missing))
+' "$db" 2>/dev/null || true)"
+            case "$f3" in
+              ok)
+                doctor_ok "F3 运行时 schema" \
+                  "${db##*/}: 本版本必需表/列齐全（ensure_schema 已落地）" ;;
+              missing=*)
+                f3_list="${f3#missing=}"
+                f3_n="$(printf '%s' "$f3_list" | tr ',' '\n' | grep -c . || true)"
+                doctor_fail "F3 运行时 schema" \
+                  "${db##*/}: 缺本版本必需对象 $f3_n 项（$f3_list）—— api/ 起不来、flow/commands.py 一调就 no such table" \
+                  "SHEPHERD_FLOW_DB_PATH=$db $fixpy -c 'from shepherd.flow.db import ensure_schema; ensure_schema()'" ;;
+              *)
+                doctor_warn "F3 运行时 schema" \
+                  "${db##*/}: 盘不出本版本必需表（取不到）" "" ;;
+            esac
+          fi ;;
+      esac
+    done
   fi
 
   # ── G 出站可达性（只握手、不调用）────────────────────────────────────

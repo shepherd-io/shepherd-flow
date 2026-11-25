@@ -17,6 +17,12 @@
 --
 -- requires-table: flow_stories
 --
+-- 🔴 运行时由 ensure_schema 落地：本文件是**可审阅的契约与 repair 基线**；生产
+--    ``flow.db`` 不跑 MigrationRunner，``agent_keys`` 表由
+--    ``src/shepherd/flow/db.py::_ensure_state_integrity_schema()`` 在运行时幂等补齐
+--    （同 migrations/020 的口径）。**改本文件必须同步改那里**，否则 api/ 认证会
+--    因为「迁移有表、生产库没有」而永远 503。
+--
 -- 幂等：全部 IF NOT EXISTS；不插任何数据行（没有默认凭据 = 装完谁也进不来，
 -- 必须显式铸一把，这是有意的「默认拒绝」）。
 

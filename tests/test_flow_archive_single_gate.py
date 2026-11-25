@@ -182,11 +182,10 @@ def test_auto_archive_path_asks_once_and_archives_when_closed(db, monkeypatch):
 
 def test_enforced_gate_blocks_and_writes_nothing(db, caplog):
     """开启态 + 有 blocker ⇒ 抛 GateBlocked，**一行状态都不写**。"""
-    db.executescript(
-        "CREATE TABLE IF NOT EXISTS gate_policy (project_id TEXT PRIMARY KEY, enforce INTEGER"
-        " NOT NULL DEFAULT 0)"
+    db.execute(
+        "INSERT INTO gate_policy (project_id, enforce, updated_at_ms, updated_by) "
+        "VALUES ('', 1, 1, 'tester')"
     )
-    db.execute("INSERT INTO gate_policy (project_id, enforce) VALUES ('', 1)")
     _story(db, story_id="story-blocked", creator="agent-x#2")
     db.execute(
         "INSERT INTO flow_phases (id, story_id, title, sequence, status)"
