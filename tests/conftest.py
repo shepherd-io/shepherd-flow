@@ -98,8 +98,18 @@ def _isolate_flow_db(tmp_path, monkeypatch):
     repo root) — patch both, since ``avatar._connect`` reads ``DB_PATH`` at call
     time either way. Tests that want their own flow.db still win: they
     monkeypatch the same attributes afterwards.
+
+    ⚠️ **环境变量是第二条入口，必须一起覆盖**：会话级只把
+    ``SHEPHERD_FLOW_DB_PATH`` 钉到**共享**的 ``<test data dir>/flow.db``（见本文件
+    顶部），而 ``paths.get_flow_db_path()`` 是**调用期**读环境变量的 ——
+    ``cron/scheduler.py::_run_backup()``、story carrier 等都走这条出口。只 patch
+    模块属性的话，这些调用方会读到那份**跨用例共享**的文件：先跑的用例建过它、
+    但只有部分表 ⇒ 备份逐表核对 14 张状态表时缺表 ⇒ ``status="incomplete"``
+    （实测：单文件跑 43 passed，全量跑才红 —— 顺序相关的假红）。
+    两条入口同时钉住，隔离才闭环。
     """
     flow_path = str(tmp_path / "flow-test.db")
+    monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", flow_path)
     for name in ("shepherd.flow.db", "src.shepherd.flow.db"):
         try:
             module = importlib.import_module(name)

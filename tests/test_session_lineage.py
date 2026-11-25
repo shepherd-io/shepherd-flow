@@ -33,6 +33,13 @@ from shepherd.migration_runner import MigrationRunner
 MIGRATIONS_DIR = (
     os.path.join(os.path.dirname(__file__), "..", "src", "shepherd", "migrations")
 )
+#: 载体专属迁移目录（``carrier-db: runtime``）——027/028 已迁出基线目录：
+#: 它们讲的是 ``sessions`` / ``session_bindings``，属 runtime.db 的载体。
+#: 拿默认目录跑 027 只会「找不到它」，拿 runtime 目录跑 non-runtime 库则会被
+#: 载体声明整文件跳过（ADR 2026-11-26）⇒ 目录和库名必须成对。
+RUNTIME_MIGRATIONS_DIR = (
+    os.path.join(os.path.dirname(__file__), "..", "src", "shepherd", "migrations-runtime")
+)
 
 #: 模拟「v15 库」时保留的最高迁移版本（016 会话血缘之前的历史）
 V15_MAX_VERSION = 15
@@ -710,7 +717,10 @@ def _migrations_upto(tmp_path, max_version: int) -> str:
 class TestMigration027:
 
     def test_027_adds_chat_scope_and_cleans_residue(self, tmp_path):
-        db = str(tmp_path / "memory.db")
+        # 027 属 runtime 载体：① 库必须叫 runtime.db（载体按**库文件名**判定，
+        # 叫 memory.db 会被判为错配 ⇒ 整文件跳过 + 账本照记 ⇒ 断言依旧红）；
+        # ② migrations_dir 必须指向 migrations-runtime/（默认目录里已没有 027）。
+        db = str(tmp_path / "runtime.db")
         pre_dir = _migrations_upto(tmp_path, 26)
         pre = MigrationRunner(db_path=db, migrations_dir=pre_dir)
         assert len(pre.run_all()) == 26
@@ -741,9 +751,9 @@ class TestMigration027:
         conn.commit()
         conn.close()
 
-        runner = MigrationRunner(db_path=db, migrations_dir=MIGRATIONS_DIR)
+        runner = MigrationRunner(db_path=db, migrations_dir=RUNTIME_MIGRATIONS_DIR)
         pending = [m for m in runner.get_pending_migrations() if m.version == 27]
-        assert pending, "027 在 v26 库上应当是待应用状态"
+        assert pending, "027 在 v26 库上应当是待应用状态（runtime 目录 + runtime.db）"
         for mig in pending:
             runner.apply(mig)
 
