@@ -60,7 +60,8 @@
 - [design/api-and-state-integrity.md](design/api-and-state-integrity.md) — 权威边界、身份四级判定、领取与租约、交付与独立验收、发布门禁、风险取舍
 - [contracts/release-gate.md](contracts/release-gate.md) — 门禁契约：release_gate / gate_token / 触发器兜底 / 代码托管钩子契约
 - [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，19 个操作）
-- [contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql) — schema 契约草案（13 张表 + 9 个触发器，**未启用**）
+- [contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql) — 核心 schema（纯增量，13 张表，**默认安全**）
+- [contracts/release-gate-schema.sql](contracts/release-gate-schema.sql) — 门禁层（`gate_policy` 空表时完全不生效）
 
 ## 文档 ↔ 代码映射
 

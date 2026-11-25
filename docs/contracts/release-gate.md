@@ -2,7 +2,24 @@
 
 > 状态：设计中（契约已冻结，尚未实现）
 > 对应设计：[api-and-state-integrity.md](../design/api-and-state-integrity.md) §9
-> 对应 schema：[state-integrity-schema.sql](state-integrity-schema.sql)
+> 对应 schema：[state-integrity-schema.sql](state-integrity-schema.sql)（核心） + [release-gate-schema.sql](release-gate-schema.sql)（可选层）
+
+---
+
+## 零、隔离：装 ≠ 启用
+
+门禁是**可选层**，与核心 schema 分开：
+
+- `state-integrity-schema.sql` —— 纯增量（加列、加表、加索引），执行后对现有行为零影响
+- `release-gate-schema.sql` —— 门禁表与触发器，执行后**仍不影响任何现有行为**
+
+原因：触发器带 `WHEN EXISTS (SELECT 1 FROM gate_policy p WHERE p.enforce=1 AND p.project_id IN (NEW.project_id,''))`。`gate_policy` 空表时该子句恒为假，触发器不执行任何语句。
+
+开关按项目生效，`project_id=''` 表示全局，但**不预置**。因此：
+
+- 单独使用内核的实例：即使两个 schema 都执行了，归档与完成照旧
+- 需要门禁的项目：插入一行 `gate_policy`，立即生效，不需要重启
+- 回滚：`UPDATE gate_policy SET enforce=0`，一行 SQL
 
 ---
 
@@ -84,11 +101,14 @@ token 不是通行证，是「这次检查的快照凭证」。5 分钟足够从
 
 ## 六、灰度
 
-不能一步切换：一次性红掉大量测试，而且历史数据里「已完成但未验收」的 Story 会立刻无法归档。
+不能一步切换：历史数据里「已完成但未验收」的 Story 会立刻无法归档。
 
-1. **影子模式**：调用 gate，只记录 blockers，不阻断。观察真实数据的红率
-2. **阻断模式**：待收口超时改为「标记待人工处理」；人类路径改 override；此时才装触发器
-3. **收口**：删除旧分支判断，gate 成为唯一判据
+1. **装 schema，不启用**：两个 schema 都可以直接执行，`gate_policy` 为空 ⇒ 行为不变
+2. **改调用方**：四条归档路径与完成路径改为先问 `release_gate`，但仍只记录 blockers、不阻断
+3. **置 `enforce=1`**：只对目标项目打开。此时才开始真正拦截
+4. **收口**：删掉旧分支判断，gate 成为唯一判据
+
+顺序反了会很痛：先置 `enforce=1` 再改调用方，等于在存量数据上直接开闸。
 
 ---
 

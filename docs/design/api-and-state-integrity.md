@@ -224,6 +224,16 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 
 ## 九、门禁
 
+### 9.0 隔离原则：默认不改变任何现有行为
+
+内核被单独使用时，不能因为装了这套东西而改变行为。三条落地方式：
+
+1. **schema 拆两层**。`state-integrity-schema.sql` 是纯增量（加列、加表、加索引），装完对现有行为零影响；`release-gate-schema.sql` 是可选层，单独执行。
+2. **开关是数据行，不是编译期常量**。`gate_policy(project_id, enforce)`，空表 = 全关。触发器带 `WHEN EXISTS(... enforce=1 ...)`，没有 policy 行时条件不成立，触发器形同不存在。切换靠一行 INSERT/UPDATE，不重启。
+3. **按项目生效**。`project_id = ''` 表示全局，但**不预置这一行**。只有显式启用的项目才受约束，其余项目（以及没有项目绑定的 Story）走的还是原路径。
+
+因此：安装 ≠ 启用。单独使用内核的实例，即使执行了两个 schema，行为与之前完全一致。
+
 ### 9.1 单一函数
 
 `release_gate(story_id, action)`，纯读，返回全部 blockers（不是遇到第一个就停）。
@@ -238,17 +248,22 @@ blocker 编码：`unfinished_phase`、`unfinished_task`、`open_bug`、`missing_
 
 Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `gate_tokens` 存在未消费且未过期的行，不存在即 `RAISE(ABORT)`。它能拦住手工改库、卡片回调、以及以后任何人新加的第 N 条路径。
 
+**但触发器只在 `gate_policy` 对该项目 `enforce=1` 时才进入判定。** 没有 policy 行，`WHEN` 子句不成立，触发器不执行任何语句。这是「装了就生效」与「单独使用不受影响」能同时成立的关键。
+
 ### 9.4 人类 override 不是绕过
 
 人类归档不再「不检查」，而是「检查后可以显式覆盖」：返回 blockers，人类确认原因，签发的 token 带 `override_reason`，永久显示在 Story 上并写审计。
 
-### 9.5 灰度三步
+### 9.5 灰度
 
-1. **影子模式**：调用 gate 但只记录 blockers，不阻断。观察真实数据有多少会红
-2. **阻断模式**：待收口超时改为「标记待人工处理」；人类路径改 override；此时才装触发器
-3. **收口**：删除旧分支判断，gate 成为唯一判据
+1. **装 schema（不启用）**：核心 schema + 门禁 schema 都可以直接执行。`gate_policy` 为空 ⇒ 所有触发器条件不成立，行为与现在完全一致
+2. **影子模式**：只对目标项目把 `enforce=1`，但 `release_gate` 的调用方只记录 blockers、不阻断（触发器此时会拦，所以影子期先不置 1）
+3. **切换**：把调用方从「只记录」改为「不通过就不写」，并把 `enforce` 置 1
+4. **收口**：删掉旧分支判断，gate 成为唯一判据
 
-顺序反了会很痛：先装触发器，历史数据里那些「已完成但未验收」的 Story 立刻无法归档。
+顺序反了会很痛：先置 `enforce=1` 再改调用方，历史数据里那些「已完成但未验收」的 Story 会立刻无法归档。
+
+回滚是一行 SQL：`UPDATE gate_policy SET enforce=0`。不需要重启，也不影响已签发的 token（它本来就 5 分钟过期）。
 
 ---
 
@@ -262,17 +277,17 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 
 ## 十一、数据模型
 
-见 [state-integrity-schema.sql](../contracts/state-integrity-schema.sql)。分组：
+见 [state-integrity-schema.sql](../contracts/state-integrity-schema.sql)（纯增量，默认安全）与 [release-gate-schema.sql](../contracts/release-gate-schema.sql)（可选层，默认关闭）。分组：
 
 - 授权：`project_members`、`pending_grants`、`project_field_defs`
 - 领取：`task_claims`、`task_dependencies`
 - 执行：`runs`
 - 交付：`delivery_manifests`、`acceptance_tasks`
 - 身份：`git_identities`、`pushed_commits`
-- 门禁：`gate_tokens`
+- 门禁（可选层）：`gate_policy`、`gate_tokens`
 - 运行时：`domain_events`、`idempotency_keys`
 
-对既有表的扩展只有三列：`flow_stories.revision`、`flow_stories.project_id`（绑定表的投影）、`flow_tasks.revision` / `metadata` / `verified_delivery_id`。
+对既有表的扩展只有五列：`flow_stories.revision`、`flow_stories.project_id`（绑定表的投影）、`flow_tasks.revision`、`flow_tasks.metadata`、`flow_tasks.verified_delivery_id`。全部带默认值，且现有读取路径按列名取值、忽略新增列。
 
 时间一律 UTC epoch 毫秒，列名 `*_at_ms`。不复用现有的本地时间字符串列做比较——跨时区会静默算错。
 

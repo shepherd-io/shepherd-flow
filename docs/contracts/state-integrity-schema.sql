@@ -236,55 +236,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_at_open
 CREATE INDEX IF NOT EXISTS idx_at_assignee ON acceptance_tasks(assignee_uid, state);
 
 -- ─────────────────────────────────────────────────────────────
--- 八、门禁：gate_token + 归档触发器
+-- 八、发布门禁 → 见 release-gate-schema.sql（默认不启用）
+--
+--     门禁表与归档/完成触发器**刻意不放在本文件**：
+--     本文件是纯增量（加列、加表、加索引），安装后对现有行为零影响；
+--     门禁一旦默认生效，存量「已完成但未验收」的 Story 会立刻无法归档。
+--     需要启用时另行执行 release-gate-schema.sql，并按项目打开 gate_policy。
 -- ─────────────────────────────────────────────────────────────
-
-CREATE TABLE IF NOT EXISTS gate_tokens (
-  token           TEXT PRIMARY KEY,
-  story_id        TEXT NOT NULL,
-  action          TEXT NOT NULL CHECK (action IN ('complete','archive')),
-  issued_by       TEXT NOT NULL,
-  issued_at_ms    INTEGER NOT NULL,
-  expires_at_ms   INTEGER NOT NULL,
-  consumed_at_ms  INTEGER,
-  override_reason TEXT NOT NULL DEFAULT ''      -- 非空 = 人类 override，必须留痕
-);
-CREATE INDEX IF NOT EXISTS idx_gt_story ON gate_tokens(story_id, action);
-
--- 🔴 归档必须持有未消费且未过期的 gate_token。
---    这条触发器让"绕过 release_gate() 直接 UPDATE"也拦得住。
-CREATE TRIGGER IF NOT EXISTS trg_story_archive_gate
-BEFORE UPDATE OF status ON flow_stories
-WHEN NEW.status = 'archived' AND COALESCE(OLD.status,'') != 'archived'
-BEGIN
-  SELECT RAISE(ABORT, 'gate_blocked: archive requires gate_token')
-  WHERE NOT EXISTS (
-    SELECT 1 FROM gate_tokens
-     WHERE story_id = NEW.id
-       AND action = 'archive'
-       AND consumed_at_ms IS NULL
-       AND expires_at_ms > CAST(strftime('%s','now') AS INTEGER) * 1000
-  );
-  UPDATE gate_tokens SET consumed_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000
-   WHERE story_id = NEW.id AND action = 'archive' AND consumed_at_ms IS NULL;
-END;
-
--- 完成（status='done'）同样要有 token
-CREATE TRIGGER IF NOT EXISTS trg_story_complete_gate
-BEFORE UPDATE OF status ON flow_stories
-WHEN NEW.status = 'done' AND COALESCE(OLD.status,'') != 'done'
-BEGIN
-  SELECT RAISE(ABORT, 'gate_blocked: complete requires gate_token')
-  WHERE NOT EXISTS (
-    SELECT 1 FROM gate_tokens
-     WHERE story_id = NEW.id
-       AND action = 'complete'
-       AND consumed_at_ms IS NULL
-       AND expires_at_ms > CAST(strftime('%s','now') AS INTEGER) * 1000
-  );
-  UPDATE gate_tokens SET consumed_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000
-   WHERE story_id = NEW.id AND action = 'complete' AND consumed_at_ms IS NULL;
-END;
 
 -- ─────────────────────────────────────────────────────────────
 -- 九、审计与幂等
@@ -362,24 +320,13 @@ BEGIN
 END;
 
 -- ─────────────────────────────────────────────────────────────
--- 十一、revision 自动递增（安全网）
---      命令服务应显式 `SET revision = revision + 1 WHERE revision = ?`；
---      这条触发器兜住历史路径（CLI / 飞书工具 / 卡片回调）。
+-- 十一、revision 由写入方显式递增（不加触发器）
+--
+--     命令服务一律 `UPDATE ... SET revision = revision + 1 WHERE id = ? AND revision = ?`。
+--     刻意不给存量路径加自增触发器：那会让每一次普通写入多一次 UPDATE（写放大），
+--     而存量路径并不需要乐观锁 —— 对单独使用的实例是无谓的行为改变。
+--     读接口只在启用门禁的项目上开放时，revision 才有意义。
 -- ─────────────────────────────────────────────────────────────
-
-CREATE TRIGGER IF NOT EXISTS trg_story_rev
-AFTER UPDATE ON flow_stories
-WHEN NEW.revision = OLD.revision
-BEGIN
-  UPDATE flow_stories SET revision = OLD.revision + 1 WHERE id = NEW.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_task_rev
-AFTER UPDATE ON flow_tasks
-WHEN NEW.revision = OLD.revision
-BEGIN
-  UPDATE flow_tasks SET revision = OLD.revision + 1 WHERE id = NEW.id;
-END;
 
 -- ─────────────────────────────────────────────────────────────
 -- 十二、分页索引
@@ -389,3 +336,22 @@ CREATE INDEX IF NOT EXISTS idx_fs_project_page
   ON flow_stories(project_id, updated_at, id);
 CREATE INDEX IF NOT EXISTS idx_ft_story_page
   ON flow_tasks(story_id, sequence, id);
+
+-- ─────────────────────────────────────────────────────────────
+-- 十三、有交付记录的任务禁止物理删除
+--
+--     这是**数据条件**触发器，不依赖任何开关：
+--     从没产生过交付的 Story 照旧可以 delete（单独使用的实例完全不受影响）；
+--     一旦某条任务有了未被顶替的交付，物理删除会连证据一起抹掉 ⇒ 只能归档。
+--     注意 delete_story() 先删 flow_tasks，所以守卫挂在这里才拦得住。
+-- ─────────────────────────────────────────────────────────────
+
+CREATE TRIGGER IF NOT EXISTS trg_task_no_delete_with_delivery
+BEFORE DELETE ON flow_tasks
+WHEN EXISTS (
+  SELECT 1 FROM delivery_manifests d
+   WHERE d.task_id = OLD.id AND d.state != 'superseded'
+)
+BEGIN
+  SELECT RAISE(ABORT, 'task_has_delivery: archive instead of delete');
+END;

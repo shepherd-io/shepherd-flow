@@ -44,8 +44,9 @@
   3. **门禁收敛**：`release_gate()` 唯一判定，通过后签发一次性、5 分钟有效的 `gate_token`；`BEFORE UPDATE` 触发器校验 token，使手工改库与未来新增路径同样被拦。
   4. **身份与授权分离**：认证（凭据）、账号状态、项目角色、任务职责四级各自判定；「在线」不参与任何一级；验收独立性比到 owner 级，而非 uid 级。
 - **Consequences**：
-  - 触发器一旦生效，存量「已完成但未验收」的 Story 会立刻无法归档 ⇒ 必须按影子模式、阻断模式、收口三步灰度
+  - 触发器一旦对某项目生效，该项目存量「已完成但未验收」的 Story 会立刻无法归档 ⇒ 必须按「装 schema 不启用 → 改调用方只记录 → 置 `enforce=1` → 收口」四步灰度
   - 存量测试会红（归档与完成相关断言），这是门禁真的生效的证据，不是回归
+  - **装 ≠ 启用**：门禁表与触发器单独成一层，开关是 `gate_policy` 数据行；空表时触发器条件恒假，单独使用内核的实例行为不变
   - SQLite 单写者成为并发上限；内部平台量级够用，多租户化前需把方言隔离在一层
   - 跨机场景下平台只能保证权威状态不被旧执行者污染，不能保证它没有产生副作用；该限制须写入产品语义
 - **相关**：[design/api-and-state-integrity.md](design/api-and-state-integrity.md)、[contracts/release-gate.md](contracts/release-gate.md)、[contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql)
