@@ -37,6 +37,12 @@ CODE_INTERNAL_ERROR = "internal_error"
 CODE_INVALID_ARGUMENT = "invalid_argument"
 CODE_INVALID_CURSOR = "invalid_cursor"
 CODE_OFFSET_NOT_SUPPORTED = "offset_not_supported"
+#: 501 族（批次 A 写路由骨架）：契约里有、实现里还没有。
+#: ⚠️ ``not_implemented`` **尚未**进 ``docs/contracts/api-v1.yaml`` 的 ``Error.code``
+#: enum —— 本批明确禁止改契约文件（它是真源、只读），而 501 占位
+#: 又是本批的硬判据。这是**已记账的漂移**：契约侧补 enum 由契约 owner 在写侧
+#: 批次一并处理；在那之前这里如实登记，不靠「悄悄复用别的 code」蒙混过去。
+CODE_NOT_IMPLEMENTED = "not_implemented"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -53,6 +59,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_INVALID_ARGUMENT,
         CODE_INVALID_CURSOR,
         CODE_OFFSET_NOT_SUPPORTED,
+        CODE_NOT_IMPLEMENTED,
     }
 )
 
@@ -180,12 +187,43 @@ def offset_not_supported() -> ApiError:
     return ApiError(code=CODE_OFFSET_NOT_SUPPORTED, http_status=400, details={"reason": "offset"})
 
 
-def method_not_allowed(method: str) -> ApiError:
-    """[只读] 版本没有写接口：GET 以外一律 405（不是 404，避免让客户端以为路由写错）。"""
+def unsupported_media_type(reason: str = "content_type") -> ApiError:
+    """415：请求体存在（或该操作要求请求体），却不是 ``application/json``。
+
+    code 复用 ``invalid_argument``：契约 enum 里没有独立的 415 码，而写骨架这张卡
+    不允许改契约文件 —— 状态码 + ``details.reason`` 已足够让客户端分支。
+    """
+    return ApiError(
+        code=CODE_INVALID_ARGUMENT,
+        http_status=415,
+        details={"reason": reason, "expected": "application/json"},
+    )
+
+
+def not_implemented(route: str, *, operation: str = "") -> ApiError:
+    """501：路由在、动作还没落地（契约里有、实现里没有）。
+
+    🔴 刻意不是 404：404 说「这个路由不存在」，客户端会去改 URL；501 说「服务端
+    还没实现这个动作」，客户端会去升级服务端。两者混用等于把「升级」误导成「改错」。
+    """
+    return ApiError(
+        code=CODE_NOT_IMPLEMENTED,
+        http_status=501,
+        details={"reason": "not_implemented", "route": route, "operation": operation},
+        retryable=False,
+    )
+
+
+def method_not_allowed(method: str, *, read_only: bool = True) -> ApiError:
+    """方法不被该路径接受：405（不是 404，避免让客户端以为路由写错）。
+
+    ``read_only`` 区分两种现场：读侧「这个版本根本没有写接口」（历史包围场景，
+    逐字保持不变），写侧「路由有、只是方法不对」。
+    """
     return ApiError(
         code=CODE_INVALID_ARGUMENT,
         http_status=405,
-        details={"reason": "method_not_allowed", "method": method, "read_only": True},
+        details={"reason": "method_not_allowed", "method": method, "read_only": read_only},
     )
 
 
@@ -222,6 +260,7 @@ __all__ = [
     "CODE_INTERNAL_ERROR",
     "CODE_INVALID_ARGUMENT",
     "CODE_INVALID_CURSOR",
+    "CODE_NOT_IMPLEMENTED",
     "CODE_OFFSET_NOT_SUPPORTED",
     "CODE_PROJECT_NOT_FOUND",
     "CODE_STORY_NOT_FOUND",
@@ -236,6 +275,7 @@ __all__ = [
     "invalid_argument",
     "invalid_cursor",
     "method_not_allowed",
+    "not_implemented",
     "offset_not_supported",
     "project_hidden",
     "story_hidden",

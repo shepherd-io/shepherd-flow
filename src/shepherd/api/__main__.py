@@ -27,7 +27,7 @@ import threading
 from collections.abc import Sequence
 
 from shepherd.api import db as db_access
-from shepherd.api.app import SERVICE_VERSION, ApiApp, Config
+from shepherd.api.app import SERVICE_VERSION, ApiApp, Config, contract_coverage
 from shepherd.api.server import DEFAULT_HOST, DEFAULT_PORT, serve
 
 
@@ -71,8 +71,22 @@ def _readiness(config: Config) -> dict:
         report = db_access.readiness(conn, strict_readonly=readonly)
     finally:
         db_access.close_quietly(conn)
+    report["contract_covered"] = _contract_covered()
     report.update({"service": config.service, "version": SERVICE_VERSION})
     return report
+
+
+def _contract_covered() -> str:
+    """契约覆盖度（**由 yaml 与路由表算出**，不是常量）。
+
+    契约文件缺失/不可解析**不得**让就绪探针判死：``ready`` 讲的是「库读得到、
+    迁移跑完了」，契约文档是仓库资产（打包安装时可能没带）—— 这里如实降级成
+    ``unknown`` 并附原因，不假装覆盖住了。
+    """
+    try:
+        return str(contract_coverage()["contract_covered"])
+    except Exception as exc:  # noqa: BLE001 - 文档缺失不是服务故障
+        return f"unknown({type(exc).__name__})"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
