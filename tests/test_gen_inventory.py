@@ -3,8 +3,9 @@
 设计文档 · Design: docs/design/coding-flow.md（护栏一）
 
 覆盖 · Coverage:
-  - 真实源码生成：模块 19 / 工具 ≥24 / 技能含 coding-flow + coding-philosophy
-  - 头部新鲜度标记：生成时间 + git hash + 计数齐全
+  - 真实源码生成：模块 20 / 工具 ≥20 / 技能含 coding-flow + coding-philosophy
+  - 迁移数量**从磁盘现算**（新增 NNN_*.sql 不该让本文件变红）
+  - 头部新鲜度标记：生成时间 + 计数齐全（v2.2 起不再含 git hash）
   - 确定性小树：模块职责 docstring、公开 API 跳过私有、工具 name+description、
     SKILL.md frontmatter、migrations 版本号
   - run_cli 入口：--refresh 生成 + 打印路径
@@ -28,6 +29,17 @@ from shepherd.tools.gen_inventory import (
 from shepherd.paths import get_framework_root
 
 SRC_DIR = Path(get_framework_root()) / "src" / "shepherd"
+MIGRATIONS_DIR = SRC_DIR / "migrations"
+
+
+def migration_files() -> list[str]:
+    """真实迁移文件清单 —— 从磁盘现算。
+
+    迁移数量是**派生物**（代码是唯一事实源）：每加一条 `NNN_*.sql` 都改一次
+    测试里的数字，等于让合法的迁移变成下一位作者的回归。这里只表达不变量
+    「生成器数到的条数 == 磁盘上的 .sql 条数」。
+    """
+    return sorted(p.name for p in MIGRATIONS_DIR.glob("*.sql"))
 
 
 # ── 真实源码生成 · Real source tree ──────────────────────────────────
@@ -40,7 +52,10 @@ class TestRealTree:
         assert result.module_count == 20          # 模块目录（含 migrations + plugins + api）
         assert result.tool_count >= 20            # 工具 defs
         assert result.skill_count >= 30           # SKILL.md
-        assert result.migration_count == 26      # 迁移 SQL（023 核心 + 024 门禁 + 025 keys + 026 软删/覆盖）
+        # 迁移数从 src/shepherd/migrations/*.sql 现算（不含硬编码）
+        expected_migrations = migration_files()
+        assert expected_migrations                 # 目录不该突然变空 ⇒ 防止断言恒真
+        assert result.migration_count == len(expected_migrations)
         assert result.lines > 100
 
     def test_header_has_freshness_marker(self, tmp_path):
@@ -71,12 +86,15 @@ class TestRealTree:
         assert "## 技能 · Skills" in text
         assert "### coding-flow · process" in text
         assert "### coding-philosophy · capability" in text
-        # 迁移
-        assert "## 迁移 · Migrations（26）" in text
+        # 迁移（数量与小节标题都随磁盘现算；下方逐条断言每个 .sql 都被列进清单）
+        migrations = migration_files()
+        assert f"## 迁移 · Migrations（{len(migrations)}）" in text
         assert "001_initial_schema.sql" in text
         assert "016_session_lineage.sql" in text
         assert "024_release_gate.sql" in text
         assert "026_soft_delete_and_override.sql" in text
+        missing = [name for name in migrations if name not in text]
+        assert missing == [], f"迁移清单漏列：{missing}"
 
     def test_compact_summary_lists_module_duties(self):
         """compact 摘要：模块名 → 一行职责（供 coding-flow 注入，实时现算）。"""

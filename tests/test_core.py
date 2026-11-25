@@ -196,17 +196,31 @@ class TestResolveMaxTurns:
 
     @pytest.mark.asyncio
     async def test_loop_budget_defaults_to_60(self, echo_tool):
-        """端到端实测：config 未提供轮次配置时，循环实际按内置默认 60 收敛。"""
+        """端到端实测：config 未提供轮次配置时，循环实际按内置默认 60 收敛。
+
+        ⚠️ 每轮换一个参数：空转守卫（``core/tool_loop_guard.py``）会把「同工具
+        同参数」连续 12 次判为空转并提前收手 —— 那是**另一个机制**。本用例量的是
+        轮次预算，参数必须逐轮不同，否则测到的是守卫阈值而不是 max_turns。
+        """
         from shepherd.config_loader import DEFAULT_MAX_TURNS
 
         registry = ToolRegistry()
         registry.register(echo_tool)
         mock_llm = AsyncMock()
-        mock_llm.chat.return_value = {
-            "content": "again",
-            "tool_calls": [{"id": "t", "name": "echo", "input": {"text": "x"}}],
-            "usage": {"input_tokens": 1, "output_tokens": 1},
-        }
+        turn = {"n": 0}
+
+        def _next_turn(*_args, **_kwargs):
+            turn["n"] += 1
+            n = turn["n"]
+            return {
+                "content": f"again {n}",
+                "tool_calls": [
+                    {"id": f"t{n}", "name": "echo", "input": {"text": f"x{n}"}}
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            }
+
+        mock_llm.chat.side_effect = _next_turn
 
         with patch("shepherd.core.loop.LLM") as llm_cls:
             llm_cls.from_merged_config.return_value = mock_llm
@@ -217,7 +231,7 @@ class TestResolveMaxTurns:
             )
 
         assert mock_llm.chat.call_count == DEFAULT_MAX_TURNS == 60
-        assert result == "again"
+        assert result == "again 60"
 
 
 class TestAgentLoopToolFailure:
