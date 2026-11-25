@@ -277,6 +277,46 @@ def _parse_args():
         "--alias", default="", help="路径别名（项目内唯一）· Path alias (unique per project)",
     )
 
+    # gate subcommand — 发布门禁开关（**人用**；写 gate_policy + domain_events 留痕）
+    # 设计：docs/design/release-gate.md；接入指南 §10。口径只在 gate.py 一处：
+    # 这里只负责解析参数与上屏，不另写 SQL、不另判「开没开闸」。
+    gate_parser = subparsers.add_parser(
+        "gate", help="Release gate switch — status / enable / disable（门禁开关）"
+    )
+    gate_sub = gate_parser.add_subparsers(dest="gate_action")
+
+    gate_status = gate_sub.add_parser("status", help="门禁状态（按项目）· Show gate state")
+    gate_status.add_argument(
+        "--project", default=None,
+        help="只看一个项目（id 或 name；global/(全局)/* = 全局行）· Filter to one project",
+    )
+    gate_status.add_argument(
+        "--db", default=None,
+        help="flow.db 路径（默认 SHEPHERD_FLOW_DB_PATH / $SHEPHERD_HOME/data/flow.db）",
+    )
+
+    for _action, _action_help in (
+        ("enable", "开闸：写 gate_policy(project_id, enforce=1)（幂等）· Turn the gate on"),
+        ("disable", "关闸：本项目行 enforce=0（幂等）· Turn the gate off"),
+    ):
+        _gate_p = gate_sub.add_parser(_action, help=_action_help)
+        _gate_p.add_argument(
+            "--project", required=True,
+            help="项目 id 或 name；global / (全局) / * = 全局行（作用于所有项目）",
+        )
+        if _action == "enable":
+            _gate_p.add_argument(
+                "--enforce", action="store_true",
+                help="显式声明开闸即阻断（与默认行为一致；脚本里写上以自证意图）",
+            )
+        _gate_p.add_argument(
+            "--by", default=None, help="变更人 · Who (default: cli:<OS user>)",
+        )
+        _gate_p.add_argument(
+            "--db", default=None,
+            help="flow.db 路径（默认 SHEPHERD_FLOW_DB_PATH / $SHEPHERD_HOME/data/flow.db）",
+        )
+
     # inventory subcommand — framework-inventory.md 生成器（代码的派生物）
     inv_parser = subparsers.add_parser(
         "inventory", help="Inventory — regenerate framework-inventory.md"
@@ -743,6 +783,200 @@ def _handle_project(args) -> int:
     return 2
 
 
+def _fmt_ms(ms: Any) -> str:
+    """epoch 毫秒 ⇒ 本地可读时间；``0``/坏值 ⇒ ``—``（不编造时间）。"""
+    try:
+        value = int(ms or 0)
+    except (TypeError, ValueError):
+        return "—"
+    if value <= 0:
+        return "—"
+    try:
+        from datetime import datetime
+
+        return datetime.fromtimestamp(value / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return str(value)
+
+
+def _pad(text: Any, width: int) -> str:
+    """按**显示宽度**补空格（CJK 算 2 列）—— 中英混排的表头才对齐。"""
+    import unicodedata
+
+    raw = str(text)
+    shown = sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in raw)
+    return raw + " " * max(0, width - shown)
+
+
+_GATE_STATE_TEXT = {
+    "absent": "库不存在（还没有数据）",
+    "not_installed": "未装门禁层（gate_policy 表不存在）",
+    "closed": "已装门禁层 · 未开闸",
+    "enforced": "已装门禁层 · 已开闸",
+    "unreadable": "读不出（取不到，不猜）",
+}
+
+
+def _handle_gate(args) -> int:
+    """gate 子命令 —— 门禁开关的**唯一**人手入口（status / enable / disable）。
+
+    退出码 · Exit codes:
+      0 成功（含幂等命中：什么都没变）/ 1 项目查不到、库或表不可写、未变更
+      / 2 参数非法
+
+    纪律：开关是**数据行**（``gate_policy``），改它就是改生产行为 —— 所以
+    - 写之前先解析项目（id/name 都认），查不到 ⇒ 拒绝（防手抖 typo 开一个死闸）；
+    - 重复 enable 幂等（不插行、不写事件）；
+    - 真变更与 ``domain_events`` 同一事务（可追溯谁在什么时候开的）。
+    """
+    from .flow import gate as gate_mod
+
+    action = getattr(args, "gate_action", None)
+    if action is None:
+        print("Error: missing gate action (status|enable|disable)", file=sys.stderr)
+        return 2
+
+    db = ((getattr(args, "db", None) or "").strip()) or None
+    project_ref = (getattr(args, "project", None) or "").strip()
+
+    # ── status ──
+    if action == "status":
+        view = gate_mod.policy_view(path=db)
+        state = str(view.get("state") or "unknown")
+        projects = list(view.get("projects") or [])
+        orphans = list(view.get("orphan_policies") or [])
+        global_row = view.get("global") or {}
+
+        if project_ref:
+            pid = gate_mod.normalize_project_id(project_ref)
+            if pid:
+                projects = [
+                    item for item in projects
+                    if item.get("project_id") == pid or item.get("name") == project_ref
+                ]
+                orphans = [item for item in orphans if item.get("project_id") == pid]
+                if not projects and not orphans:
+                    print(
+                        f"Error: 项目不存在或没有策略行 · project not found: {project_ref}",
+                        file=sys.stderr,
+                    )
+                    return 1
+            else:
+                # 只问全局行
+                projects, orphans = [], []
+
+        print("门禁状态 · gate status")
+        print(f"  库 · db            {view.get('path') or '(未解析出路径)'}")
+        print(f"  门禁层 · layer     {_GATE_STATE_TEXT.get(state, state)}")
+        enforced = view.get("enforced_projects") or []
+        print(f"  开闸 · enforced    {len(enforced)} 个项目行生效" + (f"：{', '.join(enforced)}" if enforced else ""))
+
+        if projects:
+            print()
+            print(
+                "  " + _pad("项目 · project", 38) + _pad("开闸", 6) + _pad("来源", 8)
+                + _pad("enforce", 9) + _pad("最近变更人", 16) + "时间"
+            )
+            for item in projects:
+                label = f"{item.get('name') or '?'} ({item.get('project_id')})"
+                scope = {"project": "本项目", "global": "全局", "none": "—"}.get(
+                    str(item.get("scope")), str(item.get("scope"))
+                )
+                enforce = item.get("enforce")
+                enforce_text = "—" if enforce is None else ("1" if enforce else "0")
+                print(
+                    "  " + _pad(label, 38)
+                    + _pad("yes" if item.get("enabled") else "no", 6)
+                    + _pad(scope, 8)
+                    + _pad(enforce_text, 9)
+                    + _pad(item.get("updated_by") or "—", 16)
+                    + _fmt_ms(item.get("updated_at_ms"))
+                )
+        for item in orphans:
+            print(
+                f"  {item.get('label') or '?'}  [不在 projects 表里]  "
+                f"enforce={'1' if item.get('enforce') else '0'}  "
+                f"{item.get('updated_by') or '—'}  {_fmt_ms(item.get('updated_at_ms'))}"
+            )
+
+        if not project_ref:
+            if global_row:
+                print()
+                print(
+                    f"  全局行 · global     enforce={'1' if global_row.get('enforce') else '0'}  "
+                    f"{global_row.get('updated_by') or '—'}  "
+                    f"{_fmt_ms(global_row.get('updated_at_ms'))}"
+                )
+            else:
+                print()
+                print("  全局行 · global     （无策略行）")
+
+        print()
+        if not enforced:
+            print("  ⇒ 门禁未启用：完成/归档不会被拦（行为与未装门禁层一致）")
+        else:
+            print("  ⇒ 已开闸：任一检查求值失败即以 check_error 拦下（判不了 = 不放行）")
+            print("     关闸：shepherd gate disable --project <项目>")
+        return 0
+
+    # ── enable / disable ──
+    want = action == "enable"
+    pid = gate_mod.normalize_project_id(project_ref)
+    if not project_ref:
+        print("Error: --project 不能为空（全局行写 global）", file=sys.stderr)
+        return 2
+    if pid:
+        resolved = gate_mod.resolve_project_id(pid, path=db)
+        if resolved is None:
+            print(
+                f"Error: 项目不存在（按 id/name 查 projects 表都没命中）：{project_ref}\n"
+                f"       先建项目：shepherd project create <name> --path <abs>；"
+                f"确要全局开闸：--project global",
+                file=sys.stderr,
+            )
+            return 1
+        pid = resolved
+
+    who = ((getattr(args, "by", None) or "").strip()) or _operator_identity()
+    try:
+        change = gate_mod.set_policy(pid, enforce=want, updated_by=who, path=db)
+    except gate_mod.GatePolicyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    label = gate_mod.project_label(pid)
+    verb = "开闸" if want else "关闸"
+    if not change.changed:
+        print(
+            f"未变更 · unchanged: {label} 的 enforce 已经是 "
+            f"{'1' if want else '0'}（幂等：未写库、未写事件）"
+        )
+    else:
+        print(
+            f"{verb} · {'enabled' if want else 'disabled'}: {label}  enforce={'1' if want else '0'}"
+            f"  变更人={change.updated_by}  时间={_fmt_ms(change.updated_at_ms)}"
+            f"  事件=#{change.event_id if change.event_id is not None else '（未留痕）'}"
+            + ("  （--enforce 显式声明）" if want and bool(getattr(args, "enforce", False)) else "")
+        )
+        if change.event_id is None:
+            print(
+                "  ⚠️ domain_events 表不存在（批次 023 未装）⇒ 本次变更查不到谁改的："
+                "先跑 ensure_schema 补表",
+                file=sys.stderr,
+            )
+    # 关闸后仍可能被**全局行**拦着（``policy_enabled`` 是 ``IN (项目, '')``）——
+    # 变更与否都要喊，否则人会以为已经关掉了。
+    if not want:
+        global_row = gate_mod.policy_view(path=db).get("global") or {}
+        if global_row.get("enforce"):
+            print(
+                "  ⚠️ 全局行 enforce=1 仍生效：本项目**仍然会被拦**（全局行优先于项目行）\n"
+                "     要关全局：shepherd gate disable --project global",
+                file=sys.stderr,
+            )
+    return 0
+
+
 def _handle_soul(args) -> int:
     """框架内置 SOUL 只读查看 · Read-only view over framework SOULs.
 
@@ -802,6 +1036,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_cron(args)
     if args.command == "project":
         return _handle_project(args)
+    if args.command == "gate":
+        return _handle_gate(args)
     if args.command == "soul":
         return _handle_soul(args)
     if args.command == "inventory":

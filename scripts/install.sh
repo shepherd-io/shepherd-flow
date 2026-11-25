@@ -1975,10 +1975,10 @@ print(",".join(snap.get("enforced_projects") or []))
             case "$f4_state" in
               not_installed)
                 doctor_ok "F4 门禁策略" \
-                  "${db##*/}: 未装门禁层（gate_policy 不存在）⇒ 不拦任何 Story" ;;
+                  "${db##*/}: 未装门禁层（gate_policy 不存在）⇒ 门禁未启用：完成/归档不会被拦" ;;
               closed)
                 doctor_ok "F4 门禁策略" \
-                  "${db##*/}: 未开闸（gate_policy 无 enforce=1）⇒ 行为与改动前一致" ;;
+                  "${db##*/}: 未开闸（gate_policy 无 enforce=1）⇒ 门禁未启用：完成/归档不会被拦" ;;
               enforced)
                 doctor_warn "F4 门禁策略" \
                   "${db##*/}: 已开闸 [$f4_list] —— 任一项检查求值失败即以 check_error 拦下（判不了 = 不放行）" \

@@ -138,9 +138,32 @@ python -m pytest tests/test_install_doctor.py -q -k f4_reports
 - `check_error` 不在 `BLOCKER_CODES`、枚举数量与首尾顺序不变；
 - `policy_snapshot()` 五态（`absent` / `not_installed` / `closed` / `enforced` / `unreadable`）且**只读**（绝不在探测时建库）。
 
+## 九、人手入口（开关工具化）
+
+在 `shepherd gate` 之前，开/关闸只能手写 SQL：谁开的、什么时候开的、重复执行会不会
+插出两行，全无人负责。现在有三条受控子命令（实现：`flow/gate.py::set_policy`
+`policy_view`，CLI：`cli.py::_handle_gate`）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `shepherd gate status [--project X]` | 每项目「实际是否被拦 + 依据行 + 最近变更人/时间」，只读、不建库 |
+| `shepherd gate enable --project X [--by UID]` | 写 `enforce=1`；**幂等**（现值相同 ⇒ 不写库、不写事件） |
+| `shepherd gate disable --project X` | 写本项目行 `enforce=0`；无行时是空操作（不插空壳行） |
+
+- **留痕**：真变更时 `gate_policy` upsert 与 `domain_events`
+  （`gate.policy.enabled|disabled`，payload 带 `previous_enforce`）在**同一事务**里。
+- **全局行优先**：`disable` 一个项目关不掉 `project_id=''` 的全局行 —— CLI 会告警；
+  全关用 `--project global`。
+- **不做隐式降级**：库/表不存在、项目名查不到 ⇒ 退出码 1 并说清原因（不开一个永远
+  不会生效的死闸）。
+- 自检：`python -m shepherd.api --check` 的 `gate` 格（0 个项目时明写
+  「门禁未启用 ⇒ 完成/归档不会被拦」）+ `doctor` 的 `F4 门禁策略`。
+
+定向用例：`python -m pytest tests/test_gate_policy_cli.py -q`。
+
 ---
 
-## 九、已知限制
+## 十、已知限制
 
 - **门禁自身的数据库故障会变成「全线拦下」**：这是 fail-closed 的代价，是有意为之。
   排障入口是 `doctor` 的 `F3 运行时 schema`（缺表/缺列）与 `F4 门禁策略`（开没开闸）。

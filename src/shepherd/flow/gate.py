@@ -83,6 +83,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import events
 
 logger = logging.getLogger(__name__)
 
@@ -956,20 +957,396 @@ def policy_snapshot(
             guard.close_quietly(conn)
 
 
+# ── 开关写入 · gate enable / disable（人用的写路径）────────────────────────
+#
+# 为什么写在这里而不是 CLI 里：``gate_policy`` 的判据只允许有一份（见
+# :func:`policy_snapshot` 的注释）。读（``policy_enabled`` / ``policy_snapshot``）
+# 与写（``set_policy``）同模块，改口径时只有一个地方要动。
+#
+# 三条纪律：
+#
+# 1. **幂等** —— 目标值与现值相同 ⇒ 一个字节都不写（不插行、不追加事件）。
+#    重复 ``enable`` 既不产生第二行，也不刷一串无意义事件。
+# 2. **留痕** —— 真的发生变更时，``gate_policy`` 的 upsert 与 ``domain_events``
+#    的追加在**同一个事务**里：要么都落，要么都不落。否则会出现「开了闸但查不到
+#    谁开的」——那正是本卡要解决的问题。
+# 3. **不建库、不建表** —— 库/表不存在 ⇒ 抛 :class:`GatePolicyError`。写命令不许
+#    静默降级：静默降级的结果是「以为开了闸，其实写到了别的库 / 什么都没写」。
+#
+# 口径提醒：``disable`` 只关**本项目行**。若存在全局行（``project_id=''``）且
+# ``enforce=1``，它照样生效（见 :func:`policy_enabled` 的 ``IN (?, '')``）——
+# CLI 会把这件事明确喊出来，而不是让人以为关掉了。
+
+POLICY_TABLE = "gate_policy"
+ACTION_POLICY_ENABLED = "gate.policy.enabled"
+ACTION_POLICY_DISABLED = "gate.policy.disabled"
+GLOBAL_PROJECT_ID = ""
+GLOBAL_LABEL = "(全局)"
+_GLOBAL_ALIASES = frozenset({"", GLOBAL_LABEL, "global", "*"})
+
+
+class GatePolicyError(RuntimeError):
+    """门禁开关写不进去（库/表不可写、参数非法）。**不静默**：CLI 据此给退出码。"""
+
+
+@dataclass(frozen=True)
+class PolicyRow:
+    """``gate_policy`` 的一行（原样事实）。"""
+
+    project_id: str
+    enforce: bool
+    updated_at_ms: int
+    updated_by: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "enforce": self.enforce,
+            "updated_at_ms": self.updated_at_ms,
+            "updated_by": self.updated_by,
+        }
+
+
+@dataclass(frozen=True)
+class PolicyChange:
+    """一次 enable / disable 的结果。``changed=False`` = 幂等命中，**没写库**。"""
+
+    project_id: str
+    enforce: bool
+    changed: bool
+    previous_enforce: bool | None
+    updated_at_ms: int
+    updated_by: str
+    event_id: int | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "enforce": self.enforce,
+            "changed": self.changed,
+            "previous_enforce": self.previous_enforce,
+            "updated_at_ms": self.updated_at_ms,
+            "updated_by": self.updated_by,
+            "event_id": self.event_id,
+        }
+
+
+def normalize_project_id(project_id: str | None) -> str:
+    """规范化项目键：``""`` / ``(全局)`` / ``global`` / ``*`` ⇒ ``""``（全局行）。
+
+    项目 id 形如 ``project-<hex>``，所以这三个别名不可能与真实项目撞车。
+    """
+    raw = str(project_id or "").strip()
+    return GLOBAL_PROJECT_ID if raw in _GLOBAL_ALIASES else raw
+
+
+def project_label(project_id: str | None) -> str:
+    """上屏标签：全局行显示 ``(全局)``（空串在终端里看不出来是什么）。"""
+    pid = normalize_project_id(project_id)
+    return pid or GLOBAL_LABEL
+
+
+def list_policies(
+    *, conn: sqlite3.Connection | None = None, path: str | None = None
+) -> list[PolicyRow]:
+    """``gate_policy`` 全部行（含 ``enforce=0``）。表不存在 / 读失败 ⇒ ``[]``。"""
+    conn, owned = _open(conn, path)
+    try:
+        if conn is None or not guard.has_table(conn, POLICY_TABLE):
+            return []
+        rows = conn.execute(
+            "SELECT project_id, enforce, updated_at_ms, updated_by FROM gate_policy"
+        ).fetchall()
+        return [
+            PolicyRow(
+                project_id=str(row[0] or ""),
+                enforce=int(row[1] or 0) == 1,
+                updated_at_ms=int(row[2] or 0),
+                updated_by=str(row[3] or ""),
+            )
+            for row in rows
+        ]
+    except Exception:
+        return []
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def policy_view(
+    *, conn: sqlite3.Connection | None = None, path: str | None = None
+) -> dict[str, Any]:
+    """``gate status`` 的数据面：每个项目**实际是否被拦** + 依据行 + 最近变更。
+
+    只说事实（**只读，绝不建库/建表**）：``enabled`` 是 ``本项目行 enforce=1``
+    或 ``全局行 enforce=1``（与 :func:`policy_enabled` 同一口径）。
+    """
+    snap = policy_snapshot(conn=conn, path=path)
+    view: dict[str, Any] = {
+        "path": snap.get("path", ""),
+        "state": snap.get("state", "unknown"),
+        "enforced_projects": list(snap.get("enforced_projects") or []),
+        "global": None,
+        "projects": [],
+        "orphan_policies": [],
+    }
+    if snap.get("state") in ("absent", "unreadable"):
+        return view
+
+    own = conn is None
+    if conn is None:
+        conn = guard.connect_existing(str(snap.get("path") or "") or None)
+    if conn is None:
+        view["state"] = "unreadable"
+        return view
+    try:
+        policies = {row.project_id: row for row in list_policies(conn=conn)}
+        global_row = policies.get(GLOBAL_PROJECT_ID)
+        if global_row is not None:
+            view["global"] = {**global_row.to_dict(), "label": GLOBAL_LABEL}
+
+        names: dict[str, str] = {}
+        if guard.has_table(conn, "projects"):
+            try:
+                names = {
+                    str(row[0] or ""): str(row[1] or "")
+                    for row in conn.execute("SELECT id, name FROM projects").fetchall()
+                }
+            except Exception:
+                names = {}
+
+        seen: set[str] = set()
+        for project_id, name in names.items():
+            if not project_id:
+                continue
+            seen.add(project_id)
+            own_row = policies.get(project_id)
+            enabled_by_global = bool(global_row and global_row.enforce)
+            if own_row is not None and own_row.enforce:
+                scope = "project"
+                source = own_row
+            elif enabled_by_global:
+                scope = "global"
+                source = global_row
+            else:
+                scope = "none"
+                source = own_row
+            view["projects"].append(
+                {
+                    "project_id": project_id,
+                    "name": name,
+                    "enabled": bool(scope != "none"),
+                    "scope": scope,
+                    "enforce": bool(own_row.enforce) if own_row is not None else None,
+                    "updated_at_ms": source.updated_at_ms if source is not None else 0,
+                    "updated_by": source.updated_by if source is not None else "",
+                }
+            )
+        # 不在 projects 表里的行（历史项目 / 手写 SQL 的 typo）→ 单独列出，别藏起来
+        for project_id, row in sorted(policies.items()):
+            if project_id in seen or project_id == GLOBAL_PROJECT_ID:
+                continue
+            view["orphan_policies"].append({**row.to_dict(), "label": project_id})
+        return view
+    finally:
+        if own:
+            guard.close_quietly(conn)
+
+
+def resolve_project_id(
+    ref: str | None, *, conn: sqlite3.Connection | None = None, path: str | None = None
+) -> str | None:
+    """项目 **id 或 name** ⇒ id（只读；``projects`` 表不存在 / 查不到 / 读失败 ⇒ ``None``）。
+
+    为什么在这里：开闸写的是 ``gate_policy.project_id``，而人记得的是项目**名**。
+    让 CLI 自己拼 ``SELECT`` 就等于给「项目怎么查」造第二份实现（``flow/projects.py``
+    已有一份，但它会 ``ensure_schema`` —— 读状态时**不该建库**）。这里只读、不建。
+    """
+    raw = str(ref or "").strip()
+    if not raw:
+        return None
+    conn, owned = _open(conn, path)
+    try:
+        if conn is None or not guard.has_table(conn, "projects"):
+            return None
+        row = conn.execute("SELECT id FROM projects WHERE id = ?", (raw,)).fetchone()
+        if row is None:
+            row = conn.execute("SELECT id FROM projects WHERE name = ?", (raw,)).fetchone()
+        return str(row[0] or "") if row is not None else None
+    except Exception:
+        return None
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def set_policy(
+    project_id: str | None,
+    *,
+    enforce: bool,
+    updated_by: str,
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> PolicyChange:
+    """置某项目（``""`` = 全局行）的门禁开关，**幂等**且写一条 ``domain_events``。
+
+    返回 :class:`PolicyChange`；``changed=False`` 表示现值已经等于目标值 ——
+    此时**没有写库、也没有事件**（重复 enable 不该在账本里刷噪声）。
+
+    抛 :class:`GatePolicyError`：库不存在/打不开、``gate_policy`` 表不存在、
+    ``updated_by`` 为空、写库失败。**一律不静默降级**。
+    """
+    pid = normalize_project_id(project_id)
+    who = str(updated_by or "").strip()
+    if not who:
+        raise GatePolicyError(
+            "updated_by 不能为空：开/关闸必须留名（谁改的）—— --by 或默认 cli:<OS user>"
+        )
+    want = bool(enforce)
+
+    resolved = str(path or _resolve_db_path() or "")
+    own = conn is None
+    if own:
+        conn = guard.connect_existing(resolved or None)
+        if conn is None:
+            raise GatePolicyError(
+                f"打不开 flow.db（不存在或不可写）：{resolved or '(未解析出路径)'}"
+            )
+        try:
+            conn.execute("PRAGMA busy_timeout=30000")
+        except Exception:
+            pass
+    assert conn is not None
+    try:
+        if not guard.has_table(conn, POLICY_TABLE):
+            raise GatePolicyError(
+                "gate_policy 表不存在 ⇒ 门禁层未安装：先跑 ensure_schema（或迁移 024），"
+                "再开闸（不在这里替你建表：建表与开闸是两件事）"
+            )
+        row = conn.execute(
+            "SELECT enforce, updated_at_ms, updated_by FROM gate_policy WHERE project_id = ?",
+            (pid,),
+        ).fetchone()
+        previous: bool | None = None
+        prev_ms = 0
+        prev_by = ""
+        if row is not None:
+            previous = int(row[0] or 0) == 1
+            prev_ms = int(row[1] or 0)
+            prev_by = str(row[2] or "")
+        if previous is not None and previous == want:
+            return PolicyChange(
+                project_id=pid,
+                enforce=want,
+                changed=False,
+                previous_enforce=previous,
+                updated_at_ms=prev_ms,
+                updated_by=prev_by,
+                event_id=None,
+            )
+        if previous is None and not want:
+            # 没有行 = 关闭态（``policy_enabled`` 读空行 ⇒ False）⇒ 关闸是空操作。
+            # 不插一行 ``enforce=0`` 的空壳：那会让「从没开过闸」和「开过又关掉」
+            # 在表里长得一样，回滚审计时看不出区别。
+            return PolicyChange(
+                project_id=pid,
+                enforce=False,
+                changed=False,
+                previous_enforce=None,
+                updated_at_ms=0,
+                updated_by="",
+                event_id=None,
+            )
+
+        when = int(now_ms or guard.now_ms())
+        if own:
+            conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO gate_policy (project_id, enforce, updated_at_ms, updated_by) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(project_id) DO UPDATE SET "
+            " enforce = excluded.enforce,"
+            " updated_at_ms = excluded.updated_at_ms,"
+            " updated_by = excluded.updated_by",
+            (pid, 1 if want else 0, when, who),
+        )
+        event_id = events.append(
+            events.DomainEvent(
+                action=ACTION_POLICY_ENABLED if want else ACTION_POLICY_DISABLED,
+                resource_type=POLICY_TABLE,
+                resource_id=project_label(pid),
+                actor_uid=who,
+                project_id=pid,
+                payload={
+                    "project_id": pid,
+                    "enforce": 1 if want else 0,
+                    "previous_enforce": None if previous is None else int(previous),
+                    "updated_by": who,
+                    "source": "cli",
+                },
+                occurred_at_ms=when,
+            ),
+            conn=conn,
+        )
+        if own:
+            conn.commit()
+        return PolicyChange(
+            project_id=pid,
+            enforce=want,
+            changed=True,
+            previous_enforce=previous,
+            updated_at_ms=when,
+            updated_by=who,
+            event_id=event_id,
+        )
+    except GatePolicyError:
+        if own:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    except Exception as exc:
+        if own:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise GatePolicyError(f"写 gate_policy 失败：{exc}") from exc
+    finally:
+        if own:
+            guard.close_quietly(conn)
+
+
 __all__ = [
     "ACTION_ARCHIVE",
     "ACTION_COMPLETE",
+    "ACTION_POLICY_DISABLED",
+    "ACTION_POLICY_ENABLED",
     "ACTIONS",
     "B_CHECK_ERROR",
     "B_GATE_UNAVAILABLE",
     "BLOCKER_CODES",
     "Blocker",
+    "GLOBAL_LABEL",
+    "GLOBAL_PROJECT_ID",
     "GateBlocked",
+    "GatePolicyError",
     "GateResult",
+    "POLICY_TABLE",
+    "PolicyChange",
+    "PolicyRow",
     "TOKEN_TTL_MS",
+    "list_policies",
+    "normalize_project_id",
     "override_gate",
     "policy_enabled",
     "policy_snapshot",
+    "policy_view",
+    "project_label",
     "release_gate",
+    "resolve_project_id",
+    "set_policy",
     "story_project_id",
 ]

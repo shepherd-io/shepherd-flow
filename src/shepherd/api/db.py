@@ -224,6 +224,54 @@ def _owner_warnings(owner_report: dict[str, Any]) -> list[str]:
     return warnings
 
 
+def gate_report(conn: sqlite3.Connection | None) -> dict[str, Any]:
+    """门禁开关现状（**只读**；判据与运行期同一个 :func:`gate.policy_snapshot`）。
+
+    为什么进就绪报告：``gate_policy`` 是**数据行**开关 —— 0 行时门禁形同不存在，
+    完成/归档一概不拦。这件事必须在上线自检里看得见，否则「门禁已装」与「门禁
+    生效」会被混为一谈（10 个 blocker 静默失效就是从这个混淆开始的）。
+
+    ``summary`` 是给人看的一行：**0 个项目时明说「门禁未启用，完成/归档不会被拦」**。
+    """
+    from shepherd.flow import gate as gate_mod  # 惰性：门禁层缺失不该拖垮 --check
+
+    try:
+        snap = gate_mod.policy_snapshot(conn=conn)
+    except Exception as exc:  # noqa: BLE001 - 自检不因单格失败而崩
+        return {
+            "state": "unknown",
+            "enforced_projects": [],
+            "enabled_count": 0,
+            "summary": f"门禁状态取不到（{type(exc).__name__}）：无法确认是否开闸",
+        }
+
+    state = str(snap.get("state") or "unknown")
+    projects = [str(item) for item in (snap.get("enforced_projects") or [])]
+    count = len(projects)
+    if state == "not_installed":
+        summary = "门禁未启用（未装门禁层：gate_policy 不存在）⇒ 完成/归档不会被拦"
+    elif state == "absent":
+        summary = "门禁未启用（还没有 flow.db）⇒ 完成/归档不会被拦"
+    elif state == "unreadable":
+        summary = "门禁状态取不到（unreadable）⇒ 无法确认是否开闸"
+    elif count == 0:
+        summary = (
+            "门禁未启用（gate_policy 无 enforce=1 行）⇒ 完成/归档不会被拦"
+            "（行为与未装门禁层一致）"
+        )
+    else:
+        summary = (
+            f"门禁已启用 {count} 个项目行：{'、'.join(projects)} ⇒ "
+            "任一检查求值失败即以 check_error 拦下（判不了 = 不放行）"
+        )
+    return {
+        "state": state,
+        "enforced_projects": projects,
+        "enabled_count": count,
+        "summary": summary,
+    }
+
+
 def readiness(
     conn: sqlite3.Connection | None,
     *,
@@ -249,6 +297,7 @@ def readiness(
         "warnings": [],
     }
     report["warnings"] = _owner_warnings(report["agent_key_owner"])
+    report["gate"] = gate_report(conn)
     missing = missing_surface(conn)
     report["missing"] = missing
     if conn is None:
@@ -277,6 +326,7 @@ __all__ = [
     "applied_versions",
     "close_quietly",
     "connect_readonly",
+    "gate_report",
     "local_ms",
     "missing_surface",
     "readiness",
