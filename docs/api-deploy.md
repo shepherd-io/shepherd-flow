@@ -6,12 +6,14 @@
 > 面向读者：在这台机器上执行命令的部署者/运维。
 > 前置阅读：[接口与状态完整性](design/api-and-state-integrity.md)（权威边界与四级判定）、
 > [API v1 契约](contracts/api-v1.yaml)（端点与错误信封）。
-> 交付物：`deploy/shepherd-api.service`（systemd unit）、
-> `deploy/nginx-shepherd-api.conf`（内网反代）。
+> 交付物：`deploy/nginx-shepherd-api.conf`（内网反代）+ **由生成器渲染的系统级单元**
+> （`python -m shepherd.deploy.service_unit api-render` / `api-install`，见 §4.2）——
+> 单元**不再是仓库里的一个文件**：路径全是参数（理由见 §4.2）。
 
 本文里的 `/opt/shepherd-flow`、`/var/lib/shepherd`、`/var/lib/shepherd-api`、`/etc/shepherd`
-都是**部署选择**（不是框架常量）：改路径时 unit 里的 `WorkingDirectory` / `ExecStart` /
-`Environment=` 与本文命令一起改。`shepherd`（写侧用户）与 `shepherd-api`（读侧用户）同理。
+都是**部署选择**（不是框架常量）。装到别处 = 渲染单元时传别的 `--repo` / `--venv` /
+`--data-dir` / `--env-file`（§4.2），本文命令里出现的这些路径同步替换即可。
+`shepherd`（写侧用户）与 `shepherd-api`（读侧用户）同理。
 
 ---
 
@@ -177,23 +179,80 @@ sudo chown root:shepherd-api /etc/shepherd/api.env
 sudo chmod 0640 /etc/shepherd/api.env
 ```
 
-### 4.2 单元
+### 4.2 单元（**由生成器渲染**，不要手写）
+
+单元与网关单元**同一个生成器**（`shepherd/deploy/service_unit.py`）。为什么不是仓库里
+一个可复制的 `shepherd-api.service`：手写的 systemd 文件必然写死一个安装落点，装到别处
+的机器就**直接起不来**（`systemd-analyze verify` 只会说 `Command … is not executable` ——
+症状指向解释器，根因是「部署路径是常量」）。让落点成为**参数**，这类漂移才不可能发生
+（与 `deploy/README.md` 里网关单元同一条理由）。
+
+> 为什么不改成「单元里 `Environment=SHEPHERD_API_PYTHON=…` + `ExecStart=$SHEPHERD_API_PYTHON …`」：
+> `systemd.service(5)` 规定 **ExecStart 的第一个参数（要执行的程序）不能是变量**。走环境变量
+> 只能再套一层启动器，而启动器自己的路径又得写死（问题往后推一步），更麻烦的是「解释器
+> 指错」会从*装之前 verify 就能发现*退化成*起服务时静默失败*。所以这里在**渲染时**把路径
+> 钉成真值 —— verify 因此仍然是有效的闸门（详见 [ADR](ADR.md)）。
 
 ```bash
-sudo install -m 0644 deploy/shepherd-api.service /etc/systemd/system/shepherd-api.service
-sudo systemctl daemon-reload
+# 1) 先看会生成什么（不落盘）。这一步会跑「路径全部来自参数」的断言
+.venv/bin/python -m shepherd.deploy.service_unit api-render \
+    --repo /opt/shepherd-flow --venv /opt/shepherd-flow/.venv
+
+# 2) 落盘 + daemon-reload（需 root）。幂等：内容相同 ⇒ 不动；与期望不同 ⇒ **不覆盖**
+#    （判定为人手改过；确认后用 --force）。
+sudo /opt/shepherd-flow/.venv/bin/python -m shepherd.deploy.service_unit api-install \
+    --repo /opt/shepherd-flow --venv /opt/shepherd-flow/.venv \
+    --user shepherd-api --read-group shepherd-flow \
+    --data-dir /var/lib/shepherd --env-file /etc/shepherd/api.env
+
 sudo systemctl enable --now shepherd-api.service
 systemctl status shepherd-api.service --no-pager
 journalctl -u shepherd-api.service -n 30 --no-pager
 ```
 
-装之前按本机改 5 处（都在 `[Service]`）：
+`api-install` 落盘前会核四件事，缺一件就 **exit 2 一次列全**（不进退避重试）：
+代码目录在、解释器**能 `import shepherd`**、服务账号/组存在、数据目录存在。这些正是
+「装了但起不来」的四种形态。
 
-- `/opt/shepherd-flow` —— 检出与 venv 的落点（`WorkingDirectory` / `ExecStartPre` / `ExecStart`）
-- `/var/lib/shepherd/data/flow.db` —— `SHEPHERD_FLOW_DB_PATH`
-- `/var/lib/shepherd/data/identity.db` —— `SHEPHERD_IDENTITY_DB`（**漏了它 = 所有凭据都 401**）
-- `SHEPHERD_API_AUDIENCE` —— 必须与铸凭据时的 `aud` **逐字相等**（默认 `shepherd-kernel-api`）
-- `/etc/shepherd/api.env` —— 密钥文件路径
+#### 路径如何改
+
+**改路径 = 换参数重跑同一条命令**（不要手改 `/etc/systemd/system/shepherd-api.service`：
+手改的那份会在下次 `--force` 时被覆盖，漂移只有出事那天才暴露）。
+
+| 想改的 | 参数 | 默认 |
+|---|---|---|
+| 检出位置 / 解释器 | `--repo` / `--venv`（或直接 `--python`） | 框架根目录 / `<repo>/.venv` |
+| 写侧数据落点（`flow.db` / `identity.db` 在它的 `data/` 下） | `--data-dir` | `/var/lib/shepherd` |
+| 唯一可写落点（审计库在它里面） | `--state-name` | `shepherd-api` |
+| 游标密钥等私有值的环境文件 | `--env-file` | `/etc/shepherd/api.env` |
+| 监听地址 / 端口 / 受众 | `--host` / `--port` / `--audience` | `127.0.0.1` / `8767` / `shepherd-kernel-api` |
+| 服务账号 / 主组 / 只读库组 | `--user` / `--group` / `--read-group` | `shepherd-api` / 同名 / `shepherd-flow` |
+| 单元落点 | `--unit-dir` | `/etc/systemd/system`（系统级，需 root） |
+
+> `--state-name` 只能是**名字**：实测 systemd 255 对 `StateDirectory=<绝对路径>` 会
+> 「path is absolute, ignoring」。所以审计库固定落在 `/var/lib/<name>` 里；想挪出去只能
+> 自己加 `ReadWritePaths=`，那等于扩大可写面 —— 本单元**刻意不给这个开关**。
+
+改完（或排障时）用同一条断言自检，**可对已装文件跑**：
+
+```bash
+sudo /opt/shepherd-flow/.venv/bin/python -m shepherd.deploy.service_unit api-check \
+    --repo /opt/shepherd-flow --venv /opt/shepherd-flow/.venv \
+    --data-dir /var/lib/shepherd \
+    --unit /etc/systemd/system/shepherd-api.service
+# 期望：路径断言通过（exit 0）
+```
+
+它断言两件事：① 单元里**每个绝对路径**都由渲染参数派生（写死一条 ⇒ exit 2 并指出行号）；
+② `ExecStart` / `WorkingDirectory` 确实是参数值（参数没流进文本也是失败）。
+
+#### 为什么必须独立用户（`--user` 不是可选项）
+
+`User=` / `Group=` / `SupplementaryGroups=` 是这套部署的**安全前提**，不是风格选项 ——
+同用户下三条保证直接失效：写库自律退化成口头约定、只读面与铸凭据变成同一个人、
+审计可写与领域只读无法分成两套权限。完整的五条理由见 [§1](#1-为什么必须独立-unix-用户)，
+**上线前请读一遍**：`api-install` 会替你核对账号/组确实存在，但核不出「你为了省事改成
+写侧账号」这种决定。
 
 **为什么是系统级单元而不是 `--user`**：`--user` 单元跑的还是同一个 uid，
 「独立用户」这个前提直接消失。同样，别用 `User=` 指向写侧账号做「临时上线」。
@@ -204,7 +263,8 @@ journalctl -u shepherd-api.service -n 30 --no-pager
   也不要一个 `/ready` 一直 503 的半残服务）。反复起不来时 systemd 会因
   `StartLimitBurst` 停在 failed —— 先 `--check` 找原因，修完 `systemctl reset-failed`。
 - `StateDirectory=shepherd-api`：`/var/lib/shepherd-api` 由 systemd 建（0750，属主对），
-  是**唯一**可写落点。
+  是**唯一**可写落点。`SHEPHERD_API_AUDIT_DB` 必须指在它里面（不配会退回
+  `$SHEPHERD_HOME/data/` —— 那里对 API 用户只读，审计静默降级为 WARNING）。
 - `ReadOnlyPaths=/var/lib/shepherd` + `ProtectSystem=strict`：除审计库外全盘只读，
   代码目录也读不到写句柄。
 - `Environment=PYTHONDONTWRITEBYTECODE=1`：代码目录只读，别让解释器去 `.pyc` 上试写。
@@ -412,6 +472,8 @@ sudo -u shepherd-api sqlite3 -readonly /var/lib/shepherd-api/api_audit.db \
    `StartLimitBurst` 用尽后 systemd 不再重启：先看
    `journalctl -u shepherd-api -n 50`（`ExecStartPre` 会把 `--check` 的 JSON 打出来），
    修完 `sudo systemctl reset-failed shepherd-api.service` 再 `start`。
+   若是**路径问题**（换了检出/venv/数据目录），别手改单元：按 §4.2 换参数重跑
+   `api-install`（`--force` 覆盖），再用 `api-check --unit …` 确认单元与参数同源。
 
 ---
 
@@ -474,14 +536,18 @@ ss -ltnp | grep 8767 || echo "8767 已无监听"
 # 只读接口本身（13 用例：跨项目探测 + 分页并发）
 python -m pytest tests/test_api_auth.py tests/test_api_reads.py -q
 
-# 单元语法（/opt 落点存在时直接跑；否则见下面的替换法）
-systemd-analyze verify deploy/shepherd-api.service
+# 单元契约（生成器：路径参数化 / 零写死 / 安全面不丢 / 幂等 / verify）
+python -m pytest tests/test_api_unit.py -q
 
-# 没有 /opt 落点时：把路径换成仓库里的 venv 再校验（只改校验副本，不改交付件）
-sed "s#/opt/shepherd-flow/.venv/bin/python#$PWD/.venv/bin/python#g" \
-    deploy/shepherd-api.service > /tmp/shepherd-api-verify.service
-systemd-analyze verify /tmp/shepherd-api-verify.service
+# 单元语法：先按**本机路径**渲染一份再校验（交付件里没有落点 ⇒ 不再需要 sed 替换）
+.venv/bin/python -m shepherd.deploy.service_unit api-render --repo "$PWD" --venv "$PWD/.venv" \
+    > /tmp/shepherd-api-verify.service
+systemd-analyze verify /tmp/shepherd-api-verify.service                    # 期望：零报错
 systemd-analyze security --offline=true /tmp/shepherd-api-verify.service   # 期望 1.9 OK
+
+# 路径断言：生成物里不得出现写死的安装路径（已装单元也能校验：--unit <路径>）
+.venv/bin/python -m shepherd.deploy.service_unit api-check --repo "$PWD" --venv "$PWD/.venv"
+grep -rn "/opt/shepherd-flow" deploy/ || echo "零命中"
 
 # 反代语法（已装到 conf.d 之后，本机直接测）
 sudo nginx -t
@@ -503,8 +569,11 @@ grep -rnE '/(home|Users)/[a-z]' deploy/ docs/api-deploy.md && echo "发现 home 
 
 | 项 | 命令/手段 | 结果 |
 |---|---|---|
-| 单元语法 | `systemd-analyze verify`（把 `/opt/.../python` 换成本仓 `.venv`） | exit 0 |
-| 单元安全分 | `systemd-analyze security --offline=true` | `1.9 OK` |
+| 单元渲染（非 /opt 落点） | `api-render --repo $PWD --venv $PWD/.venv`（校验机上的检出不在 /opt） | exit 0，`WorkingDirectory` / `ExecStart` 全部跟着 `--repo` 走 |
+| 单元语法 | 上面渲染出的单元 → `systemd-analyze verify` | 零报错（3b 的 `Command /opt/…/python is not executable` 已消失） |
+| 单元安全分 | `systemd-analyze security --offline=true`（同一份渲染物） | `1.9 OK`（与 3b 一致，安全面未退化） |
+| 路径断言 | `api-check`（生成物）＋ 故意注入一条 `/opt/…` 的副本 | 前者 exit 0；后者 exit 2 并指出行号 |
+| `deploy/` 写死落点 | `grep -rn "/opt/shepherd-flow" deploy/` | 零命中 |
 | 反代语法 | 临时前缀 `nginx -t`（nginx 1.24.0） | `syntax is ok` |
 | 反代行为 | 临时 nginx + 真 API，60 次快速 GET | 32×200 后 429，body `code=rate_limited`，`X-Request-Id` 与 body `request_id` 逐字相同 |
 | 写桶 | 20 次快速 POST | 6×405 后 429（`burst=5`，写桶 20r/m） |

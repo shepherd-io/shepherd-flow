@@ -1,4 +1,4 @@
-"""网关服务定义生成器 · Gateway service-unit generator.
+"""服务定义生成器 · Service-unit generator（网关用户级 + 只读接口系统级）。
 
 服务定义（systemd 用户级单元）**既不是仓库资产，也不是手工文件** —— 由本模块按
 实例参数**渲染**、由命令行**安装**（设计依据：``docs/design/configuration.md`` §7.2）。
@@ -43,13 +43,20 @@ ExecStartPost 的解释器选择（读本层注释即可复核这个选择）
 取用（bash 不自己拼名字，否则就是第二份真相）。
 
 Design: docs/design/configuration.md
+
+只读接口（API）的系统级单元**也**由本模块渲染（``api-render`` / ``api-install`` /
+``api-check``）—— 理由见下面「只读接口（API）系统级单元」一节的注释：手写单元必然
+写死一个安装落点，换台机器就起不来，而「路径写死」这件事只能在生成器里被参数化。
 """
 
 from __future__ import annotations
 
 import argparse
+import grp
 import json
 import os
+import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -496,6 +503,455 @@ def enable_unit(unit_name: str) -> None:
         raise RuntimeError(f"启用 {unit_name} 失败: {proc.stdout.strip()}")
 
 
+# ══ 只读接口（API）系统级单元 · Read-only API system unit ═══════════════════
+#
+# 为什么 API 单元也走**同一个**生成器（而不是仓库里手写一份 systemd 文件）
+#     手写单元必然写死一个安装落点（历史形态：``ExecStart=/opt/<检出>/.venv/bin/python``）。
+#     落点一旦进了文件，装到别处的机器**直接起不来**；而 ``systemd-analyze verify``
+#     报的是「Command … is not executable」，症状指向解释器、根因却是「部署路径是常量」。
+#     同一份仓库里两种部署模型（网关单元参数化 / API 单元写死 /opt）本身就是漂移 ——
+#     所以这里与网关单元**共用同一个生成器**，差异只能是参数（配置 §7.2 的同一条理由）。
+#
+# 为什么生成物里 ExecStart 仍是**字面路径**（而不是 ``$SHEPHERD_API_PYTHON``）
+#     ``systemd.service(5)``：ExecStart 的第一个参数（要执行的程序）**不能是变量**。
+#     走环境变量就得套一层启动器，而启动器自身的路径又只能是字面量（问题往后推一步），
+#     且「解释器指错」会从*装之前就能发现*退化成*起服务时才静默失败*。渲染时钉成真值
+#     才能让 verify 在正确的层失败（配置 §7.5）—— 这条与本卡要解决的故障同源。
+#
+# 「路径可配置」的可判据化：:func:`assert_paths_derived_from_params`
+#     生成物里的每个绝对路径都必须是**参数派生**的。任何写死的安装路径都会让渲染直接
+#     失败（而不是等换台机器才发现）。``api-check`` 还能校验**已装**单元是否同源。
+#
+# StateDirectory 只能给**名字**（systemd 的硬约束）
+#     实测 systemd 255：``StateDirectory=<绝对路径>`` 会被忽略（"path is absolute,
+#     ignoring"）。所以唯一可写落点固定为 ``/var/lib/<state-name>``，审计库必须落在这
+#     里面 —— 想把它挪出去只能加 ``ReadWritePaths=``，那等于扩大可写面，本单元**刻意
+#     不提供**这个开关（写面越窄越好）。
+
+#: API 单元名（与网关单元一样由生成器落盘；不是 profile 派生的）
+API_UNIT_NAME = "shepherd-api.service"
+
+#: 系统级单元目录（需要 root；用户级 ``~/.config/systemd/user`` 不适用 —— 见 docs §1）
+SYSTEM_UNIT_DIR = "/etc/systemd/system"
+
+#: 单元文件里的「一个绝对路径」· An absolute path token in the unit text
+_PATH_TOKEN_RE = re.compile(r"(?<![\w$@%{}])/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+")
+
+#: URL 不是安装路径（``Documentation=https://github.com/...`` 会被误判成 / 开头）
+_URL_RE = re.compile(r"https?://\S+")
+
+
+@dataclass(frozen=True)
+class ApiUnitParams:
+    """渲染一份 API 系统级单元所需的**全部**参数（无隐式路径 —— 全部显式化）。"""
+
+    repo: str
+    python: str
+    #: 服务账号（独立用户：只读面与写侧必须不同人，理由见 docs/api-deploy.md §1）
+    user: str = "shepherd-api"
+    #: 主组（缺省跟 ``user`` 同名 —— 与 ``useradd --gid <user>`` 的部署一致）
+    group: str = ""
+    #: 只读库所属组（``SupplementaryGroups=``）；空 ⇒ 该行不出现（不挂组）
+    read_group: str = "shepherd-flow"
+    #: 写侧的数据落点（``flow.db`` / ``identity.db`` 在它的 ``data/`` 下）
+    data_dir: str = "/var/lib/shepherd"
+    #: StateDirectory 的**名字**（systemd 只接受名字，落点固定 /var/lib/<name>）
+    state_name: str = "shepherd-api"
+    #: 游标 HMAC 密钥等私有值的环境文件（``-`` 前缀 ⇒ 缺失不致命）
+    env_file: str = "/etc/shepherd/api.env"
+    unit_dir: str = SYSTEM_UNIT_DIR
+    host: str = "127.0.0.1"
+    port: int = 8767
+    audience: str = "shepherd-kernel-api"
+    force: bool = False
+    dry_run: bool = False
+
+    def __post_init__(self) -> None:
+        # 组缺省跟用户同名：systemd 也这么推，但写清楚比依赖缺省好读（且派生值要与
+        # StateDirectory 的落点一致 —— 两处都从 ``user`` 来，不各算一遍）
+        if not self.group:
+            object.__setattr__(self, "group", self.user)
+
+    # ── 派生路径 ──
+    @property
+    def unit_path(self) -> str:
+        return os.path.join(self.unit_dir, API_UNIT_NAME)
+
+    @property
+    def data_subdir(self) -> str:
+        return os.path.join(self.data_dir, "data")
+
+    @property
+    def flow_db(self) -> str:
+        return os.path.join(self.data_subdir, "flow.db")
+
+    @property
+    def identity_db(self) -> str:
+        return os.path.join(self.data_subdir, "identity.db")
+
+    @property
+    def state_dir(self) -> str:
+        # systemd 的 StateDirectory 只认名字（绝对路径被忽略）⇒ 落点固定在这里
+        return os.path.join("/var/lib", self.state_name)
+
+    @property
+    def audit_db(self) -> str:
+        return os.path.join(self.state_dir, "api_audit.db")
+
+
+def _absolute_path_tokens(text: str) -> list[tuple[int, str]]:
+    """文本里的绝对路径 ⇒ ``[(行号, 路径)]``（URL 先剔掉 —— 它不是安装路径）。"""
+    out: list[tuple[int, str]] = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = _URL_RE.sub("", raw)
+        for match in _PATH_TOKEN_RE.finditer(line):
+            out.append((lineno, match.group(0).rstrip("/")))
+    return out
+
+
+def assert_paths_derived_from_params(text: str, params: ApiUnitParams) -> None:
+    """**判据**：生成物里的每个绝对路径都必须来自渲染参数。
+
+    这条断言就是「路径可配置」的可判据化 —— 写死一个安装落点（如历史上的
+    ``/opt/<检出>``）会让它立刻失败，而不是等换一台机器起不来才发现。
+    同时反向校验：参数**真的**流进了它该出现的两行（否则「让差异成为参数」只是口号）。
+
+    违反 ⇒ :class:`UnitConfigError`（配置类错误，exit 2；一次列全，不进退避重试）。
+    """
+    roots = [
+        params.repo,
+        os.path.dirname(params.python),
+        params.data_dir,
+        params.state_dir,
+        os.path.dirname(params.env_file),
+    ]
+    problems: list[str] = []
+    for lineno, token in _absolute_path_tokens(text):
+        if any(token == root.rstrip("/") or token.startswith(root.rstrip("/") + "/")
+               for root in roots if root):
+            continue
+        problems.append(f"第 {lineno} 行有写死的绝对路径: {token}（不是渲染参数派生的）")
+
+    # 参数必须真的出现在该出现的位置（反过来证明没有第二份真相）
+    for needle in (f"ExecStart={params.python} -m shepherd.api",
+                   f"WorkingDirectory={params.repo}"):
+        if needle not in text:
+            problems.append(f"生成物里缺少参数派生的行: {needle}")
+
+    if problems:
+        raise UnitConfigError(
+            "生成物含写死的安装路径（路径必须来自渲染参数）:\n  - " + "\n  - ".join(problems)
+        )
+
+
+def render_api(params: ApiUnitParams) -> str:
+    """按参数渲染 API 系统级单元 · Render the read-only API system unit.
+
+    纯函数：同一组参数渲染两次**逐字相同**；文本里没有时间戳、主机名或任何
+    未参数化的部署信息（路径断言在返回前跑一遍）。
+    """
+    read_group = (
+        f"SupplementaryGroups={params.read_group}\n" if params.read_group else ""
+    )
+    text = f"""\
+[Unit]
+# 只读内核接口（flow / story 读面）。**本文件由生成器渲染** —— 不是仓库资产、不要手改：
+#   预览: python -m shepherd.deploy.service_unit api-render  --repo <代码目录> --venv <venv>
+#   安装: python -m shepherd.deploy.service_unit api-install --repo <代码目录> --venv <venv>（需 root）
+#   校验: python -m shepherd.deploy.service_unit api-check   ... --unit <已装单元>
+# 部署与排障见 docs/api-deploy.md §4.2。
+Description=Shepherd kernel read-only API (flow / story reads)
+Documentation=https://github.com/shepherd-io/shepherd-flow/blob/main/docs/api-deploy.md
+After=network.target
+# 反复起不来时不要无限重启：先 `python -m shepherd.api --check` 找原因，
+# 修完 `systemctl reset-failed shepherd-api` 再 start。
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# 独立用户：API 与写侧（CLI / 网关）不同账号，flow.db 对它只有 r 位。
+# 组 {params.read_group or params.group} 只为「读得到 0640 的库」，不含任何写权限。
+Type=exec
+User={params.user}
+Group={params.group}
+{read_group}WorkingDirectory={params.repo}
+
+# ── 库位置：渲染时**显式钉死**（不依赖 $SHEPHERD_HOME 推导 —— 部署布局改了也不读错库）
+Environment=SHEPHERD_HOME={params.data_dir}
+Environment=SHEPHERD_FLOW_DB_PATH={params.flow_db}
+# 身份账本（accounts / identities）。**必须指对**：查不到账号 ⇒ 认证按 fail closed
+# 判成 unauthorized，症状是「凭据明明刚铸的却全 401」。
+Environment=SHEPHERD_IDENTITY_DB={params.identity_db}
+# 代码目录在本单元里只读（ProtectSystem=strict）：别让解释器去 .pyc 上试写。
+Environment=PYTHONDONTWRITEBYTECODE=1
+# 拒绝审计：本进程唯一可写落点（在 StateDirectory 里，见下）。
+# 不配这一条会退回 $SHEPHERD_HOME/data/api_audit.db —— 那里对 API 用户只读，
+# 审计会以 WARNING 降级（响应不受影响，但证据丢了）。
+Environment=SHEPHERD_API_AUDIT_DB={params.audit_db}
+
+# ── 接口参数 ───────────────────────────────────────────────────────
+# 受众必须与铸凭据时的 aud 逐字相等（不信前缀、不折叠大小写）。
+Environment=SHEPHERD_API_AUDIENCE={params.audience}
+# 只绑回环：对外由 nginx 在内网侧终结（deploy/nginx-shepherd-api.conf）。
+Environment=SHEPHERD_API_HOST={params.host}
+Environment=SHEPHERD_API_PORT={params.port}
+
+# 游标 HMAC 密钥（SHEPHERD_CURSOR_HMAC_KEY=...）。
+# 不配则退化为进程内临时密钥 ⇒ 重启后客户端手里的 next_cursor 全部失效。
+# 文件 0640 root:{params.user}，不进仓库。
+EnvironmentFile=-{params.env_file}
+
+# 起服务前先证明「库读得到 + 迁移已应用」；不 ready 就不起（宁可不服务，也不半残服务）。
+ExecStartPre={params.python} -m shepherd.api --check
+ExecStart={params.python} -m shepherd.api
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStartSec=30
+TimeoutStopSec=20
+
+# ── 权限收敛 ───────────────────────────────────────────────────────
+# 审计库目录由 systemd 创建（0750，属主 {params.user}）；除它之外全盘只读。
+StateDirectory={params.state_name}
+StateDirectoryMode=0750
+ReadOnlyPaths={params.data_dir}
+# 本进程只产出一个文件（拒绝审计库，里面有 uid）—— 不对任何其他人开放。
+UMask=0077
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
+"""
+    assert_paths_derived_from_params(text, params)
+    return text
+
+
+def validate_api_params(params: ApiUnitParams) -> None:
+    """安装前的配置类前置检查 —— 缺什么**一次说清**（不进退避重试）。"""
+    problems: list[str] = []
+
+    if not os.path.isdir(params.repo):
+        problems.append(f"代码目录不存在: {params.repo}")
+    if not os.path.isfile(params.python):
+        problems.append(f"解释器不存在: {params.python}（先建 venv / 跑 python-deps 阶段）")
+    elif not os.access(params.python, os.X_OK):
+        problems.append(f"解释器不可执行: {params.python}")
+    elif not _interpreter_has_shepherd(params.python):
+        problems.append(
+            f"解释器里没有本仓库（import shepherd 失败）: {params.python}；"
+            "该解释器必须**可编辑安装**了本仓库"
+        )
+
+    # 「装了但起不来」的另两种形态：账号不存在 / 库目录不存在 —— 现在说清，别等 systemd。
+    if _user_missing(params.user):
+        problems.append(f"服务账号不存在: {params.user}（先建用户，见 docs/api-deploy.md §3）")
+    if _group_missing(params.group):
+        problems.append(f"主组不存在: {params.group}")
+    if params.read_group and _group_missing(params.read_group):
+        problems.append(f"只读库所属组不存在: {params.read_group}（先建组，见 docs §3）")
+    if not os.path.isdir(params.data_dir):
+        problems.append(
+            f"数据目录不存在: {params.data_dir}（flow.db / identity.db 的上级；见 docs §3）"
+        )
+
+    if problems:
+        raise UnitConfigError(
+            "配置类错误（不重试，请先修配置）:\n  - " + "\n  - ".join(problems)
+        )
+
+
+def _user_missing(name: str) -> bool:
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        return True
+    except (OSError, AttributeError):  # 非 POSIX / 查不动 ⇒ 不猜（不告警）
+        return False
+    return False
+
+
+def _group_missing(name: str) -> bool:
+    try:
+        grp.getgrnam(name)
+    except KeyError:
+        return True
+    except (OSError, AttributeError):
+        return False
+    return False
+
+
+def install_api_unit(params: ApiUnitParams) -> dict:
+    """渲染并安装 API 系统级单元 · Render and install the system unit（幂等）。
+
+    幂等语义与网关单元一致：内容相同 ⇒ 不动；不同 ⇒ **不覆盖**（用户改过的东西不能被
+    重跑悄悄抹掉），要改走显式 ``--force``。落盘后 ``systemctl daemon-reload``（尽力而为）。
+    """
+    text = render_api(params)
+    path = params.unit_path
+    if params.dry_run:
+        return {"unit_path": path, "action": "dry-run", "would_write": True, "text": text}
+
+    existing = None
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as fh:
+            existing = fh.read()
+
+    if existing is None:
+        action = "installed"
+    elif existing == text:
+        action = "unchanged"
+    elif params.force:
+        action = "overwritten"
+    else:
+        action = "kept-existing"
+
+    reloaded = False
+    if action in ("installed", "overwritten"):
+        try:
+            os.makedirs(params.unit_dir, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(path, 0o644)
+        except OSError as exc:
+            raise UnitConfigError(
+                f"写不进 {path}: {exc}；系统级单元需要 root（sudo 运行本命令）"
+            ) from exc
+        reloaded = system_daemon_reload()
+
+    return {
+        "unit_path": path,
+        "action": action,
+        "unit_dirty": action in ("installed", "overwritten"),
+        "daemon_reloaded": reloaded,
+    }
+
+
+def system_daemon_reload() -> bool:
+    """``systemctl daemon-reload``（系统级，需 root）—— **尽力而为**。
+
+    与用户级版本同一个取舍：无 systemctl（CI / 容器）不算失败，只提示一声。
+    """
+    if shutil.which("systemctl") is None:
+        print("[service] 提示: 本机无 systemctl ⇒ 跳过 daemon-reload（单元已落盘）",
+              file=sys.stderr)
+        return False
+    proc = subprocess.run(
+        ["systemctl", "daemon-reload"], check=False,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+    if proc.returncode != 0:
+        print(f"[service] 提示: daemon-reload 失败（继续）: {proc.stderr.strip()}",
+              file=sys.stderr)
+        return False
+    return True
+
+
+def api_check(params: ApiUnitParams, unit: str | None = None) -> int:
+    """断言「生成物里没有写死的安装路径」—— 可选地校验**已装**单元是否同源。
+
+    - 无 ``unit`` ⇒ 只校验本次渲染（判据的最小用法）
+    - 有 ``unit`` ⇒ 先对已装文件跑同一条断言，再与本次渲染比对（不同 ⇒ 警告：参数变了
+      或被手改过。**不改写**它的内容 —— 覆盖只走 ``api-install --force``）
+    """
+    try:
+        text = render_api(params)
+        if unit:
+            target = os.path.abspath(os.path.expanduser(unit))
+            with open(target, "r", encoding="utf-8") as fh:
+                installed = fh.read()
+            assert_paths_derived_from_params(installed, params)
+            if installed != text:
+                print(
+                    f"[service] ⚠️  {target} 与本次渲染不同（参数不同或被人手改过）——"
+                    "确认后用 api-install --force 覆盖",
+                    file=sys.stderr,
+                )
+    except UnitConfigError as exc:
+        print(f"⛔ {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    except OSError as exc:
+        print(f"⛔ 读不了单元文件: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    print("[service] 路径断言通过：生成物里的每个绝对路径都来自渲染参数（无写死的安装路径）")
+    return EXIT_OK
+
+
+def api_params_from_args(args: argparse.Namespace) -> ApiUnitParams:
+    """把命令行参数补齐成**全显式**的 :class:`ApiUnitParams`。"""
+    repo = os.path.abspath(os.path.expanduser(args.repo or get_framework_root()))
+    venv = os.path.abspath(os.path.expanduser(args.venv or os.path.join(repo, ".venv")))
+    python = os.path.abspath(
+        os.path.expanduser(args.python or os.path.join(venv, "bin", "python"))
+    )
+    return ApiUnitParams(
+        repo=repo,
+        python=python,
+        user=args.user or "shepherd-api",
+        group=args.group or "",
+        read_group="shepherd-flow" if args.read_group is None else args.read_group,
+        data_dir=os.path.abspath(os.path.expanduser(args.data_dir or "/var/lib/shepherd")),
+        state_name=args.state_name or "shepherd-api",
+        env_file=os.path.abspath(
+            os.path.expanduser(args.env_file or "/etc/shepherd/api.env")
+        ),
+        unit_dir=os.path.abspath(os.path.expanduser(args.unit_dir or SYSTEM_UNIT_DIR)),
+        host=args.host or "127.0.0.1",
+        port=int(args.port or 8767),
+        audience=args.audience or "shepherd-kernel-api",
+        force=bool(getattr(args, "force", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+
+
+def _main_api(args: argparse.Namespace) -> int:
+    """``api-render`` / ``api-install`` / ``api-check`` 三个动作的收口。"""
+    try:
+        params = api_params_from_args(args)
+        if args.action == "api-render":
+            sys.stdout.write(render_api(params))
+            print("[service] 提示: 只打印，未落盘（安装用 api-install，需要 root）",
+                  file=sys.stderr)
+            return EXIT_OK
+
+        if args.action == "api-check":
+            return api_check(params, unit=getattr(args, "unit", None))
+
+        validate_api_params(params)
+        result = install_api_unit(params)
+        print(f"[service] {result['action']}: {result['unit_path']}")
+        print(
+            "[service] 改路径 = 用新的 --repo / --venv / --data-dir 重跑 api-install"
+            "（不要手改单元；见 docs/api-deploy.md §4.2）"
+        )
+        return EXIT_OK
+    except UnitConfigError as exc:
+        print(f"⛔ {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    except RuntimeError as exc:
+        print(f"⛔ 系统操作失败: {exc}", file=sys.stderr)
+        return EXIT_SYSTEM
+
+
 # ── 完成标记 · Completion marker ────────────────────────────────────────
 
 
@@ -595,10 +1051,37 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true", help="只说明会做什么，不落盘")
 
 
+def _add_api_args(parser: argparse.ArgumentParser) -> None:
+    """只读接口（API）系统级单元的参数 —— 每个路径都是**参数**（没有隐式安装落点）。"""
+    parser.add_argument("--repo", default=None, help="代码目录（默认：框架根目录）")
+    parser.add_argument("--venv", default=None, help="解释器 venv（默认：<repo>/.venv）")
+    parser.add_argument("--python", default=None,
+                        help="解释器绝对路径（默认：<venv>/bin/python）")
+    parser.add_argument("--user", default=None, help="服务账号（默认：shepherd-api）")
+    parser.add_argument("--group", default=None, help="主组（默认：与服务账号同名）")
+    parser.add_argument("--read-group", default=None,
+                        help="只读库所属组（默认：shepherd-flow；传空串 ⇒ 不挂组）")
+    parser.add_argument("--data-dir", default=None,
+                        help="写侧数据落点（flow.db/identity.db 在它的 data/ 下；"
+                             "默认：/var/lib/shepherd）")
+    parser.add_argument("--state-name", default=None,
+                        help="StateDirectory 名（唯一可写落点，固定 /var/lib/<name>；"
+                             "默认：shepherd-api）")
+    parser.add_argument("--env-file", default=None,
+                        help="游标密钥等私有值的环境文件（默认：/etc/shepherd/api.env）")
+    parser.add_argument("--unit-dir", default=None,
+                        help=f"单元落盘目录（默认：{SYSTEM_UNIT_DIR}，需要 root）")
+    parser.add_argument("--host", default=None, help="监听地址（默认：127.0.0.1）")
+    parser.add_argument("--port", default=None, help="监听端口（默认：8767）")
+    parser.add_argument("--audience", default=None,
+                        help="凭据受众 aud（默认：shepherd-kernel-api）")
+    parser.add_argument("--dry-run", action="store_true", help="只说明会做什么，不落盘")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m shepherd.deploy.service_unit",
-        description="网关服务定义生成器 —— 渲染 / 安装 / 收尾（落完成标记）",
+        description="服务定义生成器 —— 网关单元（用户级）/ 只读接口单元（系统级）/ 完成标记",
     )
     sub = parser.add_subparsers(dest="action", required=True)
 
@@ -637,6 +1120,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_mark.add_argument("--commit", default=None)
     p_mark.add_argument("--branch", default=None)
     p_mark.add_argument("--dry-run", action="store_true")
+
+    # ── 只读接口（API）系统级单元 ──────────────────────────────────
+    # 三个动作分开的理由与网关单元同源：render 只打印（供测试/比对）、install 才落盘
+    # （需 root）、check 只断言（可校验**已装**单元是否与参数同源）。
+    p_api_render = sub.add_parser(
+        "api-render", help="打印只读接口的系统级单元（不落盘；含路径断言）"
+    )
+    _add_api_args(p_api_render)
+
+    p_api_install = sub.add_parser(
+        "api-install", help="渲染并安装只读接口的系统级单元（需 root；幂等）"
+    )
+    _add_api_args(p_api_install)
+    p_api_install.add_argument("--force", action="store_true",
+                               help="已存在的单元与期望不同时**覆盖**（默认保留）")
+
+    p_api_check = sub.add_parser(
+        "api-check", help="断言：生成物里没有写死的安装路径（可校验已装单元）"
+    )
+    _add_api_args(p_api_check)
+    p_api_check.add_argument("--unit", default=None,
+                             help="额外的已装单元路径（比对 + 同断言；不改写）")
     return parser
 
 
@@ -732,6 +1237,11 @@ def _print_extension_env(params: UnitParams) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    # API 单元的动作**不认 profile**（它读库、不建身份）⇒ 在任何 profile 解析之前分流。
+    if args.action in ("api-render", "api-install", "api-check"):
+        return _main_api(args)
+
     params = params_from_args(args)
 
     try:
