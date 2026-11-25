@@ -275,12 +275,17 @@ class TestSessionKeys:
         assert _binding_rows(db) == {uid}, "新写入只写 uid（不写 open_id）"
 
     def test_legacy_session_still_readable(self, tmp_path):
-        """双读期：历史会话按 ``ou_…`` 存 ⇒ 按 uid 查不到时仍能命中，不重复开新会话。"""
+        """双读期：历史会话按 ``ou_…`` 存 ⇒ 按 uid 查不到时仍能命中，不重复开新会话。
+
+        复用要求「同一智能体」（空 profile 一律开新会话，fail-closed）⇒ 两次调用
+        都带同一个 profile：被测的是**旧键双读**，不是跨 profile 的命中。
+        """
         db = str(tmp_path / "legacy.db")
         sm = SessionManager(db_path=db)
         sm.ensure_schema()
         legacy_sid = sm.get_or_create(
-            user_id="ou_legacy_key", chat_id=CHAT_ID, chat_type="dm"
+            user_id="ou_legacy_key", chat_id=CHAT_ID, chat_type="dm",
+            profile_id="agent-a",
         )
         sm.save_message(legacy_sid, "user", "old turn")
 
@@ -293,6 +298,7 @@ class TestSessionKeys:
             user_id=uid,
             chat_id=CHAT_ID,
             chat_type="dm",
+            profile_id="agent-a",
             legacy_user_ids=("ou_legacy_key",),
         )
 

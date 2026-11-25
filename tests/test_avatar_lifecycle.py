@@ -720,12 +720,17 @@ class TestCriterion6Regression:
         assert _raw(env.flow, "SELECT * FROM avatar_incarnations") == []
 
     def test_session_manager_without_recoverable_session_still_works(self, env, tmp_path):
-        """会话管理器的原有语义不变（返回 id / 复用 / 封存），只是多了一次记账."""
+        """会话管理器的原有语义不变（返回 id / 复用 / 封存），只是多了一次记账.
+
+        ⚠️ 复用现在要求「同一智能体」：空 profile 的入站（路由之前）一律开新会话
+        （fail-closed，见 test_session_lineage.TestSessionScope）。所以这里按同一
+        profile 调用 —— 被测的是会话管理器语义，不是跨 profile 串号。
+        """
         runtime = str(tmp_path / "rt.db")
         sm = SessionManager(db_path=runtime, ttl=999999)
         sm.ensure_schema()
         first = sm.get_or_create("ou_a", "oc_a", "dm", profile_id="agent-a")
-        assert sm.get_or_create("ou_a", "oc_a", "dm") == first  # 热路径复用不变
+        assert sm.get_or_create("ou_a", "oc_a", "dm", profile_id="agent-a") == first
         assert sm.active_count == 1
         assert sm.maybe_end(first, token_usage=0, budget=100000) is False
 

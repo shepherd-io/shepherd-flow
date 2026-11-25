@@ -392,9 +392,11 @@ class TestSessionManager:
         assert len(sid) > 0
 
     def test_get_or_create_reuses_within_ttl(self):
+        # 复用要求「同一智能体」：空 profile（路由之前）一律开新会话（fail-closed，
+        # 见 tests/test_session_lineage.py::TestSessionScope）。
         sm = SessionManager(ttl=999999)
-        sid1 = sm.get_or_create("ou_user1", "oc_chat1")
-        sid2 = sm.get_or_create("ou_user1", "oc_chat1")
+        sid1 = sm.get_or_create("ou_user1", "oc_chat1", profile_id="agent-a")
+        sid2 = sm.get_or_create("ou_user1", "oc_chat1", profile_id="agent-a")
         assert sid1 == sid2
 
     def test_get_or_create_new_after_ttl_expiry(self):

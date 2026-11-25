@@ -540,49 +540,143 @@ class SessionManager:
 
     # ── 身份级粘性会话 · Identity-sticky session ─────────────
     #
-    # 同一个人在飞书 / 网页 / 桌面说的是同一段对话：会话按 user_id 绑死，
-    # 不受 30 分钟 TTL 与进程边界影响。跨通道合并的唯一支点就是这里 ——
-    # 前提是各通道对这个人的 user_id 是同一个（见 web 账户的 identity_id）。
+    # 同一个人在飞书 / 网页 / 桌面说的是同一段对话：会话按 (profile, user_id)
+    # 绑死，不受 30 分钟 TTL 与进程边界影响。
+    # ⚠️ 2026-11-25 起键里**带 profile**：飞书入口的身份键从 open_id 改成跨应用
+    #    统一的 uid 后，所有智能体看到同一个 user_id ⇒ 只按 user_id 绑定必然串号
+    #    （新建的智能体读到默认智能体的会话）。profile = 哪个智能体，chat = 哪个对话。
+
+    @staticmethod
+    def _cache_key(profile_id: str, user_id: str, chat_id: str) -> str:
+        """热缓存键：智能体 + 身份 + 对话（三维缺一不可，缺就是串号）。"""
+        return f"{profile_id}:{user_id}:{chat_id}"
+
+    #: session_bindings 现行结构：联合主键 = 智能体 + 身份
+    _BINDINGS_DDL = """CREATE TABLE IF NOT EXISTS session_bindings (
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                    PRIMARY KEY (profile_id, user_id)
+                )"""
 
     def _ensure_binding_table(self) -> None:
+        """幂等建表 / 换表：``session_bindings`` 主键由 ``user_id`` 改为 ``(profile_id, user_id)``。
+
+        SQLite 改不了主键 ⇒ 老表重建。存量行**一律作废**：写它们的时候没有智能体
+        维度，归属哪个 profile 无从判断，回填默认 profile 等于把「串号」固化成
+        「合法的串号」。作废条数写日志（运维需要知道丢了多少条）。
+        """
         if not self.db_path:
             return
         with self._db_connect() as conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS session_bindings (
-                    user_id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL,
-                    updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-                )"""
-            )
+            has_sessions = self._ensure_session_scope_columns(conn)
+            cols = [r["name"] for r in conn.execute("PRAGMA table_info(session_bindings)")]
+            if not cols:
+                conn.execute(self._BINDINGS_DDL)
+            elif "profile_id" not in cols:
+                dropped = conn.execute(
+                    "SELECT COUNT(*) AS n FROM session_bindings"
+                ).fetchone()["n"]
+                conn.execute("DROP TABLE session_bindings")
+                conn.execute(self._BINDINGS_DDL)
+                logger.warning(
+                    "SessionManager: session_bindings 换主键为 (profile_id, user_id) —— "
+                    "作废存量绑定 %d 条（旧行没有智能体维度，无法归属，不回填）",
+                    dropped,
+                )
+            # 空 profile + 0 消息 + 未封存 = 启动路径「先建会话 → 路由 → 回填」
+            # 没回填成功留下的空壳（每次启动一行）。删掉不损失任何内容；
+            # 有消息的空 profile 会话保留（路由失败但消息已存，需要人看）。
+            if has_sessions:
+                cur = conn.execute(
+                    "DELETE FROM sessions WHERE profile_id = '' "
+                    "AND COALESCE(message_count, 0) = 0 AND ended_at IS NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)"
+                )
+                if cur.rowcount:
+                    logger.info(
+                        "SessionManager: 清理 %d 条空 profile 残留会话（0 消息、未封存）",
+                        cur.rowcount,
+                    )
+            conn.commit()
 
-    def bound_session(self, user_id: str) -> str:
-        """该身份当前粘住的会话 id（没有 → 空串）。只读查询。"""
-        return self._bound_session(user_id) or ""
+    def _ensure_session_scope_columns(self, conn: sqlite3.Connection) -> bool:
+        """``sessions`` 的会话作用域列（迁移 027）：``chat_id`` + 三列复合索引。
 
-    def _bound_session(self, user_id: str) -> Optional[str]:
+        幂等：列已在 ⇒ 跳过；表还不存在（本库没跑过建表迁移）⇒ 什么都不做，
+        交给 :meth:`ensure_schema` 的 ``CREATE TABLE`` 一次带齐。
+
+        Returns:
+            ``sessions`` 表在本库是否存在（调用方据此决定能不能做数据清理）。
+        """
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
+        if not cols:
+            return False
+        if "chat_id" not in cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN chat_id TEXT DEFAULT ''")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_scope "
+            "ON sessions(profile_id, user_id, chat_id, updated_at)"
+        )
+        return True
+
+    def bound_session(self, user_id: str, profile_id: str = "") -> str:
+        """该身份当前粘住的会话 id（没有 → 空串）。只读查询。
+
+        ``profile_id`` 为空 = 「不限智能体，取最近更新的那条」（网页聊天历史只按
+        身份查，不知道 profile）。空 profile 的绑定行是路由前的临时账，**不算答案**
+        —— 否则网页会把「还没路由成功的空壳会话」当成这个人的对话。
+        """
+        if profile_id:
+            return self._bound_session(profile_id, user_id) or ""
         if not self.db_path:
+            return ""
+        with self._db_connect() as conn:
+            row = conn.execute(
+                "SELECT session_id FROM session_bindings "
+                "WHERE user_id = ? AND profile_id <> '' "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+        return row["session_id"] if row else ""
+
+    def _bound_session(self, profile_id: str, user_id: str) -> Optional[str]:
+        """``(profile_id, user_id)`` 的粘性会话。**空 profile 一律不命中**。
+
+        空 profile 的入站发生在路由之前：它只知道「谁」，不知道「哪个智能体」。
+        允许它命中就是「谁先建谁占坑」—— 新智能体会读到默认智能体的会话。
+        """
+        if not self.db_path or not profile_id:
             return None
         with self._db_connect() as conn:
             row = conn.execute(
-                "SELECT session_id FROM session_bindings WHERE user_id = ?",
-                (user_id,),
+                "SELECT session_id FROM session_bindings "
+                "WHERE profile_id = ? AND user_id = ?",
+                (profile_id, user_id),
             ).fetchone()
         return row["session_id"] if row else None
 
-    def _bind_session(self, user_id: str, session_id: str) -> None:
+    def _bind_session(self, profile_id: str, user_id: str, session_id: str) -> None:
+        """写粘性绑定。
+
+        空 profile 的行**照写**（``profile_id=''``）：它永远读不回来（``_bound_session``
+        拒空 profile），但存量账本「session_bindings 只写 uid」的核对口径要保住 ——
+        路由前不写会让这条账突然断掉，看起来像「新写入消失了」。
+        """
         if not self.db_path:
             return
         with self._db_connect() as conn:
             conn.execute(
-                "INSERT INTO session_bindings(user_id, session_id, updated_at) "
-                "VALUES (?,?,datetime('now','localtime')) "
-                "ON CONFLICT(user_id) DO UPDATE SET "
+                "INSERT INTO session_bindings(profile_id, user_id, session_id, updated_at) "
+                "VALUES (?,?,?,datetime('now','localtime')) "
+                "ON CONFLICT(profile_id, user_id) DO UPDATE SET "
                 "session_id=excluded.session_id, updated_at=excluded.updated_at",
-                (user_id, session_id),
+                (profile_id, user_id, session_id),
             )
 
     def _unbind_session(self, user_id: str, session_id: str) -> None:
+        """摘绑定（身份 + 会话）。``session_id`` 全局唯一 ⇒ 不必带 profile。"""
         if not self.db_path:
             return
         with self._db_connect() as conn:
@@ -590,9 +684,6 @@ class SessionManager:
                 "DELETE FROM session_bindings WHERE user_id = ? AND session_id = ?",
                 (user_id, session_id),
             )
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
 
     # ── Schema / 血缘辅助 · Lineage helpers ──────
 
@@ -614,6 +705,7 @@ class SessionManager:
                     id              TEXT PRIMARY KEY,
                     profile_id      TEXT NOT NULL,
                     user_id         TEXT,
+                    chat_id         TEXT DEFAULT '',
                     platform        TEXT DEFAULT 'feishu',
                     mode            TEXT DEFAULT 'daily',
                     title           TEXT,
@@ -647,6 +739,8 @@ class SessionManager:
                 conn.execute("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT")
             if "end_reason" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN end_reason TEXT")
+            # 027：会话作用域列（chat_id）—— 老库补列 + 三维复合索引
+            self._ensure_session_scope_columns(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id)"
             )
@@ -874,8 +968,14 @@ class SessionManager:
         Returns:
             A session id string (UUID).
         """
-        key = f"{user_id}:{chat_id}"
+        profile_id = (profile_id or "").strip()
+        # 三维键：哪个智能体 + 谁 + 哪个对话。缺一维就不是「同一段对话」。
+        key = self._cache_key(profile_id, user_id, chat_id)
         now = time.time()
+        # fail-closed 安全底线：路由前调用（profile_id=""）时，这条入站只知道
+        # 「谁」，不知道「哪个智能体」⇒ **不得复用任何已有会话**，只允许开新会话。
+        # 复用判断里带空 profile，等于谁先建谁占坑（新智能体读默认智能体的会话）。
+        may_reuse = bool(profile_id)
         # 双读期：读候选键（uid 在前，旧键其后；写入一律只写 uid）
         read_keys = [user_id] + [
             str(alias)
@@ -893,11 +993,11 @@ class SessionManager:
         #     「这段对话永不结束」。绑定会话的 DB 活跃时间（``sessions.updated_at``，
         #     由 save_message 推进）超出 ttl ⇒ 按 TTL 封存 + 解绑，然后**继续往下走**
         #     开新会话（口径与热路径 TTL 判定 / _db_find_active 一致）。
-        if pending_reason is None and self.db_path:
+        if pending_reason is None and may_reuse and self.db_path:
             bound = ""
             bound_key = user_id
             for read_key in read_keys:
-                bound = self._bound_session(read_key)
+                bound = self._bound_session(profile_id, read_key)
                 if bound:
                     bound_key = read_key
                     break
@@ -924,7 +1024,7 @@ class SessionManager:
                     record.message_count += 1
                     if bound_key != user_id:
                         # 旧键命中的历史会话 ⇒ 补一条 uid 绑定（**只写 uid**）
-                        self._bind_session(user_id, bound)
+                        self._bind_session(profile_id, user_id, bound)
                     return bound
                 if row:
                     # TTL 已过 → 封存（解绑 + 分身收尾），不 return：下方流程开新会话。
@@ -940,7 +1040,7 @@ class SessionManager:
                     )
 
         # 1. Hot path: in-memory cache (skipped when a new-root request is pending)
-        if pending_reason is None and key in self._sessions:
+        if pending_reason is None and may_reuse and key in self._sessions:
             record = self._sessions[key]
             if now - record.last_active < self.ttl:
                 record.last_active = now
@@ -951,13 +1051,14 @@ class SessionManager:
 
         # 2. Cold path: check DB for active session (if persistence enabled)
         #    双读期：先按 uid 找，找不到再按旧键（open_id …）找 —— 写路径始终只写 uid。
-        if pending_reason is None and self.db_path:
+        #    三维口径（profile, user, chat）由 _db_find_active 保证；空 profile 不查库。
+        if pending_reason is None and may_reuse and self.db_path:
             session_id = ""
             for read_key in read_keys:
-                session_id = self._db_find_active(read_key, chat_id, now)
+                session_id = self._db_find_active(profile_id, read_key, chat_id, now)
                 if not session_id:
                     # ②b. TTL 外但未结束 → 判定为中断，恢复（仅限 48h 窗口内）
-                    session_id = self._db_find_interrupted(read_key)
+                    session_id = self._db_find_interrupted(profile_id, read_key, chat_id)
                 if session_id:
                     break
             if session_id:
@@ -977,10 +1078,13 @@ class SessionManager:
                     last_active=now,
                     root_session_id=row["root_session_id"] if row and row["root_session_id"] else session_id,
                 )
-                self._bind_session(user_id, session_id)
+                self._bind_session(profile_id, user_id, session_id)
                 return session_id
             # No recoverable session — seal any stale unsealed sessions for
-            # this user so they don't linger forever (and can't be mis-revived).
+            # this **(profile, user, chat)** so they don't linger forever (and
+            # can't be mis-revived).
+            # ⚠️ 必须三维限定：只按 user_id 收尾会把同一个人在**别的对话 / 别的
+            #    智能体**下正开着的会话一起封掉（串号反噬：封别人的会话）。
             # ③ 失败回收：这些是**崩溃 / OOM 后被遗弃的具现**（没有人走到结束路径）
             # → 它们的分身必须释放，否则额度会被永久占满、整个分身系统静默停摆。
             # Failure recovery: abandoned incarnations must release their quota.
@@ -989,14 +1093,16 @@ class SessionManager:
                 abandoned = [
                     row["id"]
                     for row in conn.execute(
-                        "SELECT id FROM sessions WHERE user_id = ? AND ended_at IS NULL",
-                        (user_id,),
+                        "SELECT id FROM sessions WHERE profile_id = ? AND user_id = ? "
+                        "AND chat_id = ? AND ended_at IS NULL",
+                        (profile_id, user_id, chat_id),
                     ).fetchall()
                 ]
                 conn.execute(
                     "UPDATE sessions SET ended_at = datetime('now','localtime') "
-                    "WHERE user_id = ? AND ended_at IS NULL",
-                    (user_id,),
+                    "WHERE profile_id = ? AND user_id = ? AND chat_id = ? "
+                    "AND ended_at IS NULL",
+                    (profile_id, user_id, chat_id),
                 )
             for stale_id in abandoned:
                 self._end_avatar_incarnation(stale_id, reason="recovered")
@@ -1026,7 +1132,7 @@ class SessionManager:
                 session_id, user_id, chat_id, chat_type, profile_id,
                 root_session_id=root_id, parent_session_id=parent_id,
             )
-            self._bind_session(user_id, session_id)
+            self._bind_session(profile_id, user_id, session_id)
 
         return session_id
 
@@ -1197,12 +1303,17 @@ class SessionManager:
         user_id: str,
         chat_id: str,
         end_reason: str = END_REASON_MANUAL_NEW,
+        profile_id: str = "",
     ) -> bool:
-        """Force-end the active session for a user+chat pair.
+        """Force-end the active session for a (profile?, user, chat) scope.
 
         Seals the most recent unsealed session in the DB directly (not
         relying on the in-memory cache), so ``/new`` works even after an
         OOM restart has cleared the cache.
+
+        ``profile_id`` 为空 = 「这个人在这个对话里的会话」（/new 的语义：人类
+        会话与智能体无关，调用点拿不到 profile 时不缩小范围）；给了 profile
+        就只在那个智能体的会话里找。
 
         Sealing only sets ``ended_at`` (+``end_reason``) — messages are
         retained, so a sealed session can be re-opened later if we add
@@ -1214,21 +1325,25 @@ class SessionManager:
 
         Returns True if a session was found and ended, False otherwise.
         """
-        key = f"{user_id}:{chat_id}"
+        key = self._cache_key(profile_id, user_id, chat_id)
         # Drop the in-memory record if present (cache may be empty after restart).
         record = self._sessions.pop(key, None)
         sealed_id = record.session_id if record is not None else None
 
         # Cache miss (e.g. after OOM restart): seal the most recent unsealed
-        # session for this user directly in the DB.
+        # session for this scope directly in the DB.
         if sealed_id is None and self.db_path:
+            sql = (
+                "SELECT id FROM sessions "
+                "WHERE user_id = ? AND chat_id = ? AND ended_at IS NULL"
+            )
+            params: list[Any] = [user_id, chat_id]
+            if profile_id:
+                sql += " AND profile_id = ?"
+                params.append(profile_id)
+            sql += " ORDER BY updated_at DESC LIMIT 1"
             with self._db_connect() as conn:
-                row = conn.execute(
-                    """SELECT id FROM sessions
-                       WHERE user_id = ? AND ended_at IS NULL
-                       ORDER BY updated_at DESC LIMIT 1""",
-                    (user_id,),
-                ).fetchone()
+                row = conn.execute(sql, tuple(params)).fetchone()
                 if row:
                     sealed_id = row["id"]
 
@@ -1266,14 +1381,24 @@ class SessionManager:
                 return rec
         return None
 
-    def current_session_id(self, user_id: str, chat_id: str) -> str:
-        """Return the hot-cache session id for a user+chat pair ('' when none).
+    def current_session_id(self, user_id: str, chat_id: str, profile_id: str = "") -> str:
+        """Return the hot-cache session id for a (profile?, user, chat) scope ('' when none).
 
         Story bindings are recorded against the session that is live when the
         bind happens; the empty string stands for a chat-level focus that has
         no session yet (e.g. /continue before the next message creates one).
+
+        ``profile_id`` 为空时先精确取「空 profile 槽位」，取不到再退化为
+        「该 (user, chat) 最近活跃的记录」—— 网页聊天历史只按身份查，不知道 profile。
         """
-        rec = self._sessions.get(f"{user_id}:{chat_id}")
+        rec = self._sessions.get(self._cache_key(profile_id, user_id, chat_id))
+        if rec is None and not profile_id:
+            suffix = f":{user_id}:{chat_id}"
+            for cached_key, candidate in self._sessions.items():
+                if not cached_key.endswith(suffix):
+                    continue
+                if rec is None or candidate.last_active > rec.last_active:
+                    rec = candidate
         return rec.session_id if rec is not None else ""
 
     def get_session_user_id(self, session_id: str) -> Optional[str]:
@@ -1571,33 +1696,38 @@ class SessionManager:
     # ── DB queries ──────────────────────────────
 
     def _db_find_active(
-        self, user_id: str, chat_id: str, now: float
+        self, profile_id: str, user_id: str, chat_id: str, now: float
     ) -> Optional[str]:
         """Find an active session in the DB within TTL window.
 
-        A session is 'active' if:
-        - It has the matching user_id (or row exists — chat_id is stored
-          in a separate column but the primary lookup is user_id + profile_id)
-        - ended_at IS NULL
-        - updated_at within TTL
+        A session is 'active' if **all three scope columns match** — ``profile_id``
+        (which agent), ``user_id`` (who), ``chat_id`` (which conversation) —
+        and ``ended_at IS NULL`` and ``updated_at`` is within TTL.
+
+        ``profile_id`` 为空一律不命中（返回 ``None``）：路由前的入站不知道自己是
+        哪个智能体，按空 profile 查等于「谁先建谁占坑」。这是本卡的 fail-closed
+        安全底线 —— 空 profile 只能开新会话，不能命中旧会话。
         """
+        if not profile_id:
+            return None
         cutoff = now - self.ttl
         cutoff_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cutoff))
         with self._db_connect() as conn:
-            # We match by user_id; chat_id is recorded but not part of the
-            # unique index. For DM bots, user_id alone is sufficient to
-            # identify a unique session.
-            # Use > (strict) so ttl=0 correctly creates new sessions.
+            # Three-column scope (migration 027). Use > (strict) so ttl=0
+            # correctly creates new sessions.
             row = conn.execute(
                 """SELECT id FROM sessions
-                   WHERE user_id = ? AND ended_at IS NULL
+                   WHERE profile_id = ? AND user_id = ? AND chat_id = ?
+                     AND ended_at IS NULL
                      AND updated_at > ?
                    ORDER BY updated_at DESC LIMIT 1""",
-                (user_id, cutoff_str),
+                (profile_id, user_id, chat_id, cutoff_str),
             ).fetchone()
         return row["id"] if row else None
 
-    def _db_find_interrupted(self, user_id: str) -> Optional[str]:
+    def _db_find_interrupted(
+        self, profile_id: str, user_id: str, chat_id: str
+    ) -> Optional[str]:
         """Find an interrupted session (ended_at IS NULL, within recovery window).
 
         Fallback after _db_find_active fails — recovers sessions that were
@@ -1607,18 +1737,21 @@ class SessionManager:
         Only sessions younger than ``INTERRUPTED_MAX_AGE`` are recovered.
         Older unsealed sessions are stale (a sealing bug left them open) and
         should NOT be revived — the caller opens a fresh session instead.
+
+        口径与 ``_db_find_active`` 一致：三维一起过滤，空 profile 不命中。
         """
-        if not self.db_path:
+        if not self.db_path or not profile_id:
             return None
         cutoff = time.time() - INTERRUPTED_MAX_AGE
         cutoff_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cutoff))
         with self._db_connect() as conn:
             row = conn.execute(
                 """SELECT id FROM sessions
-                   WHERE user_id = ? AND ended_at IS NULL
+                   WHERE profile_id = ? AND user_id = ? AND chat_id = ?
+                     AND ended_at IS NULL
                      AND updated_at > ?
                    ORDER BY updated_at DESC LIMIT 1""",
-                (user_id, cutoff_str),
+                (profile_id, user_id, chat_id, cutoff_str),
             ).fetchone()
         return row["id"] if row else None
 
@@ -1640,10 +1773,10 @@ class SessionManager:
         with self._db_connect() as conn:
             conn.execute(
                 """INSERT INTO sessions
-                   (id, profile_id, user_id, platform, mode,
+                   (id, profile_id, user_id, chat_id, platform, mode,
                     root_session_id, parent_session_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (session_id, profile_id, user_id, platform, mode,
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (session_id, profile_id, user_id, chat_id or "", platform, mode,
                  root, parent_session_id),
             )
 
