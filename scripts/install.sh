@@ -2243,6 +2243,37 @@ flute_delegate() {
 }
 
 
+# 通知桥：牧笛装好之后**顺手开通**（可选；缺凭据/owner 就只打印下一步）。
+# 桥是独立组件：开通失败不影响安装，也不影响内核 —— 恒返回 0。
+notify_auto_provision() {
+  local display="${SHEPHERD_NOTIFY_DISPLAY:-内核通知}"
+  local py="$INSTALL_DIR/.venv/bin/python"
+  if [ ! -x "$py" ]; then
+    return 0
+  fi
+  if [ -z "${SHEPHERD_FLUTE_ADMIN_TOKEN:-}" ] || [ -z "${SHEPHERD_NOTIFY_OWNER:-}" ]; then
+    printf '   ℹ️  通知桥未自动开通（需要 SHEPHERD_FLUTE_ADMIN_TOKEN 与 SHEPHERD_NOTIFY_OWNER）\n'
+    printf '       开通命令: %s -m shepherd.notify provision --owner <内核 uid> --display "%s"\n' \
+      "$py" "$display"
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '   ℹ️  [dry-run] 将开通通知桥（显示名: %s）\n' "$display"
+    return 0
+  fi
+  if "$py" -m shepherd.notify provision \
+      --flute-url "${SHEPHERD_FLUTE_URL:-http://127.0.0.1:8765}" \
+      --admin-token "$SHEPHERD_FLUTE_ADMIN_TOKEN" \
+      --owner "$SHEPHERD_NOTIFY_OWNER" \
+      --display "$display" >/dev/null 2>&1; then
+    printf '   ✅ 通知桥已开通（显示名: %s）；启用服务: systemctl --user enable --now shepherd-notify\n' "$display"
+  else
+    printf '   ⚠️  通知桥开通失败（不影响安装）；可重试: %s -m shepherd.notify provision ...\n' "$py"
+  fi
+  return 0
+}
+
+
 # ══ CLI 入口 · CLI entry（`~/.local/bin/shepherd`）═════════════════════════
 # 设计见脚本头「CLI 入口」段。三条纪律（幂等 / 不接管用户文件 / PATH 只提示不改 rc）
 # 在这里落地；子命令 `link` 与收尾那条路径**共用**下面的实现（单一真源）。
@@ -3572,6 +3603,9 @@ optional_run_one() {  # <id> [force 0|1]
         *"牧笛未装成"*) OPT_FLUTE_RESULT=no ;;
         *)             OPT_FLUTE_RESULT=yes ;;
       esac
+      if [ "$OPT_FLUTE_RESULT" = yes ]; then
+        notify_auto_provision
+      fi
       return 0
       ;;
     web|game)

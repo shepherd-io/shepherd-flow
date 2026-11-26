@@ -155,13 +155,13 @@ def _recipient(event: sqlite3.Row, payload: dict, conn: sqlite3.Connection) -> s
     return ""
 
 
-def _content(event: sqlite3.Row, recipient_handle: str) -> str:
+def _content(event: sqlite3.Row, label: str = "内核通知") -> str:
     action = str(event["action"])
     text = _EVENT_TEXT.get(action, action)
     task_id = str(event["resource_id"] or "")
     return json.dumps(
         {
-            "title": "内核通知",
+            "title": label,
             "text": text,
             "event": action,
             "event_id": int(event["id"]),
@@ -235,7 +235,7 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
                 report.skipped += 1
                 continue
 
-            content = _content(event, recipient)
+            content = _content(event, cfg.sender_label)
             story_id = payload_story(event)
             if cfg.dry_run:
                 report.details.append({"event_id": eid, "action": str(event["action"]),

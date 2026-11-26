@@ -146,7 +146,8 @@ def main(argv: list[str] | None = None) -> int:
     prov.add_argument("--flute-url", default="http://127.0.0.1:8765")
     prov.add_argument("--admin-token", required=True, help="牧笛管理员凭据（只在内存里用）")
     prov.add_argument("--handle", default="shepherd-notify")
-    prov.add_argument("--display", default="内核通知")
+    prov.add_argument("--display", default=os.environ.get("SHEPHERD_NOTIFY_DISPLAY", "内核通知"),
+                      help="通知显示名（第三方可改，如「Partner通知」）")
     prov.add_argument("--owner", required=True, help="这个应用的人类 owner（内核 uid）")
 
     args = parser.parse_args(argv)

@@ -77,6 +77,16 @@ python -m shepherd.notify status           # 游标 / 已发 / 失败
 
 ---
 
+## 六点五、显示名可改（第三方基座）
+
+框架可作为基座交给第三方，通知显示名随之可改（例如Partner工作台改成「Partner通知」）：
+
+- 开通时指定：`--display "Partner通知"`
+- 或用环境变量：`SHEPHERD_NOTIFY_DISPLAY=Partner通知`
+- 已开通的改法：改 `~/.shepherd/notify.json` 的 `sender_label`，重启桥即可（不必重新注册牧笛账号）
+
+显示名只影响消息里的 `title` 与牧笛侧这个账号的称呼，**不影响权限与审计**。
+
 ## 七、失败与观测
 
 - 发送失败：记 `failed_events`（尝试次数、最后错误、时间），游标不动，下一轮重试
@@ -85,6 +95,17 @@ python -m shepherd.notify status           # 游标 / 已发 / 失败
 - 停止桥：`systemctl --user stop shepherd-notify`，事件不会丢（内核是 append-only）
 
 ---
+
+## 七点五、安装时自动开通
+
+`install.sh` 装完牧笛（`--with-flute` 或菜单里选了牧笛）会顺手调用
+`notify_auto_provision`：拿到 `SHEPHERD_FLUTE_ADMIN_TOKEN` 与 `SHEPHERD_NOTIFY_OWNER`
+就自动开通桥；缺任意一个只打印下一步命令，**不影响安装退出码**。
+
+- `SHEPHERD_FLUTE_ADMIN_TOKEN` — 牧笛管理员凭据（只在开通时用一次，不落盘）
+- `SHEPHERD_NOTIFY_OWNER` — 应用的人类 owner（内核 uid）
+- `SHEPHERD_NOTIFY_DISPLAY` — 显示名（默认「内核通知」）
+- `SHEPHERD_FLUTE_URL` — 牧笛地址（默认 `http://127.0.0.1:8765`）
 
 ## 八、安装与开关
 

@@ -189,3 +189,12 @@ def test_provision_registers_app_and_writes_0600_config(tmp_path, monkeypatch):
     assert conn.execute("SELECT owner_uid, scopes FROM app_profiles").fetchone() == (
         "HUMAN-1", "events:subscribe,notify:send")
     conn.close()
+
+
+def test_display_name_is_configurable(tmp_path, flute):
+    """第三方可改名：Partner工作台 ⇒「Partner通知」。"""
+    cfg = _cfg(tmp_path, flute)
+    cfg.sender_label = "Partner通知"
+    run_once(cfg)
+    payload = json.loads(_Flute.received[0]["body"]["content"])
+    assert payload["title"] == "Partner通知"
