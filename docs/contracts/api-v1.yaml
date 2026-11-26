@@ -44,6 +44,79 @@ paths:
         "200": {description: ready}
         "503": {description: not ready}
 
+  /v1/auth/exchange:
+    post:
+      tags: [ops]
+      security: []
+      summary: 门户以已验证身份换取业务短票据（不建号；需门户密钥）
+      parameters:
+        - name: X-Shepherd-Portal-Secret
+          in: header
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uid]
+              properties:
+                uid: {type: string}
+                ttl_seconds: {type: integer, minimum: 60, maximum: 3600}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, uid, audience, expires_at_ms]
+                properties:
+                  token: {type: string}
+                  token_type: {type: string}
+                  uid: {type: string}
+                  audience: {type: string}
+                  ttl_seconds: {type: integer}
+                  expires_at_ms: {type: integer}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "503": {description: 服务端未配置门户密钥（fail closed）}
+
+  /v1/identities/{uid}:
+    get:
+      tags: [read]
+      summary: 身份只读查询（不创建身份、绑定或凭据）
+      parameters:
+        - name: uid
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [exists, uid]
+                properties:
+                  exists: {type: boolean}
+                  uid: {type: string}
+                  kind: {type: string}
+                  status: {type: string}
+                  handle: {type: string}
+                  display_name: {type: string}
+                  bindings:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        channel: {type: string}
+                        claim: {type: string}
+                        external_id: {type: string}
+                        label: {type: string}
+                        scope: {type: string}
+
   /v1/projects:
     get:
       tags: [read]
@@ -328,12 +401,12 @@ paths:
             schema: {$ref: "#/components/schemas/DeliveryInput"}
       responses:
         "201":
-          description: 已登记（同内容重复提交返回同一 delivery_id）
+          description: 已登记（同内容重复提交返回同一 delivery_id；被退回后原样重交不在此列）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Delivery"}
         "409":
-          description: stale_fence / 无有效领取 / 内容与已有交付冲突
+          description: stale_fence / 无有效领取 / 已有交付待验收（delivery_frozen）/ 退回后内容未变（no_change_since_rejection）/ 已验收完成（delivery_frozen）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -648,6 +721,12 @@ components:
             - gate_blocked
             - acceptance_closed
             - delivery_superseded
+            - delivery_frozen
+            - no_change_since_rejection
+            - exchange_not_configured
+            - portal_secret_invalid
+            - identity_not_found
+            - uid_not_human
             - delivery_not_found
             - acceptance_not_found
             - operation_not_found

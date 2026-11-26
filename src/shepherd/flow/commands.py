@@ -92,6 +92,10 @@ CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
 #: 别再判了）；这里说的是「验收还没结论，但它挂着的交付已经作废」（动作：对**最新
 #: 交付**新建验收）。客户端按 code 分支，合并会让第一种情形被误导成第二种。
 CODE_DELIVERY_SUPERSEDED = "delivery_superseded"
+#: 交付已进入待验收：写权冻结，同一租约不能再替换（必须先退回整改）
+CODE_DELIVERY_FROZEN = "delivery_frozen"
+#: 上一次同内容交付已被判退回：内容没变不许再送审（否则等于反复冲验收）
+CODE_NO_CHANGE_SINCE_REJECTION = "no_change_since_rejection"
 CODE_IDEMPOTENCY_MISMATCH = "idempotency_mismatch"
 CODE_IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
 #: 接管前置检查（设计 ``docs/design/takeover.md``）：租约过期 ≠ 旧进程停了。
@@ -183,6 +187,8 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_GATE_BLOCKED: 409,
     CODE_ACCEPTANCE_CLOSED: 409,
     CODE_DELIVERY_SUPERSEDED: 409,
+    CODE_DELIVERY_FROZEN: 409,
+    CODE_NO_CHANGE_SINCE_REJECTION: 409,
     CODE_IDEMPOTENCY_MISMATCH: 409,
     CODE_IDEMPOTENCY_IN_PROGRESS: 409,
     CODE_TAKEOVER_UNCONFIRMED: 409,
@@ -2251,6 +2257,13 @@ def submit_delivery(
                 "WHERE task_id = ? AND manifest_digest = ? AND state != 'superseded' LIMIT 1",
                 (task_s, digest),
             ).fetchone()
+            if same is not None and str(same["state"]) in ("rejected", "undecidable", "failed"):
+                return _fail(
+                    CODE_NO_CHANGE_SINCE_REJECTION,
+                    f"本次交付与已被退回的 {same['delivery_id']} 内容完全相同；先改再交",
+                    delivery_id=str(same["delivery_id"]),
+                    state=str(same["state"]),
+                )
             if same is not None:
                 result = CommandResult(
                     True,
@@ -2269,6 +2282,30 @@ def submit_delivery(
                 )
                 _idem_finish(conn, credential, key, result)
                 return result
+
+            # 冻结：**待验收期间就不许再交**（2026-11-27 口径）。
+            # 理由：验收可能已开始看某一版，此时再顶替会让「验的是哪一版」无从确定；
+            # 冻结到结论落定——pass（done）继续冻结，reject 则解除（delivery 变 rejected）。
+            pending = conn.execute(
+                "SELECT delivery_id FROM delivery_manifests "
+                "WHERE task_id = ? AND state = 'submitted' LIMIT 1",
+                (task_s,),
+            ).fetchone()
+            if pending is not None:
+                return _fail(
+                    CODE_DELIVERY_FROZEN,
+                    "已有交付处于待验收状态，不能再交；请等验收结论，被退回后再提交新版本",
+                    task_id=task_s,
+                    status="awaiting_acceptance",
+                    delivery_id=str(pending["delivery_id"]),
+                )
+            if str(task["status"] or "") == "done":
+                return _fail(
+                    CODE_DELIVERY_FROZEN,
+                    "任务已验收完成，不能再替换交付；如需继续改，请开新任务",
+                    task_id=task_s,
+                    status="done",
+                )
 
             # 取代语义**两半必须一起落**（P0 状态机缺口）：只标交付不标验收，就会留下
             # 一条挂在已作废交付上的 open 行 —— 那是绕过「被顶替交付不可判」的后门。

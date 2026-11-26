@@ -1,0 +1,97 @@
+# 接入补口：成员初始化、门户换票、身份只读、交付冻结
+
+面向自部署团队（Partner）的三处「有库函数、没入口」补齐，以及两处语义收紧。
+
+## 一、项目成员与首个 owner（CLI）
+
+新部署的授权自举问题：`project create` 不写成员，而 `grant` 又要求授予者本身是成员 ——
+没有入口时只能写 SQL。现在补三条人用命令：
+
+```bash
+# 1) 首个 owner（只能对空成员项目执行一次）
+shepherd project owner init <项目> --uid <内核 uid> [--by <操作者标识>]
+
+# 2) 授权 / 改角色（reporter / developer / maintainer）
+shepherd project member add <项目> --uid <内核 uid> --role developer [--by <授予者>]
+shepherd project member remove <项目> --uid <内核 uid> [--by <操作者>]
+
+# 3) 查成员
+shepherd project member list <项目>
+```
+
+规则：
+
+- `owner init` 只在「零有效成员」时成立（否则 `already_initialized`），绕过「授予者必须是成员」
+- `member add` 走既有 `grant`：不可自我提权、不可授高于自己的角色、不可授给子 agent
+- `member remove` 保留历史行；**最后一个 owner 不可撤**（`last_owner`），否则项目失去授权能力
+- `--by` 缺省时取项目唯一的 owner；有多个 owner 时必须显式给
+
+## 二、门户换票（POST /v1/auth/exchange）
+
+浏览器不直连内核。门户服务端持共享密钥，为主体换一把**短票据**：
+
+```bash
+curl -X POST http://127.0.0.1:8767/v1/auth/exchange \
+  -H 'Content-Type: application/json' \
+  -H "X-Shepherd-Portal-Secret: $SHEPHERD_PORTAL_SECRET" \
+  -d '{"uid":"<内核 uid>","ttl_seconds":600}'
+# → {token, token_type, uid, audience, ttl_seconds, expires_at_ms}
+```
+
+- 主体必须**已存在**（只读身份账本），本接口**绝不铸号**
+- 只允许 `kind=human`（智能体走 MCP，不走这里）
+- TTL 夹在 `[60, 3600]`，默认 900
+- 未配置 `SHEPHERD_PORTAL_SECRET` ⇒ 503（fail closed，不降级）
+- 吊销仍走 `revoked_at_ms` / `authz_epoch`，下一次请求即失效；TTL 只限制泄漏窗口
+
+登录态（门户 session）可以长期；业务票据短，两者解耦。
+
+## 三、身份只读查询（GET /v1/identities/{uid}）
+
+```bash
+curl http://127.0.0.1:8767/v1/identities/<uid> -H "Authorization: Bearer <token>"
+# 已开通 → {exists:true, kind, status, handle, display_name, bindings:[...]}
+# 从未开通 → {exists:false, status:"never_provisioned"}
+```
+
+**纯读**：不创建身份、绑定、凭据或会话。门户可以放心用它判断「这个人开通了没有」，
+不再依赖会过期的结果缓存。
+
+## 四、交付冻结（提交即冻结）
+
+- **交付一进待验收就冻结**：同一任务再交 ⇒ 409 `delivery_frozen`（`details.status = awaiting_acceptance`）
+  - 理由：验收可能已经在看某一版；此时被顶替，就不知道验的是哪一版
+- 冻结持续到结论落定：
+  - `pass` ⇒ 任务 `done`，继续冻结
+  - `reject` ⇒ 交付置 `rejected`，**解除冻结**，可提交下一版
+- 同内容重复提交（待验收中）⇒ 返回**同一个 delivery_id**（`deduplicated`），不产生新版本
+- 退回后原样再交 ⇒ 409 `no_change_since_rejection`（内容没改，没有新的验收意义）
+- 存量兜底：升级前留下的「交付已 superseded、验收仍 open」的行，判结论仍 409 `delivery_superseded`
+
+没有引入新的任务状态：验收仍挂在交付上，任务在判定前保持 `in_progress`，
+判定通过才 `done`。这样阶段完成度、看板等既有口径不受影响。
+
+## 五、MCP 校验改为牧笛正式接口
+
+MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只是占位串
+`agent_key:<hash>`，永远比不中）。现在统一调 `GET /api/v1/me`：
+
+- 401 / 403 ⇒ 令牌无效、已撤销或账号停用
+- 返回 `uid / handle / kind / status`，MCP 用 uid 解析内核映射
+- 账号声明与令牌不符（uid/handle/display_name 都对不上）⇒ 拒绝
+
+配置：`SHEPHERD_FLUTE_URL`（默认 `http://127.0.0.1:8765`）。
+
+## 六、就绪自检错误分类
+
+`--check` / `/ready` 的 `missing` 不再把「打不开」说成「缺表」：
+
+- `missing_basis = io_error` ⇒ 附 `error`：库不存在 / 权限 / `-wal` `-shm` 条件不满足
+- `missing_basis = schema` ⇒ 真的缺表/缺列
+- 库不存在时 `missing = ["database"]`，不再列出 7 张表
+
+## 七、尚未做（下一步）
+
+- **bug 的交付与验收**：bug 目前是 `flow_bugs` 轻量状态（只被发布门禁读），没有交付记录。
+  要让「修 bug 也要交付 + 验收」，需要决定 bug 与 `flow_tasks` 的关系（新增 `kind` 列并
+  让 bug 生成任务行，或给交付加 `subject_type` 指向 bug）。这是 schema 变更，单独一轮做。

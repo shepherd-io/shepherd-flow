@@ -277,6 +277,29 @@ def _parse_args():
         "--alias", default="", help="路径别名（项目内唯一）· Path alias (unique per project)",
     )
 
+    # 成员与首个 owner —— 授权初始化的人用入口（此前只有库函数，新部署无法自举）
+    member_p = project_sub.add_parser("member", help="Project members — list / add / remove")
+    member_sub = member_p.add_subparsers(dest="member_action")
+    m_list = member_sub.add_parser("list", help="List active members")
+    m_list.add_argument("name", help="项目名或 id · Project name or id")
+    m_add = member_sub.add_parser("add", help="Grant a role to a member")
+    m_add.add_argument("name", help="项目名或 id")
+    m_add.add_argument("--uid", required=True, help="成员的内核 uid")
+    m_add.add_argument("--role", default="developer",
+                       choices=["reporter", "developer", "maintainer"], help="角色")
+    m_add.add_argument("--by", default="", help="授予者 uid（默认：项目唯一的 owner）")
+    m_rm = member_sub.add_parser("remove", help="Revoke a membership")
+    m_rm.add_argument("name", help="项目名或 id")
+    m_rm.add_argument("--uid", required=True, help="成员的内核 uid")
+    m_rm.add_argument("--by", default="", help="操作者 uid（默认：项目唯一的 owner）")
+
+    owner_p = project_sub.add_parser("owner", help="First owner bootstrap — init")
+    owner_sub = owner_p.add_subparsers(dest="owner_action")
+    o_init = owner_sub.add_parser("init", help="Set the first owner (empty project only)")
+    o_init.add_argument("name", help="项目名或 id")
+    o_init.add_argument("--uid", required=True, help="首任 owner 的内核 uid")
+    o_init.add_argument("--by", default="", help="操作者标识（审计用，默认 cli:<OS user>）")
+
     # gate subcommand — 发布门禁开关（**人用**；写 gate_policy + domain_events 留痕）
     # 设计：docs/design/release-gate.md；接入指南 §10。口径只在 gate.py 一处：
     # 这里只负责解析参数与上屏，不另写 SQL、不另判「开没开闸」。
@@ -665,6 +688,65 @@ def _handle_project(args) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if action in ("member", "owner"):
+        from .flow import authz as authz_mod
+
+        project = project_mod.get_project_opt(args.name)
+        if project is None:
+            print(f"Error: project not found: {args.name}", file=sys.stderr)
+            return 1
+
+        def _sole_owner() -> str:
+            owners = [m["uid"] for m in authz_mod.list_members(project.id) if m["role"] == "owner"]
+            return owners[0] if len(owners) == 1 else ""
+
+        if action == "owner":
+            if getattr(args, "owner_action", None) != "init":
+                print("Error: missing owner action (init)", file=sys.stderr)
+                return 2
+            by = (args.by or "").strip() or _operator_identity()
+            try:
+                authz_mod.bootstrap_owner(project.id, args.uid.strip(), granted_by=by)
+            except authz_mod.AuthzError as exc:
+                print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+                return 1
+            print(f"ok owner={args.uid.strip()} project={project.id} by={by}")
+            return 0
+
+        member_action = getattr(args, "member_action", None)
+        if member_action == "list":
+            members = authz_mod.list_members(project.id)
+            if not members:
+                print("(no members)")
+                return 0
+            for item in members:
+                print(f"  {item['uid']:24s} {item['role']:10s} granted_by={item['granted_by']}")
+            return 0
+
+        by = (args.by or "").strip() or _sole_owner()
+        if not by:
+            print(
+                "Error: 需要 --by（授予者），或项目里恰好只有一个 owner 时自动取它",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            if member_action == "add":
+                authz_mod.grant(project.id, args.uid.strip(), args.role, granted_by=by)
+                print(f"ok {args.uid.strip()} role={args.role} project={project.id}")
+            elif member_action == "remove":
+                if not authz_mod.revoke_member(project.id, args.uid.strip(), revoked_by=by):
+                    print(f"Error: {args.uid.strip()} 不是该项目有效成员", file=sys.stderr)
+                    return 1
+                print(f"ok revoked {args.uid.strip()} project={project.id}")
+            else:
+                print("Error: missing member action (list|add|remove)", file=sys.stderr)
+                return 2
+        except authz_mod.AuthzError as exc:
+            print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+            return 1
+        return 0
 
     # ── list ──
     if action == "list":

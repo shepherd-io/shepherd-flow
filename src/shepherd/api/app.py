@@ -18,6 +18,7 @@ socket 直接断言状态码/头/体。
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -104,7 +105,12 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     #: 公开的契约文档（与 /health /ready 同级：不需要鉴权 —— 它就是「怎么调」本身）。
     #: 内容**从 api-v1.yaml 原样转出**，不做第二份手抄（见 :func:`openapi_document`）。
     RouteSpec("GET", "/openapi.json", "openapi", public=True),
+    #: 门户换票：门户服务端持共享密钥，为主体换一把**短票据**（不建身份、不铸号）。
+    #: 公开路由（不带业务凭据），但必须出示门户密钥；未配置密钥 ⇒ 503（fail closed）。
+    RouteSpec("POST", "/v1/auth/exchange", "auth_exchange", body_required=True, public=True),
     RouteSpec("GET", "/v1/projects", "projects"),
+    #: 身份只读查询（**绝不建号**）：门户用它确认「这个人开通了没有」。
+    RouteSpec("GET", "/v1/identities/{uid}", "identity_detail"),
     # 契约外（未进 api-v1.yaml）：状态语义自查表。刻意保留，并在一致性测试里
     # 显式登记为 UNCONTRACTED_SERVED ——「实现多出来的接口」也必须留痕。
     RouteSpec("GET", "/v1/meta/status-semantics", "status_semantics"),
@@ -278,6 +284,8 @@ class ApiApp:
 
         spec, params = read
         if spec.public:
+            if spec.handler == "auth_exchange":
+                return self._portal_exchange(headers, body, request_id)
             return self._ops(path, request_id)
 
         conn, _readonly = db_access.connect_readonly(self.config.resolved_db_path())
@@ -297,6 +305,9 @@ class ApiApp:
                     path=path,
                     request_id=request_id,
                 )
+            if spec.handler == "identity_detail":
+                self._authenticate(conn, headers)
+                return self._identity_detail(params.get("uid", ""), request_id)
             if spec.handler == "status_semantics":
                 self._authenticate(conn, headers)
                 return _json(200, status_semantics.payload())
@@ -314,6 +325,100 @@ class ApiApp:
                                      query=query, path=path, request_id=request_id)
         finally:
             db_access.close_quietly(conn)
+
+    def _identity_detail(self, uid: str, request_id: str) -> Response:
+        """``GET /v1/identities/{uid}`` —— 纯读：身份状态 + 通信绑定，不创建任何东西。"""
+        from shepherd.identity_store import IdentityStore, get_identity_db_path
+
+        store = IdentityStore(get_identity_db_path())
+        try:
+            ident = store.get_identity(uid)
+            bindings = []
+            if ident is not None:
+                bindings = [
+                    {"channel": b.channel, "claim": b.claim, "external_id": b.external_id,
+                     "label": b.label, "scope": b.scope}
+                    for b in store.list_bindings(ident.uid)
+                ]
+        finally:
+            store.close()
+        if ident is None:
+            return _json(200, {"exists": False, "uid": uid,
+                               "status": "never_provisioned", "bindings": []})
+        return _json(200, {
+            "exists": True,
+            "uid": ident.uid,
+            "kind": ident.kind,
+            "status": ident.status,
+            "handle": ident.handle,
+            "display_name": ident.display_name,
+            "bindings": bindings,
+        })
+
+    def _portal_exchange(
+        self,
+        headers: Mapping[str, str] | None,
+        body: bytes | None,
+        request_id: str,
+    ) -> Response:
+        """``POST /v1/auth/exchange`` —— 门户以已验证身份换业务短票。
+
+        三条纪律：密钥未配置 ⇒ 503（不降级）；主体必须**已存在**（只读身份账本，
+        绝不在此铸号）；有效期夹在 60 秒到 1 小时之间。
+        """
+        from shepherd.flow import credentials as credential_store
+        from shepherd.identity_store import IdentityStore, get_identity_db_path
+
+        secret = (os.environ.get("SHEPHERD_PORTAL_SECRET") or "").strip()
+        if not secret:
+            raise errors.ApiError(
+                "exchange_not_configured", "未配置门户交换密钥（SHEPHERD_PORTAL_SECRET）", 503
+            )
+        given = _header(headers, "x-shepherd-portal-secret")
+        if not given or not hmac.compare_digest(given, secret):
+            raise errors.unauthorized("portal_secret_invalid")
+        try:
+            payload = json.loads(body or b"{}")
+        except ValueError as exc:
+            raise errors.invalid_argument("body_not_json") from exc
+        if not isinstance(payload, dict):
+            raise errors.invalid_argument("body_not_object")
+        uid = str(payload.get("uid") or "").strip()
+        if not uid:
+            raise errors.invalid_argument("uid_required")
+        try:
+            ttl = int(payload.get("ttl_seconds") or credential_store.PORTAL_DEFAULT_TTL_SECONDS)
+        except (TypeError, ValueError) as exc:
+            raise errors.invalid_argument("ttl_invalid") from exc
+
+        store = IdentityStore(get_identity_db_path())
+        try:
+            ident = store.get_identity(uid)
+        finally:
+            store.close()
+        if ident is None:
+            raise errors.unauthorized("identity_not_found")
+        if str(ident.status or "").lower() != "active":
+            raise errors.account_disabled(f"identity_{ident.status}")
+        if str(ident.kind or "").lower() != "human":
+            raise errors.invalid_argument("uid_not_human")
+
+        try:
+            token, ttl = credential_store.mint_for_portal(
+                uid, ttl_seconds=ttl, aud=self.config.resolved_audience()
+            )
+        except RuntimeError as exc:
+            raise errors.ApiError(
+                "flow_db_unavailable", "业务库不可写，无法换票", 503
+            ) from exc
+        return _json(200, {
+            "token": token,
+            "token_type": "Bearer",
+            "uid": ident.uid,
+            "audience": self.config.resolved_audience(),
+            "ttl_seconds": ttl,
+            "expires_at_ms": self._now() + ttl * 1000,
+        })
 
     def _write_operation(
         self,
@@ -1259,6 +1364,8 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         # 验收还开着、但它挂着的交付已被新版本取代 ⇒ 409（不是 403：人没问题，
         # 这张验收的前提没了；客户端要换最新交付而不是换人）
         errors.CODE_DELIVERY_SUPERSEDED,
+        errors.CODE_DELIVERY_FROZEN,
+        errors.CODE_NO_CHANGE_SINCE_REJECTION,
     }
 )
 

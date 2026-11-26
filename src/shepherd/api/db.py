@@ -277,6 +277,7 @@ def readiness(
     *,
     strict_readonly: bool,
     directory: str | Path | None = None,
+    error: str = "",
 ) -> dict[str, Any]:
     """就绪判据：**读面齐全 + 迁移已应用**（两件事都如实回报，不做「大概齐」）。
 
@@ -292,6 +293,8 @@ def readiness(
         "readonly": bool(strict_readonly),
         "basis": "ledger",
         "missing": [],
+        "missing_basis": "",
+        "error": str(error or ""),
         "missing_migrations": [],
         "agent_key_owner": agent_key_owner_report(conn),
         "warnings": [],
@@ -301,7 +304,10 @@ def readiness(
     missing = missing_surface(conn)
     report["missing"] = missing
     if conn is None:
+        # 「打不开」不是「缺表」：别把 I/O / 权限 / WAL 问题引导成跑迁移
+        report["missing_basis"] = "io_error" if report["error"] else "database"
         return report
+    report["missing_basis"] = "schema" if missing else ""
 
     shipped = shipped_migration_versions(directory)
     applied = applied_versions(conn)

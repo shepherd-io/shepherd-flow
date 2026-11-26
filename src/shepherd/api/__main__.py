@@ -67,10 +67,32 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _probe_db_error(path: str) -> str:
+    """库打不开时给一句**能修**的原因（区分「没有库」/「权限」/「WAL 辅助文件」）。"""
+    import sqlite3
+
+    if not os.path.exists(path):
+        return f"flow.db 不存在：{path}"
+    for uri in (f"file:{path}?mode=ro", f"file:{path}?mode=ro&immutable=1"):
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                conn.execute("SELECT 1").fetchone()
+                return f"只读打开可用但常规连接失败（检查目录写权限 / -wal -shm）：{path}"
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            last = str(exc)
+    return f"{last}（{path}；常见原因：目录不可写导致 -shm/-wal 无法建立）"
+
+
 def _readiness(config: Config) -> dict:
     conn, readonly = db_access.connect_readonly(config.resolved_db_path())
     try:
-        report = db_access.readiness(conn, strict_readonly=readonly)
+        report = db_access.readiness(
+            conn, strict_readonly=readonly,
+            error="" if conn is not None else _probe_db_error(config.resolved_db_path()),
+        )
     finally:
         db_access.close_quietly(conn)
     report["contract_covered"] = _contract_covered()

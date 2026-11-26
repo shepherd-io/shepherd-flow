@@ -14,9 +14,12 @@ MCP 按内核账本把这个身份解析成**内核 uid**，再为它铸一把�
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 
 DEFAULT_TOKEN_TTL = 3600
@@ -133,42 +136,51 @@ def _flute_uid_for_kernel(uid: str, claim: str = "default") -> str:
     return str(row["external_id"]) if row else ""
 
 
-def _verify_flute_agent(agent: str, token: str) -> tuple[str, str]:
-    """校验牧笛 token，返回 (agent_id, display_name)。
+def _flute_url() -> str:
+    return (os.environ.get("SHEPHERD_FLUTE_URL", "").strip() or "http://127.0.0.1:8765").rstrip("/")
 
-    只读牧笛账本；账本读不动时**拒绝**而不是放行 —— 身份校验不能靠猜。
+
+def _flute_me(token: str) -> dict:
+    """调牧笛 ``GET /api/v1/me`` 验证凭据，返回账号事实（uid / handle / kind / status）。
+
+    不读牧笛内部表：凭据的存储形态（明文 / 哈希）是牧笛的事，验证方式也必须是它
+    提供的正式接口 —— 否则牧笛换存储，MCP 就跟着坏。
     """
-    path = _flute_db()
-    if not os.path.isfile(path):
-        raise IdentityError(f"牧笛账本不存在：{path}")
+    if not token:
+        raise IdentityError("缺少牧笛令牌：接了牧笛的账号必须验令牌（SHEPHERD_MCP_FLUTE_TOKEN）")
+    req = urllib.request.Request(
+        f"{_flute_url()}/api/v1/me",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        method="GET",
+    )
     try:
-        conn = _ro(path)
-    except sqlite3.Error as exc:  # pragma: no cover - 环境相关
-        raise IdentityError(f"牧笛账本打不开：{exc}") from exc
-    try:
-        row = conn.execute(
-            "SELECT agent_id, display_name, flute_token FROM flute_agents"
-            " WHERE agent_id=? OR display_name=?",
-            (agent, agent),
-        ).fetchone()
-        if not row:
-            raise IdentityError(f"牧笛账本里没有智能体 {agent!r}（未注册）")
-        if not token:
-            raise IdentityError(
-                "缺少牧笛令牌：接了牧笛的账号必须验令牌（SHEPHERD_MCP_FLUTE_TOKEN）"
-            )
-        if str(row["flute_token"]) != token:
-            raise IdentityError("牧笛令牌不匹配")
-        agent_id = str(row["agent_id"])
-        handle = str(row["display_name"] or agent_id)
-        account = conn.execute(
-            "SELECT status FROM accounts WHERE uid=?", (agent_id,)
-        ).fetchone()
-        if account and str(account["status"]).lower() != "active":
-            raise IdentityError(f"牧笛账号 {agent_id} 状态为 {account['status']}")
-        return agent_id, handle
-    finally:
-        conn.close()
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            payload = json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise IdentityError("牧笛令牌无效、已撤销或账号已停用") from exc
+        raise IdentityError(f"牧笛校验失败：HTTP {exc.code}") from exc
+    except (urllib.error.URLError, ValueError) as exc:
+        raise IdentityError(f"牧笛不可达，无法校验身份：{exc}") from exc
+    if not isinstance(payload, dict) or not payload.get("uid"):
+        raise IdentityError("牧笛 /api/v1/me 返回体里没有 uid")
+    return payload
+
+
+def _verify_flute_agent(agent: str, token: str) -> tuple[str, str]:
+    """校验牧笛令牌，并确认它对应的账号就是声明的那一个。"""
+    me = _flute_me(token)
+    uid = str(me.get("uid") or "")
+    handle = str(me.get("handle") or me.get("display_name") or uid)
+    status = str(me.get("status") or "active").lower()
+    if status != "active":
+        raise IdentityError(f"牧笛账号 {uid} 状态为 {status}")
+    wanted = str(agent or "").strip()
+    if wanted and wanted not in (uid, handle, str(me.get("display_name") or "")):
+        raise IdentityError(
+            f"令牌对应的是 {handle}（{uid}），与声明的 {wanted!r} 不一致"
+        )
+    return uid, handle
 
 
 def resolve_session(

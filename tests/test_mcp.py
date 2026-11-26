@@ -150,41 +150,64 @@ def _identity_db(path, uid="U-9", external="F-9"):
     return str(path)
 
 
-def _flute_db(path, external="F-9", token="ftok"):
-    conn = sqlite3.connect(str(path))
-    conn.execute("CREATE TABLE flute_agents (agent_id TEXT PRIMARY KEY, display_name TEXT,"
-                 " framework TEXT, flute_token TEXT, created_at TEXT)")
-    conn.execute("CREATE TABLE accounts (uid TEXT PRIMARY KEY, status TEXT)")
-    conn.execute("INSERT INTO flute_agents VALUES (?,?,?,?, 'now')",
-                 (external, "h", "flute", token))
-    conn.execute("INSERT INTO accounts VALUES (?, 'active')", (external,))
-    conn.commit()
-    conn.close()
-    return str(path)
+class _FluteMe(BaseHTTPRequestHandler):
+    """牧笛 /api/v1/me 的最小替身：token 对 ⇒ 200，否则 401。"""
+
+    token = "ftok"
+    uid = "F-9"
+    handle_name = "agent-handle"
+
+    def do_GET(self):  # noqa: N802
+        if self.path != "/api/v1/me":
+            self.send_response(404)
+            self.end_headers()
+            return
+        auth = self.headers.get("Authorization", "")
+        if auth != f"Bearer {_FluteMe.token}":
+            self.send_response(401)
+            self.end_headers()
+            return
+        payload = json.dumps({"uid": _FluteMe.uid, "handle": _FluteMe.handle_name,
+                              "kind": "agent", "status": "active"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        return
 
 
-def test_session_resolves_flute_uid_through_binding(tmp_path, monkeypatch):
+@pytest.fixture()
+def flute_me(monkeypatch):
+    httpd = HTTPServer(("127.0.0.1", 0), _FluteMe)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    monkeypatch.setenv("SHEPHERD_FLUTE_URL", f"http://127.0.0.1:{httpd.server_port}")
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", "present")
+    yield f"http://127.0.0.1:{httpd.server_port}"
+    httpd.shutdown()
+
+
+def test_session_resolves_flute_uid_through_binding(tmp_path, monkeypatch, flute_me):
     db = _identity_db(tmp_path / "identity.db")
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
-    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", _flute_db(tmp_path / "flute.db"))
     session = identity.resolve_session("F-9", flute_token="ftok", token_ttl=60)
     assert session.uid == "U-9" and session.flute_uid == "F-9"
 
 
-def test_session_rejects_flute_uid_without_token(tmp_path, monkeypatch):
+def test_session_rejects_flute_uid_without_token(tmp_path, monkeypatch, flute_me):
     db = _identity_db(tmp_path / "identity.db")
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
-    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", _flute_db(tmp_path / "flute.db"))
     with pytest.raises(identity.IdentityError) as exc:
         identity.resolve_session("F-9")
     assert "令牌" in str(exc.value)
 
 
-def test_session_rejects_kernel_uid_with_wrong_token(tmp_path, monkeypatch):
+def test_session_rejects_kernel_uid_with_wrong_token(tmp_path, monkeypatch, flute_me):
     """内核 uid 也不能裸奔：有牧笛映射就必须验。"""
     db = _identity_db(tmp_path / "identity.db")
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
-    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", _flute_db(tmp_path / "flute.db"))
     with pytest.raises(identity.IdentityError):
         identity.resolve_session("U-9", flute_token="wrong")
     assert identity.resolve_session("U-9", flute_token="ftok").uid == "U-9"
@@ -199,7 +222,9 @@ def test_session_kernel_only_account_needs_explicit_trust(tmp_path, monkeypatch)
     solo.commit()
     solo.close()
     assert identity.resolve_session("U-9").uid == "U-9"  # 没有牧笛账本：本机部署默认可信
-    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", _flute_db(tmp_path / "flute.db"))
+    present = tmp_path / "flute.db"
+    present.write_text("")
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", str(present))
     with pytest.raises(identity.IdentityError) as exc:
         identity.resolve_session("U-9")
     assert "TRUST_LOCAL" in str(exc.value)

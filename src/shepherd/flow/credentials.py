@@ -294,6 +294,34 @@ def list_keys(conn: sqlite3.Connection, uid: str = "") -> list[dict[str, Any]]:
 # ══════════════════════════════════════════════════════════════════════════
 
 
+PORTAL_DEFAULT_TTL_SECONDS = 900
+PORTAL_MAX_TTL_SECONDS = 3600
+
+
+def mint_for_portal(
+    uid: str,
+    *,
+    ttl_seconds: int = PORTAL_DEFAULT_TTL_SECONDS,
+    label: str = "portal",
+    aud: str = AUDIENCE_KERNEL_API,
+) -> tuple[str, int]:
+    """可信门户为**已存在**的主体换一把短票据（不建身份、不铸号）。
+
+    身份是否存在由调用方先验（API 层只读身份账本）；这里只负责铸凭据，
+    并把有效期夹在 ``[60, PORTAL_MAX_TTL_SECONDS]``。
+    """
+    ttl = max(60, min(int(ttl_seconds or PORTAL_DEFAULT_TTL_SECONDS), PORTAL_MAX_TTL_SECONDS))
+    conn = connect_for_write()
+    if conn is None:
+        raise RuntimeError("flow_db_unavailable")
+    try:
+        token = mint_key(conn, uid, aud=aud, label=label, ttl_seconds=ttl)
+        conn.commit()
+        return token, ttl
+    finally:
+        conn.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m shepherd.flow.credentials",

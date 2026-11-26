@@ -82,6 +82,8 @@ CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
 #: 动作不同，合并成一个码会让客户端把「换最新交付」误当成「无事可做」。
 #: 契约 ``Error.code`` enum 已同批回填（本批扩展契约，非漂移）。
 CODE_DELIVERY_SUPERSEDED = "delivery_superseded"
+CODE_DELIVERY_FROZEN = "delivery_frozen"
+CODE_NO_CHANGE_SINCE_REJECTION = "no_change_since_rejection"
 #: 幂等结果查询（批次 E）：``GET /v1/operations/{key}`` 查不到 ⇒ 404。
 #: 契约的 404 复用 ``NotFound``，但它的 enum 里没有「操作不存在」这一档；
 #: 与 ``delivery_not_found`` / ``acceptance_not_found`` 同一口径 —— 一个资源
@@ -125,6 +127,8 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,
         CODE_DELIVERY_SUPERSEDED,
+        CODE_DELIVERY_FROZEN,
+        CODE_NO_CHANGE_SINCE_REJECTION,
         CODE_OPERATION_NOT_FOUND,
         CODE_TAKEOVER_UNCONFIRMED,
     }
@@ -201,6 +205,8 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_OWNER_UNKNOWN: "credential has no registered owner (owner_uid); mint the key with --owner-uid",
     CODE_ACCEPTANCE_CLOSED: "this acceptance is already decided or superseded",
     CODE_DELIVERY_SUPERSEDED: "this delivery has been superseded by a newer delivery",
+    CODE_DELIVERY_FROZEN: "delivery is awaiting acceptance; its write is frozen",
+    CODE_NO_CHANGE_SINCE_REJECTION: "content unchanged since it was rejected",
     CODE_OPERATION_NOT_FOUND: "no completed operation for this key",
 }
 

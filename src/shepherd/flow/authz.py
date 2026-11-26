@@ -91,6 +91,8 @@ CODE_GRANT_NOT_FOUND = "grant_not_found"
 CODE_GRANT_CLOSED = "grant_closed"
 CODE_SELF_APPROVAL = "self_approval"
 CODE_AUTHZ_UNAVAILABLE = "authz_unavailable"
+CODE_ALREADY_INITIALIZED = "already_initialized"
+CODE_LAST_OWNER = "last_owner"
 #: 判定所需的 ``owner_uid`` 不可得（输入未携带 / 无法解析）—— 一律拒，不给默认值。
 #: 与 ``agent_without_owner``（账号数据事实：确实没有归属）不同：本码说的是
 #: 「判定当场拿不到归属」，属于 fail-closed 的拒绝理由。
@@ -509,6 +511,101 @@ def _guarded_upsert_membership(
     )
 
 
+def list_members(project_id: str, *, conn: sqlite3.Connection | None = None) -> list[dict]:
+    """项目当前有效成员（撤销历史不返回）。"""
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, "project_members"):
+            raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
+        rows = conn.execute(
+            "SELECT uid, role, granted_by, granted_at_ms FROM project_members"
+            " WHERE project_id = ? AND revoked_at_ms IS NULL ORDER BY granted_at_ms",
+            (str(project_id),),
+        ).fetchall()
+        return [
+            {"uid": str(r[0]), "role": str(r[1]), "granted_by": str(r[2]),
+             "granted_at_ms": int(r[3])}
+            for r in rows
+        ]
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def revoke_member(
+    project_id: str, subject_uid: str, *, revoked_by: str,
+    conn: sqlite3.Connection | None = None,
+) -> bool:
+    """撤销成员资格（保留历史行）。最后一个 owner 不许撤 —— 否则项目再也没人能授权。"""
+    if not project_id or not subject_uid or not revoked_by:
+        raise AuthzError(CODE_INVALID_ARGUMENT, "project_id/subject_uid/revoked_by 必填")
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, "project_members"):
+            raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
+        row = conn.execute(
+            "SELECT id, role FROM project_members WHERE project_id = ? AND uid = ?"
+            " AND revoked_at_ms IS NULL ORDER BY granted_at_ms DESC LIMIT 1",
+            (str(project_id), str(subject_uid)),
+        ).fetchone()
+        if row is None:
+            return False
+        if str(row[1]) == "owner":
+            others = conn.execute(
+                "SELECT COUNT(*) FROM project_members WHERE project_id = ? AND role = 'owner'"
+                " AND revoked_at_ms IS NULL AND uid != ?",
+                (str(project_id), str(subject_uid)),
+            ).fetchone()[0]
+            if int(others) == 0:
+                raise AuthzError(CODE_LAST_OWNER, "不能撤销最后一个 owner（项目会失去授权能力）")
+        conn.execute(
+            "UPDATE project_members SET revoked_at_ms = ?, revoked_by = ? WHERE id = ?",
+            (guard.now_ms(), str(revoked_by), int(row[0])),
+        )
+        if owned:
+            conn.commit()
+        return True
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def bootstrap_owner(
+    project_id: str, subject_uid: str, *, granted_by: str = "bootstrap",
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    """**首个 owner 初始化**：仅当项目当前没有任何有效成员时可用。
+
+    这是「先把钥匙交出去」的一次性动作，绕过 grant 的「授予者必须是成员」前提；
+    但只在空项目上成立 —— 成员一旦存在，就必须走 grant / propose+approve。
+    """
+    if not project_id or not subject_uid:
+        raise AuthzError(CODE_INVALID_ARGUMENT, "project_id/subject_uid 必填")
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, "project_members"):
+            raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
+        count = conn.execute(
+            "SELECT COUNT(*) FROM project_members WHERE project_id = ? AND revoked_at_ms IS NULL",
+            (str(project_id),),
+        ).fetchone()[0]
+        if int(count) > 0:
+            raise AuthzError(
+                CODE_ALREADY_INITIALIZED,
+                "项目已有成员，不能再走首个 owner 初始化；请用 grant",
+            )
+        conn.execute(
+            "INSERT INTO project_members (project_id, uid, role, granted_by, granted_at_ms,"
+            " revoked_at_ms, revoked_by) VALUES (?, ?, 'owner', ?, ?, NULL, '')",
+            (str(project_id), str(subject_uid), str(granted_by), guard.now_ms()),
+        )
+        if owned:
+            conn.commit()
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
 def grant(
     project_id: str,
     subject_uid: str,
@@ -699,6 +796,9 @@ __all__ = [
     "Decision",
     "acceptance_independence",
     "approve_grant",
+    "bootstrap_owner",
+    "list_members",
+    "revoke_member",
     "grant",
     "has_role",
     "is_sub_agent",
