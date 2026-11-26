@@ -771,6 +771,10 @@ components:
         story_owner: {type: string, description: 派发权归属，与项目 owner 角色无关}
         assignee: {type: string}
         flow: {type: string}
+        kind:
+          type: string
+          enum: [requirement, bug]
+          description: 工作项分类；不改变 claim / delivery / acceptance 状态机
         updated_at_ms: {type: integer}
         created_at_ms: {type: integer}
 

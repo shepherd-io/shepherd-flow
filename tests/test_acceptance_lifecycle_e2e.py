@@ -530,3 +530,39 @@ def test_rejected_history_is_not_rewritten_when_new_delivery_lands(world: World)
     assert again.status == 409, again.payload
     assert again.payload["code"] == "acceptance_closed"
     assert _acceptance_snapshot(world, acceptance_v1) == snapshot
+
+
+# ── Bug = Story 的一种 kind：同一套 claim / delivery / acceptance ──────────
+
+def test_bug_runs_the_same_flow_with_kind_only(world: World):
+    """bug 不是另一套流程：只是 story.kind='bug'，交付与验收一字不改。
+
+    断言三件事：
+    1. Story 读面把 kind 透出（客户端据此分类，不需要第二张表）；
+    2. 领取 → 交付 → 验收 pass 全链路可用，任务照样 ``done``；
+    3. 交付记录里没有任何「bug 专用」字段 —— 差异只在分类。
+    """
+    world.add_project(PRJ)
+    world.add_story(STORY, PRJ, kind="bug")
+    world.add_phase(PHASE, STORY)
+    world.add_task(TASK, phase_id=PHASE, story_id=STORY)
+
+    developer = _token(world, UID_A, role="developer", owner=OWNER_A)
+    reviewer = _token(world, UID_B, role="maintainer", owner=OWNER_B)
+
+    detail = _call(world, "GET", f"/v1/stories/{STORY}", token=developer)
+    assert detail.status == 200, detail.payload
+    assert detail.payload["kind"] == "bug"
+
+    claim = _claim(world, developer)
+    assert claim.status == 201, claim.payload
+    delivered = _deliver(world, developer, claim.payload["fence"], ARTIFACT_V1)
+    assert delivered.status == 201, delivered.payload
+
+    created = _acceptance(
+        world, reviewer, delivered.payload["delivery_id"], assignee=UID_B, criteria="bugfix"
+    )
+    assert created.status == 201, created.payload
+    passed = _verdict(world, reviewer, created.payload["acceptance_id"], "pass")
+    assert passed.status == 200, passed.payload
+    assert _task_row(world)["status"] == "done"

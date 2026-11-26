@@ -82,6 +82,9 @@ class StoryTrigger:
     reply_channel: str = "none"       # feishu | flute | none —— 结果回哪里
     user_id: str = ""
 
+    # ── 工作项分类（需求 / Bug，走同一条流程）──
+    kind: str = "requirement"
+
     # ── 流程绑定（阶段 2，可延后）──
     flow: str = ""                    # 显式指定的流程模板名（优先于匹配）
     flow_matcher: Callable[[str], list[str]] | None = None   # 机械匹配器（可注入）
@@ -418,6 +421,7 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
         reply_channel=t.reply_channel or "none",
         flow="",
         flow_status="",
+        kind=t.kind or "requirement",
     )
     # 留痕（**登记即留证**）：写库与留痕分两步，留痕失败不影响创建
     # （``claim_owner`` 内部对失败只记 ERROR —— 审计层坏了不让业务停摆）。

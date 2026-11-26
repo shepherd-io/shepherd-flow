@@ -167,6 +167,7 @@ async def create_handler(
     sequence: int = 1,
     assignee: str = "",
     project: str = "",
+    kind: str = "requirement",
 ) -> str:
     """创建 Story 结构 · Create Story entity (Story/Phase/Task).
 
@@ -184,6 +185,9 @@ async def create_handler(
         assignee: 任务负责人 Agent profile ID（创建 task 时可选，用于多 Agent 协作 knock）
         project: 项目名或 id（可选，仅 entity='story' 时有效）⇒ 创建时即绑定「项目上下文」
                  （这次在哪儿干活）；未给 ⇒ 不绑；给了但项目不存在 ⇒ 报错 + 可用清单
+        kind: 'requirement'（默认）| 'bug'，仅 entity='story' 时有效。
+              **只是分类**：bug 与需求走同一套 claim / delivery / acceptance，
+              不会因为 kind 少一步或换一套状态；"步骤少"由你少建 phase/task 表达
 
     Returns:
         JSON: 创建的实体信息（绑定了项目时附 ``project_scope``）；
@@ -195,6 +199,9 @@ async def create_handler(
         pass
 
     entity = entity.lower().strip()
+    kind_clean = (kind or "requirement").strip().lower()
+    if kind_clean not in ("requirement", "bug"):
+        return json.dumps({"error": "无效的 kind", "allowed": ["requirement", "bug"]}, ensure_ascii=False)
 
     # ── 🚫 所有权闸（P0 · 设计 §L2.5）· Ownership gates ─────────────────
     refusal = _create_owner_gate(entity, story_id)
@@ -227,6 +234,7 @@ async def create_handler(
             source_ref=story_id or "",
             reply_channel="none",
             flow=flow or "",
+            kind=kind_clean if entity == "story" else "requirement",
             flow_matcher=lambda _text: [],
         ))
         s = result_trigger.story

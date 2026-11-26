@@ -39,6 +39,10 @@ class FlowStory:
     # ── 批 4：删除与人类覆盖留痕（迁移 026）──
     deleted_at_ms: int = 0      # 非空 = 已软删（只对已开闸项目生效）
     archived_override_reason: str = ""  # 非空 = 这次归档是人类显式覆盖（永久显示）
+    # ── 工作项分类（运行时补列；老库默认 requirement）──
+    # ``requirement`` = 需求/变更；``bug`` = 已有需求的缺陷。
+    # **同一套流程**：kind 只影响「这是什么」，不影响 claim/deliver/accept。
+    kind: str = "requirement"
 
 @dataclass
 class FlowPhase:
@@ -353,6 +357,8 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 031（实例固定模板版本：绑定时刻的快照；存量行默认空串 = 老行，读侧标 legacy）
     ("story_flow_bindings", "flow_version", "TEXT NOT NULL DEFAULT ''"),
     ("story_flow_bindings", "flow_digest", "TEXT NOT NULL DEFAULT ''"),
+    # 033（工作项分类：requirement / bug；存量行 = requirement）
+    ("flow_stories", "kind", "TEXT NOT NULL DEFAULT 'requirement'"),
     # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
     ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
 )
@@ -446,6 +452,7 @@ def ensure_schema() -> None:
             reply_channel TEXT NOT NULL DEFAULT 'none',
             flow        TEXT NOT NULL DEFAULT '',
             flow_status TEXT NOT NULL DEFAULT '',
+            kind        TEXT NOT NULL DEFAULT 'requirement',
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             archived_at TEXT
@@ -1571,6 +1578,7 @@ def create_story(
     flow_status: str = "",
     created_by_incarnation: str = "",
     owner: str = "",
+    kind: str = "requirement",
 ) -> FlowStory:
     """创建 Story：title（摘要）与 content（完整需求）分开落库。
 
@@ -1597,12 +1605,13 @@ def create_story(
     conn.execute(
         "INSERT INTO flow_stories "
         "(id, title, content, assignee, user_id, source_type, source_ref,"
-        " created_by_incarnation, owner, reply_channel, flow, flow_status) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " created_by_incarnation, owner, reply_channel, flow, flow_status, kind) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             story_id, title, content, assignee, user_id,
             source_type, source_ref, created_by, owner_clean,
             reply_channel or "none", flow, flow_status,
+            (kind or "requirement").strip() or "requirement",
         ),
     )
     conn.commit()
@@ -2112,6 +2121,7 @@ def _row_to_story(row: sqlite3.Row) -> FlowStory:
         flow_status=_col("flow_status"),
         deleted_at_ms=int(_col("deleted_at_ms", 0) or 0),
         archived_override_reason=_col("archived_override_reason"),
+        kind=_col("kind", "requirement") or "requirement",
     )
 
 

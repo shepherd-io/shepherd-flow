@@ -122,6 +122,7 @@ def _story_row(row: sqlite3.Row) -> dict[str, Any]:
         "story_owner": str(row["story_owner"] or ""),
         "assignee": str(row["assignee"] or ""),
         "flow": str(row["flow"] or ""),
+        "kind": str(row["kind"] or "requirement") if "kind" in row.keys() else "requirement",
         "updated_at_ms": db_access.local_ms(row["updated_at"]),
         "created_at_ms": db_access.local_ms(row["created_at"]),
     }
@@ -279,7 +280,7 @@ def list_stories(
     rows = conn.execute(
         "SELECT s.id AS id, s.project_id AS project_id, s.title AS title,"
         " s.status AS status, s.revision AS revision, s.owner AS story_owner,"
-        " s.assignee AS assignee, s.flow AS flow,"
+        " s.assignee AS assignee, s.flow AS flow, s.kind AS kind,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM flow_stories s"
         " JOIN story_project_bindings b"
@@ -318,7 +319,7 @@ def get_story(
     row = conn.execute(
         "SELECT s.id AS id, s.project_id AS project_id, s.title AS title,"
         " s.status AS status, s.revision AS revision, s.owner AS story_owner,"
-        " s.assignee AS assignee, s.flow AS flow,"
+        " s.assignee AS assignee, s.flow AS flow, s.kind AS kind,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM flow_stories s"
         " JOIN story_project_bindings b ON b.story_id = s.id AND b.unbound_at IS NULL"

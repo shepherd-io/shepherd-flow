@@ -99,8 +99,35 @@ MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只
 - `missing_basis = schema` ⇒ 真的缺表/缺列
 - 库不存在时 `missing = ["database"]`，不再列出 7 张表
 
-## 七、尚未做（下一步）
+## 七、Bug：与需求同类，走同一条流程
 
-- **bug 的交付与验收**：bug 目前是 `flow_bugs` 轻量状态（只被发布门禁读），没有交付记录。
-  要让「修 bug 也要交付 + 验收」，需要决定 bug 与 `flow_tasks` 的关系（新增 `kind` 列并
-  让 bug 生成任务行，或给交付加 `subject_type` 指向 bug）。这是 schema 变更，单独一轮做。
+从「智能体要做什么」看，需求和 bug 没有区别：理解 → 改 → 交付 → 验收。区别只是**人类视角的分类**：
+
+- 需求 = 新增 / 变更
+- bug = 已有需求没做好的部分
+
+所以不建第二套状态机，只给 Story 加分类：
+
+列由 `ensure_schema` 的运行时补列落地（`_RUNTIME_COLUMN_DDL`，与迁移基线同构）；
+生产 `flow.db` 不跑 MigrationRunner，因此这里**不能只写迁移文件**。
+
+- `kind ∈ {requirement, bug}`，默认 `requirement`
+- **claim / delivery / acceptance 一字不改**：bug 交付同样进 `delivery_manifests`，同样要独立验收
+- 「步骤简单」表达为**少建 phase / task**，不是换流程、不是少一道验收
+- 创建入口：
+  - 智能体：`story(action="create", entity="story", kind="bug")`
+  - 命令层：`flow.commands.create_story(..., kind="bug")`
+- 读面：`GET /v1/stories/{id}` 与项目列表都返回 `kind`，客户端据此分类展示
+
+### `flow_bugs` 表怎么办
+
+保留但**降级为存量**：
+
+- 代码里没有它的写入方，只有门禁 `open_bug` 在读
+- 新流程不再往里写；老行继续参与门禁，直到迁移
+- 后续是否把「未关闭 bug story」计入父需求的门禁，等钩子联调时一起定（需要 bug → 父需求的关联口径）
+
+### 尚未做
+
+- bug 的严重级别、复现步骤等元数据（现在放在 `content` 里）
+- bug story 与父需求的显式关联（`source_ref` 可先承载，但没有约束）
