@@ -52,6 +52,11 @@ class Session:
 
         conn = sqlite3.connect(str(get_flow_db_path()), timeout=10.0)
         try:
+            conn.execute(
+                "UPDATE agent_keys SET status='revoked', revoked_at_ms=?"
+                " WHERE uid=? AND label='mcp' AND revoked_at_ms IS NULL",
+                (int(time.time() * 1000), self.uid),
+            )
             self.token = mint_key(
                 conn,
                 self.uid,
@@ -114,6 +119,20 @@ def _is_kernel_uid(candidate: str) -> bool:
     return True
 
 
+def _flute_uid_for_kernel(uid: str, claim: str = "default") -> str:
+    """内核 uid → 牧笛 uid（未解绑的映射）。没有映射说明该账号没接牧笛。"""
+    conn = _ro(_identity_db())
+    try:
+        row = conn.execute(
+            "SELECT external_id FROM account_bindings WHERE channel='flute'"
+            " AND uid=? AND claim=? AND (revoked_at IS NULL OR revoked_at='')",
+            (uid, claim),
+        ).fetchone()
+    finally:
+        conn.close()
+    return str(row["external_id"]) if row else ""
+
+
 def _verify_flute_agent(agent: str, token: str) -> tuple[str, str]:
     """校验牧笛 token，返回 (agent_id, display_name)。
 
@@ -134,7 +153,11 @@ def _verify_flute_agent(agent: str, token: str) -> tuple[str, str]:
         ).fetchone()
         if not row:
             raise IdentityError(f"牧笛账本里没有智能体 {agent!r}（未注册）")
-        if token and str(row["flute_token"]) != token:
+        if not token:
+            raise IdentityError(
+                "缺少牧笛令牌：接了牧笛的账号必须验令牌（SHEPHERD_MCP_FLUTE_TOKEN）"
+            )
+        if str(row["flute_token"]) != token:
             raise IdentityError("牧笛令牌不匹配")
         agent_id = str(row["agent_id"])
         handle = str(row["display_name"] or agent_id)
@@ -154,11 +177,22 @@ def resolve_session(
     flute_token: str = "",
     api_url: str = "",
     token_ttl: int = DEFAULT_TOKEN_TTL,
+    trust_local: bool | None = None,
 ) -> Session:
-    """把「谁在调用」解析成一个可用的内核会话。"""
+    """把「谁在调用」解析成一个可用的内核会话。
+
+    身份纪律：**只要能验，就必须验**。
+    - 账号接了牧笛（有 account_bindings 映射）⇒ 必须给对牧笛令牌
+    - 账号没接牧笛（纯内核部署）⇒ 无从校验，需显式信任本机（`trust_local`
+      或 `SHEPHERD_MCP_TRUST_LOCAL=1`）；集群里没有牧笛时可默认信任
+    """
     agent = (agent or os.environ.get("SHEPHERD_MCP_AGENT", "")).strip()
     flute_token = flute_token or os.environ.get("SHEPHERD_MCP_FLUTE_TOKEN", "")
     api_url = (api_url or os.environ.get("SHEPHERD_API_URL", "") or DEFAULT_API_URL).rstrip("/")
+    ledger_exists = os.path.isfile(_flute_db())
+    if trust_local is None:
+        raw = os.environ.get("SHEPHERD_MCP_TRUST_LOCAL", "").strip().lower()
+        trust_local = (raw in ("1", "true", "yes")) or not ledger_exists
 
     if not agent:
         raise IdentityError(
@@ -167,11 +201,22 @@ def resolve_session(
 
     # 1) 已经是内核 uid
     if _is_kernel_uid(agent):
+        bound = _flute_uid_for_kernel(agent)
+        if bound:
+            _verify_flute_agent(bound, flute_token)  # 令牌必须对得上，否则拒
+            return Session(uid=agent, handle=agent, api_url=api_url,
+                           token_ttl=token_ttl, flute_uid=bound)
+        if not trust_local:
+            raise IdentityError(
+                f"内核账号 {agent} 没有牧笛映射，且不接受未验证的本机身份；"
+                "确属纯内核部署时设 SHEPHERD_MCP_TRUST_LOCAL=1"
+            )
         return Session(uid=agent, handle=agent, api_url=api_url, token_ttl=token_ttl)
 
-    # 2) 牧笛 uid → 映射
+    # 2) 牧笛 uid → 映射（必须验令牌）
     uid = _kernel_uid_for(agent)
     if uid:
+        _verify_flute_agent(agent, flute_token)
         return Session(
             uid=uid, handle=agent, api_url=api_url, token_ttl=token_ttl, flute_uid=agent
         )

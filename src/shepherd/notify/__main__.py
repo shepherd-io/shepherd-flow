@@ -117,10 +117,12 @@ def _status(cfg: BridgeConfig) -> int:
         failed = conn.execute("SELECT COUNT(*) FROM failed_events").fetchone()[0]
         oldest = conn.execute(
             "SELECT MIN(last_at_ms) FROM failed_events").fetchone()[0]
+        permanent = conn.execute(
+            "SELECT COUNT(*) FROM skipped_permanent").fetchone()[0]
     finally:
         conn.close()
     print(json.dumps({"state_db": cfg.state_db, "cursor": int(row[0]) if row else 0,
-                      "sent": sent, "failed": failed,
+                      "sent": sent, "failed": failed, "permanent": permanent,
                       "oldest_failure_ms": oldest or 0}, ensure_ascii=False))
     return 0
 

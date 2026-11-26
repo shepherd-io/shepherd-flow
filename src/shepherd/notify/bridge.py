@@ -67,11 +67,13 @@ class BridgeReport:
     sent: int = 0
     skipped: int = 0
     failed: int = 0
+    permanent: int = 0
     details: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {"scanned": self.scanned, "sent": self.sent, "skipped": self.skipped,
-                "failed": self.failed, "details": self.details}
+                "failed": self.failed, "permanent": self.permanent,
+                "details": self.details}
 
 
 def _ro(path: str) -> sqlite3.Connection:
@@ -96,6 +98,11 @@ def _state(path: str) -> sqlite3.Connection:
             attempts   INTEGER NOT NULL DEFAULT 0,
             last_error TEXT NOT NULL DEFAULT '',
             last_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS skipped_permanent (
+            event_id   INTEGER PRIMARY KEY,
+            reason     TEXT NOT NULL DEFAULT '',
+            at_ms      INTEGER NOT NULL DEFAULT 0
         );
         """
     )
@@ -219,6 +226,15 @@ def _send(cfg: BridgeConfig, to_uid: str, content: str, *, msg_id: str,
     return json.loads(raw)
 
 
+def _is_permanent(exc: BaseException) -> bool:
+    """永久性失败：重试一百次也不会好，跳过并留痕；否则保序重试。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code not in (408, 425, 429) and exc.code < 500
+    if isinstance(exc, ValueError):  # 报文本身不合法
+        return True
+    return False  # 网络 / 超时 / 5xx：等下一轮
+
+
 def run_once(cfg: BridgeConfig) -> BridgeReport:
     """推一批（游标之后的所有未处理事件）。失败即停，保证顺序与「不漏不重」。"""
     report = BridgeReport()
@@ -268,6 +284,19 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
             try:
                 _send(cfg, flute_uid, content, msg_id=msg_id, story_id=story_id)
             except (urllib.error.URLError, urllib.error.HTTPError, ValueError) as exc:
+                stamp = int(time.time() * 1000)
+                if _is_permanent(exc):
+                    report.permanent += 1
+                    report.details.append({"event_id": eid, "error": str(exc),
+                                           "permanent": True})
+                    state.execute(
+                        "INSERT OR REPLACE INTO skipped_permanent(event_id, reason, at_ms)"
+                        " VALUES(?,?,?)",
+                        (eid, str(exc)[:500], stamp),
+                    )
+                    _set_cursor(state, eid)
+                    state.commit()
+                    continue  # 永久性错误不堵后面的通知
                 report.failed += 1
                 report.details.append({"event_id": eid, "error": str(exc)})
                 state.execute(
@@ -275,10 +304,10 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
                     " VALUES(?,1,?,?) ON CONFLICT(event_id) DO UPDATE SET"
                     " attempts=attempts+1, last_error=excluded.last_error,"
                     " last_at_ms=excluded.last_at_ms",
-                    (eid, str(exc), int(time.time() * 1000)),
+                    (eid, str(exc), stamp),
                 )
                 state.commit()
-                break  # 不跳过失败事件：保序，下一轮重试
+                break  # 瞬时失败：保序，下一轮重试
             state.execute(
                 "INSERT OR REPLACE INTO sent_events(event_id, sent_at_ms, recipient)"
                 " VALUES(?,?,?)",
@@ -304,9 +333,10 @@ def run_forever(cfg: BridgeConfig, *, max_loops: int | None = None) -> None:
         except Exception as exc:  # noqa: BLE001 - 常驻进程不能因一次异常退出
             print(f"[shepherd-notify] 本轮失败：{exc}", file=sys.stderr)
         else:
-            if report.sent or report.failed:
+            if report.sent or report.failed or report.permanent:
                 print(f"[shepherd-notify] sent={report.sent} skipped={report.skipped}"
-                      f" failed={report.failed}", file=sys.stderr)
+                      f" failed={report.failed} permanent={report.permanent}",
+                      file=sys.stderr)
         if max_loops is not None and loops >= max_loops:
             return
         time.sleep(cfg.interval)

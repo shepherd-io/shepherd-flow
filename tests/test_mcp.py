@@ -150,17 +150,59 @@ def _identity_db(path, uid="U-9", external="F-9"):
     return str(path)
 
 
+def _flute_db(path, external="F-9", token="ftok"):
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE TABLE flute_agents (agent_id TEXT PRIMARY KEY, display_name TEXT,"
+                 " framework TEXT, flute_token TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE accounts (uid TEXT PRIMARY KEY, status TEXT)")
+    conn.execute("INSERT INTO flute_agents VALUES (?,?,?,?, 'now')",
+                 (external, "h", "flute", token))
+    conn.execute("INSERT INTO accounts VALUES (?, 'active')", (external,))
+    conn.commit()
+    conn.close()
+    return str(path)
+
+
 def test_session_resolves_flute_uid_through_binding(tmp_path, monkeypatch):
     db = _identity_db(tmp_path / "identity.db")
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
-    session = identity.resolve_session("F-9", token_ttl=60)
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", _flute_db(tmp_path / "flute.db"))
+    session = identity.resolve_session("F-9", flute_token="ftok", token_ttl=60)
     assert session.uid == "U-9" and session.flute_uid == "F-9"
 
 
-def test_session_prefers_kernel_uid(tmp_path, monkeypatch):
+def test_session_rejects_flute_uid_without_token(tmp_path, monkeypatch):
     db = _identity_db(tmp_path / "identity.db")
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
-    assert identity.resolve_session("U-9").uid == "U-9"
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", _flute_db(tmp_path / "flute.db"))
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("F-9")
+    assert "令牌" in str(exc.value)
+
+
+def test_session_rejects_kernel_uid_with_wrong_token(tmp_path, monkeypatch):
+    """内核 uid 也不能裸奔：有牧笛映射就必须验。"""
+    db = _identity_db(tmp_path / "identity.db")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", _flute_db(tmp_path / "flute.db"))
+    with pytest.raises(identity.IdentityError):
+        identity.resolve_session("U-9", flute_token="wrong")
+    assert identity.resolve_session("U-9", flute_token="ftok").uid == "U-9"
+
+
+def test_session_kernel_only_account_needs_explicit_trust(tmp_path, monkeypatch):
+    db = _identity_db(tmp_path / "identity.db")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", str(tmp_path / "absent.db"))
+    solo = sqlite3.connect(db)
+    solo.execute("DELETE FROM account_bindings")  # 纯内核账号：从没接过牧笛
+    solo.commit()
+    solo.close()
+    assert identity.resolve_session("U-9").uid == "U-9"  # 没有牧笛账本：本机部署默认可信
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", _flute_db(tmp_path / "flute.db"))
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("U-9")
+    assert "TRUST_LOCAL" in str(exc.value)
 
 
 def test_session_unknown_agent_explains_how_to_fix(tmp_path, monkeypatch):

@@ -15,15 +15,21 @@ from shepherd.notify.bridge import BridgeConfig, run_once
 class _Flute(BaseHTTPRequestHandler):
     received: list[dict] = []
     fail = False
+    codes: list[int] = []  # 逐条指定状态码（用完后回落到成功）
 
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         _Flute.received.append({"path": self.path, "body": body,
                                 "auth": self.headers.get("Authorization", "")})
-        if _Flute.fail:
-            self.send_response(503)
+        code = _Flute.codes.pop(0) if _Flute.codes else 0
+        if _Flute.fail or code:
+            self.send_response(code or 503)
+            payload = json.dumps({"code": "invalid", "message": "测试"}).encode()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
+            self.wfile.write(payload)
             return
         payload = json.dumps({"id": "m-1", "status": "pending"}).encode()
         self.send_response(201)
@@ -40,6 +46,7 @@ class _Flute(BaseHTTPRequestHandler):
 def flute():
     _Flute.received = []
     _Flute.fail = False
+    _Flute.codes = []
     httpd = HTTPServer(("127.0.0.1", 0), _Flute)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_port}"
@@ -140,6 +147,19 @@ def test_failure_keeps_cursor_and_retries(tmp_path, flute):
     second = run_once(cfg)
     assert second.sent == 1
     assert len(_Flute.received) == 2  # 第一次失败的那条被重试，而不是被跳过
+
+
+def test_permanent_error_is_skipped_not_retried_forever(tmp_path, flute):
+    """收件人不存在是永久错误：跳过并留痕，不能堵住后面的通知。"""
+    cfg = _cfg(tmp_path, flute)
+    _Flute.codes = [404]
+    first = run_once(cfg)
+    assert first.permanent == 1 and first.failed == 0 and first.sent == 0
+    second = run_once(cfg)
+    assert second.permanent == 0 and len(_Flute.received) == 1
+    conn = sqlite3.connect(cfg.state_db)
+    assert conn.execute("SELECT COUNT(*) FROM skipped_permanent").fetchone()[0] == 1
+    conn.close()
 
 
 def test_dry_run_sends_nothing(tmp_path, flute):
