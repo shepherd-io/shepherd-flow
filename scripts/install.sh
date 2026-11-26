@@ -2232,6 +2232,8 @@ flute_delegate() {
   if [ "$rc" -ne 0 ]; then
     printf '   ⚠️  牧笛未装成（引导件退出码 %s）—— **不影响框架安装**（本脚本退出码照旧）\n' "$rc"
     printf '       可重试: %s\n' "$(flute_retry_command)"
+    printf '       若卡在「依赖装不上」（可用 cache 里没有需要的版本）: '
+    printf 'curl -fsSL "%s" | FLUTE_DEPS_ONLINE=1 bash\n' "$url"
     if [ -n "$out" ]; then
       printf '       引导件最后几行:\n%s\n' "$(printf '%s\n' "$out" | tail -n 5 | sed 's/^/         /')"
     fi
