@@ -50,7 +50,7 @@ def _bridge_config(args, file_cfg: dict) -> BridgeConfig:
         sender_label=file_cfg.get("sender_label", "内核通知"),
         state_db=file_cfg.get("state_db", ""),
         events=tuple(file_cfg.get("events") or DEFAULT_EVENTS),
-        interval=float(args.interval or file_cfg.get("interval", 5.0)),
+        interval=float(getattr(args, "interval", 0.0) or file_cfg.get("interval", 5.0)),
         dry_run=bool(getattr(args, "dry_run", False)),
     )
 
@@ -59,7 +59,8 @@ def _provision(args) -> int:
     from shepherd.identity_store import IdentityStore, get_identity_db_path
 
     base = args.flute_url.rstrip("/")
-    body = {"handle": args.handle, "display_name": args.display, "framework": "shepherd"}
+    body = {"handle": args.handle, "display_name": args.display, "framework": "shepherd",
+            "kind": APP_KIND, "owner_uid": args.owner}
     req = urllib.request.Request(
         f"{base}/api/v1/agents",
         data=json.dumps(body, ensure_ascii=False).encode(),

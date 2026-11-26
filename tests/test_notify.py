@@ -110,9 +110,10 @@ def test_dispatch_is_delivered_to_assignee(tmp_path, flute):
     report = run_once(cfg)
     assert report.sent == 1 and report.skipped == 2
     msg = _Flute.received[0]
-    assert msg["path"] == "/api/v1/messages/to"
+    assert msg["path"] == "/api/v1/messages"
     assert msg["body"]["to"] == "FLUTE-1"
-    assert msg["body"]["type"] == "notification"
+    assert msg["body"]["type"] == "chat"
+    assert len(msg["body"]["msg_id"]) == 26
     assert "T-1" in msg["body"]["content"]
     assert msg["auth"] == "Bearer tok"
 

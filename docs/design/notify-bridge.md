@@ -19,7 +19,8 @@
 1. 内核写 `domain_events`
 2. 桥按 `id` 游标增量读取（每轮最多 200 条）
 3. 按事件确定收件人（内核 uid），再反查 `account_bindings` 得到牧笛 uid
-4. 调 `POST /api/v1/messages/to`，凭据决定发送方（桥自己的应用凭据）
+4. 调 `POST /api/v1/messages`（统一收发口）：`type=chat`（绕行类型，不建立会话状态），
+   `msg_id` 由事件确定 ⇒ 重试幂等；凭据决定发送方（桥自己的应用凭据）
 5. 成功后推进游标 + 记 `sent_events`；失败**不推进**，下一轮重试（保序、不丢）
 
 ---
@@ -53,8 +54,8 @@
 
 - `identities.kind = 'app'`
 - `app_profiles`：`owner_uid`（必须是人）、`scopes = events:subscribe,notify:send`、`builtin = 1`
-- 牧笛侧是它的机器人身份（当前牧笛账号类型只有 `human` / `agent`，注册时落在 `agent` 上；
-  等牧笛支持 `app` 类型再迁移，内核侧语义不受影响）
+- 牧笛侧账号类型已支持 `app`（注册时带 `kind=app` + `owner_uid`），显示为「内核通知」；
+  权限与审计在内核侧，牧笛只负责投递
 
 ---
 

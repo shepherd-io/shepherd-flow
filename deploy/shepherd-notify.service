@@ -1,16 +1,16 @@
 [Unit]
 Description=Shepherd notify bridge (kernel events → Flute)
-Documentation=file://%h/shepherd-flow/docs/design/notify-bridge.md
+Documentation=file://%h/.shepherd/shepherd-flow/docs/design/notify-bridge.md
 # 桥是可选组件：牧笛不在时不启动，也不报失败
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/shepherd-flow
+WorkingDirectory=%h/.shepherd/shepherd-flow
 Environment=SHEPHERD_HOME=%h/.shepherd
 Environment=SHEPHERD_NOTIFY_CONFIG=%h/.shepherd/notify.json
-ExecStart=%h/shepherd-flow/.venv/bin/python -m shepherd.notify run --interval 5
+ExecStart=%h/.shepherd/shepherd-flow/.venv/bin/python -m shepherd.notify run --interval 5
 Restart=on-failure
 RestartSec=5
 # 只读内核、只写状态库

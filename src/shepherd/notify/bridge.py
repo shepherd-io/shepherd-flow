@@ -155,6 +155,22 @@ def _recipient(event: sqlite3.Row, payload: dict, conn: sqlite3.Connection) -> s
     return ""
 
 
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def _ulid(ms: int, event_id: int, entropy: int = 0) -> str:
+    """按事件生成**确定性** ULID：同一条事件重试得到同一个 msg_id（幂等）。"""
+
+    def enc(value: int, width: int) -> str:
+        out = []
+        for _ in range(width):
+            out.append(_CROCKFORD[value & 31])
+            value >>= 5
+        return "".join(reversed(out))
+
+    return enc(ms & ((1 << 48) - 1), 10) + enc((event_id << 20) | (entropy & 0xFFFFF), 16)
+
+
 def _content(event: sqlite3.Row, label: str = "内核通知") -> str:
     action = str(event["action"])
     text = _EVENT_TEXT.get(action, action)
@@ -180,12 +196,17 @@ def payload_story(event: sqlite3.Row) -> str:
         return ""
 
 
-def _send(cfg: BridgeConfig, to_uid: str, content: str, story_id: str = "") -> dict:
-    body = {"to": to_uid, "content": content, "type": "notification"}
+def _send(cfg: BridgeConfig, to_uid: str, content: str, *, msg_id: str,
+          story_id: str = "") -> dict:
+    """统一发送口：`chat` 是绕行类型（不建立会话状态），适合系统通知。
+
+    `msg_id` 由事件确定 ⇒ 重试幂等（牧笛按它去重）。
+    """
+    body = {"msg_id": msg_id, "to": to_uid, "content": content, "type": "chat"}
     if story_id:
         body["story_id"] = story_id
     req = urllib.request.Request(
-        f"{cfg.flute_url.rstrip('/')}/api/v1/messages/to",
+        f"{cfg.flute_url.rstrip('/')}/api/v1/messages",
         data=json.dumps(body, ensure_ascii=False).encode(),
         headers={
             "Content-Type": "application/json",
@@ -243,8 +264,9 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
                 report.sent += 1
                 _set_cursor(state, eid)
                 continue
+            msg_id = _ulid(int(event["occurred_at_ms"] or 0) or int(time.time() * 1000), eid)
             try:
-                _send(cfg, flute_uid, content, story_id)
+                _send(cfg, flute_uid, content, msg_id=msg_id, story_id=story_id)
             except (urllib.error.URLError, urllib.error.HTTPError, ValueError) as exc:
                 report.failed += 1
                 report.details.append({"event_id": eid, "error": str(exc)})
