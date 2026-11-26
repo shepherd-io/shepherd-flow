@@ -68,6 +68,15 @@ curl http://127.0.0.1:8767/v1/identities/<uid> -H "Authorization: Bearer <token>
 - 退回后原样再交 ⇒ 409 `no_change_since_rejection`（内容没改，没有新的验收意义）
 - 存量兜底：升级前留下的「交付已 superseded、验收仍 open」的行，判结论仍 409 `delivery_superseded`
 
+### 边界（git 钩子未接入前）
+
+冻结只作用于**交付登记**，不作用于代码仓库：
+
+- 开发者仍然可以 `commit` / `push`，平台看不到，也不拦 —— 真正的“代码写权冻结”要等 pre-receive 钩子
+- 「验的是哪一版代码」目前由交付清单自证（artifacts 的 `sha256`）；平台**不校验** commit 是否存在、是否被 force-push 抹掉
+- 因此现阶段验收应以 `delivery_id` 对应的清单为准，**不以分支 HEAD 为准**
+- commit 锚定（强制 `git_commit` artifact + 判定前可解析校验）与推送拦截，属于钩子阶段的工作，届时一起联调验收
+
 没有引入新的任务状态：验收仍挂在交付上，任务在判定前保持 `in_progress`，
 判定通过才 `done`。这样阶段完成度、看板等既有口径不受影响。
 
