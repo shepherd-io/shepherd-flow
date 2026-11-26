@@ -57,6 +57,7 @@
 
 面向「把 Story/Flow 通过接口开放出去」的一组文档。**只读读面已实现（部署件见 `deploy/` 与 [api-deploy.md](api-deploy.md)）；写面仍在设计阶段**。
 
+- [design/notify-bridge.md](design/notify-bridge.md) — 通知桥：事件白名单、收件人判定、游标与重试、应用身份
 - [design/mcp-access.md](design/mcp-access.md) — MCP 接入层：牧笛身份 → 内核 uid 映射、21 个工具、幂等与错误语义
 - [design/api-and-state-integrity.md](design/api-and-state-integrity.md) — 权威边界、身份四级判定、领取与租约、交付与独立验收、发布门禁、风险取舍
 - [design/takeover.md](design/takeover.md) — 接管安全：租约过期 ≠ 进程停止（前置检查 `takeover_unconfirmed` / 静默窗口 / 工作区标识 / 服务端能力边界）
@@ -76,6 +77,7 @@
 | [design/message-reliability.md](design/message-reliability.md) | `src/shepherd/gateway/run_feishu.py`、`core.py`、`router.py` |
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
+| [design/notify-bridge.md](design/notify-bridge.md) | `src/shepherd/notify/` |
 | [design/mcp-access.md](design/mcp-access.md) | `src/shepherd/mcp/` |
 | [design/identity-federation.md](design/identity-federation.md) | `src/shepherd/flow/flute_identity.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/auth.py` |
 | [design/takeover.md](design/takeover.md) | `src/shepherd/flow/commands.py`、`src/shepherd/api/app.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/032_run_workspace_id.sql` |

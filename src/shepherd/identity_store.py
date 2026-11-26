@@ -66,7 +66,7 @@ IDENTITY_DB_ENV = "SHEPHERD_IDENTITY_DB"
 #: 缺省文件名 · Default file name under ``$SHEPHERD_HOME/data``.
 IDENTITY_DB_FILE = "identity.db"
 #: 合法的身份种类 · Allowed identity kinds.
-KINDS = ("human", "agent")
+KINDS = ("human", "agent", "app")  # app = 应用型主体（内置：内核通知、MCP 工具面）
 #: 合法的账号状态 · Allowed statuses.
 STATUSES = ("active", "disabled")
 #: claim 的稳定范围（强 → 弱）· Claim stability scopes (strongest first).
@@ -280,6 +280,16 @@ _SCHEMA = (
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (framework, profile)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS app_profiles (
+        uid         TEXT PRIMARY KEY,
+        owner_uid   TEXT NOT NULL DEFAULT '',
+        scopes      TEXT NOT NULL DEFAULT '',
+        builtin     INTEGER NOT NULL DEFAULT 0,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
     )
     """,
 )
@@ -503,6 +513,40 @@ class IdentityStore:
             params.append(self._check_status(status))
         sql += " ORDER BY created_at, uid"
         return [_identity_from_row(r) for r in self.connection.execute(sql, params)]
+
+    def upsert_app(
+        self,
+        uid: str,
+        *,
+        kind: str = "app",
+        handle: str | None = None,
+        display_name: str = "",
+        owner_uid: str = "",
+        scopes: tuple[str, ...] | list[str] = (),
+        builtin: bool = True,
+    ):
+        """登记一个**应用型主体**（内置应用：内核通知、MCP 工具面等）。
+
+        应用是「资质 + 凭据 + 权限范围」的载体，不发言、不干活；发言由它的机器人身份承担。
+        这里只落账：``identities.kind='app'`` + ``app_profiles``（owner / scopes / builtin）。
+        """
+        identity_row = self.upsert_identity(
+            uid, kind=kind, handle=handle, display_name=display_name, framework="shepherd"
+        )
+        now = _now()
+        conn = self.connection
+        try:
+            conn.execute(
+                "INSERT INTO app_profiles(uid, owner_uid, scopes, builtin, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?)"
+                " ON CONFLICT(uid) DO UPDATE SET owner_uid=excluded.owner_uid,"
+                " scopes=excluded.scopes, builtin=excluded.builtin, updated_at=excluded.updated_at",
+                (identity_row.uid, owner_uid, ",".join(scopes), 1 if builtin else 0, now, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return identity_row
 
     def upsert_identity(
         self,

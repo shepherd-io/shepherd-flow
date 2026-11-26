@@ -1,0 +1,93 @@
+# 通知桥：内核事件 → 牧笛（设计与用法）
+
+> 它是**可选组件**：不装牧笛就没有这个进程，内核行为与之前完全一致。
+> 它以**应用身份**发言（`kind=app`，显示名「内核通知」），不是某个人的身份，也不是某个业务智能体。
+
+---
+
+## 一、职责边界
+
+- **只读内核**：读 `domain_events`（append-only）、`flow_tasks`、`flow_stories`
+- **只写自己**：状态库 `notify.db`（游标 + 已发事件 + 失败计数），不碰 `flow.db`
+- **只发 id**：消息体只有事件类型、`event_id`、`task_id`、`story_id`，正文永远回内核取
+- **不管投递**：离线留存、重连补投、ACK 都是牧笛的职责
+
+---
+
+## 二、链路
+
+1. 内核写 `domain_events`
+2. 桥按 `id` 游标增量读取（每轮最多 200 条）
+3. 按事件确定收件人（内核 uid），再反查 `account_bindings` 得到牧笛 uid
+4. 调 `POST /api/v1/messages/to`，凭据决定发送方（桥自己的应用凭据）
+5. 成功后推进游标 + 记 `sent_events`；失败**不推进**，下一轮重试（保序、不丢）
+
+---
+
+## 三、收件人怎么定
+
+- `task.dispatched` / `task.reassigned` → 新指派人（payload `assignee_uid`，退回任务当前 assignee）
+- `delivery.submitted` → 故事 owner（提交了要有人验收）
+- `acceptance.decided` → 任务 assignee（谁交付谁关心结论）
+- `claim.expired` → 原持有人（payload `holder_uid`）
+
+三条跳过规则：
+
+- 收件人 = 触发者本人 → 不推
+- 收件人没有牧笛映射 → 不推（它没接牧笛，推了也没人收）
+- 事件不在白名单 → 不推
+
+---
+
+## 四、白名单（默认）
+
+`task.dispatched`、`task.reassigned`、`delivery.submitted`、`acceptance.decided`、`claim.expired`
+
+默认关闭（噪声大）：`task.claimed`、`claim.released`、`claim.revoked`、`story.advanced`、`acceptance.created`。
+
+---
+
+## 五、身份与应用
+
+「内核通知」是一个**内置应用**：
+
+- `identities.kind = 'app'`
+- `app_profiles`：`owner_uid`（必须是人）、`scopes = events:subscribe,notify:send`、`builtin = 1`
+- 牧笛侧是它的机器人身份（当前牧笛账号类型只有 `human` / `agent`，注册时落在 `agent` 上；
+  等牧笛支持 `app` 类型再迁移，内核侧语义不受影响）
+
+---
+
+## 六、命令
+
+```bash
+# 一次性开通：牧笛建号 → 内核落 app → 写配置（0600）
+python -m shepherd.notify provision \
+  --flute-url http://127.0.0.1:8765 \
+  --admin-token "$FLUTE_ADMIN_TOKEN" \
+  --owner <人类的 内核 uid>
+
+python -m shepherd.notify once --dry-run   # 只看要发什么，不发
+python -m shepherd.notify once             # 推一轮
+python -m shepherd.notify run --interval 5 # 常驻
+python -m shepherd.notify status           # 游标 / 已发 / 失败
+```
+
+配置在 `~/.shepherd/notify.json`（0600），包含牧笛地址与凭据；**agent_key 明文只出现一次**。
+
+---
+
+## 七、失败与观测
+
+- 发送失败：记 `failed_events`（尝试次数、最后错误、时间），游标不动，下一轮重试
+- 牧笛不可达：同上，桥不退出、不丢事件
+- 观测口径：`status` 的 `failed` 与 `oldest_failure_ms`；牧笛侧另有 `pending_oldest_age_s`
+- 停止桥：`systemctl --user stop shepherd-notify`，事件不会丢（内核是 append-only）
+
+---
+
+## 八、安装与开关
+
+- 装牧笛时默认一起装桥（`--no-notify` 可跳过）
+- 没装牧笛 ⇒ 不装桥；装了也可 `disable`，不影响内核任何行为
+- 卸载桥**不删**牧笛账号（保留历史与审计），只停进程；账号注销是单独的人工动作
