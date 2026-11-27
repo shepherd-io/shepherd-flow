@@ -118,7 +118,7 @@ MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只
   - HTTP：`POST /v1/projects/{id}/issues`，body `{"title": "...", "type": "bug"}`
   - 智能体：`story(action="create", entity="story", type="bug")`（工具名暂未改名）
   - 命令层：`flow.commands.create_issue(..., type="bug")`
-- 读面：`GET /v1/issues/{id}` 与 `/v1/projects/{id}/issues?type=bug`；返回 `issue_id` / `issue_key`（如 `PAY-12`）/ `type`
+- 读面：`GET /v1/issues/{id|KEY}`、`GET /v1/projects/{ref}/issues/{number}`、`/v1/projects/{id}/issues?type=bug`；返回 `issue_id` / `issue_key`（如 `PAY-12`）/ `type`
 - 旧路径 `/v1/stories` 与字段 `story_id` 保留一版，标记 deprecated
 
 ### `flow_bugs` 表怎么办

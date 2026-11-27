@@ -1045,6 +1045,22 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
             project_id  TEXT PRIMARY KEY,
             next_value  INTEGER NOT NULL DEFAULT 1
         );
+
+        -- 编号一经分配不可改（空 ⇒ 尚未分配，允许首次写入）。
+        -- 用触发器而不是只靠调用方自觉：UPDATE 语句绕过任何服务层也拦得住。
+        CREATE TRIGGER IF NOT EXISTS trg_issue_key_immutable
+        BEFORE UPDATE OF issue_key ON flow_stories
+        WHEN OLD.issue_key != '' AND NEW.issue_key != OLD.issue_key
+        BEGIN
+            SELECT RAISE(ABORT, 'issue_key_immutable');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_project_key_immutable
+        BEFORE UPDATE OF project_key ON projects
+        WHEN OLD.project_key != '' AND NEW.project_key != OLD.project_key
+        BEGIN
+            SELECT RAISE(ABORT, 'project_key_immutable');
+        END;
         """
     )
 

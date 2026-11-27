@@ -94,3 +94,71 @@ def test_legacy_story_paths_still_work(world):
     assert legacy.status == 200
     assert legacy.payload["issue_id"] == created["issue_id"]
     assert legacy.payload["story_id"] == created["issue_id"]
+
+
+def test_project_scoped_short_path(world):
+    token = _token(world)
+    created = _call(world, "POST", f"/v1/projects/{PRJ}/issues",
+                    token=token, body={"title": "短路径", "type": "bug"}).payload
+    prefix, number = created["issue_key"].rsplit("-", 1)
+
+    by_id = _call(world, "GET", f"/v1/projects/{PRJ}/issues/{number}", token=token)
+    by_key = _call(world, "GET", f"/v1/projects/{prefix}/issues/{number}", token=token)
+    assert by_id.status == by_key.status == 200
+    assert by_id.payload["issue_id"] == created["issue_id"]
+    assert by_key.payload["issue_key"] == created["issue_key"]
+
+    missing = _call(world, "GET", f"/v1/projects/{PRJ}/issues/99999", token=token)
+    assert missing.status == 404
+
+
+def test_detail_by_key_returns_phases_and_tasks(world):
+    """按 KEY 取详情时，子查询必须用解析后的内部 id（曾回空数组）。"""
+    token = _token(world)
+    created = _call(world, "POST", f"/v1/projects/{PRJ}/issues",
+                    token=token, body={"title": "带阶段"}).payload
+    world.add_phase("ph-1", created["issue_id"], title="实现", sequence=1)
+    world.add_task("tk-1", phase_id="ph-1", story_id=created["issue_id"], title="改代码")
+
+    detail = _call(world, "GET", f"/v1/issues/{created['issue_key']}", token=token)
+    assert detail.status == 200
+    assert [p["id"] for p in detail.payload["phases"]] == ["ph-1"]
+    assert [t["id"] for t in detail.payload["tasks"]] == ["tk-1"]
+
+
+def test_issue_key_is_immutable(world):
+    """编号一经分配不再变：改名不改 KEY，重新分配也返回原 KEY。"""
+    from shepherd.flow import issues as issue_store
+    from shepherd.flow import projects
+
+    token = _token(world)
+    created = _call(world, "POST", f"/v1/projects/{PRJ}/issues",
+                    token=token, body={"title": "不可变"}).payload
+    key = created["issue_key"]
+
+    projects.update_project(PRJ, name="改过的项目名")
+    again = _call(world, "GET", f"/v1/issues/{key}", token=token)
+    assert again.status == 200
+    assert again.payload["issue_key"] == key
+
+    world.add_project("prj-2", name="另一个项目")
+    with world._conn:  # 同事务拿连接语义一致
+        assert issue_store.assign_issue_key(world._conn, created["issue_id"], "prj-2") == key
+
+
+def test_issue_key_immutable_is_enforced_by_schema(world):
+    """绕过服务层直接 UPDATE 也必须被拒（触发器兜底）。"""
+    import sqlite3
+
+    token = _token(world)
+    created = _call(world, "POST", f"/v1/projects/{PRJ}/issues",
+                    token=token, body={"title": "触发器"}).payload
+    try:
+        world._conn.execute(
+            "UPDATE flow_stories SET issue_key = 'HACK-1' WHERE id = ?",
+            (created["issue_id"],),
+        )
+    except sqlite3.IntegrityError as exc:
+        assert "issue_key_immutable" in str(exc)
+    else:  # pragma: no cover - 失败路径
+        raise AssertionError("issue_key 竟然被改了")

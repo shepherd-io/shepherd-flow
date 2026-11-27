@@ -347,12 +347,13 @@ def get_story(
         return None
 
     detail = _story_row(row)
+    resolved = str(row["id"])
     detail["phases"] = [
         _phase_row(item)
         for item in conn.execute(
             "SELECT id, title, sequence, status FROM flow_phases"
             " WHERE story_id = ? ORDER BY sequence, id",
-            (story_id,),
+            (resolved,),
         ).fetchall()
     ]
 
@@ -362,14 +363,14 @@ def get_story(
             "SELECT task_id, depends_on FROM task_dependencies"
             " WHERE task_id IN (SELECT id FROM flow_tasks WHERE story_id = ?)"
             " ORDER BY depends_on",
-            (story_id,),
+            (resolved,),
         ).fetchall():
             deps.setdefault(str(dep["task_id"] or ""), []).append(str(dep["depends_on"] or ""))
     except sqlite3.Error:  # 迁移未装 ⇒ 依赖为空（不伪造边）
         deps = {}
 
     task_rows = conn.execute(
-        "SELECT * FROM flow_tasks WHERE story_id = ? ORDER BY sequence, id", (story_id,)
+        "SELECT * FROM flow_tasks WHERE story_id = ? ORDER BY sequence, id", (resolved,)
     ).fetchall()
     detail["tasks"] = [_task_row(item, deps.get(str(item["id"] or ""), [])) for item in task_rows]
     return detail
@@ -387,6 +388,35 @@ def resolve_issue_id(conn: sqlite3.Connection, ident: str) -> str:
         (raw, raw.upper()),
     ).fetchone()
     return str(row["id"]) if row is not None else raw
+
+
+def get_issue_by_project_number(
+    conn: sqlite3.Connection, project_ref: str, number: str, uid: str
+) -> dict[str, Any] | None:
+    """``/v1/projects/{projectRef}/issues/{n}`` —— 项目内短路径。
+
+    ``projectRef`` 可以是项目 id、``project_key`` 或项目名；``number`` 是项目内序号。
+    解析成 ``<KEY>-<n>`` 后复用 :func:`get_story`，可见性判定与全局路径完全一致。
+    """
+    raw_ref = str(project_ref or "").strip()
+    if not raw_ref:
+        return None
+    try:
+        seq = int(str(number or "").strip())
+    except (TypeError, ValueError):
+        return None
+    if seq <= 0:
+        return None
+    project = conn.execute(
+        "SELECT project_key FROM projects WHERE id = ? OR project_key = ? OR name = ? LIMIT 1",
+        (raw_ref, raw_ref.upper(), raw_ref),
+    ).fetchone()
+    if project is None:
+        return None
+    key = str(project["project_key"] or "").strip()
+    if not key:
+        return None
+    return get_story(conn, f"{key}-{seq}", uid)
 
 
 def get_story_flow(conn: sqlite3.Connection, story_id: str, uid: str) -> dict[str, Any] | None:

@@ -179,6 +179,29 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /v1/projects/{projectId}/issues/{issueNumber}:
+    get:
+      tags: [read]
+      summary: 项目内短路径取 Issue（projectId 可为内部 id / 项目 KEY / 项目名）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: issueNumber
+          in: path
+          required: true
+          schema: {type: integer, description: 项目内序号（不是内部 id）}
+      responses:
+        "200":
+          description: ok
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueDetail"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/issues/{issueId}:
     get:
       tags: [read]

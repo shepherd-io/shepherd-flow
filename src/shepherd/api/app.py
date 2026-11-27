@@ -115,6 +115,7 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # 显式登记为 UNCONTRACTED_SERVED ——「实现多出来的接口」也必须留痕。
     RouteSpec("GET", "/v1/meta/status-semantics", "status_semantics"),
     RouteSpec("GET", "/v1/projects/{projectId}/issues", "project_stories"),
+    RouteSpec("GET", "/v1/projects/{projectId}/issues/{issueNumber}", "project_issue_detail"),
     RouteSpec("GET", "/v1/projects/{projectId}/stories", "project_stories"),
     RouteSpec("GET", "/v1/issues/{issueId}", "story_detail"),
     RouteSpec("GET", "/v1/stories/{storyId}", "story_detail"),
@@ -333,6 +334,7 @@ class ApiApp:
             return self._story_route(conn, who_headers=headers, route=spec.handler,
                                      ident=(params.get("storyId") or params.get("issueId")
                                         or params.get("projectId", "")),
+                                     number=params.get("issueNumber", ""),
                                      query=query, path=path, request_id=request_id)
         finally:
             db_access.close_quietly(conn)
@@ -589,10 +591,20 @@ class ApiApp:
         who_headers: Mapping[str, str] | None,
         route: str,
         ident: str,
+        number: str = "",
         query: dict[str, list[str]],
         path: str,
         request_id: str,
     ) -> Response:
+        if route == "project_issue_detail":
+            who = self._authenticate(conn, who_headers)
+            _reject_unknown(query, ())
+            detail = reads.get_issue_by_project_number(conn, ident, number, who.uid)
+            if detail is None:
+                self._deny_story(conn, f"{ident}-{number}", who, path, request_id)
+            etag = f'"rev={detail["revision"]}"'
+            return _json(200, detail, headers={"ETag": etag})
+
         if route == "project_stories":
             who = self._authenticate_project(
                 conn, who_headers, ident, path=path, request_id=request_id
