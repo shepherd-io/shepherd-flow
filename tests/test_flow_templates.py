@@ -209,7 +209,7 @@ class TestEnsureStoryWithFlow:
                 story=story, created=True, flow_status=story_trigger.FLOW_STATUS_BOUND,
             )
 
-        monkeypatch.setattr(story_trigger, "trigger_story", _fake_trigger)
+        monkeypatch.setattr(story_trigger, "trigger_issue", _fake_trigger)
         return _extract_function("_ensure_story", {"PROFILE": profile})
 
     def test_flow_name_passed_to_phase_creation(self, monkeypatch):

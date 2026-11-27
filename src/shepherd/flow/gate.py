@@ -270,7 +270,7 @@ def story_project_id(
 ) -> str:
     """Story 的项目归属（真相在 ``story_project_bindings``；判不出 ⇒ ``""``）。
 
-    公开这一条是为了让**别的模块按同一口径判项目**（例如 ``db.delete_story`` 决定软删
+    公开这一条是为了让**别的模块按同一口径判项目**（例如 ``db.delete_issue`` 决定软删
     还是物理删）—— 各写一份「我认为的项目」就会有两套判据，那是这类门禁最典型的漏点。
     """
     sid = str(story_id or "").strip()

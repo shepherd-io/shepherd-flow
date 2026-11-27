@@ -42,11 +42,11 @@ from ..flow.db import (
     ensure_schema,
     get_phase,
     get_phase_tasks,
-    get_story,
-    get_story_opt,
+    get_issue,
+    get_issue_opt,
     get_story_phases,
     list_flow_bindings,
-    list_stories,
+    list_issues,
 )
 from ..flow.project_context import context_dict, resolve_context
 from ..locales import LocaleManager
@@ -226,8 +226,8 @@ async def create_handler(
         # 统一触发源（source_type=agent-tool）：工具调用不引入外部回程通道
         # （reply_channel=none，结果就在同一个会话里）。
         # flow 只能由本工具显式指定 —— 显式为空时不做机械匹配（保持裸 Story 行为，
-        # 匹配/绑定由 trigger_story 的人类消息与 cron 路径各自决定）。
-        result_trigger = story_trigger.trigger_story(story_trigger.StoryTrigger(
+        # 匹配/绑定由 trigger_issue 的人类消息与 cron 路径各自决定）。
+        result_trigger = story_trigger.trigger_issue(story_trigger.IssueTrigger(
             source_type=story_trigger.SOURCE_AGENT_TOOL,
             title=title,
             content=content,
@@ -308,7 +308,7 @@ async def create_handler(
         if not story_id:
             return json.dumps({"error": "story_id is required when creating a phase"})
         try:
-            get_story(story_id)
+            get_issue(story_id)
         except KeyError:
             return json.dumps({"error": f"Story not found: {story_id}"})
 
@@ -376,7 +376,7 @@ async def list_handler(
     except Exception:
         pass
 
-    stories, total = list_stories(
+    stories, total = list_issues(
         status=status,
         limit=limit,
         order_by=order_by,
@@ -446,7 +446,7 @@ async def view_handler(story_id: str) -> str:
         pass
 
     try:
-        story = get_story(story_id)
+        story = get_issue(story_id)
     except KeyError:
         return json.dumps({"error": f"Story not found: {story_id}"})
 
@@ -635,7 +635,7 @@ async def flow_bind_handler(
         # 边界 1：不代替匹配 —— 缺 flow 直接拒绝，绝不「帮它挑一个」
         return _fb_reject("flow_required", _fb_t("flow_required"))
 
-    story = get_story_opt(story_id)
+    story = get_issue_opt(story_id)
     if story is None:
         return _fb_reject("not_found", _fb_t("not_found", story_id=story_id))
 

@@ -611,7 +611,7 @@ class ApiApp:
             )
             limit, cursor = _paging_params(query)
             status = _single(query, "status")
-            payload = reads.list_stories(
+            payload = reads.list_issues(
                 conn,
                 ident,
                 who.uid,
@@ -626,7 +626,7 @@ class ApiApp:
         who = self._authenticate(conn, who_headers)
         if route == "story_detail":
             _reject_unknown(query, ())
-            detail = reads.get_story(conn, ident, who.uid)
+            detail = reads.get_issue(conn, ident, who.uid)
             if detail is None:
                 self._deny_story(conn, ident, who, path, request_id)
             etag = f'"rev={detail["revision"]}"'
@@ -975,7 +975,7 @@ class ApiApp:
         path: str,
         request_id: str,
     ) -> None:
-        if reads.get_story(conn, story_id, who.uid) is None:
+        if reads.get_issue(conn, story_id, who.uid) is None:
             self._deny_story(conn, story_id, who, path, request_id)
 
     def _deny_story(
@@ -991,7 +991,7 @@ class ApiApp:
         不存在 ⇒ **不写审计**（没有拒绝发生，只是没有东西）；其余三种都记一条 403。
         """
         project_id = reads.project_of_story(conn, story_id)
-        if not reads.story_exists(conn, story_id):
+        if not reads.issue_exists(conn, story_id):
             reason = "story_not_found"
         elif not project_id:
             reason = "story_unbound_to_project"

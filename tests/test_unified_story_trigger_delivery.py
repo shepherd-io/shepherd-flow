@@ -735,7 +735,7 @@ class TestMigrationNoResidue:
         """4.3/4.4/4.5 + 3.3 四个触发源都经统一入口建 Story。"""
         text = (SRC / rel).read_text(encoding="utf-8")
         assert "flow import trigger" in text, rel
-        assert "trigger_story(" in text, rel
+        assert "trigger_issue(" in text, rel
 
     @pytest.mark.parametrize("rel", DELIVERY_SITES)
     def test_terminal_sites_use_unified_entry(self, rel):
@@ -751,8 +751,8 @@ class TestMigrationNoResidue:
         """4.3 人类消息路径：`_ensure_story` 不再自己落库，全部委托统一入口。"""
         text = (SRC / "gateway" / "run_feishu.py").read_text(encoding="utf-8")
         body = _function_source(text, "_ensure_story")
-        assert "trigger_story(" in body
-        assert "create_story(" not in body
+        assert "trigger_issue(" in body
+        assert "create_issue(" not in body
         assert "create_phases_for_flow(" not in body
 
     def test_story_completed_notify_goes_through_delivery(self):

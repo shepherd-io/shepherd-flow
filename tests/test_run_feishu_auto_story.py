@@ -188,7 +188,7 @@ class TestResolveAutoStory:
                 _fake_bind_session_story(chat_id, user_id, sid)
             return sid
 
-        flow_db_ns = SimpleNamespace(get_story_opt=_fake_get_story_opt)
+        flow_db_ns = SimpleNamespace(get_story_opt=_fake_get_story_opt, get_issue_opt=_fake_get_story_opt)
 
         # R2/R3 确认闸门：注入**真函数 + 真常量**（不 stub —— stub 会让
         # 「闸门实现写错」这种情况测试仍然全绿）

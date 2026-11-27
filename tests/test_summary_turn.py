@@ -815,7 +815,7 @@ class TestDispatchClass:
         def _boom(*args, **kwargs):
             raise RuntimeError("db unavailable")
 
-        monkeypatch.setattr(flow_db, "get_story_opt", _boom)
+        monkeypatch.setattr(flow_db, "get_issue_opt", _boom)
         ok, reason = SM.dispatch_binding({"story_id": "s-any"})
         assert ok is False and reason == SM.REASON_DISPATCH_NOT_OWNER
 

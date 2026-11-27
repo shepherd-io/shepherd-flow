@@ -1065,7 +1065,7 @@ def story_is_final(story_id: str) -> bool:
     try:
         from . import db as _flow_db
 
-        story = _flow_db.get_story_opt(sid)
+        story = _flow_db.get_issue_opt(sid)
         if story is None:
             return False
         if str(getattr(story, "status", "") or "").strip().lower() in TERMINAL_STORY_STATUS:
@@ -1121,7 +1121,7 @@ def dispatch_binding(params: Any) -> tuple[bool, str]:
         from . import db as _flow_db
         from . import story_owner as _owner_model
 
-        story = _flow_db.get_story_opt(story_id)
+        story = _flow_db.get_issue_opt(story_id)
         if story is None:
             return False, REASON_DISPATCH_UNKNOWN_STORY
         judge = _owner_model.may_dispatch(story, record=False)

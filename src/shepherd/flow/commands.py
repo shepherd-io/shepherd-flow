@@ -15,7 +15,7 @@
 
 ## 七条业务命令
 
-``create_story`` / ``dispatch`` / ``claim`` / ``submit_delivery`` / ``accept`` /
+``create_issue`` / ``dispatch`` / ``claim`` / ``submit_delivery`` / ``accept`` /
 ``complete`` / ``archive``。另加契约要求、但不是第 8/9 条业务命令的入口：
 
 - ``release_claim`` —— ``DELETE /v1/claims/{claimId}``（释放 / 撤回）
@@ -107,7 +107,7 @@ CODE_INTERNAL_ERROR = "internal_error"
 
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
 _IDEM_PATH = {
-    "create_story": "flow.commands.create_story",
+    "create_issue": "flow.commands.create_issue",
     "dispatch": "flow.commands.dispatch",
     "reassign": "flow.commands.reassign",
     "decline": "flow.commands.decline",
@@ -128,7 +128,7 @@ _IDEM_PATH = {
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
 _REQUIRED_TABLES = {
-    "create_story": ("project_members", "domain_events"),
+    "create_issue": ("project_members", "domain_events"),
     "dispatch": ("project_members", "domain_events"),
     "reassign": ("project_members", "task_claims", "domain_events"),
     "decline": ("project_members", "task_claims", "domain_events"),
@@ -530,10 +530,10 @@ def _idem_finish(
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# ① create_story
+# ① create_issue
 # ══════════════════════════════════════════════════════════════════════════
 
-def create_story(
+def create_issue(
     credential: subjects.Credential | None,
     *,
     project_id: str,
@@ -575,7 +575,7 @@ def create_story(
     }
     try:
         with _transaction(conn, path=path) as conn:
-            broken = _precondition(conn, "create_story")
+            broken = _precondition(conn, "create_issue")
             if broken is not None:
                 return broken
             subject = _verify(credential, conn, now_ms=now, project_id=project_s, action="story:create")
@@ -583,7 +583,7 @@ def create_story(
                 return _from_subject(subject)
             if not _project_exists(conn, project_s):
                 return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
-            key, early = _idem_begin(conn, credential, "create_story", body, idempotency_key)
+            key, early = _idem_begin(conn, credential, "create_issue", body, idempotency_key)
             if early is not None:
                 return early
 
@@ -3692,7 +3692,7 @@ __all__ = [
     "claim",
     "complete",
     "create_acceptance",
-    "create_story",
+    "create_issue",
     "decline",
     "dispatch",
     "http_status_for",
@@ -3706,4 +3706,4 @@ __all__ = [
 
 
 #: 术语升级（Issue = 旧 Story）：对外用 ``create_issue``，旧名保留一版
-create_issue = create_story
+create_story = create_issue  # 兼容别名（deprecated）

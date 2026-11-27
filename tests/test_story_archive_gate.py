@@ -333,7 +333,7 @@ class TestBoundCopyNoArchiveUndo:
         """真注入 prefix（``_build_story_context``）里同样不出现该短语 + 带来源/新鲜度."""
         _mk_story("story-prefix", "open", age_minutes=0)
         fn = _extract_run_feishu_fn("_build_story_context", {
-            "get_story": flow_db.get_story,
+            "get_issue": flow_db.get_issue,
             "get_story_phases": flow_db.get_story_phases,
             "ensure_schema": flow_db.ensure_schema,
             "recent_progress_logs": flow_db.recent_progress_logs,

@@ -30,7 +30,7 @@ from ..flow.db import (
     check_story_complete,
     ensure_schema,
     get_phase_tasks,
-    get_story,
+    get_issue,
     get_story_phases,
     get_task,
     refresh_phase_statuses,
@@ -248,7 +248,7 @@ async def advance_handler(story_id: str) -> str:
 
     # Validate story exists
     try:
-        story = get_story(story_id)
+        story = get_issue(story_id)
     except KeyError:
         return json.dumps({"error": f"Story not found: {story_id}"})
 
@@ -480,7 +480,7 @@ async def complete_handler(
         pass
 
     try:
-        story = get_story(story_id)
+        story = get_issue(story_id)
     except KeyError:
         return json.dumps({"error": f"Story not found: {story_id}"})
 

@@ -21,8 +21,8 @@ from typing import Any
 
 from ..flow.db import (
     ensure_schema,
-    get_story,
-    delete_story,
+    get_issue,
+    delete_issue,
 )
 from ..approval.guard import approval_guard
 from ..locales import LocaleManager
@@ -79,7 +79,7 @@ async def handler(story_id: str, reason: str = "") -> str:
 
     # ── 1. 验证 Story 存在 · Validate Story exists ──
     try:
-        story = get_story(story_id)
+        story = get_issue(story_id)
     except KeyError:
         return json.dumps(
             {"error": _locales.t("story.not_found", story_id=story_id)},
@@ -127,7 +127,7 @@ async def handler(story_id: str, reason: str = "") -> str:
         if req.approved():
             # 用户批准 → 执行删除 · User approved → execute deletion
             try:
-                existed = delete_story(story_id)
+                existed = delete_issue(story_id)
             except Exception as exc:
                 return json.dumps({
                     "status": "delete_failed",

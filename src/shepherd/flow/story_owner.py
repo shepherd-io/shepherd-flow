@@ -468,14 +468,14 @@ def owner_of(story: Any) -> str:
       3. ``story.created_by_incarnation`` 是 ``<agent>#<N>`` ⇒ 本体部分
       4. 都没有 ⇒ ``""`` = **未登记**
 
-    ``story`` 可以是 :class:`~shepherd.flow.db.FlowStory` 对象或 story_id 字符串。
+    ``story`` 可以是 :class:`~shepherd.flow.db.Issue` 对象或 story_id 字符串。
     """
     if isinstance(story, str):
         sid = story.strip()
         if not sid:
             return OWNER_UNKNOWN
         try:
-            obj = _db.get_story_opt(sid)
+            obj = _db.get_issue_opt(sid)
         except Exception as exc:  # noqa: BLE001 - 库不可读 ⇒ 未登记（不猜）
             logger.debug("story_owner: owner_of(%s) lookup failed: %s", sid, exc)
             return OWNER_UNKNOWN
@@ -865,7 +865,7 @@ def expire_awaiting_closure(
         if not sid or enqueued is None or enqueued > cutoff:
             continue
         try:
-            story = _db.get_story_opt(sid)
+            story = _db.get_issue_opt(sid)
         except Exception as exc:  # noqa: BLE001 - 读不到 ⇒ 不归档（保守）
             logger.warning("story_owner: 待收口结算读库失败（story=%s）: %s", sid, exc)
             continue
@@ -1130,7 +1130,7 @@ def status(story_id: str) -> dict[str, Any]:
     story = None
     if sid:
         try:
-            story = _db.get_story_opt(sid)
+            story = _db.get_issue_opt(sid)
         except Exception as exc:  # noqa: BLE001
             logger.debug("story_owner: status lookup failed: %s", exc)
     act = current_actor()

@@ -64,8 +64,8 @@ def env(tmp_path, monkeypatch):
         deleted.append(sid)
         return True
 
-    monkeypatch.setattr(sd, "get_story", _get_story)
-    monkeypatch.setattr(sd, "delete_story", _delete_story)
+    monkeypatch.setattr(sd, "get_issue", _get_story)
+    monkeypatch.setattr(sd, "delete_issue", _delete_story)
     return SimpleNamespace(engine=engine, adapter=adapter, deleted=deleted)
 
 
@@ -150,7 +150,7 @@ class TestHandlerEdge:
         def _raise(sid):
             raise KeyError(sid)
 
-        monkeypatch.setattr(sd, "get_story", _raise)
+        monkeypatch.setattr(sd, "get_issue", _raise)
         result = json.loads(await sd.handler("ghost"))
         assert "error" in result
         assert "Story not found" in result["error"]
@@ -194,7 +194,7 @@ class TestHandlerEdge:
         def _fail_delete(sid):
             raise RuntimeError("db locked")
 
-        monkeypatch.setattr(sd, "delete_story", _fail_delete)
+        monkeypatch.setattr(sd, "delete_issue", _fail_delete)
         task = asyncio.create_task(sd.handler("story-004"))
         await _resolve_sent(env, "approve")
         result = json.loads(await task)

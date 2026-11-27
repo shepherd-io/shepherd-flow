@@ -180,12 +180,12 @@ class _FakeDB:
     def get_approval(self, approval_id):
         return self._approval
 
-    def get_story(self, story_id):
+    def get_issue(self, story_id):
         if self._story is None:
             raise KeyError(story_id)
         return self._story
 
-    def delete_story(self, story_id):
+    def delete_issue(self, story_id):
         return self._delete_ok
 
     def update_approval_status(self, approval_id, status):

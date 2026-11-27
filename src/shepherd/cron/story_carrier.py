@@ -304,7 +304,7 @@ def resolve_story(
     existing = get_story_binding(job_id, key)
     if existing:
         story_id = str(existing["story_id"])
-        if story_exists(story_id):
+        if issue_exists(story_id):
             touch_story_binding(job_id, key)
             logger.info("Cron job %s 复用 Story %s (mode=%s)", job_id, story_id, mode)
             return StoryBinding(job_id, story_id, mode, key, wk, created=False)
@@ -320,12 +320,12 @@ def resolve_story(
     return StoryBinding(job_id, story_id, mode, key, wk, created=True)
 
 
-def story_exists(story_id: str) -> bool:
+def issue_exists(story_id: str) -> bool:
     from ..flow import db as flow_db
 
     try:
         flow_db.ensure_schema()
-        return flow_db.get_story_opt(story_id) is not None
+        return flow_db.get_issue_opt(story_id) is not None
     except Exception as exc:  # noqa: BLE001 - flow 库不可读 → 明确失败
         raise StoryUnavailable(f"Story 库不可读 · flow db unavailable: {exc}") from exc
 
@@ -389,7 +389,7 @@ def _carrier_reply_channel(job: dict[str, Any]) -> tuple[str, str]:
 def create_carrier_story(job: dict[str, Any], *, window_key_value: str | None = None) -> str:
     """为任务创建承载 Story（标题带任务标识 + 窗口键，阶段来自 Flow 模板）。
 
-    **统一触发源**：改走 ``trigger_story`` —— 来源（cron / job_id）与回程通道随
+    **统一触发源**：改走 ``trigger_issue`` —— 来源（cron / job_id）与回程通道随
     Story 落库，终态交付时才知道该回给谁；flow 绑定仍按任务的 ``flow`` 字段显式指定
     （绑定模式行为不变：singleton / per_run / window 由调用方解析后传 story_id 复用）。
     """
@@ -407,7 +407,7 @@ def create_carrier_story(job: dict[str, Any], *, window_key_value: str | None = 
     flow_name = str(job.get("flow") or "").strip()
 
     try:
-        result = story_trigger.trigger_story(story_trigger.StoryTrigger(
+        result = story_trigger.trigger_issue(story_trigger.IssueTrigger(
             source_type=story_trigger.SOURCE_CRON,
             title=title,
             content=content,
@@ -481,7 +481,7 @@ def build_story_context(
     story_id = binding.story_id
     try:
         flow_db.ensure_schema()
-        story = flow_db.get_story(story_id)
+        story = flow_db.get_issue(story_id)
         phases = flow_db.get_story_phases(story_id)
         current = flow_db.current_phase(story_id)
         logs = flow_db.recent_progress_logs(story_id, limit=log_limit)
@@ -785,3 +785,7 @@ def artifacts_of(result: dict[str, Any]) -> list[str]:
 
 def bindings_json(binding: StoryBinding) -> str:
     return json.dumps(binding.to_dict(), ensure_ascii=False)
+
+
+# 兼容别名（deprecated）
+story_exists = issue_exists

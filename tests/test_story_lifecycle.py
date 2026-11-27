@@ -331,7 +331,7 @@ class TestBuildStoryContext:
         from src.shepherd.tools.story_archive import FRESHNESS_MINUTES, story_age_minutes
 
         return _extract_function_stripped("_build_story_context", {
-            "get_story": _fake_get_story,
+            "get_issue": _fake_get_story,
             "get_story_phases": _fake_get_story_phases,
             "ensure_schema": lambda: None,
             "recent_progress_logs": lambda sid, limit=1: list(progress_logs or []),

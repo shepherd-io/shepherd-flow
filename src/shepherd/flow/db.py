@@ -14,7 +14,7 @@ from shepherd.paths import get_flow_db_path
 # ── Data classes ──
 
 @dataclass
-class FlowStory:
+class Issue:
     id: str
     title: str
     status: str
@@ -24,7 +24,7 @@ class FlowStory:
     created_at: str = ""
     updated_at: str = ""
     archived_at: str = ""
-    # ── 统一触发源（trigger_story）与 flow 绑定 ──
+    # ── 统一触发源（trigger_issue）与 flow 绑定 ──
     source_type: str = ""       # human | cron | agent-tool | flute-request
     source_ref: str = ""        # 来源标识（chat_id|user_id / job_id / conv_id …）
     # ── 创建归属（v1.3「归属决定归档」）· creation attribution ──
@@ -266,7 +266,7 @@ def auto_archive_delivered_story(story_id: str, *, recurring: bool | None) -> st
     if not sid:
         return ""
     try:
-        story = get_story_opt(sid)
+        story = get_issue_opt(sid)
     except Exception:  # noqa: BLE001 - 库不可读 ⇒ 判不出来 ⇒ 不归档（由调用方留痕）
         return ""
     if story is None:
@@ -1660,7 +1660,7 @@ def truncate_title(text: str, max_len: int = 50) -> tuple[str, bool]:
     return (cut or text[:max_len]), True
 
 
-def create_story(
+def create_issue(
     title: str,
     content: str = "",
     assignee: str = "",
@@ -1673,17 +1673,17 @@ def create_story(
     created_by_incarnation: str = "",
     owner: str = "",
     type: str = "story",
-) -> FlowStory:
+) -> Issue:
     """创建 Story：title（摘要）与 content（完整需求）分开落库。
 
     统一触发源字段（source_type / source_ref / reply_channel）、flow 绑定字段
-    与**创建归属**（created_by_incarnation）由 ``trigger_story`` 机械写入；
+    与**创建归属**（created_by_incarnation）由 ``trigger_issue`` 机械写入；
     本函数仍是**底层落库原语**（不判断幂等、不做候选匹配、不解析归属），
     既有调用点保持兼容（新参数有默认值 = 未登记）。
 
     ``created_by_incarnation`` 取值见模块头「创建归属」一节
     （``human`` / ``timer`` / ``<agent>#<N>`` / 空 = 未登记）。本函数**只落库、
-    不解析**归属 —— 机械解析在唯一入口 :func:`trigger.trigger_story`
+    不解析**归属 —— 机械解析在唯一入口 :func:`trigger.trigger_issue`
     （:func:`normalize_creator` 也在那里）。
 
     ``owner`` = **Story 所有者**（P0 · L2.5）：**永远是本体 agent id**（无号）。
@@ -1711,7 +1711,7 @@ def create_story(
     conn.commit()
     row = conn.execute("SELECT * FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
     conn.close()
-    return _row_to_story(row)
+    return _row_to_issue(row)
 
 
 def set_story_owner(story_id: str, owner: str) -> bool:
@@ -1828,7 +1828,7 @@ def record_story_trigger(
     conn.close()
 
 
-def find_story_by_trigger(dedup_key: str) -> FlowStory | None:
+def find_issue_by_trigger(dedup_key: str) -> Issue | None:
     """按触发去重键找已存在的 Story（幂等：同一来源不重复建）。"""
     key = (dedup_key or "").strip()
     if not key:
@@ -1843,15 +1843,15 @@ def find_story_by_trigger(dedup_key: str) -> FlowStory | None:
     conn.close()
     if not row:
         return None
-    return _row_to_story(row)
+    return _row_to_issue(row)
 
 
-def list_stories(
+def list_issues(
     status: str = "",
     limit: int = 20,
     order_by: str = "updated_at",
     order_dir: str = "desc",
-) -> tuple[list[FlowStory], int]:
+) -> tuple[list[Issue], int]:
     """列出 Story（不含 content，控上下文）+ 总数。
 
     Returns:
@@ -1887,7 +1887,7 @@ def list_stories(
     stories = []
     for r in rows:
         stories.append(
-            FlowStory(
+            Issue(
                 id=r["id"], title=r["title"], status=r["status"],
                 assignee=r["assignee"] or "",
                 content="",
@@ -1899,7 +1899,7 @@ def list_stories(
     return stories, total
 
 
-def get_story(story_id: str) -> FlowStory:
+def get_issue(story_id: str) -> Issue:
     conn = _connect()
     row = conn.execute(
         f"SELECT * FROM flow_stories WHERE id = ?{_alive_filter(conn)}", (story_id,)
@@ -1907,10 +1907,10 @@ def get_story(story_id: str) -> FlowStory:
     conn.close()
     if not row:
         raise KeyError(f"Story not found: {story_id}")
-    return _row_to_story(row)
+    return _row_to_issue(row)
 
 
-def get_story_opt(story_id: str) -> FlowStory | None:
+def get_issue_opt(story_id: str) -> Issue | None:
     """Get Story by ID; returns None instead of raising when not found.
 
     已软删的 Story 与「不存在」同义（``deleted_at_ms IS NOT NULL`` ⇒ ``None``）。
@@ -1922,7 +1922,7 @@ def get_story_opt(story_id: str) -> FlowStory | None:
     conn.close()
     if not row:
         return None
-    return _row_to_story(row)
+    return _row_to_issue(row)
 
 
 def update_story_status(story_id: str, status: str) -> None:
@@ -2192,13 +2192,13 @@ def reopen_story(story_id: str) -> bool:
     return reopened
 
 
-def _row_to_story(row: sqlite3.Row) -> FlowStory:
+def _row_to_issue(row: sqlite3.Row) -> Issue:
     keys = row.keys()
 
     def _col(name: str, default: Any = "") -> Any:
         return row[name] if name in keys else default
 
-    return FlowStory(
+    return Issue(
         id=row["id"], title=row["title"], status=row["status"],
         assignee=row["assignee"],
         content=_col("content"),
@@ -2594,20 +2594,20 @@ def _gate_token_usable(
 def _alive_filter(conn: sqlite3.Connection, alias: str = "") -> str:
     """软删过滤片段（``"AND <alias>deleted_at_ms IS NULL"``；列未装 ⇒ ``""``）。
 
-    软删只在**已开闸项目**上发生（``delete_story``），所以未装 026 的库/未开闸的项目
+    软删只在**已开闸项目**上发生（``delete_issue``），所以未装 026 的库/未开闸的项目
     读出来的结果与改动前完全一致。
     """
     return f" AND {alias}deleted_at_ms IS NULL" if _soft_delete_supported(conn) else ""
 
 
-def delete_story(story_id: str) -> bool:
+def delete_issue(story_id: str) -> bool:
     """删除 Story · Delete a Story（**已开闸项目走软删**）。
 
     判据（顺序即优先级）:
 
     1. Story 不存在 / 已软删 ⇒ ``False``（幂等）
     2. **项目已开闸** ⇒ 软删：写 ``deleted_at_ms`` + ``status='deleted'``，关联行全部保留
-       （审计要读得回；对读方等同「不存在」，见 :func:`get_story_opt` / :func:`list_stories`）
+       （审计要读得回；对读方等同「不存在」，见 :func:`get_issue_opt` / :func:`list_issues`）
     3. **有交付证据**（未被顶替的 ``delivery_manifests``）⇒ 抛
        :class:`StoryDeleteRefused`（``task_has_delivery``）—— **物理**删除会把证据一起
        抹掉；023 的触发器已兜底，这里补**应用层提示**（``hint`` 直接告诉调用方改用归档）
@@ -2730,3 +2730,14 @@ def _row_to_approval(row: sqlite3.Row) -> StoryApproval:
         created_at=row["created_at"],
         status=row["status"],
     )
+
+
+# ── 兼容别名（deprecated，下个大版本删）────────────────────────────────
+FlowStory = Issue
+create_story = create_issue
+get_story = get_issue
+get_story_opt = get_issue_opt
+list_stories = list_issues
+delete_story = delete_issue
+find_story_by_trigger = find_issue_by_trigger
+_row_to_story = _row_to_issue

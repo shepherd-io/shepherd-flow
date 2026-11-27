@@ -1,15 +1,15 @@
 """统一 Story 触发源 · Unified Story trigger entry.
 
-问题：``create_story`` 有 4 个调用点（人类消息 / 定时任务 / 智能体工具 / 牧笛 request），
+问题：``create_issue`` 有 4 个调用点（人类消息 / 定时任务 / 智能体工具 / 牧笛 request），
 各自拼装参数、各自决定记什么信息 —— 有的记来源，有的不记；有的处理绑定模式，有的不处理。
 结果是「回程能力不一致」：只有一部分 Story 知道结果该回给谁。
 
 设计：**一个数据描述 + 一个入口函数**。差异全部落在数据（参数取值）里，不在代码
 （条件分支）里 —— 新增一种触发源只是多一种 ``source_type`` 取值，不需要动创建逻辑。
 
-``trigger_story`` 内部负责：
+``trigger_issue`` 内部负责：
 
-1. 落库（``create_story`` + 来源字段）
+1. 落库（``create_issue`` + 来源字段）
 2. ``flow`` 两阶段绑定（阶段 1 创建一定发生；阶段 2 可能延后）
 3. 幂等（按 ``source_type + source_ref + binding_key`` 判重，**显式要求时**才生效）
 4. 审计（记录这次 Story 是怎么来的）
@@ -68,7 +68,7 @@ BIND_SOURCE_SCANNER = "scanner"                 # 关键词扫描器自动命中
 
 
 @dataclass
-class StoryTrigger:
+class IssueTrigger:
     """一次「Story 触发」—— 描述这条 Story 是被什么引发的。"""
 
     # ── 必需 ──
@@ -99,7 +99,7 @@ class StoryTrigger:
 
     # ── 创建归属（v1.3「归属决定归档」）· creation attribution ──
     # 具现编号（``<agent>#<N>``）或 ``human`` / ``timer``；空 = **未登记**。
-    # ⚠️ 通常**不用传**：:func:`trigger_story` 会按 ``source_type`` 机械解析
+    # ⚠️ 通常**不用传**：:func:`trigger_issue` 会按 ``source_type`` 机械解析
     #    （见 :func:`resolve_creator_incarnation`）。只有当调用方**确知**创建它的
     #    具现编号时才传（如具现模块的唤醒入口 —— 自己造的现场自己知道）。
     # 🔴 传的是**归属**不是委托：记在 Story 上，创建者消失不影响归档（v1.3 §五）。
@@ -110,8 +110,8 @@ class StoryTrigger:
 
 
 @dataclass
-class StoryTriggerResult:
-    """``trigger_story`` 的结果：Story + 绑定状态 + 待人类决策的候选。"""
+class IssueTriggerResult:
+    """``trigger_issue`` 的结果：Story + 绑定状态 + 待人类决策的候选。"""
 
     story: Any
     created: bool = True
@@ -279,7 +279,7 @@ def _phases_for(story_id: str, flow: str) -> list[Any]:
 # ── 幂等键 ────────────────────────────────────────────────────
 
 
-def trigger_dedup_key(t: StoryTrigger) -> str:
+def trigger_dedup_key(t: IssueTrigger) -> str:
     """触发去重键。
 
     只在**来源可稳定复现**时生效（重复投递/重连补发场景）：
@@ -303,7 +303,7 @@ def flute_conv_ref(sender: str, conversation_id: str) -> str:
 
 def flute_request_dedup_key(sender: str, conversation_id: str) -> str:
     """牧笛 request 的触发去重键（回复类消息据此反查既有 Story）。"""
-    return trigger_dedup_key(StoryTrigger(
+    return trigger_dedup_key(IssueTrigger(
         source_type=SOURCE_FLUTE_REQUEST,
         title="",
         source_ref=flute_conv_ref(sender, conversation_id),
@@ -323,7 +323,7 @@ def flute_request_dedup_key(sender: str, conversation_id: str) -> str:
 #     只有具现编号（框架此刻不知道）才留给调用方传。
 
 
-def resolve_creator_incarnation(t: StoryTrigger) -> str:
+def resolve_creator_incarnation(t: IssueTrigger) -> str:
     """机械解析本次触发的**创建归属**（唯一实现点）。
 
     优先级（全部机械，不做语义推断）:
@@ -356,7 +356,7 @@ def resolve_creator_incarnation(t: StoryTrigger) -> str:
 # ── 唯一入口 ─────────────────────────────────────────────────
 
 
-def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
+def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
     """**唯一的** Story 创建入口 —— 所有触发源都走这里。
 
     差异在数据（参数取值），不在代码（条件分支）：新增触发源只是多一种
@@ -366,10 +366,10 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
 
     # ① 复用既有 Story（绑定模式：singleton/per_run/window 由调用方解析后传入）
     if (t.story_id or "").strip():
-        existing = flow_db.get_story_opt(t.story_id.strip())
+        existing = flow_db.get_issue_opt(t.story_id.strip())
         if existing is not None:
             _audit(existing.id, t, dedup_key="")
-            return StoryTriggerResult(
+            return IssueTriggerResult(
                 story=existing, created=False, flow_status=existing.flow_status,
                 binding=flow_db.list_flow_bindings(existing.id),
             )
@@ -377,12 +377,12 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
     # ② 幂等：同一来源重复触发不重复建
     key = trigger_dedup_key(t)
     if key:
-        hit = flow_db.find_story_by_trigger(key)
+        hit = flow_db.find_issue_by_trigger(key)
         if hit is not None:
             logger.info(
-                "trigger_story 幂等命中 · dedup hit: %s → %s", key, hit.id,
+                "trigger_issue 幂等命中 · dedup hit: %s → %s", key, hit.id,
             )
-            return StoryTriggerResult(
+            return IssueTriggerResult(
                 story=hit, created=False, dedup_hit=True,
                 flow_status=hit.flow_status,
                 binding=flow_db.list_flow_bindings(hit.id),
@@ -409,7 +409,7 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
     new_owner = story_owner.normalize_owner(
         story_owner.derive_owner_from_creator(creator) or actor.host
     )
-    story = flow_db.create_story(
+    story = flow_db.create_issue(
         title=title_clean,
         content=t.content or "",
         assignee=t.assignee or "",
@@ -495,15 +495,15 @@ def trigger_story(t: StoryTrigger) -> StoryTriggerResult:
 
     _audit(story.id, t, dedup_key=key)
 
-    fresh = flow_db.get_story_opt(story.id) or story
-    return StoryTriggerResult(
+    fresh = flow_db.get_issue_opt(story.id) or story
+    return IssueTriggerResult(
         story=fresh, created=True, flow_status=flow_status,
         candidates=candidates,
         binding=flow_db.list_flow_bindings(story.id),
     )
 
 
-def _audit(story_id: str, t: StoryTrigger, *, dedup_key: str) -> None:
+def _audit(story_id: str, t: IssueTrigger, *, dedup_key: str) -> None:
     """审计：记录这次 Story 是怎么来的（来源 / 回程 / 绑定键）。"""
     try:
         flow_db.record_story_trigger(
@@ -539,7 +539,7 @@ def format_flow_pending_question(candidates: Iterable[str]) -> str:
     return "\n".join(lines)
 
 
-def build_request_intake_prompt(result: StoryTriggerResult, *, title: str = "") -> str:
+def build_request_intake_prompt(result: IssueTriggerResult, *, title: str = "") -> str:
     """牧笛 request 吸入提示：需求 → **收敛式拆解**，不是把正文当任务执行。
 
     这是「P3.5 需求 → 任务收敛式拆解」的落地点：框架只负责把需求变成 Story
@@ -581,3 +581,9 @@ def build_request_intake_prompt(result: StoryTriggerResult, *, title: str = "") 
         f"后续会话延续 / 交付回程请使用 story_id=\"{result.story_id}\"。"
     )
     return "\n".join(lines)
+
+
+# ── 兼容别名（deprecated，下个大版本删）────────────────────────────────
+StoryTrigger = IssueTrigger
+StoryTriggerResult = IssueTriggerResult
+trigger_story = trigger_issue

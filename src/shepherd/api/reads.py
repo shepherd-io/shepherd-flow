@@ -112,7 +112,7 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _story_row(row: sqlite3.Row) -> dict[str, Any]:
+def _issue_row(row: sqlite3.Row) -> dict[str, Any]:
     keys = row.keys()
     issue_id = str(row["id"] or "")
     return {
@@ -207,7 +207,7 @@ def project_of_story(conn: sqlite3.Connection, story_id: str) -> str:
     return str(row[0] or "") if row is not None else ""
 
 
-def story_exists(conn: sqlite3.Connection, story_id: str) -> bool:
+def issue_exists(conn: sqlite3.Connection, story_id: str) -> bool:
     row = conn.execute("SELECT 1 FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
     return row is not None
 
@@ -254,7 +254,7 @@ def list_projects(
 
 # ── /v1/projects/{id}/stories ────────────────────────────────────────────
 
-def list_stories(
+def list_issues(
     conn: sqlite3.Connection,
     project_id: str,
     uid: str,
@@ -306,7 +306,7 @@ def list_stories(
     return _paginate(
         rows,
         limit=page_size,
-        item_fn=_story_row,
+        item_fn=_issue_row,
         key_fn=lambda row: (row["updated_at"], row["id"]),
         scope=scope,
         secret=secret,
@@ -315,7 +315,7 @@ def list_stories(
 
 # ── /v1/stories/{id} ─────────────────────────────────────────────────────
 
-def get_story(
+def get_issue(
     conn: sqlite3.Connection,
     story_id: str,
     uid: str,
@@ -341,7 +341,7 @@ def get_story(
     if row is None:
         return None
 
-    detail = _story_row(row)
+    detail = _issue_row(row)
     resolved = str(row["id"])
     detail["phases"] = [
         _phase_row(item)
@@ -391,7 +391,7 @@ def get_issue_by_project_number(
     """``/v1/projects/{projectRef}/issues/{n}`` —— 项目内短路径。
 
     ``projectRef`` 可以是项目 id、``project_key`` 或项目名；``number`` 是项目内序号。
-    解析成 ``<KEY>-<n>`` 后复用 :func:`get_story`，可见性判定与全局路径完全一致。
+    解析成 ``<KEY>-<n>`` 后复用 :func:`get_issue`，可见性判定与全局路径完全一致。
     """
     raw_ref = str(project_ref or "").strip()
     if not raw_ref:
@@ -411,7 +411,7 @@ def get_issue_by_project_number(
     key = str(project["project_key"] or "").strip()
     if not key:
         return None
-    return get_story(conn, f"{key}-{seq}", uid)
+    return get_issue(conn, f"{key}-{seq}", uid)
 
 
 def get_story_flow(conn: sqlite3.Connection, story_id: str, uid: str) -> dict[str, Any] | None:
@@ -427,7 +427,7 @@ def get_story_flow(conn: sqlite3.Connection, story_id: str, uid: str) -> dict[st
 
     不可见或不存在 ⇒ ``None``。
     """
-    story = get_story(conn, story_id, uid)
+    story = get_issue(conn, story_id, uid)
     if story is None:
         return None
     try:
@@ -544,14 +544,21 @@ __all__ = [
     "ACTION_STORY_READ",
     "authorized_project_ids",
     "decode_keyset",
-    "get_story",
+    "get_issue",
     "get_story_flow",
     "list_projects",
-    "list_stories",
+    "list_issues",
     "operation_result",
     "project_of_story",
     "role_in_project",
     "roles_at_least",
     "story_events",
-    "story_exists",
+    "issue_exists",
 ]
+
+
+# ── 兼容别名（deprecated，下个大版本删）────────────────────────────────
+get_story = get_issue
+list_stories = list_issues
+story_exists = issue_exists
+_issue_row = _issue_row

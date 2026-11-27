@@ -254,17 +254,17 @@ class TestLegacyStoryDeleteDispatch:
         def update_approval_status(approval_id, status):
             pass
 
-        def delete_story(story_id):
+        def delete_issue(story_id):
             return True
 
-        def get_story(story_id):
+        def get_issue(story_id):
             raise KeyError(story_id)
 
         db.ensure_schema = ensure_schema
         db.get_approval = get_approval
         db.update_approval_status = update_approval_status
-        db.delete_story = delete_story
-        db.get_story = get_story
+        db.delete_issue = delete_issue
+        db.get_issue = get_issue
         # 必须用 monkeypatch.setitem 而非直接赋值 —— 直接赋值会永久替换真实模块
         # 对象，污染同进程内后续所有 import shepherd.flow.* 的测试模块。
         monkeypatch.setitem(sys.modules, "shepherd", types.ModuleType("shepherd"))

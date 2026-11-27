@@ -93,7 +93,7 @@ def archive_as_human(
     if not sid:
         return HumanArchiveResult(STATUS_NOT_FOUND, sid, error="story_id_required")
 
-    story = flow_db.get_story_opt(sid)
+    story = flow_db.get_issue_opt(sid)
     if story is None:
         return HumanArchiveResult(STATUS_NOT_FOUND, sid, error="story_not_found")
     title = str(getattr(story, "title", "") or "")

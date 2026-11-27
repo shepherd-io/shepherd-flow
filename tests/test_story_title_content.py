@@ -374,7 +374,7 @@ class TestAutoCreateSeparation:
                 story=story, created=True, flow_status=story_trigger.FLOW_STATUS_UNBOUND,
             )
 
-        monkeypatch.setattr(story_trigger, "trigger_story", _fake_trigger)
+        monkeypatch.setattr(story_trigger, "trigger_issue", _fake_trigger)
         fn = self._extract_ensure_story()
         ns = {"PROFILE": profile}
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<rf:_ensure_story>", "exec"), ns)

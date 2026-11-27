@@ -311,11 +311,11 @@ def _build_story_context(story_id: str) -> str | None:
     Origin & freshness annotation: tells the model whether this Story is brand new in
     this session or an ongoing requirement carried over from before.
     """
-    from shepherd.flow.db import get_story, get_story_phases, ensure_schema, recent_progress_logs
+    from shepherd.flow.db import get_issue, get_story_phases, ensure_schema, recent_progress_logs
     from shepherd.tools.story_archive import FRESHNESS_MINUTES, story_age_minutes
     ensure_schema()
     try:
-        story = get_story(story_id)
+        story = get_issue(story_id)
     except Exception:
         return None
     if story is None:
@@ -790,7 +790,7 @@ def _deliver_story_terminal(
         from shepherd.flow import db as flow_db
         from shepherd.flow import delivery as hub
 
-        story = flow_db.get_story_opt(story_id)
+        story = flow_db.get_issue_opt(story_id)
         if story is None:
             return False
         d = hub.story_delivery(
@@ -1170,7 +1170,7 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
     story_flow(action='advance') 可直接推进，不再依赖 agent 自觉调 story(action='create', flow=...) 建 Phase）。
     未知 Flow / 无模板 → 仍为裸 Story（不报错，由调用方兜底）。
 
-    **统一触发源**：本函数改走 ``trigger_story``（唯一入口）—— 来源类型 / 来源标识 /
+    **统一触发源**：本函数改走 ``trigger_issue``（唯一入口）—— 来源类型 / 来源标识 /
     回程通道随 Story 一起落库，结果才能回到提出方；flow 绑定交给统一的
     两阶段绑定逻辑（唯一命中机械绑定，多命中进入「等待 flow 选择」显式状态）。
 
@@ -1179,15 +1179,15 @@ def _ensure_story(title_hint, user_id, chat_id, flow_name=""):
 
     **闸门权威（R5/事故）**：``flow_name`` 为空 = 调用方（网关确认闸门）已判定
     「本轮不绑定流程」⇒ 必须把该判定**传给绑定层**：``flow_matcher`` 置为空候选 +
-    ``create_phases=False``。否则 ``trigger_story`` 会用自己的扫描器**二次决策**并
+    ``create_phases=False``。否则 ``trigger_issue`` 会用自己的扫描器**二次决策**并
     机械绑定 flow（2026-09-19 事故：网关照低置信只建裸容器，绑定层却照样把 Story
     绑到 ops-flow 并建了全套 Phase —— 闸门被绕过）。
     """
     from shepherd.flow import trigger as story_trigger
 
     flow = (flow_name or "").strip()
-    result = story_trigger.trigger_story(
-        story_trigger.StoryTrigger(
+    result = story_trigger.trigger_issue(
+        story_trigger.IssueTrigger(
             source_type=story_trigger.SOURCE_HUMAN,
             title=(title_hint or "").strip(),
             content=title_hint or "",
@@ -1665,7 +1665,7 @@ def _bound_story_flow(story_id: str) -> str:
     try:
         from shepherd.flow import db as _flow_db
 
-        story = _flow_db.get_story_opt(story_id)
+        story = _flow_db.get_issue_opt(story_id)
     except Exception:  # noqa: BLE001 - 读库失败 ⇒ 按「没有绑定」处理
         return ""
     if story is None:
@@ -1808,7 +1808,7 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
 
     existing = _get_session_story(chat_id, user_id)
     if existing:
-        story = flow_db.get_story_opt(existing)
+        story = flow_db.get_issue_opt(existing)
         if story is None:
             # 绑定悬空（Story 被删）→ 视为无绑定，自动创建新 Story
             _unbind_session_story(chat_id, user_id)
@@ -1856,7 +1856,7 @@ def _notify_story_auto_created(chat_id: str, story_id: str) -> None:
     title = "未命名需求"
     flow_line = ""
     try:
-        story = flow_db.get_story(story_id)
+        story = flow_db.get_issue(story_id)
         if story is not None and story.title:
             title = story.title
         # 关键事实：流程名 + 阶段数（低置信路径只建裸容器 ⇒ 如实说「未绑定」）
@@ -1888,7 +1888,7 @@ def _build_story_confirm_prompt(current_story_id: str, new_flow: str) -> str:
     Agent 必须反问用户，不自动建/复用 Story（docs/design/flow-engine.md）。
     """
     try:
-        story = flow_db.get_story_opt(current_story_id)
+        story = flow_db.get_issue_opt(current_story_id)
         story_label = f"{story.title} ({current_story_id})" if story else current_story_id
     except Exception:
         story_label = current_story_id
@@ -2049,7 +2049,7 @@ def _build_story_bound_injection(story_id: str) -> str:
     """
     status = ""
     try:
-        story = flow_db.get_story_opt(story_id)
+        story = flow_db.get_issue_opt(story_id)
         status = (getattr(story, "status", "") or "") if story is not None else ""
     except Exception:
         status = ""
@@ -2809,8 +2809,8 @@ def _handle_card_action(raw: dict) -> dict | None:
         return None
 
     from shepherd.flow.db import (
-        get_approval, update_approval_status, delete_story, ensure_schema,
-        get_story,
+        get_approval, update_approval_status, delete_issue, ensure_schema,
+        get_issue,
     )
     ensure_schema()
 
@@ -2828,11 +2828,11 @@ def _handle_card_action(raw: dict) -> dict | None:
         # 执行删除 · Execute deletion
         story_title = approval.story_id
         try:
-            story = get_story(approval.story_id)
+            story = get_issue(approval.story_id)
             story_title = f"{story.title} ({approval.story_id})"
-            existed = delete_story(approval.story_id)
+            existed = delete_issue(approval.story_id)
         except KeyError:
-            existed = delete_story(approval.story_id)
+            existed = delete_issue(approval.story_id)
         update_approval_status(approval_id, "approved")
         msg = (
             f"✅ Story 已删除 · Deleted\n"
@@ -2842,7 +2842,7 @@ def _handle_card_action(raw: dict) -> dict | None:
     else:
         # 取消删除 · Cancel deletion
         try:
-            story = get_story(approval.story_id)
+            story = get_issue(approval.story_id)
             story_title = f"{story.title} ({approval.story_id})"
         except KeyError:
             story_title = approval.story_id
@@ -3901,9 +3901,9 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             ]
             if old_story:
                 try:
-                    from shepherd.flow.db import get_story, ensure_schema
+                    from shepherd.flow.db import get_issue, ensure_schema
                     ensure_schema()
-                    story = get_story(old_story)
+                    story = get_issue(old_story)
                     title = story.title if story else old_story
                 except Exception:
                     title = old_story
@@ -3921,9 +3921,9 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         if len(parts) >= 2:
             target_id = parts[1]
             try:
-                from shepherd.flow.db import get_story_opt, ensure_schema, reopen_story
+                from shepherd.flow.db import get_issue_opt, ensure_schema, reopen_story
                 ensure_schema()
-                story = get_story_opt(target_id)
+                story = get_issue_opt(target_id)
                 if story is None:
                     _deliver_out(chat_id, t("commands.story_not_found", id=target_id), kind=KIND_RESPONSE)
                 elif story.status == "archived":
@@ -3999,7 +3999,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             _deliver_out(chat_id, t("commands.archive_no_focus"), kind=KIND_RESPONSE)
         else:
             try:
-                from shepherd.flow.db import get_story_opt, ensure_schema
+                from shepherd.flow.db import get_issue_opt, ensure_schema
                 from shepherd.flow.human_archive import (
                     STATUS_ALREADY,
                     STATUS_BLOCKED,
@@ -4007,7 +4007,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                     archive_as_human,
                 )
                 ensure_schema()
-                story = get_story_opt(target_id)
+                story = get_issue_opt(target_id)
                 if story is None:
                     _deliver_out(chat_id, t("commands.story_not_found", id=target_id), kind=KIND_RESPONSE)
                 else:
@@ -4266,7 +4266,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     if story_id and len(run_flow_matches) <= 1 and not story_confirm:
         phases = flow_db.get_story_phases(story_id)
         if not phases:
-            story = flow_db.get_story(story_id)
+            story = flow_db.get_issue(story_id)
             story_title = story.title if story else "未命名需求"
             flow_instructions_parts.insert(0, (
                 f"【🎯 Flow Selector — Story 尚未绑定流程】\n"

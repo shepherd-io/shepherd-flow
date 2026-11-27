@@ -343,7 +343,7 @@ def _lookup_story_for_conversation(sender: str, conversation_id: str) -> str:
         from shepherd.flow import db as flow_db
         from shepherd.flow import trigger as story_trigger
 
-        story = flow_db.find_story_by_trigger(
+        story = flow_db.find_issue_by_trigger(
             story_trigger.flute_request_dedup_key(sender, conversation_id)
         )
     except Exception as exc:  # noqa: BLE001 - 反查失败 → 不注入（不阻断消息处理）
@@ -382,7 +382,7 @@ async def _flute_request_intake(msg) -> str:
     except Exception as exc:  # noqa: BLE001 - 收账坏掉不得连累本条 request
         logger.warning("GatewayCore: awaiting-closure sweep failed: %s", exc)
     try:
-        result = story_trigger.trigger_story(story_trigger.StoryTrigger(
+        result = story_trigger.trigger_issue(story_trigger.IssueTrigger(
             source_type=story_trigger.SOURCE_FLUTE_REQUEST,
             title=content,
             content=content,
@@ -391,7 +391,7 @@ async def _flute_request_intake(msg) -> str:
             dedup=True,
         ))
     except Exception as exc:  # noqa: BLE001 - 建 Story 失败 → 记日志，消息照常处理
-        logger.warning("GatewayCore: trigger_story failed for flute request: %s", exc)
+        logger.warning("GatewayCore: trigger_issue failed for flute request: %s", exc)
         return ""
 
     if not result.created:

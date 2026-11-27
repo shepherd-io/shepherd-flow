@@ -238,7 +238,7 @@ class TestBindingGateAuthority:
             captured["t"] = t
             return SimpleNamespace(story_id="story-Z")
 
-        monkeypatch.setattr(st, "trigger_story", _fake_trigger)
+        monkeypatch.setattr(st, "trigger_issue", _fake_trigger)
         fn = _extract_function("_ensure_story", {"PROFILE": "agent-a"})
 
         assert fn(INCIDENT, "u1", "c1") == "story-Z"        # flow_name 默认空
@@ -255,7 +255,7 @@ class TestBindingGateAuthority:
             captured["t"] = t
             return SimpleNamespace(story_id="story-Z")
 
-        monkeypatch.setattr(st, "trigger_story", _fake_trigger)
+        monkeypatch.setattr(st, "trigger_issue", _fake_trigger)
         fn = _extract_function("_ensure_story", {"PROFILE": "agent-a"})
 
         fn(POSITIVE, "u1", "c1", flow_name="ops-flow")
@@ -267,7 +267,7 @@ class TestBindingGateAuthority:
 
     def test_binding_layer_obeys_authoritative_decision(self):
         """同一段文本：带「空候选」= 不绑；不给候选（其他触发源）= 照旧机械绑定。"""
-        gated = st.trigger_story(st.StoryTrigger(
+        gated = st.trigger_issue(st.IssueTrigger(
             source_type=st.SOURCE_HUMAN, title=POSITIVE, content=POSITIVE,
             assignee="agent-a", flow="", flow_matcher=lambda _t: [],
             create_phases=False,
@@ -278,7 +278,7 @@ class TestBindingGateAuthority:
 
         # 反证：绑定层自己的扫描器对同一文本**本来会**绑（事故路径照旧存在，
         # 只是现在被调用方的判定挡住）—— 说明修复点在「判定传递」，不是删能力。
-        ungated = st.trigger_story(st.StoryTrigger(
+        ungated = st.trigger_issue(st.IssueTrigger(
             source_type=st.SOURCE_HUMAN, title=POSITIVE, content=POSITIVE,
             assignee="agent-a",
         ))
@@ -287,7 +287,7 @@ class TestBindingGateAuthority:
 
     def test_incident_story_is_not_auto_bound(self):
         """事故原句：走完整绑定链路后，Story 既不绑流程也不建阶段。"""
-        result = st.trigger_story(st.StoryTrigger(
+        result = st.trigger_issue(st.IssueTrigger(
             source_type=st.SOURCE_HUMAN, title=INCIDENT, content=INCIDENT,
             assignee="agent-a", flow="", flow_matcher=lambda _t: [],
             create_phases=False,

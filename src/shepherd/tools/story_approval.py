@@ -26,7 +26,7 @@ import json
 import os
 from typing import Any
 
-from ..flow.db import ensure_schema, get_story_opt
+from ..flow.db import ensure_schema, get_issue_opt
 from ..flow.phase_approval import (
     ACTION_PHASE_GATE,
     PHASE_APPROVAL_TTL_SECONDS,
@@ -93,7 +93,7 @@ async def handler(
     if action == "request":
         if not story_id:
             return _dumps({"error": _t("story.approval_story_required")})
-        story = get_story_opt(story_id)
+        story = get_issue_opt(story_id)
         if story is None:
             return _dumps({"error": _t("story.not_found", story_id=story_id)})
 

@@ -39,7 +39,7 @@ from typing import Any, Callable, Optional
 from ..approval.guard import approval_guard
 from ..flow.db import (
     ensure_schema,
-    get_story_opt,
+    get_issue_opt,
     archive_story,
     reopen_story,
 )
@@ -225,7 +225,7 @@ def _archive_now(
                 unbound = True
             except Exception:
                 pass
-    fresh = get_story_opt(story_id)
+    fresh = get_issue_opt(story_id)
     payload: dict[str, Any] = {
         "status": "archived",
         "story_id": story_id,
@@ -356,7 +356,7 @@ async def handler(story_id: str = "", action: str = "archive") -> str:
             }, ensure_ascii=False)
 
     # ── 验证 Story 存在 · Validate Story exists ──
-    story = get_story_opt(story_id)
+    story = get_issue_opt(story_id)
     if story is None:
         return json.dumps(
             {"error": _locales.t("story.not_found", story_id=story_id)},
@@ -398,7 +398,7 @@ async def handler(story_id: str = "", action: str = "archive") -> str:
             bound = True
         except Exception:
             pass
-    fresh = get_story_opt(story_id)
+    fresh = get_issue_opt(story_id)
     return json.dumps({
         "status": "reopened",
         "story_id": story_id,
