@@ -109,7 +109,7 @@ def _rounds_of_story(story_id: str) -> list[dict]:
 def _story_of_job(job_id: str) -> str:
     rows = ST.list_story_bindings(job_id)
     assert rows, f"任务 {job_id} 没有 Story 绑定"
-    return str(rows[0]["story_id"])
+    return str(rows[0]["issue_id"])
 
 
 def _runner(reply: str = "已按阶段执行完毕"):

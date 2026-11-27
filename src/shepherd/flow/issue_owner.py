@@ -409,7 +409,7 @@ def _record(
         conn = _connect()
         conn.execute(
             "INSERT INTO issue_owner_log "
-            "(story_id, action, actor_host, actor_by, channel, prev_owner, "
+            "(issue_id, action, actor_host, actor_by, channel, prev_owner, "
             " new_owner, trigger, allowed, reason) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -438,7 +438,7 @@ def events(story_id: str = "", limit: int = 50) -> list[dict]:
         conn = _connect()
         if story_id:
             rows = conn.execute(
-                "SELECT * FROM issue_owner_log WHERE story_id = ? "
+                "SELECT * FROM issue_owner_log WHERE issue_id = ? "
                 "ORDER BY id DESC LIMIT ?",
                 (story_id, int(limit)),
             ).fetchall()
@@ -717,18 +717,18 @@ def _awaiting_rows(owner: str = "", story_id: str = "") -> list[dict]:
     """
     params: list[Any] = [ACTION_AWAIT, ACTION_AWAIT, ACTION_DISPATCH, ACTION_EXPIRE]
     sql = (
-        "SELECT a.story_id AS story_id, a.id AS await_id, "
+        "SELECT a.issue_id AS issue_id, a.id AS await_id, "
         "       a.created_at AS await_at, a.new_owner AS queue_owner "
         "FROM issue_owner_log a "
-        "WHERE a.action = ? AND a.story_id <> '' "
+        "WHERE a.action = ? AND a.issue_id <> '' "
         "  AND a.id = (SELECT MAX(x.id) FROM issue_owner_log x "
-        "               WHERE x.story_id = a.story_id AND x.action = ?) "
+        "               WHERE x.issue_id = a.issue_id AND x.action = ?) "
         "  AND NOT EXISTS (SELECT 1 FROM issue_owner_log r "
-        "                   WHERE r.story_id = a.story_id AND r.id > a.id "
+        "                   WHERE r.issue_id = a.issue_id AND r.id > a.id "
         "                     AND ((r.action = ? AND r.allowed = 1) OR r.action = ?)) "
     )
     if story_id:
-        sql += " AND a.story_id = ? "
+        sql += " AND a.issue_id = ? "
         params.append(story_id)
     if owner:
         sql += " AND a.new_owner = ? "
@@ -860,7 +860,7 @@ def expire_awaiting_closure(
     cutoff = (now or datetime.now()) - timedelta(hours=int(hours))
     archived: list[str] = []
     for row in awaiting_closure(owner=who):
-        sid = str(row.get("story_id") or "").strip()
+        sid = str(row.get("issue_id") or "").strip()
         enqueued = _parse_ts(row.get("await_at"))
         if not sid or enqueued is None or enqueued > cutoff:
             continue

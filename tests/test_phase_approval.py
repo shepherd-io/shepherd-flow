@@ -159,7 +159,7 @@ class TestCriterion1PersistAndStateMachine:
         rows = _raw(env, "SELECT * FROM issue_phase_approvals WHERE approval_id = ?",
                     (approval.approval_id,))
         assert len(rows) == 1
-        assert rows[0]["story_id"] == story.story_id
+        assert rows[0]["issue_id"] == story.story_id
         assert rows[0]["phase"] == story.phase2.id
         assert rows[0]["status"] == "pending"
         assert rows[0]["ttl"] == 259200
@@ -563,7 +563,7 @@ class TestCriterion6AClassUnchanged:
         """Story 删除时 B 类审查记录一并清理（不留孤儿）."""
         PA.request_phase_approval(story.story_id, story.phase2.id)
         assert flow_db.delete_story(story.story_id) is True
-        assert _raw(env, "SELECT * FROM issue_phase_approvals WHERE story_id = ?",
+        assert _raw(env, "SELECT * FROM issue_phase_approvals WHERE issue_id = ?",
                     (story.story_id,)) == []
 
 

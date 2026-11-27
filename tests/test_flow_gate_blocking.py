@@ -100,7 +100,7 @@ def _story(
 
 def _phase(env, sid: str, *, status: str = "open") -> None:
     env.conn.execute(
-        "INSERT INTO flow_phases (id, story_id, title, sequence, status) "
+        "INSERT INTO flow_phases (id, issue_id, title, sequence, status) "
         "VALUES (?, ?, 'P', 1, ?)",
         (f"ph-{sid}", sid, status),
     )
@@ -149,7 +149,7 @@ class TestFourPathsRespectTheGate:
         _enforce(env)
         actor = story_owner.Actor(host="agent-a", channel="system")
         assert story_owner.mark_awaiting_closure("s-stale", actor=actor) is True
-        assert [r["story_id"] for r in story_owner.awaiting_closure(owner="agent-a")] == [
+        assert [r["issue_id"] for r in story_owner.awaiting_closure(owner="agent-a")] == [
             "s-stale"
         ]
 
@@ -162,7 +162,7 @@ class TestFourPathsRespectTheGate:
         assert _status(env, "s-stale") == "in_progress"
         rows = env.conn.execute(
             "SELECT action, allowed, reason FROM issue_owner_log "
-            "WHERE story_id='s-stale' AND action='expire'"
+            "WHERE issue_id='s-stale' AND action='expire'"
         ).fetchall()
         assert len(rows) == 1
         assert rows[0]["allowed"] == 0
@@ -196,11 +196,11 @@ class TestFourPathsRespectTheGate:
 
         _story(env, "s-tool", status="done", age_minutes=180)
         env.conn.execute(
-            "INSERT INTO flow_phases (id, story_id, title, sequence, status) "
+            "INSERT INTO flow_phases (id, issue_id, title, sequence, status) "
             "VALUES ('ph-s-tool', 's-tool', 'P', 1, 'done')"
         )
         env.conn.execute(
-            "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status) "
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status) "
             "VALUES ('t-s-tool', 'ph-s-tool', 's-tool', 'T', 1, 'done')"
         )
         env.conn.commit()
@@ -314,7 +314,7 @@ class TestDeleteSemantics:
         assert row["status"] == "deleted"
         # 关联行全部保留（审计要读得回）
         assert env.conn.execute(
-            "SELECT COUNT(*) FROM flow_phases WHERE story_id='s-del'"
+            "SELECT COUNT(*) FROM flow_phases WHERE issue_id='s-del'"
         ).fetchone()[0] == 1
         # 读方口径：等同「不存在」
         assert env.db.get_story_opt("s-del") is None
@@ -333,17 +333,17 @@ class TestDeleteSemantics:
             "SELECT COUNT(*) FROM issues WHERE id='s-hard'"
         ).fetchone()[0] == 0
         assert env.conn.execute(
-            "SELECT COUNT(*) FROM flow_phases WHERE story_id='s-hard'"
+            "SELECT COUNT(*) FROM flow_phases WHERE issue_id='s-hard'"
         ).fetchone()[0] == 0
 
     def test_story_with_delivery_refuses_physical_delete_and_points_to_archive(self, env):
         _story(env, "s-evd")
         env.conn.execute(
-            "INSERT INTO flow_phases (id, story_id, title, sequence, status) "
+            "INSERT INTO flow_phases (id, issue_id, title, sequence, status) "
             "VALUES ('ph-evd', 's-evd', 'P', 1, 'done')"
         )
         env.conn.execute(
-            "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status) "
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status) "
             "VALUES ('t-evd', 'ph-evd', 's-evd', 'T', 1, 'done')"
         )
         env.conn.execute(
@@ -365,11 +365,11 @@ class TestDeleteSemantics:
         project = _project(env, "prj-evd")
         _story(env, "s-evd2", project=project)
         env.conn.execute(
-            "INSERT INTO flow_phases (id, story_id, title, sequence, status) "
+            "INSERT INTO flow_phases (id, issue_id, title, sequence, status) "
             "VALUES ('ph-evd2', 's-evd2', 'P', 1, 'done')"
         )
         env.conn.execute(
-            "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status) "
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status) "
             "VALUES ('t-evd2', 'ph-evd2', 's-evd2', 'T', 1, 'done')"
         )
         env.conn.execute(
@@ -469,12 +469,12 @@ class TestUpdateStoryStatusRespectsTheGate:
         )
         _phase(env, "s-status-ok", status="done")
         env.conn.execute(
-            "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status) "
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status) "
             "VALUES ('t-ok', 'ph-s-status-ok', 's-status-ok', 'T', 1, 'done')"
         )
         env.conn.commit()
         env.conn.execute(
-            "INSERT INTO flow_progress_log (report_id, story_id, task_id, status) "
+            "INSERT INTO flow_progress_log (report_id, issue_id, task_id, status) "
             "VALUES ('r-ok', 's-status-ok', 't-ok', 'done')"
         )
         env.conn.commit()
@@ -485,7 +485,7 @@ class TestUpdateStoryStatusRespectsTheGate:
         assert _status(env, "s-status-ok") == "done"
         # 触发器消费了那只 token ⇒ 没有未消费的残留
         assert env.conn.execute(
-            "SELECT COUNT(*) FROM gate_tokens WHERE story_id='s-status-ok'"
+            "SELECT COUNT(*) FROM gate_tokens WHERE issue_id='s-status-ok'"
             " AND consumed_at_ms IS NULL"
         ).fetchone()[0] == 0
 

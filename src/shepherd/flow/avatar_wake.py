@@ -369,7 +369,7 @@ def wake(
 
     由本函数生成：**现场 id + 号数 + 初始绑定**。调用方只管说清「谁唤醒的 / 为了哪件事」。
 
-    签名对应设计原文 ``wake(waker, 来源, story_id, payload)`` —— ``story_id`` /
+    签名对应设计原文 ``wake(waker, 来源, issue_id, payload)`` —— ``issue_id`` /
     ``payload`` 以**关键字**传入：位置参数会把「唤醒来源」与「脉络」摆在一起，
     这两个东西在多唤醒源场景下最容易写颠倒，而它们的后果完全不同
     （前者只进审计，后者是**初始绑定**）。
@@ -409,7 +409,7 @@ def wake(
         source: 唤醒来源的具体标识（cron 传 job id；委托传任务 id；本字段**只用于审计**，
             它**不参与**现场 id 的生成 —— id 不绑定任何一次具体来源，避免「一个 job 固定一个 id」）
         agent: 本体 agent（profile id）· **号数按本体分配**
-        story_id: 脉络 · Story（初始绑定之一；循环 Story 由多个具现轮流承载）
+        issue_id: 脉络 · Story（初始绑定之一；循环 Story 由多个具现轮流承载）
         payload: 唤醒源提供的**载荷**（job 定义 / story_context / 交接物标记 …）——
             它是一次性具现的**确定输入**（可复现原则 §13）。本模块只留指纹，不改内容。
         scope: ``internal`` | ``flute``（沿用 016 口径）

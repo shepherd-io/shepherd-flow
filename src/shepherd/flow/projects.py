@@ -9,7 +9,7 @@
 本模块只做**数据层**（**不接工具**）· Scope = 3 件事:
   1. 建 / 查 / 改项目；增 / 删路径
   2. 绑定 / 解绑 Story <-> Project
-  3. 按 ``story_id`` 查**有效** Project + **全部路径集合**（含 primary）
+  3. 按 ``issue_id`` 查**有效** Project + **全部路径集合**（含 primary）
 
 三条不变式**落在数据库结构上**（不靠调用方自觉）· Structural invariants:
 
@@ -245,7 +245,7 @@ def _row_to_path(row: sqlite3.Row) -> ProjectPath:
 
 def _row_to_binding(row: sqlite3.Row) -> StoryProjectBinding:
     return StoryProjectBinding(
-        id=row["id"], story_id=row["story_id"], project_id=row["project_id"],
+        id=row["id"], story_id=row["issue_id"], project_id=row["project_id"],
         bound_by=row["bound_by"], reason=row["reason"], source=row["source"],
         created_at=row["created_at"], unbound_at=row["unbound_at"],
         unbound_by=row["unbound_by"],
@@ -619,7 +619,7 @@ def list_bindings(story_id: str) -> list:
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT * FROM legacy_story_project_bindings WHERE story_id = ? ORDER BY id", (sid,)
+            "SELECT * FROM legacy_story_project_bindings WHERE issue_id = ? ORDER BY id", (sid,)
         ).fetchall()
     finally:
         conn.close()

@@ -410,7 +410,7 @@ class TestTreeIsTheAuditSkeleton:
         assert [n["waker"] for n in nodes] == [
             W.WAKER_CRON, W.WAKER_DELEGATION, W.WAKER_DELEGATION,
         ]
-        assert nodes[1]["source"] == "src-1" and nodes[1]["story_id"] == "st-1"
+        assert nodes[1]["source"] == "src-1" and nodes[1]["issue_id"] == "st-1"
 
     def test_wake_chain_answers_who_authorized_this(self, env):
         """设计原文的用法：「这次执行是**谁授意的**」→ 顺着唤醒源往上走."""

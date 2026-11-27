@@ -170,7 +170,7 @@ class World:
     ) -> str:
         target = conn or self._conn
         target.execute(
-            "INSERT INTO flow_phases (id, story_id, title, sequence, status)"
+            "INSERT INTO flow_phases (id, issue_id, title, sequence, status)"
             " VALUES (?, ?, ?, ?, ?)",
             (phase_id, story_id, title or f"phase-{phase_id}", sequence, status),
         )
@@ -191,7 +191,7 @@ class World:
     ) -> str:
         target = conn or self._conn
         target.execute(
-            "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status, assignee)"
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status, assignee)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (task_id, phase_id, story_id, title or f"task-{task_id}", sequence, status, assignee),
         )
@@ -229,7 +229,7 @@ class World:
     def add_flow_binding(self, story_id: str, flow: str, *, conn: sqlite3.Connection | None = None) -> None:
         target = conn or self._conn
         target.execute(
-            "INSERT INTO issue_flow_bindings (story_id, flow, bound_by, reason, source)"
+            "INSERT INTO issue_flow_bindings (issue_id, flow, bound_by, reason, source)"
             " VALUES (?, ?, 'test', '', 'test')",
             (story_id, flow),
         )

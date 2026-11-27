@@ -139,8 +139,8 @@ def _flute_uid_for(identity_db: str, kernel_uid: str) -> str:
 
 def _task_row(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT t.id, t.assignee, t.story_id, s.owner AS story_owner FROM flow_tasks t"
-        " LEFT JOIN issues s ON s.id = t.story_id WHERE t.id=?",
+        "SELECT t.id, t.assignee, t.issue_id, s.owner AS story_owner FROM flow_tasks t"
+        " LEFT JOIN issues s ON s.id = t.issue_id WHERE t.id=?",
         (task_id,),
     ).fetchone()
 

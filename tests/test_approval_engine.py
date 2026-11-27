@@ -252,7 +252,7 @@ class TestMigration:
             """
             CREATE TABLE issue_approvals (
                 approval_id   TEXT PRIMARY KEY,
-                story_id      TEXT NOT NULL,
+                issue_id      TEXT NOT NULL,
                 action        TEXT NOT NULL DEFAULT 'delete',
                 chat_id       TEXT NOT NULL DEFAULT '',
                 agent_profile TEXT NOT NULL DEFAULT '',
@@ -262,11 +262,11 @@ class TestMigration:
             """
         )
         conn.execute(
-            "INSERT INTO issue_approvals (approval_id, story_id, action, chat_id, agent_profile, status) "
+            "INSERT INTO issue_approvals (approval_id, issue_id, action, chat_id, agent_profile, status) "
             "VALUES ('apv-legacy-1', 'story-001', 'delete', 'oc_1', 'muyangren', 'pending')"
         )
         conn.execute(
-            "INSERT INTO issue_approvals (approval_id, story_id, action, chat_id, agent_profile, status) "
+            "INSERT INTO issue_approvals (approval_id, issue_id, action, chat_id, agent_profile, status) "
             "VALUES ('apv-legacy-2', 'story-002', 'delete', 'oc_2', '', 'approved')"
         )
         conn.commit()

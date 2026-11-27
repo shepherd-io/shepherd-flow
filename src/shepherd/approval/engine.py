@@ -462,7 +462,7 @@ def migrate_story_approvals(db_path: str | None = None) -> int:
                 "VALUES (?, 'story.delete', ?, 'P0', ?, ?, ?, ?)",
                 (
                     r["approval_id"],
-                    f"Story {r['story_id']}",
+                    f"Story {r['issue_id']}",
                     requester,
                     r["chat_id"] or "",
                     r["status"] or "pending",

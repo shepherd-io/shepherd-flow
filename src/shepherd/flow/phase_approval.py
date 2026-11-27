@@ -190,7 +190,7 @@ def _row_to_approval(row: sqlite3.Row) -> PhaseApproval:
 
     return PhaseApproval(
         approval_id=row["approval_id"],
-        story_id=row["story_id"],
+        story_id=row["issue_id"],
         phase=col("phase"),
         action=col("action", ACTION_PHASE_GATE),
         requested_by=col("requested_by"),
@@ -230,11 +230,11 @@ def request_phase_approval(
       3. 写共享记忆信号给应决策方（传递）
       4. **返回**（本轮结束、释放会话 —— 这里没有 ``event.wait``，挂起 = 一条记录）
 
-    幂等 · Idempotent: 同一 (story_id, phase, action) 已有 pending → 直接返回原记录
+    幂等 · Idempotent: 同一 (issue_id, phase, action) 已有 pending → 直接返回原记录
     （沿用 ``cron_tool`` 的 ``has_pending`` 先查后动思路，不重复申请）。
 
     Args:
-        story_id: Story ID（任务的身份在脉络上）
+        issue_id: Story ID（任务的身份在脉络上）
         phase: Phase ID 或阶段标题
         action: 动作类型（默认 ``phase.gate`` 阶段放行）
         requested_by: 发起方（会话 / 分身标识，如 ``agent:muyangren``）
@@ -272,7 +272,7 @@ def request_phase_approval(
     try:
         conn.execute(
             "INSERT INTO issue_phase_approvals "
-            "(approval_id, story_id, phase, action, requested_by, requested_at, status, "
+            "(approval_id, issue_id, phase, action, requested_by, requested_at, status, "
             " ttl, payload, target_agent, resume_agent) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -317,7 +317,7 @@ def _find_pending(story_id: str, phase: str, action: str) -> PhaseApproval | Non
     try:
         row = conn.execute(
             "SELECT * FROM issue_phase_approvals "
-            "WHERE story_id = ? AND phase = ? AND action = ? AND status = 'pending' "
+            "WHERE issue_id = ? AND phase = ? AND action = ? AND status = 'pending' "
             "ORDER BY requested_at LIMIT 1",
             (story_id, (phase or "").strip(), action),
         ).fetchone()
@@ -335,7 +335,7 @@ def _mark_phase_awaiting_approval(story_id: str, phase: str) -> None:
     try:
         conn.execute(
             "UPDATE flow_phases SET status = ? "
-            "WHERE story_id = ? AND (id = ? OR title = ?) AND status != 'done'",
+            "WHERE issue_id = ? AND (id = ? OR title = ?) AND status != 'done'",
             (PHASE_STATUS_AWAITING, story_id, phase, phase),
         )
         conn.commit()
@@ -354,7 +354,7 @@ def _release_phase(story_id: str, phase: str) -> None:
     try:
         conn.execute(
             "UPDATE flow_phases SET status = 'in_progress' "
-            "WHERE story_id = ? AND (id = ? OR title = ?) AND status = ?",
+            "WHERE issue_id = ? AND (id = ? OR title = ?) AND status = ?",
             (story_id, phase, phase, PHASE_STATUS_AWAITING),
         )
         conn.commit()
@@ -454,7 +454,7 @@ def expire_stale_approvals() -> list[str]:
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT approval_id, story_id, phase FROM issue_phase_approvals "
+            "SELECT approval_id, issue_id, phase FROM issue_phase_approvals "
             "WHERE status = 'pending' "
             "AND datetime(requested_at, '+' || ttl || ' seconds') <= datetime('now','localtime')"
         ).fetchall()
@@ -471,8 +471,8 @@ def expire_stale_approvals() -> list[str]:
         conn.close()
 
     for r in rows:
-        _release_phase(r["story_id"], r["phase"])
-        logger.info("Class-B approval expired: %s (story=%s)", r["approval_id"], r["story_id"])
+        _release_phase(r["issue_id"], r["phase"])
+        logger.info("Class-B approval expired: %s (story=%s)", r["approval_id"], r["issue_id"])
     return expired_ids
 
 
@@ -577,7 +577,7 @@ def list_phase_approvals(
     clauses: list[str] = []
     params: list[Any] = []
     if story_id:
-        clauses.append("story_id = ?")
+        clauses.append("issue_id = ?")
         params.append(story_id)
     if status:
         clauses.append("status = ?")

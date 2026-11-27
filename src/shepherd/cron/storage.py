@@ -199,7 +199,7 @@ _CRON_STORY_BINDINGS_DDL = """
 CREATE TABLE IF NOT EXISTS cron_story_bindings (
     job_id       TEXT NOT NULL,
     binding_key  TEXT NOT NULL,
-    story_id     TEXT NOT NULL,
+    issue_id     TEXT NOT NULL,
     mode         TEXT NOT NULL,
     window_key   TEXT,
     created_at   TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -240,7 +240,7 @@ _CRON_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_cja_job ON cron_job_audit(job_id)",
     "CREATE INDEX IF NOT EXISTS idx_cwi_owner ON cron_wake_inbox(owner, consumed_at)",
     "CREATE INDEX IF NOT EXISTS idx_cwi_job ON cron_wake_inbox(job_id)",
-    "CREATE INDEX IF NOT EXISTS idx_csb_story ON cron_story_bindings(story_id)",
+    "CREATE INDEX IF NOT EXISTS idx_csb_story ON cron_story_bindings(issue_id)",
 )
 
 
@@ -358,10 +358,10 @@ def put_story_binding(
     with _tx() as conn:
         conn.execute(
             """INSERT INTO cron_story_bindings
-               (job_id, binding_key, story_id, mode, window_key, created_at, last_used_at)
+               (job_id, binding_key, issue_id, mode, window_key, created_at, last_used_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(job_id, binding_key) DO UPDATE SET
-                   story_id = excluded.story_id,
+                   issue_id = excluded.issue_id,
                    mode = excluded.mode,
                    window_key = excluded.window_key,
                    last_used_at = excluded.last_used_at""",

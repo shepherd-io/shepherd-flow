@@ -52,17 +52,17 @@ def _story_task(conn, *, assignee: str = "", with_binding: bool = True) -> str:
         " '', '', datetime('now'), datetime('now'), 0, '')"
     )
     conn.execute(
-        "INSERT INTO flow_phases (id, story_id, title, sequence, status) "
+        "INSERT INTO flow_phases (id, issue_id, title, sequence, status) "
         "VALUES ('ph-1', 'story-1', 'P', 1, 'open')"
     )
     conn.execute(
-        "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status, assignee,"
+        "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status, assignee,"
         " revision) VALUES ('task-1', 'ph-1', 'story-1', 'T', 1, 'open', ?, 0)",
         (assignee,),
     )
     if with_binding:
         conn.execute(
-            "INSERT INTO legacy_story_project_bindings (story_id, project_id, bound_by, reason,"
+            "INSERT INTO legacy_story_project_bindings (issue_id, project_id, bound_by, reason,"
             " source, created_at) VALUES ('story-1', ?, 'tester', '', 'test', datetime('now'))",
             (PRJ,),
         )

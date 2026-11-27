@@ -376,7 +376,7 @@ def _row_to_avatar(row: sqlite3.Row) -> AvatarIncarnation:
         agent=row["agent"],
         number=int(row["number"]),
         record_id=int(col("id", 0) or 0),
-        story_id=col("story_id"),
+        story_id=col("issue_id"),
         session_id=col("session_id"),
         scope=col("scope", SCOPE_INTERNAL) or SCOPE_INTERNAL,
         flute_conv_id=col("flute_conv_id"),
@@ -467,7 +467,7 @@ def allocate(
             number = int(row["mx"]) + 1
             cur = conn.execute(
                 "INSERT INTO avatar_incarnations "
-                "(agent, number, story_id, session_id, scope, flute_conv_id, state, started_at) "
+                "(agent, number, issue_id, session_id, scope, flute_conv_id, state, started_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (agent, number, story_id, session_id, scope, flute_conv_id,
                  STATE_ACTIVE, started),

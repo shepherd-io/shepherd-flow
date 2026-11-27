@@ -457,7 +457,7 @@ class TestCronRunEndToEnd:
         rows = _rows(env.flow)
         assert [int(r["number"]) for r in rows] == [1, 2]
         assert [r["session_id"] for r in rows] == scene_ids
-        assert [r["story_id"] for r in rows] == ["", ""]
+        assert [r["issue_id"] for r in rows] == ["", ""]
 
         # 交付即收尾：跑完额度**不残留**（只唤醒不交付 = 永久泄漏）
         assert all(r["ended_at"] for r in rows)
@@ -473,7 +473,7 @@ class TestCronRunEndToEnd:
         await self._run(monkeypatch, seen, job=job)
 
         rows = _rows(env.flow)
-        assert [r["story_id"] for r in rows] == ["st-9"]
+        assert [r["issue_id"] for r in rows] == ["st-9"]
 
     async def test_payload_fingerprint_is_stable_across_runs(self, env, monkeypatch):
         """载荷（**确定输入**）的指纹两次一致 —— 「可复现」因此可事后核对."""

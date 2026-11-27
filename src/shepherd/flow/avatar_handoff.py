@@ -358,7 +358,7 @@ def record_handoff(
         try:
             cur = conn.execute(
                 """INSERT INTO avatar_handoff
-                   (owner, by, scene_id, number, waker, source, story_id,
+                   (owner, by, scene_id, number, waker, source, issue_id,
                     conversation_id, message_id, channel, outcome, failed,
                     did, result, todo, needs_archive, bugs, summary, metadata)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -733,7 +733,7 @@ def list_handoffs(
         clauses.append("owner = ?")
         params.append(owner)
     if story_id:
-        clauses.append("story_id = ?")
+        clauses.append("issue_id = ?")
         params.append(story_id)
     if not include_consumed:
         clauses.append("consumed_at IS NULL")
@@ -845,7 +845,7 @@ def continuation_target(
 
     裁定（卡片 ③「本体按锚点接续」）—— 按锚点精确度回落，**绝不接错话题**：
 
-      ① ``story_id``        ⇒ 回到该脉络（Story）继续推 —— 接续（续推 / 落卡）
+      ① ``issue_id``        ⇒ 回到该脉络（Story）继续推 —— 接续（续推 / 落卡）
       ② ``conversation_id`` ⇒ 回到原跨体系会话（笛子）—— 接续
       ③ 都没有              ⇒ 落**本 profile 的人类 home channel** —— 汇报
          （与 ``docs/design/gateway.md §8.2`` 同一去向：人类必须看得到，不原地跳过）

@@ -72,7 +72,7 @@ def _story(env, sid: str = "s1", *, status: str = "in_progress") -> None:
 
 def _phase(env, sid: str, pid: str = "p1", *, status: str = "open") -> None:
     env.conn.execute(
-        "INSERT INTO flow_phases (id, story_id, title, sequence, status) VALUES (?,?,?,1,?)",
+        "INSERT INTO flow_phases (id, issue_id, title, sequence, status) VALUES (?,?,?,1,?)",
         (pid, sid, f"phase-{pid}", status),
     )
     env.conn.commit()
@@ -80,7 +80,7 @@ def _phase(env, sid: str, pid: str = "p1", *, status: str = "open") -> None:
 
 def _task(env, sid: str, tid: str = "t1", *, status: str = "open") -> None:
     env.conn.execute(
-        "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status) "
+        "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status) "
         "VALUES (?,?,?,?,1,?)",
         (tid, "p1", sid, f"task-{tid}", status),
     )
@@ -89,7 +89,7 @@ def _task(env, sid: str, tid: str = "t1", *, status: str = "open") -> None:
 
 def _log(env, sid: str, tid: str, rid: str = "r1") -> None:
     env.conn.execute(
-        "INSERT INTO flow_progress_log (report_id, story_id, task_id, status) "
+        "INSERT INTO flow_progress_log (report_id, issue_id, task_id, status) "
         "VALUES (?,?,?,'done')",
         (rid, sid, tid),
     )

@@ -182,7 +182,7 @@ def set_advance_callbacks(send_notify_fn) -> None:
     （不依赖 agent 自觉，参考 run_feishu._notify_story_auto_created 模式）。
 
     Args:
-        send_notify_fn: Callable[[str, str, dict], None] — (story_id, kind, data)。
+        send_notify_fn: Callable[[str, str, dict], None] — (issue_id, kind, data)。
     """
     global _send_notify_fn
     _send_notify_fn = send_notify_fn

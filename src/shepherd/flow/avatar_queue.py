@@ -263,7 +263,7 @@ def _row_to_entry(row: sqlite3.Row) -> QueuedAvatar:
         agent=col("agent"),
         kind=col("kind", _avatar.QUEUE_KIND_ACQUIRE) or _avatar.QUEUE_KIND_ACQUIRE,
         number=int(col("number", 0) or 0),
-        story_id=col("story_id"),
+        story_id=col("issue_id"),
         session_id=col("session_id"),
         scope=col("scope", _avatar.SCOPE_INTERNAL) or _avatar.SCOPE_INTERNAL,
         flute_conv_id=col("flute_conv_id"),
@@ -329,7 +329,7 @@ def enqueue(
     try:
         cur = conn.execute(
             "INSERT INTO avatar_queue "
-            "(kind, agent, number, story_id, session_id, scope, flute_conv_id, "
+            "(kind, agent, number, issue_id, session_id, scope, flute_conv_id, "
             " deferred_reason, state, requested_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (

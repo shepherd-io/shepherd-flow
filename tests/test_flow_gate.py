@@ -97,7 +97,7 @@ def _story(env, sid: str = "s1", *, status: str = "in_progress") -> None:
 
 def _phase(env, sid: str, pid: str = "p1", *, status: str = "open", seq: int = 1) -> None:
     env.conn.execute(
-        "INSERT INTO flow_phases (id, story_id, title, sequence, status) VALUES (?,?,?,?,?)",
+        "INSERT INTO flow_phases (id, issue_id, title, sequence, status) VALUES (?,?,?,?,?)",
         (pid, sid, f"phase-{pid}", seq, status),
     )
     env.conn.commit()
@@ -105,7 +105,7 @@ def _phase(env, sid: str, pid: str = "p1", *, status: str = "open", seq: int = 1
 
 def _task(env, sid: str, tid: str = "t1", *, phase: str = "p1", status: str = "open") -> None:
     env.conn.execute(
-        "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, status) "
+        "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status) "
         "VALUES (?,?,?,?,1,?)",
         (tid, phase, sid, f"task-{tid}", status),
     )
@@ -114,7 +114,7 @@ def _task(env, sid: str, tid: str = "t1", *, phase: str = "p1", status: str = "o
 
 def _log(env, sid: str, tid: str, rid: str = "r1") -> None:
     env.conn.execute(
-        "INSERT INTO flow_progress_log (report_id, story_id, task_id, status) VALUES (?,?,?,'done')",
+        "INSERT INTO flow_progress_log (report_id, issue_id, task_id, status) VALUES (?,?,?,'done')",
         (rid, sid, tid),
     )
     env.conn.commit()
@@ -342,15 +342,15 @@ class TestBlockers:
         _delivery(env, "s1", "t-ok", "d-ok", state="accepted", verified=True)
         # 未关闭缺陷
         env.conn.execute(
-            "INSERT INTO flow_bugs (id, story_id, title, status) VALUES ('b1','s1','bug','open')"
+            "INSERT INTO flow_bugs (id, issue_id, title, status) VALUES ('b1','s1','bug','open')"
         )
         # 两类待决策审批
         env.conn.execute(
-            "INSERT INTO issue_approvals (approval_id, story_id, status) "
+            "INSERT INTO issue_approvals (approval_id, issue_id, status) "
             "VALUES ('sa1','s1','pending')"
         )
         env.conn.execute(
-            "INSERT INTO issue_phase_approvals (approval_id, story_id, phase, status) "
+            "INSERT INTO issue_phase_approvals (approval_id, issue_id, phase, status) "
             "VALUES ('spa1','s1','p1','pending')"
         )
         # 自验：验收人与交付人同 uid
@@ -395,7 +395,7 @@ class TestBlockers:
         _task(env, "s1", status="done")
         _log(env, "s1", "t1")
         env.conn.execute(
-            "INSERT INTO flow_bugs (id, story_id, title, status) VALUES ('b1','s1','bug','closed')"
+            "INSERT INTO flow_bugs (id, issue_id, title, status) VALUES ('b1','s1','bug','closed')"
         )
         env.conn.commit()
         _enforce(env)
@@ -561,10 +561,10 @@ class TestDegrade:
             "INSERT INTO issues (id, title, status) VALUES ('s1','t','in_progress')"
         )
         legacy_env.conn.execute(
-            "INSERT INTO flow_phases (id, story_id, title, sequence, status) VALUES ('p1','s1','阶段',1,'done')"
+            "INSERT INTO flow_phases (id, issue_id, title, sequence, status) VALUES ('p1','s1','阶段',1,'done')"
         )
         legacy_env.conn.execute(
-            "INSERT INTO flow_tasks (id, phase_id, story_id, title, status) VALUES ('t1','p1','s1','任务','done')"
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, status) VALUES ('t1','p1','s1','任务','done')"
         )
         legacy_env.conn.commit()
         assert legacy_env.db.check_story_complete("s1") == (

@@ -324,7 +324,7 @@ class TestUnifiedStoryTrigger:
         conn = flow_env._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM issue_triggers WHERE story_id = ?", (result.story_id,)
+                "SELECT * FROM issue_triggers WHERE issue_id = ?", (result.story_id,)
             ).fetchall()
         finally:
             conn.close()

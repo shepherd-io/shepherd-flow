@@ -751,6 +751,15 @@ class SessionManager:
                     ended_at        TEXT
                 )"""
             )
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(story_session_bindings)")
+            }
+            if "story_id" in cols and "issue_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE story_session_bindings "
+                    "RENAME COLUMN story_id TO issue_id"
+                )
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS messages (
                     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -785,7 +794,7 @@ class SessionManager:
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS story_session_bindings (
                     id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                    story_id        TEXT NOT NULL,
+                    issue_id        TEXT NOT NULL,
                     session_id      TEXT NOT NULL,
                     profile_id      TEXT DEFAULT '',
                     user_id         TEXT DEFAULT '',
@@ -794,11 +803,11 @@ class SessionManager:
                     flute_conv_id   TEXT DEFAULT '',
                     bound_at        TEXT DEFAULT (datetime('now', 'localtime')),
                     unbound_at      TEXT,
-                    UNIQUE(story_id, session_id, scope)
+                    UNIQUE(issue_id, session_id, scope)
                 )"""
             )
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_sb_story ON story_session_bindings(story_id, unbound_at)"
+                "CREATE INDEX IF NOT EXISTS idx_sb_story ON story_session_bindings(issue_id, unbound_at)"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sb_session ON story_session_bindings(session_id)"
@@ -1603,7 +1612,7 @@ class SessionManager:
         with self._db_connect() as conn:
             cur = conn.execute(
                 """INSERT OR IGNORE INTO story_session_bindings
-                   (story_id, session_id, profile_id, user_id, chat_id, scope, flute_conv_id)
+                   (issue_id, session_id, profile_id, user_id, chat_id, scope, flute_conv_id)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (story_id, session_id, profile_id, user_id, chat_id, scope, flute_conv_id),
             )
@@ -1616,7 +1625,7 @@ class SessionManager:
                        SET unbound_at = NULL,
                            bound_at = datetime('now','localtime'),
                            profile_id = ?, user_id = ?, chat_id = ?, flute_conv_id = ?
-                       WHERE story_id = ? AND session_id = ? AND scope = ?
+                       WHERE issue_id = ? AND session_id = ? AND scope = ?
                          AND unbound_at IS NOT NULL""",
                     (profile_id, user_id, chat_id, flute_conv_id,
                      story_id, session_id, scope),
@@ -1640,7 +1649,7 @@ class SessionManager:
                 cur = conn.execute(
                     """UPDATE story_session_bindings
                        SET unbound_at = datetime('now','localtime')
-                       WHERE chat_id = ? AND user_id = ? AND story_id = ?
+                       WHERE chat_id = ? AND user_id = ? AND issue_id = ?
                          AND scope = ? AND unbound_at IS NULL""",
                     (chat_id, user_id, story_id, scope),
                 )
@@ -1660,7 +1669,7 @@ class SessionManager:
             return []
         with self._db_connect() as conn:
             rows = conn.execute(
-                """SELECT story_id, profile_id, user_id, chat_id, scope, flute_conv_id
+                """SELECT issue_id AS story_id, profile_id, user_id, chat_id, scope, flute_conv_id
                    FROM story_session_bindings
                    WHERE scope = ? AND unbound_at IS NULL
                    ORDER BY bound_at ASC""",
@@ -1674,14 +1683,14 @@ class SessionManager:
             return []
         with self._db_connect() as conn:
             rows = conn.execute(
-                """SELECT b.story_id, b.session_id, b.profile_id, b.user_id,
+                """SELECT b.issue_id AS story_id, b.session_id, b.profile_id, b.user_id,
                           b.chat_id, b.scope, b.flute_conv_id,
                           b.bound_at, b.unbound_at,
                           s.created_at AS session_created_at,
                           s.message_count AS session_message_count
                    FROM story_session_bindings b
                    LEFT JOIN sessions s ON s.id = b.session_id
-                   WHERE b.story_id = ?
+                   WHERE b.issue_id = ?
                    ORDER BY b.bound_at ASC""",
                 (story_id,),
             ).fetchall()
@@ -1696,19 +1705,19 @@ class SessionManager:
         with self._db_connect() as conn:
             if include_unbound:
                 rows = conn.execute(
-                    """SELECT story_id, session_id, profile_id, user_id, chat_id,
+                    """SELECT issue_id, session_id, profile_id, user_id, chat_id,
                               scope, flute_conv_id, bound_at, unbound_at
                        FROM story_session_bindings
-                       WHERE story_id = ?
+                       WHERE issue_id = ?
                        ORDER BY bound_at ASC""",
                     (story_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """SELECT story_id, session_id, profile_id, user_id, chat_id,
+                    """SELECT issue_id, session_id, profile_id, user_id, chat_id,
                               scope, flute_conv_id, bound_at, unbound_at
                        FROM story_session_bindings
-                       WHERE story_id = ? AND unbound_at IS NULL
+                       WHERE issue_id = ? AND unbound_at IS NULL
                        ORDER BY bound_at ASC""",
                     (story_id,),
                 ).fetchall()
@@ -1720,7 +1729,7 @@ class SessionManager:
             return []
         with self._db_connect() as conn:
             rows = conn.execute(
-                """SELECT story_id, scope, flute_conv_id, bound_at, unbound_at
+                """SELECT issue_id AS story_id, scope, flute_conv_id, bound_at, unbound_at
                    FROM story_session_bindings
                    WHERE session_id = ?
                    ORDER BY bound_at ASC""",

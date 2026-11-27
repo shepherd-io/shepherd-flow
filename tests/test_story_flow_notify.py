@@ -191,7 +191,7 @@ class TestCompleteNotify:
         # 所有 Phase 标记 done（check_story_complete 要求）
         conn = flow_env.conn()
         conn.execute(
-            "UPDATE flow_phases SET status = 'done' WHERE story_id = ?",
+            "UPDATE flow_phases SET status = 'done' WHERE issue_id = ?",
             ("story-notify-0001",),
         )
         conn.commit()

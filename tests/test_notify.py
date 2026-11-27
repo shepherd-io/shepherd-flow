@@ -62,7 +62,7 @@ def _flow_db(path, events):
             on_behalf TEXT, action TEXT, resource_type TEXT, resource_id TEXT, project_id TEXT,
             before_rev INTEGER, after_rev INTEGER, fence INTEGER, request_id TEXT,
             idempotency_key TEXT, payload_json TEXT);
-        CREATE TABLE flow_tasks (id TEXT PRIMARY KEY, assignee TEXT, story_id TEXT);
+        CREATE TABLE flow_tasks (id TEXT PRIMARY KEY, assignee TEXT, issue_id TEXT);
         CREATE TABLE issues (id TEXT PRIMARY KEY, owner TEXT);
         """
     )

@@ -37,7 +37,7 @@ PROJECT = "prj-snapshot"
 _LEGACY_BINDINGS_DDL = """
 CREATE TABLE issue_flow_bindings (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    story_id    TEXT NOT NULL,
+    issue_id    TEXT NOT NULL,
     flow        TEXT NOT NULL,
     bound_by    TEXT NOT NULL DEFAULT '',
     reason      TEXT NOT NULL DEFAULT '',
@@ -238,7 +238,7 @@ def test_pre_031_database_without_snapshot_columns_does_not_raise(world: World) 
         "DROP TABLE issue_flow_bindings;" + _LEGACY_BINDINGS_DDL
     )
     world._conn.execute(
-        "INSERT INTO issue_flow_bindings (story_id, flow, bound_by, reason, source)"
+        "INSERT INTO issue_flow_bindings (issue_id, flow, bound_by, reason, source)"
         " VALUES ('story-pre031', 'coding-flow', 'test', '', 'test')"
     )
     world._conn.commit()
@@ -261,7 +261,7 @@ def test_ensure_schema_migrates_pre_031_rows_without_touching_them(tmp_path, mon
     )
     for story_id, flow in (("story-1", "coding-flow"), ("story-1", "ops-flow")):
         conn.execute(
-            "INSERT INTO issue_flow_bindings (story_id, flow, bound_by, reason, source)"
+            "INSERT INTO issue_flow_bindings (issue_id, flow, bound_by, reason, source)"
             " VALUES (?, ?, 'framework', '唯一命中，机械绑定', 'auto')",
             (story_id, flow),
         )

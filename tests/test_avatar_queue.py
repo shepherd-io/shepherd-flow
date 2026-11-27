@@ -157,7 +157,7 @@ class TestCriterion1DurableQueue:
         rows = _raw(env.flow, "SELECT * FROM avatar_queue WHERE id = ?", (entry.id,))
         assert len(rows) == 1
         assert rows[0]["state"] == AQ.QUEUE_WAITING
-        assert rows[0]["story_id"] == "story-1"
+        assert rows[0]["issue_id"] == "story-1"
         assert rows[0]["deferred_reason"] == AV.DEFER_ACTIVE_PER_AGENT
 
     def test_queue_survives_process_restart(self, env):

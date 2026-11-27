@@ -465,7 +465,7 @@ CREATE TABLE IF NOT EXISTS {WAKE_TREE_TABLE} (
     waker           TEXT NOT NULL DEFAULT '',   -- 唤醒源（cron|delegation|thread|flute）
     agent           TEXT NOT NULL DEFAULT '',   -- 本体（号数按本体分配）
     source          TEXT NOT NULL DEFAULT '',   -- 唤醒来源的具体标识（job id / 任务 id）
-    story_id        TEXT NOT NULL DEFAULT '',   -- 脉络 · Story
+    issue_id        TEXT NOT NULL DEFAULT '',   -- 脉络 · Story
     parent_scene_id TEXT NOT NULL DEFAULT '',   -- 唤醒它的具现（'' = 树根）
     root_scene_id   TEXT NOT NULL DEFAULT '',   -- 树锚（= scene_id 当自己是根）
     depth           INTEGER NOT NULL DEFAULT 1, -- 从树根算起：树根 = 1
@@ -486,7 +486,7 @@ CREATE TABLE IF NOT EXISTS {WAKE_REFUSAL_TABLE} (
     waker           TEXT NOT NULL DEFAULT '',
     agent           TEXT NOT NULL DEFAULT '',
     source          TEXT NOT NULL DEFAULT '',
-    story_id        TEXT NOT NULL DEFAULT '',
+    issue_id        TEXT NOT NULL DEFAULT '',
     parent_scene_id TEXT NOT NULL DEFAULT '',   -- 越界发生的位置（父具现）
     root_scene_id   TEXT NOT NULL DEFAULT '',
     depth           INTEGER NOT NULL DEFAULT 0, -- 本次唤醒**本会**处在的层
@@ -558,7 +558,7 @@ def _row_node(row: sqlite3.Row) -> WakeTreePosition:
         waker=row["waker"] or "",
         agent=row["agent"] or "",
         source=row["source"] or "",
-        story_id=row["story_id"] or "",
+        story_id=row["issue_id"] or "",
         parent_scene_id=row["parent_scene_id"] or "",
         root_scene_id=row["root_scene_id"] or "",
         depth=int(row["depth"] or 1),
@@ -736,7 +736,7 @@ def _record_refusal(refusal: WakeRefusal) -> bool:
             conn.execute(
                 f"INSERT INTO {WAKE_REFUSAL_TABLE} "
                 "(reason, dimension, limit_value, observed, waker, agent, source, "
-                " story_id, parent_scene_id, root_scene_id, depth, refused_at) "
+                " issue_id, parent_scene_id, root_scene_id, depth, refused_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     refusal.reason, refusal.dimension, int(refusal.limit),
@@ -803,7 +803,7 @@ def record_position(
         try:
             conn.execute(
                 f"INSERT INTO {WAKE_TREE_TABLE} "
-                "(scene_id, waker, agent, source, story_id, parent_scene_id, "
+                "(scene_id, waker, agent, source, issue_id, parent_scene_id, "
                 " root_scene_id, depth, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -933,7 +933,7 @@ def list_refusals(*, agent: str = "", limit: int = 100) -> list[WakeRefusal]:
             waker=r["waker"] or "",
             agent=r["agent"] or "",
             source=r["source"] or "",
-            story_id=r["story_id"] or "",
+            story_id=r["issue_id"] or "",
             parent_scene_id=r["parent_scene_id"] or "",
             root_scene_id=r["root_scene_id"] or "",
             depth=int(r["depth"] or 0),

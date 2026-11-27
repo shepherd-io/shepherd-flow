@@ -682,7 +682,7 @@ def dispatch(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
-            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             subject = _verify(
                 credential, conn, now_ms=now, project_id=project, action="task:dispatch"
             )
@@ -858,7 +858,7 @@ def reassign(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
-            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             subject = _verify(
                 credential, conn, now_ms=now, project_id=project, action="task:reassign"
             )
@@ -1047,7 +1047,7 @@ def decline(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
-            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             # 只判身份与账号两级（action 留空 = 不判项目角色）：
             # 「是不是项目成员」不能代替「是不是被派人」，反之亦然。
             subject = _verify(credential, conn, now_ms=now)
@@ -1165,7 +1165,7 @@ def claim(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
-            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             # 第 3 级（项目角色）在这里判；第 4 级「任务职责」**不**交给 subjects ——
             # 领取的职责判定与冲突判定必须分清：并发输家要先看到 already_claimed（409），
             # 而不是「assignee 是别人」（403，会让客户端以为该换账号）。
@@ -1368,7 +1368,7 @@ def start_run(
             task_s = str(claim_row["task_id"] or "")
             task = _read_task(conn, task_s)
             project = subjects.project_of_story(
-                conn, str(task["story_id"] or "") if task is not None else ""
+                conn, str(task["issue_id"] or "") if task is not None else ""
             )
             subject = _verify(
                 credential, conn, now_ms=now, project_id=project, action="task:claim"
@@ -1593,7 +1593,7 @@ def _project_of_run(conn: sqlite3.Connection, run: sqlite3.Row) -> str:
     """run → task → story → project（run 行不存 project，不复制这份事实）。"""
     task = _read_task(conn, str(run["task_id"] or ""))
     return subjects.project_of_story(
-        conn, str(task["story_id"] or "") if task is not None else ""
+        conn, str(task["issue_id"] or "") if task is not None else ""
     )
 
 
@@ -2214,7 +2214,7 @@ def submit_delivery(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
-            project = subjects.project_of_story(conn, str(task["story_id"] or ""))
+            project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             # 只判第 3 级：第 4 级（谁该写这条任务）在下面按**冲突优先**的顺序判 ——
             # 旧 fence 必须先拿到 409 stale_fence（设计 §7.4「过期不可补交」），
             # 否则退化成 403 会让客户端以为换个账号就行。
@@ -2602,7 +2602,7 @@ def _delivery_context(
     if delivery is None:
         return None, None, ""
     task = _read_task(conn, str(delivery["task_id"] or ""))
-    story_s = str(task["story_id"] or "") if task is not None else ""
+    story_s = str(task["issue_id"] or "") if task is not None else ""
     return delivery, task, subjects.project_of_story(conn, story_s)
 
 
@@ -3523,7 +3523,7 @@ def release_claim(
             task_s = str(row["task_id"] or "")
             task = _read_task(conn, task_s)
             project = subjects.project_of_story(
-                conn, str(task["story_id"] or "") if task is not None else ""
+                conn, str(task["issue_id"] or "") if task is not None else ""
             )
             admin_release = reason_s in ("revoked", "reassigned")
             subject = _verify(

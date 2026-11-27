@@ -464,9 +464,40 @@ def _migrate_issue_table_names(conn: sqlite3.Connection) -> None:
             conn.execute(f'ALTER TABLE "{old}" RENAME TO "{new}"')
 
 
+#: 含 ``story_id`` 列的表（第三步：列名 story_id → issue_id）。
+_ISSUE_ID_COLUMN_TABLES = (
+    "flow_phases", "flow_tasks", "flow_progress_log", "flow_bugs",
+    "gate_tokens", "avatar_incarnations", "avatar_queue", "avatar_handoff",
+    "avatar_wake_tree", "avatar_wake_refusals",
+    "issue_approvals", "issue_phase_approvals", "issue_flow_bindings",
+    "issue_triggers", "issue_owner_log", "legacy_story_project_bindings",
+)
+
+
+def _migrate_issue_column_names(conn: sqlite3.Connection) -> None:
+    """把子表的 ``story_id`` 列改名为 ``issue_id``（幂等，先于 DDL 执行）。
+
+    SQLite 3.25+ 的 ``RENAME COLUMN`` 会同步改写索引、触发器、外键里的列引用。
+    只在旧列存在且新列不存在时执行，新库直接跳过。
+    """
+    for table in _ISSUE_ID_COLUMN_TABLES:
+        cols = {
+            str(r[1])
+            for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        }
+        if not cols:
+            continue
+        old_col = "story_" + "id"  # 拆开写：避免批量改名脚本误伤迁移本身
+        if old_col in cols and "issue_id" not in cols:
+            conn.execute(
+                f'ALTER TABLE "{table}" RENAME COLUMN {old_col} TO issue_id'
+            )
+
+
 def ensure_schema() -> None:
     conn = _connect()
     _migrate_issue_table_names(conn)
+    _migrate_issue_column_names(conn)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS issues (
             id          TEXT PRIMARY KEY,
@@ -497,16 +528,16 @@ def ensure_schema() -> None:
         );
         CREATE TABLE IF NOT EXISTS flow_phases (
             id          TEXT PRIMARY KEY,
-            story_id    TEXT NOT NULL,
+            issue_id    TEXT NOT NULL,
             title       TEXT NOT NULL,
             sequence    INTEGER NOT NULL DEFAULT 1,
             status      TEXT NOT NULL DEFAULT 'open',
-            FOREIGN KEY (story_id) REFERENCES issues(id) ON DELETE CASCADE
+            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS flow_tasks (
             id          TEXT PRIMARY KEY,
             phase_id    TEXT NOT NULL,
-            story_id    TEXT NOT NULL,
+            issue_id    TEXT NOT NULL,
             title       TEXT NOT NULL,
             sequence    INTEGER NOT NULL DEFAULT 1,
             status      TEXT NOT NULL DEFAULT 'open',
@@ -516,16 +547,16 @@ def ensure_schema() -> None:
         );
         CREATE TABLE IF NOT EXISTS flow_bugs (
             id          TEXT PRIMARY KEY,
-            story_id    TEXT NOT NULL,
+            issue_id    TEXT NOT NULL,
             title       TEXT NOT NULL,
             severity    TEXT NOT NULL DEFAULT 'medium',
             status      TEXT NOT NULL DEFAULT 'open',
             created_at  TEXT DEFAULT (datetime('now', 'localtime')),
-            FOREIGN KEY (story_id) REFERENCES issues(id) ON DELETE CASCADE
+            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS flow_progress_log (
             report_id             TEXT PRIMARY KEY,
-            story_id              TEXT NOT NULL,
+            issue_id              TEXT NOT NULL,
             task_id               TEXT NOT NULL,
             status                TEXT NOT NULL,
             progress_pct          INTEGER NOT NULL DEFAULT 0,
@@ -535,22 +566,22 @@ def ensure_schema() -> None:
             idempotency_hash      TEXT NOT NULL DEFAULT '',
             created_at            TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
         );
-        CREATE INDEX IF NOT EXISTS idx_fp_story ON flow_phases(story_id, sequence);
+        CREATE INDEX IF NOT EXISTS idx_fp_story ON flow_phases(issue_id, sequence);
         CREATE INDEX IF NOT EXISTS idx_ft_phase ON flow_tasks(phase_id, sequence);
         CREATE INDEX IF NOT EXISTS idx_fpl_task ON flow_progress_log(task_id, created_at);
-        CREATE INDEX IF NOT EXISTS idx_fpl_story ON flow_progress_log(story_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_fpl_story ON flow_progress_log(issue_id, created_at);
         CREATE INDEX IF NOT EXISTS idx_fpl_idempotency ON flow_progress_log(idempotency_hash, created_at);
         CREATE TABLE IF NOT EXISTS issue_approvals (
             approval_id   TEXT PRIMARY KEY,
-            story_id      TEXT NOT NULL,
+            issue_id      TEXT NOT NULL,
             action        TEXT NOT NULL DEFAULT 'delete',
             chat_id       TEXT NOT NULL DEFAULT '',
             agent_profile TEXT NOT NULL DEFAULT '',
             created_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             status        TEXT NOT NULL DEFAULT 'pending',
-            FOREIGN KEY (story_id) REFERENCES issues(id) ON DELETE CASCADE
+            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
         );
-        CREATE INDEX IF NOT EXISTS idx_sa_story ON issue_approvals(story_id, status);
+        CREATE INDEX IF NOT EXISTS idx_sa_story ON issue_approvals(issue_id, status);
 
         -- B 类审批（人类决策）· Class-B approval (human decision)
         -- 判据：这件事能不能等。能等小时/天级 → 落这里（异步持久对象）；
@@ -558,7 +589,7 @@ def ensure_schema() -> None:
         -- ⚠️ 与 A 类的 approval_requests 物理分表，TTL 各自独立（B 类默认 72h）。
         CREATE TABLE IF NOT EXISTS issue_phase_approvals (
             approval_id   TEXT PRIMARY KEY,
-            story_id      TEXT NOT NULL,
+            issue_id      TEXT NOT NULL,
             phase         TEXT NOT NULL DEFAULT '',      -- Phase ID 或阶段标题
             action        TEXT NOT NULL DEFAULT 'phase.gate',
             requested_by  TEXT NOT NULL DEFAULT '',      -- 发起方（会话 / 分身）
@@ -572,14 +603,14 @@ def ensure_schema() -> None:
             resume_agent  TEXT NOT NULL DEFAULT '',      -- 分身所属 agent（knock 方向）
             consumed_by   TEXT NOT NULL DEFAULT '',      -- 恢复消费方（幂等）
             consumed_at   TEXT,
-            FOREIGN KEY (story_id) REFERENCES issues(id) ON DELETE CASCADE
+            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
         );
-        CREATE INDEX IF NOT EXISTS idx_spa_story ON issue_phase_approvals(story_id, status);
+        CREATE INDEX IF NOT EXISTS idx_spa_story ON issue_phase_approvals(issue_id, status);
         CREATE INDEX IF NOT EXISTS idx_spa_status ON issue_phase_approvals(status, requested_at);
 
         CREATE TABLE IF NOT EXISTS issue_flow_bindings (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            story_id    TEXT NOT NULL,
+            issue_id    TEXT NOT NULL,
             flow        TEXT NOT NULL,
             bound_by    TEXT NOT NULL DEFAULT '',
             reason      TEXT NOT NULL DEFAULT '',
@@ -591,9 +622,9 @@ def ensure_schema() -> None:
             flow_version TEXT NOT NULL DEFAULT '',
             flow_digest  TEXT NOT NULL DEFAULT '',
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-            FOREIGN KEY (story_id) REFERENCES issues(id) ON DELETE CASCADE
+            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
         );
-        CREATE INDEX IF NOT EXISTS idx_sfb_story ON issue_flow_bindings(story_id, id);
+        CREATE INDEX IF NOT EXISTS idx_sfb_story ON issue_flow_bindings(issue_id, id);
 
         -- P1 · 项目路径（Project Paths）· Project / Project paths / Story↔Project bindings
         -- 依据 · Design: 设计文档「项目路径与搜索工具重构」v1.0
@@ -649,7 +680,7 @@ def ensure_schema() -> None:
         -- idx_issue_key 同理：等 issue_key 补列后再建（034 块）
         CREATE TABLE IF NOT EXISTS legacy_story_project_bindings (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            story_id    TEXT NOT NULL,
+            issue_id    TEXT NOT NULL,
             project_id  TEXT NOT NULL,
             bound_by    TEXT NOT NULL DEFAULT '',
             reason      TEXT NOT NULL DEFAULT '',
@@ -657,17 +688,17 @@ def ensure_schema() -> None:
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             unbound_at  TEXT,                               -- NULL = 有效绑定（解绑只写这列，不删行）
             unbound_by  TEXT NOT NULL DEFAULT '',           -- 谁解的绑（与 issue_phase_approvals.decided_by 同款）
-            FOREIGN KEY (story_id) REFERENCES issues(id) ON DELETE CASCADE,
+            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE,
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE RESTRICT
         );
-        CREATE INDEX IF NOT EXISTS idx_spb_story ON legacy_story_project_bindings(story_id, id);
+        CREATE INDEX IF NOT EXISTS idx_spb_story ON legacy_story_project_bindings(issue_id, id);
         -- ① 一个 Story 最多一条**有效**绑定：部分唯一索引 ⇒ 数据层拒绝，不靠调用方自觉
         CREATE UNIQUE INDEX IF NOT EXISTS idx_spb_story_active
-            ON legacy_story_project_bindings(story_id) WHERE unbound_at IS NULL;
+            ON legacy_story_project_bindings(issue_id) WHERE unbound_at IS NULL;
 
         CREATE TABLE IF NOT EXISTS issue_triggers (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            story_id      TEXT NOT NULL,
+            issue_id      TEXT NOT NULL,
             source_type   TEXT NOT NULL DEFAULT '',
             source_ref    TEXT NOT NULL DEFAULT '',
             reply_channel TEXT NOT NULL DEFAULT 'none',
@@ -676,7 +707,7 @@ def ensure_schema() -> None:
             created_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
         );
         CREATE INDEX IF NOT EXISTS idx_st_dedup ON issue_triggers(dedup_key);
-        CREATE INDEX IF NOT EXISTS idx_st_story ON issue_triggers(story_id);
+        CREATE INDEX IF NOT EXISTS idx_st_story ON issue_triggers(issue_id);
 
         -- C1 · 分身号数标识与归属 · Avatar incarnation number + attribution
         -- 依据：设计文档「本体身份与号数」附录 C（含 v2.3.1 订正）
@@ -693,7 +724,7 @@ def ensure_schema() -> None:
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             agent         TEXT NOT NULL,                 -- 本体 agent（profile id）
             number        INTEGER NOT NULL,              -- 号数 N（唯一、单调递增、用完即弃）
-            story_id      TEXT NOT NULL DEFAULT '',      -- 脉络 · Story（任务的身份在脉络上）
+            issue_id      TEXT NOT NULL DEFAULT '',      -- 脉络 · Story（任务的身份在脉络上）
             session_id    TEXT NOT NULL DEFAULT '',      -- 具现 · 会话（sessions.id 口径）
             scope         TEXT NOT NULL DEFAULT 'internal', -- internal | flute（沿用 016 词汇）
             flute_conv_id TEXT NOT NULL DEFAULT '',      -- 跨体系协作时的 flute conversation id
@@ -704,7 +735,7 @@ def ensure_schema() -> None:
             UNIQUE(agent, number)
         );
         CREATE INDEX IF NOT EXISTS idx_av_open ON avatar_incarnations(agent, ended_at);
-        CREATE INDEX IF NOT EXISTS idx_av_story ON avatar_incarnations(story_id);
+        CREATE INDEX IF NOT EXISTS idx_av_story ON avatar_incarnations(issue_id);
         CREATE INDEX IF NOT EXISTS idx_av_session ON avatar_incarnations(session_id);
 
         -- C3 · 分身持久队列 · Persistent avatar queue (deferral + promotion)
@@ -722,7 +753,7 @@ def ensure_schema() -> None:
             kind               TEXT NOT NULL DEFAULT 'acquire',  -- acquire|suspend|resume
             agent              TEXT NOT NULL,                    -- 本体（谁在排队）
             number             INTEGER NOT NULL DEFAULT 0,       -- 关联号数（suspend/resume）
-            story_id           TEXT NOT NULL DEFAULT '',         -- 脉络 · Story
+            issue_id           TEXT NOT NULL DEFAULT '',         -- 脉络 · Story
             session_id         TEXT NOT NULL DEFAULT '',         -- 具现 · 会话
             scope              TEXT NOT NULL DEFAULT 'internal', -- internal | flute
             flute_conv_id      TEXT NOT NULL DEFAULT '',
@@ -736,7 +767,7 @@ def ensure_schema() -> None:
             note               TEXT NOT NULL DEFAULT ''          -- 最后失败 / 取消缘由
         );
         CREATE INDEX IF NOT EXISTS idx_aq_waiting ON avatar_queue(agent, state, id);
-        CREATE INDEX IF NOT EXISTS idx_aq_story ON avatar_queue(story_id);
+        CREATE INDEX IF NOT EXISTS idx_aq_story ON avatar_queue(issue_id);
 
         -- C5 · 回注收件箱 · Handoff inbox（docs/design/story-authority.md §八）
         -- 依据：用户裁定「分身结束 ⇒ 把相关信息**总结回给本体**；本体也要**清楚知道
@@ -749,7 +780,7 @@ def ensure_schema() -> None:
         --   与 ``cron_wake_inbox`` 同构（同一形态、同一服务等级）。
         -- 归属 / 署名**分列**（卡片 ①）：``owner`` 永远是本体（路由用），
         --   ``by`` = ``{本体名}·{N}号``（人类辨识用）。
-        -- 话题锚点（卡片 ③）：``story_id`` / ``conversation_id`` / ``message_id``
+        -- 话题锚点（卡片 ③）：``issue_id`` / ``conversation_id`` / ``message_id``
         --   —— 本体据此**回到原话题**继续推（接错话题的教训见 story-a7ebb644）。
         -- 状态三值：未读（``consumed_at IS NULL``）→ 已接续（``consumed_at`` 有值）。
         --   ``needs_archive`` 三态：NULL = **未判**（不许拿 False 冒充「不用归档」）。
@@ -761,7 +792,7 @@ def ensure_schema() -> None:
             number          INTEGER NOT NULL DEFAULT 0, -- 号数 N
             waker           TEXT NOT NULL DEFAULT '',   -- thread|cron|delegation|flute
             source          TEXT NOT NULL DEFAULT '',   -- 唤醒来源标识
-            story_id        TEXT NOT NULL DEFAULT '',   -- 锚点 · 脉络
+            issue_id        TEXT NOT NULL DEFAULT '',   -- 锚点 · 脉络
             conversation_id TEXT NOT NULL DEFAULT '',   -- 锚点 · 跨体系会话
             message_id      TEXT NOT NULL DEFAULT '',   -- 锚点 · 原始 msg id
             channel         TEXT NOT NULL DEFAULT '',   -- 原通道（chat_id）
@@ -779,7 +810,7 @@ def ensure_schema() -> None:
             consumed_by     TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_ah_owner ON avatar_handoff(owner, consumed_at, id);
-        CREATE INDEX IF NOT EXISTS idx_ah_story ON avatar_handoff(story_id);
+        CREATE INDEX IF NOT EXISTS idx_ah_story ON avatar_handoff(issue_id);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_ah_scene
             ON avatar_handoff(scene_id) WHERE scene_id <> '';
 
@@ -793,7 +824,7 @@ def ensure_schema() -> None:
         --     Story（那本身就是一次被拒），留痕必须比 Story 活得久（同 avatar_*）。
         CREATE TABLE IF NOT EXISTS issue_owner_log (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            story_id    TEXT NOT NULL DEFAULT '',
+            issue_id    TEXT NOT NULL DEFAULT '',
             action      TEXT NOT NULL DEFAULT '',   -- create|dispatch|transfer|claim
             actor_host  TEXT NOT NULL DEFAULT '',   -- 本体 agent（归属）
             actor_by    TEXT NOT NULL DEFAULT '',   -- 署名（非空 = 本次是分身）
@@ -805,7 +836,7 @@ def ensure_schema() -> None:
             reason      TEXT NOT NULL DEFAULT '',
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
         );
-        CREATE INDEX IF NOT EXISTS idx_so_story ON issue_owner_log(story_id, id);
+        CREATE INDEX IF NOT EXISTS idx_so_story ON issue_owner_log(issue_id, id);
         CREATE INDEX IF NOT EXISTS idx_so_action ON issue_owner_log(action, allowed, id);
 
         -- ── 跨会话风暴（P0 · L2.5 兜底）· Cross-conversation storm ──
@@ -915,11 +946,11 @@ def _ensure_issue_project_truth(conn: sqlite3.Connection) -> None:
         conn.execute(
             "UPDATE issues SET project_id = ("
             "  SELECT b.project_id FROM legacy_story_project_bindings b"
-            "   WHERE b.story_id = issues.id AND b.unbound_at IS NULL"
+            "   WHERE b.issue_id = issues.id AND b.unbound_at IS NULL"
             "   ORDER BY b.id DESC LIMIT 1)"
             " WHERE project_id = '' AND EXISTS ("
             "  SELECT 1 FROM legacy_story_project_bindings b"
-            "   WHERE b.story_id = issues.id AND b.unbound_at IS NULL)"
+            "   WHERE b.issue_id = issues.id AND b.unbound_at IS NULL)"
         )
     # ② 有编号却没项目（历史投影丢失）：按 KEY 前缀反查
     conn.execute(
@@ -1396,7 +1427,7 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_fs_project_page
           ON issues(project_id, updated_at, id);
         CREATE INDEX IF NOT EXISTS idx_ft_story_page
-          ON flow_tasks(story_id, sequence, id);
+          ON flow_tasks(issue_id, sequence, id);
 
         -- 十、有交付记录的任务禁止物理删除（数据条件触发器，不依赖任何开关）
         CREATE TRIGGER IF NOT EXISTS trg_task_no_delete_with_delivery
@@ -1423,7 +1454,7 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         -- 二、门禁凭证
         CREATE TABLE IF NOT EXISTS gate_tokens (
           token           TEXT PRIMARY KEY,
-          story_id        TEXT NOT NULL,
+          issue_id        TEXT NOT NULL,
           action          TEXT NOT NULL CHECK (action IN ('complete','archive')),
           issued_by       TEXT NOT NULL,
           issued_at_ms    INTEGER NOT NULL,
@@ -1431,9 +1462,9 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           consumed_at_ms  INTEGER,
           override_reason TEXT NOT NULL DEFAULT ''
         );
-        CREATE INDEX IF NOT EXISTS idx_gt_story ON gate_tokens(story_id, action);
+        CREATE INDEX IF NOT EXISTS idx_gt_story ON gate_tokens(issue_id, action);
         CREATE INDEX IF NOT EXISTS idx_gt_open
-          ON gate_tokens(story_id, action, expires_at_ms)
+          ON gate_tokens(issue_id, action, expires_at_ms)
           WHERE consumed_at_ms IS NULL;
 
         -- 三、触发器：只在对应项目启用时拦截
@@ -1449,13 +1480,13 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           SELECT RAISE(ABORT, 'gate_blocked: archive requires gate_token')
           WHERE NOT EXISTS (
             SELECT 1 FROM gate_tokens
-             WHERE story_id = NEW.id
+             WHERE issue_id = NEW.id
                AND action = 'archive'
                AND consumed_at_ms IS NULL
                AND expires_at_ms > CAST(strftime('%s','now') AS INTEGER) * 1000
           );
           UPDATE gate_tokens SET consumed_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000
-           WHERE story_id = NEW.id AND action = 'archive' AND consumed_at_ms IS NULL;
+           WHERE issue_id = NEW.id AND action = 'archive' AND consumed_at_ms IS NULL;
         END;
 
         CREATE TRIGGER IF NOT EXISTS trg_story_complete_gate
@@ -1470,13 +1501,13 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           SELECT RAISE(ABORT, 'gate_blocked: complete requires gate_token')
           WHERE NOT EXISTS (
             SELECT 1 FROM gate_tokens
-             WHERE story_id = NEW.id
+             WHERE issue_id = NEW.id
                AND action = 'complete'
                AND consumed_at_ms IS NULL
                AND expires_at_ms > CAST(strftime('%s','now') AS INTEGER) * 1000
           );
           UPDATE gate_tokens SET consumed_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000
-           WHERE story_id = NEW.id AND action = 'complete' AND consumed_at_ms IS NULL;
+           WHERE issue_id = NEW.id AND action = 'complete' AND consumed_at_ms IS NULL;
         END;
 
         -- ═════ 025_api_keys.sql · 对外 API 凭据（一机一把、只存哈希）═════
@@ -1514,7 +1545,7 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "UPDATE issues SET project_id = COALESCE(("
             "  SELECT b.project_id FROM legacy_story_project_bindings b"
-            "   WHERE b.story_id = issues.id AND b.unbound_at IS NULL"
+            "   WHERE b.issue_id = issues.id AND b.unbound_at IS NULL"
             "   ORDER BY b.id DESC LIMIT 1), '')"
             " WHERE project_id = ''"
         )
@@ -1809,7 +1840,7 @@ def record_flow_binding(
     conn = _connect()
     conn.execute(
         "INSERT INTO issue_flow_bindings"
-        " (story_id, flow, bound_by, reason, source, flow_version, flow_digest)"
+        " (issue_id, flow, bound_by, reason, source, flow_version, flow_digest)"
         " VALUES (?, ?, ?, ?, ?, ?, ?)",
         (story_id, flow, bound_by, reason, source, flow_version, flow_digest),
     )
@@ -1827,8 +1858,8 @@ def list_flow_bindings(story_id: str) -> list[dict]:
         else "'' AS flow_version, '' AS flow_digest"  # 031 之前的库：如实给空串
     )
     rows = conn.execute(
-        f"SELECT story_id, flow, bound_by, reason, source, created_at, {snapshot_cols} "
-        "FROM issue_flow_bindings WHERE story_id = ? ORDER BY id",
+        f"SELECT issue_id AS story_id, flow, bound_by, reason, source, created_at, {snapshot_cols} "
+        "FROM issue_flow_bindings WHERE issue_id = ? ORDER BY id",
         (story_id,),
     ).fetchall()
     conn.close()
@@ -1848,7 +1879,7 @@ def record_story_trigger(
     conn = _connect()
     conn.execute(
         "INSERT INTO issue_triggers "
-        "(story_id, source_type, source_ref, reply_channel, flow, dedup_key) "
+        "(issue_id, source_type, source_ref, reply_channel, flow, dedup_key) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         (story_id, source_type, source_ref, reply_channel or "none", flow, dedup_key),
     )
@@ -1864,7 +1895,7 @@ def find_issue_by_trigger(dedup_key: str) -> Issue | None:
     conn = _connect()
     row = conn.execute(
         "SELECT s.* FROM issues s "
-        "JOIN issue_triggers t ON t.story_id = s.id "
+        "JOIN issue_triggers t ON t.issue_id = s.id "
         "WHERE t.dedup_key = ?" + _alive_filter(conn, "s.") + " ORDER BY t.id LIMIT 1",
         (key,),
     ).fetchone()
@@ -2256,7 +2287,7 @@ def create_phase(story_id: str, title: str, sequence: int = 1) -> FlowPhase:
     phase_id = f"phase-{uuid.uuid4().hex[:8]}"
     conn = _connect()
     conn.execute(
-        "INSERT INTO flow_phases (id, story_id, title, sequence) VALUES (?, ?, ?, ?)",
+        "INSERT INTO flow_phases (id, issue_id, title, sequence) VALUES (?, ?, ?, ?)",
         (phase_id, story_id, title, sequence),
     )
     conn.commit()
@@ -2277,7 +2308,7 @@ def get_phase(phase_id: str) -> FlowPhase:
 def get_story_phases(story_id: str) -> list[FlowPhase]:
     conn = _connect()
     rows = conn.execute(
-        "SELECT * FROM flow_phases WHERE story_id = ? ORDER BY sequence", (story_id,)
+        "SELECT * FROM flow_phases WHERE issue_id = ? ORDER BY sequence", (story_id,)
     ).fetchall()
     conn.close()
     return [_row_to_phase(r) for r in rows]
@@ -2285,7 +2316,7 @@ def get_story_phases(story_id: str) -> list[FlowPhase]:
 
 def _row_to_phase(row: sqlite3.Row) -> FlowPhase:
     return FlowPhase(
-        id=row["id"], story_id=row["story_id"], title=row["title"],
+        id=row["id"], story_id=row["issue_id"], title=row["title"],
         sequence=row["sequence"], status=row["status"],
     )
 
@@ -2297,7 +2328,7 @@ def create_task(phase_id: str, story_id: str, title: str, sequence: int = 1, ass
     task_id = f"task-{uuid.uuid4().hex[:8]}"
     conn = _connect()
     conn.execute(
-        "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence, assignee) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, assignee) VALUES (?, ?, ?, ?, ?, ?)",
         (task_id, phase_id, story_id, title, sequence, assignee),
     )
     conn.commit()
@@ -2342,7 +2373,7 @@ def get_phase_tasks(phase_id: str) -> list[FlowTask]:
 
 def _row_to_task(row: sqlite3.Row) -> FlowTask:
     return FlowTask(
-        id=row["id"], phase_id=row["phase_id"], story_id=row["story_id"],
+        id=row["id"], phase_id=row["phase_id"], story_id=row["issue_id"],
         title=row["title"], sequence=row["sequence"], status=row["status"],
         assignee=row["assignee"],
     )
@@ -2420,7 +2451,7 @@ def refresh_phase_statuses(story_id: str) -> None:
     """
     conn = _connect()
     phases = conn.execute(
-        "SELECT id, status FROM flow_phases WHERE story_id = ? ORDER BY sequence", (story_id,)
+        "SELECT id, status FROM flow_phases WHERE issue_id = ? ORDER BY sequence", (story_id,)
     ).fetchall()
     for i, p in enumerate(phases):
         if p["status"] == "awaiting_approval":
@@ -2476,7 +2507,7 @@ def write_progress_log(
     if existing:
         report = ProgressReport(
             report_id=existing["report_id"],
-            story_id=existing["story_id"],
+            story_id=existing["issue_id"],
             task_id=existing["task_id"],
             status=existing["status"],
             progress_pct=existing["progress_pct"],
@@ -2495,7 +2526,7 @@ def write_progress_log(
     
     conn.execute(
         """INSERT INTO flow_progress_log 
-           (report_id, story_id, task_id, status, summary, blockers, estimated_remaining_minutes, idempotency_hash)
+           (report_id, issue_id, task_id, status, summary, blockers, estimated_remaining_minutes, idempotency_hash)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (report_id, story_id, task_id, status, summary, blockers_json, estimated_remaining_minutes, idem_hash),
     )
@@ -2533,7 +2564,7 @@ def recent_progress_logs(story_id: str, limit: int = 5) -> list[dict]:
     conn = _connect()
     rows = conn.execute(
         """SELECT report_id, task_id, status, summary, blockers, created_at
-           FROM flow_progress_log WHERE story_id = ?
+           FROM flow_progress_log WHERE issue_id = ?
            ORDER BY created_at DESC, rowid DESC LIMIT ?""",
         (story_id, int(limit)),
     ).fetchall()
@@ -2584,7 +2615,7 @@ def _story_has_delivery(conn: sqlite3.Connection, story_id: str) -> bool:
     try:
         row = conn.execute(
             "SELECT 1 FROM delivery_manifests d JOIN flow_tasks t ON t.id = d.task_id "
-            "WHERE t.story_id = ? AND d.state != 'superseded' LIMIT 1",
+            "WHERE t.issue_id = ? AND d.state != 'superseded' LIMIT 1",
             (story_id,),
         ).fetchone()
         return row is not None
@@ -2610,7 +2641,7 @@ def _gate_token_usable(
         if not _guard.has_table(conn, "gate_tokens"):
             return False
         row = conn.execute(
-            "SELECT 1 FROM gate_tokens WHERE token = ? AND story_id = ? AND action = ? "
+            "SELECT 1 FROM gate_tokens WHERE token = ? AND issue_id = ? AND action = ? "
             "AND consumed_at_ms IS NULL AND expires_at_ms > ?",
             (token, story_id, action, int(now_ms)),
         ).fetchone()
@@ -2690,14 +2721,14 @@ def delete_issue(story_id: str) -> bool:
                 "该 Story 已有交付记录，物理删除会连证据一起抹掉",
                 hint="改用归档（story_archive / POST /v1/stories/{id}/archive）",
             )
-        conn.execute("DELETE FROM flow_progress_log WHERE story_id = ?", (sid,))
-        conn.execute("DELETE FROM flow_bugs WHERE story_id = ?", (sid,))
-        conn.execute("DELETE FROM flow_tasks WHERE story_id = ?", (sid,))
-        conn.execute("DELETE FROM flow_phases WHERE story_id = ?", (sid,))
+        conn.execute("DELETE FROM flow_progress_log WHERE issue_id = ?", (sid,))
+        conn.execute("DELETE FROM flow_bugs WHERE issue_id = ?", (sid,))
+        conn.execute("DELETE FROM flow_tasks WHERE issue_id = ?", (sid,))
+        conn.execute("DELETE FROM flow_phases WHERE issue_id = ?", (sid,))
         conn.execute("DELETE FROM issues WHERE id = ?", (sid,))
-        conn.execute("DELETE FROM issue_approvals WHERE story_id = ?", (sid,))
+        conn.execute("DELETE FROM issue_approvals WHERE issue_id = ?", (sid,))
         # B 类审批对象随 Story 一起清（FK CASCADE 兜底，这里显式删以防 PRAGMA 未生效）
-        conn.execute("DELETE FROM issue_phase_approvals WHERE story_id = ?", (sid,))
+        conn.execute("DELETE FROM issue_phase_approvals WHERE issue_id = ?", (sid,))
         conn.commit()
         return True
     finally:
@@ -2713,7 +2744,7 @@ def create_approval(story_id: str, action: str, chat_id: str = "",
     approval_id = f"apv-{uuid.uuid4().hex[:8]}"
     conn = _connect()
     conn.execute(
-        "INSERT INTO issue_approvals (approval_id, story_id, action, chat_id, agent_profile) "
+        "INSERT INTO issue_approvals (approval_id, issue_id, action, chat_id, agent_profile) "
         "VALUES (?, ?, ?, ?, ?)",
         (approval_id, story_id, action, chat_id, agent_profile),
     )
@@ -2751,7 +2782,7 @@ def update_approval_status(approval_id: str, status: str) -> None:
 def _row_to_approval(row: sqlite3.Row) -> StoryApproval:
     return StoryApproval(
         approval_id=row["approval_id"],
-        story_id=row["story_id"],
+        story_id=row["issue_id"],
         action=row["action"],
         chat_id=row["chat_id"] if "chat_id" in row.keys() else "",
         agent_profile=row["agent_profile"] if "agent_profile" in row.keys() else "",

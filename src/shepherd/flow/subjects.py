@@ -513,7 +513,7 @@ def _check_task_responsible(
         )
     try:
         task = conn.execute(
-            "SELECT id, assignee, status, story_id FROM flow_tasks WHERE id = ?",
+            "SELECT id, assignee, status, issue_id FROM flow_tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
     except Exception:  # noqa: BLE001
@@ -685,7 +685,7 @@ def _evaluate(
         if not task_check.ok:
             return Subject(**subject_kwargs, checks=tuple(checks))
         if task_row is not None:
-            subject_kwargs["story_id"] = str(task_row["story_id"] or "")
+            subject_kwargs["story_id"] = str(task_row["issue_id"] or "")
             subject_kwargs["task_status"] = str(task_row["status"] or "")
             if not subject_kwargs["project_id"]:
                 subject_kwargs["project_id"] = project_of_story(

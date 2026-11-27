@@ -401,7 +401,7 @@ def test_handoff_has_four_elements_and_topic_anchors(env):
     assert rec["needs_archive"] is None, "拿 False 冒充「不用归档」⇒ 经验白丢"
     assert rec["bugs"] == [], "⑤ 是否发现 bug 缺失（无 bug 也要**明确**说无）"
     # 锚点三件套（最精确优先）
-    assert rec["story_id"] == "story-a7ebb644"
+    assert rec["issue_id"] == "story-a7ebb644"
     assert rec["conversation_id"] == "conv-1"
     assert rec["message_id"] == "flute-4429"
 
@@ -507,7 +507,7 @@ class TestScenarioAThroughRealPipeline:
         assert rec["number"] == 1 and rec["by"] == BYLINE
         assert rec["owner"] == HOST
         # 锚点：脉络（session 提供）+ 跨体系会话 + 原始 msg（载荷提供）
-        assert rec["story_id"] == "story-x", f"锚点丢了：{dict(rec)}"
+        assert rec["issue_id"] == "story-x", f"锚点丢了：{dict(rec)}"
         assert rec["conversation_id"] == "conv-1" and rec["message_id"] == "flute-4429"
         assert rec["waker"] == "flute"
         # 记忆闸门没跑 ⇒ 未判（**不是**「不用归档」）

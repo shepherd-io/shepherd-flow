@@ -18,7 +18,7 @@
 **整个函数**为单位 ⇒ 2096 行的名字解析成**局部变量**（尚未赋值）⇒ 抛错。
 
 ⇒ 影响面**不止 answer**：凡是「回复类类型（deliver/done/feedback/reply/answer）
-且在载荷里没带 story_id」的牧笛入站，都会走进 2096 行 ⇒ 整条消息处理崩掉
+且在载荷里没带 issue_id」的牧笛入站，都会走进 2096 行 ⇒ 整条消息处理崩掉
 （对端收不到任何回应）。本文件用**真桥接载荷**（与 ``run_feishu._on_flute_message``
 逐字节同形）跑真 ``GatewayCore.process()``，把这条路径钉死。
 

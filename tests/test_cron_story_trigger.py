@@ -183,7 +183,7 @@ class TestBindingModes:
         second = C.resolve_story(job, run_marker="r2")
         assert second.story_id != first.story_id
         assert C.story_exists(second.story_id)
-        assert _binding_rows("resilient")[0]["story_id"] == second.story_id
+        assert _binding_rows("resilient")[0]["issue_id"] == second.story_id
 
 
 def both_created(*bindings) -> bool:
@@ -249,7 +249,7 @@ class TestStoryContext:
         job = _mk_job("finished", flow=FLOW)
         binding = C.resolve_story(job, run_marker="r1")
         with flow_db._connect() as conn:
-            conn.execute("UPDATE flow_phases SET status = 'done' WHERE story_id = ?",
+            conn.execute("UPDATE flow_phases SET status = 'done' WHERE issue_id = ?",
                          (binding.story_id,))
             conn.commit()
         ctx = C.build_story_context(job, binding)
@@ -391,7 +391,7 @@ class TestSchedulerIntegration:
         assert len(markers) == 2 and markers[0] != markers[1], markers
         rows = _binding_rows(job["id"])
         assert len(rows) == 2, rows
-        assert rows[0]["story_id"] != rows[1]["story_id"], rows
+        assert rows[0]["issue_id"] != rows[1]["issue_id"], rows
 
 
 class _NoDelivery:

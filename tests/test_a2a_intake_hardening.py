@@ -284,7 +284,7 @@ class TestF1CreationTrace:
 
         creates = [r for r in _rows(O.ACTION_CREATE, sid)]
         assert len(creates) == 1, "入站物化只该有一条 create 行（带上 story_id）"
-        assert creates[0]["story_id"] == sid
+        assert creates[0]["issue_id"] == sid
         assert creates[0]["allowed"] == 1
         assert creates[0]["actor_host"] == HOST
         assert "flute-request" in creates[0]["reason"]
@@ -319,7 +319,7 @@ class TestF1RefusedStoryDisposal:
 
         assert judge.allowed is False
         queue = O.awaiting_closure(owner=HOST)
-        assert [r["story_id"] for r in queue] == [sid]
+        assert [r["issue_id"] for r in queue] == [sid]
         assert len(_rows(O.ACTION_AWAIT, sid)) == 1
 
     def test_parking_is_idempotent_under_retry_storm(self):

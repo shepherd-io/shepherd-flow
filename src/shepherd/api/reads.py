@@ -348,7 +348,7 @@ def get_issue(
         _phase_row(item)
         for item in conn.execute(
             "SELECT id, title, sequence, status FROM flow_phases"
-            " WHERE story_id = ? ORDER BY sequence, id",
+            " WHERE issue_id = ? ORDER BY sequence, id",
             (resolved,),
         ).fetchall()
     ]
@@ -357,7 +357,7 @@ def get_issue(
     try:
         for dep in conn.execute(
             "SELECT task_id, depends_on FROM task_dependencies"
-            " WHERE task_id IN (SELECT id FROM flow_tasks WHERE story_id = ?)"
+            " WHERE task_id IN (SELECT id FROM flow_tasks WHERE issue_id = ?)"
             " ORDER BY depends_on",
             (resolved,),
         ).fetchall():
@@ -366,7 +366,7 @@ def get_issue(
         deps = {}
 
     task_rows = conn.execute(
-        "SELECT * FROM flow_tasks WHERE story_id = ? ORDER BY sequence, id", (resolved,)
+        "SELECT * FROM flow_tasks WHERE issue_id = ? ORDER BY sequence, id", (resolved,)
     ).fetchall()
     detail["tasks"] = [_task_row(item, deps.get(str(item["id"] or ""), [])) for item in task_rows]
     return detail
@@ -434,13 +434,13 @@ def get_story_flow(conn: sqlite3.Connection, story_id: str, uid: str) -> dict[st
     try:
         binding = conn.execute(
             "SELECT flow, created_at, flow_version, flow_digest FROM issue_flow_bindings"
-            " WHERE story_id = ? ORDER BY id DESC LIMIT 1",
+            " WHERE issue_id = ? ORDER BY id DESC LIMIT 1",
             (story_id,),
         ).fetchone()
     except sqlite3.Error:
         # 031 之前的库：列还不存在 ⇒ 按老行读（不报错、也不假装有快照）。
         binding = conn.execute(
-            "SELECT flow, created_at FROM issue_flow_bindings WHERE story_id = ?"
+            "SELECT flow, created_at FROM issue_flow_bindings WHERE issue_id = ?"
             " ORDER BY id DESC LIMIT 1",
             (story_id,),
         ).fetchone()
@@ -487,7 +487,7 @@ def story_events(
     task_ids = [
         str(row[0] or "")
         for row in conn.execute(
-            "SELECT id FROM flow_tasks WHERE story_id = ? ORDER BY sequence, id", (story_id,)
+            "SELECT id FROM flow_tasks WHERE issue_id = ? ORDER BY sequence, id", (story_id,)
         ).fetchall()
     ]
     found = event_store.list_for_resources(

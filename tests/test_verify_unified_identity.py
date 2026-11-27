@@ -109,7 +109,7 @@ def _make_runtime(path: str, rows: list[tuple[str, int]], *, bound_at: dict[str,
             created_at TEXT, updated_at TEXT
         );
         CREATE TABLE session_bindings (user_id TEXT, session_id TEXT, updated_at TEXT);
-        CREATE TABLE story_session_bindings (user_id TEXT, story_id TEXT, bound_at TEXT);
+        CREATE TABLE story_session_bindings (user_id TEXT, issue_id TEXT, bound_at TEXT);
         CREATE TABLE user_bindings (user_id TEXT, profile_name TEXT);
         """
     )

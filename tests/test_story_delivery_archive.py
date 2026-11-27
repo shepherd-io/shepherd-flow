@@ -373,7 +373,7 @@ class TestRecurringProbe:
         job = _mk_job("daily-ops", flow=FLOW)
         binding = C.resolve_story(job, run_marker="run-1")
         rows = _raw(env.tmp / "runtime.db",
-                    "SELECT mode FROM cron_story_bindings WHERE story_id = ?",
+                    "SELECT mode FROM cron_story_bindings WHERE issue_id = ?",
                     (binding.story_id,))
         assert [r["mode"] for r in rows] == ["singleton"]
 

@@ -304,7 +304,7 @@ def _project_id(conn: sqlite3.Connection, story_id: str) -> str:
         try:
             row = conn.execute(
                 "SELECT project_id FROM legacy_story_project_bindings "
-                "WHERE story_id = ? AND unbound_at IS NULL ORDER BY id DESC LIMIT 1",
+                "WHERE issue_id = ? AND unbound_at IS NULL ORDER BY id DESC LIMIT 1",
                 (story_id,),
             ).fetchone()
             if row is not None:
@@ -323,7 +323,7 @@ def _unfinished_phases(conn: sqlite3.Connection, story_id: str) -> Blocker | Non
     if not guard.has_table(conn, "flow_phases"):
         return None
     rows = conn.execute(
-        "SELECT id, title, status FROM flow_phases WHERE story_id = ? ORDER BY sequence, id",
+        "SELECT id, title, status FROM flow_phases WHERE issue_id = ? ORDER BY sequence, id",
         (story_id,),
     ).fetchall()
     bad = [r for r in rows if str(r["status"] or "") != "done"]
@@ -343,7 +343,7 @@ def _load_tasks(conn: sqlite3.Connection, story_id: str) -> list[sqlite3.Row]:
         return []
     wanted = [c for c in ("id", "title", "status", "verified_delivery_id") if c in columns]
     rows = conn.execute(
-        f"SELECT {', '.join(wanted)} FROM flow_tasks WHERE story_id = ? ORDER BY sequence, id",
+        f"SELECT {', '.join(wanted)} FROM flow_tasks WHERE issue_id = ? ORDER BY sequence, id",
         (story_id,),
     ).fetchall()
     return list(rows)
@@ -372,7 +372,7 @@ def _open_bugs(conn: sqlite3.Connection, story_id: str) -> Blocker | None:
     placeholders = ", ".join("?" for _ in _CLOSED_BUG_STATUSES)
     rows = conn.execute(
         f"SELECT id, title, status FROM flow_bugs "
-        f"WHERE story_id = ? AND status NOT IN ({placeholders})",
+        f"WHERE issue_id = ? AND status NOT IN ({placeholders})",
         (story_id, *_CLOSED_BUG_STATUSES),
     ).fetchall()
     if not rows:
@@ -458,7 +458,7 @@ def _pending_approvals(conn: sqlite3.Connection, story_id: str) -> Blocker | Non
             continue
         rows = conn.execute(
             f"SELECT approval_id AS rid, action FROM {table} "
-            f"WHERE story_id = ? AND status = 'pending'",
+            f"WHERE issue_id = ? AND status = 'pending'",
             (story_id,),
         ).fetchall()
         for row in rows:
@@ -490,7 +490,7 @@ def _self_acceptance(conn: sqlite3.Connection, story_id: str) -> Blocker | None:
         "FROM acceptance_tasks a "
         "JOIN delivery_manifests d ON d.delivery_id = a.delivery_id "
         "JOIN flow_tasks t ON t.id = d.task_id "
-        "WHERE t.story_id = ? AND a.verdict = 'pass'",
+        "WHERE t.issue_id = ? AND a.verdict = 'pass'",
         (story_id,),
     ).fetchall()
     items: list[str] = []
@@ -516,7 +516,7 @@ def _revocation_incomplete(conn: sqlite3.Connection, story_id: str) -> Blocker |
     rows = conn.execute(
         "SELECT c.claim_id, c.task_id, c.uid, c.state FROM task_claims c "
         "JOIN flow_tasks t ON t.id = c.task_id "
-        "WHERE t.story_id = ? AND c.state IN ('revoked','revoked_no_artifact') "
+        "WHERE t.issue_id = ? AND c.state IN ('revoked','revoked_no_artifact') "
         "AND c.released_at_ms IS NULL",
         (story_id,),
     ).fetchall()
@@ -538,7 +538,7 @@ def _dependency_unmet(conn: sqlite3.Connection, story_id: str) -> Blocker | None
         "FROM task_dependencies d "
         "JOIN flow_tasks t ON t.id = d.task_id "
         "JOIN flow_tasks t2 ON t2.id = d.depends_on "
-        "WHERE t.story_id = ? AND t2.status != 'done'",
+        "WHERE t.issue_id = ? AND t2.status != 'done'",
         (story_id,),
     ).fetchall()
     if not rows:
@@ -668,7 +668,7 @@ def _issue_token(
     try:
         conn.execute(
             "INSERT INTO gate_tokens "
-            "(token, story_id, action, issued_by, issued_at_ms, expires_at_ms, override_reason) "
+            "(token, issue_id, action, issued_by, issued_at_ms, expires_at_ms, override_reason) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (token, story_id, action, issued_by, now_ms, now_ms + TOKEN_TTL_MS, override_reason),
         )

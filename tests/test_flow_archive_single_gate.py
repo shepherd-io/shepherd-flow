@@ -188,7 +188,7 @@ def test_enforced_gate_blocks_and_writes_nothing(db, caplog):
     )
     _story(db, story_id="story-blocked", creator="agent-x#2")
     db.execute(
-        "INSERT INTO flow_phases (id, story_id, title, sequence, status)"
+        "INSERT INTO flow_phases (id, issue_id, title, sequence, status)"
         " VALUES ('ph-blocked', 'story-blocked', 'P', 1, 'open')"
     )
     db.commit()

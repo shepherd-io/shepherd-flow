@@ -1737,7 +1737,7 @@ def _is_high_confidence_auto_match(fm, text: str) -> bool:
 
 
 def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, bool, bool]:
-    """流程型 RUN_FLOW 唯一/多命中 → 自动创建/复用会话 Story。返回 (story_id, confirm, is_new)。
+    """流程型 RUN_FLOW 唯一/多命中 → 自动创建/复用会话 Story。返回 (issue_id, confirm, is_new)。
 
     docs/design/flow-engine.md（done ≠ archived，确认式切换）：
     - 仅当 RUN_FLOW 命中且 target ∈ AUTO_STORY_FLOWS 时自动建 Story
@@ -1755,7 +1755,7 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
       空候选）—— 避免绑定层二次扫描绕过闸门。
     - 多命中（容器保险，机制层先建 Story 容器）：消息命中 ≥2 个
       RUN_FLOW → 机制层【先建裸 Story】（flow_name=""，无 Flow 模板 Phase）并绑定
-      会话焦点，返回 story_id —— Story 容器先于 Flow 绑定存在；选择流程由
+      会话焦点，返回 issue_id —— Story 容器先于 Flow 绑定存在；选择流程由
       flow-selector / user 前缀选择 prompt 引导（不自由发挥）
     - 零命中 / 命中集合不含流程型（工具型 RUN_FLOW auto_story=False /
       INJECT_SKILL）→ ("", False, False)（避免闲聊误建；工具型是一次性动作，无跟踪）
@@ -1770,7 +1770,7 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
       confirm=True 让调用方反问用户是否按该 Flow 开工）
 
     Returns:
-        (story_id, confirm, is_new)：story_id 无则空串；confirm=True 表示**本轮只反问**
+        (issue_id, confirm, is_new)：issue_id 无则空串；confirm=True 表示**本轮只反问**
         （① 焦点 done + 新 Flow 唯一命中 → 不建/不复用；② 低置信命中 → 裸容器已建，
         需 Agent 反问用户是否按该 Flow 开工）；两种情况调用方都不得注入流程指令；
         is_new=True 表示本次【自动新建】了 Story（非复用 existing / 非 confirm），
@@ -1798,7 +1798,7 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
         return "", True               # 低置信：裸容器 + 反问（不建 Phase、不注入流程）
 
     def _create() -> tuple[str, bool, bool]:
-        """按预案建容器并绑定；返回 (story_id, confirm, is_new)。
+        """按预案建容器并绑定；返回 (issue_id, confirm, is_new)。
 
         容器没建起来（``_ensure_story`` 返回空）⇒ 没有可确认的对象，confirm=False。
         """
@@ -4971,7 +4971,7 @@ async def _finalize_flute_round(flute_adapter, inbound_msg) -> None:
                 "msg_type": record["closure_type"],
                 "msg_id": record["msg_id"],
                 "conversation_id": record["conversation_id"],
-                "story_id": record["story_id"],
+                "story_id": record["issue_id"],
             },
         )
 

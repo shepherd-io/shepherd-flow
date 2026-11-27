@@ -37,7 +37,7 @@
   判据口径只有一处（:func:`_anchor_root` + :func:`_outside_anchor`），标注与审计不会漂移。
 
 「当前 Story」从哪来 · Where "current Story" comes from：
-  :func:`set_story_id_provider` —— 与 ``story`` / ``story_archive`` 同款的**注入**模式，
+  :func:`set_issue_id_provider` —— 与 ``story`` / ``story_archive`` 同款的**注入**模式，
   Gateway 启动时把「本会话焦点 Story」的取用方式注进来（见 ``gateway/run_feishu.py``）。
   没有注入时回退环境变量 ``SHEPHERD_STORY_ID``（cron / CLI 场景）。
   **两者都没有 ⇒ 返回 None**（未绑定 ⇒ 走铁律 1）。
@@ -482,7 +482,7 @@ def _ensure_scope_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS project_scope_events (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             tool_name    TEXT NOT NULL DEFAULT '',
-            story_id     TEXT NOT NULL DEFAULT '',
+            issue_id     TEXT NOT NULL DEFAULT '',
             project_id   TEXT NOT NULL DEFAULT '',
             project_name TEXT NOT NULL DEFAULT '',
             path         TEXT NOT NULL DEFAULT '',
@@ -536,7 +536,7 @@ def _audit_scope_events(res: Resolution, *, tool: str) -> None:
             _ensure_scope_schema(conn)
             conn.executemany(
                 "INSERT INTO project_scope_events "
-                "(tool_name, story_id, project_id, project_name, path, reason, created_at) "
+                "(tool_name, issue_id, project_id, project_name, path, reason, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
@@ -577,6 +577,13 @@ def list_scope_events(limit: int = 50) -> list:
             ).fetchall()
         finally:
             conn.close()
+        out = []
+        for r in rows:
+            d = dict(r)
+            # 对外字段名保持 story_id（DB 列已改 issue_id）
+            d.setdefault("story_id", d.get("issue_id", ""))
+            out.append(d)
+        return out
     except Exception as exc:  # noqa: BLE001 - 查询失败 = 没有事件，不是错误
         logger.warning("project_context: scope audit read failed: %s", exc)
         return []

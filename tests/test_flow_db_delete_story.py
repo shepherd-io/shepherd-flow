@@ -6,9 +6,9 @@
   含 flow_bugs 数据的 Story 删除中断、审批 approved 后 Story 残留。
 
   修复：
-  1. delete_story 的 flow_bugs 删除改为 `WHERE story_id = ?`（真实库
-     flow_bugs 有 story_id 列 + ON DELETE CASCADE 外键）
-  2. ensure_schema 的 flow_bugs 定义同步为 story_id 结构（与真实库一致，
+  1. delete_story 的 flow_bugs 删除改为 `WHERE issue_id = ?`（真实库
+     flow_bugs 有 issue_id 列 + ON DELETE CASCADE 外键）
+  2. ensure_schema 的 flow_bugs 定义同步为 issue_id 结构（与真实库一致，
      否则新建库会复现 task_id 旧结构 bug）
 
 本文件直接测 db.py 的真实 SQL（不经 mock），用临时 DB 隔离，
@@ -43,25 +43,25 @@ def _insert_story_with_relations(env, story_id: str = "story-test-0001") -> None
         (story_id, "Test Story", "open"),
     )
     conn.execute(
-        "INSERT INTO flow_phases (id, story_id, title, sequence) VALUES (?, ?, ?, 1)",
+        "INSERT INTO flow_phases (id, issue_id, title, sequence) VALUES (?, ?, ?, 1)",
         (f"ph-{story_id}", story_id, "Phase 1"),
     )
     conn.execute(
-        "INSERT INTO flow_tasks (id, phase_id, story_id, title, sequence) VALUES (?, ?, ?, ?, 1)",
+        "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence) VALUES (?, ?, ?, ?, 1)",
         (f"tk-{story_id}", f"ph-{story_id}", story_id, "Task 1"),
     )
     # flow_bugs 走真实库结构（story_id 列 + 外键）
     conn.execute(
-        "INSERT INTO flow_bugs (id, story_id, title, severity, status) VALUES (?, ?, ?, 'high', 'open')",
+        "INSERT INTO flow_bugs (id, issue_id, title, severity, status) VALUES (?, ?, ?, 'high', 'open')",
         (f"bug-{story_id}", story_id, "Bug 1"),
     )
     conn.execute(
-        "INSERT INTO flow_progress_log (report_id, story_id, task_id, status, progress_pct, summary) "
+        "INSERT INTO flow_progress_log (report_id, issue_id, task_id, status, progress_pct, summary) "
         "VALUES (?, ?, ?, 'in_progress', 50, 'half')",
         (f"rpt-{story_id}", story_id, f"tk-{story_id}"),
     )
     conn.execute(
-        "INSERT INTO issue_approvals (approval_id, story_id, action, status) VALUES (?, ?, 'delete', 'pending')",
+        "INSERT INTO issue_approvals (approval_id, issue_id, action, status) VALUES (?, ?, 'delete', 'pending')",
         (f"apv-{story_id}", story_id),
     )
     conn.commit()
@@ -71,7 +71,7 @@ def _insert_story_with_relations(env, story_id: str = "story-test-0001") -> None
 def _count(env, table: str, story_id: str) -> int:
     conn = env.conn()
     n = conn.execute(
-        f"SELECT count(*) FROM {table} WHERE story_id = ?", (story_id,)
+        f"SELECT count(*) FROM {table} WHERE issue_id = ?", (story_id,)
     ).fetchone()[0]
     conn.close()
     return n
@@ -115,7 +115,7 @@ def test_delete_story_story_without_bugs_still_works(flow_env):
     story_id = "story-test-0002"
     _insert_story_with_relations(flow_env, story_id)
     conn = flow_env.conn()
-    conn.execute("DELETE FROM flow_bugs WHERE story_id = ?", (story_id,))
+    conn.execute("DELETE FROM flow_bugs WHERE issue_id = ?", (story_id,))
     conn.commit()
     conn.close()
 
@@ -123,7 +123,7 @@ def test_delete_story_story_without_bugs_still_works(flow_env):
     assert _count(flow_env, "flow_bugs", story_id) == 0
 
 
-def test_ensure_schema_flow_bugs_has_story_id_column(tmp_path):
+def test_ensure_schema_flow_bugs_has_issue_id_column(tmp_path):
     """ensure_schema 建出的 flow_bugs 是 story_id 结构（新库不再复现 task_id bug）."""
     db_path = str(tmp_path / "fresh.db")
     conn = sqlite3.connect(db_path)
@@ -141,7 +141,7 @@ def test_ensure_schema_flow_bugs_has_story_id_column(tmp_path):
     cols = [row[1] for row in conn.execute("PRAGMA table_info(flow_bugs)")]
     conn.close()
 
-    assert "story_id" in cols, f"flow_bugs 应含 story_id 列，实际列: {cols}"
+    assert "issue_id" in cols, f"flow_bugs 应含 issue_id 列，实际列: {cols}"
     assert "task_id" not in cols, f"flow_bugs 不应再有 task_id 列，实际列: {cols}"
 
 

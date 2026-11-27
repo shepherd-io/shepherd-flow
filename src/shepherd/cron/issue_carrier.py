@@ -303,7 +303,7 @@ def resolve_story(
 
     existing = get_story_binding(job_id, key)
     if existing:
-        story_id = str(existing["story_id"])
+        story_id = str(existing["issue_id"])
         if issue_exists(story_id):
             touch_story_binding(job_id, key)
             logger.info("Cron job %s 复用 Story %s (mode=%s)", job_id, story_id, mode)
@@ -360,7 +360,7 @@ def is_recurring_story(story_id: str) -> bool | None:
     ensure_schema()
     with _tx() as conn:
         rows = conn.execute(
-            "SELECT mode FROM cron_story_bindings WHERE story_id = ?", (sid,)
+            "SELECT mode FROM cron_story_bindings WHERE issue_id = ?", (sid,)
         ).fetchall()
     modes = {str(r["mode"] or "").strip() for r in rows}
     if not modes:

@@ -593,7 +593,7 @@ async def test_bridged_flute_task_persists_the_flute_session_binding(tmp_path, m
         conn.close()
     assert rows, "scope='flute' 的绑定从未落行 ⇒ 分身会话与 Story 无绑定（缺陷 3）"
     row = dict(rows[0])
-    assert row["story_id"] == env.story.id
+    assert row["issue_id"] == env.story.id
     assert row["flute_conv_id"] == "conv-42"
     assert row["session_id"] == (sid or "")
 
@@ -606,14 +606,14 @@ async def test_wake_handoff_anchor_carries_the_story_id(tmp_path, monkeypatch):
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
-            "SELECT story_id, conversation_id, metadata FROM avatar_handoff "
+            "SELECT issue_id, conversation_id, metadata FROM avatar_handoff "
             "ORDER BY id DESC"
         ).fetchall()
     finally:
         conn.close()
     assert rows, "唤醒段结束没有回注任何结论"
     row = dict(rows[0])
-    assert row["story_id"] == env.story.id, \
+    assert row["issue_id"] == env.story.id, \
         f"回注锚点 story_id 为空 ⇒ 本体接续只能靠 conversation_id 兜底：{row}"
     anchor = json.loads(row["metadata"]).get("anchor") or {}
     assert anchor.get("story_id") == env.story.id
