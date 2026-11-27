@@ -543,7 +543,7 @@ def test_bug_runs_the_same_flow_with_kind_only(world: World):
     3. 交付记录里没有任何「bug 专用」字段 —— 差异只在分类。
     """
     world.add_project(PRJ)
-    world.add_story(STORY, PRJ, kind="bug")
+    world.add_story(STORY, PRJ, type="bug")
     world.add_phase(PHASE, STORY)
     world.add_task(TASK, phase_id=PHASE, story_id=STORY)
 
@@ -552,7 +552,7 @@ def test_bug_runs_the_same_flow_with_kind_only(world: World):
 
     detail = _call(world, "GET", f"/v1/stories/{STORY}", token=developer)
     assert detail.status == 200, detail.payload
-    assert detail.payload["kind"] == "bug"
+    assert detail.payload["type"] == "bug"
 
     claim = _claim(world, developer)
     assert claim.status == 201, claim.payload

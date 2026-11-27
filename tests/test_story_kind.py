@@ -25,28 +25,28 @@ def flow_env(tmp_path, monkeypatch):
     return SimpleNamespace(db_path=db_path)
 
 
-def test_kind_defaults_to_requirement(flow_env):
+def test_type_defaults_to_story(flow_env):
     story = flow_db.create_story(title="新增导出功能")
-    assert story.kind == "requirement"
+    assert story.type == "story"
     with sqlite3.connect(flow_env.db_path) as conn:
         assert conn.execute(
-            "SELECT kind FROM flow_stories WHERE id = ?", (story.id,)
-        ).fetchone()[0] == "requirement"
+            "SELECT type FROM flow_stories WHERE id = ?", (story.id,)
+        ).fetchone()[0] == "story"
 
 
-def test_bug_is_a_story_kind_roundtrip(flow_env):
-    bug = flow_db.create_story(title="导出按钮点两次崩溃", content="复现步骤…", kind="bug")
-    assert bug.kind == "bug"
+def test_bug_is_an_issue_type(flow_env):
+    bug = flow_db.create_story(title="导出按钮点两次崩溃", content="复现步骤…", type="bug")
+    assert bug.type == "bug"
     loaded = flow_db.get_story(bug.id)
-    assert loaded.kind == "bug"
+    assert loaded.type == "bug"
 
 
-def test_tool_rejects_unknown_kind_before_writing(flow_env):
+def test_tool_rejects_unknown_type_before_writing(flow_env):
     out = asyncio.run(
-        story_tool.create_handler(entity="story", title="x", kind="incident")
+        story_tool.create_handler(entity="story", title="x", type="incident")
     )
     payload = json.loads(out)
-    assert payload["error"] == "无效的 kind"
-    assert payload["allowed"] == ["requirement", "bug"]
+    assert payload["error"] == "无效的 type"
+    assert payload["allowed"] == ["story", "bug"]
     with sqlite3.connect(flow_env.db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM flow_stories").fetchone()[0] == 0

@@ -132,6 +132,108 @@ paths:
               schema: {$ref: "#/components/schemas/ProjectPage"}
         "401": {$ref: "#/components/responses/Unauthorized"}
 
+  /v1/projects/{projectId}/issues:
+    get:
+      tags: [read]
+      summary: 项目内 Issue（工作项；服务端按成员关系过滤）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: status
+          in: query
+          schema: {type: string, description: 原值透传，不做映射}
+        - name: type
+          in: query
+          schema: {type: string, enum: [story, bug], description: 按工作项类型过滤}
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssuePage"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    post:
+      tags: [delivery]
+      summary: 建 Issue（工作项；type=story|bug）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/IssueInput"}
+      responses:
+        "201":
+          description: 已创建（返回项目级编号 issue_key，如 PAY-12）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Issue"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/issues/{issueId}:
+    get:
+      tags: [read]
+      summary: Issue 详情（含 phases 与 tasks；issueId 可为内部 id 或 KEY-123）
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueDetail"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/issues/{issueId}/flow:
+    get:
+      tags: [read]
+      summary: Issue 的 Flow 实例（名称、版本、绑定状态）
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/FlowInstance"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/issues/{issueId}/events:
+    get:
+      tags: [read]
+      summary: Issue 审计事件增量读（append-only）
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/After"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EventPage"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/projects/{projectId}/stories:
     get:
       tags: [read]
@@ -777,6 +879,49 @@ components:
           description: 工作项分类；不改变 claim / delivery / acceptance 状态机
         updated_at_ms: {type: integer}
         created_at_ms: {type: integer}
+
+    Issue:
+      type: object
+      properties:
+        issue_id: {type: string}
+        issue_key: {type: string, description: 项目级编号，如 PAY-12；空 = 尚未分配}
+        type: {type: string, enum: [story, bug]}
+        story_id: {type: string, description: "deprecated：等于 issue_id"}
+        project_id: {type: string}
+        title: {type: string}
+        status: {type: string, description: 原值透传}
+        revision: {type: integer}
+        story_owner: {type: string}
+        assignee: {type: string}
+        flow: {type: string}
+        updated_at_ms: {type: integer}
+        created_at_ms: {type: integer}
+
+    IssueInput:
+      type: object
+      required: [title]
+      properties:
+        title: {type: string}
+        content: {type: string}
+        type: {type: string, enum: [story, bug], default: story}
+        flow: {type: string}
+        source_ref: {type: string, description: 外部系统引用（可选）}
+
+    IssuePage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Issue"}
+        next_cursor: {type: [string, "null"]}
+
+    IssueDetail:
+      allOf:
+        - $ref: "#/components/schemas/Issue"
+        - type: object
+          properties:
+            phases: {type: array, items: {type: object}}
+            tasks: {type: array, items: {type: object}}
 
     StoryPage:
       type: object

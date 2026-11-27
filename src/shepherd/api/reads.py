@@ -113,8 +113,15 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _story_row(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    issue_id = str(row["id"] or "")
     return {
-        "id": str(row["id"] or ""),
+        # 🏷 对外术语：Issue（工作项）。``story_id`` / ``id`` 保留一版兼容
+        "issue_id": issue_id,
+        "issue_key": str(row["issue_key"] or "") if "issue_key" in keys else "",
+        "type": str(row["type"] or "story") if "type" in keys else "story",
+        "id": issue_id,
+        "story_id": issue_id,
         "project_id": str(row["project_id"] or ""),
         "title": str(row["title"] or ""),
         "status": str(row["status"] or ""),
@@ -122,7 +129,6 @@ def _story_row(row: sqlite3.Row) -> dict[str, Any]:
         "story_owner": str(row["story_owner"] or ""),
         "assignee": str(row["assignee"] or ""),
         "flow": str(row["flow"] or ""),
-        "kind": str(row["kind"] or "requirement") if "kind" in row.keys() else "requirement",
         "updated_at_ms": db_access.local_ms(row["updated_at"]),
         "created_at_ms": db_access.local_ms(row["created_at"]),
     }
@@ -256,6 +262,7 @@ def list_stories(
     uid: str,
     *,
     status: str | None = None,
+    issue_type: str | None = None,
     cursor: str | None = None,
     limit: Any = pagination.LIMIT_DEFAULT,
     action: str = ACTION_STORY_READ,
@@ -275,12 +282,17 @@ def list_stories(
     if status_filter:
         status_clause = " AND s.status = ?"
         params.append(status_filter)
+    type_filter = (issue_type or "").strip().lower()
+    if type_filter:
+        status_clause += " AND s.type = ?"
+        params.append(type_filter)
     params.extend([after_updated, after_updated, after_id, page_size + 1])
 
     rows = conn.execute(
         "SELECT s.id AS id, s.project_id AS project_id, s.title AS title,"
         " s.status AS status, s.revision AS revision, s.owner AS story_owner,"
-        " s.assignee AS assignee, s.flow AS flow, s.kind AS kind,"
+        " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
+        " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM flow_stories s"
         " JOIN story_project_bindings b"
@@ -319,16 +331,17 @@ def get_story(
     row = conn.execute(
         "SELECT s.id AS id, s.project_id AS project_id, s.title AS title,"
         " s.status AS status, s.revision AS revision, s.owner AS story_owner,"
-        " s.assignee AS assignee, s.flow AS flow, s.kind AS kind,"
+        " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
+        " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM flow_stories s"
         " JOIN story_project_bindings b ON b.story_id = s.id AND b.unbound_at IS NULL"
-        " WHERE s.id = ?"
+        " WHERE (s.id = ? OR s.issue_key = ?)"
         "   AND EXISTS (SELECT 1 FROM project_members pm"
         "               WHERE pm.project_id = b.project_id AND pm.uid = ?"
         f"                 AND pm.revoked_at_ms IS NULL AND pm.role IN ({placeholder}))"
         " LIMIT 1",
-        (story_id, uid, *roles),
+        (story_id, story_id.strip().upper(), uid, *roles),
     ).fetchone()
     if row is None:
         return None
@@ -363,6 +376,18 @@ def get_story(
 
 
 # ── /v1/stories/{id}/flow ────────────────────────────────────────────────
+
+def resolve_issue_id(conn: sqlite3.Connection, ident: str) -> str:
+    """把 ``issue_id`` 或 ``KEY-123`` 解析成内部 id；解析不到原样返回。"""
+    raw = str(ident or "").strip()
+    if not raw:
+        return raw
+    row = conn.execute(
+        "SELECT id FROM flow_stories WHERE id = ? OR issue_key = ? LIMIT 1",
+        (raw, raw.upper()),
+    ).fetchone()
+    return str(row["id"]) if row is not None else raw
+
 
 def get_story_flow(conn: sqlite3.Connection, story_id: str, uid: str) -> dict[str, Any] | None:
     """Flow 实例：名称 / **绑定时刻的模板快照** / 绑定状态 + 阶段。

@@ -544,7 +544,7 @@ def create_story(
     flow: str = "",
     source_type: str = "",
     source_ref: str = "",
-    kind: str = "requirement",
+    type: str = "story",
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
@@ -560,9 +560,9 @@ def create_story(
     project_s = str(project_id or "").strip()
     if not project_s or not title_s:
         return _fail(CODE_INVALID_ARGUMENT, "project_id 与 title 必填")
-    kind_s = str(kind or "requirement").strip().lower()
-    if kind_s not in ("requirement", "bug"):
-        return _fail(CODE_INVALID_ARGUMENT, "kind 只能是 requirement 或 bug")
+    type_s = str(type or "story").strip().lower()
+    if type_s not in ("story", "bug"):
+        return _fail(CODE_INVALID_ARGUMENT, "type 只能是 story 或 bug")
     now = _now(now_ms)
     body = {
         "project_id": project_s,
@@ -571,7 +571,7 @@ def create_story(
         "assignee": assignee,
         "story_owner": story_owner,
         "flow": flow,
-        "kind": kind_s,
+        "type": type_s,
     }
     try:
         with _transaction(conn, path=path) as conn:
@@ -593,7 +593,7 @@ def create_story(
                 "INSERT INTO flow_stories "
                 "(id, title, content, status, assignee, user_id, source_type, source_ref,"
                 " created_by_incarnation, owner, reply_channel, flow, flow_status,"
-                " created_at, updated_at, revision, project_id, kind) "
+                " created_at, updated_at, revision, project_id, type) "
                 "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, '',"
                 " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, '', ?)",
                 (
@@ -606,7 +606,7 @@ def create_story(
                     str(source_ref or ""),
                     owner_s,
                     str(flow or ""),
-                    kind_s,
+                    type_s,
                 ),
             )
             conn.execute(
@@ -615,6 +615,9 @@ def create_story(
                 "VALUES (?, ?, ?, '', 'api', datetime('now', 'localtime'))",
                 (story_id, project_s, subject.uid),
             )
+            from . import issues as issue_store
+
+            issue_key = issue_store.assign_issue_key(conn, story_id, project_s)
             _emit(
                 conn,
                 "story.created",
@@ -633,12 +636,14 @@ def create_story(
                 "",
                 201,
                 {
-                    "story_id": story_id,
+                    "issue_id": story_id,
+                    "story_id": story_id,  # 兼容旧字段（deprecated）
+                    "issue_key": issue_key,
                     "project_id": project_s,
                     "title": title_s,
                     "status": "open",
                     "story_owner": owner_s,
-                    "kind": kind_s,
+                    "type": type_s,
                     "revision": 0,
                 },
                 revision=0,
@@ -3703,3 +3708,7 @@ __all__ = [
     "start_run",
     "submit_delivery",
 ]
+
+
+#: 术语升级（Issue = 旧 Story）：对外用 ``create_issue``，旧名保留一版
+create_issue = create_story

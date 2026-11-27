@@ -48,6 +48,7 @@ PENDING_WRITE_OPS: frozenset[str] = frozenset()
 #: :func:`shepherd.api.app.served_operations` 里，且不能再出现在 ``PENDING_WRITE_OPS``。
 IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
     {
+        "POST /v1/projects/{projectId}/issues",
         "POST /v1/tasks/{taskId}/claims",
         "DELETE /v1/claims/{claimId}",
         "POST /v1/claims/{claimId}/runs",
@@ -90,6 +91,11 @@ SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {}
 
 #: 已销账的十一个操作各自的「契约合法」样例（用来证明它们**不再是 501**）。
 IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
+    "POST /v1/projects/{projectId}/issues": (
+        "POST",
+        "/v1/projects/prj-missing/issues",
+        {"title": "样例工作项", "type": "bug"},
+    ),
     "POST /v1/tasks/{taskId}/claims": (
         "POST",
         "/v1/tasks/task-1/claims",

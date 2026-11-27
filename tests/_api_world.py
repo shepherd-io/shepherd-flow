@@ -143,17 +143,17 @@ class World:
         created_at: str = TS0,
         flow: str = "",
         revision: int = 0,
-        kind: str = "requirement",
+        type: str = "story",
         conn: sqlite3.Connection | None = None,
     ) -> str:
         """Story + 有效项目绑定（写绑定表，project_id 由触发器投影到 flow_stories）。"""
         target = conn or self._conn
         target.execute(
             "INSERT INTO flow_stories (id, title, status, owner, assignee, flow,"
-            " created_at, updated_at, revision, kind)"
+            " created_at, updated_at, revision, type)"
             " VALUES (?, ?, ?, 'owner-x', '', ?, ?, ?, ?, ?)",
             (story_id, title or f"title-{story_id}", status, flow, created_at,
-             updated_at, revision, kind),
+             updated_at, revision, type),
         )
         target.execute(
             "INSERT INTO story_project_bindings (story_id, project_id, bound_by, reason, source,"

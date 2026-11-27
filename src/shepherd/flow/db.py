@@ -39,10 +39,13 @@ class FlowStory:
     # ── 批 4：删除与人类覆盖留痕（迁移 026）──
     deleted_at_ms: int = 0      # 非空 = 已软删（只对已开闸项目生效）
     archived_override_reason: str = ""  # 非空 = 这次归档是人类显式覆盖（永久显示）
-    # ── 工作项分类（运行时补列；老库默认 requirement）──
-    # ``requirement`` = 需求/变更；``bug`` = 已有需求的缺陷。
-    # **同一套流程**：kind 只影响「这是什么」，不影响 claim/deliver/accept。
-    kind: str = "requirement"
+    # ── Issue 类型（运行时补列；老库默认 story）──
+    # ``story`` = 需求/变更；``bug`` = 已有需求的缺陷。
+    # **同一套流程**：type 只影响「这是什么」，不影响 claim/deliver/accept。
+    type: str = "story"
+    # 项目级编号：``<项目 KEY>-<序号>``，如 ``PAY-12``；空 = 尚未绑定项目
+    issue_key: str = ""
+    issue_number: int = 0
 
 @dataclass
 class FlowPhase:
@@ -357,8 +360,12 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 031（实例固定模板版本：绑定时刻的快照；存量行默认空串 = 老行，读侧标 legacy）
     ("story_flow_bindings", "flow_version", "TEXT NOT NULL DEFAULT ''"),
     ("story_flow_bindings", "flow_digest", "TEXT NOT NULL DEFAULT ''"),
-    # 033（工作项分类：requirement / bug；存量行 = requirement）
-    ("flow_stories", "kind", "TEXT NOT NULL DEFAULT 'requirement'"),
+    # 033（Issue 类型：story / bug；存量行 = story）
+    ("flow_stories", "type", "TEXT NOT NULL DEFAULT 'story'"),
+    ("flow_stories", "issue_key", "TEXT NOT NULL DEFAULT ''"),
+    ("flow_stories", "issue_number", "INTEGER NOT NULL DEFAULT 0"),
+    # 034（项目级 Issue 编号：项目 KEY）
+    ("projects", "project_key", "TEXT NOT NULL DEFAULT ''"),
     # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
     ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
 )
@@ -452,7 +459,9 @@ def ensure_schema() -> None:
             reply_channel TEXT NOT NULL DEFAULT 'none',
             flow        TEXT NOT NULL DEFAULT '',
             flow_status TEXT NOT NULL DEFAULT '',
-            kind        TEXT NOT NULL DEFAULT 'requirement',
+            type        TEXT NOT NULL DEFAULT 'story',
+            issue_key   TEXT NOT NULL DEFAULT '',
+            issue_number INTEGER NOT NULL DEFAULT 0,
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             archived_at TEXT
@@ -576,11 +585,20 @@ def ensure_schema() -> None:
         CREATE TABLE IF NOT EXISTS projects (
             id          TEXT PRIMARY KEY,
             name        TEXT NOT NULL,                      -- 人类可读键（调用方按名引用，如 "shepherd"）
+            project_key TEXT NOT NULL DEFAULT '',           -- Issue 编号前缀（如 PAY），空 = 尚未分配
             description TEXT NOT NULL DEFAULT '',
             created_by  TEXT NOT NULL DEFAULT '',
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_name ON projects(name);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_key ON projects(project_key)
+            WHERE project_key != '';
+
+        -- 项目级 Issue 序号：只增不减，号不复用
+        CREATE TABLE IF NOT EXISTS project_issue_seq (
+            project_id  TEXT PRIMARY KEY,
+            next_value  INTEGER NOT NULL DEFAULT 1
+        );
 
         CREATE TABLE IF NOT EXISTS project_paths (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -599,6 +617,9 @@ def ensure_schema() -> None:
         -- §十「唯一默认（primary）+ 多路径在搜索侧聚合」⇒ 项目内 primary 唯一
         CREATE UNIQUE INDEX IF NOT EXISTS idx_pp_primary ON project_paths(project_id)
             WHERE role = 'primary';
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_key ON flow_stories(issue_key)
+            WHERE issue_key != '';
 
         CREATE TABLE IF NOT EXISTS story_project_bindings (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1012,6 +1033,20 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         if columns and column not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             added.add(f"{table}.{column}")
+
+    # 034：项目 KEY / Issue 编号（索引与序号表；列在上面已补）
+    conn.executescript(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_key ON projects(project_key)
+            WHERE project_key != '';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_key ON flow_stories(issue_key)
+            WHERE issue_key != '';
+        CREATE TABLE IF NOT EXISTS project_issue_seq (
+            project_id  TEXT PRIMARY KEY,
+            next_value  INTEGER NOT NULL DEFAULT 1
+        );
+        """
+    )
 
     # jscpd:ignore-start
     # ↑ 有意副本：这段 DDL 与 ``migrations/023·024·025`` 逐条一致 —— 迁移文件是
@@ -1578,7 +1613,7 @@ def create_story(
     flow_status: str = "",
     created_by_incarnation: str = "",
     owner: str = "",
-    kind: str = "requirement",
+    type: str = "story",
 ) -> FlowStory:
     """创建 Story：title（摘要）与 content（完整需求）分开落库。
 
@@ -1605,13 +1640,13 @@ def create_story(
     conn.execute(
         "INSERT INTO flow_stories "
         "(id, title, content, assignee, user_id, source_type, source_ref,"
-        " created_by_incarnation, owner, reply_channel, flow, flow_status, kind) "
+        " created_by_incarnation, owner, reply_channel, flow, flow_status, type) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             story_id, title, content, assignee, user_id,
             source_type, source_ref, created_by, owner_clean,
             reply_channel or "none", flow, flow_status,
-            (kind or "requirement").strip() or "requirement",
+            (type or "story").strip() or "story",
         ),
     )
     conn.commit()
@@ -2121,7 +2156,9 @@ def _row_to_story(row: sqlite3.Row) -> FlowStory:
         flow_status=_col("flow_status"),
         deleted_at_ms=int(_col("deleted_at_ms", 0) or 0),
         archived_override_reason=_col("archived_override_reason"),
-        kind=_col("kind", "requirement") or "requirement",
+        type=_col("type", "story") or "story",
+        issue_key=_col("issue_key"),
+        issue_number=int(_col("issue_number", 0) or 0),
     )
 
 

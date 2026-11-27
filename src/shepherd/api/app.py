@@ -114,9 +114,13 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # 契约外（未进 api-v1.yaml）：状态语义自查表。刻意保留，并在一致性测试里
     # 显式登记为 UNCONTRACTED_SERVED ——「实现多出来的接口」也必须留痕。
     RouteSpec("GET", "/v1/meta/status-semantics", "status_semantics"),
+    RouteSpec("GET", "/v1/projects/{projectId}/issues", "project_stories"),
     RouteSpec("GET", "/v1/projects/{projectId}/stories", "project_stories"),
+    RouteSpec("GET", "/v1/issues/{issueId}", "story_detail"),
     RouteSpec("GET", "/v1/stories/{storyId}", "story_detail"),
+    RouteSpec("GET", "/v1/issues/{issueId}/flow", "story_flow"),
     RouteSpec("GET", "/v1/stories/{storyId}/flow", "story_flow"),
+    RouteSpec("GET", "/v1/issues/{issueId}/events", "story_events"),
     RouteSpec("GET", "/v1/stories/{storyId}/events", "story_events"),
     #: 幂等结果查询（批次 E）：只读幂等表，**不重放副作用**。
     RouteSpec("GET", "/v1/operations/{key}", "idempotency_result"),
@@ -127,6 +131,9 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
 #: 指派三态补齐：拒绝一个）。
 #: 命中后：鉴权 → 传输解析 → ``flow/commands.py``（事务与 SQL 全在那边）。
 _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
+    RouteSpec(
+        "POST", "/v1/projects/{projectId}/issues", "create_issue", body_required=True
+    ),
     RouteSpec("POST", "/v1/tasks/{taskId}/claims", "claim_task", body_required=True),
     RouteSpec("DELETE", "/v1/claims/{claimId}", "release_claim", body_required=True),
     RouteSpec("POST", "/v1/claims/{claimId}/runs", "start_run", body_required=True),
@@ -254,11 +261,14 @@ class ApiApp:
         request_id = _request_id(headers)
         del client  # 来源地址不参与任何判定
         try:
-            return self._dispatch(method.upper(), target, headers, body, request_id)
+            response = self._dispatch(method.upper(), target, headers, body, request_id)
         except errors.ApiError as exc:
-            return _error_response(exc, request_id)
+            response = _error_response(exc, request_id)
         except Exception as exc:  # noqa: BLE001 - 500 也要有信封与 request_id
-            return _error_response(errors.internal_error(type(exc).__name__), request_id)
+            response = _error_response(errors.internal_error(type(exc).__name__), request_id)
+        # 信封逐字同构：成功与失败都带同一个 request id（排障靠它对日志）
+        response.headers.setdefault("X-Request-Id", request_id)
+        return response
 
     # ── 路由 ────────────────────────────────────────────────────────────
 
@@ -301,7 +311,7 @@ class ApiApp:
                     conn,
                     who,
                     query,
-                    ident=params.get("storyId", ""),
+                    ident=params.get("storyId") or params.get("issueId", ""),
                     path=path,
                     request_id=request_id,
                 )
@@ -321,7 +331,8 @@ class ApiApp:
                     request_id=request_id,
                 )
             return self._story_route(conn, who_headers=headers, route=spec.handler,
-                                     ident=params.get("storyId") or params.get("projectId", ""),
+                                     ident=(params.get("storyId") or params.get("issueId")
+                                        or params.get("projectId", "")),
                                      query=query, path=path, request_id=request_id)
         finally:
             db_access.close_quietly(conn)
@@ -593,6 +604,7 @@ class ApiApp:
                 ident,
                 who.uid,
                 status=status,
+                issue_type=_single(query, "type"),
                 cursor=cursor,
                 limit=limit,
                 secret=self.config.cursor_secret,
@@ -609,6 +621,7 @@ class ApiApp:
             return _json(200, detail, headers={"ETag": etag})
         if route == "story_flow":
             _reject_unknown(query, ())
+            ident = reads.resolve_issue_id(conn, ident)
             flow = reads.get_story_flow(conn, ident, who.uid)
             if flow is None:
                 self._deny_story(conn, ident, who, path, request_id)
@@ -626,10 +639,42 @@ class ApiApp:
         request_id: str,
     ) -> Response:
         _reject_unknown(query, ("after", "limit"))
+        ident = reads.resolve_issue_id(conn, ident)
         self._deny_if_story_hidden(conn, ident, who, path, request_id)
         limit = pagination.clamp_limit(_single(query, "limit") or pagination.LIMIT_DEFAULT)
         payload = reads.story_events(conn, ident, after=_single(query, "after") or 0, limit=limit)
         return _json(200, payload)
+
+    # ── 写操作 · Issue 创建 ─────────────────────────────────────────────
+
+    def _create_issue(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/projects/{projectId}/issues`` —— 建工作项（story / bug）。
+
+        只建 Issue 本身；Task 由调用方按流程拆（bug 可只建一个）。返回里带项目级编号
+        ``issue_key``（如 ``PAY-12``）。
+        """
+        body = dict(request.body or {})
+        result = flow_commands.create_issue(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            title=_require_text(body, "title"),
+            content=_optional_text(body, "content") or "",
+            type=_optional_text(body, "type") or "story",
+            flow=_optional_text(body, "flow") or "",
+            source_type="api",
+            source_ref=_optional_text(body, "source_ref") or "",
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(
+            request,
+            credential,
+            result,
+            ("issue_id", "issue_key", "story_id", "project_id", "title", "type", "status"),
+        )
 
     # ── 写操作（批次 B：claims 三件）──────────────────────────────────────
 
@@ -996,7 +1041,7 @@ def _reject_unknown(query: dict[str, list[str]], allowed: tuple[str, ...]) -> No
 
 def _paging_params(query: dict[str, list[str]]) -> tuple[str, str]:
     """列表接口的公共参数：``limit`` / ``cursor``（**没有** offset、没有身份参数）。"""
-    _reject_unknown(query, ("limit", "cursor", "status"))
+    _reject_unknown(query, ("limit", "cursor", "status", "type"))
     limit = _single(query, "limit") or pagination.LIMIT_DEFAULT
     cursor = _single(query, "cursor")
     return limit, cursor
@@ -1547,6 +1592,7 @@ def _record_write_denial(
 
 #: 已接上命令服务的 handler（**唯一**注册点：路由表里的 handler 名 → 方法）。
 _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
+    "create_issue": ApiApp._create_issue,
     "claim_task": ApiApp._claim_task,
     "release_claim": ApiApp._release_claim,
     "start_run": ApiApp._start_run,

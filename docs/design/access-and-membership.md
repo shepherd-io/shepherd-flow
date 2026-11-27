@@ -106,18 +106,20 @@ MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只
 - 需求 = 新增 / 变更
 - bug = 已有需求没做好的部分
 
-所以不建第二套状态机，只给 Story 加分类：
+所以不建第二套状态机，只给 Issue 加 `type` 分类：
 
 列由 `ensure_schema` 的运行时补列落地（`_RUNTIME_COLUMN_DDL`，与迁移基线同构）；
 生产 `flow.db` 不跑 MigrationRunner，因此这里**不能只写迁移文件**。
 
-- `kind ∈ {requirement, bug}`，默认 `requirement`
+- `type ∈ {story, bug}`，默认 `story`
 - **claim / delivery / acceptance 一字不改**：bug 交付同样进 `delivery_manifests`，同样要独立验收
 - 「步骤简单」表达为**少建 phase / task**，不是换流程、不是少一道验收
 - 创建入口：
-  - 智能体：`story(action="create", entity="story", kind="bug")`
-  - 命令层：`flow.commands.create_story(..., kind="bug")`
-- 读面：`GET /v1/stories/{id}` 与项目列表都返回 `kind`，客户端据此分类展示
+  - HTTP：`POST /v1/projects/{id}/issues`，body `{"title": "...", "type": "bug"}`
+  - 智能体：`story(action="create", entity="story", type="bug")`（工具名暂未改名）
+  - 命令层：`flow.commands.create_issue(..., type="bug")`
+- 读面：`GET /v1/issues/{id}` 与 `/v1/projects/{id}/issues?type=bug`；返回 `issue_id` / `issue_key`（如 `PAY-12`）/ `type`
+- 旧路径 `/v1/stories` 与字段 `story_id` 保留一版，标记 deprecated
 
 ### `flow_bugs` 表怎么办
 

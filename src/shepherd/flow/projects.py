@@ -506,6 +506,10 @@ def bind_story(
             (sid, project.id, (bound_by or "").strip(), (reason or "").strip(),
              (source or "").strip()),
         )
+        # 项目级编号：绑定的同一事务里分配（``PAY-12``）；失败一起回滚
+        from . import issues as issue_store
+
+        issue_store.assign_issue_key(conn, sid, project.id)
         conn.commit()
         binding_id = int(cur.lastrowid or 0)
     except sqlite3.IntegrityError as exc:
