@@ -92,9 +92,7 @@ def _story(
     )
     if project:
         env.conn.execute(
-            "INSERT INTO legacy_story_project_bindings (story_id, project_id, bound_by) "
-            "VALUES (?, ?, 'tester')",
-            (sid, project),
+            "UPDATE issues SET project_id = ? WHERE id = ?", (project, sid)
         )
     env.conn.commit()
     return sid

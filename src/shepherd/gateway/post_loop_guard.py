@@ -379,9 +379,13 @@ _FENCE_CMD_RE = re.compile(r"^\$?[ \t]*([A-Za-z0-9_][A-Za-z0-9_./\-]*)(?:\s|$)")
 
 #: 表名候选：SQL 语境（**带下划线**，天然排除 ``FROM the file`` 这类英文散文）
 #: 与中文「表 `x`」写法
+#: 无下划线的核心表名（``issues`` / ``tasks``）—— 只放**本库真实存在**的名字，
+#: 避免把 ``FROM the file`` 这类英文散文当成表名。
+_KNOWN_TABLE_NAMES = r"(?:issues|tasks|projects|phases|deliveries|acceptances)"
 _TABLE_CANDIDATE_RES = (
     re.compile(r"(?i)\b(?:from|into|join|update|table)\s+`([A-Za-z_][A-Za-z0-9_]*)`"),
     re.compile(r"(?i)\b(?:from|into|join|update|table)\s+([a-z_][a-z0-9_]*_[a-z0-9_]*)\b"),
+    re.compile(rf"(?i)\b(?:from|into|join|update|table)\s+({_KNOWN_TABLE_NAMES})\b"),
     re.compile(r"(?:表|数据表)\s*`([A-Za-z_][A-Za-z0-9_]*)`"),
 )
 
