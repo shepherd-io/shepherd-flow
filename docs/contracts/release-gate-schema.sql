@@ -1,6 +1,10 @@
--- 发布门禁 · 可选层（默认关闭）
+-- 发布门禁 · 可选层（默认关闭）（**历史基线 024**）
 --
--- 对应设计：docs/design/api-and-state-integrity.md §9
+-- 🕰 **这是历史基线，不是当前权威 schema。** 本文件里的 `flow_stories` / `story_id`
+--    已在 2026-11-27 的 Issue 化重构中由**运行时迁移**改名为 `issues` / `issue_id`。
+--    当前 schema 一律以 `src/shepherd/flow/db.py::ensure_schema()` 为准。
+--
+-- 对应设计：docs/design/api-and-state-integrity.md §9（表/列名已按 Issue 命名更新）
 -- 对应契约：docs/contracts/release-gate.md
 --
 -- 🔴 执行本文件**不会改变任何现有行为**：

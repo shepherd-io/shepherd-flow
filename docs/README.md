@@ -67,8 +67,8 @@
 - [design/release-gate.md](design/release-gate.md) — 门禁 fail-closed 细则：判不了 = 不放行（`check_error`）、三种「判不了」的处置、可观测性与 doctor F4
 - [contracts/release-gate.md](contracts/release-gate.md) — 门禁契约：release_gate / gate_token / 触发器兜底 / 代码托管钩子契约
 - [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，28 个操作）
-- [contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql) — 核心 schema（纯增量，13 张表，**默认安全**）
-- [contracts/release-gate-schema.sql](contracts/release-gate-schema.sql) — 门禁层（`gate_policy` 空表时完全不生效）
+- [contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql) — **历史基线（023）**：Issue 化重构前落地的核心层增量，表/列名已由运行时迁移改为 `issues` / `issue_id`；当前 schema 以 `flow/db.py::ensure_schema()` 为准
+- [contracts/release-gate-schema.sql](contracts/release-gate-schema.sql) — **历史基线（024）**：门禁层（`gate_policy` 空表时完全不生效），表/列名同上已 Issue 化
 - [api-deploy.md](api-deploy.md) — 部署只读接口：独立用户 + 只读 `flow.db` + 内网反代（权限台账 / `/ready` 排障 / 回滚）
 
 ## 文档 ↔ 代码映射

@@ -3,7 +3,11 @@ info:
   title: Shepherd Kernel API
   version: 1.0.0
   description: |
-    内核对外暴露的 Story / Flow / 任务接口。
+    内核对外暴露的 Issue（工作项）/ Flow / 任务接口。
+
+    术语：**Issue** 是唯一对外容器名（`issue_id` / `issue_key` / `type=story|bug`）。
+    旧名 Story 只作为 `type` 的取值保留；`/v1/stories*` 路径与响应里的 `story_id`
+    都是一版兼容别名（标 `deprecated`），下个大版本删除。
 
     三条全局约定：
     1. 时间统一 UTC epoch 毫秒（`*_at_ms`），响应另附 ISO8601 字符串副本。
@@ -257,10 +261,18 @@ paths:
               schema: {$ref: "#/components/schemas/EventPage"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  # ── 旧 Story 路径（兼容一版；deprecated）──────────────────────────────
+  # 别名语义：与对应 /v1/issues* 完全同构，返回体也是 Issue*。
+  # 不再有独立的 Story 模型 —— `kind` 已改 `type`，`requirement` 已改 `story`。
+
   /v1/projects/{projectId}/stories:
     get:
       tags: [read]
-      summary: 项目内 Story（服务端按成员关系过滤，客户端不得传 uid）
+      deprecated: true
+      summary: 项目内 Issue（旧路径别名；请用 /v1/projects/{projectId}/issues）
+      description: |
+        **deprecated**：与 `GET /v1/projects/{projectId}/issues` 同一实现，
+        返回 **`IssuePage`**（不是 `StoryPage`）。新客户端直连 `/issues`。
       parameters:
         - name: projectId
           in: path
@@ -276,13 +288,17 @@ paths:
           description: ok
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/StoryPage"}
+              schema: {$ref: "#/components/schemas/IssuePage"}
         "404": {$ref: "#/components/responses/NotFound"}
 
   /v1/stories/{storyId}:
     get:
       tags: [read]
-      summary: Story 详情（含 phases 与 tasks）
+      deprecated: true
+      summary: Issue 详情（旧路径别名；请用 /v1/issues/{issueId}）
+      description: |
+        **deprecated**：与 `GET /v1/issues/{issueId}` 同一实现，返回 **`IssueDetail`**
+        （含 phases 与 tasks）。`{storyId}` 接受内部 id 或 `KEY-123`。
       parameters:
         - $ref: "#/components/parameters/StoryId"
       responses:
@@ -292,13 +308,15 @@ paths:
             ETag: {$ref: "#/components/headers/ETag"}
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/StoryDetail"}
+              schema: {$ref: "#/components/schemas/IssueDetail"}
         "404": {$ref: "#/components/responses/NotFound"}
 
   /v1/stories/{storyId}/flow:
     get:
       tags: [read]
-      summary: Flow 实例（名称、版本、绑定状态）
+      deprecated: true
+      summary: Flow 实例（旧路径别名；请用 /v1/issues/{issueId}/flow）
+      description: "**deprecated**：与 `GET /v1/issues/{issueId}/flow` 同一实现。"
       parameters:
         - $ref: "#/components/parameters/StoryId"
       responses:
@@ -312,7 +330,9 @@ paths:
   /v1/stories/{storyId}/events:
     get:
       tags: [read]
-      summary: 审计事件增量读（append-only）
+      deprecated: true
+      summary: 审计事件增量读（旧路径别名；请用 /v1/issues/{issueId}/events）
+      description: "**deprecated**：与 `GET /v1/issues/{issueId}/events` 同一实现。"
       parameters:
         - $ref: "#/components/parameters/StoryId"
         - name: after
@@ -759,6 +779,7 @@ components:
       name: storyId
       in: path
       required: true
+      description: 旧路径别名参数：接受 Issue 内部 id 或 `KEY-123`（同 `issueId`）
       schema: {type: string}
     TaskId:
       name: taskId
@@ -775,6 +796,11 @@ components:
       in: query
       description: 不透明 keyset 游标（base64 + HMAC），禁止 offset
       schema: {type: string}
+    After:
+      name: after
+      in: query
+      description: 事件增量读游标（事件 id；只回 id 更大的行）
+      schema: {type: integer, minimum: 0, default: 0}
     Limit:
       name: limit
       in: query
@@ -885,37 +911,28 @@ components:
           items: {$ref: "#/components/schemas/Project"}
         next_cursor: {type: [string, "null"]}
 
-    Story:
+    Issue:
       type: object
       properties:
-        id: {type: string}
+        issue_id: {type: string, description: 工作项主键（内部 id）；兼容别名见 story_id}
+        issue_key: {type: string, description: 项目级编号，如 PAY-12；空 = 尚未分配}
+        type:
+          type: string
+          enum: [story, bug]
+          description: |
+            工作项类型 —— `story`（需求）| `bug`（缺陷）。
+            原 `kind` 枚举 `[requirement, bug]` 已废：响应里只有 `type`，不再有 `kind`。
+            分类不改变 claim / delivery / acceptance 状态机。
+        parent_issue_id: {type: string, description: 父工作项内部 id；空 = 顶层}
+        story_id:
+          type: string
+          deprecated: true
+          description: 兼容别名，恒等于 issue_id；新客户端只用 issue_id
         project_id: {type: string}
         title: {type: string}
         status: {type: string, description: 原值透传}
         revision: {type: integer}
         story_owner: {type: string, description: 派发权归属，与项目 owner 角色无关}
-        assignee: {type: string}
-        flow: {type: string}
-        kind:
-          type: string
-          enum: [requirement, bug]
-          description: 工作项分类；不改变 claim / delivery / acceptance 状态机
-        updated_at_ms: {type: integer}
-        created_at_ms: {type: integer}
-
-    Issue:
-      type: object
-      properties:
-        issue_id: {type: string}
-        issue_key: {type: string, description: 项目级编号，如 PAY-12；空 = 尚未分配}
-        type: {type: string, enum: [story, bug]}
-        parent_issue_id: {type: string, description: 父工作项内部 id；空 = 顶层}
-        story_id: {type: string, description: "deprecated：等于 issue_id"}
-        project_id: {type: string}
-        title: {type: string}
-        status: {type: string, description: 原值透传}
-        revision: {type: integer}
-        story_owner: {type: string}
         assignee: {type: string}
         flow: {type: string}
         updated_at_ms: {type: integer}
@@ -961,16 +978,12 @@ components:
         - $ref: "#/components/schemas/Issue"
         - type: object
           properties:
-            phases: {type: array, items: {type: object}}
-            tasks: {type: array, items: {type: object}}
-
-    StoryPage:
-      type: object
-      properties:
-        items:
-          type: array
-          items: {$ref: "#/components/schemas/Story"}
-        next_cursor: {type: [string, "null"]}
+            phases:
+              type: array
+              items: {$ref: "#/components/schemas/Phase"}
+            tasks:
+              type: array
+              items: {$ref: "#/components/schemas/Task"}
 
     Phase:
       type: object
@@ -996,27 +1009,18 @@ components:
           type: array
           items: {type: string}
 
-    StoryDetail:
-      allOf:
-        - $ref: "#/components/schemas/Story"
-        - type: object
-          properties:
-            phases:
-              type: array
-              items: {$ref: "#/components/schemas/Phase"}
-            tasks:
-              type: array
-              items: {$ref: "#/components/schemas/Task"}
-
     FlowInstance:
       type: object
       properties:
-        story_id: {type: string}
+        story_id:
+          type: string
+          deprecated: true
+          description: 兼容别名，恒等于 issue_id；新客户端只用 issue_id
         flow: {type: string}
         flow_version:
           type: string
           description: >-
-            绑定时刻模板声明的版本（快照，落在 story_flow_bindings 行上）。
+            绑定时刻模板声明的版本（快照，落在 issue_flow_bindings 行上）。
             模板后续更新**不改变**本值；老行（031 之前）为空串。
         flow_digest:
           type: string
@@ -1028,7 +1032,7 @@ components:
           enum: [binding, legacy, unbound]
           description: >-
             flow_version / flow_digest 的来源：binding = 绑定行带快照；
-            legacy = 老行（两列为空，无快照可追溯）；unbound = 这条 Story 没有绑定行。
+            legacy = 老行（两列为空，无快照可追溯）；unbound = 这条 Issue 没有绑定行。
         bound_at_ms: {type: integer}
         phases:
           type: array

@@ -114,7 +114,7 @@ Git 账号默认只发给人类。智能体在 commit 里用作者名表达「�
 1. **授予角色不超过自己的角色**
 2. **不可自我提权**，不可授给自己的分身或子 agent（`agent_relations` 已有父子边）
 3. **验收独立性不能靠角色满足**：maintainer 有验收权，但若是交付者本人或同一 owner，仍拒绝
-4. **命名必须分开**：项目 `owner` 与 `flow_stories.owner`（派发权归属）是两个概念，接口里分别叫 `project_role` 与 `story_owner`
+4. **命名必须分开**：项目 `owner` 与 `issues.owner`（派发权归属）是两个概念，接口里分别叫 `project_role` 与 `story_owner`
 
 `owner` 的授予必须人类二次确认：AI 只能提议，人类批准后生效。提议者不得自批。
 
@@ -352,7 +352,11 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 - 门禁（可选层）：`gate_policy`、`gate_tokens`
 - 运行时：`domain_events`、`idempotency_keys`
 
-对既有表的扩展只有五列：`flow_stories.revision`、`flow_stories.project_id`（绑定表的投影）、`flow_tasks.revision`、`flow_tasks.metadata`、`flow_tasks.verified_delivery_id`。全部带默认值，且现有读取路径按列名取值、忽略新增列。
+对既有表的扩展只有五列：`issues.revision`、`issues.project_id`、`flow_tasks.revision`、`flow_tasks.metadata`、`flow_tasks.verified_delivery_id`。全部带默认值，且现有读取路径按列名取值、忽略新增列。
+
+> 🏷 **项目归属的唯一真相是 `issues.project_id`**。`legacy_story_project_bindings`（原 `story_project_bindings`）
+> 已退役为**只读历史**：不再有触发器从它投影到 `issues.project_id`，也不参与任何授权/可见性判定。
+> 已编号的 Issue **不能换项目**（编号前缀含项目 KEY）。
 
 时间一律 UTC epoch 毫秒，列名 `*_at_ms`。不复用现有的本地时间字符串列做比较——跨时区会静默算错。
 
@@ -403,12 +407,12 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 ## 十五、未决事项
 
 - ~~删除语义~~ **已定（批次 4）**：已开闸项目 `delete_story()` 走**软删**
-  （`flow_stories.deleted_at_ms` + `status='deleted'`，关联行保留、读方视同不存在）；
+  （`issues.deleted_at_ms` + `status='deleted'`，关联行保留、读方视同不存在）；
   未开闸项目保持物理删除；**有交付证据**时物理删除被拒（`StoryDeleteRefused`，
   提示改用归档）。软删不删行 ⇒ 证据仍在，所以有交付记录也允许软删。
 - ~~人类 override~~ **已定（批次 4）**：飞书 `/archive <id> <原因>` ⇒ 检查照跑、
   原因必填、token 带 `override_reason`、写 `domain_events(gate.override)`、
-  原因永久留在 `flow_stories.archived_override_reason`（见 `flow/human_archive.py`）
+  原因永久留在 `issues.archived_override_reason`（见 `flow/human_archive.py`）
 - 待办提醒：派发后多久未接单要提醒谁
 - 验收标准的表结构（当前只定义了 `criteria_version` 字段）
 - 调用方的登录态如何换 API token

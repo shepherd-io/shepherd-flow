@@ -431,7 +431,7 @@ delivery / acceptance / verdict / reassign / decline）—— 记账点在
 
    - `/health` **200**（它不碰库，说明进程是活的）；
    - `/ready` **503**，`database: true`、`readonly: true`，但 `missing` 把
-     `projects / project_members / flow_stories / …` 七张表**全列了一遍**，
+     `projects / project_members / issues / …` 七张表**全列了一遍**，
      `missing_migrations: []`、`basis: surface`；
    - 带凭据的读接口 **500** `internal_error`，`details.reason=OperationalError`。
 
@@ -455,7 +455,7 @@ delivery / acceptance / verdict / reassign / decline）—— 记账点在
    ```bash
    sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
      'import sqlite3, time; c = sqlite3.connect("/var/lib/shepherd/data/flow.db"); \
-      c.execute("PRAGMA journal_mode=WAL"); c.execute("SELECT 1 FROM flow_stories").fetchone(); \
+      c.execute("PRAGMA journal_mode=WAL"); c.execute("SELECT 1 FROM issues").fetchone(); \
       time.sleep(86400)'
    ```
 

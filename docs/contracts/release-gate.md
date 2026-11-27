@@ -135,7 +135,7 @@ token 不是通行证，是「这次检查的快照凭证」。5 分钟足够从
 
 ## 四、触发器兜底
 
-`flow_stories.status` 变为 `done` 或 `archived` 时，`BEFORE UPDATE` 触发器检查是否存在匹配的未消费、未过期 token，不存在即 `RAISE(ABORT)`。
+`issues.status` 变为 `done` 或 `archived` 时，`BEFORE UPDATE` 触发器检查是否存在匹配的未消费、未过期 token，不存在即 `RAISE(ABORT)`。
 
 这一层覆盖所有路径：未来新写的代码、手工改库、卡片回调。Python 层拦不住的东西，这里能拦住。
 

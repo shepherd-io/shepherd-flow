@@ -1,6 +1,12 @@
--- 状态完整性 · 核心层（权威契约；可执行副本 = ``src/shepherd/migrations/023_state_integrity.sql``）
+-- 状态完整性 · 核心层（**历史基线 023**；可执行副本 = ``src/shepherd/migrations/023_state_integrity.sql``）
 --
--- 对应设计：docs/design/api-and-state-integrity.md
+-- 🕰 **这是历史基线，不是当前权威 schema。** 本文件里的 `flow_stories` / `story_id`
+--    已在 2026-11-27 的 Issue 化重构中由**运行时迁移**改名：
+--    表 `flow_stories` → `issues`，列 `story_id` → `issue_id`（另有 `story_flow_bindings`
+--    → `issue_flow_bindings` 等 7 张表）。当前 schema 一律以
+--    `src/shepherd/flow/db.py::ensure_schema()` 为准，本文件只用于审阅「023 当时加了什么」。
+--
+-- 对应设计：docs/design/api-and-state-integrity.md（表/列名已按 Issue 命名更新）
 -- 门禁契约：docs/contracts/release-gate.md（门禁层见 release-gate-schema.sql / 迁移 024）
 --
 -- ⚠️ 迁移编号：021 / 022 已被 business_lines 占用 ⇒ 核心层是 **023**、门禁层是 **024**。

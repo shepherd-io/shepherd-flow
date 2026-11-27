@@ -75,8 +75,8 @@ systemctl --user try-restart 'shepherd-*.service'
 改了配置、加了扩展、或想让安装器把环境重新对齐时用这条：
 
 ```bash
-env HOME=$HOME bash scripts/install.sh \
-  --dir $HOME/.shepherd/shepherd-flow \
+env HOME="$HOME" bash scripts/install.sh \
+  --dir "$HOME/.shepherd/shepherd-flow" \
   --profile <本实例 profile> --update latest
 ```
 

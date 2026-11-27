@@ -321,7 +321,7 @@
 执行方需要知道当前 Flow；此前只能从**消息正文**猜（正文里可能一个 flow 名都没有）
 ⇒ 猜不到就反问对端（权限倒挂，见 §三「通信 ≠ 调度」）。
 
-⇒ 框架按 ``story_id`` 从 ``flow_stories``（**已有** ``flow`` / ``flow_status`` 两列）
+⇒ 框架按 ``story_id``（JSON 字段，内部值即 ``issue_id``）从 ``issues``（**已有** ``flow`` / ``flow_status`` 两列）
 取一行注入：``[📋 Story: <标题> · 当前 Flow: <flow>（flow_status=<状态>）]``
 （``src/shepherd/gateway/core.py`` 的 Story 注入点）。取不到 ⇒ 只留 Story 行，**绝不臆造流程名**。
 
@@ -448,7 +448,7 @@ python -m pytest tests/test_story_owner_model.py tests/test_avatar_wiring_scope.
 ```
 
 证据口径：驱动**真实**模块（`gateway.core` 分类器 ＋ `flow.story_owner` ＋ 真 `flow.db`），
-断言落在 **DB 行**（`flow_stories` / `story_owner_log`）与分类器返回值上 —— 不做字符串匹配。
+断言落在 **DB 行**（`issues` / `issue_owner_log`）与分类器返回值上 —— 不做字符串匹配。
 
 ---
 

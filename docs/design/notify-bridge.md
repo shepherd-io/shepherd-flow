@@ -7,7 +7,7 @@
 
 ## 一、职责边界
 
-- **只读内核**：读 `domain_events`（append-only）、`flow_tasks`、`flow_stories`
+- **只读内核**：读 `domain_events`（append-only）、`flow_tasks`、`issues`
 - **只写自己**：状态库 `notify.db`（游标 + 已发事件 + 失败计数），不碰 `flow.db`
 - **只发 id**：消息体只有事件类型、`event_id`、`task_id`、`story_id`，正文永远回内核取
 - **不管投递**：离线留存、重连补投、ACK 都是牧笛的职责

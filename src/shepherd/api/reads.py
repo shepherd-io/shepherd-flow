@@ -1,6 +1,6 @@
 """对外 API · 读模型（**只读 SQL，过滤全部下推**）。
 
-契约：``docs/contracts/api-v1.yaml``（``Project`` / ``Story`` / ``StoryDetail`` /
+契约：``docs/contracts/api-v1.yaml``（``Project`` / ``Issue`` / ``IssueDetail`` /
 ``FlowInstance`` / ``Event``）
 
 四条纪律（每条都有对应测试）：

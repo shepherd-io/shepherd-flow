@@ -34,8 +34,8 @@ Project（项目）
   - 有独立的领取、交付、验收；一个 Issue 至少一个 Task
   - 不等同于 Jira 的 Task 类型（那是 backlog 项）
 - **Phase（阶段）** —— 任务的排序与分组，**不是状态**
-- **Project（项目）** —— 授权与可见性边界。`flow_stories.project_id` 是**唯一真相**，
-  不需要额外的绑定表；已编号的 Issue **不能换项目**（编号前缀含项目 KEY）
+- **Project（项目）** —— 授权与可见性边界。`issues.project_id` 是**唯一真相**，
+  不需要额外的绑定表（`legacy_story_project_bindings` 只读历史）；已编号的 Issue **不能换项目**（编号前缀含项目 KEY）
 - **Owner（所有者）** —— 派发权与验收独立性判据；**不等于 Assignee**
 - **Delivery（交付）** —— 一次不可变的交付快照（artifacts / env / commands + 摘要）
 - **Acceptance（验收）** —— 对某一个 Delivery 的一次判定（pass / reject / undecidable）
@@ -72,9 +72,9 @@ SQLite 自动改写子表外键、索引、触发器引用。
 
 ## 物理列名
 
-- 含 issue 语义的外键列统一叫 `issue_id`（原 `story_id`），共 16 张表：
+- 含 issue 语义的外键列统一叫 `issue_id`（原 `story_id`），迁移清单共 16 张表，
+  **当前存活 15 张** —— `flow_bugs` 已退役（新库不再建表；旧库若仍有该表，列名迁移仍覆盖）：
   `flow_phases` / `flow_tasks` / `flow_progress_log` / `gate_tokens` /
-  （`flow_bugs` 已退役；旧库若仍有该表，列名迁移仍覆盖） /
   `avatar_incarnations` / `avatar_queue` / `avatar_handoff` / `avatar_wake_tree` /
   `avatar_wake_refusals` / `issue_approvals` / `issue_phase_approvals` /
   `issue_flow_bindings` / `issue_triggers` / `issue_owner_log` /
