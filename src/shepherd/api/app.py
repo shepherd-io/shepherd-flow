@@ -495,7 +495,7 @@ class ApiApp:
         """项目级认证 + **非成员探测的 403 审计**（响应仍是 404，不泄露存在性）。"""
         try:
             return self._authenticate(
-                conn, headers, project_id=project_id, action=reads.ACTION_STORY_READ
+                conn, headers, project_id=project_id, action=reads.ACTION_ISSUE_READ
             )
         except errors.ApiError as exc:
             if exc.http_status == 404:
@@ -945,7 +945,7 @@ class ApiApp:
         :func:`errors.forbidden_role`）—— 成员角色不足**不是**「项目不可见」。
         """
         role = reads.role_in_project(conn, who.uid, project_id)
-        allowed = set(reads.roles_at_least(reads.ACTION_STORY_READ))
+        allowed = set(reads.roles_at_least(reads.ACTION_ISSUE_READ))
         if role and role in allowed:
             return
         exists = conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone()

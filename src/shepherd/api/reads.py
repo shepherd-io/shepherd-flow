@@ -30,7 +30,8 @@ from shepherd.flow import pagination
 
 #: 读动作名（与 ``authz.ACTION_MIN_ROLE`` 对应）。
 ACTION_PROJECT_READ = "project:read"
-ACTION_STORY_READ = "story:read"
+ACTION_ISSUE_READ = "issue:read"
+ACTION_STORY_READ = ACTION_ISSUE_READ  # 兼容别名（deprecated）
 
 
 def roles_at_least(action: str) -> tuple[str, ...]:
@@ -542,6 +543,7 @@ def operation_result(
 __all__ = [
     "ACTION_PROJECT_READ",
     "ACTION_STORY_READ",
+    "ACTION_ISSUE_READ",
     "authorized_project_ids",
     "decode_keyset",
     "get_issue",

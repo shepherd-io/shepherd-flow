@@ -578,7 +578,7 @@ def create_issue(
             broken = _precondition(conn, "create_issue")
             if broken is not None:
                 return broken
-            subject = _verify(credential, conn, now_ms=now, project_id=project_s, action="story:create")
+            subject = _verify(credential, conn, now_ms=now, project_id=project_s, action="issue:create")
             if not subject.verified:
                 return _from_subject(subject)
             if not _project_exists(conn, project_s):

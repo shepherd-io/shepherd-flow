@@ -53,10 +53,13 @@ ROLE_ORDER: dict[str, int] = {
 ACTION_MIN_ROLE: dict[str, str] = {
     # reporter
     "project:read": "reporter",
-    "story:read": "reporter",
-    "story:create": "reporter",
+    "story:read": "reporter",       # deprecated：新名 issue:read
+    "story:create": "reporter",     # deprecated：新名 issue:create
     "bug:create": "reporter",
-    "story:comment": "reporter",
+    "story:comment": "reporter",    # deprecated：新名 issue:comment
+    "issue:read": "reporter",
+    "issue:create": "reporter",
+    "issue:comment": "reporter",
     # developer
     "task:read_own": "developer",
     "task:claim": "developer",
@@ -70,8 +73,10 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "acceptance:accept": "maintainer",
     "acceptance:verdict": "maintainer",
     # owner
-    "story:archive": "owner",
-    "story:override_gate": "owner",
+    "story:archive": "owner",           # deprecated：新名 issue:archive
+    "story:override_gate": "owner",     # deprecated：新名 issue:override_gate
+    "issue:archive": "owner",
+    "issue:override_gate": "owner",
     "project:update": "owner",
     "project:member_manage": "owner",
 }
