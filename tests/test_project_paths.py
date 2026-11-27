@@ -174,7 +174,7 @@ def story(env):
 # ══ 验收 1 · 一个 Story 最多一条有效绑定（唯一索引在数据层保证）════════
 
 def test_story_cannot_bind_second_project(env, story):
-    """⭐ 一个 Story 绑**第二个** Project ⇒ **被数据层拒绝**（唯一索引生效）."""
+    """Issue 已归属项目 ⇒ 再绑别的项目被拒（编号前缀含项目 KEY，不做移动）."""
     shepherd = P.create_project("shepherd", created_by="human")
     other = P.create_project("flute-project", created_by="human")
 
@@ -184,70 +184,52 @@ def test_story_cannot_bind_second_project(env, story):
     assert first.project_id == shepherd.id
     assert first.is_active
 
-    # ① 走 API ⇒ 领域异常，且 **cause 是库的 IntegrityError**（拒绝来自约束，不是 if 判断）
     with pytest.raises(P.BindingConflict) as ei:
         P.bind_story(story.id, other.id, source="manual")
-    assert isinstance(ei.value.__cause__, sqlite3.IntegrityError)
-    assert "已有有效绑定" in str(ei.value)
+    assert "已属于项目" in str(ei.value)
+    assert P.active_binding(story.id).project_id == shepherd.id
 
-    # ② **绕过 API 直接 INSERT 同样被拒** —— 「不靠调用方自觉」的直接证据
+    # 绕过 API 直接改 project_id 同样被拒（触发器兜底）
     conn = sqlite3.connect(env.db)
     try:
         with pytest.raises(sqlite3.IntegrityError) as raw_ei:
             conn.execute(
-                "INSERT INTO story_project_bindings (story_id, project_id) VALUES (?, ?)",
-                (story.id, other.id),
+                "UPDATE flow_stories SET project_id = ? WHERE id = ?",
+                (other.id, story.id),
             )
     finally:
         conn.close()
-    assert "story_project_bindings.story_id" in str(raw_ei.value)
+    assert "issue_project_immutable" in str(raw_ei.value)
 
-    # ③ 生效的是一条**部分**唯一索引（不是全表唯一 —— 否则解绑后就再也换不了绑）
-    idx = _index_rows(env.db, "story_project_bindings")
-    assert idx["idx_spb_story_active"]["unique"] == 1
-    assert idx["idx_spb_story_active"]["partial"] == 1
-    sql = _raw(
-        env.db,
-        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_spb_story_active'",
-    )[0]["sql"]
-    assert "WHERE unbound_at IS NULL" in sql
-
-    # ④ 库里只有**一条**绑定（第二条根本没写进去），且仍指向第一个项目
-    assert len(P.list_bindings(story.id)) == 1
-    still = P.active_binding(story.id)
-    assert still is not None and still.project_id == shepherd.id
+    # 同项目重复绑 = 幂等（返回同一归属，不产生第二行/第二个号）
+    again = P.bind_story(story.id, "shepherd", source="manual")
+    assert again.project_id == shepherd.id
+    assert P.active_binding(story.id).project_id == shepherd.id
 
 
 # ══ 验收 2 · 解绑 != 删历史 ═════════════════════════════════════════
 
-def test_unbind_keeps_history_and_allows_rebind(env, story):
-    """⭐ 解绑后 ``story_project_bindings`` **保留历史行**（解绑 != 删历史）."""
+def test_numbered_issue_cannot_unbind_or_move(env, story):
+    """已编号的 Issue 不能解绑、不能换项目；归属以行上的 project_id 为准."""
     P.create_project("shepherd")
     P.create_project("flute-project")
 
-    b1 = P.bind_story(story.id, "shepherd", bound_by="human", reason="先绑 A", source="manual")
-    assert P.unbind_story(story.id, unbound_by="human") is True
-    assert P.unbind_story(story.id, unbound_by="human") is False  # 幂等：无有效绑定 ⇒ False
+    binding = P.bind_story(story.id, "shepherd", bound_by="human", source="manual")
+    assert binding.project_id
+    key = P._connect().execute(
+        "SELECT issue_key FROM flow_stories WHERE id = ?", (story.id,)
+    ).fetchone()[0]
+    assert key  # 绑定即分配编号
 
-    rows = P.list_bindings(story.id)
-    assert len(rows) == 1                       # ← 行**还在**（不是 DELETE）
-    assert rows[0].id == b1.id
-    assert rows[0].unbound_at                     # 解绑留痕（时间）
-    assert rows[0].unbound_by == "human"          # 解绑留痕（人）
-    assert rows[0].reason == "先绑 A"             # 绑定时的审计字段原样保留
-    assert rows[0].project_id == b1.project_id
-    assert rows[0].is_active is False
-    assert P.active_binding(story.id) is None
-    assert P.resolve_story_project(story.id) is None   # 解绑 ⇒ 回落到「无 Project」
+    with pytest.raises(P.ProjectConflict) as ei:
+        P.unbind_story(story.id, unbound_by="human")
+    assert "不能解绑项目" in str(ei.value)
 
-    # 有效绑定已释放 ⇒ **换绑成功**；历史变成 2 行（旧行永久保留，可审计）
-    b2 = P.bind_story(story.id, "flute-project", source="manual")
-    assert b2.is_active and b2.project_id != b1.project_id
-    rows = P.list_bindings(story.id)
-    assert [r.id for r in rows] == [b1.id, b2.id]
-    assert [r.is_active for r in rows] == [False, True]
-    rebound = P.resolve_story_project(story.id)
-    assert rebound is not None and rebound.project_name == "flute-project"
+    with pytest.raises(P.BindingConflict):
+        P.bind_story(story.id, "flute-project", source="manual")
+
+    assert P.active_binding(story.id).project_id == binding.project_id
+    assert P.resolve_story_project(story.id).project_name == "shepherd"
 
 
 # ══ 验收 3 · 多路径项目：primary + 全部路径 ═════════════════════════

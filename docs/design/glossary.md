@@ -34,7 +34,8 @@ Project（项目）
   - 有独立的领取、交付、验收；一个 Issue 至少一个 Task
   - 不等同于 Jira 的 Task 类型（那是 backlog 项）
 - **Phase（阶段）** —— 任务的排序与分组，**不是状态**
-- **Project（项目）** —— 授权与可见性边界；Issue 必须属于一个项目
+- **Project（项目）** —— 授权与可见性边界。`flow_stories.project_id` 是**唯一真相**，
+  不需要额外的绑定表；已编号的 Issue **不能换项目**（编号前缀含项目 KEY）
 - **Owner（所有者）** —— 派发权与验收独立性判据；**不等于 Assignee**
 - **Delivery（交付）** —— 一次不可变的交付快照（artifacts / env / commands + 摘要）
 - **Acceptance（验收）** —— 对某一个 Delivery 的一次判定（pass / reject / undecidable）

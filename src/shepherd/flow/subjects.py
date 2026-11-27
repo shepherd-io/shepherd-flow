@@ -560,14 +560,12 @@ def _check_task_responsible(
 
 
 def project_of_story(conn: sqlite3.Connection | None, story_id: str) -> str:
-    """Story 的项目归属 —— 真相在 ``story_project_bindings``，``project_id`` 只是投影。"""
-    if conn is None or not story_id or not guard.has_table(conn, "story_project_bindings"):
+    """Issue 的项目归属 —— 真相在 ``flow_stories.project_id``。"""
+    if conn is None or not story_id:
         return ""
     try:
         row = conn.execute(
-            "SELECT project_id FROM story_project_bindings "
-            "WHERE story_id = ? AND unbound_at IS NULL ORDER BY id DESC LIMIT 1",
-            (story_id,),
+            "SELECT project_id FROM flow_stories WHERE id = ?", (story_id,)
         ).fetchone()
         return str(row[0] or "").strip() if row is not None else ""
     except Exception:  # noqa: BLE001

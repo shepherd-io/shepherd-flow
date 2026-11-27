@@ -484,14 +484,12 @@ def bind_story(
     reason: str = "",
     source: str = "",
 ) -> StoryProjectBinding:
-    """绑定 Story <-> Project · Bind.
+    """把 Issue 归到项目下 · Assign project.
 
-    🔴 **一个 Story 最多一条有效绑定**（§九 1）。已有有效绑定 ⇒ :class:`BindingConflict`
-    （约束来自 ``idx_spb_story_active``，**不是**本函数的 if 判断；绑定第二个项目时
-    请先 :func:`unbind_story`）。
-
-    字段口径与 ``story_flow_bindings`` 同构：``bound_by`` 谁绑的 / ``reason`` 为什么 /
-    ``source`` 从哪来（机械来源，如 ``manual`` / ``auto``）—— 全部为**审计**而留。
+    🔴 ``flow_stories.project_id`` 是唯一真相（不再写 ``story_project_bindings``）。
+    - 未归属 ⇒ 写入 + 分配项目级编号（同一事务，失败一起回滚）
+    - 已属同一项目 ⇒ 幂等（只补编号，若还没有）
+    - 已属其它项目 ⇒ :class:`BindingConflict`：编号前缀含项目 KEY，**不支持跨项目移动**
     """
     sid = (story_id or "").strip()
     if not sid:
@@ -500,25 +498,45 @@ def bind_story(
     _ensure_schema()
     conn = _connect()
     try:
-        cur = conn.execute(
-            "INSERT INTO story_project_bindings "
-            "(story_id, project_id, bound_by, reason, source) VALUES (?, ?, ?, ?, ?)",
-            (sid, project.id, (bound_by or "").strip(), (reason or "").strip(),
-             (source or "").strip()),
-        )
-        # 项目级编号：绑定的同一事务里分配（``PAY-12``）；失败一起回滚
+        row = conn.execute(
+            "SELECT project_id, issue_key FROM flow_stories WHERE id = ?", (sid,)
+        ).fetchone()
+        if row is None:
+            raise StoryNotFound(f"Story 不存在: {sid!r}（project={project.name}）")
+        current = str(row["project_id"] or "").strip()
+        if current and current != project.id:
+            raise BindingConflict(
+                f"Issue {sid} 已属于项目 {current}；编号含项目前缀，暂不支持跨项目移动"
+            )
+        if not current:
+            cur = conn.execute(
+                "UPDATE flow_stories SET project_id = ? WHERE id = ? AND project_id = ''",
+                (project.id, sid),
+            )
+            if cur.rowcount == 0:  # 并发下被别人先绑了：重读后再判
+                latest = conn.execute(
+                    "SELECT project_id FROM flow_stories WHERE id = ?", (sid,)
+                ).fetchone()
+                latest_pid = str(latest["project_id"] or "").strip() if latest else ""
+                if latest_pid != project.id:
+                    raise BindingConflict(f"Issue {sid} 的项目归属已被并发改写: {latest_pid!r}")
         from . import issues as issue_store
 
         issue_store.assign_issue_key(conn, sid, project.id)
         conn.commit()
-        binding_id = int(cur.lastrowid or 0)
-    except sqlite3.IntegrityError as exc:
-        raise _explain_bind_conflict(str(exc), sid, project) from exc
     finally:
         conn.close()
-    if not binding_id:  # pragma: no cover - INSERT 成功必有 rowid
-        raise ProjectError(f"绑定写入未返回 rowid: story={sid}")
-    return _fetch_binding(binding_id)
+    return StoryProjectBinding(
+        id=0,
+        story_id=sid,
+        project_id=project.id,
+        bound_by=(bound_by or "").strip(),
+        reason=(reason or "").strip(),
+        source=(source or "").strip(),
+        created_at="",
+        unbound_at=None,
+        unbound_by="",
+    )
 
 
 def _explain_bind_conflict(msg: str, story_id: str, project: Project) -> ProjectError:
@@ -539,11 +557,10 @@ def _explain_bind_conflict(msg: str, story_id: str, project: Project) -> Project
 
 
 def unbind_story(story_id: str, *, unbound_by: str = "") -> bool:
-    """解绑 Story <-> Project · Unbind（**解绑 != 删历史**）.
+    """清空**尚未编号**的 Issue 的项目归属 · Clear project (legacy only).
 
-    只给**有效**那条写 ``unbound_at`` / ``unbound_by``，行**永久保留** ⇒
-    「这个 Story 曾经在哪个项目下干过活」可审计（§P3：Story 归档，绑定保留）。
-    返回是否真的解了一条（本来就无有效绑定 ⇒ ``False``，幂等、不报错）。
+    已分配编号 ⇒ :class:`ProjectConflict`：编号前缀含项目 KEY，解绑会让编号失去意义。
+    返回是否真的清了一条（本来就没有项目 ⇒ ``False``，幂等）。
     """
     sid = (story_id or "").strip()
     if not sid:
@@ -551,11 +568,20 @@ def unbind_story(story_id: str, *, unbound_by: str = "") -> bool:
     _ensure_schema()
     conn = _connect()
     try:
+        row = conn.execute(
+            "SELECT project_id, issue_key FROM flow_stories WHERE id = ?", (sid,)
+        ).fetchone()
+        if row is None:
+            return False
+        if not str(row["project_id"] or "").strip():
+            return False
+        if str(row["issue_key"] or "").strip():
+            raise ProjectConflict(
+                f"Issue {sid} 已分配编号 {row['issue_key']}，不能解绑项目"
+                "（编号前缀含项目 KEY；跨项目移动暂不支持）"
+            )
         cur = conn.execute(
-            "UPDATE story_project_bindings "
-            "SET unbound_at = datetime('now', 'localtime'), unbound_by = ? "
-            "WHERE story_id = ? AND unbound_at IS NULL",
-            ((unbound_by or "").strip(), sid),
+            "UPDATE flow_stories SET project_id = '' WHERE id = ? AND project_id != ''", (sid,)
         )
         conn.commit()
         return cur.rowcount > 0
@@ -564,7 +590,7 @@ def unbind_story(story_id: str, *, unbound_by: str = "") -> bool:
 
 
 def active_binding(story_id: str) -> Optional[StoryProjectBinding]:
-    """Story 的**有效**绑定；无 ⇒ ``None``（正向对照：不报错）· Active binding."""
+    """Issue 当前所属项目（行上的 ``project_id``）；无 ⇒ ``None``."""
     sid = (story_id or "").strip()
     if not sid:
         return None
@@ -572,12 +598,16 @@ def active_binding(story_id: str) -> Optional[StoryProjectBinding]:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT * FROM story_project_bindings WHERE story_id = ? AND unbound_at IS NULL",
-            (sid,),
+            "SELECT project_id FROM flow_stories WHERE id = ?", (sid,)
         ).fetchone()
     finally:
         conn.close()
-    return _row_to_binding(row) if row is not None else None
+    project_id = str(row["project_id"] or "").strip() if row is not None else ""
+    if not project_id:
+        return None
+    return StoryProjectBinding(
+        id=0, story_id=sid, project_id=project_id, source="issue.project_id"
+    )
 
 
 def list_bindings(story_id: str) -> list:

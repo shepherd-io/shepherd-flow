@@ -146,19 +146,14 @@ class World:
         type: str = "story",
         conn: sqlite3.Connection | None = None,
     ) -> str:
-        """Story + 有效项目绑定（写绑定表，project_id 由触发器投影到 flow_stories）。"""
+        """Issue + 项目归属（直接写 flow_stories.project_id，不碰绑定表）。"""
         target = conn or self._conn
         target.execute(
             "INSERT INTO flow_stories (id, title, status, owner, assignee, flow,"
-            " created_at, updated_at, revision, type)"
-            " VALUES (?, ?, ?, 'owner-x', '', ?, ?, ?, ?, ?)",
-            (story_id, title or f"title-{story_id}", status, flow, created_at,
-             updated_at, revision, type),
-        )
-        target.execute(
-            "INSERT INTO story_project_bindings (story_id, project_id, bound_by, reason, source,"
-            " created_at, unbound_at) VALUES (?, ?, 'test', '', 'test', ?, NULL)",
-            (story_id, project_id, created_at),
+            " project_id, created_at, updated_at, revision, type)"
+            " VALUES (?, ?, ?, 'owner-x', '', ?, ?, ?, ?, ?, ?)",
+            (story_id, title or f"title-{story_id}", status, flow, project_id,
+             created_at, updated_at, revision, type),
         )
         target.commit()
         return story_id

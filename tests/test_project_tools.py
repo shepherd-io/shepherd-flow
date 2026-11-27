@@ -583,13 +583,13 @@ def test_scope_follows_binding_state(env):
     assert in_proj.out_of_scope == [] and in_proj.in_scope is True
     assert pctx.resolve_paths(None, tool="read_file").target == str(root)   # 省略 ⇒ primary
 
-    # ③ 解绑：Story 仍在，但已无有效绑定 ⇒ 逐字段回到 ①
-    assert P.unbind_story(env.story.id, unbound_by="human") is True
+    # ③ 已编号 ⇒ 不能解绑：范围不回到「未限定」，仍是项目范围
+    with pytest.raises(P.ProjectConflict):
+        P.unbind_story(env.story.id, unbound_by="human")
     last = pctx.resolve_paths(stray, tool="read_file", anchor=ws)
-    after = (last.targets, last.anchor_root, last.out_of_scope, last.beyond_anchor,
-             last.context, pctx.scope_suffix(last))
-    assert after == before
-    assert "未绑定项目 ⇒ 范围未限定" in pctx.scope_suffix(last)
+    assert last.context is not None and last.context.project_name == "baseline-proj"
+    assert last.out_of_scope == [stray]
+    assert "未绑定项目 ⇒ 范围未限定" not in pctx.scope_suffix(last)
     pctx.set_story_id_provider(None)                         # 不把注入泄漏给下一个用例
 
 

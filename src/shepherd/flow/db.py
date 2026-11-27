@@ -462,6 +462,7 @@ def ensure_schema() -> None:
             type        TEXT NOT NULL DEFAULT 'story',
             issue_key   TEXT NOT NULL DEFAULT '',
             issue_number INTEGER NOT NULL DEFAULT 0,
+            project_id  TEXT NOT NULL DEFAULT '',   -- 唯一真相：Issue 属于哪个项目（创建后不可变）
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             archived_at TEXT
@@ -591,8 +592,7 @@ def ensure_schema() -> None:
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_name ON projects(name);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_key ON projects(project_key)
-            WHERE project_key != '';
+        -- idx_prj_key 必须在 project_key 补列之后建（老库没有该列），见 034 块
 
         -- 项目级 Issue 序号：只增不减，号不复用
         CREATE TABLE IF NOT EXISTS project_issue_seq (
@@ -618,9 +618,7 @@ def ensure_schema() -> None:
         CREATE UNIQUE INDEX IF NOT EXISTS idx_pp_primary ON project_paths(project_id)
             WHERE role = 'primary';
 
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_key ON flow_stories(issue_key)
-            WHERE issue_key != '';
-
+        -- idx_issue_key 同理：等 issue_key 补列后再建（034 块）
         CREATE TABLE IF NOT EXISTS story_project_bindings (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             story_id    TEXT NOT NULL,
@@ -860,8 +858,64 @@ def ensure_schema() -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_av_state ON avatar_incarnations(agent, state, ended_at)"
     )
+    # 批 E · project_id 成为 Issue 项目归属的唯一真相（回填 + 去触发器 + 唯一索引）
+    _ensure_issue_project_truth(conn)
     conn.commit()
     conn.close()
+
+
+def _ensure_issue_project_truth(conn: sqlite3.Connection) -> None:
+    """一次性迁移：把项目归属从 ``story_project_bindings`` 翻转到 ``flow_stories.project_id``。
+
+    幂等靠 ``schema_flags`` 标记，只跑一次；失败不写标记，下次重跑。
+    旧库回填顺序：① 有效绑定 ② 编号前缀反查项目。两步都不猜，查不到就留空。
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_flags ("
+        " name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))"
+    )
+    done = conn.execute(
+        "SELECT 1 FROM schema_flags WHERE name = 'issue_project_truth_v1'"
+    ).fetchone()
+    if done is not None:
+        return
+
+    has_bindings = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'story_project_bindings'"
+    ).fetchone() is not None
+    if has_bindings:
+        conn.execute(
+            "UPDATE flow_stories SET project_id = ("
+            "  SELECT b.project_id FROM story_project_bindings b"
+            "   WHERE b.story_id = flow_stories.id AND b.unbound_at IS NULL"
+            "   ORDER BY b.id DESC LIMIT 1)"
+            " WHERE project_id = '' AND EXISTS ("
+            "  SELECT 1 FROM story_project_bindings b"
+            "   WHERE b.story_id = flow_stories.id AND b.unbound_at IS NULL)"
+        )
+    # ② 有编号却没项目（历史投影丢失）：按 KEY 前缀反查
+    conn.execute(
+        "UPDATE flow_stories SET project_id = ("
+        "  SELECT p.id FROM projects p"
+        "   WHERE p.project_key != '' AND p.project_key ="
+        "         substr(flow_stories.issue_key, 1, instr(flow_stories.issue_key, '-') - 1))"
+        " WHERE project_id = '' AND issue_key LIKE '%-%'"
+    )
+    conn.execute("DROP TRIGGER IF EXISTS trg_spb_after_insert")
+    conn.execute("DROP TRIGGER IF EXISTS trg_spb_after_unbind")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_prj_no"
+        " ON flow_stories(project_id, issue_number)"
+        " WHERE project_id != '' AND issue_number > 0"
+    )
+    # 已编号 ⇒ 项目归属不可改（编号前缀含项目 KEY；移动需换号，暂不支持）
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS trg_issue_project_immutable"
+        " BEFORE UPDATE OF project_id ON flow_stories"
+        " WHEN OLD.issue_key != '' AND NEW.project_id != OLD.project_id"
+        " BEGIN SELECT RAISE(ABORT, 'issue_project_immutable'); END"
+    )
+    conn.execute("INSERT INTO schema_flags(name) VALUES ('issue_project_truth_v1')")
 
 
 def _ensure_avatar_state_column(conn: sqlite3.Connection) -> None:
@@ -1045,6 +1099,11 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
             project_id  TEXT PRIMARY KEY,
             next_value  INTEGER NOT NULL DEFAULT 1
         );
+
+        -- 项目归属唯一真相的约束：同一项目内编号不重复
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_prj_no
+            ON flow_stories(project_id, issue_number)
+            WHERE project_id != '' AND issue_number > 0;
 
         -- 编号一经分配不可改（空 ⇒ 尚未分配，允许首次写入）。
         -- 用触发器而不是只靠调用方自觉：UPDATE 语句绕过任何服务层也拦得住。
@@ -1301,25 +1360,9 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         WHEN OLD.verdict IS NOT NULL AND NEW.verdict IS NOT NULL AND NEW.verdict != OLD.verdict
         BEGIN SELECT RAISE(ABORT, 'verdict is immutable; create a new acceptance attempt'); END;
 
-        -- 八、project_id 投影同步（真相仍是 story_project_bindings）
-        CREATE TRIGGER IF NOT EXISTS trg_spb_after_insert
-        AFTER INSERT ON story_project_bindings
-        WHEN NEW.unbound_at IS NULL
-        BEGIN
-          UPDATE flow_stories SET project_id = NEW.project_id WHERE id = NEW.story_id;
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS trg_spb_after_unbind
-        AFTER UPDATE OF unbound_at ON story_project_bindings
-        WHEN NEW.unbound_at IS NOT NULL
-        BEGIN
-          UPDATE flow_stories
-             SET project_id = COALESCE((
-                   SELECT b.project_id FROM story_project_bindings b
-                    WHERE b.story_id = NEW.story_id AND b.unbound_at IS NULL
-                    ORDER BY b.id DESC LIMIT 1), '')
-           WHERE id = NEW.story_id;
-        END;
+        -- 八、project_id 已是唯一真相：删除旧的投影同步触发器（存量库可能还有）
+        DROP TRIGGER IF EXISTS trg_spb_after_insert;
+        DROP TRIGGER IF EXISTS trg_spb_after_unbind;
 
         -- 九、分页索引
         CREATE INDEX IF NOT EXISTS idx_fs_project_page

@@ -289,7 +289,17 @@ def story_project_id(
 
 
 def _project_id(conn: sqlite3.Connection, story_id: str) -> str:
-    """Story 的项目归属 —— 真相在 ``story_project_bindings``，列只是投影。"""
+    """Issue 的项目归属 —— 真相在 ``flow_stories.project_id``。"""
+    if "project_id" in guard.table_columns(conn, "flow_stories"):
+        try:
+            row = conn.execute(
+                "SELECT project_id FROM flow_stories WHERE id = ?", (story_id,)
+            ).fetchone()
+            if row is not None:
+                return str(row[0] or "")
+        except Exception:
+            pass
+    # 兜底：极老库（列还没补）才走绑定表
     if guard.has_table(conn, "story_project_bindings"):
         try:
             row = conn.execute(
@@ -301,13 +311,6 @@ def _project_id(conn: sqlite3.Connection, story_id: str) -> str:
                 return str(row["project_id"] or "")
         except Exception:
             pass
-    if "project_id" in guard.table_columns(conn, "flow_stories"):
-        try:
-            row = conn.execute(
-                "SELECT project_id FROM flow_stories WHERE id = ?", (story_id,)
-            ).fetchone()
-            if row is not None:
-                return str(row[0] or "")
         except Exception:
             pass
     return ""

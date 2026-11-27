@@ -58,6 +58,7 @@
 面向「把 Story/Flow 通过接口开放出去」的一组文档。**只读读面已实现（部署件见 `deploy/` 与 [api-deploy.md](api-deploy.md)）；写面仍在设计阶段**。
 
 - [design/notify-bridge.md](design/notify-bridge.md) — 通知桥：事件白名单、收件人判定、游标与重试、应用身份
+- [design/db-issue-refactor.md](design/db-issue-refactor.md) — Issue 数据模型三步整改（project 列 / 组件改名 / 表改名）
 - [design/glossary.md](design/glossary.md) — 术语唯一真源：Issue / type=story|bug / Task / Phase，旧名映射与禁用词
 - [design/access-and-membership.md](design/access-and-membership.md) — 接入补口：成员与首 owner 初始化、门户短票交换、身份只读查询、交付提交即冻结
 - [design/mcp-access.md](design/mcp-access.md) — MCP 接入层：牧笛身份 → 内核 uid 映射、21 个工具、幂等与错误语义
@@ -80,6 +81,7 @@
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/notify-bridge.md](design/notify-bridge.md) | `src/shepherd/notify/` |
+| [design/db-issue-refactor.md](design/db-issue-refactor.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/projects.py` |
 | [design/glossary.md](design/glossary.md) | `src/shepherd/flow/issues.py`、`docs/contracts/api-v1.yaml` |
 | [design/access-and-membership.md](design/access-and-membership.md) | `src/shepherd/flow/authz.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/db.py`、`src/shepherd/flow/commands.py` |
 | [design/mcp-access.md](design/mcp-access.md) | `src/shepherd/mcp/` |

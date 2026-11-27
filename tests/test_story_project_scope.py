@@ -106,8 +106,8 @@ async def test_create_with_project_binds_at_creation(env, project):
     binding = P.active_binding(out["id"])
     assert binding is not None, "创建时应当已绑定项目"
     assert binding.project_id == project.id
-    assert binding.source == "explicit"          # 显式指定（与 Flow 绑定同一口径）
-    assert "shepherd" in binding.reason
+    # 项目归属落在 Issue 行上：不再写 story_project_bindings
+    assert P.list_bindings(out["id"]) == []
 
     scope = out["project_scope"]
     assert scope["bound"] is True

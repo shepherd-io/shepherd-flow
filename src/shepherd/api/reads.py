@@ -202,9 +202,7 @@ def role_in_project(conn: sqlite3.Connection, uid: str, project_id: str) -> str:
 def project_of_story(conn: sqlite3.Connection, story_id: str) -> str:
     """Story 的（有效）项目归属；无绑定 ⇒ 空串。"""
     row = conn.execute(
-        "SELECT project_id FROM story_project_bindings WHERE story_id = ?"
-        " AND unbound_at IS NULL ORDER BY id DESC LIMIT 1",
-        (story_id,),
+        "SELECT project_id FROM flow_stories WHERE id = ?", (story_id,)
     ).fetchone()
     return str(row[0] or "") if row is not None else ""
 
@@ -295,11 +293,9 @@ def list_stories(
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM flow_stories s"
-        " JOIN story_project_bindings b"
-        "   ON b.story_id = s.id AND b.unbound_at IS NULL"
-        " WHERE b.project_id = ?"
+        " WHERE s.project_id = ?"
         "   AND EXISTS (SELECT 1 FROM project_members pm"
-        "               WHERE pm.project_id = b.project_id AND pm.uid = ?"
+        "               WHERE pm.project_id = s.project_id AND pm.uid = ?"
         f"                 AND pm.revoked_at_ms IS NULL AND pm.role IN ({placeholder}))"
         f"{status_clause}"
         "   AND (s.updated_at > ? OR (s.updated_at = ? AND s.id > ?))"
@@ -335,10 +331,9 @@ def get_story(
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM flow_stories s"
-        " JOIN story_project_bindings b ON b.story_id = s.id AND b.unbound_at IS NULL"
         " WHERE (s.id = ? OR s.issue_key = ?)"
         "   AND EXISTS (SELECT 1 FROM project_members pm"
-        "               WHERE pm.project_id = b.project_id AND pm.uid = ?"
+        "               WHERE pm.project_id = s.project_id AND pm.uid = ?"
         f"                 AND pm.revoked_at_ms IS NULL AND pm.role IN ({placeholder}))"
         " LIMIT 1",
         (story_id, story_id.strip().upper(), uid, *roles),

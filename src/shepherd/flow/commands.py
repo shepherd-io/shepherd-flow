@@ -595,7 +595,7 @@ def create_story(
                 " created_by_incarnation, owner, reply_channel, flow, flow_status,"
                 " created_at, updated_at, revision, project_id, type) "
                 "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, '',"
-                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, '', ?)",
+                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?)",
                 (
                     story_id,
                     title_s,
@@ -606,14 +606,9 @@ def create_story(
                     str(source_ref or ""),
                     owner_s,
                     str(flow or ""),
+                    project_s,
                     type_s,
                 ),
-            )
-            conn.execute(
-                "INSERT INTO story_project_bindings "
-                "(story_id, project_id, bound_by, reason, source, created_at) "
-                "VALUES (?, ?, ?, '', 'api', datetime('now', 'localtime'))",
-                (story_id, project_s, subject.uid),
             )
             from . import issues as issue_store
 
