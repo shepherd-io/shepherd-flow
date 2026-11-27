@@ -25,7 +25,7 @@ import shepherd.flow.db as flow_db
 from shepherd.cron import executor as E
 from shepherd.cron import orchestration as O
 from shepherd.cron import scheduler as S
-from shepherd.cron import story_carrier as C
+from shepherd.cron import issue_carrier as C
 from shepherd.migration_runner import MigrationRunner
 
 FRAMEWORK_ROOT = Path(S.__file__).resolve().parents[3]

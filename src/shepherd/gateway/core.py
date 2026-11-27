@@ -376,9 +376,9 @@ async def _flute_request_intake(msg) -> str:
     #    天然节拍点 —— 每次新 request 落地**之前**，把本本体名下**待收口超时**的
     #    Story 归档（不留永久 open）。sweep 只扫**自己名下**、永不阻断本条处理。
     try:
-        from shepherd.flow import story_owner as story_owner
+        from shepherd.flow import issue_owner as issue_owner
 
-        story_owner.expire_awaiting_closure(owner=story_owner.current_actor().host)
+        issue_owner.expire_awaiting_closure(owner=issue_owner.current_actor().host)
     except Exception as exc:  # noqa: BLE001 - 收账坏掉不得连累本条 request
         logger.warning("GatewayCore: awaiting-closure sweep failed: %s", exc)
     try:

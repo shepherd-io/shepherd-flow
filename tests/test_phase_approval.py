@@ -289,7 +289,7 @@ class TestCriterion1PersistAndStateMachine:
 class TestCriterion2TtlDecoupled:
     def test_ttl_values_are_different(self):
         from shepherd.tools.cron_tool import APPROVAL_TTL_SECONDS as CRON_TTL
-        from shepherd.tools.story_delete import APPROVAL_TTL_SECONDS as DELETE_TTL
+        from shepherd.tools.issue_delete import APPROVAL_TTL_SECONDS as DELETE_TTL
         from shepherd.security.self_guard import APPROVAL_TTL_SECONDS as GUARD_TTL
 
         assert PA.PHASE_APPROVAL_TTL_SECONDS == 259200
@@ -511,7 +511,7 @@ class TestCriterion6AClassUnchanged:
     def test_a_class_still_uses_600s_and_guard(self):
         """story_delete / cron remove 仍是 600s + approval_guard（同步挂起）."""
         delete_src = Path(
-            __import__("shepherd.tools.story_delete", fromlist=["x"]).__file__
+            __import__("shepherd.tools.issue_delete", fromlist=["x"]).__file__
         ).read_text(encoding="utf-8")
         cron_src = Path(
             __import__("shepherd.tools.cron_tool", fromlist=["x"]).__file__
@@ -574,7 +574,7 @@ class TestCriterion6AClassUnchanged:
 class TestToolSurface:
     @pytest.fixture
     def tool(self, env, monkeypatch):
-        from shepherd.tools import story_approval as T
+        from shepherd.tools import issue_approval as T
 
         monkeypatch.setenv("SHEPHERD_PROFILE", AGENT)
         return T

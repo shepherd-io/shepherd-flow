@@ -542,7 +542,7 @@ def wake(
 def _story_is_recurring(story_id: str) -> bool | None:
     """这条 Story 是不是**循环 Story**（``singleton`` / ``window``）· Probe.
 
-    判定的唯一读点在 ``cron.story_carrier``（绑定模式是那里的概念）——
+    判定的唯一读点在 ``cron.issue_carrier``（绑定模式是那里的概念）——
     **惰性导入**：避免 ``flow`` → ``cron`` 的模块级依赖（同 ``flow/delivery.py`` 既有做法）。
 
     Returns:
@@ -553,9 +553,9 @@ def _story_is_recurring(story_id: str) -> bool | None:
     if not sid:
         return None
     try:
-        from ..cron import story_carrier
+        from ..cron import issue_carrier
 
-        return story_carrier.is_recurring_story(sid)
+        return issue_carrier.is_recurring_story(sid)
     except Exception as exc:  # noqa: BLE001 - 判据读不到不得阻断交付
         logger.warning(
             "归档判据不可读（story=%s）→ 按「判不出来」处理（不归档）· "

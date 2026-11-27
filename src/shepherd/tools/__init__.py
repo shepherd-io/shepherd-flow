@@ -21,13 +21,13 @@ from .db_query import db_query_tool
 # ── Story 工具 · Story tools ──
 # ``story``：单工具六动作（create / list / view / bind / flow_bind / owner）——
 # §3.4 判据 4 合并（同一对象、同风险、动作数 ≤ 8）。旧六兄弟不留别名。
-from .story import STORY_TOOL_DEF, set_bind_callbacks, set_locale as story_set_locale
+from .issue import STORY_TOOL_DEF, set_bind_callbacks, set_locale as story_set_locale
 # ``story_flow``：单工具三动作（progress / advance / complete）——
 # 「推动需求前进」与「需求本身」是两个概念（判据 5），故不并进 ``story``。
-from .story_flow import STORY_FLOW_TOOL_DEF, set_advance_callbacks
-from .story_approval import STORY_APPROVAL_TOOL_DEF, set_locale as story_approval_set_locale
-from .story_delete import STORY_DELETE_TOOL_DEF, set_approval_deps, set_delete_context
-from .story_archive import (
+from .issue_flow import STORY_FLOW_TOOL_DEF, set_advance_callbacks
+from .issue_approval import STORY_APPROVAL_TOOL_DEF, set_locale as story_approval_set_locale
+from .issue_delete import STORY_DELETE_TOOL_DEF, set_approval_deps, set_delete_context
+from .issue_archive import (
     STORY_ARCHIVE_TOOL_DEF,
     set_archive_callbacks,
     set_bind_context as story_archive_set_bind_context,

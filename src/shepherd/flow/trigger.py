@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
 from . import db as flow_db
-from . import story_owner
+from . import issue_owner
 
 logger = logging.getLogger(__name__)
 
@@ -405,9 +405,9 @@ def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
     #    ``tools/send_message``（自己决定向对方开新会话 ⇒ 真回声入口）。
     title_clean, _truncated = flow_db.truncate_title(t.title or t.content or "", max_len=50)
     creator = resolve_creator_incarnation(t)
-    actor = story_owner.current_actor()
-    new_owner = story_owner.normalize_owner(
-        story_owner.derive_owner_from_creator(creator) or actor.host
+    actor = issue_owner.current_actor()
+    new_owner = issue_owner.normalize_owner(
+        issue_owner.derive_owner_from_creator(creator) or actor.host
     )
     story = flow_db.create_issue(
         title=title_clean,
@@ -434,7 +434,7 @@ def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
     #    只挂 ``flute-request``（入站物化）：工具层（``agent-tool``）的创建已由
     #    ``may_create_story`` 自己留痕，重复记会变成「一行一件事写两行」。
     if (t.source_type or "").strip() == SOURCE_FLUTE_REQUEST:
-        story_owner.record_creation(
+        issue_owner.record_creation(
             story.id,
             host=new_owner or actor.host,
             channel=actor.channel,
@@ -445,9 +445,9 @@ def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
     #    （替本体把上游需求物化成边界）⇒ 登记的所有者就是本体；而 ``claim_owner``
     #    现在会拒绝**分身**作为发起方（分身不得担任所有者）。这里显式构造本体形态的
     #    动作方（``by=""``），不把「框架替本体登记」记成「某个分身在登记」。
-    story_owner.claim_owner(
+    issue_owner.claim_owner(
         story.id, agent=new_owner,
-        actor=story_owner.Actor(
+        actor=issue_owner.Actor(
             host=new_owner or actor.host, by="", channel=actor.channel,
         ),
     )

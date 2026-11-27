@@ -29,8 +29,8 @@ SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "shepherd"
 #: 四条既有归档路径 → 各自的 surface（与实现里传的字面量一致）
 SURFACES = (
     ("flow/db.py", "db.auto_archive_delivered_story"),
-    ("flow/story_owner.py", "story_owner.expire_awaiting_closure"),
-    ("tools/story_archive.py", "tools.story_archive"),
+    ("flow/issue_owner.py", "issue_owner.expire_awaiting_closure"),
+    ("tools/issue_archive.py", "tools.issue_archive"),
     ("gateway/run_feishu.py", "gateway.feishu.archive"),
 )
 

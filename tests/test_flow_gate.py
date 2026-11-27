@@ -500,8 +500,8 @@ class TestBlockingWiring:
         """
         surfaces = {
             "flow/db.py": "db.auto_archive_delivered_story",
-            "flow/story_owner.py": "story_owner.expire_awaiting_closure",
-            "tools/story_archive.py": "tools.story_archive",
+            "flow/issue_owner.py": "issue_owner.expire_awaiting_closure",
+            "tools/issue_archive.py": "tools.issue_archive",
             "gateway/run_feishu.py": "gateway.feishu.archive",
         }
         for rel, surface in surfaces.items():

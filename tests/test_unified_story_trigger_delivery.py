@@ -717,8 +717,8 @@ class TestFluteRequestIntake:
 TRIGGER_SITES = (
     "gateway/run_feishu.py",
     "gateway/core.py",
-    "cron/story_carrier.py",
-    "tools/story.py",
+    "cron/issue_carrier.py",
+    "tools/issue.py",
 )
 
 DELIVERY_SITES = (

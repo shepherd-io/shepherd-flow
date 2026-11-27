@@ -1103,9 +1103,9 @@ def dispatch_binding(params: Any) -> tuple[bool, str]:
 
       ① 带了 ``story_id``（**必须有**：不带 = 想开新会话）
       ② 这条 Story **存在**（已有的 —— 不许凭空造）
-      ③ **自己拥有**（``story_owner.may_dispatch``：**同一套判定，不另立口径**）
+      ③ **自己拥有**（``issue_owner.may_dispatch``：**同一套判定，不另立口径**）
 
-    ⚠️ ③ 走 :func:`shepherd.flow.story_owner.may_dispatch` 的 **``record=False``** 档：
+    ⚠️ ③ 走 :func:`shepherd.flow.issue_owner.may_dispatch` 的 **``record=False``** 档：
        本层只是**预检**，真正的门在工具执行时（那里会留痕）—— 预检再记一次会
        在 ``story_owner_log`` 里留下重复行，让「谁试过、被谁挡住」变得说不清。
 
@@ -1119,7 +1119,7 @@ def dispatch_binding(params: Any) -> tuple[bool, str]:
         return False, REASON_DISPATCH_UNBOUND
     try:
         from . import db as _flow_db
-        from . import story_owner as _owner_model
+        from . import issue_owner as _owner_model
 
         story = _flow_db.get_issue_opt(story_id)
         if story is None:

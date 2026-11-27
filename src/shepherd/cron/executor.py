@@ -251,7 +251,7 @@ def read_handoff(handoff: dict[str, Any]) -> Any:
 def build_agent_prompt(job: dict[str, Any], handoff: dict[str, Any] | None = None) -> str:
     """构造智能体接管环节的输入（含环节声明与交接物位置）。
 
-    ``job["story_context"]`` 由调度器在执行前注入（``cron.story_carrier``）——
+    ``job["story_context"]`` 由调度器在执行前注入（``cron.issue_carrier``）——
     Story 是「部分脚本 + 部分智能体」与「完全智能体主动执行」两种模式的控制面
     （docs/design/scheduling.md §2.3）：智能体据此明确当前阶段、意外如何规避、
     失败为何可分析，而不是靠 prompt 塞历史。
@@ -286,7 +286,7 @@ def build_agent_prompt(job: dict[str, Any], handoff: dict[str, Any] | None = Non
 def _wake_story_id(job: dict[str, Any]) -> str:
     """本次唤醒所承载的**脉络** · The thread (Story) this wake carries.
 
-    绑定模式解析结果优先（``story_binding_resolved``，由 ``cron.story_carrier`` 注入），
+    绑定模式解析结果优先（``story_binding_resolved``，由 ``cron.issue_carrier`` 注入），
     回退任务定义上的 ``story_id``；都没有 → 空（= 不承载脉络，合法状态）。
     """
     resolved = job.get("story_binding_resolved") or {}

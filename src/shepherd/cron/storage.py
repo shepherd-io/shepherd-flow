@@ -1,7 +1,7 @@
 """runtime.db 访问原语与 cron schema 自愈 — 调度/交付/执行体/Story 载体共用。
 
 抽出来的原因：结果交付（``cron/delivery.py``）、执行体（``cron/executor.py``）
-与 Story 载体（``cron/story_carrier.py``）都需要连接、事务、时间口径与变更审计；
+与 Story 载体（``cron/issue_carrier.py``）都需要连接、事务、时间口径与变更审计；
 若都从 ``scheduler.py`` 取会形成循环导入。本模块只依赖标准库，谁都可以依赖它。
 
 schema 口径与 ``migrations/010 + 017 + 018 + 019`` 保持同步：版本化迁移是「新鲜安装与测试」

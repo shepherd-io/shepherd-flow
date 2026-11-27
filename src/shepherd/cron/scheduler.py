@@ -59,7 +59,7 @@ import croniter
 from . import delivery as _delivery
 from . import executor as _executor
 from . import orchestration as _orchestration
-from . import story_carrier as _carrier
+from . import issue_carrier as _carrier
 from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模块取这些名字）
     RUNTIME_DB_PATH,
     _TS_FMT,

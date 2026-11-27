@@ -31,7 +31,7 @@ class Issue:
     created_by_incarnation: str = ""   # human | timer | <agent>#<N> | 空 = 未登记
     # ── Story 所有者（P0 · L2.5 所有者模型）· Story owner ──
     # 取值 = **本体 agent id**（无号）。空 = 未登记。分身形态（``<agent>#<N>``）
-    # 是**非法**取值 —— 写入一律经 ``flow/story_owner.normalize_owner``。
+    # 是**非法**取值 —— 写入一律经 ``flow/issue_owner.normalize_owner``。
     owner: str = ""
     reply_channel: str = "none"  # 结果回哪里：feishu | flute | none
     flow: str = ""              # 绑定的已知流程模板名；空 = 未绑定
@@ -454,7 +454,7 @@ def ensure_schema() -> None:
             --    **永远是「本体」**（agent id，无号）：分身不得担任所有者
             --    （因此本列**绝不允许**出现 ``<agent>#<N>`` / ``本名·N号`` 形态）。
             --    单值列 ⇒ 「有且仅有一个所有者」由 schema 保证，不需要第二张表。
-            --    空 = **未登记**（历史行；读方走保守分支，见 flow/story_owner.py）。
+            --    空 = **未登记**（历史行；读方走保守分支，见 flow/issue_owner.py）。
             owner       TEXT NOT NULL DEFAULT '',
             reply_channel TEXT NOT NULL DEFAULT 'none',
             flow        TEXT NOT NULL DEFAULT '',
@@ -1579,7 +1579,7 @@ def _ensure_story_owner_column(conn: sqlite3.Connection) -> None:
         不是语义判断）
       - ``human`` / ``timer`` / 空 ⇒ 留空 = **未登记** —— 这两类创建者的**本体**
         已经无从考证（历史行里没人记过是哪个网关进程建的）⇒ **不猜**。
-        读方对空串走保守分支（本体放行 / 分身一律拒），见 ``flow/story_owner.py``。
+        读方对空串走保守分支（本体放行 / 分身一律拒），见 ``flow/issue_owner.py``。
     """
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(flow_stories)")}
     if not cols or "owner" in cols:
@@ -1688,7 +1688,7 @@ def create_issue(
 
     ``owner`` = **Story 所有者**（P0 · L2.5）：**永远是本体 agent id**（无号）。
     本函数同样**只落库、不归一化** —— 归一化与「分身不得担任所有者」的判定在
-    ``flow/story_owner.py``（``normalize_owner`` / ``claim_owner``），
+    ``flow/issue_owner.py``（``normalize_owner`` / ``claim_owner``），
     因为那两件事要读**运行身份**，不是本层能知道的。
     """
     import uuid

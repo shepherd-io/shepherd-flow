@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.shepherd.approval.engine import ApprovalEngine
-import src.shepherd.tools.story_delete as sd
+import src.shepherd.tools.issue_delete as sd
 
 
 class FakeStory:

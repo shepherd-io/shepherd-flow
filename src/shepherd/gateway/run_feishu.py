@@ -312,7 +312,7 @@ def _build_story_context(story_id: str) -> str | None:
     this session or an ongoing requirement carried over from before.
     """
     from shepherd.flow.db import get_issue, get_story_phases, ensure_schema, recent_progress_logs
-    from shepherd.tools.story_archive import FRESHNESS_MINUTES, story_age_minutes
+    from shepherd.tools.issue_archive import FRESHNESS_MINUTES, story_age_minutes
     ensure_schema()
     try:
         story = get_issue(story_id)
@@ -683,18 +683,18 @@ async def _tool_feishu_delivery(chat_id: str, text: str):
 set_send_message_delivery_sink(_tool_feishu_delivery)
 
 # Wire up story bind callbacks + locale (merged into the `story` tool)
-from shepherd.tools.story import (
+from shepherd.tools.issue import (
     set_bind_callbacks,
     set_locale as story_set_locale,
 )
-from shepherd.tools.story_delete import set_approval_deps, set_delete_context, set_locale
-from shepherd.tools.story_flow import (
+from shepherd.tools.issue_delete import set_approval_deps, set_delete_context, set_locale
+from shepherd.tools.issue_flow import (
     set_advance_callbacks as story_flow_set_advance_callbacks,
 )
 # ➕ 会话风暴熔断告警出口（P0 · 设计 §L2.5 兜底）—— 熔断是**持久事实**（已落库），
 #    告警是**推送动作**；出口不接 ⇒ 人类收不到（只记日志 = 可发现的缺失）。
 from shepherd.gateway.storm_fuse import set_alert_sink as storm_fuse_set_alert_sink
-from shepherd.tools.story_archive import (
+from shepherd.tools.issue_archive import (
     set_archive_callbacks,
     set_approval_deps as story_archive_set_approval_deps,
     set_approval_context as story_archive_set_approval_context,
