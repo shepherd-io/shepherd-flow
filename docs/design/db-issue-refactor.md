@@ -102,3 +102,20 @@
 - `domain_events.resource_type`：新写入 `issue`；读侧对 `story` / `issue` 双向展开，
   旧账本与新账本都能被两种过滤读到。
 - 仍不动的：`domain_events.action` 的具体动作名、JSON `story_id` 键、模块旧路径别名。
+
+## 生产迁移执行记录（2026-11-27）
+
+- **停服**：`shepherd-listener`、5 个业务网关、`shepherd-web`、`shepherd-notify` 全部停止
+  （`shepherd-api` 本来就是 inactive）
+- **备份**：`$SHEPHERD_HOME/data/backups/backup.db`
+  （N M，`integrity_check=ok`，`flow_stories=<N>`）
+- **执行**：`SHEPHERD_HOME=<生产目录> python migrate_prod_issue.py`
+  → `ensure_schema()` 自动完成表名 + 列名迁移
+- **结果**：N 表 → M 表；`issues=<N>`、`flow_tasks=<N>`、`domain_events=<N>`；
+  16 张表的 `story_id` 列清零；`flow_stories` 已不存在；
+  `integrity_check=ok`；`foreign_key_check` 仅剩既有的
+  `project_members` 孤儿（迁移前同样存在）
+- **回归**：`python -m shepherd.api --check` → `ready=true`、`contract_covered=28/28`、
+  `missing=[]`；8 个服务重启后全部 `active/running`，近 10 分钟 `journalctl -p err` 零条目
+- **保留**：`legacy_story_project_bindings` 表名保留为历史只读；`domain_events.action`
+  仍是 `story.*`（调用方按动作订阅，不改）
