@@ -121,6 +121,9 @@ def _issue_row(row: sqlite3.Row) -> dict[str, Any]:
         "issue_id": issue_id,
         "issue_key": str(row["issue_key"] or "") if "issue_key" in keys else "",
         "type": str(row["type"] or "story") if "type" in keys else "story",
+        "parent_issue_id": (
+            str(row["parent_issue_id"] or "") if "parent_issue_id" in keys else ""
+        ),
         "id": issue_id,
         "story_id": issue_id,
         "project_id": str(row["project_id"] or ""),
@@ -292,6 +295,7 @@ def list_issues(
         " s.status AS status, s.revision AS revision, s.owner AS story_owner,"
         " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
+        " s.parent_issue_id AS parent_issue_id,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM issues s"
         " WHERE s.project_id = ?"
@@ -330,6 +334,7 @@ def get_issue(
         " s.status AS status, s.revision AS revision, s.owner AS story_owner,"
         " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
+        " s.parent_issue_id AS parent_issue_id,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM issues s"
         " WHERE (s.id = ? OR s.issue_key = ?)"
@@ -366,7 +371,11 @@ def get_issue(
         deps = {}
 
     task_rows = conn.execute(
-        "SELECT * FROM flow_tasks WHERE issue_id = ? ORDER BY sequence, id", (resolved,)
+        "SELECT t.* FROM flow_tasks t"
+        " JOIN flow_phases p ON p.id = t.phase_id"
+        " WHERE t.issue_id = ?"
+        " ORDER BY p.sequence, t.sequence, t.id",
+        (resolved,),
     ).fetchall()
     detail["tasks"] = [_task_row(item, deps.get(str(item["id"] or ""), [])) for item in task_rows]
     return detail

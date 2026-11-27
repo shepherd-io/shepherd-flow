@@ -533,6 +533,51 @@ def _idem_finish(
 # ① create_issue
 # ══════════════════════════════════════════════════════════════════════════
 
+_MAX_PHASES = 50
+_MAX_TASKS_PER_PHASE = 200
+
+
+def _normalize_phases(raw: Any) -> tuple[list[dict[str, Any]], str]:
+    """校验并规整「一次建 Issue + Phase/Task」的嵌套入参.
+
+    返回 ``(规整后的 phases, 错误文案)``；错误文案非空时 phases 不可用。
+    只接受对象数组，避免把任意 JSON 塞进数据库。
+    """
+    if raw is None:
+        return [], ""
+    if not isinstance(raw, list):
+        return [], "phases 必须是数组"
+    if len(raw) > _MAX_PHASES:
+        return [], f"phases 最多 {_MAX_PHASES} 个"
+    out: list[dict[str, Any]] = []
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            return [], f"phases[{index}] 必须是对象"
+        title = str(item.get("title") or "").strip()
+        if not title:
+            return [], f"phases[{index}].title 必填"
+        tasks_raw = item.get("tasks") or []
+        if not isinstance(tasks_raw, list):
+            return [], f"phases[{index}].tasks 必须是数组"
+        if len(tasks_raw) > _MAX_TASKS_PER_PHASE:
+            return [], f"phases[{index}].tasks 最多 {_MAX_TASKS_PER_PHASE} 个"
+        tasks: list[dict[str, str]] = []
+        for task_index, task in enumerate(tasks_raw, start=1):
+            if not isinstance(task, dict):
+                return [], f"phases[{index}].tasks[{task_index}] 必须是对象"
+            task_title = str(task.get("title") or "").strip()
+            if not task_title:
+                return [], f"phases[{index}].tasks[{task_index}].title 必填"
+            tasks.append(
+                {
+                    "title": task_title,
+                    "assignee": str(task.get("assignee") or "").strip(),
+                }
+            )
+        out.append({"title": title, "tasks": tasks})
+    return out, ""
+
+
 def create_issue(
     credential: subjects.Credential | None,
     *,
@@ -545,16 +590,18 @@ def create_issue(
     source_type: str = "",
     source_ref: str = "",
     type: str = "story",
+    parent_issue_id: str = "",
+    phases: Any = None,
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """建 Story 并绑项目（``story:create`` = reporter）。
+    """建 Issue 并绑项目（``issue:create`` = reporter）。
 
-    项目必填：对外接口的 Story 一律落在某个项目下（``/v1/projects/{id}/stories``）；
-    没有项目归属的 Story 走既有 CLI / 工具路径，不走命令服务。
+    项目必填。可选 ``parent_issue_id`` 挂父工作项（同项目）；可选 ``phases``
+    在同一事务内建好 Phase/Task，任一步失败整笔回滚。
     """
     title_s = str(title or "").strip()
     project_s = str(project_id or "").strip()
@@ -563,6 +610,10 @@ def create_issue(
     type_s = str(type or "story").strip().lower()
     if type_s not in ("story", "bug"):
         return _fail(CODE_INVALID_ARGUMENT, "type 只能是 story 或 bug")
+    parent_s = str(parent_issue_id or "").strip()
+    phase_specs, phase_error = _normalize_phases(phases)
+    if phase_error:
+        return _fail(CODE_INVALID_ARGUMENT, phase_error)
     now = _now(now_ms)
     body = {
         "project_id": project_s,
@@ -572,6 +623,8 @@ def create_issue(
         "story_owner": story_owner,
         "flow": flow,
         "type": type_s,
+        "parent_issue_id": parent_s,
+        "phases": phase_specs,
     }
     try:
         with _transaction(conn, path=path) as conn:
@@ -587,15 +640,27 @@ def create_issue(
             if early is not None:
                 return early
 
+            if parent_s:
+                parent_row = conn.execute(
+                    "SELECT id, project_id FROM issues "
+                    "WHERE (id = ? OR issue_key = ?) AND deleted_at_ms IS NULL LIMIT 1",
+                    (parent_s, parent_s.upper()),
+                ).fetchone()
+                if parent_row is None:
+                    return _fail(CODE_INVALID_ARGUMENT, f"parent_issue_id 不存在：{parent_s}")
+                if str(parent_row["project_id"] or "") != project_s:
+                    return _fail(CODE_INVALID_ARGUMENT, "parent_issue_id 必须属于同一项目")
+                parent_s = str(parent_row["id"] or "")
+
             story_id = f"story-{uuid.uuid4().hex[:8]}"
             owner_s = str(story_owner or "").strip() or subject.uid
             conn.execute(
                 "INSERT INTO issues "
                 "(id, title, content, status, assignee, user_id, source_type, source_ref,"
                 " created_by_incarnation, owner, reply_channel, flow, flow_status,"
-                " created_at, updated_at, revision, project_id, type) "
+                " created_at, updated_at, revision, project_id, type, parent_issue_id) "
                 "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, '',"
-                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?)",
+                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?, ?)",
                 (
                     story_id,
                     title_s,
@@ -608,11 +673,61 @@ def create_issue(
                     str(flow or ""),
                     project_s,
                     type_s,
+                    parent_s,
                 ),
             )
             from . import issues as issue_store
 
             issue_key = issue_store.assign_issue_key(conn, story_id, project_s)
+
+            phase_results: list[dict[str, Any]] = []
+            task_results: list[dict[str, Any]] = []
+            for phase_index, phase in enumerate(phase_specs, start=1):
+                phase_id = f"phase-{uuid.uuid4().hex[:8]}"
+                conn.execute(
+                    "INSERT INTO flow_phases (id, issue_id, title, sequence) "
+                    "VALUES (?, ?, ?, ?)",
+                    (phase_id, story_id, phase["title"], phase_index),
+                )
+                phase_tasks: list[dict[str, Any]] = []
+                for task_index, task in enumerate(phase["tasks"], start=1):
+                    task_id = f"task-{uuid.uuid4().hex[:8]}"
+                    task_assignee = task["assignee"] or str(assignee or "")
+                    conn.execute(
+                        "INSERT INTO flow_tasks "
+                        "(id, phase_id, issue_id, title, sequence, assignee) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            task_id,
+                            phase_id,
+                            story_id,
+                            task["title"],
+                            task_index,
+                            task_assignee,
+                        ),
+                    )
+                    task_row = {
+                        "task_id": task_id,
+                        "id": task_id,
+                        "phase_id": phase_id,
+                        "title": task["title"],
+                        "sequence": task_index,
+                        "status": "open",
+                        "assignee": task_assignee,
+                    }
+                    task_results.append(task_row)
+                    phase_tasks.append(task_row)
+                phase_results.append(
+                    {
+                        "phase_id": phase_id,
+                        "id": phase_id,
+                        "title": phase["title"],
+                        "sequence": phase_index,
+                        "status": "open",
+                        "tasks": phase_tasks,
+                    }
+                )
+
             _emit(
                 conn,
                 "story.created",
@@ -621,7 +736,11 @@ def create_issue(
                 subject=subject,
                 project_id=project_s,
                 after_rev=0,
-                payload={"title": title_s, "flow": str(flow or "")},
+                payload={
+                    "title": title_s,
+                    "flow": str(flow or ""),
+                    "parent_issue_id": parent_s,
+                },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 now_ms=now,
@@ -639,6 +758,9 @@ def create_issue(
                     "status": "open",
                     "story_owner": owner_s,
                     "type": type_s,
+                    "parent_issue_id": parent_s,
+                    "phases": phase_results,
+                    "tasks": task_results,
                     "revision": 0,
                 },
                 revision=0,

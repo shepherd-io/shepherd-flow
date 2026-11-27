@@ -162,3 +162,96 @@ def test_issue_key_immutable_is_enforced_by_schema(world):
         assert "issue_key_immutable" in str(exc)
     else:  # pragma: no cover - 失败路径
         raise AssertionError("issue_key 竟然被改了")
+
+
+def test_create_issue_with_parent_and_phases_is_atomic(world):
+    """一次建 Issue + Phase/Task；父工作项与子项在同一项目。"""
+    token = _token(world)
+    parent = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "支付失败", "type": "story"},
+    )
+    assert parent.status == 201, parent.payload
+    parent_id = parent.payload["issue_id"]
+
+    created = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={
+            "title": "支付回调重试",
+            "type": "bug",
+            "parent_issue_id": parent.payload["issue_key"],
+            "phases": [
+                {
+                    "title": "复现",
+                    "tasks": [
+                        {"title": "抓日志"},
+                        {"title": "补失败用例", "assignee": "uid-r"},
+                    ],
+                },
+                {"title": "修复", "tasks": [{"title": "重试幂等"}]},
+            ],
+        },
+    )
+    assert created.status == 201, created.payload
+    assert created.payload["parent_issue_id"] == parent_id
+    assert [p["title"] for p in created.payload["phases"]] == ["复现", "修复"]
+    assert [t["title"] for t in created.payload["tasks"]] == [
+        "抓日志",
+        "补失败用例",
+        "重试幂等",
+    ]
+
+    detail = _call(
+        world, "GET", f"/v1/issues/{created.payload['issue_key']}", token=token
+    )
+    assert detail.status == 200, detail.payload
+    assert detail.payload["parent_issue_id"] == parent_id
+    assert [p["title"] for p in detail.payload["phases"]] == ["复现", "修复"]
+    assert [t["title"] for t in detail.payload["tasks"]] == [
+        "抓日志",
+        "补失败用例",
+        "重试幂等",
+    ]
+
+
+def test_create_issue_rejects_parent_from_another_project(world):
+    token = _token(world)
+    world.add_project("prj-2")
+    world.add_member("uid-r", "developer", project_id="prj-2")
+    other = _call(
+        world,
+        "POST",
+        "/v1/projects/prj-2/issues",
+        token=token,
+        body={"title": "别的项目"},
+    )
+    assert other.status == 201, other.payload
+
+    bad = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "跨项目父子", "parent_issue_id": other.payload["issue_id"]},
+    )
+    assert bad.status == 400, bad.payload
+    assert bad.payload["code"] == "invalid_argument"
+
+
+def test_create_issue_rejects_bad_phases(world):
+    token = _token(world)
+    bad = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "坏阶段", "phases": [{"title": ""}]},
+    )
+    assert bad.status == 400, bad.payload
+    assert bad.payload["code"] == "invalid_argument"

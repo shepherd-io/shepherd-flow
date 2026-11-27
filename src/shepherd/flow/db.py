@@ -46,6 +46,8 @@ class Issue:
     # 项目级编号：``<项目 KEY>-<序号>``，如 ``PAY-12``；空 = 尚未绑定项目
     issue_key: str = ""
     issue_number: int = 0
+    # 父工作项（可选）：bug 所属的需求 / 子任务所属的父 Issue；空 = 顶层
+    parent_issue_id: str = ""
 
 @dataclass
 class FlowPhase:
@@ -494,10 +496,26 @@ def _migrate_issue_column_names(conn: sqlite3.Connection) -> None:
             )
 
 
+def _migrate_issue_parent_column(conn: sqlite3.Connection) -> None:
+    """给旧库补 ``issues.parent_issue_id``（幂等；新库由 CREATE TABLE 带上）。
+
+    不用外键：父工作项删除时不应连带删除子项；由命令层校验「同一项目、存在」。
+    """
+    cols = {
+        str(r[1])
+        for r in conn.execute('PRAGMA table_info("issues")').fetchall()
+    }
+    if cols and "parent_issue_id" not in cols:
+        conn.execute(
+            "ALTER TABLE issues ADD COLUMN parent_issue_id TEXT NOT NULL DEFAULT ''"
+        )
+
+
 def ensure_schema() -> None:
     conn = _connect()
     _migrate_issue_table_names(conn)
     _migrate_issue_column_names(conn)
+    _migrate_issue_parent_column(conn)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS issues (
             id          TEXT PRIMARY KEY,
@@ -521,6 +539,7 @@ def ensure_schema() -> None:
             type        TEXT NOT NULL DEFAULT 'story',
             issue_key   TEXT NOT NULL DEFAULT '',
             issue_number INTEGER NOT NULL DEFAULT 0,
+            parent_issue_id TEXT NOT NULL DEFAULT '',  -- 可选：父工作项（同项目）
             project_id  TEXT NOT NULL DEFAULT '',   -- 唯一真相：Issue 属于哪个项目（创建后不可变）
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -545,6 +564,8 @@ def ensure_schema() -> None:
             completed_at TEXT,
             FOREIGN KEY (phase_id) REFERENCES flow_phases(id) ON DELETE CASCADE
         );
+        -- ⚠️ LEGACY：Bug 已统一为 issues.type='bug'；本表只读兼容旧库，
+        -- 不再新增写入方（生产迁移后为空）。不要在这里接新的 Bug 写入。
         CREATE TABLE IF NOT EXISTS flow_bugs (
             id          TEXT PRIMARY KEY,
             issue_id    TEXT NOT NULL,
@@ -2277,6 +2298,7 @@ def _row_to_issue(row: sqlite3.Row) -> Issue:
         type=_col("type", "story") or "story",
         issue_key=_col("issue_key"),
         issue_number=int(_col("issue_number", 0) or 0),
+        parent_issue_id=_col("parent_issue_id"),
     )
 
 

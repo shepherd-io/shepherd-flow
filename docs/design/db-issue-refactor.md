@@ -70,7 +70,8 @@
 
 1. **契约 schema 名**：`Story` / `StoryPage` / `StoryDetail` → `Issue*`（第三步后）
 2. **API 旧路径** `/v1/stories`：标记 deprecated，下个大版本删
-3. **`flow_bugs`**：零写入、只有 `gate.open_bug` 在读 → 归档或删，需产品确认
+3. **`flow_bugs`**：零写入、只有 `gate.open_bug` 在读写 → **保留只读兼容，不接新写入**；
+   Bug 统一走 `issues.type='bug'`。删除表/删除门禁留到下个大版本（见 2026-11-27 决定）
 4. **`domain_events.resource_type`**：`story` → `issue`，旧值保留读兼容
 5. **测试 fixture 命名**：`_api_world.add_story` → `add_issue`
 6. **文档**：`docs/design/access-and-membership.md`、`glossary.md`、README 索引同步
@@ -119,3 +120,22 @@
   `missing=[]`；8 个服务重启后全部 `active/running`，近 10 分钟 `journalctl -p err` 零条目
 - **保留**：`legacy_story_project_bindings` 表名保留为历史只读；`domain_events.action`
   仍是 `story.*`（调用方按动作订阅，不改）
+
+
+## `flow_bugs` 处置决定（2026-11-27）
+
+- 生产 `flow_bugs=<N>`，`type='bug'` 的 Issue=0；全仓库无写入方
+- 结论：**保留只读兼容，不新增写入**
+  - 旧库已有 `flow_bugs` 行仍由 `gate._open_bugs` 阻断完成（行为不变）
+  - 新 Bug 一律是 `issues.type='bug'`，通过 Issue + Phase/Task 走同一条交付验收
+  - 删除表或删除门禁不在本次范围，留待下个大版本统一迁移
+
+## 快捷入口与父工作项（2026-11-27）
+
+- `POST /v1/projects/{projectId}/issues` 新增可选字段：
+  - `parent_issue_id`：父工作项内部 id 或 `KEY-123`，必须同项目
+  - `phases[]`：每个 Phase 可带 `tasks[]`，在同一事务内随 Issue 一起创建
+- 任一 Phase/Task 校验失败 ⇒ 整笔回滚，不留下半个 Issue
+- 限额：最多 50 个 Phase，每个 Phase 最多 200 个 Task
+- 返回 `phases`（含各自 `tasks`）与扁平 `tasks`；`GET /v1/issues/{id}` 同步返回
+  `parent_issue_id`，任务按 `phase.sequence, task.sequence` 排序

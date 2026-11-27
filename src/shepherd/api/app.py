@@ -664,8 +664,9 @@ class ApiApp:
     ) -> Response:
         """``POST /v1/projects/{projectId}/issues`` —— 建工作项（story / bug）。
 
-        只建 Issue 本身；Task 由调用方按流程拆（bug 可只建一个）。返回里带项目级编号
-        ``issue_key``（如 ``PAY-12``）。
+        默认只建 Issue 本身；可选传 ``parent_issue_id`` 挂父工作项，传 ``phases``
+        时在**同一事务**里建好 Phase/Task（一次建好工作项骨架）。返回里带项目级
+        编号 ``issue_key``（如 ``PAY-12``）。
         """
         body = dict(request.body or {})
         result = flow_commands.create_issue(
@@ -675,6 +676,8 @@ class ApiApp:
             content=_optional_text(body, "content") or "",
             type=_optional_text(body, "type") or "story",
             flow=_optional_text(body, "flow") or "",
+            parent_issue_id=_optional_text(body, "parent_issue_id"),
+            phases=body.get("phases"),
             source_type="api",
             source_ref=_optional_text(body, "source_ref") or "",
             request_id=request.request_id,
@@ -685,7 +688,18 @@ class ApiApp:
             request,
             credential,
             result,
-            ("issue_id", "issue_key", "story_id", "project_id", "title", "type", "status"),
+            (
+                "issue_id",
+                "issue_key",
+                "story_id",
+                "project_id",
+                "title",
+                "type",
+                "status",
+                "parent_issue_id",
+                "phases",
+                "tasks",
+            ),
         )
 
     # ── 写操作（批次 B：claims 三件）──────────────────────────────────────

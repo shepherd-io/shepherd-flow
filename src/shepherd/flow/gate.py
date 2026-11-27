@@ -367,6 +367,11 @@ def _unfinished_tasks(tasks: Sequence[sqlite3.Row]) -> Blocker | None:
 
 
 def _open_bugs(conn: sqlite3.Connection, story_id: str) -> Blocker | None:
+    """LEGACY 只读检查：旧库的 ``flow_bugs`` 仍能阻断完成。
+
+    Bug 已统一为 ``issues.type='bug'``；本函数保留是为了不改变旧库的完成门禁，
+    **不要**为它接新的写入方（新 Bug 走 Issue + Task 流程）。
+    """
     if not guard.has_table(conn, "flow_bugs"):
         return None
     placeholders = ", ".join("?" for _ in _CLOSED_BUG_STATUSES)
