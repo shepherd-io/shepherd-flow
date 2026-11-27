@@ -493,7 +493,7 @@ def story_events(
     found = event_store.list_for_resources(
         [story_id, *task_ids],
         after_id=after_id,
-        resource_types=("story", "task"),
+        resource_types=("issue", "story", "task"),
         limit=limit,
         conn=conn,
     )

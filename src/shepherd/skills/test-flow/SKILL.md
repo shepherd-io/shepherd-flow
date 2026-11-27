@@ -58,7 +58,7 @@ compatibility: "Requires search_files + read_file + terminal + write_file + todo
 - 被测对象已存在（功能、模块、系统）
 - 用户提供测试范围或目标
 - Agent 有 terminal 权限（跑测试命令）
-- 若当前 Story 还没有 Phase（裸 Story / 旧数据）：先调 `story(action='create', entity='story', flow='test-flow')` 按模板建 Phase，再按 Phase 推进（`story_flow(action='advance')` 需要 Phase 才能推进）
+- 若当前 Story 还没有 Phase（裸 Story / 旧数据）：先调 `issue(action='create', entity='story', flow='test-flow')` 按模板建 Phase，再按 Phase 推进（`issue_flow(action='advance')` 需要 Phase 才能推进）
 
 ## 报告位置 · Report location
 

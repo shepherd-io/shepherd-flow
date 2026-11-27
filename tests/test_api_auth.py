@@ -169,9 +169,9 @@ def test_audit_records_403_for_hidden_but_not_for_missing(world: World) -> None:
         assert payload["audit_status"] == 403, payload
         assert payload["level"] == "project_authorized"
     # Story 级拒绝必须能追到人（uid 来自凭据，不是请求里的任何字段）。
-    story_rows = [row for row in hidden_rows if row["resource_type"] == "story"]
-    assert story_rows, "Story 级拒绝未落审计"
-    assert {row["actor_uid"] for row in story_rows} == {"uid-a"}, [dict(r) for r in story_rows]
+    issue_rows = [row for row in hidden_rows if row["resource_type"] == "issue"]
+    assert issue_rows, "Issue 级拒绝未落审计"
+    assert {row["actor_uid"] for row in issue_rows} == {"uid-a"}, [dict(r) for r in story_rows]
     # 已知缺口（记入后续卡）：项目级拒绝在认证阶段就失败，app._authenticate_project
     # 拿不到 uid ⇒ actor_uid 为空。这里如实断言「为空也可以」，不假装已经记全。
     project_rows = [row for row in hidden_rows if row["resource_type"] == "project"]
@@ -180,7 +180,7 @@ def test_audit_records_403_for_hidden_but_not_for_missing(world: World) -> None:
 
     ghost_rows = [row for row in events if row["resource_id"] in {PROJECT_GHOST, STORY_GHOST}]
     # Story 级：「不存在」不产生拒绝（没有拒绝发生，只是没有东西）。
-    assert [row for row in ghost_rows if row["resource_type"] == "story"] == []
+    assert [row for row in ghost_rows if row["resource_type"] == "issue"] == []
     # 项目级：探测不存在的项目也会被记一条 —— 且 reason 与「存在但无权」**完全相同**
     # （`forbidden_project`），所以审计即便泄漏也不构成存在性 oracle。
     # 已知缺口（记入后续卡）：这也意味着账本上分不清「打错了项目名」与「在探别人的项目」。

@@ -95,7 +95,10 @@
   16 张含旧列的表全部清零，182 条 task 关联正常，外键检查仅剩既有
   `project_members` 孤儿（改动前就存在）。
 
-**遗留（刻意未做）**
+**兼容层**
 
-- 工具注册名仍是 `story` / `story_flow` / ...（对外契约，需别名 + 提示词同步）
-- `domain_events.resource_type` 仍写 `story`
+- 工具注册名：新增 `issue*` 新名（与 `story*` 同 handler、同策略），旧名保留为兼容别名；
+  技能/提示词优先使用新名。
+- `domain_events.resource_type`：新写入 `issue`；读侧对 `story` / `issue` 双向展开，
+  旧账本与新账本都能被两种过滤读到。
+- 仍不动的：`domain_events.action` 的具体动作名、JSON `story_id` 键、模块旧路径别名。

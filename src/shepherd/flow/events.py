@@ -28,6 +28,27 @@ from typing import Any
 from shepherd.flow import _sqlite_guard as guard
 
 TABLE = "domain_events"
+
+#: 新写入的 Issue 资源类型 · Current resource type for issues.
+RESOURCE_TYPE_ISSUE = "issue"
+#: 旧账本里的资源类型（只读兼容）· Legacy resource type, read-compatible only.
+RESOURCE_TYPE_STORY_LEGACY = "story"
+
+
+def _expand_issue_resource_types(types: list[str]) -> list[str]:
+    """story / issue 互为读写兼容：过滤任一个都要同时命中两种历史值."""
+    out: list[str] = []
+    for item in types:
+        val = str(item or "").strip()
+        if not val:
+            continue
+        if val in (RESOURCE_TYPE_ISSUE, RESOURCE_TYPE_STORY_LEGACY):
+            for both in (RESOURCE_TYPE_ISSUE, RESOURCE_TYPE_STORY_LEGACY):
+                if both not in out:
+                    out.append(both)
+        elif val not in out:
+            out.append(val)
+    return out
 LIMIT_DEFAULT = 100
 LIMIT_MAX = 200
 
@@ -214,8 +235,13 @@ def list_after(
     where: list[str] = ["id > ?"]
     params: list[Any] = [int(after_id or 0)]
     if resource_type:
-        where.append("resource_type = ?")
-        params.append(str(resource_type))
+        types = _expand_issue_resource_types([str(resource_type)])
+        if len(types) == 1:
+            where.append("resource_type = ?")
+            params.append(types[0])
+        else:
+            where.append(f"resource_type IN ({','.join('?' for _ in types)})")
+            params.extend(types)
     if resource_id:
         where.append("resource_id = ?")
         params.append(str(resource_id))
@@ -260,7 +286,9 @@ def list_for_resources(
         return []
     where: list[str] = ["id > ?", f"resource_id IN ({','.join('?' for _ in ids)})"]
     params: list[Any] = [int(after_id or 0), *ids]
-    types = [str(item or "").strip() for item in (resource_types or []) if str(item or "").strip()]
+    types = _expand_issue_resource_types(
+        [str(item or "").strip() for item in (resource_types or []) if str(item or "").strip()]
+    )
     if types:
         where.append(f"resource_type IN ({','.join('?' for _ in types)})")
         params.extend(types)

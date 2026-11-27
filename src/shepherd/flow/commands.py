@@ -616,7 +616,7 @@ def create_issue(
             _emit(
                 conn,
                 "story.created",
-                "story",
+                "issue",
                 story_id,
                 subject=subject,
                 project_id=project_s,
@@ -3319,7 +3319,7 @@ def complete(
             _emit(
                 conn,
                 "story.completed",
-                "story",
+                "issue",
                 story_s,
                 subject=subject,
                 project_id=project,
@@ -3428,7 +3428,7 @@ def archive(
             _emit(
                 conn,
                 "story.archived",
-                "story",
+                "issue",
                 story_s,
                 subject=subject,
                 project_id=project,

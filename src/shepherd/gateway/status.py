@@ -197,6 +197,12 @@ TOOL_ICONS: dict[str, str] = {
     "story_delete": "🗑️",
     "story_archive": "🗂️",
     "story_approval": "🔐",
+    # issue 新名（过渡期同图标；旧名继续可用）
+    "issue": "📋",
+    "issue_flow": "🚦",
+    "issue_delete": "🗑️",
+    "issue_archive": "🗂️",
+    "issue_approval": "🔐",
     "project_create": "🏗️",
     "project_list": "📁",
     "todo": "📋",
@@ -231,6 +237,9 @@ TOOL_ACTION_ICONS: dict[str, dict[str, str]] = {
     "story": {
         # 六动作合并工具：只把「查看一条 Story」换成 👀（查看类例外），
         # 其余动作（create / list / bind / flow_bind / owner）回落工具图标 📋。
+        "view": "👀",
+    },
+    "issue": {
         "view": "👀",
     },
     "skill": {

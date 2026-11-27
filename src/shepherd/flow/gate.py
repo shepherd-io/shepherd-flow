@@ -862,7 +862,7 @@ def override_gate(
             _events.append(
                 {
                     "action": "gate.override",
-                    "resource_type": "story",
+                    "resource_type": "issue",
                     "resource_id": sid,
                     "actor_agent": issued_by or "",
                     "project_id": str((base.snapshot or {}).get("project_id") or ""),

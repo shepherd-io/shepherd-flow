@@ -81,8 +81,17 @@ SQLite 自动改写子表外键、索引、触发器引用。
 - 网关侧 `story_session_bindings` 的列同样由 `SessionManager.ensure_schema()` 就地改名。
 - 列改名由 `_migrate_issue_column_names()` 完成：幂等，旧列存在且新列不存在才
   `ALTER TABLE ... RENAME COLUMN story_id TO issue_id`。
-- **对外契约不变**：JSON payload 里的 `story_id` 键、工具注册名、`domain_events.resource_type='story'`
-  仍保留旧值，避免破坏已接入的调用方。
+- **对外兼容**：JSON payload 里的 `story_id` 键仍保留；工具新增 `issue` / `issue_flow` /
+  `issue_approval` / `issue_delete` / `issue_archive` 新名，旧 `story*` 名字继续可执行；
+  `domain_events.resource_type` 新写入 `issue`，读取同时接受旧的 `story`。
+
+## 兼容层（2026-11-27）
+
+- **工具**：`tool_policy.TOOL_ALIASES` 把 `issue*` 折算到 `story*` 声明；注册表同时暴露两套名字，
+  handler 是同一个函数。提示词/技能文档优先写新名。
+- **事件**：写入统一用 `resource_type='issue'`；`events.list_after()` / `list_for_resources()`
+  对 `story` / `issue` 做双向展开，所以旧调用方按 `story` 过滤仍能读到新事件，反之亦然。
+- **不动的**：`domain_events.action`（如 `story.created`）、JSON 的 `story_id` 键、模块旧路径别名。
 
 ## 为什么不分表
 

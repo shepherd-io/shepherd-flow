@@ -142,6 +142,38 @@ _RULE_PROVIDERS: dict[str, tuple[str, str]] = {
 # ══════════════════════════════════════════════════════════════════════
 
 _DECLARATIONS: dict[str, dict] = {}
+
+#: 工具改名后的兼容别名 · Compatibility aliases after the story → issue rename.
+#: 判定时统一折算到声明里的旧名（声明仍只有一份，避免两套动作表漂移）。
+TOOL_ALIASES: dict[str, str] = {
+    "issue": "story",
+    "issue_flow": "story_flow",
+    "issue_approval": "story_approval",
+    "issue_delete": "story_delete",
+    "issue_archive": "story_archive",
+}
+
+
+def canonical_tool(name: str) -> str:
+    """把工具别名折算成声明里的规范名 · Resolve a tool alias to its declaration name."""
+    key = str(name or "")
+    return TOOL_ALIASES.get(key, key)
+
+
+def declare_alias(alias: str, base_tool: str) -> dict | None:
+    """为改名后的工具复制一份声明（动作表同源，避免两套手抄表）."""
+    _ensure_loaded()
+    with _LOCK:
+        base = _DECLARATIONS.get(canonical_tool(base_tool))
+        if base is None:
+            return None
+        clone = {
+            **base,
+            "tool": str(alias),
+            "actions": {k: dict(v) for k, v in (base.get("actions") or {}).items()},
+        }
+        _DECLARATIONS[str(alias)] = clone
+        return clone
 _LOCK = threading.RLock()
 #: ``_ensure_loaded`` 只尝试一次（防「空表 ⇒ 反复 import」的抖动）
 _LOAD_ATTEMPTED = False
@@ -301,7 +333,7 @@ def declaration(tool: str) -> dict | None:
     """取某个工具的声明（没有 ⇒ ``None``）· The declaration for one tool."""
     _ensure_loaded()
     with _LOCK:
-        return _DECLARATIONS.get(str(tool or ""))
+        return _DECLARATIONS.get(str(tool or "")) or _DECLARATIONS.get(canonical_tool(tool))
 
 
 def declarations() -> dict[str, dict]:
@@ -793,7 +825,7 @@ def schema_actions(tool_def: Mapping[str, Any], decl: Mapping[str, Any]) -> set[
     """
     schema = (tool_def or {}).get("input_schema") or {}
     props = schema.get("properties") or {}
-    name = str((tool_def or {}).get("name") or decl.get("tool") or "")
+    name = canonical_tool(str((tool_def or {}).get("name") or decl.get("tool") or ""))
     param = str(decl.get("action_param") or "")
     out: set[str] = set()
     if not param:
@@ -850,6 +882,12 @@ def validate(tool_defs: Iterable[Mapping[str, Any]]) -> list[str]:
             problems.append("<无名工具>: 注册表里有一条没有 name 的工具定义")
             continue
         seen.add(name)
+        alias_of = str((tool_def or {}).get("alias_of") or "").strip()
+        if alias_of:
+            # 别名工具只复用规范工具的动作面，不重复声明策略。
+            if declaration(alias_of) is None:
+                problems.append(f"{name}: 别名指向未声明的工具 {alias_of!r}")
+            continue
         decl = (tool_def or {}).get("policy")
         if not isinstance(decl, Mapping):
             problems.append(f"{name}: 没有声明策略（fail-closed ⇒ 该工具的调用一律被拒）")

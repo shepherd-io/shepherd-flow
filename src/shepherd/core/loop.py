@@ -43,6 +43,35 @@ from .llm import FINISH_LENGTH, LLM
 from ..gateway.status import APPROVAL_TOOLS, get_reporter
 
 
+#: story → issue 工具别名（模型可见的过渡名；旧名仍可执行）·
+#: Model-visible aliases after the story → issue rename. The old names keep
+#: working as execution aliases, so existing prompts/scripts don't break.
+_ISSUE_TOOL_ALIASES = (
+    ("STORY_TOOL_DEF", "issue"),
+    ("STORY_FLOW_TOOL_DEF", "issue_flow"),
+    ("STORY_APPROVAL_TOOL_DEF", "issue_approval"),
+    ("STORY_DELETE_TOOL_DEF", "issue_delete"),
+    ("STORY_ARCHIVE_TOOL_DEF", "issue_archive"),
+)
+
+
+def _as_alias(tool: dict[str, Any], alias: str, policy: dict[str, Any] | None) -> dict[str, Any]:
+    """复制一份工具定义，改成新名字并标记为别名（策略与规范名同源）."""
+    out = dict(tool)
+    out["name"] = alias
+    out["alias_of"] = str(tool.get("name") or "")
+    if policy is not None:
+        out["policy"] = policy
+    else:
+        out.pop("policy", None)
+    out["description"] = (
+        f"{tool.get('description', '')}\n\n"
+        f"（{alias} 是 {tool.get('name')} 的新名字，参数与行为完全一致；"
+        f"{tool.get('name')} 仍可用作兼容别名。）"
+    ).strip()
+    return out
+
+
 def _build_registry() -> ToolRegistry:
     """构建并注册所有内置工具 · Build a ToolRegistry with all built-in tools."""
     registry = ToolRegistry()
@@ -83,6 +112,18 @@ def _build_registry() -> ToolRegistry:
     # Class-B approval channel (human decisions): register and return, never block.
     registry.register(STORY_APPROVAL_TOOL_DEF)
     registry.register(STORY_ARCHIVE_TOOL_DEF)
+    # Issue 新名（过渡期同时暴露；story_* 旧名继续可执行，见 tool_policy.TOOL_ALIASES）
+    _alias_bases = {
+        "STORY_TOOL_DEF": STORY_TOOL_DEF,
+        "STORY_FLOW_TOOL_DEF": STORY_FLOW_TOOL_DEF,
+        "STORY_APPROVAL_TOOL_DEF": STORY_APPROVAL_TOOL_DEF,
+        "STORY_DELETE_TOOL_DEF": STORY_DELETE_TOOL_DEF,
+        "STORY_ARCHIVE_TOOL_DEF": STORY_ARCHIVE_TOOL_DEF,
+    }
+    for base_name, alias in _ISSUE_TOOL_ALIASES:
+        base = _alias_bases[base_name]
+        decl = tool_policy.declare_alias(alias, str(base.get("name") or ""))
+        registry.register(_as_alias(base, alias, decl))
     registry.register(LIST_FLUTE_AGENTS_TOOL_DEF)
     # declare_closure: 牧笛**收尾声明**通道（投递归属 · 设计 docs/design/flute-adapter.md）。
     # 模型只声明（deliver / answer），框架在回合边界写出一次；闭合型直发被本地拒绝。

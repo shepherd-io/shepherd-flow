@@ -1004,7 +1004,7 @@ class ApiApp:
         if reason != "story_not_found":
             audit_sink.record_denial(
                 action="read.denied",
-                resource_type="story",
+                resource_type="issue",
                 resource_id=story_id,
                 actor_uid=who.uid,
                 project_id=project_id,

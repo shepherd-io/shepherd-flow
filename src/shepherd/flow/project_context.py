@@ -37,7 +37,7 @@
   判据口径只有一处（:func:`_anchor_root` + :func:`_outside_anchor`），标注与审计不会漂移。
 
 「当前 Story」从哪来 · Where "current Story" comes from：
-  :func:`set_issue_id_provider` —— 与 ``story`` / ``story_archive`` 同款的**注入**模式，
+  :func:`set_story_id_provider` —— 与 ``story`` / ``story_archive`` 同款的**注入**模式，
   Gateway 启动时把「本会话焦点 Story」的取用方式注进来（见 ``gateway/run_feishu.py``）。
   没有注入时回退环境变量 ``SHEPHERD_STORY_ID``（cron / CLI 场景）。
   **两者都没有 ⇒ 返回 None**（未绑定 ⇒ 走铁律 1）。

@@ -469,7 +469,7 @@ class TestWiring:
     def test_story_skill_documents_the_tool(self):
         """技能文档提到显式绑定工具 —— 智能体据此知道「不要手工建 Phase」。"""
         text = SKILL_MD.read_text(encoding="utf-8")
-        assert 'story(action="flow_bind"' in text
+        assert 'issue(action="flow_bind"' in text
 
     def test_request_intake_prompt_points_at_tool(self):
         """流程待选时，吸入提示把智能体指向本工具（而不是手工建 Phase）。"""
