@@ -73,7 +73,8 @@ SQLite 自动改写子表外键、索引、触发器引用。
 ## 物理列名
 
 - 含 issue 语义的外键列统一叫 `issue_id`（原 `story_id`），共 16 张表：
-  `flow_phases` / `flow_tasks` / `flow_progress_log` / `flow_bugs` / `gate_tokens` /
+  `flow_phases` / `flow_tasks` / `flow_progress_log` / `gate_tokens` /
+  （`flow_bugs` 已退役；旧库若仍有该表，列名迁移仍覆盖） /
   `avatar_incarnations` / `avatar_queue` / `avatar_handoff` / `avatar_wake_tree` /
   `avatar_wake_refusals` / `issue_approvals` / `issue_phase_approvals` /
   `issue_flow_bindings` / `issue_triggers` / `issue_owner_log` /

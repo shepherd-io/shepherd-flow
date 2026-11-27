@@ -32,7 +32,7 @@ Story / Phase / Task 这套模型原本只在「本实例内的智能体」之�
 - **没有 HTTP 面**：仓库内没有路由定义。Story 的读写只有 CLI、工具调用、即时通讯卡片回调三条路径。
 - **任务不能唯一领取**：`flow_tasks` 只有 `status`、`assignee`、`completed_at`；`update_task_status()` 是无条件 UPDATE。没有租约、没有版本号、没有领取记录。
 - **完成判定只看两层**：`check_story_complete()` 检查所有 phase 与 task 是否为 `done`，不查缺陷、不查证据、不查验收。
-- **缺陷表是死表**：`flow_bugs` 有建表、有 dataclass，仓库内无写入、无查询。
+- **缺陷表已退役**：`flow_bugs` 新库不再建表；Bug 统一为 `issues.type='bug'`；旧库保留只读门禁兼容。
 - **归档有多条旁路**：`archive_story()` 有四个直接调用点，其中「待收口超时结算」只判断有没有进度日志，会把未完成的 Story 归档；人类命令路径不经过完成判定。
 - **`delivery` 已被占用**：`flow/delivery.py` 指消息投递（发往哪个渠道），与交付物无关。新概念必须另起名字。
 - **项目成员不存在**：有 `projects` 与 `story_project_bindings`，没有成员表与项目级角色。现有 `security/roles.py` 是 profile 级角色，与项目无关。

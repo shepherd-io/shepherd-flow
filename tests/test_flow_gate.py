@@ -340,7 +340,12 @@ class TestBlockers:
         _task(env, "s1", "t-ok", phase="p2", status="done")
         _log(env, "s1", "t-ok", "r-ok")
         _delivery(env, "s1", "t-ok", "d-ok", state="accepted", verified=True)
-        # 未关闭缺陷
+        # 未关闭缺陷（LEGACY 表：新库不再建，本用例手工造）
+        env.conn.execute(
+            "CREATE TABLE IF NOT EXISTS flow_bugs (id TEXT PRIMARY KEY, "
+            "issue_id TEXT NOT NULL, title TEXT NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'open')"
+        )
         env.conn.execute(
             "INSERT INTO flow_bugs (id, issue_id, title, status) VALUES ('b1','s1','bug','open')"
         )
@@ -394,6 +399,11 @@ class TestBlockers:
         _phase(env, "s1", status="done")
         _task(env, "s1", status="done")
         _log(env, "s1", "t1")
+        env.conn.execute(
+            "CREATE TABLE IF NOT EXISTS flow_bugs (id TEXT PRIMARY KEY, "
+            "issue_id TEXT NOT NULL, title TEXT NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'open')"
+        )
         env.conn.execute(
             "INSERT INTO flow_bugs (id, issue_id, title, status) VALUES ('b1','s1','bug','closed')"
         )

@@ -68,14 +68,6 @@ class FlowTask:
     assignee: str
 
 @dataclass
-class FlowBug:
-    id: str
-    task_id: str
-    title: str
-    severity: str
-    status: str
-
-@dataclass
 class ProgressReport:
     """Result of a story_flow(action='progress') call."""
     report_id: str
@@ -468,7 +460,8 @@ def _migrate_issue_table_names(conn: sqlite3.Connection) -> None:
 
 #: 含 ``story_id`` 列的表（第三步：列名 story_id → issue_id）。
 _ISSUE_ID_COLUMN_TABLES = (
-    "flow_phases", "flow_tasks", "flow_progress_log", "flow_bugs",
+    "flow_phases", "flow_tasks", "flow_progress_log",
+    "flow_bugs",  # 仅旧库可能仍存在；新库不再建表
     "gate_tokens", "avatar_incarnations", "avatar_queue", "avatar_handoff",
     "avatar_wake_tree", "avatar_wake_refusals",
     "issue_approvals", "issue_phase_approvals", "issue_flow_bindings",
@@ -564,17 +557,8 @@ def ensure_schema() -> None:
             completed_at TEXT,
             FOREIGN KEY (phase_id) REFERENCES flow_phases(id) ON DELETE CASCADE
         );
-        -- ⚠️ LEGACY：Bug 已统一为 issues.type='bug'；本表只读兼容旧库，
-        -- 不再新增写入方（生产迁移后为空）。不要在这里接新的 Bug 写入。
-        CREATE TABLE IF NOT EXISTS flow_bugs (
-            id          TEXT PRIMARY KEY,
-            issue_id    TEXT NOT NULL,
-            title       TEXT NOT NULL,
-            severity    TEXT NOT NULL DEFAULT 'medium',
-            status      TEXT NOT NULL DEFAULT 'open',
-            created_at  TEXT DEFAULT (datetime('now', 'localtime')),
-            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
-        );
+        -- `flow_bugs` 已退役：Bug 统一为 issues.type='bug'。
+        -- 新库不再创建；旧库若仍存在，由 gate 的 LEGACY 只读检查兼容。
         CREATE TABLE IF NOT EXISTS flow_progress_log (
             report_id             TEXT PRIMARY KEY,
             issue_id              TEXT NOT NULL,
@@ -2744,7 +2728,8 @@ def delete_issue(story_id: str) -> bool:
                 hint="改用归档（story_archive / POST /v1/stories/{id}/archive）",
             )
         conn.execute("DELETE FROM flow_progress_log WHERE issue_id = ?", (sid,))
-        conn.execute("DELETE FROM flow_bugs WHERE issue_id = ?", (sid,))
+        if _guard.has_table(conn, "flow_bugs"):
+            conn.execute("DELETE FROM flow_bugs WHERE issue_id = ?", (sid,))
         conn.execute("DELETE FROM flow_tasks WHERE issue_id = ?", (sid,))
         conn.execute("DELETE FROM flow_phases WHERE issue_id = ?", (sid,))
         conn.execute("DELETE FROM issues WHERE id = ?", (sid,))

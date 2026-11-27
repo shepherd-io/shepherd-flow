@@ -32,6 +32,17 @@ def flow_env(tmp_path, monkeypatch):
     monkeypatch.setattr(flow_db, "DB_PATH", db_path)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", db_path)
     flow_db.ensure_schema()
+    # flow_bugs 已退役：本文件测的是旧库清理路径，手工造一张 LEGACY 表。
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS flow_bugs ("
+        "id TEXT PRIMARY KEY, issue_id TEXT NOT NULL, title TEXT NOT NULL, "
+        "severity TEXT NOT NULL DEFAULT 'medium', status TEXT NOT NULL DEFAULT 'open', "
+        "created_at TEXT DEFAULT (datetime('now', 'localtime')), "
+        "FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE)"
+    )
+    conn.commit()
+    conn.close()
     return SimpleNamespace(db_path=db_path, conn=lambda: sqlite3.connect(db_path))
 
 
@@ -123,8 +134,8 @@ def test_delete_story_story_without_bugs_still_works(flow_env):
     assert _count(flow_env, "flow_bugs", story_id) == 0
 
 
-def test_ensure_schema_flow_bugs_has_issue_id_column(tmp_path):
-    """ensure_schema 建出的 flow_bugs 是 story_id 结构（新库不再复现 task_id bug）."""
+def test_ensure_schema_does_not_create_flow_bugs(tmp_path):
+    """新库不再创建退役的 flow_bugs；旧库由 gate 的 LEGACY 检查兼容."""
     db_path = str(tmp_path / "fresh.db")
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys=ON")
@@ -138,11 +149,12 @@ def test_ensure_schema_flow_bugs_has_issue_id_column(tmp_path):
         flow_db.DB_PATH = old_db_path
 
     conn = sqlite3.connect(db_path)
-    cols = [row[1] for row in conn.execute("PRAGMA table_info(flow_bugs)")]
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flow_bugs'"
+    ).fetchone()
     conn.close()
 
-    assert "issue_id" in cols, f"flow_bugs 应含 issue_id 列，实际列: {cols}"
-    assert "task_id" not in cols, f"flow_bugs 不应再有 task_id 列，实际列: {cols}"
+    assert exists is None, "新库不应再创建 flow_bugs"
 
 
 def test_delete_story_flow_bugs_cascade_works_with_fk(flow_env):

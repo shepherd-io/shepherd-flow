@@ -70,8 +70,8 @@
 
 1. **契约 schema 名**：`Story` / `StoryPage` / `StoryDetail` → `Issue*`（第三步后）
 2. **API 旧路径** `/v1/stories`：标记 deprecated，下个大版本删
-3. **`flow_bugs`**：零写入、只有 `gate.open_bug` 在读写 → **保留只读兼容，不接新写入**；
-   Bug 统一走 `issues.type='bug'`。删除表/删除门禁留到下个大版本（见 2026-11-27 决定）
+3. **`flow_bugs`**：已退役。新库不再建表；生产表已删除；旧库若仍存在仅由 `gate.open_bug`
+   只读兼容。Bug 统一走 `issues.type='bug'`，不接新写入
 4. **`domain_events.resource_type`**：`story` → `issue`，旧值保留读兼容
 5. **测试 fixture 命名**：`_api_world.add_story` → `add_issue`
 6. **文档**：`docs/design/access-and-membership.md`、`glossary.md`、README 索引同步
@@ -125,10 +125,11 @@
 ## `flow_bugs` 处置决定（2026-11-27）
 
 - 生产 `flow_bugs=<N>`，`type='bug'` 的 Issue=0；全仓库无写入方
-- 结论：**保留只读兼容，不新增写入**
-  - 旧库已有 `flow_bugs` 行仍由 `gate._open_bugs` 阻断完成（行为不变）
+- 结论：**退役并删除生产表**
+  - 新库不再 `CREATE TABLE flow_bugs`
+  - `delete_story` 只在表存在时清理，避免旧库/新库分叉
+  - 旧库若仍保留该表，`gate._open_bugs` 继续只读兼容，不新增写入
   - 新 Bug 一律是 `issues.type='bug'`，通过 Issue + Phase/Task 走同一条交付验收
-  - 删除表或删除门禁不在本次范围，留待下个大版本统一迁移
 
 ## 快捷入口与父工作项（2026-11-27）
 
@@ -147,3 +148,12 @@
 - 校验：`parent_issue_id` 列存在、`issues=<N>`、`integrity_check=ok`
 - 服务全部 `active/running`；`python -m shepherd.api --check` → `ready=true`、28/28
 - 本次只加列，不重写历史行；旧 Issue 的父项为空
+
+### `flow_bugs` 生产删除（2026-11-27 19:22）
+
+- **备份**：`$SHEPHERD_HOME/data/backups/backup.db`
+- 生产 `flow_bugs=<N>`、`type='bug'` 的 Issue=0；确认无写入方后删除
+- 代码侧：新库不再 `CREATE TABLE flow_bugs`；`delete_story` 仅在表存在时清理；
+  `gate._open_bugs` 保留旧库只读兼容
+- 校验：表数量 N → M；`flow_bugs` 不存在；`issues=<N>`、`flow_tasks=<N>`；
+  `integrity_check=ok`；8 个服务 `active/running`；`api --check ready=true`
