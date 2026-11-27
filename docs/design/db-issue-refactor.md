@@ -139,3 +139,11 @@
 - 限额：最多 50 个 Phase，每个 Phase 最多 200 个 Task
 - 返回 `phases`（含各自 `tasks`）与扁平 `tasks`；`GET /v1/issues/{id}` 同步返回
   `parent_issue_id`，任务按 `phase.sequence, task.sequence` 排序
+
+### 父工作项补列（2026-11-27 19:03）
+
+- **备份**：`$SHEPHERD_HOME/data/backups/backup.db`
+- 停止 8 个服务 → `ensure_schema()` 补 `issues.parent_issue_id` → 重启
+- 校验：`parent_issue_id` 列存在、`issues=<N>`、`integrity_check=ok`
+- 服务全部 `active/running`；`python -m shepherd.api --check` → `ready=true`、28/28
+- 本次只加列，不重写历史行；旧 Issue 的父项为空
