@@ -19,6 +19,9 @@
     # 仅已暂存（index）
     bash scripts/prepush-redline-check.sh --staged [repo-path]
 
+    # 全树存量审计（已提交/已推送的当前文件）
+    bash scripts/prepush-redline-check.sh --tree [repo-path]
+
     # 全量: 未推送提交 + 未提交工作区
     bash scripts/prepush-redline-check.sh --all [repo-path] [base-ref]
 
@@ -56,6 +59,9 @@
 
 **`--staged` = 仅已暂存（index）**: 只扫 `git diff --cached` —— 「准备提交什么就检查什么」
 
+**`--tree` = 全部已跟踪文件**: 不依赖 diff，直接扫当前 HEAD 工作树；用于查**已提交/已推送的存量**
+（例如旧文档里遗留的实例迁移记录）。这是审计模式，不是推送门禁；命中退出码 1。
+
 **`--all` = 未推送提交 + 未提交工作区**: 上面两组步骤合并，用于 push 前最终确认
 
 ⚠️ 默认范围**不含**未提交改动（这是刻意的：保持 pre-push 门禁语义不变）。
@@ -68,6 +74,7 @@
 - 默认（未推送提交）= 未推送新增行（`git diff BASE..HEAD` 的 `+` 行）+ 未推送 commit message 行
 - `--worktree` = 未提交工作区改动行（已暂存 + 未暂存 + 未跟踪）
 - `--staged` = 已暂存（index）改动行
+- `--tree` = 全部已跟踪文件行
 - `--all` = 上述三组之和
 
 **判据**：`N = 0` 且无命中 ⇒ **退出码 2**，并打印

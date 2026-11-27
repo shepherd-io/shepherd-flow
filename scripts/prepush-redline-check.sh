@@ -5,6 +5,7 @@
 #   bash scripts/prepush-redline-check.sh [repo-path] [base-ref]
 #   bash scripts/prepush-redline-check.sh --worktree   [repo-path]
 #   bash scripts/prepush-redline-check.sh --staged     [repo-path]
+#   bash scripts/prepush-redline-check.sh --tree       [repo-path]
 #   bash scripts/prepush-redline-check.sh --all        [repo-path] [base-ref]
 #   bash scripts/prepush-redline-check.sh --selftest
 #   bash scripts/prepush-redline-check.sh --help
@@ -15,6 +16,7 @@
 #     --worktree      = 未提交工作区：已暂存 + 未暂存 + 未跟踪
 #                       「写文档即检查」用这个：不等提交、不等 push 就能发现红线
 #     --staged        = 仅已暂存（index）
+#     --tree          = 全部已跟踪文件（全树审计；用于查已提交/已推送的存量）
 #     --all           = 未推送提交 + 未提交工作区（全量）
 #   注意: `git diff` **不含 untracked**，未跟踪文件由 `git status --porcelain -z`
 #         枚举后逐个读取内容（超大文件跳过并提示；阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）
@@ -29,6 +31,7 @@
 #     committed = 未推送新增行（git diff BASE..HEAD 的 `+` 行）+ 未推送 commit message 行
 #     worktree  = 未提交工作区改动行（已暂存 + 未暂存 + 未跟踪）
 #     staged    = 已暂存（index）改动行
+#     tree      = 全部已跟踪文件行
 #     all       = committed + worktree 之和
 #   N == 0 且无命中 ⇒ 退出码 2（「无待扫内容」）。理由: 「零命中」只有伴随 N > 0
 #   才算「扫过」—— 空扫描的绿是**空转的绿**（假绿灯），不得当作「已通过」的证据。
@@ -100,9 +103,10 @@ usage() {
   --worktree  未提交工作区: 已暂存 + 未暂存 + 未跟踪
               「写文档即检查」用这个: 不等提交、不等 push 就能发现红线
   --staged    仅已暂存（index）
+  --tree      全部已跟踪文件（全树审计；用于查已提交/已推送的存量）
   --all       未推送提交 + 未提交工作区（全量）
   说明: git diff 不含 untracked，未跟踪文件单独读取内容（超大文件跳过并提示，
-        阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）。--worktree / --staged 不需要 base-ref。
+        阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）。--worktree / --staged / --tree 不需要 base-ref。
 
 词表分层:
   通用层  内置于本脚本（凭据/长 ID/调试残留/实例迁移记录/绝对 home 路径/占位符白名单）
@@ -126,6 +130,7 @@ while [ "$#" -gt 0 ]; do
     --selftest) MODE=selftest ;;
     --worktree) SCOPE=worktree; SCOPE_FLAGS+=(--worktree) ;;
     --staged)   SCOPE=staged;   SCOPE_FLAGS+=(--staged) ;;
+    --tree)     SCOPE=tree;     SCOPE_FLAGS+=(--tree) ;;
     --all)      SCOPE=all;      SCOPE_FLAGS+=(--all) ;;
     --)         shift; while [ "$#" -gt 0 ]; do POS+=("$1"); shift; done; break ;;
     -*)         printf 'X 未知选项: %s（--help 查看用法）\n' "$1" >&2; exit 2 ;;
@@ -154,7 +159,7 @@ pat_dbg()    { printf '%s' '\-dbg|\[dbg\]'; }                    # redline-ignor
 #   — 机制文档可以讲「怎么迁移」，但不能带某个实例的备份名、行数、表数和执行时间。
 #   这类内容正确去处是私有 Obsidian，不是开源仓。
 pat_instance() {
-  printf '%s' 'flow-pre-[a-z0-9-]+-[0-9]{8}-[0-9]{6}\.db|\b(issues|flow_tasks|flow_stories|domain_events)[[:space:]]*=[[:space:]]*[0-9]+\b|[0-9]{2,}[[:space:]]*表[[:space:]]*(→|->)[[:space:]]*[0-9]{2,}[[:space:]]*表'
+  printf '%s' 'flow-pre-[a-z0-9-]+-[0-9]{8}-[0-9]{6}\.db|\b(issues|flow_tasks|flow_stories|flow_bugs|domain_events|projects|project_members)[[:space:]]*=[[:space:]]*[0-9]+\b|[0-9]{2,}[[:space:]]*表[[:space:]]*(→|->)[[:space:]]*[0-9]{2,}[[:space:]]*表'
 }
 # 绝对 home 路径: 默认覆盖 Linux/macOS/Windows 常见 home 前缀；可用
 # REDLINE_HOME_PREFIXES 追加自定义前缀（追加而非替换，不会丢掉默认覆盖）
@@ -251,6 +256,22 @@ untracked_added() {
   done < <(git status --porcelain -z 2>/dev/null)
 }
 
+# tracked_added -> 逐行 "文件:行号: 内容"（全部已跟踪文本文件）
+#   用于 --tree 全树审计：查已提交/已推送的存量，不依赖 diff 范围
+tracked_added() {
+  local f size
+  while IFS= read -r -d '' f; do
+    [ -f "$f" ] || continue
+    size=$(wc -c < "$f" 2>/dev/null || printf '0')
+    if [ "${size:-0}" -gt "$WT_MAX_BYTES" ]; then
+      printf '[!] 跳过超大已跟踪文件（%s 字节 > %s）: %s\n' "$size" "$WT_MAX_BYTES" "$f" >&2
+      continue
+    fi
+    grep -Iq . "$f" 2>/dev/null || continue   # 跳过二进制
+    awk -v f="$f" '{ printf "%s:%d: %s\n", f, NR, $0 }' "$f"
+  done < <(git ls-files -z 2>/dev/null)
+}
+
 # ═══ 自测 ═══════════════════════════════════════════════════════════════
 run_selftest() {
   echo "=== 自测 (红线判定 v3 · 词表分层 + 豁免 + 零待扫内容门禁) ==="
@@ -278,7 +299,7 @@ run_selftest() {
   hp pat_dbg '[dbg] 前缀日志'                                 '调试前缀命中'           # redline-ignore
   hn pat_dbg 'debug 级别日志'                                 '普通 debug 词放过'
   hp pat_instance '备份：flow-pre-demo-20260101-010101.db'      '实例迁移记录: 备份文件名命中' # redline-ignore
-  hp pat_instance '结果：issues=139、flow_tasks=182'            '实例迁移记录: 行数快照命中'   # redline-ignore
+  hp pat_instance '结果：issues=139、flow_tasks=182、flow_bugs=0' '实例迁移记录: 行数快照命中' # redline-ignore
   hp pat_instance '表数量 42 表 → 44 表'                        '实例迁移记录: 表数变化命中'   # redline-ignore
   hn pat_instance 'issues 表有 139 行'                          '实例迁移记录: 普通表名/行数描述放过'
   hp pat_path '/home/alice/work/repo'                        'home 路径命中'          # redline-ignore
@@ -517,8 +538,10 @@ case "$SCOPE" in
              SCOPE_DESC="未推送提交（BASE..HEAD；push 门禁，默认）" ;;
   worktree)  TITLE="红线预扫 · 未提交工作区（词表分层版）"
              SCOPE_DESC="未提交工作区（已暂存 + 未暂存 + 未跟踪）" ;;
-  staged)    TITLE="红线预扫 · 已暂存（词表分层版）"
+  staged)    TITLE="红线复扫 · 已暂存（词表分层版）"
              SCOPE_DESC="已暂存（index）" ;;
+  tree)      TITLE="红线全树审计（词表分层版）"
+             SCOPE_DESC="全部已跟踪文件（存量审计）" ;;
   all)       TITLE="红线复扫 · 全量（词表分层版）"
              SCOPE_DESC="未推送提交 + 未提交工作区" ;;
 esac
@@ -611,6 +634,15 @@ step_staged_changes() {    # 仅已暂存（index）
   echo "--- [$1/$2] 已暂存（index）扫描 (git diff --cached) ---"
   local ADDED
   ADDED=$(diff_added --cached)
+  SCANNED_LINES=$((SCANNED_LINES + $(count_lines "$ADDED")))
+  scan_common "$ADDED" 1     # 文本自带 文件:行号 前缀
+  echo
+}
+
+step_tree_changes() {       # 全部已跟踪文本文件（存量审计）
+  echo "--- [$1/$2] 全树已跟踪文件扫描 (git ls-files) ---"
+  local ADDED
+  ADDED=$(tracked_added)
   SCANNED_LINES=$((SCANNED_LINES + $(count_lines "$ADDED")))
   scan_common "$ADDED" 1     # 文本自带 文件:行号 前缀
   echo
@@ -733,6 +765,7 @@ case "$SCOPE" in
   committed) STEPS=(committed_added committed_msgs identity worktree_blame hist_msgs untracked_trap bak_files) ;;
   worktree)  STEPS=(worktree_changes worktree_blame untracked_trap bak_files) ;;
   staged)    STEPS=(staged_changes bak_files) ;;
+  tree)      STEPS=(tree_changes bak_files) ;;
   all)       STEPS=(committed_added committed_msgs identity worktree_changes worktree_blame hist_msgs untracked_trap bak_files) ;;
 esac
 TOTAL=${#STEPS[@]}; idx=0
