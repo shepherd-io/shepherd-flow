@@ -90,9 +90,12 @@
 - 第一步 `6e943e7`：project_id 唯一真相、停止写绑定、回填 + 唯一索引/触发器
 - 第二步 `9b6dcd4` / `11851df` / `e5bc1bc`：领域对象、模块文件、鉴权动作改名（旧名别名保留）
 - 第三步 `941854e`：`flow_stories` → `issues` 等 7 张表改名 + 运行时迁移
+- 第三步收尾 `85354c6`：16 张表的 `story_id` 列改名 `issue_id` + 运行时迁移；
+  网关 `story_session_bindings` 同步改名。演练：生产库副本 N 表 → M 表，
+  16 张含旧列的表全部清零，182 条 task 关联正常，外键检查仅剩既有
+  `project_members` 孤儿（改动前就存在）。
 
 **遗留（刻意未做）**
 
-- `story_id` 列名仍是旧名（约 2000 处引用 + 外部 payload 键），单独评估
 - 工具注册名仍是 `story` / `story_flow` / ...（对外契约，需别名 + 提示词同步）
 - `domain_events.resource_type` 仍写 `story`

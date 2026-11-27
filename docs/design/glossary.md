@@ -70,6 +70,20 @@ Project（项目）
 旧库由 `ensure_schema()` 里的 `_migrate_issue_table_names()` 一次性改名；
 SQLite 自动改写子表外键、索引、触发器引用。
 
+## 物理列名
+
+- 含 issue 语义的外键列统一叫 `issue_id`（原 `story_id`），共 16 张表：
+  `flow_phases` / `flow_tasks` / `flow_progress_log` / `flow_bugs` / `gate_tokens` /
+  `avatar_incarnations` / `avatar_queue` / `avatar_handoff` / `avatar_wake_tree` /
+  `avatar_wake_refusals` / `issue_approvals` / `issue_phase_approvals` /
+  `issue_flow_bindings` / `issue_triggers` / `issue_owner_log` /
+  `legacy_story_project_bindings`
+- 网关侧 `story_session_bindings` 的列同样由 `SessionManager.ensure_schema()` 就地改名。
+- 列改名由 `_migrate_issue_column_names()` 完成：幂等，旧列存在且新列不存在才
+  `ALTER TABLE ... RENAME COLUMN story_id TO issue_id`。
+- **对外契约不变**：JSON payload 里的 `story_id` 键、工具注册名、`domain_events.resource_type='story'`
+  仍保留旧值，避免破坏已接入的调用方。
+
 ## 为什么不分表
 
 - 四家（Jira / GitHub / GitLab / Azure DevOps）都是**一张全局 issue 表 + 项目列**，
