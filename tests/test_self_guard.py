@@ -267,7 +267,7 @@ def test_read_commands_allowed():
         f"grep -r delete_story {FRAMEWORK_SRC}/shepherd",
         f"ls -la {get_framework_root()}",
         "ps aux | grep run_feishu",
-        "sqlite3 ~/.shepherd/data/flow.db 'select * from flow_stories limit 5'",
+        "sqlite3 ~/.shepherd/data/flow.db 'select * from issues limit 5'",
         f"find {FRAMEWORK_SRC} -name '*.py'",
         "readelf -h /bin/ls",
     ):

@@ -39,7 +39,7 @@ def _insert_story_with_relations(env, story_id: str = "story-test-0001") -> None
     """插入一个完整 Story：phase + task + bug + progress_log + approval."""
     conn = env.conn()
     conn.execute(
-        "INSERT INTO flow_stories (id, title, status) VALUES (?, ?, ?)",
+        "INSERT INTO issues (id, title, status) VALUES (?, ?, ?)",
         (story_id, "Test Story", "open"),
     )
     conn.execute(
@@ -61,7 +61,7 @@ def _insert_story_with_relations(env, story_id: str = "story-test-0001") -> None
         (f"rpt-{story_id}", story_id, f"tk-{story_id}"),
     )
     conn.execute(
-        "INSERT INTO story_approvals (approval_id, story_id, action, status) VALUES (?, ?, 'delete', 'pending')",
+        "INSERT INTO issue_approvals (approval_id, story_id, action, status) VALUES (?, ?, 'delete', 'pending')",
         (f"apv-{story_id}", story_id),
     )
     conn.commit()
@@ -87,7 +87,7 @@ def test_delete_story_with_flow_bugs_removes_all_relations(flow_env):
     assert _count(flow_env, "flow_tasks", story_id) == 1
     assert _count(flow_env, "flow_phases", story_id) == 1
     assert _count(flow_env, "flow_progress_log", story_id) == 1
-    assert _count(flow_env, "story_approvals", story_id) == 1
+    assert _count(flow_env, "issue_approvals", story_id) == 1
 
     # 修复后：delete_story 不再报 no such column: task_id
     result = flow_db.delete_story(story_id)
@@ -95,14 +95,14 @@ def test_delete_story_with_flow_bugs_removes_all_relations(flow_env):
 
     conn = flow_env.conn()
     assert conn.execute(
-        "SELECT count(*) FROM flow_stories WHERE id = ?", (story_id,)
+        "SELECT count(*) FROM issues WHERE id = ?", (story_id,)
     ).fetchone()[0] == 0
     conn.close()
     assert _count(flow_env, "flow_bugs", story_id) == 0
     assert _count(flow_env, "flow_tasks", story_id) == 0
     assert _count(flow_env, "flow_phases", story_id) == 0
     assert _count(flow_env, "flow_progress_log", story_id) == 0
-    assert _count(flow_env, "story_approvals", story_id) == 0
+    assert _count(flow_env, "issue_approvals", story_id) == 0
 
 
 def test_delete_story_missing_returns_false(flow_env):

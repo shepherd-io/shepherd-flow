@@ -51,7 +51,7 @@ def make_db(path: str | Path, *, with_contract: bool = True) -> sqlite3.Connecti
         #    生产 flow.db 不跑 MigrationRunner，表必须在运行时自愈）。这里的契约文件
         #    因此从「必装的第二步」降级为**兜底**：列已齐就一条都不执行 ——
         #    再跑一遍 ``ALTER TABLE ... ADD COLUMN`` 会 ``duplicate column name``。
-        story_cols = {row[1] for row in conn.execute("PRAGMA table_info(flow_stories)")}
+        story_cols = {row[1] for row in conn.execute("PRAGMA table_info(issues)")}
         if "revision" not in story_cols or "deleted_at_ms" not in story_cols:
             conn.executescript(CONTRACT_SQL.read_text(encoding="utf-8"))
     conn.executescript(IDENTITY_DDL)

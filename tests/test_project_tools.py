@@ -64,7 +64,7 @@ PATH_TOOLS = {
 }
 
 #: 项目表名 —— 路径类工具**不得**出现这些字符串（「不许自己拼 SQL」的判据）
-PROJECT_TABLES = ("story_project_bindings", "project_paths", "FROM projects")
+PROJECT_TABLES = ("legacy_story_project_bindings", "project_paths", "FROM projects")
 
 
 # ── helpers ──────────────────────────────────────────────────────────

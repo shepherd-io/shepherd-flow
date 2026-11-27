@@ -86,13 +86,13 @@ def _story(
         datetime.now() - timedelta(minutes=age_minutes)
     ).strftime("%Y-%m-%d %H:%M:%S")
     env.conn.execute(
-        "INSERT INTO flow_stories (id, title, status, owner, created_at, updated_at) "
+        "INSERT INTO issues (id, title, status, owner, created_at, updated_at) "
         "VALUES (?, ?, ?, 'agent-a', ?, ?)",
         (sid, f"story-{sid}", status, created, created),
     )
     if project:
         env.conn.execute(
-            "INSERT INTO story_project_bindings (story_id, project_id, bound_by) "
+            "INSERT INTO legacy_story_project_bindings (story_id, project_id, bound_by) "
             "VALUES (?, ?, 'tester')",
             (sid, project),
         )
@@ -119,7 +119,7 @@ def _enforce(env, project_id: str = "", enforce: int = 1) -> None:
 
 
 def _status(env, sid: str) -> str:
-    row = env.conn.execute("SELECT status FROM flow_stories WHERE id = ?", (sid,)).fetchone()
+    row = env.conn.execute("SELECT status FROM issues WHERE id = ?", (sid,)).fetchone()
     return str(row[0]) if row else "<missing>"
 
 
@@ -133,7 +133,7 @@ class TestFourPathsRespectTheGate:
         """①交付后自动归档：拦下 ⇒ 返回 ""、Story 不动（旁路被拦是常态，不是异常）。"""
         _story(env, "s-auto")
         env.conn.execute(
-            "UPDATE flow_stories SET created_by_incarnation='agent-a#1' WHERE id='s-auto'"
+            "UPDATE issues SET created_by_incarnation='agent-a#1' WHERE id='s-auto'"
         )
         env.conn.commit()
         _phase(env, "s-auto", status="open")
@@ -163,7 +163,7 @@ class TestFourPathsRespectTheGate:
         assert archived == []
         assert _status(env, "s-stale") == "in_progress"
         rows = env.conn.execute(
-            "SELECT action, allowed, reason FROM story_owner_log "
+            "SELECT action, allowed, reason FROM issue_owner_log "
             "WHERE story_id='s-stale' AND action='expire'"
         ).fetchall()
         assert len(rows) == 1
@@ -256,7 +256,7 @@ class TestHumanOverride:
         assert _status(env, "s-over") == "archived"
         # 原因永久留在 Story 上（不是只说一次）
         row = env.conn.execute(
-            "SELECT archived_override_reason FROM flow_stories WHERE id='s-over'"
+            "SELECT archived_override_reason FROM issues WHERE id='s-over'"
         ).fetchone()
         assert row[0] == "客户确认这版不再验收，先归档"
         # token 带原因 + 已被消费（一次性）
@@ -310,7 +310,7 @@ class TestDeleteSemantics:
         assert env.db.delete_story("s-del") is True
 
         row = env.conn.execute(
-            "SELECT deleted_at_ms, status FROM flow_stories WHERE id='s-del'"
+            "SELECT deleted_at_ms, status FROM issues WHERE id='s-del'"
         ).fetchone()
         assert row["deleted_at_ms"] and row["deleted_at_ms"] > 0
         assert row["status"] == "deleted"
@@ -332,7 +332,7 @@ class TestDeleteSemantics:
 
         assert env.db.delete_story("s-hard") is True
         assert env.conn.execute(
-            "SELECT COUNT(*) FROM flow_stories WHERE id='s-hard'"
+            "SELECT COUNT(*) FROM issues WHERE id='s-hard'"
         ).fetchone()[0] == 0
         assert env.conn.execute(
             "SELECT COUNT(*) FROM flow_phases WHERE story_id='s-hard'"
@@ -413,7 +413,7 @@ class TestRollback:
 class TestUpdateStoryStatusRespectsTheGate:
     """``update_story_status(id, 'archived'|'done')`` 也必须被门禁拦得住。
 
-    补丁前它自己写 ``UPDATE flow_stories SET status='archived'``，门禁只能靠 024 触发器兜底；
+    补丁前它自己写 ``UPDATE issues SET status='archived'``，门禁只能靠 024 触发器兜底；
     ``'done'`` 更是完全不受 ``gate_policy`` 约束。现在：archived 转发给唯一入口
     ``archive_story``，done 自己先问 ``ACTION_COMPLETE``。
     """
@@ -433,7 +433,7 @@ class TestUpdateStoryStatusRespectsTheGate:
         assert _status(env, "s-status") == "in_progress"
         # 一行归档痕迹都不该有（archived_at 逐个路径都要空）
         assert env.conn.execute(
-            "SELECT archived_at FROM flow_stories WHERE id='s-status'"
+            "SELECT archived_at FROM issues WHERE id='s-status'"
         ).fetchone()[0] is None
 
     def test_gated_project_blocks_done(self, env):
@@ -455,19 +455,19 @@ class TestUpdateStoryStatusRespectsTheGate:
         env.db.update_story_status("s-status-open", "archived")
         assert _status(env, "s-status-open") == "archived"
         assert env.conn.execute(
-            "SELECT archived_at FROM flow_stories WHERE id='s-status-open'"
+            "SELECT archived_at FROM issues WHERE id='s-status-open'"
         ).fetchone()[0]
 
     def test_gated_project_passes_when_clean(self, env):
         """已开闸且没有 blocker ⇒ 照常推进（token 由门禁签发、触发器兑现）。
 
-        ``flow_stories.project_id`` 一并写上，让 024 的 ``trg_story_complete_gate`` 真的
+        ``issues.project_id`` 一并写上，让 024 的 ``trg_story_complete_gate`` 真的
         进入判定 —— 只写绑定表时触发器不触发，「token 有没有兑现」这条就验不到。
         """
         project = _project(env)
         _story(env, "s-status-ok", project=project)
         env.conn.execute(
-            "UPDATE flow_stories SET project_id = ? WHERE id = 's-status-ok'", (project,)
+            "UPDATE issues SET project_id = ? WHERE id = 's-status-ok'", (project,)
         )
         _phase(env, "s-status-ok", status="done")
         env.conn.execute(

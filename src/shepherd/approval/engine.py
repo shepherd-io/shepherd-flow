@@ -437,7 +437,7 @@ class ApprovalEngine:
 # ── 迁移 · Migration ──
 
 def migrate_story_approvals(db_path: str | None = None) -> int:
-    """迁移旧 story_approvals 数据到 approval_requests（action='story.delete'）。
+    """迁移旧 issue_approvals 数据到 approval_requests（action='story.delete'）。
 
     幂等：INSERT OR IGNORE（旧 approval_id 已存在则跳过）。
     保留兼容读：旧表不删除，story_delete 旧流程（迁移前）继续可用。
@@ -448,11 +448,11 @@ def migrate_story_approvals(db_path: str | None = None) -> int:
     try:
         _ensure_schema_on(conn)
         table = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='story_approvals'"
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='issue_approvals'"
         ).fetchone()
         if not table:
             return 0
-        rows = conn.execute("SELECT * FROM story_approvals").fetchall()
+        rows = conn.execute("SELECT * FROM issue_approvals").fetchall()
         migrated = 0
         for r in rows:
             requester = f"agent:{r['agent_profile']}" if r["agent_profile"] else ""
@@ -479,4 +479,4 @@ def migrate_story_approvals(db_path: str | None = None) -> int:
 if __name__ == "__main__":
     # CLI 入口 · python -m shepherd.approval.engine → 执行迁移
     n = migrate_story_approvals()
-    print(f"Migrated {n} story_approvals → approval_requests")
+    print(f"Migrated {n} issue_approvals → approval_requests")

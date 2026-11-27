@@ -16,7 +16,7 @@ F3 入站通道分类**双信号**（判不出 ⇒ **fail-closed**）＋ F1 入�
   本体 claim 逐字不变
 
 真件口径：驱动**真实**模块（``gateway.core`` 分类器 ＋ ``flow.story_owner``
-＋ 真 ``flow.db``），证据落在 **DB 行**（``flow_stories`` / ``story_owner_log``）
+＋ 真 ``flow.db``），证据落在 **DB 行**（``issues`` / ``issue_owner_log``）
 与分类器返回值 —— 不做字符串 grep。
 """
 
@@ -221,7 +221,7 @@ class TestF2ClaimOwnerIncarnation:
         """🔴 只看「候选字符串」是本体形态不够 —— **发起方**是分身也不许登记。
 
         （旧状：``claim_owner`` 不检查调用方 ⇒ 分身完成登记并留痕 ``allowed=1``
-        —— ``story_owner_log`` id 192/194 就是这个形态。）
+        —— ``issue_owner_log`` id 192/194 就是这个形态。）
         """
         sid = _bare_story()
         OI.bind_host(HOST)

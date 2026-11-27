@@ -97,7 +97,7 @@ def resolve_flow_phases(flow_name: str | None) -> list[tuple[str, str]]:
 #
 # 🔴 为什么要快照：模板是**持续演化的资产**（§3.3）。若 Story 读的是「此刻的模板」，
 #    模板一改，进行中的 Story 语义就静默变了，且无从追溯「当时是哪一版」。
-#    所以**绑定那一刻**把 version + 内容摘要写进 ``story_flow_bindings`` 行
+#    所以**绑定那一刻**把 version + 内容摘要写进 ``issue_flow_bindings`` 行
 #    （迁移 031），之后模板怎么改都不回写老 Story。
 # 🔴 快照只在写侧算一次：读侧**绝不**现算冒充快照（那正是需求里说的坑）。
 

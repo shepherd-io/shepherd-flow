@@ -360,7 +360,7 @@ REASON_CLAIM_INCARNATION = (
 #   ② **超时自动归档**（:func:`expire_awaiting_closure`）—— 待收口超过
 #      :data:`AWAIT_CLOSURE_HOURS` 仍无人收口 ⇒ 框架归档（不留永久 open）
 #
-# 队列**不新造存储**：它就是 ``story_owner_log`` 里**未了结**的 ``await_closure``
+# 队列**不新造存储**：它就是 ``issue_owner_log`` 里**未了结**的 ``await_closure``
 # 行（了结 = 其后有 ``allowed=1`` 的 ``dispatch`` 行，或已被 ``expire``）。
 # 「归档」是 ``flow.db`` 的现成出口（``archive_story``，可 reopen）—— 不发明生命周期。
 AWAIT_CLOSURE_HOURS = 12
@@ -408,7 +408,7 @@ def _record(
     try:
         conn = _connect()
         conn.execute(
-            "INSERT INTO story_owner_log "
+            "INSERT INTO issue_owner_log "
             "(story_id, action, actor_host, actor_by, channel, prev_owner, "
             " new_owner, trigger, allowed, reason) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -438,13 +438,13 @@ def events(story_id: str = "", limit: int = 50) -> list[dict]:
         conn = _connect()
         if story_id:
             rows = conn.execute(
-                "SELECT * FROM story_owner_log WHERE story_id = ? "
+                "SELECT * FROM issue_owner_log WHERE story_id = ? "
                 "ORDER BY id DESC LIMIT ?",
                 (story_id, int(limit)),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM story_owner_log ORDER BY id DESC LIMIT ?",
+                "SELECT * FROM issue_owner_log ORDER BY id DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
         conn.close()
@@ -512,7 +512,7 @@ def claim_owner(story_id: str, *, agent: str = "", actor: Optional[Actor] = None
     candidate = (agent or "").strip() or act.host
     # 🔴 判据一（卡片 t_xxxxxxxx F2）：**发起方自己**不得是分身 ——
     #    此前只看「传入的候选字符串」是不是本体形态，不看调用方 ⇒ 分身能完成
-    #    登记并留下 ``allowed=1`` 的痕迹（``story_owner_log`` id 192/194，
+    #    登记并留下 ``allowed=1`` 的痕迹（``issue_owner_log`` id 192/194，
     #    ``actor_by=牧羊人·37号``），与模块自述（本文件 ``:11``、``:467-471``）
     #    「分身不得担任所有者」**字面冲突**，也削弱「拒绝必须可发现」的可读性。
     #    与 :func:`may_create_story` 同款形态：留痕 + 日志 + 返回未登记，
@@ -644,7 +644,7 @@ def may_dispatch(story: Any, actor: Optional[Actor] = None, *, record: bool = Tr
        这是**保守分支的方向问题**：往「不挡住本体」偏，不往「放行分身」偏。
 
     Args:
-        record: ``False`` ⇒ **只判定、不写留痕**（``story_owner_log``）。
+        record: ``False`` ⇒ **只判定、不写留痕**（``issue_owner_log``）。
             🔴 给**预检**用的档（例：汇总回合的调度类附加约束在工具执行**之前**
             先问一次）：预检 + 执行两处都记 ⇒ 同一次尝试留两行，
             「谁试过、被谁挡住」反而说不清。真正的门（工具执行）照旧 ``True``。
@@ -705,7 +705,7 @@ def may_dispatch(story: Any, actor: Optional[Actor] = None, *, record: bool = Tr
 # 这一段只有两个动作，都是机械的：
 #   ① :func:`mark_awaiting_closure`  拒后转队列（幂等）
 #   ② :func:`expire_awaiting_closure` 超时归档（不留永久 open）
-# 队列 = ``story_owner_log`` 里**未了结**的 ``await_closure`` 行 —— 不新造存储。
+# 队列 = ``issue_owner_log`` 里**未了结**的 ``await_closure`` 行 —— 不新造存储。
 # 「了结」的定义（机械）：其后有 ``allowed=1`` 的 ``dispatch`` 行（本体回来推进过），
 # 或已被 ``expire`` 结算。
 
@@ -719,11 +719,11 @@ def _awaiting_rows(owner: str = "", story_id: str = "") -> list[dict]:
     sql = (
         "SELECT a.story_id AS story_id, a.id AS await_id, "
         "       a.created_at AS await_at, a.new_owner AS queue_owner "
-        "FROM story_owner_log a "
+        "FROM issue_owner_log a "
         "WHERE a.action = ? AND a.story_id <> '' "
-        "  AND a.id = (SELECT MAX(x.id) FROM story_owner_log x "
+        "  AND a.id = (SELECT MAX(x.id) FROM issue_owner_log x "
         "               WHERE x.story_id = a.story_id AND x.action = ?) "
-        "  AND NOT EXISTS (SELECT 1 FROM story_owner_log r "
+        "  AND NOT EXISTS (SELECT 1 FROM issue_owner_log r "
         "                   WHERE r.story_id = a.story_id AND r.id > a.id "
         "                     AND ((r.action = ? AND r.allowed = 1) OR r.action = ?)) "
     )
@@ -768,7 +768,7 @@ def mark_awaiting_closure(
 
     调用点：:func:`may_dispatch` 的**拒绝**分支 —— 「有人想推进这条 Story，
     被拒了」正是「它需要所有者回来收口」的确证（卡片 t_xxxxxxxx F1②；实证：
-    ``story_owner_log`` id 195-199 五连拒之后那条 Story 无人推进、永久 open）。
+    ``issue_owner_log`` id 195-199 五连拒之后那条 Story 无人推进、永久 open）。
 
     幂等（机械可判）：该 Story **已有一条未了结的** ``await_closure`` 行 ⇒ 不重复写
     ⇒ 12 秒内重试 5 次也只留一行（与 F6 的重试刹车同向）。
@@ -811,7 +811,7 @@ def mark_awaiting_closure(
 
 
 def _parse_ts(value: Any) -> Optional[datetime]:
-    """``story_owner_log.created_at``（``YYYY-MM-DD HH:MM:SS``）→ ``datetime``。"""
+    """``issue_owner_log.created_at``（``YYYY-MM-DD HH:MM:SS``）→ ``datetime``。"""
     text = str(value or "").strip()
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
         try:
@@ -1060,7 +1060,7 @@ def uniqueness_report() -> dict[str, Any]:
 
     「有且仅有一个所有者」由**两件事**共同承担（这是本条验收的判据）:
 
-      1. ``flow_stories.owner`` 是**单值列** —— 一个 Story 在结构上不可能
+      1. ``issues.owner`` 是**单值列** —— 一个 Story 在结构上不可能
          同时出现两个所有者（``multi_owner`` 恒为 0，这里仍实测一遍，
          因为它正是要证明的那条不变式）
       2. **分身形态不得落库** —— ``owner`` 出现 ``#`` / ``·`` 的行数必须为 0
@@ -1075,7 +1075,7 @@ def uniqueness_report() -> dict[str, Any]:
     }
     try:
         conn = _connect()
-        rows = conn.execute("SELECT id, owner FROM flow_stories").fetchall()
+        rows = conn.execute("SELECT id, owner FROM issues").fetchall()
         conn.close()
     except Exception as exc:  # noqa: BLE001 - 读不到 ⇒ 空报告（可发现的缺失）
         logger.warning("story_owner: uniqueness_report 读库失败: %s", exc)

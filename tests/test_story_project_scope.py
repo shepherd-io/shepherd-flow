@@ -54,7 +54,7 @@ BROAD_MAX_DEPTH = 2
 def _story_count() -> int:
     conn = sqlite3.connect(flow_db.DB_PATH)
     try:
-        return conn.execute("SELECT COUNT(*) FROM flow_stories").fetchone()[0]
+        return conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0]
     finally:
         conn.close()
 
@@ -106,7 +106,7 @@ async def test_create_with_project_binds_at_creation(env, project):
     binding = P.active_binding(out["id"])
     assert binding is not None, "创建时应当已绑定项目"
     assert binding.project_id == project.id
-    # 项目归属落在 Issue 行上：不再写 story_project_bindings
+    # 项目归属落在 Issue 行上：不再写 legacy_story_project_bindings
     assert P.list_bindings(out["id"]) == []
 
     scope = out["project_scope"]

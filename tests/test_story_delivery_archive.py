@@ -67,7 +67,7 @@ def _raw(db_path: str, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
 
 
 def _story_row(env, story_id: str) -> sqlite3.Row:
-    rows = _raw(env.flow, "SELECT * FROM flow_stories WHERE id = ?", (story_id,))
+    rows = _raw(env.flow, "SELECT * FROM issues WHERE id = ?", (story_id,))
     assert rows, f"story {story_id} not found"
     return rows[0]
 
@@ -402,4 +402,4 @@ class TestWiring:
         """
         for path in (WAKE_PY, CARRIER_PY):
             source = path.read_text(encoding="utf-8")
-            assert "UPDATE flow_stories" not in source, f"{path.name} 自己写了 status SQL"
+            assert "UPDATE issues" not in source, f"{path.name} 自己写了 status SQL"

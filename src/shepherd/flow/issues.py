@@ -2,7 +2,7 @@
 
 术语（见 docs/design/glossary.md）：
 
-- **Issue** = 容器（工作项），`flow_stories` 表承载
+- **Issue** = 容器（工作项），`issues` 表承载
 - **type** = `story`（需求）| `bug`（缺陷）
 - **Task** = 执行单元（不在此模块）
 
@@ -82,7 +82,7 @@ def assign_issue_key(
 ) -> str:
     """给还没有编号的 Issue 分配 `<KEY>-<n>`；已有则原样返回。"""
     row = conn.execute(
-        "SELECT issue_key FROM flow_stories WHERE id = ?", (issue_id,)
+        "SELECT issue_key FROM issues WHERE id = ?", (issue_id,)
     ).fetchone()
     if row is None:
         raise ValueError(f"issue not found: {issue_id}")
@@ -94,7 +94,7 @@ def assign_issue_key(
     number = next_issue_number(conn, project_id)
     issue_key = f"{key}-{number}"
     conn.execute(
-        "UPDATE flow_stories SET issue_key = ?, issue_number = ? WHERE id = ?",
+        "UPDATE issues SET issue_key = ?, issue_number = ? WHERE id = ?",
         (issue_key, number, issue_id),
     )
     return issue_key

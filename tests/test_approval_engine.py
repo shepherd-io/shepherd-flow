@@ -7,7 +7,7 @@
 - 防重复申请（has_pending）
 - resolve 边界（不存在 / 重复 resolve / 非法 decision）
 - get / list_pending
-- story_approvals → approval_requests 迁移
+- issue_approvals → approval_requests 迁移
 """
 
 import asyncio
@@ -250,7 +250,7 @@ class TestMigration:
         conn = sqlite3.connect(db_path)
         conn.executescript(
             """
-            CREATE TABLE story_approvals (
+            CREATE TABLE issue_approvals (
                 approval_id   TEXT PRIMARY KEY,
                 story_id      TEXT NOT NULL,
                 action        TEXT NOT NULL DEFAULT 'delete',
@@ -262,18 +262,18 @@ class TestMigration:
             """
         )
         conn.execute(
-            "INSERT INTO story_approvals (approval_id, story_id, action, chat_id, agent_profile, status) "
+            "INSERT INTO issue_approvals (approval_id, story_id, action, chat_id, agent_profile, status) "
             "VALUES ('apv-legacy-1', 'story-001', 'delete', 'oc_1', 'muyangren', 'pending')"
         )
         conn.execute(
-            "INSERT INTO story_approvals (approval_id, story_id, action, chat_id, agent_profile, status) "
+            "INSERT INTO issue_approvals (approval_id, story_id, action, chat_id, agent_profile, status) "
             "VALUES ('apv-legacy-2', 'story-002', 'delete', 'oc_2', '', 'approved')"
         )
         conn.commit()
         conn.close()
 
     def test_migrate_legacy_story_approvals(self, tmp_path):
-        """story_approvals 旧数据迁移为 action='story.delete'，幂等."""
+        """issue_approvals 旧数据迁移为 action='story.delete'，幂等."""
         db_path = str(tmp_path / "migrate.db")
         self._make_legacy_table(db_path)
 
@@ -308,7 +308,7 @@ class TestMigration:
         assert migrate_story_approvals(db_path) == 0  # 第二次全部跳过
 
     def test_migrate_no_legacy_table(self, tmp_path):
-        """无 story_approvals 表时返回 0 不报错."""
+        """无 issue_approvals 表时返回 0 不报错."""
         db_path = str(tmp_path / "empty.db")
         ensure_schema(db_path)
         assert migrate_story_approvals(db_path) == 0
@@ -320,7 +320,7 @@ class TestMigration:
         migrate_story_approvals(db_path)
         conn = sqlite3.connect(db_path)
         row = conn.execute(
-            "SELECT COUNT(*) FROM story_approvals"
+            "SELECT COUNT(*) FROM issue_approvals"
         ).fetchone()
         conn.close()
         assert row[0] == 2

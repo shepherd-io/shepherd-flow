@@ -21,7 +21,7 @@
 ⑤ **开关可摘除** —— 关掉任一开关 ⇒ **逐字回到接线前**（不登记 / 不判定 / 不拒绝）
 
 真件口径：驱动**真实**模块（``flow/story_owner`` ＋ 真 ``flow.db`` ＋ 真工具 handler），
-证据落在 **DB 行**（``flow_stories.owner`` / ``story_owner_log``）与**工具回话 JSON**。
+证据落在 **DB 行**（``issues.owner`` / ``issue_owner_log``）与**工具回话 JSON**。
 """
 
 from __future__ import annotations
@@ -252,7 +252,7 @@ def _story_count() -> int:
 
     conn = sqlite3.connect(flow_db.DB_PATH)
     try:
-        return int(conn.execute("SELECT COUNT(*) FROM flow_stories").fetchone()[0])
+        return int(conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0])
     finally:
         conn.close()
 

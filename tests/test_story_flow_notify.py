@@ -62,7 +62,7 @@ def _run(coro):
 def _mk_story(env, story_id="story-notify-0001", title="Notify Story", status="open"):
     conn = env.conn()
     conn.execute(
-        "INSERT INTO flow_stories (id, title, status) VALUES (?, ?, ?)",
+        "INSERT INTO issues (id, title, status) VALUES (?, ?, ?)",
         (story_id, title, status),
     )
     conn.commit()

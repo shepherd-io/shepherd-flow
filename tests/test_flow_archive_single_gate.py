@@ -112,7 +112,7 @@ def db(tmp_path, monkeypatch):
 
 def _story(conn, *, story_id: str, creator: str = "human") -> str:
     conn.execute(
-        "INSERT INTO flow_stories (id, title, status, assignee, user_id, source_type,"
+        "INSERT INTO issues (id, title, status, assignee, user_id, source_type,"
         " source_ref, created_by_incarnation, owner, reply_channel, flow, flow_status,"
         " created_at, updated_at, revision, project_id) "
         "VALUES (?, 't', 'open', '', 'u', '', '', ?, '', 'none', '', '',"
@@ -153,7 +153,7 @@ def test_update_story_status_archived_forwards_to_archive_story(db, monkeypatch)
     flow_db.update_story_status("story-via-status", "archived")
     assert calls == [("story-via-status", "archive")]
     row = db.execute(
-        "SELECT status, archived_at FROM flow_stories WHERE id='story-via-status'"
+        "SELECT status, archived_at FROM issues WHERE id='story-via-status'"
     ).fetchone()
     assert row[0] == "archived"
     assert row[1]                    # 归档时间仍然落上（老的兼容语义不变）
@@ -166,7 +166,7 @@ def test_update_story_status_done_asks_complete_gate(db, monkeypatch):
     flow_db.update_story_status("story-done", "done")
     assert calls == [("story-done", "complete")]
     assert db.execute(
-        "SELECT status FROM flow_stories WHERE id='story-done'"
+        "SELECT status FROM issues WHERE id='story-done'"
     ).fetchone()[0] == "done"
 
 
@@ -177,7 +177,7 @@ def test_auto_archive_path_asks_once_and_archives_when_closed(db, monkeypatch):
     reason = flow_db.auto_archive_delivered_story("story-auto", recurring=False)
     assert reason == flow_db.ARCHIVE_REASON_INCARNATION
     assert calls == [("story-auto", "archive")]
-    assert db.execute("SELECT status FROM flow_stories WHERE id='story-auto'").fetchone()[0] == "archived"
+    assert db.execute("SELECT status FROM issues WHERE id='story-auto'").fetchone()[0] == "archived"
 
 
 def test_enforced_gate_blocks_and_writes_nothing(db, caplog):
@@ -202,10 +202,10 @@ def test_enforced_gate_blocks_and_writes_nothing(db, caplog):
     assert caught.value.result.codes == ("unfinished_phase",)
     assert caught.value.result.can_override is True
     assert db.execute(
-        "SELECT status FROM flow_stories WHERE id='story-blocked'"
+        "SELECT status FROM issues WHERE id='story-blocked'"
     ).fetchone()[0] == "open"
     # 归档没发生 ⇒ 也没有写入任何「归档时间」痕迹
     assert db.execute(
-        "SELECT archived_at FROM flow_stories WHERE id='story-blocked'"
+        "SELECT archived_at FROM issues WHERE id='story-blocked'"
     ).fetchone()[0] is None
 

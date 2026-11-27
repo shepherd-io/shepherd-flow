@@ -30,7 +30,7 @@ def test_type_defaults_to_story(flow_env):
     assert story.type == "story"
     with sqlite3.connect(flow_env.db_path) as conn:
         assert conn.execute(
-            "SELECT type FROM flow_stories WHERE id = ?", (story.id,)
+            "SELECT type FROM issues WHERE id = ?", (story.id,)
         ).fetchone()[0] == "story"
 
 
@@ -49,4 +49,4 @@ def test_tool_rejects_unknown_type_before_writing(flow_env):
     assert payload["error"] == "无效的 type"
     assert payload["allowed"] == ["story", "bug"]
     with sqlite3.connect(flow_env.db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM flow_stories").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0] == 0

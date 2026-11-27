@@ -7,7 +7,7 @@
 翻译，将来新增状态就会变成破坏性变更；原值透传 + 字典才是可演进的形状。
 本模块**只描述**库里真实存在的取值，不发明新状态：
 
-- ``flow_stories.status`` / ``flow_phases.status`` / ``flow_tasks.status``：
+- ``issues.status`` / ``flow_phases.status`` / ``flow_tasks.status``：
   建表默认 ``open``，代码只会写 ``open`` / ``in_progress`` / ``done``（Story 另有
   ``archived``），见 ``flow/db.py`` 与 ``flow/commands.py`` 的 ``SET status = …``。
 - 领取 / Run / 交付 / 验收的取值来自迁移 ``023_state_integrity.sql`` 的 CHECK 约束 ——
@@ -31,7 +31,7 @@ def _value(meaning: str, *, terminal: bool = False, note: str = "") -> dict[str,
 
 RESOURCES: dict[str, dict[str, Any]] = {
     "story": {
-        "source": "flow_stories.status",
+        "source": "issues.status",
         "values": {
             "open": _value("可开工（尚未有人接手）"),
             "in_progress": _value("进行中"),

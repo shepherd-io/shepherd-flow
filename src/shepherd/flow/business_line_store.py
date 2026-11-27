@@ -28,7 +28,7 @@
 ``learning/business_line_analyzer`` —— 一律 ``$SHEPHERD_HOME/data/``、**一次一份**
 （统计是管理员的分析视图，不是定义；ADR 2026-10-12 Decision 4 已否决「按执行者分片生长」）。
 
-⚠️ 落库 **flow.db**（与 ``flow_stories`` 同库，业务线是 Story 的类型层容器）。
+⚠️ 落库 **flow.db**（与 ``issues`` 同库，业务线是 Story 的类型层容器）。
 表结构由 ``flow/db.py::ensure_schema()`` 幂等自愈（flow.db 的表不走 MigrationRunner；
 版本化 ``migrations/021_business_lines.sql``（建表）+ ``migrations/022_*.sql``（补生效层 /
 归属）是新鲜安装与测试的权威，**两处 DDL 逐列一致**）。

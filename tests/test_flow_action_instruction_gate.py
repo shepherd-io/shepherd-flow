@@ -6,7 +6,7 @@
 
     ① 句中含「归档」⇒ 命中 ops-flow 的**孤立词** pattern（`归档`）
     ② 唯一命中 ⇒ 机制层替用户建了**新需求 Story**，还把它机械绑到 ops-flow
-       （`story_flow_bindings` source=scanner / reason=唯一命中，机械绑定）
+       （`issue_flow_bindings` source=scanner / reason=唯一命中，机械绑定）
     ③ 模型醒过来第一件事就是 `story_archive` 把它归档掉 —— 补救动作，不是 bug
 
     根因：「归档」是**动作**，不是**新需求**；而孤立词 pattern 无法区分

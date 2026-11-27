@@ -523,7 +523,7 @@ class TestCriterion5Regression:
         """边界：C3 不碰 ``core/loop.py`` 的审批挂起路径，也不碰他人的桥接模块."""
         strings = _source_strings(Path(AQ.__file__))
         for forbidden in ("approval_requests", "core.loop", "_feishu_bridge",
-                          "story_phase_approvals"):
+                          "issue_phase_approvals"):
             for s in strings:
                 assert forbidden not in s, f"C3 越界（命中 {forbidden!r}：{s!r}）"
 

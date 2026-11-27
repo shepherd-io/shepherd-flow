@@ -342,8 +342,8 @@ def _precondition(conn: sqlite3.Connection, command: str) -> CommandResult | Non
             f"迁移未应用（缺表 {','.join(missing)}）—— 命令服务要求 023/024 已装",
             missing_tables=missing,
         )
-    if "revision" not in guard.table_columns(conn, "flow_stories"):
-        return _fail(CODE_INTERNAL_ERROR, "flow_stories.revision 不存在（迁移 023 未装）")
+    if "revision" not in guard.table_columns(conn, "issues"):
+        return _fail(CODE_INTERNAL_ERROR, "issues.revision 不存在（迁移 023 未装）")
     if "revision" not in guard.table_columns(conn, "flow_tasks"):
         return _fail(CODE_INTERNAL_ERROR, "flow_tasks.revision 不存在（迁移 023 未装）")
     return None
@@ -361,7 +361,7 @@ def _read_task(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
 def _read_story(conn: sqlite3.Connection, story_id: str) -> sqlite3.Row | None:
     try:
         return conn.execute(
-            "SELECT * FROM flow_stories WHERE id = ?", (str(story_id),)
+            "SELECT * FROM issues WHERE id = ?", (str(story_id),)
         ).fetchone()
     except sqlite3.Error:
         return None
@@ -590,7 +590,7 @@ def create_issue(
             story_id = f"story-{uuid.uuid4().hex[:8]}"
             owner_s = str(story_owner or "").strip() or subject.uid
             conn.execute(
-                "INSERT INTO flow_stories "
+                "INSERT INTO issues "
                 "(id, title, content, status, assignee, user_id, source_type, source_ref,"
                 " created_by_incarnation, owner, reply_channel, flow, flow_status,"
                 " created_at, updated_at, revision, project_id, type) "
@@ -3310,7 +3310,7 @@ def complete(
                 )
 
             updated = conn.execute(
-                "UPDATE flow_stories SET status = 'done', revision = revision + 1, "
+                "UPDATE issues SET status = 'done', revision = revision + 1, "
                 "updated_at = datetime('now', 'localtime') WHERE id = ? AND revision = ?",
                 (story_s, current),
             )
@@ -3423,7 +3423,7 @@ def archive(
             if not existed:
                 return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
             conn.execute(
-                "UPDATE flow_stories SET revision = revision + 1 WHERE id = ?", (story_s,)
+                "UPDATE issues SET revision = revision + 1 WHERE id = ?", (story_s,)
             )
             _emit(
                 conn,

@@ -129,7 +129,7 @@ def _backdate(env, approval_id: str) -> None:
     """把 requested_at 回拨到 TTL 之外（模拟 72h 无人决策）· Simulate a timed-out request."""
     conn = sqlite3.connect(env.flow)
     conn.execute(
-        "UPDATE story_phase_approvals SET requested_at = "
+        "UPDATE issue_phase_approvals SET requested_at = "
         "datetime('now','localtime','-' || (ttl + 60) || ' seconds') WHERE approval_id = ?",
         (approval_id,),
     )
@@ -156,7 +156,7 @@ class TestCriterion1PersistAndStateMachine:
         assert approval.approval_id.startswith("pha-")
 
         # 真的落库了（不是内存态）
-        rows = _raw(env, "SELECT * FROM story_phase_approvals WHERE approval_id = ?",
+        rows = _raw(env, "SELECT * FROM issue_phase_approvals WHERE approval_id = ?",
                     (approval.approval_id,))
         assert len(rows) == 1
         assert rows[0]["story_id"] == story.story_id
@@ -211,7 +211,7 @@ class TestCriterion1PersistAndStateMachine:
         # 把 requested_at 回拨到 TTL 之外（模拟 72h 无人决策）
         conn = sqlite3.connect(env.flow)
         conn.execute(
-            "UPDATE story_phase_approvals "
+            "UPDATE issue_phase_approvals "
             "SET requested_at = datetime('now','localtime','-' || (ttl + 60) || ' seconds') "
             "WHERE approval_id = ?",
             (approval.approval_id,),
@@ -304,21 +304,21 @@ class TestCriterion2TtlDecoupled:
     def test_persisted_ttl_is_class_b_value(self, env, story):
         """落库的 ttl 是逐条的 B 类值（不是 A 类的 600）."""
         approval = PA.request_phase_approval(story.story_id, story.phase2.id)
-        rows = _raw(env, "SELECT ttl FROM story_phase_approvals WHERE approval_id = ?",
+        rows = _raw(env, "SELECT ttl FROM issue_phase_approvals WHERE approval_id = ?",
                     (approval.approval_id,))
         assert rows[0]["ttl"] == 259200
         assert rows[0]["ttl"] != 600
 
     def test_separate_table_from_a_class(self, env, story):
-        """物理分表：B 类落在 story_phase_approvals，A 类留在 approval_requests."""
+        """物理分表：B 类落在 issue_phase_approvals，A 类留在 approval_requests."""
         PA.request_phase_approval(story.story_id, story.phase2.id)
         names = {r["name"] for r in _raw(env, "SELECT name FROM sqlite_master WHERE type='table'")}
-        assert "story_phase_approvals" in names
+        assert "issue_phase_approvals" in names
         assert "approval_requests" not in names  # A 类表不在 flow.db（另有其库）
 
         # B 类代码里不碰 A 类的表（物理分表）
         code_strings = [s for s in _code_references(Path(PA.__file__)) if isinstance(s, str)]
-        assert any("story_phase_approvals" in s for s in code_strings)
+        assert any("issue_phase_approvals" in s for s in code_strings)
         assert not any("approval_requests" in s for s in code_strings)
 
 
@@ -563,7 +563,7 @@ class TestCriterion6AClassUnchanged:
         """Story 删除时 B 类审查记录一并清理（不留孤儿）."""
         PA.request_phase_approval(story.story_id, story.phase2.id)
         assert flow_db.delete_story(story.story_id) is True
-        assert _raw(env, "SELECT * FROM story_phase_approvals WHERE story_id = ?",
+        assert _raw(env, "SELECT * FROM issue_phase_approvals WHERE story_id = ?",
                     (story.story_id,)) == []
 
 

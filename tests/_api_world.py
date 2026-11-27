@@ -146,10 +146,10 @@ class World:
         type: str = "story",
         conn: sqlite3.Connection | None = None,
     ) -> str:
-        """Issue + 项目归属（直接写 flow_stories.project_id，不碰绑定表）。"""
+        """Issue + 项目归属（直接写 issues.project_id，不碰绑定表）。"""
         target = conn or self._conn
         target.execute(
-            "INSERT INTO flow_stories (id, title, status, owner, assignee, flow,"
+            "INSERT INTO issues (id, title, status, owner, assignee, flow,"
             " project_id, created_at, updated_at, revision, type)"
             " VALUES (?, ?, ?, 'owner-x', '', ?, ?, ?, ?, ?, ?)",
             (story_id, title or f"title-{story_id}", status, flow, project_id,
@@ -229,7 +229,7 @@ class World:
     def add_flow_binding(self, story_id: str, flow: str, *, conn: sqlite3.Connection | None = None) -> None:
         target = conn or self._conn
         target.execute(
-            "INSERT INTO story_flow_bindings (story_id, flow, bound_by, reason, source)"
+            "INSERT INTO issue_flow_bindings (story_id, flow, bound_by, reason, source)"
             " VALUES (?, ?, 'test', '', 'test')",
             (story_id, flow),
         )

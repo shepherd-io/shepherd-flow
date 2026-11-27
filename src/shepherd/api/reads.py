@@ -203,13 +203,13 @@ def role_in_project(conn: sqlite3.Connection, uid: str, project_id: str) -> str:
 def project_of_story(conn: sqlite3.Connection, story_id: str) -> str:
     """Story 的（有效）项目归属；无绑定 ⇒ 空串。"""
     row = conn.execute(
-        "SELECT project_id FROM flow_stories WHERE id = ?", (story_id,)
+        "SELECT project_id FROM issues WHERE id = ?", (story_id,)
     ).fetchone()
     return str(row[0] or "") if row is not None else ""
 
 
 def issue_exists(conn: sqlite3.Connection, story_id: str) -> bool:
-    row = conn.execute("SELECT 1 FROM flow_stories WHERE id = ?", (story_id,)).fetchone()
+    row = conn.execute("SELECT 1 FROM issues WHERE id = ?", (story_id,)).fetchone()
     return row is not None
 
 
@@ -293,7 +293,7 @@ def list_issues(
         " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
-        " FROM flow_stories s"
+        " FROM issues s"
         " WHERE s.project_id = ?"
         "   AND EXISTS (SELECT 1 FROM project_members pm"
         "               WHERE pm.project_id = s.project_id AND pm.uid = ?"
@@ -331,7 +331,7 @@ def get_issue(
         " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.updated_at AS updated_at, s.created_at AS created_at"
-        " FROM flow_stories s"
+        " FROM issues s"
         " WHERE (s.id = ? OR s.issue_key = ?)"
         "   AND EXISTS (SELECT 1 FROM project_members pm"
         "               WHERE pm.project_id = s.project_id AND pm.uid = ?"
@@ -380,7 +380,7 @@ def resolve_issue_id(conn: sqlite3.Connection, ident: str) -> str:
     if not raw:
         return raw
     row = conn.execute(
-        "SELECT id FROM flow_stories WHERE id = ? OR issue_key = ? LIMIT 1",
+        "SELECT id FROM issues WHERE id = ? OR issue_key = ? LIMIT 1",
         (raw, raw.upper()),
     ).fetchone()
     return str(row["id"]) if row is not None else raw
@@ -433,14 +433,14 @@ def get_story_flow(conn: sqlite3.Connection, story_id: str, uid: str) -> dict[st
         return None
     try:
         binding = conn.execute(
-            "SELECT flow, created_at, flow_version, flow_digest FROM story_flow_bindings"
+            "SELECT flow, created_at, flow_version, flow_digest FROM issue_flow_bindings"
             " WHERE story_id = ? ORDER BY id DESC LIMIT 1",
             (story_id,),
         ).fetchone()
     except sqlite3.Error:
         # 031 之前的库：列还不存在 ⇒ 按老行读（不报错、也不假装有快照）。
         binding = conn.execute(
-            "SELECT flow, created_at FROM story_flow_bindings WHERE story_id = ?"
+            "SELECT flow, created_at FROM issue_flow_bindings WHERE story_id = ?"
             " ORDER BY id DESC LIMIT 1",
             (story_id,),
         ).fetchone()

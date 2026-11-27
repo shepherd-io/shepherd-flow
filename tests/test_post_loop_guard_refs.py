@@ -69,8 +69,8 @@ def _resolver_with(tmp_path, *, flow_ids=(), task_ids=()) -> ReferenceResolver:
     """构造一个可控解析域（临时工作区 + 两个临时运行库）。"""
     flow_db = tmp_path / "flow.db"
     conn = sqlite3.connect(flow_db)
-    conn.execute("CREATE TABLE flow_stories (id TEXT PRIMARY KEY, title TEXT)")
-    conn.executemany("INSERT INTO flow_stories (id) VALUES (?)", [(i,) for i in flow_ids])
+    conn.execute("CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT)")
+    conn.executemany("INSERT INTO issues (id) VALUES (?)", [(i,) for i in flow_ids])
     conn.commit()
     conn.close()
 
@@ -124,13 +124,13 @@ class TestExtraction:
             "需求 story-abc12345 与任务 t_abc123 都已登记，\n"
             "详见 https://example.com/a/b 。\n"
             "```bash\n$ pytest tests/ -q\n```\n"
-            "查了 `SELECT id FROM flow_stories` 一行。\n"
+            "查了 `SELECT id FROM issues` 一行。\n"
         )
         kinds = {r.kind for r in extract_references(text)}
         assert {KIND_STORY, KIND_TASK, KIND_URL, KIND_COMMAND, "table"} <= kinds
         values = [r.value for r in extract_references(text)]
         assert "story-abc12345" in values and "t_abc123" in values
-        assert "flow_stories" in values
+        assert "issues" in values
 
     def test_negative_corpora_yield_no_reference(self):
         """负样本不产出任何引用物 ⇒ 连校验路径都进不去（复盘 §三①）。"""

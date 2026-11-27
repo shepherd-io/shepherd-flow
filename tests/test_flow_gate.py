@@ -89,7 +89,7 @@ def legacy_env(tmp_path, monkeypatch):
 
 def _story(env, sid: str = "s1", *, status: str = "in_progress") -> None:
     env.conn.execute(
-        "INSERT INTO flow_stories (id, title, status, owner) VALUES (?, ?, ?, 'agent-a')",
+        "INSERT INTO issues (id, title, status, owner) VALUES (?, ?, ?, 'agent-a')",
         (sid, f"story-{sid}", status),
     )
     env.conn.commit()
@@ -166,23 +166,23 @@ class TestInstallIsInert:
         assert set(NEW_TABLES) <= names
 
     def test_five_columns_added(self, env):
-        story_cols = {r[1] for r in env.conn.execute("PRAGMA table_info(flow_stories)")}
+        story_cols = {r[1] for r in env.conn.execute("PRAGMA table_info(issues)")}
         task_cols = {r[1] for r in env.conn.execute("PRAGMA table_info(flow_tasks)")}
         assert {"revision", "project_id"} <= story_cols
         assert {"revision", "metadata", "verified_delivery_id"} <= task_cols
 
     def test_archive_update_still_allowed(self, env):
         _story(env, status="in_progress")
-        env.conn.execute("UPDATE flow_stories SET status='archived' WHERE id='s1'")
+        env.conn.execute("UPDATE issues SET status='archived' WHERE id='s1'")
         env.conn.commit()
-        row = env.conn.execute("SELECT status FROM flow_stories WHERE id='s1'").fetchone()
+        row = env.conn.execute("SELECT status FROM issues WHERE id='s1'").fetchone()
         assert row["status"] == "archived"
 
     def test_complete_update_still_allowed(self, env):
         _story(env, status="in_progress")
-        env.conn.execute("UPDATE flow_stories SET status='done' WHERE id='s1'")
+        env.conn.execute("UPDATE issues SET status='done' WHERE id='s1'")
         env.conn.commit()
-        row = env.conn.execute("SELECT status FROM flow_stories WHERE id='s1'").fetchone()
+        row = env.conn.execute("SELECT status FROM issues WHERE id='s1'").fetchone()
         assert row["status"] == "done"
 
     def test_closed_gate_returns_ok_and_writes_nothing(self, env):
@@ -216,12 +216,12 @@ class TestInstallIsInert:
         _story(env)
         _enforce(env, enforce=1)
         with pytest.raises(sqlite3.DatabaseError):
-            env.conn.execute("UPDATE flow_stories SET status='archived' WHERE id='s1'")
+            env.conn.execute("UPDATE issues SET status='archived' WHERE id='s1'")
         env.conn.rollback()
 
         env.conn.execute("UPDATE gate_policy SET enforce=0")
         env.conn.commit()
-        env.conn.execute("UPDATE flow_stories SET status='archived' WHERE id='s1'")
+        env.conn.execute("UPDATE issues SET status='archived' WHERE id='s1'")
         env.conn.commit()
         assert gate.policy_enabled(conn=env.conn) is False
 
@@ -236,7 +236,7 @@ class TestEnforcedLayer:
         _story(env)
         _enforce(env)
         with pytest.raises(sqlite3.DatabaseError) as exc:
-            env.conn.execute("UPDATE flow_stories SET status='archived' WHERE id='s1'")
+            env.conn.execute("UPDATE issues SET status='archived' WHERE id='s1'")
         env.conn.rollback()
         assert "gate_blocked" in str(exc.value)
 
@@ -244,7 +244,7 @@ class TestEnforcedLayer:
         _story(env)
         _enforce(env)
         with pytest.raises(sqlite3.DatabaseError) as exc:
-            env.conn.execute("UPDATE flow_stories SET status='done' WHERE id='s1'")
+            env.conn.execute("UPDATE issues SET status='done' WHERE id='s1'")
         env.conn.rollback()
         assert "gate_blocked" in str(exc.value)
 
@@ -254,7 +254,7 @@ class TestEnforcedLayer:
             "INSERT INTO projects (id, name) VALUES ('prj-1', 'p1')"
         )
         _enforce(env, project_id="prj-1")
-        env.conn.execute("UPDATE flow_stories SET status='archived' WHERE id='s1'")
+        env.conn.execute("UPDATE issues SET status='archived' WHERE id='s1'")
         env.conn.commit()
         assert gate.policy_enabled("", conn=env.conn) is False
         assert gate.policy_enabled("prj-1", conn=env.conn) is True
@@ -270,15 +270,15 @@ class TestEnforcedLayer:
         assert result.ok is True
         assert result.token.startswith(gate.TOKEN_PREFIX)
 
-        env.conn.execute("UPDATE flow_stories SET status='archived' WHERE id='s1'")
+        env.conn.execute("UPDATE issues SET status='archived' WHERE id='s1'")
         env.conn.commit()
         consumed = env.conn.execute("SELECT consumed_at_ms FROM gate_tokens").fetchone()[0]
         assert consumed
 
-        env.conn.execute("UPDATE flow_stories SET status='in_progress' WHERE id='s1'")
+        env.conn.execute("UPDATE issues SET status='in_progress' WHERE id='s1'")
         env.conn.commit()
         with pytest.raises(sqlite3.DatabaseError):
-            env.conn.execute("UPDATE flow_stories SET status='archived' WHERE id='s1'")
+            env.conn.execute("UPDATE issues SET status='archived' WHERE id='s1'")
         env.conn.rollback()
 
     def test_token_expiry_is_five_minutes(self, env):
@@ -346,11 +346,11 @@ class TestBlockers:
         )
         # 两类待决策审批
         env.conn.execute(
-            "INSERT INTO story_approvals (approval_id, story_id, status) "
+            "INSERT INTO issue_approvals (approval_id, story_id, status) "
             "VALUES ('sa1','s1','pending')"
         )
         env.conn.execute(
-            "INSERT INTO story_phase_approvals (approval_id, story_id, phase, status) "
+            "INSERT INTO issue_phase_approvals (approval_id, story_id, phase, status) "
             "VALUES ('spa1','s1','p1','pending')"
         )
         # 自验：验收人与交付人同 uid
@@ -482,7 +482,7 @@ class TestBlockingWiring:
         """交付后自动归档：已开闸项目被拦 ⇒ 返回 ""、Story 不动（不向上抛）。"""
         _story(env)
         env.conn.execute(
-            "UPDATE flow_stories SET created_by_incarnation='agent-a#1' WHERE id='s1'"
+            "UPDATE issues SET created_by_incarnation='agent-a#1' WHERE id='s1'"
         )
         env.conn.commit()
         _phase(env, "s1", status="open")  # 未完成 ⇒ 门禁（启用态）会报 blockers
@@ -518,7 +518,7 @@ class TestBlockingWiring:
 class TestDegrade:
     def test_gate_without_gate_tables_returns_ok(self, legacy_env):
         legacy_env.conn.execute(
-            "INSERT INTO flow_stories (id, title, status) VALUES ('s1','t','in_progress')"
+            "INSERT INTO issues (id, title, status) VALUES ('s1','t','in_progress')"
         )
         legacy_env.conn.commit()
         result = gate.release_gate("s1", gate.ACTION_ARCHIVE)
@@ -558,7 +558,7 @@ class TestDegrade:
 
     def test_check_story_complete_without_gate_tables(self, legacy_env):
         legacy_env.conn.execute(
-            "INSERT INTO flow_stories (id, title, status) VALUES ('s1','t','in_progress')"
+            "INSERT INTO issues (id, title, status) VALUES ('s1','t','in_progress')"
         )
         legacy_env.conn.execute(
             "INSERT INTO flow_phases (id, story_id, title, sequence, status) VALUES ('p1','s1','阶段',1,'done')"

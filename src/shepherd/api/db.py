@@ -30,17 +30,17 @@ from shepherd.flow import _sqlite_guard as guard
 REQUIRED_TABLES: tuple[str, ...] = (
     "projects",
     "project_members",
-    "flow_stories",
+    "issues",
     "flow_phases",
     "flow_tasks",
-    "story_project_bindings",
+    "legacy_story_project_bindings",
     "domain_events",
 )
 
 #: 就绪探针要求存在的列（023 加的扩展列 —— 少了它们读出来就是错的值）。
 REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("flow_stories", "revision"),
-    ("flow_stories", "project_id"),
+    ("issues", "revision"),
+    ("issues", "project_id"),
     ("flow_tasks", "revision"),
     ("flow_tasks", "metadata"),
     ("flow_tasks", "verified_delivery_id"),
@@ -56,7 +56,7 @@ _MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
 def _parse_local_ts(text: str) -> int:
     """库里的本地时间字符串 ⇒ UTC epoch 毫秒；坏值 ⇒ ``0``（不抛）。
 
-    现有列（``flow_stories.created_at`` 等）写的是 ``datetime('now','localtime')``
+    现有列（``issues.created_at`` 等）写的是 ``datetime('now','localtime')``
     的文本形态。契约要求 ``*_at_ms``，换算只能在**读**这一侧做（不改存量写入）。
     """
     raw = str(text or "").strip()

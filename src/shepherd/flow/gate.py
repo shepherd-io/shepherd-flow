@@ -43,7 +43,7 @@
   一条 ``state='accepted'`` 的交付
 - ``superseded_delivery`` — 上面那种情况里，「曾经通过过」的那条已被顶替
   （``state='superseded'``）—— 曾经通过不算
-- ``pending_human_approval`` — ``story_approvals`` / ``story_phase_approvals``
+- ``pending_human_approval`` — ``issue_approvals`` / ``issue_phase_approvals``
   里还有 ``pending``
 - ``self_acceptance`` — 一份通过的验收里，验收人与交付人同 owner（或同一 uid），
   或该验收被标记 ``self_review=1``（自检只能当预检，不推进状态）
@@ -268,7 +268,7 @@ def policy_enabled(project_id: str = "", *, conn: sqlite3.Connection | None = No
 def story_project_id(
     story_id: str, *, conn: sqlite3.Connection | None = None, path: str | None = None
 ) -> str:
-    """Story 的项目归属（真相在 ``story_project_bindings``；判不出 ⇒ ``""``）。
+    """Story 的项目归属（真相在 ``legacy_story_project_bindings``；判不出 ⇒ ``""``）。
 
     公开这一条是为了让**别的模块按同一口径判项目**（例如 ``db.delete_issue`` 决定软删
     还是物理删）—— 各写一份「我认为的项目」就会有两套判据，那是这类门禁最典型的漏点。
@@ -289,21 +289,21 @@ def story_project_id(
 
 
 def _project_id(conn: sqlite3.Connection, story_id: str) -> str:
-    """Issue 的项目归属 —— 真相在 ``flow_stories.project_id``。"""
-    if "project_id" in guard.table_columns(conn, "flow_stories"):
+    """Issue 的项目归属 —— 真相在 ``issues.project_id``。"""
+    if "project_id" in guard.table_columns(conn, "issues"):
         try:
             row = conn.execute(
-                "SELECT project_id FROM flow_stories WHERE id = ?", (story_id,)
+                "SELECT project_id FROM issues WHERE id = ?", (story_id,)
             ).fetchone()
             if row is not None:
                 return str(row[0] or "")
         except Exception:
             pass
     # 兜底：极老库（列还没补）才走绑定表
-    if guard.has_table(conn, "story_project_bindings"):
+    if guard.has_table(conn, "legacy_story_project_bindings"):
         try:
             row = conn.execute(
-                "SELECT project_id FROM story_project_bindings "
+                "SELECT project_id FROM legacy_story_project_bindings "
                 "WHERE story_id = ? AND unbound_at IS NULL ORDER BY id DESC LIMIT 1",
                 (story_id,),
             ).fetchone()
@@ -451,8 +451,8 @@ def _pending_approvals(conn: sqlite3.Connection, story_id: str) -> Blocker | Non
     items: list[str] = []
     refs: list[str] = []
     for table, label in (
-        ("story_approvals", "Story 审批"),
-        ("story_phase_approvals", "阶段审批"),
+        ("issue_approvals", "Story 审批"),
+        ("issue_phase_approvals", "阶段审批"),
     ):
         if not guard.has_table(conn, table):
             continue

@@ -4,7 +4,7 @@ Title/Content 分离（创建时约束）— story(action="create") 摘要约束
 content 落库 + story(action="list") 增强。
 
 覆盖:
-- 迁移：flow_stories 有 content 列；旧表（无 content 列）ensure_schema 后补列
+- 迁移：issues 有 content 列；旧表（无 content 列）ensure_schema 后补列
 - db 层：create_story(title=摘要, content=正文) 分开落库；list_stories 排序/总数/不含 content
 - story(action="create") 工具：title 超长截断 + 提示、content 落库、摘要约束
 - story(action="list") 工具：order_by/order_dir 排序、title 截断 40、总数提示、无 content
@@ -55,7 +55,7 @@ def _create(env, title, content="", status="open", user_id="u1", created_at=None
     conn = env.conn()
     created_at = created_at or "2026-08-24 10:00:00"
     cur = conn.execute(
-        "INSERT INTO flow_stories (id, title, content, status, user_id, created_at, updated_at) "
+        "INSERT INTO issues (id, title, content, status, user_id, created_at, updated_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (f"story-{title[:6]}", title, content, status, user_id, created_at, created_at),
     )
@@ -68,9 +68,9 @@ def _create(env, title, content="", status="open", user_id="u1", created_at=None
 
 class TestContentColumnMigration:
     def test_new_schema_has_content_column(self, flow_env):
-        """新库 ensure_schema → flow_stories 带 content 列。"""
+        """新库 ensure_schema → issues 带 content 列。"""
         conn = flow_env.conn()
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")}
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(issues)")}
         conn.close()
         assert "content" in cols
 
@@ -80,17 +80,17 @@ class TestContentColumnMigration:
         monkeypatch.setattr(flow_db, "DB_PATH", db_path)
         monkeypatch.setattr(flow_db, "FLOW_DB_PATH", db_path)
 
-        # 构造旧库：手工建无 content 列的 flow_stories + 一条旧数据
+        # 构造旧库：手工建无 content 列的 issues + 一条旧数据
         conn = sqlite3.connect(db_path)
         conn.execute(
-            "CREATE TABLE flow_stories ("
+            "CREATE TABLE issues ("
             "id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', "
             "assignee TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', "
             "created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')), "
             "updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))"
         )
         conn.execute(
-            "INSERT INTO flow_stories (id, title) VALUES ('story-old-0001', '旧需求全塞标题')"
+            "INSERT INTO issues (id, title) VALUES ('story-old-0001', '旧需求全塞标题')"
         )
         conn.commit()
         conn.close()
@@ -99,9 +99,9 @@ class TestContentColumnMigration:
         flow_db.ensure_schema()
 
         conn = sqlite3.connect(db_path)
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")}
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(issues)")}
         assert "content" in cols
-        row = conn.execute("SELECT title, content FROM flow_stories WHERE id = 'story-old-0001'").fetchone()
+        row = conn.execute("SELECT title, content FROM issues WHERE id = 'story-old-0001'").fetchone()
         conn.close()
         assert row[0] == "旧需求全塞标题"
         assert row[1] == ""  # 旧数据 content 默认空
@@ -111,7 +111,7 @@ class TestContentColumnMigration:
         flow_db.ensure_schema()
         flow_db.ensure_schema()
         conn = flow_env.conn()
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")}
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(issues)")}
         conn.close()
         assert "content" in cols
 
@@ -125,7 +125,7 @@ class TestDbLayer:
         assert s.title == "需求摘要"
         assert s.content == "这是完整需求描述正文"
         conn = flow_env.conn()
-        row = conn.execute("SELECT title, content FROM flow_stories WHERE id = ?", (s.id,)).fetchone()
+        row = conn.execute("SELECT title, content FROM issues WHERE id = ?", (s.id,)).fetchone()
         conn.close()
         assert (row["title"], row["content"]) == ("需求摘要", "这是完整需求描述正文")
 

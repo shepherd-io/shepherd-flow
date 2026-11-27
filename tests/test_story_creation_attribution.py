@@ -1,4 +1,4 @@
-"""创建归属（Story 的「谁创建的」）测试 —— ``flow_stories.created_by_incarnation``。
+"""创建归属（Story 的「谁创建的」）测试 —— ``issues.created_by_incarnation``。
 
 依据为本仓既定设计「**归属决定归档**」：
 
@@ -62,7 +62,7 @@ def _is_real_flow_db(path: str) -> bool:
         return False
     try:
         return conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flow_stories'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='issues'"
         ).fetchone() is not None
     except sqlite3.Error:
         return False
@@ -74,9 +74,9 @@ PROD_FLOW_DB = _resolve_prod_flow_db()
 HAS_PROD_FLOW_DB = _is_real_flow_db(PROD_FLOW_DB)
 
 #: 旧库表结构（有 source_type / source_ref，**没有** created_by_incarnation）——
-#: 即本次改动之前的 flow_stories（生产库当时的形态）。
+#: 即本次改动之前的 issues（生产库当时的形态）。
 LEGACY_TABLE = (
-    "CREATE TABLE flow_stories ("
+    "CREATE TABLE issues ("
     "id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', "
     "status TEXT NOT NULL DEFAULT 'open', assignee TEXT NOT NULL DEFAULT '', "
     "user_id TEXT NOT NULL DEFAULT '', source_type TEXT NOT NULL DEFAULT '', "
@@ -123,7 +123,7 @@ def legacy_env(tmp_path, monkeypatch):
     ]
     for sid, st, title in rows:
         conn.execute(
-            "INSERT INTO flow_stories (id, title, source_type) VALUES (?, ?, ?)",
+            "INSERT INTO issues (id, title, source_type) VALUES (?, ?, ?)",
             (sid, title, st),
         )
     conn.commit()
@@ -133,7 +133,7 @@ def legacy_env(tmp_path, monkeypatch):
 
 def _cols(db_path: str) -> set[str]:
     conn = sqlite3.connect(db_path)
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")}
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(issues)")}
     conn.close()
     return cols
 
@@ -141,7 +141,7 @@ def _cols(db_path: str) -> set[str]:
 def _creator(db_path: str, story_id: str) -> "str | None":
     conn = sqlite3.connect(db_path)
     row = conn.execute(
-        "SELECT created_by_incarnation FROM flow_stories WHERE id = ?", (story_id,)
+        "SELECT created_by_incarnation FROM issues WHERE id = ?", (story_id,)
     ).fetchone()
     conn.close()
     return row[0] if row else None
@@ -157,7 +157,7 @@ def _trigger(source_type: str, **kw):
 
 class TestCreatorColumnMigration:
     def test_new_schema_has_column(self, flow_env):
-        """新库 ensure_schema → flow_stories 带 created_by_incarnation 列。"""
+        """新库 ensure_schema → issues 带 created_by_incarnation 列。"""
         assert "created_by_incarnation" in _cols(flow_env.db_path)
 
     def test_new_story_defaults_to_unknown(self, flow_env):
@@ -166,7 +166,7 @@ class TestCreatorColumnMigration:
         assert s.created_by_incarnation == ""
         conn = flow_env.conn()
         row = conn.execute(
-            "SELECT created_by_incarnation FROM flow_stories WHERE id = ?", (s.id,)
+            "SELECT created_by_incarnation FROM issues WHERE id = ?", (s.id,)
         ).fetchone()
         conn.close()
         assert row["created_by_incarnation"] == ""
@@ -190,9 +190,9 @@ class TestCreatorColumnMigration:
         """补列不动旧数据（标题 / 条数）。"""
         flow_db.ensure_schema()
         conn = legacy_env.conn()
-        n = conn.execute("SELECT COUNT(*) FROM flow_stories").fetchone()[0]
+        n = conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0]
         title = conn.execute(
-            "SELECT title FROM flow_stories WHERE id = 'story-old-human'"
+            "SELECT title FROM issues WHERE id = 'story-old-human'"
         ).fetchone()[0]
         conn.close()
         assert n == 5
@@ -203,7 +203,7 @@ class TestCreatorColumnMigration:
         for _ in range(3):
             flow_db.ensure_schema()
         conn = legacy_env.conn()
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")]
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(issues)")]
         conn.close()
         assert cols.count("created_by_incarnation") == 1
 
@@ -216,7 +216,7 @@ class TestCreatorColumnMigration:
         flow_db.ensure_schema()
         conn = legacy_env.conn()
         conn.execute(
-            "UPDATE flow_stories SET created_by_incarnation = '' WHERE id = 'story-old-human'"
+            "UPDATE issues SET created_by_incarnation = '' WHERE id = 'story-old-human'"
         )
         conn.commit()
         conn.close()
@@ -246,12 +246,12 @@ class TestCreatorColumnMigration:
         monkeypatch.setattr(flow_db, "FLOW_DB_PATH", dst)
 
         conn = sqlite3.connect(dst)
-        before_rows = conn.execute("SELECT COUNT(*) FROM flow_stories").fetchone()[0]
+        before_rows = conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0]
         before_titles = sorted(
-            r[0] for r in conn.execute("SELECT id FROM flow_stories").fetchall()
+            r[0] for r in conn.execute("SELECT id FROM issues").fetchall()
         )
         had_col = "created_by_incarnation" in {
-            r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")
+            r[1] for r in conn.execute("PRAGMA table_info(issues)")
         }
         conn.close()
 
@@ -259,17 +259,17 @@ class TestCreatorColumnMigration:
             flow_db.ensure_schema()
 
         conn = sqlite3.connect(dst)
-        after_rows = conn.execute("SELECT COUNT(*) FROM flow_stories").fetchone()[0]
+        after_rows = conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0]
         after_titles = sorted(
-            r[0] for r in conn.execute("SELECT id FROM flow_stories").fetchall()
+            r[0] for r in conn.execute("SELECT id FROM issues").fetchall()
         )
         integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
         col_now = "created_by_incarnation" in {
-            r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")
+            r[1] for r in conn.execute("PRAGMA table_info(issues)")
         }
         # 回填只认 source_type —— 断言「能确定的都填上了」
         human_left = conn.execute(
-            "SELECT COUNT(*) FROM flow_stories "
+            "SELECT COUNT(*) FROM issues "
             "WHERE source_type = 'human' AND created_by_incarnation != ?",
             (flow_db.CREATOR_HUMAN,),
         ).fetchone()[0]

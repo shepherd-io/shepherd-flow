@@ -64,7 +64,7 @@ def env(tmp_path, monkeypatch):
 
 def _story(env, sid: str = "s1", *, status: str = "in_progress") -> None:
     env.conn.execute(
-        "INSERT INTO flow_stories (id, title, status, owner) VALUES (?, ?, ?, 'agent-a')",
+        "INSERT INTO issues (id, title, status, owner) VALUES (?, ?, ?, 'agent-a')",
         (sid, f"story-{sid}", status),
     )
     env.conn.commit()

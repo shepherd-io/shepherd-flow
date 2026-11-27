@@ -8,7 +8,7 @@
     （持久对象落 Story + 事件；**异步不阻塞**；TTL = ``PHASE_APPROVAL_TTL_SECONDS`` = 72h）
 
 ⚠️ **A/B 完全解耦**：B 类 TTL **不** import 那三处 600 秒常量，也**不**共用
-``approval_requests`` 表 —— 物理分表（``story_phase_approvals`` 落在 **flow.db**，
+``approval_requests`` 表 —— 物理分表（``issue_phase_approvals`` 落在 **flow.db**，
 随 Story ``ON DELETE CASCADE`` 一起清）。
 
 设计依据 · Design:
@@ -16,7 +16,7 @@
   设计文档「审批与分身衔接」§四 · §五
 
 三层职责（互不替代）· Three layers:
-  ① **依据** · Story 持久对象（``story_phase_approvals``）→ 任务的身份在脉络上，不在具现上
+  ① **依据** · Story 持久对象（``issue_phase_approvals``）→ 任务的身份在脉络上，不在具现上
   ② **传递** · 共享记忆信号（``memory/shared.py`` 游标未读）→ 保证**不丢**，不要求在线
   ③ **激活** · ``knock`` 信号 → 保证**被处理**（**加速，不是通路** —— 通路是游标）
 
@@ -168,7 +168,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def _ensure_schema() -> None:
-    """确保 Story 库（含 story_phase_approvals）就绪."""
+    """确保 Story 库（含 issue_phase_approvals）就绪."""
     try:
         _flow_db.ensure_schema()
     except Exception as exc:  # noqa: BLE001 - schema 失败不静默：调用方据此报错
@@ -271,7 +271,7 @@ def request_phase_approval(
     conn = _connect()
     try:
         conn.execute(
-            "INSERT INTO story_phase_approvals "
+            "INSERT INTO issue_phase_approvals "
             "(approval_id, story_id, phase, action, requested_by, requested_at, status, "
             " ttl, payload, target_agent, resume_agent) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -284,7 +284,7 @@ def request_phase_approval(
         )
         conn.commit()
         row = conn.execute(
-            "SELECT * FROM story_phase_approvals WHERE approval_id = ?", (approval_id,)
+            "SELECT * FROM issue_phase_approvals WHERE approval_id = ?", (approval_id,)
         ).fetchone()
     finally:
         conn.close()
@@ -316,7 +316,7 @@ def _find_pending(story_id: str, phase: str, action: str) -> PhaseApproval | Non
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT * FROM story_phase_approvals "
+            "SELECT * FROM issue_phase_approvals "
             "WHERE story_id = ? AND phase = ? AND action = ? AND status = 'pending' "
             "ORDER BY requested_at LIMIT 1",
             (story_id, (phase or "").strip(), action),
@@ -394,14 +394,14 @@ def decide_phase_approval(
     conn = _connect()
     try:
         cur = conn.execute(
-            "UPDATE story_phase_approvals SET status = ?, decided_by = ?, decided_at = ? "
+            "UPDATE issue_phase_approvals SET status = ?, decided_by = ?, decided_at = ? "
             "WHERE approval_id = ? AND status = 'pending'",
             (new_status, decided_by or "", now, approval_id),
         )
         conn.commit()
         changed = cur.rowcount > 0
         row = conn.execute(
-            "SELECT * FROM story_phase_approvals WHERE approval_id = ?", (approval_id,)
+            "SELECT * FROM issue_phase_approvals WHERE approval_id = ?", (approval_id,)
         ).fetchone()
     finally:
         conn.close()
@@ -454,14 +454,14 @@ def expire_stale_approvals() -> list[str]:
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT approval_id, story_id, phase FROM story_phase_approvals "
+            "SELECT approval_id, story_id, phase FROM issue_phase_approvals "
             "WHERE status = 'pending' "
             "AND datetime(requested_at, '+' || ttl || ' seconds') <= datetime('now','localtime')"
         ).fetchall()
         expired_ids = [r["approval_id"] for r in rows]
         if expired_ids:
             conn.execute(
-                "UPDATE story_phase_approvals SET status = ?, decided_by = 'ttl:expired', "
+                "UPDATE issue_phase_approvals SET status = ?, decided_by = 'ttl:expired', "
                 "decided_at = ? WHERE status = 'pending' "
                 "AND datetime(requested_at, '+' || ttl || ' seconds') <= datetime('now','localtime')",
                 (STATUS_EXPIRED, now),
@@ -497,7 +497,7 @@ def resumable_approvals(
     try:
         if agent:
             rows = conn.execute(
-                "SELECT * FROM story_phase_approvals "
+                "SELECT * FROM issue_phase_approvals "
                 "WHERE status = 'approved' AND consumed_at IS NULL "
                 "AND (resume_agent = ? OR resume_agent = '') "
                 "ORDER BY decided_at, requested_at LIMIT ?",
@@ -505,7 +505,7 @@ def resumable_approvals(
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM story_phase_approvals "
+                "SELECT * FROM issue_phase_approvals "
                 "WHERE status = 'approved' AND consumed_at IS NULL "
                 "ORDER BY decided_at, requested_at LIMIT ?",
                 (int(limit),),
@@ -529,7 +529,7 @@ def consume_phase_approval(approval_id: str, consumed_by: str = "") -> PhaseAppr
     conn = _connect()
     try:
         cur = conn.execute(
-            "UPDATE story_phase_approvals SET consumed_by = ?, consumed_at = ? "
+            "UPDATE issue_phase_approvals SET consumed_by = ?, consumed_at = ? "
             "WHERE approval_id = ? AND status = 'approved' AND consumed_at IS NULL",
             (consumed_by or "", now, approval_id),
         )
@@ -537,7 +537,7 @@ def consume_phase_approval(approval_id: str, consumed_by: str = "") -> PhaseAppr
         if cur.rowcount <= 0:
             return None
         row = conn.execute(
-            "SELECT * FROM story_phase_approvals WHERE approval_id = ?", (approval_id,)
+            "SELECT * FROM issue_phase_approvals WHERE approval_id = ?", (approval_id,)
         ).fetchone()
     finally:
         conn.close()
@@ -558,7 +558,7 @@ def get_phase_approval(approval_id: str) -> PhaseApproval | None:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT * FROM story_phase_approvals WHERE approval_id = ?", (approval_id,)
+            "SELECT * FROM issue_phase_approvals WHERE approval_id = ?", (approval_id,)
         ).fetchone()
     finally:
         conn.close()
@@ -586,7 +586,7 @@ def list_phase_approvals(
     conn = _connect()
     try:
         rows = conn.execute(
-            f"SELECT * FROM story_phase_approvals {where} "
+            f"SELECT * FROM issue_phase_approvals {where} "
             "ORDER BY requested_at DESC, rowid DESC LIMIT ?",
             params + [int(limit)],
         ).fetchall()
@@ -649,7 +649,7 @@ def _emit_knock(approval: PhaseApproval) -> None:
     """写 knock 信号（激活 · 加速）· Write a knock signal (activation, acceleration only).
 
     ⚠️ **knock 是加速，不是通路** —— 通路是游标（``PREDICATE_APPROVAL_DECIDED`` 信号 /
-    ``story_phase_approvals`` 持久对象）。这里失败**只记日志**。
+    ``issue_phase_approvals`` 持久对象）。这里失败**只记日志**。
     """
     target = approval.resume_agent or approval.target_agent
     if not target:

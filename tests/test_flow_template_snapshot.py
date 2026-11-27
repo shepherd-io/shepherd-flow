@@ -5,7 +5,7 @@
 ``flow_version`` / ``flow_digest`` 曾是**硬编码空串**，而模板是持续演化的资产
 （``docs/design/flow-engine.md`` §3.3）：模板一更新，进行中 Story 的语义就静默变了，
 且无从追溯「当时是哪一版」。修法：**绑定那一刻**把模板版本与内容摘要写进
-``story_flow_bindings`` 行（迁移 031），读侧只读行上的快照 —— 读时现算正是要消灭的坑。
+``issue_flow_bindings`` 行（迁移 031），读侧只读行上的快照 —— 读时现算正是要消灭的坑。
 
 覆盖 · Coverage
 ---------------
@@ -35,7 +35,7 @@ PROJECT = "prj-snapshot"
 
 # 031 之前的表形态（**刻意手写**：这是「老库」这个历史事实的夹具，不是生产 DDL 的副本）
 _LEGACY_BINDINGS_DDL = """
-CREATE TABLE story_flow_bindings (
+CREATE TABLE issue_flow_bindings (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     story_id    TEXT NOT NULL,
     flow        TEXT NOT NULL,
@@ -235,10 +235,10 @@ def test_pre_031_database_without_snapshot_columns_does_not_raise(world: World) 
     token = _seed(world)
     world.add_story("story-pre031", PROJECT, flow="coding-flow")
     world._conn.executescript(
-        "DROP TABLE story_flow_bindings;" + _LEGACY_BINDINGS_DDL
+        "DROP TABLE issue_flow_bindings;" + _LEGACY_BINDINGS_DDL
     )
     world._conn.execute(
-        "INSERT INTO story_flow_bindings (story_id, flow, bound_by, reason, source)"
+        "INSERT INTO issue_flow_bindings (story_id, flow, bound_by, reason, source)"
         " VALUES ('story-pre031', 'coding-flow', 'test', '', 'test')"
     )
     world._conn.commit()
@@ -255,18 +255,18 @@ def test_pre_031_database_without_snapshot_columns_does_not_raise(world: World) 
 def test_ensure_schema_migrates_pre_031_rows_without_touching_them(tmp_path, monkeypatch) -> None:
     db_path = str(tmp_path / "legacy-flow.db")
     conn = foundation.make_db(db_path)
-    conn.executescript("DROP TABLE story_flow_bindings;" + _LEGACY_BINDINGS_DDL)
+    conn.executescript("DROP TABLE issue_flow_bindings;" + _LEGACY_BINDINGS_DDL)
     conn.execute(
-        "INSERT INTO flow_stories (id, title) VALUES ('story-1', '老需求')"
+        "INSERT INTO issues (id, title) VALUES ('story-1', '老需求')"
     )
     for story_id, flow in (("story-1", "coding-flow"), ("story-1", "ops-flow")):
         conn.execute(
-            "INSERT INTO story_flow_bindings (story_id, flow, bound_by, reason, source)"
+            "INSERT INTO issue_flow_bindings (story_id, flow, bound_by, reason, source)"
             " VALUES (?, ?, 'framework', '唯一命中，机械绑定', 'auto')",
             (story_id, flow),
         )
     conn.commit()
-    before_rows = conn.execute("SELECT COUNT(*) FROM story_flow_bindings").fetchone()[0]
+    before_rows = conn.execute("SELECT COUNT(*) FROM issue_flow_bindings").fetchone()[0]
     assert before_rows == 2
     conn.close()
 
@@ -276,11 +276,11 @@ def test_ensure_schema_migrates_pre_031_rows_without_touching_them(tmp_path, mon
 
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(story_flow_bindings)")}
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(issue_flow_bindings)")}
     assert {"flow_version", "flow_digest"} <= columns
 
     rows = conn.execute(
-        "SELECT flow_version, flow_digest FROM story_flow_bindings ORDER BY id"
+        "SELECT flow_version, flow_digest FROM issue_flow_bindings ORDER BY id"
     ).fetchall()
     # 行数不变 + 存量行两列为空串（不回填、不猜）
     assert len(rows) == before_rows

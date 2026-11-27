@@ -560,12 +560,12 @@ def _check_task_responsible(
 
 
 def project_of_story(conn: sqlite3.Connection | None, story_id: str) -> str:
-    """Issue 的项目归属 —— 真相在 ``flow_stories.project_id``。"""
+    """Issue 的项目归属 —— 真相在 ``issues.project_id``。"""
     if conn is None or not story_id:
         return ""
     try:
         row = conn.execute(
-            "SELECT project_id FROM flow_stories WHERE id = ?", (story_id,)
+            "SELECT project_id FROM issues WHERE id = ?", (story_id,)
         ).fetchone()
         return str(row[0] or "").strip() if row is not None else ""
     except Exception:  # noqa: BLE001

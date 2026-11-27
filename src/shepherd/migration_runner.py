@@ -56,7 +56,7 @@ _RENAME_COLUMN_RE = re.compile(
     r"(?P<old>[\w\"`\[\]]+)\s+TO\s+(?P<new>[\w\"`\[\]]+)\s*$",
     re.IGNORECASE,
 )
-# 文件头声明式依赖：`-- requires-table: flow_stories, flow_tasks`
+# 文件头声明式依赖：`-- requires-table: issues, flow_tasks`
 # 库上缺其中任一张 ⇒ **整个文件跳过**（见 MigrationRunner.apply 的说明）。
 _REQUIRES_TABLE_RE = re.compile(
     r"^--\s*requires-table\s*:\s*(?P<tables>[A-Za-z_][\w$]*(?:\s*,\s*[A-Za-z_][\w$]*)*)\s*$",

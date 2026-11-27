@@ -433,7 +433,7 @@ def _lookup_story_title(story_id: str) -> str:
 
         db = sqlite3.connect(get_flow_db_path())
         row = db.execute(
-            "SELECT title FROM flow_stories WHERE id = ?", (story_id,)
+            "SELECT title FROM issues WHERE id = ?", (story_id,)
         ).fetchone()
         db.close()
         if row and row[0]:
@@ -450,7 +450,7 @@ def _lookup_story_flow(story_id: str) -> str:
     执行方此前只能从消息正文字里行间猜（正文里甚至一个 flow 名都没有），
     猜不到就反问对端（问题 4 的权限倒挂）。
 
-    口径（`flow_stories` 表**已有**这两列，无需新数据）：
+    口径（`issues` 表**已有**这两列，无需新数据）：
       - ``flow_status='bound'``     ⇒ ``coding-flow（bound）``
       - 未绑定（``''`` / ``unbound``）⇒ ``未绑定``（如实说，不猜一个）
       - Story 查不到 / 读库失败      ⇒ 空串（不注入，绝不臆造流程名）
@@ -465,7 +465,7 @@ def _lookup_story_flow(story_id: str) -> str:
 
         db = sqlite3.connect(get_flow_db_path())
         row = db.execute(
-            "SELECT flow, flow_status FROM flow_stories WHERE id = ?", (story_id,)
+            "SELECT flow, flow_status FROM issues WHERE id = ?", (story_id,)
         ).fetchone()
         db.close()
     except Exception:

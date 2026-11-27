@@ -28,9 +28,9 @@
     （本模块只提供范围与 :meth:`StoryProjectContext.contains` 的纯词法判定）
   - 不替代任务执行目录（workspace）：那是**在哪儿干活**，Project 是**业务范围**，两者并存
 
-落库 · Store: ``flow.db``（与 ``flow_stories`` / ``story_flow_bindings`` 同库）。
+落库 · Store: ``flow.db``（与 ``issues`` / ``issue_flow_bindings`` 同库）。
 表结构由 ``flow/db.py::ensure_schema()`` 幂等自愈 —— flow.db 的表**不走版本化迁移**
-（本仓既有先例，与 avatar_incarnations / story_flow_bindings 同款）。
+（本仓既有先例，与 avatar_incarnations / issue_flow_bindings 同款）。
 
 Design: docs/design/flow-engine.md（Story 实体模型 —— Project 是它的**上下文约束**）
 """
@@ -69,7 +69,7 @@ class ProjectNotFound(ProjectError):
 
 
 class StoryNotFound(ProjectError):
-    """绑定目标 Story 不存在（``flow_stories`` 无此行；由 FK 拒绝）· Story does not exist."""
+    """绑定目标 Story 不存在（``issues`` 无此行；由 FK 拒绝）· Story does not exist."""
 
 
 class ProjectConflict(ProjectError):
@@ -220,7 +220,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def _ensure_schema() -> None:
-    """确保 flow.db（含 projects / project_paths / story_project_bindings）就绪."""
+    """确保 flow.db（含 projects / project_paths / legacy_story_project_bindings）就绪."""
     try:
         _flow_db.ensure_schema()
     except Exception as exc:  # noqa: BLE001 - schema 失败不静默：调用方据此报错
@@ -256,7 +256,7 @@ def _fetch_binding(binding_id: int) -> StoryProjectBinding:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT * FROM story_project_bindings WHERE id = ?", (binding_id,)
+            "SELECT * FROM legacy_story_project_bindings WHERE id = ?", (binding_id,)
         ).fetchone()
     finally:
         conn.close()
@@ -284,7 +284,7 @@ def create_project(name: str, description: str = "", created_by: str = "") -> Pr
     ``name`` 是**调用方按名引用的键**（``story(action='create', ..., project="shepherd")``，§P3）
     ⇒ 全局唯一（``idx_prj_name``）；重复报 :class:`ProjectConflict`。
 
-    ``created_by`` 记**归属**（谁建的），与 flow_stories 的创建归属同一意图（可审计）。
+    ``created_by`` 记**归属**（谁建的），与 issues 的创建归属同一意图（可审计）。
     """
     clean = (name or "").strip()
     if not clean:
@@ -486,7 +486,7 @@ def bind_story(
 ) -> StoryProjectBinding:
     """把 Issue 归到项目下 · Assign project.
 
-    🔴 ``flow_stories.project_id`` 是唯一真相（不再写 ``story_project_bindings``）。
+    🔴 ``issues.project_id`` 是唯一真相（不再写 ``legacy_story_project_bindings``）。
     - 未归属 ⇒ 写入 + 分配项目级编号（同一事务，失败一起回滚）
     - 已属同一项目 ⇒ 幂等（只补编号，若还没有）
     - 已属其它项目 ⇒ :class:`BindingConflict`：编号前缀含项目 KEY，**不支持跨项目移动**
@@ -499,7 +499,7 @@ def bind_story(
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT project_id, issue_key FROM flow_stories WHERE id = ?", (sid,)
+            "SELECT project_id, issue_key FROM issues WHERE id = ?", (sid,)
         ).fetchone()
         if row is None:
             raise StoryNotFound(f"Story 不存在: {sid!r}（project={project.name}）")
@@ -510,12 +510,12 @@ def bind_story(
             )
         if not current:
             cur = conn.execute(
-                "UPDATE flow_stories SET project_id = ? WHERE id = ? AND project_id = ''",
+                "UPDATE issues SET project_id = ? WHERE id = ? AND project_id = ''",
                 (project.id, sid),
             )
             if cur.rowcount == 0:  # 并发下被别人先绑了：重读后再判
                 latest = conn.execute(
-                    "SELECT project_id FROM flow_stories WHERE id = ?", (sid,)
+                    "SELECT project_id FROM issues WHERE id = ?", (sid,)
                 ).fetchone()
                 latest_pid = str(latest["project_id"] or "").strip() if latest else ""
                 if latest_pid != project.id:
@@ -541,7 +541,7 @@ def bind_story(
 
 def _explain_bind_conflict(msg: str, story_id: str, project: Project) -> ProjectError:
     """把库约束的原文翻成可读原因（判据**始终在库上**）."""
-    if "story_project_bindings.story_id" in msg:
+    if "legacy_story_project_bindings.story_id" in msg:
         existing = active_binding(story_id)
         bound = existing.project_id if existing is not None else "?"
         return BindingConflict(
@@ -569,7 +569,7 @@ def unbind_story(story_id: str, *, unbound_by: str = "") -> bool:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT project_id, issue_key FROM flow_stories WHERE id = ?", (sid,)
+            "SELECT project_id, issue_key FROM issues WHERE id = ?", (sid,)
         ).fetchone()
         if row is None:
             return False
@@ -581,7 +581,7 @@ def unbind_story(story_id: str, *, unbound_by: str = "") -> bool:
                 "（编号前缀含项目 KEY；跨项目移动暂不支持）"
             )
         cur = conn.execute(
-            "UPDATE flow_stories SET project_id = '' WHERE id = ? AND project_id != ''", (sid,)
+            "UPDATE issues SET project_id = '' WHERE id = ? AND project_id != ''", (sid,)
         )
         conn.commit()
         return cur.rowcount > 0
@@ -598,7 +598,7 @@ def active_binding(story_id: str) -> Optional[StoryProjectBinding]:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT project_id FROM flow_stories WHERE id = ?", (sid,)
+            "SELECT project_id FROM issues WHERE id = ?", (sid,)
         ).fetchone()
     finally:
         conn.close()
@@ -619,7 +619,7 @@ def list_bindings(story_id: str) -> list:
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT * FROM story_project_bindings WHERE story_id = ? ORDER BY id", (sid,)
+            "SELECT * FROM legacy_story_project_bindings WHERE story_id = ? ORDER BY id", (sid,)
         ).fetchall()
     finally:
         conn.close()

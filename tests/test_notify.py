@@ -63,10 +63,10 @@ def _flow_db(path, events):
             before_rev INTEGER, after_rev INTEGER, fence INTEGER, request_id TEXT,
             idempotency_key TEXT, payload_json TEXT);
         CREATE TABLE flow_tasks (id TEXT PRIMARY KEY, assignee TEXT, story_id TEXT);
-        CREATE TABLE flow_stories (id TEXT PRIMARY KEY, owner TEXT);
+        CREATE TABLE issues (id TEXT PRIMARY KEY, owner TEXT);
         """
     )
-    conn.execute("INSERT INTO flow_stories VALUES ('S-1','OWNER-1')")
+    conn.execute("INSERT INTO issues VALUES ('S-1','OWNER-1')")
     conn.execute("INSERT INTO flow_tasks VALUES ('T-1','AGENT-1','S-1')")
     for eid, action, payload, actor in events:
         conn.execute(

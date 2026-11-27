@@ -94,7 +94,7 @@ def _mk_story(story_id: str, status: str = "open", age_minutes: int = 120) -> No
     """造 Story；``age_minutes`` 控制**新鲜度**（默认 120 = 非新鲜，隔离新鲜度闸门）."""
     conn = sqlite3.connect(flow_db.DB_PATH)
     conn.execute(
-        "INSERT INTO flow_stories (id, title, status, created_at) "
+        "INSERT INTO issues (id, title, status, created_at) "
         "VALUES (?, ?, ?, datetime('now', 'localtime', ?))",
         (story_id, f"Story {story_id}", status, f"-{int(age_minutes)} minutes"),
     )

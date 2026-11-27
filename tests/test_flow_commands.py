@@ -132,7 +132,7 @@ def test_seven_commands_happy_path_and_events(world):
 
     archived = commands.archive(world.cred[OWNER], story_id=story_id, reason="验收通过")
     assert archived.ok, archived.to_dict()
-    assert world.one("SELECT status FROM flow_stories WHERE id = ?", (story_id,))["status"] == "archived"
+    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "archived"
 
     actions = [e.action for e in events.list_after(0, conn=world.conn)]
     assert actions == [
@@ -452,7 +452,7 @@ def test_complete_blocked_when_gate_enforced(world):
     assert result.code == commands.CODE_GATE_BLOCKED
     assert result.http_status == 409
     assert "unfinished_task" in result.data["blocker_codes"]
-    assert world.one("SELECT status FROM flow_stories WHERE id = ?", (story_id,))["status"] == "open"
+    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "open"
 
 
 # ── 归档权限 ────────────────────────────────────────────────────────────
@@ -463,7 +463,7 @@ def test_archive_requires_project_owner(world):
     denied = commands.archive(world.cred["agent-b"], story_id=story_id)
     assert denied.code == subjects.CODE_FORBIDDEN_ROLE
     assert denied.http_status == 403
-    assert world.one("SELECT status FROM flow_stories WHERE id = ?", (story_id,))["status"] == "open"
+    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "open"
     assert commands.archive(world.cred[OWNER], story_id=story_id).ok is True
 
 

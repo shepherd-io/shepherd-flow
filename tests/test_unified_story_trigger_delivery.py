@@ -324,7 +324,7 @@ class TestUnifiedStoryTrigger:
         conn = flow_env._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM story_triggers WHERE story_id = ?", (result.story_id,)
+                "SELECT * FROM issue_triggers WHERE story_id = ?", (result.story_id,)
             ).fetchall()
         finally:
             conn.close()
@@ -645,7 +645,7 @@ class TestFluteRequestIntake:
 
         conn = flow_env._connect()
         try:
-            count = conn.execute("SELECT COUNT(*) AS c FROM flow_stories").fetchone()["c"]
+            count = conn.execute("SELECT COUNT(*) AS c FROM issues").fetchone()["c"]
         finally:
             conn.close()
         assert count == 0
@@ -668,7 +668,7 @@ class TestFluteRequestIntake:
 
         conn = flow_env._connect()
         try:
-            count = conn.execute("SELECT COUNT(*) AS c FROM flow_stories").fetchone()["c"]
+            count = conn.execute("SELECT COUNT(*) AS c FROM issues").fetchone()["c"]
         finally:
             conn.close()
         assert count == 1
@@ -842,7 +842,7 @@ class TestEndToEnd:
         # 交付不会反过来建 Story（回声防护：交付后 Story 数不变）
         conn = flow_env._connect()
         try:
-            count = conn.execute("SELECT COUNT(*) AS c FROM flow_stories").fetchone()["c"]
+            count = conn.execute("SELECT COUNT(*) AS c FROM issues").fetchone()["c"]
         finally:
             conn.close()
         assert count == 2
@@ -864,7 +864,7 @@ class TestEndToEnd:
         assert _run(gw._flute_request_intake(_flute_msg(msg_type="deliver", conv="conv-echo"))) == ""
         conn = flow_env._connect()
         try:
-            count = conn.execute("SELECT COUNT(*) AS c FROM flow_stories").fetchone()["c"]
+            count = conn.execute("SELECT COUNT(*) AS c FROM issues").fetchone()["c"]
         finally:
             conn.close()
         assert count == 1

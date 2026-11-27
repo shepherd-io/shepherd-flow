@@ -347,7 +347,7 @@ async def advance_handler(story_id: str) -> str:
 
         if story.status in ("open", "assigned"):
             conn.execute(
-                "UPDATE flow_stories SET status = 'in_progress', updated_at = datetime('now', 'localtime') WHERE id = ?",
+                "UPDATE issues SET status = 'in_progress', updated_at = datetime('now', 'localtime') WHERE id = ?",
                 (story_id,),
             )
 

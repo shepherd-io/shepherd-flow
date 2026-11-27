@@ -50,7 +50,7 @@ def _mk_story(env, story_id="story-lifecycle-0001", title="Lifecycle Story", sta
     """
     conn = env.conn()
     conn.execute(
-        "INSERT INTO flow_stories (id, title, status, created_at) "
+        "INSERT INTO issues (id, title, status, created_at) "
         "VALUES (?, ?, ?, datetime('now', 'localtime', ?))",
         (story_id, title, status, f"-{int(age_minutes)} minutes"),
     )
@@ -121,7 +121,7 @@ class TestDbArchiveLifecycle:
         db_path = str(tmp_path / "old.db")
         conn = sqlite3.connect(db_path)
         conn.execute(
-            "CREATE TABLE flow_stories ("
+            "CREATE TABLE issues ("
             " id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL DEFAULT '',"
             " status TEXT NOT NULL DEFAULT 'open', assignee TEXT NOT NULL DEFAULT '',"
             " user_id TEXT NOT NULL DEFAULT '',"
@@ -136,7 +136,7 @@ class TestDbArchiveLifecycle:
         flow_db.ensure_schema()
 
         conn = sqlite3.connect(db_path)
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(flow_stories)")}
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(issues)")}
         conn.close()
         assert "archived_at" in cols
         # 幂等：再跑一次不报错

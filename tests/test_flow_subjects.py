@@ -45,7 +45,7 @@ def _cred(uid: str, **kwargs) -> subjects.Credential:
 
 def _story_task(conn, *, assignee: str = "", with_binding: bool = True) -> str:
     conn.execute(
-        "INSERT INTO flow_stories (id, title, status, assignee, user_id, source_type,"
+        "INSERT INTO issues (id, title, status, assignee, user_id, source_type,"
         " source_ref, created_by_incarnation, owner, reply_channel, flow, flow_status,"
         " created_at, updated_at, revision, project_id) "
         "VALUES ('story-1', 't', 'open', '', 'agent-a', '', '', '', 'agent-a', 'none',"
@@ -62,7 +62,7 @@ def _story_task(conn, *, assignee: str = "", with_binding: bool = True) -> str:
     )
     if with_binding:
         conn.execute(
-            "INSERT INTO story_project_bindings (story_id, project_id, bound_by, reason,"
+            "INSERT INTO legacy_story_project_bindings (story_id, project_id, bound_by, reason,"
             " source, created_at) VALUES ('story-1', ?, 'tester', '', 'test', datetime('now'))",
             (PRJ,),
         )

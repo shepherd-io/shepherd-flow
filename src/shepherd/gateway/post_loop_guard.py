@@ -629,7 +629,7 @@ class ReferenceResolver:
         if kind == KIND_PATH:
             return True
         if kind == KIND_STORY:
-            return bool(self._dbs_with_table("flow_stories"))
+            return bool(self._dbs_with_table("issues"))
         if kind == KIND_TASK:
             return bool(self._dbs_with_table("tasks"))
         if kind == KIND_TABLE:
@@ -753,8 +753,8 @@ class ReferenceResolver:
 
     def _resolve_story(self, story_id: str) -> bool:
         return any(
-            self._lookup(db, "SELECT 1 FROM flow_stories WHERE id=?", story_id)
-            for db in self._dbs_with_table("flow_stories")
+            self._lookup(db, "SELECT 1 FROM issues WHERE id=?", story_id)
+            for db in self._dbs_with_table("issues")
         )
 
     def _resolve_task(self, task_id: str) -> bool:

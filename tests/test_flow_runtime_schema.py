@@ -73,8 +73,8 @@ def test_ensure_schema_lands_every_runtime_required_column(prod_shaped_db):
                 missing.append(f"{table}.{column}")
         assert missing == [], f"ensure_schema 未落地必需列: {missing}"
         # 023 / 026 两张的增量都在清单里
-        assert ("flow_stories", "project_id") in flow_db.RUNTIME_REQUIRED_COLUMNS
-        assert ("flow_stories", "deleted_at_ms") in flow_db.RUNTIME_REQUIRED_COLUMNS
+        assert ("issues", "project_id") in flow_db.RUNTIME_REQUIRED_COLUMNS
+        assert ("issues", "deleted_at_ms") in flow_db.RUNTIME_REQUIRED_COLUMNS
     finally:
         conn.close()
 
@@ -117,7 +117,7 @@ def test_missing_runtime_schema_reports_and_ensure_schema_repairs(prod_shaped_db
     """拆掉一张表 + 一列：**报得出来**，再 ``ensure_schema()`` 补得回来且幂等。"""
     conn = sqlite3.connect(prod_shaped_db)
     try:
-        conn.execute("INSERT INTO flow_stories(id, title) VALUES ('story-keep', '保留行')")
+        conn.execute("INSERT INTO issues(id, title) VALUES ('story-keep', '保留行')")
         conn.execute("ALTER TABLE flow_tasks DROP COLUMN verified_delivery_id")
         conn.execute("DROP TABLE task_claims")
         conn.commit()
@@ -136,7 +136,7 @@ def test_missing_runtime_schema_reports_and_ensure_schema_repairs(prod_shaped_db
     conn = sqlite3.connect(prod_shaped_db)
     try:
         # 补 schema 不许动存量行
-        assert conn.execute("SELECT COUNT(*) FROM flow_stories WHERE id='story-keep'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM issues WHERE id='story-keep'").fetchone()[0] == 1
     finally:
         conn.close()
 

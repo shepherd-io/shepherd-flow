@@ -21,7 +21,7 @@
    :func:`acceptance_independence`，**不塞进** :func:`has_role` / :func:`may`；
    且 ``owner_uid`` 不可得时 **fail closed**（``owner_unknown``），
    不退回 uid 级比较、不取自身当默认值
-4. 命名分开：项目 ``owner`` 与 ``flow_stories.owner``（派发权归属）是两个概念
+4. 命名分开：项目 ``owner`` 与 ``issues.owner``（派发权归属）是两个概念
 
 ``owner`` 的授予必须人类二次确认：AI 只能 :func:`propose_grant`，
 由人类 :func:`approve_grant` 生效，提议者不得自批。

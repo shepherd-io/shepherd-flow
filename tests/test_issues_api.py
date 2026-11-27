@@ -155,7 +155,7 @@ def test_issue_key_immutable_is_enforced_by_schema(world):
                     token=token, body={"title": "触发器"}).payload
     try:
         world._conn.execute(
-            "UPDATE flow_stories SET issue_key = 'HACK-1' WHERE id = ?",
+            "UPDATE issues SET issue_key = 'HACK-1' WHERE id = ?",
             (created["issue_id"],),
         )
     except sqlite3.IntegrityError as exc:

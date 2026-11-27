@@ -235,7 +235,7 @@ def test_server_serves_all_read_endpoints_without_touching_flow_db(world: World)
         semantics = server.get("/v1/meta/status-semantics", token=token)
         assert semantics[0] == 200, semantics
         assert semantics[1]["status_passthrough"] is True, semantics
-        assert semantics[1]["resources"]["story"]["source"] == "flow_stories.status", semantics
+        assert semantics[1]["resources"]["story"]["source"] == "issues.status", semantics
 
         hidden = server.get("/v1/stories/story-ghost", token=token)
         assert hidden[0] == 404 and hidden[1]["code"] == "story_not_found", hidden

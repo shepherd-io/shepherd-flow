@@ -1107,7 +1107,7 @@ def dispatch_binding(params: Any) -> tuple[bool, str]:
 
     ⚠️ ③ 走 :func:`shepherd.flow.issue_owner.may_dispatch` 的 **``record=False``** 档：
        本层只是**预检**，真正的门在工具执行时（那里会留痕）—— 预检再记一次会
-       在 ``story_owner_log`` 里留下重复行，让「谁试过、被谁挡住」变得说不清。
+       在 ``issue_owner_log`` 里留下重复行，让「谁试过、被谁挡住」变得说不清。
 
     Returns:
         ``(ok, reason)``；``ok=False`` 时 ``reason`` 是 :data:`REASON_DISPATCH_*` 之一。

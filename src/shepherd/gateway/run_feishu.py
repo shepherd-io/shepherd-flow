@@ -906,11 +906,11 @@ approval_engine = ApprovalEngine()
 # ⇒ 不再有「审批适配器自建卡片 JSON + msg_type='interactive'」这条旁路
 #   （原「已知例外」）；其他平台由各自的适配器决定形态（**不一定是卡片**）。
 feishu_approval_adapter = FeishuApprovalAdapter(adapter.send_rich, locale="zh")
-# 幂等迁移：story_approvals → approval_requests（action='story.delete'）
+# 幂等迁移：issue_approvals → approval_requests（action='story.delete'）
 try:
     _migrated = migrate_story_approvals()
     if _migrated:
-        print(f"[approval] migrated {_migrated} story_approvals → approval_requests", flush=True)
+        print(f"[approval] migrated {_migrated} issue_approvals → approval_requests", flush=True)
 except Exception as _mig_err:
     print(f"[approval] migration skipped: {_mig_err}", flush=True)
 
@@ -3971,7 +3971,7 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 conn = sqlite3.connect(os.path.expanduser(DB_PATH))
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
-                    "SELECT id, title, status FROM flow_stories "
+                    "SELECT id, title, status FROM issues "
                     "WHERE status NOT IN ('done', 'archived') ORDER BY created_at DESC LIMIT 20"
                 ).fetchall()
                 conn.close()
