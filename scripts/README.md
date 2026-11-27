@@ -89,6 +89,8 @@
 - 凭据 / 密钥: `sk-` 开头的 API Key、`AKIA` 访问密钥、`PRIVATE KEY` 块
 - 平台真实长 ID: `cli_` / `oc_` / `ou_` / `flute_` 前缀 + 长度阈值
 - 调试残留: dbg 短横线开关、方括号 dbg 前缀
+- 实例迁移执行记录: 备份文件名、`表=行数` 快照、`N 表 → M 表`
+  （机制文档可以写「怎么迁移」，不能带某个实例的备份名/行数/表数）
 - 绝对 home 路径: `/home/<user>/`、`/Users/<user>/`、Windows 盘符 Users 目录
   （可用 `REDLINE_HOME_PREFIXES` 追加自定义前缀，追加而非替换）
 - 占位符白名单: 形如 `oc_xxxxxxxx` 的示例值不算红线

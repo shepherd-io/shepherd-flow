@@ -38,6 +38,7 @@
 #   · 凭据/密钥（sk- 开头的 API Key、AKIA 访问密钥、PRIVATE KEY 块）
 #   · 平台真实长 ID（cli_ / oc_ / ou_ / flute_ 前缀 + 长度阈值）
 #   · 调试残留（dbg 短横线开关、方括号 dbg 前缀）
+#   · 实例迁移执行记录（备份文件名 / 表=行数快照 / 表数变化）
 #   · 绝对 home 路径（/home/<user>/、/Users/<user>/、Windows 盘符 Users 目录）
 #   · 占位符白名单（形如 oc_xxxxxxxx 的示例值不算红线）
 # [私有层] 外置文件，**不进仓库**。放项目/团队特定信息：
@@ -104,7 +105,7 @@ usage() {
         阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）。--worktree / --staged 不需要 base-ref。
 
 词表分层:
-  通用层  内置于本脚本（凭据/长 ID/调试残留/绝对 home 路径/占位符白名单）
+  通用层  内置于本脚本（凭据/长 ID/调试残留/实例迁移记录/绝对 home 路径/占位符白名单）
   私有层  外置文件，不进仓库；路径 = $REDLINE_PRIVATE_PATTERNS
           或 <脚本目录>/redline-private.patterns
           格式 <标签名> <正则>，一行一条；模板见 scripts/redline-patterns.example
@@ -149,6 +150,12 @@ RE_IGNORE='<!--[[:space:]]*redline-ignore[[:space:]]*-->|#[[:space:]]*redline-ig
 pat_secret() { printf '%s' 'sk-[a-zA-Z0-9]{16,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'; }
 pat_id()     { printf '%s' 'cli_[a-zA-Z0-9]{10,}|oc_[a-zA-Z0-9]{15,}|ou_[a-zA-Z0-9]{15,}|flute_[0-9a-f]{16,}'; }
 pat_dbg()    { printf '%s' '\-dbg|\[dbg\]'; }                    # redline-ignore
+# 实例迁移执行记录: 备份文件名 / 表=行数快照 / 表数量变化
+#   — 机制文档可以讲「怎么迁移」，但不能带某个实例的备份名、行数、表数和执行时间。
+#   这类内容正确去处是私有 Obsidian，不是开源仓。
+pat_instance() {
+  printf '%s' 'flow-pre-[a-z0-9-]+-[0-9]{8}-[0-9]{6}\.db|\b(issues|flow_tasks|flow_stories|domain_events)[[:space:]]*=[[:space:]]*[0-9]+\b|[0-9]{2,}[[:space:]]*表[[:space:]]*(→|->)[[:space:]]*[0-9]{2,}[[:space:]]*表'
+}
 # 绝对 home 路径: 默认覆盖 Linux/macOS/Windows 常见 home 前缀；可用
 # REDLINE_HOME_PREFIXES 追加自定义前缀（追加而非替换，不会丢掉默认覆盖）
 pat_path()   {
@@ -270,6 +277,10 @@ run_selftest() {
   hp pat_dbg '开启 -dbg 开关'                                 '调试开关命中'           # redline-ignore
   hp pat_dbg '[dbg] 前缀日志'                                 '调试前缀命中'           # redline-ignore
   hn pat_dbg 'debug 级别日志'                                 '普通 debug 词放过'
+  hp pat_instance '备份：flow-pre-demo-20260101-010101.db'      '实例迁移记录: 备份文件名命中' # redline-ignore
+  hp pat_instance '结果：issues=139、flow_tasks=182'            '实例迁移记录: 行数快照命中'   # redline-ignore
+  hp pat_instance '表数量 42 表 → 44 表'                        '实例迁移记录: 表数变化命中'   # redline-ignore
+  hn pat_instance 'issues 表有 139 行'                          '实例迁移记录: 普通表名/行数描述放过'
   hp pat_path '/home/alice/work/repo'                        'home 路径命中'          # redline-ignore
   hp pat_path '/Users/bob/work/repo'                         'macOS 路径命中'         # redline-ignore
   hp pat_path 'C:\Users\bob\repo'                            'Windows 路径命中'       # redline-ignore
@@ -563,6 +574,7 @@ scan_common() {  # scan_common <文本> [已定位]
   scan "硬编码密钥" "$1" "$(pat_secret)" "$loc"
   scan "平台长ID"   "$1" "$(pat_id)"     "$loc"
   scan "调试残留"   "$1" "$(pat_dbg)"    "$loc"
+  scan "实例迁移记录" "$1" "$(pat_instance)" "$loc"
   scan "绝对路径"   "$1" "$(pat_path)"   "$loc"
   scan_private      "$1" "$loc"
 }
