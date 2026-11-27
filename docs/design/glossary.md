@@ -61,6 +61,15 @@ Project（项目）
   - `GET /v1/issues/story-xxxxxxxx`（内部 id）
   - `GET /v1/projects/PAY/issues/12`（项目内短路径，和无前缀的 `#{number}` 同构）
 
+## 物理表名
+
+- `issues` —— 工作项（原 `flow_stories`）
+- `issue_flow_bindings` / `issue_triggers` / `issue_owner_log` / `issue_approvals` / `issue_phase_approvals`
+- `legacy_story_project_bindings` —— 旧项目绑定表，只读历史（`project_id` 已是唯一真相）
+
+旧库由 `ensure_schema()` 里的 `_migrate_issue_table_names()` 一次性改名；
+SQLite 自动改写子表外键、索引、触发器引用。
+
 ## 为什么不分表
 
 - 四家（Jira / GitHub / GitLab / Azure DevOps）都是**一张全局 issue 表 + 项目列**，
