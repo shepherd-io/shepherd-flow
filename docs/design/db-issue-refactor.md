@@ -63,14 +63,14 @@
 
 - 运行时迁移函数 `_migrate_issue_naming(conn)`：检查 `sqlite_master`，`ALTER TABLE ... RENAME TO` /
   `RENAME COLUMN`，幂等；SQLite 会自动更新外键引用
-- 同步补一份 `migrations/` SQL 作为可审阅基线（生产不跑 MigrationRunner，但仓库要有）
+- 同步补一份 `migrations/` SQL 作为可审阅基线（实例不跑 MigrationRunner，但仓库要有）
 - 在旧库副本上演练：行数、外键、索引、触发器、读写全部核对后再合
 
 ## 其他要整改的（不在三步主线上，按需插入）
 
 1. **契约 schema 名**：`Story` / `StoryPage` / `StoryDetail` → `Issue*`（第三步后）
 2. **API 旧路径** `/v1/stories`：标记 deprecated，下个大版本删
-3. **`flow_bugs`**：已退役。新库不再建表；生产表已删除；旧库若仍存在仅由 `gate.open_bug`
+3. **`flow_bugs`**：已退役。新库不再建表；旧库若仍存在仅由 `gate.open_bug`
    只读兼容。Bug 统一走 `issues.type='bug'`，不接新写入
 4. **`domain_events.resource_type`**：`story` → `issue`，旧值保留读兼容
 5. **测试 fixture 命名**：`_api_world.add_story` → `add_issue`
@@ -92,9 +92,7 @@
 - 第二步 `9b6dcd4` / `11851df` / `e5bc1bc`：领域对象、模块文件、鉴权动作改名（旧名别名保留）
 - 第三步 `941854e`：`flow_stories` → `issues` 等 7 张表改名 + 运行时迁移
 - 第三步收尾 `85354c6`：16 张表的 `story_id` 列改名 `issue_id` + 运行时迁移；
-  网关 `story_session_bindings` 同步改名。演练：生产库副本 N 表 → M 表，
-  16 张含旧列的表全部清零，182 条 task 关联正常，外键检查仅剩既有
-  `project_members` 孤儿（改动前就存在）。
+  网关 `story_session_bindings` 同步改名。旧库副本演练核对了表/列、Task 关联与外键。
 
 **兼容层**
 
@@ -104,34 +102,26 @@
   旧账本与新账本都能被两种过滤读到。
 - 仍不动的：`domain_events.action` 的具体动作名、JSON `story_id` 键、模块旧路径别名。
 
-## 生产迁移执行记录（2026-11-27）
+## 迁移执行步骤（通用）
 
-- **停服**：`shepherd-listener`、5 个业务网关、`shepherd-web`、`shepherd-notify` 全部停止
-  （`shepherd-api` 本来就是 inactive）
-- **备份**：`$SHEPHERD_HOME/data/backups/backup.db`
-  （N M，`integrity_check=ok`，`flow_stories=<N>`）
-- **执行**：`SHEPHERD_HOME=<生产目录> python migrate_prod_issue.py`
-  → `ensure_schema()` 自动完成表名 + 列名迁移
-- **结果**：N 表 → M 表；`issues=<N>`、`flow_tasks=<N>`、`domain_events=<N>`；
-  16 张表的 `story_id` 列清零；`flow_stories` 已不存在；
-  `integrity_check=ok`；`foreign_key_check` 仅剩既有的
-  `project_members` 孤儿（迁移前同样存在）
-- **回归**：`python -m shepherd.api --check` → `ready=true`、`contract_covered=28/28`、
-  `missing=[]`；8 个服务重启后全部 `active/running`，近 10 分钟 `journalctl -p err` 零条目
-- **保留**：`legacy_story_project_bindings` 表名保留为历史只读；`domain_events.action`
-  仍是 `story.*`（调用方按动作订阅，不改）
+> 本节只描述**可复用的迁移步骤**，不记录任何实例的库路径、备份文件名、行数或服务名。
+> 实例级执行记录留在私有 Obsidian，不进入开源仓。
+
+- 停服 → 备份 → 运行 `ensure_schema()` 完成迁移 → 校验 → 重启
+- 校验项：表/列存在性、`integrity_check`、`foreign_key_check`、API `--check`、服务日志
+- 迁移只补齐/改名结构，不重写历史业务行
 
 
-## `flow_bugs` 处置决定（2026-11-27）
+## `flow_bugs` 处置决定
 
-- 生产 `flow_bugs=<N>`，`type='bug'` 的 Issue=0；全仓库无写入方
-- 结论：**退役并删除生产表**
+- 全仓库无写入方；`type='bug'` 的 Issue 走统一 Issue 流程
+- 结论：**退役**
   - 新库不再 `CREATE TABLE flow_bugs`
   - `delete_story` 只在表存在时清理，避免旧库/新库分叉
   - 旧库若仍保留该表，`gate._open_bugs` 继续只读兼容，不新增写入
   - 新 Bug 一律是 `issues.type='bug'`，通过 Issue + Phase/Task 走同一条交付验收
 
-## 快捷入口与父工作项（2026-11-27）
+## 快捷入口与父工作项
 
 - `POST /v1/projects/{projectId}/issues` 新增可选字段：
   - `parent_issue_id`：父工作项内部 id 或 `KEY-123`，必须同项目
@@ -140,20 +130,4 @@
 - 限额：最多 50 个 Phase，每个 Phase 最多 200 个 Task
 - 返回 `phases`（含各自 `tasks`）与扁平 `tasks`；`GET /v1/issues/{id}` 同步返回
   `parent_issue_id`，任务按 `phase.sequence, task.sequence` 排序
-
-### 父工作项补列（2026-11-27 19:03）
-
-- **备份**：`$SHEPHERD_HOME/data/backups/backup.db`
-- 停止 8 个服务 → `ensure_schema()` 补 `issues.parent_issue_id` → 重启
-- 校验：`parent_issue_id` 列存在、`issues=<N>`、`integrity_check=ok`
-- 服务全部 `active/running`；`python -m shepherd.api --check` → `ready=true`、28/28
-- 本次只加列，不重写历史行；旧 Issue 的父项为空
-
-### `flow_bugs` 生产删除（2026-11-27 19:22）
-
-- **备份**：`$SHEPHERD_HOME/data/backups/backup.db`
-- 生产 `flow_bugs=<N>`、`type='bug'` 的 Issue=0；确认无写入方后删除
-- 代码侧：新库不再 `CREATE TABLE flow_bugs`；`delete_story` 仅在表存在时清理；
-  `gate._open_bugs` 保留旧库只读兼容
-- 校验：表数量 N → M；`flow_bugs` 不存在；`issues=<N>`、`flow_tasks=<N>`；
-  `integrity_check=ok`；8 个服务 `active/running`；`api --check ready=true`
+- 补列由 `ensure_schema()` 幂等完成；只加列，不重写历史行

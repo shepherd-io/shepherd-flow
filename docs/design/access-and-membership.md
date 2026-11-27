@@ -109,7 +109,7 @@ MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只
 所以不建第二套状态机，只给 Issue 加 `type` 分类：
 
 列由 `ensure_schema` 的运行时补列落地（`_RUNTIME_COLUMN_DDL`，与迁移基线同构）；
-生产 `flow.db` 不跑 MigrationRunner，因此这里**不能只写迁移文件**。
+实例的 `flow.db` 不跑 MigrationRunner，因此这里**不能只写迁移文件**。
 
 - `type ∈ {story, bug}`，默认 `story`
 - **claim / delivery / acceptance 一字不改**：bug 交付同样进 `delivery_manifests`，同样要独立验收
@@ -126,7 +126,6 @@ MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只
 已退役：
 
 - 代码里没有它的写入方；新库不再创建该表
-- 生产表已删除（2026-11-27；备份后 `DROP TABLE`）
 - 旧库若仍保留该表，`open_bug` 门禁只读兼容，不新增写入
 - 新 Bug 统一是 `issues.type='bug'`；是否把未关闭子 Bug 计入父需求门禁，等钩子联调时再定
 
