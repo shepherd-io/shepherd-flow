@@ -751,15 +751,6 @@ class SessionManager:
                     ended_at        TEXT
                 )"""
             )
-            cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(story_session_bindings)")
-            }
-            if "story_id" in cols and "issue_id" not in cols:
-                conn.execute(
-                    "ALTER TABLE story_session_bindings "
-                    "RENAME COLUMN story_id TO issue_id"
-                )
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS messages (
                     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -806,6 +797,15 @@ class SessionManager:
                     UNIQUE(issue_id, session_id, scope)
                 )"""
             )
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(story_session_bindings)")
+            }
+            if "story_id" in cols and "issue_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE story_session_bindings "
+                    "RENAME COLUMN story_id TO issue_id"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sb_story ON story_session_bindings(issue_id, unbound_at)"
             )
