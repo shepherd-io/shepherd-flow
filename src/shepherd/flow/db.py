@@ -346,6 +346,9 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("flow_tasks", "revision", "INTEGER NOT NULL DEFAULT 0"),
     ("flow_tasks", "metadata", "TEXT NOT NULL DEFAULT '{}'"),
     ("flow_tasks", "verified_delivery_id", "TEXT NOT NULL DEFAULT ''"),
+    # 035（进度日志的完成度：``write_progress_log()`` 的幂等分支要读这一列；
+    # 老库没有它 ⇒ 第二次同 (task, status, summary) 写入炸 IndexError）
+    ("flow_progress_log", "progress_pct", "INTEGER NOT NULL DEFAULT 0"),
     # 026（deleted_at_ms 可空 —— 与迁移逐列一致；非空 = 已软删）
     ("issues", "deleted_at_ms", "INTEGER"),
     ("issues", "archived_override_reason", "TEXT NOT NULL DEFAULT ''"),

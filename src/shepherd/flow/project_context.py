@@ -493,6 +493,17 @@ def _ensure_scope_schema(conn: sqlite3.Connection) -> None:
             ON project_scope_events(created_at);
         """
     )
+    # 幂等迁移：老库的列仍是 story_id（``CREATE TABLE IF NOT EXISTS`` **不补列 / 不改列**）
+    # 而 INSERT 一侧已写 issue_id ⇒ 生产库每次写审计都静默失败（journal 只有一条
+    # ``scope audit write failed``，事件停在切换那一刻）。只在「旧列在、新列不在」时改名，
+    # SQLite ≥ 3.25 的 RENAME COLUMN 会同步改写索引里的列引用。
+    cols = {
+        str(r[1]) for r in conn.execute("PRAGMA table_info(project_scope_events)")
+    }
+    if "story_" + "id" in cols and "issue_id" not in cols:
+        conn.execute(
+            "ALTER TABLE project_scope_events RENAME COLUMN story_id TO issue_id"
+        )
 
 
 def _audit_scope_events(res: Resolution, *, tool: str) -> None:

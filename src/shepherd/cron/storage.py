@@ -258,6 +258,20 @@ def ensure_schema() -> None:
         conn.execute(_CRON_WAKE_INBOX_DDL)
         conn.execute(_CRON_STORY_BINDINGS_DDL)
 
+        # 019 的列名收口（幂等）：老库的绑定表仍是 ``story_id``，而 DDL/INSERT 已写
+        # ``issue_id`` —— ``CREATE TABLE IF NOT EXISTS`` 不补列也不改列，于是
+        # ``put_story_binding`` 在生产库直接 ``no column named issue_id``。
+        # 旧索引 idx_csb_story 跟着 RENAME COLUMN 改指新列名（名字不变）。
+        binding_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(cron_story_bindings)")
+        }
+        old_binding_col = "story_" + "id"
+        if old_binding_col in binding_cols and "issue_id" not in binding_cols:
+            conn.execute(
+                "ALTER TABLE cron_story_bindings RENAME COLUMN "
+                f"{old_binding_col} TO issue_id"
+            )
+
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(cron_jobs)")}
         # 018：profile → owner（不保留别名；SQLite ≥ 3.25 支持 RENAME COLUMN）
         if "profile" in cols and "owner" not in cols:
@@ -333,6 +347,20 @@ def audit_trail(job_id: str | None = None, *, limit: int = 100) -> list[dict[str
 # 定时任务作为 Story 的定时触发器：到点执行时「定位/复用」Story 实例，而不是每次新建。
 # binding_key 由绑定模式派生（singleton → ''；per_run → 运行标记；window → 窗口键）。
 
+
+def _binding_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    """绑定记录 → dict，列键**统一为** ``issue_id``。
+
+    老 runtime.db 的列名是 ``story_id``（改名迁移之前写下的行/尚未自愈的库），
+    而调用方（``cron/issue_carrier.py``）按 ``existing["issue_id"]`` 取值 ——
+    这里显式映射，不把列名分歧泄漏给上层。
+    """
+    d = dict(row)
+    if "issue_id" not in d:
+        d["issue_id"] = d.get("story_" + "id", "")
+    return d
+
+
 def get_story_binding(job_id: str, binding_key: str) -> dict[str, Any] | None:
     """读取 (任务, 绑定键) → Story 实例的绑定记录；未绑定时返回 None。"""
     ensure_schema()
@@ -341,7 +369,7 @@ def get_story_binding(job_id: str, binding_key: str) -> dict[str, Any] | None:
             "SELECT * FROM cron_story_bindings WHERE job_id = ? AND binding_key = ?",
             (job_id, binding_key),
         ).fetchone()
-    return dict(row) if row else None
+    return _binding_row(row) if row else None
 
 
 def put_story_binding(
@@ -394,7 +422,7 @@ def list_story_bindings(job_id: str | None = None, *, limit: int = 50) -> list[d
                 "SELECT * FROM cron_story_bindings ORDER BY created_at DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
-    return [dict(r) for r in rows]
+    return [_binding_row(r) for r in rows]
 
 
 # ── 轮次记录读取（v1.7 §二）──────────────────────────────────
