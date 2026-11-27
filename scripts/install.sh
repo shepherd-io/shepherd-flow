@@ -1949,6 +1949,47 @@ print("ok" if not missing else "missing=" + ",".join(missing))
       esac
     done
 
+    # ── F3b 跨载体 schema（audit.db / runtime.db / flow.db 的旧列与关键列）──
+    # 为什么单列一项：F3 只盘 ``flow.db``（它的自愈入口是 ``flow/db.py``）；而
+    # ``audit.db.project_scope_events`` / ``runtime.db.cron_story_bindings`` /
+    # ``runtime.db.story_session_bindings`` 的列漏改，F3 一路绿灯 —— 直到写侧
+    # （审计 / 定时 / 会话绑定）一跑就 ``no such column``。
+    # 判据的唯一真源是 ``shepherd.flow.schema_inventory``（含 flow.db 的必需表/列，
+    # 那份从 ``flow/db.py`` 派生），bash 侧不另抄清单。
+    if [ -z "$py" ]; then
+      doctor_warn "F3b 跨载体 schema" \
+        "无框架解释器 ⇒ 盘不出跨载体旧列/关键列（取不到）" ""
+    else
+      f3b="$("$py" -c '
+import sys
+from shepherd.flow.schema_inventory import (
+    audit_carrier_schema,
+    carrier_schema_state,
+    carrier_schema_summary,
+)
+
+report = audit_carrier_schema(sys.argv[1])
+print(carrier_schema_state(report))
+print(carrier_schema_summary(report))
+' "$ddir" 2>/dev/null || true)"
+      f3b_state="$(printf '%s\n' "$f3b" | sed -n '1p')"
+      f3b_detail="$(printf '%s\n' "$f3b" | sed -n '2p')"
+      case "$f3b_state" in
+        ok)
+          doctor_ok "F3b 跨载体 schema" "$f3b_detail" ;;
+        warn)
+          doctor_warn "F3b 跨载体 schema" "$f3b_detail" \
+            "（已知例外可评估删除：sqlite3 $ddir/runtime.db \"DROP TABLE story_approvals\"）" ;;
+        fail)
+          doctor_fail "F3b 跨载体 schema" \
+            "$f3b_detail —— 写侧一调就 no such column（审计/定时/会话绑定）" \
+            "逐库补列：SHEPHERD_FLOW_DB_PATH=<该库> $fixpy -c 'from shepherd.flow.db import ensure_schema; ensure_schema()'；audit/runtime 的补列由各模块 ensure_schema 自愈（重启网关一次）" ;;
+        *)
+          doctor_warn "F3b 跨载体 schema" \
+            "盘不出跨载体旧列/关键列（取不到）" "" ;;
+      esac
+    fi
+
     # ── F4 门禁 fail-closed（flow.db 专项）──────────────────────────────
     # 为什么单列一项：门禁是**数据行开关**（``gate_policy``）。一旦某项目
     # ``enforce=1``，任何一项 blocker 求值失败都会以 ``check_error`` 拦下 ——
