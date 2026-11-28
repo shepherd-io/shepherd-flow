@@ -1,7 +1,9 @@
 # 工作项状态与角色
 
 > 面向读者：内核贡献者、API 实现者、工作台客户端开发者
-> 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)
+> 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[可编辑工作流、完成模式与归档](workflow-definitions.md)
+
+> 状态：proposed（2026-11-28）。本文的八个状态是默认工作流的一个版本，不是全局固定枚举；需求、Bug、任务各自绑定工作流，具体定义与版本规则见 [可编辑工作流、完成模式与归档](workflow-definitions.md)。
 
 状态是工作项唯一的分类。内核只提供基础状态、角色和迁移规则；「我的待办」「我的验收」这类视图由使用方按状态和角色自行组合，内核不再定义个人队列分类。
 
@@ -18,7 +20,7 @@
 ### 1.2 任务不单独验收
 
 - 子任务暂不安排单独验收。
-- Task 由 Task 经办人直接交付；Task 完成只表示执行完成，不等于验收通过。
+- Task 由 Task 经办人直接交付；Task `resolved` 只表示执行完成，不等于验收通过。
 - Issue 的经办人是这条工作项的总负责人；多 Task 时，Task 经办人对各自任务负责，Issue 经办人对整体交付负责。
 - 最终验收只发生在 Issue 级，验收人是 Issue 的角色。
 
@@ -39,7 +41,14 @@
 
 ## 三、状态
 
-工作项统一使用以下八个业务状态；`story` 和 `bug` 先共用同一套状态。
+以下八个状态是 `story-default` 和 `bug-default` 两个独立工作流的初始种子。两份定义目前内容相同，但分别版本化、分别编辑；需求以后可以加「待评审」，Bug 可以加「待复现」，互不影响。
+
+### 3.0 状态来自工作流定义
+
+- `issues.status` 存状态的 `state_key`，状态的中文名、顺序、颜色、责任角色都从 `workflow_states` 读取。
+- 允许的动作从 `workflow_transitions` 读取，不在代码里写 `if status == "resolved"`。
+- 当前负责人从 `workflow_states.responsibility_role` 派生，不按状态名硬编码。
+- 已创建的工作项固定在其 `workflow_version_id`；编辑工作流不会改变在途工作项的可用动作。
 
 - **`open` 待开始**：刚创建，还没有经办人。
   - 当前负责人：派发权归属人；没有指定时，是有分配能力的项目角色。
@@ -74,11 +83,18 @@
   - 进入：从 `refused` 由验收人确认。
   - 离开：终态。
 
-### 3.1 现有 `archived`
+### 3.1 现有 `archived` 与归档
 
-现有实现里的 `archived` 是系统归档态，不是业务工作流状态。目标模型不再把它作为可选业务状态：已验收用 `done`，拒绝并确认用 `closed`；需要从列表隐藏的历史数据，用归档标记或查询过滤表达，不混进状态选择器。
+`archived` 是历史兼容状态，不再作为新工作流的业务状态。目标模型把归档拆成生命周期标记：
 
-迁移时保留现有 `archived` 行，读取时标记为 `legacy_archived`；是否把它们映射到 `done` 或 `closed` 由单独的数据清理决定，不在状态机迁移里自动改。
+- `issues.archived_at`：进入终态时自动写；人工提前归档也写。
+- `issues.archive_reason`、`archived_by`：记录谁、为什么。
+- `workflow_states.archive_on_enter`：该状态是否自动归档。
+- 默认列表过滤 `archived_at IS NULL`；需要历史时显式 `include_archived=true`。
+
+协作模式下，`done`（已验收）和 `closed`（拒绝确认）进入时自动归档；个人模式下，人类确认 `done` / `closed` 时自动归档。终态自动归档不再二次要求 archive token；人工提前归档仍走门禁。
+
+迁移时保留现有 `status='archived'` 行，回填 `archived_at` 并标记 `legacy_archived`；不猜它是 `done` 还是 `closed`，由单独的数据清理决定。
 
 ### 3.2 状态迁移
 
@@ -106,14 +122,16 @@
 
 ### 3.3 一个 bug 的完整走查
 
+以下按协作模式走查；个人模式没有独立验收人，由人类在 `resolved -> done` 和 `refused -> closed` 处确认。
+
 - 刚报：`open` 待开始，没有经办人；当前负责人是派发权归属人，没有指定时是分配能力角色。
 - 分配：`assigned` 已分配，经办人是开发；当前负责人变成经办人。
 - 开始：`in_progress` 进行中；当前负责人仍是经办人。
 - 解决：开发完成并自测通过，`resolved` 已解决；必须指定验收人，当前负责人变成验收人。
-- 验收通过：`done` 已验收；当前负责人为空。
+- 验收通过：`done` 已验收；当前负责人为空，同时写 `archived_at`。
 - 验收打回：`reopen` 重新打开；当前负责人回到经办人。
 - 开发认为不是问题：`refused` 已拒绝；当前负责人变成验收人。
-- 验收人确认不需要处理：`closed` 已关闭；当前负责人为空。
+- 验收人确认不需要处理：`closed` 已关闭；当前负责人为空，同时写 `archived_at`。
 - 验收人不同意拒绝：`reopen` 重新打开；当前负责人回到经办人。
 
 ---
@@ -126,12 +144,12 @@
 - `{"kind": "role", "role": "maintainer"}`：没有人被指定，责任落在一个能力角色上。
 - `{"kind": "none"}`：终态，无人负责。
 
-派生规则：
+派生规则（默认工作流；实际以 `workflow_states.responsibility_role` 为准）：
 
 - `open` 且 `owner` 非空：`user`，role 为 `owner`。
 - `open` 且 `owner` 为空：`role`，角色为有分配能力的项目角色。
 - `assigned`、`in_progress`、`reopen`：`user`，role 为 `assignee`。
-- `resolved`、`refused`：`user`，role 为 `verifier`。
+- `resolved`、`refused`：`user`，role 为 `verifier`；个人模式下没有验收人时回落到人类确认人。
 - `done`、`closed`：`none`。
 - 历史 `archived`：`none`，标记 `legacy_archived`。
 
@@ -145,8 +163,10 @@
 
 提供：
 
-- `GET /v1/issues/{issueId}`：返回 `status`、`roles`、`current_responsible`、`available_actions`。
-- `GET /v1/projects/{projectId}/issues`：支持 `status`、`assignee_uid`、`verifier_uid` 过滤。
+- `GET /v1/workflows?subject=issue&type=bug&project_id=...`：可用工作流列表。
+- `GET /v1/workflows/{workflowId}/versions/{version}`：状态、迁移、角色、完成策略。
+- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`workflow_id`、`workflow_version`、`archived_at`、`roles`、`current_responsible`、`available_actions`。
+- `GET /v1/projects/{projectId}/issues`：支持 `status`、`assignee_uid`、`verifier_uid`、`include_archived` 过滤。
 - `GET /v1/issues/{issueId}/events`：状态和角色变更历史。
 
 不提供：
@@ -161,17 +181,18 @@
 
 ## 六、写接口
 
-写接口显式表达迁移，不用通用 `PATCH status`：
+写接口显式表达迁移，不用通用 `PATCH status`。动态工作流统一走迁移动作：
 
-- `POST /v1/issues/{issueId}/assignments`：分配或改派，body 为 `assignee_uid`、`reason`。
+- `POST /v1/issues/{issueId}/transitions/{actionKey}`：按当前工作流版本校验，body 带 `reason`、`evidence`、`verifier_uid`、`idempotency_key`。
+- `POST /v1/issues/{issueId}/assignments`：分配或改派。
 - `POST /v1/issues/{issueId}/start`：经办人开始。
 - `POST /v1/issues/{issueId}/resolve`：提交解决，body 可带交付/自测证据和 `verifier_uid`。
-- `POST /v1/issues/{issueId}/verify`：验收，body 为 `decision`（`pass` 或 `reopen`）、`evidence`、`reason`。
-- `POST /v1/issues/{issueId}/refuse`：经办人拒绝处理，body 为 `reason`、`verifier_uid`。
-- `POST /v1/issues/{issueId}/close`：验收人确认拒绝，body 为 `reason`。
-- `POST /v1/issues/{issueId}/reopen`：验收人打回，或验收人不同意拒绝，body 为 `reason`。
+- `POST /v1/issues/{issueId}/verify`：验收，body 为 `decision`（`pass` 或 `reopen`）、`evidence`、`reason`。个人模式下这是人类确认动作，不要求验收人。
+- `POST /v1/issues/{issueId}/refuse`：经办人拒绝处理。
+- `POST /v1/issues/{issueId}/close`：确认拒绝或人工关闭。
+- `POST /v1/issues/{issueId}/reopen`：打回或重新打开。
 
-这些是目标契约；实现时按现有命令服务、幂等键和版本号约定落地，不在本文直接改 `api-v1.yaml`。
+旧的具体动作端点可以保留为 `transitions` 的别名；新客户端只依赖 `available_actions`。
 
 ---
 
@@ -190,19 +211,23 @@
 
 验收能力：
 
-- Issue 的 `verifier`。
-- 验收人必须通过独立性检查：`verifier.uid != assignee.uid`，且 `verifier.owner_uid != assignee.owner_uid`。
+- 协作模式：Issue 的 `verifier` 才能验收；必须通过独立性检查：`verifier.uid != assignee.uid`，且 `verifier.owner_uid != assignee.owner_uid`。
+- 个人模式：没有独立验收人；由人类确认 `resolved -> done` 或 `refused -> closed`。确认人建议为 Issue owner，没有 owner 时回落到项目 owner。
+- 智能体不能代替人类做个人模式确认；智能体只能推进到 `resolved` 或提交拒绝。
 - 项目 `maintainer` 有验收能力，但不能绕过独立性；自己是经办人时仍然拒绝。
 
 错误码：
 
 - `invalid_transition`：当前状态不允许该迁移。
-- `verifier_required`：进入 `resolved` 或 `refused` 时没有验收人。
+- `verifier_required`：协作模式进入 `resolved` 或 `refused` 时没有验收人。
 - `self_acceptance`：验收人与经办人同一责任主体。
+- `human_confirmation_required`：个人模式完成时没有人类确认。
+- `not_human`：个人模式确认人不是人类主体。
 - `not_assignee`：只有经办人能开始、提交解决或拒绝处理。
 - `not_verifier`：只有验收人能验收、确认拒绝或打回。
 - `reason_required`：关闭、拒绝、打回时缺少原因。
 - `already_terminal`：对 `done` 或 `closed` 做常规状态迁移。
+- `workflow_version_retired`：工作项绑定的工作流版本已停用。
 - `task_acceptance_not_supported`：试图对 Task 做独立验收。
 
 ---
@@ -211,6 +236,8 @@
 
 ### 8.1 `issues` 增量列
 
+- `workflow_version_id TEXT NOT NULL DEFAULT ''`：创建时绑定的工作流版本。
+- `archived_at`：归档生命周期（复用现有列）；新增 `archive_reason TEXT NOT NULL DEFAULT ''`、`archived_by TEXT NOT NULL DEFAULT ''`。
 - `reporter_uid TEXT NOT NULL DEFAULT ''`
 - `creator_uid TEXT NOT NULL DEFAULT ''`
 - `assigner_uid TEXT NOT NULL DEFAULT ''`
@@ -226,7 +253,12 @@
 
 - `assignee` 是当前经办人的兼容投影。
 - `owner` 是派发权归属。
-- `status` 继续存业务状态原值。
+- `status` 继续存状态 `state_key`；不再是全局枚举。
+
+`projects` 增量列：
+
+- `operating_mode TEXT NOT NULL DEFAULT 'solo'`：`solo` 个人模式 / `team` 协作模式。
+- 迁移时现有项目显式设为 `team` 或按产品决定统一设置；不要用成员数量自动推断。
 
 ### 8.2 事件
 
@@ -242,8 +274,12 @@
 
 - `flow_tasks.assignee` 保留，表示任务执行人。
 - Task 不新增 `verifier_uid`，也不设独立验收状态。
-- Task 状态仍为 `open`、`in_progress`、`done`；Task `done` 表示执行完成，不等于 Issue 验收通过。
-- Issue 进入 `resolved` 的前置条件：所有 Task `done`，且有自测/交付证据。
+- Task 核心状态：`open`、`assigned`、`in_progress`、`resolved`。
+- Task `resolved` 表示执行完成、交付物已提交，不等于 Issue 验收通过。
+- 历史 `done` 保留为 `legacy_done`；新流程不再由任务级验收写 `done`。
+- Issue 进入 `resolved` 的前置条件：所有 Task `resolved` 或历史 `done`，且有自测/交付证据。
+- Issue 验收通过后，Task 不再单独改状态；需要展示「已收口」时由读模型按父 Issue 终态派生。
+- Issue 被 `reopen` 时，相关 Task 从 `resolved` 回到 `in_progress`。
 - Issue 的经办人是总负责人；多 Task 时，Issue 经办人负责整体交付和提交验收。
 
 ### 8.4 迁移
@@ -252,6 +288,7 @@
 - `open` 且有 `assignee` 的历史行不自动改写；doctor 报告不一致，由数据清理决定。
 - 历史 `done` 不回填 `verifier_uid`；标记 `legacy_done`，不参与新验收校验，也不能走新的 `verify` 接口。
 - 历史 `archived` 保留，标记 `legacy_archived`。
+- Task 的 `open` 且有 `assignee` 的历史行回填 `assigned`；历史 `done` 标记 `legacy_done`，不再由任务验收写入。
 - 历史角色只在信息明确时回填；不明确就留空。
 - 迁移幂等；`ensure_schema()` 与迁移器建同样结构；doctor 增加列和表检查。
 
@@ -259,24 +296,31 @@
 
 ## 九、验收标准
 
-- 八个状态的迁移矩阵完整：允许的能走通，不允许的返回 `invalid_transition`。
+- 需求与 Bug 各自绑定独立工作流；修改需求状态不影响 Bug。
+- 修改工作流不会改变已创建 Issue 的可用动作；新 Issue 才使用新版本。
+- 八个默认状态的迁移矩阵完整：允许的能走通，不允许的返回 `invalid_transition`。
 - `open` 未分配时当前负责人是派发权归属人；没有指定时是分配能力角色。
 - `assigned`、`in_progress`、`reopen` 的当前负责人是经办人。
-- `resolved`、`refused` 的当前负责人是验收人。
-- `done`、`closed` 的当前负责人为空。
-- `resolved` 和 `refused` 没有验收人时拒绝迁移。
+- `resolved`、`refused` 的当前负责人是验收人；个人模式下是人类确认人。
+- `done`、`closed` 的当前负责人为空，并写入 `archived_at`。
+- 协作模式下 `resolved` 和 `refused` 没有验收人时拒绝迁移。
+- 个人模式下没有人类确认时不能完成；智能体不能代确认。
 - 经办人不能最终验收自己；同一 owner 的两个智能体也不能互相验收。
 - `done` 和 `closed` 是终态，不能被常规迁移改回。
 - 拒绝必须有原因；确认关闭必须有原因；打回必须有原因。
-- Task 不能单独验收，返回 `task_acceptance_not_supported`。
-- Issue 列表按 `status`、`assignee_uid`、`verifier_uid` 过滤稳定。
+- Task 有 `open/assigned/in_progress/resolved`；Task 不能单独验收，返回 `task_acceptance_not_supported`。
+- Issue `resolved` 前所有 Task 必须 `resolved` 或历史 `done`。
+- Issue 列表按 `status`、`assignee_uid`、`verifier_uid`、`include_archived` 过滤稳定。
 - 历史 `done`、`archived` 不被新校验误伤。
 
 ---
 
 ## 十、待确认
 
+- **个人模式的确认人**：当前建议是 Issue owner；没有 owner 时回落到项目 owner。是否允许项目内任意人类成员确认，需要产品决定。
+- **个人模式是否保留 `resolved`**：当前建议保留，由人类从 `resolved -> done` 确认；如果希望直接 `in_progress -> done`，通过工作流增加迁移即可。
 - **`done` 与 `closed` 的边界**：本文按「验收通过 = done；拒绝确认 = closed」实现；如果已验收项也需要关闭动作，需要再定义 `done -> closed` 的业务含义，不能直接复用拒绝关闭。
-- **重复/无效工作项**：本文要求先分配、再由经办人 `refused`、验收人 `closed`，不提供 `open -> closed` 快捷路径；如果产品需要「未分配直接判无效」，应新增独立状态或显式的 `cancel` 动作，不能复用拒绝关闭。
+- **重复/无效工作项**：本文要求先分配、再由经办人 `refused`、确认人 `closed`，不提供 `open -> closed` 快捷路径；如果产品需要「未分配直接判无效」，应新增独立状态或显式的 `cancel` 动作，不能复用拒绝关闭。
 - **`done -> reopen`**：本文不提供常规路径；如果实际需要回归重开，需要定义是新工作项还是特批重开。
-- **`archived`**：本文把它保留为系统归档态；如果要求彻底并入 `done`/`closed`，需要单独的数据迁移方案。
+- **任务 `done`**：当前建议新流程只用四态，历史 `done` 兼容；如果产品需要「已收口」显示，保留系统态 `done`，但不做任务验收。
+- **默认 operating_mode**：现有项目按 `team` 迁移，新建个人项目默认 `solo`；还是全部默认 `solo` 再显式升级？需要产品决定。

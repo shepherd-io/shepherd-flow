@@ -73,7 +73,8 @@
 
 ## 工作项模型与运行时扩展
 
-- [design/work-item-status-and-roles.md](design/work-item-status-and-roles.md) — 工作项角色、八种状态、当前负责人与状态迁移；验收是状态迁移，不是独立 Task
+- [design/workflow-definitions.md](design/workflow-definitions.md) — 可编辑工作流：需求/Bug 独立流程、版本固定、个人/协作完成模式、归档生命周期、任务四态
+- [design/work-item-status-and-roles.md](design/work-item-status-and-roles.md) — 默认工作流的八种状态、角色、当前负责人与迁移；验收是状态迁移，不是独立 Task
 - [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
 - [design/agent-hooks.md](design/agent-hooks.md) — 运行时事件钩子：工具前后守卫与审计、子智能体事件、失败语义与安全边界
@@ -91,6 +92,7 @@
 | [design/db-issue-refactor.md](design/db-issue-refactor.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/projects.py` |
 | [design/glossary.md](design/glossary.md) | `src/shepherd/flow/issues.py`、`docs/contracts/api-v1.yaml` |
 | [design/work-item-status-and-roles.md](design/work-item-status-and-roles.md) | `src/shepherd/flow/commands.py`、`src/shepherd/flow/db.py`、`src/shepherd/api/reads.py` |
+| [design/workflow-definitions.md](design/workflow-definitions.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/api/reads.py` |
 | [design/version-and-sprint.md](design/version-and-sprint.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/custom-fields.md](design/custom-fields.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/loop.py`、`src/shepherd/tools/` |

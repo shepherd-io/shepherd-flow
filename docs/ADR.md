@@ -34,9 +34,17 @@
 
 ---
 
-## 2026-11-28: 工作项角色与验收状态 —— 验收不是独立 Task
+## 2026-11-28: 可编辑工作流分离需求/Bug，完成模式决定归档
 
 - **Status**：proposed（待评审）
+- **Context**：内核既支持个人使用，也支持牧笛团队协作。个人模式没有独立验收人，完成需要人类确认；协作模式有独立验收人。需求与 Bug 目前状态相同，但它们是两个流程，后续会分别调整；状态若写死成全局枚举，流程编辑就会变成改代码。任务也有自己的基本状态，只是不做任务级独立验收。备选：① 继续共用一套全局状态；② 只给状态加配置表但不分流程；③ 需求/Bug/任务各自定义工作流并按版本固定。① 无法分化，② 仍会把两套流程绑死，③ 才能同时满足分化、编辑和审计。
+- **Decision**：新增 `workflow_defs` / `workflow_versions` / `workflow_states` / `workflow_transitions`；需求与 Bug 各自绑定独立工作流，初始种子相同但可分别编辑；工作项创建时固定 `workflow_version_id`，编辑只影响新工作项；项目增加 `operating_mode`（solo/team），个人模式由人类确认完成，协作模式由独立验收人完成；`archived` 改为生命周期标记 `archived_at`，`done` / `closed` 进入终态时自动归档；任务使用 `open/assigned/in_progress/resolved` 四态，不设任务级验收，历史 `done` 兼容。
+- **Consequences**：`Issue.status` 不再是全局枚举，API 需返回工作流元数据与 `available_actions`；当前负责人、迁移权限、完成守则由工作流数据驱动；工作流编辑需版本化，在途工作项不静默漂移；归档门禁需要从 status 触发器迁移到终态/人工归档两条路径；任务级验收写入需停止，改由 Issue 验收统一收口。
+- **相关**：[design/workflow-definitions.md](design/workflow-definitions.md)、[design/work-item-status-and-roles.md](design/work-item-status-and-roles.md)、[design/flow-engine.md](design/flow-engine.md)、[design/api-and-state-integrity.md](design/api-and-state-integrity.md)
+
+## 2026-11-28: 工作项角色与验收状态 —— 验收不是独立 Task
+
+- **Status**：superseded by「可编辑工作流分离需求/Bug，完成模式决定归档」（状态集与归档部分）
 - **Context**：把「待验收」实现成一条 acceptance task，会让同一个工作项在执行队列和验收队列各出现一次，验收任务本身还要被领取、分配、完成，形成第二套状态机。工作项上又缺少报告人、创建人、分配人、验收人，无法回答「现在谁负责」。备选：① 继续用 acceptance task 作为队列来源；② 只在项目角色上判断验收，不引入工作项角色；③ 工作项只加一个 `assignee`，验收人复用 `owner`。三者都无法同时表达「创建与报告可不同人」「开发不能自验」「未分配时负责人是分配能力角色」。
 - **Decision**：工作项统一使用 `open`、`assigned`、`in_progress`、`resolved`、`done`、`reopen`、`refused`、`closed` 八个业务状态；工作项增加报告人、创建人、分配人、经办人、验收人五类角色，角色变更写追加事件；当前负责人由状态与角色派生，不落独立表；验收是 `resolved -> done` 的状态迁移，不是独立 Task；Task 只保留经办人，不单独验收；Issue 经办人是总负责人；最终验收必须通过 uid 与 owner 级独立性检查。
 - **Consequences**：内核不再定义个人队列分类，使用方按状态和角色自行组合；历史 `done` 标记为 `legacy_done`，不强制回填验收人；历史 `archived` 保留为系统归档态；新增角色列与事件表，命令服务需在同一事务维护 `assignee` 投影；`acceptance_tasks` 保留为交付证据/审计，直到证据模型完全迁移。
