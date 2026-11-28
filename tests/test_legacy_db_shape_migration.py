@@ -252,3 +252,49 @@ def test_progress_log_twice_on_legacy_shape(legacy_progress_db):
     # 旧行仍在 + 只新增一次
     assert ("rpt-legacy", "旧行") in rows, rows
     assert len(rows) == 2, rows
+
+
+# ── 4. 极老库的项目绑定表 ─────────────────────────────────────
+
+def test_legacy_project_bindings_column_renamed(tmp_path):
+    """极老库的 ``story_project_bindings`` 先改名成 legacy 表，列也必须跟着改。
+
+    退役旧表时曾把 ``legacy_story_project_bindings`` 从列迁移清单里摘掉，
+    结果老库把 ``story_project_bindings`` 改名后仍留 ``story_id``，后续
+    ``_ensure_issue_project_truth`` / ``_ensure_state_integrity_schema`` 查
+    ``b.issue_id`` 直接 ``no such column`` —— 这正是用迁移前备份复现出来的。
+    """
+    path = tmp_path / "old_flow.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(f"""
+        CREATE TABLE story_project_bindings (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            {OLD_ID_COL}    TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            bound_by   TEXT NOT NULL DEFAULT '',
+            reason     TEXT NOT NULL DEFAULT '',
+            source     TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            unbound_at TEXT,
+            unbound_by TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO story_project_bindings
+            ({OLD_ID_COL}, project_id, bound_by, reason)
+        VALUES ('story-old-1', 'project-old', 'tester', 'legacy');
+    """)
+    flow_db._migrate_issue_table_names(conn)
+    flow_db._migrate_issue_column_names(conn)
+    cols = {
+        str(r[1])
+        for r in conn.execute(
+            "PRAGMA table_info(legacy_story_project_bindings)"
+        ).fetchall()
+    }
+    rows = conn.execute(
+        "SELECT issue_id, project_id FROM legacy_story_project_bindings"
+    ).fetchall()
+    conn.close()
+
+    assert "issue_id" in cols, cols
+    assert OLD_ID_COL not in cols, cols
+    assert rows == [("story-old-1", "project-old")], rows

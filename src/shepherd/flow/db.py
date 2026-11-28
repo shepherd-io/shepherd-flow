@@ -468,7 +468,7 @@ _ISSUE_ID_COLUMN_TABLES = (
     "gate_tokens", "avatar_incarnations", "avatar_queue", "avatar_handoff",
     "avatar_wake_tree", "avatar_wake_refusals",
     "issue_approvals", "issue_phase_approvals", "issue_flow_bindings",
-    "issue_triggers", "issue_owner_log",
+    "issue_triggers", "issue_owner_log", "legacy_story_project_bindings",
 )
 
 
