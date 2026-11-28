@@ -34,6 +34,30 @@
 
 ---
 
+## 2026-11-28: 工作项角色与验收状态 —— 验收不是独立 Task
+
+- **Status**：proposed（待评审）
+- **Context**：把「待验收」实现成一条 acceptance task，会让同一个工作项在执行队列和验收队列各出现一次，验收任务本身还要被领取、分配、完成，形成第二套状态机。工作项上又缺少报告人、创建人、分配人、验收人，无法回答「现在谁负责」。备选：① 继续用 acceptance task 作为队列来源；② 只在项目角色上判断验收，不引入工作项角色；③ 工作项只加一个 `assignee`，验收人复用 `owner`。三者都无法同时表达「创建与报告可不同人」「开发不能自验」「未分配时负责人是分配能力角色」。
+- **Decision**：工作项状态扩展为 `open`、`assigned`、`in_progress`、`resolved`、`done`、`archived`；工作项增加报告人、创建人、分配人、经办人、验收人五类角色，角色变更写追加事件；当前负责人由状态与角色派生，不落独立表；验收是 `resolved -> done` 的状态迁移，不是独立 Task；Task 只保留经办人，验收人为 Issue 级；最终验收必须通过 uid 与 owner 级独立性检查。
+- **Consequences**：个人队列以 Issue 为条目，不再以 `acceptance_tasks` 为来源；历史 `done` 标记为 `legacy_done`，不强制回填验收人；新增角色列与事件表，命令服务需在同一事务维护 `assignee` 投影；`acceptance_tasks` 保留为交付证据/审计，直到证据模型完全迁移。
+- **相关**：[design/work-item-roles-and-queues.md](design/work-item-roles-and-queues.md)、[design/glossary.md](design/glossary.md)、[design/api-and-state-integrity.md](design/api-and-state-integrity.md)
+
+## 2026-11-28: 版本与 Sprint 分离，Task 继承 Issue
+
+- **Status**：proposed（待评审）
+- **Context**：只给 Issue 加 `sprint_id` 无法保留「换 Sprint」「一个 Issue 影响多个版本」「Sprint 关闭时承诺范围」的历史。备选：① 单列 `sprint_id`；② 用通用标签/自定义字段表达；③ 版本与 Sprint 各建实体并用关联表。单列丢历史，标签无约束，只有关联表能同时满足历史、唯一性和发布冻结。
+- **Decision**：`project_versions` 与 `project_sprints` 分开建模；Issue 通过 `issue_sprints` 与 `issue_versions` 关联，保留移除历史；Task 不重复存 Sprint/Version，从 Issue 继承；同项目校验、一个 Issue 一个活跃 Sprint、已关闭 Sprint/已发布 Version 只读；Sprint 默认关闭，按项目启用。
+- **Consequences**：新增表和索引，不改现有 Issue 列；历史数据不回填；查询需要 join；Task 响应需标注继承来源；未来若出现任务跨 Sprint，才增加任务覆盖字段。
+- **相关**：[design/version-and-sprint.md](design/version-and-sprint.md)、[design/flow-engine.md](design/flow-engine.md)
+
+## 2026-11-28: 自定义字段采用定义 / 值 / 事件三层
+
+- **Status**：proposed（待评审）
+- **Context**：现有字段定义表只有定义，没有值、校验、权限和审计；继续把结构化信息塞进 `metadata` 会让查询和授权继续分叉。备选：① 继续用自由 JSON；② 纯 EAV 表；③ 定义、值、事件三层。自由 JSON 无校验，纯 EAV 难约束类型；三层模型能把类型、权限和审计各自放在正确位置。
+- **Decision**：`field_defs` 存定义与约束，`field_values` 存按类型编码的值，`field_events` 追加记录定义与值变更；字段有值后锁类型；定义由 owner/maintainer 管理，值由 Issue owner/assignee 或 Task assignee 写；第一版只支持展示和按定义过滤，不支持任意字段排序。
+- **Consequences**：新增三张表和迁移；旧 `project_field_defs` 保留只读视图一版；批量写入单事务；字段数量需要项目级上限；JSON 查询能力有限，复杂筛选留到后续投影列或索引表。
+- **相关**：[design/custom-fields.md](design/custom-fields.md)、[design/work-item-roles-and-queues.md](design/work-item-roles-and-queues.md)
+
 ## 2026-11-26: 迁移文件声明**载体库** —— 027/028 迁出基线目录，载体错配整文件跳过
 
 - **Status**：accepted

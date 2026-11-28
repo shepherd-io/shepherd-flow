@@ -71,6 +71,13 @@
 - [contracts/release-gate-schema.sql](contracts/release-gate-schema.sql) — **历史基线（024）**：门禁层（`gate_policy` 空表时完全不生效），表/列名同上已 Issue 化
 - [api-deploy.md](api-deploy.md) — 部署只读接口：独立用户 + 只读 `flow.db` + 内网反代（权限台账 / `/ready` 排障 / 回滚）
 
+## 工作项模型与运行时扩展
+
+- [design/work-item-roles-and-queues.md](design/work-item-roles-and-queues.md) — 工作项角色、状态机、当前负责人与个人队列；验收是状态迁移，不是独立 Task
+- [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
+- [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
+- [design/agent-hooks.md](design/agent-hooks.md) — 运行时事件钩子：工具前后守卫与审计、子智能体事件、失败语义与安全边界
+
 ## 文档 ↔ 代码映射
 
 | 文档 | 对应源码 |
@@ -83,6 +90,10 @@
 | [design/notify-bridge.md](design/notify-bridge.md) | `src/shepherd/notify/` |
 | [design/db-issue-refactor.md](design/db-issue-refactor.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/projects.py` |
 | [design/glossary.md](design/glossary.md) | `src/shepherd/flow/issues.py`、`docs/contracts/api-v1.yaml` |
+| [design/work-item-roles-and-queues.md](design/work-item-roles-and-queues.md) | `src/shepherd/flow/commands.py`、`src/shepherd/flow/db.py`、`src/shepherd/api/reads.py` |
+| [design/version-and-sprint.md](design/version-and-sprint.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
+| [design/custom-fields.md](design/custom-fields.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
+| [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/loop.py`、`src/shepherd/tools/` |
 | [design/access-and-membership.md](design/access-and-membership.md) | `src/shepherd/flow/authz.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/db.py`、`src/shepherd/flow/commands.py` |
 | [design/mcp-access.md](design/mcp-access.md) | `src/shepherd/mcp/` |
 | [design/identity-federation.md](design/identity-federation.md) | `src/shepherd/flow/flute_identity.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/auth.py` |

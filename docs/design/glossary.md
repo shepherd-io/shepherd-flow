@@ -37,10 +37,30 @@ Project（项目）
 - **Project（项目）** —— 授权与可见性边界。`issues.project_id` 是**唯一真相**，
   没有额外的绑定表（旧 `legacy_story_project_bindings` 已退役删除）；已编号的 Issue **不能换项目**（编号前缀含项目 KEY）
 - **Owner（所有者）** —— 派发权与验收独立性判据；**不等于 Assignee**
+- **Reporter（报告人）** —— 发现问题或提出需求的人；可以是人，也可以是代用户录入的智能体。创建后不可变
+- **Creator（创建人）** —— 实际写入工作项的人；可以与报告人不同。创建后不可变
+- **Assigner（分配人）** —— 最近一次分配动作的执行者；随分配动作变化，历史写入角色事件
+- **Assignee（经办人）** —— 当前执行责任人；同一时刻只有一个，为空表示未分配
+- **Verifier（验收人）** —— 最终验收责任人；必须独立于经办人，不能由经办人自己最终验收
+- **Current responsible（当前负责人）** —— 由状态与角色派生的只读投影，不是第六种角色
 - **Delivery（交付）** —— 一次不可变的交付快照（artifacts / env / commands + 摘要）
-- **Acceptance（验收）** —— 对某一个 Delivery 的一次判定（pass / reject / undecidable）
+- **Acceptance（验收）** —— 工作项从 `resolved` 到 `done` 的一次状态迁移与判定；**不是独立 Task**。交付记录与验收记录是这次判定的证据
 - **Claim / Lease / Fence（领取 / 租约 / 栅栏）** —— 执行权与防并发
 - **Gate（门禁）** —— 发布前的阻断检查
+
+### 工作项状态（目标模型）
+
+> 当前实现只写 `open` / `in_progress` / `done` / `archived`；`assigned` / `resolved` 是工作项角色与个人队列设计的目标值，落地前不改对外契约。
+
+- `open` —— 待开始，还没有经办人
+- `assigned` —— 已分配，有经办人但尚未开始
+- `in_progress` —— 进行中
+- `resolved` —— 已解决，等待验收
+- `done` —— 验收通过，已完成
+- `archived` —— 已归档，终态只读
+
+角色、状态迁移与当前负责人的完整规则见 [工作项角色、状态与个人队列](work-item-roles-and-queues.md)。
+
 
 ## 身份与编号（两件事，别混）
 
