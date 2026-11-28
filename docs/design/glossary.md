@@ -44,22 +44,25 @@ Project（项目）
 - **Verifier（验收人）** —— 最终验收责任人；必须独立于经办人，不能由经办人自己最终验收
 - **Current responsible（当前负责人）** —— 由状态与角色派生的只读投影，不是第六种角色
 - **Delivery（交付）** —— 一次不可变的交付快照（artifacts / env / commands + 摘要）
-- **Acceptance（验收）** —— 工作项从 `resolved` 到 `done` 的一次状态迁移与判定；**不是独立 Task**。交付记录与验收记录是这次判定的证据
+- **Acceptance（验收）** —— 工作项从 `resolved` 到 `done`（通过）或 `reopen`（打回）的一次状态迁移与判定；**不是独立 Task**。交付记录与验收记录是这次判定的证据
 - **Claim / Lease / Fence（领取 / 租约 / 栅栏）** —— 执行权与防并发
 - **Gate（门禁）** —— 发布前的阻断检查
 
 ### 工作项状态（目标模型）
 
-> 当前实现只写 `open` / `in_progress` / `done` / `archived`；`assigned` / `resolved` 是工作项角色与个人队列设计的目标值，落地前不改对外契约。
+> 当前实现只写 `open` / `in_progress` / `done` / `archived`；其余为目标值，落地前不改对外契约。
 
 - `open` —— 待开始，还没有经办人
 - `assigned` —— 已分配，有经办人但尚未开始
 - `in_progress` —— 进行中
 - `resolved` —— 已解决，等待验收
-- `done` —— 验收通过，已完成
-- `archived` —— 已归档，终态只读
+- `done` —— 已验收，验收通过
+- `reopen` —— 重新打开，验收发现问题打回经办人
+- `refused` —— 已拒绝，经办人判定无需处理，等待验收人确认
+- `closed` —— 已关闭，拒绝结论被确认，终态
+- `archived` —— 系统归档态，不属于业务工作流
 
-角色、状态迁移与当前负责人的完整规则见 [工作项角色、状态与个人队列](work-item-roles-and-queues.md)。
+角色、状态迁移与当前负责人的完整规则见 [工作项状态与角色](work-item-status-and-roles.md)。
 
 
 ## 身份与编号（两件事，别混）

@@ -1,7 +1,7 @@
 # 自定义字段
 
 > 面向读者：内核贡献者、API 实现者、项目配置界面开发者
-> 前置阅读：[术语表](glossary.md)、[工作项角色、状态与个人队列](work-item-roles-and-queues.md)、[对外接口与状态完整性](api-and-state-integrity.md)
+> 前置阅读：[术语表](glossary.md)、[工作项状态与角色](work-item-status-and-roles.md)、[对外接口与状态完整性](api-and-state-integrity.md)
 
 自定义字段解决「不同项目需要不同的结构化信息」：故事点、验收口径、影响版本、客户等级、环境、合规标记。它不替代 `issues.metadata` 的临时扩展，而是把可校验、可授权、可审计的字段收进一层统一模型。
 

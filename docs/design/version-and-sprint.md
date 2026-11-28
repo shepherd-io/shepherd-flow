@@ -1,7 +1,7 @@
 # 版本与 Sprint
 
 > 面向读者：内核贡献者、API 实现者、项目管理界面开发者
-> 前置阅读：[术语表](glossary.md)、[工作项角色、状态与个人队列](work-item-roles-and-queues.md)、[流程引擎](flow-engine.md)
+> 前置阅读：[术语表](glossary.md)、[工作项状态与角色](work-item-status-and-roles.md)、[流程引擎](flow-engine.md)
 
 版本回答「这个东西最终随哪个发布出去」，Sprint 回答「这一段时间团队承诺做什么」。两者都是工作项的组织维度，不是 Issue 类型，也不改变工作项状态机。
 

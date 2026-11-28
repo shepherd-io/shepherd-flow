@@ -120,7 +120,7 @@ Git 账号默认只发给人类。智能体在 commit 里用作者名表达「�
 
 任务级 `assignee` 独立判定，不折进角色。
 
-**项目角色不是工作项角色。** 工作项上还有报告人、创建人、分配人、经办人、验收人五种角色，以及由状态派生的「当前负责人」。项目 `maintainer` 有验收能力，但仍然是经办人本人或同一 owner 时不能最终验收。完整模型见 [工作项角色、状态与个人队列](work-item-roles-and-queues.md)。
+**项目角色不是工作项角色。** 工作项上还有报告人、创建人、分配人、经办人、验收人五种角色，以及由状态派生的「当前负责人」。项目 `maintainer` 有验收能力，但仍然是经办人本人或同一 owner 时不能最终验收。完整模型见 [工作项状态与角色](work-item-status-and-roles.md)。
 
 ---
 
@@ -210,7 +210,7 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 
 至少一条 artifact 必须有 `sha256`。LFS 的 `oid` 本身就是内容哈希，验证成本为零。
 
-**对外工作项模型里，验收不是一个独立 Task。** 它是工作项从 `resolved` 到 `done` 的状态迁移与判定；`delivery_manifests` / `acceptance_tasks` 是这次判定的证据与审计记录，不进入个人工作台的任务队列。工作项上的验收人角色、当前负责人和状态迁移见 [工作项角色、状态与个人队列](work-item-roles-and-queues.md)。
+**对外工作项模型里，验收不是一个独立 Task。** 它是工作项从 `resolved` 到 `done`（通过）或 `reopen`（打回）的状态迁移与判定；`delivery_manifests` / `acceptance_tasks` 是这次判定的证据与审计记录，不进入任务列表。工作项上的验收人角色、当前负责人和状态迁移见 [工作项状态与角色](work-item-status-and-roles.md)。
 
 ### 8.2 独立验收的判据在 owner 级
 
