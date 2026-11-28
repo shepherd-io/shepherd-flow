@@ -1,9 +1,9 @@
 # 工作项状态与角色
 
 > 面向读者：内核贡献者、API 实现者、工作台客户端开发者
-> 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[可编辑工作流、完成模式与归档](workflow-definitions.md)
+> 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[Flow 版本、状态机与归档](workflow-definitions.md)
 
-> 状态：proposed（2026-11-28）。本文的八个状态是默认工作流的一个版本，不是全局固定枚举；需求、Bug、任务各自绑定工作流，具体定义与版本规则见 [可编辑工作流、完成模式与归档](workflow-definitions.md)。
+> 状态：proposed（2026-11-28）。本文的八个状态是默认 Flow 版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个 Flow 家族，任务状态属于同一个 Flow 版本，具体定义与版本规则见 [Flow 版本、状态机与归档](workflow-definitions.md)。
 
 状态是工作项唯一的分类。内核只提供基础状态、角色和迁移规则；「我的待办」「我的验收」这类视图由使用方按状态和角色自行组合，内核不再定义个人队列分类。
 
@@ -41,14 +41,14 @@
 
 ## 三、状态
 
-以下八个状态是 `story-default` 和 `bug-default` 两个独立工作流的初始种子。两份定义目前内容相同，但分别版本化、分别编辑；需求以后可以加「待评审」，Bug 可以加「待复现」，互不影响。
+以下八个状态是 `story-default` 和 `bug-default` 两个 Flow 家族的默认状态 schema。两份定义目前内容相同，但分别版本化、分别编辑；需求以后可以加「待评审」，Bug 可以加「待复现」，互不影响。
 
-### 3.0 状态来自工作流定义
+### 3.0 状态来自 Flow 版本
 
-- `issues.status` 存状态的 `state_key`，状态的中文名、顺序、颜色、责任角色都从 `workflow_states` 读取。
-- 允许的动作从 `workflow_transitions` 读取，不在代码里写 `if status == "resolved"`。
-- 当前负责人从 `workflow_states.responsibility_role` 派生，不按状态名硬编码。
-- 已创建的工作项固定在其 `workflow_version_id`；编辑工作流不会改变在途工作项的可用动作。
+- `issues.status` 存状态的 `state_key`，状态的中文名、顺序、颜色、责任角色都从 `flow_version_states` 读取。
+- 允许的动作从 `flow_version_transitions` 读取，不在代码里写 `if status == "resolved"`。
+- 当前负责人从 `flow_version_states.responsibility_role` 派生，不按状态名硬编码。
+- 已创建的工作项固定在其 `flow_version_id`；编辑 Flow 不会改变在途工作项的可用动作。
 
 - **`open` 待开始**：刚创建，还没有经办人。
   - 当前负责人：派发权归属人；没有指定时，是有分配能力的项目角色。
@@ -85,16 +85,16 @@
 
 ### 3.1 现有 `archived` 与归档
 
-`archived` 是历史兼容状态，不再作为新工作流的业务状态。目标模型把归档拆成生命周期标记：
+`archived` 是历史兼容状态，不再作为新 Flow 版本的状态。目标模型把归档拆成终态的时间标记：
 
-- `issues.archived_at`：进入终态时自动写；人工提前归档也写。
+- `issues.archived_at`：进入终态时自动写；人工提前收口也写。
 - `issues.archive_reason`、`archived_by`：记录谁、为什么。
-- `workflow_states.archive_on_enter`：该状态是否自动归档。
+- `flow_version_states.archive_on_enter`：该状态是否自动归档。
 - 默认列表过滤 `archived_at IS NULL`；需要历史时显式 `include_archived=true`。
 
-协作模式下，`done`（已验收）和 `closed`（拒绝确认）进入时自动归档；个人模式下，人类确认 `done` / `closed` 时自动归档。终态自动归档不再二次要求 archive token；人工提前归档仍走门禁。
+协作模式下，`done`（已验收）和 `closed`（拒绝确认）进入时自动归档；个人模式下，Issue owner（人类）确认 `done` / `closed` 时自动归档。终态自动归档不再二次要求 archive token；人工提前收口仍走门禁。
 
-迁移时保留现有 `status='archived'` 行，回填 `archived_at` 并标记 `legacy_archived`；不猜它是 `done` 还是 `closed`，由单独的数据清理决定。
+迁移时保留现有 `status='archived'` 行，回填 `archived_at` 并标记 `legacy_archived`；不直接猜它是 `done` 还是 `closed`。当前生产库 119 条归档中，49 条所有任务完成、65 条部分完成、5 条没有任务，必须按证据分批映射。
 
 ### 3.2 状态迁移
 
@@ -144,12 +144,12 @@
 - `{"kind": "role", "role": "maintainer"}`：没有人被指定，责任落在一个能力角色上。
 - `{"kind": "none"}`：终态，无人负责。
 
-派生规则（默认工作流；实际以 `workflow_states.responsibility_role` 为准）：
+派生规则（默认 Flow 版本；实际以 `flow_version_states.responsibility_role` 为准）：
 
 - `open` 且 `owner` 非空：`user`，role 为 `owner`。
 - `open` 且 `owner` 为空：`role`，角色为有分配能力的项目角色。
 - `assigned`、`in_progress`、`reopen`：`user`，role 为 `assignee`。
-- `resolved`、`refused`：`user`，role 为 `verifier`；个人模式下没有验收人时回落到人类确认人。
+- `resolved`、`refused`：`user`，role 为 `verifier`；个人模式下 `verifier` 投影为 `human_owner`，确认人固定为 Issue owner。
 - `done`、`closed`：`none`。
 - 历史 `archived`：`none`，标记 `legacy_archived`。
 
@@ -163,9 +163,9 @@
 
 提供：
 
-- `GET /v1/workflows?subject=issue&type=bug&project_id=...`：可用工作流列表。
-- `GET /v1/workflows/{workflowId}/versions/{version}`：状态、迁移、角色、完成策略。
-- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`workflow_id`、`workflow_version`、`archived_at`、`roles`、`current_responsible`、`available_actions`。
+- `GET /v1/flows?type=bug&project_id=...`：可用 Flow 家族列表。
+- `GET /v1/flows/{flowId}/versions/{version}`：阶段结构、Issue/Task 状态、迁移、角色、完成策略。
+- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`flow_id`、`flow_version`、`archived_at`、`roles`、`current_responsible`、`available_actions`。
 - `GET /v1/projects/{projectId}/issues`：支持 `status`、`assignee_uid`、`verifier_uid`、`include_archived` 过滤。
 - `GET /v1/issues/{issueId}/events`：状态和角色变更历史。
 
@@ -181,9 +181,9 @@
 
 ## 六、写接口
 
-写接口显式表达迁移，不用通用 `PATCH status`。动态工作流统一走迁移动作：
+写接口显式表达迁移，不用通用 `PATCH status`。动态 Flow 统一走迁移动作：
 
-- `POST /v1/issues/{issueId}/transitions/{actionKey}`：按当前工作流版本校验，body 带 `reason`、`evidence`、`verifier_uid`、`idempotency_key`。
+- `POST /v1/issues/{issueId}/transitions/{actionKey}`：按当前 Flow 版本校验，body 带 `reason`、`evidence`、`verifier_uid`、`idempotency_key`。
 - `POST /v1/issues/{issueId}/assignments`：分配或改派。
 - `POST /v1/issues/{issueId}/start`：经办人开始。
 - `POST /v1/issues/{issueId}/resolve`：提交解决，body 可带交付/自测证据和 `verifier_uid`。
@@ -212,7 +212,7 @@
 验收能力：
 
 - 协作模式：Issue 的 `verifier` 才能验收；必须通过独立性检查：`verifier.uid != assignee.uid`，且 `verifier.owner_uid != assignee.owner_uid`。
-- 个人模式：没有独立验收人；由人类确认 `resolved -> done` 或 `refused -> closed`。确认人建议为 Issue owner，没有 owner 时回落到项目 owner。
+- 个人模式：没有独立验收人；由 Issue owner（人类）确认 `resolved -> done` 或 `refused -> closed`。Issue owner 是智能体时直接拒绝 `human_owner_required`，不回落到项目 owner 或其他成员。
 - 智能体不能代替人类做个人模式确认；智能体只能推进到 `resolved` 或提交拒绝。
 - 项目 `maintainer` 有验收能力，但不能绕过独立性；自己是经办人时仍然拒绝。
 
@@ -223,11 +223,12 @@
 - `self_acceptance`：验收人与经办人同一责任主体。
 - `human_confirmation_required`：个人模式完成时没有人类确认。
 - `not_human`：个人模式确认人不是人类主体。
+- `human_owner_required`：个人模式完成时 Issue owner 不是人类，无法确认。
 - `not_assignee`：只有经办人能开始、提交解决或拒绝处理。
 - `not_verifier`：只有验收人能验收、确认拒绝或打回。
 - `reason_required`：关闭、拒绝、打回时缺少原因。
 - `already_terminal`：对 `done` 或 `closed` 做常规状态迁移。
-- `workflow_version_retired`：工作项绑定的工作流版本已停用。
+- `flow_version_retired`：工作项绑定的 Flow 版本已停用。
 - `task_acceptance_not_supported`：试图对 Task 做独立验收。
 
 ---
@@ -236,7 +237,8 @@
 
 ### 8.1 `issues` 增量列
 
-- `workflow_version_id TEXT NOT NULL DEFAULT ''`：创建时绑定的工作流版本。
+- `flow_version_id TEXT NOT NULL DEFAULT ''`：创建时绑定的唯一 Flow 版本，阶段结构与状态 schema 都在这一版里。
+- `completion_policy TEXT NOT NULL DEFAULT ''`：创建时解析出的有效完成策略，`independent` 或 `human_confirm`；不存 `project_default`。
 - `archived_at`：归档生命周期（复用现有列）；新增 `archive_reason TEXT NOT NULL DEFAULT ''`、`archived_by TEXT NOT NULL DEFAULT ''`。
 - `reporter_uid TEXT NOT NULL DEFAULT ''`
 - `creator_uid TEXT NOT NULL DEFAULT ''`
@@ -258,7 +260,7 @@
 `projects` 增量列：
 
 - `operating_mode TEXT NOT NULL DEFAULT 'solo'`：`solo` 个人模式 / `team` 协作模式。
-- 迁移时现有项目显式设为 `team` 或按产品决定统一设置；不要用成员数量自动推断。
+- 按你的决定，所有项目默认 `solo`，可逐项目显式改为 `team`；不用成员数量自动推断。现有项目迁移时也先统一为 `solo`，避免历史数据被误判为协作流程。
 
 ### 8.2 事件
 
@@ -288,7 +290,7 @@
 - 只加列、加事件表、加索引，不删除现有状态值。
 - `open` 且有 `assignee` 的历史行不自动改写；doctor 报告不一致，由数据清理决定。
 - 历史 `done` 不回填 `verifier_uid`；标记 `legacy_done`，不参与新验收校验，也不能走新的 `verify` 接口。
-- 历史 `archived` 保留，标记 `legacy_archived`。
+- 历史 `archived` 保留，标记 `legacy_archived`；有完整任务/交付证据的再映射 `done`，没有证据的留待人工分类，不静默算完成。
 - Task 的 `open` 且有 `assignee` 的历史行回填 `assigned`；历史 `done` 标记 `legacy_done`，不再由任务验收写入。
 - 历史角色只在信息明确时回填；不明确就留空。
 - 迁移幂等；`ensure_schema()` 与迁移器建同样结构；doctor 增加列和表检查。
@@ -297,8 +299,8 @@
 
 ## 九、验收标准
 
-- 需求与 Bug 各自绑定独立工作流；修改需求状态不影响 Bug。
-- 修改工作流不会改变已创建 Issue 的可用动作；新 Issue 才使用新版本。
+- 需求与 Bug 各自绑定独立 Flow 家族；修改需求 Flow 不影响 Bug。
+- 修改 Flow 不会改变已创建 Issue 的可用动作；新 Issue 才使用新版本。
 - 八个默认状态的迁移矩阵完整：允许的能走通，不允许的返回 `invalid_transition`。
 - `open` 未分配时当前负责人是派发权归属人；没有指定时是分配能力角色。
 - `assigned`、`in_progress`、`reopen` 的当前负责人是经办人。
@@ -318,10 +320,8 @@
 
 ## 十、待确认
 
-- **个人模式的确认人**：当前建议是 Issue owner；没有 owner 时回落到项目 owner。是否允许项目内任意人类成员确认，需要产品决定。
-- **个人模式是否保留 `resolved`**：当前建议保留，由人类从 `resolved -> done` 确认；如果希望直接 `in_progress -> done`，通过工作流增加迁移即可。
-- **`done` 与 `closed` 的边界**：本文按「验收通过 = done；拒绝确认 = closed」实现；如果已验收项也需要关闭动作，需要再定义 `done -> closed` 的业务含义，不能直接复用拒绝关闭。
-- **重复/无效工作项**：本文要求先分配、再由经办人 `refused`、确认人 `closed`，不提供 `open -> closed` 快捷路径；如果产品需要「未分配直接判无效」，应新增独立状态或显式的 `cancel` 动作，不能复用拒绝关闭。
-- **`done -> reopen`**：本文不提供常规路径；如果实际需要回归重开，需要定义是新工作项还是特批重开。
-- **任务 `done`**：当前建议新流程只用四态，历史 `done` 兼容；如果产品需要「已收口」显示，保留系统态 `done`，但不做任务验收。
-- **默认 operating_mode**：现有项目按 `team` 迁移，新建个人项目默认 `solo`；还是全部默认 `solo` 再显式升级？需要产品决定。
+- **历史 `archived` 映射**：当前生产库 119 条，49 条任务全完成、65 条部分完成、5 条无任务。是先只读 `legacy_archived` 等人工分类，还是按任务完成度批量映射？本文建议前者，至少不把部分完成算成 `done`。
+- **未完成工作项的人工收口**：`done` 即归档后，未完成项不能靠“归档”伪装完成。是新增 `cancelled` 状态，还是只做可见性归档、不改状态？
+- **`done -> reopen`**：本文不提供常规路径；回归应新建工作项并引用原单。如果实际需要特批重开，要定义审计和权限。
+- **Task 历史 `done` 的展示**：读模型显示“已收口”还是“已解决”？新流程不再写任务级 `done`。
+- **`team` 的 `human_confirm` 例外**：当前设计完全不允许；如果确需例外，必须单独审批并记录，不能只改配置。
