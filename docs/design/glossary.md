@@ -43,8 +43,10 @@ Project（项目）
 - **Assignee（经办人）** —— 当前执行责任人；同一时刻只有一个，为空表示未分配
 - **Verifier（验收人）** —— 协作模式下的最终验收责任人；必须独立于经办人。个人模式没有独立验收人，由人类确认完成
 - **Current responsible（当前负责人）** —— 由状态与角色派生的只读投影，不是第六种角色
-- **Workflow definition（工作流定义）** —— 一组状态、迁移、角色与完成策略的版本化定义；需求、Bug、任务各自绑定，不再共用全局状态枚举
-- **Workflow version（工作流版本）** —— 已发布、不可变的工作流快照；Issue 创建时固定版本，编辑只影响新 Issue
+- **Lifecycle definition（生命周期定义）** —— 一组状态、迁移、角色与完成策略的版本化定义；需求、Bug 各自绑定，不再共用全局状态枚举
+- **Lifecycle version（生命周期版本）** —— 已发布、不可变的状态机快照；Issue 创建时固定版本，编辑只影响新 Issue
+- **Execution Flow（执行 Flow）** —— 「一件事怎么做」的可复用方法，包含步骤、检查点、工具与拆解建议；可以绑定在 Issue、Phase 或 Task 上，不定义 Issue 状态
+- **Flow binding（Flow 绑定）** —— 把某个 Flow 版本绑定到 issue / phase / task 作用域，独立固定版本
 - **Operating mode（运行模式）** —— `solo` 个人模式 / `team` 协作模式；决定完成守则由人类确认还是独立验收人执行
 - **Archive（归档）** —— 生命周期标记 `archived_at`，不是业务状态；`done` / `closed` 进入终态时自动写，人工提前归档也可写
 - **Delivery（交付）** —— 一次不可变的交付快照（artifacts / env / commands + 摘要）
@@ -52,9 +54,9 @@ Project（项目）
 - **Claim / Lease / Fence（领取 / 租约 / 栅栏）** —— 执行权与防并发
 - **Gate（门禁）** —— 发布前的阻断检查
 
-### 工作项状态（默认工作流种子）
+### 工作项状态（默认生命周期种子）
 
-> 当前实现只写 `open` / `in_progress` / `done` / `archived`；其余为目标值，落地前不改对外契约。需求与 Bug 各自绑定独立工作流，下面只是两份初始种子当前相同的内容，不是全局枚举。
+> 当前实现只写 `open` / `in_progress` / `done` / `archived`；其余为目标值，落地前不改对外契约。需求与 Bug 各自绑定独立生命周期，下面只是两份初始种子当前相同的内容，不是全局枚举。
 
 - `open` —— 待开始，还没有经办人
 - `assigned` —— 已分配，有经办人但尚未开始

@@ -34,9 +34,17 @@
 
 ---
 
-## 2026-11-28: 状态机并入 Flow 版本，取消独立 Workflow 聚合
+## 2026-11-28: 生命周期与执行 Flow 分离
 
 - **Status**：proposed（待评审）
+- **Context**：现有 Flow 技能记录的是「一件事怎么做」——步骤、检查点、工具、拆解建议。它不是工作项生命周期。此前把状态机并入 Flow 版本，虽然解决了独立 Workflow 聚合的问题，但仍然把「怎么做」和「在哪、谁负责、何时完成」绑在一起：Flow 一改，状态语义就可能跟着漂；状态机一改，又要重发 Flow。备选：① Flow 包含生命周期；② 生命周期包含 Flow 步骤；③ 生命周期与执行 Flow 分离，Flow 只负责步骤/检查点/拆解，生命周期只负责状态/角色/验收。① 会让方法演化冲击状态契约，② 会让状态机承担执行细节，③ 才能让两者独立成长、在绑定点组合。
+- **Decision**：`lifecycle_*` 独立建模，负责 story/bug 的状态、迁移、角色、完成策略和归档；`flow_*` 只负责执行步骤、检查点、工具与拆解建议，不包含 Issue 状态 schema。Issue 固定一个 `lifecycle_version_id`；Flow 通过 `flow_bindings` 绑定到 issue/phase/task 作用域，每个绑定独立固定 `flow_version_id`。一个 Issue 可以有一个顶层 Flow 和多个子 Flow。Flow 的 `step_kind=phase/task/checkpoint/activity` 决定生成结构或门禁；步骤完成不等于状态完成。验收只由生命周期迁移完成，Flow 只提供证据。现有 15 个 Flow 全部注册为执行 Flow，不新增 15 套生命周期；`ops-check` 是 business line，`flow-selector` 是选择器。
+- **Consequences**：API 分成 Flow、Lifecycle、Flow binding、状态迁移四类；Flow 和 Lifecycle 各自版本化、各自成长，不再争夺同一个版本时钟；现有 `issue_flow_bindings` 扩为 `flow_bindings`，旧行回填 `scope_kind=issue`；31 条空版本绑定标 `legacy`，108 条无绑定 Issue 标 `unbound`；Task 保持四态；归档仍在生命周期终态完成。
+- **相关**：[design/workflow-definitions.md](design/workflow-definitions.md)、[design/work-item-status-and-roles.md](design/work-item-status-and-roles.md)、[design/flow-engine.md](design/flow-engine.md)、[design/api-and-state-integrity.md](design/api-and-state-integrity.md)
+
+## 2026-11-28: 状态机并入 Flow 版本，取消独立 Workflow 聚合
+
+- **Status**：superseded by「生命周期与执行 Flow 分离」（两者独立建模）
 - **Context**：内核既支持个人使用，也支持牧笛团队协作。个人模式没有独立验收人，完成需要人类确认；协作模式有独立验收人。需求与 Bug 目前状态相同，但它们是两个流程，后续会分别调整；状态若写死成全局枚举，流程编辑就会变成改代码。最初的方案是另建 `workflow_defs` / `workflow_versions`，但第一性原理分析发现这会与「可成长的 Flow」形成两个过程定义、两个版本时钟、两个发布入口和两个成长回路：`issue_flow_bindings` 已固定阶段模板版本，再加 `workflow_version_id` 会让同一个 Issue 可能按两套版本各走各的。备选：① 继续共用一套全局状态；② 独立 Workflow 聚合；③ 状态机作为 Flow 版本的一个面，随 Flow 版本原子发布。① 无法分化，② 会制造版本漂移，③ 才能同时满足分化、编辑、审计和单一成长闭环。
 - **Decision**：把状态机并入 Flow 版本。`flow_defs` 表示流程家族（story/bug 两个 Issue 家族，另有 procedure 一类非 Issue Flow；`flow-selector` 只是选择器，不进入 Flow），`flow_versions` 同时包含阶段/任务结构、Issue/Task 状态 schema、迁移、守卫和完成策略；`flow_version_states` / `flow_version_transitions` 是版本子表，不是独立聚合。Issue 只固定一个 `flow_version_id`，Task 继承该版本，不再有独立的任务工作流版本。现有 15 个 Flow 分为 9 个 Issue Flow、5 个 Procedure Flow、1 个 Meta 选择器；`ops-check` 是 business line 装配，不是 Flow 家族。只有 story/bug 两族 Issue 状态 schema，Procedure Flow 不拥有 Issue 状态。创建 Issue 时把 `completion_policy` 解析为 `independent` 或 `human_confirm` 并快照到 Issue；项目 `operating_mode` 默认 `solo`，可改 `team`，但不动态改变在途 Issue。`done` / `closed` 进入终态即归档，取消独立 `archived` 业务状态；历史 `archived` 先标 `legacy_archived`，按证据映射，不静默算 `done`。
 - **Consequences**：`Issue.status` 不再是全局枚举，API 需返回 Flow 版本元数据与 `available_actions`；当前负责人、迁移权限、完成守则由 Flow 版本数据驱动；Flow 编辑必须版本化，在途工作项不静默漂移；状态 schema 与阶段模板一起校验、一起算 digest；归档门禁从 status 触发器迁移到终态/人工收口两条路径；任务级验收写入需停止，改由 Issue 验收统一收口；跨版本指标必须按语义类别和 transition key 统计。
@@ -44,7 +52,7 @@
 
 ## 2026-11-28: 工作项角色与验收状态 —— 验收不是独立 Task
 
-- **Status**：superseded by「状态机并入 Flow 版本，取消独立 Workflow 聚合」（状态集与归档部分）
+- **Status**：superseded by「生命周期与执行 Flow 分离」（状态集与归档部分）
 - **Context**：把「待验收」实现成一条 acceptance task，会让同一个工作项在执行队列和验收队列各出现一次，验收任务本身还要被领取、分配、完成，形成第二套状态机。工作项上又缺少报告人、创建人、分配人、验收人，无法回答「现在谁负责」。备选：① 继续用 acceptance task 作为队列来源；② 只在项目角色上判断验收，不引入工作项角色；③ 工作项只加一个 `assignee`，验收人复用 `owner`。三者都无法同时表达「创建与报告可不同人」「开发不能自验」「未分配时负责人是分配能力角色」。
 - **Decision**：工作项统一使用 `open`、`assigned`、`in_progress`、`resolved`、`done`、`reopen`、`refused`、`closed` 八个业务状态；工作项增加报告人、创建人、分配人、经办人、验收人五类角色，角色变更写追加事件；当前负责人由状态与角色派生，不落独立表；验收是 `resolved -> done` 的状态迁移，不是独立 Task；Task 只保留经办人，不单独验收；Issue 经办人是总负责人；最终验收必须通过 uid 与 owner 级独立性检查。
 - **Consequences**：内核不再定义个人队列分类，使用方按状态和角色自行组合；历史 `done` 标记为 `legacy_done`，不强制回填验收人；历史 `archived` 保留为系统归档态；新增角色列与事件表，命令服务需在同一事务维护 `assignee` 投影；`acceptance_tasks` 保留为交付证据/审计，直到证据模型完全迁移。

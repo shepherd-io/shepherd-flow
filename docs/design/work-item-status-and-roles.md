@@ -1,9 +1,9 @@
 # 工作项状态与角色
 
 > 面向读者：内核贡献者、API 实现者、工作台客户端开发者
-> 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[Flow 版本、状态机与归档](workflow-definitions.md)
+> 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[生命周期与执行 Flow](workflow-definitions.md)
 
-> 状态：proposed（2026-11-28）。本文的八个状态是默认 Flow 版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个 Flow 家族，任务状态属于同一个 Flow 版本，具体定义与版本规则见 [Flow 版本、状态机与归档](workflow-definitions.md)。
+> 状态：proposed（2026-11-28）。本文的八个状态是默认生命周期版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个生命周期家族，任务状态属于 Task 生命周期，具体定义与版本规则见 [生命周期与执行 Flow](workflow-definitions.md)。
 
 状态是工作项唯一的分类。内核只提供基础状态、角色和迁移规则；「我的待办」「我的验收」这类视图由使用方按状态和角色自行组合，内核不再定义个人队列分类。
 
@@ -41,14 +41,14 @@
 
 ## 三、状态
 
-以下八个状态是 `story-default` 和 `bug-default` 两个 Flow 家族的默认状态 schema。两份定义目前内容相同，但分别版本化、分别编辑；需求以后可以加「待评审」，Bug 可以加「待复现」，互不影响。
+以下八个状态是 `story-default` 和 `bug-default` 两个生命周期家族的默认状态 schema。两份定义目前内容相同，但分别版本化、分别编辑；需求以后可以加「待评审」，Bug 可以加「待复现」，互不影响。
 
-### 3.0 状态来自 Flow 版本
+### 3.0 状态来自生命周期版本
 
-- `issues.status` 存状态的 `state_key`，状态的中文名、顺序、颜色、责任角色都从 `flow_version_states` 读取。
-- 允许的动作从 `flow_version_transitions` 读取，不在代码里写 `if status == "resolved"`。
-- 当前负责人从 `flow_version_states.responsibility_role` 派生，不按状态名硬编码。
-- 已创建的工作项固定在其 `flow_version_id`；编辑 Flow 不会改变在途工作项的可用动作。
+- `issues.status` 存状态的 `state_key`，状态的中文名、顺序、颜色、责任角色都从 `lifecycle_states` 读取。
+- 允许的动作从 `lifecycle_transitions` 读取，不在代码里写 `if status == "resolved"`。
+- 当前负责人从 `lifecycle_states.responsibility_role` 派生，不按状态名硬编码。
+- 已创建的工作项固定在其 `lifecycle_version_id`；编辑生命周期不会改变在途工作项的可用动作。
 
 - **`open` 待开始**：刚创建，还没有经办人。
   - 当前负责人：派发权归属人；没有指定时，是有分配能力的项目角色。
@@ -85,11 +85,11 @@
 
 ### 3.1 现有 `archived` 与归档
 
-`archived` 是历史兼容状态，不再作为新 Flow 版本的状态。目标模型把归档拆成终态的时间标记：
+`archived` 是历史兼容状态，不再作为新生命周期版本的状态。目标模型把归档拆成终态的时间标记：
 
 - `issues.archived_at`：进入终态时自动写；人工提前收口也写。
 - `issues.archive_reason`、`archived_by`：记录谁、为什么。
-- `flow_version_states.archive_on_enter`：该状态是否自动归档。
+- `lifecycle_states.archive_on_enter`：该状态是否自动归档。
 - 默认列表过滤 `archived_at IS NULL`；需要历史时显式 `include_archived=true`。
 
 协作模式下，`done`（已验收）和 `closed`（拒绝确认）进入时自动归档；个人模式下，Issue owner（人类）确认 `done` / `closed` 时自动归档。终态自动归档不再二次要求 archive token；人工提前收口仍走门禁。
@@ -144,7 +144,7 @@
 - `{"kind": "role", "role": "maintainer"}`：没有人被指定，责任落在一个能力角色上。
 - `{"kind": "none"}`：终态，无人负责。
 
-派生规则（默认 Flow 版本；实际以 `flow_version_states.responsibility_role` 为准）：
+派生规则（默认生命周期版本；实际以 `lifecycle_states.responsibility_role` 为准）：
 
 - `open` 且 `owner` 非空：`user`，role 为 `owner`。
 - `open` 且 `owner` 为空：`role`，角色为有分配能力的项目角色。
@@ -163,9 +163,9 @@
 
 提供：
 
-- `GET /v1/flows?type=bug&project_id=...`：可用 Flow 家族列表。
-- `GET /v1/flows/{flowId}/versions/{version}`：阶段结构、Issue/Task 状态、迁移、角色、完成策略。
-- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`flow_id`、`flow_version`、`archived_at`、`roles`、`current_responsible`、`available_actions`。
+- `GET /v1/lifecycles?type=bug&project_id=...`：可用生命周期家族列表。
+- `GET /v1/lifecycles/{lifecycleId}/versions/{version}`：状态、迁移、角色、完成策略。
+- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`lifecycle_version`、`flow_bindings`、`archived_at`、`roles`、`current_responsible`、`available_actions`。
 - `GET /v1/projects/{projectId}/issues`：支持 `status`、`assignee_uid`、`verifier_uid`、`include_archived` 过滤。
 - `GET /v1/issues/{issueId}/events`：状态和角色变更历史。
 
@@ -181,9 +181,9 @@
 
 ## 六、写接口
 
-写接口显式表达迁移，不用通用 `PATCH status`。动态 Flow 统一走迁移动作：
+写接口显式表达迁移，不用通用 `PATCH status`。动态生命周期统一走迁移动作：
 
-- `POST /v1/issues/{issueId}/transitions/{actionKey}`：按当前 Flow 版本校验，body 带 `reason`、`evidence`、`verifier_uid`、`idempotency_key`。
+- `POST /v1/issues/{issueId}/transitions/{actionKey}`：按当前生命周期版本校验，body 带 `reason`、`evidence`、`verifier_uid`、`idempotency_key`。
 - `POST /v1/issues/{issueId}/assignments`：分配或改派。
 - `POST /v1/issues/{issueId}/start`：经办人开始。
 - `POST /v1/issues/{issueId}/resolve`：提交解决，body 可带交付/自测证据和 `verifier_uid`。
@@ -228,7 +228,7 @@
 - `not_verifier`：只有验收人能验收、确认拒绝或打回。
 - `reason_required`：关闭、拒绝、打回时缺少原因。
 - `already_terminal`：对 `done` 或 `closed` 做常规状态迁移。
-- `flow_version_retired`：工作项绑定的 Flow 版本已停用。
+- `lifecycle_version_retired`：工作项绑定的生命周期版本已停用。
 - `task_acceptance_not_supported`：试图对 Task 做独立验收。
 
 ---
@@ -237,8 +237,9 @@
 
 ### 8.1 `issues` 增量列
 
-- `flow_version_id TEXT NOT NULL DEFAULT ''`：创建时绑定的唯一 Flow 版本，阶段结构与状态 schema 都在这一版里。
+- `lifecycle_version_id TEXT NOT NULL DEFAULT ''`：创建时绑定的生命周期版本；状态、角色和完成策略都在这一版里。
 - `completion_policy TEXT NOT NULL DEFAULT ''`：创建时解析出的有效完成策略，`independent` 或 `human_confirm`；不存 `project_default`。
+- Flow 绑定不放在 `issues` 行上；它通过 `flow_bindings` 按 issue/phase/task 作用域绑定，独立固定版本。
 - `archived_at`：归档生命周期（复用现有列）；新增 `archive_reason TEXT NOT NULL DEFAULT ''`、`archived_by TEXT NOT NULL DEFAULT ''`。
 - `reporter_uid TEXT NOT NULL DEFAULT ''`
 - `creator_uid TEXT NOT NULL DEFAULT ''`
@@ -299,8 +300,9 @@
 
 ## 九、验收标准
 
-- 需求与 Bug 各自绑定独立 Flow 家族；修改需求 Flow 不影响 Bug。
-- 修改 Flow 不会改变已创建 Issue 的可用动作；新 Issue 才使用新版本。
+- 需求与 Bug 各自绑定独立生命周期家族；修改需求生命周期不影响 Bug。
+- 修改生命周期不会改变已创建 Issue 的可用动作；新 Issue 才使用新版本。
+- Flow 绑定按 issue/phase/task 作用域独立固定版本；修改 Flow 不影响在途 Issue 的状态迁移。
 - 八个默认状态的迁移矩阵完整：允许的能走通，不允许的返回 `invalid_transition`。
 - `open` 未分配时当前负责人是派发权归属人；没有指定时是分配能力角色。
 - `assigned`、`in_progress`、`reopen` 的当前负责人是经办人。
