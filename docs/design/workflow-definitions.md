@@ -80,12 +80,16 @@ Flow 模板有检查点、阶段完成条件、任务依赖。独立 Workflow �
 ### 4.1 聚合根
 
 - `flow_defs`：流程家族身份。
-  - `flow_id`、`flow_key`、`name`、`scope`（system/project）、`project_id`、`issue_type`（story/bug/any）。
+  - `flow_id`、`flow_key`、`name`、`scope`（system/project）、`project_id`。
+  - `flow_kind`：`issue`（拥有 Issue 生命周期）、`procedure`（挂在 Task/Phase 内的执行步骤，不拥有 Issue 状态）。
+  - `issue_type`：`story`、`bug` 或空；只有 `flow_kind=issue` 时有值。
+  - `state_schema_family`：`story_default`、`bug_default` 或空；表示这个 Issue Flow 用哪一族默认状态 schema。
 - `flow_versions`：不可变发布版本，也是唯一发布单位。
   - `flow_version_id`、`flow_id`、`version`、`state`（draft/active/retired）、`digest`。
-  - `phase_template_json`：阶段/任务结构。
-  - `issue_state_schema_json`、`task_state_schema_json`：两份状态 schema。
-  - `completion_policy`：`project_default`、`independent`、`human_confirm`。
+  - `phase_template_json`：阶段/任务结构；所有 Flow 都有。
+  - `issue_state_schema_json`：只有 `flow_kind=issue` 有；`procedure` 为空。
+  - `task_state_schema_json`：Issue Flow 和需要持久化执行状态的 Procedure Flow 可以有；内容仍属于同一个版本。
+  - `completion_policy`：只有 Issue Flow 有；`project_default`、`independent`、`human_confirm`。
   - `published_by`、`published_at_ms`。
 - `flow_version_states`：某个 Flow 版本里的状态，按 `subject_kind` 区分 issue/task。
   - `flow_version_id`、`subject_kind`、`state_key`、`display_name`。
@@ -124,6 +128,66 @@ Flow 模板有检查点、阶段完成条件、任务依赖。独立 Workflow �
 - 修改 story 流程不影响 bug 流程；两者共享的是底层引擎，不是同一份定义。
 
 这解决“两个流程、目前长得一样”的问题：它们现在是两个 Flow 家族，未来可以分别长。
+
+### 5.1 现有 Flow 先分三类
+
+现有 `src/shepherd/skills/*/SKILL.md` 里有 15 个声明了 `process_contract.generates_flow` 的 Flow。它们不是同一种东西，不能全部塞进 Issue 状态机：
+
+- **Issue Flow**：有阶段/任务结构，会创建或绑定 Issue，拥有 Issue 生命周期。
+- **Procedure Flow**：挂在 Task/Phase 内的执行步骤，有自己的检查点，但不拥有 Issue 状态，不单独建 Issue。
+- **Meta 选择器**：选择或编排 Flow 的流程，本身不产生业务 Issue；`flow-selector` 是选择器，不是 Flow 家族。
+- **Business Line**：`ops-check.yaml` 这类装配，不是 Flow；它引用 `ops-flow` 骨架加环境清单。
+
+判断信号：`process_contract.auto_story` 为 true 的基本是 Issue Flow；为 false 的多数是 Procedure 或工具型 Flow。`architecture-review-flow` 是例外：不自动建 Issue，但会出现在裸 Story 的 Flow 选择器里，属于可手动绑定的分析型 Issue Flow。
+
+### 5.2 逐个对照
+
+**Issue Flow，9 个：**
+
+- `coding-flow`：Story Flow，五阶段（对齐、规划、分解、实现、交接）；使用 `story_default` 状态族。当前生产绑定 10 条，是主开发流程。
+- `bug-fix-flow`：Bug Flow，四阶段（复现、根因、修复、回归）；使用 `bug_default` 状态族，初始与 story 相同，后续可独立加「待复现」等状态。当前只有 1 条绑定，而且挂的是 Story，迁移时要改成 Bug 类型。
+- `ops-flow`：Story Flow，三阶段（准备、执行、汇报）；`story_default`。当前 11 条绑定，是使用最多的流程。
+- `test-flow`：Story Flow，四阶段（对齐、用例、执行、报告）；`story_default`。当前 8 条绑定。
+- `prototype-flow`：Story Flow，三阶段（脚手架、运行、决策）；`story_default`。当前无绑定。
+- `create-agent-flow`：Story Flow，六阶段（身份、Profile、soul、飞书、注册、上线）；`story_default`。当前 1 条绑定。
+- `migrate-agent-flow`：Story Flow，五阶段（盘点、迁移、调度、切换、验证）；`story_default`。当前无绑定。
+- `create-flow`：Meta 工作的 Issue Flow，六阶段（确认、生成、填充、校验、注册、交付）；`story_default`。它是“创建 Flow 的 Issue”，不是运行时业务 Flow。
+- `architecture-review-flow`：分析型 Issue Flow，三阶段（扫描、深挖、报告）；`story_default`。不自动建 Issue，但可手动绑定。
+
+**Procedure Flow，5 个：**
+
+- `code-review-flow`：四步审查（设计一致性、接口契约、测试覆盖、合规），挂在 coding-flow 的审查阶段。
+- `create-feishu-doc-flow`：五步文档创建（确认、预处理、创建、权限、汇报）。
+- `memory-confirm-flow`：四步记忆确认（查找、确认、晋升、告知）。
+- `shared-memory-read-flow`：三步共享记忆读取（查询、空结果、汇报）。
+- `shared-memory-write-flow`：五步共享记忆写入（范围、提取、写入、验证、记录）。
+
+这 5 个只产生执行步骤和证据，不拥有 Issue 状态；它们可以用 Task 四态或 procedure run 记录，但不能各自定义一套 Issue 生命周期。
+
+**Meta 选择器，1 个：**
+
+- `flow-selector`：只有一步“分析任务 → 绑定 Flow”。它是选择策略/命令，不是 Flow 家族；不应进入 `flow_defs`，也不应有 Issue 状态 schema。
+
+**Business Line，1 个：**
+
+- `ops-check`：`business_line` 装配，`skeleton: ops-flow`，按 linux/windows 注入不同 checklist。它不是新 Flow，只是 `ops-flow` 的业务线绑定和环境清单。
+
+### 5.3 对照后的结论
+
+- 现有 15 个 Flow 不是 15 套状态机。只有 9 个 Issue Flow，且它们共用两族 Issue 状态：`story_default` 和 `bug_default`。
+- 5 个 Procedure Flow 不拥有 Issue 状态；不要为了“统一”给它们各建一套状态机。
+- `flow-selector` 不是 Flow；`ops-check` 不是 Flow。把它们强行放进 `flow_defs` 会让分类失真。
+- 真正需要独立状态 schema 的只有 story 和 bug 两族；其余差异主要是阶段模板、检查点和工具，不是生命周期。
+- 现有 `issue_flow_bindings` 已经固定了 `flow_version` / `flow_digest`，但生产库 31 条绑定全部是空版本/空摘要的 legacy 行，108 条 Issue 根本没有 flow。新模型不能假设历史绑定有版本，必须保留 `legacy`/`unbound` 两种读法。
+
+### 5.4 与现有版本快照的关系
+
+现有引擎已经在 `issue_flow_bindings` 行上固定 `flow_version` / `flow_digest`；`flow-engine.md` 明确说“不为版本另建表”。新设计不要重复造第二个版本指针：
+
+- 第一版优先**扩展现有快照**：在 `process_contract` 增加 `state_schema`（Issue/Task 状态与迁移），解析后把 `state_schema_json` / `state_schema_digest` 与现有 `flow_version` / `flow_digest` 一起写入绑定行。
+- `issues.flow_version_id` 只有在引入数据库版 Flow 编辑器时才需要；如果保留 SKILL.md 作为唯一权威源，就不要同时维护 `flow_versions` 表和绑定行两套版本。
+- 如果确实要做可视化编辑，`flow_versions` 可以作为“发布注册表”，但绑定只保留一个权威指针，另一个只做审计快照；不能两个都可写。
+- `flow_kind=procedure` 的 Flow 不写 Issue 状态 schema；它只需要步骤、检查点和可选的 procedure run 记录。
 
 ---
 
@@ -299,6 +363,8 @@ Task 没有 `verifier`，没有 `accept` 动作，也没有任务级验收结论
 
 - 一个 Issue 只有一个 `flow_version_id`；不存在第二个 workflow 版本指针。
 - Flow 版本同时包含阶段结构和 Issue/Task 状态 schema，发布时一次算 digest。
+- 现有 15 个 Flow 全部归类：9 个 Issue Flow、5 个 Procedure Flow、1 个 Meta 选择器；只有 story/bug 两族 Issue 状态 schema。
+- `flow-selector` 不进入 `flow_defs`；`ops-check` 作为 business line 装配，不新增 Flow 家族。
 - 修改 Flow 不影响已绑定 Issue 的可用动作；新 Issue 才使用新版本。
 - story/bug 是两个 Flow 家族，可分别编辑；互不影响。
 - 个人模式由 Issue owner（人类）确认 `done`；智能体不能代确认。
