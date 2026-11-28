@@ -468,7 +468,7 @@ _ISSUE_ID_COLUMN_TABLES = (
     "gate_tokens", "avatar_incarnations", "avatar_queue", "avatar_handoff",
     "avatar_wake_tree", "avatar_wake_refusals",
     "issue_approvals", "issue_phase_approvals", "issue_flow_bindings",
-    "issue_triggers", "issue_owner_log", "legacy_story_project_bindings",
+    "issue_triggers", "issue_owner_log",
 )
 
 
@@ -643,9 +643,9 @@ def ensure_schema() -> None:
         --    Story ↔ Project **可选**绑定（0 或 1 个）—— 刻意不强制（P0：强制是负担不是帮助）。
         --
         -- 🔴 三条不变式**落在结构上**（不靠调用方自觉）:
-        --   ① 一个 Story 最多**一条有效绑定** ⇒ 部分唯一索引 idx_spb_story_active
-        --      （``WHERE unbound_at IS NULL``）—— 绑第二个项目由**数据库**拒绝
-        --   ② **解绑 ≠ 删历史** ⇒ 解绑只写 unbound_at / unbound_by，行永久保留（可审计）
+        --   ① 一个 Story 最多**一个项目** ⇒ 归属就是单值列 issues.project_id
+        --      （旧绑定表 legacy_story_project_bindings 已退役，不再建表）
+        --   ② **已编号 ⇒ 归属不可换** ⇒ 触发器 trg_issue_project_immutable（编号前缀含项目 KEY）
         --   ③ 一个项目至多**一条 primary** ⇒ 部分唯一索引 idx_pp_primary（§十「唯一默认」）
         --
         -- ⚠️ 与 issue_flow_bindings / avatar_incarnations 同款：**只在本函数幂等自愈**，
@@ -686,23 +686,8 @@ def ensure_schema() -> None:
             WHERE role = 'primary';
 
         -- idx_issue_key 同理：等 issue_key 补列后再建（034 块）
-        CREATE TABLE IF NOT EXISTS legacy_story_project_bindings (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            issue_id    TEXT NOT NULL,
-            project_id  TEXT NOT NULL,
-            bound_by    TEXT NOT NULL DEFAULT '',
-            reason      TEXT NOT NULL DEFAULT '',
-            source      TEXT NOT NULL DEFAULT '',
-            created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-            unbound_at  TEXT,                               -- NULL = 有效绑定（解绑只写这列，不删行）
-            unbound_by  TEXT NOT NULL DEFAULT '',           -- 谁解的绑（与 issue_phase_approvals.decided_by 同款）
-            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE,
-            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE RESTRICT
-        );
-        CREATE INDEX IF NOT EXISTS idx_spb_story ON legacy_story_project_bindings(issue_id, id);
-        -- ① 一个 Story 最多一条**有效**绑定：部分唯一索引 ⇒ 数据层拒绝，不靠调用方自觉
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_spb_story_active
-            ON legacy_story_project_bindings(issue_id) WHERE unbound_at IS NULL;
+        -- ⚠️ 旧绑定表 legacy_story_project_bindings 已退役：新库不再建表。
+        --    唯一真相是 issues.project_id；存量库的历史行由运维备份导出后 DROP。
 
         CREATE TABLE IF NOT EXISTS issue_triggers (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -936,6 +921,9 @@ def _ensure_issue_project_truth(conn: sqlite3.Connection) -> None:
 
     幂等靠 ``schema_flags`` 标记，只跑一次；失败不写标记，下次重跑。
     旧库回填顺序：① 有效绑定 ② 编号前缀反查项目。两步都不猜，查不到就留空。
+
+    ⚠️ 旧绑定表已退役（新库不再建）：该表不在时第 ① 步安全跳过 —— 新库靠
+    ``project_id`` 列本身就是真相，回填无事可做。
     """
     conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_flags ("
@@ -1549,7 +1537,8 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
     # ensure_schema 被每次读调用，无条件 UPDATE 等于让只读路径每次抢写锁）。
     # 023 的触发器只保证**此后**的绑定同步 project_id；存量绑定行的投影得补一次，
     # 否则 api 的 stories 列表读出来是空串 —— 真相（绑定表）明明在。
-    if "issues.project_id" in added:
+    # ⚠️ 旧绑定表已退役：表不存在（新库 / 已 DROP 的库）时安全跳过，不报 no such table。
+    if "issues.project_id" in added and _table_columns(conn, "legacy_story_project_bindings"):
         conn.execute(
             "UPDATE issues SET project_id = COALESCE(("
             "  SELECT b.project_id FROM legacy_story_project_bindings b"
@@ -2712,7 +2701,7 @@ def delete_issue(story_id: str) -> bool:
         if has_soft:
             from shepherd.flow import gate as _gate
 
-            # 项目归属按**唯一真相**（legacy_story_project_bindings，经 gate 的同一口径）
+            # 项目归属按**唯一真相**（issues.project_id，经 gate 的同一口径）
             project_id = _gate.story_project_id(sid, conn=conn)
             gated = _gate.policy_enabled(project_id, conn=conn)
         if gated:

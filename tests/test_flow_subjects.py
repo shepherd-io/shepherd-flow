@@ -49,7 +49,8 @@ def _story_task(conn, *, assignee: str = "", with_binding: bool = True) -> str:
         " source_ref, created_by_incarnation, owner, reply_channel, flow, flow_status,"
         " created_at, updated_at, revision, project_id) "
         "VALUES ('story-1', 't', 'open', '', 'agent-a', '', '', '', 'agent-a', 'none',"
-        " '', '', datetime('now'), datetime('now'), 0, '')"
+        " '', '', datetime('now'), datetime('now'), 0, ?)",
+        (PRJ if with_binding else "",),
     )
     conn.execute(
         "INSERT INTO flow_phases (id, issue_id, title, sequence, status) "
@@ -60,12 +61,6 @@ def _story_task(conn, *, assignee: str = "", with_binding: bool = True) -> str:
         " revision) VALUES ('task-1', 'ph-1', 'story-1', 'T', 1, 'open', ?, 0)",
         (assignee,),
     )
-    if with_binding:
-        conn.execute(
-            "INSERT INTO legacy_story_project_bindings (issue_id, project_id, bound_by, reason,"
-            " source, created_at) VALUES ('story-1', ?, 'tester', '', 'test', datetime('now'))",
-            (PRJ,),
-        )
     conn.commit()
     return "task-1"
 

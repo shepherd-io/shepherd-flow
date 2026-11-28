@@ -35,7 +35,7 @@ Project（项目）
   - 不等同于 Jira 的 Task 类型（那是 backlog 项）
 - **Phase（阶段）** —— 任务的排序与分组，**不是状态**
 - **Project（项目）** —— 授权与可见性边界。`issues.project_id` 是**唯一真相**，
-  不需要额外的绑定表（`legacy_story_project_bindings` 只读历史）；已编号的 Issue **不能换项目**（编号前缀含项目 KEY）
+  没有额外的绑定表（旧 `legacy_story_project_bindings` 已退役删除）；已编号的 Issue **不能换项目**（编号前缀含项目 KEY）
 - **Owner（所有者）** —— 派发权与验收独立性判据；**不等于 Assignee**
 - **Delivery（交付）** —— 一次不可变的交付快照（artifacts / env / commands + 摘要）
 - **Acceptance（验收）** —— 对某一个 Delivery 的一次判定（pass / reject / undecidable）
@@ -65,20 +65,20 @@ Project（项目）
 
 - `issues` —— 工作项（原 `flow_stories`）
 - `issue_flow_bindings` / `issue_triggers` / `issue_owner_log` / `issue_approvals` / `issue_phase_approvals`
-- `legacy_story_project_bindings` —— 旧项目绑定表，只读历史（`project_id` 已是唯一真相）
+- 项目归属不另设表：`issues.project_id` 是唯一真相（旧 `legacy_story_project_bindings` 已退役删除）
 
 旧库由 `ensure_schema()` 里的 `_migrate_issue_table_names()` 一次性改名；
 SQLite 自动改写子表外键、索引、触发器引用。
 
 ## 物理列名
 
-- 含 issue 语义的外键列统一叫 `issue_id`（原 `story_id`），迁移清单共 16 张表，
-  **当前存活 15 张** —— `flow_bugs` 已退役（新库不再建表；旧库若仍有该表，列名迁移仍覆盖）：
+- 含 issue 语义的外键列统一叫 `issue_id`（原 `story_id`），迁移清单共 15 张表，
+  **当前存活 14 张** —— `flow_bugs` 已退役（新库不再建表；旧库若仍有该表，列名迁移仍覆盖；
+  `legacy_story_project_bindings` 已删表，不再在清单里）：
   `flow_phases` / `flow_tasks` / `flow_progress_log` / `gate_tokens` /
   `avatar_incarnations` / `avatar_queue` / `avatar_handoff` / `avatar_wake_tree` /
   `avatar_wake_refusals` / `issue_approvals` / `issue_phase_approvals` /
-  `issue_flow_bindings` / `issue_triggers` / `issue_owner_log` /
-  `legacy_story_project_bindings`
+  `issue_flow_bindings` / `issue_triggers` / `issue_owner_log`
 - 网关侧 `story_session_bindings` 的列同样由 `SessionManager.ensure_schema()` 就地改名。
 - 列改名由 `_migrate_issue_column_names()` 完成：幂等，旧列存在且新列不存在才
   `ALTER TABLE ... RENAME COLUMN story_id TO issue_id`。

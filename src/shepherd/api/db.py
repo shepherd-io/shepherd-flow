@@ -33,7 +33,6 @@ REQUIRED_TABLES: tuple[str, ...] = (
     "issues",
     "flow_phases",
     "flow_tasks",
-    "legacy_story_project_bindings",
     "domain_events",
 )
 

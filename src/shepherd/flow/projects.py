@@ -13,11 +13,10 @@
 
 三条不变式**落在数据库结构上**（不靠调用方自觉）· Structural invariants:
 
-  1. **一个 Story 最多一条有效绑定** —— 部分唯一索引 ``idx_spb_story_active``
-     （``WHERE unbound_at IS NULL``）。绑第二个项目 ⇒ **数据库拒绝**（:class:`BindingConflict`）。
-     「用结构消灭错误」：约束在库里，绕过本模块直接 INSERT 同样被拒。
-  2. **解绑 != 删历史** —— :func:`unbind_story` 只写 ``unbound_at`` / ``unbound_by``，
-     行**永久保留**（"这个 Story 曾经在哪个项目下干过活" 可审计）。
+  1. **一个 Story 最多一条有效绑定 —— 绑定就是 ``issues.project_id``**（单值列）。
+     归属判定只读这一列；旧绑定表 ``legacy_story_project_bindings`` 已退役删除。
+  2. **已编号 ⇒ 归属不可换** —— 触发器 ``trg_issue_project_immutable`` 在库上拒绝
+     （编号前缀含项目 KEY，换项目要换号）。
   3. **一个项目至多一条 primary** —— 部分唯一索引 ``idx_pp_primary``（§十「唯一默认」）。
      单文件类工具默认走 primary，搜索类走全部路径 —— 两种口径都由 :class:`StoryProjectContext`
      的 ``primary`` / ``all_paths`` 供料。
@@ -109,7 +108,7 @@ class ProjectPath:
 
 @dataclass
 class StoryProjectBinding:
-    """Story <-> Project 的一次绑定（解绑后行仍在，``unbound_at`` 非空）。"""
+    """Story <-> Project 的归属**值对象**（不落表：归属就是 ``issues.project_id``）。"""
     id: int
     story_id: str
     project_id: str
@@ -220,7 +219,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def _ensure_schema() -> None:
-    """确保 flow.db（含 projects / project_paths / legacy_story_project_bindings）就绪."""
+    """确保 flow.db（projects / project_paths 等表）就绪."""
     try:
         _flow_db.ensure_schema()
     except Exception as exc:  # noqa: BLE001 - schema 失败不静默：调用方据此报错
@@ -241,28 +240,6 @@ def _row_to_path(row: sqlite3.Row) -> ProjectPath:
         id=row["id"], project_id=row["project_id"], name=row["name"],
         path=row["path"], role=row["role"], created_at=row["created_at"],
     )
-
-
-def _row_to_binding(row: sqlite3.Row) -> StoryProjectBinding:
-    return StoryProjectBinding(
-        id=row["id"], story_id=row["issue_id"], project_id=row["project_id"],
-        bound_by=row["bound_by"], reason=row["reason"], source=row["source"],
-        created_at=row["created_at"], unbound_at=row["unbound_at"],
-        unbound_by=row["unbound_by"],
-    )
-
-
-def _fetch_binding(binding_id: int) -> StoryProjectBinding:
-    conn = _connect()
-    try:
-        row = conn.execute(
-            "SELECT * FROM legacy_story_project_bindings WHERE id = ?", (binding_id,)
-        ).fetchone()
-    finally:
-        conn.close()
-    if row is None:  # pragma: no cover - 刚插入必在（并发删除走这里）
-        raise ProjectNotFound(f"绑定不存在: id={binding_id}")
-    return _row_to_binding(row)
 
 
 def _fetch_path(path_id: int) -> ProjectPath:
@@ -486,7 +463,7 @@ def bind_story(
 ) -> StoryProjectBinding:
     """把 Issue 归到项目下 · Assign project.
 
-    🔴 ``issues.project_id`` 是唯一真相（不再写 ``legacy_story_project_bindings``）。
+    🔴 ``issues.project_id`` 是唯一真相（旧绑定表 ``legacy_story_project_bindings`` 已退役）。
     - 未归属 ⇒ 写入 + 分配项目级编号（同一事务，失败一起回滚）
     - 已属同一项目 ⇒ 幂等（只补编号，若还没有）
     - 已属其它项目 ⇒ :class:`BindingConflict`：编号前缀含项目 KEY，**不支持跨项目移动**
@@ -537,23 +514,6 @@ def bind_story(
         unbound_at=None,
         unbound_by="",
     )
-
-
-def _explain_bind_conflict(msg: str, story_id: str, project: Project) -> ProjectError:
-    """把库约束的原文翻成可读原因（判据**始终在库上**）."""
-    if "legacy_story_project_bindings.story_id" in msg:
-        existing = active_binding(story_id)
-        bound = existing.project_id if existing is not None else "?"
-        return BindingConflict(
-            f"Story {story_id} 已有有效绑定（project={bound}）——"
-            f" 一个 Story 最多绑一个项目，换绑请先 unbind_story（§九 1）"
-        )
-    if "FOREIGN KEY" in msg:
-        # project 存在性已在 get_project 处保证 ⇒ 这里的 FK 失败只可能是 Story 不存在
-        return StoryNotFound(f"Story 不存在: {story_id!r}（project={project.name}）")
-    if "CHECK" in msg:
-        return ProjectError(f"绑定写入违反库约束: {msg}")
-    return ProjectConflict(f"绑定写入冲突: {msg}")
 
 
 def unbind_story(story_id: str, *, unbound_by: str = "") -> bool:
@@ -611,19 +571,12 @@ def active_binding(story_id: str) -> Optional[StoryProjectBinding]:
 
 
 def list_bindings(story_id: str) -> list:
-    """Story 的绑定**历史**（含已解绑，按时间升序）· Binding history."""
-    sid = (story_id or "").strip()
-    if not sid:
-        return []
-    _ensure_schema()
-    conn = _connect()
-    try:
-        rows = conn.execute(
-            "SELECT * FROM legacy_story_project_bindings WHERE issue_id = ? ORDER BY id", (sid,)
-        ).fetchall()
-    finally:
-        conn.close()
-    return [_row_to_binding(r) for r in rows]
+    """**Deprecated** —— 绑定历史表已退役（``legacy_story_project_bindings`` 已删除）。
+
+    归属唯一真相是 ``issues.project_id``；要看当前归属请用 :func:`active_binding`。
+    保留本函数只为不打断既有调用方：**恒返回 ``[]``**，不再查任何表。
+    """
+    return []
 
 
 def resolve_story_project(story_id: str) -> Optional[StoryProjectContext]:

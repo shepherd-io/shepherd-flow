@@ -11,8 +11,7 @@
     · 扫 ``<data_dir>/*.db``，排除 ``*pre_restart*`` / ``*backup*`` / ``*.bak*``
       与 WAL 副文件（``*-wal`` / ``*-shm``）；
     · **任何**表仍有 ``story_id`` 列 ⇒ FAIL（``issue_id`` 已是唯一真名）；
-    · 唯一已知例外 ``runtime.db.story_approvals``（0 行死表，审批已走 ``flow.db``
-      的 ``issue_approvals`` / ``approval_requests``）⇒ 只 WARN，提示可评估删除；
+      已知例外已清空：``runtime.db.story_approvals`` 死表已删除，若再出现即为 FAIL；
     · 跨载体关键列缺失 ⇒ FAIL，报 ``<db>.<table>.<column>``；
     · 库/表不存在 ⇒ 「取不到」WARN（新鲜实例还没有库，不是「缺列」）。
 
@@ -54,13 +53,6 @@ CARRIER_REQUIRED_COLUMNS: tuple[tuple[str, str, str], ...] = CARRIER_SCHEMA_REQU
 #: 各载体库的**必需表**（同上，flow.db 唯一真源在 ``flow/db.py``）。
 CARRIER_REQUIRED_TABLES: dict[str, tuple[str, ...]] = {
     "flow.db": RUNTIME_REQUIRED_TABLES,
-}
-
-#: 已知例外：仍带 ``story_id`` 但**只 WARN**的 ``(库文件名, 表)`` → 说明。
-CARRIER_LEGACY_ALLOWLIST: dict[tuple[str, str], str] = {
-    ("runtime.db", "story_approvals"): (
-        "死表 —— 审批已走 flow.db 的 issue_approvals / approval_requests，可评估删除"
-    ),
 }
 
 #: 扫描时要跳过的文件名片段（备份 / 预重启副本 / WAL 副文件）。
@@ -108,7 +100,7 @@ def audit_carrier_schema(data_dir: str | None = None) -> dict[str, Any]:
         data_dir: 数据目录；缺省与 doctor 同口径（``$SHEPHERD_HOME/data``）。
 
     Returns:
-        ``{"data_dir", "scanned", "legacy", "exceptions", "missing_columns",
+        ``{"data_dir", "scanned", "legacy", "missing_columns",
         "missing_tables", "unreachable", "errors"}`` —— 清单项都是字符串路径
         （``db`` / ``db.table`` / ``db.table.column``），便于 doctor 直接打印。
     """
@@ -117,7 +109,6 @@ def audit_carrier_schema(data_dir: str | None = None) -> dict[str, Any]:
         "data_dir": directory,
         "scanned": [],
         "legacy": [],  # [{"db","table","rows"}]
-        "exceptions": [],  # [{"db","table","rows","note"}]
         "missing_columns": [],  # ["db.table.column"]
         "missing_tables": [],  # ["db.table"]
         "unreachable": [],  # ["db"] / ["db.table"]
@@ -148,13 +139,7 @@ def audit_carrier_schema(data_dir: str | None = None) -> dict[str, Any]:
                 schema[table] = columns
                 if LEGACY_STORY_COLUMN in columns:
                     rows = _row_count(conn, table)
-                    note = CARRIER_LEGACY_ALLOWLIST.get((name, table))
-                    if note is None:
-                        report["legacy"].append({"db": name, "table": table, "rows": rows})
-                    else:
-                        report["exceptions"].append(
-                            {"db": name, "table": table, "rows": rows, "note": note}
-                        )
+                    report["legacy"].append({"db": name, "table": table, "rows": rows})
             present[name] = schema
         except sqlite3.Error as exc:
             report["errors"].append(f"{name}: {exc}")
@@ -192,8 +177,7 @@ def carrier_schema_state(report: dict[str, Any]) -> str:
     if not report.get("scanned"):
         return "warn"
     if (
-        report.get("exceptions")
-        or report.get("missing_tables")
+        report.get("missing_tables")
         or report.get("unreachable")
         or report.get("errors")
     ):
@@ -204,7 +188,7 @@ def carrier_schema_state(report: dict[str, Any]) -> str:
 def carrier_schema_summary(report: dict[str, Any]) -> str:
     """一行人类可读结论（doctor 的第二行）。
 
-    只在 ``fail`` 时列全部硬伤；``warn`` 时列「取不到 / 已知例外」；``ok`` 时报扫描面。
+    只在 ``fail`` 时列全部硬伤；``warn`` 时列「取不到」；``ok`` 时报扫描面。
     ``flow.db`` 的必需表/列缺口**只报条数、明细交给 F3** —— 同一份清单两处展开
     只会把一行输出刷成两屏，读的人反而分不清哪条是本项的新信号。
     """
@@ -235,13 +219,6 @@ def carrier_schema_summary(report: dict[str, Any]) -> str:
     errors = list(report.get("errors") or [])
     if errors:
         parts.append("读不出: " + "; ".join(errors))
-    for item in report.get("exceptions") or []:
-        rows = item.get("rows")
-        rows_text = "行数未知" if rows is None else f"{rows} 行"
-        parts.append(
-            f"已知例外 {item['db']}.{item['table']}.{LEGACY_STORY_COLUMN}"
-            f"（{rows_text}；{item['note']}）"
-        )
 
     if parts:
         return "；".join(parts)

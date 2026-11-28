@@ -11,7 +11,7 @@
     一律调用 :func:`resolve_paths`。
 
     **不允许**任何路径类工具
-      - 自己拼 SQL 查 ``legacy_story_project_bindings`` / ``project_paths``
+      - 自己拼 SQL 查 ``issues.project_id`` / ``project_paths``
       - 自己判断「哪个是主路径」「这个路径算不算越界」
     数据层只认 :mod:`shepherd.flow.projects`；工具层只认本模块 —— 中间没有第二条路。
     Tools never touch the project tables directly; they call :func:`resolve_paths`.

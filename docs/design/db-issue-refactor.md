@@ -56,7 +56,7 @@
 - `story_owner_log` → `issue_owner_log`
 - `story_approvals` → `issue_approvals`
 - `story_phase_approvals` → `issue_phase_approvals`
-- `story_project_bindings` → 归档为 `legacy_story_project_bindings`（确认无读后删除）
+- `story_project_bindings` → 归档为 `legacy_story_project_bindings`（读点已摘干净 ⇒ 表已删除）
 - `flow_bugs`：全仓库零写入方，评估后归档/删除
 
 **迁移方式**

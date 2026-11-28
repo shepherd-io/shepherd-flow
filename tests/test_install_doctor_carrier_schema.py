@@ -11,7 +11,7 @@ doctor 的 F3 只盘 ``flow.db``（它的自愈入口是 ``flow/db.py``），于
 
   · 旧形态（残留 ``story_id``）⇒ **FAIL**，且报 ``<db>.<table>.story_id``；
   · 迁移后（列已改名）⇒ **OK**；迁移「刚跑完」不得误报；
-  · ``runtime.db.story_approvals``（0 行死表）⇒ **WARN**（提示可评估删除），不 FAIL；
+  · ``runtime.db.story_approvals``（0 行死表）⇒ 表已删除；若再出现即 **FAIL**（无例外通道）；
   · 缺关键列 ⇒ FAIL；库/表不存在 ⇒ 「取不到」WARN，不 FAIL；
   · 备份 / 预重启副本不参与扫描；体检**零足迹**（不建 -wal/-shm、不建库）。
 
@@ -242,21 +242,25 @@ def test_migrated_carrier_shape_is_ok(tmp_path):
     assert sorted(report["scanned"]) == ["audit.db", "flow.db", "runtime.db"]
 
 
-def test_known_exception_story_approvals_is_warn_not_fail(tmp_path):
-    """``runtime.db.story_approvals``（0 行死表）⇒ WARN + 提示可评估删除，不 FAIL。"""
+def test_story_approvals_dead_table_is_fail_after_retirement(tmp_path):
+    """``runtime.db.story_approvals``（0 行死表）已删除 ⇒ 若再出现即 FAIL，无例外。
+
+    退役前的「已知例外只 WARN」通道已随表删除一并移除：残留这张表就是没跑清理，
+    写侧随时可能读到旧语义 —— 必须是硬伤。
+    """
     data = _legacy_data_dir(tmp_path / "data", approvals=True)
     _migrate_carrier_dbs(data)
     _make_healthy_flow_db(data / "flow.db")
 
     report = audit_carrier_schema(str(data))
-    assert report["legacy"] == [], report
-    assert [(i["db"], i["table"], i["rows"]) for i in report["exceptions"]] == [
-        ("runtime.db", "story_approvals", 0)
+    assert report["legacy"] == [
+        {"db": "runtime.db", "table": "story_approvals", "rows": 0}
     ], report
-    assert carrier_schema_state(report) == "warn", report
+    assert "exceptions" not in report, report
+    assert carrier_schema_state(report) == "fail", report
     summary = carrier_schema_summary(report)
-    assert "已知例外 runtime.db.story_approvals.story_id" in summary, summary
-    assert "可评估删除" in summary, summary
+    assert "runtime.db.story_approvals.story_id" in summary, summary
+    assert "已知例外" not in summary, summary
 
 
 def test_missing_carrier_column_is_fail(tmp_path):
@@ -359,8 +363,8 @@ def test_doctor_ok_after_migration(tmp_path):
     assert proc.returncode == 0, _out(proc)
 
 
-def test_doctor_warns_on_known_exception(tmp_path):
-    """E2E · ``story_approvals`` 死表 ⇒ ``[WARN] F3b``（不 FAIL、退出码 0）。"""
+def test_doctor_fails_on_story_approvals_residue(tmp_path):
+    """E2E · 残留 ``story_approvals`` 死表 ⇒ ``[FAIL] F3b``、退出码 1（无例外通道）。"""
     root, checkout, home, unit_dir = _world(tmp_path)
     data = home / ".shepherd" / "data"
     _legacy_data_dir(data, approvals=True)
@@ -369,7 +373,6 @@ def test_doctor_warns_on_known_exception(tmp_path):
 
     proc = _doctor(root, checkout, home, unit_dir)
     line = _line(proc, LABEL)
-    assert line.startswith("[WARN]"), line
+    assert line.startswith("[FAIL]"), line
     assert "runtime.db.story_approvals.story_id" in line, line
-    assert "可评估删除" in line, line
-    assert proc.returncode == 0, _out(proc)
+    assert proc.returncode == 1, _out(proc)

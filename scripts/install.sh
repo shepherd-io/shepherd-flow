@@ -1978,8 +1978,7 @@ print(carrier_schema_summary(report))
         ok)
           doctor_ok "F3b 跨载体 schema" "$f3b_detail" ;;
         warn)
-          doctor_warn "F3b 跨载体 schema" "$f3b_detail" \
-            "（已知例外可评估删除：sqlite3 $ddir/runtime.db \"DROP TABLE story_approvals\"）" ;;
+          doctor_warn "F3b 跨载体 schema" "$f3b_detail" "" ;;
         fail)
           doctor_fail "F3b 跨载体 schema" \
             "$f3b_detail —— 写侧一调就 no such column（审计/定时/会话绑定）" \

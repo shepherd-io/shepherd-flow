@@ -355,7 +355,7 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 对既有表的扩展只有五列：`issues.revision`、`issues.project_id`、`flow_tasks.revision`、`flow_tasks.metadata`、`flow_tasks.verified_delivery_id`。全部带默认值，且现有读取路径按列名取值、忽略新增列。
 
 > 🏷 **项目归属的唯一真相是 `issues.project_id`**。`legacy_story_project_bindings`（原 `story_project_bindings`）
-> 已退役为**只读历史**：不再有触发器从它投影到 `issues.project_id`，也不参与任何授权/可见性判定。
+> 已退役并**删除**（历史行导出归档；代码里不再有任何读点，`list_bindings()` 只为兼容保留为空实现）。
 > 已编号的 Issue **不能换项目**（编号前缀含项目 KEY）。
 
 时间一律 UTC epoch 毫秒，列名 `*_at_ms`。不复用现有的本地时间字符串列做比较——跨时区会静默算错。

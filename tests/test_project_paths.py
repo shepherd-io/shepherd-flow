@@ -6,9 +6,9 @@
 
 本文件断言的是**本卡 4 条验收 + 迁移一条**:
 
-  1. ⭐ 一个 Story 绑**第二个** Project ⇒ **被数据层拒绝**（唯一索引生效）
-     —— 判据必须是**库约束**，故额外用「绕过 API 直接 INSERT」自证
-  2. ⭐ 解绑后 ``legacy_story_project_bindings`` **保留历史行**（解绑 != 删历史）
+  1. ⭐ 一个 Story 绑**第二个** Project ⇒ **被拒绝**（归属是单值列 + 已编号不可换的触发器）
+     —— 判据必须是**库约束**，故额外用「绕过 API 直接 UPDATE」自证
+  2. ⭐ 已编号的 Issue（绑定即编号）**不能解绑、不能换项目**
   3. ⭐ 多路径项目正确返回 **primary + 全部路径**
   4. ⭐ 正向对照：**无 Project 的 Story ⇒ 查询返回空、不报错**
   5. 迁移：在**既有 flow.db 的副本**上跑 ``ensure_schema`` ⇒ 既有数据完好 + 新表就位
@@ -92,7 +92,7 @@ def _is_legacy_flow_db(path: str) -> bool:
     return not (P_CORE_TABLES & {r[0] for r in rows})
 
 
-P_CORE_TABLES = {"projects", "project_paths", "legacy_story_project_bindings"}
+P_CORE_TABLES = {"projects", "project_paths"}
 
 #: 迁移前的老库才满足下面这条用例的**前提**（"既有库还没有 P-Core 的表"）
 HAS_LEGACY_FLOW_DB = _is_legacy_flow_db(PROD_FLOW_DB)
@@ -335,10 +335,17 @@ def test_migration_on_existing_db_copy_preserves_data(tmp_path, monkeypatch):
     assert after.stories == before.stories             # ⑤ Story 行内容一字未改
 
     # ⑥ 新表在**老库**上确实可用（约束也建起来了，不是空壳）
-    idx = _index_rows(copy_path, "legacy_story_project_bindings")
-    assert idx["idx_spb_story_active"]["unique"] == 1 and idx["idx_spb_story_active"]["partial"] == 1
     assert "idx_pp_primary" in _index_rows(copy_path, "project_paths")
     assert "idx_prj_name" in _index_rows(copy_path, "projects")
+    # ⑦ 退役的旧绑定表不再建于新库（唯一真相 = issues.project_id）
+    conn = sqlite3.connect(copy_path)
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_story_project_bindings'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert exists is None
 
 
 # ══ 结构不变式（另外三条：命名 / 路径 / primary 唯一）═════════════════
