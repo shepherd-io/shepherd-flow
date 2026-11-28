@@ -66,12 +66,20 @@
 - 任务不单独选择流程；它继承所属 Issue 的工作流版本，避免同一需求下任务状态语义分叉。
 - 任务工作流同样有状态和迁移，但不允许配置 `verifier` 角色，也不允许 `accept` 动作。
 
+### 2.5 与流程模板的关系
+
+- 流程模板定义 Phase / Task 结构和检查点；工作流定义状态、迁移、角色和完成策略。两者分开，不合并成一份 Markdown。
+- Issue 创建时同时固定两件事：`issue_flow_bindings.flow_version` / `flow_digest`（阶段结构）和 `issues.workflow_version_id`（状态机）。
+- 改流程模板不改状态机；改工作流不改 Phase 结构。两者各自版本化。
+- 一个流程模板可以兼容多个工作流版本，但必须同 `subject_kind` 和 `issue_type`；不兼容时创建直接拒绝。
+
 ---
 
 ## 三、编辑与版本
 
 ### 3.1 草稿 / 发布
 
+- 内置工作流只读；项目可以从内置工作流 fork 出自定义工作流，fork 产生新的 `workflow_id`，不污染基线。
 - 编辑只改 `draft` 版本；`active` 版本不可变。
 - 发布生成新的 `version` 和 `digest`；新工作项使用新版本。
 - 已创建工作项固定在原 `workflow_version_id`，不会因为编辑而改变可用动作。
@@ -111,6 +119,7 @@
 ### 4.2 个人模式
 
 - `verifier` 可以为空；`resolved -> done` 由人类主体确认，不要求独立验收。
+- 个人模式下 `responsibility_role=verifier` 不实例化独立验收人，投影为 `human_owner`；由 `completion_policy` 决定完成动作。
 - 确认人必须是人类，不接受智能体代确认；确认人建议为 Issue owner，Issue owner 本身是智能体时回落到项目的人类 owner。
 - 智能体只能把工作项推进到 `resolved`，然后等待人类确认。
 - 确认后进入 `done`，同时写 `archived_at`；`done` 即完成归档。
@@ -188,6 +197,12 @@
 - Issue 进入 `resolved` 前，所有 Task 必须 `resolved`（或历史 `done`）。
 - Issue 验收通过后，Task 不再单独改状态；需要展示「已收口」时，由读模型按父 Issue 终态派生。
 - Issue 被 `reopen` 时，相关 Task 从 `resolved` 回到 `in_progress`，并写事件。
+
+### 6.5 交付证据
+
+- Task `resolved` 可以关联 `delivery_manifests` 作为执行证据，但不再产生任务级 `acceptance_tasks` 结论。
+- Issue 级验收消费相关 Task 的交付证据，写 Issue 的验收结论。
+- 现有 `acceptance_tasks` 若保留，只作为历史证据/审计；新流程不再用任务验收结果推进 Task 状态。
 
 ---
 

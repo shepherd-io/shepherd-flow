@@ -276,6 +276,7 @@
 - Task 不新增 `verifier_uid`，也不设独立验收状态。
 - Task 核心状态：`open`、`assigned`、`in_progress`、`resolved`。
 - Task `resolved` 表示执行完成、交付物已提交，不等于 Issue 验收通过。
+- Task `resolved` 可以关联 `delivery_manifests` 作为执行证据；不再产生任务级 `acceptance_tasks` 结论。
 - 历史 `done` 保留为 `legacy_done`；新流程不再由任务级验收写 `done`。
 - Issue 进入 `resolved` 的前置条件：所有 Task `resolved` 或历史 `done`，且有自测/交付证据。
 - Issue 验收通过后，Task 不再单独改状态；需要展示「已收口」时由读模型按父 Issue 终态派生。
