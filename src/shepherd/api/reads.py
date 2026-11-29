@@ -27,6 +27,7 @@ from shepherd.flow import authz
 from shepherd.flow import events as event_store
 from shepherd.flow import idempotency
 from shepherd.flow import pagination
+from shepherd.flow import phase_graph
 
 #: 读动作名（与 ``authz.ACTION_MIN_ROLE`` 对应）。
 ACTION_PROJECT_READ = "project:read"
@@ -273,12 +274,27 @@ def _legacy_binding_projection(
     return _primary_flow_projection(row) if row is not None else None
 
 
-def _phase_row(row: sqlite3.Row) -> dict[str, Any]:
+def _phase_row(
+    row: sqlite3.Row,
+    depends_on: Iterable[str] = (),
+    blocked_by: Iterable[str] = (),
+) -> dict[str, Any]:
+    keys = set(row.keys())
+    unmet = list(blocked_by)
     return {
         "id": str(row["id"] or ""),
         "title": str(row["title"] or ""),
         "sequence": _int(row["sequence"]),
         "status": str(row["status"] or ""),
+        # 阶段图的两条非图元数据（老库没有这两列 ⇒ 空串 / all，读面不改写历史）
+        "parallel_group": str(row["parallel_group"] or "")
+        if "parallel_group" in keys
+        else "",
+        "join_policy": str(row["join_policy"] or "all") if "join_policy" in keys else "all",
+        # 入边（depends_on 的前置阶段）与**派生的** blocked：不新增阶段状态
+        "depends_on": list(depends_on),
+        "blocked": bool(unmet),
+        "blocked_by": unmet,
     }
 
 
@@ -288,8 +304,13 @@ def _metadata(raw: Any) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def _task_row(row: sqlite3.Row, depends_on: Iterable[str]) -> dict[str, Any]:
+def _task_row(
+    row: sqlite3.Row,
+    depends_on: Iterable[str],
+    blocked_by: Iterable[str] = (),
+) -> dict[str, Any]:
     keys = set(row.keys())
+    unmet = list(blocked_by)
     return {
         "id": str(row["id"] or ""),
         "phase_id": str(row["phase_id"] or ""),
@@ -303,6 +324,9 @@ def _task_row(row: sqlite3.Row, depends_on: Iterable[str]) -> dict[str, Any]:
         else "",
         "metadata": _metadata(row["metadata"] if "metadata" in keys else "{}"),
         "depends_on": list(depends_on),
+        # 派生态：依赖未满足 ⇒ blocked（**不新增第五个任务状态**）
+        "blocked": bool(unmet),
+        "blocked_by": unmet,
     }
 
 
@@ -525,14 +549,36 @@ def get_issue(
         detail["primary_flow"] = _legacy_binding_projection(conn, resolved)
     else:
         detail["primary_flow"] = _primary_of(binding_rows)
-    detail["phases"] = [
-        _phase_row(item)
-        for item in conn.execute(
-            "SELECT id, title, sequence, status FROM flow_phases"
+    detail["phases"] = []
+    phase_columns = guard.table_columns(conn, "flow_phases")
+    if phase_columns:
+        wanted = [
+            column
+            for column in ("id", "title", "sequence", "status", "parallel_group", "join_policy")
+            if column in phase_columns
+        ]
+        phase_rows = conn.execute(
+            f"SELECT {', '.join(wanted)} FROM flow_phases"
             " WHERE issue_id = ? ORDER BY sequence, id",
             (resolved,),
         ).fetchall()
+    else:  # pragma: no cover - flow_phases 是必需表，这里只是不炸
+        phase_rows = []
+    # 阶段图（036 · 阶段 3）：入边 + 派生的 blocked。老库没有边表 ⇒ 空图，读面照旧。
+    phase_status = {str(row["id"]): str(row["status"] or "") for row in phase_rows}
+    phase_deps = phase_graph.dependency_map(conn, resolved) if phase_rows else {}
+    phase_blocked = phase_graph.phase_blockers(phase_status, phase_deps)
+    detail["phases"] = [
+        _phase_row(
+            row,
+            phase_deps.get(str(row["id"]), []),
+            phase_blocked.get(str(row["id"]), []),
+        )
+        for row in phase_rows
     ]
+    #: 阶段边**原样给出**（depends_on / rework / handoff）：返工边是历史事实，
+    #: 读面不做「只留 depends_on」的裁剪 —— 那会让审计看不见返工回路。
+    detail["phase_edges"] = phase_graph.list_edges(conn, resolved)
 
     deps: dict[str, list[str]] = {}
     try:
@@ -546,6 +592,7 @@ def get_issue(
     except sqlite3.Error:  # 迁移未装 ⇒ 依赖为空（不伪造边）
         deps = {}
 
+    detail["tasks"] = []
     task_rows = conn.execute(
         "SELECT t.* FROM flow_tasks t"
         " JOIN flow_phases p ON p.id = t.phase_id"
@@ -553,7 +600,16 @@ def get_issue(
         " ORDER BY p.sequence, t.sequence, t.id",
         (resolved,),
     ).fetchall()
-    detail["tasks"] = [_task_row(item, deps.get(str(item["id"] or ""), [])) for item in task_rows]
+    task_status = {str(item["id"] or ""): str(item["status"] or "") for item in task_rows}
+    task_blocked = phase_graph.task_blockers(task_status, deps)
+    detail["tasks"] = [
+        _task_row(
+            item,
+            deps.get(str(item["id"] or ""), []),
+            task_blocked.get(str(item["id"] or ""), []),
+        )
+        for item in task_rows
+    ]
     return detail
 
 

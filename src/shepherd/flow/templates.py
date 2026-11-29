@@ -62,11 +62,16 @@ def _find_skill_md(flow_name: str) -> str | None:
     return None
 
 
-def resolve_flow_phases(flow_name: str | None) -> list[tuple[str, str]]:
-    """解析 Flow 的阶段模板 · Resolve phase template for a flow.
+def resolve_flow_phase_specs(flow_name: str | None) -> list[dict[str, Any]]:
+    """解析 Flow 的阶段模板（含步骤依赖）· Resolve phase specs for a flow.
+
+    比 :func:`resolve_flow_phases` 多给两样东西：``key``（步骤 id，用于引用）
+    与 ``depends_on``（步骤声明的前置步骤 id —— 036 · 阶段 3 的「阶段生成时写入
+    依赖」靠它；模板没声明就为空，生成时也就没有边，老行为不变）。
 
     Returns:
-        [(phase_title, description), ...]，按模板顺序。未知 Flow / 无模板 → []。
+        ``[{"key", "title", "description", "depends_on"}, ...]``，按模板顺序。
+        未知 Flow / 无模板 → ``[]``。
     """
     flow_clean = (flow_name or "").lower().strip()
     if not flow_clean:
@@ -78,11 +83,24 @@ def resolve_flow_phases(flow_name: str | None) -> list[tuple[str, str]]:
             from shepherd.process.template import parse_template_from_skill_md
             template = parse_template_from_skill_md(skill_path)
             if template.steps:
-                return [
-                    (clean_phase_title(step.name), step.action)
-                    for step in template.steps
-                    if step.name
-                ]
+                step_ids = {str(step.id or "") for step in template.steps if step.id}
+                specs: list[dict[str, Any]] = []
+                for index, step in enumerate(template.steps, start=1):
+                    if not step.name:
+                        continue
+                    specs.append(
+                        {
+                            "key": str(step.id or f"step-{index}"),
+                            "title": clean_phase_title(step.name),
+                            "description": step.action,
+                            "depends_on": [
+                                str(dep)
+                                for dep in (step.depends_on or [])
+                                if str(dep) in step_ids
+                            ],
+                        }
+                    )
+                return specs
         except Exception as exc:
             print(
                 f"[flow-templates] SKILL.md parse failed for {flow_clean}: {exc}; "
@@ -90,7 +108,29 @@ def resolve_flow_phases(flow_name: str | None) -> list[tuple[str, str]]:
                 flush=True,
             )
 
-    return list(_FALLBACK_PHASES.get(flow_clean, []))
+    return [
+        {
+            "key": f"step-{index}",
+            "title": title,
+            "description": description,
+            "depends_on": [],
+        }
+        for index, (title, description) in enumerate(
+            _FALLBACK_PHASES.get(flow_clean, []), start=1
+        )
+    ]
+
+
+def resolve_flow_phases(flow_name: str | None) -> list[tuple[str, str]]:
+    """解析 Flow 的阶段模板 · Resolve phase template for a flow.
+
+    Returns:
+        [(phase_title, description), ...]，按模板顺序。未知 Flow / 无模板 → []。
+    """
+    return [
+        (spec["title"], spec["description"])
+        for spec in resolve_flow_phase_specs(flow_name)
+    ]
 
 
 # ── 模板快照（实例固定模板版本）· Template snapshot at bind time ────────────
@@ -178,8 +218,45 @@ def resolve_template_snapshot(flow_name: str | None) -> tuple[str, str]:
     return (_declared_version(content), template_digest(content))
 
 
+def _write_template_edges(
+    story_id: str, specs: list[dict[str, Any]], created: list[FlowPhase]
+) -> list[dict[str, Any]]:
+    """按模板声明的前置步骤写 ``depends_on`` 边（036 · 阶段 3）。
+
+    ⚠️ 模板是**可编辑资产**，写法可能有错：单条边写不进去（成环 / 引用不存在）
+    只告警跳过，**不回滚已建好的 Story/Phase** —— 结构与图相比，结构是可执行的，
+    图只是偏序提示；把「模板写错」升级成「建不出 Story」不是这里的收益。
+    """
+    from . import db as flow_db
+
+    index_of = {
+        str(spec.get("key") or ""): position
+        for position, spec in enumerate(specs)
+        if spec.get("key")
+    }
+    written: list[dict[str, Any]] = []
+    for position, spec in enumerate(specs):
+        for dep_key in spec.get("depends_on") or []:
+            source = index_of.get(str(dep_key))
+            if source is None or source == position:
+                continue
+            try:
+                written.append(
+                    flow_db.record_phase_edge(
+                        story_id, created[source].id, created[position].id
+                    )
+                )
+            except flow_db.FlowPhaseGraphError as exc:
+                print(
+                    f"[flow-templates] phase edge rejected story={story_id} "
+                    f"{dep_key}->{spec.get('key')}: {exc}",
+                    flush=True,
+                )
+    return written
+
+
 def create_phases_for_flow(story_id: str, flow_name: str) -> list[FlowPhase]:
-    """按 Flow 模板为 Story 创建 Phase · Create phases from a flow template.
+    """按 Flow 模板为 Story 创建 Phase（+ 模板声明的阶段依赖）· Create phases from a flow template.
 
     复用入口：story(action='create', flow=...) 与 Gateway 自动建 Story（_ensure_story）都走这里。
     未知 Flow / 无模板 → 不创建（返回空列表），调用方按裸 Story 处理。
@@ -188,8 +265,12 @@ def create_phases_for_flow(story_id: str, flow_name: str) -> list[FlowPhase]:
         已创建的 FlowPhase 列表（按 sequence 升序）。
     """
     ensure_schema()
-    phases = resolve_flow_phases(flow_name)
+    specs = resolve_flow_phase_specs(flow_name)
     created: list[FlowPhase] = []
-    for seq, (phase_title, _desc) in enumerate(phases, start=1):
-        created.append(create_phase(story_id=story_id, title=phase_title, sequence=seq))
+    for seq, spec in enumerate(specs, start=1):
+        created.append(
+            create_phase(story_id=story_id, title=spec["title"], sequence=seq)
+        )
+    if created:
+        _write_template_edges(story_id, specs, created)
     return created

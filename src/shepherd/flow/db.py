@@ -10,6 +10,8 @@ from typing import Any, Optional
 
 from shepherd.paths import get_flow_db_path
 
+from . import phase_graph
+
 
 # ── Data classes ──
 
@@ -56,6 +58,10 @@ class FlowPhase:
     title: str
     sequence: int
     status: str
+    #: 并行批次（人读/展示用；**不参与解锁** —— 解锁只看 ``flow_phase_edges``）
+    parallel_group: str = ""
+    #: 汇合口径；当前只有 ``all``（全部入边完成才解锁）
+    join_policy: str = "all"
 
 @dataclass
 class FlowTask:
@@ -322,6 +328,7 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "pending_grants",
     "project_field_defs",
     "task_dependencies",
+    "flow_phase_edges",
     "task_claims",
     "runs",
     "git_identities",
@@ -377,6 +384,9 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("projects", "project_key", "TEXT NOT NULL DEFAULT ''"),
     # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
     ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
+    # 036 · 阶段 3（阶段图的两条非图元数据；存量行默认 = 「无并行批次 / 汇合口径 all」）
+    ("flow_phases", "parallel_group", "TEXT NOT NULL DEFAULT ''"),
+    ("flow_phases", "join_policy", "TEXT NOT NULL DEFAULT 'all'"),
 )
 
 #: 本版本**运行时必需**的列（由 :data:`_RUNTIME_COLUMN_DDL` 派生，不另写一份）。
@@ -553,12 +563,19 @@ def ensure_schema(path: str | None = None) -> None:
             updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             archived_at TEXT
         );
+        -- ⚠️ 阶段图（036 · 阶段 3）**不在本表里**：阶段间依赖/返工/移交是
+        --    ``flow_phase_edges`` 里的显式边，不把图塞进 JSON。
+        --    本表只留两条「非图」元数据：
+        --      parallel_group —— 声明这段阶段属于同一并行批次（人读/展示用，**不参与解锁**）
+        --      join_policy    —— 汇合口径，当前只有 'all'（全部入边完成才解锁）
         CREATE TABLE IF NOT EXISTS flow_phases (
             id          TEXT PRIMARY KEY,
             issue_id    TEXT NOT NULL,
             title       TEXT NOT NULL,
             sequence    INTEGER NOT NULL DEFAULT 1,
             status      TEXT NOT NULL DEFAULT 'open',
+            parallel_group TEXT NOT NULL DEFAULT '',
+            join_policy    TEXT NOT NULL DEFAULT 'all',
             FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS flow_tasks (
@@ -572,6 +589,27 @@ def ensure_schema(path: str | None = None) -> None:
             completed_at TEXT,
             FOREIGN KEY (phase_id) REFERENCES flow_phases(id) ON DELETE CASCADE
         );
+        -- 阶段图（036 阶段 3；DDL 契约见 migrations/037_flow_phase_edges.sql）：
+        -- 阶段间**显式边**，不把图塞进 JSON。
+        --   方向约定：``from_phase_id`` = 前置（先做），``to_phase_id`` = 后继（等它完成）。
+        --   edge_kind:
+        --     depends_on —— 初始执行的偏序（**必须无环**，参与解锁）
+        --     rework     —— 返工回路（**允许有环**，不参与初始解锁）
+        --     handoff    —— 移交（同样不参与初始解锁，只做链路留痕）
+        CREATE TABLE IF NOT EXISTS flow_phase_edges (
+            edge_id       TEXT PRIMARY KEY,
+            issue_id      TEXT NOT NULL,
+            from_phase_id TEXT NOT NULL,
+            to_phase_id   TEXT NOT NULL,
+            edge_kind     TEXT NOT NULL
+                          CHECK (edge_kind IN ('depends_on','rework','handoff')),
+            created_at_ms INTEGER NOT NULL,
+            UNIQUE (issue_id, from_phase_id, to_phase_id, edge_kind),
+            FOREIGN KEY (from_phase_id) REFERENCES flow_phases(id) ON DELETE CASCADE,
+            FOREIGN KEY (to_phase_id) REFERENCES flow_phases(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_fpe_issue ON flow_phase_edges(issue_id, edge_kind);
+        CREATE INDEX IF NOT EXISTS idx_fpe_to ON flow_phase_edges(to_phase_id);
         -- `flow_bugs` 已退役：Bug 统一为 issues.type='bug'。
         -- 新库不再创建；旧库若仍存在，由 gate 的 LEGACY 只读检查兼容。
         CREATE TABLE IF NOT EXISTS flow_progress_log (
@@ -3031,13 +3069,29 @@ def _row_to_issue(row: sqlite3.Row) -> Issue:
 
 # ── Phase CRUD ──
 
-def create_phase(story_id: str, title: str, sequence: int = 1) -> FlowPhase:
+def create_phase(
+    story_id: str,
+    title: str,
+    sequence: int = 1,
+    *,
+    parallel_group: str = "",
+    join_policy: str = "all",
+) -> FlowPhase:
     import uuid
     phase_id = f"phase-{uuid.uuid4().hex[:8]}"
     conn = _connect()
     conn.execute(
-        "INSERT INTO flow_phases (id, issue_id, title, sequence) VALUES (?, ?, ?, ?)",
-        (phase_id, story_id, title, sequence),
+        "INSERT INTO flow_phases"
+        " (id, issue_id, title, sequence, parallel_group, join_policy)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            phase_id,
+            story_id,
+            title,
+            sequence,
+            str(parallel_group or ""),
+            str(join_policy or "all"),
+        ),
     )
     conn.commit()
     row = conn.execute("SELECT * FROM flow_phases WHERE id = ?", (phase_id,)).fetchone()
@@ -3064,9 +3118,12 @@ def get_story_phases(story_id: str) -> list[FlowPhase]:
 
 
 def _row_to_phase(row: sqlite3.Row) -> FlowPhase:
+    keys = row.keys()
     return FlowPhase(
         id=row["id"], story_id=row["issue_id"], title=row["title"],
         sequence=row["sequence"], status=row["status"],
+        parallel_group=str(row["parallel_group"] or "") if "parallel_group" in keys else "",
+        join_policy=str(row["join_policy"] or "all") if "join_policy" in keys else "all",
     )
 
 
@@ -3190,40 +3247,93 @@ def check_story_complete(story_id: str) -> tuple[bool, str, list[str]]:
     return False, "gate blocked", [item for b in result.blockers for item in b.items]
 
 
+#: 阶段图拒绝（非法边 / 成环 / 阶段不存在）—— 命令层按 ``code`` 转业务错误码。
+FlowPhaseGraphError = phase_graph.FlowPhaseGraphError
+
+
 def refresh_phase_statuses(story_id: str) -> None:
-    """Auto-update phase statuses based on task completion.
+    """按阶段图推导并落库阶段状态（036 · 阶段 3）。
 
     ⚠️ B 类审批保护 · Class-B approval guard:
       ``awaiting_approval`` 的阶段**必须原样保留** —— 它在等人类决策（小时/天级），
       不是「任务做完就该推进」。若在此被刷成 done/in_progress，
       审批闸门会被绕过、下游阶段会被提前解锁（B 类审批的持久态就此丢失）。
+
+    🔴 依赖驱动，不再只按 ``i+1`` 解锁（规则在 :mod:`shepherd.flow.phase_graph`）：
+      - 有 ``depends_on`` 边 ⇒ 入边全部完成才解锁（并行阶段可同时解锁，
+        汇合阶段等齐所有入边）；
+      - **没有**边（老库 / 模板没声明依赖）⇒ 逐字沿用 ``sequence`` 顺序行为，
+        不会因为新表为空而全部解锁或全部卡死。
     """
     conn = _connect()
-    phases = conn.execute(
-        "SELECT id, status FROM flow_phases WHERE issue_id = ? ORDER BY sequence", (story_id,)
-    ).fetchall()
-    for i, p in enumerate(phases):
-        if p["status"] == "awaiting_approval":
-            # 等人类决策中：不推进本阶段、也不解锁下一阶段（B 类审批态）
-            continue
-        tasks = conn.execute(
-            "SELECT id, status FROM flow_tasks WHERE phase_id = ?", (p["id"],)
-        ).fetchall()
-        if not tasks:
-            continue
-        all_done = all(t["status"] == "done" for t in tasks)
-        any_in_progress = any(t["status"] == "in_progress" for t in tasks)
-        if all_done:
-            conn.execute("UPDATE flow_phases SET status = 'done' WHERE id = ?", (p["id"],))
-            if i + 1 < len(phases):
-                conn.execute(
-                    "UPDATE flow_phases SET status = 'in_progress' WHERE id = ? AND status = 'open'",
-                    (phases[i + 1]["id"],)
-                )
-        elif any_in_progress:
-            conn.execute("UPDATE flow_phases SET status = 'in_progress' WHERE id = ?", (p["id"],))
-    conn.commit()
-    conn.close()
+    try:
+        phase_graph.sync_phase_statuses(conn, story_id)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def refresh_phase_statuses_on(conn: sqlite3.Connection, story_id: str) -> list[dict]:
+    """同一事务内可用版本（调用方负责 commit）。返回实际变更的阶段清单。"""
+    return phase_graph.sync_phase_statuses(conn, story_id)
+
+
+def record_phase_edge(
+    issue_id: str,
+    from_phase_id: str,
+    to_phase_id: str,
+    *,
+    edge_kind: str = phase_graph.EDGE_DEPENDS_ON,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """写一条阶段边（自备连接/事务）。``depends_on`` 成环抛 :class:`FlowPhaseGraphError`。"""
+    conn = _connect()
+    try:
+        edge = phase_graph.record_edge(
+            conn,
+            issue_id,
+            from_phase_id,
+            to_phase_id,
+            edge_kind=edge_kind,
+            now_ms=now_ms,
+        )
+        conn.commit()
+        return edge
+    finally:
+        conn.close()
+
+
+def get_phase_edges(issue_id: str, *, edge_kind: str | None = None) -> list[dict[str, Any]]:
+    """Issue 的阶段边（按写入顺序升序）。"""
+    conn = _connect()
+    try:
+        kinds = (edge_kind,) if edge_kind else None
+        return phase_graph.list_edges(conn, issue_id, kinds=kinds)
+    finally:
+        conn.close()
+
+
+def apply_phase_rework(
+    issue_id: str,
+    targets: list[str],
+    *,
+    source_phase_id: str = "",
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """返工入口：重开目标任务 + 下游重新阻塞，**不改 Issue 状态**。"""
+    conn = _connect()
+    try:
+        result = phase_graph.apply_rework(
+            conn,
+            issue_id,
+            targets,
+            source_phase_id=source_phase_id,
+            now_ms=now_ms,
+        )
+        conn.commit()
+        return result
+    finally:
+        conn.close()
 
 
 # ── Progress logging ──

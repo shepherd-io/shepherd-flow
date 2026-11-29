@@ -970,20 +970,45 @@ components:
         parent_issue_id: {type: string, description: 父工作项内部 id 或 KEY-123（可选，须同项目）}
         phases:
           type: array
-          description: 可选；一次创建 Phase/Task 骨架（全有或全无）
+          description: 可选；一次创建 Phase/Task 骨架（全有或全无）。依赖成环 ⇒ 400 invalid_argument
           items:
             type: object
             required: [title]
             properties:
               title: {type: string}
+              key:
+                type: string
+                description: 阶段引用名（不填 = 位置序号）；`depends_on` 可用它引用
+              depends_on:
+                type: array
+                description: >-
+                  前置阶段（key / 位置序号 / 标题）。只表达**初始偏序**：必须无环
+                  （成环 400），并行靠并列即可，返工不走这里。
+                items: {type: [string, integer]}
+              parallel_group:
+                type: string
+                description: 并行批次（展示用，**不参与解锁**）
+              join_policy:
+                type: string
+                enum: [all]
+                default: all
+                description: 汇合口径；当前只支持 all（全部入边完成才解锁）
               tasks:
                 type: array
+                description: 任务模板（`task_templates` 是同一字段的别名）
                 items:
                   type: object
                   required: [title]
                   properties:
                     title: {type: string}
+                    key: {type: string, description: 任务引用名（不填 = 序号）}
                     assignee: {type: string}
+                    depends_on:
+                      type: array
+                      description: >-
+                        任务依赖：裸引用 = 同阶段内的 key / 序号 / 标题；
+                        `<阶段>.<任务>` = 跨阶段引用。未满足 ⇒ 读面 `blocked`、claim 409。
+                      items: {type: string}
         source_ref: {type: string, description: 外部系统引用（可选）}
 
     IssuePage:
@@ -1002,6 +1027,12 @@ components:
             phases:
               type: array
               items: {$ref: "#/components/schemas/Phase"}
+            phase_edges:
+              type: array
+              description: >-
+                阶段图（depends_on / rework / handoff）**原样给出**（含返工回路）。
+                没有边表的老库 ⇒ 空数组（不伪造边）。
+              items: {$ref: "#/components/schemas/PhaseEdge"}
             tasks:
               type: array
               items: {$ref: "#/components/schemas/Task"}
@@ -1064,7 +1095,38 @@ components:
         id: {type: string}
         title: {type: string}
         sequence: {type: integer}
-        status: {type: string}
+        status:
+          type: string
+          description: >-
+            由 Task 集合 + 入边完成 + 检查点结果**推导**（`awaiting_approval` 是审批态，
+            原样保留）。不按 `i+1` 硬解锁；没有 depends_on 边的老 Issue 仍按 sequence。
+        parallel_group: {type: string, description: 并行批次（展示用，不参与解锁）}
+        join_policy: {type: string, enum: [all], description: 汇合口径}
+        depends_on:
+          type: array
+          description: 入边（depends_on 的前置阶段 id）
+          items: {type: string}
+        blocked:
+          type: boolean
+          description: 派生态：入边未全部完成 ⇒ true（**不是**新的阶段状态）
+        blocked_by:
+          type: array
+          description: 卡住它的前置阶段 id（blocked=false 时为空）
+          items: {type: string}
+
+    PhaseEdge:
+      type: object
+      description: >-
+        阶段之间的一条显式边。`from_phase_id` = 前置（先做），`to_phase_id` = 后继
+        （等它完成）。`depends_on` 参与初始解锁且必须无环；`rework` 允许有环、不参与
+        初始解锁。
+      properties:
+        edge_id: {type: string}
+        issue_id: {type: string}
+        from_phase_id: {type: string}
+        to_phase_id: {type: string}
+        edge_kind: {type: string, enum: [depends_on, rework, handoff]}
+        created_at_ms: {type: integer}
 
     Task:
       type: object
@@ -1080,6 +1142,13 @@ components:
         metadata: {type: object, additionalProperties: true}
         depends_on:
           type: array
+          items: {type: string}
+        blocked:
+          type: boolean
+          description: 派生态：依赖未满足 ⇒ true（**不新增第五个任务状态**）
+        blocked_by:
+          type: array
+          description: 未完成的前置任务 id
           items: {type: string}
 
     FlowInstance:

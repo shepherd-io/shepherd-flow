@@ -293,12 +293,19 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 
 #### D. 当前引擎缺口（只读核对，本轮未改代码）
 
-- `flow_phases` 目前只有 `sequence`；`refresh_phase_statuses` 只按顺序解锁 `i+1`，不支持并行分支和汇合。
-- `task_dependencies` 表存在，但代码里没有写入方；`create_issue` 的 `phases` 入参只有 `title` / `tasks[].title` / `assignee`，不能声明依赖。
-- `flow_tasks` 没有 `flow_binding_id`、`assignee_role`、`step_kind`、`attempt` 等字段，嵌套 Flow 生成的任务无法区分来源。
+- ~~`flow_phases` 目前只有 `sequence`；`refresh_phase_statuses` 只按顺序解锁 `i+1`，
+  不支持并行分支和汇合。~~ **已落地（036 阶段 3）**：阶段间依赖是
+  `flow_phase_edges` 的显式边，`refresh_phase_statuses` 改为依赖驱动。
+  见 [阶段图](flow-phase-graph.md)。
+- ~~`task_dependencies` 表存在，但代码里没有写入方；`create_issue` 的 `phases` 入参
+  只有 `title` / `tasks[].title` / `assignee`，不能声明依赖。~~ **已落地（036 阶段 3）**：
+  `phases[].depends_on` / `tasks[].depends_on` 会写边与任务依赖，未满足的依赖
+  在读面是 `blocked`、在 `claim` 是 409。
+- `flow_tasks` 没有 `flow_binding_id`、`assignee_role`、`step_kind`、`attempt` 等字段，
+  嵌套 Flow 生成的任务无法区分来源。
 - `record_verdict` 仍会把任务置 `done`，与“任务四态、无任务级验收”冲突，需要迁移时一起处理。
 - `phase_approval` 已有 `awaiting_approval`，可以承载美术评审/策划配置确认，但还没有“多个审批人”“驳回后按返工边回到哪”的完整语义。
-- 建议新增 `flow_version_edges`（`edge_kind=depends_on/rework/handoff`）、Phase 级依赖和 `flow_gate_results`（`gate_kind=integration_acceptance`、`decision=pass/rework`、`rework_targets`），不要只把图塞进 JSON。
+- ~~建议新增 `flow_version_edges`（`edge_kind=depends_on/rework/handoff`）、Phase 级依赖和 `flow_gate_results`（`gate_kind=integration_acceptance`、`decision=pass/rework`、`rework_targets`），不要只把图塞进 JSON。~~ **阶段依赖部分已落地（036 阶段 3）**：实际表名是实例级的 `flow_phase_edges`（`edge_kind` 同上），`flow_gate_results` 属阶段 4。见 [阶段图](flow-phase-graph.md)。
 - 当前 `projects` 没有 `operating_mode`；`issues` 没有 `lifecycle_version_id` / `completion_policy`；`issues.status` 仍是硬编码字符串。
 - 当前生产库 139 条 Issue 全部是 `story`，状态只有 `archived` / `done` / `in_progress` / `open`；没有 Bug 生命周期样本，也没有联调验收记录。
 - 单人模式没有“人类完成确认”的独立记录；`record_verdict` 仍可能把任务级验收当成完成。

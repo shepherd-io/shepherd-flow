@@ -400,22 +400,12 @@ def _next_fence(conn: sqlite3.Connection, task_id: str) -> int:
 
 
 def _pending_dependencies(conn: sqlite3.Connection, task_id: str) -> list[str]:
-    """未完成的依赖（表不存在 ⇒ 空：老库没有依赖边这个概念，不阻断）。"""
-    if not guard.has_table(conn, "task_dependencies"):
-        return []
-    try:
-        rows = conn.execute(
-            "SELECT d.depends_on, t.status FROM task_dependencies d "
-            "LEFT JOIN flow_tasks t ON t.id = d.depends_on WHERE d.task_id = ?",
-            (str(task_id),),
-        ).fetchall()
-    except sqlite3.Error:
-        return []
-    return [
-        str(row["depends_on"])
-        for row in rows
-        if str(row["status"] or "").strip().lower() != "done"
-    ]
+    """未完成的依赖（表不存在 ⇒ 空：老库没有依赖边这个概念，不阻断）。
+
+    判定口径只有一份：``phase_graph.unmet_task_dependencies``（读面 ``blocked``
+    与这里的「能不能领取」用同一个函数，不会出现「读面说 blocked、claim 放行」）。
+    """
+    return flow_db.phase_graph.unmet_task_dependencies(conn, task_id)
 
 
 def _verify(
@@ -543,12 +533,54 @@ def _idem_finish(
 _MAX_PHASES = 50
 _MAX_TASKS_PER_PHASE = 200
 
+#: 当前支持的汇合口径：``all`` = 全部入边完成才解锁。
+#: （``any``/``quorum`` 留给后续；**不静默接受**不认识的取值。）
+_SUPPORTED_JOIN_POLICIES = ("all",)
+
+
+def _ref_list(raw: Any) -> list[str]:
+    """``depends_on`` 入参 ⇒ 字符串数组（单值也接受；非数组由调用方报错）。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (str, int)):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return [str(raw).strip()]
+    return [str(item).strip() for item in raw if str(item if item is not None else "").strip()]
+
+
+def _has_cycle(node_count: int, prerequisites: list[list[int]]) -> bool:
+    """``prerequisites[i]`` 是 i 的前置集合；返回是否存在环（DFS 三色）。"""
+    color = [0] * node_count  # 0 未访问 / 1 在栈上 / 2 完成
+
+    def visit(node: int) -> bool:
+        color[node] = 1
+        for prev in prerequisites[node]:
+            if color[prev] == 1:
+                return True
+            if color[prev] == 0 and visit(prev):
+                return True
+        color[node] = 2
+        return False
+
+    return any(color[node] == 0 and visit(node) for node in range(node_count))
+
 
 def _normalize_phases(raw: Any) -> tuple[list[dict[str, Any]], str]:
     """校验并规整「一次建 Issue + Phase/Task」的嵌套入参.
 
     返回 ``(规整后的 phases, 错误文案)``；错误文案非空时 phases 不可用。
     只接受对象数组，避免把任意 JSON 塞进数据库。
+
+    036 · 阶段 3 起多认四个阶段字段（老调用零影响）:
+
+    - ``key`` —— 阶段引用名（不填 = 位置序号）
+    - ``depends_on`` —— 前置阶段（key / 序号 / 标题；**必须无环**，只表达初始偏序）
+    - ``parallel_group`` —— 并行批次（展示用，**不参与解锁**）
+    - ``join_policy`` —— 汇合口径（当前只有 ``all``）
+
+    任务级依赖写在 ``tasks[].depends_on``（``tasks`` 也接受 ``task_templates`` 别名）：
+    裸引用 = 同阶段内的 key / 序号 / 标题；``<阶段>.<任务>`` = 跨阶段引用。
     """
     if raw is None:
         return [], ""
@@ -557,31 +589,132 @@ def _normalize_phases(raw: Any) -> tuple[list[dict[str, Any]], str]:
     if len(raw) > _MAX_PHASES:
         return [], f"phases 最多 {_MAX_PHASES} 个"
     out: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
     for index, item in enumerate(raw, start=1):
         if not isinstance(item, dict):
             return [], f"phases[{index}] 必须是对象"
         title = str(item.get("title") or "").strip()
         if not title:
             return [], f"phases[{index}].title 必填"
-        tasks_raw = item.get("tasks") or []
+        key = str(item.get("key") or "").strip()
+        if key:
+            if key in seen_keys:
+                return [], f"phases[{index}].key 重复：{key}"
+            seen_keys.add(key)
+        join_policy = str(item.get("join_policy") or "all").strip().lower() or "all"
+        if join_policy not in _SUPPORTED_JOIN_POLICIES:
+            return [], (
+                f"phases[{index}].join_policy 目前只支持 "
+                f"{'/'.join(_SUPPORTED_JOIN_POLICIES)}"
+            )
+        raw_deps = item.get("depends_on")
+        if raw_deps is not None and not isinstance(raw_deps, (list, str, int)):
+            return [], f"phases[{index}].depends_on 必须是数组"
+        tasks_raw = item.get("tasks")
+        if tasks_raw is None:
+            tasks_raw = item.get("task_templates") or []
         if not isinstance(tasks_raw, list):
             return [], f"phases[{index}].tasks 必须是数组"
         if len(tasks_raw) > _MAX_TASKS_PER_PHASE:
             return [], f"phases[{index}].tasks 最多 {_MAX_TASKS_PER_PHASE} 个"
-        tasks: list[dict[str, str]] = []
+        tasks: list[dict[str, Any]] = []
+        seen_task_keys: set[str] = set()
         for task_index, task in enumerate(tasks_raw, start=1):
             if not isinstance(task, dict):
                 return [], f"phases[{index}].tasks[{task_index}] 必须是对象"
             task_title = str(task.get("title") or "").strip()
             if not task_title:
                 return [], f"phases[{index}].tasks[{task_index}].title 必填"
+            task_key = str(task.get("key") or "").strip()
+            if task_key:
+                if task_key in seen_task_keys:
+                    return [], f"phases[{index}].tasks[{task_index}].key 重复：{task_key}"
+                seen_task_keys.add(task_key)
+            task_deps = task.get("depends_on")
+            if task_deps is not None and not isinstance(task_deps, (list, str, int)):
+                return [], f"phases[{index}].tasks[{task_index}].depends_on 必须是数组"
             tasks.append(
                 {
+                    "key": task_key,
                     "title": task_title,
                     "assignee": str(task.get("assignee") or "").strip(),
+                    "_depends_on": _ref_list(task_deps),
                 }
             )
-        out.append({"title": title, "tasks": tasks})
+        out.append(
+            {
+                "key": key,
+                "title": title,
+                "parallel_group": str(item.get("parallel_group") or "").strip(),
+                "join_policy": join_policy,
+                "tasks": tasks,
+                "_depends_on": _ref_list(raw_deps),
+            }
+        )
+
+    # ── 阶段引用解析（key 优先，其次位置序号，最后标题）──────────────────
+    phase_refs: dict[str, int] = {}
+    for pos, phase in enumerate(out):
+        if phase["key"]:
+            phase_refs[phase["key"]] = pos
+    for pos in range(len(out)):
+        phase_refs.setdefault(str(pos + 1), pos)
+    for pos, phase in enumerate(out):
+        phase_refs.setdefault(phase["title"], pos)
+
+    for pos, phase in enumerate(out):
+        deps: list[int] = []
+        for ref in phase.pop("_depends_on"):
+            target = phase_refs.get(ref)
+            if target is None:
+                return [], f"phases[{pos + 1}].depends_on 引用未知阶段：{ref}"
+            if target == pos:
+                return [], f"phases[{pos + 1}].depends_on 不能依赖自己"
+            if target not in deps:
+                deps.append(target)
+        phase["depends_on_index"] = deps
+
+    if _has_cycle(len(out), [phase["depends_on_index"] for phase in out]):
+        return [], "phases.depends_on 成环（初始偏序必须无环；返工用 rework_to，不走 depends_on）"
+
+    # ── 任务引用解析（裸引用 = 同阶段；``<阶段>.<任务>`` = 跨阶段）──────────
+    task_refs: list[dict[str, int]] = []
+    for phase in out:
+        refs: dict[str, int] = {}
+        for tpos, task in enumerate(phase["tasks"]):
+            if task["key"]:
+                refs[task["key"]] = tpos
+        for tpos in range(len(phase["tasks"])):
+            refs.setdefault(str(tpos + 1), tpos)
+        for tpos, task in enumerate(phase["tasks"]):
+            refs.setdefault(task["title"], tpos)
+        task_refs.append(refs)
+
+    for pos, phase in enumerate(out):
+        for tpos, task in enumerate(phase["tasks"]):
+            task_deps: list[list[int]] = []
+            for ref in task.pop("_depends_on"):
+                if "." in ref:
+                    phase_ref, _, task_ref = ref.partition(".")
+                    target_phase = phase_refs.get(phase_ref.strip())
+                    if target_phase is None:
+                        return [], (
+                            f"phases[{pos + 1}].tasks[{tpos + 1}].depends_on "
+                            f"引用未知阶段：{phase_ref.strip()}"
+                        )
+                    target_task = task_refs[target_phase].get(task_ref.strip())
+                else:
+                    target_phase = pos
+                    target_task = task_refs[pos].get(ref)
+                if target_task is None:
+                    return [], (
+                        f"phases[{pos + 1}].tasks[{tpos + 1}].depends_on 引用未知任务：{ref}"
+                    )
+                if [target_phase, target_task] == [pos, tpos]:
+                    return [], f"phases[{pos + 1}].tasks[{tpos + 1}].depends_on 不能依赖自己"
+                if [target_phase, target_task] not in task_deps:
+                    task_deps.append([target_phase, target_task])
+            task["depends_on_index"] = task_deps
     return out, ""
 
 
@@ -715,13 +848,27 @@ def create_issue(
 
             phase_results: list[dict[str, Any]] = []
             task_results: list[dict[str, Any]] = []
+            phase_ids: list[str] = []
+            #: ``(phase 下标, task 下标) → task_id``：任务级依赖的解析结果（先建后连）。
+            task_ids: dict[tuple[int, int], str] = {}
+            #: 同上，指向返回体里的 task 行（依赖落地后回填 ``depends_on``）。
+            task_rows: dict[tuple[int, int], dict[str, Any]] = {}
             for phase_index, phase in enumerate(phase_specs, start=1):
                 phase_id = f"phase-{uuid.uuid4().hex[:8]}"
                 conn.execute(
-                    "INSERT INTO flow_phases (id, issue_id, title, sequence) "
-                    "VALUES (?, ?, ?, ?)",
-                    (phase_id, story_id, phase["title"], phase_index),
+                    "INSERT INTO flow_phases"
+                    " (id, issue_id, title, sequence, parallel_group, join_policy) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        phase_id,
+                        story_id,
+                        phase["title"],
+                        phase_index,
+                        phase["parallel_group"],
+                        phase["join_policy"],
+                    ),
                 )
+                phase_ids.append(phase_id)
                 phase_tasks: list[dict[str, Any]] = []
                 for task_index, task in enumerate(phase["tasks"], start=1):
                     task_id = f"task-{uuid.uuid4().hex[:8]}"
@@ -739,6 +886,7 @@ def create_issue(
                             task_assignee,
                         ),
                     )
+                    task_ids[(phase_index - 1, task_index - 1)] = task_id
                     task_row = {
                         "task_id": task_id,
                         "id": task_id,
@@ -747,8 +895,10 @@ def create_issue(
                         "sequence": task_index,
                         "status": "open",
                         "assignee": task_assignee,
+                        "depends_on": [],
                     }
                     task_results.append(task_row)
+                    task_rows[(phase_index - 1, task_index - 1)] = task_row
                     phase_tasks.append(task_row)
                 phase_results.append(
                     {
@@ -757,9 +907,36 @@ def create_issue(
                         "title": phase["title"],
                         "sequence": phase_index,
                         "status": "open",
+                        "parallel_group": phase["parallel_group"],
+                        "join_policy": phase["join_policy"],
+                        "depends_on": [phase_ids[i] for i in phase["depends_on_index"]],
                         "tasks": phase_tasks,
                     }
                 )
+
+            # ── 阶段图落库（036 · 阶段 3）：先建结构，再连边 ──────────────
+            # 结构建完才写边：边表两端都有外键，先写边会拿不到 phase id。
+            # 校验已在 ``_normalize_phases`` 里做完（引用/自环/成环），这里只落库。
+            for phase_index, phase in enumerate(phase_specs):
+                for source_index in phase["depends_on_index"]:
+                    flow_db.phase_graph.record_edge(
+                        conn,
+                        story_id,
+                        phase_ids[source_index],
+                        phase_ids[phase_index],
+                        edge_kind=flow_db.phase_graph.EDGE_DEPENDS_ON,
+                        now_ms=now,
+                    )
+                for task_index, task in enumerate(phase["tasks"]):
+                    dep_ids = [
+                        task_ids[(tp, tt)] for tp, tt in task["depends_on_index"]
+                    ]
+                    if not dep_ids:
+                        continue
+                    task_rows[(phase_index, task_index)]["depends_on"] = dep_ids
+                    flow_db.phase_graph.record_task_dependencies(
+                        conn, task_ids[(phase_index, task_index)], dep_ids, now_ms=now
+                    )
 
             _emit(
                 conn,
@@ -817,6 +994,9 @@ def create_issue(
             return result
     except flow_db.FlowBindingError as exc:
         # 绑定模型拒绝（作用域非法 / 唯一性冲突）：事务已 ROLLBACK，Issue 未落库。
+        return _fail(exc.code, str(exc), **exc.detail)
+    except flow_db.FlowPhaseGraphError as exc:
+        # 阶段图拒绝（引用非法 / depends_on 成环）：整笔回滚，不留半个阶段树。
         return _fail(exc.code, str(exc), **exc.detail)
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))

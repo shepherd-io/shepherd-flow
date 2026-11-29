@@ -244,7 +244,14 @@ async def create_handler(
         # ── flow 参数：按 Flow 模板创建 Phase（共用 flow.templates 逻辑，
         #    支持 coding-flow / ops-flow / test-flow 等）──
         created_phases = [
-            {"id": p.id, "title": p.title, "sequence": p.sequence, "status": p.status}
+            {
+                "id": p.id,
+                "title": p.title,
+                "sequence": p.sequence,
+                "status": p.status,
+                "parallel_group": p.parallel_group,
+                "join_policy": p.join_policy,
+            }
             for p in get_story_phases(s.id)
         ] if flow else []
 

@@ -330,7 +330,10 @@ async def advance_handler(story_id: str) -> str:
         }, ensure_ascii=False)
 
     # All checks passed → advance
-    from ..flow.db import _connect
+    from ..flow.db import _connect, refresh_phase_statuses_on
+
+    # 推进前的阶段状态：用来识别「这次推进解锁了哪些阶段」（可能是多个）。
+    status_before = {phase.id: phase.status for phase in phases}
 
     # 🚧 启动守卫（036 · 阶段 2）：本次推进若把 Issue 从 open/assigned 推进到
     # in_progress（即「开始执行」），必须先有 active 主 Flow。裸 Issue / 未分类行
@@ -359,14 +362,10 @@ async def advance_handler(story_id: str) -> str:
             (current_phase.id,),
         )
 
-        next_idx = current_idx + 1
-        next_phase = None
-        if next_idx < len(phases):
-            next_phase = phases[next_idx]
-            conn.execute(
-                "UPDATE flow_phases SET status = 'in_progress' WHERE id = ?",
-                (next_phase.id,),
-            )
+        # 🔴 依赖驱动解锁（036 · 阶段 3）：不再硬编码「只点亮 i+1」。
+        #    入边（当前阶段）完成的并行分支**同时**解锁；汇合阶段等齐所有入边。
+        #    没有边的老 Issue 走 sequence 顺序模式，行为与改造前一致。
+        refresh_phase_statuses_on(conn, story_id)
 
         if story.status in ("open", "assigned"):
             conn.execute(
@@ -375,6 +374,21 @@ async def advance_handler(story_id: str) -> str:
             )
 
         conn.commit()
+
+    # 本次推进真正解锁的阶段（open/其它 → in_progress），按 sequence 排序。
+    phases_after = get_story_phases(story_id)
+    unlocked = [
+        phase
+        for phase in phases_after
+        if phase.status == "in_progress" and status_before.get(phase.id) != "in_progress"
+    ]
+    next_phase = unlocked[0] if unlocked else None
+    if next_phase is None:
+        # 没有新解锁 ≠ 全做完了：并行图里可能还有别的分支在跑（已是 in_progress）。
+        # 取第一个未完成阶段做「当前在哪个阶段」的告知对象；真全完成才会走到 else 分支。
+        remaining_open = [phase for phase in phases_after if phase.status != "done"]
+        if remaining_open:
+            next_phase = remaining_open[0]
 
     # ── Knock: notify downstream agents ──────────────────
     knock_results: list[str] = []
@@ -403,7 +417,19 @@ async def advance_handler(story_id: str) -> str:
             "title": next_phase.title,
             "new_status": "in_progress",
         }
-        result["remaining_phases"] = len(phases) - next_idx - 1
+        # 并行图里这次推进可能一次解锁多个阶段（汇合阶段之外的并行分支）。
+        if len(unlocked) > 1:
+            result["unlocked_phases"] = [
+                {"id": phase.id, "title": phase.title, "sequence": phase.sequence}
+                for phase in unlocked
+            ]
+        result["remaining_phases"] = len(
+            [
+                phase
+                for phase in phases_after
+                if phase.status != "done" and phase.id != next_phase.id
+            ]
+        )
         if knock_results:
             result["knocks_sent"] = knock_results
         # 推进状态通知：用户知道当前在 Phase 几（框架层发送，不依赖 agent 自觉）
