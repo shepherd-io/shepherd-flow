@@ -233,6 +233,18 @@ def isolated_flow_db(tmp_path, monkeypatch):
 def _make_bound_story(status: str = "in_progress") -> str:
     story = flow_db.create_story(title="探测用需求", user_id="u-probe")
     flow_db.set_story_flow(story.id, PLACEHOLDER_FLOW, "bound")
+    # 036：投影（issues.flow）不等于绑定行 —— 「已绑定的 Story」必须有 active 主 Flow，
+    # 否则启动守卫（assigned / in_progress）会按裸 Issue 拒绝。
+    flow_db.record_flow_binding(
+        story.id,
+        PLACEHOLDER_FLOW,
+        bound_by="test",
+        reason="fixture",
+        source="test",
+        binding_role=flow_db.FLOW_BINDING_PRIMARY,
+        scope_kind=flow_db.FLOW_BINDING_SCOPE_ISSUE,
+        scope_id=story.id,
+    )
     if status != flow_db.get_story_opt(story.id).status:
         flow_db.update_story_status(story.id, status)
     return story.id

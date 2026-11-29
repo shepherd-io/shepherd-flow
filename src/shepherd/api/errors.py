@@ -94,6 +94,15 @@ CODE_OPERATION_NOT_FOUND = "operation_not_found"
 #: active 租约）：客户端的一步动作不同 —— 前者要 stop-confirm 或等窗口，后者要
 #: 先 release。契约 ``Error.code`` enum 已同批回填（本批扩展契约，非漂移）。
 CODE_TAKEOVER_UNCONFIRMED = "takeover_unconfirmed"
+#: 036 绑定主次模型（阶段 2）：主 Flow 唯一 / 作用域 / 历史行不可再写。
+#: 码的**真源**在 ``shepherd.flow.db``（``ERR_*``）；这里登记信封枚举与契约 enum
+#: 的一一对应（``api-v1.yaml`` 同批回填，非漂移）。
+CODE_PRIMARY_FLOW_REQUIRED = "primary_flow_required"
+CODE_PRIMARY_FLOW_CONFLICT = "primary_flow_conflict"
+CODE_PRIMARY_FLOW_SCOPE_INVALID = "primary_flow_scope_invalid"
+CODE_SUB_FLOW_SCOPE_INVALID = "sub_flow_scope_invalid"
+CODE_SUB_FLOW_CONFLICT = "sub_flow_conflict"
+CODE_FLOW_BINDING_SUPERSEDED = "flow_binding_superseded"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -131,6 +140,12 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_NO_CHANGE_SINCE_REJECTION,
         CODE_OPERATION_NOT_FOUND,
         CODE_TAKEOVER_UNCONFIRMED,
+        CODE_PRIMARY_FLOW_REQUIRED,
+        CODE_PRIMARY_FLOW_CONFLICT,
+        CODE_PRIMARY_FLOW_SCOPE_INVALID,
+        CODE_SUB_FLOW_SCOPE_INVALID,
+        CODE_SUB_FLOW_CONFLICT,
+        CODE_FLOW_BINDING_SUPERSEDED,
     }
 )
 

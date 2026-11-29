@@ -247,7 +247,18 @@ def bind_flow(
     """
     flow_db.ensure_schema()
     flow_db.set_story_flow(story_id, flow, FLOW_STATUS_BOUND)
-    flow_db.record_flow_binding(story_id, flow, bound_by=by, reason=reason, source=source)
+    # 036：显式写明「这是主 Flow、作用是 Issue 本身」——不再依赖 DAO 的默认值，
+    # 换主只能 supersede 旧行 + 写新行（同 Issue 第二条 active 主 Flow 会被拒）。
+    flow_db.record_flow_binding(
+        story_id,
+        flow,
+        bound_by=by,
+        reason=reason,
+        source=source,
+        binding_role=flow_db.FLOW_BINDING_PRIMARY,
+        scope_kind=flow_db.FLOW_BINDING_SCOPE_ISSUE,
+        scope_id=story_id,
+    )
     return _phases_for(story_id, flow)
 
 
@@ -476,6 +487,9 @@ def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
             bound_by="framework",
             reason="唯一命中，机械绑定 · single candidate, mechanical bind",
             source=source,
+            binding_role=flow_db.FLOW_BINDING_PRIMARY,
+            scope_kind=flow_db.FLOW_BINDING_SCOPE_ISSUE,
+            scope_id=story.id,
         )
         flow_status = FLOW_STATUS_BOUND
         if t.create_phases:

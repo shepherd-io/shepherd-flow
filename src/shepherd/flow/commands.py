@@ -192,6 +192,13 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_IDEMPOTENCY_MISMATCH: 409,
     CODE_IDEMPOTENCY_IN_PROGRESS: 409,
     CODE_TAKEOVER_UNCONFIRMED: 409,
+    # 036 绑定主次模型（码取自 ``flow.db.ERR_*``，命令层不另起名字）
+    flow_db.ERR_PRIMARY_FLOW_REQUIRED: 409,
+    flow_db.ERR_PRIMARY_FLOW_CONFLICT: 409,
+    flow_db.ERR_PRIMARY_FLOW_SCOPE_INVALID: 400,
+    flow_db.ERR_SUB_FLOW_SCOPE_INVALID: 400,
+    flow_db.ERR_SUB_FLOW_CONFLICT: 409,
+    flow_db.ERR_FLOW_BINDING_SUPERSEDED: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -615,17 +622,24 @@ def create_issue(
     if phase_error:
         return _fail(CODE_INVALID_ARGUMENT, phase_error)
     now = _now(now_ms)
+    flow_s = str(flow or "").strip()
+    #: 兼容投影的取值：有 flow ⇒ ``bound``（与 trigger/工具层同一口径），否则留空。
+    flow_status_s = "bound" if flow_s else ""
     body = {
         "project_id": project_s,
         "title": title_s,
         "content": content,
         "assignee": assignee,
         "story_owner": story_owner,
-        "flow": flow,
+        "flow": flow_s,
         "type": type_s,
         "parent_issue_id": parent_s,
         "phases": phase_specs,
     }
+    if flow_s:
+        # 主绑定走 036 表（六列），事务里**不做**迁移（补列/回填自成事务）⇒ 先按
+        # **本次要写的那个库**自愈（``path`` 可能是 App 显式指定的库，不是模块默认库）。
+        flow_db.ensure_schema(path)
     try:
         with _transaction(conn, path=path) as conn:
             broken = _precondition(conn, "create_issue")
@@ -659,7 +673,7 @@ def create_issue(
                 "(id, title, content, status, assignee, user_id, source_type, source_ref,"
                 " created_by_incarnation, owner, reply_channel, flow, flow_status,"
                 " created_at, updated_at, revision, project_id, type, parent_issue_id) "
-                "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, '',"
+                "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, ?,"
                 " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?, ?)",
                 (
                     story_id,
@@ -670,7 +684,8 @@ def create_issue(
                     str(source_type or ""),
                     str(source_ref or ""),
                     owner_s,
-                    str(flow or ""),
+                    flow_s,
+                    flow_status_s,
                     project_s,
                     type_s,
                     parent_s,
@@ -679,6 +694,24 @@ def create_issue(
             from . import issues as issue_store
 
             issue_key = issue_store.assign_issue_key(conn, story_id, project_s)
+
+            # 🔴 主绑定与 Issue **同一事务**（036 · 阶段 2）：传了 flow 就必须恰好一条
+            # ``primary`` 绑定。任一步失败 ⇒ 整笔 ROLLBACK（_transaction 负责），
+            # 绝不留下「有 issues.flow 但没有主绑定」的半成品。
+            primary_binding: dict[str, Any] | None = None
+            if flow_s:
+                primary_binding = flow_db.record_flow_binding(
+                    story_id,
+                    flow_s,
+                    bound_by=subject.uid or "",
+                    reason="Issue 创建时显式指定流程 · flow given at issue creation",
+                    source="api",
+                    binding_role=flow_db.FLOW_BINDING_PRIMARY,
+                    scope_kind=flow_db.FLOW_BINDING_SCOPE_ISSUE,
+                    scope_id=story_id,
+                    origin=flow_db.FLOW_BINDING_ORIGIN_NATIVE,
+                    conn=conn,
+                )
 
             phase_results: list[dict[str, Any]] = []
             task_results: list[dict[str, Any]] = []
@@ -759,6 +792,21 @@ def create_issue(
                     "story_owner": owner_s,
                     "type": type_s,
                     "parent_issue_id": parent_s,
+                    "flow": flow_s,
+                    "flow_status": flow_status_s,
+                    "primary_flow": (
+                        {
+                            "binding_id": primary_binding.get("binding_id"),
+                            "flow": primary_binding.get("flow"),
+                            "binding_role": primary_binding.get("binding_role"),
+                            "scope_kind": primary_binding.get("scope_kind"),
+                            "scope_id": primary_binding.get("scope_id"),
+                            "state": primary_binding.get("state"),
+                            "origin": primary_binding.get("origin"),
+                        }
+                        if primary_binding
+                        else None
+                    ),
                     "phases": phase_results,
                     "tasks": task_results,
                     "revision": 0,
@@ -767,6 +815,9 @@ def create_issue(
             )
             _idem_finish(conn, credential, key, result)
             return result
+    except flow_db.FlowBindingError as exc:
+        # 绑定模型拒绝（作用域非法 / 唯一性冲突）：事务已 ROLLBACK，Issue 未落库。
+        return _fail(exc.code, str(exc), **exc.detail)
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
     except sqlite3.IntegrityError as exc:

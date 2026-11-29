@@ -113,7 +113,7 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _issue_row(row: sqlite3.Row) -> dict[str, Any]:
+def _issue_row(row: sqlite3.Row, primary_flow: dict[str, Any] | None = None) -> dict[str, Any]:
     keys = row.keys()
     issue_id = str(row["id"] or "")
     return {
@@ -133,9 +133,144 @@ def _issue_row(row: sqlite3.Row) -> dict[str, Any]:
         "story_owner": str(row["story_owner"] or ""),
         "assignee": str(row["assignee"] or ""),
         "flow": str(row["flow"] or ""),
+        # 036：active 主 Flow 投影（没有 ⇒ None）。调用方**不需要**自己从绑定历史里
+        # 猜主次 —— 「谁最后写的谁就是主」正是要被消灭的歧义。
+        "primary_flow": primary_flow,
         "updated_at_ms": db_access.local_ms(row["updated_at"]),
         "created_at_ms": db_access.local_ms(row["created_at"]),
     }
+
+
+#: 绑定行的对外字段（读面**一处**定义；``binding_id`` 是行 id，不是 flow 版本）。
+_BINDING_COLUMNS: tuple[str, ...] = (
+    "id",
+    "flow",
+    "bound_by",
+    "reason",
+    "source",
+    "flow_version",
+    "flow_digest",
+    "binding_role",
+    "scope_kind",
+    "scope_id",
+    "state",
+    "origin",
+    "created_at",
+    "superseded_at_ms",
+)
+
+
+def _binding_columns(conn: sqlite3.Connection) -> set[str]:
+    """``issue_flow_bindings`` 实际有哪些列（036 之前的库缺六列 ⇒ 如实缺）。"""
+    try:
+        rows = conn.execute("PRAGMA table_info(issue_flow_bindings)").fetchall()
+    except sqlite3.Error:
+        return set()
+    return {str(item[1]) for item in rows}
+
+
+def _primary_flow_projection(row: sqlite3.Row) -> dict[str, Any]:
+    """主 Flow 投影（**绑定行是唯一真源**；不读现在的模板文件）。"""
+    keys = set(row.keys())
+
+    def _text(name: str) -> str:
+        return str(row[name] or "") if name in keys else ""
+
+    return {
+        "binding_id": _int(row["id"]) if "id" in keys else 0,
+        "flow": _text("flow"),
+        "flow_version": _text("flow_version"),
+        "flow_digest": _text("flow_digest"),
+        "scope_kind": _text("scope_kind"),
+        "scope_id": _text("scope_id"),
+        "origin": _text("origin"),
+        "bound_at_ms": db_access.local_ms(_text("created_at")),
+    }
+
+
+def _flow_binding_row(row: sqlite3.Row) -> dict[str, Any]:
+    keys = set(row.keys())
+
+    def _text(name: str) -> str:
+        return str(row[name] or "") if name in keys else ""
+
+    stamp = row["superseded_at_ms"] if "superseded_at_ms" in keys else None
+    return {
+        "binding_id": _int(row["id"]) if "id" in keys else 0,
+        "flow": _text("flow"),
+        "binding_role": _text("binding_role"),
+        "scope_kind": _text("scope_kind"),
+        "scope_id": _text("scope_id"),
+        "state": _text("state"),
+        "origin": _text("origin"),
+        "flow_version": _text("flow_version"),
+        "flow_digest": _text("flow_digest"),
+        "bound_by": _text("bound_by"),
+        "reason": _text("reason"),
+        "source": _text("source"),
+        "created_at_ms": db_access.local_ms(_text("created_at")),
+        "superseded_at_ms": None if stamp is None else int(stamp),
+    }
+
+
+def _select_binding_rows(
+    conn: sqlite3.Connection, issue_id: str
+) -> list[sqlite3.Row]:
+    """按**库里实际有的列**读这条 Issue 的全部绑定行（升序 = 历史顺序）。"""
+    columns = _binding_columns(conn)
+    if not columns or "issue_id" not in columns:
+        return []
+    select = ", ".join(name for name in _BINDING_COLUMNS if name in columns)
+    try:
+        return conn.execute(
+            f"SELECT {select} FROM issue_flow_bindings WHERE issue_id = ? ORDER BY id",
+            (issue_id,),
+        ).fetchall()
+    except sqlite3.Error:  # 表形态不认识 ⇒ 如实空（不猜、不伪造主次）
+        return []
+
+
+def _primary_of(rows: list[sqlite3.Row]) -> dict[str, Any] | None:
+    """在绑定行里找 **active 主 Flow**（``binding_role='primary' AND state='active'``）。
+
+    未分类行（``binding_role=''``）、sub Flow、已被 supersede 的行**一概不算**主 Flow
+    —— 1/5 的迁移是 ``strict=False``，歧义行会一直留成未分类；读路径必须能把它们
+    当「没有主 Flow」处理，而不是拿最后一行顶替。
+    """
+    if not rows:
+        return None
+    keys = set(rows[0].keys())
+    if "binding_role" not in keys or "state" not in keys:
+        return None
+    for row in reversed(rows):
+        if str(row["binding_role"] or "") == "primary" and str(row["state"] or "") == "active":
+            return _primary_flow_projection(row)
+    return None
+
+
+def _legacy_binding_projection(
+    conn: sqlite3.Connection, issue_id: str
+) -> dict[str, Any] | None:
+    """036 之前的库：**没有主次概念** ⇒ 按旧读法取最后一条（仅用于未迁移的库）。
+
+    这不是「谁最后写的谁就是主」复活：一旦库里有了 ``binding_role`` 列（迁移跑过），
+    读面一律走 :func:`_primary_of`，未分类行不会被当成主 Flow。这里只服务
+    「整个列都还不存在」的历史库 —— 那时没有 sub / superseded 可言，唯一可行的
+    事实来源就是历史行本身。
+    """
+    columns = _binding_columns(conn)
+    if not columns:
+        return None
+    select = ", ".join(name for name in _BINDING_COLUMNS if name in columns)
+    try:
+        row = conn.execute(
+            f"SELECT {select} FROM issue_flow_bindings WHERE issue_id = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (issue_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return _primary_flow_projection(row) if row is not None else None
 
 
 def _phase_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -308,14 +443,47 @@ def list_issues(
         tuple(params),
     ).fetchall()
 
+    primaries = _primary_flows_for(conn, [str(row["id"] or "") for row in rows])
     return _paginate(
         rows,
         limit=page_size,
-        item_fn=_issue_row,
+        item_fn=lambda row: _issue_row(
+            row, primaries.get(str(row["id"] or ""))
+        ),
         key_fn=lambda row: (row["updated_at"], row["id"]),
         scope=scope,
         secret=secret,
     )
+
+
+def _primary_flows_for(
+    conn: sqlite3.Connection, issue_ids: Iterable[str]
+) -> dict[str, dict[str, Any]]:
+    """一页 Issue 的 active 主 Flow 投影（**一条 SQL**，不做 N+1）。
+
+    缺列 / 缺表 / 旧库 ⇒ 空映射（读面如实「没有主 Flow」，不猜）。
+    """
+    ids = [str(item) for item in issue_ids if str(item or "").strip()]
+    if not ids:
+        return {}
+    columns = _binding_columns(conn)
+    if not {"issue_id", "id", "flow", "binding_role", "state"}.issubset(columns):
+        return {}
+    select = ", ".join(
+        ["issue_id"] + [name for name in _BINDING_COLUMNS if name in columns]
+    )
+    marks = ",".join("?" for _ in ids)
+    try:
+        rows = conn.execute(
+            f"SELECT {select} FROM issue_flow_bindings"
+            f" WHERE issue_id IN ({marks})"
+            "   AND binding_role = 'primary' AND state = 'active'"
+            " ORDER BY id",
+            tuple(ids),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {str(item["issue_id"]): _primary_flow_projection(item) for item in rows}
 
 
 # ── /v1/stories/{id} ─────────────────────────────────────────────────────
@@ -349,6 +517,14 @@ def get_issue(
 
     detail = _issue_row(row)
     resolved = str(row["id"])
+    # 036：绑定历史 + 主 Flow 投影一起给出 —— 调用方不必自己从历史里猜主次。
+    binding_rows = _select_binding_rows(conn, resolved)
+    detail["flow_bindings"] = [_flow_binding_row(item) for item in binding_rows]
+    if "binding_role" not in _binding_columns(conn):
+        # pre-036 的库（列都还没有）：与 GET .../flow 同一口径 —— 按旧读法取最后一条。
+        detail["primary_flow"] = _legacy_binding_projection(conn, resolved)
+    else:
+        detail["primary_flow"] = _primary_of(binding_rows)
     detail["phases"] = [
         _phase_row(item)
         for item in conn.execute(
@@ -425,54 +601,52 @@ def get_issue_by_project_number(
 
 
 def get_story_flow(conn: sqlite3.Connection, story_id: str, uid: str) -> dict[str, Any] | None:
-    """Flow 实例：名称 / **绑定时刻的模板快照** / 绑定状态 + 阶段。
+    """Flow 实例：**主 Flow** / 绑定时刻的模板快照 / 绑定状态 + 阶段。
 
-    ``flow_version`` / ``flow_digest`` 读的是绑定行上的快照（迁移 031），
+    🔴 只认 **active 主 Flow**（``binding_role='primary' AND state='active'``）：
+    曾经这里取 ``ORDER BY id DESC LIMIT 1`` —— 一旦出现 Sub Flow 或 ``superseded``
+    行，它会把**子 Flow / 已停用的历史行**顶成「这条 Issue 的 Flow」。主次由绑定行
+    自己回答，不由写入顺序回答。
+
+    ``flow_version`` / ``flow_digest`` 读的是主绑定行上的快照（迁移 031），
     **不读现在的模板文件** —— 模板后续演化不得改变已绑定 Story 的语义。
     ``snapshot_source`` 如实交代这份值的来源：
 
-    - ``binding`` — 绑定行带快照（本次及以后写的新行）
-    - ``legacy`` — 绑定行是老行（031 之前写的，两列都是空串）：无快照可追溯
-    - ``unbound`` — 这条 Story 根本没有绑定行（``flow`` 可能是空串）
+    - ``binding`` — 主绑定行带快照（031 之后写的新行）
+    - ``legacy`` — 主绑定行是老行（031 之前写的，两列都是空串）：无快照可追溯
+    - ``unbound`` — 没有 active 主 Flow（无绑定 / 都已 supersede / 只有未分类行）
 
     不可见或不存在 ⇒ ``None``。
     """
     story = get_issue(conn, story_id, uid)
     if story is None:
         return None
-    try:
-        binding = conn.execute(
-            "SELECT flow, created_at, flow_version, flow_digest FROM issue_flow_bindings"
-            " WHERE issue_id = ? ORDER BY id DESC LIMIT 1",
-            (story_id,),
-        ).fetchone()
-    except sqlite3.Error:
-        # 031 之前的库：列还不存在 ⇒ 按老行读（不报错、也不假装有快照）。
-        binding = conn.execute(
-            "SELECT flow, created_at FROM issue_flow_bindings WHERE issue_id = ?"
-            " ORDER BY id DESC LIMIT 1",
-            (story_id,),
-        ).fetchone()
-
-    if binding is None:
+    resolved = str(story["issue_id"] or story_id)
+    if "binding_role" not in _binding_columns(conn):
+        # 036 之前的库：还没有主次概念 ⇒ 按旧读法取最后一条（读侧不改写历史，
+        # 也不假装它是「已分类的主 Flow」）。快照列同样可能缺 ⇒ 如实空串。
+        primary = _legacy_binding_projection(conn, resolved)
+    else:
+        primary = _primary_of(_select_binding_rows(conn, resolved))
+    if primary is None:
         flow_name = flow_version = flow_digest = ""
         snapshot_source = "unbound"
         bound_at_ms = 0
     else:
-        keys = set(binding.keys())
-        flow_name = str(binding["flow"] or "")
-        flow_version = str(binding["flow_version"] or "") if "flow_version" in keys else ""
-        flow_digest = str(binding["flow_digest"] or "") if "flow_digest" in keys else ""
+        flow_name = str(primary.get("flow") or "")
+        flow_version = str(primary.get("flow_version") or "")
+        flow_digest = str(primary.get("flow_digest") or "")
         snapshot_source = "binding" if (flow_version or flow_digest) else "legacy"
-        bound_at_ms = db_access.local_ms(binding["created_at"])
+        bound_at_ms = int(primary.get("bound_at_ms") or 0)
     return {
         "story_id": story["id"],
         "flow": flow_name or story["flow"],
-        # 绑定时刻的快照（固化在绑定行上）；老库/老行如实返回空串。
+        # 绑定时刻的快照（固化在主绑定行上）；老行如实返回空串。
         "flow_version": flow_version,
         "flow_digest": flow_digest,
         "snapshot_source": snapshot_source,
         "bound_at_ms": bound_at_ms,
+        "primary_flow": primary,
         "phases": story["phases"],
     }
 

@@ -295,8 +295,8 @@ FLOW_DB_PATH = get_flow_db_path()
 # Backward-compat: keep DB_PATH alias
 DB_PATH = FLOW_DB_PATH
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+def _connect(path: str | None = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(path or DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -519,8 +519,8 @@ def _migrate_issue_parent_column(conn: sqlite3.Connection) -> None:
         )
 
 
-def ensure_schema() -> None:
-    conn = _connect()
+def ensure_schema(path: str | None = None) -> None:
+    conn = _connect(path)
     _migrate_issue_table_names(conn)
     _migrate_issue_column_names(conn)
     _migrate_issue_parent_column(conn)
@@ -2186,6 +2186,7 @@ def record_flow_binding(
     scope_id: str | None = None,
     state: str = FLOW_BINDING_ACTIVE,
     origin: str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict:
     """记录一次 flow 绑定历史（谁绑的 / 何时 / 为什么 · 主次 · 作用域 · 状态）。
 
@@ -2213,6 +2214,9 @@ def record_flow_binding(
         scope_id: 作用域 id；主 Flow 省略 = Issue 自己，子 Flow **必填**
         state: ``active``（默认）| ``superseded``
         origin: ``native``（默认）| ``legacy`` | ``migrated``
+        conn: 复用**调用方事务**里的连接（``commands.create_issue`` 用它把主绑定与
+            Issue 写进同一个事务）。给了 ``conn`` ⇒ 本函数**不** commit / close，
+            也不做迁移（缺列直接报错，调用方先 ``ensure_schema()``）。
 
     Returns:
         落库后的绑定行（:data:`_FLOW_BINDING_FIELDS` 的键集）。
@@ -2225,31 +2229,79 @@ def record_flow_binding(
     sid = (story_id or "").strip()
     if not sid:
         raise ValueError("record_flow_binding: story_id 不能为空")
-    conn = _connect()
-    if "binding_role" not in _table_columns(conn, "issue_flow_bindings"):
-        # 036 之前的库：先自愈（补列 + 分类老行），再按新模型写 —— 不写半套数据。
-        conn.close()
-        ensure_schema()
+    owned = conn is None
+    if owned:
         conn = _connect()
+    try:
+        if "binding_role" not in _table_columns(conn, "issue_flow_bindings"):
+            if not owned:
+                # 调用方事务内**不**做迁移：补列 + 回填必须自成事务，混进别人的
+                # 事务会把判定上下文一起锁住。要求调用方先 ``ensure_schema()``。
+                raise RuntimeError(
+                    "issue_flow_bindings 缺少 036 主次列：写绑定前先 ensure_schema()"
+                )
+            # 036 之前的库：先自愈（补列 + 分类老行），再按新模型写 —— 不写半套数据。
+            conn.close()
+            ensure_schema()
+            conn = _connect()
+        row = _record_flow_binding_body(
+            conn,
+            sid,
+            flow,
+            bound_by=bound_by,
+            reason=reason,
+            source=source,
+            flow_version=flow_version,
+            flow_digest=flow_digest,
+            binding_role=binding_role,
+            scope_kind=scope_kind,
+            scope_id=scope_id,
+            state=state,
+            origin=origin,
+        )
+        if owned:
+            conn.commit()
+        return row
+    finally:
+        if owned:
+            conn.close()
 
+
+def _record_flow_binding_body(
+    conn: sqlite3.Connection,
+    sid: str,
+    flow: str,
+    *,
+    bound_by: str,
+    reason: str,
+    source: str,
+    flow_version: str | None,
+    flow_digest: str | None,
+    binding_role: str | None,
+    scope_kind: str | None,
+    scope_id: str | None,
+    state: str,
+    origin: str | None,
+) -> dict:
+    """落库主体（**不拥有连接**：提交 / 关闭由 :func:`record_flow_binding` 决定）。
+
+    拆出来的唯一理由：``commands.create_issue`` 要在**自己的事务里**原子写主绑定 ——
+    连接归调用方所有 ⇒ 这里一行都不许 ``commit`` / ``close``。
+    """
     role = (binding_role or "").strip().lower() or FLOW_BINDING_PRIMARY
     if role not in FLOW_BINDING_ROLES:
-        conn.close()
         raise ValueError(f"record_flow_binding: 未知 binding_role={binding_role!r}")
     state_v = (state or "").strip().lower() or FLOW_BINDING_ACTIVE
     if state_v not in FLOW_BINDING_STATES:
-        conn.close()
         raise ValueError(f"record_flow_binding: 未知 state={state!r}")
     origin_v = (origin or "").strip().lower() or FLOW_BINDING_ORIGIN_NATIVE
     if origin_v not in FLOW_BINDING_ORIGINS:
-        conn.close()
         raise ValueError(f"record_flow_binding: 未知 origin={origin!r}")
 
     scope_v = (scope_kind or "").strip().lower()
     scope_id_v = (scope_id or "").strip()
     if role == FLOW_BINDING_PRIMARY:
         if scope_v and scope_v != FLOW_BINDING_SCOPE_ISSUE:
-            conn.close()
             raise FlowBindingError(
                 ERR_PRIMARY_FLOW_SCOPE_INVALID,
                 f"主 Flow 的作用域必须是 issue（收到 {scope_v!r}）",
@@ -2258,7 +2310,6 @@ def record_flow_binding(
             )
         scope_v = FLOW_BINDING_SCOPE_ISSUE
         if scope_id_v and scope_id_v != sid:
-            conn.close()
             raise FlowBindingError(
                 ERR_PRIMARY_FLOW_SCOPE_INVALID,
                 f"主 Flow 的 scope_id 必须是 Issue 本身（收到 {scope_id_v!r}）",
@@ -2269,7 +2320,6 @@ def record_flow_binding(
         scope_id_v = sid
     else:
         if scope_v not in FLOW_BINDING_SUB_SCOPES:
-            conn.close()
             raise FlowBindingError(
                 ERR_SUB_FLOW_SCOPE_INVALID,
                 f"子 Flow 的作用域必须是 phase / task（收到 {scope_v!r}）",
@@ -2277,7 +2327,6 @@ def record_flow_binding(
                 scope_kind=scope_v,
             )
         if not scope_id_v:
-            conn.close()
             raise FlowBindingError(
                 ERR_SUB_FLOW_SCOPE_INVALID,
                 "子 Flow 必须给出 scope_id（phase / task 的 id）",
@@ -2295,7 +2344,6 @@ def record_flow_binding(
                 (sid,),
             ).fetchone()
             if clash is not None:
-                conn.close()
                 raise FlowBindingError(
                     ERR_PRIMARY_FLOW_CONFLICT,
                     f"Issue {sid} 已有 active 主 Flow（binding#{clash['id']}={clash['flow']}）",
@@ -2312,7 +2360,6 @@ def record_flow_binding(
                 (scope_v, scope_id_v),
             ).fetchone()
             if clash is not None:
-                conn.close()
                 raise FlowBindingError(
                     ERR_SUB_FLOW_CONFLICT,
                     f"{scope_v} {scope_id_v} 已有 active 子 Flow"
@@ -2346,7 +2393,6 @@ def record_flow_binding(
             ),
         )
     except sqlite3.IntegrityError as exc:  # 并发下预检被绕过 ⇒ 唯一索引兜住
-        conn.close()
         if "FOREIGN KEY" in str(exc).upper():
             # Issue 不存在 / 引用无效 —— 不是绑定模型的事，原样抛出（不冒充冲突）。
             raise
@@ -2367,8 +2413,6 @@ def record_flow_binding(
     row = conn.execute(
         f"SELECT {select} FROM issue_flow_bindings WHERE id = ?", (cur.lastrowid,)
     ).fetchone()
-    conn.commit()
-    conn.close()
     return dict(row) if row else {}
 
 
@@ -2387,7 +2431,9 @@ def list_flow_bindings(story_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def get_primary_flow(issue_id: str) -> dict | None:
+def get_primary_flow(
+    issue_id: str, *, conn: sqlite3.Connection | None = None
+) -> dict | None:
     """这条 Issue 的 **active 主 Flow**（没有 ⇒ ``None``，不猜）· The one primary flow.
 
     🔴 这是「主 Flow 是谁」的**唯一读口**：读面（``primary_flow`` 投影）、启动守卫与
@@ -2400,21 +2446,167 @@ def get_primary_flow(issue_id: str) -> dict | None:
     sid = (issue_id or "").strip()
     if not sid:
         return None
-    conn = _connect()
+    owned = conn is None
+    working = conn if conn is not None else _connect()
     try:
-        columns = _table_columns(conn, "issue_flow_bindings")
+        columns = _table_columns(working, "issue_flow_bindings")
         if "binding_role" not in columns:
             return None
         select = _flow_binding_select(columns)
-        row = conn.execute(
+        row = working.execute(
             f"SELECT {select} FROM issue_flow_bindings"
             " WHERE issue_id = ? AND binding_role = 'primary' AND state = 'active'"
             " ORDER BY id DESC LIMIT 1",
             (sid,),
         ).fetchone()
+        return dict(row) if row else None
     finally:
-        conn.close()
-    return dict(row) if row else None
+        if owned:
+            working.close()
+
+
+def require_primary_flow(
+    issue_id: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+    surface: str = "",
+) -> dict:
+    """🚧 启动守卫：没有 active 主 Flow 的 Issue **不得开始执行** · Startup guard.
+
+    设计依据：「Issue 必须有唯一主 Flow」（[ADR](../../docs/ADR.md)）、
+    生命周期与执行 Flow §3.3。判据只有一条 —— :func:`get_primary_flow` 有行；
+    没有（无绑定 / 绑定都已 supersede / 未分类行 / 036 之前的库）⇒ 一律拒绝，
+    **不猜**哪条历史行「大概就是主 Flow」。
+
+    为什么是一个**可复用函数**而不是散在各入口的判断：真正会把 Issue 推进到
+    ``assigned`` / ``in_progress`` 的路径不止一条（生命周期写入口、工具层推进、
+    将来的分配命令），三条路各写一遍判据就必然漂移。这里只做判定与拒绝，不写库。
+
+    Args:
+        conn: 复用调用方连接（判定必须就是写库的那个连接 —— 另开一个库会在
+            空库上判「没有主 Flow」而误拒，或反过来误放）。
+        surface: 调用点标识（只进错误 ``detail``，供排错定位）。
+
+    Returns:
+        主 Flow 绑定行（:func:`get_primary_flow` 的键集）。
+
+    Raises:
+        FlowBindingError: ``primary_flow_required``（``detail`` 带 ``issue_id`` /
+            ``surface``）。调用方负责把它翻成自己的回话形状。
+    """
+    row = get_primary_flow(issue_id, conn=conn)
+    if row is not None:
+        return row
+    raise FlowBindingError(
+        ERR_PRIMARY_FLOW_REQUIRED,
+        f"Issue {issue_id} 没有 active 主 Flow —— 先绑定主 Flow 才能开始执行"
+        + (f"（{surface}）" if surface else ""),
+        issue_id=str(issue_id or ""),
+        surface=surface,
+    )
+
+
+def supersede_flow_binding(
+    binding_id: int | None = None,
+    *,
+    story_id: str = "",
+    flow: str = "",
+    now_ms: int | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> dict:
+    """显式停用一条绑定：``state='superseded'`` + ``superseded_at_ms``，**不原地改版本**。
+
+    语义（036 · 设计 §3.3「换主 = 新增一行 + 旧行停用」）：
+
+    - 旧行只改 ``state`` 与 ``superseded_at_ms``：``flow`` / ``flow_version`` /
+      ``flow_digest``（绑定时刻的模板快照）**一个字都不动** —— 它是当时的事实。
+    - 停用后该行**不可再写**：再次 supersede 抛 ``flow_binding_superseded``
+      （历史行是终态，不是可反复翻转的开关）。
+    - 停用主 Flow 不会自动选新主：调用方随后用 :func:`record_flow_binding` 显式写
+      新的 ``primary``（唯一性由部分唯一索引兜底，不靠这里放行）。
+    - 未分类行（036 之前的老行、或迁移留作歧义的行）被停用时，按迁移的同一口径
+      补分类（``primary`` / ``issue`` / ``scope_id=issue_id``），否则
+      ``_migrate_flow_binding_roles`` 会把这条老行重新回填成 ``active``。
+
+    定位方式二选一：``binding_id``，或 ``story_id`` + ``flow``（取该 Issue 上
+    ``flow`` 相同的 active 行）。
+
+    Returns:
+        停用后的绑定行（:data:`_FLOW_BINDING_FIELDS` 的键集）。
+
+    Raises:
+        ValueError: 既没给 ``binding_id`` 也没给 ``story_id`` / 全空。
+        KeyError: 找不到目标行（不静默造行）。
+        FlowBindingError: 目标行已是 ``superseded``（``flow_binding_superseded``）。
+    """
+    owned = conn is None
+    working = conn if conn is not None else _connect()
+    try:
+        columns = _table_columns(working, "issue_flow_bindings")
+        if "binding_role" not in columns:
+            raise RuntimeError(
+                "issue_flow_bindings 缺少 036 主次列：停用绑定前先 ensure_schema()"
+            )
+        select = _flow_binding_select(columns)
+        if binding_id is not None:
+            row = working.execute(
+                f"SELECT {select} FROM issue_flow_bindings WHERE id = ?",
+                (int(binding_id),),
+            ).fetchone()
+        else:
+            sid = (story_id or "").strip()
+            flow_v = (flow or "").strip()
+            if not sid or not flow_v:
+                raise ValueError(
+                    "supersede_flow_binding: 需要 binding_id，或 story_id + flow"
+                )
+            row = working.execute(
+                f"SELECT {select} FROM issue_flow_bindings"
+                " WHERE issue_id = ? AND flow = ? AND state = 'active'"
+                " ORDER BY id DESC LIMIT 1",
+                (sid, flow_v),
+            ).fetchone()
+        if row is None:
+            raise KeyError(
+                f"flow binding not found: binding_id={binding_id!r}"
+                f" story_id={story_id!r} flow={flow!r}"
+            )
+        current = dict(row)
+        if current.get("state") == FLOW_BINDING_SUPERSEDED:
+            raise FlowBindingError(
+                ERR_FLOW_BINDING_SUPERSEDED,
+                f"binding#{current.get('binding_id')} 已停用，历史行不可再写",
+                issue_id=current.get("issue_id") or current.get("story_id") or "",
+                binding_id=current.get("binding_id"),
+                flow=current.get("flow") or "",
+            )
+        stamp = int(now_ms if now_ms is not None else _now_ms())
+        # 未分类行：按迁移口径补分类，避免下一次 ensure_schema 把它回填成 active。
+        working.execute(
+            "UPDATE issue_flow_bindings"
+            "   SET state = 'superseded',"
+            "       superseded_at_ms = ?,"
+            "       binding_role = CASE WHEN COALESCE(binding_role, '') = ''"
+            "                           THEN 'primary' ELSE binding_role END,"
+            "       scope_kind = CASE WHEN COALESCE(scope_kind, '') = ''"
+            "                         THEN 'issue' ELSE scope_kind END,"
+            "       scope_id = CASE WHEN COALESCE(scope_id, '') = ''"
+            "                       THEN issue_id ELSE scope_id END,"
+            "       origin = CASE WHEN COALESCE(origin, '') = ''"
+            "                     THEN 'legacy' ELSE origin END"
+            " WHERE id = ?",
+            (stamp, current.get("binding_id")),
+        )
+        fresh = working.execute(
+            f"SELECT {select} FROM issue_flow_bindings WHERE id = ?",
+            (current.get("binding_id"),),
+        ).fetchone()
+        if owned:
+            working.commit()
+        return dict(fresh) if fresh else {}
+    finally:
+        if owned:
+            working.close()
 
 
 def record_story_trigger(
@@ -2573,6 +2765,11 @@ def update_story_status(story_id: str, status: str) -> None:
             _require_story_gate(
                 sid, _gate.ACTION_COMPLETE, conn=conn, surface="db.update_story_status"
             )
+        if norm in ("assigned", "in_progress"):
+            # 🚧 启动守卫（036 · 阶段 2）：没有 active 主 Flow 的 Issue 不得进入
+            # 「已分配 / 进行中」。裸 Issue（含 108 条 unbound）照样可读、可对话，
+            # 只是不能开始 —— 先绑主 Flow（story(flow_bind) / create_issue(flow=…)）。
+            require_primary_flow(sid, conn=conn, surface="db.update_story_status")
         conn.execute(
             "UPDATE issues SET status = ?, "
             "archived_at = NULL, "

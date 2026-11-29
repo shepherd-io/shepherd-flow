@@ -697,6 +697,9 @@ class ApiApp:
                 "type",
                 "status",
                 "parent_issue_id",
+                "flow",
+                "flow_status",
+                "primary_flow",
                 "phases",
                 "tasks",
             ),
@@ -1437,6 +1440,19 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         errors.CODE_DELIVERY_SUPERSEDED,
         errors.CODE_DELIVERY_FROZEN,
         errors.CODE_NO_CHANGE_SINCE_REJECTION,
+        # 036 绑定主次模型：主 Flow 唯一 / 历史行不可再写（客户端按 code 分支）
+        errors.CODE_PRIMARY_FLOW_REQUIRED,
+        errors.CODE_PRIMARY_FLOW_CONFLICT,
+        errors.CODE_SUB_FLOW_CONFLICT,
+        errors.CODE_FLOW_BINDING_SUPERSEDED,
+    }
+)
+
+#: 绑定模型的「作用域不合法」族 ⇒ 400（请求本身语义错，不是并发/状态冲突）。
+_BINDING_SCOPE_CODES: frozenset[str] = frozenset(
+    {
+        errors.CODE_PRIMARY_FLOW_SCOPE_INVALID,
+        errors.CODE_SUB_FLOW_SCOPE_INVALID,
     }
 )
 
@@ -1528,6 +1544,8 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(
             code=errors.CODE_INVALID_ARGUMENT, http_status=400, details=details
         )
+    if code in _BINDING_SCOPE_CODES:
+        return errors.ApiError(code=code, http_status=400, details=details)
     if code in _CONFLICT_CODES:
         return errors.ApiError(
             code=code, http_status=int(result.http_status or 409), details=details

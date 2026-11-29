@@ -226,12 +226,39 @@ class World:
         target.commit()
         return int(cursor.lastrowid or 0)
 
-    def add_flow_binding(self, story_id: str, flow: str, *, conn: sqlite3.Connection | None = None) -> None:
+    def add_flow_binding(
+        self,
+        story_id: str,
+        flow: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+        binding_role: str = "primary",
+        scope_kind: str = "issue",
+        scope_id: str | None = None,
+        state: str = "active",
+        origin: str = "legacy",
+    ) -> None:
+        """写一条**已分类**的绑定行（036：主次/作用域/状态/来源显式给出）。
+
+        默认 = 老行形态：``primary`` / ``issue`` / ``active`` / ``legacy``（快照列留空）。
+        未分类行（``binding_role=''``）不在这个辅助方法里造 —— 那是迁移的输入形态，
+        需要时直接写 SQL。
+        """
         target = conn or self._conn
         target.execute(
-            "INSERT INTO issue_flow_bindings (issue_id, flow, bound_by, reason, source)"
-            " VALUES (?, ?, 'test', '', 'test')",
-            (story_id, flow),
+            "INSERT INTO issue_flow_bindings"
+            " (issue_id, flow, bound_by, reason, source,"
+            "  binding_role, scope_kind, scope_id, state, origin)"
+            " VALUES (?, ?, 'test', '', 'test', ?, ?, ?, ?, ?)",
+            (
+                story_id,
+                flow,
+                binding_role,
+                scope_kind,
+                scope_id if scope_id is not None else story_id,
+                state,
+                origin,
+            ),
         )
         target.commit()
 

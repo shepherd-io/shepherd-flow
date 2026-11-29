@@ -29,11 +29,13 @@ from ..flow.db import (
     check_phase_has_progress_logs,
     check_story_complete,
     ensure_schema,
+    FlowBindingError,
     get_phase_tasks,
     get_issue,
     get_story_phases,
     get_task,
     refresh_phase_statuses,
+    require_primary_flow,
     update_story_status,
     update_task_status,
     write_progress_log,
@@ -329,6 +331,27 @@ async def advance_handler(story_id: str) -> str:
 
     # All checks passed → advance
     from ..flow.db import _connect
+
+    # 🚧 启动守卫（036 · 阶段 2）：本次推进若把 Issue 从 open/assigned 推进到
+    # in_progress（即「开始执行」），必须先有 active 主 Flow。裸 Issue / 未分类行
+    # / 已被 supersede 的行 ⇒ ``primary_flow_required``，什么都不写。
+    if story.status in ("open", "assigned"):
+        try:
+            require_primary_flow(story_id, surface="story_flow.advance")
+        except FlowBindingError as exc:
+            _notify("advance_rejected", story_id, {"reason": str(exc)})
+            return json.dumps(
+                {
+                    "rejected": True,
+                    "error": exc.code,
+                    "reason": str(exc),
+                    "hint": (
+                        "先绑定主 Flow（story(action='flow_bind', flow='<name>')），"
+                        "或建 Issue 时直接给 flow · bind a primary flow before starting"
+                    ),
+                },
+                ensure_ascii=False,
+            )
 
     with _connect() as conn:
         conn.execute(

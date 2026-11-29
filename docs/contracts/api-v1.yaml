@@ -888,6 +888,12 @@ components:
             - invalid_argument
             - invalid_cursor
             - offset_not_supported
+            - primary_flow_required
+            - primary_flow_conflict
+            - primary_flow_scope_invalid
+            - sub_flow_scope_invalid
+            - sub_flow_conflict
+            - flow_binding_superseded
             - rate_limited
             - internal_error
         message: {type: string}
@@ -934,7 +940,22 @@ components:
         revision: {type: integer}
         story_owner: {type: string, description: 派发权归属，与项目 owner 角色无关}
         assignee: {type: string}
-        flow: {type: string}
+        flow:
+          type: string
+          description: >-
+            兼容投影：`issues.flow` 列（旧客户端读它）。**主次真源**是 `primary_flow` /
+            `flow_bindings`；两者不一致时以绑定行为准，本字段只作展示与过渡。
+        flow_status:
+          type: string
+          description: 兼容投影的绑定状态（`bound` / `pending` / `unbound` / 空 = 未登记）
+        primary_flow:
+          oneOf:
+            - $ref: "#/components/schemas/PrimaryFlow"
+            - type: "null"
+          description: >-
+            active 主 Flow 投影（`binding_role='primary' AND state='active'`）。
+            没有主 Flow（无绑定 / 全部 supersede / 只有未分类行）⇒ `null`。
+            调用方**不需要**自己从 `flow_bindings` 历史里猜主次。
         updated_at_ms: {type: integer}
         created_at_ms: {type: integer}
 
@@ -984,6 +1005,58 @@ components:
             tasks:
               type: array
               items: {$ref: "#/components/schemas/Task"}
+            flow_bindings:
+              type: array
+              description: >-
+                绑定历史（按写入顺序升序，**含已停用行**）。主次 / 作用域 / 状态 /
+                来源直接给出：`binding_role` / `scope_kind` / `scope_id` / `state` /
+                `origin`。未分类行（036 迁移留作歧义的）如实给空串 —— 读面不改写历史。
+              items: {$ref: "#/components/schemas/FlowBinding"}
+
+    FlowBinding:
+      type: object
+      properties:
+        binding_id: {type: integer}
+        flow: {type: string}
+        binding_role:
+          type: string
+          enum: ["", primary, sub]
+          description: 空串 = 未分类（036 之前的老行 / 迁移留作歧义的行）
+        scope_kind:
+          type: string
+          enum: ["", issue, phase, task]
+        scope_id: {type: string, description: 作用域 id；主 Flow 恒等于 issue_id}
+        state:
+          type: string
+          enum: ["", active, superseded]
+        origin:
+          type: string
+          enum: ["", native, legacy, migrated]
+        flow_version:
+          type: string
+          description: 绑定时刻模板声明的版本（快照）；无 ⇒ 空串
+        flow_digest:
+          type: string
+          description: 绑定时刻模板文件规范化内容的 sha256（快照）；无 ⇒ 空串
+        bound_by: {type: string}
+        reason: {type: string}
+        source: {type: string}
+        created_at_ms: {type: integer}
+        superseded_at_ms:
+          type: [integer, "null"]
+          description: 停用时刻（epoch ms）；null = 从未停用
+
+    PrimaryFlow:
+      type: object
+      properties:
+        binding_id: {type: integer}
+        flow: {type: string}
+        flow_version: {type: string}
+        flow_digest: {type: string}
+        scope_kind: {type: string, enum: [issue]}
+        scope_id: {type: string}
+        origin: {type: string, enum: [native, legacy, migrated]}
+        bound_at_ms: {type: integer}
 
     Phase:
       type: object
@@ -1034,6 +1107,11 @@ components:
             flow_version / flow_digest 的来源：binding = 绑定行带快照；
             legacy = 老行（两列为空，无快照可追溯）；unbound = 这条 Issue 没有绑定行。
         bound_at_ms: {type: integer}
+        primary_flow:
+          oneOf:
+            - $ref: "#/components/schemas/PrimaryFlow"
+            - type: "null"
+          description: 同 `Issue.primary_flow` —— active 主 Flow 投影；无主 Flow ⇒ null
         phases:
           type: array
           items: {$ref: "#/components/schemas/Phase"}

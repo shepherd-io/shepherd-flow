@@ -67,6 +67,18 @@ def _mk_story(env, story_id="story-notify-0001", title="Notify Story", status="o
     )
     conn.commit()
     conn.close()
+    # 036：推进（open/assigned → in_progress）受启动守卫约束 —— fixture 建的是一条
+    # **已绑定主 Flow** 的 Story，否则 advance 会按裸 Issue 拒绝（primary_flow_required）。
+    flow_db.record_flow_binding(
+        story_id,
+        "notify-flow",
+        bound_by="test",
+        reason="fixture",
+        source="test",
+        binding_role=flow_db.FLOW_BINDING_PRIMARY,
+        scope_kind=flow_db.FLOW_BINDING_SCOPE_ISSUE,
+        scope_id=story_id,
+    )
 
 
 def _mk_phase(env, story_id, title, sequence):

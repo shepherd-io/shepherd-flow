@@ -1,6 +1,6 @@
 # Flow 绑定主次模型：实现说明与迁移
 
-> 类型：设计（实现说明） · 状态：已落地（阶段 1 / 5） · 2026-11-29
+> 类型：设计（实现说明） · 状态：已落地（阶段 1 + 2 / 5） · 2026-11-29
 >
 > 设计依据：[生命周期与执行 Flow](lifecycle-and-execution-flow.md) §3.3、
 > [工作项状态与角色](work-item-status-and-roles.md) §3.0.1 / §8.2、
@@ -17,8 +17,9 @@
 - 唯一性由**部分唯一索引**兜底，不靠调用方自觉。
 - 换主 / 换子 = **新增一行 + 旧行标 `superseded`**，历史行不原地改。
 
-阶段 1 只交付**模型与迁移底座**（列 / 回填 / 索引 / DAO 原语）。`create_issue`
-行为、启动守卫、读模型投影、`supersede` 命令属于阶段 2。
+阶段 1 交付**模型与迁移底座**（列 / 回填 / 索引 / DAO 原语）；阶段 2 交付
+**行为层**：`create_issue` 原子写主绑定、`supersede_flow_binding`、启动守卫、
+读模型投影（`primary_flow` / `flow_bindings`）与 `GET .../flow` 收口。
 
 ## 二、现状审计（落地前只读核对）
 
@@ -149,23 +150,82 @@ CREATE UNIQUE INDEX idx_ifb_sub_scope_active
 不删旧列、不丢历史行、不新增迁移文件（`flow.db` 的表由 `ensure_schema()` 幂等自愈，
 本仓既有约定；`migrations/` 只作可审阅契约）。
 
-## 六、阶段 2 交接清单（本阶段明确未做）
+## 六、阶段 2 落地（行为层）
 
-- `create_issue` 传 `flow` 时在同一事务内原子写 `primary` 绑定，并保留
-  `issues.flow` 兼容投影；重复绑定整笔回滚。
-- 启动守卫：没有 active 主 Flow 的 Issue 不得进入 `assigned` / `in_progress`
-  （错误码 `primary_flow_required`）。前置是「进入执行」的命令入口 —— 目前
-  Issue 级 `assigned` / `in_progress` 迁移尚无命令入口，守卫要落在那一个入口上。
-- 显式 `supersede_flow_binding()`（旧行标 `superseded` + `superseded_at_ms`）。
-- 读模型：`GET /v1/issues/{id}` 的 `flow_bindings` 带新字段 + `primary_flow`
-  投影；`api/reads.py::get_story_flow` 改为走 `get_primary_flow()`。
-- `commands.create_issue`（API 写面）补写主 Flow 绑定（当前只写投影列）。
+### 6.1 命令服务：一处 SQL、一处判定
+
+| 能力 | 入口 | 说明 |
+| --- | --- | --- |
+| 写主绑定 | `db.record_flow_binding(..., conn=…)` | 阶段 1 的 DAO 原语；新增 `conn` 参数 = 在调用方事务内写（`_record_flow_binding_body` 不 commit / close） |
+| 停用绑定 | `db.supersede_flow_binding(binding_id / story_id+flow)` | 只改 `state` + `superseded_at_ms`；旧行再写 ⇒ `flow_binding_superseded` |
+| 主 Flow 读口 | `db.get_primary_flow(issue_id, conn=…)` | 唯一读口；未分类 / sub / superseded 行一律不算 |
+| 启动守卫 | `db.require_primary_flow(issue_id, conn=…, surface=…)` | 可复用判定；没有 active 主 Flow ⇒ `primary_flow_required`，**不写库** |
+| 工具层显式绑定 | `tools/issue.flow_bind_handler` → `trigger.bind_flow` | 收敛到同一条 `record_flow_binding`，不再有第二套 SQL；`FlowBindingError` 原样转成 `rejected` 回话 |
+
+### 6.2 `create_issue`：主绑定与 Issue 同一事务
+
+`commands.create_issue` 的顺序是**判定 → 落 Issue（含 `issues.flow` 投影）→
+落 `primary` 绑定 → 落 Phase/Task → 事件 → 幂等结果**，全部在同一个
+`BEGIN IMMEDIATE` 事务里：
+
+- 传 `flow` ⇒ 恰好一条 `binding_role=primary / scope_kind=issue /
+  scope_id=<issue_id> / state=active / origin=native`；`issues.flow` 与
+  `flow_status='bound'` 作为兼容投影同时写入。
+- 不传 `flow` ⇒ 裸 Issue（`status='open'`、零绑定行、`primary_flow` 为 `null`），
+  **不伪造主 Flow**。
+- 绑定写失败（含 `primary_flow_conflict` / 作用域非法）⇒ 事务 `ROLLBACK`，
+  Issue / Phase / Task / 幂等行都不留；命令层把 `FlowBindingError.code`
+  原样作为信封 code 返回（HTTP 400/409 见 `commands._HTTP_STATUS`）。
+- 事务内**不做**迁移：`ensure_schema(path)` 在事务外先跑（补列 + 回填自成事务）。
+
+### 6.3 启动守卫挂在哪（只读定位的真实入口）
+
+| 入口 | 是否写 `issues.status ∈ {assigned, in_progress}` | 处理 |
+| --- | --- | --- |
+| `db.update_story_status` | 是（`assigned` / `in_progress`） | 加 `require_primary_flow`（判定与写在同一个连接） |
+| `tools/issue_flow.advance_handler` | 是（`open|assigned → in_progress`，直写 SQL） | 推进前先 `require_primary_flow`，拒绝时 `rejected + primary_flow_required`，一行不写 |
+| `commands.claim` / `start_run` | **否**（只写 `task_claims` / `flow_tasks` / `runs`） | 不动：Task 级领取不等于 Issue 进入执行态，硬挂上去只会把租约语义搅乱 |
+| Issue 级 `assigned` 命令 | **不存在**（阶段 3 生命周期状态机才落地） | 不挂在空路径上；守卫函数已就绪，新入口接线即可 |
+
+对存量数据的口径：31 条已分类为 `primary/issue/active` 的 legacy 绑定**照常放行**；
+108 条无绑定的 Issue（以及迁移留作歧义的未分类行）**不可开始** —— 只读、可对话、
+可绑 Flow，只是不能进入 `assigned` / `in_progress`。
+
+`db.reopen_story`（`archived → in_progress`）**不设守卫**：它是恢复既有工作的历史
+路径，不是「开始一份新工作」；这条边界写在这里，免得下一个人以为是漏挂。
+
+### 6.4 读模型
+
+- `GET /v1/issues/{issueId}`（含旧路径 `/v1/stories/{id}` 与项目内短路径）新增
+  `flow_bindings[]`（`binding_role` / `scope_kind` / `scope_id` / `state` / `origin` /
+  快照 / `superseded_at_ms`）与 `primary_flow`（`binding_id` / `flow` / 快照 /
+  `scope_kind` / `scope_id` / `origin` / `bound_at_ms`；无 ⇒ `null`）。
+  未分类行**如实**带空串 role / state，读面不改写历史。
+- 列表 `GET /v1/projects/{id}/issues` 同样带 `primary_flow`（一条 SQL 批量取，
+  不做 N+1）。
+- `GET /v1/issues/{id}/flow` 改为只认 **active 主 Flow**：Sub Flow、`superseded`
+  行、未分类行都顶不掉主 Flow。`snapshot_source`：`binding`（主行带快照）/
+  `legacy`（主行是老行） / `unbound`（没有 active 主 Flow）。
+- 「整个 `binding_role` 列都还不存在」的历史库（pre-036）按旧读法取最后一行、
+  标 `legacy`（`GET .../flow` 与详情 `primary_flow` 同一口径）—— 那时没有
+  sub / superseded 概念，读面不因未迁移而报错；一旦迁移跑过（列存在），未分类
+  行不会被当成主 Flow。
+
+### 6.5 错误码（阶段 2 全部可达）
+
+`primary_flow_required` / `primary_flow_conflict` / `primary_flow_scope_invalid` /
+`sub_flow_scope_invalid` / `sub_flow_conflict` / `flow_binding_superseded`
+（HTTP：required / conflict / superseded = 409，scope_invalid = 400；
+`api/errors.py::ENVELOPE_CODES` 与 `api-v1.yaml` 的 `Error.code` enum 同批登记）。
 
 ## 七、验证
 
 ```bash
-# 本阶段用例（列 / 索引 / 回填 / 歧义 / DAO）
+# 阶段 1（列 / 索引 / 回填 / 歧义 / DAO）
 .venv/bin/python -m pytest tests/test_flow_binding_roles.py -q
+
+# 阶段 2（绑定命令 / supersede / create_issue 原子性 / 读模型 / 启动守卫）
+.venv/bin/python -m pytest tests/test_flow_binding_stage2.py -q
 
 # 相关既有用例（不回归）
 .venv/bin/python -m pytest \
@@ -173,10 +233,14 @@ CREATE UNIQUE INDEX idx_ifb_sub_scope_active
   tests/test_story_binding_to_flow.py \
   tests/test_flow_runtime_schema.py \
   tests/test_unified_story_trigger_delivery.py \
-  tests/test_flow_action_instruction_gate.py -q
+  tests/test_flow_action_instruction_gate.py \
+  tests/test_flow_bound_story_no_reask.py \
+  tests/test_story_flow_notify.py \
+  tests/test_api_contract_conformance.py -q
 ```
 
 生产库形态核对（只读副本上跑，不动线上库）：31 条现有绑定回填为
 `primary/issue/active/legacy`、`scope_id == issue_id`、快照列保持空；
-108 条无绑定 Issue 保持 `unbound`；`migrate_flow_binding_roles(strict=True)`
-返回 `conflicts=[]`。
+108 条无绑定 Issue 保持 `unbound`（`primary_flow = null`、不可开始）；
+`migrate_flow_binding_roles(strict=True)` 返回 `conflicts=[]`。
+

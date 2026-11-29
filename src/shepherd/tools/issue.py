@@ -40,6 +40,7 @@ from ..flow.db import (
     create_phase,
     create_task,
     ensure_schema,
+    FlowBindingError,
     get_phase,
     get_phase_tasks,
     get_issue,
@@ -679,16 +680,21 @@ async def flow_bind_handler(
             phases=_fb_phase_view(phases),
         )
 
-    created = story_trigger.bind_flow(
-        story_id,
-        flow_name,
-        by=_fb_caller(),
-        reason=(reason or "").strip() or _fb_t("reason_default"),
-        # 来源口径（R4/B3）：本工具是**智能体工具通道**（代选/转述），不是人类在
-        # 界面上直接指定 ⇒ 记 `scanner`（机械来源），别冒充「人类显式指定」。
-        # 人类选定的语义由 `reason` + ``BIND_SOURCE_HUMAN``（bind_flow 默认）承担。
-        source=story_trigger.BIND_SOURCE_SCANNER,
-    )
+    try:
+        created = story_trigger.bind_flow(
+            story_id,
+            flow_name,
+            by=_fb_caller(),
+            reason=(reason or "").strip() or _fb_t("reason_default"),
+            # 来源口径（R4/B3）：本工具是**智能体工具通道**（代选/转述），不是人类在
+            # 界面上直接指定 ⇒ 记 `scanner`（机械来源），别冒充「人类显式指定」。
+            # 人类选定的语义由 `reason` + ``BIND_SOURCE_HUMAN``（bind_flow 默认）承担。
+            source=story_trigger.BIND_SOURCE_SCANNER,
+        )
+    except FlowBindingError as exc:
+        # 036 绑定模型拒绝（如已有 active 主 Flow ⇒ primary_flow_conflict）：
+        # 错误码原样交出去，不做「改绑」的静默兜底 —— 换主必须显式 supersede。
+        return _fb_reject(exc.code, str(exc), **exc.detail)
 
     phases_after = get_story_phases(story_id)
     payload: dict[str, Any] = {
