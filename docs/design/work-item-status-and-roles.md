@@ -15,14 +15,16 @@
 
 - **Issue（工作项）** 是对外容器，`type` 为 `story` 或 `bug`。
 - **Task（任务）** 是执行单元，挂在 Phase 下，有独立的领取、执行和完成状态。
-- **Acceptance（验收）不是独立任务**。验收是工作项从 `resolved` 到 `done` 或 `reopen` 的状态迁移，是一次判定；交付记录和验收记录只是证据，不进入任务列表。
+- **Integration acceptance（联调验收）** 是 Flow 里的执行门禁，不是独立任务。它检查多个 Task / 多个角色的产出能否协同工作；可以 `pass` 或 `rework`，不改变 Issue 状态。
+- **Completion confirmation（完成确认）** 是工作项从 `resolved` 到 `done` 或 `reopen` 的生命周期迁移，是一次最终判定；交付记录、联调验收结论和完成确认记录都是证据，不进入任务列表。
 
 ### 1.2 任务不单独验收
 
 - 子任务暂不安排单独验收。
-- Task 由 Task 经办人直接交付；Task `resolved` 只表示执行完成，不等于验收通过。
+- Task 由 Task 经办人直接交付；Task `resolved` 只表示执行完成，不等于联调验收通过，更不等于 Issue 完成。
+- 联调验收发生在 Flow 的 Gate，不在单个 Task 上；多个 Task 的集成结果由 Integrator 判定。
 - Issue 的经办人是这条工作项的总负责人；多 Task 时，Task 经办人对各自任务负责，Issue 经办人对整体交付负责。
-- 最终验收只发生在 Issue 级，验收人是 Issue 的角色。
+- 最终完成确认只发生在 Issue 级，由 Verifier 或人类 Issue owner 执行。
 
 ---
 
@@ -32,10 +34,12 @@
 - **Creator（创建人）**：实际写入这条工作项的人。创建人与报告人可以不同。创建后不可变。
 - **Assigner（分配人）**：最近一次分配动作的执行者。可以是人，也可以是被授权的智能体。随分配动作变化，历史写入角色事件。
 - **Assignee（经办人）**：当前执行责任人，也是这条工作项的总负责人。同一时刻只有一个；为空表示未分配。
-- **Verifier（验收人）**：最终验收责任人。同一时刻只有一个；必须独立于经办人，不能由经办人自己最终验收。
+- **Verifier（完成确认人）**：最终完成确认责任人。同一时刻只有一个；协作模式必须独立于经办人，个人模式投影为人类 Issue owner。Verifier 不负责联调验收，联调验收由 Flow 的 Integrator 执行。
 - **Owner（派发权归属）**：沿用现有 `issues.owner` 的语义，表示这条工作项由谁负责派发和收口。它不是项目 `owner`，也不是经办人。
 
 「当前负责人」不是第六种角色，而是由状态和上述角色算出来的只读投影。
+
+**Flow 角色不是生命周期角色。** 联调验收人（Integrator）、原画、模型、动作、特效、策划、程序、UI、QA 等，都是 Flow 步骤的 `assignee_role`，不是 Issue 生命周期角色。Integrator 可以 `pass` / `rework` 联调 Gate，但不能把 Issue 写成 `done`；最终完成确认只属于 Verifier / 人类 owner。
 
 ---
 
@@ -53,7 +57,7 @@
 - **`open` 待开始**：刚创建，还没有经办人。
   - 当前负责人：派发权归属人；没有指定时，是有分配能力的项目角色。
   - 进入：创建工作项，或从 `assigned` 撤回分配。
-  - 离开：分配为 `assigned`。重复/无效工作项也先分配，再由经办人拒绝、验收人确认关闭，不绕过 `refused`。
+  - 离开：分配为 `assigned`。重复/无效工作项也先分配，再由经办人拒绝、完成确认人确认关闭，不绕过 `refused`。
 - **`assigned` 已分配**：有经办人，但还没开始。
   - 当前负责人：经办人。
   - 进入：从 `open` 分配经办人。
@@ -61,26 +65,26 @@
 - **`in_progress` 进行中**：经办人已开始处理。
   - 当前负责人：经办人。
   - 进入：从 `assigned` 或 `reopen` 开始。
-  - 离开：完成并自测通过进入 `resolved`；判定无需处理进入 `refused`。
-- **`resolved` 已解决**：执行完成、自测通过，等待验收。
-  - 当前负责人：验收人。
-  - 进入：从 `in_progress` 提交解决；必须指定验收人，且验收人通过独立性检查。
-  - 离开：验收通过进入 `done`；验收发现问题进入 `reopen`。
-- **`done` 已验收**：验收通过。
+  - 离开：所有必需 Task `resolved`、所有必需联调 Gate `pass` 后，提交完成确认进入 `resolved`；判定无需处理进入 `refused`。
+- **`resolved` 已解决（待完成确认）**：执行完成、联调验收通过，等待完成确认。
+  - 当前负责人：完成确认人（Verifier）。
+  - 进入：从 `in_progress` 提交解决；必须满足所有 Task 已解决、联调 Gate 已通过；协作模式还必须指定独立完成确认人。
+  - 离开：完成确认通过进入 `done`；完成确认发现问题进入 `reopen`。
+- **`done` 已完成**：完成确认通过。
   - 当前负责人：无。
-  - 进入：从 `resolved` 验收通过。
+  - 进入：从 `resolved` 完成确认通过。
   - 离开：终态。后续发现回归时新建工作项，或另行走特批重开；本版本不提供 `done -> reopen` 的常规路径。
-- **`reopen` 重新打开**：验收发现问题，打回经办人。
+- **`reopen` 重新打开**：完成确认发现问题，打回经办人。
   - 当前负责人：经办人。
-  - 进入：从 `resolved` 验收不通过；或从 `refused` 验收人不同意拒绝结论。
+  - 进入：从 `resolved` 完成确认不通过；或从 `refused` 完成确认人不同意拒绝结论。
   - 离开：经办人重新开始进入 `in_progress`。
-- **`refused` 已拒绝**：经办人执行后判定不需要处理、不是问题或无法复现，等待验收人确认。
-  - 当前负责人：验收人。
-  - 进入：从 `assigned` 或 `in_progress` 由经办人提交拒绝；必须填写拒绝原因，并指定验收人。
-  - 离开：验收人确认拒绝成立进入 `closed`；验收人不同意进入 `reopen`。
+- **`refused` 已拒绝**：经办人执行后判定不需要处理、不是问题或无法复现，等待完成确认人确认。
+  - 当前负责人：完成确认人（Verifier）。
+  - 进入：从 `assigned` 或 `in_progress` 由经办人提交拒绝；必须填写拒绝原因，并指定完成确认人。
+  - 离开：完成确认人确认拒绝成立进入 `closed`；不同意进入 `reopen`。
 - **`closed` 已关闭**：拒绝结论被确认，确认确实不需要处理。
   - 当前负责人：无。
-  - 进入：从 `refused` 由验收人确认。
+  - 进入：从 `refused` 由完成确认人确认。
   - 离开：终态。
 
 ### 3.1 现有 `archived` 与归档
@@ -92,7 +96,7 @@
 - `lifecycle_states.archive_on_enter`：该状态是否自动归档。
 - 默认列表过滤 `archived_at IS NULL`；需要历史时显式 `include_archived=true`。
 
-协作模式下，`done`（已验收）和 `closed`（拒绝确认）进入时自动归档；个人模式下，Issue owner（人类）确认 `done` / `closed` 时自动归档。终态自动归档不再二次要求 archive token；人工提前收口仍走门禁。
+协作模式下，`done`（完成确认通过）和 `closed`（拒绝确认）进入时自动归档；个人模式下，Issue owner（人类）确认 `done` / `closed` 时自动归档。终态自动归档不再二次要求 archive token；人工提前收口仍走门禁。
 
 迁移时保留现有 `status='archived'` 行，回填 `archived_at` 并标记 `legacy_archived`；不直接猜它是 `done` 还是 `closed`。当前生产库 119 条归档中，49 条所有任务完成、65 条部分完成、5 条没有任务，必须按证据分批映射。
 
@@ -104,13 +108,13 @@
 - `assigned -> in_progress`：经办人开始。
 - `assigned -> open`：撤回分配或经办人拒绝接单。
 - `assigned -> refused`：经办人判定无需处理。
-- `in_progress -> resolved`：提交解决。
+- `in_progress -> resolved`：所有必需 Task `resolved`、联调 Gate `pass` 后，提交完成确认。
 - `in_progress -> refused`：经办人判定无需处理。
-- `resolved -> done`：验收通过。
-- `resolved -> reopen`：验收发现问题。
+- `resolved -> done`：完成确认通过。
+- `resolved -> reopen`：完成确认发现问题。
 - `reopen -> in_progress`：经办人重新开始。
-- `refused -> closed`：验收人确认拒绝成立。
-- `refused -> reopen`：验收人不同意拒绝结论。
+- `refused -> closed`：完成确认人确认拒绝成立。
+- `refused -> reopen`：完成确认人不同意拒绝结论。
 
 不允许的迁移：
 
@@ -122,17 +126,17 @@
 
 ### 3.3 一个 bug 的完整走查
 
-以下按协作模式走查；个人模式没有独立验收人，由人类在 `resolved -> done` 和 `refused -> closed` 处确认。
+以下按协作模式走查；个人模式没有独立完成确认人，由人类 Issue owner 在 `resolved -> done` 和 `refused -> closed` 处确认。
 
 - 刚报：`open` 待开始，没有经办人；当前负责人是派发权归属人，没有指定时是分配能力角色。
 - 分配：`assigned` 已分配，经办人是开发；当前负责人变成经办人。
 - 开始：`in_progress` 进行中；当前负责人仍是经办人。
-- 解决：开发完成并自测通过，`resolved` 已解决；必须指定验收人，当前负责人变成验收人。
-- 验收通过：`done` 已验收；当前负责人为空，同时写 `archived_at`。
-- 验收打回：`reopen` 重新打开；当前负责人回到经办人。
-- 开发认为不是问题：`refused` 已拒绝；当前负责人变成验收人。
-- 验收人确认不需要处理：`closed` 已关闭；当前负责人为空，同时写 `archived_at`。
-- 验收人不同意拒绝：`reopen` 重新打开；当前负责人回到经办人。
+- 解决：开发完成、联调/回归 Gate 通过，`resolved` 已解决；协作模式必须指定完成确认人，当前负责人变成完成确认人。
+- 完成确认通过：`done` 已完成；当前负责人为空，同时写 `archived_at`。
+- 完成确认打回：`reopen` 重新打开；当前负责人回到经办人。
+- 开发认为不是问题：`refused` 已拒绝；当前负责人变成完成确认人。
+- 完成确认人确认不需要处理：`closed` 已关闭；当前负责人为空，同时写 `archived_at`。
+- 完成确认人不同意拒绝：`reopen` 重新打开；当前负责人回到经办人。
 
 ---
 
@@ -149,7 +153,7 @@
 - `open` 且 `owner` 非空：`user`，role 为 `owner`。
 - `open` 且 `owner` 为空：`role`，角色为有分配能力的项目角色。
 - `assigned`、`in_progress`、`reopen`：`user`，role 为 `assignee`。
-- `resolved`、`refused`：`user`，role 为 `verifier`；个人模式下 `verifier` 投影为 `human_owner`，确认人固定为 Issue owner。
+- `resolved`、`refused`：`user`，role 为 `verifier`；这里的 verifier 是完成确认人，不是联调验收人。个人模式下 `verifier` 投影为 `human_owner`，确认人固定为 Issue owner。
 - `done`、`closed`：`none`。
 - 历史 `archived`：`none`，标记 `legacy_archived`。
 
@@ -183,14 +187,15 @@
 
 写接口显式表达迁移，不用通用 `PATCH status`。动态生命周期统一走迁移动作：
 
+- `POST /v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions`：联调验收 Gate 的 `pass` / `rework`；body 带 `reason`、`evidence`、`rework_targets`、`idempotency_key`。这是 Flow 写接口，不是状态迁移。
 - `POST /v1/issues/{issueId}/transitions/{actionKey}`：按当前生命周期版本校验，body 带 `reason`、`evidence`、`verifier_uid`、`idempotency_key`。
 - `POST /v1/issues/{issueId}/assignments`：分配或改派。
 - `POST /v1/issues/{issueId}/start`：经办人开始。
-- `POST /v1/issues/{issueId}/resolve`：提交解决，body 可带交付/自测证据和 `verifier_uid`。
-- `POST /v1/issues/{issueId}/verify`：验收，body 为 `decision`（`pass` 或 `reopen`）、`evidence`、`reason`。个人模式下这是人类确认动作，不要求验收人。
+- `POST /v1/issues/{issueId}/resolve`：提交完成确认，body 可带交付/自测证据、联调 Gate 结论和 `verifier_uid`；守卫要求所有必需 Task 已解决、必需 Gate 已通过。
+- `POST /v1/issues/{issueId}/verify`：完成确认，body 为 `decision`（`pass` 或 `reopen`）、`evidence`、`reason`。这是兼容名，语义是完成确认，不是联调验收；个人模式下由人类 owner 执行。
 - `POST /v1/issues/{issueId}/refuse`：经办人拒绝处理。
 - `POST /v1/issues/{issueId}/close`：确认拒绝或人工关闭。
-- `POST /v1/issues/{issueId}/reopen`：打回或重新打开。
+- `POST /v1/issues/{issueId}/reopen`：完成确认打回或重新打开。
 
 旧的具体动作端点可以保留为 `transitions` 的别名；新客户端只依赖 `available_actions`。
 
@@ -207,25 +212,30 @@
 执行能力：
 
 - Issue 的 `assignee` 可以开始、提交解决、拒绝处理。
-- Task 的 `assignee` 可以执行和交付自己的任务，但不能做 Issue 级最终验收。
+- Task 的 `assignee` 可以执行和交付自己的任务，但不能做 Issue 级完成确认。
 
-验收能力：
+联调验收与完成确认能力：
 
-- 协作模式：Issue 的 `verifier` 才能验收；必须通过独立性检查：`verifier.uid != assignee.uid`，且 `verifier.owner_uid != assignee.owner_uid`。
-- 个人模式：没有独立验收人；由 Issue owner（人类）确认 `resolved -> done` 或 `refused -> closed`。Issue owner 是智能体时直接拒绝 `human_owner_required`，不回落到项目 owner 或其他成员。
-- 智能体不能代替人类做个人模式确认；智能体只能推进到 `resolved` 或提交拒绝。
-- 项目 `maintainer` 有验收能力，但不能绕过独立性；自己是经办人时仍然拒绝。
+- 联调验收：由当前 Flow Gate 的 Integrator（或 `gate_policy` 指定的审批人）执行；可以 `pass` / `rework`，不能写 Issue `done`。Integrator 可以是人，也可以是智能体；个人模式下默认由人类 owner 担任。
+- 完成确认：协作模式：Issue 的 `verifier` 才能确认；必须通过独立性检查：`verifier.uid != assignee.uid`，且 `verifier.owner_uid != assignee.owner_uid`。
+- 个人模式：没有独立完成确认人；由 Issue owner（人类）确认 `resolved -> done` 或 `refused -> closed`。Issue owner 是智能体时直接拒绝 `human_owner_required`，不回落到项目 owner 或其他成员。
+- 智能体不能代替人类做个人模式完成确认；智能体只能推进到 `resolved`、执行联调 Gate 或提交拒绝。
+- 项目 `maintainer` 有完成确认能力，但不能绕过独立性；自己是经办人时仍然拒绝。
 
 错误码：
 
 - `invalid_transition`：当前状态不允许该迁移。
-- `verifier_required`：协作模式进入 `resolved` 或 `refused` 时没有验收人。
-- `self_acceptance`：验收人与经办人同一责任主体。
+- `integration_gate_required`：进入 `resolved` 时缺少必需的联调 Gate 结论。
+- `integration_gate_failed`：联调 Gate 未通过，不能进入 `resolved`。
+- `not_integrator`：不是当前 Gate 的 Integrator / 审批人。
+- `rework_target_required`：联调 Gate 判 `rework` 但没有指定返工目标。
+- `verifier_required`：协作模式进入 `resolved` 或 `refused` 时没有完成确认人。
+- `self_acceptance`：完成确认人与经办人同一责任主体。
 - `human_confirmation_required`：个人模式完成时没有人类确认。
 - `not_human`：个人模式确认人不是人类主体。
 - `human_owner_required`：个人模式完成时 Issue owner 不是人类，无法确认。
 - `not_assignee`：只有经办人能开始、提交解决或拒绝处理。
-- `not_verifier`：只有验收人能验收、确认拒绝或打回。
+- `not_verifier`：只有完成确认人能确认拒绝或打回。
 - `reason_required`：关闭、拒绝、打回时缺少原因。
 - `already_terminal`：对 `done` 或 `closed` 做常规状态迁移。
 - `lifecycle_version_retired`：工作项绑定的生命周期版本已停用。
@@ -273,26 +283,38 @@
 
 状态迁移继续写 `domain_events`，`resource_type = issue`，`action` 使用 `issue.assigned`、`issue.started`、`issue.resolved`、`issue.done`、`issue.reopened`、`issue.refused`、`issue.closed` 等稳定名字。
 
-### 8.3 Task
+### 8.3 Flow Gate
+
+`flow_gate_results`（只追加，不可改）：
+
+- `gate_result_id`、`issue_id`、`binding_id`、`phase_id`、`gate_key`、`gate_kind`。
+- `decision`：`pass` / `rework`。
+- `decided_by`、`reason`、`evidence_json`、`rework_targets_json`、`created_at_ms`。
+- 同一 `binding_id + gate_key` 的每条结论都是一次历史；读模型取最新一条有效结论。
+- `gate_kind=integration_acceptance` 的 `pass` 是 `in_progress -> resolved` 的必要证据；`rework` 只能触发返工，不能推进 Issue。
+- 不在 `issues` 上新增 `integration_gate_passed` 布尔列；状态守卫读 Gate 结果，避免第二真相。
+
+### 8.4 Task
 
 - `flow_tasks.assignee` 保留，表示任务执行人。
 - Task 不新增 `verifier_uid`，也不设独立验收状态。
 - Task 核心状态：`open`、`assigned`、`in_progress`、`resolved`。
-- Task `resolved` 表示执行完成、交付物已提交，不等于 Issue 验收通过。
+- Task `resolved` 表示执行完成、交付物已提交，不等于联调验收通过，也不等于 Issue 完成确认通过。
 - Task `resolved` 可以关联 `delivery_manifests` 作为执行证据；不再产生任务级 `acceptance_tasks` 结论。
 - 历史 `done` 保留为 `legacy_done`；新流程不再由任务级验收写 `done`。
-- Issue 进入 `resolved` 的前置条件：所有 Task `resolved` 或历史 `done`，且有自测/交付证据。
-- Issue 验收通过后，Task 不再单独改状态；需要展示「已收口」时由读模型按父 Issue 终态派生。
+- Issue 进入 `resolved` 的前置条件：所有 Task `resolved` 或历史 `done`，所有必需联调 Gate `pass`，且有自测/交付证据。
+- Issue 完成确认通过后，Task 不再单独改状态；需要展示「已收口」时由读模型按父 Issue 终态派生。
 - Issue 被 `reopen` 时，相关 Task 从 `resolved` 回到 `in_progress`。
-- Issue 的经办人是总负责人；多 Task 时，Issue 经办人负责整体交付和提交验收。
+- Issue 的经办人是总负责人；多 Task 时，Issue 经办人负责整体交付和提交完成确认。
 
-### 8.4 迁移
+### 8.5 迁移
 
 - 只加列、加事件表、加索引，不删除现有状态值。
 - `open` 且有 `assignee` 的历史行不自动改写；doctor 报告不一致，由数据清理决定。
-- 历史 `done` 不回填 `verifier_uid`；标记 `legacy_done`，不参与新验收校验，也不能走新的 `verify` 接口。
+- 历史 `done` 不回填 `verifier_uid`；标记 `legacy_done`，不参与新完成确认校验，也不能走新的 `verify` 接口。
 - 历史 `archived` 保留，标记 `legacy_archived`；有完整任务/交付证据的再映射 `done`，没有证据的留待人工分类，不静默算完成。
 - Task 的 `open` 且有 `assignee` 的历史行回填 `assigned`；历史 `done` 标记 `legacy_done`，不再由任务验收写入。
+- `flow_gate_results` 新表只追加；历史 Issue 没有 Gate 记录的，按“该 Flow 无 Gate”空真处理，不伪造 `pass`。
 - 历史角色只在信息明确时回填；不明确就留空。
 - 迁移幂等；`ensure_schema()` 与迁移器建同样结构；doctor 增加列和表检查。
 
@@ -306,15 +328,19 @@
 - 八个默认状态的迁移矩阵完整：允许的能走通，不允许的返回 `invalid_transition`。
 - `open` 未分配时当前负责人是派发权归属人；没有指定时是分配能力角色。
 - `assigned`、`in_progress`、`reopen` 的当前负责人是经办人。
-- `resolved`、`refused` 的当前负责人是验收人；个人模式下是人类确认人。
+- `resolved`、`refused` 的当前负责人是完成确认人；个人模式下是人类 Issue owner。
+- `resolved` 表示联调验收已通过，不是“已验收完成”。
 - `done`、`closed` 的当前负责人为空，并写入 `archived_at`。
-- 协作模式下 `resolved` 和 `refused` 没有验收人时拒绝迁移。
+- 协作模式下 `resolved` 和 `refused` 没有完成确认人时拒绝迁移。
+- 联调验收 Gate 必须有 `pass` / `rework` 结论；`rework` 必须指定返工目标，且不能推进 Issue。
+- `in_progress -> resolved` 必须同时满足所有 Task 已解决、所有必需联调 Gate 已通过。
+- `resolved -> done` 只能通过完成确认；联调验收 Gate 不能直接写 `done`。
 - 个人模式下没有人类确认时不能完成；智能体不能代确认。
-- 经办人不能最终验收自己；同一 owner 的两个智能体也不能互相验收。
+- 经办人不能最终完成确认自己；同一 owner 的两个智能体也不能互相完成确认。
 - `done` 和 `closed` 是终态，不能被常规迁移改回。
 - 拒绝必须有原因；确认关闭必须有原因；打回必须有原因。
 - Task 有 `open/assigned/in_progress/resolved`；Task 不能单独验收，返回 `task_acceptance_not_supported`。
-- Issue `resolved` 前所有 Task 必须 `resolved` 或历史 `done`。
+- Issue `resolved` 前所有 Task 必须 `resolved` 或历史 `done`，且所有必需联调 Gate 已 `pass`。
 - Issue 列表按 `status`、`assignee_uid`、`verifier_uid`、`include_archived` 过滤稳定。
 - 历史 `done`、`archived` 不被新校验误伤。
 

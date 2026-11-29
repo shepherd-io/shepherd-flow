@@ -6,7 +6,7 @@
 ## 一句话模型
 
 > **Issue（工作项）** 是容器，`type` 决定它是需求还是缺陷；**Task（任务）** 是执行单元，
-> 承载领取、交付、验收；**Phase（阶段）** 只是任务的排序分组。
+> 承载领取与交付；**Phase（阶段）** 是任务的排序分组；联调验收在 Flow Gate，最终完成确认在 Issue 生命周期。
 
 ## 层级
 
@@ -16,8 +16,8 @@ Project（项目）
     ├── Phase（阶段，可 0..n；bug 默认 1 个）
     │   └── Task（任务，至少 1 个）
     │       ├── Claim（领取 / 租约）
-    │       ├── Delivery（交付）
-    │       └── Acceptance（验收）
+    │       └── Delivery（交付）
+    ├── Flow Gate（联调验收，可选，按 Flow 绑定）
     └── parent_issue_id（可选，bug → 所属需求）
 ```
 
@@ -31,7 +31,7 @@ Project（项目）
   - `bug`（缺陷）：已有需求没做好的部分
   - 预留但不实现：`chore`（杂务）、`spike`（调研）
 - **Task（任务）** —— 执行单元，**不是 Issue 类型**
-  - 有独立的领取、交付、验收；一个 Issue 至少一个 Task
+  - 有独立的领取、交付；不单独验收；一个 Issue 至少一个 Task
   - 不等同于 Jira 的 Task 类型（那是 backlog 项）
 - **Phase（阶段）** —— 任务的排序与分组，**不是状态**
 - **Project（项目）** —— 授权与可见性边界。`issues.project_id` 是**唯一真相**，
@@ -41,18 +41,21 @@ Project（项目）
 - **Creator（创建人）** —— 实际写入工作项的人；可以与报告人不同。创建后不可变
 - **Assigner（分配人）** —— 最近一次分配动作的执行者；随分配动作变化，历史写入角色事件
 - **Assignee（经办人）** —— 当前执行责任人；同一时刻只有一个，为空表示未分配
-- **Verifier（验收人）** —— 协作模式下的最终验收责任人；必须独立于经办人。个人模式没有独立验收人，由人类确认完成
+- **Verifier（完成确认人）** —— 协作模式下的最终完成确认责任人；必须独立于经办人。个人模式没有独立完成确认人，由人类 Issue owner 确认
+- **Integrator（联调验收人）** —— Flow 角色，不是生命周期角色；负责联调验收 Gate 的 `pass` / `rework`，不能直接写 Issue `done`
 - **Current responsible（当前负责人）** —— 由状态与角色派生的只读投影，不是第六种角色
 - **Lifecycle definition（生命周期定义）** —— 一组状态、迁移、角色与完成策略的版本化定义；需求、Bug 各自绑定，不再共用全局状态枚举
 - **Lifecycle version（生命周期版本）** —— 已发布、不可变的状态机快照；Issue 创建时固定版本，编辑只影响新 Issue
 - **Execution Flow（执行 Flow）** —— 「一件事怎么做」的可复用方法，包含步骤、检查点、工具与拆解建议；可以绑定在 Issue、Phase 或 Task 上，不定义 Issue 状态
 - **Flow binding（Flow 绑定）** —— 把某个 Flow 版本绑定到 issue / phase / task 作用域，独立固定版本
-- **Operating mode（运行模式）** —— `solo` 个人模式 / `team` 协作模式；决定完成守则由人类确认还是独立验收人执行
+- **Integration acceptance（联调验收）** —— Flow 里的执行门禁，检查多个 Task / 多个角色的产出能否协同工作；可以 `pass` / `rework`，不改变 Issue 状态，不是独立 Task
+- **Completion confirmation（完成确认）** —— Issue 从 `resolved` 到 `done`（通过）或 `reopen`（打回）的生命周期迁移；最终收口，不是联调验收
+- **Operating mode（运行模式）** —— `solo` 个人模式 / `team` 协作模式；决定完成守则由人类确认还是独立完成确认人执行
 - **Archive（归档）** —— 生命周期标记 `archived_at`，不是业务状态；`done` / `closed` 进入终态时自动写，人工提前归档也可写
 - **Delivery（交付）** —— 一次不可变的交付快照（artifacts / env / commands + 摘要）
-- **Acceptance（验收）** —— 工作项从 `resolved` 到 `done`（通过）或 `reopen`（打回）的一次状态迁移与判定；**不是独立 Task**。交付记录与验收记录是这次判定的证据
+- **Acceptance（验收）** —— 广义词，必须带限定：`Integration acceptance`（Flow Gate）或 `Completion confirmation`（Lifecycle）。不再用裸词表示单一动作
 - **Claim / Lease / Fence（领取 / 租约 / 栅栏）** —— 执行权与防并发
-- **Gate（门禁）** —— 发布前的阻断检查
+- **Gate（门禁）** —— 阻断检查；`Flow Gate` 是联调验收门禁，`release gate` 是发布/完成门禁，两者不是同一个东西
 
 ### 工作项状态（默认生命周期种子）
 
@@ -61,10 +64,10 @@ Project（项目）
 - `open` —— 待开始，还没有经办人
 - `assigned` —— 已分配，有经办人但尚未开始
 - `in_progress` —— 进行中
-- `resolved` —— 已解决，等待验收或人类确认
-- `done` —— 已验收，验收通过
-- `reopen` —— 重新打开，验收发现问题打回经办人
-- `refused` —— 已拒绝，经办人判定无需处理，等待验收人确认
+- `resolved` —— 执行完成、联调验收通过，等待完成确认
+- `done` —— 完成确认通过，终态
+- `reopen` —— 重新打开，完成确认发现问题打回经办人
+- `refused` —— 已拒绝，经办人判定无需处理，等待完成确认人确认
 - `closed` —— 已关闭，拒绝结论被确认，终态
 - `archived` —— 历史兼容状态；新模型用 `archived_at` 表示归档，不作为业务状态
 
@@ -93,7 +96,7 @@ Project（项目）
 ## 物理表名
 
 - `issues` —— 工作项（原 `flow_stories`）
-- `issue_flow_bindings` / `issue_triggers` / `issue_owner_log` / `issue_approvals` / `issue_phase_approvals`
+- `issue_flow_bindings` / `issue_triggers` / `issue_owner_log` / `issue_approvals` / `issue_phase_approvals` / `flow_gate_results`
 - 项目归属不另设表：`issues.project_id` 是唯一真相（旧 `legacy_story_project_bindings` 已退役删除）
 
 旧库由 `ensure_schema()` 里的 `_migrate_issue_table_names()` 一次性改名；

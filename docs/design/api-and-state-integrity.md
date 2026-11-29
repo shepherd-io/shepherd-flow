@@ -120,7 +120,7 @@ Git 账号默认只发给人类。智能体在 commit 里用作者名表达「�
 
 任务级 `assignee` 独立判定，不折进角色。
 
-**项目角色不是工作项角色。** 工作项上还有报告人、创建人、分配人、经办人、验收人五种角色，以及由状态派生的「当前负责人」。项目 `maintainer` 有验收能力，但仍然是经办人本人或同一 owner 时不能最终验收。需求、Bug 是两个生命周期家族；状态、迁移和完成守则从生命周期版本读取，执行步骤从 Flow 版本读取。完整模型见 [工作项状态与角色](work-item-status-and-roles.md) 与 [生命周期与执行 Flow](workflow-definitions.md)。
+**项目角色不是工作项角色。** 工作项上还有报告人、创建人、分配人、经办人、完成确认人五类角色，以及由状态派生的「当前负责人」。项目 `maintainer` 有完成确认能力，但仍然是经办人本人或同一 owner 时不能最终完成确认。需求、Bug 是两个生命周期家族；状态、迁移和完成守则从生命周期版本读取，执行步骤从 Flow 版本读取。完整模型见 [工作项状态与角色](work-item-status-and-roles.md) 与 [生命周期与执行 Flow](workflow-definitions.md)。
 
 ---
 
@@ -210,15 +210,17 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 
 至少一条 artifact 必须有 `sha256`。LFS 的 `oid` 本身就是内容哈希，验证成本为零。
 
-**对外工作项模型里，验收不是一个独立 Task。** 它是工作项从 `resolved` 到 `done`（通过）或 `reopen`（打回）的状态迁移与判定；`delivery_manifests` / `acceptance_tasks` 是这次判定的证据与审计记录，不进入任务列表。工作项上的验收人角色、当前负责人和状态迁移见 [工作项状态与角色](work-item-status-and-roles.md)。
+**对外工作项模型里，验收分两层，不再是一个笼统动作。** **联调验收**是 Flow 里的 Gate，负责检查多个 Task / 多个角色的产出能否协同工作，可以 `pass` / `rework`，不改变 Issue 状态；它不进入任务列表，也不是独立 Task。**完成确认**是工作项从 `resolved` 到 `done`（通过）或 `reopen`（打回）的生命周期迁移；`delivery_manifests` / `flow_gate_results` / 完成确认记录是这次判定的证据与审计记录。工作项上的完成确认人角色、当前负责人和状态迁移见 [工作项状态与角色](work-item-status-and-roles.md)。
 
-### 8.2 独立验收的判据在 owner 级
+### 8.2 独立完成确认的判据在 owner 级
 
 只比 uid 不够。同一个人可以开两个智能体，agent-1 交付、agent-2 验收，uid 不同但责任主体相同，等于自己验自己。
 
 判据：
 
-> 验收人 uid 不同于交付人 uid，**且** 两者 `owner_uid` 不同。
+> 完成确认人 uid 不同于交付人 uid，**且** 两者 `owner_uid` 不同。
+
+联调验收不要求 owner 级独立：Integrator 可以是项目内的技术负责人/QA，也可以由智能体执行；但应避免“唯一交付人自己判自己”，需要时用 `gate_policy=all_required` 或指定独立 Integrator。最终完成确认仍按上面的 owner 级判据。
 
 归属从哪来（2026-11 适配）：内核 `flow.db` 没有 `accounts` 表，责任主体记在**凭据行**
 `agent_keys.owner_uid`（迁移 030）。铸令牌时 `mint --owner-uid` 登记；认证链
@@ -227,11 +229,13 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 **不允许**退化成 uid 级比较；补登记用 `key rotate --key <旧> --owner-uid <主体>`。
 `python -m shepherd.api --check` 会把 owner 为空的 active 凭据列成 WARN（只列 uid）。
 
-副作用要说清：一个人加一个智能体的团队无法完成最终验收。同一 owner 下的结论只能标 `self_review`，不推进状态，只能作预检。
+副作用要说清：`team` 模式下，一个人加一个智能体的团队无法满足独立完成确认。同一 owner 下的结论只能标 `self_review`，不推进状态，只能作预检。`solo` 模式不需要独立完成确认人，由人类 Issue owner 确认；智能体不能代确认。
 
 ### 8.3 结论不可覆盖
 
-验收结论写入后不可修改，由触发器保证。退回后要「再验」，就是**新的一次交付 + 新的一次验收**，不是改旧行。历史证据与结论全部保留。
+完成确认结论写入后不可修改，由触发器保证。退回后要「再确认」，就是**新的一次交付 + 新的一次完成确认**，不是改旧行。历史证据与结论全部保留。
+
+联调验收结论同样只追加：`flow_gate_results` 一行一次结论，`rework` 后重跑生成新行，不更新旧行。
 
 新交付顶替旧交付时，旧的 `accepted` 变 `superseded`，但门禁只认任务上 `verified_delivery_id` 指向的那一条。「曾经通过过」不算。
 
@@ -351,7 +355,7 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 - 授权：`project_members`、`pending_grants`、`project_field_defs`
 - 领取：`task_claims`、`task_dependencies`
 - 执行：`runs`
-- 交付：`delivery_manifests`、`acceptance_tasks`
+- 交付：`delivery_manifests`、`acceptance_tasks`、`flow_gate_results`
 - 身份：`git_identities`、`pushed_commits`
 - 门禁（可选层）：`gate_policy`、`gate_tokens`
 - 运行时：`domain_events`、`idempotency_keys`
@@ -386,7 +390,7 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 2. **SQLite 单写者**。内部平台量级够用；WAL + 短事务。若未来上多租户再考虑迁移，现在把方言隔离在一层里即可。
 3. **跨机不可终止**。只能保证状态干净，不能保证副作用归零。这是产品语义，不是实现缺陷。
 4. **同一 owner 内无法在 git 层隔离**。共用人类 Git 账号，分支互推无法区分。产品语义写明「保证跨 owner 隔离，不保证同 owner 内多 agent 隔离」。
-5. **单人团队不能终验**。质量门的应有语义，但要提前告知，否则第一个项目就卡住。
+5. **单人团队不能做独立完成确认**。`team` 模式下，一个人加一个智能体无法满足独立性；`solo` 模式由人类 Issue owner 确认，智能体不能代确认。这是质量门的应有语义，要提前告知，否则第一个项目就卡住。
 6. **触发器会让存量测试红**。这是它生效的证据，不是回归。需要先出受影响测试清单。
 
 ---
@@ -398,13 +402,16 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 3. 未注册 / 停用 / 无项目授权 / 撤权后操作全部拒绝，且错误码可区分
 4. 旧 fence 的写全部 409，新执行者状态不变
 5. 断网 60 秒可继续，120 秒后原 fence 全拒
-6. A 交付、B 验收通过；A 换同 owner 的另一个 agent 验收被拒
+6. A 交付、B 完成确认通过；A 换同 owner 的另一个 agent 做完成确认被拒
 7. v1 退回、v2 通过，v1 证据与结论仍可读且不可改
 8. 新交付顶替后，旧 `accepted` 不参与门禁
-9. 未验收 Story 走全部归档路径失败，直接改库也被触发器拒
+9. 未完成确认 Story 走全部归档路径失败，直接改库也被触发器拒
 10. 人类 override 成功且审计可查
 11. token 只能消费一次
 12. 非 git 产物（构建包 / LFS 对象）可复核
+13. 联调 Gate `rework` 后 Issue 仍 `in_progress`，目标任务 `reopen`，下游重新阻塞
+14. 所有必需联调 Gate `pass` 后才能进入 `resolved`；`resolved -> done` 必须另有完成确认
+15. `solo` 模式由人类 Issue owner 完成确认；智能体代确认被拒
 
 ---
 

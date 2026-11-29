@@ -73,8 +73,8 @@
 
 ## 工作项模型与运行时扩展
 
-- [design/workflow-definitions.md](design/workflow-definitions.md) — 生命周期与执行 Flow：状态机独立版本化、Flow 管步骤/检查点/拆解、绑定 issue/phase/task、个人/协作完成模式、归档生命周期、任务四态
-- [design/work-item-status-and-roles.md](design/work-item-status-and-roles.md) — 默认生命周期版本的八种状态、角色、当前负责人与迁移；验收是状态迁移，不是独立 Task
+- [design/workflow-definitions.md](design/workflow-definitions.md) — 生命周期与执行 Flow：状态机独立版本化、Flow 管步骤/检查点/拆解、联调验收 Gate、绑定 issue/phase/task、个人/协作完成模式、归档生命周期、任务四态
+- [design/work-item-status-and-roles.md](design/work-item-status-and-roles.md) — 默认生命周期版本的八种状态、角色、当前负责人与迁移；联调验收是 Flow Gate，完成确认是状态迁移，二者不是独立 Task
 - [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
 - [design/agent-hooks.md](design/agent-hooks.md) — 运行时事件钩子：工具前后守卫与审计、子智能体事件、失败语义与安全边界

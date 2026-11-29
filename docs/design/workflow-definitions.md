@@ -49,7 +49,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 2. **Lifecycle 不是方法。** 生命周期只回答位置、责任和完成规则，不规定用 TDD 还是先复现。
 3. **Flow 可以生成工作结构，但结构有自己的生命周期。** Flow 步骤可以生成 Phase 或 Task；生成后的 Phase / Task 按生命周期推进，不按 Flow 步骤名推进。
 4. **Flow 可以嵌套。** 顶层 Flow 可以拆 Issue 的阶段；某个阶段或任务可以再绑定一个子 Flow；每个绑定独立固定版本。
-5. **验收属于生命周期，Flow 只提供证据。** Flow 的检查点通过，不等于验收通过；验收是 `resolved -> done` 或 `resolved -> reopen` 的生命周期迁移。
+5. **完成确认属于生命周期，联调验收属于 Flow。** Flow 的联调 Gate 通过，不等于 Issue `done`；完成确认才是 `resolved -> done` 或 `resolved -> reopen` 的生命周期迁移。
 
 ### 2.4 因此
 
@@ -70,7 +70,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - `lifecycle_transitions`：`transition_key`、`from_state`、`to_state`、`action_key`、`allowed_roles`、`requires_reason`、`requires_evidence`、`requires_all_tasks_resolved`、`guard_key`。
 - `issues.lifecycle_version_id`：创建时固定；编辑生命周期只影响新 Issue。
 - `issues.completion_policy`：创建时把 `project_default` 解析为 `independent` 或 `human_confirm` 并快照；项目模式后续变化不影响在途 Issue。
-- Task 生命周期单独定义，默认四态：`open`、`assigned`、`in_progress`、`resolved`；Task 没有验收人和验收动作。
+- Task 生命周期单独定义，默认四态：`open`、`assigned`、`in_progress`、`resolved`；Task 没有独立验收。
 
 状态、迁移、责任角色、完成策略都属于这一层，不属于任何 Flow。
 
@@ -86,7 +86,10 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - `flow_version_steps`：Flow 的步骤定义。
   - `step_key`、`parent_step_key`、`sort_order`、`step_kind`。
   - `step_kind`：`phase`（生成阶段）、`task`（生成任务）、`checkpoint`（质量门禁，不生成状态）、`activity`（执行动作，不单独建任务）。
-  - `depends_on`、`assignee_role`、`checkpoint`、`tools`、`inputs`、`outputs`、`estimated_duration`。
+  - `gate_kind`：当 `step_kind=checkpoint` 时区分 `review`（普通评审）和 `integration_acceptance`（联调验收门禁）。
+  - `depends_on`、`rework_to`、`parallel_group`、`join_policy`、`assignee_role`、`checkpoint`、`gate_policy`、`tools`、`inputs`、`outputs`、`task_templates`、`estimated_duration`。
+  - `depends_on` 只表达初始执行的偏序，必须无环；`rework_to` 表达返工回路，允许有环，但不参与初始解锁。
+  - `task_templates` 允许一个阶段预置多个任务（如模型阶段的高模、低模、UV、烘焙、贴图），实例化后可增删。
 - Flow 不包含 `issue_state_schema`、`completion_policy`、验收角色；这些属于 Lifecycle。
 
 ### 3.3 绑定
@@ -105,17 +108,31 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 ### 3.4 工作结构
 
 - `issues` 是工作项；`flow_phases` / `flow_tasks` 是实例结构。
-- Phase 状态由 Phase 下 Task 集合和检查点推导，不单独定义一套可编辑状态机。
-- Task 使用自己的四态生命周期；Task 状态变化不影响 Issue 状态，除非通过生命周期守卫。
+- Phase 状态由三部分组成：Phase 下 Task 集合、Phase 间依赖/汇合、检查点结果；不单独定义一套可编辑状态机。
+- Phase 级别的 `awaiting_approval` 是审批态，不是业务状态；审批通过后回到 `in_progress`，不能由任务完成自动冲掉。
+- Task 使用自己的四态生命周期；`blocked` 由未满足的依赖推导，不新增第五个状态。
 - Flow 的 `step_kind` 决定生成什么结构，不决定状态名。
 - 同一步骤可以在不同 Flow 里是 Phase 或 Task；以 `step_kind` 为准，不以步骤标题为准。
 
-### 3.5 验收
+### 3.5 验收分层
 
-- 验收是 Issue 生命周期迁移：`resolved -> done` 或 `resolved -> reopen`。
-- Flow 提供检查点、交付证据、测试结果；Flow 不能直接写 `done`，也不能定义验收人。
-- 个人模式由 Issue owner（人类）确认；协作模式由独立验收人确认。
-- `done` / `closed` 进入终态即归档；没有独立 `archived` 业务状态。
+验收不是单一动作，而是三层：
+
+1. **Task completion（任务完成）**：Task 到 `resolved`，交付物提交。只表示这一步做完了。
+2. **Integration acceptance（联调验收）**：Flow 里的质量门禁，检查多个 Task / 多个角色的产出能否协同工作。它是 `step_kind=checkpoint` + `gate_kind=integration_acceptance`，可以 `pass` 或 `rework`；不通过时按 `rework_to` 指定返工目标。它不改变 Issue 状态。
+3. **Completion confirmation（完成确认）**：Issue 从 `resolved` 到 `done`（通过）或 `reopen`（打回）的生命周期迁移。它才是最终收口。
+
+对应关系：
+
+- `resolved` 的含义是：**执行完成、联调验收通过，等待完成确认**。
+- `in_progress -> resolved` 的守卫：所有必需 Task `resolved`，所有必需的联调验收 Gate 已 `pass`；没有 Gate 的 Flow 视为空真。
+- 联调验收失败时，Issue 仍是 `in_progress`；目标任务 `reopen`，下游任务重新阻塞。
+- 完成确认失败时，Issue `reopen` 回到 `in_progress`，按返工边重新执行并联调。
+- 联调验收人（Integrator）是 Flow 角色，不是 Lifecycle 角色。
+- 完成确认人（Verifier）是 Lifecycle 角色；协作模式必须独立于经办人，个人模式投影为人类 Issue owner。
+- 多个检查点（主美评审、策划配置确认、QA 回归）都可以是 Flow Gate；最终只有一个 Lifecycle 迁移。
+
+Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 不能替 Flow 做联调判断，只能要求“联调 Gate 已通过”这一证据。
 
 ---
 
@@ -177,6 +194,107 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - 如果未来做可视化编辑，再引入 `flow_versions` 作为发布注册表；绑定只保留一个权威指针，另一个只做审计快照，不能两个都可写。
 - 不要给 Flow 加 `issue_state_schema`；那会让 Flow 重新变成生命周期。
 
+### 4.5 需求样例：3D 角色与玩法系统
+
+先给结论：这两个需求都走 `story` 生命周期，差异全部在 Execution Flow。**阶段不是生命周期状态，返工也不是 Issue 状态。**
+
+#### A. 3D 角色资源开发
+
+**生命周期：**
+
+- Issue 创建后进入 `open`；分配后 `assigned`；开始制作后 `in_progress`。
+- 原画、模型、动作、特效、策划配置这些生产阶段全部在 `in_progress` 之内；阶段推进不改变 Issue 状态。
+- 生产任务完成、联调验收通过后，经办人把 Issue 迁移到 `resolved`，表示“执行完成、等待完成确认”。
+- 完成确认发生在 `resolved` 之后：通过 `resolved -> done`；打回 `resolved -> reopen`，回到 `in_progress`。
+
+**执行 Flow：`3d-character-resource-flow`**
+
+阶段图：
+
+- `原画设计` → `模型制作`
+- `模型制作` → `动作制作`
+- `模型制作` → `特效制作`（与动作制作并行）
+- `动作制作` + `特效制作` → `策划配置`
+- `策划配置` → `联调验收`（执行阶段 + Gate：检查多角色产出能否协同工作）
+
+返工边：
+
+- `策划配置` → `动作制作` / `特效制作`：配置时发现动作或特效不匹配。
+- 验收决策打回（Lifecycle `reopen`）→ 原画设计 / 模型制作 / 动作制作 / 特效制作 / 策划配置：具体目标由打回原因选择；Flow 的 `rework_to` 只声明允许的回归目标。
+- `动作制作` ↔ `特效制作`：联调时互相调整。
+
+任务模板：
+
+- 原画设计：三视图、比例、配色、风格确认。
+- 模型制作：高模、低模、UV、烘焙、贴图、骨骼。
+- 动作制作：idle、run、attack、hit、death、与特效联调。
+- 特效制作：技能特效、受击特效、环境特效、与动作联调。
+- 策划配置：角色表、技能表、资源表、动画状态机。
+- 联调验收：完整性、表现、性能、配置正确性。
+
+角色：
+
+- Flow 定义 `assignee_role`：原画、模型、动作、特效、策划、联调验收。
+- Lifecycle 定义责任角色：经办人、完成确认人、Issue owner。
+- “原画师”不是生命周期角色；“联调验收人”也不是完成确认人。
+
+这个例子里最关键的一点：
+
+> `联调验收` 是 Flow 的执行门禁，不是 Issue 状态。
+> 联调验收通过后，Issue 进入 `resolved`；再由人类 owner 或独立完成确认人做 `resolved -> done` / `reopen`。
+
+#### B. 玩法系统功能开发
+
+**生命周期：** 同样是 `story`，不新增状态。生产任务完成、联调验收通过后进入 `resolved`；完成确认通过 `done`，打回 `reopen`。
+
+**执行 Flow：`gameplay-feature-flow`**
+
+阶段图：
+
+- `功能开发` 与 `界面制作` 并行（默认并行；如果界面依赖功能协议，可加依赖边）
+- `功能开发` + `界面制作` → `策划配置`
+- `策划配置` → `联调验收`（执行阶段 + Gate：检查功能、界面、配置能否协同工作）
+
+返工边：
+
+- `策划配置` → `功能开发` / `界面制作`：配置时发现功能或界面缺参数。
+- 验收决策打回（Lifecycle `reopen`）→ 功能开发 / 界面制作 / 策划配置：具体目标由打回原因选择。
+
+任务模板：
+
+- 功能开发：服务端逻辑、客户端逻辑、协议、单元测试、联调。
+- 界面制作：布局、交互、动效、多分辨率适配。
+- 策划配置：数值表、开关、掉落、活动配置。
+- 联调验收：功能验收、回归、性能、配置检查。
+
+角色：
+
+- 程序、UI、策划、QA、联调验收人。
+- 这些是 Flow 的 `assignee_role`，不是 Lifecycle 的状态角色。
+
+#### C. 两个例子的共同规律
+
+1. **阶段图不是状态机。** 阶段图表达“先做什么、什么可以并行、什么要汇合”；状态机表达“这件事现在在哪、谁负责、能不能验收”。
+2. **返工是边，不是状态。** `depends_on` 只描述初始执行的偏序，必须无环；`rework_to` 描述返工回路，允许有环，但不参与初始解锁。
+3. **Phase 状态是推导出来的。** 由任务集合、阶段依赖/汇合、检查点结果共同推导；`awaiting_approval` 是审批态，不是业务状态。
+4. **Task 的 `blocked` 是推导态。** 依赖未满足就是 blocked，不新增第五个任务状态。
+5. **验收可以有多个检查点，但只有一个生命周期迁移。** 主美评审、策划配置确认、QA 回归都可以是 Flow 里的检查点/审批任务；最终 `resolved -> done` 仍由 Lifecycle 的完成确认人执行。
+6. **如果两个需求的“允许迁移/责任角色/终态语义”真的不同，才需要生命周期变体。** 仅阶段不同，不需要新生命周期；这两个例子都不需要。
+
+#### D. 当前引擎缺口（只读核对，本轮未改代码）
+
+- `flow_phases` 目前只有 `sequence`；`refresh_phase_statuses` 只按顺序解锁 `i+1`，不支持并行分支和汇合。
+- `task_dependencies` 表存在，但代码里没有写入方；`create_issue` 的 `phases` 入参只有 `title` / `tasks[].title` / `assignee`，不能声明依赖。
+- `flow_tasks` 没有 `flow_binding_id`、`assignee_role`、`step_kind`、`attempt` 等字段，嵌套 Flow 生成的任务无法区分来源。
+- `record_verdict` 仍会把任务置 `done`，与“任务四态、无任务级验收”冲突，需要迁移时一起处理。
+- `phase_approval` 已有 `awaiting_approval`，可以承载美术评审/策划配置确认，但还没有“多个审批人”“驳回后按返工边回到哪”的完整语义。
+- 建议新增 `flow_version_edges`（`edge_kind=depends_on/rework/handoff`）、Phase 级依赖和 `flow_gate_results`（`gate_kind=integration_acceptance`、`decision=pass/rework`、`rework_targets`），不要只把图塞进 JSON。
+- 当前 `projects` 没有 `operating_mode`；`issues` 没有 `lifecycle_version_id` / `completion_policy`；`issues.status` 仍是硬编码字符串。
+- 当前生产库 139 条 Issue 全部是 `story`，状态只有 `archived` / `done` / `in_progress` / `open`；没有 Bug 生命周期样本，也没有联调验收记录。
+- 单人模式没有“人类完成确认”的独立记录；`record_verdict` 仍可能把任务级验收当成完成。
+
+这些缺口不改变上面的模型；它们说明“模型成立”和“引擎能表达”之间还差一层实现。
+
 ---
 
 ## 五、成长
@@ -231,6 +349,8 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 7. `archived` 行先标 `legacy_archived`，不直接算 `done`；按证据分批映射。
 8. 读接口先返回 lifecycle 与 flow_bindings；写接口接统一迁移入口；最后移除 `archived` 业务状态。
 
+阶段图/任务模板的落地顺序：先建 `flow_version_edges`、`flow_gate_results` 和 Phase 级依赖，再扩 `create_issue` 的 `phases` 入参（依赖、角色、step_kind、task_templates），再改 `refresh_phase_statuses` 为依赖驱动，最后接返工命令；不要先改状态机。
+
 ---
 
 ## 八、验收标准
@@ -238,12 +358,18 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - 生命周期与执行 Flow 是两个独立聚合；Flow 版本里没有 Issue 状态 schema，Lifecycle 版本里没有执行步骤。
 - 一个 Issue 有一个 `lifecycle_version_id`，可以有多个 `flow_bindings`；每个绑定独立固定版本。
 - Flow 的 `step_kind=phase/task/checkpoint/activity` 能正确生成结构或门禁；步骤完成不等于状态完成。
-- Flow 不能写 Issue `done`，也不能定义验收人；验收只由 Lifecycle 迁移完成。
+- 阶段图支持并行分支、汇合和显式返工边；不能只按 `sequence` 解锁下一阶段。
+- Task 依赖有写入路径；`blocked` 由未满足依赖推导，不是第五个状态。
+- 联调验收是 Flow Gate：可以 `pass` / `rework`，不通过时按 `rework_to` 返工；它不能直接写 Issue `done`。
+- `in_progress -> resolved` 必须同时满足：所有必需 Task `resolved`，所有必需联调 Gate `pass`。
+- `resolved -> done` / `reopen` 是完成确认，由 Verifier 或人类 Issue owner 执行；它与联调验收是两次不同的判定。
+- 需求样例中的 `需求验收` 落成 Flow 的联调验收阶段；最终 `resolved -> done` / `reopen` 仍由 Lifecycle 完成。
+- Flow 不能写 Issue `done`，也不能定义最终完成确认人；联调验收人只是 Flow 角色。最终完成确认只由 Lifecycle 迁移完成。
 - 现有 15 个 Flow 全部注册为执行 Flow；不新增 15 套生命周期。
 - `bug-fix-flow` 与 `bug` 生命周期组合使用；`bug-fix-flow` 本身不是生命周期。
 - `flow-selector` 不进入 `flow_defs`；`ops-check` 是 business line，不新增 Flow。
 - 历史 31 条绑定可读，空版本标 `legacy`；108 条无绑定 Issue 标 `unbound`。
-- 个人模式由 Issue owner（人类）确认；协作模式由独立验收人确认。
+- 个人模式由 Issue owner（人类）确认；协作模式由独立完成确认人确认。
 - `done` / `closed` 进入即归档；历史 `archived` 不被静默算成 `done`。
 - Task 四态；无任务级验收。
 - 代码里没有第二份状态枚举；状态迁移从 Lifecycle 版本读取，步骤从 Flow 版本读取。
@@ -257,3 +383,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - `step_kind` 的默认映射：`coding-flow` 的五个 Step 是否都生成 Phase，还是“实现”步骤生成 Task？需要按实际使用校准。
 - Flow 的结构化声明放在 `process_contract` 里，还是单独 `flow.yaml`？当前建议放在 `process_contract`，保持 SKILL.md 单一权威源。
 - 现有 `issue_flow_bindings` 是扩表还是新建 `flow_bindings`？当前建议扩表，旧行回填 `scope_kind=issue`。
+- 联调验收的审批策略：单人审批、全员通过、任一人通过？当前建议默认单人 Integrator；需要多角色签字时用 `gate_policy=all_required`，并把每个签字记录为独立证据。
+- 联调验收失败时的返工目标：由 Integrator 选择，还是按失败项自动推导？当前建议 Integrator 选择，系统给出 `rework_to` 允许集合和下游影响集。
+- 没有定义联调 Gate 的 Flow，`in_progress -> resolved` 是否直接放行？当前建议是空真放行，但必须保留“该 Flow 无 Gate”的可读标记，避免被误认为已完成确认。
+- 单人模式完成确认：人类 owner 确认 `done`，是否需要额外的二次确认？当前建议一次显式确认即可，但必须写 `confirmed_by` 和 `confirmed_at_ms`。
