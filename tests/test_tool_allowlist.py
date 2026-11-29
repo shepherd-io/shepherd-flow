@@ -314,6 +314,35 @@ class TestDefaultAssemblyPaths:
 
         assert _offered_tools(llm) == _full_tool_names()
 
+    async def test_blocked_calls_are_not_reported_as_tools_used(self, tmp_path, capsys):
+        """被收窄的工具**没有可执行体** ⇒ 不得混进「本轮用了哪些工具」（不实播报）。"""
+        target = tmp_path / "不该存在.md"
+        responses = [
+            _tool_call("write_file", {"path": str(target), "content": "x"}),
+            _text("改道"),
+        ]
+
+        await _run_agent_loop(responses, _cfg(allowed_tools=["read_file"]))
+        err = capsys.readouterr().err
+
+        assert "No tools were used." in err
+        assert "write_file: 1" not in err
+        assert not target.exists()
+
+    async def test_registered_calls_are_still_counted(self, tmp_path, capsys):
+        """对照组：白名单**内**的工具照旧计入播报（收窄不该让统计哑掉）。"""
+        readable = tmp_path / "ok.txt"
+        readable.write_text("hi", encoding="utf-8")
+        responses = [
+            _tool_call("read_file", {"path": str(readable)}),
+            _text("读到了"),
+        ]
+
+        await _run_agent_loop(responses, _cfg(allowed_tools=["read_file"]))
+        err = capsys.readouterr().err
+
+        assert "read_file: 1" in err
+
 
 # ══════════════════════════════════════════════════════════════════════
 # ④ 真实实例 Profile 的端到端核对（**opt-in**，不写死任何实例标识）

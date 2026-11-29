@@ -1288,7 +1288,9 @@ async def agent_loop(
                         # 🔴 收窄的工具**不上报**（docs/design/story-authority.md §6.2）：``tool_called`` 会向
                         #    人类播报「正在执行 X」，而 X 不会执行 —— 那是不实播报。
                         #    无策略时 ``allows`` 恒 True ⇒ 行为逐字不变。
-                        _report_tool = registry.allows(tc_name)
+                        # 🔴 **未注册**的名字同理（白名单收窄后 / 模型幻觉）：它根本没有可执行体，
+                        #    报成「✅ 已执行」同样是不实播报 ⇒ 只有**注册表里真有**才算一次工具调用。
+                        _report_tool = registry.allows(tc_name) and tc_name in registry._tools
                         _hooked = await _execute_tool_with_hooks(
                             hook_runner,
                             registry,
@@ -1311,7 +1313,8 @@ async def agent_loop(
                             _reporter.tool_done(tc_name, {}, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
                 else:
                     empty_input_strikes[tc_name] = 0  # 成功则重置
-                    _report_tool = registry.allows(tc_name)
+                    # 未注册（被白名单收窄 / 模型幻觉）= 没有可执行体 ⇒ 不计数、不播报
+                    _report_tool = registry.allows(tc_name) and tc_name in registry._tools
                     _hooked = await _execute_tool_with_hooks(
                         hook_runner,
                         registry,
