@@ -103,6 +103,17 @@ DEFAULT_CONFIG: dict = {
     "capabilities": {
         "toolsets": ["file", "terminal", "web", "messaging"],
         "disabled_tools": [],
+        # ── 工具白名单（agent 工具面收窄）· Tool allowlist ──
+        # 语义：**缺省 / 空列表 = 不限制**（保持旧行为，全量内置工具可见）；
+        # **非空 = 白名单** —— 未列名 = 不可见（schema 不出现、硬调返回
+        # unknown tool guidance），见 ``core/loop.py::_apply_allowed_tools``。
+        # 🔴 白名单只能**收窄**：列了不存在的名字只是不生效（warning，不崩），
+        #    绝不可能通过 Profile 凭空「加装」一个本就没有的工具。
+        # ⚠️ ``toolsets`` / ``disabled_tools`` 至今**没有消费者**（历史形状声明），
+        #    改它们不会影响工具面 —— 要收窄请用本键。
+        # Semantics: absent / empty ⇒ unrestricted (legacy behaviour); non-empty
+        # ⇒ allowlist, unlisted names invisible. Narrowing only.
+        "allowed_tools": [],
         "skills_dirs": ["skills/"],
         "preload_skills": [],
     },

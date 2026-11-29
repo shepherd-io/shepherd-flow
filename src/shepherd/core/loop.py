@@ -178,6 +178,114 @@ def build_registry() -> ToolRegistry:
     return _build_registry()
 
 
+# ── 工具白名单（``capabilities.allowed_tools``）· Tool allowlist ──────────────
+# 🔴 为什么落在**装配处**：收窄工具面的正确形态是「让它做不了」，不是「叫它别做」。
+#    在**默认注册表构建路径**上收窄一次 ⇒ ``get_schemas()`` 里根本不出现那些工具
+#    （模型无从诱导），硬调也只拿到 unknown tool guidance —— 两个面同源。
+#
+#    与「汇总模式」的策略层（``registry.set_policy``）分工不同，别混：
+#      · 策略层 = **单次 run 的临时态**（唤醒本体 → 只汇报），run 起点显式置位/清零
+#      · 白名单 = **Profile 的结构性能力面**（这个职责定装哪些工具），进程内恒定
+#
+# 🔴 语义（与 ``capabilities`` 里另两个死键区分开）：
+#     缺省 / 空列表 ⇒ ``None`` = 不限制（**保持旧行为逐字不变**）
+#     非空        ⇒ 白名单：未列名 = 不可见
+#     名字写错    ⇒ 剔除 + warning（不崩）；**永远不可能凭空加装**工具
+
+_ALLOWLIST_UNRESTRICTED = None  # 语义哨兵：``None`` = 不限制
+
+
+def resolve_allowed_tools(config: dict[str, Any]) -> list[str] | None:
+    """解析 Profile 的工具白名单 · Resolve ``capabilities.allowed_tools``.
+
+    Returns:
+        ``None`` —— 不限制（键缺省 / null / 空列表 / 空串，旧行为）；
+        ``list[str]`` —— 白名单（可能为空列表 ⇒ **一个工具都不给**，见下）。
+
+    🔴 形状读不懂时**退到全不给**（空列表）而不是「不限制」：收窄状态下的
+       fail-open 才是真正的风险 —— 一个写错形状的白名单被当成「没配」，
+       等于这道防线静默消失（且现场一声不响）。宁可 agent 立刻没工具可用，
+       也不假装它被收窄了。
+    """
+    if not isinstance(config, dict):
+        return _ALLOWLIST_UNRESTRICTED
+    capabilities = config.get("capabilities")
+    if not isinstance(capabilities, dict) or "allowed_tools" not in capabilities:
+        return _ALLOWLIST_UNRESTRICTED
+
+    raw = capabilities.get("allowed_tools")
+    if raw is None:
+        return _ALLOWLIST_UNRESTRICTED
+
+    # 便利写法：``allowed_tools: read_file, db_query``（逗号串）—— 免得一个
+    # 引号写错就整条白名单变成「不限制」。
+    if isinstance(raw, str):
+        names = [part.strip() for part in raw.split(",")]
+        names = [n for n in names if n]
+        return names or _ALLOWLIST_UNRESTRICTED
+
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        print(
+            f"[tool-allowlist] ⚠️ capabilities.allowed_tools has unsupported shape "
+            f"({type(raw).__name__}) — refusing to interpret it as 'unrestricted': "
+            f"no tools will be available for this assembly.",
+            file=sys.stderr, flush=True,
+        )
+        return []
+
+    names = [str(n).strip() for n in raw if str(n).strip()]
+    # 空列表 = 不限制（与键缺省同义）；注意「形状读不懂」上面已单独返回 ``[]``
+    # ⇒ 「空名单」在这里不可能是「一个工具都不给」。
+    return names or None
+
+
+def _apply_allowed_tools(
+    registry: ToolRegistry,
+    config: dict[str, Any],
+    *,
+    profile: str | None = None,
+) -> ToolRegistry:
+    """按 ``capabilities.allowed_tools`` 收窄注册表 · Narrow at assembly time.
+
+    🔴 只收窄、不加装：``ToolRegistry.restrict_to`` 的既有语义是「未列名 = 不可见」，
+       名单里的陌生名字只是不生效 —— 于是「Profile 写个不存在的工具名」最多是
+       一句 warning，绝不可能把框架里不存在的工具变出来。
+
+    🔴 收窄必须有声音：生效时打一行 stderr（谁、几个工具、剔掉了哪些名字），
+       否则「工具莫名消失」会成为最难查的一类现场（与工具策略同一条纪律）。
+
+    Args:
+        registry: 刚构建好的注册表（会被原地收窄并返回）。
+        config: 合并后的 Profile 配置（读 ``capabilities.allowed_tools``）。
+        profile: 归属 Profile（仅用于告警定位，可空）。
+
+    Returns:
+        同一个注册表对象；未配置白名单时**原样返回**（行为逐字不变）。
+    """
+    names = resolve_allowed_tools(config)
+    if names is None:
+        return registry
+
+    known = {str(t.get("name")) for t in registry.tool_defs()}
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        print(
+            f"[tool-allowlist] ⚠️ profile={profile or '?'} capabilities.allowed_tools "
+            f"lists unknown tool(s), ignored: {', '.join(unknown)}",
+            file=sys.stderr, flush=True,
+        )
+
+    registry.restrict_to(names)
+
+    kept = sorted({str(t.get("name")) for t in registry.tool_defs()})
+    print(
+        f"[tool-allowlist] profile={profile or '?'} tool allowlist active — "
+        f"{len(kept)} tool(s) visible: {', '.join(kept) if kept else '(none)'}",
+        file=sys.stderr, flush=True,
+    )
+    return registry
+
+
 def resolve_max_turns(config: dict[str, Any]) -> int:
     """解析生效的单会话最大轮次 · Resolve the effective max turns.
 
@@ -755,7 +863,9 @@ async def agent_loop(
 
     # Set up tool registry
     if registry is None:
-        registry = _build_registry()
+        # 默认装配路径：白名单在**构建后、用之前**收窄一次（capabilities.allowed_tools）
+        # Default assembly path: narrow to the profile allowlist right after building.
+        registry = _apply_allowed_tools(_build_registry(), config, profile=profile)
     if session_id:
         registry.set_session_id(session_id)
 
@@ -1513,7 +1623,9 @@ async def agent_loop_with_audit(
         (response_text, audit_trail): LLM 回复 + ToolCallRecord 列表
     """
     if registry is None:
-        registry = _build_registry()
+        # 与 ``agent_loop`` 同一真源、同一条默认装配路径（避免只修一条路径）
+        # Same single source and assembly path as ``agent_loop``.
+        registry = _apply_allowed_tools(_build_registry(), config, profile=profile)
     if session_id:
         registry.set_session_id(session_id)
 
