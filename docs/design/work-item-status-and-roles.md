@@ -344,7 +344,7 @@
 - 只加列、加事件表、加索引，不删除现有状态值。
 - `open` 且有 `assignee` 的历史行不自动改写；doctor 报告不一致，由数据清理决定。
 - 历史 `done` 不回填 `verifier_uid`；标记 `legacy_done`，不参与新完成确认校验，也不能走新的 `verify` 接口。
-- 历史 `archived` 保留，标记 `legacy_archived`；有完整任务/交付证据的再映射 `done`，没有证据的留待人工分类，不静默算完成。
+- 历史 `archived` 保留，标记 `legacy_archived`；有完整任务/交付证据的再映射 `done`，没有证据的留待人工分类，不静默算完成。**现状（036 阶段 5 对账）**：`legacy_archived` 标记**尚未落地** —— 生产副本演练里 119 条 `archived` 原值保留，读侧不当 `done`；这条留给后续阶段。
 - Task 的 `open` 且有 `assignee` 的历史行回填 `assigned`；历史 `done` 标记 `legacy_done`，不再由任务验收写入。
 - `flow_gate_results` 新表只追加；历史 Issue 没有 Gate 记录的，按“该 Flow 无 Gate”空真处理，不伪造 `pass`。
 - 现有 `issue_flow_bindings` 的 31 条 legacy 行回填 `binding_role='primary'`、`scope_kind='issue'`、`state='active'`、`origin='legacy'`；`flow_version_id` / `flow_digest` 保持空，读面标记为 unversioned，不伪造版本。
@@ -352,6 +352,8 @@
 - 主 Flow 唯一索引在迁移后创建；若同一 Issue 出现多条候选，先人工消歧，不自动选一条。
 - 历史角色只在信息明确时回填；不明确就留空。
 - 迁移幂等；`ensure_schema()` 与迁移器建同样结构；doctor 增加列和表检查。
+
+**实现进度（036 阶段 1–5）**：绑定主次模型（阶段 1–3.5）、阶段图与任务依赖（阶段 3）、联调 Gate + `in_progress -> resolved` 守卫 + Task 四态（阶段 4）均已落地并在生产库副本上演练通过（计数不变、幂等、源库未写，见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md) §7.1）。**未落地**：`lifecycle_*` 表族与其迁移引擎、`resolved -> done` 完成确认（`verifier_required` / `self_acceptance` / `human_confirmation_required` 等错误码目前不可达；老的 `complete` 命令仍直写 `done`，即「最终完成」目前**没有**经过新守卫）、`legacy_archived` 标记。
 
 ---
 

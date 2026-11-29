@@ -61,7 +61,14 @@ Project（项目）
 
 ### 工作项状态（默认生命周期种子）
 
-> 当前实现只写 `open` / `in_progress` / `done` / `archived`；其余为目标值，落地前不改对外契约。需求与 Bug 各自绑定独立生命周期，下面只是两份初始种子当前相同的内容，不是全局枚举。
+> 实现现状（036 阶段 4 落地后）：Issue 的 `open` / `in_progress` / `resolved` 走
+> `db.update_story_status`（`in_progress -> resolved` 带守卫：Task 全完成 + 必需联调 Gate 全 pass）；
+> 但老的 `complete` 命令**仍直写 `done`**，不经任何完成确认 —— `resolved -> done` 的迁移引擎
+> 尚未落地（没有 lifecycle 表族，见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md) §3.5 / §七）。
+> 历史 `archived` 原值保留，未被静默算成 `done`。
+> Task 为四态 `open` / `assigned` / `in_progress` / `resolved`，历史 `done` 迁移为
+> `legacy_done`（历史保留名，不是第五态，仍读作完成）。
+> 需求与 Bug 各自绑定独立生命周期，下面只是两份初始种子当前相同的内容，不是全局枚举。
 
 - `open` —— 待开始，还没有经办人
 - `assigned` —— 已分配，有经办人但尚未开始
@@ -98,8 +105,15 @@ Project（项目）
 ## 物理表名
 
 - `issues` —— 工作项（原 `flow_stories`）
-- `flow_bindings`（目标表；由旧 `issue_flow_bindings` 扩展迁移）/ `issue_triggers` / `issue_owner_log` / `issue_approvals` / `issue_phase_approvals` / `flow_gate_results`
-- 旧 `issue_flow_bindings` 在迁移期保留只读兼容，不再作为新写入目标。
+- `issue_flow_bindings` —— Flow 绑定。**现状（036 阶段 1 落地）**：在旧表上扩列
+  （`binding_role` / `scope_kind` / `scope_id` / `state` / `origin` / `superseded_at_ms`），
+  旧行机械回填为 `primary` + `issue` + `active` + `legacy`；改名成 `flow_bindings` 是目标名，
+  当前**没有**建这张表（读口统一走 `get_primary_flow` / `list_flow_bindings`）。
+- `issue_triggers` / `issue_owner_log` / `issue_approvals` / `issue_phase_approvals` / `flow_gate_results`
+- `flow_gate_results` —— 联调验收结论，**只追加**（应用层只 INSERT，库层两只触发器拒 UPDATE/DELETE），
+  同一 `(binding_id, gate_key)` 取最新行行为有效结论；空表 = 该 Issue 还没有结论，不是「没有 Gate」。
+- 旧 `issue_flow_bindings` 部分唯一索引（`idx_ifb_primary_active` / `idx_ifb_sub_scope_active`）
+  保证「每个 Issue 最多一个 active 主 Flow、每个作用域最多一个 active Sub Flow」。
 - 项目归属不另设表：`issues.project_id` 是唯一真相（旧 `legacy_story_project_bindings` 已退役删除）
 
 旧库由 `ensure_schema()` 里的 `_migrate_issue_table_names()` 一次性改名；

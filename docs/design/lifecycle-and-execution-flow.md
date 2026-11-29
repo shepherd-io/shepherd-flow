@@ -144,6 +144,8 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 
 Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 不能替 Flow 做联调判断，只能要求“联调 Gate 已通过”这一证据。
 
+**实现现状（036 阶段 4 落地）**：第 2 层与 `in_progress -> resolved` 守卫已落地（`flow_gate_results` 只追加结论、`gate_mode=none` 空真放行、`integration_gate_required` / `integration_gate_failed` / `not_integrator` / `rework_target_required` 四个错误码可达）；返工只 `reopen` 目标 Task 并让下游重新阻塞，Issue 仍 `in_progress`。第 3 层（`resolved -> done` 完成确认 / `reopen` 打回）**尚未落地** —— 没有 lifecycle 表族，也就没有迁移引擎；当前 `resolved` 是终点，`done` 只作为历史值存在（读侧认完成）。
+
 ---
 
 ## 四、现有 Flow 对照
@@ -358,16 +360,36 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 
 ## 七、迁移顺序
 
-1. 建 `lifecycle_defs` / `lifecycle_versions` / `lifecycle_states` / `lifecycle_transitions`，种子 `story`、`bug`（初始状态相同，分别版本化）。
-2. `issues` 加 `lifecycle_version_id`、`completion_policy`、`archive_reason`、`archived_by`；`projects` 加 `operating_mode DEFAULT 'solo'`。
-3. 现有 Issue 按 `type` 绑定默认生命周期版本；旧状态原值保留，历史状态映射为 legacy。
-4. 把 `issue_flow_bindings` 扩成 `flow_bindings`：旧行回填 `binding_role='primary'`、`scope_kind='issue'`、`state='active'`、`origin='legacy'`；空版本/空摘要标 `legacy`；无绑定 Issue 标 `unbound`；确认无重复主 Flow 后再建唯一索引。
-5. 建 `flow_defs` / `flow_versions` / `flow_version_steps`（或在现有 SKILL.md 解析结果上扩展），先把 15 个 Flow 注册为执行 Flow；不要给它们建生命周期。
-6. Task 增加 `assigned` / `resolved`；`open+assignee` 回填 `assigned`；历史 `done` 标 `legacy_done`。
-7. `archived` 行先标 `legacy_archived`，不直接算 `done`；按证据分批映射。
-8. 读接口先返回 lifecycle 与 flow_bindings；写接口接统一迁移入口；最后移除 `archived` 业务状态。
+1. 建 `lifecycle_defs` / `lifecycle_versions` / `lifecycle_states` / `lifecycle_transitions`，种子 `story`、`bug`（初始状态相同，分别版本化）。**（未落地）**
+2. `issues` 加 `lifecycle_version_id`、`completion_policy`、`archive_reason`、`archived_by`；`projects` 加 `operating_mode DEFAULT 'solo'`。**（未落地）**
+3. 现有 Issue 按 `type` 绑定默认生命周期版本；旧状态原值保留，历史状态映射为 legacy。**（未落地）**
+4. ~~把 `issue_flow_bindings` 扩成 `flow_bindings`~~ **已落地（036 阶段 1）**：表名不变（仍是 `issue_flow_bindings`，扩六列），旧行机械回填 `binding_role='primary'`、`scope_kind='issue'`、`state='active'`、`origin='legacy'`；空版本/空摘要标 `legacy`；无绑定 Issue 标 `unbound`；确认无重复主 Flow 后再建两条部分唯一索引。见 [绑定主次模型](flow-binding-roles.md)。
+5. 建 `flow_defs` / `flow_versions` / `flow_version_steps`（或在现有 SKILL.md 解析结果上扩展），先把 15 个 Flow 注册为执行 Flow；不要给它们建生命周期。**（未落地）**
+6. ~~Task 增加 `assigned` / `resolved`；`open+assignee` 回填 `assigned`；历史 `done` 标 `legacy_done`。~~ **已落地（036 阶段 4）**：`TASK_STATES` 四态 + `legacy_done` 历史保留名，一次性回填由 `schema_flags.task_four_state_v1` 标记保证只跑一次。
+7. `archived` 行先标 `legacy_archived`，不直接算 `done`；按证据分批映射。**（未落地）** 现状：历史 `archived` 原值保留，读侧不当 `done`。
+8. 读接口先返回 lifecycle 与 flow_bindings；写接口接统一迁移入口；最后移除 `archived` 业务状态。**（未落地）**
 
-阶段图/任务模板的落地顺序：先建 `flow_version_edges`、`flow_gate_results` 和 Phase 级依赖，再扩 `create_issue` 的 `phases` 入参（依赖、角色、step_kind、task_templates），再改 `refresh_phase_statuses` 为依赖驱动，最后接返工命令；不要先改状态机。
+阶段图/任务模板的落地顺序：先建 `flow_version_edges`、`flow_gate_results` 和 Phase 级依赖，再扩 `create_issue` 的 `phases` 入参（依赖、角色、step_kind、task_templates），再改 `refresh_phase_statuses` 为依赖驱动，最后接返工命令；不要先改状态机。**已落地（036 阶段 3 + 阶段 4）**：表名是实例级的 `flow_phase_edges`（不是 `flow_version_edges`）与 `flow_gate_results`。
+
+### 7.1 生产库副本演练（036 阶段 5 · 迁移上线前的对账方式）
+
+`flow.db` 的表由 `ensure_schema()` 幂等自愈，不在启动时跑迁移文件 ⇒ 「这份代码放到生产库上会改什么」必须**在副本上先演练**，不能在唯一的库上试。演练脚本：`scripts/flow-db-migration-rehearsal.py`（只读源 + 只写副本 + 自动对账，退出码即结论）。步骤：
+
+1. 用 SQLite backup API 把生产 `flow.db` 只读复制到临时文件（源连接 `mode=ro`，不取写锁）；
+2. 在副本上连跑两次 `ensure_schema(copy_path)`；
+3. 对账四组数：`issues` 行数、`flow_tasks` 行数、`issue_flow_bindings` 行数、无绑定 Issue 数；再对账 `issues.status` 分布与「绑定行原有的列内容摘要」；
+4. 幂等判据：第二次 `ensure_schema()` 后**逐表行摘要零变化**、行数零变化；
+5. 生产库自证未写：演练前后 `flow.db` 的 size / mtime / sha256 必须完全一致。
+
+实测（2026-11-29，代码 036 阶段 4 提交）：
+
+- 迁移前后 `issues` 139、`flow_tasks` 182、`issue_flow_bindings` 31、无绑定 Issue 108 —— 四个数**全部不变**；
+- 只有两条**声明过**的机械改写：`flow_tasks` 156 条 `done -> legacy_done`、9 条 `open+assignee -> assigned`；
+- `issue_flow_bindings` 31 行原文不动，四列回填后全部为 `primary` / `issue` / `active` / `legacy`；每 Issue 的 active primary 最大条数 = 1（唯一索引可建）；
+- 新表 `flow_phase_edges`、`flow_gate_results` 建成且为空；`schema_flags` 只多一行 `task_four_state_v1`；
+- 第二次 `ensure_schema()` 逐表零变化（幂等成立），生产库 sha256 不变（未写）。
+
+⚠️ 生产库**仍是未迁移状态**（副本演练不写源库）。首次以新代码调用任一 `ensure_schema()` 路径（网关 / API / CLI）时才会真正执行上述改写，且不可自动回滚 ⇒ 上线前先做一份库备份。
 
 ---
 

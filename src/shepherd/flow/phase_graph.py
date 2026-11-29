@@ -17,6 +17,8 @@
    ``awaiting_approval`` 是人审批态，**原样保留**，不参与推导。
 
 Task 的 ``blocked`` 同样是推导态（不新增第五个状态）：依赖未满足就是 blocked。
+
+设计参见: docs/design/flow-phase-graph.md
 """
 
 from __future__ import annotations

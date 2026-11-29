@@ -23,6 +23,8 @@ Gate 声明从哪来
     绑定时刻的 Flow 模板（SKILL.md 的 ``process_contract.gates``，见
     :func:`templates.resolve_flow_gates`）。模板没声明 ⇒ 该绑定没有 Gate。
     已经有人判过的 Gate（有结论文本）同样算「已知 Gate」，其最新结论必须 ``pass``。
+
+设计参见: docs/design/lifecycle-and-execution-flow.md (§3.5 验收分层) / docs/design/work-item-status-and-roles.md (§8.4 Gate、§8.5 Task)
 """
 
 from __future__ import annotations
