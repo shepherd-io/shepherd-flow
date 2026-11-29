@@ -34,29 +34,39 @@
 
 ---
 
+## 2026-11-29: Issue 必须有唯一主 Flow，Sub Flow 按作用域补充
+
+- **Status**：proposed（待评审）
+- **Context**：一个 Issue 可以绑定多个 Flow 后，如果所有绑定平级，就无法回答「谁负责切分初始阶段」。实际执行中，阶段边界必须只有一个来源；否则两个 Flow 各生成一套 Phase，任务归属和联调 Gate 都会冲突。备选：① 所有绑定平级，由读模型按时间取第一个；② 允许多个主 Flow，按优先级排序；③ 恰好一个主 Flow，其余只能是 Phase / Task 级 Sub Flow。① 把歧义留给调用方，② 仍然会产生两套阶段树，③ 才能让阶段切分有唯一责任。
+- **Decision**：`flow_bindings` 增加 `binding_role=primary|sub`。每个 Issue 最多一个 active 主 Flow，进入执行时必须恰好有一个，作用域必须是 `issue`，且 Flow 必须具备 `bootstrap_capability=issue|any`；主 Flow 是初始 Phase / Task 切分的唯一来源。主 Flow 由业务线候选集收敛，不允许多个并绑。Sub Flow 只能绑定 `phase` 或 `task`，每个作用域最多一个 active Sub Flow，不能改变 Issue 生命周期或主 Flow 已切好的阶段边界。主 Flow 用部分唯一索引兜底；换主 Flow 必须新增绑定并把旧绑定标 `superseded`，已开始执行时必须带迁移方案。未绑定主 Flow 的 Issue 只能停留在 `open`，不能进入 `assigned` / `in_progress`。
+- **Consequences**：新增 `primary_flow_required`、`primary_flow_conflict`、`primary_flow_scope_invalid`、`sub_flow_scope_invalid`、`sub_flow_conflict`、`flow_binding_superseded`；读接口返回 `primary_flow` 投影；31 条 legacy 绑定回填 `binding_role=primary`、`scope_kind=issue`、`origin=legacy`；108 条无绑定 Issue 保持 `unbound`，不能凭历史状态直接开始新执行；主 Flow 变更需要审计和迁移，不能原地改历史。
+- **相关**：[design/lifecycle-and-execution-flow.md](design/lifecycle-and-execution-flow.md)、[design/work-item-status-and-roles.md](design/work-item-status-and-roles.md)、[design/glossary.md](design/glossary.md)、[design/flow-engine.md](design/flow-engine.md)
+
 ## 2026-11-28: 联调验收与完成确认分离
 
 - **Status**：proposed（待评审）
 - **Context**：资源开发和玩法系统开发里，不同阶段由不同角色完成，执行本身需要一个跨任务、跨角色的联调验收门禁。此前只有“Task 完成”和“Issue 验收”两层，导致两个问题：一是把联调验收塞进某个 Task，形成第二套任务验收；二是把联调验收直接当成 Issue `done`，让 Flow 写了生命周期终态。备选：① 验收只做 Issue 生命周期迁移；② 验收做成独立 Task；③ 拆成 Flow 的联调验收 Gate + Lifecycle 的完成确认。① 无法表达执行层的集成质量门禁，② 会制造任务级验收和第二套状态机，③ 才能让执行验收与最终收口各归其位。
 - **Decision**：联调验收是 Flow 的 `checkpoint`，`gate_kind=integration_acceptance`；可以 `pass` / `rework`，`rework` 必须指定 `rework_to`，只触发返工，不改变 Issue 状态。`resolved` 的含义是“执行完成、联调验收通过、等待完成确认”；`in_progress -> resolved` 的守卫要求所有必需 Task `resolved` 且所有必需联调 Gate `pass`。`resolved -> done` / `reopen` 是完成确认，由 Verifier 或人类 Issue owner 执行。联调验收人（Integrator）是 Flow 角色；完成确认人（Verifier）是 Lifecycle 角色。个人模式由人类 Issue owner 完成确认；协作模式由独立 Verifier 完成确认。`flow_gate_results` 只追加，不覆盖历史。
 - **Consequences**：API 分成 Flow Gate 决策与 Lifecycle 迁移两类；`record_verdict` 不再把任务置 `done`；阶段图需要 `depends_on` / `rework_to` / `gate_policy`；`flow_tasks` 需要 `assignee_role`、`flow_binding_id`；单人模式仍由人类确认，不因“没有第二个人”而跳过；团队模式可以把联调验收交给技术负责人/QA，但最终完成确认仍须独立。
-- **相关**：[design/workflow-definitions.md](design/workflow-definitions.md)、[design/work-item-status-and-roles.md](design/work-item-status-and-roles.md)、[design/flow-engine.md](design/flow-engine.md)、[design/api-and-state-integrity.md](design/api-and-state-integrity.md)、[design/glossary.md](design/glossary.md)
+- **相关**：[design/lifecycle-and-execution-flow.md](design/lifecycle-and-execution-flow.md)、[design/work-item-status-and-roles.md](design/work-item-status-and-roles.md)、[design/flow-engine.md](design/flow-engine.md)、[design/api-and-state-integrity.md](design/api-and-state-integrity.md)、[design/glossary.md](design/glossary.md)
 
 ## 2026-11-28: 生命周期与执行 Flow 分离
 
 - **Status**：proposed（待评审）
 - **Context**：现有 Flow 技能记录的是「一件事怎么做」——步骤、检查点、工具、拆解建议。它不是工作项生命周期。此前把状态机并入 Flow 版本，虽然解决了独立 Workflow 聚合的问题，但仍然把「怎么做」和「在哪、谁负责、何时完成」绑在一起：Flow 一改，状态语义就可能跟着漂；状态机一改，又要重发 Flow。备选：① Flow 包含生命周期；② 生命周期包含 Flow 步骤；③ 生命周期与执行 Flow 分离，Flow 只负责步骤/检查点/拆解，生命周期只负责状态/角色/验收。① 会让方法演化冲击状态契约，② 会让状态机承担执行细节，③ 才能让两者独立成长、在绑定点组合。
-- **Decision**：`lifecycle_*` 独立建模，负责 story/bug 的状态、迁移、角色、完成策略和归档；`flow_*` 只负责执行步骤、检查点、工具与拆解建议，不包含 Issue 状态 schema。Issue 固定一个 `lifecycle_version_id`；Flow 通过 `flow_bindings` 绑定到 issue/phase/task 作用域，每个绑定独立固定 `flow_version_id`。一个 Issue 可以有一个顶层 Flow 和多个子 Flow。Flow 的 `step_kind=phase/task/checkpoint/activity` 决定生成结构或门禁；步骤完成不等于状态完成。联调验收是 Flow Gate，最终完成确认只由生命周期迁移完成。现有 15 个 Flow 全部注册为执行 Flow，不新增 15 套生命周期；`ops-check` 是 business line，`flow-selector` 是选择器。
-- **Consequences**：API 分成 Flow、Lifecycle、Flow binding、状态迁移四类；Flow 和 Lifecycle 各自版本化、各自成长，不再争夺同一个版本时钟；现有 `issue_flow_bindings` 扩为 `flow_bindings`，旧行回填 `scope_kind=issue`；31 条空版本绑定标 `legacy`，108 条无绑定 Issue 标 `unbound`；Task 保持四态；归档仍在生命周期终态完成。
-- **相关**：[design/workflow-definitions.md](design/workflow-definitions.md)、[design/work-item-status-and-roles.md](design/work-item-status-and-roles.md)、[design/flow-engine.md](design/flow-engine.md)、[design/api-and-state-integrity.md](design/api-and-state-integrity.md)
+- **Decision**：`lifecycle_*` 独立建模，负责 story/bug 的状态、迁移、角色、完成策略和归档；`flow_*` 只负责执行步骤、检查点、工具与拆解建议，不包含 Issue 状态 schema。Issue 固定一个 `lifecycle_version_id`；Flow 通过 `flow_bindings` 绑定到 issue/phase/task 作用域，每个绑定独立固定 `flow_version_id`，并带 `binding_role=primary|sub`。每个进入执行的 Issue 恰好一个 active 主 Flow，Sub Flow 只能挂在 Phase / Task 下。Flow 的 `step_kind=phase/task/checkpoint/activity` 决定生成结构或门禁；步骤完成不等于状态完成。联调验收是 Flow Gate，最终完成确认只由生命周期迁移完成。现有 15 个 Flow 全部注册为执行 Flow，不新增 15 套生命周期；`ops-check` 是 business line，`flow-selector` 是选择器。
+- **Consequences**：API 分成 Flow、Lifecycle、Flow binding、状态迁移四类；Flow 和 Lifecycle 各自版本化、各自成长，不再争夺同一个版本时钟；现有 `issue_flow_bindings` 扩为 `flow_bindings`，旧行回填 `binding_role=primary`、`scope_kind=issue`、`origin=legacy`；31 条空版本绑定标 `legacy`，108 条无绑定 Issue 标 `unbound`；Task 保持四态；归档仍在生命周期终态完成。
+- **相关**：[design/lifecycle-and-execution-flow.md](design/lifecycle-and-execution-flow.md)、[design/work-item-status-and-roles.md](design/work-item-status-and-roles.md)、[design/flow-engine.md](design/flow-engine.md)、[design/api-and-state-integrity.md](design/api-and-state-integrity.md)
 
 ## 2026-11-28: 状态机并入 Flow 版本，取消独立 Workflow 聚合
+
+> 术语说明：本条中的 `Workflow` 是当时对被否决的独立状态机聚合的称呼；现行术语不再使用 `Workflow`，统一为 `Lifecycle`（状态机）与 `Execution Flow`（执行方法）。
 
 - **Status**：superseded by「生命周期与执行 Flow 分离」（两者独立建模）
 - **Context**：内核既支持个人使用，也支持牧笛团队协作。个人模式没有独立验收人，完成需要人类确认；协作模式有独立验收人。需求与 Bug 目前状态相同，但它们是两个流程，后续会分别调整；状态若写死成全局枚举，流程编辑就会变成改代码。最初的方案是另建 `workflow_defs` / `workflow_versions`，但第一性原理分析发现这会与「可成长的 Flow」形成两个过程定义、两个版本时钟、两个发布入口和两个成长回路：`issue_flow_bindings` 已固定阶段模板版本，再加 `workflow_version_id` 会让同一个 Issue 可能按两套版本各走各的。备选：① 继续共用一套全局状态；② 独立 Workflow 聚合；③ 状态机作为 Flow 版本的一个面，随 Flow 版本原子发布。① 无法分化，② 会制造版本漂移，③ 才能同时满足分化、编辑、审计和单一成长闭环。
 - **Decision**：把状态机并入 Flow 版本。`flow_defs` 表示流程家族（story/bug 两个 Issue 家族，另有 procedure 一类非 Issue Flow；`flow-selector` 只是选择器，不进入 Flow），`flow_versions` 同时包含阶段/任务结构、Issue/Task 状态 schema、迁移、守卫和完成策略；`flow_version_states` / `flow_version_transitions` 是版本子表，不是独立聚合。Issue 只固定一个 `flow_version_id`，Task 继承该版本，不再有独立的任务工作流版本。现有 15 个 Flow 分为 9 个 Issue Flow、5 个 Procedure Flow、1 个 Meta 选择器；`ops-check` 是 business line 装配，不是 Flow 家族。只有 story/bug 两族 Issue 状态 schema，Procedure Flow 不拥有 Issue 状态。创建 Issue 时把 `completion_policy` 解析为 `independent` 或 `human_confirm` 并快照到 Issue；项目 `operating_mode` 默认 `solo`，可改 `team`，但不动态改变在途 Issue。`done` / `closed` 进入终态即归档，取消独立 `archived` 业务状态；历史 `archived` 先标 `legacy_archived`，按证据映射，不静默算 `done`。
 - **Consequences**：`Issue.status` 不再是全局枚举，API 需返回 Flow 版本元数据与 `available_actions`；当前负责人、迁移权限、完成守则由 Flow 版本数据驱动；Flow 编辑必须版本化，在途工作项不静默漂移；状态 schema 与阶段模板一起校验、一起算 digest；归档门禁从 status 触发器迁移到终态/人工收口两条路径；任务级验收写入需停止，改由 Issue 验收统一收口；跨版本指标必须按语义类别和 transition key 统计。
-- **相关**：[design/workflow-definitions.md](design/workflow-definitions.md)、[design/work-item-status-and-roles.md](design/work-item-status-and-roles.md)、[design/flow-engine.md](design/flow-engine.md)、[design/api-and-state-integrity.md](design/api-and-state-integrity.md)
+- **相关**：[design/lifecycle-and-execution-flow.md](design/lifecycle-and-execution-flow.md)、[design/work-item-status-and-roles.md](design/work-item-status-and-roles.md)、[design/flow-engine.md](design/flow-engine.md)、[design/api-and-state-integrity.md](design/api-and-state-integrity.md)
 
 ## 2026-11-28: 工作项角色与验收状态 —— 验收不是独立 Task
 

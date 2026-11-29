@@ -47,7 +47,9 @@ Project（项目）
 - **Lifecycle definition（生命周期定义）** —— 一组状态、迁移、角色与完成策略的版本化定义；需求、Bug 各自绑定，不再共用全局状态枚举
 - **Lifecycle version（生命周期版本）** —— 已发布、不可变的状态机快照；Issue 创建时固定版本，编辑只影响新 Issue
 - **Execution Flow（执行 Flow）** —— 「一件事怎么做」的可复用方法，包含步骤、检查点、工具与拆解建议；可以绑定在 Issue、Phase 或 Task 上，不定义 Issue 状态
-- **Flow binding（Flow 绑定）** —— 把某个 Flow 版本绑定到 issue / phase / task 作用域，独立固定版本
+- **Primary Flow（主 Flow）** —— 每个 Issue 最多一个 active 主 Flow，进入执行时必须恰好有一个；作用域固定为 `issue`；负责生成 Issue 的初始 Phase / Task 切分，是执行阶段划分的唯一来源
+- **Sub Flow（子 Flow）** —— 绑定在 Phase / Task 上的补充方法，0..n；只负责该作用域内部的做法，不改变 Issue 生命周期，也不改变主 Flow 已切好的阶段边界
+- **Flow binding（Flow 绑定）** —— 把某个 Flow 版本绑定到 issue / phase / task 作用域，独立固定版本；必须有 `binding_role=primary|sub`，不能平铺
 - **Integration acceptance（联调验收）** —— Flow 里的执行门禁，检查多个 Task / 多个角色的产出能否协同工作；可以 `pass` / `rework`，不改变 Issue 状态，不是独立 Task
 - **Completion confirmation（完成确认）** —— Issue 从 `resolved` 到 `done`（通过）或 `reopen`（打回）的生命周期迁移；最终收口，不是联调验收
 - **Operating mode（运行模式）** —— `solo` 个人模式 / `team` 协作模式；决定完成守则由人类确认还是独立完成确认人执行
@@ -96,7 +98,8 @@ Project（项目）
 ## 物理表名
 
 - `issues` —— 工作项（原 `flow_stories`）
-- `issue_flow_bindings` / `issue_triggers` / `issue_owner_log` / `issue_approvals` / `issue_phase_approvals` / `flow_gate_results`
+- `flow_bindings`（目标表；由旧 `issue_flow_bindings` 扩展迁移）/ `issue_triggers` / `issue_owner_log` / `issue_approvals` / `issue_phase_approvals` / `flow_gate_results`
+- 旧 `issue_flow_bindings` 在迁移期保留只读兼容，不再作为新写入目标。
 - 项目归属不另设表：`issues.project_id` 是唯一真相（旧 `legacy_story_project_bindings` 已退役删除）
 
 旧库由 `ensure_schema()` 里的 `_migrate_issue_table_names()` 一次性改名；
@@ -150,6 +153,25 @@ SQLite 自动改写子表外键、索引、触发器引用。
 - `kind` → `type`
 - `requirement`（type 值）→ `story`
 - `/v1/stories` → `/v1/issues`（旧路径保留一版，deprecated）
+- `Workflow` / 「工作流」→ **Lifecycle**（指状态机）或 **Execution Flow**（指做法），按语义二选一；不再新建 `Workflow` 实体
+- `顶层 Flow` → **Primary Flow（主 Flow）**
+- `补充 Flow` / 「子流程」→ **Sub Flow（子 Flow）**
+
+## 术语纪律（本次设计）
+
+以下词条给出唯一写法；破折号后是规范定义，句中的「不再写」是禁止写法。
+
+- **Primary Flow（主 Flow）** —— 唯一主 Flow。不再写「顶层 Flow」；如果要描述作用域，写 `issue-scope`。
+- **Sub Flow（子 Flow）** —— 阶段/任务级补充 Flow。不再写「补充 Flow」「子流程」。
+- **Lifecycle（生命周期）** —— 状态机。不再用 `Workflow` / 「工作流」指代它。
+- **Execution Flow（执行 Flow）** —— 做法与拆解。不要只写「流程」；「流程」单独出现时语义不明。
+- **Integration acceptance（联调验收）** —— Flow Gate 的验收。不要写裸「验收」。
+- **Completion confirmation（完成确认）** —— Lifecycle 的最终迁移。不要写裸「验收」。
+- **Flow version（Flow 版本）** 与 **Lifecycle version（生命周期版本）** —— 两个独立版本时钟，不能都叫「流程版本」。
+- **`flow_version_id`** 与 **`lifecycle_version_id`** —— 两个不同字段，不能互相代替。
+- **`binding_role=primary|sub`** —— 绑定主次；`scope_kind=issue|phase|task` —— 绑定作用域。两者不能混用。
+
+历史文档中的 `Workflow` 只作为「当时被否决的独立状态机聚合」的旧称保留；现行设计不再新增 `Workflow` 实体。
 
 ## 禁用词
 

@@ -9,7 +9,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 
 按这个定义，必须把两个维度分开：
 
-- **Lifecycle（生命周期）**：Issue / Task 的状态、迁移、角色、完成与验收。
+- **Lifecycle（生命周期）**：Issue / Task 的状态、迁移、角色、完成确认与联调验收的边界。
 - **Execution Flow（执行 Flow）**：一件事分几个阶段、每个阶段做什么、检查点是什么、怎么拆成任务。
 
 上一轮把状态机塞进 Flow 版本，仍然把这两件事绑在一起。更准确的模型是：
@@ -29,32 +29,32 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - **Phase（阶段）**：Issue 的执行阶段，是工作结构的一层。
 - **Task（任务）**：Phase 下可分配、可执行的单元，有自己的四态生命周期。
 - **Flow（执行流程）**：一类工作「怎么做」的可复用方法；包含步骤、检查点、工具、输入输出，可能包含拆解建议。
-- **Lifecycle（生命周期）**：Issue / Task 的状态机；包含状态、迁移、责任角色、完成与验收规则。
+- **Lifecycle（生命周期）**：Issue / Task 的状态机；包含状态、迁移、责任角色、完成确认规则，以及联调验收与完成确认的边界。
 - **Growth（成长）**：Flow 或 Lifecycle 随执行证据发生版本变化。成长发生在规则层，不发生在已经存在的实例上。
 
 ### 2.2 两个问题，不能混答
 
-- **生命周期问题**：这件事现在在哪？谁负责？允许做什么？谁有权验收？完成后是否归档？
+- **生命周期问题**：这件事现在在哪？谁负责？允许做什么？谁有权做联调验收、谁做完成确认？完成后是否归档？
 - **执行 Flow 问题**：这件事应该怎么做？分几步？每步的检查点是什么？哪些步骤要拆成可分配的任务？
 
 一个问题不需要另一个问题的答案才能成立：
 
 - 同一个 `coding-flow` 可以服务于 Story，也可以服务于 Bug；生命周期不同，做法可以相同。
 - 同一个 Story 生命周期可以先用 `coding-flow`，返工时改用 `bug-fix-flow`；状态语义不变。
-- 同一个 Flow 可以在 Issue 级用来生成阶段树，也可以在 Phase / Task 级作为子流程使用。
+- 同一个 Flow 可以在 Issue 级作为主 Flow 生成阶段树，也可以在 Phase / Task 级作为 Sub Flow（子 Flow）使用。
 
 ### 2.3 五条推论
 
 1. **Flow 不是状态机。** Flow 的步骤是方法步骤，不是业务状态；步骤完成不等于 Issue 进入 `done`。
 2. **Lifecycle 不是方法。** 生命周期只回答位置、责任和完成规则，不规定用 TDD 还是先复现。
 3. **Flow 可以生成工作结构，但结构有自己的生命周期。** Flow 步骤可以生成 Phase 或 Task；生成后的 Phase / Task 按生命周期推进，不按 Flow 步骤名推进。
-4. **Flow 可以嵌套。** 顶层 Flow 可以拆 Issue 的阶段；某个阶段或任务可以再绑定一个子 Flow；每个绑定独立固定版本。
+4. **Flow 可以嵌套。** 主 Flow 拆 Issue 的初始阶段；某个阶段或任务可以再绑定一个 Sub Flow（子 Flow）；每个绑定独立固定版本。
 5. **完成确认属于生命周期，联调验收属于 Flow。** Flow 的联调 Gate 通过，不等于 Issue `done`；完成确认才是 `resolved -> done` 或 `resolved -> reopen` 的生命周期迁移。
 
 ### 2.4 因此
 
-- 一个 Issue 有**一个生命周期版本**，可以有**多个 Flow 绑定**。
-- 顶层 Flow 负责提出初始 Phase / Task 拆解；子 Flow 负责某个 Phase / Task 的做法。
+- 一个 Issue 有**一个生命周期版本**，**进入执行后恰好一个 active 主 Flow**，可以有**多个 Sub Flow**。
+- 主 Flow 负责提出初始 Phase / Task 切分；Sub Flow 负责某个 Phase / Task 的做法。
 - Flow 的版本和 Lifecycle 的版本各自独立；在途实例分别固定。
 - 跨版本统计要同时记录 Flow 版本和 Lifecycle 版本，不能把两者混成一个维度。
 
@@ -90,20 +90,30 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
   - `depends_on`、`rework_to`、`parallel_group`、`join_policy`、`assignee_role`、`checkpoint`、`gate_policy`、`tools`、`inputs`、`outputs`、`task_templates`、`estimated_duration`。
   - `depends_on` 只表达初始执行的偏序，必须无环；`rework_to` 表达返工回路，允许有环，但不参与初始解锁。
   - `task_templates` 允许一个阶段预置多个任务（如模型阶段的高模、低模、UV、烘焙、贴图），实例化后可增删。
-- Flow 不包含 `issue_state_schema`、`completion_policy`、验收角色；这些属于 Lifecycle。
+- Flow 不包含 `issue_state_schema`、`completion_policy`、完成确认角色；这些属于 Lifecycle。联调验收人（Integrator）是 Flow 角色，不是完成确认人。
 
-### 3.3 绑定
+### 3.3 绑定：唯一主 Flow + 子 Flow
 
-- `flow_bindings`：把某个 Flow 版本绑定到某个作用域。
-  - `binding_id`、`issue_id`、`scope_kind`（`issue` / `phase` / `task`）、`scope_id`。
-  - `flow_version_id`、`flow_digest`、`bound_by`、`reason`、`created_at_ms`。
-- 一个 Issue 可以有：
-  - 一个顶层 `scope_kind=issue` 绑定，用来生成初始 Phase / Task 树；
-  - 多个 `scope_kind=phase` 或 `scope_kind=task` 绑定，用来指导具体阶段或任务。
-- 顶层 Flow 的 `step_kind=phase` 生成 Phase；`step_kind=task` 生成 Task；`checkpoint` 成为 Phase 的检查点；`activity` 只作为执行说明，不生成结构。
-- 子 Flow 的步骤在绑定的 Phase / Task 内生效；它可以生成子任务，但不改变 Issue 状态。
+`flow_bindings` 把某个 Flow 版本绑定到某个作用域。绑定必须区分主次，不能平铺。
+
+- 字段：`binding_id`、`issue_id`、`binding_role`（`primary` / `sub`）、`scope_kind`（`issue` / `phase` / `task`）、`scope_id`、`flow_version_id`、`flow_digest`、`state`（`active` / `superseded`）、`origin`（`native` / `legacy` / `migrated`）、`bound_by`、`reason`、`created_at_ms`、`superseded_at_ms`。
+- **Primary Flow（主 Flow）**：
+  - 每个 Issue 最多一个 active 主 Flow；进入 `assigned` / `in_progress` 时必须恰好有一个。`binding_role=primary` 且 `scope_kind=issue`。
+  - 主 Flow 负责生成 Issue 的初始 Phase / Task 切分；它是执行阶段划分的唯一来源。
+  - 主 Flow 必须具备 `bootstrap_capability=issue` 或 `any`；只能在 Phase / Task 级使用的 Flow 不能当主 Flow。
+  - 数据库用部分唯一索引兜底：`(issue_id) WHERE binding_role='primary' AND state='active'`。
+- **Sub Flow（子 Flow）**：
+  - `binding_role=sub`，作用域只能是 `phase` 或 `task`。
+  - 子 Flow 只负责该阶段/任务内部的做法，可以生成子任务、检查点或联调 Gate；不能改变 Issue 生命周期，也不能改变主 Flow 已经切好的阶段边界。
+  - 每个 Phase / Task 作用域最多一个 active 子 Flow；需要多段方法时，在一个子 Flow 内编排，不由多个子 Flow 抢同一作用域。
+- 主 Flow 的 `step_kind=phase` 生成 Phase；`step_kind=task` 生成 Task；`checkpoint` 成为 Phase 的检查点；`activity` 只作为执行说明，不生成结构。
 - 版本固定：每个绑定固定自己的 `flow_version_id` / `flow_digest`；Flow 编辑不影响在途绑定。
-- 需要换 Flow 时新增绑定或显式迁移，不原地改历史。
+- 业务线只提供候选集与默认值，最终必须收敛到一个主 Flow；`flow-selector` 多命中时由人选择，不自动并绑多个主 Flow。
+- 新建 Issue 时通常原子绑定主 Flow；允许先建裸 Issue（未绑定），但在绑定主 Flow 前不能进入 `assigned` 或 `in_progress`。
+- 更换主 Flow 必须显式迁移：新增主 Flow 绑定，旧绑定标 `superseded`；未开始执行时可以直接切换，已开始执行时必须带阶段/任务迁移方案。不得原地改历史绑定。
+- 子 Flow 可以独立新增或替换，不因主 Flow 版本变化而自动漂移；主 Flow 变更也不自动重绑子 Flow。
+
+错误码：`primary_flow_required`、`primary_flow_conflict`、`primary_flow_scope_invalid`、`sub_flow_scope_invalid`、`sub_flow_conflict`、`flow_binding_superseded`。
 
 ### 3.4 工作结构
 
@@ -114,9 +124,9 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - Flow 的 `step_kind` 决定生成什么结构，不决定状态名。
 - 同一步骤可以在不同 Flow 里是 Phase 或 Task；以 `step_kind` 为准，不以步骤标题为准。
 
-### 3.5 验收分层
+### 3.5 验收分层（联调验收 + 完成确认）
 
-验收不是单一动作，而是三层：
+完成判定不是单一动作，而是三层：
 
 1. **Task completion（任务完成）**：Task 到 `resolved`，交付物提交。只表示这一步做完了。
 2. **Integration acceptance（联调验收）**：Flow 里的质量门禁，检查多个 Task / 多个角色的产出能否协同工作。它是 `step_kind=checkpoint` + `gate_kind=integration_acceptance`，可以 `pass` 或 `rework`；不通过时按 `rework_to` 指定返工目标。它不改变 Issue 状态。
@@ -143,33 +153,33 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 现有 `src/shepherd/skills/*/SKILL.md` 里有 15 个声明了 `process_contract.generates_flow` 的 Flow。**它们全部是执行 Flow，不是 Issue 生命周期。**
 
 - 顶层能力较强的 9 个：`coding-flow`、`bug-fix-flow`、`ops-flow`、`test-flow`、`prototype-flow`、`create-agent-flow`、`migrate-agent-flow`、`create-flow`、`architecture-review-flow`。
-- 更适合作为子流程的 5 个：`code-review-flow`、`create-feishu-doc-flow`、`memory-confirm-flow`、`shared-memory-read-flow`、`shared-memory-write-flow`。
+- 更适合作为 Sub Flow 的 5 个：`code-review-flow`、`create-feishu-doc-flow`、`memory-confirm-flow`、`shared-memory-read-flow`、`shared-memory-write-flow`。
 - `flow-selector` 是选择器，不是 Flow 家族。
 - `ops-check` 是 business line 装配，引用 `ops-flow` 骨架加环境清单，不是新 Flow。
 
-`process_contract.auto_story` 是**触发策略**，不是 Flow 类型：它只说明唯一命中时是否自动建 Issue。一个 `auto_story=false` 的 Flow 也可以在 Phase / Task 级使用；一个 `auto_story=true` 的 Flow 也可以作为子流程。
+`process_contract.auto_story` 是**触发策略**，不是 Flow 类型：它只说明唯一命中时是否自动建 Issue。一个 `auto_story=false` 的 Flow 也可以在 Phase / Task 级使用；一个 `auto_story=true` 的 Flow 也可以作为 Sub Flow。
 
 ### 4.2 逐个对照
 
 **顶层能力较强的 9 个：**
 
-- `coding-flow`：五步（对齐、规划、分解、实现、交接）；可以在 Issue 级生成五阶段结构，也可以在“实现”阶段作为子流程。它不定义 Story 状态。
+- `coding-flow`：五步（对齐、规划、分解、实现、交接）；可以在 Issue 级作为主 Flow 生成五阶段结构，也可以在“实现”阶段作为 Sub Flow。它不定义 Story 状态。
 - `bug-fix-flow`：四步（复现、根因、修复、回归）；是 Bug 的执行方法，不是 Bug 生命周期。Bug 生命周期由 `bug` lifecycle version 定义。
 - `ops-flow`：三步（准备、执行、汇报）；可以作为 Issue 级运维流程，也可以作为任务流程。
-- `test-flow`：四步（对齐、用例、执行、报告）；可以作为独立测试 Issue 的顶层 Flow，也可以作为 coding-flow 的验证阶段。
+- `test-flow`：四步（对齐、用例、执行、报告）；可以作为独立测试 Issue 的主 Flow，也可以作为 coding-flow 的验证阶段 Sub Flow。
 - `prototype-flow`：三步（脚手架、运行、决策）；适合作为 Issue 级快速验证流程。
 - `create-agent-flow`：六步（身份、Profile、soul、飞书、注册、上线）；适合作为 Issue 级智能体创建流程。
 - `migrate-agent-flow`：五步（盘点、迁移、调度、切换、验证）；适合作为 Issue 级迁移流程。
 - `create-flow`：六步（确认、生成、填充、校验、注册、交付）；是“创建 Flow 的 Issue”的执行方法，使用 story 生命周期。
-- `architecture-review-flow`：三步（扫描、深挖、报告）；只读分析，既可作为 Issue 级分析流程，也可作为 coding-flow 的审查子流程。
+- `architecture-review-flow`：三步（扫描、深挖、报告）；只读分析，既可作为 Issue 级主 Flow，也可作为 coding-flow 的审查 Sub Flow。
 
-**适合子流程的 5 个：**
+**适合 Sub Flow 的 5 个：**
 
 - `code-review-flow`：四步审查（设计一致性、接口契约、测试覆盖、合规），通常绑定在 coding-flow 的审查阶段。
 - `create-feishu-doc-flow`：五步文档创建（确认、预处理、创建、权限、汇报），通常绑定在某个任务或阶段。
-- `memory-confirm-flow`：四步记忆确认（查找、确认、晋升、告知），是工具型子流程。
-- `shared-memory-read-flow`：三步共享记忆读取（查询、空结果、汇报），是工具型子流程。
-- `shared-memory-write-flow`：五步共享记忆写入（范围、提取、写入、验证、记录），是工具型子流程。
+- `memory-confirm-flow`：四步记忆确认（查找、确认、晋升、告知），是工具型 Sub Flow。
+- `shared-memory-read-flow`：三步共享记忆读取（查询、空结果、汇报），是工具型 Sub Flow。
+- `shared-memory-write-flow`：五步共享记忆写入（范围、提取、写入、验证、记录），是工具型 Sub Flow。
 
 **Meta 与 Business Line：**
 
@@ -179,10 +189,10 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 ### 4.3 对照结论
 
 - 15 个 Flow 不是 15 套生命周期；生命周期只有 story / bug 两族。
-- 9 个顶层 Flow 可以生成 Issue 的阶段/任务树，但生成后仍按 Issue 生命周期推进。
-- 5 个子 Flow 不拥有 Issue 状态；它们可以拥有自己的步骤进度，但最终只提供检查点和证据。
+- 9 个可作主 Flow 的执行 Flow 可以生成 Issue 的阶段/任务树，但生成后仍按 Issue 生命周期推进。
+- 5 个 Sub Flow 不拥有 Issue 状态；它们可以拥有自己的步骤进度，但最终只提供检查点和证据。
 - `bug-fix-flow` 与 `bug` 生命周期是**组合关系**，不是同一个东西。
-- 现有 `issue_flow_bindings` 是一 Issue 一 Flow 的绑定；新模型需要允许一个 Issue 有多个绑定，按 `scope_kind` 区分顶层和子流程。
+- 现有 `issue_flow_bindings` 是一 Issue 一 Flow 的绑定；新模型需要允许一个 Issue 有多个绑定，按 `binding_role` 区分主 Flow 和 Sub Flow，按 `scope_kind` 区分作用域。
 - 生产库 31 条绑定全部是空版本/空摘要的 legacy 行，108 条 Issue 没有 flow；迁移必须保留 `legacy` / `unbound`。
 
 ### 4.4 与现有版本快照的关系
@@ -220,7 +230,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 返工边：
 
 - `策划配置` → `动作制作` / `特效制作`：配置时发现动作或特效不匹配。
-- 验收决策打回（Lifecycle `reopen`）→ 原画设计 / 模型制作 / 动作制作 / 特效制作 / 策划配置：具体目标由打回原因选择；Flow 的 `rework_to` 只声明允许的回归目标。
+- 完成确认打回（Lifecycle `reopen`）→ 原画设计 / 模型制作 / 动作制作 / 特效制作 / 策划配置：具体目标由打回原因选择；Flow 的 `rework_to` 只声明允许的回归目标。
 - `动作制作` ↔ `特效制作`：联调时互相调整。
 
 任务模板：
@@ -258,7 +268,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 返工边：
 
 - `策划配置` → `功能开发` / `界面制作`：配置时发现功能或界面缺参数。
-- 验收决策打回（Lifecycle `reopen`）→ 功能开发 / 界面制作 / 策划配置：具体目标由打回原因选择。
+- 完成确认打回（Lifecycle `reopen`）→ 功能开发 / 界面制作 / 策划配置：具体目标由打回原因选择。
 
 任务模板：
 
@@ -274,11 +284,11 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 
 #### C. 两个例子的共同规律
 
-1. **阶段图不是状态机。** 阶段图表达“先做什么、什么可以并行、什么要汇合”；状态机表达“这件事现在在哪、谁负责、能不能验收”。
+1. **阶段图不是状态机。** 阶段图表达“先做什么、什么可以并行、什么要汇合”；状态机表达“这件事现在在哪、谁负责、能不能完成”。
 2. **返工是边，不是状态。** `depends_on` 只描述初始执行的偏序，必须无环；`rework_to` 描述返工回路，允许有环，但不参与初始解锁。
 3. **Phase 状态是推导出来的。** 由任务集合、阶段依赖/汇合、检查点结果共同推导；`awaiting_approval` 是审批态，不是业务状态。
 4. **Task 的 `blocked` 是推导态。** 依赖未满足就是 blocked，不新增第五个任务状态。
-5. **验收可以有多个检查点，但只有一个生命周期迁移。** 主美评审、策划配置确认、QA 回归都可以是 Flow 里的检查点/审批任务；最终 `resolved -> done` 仍由 Lifecycle 的完成确认人执行。
+5. **联调验收可以有多个检查点，但只有一个生命周期迁移。** 主美评审、策划配置确认、QA 回归都可以是 Flow 里的检查点/审批任务；最终 `resolved -> done` 仍由 Lifecycle 的完成确认人执行。
 6. **如果两个需求的“允许迁移/责任角色/终态语义”真的不同，才需要生命周期变体。** 仅阶段不同，不需要新生命周期；这两个例子都不需要。
 
 #### D. 当前引擎缺口（只读核对，本轮未改代码）
@@ -309,7 +319,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 ### 5.2 反馈信号
 
 - Flow：哪一步最常卡住、哪个检查点总被跳过、任务拆得过粗/过细、阶段周期、返工点。
-- Lifecycle：`reopen` / `refused` / `closed` 比例、验收等待、个人/团队完成差异、归档质量。
+- Lifecycle：`reopen` / `refused` / `closed` 比例、联调验收与完成确认等待、个人/团队完成差异、归档质量。
 
 ### 5.3 指标口径
 
@@ -331,8 +341,9 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 - `GET /v1/flows?project_id=...`：可用执行 Flow 列表。
 - `GET /v1/flows/{flowId}/versions/{version}`：返回步骤、检查点、工具、digest；不返回 Issue 状态。
 - `GET /v1/lifecycles/{type}/versions/{version}`：返回状态、迁移、角色、完成策略；不返回执行步骤。
-- `GET /v1/issues/{issueId}`：返回 `lifecycle_version`、`status`、`available_actions`、`flow_bindings`、`archived_at`、`completion_policy`。
-- `POST /v1/issues/{issueId}/flow-bindings`：按 `scope_kind` / `scope_id` 绑定 Flow 版本。
+- `GET /v1/issues/{issueId}`：返回 `lifecycle_version`、`status`、`available_actions`、`flow_bindings`、`primary_flow`、`archived_at`、`completion_policy`。
+- `POST /v1/issues/{issueId}/flow-bindings`：body 必须带 `binding_role`（`primary` / `sub`）、`scope_kind`、`scope_id`、`flow_version_id`；主 Flow 只能有一个，Sub Flow 只能绑 Phase / Task。
+- `POST /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede`：显式停用旧绑定，换主 Flow 或替换 Sub Flow 时使用。
 - `POST /v1/issues/{issueId}/transitions/{actionKey}`：按 Lifecycle 版本校验状态迁移。
 - Flow 绑定和状态迁移是两个接口，不能用一个 `PATCH status` 同时表达。
 
@@ -343,7 +354,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 1. 建 `lifecycle_defs` / `lifecycle_versions` / `lifecycle_states` / `lifecycle_transitions`，种子 `story`、`bug`（初始状态相同，分别版本化）。
 2. `issues` 加 `lifecycle_version_id`、`completion_policy`、`archive_reason`、`archived_by`；`projects` 加 `operating_mode DEFAULT 'solo'`。
 3. 现有 Issue 按 `type` 绑定默认生命周期版本；旧状态原值保留，历史状态映射为 legacy。
-4. 把 `issue_flow_bindings` 扩成 `flow_bindings`：旧行回填 `scope_kind=issue`；空版本/空摘要标 `legacy`；无绑定 Issue 标 `unbound`。
+4. 把 `issue_flow_bindings` 扩成 `flow_bindings`：旧行回填 `binding_role='primary'`、`scope_kind='issue'`、`state='active'`、`origin='legacy'`；空版本/空摘要标 `legacy`；无绑定 Issue 标 `unbound`；确认无重复主 Flow 后再建唯一索引。
 5. 建 `flow_defs` / `flow_versions` / `flow_version_steps`（或在现有 SKILL.md 解析结果上扩展），先把 15 个 Flow 注册为执行 Flow；不要给它们建生命周期。
 6. Task 增加 `assigned` / `resolved`；`open+assignee` 回填 `assigned`；历史 `done` 标 `legacy_done`。
 7. `archived` 行先标 `legacy_archived`，不直接算 `done`；按证据分批映射。
@@ -356,7 +367,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 ## 八、验收标准
 
 - 生命周期与执行 Flow 是两个独立聚合；Flow 版本里没有 Issue 状态 schema，Lifecycle 版本里没有执行步骤。
-- 一个 Issue 有一个 `lifecycle_version_id`，可以有多个 `flow_bindings`；每个绑定独立固定版本。
+- 一个 Issue 有一个 `lifecycle_version_id`，进入执行后恰好一个 active 主 Flow，可以有多个 Sub Flow；每个绑定独立固定版本。
 - Flow 的 `step_kind=phase/task/checkpoint/activity` 能正确生成结构或门禁；步骤完成不等于状态完成。
 - 阶段图支持并行分支、汇合和显式返工边；不能只按 `sequence` 解锁下一阶段。
 - Task 依赖有写入路径；`blocked` 由未满足依赖推导，不是第五个状态。
@@ -378,11 +389,11 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 
 ## 九、待确认
 
-- 顶层 Flow 生成的 Phase / Task 树，用户是否可以在生成后手工增删改？当前建议允许，但保留 Flow 版本和生成记录。
-- 一个 Phase / Task 是否允许绑定多个 Flow？当前建议一个主 Flow 加若干补充 Flow；补充 Flow 不能改状态。
+- 主 Flow 生成的 Phase / Task 树，用户是否可以在生成后手工增删改？当前建议允许，但保留 Flow 版本和生成记录。
+- 一个 Phase / Task 是否允许绑定多个 Sub Flow？当前建议每个作用域最多一个 active Sub Flow；不要用多个 Sub Flow 抢同一作用域。
 - `step_kind` 的默认映射：`coding-flow` 的五个 Step 是否都生成 Phase，还是“实现”步骤生成 Task？需要按实际使用校准。
 - Flow 的结构化声明放在 `process_contract` 里，还是单独 `flow.yaml`？当前建议放在 `process_contract`，保持 SKILL.md 单一权威源。
-- 现有 `issue_flow_bindings` 是扩表还是新建 `flow_bindings`？当前建议扩表，旧行回填 `scope_kind=issue`。
+- 现有 `issue_flow_bindings` 是扩表还是新建 `flow_bindings`？当前建议扩表，旧行回填 `binding_role=primary`、`scope_kind=issue`、`origin=legacy`。
 - 联调验收的审批策略：单人审批、全员通过、任一人通过？当前建议默认单人 Integrator；需要多角色签字时用 `gate_policy=all_required`，并把每个签字记录为独立证据。
 - 联调验收失败时的返工目标：由 Integrator 选择，还是按失败项自动推导？当前建议 Integrator 选择，系统给出 `rework_to` 允许集合和下游影响集。
 - 没有定义联调 Gate 的 Flow，`in_progress -> resolved` 是否直接放行？当前建议是空真放行，但必须保留“该 Flow 无 Gate”的可读标记，避免被误认为已完成确认。

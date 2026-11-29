@@ -73,7 +73,7 @@
 
 ## 工作项模型与运行时扩展
 
-- [design/workflow-definitions.md](design/workflow-definitions.md) — 生命周期与执行 Flow：状态机独立版本化、Flow 管步骤/检查点/拆解、联调验收 Gate、绑定 issue/phase/task、个人/协作完成模式、归档生命周期、任务四态
+- [design/lifecycle-and-execution-flow.md](design/lifecycle-and-execution-flow.md) — 生命周期与执行 Flow：状态机独立版本化、Flow 管步骤/检查点/拆解、进入执行后恰好一个主 Flow + 按作用域挂 Sub Flow、联调验收 Gate、绑定 issue/phase/task、个人/协作完成模式、归档生命周期、任务四态
 - [design/work-item-status-and-roles.md](design/work-item-status-and-roles.md) — 默认生命周期版本的八种状态、角色、当前负责人与迁移；联调验收是 Flow Gate，完成确认是状态迁移，二者不是独立 Task
 - [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
@@ -92,7 +92,7 @@
 | [design/db-issue-refactor.md](design/db-issue-refactor.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/projects.py` |
 | [design/glossary.md](design/glossary.md) | `src/shepherd/flow/issues.py`、`docs/contracts/api-v1.yaml` |
 | [design/work-item-status-and-roles.md](design/work-item-status-and-roles.md) | `src/shepherd/flow/commands.py`、`src/shepherd/flow/db.py`、`src/shepherd/api/reads.py` |
-| [design/workflow-definitions.md](design/workflow-definitions.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/api/reads.py` |
+| [design/lifecycle-and-execution-flow.md](design/lifecycle-and-execution-flow.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/api/reads.py` |
 | [design/version-and-sprint.md](design/version-and-sprint.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/custom-fields.md](design/custom-fields.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/loop.py`、`src/shepherd/tools/` |

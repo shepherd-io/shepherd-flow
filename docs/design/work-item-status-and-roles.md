@@ -1,11 +1,11 @@
 # 工作项状态与角色
 
 > 面向读者：内核贡献者、API 实现者、工作台客户端开发者
-> 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[生命周期与执行 Flow](workflow-definitions.md)
+> 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[生命周期与执行 Flow](lifecycle-and-execution-flow.md)
 
-> 状态：proposed（2026-11-28）。本文的八个状态是默认生命周期版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个生命周期家族，任务状态属于 Task 生命周期，具体定义与版本规则见 [生命周期与执行 Flow](workflow-definitions.md)。
+> 状态：proposed（2026-11-28）。本文的八个状态是默认生命周期版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个生命周期家族，任务状态属于 Task 生命周期，具体定义与版本规则见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。
 
-状态是工作项唯一的分类。内核只提供基础状态、角色和迁移规则；「我的待办」「我的验收」这类视图由使用方按状态和角色自行组合，内核不再定义个人队列分类。
+状态是工作项唯一的分类。内核只提供基础状态、角色和迁移规则；「我的待办」「待完成确认」这类视图由使用方按状态和角色自行组合，内核不再定义个人队列分类。
 
 ---
 
@@ -18,9 +18,9 @@
 - **Integration acceptance（联调验收）** 是 Flow 里的执行门禁，不是独立任务。它检查多个 Task / 多个角色的产出能否协同工作；可以 `pass` 或 `rework`，不改变 Issue 状态。
 - **Completion confirmation（完成确认）** 是工作项从 `resolved` 到 `done` 或 `reopen` 的生命周期迁移，是一次最终判定；交付记录、联调验收结论和完成确认记录都是证据，不进入任务列表。
 
-### 1.2 任务不单独验收
+### 1.2 任务不设独立验收层
 
-- 子任务暂不安排单独验收。
+- Task 不设独立验收层。
 - Task 由 Task 经办人直接交付；Task `resolved` 只表示执行完成，不等于联调验收通过，更不等于 Issue 完成。
 - 联调验收发生在 Flow 的 Gate，不在单个 Task 上；多个 Task 的集成结果由 Integrator 判定。
 - Issue 的经办人是这条工作项的总负责人；多 Task 时，Task 经办人对各自任务负责，Issue 经办人对整体交付负责。
@@ -53,6 +53,18 @@
 - 允许的动作从 `lifecycle_transitions` 读取，不在代码里写 `if status == "resolved"`。
 - 当前负责人从 `lifecycle_states.responsibility_role` 派生，不按状态名硬编码。
 - 已创建的工作项固定在其 `lifecycle_version_id`；编辑生命周期不会改变在途工作项的可用动作。
+
+### 3.0.1 主 Flow 与子 Flow
+
+- 每个进入执行的 Issue **恰好一个** active 主 Flow：`binding_role=primary`、`scope_kind=issue`。主 Flow 负责生成初始 Phase / Task 切分，是执行阶段划分的唯一来源。
+- 一个 Issue 可以有 0..n 个 Sub Flow：`binding_role=sub`、`scope_kind=phase|task`；只负责该阶段/任务内部的做法，不改变 Issue 生命周期，也不改变主 Flow 已切好的阶段边界。
+- 每个 Phase / Task 作用域最多一个 active Sub Flow；不要用多个 Sub Flow 抢同一个作用域。
+- 业务线只提供候选集与默认值，最终必须收敛到一个主 Flow；`flow-selector` 多命中时由人选择，不自动并绑多个主 Flow。
+- 允许先创建未绑定主 Flow 的裸 Issue，但它只能停留在 `open`；进入 `assigned` / `in_progress` 前必须绑定主 Flow，否则返回 `primary_flow_required`。
+- 更换主 Flow 必须新增绑定并把旧绑定标 `superseded`；未开始执行时可直接切换，已开始执行时必须带阶段/任务迁移方案，不原地改历史。
+- `GET /v1/issues/{issueId}` 的 `flow_bindings` 必须返回 `binding_role`、`scope_kind`、`scope_id`、`state`；读面同时给出 `primary_flow` 投影，避免调用方自己猜主次。
+
+主 Flow 相关错误码：`primary_flow_required`、`primary_flow_conflict`、`primary_flow_scope_invalid`、`sub_flow_scope_invalid`、`sub_flow_conflict`、`flow_binding_superseded`。
 
 - **`open` 待开始**：刚创建，还没有经办人。
   - 当前负责人：派发权归属人；没有指定时，是有分配能力的项目角色。
@@ -169,13 +181,13 @@
 
 - `GET /v1/lifecycles?type=bug&project_id=...`：可用生命周期家族列表。
 - `GET /v1/lifecycles/{lifecycleId}/versions/{version}`：状态、迁移、角色、完成策略。
-- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`lifecycle_version`、`flow_bindings`、`archived_at`、`roles`、`current_responsible`、`available_actions`。
+- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`lifecycle_version`、`flow_bindings`、`primary_flow`、`archived_at`、`roles`、`current_responsible`、`available_actions`。
 - `GET /v1/projects/{projectId}/issues`：支持 `status`、`assignee_uid`、`verifier_uid`、`include_archived` 过滤。
 - `GET /v1/issues/{issueId}/events`：状态和角色变更历史。
 
 不提供：
 
-- 待办、待验收、已委派等语义队列。
+- 待办、待完成确认、已委派等语义队列。
 - 队列计数、个人工作台聚合。
 - 跨项目的个人视图。
 
@@ -187,6 +199,8 @@
 
 写接口显式表达迁移，不用通用 `PATCH status`。动态生命周期统一走迁移动作：
 
+- `POST /v1/issues/{issueId}/flow-bindings`：绑定主 Flow 或 Sub Flow；body 必须带 `binding_role`（`primary` / `sub`）、`scope_kind`、`scope_id`、`flow_version_id`、`flow_digest`、`reason`。主 Flow 只能有一个；Sub Flow 只能绑 Phase / Task。
+- `POST /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede`：把旧绑定标 `superseded`，用于显式换主 Flow 或替换 Sub Flow；不得原地改版本。
 - `POST /v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions`：联调验收 Gate 的 `pass` / `rework`；body 带 `reason`、`evidence`、`rework_targets`、`idempotency_key`。这是 Flow 写接口，不是状态迁移。
 - `POST /v1/issues/{issueId}/transitions/{actionKey}`：按当前生命周期版本校验，body 带 `reason`、`evidence`、`verifier_uid`、`idempotency_key`。
 - `POST /v1/issues/{issueId}/assignments`：分配或改派。
@@ -239,6 +253,12 @@
 - `reason_required`：关闭、拒绝、打回时缺少原因。
 - `already_terminal`：对 `done` 或 `closed` 做常规状态迁移。
 - `lifecycle_version_retired`：工作项绑定的生命周期版本已停用。
+- `primary_flow_required`：Issue 没有 active 主 Flow，不能进入 `assigned` / `in_progress`。
+- `primary_flow_conflict`：Issue 已有 active 主 Flow，又试图再绑一个主 Flow。
+- `primary_flow_scope_invalid`：主 Flow 的作用域不是 `issue`，或 Flow 不具备 `bootstrap_capability=issue|any`。
+- `sub_flow_scope_invalid`：Sub Flow 绑定到了 `issue` 作用域，或 Flow 不具备 Phase / Task 能力。
+- `sub_flow_conflict`：同一个 Phase / Task 作用域已有 active Sub Flow。
+- `flow_binding_superseded`：操作的绑定已被新版本取代。
 - `task_acceptance_not_supported`：试图对 Task 做独立验收。
 
 ---
@@ -273,7 +293,19 @@
 - `operating_mode TEXT NOT NULL DEFAULT 'solo'`：`solo` 个人模式 / `team` 协作模式。
 - 按你的决定，所有项目默认 `solo`，可逐项目显式改为 `team`；不用成员数量自动推断。现有项目迁移时也先统一为 `solo`，避免历史数据被误判为协作流程。
 
-### 8.2 事件
+### 8.2 Flow 绑定
+
+`flow_bindings`（主次显式，不能平铺）：
+
+- `binding_id`、`issue_id`、`binding_role`（`primary` / `sub`）、`scope_kind`（`issue` / `phase` / `task`）、`scope_id`。
+- `flow_version_id`、`flow_digest`、`state`（`active` / `superseded`）、`origin`（`native` / `legacy` / `migrated`）。
+- `bound_by`、`reason`、`created_at_ms`、`superseded_at_ms`。
+- 部分唯一索引：`(issue_id) WHERE binding_role='primary' AND state='active'`，保证每个 Issue 最多一个 active 主 Flow。
+- 部分唯一索引：`(scope_kind, scope_id) WHERE binding_role='sub' AND state='active'`，保证每个 Phase / Task 最多一个 active Sub Flow。
+- 约束：`primary` 必须 `scope_kind='issue'`；`sub` 必须 `scope_kind in ('phase','task')`。
+- 约束：所有 `flow_phases` / `flow_tasks` 必须能追溯到生成它的 `binding_id`；手工新增的实例也要写 `origin='manual'` 的生成记录或为空，不能伪造 Flow 版本。
+
+### 8.3 事件
 
 `issue_role_events` 只追加：
 
@@ -283,7 +315,7 @@
 
 状态迁移继续写 `domain_events`，`resource_type = issue`，`action` 使用 `issue.assigned`、`issue.started`、`issue.resolved`、`issue.done`、`issue.reopened`、`issue.refused`、`issue.closed` 等稳定名字。
 
-### 8.3 Flow Gate
+### 8.4 Flow Gate
 
 `flow_gate_results`（只追加，不可改）：
 
@@ -294,7 +326,7 @@
 - `gate_kind=integration_acceptance` 的 `pass` 是 `in_progress -> resolved` 的必要证据；`rework` 只能触发返工，不能推进 Issue。
 - 不在 `issues` 上新增 `integration_gate_passed` 布尔列；状态守卫读 Gate 结果，避免第二真相。
 
-### 8.4 Task
+### 8.5 Task
 
 - `flow_tasks.assignee` 保留，表示任务执行人。
 - Task 不新增 `verifier_uid`，也不设独立验收状态。
@@ -307,7 +339,7 @@
 - Issue 被 `reopen` 时，相关 Task 从 `resolved` 回到 `in_progress`。
 - Issue 的经办人是总负责人；多 Task 时，Issue 经办人负责整体交付和提交完成确认。
 
-### 8.5 迁移
+### 8.6 迁移
 
 - 只加列、加事件表、加索引，不删除现有状态值。
 - `open` 且有 `assignee` 的历史行不自动改写；doctor 报告不一致，由数据清理决定。
@@ -315,6 +347,9 @@
 - 历史 `archived` 保留，标记 `legacy_archived`；有完整任务/交付证据的再映射 `done`，没有证据的留待人工分类，不静默算完成。
 - Task 的 `open` 且有 `assignee` 的历史行回填 `assigned`；历史 `done` 标记 `legacy_done`，不再由任务验收写入。
 - `flow_gate_results` 新表只追加；历史 Issue 没有 Gate 记录的，按“该 Flow 无 Gate”空真处理，不伪造 `pass`。
+- 现有 `issue_flow_bindings` 的 31 条 legacy 行回填 `binding_role='primary'`、`scope_kind='issue'`、`state='active'`、`origin='legacy'`；`flow_version_id` / `flow_digest` 保持空，读面标记为 unversioned，不伪造版本。
+- 108 条没有 Flow 绑定的历史 Issue 保持 `unbound`；只能读，不能凭历史状态直接进入新的 `in_progress`，需要先补主 Flow 或人工处理。
+- 主 Flow 唯一索引在迁移后创建；若同一 Issue 出现多条候选，先人工消歧，不自动选一条。
 - 历史角色只在信息明确时回填；不明确就留空。
 - 迁移幂等；`ensure_schema()` 与迁移器建同样结构；doctor 增加列和表检查。
 
@@ -325,11 +360,13 @@
 - 需求与 Bug 各自绑定独立生命周期家族；修改需求生命周期不影响 Bug。
 - 修改生命周期不会改变已创建 Issue 的可用动作；新 Issue 才使用新版本。
 - Flow 绑定按 issue/phase/task 作用域独立固定版本；修改 Flow 不影响在途 Issue 的状态迁移。
+- 每个进入执行的 Issue 恰好一个 active 主 Flow；重复绑定返回 `primary_flow_conflict`，缺失时不能进入 `assigned` / `in_progress`。
+- 主 Flow 的作用域必须是 `issue`，Sub Flow 的作用域只能是 `phase` / `task`；同一 Phase / Task 最多一个 active Sub Flow。
 - 八个默认状态的迁移矩阵完整：允许的能走通，不允许的返回 `invalid_transition`。
 - `open` 未分配时当前负责人是派发权归属人；没有指定时是分配能力角色。
 - `assigned`、`in_progress`、`reopen` 的当前负责人是经办人。
 - `resolved`、`refused` 的当前负责人是完成确认人；个人模式下是人类 Issue owner。
-- `resolved` 表示联调验收已通过，不是“已验收完成”。
+- `resolved` 表示联调验收已通过，不是“已完成”。
 - `done`、`closed` 的当前负责人为空，并写入 `archived_at`。
 - 协作模式下 `resolved` 和 `refused` 没有完成确认人时拒绝迁移。
 - 联调验收 Gate 必须有 `pass` / `rework` 结论；`rework` 必须指定返工目标，且不能推进 Issue。
@@ -339,7 +376,7 @@
 - 经办人不能最终完成确认自己；同一 owner 的两个智能体也不能互相完成确认。
 - `done` 和 `closed` 是终态，不能被常规迁移改回。
 - 拒绝必须有原因；确认关闭必须有原因；打回必须有原因。
-- Task 有 `open/assigned/in_progress/resolved`；Task 不能单独验收，返回 `task_acceptance_not_supported`。
+- Task 有 `open/assigned/in_progress/resolved`；Task 不设独立验收层，返回 `task_acceptance_not_supported`。
 - Issue `resolved` 前所有 Task 必须 `resolved` 或历史 `done`，且所有必需联调 Gate 已 `pass`。
 - Issue 列表按 `status`、`assignee_uid`、`verifier_uid`、`include_archived` 过滤稳定。
 - 历史 `done`、`archived` 不被新校验误伤。

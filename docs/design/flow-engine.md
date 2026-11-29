@@ -1,6 +1,6 @@
 # 流程引擎
 
-> 2026-11-28 术语说明：本文的 Story 是 Issue 的历史名称；新设计统一用 Issue。Flow 是执行方法（步骤/检查点/拆解），不定义 Issue 生命周期；生命周期单独版本化，详见 [生命周期与执行 Flow](workflow-definitions.md)。联调验收是 Flow Gate，完成确认是 Lifecycle 迁移，两者不是同一个动作。
+> 2026-11-28 术语说明：本文的 Story 是 Issue 的历史名称；新设计统一用 Issue。Flow 是执行方法（步骤/检查点/拆解），不定义 Issue 生命周期；生命周期单独版本化，详见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。联调验收是 Flow Gate，完成确认是 Lifecycle 迁移，两者不是同一个动作。
 
 > 框架如何把「事情」变成可定义、可分配、可追踪、可验证的实体——流程模板、执行引擎、硬性校验与沉淀演化。
 > **面向读者**：定义流程模板的贡献者、实现流程工具的贡献者。
@@ -249,7 +249,7 @@ Agent 循环结束后校验产出：
 
 ### 4.7 绑定来源 · `source` 字段清单
 
-流程绑定行（`flow_bindings`）记录「谁绑的、为什么、怎么来的」。第三条就是 `source`：
+Flow 绑定行（`flow_bindings`）记录「谁绑的、为什么、怎么来的」，还必须记录「主还是次」：`binding_role=primary|sub`。`source` 只说明绑定来源，不决定主次；每个进入执行的 Issue 恰好一个 active 主 Flow。第三条就是 `source`：
 
 | 取值 | 含义 | 写入方 |
 |---|---|---|

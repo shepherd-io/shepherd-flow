@@ -120,7 +120,7 @@ Git 账号默认只发给人类。智能体在 commit 里用作者名表达「�
 
 任务级 `assignee` 独立判定，不折进角色。
 
-**项目角色不是工作项角色。** 工作项上还有报告人、创建人、分配人、经办人、完成确认人五类角色，以及由状态派生的「当前负责人」。项目 `maintainer` 有完成确认能力，但仍然是经办人本人或同一 owner 时不能最终完成确认。需求、Bug 是两个生命周期家族；状态、迁移和完成守则从生命周期版本读取，执行步骤从 Flow 版本读取。完整模型见 [工作项状态与角色](work-item-status-and-roles.md) 与 [生命周期与执行 Flow](workflow-definitions.md)。
+**项目角色不是工作项角色。** 工作项上还有报告人、创建人、分配人、经办人、完成确认人五类角色，以及由状态派生的「当前负责人」。项目 `maintainer` 有完成确认能力，但仍然是经办人本人或同一 owner 时不能最终完成确认。需求、Bug 是两个生命周期家族；状态、迁移和完成守则从生命周期版本读取，执行步骤从 Flow 版本读取。完整模型见 [工作项状态与角色](work-item-status-and-roles.md) 与 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。
 
 ---
 
@@ -412,6 +412,8 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 13. 联调 Gate `rework` 后 Issue 仍 `in_progress`，目标任务 `reopen`，下游重新阻塞
 14. 所有必需联调 Gate `pass` 后才能进入 `resolved`；`resolved -> done` 必须另有完成确认
 15. `solo` 模式由人类 Issue owner 完成确认；智能体代确认被拒
+16. 同一 Issue 第二次绑定 `binding_role=primary` 被拒 `primary_flow_conflict`；未绑定主 Flow 的 Issue 进入 `assigned` / `in_progress` 被拒 `primary_flow_required`
+17. `binding_role=sub` 绑定到 `issue` 作用域被拒 `sub_flow_scope_invalid`；同一 Phase 绑定第二个 active Sub Flow 被拒 `sub_flow_conflict`
 
 ---
 
