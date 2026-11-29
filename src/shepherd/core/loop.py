@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sys
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from ..context.builder import AgentContext
@@ -37,6 +38,7 @@ from ..tools import tool_policy
 from ..tools.db_query import db_query_tool
 from ..config_loader import DEFAULT_LENGTH_CONTINUATION_MAX, DEFAULT_MAX_TURNS
 from .tool_loop_guard import ToolLoopGuard, canonical_args
+from .hooks import HookRunner
 from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
 from ..locales import LocaleManager
 from .llm import FINISH_LENGTH, LLM
@@ -571,6 +573,93 @@ def sweep_background_notifications() -> str:
     )
 
 
+@dataclass
+class _HookedToolResult:
+    """一次「带 Hook」的工具调用结果 · Result of one hook-aware tool call."""
+
+    text: str
+    blocked: bool = False
+    elapsed_ms: float = 0.0
+
+
+def _tool_result_status(result: Any) -> tuple[str, str]:
+    """工具结果的状态归类（给 post hook 载荷用）· Status/error_type for post hooks.
+
+    只有框架自己合成的执行失败串才有确定形状（``Error executing tool 'x': …``）；
+    其余一律按 ``ok`` 处理 —— 不替工具猜它内部发生了什么。
+    """
+    if isinstance(result, str) and result.startswith("Error executing tool "):
+        return "error", "tool_error"
+    return "ok", ""
+
+
+async def _execute_tool_with_hooks(
+    hook_runner: HookRunner,
+    registry: ToolRegistry,
+    name: str,
+    params: dict[str, Any],
+    *,
+    turn: int,
+    call_id: str = "",
+    on_start: Any = None,
+) -> _HookedToolResult:
+    """**唯一**工具执行入口 —— pre 守卫 → 执行 → post 审计 · Sole hook-aware entry.
+
+    所有模型发起的工具调用都必须走这里（``core/loop.py`` 两个分支统一）：
+
+    ① ``pre_tool_call`` 返回 ``block`` ⇒ **不执行**工具，返回明确阻断文本；
+       ``on_start``（人类可见的「正在执行 X」播报）也**不调用** —— 被阻断的
+       调用没有发生，播报它就是不实播报。
+    ② 执行 ``registry.execute``（计时只算工具本体，不含 Hook 开销）。
+    ③ ``post_tool_call`` 只做观测：**永远不改变**工具结果。
+
+    Hook 关闭时（``enabled: false`` / 未配置）``HookRunner`` 是 no-op，
+    本函数行为与接入前逐字一致。
+    """
+    decision = await hook_runner.pre_tool_call(
+        tool_name=name, tool_input=params, turn=turn, call_id=call_id
+    )
+    if decision.action == "block":
+        text = f"Hook {decision.hook_id or '?'} blocked tool {name}: {decision.message}".strip()
+        print(f"[hooks] ⛔ {text}", file=sys.stderr, flush=True)
+        return _HookedToolResult(text=text, blocked=True, elapsed_ms=0.0)
+
+    if on_start is not None:
+        try:
+            on_start()
+        except Exception as exc:  # noqa: BLE001 - 播报层坏掉不得挡住工具执行
+            print(
+                f"[hooks] ⚠️ tool-start callback failed (ignored): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    started = time.time()
+    result = await registry.execute(name, params)
+    elapsed_ms = (time.time() - started) * 1000
+
+    try:
+        status, error_type = _tool_result_status(result)
+        await hook_runner.post_tool_call(
+            tool_name=name,
+            tool_input=params,
+            result=result,
+            duration_ms=elapsed_ms,
+            status=status,
+            error_type=error_type,
+            turn=turn,
+            call_id=call_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - 审计层永不影响工具结果
+        print(
+            f"[hooks] ⚠️ post hook dispatch failed (ignored): {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    return _HookedToolResult(text=result, elapsed_ms=elapsed_ms)
+
+
 async def agent_loop(
     user_message: str,
     config: dict[str, Any],
@@ -669,6 +758,17 @@ async def agent_loop(
         registry = _build_registry()
     if session_id:
         registry.set_session_id(session_id)
+
+    # ── 内核工具钩子（pre/post tool call · docs/design/agent-hooks.md）──────────
+    # 🔴 构造即校验：``hooks.enabled: true`` 而配置非法 ⇒ **run 起点就失败**，
+    #    绝不「以为有守卫、实际没有」。未配置 / enabled:false ⇒ no-op runner，
+    #    行为与接线前逐字一致。
+    hook_runner = HookRunner.from_profile_config(
+        profile=profile or "",
+        config=config,
+        session_id=session_id or getattr(registry, "_session_id", ""),
+        audit_logger=getattr(registry, "_audit_logger", None),
+    )
 
     # ── 汇总模式工具集收窄（docs/design/story-authority.md §6.2）───────────────────
     # 「唤醒本体 = 收敛信息，不是派发动作」⇒ 唤醒那一刻把工具集收窄：
@@ -960,7 +1060,6 @@ async def agent_loop(
                     _tool_interrupted = True
                     break
 
-                tool_start = time.time()
                 tc_input = tc.get("input", {})
                 tc_name = tc["name"]
                 # ── 空转守卫（分级 · 见 core/tool_loop_guard.py）───────────
@@ -1080,28 +1179,46 @@ async def agent_loop(
                         #    人类播报「正在执行 X」，而 X 不会执行 —— 那是不实播报。
                         #    无策略时 ``allows`` 恒 True ⇒ 行为逐字不变。
                         _report_tool = registry.allows(tc_name)
-                        if _report_tool:
-                            _reporter.tool_called(tc_name, {}, force=tc_name in APPROVAL_TOOLS)
-                        tool_output = await registry.execute(tc_name, {})
-                        tool_elapsed = (time.time() - tool_start) * 1000
-                        # 🔴 收窄的工具也**不计入「用过」**：`_print_tool_summary` 与中断
-                        #    审计都在说「用了哪些工具」——一次被拒的调用没被执行，算进去
-                        #    就是不实播报（与上面跳过 tool_called/tool_done 同一条纪律）。
-                        #    无策略时 `_report_tool` 恒 True ⇒ 计数与改动前逐字相同。
-                        if _report_tool:
+                        _hooked = await _execute_tool_with_hooks(
+                            hook_runner,
+                            registry,
+                            tc_name,
+                            {},
+                            turn=_turn + 1,
+                            call_id=tc["id"],
+                            on_start=(
+                                lambda: _reporter.tool_called(
+                                    tc_name, {}, force=tc_name in APPROVAL_TOOLS
+                                )
+                            ) if _report_tool else None,
+                        )
+                        tool_output = _hooked.text
+                        tool_elapsed = _hooked.elapsed_ms
+                        # 🔴 被 Hook 阻断的调用 = **没有执行** ⇒ 不计数、不播报 tool_done
+                        #    （与「收窄」同一条纪律：过程事实不替模型遮掩，也不虚报）。
+                        if _report_tool and not _hooked.blocked:
                             tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
-                        if _report_tool:
                             _reporter.tool_done(tc_name, {}, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
                 else:
                     empty_input_strikes[tc_name] = 0  # 成功则重置
                     _report_tool = registry.allows(tc_name)
-                    if _report_tool:
-                        _reporter.tool_called(tc_name, tc_input, force=tc_name in APPROVAL_TOOLS)
-                    tool_output = await registry.execute(tc_name, tc_input)
-                    tool_elapsed = (time.time() - tool_start) * 1000
-                    if _report_tool:
+                    _hooked = await _execute_tool_with_hooks(
+                        hook_runner,
+                        registry,
+                        tc_name,
+                        tc_input,
+                        turn=_turn + 1,
+                        call_id=tc["id"],
+                        on_start=(
+                            lambda: _reporter.tool_called(
+                                tc_name, tc_input, force=tc_name in APPROVAL_TOOLS
+                            )
+                        ) if _report_tool else None,
+                    )
+                    tool_output = _hooked.text
+                    tool_elapsed = _hooked.elapsed_ms
+                    if _report_tool and not _hooked.blocked:
                         tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
-                    if _report_tool:
                         _reporter.tool_done(tc_name, tc_input, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
                 # 结果回传守卫：结果变了 ⇒ 拿到了新信息，累计计数清零；
                 # 连续第 3/5 次则把提醒**追加**在结果之后（不替换真实输出）。

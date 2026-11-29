@@ -108,6 +108,19 @@ def get_workspace_path(profile_id: str) -> str:
     )
 
 
+def get_hooks_dir() -> str:
+    """内核钩子目录 · Kernel hook directory (``$SHEPHERD_HOME/hooks``).
+
+    结构 · Layout:
+      ``registry.yaml`` —— 管理员维护的 Hook 注册表（命令真源）
+      ``bin/``         —— Hook 可执行文件（注册表命令必须落在这里）
+
+    Profile 只能选择注册表里的 Hook id，不能定义命令（见
+    ``core/hooks.py`` 的安全边界说明）。
+    """
+    return os.path.join(get_shepherd_home(), "hooks")
+
+
 def get_shared_business_lines_dir() -> str:
     """团队共享业务线定义目录 · Team-shared business line definitions ($SHEPHERD_HOME/business_lines).
 

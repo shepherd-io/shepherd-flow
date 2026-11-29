@@ -79,7 +79,7 @@
 - [design/flow-phase-graph.md](design/flow-phase-graph.md) — 阶段图（阶段 3 已落地）：`flow_phase_edges` 显式边、`depends_on` 无环参与解锁 / `rework` 允许有环、拓扑序推导阶段状态、任务依赖的 `blocked` 派生态与旧库 `sequence` 兼容
 - [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
-- [design/agent-hooks.md](design/agent-hooks.md) — 运行时事件钩子：工具前后守卫与审计、子智能体事件、失败语义与安全边界
+- [design/agent-hooks.md](design/agent-hooks.md) — 内核工具钩子（v1）：管理员注册表 + Profile 只选 id/matcher、`pre_tool_call` 守卫与 `post_tool_call` 审计、fail_closed/fail_open、进程组超时清理与只记摘要的审计表
 
 ## 文档 ↔ 代码映射
 
@@ -99,7 +99,7 @@
 | [design/flow-phase-graph.md](design/flow-phase-graph.md) | `src/shepherd/flow/phase_graph.py`、`src/shepherd/flow/templates.py`、`src/shepherd/migrations/037_flow_phase_edges.sql`、`src/shepherd/migrations/038_flow_gate_results.sql` |
 | [design/version-and-sprint.md](design/version-and-sprint.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/custom-fields.md](design/custom-fields.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
-| [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/loop.py`、`src/shepherd/tools/` |
+| [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/hooks.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/audit.py`、`src/shepherd/paths.py` |
 | [design/access-and-membership.md](design/access-and-membership.md) | `src/shepherd/flow/authz.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/db.py`、`src/shepherd/flow/commands.py` |
 | [design/mcp-access.md](design/mcp-access.md) | `src/shepherd/mcp/` |
 | [design/identity-federation.md](design/identity-federation.md) | `src/shepherd/flow/flute_identity.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/auth.py` |

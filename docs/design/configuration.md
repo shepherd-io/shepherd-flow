@@ -66,6 +66,11 @@
 三个库的默认值都从 `SHEPHERD_HOME` 推导（`$SHEPHERD_HOME/data/` 下的
 记忆库 / 运行时库 / 流程库）。改一处 `SHEPHERD_HOME`，这三个库就应当**整组跟着搬**。
 
+内核工具钩子同理：注册表 `$SHEPHERD_HOME/hooks/registry.yaml` 与可执行脚本
+`$SHEPHERD_HOME/hooks/bin/` 都由 `paths.get_hooks_dir()` 解析，随 `SHEPHERD_HOME`
+整组搬迁；Profile 侧只写 `hooks.enabled` + hook id + matcher，不写命令。详见
+[运行时事件钩子](agent-hooks.md)。
+
 > ⚠️ **半迁移是静默的**：只要有**一个**库仍自己拼 `~/.shepherd/...`，改 `SHEPHERD_HOME`
 > 之后进程照跑、数据却分了家 —— 没有任何一处会报错，只是"数据看起来不见了"。
 > 所以新增任何落盘路径都必须经过本模块的出口，**不得在调用方拼路径**。

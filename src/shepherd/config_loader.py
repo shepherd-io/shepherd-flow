@@ -426,6 +426,13 @@ DEFAULT_CONFIG: dict = {
             "range_max_limit": 2000,
         },
     },
+    # ── 内核工具钩子 · Kernel tool hooks（docs/design/agent-hooks.md）──
+    # 🔴 默认关闭 ⇒ 未配置的 Profile 行为与接线前逐字一致。
+    #    打开方式：``hooks.enabled: true`` + 选择管理员注册表里的 hook id
+    #    （``$SHEPHERD_HOME/hooks/registry.yaml``）——Profile **不能**写命令。
+    "hooks": {
+        "enabled": False,
+    },
 }
 
 

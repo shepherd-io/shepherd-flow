@@ -76,6 +76,15 @@ def _registry_execute_lines(path: Path) -> set[int]:
     }
 
 
+def _hook_entry_lines(path: Path) -> set[int]:
+    """源码里所有 ``await _execute_tool_with_hooks(`` 调用行 —— 两个输入分支各一条。"""
+    return {
+        lineno
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if "await _execute_tool_with_hooks(" in line
+    }
+
+
 class _CallSiteRecorder:
     """包住 ``registry.execute``，记录**是哪一行**在调用它。
 
@@ -238,17 +247,24 @@ class TestLoopCallSites:
         assert "(Agent error" not in result
 
     @pytest.mark.asyncio
-    async def test_two_input_shapes_hit_two_distinct_call_sites(self):
-        """两个分支在源码里是**不同的行** —— 证明覆盖面不是「只测了一条」。
+    async def test_two_input_shapes_hit_two_distinct_hook_entries(self):
+        """两个分支都经**同一个** hook-aware 入口 —— 且分支本身仍是两条不同调用行。
 
-        只断言「经过 loop.py」会漏掉「两处调用被合并成一处」或「只走了一处」
-        的情况；这里要求两次运行命中的行号集合**互不相交**，且总数 = 源码里
-        ``registry.execute(`` 的行数。
+        接入之后的形状（docs/design/agent-hooks.md）：工具执行的**唯一汇合点**
+        是 ``_execute_tool_with_hooks``（内部一处 ``registry.execute``）；两个输入
+        形态在源码里各自一行调用它 —— 只接一条分支会漏掉另一条。
+
+        只断言「经过 loop.py」看不出这种漏接，所以这里同时钉住源码形状与运行时站点。
         """
-        expected = _registry_execute_lines(_LOOP_PY)
-        assert len(expected) >= 2, f"loop.py 期望 ≥2 处 execute 调用，实际 {expected}"
+        hook_lines = _hook_entry_lines(_LOOP_PY)
+        assert len(hook_lines) == 2, (
+            f"loop.py 期望 2 条 _execute_tool_with_hooks 调用（两个输入分支），实际 {hook_lines}"
+        )
+        execute_lines = _registry_execute_lines(_LOOP_PY)
+        assert len(execute_lines) == 1, (
+            f"工具执行必须是单一汇合点（_execute_tool_with_hooks 内部），实际 {execute_lines}"
+        )
 
-        seen: set[int] = set()
         for params in ({"cmd": "ls"}, {}):
             registry = _registry_with_echo()
             recorder = _CallSiteRecorder(registry)
@@ -256,12 +272,9 @@ class TestLoopCallSites:
                 [_tool_call(NOT_A_TOOL, params), _text_response("done")], registry
             )
             sites = {ln for name, ln in recorder.sites if name == str(_LOOP_PY)}
-            assert len(sites) == 1, f"一次运行应只命中一处，实际 {sites}"
-            seen |= sites
-
-        assert seen == expected, (
-            f"两分支覆盖的行号 {seen} != 源码调用点 {expected}"
-        )
+            assert sites == execute_lines, (
+                f"运行时应命中唯一汇合点 {execute_lines}，实际 {sites}"
+            )
 
 
 # ── 2. 调用点断言 · gateway/review_agent.py ─────────────────────────────

@@ -129,6 +129,30 @@ class AuditLogger:
             );
             CREATE INDEX IF NOT EXISTS idx_compression_batches_session
                 ON compression_batches(session_id, created_at);
+
+            -- Hook 审计（内核 pre/post tool hooks · docs/design/agent-hooks.md）
+            -- 🔴 只记元数据 / 摘要 / 截断后的原因：**禁止** tool_input、result 原文。
+            CREATE TABLE IF NOT EXISTS hook_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL DEFAULT '',
+                profile TEXT NOT NULL DEFAULT '',
+                hook_id TEXT NOT NULL DEFAULT '',
+                event TEXT NOT NULL DEFAULT '',
+                tool_name TEXT NOT NULL DEFAULT '',
+                decision TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                exit_code INTEGER,
+                duration_ms REAL,
+                args_digest TEXT DEFAULT '',
+                result_digest TEXT DEFAULT '',
+                error_type TEXT DEFAULT '',
+                message_preview TEXT DEFAULT '',
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_hook_audit_session
+                ON hook_audit(session_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_hook_audit_hook
+                ON hook_audit(hook_id, created_at);
         """)
         conn.commit()
         conn.close()
@@ -481,6 +505,78 @@ class AuditLogger:
             rows = conn.execute(
                 """SELECT * FROM compression_batches
                    ORDER BY created_at ASC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+    # ── Hook audit (kernel pre/post tool hooks) ───────────────────────
+
+    def log_hook(
+        self,
+        *,
+        session_id: str = "",
+        profile: str = "",
+        hook_id: str = "",
+        event: str = "",
+        tool_name: str = "",
+        decision: str = "",
+        status: str = "",
+        exit_code: Optional[int] = None,
+        duration_ms: Optional[float] = None,
+        args_digest: str = "",
+        result_digest: str = "",
+        error_type: str = "",
+        message_preview: str = "",
+    ) -> int:
+        """Record one hook execution in the hook audit trail.
+
+        🔴 Metadata only: ``args_digest`` / ``result_digest`` are hashes. Raw
+        tool arguments or tool results must never be passed in — this table is
+        deliberately not a copy of the tool payload (docs/design/agent-hooks.md).
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.execute(
+            """INSERT INTO hook_audit
+               (session_id, profile, hook_id, event, tool_name, decision, status,
+                exit_code, duration_ms, args_digest, result_digest, error_type,
+                message_preview, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                session_id,
+                profile,
+                hook_id,
+                event,
+                tool_name,
+                decision,
+                status,
+                exit_code,
+                duration_ms,
+                args_digest or "",
+                result_digest or "",
+                error_type or "",
+                message_preview[:200] if message_preview else "",
+                time.time(),
+            ),
+        )
+        row_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        return row_id or 0
+
+    def get_hook_audit(self, session_id: str = "", limit: int = 200) -> list[dict]:
+        """Get hook audit records (oldest first), optionally for one session."""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        if session_id:
+            rows = conn.execute(
+                """SELECT * FROM hook_audit WHERE session_id = ?
+                   ORDER BY created_at ASC LIMIT ?""",
+                (session_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT * FROM hook_audit ORDER BY created_at ASC LIMIT ?""",
                 (limit,),
             ).fetchall()
         conn.close()

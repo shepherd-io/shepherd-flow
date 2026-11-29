@@ -1,9 +1,12 @@
-# 运行时事件钩子
+# 运行时事件钩子（Shepherd 内核）
 
 > 面向读者：内核贡献者、运行时集成者、安全策略维护者
-> 前置阅读：[工具系统](tool-system.md)、[审批与风险分级](approval.md)、[对外接口与状态完整性](api-and-state-integrity.md)
+> 前置阅读：[工具系统](tool-system.md)、[审批与风险分级](approval.md)、[配置](configuration.md)
+> 实现：`src/shepherd/core/hooks.py`；接入点：`src/shepherd/core/loop.py::agent_loop`
 
 运行时事件钩子是在 Agent 生命周期的固定位置执行外部代码的扩展点。它不是业务状态机，也不是审批系统；它负责三件事：**在工具执行前守住边界、在关键事件后留下观测、在模型调用前后提供受控的上下文与指标**。
+
+当前版本（v1）覆盖两个事件：`pre_tool_call`（守卫）与 `post_tool_call`（审计）。
 
 ---
 
@@ -11,221 +14,319 @@
 
 ### 1.1 钩子不做什么
 
-- 不替代审批。需要持久化、可查询、可回放的决策走审批表与审批接口。
-- 不替代工作项状态机。工作项状态迁移由命令服务负责，钩子只能阻止或观察一次工具调用。
-- 不记录完整对话或完整工具结果。钩子日志默认只记录元数据摘要，避免密钥和用户内容落盘。
-- 不在热路径做慢查询或网络请求。前置守卫必须有超时上限。
+- **不替代审批**。需要持久化、可查询、可回放的决策走审批表与审批接口。
+- **不替代工作项状态机**。状态迁移由命令服务负责，钩子只能阻止或观察一次工具调用。
+- **不记录完整对话或完整工具结果**。钩子审计默认只记录元数据摘要。
+- **不是沙箱**。钩子进程以网关用户身份运行，仍能访问该用户可访问的文件；真正的安全边界仍然是工具白名单、审批与操作系统权限。
+- **不在热路径做慢查询或网络请求**。前置守卫必须有超时上限。
+- **不做全局钩子**。v1 只做 Profile 级（不同实例/Profile 各自选择，互不误伤）。
 
-### 1.2 四种接入方式
+### 1.2 两种接入方式
 
-- **Shell hooks**：在运行时配置文件的 `hooks:` 块中指向脚本；适合路径/命令正则、简单阻断和 JSONL 审计。
-- **Python 插件 hooks**：通过 `ctx.register_hook()` 注册；适合需要读数据库、判角色、创建审批、做幂等的复杂策略。
-- **Gateway hooks**：只跑在网关进程，适合启动、会话、消息级观测。
-- **Outbound webhooks**：把事件推给外部监控或告警系统；只观测，不能阻断。
+- **Shell hooks**：在管理员注册表里指向脚本；适合路径/命令正则、简单阻断和审计。本版唯一支持的形态。
+- **Python 插件 hooks**：需要读数据库、判角色、创建审批的复杂策略，未来可通过内核模块接入；**不要**用 shell 钩子硬凑这类需求。
 
-选择顺序：能用 shell 表达且无状态，就用 shell；需要业务上下文或持久化，才用插件；只做指标和告警，用 outbound。
-
----
-
-## 二、已有钩子
-
-当前运行时已经有两条钩子，不应重复实现：
-
-- `pre_llm_call`：流程规则注入。它把匹配到的规则追加到本轮用户消息，用于在模型调用前补充上下文。
-- `gateway:startup`：网关启动后的就绪播报。
-
-新增钩子必须与这两条共存：
-
-- 不要再注册一个做同类上下文注入的 `pre_llm_call`，否则同一段规则会被注入两次，增加 token 并干扰提示缓存。
-- 需要新的启动动作时，先看 `gateway:startup` 是否已经覆盖；不要重复播报。
+选择顺序：能用 shell 表达且无状态，就用 shell；需要业务上下文或持久化，才上插件。
 
 ---
 
-## 三、建议补的钩子
+## 二、为什么配置分两层
 
-### 3.1 `pre_tool_call`：工具执行前守卫
-
-用途：
-
-- 阻止递归删除、强制推送、重置工作区、直接写生产数据库、重启系统服务等高风险命令。
-- 阻止写入工作区和允许目录之外的路径。
-- 阻止读取明显属于凭据目录的文件。
-- 对需要人工确认的操作，返回阻止并提示走审批，而不是静默放行。
-
-实现建议：
-
-- 第一版用 shell，规则是路径和命令的正则/前缀判断；`fail_closed: true`，脚本崩溃、超时、输出无法解析时都阻断。
-- 需要按项目角色判断时，再把策略判断迁到 Python 插件；shell 只做转发。
-- 返回 `{"decision": "block", "reason": "..."}`；也可以用退出码 2 阻断，但返回 JSON 更利于记录原因。
-- 只做护栏，不做对抗。能改脚本的人仍然可以绕过；目标是防误操作，不是防恶意。
-
-### 3.2 `post_tool_call`：工具执行后审计
-
-用途：
-
-- 记录工具名、状态、耗时、错误类型、参数摘要。
-- 为「声称完成」提供可交叉校验的调用痕迹。
-- 统计高频失败和慢调用。
-
-实现建议：
-
-- shell 脚本写 JSONL，按天轮转，保留有限天数。
-- 不记录 `args` 原文和 `result` 原文；参数摘要用哈希，避免密钥和用户内容落盘。
-- 审计失败默认 fail open：日志写不进去不能阻断主流程。
-- 需要集中查询时，由采集器把 JSONL 送进审计库；不要在钩子里同步写 SQLite。
-
-### 3.3 `subagent_stop`：子智能体结束
-
-用途：
-
-- 记录父子会话、子智能体角色、状态、耗时。
-- 追踪委派链：谁把任务派给谁、成功还是失败、是否超时。
-- 为多智能体协作的事后复盘提供最小事实。
-
-实现建议：
-
-- 只记录 id、角色、状态、耗时；不记录 `child_summary` 原文，避免项目内容进入日志。
-- 与 `subagent_start` 配对使用；如果只上一条，至少上 `subagent_stop`，因为它带结果。
-- 事件写 JSONL 或走 outbound webhook，不阻塞子智能体退出。
-
-### 3.4 `on_session_start` / `on_session_end`
-
-用途：
-
-- 记录会话开始、结束、完成/失败/中断。
-- 统计会话时长和异常退出。
-- 不记录消息内容。
-
-建议：
-
-- 第二期再做；先确保工具审计和子智能体事件稳定。
-- `on_session_end` 的 `completed`、`failed`、`interrupted` 是三个不同状态，不要合并成「结束」。
-
-### 3.5 `post_llm_call`
-
-用途：
-
-- 记录响应长度、模型、平台、耗时。
-- 观察异常响应和空响应。
-
-建议：
-
-- 只做指标，不记录 prompt 和 response 原文。
-- token 用量优先用 `post_api_request`，不要从文本长度猜。
-- 与 `post_tool_call` 分开：一个看模型，一个看工具，不要混成一个大日志。
-
-### 3.6 `pre_gateway_dispatch`
-
-用途：
-
-- 群聊里只在被提及时响应。
-- 去重、限流、人工接管、按策略路由。
-
-建议：
-
-- 权限很高，能改写或跳过入站消息；第一版不启用。
-- 只有出现具体的群聊误触发、重复消息、限流问题时再上，并且用 Python 插件，不用 shell。
-- 必须 fail open：钩子异常时消息仍应进入正常分发，否则会静默丢消息。
-
----
-
-## 四、不推荐的做法
-
-- **用钩子记录完整对话**：隐私风险高，审计价值低；需要对话审计时走专门的会话存储策略。
-- **用钩子替代审批**：钩子没有持久化请求、决策人、超时和回放；审批必须走审批表。
-- **在 `pre_tool_call` 里查大表或发网络请求**：工具调用是热路径，慢钩子会拖垮整个回合。
-- **再加一个 `pre_llm_call` 注入同类规则**：会和现有流程注入叠加，增加 token 和缓存失效。
-- **把所有事件都写成阻塞钩子**：只有安全守卫需要 fail closed，其他都应该 fail open。
-
----
-
-## 五、配置样例
+Profile 目录中的 `profile.yaml` **可能被智能体自己的文件工具修改**。如果允许 Profile 直接写：
 
 ```yaml
 hooks:
   pre_tool_call:
-    - matcher: "terminal"
-      command: "$AGENT_HOOKS/tool-guard.sh"
-      timeout: 5
-      fail_closed: true
-    - matcher: "write_file|patch"
-      command: "$AGENT_HOOKS/path-guard.sh"
-      timeout: 5
-      fail_closed: true
-  post_tool_call:
-    - matcher: "terminal|write_file|patch|delegate_task"
-      command: "$AGENT_HOOKS/tool-audit.sh"
-      timeout: 3
-  subagent_stop:
-    - command: "$AGENT_HOOKS/subagent-event.sh"
-      timeout: 3
+    - command: /some/script        # ❌ v1 明确禁止
 ```
 
-`AGENT_HOOKS` 指向运行时的用户钩子目录，不放在临时目录；每个脚本从标准输入读取 JSON，先判断事件字段，再决定放行或阻断。
+那么任何能写 Profile 的智能体都能在下一次网关重启后获得任意命令执行能力 —— 这是权限提升，不是 Hook 功能。
+
+因此配置拆成两层：
+
+- **注册表**（管理员维护）：定义 Hook 的 id、事件、命令、超时、失败策略。
+- **Profile**（智能体可写）：只**选择**注册表里的 hook id 与工具匹配规则，不定义命令。
+
+### 2.1 注册表
+
+默认路径：`$SHEPHERD_HOME/hooks/registry.yaml`（`paths.get_hooks_dir()` 解析，不硬编码主机路径）。
+
+部署要求：
+
+- 属主：管理员（部署该实例的用户），不能是任何可被智能体改写的用户目录下的共享文件。
+- 权限：`0644`；**world-writable 会被直接拒绝**（拒绝理由见错误信息）。
+- 可执行文件放在同一目录下的 `bin/`（`$SHEPHERD_HOME/hooks/bin/`），同样不能 world-writable。
+
+示例：
+
+```yaml
+version: 1
+hooks:
+  prod-db-guard:
+    event: pre_tool_call
+    description: 阻断对生产库的直接写入
+    command:
+      - /opt/shepherd/hooks/bin/prod-db-guard
+    timeout_ms: 5000
+    fail_closed: true
+
+  tool-audit:
+    event: post_tool_call
+    description: 工具调用元数据审计
+    command:
+      - /opt/shepherd/hooks/bin/tool-audit
+    timeout_ms: 3000
+    fail_closed: false
+```
+
+### 2.2 注册表字段与约束
+
+- `version`：必须为 `1`。
+- `event`：只允许 `pre_tool_call` / `post_tool_call`。
+- `command`：**必须是非空数组**（不是 shell 字符串）。
+  - `command[0]` 必须是绝对路径；`$VAR`、`~`、PATH 查找一律不接受。
+  - `command[0]` 的 `realpath` 必须落在 `hooks/bin/` 之内（符号链接逃逸被拒绝）。
+  - 必须存在、可执行、非 world-writable。
+  - 其余元素按普通 argv 传递，**不做环境变量展开**（`$AGENT_HOOKS/x` 会原样成为参数）。
+- `timeout_ms`：取值 `100`–`30000`，缺省 `5000`。
+- `fail_closed`：布尔。缺省语义：`pre_tool_call` 为 `true`（守卫默认从严），`post_tool_call` 强制为 `false`（审计永远 fail open）。
+- `description`：可选字符串，仅用于阅读。
+- 未知键直接报错（防止 `commnad` 这类拼写错误静默失效）。
+
+### 2.3 Profile 配置
+
+```yaml
+hooks:
+  enabled: true
+  pre_tool_call:
+    - id: prod-db-guard
+      matcher: "terminal"
+  post_tool_call:
+    - id: tool-audit
+```
+
+语义：
+
+- `enabled: false` 或缺失：不加载任何 Hook（连注册表都不读，行为回到接线前）。
+- `id` 必须存在于注册表，且其 `event` 必须与所在段一致。
+- `matcher`：工具名的 Python 正则，使用 `re.fullmatch`；不写表示匹配所有工具。
+- Profile **不允许**写 `command` / `timeout_ms` / `fail_closed`（写了即配置错误）。
+- 同一事件内按配置顺序执行。
+
+### 2.4 启动校验（不静默降级）
+
+`agent_loop` 起点构造 `HookRunner`，`hooks.enabled: true` 时：
+
+- 注册表必须存在、可解析、版本匹配；
+- Profile 引用的每个 id 必须存在且事件一致；
+- matcher 必须能编译；
+- 每条命令必须通过路径安全检查。
+
+任一失败 → 抛 `HookConfigError`，该次 run **直接失败**（网关侧表现为明确报错），而不是「以为有守卫、实际没有」。
 
 ---
 
-## 六、事件形状
+## 三、事件与执行语义
 
-### 6.1 工具前
+### 3.1 `pre_tool_call`
 
-至少包含：
+触发时机：`registry.execute(...)` 之前（参数已解析、工具策略检查之前）。
 
-- `tool_name`、`tool_input`、`session_id`、`cwd`。
-- 可选：`task_id`、`turn_id`、`tool_call_id`。
+输入（stdin，JSON）：
 
-返回：
+```json
+{
+  "event": "pre_tool_call",
+  "profile": "<profile-id>",
+  "session_id": "s-...",
+  "call_id": "call-...",
+  "turn": 3,
+  "cwd": "/path/to/workspace",
+  "tool_name": "terminal",
+  "tool_input": {"command": "sqlite3 ..."}
+}
+```
 
-- `{}`：放行。
-- `{"decision": "block", "reason": "..."}`：阻断。
-- `{"decision": "approve", "message": "..."}`：转审批；是否支持取决于运行时版本。
+输出（stdout，JSON，二者都接受）：
 
-### 6.2 工具后
+```json
+{"action": "allow"}
+{"action": "block", "message": "生产库写入被 Hook 阻断"}
+{"decision": "block", "reason": "..."}
+```
 
-至少包含：
+退出码语义：
 
-- `tool_name`、`status`、`duration_ms`、`error_type`、`session_id`。
-- 可选：`task_id`、`turn_id`、`tool_call_id`、`args_digest`。
+- `0` + 空输出 / `{}` / `{"action":"allow"}`：允许。
+- `0` + `{"action":"block"}` / `{"decision":"block"}`：阻断。
+- `2`：阻断（stdout 里的 `message` / `reason` 会作为原因）。
+- 其它非零：按该 Hook 的 `fail_closed` 处理。
+- 超时：按 `fail_closed` 处理。
+- 输出无法解析：按 `fail_closed` 处理。
 
-返回值被忽略。
+多个 Hook（同一事件内）：
 
-### 6.3 子智能体结束
+- 顺序执行；第一个 `block` 立即停止后续 Hook。
+- 被阻断 ⇒ **不执行工具**、不产生真实结果、不增加工具调用计数、不向人类播报 `tool_called` / `tool_done`。
+- 回给模型的文本：`Hook <id> blocked tool <name>: <message>`。
+- 阻断仍会在 `tool_result` 里占一个位置 —— 模型当轮就知道「这条路走不通」，不会以为已经执行。
 
-至少包含：
+### 3.2 `post_tool_call`
 
-- `parent_session_id`、`child_session_id`、`child_role`、`child_status`、`duration_ms`。
-- 可选：`parent_turn_id`、`child_summary_length`。
+触发时机：`registry.execute(...)` 返回后（无论成功或异常）。
 
-返回值被忽略。
+输入：
+
+```json
+{
+  "event": "post_tool_call",
+  "profile": "<profile-id>",
+  "session_id": "s-...",
+  "call_id": "call-...",
+  "turn": 3,
+  "cwd": "/path/to/workspace",
+  "tool_name": "terminal",
+  "status": "ok",
+  "duration_ms": 42.7,
+  "args_digest": "sha256:...",
+  "result_digest": "sha256:...",
+  "error_type": ""
+}
+```
+
+约束：
+
+- **不传**工具参数原文、**不传**工具结果原文（只传摘要哈希）。
+- 返回值被忽略。
+- 失败、超时、非零退出只写审计，**永远不改变工具结果**（fail open）。
+- 多个 Hook 全部执行，不因前一个失败中断。
+
+### 3.3 尚未提供的事件
+
+`agent_start` / `agent_end` / `subagent_stop` / `on_session_start` / `on_session_end` / `post_llm_call` / `pre_gateway_dispatch` 在 v1 注册表里**不允许**出现。等子智能体生命周期与观测需求落地后再逐个开放，每开一个都必须先定清失败语义（守卫类 fail closed，观测类 fail open）。
 
 ---
 
-## 七、安全
+## 四、执行器实现
 
-- 钩子脚本以运行时的完整用户权限执行，等同于 shell 配置或 cron；只引用自己写过或完整审阅过的脚本。
-- `pre_tool_call` 守卫必须 fail closed；审计和观测 hook 必须 fail open。
-- 不在脚本里 `eval` 用户输入，不做 `curl | bash`。
-- 日志不写 token、cookie、完整命令中的密钥；参数摘要用哈希，不存原文。
-- 多 profile 共享钩子目录时，规则按 profile 配置；不要让一个 profile 的守卫误伤另一个。
-- 变更钩子后跑运行时的钩子诊断命令，检查可执行位、允许列表、脚本漂移和 JSON 输出。
+- `asyncio.create_subprocess_exec(*command, ...)` —— 不经过 shell，不存在管道/重定向/命令替换。
+- `start_new_session=True`：Hook 自成进程组，超时用 `killpg(SIGKILL)` 杀**整个组**（不只是父进程）。
+- `stdin` 写入 JSON 载荷；`stdout` 最多保留 64 KiB；`stderr` 最多保留 4 KiB（超出部分继续读走但不保留，避免管道阻塞）。
+- 环境变量白名单：`PATH` / `HOME` / `LANG` / `SHEPHERD_PROFILE` / `SHEPHERD_HOOK_ID` / `SHEPHERD_HOOK_EVENT`。**不传**模型 API Key、飞书 Token、数据库路径等敏感变量。
+- `cwd` = 该 Profile 的工作区（不存在则不设置，避免子进程起不来）。
+- 计时只覆盖 `registry.execute` 本体，不含 Hook 开销。
 
----
+### 4.1 失败策略
 
-## 八、验证
-
-- 用运行时的钩子测试命令，对危险命令返回 block，对安全命令返回 `{}`。
-- 钩子诊断命令无错误；脚本超时或崩溃时，守卫阻断、审计放行。
-- 一次工具调用产生一条审计记录，字段齐全，且不包含参数原文和结果原文。
-- 一次子智能体调用产生一条 `subagent_stop` 记录，父子 id 和状态正确。
-- 重启网关后钩子加载；现有流程注入不重复。
-- 日志按天轮转，磁盘占用有上限。
+- `pre_tool_call`：`fail_closed=true` ⇒ 异常、超时、非 0/2 退出、非法 JSON 全部阻断；`fail_closed=false` ⇒ 写审计后放行。
+- `post_tool_call`：永远 fail open。
 
 ---
 
-## 九、风险
+## 五、审计
 
-- **钩子是护栏，不是沙箱**。拥有脚本写权限的人可以绕过；真正的安全边界仍然是工具白名单、审批和操作系统权限。
-- **热路径延迟**。前置守卫必须设置短超时；任何网络调用都应移到异步观测或 outbound。
-- **日志泄露**。工具参数和结果可能含密钥；默认只记元数据，任何原文记录都需要单独的脱敏评审。
-- **重复注入**。多个 `pre_llm_call` 会叠加；新增上下文前先确认现有注入链。
-- **跨 profile 误伤**。共享脚本加 profile 配置时，规则的作用域必须显式；不要用全局规则覆盖所有实例。
+`security/audit.py` 的 `AuditLogger` 新增 `hook_audit` 表（`CREATE TABLE IF NOT EXISTS`）：
+
+- `session_id` / `profile` / `hook_id` / `event` / `tool_name`
+- `decision`（`allow` / `block`；post 为空）/ `status`（`ok` / `timeout` / `non_zero_exit` / `invalid_output` / `spawn_error`）
+- `exit_code` / `duration_ms`
+- `args_digest` / `result_digest`（`sha256:` 前缀的摘要）
+- `error_type` / `message_preview`（截断到 200 字符）
+- `created_at`
+
+只记录：元数据、摘要哈希、截断后的错误与阻断原因。
+
+**禁止记录**：工具参数原文、工具结果原文、环境变量、Hook 的完整 stdout / stderr。`hook_audit` 故意不是工具载荷的副本 —— 需要取证时用摘要对照 `tool_audit`，而不是在 Hook 层再存一份原文。
+
+审计写入失败**不得**改变裁决（守卫仍按原裁决执行，只在 stderr 打告警）。
+
+---
+
+## 六、接入位置
+
+### 6.1 `core/loop.py`
+
+`agent_loop` 在注册表就绪后立即构造执行器：
+
+```python
+hook_runner = HookRunner.from_profile_config(
+    profile=profile or "",
+    config=config,
+    session_id=session_id,
+    audit_logger=getattr(registry, "_audit_logger", None),
+)
+```
+
+两个模型工具入口（空 input 分支 / 常规分支）统一走 `_execute_tool_with_hooks`，它是**全内核唯一的工具执行汇合点**：
+
+1. 调 `pre_tool_call`；
+2. 阻断 ⇒ 返回阻断文本，**不执行**、不计数、不播报；
+3. 执行 `registry.execute`；
+4. 计算耗时与结果摘要；
+5. 调 `post_tool_call`（失败只落审计）；
+6. 返回原始工具结果。
+
+被阻断时仍写入 `tool_result` 块（模型必须知道被拦），并写 `hook_audit`。
+
+现有行为（`reporter` 播报、`tool_loop_guard` 空转守卫、汇总模式的工具收窄）保持不变：Hook 关闭时 `HookRunner` 是 no-op，调用路径与接线前逐字一致。
+
+### 6.2 `config_loader.py`
+
+`DEFAULT_CONFIG` 新增默认块：
+
+```python
+"hooks": {"enabled": False}
+```
+
+Profile 的 `hooks:` 块随现有四层合并自然生效；注册表路径由 `hooks.py` 通过 `paths.get_hooks_dir()` 解析。
+
+### 6.3 网关
+
+不需要在 `run_feishu.py` 单独接线：`agent_loop` 是网关与 `core/kernel.py` 的共同入口。启用 Hook 的 Profile 在第一次 run 时会打印解析结果：
+
+```text
+[hooks] 🪝 profile=<id> pre=<id>[*matcher],... post=... cwd=...
+```
+
+---
+
+## 七、验证方式
+
+### 7.1 自动化
+
+```bash
+.venv/bin/python -m pytest tests/test_shepherd_hooks.py -q
+```
+
+覆盖：注册表校验（缺字段 / 未知事件 / 相对命令 / 越界 / 符号链接逃逸 / world-writable / 超时越界）、Profile 越权（写 `command` 必报错）、决策解析（allow / block / exit 2 / 非法输出 / 超时 × fail_closed / fail_open）、`$AGENT_HOOKS` 不展开、环境白名单、stdout 上限、进程组清理、pre 阻断不执行/不播报、post 失败不改结果、`hook_audit` 不含原文、`agent_loop` 两个输入分支都接线。
+
+同时 `tests/test_unknown_tool_selfcorrect.py` 钉住「唯一汇合点 + 两条分支入口」的源码形状。
+
+### 7.2 手工（试点 Profile）
+
+1. 在 `$SHEPHERD_HOME/hooks/registry.yaml` 注册一个 `post_tool_call` 审计 Hook（`fail_closed: false`）。
+2. 在该 Profile 的 `profile.yaml` 写 `hooks.enabled: true` + 该 id。
+3. 重启该 Profile 的网关（**由用户操作**），确认启动日志出现 `[hooks] 🪝 …`。
+4. 让该 Profile 调用一次普通工具，检查 `journalctl` 与 `hook_audit` 各有一条记录、工具结果未变化。
+5. 再注册一个 `pre_tool_call` 守卫（`fail_closed: true`）：先用无害命令验证 allow，再用危险命令验证 block，确认工具未执行且模型收到阻断文本。
+6. 把 `hooks.enabled` 改回 `false` 重启，行为回到接入前（`hook_audit` 不再新增）。
+
+---
+
+## 八、风险与已知边界
+
+- **钩子是护栏，不是沙箱**。能改注册表/脚本的人仍可绕过；Hook 进程与网关同用户，仍可读敏感文件。目标是防误操作与留痕，不是防恶意。
+- **热路径延迟**。前置守卫必须设置短超时；任何网络调用都应移到观测层或 outbound。
+- **文本层的解释器边界**。Hook 无法覆盖 `python3 -c`、`ssh`、`docker`、stdin/heredoc 等解释器逃逸；这些必须由工具策略与权限层处理。
+- **审计不是唯一来源**。工具审计（`tool_audit`）仍然保留；Hook 审计只回答「Hook 做了什么」。
+- **配置错误会拒跑**。`hooks.enabled: true` 而注册表缺失/非法时，该 Profile 的 run 会失败 —— 这是刻意的（宁可吵，不可静默无守卫）。
+- **Hook 关闭时的保证**只到「不加载、不执行、不写审计」；它不清理历史 `hook_audit` 数据。
+
+---
+
+## 九、后续
+
+1. **单 Profile 试点**（先只开 `post_tool_call` 审计，再开 `pre_tool_call` 守卫）。
+2. `agent_start` / `agent_end`：等观测需求明确后开放，失败语义为 fail open。
+3. `subagent_stop`：等 Shepherd 子智能体生命周期落地后再加。
+4. Hook 管理 API / UI：暂不做，注册表由管理员直接维护。
