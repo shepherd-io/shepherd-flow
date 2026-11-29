@@ -357,6 +357,18 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 031（实例固定模板版本：绑定时刻的快照；存量行默认空串 = 老行，读侧标 legacy）
     ("issue_flow_bindings", "flow_version", "TEXT NOT NULL DEFAULT ''"),
     ("issue_flow_bindings", "flow_digest", "TEXT NOT NULL DEFAULT ''"),
+    # 036（绑定主次模型：唯一主 Flow + 按作用域挂 Sub Flow）
+    # 存量行一律空串 = **未分类**（fail-closed：空串不参与任何 active 判定），
+    # 由 :func:`_migrate_flow_binding_roles` 机械回填成 primary/issue/active/legacy。
+    # 🔴 不给默认值 'primary'/'active'：那样老库 ALTER 的瞬间就会凭空产生
+    #    「重复主 Flow」，唯一索引建不起来 —— 分类必须是**显式的迁移动作**。
+    ("issue_flow_bindings", "binding_role", "TEXT NOT NULL DEFAULT ''"),
+    ("issue_flow_bindings", "scope_kind", "TEXT NOT NULL DEFAULT ''"),
+    ("issue_flow_bindings", "scope_id", "TEXT NOT NULL DEFAULT ''"),
+    ("issue_flow_bindings", "state", "TEXT NOT NULL DEFAULT ''"),
+    ("issue_flow_bindings", "origin", "TEXT NOT NULL DEFAULT ''"),
+    ("issue_flow_bindings", "superseded_at_ms", "INTEGER"),
+
     # 033（Issue 类型：story / bug；存量行 = story）
     ("issues", "type", "TEXT NOT NULL DEFAULT 'story'"),
     ("issues", "issue_key", "TEXT NOT NULL DEFAULT ''"),
@@ -629,6 +641,19 @@ def ensure_schema() -> None:
             --    读侧据「两列全空」如实标 ``legacy``，不现算冒充快照。
             flow_version TEXT NOT NULL DEFAULT '',
             flow_digest  TEXT NOT NULL DEFAULT '',
+            -- 🔴 绑定**主次模型**（设计 §3.3 / ADR「Issue 必须有唯一主 Flow」）——
+            --    一个 Issue 最多一个 active 主 Flow（作用域 = issue 本身），
+            --    Sub Flow 只能挂在 phase / task 上，每个作用域最多一个 active。
+            --    三件事由**部分唯一索引**兜底（见下方 idx_ifb_*）：
+            --    调用方绕过本模块写库也拦得住。
+            --    空串 = **未分类**（036 之前的老行；迁移回填，或待人工消歧的冲突行）——
+            --    fail-closed：空串不算任何角色/状态，读方走保守分支。
+            binding_role TEXT NOT NULL DEFAULT '',   -- primary | sub
+            scope_kind   TEXT NOT NULL DEFAULT '',   -- issue | phase | task
+            scope_id     TEXT NOT NULL DEFAULT '',   -- 作用域 id（primary ⇒ issue_id）
+            state        TEXT NOT NULL DEFAULT '',   -- active | superseded
+            origin       TEXT NOT NULL DEFAULT '',   -- native | legacy | migrated
+            superseded_at_ms INTEGER,                -- 换主 / 换子 Flow 的时刻；NULL = 从未被停用
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
         );
@@ -902,6 +927,9 @@ def ensure_schema() -> None:
     # 不该为此多拿写锁（同 _ensure_avatar_state_column 的「只在刚补时写」理由）。
     if any(_missing_runtime_schema(conn).values()):
         _ensure_state_integrity_schema(conn)
+    # 036：把「无主次」的老绑定行分类（primary/issue/active/legacy）。
+    # 只在真有未分类行时才写；有歧义的 Issue **不自动选一条**（留作未分类并告警）。
+    _migrate_flow_binding_roles(conn)
     # 批 D · 029：存量库的 acceptance_tasks.state CHECK 补 'superseded'（重建表，只在缺时做）
     _ensure_acceptance_state_superseded(conn)
     # ⚠️ 索引必须建在**补列之后**：老库（C1 建的表）此刻刚拿到 state 列，
@@ -971,6 +999,307 @@ def _ensure_issue_project_truth(conn: sqlite3.Connection) -> None:
         " BEGIN SELECT RAISE(ABORT, 'issue_project_immutable'); END"
     )
     conn.execute("INSERT INTO schema_flags(name) VALUES ('issue_project_truth_v1')")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 036 · 绑定主次模型：唯一主 Flow + 按作用域挂 Sub Flow
+# ══════════════════════════════════════════════════════════════════════
+#
+# 依据：``docs/design/lifecycle-and-execution-flow.md`` §3.3、
+#       ``docs/design/work-item-status-and-roles.md`` §3.0.1 / §8.2、
+#       ``docs/ADR.md``「Issue 必须有唯一主 Flow，Sub Flow 按作用域补充」。
+#
+# 一行绑定回答三件事：**谁**（``binding_role``）、**挂在哪**（``scope_kind`` /
+# ``scope_id``）、**还活着吗**（``state``）。缺任何一件，读方就得自己猜主次 ——
+# 那正是 ADR 要消灭的歧义（"按时间取第一个" 与 "多个主 Flow 排序" 两个备选都被否了）。
+#
+#   ① 主 Flow：``primary`` + ``scope_kind='issue'``；每个 Issue 最多一个 active，
+#      它是初始 Phase / Task 切分的**唯一来源**。
+#   ② 子 Flow：``sub`` + ``scope_kind in (phase, task)``；每个作用域最多一个 active，
+#      只负责该段内部做法，**不改**阶段边界。
+#   ③ 换主 / 换子 = 新增一行 + 旧行标 ``superseded``；历史行不原地改。
+#
+# 🔴 唯一性落在**部分唯一索引**上（不靠调用方自觉）：
+#      (issue_id)             WHERE binding_role='primary' AND state='active'
+#      (scope_kind, scope_id) WHERE binding_role='sub'     AND state='active'
+#    ⇒ 绕过 Python 直接写库也撞得回来。
+#
+# 🔴 老行的 ``binding_role`` / ``state`` 一律先留空串（**未分类**），分类是一次
+#    **显式的迁移动作**（本节的 ``_migrate_flow_binding_roles``）：
+#    ADD COLUMN 直接给默认 'primary'/'active' 会在 ALTER 那一瞬间凭空造出
+#    「同一 Issue 两条 active 主 Flow」，唯一索引当场建不起来。
+
+FLOW_BINDING_PRIMARY = "primary"
+FLOW_BINDING_SUB = "sub"
+FLOW_BINDING_ROLES: tuple[str, ...] = (FLOW_BINDING_PRIMARY, FLOW_BINDING_SUB)
+
+FLOW_BINDING_SCOPE_ISSUE = "issue"
+FLOW_BINDING_SCOPE_PHASE = "phase"
+FLOW_BINDING_SCOPE_TASK = "task"
+FLOW_BINDING_SUB_SCOPES: tuple[str, ...] = (FLOW_BINDING_SCOPE_PHASE, FLOW_BINDING_SCOPE_TASK)
+FLOW_BINDING_SCOPE_KINDS: tuple[str, ...] = (FLOW_BINDING_SCOPE_ISSUE,) + FLOW_BINDING_SUB_SCOPES
+
+FLOW_BINDING_ACTIVE = "active"
+FLOW_BINDING_SUPERSEDED = "superseded"
+FLOW_BINDING_STATES: tuple[str, ...] = (FLOW_BINDING_ACTIVE, FLOW_BINDING_SUPERSEDED)
+
+FLOW_BINDING_ORIGIN_NATIVE = "native"
+FLOW_BINDING_ORIGIN_LEGACY = "legacy"
+FLOW_BINDING_ORIGIN_MIGRATED = "migrated"
+FLOW_BINDING_ORIGINS: tuple[str, ...] = (
+    FLOW_BINDING_ORIGIN_NATIVE,
+    FLOW_BINDING_ORIGIN_LEGACY,
+    FLOW_BINDING_ORIGIN_MIGRATED,
+)
+
+#: 绑定模型的稳定错误码（不随文案变；API 层直接透出，设计文档 §3.3 同一组取值）。
+ERR_PRIMARY_FLOW_REQUIRED = "primary_flow_required"
+ERR_PRIMARY_FLOW_CONFLICT = "primary_flow_conflict"
+ERR_PRIMARY_FLOW_SCOPE_INVALID = "primary_flow_scope_invalid"
+ERR_SUB_FLOW_SCOPE_INVALID = "sub_flow_scope_invalid"
+ERR_SUB_FLOW_CONFLICT = "sub_flow_conflict"
+ERR_FLOW_BINDING_SUPERSEDED = "flow_binding_superseded"
+
+
+class FlowBindingError(Exception):
+    """绑定模型拒绝一次写 · A write rejected by the binding model.
+
+    ``code`` = 稳定错误码（:data:`ERR_*`）；``detail`` = 机器可读上下文（冲突时是
+    既有绑定的 id / flow / 作用域）—— 调用方**不需要**解析文案。
+    """
+
+    def __init__(self, code: str, message: str = "", **detail: Any):
+        self.code = code
+        self.detail = dict(detail)
+        super().__init__(message or code)
+
+
+class FlowBindingMigrationConflict(Exception):
+    """迁移发现「同一 Issue 有多条候选主 Flow」—— **必须人工消歧**，不自动选一条。
+
+    为什么不能自动选：候选之间没有可靠优先级。按时间取最新 = 把「谁最后写过」当成
+    「谁是对的」；按 flow 名排序 = 凭空造语义。两种都会静默把一条 Issue 绑到不该绑的
+    Flow 上，而阶段树一旦生成就跟着错（且下游读到的是「有主 Flow」这个假事实）。
+
+    Attributes:
+        conflicts: ``[{"issue_id", "reason", "candidates": [{id, flow, source, ...}]}]``
+    """
+
+    def __init__(self, conflicts: list[dict]):
+        self.conflicts = conflicts
+        lines = [
+            f"{c.get('issue_id')} ({c.get('reason')}): "
+            + ", ".join(
+                f"binding#{b.get('id')}={b.get('flow')}" for b in c.get("candidates", [])
+            )
+            for c in conflicts
+        ]
+        super().__init__("flow_binding_primary_ambiguous: " + "; ".join(lines))
+
+
+#: 已告警过的冲突集（进程内去重）—— ``ensure_schema`` 会被每次读写调用，
+#: 同一批冲突不应把日志刷成噪声；换进程/换库会重新告警一次。
+_WARNED_BINDING_CONFLICTS: set[str] = set()
+
+
+def _flow_binding_uniqueness_violations(conn: sqlite3.Connection) -> list[dict]:
+    """**只读**：盘点已分类行里违反唯一性的组（主 Flow／Sub Flow 作用域）。"""
+    conflicts: list[dict] = []
+    for row in conn.execute(
+        "SELECT issue_id, COUNT(*) AS n FROM issue_flow_bindings"
+        " WHERE binding_role = 'primary' AND state = 'active'"
+        " GROUP BY issue_id HAVING n > 1"
+    ).fetchall():
+        issue_id = str(row["issue_id"])
+        candidates = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, issue_id AS story_id, flow, bound_by, reason, source, created_at"
+                " FROM issue_flow_bindings"
+                " WHERE issue_id = ? AND binding_role = 'primary' AND state = 'active'"
+                " ORDER BY id",
+                (issue_id,),
+            ).fetchall()
+        ]
+        conflicts.append(
+            {"issue_id": issue_id, "reason": "duplicate_active_primary", "candidates": candidates}
+        )
+    for row in conn.execute(
+        "SELECT scope_kind, scope_id, COUNT(*) AS n FROM issue_flow_bindings"
+        " WHERE binding_role = 'sub' AND state = 'active'"
+        " GROUP BY scope_kind, scope_id HAVING n > 1"
+    ).fetchall():
+        scope_kind, scope_id = str(row["scope_kind"]), str(row["scope_id"])
+        candidates = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, issue_id AS story_id, flow, bound_by, reason, source, created_at"
+                " FROM issue_flow_bindings"
+                " WHERE binding_role = 'sub' AND state = 'active'"
+                "   AND scope_kind = ? AND scope_id = ?"
+                " ORDER BY id",
+                (scope_kind, scope_id),
+            ).fetchall()
+        ]
+        conflicts.append(
+            {
+                "issue_id": str(candidates[0]["story_id"]) if candidates else "",
+                "reason": "duplicate_active_sub",
+                "scope_kind": scope_kind,
+                "scope_id": scope_id,
+                "candidates": candidates,
+            }
+        )
+    return conflicts
+
+
+def _warn_binding_conflicts(conflicts: list[dict]) -> None:
+    """把「待人工消歧」的候选打到 stderr 同款的标准输出（进程内只告警一次）。"""
+    key = ";".join(
+        sorted(f"{c.get('issue_id')}:{c.get('reason')}" for c in conflicts)
+    )
+    if key in _WARNED_BINDING_CONFLICTS:
+        return
+    _WARNED_BINDING_CONFLICTS.add(key)
+    print(
+        "[flow.db] 036 绑定迁移：以下 Issue 有多条候选主 Flow，**保持未分类**（未自动选择）。"
+        " 消歧步骤见 db.migrate_flow_binding_roles 的文档。",
+        flush=True,
+    )
+    for c in conflicts:
+        picked = "; ".join(
+            f"binding#{b.get('id')} flow={b.get('flow')!r} source={b.get('source')!r}"
+            f" bound_by={b.get('bound_by')!r} at={b.get('created_at')}"
+            for b in c.get("candidates", [])
+        )
+        print(f"  - {c.get('issue_id')} [{c.get('reason')}] {picked}", flush=True)
+
+
+def _migrate_flow_binding_roles(conn: sqlite3.Connection, *, strict: bool = False) -> dict:
+    """把 036 之前的老绑定行分类 —— **唯一实现点** · The single backfill point.
+
+    口径（机械可判，**不猜**）：
+
+      - ``binding_role='primary'``、``scope_kind='issue'``、``scope_id=issue_id``、
+        ``state='active'``、``origin='legacy'``
+      - ``flow_version`` / ``flow_digest`` **一个字都不动**：老行没有版本事实，
+        保持空串就是如实取值（读侧标 legacy），拿今天的模板回填 = 伪造当时的事实。
+      - 未绑定任何 Flow 的 Issue 本来就没有行 ⇒ 保持 ``unbound``（本函数不造行）。
+
+    幂等：判据是「``binding_role`` 为空串」这一**数据条件**，不是一次性标记 ——
+    回填过即无候选行；重复执行不新增行、不改已分类行。
+
+    Args:
+        strict: ``True`` = 有歧义就**抛** :class:`FlowBindingMigrationConflict`
+            （运维 / 测试用，明确报错并列出候选）；
+            ``False`` = 只回填无歧义的行，歧义行**留作未分类**并告警
+            （``ensure_schema()`` 用这条：一条脏数据不该让整个库读不了）。
+
+    Returns:
+        ``{"pending": n, "backfilled": n, "conflicts": [...]}``
+    """
+    columns = _table_columns(conn, "issue_flow_bindings")
+    report: dict[str, Any] = {"pending": 0, "backfilled": 0, "conflicts": []}
+    if "binding_role" not in columns:
+        # 列还没补上（正常不会到这：ensure_schema 先补列再调本函数）——不猜、不写。
+        return report
+
+    pending = conn.execute(
+        "SELECT id, issue_id, flow, bound_by, reason, source, created_at"
+        " FROM issue_flow_bindings WHERE COALESCE(binding_role, '') = ''"
+        " ORDER BY issue_id, id"
+    ).fetchall()
+    report["pending"] = len(pending)
+
+    if pending:
+        has_primary = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT issue_id FROM issue_flow_bindings"
+                " WHERE binding_role = 'primary' AND state = 'active'"
+            ).fetchall()
+        }
+        by_issue: dict[str, list[dict]] = {}
+        for row in pending:
+            by_issue.setdefault(str(row["issue_id"]), []).append(dict(row))
+
+        clean_issues: list[str] = []
+        for issue_id, rows in by_issue.items():
+            # 两种情况都算歧义：
+            #  ① 同一 Issue 有多条未分类候选 —— 选哪条都是猜；
+            #  ② 它已经有一个 active 主 Flow，同时还有未分类老行 —— 老行是不是
+            #     「被换掉的前一版主 Flow」？没有 superseded 记录就无从判断。
+            if len(rows) > 1:
+                reason = "multiple_candidates"
+            elif issue_id in has_primary:
+                reason = "already_has_active_primary"
+            else:
+                clean_issues.append(issue_id)
+                continue
+            report["conflicts"].append(
+                {"issue_id": issue_id, "reason": reason, "candidates": rows}
+            )
+
+        if report["conflicts"]:
+            if strict:
+                raise FlowBindingMigrationConflict(report["conflicts"])
+            _warn_binding_conflicts(report["conflicts"])
+
+        if clean_issues:
+            marks = ",".join("?" * len(clean_issues))
+            cur = conn.execute(
+                "UPDATE issue_flow_bindings"
+                "   SET binding_role = 'primary', scope_kind = 'issue',"
+                "       scope_id = issue_id, state = 'active', origin = 'legacy'"
+                f" WHERE COALESCE(binding_role, '') = '' AND issue_id IN ({marks})",
+                tuple(clean_issues),
+            )
+            report["backfilled"] = cur.rowcount
+
+    # 索引在回填**之后**建：歧义行仍是未分类 ⇒ 不参与部分唯一索引，索引建得起来。
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_ifb_primary_active"
+            " ON issue_flow_bindings(issue_id)"
+            " WHERE binding_role = 'primary' AND state = 'active'"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_ifb_sub_scope_active"
+            " ON issue_flow_bindings(scope_kind, scope_id)"
+            " WHERE binding_role = 'sub' AND state = 'active'"
+        )
+    except sqlite3.IntegrityError as exc:
+        # 已分类行自身就重复（索引缺失期间被写坏）⇒ 无法自动修，按冲突上报。
+        raise FlowBindingMigrationConflict(_flow_binding_uniqueness_violations(conn)) from exc
+    return report
+
+
+def migrate_flow_binding_roles(*, strict: bool = True) -> dict:
+    """手动执行 / 复核 036 的绑定分类迁移 · Operator entry point.
+
+    人工消歧步骤（同一 Issue 多条候选主 Flow）:
+
+    1. ``sqlite3 ~/.shepherd/data/flow.db`` 查候选（本函数抛出的 ``conflicts`` 已列出
+       ``binding#id / flow / source / created_at``）。
+    2. 决定哪一条是主 Flow；**不是**它选中的那些行显式判为历史：
+       ``UPDATE issue_flow_bindings SET binding_role='primary', scope_kind='issue',
+       scope_id=issue_id, state='superseded', origin='legacy',
+       superseded_at_ms=<epoch_ms> WHERE id=<要停用的行>;``
+    3. 选中的行按 ``strict`` 的口径分类（或让本函数再跑一次自动回填剩下的唯一候选）。
+    4. 备份后按需把 ``issues.flow`` 对齐到新的主 Flow（读面以绑定行为准，
+       这一步只修投影，不造历史）。
+    5. 再跑一次本函数（``strict=True``）确认 ``conflicts == []``。
+
+    ``ensure_schema()`` 走 ``strict=False``：读路径不因一条脏数据起不来。
+    """
+    ensure_schema()  # 补列 + 非严格回填 + 建索引（幂等）
+    conn = _connect()
+    try:
+        report = _migrate_flow_binding_roles(conn, strict=strict)
+        conn.commit()
+    finally:
+        conn.close()
+    return report
 
 
 def _ensure_avatar_state_column(conn: sqlite3.Connection) -> None:
@@ -1804,6 +2133,45 @@ def set_story_flow(story_id: str, flow: str, flow_status: str = "bound") -> None
     conn.close()
 
 
+#: 绑定行的输出外形（输出键, 列名）—— 读侧**一处**定义，写侧与读侧不各写一份。
+#: ``story_id`` 是历史沿用名（列名早就是 ``issue_id``），``issue_id`` 是新读面用名 ——
+#: 两个键同值，旧调用按 ``story_id`` 读、新调用按 ``issue_id`` 读，不必记历史。
+_FLOW_BINDING_FIELDS: tuple[tuple[str, str], ...] = (
+    ("binding_id", "id"),
+    ("story_id", "issue_id"),
+    ("issue_id", "issue_id"),
+    ("flow", "flow"),
+    ("bound_by", "bound_by"),
+    ("reason", "reason"),
+    ("source", "source"),
+    ("flow_version", "flow_version"),
+    ("flow_digest", "flow_digest"),
+    ("binding_role", "binding_role"),
+    ("scope_kind", "scope_kind"),
+    ("scope_id", "scope_id"),
+    ("state", "state"),
+    ("origin", "origin"),
+    ("created_at", "created_at"),
+    ("superseded_at_ms", "superseded_at_ms"),
+)
+
+
+def _flow_binding_select(columns: set[str]) -> str:
+    """按**库里实际有的列**拼 SELECT（036 之前的库没有新列 ⇒ 如实给空值，不报错）。
+
+    读侧纪律与 031 的快照读法一致：缺列就给空串 / NULL，**不现算、不猜**语义。
+    """
+    parts: list[str] = []
+    for out, col in _FLOW_BINDING_FIELDS:
+        if col in columns:
+            parts.append(f"{col} AS {out}")
+        elif out == "superseded_at_ms" or out == "binding_id":
+            parts.append(f"NULL AS {out}")
+        else:
+            parts.append(f"'' AS {out}")
+    return ", ".join(parts)
+
+
 def record_flow_binding(
     story_id: str,
     flow: str,
@@ -1813,8 +2181,13 @@ def record_flow_binding(
     source: str = "",
     flow_version: str | None = None,
     flow_digest: str | None = None,
-) -> None:
-    """记录一次 flow 绑定历史（谁绑的 / 何时 / 为什么：自动匹配 or 人类选择）。
+    binding_role: str | None = None,
+    scope_kind: str | None = None,
+    scope_id: str | None = None,
+    state: str = FLOW_BINDING_ACTIVE,
+    origin: str | None = None,
+) -> dict:
+    """记录一次 flow 绑定历史（谁绑的 / 何时 / 为什么 · 主次 · 作用域 · 状态）。
 
     ``flow_version`` / ``flow_digest`` = **绑定时刻的模板快照**（迁移 031）：
 
@@ -1823,7 +2196,134 @@ def record_flow_binding(
     - 🔴 读侧**绝不**现算 —— 模板事后更新，老 Story 的快照不变（这正是需求要的
       「实例固定模板版本」；读时现算 = 语义静默跟着模板漂移）。
     - 显式传空串 = 明确写「无快照」（只用于构造/校验收到的老行形态）。
+
+    绑定主次（036 · 设计 §3.3）：
+
+    - ``binding_role`` 默认 **``primary``** —— 旧调用点（trigger 唯一命中 / 工具显式
+      绑定）写的就是「这条 Issue 的主 Flow」。**默认 ≠ 放行**：同一 Issue 已有
+      active 主 Flow 时照样抛 ``primary_flow_conflict``。
+    - 主 Flow 只能是 ``scope_kind='issue'``（且 ``scope_id`` = Issue 本身）；
+      子 Flow 只能是 ``phase`` / ``task``，且 ``scope_id`` 必填。
+    - ``state`` / ``origin`` 随行落库；``superseded`` 的行由 ``supersede`` 显式写入
+      （交换主 Flow 是**新增一行 + 旧行停用**，不原地改历史）。
+
+    Args:
+        binding_role: ``primary``（默认）| ``sub``
+        scope_kind: ``issue`` | ``phase`` | ``task``
+        scope_id: 作用域 id；主 Flow 省略 = Issue 自己，子 Flow **必填**
+        state: ``active``（默认）| ``superseded``
+        origin: ``native``（默认）| ``legacy`` | ``migrated``
+
+    Returns:
+        落库后的绑定行（:data:`_FLOW_BINDING_FIELDS` 的键集）。
+
+    Raises:
+        FlowBindingError: 作用域非法（``primary_flow_scope_invalid`` /
+            ``sub_flow_scope_invalid``）或唯一性冲突（``primary_flow_conflict`` /
+            ``sub_flow_conflict``）—— 都不写库。
     """
+    sid = (story_id or "").strip()
+    if not sid:
+        raise ValueError("record_flow_binding: story_id 不能为空")
+    conn = _connect()
+    if "binding_role" not in _table_columns(conn, "issue_flow_bindings"):
+        # 036 之前的库：先自愈（补列 + 分类老行），再按新模型写 —— 不写半套数据。
+        conn.close()
+        ensure_schema()
+        conn = _connect()
+
+    role = (binding_role or "").strip().lower() or FLOW_BINDING_PRIMARY
+    if role not in FLOW_BINDING_ROLES:
+        conn.close()
+        raise ValueError(f"record_flow_binding: 未知 binding_role={binding_role!r}")
+    state_v = (state or "").strip().lower() or FLOW_BINDING_ACTIVE
+    if state_v not in FLOW_BINDING_STATES:
+        conn.close()
+        raise ValueError(f"record_flow_binding: 未知 state={state!r}")
+    origin_v = (origin or "").strip().lower() or FLOW_BINDING_ORIGIN_NATIVE
+    if origin_v not in FLOW_BINDING_ORIGINS:
+        conn.close()
+        raise ValueError(f"record_flow_binding: 未知 origin={origin!r}")
+
+    scope_v = (scope_kind or "").strip().lower()
+    scope_id_v = (scope_id or "").strip()
+    if role == FLOW_BINDING_PRIMARY:
+        if scope_v and scope_v != FLOW_BINDING_SCOPE_ISSUE:
+            conn.close()
+            raise FlowBindingError(
+                ERR_PRIMARY_FLOW_SCOPE_INVALID,
+                f"主 Flow 的作用域必须是 issue（收到 {scope_v!r}）",
+                binding_role=role,
+                scope_kind=scope_v,
+            )
+        scope_v = FLOW_BINDING_SCOPE_ISSUE
+        if scope_id_v and scope_id_v != sid:
+            conn.close()
+            raise FlowBindingError(
+                ERR_PRIMARY_FLOW_SCOPE_INVALID,
+                f"主 Flow 的 scope_id 必须是 Issue 本身（收到 {scope_id_v!r}）",
+                binding_role=role,
+                scope_kind=scope_v,
+                scope_id=scope_id_v,
+            )
+        scope_id_v = sid
+    else:
+        if scope_v not in FLOW_BINDING_SUB_SCOPES:
+            conn.close()
+            raise FlowBindingError(
+                ERR_SUB_FLOW_SCOPE_INVALID,
+                f"子 Flow 的作用域必须是 phase / task（收到 {scope_v!r}）",
+                binding_role=role,
+                scope_kind=scope_v,
+            )
+        if not scope_id_v:
+            conn.close()
+            raise FlowBindingError(
+                ERR_SUB_FLOW_SCOPE_INVALID,
+                "子 Flow 必须给出 scope_id（phase / task 的 id）",
+                binding_role=role,
+                scope_kind=scope_v,
+            )
+
+    # 唯一性预检（给得出可读错误码）；最终兜底是部分唯一索引（并发下仍拦得住）。
+    if state_v == FLOW_BINDING_ACTIVE:
+        if role == FLOW_BINDING_PRIMARY:
+            clash = conn.execute(
+                "SELECT id, flow FROM issue_flow_bindings"
+                " WHERE issue_id = ? AND binding_role = 'primary' AND state = 'active'"
+                " ORDER BY id DESC LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if clash is not None:
+                conn.close()
+                raise FlowBindingError(
+                    ERR_PRIMARY_FLOW_CONFLICT,
+                    f"Issue {sid} 已有 active 主 Flow（binding#{clash['id']}={clash['flow']}）",
+                    issue_id=sid,
+                    existing_binding_id=clash["id"],
+                    existing_flow=clash["flow"],
+                )
+        else:
+            clash = conn.execute(
+                "SELECT id, issue_id, flow FROM issue_flow_bindings"
+                " WHERE binding_role = 'sub' AND state = 'active'"
+                "   AND scope_kind = ? AND scope_id = ?"
+                " ORDER BY id DESC LIMIT 1",
+                (scope_v, scope_id_v),
+            ).fetchone()
+            if clash is not None:
+                conn.close()
+                raise FlowBindingError(
+                    ERR_SUB_FLOW_CONFLICT,
+                    f"{scope_v} {scope_id_v} 已有 active 子 Flow"
+                    f"（binding#{clash['id']}={clash['flow']}）",
+                    scope_kind=scope_v,
+                    scope_id=scope_id_v,
+                    existing_binding_id=clash["id"],
+                    existing_flow=clash["flow"],
+                    existing_issue_id=clash["issue_id"],
+                )
+
     if flow_version is None or flow_digest is None:
         # ⚠️ 延迟导入：``flow.templates`` 顶部 import 本模块 —— 模块级互导会成环。
         from .templates import resolve_template_snapshot
@@ -1834,33 +2334,87 @@ def record_flow_binding(
         if flow_digest is None:
             flow_digest = snap_digest
 
-    conn = _connect()
-    conn.execute(
-        "INSERT INTO issue_flow_bindings"
-        " (issue_id, flow, bound_by, reason, source, flow_version, flow_digest)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (story_id, flow, bound_by, reason, source, flow_version, flow_digest),
-    )
+    try:
+        cur = conn.execute(
+            "INSERT INTO issue_flow_bindings"
+            " (issue_id, flow, bound_by, reason, source, flow_version, flow_digest,"
+            "  binding_role, scope_kind, scope_id, state, origin)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                sid, flow, bound_by, reason, source, flow_version, flow_digest,
+                role, scope_v, scope_id_v, state_v, origin_v,
+            ),
+        )
+    except sqlite3.IntegrityError as exc:  # 并发下预检被绕过 ⇒ 唯一索引兜住
+        conn.close()
+        if "FOREIGN KEY" in str(exc).upper():
+            # Issue 不存在 / 引用无效 —— 不是绑定模型的事，原样抛出（不冒充冲突）。
+            raise
+        code = (
+            ERR_PRIMARY_FLOW_CONFLICT
+            if role == FLOW_BINDING_PRIMARY
+            else ERR_SUB_FLOW_CONFLICT
+        )
+        raise FlowBindingError(
+            code,
+            f"绑定唯一性冲突（{role} / {scope_v} {scope_id_v}）：{exc}",
+            binding_role=role,
+            scope_kind=scope_v,
+            scope_id=scope_id_v,
+        ) from exc
+
+    select = _flow_binding_select(_table_columns(conn, "issue_flow_bindings"))
+    row = conn.execute(
+        f"SELECT {select} FROM issue_flow_bindings WHERE id = ?", (cur.lastrowid,)
+    ).fetchone()
     conn.commit()
     conn.close()
+    return dict(row) if row else {}
 
 
 def list_flow_bindings(story_id: str) -> list[dict]:
-    """Story 的 flow 绑定历史（按时间升序，含绑定时刻的模板快照）。"""
+    """Story 的 flow 绑定历史（按写入顺序升序，含主次 / 作用域 / 状态 / 模板快照）。
+
+    036 之前的库（新列还不存在）如实返回空串 / NULL —— 不报错，也不假装已分类。
+    """
     conn = _connect()
-    columns = _table_columns(conn, "issue_flow_bindings")
-    snapshot_cols = (
-        "flow_version, flow_digest"
-        if {"flow_version", "flow_digest"} <= columns
-        else "'' AS flow_version, '' AS flow_digest"  # 031 之前的库：如实给空串
-    )
+    select = _flow_binding_select(_table_columns(conn, "issue_flow_bindings"))
     rows = conn.execute(
-        f"SELECT issue_id AS story_id, flow, bound_by, reason, source, created_at, {snapshot_cols} "
-        "FROM issue_flow_bindings WHERE issue_id = ? ORDER BY id",
+        f"SELECT {select} FROM issue_flow_bindings WHERE issue_id = ? ORDER BY id",
         (story_id,),
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def get_primary_flow(issue_id: str) -> dict | None:
+    """这条 Issue 的 **active 主 Flow**（没有 ⇒ ``None``，不猜）· The one primary flow.
+
+    🔴 这是「主 Flow 是谁」的**唯一读口**：读面（``primary_flow`` 投影）、启动守卫与
+    后续命令服务都应走它，不要自己去 :func:`list_flow_bindings` 里按时间挑一条 ——
+    「谁最后写的谁就是主」正是 ADR 要消灭的歧义。
+
+    ``None`` 的三种情形都如实返回 ``None``：没有绑定、绑定都已被 supersede、
+    036 之前的库（还没有主次概念 ⇒ 无从断言）。
+    """
+    sid = (issue_id or "").strip()
+    if not sid:
+        return None
+    conn = _connect()
+    try:
+        columns = _table_columns(conn, "issue_flow_bindings")
+        if "binding_role" not in columns:
+            return None
+        select = _flow_binding_select(columns)
+        row = conn.execute(
+            f"SELECT {select} FROM issue_flow_bindings"
+            " WHERE issue_id = ? AND binding_role = 'primary' AND state = 'active'"
+            " ORDER BY id DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return dict(row) if row else None
 
 
 def record_story_trigger(
