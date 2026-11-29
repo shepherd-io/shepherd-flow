@@ -27,7 +27,7 @@ import sqlite3
 import _flow_foundation_db as fx
 import pytest
 
-from shepherd.flow import commands, completion, gate_results, subjects, templates
+from shepherd.flow import commands, completion, gate, gate_results, subjects, templates
 from shepherd.flow import db as flow_db
 from shepherd.tools import issue_flow as story_flow_tool
 
@@ -87,14 +87,20 @@ class Env:
         self.integrator = subjects.Credential(INTEGRATOR, key_label="k-int")
 
     # ── 造数据 ──────────────────────────────────────────
-    def create(self, *, flow: str) -> str:
+    def create(self, *, flow: str, tasks: list[dict] | None = None) -> str:
         result = commands.create_issue(
             self.dev,
             project_id=PRJ,
             title="issue",
             content="c",
             flow=flow,
-            phases=[{"key": "build", "title": "build", "tasks": [{"title": "t1"}]}],
+            phases=[
+                {
+                    "key": "build",
+                    "title": "build",
+                    "tasks": tasks or [{"title": "t1"}],
+                }
+            ],
         )
         assert result.ok, result.to_dict()
         issue_id = result.data["issue_id"]
@@ -142,6 +148,47 @@ class Env:
         assert row is not None
         return str(row["status"])
 
+    # ── 门禁开关 / 证据 ──────────────────────────────────
+    def enable_gate(self, project_id: str = PRJ) -> None:
+        """按项目开闸（数据行，与运维同一条写路径）。"""
+        changed = gate.set_policy(
+            project_id, enforce=True, updated_by="test", conn=self.conn
+        )
+        assert changed.changed, changed.to_dict()
+        self.conn.commit()
+
+    def set_phase(self, issue_id: str, status: str) -> None:
+        self.conn.execute(
+            "UPDATE flow_phases SET status = ? WHERE issue_id = ?", (status, issue_id)
+        )
+        self.conn.commit()
+
+    def log_progress(self, issue_id: str, task_id: str) -> None:
+        """给任务一条进度日志（旧发布门禁的 ``missing_evidence`` 要它）。"""
+        self.conn.execute(
+            "INSERT INTO flow_progress_log (issue_id, task_id, status, summary)"
+            " VALUES (?, ?, 'done', 'done')",
+            (issue_id, task_id),
+        )
+        self.conn.commit()
+
+    def token_rows(self, issue_id: str) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute(
+                "SELECT token, consumed_at_ms FROM gate_tokens WHERE issue_id = ?",
+                (issue_id,),
+            )
+        )
+
+    def dependency_of(self, issue_id: str) -> tuple[str, str]:
+        row = self.conn.execute(
+            "SELECT task_id, depends_on FROM task_dependencies WHERE task_id IN"
+            " (SELECT id FROM flow_tasks WHERE issue_id = ?)",
+            (issue_id,),
+        ).fetchone()
+        assert row is not None, "测试数据里应有任务依赖"
+        return str(row["task_id"]), str(row["depends_on"])
+
     # ── 两条完成入口 ─────────────────────────────────────
     def complete(self, entry: str, issue_id: str):
         if entry == "command":
@@ -157,6 +204,14 @@ def _ready(env: Env, *, flow: str = "gated-flow") -> str:
     """Task 已收口（resolved）的 Issue —— 守卫只剩 Gate 条件。"""
     issue_id = env.create(flow=flow)
     env.set_task(env.task_id(issue_id), "resolved")
+    return issue_id
+
+
+def _ready_for_gate(env: Env, *, flow: str = "gated-flow") -> str:
+    """Task 收口 + 阶段已完成 + 有进度日志 —— 旧发布门禁只剩它自己的判定。"""
+    issue_id = _ready(env, flow=flow)
+    env.set_phase(issue_id, "done")
+    env.log_progress(issue_id, env.task_id(issue_id))
     return issue_id
 
 
@@ -300,6 +355,78 @@ def test_update_story_status_done_lands_resolved(env: Env):
     issue_id = _ready(env, flow="coding-flow")
     flow_db.update_story_status(issue_id, "done")
     assert env.status(issue_id) == "resolved"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 三·五、开闸后的两条边界：被拒不留凭证、通过恰好兑现一次、
+#       以及「依赖任务 resolved」不再挡完成
+# ══════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_rejected_completion_leaves_no_gate_token(env: Env, entry: str):
+    """开闸 + 缺联调结论 ⇒ 完成被拒，且**一只 token 都不该签发**。
+
+    回归点：旧顺序「先 release_gate（签发 token）再 require_resolution_ready」，
+    拒绝路径上 token 已被消费并随事务提交 —— 库里出现一次没有对应完成的凭证。
+    """
+    env.enable_gate()
+    issue_id = _ready_for_gate(env)  # Task 全 resolved，联调 Gate 无结论
+
+    result = env.complete(entry, issue_id)
+
+    _assert_rejected(env, result, gate_results.CODE_INTEGRATION_GATE_REQUIRED)
+    assert env.status(issue_id) == "in_progress"
+    assert env.token_rows(issue_id) == [], "被拒的完成不得留下任何 gate_token"
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_successful_completion_consumes_gate_token_exactly_once(env: Env, entry: str):
+    env.enable_gate()
+    issue_id = _ready_for_gate(env)
+    decided = env.decide(issue_id, decision="pass")
+    assert decided.ok, decided.to_dict()
+
+    result = env.complete(entry, issue_id)
+
+    assert env.status(issue_id) == "resolved"
+    rows = env.token_rows(issue_id)
+    assert len(rows) == 1, rows
+    assert rows[0]["consumed_at_ms"], "通过的完成必须把 token 兑现（一次性）"
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_both_entries_resolve_when_dependency_is_resolved(env: Env, entry: str):
+    """两个 Task 均 resolved + 依赖满足 + 开闸 ⇒ release_gate 不再报 dependency_unmet。
+
+    回归点：``flow/gate.py::_dependency_unmet`` 曾写死 ``t2.status != 'done'``，
+    而 036 起 Task 完成态是 ``resolved`` —— 依赖检查永久不过，两条入口都锁死。
+    """
+    env.enable_gate()
+    issue_id = env.create(
+        flow="coding-flow",  # 无联调 Gate：本条只考依赖判定
+        tasks=[
+            {"key": "first", "title": "first"},
+            {"key": "second", "title": "second", "depends_on": ["first"]},
+        ],
+    )
+    downstream, upstream = env.dependency_of(issue_id)
+    assert downstream and upstream
+    for task in (downstream, upstream):
+        env.set_task(task, "resolved")
+        env.log_progress(issue_id, task)
+    env.set_phase(issue_id, "done")
+
+    result = env.complete(entry, issue_id)
+
+    assert env.status(issue_id) == "resolved", result
+    if entry == "command":
+        assert result.ok is True, result.to_dict()
+    else:
+        assert isinstance(result, dict)
+        assert result["completed"] is True, result
+    rows = env.token_rows(issue_id)
+    assert len(rows) == 1 and rows[0]["consumed_at_ms"], rows
 
 
 # ══════════════════════════════════════════════════════════════════════

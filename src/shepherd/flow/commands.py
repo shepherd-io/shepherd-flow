@@ -3803,9 +3803,10 @@ def complete(
     """把 Story 收口到 ``resolved``（``task:update_status`` = maintainer）。
 
     🚪 **旧 ``complete`` 不再写 ``done``**（036 上线前补口）：落点是 ``resolved``，
-    并且必须过 ``flow.completion.resolve_issue`` 的两道守卫 —— 旧发布门禁
-    （:func:`gate.release_gate`，``gate_policy`` 空表 ⇒ 关闭态第一时间放行）+
-    ``require_resolution_ready``（Task 全完成 + 必需联调 Gate 全 ``pass``）。
+    并且必须过 ``flow.completion.resolve_issue`` 的两道守卫 ——
+    ``require_resolution_ready``（Task 全完成 + 必需联调 Gate 全 ``pass``）
+    + 旧发布门禁（:func:`gate.release_gate`，``gate_policy`` 空表 ⇒ 关闭态第一时间放行）。
+    顺序是「先判后签」：被拒的完成不签发一次性 token。
     两条入口（本命令 / 工具层 ``story_flow(action='complete')``）**共用这一个服务**，
     命令层不再自己拼 SQL、也不再自己写一套完成判定。
     ``done`` 只由后续生命周期完成确认产生（本阶段未落地）。

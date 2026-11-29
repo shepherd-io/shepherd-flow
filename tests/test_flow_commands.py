@@ -20,7 +20,7 @@ import sqlite3
 import _flow_foundation_db as fx
 import pytest
 
-from shepherd.flow import commands, db as flow_db, events, subjects
+from shepherd.flow import commands, db as flow_db, events, gate_results, subjects
 
 PRJ = "prj-1"
 OWNER = "human-h1"
@@ -455,13 +455,39 @@ def test_complete_blocked_when_gate_enforced(world):
     )
     world.conn.commit()
     story_id = world.story("门禁启用")
-    world.task(story_id)  # 未完成的任务 ⇒ unfinished_task / unfinished_phase
+    task_id = world.task(story_id)
+    # 执行侧先收口：resolved 守卫通过，剩下的唯一障碍是门禁自己的判定。
+    # （守卫顺序见 ADR「完成守卫先判后签」：未完成的 Task 会先被
+    #   ``require_resolution_ready`` 拦成 tasks_not_resolved，不再走到门禁。）
+    world.conn.execute("UPDATE flow_tasks SET status = 'resolved' WHERE id = ?", (task_id,))
+    world.conn.commit()
     result = commands.complete(world.cred["agent-b"], story_id=story_id)
     assert result.ok is False
     assert result.code == commands.CODE_GATE_BLOCKED
     assert result.http_status == 409
-    assert "unfinished_task" in result.data["blocker_codes"]
+    # 已完成任务既无进度日志、也无交付 ⇒ 证据面 blocker
+    assert "missing_evidence" in result.data["blocker_codes"]
     assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "open"
+
+
+def test_complete_unfinished_task_comes_before_gate(world):
+    """未完成的 Task 先撞 ``require_resolution_ready``，不签发/不消费门禁 token。"""
+    world.conn.execute(
+        "INSERT INTO gate_policy (project_id, enforce, updated_at_ms, updated_by) "
+        "VALUES (?, 1, 1, 'tester')",
+        (PRJ,),
+    )
+    world.conn.commit()
+    story_id = world.story("先判后签")
+    world.task(story_id)  # 未完成
+    result = commands.complete(world.cred["agent-b"], story_id=story_id)
+    assert result.ok is False
+    assert result.code == gate_results.CODE_TASKS_NOT_RESOLVED
+    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "open"
+    tokens = world.conn.execute(
+        "SELECT COUNT(*) FROM gate_tokens WHERE issue_id = ?", (story_id,)
+    ).fetchone()[0]
+    assert tokens == 0, "被拒的完成不得签发 gate_token"
 
 
 # ── 归档权限 ────────────────────────────────────────────────────────────

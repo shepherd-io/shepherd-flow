@@ -18,11 +18,17 @@
 
 1. **唯一写入者**：本模块是 ``issues.status = 'resolved'`` 的唯一写入者。``done``
    本阶段**没有任何新写入**（历史行原样保留、读侧仍当完成态）。
-2. **守卫在写入前**：先问旧发布门禁（``gate.release_gate(ACTION_COMPLETE)``，保持 024
-   既有判据与错误码），再问 :func:`gate_results.require_resolution_ready`
-   （Task 全完成 + 必需联调 Gate 全 ``pass``；无 Gate 的 Flow 空真放行）。任一不过
+2. **守卫在写入前，且顺序有讲究**：先问 :func:`gate_results.require_resolution_ready`
+   （Task 全完成 + 必需联调 Gate 全 ``pass``；无 Gate 的 Flow 空真放行），再问旧发布门禁
+   （``gate.release_gate(ACTION_COMPLETE)``，保持 024 既有判据与错误码）。任一不过
    ⇒ 抛异常且**一行状态都不写**。
-3. **事务归调用方**：给了 ``conn`` 就不提交、不回滚（命令层/工具层各自的账要和本写入
+   为什么将 ``require_resolution_ready`` 放前面：``release_gate`` 通过时会签发一次性
+   ``gate_token`` —— 若先签后判，「完成被拒」这条路上就会留下一只已签发/已消费的凭证，
+   而库里没有任何一次完成对应它。**凭证不该为没落地的完成记账**。
+3. **凭证在写入成功后兑现**：``gate_tokens.consumed_at_ms`` 在 ``_write_resolved`` 之后才写；
+   兑现失败抛 :class:`GateTokenConsumeError`（不是 :class:`CompletionError`）—— 调用方
+   回滚事务，状态写入与凭证兑现要么都成立、要么都不成立。
+4. **事务归调用方**：给了 ``conn`` 就不提交、不回滚（命令层/工具层各自的账要和本写入
    同一事务）；没给就自己开库并在成功后提交。
 
 设计参见: docs/design/lifecycle-and-execution-flow.md（§3.5 验收分层）
@@ -53,6 +59,8 @@ RESOLVED_NOTE = "执行完成，等待完成确认（resolved ≠ done：done �
 CODE_STORY_NOT_FOUND = "story_not_found"
 CODE_ISSUE_ARCHIVED = "issue_archived"
 CODE_VERSION_CONFLICT = "version_conflict"
+#: 一次性发布门禁 token 兑现失败（**基础设施故障**，不是业务拒绝）。
+CODE_GATE_TOKEN_UNCONSUMED = "gate_token_consume_failed"
 
 #: 已经算「完成过」的状态：``resolved`` 正名 + 历史 ``done``。
 _COMPLETED_STATUSES: tuple[str, ...] = (STATUS_RESOLVED, STATUS_LEGACY_DONE)
@@ -69,6 +77,26 @@ class CompletionError(Exception):
         super().__init__(message or code)
         self.code = code
         self.detail = dict(detail)
+
+
+class GateTokenConsumeError(RuntimeError):
+    """一次性发布门禁 token 兑现失败（**刻意不是** :class:`CompletionError`）。
+
+    为什么单独一个类型：``CompletionError`` 在命令层被当**业务拒绝**接住并**正常返回**
+    —— ``_transaction`` 随之 COMMIT，那正好把「状态写了、凭证没兑现」这一半成品留在库里。
+    抛一个调用方不认识的类型 ⇒ 事务回滚 ⇒ 状态写入与凭证兑现同生共死。
+
+    什么时候会触发：``release_gate`` 已经签发 token，但兑现时 ``gate_tokens`` 表消失 /
+    行不见 / 已被消费（``consumed_at_ms`` 非空）。这三件事都是**账本坏了**，不是「这次
+    完成不合法」，所以既不能静默吞掉，也不能伪装成一次干净的业务拒绝。
+    """
+
+    code = CODE_GATE_TOKEN_UNCONSUMED
+
+    def __init__(self, message: str = "", *, token: str = "", **detail: Any) -> None:
+        super().__init__(message or CODE_GATE_TOKEN_UNCONSUMED)
+        self.token = token
+        self.detail: dict[str, Any] = {"token": token, **detail}
 
 
 # ── 公开面 ──────────────────────────────────────────────────────────────
@@ -99,6 +127,8 @@ def resolve_issue(
         gate.GateBlocked: 旧发布门禁不通过（保持 024 的既有判据与错误码）。
         gate_results.GateDecisionError: ``tasks_not_resolved`` /
             ``integration_gate_required`` / ``integration_gate_failed``。
+        GateTokenConsumeError: 已签发的门禁 token 兑现不上（基础设施故障）——
+            调用方必须回滚事务，状态写入与凭证兑现同生共死。
     """
     sid = str(story_id or "").strip()
     if not sid:
@@ -165,17 +195,23 @@ def _resolve_body(
             legacy=current == STATUS_LEGACY_DONE,
         )
 
-    # ① 旧发布门禁（024）：保持既有判据与错误码；关闭态零开销。
+    # ① 进 resolved 守卫（036 阶段 4）：Task 全完成 + 必需联调 Gate 全 pass。
+    #    **必须先问它**：下面 release_gate 通过时会签发一次性 token，凭证只该为
+    #    真正会落地的完成签发 —— 先签后判会在「完成被拒」时留下孤儿凭证。
+    summary = gate_results.require_resolution_ready(conn, sid)
+
+    # ② 旧发布门禁（024）：保持既有判据与错误码；关闭态零开销、不签发 token。
     gate_result = _gate.release_gate(sid, _gate.ACTION_COMPLETE, conn=conn)
     if not gate_result.ok:
         raise _gate.GateBlocked(gate_result, surface=surface)
-    _consume_gate_token(conn, gate_result.token)
-
-    # ② 进 resolved 守卫（036 阶段 4）：Task 全完成 + 必需联调 Gate 全 pass。
-    summary = gate_results.require_resolution_ready(conn, sid)
 
     # ③ 唯一的状态写入。
     new_rev = _write_resolved(conn, sid, revision, expected_revision, surface)
+
+    # ④ 凭证在写入成功之后兑现：一次性 token 不为没落地的完成记账；兑现失败必须抛错
+    #    （调用方回滚），否则库里会出现「状态 resolved + 凭证未兑现」的半成品。
+    _consume_gate_token(conn, gate_result.token)
+
     return _result(
         sid,
         status=STATUS_RESOLVED,
@@ -242,23 +278,31 @@ def _consume_gate_token(conn: sqlite3.Connection, token: str) -> str:
     写 ``resolved`` 不触发 024 的 ``trg_story_complete_gate``（那支触发器只认
     ``NEW.status='done'``），所以应用层必须自己兑现 —— 否则每完成一次就漏一只
     未消费的 token，「一次性」这条纪律在库里变成谎话。
+
+    🔴 **失败必须响亮**：调用点在 :func:`_write_resolved` 之后，兑现不上就抛
+    :class:`GateTokenConsumeError` 让调用方回滚 —— 旧的 ``except: return ""`` 把
+    「状态写了、凭证没兑现」这半成品留在库里，且没有任何人知道。
     """
     if not token:
         return ""
-    try:
-        if not guard.has_table(conn, "gate_tokens"):
-            return ""
-        row = conn.execute(
-            "SELECT override_reason FROM gate_tokens WHERE token = ?", (token,)
-        ).fetchone()
-        reason = str(row[0] or "") if row is not None else ""
-        conn.execute(
-            "UPDATE gate_tokens SET consumed_at_ms = ? WHERE token = ? AND consumed_at_ms IS NULL",
-            (guard.now_ms(), token),
+    if not guard.has_table(conn, "gate_tokens"):
+        raise GateTokenConsumeError(
+            "gate_tokens 表不存在，已签发的 token 无法兑现", token=token
         )
-        return reason
-    except Exception:  # noqa: BLE001 - 凭证收尾失败不改变已经发生的完成
-        return ""
+    row = conn.execute(
+        "SELECT override_reason, consumed_at_ms FROM gate_tokens WHERE token = ?", (token,)
+    ).fetchone()
+    if row is None:
+        raise GateTokenConsumeError("token 不存在（签发与兑现之间丢了行）", token=token)
+    if row[1] is not None:
+        raise GateTokenConsumeError("token 已被消费（一次性凭证不能兑现两次）", token=token)
+    cur = conn.execute(
+        "UPDATE gate_tokens SET consumed_at_ms = ? WHERE token = ? AND consumed_at_ms IS NULL",
+        (guard.now_ms(), token),
+    )
+    if int(cur.rowcount or 0) == 0:
+        raise GateTokenConsumeError("token 兑现未命中（并发消费或被改写）", token=token)
+    return str(row[0] or "")
 
 
 def _result(

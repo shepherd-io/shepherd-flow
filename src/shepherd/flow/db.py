@@ -2876,9 +2876,10 @@ def update_story_status(story_id: str, status: str) -> None:
       ``UPDATE issues SET status='archived'``。曾经这里绕过门禁，全靠 ``024`` 的
       触发器兜底；那是「最后一道」，不该当「第一道」用。
     - ``status='done'`` / ``'resolved'`` ⇒ 交给 :func:`flow.completion.resolve_issue`
-      （**完成收口唯一写入者**）：先问旧发布门禁（``ACTION_COMPLETE``），再过
-      ``require_resolution_ready``（Task 全完成 + 必需联调 Gate 全 ``pass``），
+      （**完成收口唯一写入者**）：先过 ``require_resolution_ready``（Task 全完成 +
+      必需联调 Gate 全 ``pass``），再问旧发布门禁（``ACTION_COMPLETE``），
       通过才写 **``resolved``** —— ``done`` 本阶段**没有任何新写入**（历史行原样保留）。
+      顺序是「先判后签」：被拒的完成不签发一次性 token。
       调用方仍传 ``done`` 只是沿用老动作名，落点一样是 ``resolved``。
       不通过抛 :class:`ResolutionBlocked` / :class:`gate.GateBlocked` 且**一行状态都不写**。
     - 其余状态 = 回退语义（清 ``archived_at``），不推进终态，不过门禁。

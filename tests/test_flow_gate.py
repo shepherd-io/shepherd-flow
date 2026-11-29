@@ -703,3 +703,54 @@ class TestMigrationRunnerRequiresTable:
         assert set(NEW_TABLES) <= tables
         assert {"trg_story_archive_gate", "trg_story_complete_gate",
                 "trg_task_no_delete_with_delivery"} <= triggers
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 九、任务依赖：完成态只认 phase_graph.TASK_COMPLETE_STATES
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _dep(env, task_id: str, depends_on: str) -> None:
+    env.conn.execute(
+        "INSERT INTO task_dependencies (task_id, depends_on, created_at_ms) VALUES (?, ?, ?)",
+        (task_id, depends_on, 1_700_000_000_000),
+    )
+    env.conn.commit()
+
+
+class TestDependencyCompletionStates:
+    """036 起 Task 完成态是 ``resolved`` —— 依赖检查漏改会让完成路径永久锁死。"""
+
+    @pytest.mark.parametrize("dep_status", ["resolved", "legacy_done", "done"])
+    def test_dependency_on_completed_task_is_satisfied(self, env, dep_status: str):
+        _story(env)
+        _phase(env, "s1", "p1", status="done")
+        _task(env, "s1", "t-first", status=dep_status)
+        _task(env, "s1", "t-second", status="resolved")
+        _log(env, "s1", "t-first", "r-first")
+        _log(env, "s1", "t-second", "r-second")
+        _dep(env, "t-second", "t-first")
+        _enforce(env)
+
+        result = gate.release_gate("s1", gate.ACTION_COMPLETE, conn=env.conn)
+
+        assert "dependency_unmet" not in result.codes, [b.to_dict() for b in result.blockers]
+        assert result.ok is True, [b.to_dict() for b in result.blockers]
+
+    @pytest.mark.parametrize("dep_status", ["open", "in_progress", "assigned"])
+    def test_dependency_on_unfinished_task_still_unmet(self, env, dep_status: str):
+        _story(env)
+        _phase(env, "s1", "p1")
+        _task(env, "s1", "t-first", status=dep_status)
+        _task(env, "s1", "t-second", status="resolved")
+        _log(env, "s1", "t-second", "r-second")
+        _dep(env, "t-second", "t-first")
+        _enforce(env)
+
+        result = gate.release_gate("s1", gate.ACTION_COMPLETE, conn=env.conn)
+
+        assert result.ok is False
+        assert "dependency_unmet" in result.codes
+        blocker = next(b for b in result.blockers if b.code == "dependency_unmet")
+        assert blocker.refs == ("t-first",), blocker.to_dict()
+        assert dep_status in " ".join(blocker.items)

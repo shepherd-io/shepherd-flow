@@ -36,7 +36,8 @@
 各编码的判据（全部机械、可复核）：
 
 - ``unfinished_phase`` — 有阶段 ``status != 'done'``
-- ``unfinished_task`` — 有任务 ``status != 'done'``
+- ``unfinished_task`` — 有任务 ``status`` 不在 ``phase_graph.TASK_COMPLETE_STATES``
+  （``resolved`` / ``legacy_done`` / 历史 ``done``）
 - ``open_bug`` — ``flow_bugs`` 里还有未关闭的缺陷
 - ``missing_evidence`` — 已完成任务既无进度日志、也无交付记录
 - ``unverified_delivery`` — 任务有交付记录，但 ``verified_delivery_id`` 没指向
@@ -48,7 +49,8 @@
 - ``self_acceptance`` — 一份通过的验收里，验收人与交付人同 owner（或同一 uid），
   或该验收被标记 ``self_review=1``（自检只能当预检，不推进状态）
 - ``revocation_incomplete`` — ``task_claims`` 里有已撤权但未释放的行
-- ``dependency_unmet`` — 本 Story 的任务依赖了尚未完成的前置
+- ``dependency_unmet`` — 本 Story 的任务依赖了尚未完成的前置（完成态同样只认
+  ``phase_graph.TASK_COMPLETE_STATES``）
 
 ## 与既有 L3 门的关系
 
@@ -525,26 +527,36 @@ def _revocation_incomplete(conn: sqlite3.Connection, story_id: str) -> Blocker |
 
 
 def _dependency_unmet(conn: sqlite3.Connection, story_id: str) -> Blocker | None:
+    """任务依赖里还有前置没到完成态（判据复用 ``phase_graph.TASK_COMPLETE_STATES``）。
+
+    🔴 036 起 Task 完成态是 ``resolved``（历史 ``legacy_done`` / 老 ``done`` 同算）——
+    这里再写一次 ``!= 'done'`` 就等于给「任务完成」造第二套枚举：所有 Task 都
+    ``resolved`` 的 Issue 会因为依赖检查永远 ``dependency_unmet``，两条完成入口都被
+    锁死。状态集合只许有一个来源。
+    """
     if not guard.has_table(conn, "task_dependencies"):
         return None
     rows = conn.execute(
-        "SELECT d.task_id, d.depends_on, t2.status AS dep_status, t.title AS dep_title "
+        "SELECT d.task_id, d.depends_on, t2.status AS dep_status, t2.title AS dep_title "
         "FROM task_dependencies d "
         "JOIN flow_tasks t ON t.id = d.task_id "
         "JOIN flow_tasks t2 ON t2.id = d.depends_on "
-        "WHERE t.issue_id = ? AND t2.status != 'done'",
+        "WHERE t.issue_id = ?",
         (story_id,),
     ).fetchall()
-    if not rows:
+    unmet = [
+        r for r in rows if str(r["dep_status"] or "") not in phase_graph.TASK_COMPLETE_STATES
+    ]
+    if not unmet:
         return None
     return Blocker(
         B_DEPENDENCY_UNMET,
-        f"{len(rows)} unmet dependency(ies)",
+        f"{len(unmet)} unmet dependency(ies)",
         tuple(
             f"Task {r['task_id']} depends on '{r['dep_title']}' — {r['dep_status']}"
-            for r in rows
+            for r in unmet
         ),
-        tuple(str(r["depends_on"]) for r in rows),
+        tuple(str(r["depends_on"]) for r in unmet),
     )
 
 
