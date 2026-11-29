@@ -184,15 +184,39 @@ CREATE UNIQUE INDEX idx_ifb_sub_scope_active
 | --- | --- | --- |
 | `db.update_story_status` | 是（`assigned` / `in_progress`） | 加 `require_primary_flow`（判定与写在同一个连接） |
 | `tools/issue_flow.advance_handler` | 是（`open|assigned → in_progress`，直写 SQL） | 推进前先 `require_primary_flow`，拒绝时 `rejected + primary_flow_required`，一行不写 |
+| `db.reopen_story` / `db.reopen_story_detail` | 是（`archived → in_progress`，阶段 3.5 起） | 按 active 主 Flow 二分：有 ⇒ `in_progress`；没有 ⇒ `open`（不伪造主绑定、不借恢复绕守卫） |
 | `commands.claim` / `start_run` | **否**（只写 `task_claims` / `flow_tasks` / `runs`） | 不动：Task 级领取不等于 Issue 进入执行态，硬挂上去只会把租约语义搅乱 |
+| `flow/phase_approval.py`（阶段审批放行） | **否**（只写 `flow_phases.status` 与 `issue_phase_approvals`） | 不动：阶段状态 ≠ Issue 执行态；Issue 进 `in_progress` 仍由 `advance` 那一刻问守卫 |
+| `commands.create_issue` | 否（写 `open`） | 不动：新建即待办，`flow` 与主绑定在同一事务里落下 |
 | Issue 级 `assigned` 命令 | **不存在**（阶段 3 生命周期状态机才落地） | 不挂在空路径上；守卫函数已就绪，新入口接线即可 |
+
+**全量审计口径**：仓库里写 `issues.status` 的地方只有 `flow/db.py`（`update_story_status` /
+`archive_story` / `_archive_unchecked` / `reopen_story_detail` / `delete_issue`）、
+`flow/commands.py`（`complete` 写 `done`）与 `tools/issue_flow.py`（`advance` 写
+`in_progress`）。上表把每一条「能写到 `assigned` / `in_progress` 的路径」都点了名：
+要么挂了 `require_primary_flow`，要么明确列进「不适用」并给出理由 —— 新增入口时先回到
+这张表登记，不要只在入口内部写一句判断。
 
 对存量数据的口径：31 条已分类为 `primary/issue/active` 的 legacy 绑定**照常放行**；
 108 条无绑定的 Issue（以及迁移留作歧义的未分类行）**不可开始** —— 只读、可对话、
 可绑 Flow，只是不能进入 `assigned` / `in_progress`。
 
-`db.reopen_story`（`archived → in_progress`）**不设守卫**：它是恢复既有工作的历史
-路径，不是「开始一份新工作」；这条边界写在这里，免得下一个人以为是漏挂。
+~~`db.reopen_story`（`archived → in_progress`）不设守卫~~ —— **该说法已废止（阶段 3.5）**。
+旧理由「恢复既有工作 ≠ 开始新工作」在生产数据上站不住：119 条 archived 里大量 Issue
+没有主绑定，一律写 `in_progress` 等于给裸 Issue 开了一扇绕过守卫的后门。现行口径是
+**两种落点**（见上表）：
+
+- 有 active 主 Flow ⇒ `archived → in_progress`（这才是「恢复既有工作」，31 条 legacy
+  主绑定走这条）。
+- 没有 active 主 Flow ⇒ `archived → open`，**不进 `in_progress`**，且**不伪造**主绑定：
+  归档照样能恢复到待办，只是先绑主 Flow 才能开始（108 条 unbound Issue 走这条）。
+- 不动 `reopen` 的权限与「归档 / 解档」语义：它仍然只对 `archived` 生效，非归档目标
+  `reopen_story` 仍返回 `False`，重复 reopen 幂等（第二次一行不写）。
+
+调用方用语也同步：`story_archive(action='reopen')` 回话带 `new_status` /
+`primary_flow_required`（`open` 时附「先绑定主 Flow 才能开始」的 `hint`），`/continue`
+对同一落点用 `commands.story_reopened_unbound` 文案，框架事件用
+`story.tool_reopened_unbound` —— 三处口径一致，不能让用户以为「已恢复」就等于「已开工」。
 
 ### 6.4 读模型
 
@@ -226,6 +250,10 @@ CREATE UNIQUE INDEX idx_ifb_sub_scope_active
 
 # 阶段 2（绑定命令 / supersede / create_issue 原子性 / 读模型 / 启动守卫）
 .venv/bin/python -m pytest tests/test_flow_binding_stage2.py -q
+
+# 阶段 3.5（reopen 两种落点 / 写入口审计 / 调用方回话）
+.venv/bin/python -m pytest tests/test_flow_reopen_guard.py tests/test_story_lifecycle.py -q
+.venv/bin/python -m shepherd.locales check
 
 # 相关既有用例（不回归）
 .venv/bin/python -m pytest \

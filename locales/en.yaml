@@ -285,6 +285,7 @@ commands:
   story_bound: "🔗 Story bound: {title} ({id}) (framework event)\n· Key fact: status = {status}\n· ⚠️ This session's focus has been taken over\n· You can: keep going on this requirement ／ reply \"unbind\" to release this binding"
   story_resumed_done: "🔗 Story resumed for review: {title} ({id}) (framework event)\n· Key fact: done — amendments/review welcome\n· ⚠️ This session's focus has been taken over (focus kept)\n· You can: amend/review ／ reply \"archive\" to end the topic"
   story_reopened: "🔓 Story reopened: {title} ({id}) (framework event)\n· Key fact: archived → in_progress\n· ⚠️ This session's focus has been taken over\n· You can: keep going ／ /archive {id} to archive again"
+  story_reopened_unbound: "🔓 Story restored to the backlog: {title} ({id}) (framework event)\n· Key fact: archived → backlog (not executing yet)\n· ⚠️ This session's focus has been taken over\n· You can: bind a primary flow before advancing ／ /archive {id} to archive again"
   story_not_found: "❌ Story not found: {id}"
   story_invalid: "❌ Invalid Story ID: {id} ({error})"
   story_list_header: "📋 Active Stories:"
@@ -386,6 +387,7 @@ story:
   archive_gate_blocked: "🚫 Archive blocked by the release gate (unfinished / unverified) — nothing changed. A human can override with /archive <id> <reason>."
   archived_already: "Story already archived"
   reopened: "✅ Story reopened"
+  reopened_to_open: "✅ Story restored to the backlog (not executing) — bind a primary flow before starting"
   reopen_not_archived: "Only archived Stories can be reopened (current status: {status})"
   reopen_failed: "Failed to reopen Story: {story_id}"
   auto_created: "🗂️ Requirement auto-created (framework event)\n· Name: {title} ({story_id})\n{flow_line}· ⚠️ This session's focus has been taken over\n· If not needed: reply \"archive\" to undo"
@@ -405,6 +407,7 @@ story:
   tool_archive_focus_released: "this session's focus has been released (the next message starts a new requirement)"
   tool_archive_focus_kept: "this session's focus is unchanged (that requirement was not bound here)"
   tool_reopened: "🔓 Requirement reopened (framework event)\n· Name: {title} ({story_id})\n· ⚠️ Impact: this session's focus has been taken over again\n· You can: keep going ／ reply \"archive\" to end the topic again"
+  tool_reopened_unbound: "🔓 Requirement restored to the backlog (framework event)\n· Name: {title} ({story_id})\n· Key fact: no primary flow — not executing yet\n· ⚠️ Impact: this session's focus has been taken over again\n· You can: bind a primary flow before advancing ／ reply \"archive\" to end the topic again"
   tool_deleted: "✅ Requirement deleted (framework event)\n· Requirement: {story_id}\n· ⚠️ Impact: permanently deleted, cannot be undone (its phases/tasks/progress logs are gone too)\n· You can: start a new requirement"
   # B 类审批工具返回 · Class-B approval tool returns (tools/story_approval.py)
   approval_action_invalid: "Unknown approval action: {action} (valid: {valid})"

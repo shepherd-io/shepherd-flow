@@ -369,7 +369,7 @@ def _build_story_context(story_id: str) -> str | None:
             f"状态: {story.status}\n"
             f"{_origin_line}\n"
             f"## 可执行操作\n"
-            f"- 继续此话题：/continue {story_id} 重新打开（archived → in_progress）\n"
+            f"- 继续此话题：/continue {story_id} 重新打开（有主 Flow ⇒ 进行中；无主 Flow ⇒ 待办，先绑主 Flow）\n"
             f"- 开始新任务：story(action='create') 创建新 Story 并 story(action='bind')\n"
         )
 
@@ -3921,20 +3921,26 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         if len(parts) >= 2:
             target_id = parts[1]
             try:
-                from shepherd.flow.db import get_issue_opt, ensure_schema, reopen_story
+                from shepherd.flow.db import get_issue_opt, ensure_schema, reopen_story_detail
                 ensure_schema()
                 story = get_issue_opt(target_id)
                 if story is None:
                     _deliver_out(chat_id, t("commands.story_not_found", id=target_id), kind=KIND_RESPONSE)
                 elif story.status == "archived":
-                    # archived → reopen（archived → in_progress）+ 重新绑定焦点
-                    reopened = reopen_story(target_id)
-                    if reopened:
+                    # archived → reopen：有主 Flow ⇒ in_progress；没有 ⇒ 待办（036 · 阶段 3.5）
+                    detail = reopen_story_detail(target_id)
+                    if detail["reopened"]:
                         _bind_session_story(chat_id, user_id, target_id)
-                        # 框架事件：archived → in_progress + 重新绑定焦点
+                        # 框架事件：落到哪个状态就如实说哪个状态 + 重新绑定焦点
+                        to_backlog = str(detail.get("new_status") or "") == "open"
                         _deliver_out(
                             chat_id,
-                            t("commands.story_reopened", title=story.title, id=target_id),
+                            t(
+                                "commands.story_reopened_unbound"
+                                if to_backlog
+                                else "commands.story_reopened",
+                                title=story.title, id=target_id,
+                            ),
                             kind=KIND_FRAMEWORK_EVENT,
                         )
                     else:

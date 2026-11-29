@@ -278,6 +278,7 @@ commands:
   story_bound: "🔗 已绑定 Story: {title} ({id})（框架事件）\n· 关键事实：状态 = {status}\n· ⚠️ 已接管本会话焦点\n· 你可以：直接继续这条需求 ／ 如需撤销本次绑定，回复「取消绑定」"
   story_resumed_done: "🔗 已恢复 Story 回顾: {title} ({id})（框架事件）\n· 关键事实：该需求已完成，可补充/复盘\n· ⚠️ 已接管本会话焦点（焦点保持）\n· 你可以：补充或复盘 ／ 回复「归档」即终结话题"
   story_reopened: "🔓 Story 已重新打开: {title} ({id})（框架事件）\n· 关键事实：已归档 → 进行中（焦点重新接管）\n· ⚠️ 已接管本会话焦点\n· 你可以：继续推进 ／ /archive {id} 即再次归档"
+  story_reopened_unbound: "🔓 Story 已恢复到待办: {title}（{id}）（框架事件）\n· 关键事实：已归档 → 待办（未进入执行态）\n· ⚠️ 已接管本会话焦点\n· 你可以：先绑定主 Flow 才能开始推进 ／ /archive {id} 即再次归档"
   story_not_found: "❌ Story 不存在: {id}"
   story_invalid: "❌ 无效的 Story ID: {id} ({error})"
   story_list_header: "📋 活跃的 Story："
@@ -380,6 +381,7 @@ story:
   archive_gate_blocked: "🚫 归档被发布门禁拦下（未完成 / 未验收）—— 状态未变。人类可用 /archive <id> <原因> 显式覆盖。"
   archived_already: "Story 已处于归档状态"
   reopened: "✅ Story 已恢复"
+  reopened_to_open: "✅ Story 已恢复到待办（尚未进入执行态）—— 先绑定主 Flow 才能开始"
   reopen_not_archived: "只有已归档的 Story 可以恢复（当前状态: {status}）"
   reopen_failed: "Story 恢复失败: {story_id}"
   auto_created: "🗂️ 已自动创建需求（框架事件）\n· 名称：{title}（{story_id}）\n{flow_line}· ⚠️ 已接管本会话焦点\n· 若不需要：回复「归档」即撤销"
@@ -399,6 +401,7 @@ story:
   tool_archive_focus_released: "本会话焦点已释放（下一条消息将新建需求）"
   tool_archive_focus_kept: "本会话焦点未变（该需求此前未绑定本会话）"
   tool_reopened: "🔓 已恢复需求（框架事件）\n· 名称：{title}（{story_id}）\n· ⚠️ 影响：本会话焦点已重新接管此需求\n· 你可以：继续推进下一步 ／ 回复「归档」即再次终结话题"
+  tool_reopened_unbound: "🔓 已恢复到待办（框架事件）\n· 名称：{title}（{story_id}）\n· 关键事实：没有主 Flow，尚未进入执行态\n· ⚠️ 影响：本会话焦点已重新接管此需求\n· 你可以：先绑定主 Flow 再开始推进 ／ 回复「归档」即再次终结话题"
   tool_deleted: "✅ 已删除需求（框架事件）\n· 需求：{story_id}\n· ⚠️ 影响：永久删除，不可恢复（关联的阶段/任务/进度日志一并消失）\n· 你可以：直接开始新需求"
   # B 类审批工具返回 · Class-B approval tool returns (tools/story_approval.py)
   approval_action_invalid: "未知的审批动作: {action}（可选: {valid}）"

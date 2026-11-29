@@ -951,8 +951,15 @@ class StatusReporter(ABC):
         if tool_name == "story_archive":
             story_id = data.get("story_id", "")
             if data.get("status") == "reopened":
+                # 🔀 reopen 有两种落点（036 · 阶段 3.5）：没有主 Flow ⇒ 只到待办，
+                # 事件文案必须说清「还没法开始」，不能复用「继续推进下一步」。
+                key = (
+                    "story.tool_reopened_unbound"
+                    if str(data.get("new_status") or "") == "open"
+                    else "story.tool_reopened"
+                )
                 return self.locales.t(
-                    "story.tool_reopened",
+                    key,
                     title=data.get("story_title", ""),
                     story_id=story_id,
                 )

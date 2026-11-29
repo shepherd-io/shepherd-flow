@@ -3015,26 +3015,93 @@ def forget_story_anchors(story_id: str) -> None:
         )
 
 
+#: reopen 的两种落点（036 · 阶段 3.5）—— 由「有没有 active 主 Flow」唯一决定。
+REOPEN_WITH_PRIMARY = "in_progress"
+REOPEN_WITHOUT_PRIMARY = "open"
+
+
 def reopen_story(story_id: str) -> bool:
-    """恢复已归档 Story → in_progress，清除归档时间 · Reopen archived Story.
+    """恢复已归档 Story，清除归档时间 · Reopen archived Story.
+
+    🚧 **按主 Flow 分两种落点**（036 · 阶段 3.5，取代旧的「一律写 in_progress」）：
+
+    - 有 active 主 Flow ⇒ ``archived → in_progress``（恢复既有工作的语义不变）。
+    - 没有 active 主 Flow ⇒ ``archived → open``，**不进 ``in_progress``**：
+      裸 Issue 不能借「重新打开」绕开启动守卫（:func:`require_primary_flow`）。
+      归档照常可恢复成待办，只是要先绑主 Flow 才能开始。
+
+    判据与写入用**同一个连接**（:func:`get_primary_flow` 的 ``conn`` 参数），
+    不在判定后另开一个库。
 
     Only archived stories are reopened; other statuses are untouched.
+    重复调用幂等：第二次已经不再是 ``archived`` ⇒ ``False``，一行不写。
 
     Returns:
         True if a story was actually reopened, False otherwise.
+        需要知道落在哪个状态（``open`` / ``in_progress``）时用
+        :func:`reopen_story_detail`。
     """
-    conn = _connect()
-    cur = conn.execute(
-        "UPDATE issues SET status = 'in_progress', "
-        "archived_at = NULL, "
-        "updated_at = datetime('now', 'localtime') "
-        "WHERE id = ? AND status = 'archived'",
-        (story_id,),
-    )
-    conn.commit()
-    reopened = cur.rowcount > 0
-    conn.close()
-    return reopened
+    return bool(reopen_story_detail(story_id).get("reopened"))
+
+
+def reopen_story_detail(story_id: str) -> dict[str, Any]:
+    """恢复已归档 Story，并如实回报**落在哪个状态** · Reopen + report landing status.
+
+    ``db.reopen_story`` 的布尔壳只够回答「有没有恢复」，而调用方（``story_archive``
+    工具 / ``/continue`` 命令）必须把「恢复到待办、还没法开始」如实告诉用户 ——
+    这里把落点、是否缺主 Flow 一并返回，调用方不必再猜一次（也不必各自重新读库）。
+
+    Returns:
+        ``{"reopened": bool, "previous_status": str, "new_status": str,
+        "primary_flow": dict | None, "primary_flow_required": bool}``
+
+        - ``reopened``：本次是否真的改写了状态（非 ``archived`` / 不存在 ⇒ ``False``）
+        - ``new_status``：落点（``in_progress`` / ``open``）；没恢复 ⇒ ``""``
+        - ``primary_flow_required``：``True`` ⇒ 只恢复到待办，先绑主 Flow 才能开始
+    """
+    sid = str(story_id or "").strip()
+    empty: dict[str, Any] = {
+        "reopened": False,
+        "previous_status": "",
+        "new_status": "",
+        "primary_flow": None,
+        "primary_flow_required": False,
+    }
+    if not sid:
+        return empty
+
+    working = _connect()
+    try:
+        row = working.execute(
+            f"SELECT status FROM issues WHERE id = ?{_alive_filter(working)}", (sid,)
+        ).fetchone()
+        previous = str(row["status"] or "") if row is not None else ""
+        if previous != "archived":
+            # 非 archived（含不存在 / 已软删）⇒ 一行不写；重复 reopen 走这里（幂等）。
+            return {**empty, "previous_status": previous}
+
+        # 判定必须就是写库的这个连接（同 update_story_status 的纪律）。
+        primary = get_primary_flow(sid, conn=working)
+        target = REOPEN_WITH_PRIMARY if primary is not None else REOPEN_WITHOUT_PRIMARY
+        cur = working.execute(
+            "UPDATE issues SET status = ?, "
+            "archived_at = NULL, "
+            "updated_at = datetime('now', 'localtime') "
+            "WHERE id = ? AND status = 'archived'"
+            + _alive_filter(working),
+            (target, sid),
+        )
+        working.commit()
+        reopened = cur.rowcount > 0
+        return {
+            "reopened": reopened,
+            "previous_status": previous,
+            "new_status": target if reopened else "",
+            "primary_flow": primary,
+            "primary_flow_required": primary is None,
+        }
+    finally:
+        working.close()
 
 
 def _row_to_issue(row: sqlite3.Row) -> Issue:

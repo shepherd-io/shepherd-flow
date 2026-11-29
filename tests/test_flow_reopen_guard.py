@@ -1,0 +1,267 @@
+"""036 · 阶段 3.5：reopen 的启动守卫补口（``archived`` 恢复不许绕守卫）.
+
+设计依据
+--------
+- ``docs/design/flow-binding-roles.md`` §6.3（启动守卫挂在哪 · 全量审计口径）
+- ``docs/design/lifecycle-and-execution-flow.md`` §3.3
+- ``docs/ADR.md``「Issue 必须有唯一主 Flow」
+
+覆盖
+----
+1. ``db.reopen_story`` / ``db.reopen_story_detail`` 两种落点：
+   有 active 主 Flow ⇒ ``in_progress``；没有 ⇒ ``open``（且**不伪造**主绑定）。
+2. legacy 主绑定（``origin=legacy``）照旧恢复为 ``in_progress``；
+   ``superseded`` 行不算主 Flow（判据只有 ``get_primary_flow``）。
+3. 非 ``archived`` 仍返回 ``False``；重复 reopen 幂等（第二次一行不写）。
+4. ``story_archive(action='reopen')`` 回话带 ``new_status`` / ``primary_flow_required``，
+   落到 ``open`` 时附「先绑定主 Flow」的 hint。
+5. 审计：仓库里写 ``issues.status`` 的函数集合 = 已登记清单（新入口必须先登记）；
+   ``assigned`` / ``in_progress`` 的写入者都有守卫或明确豁免。
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import inspect
+import json
+import re
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from shepherd.flow import db as flow_db
+from shepherd.tools import issue_archive as archive_tool
+from shepherd.tools import story_flow as story_flow_tool
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src" / "shepherd"
+
+
+# ── 夹具 ────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    """隔离的临时 flow.db（``flow_db`` 模块级 DB_PATH 指过去）。"""
+    path = str(tmp_path / "flow.db")
+    monkeypatch.setattr(flow_db, "DB_PATH", path)
+    monkeypatch.setattr(flow_db, "FLOW_DB_PATH", path)
+    flow_db.ensure_schema()
+    return path
+
+
+def _add_issue(path: str, issue_id: str, status: str = "archived") -> None:
+    conn = sqlite3.connect(path)
+    if status == "archived":
+        conn.execute(
+            "INSERT INTO issues (id, title, status, archived_at) "
+            "VALUES (?, ?, 'archived', datetime('now', 'localtime'))",
+            (issue_id, issue_id),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO issues (id, title, status) VALUES (?, ?, ?)",
+            (issue_id, issue_id, status),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _active_primary(issue_id: str) -> list[dict]:
+    return [
+        row
+        for row in flow_db.list_flow_bindings(issue_id)
+        if row["binding_role"] == "primary" and row["state"] == "active"
+    ]
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ① 两种落点（db 层）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_reopen_with_primary_lands_in_progress(env):
+    _add_issue(env, "is-primary-1")
+    flow_db.record_flow_binding("is-primary-1", "coding-flow")
+
+    detail = flow_db.reopen_story_detail("is-primary-1")
+
+    assert detail["reopened"] is True
+    assert detail["previous_status"] == "archived"
+    assert detail["new_status"] == flow_db.REOPEN_WITH_PRIMARY == "in_progress"
+    assert detail["primary_flow_required"] is False
+    assert (detail["primary_flow"] or {}).get("flow") == "coding-flow"
+    issue = flow_db.get_issue("is-primary-1")
+    assert issue.status == "in_progress"
+    assert not issue.archived_at  # 归档时间被清掉
+
+
+def test_reopen_without_primary_lands_in_open_and_fabricates_no_binding(env):
+    """108 条 unbound 同形：恢复到待办，不进入执行态，也不伪造主绑定。"""
+    _add_issue(env, "is-bare-1")
+
+    detail = flow_db.reopen_story_detail("is-bare-1")
+
+    assert detail["reopened"] is True
+    assert detail["new_status"] == flow_db.REOPEN_WITHOUT_PRIMARY == "open"
+    assert detail["primary_flow_required"] is True
+    assert detail["primary_flow"] is None
+    issue = flow_db.get_issue("is-bare-1")
+    assert issue.status == "open"
+    assert not issue.archived_at
+    # 不伪造：一条绑定行都没写
+    assert flow_db.list_flow_bindings("is-bare-1") == []
+
+
+def test_reopen_allows_legacy_primary_binding(env):
+    """31 条 legacy 主绑定：恢复既有工作的语义不变（⇒ in_progress）。"""
+    _add_issue(env, "is-legacy-1")
+    flow_db.record_flow_binding(
+        "is-legacy-1", "coding-flow",
+        origin=flow_db.FLOW_BINDING_ORIGIN_LEGACY,
+    )
+
+    assert flow_db.reopen_story("is-legacy-1") is True
+    assert flow_db.get_issue("is-legacy-1").status == "in_progress"
+    assert len(_active_primary("is-legacy-1")) == 1
+
+
+def test_reopen_superseded_primary_counts_as_unbound(env):
+    """停用的主绑定不算主 Flow ⇒ 只恢复到待办（不借历史行绕守卫）。"""
+    _add_issue(env, "is-superseded-1")
+    binding = flow_db.record_flow_binding("is-superseded-1", "coding-flow")
+    flow_db.supersede_flow_binding(binding["binding_id"])
+
+    detail = flow_db.reopen_story_detail("is-superseded-1")
+
+    assert detail["new_status"] == "open"
+    assert detail["primary_flow"] is None
+    assert flow_db.get_issue("is-superseded-1").status == "open"
+
+
+def test_reopen_non_archived_returns_false_and_is_idempotent(env):
+    _add_issue(env, "is-done-1", status="done")
+    assert flow_db.reopen_story("is-done-1") is False
+    assert flow_db.get_issue("is-done-1").status == "done"
+
+    # 重复 reopen：第二次已经不再是 archived ⇒ False，new_status 为空
+    _add_issue(env, "is-bare-2")
+    assert flow_db.reopen_story("is-bare-2") is True
+    again = flow_db.reopen_story_detail("is-bare-2")
+    assert again["reopened"] is False
+    assert again["new_status"] == ""
+    assert again["previous_status"] == "open"
+    assert flow_db.get_issue("is-bare-2").status == "open"
+
+
+def test_reopen_missing_issue_returns_false(env):
+    detail = flow_db.reopen_story_detail("is-nope")
+    assert detail["reopened"] is False
+    assert detail["new_status"] == ""
+    assert detail["primary_flow"] is None
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ② 调用方（story_archive 工具）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_story_archive_reopen_reports_open_with_hint(env):
+    _add_issue(env, "is-tool-1")
+
+    data = json.loads(_run(archive_tool.handler("is-tool-1", "reopen")))
+
+    assert data["status"] == "reopened"
+    assert data["new_status"] == "open"
+    assert data["primary_flow_required"] is True
+    assert data["primary_flow"] == ""
+    assert "hint" in data and "flow_bind" in data["hint"]
+    assert data["message"] == archive_tool._locales.t("story.reopened_to_open")
+    assert flow_db.get_issue("is-tool-1").status == "open"
+
+
+def test_story_archive_reopen_with_primary_keeps_existing_message(env):
+    _add_issue(env, "is-tool-2")
+    flow_db.record_flow_binding("is-tool-2", "coding-flow")
+
+    data = json.loads(_run(archive_tool.handler("is-tool-2", "reopen")))
+
+    assert data["new_status"] == "in_progress"
+    assert data["primary_flow_required"] is False
+    assert data["primary_flow"] == "coding-flow"
+    assert "hint" not in data
+    assert data["message"] == archive_tool._locales.t("story.reopened")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ③ 审计：能写 assigned / in_progress 的路径必须登记
+# ══════════════════════════════════════════════════════════════════════
+
+#: 仓库里**允许**直写 ``issues.status`` 的 (模块相对路径, 函数名)。
+#: 新增入口（生命周期状态机、Issue 级 assigned 命令…）⇒ 先在这张表登记，
+#: 并同时补守卫或写清「不适用」的理由（docs/design/flow-binding-roles.md §6.3）。
+ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
+    ("flow/db.py", "update_story_status"),      # 守卫：assigned / in_progress
+    ("flow/db.py", "_archive_unchecked"),       # 归档专用（私有，唯一公开出口转发）
+    ("flow/db.py", "reopen_story_detail"),      # 阶段 3.5：按主 Flow 二分
+    ("flow/commands.py", "complete"),           # 只写 done（终态），不写执行态
+    ("tools/issue_flow.py", "advance_handler"), # 守卫：推进前置 require_primary_flow
+}
+
+_ISSUE_STATUS_SQL = re.compile(r"UPDATE issues SET status\s*=")
+
+
+def _writers(path: Path) -> set[str]:
+    text = path.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            seg = ast.get_source_segment(text, node) or ""
+            if _ISSUE_STATUS_SQL.search(seg):
+                found.add(node.name)
+    return found
+
+
+def test_issue_status_writers_match_registry():
+    """新写入口必须登记 —— 否则这条审计会先红，逼着补守卫/写豁免理由。"""
+    seen: set[tuple[str, str]] = set()
+    for path in sorted(SRC.rglob("*.py")):
+        for fn in _writers(path):
+            seen.add((path.relative_to(SRC).as_posix(), fn))
+    assert seen == ISSUE_STATUS_WRITERS, (
+        f"未登记的 issues.status 写入口: {sorted(seen - ISSUE_STATUS_WRITERS)}；"
+        f"登记但已不存在: {sorted(ISSUE_STATUS_WRITERS - seen)}"
+    )
+
+
+def test_execution_state_writers_are_guarded():
+    """每条能写 assigned / in_progress 的路径：要么有守卫，要么只按主 Flow 二分。"""
+    assert "require_primary_flow" in inspect.getsource(flow_db.update_story_status)
+    assert "require_primary_flow" in inspect.getsource(story_flow_tool.advance_handler)
+
+    reopen_body = inspect.getsource(flow_db.reopen_story_detail)
+    assert "get_primary_flow(" in reopen_body
+    assert "REOPEN_WITH_PRIMARY" in reopen_body
+    assert "REOPEN_WITHOUT_PRIMARY" in reopen_body
+
+    # 守卫判据与写入必须是同一个连接（另开库 = 判了空库）
+    assert "conn=working" in reopen_body
+
+
+def test_archived_reopen_reaches_db_layer_only_through_detail():
+    """两个调用方都走 detail（落点由 db 层决定），不再各自假定 in_progress。"""
+    archive_src = (SRC / "tools" / "issue_archive.py").read_text(encoding="utf-8")
+    gateway_src = (SRC / "gateway" / "run_feishu.py").read_text(encoding="utf-8")
+
+    for src in (archive_src, gateway_src):
+        assert "reopen_story_detail(" in src
+        assert "new_status" in src
+    # /continue 的恢复文案按落点分两种
+    assert "commands.story_reopened_unbound" in gateway_src

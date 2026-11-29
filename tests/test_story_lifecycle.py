@@ -70,13 +70,25 @@ class TestDbArchiveLifecycle:
     def test_archive_story_missing_returns_false(self, flow_env):
         assert flow_db.archive_story("story-nope") is False
 
-    def test_reopen_story_archived_to_in_progress(self, flow_env):
+    def test_reopen_story_archived_with_primary_to_in_progress(self, flow_env):
+        """有 active 主 Flow ⇒ 恢复为 in_progress（036 · 阶段 3.5 起需主 Flow）。"""
         _mk_story(flow_env, status="archived")
+        flow_db.record_flow_binding("story-lifecycle-0001", "coding-flow")
         ok = flow_db.reopen_story("story-lifecycle-0001")
         assert ok is True
         story = flow_db.get_story("story-lifecycle-0001")
         assert story.status == "in_progress"
         assert not story.archived_at  # 清除归档时间
+
+    def test_reopen_story_archived_without_primary_to_open(self, flow_env):
+        """没有主 Flow ⇒ 只恢复到待办，不进入执行态（不绕过启动守卫）。"""
+        _mk_story(flow_env, status="archived")
+        ok = flow_db.reopen_story("story-lifecycle-0001")
+        assert ok is True
+        story = flow_db.get_story("story-lifecycle-0001")
+        assert story.status == "open"
+        assert not story.archived_at
+        assert flow_db.get_primary_flow("story-lifecycle-0001") is None
 
     def test_reopen_non_archived_untouched(self, flow_env):
         _mk_story(flow_env, status="done")
@@ -242,15 +254,29 @@ class TestStoryArchiveTool:
         assert "绑定" in out["error"]  # story.no_focus
 
     async def test_reopen_archived_story(self, archive_env):
-        """reopen：archived → in_progress + 重新绑定焦点。"""
+        """reopen（有主 Flow）：archived → in_progress + 重新绑定焦点。"""
         _mk_story(archive_env, "story-E", "Story E", "archived")
+        archive_env.db.record_flow_binding("story-E", "coding-flow")
         out = json.loads(await archive_env.mod.handler(story_id="story-E", action="reopen"))
         assert out["status"] == "reopened"
         assert out["new_status"] == "in_progress"
+        assert out["primary_flow_required"] is False
         assert out["focus_bound"] is True
         assert archive_env.state["focus"] == "story-E"
         assert archive_env.db.get_story("story-E").status == "in_progress"
         assert not archive_env.db.get_story("story-E").archived_at
+
+    async def test_reopen_archived_story_without_primary(self, archive_env):
+        """reopen（无主 Flow）：只恢复到待办 + 提示先绑主 Flow（036 · 阶段 3.5）。"""
+        _mk_story(archive_env, "story-E2", "Story E2", "archived")
+        out = json.loads(await archive_env.mod.handler(story_id="story-E2", action="reopen"))
+        assert out["status"] == "reopened"
+        assert out["new_status"] == "open"
+        assert out["primary_flow_required"] is True
+        assert out["primary_flow"] == ""
+        assert "hint" in out
+        assert archive_env.db.get_story("story-E2").status == "open"
+        assert out["focus_bound"] is True
 
     async def test_reopen_non_archived_error(self, archive_env):
         _mk_story(archive_env, "story-F", "Story F", "done")

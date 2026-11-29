@@ -5,7 +5,9 @@ Story 生命周期（docs/design/flow-engine.md）：done ≠ archived。
 - archived = 生命周期状态（话题终结），显式用户动作，归档后可 reopen
 
 归档动作：标记 `archived` + 解绑会话焦点 + 记录归档时间。
-恢复动作：`archived → in_progress`（清除归档时间），配合 /continue 或直接绑定会话。
+恢复动作：按主 Flow 分两种落点（036 · 阶段 3.5）——
+有 active 主 Flow ⇒ `archived → in_progress`（恢复既有工作）；
+没有 ⇒ `archived → open`（恢复到待办，先绑主 Flow 才能开始）。
 
 🔐 归档闸门（智能体发起时）· Archive gate (agent-initiated):
 归档是**终结话题**的动作，不该被智能体随手用掉。两条判据命中 ⇒ **必须人类授权**
@@ -41,7 +43,7 @@ from ..flow.db import (
     ensure_schema,
     get_issue_opt,
     archive_story,
-    reopen_story,
+    reopen_story_detail,
 )
 from ..locales import LocaleManager
 
@@ -329,7 +331,7 @@ async def handler(story_id: str = "", action: str = "archive") -> str:
 
     Args:
         story_id: Story ID（空 = 当前会话焦点 Story）
-        action: 'archive'（归档）或 'reopen'（恢复，archived → in_progress）
+        action: 'archive'（归档）或 'reopen'（恢复：有主 Flow ⇒ in_progress；无 ⇒ open）
 
     Returns:
         JSON: 归档/恢复结果（归档闸门命中而未授权 ⇒ ``denied`` / ``rejected`` / ``timeout``）
@@ -384,12 +386,18 @@ async def handler(story_id: str = "", action: str = "archive") -> str:
             "story_id": story_id,
             "status": story.status,
         }, ensure_ascii=False)
-    reopened = reopen_story(story_id)
-    if not reopened:
+    # 🔀 两种落点（036 · 阶段 3.5）：有 active 主 Flow ⇒ in_progress；
+    #    没有 ⇒ 只恢复到 open（不得借 reopen 绕开启动守卫）。落点由 db 层决定，
+    #    这里只如实回报，并补一句「先绑主 Flow」的下一步。
+    detail = reopen_story_detail(story_id)
+    if not detail["reopened"]:
         return json.dumps({
             "error": _locales.t("story.reopen_failed", story_id=story_id),
             "story_id": story_id,
         }, ensure_ascii=False)
+    new_status = str(detail.get("new_status") or "")
+    requires_primary = bool(detail.get("primary_flow_required"))
+    primary = detail.get("primary_flow") or {}
     # 恢复后重新绑定会话焦点 · Re-bind session focus on reopen
     bound = False
     if _bind_fn is not None:
@@ -398,15 +406,28 @@ async def handler(story_id: str = "", action: str = "archive") -> str:
             bound = True
         except Exception:
             pass
-    fresh = get_issue_opt(story_id)
-    return json.dumps({
+    payload: dict[str, Any] = {
         "status": "reopened",
         "story_id": story_id,
         "story_title": story.title,
-        "new_status": fresh.status if fresh else "in_progress",
+        "new_status": new_status,
+        "primary_flow": primary.get("flow", "") if primary else "",
+        "primary_flow_required": requires_primary,
         "focus_bound": bound,
-        "message": _locales.t("story.reopened"),
-    }, ensure_ascii=False)
+        "message": _locales.t(
+            "story.reopened_to_open"
+            if requires_primary
+            else "story.reopened"
+        ),
+    }
+    if requires_primary:
+        # 只到待办：明确告诉调用方下一步该做什么（不是失败，是「还没法开始」）
+        payload["hint"] = (
+            "Restored to 'open' (not in_progress): bind a primary flow first — "
+            "story(action='flow_bind', flow='<name>') or create_issue(flow=...) — "
+            "then story_flow(action='advance') can start execution."
+        )
+    return json.dumps(payload, ensure_ascii=False)
 
 
 STORY_ARCHIVE_TOOL_DEF: dict[str, Any] = {
@@ -435,7 +456,7 @@ STORY_ARCHIVE_TOOL_DEF: dict[str, Any] = {
         "话题真正终结时用，done 之后仍可继续对话（补充/复盘），只有归档才结束话题。\\n"
         "⚠️ 归档闸门：目标未完成（open / in_progress）或为本会话新建时，"
         "归档需人类授权 —— 调用后发授权卡等待确认；无授权通道则即时拒绝（不静默执行）。\\n"
-        "恢复（action='reopen'）：archived → in_progress，重新绑定会话焦点。\\n"
+        "恢复（action='reopen'）：有 active 主 Flow ⇒ 进行中；没有 ⇒ 待办（先绑主 Flow 才能开始），重新绑定会话焦点。\\n"
         "story_id 缺省时取当前会话焦点 Story。"
     ),
     "input_schema": {
