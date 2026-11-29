@@ -51,11 +51,24 @@ hooks:
 
 默认路径：`$SHEPHERD_HOME/hooks/registry.yaml`（`paths.get_hooks_dir()` 解析，不硬编码主机路径）。
 
-部署要求：
+部署要求（**内核强制校验，不是建议**）。威胁模型很直白：智能体以部署用户身份运行，**凡是它能写的东西，它都能改**，而注册表/脚本可改 = 下一次 run 可执行任意命令。
 
-- 属主：管理员（部署该实例的用户），不能是任何可被智能体改写的用户目录下的共享文件。
-- 权限：`0644`；**world-writable 会被直接拒绝**（拒绝理由见错误信息）。
-- 可执行文件放在同一目录下的 `bin/`（`$SHEPHERD_HOME/hooks/bin/`），同样不能 world-writable。
+- 属主：注册表、`hooks/` 目录、`hooks/bin/` 目录、每个 `command[0]` 都必须属于**受信任管理员 uid**。
+  - 默认 `0`（root）。
+  - 非 root 部署用环境变量 `SHEPHERD_HOOKS_ADMIN_UID=<uid>` 声明管理员。该值只能来自**部署侧**（systemd `Environment=`），**绝不从 Profile 读取** —— 否则智能体写自己的 Profile 就能「自封管理员」。
+- 权限：注册表 `0644`、目录 `0755`、脚本 `0755`。**group-writable 与 world-writable 一律拒收**（`S_IWGRP | S_IWOTH`）。
+- `hooks/bin/` 必须与注册表同目录（`<hooks>/bin/`），`command[0]` 的 `realpath` 不得越界。
+- 目录也要查属主：属主能在自己的目录里删/换文件，所以「文件是 root 的、目录是智能体的」并不安全。
+
+一条命令按部署形态落盘（root 执行，`umask 002` 的系统必须显式 `-m`）：
+
+```bash
+install -d -m 0755 -o root -g root <SHEPHERD_HOME>/hooks <SHEPHERD_HOME>/hooks/bin
+install -m 0644 -o root -g root registry.yaml <SHEPHERD_HOME>/hooks/registry.yaml
+install -m 0755 -o root -g root tool-audit    <SHEPHERD_HOME>/hooks/bin/tool-audit
+```
+
+校验失败的错误信息会直接说明是哪一面不可信（`group-writable` / `owned by uid N, not the trusted administrator uid M`）。
 
 示例：
 
@@ -86,7 +99,7 @@ hooks:
 - `command`：**必须是非空数组**（不是 shell 字符串）。
   - `command[0]` 必须是绝对路径；`$VAR`、`~`、PATH 查找一律不接受。
   - `command[0]` 的 `realpath` 必须落在 `hooks/bin/` 之内（符号链接逃逸被拒绝）。
-  - 必须存在、可执行、非 world-writable。
+  - 必须存在、可执行、非 group/world-writable、属主为受信任管理员 uid。
   - 其余元素按普通 argv 传递，**不做环境变量展开**（`$AGENT_HOOKS/x` 会原样成为参数）。
 - `timeout_ms`：取值 `100`–`30000`，缺省 `5000`。
 - `fail_closed`：布尔。缺省语义：`pre_tool_call` 为 `true`（守卫默认从严），`post_tool_call` 强制为 `false`（审计永远 fail open）。
@@ -298,7 +311,7 @@ Profile 的 `hooks:` 块随现有四层合并自然生效；注册表路径由 `
 .venv/bin/python -m pytest tests/test_shepherd_hooks.py -q
 ```
 
-覆盖：注册表校验（缺字段 / 未知事件 / 相对命令 / 越界 / 符号链接逃逸 / world-writable / 超时越界）、Profile 越权（写 `command` 必报错）、决策解析（allow / block / exit 2 / 非法输出 / 超时 × fail_closed / fail_open）、`$AGENT_HOOKS` 不展开、环境白名单、stdout 上限、进程组清理、pre 阻断不执行/不播报、post 失败不改结果、`hook_audit` 不含原文、`agent_loop` 两个输入分支都接线。
+覆盖：注册表校验（缺字段 / 未知事件 / 相对命令 / 越界 / 符号链接逃逸 / world-writable / 超时越界）、**部署可信度**（group-writable 注册表 / 脚本 / `hooks/` 目录 / `hooks/bin/` 目录；属主非受信任 uid 的注册表 / 脚本 / 目录；`SHEPHERD_HOOKS_ADMIN_UID` 默认 root、合法值与非法值）、Profile 越权（写 `command` 必报错）、决策解析（allow / block / exit 2 / 非法输出 / 超时 × fail_closed / fail_open）、`$AGENT_HOOKS` 不展开、环境白名单、stdout 上限、进程组清理、pre 阻断不执行/不播报、post 失败不改结果、`hook_audit` 不含原文、`agent_loop` 两个输入分支都接线。
 
 同时 `tests/test_unknown_tool_selfcorrect.py` 钉住「唯一汇合点 + 两条分支入口」的源码形状。
 
@@ -315,7 +328,7 @@ Profile 的 `hooks:` 块随现有四层合并自然生效；注册表路径由 `
 
 ## 八、风险与已知边界
 
-- **钩子是护栏，不是沙箱**。能改注册表/脚本的人仍可绕过；Hook 进程与网关同用户，仍可读敏感文件。目标是防误操作与留痕，不是防恶意。
+- **钩子是护栏，不是沙箱**。Hook 进程与网关同用户，仍可读敏感文件；目标是防误操作与留痕，不是防恶意。运行用户可写的注册表/脚本会被内核**拒收**（属主 + 权限双重校验），但父目录（`$SHEPHERD_HOME` 本身）仍可能对运行用户可写 —— 那时智能体能做的只是**破坏性替换**（删/换 `hooks/`），下一次 run 会因属主不符而**明确失败**（而不是静默加载攻击者的注册表）。要消除这类 DoS，把 `hooks/` 部署到运行用户完全不可写的位置。
 - **热路径延迟**。前置守卫必须设置短超时；任何网络调用都应移到观测层或 outbound。
 - **文本层的解释器边界**。Hook 无法覆盖 `python3 -c`、`ssh`、`docker`、stdin/heredoc 等解释器逃逸；这些必须由工具策略与权限层处理。
 - **审计不是唯一来源**。工具审计（`tool_audit`）仍然保留；Hook 审计只回答「Hook 做了什么」。

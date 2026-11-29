@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -30,7 +31,9 @@ import pytest
 import yaml
 
 from shepherd.core.hooks import (
+    ADMIN_UID_ENV,
     ALLOWED_EVENTS,
+    DEFAULT_ADMIN_UID,
     HookConfigError,
     HookDecision,
     HookPlan,
@@ -40,6 +43,7 @@ from shepherd.core.hooks import (
     load_hook_registry,
     parse_hook_decision,
     resolve_hook_plan,
+    trusted_admin_uid,
 )
 from shepherd.core.loop import _execute_tool_with_hooks, agent_loop
 from shepherd.security.audit import AuditLogger
@@ -57,7 +61,14 @@ def hooks_home(tmp_path, monkeypatch):
     """把实例目录整体摘到临时目录（注册表 = $SHEPHERD_HOME/hooks/…）。"""
     home = tmp_path / "shepherd-home"
     (home / "hooks" / "bin").mkdir(parents=True)
+    # 部署要求 0755（umask 0002 的系统上 mkdir 会给出 0775）—— 测试同样按部署形态落盘
+    for directory in (home, home / "hooks", home / "hooks" / "bin"):
+        directory.chmod(0o755)
     monkeypatch.setenv("SHEPHERD_HOME", str(home))
+    # 属主校验（生产默认 root）：测试文件由当前用户创建，所以把「受信任管理员」
+    # 显式设为当前 uid —— 这样正常路径可跑，而「非受信任属主」用例只要显式传
+    # trusted_uid=0 即可模拟。
+    monkeypatch.setenv("SHEPHERD_HOOKS_ADMIN_UID", str(os.geteuid()))
     monkeypatch.delenv("SHEPHERD_WORKSPACE", raising=False)
     return home
 
@@ -75,6 +86,8 @@ def _registry(path: Path, hooks: dict, version: int = 1) -> Path:
         yaml.safe_dump({"version": version, "hooks": hooks}, sort_keys=False),
         encoding="utf-8",
     )
+    # 部署形态：注册表 0644（umask 0002 会写出 0664，那是 group-writable = 拒收）
+    path.chmod(0o644)
     return path
 
 
@@ -322,6 +335,154 @@ class TestRegistryValidation:
         )
         with pytest.raises(HookConfigError, match="timeout_ms"):
             load_hook_registry()
+
+
+# ── ②b 部署可信度 · Trusted ownership & write bits ──────────────────
+#
+# 威胁模型：智能体以部署用户身份运行。任何它能改写（属主是它、或 group/world
+# 可写）的注册表 / 脚本 / 目录 ⇒ 下一次 run 就能加载任意命令。生产默认只信任
+# root（uid 0）；非 root 部署用 SHEPHERD_HOOKS_ADMIN_UID 显式声明管理员。
+
+
+class TestTrustedOwnership:
+    def _valid(self, hooks_home) -> str:
+        exe = _script(hooks_home / "hooks" / "bin", "guard", "cat >/dev/null\n")
+        _registry(hooks_home / "hooks" / "registry.yaml", {"guard": _spec(exe)})
+        return exe
+
+    @staticmethod
+    def _pretend_root_owned(monkeypatch, *paths) -> None:
+        """把指定路径伪装成 root 拥有 —— 无需真 root 即可隔离出「某一个面不可信」。"""
+        targets = {os.path.realpath(os.fspath(p)) for p in paths}
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            try:
+                key = os.path.realpath(os.fspath(path))
+            except TypeError:  # pragma: no cover - fd 调用
+                return st
+            if key in targets:
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        0,
+                        st.st_gid,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+            return st
+
+        monkeypatch.setattr(os, "stat", fake_stat)
+
+    # -- 权限位 -------------------------------------------------------
+
+    def test_group_writable_registry_rejected(self, hooks_home):
+        self._valid(hooks_home)
+        (hooks_home / "hooks" / "registry.yaml").chmod(0o664)
+        with pytest.raises(HookConfigError, match="group-writable"):
+            load_hook_registry()
+
+    def test_group_writable_executable_rejected(self, hooks_home):
+        exe = self._valid(hooks_home)
+        Path(exe).chmod(0o775)
+        with pytest.raises(HookConfigError, match="group-writable"):
+            load_hook_registry()
+
+    def test_group_writable_hooks_dir_rejected(self, hooks_home):
+        self._valid(hooks_home)
+        (hooks_home / "hooks").chmod(0o775)
+        try:
+            with pytest.raises(HookConfigError, match="hooks directory is group-writable"):
+                load_hook_registry()
+        finally:
+            (hooks_home / "hooks").chmod(0o755)
+
+    def test_group_writable_bin_dir_rejected(self, hooks_home):
+        self._valid(hooks_home)
+        (hooks_home / "hooks" / "bin").chmod(0o775)
+        try:
+            with pytest.raises(HookConfigError, match="hooks/bin directory is group-writable"):
+                load_hook_registry()
+        finally:
+            (hooks_home / "hooks" / "bin").chmod(0o755)
+
+    # -- 属主 ---------------------------------------------------------
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root 无法模拟「属主不是 root」")
+    def test_agent_owned_registry_rejected_under_root_policy(self, hooks_home):
+        """生产默认 trusted_uid=0 —— ubuntu 拥有的注册表必须被拒。"""
+        self._valid(hooks_home)
+        with pytest.raises(HookConfigError, match="trusted administrator uid"):
+            load_hook_registry(trusted_uid=DEFAULT_ADMIN_UID)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root 无法模拟「属主不是 root」")
+    def test_agent_owned_executable_rejected_under_root_policy(self, hooks_home, monkeypatch):
+        exe = self._valid(hooks_home)
+        assert os.stat(exe).st_uid == os.geteuid() != 0
+        # 目录与注册表都伪造成 root-owned ⇒ 只剩可执行文件不可信
+        self._pretend_root_owned(
+            monkeypatch,
+            hooks_home,
+            hooks_home / "hooks",
+            hooks_home / "hooks" / "bin",
+            hooks_home / "hooks" / "registry.yaml",
+        )
+        with pytest.raises(HookConfigError, match=r"command\[0\] is owned by uid"):
+            load_hook_registry(trusted_uid=DEFAULT_ADMIN_UID)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root 无法模拟「属主不是 root」")
+    def test_agent_owned_hooks_dir_rejected_under_root_policy(self, hooks_home, monkeypatch):
+        """目录属主能删/换里面的文件 ⇒ 目录也必须可信（不只是文件）。"""
+        self._valid(hooks_home)
+        self._pretend_root_owned(monkeypatch, hooks_home / "hooks" / "registry.yaml")
+        with pytest.raises(HookConfigError, match="hooks directory is owned by uid"):
+            load_hook_registry(trusted_uid=DEFAULT_ADMIN_UID)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root 无法模拟「属主不是 root」")
+    def test_agent_owned_bin_dir_rejected_under_root_policy(self, hooks_home, monkeypatch):
+        self._valid(hooks_home)
+        # 注册表与 hooks/ 目录伪造成 root-owned，bin/ 保持当前用户拥有
+        self._pretend_root_owned(
+            monkeypatch, hooks_home / "hooks", hooks_home / "hooks" / "registry.yaml"
+        )
+        with pytest.raises(HookConfigError, match="hooks/bin directory is owned by uid"):
+            load_hook_registry(trusted_uid=DEFAULT_ADMIN_UID)
+
+    def test_explicit_trusted_uid_allows_current_owner(self, hooks_home):
+        """显式信任当前 uid（非 root 部署）⇒ 正常加载。"""
+        self._valid(hooks_home)
+        specs = load_hook_registry(trusted_uid=os.geteuid())
+        assert set(specs) == {"guard"}
+
+    # -- 环境变量 -----------------------------------------------------
+
+    def test_default_trusted_uid_is_root(self, monkeypatch):
+        monkeypatch.delenv(ADMIN_UID_ENV, raising=False)
+        assert trusted_admin_uid() == DEFAULT_ADMIN_UID == 0
+
+    def test_trusted_uid_env_is_read(self, monkeypatch):
+        monkeypatch.setenv(ADMIN_UID_ENV, str(os.geteuid()))
+        assert trusted_admin_uid() == os.geteuid()
+
+    @pytest.mark.parametrize("raw", ["ubuntu", "-1", "1.5", "+0"])
+    def test_bad_trusted_uid_env_rejected(self, monkeypatch, raw):
+        monkeypatch.setenv(ADMIN_UID_ENV, raw)
+        with pytest.raises(HookConfigError, match="non-negative integer uid"):
+            trusted_admin_uid()
+
+    def test_plan_uses_env_trusted_uid(self, hooks_home):
+        """Profile 只选 id；deploy 环境变量决定信任谁（不读 Profile）。"""
+        exe = _script(hooks_home / "hooks" / "bin", "guard", "cat >/dev/null\n")
+        _registry(hooks_home / "hooks" / "registry.yaml", {"guard": _spec(exe)})
+        plan = resolve_hook_plan({"hooks": {"enabled": True, PRE: [{"id": "guard"}]}})
+        assert plan.enabled and [b.spec.id for b in plan.pre] == ["guard"]
 
 
 # ── ③ Profile 选择 · Profile-side surface ───────────────────────────
