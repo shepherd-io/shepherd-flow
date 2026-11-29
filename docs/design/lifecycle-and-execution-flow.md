@@ -144,7 +144,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 
 Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 不能替 Flow 做联调判断，只能要求“联调 Gate 已通过”这一证据。
 
-**实现现状（036 阶段 4 落地）**：第 2 层与 `in_progress -> resolved` 守卫已落地（`flow_gate_results` 只追加结论、`gate_mode=none` 空真放行、`integration_gate_required` / `integration_gate_failed` / `not_integrator` / `rework_target_required` 四个错误码可达）；返工只 `reopen` 目标 Task 并让下游重新阻塞，Issue 仍 `in_progress`。第 3 层（`resolved -> done` 完成确认 / `reopen` 打回）**尚未落地** —— 没有 lifecycle 表族，也就没有迁移引擎；当前 `resolved` 是终点，`done` 只作为历史值存在（读侧认完成）。
+**实现现状（036 阶段 4 + 上线前补口）**：第 2 层与 `in_progress -> resolved` 守卫已落地（`flow_gate_results` 只追加结论、`gate_mode=none` 空真放行、`integration_gate_required` / `integration_gate_failed` / `not_integrator` / `rework_target_required` 四个错误码可达）；返工只 `reopen` 目标 Task 并让下游重新阻塞，Issue 仍 `in_progress`。**第 1 层的两个老入口也已收口**（上线前补口）：工具层 `story_flow(action='complete')` 与命令层 `flow.commands.complete` 都走 `flow.completion.resolve_issue`，守卫通过后写 `resolved`，**不再有任何路径新写 `done`**（调用方仍传 `done` 只当动作名，落点一样是 `resolved`）。第 3 层（`resolved -> done` 完成确认 / `reopen` 打回）**尚未落地** —— 没有 lifecycle 表族，也就没有迁移引擎；当前 `resolved` 是终点，`done` 只作为历史值存在（读侧认完成）。
 
 ---
 

@@ -104,11 +104,15 @@ class TestDbArchiveLifecycle:
         assert story.archived_at
 
     def test_update_story_status_non_archived_clears_time(self, flow_env):
-        """非 archived 状态清除归档时间（reopen 语义）。"""
+        """非 archived 状态清除归档时间（reopen 语义）。
+
+        2026-11：``done`` / ``resolved`` 现在都走完成服务（已归档的 Story 会被
+        ``issue_archived`` 拒绝），这里用回退态 ``open`` 验「清 archived_at」这条老语义。
+        """
         _mk_story(flow_env, status="archived")
-        flow_db.update_story_status("story-lifecycle-0001", "done")
+        flow_db.update_story_status("story-lifecycle-0001", "open")
         story = flow_db.get_story("story-lifecycle-0001")
-        assert story.status == "done"
+        assert story.status == "open"
         assert not story.archived_at
 
     def test_list_stories_archived_filter(self, flow_env):

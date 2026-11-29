@@ -128,7 +128,11 @@ def test_seven_commands_happy_path_and_events(world):
 
     completed = commands.complete(world.cred["agent-b"], story_id=story_id)
     assert completed.ok, completed.to_dict()
-    assert completed.data["status"] == "done"
+    # 036 上线前补口：完成落点是 resolved（执行完成、等待完成确认），不再是 done。
+    assert completed.data["status"] == "resolved"
+    assert completed.data["changed"] is True
+    assert "done" not in completed.data["status"]
+    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "resolved"
 
     archived = commands.archive(world.cred[OWNER], story_id=story_id, reason="验收通过")
     assert archived.ok, archived.to_dict()
@@ -428,10 +432,15 @@ def test_version_conflict(world):
 
 def test_complete_passes_when_gate_disabled(world):
     story_id = world.story("门禁关闭")
-    world.task(story_id)
+    task_id = world.task(story_id)
+    # 执行侧先收口（Task 完成后守卫才放行进 resolved）
+    world.conn.execute("UPDATE flow_tasks SET status = 'resolved' WHERE id = ?", (task_id,))
+    world.conn.commit()
     result = commands.complete(world.cred["agent-b"], story_id=story_id)
     assert result.ok is True
-    assert result.data["gate"]["policy"] == "disabled"
+    # 发布门禁关闭 ⇒ 空真放行；没有声明联调 Gate ⇒ gate_mode=none（不伪造 pass）
+    assert result.data["gate_mode"] == "none"
+    assert result.data["status"] == "resolved"
 
 
 def test_complete_blocked_when_gate_enforced(world):

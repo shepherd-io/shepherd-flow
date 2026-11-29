@@ -1053,7 +1053,9 @@ class StatusReporter(ABC):
                 title = data.get("story_title")
                 if title:
                     return f"✓ {title}"
-                return "✓ completed"
+                # 036 上线前补口：完成落在 resolved（执行完成、等待完成确认），
+                # 不再写成「已完成 done」—— done 只由生命周期完成确认产生。
+                return "✓ resolved"
             if data.get("rejected") is True:
                 return "❌ " + self._clip(str(data.get("reason", "rejected")), 40)
             # 4. story_flow(action="progress"): checkpoint status

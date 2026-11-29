@@ -24,6 +24,7 @@ import json
 import logging
 from typing import Any, Optional
 
+from ..flow import completion as _completion
 from ..flow.db import (
     check_phase_done,
     check_phase_has_progress_logs,
@@ -36,7 +37,6 @@ from ..flow.db import (
     get_task,
     refresh_phase_statuses,
     require_primary_flow,
-    update_story_status,
     update_task_status,
     write_progress_log,
 )
@@ -512,16 +512,20 @@ async def complete_handler(
     1. 所有 Phase 的所有 Task 都 Done
     2. 所有 Task 都有有效的 progress_log 记录
     3. 无未处理 Bug
+    4. 旧发布门禁 + 036 联调验收守卫（``flow.completion.resolve_issue``）
 
-    不通过 → 硬拒绝（hard reject）
-    通过 → Story 状态推进到 Done
+    🚪 **落点是 ``resolved``，不是 ``done``**（036 上线前补口）：执行完成 = ``resolved``
+    （Task 全完成 + 必需联调 Gate 全 `pass`）；``done`` 只由后续生命周期完成确认产生。
+    本处理函数与命令层 ``flow.commands.complete`` **共用同一个完成服务**
+    （``flow.completion.resolve_issue``）—— 这里不再自己调 ``update_story_status``、
+    也不再自己写一套完成判定。
 
     Args:
         story_id: Story ID
         final_summary: 最终总结（可选，≤500 字符）
 
     Returns:
-        JSON: {completed, story_id, status} or {rejected, reason, missing}
+        JSON: {completed, story_id, status: resolved, note} or {rejected|blocked, ...}
     """
     try:
         ensure_schema()
@@ -557,7 +561,9 @@ async def complete_handler(
         }, ensure_ascii=False)
 
     try:
-        update_story_status(story_id, "done")
+        resolved = _completion.resolve_issue(
+            story_id, surface="tools.story_flow.complete"
+        )
     except _GateBlocked as blocked:
         # 🚪 门禁（**阻断态**）：已完成但门禁不通过（missing_evidence / open_bug / …）。
         # 智能体路径**不给覆盖口子** —— 覆盖是人类的动作（飞书 /archive <id> <原因>）。
@@ -574,6 +580,19 @@ async def complete_handler(
             "hint": (
                 "A human can handle this explicitly (archive with a recorded reason). "
                 "AI cannot override the gate."
+            ),
+        }, ensure_ascii=False)
+    except _completion.CompletionError as e:
+        # 完成服务的前置条件不成立（story_not_found / issue_archived / version_conflict）
+        return json.dumps({
+            "completed": False,
+            "blocked": True,
+            "error": e.code,
+            "story_id": story_id,
+            "detail": e.detail,
+            "hint": (
+                "Re-read the issue before completing; an archived issue must be reopened "
+                "first. No AI override."
             ),
         }, ensure_ascii=False)
     except Exception as e:
@@ -603,15 +622,20 @@ async def complete_handler(
         final_summary = final_summary[:497] + "..."
 
     # 完成通知：框架层发送（不依赖 agent 自觉）
-    _notify("completed", story_id, {})
+    _notify("completed", story_id, {"status": resolved.get("status", "")})
 
     return json.dumps({
         "completed": True,
         "story_id": story_id,
         "story_title": story.title,
-        "status": "done",
+        "status": resolved.get("status", _completion.STATUS_RESOLVED),
+        "gate_mode": resolved.get("gate_mode"),
+        "note": resolved.get("note") or _completion.RESOLVED_NOTE,
         "final_summary": final_summary or "(no summary provided)",
-        "message": "✅ Story 完成 · Story completed successfully",
+        "message": (
+            "✅ 执行完成（resolved），等待完成确认 · "
+            "Execution complete (resolved), awaiting completion confirmation"
+        ),
     }, ensure_ascii=False)
 
 

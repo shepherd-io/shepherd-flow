@@ -207,10 +207,11 @@ def test_story_archive_reopen_with_primary_keeps_existing_message(env):
 #: 新增入口（生命周期状态机、Issue 级 assigned 命令…）⇒ 先在这张表登记，
 #: 并同时补守卫或写清「不适用」的理由（docs/design/flow-binding-roles.md §6.3）。
 ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
-    ("flow/db.py", "update_story_status"),      # 守卫：assigned / in_progress
+    ("flow/db.py", "update_story_status"),      # 守卫：assigned / in_progress（完成态转发 completion）
     ("flow/db.py", "_archive_unchecked"),       # 归档专用（私有，唯一公开出口转发）
     ("flow/db.py", "reopen_story_detail"),      # 阶段 3.5：按主 Flow 二分
-    ("flow/commands.py", "complete"),           # 只写 done（终态），不写执行态
+    # 036 上线前补口：完成收口唯一写入者（先过发布门禁 + resolved 守卫）
+    ("flow/completion.py", "_write_resolved"),
     ("tools/issue_flow.py", "advance_handler"), # 守卫：推进前置 require_primary_flow
 }
 

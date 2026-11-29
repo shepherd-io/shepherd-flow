@@ -1,0 +1,347 @@
+"""036 上线前补口：完成收口到 ``resolved``（工具层 + 命令层同一服务）。
+
+覆盖卡片验收项：
+
+1. **两条入口同一服务** —— ``story_flow(action='complete')`` 与 ``flow.commands.complete``
+   都走 ``flow.completion.resolve_issue``；命令层不再自拼 ``UPDATE issues SET status='done'``。
+2. **守卫无法绕过** —— Task 未完成 / 联调 Gate 缺结论 / Gate 最新结论为 ``rework``
+   三种情形，两条入口都拒绝且**一行状态都不写**。
+3. **落点是 resolved** —— Task 全完成 + Gate ``pass`` 时两条入口都写 ``resolved``
+   （不是 ``done``），响应带「等待完成确认」的提示。
+4. **无 Gate 空真放行** —— ``gate_mode='none'``，不伪造 ``pass``。
+5. **历史 done 不改写** —— 老行原样保留，读侧仍当完成态。
+6. **全仓没有新的 done 写入口** —— AST 级扫描 ``src/shepherd`` 里的 SQL 字面量。
+
+机器约束：本文件是**定向**测试 —— 不跑全量、不起 gateway。
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import pathlib
+import re
+import sqlite3
+
+import _flow_foundation_db as fx
+import pytest
+
+from shepherd.flow import commands, completion, gate_results, subjects, templates
+from shepherd.flow import db as flow_db
+from shepherd.tools import issue_flow as story_flow_tool
+
+PRJ = "prj-1"
+OWNER = "human-h1"
+DEV = "agent-a"
+MAINTAINER = "agent-b"
+INTEGRATOR = "agent-m"
+GATE = "integration-acceptance"
+
+SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "shepherd"
+
+_GATED_SKILL = """---
+name: gated-flow
+description: 声明一个联调 Gate 的测试 Flow
+process_contract:
+  generates_flow:
+    version: "1.0"
+  gates:
+    - integration-acceptance
+---
+<!-- PROCESS_STEPS_BEGIN -->
+### Step 1: Phase 1 — build
+- **动作**：build
+<!-- PROCESS_STEPS_END -->
+"""
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
+    skills = tmp_path / "skills"
+    (skills / "gated-flow").mkdir(parents=True)
+    (skills / "gated-flow" / "SKILL.md").write_text(_GATED_SKILL, encoding="utf-8")
+    monkeypatch.setattr(templates, "FLOW_SKILL_DIRS", [str(skills)])
+
+    path = tmp_path / "flow-completion.db"
+    conn = fx.make_db(path)
+    fx.add_project(conn, PRJ)
+    for uid in (DEV, MAINTAINER, INTEGRATOR):
+        fx.add_account(conn, uid, owner_uid=OWNER)
+    fx.add_account(conn, OWNER, kind="human")
+    fx.add_member(conn, DEV, "developer")
+    fx.add_member(conn, MAINTAINER, "maintainer")
+    fx.add_member(conn, INTEGRATOR, "maintainer")
+    fx.add_member(conn, OWNER, "owner")
+    yield Env(conn, str(path))
+    conn.close()
+
+
+class Env:
+    def __init__(self, conn: sqlite3.Connection, path: str) -> None:
+        self.conn = conn
+        self.path = path
+        self.dev = subjects.Credential(DEV, key_label="k-dev")
+        self.maintainer = subjects.Credential(MAINTAINER, key_label="k-mnt")
+        self.integrator = subjects.Credential(INTEGRATOR, key_label="k-int")
+
+    # ── 造数据 ──────────────────────────────────────────
+    def create(self, *, flow: str) -> str:
+        result = commands.create_issue(
+            self.dev,
+            project_id=PRJ,
+            title="issue",
+            content="c",
+            flow=flow,
+            phases=[{"key": "build", "title": "build", "tasks": [{"title": "t1"}]}],
+        )
+        assert result.ok, result.to_dict()
+        issue_id = result.data["issue_id"]
+        flow_db.update_story_status(issue_id, "in_progress")
+        # 所有权：create_issue 把 owner 记成创建者；测试里把 owner 清空 ⇒
+        # 本体（当前身份）可调度（``may_dispatch``：所有者未登记 ⇒ 放行本体）
+        self.conn.execute("UPDATE issues SET owner = '' WHERE id = ?", (issue_id,))
+        self.conn.commit()
+        return issue_id
+
+    def task_id(self, issue_id: str) -> str:
+        row = self.conn.execute(
+            "SELECT id FROM flow_tasks WHERE issue_id = ? ORDER BY id LIMIT 1", (issue_id,)
+        ).fetchone()
+        assert row is not None
+        return str(row["id"])
+
+    def set_task(self, task_id: str, status: str) -> None:
+        self.conn.execute("UPDATE flow_tasks SET status = ? WHERE id = ?", (status, task_id))
+        self.conn.commit()
+
+    def binding_id(self, issue_id: str) -> int:
+        row = self.conn.execute(
+            "SELECT id FROM issue_flow_bindings WHERE issue_id = ? ORDER BY id DESC LIMIT 1",
+            (issue_id,),
+        ).fetchone()
+        assert row is not None
+        return int(row["id"])
+
+    def decide(self, issue_id: str, *, decision: str, targets: list[str] | None = None):
+        return commands.record_gate_decision(
+            self.integrator,
+            issue_id=issue_id,
+            binding_id=self.binding_id(issue_id),
+            gate_key=GATE,
+            decision=decision,
+            reason="联调",
+            rework_targets=targets or [],
+        )
+
+    def status(self, issue_id: str) -> str:
+        row = self.conn.execute(
+            "SELECT status FROM issues WHERE id = ?", (issue_id,)
+        ).fetchone()
+        assert row is not None
+        return str(row["status"])
+
+    # ── 两条完成入口 ─────────────────────────────────────
+    def complete(self, entry: str, issue_id: str):
+        if entry == "command":
+            return commands.complete(self.maintainer, story_id=issue_id)
+        raw = asyncio.run(story_flow_tool.complete_handler(issue_id, "done"))
+        return json.loads(raw)
+
+
+ENTRIES = ("command", "tool")
+
+
+def _ready(env: Env, *, flow: str = "gated-flow") -> str:
+    """Task 已收口（resolved）的 Issue —— 守卫只剩 Gate 条件。"""
+    issue_id = env.create(flow=flow)
+    env.set_task(env.task_id(issue_id), "resolved")
+    return issue_id
+
+
+def _assert_rejected(env: Env, result, code: str) -> None:
+    if isinstance(result, dict):
+        assert result.get("completed") is not True, result
+        assert result.get("error") == code or result.get("code") == code, result
+    else:
+        assert result.ok is False, result.to_dict()
+        assert result.code == code, result.to_dict()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 一、三条拒绝：两条入口都拒绝，且一行状态都不写
+# ══════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_rejects_when_task_not_resolved(env: Env, entry: str):
+    issue_id = env.create(flow="gated-flow")  # Task 仍是 open
+    result = env.complete(entry, issue_id)
+    assert getattr(result, "ok", None) is not True
+    assert env.status(issue_id) == "in_progress"
+
+    if isinstance(result, dict):
+        # 工具层自己的 L3 硬拦截（阶段/任务未完成）也在这条路上 —— 同样一行不写
+        assert result.get("completed") is not True, result
+    else:
+        assert result.ok is False
+        assert result.code in (
+            gate_results.CODE_TASKS_NOT_RESOLVED,
+            commands.CODE_GATE_BLOCKED,
+        )
+    assert "resolved" != env.status(issue_id)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_rejects_when_integration_gate_has_no_decision(env: Env, entry: str):
+    issue_id = _ready(env)
+    result = env.complete(entry, issue_id)
+    _assert_rejected(env, result, gate_results.CODE_INTEGRATION_GATE_REQUIRED)
+    assert env.status(issue_id) == "in_progress"
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_rejects_when_latest_gate_decision_is_rework(env: Env, entry: str):
+    issue_id = _ready(env)
+    task = env.task_id(issue_id)
+    decided = env.decide(issue_id, decision="rework", targets=[task])
+    assert decided.ok, decided.to_dict()
+    env.set_task(task, "resolved")  # 返工后重新收口，Issue 仍 in_progress
+
+    result = env.complete(entry, issue_id)
+    _assert_rejected(env, result, gate_results.CODE_INTEGRATION_GATE_FAILED)
+    assert env.status(issue_id) == "in_progress"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 二、通过：两条入口都落到 resolved（不是 done）
+# ══════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_both_entries_resolve_when_tasks_and_gate_pass(env: Env, entry: str):
+    issue_id = _ready(env)
+    decided = env.decide(issue_id, decision="pass")
+    assert decided.ok, decided.to_dict()
+
+    result = env.complete(entry, issue_id)
+
+    assert env.status(issue_id) == "resolved"
+    if entry == "command":
+        assert result.ok is True, result.to_dict()
+        assert result.data["status"] == "resolved"
+        assert result.data["gate_mode"] == "required"
+        assert "done" != result.data["status"]
+        assert "等待完成确认" in result.data["note"]
+    else:
+        assert result["completed"] is True, result
+        assert result["status"] == "resolved"
+        assert result["gate_mode"] == "required"
+        assert "等待完成确认" in result["note"]
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_flow_without_gates_resolves_vacuously(env: Env, entry: str):
+    issue_id = _ready(env, flow="coding-flow")  # 模板没声明 gates
+    result = env.complete(entry, issue_id)
+
+    assert env.status(issue_id) == "resolved"
+    if entry == "command":
+        assert result.ok is True, result.to_dict()
+        assert result.data["gate_mode"] == "none"
+        assert result.data["gates"] == []
+    else:
+        assert result["completed"] is True, result
+        assert result["gate_mode"] == "none"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 三、幂等 / 历史兼容 / 归档挡住
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_second_completion_is_idempotent(env: Env):
+    issue_id = _ready(env, flow="coding-flow")
+    first = completion.resolve_issue(issue_id)
+    assert first["status"] == "resolved" and first["changed"] is True
+    revision = first["revision"]
+
+    second = completion.resolve_issue(issue_id)
+    assert second["status"] == "resolved" and second["changed"] is False
+    assert second["revision"] == revision, "幂等不得再推 revision"
+
+
+def test_legacy_done_row_is_not_rewritten(env: Env):
+    issue_id = env.create(flow="gated-flow")
+    env.conn.execute("UPDATE issues SET status = 'done' WHERE id = ?", (issue_id,))
+    env.conn.commit()
+
+    result = completion.resolve_issue(issue_id)
+    assert result["changed"] is False
+    assert result["status"] == "done"
+    assert result.get("legacy_done") is True
+    assert env.status(issue_id) == "done", "历史 done 原样保留"
+
+
+def test_archived_issue_cannot_be_completed(env: Env):
+    issue_id = env.create(flow="gated-flow")
+    env.conn.execute("UPDATE issues SET status = 'archived' WHERE id = ?", (issue_id,))
+    env.conn.commit()
+
+    with pytest.raises(flow_db.ResolutionBlocked) as caught:
+        flow_db.update_story_status(issue_id, "done")
+    assert caught.value.code == completion.CODE_ISSUE_ARCHIVED
+    assert env.status(issue_id) == "archived"
+
+
+def test_update_story_status_done_lands_resolved(env: Env):
+    """老动作名 ``done`` 只当名字：落点仍是 resolved（不再有第二套 done 写入）。"""
+    issue_id = _ready(env, flow="coding-flow")
+    flow_db.update_story_status(issue_id, "done")
+    assert env.status(issue_id) == "resolved"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 四、全仓断言：没有新的「写 Issue done」路径
+# ══════════════════════════════════════════════════════════════════════
+
+_DONE_WRITE = re.compile(r"UPDATE\s+issues\b.*?\bstatus\s*=\s*'done'", re.I | re.S)
+
+
+def _sql_literals(path: pathlib.Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+
+
+def test_no_new_path_writes_issue_status_done():
+    """除历史数据迁移 / 只读兼容外，``src/shepherd`` 里没有 ``UPDATE issues … 'done'``。"""
+    hits: list[str] = []
+    for path in SRC.rglob("*.py"):
+        if "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(SRC).as_posix()
+        if rel.startswith("migrations/"):
+            continue  # 迁移文件是历史契约，不改写
+        for sql in _sql_literals(path):
+            # 只认**语句**（以 SQL 关键字开头），文档字符串里的举例不算
+            if not sql.strip().upper().startswith(("UPDATE ", "INSERT ", "DELETE ")):
+                continue
+            if _DONE_WRITE.search(sql):
+                hits.append(f"{rel}: {sql.strip()[:80]}")
+    assert hits == [], hits
+
+
+def test_completion_service_is_the_only_resolved_writer():
+    """工具层 / 命令层都不自己写状态：它们只调 ``resolve_issue``。"""
+    tools_src = (SRC / "tools" / "issue_flow.py").read_text(encoding="utf-8")
+    commands_src = (SRC / "flow" / "commands.py").read_text(encoding="utf-8")
+    assert "resolve_issue(" in tools_src
+    assert "update_story_status(story_id, \"done\")" not in tools_src
+    assert "resolve_issue(" in commands_src
+    assert "UPDATE issues SET status = 'done'" not in commands_src
+    assert "UPDATE issues SET status = 'resolved'" not in commands_src

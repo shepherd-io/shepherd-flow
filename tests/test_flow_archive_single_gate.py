@@ -67,10 +67,13 @@ def test_gate_observe_is_gone_everywhere() -> None:
 
 
 def test_archive_gate_is_asked_only_from_the_single_entry() -> None:
-    """终态判定只允许出现在 ``flow/db.py`` 的**写入方**里（不许挂回调用点）。
+    """终态判定只允许出现在**写入方**里（不许挂回调用点）。
 
-    2026-11 补丁：``_require_archive_gate`` 泛化为 ``_require_story_gate``（带 ``action``），
-    因为 ``update_story_status(id,'done')`` 曾经也是一条不受 ``gate_policy`` 约束的终态写入路。
+    2026-11 补丁：``_require_archive_gate`` 泛化为 ``_require_story_gate``（带 ``action``）。
+    036 上线前补口：完成（``done`` / ``resolved``）的判定与写入一起搬到
+    ``flow/completion.py::resolve_issue`` —— ``update_story_status`` 只转发，
+    不再自己问门禁；于是「问门禁」的两个写入方是 ``db.archive_story``（归档）
+    与 ``completion.resolve_issue``（完成）。
     """
     hits: list[str] = []
     for path in _sources():
@@ -82,16 +85,21 @@ def test_archive_gate_is_asked_only_from_the_single_entry() -> None:
 
     text = (SRC / "flow" / "db.py").read_text(encoding="utf-8")
     assert text.count("def _require_story_gate(") == 1
-    # 判定点必须被**两个终态写入方**自己调用（而不是又挂回调用点）：
-    #   archive_story       → ACTION_ARCHIVE
-    #   update_story_status → ACTION_COMPLETE（archived 则转发给 archive_story）
-    for writer, action in (
-        ("archive_story", "ACTION_ARCHIVE"),
-        ("update_story_status", "ACTION_COMPLETE"),
-    ):
-        body = _function_source(text, writer)
-        assert "_require_story_gate(" in body, f"{writer} 是终态写入方，必须自己问门禁"
-        assert action in body, f"{writer} 问门禁时用错了 action（应为 {action}）"
+    # 归档判定：唯一公开归档入口自己问（ACTION_ARCHIVE）
+    body = _function_source(text, "archive_story")
+    assert "_require_story_gate(" in body, "archive_story 是归档写入方，必须自己问门禁"
+    assert "ACTION_ARCHIVE" in body, "archive_story 问门禁时用错了 action"
+
+    # 完成判定：唯一完成写入者自己问（ACTION_COMPLETE）。工具层与命令层都不许自己判。
+    completion_text = (SRC / "flow" / "completion.py").read_text(encoding="utf-8")
+    assert "release_gate(" in completion_text, "完成服务必须自己问发布门禁"
+    assert "ACTION_COMPLETE" in completion_text, "完成服务问门禁时用错了 action"
+    assert "require_resolution_ready(" in completion_text, "完成服务必须过 resolved 守卫"
+    # 转发方（update_story_status）不再自己写判定
+    body = _function_source(text, "update_story_status")
+    assert "_require_story_gate(" not in body
+    assert "require_resolution_ready(" not in body
+    assert "resolve_issue(" in body, "update_story_status 必须转发到完成服务"
 
 
 @pytest.mark.parametrize("relpath, surface", SURFACES)
@@ -160,14 +168,15 @@ def test_update_story_status_archived_forwards_to_archive_story(db, monkeypatch)
 
 
 def test_update_story_status_done_asks_complete_gate(db, monkeypatch):
-    """``update_story_status(id,'done')`` 现在也受 ``gate_policy`` 约束（问的是 complete）。"""
+    """``update_story_status(id,'done')`` 仍受 ``gate_policy`` 约束（问的是 complete），
+    但落点是 ``resolved``（036 上线前补口：done 只当老动作名）。"""
     calls = _spy_release(monkeypatch)
     _story(db, story_id="story-done")
     flow_db.update_story_status("story-done", "done")
     assert calls == [("story-done", "complete")]
     assert db.execute(
         "SELECT status FROM issues WHERE id='story-done'"
-    ).fetchone()[0] == "done"
+    ).fetchone()[0] == "resolved"
 
 
 def test_auto_archive_path_asks_once_and_archives_when_closed(db, monkeypatch):

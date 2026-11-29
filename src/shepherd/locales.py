@@ -285,6 +285,11 @@ _ZH_WHITELIST = {
     # `chat` 是**消息类型**名（模型照着 `flute_type` 枚举原样理解）。这几个是
     # **协议字面量**（工具参数取值），不是可翻译的词 ⇒ 名字级豁免。
     "feishu", "origin", "chat",
+    # 工作项状态原值（036 上线前补口）：`issues.status` 走**原值透传**
+    # （docs/design/api-and-state-integrity.md §12），`resolved` / `done` 是库/契约
+    # 里的**状态字面量**，不是可翻译的词。完成通知必须点名真实落点（resolved）
+    # 并说明它与 done 的区别，否则用户会以为「已完成 done」。
+    "resolved", "done",
 }
 
 # ── 协议常量占位符（**窄豁免**）· Protocol-constant placeholders ──────────────

@@ -2875,9 +2875,12 @@ def update_story_status(story_id: str, status: str) -> None:
       门禁、token 兑现、人类覆盖留痕、锚点收尾都在那里），本函数只做转发，不再自己写
       ``UPDATE issues SET status='archived'``。曾经这里绕过门禁，全靠 ``024`` 的
       触发器兜底；那是「最后一道」，不该当「第一道」用。
-    - ``status='done'`` ⇒ 先问一次门禁（:func:`_require_story_gate`，``ACTION_COMPLETE``），
-      不通过抛 :class:`shepherd.flow.gate.GateBlocked` 且**一行状态都不写**。曾经
-      ``update_story_status(id, 'done')`` 完全不受 ``gate_policy`` 约束。
+    - ``status='done'`` / ``'resolved'`` ⇒ 交给 :func:`flow.completion.resolve_issue`
+      （**完成收口唯一写入者**）：先问旧发布门禁（``ACTION_COMPLETE``），再过
+      ``require_resolution_ready``（Task 全完成 + 必需联调 Gate 全 ``pass``），
+      通过才写 **``resolved``** —— ``done`` 本阶段**没有任何新写入**（历史行原样保留）。
+      调用方仍传 ``done`` 只是沿用老动作名，落点一样是 ``resolved``。
+      不通过抛 :class:`ResolutionBlocked` / :class:`gate.GateBlocked` 且**一行状态都不写**。
     - 其余状态 = 回退语义（清 ``archived_at``），不推进终态，不过门禁。
 
     未开闸的项目行为与改动前完全一致（关闭态门禁第一时间放行、零开销）。
@@ -2893,27 +2896,26 @@ def update_story_status(story_id: str, status: str) -> None:
 
     conn = _connect()
     try:
-        if norm == "done":
-            # Story 不存在 ⇒ 保持老的「静默无事发生」（不为一颗幽灵 Story 签 token）
-            if conn.execute(
-                "SELECT 1 FROM issues WHERE id = ?", (sid,)
-            ).fetchone() is None:
-                return
-            from shepherd.flow import gate as _gate
-
-            _require_story_gate(
-                sid, _gate.ACTION_COMPLETE, conn=conn, surface="db.update_story_status"
-            )
-        if norm == "resolved":
-            # 🚦 036 阶段 4 · 进 resolved 的守卫：所有 Task 执行完成 + 所有必需联调
-            #    Gate 为 pass。**没有 Gate 的 Flow 空真放行**，但读模型保留
-            #    「该 Flow 无 Gate」标记（不伪造 pass）。
+        if norm in ("done", "resolved"):
+            # 🚪 完成收口（036 上线前补口）：``done`` / ``resolved`` **同一服务、同一落点**。
+            #    ``done`` 只作为老调用方的动作名保留 —— 实际写 ``resolved``，不再有
+            #    第二条 ``done`` 写入路（见 :mod:`shepherd.flow.completion`）。
+            from shepherd.flow import completion as _completion
             from shepherd.flow import gate_results as _gate_results
 
             try:
-                _gate_results.require_resolution_ready(conn, sid)
+                _completion.resolve_issue(
+                    sid, conn=conn, surface="db.update_story_status"
+                )
+            except _completion.CompletionError as exc:
+                if exc.code == _completion.CODE_STORY_NOT_FOUND:
+                    # 保持老的「静默无事发生」（不为一颗幽灵 Story 写任何东西）
+                    return
+                raise ResolutionBlocked(exc.code, str(exc), **exc.detail) from exc
             except _gate_results.GateDecisionError as exc:
                 raise ResolutionBlocked(exc.code, str(exc), **exc.detail) from exc
+            conn.commit()
+            return
         if norm in ("assigned", "in_progress"):
             # 🚧 启动守卫（036 · 阶段 2）：没有 active 主 Flow 的 Issue 不得进入
             # 「已分配 / 进行中」。裸 Issue（含 108 条 unbound）照样可读、可对话，

@@ -481,9 +481,10 @@ LIFECYCLE_CASES = [
     (
         "story.completed",
         lambda lm: dict(story_id="story-abc12345"),
-        {"关键事实": "终态", "影响": "焦点保持", "撤销入口": "归档"},
-        {"关键事实": "terminal status done", "影响": "Focus kept",
-         "撤销入口": "archive"},
+        # 036 上线前补口：完成落在 resolved（执行完成、等待完成确认），不再宣称 done
+        {"关键事实": "执行完成，等待完成确认", "影响": "焦点保持", "撤销入口": "归档"},
+        {"关键事实": "execution complete, awaiting completion confirmation",
+         "影响": "Focus kept", "撤销入口": "archive"},
     ),
     (
         "commands.story_bound",

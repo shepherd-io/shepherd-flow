@@ -639,6 +639,8 @@ paths:
       description: |
         一个结论一行，**历史不可覆盖**：同一 `(binding_id, gate_key)` 以最新一行为有效
         结论。`pass` 只表示联调通过，**不写 Issue `done`** —— 最终完成确认是生命周期的事。
+        完成收口（命令层 `complete` / 工具层 `story_flow(action='complete')`）统一走
+        `flow.completion.resolve_issue`，守卫通过后落 **`resolved`**（不再是 `done`）。
 
         - 权限按 Integrator：`issue:gate_decide` = 维护者及以上；角色不足 ⇒ 403
           `not_integrator`（与 `forbidden_role` 分开：前者是「你不够格当 Integrator」）。
@@ -1011,7 +1013,13 @@ components:
           description: 兼容别名，恒等于 issue_id；新客户端只用 issue_id
         project_id: {type: string}
         title: {type: string}
-        status: {type: string, description: 原值透传}
+        status:
+          type: string
+          description: >-
+            原值透传。`open` / `in_progress` / `resolved` / `archived` 为当前写入取值；
+            `done` 是历史值（读侧仍当完成态，不再有新写入）。**执行完成收口在 `resolved`**
+            （Task 全完成 + 必需联调 Gate 全 `pass`）；`resolved -> done` 属生命周期完成
+            确认，尚未落地。
         revision: {type: integer}
         story_owner: {type: string, description: 派发权归属，与项目 owner 角色无关}
         assignee: {type: string}

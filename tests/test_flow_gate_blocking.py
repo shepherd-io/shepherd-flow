@@ -457,10 +457,12 @@ class TestUpdateStoryStatusRespectsTheGate:
         ).fetchone()[0]
 
     def test_gated_project_passes_when_clean(self, env):
-        """已开闸且没有 blocker ⇒ 照常推进（token 由门禁签发、触发器兑现）。
+        """已开闸且没有 blocker ⇒ 照常推进（token 由门禁签发、应用层兑现）。
 
         ``issues.project_id`` 一并写上，让 024 的 ``trg_story_complete_gate`` 真的
         进入判定 —— 只写绑定表时触发器不触发，「token 有没有兑现」这条就验不到。
+        036 上线前补口后完成落点是 ``resolved``（不再写 ``done``）；写 ``resolved``
+        不触发那只只认 ``NEW.status='done'`` 的触发器，所以改由完成服务自己兑现 token。
         """
         project = _project(env)
         _story(env, "s-status-ok", project=project)
@@ -482,8 +484,9 @@ class TestUpdateStoryStatusRespectsTheGate:
 
         env.db.update_story_status("s-status-ok", "done")
 
-        assert _status(env, "s-status-ok") == "done"
-        # 触发器消费了那只 token ⇒ 没有未消费的残留
+        # 036 上线前补口：done 只当老动作名，落点是 resolved
+        assert _status(env, "s-status-ok") == "resolved"
+        # 完成服务兑现了那只 token ⇒ 没有未消费的残留
         assert env.conn.execute(
             "SELECT COUNT(*) FROM gate_tokens WHERE issue_id='s-status-ok'"
             " AND consumed_at_ms IS NULL"

@@ -8,8 +8,10 @@
 本模块**只描述**库里真实存在的取值，不发明新状态：
 
 - ``issues.status`` / ``flow_phases.status`` / ``flow_tasks.status``：
-  建表默认 ``open``，代码只会写 ``open`` / ``in_progress`` / ``done``（Story 另有
-  ``archived``），见 ``flow/db.py`` 与 ``flow/commands.py`` 的 ``SET status = …``。
+  建表默认 ``open``，代码只会写 ``open`` / ``in_progress`` / ``resolved``（036 起执行
+  完成的落点是 ``resolved``）/ ``done``（仅历史值，读侧仍当完成）/ ``archived``
+  （Story 专有），见 ``flow/db.py``、``flow/completion.py`` 与 ``flow/commands.py``
+  的 ``SET status = …``。
 - 领取 / Run / 交付 / 验收的取值来自迁移 ``023_state_integrity.sql`` 的 CHECK 约束 ——
   约束就是字典的**真源**，这里只是把它翻成人话。
 """
@@ -35,7 +37,14 @@ RESOURCES: dict[str, dict[str, Any]] = {
         "values": {
             "open": _value("可开工（尚未有人接手）"),
             "in_progress": _value("进行中"),
-            "done": _value("已完成，待归档", note="done ≠ archived：done 后仍可补充会话与复盘"),
+            "resolved": _value(
+                "执行完成，等待完成确认",
+                note="resolved ≠ done：done 由后续完成确认产生；resolved ≠ archived",
+            ),
+            "done": _value(
+                "已完成（历史值，只读保留）",
+                note="done ≠ archived：done 后仍可补充会话与复盘",
+            ),
             "archived": _value("已归档（终态，只读语义）", terminal=True),
         },
     },
@@ -51,8 +60,11 @@ RESOURCES: dict[str, dict[str, Any]] = {
         "source": "flow_tasks.status",
         "values": {
             "open": _value("待领取"),
+            "assigned": _value("已分配（有主，尚未开工）"),
             "in_progress": _value("已领取并执行中"),
-            "done": _value("已完成", terminal=True),
+            "resolved": _value("执行完成（正名；036 起的新落点）"),
+            "done": _value("已完成（历史值，只读保留）"),
+            "legacy_done": _value("已完成（历史 done 的迁移保留名）"),
         },
     },
     "claim": {

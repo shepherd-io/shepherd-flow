@@ -61,10 +61,12 @@ Project（项目）
 
 ### 工作项状态（默认生命周期种子）
 
-> 实现现状（036 阶段 4 落地后）：Issue 的 `open` / `in_progress` / `resolved` 走
+> 实现现状（036 阶段 4 + 上线前补口）：Issue 的 `open` / `in_progress` / `resolved` 走
 > `db.update_story_status`（`in_progress -> resolved` 带守卫：Task 全完成 + 必需联调 Gate 全 pass）；
-> 但老的 `complete` 命令**仍直写 `done`**，不经任何完成确认 —— `resolved -> done` 的迁移引擎
-> 尚未落地（没有 lifecycle 表族，见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md) §3.5 / §七）。
+> 老的 `complete`（工具层 `story_flow(action='complete')` 与命令层 `flow.commands.complete`）
+> 已统一收口到 `flow.completion.resolve_issue`，落点同样是 `resolved`，**不再有新写入 `done` 的路径**；
+> `resolved -> done` 的完成确认引擎尚未落地（没有 lifecycle 表族，见
+> [生命周期与执行 Flow](lifecycle-and-execution-flow.md) §3.5 / §七）。
 > 历史 `archived` 原值保留，未被静默算成 `done`。
 > Task 为四态 `open` / `assigned` / `in_progress` / `resolved`，历史 `done` 迁移为
 > `legacy_done`（历史保留名，不是第五态，仍读作完成）。

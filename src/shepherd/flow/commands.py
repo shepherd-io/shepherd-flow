@@ -65,7 +65,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 from shepherd.flow import _sqlite_guard as guard
-from shepherd.flow import authz, events, gate, idempotency, subjects
+from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
+from shepherd.flow import completion as flow_completion
 from shepherd.flow import db as flow_db
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
@@ -85,6 +86,8 @@ CODE_VERSION_CONFLICT = "version_conflict"
 CODE_SELF_ACCEPTANCE_DENIED = "self_acceptance_denied"
 CODE_OWNER_UNKNOWN = "owner_unknown"
 CODE_GATE_BLOCKED = "gate_blocked"
+#: 036 上线前补口 · 完成收口：已归档的 Issue 不能直接完成（先 reopen）
+CODE_ISSUE_ARCHIVED = "issue_archived"
 CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
 #: 被顶替交付（设计 §8「不可变交付 / 结论不可覆盖」）：这张交付已被同一任务的
 #: **新版本交付**取代。与 ``acceptance_closed`` 同一 409 但**不是**同一件事 ——
@@ -194,6 +197,7 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_SELF_ACCEPTANCE_DENIED: 403,
     CODE_OWNER_UNKNOWN: 403,
     CODE_GATE_BLOCKED: 409,
+    CODE_ISSUE_ARCHIVED: 409,
     CODE_ACCEPTANCE_CLOSED: 409,
     CODE_DELIVERY_SUPERSEDED: 409,
     CODE_DELIVERY_FROZEN: 409,
@@ -3617,7 +3621,7 @@ def record_gate_decision(
                     rework_targets=targets,
                     now_ms=now,
                 )
-            except flow_gate_results.GateDecisionError as exc:
+            except gate_results.GateDecisionError as exc:
                 return _fail(exc.code, str(exc), **exc.detail)
 
             rework: dict[str, Any] = {}
@@ -3796,11 +3800,15 @@ def complete(
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """把 Story 判为 ``done``（``task:update_status`` = maintainer）。
+    """把 Story 收口到 ``resolved``（``task:update_status`` = maintainer）。
 
-    完成判定只问门禁**一次**（:func:`gate.release_gate`）：``gate_policy`` 空表 ⇒
-    关闭态第一时间放行（装 ≠ 启用）；一旦某项目 ``enforce=1``，blockers 原样返回
-    （``gate_blocked``），不做「遇到第一个就停」。
+    🚪 **旧 ``complete`` 不再写 ``done``**（036 上线前补口）：落点是 ``resolved``，
+    并且必须过 ``flow.completion.resolve_issue`` 的两道守卫 —— 旧发布门禁
+    （:func:`gate.release_gate`，``gate_policy`` 空表 ⇒ 关闭态第一时间放行）+
+    ``require_resolution_ready``（Task 全完成 + 必需联调 Gate 全 ``pass``）。
+    两条入口（本命令 / 工具层 ``story_flow(action='complete')``）**共用这一个服务**，
+    命令层不再自己拼 SQL、也不再自己写一套完成判定。
+    ``done`` 只由后续生命周期完成确认产生（本阶段未落地）。
     """
     story_s = str(story_id or "").strip()
     if not story_s:
@@ -3835,33 +3843,51 @@ def complete(
                     f"revision {expected} != {current}",
                     current_revision=current,
                 )
-            if str(story["status"] or "").strip().lower() == "done":
+            if str(story["status"] or "").strip().lower() in ("resolved", "done"):
+                status_now = str(story["status"] or "").strip().lower()
                 result = CommandResult(
                     True,
                     "",
                     200,
-                    {"story_id": story_s, "status": "done", "revision": current, "changed": False},
+                    {
+                        "story_id": story_s,
+                        "status": status_now,
+                        "revision": current,
+                        "changed": False,
+                        "note": (
+                            flow_completion.RESOLVED_NOTE
+                            if status_now == flow_completion.STATUS_RESOLVED
+                            else ""
+                        ),
+                    },
                     revision=current,
                 )
                 _idem_finish(conn, credential, key, result)
                 return result
 
-            gate_result = gate.release_gate(story_s, gate.ACTION_COMPLETE, conn=conn)
-            if not gate_result.ok:
+            # 🚪 完成收口（036 上线前补口）：守卫 + 唯一写入 ``resolved`` 都在
+            #    ``flow.completion`` 里 —— 与工具层同一服务，命令层不写 SQL。
+            try:
+                resolved = flow_completion.resolve_issue(
+                    story_s,
+                    conn=conn,
+                    expected_revision=current,
+                    surface="flow.commands.complete",
+                )
+            except gate.GateBlocked as blocked:
+                gate_result = blocked.result
                 return _fail(
                     CODE_GATE_BLOCKED,
                     "完成被门禁拦下",
                     blockers=[blocker.to_dict() for blocker in gate_result.blockers],
                     blocker_codes=list(gate_result.codes),
                 )
+            except gate_results.GateDecisionError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
+            except flow_completion.CompletionError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
 
-            updated = conn.execute(
-                "UPDATE issues SET status = 'done', revision = revision + 1, "
-                "updated_at = datetime('now', 'localtime') WHERE id = ? AND revision = ?",
-                (story_s, current),
-            )
-            if int(updated.rowcount or 0) == 0:
-                return _fail(CODE_VERSION_CONFLICT, "Story 在判定后被改动", current_revision=current)
+            new_revision = int(resolved.get("revision") or current + 1)
             _emit(
                 conn,
                 "story.completed",
@@ -3870,8 +3896,12 @@ def complete(
                 subject=subject,
                 project_id=project,
                 before_rev=current,
-                after_rev=current + 1,
-                payload={"gate": gate_result.snapshot},
+                after_rev=new_revision,
+                payload={
+                    "status": flow_completion.STATUS_RESOLVED,
+                    "gate_mode": resolved.get("gate_mode"),
+                    "gates": resolved.get("gates", []),
+                },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 now_ms=now,
@@ -3882,12 +3912,14 @@ def complete(
                 200,
                 {
                     "story_id": story_s,
-                    "status": "done",
-                    "revision": current + 1,
+                    "status": flow_completion.STATUS_RESOLVED,
+                    "revision": new_revision,
                     "changed": True,
-                    "gate": gate_result.snapshot,
+                    "gate_mode": resolved.get("gate_mode"),
+                    "gates": resolved.get("gates", []),
+                    "note": flow_completion.RESOLVED_NOTE,
                 },
-                revision=current + 1,
+                revision=new_revision,
             )
             _idem_finish(conn, credential, key, result)
             return result

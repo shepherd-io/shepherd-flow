@@ -347,10 +347,25 @@ def _build_story_context(story_id: str) -> str | None:
         f" ／ {'尚无任何进展记录' if _zero_progress else '已有进展记录'}\n"
     )
 
-    # ── done 焦点：状态标注 + 引导（焦点保持，可复盘/补充或归档开新）──
+    # ── resolved 焦点：执行完成、等待完成确认（036 上线前补口）──
+    # 「执行完成」不等于「done」：resolved 是 Flow 的收口，done 要等生命周期完成确认。
+    if story.status == "resolved":
+        return (
+            f"【📋 当前需求单 — 执行完成 (resolved) · 等待完成确认】\n"
+            f"story_id: {story_id}\n"
+            f"状态: {story.status}\n"
+            f"{_origin_line}\n"
+            f"## 可执行操作\n"
+            f"- 补充/复盘/微调：直接对话即可（焦点保持，上下文完整）\n"
+            f"- 开始新任务：先 story_archive(story_id='{story_id}') 归档当前 Story"
+            f"（解绑焦点），再 story(action='create') 创建新 Story 并 story(action='bind')\n"
+            f"- 回顾详情: story(action='view', story_id='{story_id}') 或 /continue {story_id}\n"
+        )
+
+    # ── done 焦点（历史值）：状态标注 + 引导（焦点保持，可复盘/补充或归档开新）──
     if story.status == "done":
         return (
-            f"【📋 当前需求单 — 已完成 (done)】\n"
+            f"【📋 当前需求单 — 已完成 (done · 历史值)】\n"
             f"story_id: {story_id}\n"
             f"状态: {story.status}\n"
             f"{_origin_line}\n"
@@ -1813,9 +1828,10 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
             # 绑定悬空（Story 被删）→ 视为无绑定，自动创建新 Story
             _unbind_session_story(chat_id, user_id)
             return _create()
-        if story.status == "done":
-            # 焦点已完成 + 新 Flow 命中：唯一命中 → 确认信号（不自动建/不复用）；
-            # 多命中 → 同样不自动建（done 焦点不可覆盖），选择 prompt 引导反问
+        if story.status in ("resolved", "done"):
+            # 焦点已执行完成（resolved = 等待完成确认 / done = 历史完成）+ 新 Flow 命中：
+            # 唯一命中 → 确认信号（不自动建/不复用）；多命中 → 同样不自动建
+            # （完成态焦点不可覆盖），选择 prompt 引导反问
             if multi_hit:
                 return "", False, False
             return "", True, False
@@ -1894,7 +1910,8 @@ def _build_story_confirm_prompt(current_story_id: str, new_flow: str) -> str:
         story_label = current_story_id
     return (
         "【⚠️ 当前 Story 已完成 — 请先确认用户意图】\n"
-        f"当前焦点 Story `{story_label}` 已处于 done 状态，新消息唯一命中了新 Flow。\n"
+        f"当前焦点 Story `{story_label}` 已处于「已完成」状态"
+        "（resolved = 执行完成、等待完成确认；done = 历史完成），新消息唯一命中了新 Flow。\n"
         "你不能直接创建新 Story，也不能复用已完成的故事。\n"
         "请向用户反问：\n"
         "「当前 Story 已完成。你是要：\n"

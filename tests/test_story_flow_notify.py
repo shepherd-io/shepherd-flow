@@ -213,11 +213,13 @@ class TestCompleteNotify:
         data = json.loads(result)
 
         assert data["completed"] is True
-        assert data["status"] == "done"
+        # 036 上线前补口：执行完成落 resolved（done 由后续完成确认产生）
+        assert data["status"] == "resolved"
+        assert "等待完成确认" in data["note"]
         assert notify_collector == [{
             "story_id": "story-notify-0001",
             "kind": "completed",
-            "data": {},
+            "data": {"status": "resolved"},
         }]
 
     def test_complete_hard_reject_no_notify(self, flow_env, notify_collector):
@@ -268,7 +270,9 @@ class TestNotifyLocales:
         all_done = lm.t("story.advance_all_done", story_id="s1")
         assert "所有阶段已完成" in all_done
         done = lm.t("story.completed", story_id="s1")
-        assert "已完成" in done and "s1" in done
+        assert "执行完成" in done and "s1" in done
+        assert "等待完成确认" in done
+        assert "done" in done  # 明确区分 resolved ≠ done
 
     def test_en_story_advance_keys_render(self):
         lm = LocaleManager("en")

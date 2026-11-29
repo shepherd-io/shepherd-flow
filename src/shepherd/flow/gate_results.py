@@ -54,6 +54,8 @@ GATE_MODE_REQUIRED = "required"  # 至少一个联调 Gate 必须 pass
 
 CODE_NOT_INTEGRATOR = "not_integrator"
 CODE_REWORK_TARGET_REQUIRED = "rework_target_required"
+#: 进 ``resolved`` 守卫：还有 Task 没到完成态（去盯执行，不是去验收）
+CODE_TASKS_NOT_RESOLVED = "tasks_not_resolved"
 CODE_INTEGRATION_GATE_REQUIRED = "integration_gate_required"
 CODE_INTEGRATION_GATE_FAILED = "integration_gate_failed"
 CODE_GATE_BINDING_NOT_FOUND = "flow_binding_not_found"
@@ -406,7 +408,7 @@ def require_resolution_ready(conn: sqlite3.Connection, issue_id: str) -> dict[st
     pending = pending_tasks(conn, issue_id)
     if pending:
         raise GateDecisionError(
-            "tasks_not_resolved",
+            CODE_TASKS_NOT_RESOLVED,
             f"{len(pending)} 个 Task 还没完成",
             issue_id=str(issue_id),
             pending_tasks=pending,
