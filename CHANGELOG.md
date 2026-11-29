@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Open-source repository infrastructure: LICENSE (MIT), CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, GitHub issue/PR templates, CI workflows (tests / locales check / lint).
 - Bilingual README (`README.md` + `README.zh-CN.md`).
+- **Conditional tool `write_doc`** — Markdown-only writer sandboxed to a fixed doc root
+  (`SHEPHERD_DOC_ROOT`, required; no built-in deployment path). Registered
+  only when `capabilities.allowed_tools` names it, so other profiles' tool surface is
+  unchanged. Refuses `..`, out-of-root absolute paths, symlinks, non-`.md` suffixes,
+  directory targets, empty content and >2 MiB payloads; writes atomically
+  (temp file + `os.replace`).
 
 ## [0.1.0] - 2026-07-01
 

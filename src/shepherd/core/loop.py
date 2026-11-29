@@ -195,6 +195,26 @@ def build_registry() -> ToolRegistry:
 _ALLOWLIST_UNRESTRICTED = None  # 语义哨兵：``None`` = 不限制
 
 
+# ── 条件工具 · Conditional tools ────────────────────────────────────────────
+# 有些工具**不是**「所有 Profile 的基座能力」，而是「某个职责的专属通道」：
+# ``write_doc`` 只能写固定文档根目录（且只写 .md），属于策划类职责的落盘能力；
+# 把它装进基座注册表会让**所有** Profile 的工具面凭空多一个写盘入口 ——
+# 那正是白名单要治的病。⇒ 只在 ``capabilities.allowed_tools`` **显式点名**时才
+# 装进注册表，再执行 ``restrict_to``：没点名的 Profile 连它的名字都不会出现。
+#
+# 🔴 为什么「懒 import」而不是模块级 import：声明表是**进程级全局**，模块级
+#    import 会把它登记进去，于是「声明存在但基座注册表里没有」在每个进程都成立
+#    （见 ``tool_policy.declare(conditional=True)`` 与守卫判据 ④）。
+#    懒 import 让「声明」与「注册」在同一个动作里发生 —— 一个进程要么两者都有，
+#    要么两者都没有，现场不存在半截状态。
+def _register_conditional_tools(registry: ToolRegistry, names: list[str]) -> None:
+    """按白名单点名装上条件工具 · Register conditional tools named by the allowlist."""
+    if "write_doc" in names:
+        from ..tools.write_doc import write_doc as _write_doc
+
+        registry.register(_write_doc)
+
+
 def resolve_allowed_tools(config: dict[str, Any]) -> list[str] | None:
     """解析 Profile 的工具白名单 · Resolve ``capabilities.allowed_tools``.
 
@@ -266,6 +286,11 @@ def _apply_allowed_tools(
     names = resolve_allowed_tools(config)
     if names is None:
         return registry
+
+    # ── 条件工具先上桌 · Conditional tools first ─────────────────────────────
+    # 位置在算 ``known`` 之前：否则「白名单点了 write_doc」会被当成陌生名字剔除
+    # （warning + 不生效），而它其实是**被点名的专属通道**。
+    _register_conditional_tools(registry, names)
 
     known = {str(t.get("name")) for t in registry.tool_defs()}
     unknown = [n for n in names if n not in known]

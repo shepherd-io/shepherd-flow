@@ -187,6 +187,7 @@ def declare(
     action_param: str = "action",
     sub_actions: Mapping[str, Mapping[str, Any]] | None = None,
     hint: str = "",
+    conditional: bool = False,
 ) -> dict[str, Any]:
     """造一份**逐动作策略声明**，并登记（工具模块导入时调用）· Declare + register.
 
@@ -203,6 +204,10 @@ def declare(
             ⚠️ 二级动作不是洁癖：``owner.view``（读）与 ``owner.transfer``（写）风险不同，
             只按外层 ``owner`` 判 ⇒ ``transfer`` 会被**静默放行** —— 正是本模块要治的病。
         hint: 拒绝文案的归因（如 ``"write-to-disk"``）；比一个笼统的类名更能让模型改道。
+        conditional: **条件工具** —— 只在 Profile 的 ``capabilities.allowed_tools``
+            显式点名时才装进注册表（``core/loop.py::_apply_allowed_tools``）。
+            🔴 它的声明可能在进程里存在、而基座注册表里没有它 —— 那是**设计**，
+            不是漂移，故防漂移守卫对这类工具的「声明存在但未注册」不作违规判定。
 
     Returns:
         写进工具定义的那个声明 dict。
@@ -222,6 +227,9 @@ def declare(
         "actions": {},
         "sub_actions": {},
     }
+    if conditional:
+        # 条件工具标记（见 validate() 判据 ④）：按 Profile 授予，缺席基座注册表是设计。
+        decl["conditional"] = True
 
     if sole is not None:
         if actions:
@@ -863,7 +871,8 @@ def validate(tool_defs: Iterable[Mapping[str, Any]]) -> list[str]:
       ① 工具**没有声明**策略 ⇒ 违规（它的调用会被 fail-closed 拒掉，且没人知道为什么）
       ② 声明里的动作**不是真动作**（schema 的 enum 里没有）⇒ 违规
       ③ schema 里的动作**没有声明** ⇒ 违规（新增动作必须当批声明 —— 这就是「同增同减」）
-      ④ 声明里的工具**根本没注册** ⇒ 违规
+      ④ 声明里的工具**根本没注册** ⇒ 违规（例外：``conditional=True`` 的**条件工具**
+         —— 见 :func:`declare`，它们按 Profile 白名单授予，缺席基座注册表是设计）
       ⑤ 二级动作的 ``default`` 与 schema 的 ``default`` 不一致 ⇒ 违规
          （**同源**：判据与实现各写一份默认值，差一个字符就是「静默判错动作」）
 
@@ -907,9 +916,17 @@ def validate(tool_defs: Iterable[Mapping[str, Any]]) -> list[str]:
                     f"{name}.{outer}: 二级动作默认值 {want!r} 与 schema 的 {have!r} 不一致"
                     "（判据必须与实现同源）"
                 )
-    for name in sorted(declarations()):
-        if name not in seen:
-            problems.append(f"{name}: 声明存在，但注册表里没有这个工具")
+    decls = declarations()
+    for name in sorted(decls):
+        if name in seen:
+            continue
+        if (decls.get(name) or {}).get("conditional"):
+            # ④ 的例外：**条件工具**（``declare(conditional=True)``）只在 Profile 白名单
+            # 点名时才注册（``core/loop.py::_apply_allowed_tools``）⇒ 它的声明先于注册
+            # 出现在进程里是**设计**。这里静默跳过不算放水：它的调用与否由装配决定，
+            # 「忘了注册」表现为「该 Profile 没有这个工具」，而不是一条被放行的漂移。
+            continue
+        problems.append(f"{name}: 声明存在，但注册表里没有这个工具")
     return problems
 
 

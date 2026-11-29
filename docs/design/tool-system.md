@@ -51,7 +51,7 @@
 
 | 分组 | 工具 |
 |---|---|
-| **文件与检索** | `read_file`、`write_file`、`patch`、`search_files`、`syntax_check` |
+| **文件与检索** | `read_file`、`write_file`、`patch`、`search_files`、`syntax_check`、`write_doc`（条件工具，见下） |
 | **执行** | `terminal` |
 | **网络** | `web_search` |
 | **通信与协作** | `send_message`、`list_flute_agents`、`write_signal` |
@@ -60,6 +60,25 @@
 | **数据与观测** | `db_query`、`gen_inventory` |
 
 **新增工具时**：先确定它属于哪个工具集（决定谁能用），再声明风险等级（决定是否需审批）。
+
+### 3.2.1 条件工具（按 Profile 授予）· Conditional tools
+
+有的工具是**某个职责的专属通道**，而不是所有 Profile 的基座能力。`write_doc` 即其一：
+它只能把 Markdown 写进**固定文档根目录**（`SHEPHERD_DOC_ROOT`，必须显式配置，不内置部署路径），只接受 `.md` / `.markdown`，越界 / `..` /
+symlink / 非 md / 目标为目录 / 空内容 / 超 2 MiB **一律拒绝**，写入走「同目录临时
+文件 + `os.replace`」原子落地。
+
+装配规则（`core/loop.py::_apply_allowed_tools`）：**只有** `capabilities.allowed_tools`
+显式点名 `write_doc` 时，才懒 import 并注册进 registry，再执行 `restrict_to`。
+
+- 未点名的 Profile（含所有旧 Profile）工具面**逐字不变**（基座仍 27 个，看不见 `write_doc`）
+- 声明用 `tool_policy.declare(..., conditional=True)` 标注；防漂移守卫对「声明存在但
+  基座注册表里没有」不作违规判定 —— 那是设计，不是漂移
+- 它**不**替代 `write_file`：作用域是「固定根 + 单格式」，不是通用写盘
+
+A conditional tool is granted per profile: it is registered only when
+`capabilities.allowed_tools` names it, so profiles that don't ask for it keep an
+unchanged tool surface.
 
 ### 3.3 安全等级
 
