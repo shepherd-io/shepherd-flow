@@ -272,7 +272,7 @@ class TestWriteBack:
         task = flow_db.get_task(info["task_id"])
         assert task.story_id == binding.story_id
         assert task.phase_id == info["phase_id"]
-        assert task.status == "done"
+        assert task.status == "resolved"  # 写回即执行完成（036 阶段 4）
         logs = flow_db.recent_progress_logs(binding.story_id)
         assert logs and "本轮结论 A" in logs[-1]["summary"]
 

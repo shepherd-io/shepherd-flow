@@ -304,7 +304,7 @@ class TestWriteBackTriggerKind:
         assert set(by_round) == {"tag-scheduled", "tag-manual"}          # 轮次标识
         assert by_round["tag-scheduled"]["trigger_kind"] == "scheduled"  # 触发方式
         assert by_round["tag-manual"]["trigger_kind"] == "manual"
-        assert by_round["tag-scheduled"]["status"] == "done"             # 结果
+        assert by_round["tag-scheduled"]["status"] == "resolved"         # 结果（执行完成）
         assert by_round["tag-manual"]["status"] == "in_progress"         # 失败也算一轮
         assert "第三步超时" in by_round["tag-manual"]["blockers"]
         assert by_round["tag-manual"]["recorded_at"]                     # 落库时刻

@@ -103,6 +103,13 @@ CODE_IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
 #: 逼调用方先 ``stop-confirm`` 或等窗口过去。不是「任务仍被领取」的那一档
 #: （``already_claimed`` 只判未过期的 active 租约），所以单独立码。
 CODE_TAKEOVER_UNCONFIRMED = "takeover_unconfirmed"
+#: 036 阶段 4 · 联调 Gate（码取自 ``flow.gate_results``，命令层不另起名字）
+CODE_NOT_INTEGRATOR = "not_integrator"
+CODE_REWORK_TARGET_REQUIRED = "rework_target_required"
+CODE_INTEGRATION_GATE_REQUIRED = "integration_gate_required"
+CODE_INTEGRATION_GATE_FAILED = "integration_gate_failed"
+CODE_FLOW_GATE_INVALID = "flow_gate_invalid"
+CODE_FLOW_BINDING_NOT_FOUND = "flow_binding_not_found"
 CODE_INTERNAL_ERROR = "internal_error"
 
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
@@ -115,6 +122,7 @@ _IDEM_PATH = {
     "submit_delivery": "flow.commands.submit_delivery",
     "create_acceptance": "flow.commands.create_acceptance",
     "record_verdict": "flow.commands.record_verdict",
+    "record_gate_decision": "flow.commands.record_gate_decision",
     "accept": "flow.commands.accept",
     "complete": "flow.commands.complete",
     "archive": "flow.commands.archive",
@@ -146,6 +154,7 @@ _REQUIRED_TABLES = {
         "acceptance_tasks",
         "domain_events",
     ),
+    "record_gate_decision": ("project_members", "flow_gate_results", "domain_events"),
     "accept": ("project_members", "delivery_manifests", "acceptance_tasks", "domain_events"),
     "complete": ("project_members", "domain_events"),
     "archive": ("project_members", "domain_events"),
@@ -192,6 +201,13 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_IDEMPOTENCY_MISMATCH: 409,
     CODE_IDEMPOTENCY_IN_PROGRESS: 409,
     CODE_TAKEOVER_UNCONFIRMED: 409,
+    # 036 阶段 4 · 联调 Gate
+    CODE_NOT_INTEGRATOR: 403,
+    CODE_REWORK_TARGET_REQUIRED: 400,
+    CODE_INTEGRATION_GATE_REQUIRED: 409,
+    CODE_INTEGRATION_GATE_FAILED: 409,
+    CODE_FLOW_GATE_INVALID: 400,
+    CODE_FLOW_BINDING_NOT_FOUND: 404,
     # 036 绑定主次模型（码取自 ``flow.db.ERR_*``，命令层不另起名字）
     flow_db.ERR_PRIMARY_FLOW_REQUIRED: 409,
     flow_db.ERR_PRIMARY_FLOW_CONFLICT: 409,
@@ -2659,7 +2675,7 @@ def submit_delivery(
                     status="awaiting_acceptance",
                     delivery_id=str(pending["delivery_id"]),
                 )
-            if str(task["status"] or "") == "done":
+            if str(task["status"] or "") in flow_db.phase_graph.TASK_COMPLETE_STATES:
                 return _fail(
                     CODE_DELIVERY_FROZEN,
                     "任务已验收完成，不能再替换交付；如需继续改，请开新任务",
@@ -3211,7 +3227,9 @@ def _decide_acceptance(
             idempotency_key=idempotency_key,
         )
         conn.execute(
-            "UPDATE flow_tasks SET status = 'done', verified_delivery_id = ?, "
+            # 036 阶段 4：交付验收通过 = **执行完成**（``resolved``），不是最终完成。
+            #   最终完成确认（``resolved -> done``）属生命周期，不在本命令里。
+            "UPDATE flow_tasks SET status = 'resolved', verified_delivery_id = ?, "
             "completed_at = datetime('now', 'localtime'), revision = revision + 1 "
             "WHERE id = ?",
             (delivery_s, task_s),
@@ -3259,7 +3277,7 @@ def _decide_acceptance(
             "verdict": verdict,
             "state": "done",
             "criteria_version": criteria_version,
-            "task_status": "done"
+            "task_status": "resolved"
             if verdict == "pass"
             else str((task["status"] if task is not None else "") or ""),
             "verified_delivery_id": delivery_s if verdict == "pass" else "",
@@ -3484,6 +3502,181 @@ def record_verdict(
             )
             _idem_finish(conn, credential, key, decided)
             return decided
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def record_gate_decision(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    binding_id: int,
+    gate_key: str,
+    decision: str,
+    gate_kind: str = "",
+    phase_id: str = "",
+    reason: str = "",
+    evidence: dict[str, Any] | None = None,
+    rework_targets: list[str] | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """落一条**联调 Gate** 结论（``POST .../gates/{gateKey}/decisions``）。
+
+    三条判据（与 ``flow.gate_results`` 同一口径，不在这里另写一套）：
+
+    1. **Integrator 才能判** —— ``issue:gate_decide`` = maintainer（Flow 角色上的
+       Integrator，不是完成确认人）。角色不足 ⇒ 403 ``not_integrator``。
+       非 Integrator 的拒绝单独立码：客户端要能区分「你不够格」与「你路径写错了」。
+    2. **``rework`` 必须带返工目标** —— 否则 400 ``rework_target_required``；
+       目标不存在 ⇒ 400 ``invalid_argument``（走阶段图同一条判定）。
+    3. **只追加** —— 历史不可覆盖；返工时只重开目标 Task、让下游重新阻塞，
+       **Issue 仍是 ``in_progress``**（不改生命周期）。
+
+    ``pass`` 只表示联调通过，**不写 Issue ``done``**：最终完成确认是生命周期的事。
+    """
+    issue_s = str(issue_id or "").strip()
+    key_s = str(gate_key or "").strip()
+    decision_s = str(decision or "").strip().lower()
+    if not issue_s:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填")
+    if not key_s:
+        return _fail(CODE_INVALID_ARGUMENT, "gate_key 必填")
+    if decision_s not in ("pass", "rework"):
+        return _fail(CODE_INVALID_ARGUMENT, "decision 必须是 pass/rework")
+    targets = [str(item).strip() for item in (rework_targets or []) if str(item).strip()]
+    if decision_s == "rework" and not targets:
+        return _fail(
+            CODE_REWORK_TARGET_REQUIRED,
+            "rework 必须带返工目标（任务或阶段 id）",
+            gate_key=key_s,
+        )
+    try:
+        binding_pk = int(binding_id)
+    except (TypeError, ValueError):
+        return _fail(CODE_INVALID_ARGUMENT, f"binding_id 必须是整数：{binding_id!r}")
+
+    from shepherd.flow import gate_results as flow_gate_results
+
+    now = _now(now_ms)
+    evidence_d = dict(evidence or {})
+    body = {
+        "issue_id": issue_s,
+        "binding_id": binding_pk,
+        "gate_key": key_s,
+        "decision": decision_s,
+        "reason": reason,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "record_gate_decision")
+            if broken is not None:
+                return broken
+            story = _read_story(conn, issue_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={issue_s}")
+            project = subjects.project_of_story(conn, issue_s)
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="issue:gate_decide"
+            )
+            if not subject.verified:
+                if subject.code == subjects.CODE_FORBIDDEN_ROLE:
+                    # 角色不足 = 不是 Integrator（不是「路径写错了」）：单独立码。
+                    return _fail(
+                        CODE_NOT_INTEGRATOR,
+                        "只有 Integrator（维护者及以上）可以落联调 Gate 结论",
+                        requested_action="issue:gate_decide",
+                        required_role="maintainer",
+                        failed_level=subject.failed_level,
+                        project_id=project,
+                    )
+                return _from_subject(subject)
+
+            key, early = _idem_begin(
+                conn, credential, "record_gate_decision", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            try:
+                binding = flow_gate_results.get_binding(conn, issue_s, binding_pk)
+                item = flow_gate_results.record_decision(
+                    conn,
+                    issue_id=issue_s,
+                    binding_id=binding_pk,
+                    gate_key=key_s,
+                    decision=decision_s,
+                    decided_by=subject.uid,
+                    gate_kind=gate_kind or flow_gate_results.GATE_KIND_INTEGRATION,
+                    phase_id=phase_id,
+                    reason=reason,
+                    evidence=evidence_d,
+                    rework_targets=targets,
+                    now_ms=now,
+                )
+            except flow_gate_results.GateDecisionError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
+
+            rework: dict[str, Any] = {}
+            if item["decision"] == flow_gate_results.DECISION_REWORK:
+                try:
+                    rework = flow_db.phase_graph.apply_rework(
+                        conn,
+                        issue_s,
+                        item["rework_targets"],
+                        source_phase_id=item["phase_id"],
+                        now_ms=now,
+                    )
+                except flow_db.phase_graph.FlowPhaseGraphError as exc:
+                    return _fail(CODE_INVALID_ARGUMENT, str(exc), code_detail=exc.code, **exc.detail)
+
+            _emit(
+                conn,
+                "flow_gate.decided",
+                "issue",
+                issue_s,
+                subject=subject,
+                project_id=project,
+                payload={
+                    "gate_result_id": item["gate_result_id"],
+                    "binding_id": binding_pk,
+                    "binding_flow": binding["flow"],
+                    "gate_key": key_s,
+                    "gate_kind": item["gate_kind"],
+                    "decision": item["decision"],
+                    "rework_targets": item["rework_targets"],
+                    "reopened_tasks": list(rework.get("reopened_tasks") or []),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            current = _revision_of(story)
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "gate_result_id": item["gate_result_id"],
+                    "issue_id": issue_s,
+                    "binding_id": binding_pk,
+                    "gate_key": key_s,
+                    "gate_kind": item["gate_kind"],
+                    "decision": item["decision"],
+                    "decided_by": item["decided_by"],
+                    "rework_targets": item["rework_targets"],
+                    "reopened_tasks": list(rework.get("reopened_tasks") or []),
+                    "rework_edges": list(rework.get("rework_edges") or []),
+                    "issue_status": str(story["status"] or ""),
+                    "revision": current,
+                },
+                revision=current,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
@@ -4050,6 +4243,7 @@ __all__ = [
     "dispatch",
     "http_status_for",
     "reassign",
+    "record_gate_decision",
     "record_verdict",
     "release_claim",
     "revoke_claims",

@@ -41,12 +41,14 @@ EDGE_KINDS: tuple[str, ...] = (EDGE_DEPENDS_ON, EDGE_REWORK, EDGE_HANDOFF)
 UNLOCK_EDGE_KINDS: tuple[str, ...] = (EDGE_DEPENDS_ON,)
 
 #: Task 视为「已完成」的状态集。
-#: ⚠️ 阶段 4 把任务扩成四态（``resolved`` 取代 ``done``）时**只改这一处**，
-#:    阶段推导 / 依赖判定 / 读模型的 blocked 会一起跟上。
-TASK_COMPLETE_STATES: tuple[str, ...] = ("done",)
+#: 🔴 036 阶段 4 起 Task 四态（``open`` / ``assigned`` / ``in_progress`` / ``resolved``）：
+#:    **执行完成的正名是 ``resolved``**。``legacy_done``（迁移后的历史 ``done``）与
+#:    老库里还没迁移的 ``done`` 同样算完成 —— 判定口径只有这一处，阶段推导 / 依赖
+#:    判定 / 读模型的 blocked 都读它。
+TASK_COMPLETE_STATES: tuple[str, ...] = ("resolved", "legacy_done", "done")
 
 #: Task 视为「已动过」的状态集（返工重锁只锁没动过的阶段）。
-_TASK_STARTED_STATES: tuple[str, ...] = ("in_progress", "done")
+_TASK_STARTED_STATES: tuple[str, ...] = ("assigned", "in_progress", "resolved", "legacy_done", "done")
 
 #: 阶段进入审批态 —— 推导必须原样保留（B 类审批的持久态）。
 _PHASE_APPROVAL_STATE = "awaiting_approval"
@@ -413,7 +415,7 @@ def _derived_statuses_sequence(
         tasks = task_statuses(conn, pid)
         if not tasks:
             continue
-        if all(s == "done" for s in tasks):
+        if all(s in TASK_COMPLETE_STATES for s in tasks):
             current[pid] = "done"
             if index + 1 < len(ids):
                 nxt = ids[index + 1]

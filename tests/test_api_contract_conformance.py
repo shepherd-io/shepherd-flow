@@ -59,6 +59,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/tasks/{taskId}/deliveries",
         "POST /v1/deliveries/{deliveryId}/acceptances",
         "POST /v1/acceptances/{acceptanceId}/verdict",
+        # 036 阶段 4 · 联调 Gate 结论（只追加）
+        "POST /v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions",
         "POST /v1/tasks/{taskId}/reassign",
         "POST /v1/tasks/{taskId}/decline",
     }
@@ -136,6 +138,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/acceptances/acc-1/verdict",
         {"verdict": "pass"},
+    ),
+    # 036 阶段 4 · 联调 Gate：issue 不存在 ⇒ 404 story_not_found（不是 501）；
+    # 正面语义（权限 / 返工目标 / 空真放行）由 test_flow_gate_results.py 覆盖
+    "POST /v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions": (
+        "POST",
+        "/v1/issues/issue-1/flow-bindings/1/gates/integration-acceptance/decisions",
+        {"decision": "pass"},
     ),
     # 批次 E：改派（task-1 不存在 ⇒ 404，只证明「不是 501」；继承语义由
     # test_api_ops_write.py 正面覆盖）

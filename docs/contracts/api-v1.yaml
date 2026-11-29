@@ -632,6 +632,74 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions:
+    post:
+      tags: [flow]
+      summary: 落一条联调验收 Gate 结论（只追加）
+      description: |
+        一个结论一行，**历史不可覆盖**：同一 `(binding_id, gate_key)` 以最新一行为有效
+        结论。`pass` 只表示联调通过，**不写 Issue `done`** —— 最终完成确认是生命周期的事。
+
+        - 权限按 Integrator：`issue:gate_decide` = 维护者及以上；角色不足 ⇒ 403
+          `not_integrator`（与 `forbidden_role` 分开：前者是「你不够格当 Integrator」）。
+        - `rework` 必须带返工目标（任务或阶段 id），否则 400 `rework_target_required`。
+        - `rework` 只重开目标 Task、让下游重新阻塞；**Issue 仍是 `in_progress`**
+          （不改生命周期、不写 Issue 终态）。
+        - Flow 没有声明联调 Gate ⇒ `in_progress -> resolved` 空真放行，读模型
+          `gate_mode=none`，不伪造 pass。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: bindingId
+          in: path
+          required: true
+          schema: {type: integer}
+        - name: gateKey
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: {type: string, enum: [pass, rework]}
+                gate_kind: {type: string, enum: [integration_acceptance, review]}
+                phase_id: {type: string, description: 该 Gate 所属阶段（返工边的发起处）}
+                reason: {type: string}
+                evidence: {type: object, additionalProperties: true}
+                rework_targets:
+                  type: array
+                  description: 返工目标（任务或阶段 id）；`rework` 时必填
+                  items: {type: string}
+      responses:
+        "201":
+          description: 已落结论
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/GateDecision"}
+        "400":
+          description: decision 非法 / rework 缺返工目标（rework_target_required）/ 目标不存在
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 非 Integrator（not_integrator）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 或绑定不存在
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/tasks/{taskId}/reassign:
     post:
       tags: [claim]
@@ -894,6 +962,13 @@ components:
             - sub_flow_scope_invalid
             - sub_flow_conflict
             - flow_binding_superseded
+            - tasks_not_resolved
+            - integration_gate_required
+            - integration_gate_failed
+            - not_integrator
+            - rework_target_required
+            - flow_gate_invalid
+            - flow_binding_not_found
             - rate_limited
             - internal_error
         message: {type: string}
@@ -958,6 +1033,29 @@ components:
             调用方**不需要**自己从 `flow_bindings` 历史里猜主次。
         updated_at_ms: {type: integer}
         created_at_ms: {type: integer}
+        gates:
+          $ref: "#/components/schemas/GateSummary"
+        resolution:
+          type: object
+          description: >-
+            `in_progress -> resolved` 的就绪度（派生，不落库）。`ready=true` 当且仅当
+            所有 Task 完成（`resolved` / 历史 `legacy_done`）且所有必需联调 Gate `pass`。
+            `gate_mode='none'` 表示该 Flow 没有声明联调 Gate —— 空真放行，但**不伪造 pass**。
+          properties:
+            ready: {type: boolean}
+            pending_tasks:
+              type: array
+              items: {type: string}
+            gate_mode: {type: string, enum: [none, required]}
+            gates:
+              type: array
+              items: {$ref: "#/components/schemas/GateDecision"}
+            missing_gates:
+              type: array
+              items: {type: string}
+            failed_gates:
+              type: array
+              items: {type: string}
 
     IssueInput:
       type: object
@@ -1127,6 +1225,61 @@ components:
         to_phase_id: {type: string}
         edge_kind: {type: string, enum: [depends_on, rework, handoff]}
         created_at_ms: {type: integer}
+
+    GateDecision:
+      type: object
+      description: >-
+        一条联调 Gate 结论（只追加）。同一 `(binding_id, gate_key)` 以最新一行为有效结论；
+        历史行不可覆盖。`pass` 不等于 Issue `done`。
+      properties:
+        gate_result_id: {type: string}
+        issue_id: {type: string}
+        binding_id: {type: integer}
+        gate_key: {type: string}
+        gate_kind:
+          type: string
+          enum: [integration_acceptance, review]
+          description: 只有 integration_acceptance 参与 `in_progress -> resolved` 守卫
+        phase_id: {type: string}
+        decision:
+          type: [string, "null"]
+          enum: [pass, rework, null]
+          description: >-
+            `null` = 该 Gate 已声明但还没有结论（读模型的 `gates[]` 会这样给）；
+            POST 回执里恒为 `pass` / `rework`。
+        decided_by: {type: string}
+        decided_at_ms: {type: integer}
+        reason: {type: string}
+        evidence: {type: object, additionalProperties: true}
+        rework_targets:
+          type: array
+          description: 返工目标（任务或阶段 id）；pass 时为空
+          items: {type: string}
+        declared:
+          type: boolean
+          description: true = 由 Flow 模板声明（必需 Gate）；false = 只有结论、没有声明
+
+    GateSummary:
+      type: object
+      description: >-
+        该 Issue 的联调 Gate 全景。`gate_mode='none'` = 没有任何联调 Gate（空真放行，
+        **不是**「已通过」）；`missing` / `failed` 是进 `resolved` 守卫的拒绝理由。
+      properties:
+        gate_mode: {type: string, enum: [none, required]}
+        gates:
+          type: array
+          items: {$ref: "#/components/schemas/GateDecision"}
+        missing:
+          type: array
+          description: 声明了但还没有结论的 gate_key
+          items: {type: string}
+        failed:
+          type: array
+          description: 最新结论是 rework 的 gate_key
+          items: {type: string}
+        passed:
+          type: array
+          items: {type: string}
 
     Task:
       type: object

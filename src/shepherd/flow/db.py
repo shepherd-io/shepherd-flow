@@ -329,6 +329,8 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "project_field_defs",
     "task_dependencies",
     "flow_phase_edges",
+    # 036 阶段 4：联调 Gate 结论（只追加；空表 = 该 Issue 还没有结论，不是「没有 Gate」）
+    "flow_gate_results",
     "task_claims",
     "runs",
     "git_identities",
@@ -1039,6 +1041,50 @@ def _ensure_issue_project_truth(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO schema_flags(name) VALUES ('issue_project_truth_v1')")
 
 
+#: Task 四态（036 · 阶段 4）：``open`` / ``assigned`` / ``in_progress`` / ``resolved``。
+#: ``legacy_done`` 是**历史值的保留名**（不是第五态，也不进新写入）：迁移前已 ``done``
+#: 的行原样保留语义（视同完成），但不再有新的 ``done`` 写入。老 ``done`` 仍被读作完成 ——
+#: 迁移未跑过的库（只读打开 / 老副本）不会因此把所有阶段打回未完成。
+TASK_STATES: tuple[str, ...] = ("open", "assigned", "in_progress", "resolved")
+TASK_LEGACY_DONE = "legacy_done"
+
+#: 视为「执行已完成」的 Task 状态集（``resolved`` 为正名，其余为历史兼容）。
+#: ⚠️ 与 ``phase_graph.TASK_COMPLETE_STATES`` 必须同源 —— 阶段推导 / 依赖判定 /
+#:    完成门禁都读那一份；这里只给「写侧 / 读侧比较」用，测试锁住两者一致。
+TASK_COMPLETE_STATUSES: tuple[str, ...] = ("resolved", TASK_LEGACY_DONE, "done")
+
+
+def _migrate_task_four_state(conn: sqlite3.Connection) -> None:
+    """一次性回填 Task 四态（幂等靠 ``schema_flags``，只跑一次）。
+
+    两条**机械**改写，都不猜业务：
+
+    - ``status='done'`` ⇒ ``legacy_done``：历史完成保留原名，不静默算成新态；
+    - ``status='open' AND assignee != ''`` ⇒ ``assigned``：有主未开工 = 已分配。
+
+    ``resolved`` 不由迁移产生 —— 它是「执行完成」的新正名，只由写侧（进度汇报 /
+    交付验收）显式写入。迁移失败不写标记，下次重跑（同 :func:`_migrate_issue_project_truth`）。
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_flags ("
+        " name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))"
+    )
+    done = conn.execute(
+        "SELECT 1 FROM schema_flags WHERE name = 'task_four_state_v1'"
+    ).fetchone()
+    if done is not None:
+        return
+    if _table_columns(conn, "flow_tasks"):
+        conn.execute(
+            f"UPDATE flow_tasks SET status = '{TASK_LEGACY_DONE}' WHERE status = 'done'"
+        )
+        conn.execute(
+            "UPDATE flow_tasks SET status = 'assigned'"
+            " WHERE status = 'open' AND COALESCE(assignee, '') != ''"
+        )
+    conn.execute("INSERT INTO schema_flags(name) VALUES ('task_four_state_v1')")
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 036 · 绑定主次模型：唯一主 Flow + 按作用域挂 Sub Flow
 # ══════════════════════════════════════════════════════════════════════
@@ -1104,6 +1150,19 @@ class FlowBindingError(Exception):
 
     ``code`` = 稳定错误码（:data:`ERR_*`）；``detail`` = 机器可读上下文（冲突时是
     既有绑定的 id / flow / 作用域）—— 调用方**不需要**解析文案。
+    """
+
+    def __init__(self, code: str, message: str = "", **detail: Any):
+        self.code = code
+        self.detail = dict(detail)
+        super().__init__(message or code)
+
+
+class ResolutionBlocked(Exception):
+    """``in_progress -> resolved`` 被守卫拒绝 · Resolution guard rejection.
+
+    ``code`` ∈ ``tasks_not_resolved`` / ``integration_gate_required`` /
+    ``integration_gate_failed``；``detail`` 带待完成 Task / 缺结论或未通过的 Gate。
     """
 
     def __init__(self, code: str, message: str = "", **detail: Any):
@@ -1896,9 +1955,51 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           ON issues(project_id, updated_at, id) WHERE deleted_at_ms IS NULL;
         CREATE INDEX IF NOT EXISTS idx_fs_deleted
           ON issues(deleted_at_ms) WHERE deleted_at_ms IS NOT NULL;
+        -- ═════ 037/038 · 036 阶段 4 · 联调 Gate 结论（**只追加**）═════
+        -- 依据：docs/design/lifecycle-and-execution-flow.md §3.5 / §八
+        --       migrations/038_flow_gate_results.sql（可审阅契约，**改一处要改两处**）
+        --
+        -- 一行 = 一次判定（pass / rework）。历史不可覆盖：同一
+        -- (binding_id, gate_key) 读**最新一行**为有效结论；库层两只触发器
+        -- 拒 UPDATE / DELETE —— 应用层不假设触发器在，触发器也不假设应用层先查过。
+        CREATE TABLE IF NOT EXISTS flow_gate_results (
+          gate_result_id    TEXT PRIMARY KEY,
+          issue_id          TEXT NOT NULL,
+          binding_id        INTEGER NOT NULL,
+          phase_id          TEXT NOT NULL DEFAULT '',
+          gate_key          TEXT NOT NULL,
+          gate_kind         TEXT NOT NULL DEFAULT 'integration_acceptance'
+                            CHECK (gate_kind IN ('integration_acceptance','review')),
+          decision          TEXT NOT NULL CHECK (decision IN ('pass','rework')),
+          decided_by        TEXT NOT NULL DEFAULT '',
+          reason            TEXT NOT NULL DEFAULT '',
+          evidence_json     TEXT NOT NULL DEFAULT '{}',
+          rework_targets_json TEXT NOT NULL DEFAULT '[]',
+          created_at_ms     INTEGER NOT NULL,
+          FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_fgr_lookup
+          ON flow_gate_results(issue_id, binding_id, gate_key, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_fgr_binding
+          ON flow_gate_results(binding_id, gate_key);
+        CREATE TRIGGER IF NOT EXISTS trg_fgr_append_only_update
+        BEFORE UPDATE ON flow_gate_results
+        BEGIN
+          SELECT RAISE(ABORT, 'flow_gate_results is append-only');
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_fgr_append_only_delete
+        BEFORE DELETE ON flow_gate_results
+        BEGIN
+          SELECT RAISE(ABORT, 'flow_gate_results is append-only');
+        END;
         """
     )
     # jscpd:ignore-end
+
+    # 036 阶段 4：Task 四态的一次性数据回填（``done`` → ``legacy_done``、
+    # ``open+assignee`` → ``assigned``）。由 schema_flags 保证只跑一次 ——
+    # ensure_schema 会被每次读调用，无条件 UPDATE 等于让只读路径每次抢写锁。
+    _migrate_task_four_state(conn)
 
     # 投影列**只在刚补上**时回填（同 _ensure_story_creator_column 的理由：
     # ensure_schema 被每次读调用，无条件 UPDATE 等于让只读路径每次抢写锁）。
@@ -2803,6 +2904,16 @@ def update_story_status(story_id: str, status: str) -> None:
             _require_story_gate(
                 sid, _gate.ACTION_COMPLETE, conn=conn, surface="db.update_story_status"
             )
+        if norm == "resolved":
+            # 🚦 036 阶段 4 · 进 resolved 的守卫：所有 Task 执行完成 + 所有必需联调
+            #    Gate 为 pass。**没有 Gate 的 Flow 空真放行**，但读模型保留
+            #    「该 Flow 无 Gate」标记（不伪造 pass）。
+            from shepherd.flow import gate_results as _gate_results
+
+            try:
+                _gate_results.require_resolution_ready(conn, sid)
+            except _gate_results.GateDecisionError as exc:
+                raise ResolutionBlocked(exc.code, str(exc), **exc.detail) from exc
         if norm in ("assigned", "in_progress"):
             # 🚧 启动守卫（036 · 阶段 2）：没有 active 主 Flow 的 Issue 不得进入
             # 「已分配 / 进行中」。裸 Issue（含 108 条 unbound）照样可读、可对话，
@@ -3197,12 +3308,15 @@ def _row_to_phase(row: sqlite3.Row) -> FlowPhase:
 # ── Task CRUD ──
 
 def create_task(phase_id: str, story_id: str, title: str, sequence: int = 1, assignee: str = "") -> FlowTask:
+    """建 Task。**有负责人 ⇒ ``assigned``**（四态：有主未开工 != ``open`` 无主）。"""
     import uuid
     task_id = f"task-{uuid.uuid4().hex[:8]}"
+    status = "assigned" if str(assignee or "").strip() else "open"
     conn = _connect()
     conn.execute(
-        "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, assignee) VALUES (?, ?, ?, ?, ?, ?)",
-        (task_id, phase_id, story_id, title, sequence, assignee),
+        "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, assignee, status)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (task_id, phase_id, story_id, title, sequence, assignee, status),
     )
     conn.commit()
     row = conn.execute("SELECT * FROM flow_tasks WHERE id = ?", (task_id,)).fetchone()
@@ -3220,15 +3334,41 @@ def get_task(task_id: str) -> FlowTask:
 
 
 def update_task_status(task_id: str, status: str) -> None:
+    """更新 Task 状态（036 阶段 4 四态：``open`` / ``assigned`` / ``in_progress`` / ``resolved``）。
+
+    🔴 **不再写 ``done``**：``done`` 是历史值（迁移后叫 ``legacy_done``，只读保留）。
+    「执行完成」的正名是 ``resolved`` —— 它与 Issue 的「最终完成确认」是两次判定，
+    Task 上没有独立验收层。旧调用方传 ``done`` 时**按执行完成**处理（写 ``resolved``），
+    不保留第二套 ``done`` 写入路径。
+
+    ``open`` 清 ``completed_at``（返工 / 撤回）；其余状态不伪造完成时间。
+    """
+    norm = str(status or "").strip().lower()
+    if norm == "done":
+        norm = "resolved"
+    if norm not in TASK_STATES:
+        return
     conn = _connect()
-    if status == "in_progress":
+    if norm == "resolved":
         conn.execute(
-            "UPDATE flow_tasks SET status = 'in_progress' WHERE id = ? AND status = 'open'",
+            "UPDATE flow_tasks SET status = 'resolved',"
+            " completed_at = datetime('now', 'localtime') WHERE id = ?",
             (task_id,),
         )
-    elif status == "done":
+    elif norm == "in_progress":
         conn.execute(
-            "UPDATE flow_tasks SET status = 'done', completed_at = datetime('now', 'localtime') WHERE id = ?",
+            "UPDATE flow_tasks SET status = 'in_progress'"
+            " WHERE id = ? AND status IN ('open', 'assigned')",
+            (task_id,),
+        )
+    elif norm == "assigned":
+        conn.execute(
+            "UPDATE flow_tasks SET status = 'assigned' WHERE id = ? AND status = 'open'",
+            (task_id,),
+        )
+    else:  # open
+        conn.execute(
+            "UPDATE flow_tasks SET status = 'open', completed_at = NULL WHERE id = ?",
             (task_id,),
         )
     conn.commit()
@@ -3255,7 +3395,7 @@ def _row_to_task(row: sqlite3.Row) -> FlowTask:
 # ── Phase validation helpers ──
 
 def check_phase_done(phase_id: str) -> tuple[bool, list[str]]:
-    """Check if all tasks in a phase are done."""
+    """Check if all tasks in a phase are done（完成态含 resolved / legacy_done / done）。"""
     conn = _connect()
     rows = conn.execute(
         "SELECT id, status FROM flow_tasks WHERE phase_id = ?", (phase_id,)
@@ -3263,7 +3403,7 @@ def check_phase_done(phase_id: str) -> tuple[bool, list[str]]:
     conn.close()
     if not rows:
         return False, ["(no tasks in phase)"]
-    missing = [row["id"] for row in rows if row["status"] != "done"]
+    missing = [row["id"] for row in rows if row["status"] not in TASK_COMPLETE_STATUSES]
     return len(missing) == 0, missing
 
 
@@ -3716,6 +3856,101 @@ def _row_to_approval(row: sqlite3.Row) -> StoryApproval:
         created_at=row["created_at"],
         status=row["status"],
     )
+
+
+# ── 036 · 阶段 4：联调 Gate 结论（db 层薄封装；判定逻辑在 gate_results）─────
+#:
+#: 为什么这层存在：``flow/commands.py``（命令服务）与工具层都需要「自备连接 /
+#: 自备事务」的入口，而 ``api`` 读面要的是「复用只读连接」。两边都只需要一层
+#: 转发，不在这里重写任何判定。
+
+def record_gate_decision(
+    issue_id: str,
+    *,
+    binding_id: int,
+    gate_key: str,
+    decision: str,
+    decided_by: str = "",
+    gate_kind: str = "integration_acceptance",
+    phase_id: str = "",
+    reason: str = "",
+    evidence: dict[str, Any] | None = None,
+    rework_targets: list[str] | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """追加一条 Gate 结论（自备连接 / 事务）。``rework`` 同时落地返工。
+
+    Raises:
+        gate_results.GateDecisionError: 参数非法 / 缺返工目标 / 没有结论表。
+        FlowPhaseGraphError: 返工目标不存在。
+    """
+    from . import gate_results
+
+    conn = _connect()
+    try:
+        binding = gate_results.get_binding(conn, issue_id, int(binding_id))
+        item = gate_results.record_decision(
+            conn,
+            issue_id=issue_id,
+            binding_id=int(binding_id),
+            gate_key=gate_key,
+            decision=decision,
+            decided_by=decided_by,
+            gate_kind=gate_kind,
+            phase_id=phase_id,
+            reason=reason,
+            evidence=evidence,
+            rework_targets=rework_targets,
+            now_ms=now_ms,
+        )
+        applicable: dict[str, Any] = {}
+        if item["decision"] == gate_results.DECISION_REWORK:
+            applicable = phase_graph.apply_rework(
+                conn,
+                issue_id,
+                item["rework_targets"],
+                source_phase_id=item["phase_id"],
+                now_ms=item["created_at_ms"],
+            )
+        conn.commit()
+        item["rework"] = applicable
+        item["binding_flow"] = binding["flow"]
+        return item
+    finally:
+        conn.close()
+
+
+def list_gate_decisions(issue_id: str) -> list[dict[str, Any]]:
+    """Issue 的全部 Gate 结论（写入顺序升序，历史不覆盖）。"""
+    from . import gate_results
+
+    conn = _connect()
+    try:
+        return gate_results.list_decisions(conn, issue_id)
+    finally:
+        conn.close()
+
+
+def get_gate_summary(issue_id: str) -> dict[str, Any]:
+    """Gate 全景（声明 + 最新结论 + 缺结论 / 未通过）。读面与守卫同一口径。"""
+    from . import gate_results
+
+    conn = _connect()
+    try:
+        return gate_results.required_gates(conn, issue_id)
+    finally:
+        conn.close()
+
+
+def get_resolution_projection(issue_id: str) -> dict[str, Any]:
+    """``resolved`` 就绪度（读模型用，不抛异常）。"""
+    from . import gate_results
+
+    conn = _connect()
+    try:
+        return gate_results.resolution_projection(conn, issue_id)
+    finally:
+        conn.close()
 
 
 # ── 兼容别名（deprecated，下个大版本删）────────────────────────────────

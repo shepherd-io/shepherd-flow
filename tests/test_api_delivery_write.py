@@ -266,11 +266,11 @@ def test_two_step_acceptance_closes_the_loop(world: World):
     body = decided.payload
     assert body["verdict"] == "pass"
     assert body["state"] == "done"
-    assert body["task_status"] == "done"
+    assert body["task_status"] == "resolved"  # 036 阶段 4：执行完成写 resolved，不写 done
     assert body["verified_delivery_id"] == delivery["delivery_id"]
 
     task_row = _one(world, "SELECT status, verified_delivery_id FROM flow_tasks WHERE id = ?", (TASK,))
-    assert task_row["status"] == "done"
+    assert task_row["status"] == "resolved"
     assert task_row["verified_delivery_id"] == delivery["delivery_id"]
     assert _one(
         world, "SELECT state FROM delivery_manifests WHERE delivery_id = ?", (delivery["delivery_id"],)
@@ -296,7 +296,7 @@ def test_reject_verdict_keeps_the_task_and_clears_verified_delivery(world: World
     rejected = _verdict(world, reviewer, acceptance["acceptance_id"], "reject")
 
     assert rejected.status == 200, rejected.payload
-    assert rejected.payload["task_status"] != "done"
+    assert rejected.payload["task_status"] != "resolved"
     assert rejected.payload["verified_delivery_id"] == ""
     assert _one(
         world, "SELECT state FROM delivery_manifests WHERE delivery_id = ?", (delivery["delivery_id"],)
@@ -423,7 +423,7 @@ def test_second_acceptance_supersedes_the_old_open_row(world: World):
     # 新的那条照样能落结论（取代不是死路）
     decided = _verdict(world, reviewer, second.payload["acceptance_id"], "pass")
     assert decided.status == 200, decided.payload
-    assert _one(world, "SELECT status FROM flow_tasks WHERE id = ?", (TASK,))["status"] == "done"
+    assert _one(world, "SELECT status FROM flow_tasks WHERE id = ?", (TASK,))["status"] == "resolved"
 
 
 # ── ⑤ 结论不可变：409 + 库层触发器真的挡住 ───────────────────────────────
@@ -476,7 +476,7 @@ def test_one_shot_accept_writes_the_same_rows_as_the_two_step_flow(world: World)
     )
 
     assert result.ok, result.to_dict()
-    assert result.data["task_status"] == "done"
+    assert result.data["task_status"] == "resolved"
     rows = _query(world, "SELECT * FROM acceptance_tasks WHERE delivery_id = ?", (delivery["delivery_id"],))
     assert len(rows) == 1
     assert (rows[0]["state"], rows[0]["verdict"]) == ("done", "pass")

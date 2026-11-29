@@ -384,7 +384,7 @@ def test_matrix_04_self_and_twin_acceptance_are_denied(world: World):
     assert created.status == 201, created.payload
     passed = _verdict(world, reviewer, created.payload["acceptance_id"], "pass")
     assert passed.status == 200, passed.payload
-    assert _task_row(world)["status"] == "done"
+    assert _task_row(world)["status"] == "resolved"
     assert _count(world, "SELECT COUNT(*) FROM acceptance_tasks") == 1
 
 
@@ -435,7 +435,7 @@ def test_matrix_05_rejected_v1_and_passed_v2_coexist(world: World):
     assert passed.status == 200, passed.payload
 
     final = _task_row(world)
-    assert final["status"] == "done"
+    assert final["status"] == "resolved"
     assert final["verified_delivery_id"] == delivery_v2["delivery_id"]
 
     # 两版并存：2 交付 + 2 验收，v1 的 verdict 一个字没变
@@ -549,4 +549,4 @@ def test_matrix_06_run_delivery_and_phase_completion_do_not_bypass_acceptance(
         conn.close()
     assert released.ok is True, released.to_dict()
     assert released.blockers == ()
-    assert _task_row(world)["status"] == "done"
+    assert _task_row(world)["status"] == "resolved"

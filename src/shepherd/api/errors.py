@@ -103,6 +103,25 @@ CODE_PRIMARY_FLOW_SCOPE_INVALID = "primary_flow_scope_invalid"
 CODE_SUB_FLOW_SCOPE_INVALID = "sub_flow_scope_invalid"
 CODE_SUB_FLOW_CONFLICT = "sub_flow_conflict"
 CODE_FLOW_BINDING_SUPERSEDED = "flow_binding_superseded"
+#: 036 阶段 4 · 联调验收 Gate（``flow/gate_results.py`` 是码的真源）。
+#: 三个拒绝码分开是为了让客户端的下一步不同：
+#:   * ``tasks_not_resolved``  ⇒ 还有 Task 没做完（去盯执行，不是去验收）
+#:   * ``integration_gate_required`` ⇒ 声明了 Gate 但没结论（去找 Integrator 判）
+#:   * ``integration_gate_failed``   ⇒ 最新结论是 rework（去改，再判）
+#: 合并成一个 ``gate_blocked`` 会让客户端把「去改代码」误当成「去补一个结论」。
+CODE_TASKS_NOT_RESOLVED = "tasks_not_resolved"
+CODE_INTEGRATION_GATE_REQUIRED = "integration_gate_required"
+CODE_INTEGRATION_GATE_FAILED = "integration_gate_failed"
+#: 非 Integrator 落 Gate 结论 ⇒ 403（不是 ``forbidden_role``：那是「角色不足」，
+#: 这是「Flow 上你不是 Integrator」——调用方已是成员，两条信息都不泄露存在性）。
+CODE_NOT_INTEGRATOR = "not_integrator"
+#: ``rework`` 没带返工目标 ⇒ 400（结论会指向「没人改」，落库就是一条假记录）。
+CODE_REWORK_TARGET_REQUIRED = "rework_target_required"
+#: Gate 结论参数非法（decision / gate_kind / 返工目标不存在）⇒ 400。
+CODE_FLOW_GATE_INVALID = "flow_gate_invalid"
+#: Issue 存在、但没有这个绑定（或绑定不属于这张 Issue）⇒ 404。
+#: 与 ``story_not_found`` 分开：前者是「路径里的绑定写错了」，后者是「这张单不存在」。
+CODE_FLOW_BINDING_NOT_FOUND = "flow_binding_not_found"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -146,6 +165,14 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_SUB_FLOW_SCOPE_INVALID,
         CODE_SUB_FLOW_CONFLICT,
         CODE_FLOW_BINDING_SUPERSEDED,
+        # 036 阶段 4 · 联调 Gate
+        CODE_TASKS_NOT_RESOLVED,
+        CODE_INTEGRATION_GATE_REQUIRED,
+        CODE_INTEGRATION_GATE_FAILED,
+        CODE_NOT_INTEGRATOR,
+        CODE_REWORK_TARGET_REQUIRED,
+        CODE_FLOW_GATE_INVALID,
+        CODE_FLOW_BINDING_NOT_FOUND,
     }
 )
 
@@ -211,6 +238,14 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_STORY_NOT_FOUND: "story not found",
     CODE_TASK_NOT_FOUND: "task not found",
     CODE_INTERNAL_ERROR: "internal error",
+    # 036 阶段 4 · 联调 Gate
+    CODE_TASKS_NOT_RESOLVED: "not every task is resolved yet",
+    CODE_INTEGRATION_GATE_REQUIRED: "declared integration gate has no decision yet",
+    CODE_INTEGRATION_GATE_FAILED: "latest integration gate decision is rework",
+    CODE_NOT_INTEGRATOR: "only the flow integrator may decide this gate",
+    CODE_REWORK_TARGET_REQUIRED: "rework requires at least one target task or phase",
+    CODE_FLOW_GATE_INVALID: "gate decision is malformed",
+    CODE_FLOW_BINDING_NOT_FOUND: "flow binding not found for this issue",
     CODE_INVALID_ARGUMENT: "invalid argument",
     CODE_INVALID_CURSOR: "cursor is malformed or belongs to another query",
     CODE_OFFSET_NOT_SUPPORTED: "offset pagination is forbidden; use keyset cursor",
@@ -418,21 +453,28 @@ __all__ = [
     "CODE_DEPENDENCY_UNMET",
     "CODE_FORBIDDEN_PROJECT",
     "CODE_FORBIDDEN_ROLE",
+    "CODE_FLOW_GATE_INVALID",
+    "CODE_FLOW_BINDING_NOT_FOUND",
     "CODE_IDEMPOTENCY_IN_PROGRESS",
     "CODE_IDEMPOTENCY_MISMATCH",
     "CODE_INTERNAL_ERROR",
+    "CODE_INTEGRATION_GATE_FAILED",
+    "CODE_INTEGRATION_GATE_REQUIRED",
     "CODE_INVALID_ARGUMENT",
     "CODE_INVALID_CURSOR",
     "CODE_LEASE_EXPIRED",
     "CODE_NO_ACTIVE_CLAIM",
     "CODE_NOT_IMPLEMENTED",
+    "CODE_NOT_INTEGRATOR",
     "CODE_NOT_TASK_RESPONSIBLE",
     "CODE_OFFSET_NOT_SUPPORTED",
     "CODE_OPERATION_NOT_FOUND",
     "CODE_PROJECT_NOT_FOUND",
+    "CODE_REWORK_TARGET_REQUIRED",
     "CODE_STALE_FENCE",
     "CODE_STORY_NOT_FOUND",
     "CODE_TASK_NOT_FOUND",
+    "CODE_TASKS_NOT_RESOLVED",
     "CODE_TOKEN_EXPIRED",
     "CODE_UNAUTHORIZED",
     "CODE_VERSION_CONFLICT",

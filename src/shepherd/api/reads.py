@@ -25,6 +25,7 @@ from shepherd.api import errors
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz
 from shepherd.flow import events as event_store
+from shepherd.flow import gate_results as gate_store
 from shepherd.flow import idempotency
 from shepherd.flow import pagination
 from shepherd.flow import phase_graph
@@ -610,6 +611,11 @@ def get_issue(
         )
         for item in task_rows
     ]
+    # 036 · 阶段 4：联调 Gate 结论 + 「进 resolved 是否就绪」。
+    # 🔴 没有 Gate 的 Flow 如实给 ``gate_mode='none'`` / ``gates=[]`` —— 空真放行，
+    #    但**不伪造一条 pass**（读方分得清「验过了」和「这 Flow 没有验收门」）。
+    detail["gates"] = gate_store.required_gates(conn, resolved)
+    detail["resolution"] = gate_store.resolution_projection(conn, resolved)
     return detail
 
 

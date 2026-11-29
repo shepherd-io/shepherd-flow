@@ -290,12 +290,12 @@ def test_v1_reject_then_v2_pass_keeps_both_versions(world: World):
 
     passed = _verdict(world, reviewer, acceptance_v2, "pass")
     assert passed.status == 200, passed.payload
-    assert passed.payload["task_status"] == "done"
+    assert passed.payload["task_status"] == "resolved"  # 036 阶段 4：验收通过 = 执行完成（resolved）
     assert passed.payload["verified_delivery_id"] == delivery_v2
 
     # ── ⑤ 收口：两版并存 + 新交付没有复用任何旧结论 ──────────────────────
     final_task = _task_row(world)
-    assert final_task["status"] == "done"
+    assert final_task["status"] == "resolved"
     assert final_task["verified_delivery_id"] == delivery_v2
     assert final_task["verified_delivery_id"] != delivery_v1
 
@@ -449,7 +449,7 @@ def test_reject_unlocks_next_delivery_and_unchanged_content_is_refused(world: Wo
     passed = _verdict(world, reviewer, created.payload["acceptance_id"], "pass")
     assert passed.status == 200, passed.payload
     final_task = _task_row(world)
-    assert final_task["status"] == "done"
+    assert final_task["status"] == "resolved"
     assert final_task["verified_delivery_id"] == delivery_v2
 
 
@@ -565,4 +565,4 @@ def test_bug_runs_the_same_flow_with_kind_only(world: World):
     assert created.status == 201, created.payload
     passed = _verdict(world, reviewer, created.payload["acceptance_id"], "pass")
     assert passed.status == 200, passed.payload
-    assert _task_row(world)["status"] == "done"
+    assert _task_row(world)["status"] == "resolved"

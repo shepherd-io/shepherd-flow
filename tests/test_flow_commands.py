@@ -123,7 +123,7 @@ def test_seven_commands_happy_path_and_events(world):
     assert accepted.ok, accepted.to_dict()
     assert accepted.data["verdict"] == "pass"
     task_row = world.one("SELECT status, verified_delivery_id FROM flow_tasks WHERE id = ?", (task_id,))
-    assert task_row["status"] == "done"
+    assert task_row["status"] == "resolved"  # 执行完成 = resolved（036 阶段 4）
     assert task_row["verified_delivery_id"] == delivered.data["delivery_id"]
 
     completed = commands.complete(world.cred["agent-b"], story_id=story_id)

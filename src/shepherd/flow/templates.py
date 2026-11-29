@@ -121,6 +121,76 @@ def resolve_flow_phase_specs(flow_name: str | None) -> list[dict[str, Any]]:
     ]
 
 
+def resolve_flow_gates(flow_name: str | None) -> list[dict[str, Any]]:
+    """Flow 模板声明的联调 Gate（``process_contract.gates``）· Declared gates.
+
+    声明形态（frontmatter，``process_contract.gates`` 优先，顶层 ``gates`` 兜底）::
+
+        process_contract:
+          gates:
+            - integration-acceptance        # 字符串 = 联调门禁
+            - key: qa-regression            # 或显式对象
+              gate_kind: integration_acceptance
+              phase: 需求验收
+
+    Returns:
+        ``[{"key", "gate_kind", "phase"}, ...]``（按声明顺序，去重）。
+        未知 Flow / 没声明 / frontmatter 坏 ⇒ ``[]`` —— **不猜、不伪造**。
+
+    口径：Gate 声明属于 Flow（方法层），不属于生命周期；这里只读模板文件，
+    不落库。模板没声明 ⇒ 该 Flow 没有联调 Gate（进 ``resolved`` 空真放行）。
+    """
+    flow_clean = (flow_name or "").lower().strip()
+    if not flow_clean:
+        return []
+    path = _find_skill_md(flow_clean)
+    if not path:
+        return []
+    try:
+        with open(path, encoding="utf-8") as handle:
+            content = handle.read()
+    except OSError:
+        return []
+    if not content.startswith("---"):
+        return []
+    parts = content.split("---", 2)
+    if len(parts) < 3:
+        return []
+    try:
+        import yaml
+
+        front = yaml.safe_load(parts[1].strip()) or {}
+    except Exception:  # noqa: BLE001 - 坏 frontmatter ⇒ 没有声明
+        return []
+    if not isinstance(front, dict):
+        return []
+    contract = front.get("process_contract")
+    raw = contract.get("gates") if isinstance(contract, dict) else None
+    if raw is None:
+        raw = front.get("gates")
+    if not isinstance(raw, (list, tuple)):
+        return []
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            key, kind, phase = item, "integration_acceptance", ""
+        elif isinstance(item, dict):
+            key = str(item.get("key") or item.get("gate_key") or "").strip()
+            kind = str(item.get("gate_kind") or item.get("kind") or "integration_acceptance")
+            phase = str(item.get("phase") or "").strip()
+        else:
+            continue
+        key = str(key or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        kind = kind if kind in ("integration_acceptance", "review") else "integration_acceptance"
+        out.append({"key": key, "gate_kind": kind, "phase": phase})
+    return out
+
+
 def resolve_flow_phases(flow_name: str | None) -> list[tuple[str, str]]:
     """解析 Flow 的阶段模板 · Resolve phase template for a flow.
 

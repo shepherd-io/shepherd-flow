@@ -84,6 +84,7 @@ from typing import Any, Iterable, Sequence
 
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import events
+from shepherd.flow import phase_graph
 
 logger = logging.getLogger(__name__)
 
@@ -341,7 +342,9 @@ def _task_verified_id(row: sqlite3.Row) -> str:
 
 
 def _unfinished_tasks(tasks: Sequence[sqlite3.Row]) -> Blocker | None:
-    bad = [t for t in tasks if str(t["status"] or "") != "done"]
+    # 036 阶段 4：Task 完成态含 ``resolved`` / ``legacy_done``（历史 done）——
+    # 判据只有 ``phase_graph.TASK_COMPLETE_STATES`` 一份。
+    bad = [t for t in tasks if str(t["status"] or "") not in phase_graph.TASK_COMPLETE_STATES]
     if not bad:
         return None
     return Blocker(
@@ -410,7 +413,7 @@ def _evidence_gaps(
     unverified: list[str] = []
     superseded: list[str] = []
     for task in tasks:
-        if str(task["status"] or "") != "done":
+        if str(task["status"] or "") not in phase_graph.TASK_COMPLETE_STATES:
             continue
         task_id = str(task["id"])
         title = str(task["title"] or task_id)

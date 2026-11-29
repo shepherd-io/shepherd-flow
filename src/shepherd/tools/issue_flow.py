@@ -577,6 +577,26 @@ async def complete_handler(
             ),
         }, ensure_ascii=False)
     except Exception as e:
+        # 036 阶段 4：进 ``resolved`` 被守卫拒绝（Task 未全完成 / 联调 Gate 未过）。
+        # 结构化返回，不把「执行没做完」伪装成「系统出错」——智能体的下一步不同。
+        blocked_code = getattr(e, "code", "")
+        if isinstance(blocked_code, str) and blocked_code in (
+            "tasks_not_resolved",
+            "integration_gate_required",
+            "integration_gate_failed",
+        ):
+            return json.dumps({
+                "completed": False,
+                "blocked": True,
+                "error": blocked_code,
+                "story_id": story_id,
+                "detail": getattr(e, "detail", {}) or {},
+                "hint": (
+                    "Execution is not finished yet. Resolve every task, then get the "
+                    "flow's integration gate decided (pass) before resolving the issue. "
+                    "No AI override."
+                ),
+            }, ensure_ascii=False)
         return json.dumps({"error": f"Failed to update story status: {e}"})
 
     if len(final_summary) > 500:

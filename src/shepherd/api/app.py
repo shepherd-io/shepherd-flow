@@ -150,6 +150,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec(
         "POST", "/v1/acceptances/{acceptanceId}/verdict", "record_verdict", body_required=True
     ),
+    # 036 阶段 4 · 联调 Gate 结论（只追加）。binding / gate 都在路径上，body 只给结论。
+    RouteSpec(
+        "POST",
+        "/v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions",
+        "record_gate_decision",
+        body_required=True,
+    ),
     RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
     # 拒绝指派（指派三态的第三态）：契约里 requestBody 非必填（reason 可选）
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
@@ -880,8 +887,33 @@ class ApiApp:
         )
         return self._command_result(request, credential, result, _VERDICT_FIELDS)
 
-    # ── 写操作（批次 E：改派 —— 撤权后的继承入口）──────────────────────────
+    def _record_gate_decision(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions``.
 
+        联调 Gate 结论（201 / 400 / 403 / 404 / 409）：``rework`` 必须带返工目标，
+        非 Integrator ⇒ ``not_integrator``。
+        """
+        body = dict(request.body or {})
+        result = flow_commands.record_gate_decision(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            binding_id=_path_int(request.path_params, "bindingId"),
+            gate_key=request.path_params.get("gateKey", ""),
+            decision=_required_decision(body),
+            gate_kind=_optional_text(body, "gate_kind"),
+            phase_id=_optional_text(body, "phase_id"),
+            reason=_optional_text(body, "reason"),
+            evidence=_optional_object(body, "evidence"),
+            rework_targets=_optional_strings(body, "rework_targets"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _GATE_FIELDS)
+
+    # ── 写操作（批次 E：改派 —— 撤权后的继承入口）──────────────────────────
     def _reassign_task(
         self, request: WriteRequest, credential: flow_subjects.Credential
     ) -> Response:
@@ -1281,6 +1313,24 @@ _VERDICT_FIELDS: tuple[str, ...] = (
 #: 契约 ``verdict.enum``（命令层还有一道同样的枚举校验）。
 VERDICTS: tuple[str, ...] = ("pass", "reject", "undecidable")
 
+#: ``POST .../gates/{gateKey}/decisions`` 的回执（契约 ``GateDecision`` 的字段）。
+#: 返工落地结果（``reopened_tasks`` / ``rework_edges``）一并给出，客户端不必再查阶段图。
+_GATE_FIELDS: tuple[str, ...] = (
+    "gate_result_id",
+    "issue_id",
+    "binding_id",
+    "gate_key",
+    "gate_kind",
+    "decision",
+    "decided_by",
+    "rework_targets",
+    "reopened_tasks",
+    "issue_status",
+)
+
+#: 联调 Gate 的判定枚举（命令层还有一道同样的校验）。
+GATE_DECISIONS: tuple[str, ...] = ("pass", "rework")
+
 #: ``POST /v1/tasks/{taskId}/reassign`` 的 200 schema（批次 E）：三样事实，
 #: 一个不多一个不少 —— ``assignee`` / ``revision`` 是命令层给接口层自用的，
 #: 契约这一小节没声明，就不许外泄。``previous_workspace_id`` 是接管事实：
@@ -1382,6 +1432,35 @@ def _require_artifacts(body: Mapping[str, Any]) -> list[dict[str, Any]]:
     if any(not isinstance(item, dict) for item in value):
         raise errors.invalid_argument("artifacts_item_not_object", field="artifacts")
     return [dict(item) for item in value]
+
+
+def _optional_strings(body: Mapping[str, Any], name: str) -> list[str]:
+    """可选的字符串数组（缺失 ⇒ 空列表；给了但不是字符串数组 ⇒ 400）。"""
+    value = body.get(name, None)
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise errors.invalid_argument(f"{name}_not_string_array", field=name)
+    return [item.strip() for item in value if item.strip()]
+
+
+def _required_decision(body: Mapping[str, Any]) -> str:
+    """``decision`` 必填且必须是 ``pass`` / ``rework``（契约枚举）。"""
+    value = _optional_text(body, "decision").strip().lower()
+    if not value:
+        raise errors.invalid_argument("decision_required", field="decision")
+    if value not in GATE_DECISIONS:
+        raise errors.invalid_argument("decision_invalid", field="decision")
+    return value
+
+
+def _path_int(params: Mapping[str, str], name: str) -> int:
+    """路径参数转整数（缺 / 非整数 ⇒ 400，不做「猜一个默认值」）。"""
+    raw = str(params.get(name, "") or "").strip()
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise errors.invalid_argument(f"{name}_not_integer", field=name) from None
 
 
 def _optional_object(body: Mapping[str, Any], name: str) -> dict[str, Any]:
@@ -1523,6 +1602,20 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.from_subject_code(code, level="authenticated")
     if code == flow_commands.CODE_TASK_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_TASK_NOT_FOUND, http_status=404)
+    if code == flow_commands.CODE_STORY_NOT_FOUND:
+        return errors.ApiError(code=errors.CODE_STORY_NOT_FOUND, http_status=404)
+    # 036 阶段 4 · 联调 Gate：绑定不存在 / 非 Integrator / 返工目标缺失
+    if code == flow_commands.CODE_FLOW_BINDING_NOT_FOUND:
+        return errors.ApiError(code=code, http_status=404, details=details)
+    if code == flow_commands.CODE_NOT_INTEGRATOR:
+        return errors.ApiError(code=code, http_status=403, details=details)
+    if code in (flow_commands.CODE_REWORK_TARGET_REQUIRED, flow_commands.CODE_FLOW_GATE_INVALID):
+        return errors.ApiError(code=code, http_status=400, details=details)
+    if code in (
+        flow_commands.CODE_INTEGRATION_GATE_REQUIRED,
+        flow_commands.CODE_INTEGRATION_GATE_FAILED,
+    ):
+        return errors.ApiError(code=code, http_status=409, details=details)
     # 批次 D：交付 / 验收资源不存在（404 与「不支持这个动作」严格区分）
     if code == flow_commands.CODE_DELIVERY_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_DELIVERY_NOT_FOUND, http_status=404)
@@ -1647,6 +1740,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "submit_delivery": ApiApp._submit_delivery,
     "create_acceptance": ApiApp._create_acceptance,
     "record_verdict": ApiApp._record_verdict,
+    "record_gate_decision": ApiApp._record_gate_decision,
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
 }
