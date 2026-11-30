@@ -251,6 +251,94 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
 - 记忆注入按提及**过滤**：某用户的记忆只注入到被该用户提及的 Agent 上下文，未被提及的用户记忆不注入
 - 多位 Agent 各自独立回复，上下文互不污染
 
+### 7.1 群聊止血：@ 门禁 / 群内静默 / 话题即会话 / 话题并行
+
+**问题**：群消息**没 @ 也进模型**（烧钱、脏上下文、群里刷屏）；多个话题共用一段会话
+（串线）且排队互相阻塞（A 话题长任务把 B 话题卡住，用户以为 bot 死了）。
+
+四条机制（实现在 `gateway/group_admission.py` · `group_topic.py` · `topic_lanes.py`）：
+
+1. **@ 门禁（入队前判）** — 群消息只有在 `mentions` 里**直接 @ 到本 bot**
+   （`open_id` / `user_id` / 显示名任一命中）才进管线。
+   - 只有 `@所有人`、没有直接 @ 本 bot ⇒ 丢弃；`@所有人` **且**直接 @ 本 bot ⇒ **处理**
+     （广播里点名找你，就是找你）。
+   - 表情消息（`sticker` / `emotion`）丢弃 —— 那不是一句话。
+   - **判据位置 = `run_feishu.on_msg` 入队之前**：standalone 路由对所有群消息都返回
+     绑定 profile，进管线再判已经花了模型钱、脏了上下文。
+   - **身份未知 ⇒ fail-closed**：身份来源 = `GET /bot/v3/info` 的 `bot.open_id`（进程内
+     缓存，成功 24h / 失败 60s 重试）→ `FEISHU_BOT_OPEN_ID` 等环境变量 → profile
+     `deployment.feishu_bot_*`；都没有 ⇒ 群消息全丢 ＋ 一次性 warning（可发现、可修），
+     绝不退化成「任何群消息都回」。
+2. **群内静默过程信息** — 工具进度（`KIND_TOOL_PROGRESS`）在群里**一条都不发**；
+   判据是 `group_topic` 的**群聊登记表**（`on_msg` 入站登记、有界 LRU 512），
+   不从 `chat_id` 前缀猜（`oc_`/`ou_` 不是稳定契约，猜错一次过程信息就漏进群）。
+   私聊 / 未登记会话 ⇒ 逐字不变。
+3. **话题即会话边界** — `topic_id` 唯一判据在 `group_topic.topic_id_from_message`：
+   群聊有原生 `thread_id` 时取**线程根** `root_id`，否则取本条 `message_id`；私聊空串。
+   🔴 只用原生 `thread_id` 判「是否在话题里」，**不**单独拿 `root_id` 当话题
+   （普通引用回复也带 `root_id`，那样会把每句引用误判成新话题，一句一个会话）。
+   话题进入四维会话键 `(profile, user, chat, topic)`：热缓存键、粘性绑定
+   （`session_topic_bindings`）、`sessions.topic_id` 与活跃/中断查询全都多一维。
+   出站侧：投递层按 `group_topic` 的 **ContextVar** 锚点把本条入站的**全部**出站
+   （结论 / 分段 / 框架事件）挂回原话题；锚点为空 ⇒ 投递层不动作 ⇒ 行为与接线前
+   逐字一致（顺位：卡片话题 > 群话题；话题发不出去由 `_send_once` 的
+   230071/230072 降级路径回落，消息不丢）。
+4. **话题并行、同话题串行** — 群聊按话题分 lane（`topic_lanes.TopicLanes`）：
+   同 lane 严格串行（会话历史不能乱序），不同 lane 并行，**并发上限默认 2**
+   （`gateway.chat.group.max_concurrency`，夹在 1..4；8 个网关同时放开并发会打爆内存）；
+   共享模式（一个网关服务多 profile）恒为 1（出站身份寄存器是进程级单例）。
+   私聊仍走 `_MSG_QUEUE` + 单 worker，**逐字不变**。
+
+**开关（`profile.yaml`，单一解析器 `gateway/chat_policy.py`，启动解析一次）**：
+
+```yaml
+gateway:
+  chat:
+    dm:
+      enabled: true
+      show_tool_progress: true
+    group:
+      enabled: true
+      require_mention: true            # 群聊必须直接 @bot
+      at_all_counts_as_mention: false  # 仅 @所有人 不算；@all + @bot 仍算
+      ignore_stickers: true            # sticker / emotion 不响应
+      show_tool_progress: false        # 群里不输出工具进度 / 心跳
+      reply_in_thread: true            # 回复进话题（无话题则以入站消息开一个）
+      session_scope: topic             # topic | chat（chat = 整群一个会话）
+      max_concurrency: 2               # 跨话题并发上限（1 = 完全串行）
+      rules:
+        oc_some_group:                 # 单群覆盖（只覆盖写到的键）
+          require_mention: false
+```
+
+优先级 first non-None wins：`group.rules.<chat_id>` → `group` → 安全默认值
+（`chat_policy.DEFAULT_CONFIG`）。`dm` 只读 `gateway.chat.dm`，不受 `rules` 影响。
+其余语义：布尔键「未设置 = 继承」（`None` 才算未设置）；非法 `require_mention`
+按 `true`（安全侧更严）；`max_concurrency` 越界夹到 1..4；未知键 warning 后忽略；
+`enabled: false` ⇒ 该类对话整类不处理（DM 不受 group 覆盖影响）。
+`max_concurrency` 是**进程级**量（lane 调度器一个进程一个）⇒ 只取
+`gateway.chat.group.max_concurrency`，单群 `rules` 里的该键不参与（其余键照常生效）。
+
+**已知取舍**：群聊**不走**忙碌回执 / 中途 steer / 显式中断（`_TASK_STATE`、
+`_PENDING_STEER` 是**全局单例**状态，两条 lane 并行后会串线——让 A 话题的进度
+出现在 B 话题里）。代价：群里的 `/stop`、补充说明当**下一条消息**排队（同话题串行），
+不会打断正在跑的那一轮。
+
+**迁移与回滚**：`sessions.topic_id` 走 `ALTER TABLE ... DEFAULT ''`（存量行 = 无话题 ⇒
+DM 与升级前的群聊会话照旧命中）；话题绑定**另起一张表** `session_topic_bindings`
+（SQLite 改不了主键，改老表只能 DROP+重建、存量行作废）。回滚时老代码看不见新表
+（只是孤儿表，可 DROP 可留）；无话题的旧群聊会话在第一次按话题收尾时被封存
+（`ended_at` 置位，数据保留，不删）。
+
+**验证**：
+- `pytest tests/test_group_chat_triage.py -q` —— 门禁（含 `@所有人 + @本bot` 通过 /
+  仅 `@所有人` 丢弃 / sticker 丢弃 / 身份未知 fail-closed）、群内工具静默、话题投递
+  （开话题 / 回原话题 / 分段同锚点 / 无锚点不变 / 话题不支持时回落）、话题会话隔离
+  （两话题两会话 / 同话题复用 / 冷启动命中 / 旧无话题行封存）、多话题并行（并发证据 +
+  上限 + 单条失败不杀 lane）、接线断言（AST 级）。
+- 手工复现：群里发「@bot 你好」⇒ 一条话题回复；发「@所有人 通知」⇒ **无**回复；
+  发「@所有人 @bot 你看下」⇒ 正常话题回复；两个话题同时提问 ⇒ 互不等待。
+
 ---
 
 ## 八、投递与输出格式

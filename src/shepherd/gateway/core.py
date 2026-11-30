@@ -38,6 +38,8 @@ from shepherd.gateway.delivery import (
     detect_markdown as _detect_markdown,
 )
 from shepherd.gateway.markdown_compat import MarkdownCompat
+from shepherd.gateway import chat_policy
+from shepherd.gateway import group_topic
 from shepherd.gateway import outbound_identity
 from shepherd import flute_closure
 from shepherd.gateway.status import StatusReporter, NullStatusReporter, get_reporter
@@ -547,9 +549,17 @@ class SessionManager:
     #    （新建的智能体读到默认智能体的会话）。profile = 哪个智能体，chat = 哪个对话。
 
     @staticmethod
-    def _cache_key(profile_id: str, user_id: str, chat_id: str) -> str:
-        """热缓存键：智能体 + 身份 + 对话（三维缺一不可，缺就是串号）。"""
-        return f"{profile_id}:{user_id}:{chat_id}"
+    def _cache_key(
+        profile_id: str, user_id: str, chat_id: str, topic_id: str = ""
+    ) -> str:
+        """热缓存键：智能体 + 身份 + 对话 + **话题**（四维缺一即串号）。
+
+        ``topic_id`` 是群聊话题（私聊恒为空 ⇒ 键与接线前逐字相同）。
+        话题必须进键：群聊里两个人各开一个话题，是本轮要区隔的**不同对话**；
+        只按 (智能体, 身份, 对话) 缓存 ⇒ A 话题的上下文被 B 话题读到（串线）。
+        """
+        base = f"{profile_id}:{user_id}:{chat_id}"
+        return f"{base}:{topic_id}" if topic_id else base
 
     #: session_bindings 现行结构：联合主键 = 智能体 + 身份 + **语境**
     #:
@@ -566,6 +576,26 @@ class SessionManager:
                     session_id TEXT NOT NULL,
                     updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                     PRIMARY KEY (profile_id, user_id, chat_type)
+                )"""
+
+    #: 群聊**话题**绑定（第四维）· Per-topic sticky bindings.
+    #:
+    #: 为什么**另起一张表**而不是给 ``session_bindings`` 加列改主键：
+    #:   · SQLite 改不了主键 ⇒ 老表只能「DROP + 重建」。上一代换主键时存量行
+    #:     **只能作废**（旧结构缺维度，回填等于把串号固化成合法串号）；
+    #:     这次不必付这个代价 —— 话题是**新增维度**，私聊/无话题的绑定本来就该
+    #:     保持原样，另起一张表可以做到「老数据一个字节都不动」。
+    #:   · 回滚成本：老代码只读写 ``session_bindings``，完全看不见这张表；
+    #:     回滚时它只是一张没人读的孤儿表（可 DROP，也可留着）。
+    #:     ⇒ 这就是本卡要求的「幂等迁移 / 可降级，不丢历史会话」。
+    _TOPIC_BINDINGS_DDL = """CREATE TABLE IF NOT EXISTS session_topic_bindings (
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL,
+                    chat_type TEXT NOT NULL DEFAULT 'group',
+                    topic_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                    PRIMARY KEY (profile_id, user_id, chat_type, topic_id)
                 )"""
 
     def _ensure_binding_table(self) -> None:
@@ -613,6 +643,8 @@ class SessionManager:
                         "SessionManager: 清理 %d 条空 profile 残留会话（0 消息、未封存）",
                         cur.rowcount,
                     )
+            # 群聊话题绑定（新增维度，幂等；老数据不受影响）
+            conn.execute(self._TOPIC_BINDINGS_DDL)
             conn.commit()
 
     def _ensure_session_scope_columns(self, conn: sqlite3.Connection) -> bool:
@@ -629,9 +661,17 @@ class SessionManager:
             return False
         if "chat_id" not in cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN chat_id TEXT DEFAULT ''")
+        # 话题列（迁移 · 群聊止损）：老库补列，存量行取默认 '' = 「无话题」——
+        # DM 与既有单话题群聊因此**照旧命中**（口径与接线前逐字一致）。
+        if "topic_id" not in cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN topic_id TEXT DEFAULT ''")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_scope "
             "ON sessions(profile_id, user_id, chat_id, updated_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_topic_scope "
+            "ON sessions(profile_id, user_id, chat_id, topic_id, updated_at)"
         )
         return True
 
@@ -718,6 +758,83 @@ class SessionManager:
                 "DELETE FROM session_bindings WHERE user_id = ? AND session_id = ?",
                 (user_id, session_id),
             )
+            # 话题绑定一并摘（封存一段会话就必须让它从**所有**维度上消失，
+            # 否则下一次解析会命中一段已结束的会话 —— 与上面同一条纪律）
+            try:
+                conn.execute(
+                    "DELETE FROM session_topic_bindings "
+                    "WHERE user_id = ? AND session_id = ?",
+                    (user_id, session_id),
+                )
+            except sqlite3.OperationalError:
+                # 话题表还没建（极老库 / 外部工具备份恢复）⇒ 无可摘，不是错误
+                logger.debug("SessionManager: session_topic_bindings absent; skip")
+
+    # ── 群聊话题绑定 · Per-topic sticky bindings ──────────────────
+    # 与 `session_bindings` 同一语义、多一维 topic_id。私聊/无话题的入站**不**写
+    # 这张表（走了它就等于把「无话题」当成一个话题，与老口径分叉）。
+
+    def _bound_topic_session(
+        self, profile_id: str, user_id: str, chat_type: str, topic_id: str
+    ) -> Optional[str]:
+        """``(智能体, 身份, 语境, 话题)`` 的粘性会话（没有 → ``None``）."""
+        if not self.db_path or not profile_id or not topic_id:
+            return None
+        with self._db_connect() as conn:
+            row = conn.execute(
+                "SELECT session_id FROM session_topic_bindings "
+                "WHERE profile_id = ? AND user_id = ? AND chat_type = ? "
+                "AND topic_id = ?",
+                (profile_id, user_id, chat_type or "group", topic_id),
+            ).fetchone()
+        return row["session_id"] if row else None
+
+    def _bind_topic_session(
+        self,
+        profile_id: str,
+        user_id: str,
+        session_id: str,
+        chat_type: str = "group",
+        topic_id: str = "",
+    ) -> None:
+        """写话题绑定（智能体 + 身份 + 语境 + 话题 → 会话）."""
+        if not self.db_path or not topic_id:
+            return
+        with self._db_connect() as conn:
+            conn.execute(
+                "INSERT INTO session_topic_bindings"
+                "(profile_id, user_id, chat_type, topic_id, session_id, updated_at) "
+                "VALUES (?,?,?,?,?,datetime('now','localtime')) "
+                "ON CONFLICT(profile_id, user_id, chat_type, topic_id) DO UPDATE SET "
+                "session_id=excluded.session_id, updated_at=excluded.updated_at",
+                (profile_id, user_id, chat_type or "group", topic_id, session_id),
+            )
+
+    # ── 绑定读写统一出口（按有无话题选表）· Bind/unbind dispatch ─────
+
+    def _read_binding(
+        self, profile_id: str, user_id: str, chat_type: str, topic_id: str = ""
+    ) -> Optional[str]:
+        """读绑定：有话题 ⇒ 话题表；无话题 ⇒ 原表（**私聊口径逐字不变**）."""
+        if topic_id:
+            return self._bound_topic_session(profile_id, user_id, chat_type, topic_id)
+        return self._bound_session(profile_id, user_id, chat_type)
+
+    def _write_binding(
+        self,
+        profile_id: str,
+        user_id: str,
+        session_id: str,
+        chat_type: str = "dm",
+        topic_id: str = "",
+    ) -> None:
+        """写绑定：有话题 ⇒ 话题表；无话题 ⇒ 原表."""
+        if topic_id:
+            self._bind_topic_session(
+                profile_id, user_id, session_id, chat_type, topic_id
+            )
+            return
+        self._bind_session(profile_id, user_id, session_id, chat_type)
 
     # ── Schema / 血缘辅助 · Lineage helpers ──────
 
@@ -997,6 +1114,7 @@ class SessionManager:
         chat_type: str = "dm",
         profile_id: str = "",
         legacy_user_ids: tuple[str, ...] = (),
+        topic_id: str = "",
     ) -> str:
         """Return an existing session id or create a new one.
 
@@ -1007,6 +1125,10 @@ class SessionManager:
             profile_id: Agent profile id (stored in DB for routing context).
             legacy_user_ids: **双读期旧键**（如飞书 ``open_id``）。按 uid 查不到时
                 再按它们读历史会话；**写路径永不写这些键**（设计 §八）。
+            topic_id: **群聊话题**（私聊 / 无话题 = 空串）。
+                非空 ⇒ 缓存键 / 粘性绑定 / DB 活跃查询都多一维 —— **不同话题
+                绝不共用同一段会话**（群聊里两个人各开一个话题，是两段对话）。
+                空 ⇒ 与接线前**逐字一致**（老库、私聊、单话题群聊全不受影响）。
 
         Returns:
             A session id string (UUID).
@@ -1014,8 +1136,10 @@ class SessionManager:
         profile_id = (profile_id or "").strip()
         # 语境维度是绑定主键的一部分 ⇒ 空值归一成 'dm'（不留 '' 与 'dm' 两个键）。
         chat_type = (chat_type or "dm").strip() or "dm"
-        # 三维键：哪个智能体 + 谁 + 哪个对话。缺一维就不是「同一段对话」。
-        key = self._cache_key(profile_id, user_id, chat_id)
+        # 话题维度：空串 = 无话题（老口径）；有值时按话题隔离。
+        topic_id = (topic_id or "").strip() if isinstance(topic_id, str) else ""
+        # 四维键：哪个智能体 + 谁 + 哪个对话 + 哪个话题。缺一维就不是「同一段对话」。
+        key = self._cache_key(profile_id, user_id, chat_id, topic_id)
         now = time.time()
         # fail-closed 安全底线：路由前调用（profile_id=""）时，这条入站只知道
         # 「谁」，不知道「哪个智能体」⇒ **不得复用任何已有会话**，只允许开新会话。
@@ -1042,7 +1166,9 @@ class SessionManager:
             bound = ""
             bound_key = user_id
             for read_key in read_keys:
-                bound = self._bound_session(profile_id, read_key, chat_type)
+                bound = self._read_binding(
+                    profile_id, read_key, chat_type, topic_id
+                )
                 if bound:
                     bound_key = read_key
                     break
@@ -1069,7 +1195,9 @@ class SessionManager:
                     record.message_count += 1
                     if bound_key != user_id:
                         # 旧键命中的历史会话 ⇒ 补一条 uid 绑定（**只写 uid**）
-                        self._bind_session(profile_id, user_id, bound, chat_type)
+                        self._write_binding(
+                            profile_id, user_id, bound, chat_type, topic_id
+                        )
                     return bound
                 if row:
                     # TTL 已过 → 封存（解绑 + 分身收尾），不 return：下方流程开新会话。
@@ -1100,10 +1228,14 @@ class SessionManager:
         if pending_reason is None and may_reuse and self.db_path:
             session_id = ""
             for read_key in read_keys:
-                session_id = self._db_find_active(profile_id, read_key, chat_id, now)
+                session_id = self._db_find_active(
+                    profile_id, read_key, chat_id, now, topic_id=topic_id
+                )
                 if not session_id:
                     # ②b. TTL 外但未结束 → 判定为中断，恢复（仅限 48h 窗口内）
-                    session_id = self._db_find_interrupted(profile_id, read_key, chat_id)
+                    session_id = self._db_find_interrupted(
+                        profile_id, read_key, chat_id, topic_id=topic_id
+                    )
                 if session_id:
                     break
             if session_id:
@@ -1123,7 +1255,7 @@ class SessionManager:
                     last_active=now,
                     root_session_id=row["root_session_id"] if row and row["root_session_id"] else session_id,
                 )
-                self._bind_session(profile_id, user_id, session_id, chat_type)
+                self._write_binding(profile_id, user_id, session_id, chat_type, topic_id)
                 return session_id
             # No recoverable session — seal any stale unsealed sessions for
             # this **(profile, user, chat)** so they don't linger forever (and
@@ -1139,16 +1271,28 @@ class SessionManager:
                     row["id"]
                     for row in conn.execute(
                         "SELECT id FROM sessions WHERE profile_id = ? AND user_id = ? "
-                        "AND chat_id = ? AND ended_at IS NULL",
-                        (profile_id, user_id, chat_id),
+                        "AND chat_id = ? AND COALESCE(topic_id, '') = ? "
+                        "AND ended_at IS NULL",
+                        (profile_id, user_id, chat_id, topic_id),
                     ).fetchall()
                 ]
                 conn.execute(
                     "UPDATE sessions SET ended_at = datetime('now','localtime') "
                     "WHERE profile_id = ? AND user_id = ? AND chat_id = ? "
-                    "AND ended_at IS NULL",
-                    (profile_id, user_id, chat_id),
+                    "AND COALESCE(topic_id, '') = ? AND ended_at IS NULL",
+                    (profile_id, user_id, chat_id, topic_id),
                 )
+                if topic_id:
+                    # 升级前的群聊会话没有话题维度（``topic_id = ''``）⇒ 话题化之后
+                    # 它们**再也匹配不到**任何入站。留着 ``ended_at IS NULL`` 会变成
+                    # 永远「未封存」的僵尸行，所以第一次按话题收尾时顺手封掉
+                    # （只封**同一个对话**里的无话题行；不删数据，历史照样可读）。
+                    conn.execute(
+                        "UPDATE sessions SET ended_at = datetime('now','localtime') "
+                        "WHERE profile_id = ? AND user_id = ? AND chat_id = ? "
+                        "AND COALESCE(topic_id, '') = '' AND ended_at IS NULL",
+                        (profile_id, user_id, chat_id),
+                    )
             for stale_id in abandoned:
                 self._end_avatar_incarnation(stale_id, reason="recovered")
 
@@ -1176,8 +1320,9 @@ class SessionManager:
             self._db_insert_session(
                 session_id, user_id, chat_id, chat_type, profile_id,
                 root_session_id=root_id, parent_session_id=parent_id,
+                topic_id=topic_id,
             )
-            self._bind_session(profile_id, user_id, session_id, chat_type)
+            self._write_binding(profile_id, user_id, session_id, chat_type, topic_id)
 
         return session_id
 
@@ -1349,8 +1494,9 @@ class SessionManager:
         chat_id: str,
         end_reason: str = END_REASON_MANUAL_NEW,
         profile_id: str = "",
+        topic_id: str = "",
     ) -> bool:
-        """Force-end the active session for a (profile?, user, chat) scope.
+        """Force-end the active session for a (profile?, user, chat, topic?) scope.
 
         Seals the most recent unsealed session in the DB directly (not
         relying on the in-memory cache), so ``/new`` works even after an
@@ -1359,6 +1505,10 @@ class SessionManager:
         ``profile_id`` 为空 = 「这个人在这个对话里的会话」（/new 的语义：人类
         会话与智能体无关，调用点拿不到 profile 时不缩小范围）；给了 profile
         就只在那个智能体的会话里找。
+
+        ``topic_id`` 为空 = 不按话题收窄（口径与接线前逐字一致）；给了话题 ⇒
+        只封**这个话题**的会话 —— 群聊里一个话题一段会话，``/new`` 不该顺手把
+        同群其他话题的会话也掐掉（那是别人正在进行的对话）。
 
         Sealing only sets ``ended_at`` (+``end_reason``) — messages are
         retained, so a sealed session can be re-opened later if we add
@@ -1370,7 +1520,8 @@ class SessionManager:
 
         Returns True if a session was found and ended, False otherwise.
         """
-        key = self._cache_key(profile_id, user_id, chat_id)
+        topic_id = (topic_id or "").strip()
+        key = self._cache_key(profile_id, user_id, chat_id, topic_id)
         # Drop the in-memory record if present (cache may be empty after restart).
         record = self._sessions.pop(key, None)
         sealed_id = record.session_id if record is not None else None
@@ -1386,6 +1537,10 @@ class SessionManager:
             if profile_id:
                 sql += " AND profile_id = ?"
                 params.append(profile_id)
+            if topic_id:
+                # 只封本话题（老库 NULL 视作无话题，COALESCE 归一）
+                sql += " AND COALESCE(topic_id, '') = ?"
+                params.append(topic_id)
             sql += " ORDER BY updated_at DESC LIMIT 1"
             with self._db_connect() as conn:
                 row = conn.execute(sql, tuple(params)).fetchone()
@@ -1745,37 +1900,54 @@ class SessionManager:
     # ── DB queries ──────────────────────────────
 
     def _db_find_active(
-        self, profile_id: str, user_id: str, chat_id: str, now: float
+        self,
+        profile_id: str,
+        user_id: str,
+        chat_id: str,
+        now: float,
+        *,
+        topic_id: str = "",
     ) -> Optional[str]:
         """Find an active session in the DB within TTL window.
 
-        A session is 'active' if **all three scope columns match** — ``profile_id``
-        (which agent), ``user_id`` (who), ``chat_id`` (which conversation) —
+        A session is 'active' if **all scope columns match** — ``profile_id``
+        (which agent), ``user_id`` (who), ``chat_id`` (which conversation),
+        ``topic_id`` (which thread of that conversation; 空 = 无话题) —
         and ``ended_at IS NULL`` and ``updated_at`` is within TTL.
 
         ``profile_id`` 为空一律不命中（返回 ``None``）：路由前的入站不知道自己是
         哪个智能体，按空 profile 查等于「谁先建谁占坑」。这是本卡的 fail-closed
         安全底线 —— 空 profile 只能开新会话，不能命中旧会话。
+
+        ``topic_id`` 必须比：群聊里不同话题是**不同对话**，放过它就等于让 B 话题
+        读到 A 话题的历史（串线）。老库的 ``topic_id`` 为 ``''`` ⇒ DM 与既有
+        无话题会话照旧命中（与接线前逐字一致）。
         """
         if not profile_id:
             return None
         cutoff = now - self.ttl
         cutoff_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cutoff))
         with self._db_connect() as conn:
-            # Three-column scope (migration 027). Use > (strict) so ttl=0
+            # Four-column scope (migration 027 + 话题). Use > (strict) so ttl=0
             # correctly creates new sessions.
             row = conn.execute(
                 """SELECT id FROM sessions
                    WHERE profile_id = ? AND user_id = ? AND chat_id = ?
+                     AND COALESCE(topic_id, '') = ?
                      AND ended_at IS NULL
                      AND updated_at > ?
                    ORDER BY updated_at DESC LIMIT 1""",
-                (profile_id, user_id, chat_id, cutoff_str),
+                (profile_id, user_id, chat_id, topic_id or "", cutoff_str),
             ).fetchone()
         return row["id"] if row else None
 
     def _db_find_interrupted(
-        self, profile_id: str, user_id: str, chat_id: str
+        self,
+        profile_id: str,
+        user_id: str,
+        chat_id: str,
+        *,
+        topic_id: str = "",
     ) -> Optional[str]:
         """Find an interrupted session (ended_at IS NULL, within recovery window).
 
@@ -1787,7 +1959,7 @@ class SessionManager:
         Older unsealed sessions are stale (a sealing bug left them open) and
         should NOT be revived — the caller opens a fresh session instead.
 
-        口径与 ``_db_find_active`` 一致：三维一起过滤，空 profile 不命中。
+        口径与 ``_db_find_active`` 一致：四维一起过滤（含话题），空 profile 不命中。
         """
         if not self.db_path or not profile_id:
             return None
@@ -1797,10 +1969,11 @@ class SessionManager:
             row = conn.execute(
                 """SELECT id FROM sessions
                    WHERE profile_id = ? AND user_id = ? AND chat_id = ?
+                     AND COALESCE(topic_id, '') = ?
                      AND ended_at IS NULL
                      AND updated_at > ?
                    ORDER BY updated_at DESC LIMIT 1""",
-                (profile_id, user_id, chat_id, cutoff_str),
+                (profile_id, user_id, chat_id, topic_id or "", cutoff_str),
             ).fetchone()
         return row["id"] if row else None
 
@@ -1814,6 +1987,7 @@ class SessionManager:
         *,
         root_session_id: Optional[str] = None,
         parent_session_id: Optional[str] = None,
+        topic_id: str = "",
     ) -> None:
         """INSERT a new session row."""
         platform = "feishu"  # Default; could be parameterized
@@ -1822,11 +1996,11 @@ class SessionManager:
         with self._db_connect() as conn:
             conn.execute(
                 """INSERT INTO sessions
-                   (id, profile_id, user_id, chat_id, platform, mode,
+                   (id, profile_id, user_id, chat_id, topic_id, platform, mode,
                     root_session_id, parent_session_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (session_id, profile_id, user_id, chat_id or "", platform, mode,
-                 root, parent_session_id),
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (session_id, profile_id, user_id, chat_id or "", topic_id or "",
+                 platform, mode, root, parent_session_id),
             )
 
 
@@ -2464,13 +2638,47 @@ class GatewayCore:
             )
 
     async def end_session(
-        self, user_id: str, chat_id: str, end_reason: str = END_REASON_MANUAL_NEW
+        self,
+        user_id: str,
+        chat_id: str,
+        end_reason: str = END_REASON_MANUAL_NEW,
+        topic_id: str = "",
     ) -> bool:
-        """Force-end the active session for a user+chat pair.
+        """Force-end the active session for a user+chat(+topic) pair.
+
+        ``topic_id`` 为空 ⇒ 与接线前逐字一致（不按话题收窄）。
+        群聊里给话题 ⇒ 只结束**这个话题**的会话（同群其他话题不受影响）。
 
         Returns True if a session was ended, False if none was active.
         """
-        return self.session_manager.end_session(user_id, chat_id, end_reason=end_reason)
+        return self.session_manager.end_session(
+            user_id, chat_id, end_reason=end_reason, topic_id=topic_id
+        )
+
+    # ── 群聊行为口径 · Group chat scope ───────────────────────────────
+    @staticmethod
+    def _chat_scope(msg: InboundMessage) -> tuple[str, str]:
+        """``(会话话题, 话题锚点)`` —— 群聊行为的**唯一**取数点 · Chat scope.
+
+        两件事都来自同一个开关解析器（:mod:`shepherd.gateway.chat_policy`），
+        但语义**独立**：
+
+        * ``session_scope: topic`` ⇒ 话题即会话边界（返回 ``msg.topic_id``）；
+          ``chat`` ⇒ 整群一个会话（返回空串 ⇒ 会话维度与接线前逐字一致）。
+        * ``reply_in_thread`` ⇒ 回复锚点（返回 ``msg.topic_id``，投递层据此进话题）；
+          关闭 ⇒ 空串（回复落主线）。
+
+        私聊恒返回 ``("", "")``：DM 没有话题语义，会话与投递行为**逐字不变**。
+        """
+        if (msg.chat_type or "") != "group":
+            return "", ""
+        policy = chat_policy.for_chat(msg.chat_type, msg.chat_id)
+        topic = str(getattr(msg, "topic_id", "") or "")
+        if not topic:
+            return "", ""
+        session_topic = topic if policy.session_scope == "topic" else ""
+        anchor = topic if policy.reply_in_thread else ""
+        return session_topic, anchor
 
     async def process(
         self,
@@ -2511,12 +2719,30 @@ class GatewayCore:
         # try/finally 保证任何出口恰好一次 start + 一次 complete。
         await self._run_processing_hook("on_processing_start", msg)
 
+        # ── 群聊事实登记 + 话题锚点（群聊止血 · 设计见 group_topic）──────────
+        # ① 群聊登记：出站层靠它判断「这条发给某个群」⇒ 工具进度在群里静默。
+        #    在这里也登记一次（`on_msg` 已登记；两处幂等）—— 换通道 / 直接调
+        #    pipeline 的部署同样成立。
+        # ② 话题锚点：本条入站所在话题 = 后续**全部**出站的落点（结论 / 分段 /
+        #    框架事件）。用 ContextVar（随 `_run_async` 的上下文快照进处理线程）
+        #    ⇒ 并行 lane 各自一份，A 话题的回复不会挂进 B 话题。
+        #    私聊 topic_id 恒为空 ⇒ 锚点为空 ⇒ 投递层行为与接线前**逐字一致**。
+        if (msg.chat_type or "") == "group":
+            group_topic.note_group_chat(msg.chat_id)
+
+        # 行为开关（单一解析器 chat_policy）：口径集中在 `_chat_scope` ——
+        #  ① 会话话题：session_scope=topic ⇒ 话题即会话边界；chat ⇒ 整群一个会话
+        #  ② 话题锚点：reply_in_thread ⇒ 后续出站全部落回本条入站所在话题
+        #  私聊两者恒为空 ⇒ 会话与投递行为与接线前**逐字一致**。
+        _session_topic, _anchor = self._chat_scope(msg)
+
         outcome = PROCESSING_SUCCESS
         try:
-            results = await self._run_processing_pipeline(
-                msg, user, steer_text=steer_text, steer_provider=steer_provider,
-                interrupt_provider=interrupt_provider,
-            )
+            with group_topic.anchor(_anchor):
+                results = await self._run_processing_pipeline(
+                    msg, user, steer_text=steer_text, steer_provider=steer_provider,
+                    interrupt_provider=interrupt_provider,
+                )
         except Exception:
             outcome = PROCESSING_FAILURE
             raise  # 崩溃兜底（补存 user 消息）已在 pipeline 内完成；此处仅定 outcome
@@ -2810,6 +3036,10 @@ class GatewayCore:
 
         sealed_any = False
         current_session_id = ""
+        # 群聊话题 = 会话维度（见 `_chat_scope`：私聊 / session_scope=chat ⇒ 空串）。
+        # 🔴 必须在这里算：建会话在**本函数**，`process()` 算的那份是给锚点用的
+        #    —— 两处同源同判据（同一个 helper），不会各算一套。
+        _topic_for_session, _ = self._chat_scope(msg)
         try:
             for profile_id in profiles:
                 # ── ⓪ 兜底闸：跨会话风暴熔断（P0 · 设计 §L2.5）─────────────
@@ -2834,6 +3064,9 @@ class GatewayCore:
                     chat_type=msg.chat_type,
                     profile_id=profile_id,  # 路由已定 ⇒ 直接建成「本智能体的」会话
                     legacy_user_ids=tuple(getattr(msg, "identity_aliases", ()) or ()),
+                    # 群聊话题：不同话题 = 不同会话（私聊恒为空 ⇒ 与接线前逐字一致）
+                    # session_scope=chat 时 `_topic_for_session` 为空 ⇒ 整群一个会话
+                    topic_id=_topic_for_session,
                 )
                 current_session_id = session_id
 

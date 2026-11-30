@@ -470,6 +470,15 @@ from shepherd.gateway import non_self_card  # noqa: E402
 # 「但凡卡片发送也留痕」：本文件的卡片出站点只声明**类型事实**（汇报卡片），
 # 留痕由投递层 / 通道层统一打（一行一张，见 card_trace）。
 from shepherd.gateway import card_trace  # noqa: E402
+# ── 群聊止血：准入判据 + 群聊登记 / 话题锚点（设计见两模块 docstring）──
+from shepherd.gateway import chat_policy  # noqa: E402
+from shepherd.gateway import group_admission  # noqa: E402
+from shepherd.gateway import group_topic  # noqa: E402
+from shepherd.gateway import topic_lanes  # noqa: E402
+
+# ── 行为开关（群聊 / 私聊）：启动解析一次，运行期只读 ──────────────────
+# 单一解析器 = `chat_policy`：本文件与各模块都不散读 YAML / env（两个真相 = 改了不生效）。
+chat_policy.configure_from_profile(_profile_config)
 # ── 未实现的平台事件静默（F7 · 设计附录 §三）· Silent platform events ──
 # 只对**配置清单里显式声明**的事件类型生效；清单外的照旧 ERROR（不掩盖真问题）。
 from shepherd.gateway import silent_events  # noqa: E402
@@ -555,6 +564,22 @@ def _deliver_out(
     """
     if not chat_id or not text:
         return
+    # ── 群聊不输出工具信息（群聊止血）─────────────────────────────────
+    # 群里只留「结论」：工具进度 / 心跳 / 排队回执这类过程信息一律静默
+    # （不发消息、不记台账）。判据在 group_topic 的**群聊登记表**里
+    # （`on_msg` 入队前登记），不从 chat_id 前缀猜。
+    # 私聊 / 未登记会话 ⇒ 逐字保持接线前行为。
+    if kind == KIND_TOOL_PROGRESS:
+        from shepherd.gateway import chat_policy as _chat_policy
+        from shepherd.gateway import group_topic as _group_topic
+
+        _ctype = "group" if _group_topic.is_group_chat(chat_id) else "dm"
+        if not _chat_policy.for_chat(_ctype, chat_id).show_tool_progress:
+            print(
+                f"[delivery] 🔇 本对话不输出工具信息（kind={kind} chat={chat_id}）",
+                flush=True,
+            )
+            return
     via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
     try:
         _run_async(_DELIVERY_ENGINE.deliver(
@@ -587,6 +612,18 @@ async def _deliver_out_async(
     """
     if not chat_id or not text:
         return []
+    # 群聊不输出工具信息（与同步版同一判据；见 ``_deliver_out`` 注释）
+    if kind == KIND_TOOL_PROGRESS:
+        from shepherd.gateway import chat_policy as _chat_policy
+        from shepherd.gateway import group_topic as _group_topic
+
+        _ctype = "group" if _group_topic.is_group_chat(chat_id) else "dm"
+        if not _chat_policy.for_chat(_ctype, chat_id).show_tool_progress:
+            print(
+                f"[delivery] 🔇 本对话不输出工具信息（kind={kind} chat={chat_id}）",
+                flush=True,
+            )
+            return []
     via = globals()["adapter"] if adapter is _ADAPTER_UNSET else adapter
     return await _DELIVERY_ENGINE.deliver(
         via, chat_id, text, kind=kind, sender=sender, source=source, title=title,
@@ -1070,6 +1107,115 @@ gateway = create_gateway(
 # 启动时从 runtime.db 恢复活跃 story 绑定（重启不丢会话焦点）
 # Restore active story bindings after gateway creation (focus survives restart).
 _restore_story_bindings()
+
+
+# ═══════════════════════════════════════════════════════════════
+# 群聊止血 · Group chat: bot 自身身份 / 话题 lane
+# ═══════════════════════════════════════════════════════════════
+
+def _bot_identity():
+    """本 bot 自身身份（判「这条群消息有没有 @ 我」）· Cached bot identity.
+
+    来源：``GET /open-apis/bot/v3/info``（权威，进程内缓存）→
+    ``FEISHU_BOT_OPEN_ID`` 等环境变量 → profile 配置（``deployment.feishu_bot_*``）。
+    都拿不到 ⇒ ``known == False`` ⇒ 群聊 fail-closed（一次性 warning，见
+    :mod:`shepherd.gateway.group_admission`）。
+    """
+    _fallback = group_admission.bot_identity_from_env()
+    if not _fallback.known:
+        _fallback = group_admission.bot_identity_from_config(
+            (_profile_config or {}).get("deployment") or {}
+        )
+    return group_admission.resolve_bot_identity(
+        APP_ID,
+        APP_SECRET,
+        base_url=getattr(adapter, "base_url", "") or "",
+        fallback=_fallback,
+    )
+
+
+def _warm_bot_identity() -> None:
+    """启动即解析一次 bot 身份（后台线程；群消息到达时通常是缓存命中）。
+
+    失败**不影响启动**：群聊按 fail-closed 丢弃并在 60s 后自动重试（缓存 TTL），
+    网络恢复即自愈。
+    """
+    try:
+        _identity = _bot_identity()
+        print(
+            f"[group] bot identity: known={_identity.known} source={_identity.source or '-'} "
+            f"open_id={_identity.open_id or '-'}",
+            flush=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - 预热失败绝不影响启动
+        print(f"[group] ⚠️ bot identity warm-up failed: {exc}", flush=True)
+
+
+threading.Thread(target=_warm_bot_identity, daemon=True, name="bot-identity").start()
+
+
+#: 群聊 lane 调度器（懒建；只服务**群聊**消息）
+_GROUP_LANES = None
+_GROUP_LANES_LOCK = threading.Lock()
+
+
+def _group_lane_limit() -> int:
+    """群聊并发上限 · Max concurrent topic lanes for group chats.
+
+    来自 ``gateway.chat.group.max_concurrency``（:mod:`chat_policy` 单一解析器，
+    已夹到 1..4，默认 **2**）。为什么有上限：8 个网关同时放开并发会打爆内存
+    （本机 2.6G 共享 cgroup 的教训），所以这是硬约束。
+
+    **共享模式**（一个网关服务多个 profile）恒为 1：出站身份寄存器是进程级单例，
+    并行两条 lane 会让 A 的署名 / 归属染到 B 的出站消息上 ——
+    宁可慢，不许串。
+    """
+    limit = chat_policy.for_chat("group").max_concurrency
+    try:
+        mode = getattr(getattr(gateway, "router", None), "mode", "standalone")
+    except Exception:  # noqa: BLE001
+        mode = "standalone"
+    if mode != "standalone":
+        return 1
+    return limit
+
+
+def _run_group_item(item) -> None:
+    """一条群聊 lane 条目：置话题锚点 → 走**同一**处理管线 · One group item.
+
+    ``item = (raw, message_id, chat_id, sender)`` —— 与 ``_MSG_QUEUE`` 的条目同形。
+
+    锚点在这里置位（而不是只靠 core）：**这条 lane 的所有出站**（结论、超时告知、
+    空回复提示…）都要落回同一话题 —— 只把 core 内部那一段圈进话题，旁路出站就会
+    漏回主线（群里刷屏）。话题用**同一个**判据函数从载荷算（不另行传参：两处各算
+    一遍迟早漂移）。
+    """
+    _raw, _mid, _chat, _sender = item
+    _msg = (_raw.get("event", {}) or {}).get("message", {}) or {}
+    _policy = chat_policy.for_chat("group", _chat)
+    if _policy.reply_in_thread:
+        _topic = group_topic.topic_id_from_message(_msg, "group") or _mid
+    else:
+        _topic = ""
+    with group_topic.anchor(_topic):
+        _process_message(_raw, _mid, _chat, _sender)
+
+
+def _group_lanes():
+    """取群聊 lane 调度器（幂等）· Get (and lazily build) the group lane scheduler."""
+    global _GROUP_LANES
+    with _GROUP_LANES_LOCK:
+        if _GROUP_LANES is None:
+            _GROUP_LANES = topic_lanes.TopicLanes(
+                _run_group_item,
+                max_concurrency=_group_lane_limit(),
+                name="group-topic",
+            )
+            print(
+                f"[group] topic lanes ready — max_concurrency={_GROUP_LANES.max_concurrency}",
+                flush=True,
+            )
+        return _GROUP_LANES
 
 # ── 非本体消息卡片化 · 接线（设计 §L2.9）· Wire the non-self card layer ────
 # 三件事**各自独立可关**（默认值只写在 config_loader.DEFAULT_CONFIG）:
@@ -3749,6 +3895,26 @@ def _submit_msg(raw: dict, message_id: str, chat_id: str, sender: dict) -> None:
     _start_msg_worker()
     item = (raw, message_id, chat_id, sender)
 
+    # ── 群聊：按话题分 lane（同话题串行、不同话题并行）─────────────────
+    # 群聊**不走** busy 回执 / steer 注入：串行队列的忙闲是**全局单例**状态
+    # （``_TASK_STATE`` / ``_PENDING_STEER``），两条话题 lane 并行时它会串线
+    # —— 宁可群聊没有「排队中」回执，也不让 A 话题的进度出现在 B 话题里。
+    # 判据只看载荷（chat_type），DM 逐字走原路径。
+    _lane_msg = (raw.get("event", {}) or {}).get("message", {}) or {}
+    if str(_lane_msg.get("chat_type") or "") == "group":
+        _policy = chat_policy.for_chat("group", chat_id)
+        if _policy.session_scope == "topic":
+            _topic = group_topic.topic_id_from_message(_lane_msg, "group") or message_id
+        else:
+            # session_scope: chat ⇒ 整群一个会话 ⇒ lane 也按群收敛（仍串行，不乱序）
+            _topic = chat_id or "__group__"
+        print(
+            f"[group] lane submit topic={_topic[:16]}... id={message_id[:16]}...",
+            flush=True,
+        )
+        _group_lanes().submit(_topic, item)
+        return
+
     # 空闲 → 行为与改动前**逐字一致**（不入槽、不回执）
     if not _is_busy():
         _MSG_QUEUE.put(item)
@@ -3811,6 +3977,12 @@ def _stop_msg_worker() -> None:
     """
     try:
         _MSG_QUEUE.put(_MSG_SHUTDOWN_SENTINEL)
+    except Exception:
+        pass
+    # 群聊 lane 一并停收（已经跑起来的条目由 3 秒兜底 os._exit 收尾）
+    try:
+        if _GROUP_LANES is not None:
+            _GROUP_LANES.shutdown(wait=False)
     except Exception:
         pass
 
@@ -3882,7 +4054,15 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     if text.strip() == "/new":
         if chat_id and user_id:
             try:
-                _run_async(gateway.end_session(user_id, chat_id))
+                # 群聊话题 = 会话边界 ⇒ /new 只结束**这个话题**的会话
+                # （不按话题收窄会把同群其他人正在进行的对话一起掐掉）。
+                # 私聊 / session_scope=chat ⇒ 空串 ⇒ 与接线前逐字一致。
+                _new_topic = ""
+                _msg_block = (raw.get("event", {}) or {}).get("message", {}) or {}
+                if str(_msg_block.get("chat_type") or "") == "group":
+                    if chat_policy.for_chat("group", chat_id).session_scope == "topic":
+                        _new_topic = group_topic.topic_id_from_message(_msg_block, "group")
+                _run_async(gateway.end_session(user_id, chat_id, topic_id=_new_topic))
             except Exception:
                 pass
             old_story = _unbind_session_story(chat_id, user_id)
@@ -4619,6 +4799,45 @@ def on_msg(data):
     if sender_type == "bot":
         print(f"[on_msg] skipping bot message", flush=True)
         return
+
+    # ── 群聊准入（@ 门禁 + 表情过滤）· Group admission gate ───────────────
+    # 只有「**直接 @ 本 bot**」的群消息才进管线；表情消息、没有直接 @ 本 bot
+    # 的消息一律**入队前**丢弃（不做模型调用、不建会话、不回复）。
+    # ``@所有人`` **不是**一票否决：``@所有人 + @本bot`` 必须响应（用户口径
+    # 2026-11-30）；只有 ``@所有人`` 而没点名本 bot ⇒ 丢弃（广播不是找我）。
+    # 🔴 位置在入队前：standalone 路由对所有群消息都返回绑定 profile，等管线里再判
+    #    就晚了（钱花了、上下文脏了）。
+    # 🔴 身份未知 ⇒ fail-closed（失败可见，并一次性 warning），绝不退化成
+    #    「任何群消息都回」。
+    _ev_obj = raw.get("event", {}) or {}
+    _msg_obj = _ev_obj.get("message", {}) or {}
+    _chat_type = str(_msg_obj.get("chat_type") or "")
+    # 私聊开关（默认 true ⇒ 逐字不变）：`gateway.chat.dm.enabled: false` 才整类关掉。
+    # 群聊的 `enabled` 由准入判据（admit_group_event）统一处理，不在这里分叉。
+    if _chat_type and _chat_type != "group":
+        if not chat_policy.for_chat(_chat_type, str(_msg_obj.get("chat_id") or "")).enabled:
+            print(
+                f"[on_msg] 🚫 chat disabled by policy (chat_type={_chat_type}) "
+                f"id={message_id[:16]}...",
+                flush=True,
+            )
+            return
+    if _chat_type == "group":
+        chat_id = str(_msg_obj.get("chat_id") or "")
+        group_topic.note_group_chat(chat_id)
+        _policy = chat_policy.for_chat("group", chat_id)
+        _decision = group_admission.admit_group_event(
+            _ev_obj, bot=_bot_identity(), policy=_policy
+        )
+        if not _decision.allowed:
+            if _decision.reason == group_admission.REASON_BOT_IDENTITY_UNKNOWN:
+                group_admission.warn_unknown_identity_once(APP_ID)
+            print(
+                f"[on_msg] 🚫 group message dropped ({_decision.reason}) "
+                f"id={message_id[:16]}...",
+                flush=True,
+            )
+            return
 
     # Dedup: skip already-processed messages
     # 收到时只标记 in-flight（内存级，防同一进程内双投/并发），不落 DB。

@@ -75,6 +75,39 @@ class InboundMessage:
     """List of user IDs mentioned (``@``-tagged) in the message.
     Only populated for group chats."""
 
+    mention_all: bool = False
+    """群聊里是否含 ``@所有人``（飞书 ``@_all``）—— 准入判据要用（广播不是找我）。
+
+    ``False``（默认）与接线前逐字一致；只有飞书适配器在群聊里填。
+    Design: ``docs/design/gateway.md``（群聊止血 · @ 门禁）
+    """
+
+    mention_user_ids: list[str] = field(default_factory=list)
+    """被 @ 的 ``user_id`` 列表（与 :attr:`mentions` 的 ``open_id`` 并列）。
+
+    判「有没有 @ 到本 bot」需要三个维度都试（open_id / user_id / 名字）：
+    不同应用对同一个人分配的 ``open_id`` 不同，而 bot 自身身份的权威来源
+    （``/bot/v3/info``）给的是 ``open_id``；历史载荷里也可能只有 ``user_id``。
+    """
+
+    mention_names: list[str] = field(default_factory=list)
+    """被 @ 的显示名（最后一道兜底；同名误判的代价远小于「完全不理人」）。"""
+
+    thread_id: str = ""
+    """原生话题句柄（飞书 ``omt_…``；空串 = 不在话题里）。
+
+    🔴 只用**原生** ``thread_id`` 判话题，**不**用 ``root_id`` —— 普通「引用回复」
+    也带 ``root_id``，拿它当话题会把每一句引用都误判成新话题。
+    """
+
+    topic_id: str = ""
+    """会话话题标识（群聊 = 线程根 / 本条 message_id；私聊 = 空串）。
+
+    用途：① 会话隔离（不同话题不得共用同一 session）；② 回复落回原话题。
+    私聊恒为空 ⇒ ``SessionManager`` 的行为与接线前逐字一致。
+    Design: ``docs/design/gateway.md``（群聊止血 · 话题会话）
+    """
+
     reply_to: Optional[str] = None
     """Message ID this message is replying to, if any."""
 

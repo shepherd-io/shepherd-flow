@@ -67,6 +67,7 @@ from typing import Any, Callable, Optional
 
 from shepherd.gateway import card_topic
 from shepherd.gateway import card_trace
+from shepherd.gateway import group_topic
 from shepherd.gateway import non_self_card
 from shepherd.gateway import outbound_identity
 from shepherd.gateway import tool_digest
@@ -384,6 +385,15 @@ class DeliveryEngine:
                 if non_self_card.topic_reply_enabled(self.agent)
                 else ""
             )
+            # ── 群聊话题锚点（**第二顺位**）──────────────────────────────
+            # 群聊回复一律进「本条入站所在话题」（网关在管线入口按群聊置位，私聊
+            # 恒为空）⇒ 群里多个话题各自成线，主群里只有「一句提问 + 一条话题回
+            # 复」，不刷屏。
+            # 顺位遵循「先卡片话题、后群话题」：分身唤醒回合的锚点更具体，优先。
+            # 平台不支持话题 / 发失败 ⇒ 仍由 `_send_once` 回落（230071/230072 →
+            # 普通引用回复 → 普通投递），**消息绝不丢**。
+            if not reply_to:
+                reply_to = group_topic.current_anchor()
         # ── ②.5 工具调用摘要 ⇒ 话题回复**不得只有最后结论**（P2.7 · 设计 §八 补正）──
         #    只对**进话题的本体回复**追加（``reply_to`` 非空且不是卡片本身）：
         #    · 卡片 / 主线消息 / 框架事件 / 工具进度 ⇒ **一个字都不动**（接线前形态）

@@ -37,6 +37,7 @@ from typing import Any
 import pytest
 
 import shepherd.flow.db as flow_db
+from shepherd.gateway import group_topic
 from shepherd.gateway import outbound_identity as OI
 from shepherd.gateway import system_message_log as SML
 from shepherd.gateway.delivery import KIND_RESPONSE, KIND_TOOL_PROGRESS, DeliveryEngine
@@ -193,6 +194,10 @@ class _GWExitFixture:
         ns: dict[str, Any] = {
             "Any": Any,
             "KIND_RESPONSE": KIND_RESPONSE,
+            # 群聊静默（群聊止血）：``_deliver_out_async`` 现在按 kind 判「群聊工具
+            # 进度不发」——真模块里这两个名字都是模块级 import，提取命名空间须一并给。
+            "KIND_TOOL_PROGRESS": KIND_TOOL_PROGRESS,
+            "group_topic": group_topic,
             "_ADAPTER_UNSET": object(),
         }
         exec(compile(module, str(RUN_FEISHU_PY), "exec"), ns)

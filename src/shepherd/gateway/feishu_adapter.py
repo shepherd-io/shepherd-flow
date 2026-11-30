@@ -28,6 +28,8 @@ import httpx
 
 from shepherd.feishu import resolve_feishu_base
 from shepherd.gateway import feishu_identity
+from shepherd.gateway import group_admission
+from shepherd.gateway import group_topic
 from shepherd.gateway.adapter_base import (
     PROCESSING_FAILURE,
     InboundMessage,
@@ -876,6 +878,22 @@ class FeishuAdapter(PlatformAdapter):
                 if mid:
                     mentions.append(mid)
 
+        # @ 事实（open_id / user_id / 名字 / @所有人）—— 群聊准入判据要用三维
+        # 一起试：bot 自身身份来自 /bot/v3/info 的 open_id，而历史载荷里可能只有
+        # user_id 或名字。私聊不填（逐字保持接线前形态）。
+        mention_user_ids: list[str] = []
+        mention_names: list[str] = []
+        mention_all = False
+        if chat_type == "group":
+            _facts = group_admission.extract_mention_facts(event)
+            mention_user_ids = list(_facts.user_ids)
+            mention_names = list(_facts.names)
+            mention_all = _facts.mention_all
+
+        # 话题：会话隔离 + 回复落回原话题（唯一判据在 group_topic 里）
+        thread_id = str(msg.get("thread_id") or "")
+        topic_id = group_topic.topic_id_from_message(msg, chat_type)
+
         # Extract reply context — fetch quoted message text · 获取引用消息原文
         reply_to: Optional[str] = None
         reply_to_text: Optional[str] = None
@@ -903,6 +921,11 @@ class FeishuAdapter(PlatformAdapter):
             content=text_content,
             content_type=content_type,
             mentions=mentions,
+            mention_all=mention_all,
+            mention_user_ids=mention_user_ids,
+            mention_names=mention_names,
+            thread_id=thread_id,
+            topic_id=topic_id,
             reply_to=reply_to,
             reply_to_text=reply_to_text,
             raw_payload=event_data,
