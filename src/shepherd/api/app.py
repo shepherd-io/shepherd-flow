@@ -708,6 +708,7 @@ class ApiApp:
                 "parent_issue_id",
                 "flow",
                 "flow_status",
+                "completion_policy",
                 "primary_flow",
                 "phases",
                 "tasks",

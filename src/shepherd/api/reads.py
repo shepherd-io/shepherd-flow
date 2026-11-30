@@ -131,9 +131,41 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+#: ``issues`` 表里 037 才出现的列（老库在 ``ensure_schema()`` 补列之前没有它们）。
+#: 读面按「列在不在」组装：缺列 ⇒ 给常量（空串 / NULL），**不现算**语义。
+_ISSUE_LIFECYCLE_COLUMNS: tuple[tuple[str, str], ...] = (
+    # (列名, 缺列时的常量 SQL)
+    ("lifecycle_version_id", "'' AS lifecycle_version_id"),
+    ("completion_policy", "'' AS completion_policy"),
+    ("verifier_uid", "'' AS verifier_uid"),
+    ("archived_at", "NULL AS archived_at"),
+    ("archive_reason", "'' AS archive_reason"),
+    ("archived_by", "'' AS archived_by"),
+)
+
+
+def _issue_lifecycle_select(conn: sqlite3.Connection) -> str:
+    """``issues`` 生命周期列 + 归档留痕列的 SELECT 片段（**不带**首尾逗号）。
+
+    与 ``_project_columns`` 同一纪律：补列是启动侧 ``ensure_schema()`` 的事，
+    读接口不替它做迁移，但也不能因此 500。
+    """
+    columns = guard.table_columns(conn, "issues")
+    parts = [
+        f"s.{name} AS {name}" if name in columns else fallback
+        for name, fallback in _ISSUE_LIFECYCLE_COLUMNS
+    ]
+    return ", ".join(parts)
+
+
 def _issue_row(row: sqlite3.Row, primary_flow: dict[str, Any] | None = None) -> dict[str, Any]:
     keys = row.keys()
     issue_id = str(row["id"] or "")
+
+    def _text(name: str) -> str:
+        return str(row[name] or "") if name in keys else ""
+
+    lifecycle_version_id = _text("lifecycle_version_id")
     return {
         # 🏷 对外术语：Issue（工作项）。``story_id`` / ``id`` 保留一版兼容
         "issue_id": issue_id,
@@ -150,6 +182,19 @@ def _issue_row(row: sqlite3.Row, primary_flow: dict[str, Any] | None = None) -> 
         "revision": _int(row["revision"]),
         "story_owner": str(row["story_owner"] or ""),
         "assignee": str(row["assignee"] or ""),
+        # ── 037 生命周期基座（快照列 + 归档留痕）─────────────────────────
+        # ``lifecycle_version_id`` 原值透传（空 = 未版本化：表族尚未落地）；
+        # ``lifecycle_version`` 是对外读面沿用的名字，两键同值。
+        "lifecycle_version_id": lifecycle_version_id,
+        "lifecycle_version": lifecycle_version_id,
+        # ``completion_policy`` 空 = 未快照的历史行 —— 读面**不现算**、不按当前
+        # 项目模式倒推（那正是本卡要消灭的歧义）。
+        "completion_policy": _text("completion_policy"),
+        "verifier_uid": _text("verifier_uid"),
+        "archived_at": _text("archived_at"),
+        "archived_at_ms": db_access.local_ms(_text("archived_at")),
+        "archive_reason": _text("archive_reason"),
+        "archived_by": _text("archived_by"),
         "flow": str(row["flow"] or ""),
         # 036：active 主 Flow 投影（没有 ⇒ None）。调用方**不需要**自己从绑定历史里
         # 猜主次 —— 「谁最后写的谁就是主」正是要被消灭的歧义。
@@ -499,6 +544,7 @@ def list_issues(
         " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.parent_issue_id AS parent_issue_id,"
+        f"{_issue_lifecycle_select(conn)},"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM issues s"
         " WHERE s.project_id = ?"
@@ -571,6 +617,7 @@ def get_issue(
         " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.parent_issue_id AS parent_issue_id,"
+        f"{_issue_lifecycle_select(conn)},"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM issues s"
         " WHERE (s.id = ? OR s.issue_key = ?)"

@@ -308,7 +308,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 - `record_verdict` 仍会把任务置 `done`，与“任务四态、无任务级验收”冲突，需要迁移时一起处理。
 - `phase_approval` 已有 `awaiting_approval`，可以承载美术评审/策划配置确认，但还没有“多个审批人”“驳回后按返工边回到哪”的完整语义。
 - ~~建议新增 `flow_version_edges`（`edge_kind=depends_on/rework/handoff`）、Phase 级依赖和 `flow_gate_results`（`gate_kind=integration_acceptance`、`decision=pass/rework`、`rework_targets`），不要只把图塞进 JSON。~~ **阶段依赖部分已落地（036 阶段 3）**：实际表名是实例级的 `flow_phase_edges`（`edge_kind` 同上），`flow_gate_results` 属阶段 4。见 [阶段图](flow-phase-graph.md)。
-- ~~当前 `projects` 没有 `operating_mode`~~ **已落地**：`projects.operating_mode`（`solo` 个人 / `team` 协作，默认 `solo`，老库由 `ensure_schema()` 补列）、读面投影与 `PATCH /v1/projects/{projectId}`（owner）已上线；**模式语义尚未被消费**（完成策略执行仍未落地）。`issues` 仍没有 `lifecycle_version_id` / `completion_policy`；`issues.status` 仍是硬编码字符串。
+- ~~当前 `projects` 没有 `operating_mode`~~ **已落地**：`projects.operating_mode`（`solo` 个人 / `team` 协作，默认 `solo`，老库由 `ensure_schema()` 补列）、读面投影与 `PATCH /v1/projects/{projectId}`（owner）已上线。**模式语义已开始被消费（037 基座）**：`create_issue` 在同一事务里按项目模式解析一次完成策略并快照到 `issues.completion_policy`（`team` ⇒ `independent`、其余 ⇒ `human_confirm`），在途 Issue 不再随项目模式变化；**策略尚未被执行**（`resolved -> done/reopen` 完成确认、归档守卫仍未落地）。`issues` 已带 `lifecycle_version_id` / `completion_policy` / 角色与时间留痕列，但 `lifecycle_versions` 表族未建 ⇒ `lifecycle_version_id` 现状是空串（未版本化）；`issues.status` 仍是硬编码字符串。
 - 当前生产库 139 条 Issue 全部是 `story`，状态只有 `archived` / `done` / `in_progress` / `open`；没有 Bug 生命周期样本，也没有联调验收记录。
 - 单人模式没有“人类完成确认”的独立记录；`record_verdict` 仍可能把任务级验收当成完成。
 
@@ -361,7 +361,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 ## 七、迁移顺序
 
 1. 建 `lifecycle_defs` / `lifecycle_versions` / `lifecycle_states` / `lifecycle_transitions`，种子 `story`、`bug`（初始状态相同，分别版本化）。**（未落地）**
-2. `issues` 加 `lifecycle_version_id`、`completion_policy`、`archive_reason`、`archived_by`。**（未落地）**
+2. `issues` 加 `lifecycle_version_id`、`completion_policy`、`archive_reason`、`archived_by`。**（已落地：037 基座）** 实现见 `flow/db.py::_RUNTIME_COLUMN_DDL`（老库幂等补列）与 `flow/lifecycle_policy.py`（创建时解析，`solo` ⇒ `human_confirm` / `team` ⇒ `independent`，不存 `project_default`）；读面见 `api/reads.py::_issue_row`。历史行留空 = 未快照，不按当前模式倒推。**未落地**：完成确认（`resolved -> done/reopen`）与归档守卫消费这个快照。
    `projects` 加 `operating_mode DEFAULT 'solo'` ~~**（未落地）**~~ **已落地**：建表带 CHECK（仅新建库）、老库走 `_RUNTIME_COLUMN_DDL` 补列（无 CHECK ⇒ 应用层校验 + 读侧兜底），见 `flow/projects.py` / `api/reads.py::_project_row`。
 3. 现有 Issue 按 `type` 绑定默认生命周期版本；旧状态原值保留，历史状态映射为 legacy。**（未落地）**
 4. ~~把 `issue_flow_bindings` 扩成 `flow_bindings`~~ **已落地（036 阶段 1）**：表名不变（仍是 `issue_flow_bindings`，扩六列），旧行机械回填 `binding_role='primary'`、`scope_kind='issue'`、`state='active'`、`origin='legacy'`；空版本/空摘要标 `legacy`；无绑定 Issue 标 `unbound`；确认无重复主 Flow 后再建两条部分唯一索引。见 [绑定主次模型](flow-binding-roles.md)。

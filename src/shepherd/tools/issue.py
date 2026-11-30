@@ -236,6 +236,9 @@ async def create_handler(
             reply_channel="none",
             flow=flow or "",
             type=type_clean if entity == "story" else "story",
+            # 037：把项目模式带进创建 —— 完成策略在**创建时**快照，事后再绑项目
+            # （或项目模式被改）都不能改写它。项目未指定 ⇒ 空串 ⇒ 保守策略。
+            operating_mode=(target_project.operating_mode if target_project else ""),
             flow_matcher=lambda _text: [],
         ))
         s = result_trigger.story

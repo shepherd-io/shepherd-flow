@@ -1093,6 +1093,29 @@ components:
         revision: {type: integer}
         story_owner: {type: string, description: 派发权归属，与项目 owner 角色无关}
         assignee: {type: string}
+        completion_policy:
+          type: string
+          description: >-
+            **创建时**解析出的有效完成策略（快照，之后不随项目 `operating_mode` 变化）：
+            `independent`（协作模式，由独立完成确认人确认）/ `human_confirm`（个人模式，
+            必须人类 Issue owner 确认）。空 = 未快照的历史行；永远不出现 `project_default`
+            （那是解析输入，不是快照值）。
+        lifecycle_version_id:
+          type: string
+          description: >-
+            创建时绑定的生命周期版本。当前 `lifecycle_versions` 表族未落地 ⇒ 空串 =
+            未版本化（读面如实返回，不伪造版本号）。
+        lifecycle_version:
+          type: string
+          deprecated: true
+          description: 兼容别名，恒等于 lifecycle_version_id
+        verifier_uid:
+          type: string
+          description: 完成确认人；空 = 未指定（个人模式投影为人类 Issue owner）
+        archived_at: {type: string, description: "归档时间（本地时间字符串）；空 = 未归档"}
+        archived_at_ms: {type: integer, description: 归档时间的毫秒投影；0 = 未归档}
+        archive_reason: {type: string, description: 归档原因；空 = 未登记}
+        archived_by: {type: string, description: 归档动作执行者 uid；空 = 未登记}
         flow:
           type: string
           description: >-

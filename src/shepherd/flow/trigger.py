@@ -85,6 +85,12 @@ class IssueTrigger:
     # ── Issue 类型（story / bug，走同一条流程）──
     type: str = "story"
 
+    # ── 创建时的项目运行模式（037）──
+    # 只用于**解析一次**完成策略快照（``flow/lifecycle_policy``）：``team`` ⇒
+    # ``independent``，其余 ⇒ ``human_confirm``。空 = 调用方不知道 / 还没绑定项目
+    # ⇒ 保守策略（要求人类确认），不猜模式。
+    operating_mode: str = ""
+
     # ── 流程绑定（阶段 2，可延后）──
     flow: str = ""                    # 显式指定的流程模板名（优先于匹配）
     flow_matcher: Callable[[str], list[str]] | None = None   # 机械匹配器（可注入）
@@ -433,6 +439,7 @@ def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
         flow="",
         flow_status="",
         type=t.type or "story",
+        operating_mode=t.operating_mode or "",
     )
     # 留痕（**登记即留证**）：写库与留痕分两步，留痕失败不影响创建
     # （``claim_owner`` 内部对失败只记 ERROR —— 审计层坏了不让业务停摆）。

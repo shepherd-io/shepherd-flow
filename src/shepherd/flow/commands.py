@@ -69,6 +69,7 @@ from shepherd.flow import authz, events, gate, gate_results, idempotency, subjec
 from shepherd.flow import completion as flow_completion
 from shepherd.flow import db as flow_db
 from shepherd.flow import issues as issue_store
+from shepherd.flow import lifecycle_policy
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
 
@@ -412,6 +413,26 @@ def _project_exists(conn: sqlite3.Connection, project_id: str) -> bool:
         return row is not None
     except sqlite3.Error:
         return False
+
+
+def _project_operating_mode(conn: sqlite3.Connection, project_id: str) -> str:
+    """项目运行模式（``solo`` / ``team``）；读不出来一律空串（= 解析成保守策略）。
+
+    老库可能还没有 ``projects.operating_mode``（补列尚未跑到）⇒ 按缺列组装成空串，
+    与 ``api/reads.py`` 的读侧兜底同一口径：**读面不因补列时序报错**，也不猜模式。
+    这里**只读**，不替 ``ensure_schema()`` 做迁移。
+    """
+    columns = guard.table_columns(conn, "projects")
+    mode_expr = "operating_mode" if "operating_mode" in columns else "'' AS operating_mode"
+    try:
+        row = conn.execute(
+            f"SELECT {mode_expr} FROM projects WHERE id = ?", (str(project_id),)
+        ).fetchone()
+    except sqlite3.Error:
+        return ""
+    if row is None:
+        return ""
+    return str(row["operating_mode"] or "").strip()
 
 
 def _next_fence(conn: sqlite3.Connection, task_id: str) -> int:
@@ -792,10 +813,11 @@ def create_issue(
         "parent_issue_id": parent_s,
         "phases": phase_specs,
     }
-    if flow_s:
-        # 主绑定走 036 表（六列），事务里**不做**迁移（补列/回填自成事务）⇒ 先按
-        # **本次要写的那个库**自愈（``path`` 可能是 App 显式指定的库，不是模块默认库）。
-        flow_db.ensure_schema(path)
+    # 事务里**不做**迁移（补列/回填自成事务）⇒ 先按**本次要写的那个库**自愈
+    # （``path`` 可能是 App 显式指定的库，不是模块默认库）。
+    # 037：``completion_policy`` 也是这类列 —— 传不传 flow 都要写它，所以自愈
+    # **不以 flow 为条件**（老库上否则会炸 no such column）。
+    flow_db.ensure_schema(path)
     try:
         with _transaction(conn, path=path) as conn:
             broken = _precondition(conn, "create_issue")
@@ -806,6 +828,10 @@ def create_issue(
                 return _from_subject(subject)
             if not _project_exists(conn, project_s):
                 return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            # 🔴 完成策略快照与 Issue **同一事务**读同一行项目：判定读与写入不能跨
+            #    事务（提交后模式被人 PATCH 走，就会落出一个「快照 ≠ 创建时事实」的行）。
+            operating_mode_s = _project_operating_mode(conn, project_s)
+            completion_policy_s = lifecycle_policy.resolve_completion_policy(operating_mode_s)
             key, early = _idem_begin(conn, credential, "create_issue", body, idempotency_key)
             if early is not None:
                 return early
@@ -828,9 +854,10 @@ def create_issue(
                 "INSERT INTO issues "
                 "(id, title, content, status, assignee, user_id, source_type, source_ref,"
                 " created_by_incarnation, owner, reply_channel, flow, flow_status,"
-                " created_at, updated_at, revision, project_id, type, parent_issue_id) "
+                " created_at, updated_at, revision, project_id, type, parent_issue_id,"
+                " completion_policy) "
                 "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, ?,"
-                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?, ?)",
+                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?, ?, ?)",
                 (
                     story_id,
                     title_s,
@@ -845,6 +872,7 @@ def create_issue(
                     project_s,
                     type_s,
                     parent_s,
+                    completion_policy_s,
                 ),
             )
             issue_key = issue_store.assign_issue_key(conn, story_id, project_s)
@@ -992,6 +1020,8 @@ def create_issue(
                     "parent_issue_id": parent_s,
                     "flow": flow_s,
                     "flow_status": flow_status_s,
+                    # 037：创建时解析出的完成策略快照（之后不随项目模式变化）
+                    "completion_policy": completion_policy_s,
                     "primary_flow": (
                         {
                             "binding_id": primary_binding.get("binding_id"),

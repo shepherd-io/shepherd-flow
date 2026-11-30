@@ -11,6 +11,7 @@ from typing import Any, Optional
 from shepherd.paths import get_flow_db_path
 
 from . import phase_graph
+from . import lifecycle_policy
 
 
 # ── Data classes ──
@@ -50,6 +51,20 @@ class Issue:
     issue_number: int = 0
     # 父工作项（可选）：bug 所属的需求 / 子任务所属的父 Issue；空 = 顶层
     parent_issue_id: str = ""
+    # ── 生命周期基座（037）· lifecycle baseline ──
+    #: 创建时绑定的生命周期版本；空 = 未版本化（``lifecycle_versions`` 表族尚未落地）
+    lifecycle_version_id: str = ""
+    #: 创建时解析出的有效完成策略：``independent`` / ``human_confirm``；空 = 未快照
+    #: （历史行）。**不存** ``project_default`` —— 那是解析输入，不是快照值。
+    completion_policy: str = ""
+    #: 角色留痕（reporter/creator 创建后不可变；assigner/verifier 随动作变化）
+    reporter_uid: str = ""
+    creator_uid: str = ""
+    assigner_uid: str = ""
+    verifier_uid: str = ""
+    #: 归档留痕：``archived_at`` 是生命周期时间，「谁、为什么」在这两列
+    archive_reason: str = ""
+    archived_by: str = ""
 
 @dataclass
 class FlowPhase:
@@ -346,7 +361,7 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "agent_keys",
 )
 
-#: 新增列的声明（表, 列, DDL）—— 023 / 026 的增量。
+#: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
 #: 新库由上方 ``CREATE TABLE`` 直接带列；老库走 ``ALTER TABLE ADD COLUMN``。
 _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 023
@@ -394,6 +409,29 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 036 · 阶段 3（阶段图的两条非图元数据；存量行默认 = 「无并行批次 / 汇合口径 all」）
     ("flow_phases", "parallel_group", "TEXT NOT NULL DEFAULT ''"),
     ("flow_phases", "join_policy", "TEXT NOT NULL DEFAULT 'all'"),
+
+    # 037（生命周期基座：完成策略快照 + 角色/时间留痕，见
+    # docs/design/work-item-status-and-roles.md §8.1）
+    # 🔴 存量行一律**留空**：空串 = 未快照 / 未登记，读面如实返回，不按今天的
+    #    项目模式倒推历史策略（那会把在途工作项的策略凭空改写）。
+    #    ``completion_policy`` 这里**不带 CHECK** 与 ``projects.operating_mode``
+    #    同理：SQLite 的 ALTER TABLE 只补列、不重跑表级约束 ⇒ 老库永远拿不到
+    #    CHECK；合法值由 ``flow/lifecycle_policy.py`` 写入时保证、读侧兜底。
+    ("issues", "lifecycle_version_id", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "completion_policy", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "reporter_uid", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "creator_uid", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "assigner_uid", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "verifier_uid", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "assigned_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("issues", "resolved_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("issues", "verified_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("issues", "refused_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("issues", "closed_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("issues", "reopen_count", "INTEGER NOT NULL DEFAULT 0"),
+    # 归档留痕：``archived_at`` 是既有列（生命周期），这两列补「谁、为什么」
+    ("issues", "archive_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "archived_by", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 本版本**运行时必需**的列（由 :data:`_RUNTIME_COLUMN_DDL` 派生，不另写一份）。
@@ -566,6 +604,29 @@ def ensure_schema(path: str | None = None) -> None:
             issue_number INTEGER NOT NULL DEFAULT 0,
             parent_issue_id TEXT NOT NULL DEFAULT '',  -- 可选：父工作项（同项目）
             project_id  TEXT NOT NULL DEFAULT '',   -- 唯一真相：Issue 属于哪个项目（创建后不可变）
+            -- 037 · 生命周期基座（docs/design/work-item-status-and-roles.md §8.1）
+            -- 🔴 两张快照列**只在创建时**写：之后项目模式 / 生命周期怎么改都不动这一行。
+            --    ``completion_policy`` 只有 'independent' / 'human_confirm'（不存
+            --    'project_default'）；空串 = 未快照（历史行），读面如实返回。
+            --    值域校验在 flow/lifecycle_policy.py（新库不给 CHECK，理由同
+            --    projects.operating_mode：老库 ALTER 拿不到约束，两库口径要一致）。
+            lifecycle_version_id TEXT NOT NULL DEFAULT '',
+            completion_policy TEXT NOT NULL DEFAULT '',
+            -- 角色留痕（创建后不可变的 reporter/creator 在创建时写；其余在对应动作写）
+            reporter_uid TEXT NOT NULL DEFAULT '',
+            creator_uid  TEXT NOT NULL DEFAULT '',
+            assigner_uid TEXT NOT NULL DEFAULT '',
+            verifier_uid TEXT NOT NULL DEFAULT '',
+            -- 生命周期动作时间（服务端毫秒；0 = 未发生）
+            assigned_at_ms INTEGER NOT NULL DEFAULT 0,
+            resolved_at_ms INTEGER NOT NULL DEFAULT 0,
+            verified_at_ms INTEGER NOT NULL DEFAULT 0,
+            refused_at_ms  INTEGER NOT NULL DEFAULT 0,
+            closed_at_ms   INTEGER NOT NULL DEFAULT 0,
+            reopen_count   INTEGER NOT NULL DEFAULT 0,
+            -- 归档留痕：archived_at 是生命周期列，「谁、为什么」由这两列补
+            archive_reason TEXT NOT NULL DEFAULT '',
+            archived_by    TEXT NOT NULL DEFAULT '',
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             archived_at TEXT
@@ -2209,6 +2270,8 @@ def create_issue(
     created_by_incarnation: str = "",
     owner: str = "",
     type: str = "story",
+    operating_mode: str = "",
+    lifecycle_version_id: str = "",
 ) -> Issue:
     """创建 Story：title（摘要）与 content（完整需求）分开落库。
 
@@ -2226,22 +2289,33 @@ def create_issue(
     本函数同样**只落库、不归一化** —— 归一化与「分身不得担任所有者」的判定在
     ``flow/issue_owner.py``（``normalize_owner`` / ``claim_owner``），
     因为那两件事要读**运行身份**，不是本层能知道的。
+
+    ``operating_mode`` = 创建时**项目**的运行模式，只用来解析一次完成策略快照
+    （``flow/lifecycle_policy.resolve_completion_policy``）：``team`` ⇒
+    ``independent``，其余（含空串 = 还没绑定项目 / 调用方不知道）⇒
+    ``human_confirm``。写进 ``completion_policy`` 之后**不再重算** —— 项目模式
+    后续怎么改都不动这一行（设计 §3.0 / §8.1）。
+    ``lifecycle_version_id`` 同样是创建时快照：``lifecycle_versions`` 表族尚未落地，
+    调用方传什么落什么，空串 = 未版本化，读面如实返回。
     """
     import uuid
     story_id = f"story-{uuid.uuid4().hex[:8]}"
     created_by = (created_by_incarnation or "").strip()
     owner_clean = (owner or "").strip()
+    policy = lifecycle_policy.resolve_completion_policy(operating_mode)
     conn = _connect()
     conn.execute(
         "INSERT INTO issues "
         "(id, title, content, assignee, user_id, source_type, source_ref,"
-        " created_by_incarnation, owner, reply_channel, flow, flow_status, type) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " created_by_incarnation, owner, reply_channel, flow, flow_status, type,"
+        " lifecycle_version_id, completion_policy) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             story_id, title, content, assignee, user_id,
             source_type, source_ref, created_by, owner_clean,
             reply_channel or "none", flow, flow_status,
             (type or "story").strip() or "story",
+            str(lifecycle_version_id or "").strip(), policy,
         ),
     )
     conn.commit()
@@ -3257,6 +3331,14 @@ def _row_to_issue(row: sqlite3.Row) -> Issue:
         issue_key=_col("issue_key"),
         issue_number=int(_col("issue_number", 0) or 0),
         parent_issue_id=_col("parent_issue_id"),
+        lifecycle_version_id=_col("lifecycle_version_id"),
+        completion_policy=_col("completion_policy"),
+        reporter_uid=_col("reporter_uid"),
+        creator_uid=_col("creator_uid"),
+        assigner_uid=_col("assigner_uid"),
+        verifier_uid=_col("verifier_uid"),
+        archive_reason=_col("archive_reason"),
+        archived_by=_col("archived_by"),
     )
 
 
