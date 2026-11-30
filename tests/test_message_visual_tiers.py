@@ -447,7 +447,9 @@ def _auto_args(lm) -> dict:
 
 #: 整族框架事件通知 —— (key, 参数工厂, zh 四要素期望, en 四要素期望)
 #: 四要素 = 「发生了什么(可辨识标记) + 关键事实 + ⚠️影响 + 你可以(含撤销入口)」。
-#: 覆盖 auto_created / advanced / completed / archived / advance_rejected …
+#: 阶段推进类（advanced / advance_rejected / advance_all_done）**例外**：
+#: 只保留「发生了什么」，见 :data:`CONCISE_ADVANCE_CASES`（用户裁定 2026-11-30）。
+#: 覆盖 auto_created / completed / archived …（其余四要素不变）。
 LIFECYCLE_CASES = [
     (
         "story.auto_created",
@@ -456,35 +458,6 @@ LIFECYCLE_CASES = [
          "撤销入口": "回复「归档」即撤销"},
         {"关键事实": "Name: 搭建验收流水线", "影响": "focus has been taken over",
          "撤销入口": 'reply "archive" to undo'},
-    ),
-    (
-        "story.advanced",
-        lambda lm: dict(story_id="story-abc12345", phase_num=2, phase_title="开发"),
-        {"关键事实": "当前阶段 = Phase 2", "影响": "焦点未变", "撤销入口": "归档"},
-        {"关键事实": "current phase = Phase 2", "影响": "Focus unchanged",
-         "撤销入口": "archive"},
-    ),
-    (
-        "story.advance_rejected",
-        lambda lm: dict(story_id="story-abc12345", reason="任务未完成"),
-        {"关键事实": "状态未变更", "影响": "焦点未变", "撤销入口": "重试推进"},
-        {"关键事实": "nothing changed", "影响": "Focus unchanged",
-         "撤销入口": "retry `story_flow(action='advance')`"},
-    ),
-    (
-        "story.advance_all_done",
-        lambda lm: dict(story_id="story-abc12345"),
-        {"关键事实": "全部 Phase 已完成", "影响": "焦点未变", "撤销入口": "归档"},
-        {"关键事实": "every Phase is done", "影响": "Focus unchanged",
-         "撤销入口": "archive"},
-    ),
-    (
-        "story.completed",
-        lambda lm: dict(story_id="story-abc12345"),
-        # 036 上线前补口：完成落在 resolved（执行完成、等待完成确认），不再宣称 done
-        {"关键事实": "执行完成，等待完成确认", "影响": "焦点保持", "撤销入口": "归档"},
-        {"关键事实": "execution complete, awaiting completion confirmation",
-         "影响": "Focus kept", "撤销入口": "archive"},
     ),
     (
         "commands.story_bound",
@@ -563,6 +536,35 @@ MARKER_ZH = "框架事件"
 MARKER_EN = "framework event"
 
 
+#: 阶段推进类事件：只保留「发生了什么」；焦点/下一步提示由卡片承载，不重复。
+CONCISE_ADVANCE_CASES = [
+    (
+        "story.advanced",
+        lambda lm: dict(story_id="story-abc12345", phase_num=2, phase_title="开发"),
+        "已推进到 Phase 2",
+        "advanced to Phase 2",
+    ),
+    (
+        "story.advance_rejected",
+        lambda lm: dict(story_id="story-abc12345", reason="任务未完成"),
+        "推进被拒",
+        "advance rejected",
+    ),
+    (
+        "story.advance_all_done",
+        lambda lm: dict(story_id="story-abc12345"),
+        "所有阶段已完成",
+        "all phases completed",
+    ),
+    (
+        "story.completed",
+        lambda lm: dict(story_id="story-abc12345"),
+        "执行完成",
+        "execution completed",
+    ),
+]
+
+
 class TestFrameworkEventCopy:
     @pytest.mark.parametrize("locale", ["zh", "en"])
     @pytest.mark.parametrize("key,factory,zh_exp,en_exp", LIFECYCLE_CASES)
@@ -580,6 +582,21 @@ class TestFrameworkEventCopy:
         # 结构化多行（不是一句话）
         bullets = [ln for ln in msg.splitlines() if ln.strip().startswith("·")]
         assert len(bullets) >= 3, f"[{locale}] {key} 四要素未分条：{msg!r}"
+
+    @pytest.mark.parametrize("locale", ["zh", "en"])
+    @pytest.mark.parametrize("key,factory,zh_needle,en_needle", CONCISE_ADVANCE_CASES)
+    def test_advance_events_are_concise(self, locale, key, factory, zh_needle, en_needle):
+        """阶段推进事件只留结论：焦点/下一步提示不再重复（卡片已有）."""
+        lm = LocaleManager(locale)
+        msg = lm.t(key, **factory(lm))
+        marker = MARKER_ZH if locale == "zh" else MARKER_EN
+        needle = zh_needle if locale == "zh" else en_needle
+        assert marker in msg
+        assert needle in msg
+        assert "关键事实" not in msg and "Key fact" not in msg
+        assert "焦点" not in msg and "Focus" not in msg
+        assert "你可以" not in msg and "You can" not in msg
+        assert not [ln for ln in msg.splitlines() if ln.strip().startswith("·")]
 
     @pytest.mark.parametrize("locale", ["zh", "en"])
     @pytest.mark.parametrize("key,factory,zh_exp,en_exp", LIFECYCLE_CASES)
