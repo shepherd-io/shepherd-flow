@@ -136,6 +136,54 @@ paths:
               schema: {$ref: "#/components/schemas/ProjectPage"}
         "401": {$ref: "#/components/responses/Unauthorized"}
 
+  /v1/projects/{projectId}:
+    patch:
+      tags: [delivery]
+      summary: 改项目运行模式（solo 个人 / team 协作；owner）
+      description: >-
+        只写 `projects.operating_mode`。本接口**不改** name / description
+        （body 只允许 `operating_mode`，其他字段 400 `unknown_body_field`）。
+        模式只影响**新建** Issue 的默认完成策略的取用口径，不动态改变在途 Issue；
+        「team 模式的完成确认」尚未落地（见 ADR）。
+
+
+        权限：`project:update` = owner。非成员 / 项目不存在 ⇒ 404（不区分，避免探测）；
+        是成员但角色不足 ⇒ 403 `forbidden_role`。
+
+
+        示例（token 由调用方按第 1 节自铸，本契约不写实例凭据）：
+
+
+        ```bash
+        curl -sS -X PATCH "$BASE/v1/projects/$PROJECT_ID" \
+             -H "Authorization: Bearer $TOKEN" \
+             -H 'Content-Type: application/json' \
+             -H 'Idempotency-Key: project-mode-0001' \
+             -d '{"operating_mode": "team"}'
+        # 200 {"id": "project-1a2b3c4d", "name": "shepherd", "role": "owner",
+        #      "operating_mode": "team", "created_at_ms": 1764000000000}
+        ```
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, description: 项目内部 id（project-xxxxxxxx）}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectUpdateInput"}
+      responses:
+        "200":
+          description: 已更新（值未变也返回 200，不写事件）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Project"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/projects/{projectId}/issues:
     get:
       tags: [read]
@@ -985,6 +1033,23 @@ components:
         name: {type: string}
         role: {type: string, enum: [reporter, developer, maintainer, owner]}
         created_at_ms: {type: integer}
+        operating_mode:
+          type: string
+          enum: [solo, team]
+          description: >-
+            项目运行模式 —— `solo` 个人 / `team` 协作。缺列的老库与非法存量值
+            读侧一律兜底为 `solo`（不会返回空串）。只影响**新建** Issue 的默认
+            完成策略取用；不动态改变在途 Issue。
+
+    ProjectUpdateInput:
+      type: object
+      required: [operating_mode]
+      additionalProperties: false
+      properties:
+        operating_mode:
+          type: string
+          enum: [solo, team]
+          description: 目标模式。与当前值相同 ⇒ 200 且不写事件（幂等读回）。
 
     ProjectPage:
       type: object

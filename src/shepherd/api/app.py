@@ -160,10 +160,12 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
     # 拒绝指派（指派三态的第三态）：契约里 requestBody 非必填（reason 可选）
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
+    # 项目运行模式（solo 个人 / team 协作）：owner 才能改，body 只有 operating_mode
+    RouteSpec("PATCH", "/v1/projects/{projectId}", "update_project", body_required=True),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
-#: 契约 20/20 全覆盖之后这张表是**空的**；保留它是因为「差集 == 占位表」这条判据
+#: 契约全覆盖之后这张表是**空的**；保留它是因为「差集 == 占位表」这条判据
 #: 还要继续用 —— 契约以后新增操作，差集立刻非空，那时才又有东西要登记。
 #: 命中后：鉴权 → 传输解析（Content-Type / JSON body / Idempotency-Key / If-Match）
 #: → 统一 501 ``not_implemented``。
@@ -944,6 +946,45 @@ class ApiApp:
             path=self.config.resolved_db_path(),
         )
         return self._command_result(request, credential, result, _DECLINE_FIELDS)
+
+    # ── 写操作 · 项目运行模式（PATCH /v1/projects/{projectId}）──────────────
+
+    def _update_project(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/projects/{projectId}`` —— 改项目运行模式（200 / 400 / 403 / 404）。
+
+        body **只有** ``operating_mode``（``solo`` / ``team``）：白名单之外的字段一律
+        400，不做「顺手也支持 name/description」—— 那会让这条路由变成一个
+        半吊子的通用更新口。权限是 ``project:update``（owner）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"operating_mode"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.update_project(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            operating_mode=_require_text(body, "operating_mode"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        if not result.ok:
+            # 失败走统一映射 + 写侧拒绝审计（project_hidden / forbidden_role 都进账）
+            return self._command_result(request, credential, result, ())
+        data = dict(result.data)
+        return _json(
+            200,
+            {
+                "id": str(data.get("id") or ""),
+                "name": str(data.get("name") or ""),
+                "role": str(data.get("role") or ""),
+                "operating_mode": str(data.get("operating_mode") or "solo"),
+                # 与 GET /v1/projects 同一口径：库里的本地时间文本 ⇒ UTC epoch 毫秒
+                "created_at_ms": db_access.local_ms(str(data.get("created_at") or "")),
+            },
+        )
 
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
 
@@ -1743,6 +1784,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "record_gate_decision": ApiApp._record_gate_decision,
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
+    "update_project": ApiApp._update_project,
 }
 
 
@@ -1812,7 +1854,7 @@ def contract_operations(path: str | Path | None = None) -> frozenset[str]:
 
 
 def served_operations() -> frozenset[str]:
-    """**真正实现**了的操作：读侧 + 已接上命令服务的写侧（指派三态补齐之后 20/20）。"""
+    """**真正实现**了的操作：读侧 + 已接上命令服务的写侧（全部契约操作）。"""
     return frozenset(spec.key for spec in _READ_ROUTES + _IMPLEMENTED_WRITE_ROUTES)
 
 

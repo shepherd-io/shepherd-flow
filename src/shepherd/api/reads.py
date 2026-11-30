@@ -106,12 +106,27 @@ def _int(value: Any) -> int:
         return 0
 
 
+def _normalized_operating_mode(value: Any) -> str:
+    """读侧兜底：``solo`` / ``team`` 之外（含缺列时的空串）一律 ``solo``.
+
+    与 ``flow/projects.py::operating_mode_of`` 同一判据 —— 读面不因老库/脏值报错，
+    也不把非法值原样透给客户端。
+    """
+    mode = str(value or "").strip()
+    return mode if mode in ("solo", "team") else "solo"
+
+
 def _project_row(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": str(row["id"] or ""),
         "name": str(row["name"] or ""),
         "role": str(row["role"] or ""),
-        "created_at_ms": db_access.local_ms(row["created_at"] if "created_at" in row.keys() else ""),
+        "created_at_ms": db_access.local_ms(row["created_at"] if "created_at" in keys else ""),
+        # 项目运行模式：solo 个人 / team 协作（缺列 ⇒ solo，见 _normalized_operating_mode）
+        "operating_mode": _normalized_operating_mode(
+            row["operating_mode"] if "operating_mode" in keys else ""
+        ),
     }
 
 
@@ -378,6 +393,19 @@ def issue_exists(conn: sqlite3.Connection, story_id: str) -> bool:
 
 # ── /v1/projects ─────────────────────────────────────────────────────────
 
+def _project_columns(conn: sqlite3.Connection) -> set[str]:
+    """``projects`` 表**实际**有哪些列（老库缺 ``operating_mode`` ⇒ 如实缺）。
+
+    读面与写面（``flow/projects.py``）都按「列在不在」分支：补列是启动侧
+    ``ensure_schema()`` 的事，读接口不替它做迁移，但也不能因此 500。
+    """
+    try:
+        rows = conn.execute("PRAGMA table_info(projects)").fetchall()
+    except sqlite3.Error:
+        return set()
+    return {str(row[1]) for row in rows}
+
+
 def list_projects(
     conn: sqlite3.Connection,
     uid: str,
@@ -394,9 +422,17 @@ def list_projects(
     after_id = _int(keys[1]) if keys else 0
     placeholder, roles = _role_placeholders(action)
     page_size = pagination.clamp_limit(limit)
+    # 老库可能还没有 operating_mode（ensure_schema 的补列尚未跑到）⇒ 读侧按缺列
+    # 组装：缺列时给常量空串，_project_row 兜底成 solo —— 读面不因补列时序报错。
+    mode_expr = (
+        "p.operating_mode AS operating_mode"
+        if "operating_mode" in _project_columns(conn)
+        else "'' AS operating_mode"
+    )
 
     rows = conn.execute(
         "SELECT p.id AS id, p.name AS name, p.created_at AS created_at,"
+        f" {mode_expr},"
         " pm.role AS role, pm.granted_at_ms AS granted_at_ms, pm.id AS member_id"
         " FROM project_members pm JOIN projects p ON p.id = pm.project_id"
         " WHERE pm.uid = ? AND pm.revoked_at_ms IS NULL"

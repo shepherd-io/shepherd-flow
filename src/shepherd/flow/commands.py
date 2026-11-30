@@ -118,6 +118,7 @@ CODE_INTERNAL_ERROR = "internal_error"
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
 _IDEM_PATH = {
     "create_issue": "flow.commands.create_issue",
+    "update_project": "flow.commands.update_project",
     "dispatch": "flow.commands.dispatch",
     "reassign": "flow.commands.reassign",
     "decline": "flow.commands.decline",
@@ -140,6 +141,7 @@ _IDEM_PATH = {
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
 _REQUIRED_TABLES = {
     "create_issue": ("project_members", "domain_events"),
+    "update_project": ("projects", "project_members"),
     "dispatch": ("project_members", "domain_events"),
     "reassign": ("project_members", "task_claims", "domain_events"),
     "decline": ("project_members", "task_claims", "domain_events"),
@@ -1022,6 +1024,124 @@ def create_issue(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
     except sqlite3.IntegrityError as exc:
         return _fail(CODE_INVALID_ARGUMENT, f"约束冲突：{exc}")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ①b update_project（项目运行模式：solo / team）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 项目运行模式的合法值（与 ``flow/projects.py::VALID_OPERATING_MODES`` 同一判据）。
+#: 命令层独立写一份是为了不把「数据层模块」拖进写事务 —— 两处都必须改。
+OPERATING_MODES: tuple[str, ...] = ("solo", "team")
+
+
+def update_project(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    operating_mode: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改项目运行模式（``PATCH /v1/projects/{projectId}``，``project:update`` = owner）。
+
+    本命令**只写** ``projects.operating_mode`` —— 不写 name / description
+    （那些仍走数据层 ``flow.projects.update_project``），也不消费模式语义：
+    「team 模式的完成策略怎么算」不在本批（ADR 已承认完成确认未落地）。
+
+    判定顺序（顺序即判据）：
+
+    1. 值不合法 ⇒ 400 ``invalid_argument``（``reason=invalid_operating_mode``）——
+       在鉴权**之前**做形状校验：写错的值不应该先换来一条拒绝审计。
+    2. 凭据/账号不合法 ⇒ 401；项目不可见 / 不存在 / 非成员 ⇒ 404
+       （``_verify`` 第 3 级 fail closed，对外统一 ``project_hidden``）。
+    3. 是成员但角色不足 owner ⇒ 403 ``forbidden_role``（不降级成 404）。
+    4. 值未变 ⇒ 200，**不写事件、不动库**（幂等读回）。
+    """
+    mode_s = str(operating_mode or "").strip()
+    if mode_s not in OPERATING_MODES:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"operating_mode 只能是 {' / '.join(OPERATING_MODES)}",
+            reason="invalid_operating_mode",
+        )
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    now = _now(now_ms)
+    body = {"project_id": project_s, "operating_mode": mode_s}
+    try:
+        # 老库补列：启动侧 ensure_schema 已跑过就是空操作；API 单独起在旧库上时
+        # 由这里自愈（与 create_issue 传 flow 时同一手法，绝不手写 ALTER）。
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_project")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project_s, action="project:update"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = work.execute(
+                "SELECT id, name, project_key, created_at, operating_mode"
+                " FROM projects WHERE id = ?",
+                (project_s,),
+            ).fetchone()
+            if row is None:
+                # _verify 的项目级判定已经把「不存在」并进 404，这里只是兜底
+                return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            key, early = _idem_begin(work, credential, "update_project", body, idempotency_key)
+            if early is not None:
+                return early
+
+            before = str(row["operating_mode"] or "").strip() or "solo"
+            changed = before != mode_s
+            if changed:
+                work.execute(
+                    "UPDATE projects SET operating_mode = ? WHERE id = ?", (mode_s, project_s)
+                )
+                _emit(
+                    work,
+                    "project.operating_mode_changed",
+                    "project",
+                    project_s,
+                    subject=subject,
+                    project_id=project_s,
+                    payload={"from": before, "to": mode_s},
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "id": project_s,
+                    "name": str(row["name"] or ""),
+                    "project_key": str(row["project_key"] or ""),
+                    "operating_mode": mode_s,
+                    "role": subject.project_role,
+                    # 原值透传：接口层负责换算成 created_at_ms（读写同一口径）
+                    "created_at": str(row["created_at"] or ""),
+                    "changed": changed,
+                },
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        # 新建库的 CHECK 兜底（老库没有 CHECK，靠上面的值校验）
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"约束冲突：{exc}",
+            reason="invalid_operating_mode",
+        )
 
 
 # ══════════════════════════════════════════════════════════════════════════

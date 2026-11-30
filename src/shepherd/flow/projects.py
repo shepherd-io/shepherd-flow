@@ -52,6 +52,13 @@ ROLE_PRIMARY = "primary"
 ROLE_SECONDARY = "secondary"
 VALID_ROLES = (ROLE_PRIMARY, ROLE_SECONDARY)
 
+#: 项目运行模式：solo 个人 / team 协作（docs/design/work-item-status-and-roles.md）。
+#: 本层只做**值校验与落库**，不消费模式语义（完成策略执行是后续批次的事）。
+OPERATING_MODE_SOLO = "solo"
+OPERATING_MODE_TEAM = "team"
+VALID_OPERATING_MODES = (OPERATING_MODE_SOLO, OPERATING_MODE_TEAM)
+DEFAULT_OPERATING_MODE = OPERATING_MODE_SOLO
+
 #: 项目 id 前缀（与 ``story-<hex8>`` 同款的短 id 风格）
 _ID_PREFIX = "project-"
 
@@ -89,6 +96,8 @@ class Project:
     description: str = ""
     created_by: str = ""
     created_at: str = ""
+    #: ``solo`` 个人 / ``team`` 协作。老行 / 非法值 ⇒ ``solo``（读侧兜底）。
+    operating_mode: str = DEFAULT_OPERATING_MODE
 
 
 @dataclass
@@ -228,10 +237,40 @@ def _ensure_schema() -> None:
 
 # ── 行 -> 数据类 · Row mapping ───────────────────────────────────────
 
+def normalize_operating_mode(value: str) -> str:
+    """**写入值**规范化：只接受（去首尾空白后**逐字**）``solo`` / ``team``；非法 ⇒ :class:`ProjectError`.
+
+    大小写敏感：``"Team"`` 不是 ``team`` —— 读侧兜底会把这种值折成 ``solo``，
+    写入侧若也「宽容」就会让两边对同一个值给出不同答案。
+    不静默回落到 ``solo`` —— 客户端写错一个值却拿到 200，等于告诉它「已生效」。
+    读侧兜底是另一件事（见 :func:`operating_mode_of`）：那里保的是**老行**能读，
+    不是把新写入的错值吞掉。
+    """
+    mode = (value or "").strip()
+    if mode not in VALID_OPERATING_MODES:
+        raise ProjectError(
+            f"operating_mode 只能是 {' / '.join(VALID_OPERATING_MODES)}: {value!r}"
+        )
+    return mode
+
+
+def operating_mode_of(row: sqlite3.Row) -> str:
+    """**读侧兜底**：列缺失（老库 ALTER 前）/ 空 / 非法值 ⇒ ``solo``.
+
+    合法值原样返回。这条与新建库上的 CHECK 是同一判据的两端：库约束保新写入，
+    这里保「读得出来」，中间那一格（老库无 CHECK）由 :func:`normalize_operating_mode`
+    在写入时守住。
+    """
+    keys = row.keys()
+    raw = str(row["operating_mode"] or "").strip() if "operating_mode" in keys else ""
+    return raw if raw in VALID_OPERATING_MODES else DEFAULT_OPERATING_MODE
+
+
 def _row_to_project(row: sqlite3.Row) -> Project:
     return Project(
         id=row["id"], name=row["name"], description=row["description"],
         created_by=row["created_by"], created_at=row["created_at"],
+        operating_mode=operating_mode_of(row),
     )
 
 
@@ -255,24 +294,34 @@ def _fetch_path(path_id: int) -> ProjectPath:
 
 # ── 项目 · Projects ─────────────────────────────────────────────────
 
-def create_project(name: str, description: str = "", created_by: str = "") -> Project:
+def create_project(
+    name: str,
+    description: str = "",
+    created_by: str = "",
+    operating_mode: str = DEFAULT_OPERATING_MODE,
+) -> Project:
     """建项目 · Create a project.
 
     ``name`` 是**调用方按名引用的键**（``story(action='create', ..., project="shepherd")``，§P3）
     ⇒ 全局唯一（``idx_prj_name``）；重复报 :class:`ProjectConflict`。
 
     ``created_by`` 记**归属**（谁建的），与 issues 的创建归属同一意图（可审计）。
+
+    ``operating_mode`` = ``solo``（默认，个人模式）/ ``team``（协作模式）；
+    非法值报 :class:`ProjectError`（**不**静默回落 solo）。
     """
     clean = (name or "").strip()
     if not clean:
         raise ProjectError("项目名不能为空（调用方按名引用，如 project='shepherd'）")
+    mode = normalize_operating_mode(operating_mode)
     _ensure_schema()
     pid = _ID_PREFIX + uuid.uuid4().hex[:8]
     conn = _connect()
     try:
         conn.execute(
-            "INSERT INTO projects (id, name, description, created_by) VALUES (?, ?, ?, ?)",
-            (pid, clean, (description or "").strip(), (created_by or "").strip()),
+            "INSERT INTO projects (id, name, description, created_by, operating_mode)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (pid, clean, (description or "").strip(), (created_by or "").strip(), mode),
         )
         conn.commit()
     except sqlite3.IntegrityError as exc:
@@ -318,9 +367,16 @@ def list_projects() -> list:
 
 
 def update_project(
-    ref: str, *, name: Optional[str] = None, description: Optional[str] = None
+    ref: str,
+    *,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    operating_mode: str | None = None,
 ) -> Project:
-    """改项目（改名 / 改描述）· Update a project. 未给出的字段**不动**。"""
+    """改项目（改名 / 改描述 / 改运行模式）· Update a project. 未给出的字段**不动**.
+
+    ``operating_mode`` 只接受 ``solo`` / ``team``（非法 ⇒ :class:`ProjectError`）。
+    """
     project = get_project(ref)
     sets, params = [], []
     if name is not None:
@@ -332,6 +388,9 @@ def update_project(
     if description is not None:
         sets.append("description = ?")
         params.append((description or "").strip())
+    if operating_mode is not None:
+        sets.append("operating_mode = ?")
+        params.append(normalize_operating_mode(operating_mode))
     if not sets:
         return project
     conn = _connect()

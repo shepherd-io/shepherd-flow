@@ -1,7 +1,7 @@
 """契约 ↔ 实现一致性 · 写侧（批次 A 骨架 + B claims + C run + D 交付验收 + E 改派/查询
 + 指派三态补齐：decline）。
 
-真源只有一个：``docs/contracts/api-v1.yaml``（20 个操作）。本文件把它当**账本**逐条
+真源只有一个：``docs/contracts/api-v1.yaml``（每个操作一条）。本文件把它当**账本**逐条
 对账，判据分四层：
 
 1. **每个契约操作都得有归属** —— 要么在实现位（读侧 handler / 已接命令服务的写侧），
@@ -18,7 +18,7 @@
 清单的构成变化：批次 A 的 12 个未实现 = 11 个写 + 幂等结果查询；批次 B 接上 claims
 三件后剩 9 个；批次 C 接上 run 四件后剩 5 个；批次 D 接上交付 / 验收三件后剩 2 个；
 批次 E 接上改派 + 幂等结果查询后剩 **0 个**。指派三态补齐再 +1 个契约操作
-（``POST /v1/tasks/{taskId}/decline``）并同批落地 ⇒ 契约 20/20 全覆盖，
+（``POST /v1/tasks/{taskId}/decline``）并同批落地 ⇒ 契约全覆盖，
 占位表仍为空。
 """
 
@@ -39,7 +39,7 @@ from shepherd.api.app import Config
 
 #: 🔴 未实现清单（显式账本）。差集与它必须**逐字相等**：
 #: 契约新加操作 ⇒ 这里少一条 ⇒ 红；实现已接上 ⇒ 这里多一条 ⇒ 也红。
-#: 批次 E 之后为空集：契约里的 20 个操作全部有实现位（指派三态补齐再加一个 decline）。
+#: 批次 E 之后为空集：契约里的每个操作都有实现位（指派三态补齐再加一个 decline）。
 PENDING_WRITE_OPS: frozenset[str] = frozenset()
 
 #: 批次 B **已销账**的 claims 三件 + 批次 C **已销账**的 run 四件 + 批次 D
@@ -63,6 +63,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions",
         "POST /v1/tasks/{taskId}/reassign",
         "POST /v1/tasks/{taskId}/decline",
+        # 项目运行模式（solo / team）：owner 才可改
+        "PATCH /v1/projects/{projectId}",
     }
 )
 
@@ -159,6 +161,14 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/tasks/task-1/decline",
         {"reason": "not-my-area"},
+    ),
+    # 项目运行模式：样例主体是 developer（非 owner）⇒ 403 forbidden_role，不是 501；
+    # 正面语义（默认 solo / solo↔team / 非法值 400 / owner 200）由
+    # test_api_project_operating_mode.py 覆盖
+    "PATCH /v1/projects/{projectId}": (
+        "PATCH",
+        "/v1/projects/prj-1",
+        {"operating_mode": "team"},
     ),
 }
 

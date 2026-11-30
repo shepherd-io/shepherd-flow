@@ -384,6 +384,11 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("issues", "issue_number", "INTEGER NOT NULL DEFAULT 0"),
     # 034（项目级 Issue 编号：项目 KEY）
     ("projects", "project_key", "TEXT NOT NULL DEFAULT ''"),
+    # 项目运行模式（solo 个人 / team 协作）：存量行默认 solo（= 既有行为）。
+    # 🔴 这里**不带 CHECK**：SQLite 的 ALTER TABLE ADD COLUMN 只补列、不重跑表级
+    #    约束 ⇒ 老库永远拿不到 CHECK。合法值由 projects.py 写入时校验、
+    #    reads._project_row 读时兜底（非法/缺失 ⇒ solo），两处都在应用层。
+    ("projects", "operating_mode", "TEXT NOT NULL DEFAULT 'solo'"),
     # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
     ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
     # 036 · 阶段 3（阶段图的两条非图元数据；存量行默认 = 「无并行批次 / 汇合口径 all」）
@@ -721,7 +726,14 @@ def ensure_schema(path: str | None = None) -> None:
             project_key TEXT NOT NULL DEFAULT '',           -- Issue 编号前缀（如 PAY），空 = 尚未分配
             description TEXT NOT NULL DEFAULT '',
             created_by  TEXT NOT NULL DEFAULT '',
-            created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            -- 项目运行模式（solo 个人 / team 协作）。只影响**新建** Issue 的默认
+            -- 完成策略，不动态改变在途 Issue（docs/design/work-item-status-and-roles.md §293）。
+            -- CHECK 只在**新建库**上生效：老库走 ALTER TABLE 补列（SQLite 的
+            -- ADD COLUMN 不重跑表级约束）⇒ 应用层 projects.py 与读侧投影各自
+            -- 校验/兜底，见 _RUNTIME_COLUMN_DDL 的 operating_mode 条目。
+            operating_mode TEXT NOT NULL DEFAULT 'solo'
+                CHECK (operating_mode IN ('solo', 'team'))
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_name ON projects(name);
         -- idx_prj_key 必须在 project_key 补列之后建（老库没有该列），见 034 块
