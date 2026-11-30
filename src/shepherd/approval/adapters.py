@@ -44,6 +44,7 @@ i18n：所有用户可见文案走 `locales.t()`（approval.* 命名空间），
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -53,7 +54,11 @@ from ..message_form import KIND_APPROVAL, Action, RichForm
 from .engine import ApprovalRequest
 
 # 富形态出口签名 · Rich-form egress: send_rich_fn(chat_id, form: RichForm) -> Any
+# 支持可选 ``reply_to`` 的出口可多收一个关键字（用于把审批卡挂进本轮话题）。
 SendRichFn = Callable[..., Any]
+
+#: 当前话题锚点提供者 · Reply-topic provider: reply_to_fn() -> "om_..."
+ReplyToFn = Callable[[], str]
 
 #: 无会话上下文时的回落目标 · Fallback-target provider: home_channel_fn() -> ""
 HomeChannelFn = Callable[[], str]
@@ -268,6 +273,9 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         home_channel_fn: **无会话上下文时的回落目标** —— ``() -> chat_id``。
             默认 = :func:`default_home_channel`（本 profile 的 home channel，
             单一真源）；测试可注入固定值 / ``lambda: ""`` 表示「没配」。
+        reply_to_fn: **话题锚点提供者** —— ``() -> message_id``。有值 ⇒ 审批卡
+            以话题回复发出（跟随本轮群话题）；空 / 异常 ⇒ 普通发送（fail-soft，
+            审批卡绝不因话题失败丢掉）。
     """
 
     # 按钮 value 的 key · Button value keys (aligned with run_feishu dispatch)
@@ -279,13 +287,38 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         send_rich_fn: SendRichFn | None = None,
         locale: str | None = None,
         home_channel_fn: HomeChannelFn | None = None,
+        reply_to_fn: ReplyToFn | None = None,
     ):
         self._send_rich_fn = send_rich_fn
         self.locales = LocaleManager(locale)
         #: 无会话上下文 ⇒ 回落这里（默认读本 profile 的 home channel）
         self._home_channel_fn: HomeChannelFn = home_channel_fn or default_home_channel
+        #: 本轮话题锚点（群聊）；默认空 ⇒ 普通发送（DM / 无话题行为不变）
+        self._reply_to_fn: ReplyToFn = reply_to_fn or (lambda: "")
 
     # ── 发送 · Send ──
+
+    def _resolve_reply_to(self) -> str:
+        """读本轮话题锚点；任何异常都当「没有话题」（fail-soft）."""
+        try:
+            value = self._reply_to_fn()
+        except Exception:
+            return ""
+        return str(value or "").strip()
+
+    async def _invoke_send_rich(self, target: str, form: Any, reply_to: str) -> Any:
+        """调用富形态出口；出口支持 ``reply_to`` 时才传，兼容旧的两参出口."""
+        if reply_to:
+            try:
+                params = inspect.signature(self._send_rich_fn).parameters
+                supports = "reply_to" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supports = False
+            if supports:
+                return await self._send_rich_fn(target, form, reply_to=reply_to)
+        return await self._send_rich_fn(target, form)
 
     async def send_approval_request(self, chat_id: str, req: ApprovalRequest) -> bool:
         """发送审批（**意图 ⇒ 富形态出口**）· Send the approval rich form.
@@ -336,8 +369,9 @@ class FeishuApprovalAdapter(ApprovalAdapter):
 
         form = build_approval_intent(req, locale=self.locales.lang)
         digest_src = intent_digest_text(form)
+        reply_to = self._resolve_reply_to()
         try:
-            returned = await self._send_rich_fn(target, form)
+            returned = await self._invoke_send_rich(target, form, reply_to)
         except Exception as exc:
             reason = _scrub(exc)
             if fallback_reason:

@@ -22,12 +22,12 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from ..locales import LocaleManager
 from ..message_form import CONTENT_MARKDOWN
-from . import card_topic
+from . import card_topic, chat_policy, group_topic
 from .adapter_base import edit_limit_per_message, has_edit_capability
 from .delivery import MAX_MSG_LEN
 
@@ -1264,6 +1264,34 @@ def tool_group_flush_lines() -> int:
 _TOOL_GROUP_MAX_LEN = MAX_MSG_LEN
 
 
+@dataclass
+class _ToolGroupState:
+    """一个群聊话题的「工具组」状态 · Tool-group state for one chat+topic.
+
+    为什么按 ``(chat_id, topic)`` 分开：群聊 lane 允许**跨话题并发**。状态如果
+    仍是单例字段，两条 lane 会互相盖掉 ``_group_msg_id`` / ``_group_lines``，
+    表现为 A 话题的工具行续写到 B 话题、或 A 的工具组被 B 的回复提前封组。
+    """
+
+    chat_id: str
+    anchor: str
+    msg_id: str = ""
+    lines: list[str] = field(default_factory=list)
+    flushed: int = 0
+    edits: int = 0
+    last_edit_ts: float = 0.0
+    last_sent: float = 0.0
+    timer: Any = None
+
+
+#: 当前回合的 chat_id（ContextVar，随 ``_run_async`` 的上下文快照进处理线程）。
+#: 单例 reporter 的 ``self.chat_id`` 只是兼容/测试用的「最后一次设置」；运行期
+#: 一律读这里，否则两条群 lane 并发时后一条会把前一条的目标改掉。
+_CURRENT_CHAT: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "feishu_status_chat_id", default=""
+)
+
+
 class FeishuStatusReporter(StatusReporter):
     """Feishu output — errors, completion, and optionally tool progress.
 
@@ -1300,38 +1328,112 @@ class FeishuStatusReporter(StatusReporter):
         super().__init__(locale=locale)
         self.adapter = adapter
         self.chat_id = chat_id
+        # 直接构造（测试 / 库内嵌）没有后续 ``set_chat_id`` ⇒ 让当前上下文从构造
+        # 参数起步；生产网关随后每条消息都会再 set 一次（覆盖这里）。
+        _CURRENT_CHAT.set((chat_id or "").strip())
         self.throttle_sec = throttle_sec
-        self._last_sent: float = 0.0
         self.show_tools = show_tools
         self.show_response_stats = False  # 默认关闭（飞书对话场景不适合显示字符数）
-        # ── 工具组状态 · Tool-group state（仅「有编辑能力」时使用）──
-        # ``_group_lines`` 是**累积行全文**（不是增量）：每次编辑都写全量 ⇒ 幂等，
-        # 节流窗口内只更新缓冲、**不丢内容**；``_group_flushed`` 记住「已经写进
+        # ── 工具组状态 · Tool-group state（按 chat+topic 隔离）──
+        # ``lines`` 是**累积行全文**（不是增量）：每次编辑都写全量 ⇒ 幂等，
+        # 节流窗口内只更新缓冲、**不丢内容**；``flushed`` 记住「已经写进
         # 那条消息的行数」⇒ 编辑失败降级时才知道**哪些行还没被看见**。
         self.edit_interval_sec = (
             tool_group_edit_interval() if edit_interval_sec is None else edit_interval_sec
         )
         #: 「攒够就刷」行数阈值（对齐 Hermes 的 buffer_threshold —— 有阈值才不会空等）
         self.flush_lines = tool_group_flush_lines() if flush_lines is None else flush_lines
-        self._group_msg_id: str = ""
-        self._group_lines: list[str] = []
-        self._group_flushed: int = 0
-        #: 本条组消息**已成功编辑次数** —— 平台对单条消息有硬上限（适配器给出
-        #: ``edit_max_per_message``，实测飞书 20 次）⇒ 达到前**主动换组**
-        #: （设计 §2.8.2 ③ 第 7 类封组事件）。
-        self._group_edits: int = 0
-        self._last_edit_ts: float = 0.0
-        self._edit_timer: Any = None
-        #: 同一条消息必须**串行编辑**（实测并发编辑同一消息触发 500/2200 竞态）
+        self._states: dict[tuple[str, str], _ToolGroupState] = {}
+        self._states_lock = threading.Lock()
+        #: 同一条消息必须**串行编辑**（实测并发编辑同一消息触发 500/2200 竞态）。
+        #: 跨状态共用一把锁即可：编辑是短操作，隔离的是**状态**不是这个锁。
         self._edit_lock = threading.Lock()
+
+    def _current_chat_id(self) -> str:
+        """当前回合的目标会话（ContextVar 优先，兼容构造参数/测试）."""
+        return _CURRENT_CHAT.get() or (self.chat_id or "")
+
+    def _state_key(self) -> tuple[str, str]:
+        return (self._current_chat_id(), self._topic_anchor())
+
+    def _state(self) -> _ToolGroupState:
+        """取当前 ``(chat, topic)`` 的工具组状态（懒建）· Current group state."""
+        key = self._state_key()
+        with self._states_lock:
+            state = self._states.get(key)
+            if state is None:
+                state = _ToolGroupState(chat_id=key[0], anchor=key[1])
+                self._states[key] = state
+            return state
+
+    # ── 兼容属性 · Compatibility accessors（测试 / 旧排障脚本直接读这些字段）──
+    @property
+    def _group_msg_id(self) -> str:
+        return self._state().msg_id
+
+    @_group_msg_id.setter
+    def _group_msg_id(self, value: str) -> None:
+        self._state().msg_id = value
+
+    @property
+    def _group_lines(self) -> list[str]:
+        return self._state().lines
+
+    @_group_lines.setter
+    def _group_lines(self, value: list[str]) -> None:
+        self._state().lines = value
+
+    @property
+    def _group_flushed(self) -> int:
+        return self._state().flushed
+
+    @_group_flushed.setter
+    def _group_flushed(self, value: int) -> None:
+        self._state().flushed = value
+
+    @property
+    def _group_edits(self) -> int:
+        return self._state().edits
+
+    @_group_edits.setter
+    def _group_edits(self, value: int) -> None:
+        self._state().edits = value
+
+    @property
+    def _last_edit_ts(self) -> float:
+        return self._state().last_edit_ts
+
+    @_last_edit_ts.setter
+    def _last_edit_ts(self, value: float) -> None:
+        self._state().last_edit_ts = value
+
+    @property
+    def _edit_timer(self) -> Any:
+        return self._state().timer
+
+    @_edit_timer.setter
+    def _edit_timer(self, value: Any) -> None:
+        self._state().timer = value
+
+    @property
+    def _last_sent(self) -> float:
+        return self._state().last_sent
+
+    @_last_sent.setter
+    def _last_sent(self, value: float) -> None:
+        self._state().last_sent = value
 
     def set_chat_id(self, chat_id: str) -> None:
         """Update target chat ID for the current message context.
 
         换会话上下文 = **新的一轮**（每条入站消息前调用一次）⇒ 先封上一轮的组：
         否则本轮的工具行会续写到**上一轮那条消息**上（跨轮污染）。
+
+        ``chat_id`` 同时写 ContextVar：两条群 lane 并行时，后一条的
+        ``set_chat_id`` 不会改掉前一条的目标（``self.chat_id`` 只留作兼容）。
         """
         self.break_tool_group("chat_context")
+        _CURRENT_CHAT.set((chat_id or "").strip())
         self.chat_id = chat_id
 
     # ── 工具组：一条消息、内容演进 · Tool group（设计 §2.8.2 ②③④）──────────
@@ -1352,41 +1454,84 @@ class FeishuStatusReporter(StatusReporter):
         """
         return edit_limit_per_message(self.adapter)
 
-    def _at_edit_limit(self) -> bool:
+    def _at_edit_limit(self, state: _ToolGroupState | None = None) -> bool:
         """本条组消息是否**已用满**编辑次数（未知上限 ⇒ 永远 ``False``）.
 
         达到后该消息**永久不可编辑**，所以判据用在「写入之前」：主动换组，
         而不是撞上永久失败再降级（设计 §2.8.2 ③④）。
         """
+        state = state or self._state()
         limit = self._edit_limit()
-        return bool(limit) and self._group_edits >= limit
+        return bool(limit) and state.edits >= limit
 
-    def _send_line(self, text: str) -> str:
+    def _tool_progress_allowed(self) -> bool:
+        """本轮是否允许输出工具进度 · Is tool progress allowed here?
+
+        **群聊的唯一判据** = :mod:`chat_policy` 的 ``group.show_tool_progress``
+        （可按 ``rules.<chat_id>`` 单群覆盖）。私聊保持接线前行为（允许）。
+
+        为什么放在状态层而不是只在 ``_deliver_out``：状态层的工具行是**另一条
+        出站路径**（``_send_line`` → 适配器），不经过统一投递层；只在投递层加门
+        会漏掉这里（2026-11-30 群聊实测：群策略关，工具组仍落主线）。
+        """
+        if not self._current_chat_id() or not group_topic.is_group_chat(
+            self._current_chat_id()
+        ):
+            return True
+        return bool(
+            chat_policy.for_chat("group", self._current_chat_id()).show_tool_progress
+        )
+
+    def _topic_anchor(self) -> str:
+        """本轮状态行的落点话题 · Topic anchor for status lines.
+
+        两个锚点**语义不同**，不能只读一个：
+
+        - ``card_topic``：分身回报卡片 / 本体对卡片的回复（进程级，带 chat 校验）
+        - ``group_topic``：群聊入站消息所在话题（ContextVar，随本轮上下文传播）
+
+        优先级保持既有行为：卡片锚点优先；卡片锚点不属于当前会话（并发 lane
+        串台）⇒ 丢弃；否则用群话题锚点。都没有 ⇒ 空串 ⇒ 主线（DM / 人类对话
+        行为不变）。
+        """
+        card = card_topic.current()
+        if card:
+            card_chat = card_topic.chat_id()
+            if not card_chat or card_chat == self._current_chat_id():
+                return card
+        return group_topic.current_anchor()
+
+    def _send_line(self, text: str, *, state: _ToolGroupState | None = None) -> str:
         """经**通道协议**发一条新消息 ⇒ 返回 ``message_id``（``""`` = 没句柄/失败）.
 
         - 形态由**适配器**决定（本层只说「发一条文本」）—— 出站路径统一，编辑同理：
           编辑也走适配器，**上层不出现平台特有知识、不新增直发点**。
-        - **话题隔离**（用户裁定 2026-09-27）：锚点已置位 ⇒ 本轮是**分身唤醒的本体**
-          ⇒ 工具行也投进卡片话题（与结论同处一处，不与人类会话混在一起）。
-          锚点为空（人类对话）⇒ 逐字走主线，**行为不变**。
+        - **话题隔离**：锚点已置位 ⇒ 工具行也投进本轮话题（与结论同处一处，
+          不与人类会话混在一起）。锚点为空（DM / 无话题）⇒ 逐字走主线。
           话题回复失败 ⇒ **回落主线**（状态上报失败不得丢内容）。
+        - ``state`` 显式传入时用它的 chat/anchor（尾边沿补刷定时器线程没有
+          ContextVar，必须把状态带过去，不能用空上下文重算）。
         - 异常静默（状态上报失败不得拖垮网关）；拿不到句柄 ⇒ 调用方按「无句柄」
           处理（不开组 / 逐条发），**绝不假装成功**。
         """
-        if not self.adapter or not self.chat_id or not text:
+        state = state or self._state()
+        chat_id = state.chat_id
+        if not self.adapter or not chat_id or not text:
             return ""
         try:
             result = None
-            anchor = card_topic.current()
+            anchor = state.anchor
             if anchor and hasattr(self.adapter, "reply_text_sync"):
-                result = self.adapter.reply_text_sync(anchor, text)
+                result = self.adapter.reply_text_sync(
+                    anchor, text, reply_in_thread=True
+                )
                 if not getattr(result, "success", False):
                     result = None  # 话题回复没成 ⇒ 回落主线（绝不丢内容）
             if result is None:
-                result = self.adapter.send_text_sync(self.chat_id, text)
+                result = self.adapter.send_text_sync(chat_id, text)
         except Exception:
             return ""  # Don't crash the gateway just because status reporting fails
-        self._last_sent = time.time()
+        state.last_sent = time.time()
         return str(getattr(result, "message_id", "") or "")
 
     def break_tool_group(self, kind: str = "", target: str = "") -> None:
@@ -1394,59 +1539,48 @@ class FeishuStatusReporter(StatusReporter):
 
         - 先把未刷出的行刷进组消息（编辑），**再**封组 ⇒ 内容不丢
         - 空组 ⇒ 纯 no-op（可在任何事件上无条件调用，零副作用）
-        - ``target`` 非空且与当前会话不同 ⇒ **不封**（别的会话的消息不打断本会话的组）
-
-        Args:
-            kind: 中断事件种类（只用于留痕/排障：``force`` / ``overflow`` /
-                ``framework_event`` / ``level:error`` / 投递层回传的 ``kind`` …）。
-            target: 该消息的会话；不传（``""``）⇒ 不判会话。
+        - ``target`` 非空且与当前话题的会话不同 ⇒ **不封**（别的会话的消息不打断
+          当前话题的组；按 ``state.chat_id`` 判，不读全局 ``self.chat_id``）
         """
-        if not self._group_msg_id and not self._group_lines:
+        state = self._state()
+        if not state.msg_id and not state.lines:
             return
-        if target and self.chat_id and target != self.chat_id:
+        if target and state.chat_id and target != state.chat_id:
             return
-        self.flush_tool_group()
-        # ── 留痕 · Trace ──
-        # `kind` 一直号称"用于留痕/排障"，却从不落日志 ⇒ "为什么又换了一条消息"
-        # 只能靠肉眼推断、改节流参数也只能凭感觉。留一行：原因 ＋ 组内行数 ＋
-        # 已编辑次数（参数前后可直接对量）。
+        self.flush_tool_group(state)
         print(
             f"[status] 工具组封组（原因={kind or 'unspecified'}；"
-            f"组内 {len(self._group_lines)} 行 / 已编辑 {self._group_edits} 次）",
+            f"组内 {len(state.lines)} 行 / 已编辑 {state.edits} 次）",
             flush=True,
         )
-        self._reset_group()
+        self._reset_group(state)
 
-    def flush_tool_group(self) -> bool:
+    def flush_tool_group(self, state: _ToolGroupState | None = None) -> bool:
         """把累积行刷成一次编辑（内容 = **组内全文**）· Flush accumulated lines.
 
-        Returns:
-            ``True`` = 已刷出（或本来无需刷）；``False`` = 编辑失败 ⇒ **已按设计降级**
-            （未刷出的行逐条发出 + 封组 + 留痕）。
+        ``state`` 由尾边沿补刷定时器显式传入（定时器线程没有当前回合的
+        ContextVar，不能重新解析 ``(chat, topic)``）。
         """
-        self._cancel_edit_timer()
-        if not self._group_msg_id or self._group_flushed >= len(self._group_lines):
+        state = state or self._state()
+        self._cancel_edit_timer(state)
+        if not state.msg_id or state.flushed >= len(state.lines):
             return True
-        if self._at_edit_limit():
+        if self._at_edit_limit(state):
             # 本条消息的编辑次数**已用满** ⇒ 不再去撞平台（撞了 = 永久不可编辑）：
             # 未刷出的行按新消息逐条发出 ＋ 封组 ＋ 留痕（设计 §2.8.2 ③④）
-            self._degrade_tool_group(reason_hint="单条消息编辑次数已用完")
+            self._degrade_tool_group("单条消息编辑次数已用完", state)
             return False
-        if not self._edit_group_message("\n".join(self._group_lines)):
-            self._degrade_tool_group()
+        if not self._edit_group_message(state, "\n".join(state.lines)):
+            self._degrade_tool_group("", state)
             return False
-        self._group_flushed = len(self._group_lines)
-        self._last_edit_ts = time.time()
+        state.flushed = len(state.lines)
+        state.last_edit_ts = time.time()
         return True
 
-    def _edit_group_message(self, text: str) -> bool:
-        """调**适配器**编辑组消息（串行化；异常不抛）· Edit the group message.
-
-        串行：同一条消息并发编辑会触发服务端竞态（实测 ``HTTP 500/code 2200``）。
-        失败原因由适配器留在 ``last_edit_error``（上层不需要懂平台错误码）。
-        """
+    def _edit_group_message(self, state: _ToolGroupState, text: str) -> bool:
+        """调**适配器**编辑组消息（串行化；异常不抛）· Edit the group message."""
         adapter = self.adapter
-        message_id = self._group_msg_id
+        message_id = state.msg_id
         if adapter is None or not message_id:
             return False
         with self._edit_lock:
@@ -1455,131 +1589,109 @@ class FeishuStatusReporter(StatusReporter):
             except Exception:
                 return False
         if edited:
-            # 记成功次数：平台对单条消息的编辑次数有**硬上限**（实测飞书 20 次，
-            # 超出后永久失败）⇒ 达到前主动换组（设计 §2.8.2 ③）
-            self._group_edits += 1
+            # 记成功次数：平台对单条消息的编辑次数有**硬上限** ⇒ 达到前主动换组
+            state.edits += 1
         return edited
 
     def _append_tool_line(self, line: str, *, force: bool = False) -> None:
-        """工具行 ⇒ 追加进工具组（一条消息、内容演进）· Append a tool line.
-
-        - 未开组 / 已封组 ⇒ **发新消息**（= 开新组），记下组消息 id
-        - 已开组 ⇒ 缓冲 ＋ 编辑（编辑频率节流由 :meth:`_maybe_flush_edit` 负责）
-        - ``force=True``（审批类 ⏳／✅）⇒ **封组** ＋ **自成一条消息**（既有可见性不变）
-        - **已达单条消息编辑次数上限** ⇒ **主动封组**（不等失败 —— 超出后该消息永久
-          不可编辑），本行开新组
-        - 累积超长度上限 ⇒ **自动封组**（对齐参考实现的 overflow 行为），本行开新组
-        """
+        """工具行 ⇒ 追加进工具组（一条消息、内容演进）· Append a tool line."""
+        state = self._state()
         if force:
             self.break_tool_group("force")
-            self._send_line(line)
+            self._send_line(line, state=state)
             return
-        if not self._group_msg_id:
-            self._open_tool_group(line)
+        if not state.msg_id:
+            self._open_tool_group(state, line)
             return
-        if self._at_edit_limit():
+        if self._at_edit_limit(state):
             # ③ 第 7 类封组事件：**达到编辑次数上限 ⇒ 主动开新组**
-            # （平台对单条消息的编辑次数有**硬上限**，超出后该消息永久不可编辑 ——
-            #  不能等失败才处理，否则白跑 3 次重试再降级）
             self.break_tool_group("edit_limit")
-            self._open_tool_group(line)
+            self._open_tool_group(state, line)
             return
-        if self._group_len() + 1 + len(line) > _TOOL_GROUP_MAX_LEN:
+        if self._group_len(state) + 1 + len(line) > _TOOL_GROUP_MAX_LEN:
             self.break_tool_group("overflow")
-            self._open_tool_group(line)
+            self._open_tool_group(state, line)
             return
-        self._group_lines.append(line)
-        self._maybe_flush_edit()
+        state.lines.append(line)
+        self._maybe_flush_edit(state)
 
-    def _group_len(self) -> int:
+    def _group_len(self, state: _ToolGroupState) -> int:
         """组消息当前内容字符数（含换行 —— 与最终编辑内容逐字一致）."""
-        if not self._group_lines:
+        if not state.lines:
             return 0
-        return sum(len(x) for x in self._group_lines) + len(self._group_lines) - 1
+        return sum(len(x) for x in state.lines) + len(state.lines) - 1
 
-    def _open_tool_group(self, line: str) -> None:
+    def _open_tool_group(self, state: _ToolGroupState, line: str) -> None:
         """开新组 —— 发一条新消息并记下**组消息 id**（拿不到句柄 ⇒ 不开组）."""
-        message_id = self._send_line(line)
+        message_id = self._send_line(line, state=state)
         if not message_id:
             return
-        self._group_msg_id = message_id
-        self._group_lines = [line]
-        self._group_flushed = 1
-        self._group_edits = 0  # 新消息 ⇒ 编辑次数清零
-        self._last_edit_ts = time.time()
+        state.msg_id = message_id
+        state.lines = [line]
+        state.flushed = 1
+        state.edits = 0  # 新消息 ⇒ 编辑次数清零
+        state.last_edit_ts = time.time()
 
-    def _maybe_flush_edit(self) -> None:
-        """编辑频率节流 —— 窗口内只更新缓冲，到期一并刷出（**不丢内容**）.
-
-        设计 §2.8.2 ②③：节流的是**编辑频率**，不是内容 —— 所以窗口内的写入只改
-        缓冲，且**排一个尾边沿补刷**（没有后续事件时内容也不会滞留）。
-
-        两个触发条件（**谁先到谁刷**，对齐 Hermes 的 interval ＋ buffer_threshold）：
-
-        - **攒够 ``flush_lines`` 行** ⇒ 立刻刷（快节奏不空等，也不必等下个事件）
-        - **距上次编辑满 ``edit_interval_sec``** ⇒ 刷
-        """
-        if not self._group_msg_id or self._group_flushed >= len(self._group_lines):
+    def _maybe_flush_edit(self, state: _ToolGroupState) -> None:
+        """编辑频率节流 —— 窗口内只更新缓冲，到期一并刷出（**不丢内容**）."""
+        if not state.msg_id or state.flushed >= len(state.lines):
             return
-        if len(self._group_lines) - self._group_flushed >= self.flush_lines:
-            self.flush_tool_group()
+        if len(state.lines) - state.flushed >= self.flush_lines:
+            self.flush_tool_group(state)
             return
-        waited = time.time() - self._last_edit_ts
+        waited = time.time() - state.last_edit_ts
         if waited >= self.edit_interval_sec:
-            self.flush_tool_group()
+            self.flush_tool_group(state)
             return
-        self._schedule_edit_timer(self.edit_interval_sec - waited)
+        self._schedule_edit_timer(state, self.edit_interval_sec - waited)
 
-    def _schedule_edit_timer(self, delay: float) -> None:
-        """尾边沿补刷（已有待补刷的定时器 ⇒ 不重复排：到期自会刷到最新缓冲）."""
-        if self._edit_timer is not None:
+    def _schedule_edit_timer(self, state: _ToolGroupState, delay: float) -> None:
+        """尾边沿补刷（已有待补刷的定时器 ⇒ 不重复排）."""
+        if state.timer is not None:
             return
         try:
-            timer = threading.Timer(max(delay, 0.0), self._on_edit_timer)
+            timer = threading.Timer(max(delay, 0.0), self._on_edit_timer, args=(state,))
             timer.daemon = True
-            self._edit_timer = timer
+            state.timer = timer
             timer.start()
         except Exception:
-            self._edit_timer = None
+            state.timer = None
 
-    def _on_edit_timer(self) -> None:
-        self._edit_timer = None
+    def _on_edit_timer(self, state: _ToolGroupState) -> None:
+        state.timer = None
         try:
-            self.flush_tool_group()
+            self.flush_tool_group(state)
         except Exception:
             pass
 
-    def _cancel_edit_timer(self) -> None:
-        timer, self._edit_timer = self._edit_timer, None
+    def _cancel_edit_timer(self, state: _ToolGroupState | None = None) -> None:
+        state = state or self._state()
+        timer = state.timer
+        state.timer = None
         if timer is not None:
             try:
                 timer.cancel()
             except Exception:
                 pass
 
-    def _reset_group(self) -> None:
+    def _reset_group(self, state: _ToolGroupState | None = None) -> None:
         """封组：清空组状态（下一条工具行 ⇒ 新消息、新组）."""
-        self._cancel_edit_timer()
-        self._group_msg_id = ""
-        self._group_lines = []
-        self._group_flushed = 0
-        self._group_edits = 0
+        state = state or self._state()
+        self._cancel_edit_timer(state)
+        state.msg_id = ""
+        state.lines = []
+        state.flushed = 0
+        state.edits = 0
 
-    def _degrade_tool_group(self, reason_hint: str = "") -> None:
-        """编辑失败降级（设计 §2.8.2 ④）· Degrade to per-line sends（**不丢内容**）.
-
-        ① 未刷出的行（含本次没打成功的）按**新消息逐条发出**
-        ② 封组（下一行开**新组** —— 不再往这条已编辑不了的消息上写）
-        ③ 留痕一行日志（组内行数 ＋ 失败原因；原因由**适配器**给出，本层不猜）
-
-        Args:
-            reason_hint: 已知的**本层**原因（如「已达单条消息编辑次数上限」）；
-                为空 ⇒ 用适配器给出的编辑失败原因。
-        """
-        total = len(self._group_lines)
-        pending = self._group_lines[self._group_flushed:]
+    def _degrade_tool_group(
+        self, reason_hint: str = "", state: _ToolGroupState | None = None
+    ) -> None:
+        """编辑失败降级（设计 §2.8.2 ④）· Degrade to per-line sends（**不丢内容**）."""
+        state = state or self._state()
+        total = len(state.lines)
+        pending = state.lines[state.flushed:]
         for line in pending:
-            self._send_line(line)
+            self._send_line(line, state=state)
         reason = str(getattr(self.adapter, "last_edit_error", "") or "edit failed")
         fail_reason = f"{reason_hint}（{reason}）" if reason_hint else reason
         print(
@@ -1587,7 +1699,7 @@ class FeishuStatusReporter(StatusReporter):
             f"（组内 {total} 行 / 未刷出 {len(pending)} 行；原因：{fail_reason}）",
             flush=True,
         )
-        self._reset_group()
+        self._reset_group(state)
 
     # ── 消息分层：持久化工具 ⇒ 框架事件（不走灰字进度）· Tier routing ──
 
@@ -1658,18 +1770,20 @@ class FeishuStatusReporter(StatusReporter):
         后的工具行压进窗口里**静默吞掉**（设计 §2.8.1 次生缺陷②「心跳占用窗口」
         的同一类错误）—— 事件与工具行是两件事，谁的可见性都不该被对方吃掉。
         """
-        if not self.chat_id:
+        if not self._current_chat_id():
             return
         if _framework_event_sink is not None:
             try:
-                _framework_event_sink(self.chat_id, message)
+                _framework_event_sink(self._current_chat_id(), message)
                 return
             except Exception:
                 pass  # 投递点异常 → 回落直发（事件比路径洁癖重要）
         if not self.adapter:
             return
         try:
-            self.adapter.send_text_sync(self.chat_id, message, form=CONTENT_MARKDOWN)
+            self.adapter.send_text_sync(
+                self._current_chat_id(), message, form=CONTENT_MARKDOWN
+            )
         except Exception:
             pass  # Don't crash the gateway just because status reporting fails
 
@@ -1681,6 +1795,10 @@ class FeishuStatusReporter(StatusReporter):
             self.break_tool_group("framework_event")
             self._emit_framework_event(message)
             return
+        # 群聊工具进度门禁：状态层是**独立出站路径**，不能只靠投递层的
+        # `KIND_TOOL_PROGRESS` 分支（2026-11-30 群聊实测漏点）。
+        if level == "tool" and not self._tool_progress_allowed():
+            return
         allowed = {"error", "gateway"}
         if self.show_tools:
             allowed.add("tool")
@@ -1688,7 +1806,7 @@ class FeishuStatusReporter(StatusReporter):
             allowed.add("response")
         if level not in allowed:
             return
-        if not self.adapter or not self.chat_id:
+        if not self.adapter or not self._current_chat_id():
             return
 
         force = bool(kwargs.get("force", False))

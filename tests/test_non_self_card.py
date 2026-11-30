@@ -32,6 +32,7 @@ from shepherd.gateway.adapter_base import SendResult
 from shepherd.gateway.delivery import (
     KIND_FRAMEWORK_EVENT,
     KIND_RESPONSE,
+    KIND_TOOL_PROGRESS,
     DeliveryEngine,
 )
 from shepherd.locales import LocaleManager
@@ -273,6 +274,7 @@ def _report_egress_into(adapter, engine):
         "_run_async": asyncio.run,
         "KIND_FRAMEWORK_EVENT": KIND_FRAMEWORK_EVENT,
         "KIND_RESPONSE": KIND_RESPONSE,
+        "KIND_TOOL_PROGRESS": KIND_TOOL_PROGRESS,
         "card_trace": card_trace,
         "Any": object,
         "_ADAPTER_UNSET": sentinel,

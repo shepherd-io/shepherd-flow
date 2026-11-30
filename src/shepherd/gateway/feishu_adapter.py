@@ -965,7 +965,14 @@ class FeishuAdapter(PlatformAdapter):
 
     # ── egress ────────────────────────────────────────
 
-    async def send_rich(self, target: str, form: Any) -> SendResult:
+    async def send_rich(
+        self,
+        target: str,
+        form: Any,
+        *,
+        reply_to: str = "",
+        reply_in_thread: bool = True,
+    ) -> SendResult:
         """富形态（**意图**）—— 飞书这里的决定是：**交互卡片** · Rich form → card.
 
         「上层只说**要富形态**，由**飞书适配器**决定**是不是卡片**」（用户原则
@@ -979,14 +986,28 @@ class FeishuAdapter(PlatformAdapter):
         卡片 dict（历史调用方）；返回值与 :meth:`send_message` 同形（``SendResult``，
         失败**不抛** —— 审批等上层据此判定成败）。
 
+        ``reply_to``（可选）⇒ 作为该消息的**话题回复**发出（审批卡跟随本轮群话题）。
+        话题回复失败 ⇒ **回落普通发送**（审批卡必须让人类看见，绝不因话题失败丢卡）。
+
         其他平台**不一定**是卡片：见 :meth:`PlatformAdapter.send_rich` 的默认实现
         （无富形态 ⇒ 回落文本，消息绝不丢）。
         """
         from .feishu_card import FEISHU_RICH_MSG_TYPE, render_rich
 
         card = render_rich(form)
+        content = _json.dumps(card, ensure_ascii=False)
+        if reply_to:
+            replied = await self.reply_message(
+                reply_to,
+                content,
+                msg_type=FEISHU_RICH_MSG_TYPE,
+                reply_in_thread=reply_in_thread,
+            )
+            if getattr(replied, "success", False):
+                return replied
+            # 话题不可用 / 回复失败 ⇒ 回落普通发送（不丢审批卡）
         return await self.send_message(
-            target, _json.dumps(card, ensure_ascii=False), msg_type=FEISHU_RICH_MSG_TYPE
+            target, content, msg_type=FEISHU_RICH_MSG_TYPE
         )
 
     async def send_message(

@@ -957,7 +957,8 @@ approval_engine = ApprovalEngine()
 # 飞书适配器这边处理的，所以卡片本身应该由飞书适配器这边来处理。」
 # ⇒ 不再有「审批适配器自建卡片 JSON + msg_type='interactive'」这条旁路
 #   （原「已知例外」）；其他平台由各自的适配器决定形态（**不一定是卡片**）。
-feishu_approval_adapter = FeishuApprovalAdapter(adapter.send_rich, locale="zh")
+feishu_approval_adapter = FeishuApprovalAdapter(adapter.send_rich, locale="zh",
+                                               reply_to_fn=lambda: group_topic.current_anchor())
 # 幂等迁移：issue_approvals → approval_requests（action='story.delete'）
 try:
     _migrated = migrate_story_approvals()

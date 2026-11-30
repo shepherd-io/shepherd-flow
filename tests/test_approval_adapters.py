@@ -253,6 +253,34 @@ class TestSend:
         assert "wide_screen_mode" not in repr(form)
 
     @pytest.mark.asyncio
+    async def test_send_approval_request_follows_topic(self):
+        """有话题锚点 ⇒ 审批卡的富形态出口收到 ``reply_to``（挂进本轮话题）."""
+        calls = []
+
+        async def fake_send_rich(chat_id, form, *, reply_to=""):
+            calls.append((chat_id, reply_to))
+
+        adapter = FeishuApprovalAdapter(
+            fake_send_rich, reply_to_fn=lambda: "om_topic_root"
+        )
+        ok = await adapter.send_approval_request("oc_1", make_req())
+        assert ok is True
+        assert calls == [("oc_1", "om_topic_root")]
+
+    @pytest.mark.asyncio
+    async def test_send_approval_request_without_topic_keeps_two_arg_call(self):
+        """无话题 + 旧两参出口 ⇒ 不传 ``reply_to``（兼容历史出口）."""
+        calls = []
+
+        async def fake_send_rich(chat_id, form):
+            calls.append((chat_id, form))
+
+        adapter = FeishuApprovalAdapter(fake_send_rich, reply_to_fn=lambda: "")
+        ok = await adapter.send_approval_request("oc_1", make_req())
+        assert ok is True
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
     async def test_send_request_no_chat_id_and_no_home_returns_false(self):
         """无会话目标 **且** 没配 home channel ⇒ False（fail-closed 不变）。
 
