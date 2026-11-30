@@ -121,6 +121,7 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": str(row["id"] or ""),
         "name": str(row["name"] or ""),
+        "project_key": str(row["project_key"] or "") if "project_key" in keys else "",
         "role": str(row["role"] or ""),
         "created_at_ms": db_access.local_ms(row["created_at"] if "created_at" in keys else ""),
         # 项目运行模式：solo 个人 / team 协作（缺列 ⇒ solo，见 _normalized_operating_mode）
@@ -422,17 +423,23 @@ def list_projects(
     after_id = _int(keys[1]) if keys else 0
     placeholder, roles = _role_placeholders(action)
     page_size = pagination.clamp_limit(limit)
-    # 老库可能还没有 operating_mode（ensure_schema 的补列尚未跑到）⇒ 读侧按缺列
-    # 组装：缺列时给常量空串，_project_row 兜底成 solo —— 读面不因补列时序报错。
+    # 老库可能还没有 operating_mode / project_key（ensure_schema 的补列尚未跑到）⇒
+    # 读侧按缺列组装：缺列时给常量空串，_project_row 兜底 —— 读面不因补列时序报错。
+    columns = _project_columns(conn)
     mode_expr = (
         "p.operating_mode AS operating_mode"
-        if "operating_mode" in _project_columns(conn)
+        if "operating_mode" in columns
         else "'' AS operating_mode"
+    )
+    key_expr = (
+        "p.project_key AS project_key"
+        if "project_key" in columns
+        else "'' AS project_key"
     )
 
     rows = conn.execute(
         "SELECT p.id AS id, p.name AS name, p.created_at AS created_at,"
-        f" {mode_expr},"
+        f" {mode_expr}, {key_expr},"
         " pm.role AS role, pm.granted_at_ms AS granted_at_ms, pm.id AS member_id"
         " FROM project_members pm JOIN projects p ON p.id = pm.project_id"
         " WHERE pm.uid = ? AND pm.revoked_at_ms IS NULL"

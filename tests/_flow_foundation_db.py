@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 
@@ -60,10 +61,11 @@ def make_db(path: str | Path, *, with_contract: bool = True) -> sqlite3.Connecti
 
 
 def add_project(conn: sqlite3.Connection, project_id: str = "prj-1") -> str:
+    key = re.sub(r"[^A-Z0-9]", "", project_id.upper())[:6] or "PRJ"
     conn.execute(
-        "INSERT OR IGNORE INTO projects (id, name, description, created_by) "
-        "VALUES (?, ?, '', 'tester')",
-        (project_id, f"name-{project_id}"),
+        "INSERT OR IGNORE INTO projects (id, name, description, created_by, project_key) "
+        "VALUES (?, ?, '', 'tester', ?)",
+        (project_id, f"name-{project_id}", key),
     )
     conn.commit()
     return project_id

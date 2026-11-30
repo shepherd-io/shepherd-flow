@@ -165,7 +165,7 @@ class TestNoApprovalChannel:
     async def test_engine_missing_is_immediate_deny(self, env, monkeypatch):
         monkeypatch.setattr(pt, "_engine", None)
         started = time.monotonic()
-        result = json.loads(await pt.create_handler("n1", "", ["/tmp/n1"]))
+        result = json.loads(await pt.create_handler("n1", "", ["/tmp/n1"], project_key="N1"))
         elapsed = time.monotonic() - started
 
         assert result["status"] == "denied"
@@ -180,7 +180,7 @@ class TestNoApprovalChannel:
     async def test_adapter_missing_is_immediate_deny(self, env, monkeypatch):
         monkeypatch.setattr(pt, "_adapter", None)
         started = time.monotonic()
-        result = json.loads(await pt.create_handler("n2", "", ["/tmp/n2"]))
+        result = json.loads(await pt.create_handler("n2", "", ["/tmp/n2"], project_key="N2"))
         elapsed = time.monotonic() - started
 
         assert result["status"] == "denied"
@@ -194,7 +194,7 @@ class TestNoApprovalChannel:
         """没有会话 ⇒ 授权卡无处可发 ⇒ 同样是「没有等待对象」."""
         monkeypatch.setattr(pt, "_chat_id", "")
         started = time.monotonic()
-        result = json.loads(await pt.create_handler("n3", "", ["/tmp/n3"]))
+        result = json.loads(await pt.create_handler("n3", "", ["/tmp/n3"], project_key="N3"))
         elapsed = time.monotonic() - started
 
         assert result["status"] == "denied"
@@ -213,11 +213,15 @@ class TestAuthorizedCreation:
         primary, secondary = tmp_path / "ws", tmp_path / "notes"
         result, req, ok = await _approve_flow(
             env,
-            pt.create_handler("shepherd", "牧羊人框架", [str(primary), str(secondary)]),
+            pt.create_handler(
+                "shepherd", "牧羊人框架", [str(primary), str(secondary)],
+                project_key="SHPR",
+            ),
         )
         assert ok is True
         assert result["status"] == "created"
         assert result["name"] == "shepherd"
+        assert result["project_key"] == "SHPR"
         assert result["created_by"] == "human:ou_user"      # ← 授权人
         assert result["approved_by"] == "human:ou_user"
         assert result["primary"] == str(primary)   # 第一条 = primary
@@ -235,6 +239,7 @@ class TestAuthorizedCreation:
         assert stored.chat_id == "oc_1"
         assert stored.requester == "muyangren"
         assert stored.context_dict()["paths"] == [str(primary), str(secondary)]
+        assert stored.context_dict()["project_key"] == "SHPR"
 
         # 落库侧：projects.created_by 就是授权人（审计「谁授权的」）
         assert _project_rows() == [(result["id"], "shepherd", "human:ou_user")]
@@ -246,7 +251,7 @@ class TestAuthorizedCreation:
     @pytest.mark.asyncio
     async def test_user_rejection_creates_nothing(self, env):
         result, req, ok = await _approve_flow(
-            env, pt.create_handler("rejected-prj", "", ["/tmp/rp"]), decision="reject",
+            env, pt.create_handler("rejected-prj", "", ["/tmp/rp"], project_key="REJ"), decision="reject",
         )
         assert ok is False
         assert result["status"] == "rejected"
@@ -257,7 +262,7 @@ class TestAuthorizedCreation:
     @pytest.mark.asyncio
     async def test_timeout_creates_nothing(self, env, monkeypatch):
         monkeypatch.setattr(pt, "APPROVAL_TTL_SECONDS", 0.2)
-        result = json.loads(await pt.create_handler("late-prj", "", ["/tmp/lp"]))
+        result = json.loads(await pt.create_handler("late-prj", "", ["/tmp/lp"], project_key="LATE"))
         assert result["status"] == "timeout"
         assert result["error"] == "approval_timeout"
         assert _project_rows() == []
@@ -265,9 +270,9 @@ class TestAuthorizedCreation:
 
     @pytest.mark.asyncio
     async def test_duplicate_pending_does_not_stack_cards(self, env):
-        task = asyncio.create_task(pt.create_handler("dup-prj", "", ["/tmp/dp"]))
+        task = asyncio.create_task(pt.create_handler("dup-prj", "", ["/tmp/dp"], project_key="DUP"))
         req = await _wait_card(env)
-        second = json.loads(await pt.create_handler("dup-prj", "", ["/tmp/dp"]))
+        second = json.loads(await pt.create_handler("dup-prj", "", ["/tmp/dp"], project_key="DUP"))
         try:
             assert second["status"] == "rejected"
             assert second["error"] == "duplicate_pending"
@@ -282,9 +287,19 @@ class TestAuthorizedCreation:
 
 class TestValidationBeforeApproval:
     @pytest.mark.asyncio
+    async def test_project_key_required_makes_no_card(self, env):
+        """KEY 必须显式给：缺 KEY 在发卡前拒绝，绝不自动生成 PRJ."""
+        result = json.loads(await pt.create_handler("no-key", "", ["/tmp/nk"]))
+        assert result["status"] == "rejected"
+        assert result["error"] == "project_key_invalid"
+        assert "必填" in result["message"]
+        assert env.sent == []
+        assert _project_rows() == []
+
+    @pytest.mark.asyncio
     async def test_paths_required_makes_no_empty_project(self, env):
         """正向对照：不建空项目 —— 但**给了 paths 就能建**（见下一条）."""
-        result = json.loads(await pt.create_handler("no-paths", "", []))
+        result = json.loads(await pt.create_handler("no-paths", "", [], project_key="NOP"))
         assert result["status"] == "rejected"
         assert result["error"] == "paths_required"
         assert env.sent == []          # 卡都没发
@@ -294,14 +309,14 @@ class TestValidationBeforeApproval:
     async def test_paths_given_is_accepted_same_shape(self, env):
         """正向对照：同一入口、同一名字，只差 paths ⇒ 走审批并建成."""
         result, _req, _ok = await _approve_flow(
-            env, pt.create_handler("no-paths", "", ["/tmp/ok"]),
+            env, pt.create_handler("no-paths", "", ["/tmp/ok"], project_key="NOP"),
         )
         assert result["status"] == "created"
         assert _project_rows() and _project_rows()[0][1] == "no-paths"
 
     @pytest.mark.asyncio
     async def test_relative_path_rejected(self, env):
-        result = json.loads(await pt.create_handler("rel", "", ["./relative"]))
+        result = json.loads(await pt.create_handler("rel", "", ["./relative"], project_key="REL"))
         assert result["status"] == "rejected"
         assert result["error"] == "invalid_path"
         assert "绝对" in result["message"]
@@ -310,7 +325,7 @@ class TestValidationBeforeApproval:
 
     @pytest.mark.asyncio
     async def test_duplicate_path_in_one_request_rejected(self, env):
-        result = json.loads(await pt.create_handler("dup-path", "", ["/tmp/a", "/tmp/a"]))
+        result = json.loads(await pt.create_handler("dup-path", "", ["/tmp/a", "/tmp/a"], project_key="DUPP"))
         assert result["status"] == "rejected"
         assert result["error"] == "invalid_path"
         assert env.sent == []
@@ -326,12 +341,12 @@ class TestValidationBeforeApproval:
     @pytest.mark.asyncio
     async def test_existing_name_rejected_with_no_duplicate_row(self, env):
         first, _req, _ok = await _approve_flow(
-            env, pt.create_handler("taken", "", ["/tmp/t1"]),
+            env, pt.create_handler("taken", "", ["/tmp/t1"], project_key="TAKEN"),
         )
         assert first["status"] == "created"
         before = _project_rows()
 
-        result = json.loads(await pt.create_handler("taken", "", ["/tmp/t1"]))
+        result = json.loads(await pt.create_handler("taken", "", ["/tmp/t1"], project_key="TAKEN2"))
         assert result["status"] == "rejected"
         assert result["error"] == "project_exists"
         assert env.sent and len(env.sent) == 1, "重名在申请前就拒（不叠第二张卡）"
@@ -354,7 +369,7 @@ class TestReadOnlyList:
 
     @pytest.mark.asyncio
     async def test_list_shows_created_project(self, env):
-        await _approve_flow(env, pt.create_handler("listed", "d", ["/tmp/l1", "/tmp/l2"]))
+        await _approve_flow(env, pt.create_handler("listed", "d", ["/tmp/l1", "/tmp/l2"], project_key="LIST"))
         result = json.loads(await pt.list_handler())
         assert result["count"] == 1
         assert result["names"] == ["listed"]
@@ -383,7 +398,7 @@ class TestWiring:
 
     def test_create_schema_requires_name_and_paths(self):
         schema = pt.PROJECT_CREATE_TOOL_DEF["input_schema"]
-        assert set(schema["required"]) == {"name", "paths"}
+        assert set(schema["required"]) == {"name", "project_key", "paths"}
         assert pt.PROJECT_CREATE_TOOL_DEF["handler"] is pt.create_handler
         assert pt.PROJECT_LIST_TOOL_DEF["handler"] is pt.list_handler
 
@@ -399,7 +414,7 @@ class TestWiring:
 def _ns(**kwargs) -> argparse.Namespace:
     base = dict(
         command="project", project_action="create", name="", paths=[],
-        description="", primary=None, created_by=None,
+        description="", primary=None, created_by=None, project_key="",
     )
     base.update(kwargs)
     return argparse.Namespace(**base)
@@ -409,7 +424,7 @@ class TestCli:
     def test_create_list_show_roundtrip(self, capsys):
         assert cli._handle_project(_ns(
             name="cli-prj", paths=["/tmp/c1", "/tmp/c2"],
-            description="CLI 建的", primary="1",
+            description="CLI 建的", primary="1", project_key="CLI",
         )) == 0
         out = capsys.readouterr().out
         assert "created project cli-prj" in out
@@ -431,28 +446,28 @@ class TestCli:
         assert cli._operator_identity() != "cli:"      # 兜底也不留空
 
         assert cli._handle_project(_ns(
-            name="who", paths=["/tmp/w"], created_by="cli:haoyang",
+            name="who", paths=["/tmp/w"], created_by="cli:haoyang", project_key="WHO",
         )) == 0
         assert P.get_project("who").created_by == "cli:haoyang"
 
     def test_no_path_creates_nothing(self, capsys):
         """CLI 同一条铁律：**不建空项目**（正向对照在下一断言）."""
-        assert cli._handle_project(_ns(name="empty-cli")) == 2
+        assert cli._handle_project(_ns(name="empty-cli", project_key="EMPTY")) == 2
         assert "不建空项目" in capsys.readouterr().err
         assert _project_rows() == []
 
-        assert cli._handle_project(_ns(name="empty-cli", paths=["/tmp/ec"])) == 0
+        assert cli._handle_project(_ns(name="empty-cli", paths=["/tmp/ec"], project_key="EMPTY")) == 0
         assert [r[1] for r in _project_rows()] == ["empty-cli"]
 
     def test_duplicate_name_exits_1_without_second_row(self, capsys):
-        assert cli._handle_project(_ns(name="twice", paths=["/tmp/t"])) == 0
+        assert cli._handle_project(_ns(name="twice", paths=["/tmp/t"], project_key="TWICE")) == 0
         capsys.readouterr()
-        assert cli._handle_project(_ns(name="twice", paths=["/tmp/t2"])) == 1
+        assert cli._handle_project(_ns(name="twice", paths=["/tmp/t2"], project_key="TWICE")) == 1
         assert "已存在" in capsys.readouterr().err
         assert len(_project_rows()) == 1
 
     def test_add_path_defaults_to_secondary(self, capsys):
-        cli._handle_project(_ns(name="ap", paths=["/tmp/p1"]))
+        cli._handle_project(_ns(name="ap", paths=["/tmp/p1"], project_key="AP"))
         capsys.readouterr()
         assert cli._handle_project(_ns(
             project_action="add-path", name="ap", path="/tmp/p2", primary=False, alias="two",
@@ -490,7 +505,7 @@ async def test_cli_project_is_immediately_usable_by_story_create_action(tmp_path
     env = {**os.environ, "SHEPHERD_FLOW_DB_PATH": db_path, "PYTHONPATH": str(REPO_ROOT / "src")}
     proc = subprocess.run(
         [sys.executable, "-m", "shepherd.cli", "project", "create", "cli-e2e",
-         "--path", str(project_dir), "--path", str(extra_dir),
+         "--key", "CLI", "--path", str(project_dir), "--path", str(extra_dir),
          "--description", "端到端", "--primary", "0"],
         cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, timeout=120,
     )
@@ -526,7 +541,7 @@ async def test_cli_list_shows_the_project_in_subprocess(tmp_path):
         )
 
     assert "no projects" in _run("list").stdout
-    assert _run("create", "sub-prj", "--path", "/tmp/sub-ws").returncode == 0
+    assert _run("create", "sub-prj", "--key", "SUB", "--path", "/tmp/sub-ws").returncode == 0
     listed = _run("list")
     assert "sub-prj" in listed.stdout and "primary=/tmp/sub-ws" in listed.stdout
     shown = _run("show", "sub-prj")

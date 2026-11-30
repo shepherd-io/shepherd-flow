@@ -979,6 +979,7 @@ class ApiApp:
             {
                 "id": str(data.get("id") or ""),
                 "name": str(data.get("name") or ""),
+                "project_key": str(data.get("project_key") or ""),
                 "role": str(data.get("role") or ""),
                 "operating_mode": str(data.get("operating_mode") or "solo"),
                 # 与 GET /v1/projects 同一口径：库里的本地时间文本 ⇒ UTC epoch 毫秒

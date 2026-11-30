@@ -1076,7 +1076,7 @@ def unbound_scope_hint(res) -> str:
         f"（大范围 · broad root: {'、'.join(fresh)}）\n"
         "   要不要把这个范围固化成一个 Project？· Want to freeze this scope into a Project?\n"
         "   建法 · How（一行 · one-liner）：\n"
-        "     python -c \"from shepherd.flow import projects as p; p.create_project('proj');"
+        "     python -c \"from shepherd.flow import projects as p; p.create_project('proj', project_key='PRJ');"
         f" p.add_path('proj', '{root}')\"\n"
         "   建好后 · then：``story(action='create', ..., project='proj')`` 创建时即绑定 · bound at creation\n"
         "   （仅提示，不阻断执行 · advisory only — the search above already ran）"

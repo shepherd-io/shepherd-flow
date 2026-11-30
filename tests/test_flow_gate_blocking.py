@@ -66,8 +66,8 @@ def env(tmp_path, monkeypatch):
 
 def _project(env, project_id: str = "prj-gated") -> str:
     env.conn.execute(
-        "INSERT OR IGNORE INTO projects (id, name, description, created_by) "
-        "VALUES (?, ?, '', 'tester')",
+        "INSERT OR IGNORE INTO projects (id, name, description, created_by, project_key) "
+        "VALUES (?, ?, '', 'tester', 'GATED')",
         (project_id, f"name-{project_id}"),
     )
     env.conn.commit()

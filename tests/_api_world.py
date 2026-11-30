@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
@@ -101,11 +102,18 @@ class World:
         self._conn.commit()
         return token
 
-    def add_project(self, project_id: str, *, name: str | None = None) -> str:
+    def add_project(
+        self,
+        project_id: str,
+        *,
+        name: str | None = None,
+        project_key: str | None = None,
+    ) -> str:
+        key = project_key or re.sub(r"[^A-Z0-9]", "", project_id.upper())[-6:] or "PRJ"
         self._conn.execute(
-            "INSERT OR IGNORE INTO projects (id, name, description, created_by)"
-            " VALUES (?, ?, '', 'test')",
-            (project_id, name or f"name-{project_id}"),
+            "INSERT OR IGNORE INTO projects (id, name, description, created_by, project_key)"
+            " VALUES (?, ?, '', 'test', ?)",
+            (project_id, name or f"name-{project_id}", key),
         )
         self._conn.commit()
         return project_id

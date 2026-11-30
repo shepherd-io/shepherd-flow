@@ -6,7 +6,7 @@ Usage:
     python -m shepherd.cli --list-sessions
     python -m shepherd.cli --listen-feishu
     python -m shepherd.cli curator run --user <id>
-    python -m shepherd.cli project create <name> --path /abs/path [--path ...] [--primary N]
+    python -m shepherd.cli project create <name> --key KEY --path /abs/path [--path ...] [--primary N]
     python -m shepherd.cli project list | show <name> | add-path <name> <path> [--primary]
 """
 
@@ -246,6 +246,11 @@ def _parse_args():
 
     prj_create = project_sub.add_parser("create", help="Create a project with its paths")
     prj_create.add_argument("name", help="项目名（全局唯一，Story 按名引用）· Project name")
+    prj_create.add_argument(
+        "--key", dest="project_key", required=True, metavar="KEY",
+        help="Issue 编号前缀（**必填**，2–6 位大写字母/数字，创建后不可改）· "
+             "Project key / issue prefix (mandatory, immutable)",
+    )
     prj_create.add_argument(
         "--path", dest="paths", action="append", default=[], metavar="P",
         help="项目路径（**绝对路径**，可重复）· Absolute path (repeatable)",
@@ -656,6 +661,7 @@ def _resolve_primary_index(raw: Any, paths: list) -> int:
 def _print_project(project, paths: list) -> None:
     """打印一个项目（含路径）· Print one project with its paths."""
     print(f"  {'name':12s} {project.name}")
+    print(f"  {'project_key':12s} {project.project_key}")
     print(f"  {'id':12s} {project.id}")
     print(f"  {'description':12s} {project.description}")
     print(f"  {'created_by':12s} {project.created_by}")
@@ -811,6 +817,7 @@ def _handle_project(args) -> int:
                 name=name,
                 description=args.description or "",
                 created_by=created_by,
+                project_key=args.project_key,
             )
         except project_mod.ProjectError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -827,7 +834,7 @@ def _handle_project(args) -> int:
             except project_mod.ProjectError as exc:
                 failed.append((path, str(exc)))
 
-        print(f"created project {project.name} ({project.id}) by {project.created_by}")
+        print(f"created project {project.name} ({project.id}) key={project.project_key} by {project.created_by}")
         for row in added:
             mark = "*" if row.is_primary else " "
             print(f"  {mark} {row.role:9s} {row.path}")

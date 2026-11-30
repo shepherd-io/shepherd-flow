@@ -173,6 +173,7 @@ async def create_handler(
     name: str = "",
     description: str = "",
     paths: Any = None,
+    project_key: str = "",
 ) -> str:
     """建项目（人类授权后执行）· Create a project (human authorization required).
 
@@ -180,6 +181,7 @@ async def create_handler(
         name: 项目名（调用方按名引用的键，全局唯一）
         description: 项目描述（可选）
         paths: 项目路径列表（**必须非空**；**第一条 = primary**，其余 secondary）
+        project_key: Issue 编号前缀（**必填**，2–6 位大写字母/数字，创建后不可改）
 
     Returns:
         JSON —— ``created`` / ``rejected`` / ``denied`` / ``timeout`` /
@@ -193,6 +195,11 @@ async def create_handler(
             "项目名不能为空 · project name is required"
             "（调用方按名引用，如 project=\"shepherd\"）",
         )
+
+    try:
+        clean_key = project_store.normalize_project_key(project_key)
+    except project_store.ProjectKeyInvalid as exc:
+        return _reject("project_key_invalid", str(exc), name=clean_name)
 
     clean_paths, path_error = _clean_paths(paths)
     if path_error:
@@ -267,13 +274,18 @@ async def create_handler(
         risk_level=tool_policy.approval_level("project_create"),
         requester=_agent_profile or f"agent:{_caller() or 'unknown'}",
         chat_id=_chat_id,
-        context={"name": clean_name, "description": description, "paths": clean_paths},
+        context={
+            "name": clean_name,
+            "description": description,
+            "paths": clean_paths,
+            "project_key": clean_key,
+        },
         timeout=APPROVAL_TTL_SECONDS,
         engine=_engine,
         adapter=_adapter,
     ) as req:
         if req.approved():
-            return _create_now(req, clean_name, description, clean_paths)
+            return _create_now(req, clean_name, description, clean_paths, clean_key)
         if req.rejected():
             return _dumps({
                 "status": "rejected",
@@ -299,7 +311,7 @@ async def create_handler(
     })
 
 
-def _create_now(req, name: str, description: str, paths: list) -> str:
+def _create_now(req, name: str, description: str, paths: list, project_key: str) -> str:
     """授权通过 ⇒ 落库 · Approved ⇒ persist（**先建项目，再逐条挂路径**）.
 
     ``created_by`` = **授权人**（``human:<open_id>``）；拿不到决策人 ⇒
@@ -311,12 +323,14 @@ def _create_now(req, name: str, description: str, paths: list) -> str:
             name=name,
             description=description or "",
             created_by=approved_by,
+            project_key=project_key,
         )
     except Exception as exc:  # noqa: BLE001 - 冲突 / 库错都要可见，不吞
         return _dumps({
             "status": "create_failed",
             "error": "create_failed",
             "name": name,
+            "project_key": project_key,
             "approval_id": req.id,
             "message": f"授权已通过，但建项目失败 · approved, but creation failed: {exc}",
         })
@@ -335,6 +349,7 @@ def _create_now(req, name: str, description: str, paths: list) -> str:
         "status": "created" if not failed else "created_partial",
         "id": project.id,
         "name": project.name,
+        "project_key": project.project_key,
         "description": project.description,
         "created_by": project.created_by,
         "created_at": project.created_at,
@@ -370,6 +385,7 @@ def _project_view(project) -> dict:
     return {
         "id": project.id,
         "name": project.name,
+        "project_key": project.project_key,
         "description": project.description,
         "created_by": project.created_by,
         "created_at": project.created_at,
@@ -422,12 +438,13 @@ PROJECT_CREATE_TOOL_DEF: dict[str, Any] = {
         "🔴 **本工具需人类授权**：调用后通过审批引擎发送飞书授权卡并等待用户确认，"
         "未批准（含拒绝 / 超时 / 无审批通道）**不创建任何东西**。\\n"
         "项目建好后 `story(action='create', project=\"<name>\")` 即可把 Story 绑到该范围。\\n"
-        "参数：name（项目名，全局唯一，调用方按名引用）/ description（可选）/ "
+        "参数：name（项目名，全局唯一，调用方按名引用）/ project_key（**必填**，Issue "
+        "编号前缀，2–6 位大写字母/数字，创建后不可改）/ description（可选）/ "
         "paths（**必须至少一条**，绝对路径；**第一条 = primary**，其余 secondary）"
         "—— 路径为空 ⇒ 明确报错，不建空项目。\\n"
         "Requires human authorization: sends a Feishu approval card and waits; "
-        "nothing is created unless approved. `paths` is mandatory and absolute; "
-        "the first path becomes the primary one."
+        "nothing is created unless approved. `project_key` is mandatory and immutable; "
+        "`paths` is mandatory and absolute; the first path becomes the primary one."
     ),
     "input_schema": {
         "type": "object",
@@ -435,6 +452,14 @@ PROJECT_CREATE_TOOL_DEF: dict[str, Any] = {
             "name": {
                 "type": "string",
                 "description": "项目名（全局唯一，如 \"shepherd\"；Story 绑定时按名引用）",
+            },
+            "project_key": {
+                "type": "string",
+                "pattern": "^[A-Z0-9]{2,6}$",
+                "description": (
+                    "Issue 编号前缀（**必填**，创建后不可改）· Project key / issue prefix. "
+                    "2–6 位大写字母或数字，如 PAY / GAME01"
+                ),
             },
             "description": {
                 "type": "string",
@@ -450,7 +475,7 @@ PROJECT_CREATE_TOOL_DEF: dict[str, Any] = {
                 ),
             },
         },
-        "required": ["name", "paths"],
+        "required": ["name", "project_key", "paths"],
     },
     "handler": create_handler,
 }

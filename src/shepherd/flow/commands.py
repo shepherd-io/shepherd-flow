@@ -68,6 +68,7 @@ from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import completion as flow_completion
 from shepherd.flow import db as flow_db
+from shepherd.flow import issues as issue_store
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
 
@@ -846,8 +847,6 @@ def create_issue(
                     parent_s,
                 ),
             )
-            from . import issues as issue_store
-
             issue_key = issue_store.assign_issue_key(conn, story_id, project_s)
 
             # 🔴 主绑定与 Issue **同一事务**（036 · 阶段 2）：传了 flow 就必须恰好一条
@@ -1020,6 +1019,9 @@ def create_issue(
     except flow_db.FlowPhaseGraphError as exc:
         # 阶段图拒绝（引用非法 / depends_on 成环）：整笔回滚，不留半个阶段树。
         return _fail(exc.code, str(exc), **exc.detail)
+    except issue_store.ProjectKeyMissing as exc:
+        # 存量项目没有 KEY：不允许在编号时静默补 PRJ；整笔回滚，要求先补 KEY。
+        return _fail(CODE_INVALID_ARGUMENT, str(exc))
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
     except sqlite3.IntegrityError as exc:

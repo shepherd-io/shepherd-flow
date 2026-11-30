@@ -78,7 +78,7 @@ def env(tmp_path, monkeypatch):
 @pytest.fixture
 def project(env):
     """一个**双路径**项目：primary + secondary（含别名）."""
-    P.create_project("shepherd", description="框架本体", created_by="human")
+    P.create_project("shepherd", description="框架本体", created_by="human", project_key="SHPR")
     P.add_path("shepherd", FLOW_PATH, name="flow", role="primary")
     P.add_path("shepherd", FLUTE_PATH, name="flute", role="secondary")
     return P.get_project("shepherd")
@@ -122,7 +122,7 @@ async def test_create_with_project_binds_at_creation(env, project):
 
 async def test_create_with_project_id_also_works(env):
     """⭐ project 参数接受 **id**（与数据层 ``get_project_opt`` 同口径）."""
-    proj = P.create_project("flute-project")
+    proj = P.create_project("flute-project", project_key="FLUTE")
     P.add_path("flute-project", FLUTE_PATH, role="primary")
 
     out = json.loads(await SC.handler(action="create", entity="story", title="按 id 创建", project=proj.id))
@@ -277,7 +277,7 @@ async def test_no_hint_when_scope_is_narrow_or_bound(env, broad_root):
     assert "要不要" not in out, "小范围不该提示（提示要有边界，否则等于噪音）"
 
     # 已绑定 ⇒ 范围已由项目给出，无需提示
-    P.create_project("shepherd")
+    P.create_project("shepherd", project_key="SHPR")
     P.add_path("shepherd", str(broad_root), name="broad", role="primary")
     story = flow_db.create_story("已绑定项目")
     P.bind_story(story.id, "shepherd", source="manual")

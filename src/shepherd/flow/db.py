@@ -723,7 +723,7 @@ def ensure_schema(path: str | None = None) -> None:
         CREATE TABLE IF NOT EXISTS projects (
             id          TEXT PRIMARY KEY,
             name        TEXT NOT NULL,                      -- 人类可读键（调用方按名引用，如 "shepherd"）
-            project_key TEXT NOT NULL DEFAULT '',           -- Issue 编号前缀（如 PAY），空 = 尚未分配
+            project_key TEXT NOT NULL DEFAULT '',           -- Issue 编号前缀（创建时显式填写，空 = 历史遗留）
             description TEXT NOT NULL DEFAULT '',
             created_by  TEXT NOT NULL DEFAULT '',
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),

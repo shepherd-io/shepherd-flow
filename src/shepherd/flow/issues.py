@@ -6,20 +6,22 @@
 - **type** = `story`（需求）| `bug`（缺陷）
 - **Task** = 执行单元（不在此模块）
 
-编号：`<项目 KEY>-<序号>`，例如 `PAY-12`。KEY 由项目名机械派生（可后来显式指定），
-序号**按项目**递增且永不复用 —— 复用会让「PAY-12 是哪一版」在审计里失去意义。
+编号：`<项目 KEY>-<序号>`，例如 `PAY-12`。KEY 在**项目创建时显式提供**
+（2–6 位大写字母/数字），之后不可改；序号**按项目**递增且永不复用 ——
+复用会让「PAY-12 是哪一版」在审计里失去意义。
 """
 
 from __future__ import annotations
 
-import re
 import sqlite3
 
 ISSUE_TYPE_STORY = "story"
 ISSUE_TYPE_BUG = "bug"
 ISSUE_TYPES = (ISSUE_TYPE_STORY, ISSUE_TYPE_BUG)
 
-_KEY_MAX = 6
+
+class ProjectKeyMissing(ValueError):
+    """项目没有 KEY，且 KEY 不允许在编号时静默生成。"""
 
 
 def normalize_type(value: object) -> str:
@@ -32,18 +34,13 @@ def normalize_type(value: object) -> str:
     return raw
 
 
-def _key_base(name: str) -> str:
-    base = re.sub(r"[^A-Z0-9]", "", (name or "").upper())
-    if not base:
-        base = "PRJ"
-    # 纯数字 KEY 在 `PAY-12` 里难读，也容易和序号混；至少带一个字母
-    if base.isdigit():
-        base = "P" + base
-    return base[:_KEY_MAX]
-
-
 def ensure_project_key(conn: sqlite3.Connection, project_id: str) -> str:
-    """确保项目有 KEY（空则从项目名派生，冲突加数字后缀），返回 KEY。"""
+    """读取项目 KEY；空 ⇒ 报 :class:`ProjectKeyMissing`。
+
+    KEY **只在项目创建时显式提供**，这里不再从项目名派生 —— 中文项目名曾被
+    静默派生为 ``PRJ``，导致编号前缀失去业务含义。存量空 KEY 项目必须先补
+    KEY 再建 Issue，不允许在编号时偷偷生成。
+    """
     row = conn.execute(
         "SELECT project_key, name FROM projects WHERE id = ?", (project_id,)
     ).fetchone()
@@ -53,17 +50,10 @@ def ensure_project_key(conn: sqlite3.Connection, project_id: str) -> str:
     if existing:
         return existing
 
-    base = _key_base(str(row["name"] or ""))
-    candidate = base
-    suffix = 1
-    while conn.execute(
-        "SELECT 1 FROM projects WHERE project_key = ? AND id != ?",
-        (candidate, project_id),
-    ).fetchone():
-        suffix += 1
-        candidate = f"{base}{suffix}"
-    conn.execute("UPDATE projects SET project_key = ? WHERE id = ?", (candidate, project_id))
-    return candidate
+    raise ProjectKeyMissing(
+        f"项目 {row['name']!r} 没有 project_key；KEY 必须在创建项目时显式提供，"
+        "不能在分配 Issue 编号时自动生成"
+    )
 
 
 def next_issue_number(conn: sqlite3.Connection, project_id: str) -> int:

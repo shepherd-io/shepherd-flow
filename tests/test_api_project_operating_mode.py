@@ -76,7 +76,7 @@ def _raw(path: str, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]
 
 
 def test_new_project_defaults_to_solo(flow_env):
-    project = P.create_project("默认模式", created_by="human")
+    project = P.create_project("默认模式", created_by="human", project_key="DEF")
     assert project.operating_mode == "solo"
     # 库里也真的是 solo（不是只在 dataclass 默认值上）
     row = _raw(
@@ -87,7 +87,7 @@ def test_new_project_defaults_to_solo(flow_env):
 
 
 def test_create_project_explicit_team(flow_env):
-    project = P.create_project("协作项目", operating_mode="team")
+    project = P.create_project("协作项目", operating_mode="team", project_key="TEAM")
     assert project.operating_mode == "team"
     assert (
         _raw(flow_env, "SELECT operating_mode FROM projects WHERE id = ?", (project.id,))[0][
@@ -99,12 +99,12 @@ def test_create_project_explicit_team(flow_env):
 
 def test_create_project_rejects_invalid_mode_without_side_effect(flow_env):
     with pytest.raises(P.ProjectError):
-        P.create_project("坏模式", operating_mode="pair")
+        P.create_project("坏模式", operating_mode="pair", project_key="BAD")
     assert _raw(flow_env, "SELECT COUNT(*) AS n FROM projects")[0]["n"] == 0
 
 
 def test_update_project_switches_solo_and_team(flow_env):
-    project = P.create_project("可切换")
+    project = P.create_project("可切换", project_key="SW")
 
     to_team = P.update_project(project.id, operating_mode="team")
     assert to_team.operating_mode == "team"
@@ -116,7 +116,7 @@ def test_update_project_switches_solo_and_team(flow_env):
 
 
 def test_update_project_rejects_invalid_mode_without_touching_row(flow_env):
-    project = P.create_project("不许写坏值", operating_mode="team")
+    project = P.create_project("不许写坏值", operating_mode="team", project_key="SAFE")
     with pytest.raises(P.ProjectError):
         P.update_project(project.id, operating_mode="squad")
     assert P.get_project(project.id).operating_mode == "team"
@@ -199,7 +199,7 @@ def test_read_side_falls_back_to_solo_for_illegal_stored_value(tmp_path, monkeyp
 
 def test_new_database_enforces_check_constraint(flow_env):
     """新建库带 CHECK：绕过数据层直接写非法值也要被库拒绝。"""
-    P.create_project("约束自证")
+    P.create_project("约束自证", project_key="CHK")
     conn = sqlite3.connect(flow_env)
     try:
         with pytest.raises(sqlite3.IntegrityError):
@@ -244,7 +244,7 @@ def _call(
 
 def _seed(world: World) -> dict[str, str]:
     """一个项目 + 三个主体：owner / maintainer（非 owner）/ 非成员。"""
-    world.add_project(PRJ, name="模式项目")
+    world.add_project(PRJ, name="模式项目", project_key="MODE")
     tokens = {
         "owner": world.mint(OWNER_UID, label="owner"),
         "maintainer": world.mint(MAINTAINER_UID, label="maint"),
@@ -274,7 +274,7 @@ def _events(world: World) -> list[sqlite3.Row]:
 def test_get_projects_returns_operating_mode(world: World):
     tokens = _seed(world)
     # 第二个项目显式 team：证明读出来的是库里的值，不是常量
-    world.add_project(OTHER_PRJ, name="协作项目")
+    world.add_project(OTHER_PRJ, name="协作项目", project_key="OTHER")
     conn = sqlite3.connect(world.db_path)
     try:
         conn.execute(
@@ -289,7 +289,9 @@ def test_get_projects_returns_operating_mode(world: World):
     assert response.status == 200, response.payload
     items = {item["id"]: item for item in response.payload["items"]}
     assert items[PRJ]["operating_mode"] == "solo"
+    assert items[PRJ]["project_key"] == "MODE"
     assert items[OTHER_PRJ]["operating_mode"] == "team"
+    assert items[OTHER_PRJ]["project_key"] == "OTHER"
 
 
 def test_project_row_falls_back_when_column_missing():
@@ -326,7 +328,9 @@ def test_owner_switches_solo_to_team_and_back(world: World):
     assert to_team.payload["id"] == PRJ
     assert to_team.payload["role"] == "owner"
     assert isinstance(to_team.payload["created_at_ms"], int)
-    assert set(to_team.payload) == {"id", "name", "role", "operating_mode", "created_at_ms"}
+    assert set(to_team.payload) == {
+        "id", "name", "project_key", "role", "operating_mode", "created_at_ms",
+    }
     assert _mode_in_db(world) == "team"
 
     event = _events(world)[-1]

@@ -40,7 +40,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(flow_db, "DB_PATH", str(db_path), raising=False)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", str(db_path), raising=False)
     flow_db.ensure_schema()
-    project = P.create_project("gate-demo", created_by="cli:tester")
+    project = P.create_project("gate-demo", created_by="cli:tester", project_key="GATE")
     return {"path": db_path, "project": project}
 
 

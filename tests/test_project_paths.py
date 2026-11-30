@@ -175,8 +175,8 @@ def story(env):
 
 def test_story_cannot_bind_second_project(env, story):
     """Issue 已归属项目 ⇒ 再绑别的项目被拒（编号前缀含项目 KEY，不做移动）."""
-    shepherd = P.create_project("shepherd", created_by="human")
-    other = P.create_project("flute-project", created_by="human")
+    shepherd = P.create_project("shepherd", created_by="human", project_key="SHPR")
+    other = P.create_project("flute-project", created_by="human", project_key="FLUTE")
 
     first = P.bind_story(
         story.id, "shepherd", bound_by="human", reason="本任务在 shepherd", source="manual"
@@ -211,8 +211,8 @@ def test_story_cannot_bind_second_project(env, story):
 
 def test_numbered_issue_cannot_unbind_or_move(env, story):
     """已编号的 Issue 不能解绑、不能换项目；归属以行上的 project_id 为准."""
-    P.create_project("shepherd")
-    P.create_project("flute-project")
+    P.create_project("shepherd", project_key="SHPR")
+    P.create_project("flute-project", project_key="FLUTE")
 
     binding = P.bind_story(story.id, "shepherd", bound_by="human", source="manual")
     assert binding.project_id
@@ -236,7 +236,7 @@ def test_numbered_issue_cannot_unbind_or_move(env, story):
 
 def test_multi_path_project_returns_primary_and_all_paths(env, story):
     """⭐ 多路径项目能正确返回 **primary + 全部路径**（§十「唯一默认 + 搜索侧聚合」）."""
-    P.create_project("shepherd", description="牧羊人框架本体", created_by="human")
+    P.create_project("shepherd", description="牧羊人框架本体", created_by="human", project_key="SHPR")
     P.add_path("shepherd", FLOW_PATH, name="flow", role="primary")
     P.add_path("shepherd", FLUTE_PATH, name="flute", role="secondary")
     P.bind_story(story.id, "shepherd", source="manual")
@@ -352,7 +352,7 @@ def test_migration_on_existing_db_copy_preserves_data(tmp_path, monkeypatch):
 
 def test_project_crud_rename_and_name_uniqueness(env):
     """建 / 查（id 与 name 双向）/ 改 / 列表 + 重名拒绝."""
-    a = P.create_project("shepherd", description="框架本体", created_by="human")
+    a = P.create_project("shepherd", description="框架本体", created_by="human", project_key="SHPR")
     assert a.id.startswith("project-") and a.created_at and a.created_by == "human"
     assert P.get_project(a.id).name == "shepherd"
     assert P.get_project("shepherd").id == a.id                 # 调用方按名引用（§P3）
@@ -363,21 +363,21 @@ def test_project_crud_rename_and_name_uniqueness(env):
     assert P.get_project_opt("shepherd") is None                 # 旧名不再可达
     assert P.update_project("shepherd-flow").description == "改名后"   # 不给字段 = 不动
 
-    P.create_project("flute")
+    P.create_project("flute", project_key="FLUTE")
     with pytest.raises(P.ProjectConflict):
-        P.create_project("flute")                                # 重名
+        P.create_project("flute", project_key="FLUTE")           # 重名
     with pytest.raises(P.ProjectConflict):
         P.update_project("flute", name="shepherd-flow")           # 改到已存在的名
     with pytest.raises(P.ProjectNotFound):
         P.get_project("nope")
     with pytest.raises(P.ProjectError):
-        P.create_project("   ")                                   # 空名
+        P.create_project("   ", project_key="EMPTY")              # 空名
     assert {p.name for p in P.list_projects()} == {"shepherd-flow", "flute"}
 
 
 def test_path_structure_invariants(env):
     """路径：**唯一默认 primary** / 路径与别名不重复（空别名可多条）/ 必须绝对路径."""
-    P.create_project("p")
+    P.create_project("p", project_key="P1")
     pri = P.add_path("p", "/srv/a", name="a")                     # 默认 role=primary
     assert pri.role == "primary" and pri.is_primary
 
@@ -429,7 +429,7 @@ def test_path_structure_invariants(env):
 
 def test_bind_requires_existing_story_and_project(env, story):
     """绑定前置条件由**库的 FK**保证（应用层只做可读翻译）."""
-    P.create_project("p")
+    P.create_project("p", project_key="P1")
     with pytest.raises(P.ProjectNotFound):
         P.bind_story(story.id, "不存在的项目")
     with pytest.raises(P.StoryNotFound):

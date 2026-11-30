@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -62,6 +63,10 @@ DEFAULT_OPERATING_MODE = OPERATING_MODE_SOLO
 #: 项目 id 前缀（与 ``story-<hex8>`` 同款的短 id 风格）
 _ID_PREFIX = "project-"
 
+#: 项目 KEY：创建时**必须显式提供**，之后不可改（Issue 编号前缀）。
+#: 口径：2–6 个字符，只含大写字母 A-Z 与数字 0-9。
+PROJECT_KEY_RE = re.compile(r"^[A-Z0-9]{2,6}$")
+
 
 # ── 异常 · Errors ─────────────────────────────────────────────────────
 # 调用方**尽力捕获基类** :class:`ProjectError` 即可；细化类型只为给出可读的失败原因。
@@ -82,6 +87,10 @@ class ProjectConflict(ProjectError):
     """命名 / 路径 / primary 冲突（唯一约束拒绝）· Structural conflict."""
 
 
+class ProjectKeyInvalid(ProjectError):
+    """项目 KEY 缺失或不符合 ``2–6 位大写字母/数字`` 的口径。"""
+
+
 class BindingConflict(ProjectConflict):
     """Story 已有**有效**绑定 —— 一个 Story 最多绑一个项目（§九 1）· Already bound."""
 
@@ -96,6 +105,8 @@ class Project:
     description: str = ""
     created_by: str = ""
     created_at: str = ""
+    #: Issue 编号前缀（如 ``PAY``）。创建时显式提供，之后不可改。
+    project_key: str = ""
     #: ``solo`` 个人 / ``team`` 协作。老行 / 非法值 ⇒ ``solo``（读侧兜底）。
     operating_mode: str = DEFAULT_OPERATING_MODE
 
@@ -266,10 +277,33 @@ def operating_mode_of(row: sqlite3.Row) -> str:
     return raw if raw in VALID_OPERATING_MODES else DEFAULT_OPERATING_MODE
 
 
+def normalize_project_key(value: object) -> str:
+    """校验并归一项目 KEY。
+
+    KEY 是 Issue 编号前缀，**创建时必须显式提供**，之后由数据库触发器锁定：
+    2–6 个字符，只允许大写字母 ``A-Z`` 与数字 ``0-9``。
+    空值/非法值一律报 :class:`ProjectKeyInvalid`，不静默生成 ``PRJ``。
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        raise ProjectKeyInvalid(
+            "project_key 必填：项目 KEY 是 Issue 编号前缀，创建时必须显式提供"
+            "（2–6 位大写字母或数字，如 PAY / GAME01）"
+        )
+    if not PROJECT_KEY_RE.fullmatch(raw):
+        raise ProjectKeyInvalid(
+            f"project_key 不合法: {raw!r}；只能是 2–6 位大写字母或数字"
+            "（如 PAY / GAME01）"
+        )
+    return raw
+
+
 def _row_to_project(row: sqlite3.Row) -> Project:
+    keys = row.keys()
     return Project(
         id=row["id"], name=row["name"], description=row["description"],
         created_by=row["created_by"], created_at=row["created_at"],
+        project_key=str(row["project_key"] or "") if "project_key" in keys else "",
         operating_mode=operating_mode_of(row),
     )
 
@@ -299,6 +333,7 @@ def create_project(
     description: str = "",
     created_by: str = "",
     operating_mode: str = DEFAULT_OPERATING_MODE,
+    project_key: str = "",
 ) -> Project:
     """建项目 · Create a project.
 
@@ -309,22 +344,36 @@ def create_project(
 
     ``operating_mode`` = ``solo``（默认，个人模式）/ ``team``（协作模式）；
     非法值报 :class:`ProjectError`（**不**静默回落 solo）。
+
+    ``project_key`` **必填**：Issue 编号前缀，2–6 位大写字母/数字；创建后由触发器
+    锁定，不能再改。缺失/非法 ⇒ :class:`ProjectKeyInvalid`，**不**自动生成 ``PRJ``。
     """
     clean = (name or "").strip()
     if not clean:
         raise ProjectError("项目名不能为空（调用方按名引用，如 project='shepherd'）")
+    key = normalize_project_key(project_key)
     mode = normalize_operating_mode(operating_mode)
     _ensure_schema()
     pid = _ID_PREFIX + uuid.uuid4().hex[:8]
     conn = _connect()
     try:
         conn.execute(
-            "INSERT INTO projects (id, name, description, created_by, operating_mode)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (pid, clean, (description or "").strip(), (created_by or "").strip(), mode),
+            "INSERT INTO projects (id, name, description, created_by, project_key, operating_mode)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                pid,
+                clean,
+                (description or "").strip(),
+                (created_by or "").strip(),
+                key,
+                mode,
+            ),
         )
         conn.commit()
     except sqlite3.IntegrityError as exc:
+        message = str(exc)
+        if "project_key" in message:
+            raise ProjectConflict(f"项目 KEY 已存在: {key}") from exc
         raise ProjectConflict(f"项目名已存在: {clean}") from exc
     finally:
         conn.close()

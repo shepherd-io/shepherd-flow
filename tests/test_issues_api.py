@@ -126,6 +126,29 @@ def test_detail_by_key_returns_phases_and_tasks(world):
     assert [t["id"] for t in detail.payload["tasks"]] == ["tk-1"]
 
 
+def test_create_issue_for_legacy_project_without_key_fails_cleanly(world):
+    """存量空 KEY 项目：建 Issue 必须 400 且整笔回滚，不能偷偷生成 PRJ."""
+    token = _token(world)
+    legacy = "prj-legacy-no-key"
+    world._conn.execute(
+        "INSERT INTO projects (id, name, description, created_by, project_key)"
+        " VALUES (?, 'legacy', '', 'test', '')",
+        (legacy,),
+    )
+    world._conn.commit()
+    world.add_member("uid-r", "developer", project_id=legacy)
+
+    before = world._conn.execute("SELECT COUNT(*) AS n FROM issues").fetchone()["n"]
+    response = _call(
+        world, "POST", f"/v1/projects/{legacy}/issues",
+        token=token, body={"title": "不能编号"},
+    )
+    assert response.status == 400, response.payload
+    assert response.payload["code"] == "invalid_argument"
+    after = world._conn.execute("SELECT COUNT(*) AS n FROM issues").fetchone()["n"]
+    assert after == before, "KEY 缺失时不得留下半成品 Issue"
+
+
 def test_issue_key_is_immutable(world):
     """编号一经分配不再变：改名不改 KEY，重新分配也返回原 KEY。"""
     from shepherd.flow import issues as issue_store

@@ -160,8 +160,8 @@ paths:
              -H 'Content-Type: application/json' \
              -H 'Idempotency-Key: project-mode-0001' \
              -d '{"operating_mode": "team"}'
-        # 200 {"id": "project-1a2b3c4d", "name": "shepherd", "role": "owner",
-        #      "operating_mode": "team", "created_at_ms": 1764000000000}
+        # 200 {"id": "project-1a2b3c4d", "name": "shepherd", "project_key": "PAY",
+        #      "role": "owner", "operating_mode": "team", "created_at_ms": 1764000000000}
         ```
       parameters:
         - name: projectId
@@ -1031,6 +1031,11 @@ components:
       properties:
         id: {type: string}
         name: {type: string}
+        project_key:
+          type: string
+          description: >-
+            Issue 编号前缀（如 `PAY`）。创建项目时显式提供，2–6 位大写字母/数字，
+            创建后不可改；存量空值项目不会自动生成 `PRJ`。
         role: {type: string, enum: [reporter, developer, maintainer, owner]}
         created_at_ms: {type: integer}
         operating_mode:

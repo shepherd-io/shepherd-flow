@@ -129,7 +129,7 @@ def bound(env, monkeypatch):
     (flow_dir / "a.txt").write_text("needle in flow\n", encoding="utf-8")
     (flute_dir / "b.txt").write_text("needle in flute\n", encoding="utf-8")
 
-    P.create_project("shepherd", created_by="human")
+    P.create_project("shepherd", created_by="human", project_key="SHPR")
     P.add_path("shepherd", str(flow_dir), name="flow", role="primary")
     P.add_path("shepherd", str(flute_dir), name="flute", role="secondary")
     P.bind_story(env.story.id, "shepherd", bound_by="human", source="manual")
@@ -432,7 +432,7 @@ async def test_bound_search_still_finds_things_in_scope(bound):
 
 async def test_primary_missing_degrades_to_general_behaviour(env, monkeypatch):
     """⭐ 项目**只有 secondary** ⇒ primary 为 None ⇒ 退化到通用行为（不报错）."""
-    P.create_project("only-secondary")
+    P.create_project("only-secondary", project_key="SEC")
     P.add_path("only-secondary", str(env.tmp / "s1"), name="s1", role="secondary")
     P.bind_story(env.story.id, "only-secondary")
     pctx.set_story_id_provider(lambda: env.story.id)
@@ -569,7 +569,7 @@ def test_scope_follows_binding_state(env):
     # ② 绑定：范围 = 项目路径集合（primary 为首）
     root = env.tmp / "proj-root"
     (root / "sub").mkdir(parents=True)
-    P.create_project("baseline-proj")
+    P.create_project("baseline-proj", project_key="BASE")
     P.add_path("baseline-proj", str(root), name="root", role="primary")
     P.bind_story(env.story.id, "baseline-proj", bound_by="human", source="manual")
     pctx.set_story_id_provider(lambda: env.story.id)
