@@ -1073,12 +1073,33 @@ def _skills_dir_getter():
     """Return the L3 profile-specific skills directory (default skill_manage target)."""
     return _SKILLS_DIR
 
+
+def _review_hook_runner(profile_id: str, session_id: str):
+    """ReviewAgent 也走内核 Hook：按它实际运行的 Profile 构造 runner。
+
+    ReviewAgent 的 memory / skill_manage 调用同样是模型工具调用，不能绕过
+    ``pre_tool_call`` / ``post_tool_call``。配置错误由 ``HookRunner`` 抛出，
+    上层会跳过本轮审查（不静默绕过已声明的 Hook）。
+    """
+    from shepherd.core.hooks import HookRunner
+    from shepherd.security.audit import create_audit_logger
+
+    target = profile_id or PROFILE
+    return HookRunner.from_profile_config(
+        profile=target,
+        config=load_profile_config(target),
+        session_id=session_id,
+        audit_logger=create_audit_logger(),
+    )
+
+
 review_agent = create_review_agent(
     llm_callable=_gate_llm,
     backend_getter=_backend_getter,
     skills_dir_getter=_skills_dir_getter,
     db_path=RUNTIME_DB_PATH,
     fallback_llm=_gate_llm,  # Fall back to current Agent's LLM
+    hook_runner_factory=_review_hook_runner,
 )
 
 # Wrap reporter to track activity for heartbeat suppression

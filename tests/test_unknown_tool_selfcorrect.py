@@ -310,10 +310,13 @@ class TestReviewAgentCallSite:
 
         result = await agent._agent_loop("请审查这段对话", registry, max_turns=3)
 
-        # ① 调用点：确实经 review_agent.py 里的 registry.execute( 行
+        # ① 调用点：ReviewAgent 不再直调 registry.execute，必须走
+        #    core.loop._execute_tool_with_hooks（唯一 Hook 入口）
         review_sites = {ln for name, ln in recorder.sites if name == str(_REVIEW_PY)}
-        assert review_sites, f"review_agent.py 未调用 execute，实际站点: {recorder.sites}"
-        assert review_sites <= _registry_execute_lines(_REVIEW_PY)
+        assert not review_sites, f"ReviewAgent 绕过了 Hook 入口: {recorder.sites}"
+        assert any(
+            name.endswith("core/loop.py") for name, _ln in recorder.sites
+        ), f"ReviewAgent 未经过唯一 Hook 入口: {recorder.sites}"
 
         # ② 模型读到的是「名字 + 可用清单」（旧代码只有一句 "not registered"）
         tool_msgs = [

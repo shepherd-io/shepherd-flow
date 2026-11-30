@@ -279,6 +279,8 @@ hook_runner = HookRunner.from_profile_config(
 5. 调 `post_tool_call`（失败只落审计）；
 6. 返回原始工具结果。
 
+ReviewAgent 的 fork 工具调用（memory / skill_manage）也**走同一个入口**：网关通过 `hook_runner_factory` 把按实际 Profile 构造的 `HookRunner` 注入 `ReviewAgent`；工厂构造失败时跳过本轮审查，不静默绕过已声明的 Hook。入口测试见 `tests/test_review_agent_hooks.py`。
+
 被阻断时仍写入 `tool_result` 块（模型必须知道被拦），并写 `hook_audit`。
 
 现有行为（`reporter` 播报、`tool_loop_guard` 空转守卫、汇总模式的工具收窄）保持不变：Hook 关闭时 `HookRunner` 是 no-op，调用路径与接线前逐字一致。
@@ -312,6 +314,8 @@ Profile 的 `hooks:` 块随现有四层合并自然生效；注册表路径由 `
 ```
 
 覆盖：注册表校验（缺字段 / 未知事件 / 相对命令 / 越界 / 符号链接逃逸 / world-writable / 超时越界）、**部署可信度**（group-writable 注册表 / 脚本 / `hooks/` 目录 / `hooks/bin/` 目录；属主非受信任 uid 的注册表 / 脚本 / 目录；`SHEPHERD_HOOKS_ADMIN_UID` 默认 root、合法值与非法值）、Profile 越权（写 `command` 必报错）、决策解析（allow / block / exit 2 / 非法输出 / 超时 × fail_closed / fail_open）、`$AGENT_HOOKS` 不展开、环境白名单、stdout 上限、进程组清理、pre 阻断不执行/不播报、post 失败不改结果、`hook_audit` 不含原文、`agent_loop` 两个输入分支都接线。
+
+ReviewAgent 的工具入口单独覆盖：`tests/test_review_agent_hooks.py`（pre block 不执行、配置损坏不绕过）。
 
 同时 `tests/test_unknown_tool_selfcorrect.py` 钉住「唯一汇合点 + 两条分支入口」的源码形状。
 

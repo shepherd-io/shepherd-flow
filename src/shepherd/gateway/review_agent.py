@@ -15,6 +15,7 @@ import os
 import sqlite3
 from typing import Any, Callable, Optional
 
+from ..core.hooks import HookPlan, HookRunner
 from ..tools.registry import ToolRegistry
 from ..tools.memory import create_memory_tool
 from ..tools.skill_manage import create_skill_manage_tool
@@ -125,12 +126,16 @@ class ReviewAgent:
         interval_turns: int = DEFAULT_INTERVAL_TURNS,
         db_path: str = "~/.shepherd/data/runtime.db",
         fallback_llm: Optional[Callable] = None,
+        hook_runner_factory: Optional[Callable[[str, str], Any]] = None,
     ):
         self._llm = llm_callable
         self._fallback_llm = fallback_llm
         self._backend_getter = backend_getter
         self._skills_dir_getter = skills_dir_getter
         self.interval_turns = interval_turns
+        #: ReviewAgent 也执行模型工具调用 ⇒ 必须与主 loop 走同一个 Hook 入口。
+        #: 工厂由网关注入：``(profile_id, session_id) -> HookRunner``；缺省 = no-op。
+        self._hook_runner_factory = hook_runner_factory
 
         # SQLite-backed turn counter (persists across Gateway restarts)
         self._db_path = os.path.expanduser(db_path)
@@ -246,6 +251,25 @@ class ReviewAgent:
         # Build tools with backend/skills access
         registry = ToolRegistry()
 
+        # ── HookRunner：ReviewAgent 的模型工具调用也必须经过内核 Hook ──
+        # 工厂缺省 = no-op；配置损坏时**不降级绕过**（与主 loop 的启动校验同一条纪律）。
+        hook_runner: Any = HookRunner(HookPlan())
+        if self._hook_runner_factory is not None:
+            try:
+                hook_runner = self._hook_runner_factory(
+                    profile_id or "", session_id or ""
+                )
+            except Exception as exc:  # noqa: BLE001 - 审查不能绕过已声明的 Hook
+                logger.warning(
+                    "ReviewAgent: hook runner init failed for %s — review skipped: %s",
+                    profile_id,
+                    exc,
+                )
+                result.raw_response = (
+                    "REVIEW_DONE: 0 memories, 0 skills (hooks unavailable)"
+                )
+                return result
+
         memory_tool = create_memory_tool(self._backend_getter)
         registry.register(memory_tool)
 
@@ -267,6 +291,7 @@ class ReviewAgent:
                 user_prompt,
                 registry,
                 max_turns=MAX_REVIEW_TURNS,
+                hook_runner=hook_runner,
             )
             result.raw_response = response
             # Parse REVIEW_DONE line
@@ -286,14 +311,23 @@ class ReviewAgent:
         user_message: str,
         registry: ToolRegistry,
         max_turns: int = MAX_REVIEW_TURNS,
+        *,
+        hook_runner: Any = None,
     ) -> str:
         """Minimal agent loop for the review agent.
 
-        Uses the LLM callable directly, with tool schemas from the registry.
+        Tool execution goes through the **same** hook-aware entry as the main
+        agent loop (``_execute_tool_with_hooks``); a missing runner means
+        ``HookPlan()`` no-op, never a bypass of an enabled profile hook.
         """
         messages: list[dict[str, Any]] = [
             {"role": "user", "content": user_message},
         ]
+        if hook_runner is None:
+            hook_runner = HookRunner(HookPlan())
+        # Local import: core.loop imports gateway.status; importing it at module
+        # import time would create a gateway ↔ core cycle.
+        from ..core.loop import _execute_tool_with_hooks
 
         schemas = registry.get_schemas()
 
@@ -333,7 +367,15 @@ class ReviewAgent:
                                 args = {}
 
                         try:
-                            tool_result = await registry.execute(name, args)
+                            _hooked = await _execute_tool_with_hooks(
+                                hook_runner,
+                                registry,
+                                name,
+                                args,
+                                turn=turn,
+                                call_id=str(tc.get("id", "")),
+                            )
+                            tool_result = _hooked.text
                         except KeyError:
                             # Defensive net only: ToolRegistry.execute() returns a
                             # "not registered" string instead of raising, so the
@@ -403,6 +445,7 @@ def create_review_agent(
     interval_turns: int = DEFAULT_INTERVAL_TURNS,
     db_path: str = "~/.shepherd/data/runtime.db",
     fallback_llm: Optional[Callable] = None,
+    hook_runner_factory: Optional[Callable[[str, str], Any]] = None,
 ) -> ReviewAgent | None:
     """Create a ReviewAgent instance.
 
@@ -415,6 +458,9 @@ def create_review_agent(
         fallback_llm: Optional fallback LLM callable when Shepherd profile
             is unavailable. If neither Shepherd profile nor fallback exists,
             returns None (reviews are silently disabled).
+        hook_runner_factory: Optional ``(profile_id, session_id) -> HookRunner``
+            factory. ReviewAgent's model tool calls use the same hook-aware
+            entry as the main loop; missing factory = no-op hooks.
 
     Returns:
         ReviewAgent instance, or None if no review capability is available.
@@ -442,4 +488,5 @@ def create_review_agent(
         interval_turns=interval_turns,
         db_path=db_path,
         fallback_llm=fallback_llm,
+        hook_runner_factory=hook_runner_factory,
     )
