@@ -270,7 +270,7 @@ class TestDeliveryLayerTagging:
         assert rec is not None
         assert rec["chat_id"] == CHAT_ID
         assert rec["kind"] == KIND_FRAMEWORK_EVENT
-        assert FRAMEWORK_EVENT_TEXT in rec["snippet"]
+        assert FRAMEWORK_EVENT_TEXT.replace("（框架事件）", "") in rec["snippet"]
 
     @pytest.mark.asyncio
     async def test_failed_send_is_not_tagged(self, runtime_db):

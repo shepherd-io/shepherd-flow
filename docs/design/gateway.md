@@ -191,6 +191,7 @@ PID 不进这条消息 —— 它留在就绪标记与超时告警里。
 
 - 框架事件文案固定**四要素**：发生了什么 ＋ 关键事实 ＋ ⚠️ 影响（是否接管会话焦点）＋ 你可以（决策点 ＋ **撤销入口**）
   - 例外（2026-11-30 用户裁定）：**阶段推进/完成**（`advanced` / `advance_rejected` / `advance_all_done` / `completed`）只保留「发生了什么」；焦点/下一步提示由回复卡片承载，不再重复。
+  - 标识（2026-11-30 用户裁定）：最终出站**不再追加「（框架事件）」后缀** —— `需求 Xx` / `BUG Xx` 这类带 Issue 编号的格式本身就是判别标记。配置 `gateway.issue_url_template`（或环境变量 `SHEPHERD_ISSUE_URL_TEMPLATE`，模板须含 `{id}`）后，标识渲染为 Markdown 链接；未配置 ⇒ 纯文本。实现见 `gateway/issue_display.py`，只在 `DeliveryEngine` 的最终框架事件出站文本上生效。
 - 🔴 **禁止 Markdown 表格**（`|` 在飞书会被降级 ⇒ 全篇格式丢失）
 - 已声明的例外：关停通知（进程退出期裸 HTTP）与审批卡（`interactive`，不进三类）
 - 源码级约束：`run_feishu.py` 内**不得**出现 `*.send_message(...)` 直调，见 `tests/test_message_visual_tiers.py`

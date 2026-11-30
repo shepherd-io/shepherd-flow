@@ -717,7 +717,7 @@ class TestEndToEndFrameworkEvent:
         assert got["msg_type"] == "markdown"
         # 可辨识 + 四要素（auto_created 的四要素措辞：名称／流程／⚠️／若不需要）
         body = got["content"]
-        assert "框架事件" in body and "已自动创建需求" in body
+        assert "（框架事件）" not in body and "已自动创建需求" in body
         assert "名称：验收：通知形态落地" in body
         assert "⚠️" in body and "已接管本会话焦点" in body
         assert "若不需要：回复「归档」即撤销" in body
@@ -1172,7 +1172,7 @@ class TestArchiveEventEndToEndPostMd:
         assert payload_box["receive_id"] == "oc_arc_chat"
         content = payload_box["content"]
         assert '"tag": "md"' in content or '"tag":"md"' in content
-        assert "已归档需求" in content and "框架事件" in content
+        assert "已归档需求" in content and "框架事件" not in content
         assert "|" not in content
 
 

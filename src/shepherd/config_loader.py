@@ -339,6 +339,14 @@ DEFAULT_CONFIG: dict = {
     },
     # ── 网关层（P0 · 设计 §L2.5 兜底）· Gateway-level guards ──
     "gateway": {
+        # ── Issue 标识显示（框架事件）· Issue reference display ──
+        # 用户裁定 2026-11-30：框架事件不再带「（框架事件）」后缀；
+        # `需求 Xx` / `BUG Xx` 本身即判别标记。配置本模板后，事件里的
+        # Issue 标识渲染为 Markdown 链接；留空 = 纯文本（默认）。
+        # 模板必须包含 `{id}`（可另用 `{type}`：story / bug），且为 http(s)。
+        # 环境变量 SHEPHERD_ISSUE_URL_TEMPLATE 优先（便于单实例覆盖）。
+        # 消费方：gateway/issue_display.py
+        "issue_url_template": "",
         # ── 跨会话风暴熔断 · Cross-conversation storm fuse ──
         # 🔴 判据**不按**「单会话回合数」：每轮都开新 conv ⇒ 那个计数器每轮复位
         #    ⇒ 永远达不到上限（用户实测判定：那条防线在拦一个不会累积的量）。

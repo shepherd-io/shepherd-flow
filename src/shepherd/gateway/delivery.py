@@ -68,6 +68,7 @@ from typing import Any, Callable, Optional
 from shepherd.gateway import card_topic
 from shepherd.gateway import card_trace
 from shepherd.gateway import group_topic
+from shepherd.gateway import issue_display
 from shepherd.gateway import non_self_card
 from shepherd.gateway import outbound_identity
 from shepherd.gateway import tool_digest
@@ -328,6 +329,12 @@ class DeliveryEngine:
                 platform_payload.get("msg_type") or "text"
             )
             kind = KIND_RESPONSE
+        # ── 框架事件标识显示（用户裁定 2026-11-30）──────────────────────
+        # 最终出站文本去掉「（框架事件）」后缀；`需求 Xx` / `BUG Xx` 本身
+        # 就是判别标记。配置了 Issue 详情页模板时，标识渲染为链接。
+        # 只改**人类收到的文本**：审计 / 状态层留痕仍是模板原文。
+        if kind == KIND_FRAMEWORK_EVENT:
+            content = issue_display.format_framework_event(content, agent=self.agent)
         effective_msg_type = (
             msg_type if msg_type is not None else resolve_msg_type(kind, content)
         )
