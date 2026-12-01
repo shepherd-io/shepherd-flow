@@ -110,6 +110,10 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     #: 公开路由（不带业务凭据），但必须出示门户密钥；未配置密钥 ⇒ 503（fail closed）。
     RouteSpec("POST", "/v1/auth/exchange", "auth_exchange", body_required=True, public=True),
     RouteSpec("GET", "/v1/projects", "projects"),
+    #: 外部身份只读解析（issuer/tenant/sub → uid）：门户在**没有 uid** 时问
+    #: 「这个人开通了没有」。排在 ``/v1/identities/{uid}`` 之前 —— 后者是单段通配，
+    #: 放前面会把 ``lookup`` 当成一个 uid（静默 200 exists:false，比报错更坏）。
+    RouteSpec("GET", "/v1/identities/lookup", "identity_lookup"),
     #: 身份只读查询（**绝不建号**）：门户用它确认「这个人开通了没有」。
     RouteSpec("GET", "/v1/identities/{uid}", "identity_detail"),
     # 契约外（未进 api-v1.yaml）：状态语义自查表。刻意保留，并在一致性测试里
@@ -341,6 +345,9 @@ class ApiApp:
                     path=path,
                     request_id=request_id,
                 )
+            if spec.handler == "identity_lookup":
+                self._authenticate(conn, headers)
+                return self._identity_lookup(query, request_id)
             if spec.handler == "identity_detail":
                 self._authenticate(conn, headers)
                 return self._identity_detail(params.get("uid", ""), request_id)
@@ -363,6 +370,65 @@ class ApiApp:
                                      query=query, path=path, request_id=request_id)
         finally:
             db_access.close_quietly(conn)
+
+    def _identity_lookup(self, query: dict[str, list[str]], request_id: str) -> Response:
+        """``GET /v1/identities/lookup?issuer=&tenant=&sub=`` —— 外部身份 → uid，**纯读**。
+
+        门户在**还没有 uid** 的时候（只在外部身份提供方那边登录过）用它问
+        「这个人在内核里开通了没有」：
+
+        - 开通 → 200 ``{exists: true, uid, kind, status, handle, display_name}``
+        - 从未开通 → 200 ``{exists: false, status: "never_provisioned", uid: null}``
+          （**这不是错误**；也**不**写 ``identity_unresolved`` —— 那会让「门户查一下」
+          变成「运维看见一条未识别入站」）
+        - 未知 issuer / 租户不匹配 / 停用 / 非人类 / 歧义绑定 / 账本读不动 ⇒ 各自明确的拒绝码
+
+        三个参数缺一不可；调用方给 ``uid`` 之类参数一律 400
+        （``client_supplied_identity``，与其余读接口同一张 ``FORBIDDEN_PARAMS``）。
+        鉴权与 :meth:`_identity_detail` 同级：凭据有效即可读，本接口不额外授予任何权力。
+        """
+        from shepherd import identity_lookup
+
+        _reject_unknown(query, ("issuer", "tenant", "sub"))
+        try:
+            result = identity_lookup.resolve_external_identity(
+                _single(query, "issuer"),
+                _single(query, "tenant"),
+                _single(query, "sub"),
+            )
+        except identity_lookup.InvalidExternalKey as exc:
+            raise errors.invalid_argument(
+                f"{exc.field}_{exc.reason}", param=exc.field
+            ) from exc
+        except identity_lookup.UnknownIssuer as exc:
+            raise errors.identity_lookup_error(
+                errors.CODE_UNKNOWN_ISSUER, status=403
+            ) from exc
+        except identity_lookup.TenantNotAllowed as exc:
+            raise errors.identity_lookup_error(
+                errors.CODE_TENANT_NOT_ALLOWED, status=403
+            ) from exc
+        except identity_lookup.IdentityDisabled as exc:
+            raise errors.identity_lookup_error(
+                errors.CODE_IDENTITY_DISABLED, status=403
+            ) from exc
+        except identity_lookup.NotHuman as exc:
+            raise errors.identity_lookup_error(
+                errors.CODE_IDENTITY_NOT_HUMAN, status=403
+            ) from exc
+        except identity_lookup.AmbiguousBinding as exc:
+            raise errors.identity_lookup_error(
+                errors.CODE_AMBIGUOUS_BINDING, status=409
+            ) from exc
+        except identity_lookup.DanglingBinding as exc:
+            raise errors.identity_lookup_error(
+                errors.CODE_IDENTITY_BINDING_DANGLING, status=409
+            ) from exc
+        except identity_lookup.LedgerUnavailable as exc:
+            raise errors.identity_lookup_error(
+                errors.CODE_IDENTITY_LEDGER_UNAVAILABLE, status=503
+            ) from exc
+        return _json(200, result.to_payload())
 
     def _identity_detail(self, uid: str, request_id: str) -> Response:
         """``GET /v1/identities/{uid}`` —— 纯读：身份状态 + 通信绑定，不创建任何东西。"""

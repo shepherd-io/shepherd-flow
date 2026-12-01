@@ -91,6 +91,13 @@ PRIMARY KEY (channel, claim, external_id)
 
 解绑是软删（写 `revoked_at`），不删行：历史消息仍要能追溯当时的归属。
 
+**外部身份提供方的渠道名**：`channel = "<issuer>:<tenant>"`（`external_id = sub`，
+`claim` 由入口决定；嵌入窗用 `workbench:<tenant>` + `user_id` + `scope=tenant`）。
+issuer 是**登记名**不是 URL，`:` 只做一次分隔 —— 渠道名不会被 issuer 里的冒号切坏。
+只读解析入口见 [接入补口](access-and-membership.md) §3.1（`GET /v1/identities/lookup`）：
+它只认 `scope ∈ {tenant, global}` 的绑定（`app` / `local` 只能承担路由，见 §二），
+同一 `external_id` 挂两个 claim 且指向不同 uid ⇒ 明确拒绝（歧义），不选「第一个匹配」。
+
 ### 4.3 未识别审计 `identity_unresolved`
 
 ```

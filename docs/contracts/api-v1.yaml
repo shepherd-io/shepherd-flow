@@ -86,6 +86,68 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "503": {description: 服务端未配置门户密钥（fail closed）}
 
+  /v1/identities/lookup:
+    get:
+      tags: [read]
+      summary: 外部身份只读解析（issuer/tenant/sub → 已开通的内核 uid；不建号、不写绑定）
+      description: |
+        门户在**还没有 uid** 时（只在外部身份提供方那边登录过）问「这个人开通了没有」。
+
+        - 已开通 ⇒ 200 `{exists: true, uid, kind, status, handle, display_name}`
+        - 从未开通 ⇒ 200 `{exists: false, status: "never_provisioned", uid: null}`
+          —— 这不是错误；接口**不写** `identity_unresolved`，也**不**铸号
+        - 未知 issuer ⇒ 403 `unknown_issuer`；租户不在该 issuer 的登记表里 ⇒ 403
+          `tenant_not_allowed`；身份已停用 ⇒ 403 `identity_disabled`；映射指向非人类
+          ⇒ 403 `identity_not_human`；同一外部标识被多个 uid 认领 ⇒ 409
+          `ambiguous_binding`；绑定指向不存在的 uid ⇒ 409 `identity_binding_dangling`
+        - 身份账本读不动 / 没建表 ⇒ 503 `identity_ledger_unavailable`（**不是**未开通）
+
+        issuer 是**登记名**（服务端环境变量 `SHEPHERD_IDENTITY_ISSUERS` 的键），不是 URL；
+        服务端不按显示名 / 昵称 / 手机号模糊匹配，也不回落到「第一个匹配」。
+      parameters:
+        - name: issuer
+          in: query
+          required: true
+          schema: {type: string}
+          description: 外部身份提供方的登记名（小写 slug）
+        - name: tenant
+          in: query
+          required: true
+          schema: {type: string}
+          description: 该 issuer 下已登记的租户（小写 slug）
+        - name: sub
+          in: query
+          required: true
+          schema: {type: string}
+          description: 外部主体标识（原样匹配，不折大小写）
+      responses:
+        "200":
+          description: 已开通 / 从未开通（后者 `exists=false`、`status=never_provisioned`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ExternalIdentityLookup"}
+        "400":
+          description: 参数缺失 / 形状不合格 / 未知参数（含自报 uid，`client_supplied_identity`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 未知 issuer / 租户不匹配 / 已停用 / 非人类
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 歧义绑定 / 悬挂绑定（数据需人工修）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "503":
+          description: 身份账本不可读（fail closed，不降级成「未开通」）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/identities/{uid}:
     get:
       tags: [read]
@@ -1176,6 +1238,13 @@ components:
             - portal_secret_invalid
             - identity_not_found
             - uid_not_human
+            - unknown_issuer
+            - tenant_not_allowed
+            - identity_disabled
+            - identity_not_human
+            - ambiguous_binding
+            - identity_binding_dangling
+            - identity_ledger_unavailable
             - delivery_not_found
             - acceptance_not_found
             - operation_not_found
@@ -1217,6 +1286,26 @@ components:
         request_id: {type: string}
         retryable: {type: boolean}
         details: {type: object, additionalProperties: true}
+
+    ExternalIdentityLookup:
+      type: object
+      required: [issuer, tenant, exists, status]
+      description: |
+        外部身份只读解析结果。`exists=false` 是**正常答案**（`status=never_provisioned`），
+        不是错误；此时 `uid` 为 null，`kind` / `handle` / `display_name` 不出现。
+      properties:
+        issuer: {type: string}
+        tenant: {type: string}
+        exists: {type: boolean}
+        uid:
+          type: [string, "null"]
+          description: 已开通时为内核 uid；未开通时为 null
+        kind: {type: string, enum: [human]}
+        status:
+          type: string
+          enum: [active, never_provisioned]
+        handle: {type: string}
+        display_name: {type: string}
 
     Project:
       type: object

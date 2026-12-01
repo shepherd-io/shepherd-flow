@@ -140,6 +140,19 @@ CODE_REASON_REQUIRED = "reason_required"
 CODE_ALREADY_TERMINAL = "already_terminal"
 CODE_INVALID_TRANSITION = "invalid_transition"
 CODE_HUMAN_AUTHORIZATION_REQUIRED = "human_authorization_required"
+#: 外部身份只读解析（``GET /v1/identities/lookup``）的拒绝码 ——
+#: 真源 ``identity_lookup.py``。分开的理由是「调用方下一步不同」：
+#: 换登记（unknown_issuer）/ 换租户（tenant_not_allowed）/ 别再用这个人
+#: （identity_disabled、identity_not_human）/ 先修数据（ambiguous_binding、
+#: identity_binding_dangling）/ 稍后重试（identity_ledger_unavailable）。
+#: 未开通**不是**错误：它是 200 里的 ``status='never_provisioned'``。
+CODE_UNKNOWN_ISSUER = "unknown_issuer"
+CODE_TENANT_NOT_ALLOWED = "tenant_not_allowed"
+CODE_IDENTITY_DISABLED = "identity_disabled"
+CODE_IDENTITY_NOT_HUMAN = "identity_not_human"
+CODE_AMBIGUOUS_BINDING = "ambiguous_binding"
+CODE_IDENTITY_BINDING_DANGLING = "identity_binding_dangling"
+CODE_IDENTITY_LEDGER_UNAVAILABLE = "identity_ledger_unavailable"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -203,6 +216,14 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_ALREADY_TERMINAL,
         CODE_INVALID_TRANSITION,
         CODE_HUMAN_AUTHORIZATION_REQUIRED,
+        # 外部身份只读解析（issuer / tenant / sub → uid）
+        CODE_UNKNOWN_ISSUER,
+        CODE_TENANT_NOT_ALLOWED,
+        CODE_IDENTITY_DISABLED,
+        CODE_IDENTITY_NOT_HUMAN,
+        CODE_AMBIGUOUS_BINDING,
+        CODE_IDENTITY_BINDING_DANGLING,
+        CODE_IDENTITY_LEDGER_UNAVAILABLE,
     }
 )
 
@@ -289,6 +310,14 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_DELIVERY_FROZEN: "delivery is awaiting acceptance; its write is frozen",
     CODE_NO_CHANGE_SINCE_REJECTION: "content unchanged since it was rejected",
     CODE_OPERATION_NOT_FOUND: "no completed operation for this key",
+    # 外部身份只读解析（未开通不是错误：它在 200 的 status=never_provisioned 里）
+    CODE_UNKNOWN_ISSUER: "issuer is not registered for identity lookup",
+    CODE_TENANT_NOT_ALLOWED: "tenant is not registered under this issuer",
+    CODE_IDENTITY_DISABLED: "the resolved identity is disabled",
+    CODE_IDENTITY_NOT_HUMAN: "the resolved identity is not a human",
+    CODE_AMBIGUOUS_BINDING: "this external identity is claimed by more than one uid",
+    CODE_IDENTITY_BINDING_DANGLING: "a binding points at an unknown uid",
+    CODE_IDENTITY_LEDGER_UNAVAILABLE: "identity ledger is unreadable",
 }
 
 
@@ -451,6 +480,16 @@ def internal_error(detail: str = "") -> ApiError:
     )
 
 
+def identity_lookup_error(code: str, *, reason: str = "", status: int) -> ApiError:
+    """外部身份只读解析的拒绝信封（``reason`` 进 ``details``，不进 message）.
+
+    ``message`` 用默认文案（见 :data:`_DEFAULT_MESSAGES`）；机器可读的原因只放
+    ``details.reason`` —— 与其余 code 同一纪律：客户端按 code 分支，不匹配文案。
+    """
+    details: dict[str, Any] = {"reason": reason} if reason else {}
+    return ApiError(code=code, http_status=status, details=details)
+
+
 def from_subject_code(code: str, *, level: str, project_id: str = "") -> ApiError:
     """把 ``flow/subjects`` 的四级判定码翻成 API 信封（逐级返回，不合并）。
 
@@ -475,6 +514,7 @@ def from_subject_code(code: str, *, level: str, project_id: str = "") -> ApiErro
 
 
 __all__ = [
+    "CODE_AMBIGUOUS_BINDING",
     "CODE_ACCEPTANCE_CLOSED",
     "CODE_ACCEPTANCE_NOT_FOUND",
     "CODE_ACCOUNT_DISABLED",
@@ -497,6 +537,12 @@ __all__ = [
     "CODE_ALREADY_TERMINAL",
     "CODE_INVALID_TRANSITION",
     "CODE_HUMAN_AUTHORIZATION_REQUIRED",
+    "CODE_IDENTITY_BINDING_DANGLING",
+    "CODE_IDENTITY_DISABLED",
+    "CODE_IDENTITY_LEDGER_UNAVAILABLE",
+    "CODE_IDENTITY_NOT_HUMAN",
+    "CODE_TENANT_NOT_ALLOWED",
+    "CODE_UNKNOWN_ISSUER",
     "CODE_IDEMPOTENCY_IN_PROGRESS",
     "CODE_IDEMPOTENCY_MISMATCH",
     "CODE_INTERNAL_ERROR",
@@ -527,6 +573,7 @@ __all__ = [
     "account_disabled",
     "forbidden_role",
     "from_subject_code",
+    "identity_lookup_error",
     "internal_error",
     "invalid_argument",
     "invalid_cursor",

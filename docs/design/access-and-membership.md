@@ -57,6 +57,46 @@ curl http://127.0.0.1:8767/v1/identities/<uid> -H "Authorization: Bearer <token>
 **纯读**：不创建身份、绑定、凭据或会话。门户可以放心用它判断「这个人开通了没有」，
 不再依赖会过期的结果缓存。
 
+### 3.1 外部身份解析（GET /v1/identities/lookup）
+
+门户只知道外部身份提供方给的 `(issuer, tenant, sub)` 时（手上**还没有** uid），用这条接口换 uid：
+
+```bash
+curl "http://127.0.0.1:8767/v1/identities/lookup?issuer=workbench&tenant=acme&sub=u-42" \
+  -H "Authorization: Bearer ***"
+# 已开通 → {exists:true, uid, kind:"human", status:"active", handle, display_name}
+# 从未开通 → {exists:false, status:"never_provisioned", uid:null}
+```
+
+规则（真源 `identity_lookup.py`）：
+
+- **纯读**：不建号、不写绑定、不写 `identity_unresolved`、不碰会话。重复调用结果稳定，
+  账本文件一个字节都不变（有回归用例钉住这一点）。
+- **未开通是正常答案**（200 + `never_provisioned`），**不是** 4xx；账本读不动则是
+  503 `identity_ledger_unavailable` —— 把「基础设施坏了」说成「这个人不该有账号」是最坏的降级方向。
+- **明确拒绝**：未知 issuer ⇒ 403 `unknown_issuer`；租户不在该 issuer 的登记表里 ⇒ 403
+  `tenant_not_allowed`；身份已停用 ⇒ 403 `identity_disabled`；映射指向非人类 ⇒ 403
+  `identity_not_human`；同一外部标识被多个 uid 认领 ⇒ 409 `ambiguous_binding`；
+  绑定指向不存在的 uid ⇒ 409 `identity_binding_dangling`。
+- **不猜**：不按显示名 / 昵称 / 手机号模糊匹配，也不回落到「第一个匹配」；
+  跨租户只按 `(issuer, tenant)` 键空间查，别人的租户里的映射看不见。
+- **键空间与写入方同口径**：`channel = "<issuer>:<tenant>"`、`external_id = sub`、`claim` 不限定
+  （所以嵌入窗写的 `workbench:<tenant>` 行天然可被解析）。粒度口径见
+  [统一身份](unified-uid.md) §4.2；账本归属见 [身份联邦](identity-federation.md) §零。
+
+**登记表**：issuer 是**登记名**（不是 URL），由服务端环境变量声明 —— 没登记 ⇒ 一个都不认（fail closed）：
+
+```bash
+# /etc/shepherd/api.env（API 进程；与 SHEPHERD_PORTAL_SECRET 同一份环境文件）
+SHEPHERD_IDENTITY_ISSUERS='{"workbench": ["acme", "globex"]}'
+```
+
+`{"issuer": {"tenants": [...]}}` 的写法同样接受。空表不是「放行所有 issuer」，
+而是「所有 issuer 都回 `unknown_issuer`」—— 宁可拒绝，也不靠默认值猜。
+
+**鉴权**：与 §三 同级（有效凭据即可读，不额外授予任何权力）。本接口**不**校验
+「谁可以查哪个租户」的角色 —— 租户隔离靠键空间与登记表，不靠调用方的角色表。
+
 ## 四、交付冻结（提交即冻结）
 
 - **交付一进待验收就冻结**：同一任务再交 ⇒ 409 `delivery_frozen`（`details.status = awaiting_acceptance`）
