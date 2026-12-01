@@ -175,6 +175,32 @@ def test_body_main_identical_before_and_after_decision():
     assert _t("approval.requires_approval") not in resolved_body, "原状态句被替换"
 
 
+def test_rendered_pending_and_resolved_bodies_differ_only_in_last_paragraph():
+    """渲染层验收：真实卡片 JSON 里，决策只换末段状态句，主体逐字相同。"""
+    req = _req()
+    _, sent = _send(req)  # 发送成功 ⇒ 缓存住 body_main
+    pending = feishu_card.render_rich(sent[0])
+    pending_body = pending["elements"][0]["content"]
+
+    resolved = FeishuApprovalAdapter.build_resolved_card(
+        decision="approve", decided_by="张三", decided_at="2026-12-01 17:20",
+        req=req, locale="zh",
+    )
+    resolved_body = resolved["elements"][0]["content"]
+
+    p_main, p_sentence = pending_body.rsplit("\n\n", 1)
+    r_main, r_sentence = resolved_body.rsplit("\n\n", 1)
+    assert r_main == p_main, "卡片主体必须逐字相同"
+    assert p_sentence == _t("approval.requires_approval")
+    assert r_sentence == _t("approval.decision_sentence_approved")
+
+    # 头部颜色/按钮/底部三段各自变化，其余布局不动
+    assert pending["header"]["template"] == "orange"
+    assert resolved["header"]["template"] == "green"
+    assert pending["elements"][-1]["tag"] == "action"
+    assert resolved["elements"][-1]["tag"] == "note"
+
+
 def test_reject_uses_reject_sentence():
     req = _req()
     cache_body_main(req.id, "主体")
