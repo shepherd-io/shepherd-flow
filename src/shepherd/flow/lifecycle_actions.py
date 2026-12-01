@@ -1,0 +1,915 @@
+"""生命周期动作 · Issue 完成确认 / 打回 / 归档守卫（037 卡 2）。
+
+真源：``docs/design/work-item-status-and-roles.md``
+
+- §3.2 状态迁移：``resolved -> done``（完成确认通过）/ ``resolved -> reopen``
+  （完成确认发现问题，回到执行态）。
+- §3.1 归档：**归档 = 收纳，不代表完成**。``archived`` 是历史兼容状态，
+  终态（``done`` / ``closed``）可自动归档；其它状态**提前归档需人类授权**，
+  且归档路径复用与完成相同的完成条件判定，不再只走旧发布门禁。
+- §7 权限与错误码：``verifier_required`` / ``self_acceptance`` /
+  ``human_confirmation_required`` / ``not_verifier`` / ``reason_required`` /
+  ``already_terminal``。
+
+## 三条硬口径
+
+1. **``done`` 只有一个写入口** —— :func:`confirm_done`。它只接受
+   ``resolved -> done``，并且按创建时快照的 ``completion_policy`` 判「谁有权确认」：
+   ``independent``（协作模式）只认 ``issues.verifier_uid``，且必须过
+   ``authz.acceptance_independence``（owner 级，不是角色级）；``human_confirm``
+   （个人模式 / 未快照的历史行）只认**人类** Issue owner，owner 不是人类一律
+   ``human_owner_required``，不回落项目 owner 或其他成员。
+2. **打回（``resolved -> reopen``）必须给原因**，落点 ``in_progress``，
+   ``reopen_count + 1``；已经发生过的解决时间与结论（``resolved_at_ms``、
+   ``domain_events``）一行都不改 —— 历史是历史。
+3. **归档不回写 ``done``** —— :func:`archive_issue` 只写 ``status='archived'`` +
+   ``archived_from_status`` / ``archive_reason`` / ``archived_by``。历史
+   ``status='archived'`` 行（``archived_from_status`` 为空）读面标
+   ``legacy_archived``，**不静默算成 ``done``**。
+
+## 事务
+
+三个函数都**不提交**：事务边界归调用方（命令层 / 接口层），与
+:mod:`shepherd.flow.completion` 同一纪律。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from typing import Any, Mapping
+
+from . import _sqlite_guard as guard
+from . import authz
+from . import events
+from . import gate as _gate
+from . import gate_results
+from . import lifecycle_policy
+from . import subjects
+
+# ── 状态名（默认生命周期版本的 state_key；历史 done/archived 兼容）──────────
+
+STATUS_OPEN = "open"
+STATUS_IN_PROGRESS = "in_progress"
+STATUS_RESOLVED = "resolved"
+STATUS_DONE = "done"
+STATUS_CLOSED = "closed"
+STATUS_ARCHIVED = "archived"
+
+#: 终态：对它们做常规迁移一律 ``already_terminal``（归档除外，见 §3.1）。
+TERMINAL_STATUSES: tuple[str, ...] = (STATUS_DONE, STATUS_CLOSED)
+#: 可以**自动归档**的状态：完成确认通过 / 拒绝结论被确认。
+AUTO_ARCHIVE_STATUSES: tuple[str, ...] = TERMINAL_STATUSES
+
+# ── 稳定错误码（错误信封按 code 分支，不按文案匹配）──────────────────────
+
+CODE_STORY_NOT_FOUND = "story_not_found"
+CODE_INVALID_ARGUMENT = "invalid_argument"
+#: 当前状态不允许这条迁移（含「跳过 resolved 直写 done」）。
+CODE_INVALID_TRANSITION = "invalid_transition"
+CODE_ALREADY_TERMINAL = "already_terminal"
+CODE_VERSION_CONFLICT = "version_conflict"
+CODE_VERIFIER_REQUIRED = "verifier_required"
+CODE_NOT_VERIFIER = "not_verifier"
+CODE_SELF_ACCEPTANCE = "self_acceptance"
+CODE_HUMAN_CONFIRMATION_REQUIRED = "human_confirmation_required"
+CODE_HUMAN_OWNER_REQUIRED = "human_owner_required"
+CODE_REASON_REQUIRED = "reason_required"
+#: 归属不可得（经办人没登记 / 验收任一方 owner 查不到）—— fail closed。
+CODE_OWNER_UNKNOWN = "owner_unknown"
+#: 非终态提前归档但没有人类授权（智能体不能自己收口未了结的工作项）。
+CODE_HUMAN_AUTHORIZATION_REQUIRED = "human_authorization_required"
+
+#: 证据引用上限（它是「引用」不是仓库；超限说明调用方在拿它当附件用）。
+MAX_EVIDENCE_CHARS = 8192
+
+#: 确认类事件的稳定名字（设计 §8.3）。
+ACTION_DONE = "issue.done"
+ACTION_REOPENED = "issue.reopened"
+#: 归档事件沿用既有名字（commands.archive 一直写 story.archived），
+#: 两个入口不能对同一件事各记一个名字。
+ACTION_ARCHIVED = "story.archived"
+
+
+class LifecycleError(Exception):
+    """生命周期动作被拒 · A lifecycle transition was rejected.
+
+    ``code`` 是稳定错误码；``detail`` 是机器可读上下文（不解析文案）。
+    """
+
+    def __init__(self, code: str, message: str = "", **detail: Any) -> None:
+        super().__init__(message or code)
+        self.code = code
+        self.detail: dict[str, Any] = dict(detail)
+
+
+# ── 读一行（老库缺列 ⇒ 给常量，不拼不存在的列）──────────────────────────
+
+_ROW_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("status", "'' AS status"),
+    ("revision", "0 AS revision"),
+    ("assignee", "'' AS assignee"),
+    ("owner", "'' AS owner"),
+    ("project_id", "'' AS project_id"),
+    ("completion_policy", "'' AS completion_policy"),
+    ("verifier_uid", "'' AS verifier_uid"),
+    ("verified_at_ms", "0 AS verified_at_ms"),
+    ("resolved_at_ms", "0 AS resolved_at_ms"),
+    ("reopen_count", "0 AS reopen_count"),
+    ("verification_evidence", "'' AS verification_evidence"),
+    ("archived_at", "NULL AS archived_at"),
+    ("archived_from_status", "'' AS archived_from_status"),
+    ("archive_reason", "'' AS archive_reason"),
+    ("archived_by", "'' AS archived_by"),
+    ("deleted_at_ms", "NULL AS deleted_at_ms"),
+)
+
+
+def _read_row(conn: sqlite3.Connection, sid: str) -> sqlite3.Row | None:
+    columns = guard.table_columns(conn, "issues")
+    if not columns:
+        return None
+    select = ", ".join(
+        name if name in columns else fallback for name, fallback in _ROW_COLUMNS
+    )
+    alive = " AND deleted_at_ms IS NULL" if "deleted_at_ms" in columns else ""
+    return conn.execute(
+        f"SELECT {select} FROM issues WHERE id = ?{alive}", (sid,)
+    ).fetchone()
+
+
+def _text(row: sqlite3.Row, name: str) -> str:
+    try:
+        return str(row[name] or "").strip()
+    except (IndexError, KeyError):
+        return ""
+
+
+def _int(row: sqlite3.Row, name: str) -> int:
+    try:
+        return int(row[name] or 0)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return 0
+
+
+# ── 人/归属判定（只读，fail closed）───────────────────────────────────────
+
+def is_human_uid(uid: str, *, conn: sqlite3.Connection | None = None) -> bool:
+    """``uid`` 是不是人类主体（``accounts.kind='human'``）。
+
+    查不到账号 / 表缺失 ⇒ ``False``（**未知不算人类**：个人模式的完成确认
+    宁可拒绝也不能让智能体替人盖章）。
+    """
+    target = str(uid or "").strip()
+    if not target:
+        return False
+    account = subjects.resolve_account(target, conn=conn)
+    return bool(account and str(account.kind or "").strip().lower() == "human")
+
+
+def _actor_is_human(
+    uid: str, declared_kind: str, conn: sqlite3.Connection | None
+) -> bool:
+    """调用方（已验主体）是不是人类。
+
+    已验主体自带的 ``kind`` 优先（那是核验那一刻的事实）；没带才回查账号。
+    两边都拿不到 ⇒ ``False``。
+    """
+    kind = str(declared_kind or "").strip().lower()
+    if kind:
+        return kind == "human"
+    return is_human_uid(uid, conn=conn)
+
+
+def effective_completion_policy(row: sqlite3.Row | Mapping[str, Any]) -> str:
+    """这一行**实际执行**的完成策略。
+
+    快照合法就照用；空串（历史行 / 未登记）一律按 ``human_confirm`` 处理 ——
+    解析不了就保守，绝不让智能体给自己盖章。
+    """
+    value = str(row["completion_policy"] or "").strip() if "completion_policy" in row.keys() else ""
+    if lifecycle_policy.is_valid_completion_policy(value):
+        return value
+    return lifecycle_policy.COMPLETION_POLICY_HUMAN_CONFIRM
+
+
+def _evidence_ref(evidence: Any) -> str:
+    """证据引用 → 落库文本（'' = 没给）。超限显式拒绝，不静默截断。"""
+    if evidence is None:
+        return ""
+    if isinstance(evidence, str):
+        text = evidence.strip()
+    else:
+        try:
+            text = json.dumps(
+                evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            )
+        except (TypeError, ValueError) as exc:
+            raise LifecycleError(
+                CODE_INVALID_ARGUMENT, f"证据引用不可序列化: {exc}"
+            ) from exc
+    if len(text) > MAX_EVIDENCE_CHARS:
+        raise LifecycleError(
+            CODE_INVALID_ARGUMENT,
+            f"证据引用过长（{len(text)} > {MAX_EVIDENCE_CHARS}）；请传引用/摘要而不是全文",
+            length=len(text),
+            limit=MAX_EVIDENCE_CHARS,
+        )
+    return text
+
+
+# ── 完成确认权的判定（done 与 reopen 共用）───────────────────────────────
+
+def _authorize_confirmation(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    actor_uid: str,
+    actor_owner_uid: str,
+    actor_kind: str,
+) -> tuple[str, str]:
+    """判「这个人能不能做这条 Issue 的完成确认」。
+
+    Returns:
+        ``(policy, verifier_uid)`` —— 生效策略 + 本次确认人 uid。
+
+    Raises:
+        LifecycleError: ``verifier_required`` / ``not_verifier`` /
+            ``self_acceptance`` / ``human_owner_required`` /
+            ``human_confirmation_required`` / ``owner_unknown``。
+    """
+    policy = effective_completion_policy(row)
+    if policy == lifecycle_policy.COMPLETION_POLICY_INDEPENDENT:
+        verifier = _text(row, "verifier_uid")
+        if not verifier:
+            # 协作模式进入 resolved 时就该指定完成确认人；现在没有 = 没人有权确认
+            raise LifecycleError(
+                CODE_VERIFIER_REQUIRED,
+                "协作模式：Issue 没有完成确认人（verifier_uid 为空）",
+                story_id=_text(row, "id") if "id" in row.keys() else "",
+                policy=policy,
+            )
+        if verifier != actor_uid:
+            raise LifecycleError(
+                CODE_NOT_VERIFIER,
+                "只有完成确认人（verifier）能确认完成",
+                verifier_uid=verifier,
+            )
+        # owner 级独立性：经办人与确认人必须**不同责任主体**（同一人开两个分身也不行）
+        assignee_uid = _text(row, "assignee")
+        if not assignee_uid:
+            raise LifecycleError(
+                CODE_OWNER_UNKNOWN,
+                "Issue 没有经办人登记，无法证明完成确认的独立性",
+                missing="assignee",
+            )
+        submitter_owner = authz.owner_uid_of(assignee_uid, conn=conn)
+        verifier_owner = str(actor_owner_uid or "").strip() or authz.owner_uid_of(
+            verifier, conn=conn
+        )
+        decision = authz.acceptance_independence(
+            subjects.AuthzSubject(assignee_uid, submitter_owner),
+            subjects.AuthzSubject(verifier, verifier_owner),
+        )
+        if not decision.allowed:
+            code = (
+                CODE_SELF_ACCEPTANCE
+                if decision.code == authz.CODE_SELF_ACCEPTANCE_DENIED
+                else CODE_OWNER_UNKNOWN
+            )
+            raise LifecycleError(
+                code,
+                "完成确认人与经办人必须是不同责任主体",
+                assignee_uid=assignee_uid,
+                verifier_uid=verifier,
+                reason=decision.detail,
+            )
+        return policy, verifier
+
+    # human_confirm：个人模式 / 历史未快照行
+    owner = _text(row, "owner")
+    if not owner:
+        raise LifecycleError(
+            CODE_HUMAN_OWNER_REQUIRED,
+            "个人模式：Issue 没有人类 owner，无法完成确认",
+            missing="owner",
+        )
+    if not is_human_uid(owner, conn=conn):
+        raise LifecycleError(
+            CODE_HUMAN_OWNER_REQUIRED,
+            "个人模式：Issue owner 不是人类主体，无法完成确认（不回落到项目 owner）",
+            owner_uid=owner,
+        )
+    if not _actor_is_human(actor_uid, actor_kind, conn):
+        raise LifecycleError(
+            CODE_HUMAN_CONFIRMATION_REQUIRED,
+            "个人模式：完成确认必须由人类执行，智能体不能代替",
+            actor_uid=actor_uid,
+        )
+    if actor_uid != owner:
+        raise LifecycleError(
+            CODE_NOT_VERIFIER,
+            "个人模式：只有 Issue owner（人类）能确认完成",
+            owner_uid=owner,
+        )
+    return policy, owner
+
+
+def _check_expected_revision(
+    row: sqlite3.Row, expected_revision: int | None, *, sid: str
+) -> int:
+    current = _int(row, "revision")
+    if expected_revision is not None and int(expected_revision) != current:
+        raise LifecycleError(
+            CODE_VERSION_CONFLICT,
+            f"revision {expected_revision} != {current}",
+            story_id=sid,
+            current_revision=current,
+            expected_revision=int(expected_revision),
+        )
+    return current
+
+
+def _require_row(conn: sqlite3.Connection, sid: str) -> sqlite3.Row:
+    row = _read_row(conn, sid)
+    if row is None:
+        raise LifecycleError(CODE_STORY_NOT_FOUND, f"Issue 不存在: {sid}", story_id=sid)
+    return row
+
+
+def _status_of(row: sqlite3.Row) -> str:
+    return _text(row, "status").lower()
+
+
+def _guard_not_terminal(row: sqlite3.Row, *, action: str) -> None:
+    """终态（done / closed）上的常规迁移 ⇒ ``already_terminal``。"""
+    status = _status_of(row)
+    if status in TERMINAL_STATUSES:
+        raise LifecycleError(
+            CODE_ALREADY_TERMINAL,
+            f"{status} 是终态，不能再做 {action}（回归请新建工作项）",
+            status=status,
+            action=action,
+        )
+
+
+def _same_confirmation(row: sqlite3.Row, actor_uid: str, evidence: str) -> bool:
+    """已 done 的行是否就是**这一次**确认（幂等重放）。"""
+    return (
+        _status_of(row) == STATUS_DONE
+        and _text(row, "verifier_uid") == actor_uid
+        and _text(row, "verification_evidence") == evidence
+    )
+
+
+# ── 写路径（不提交）──────────────────────────────────────────────────────
+
+def _emit(
+    conn: sqlite3.Connection,
+    *,
+    action: str,
+    sid: str,
+    actor_uid: str,
+    actor_kind: str,
+    owner_uid: str,
+    project_id: str,
+    before_rev: int,
+    after_rev: int,
+    payload: dict[str, Any],
+    now_ms: int,
+) -> None:
+    events.append(
+        events.DomainEvent(
+            action=action,
+            resource_type=events.RESOURCE_TYPE_ISSUE,
+            resource_id=sid,
+            actor_uid=actor_uid,
+            actor_agent=actor_kind,
+            on_behalf=owner_uid,
+            project_id=project_id,
+            before_rev=before_rev,
+            after_rev=after_rev,
+            payload=dict(payload),
+            occurred_at_ms=now_ms,
+        ),
+        conn=conn,
+    )
+
+
+# ── ① 完成确认：resolved -> done ────────────────────────────────────────
+
+def confirm_done(
+    conn: sqlite3.Connection,
+    story_id: str,
+    *,
+    actor_uid: str,
+    actor_owner_uid: str = "",
+    actor_kind: str = "",
+    evidence: Any = None,
+    expected_revision: int | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """``resolved -> done`` 完成确认（**``done`` 的唯一写入口**）。
+
+    幂等：同一个人带同一份证据再确认一次 ⇒ ``changed=False``，不写库、不写事件。
+
+    Raises:
+        LifecycleError: ``story_not_found`` / ``already_terminal`` /
+            ``invalid_transition`` / ``version_conflict`` / ``verifier_required`` /
+            ``not_verifier`` / ``self_acceptance`` / ``human_owner_required`` /
+            ``human_confirmation_required`` / ``owner_unknown`` / ``invalid_argument``。
+    """
+    sid = str(story_id or "").strip()
+    if not sid:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "story_id 必填")
+    actor = str(actor_uid or "").strip()
+    if not actor:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "actor_uid 必填（完成确认必须有主体）")
+
+    row = _require_row(conn, sid)
+    status = _status_of(row)
+    evidence_ref = _evidence_ref(evidence)
+    current_rev = _check_expected_revision(row, expected_revision, sid=sid)
+    verified_at = int(now_ms if now_ms is not None else guard.now_ms())
+
+    if status == STATUS_DONE:
+        if _same_confirmation(row, actor, evidence_ref):
+            return {
+                "story_id": sid,
+                "issue_id": sid,
+                "status": STATUS_DONE,
+                "previous_status": STATUS_DONE,
+                "changed": False,
+                "policy": effective_completion_policy(row),
+                "verifier_uid": _text(row, "verifier_uid"),
+                "verified_at_ms": _int(row, "verified_at_ms"),
+                "evidence_ref": evidence_ref,
+                "revision": current_rev,
+            }
+        raise LifecycleError(
+            CODE_ALREADY_TERMINAL,
+            "Issue 已经是 done（不是本次确认的结果）",
+            status=status,
+            action="done",
+        )
+    _guard_not_terminal(row, action="done")
+    if status != STATUS_RESOLVED:
+        raise LifecycleError(
+            CODE_INVALID_TRANSITION,
+            f"只有 resolved 能确认完成（当前 {status or '-'}）：先走 in_progress -> resolved",
+            status=status,
+        )
+
+    policy, verifier = _authorize_confirmation(
+        conn,
+        row,
+        actor_uid=actor,
+        actor_owner_uid=actor_owner_uid,
+        actor_kind=actor_kind,
+    )
+
+    columns = guard.table_columns(conn, "issues")
+    sets: list[str] = ["status = 'done'"]
+    params: list[Any] = []
+    if "verifier_uid" in columns:
+        sets.append("verifier_uid = ?")
+        params.append(verifier)
+    if "verified_at_ms" in columns:
+        sets.append("verified_at_ms = ?")
+        params.append(verified_at)
+    if "verification_evidence" in columns:
+        sets.append("verification_evidence = ?")
+        params.append(evidence_ref)
+    sets.append("archived_at = NULL")
+    _apply_update(
+        conn,
+        sid,
+        # 字面量刻意留在这里：``tests/test_flow_reopen_guard.py`` 靠
+        # ``UPDATE issues SET status\s*=`` 扫「谁能写 issues.status」，
+        # 这一处必须能被扫到（done 的唯一写入者是本函数）。
+        statement="UPDATE issues SET status = 'done'",
+        sets=sets,
+        params=params,
+        expected_status=STATUS_RESOLVED,
+        expected_revision=current_rev if "revision" in columns else None,
+    )
+    new_rev = current_rev + 1 if "revision" in columns else current_rev
+
+    _emit(
+        conn,
+        action=ACTION_DONE,
+        sid=sid,
+        actor_uid=verifier,
+        actor_kind=actor_kind,
+        owner_uid=str(actor_owner_uid or "").strip(),
+        project_id=_text(row, "project_id"),
+        before_rev=current_rev,
+        after_rev=new_rev,
+        payload={
+            "previous_status": STATUS_RESOLVED,
+            "policy": policy,
+            "verifier_uid": verifier,
+            "evidence_ref": evidence_ref,
+            "verified_at_ms": verified_at,
+        },
+        now_ms=verified_at,
+    )
+    return {
+        "story_id": sid,
+        "issue_id": sid,
+        "status": STATUS_DONE,
+        "previous_status": STATUS_RESOLVED,
+        "changed": True,
+        "policy": policy,
+        "verifier_uid": verifier,
+        "verified_at_ms": verified_at,
+        "evidence_ref": evidence_ref,
+        "revision": new_rev,
+    }
+
+
+# ── ② 打回：resolved -> in_progress ─────────────────────────────────────
+
+def reopen_resolved(
+    conn: sqlite3.Connection,
+    story_id: str,
+    *,
+    actor_uid: str,
+    actor_owner_uid: str = "",
+    actor_kind: str = "",
+    reason: str,
+    evidence: Any = None,
+    expected_revision: int | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """完成确认打回：``resolved -> in_progress``（**必须给原因**）。
+
+    保留历史结论：``resolved_at_ms`` 与已有 ``domain_events`` 一行都不改，
+    只把状态推回执行态并 ``reopen_count + 1``。
+
+    Raises:
+        LifecycleError: ``reason_required`` / ``already_terminal`` /
+            ``invalid_transition`` / 与 :func:`confirm_done` 相同的确认权错误。
+    """
+    sid = str(story_id or "").strip()
+    if not sid:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "story_id 必填")
+    actor = str(actor_uid or "").strip()
+    if not actor:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "actor_uid 必填（打回必须有主体）")
+    why = str(reason or "").strip()
+    if not why:
+        raise LifecycleError(CODE_REASON_REQUIRED, "打回必须给出原因（reason）")
+
+    row = _require_row(conn, sid)
+    status = _status_of(row)
+    _guard_not_terminal(row, action="reopen")
+    if status != STATUS_RESOLVED:
+        raise LifecycleError(
+            CODE_INVALID_TRANSITION,
+            f"只有 resolved 能打回（当前 {status or '-'}）",
+            status=status,
+        )
+    current_rev = _check_expected_revision(row, expected_revision, sid=sid)
+    evidence_ref = _evidence_ref(evidence)
+    when = int(now_ms if now_ms is not None else guard.now_ms())
+
+    policy, verifier = _authorize_confirmation(
+        conn,
+        row,
+        actor_uid=actor,
+        actor_owner_uid=actor_owner_uid,
+        actor_kind=actor_kind,
+    )
+
+    columns = guard.table_columns(conn, "issues")
+    sets: list[str] = ["status = 'in_progress'", "archived_at = NULL"]
+    params: list[Any] = []
+    if "reopen_count" in columns:
+        sets.append("reopen_count = reopen_count + 1")
+    _apply_update(
+        conn,
+        sid,
+        # 同上：打回落点也是「写 issues.status」的入口，必须进审计登记表。
+        statement="UPDATE issues SET status = 'in_progress'",
+        sets=sets,
+        params=params,
+        expected_status=STATUS_RESOLVED,
+        expected_revision=current_rev if "revision" in columns else None,
+    )
+    new_rev = current_rev + 1 if "revision" in columns else current_rev
+    reopen_count = _int(row, "reopen_count") + (1 if "reopen_count" in columns else 0)
+
+    _emit(
+        conn,
+        action=ACTION_REOPENED,
+        sid=sid,
+        actor_uid=verifier,
+        actor_kind=actor_kind,
+        owner_uid=str(actor_owner_uid or "").strip(),
+        project_id=_text(row, "project_id"),
+        before_rev=current_rev,
+        after_rev=new_rev,
+        payload={
+            "previous_status": STATUS_RESOLVED,
+            "new_status": STATUS_IN_PROGRESS,
+            "policy": policy,
+            "reason": why,
+            "evidence_ref": evidence_ref,
+            "reopen_count": reopen_count,
+        },
+        now_ms=when,
+    )
+    return {
+        "story_id": sid,
+        "issue_id": sid,
+        "status": STATUS_IN_PROGRESS,
+        "previous_status": STATUS_RESOLVED,
+        "changed": True,
+        "policy": policy,
+        "verifier_uid": verifier,
+        "reason": why,
+        "reopen_count": reopen_count,
+        "revision": new_rev,
+    }
+
+
+# ── ③ 归档：只收纳，不代表完成 ──────────────────────────────────────────
+
+def legacy_archived(row: sqlite3.Row | Mapping[str, Any]) -> bool:
+    """历史归档行（``status='archived'`` 且没有 ``archived_from_status``）。
+
+    迁移前的归档**不猜**它是 done 还是 closed —— 读面标 ``legacy_archived``，
+    而不是静默算成完成。
+    """
+    keys = row.keys() if hasattr(row, "keys") else ()
+    status = str(row["status"] or "").strip().lower()
+    source = str(row["archived_from_status"] or "").strip() if "archived_from_status" in keys else ""
+    return status == STATUS_ARCHIVED and not source
+
+
+def archive_issue(
+    story_id: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+    actor_uid: str = "",
+    actor_kind: str = "",
+    reason: str = "",
+    human_authorized: bool = False,
+    emit_event: bool = True,
+    surface: str = "lifecycle.archive_issue",
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """把 Issue 收进归档（**不写 ``done``**）。
+
+    规则（§3.1）：
+
+    - 已归档 ⇒ ``changed=False``；``legacy_archived`` 如实回报。
+    - ``done`` / ``closed``（终态）⇒ **自动归档**，无需人类授权。
+    - 其它状态（``resolved`` 也算）⇒ **提前归档**：必须人类授权（智能体不能自己
+      收口）；原因可选，给了就永久留痕。同时复用与完成相同的完成条件判定
+      （Task + 联调 Gate），把 readiness 如实记进事件，**不**把未完成说成完成。
+
+    ``conn`` 不给 ⇒ 自己开库、成功后提交、失败回滚（与 ``completion.resolve_issue``
+    同一纪律）；给了就**事务归调用方**（不提交、不关闭）。
+
+    Raises:
+        LifecycleError: ``story_not_found`` / ``human_authorization_required`` /
+            ``invalid_argument``。
+        gate.GateBlocked: 旧发布门禁不通过（唯一归档写入者 ``db.archive_story`` 里的既有判据）。
+    """
+    sid = str(story_id or "").strip()
+    if not sid:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "story_id 必填")
+    if conn is not None:
+        return _archive_body(
+            conn,
+            sid,
+            actor_uid=actor_uid,
+            actor_kind=actor_kind,
+            reason=reason,
+            human_authorized=human_authorized,
+            emit_event=emit_event,
+            surface=surface,
+            now_ms=now_ms,
+        )
+
+    from . import db as flow_db
+
+    if not flow_db.DB_PATH or not os.path.exists(flow_db.DB_PATH):
+        # 库不存在 ⇒ 不是「查不到这条 Issue」的降级，而是这个实例还没初始化；
+        # 用同一个错误码表达，但绝不顺手在磁盘上创建一个空库。
+        raise LifecycleError(
+            CODE_STORY_NOT_FOUND,
+            f"flow.db 不存在或不可用: {flow_db.DB_PATH or '-'}",
+            story_id=sid,
+        )
+    own = flow_db._connect()  # noqa: SLF001 - flow.db 的连接口径唯一（PRAGMA/路径）
+    try:
+        result = _archive_body(
+            own,
+            sid,
+            actor_uid=actor_uid,
+            actor_kind=actor_kind,
+            reason=reason,
+            human_authorized=human_authorized,
+            emit_event=emit_event,
+            surface=surface,
+            now_ms=now_ms,
+        )
+        own.commit()
+        return result
+    except Exception:
+        own.rollback()
+        raise
+    finally:
+        own.close()
+
+
+def _archive_body(
+    conn: sqlite3.Connection,
+    sid: str,
+    *,
+    actor_uid: str,
+    actor_kind: str,
+    reason: str,
+    human_authorized: bool,
+    emit_event: bool,
+    surface: str,
+    now_ms: int | None,
+) -> dict[str, Any]:
+    row = _require_row(conn, sid)
+    status = _status_of(row)
+    when = int(now_ms if now_ms is not None else guard.now_ms())
+
+    if status == STATUS_ARCHIVED:
+        return {
+            "story_id": sid,
+            "issue_id": sid,
+            "status": STATUS_ARCHIVED,
+            "changed": False,
+            "archived_from_status": _text(row, "archived_from_status"),
+            "archive_reason": _text(row, "archive_reason"),
+            "archived_by": _text(row, "archived_by"),
+            "archived_at": _text(row, "archived_at"),
+            "legacy_archived": legacy_archived(row),
+        }
+
+    why = str(reason or "").strip()
+    auto = status in AUTO_ARCHIVE_STATUSES
+    if auto:
+        human_authorized = True
+        why = why or f"auto:{status}"
+    elif not human_authorized:
+        # 提前归档（含 resolved 待完成确认）：只能由人类发起。**原因不是硬门槛**
+        # （设计 §7 的 ``reason_required`` 只覆盖关闭/拒绝/打回），但给了就永久留痕。
+        raise LifecycleError(
+            CODE_HUMAN_AUTHORIZATION_REQUIRED,
+            "非终态工作项提前归档需要人类显式授权（智能体不能自己收口）",
+            status=status,
+        )
+
+    # 归档路径复用同一套完成条件：只做**如实记录**，不用它来伪装完成。
+    try:
+        readiness = gate_results.resolution_projection(conn, sid)
+    except sqlite3.Error:
+        # 老库可能还没有 flow_tasks / flow_gate_results —— 判不出来就说判不出来，
+        # 不伪造一个 ready=True，也不因此挡住（人类已经授权了这次归档）。
+        readiness = {
+            "ready": False,
+            "unavailable": True,
+            "pending_tasks": [],
+            "missing_gates": [],
+            "failed_gates": [],
+        }
+
+    from . import db as flow_db
+
+    archived_by = str(actor_uid or "").strip() or "framework"
+    existed = flow_db.archive_story(
+        sid,
+        conn=conn,
+        surface=f"{surface}:{actor_kind or 'unknown'}",
+        reason=why,
+        archived_by=archived_by,
+    )
+    if not existed:
+        raise LifecycleError(CODE_STORY_NOT_FOUND, f"Issue 不存在: {sid}", story_id=sid)
+
+    columns = guard.table_columns(conn, "issues")
+    new_rev = _int(row, "revision") + (1 if "revision" in columns else 0)
+
+    if emit_event:
+        _emit(
+            conn,
+            action=ACTION_ARCHIVED,
+            sid=sid,
+            actor_uid=str(actor_uid or "").strip(),
+            actor_kind=actor_kind,
+            owner_uid="",
+            project_id=_text(row, "project_id"),
+            before_rev=_int(row, "revision"),
+            after_rev=new_rev,
+            payload={
+                "archived_from_status": status,
+                "archive_reason": why,
+                "archived_by": archived_by,
+                "auto": auto,
+                "human_authorized": bool(human_authorized),
+                "completion_ready": bool(readiness.get("ready")),
+                "pending_tasks": readiness.get("pending_tasks", []),
+                "missing_gates": readiness.get("missing_gates", []),
+                "failed_gates": readiness.get("failed_gates", []),
+            },
+            now_ms=when,
+        )
+    return {
+        "story_id": sid,
+        "issue_id": sid,
+        "status": STATUS_ARCHIVED,
+        "previous_status": status,
+        "changed": True,
+        "archived_from_status": status,
+        "archive_reason": why,
+        "archived_by": archived_by,
+        "archived_at": "",
+        "legacy_archived": False,
+        "auto": auto,
+        "human_authorized": bool(human_authorized),
+        "completion_ready": bool(readiness.get("ready")),
+        "revision": new_rev,
+    }
+
+
+def _apply_update(
+    conn: sqlite3.Connection,
+    sid: str,
+    *,
+    statement: str,
+    sets: list[str],
+    params: list[Any],
+    expected_status: str,
+    expected_revision: int | None,
+) -> int:
+    """按「判定时看到的 status/revision」做一次乐观更新（0 行 ⇒ 版本冲突）。
+
+    ``statement`` 是**带状态翻转的语句前缀**（如 ``UPDATE issues SET status = 'done'``），
+    由调用方以字面量传入 —— 既让审计扫得到写入口，也让每条路径翻到哪个状态一目了然。
+    """
+    columns = guard.table_columns(conn, "issues")
+    assignments = list(sets)
+    values = list(params)
+    if "revision" in columns:
+        assignments.append("revision = revision + 1")
+    assignments.append("updated_at = datetime('now', 'localtime')")
+    sql = statement + ", " + ", ".join(assignments) + " WHERE id = ? AND status = ?"
+    values.extend([sid, expected_status])
+    if "revision" in columns and expected_revision is not None:
+        sql += " AND revision = ?"
+        values.append(int(expected_revision))
+    if "deleted_at_ms" in columns:
+        sql += " AND deleted_at_ms IS NULL"
+    rowcount = conn.execute(sql, values).rowcount
+    if int(rowcount or 0) == 0:
+        raise LifecycleError(
+            CODE_VERSION_CONFLICT,
+            "Issue 在判定期间被改动，请重读后重试",
+            story_id=sid,
+        )
+    return int(rowcount or 0)
+
+
+__all__ = [
+    "ACTION_ARCHIVED",
+    "ACTION_DONE",
+    "ACTION_REOPENED",
+    "AUTO_ARCHIVE_STATUSES",
+    "CODE_ALREADY_TERMINAL",
+    "CODE_HUMAN_AUTHORIZATION_REQUIRED",
+    "CODE_HUMAN_CONFIRMATION_REQUIRED",
+    "CODE_HUMAN_OWNER_REQUIRED",
+    "CODE_INVALID_ARGUMENT",
+    "CODE_INVALID_TRANSITION",
+    "CODE_NOT_VERIFIER",
+    "CODE_OWNER_UNKNOWN",
+    "CODE_REASON_REQUIRED",
+    "CODE_SELF_ACCEPTANCE",
+    "CODE_STORY_NOT_FOUND",
+    "CODE_VERSION_CONFLICT",
+    "CODE_VERIFIER_REQUIRED",
+    "LifecycleError",
+    "MAX_EVIDENCE_CHARS",
+    "STATUS_ARCHIVED",
+    "STATUS_CLOSED",
+    "STATUS_DONE",
+    "STATUS_IN_PROGRESS",
+    "STATUS_RESOLVED",
+    "TERMINAL_STATUSES",
+    "archive_issue",
+    "confirm_done",
+    "effective_completion_policy",
+    "is_human_uid",
+    "legacy_archived",
+    "reopen_resolved",
+]

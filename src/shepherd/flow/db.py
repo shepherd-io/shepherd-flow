@@ -65,6 +65,10 @@ class Issue:
     #: 归档留痕：``archived_at`` 是生命周期时间，「谁、为什么」在这两列
     archive_reason: str = ""
     archived_by: str = ""
+    #: 归档时的原始状态（037 卡 2）；空串 = 历史归档行（读面标 ``legacy_archived``）
+    archived_from_status: str = ""
+    #: 完成确认的证据引用（037 卡 2）：引用/摘要文本，空 = 确认时未附证据
+    verification_evidence: str = ""
 
 @dataclass
 class FlowPhase:
@@ -432,6 +436,11 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 归档留痕：``archived_at`` 是既有列（生命周期），这两列补「谁、为什么」
     ("issues", "archive_reason", "TEXT NOT NULL DEFAULT ''"),
     ("issues", "archived_by", "TEXT NOT NULL DEFAULT ''"),
+    # 037 卡 2（生命周期收尾）：归档记录**原始状态**，完成确认记录**证据引用**。
+    # 🔴 存量行留空：空串 = 历史归档行（读面标 legacy_archived，不猜成 done），
+    #    以及「确认时没有附证据」——两者都不伪造。
+    ("issues", "archived_from_status", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "verification_evidence", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 本版本**运行时必需**的列（由 :data:`_RUNTIME_COLUMN_DDL` 派生，不另写一份）。
@@ -627,6 +636,11 @@ def ensure_schema(path: str | None = None) -> None:
             -- 归档留痕：archived_at 是生命周期列，「谁、为什么」由这两列补
             archive_reason TEXT NOT NULL DEFAULT '',
             archived_by    TEXT NOT NULL DEFAULT '',
+            -- 归档时**原始状态**（037 卡 2）：``archived`` 不再被猜成 done。
+            -- 空串 = 历史归档行（读面标 legacy_archived），不静默算完成。
+            archived_from_status TEXT NOT NULL DEFAULT '',
+            -- 完成确认的证据引用（037 卡 2）：引用/摘要文本，不是附件仓库。
+            verification_evidence TEXT NOT NULL DEFAULT '',
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             archived_at TEXT
@@ -3104,18 +3118,52 @@ def _mark_archive_override(
         pass
 
 
-def _archive_unchecked(conn: sqlite3.Connection, story_id: str) -> bool:
+def _archive_unchecked(
+    conn: sqlite3.Connection,
+    story_id: str,
+    *,
+    reason: str = "",
+    archived_by: str = "",
+) -> bool:
     """**私有**：只写 ``status='archived'``，不判门禁、不提交、不清理锚点。
 
     公开面只有 :func:`archive_story`（门禁 + 事务 + 锚点收尾都在那里）。
     命令服务在**自己的事务**里调它，因此这里的提交与收尾必须留给调用方。
+
+    037 卡 2 起同时留痕（老库缺列 ⇒ 跳过该列，不炸）：
+
+    - ``archived_from_status``：**这次**归档前的原始状态（``UPDATE`` 右侧取旧值）。
+      空串 = 历史归档行（读面 ``legacy_archived``），不猜成 ``done``。
+    - ``archive_reason`` / ``archived_by``：只在调用方给了值时才覆盖，
+      空参数保持原值（幂等重放不把「为什么」擦掉）。
     """
+    from . import _sqlite_guard as _guard
+
+    columns = _guard.table_columns(conn, "issues")
+    # 状态位固定写成字面量前缀：``tests/test_flow_reopen_guard.py`` 用
+    # ``UPDATE issues SET status\s*=`` 扫「能不能写 issues.status 的入口」，
+    # 这里必须保持可被扫到（否则登记表会对不上，等于给审计开了后门）。
+    sql = "UPDATE issues SET status = 'archived'"
+    assignments = [
+        "archived_at = datetime('now', 'localtime')",
+        "updated_at = datetime('now', 'localtime')",
+    ]
+    params: list[Any] = []
+    if "archived_from_status" in columns:
+        # SQLite 的 UPDATE 右侧取**旧值** ⇒ 这就是「归档前是什么状态」。
+        assignments.append("archived_from_status = status")
+    if "archive_reason" in columns:
+        assignments.append(
+            "archive_reason = CASE WHEN ? <> '' THEN ? ELSE archive_reason END"
+        )
+        params.extend([str(reason or ""), str(reason or "")])
+    if "archived_by" in columns:
+        assignments.append("archived_by = CASE WHEN ? <> '' THEN ? ELSE archived_by END")
+        params.extend([str(archived_by or ""), str(archived_by or "")])
+    params.append(story_id)
     cur = conn.execute(
-        "UPDATE issues SET status = 'archived', "
-        "archived_at = datetime('now', 'localtime'), "
-        "updated_at = datetime('now', 'localtime') WHERE id = ?"
-        + _alive_filter(conn),
-        (story_id,),
+        sql + ", " + ", ".join(assignments) + " WHERE id = ?" + _alive_filter(conn),
+        params,
     )
     return cur.rowcount > 0
 
@@ -3126,6 +3174,8 @@ def archive_story(
     conn: sqlite3.Connection | None = None,
     surface: str = "db.archive_story",
     gate_token: str = "",
+    reason: str = "",
+    archived_by: str = "",
 ) -> bool:
     """标记 Story 为已归档 + 记录归档时间 · Mark Story archived with timestamp.
 
@@ -3179,7 +3229,9 @@ def archive_story(
             token = _require_story_gate(
                 sid, _gate.ACTION_ARCHIVE, conn=working, surface=surface
             )
-        existed = _archive_unchecked(working, sid)
+        existed = _archive_unchecked(
+            working, sid, reason=reason, archived_by=archived_by
+        )
         if existed:
             override_reason = _consume_archive_token(working, token, now_ms=_now_ms())
             _mark_archive_override(working, sid, override_reason)
@@ -3339,6 +3391,8 @@ def _row_to_issue(row: sqlite3.Row) -> Issue:
         verifier_uid=_col("verifier_uid"),
         archive_reason=_col("archive_reason"),
         archived_by=_col("archived_by"),
+        archived_from_status=_col("archived_from_status"),
+        verification_evidence=_col("verification_evidence"),
     )
 
 

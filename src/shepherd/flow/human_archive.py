@@ -102,7 +102,9 @@ def archive_as_human(
 
     why = str(reason or "").strip()
     try:
-        archived = flow_db.archive_story(sid, surface=surface)
+        archived = flow_db.archive_story(
+            sid, surface=surface, reason=why, archived_by=str(issued_by or "")
+        )
         return HumanArchiveResult(
             STATUS_ARCHIVED if archived else STATUS_NOT_FOUND,
             sid,
@@ -125,7 +127,11 @@ def archive_as_human(
                 sid, gate.ACTION_ARCHIVE, reason=why, issued_by=issued_by
             )
             archived = flow_db.archive_story(
-                sid, surface=f"{surface}.override", gate_token=override.token
+                sid,
+                surface=f"{surface}.override",
+                gate_token=override.token,
+                reason=why,
+                archived_by=str(issued_by or ""),
             )
         except Exception as exc:  # noqa: BLE001 - 人类命令不炸网关，失败要说清楚
             return HumanArchiveResult(

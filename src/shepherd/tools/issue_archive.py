@@ -42,7 +42,6 @@ from ..approval.guard import approval_guard
 from ..flow.db import (
     ensure_schema,
     get_issue_opt,
-    archive_story,
     reopen_story_detail,
 )
 from ..locales import LocaleManager
@@ -65,7 +64,9 @@ APPROVAL_TTL_SECONDS = 600
 ACTION_ARCHIVE = "story.archive"
 
 #: 「未完成」状态集 · Unfinished statuses（归档必须先经人类确认）
-UNFINISHED_STATUSES: tuple[str, ...] = ("open", "in_progress")
+#: 037 卡 2：``resolved``（已解决、待完成确认）同样是**没了结**的工作项 ——
+#: 归档它等于替完成确认人把话说了，所以一并要求人类授权。
+UNFINISHED_STATUSES: tuple[str, ...] = ("open", "in_progress", "resolved")
 
 #: 新鲜度窗口（分钟）—— 创建不足该时长 ⇒ 视为「本会话新建」⇒ 必须确认。
 #: 「本会话创建」用创建时间窗口近似：同一会话内的创建必然落在窗口内。
@@ -186,14 +187,48 @@ def _archive_now(
 ) -> str:
     """执行归档（授权通过 / 无需授权）· Perform the archive.
 
-    🚪 门禁（**阻断态**）在 ``archive_story`` 里统一问（唯一归档入口）。已开闸项目不通过
-    时抛 :class:`shepherd.flow.gate.GateBlocked` ⇒ 这里返回 ``status='blocked'``：
+    🚪 门禁（**阻断态**）在 ``archive_story`` 里统一问（唯一归档写入者）。已开闸项目
+    不通过时抛 :class:`shepherd.flow.gate.GateBlocked` ⇒ 这里返回 ``status='blocked'``：
     **智能体路径不给覆盖口子**（覆盖是人类的动作：飞书 ``/archive <id> <原因>``）。
+
+    🔴 037 卡 2：归档 = 收纳，不代表完成。归档判定走
+    :func:`shepherd.flow.lifecycle_actions.archive_issue`：
+
+    - ``done`` / ``closed`` ⇒ 可自动归档；
+    - 其它状态 ⇒ 必须**人类授权**（本工具里 = 授权卡已批准），
+      否则 ``human_authorization_required``；原因可选，给了就永久留痕。
+
+    授权卡批准本身就是人类授权，所以 ``approval_id`` 非空时传 ``human_authorized=True``；
+    原因用授权卡上的闸门说明（人类看到的正是这句话）。
     """
+    from ..flow import lifecycle_actions as lifecycle
     from ..flow.gate import GateBlocked
 
+    why = _gate_reason(story, gate) if gate else ""
     try:
-        archived = archive_story(story_id, surface="tools.issue_archive")
+        archived = lifecycle.archive_issue(
+            story_id,
+            actor_uid=_agent_profile or "agent:unknown",
+            actor_kind="agent",
+            reason=why if gate else "",
+            human_authorized=bool(approval_id),
+            surface="tools.issue_archive",
+        )
+    except lifecycle.LifecycleError as exc:
+        payload = {
+            "status": "denied",
+            "error": exc.code,
+            "story_id": story_id,
+            "story_title": getattr(story, "title", ""),
+            "message": _locales.t("story.archive_gate_blocked"),
+            "detail": dict(exc.detail),
+        }
+        if exc.code == lifecycle.CODE_HUMAN_AUTHORIZATION_REQUIRED:
+            payload["hint"] = (
+                "A human must authorize archiving an unfinished item: "
+                "/archive <story_id> <reason>. AI cannot archive it on its own."
+            )
+        return json.dumps(payload, ensure_ascii=False)
     except GateBlocked as blocked:
         result = blocked.result
         return json.dumps({
@@ -211,12 +246,13 @@ def _archive_now(
                 "(reason is recorded and shown on the Story). AI cannot override."
             ),
         }, ensure_ascii=False)
-    if not archived:
-        return json.dumps({
-            "status": "not_found",
-            "story_id": story_id,
-            "message": _locales.t("story.already_gone"),
-        }, ensure_ascii=False)
+    if not archived.get("changed"):
+        if not archived.get("legacy_archived") and str(getattr(story, "status", "")) != "archived":
+            return json.dumps({
+                "status": "not_found",
+                "story_id": story_id,
+                "message": _locales.t("story.already_gone"),
+            }, ensure_ascii=False)
     # 解绑会话焦点（若当前焦点就是该 Story）· Unbind if it is the current focus
     unbound = False
     if _get_fn is not None:
@@ -233,6 +269,8 @@ def _archive_now(
         "story_id": story_id,
         "story_title": story.title,
         "archived_at": fresh.archived_at if fresh else "",
+        "archived_from_status": str(archived.get("archived_from_status") or ""),
+        "archive_reason": str(archived.get("archive_reason") or ""),
         "focus_unbound": unbound,
         "message": _locales.t("story.archived"),
         "hint": "Reopen anytime with /continue <story_id> or story_archive(action='reopen').",

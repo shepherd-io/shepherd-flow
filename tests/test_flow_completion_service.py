@@ -435,6 +435,10 @@ def test_both_entries_resolve_when_dependency_is_resolved(env: Env, entry: str):
 
 _DONE_WRITE = re.compile(r"UPDATE\s+issues\b.*?\bstatus\s*=\s*'done'", re.I | re.S)
 
+#: 037 卡 2：``done`` 的唯一写入者是生命周期确认服务（``resolved -> done``）。
+#: 这张白名单只允许**一个文件、一处语句** —— 见下面 ``len(allowed) == 1``。
+_DONE_WRITE_ALLOWED = {"flow/lifecycle_actions.py"}
+
 
 def _sql_literals(path: pathlib.Path) -> list[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -446,8 +450,12 @@ def _sql_literals(path: pathlib.Path) -> list[str]:
 
 
 def test_no_new_path_writes_issue_status_done():
-    """除历史数据迁移 / 只读兼容外，``src/shepherd`` 里没有 ``UPDATE issues … 'done'``。"""
+    """``UPDATE issues … 'done'`` 只允许出现在完成确认服务里，且只有一处。
+
+    历史迁移文件是旧契约，不改写；其余任何模块出现这条语句都算「擅自开完成入口」。
+    """
     hits: list[str] = []
+    allowed: list[str] = []
     for path in SRC.rglob("*.py"):
         if "__pycache__" in path.parts:
             continue
@@ -459,8 +467,10 @@ def test_no_new_path_writes_issue_status_done():
             if not sql.strip().upper().startswith(("UPDATE ", "INSERT ", "DELETE ")):
                 continue
             if _DONE_WRITE.search(sql):
-                hits.append(f"{rel}: {sql.strip()[:80]}")
+                entry = f"{rel}: {sql.strip()[:80]}"
+                (allowed if rel in _DONE_WRITE_ALLOWED else hits).append(entry)
     assert hits == [], hits
+    assert len(allowed) == 1, allowed
 
 
 def test_completion_service_is_the_only_resolved_writer():

@@ -213,6 +213,12 @@ ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
     # 036 上线前补口：完成收口唯一写入者（先过发布门禁 + resolved 守卫）
     ("flow/completion.py", "_write_resolved"),
     ("tools/issue_flow.py", "advance_handler"), # 守卫：推进前置 require_primary_flow
+    # 037 卡 2：生命周期动作服务（done 的唯一写入者 + 打回落点）
+    ("flow/lifecycle_actions.py", "confirm_done"),     # 守卫：确认策略 + 独立性/人类 owner
+    ("flow/lifecycle_actions.py", "reopen_resolved"),  # 守卫：resolved 限定 + 必须有原因
+    # 私有公共底座：语句前缀由上面两个调用方以字面量传入；本身要求
+    # expected_status 匹配 + revision 乐观锁（0 行即 version_conflict）
+    ("flow/lifecycle_actions.py", "_apply_update"),
 }
 
 _ISSUE_STATUS_SQL = re.compile(r"UPDATE issues SET status\s*=")

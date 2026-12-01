@@ -499,7 +499,12 @@ def test_archive_requires_project_owner(world):
     assert denied.code == subjects.CODE_FORBIDDEN_ROLE
     assert denied.http_status == 403
     assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "open"
-    assert commands.archive(world.cred[OWNER], story_id=story_id).ok is True
+    # 037 卡 2：归档 = 收纳，不代表完成 —— 非终态提前归档必须由人类发起；
+    # 归档后 status 仍是 archived，archived_from_status 如实记录原状态。
+    archived = commands.archive(world.cred[OWNER], story_id=story_id)
+    assert archived.ok is True
+    assert archived.data["archived_from_status"] == "open"
+    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "archived"
 
 
 # ── 撤权：在途 claim 标 revoked ─────────────────────────────────────────
@@ -555,9 +560,10 @@ def test_release_claim_by_other_subject_is_denied(world):
 def test_missing_migration_is_explicit(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent.db"))
     conn = fx.make_db(tmp_path / "legacy.db")
-    # ensure_schema 现在会**自己**落地契约层（023/025/026 的部署缺口修复）⇒
-    # 「迁移未装」的老库形态得显式拆掉契约表，否则这条用例的前提不成立
-    # （缺表判据根本没机会触发）。
+    # ensure_schema 现在会**自己**落地契约层（023/025/026 的部署缺口修复，037 起
+    # ``create_issue`` 无条件自愈）⇒ 「迁移未装」的老库形态得**关掉自愈**再拆表，
+    # 否则缺表判据根本没机会触发（本用例守的是命令层前置检查，不是自愈）。
+    monkeypatch.setattr(flow_db, "ensure_schema", lambda *a, **k: None)
     conn.executescript("DROP TABLE project_members; DROP TABLE domain_events;")
     conn.commit()
     result = commands.create_story(

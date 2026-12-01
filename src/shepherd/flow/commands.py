@@ -70,6 +70,7 @@ from shepherd.flow import completion as flow_completion
 from shepherd.flow import db as flow_db
 from shepherd.flow import issues as issue_store
 from shepherd.flow import lifecycle_policy
+from shepherd.flow import lifecycle_actions as flow_lifecycle
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
 
@@ -131,6 +132,7 @@ _IDEM_PATH = {
     "record_gate_decision": "flow.commands.record_gate_decision",
     "accept": "flow.commands.accept",
     "complete": "flow.commands.complete",
+    "verify": "flow.commands.verify",
     "archive": "flow.commands.archive",
     "release_claim": "flow.commands.release_claim",
     "start_run": "flow.commands.start_run",
@@ -164,6 +166,7 @@ _REQUIRED_TABLES = {
     "record_gate_decision": ("project_members", "flow_gate_results", "domain_events"),
     "accept": ("project_members", "delivery_manifests", "acceptance_tasks", "domain_events"),
     "complete": ("project_members", "domain_events"),
+    "verify": ("project_members", "domain_events"),
     "archive": ("project_members", "domain_events"),
     "release_claim": ("project_members", "task_claims", "domain_events"),
     "start_run": ("project_members", "task_claims", "runs", "domain_events"),
@@ -216,6 +219,16 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_INTEGRATION_GATE_FAILED: 409,
     CODE_FLOW_GATE_INVALID: 400,
     CODE_FLOW_BINDING_NOT_FOUND: 404,
+    # 037 卡 2 · 完成确认 / 打回 / 归档守卫（码取自 ``flow.lifecycle_actions``）
+    flow_lifecycle.CODE_VERIFIER_REQUIRED: 409,
+    flow_lifecycle.CODE_NOT_VERIFIER: 403,
+    flow_lifecycle.CODE_SELF_ACCEPTANCE: 403,
+    flow_lifecycle.CODE_HUMAN_CONFIRMATION_REQUIRED: 403,
+    flow_lifecycle.CODE_HUMAN_OWNER_REQUIRED: 409,
+    flow_lifecycle.CODE_REASON_REQUIRED: 400,
+    flow_lifecycle.CODE_ALREADY_TERMINAL: 409,
+    flow_lifecycle.CODE_INVALID_TRANSITION: 409,
+    flow_lifecycle.CODE_HUMAN_AUTHORIZATION_REQUIRED: 403,
     # 036 绑定主次模型（码取自 ``flow.db.ERR_*``，命令层不另起名字）
     flow_db.ERR_PRIMARY_FLOW_REQUIRED: 409,
     flow_db.ERR_PRIMARY_FLOW_CONFLICT: 409,
@@ -4081,7 +4094,151 @@ def complete(
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# ⑦ archive（Story 归档）
+# ⑦ verify（完成确认 / 打回）—— ``resolved -> done`` / ``resolved -> in_progress``
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 完成确认的两个决定（设计 §6 ``POST /v1/issues/{id}/verify`` 的 body）。
+_VERIFY_DECISIONS: tuple[str, ...] = ("pass", "reopen")
+
+
+def verify(
+    credential: subjects.Credential | None,
+    *,
+    story_id: str,
+    decision: str = "pass",
+    reason: str = "",
+    evidence: Any = None,
+    verifier_uid: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """完成确认（``decision='pass'``）/ 打回（``decision='reopen'``）。
+
+    🚪 **``done`` 的唯一入口**：这是 ``resolved -> done`` 的命令层写入口，
+    判定与写入都在 :mod:`shepherd.flow.lifecycle_actions`（本函数不写 SQL）：
+
+    - ``pass`` ⇒ ``confirm_done``：协作模式只认 ``verifier_uid`` 且过 owner 级
+      独立性；个人模式只认**人类** Issue owner。
+    - ``reopen`` ⇒ ``reopen_resolved``：必须给原因，落点 ``in_progress``。
+
+    权限面：项目成员即可**发起**（``issue:read``），真正的门是「你是不是这条 Issue
+    的完成确认人」—— 由生命周期服务判，命令层不另造一套。
+    """
+    story_s = str(story_id or "").strip()
+    if not story_s:
+        return _fail(CODE_INVALID_ARGUMENT, "story_id 必填")
+    verdict = str(decision or "").strip().lower()
+    if verdict not in _VERIFY_DECISIONS:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"decision 只能是 {list(_VERIFY_DECISIONS)}",
+            decision=decision,
+        )
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "verify")
+            if broken is not None:
+                return broken
+            story = _read_story(conn, story_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+            project = subjects.project_of_story(conn, story_s)
+            subject = _verify(
+                credential,
+                conn,
+                now_ms=now,
+                project_id=project,
+                action="issue:read" if project else "",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(
+                conn,
+                credential,
+                "verify",
+                {
+                    "story_id": story_s,
+                    "decision": verdict,
+                    "reason": str(reason or ""),
+                    "evidence": evidence,
+                    "verifier_uid": str(verifier_uid or ""),
+                },
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(story)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+
+            # ``verifier_uid`` 只是一句声明：**不能替别人确认**。真正的确认人身份
+            # 来自凭据主体与 ``issues.verifier_uid`` 的比对（服务层判定）。
+            claimed = str(verifier_uid or "").strip()
+            if claimed and claimed != subject.uid:
+                return _fail(
+                    flow_lifecycle.CODE_NOT_VERIFIER,
+                    "不能代替别人做完成确认（verifier_uid 与调用主体不一致）",
+                    verifier_uid=claimed,
+                    actor_uid=subject.uid,
+                )
+
+            try:
+                if verdict == "pass":
+                    data = flow_lifecycle.confirm_done(
+                        conn,
+                        story_s,
+                        actor_uid=subject.uid,
+                        actor_owner_uid=subject.owner_uid,
+                        actor_kind=subject.kind,
+                        evidence=evidence,
+                        expected_revision=current,
+                        now_ms=now,
+                    )
+                else:
+                    data = flow_lifecycle.reopen_resolved(
+                        conn,
+                        story_s,
+                        actor_uid=subject.uid,
+                        actor_owner_uid=subject.owner_uid,
+                        actor_kind=subject.kind,
+                        reason=reason,
+                        evidence=evidence,
+                        expected_revision=current,
+                        now_ms=now,
+                    )
+            except flow_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
+
+            data = dict(data)
+            data["decision"] = verdict
+            data["request_id"] = request_id
+            result = CommandResult(
+                True,
+                "",
+                200,
+                data,
+                revision=int(data.get("revision") or current),
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑧ archive（Story 归档 —— 收纳，不代表完成）
 # ══════════════════════════════════════════════════════════════════════════
 
 def archive(
@@ -4098,9 +4255,16 @@ def archive(
 ) -> CommandResult:
     """归档 Story（有项目 ⇒ ``story:archive`` = owner）。
 
-    写实现仍走 ``flow.db.archive_story``（**唯一公开归档入口**，门禁影子在那里问一次），
-    本命令只负责鉴权、版本校验与审计流水。没有项目归属的老 Story 只判前两级
-    —— 它们不在项目角色体系里，强行要求项目角色会让存量数据无法归档。
+    写实现走 :func:`shepherd.flow.lifecycle_actions.archive_issue`（它再落到
+    ``flow.db.archive_story`` —— **唯一公开归档写入者**，旧发布门禁在那里问一次），
+    本命令只负责鉴权、版本校验与审计流水。
+
+    🔴 037 卡 2 起「归档 = 收纳，不代表完成」：
+    ``done`` / ``closed`` 可自动归档；**其它状态提前归档必须人类授权**
+    （``human_authorization_required``；原因可选，给了就永久留痕），且归档**不写**
+    ``done``，只记录 ``archived_from_status`` / ``archive_reason`` / ``archived_by``。
+    没有项目归属的老 Story 只判前两级 —— 它们不在项目角色体系里，强行要求项目角色
+    会让存量数据无法归档。
     """
     story_s = str(story_id or "").strip()
     if not story_s:
@@ -4140,10 +4304,26 @@ def archive(
                     current_revision=current,
                 )
             already = str(story["status"] or "").strip().lower() == "archived"
+            # 归授权人：凭据主体是不是人类（个人模式的「人类授权」就落在这里）。
+            actor_is_human = (
+                str(subject.kind or "").strip().lower() == "human"
+                or flow_lifecycle.is_human_uid(subject.uid, conn=conn)
+            )
             try:
-                existed = flow_db.archive_story(
-                    story_s, conn=conn, surface="flow.commands.archive"
+                archived = flow_lifecycle.archive_issue(
+                    story_s,
+                    conn=conn,
+                    actor_uid=subject.uid,
+                    actor_kind=subject.kind,
+                    reason=str(reason or ""),
+                    human_authorized=actor_is_human,
+                    # 事件由命令层统一写（带凭据主体 / 幂等键），服务层不重复记一笔
+                    emit_event=False,
+                    surface="flow.commands.archive",
+                    now_ms=now,
                 )
+            except flow_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
             except gate.GateBlocked as blocked:
                 return _fail(
                     CODE_GATE_BLOCKED,
@@ -4151,11 +4331,34 @@ def archive(
                     blockers=[b.to_dict() for b in blocked.result.blockers],
                     blocker_codes=list(blocked.result.codes),
                 )
-            if not existed:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+            if not archived.get("changed"):
+                # 已经归档 ⇒ 幂等返回：不 bump revision、不重复记 ``story.archived``
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "story_id": story_s,
+                        "status": "archived",
+                        "revision": current,
+                        "changed": False,
+                        "archived_from_status": str(
+                            archived.get("archived_from_status") or ""
+                        ),
+                        "archive_reason": str(archived.get("archive_reason") or ""),
+                        "archived_by": str(archived.get("archived_by") or ""),
+                        "legacy_archived": bool(archived.get("legacy_archived")),
+                        "auto": bool(archived.get("auto")),
+                        "completion_ready": bool(archived.get("completion_ready")),
+                    },
+                    revision=current,
+                )
+                _idem_finish(conn, credential, key, result)
+                return result
             conn.execute(
                 "UPDATE issues SET revision = revision + 1 WHERE id = ?", (story_s,)
             )
+            from_status = str(archived.get("archived_from_status") or "")
             _emit(
                 conn,
                 "story.archived",
@@ -4165,7 +4368,15 @@ def archive(
                 project_id=project,
                 before_rev=current,
                 after_rev=current + 1,
-                payload={"reason": str(reason or ""), "already_archived": already},
+                payload={
+                    "reason": str(reason or ""),
+                    "already_archived": already,
+                    # 归档 = 收纳，不代表完成；原始状态与完成就绪度如实留痕
+                    "archived_from_status": from_status,
+                    "auto": bool(archived.get("auto")),
+                    "human_authorized": actor_is_human,
+                    "completion_ready": bool(archived.get("completion_ready")),
+                },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 now_ms=now,
@@ -4178,7 +4389,13 @@ def archive(
                     "story_id": story_s,
                     "status": "archived",
                     "revision": current + 1,
-                    "changed": not already,
+                    "changed": bool(archived.get("changed")),
+                    "archived_from_status": from_status,
+                    "archive_reason": str(archived.get("archive_reason") or ""),
+                    "archived_by": str(archived.get("archived_by") or ""),
+                    "legacy_archived": bool(archived.get("legacy_archived")),
+                    "completion_ready": bool(archived.get("completion_ready")),
+                    "auto": bool(archived.get("auto")),
                 },
                 revision=current + 1,
             )

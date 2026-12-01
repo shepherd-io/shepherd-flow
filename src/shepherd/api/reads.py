@@ -141,6 +141,9 @@ _ISSUE_LIFECYCLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("archived_at", "NULL AS archived_at"),
     ("archive_reason", "'' AS archive_reason"),
     ("archived_by", "'' AS archived_by"),
+    # 037 卡 2：归档原始状态 + 完成确认证据引用（缺列给常量，不 500）
+    ("archived_from_status", "'' AS archived_from_status"),
+    ("verification_evidence", "'' AS verification_evidence"),
 )
 
 
@@ -195,6 +198,14 @@ def _issue_row(row: sqlite3.Row, primary_flow: dict[str, Any] | None = None) -> 
         "archived_at_ms": db_access.local_ms(_text("archived_at")),
         "archive_reason": _text("archive_reason"),
         "archived_by": _text("archived_by"),
+        # 归档 = 收纳，不代表完成：``archived_from_status`` 是归档前的原始状态；
+        # 历史归档行（空串）标 ``legacy_archived``，**不**静默算成 done。
+        "archived_from_status": _text("archived_from_status"),
+        "legacy_archived": (
+            str(row["status"] or "").strip().lower() == "archived"
+            and not _text("archived_from_status")
+        ),
+        "verification_evidence": _text("verification_evidence"),
         "flow": str(row["flow"] or ""),
         # 036：active 主 Flow 投影（没有 ⇒ None）。调用方**不需要**自己从绑定历史里
         # 猜主次 —— 「谁最后写的谁就是主」正是要被消灭的歧义。

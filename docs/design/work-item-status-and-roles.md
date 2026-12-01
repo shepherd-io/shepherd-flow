@@ -150,6 +150,31 @@
 - 完成确认人确认不需要处理：`closed` 已关闭；当前负责人为空，同时写 `archived_at`。
 - 完成确认人不同意拒绝：`reopen` 重新打开；当前负责人回到经办人。
 
+### 3.4 完成确认与归档守卫（已落地）
+
+实现：`src/shepherd/flow/lifecycle_actions.py`（**唯一**生命周期写入口）+ 命令层
+`commands.verify` / `commands.archive`。
+
+- **`resolved -> done`**：只有 `confirm_done` 能写。协作模式（`completion_policy=independent`）
+  只认 `issues.verifier_uid`，并要求完成确认人与经办人是**不同责任主体**
+  （`authz.acceptance_independence` 的 owner 级判定，同一人开两个分身也不行）；
+  个人模式（`human_confirm`，含未快照的历史行）只认**人类** Issue owner，
+  owner 不是人类 ⇒ `human_owner_required`，智能体 ⇒ `human_confirmation_required`。
+  写 `verifier_uid` / `verified_at_ms` / `verification_evidence`，同人同证据重复确认幂等。
+- **`resolved -> in_progress`**（打回）：必须给原因（`reason_required`），
+  `reopen_count + 1`，`resolved_at_ms` 与既有事件一行不改（历史结论）。
+- **归档 = 收纳，不代表完成**：`archive_issue` **不写** `done`，只写
+  `archived_from_status` / `archive_reason` / `archived_by`。`done` / `closed` 可自动归档；
+  其它状态（含 `resolved`）提前归档**必须人类授权**（`human_authorization_required`），
+  原因可选但给了永久留痕。归档前会跑一次与完成相同的就绪判定
+  （Task + 联调 Gate）并把结果如实记进事件 —— 它是**说明**，不是完成凭据。
+- **历史归档行**：`archived_from_status` 为空 ⇒ 读面 `legacy_archived=true`，
+  状态原值保留，**不**静默算成 `done`。
+
+相关错误码：`verifier_required` / `not_verifier` / `self_acceptance` /
+`human_confirmation_required` / `human_owner_required` / `reason_required` /
+`already_terminal` / `invalid_transition` / `human_authorization_required` / `owner_unknown`。
+
 ---
 
 ## 四、当前负责人
@@ -251,6 +276,8 @@
 - `not_assignee`：只有经办人能开始、提交解决或拒绝处理。
 - `not_verifier`：只有完成确认人能确认拒绝或打回。
 - `reason_required`：关闭、拒绝、打回时缺少原因。
+- `human_authorization_required`：非终态工作项（含 `resolved`）被提前归档，但没有人类授权 —— 归档是收纳，不等于完成，智能体不能自己收口。
+- `owner_unknown`：完成确认时无法解析某一方的责任主体（`owner_uid`），独立性无法证明 ⇒ 按失败**拒绝**，不退化到 `uid` 级比较。
 - `already_terminal`：对 `done` 或 `closed` 做常规状态迁移。
 - `lifecycle_version_retired`：工作项绑定的生命周期版本已停用。
 - `primary_flow_required`：Issue 没有 active 主 Flow，不能进入 `assigned` / `in_progress`。
@@ -281,6 +308,8 @@
 - `refused_at_ms INTEGER NOT NULL DEFAULT 0`
 - `closed_at_ms INTEGER NOT NULL DEFAULT 0`
 - `reopen_count INTEGER NOT NULL DEFAULT 0`
+- `archived_from_status TEXT NOT NULL DEFAULT ''`：归档**那一刻**的原始状态。空 = 历史归档行（读面标 `legacy_archived`），不猜是 `done` 还是 `closed`。
+- `verification_evidence TEXT NOT NULL DEFAULT ''`：完成确认的**证据引用**（引用 / 摘要文本，不是附件仓库；空 = 确认时未附证据）。
 
 保留：
 
