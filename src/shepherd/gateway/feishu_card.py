@@ -54,6 +54,9 @@ _STATUS_TEMPLATES: dict[str, str] = {
     "blocked": "orange",
     "suspended": "orange",
     "cancelled": "grey",
+    # 中性通报（生命周期卡片：创建）/ 需要注意（恢复）—— 语义色，不是颜色字面量
+    "info": "blue",
+    "warning": "orange",
     # 审批风险等级（语义）⇒ 高危红 / 常规橙（与既有视觉分级逐字一致）
     "P0": "red",
 }
@@ -72,12 +75,16 @@ _SOURCE_TEMPLATE_FALLBACK = "grey"
 
 
 def build_card(
-    title: str, markdown: str, fields: dict[str, Any], status: str
+    title: str, markdown: str, fields: dict[str, Any], status: str, *, note: str = ""
 ) -> dict[str, Any]:
-    """飞书交互卡片（富形态）：状态标识 + 结构化字段 + 正文。
+    """飞书交互卡片（富形态）：状态标识 + 结构化字段 + 正文 + 可选底部备注。
 
     终态 / 通道交付用（原 ``gateway/delivery_channels.build_card``，逐字搬来 ——
     结构是飞书的事，不该留在**通道协议**层）。
+
+    Args:
+        note: 底部备注（纯文本 —— 卡片 1.0 的 ``note`` 元素）。空串 ⇒ 结构
+            **逐字不变**（既有调用零回归）。
     """
     elements: list[dict[str, Any]] = []
     if markdown:
@@ -94,13 +101,22 @@ def build_card(
                 for k, v in list(fields.items())[:10]
             ],
         })
+    if not elements:
+        elements = [{"tag": "div", "text": {"tag": "lark_md", "content": title}}]
+    footer = (note or "").strip()
+    if footer:
+        # 卡片 1.0 的底部备注：灰字、不可点、不参与排版（2.0 不支持 note，故不混用）
+        elements.append({
+            "tag": "note",
+            "elements": [{"tag": "plain_text", "content": footer[:200]}],
+        })
     return {
         "config": {"wide_screen_mode": True},
         "header": {
             "template": _STATUS_TEMPLATES.get(status, "blue"),
             "title": {"tag": "plain_text", "content": title[:120]},
         },
-        "elements": elements or [{"tag": "div", "text": {"tag": "lark_md", "content": title}}],
+        "elements": elements,
     }
 
 
@@ -309,7 +325,9 @@ def render_rich(form: Any) -> dict[str, Any]:
             status=intent.status,
             actions=tuple(intent.actions or ()),
         )
-    return build_card(intent.title, intent.body, intent.fields, intent.status)
+    return build_card(
+        intent.title, intent.body, intent.fields, intent.status, note=intent.footer
+    )
 
 
 def message_id_of_response(response: Any) -> str:

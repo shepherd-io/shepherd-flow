@@ -415,6 +415,34 @@ story:
   tool_reopened: "🔓 Requirement reopened (framework event)\n· Name: {title} ({story_id})\n· ⚠️ Impact: this session's focus has been taken over again\n· You can: keep going ／ reply \"archive\" to end the topic again"
   tool_reopened_unbound: "🔓 Requirement restored to the backlog (framework event)\n· Name: {title} ({story_id})\n· Key fact: no primary flow — not executing yet\n· ⚠️ Impact: this session's focus has been taken over again\n· You can: bind a primary flow before advancing ／ reply \"archive\" to end the topic again"
   tool_deleted: "✅ Requirement deleted (framework event)\n· Requirement: {story_id}\n· ⚠️ Impact: permanently deleted, cannot be undone (its phases/tasks/progress logs are gone too)\n· You can: start a new requirement"
+  # ── Lifecycle cards (1.0 · created / archived / restored) ─────────────
+  # The body carries facts only (name / id / flow / status / next step);
+  # no "source" or "session focus" lines (user decision). The bottom note
+  # is operator + operation time (send time, not the DB timestamp).
+  card:
+    created_title: "📋 Requirement created"
+    archived_title: "🗂️ Requirement archived"
+    restored_title: "🔓 Requirement restored"
+    body: "**{title}**\n`{story_id}`"
+    untitled: "Untitled requirement"
+    field_flow: "Flow"
+    field_next: "Next step"
+    field_status_before: "Status before archive"
+    field_undo: "How to undo"
+    field_status_after: "Status after restore"
+    flow_with_phases: "{flow} ({phases} phases)"
+    flow_unbound: "Unbound"
+    next_created: "Keep going; reply \"archive\" to undo"
+    next_restored: "Bind a primary flow to start"
+    undo_archived: "/continue {story_id}"
+    status_open: "To do"
+    status_in_progress: "In progress"
+    status_done: "Completed (done)"
+    status_resolved: "Awaiting confirmation (resolved)"
+    status_unknown: "Archived"
+    note: "Operator: {operator} · At: {when}"
+    operator_auto: "auto-created"
+    operator_fallback: "agent"
   # B 类审批工具返回 · Class-B approval tool returns (tools/story_approval.py)
   approval_action_invalid: "Unknown approval action: {action} (valid: {valid})"
   approval_story_required: "story_id is required for action=request"

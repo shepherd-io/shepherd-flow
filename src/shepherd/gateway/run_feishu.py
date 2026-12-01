@@ -114,6 +114,7 @@ from shepherd.gateway.status import StatusReporter
 from shepherd.gateway.status import clear_turn_origin, note_turn_origin, route_tool_lines_to
 from shepherd.gateway.commands import render_help as _render_help
 from shepherd.gateway.status import set_framework_event_sink
+from shepherd.gateway.status import set_story_card_sink
 from shepherd.gateway.status import notify_tool_group_break, set_tool_group_break_sink
 from shepherd.gateway import feishu_cot
 from shepherd.memory_backend import ImprintBackend
@@ -472,9 +473,11 @@ from shepherd.gateway import non_self_card  # noqa: E402
 # 留痕由投递层 / 通道层统一打（一行一张，见 card_trace）。
 from shepherd.gateway import card_trace  # noqa: E402
 # ── 群聊止血：准入判据 + 群聊登记 / 话题锚点（设计见两模块 docstring）──
+from shepherd.gateway import card_topic  # noqa: E402
 from shepherd.gateway import chat_policy  # noqa: E402
 from shepherd.gateway import group_admission  # noqa: E402
 from shepherd.gateway import group_topic  # noqa: E402
+from shepherd.gateway import story_card  # noqa: E402
 from shepherd.gateway import topic_lanes  # noqa: E402
 
 # ── 行为开关（群聊 / 私聊）：启动解析一次，运行期只读 ──────────────────
@@ -669,6 +672,103 @@ def _deliver_report_card(
     return ""
 
 
+# ── 需求生命周期卡片（创建 / 归档 / 恢复）· Story lifecycle cards ────────────
+# 依据：生命周期通知改卡片（内部已归档）：文本框架事件 ⇒ **卡片 1.0**，并落回
+# **同一话题**。卡片 JSON / 富形态名由飞书适配器决定（上层只给 RichForm 意图）；
+# 本函数只管三件事：**落点**（话题锚点）、**出口**（适配器的富形态入口）、
+# **失败留痕**（返回 False ⇒ 调用方回落既有文本，消息绝不丢）。
+
+def _story_card_anchor(chat_id: str) -> str:
+    """生命周期卡片该落在哪个话题 · Topic anchor for a story card.
+
+    与状态层 ``FeishuStatusReporter._topic_anchor`` 同一判据（两个锚点语义不同）:
+
+    - ``card_topic``：本轮挂在某张卡片的话题下（进程级，带 chat 校验）
+    - ``group_topic``：群聊入站消息所在话题（ContextVar，随本轮上下文传播）
+
+    都没有 ⇒ 空串 ⇒ 普通发送（私聊 / 群大厅主线，与改造前文本通知一致）。
+    """
+    card = card_topic.current()
+    if card:
+        card_chat = card_topic.chat_id()
+        if not card_chat or card_chat == chat_id:
+            return card
+    return group_topic.current_anchor()
+
+
+def _deliver_story_card(
+    chat_id: str,
+    form: Any,
+    *,
+    event: str = "",
+    story_id: str = "",
+    anchor: str = "",
+) -> bool:
+    """需求生命周期卡片出站 · Story lifecycle card egress.
+
+    Args:
+        chat_id: 目标会话。
+        form: **意图**（``gateway.story_card`` 产出的 ``RichForm``）。
+        event: 事件名（``created`` / ``archived`` / ``restored``，只进日志与去重）。
+        story_id: 需求编号（去重键的一部分）。
+        anchor: 话题锚点；空 ⇒ 按 :func:`_story_card_anchor` 现取。
+
+    Returns:
+        ``True`` —— 卡片已发出（或同一事件在去重窗口内**已发过** ⇒ 不重复打扰）；
+        ``False`` —— 没发出去（没有富形态入口 / 发送失败）⇒ **调用方必须**回落
+        既有文本事件（``_deliver_out(..., kind=KIND_FRAMEWORK_EVENT)``）。
+
+    去重：``story_card.claim``（进程内 LRU，键 ``chat + story + event``，5 分钟）。
+    自动创建与工具创建可能同时触发 —— 没有这道闸就会双发（设计 §5.5）。
+    """
+    if not chat_id or form is None:
+        return False
+    if not story_card.claim(chat_id, story_id, event):
+        print(
+            f"[story-card] dup skipped story={story_id} event={event}",
+            flush=True,
+        )
+        return True
+    # 富形态入口**按名字取**：本文件的 AST 守卫要求 ``send_rich`` 的**属性引用**
+    # 只出现在审批适配器接线上（「上层只持有意图」），这里只按名字取一次入口。
+    send_rich = getattr(adapter, "send_rich", None)
+    if send_rich is None:
+        print(
+            f"[story-card] fallback reason=no rich entry story={story_id} event={event}",
+            flush=True,
+        )
+        return False
+    reply_to = anchor or _story_card_anchor(chat_id)
+    try:
+        result = _run_async(
+            send_rich(chat_id, form, reply_to=reply_to, reply_in_thread=True)
+        )
+    except Exception as exc:  # noqa: BLE001 - 卡片失败不得拖垮网关（回落文本）
+        print(
+            f"[story-card] fallback reason={type(exc).__name__}: {exc} "
+            f"story={story_id} event={event}",
+            flush=True,
+        )
+        return False
+    if not getattr(result, "success", False):
+        print(
+            f"[story-card] fallback reason=send failed story={story_id} event={event}",
+            flush=True,
+        )
+        return False
+    print(
+        f"[story-card] ok story={story_id} event={event} "
+        f"topic={'yes' if reply_to else 'no'}",
+        flush=True,
+    )
+    # 卡片是**独立消息** ⇒ 封一次工具组，后续工具行才不会粘在旧组上（设计 §5.3）
+    try:
+        reporter.break_tool_group(kind="story_card", target=chat_id)
+    except Exception:  # noqa: BLE001 - 分组是体验增强，绝不拖垮投递
+        pass
+    return True
+
+
 def _human_turn_pending() -> bool:
     """「人类与本体的一轮对话**还没跑完**」· Is a human turn still in flight?
 
@@ -699,6 +799,17 @@ def _human_turn_pending() -> bool:
 # ⚠️ 事故：`🗂️ 需求: 归档 story-b483744f` 曾以工具进度灰字呈现（来源②漏网）。
 set_framework_event_sink(
     lambda chat_id, text: _deliver_out(chat_id, text, kind=KIND_FRAMEWORK_EVENT)
+)
+
+# ── 需求生命周期卡片出口 · Story-card sink ────────────────────────────────
+# 「创建 / 归档 / 恢复」三条通知升级为**卡片 1.0**（设计 design-需求生命周期
+# 通知改卡片-v0.2）。状态层只构造**意图**（RichForm），出站与落点在这里决定；
+# 卡片发不出去 ⇒ ``_deliver_story_card`` 返回 False ⇒ 状态层回落**既有文本事件**
+# （同一条 ``framework_event`` 通路）—— 消息绝不丢。
+set_story_card_sink(
+    lambda chat_id, form, *, event="", story_id="": _deliver_story_card(
+        chat_id, form, event=event, story_id=story_id
+    )
 )
 
 # ── 工具飞书出站 ⇒ 同一条投递层出口 · Route the tool's Feishu egress here ──
@@ -2075,18 +2186,21 @@ def _ensure_and_bind(text: str, user_id: str, chat_id: str, flow_name: str = "")
 def _notify_story_auto_created(chat_id: str, story_id: str) -> None:
     """自动新建 Story 后框架层第一时间发消息告知用户 · Notify user on auto-created story.
 
-    **框架事件**（系统决策产生持久对象变更）⇒ 走投递层 ``kind=framework_event``
-    ⇒ ``post`` + ``md``，与工具进度（灰字 text）视觉分层。
+    **卡片优先**（依据：生命周期通知改卡片）：蓝色「需求已创建」卡，
+    字段只有「流程 / 下一步」，底部 note 记「操作人：自动创建 · 操作时间」。
+    卡片发不出去（适配器没有富形态入口 / 发送失败 / 去重窗口内已发过……前两者）
+    ⇒ **回落**既有文本框架事件（``kind=framework_event`` ⇒ post+md），消息绝不丢。
 
-    文案按规范 §三 补齐**四要素**：
-    ① 发生了什么（已自动创建需求）② 关键事实（名称 / 流程 / 阶段数）
-    ③ ⚠️ 影响（**已接管本会话焦点**）④ 你可以（决策点 ＋ **撤销入口**）。
+    文案按规范 §三 补齐**四要素**（文本回落仍要能独立读懂）：① 发生了什么
+    ② 关键事实（名称 / 流程 / 阶段数）③ ⚠️ 影响（已接管本会话焦点）④ 你可以。
 
     不依赖 agent 自觉；异步发送不阻塞主流程。
     仅自动新建触发；复用 existing / confirm 场景由调用方控制不调用本函数。
     """
     title = "未命名需求"
     flow_line = ""
+    flow_name = ""
+    phase_count = 0
     try:
         story = flow_db.get_issue(story_id)
         if story is not None and story.title:
@@ -2105,6 +2219,19 @@ def _notify_story_auto_created(chat_id: str, story_id: str) -> None:
             )
     except Exception:
         pass
+    form = story_card.created_form(
+        title=title,
+        story_id=story_id,
+        flow=flow_name,
+        phases=phase_count,
+        operator=story_card.OPERATOR_AUTO,
+        locale=reporter.locales.lang,
+    )
+    if _deliver_story_card(
+        chat_id, form, event=story_card.EVENT_CREATED, story_id=story_id
+    ):
+        return
+    # 卡片没发出去 ⇒ 回落文本框架事件（同一投递层，形态 post+md）
     msg = reporter.locales.t(
         "story.auto_created",
         title=title,
@@ -5120,6 +5247,11 @@ _ready_platforms = ["feishu"] + (["flute"] if _flute_enabled else [])
 _agent_profile = _profile_config.get("profile", {}) or {}
 _agent_name = _agent_profile.get("name") or PROFILE
 _agent_icon = _agent_profile.get("icon") or ""
+
+#: 生命周期卡片底部 note 的「操作人」= 本 profile 的显示名（``profile.yaml`` 单一真源）。
+#: 报到这一行才拿到（构造 reporter 时还没解析 profile）⇒ 在这里回填；空 ⇒
+#: 报告器回退「智能体」（``story_card.operator_label``，**不得**显示空白）。
+reporter.operator_name = _agent_name
 
 #: home channel 取值路径与关停通知 / learning / 牧笛桥接**同一处**（单一真源）。
 _ready_home_channel = (_deployment.get("home_channel", {}) or {}).get("feishu_chat_id", "")

@@ -409,6 +409,33 @@ story:
   tool_reopened: "🔓 已恢复需求（框架事件）\n· 名称：{title}（{story_id}）\n· ⚠️ 影响：本会话焦点已重新接管此需求\n· 你可以：继续推进下一步 ／ 回复「归档」即再次终结话题"
   tool_reopened_unbound: "🔓 已恢复到待办（框架事件）\n· 名称：{title}（{story_id}）\n· 关键事实：没有主 Flow，尚未进入执行态\n· ⚠️ 影响：本会话焦点已重新接管此需求\n· 你可以：先绑定主 Flow 再开始推进 ／ 回复「归档」即再次终结话题"
   tool_deleted: "✅ 已删除需求（框架事件）\n· 需求：{story_id}\n· ⚠️ 影响：永久删除，不可恢复（关联的阶段/任务/进度日志一并消失）\n· 你可以：直接开始新需求"
+  # ── 生命周期卡片（1.0 · 创建 / 归档 / 恢复）· Lifecycle cards ─────────
+  # 卡片正文只留事实（名称 / 编号 / 流程 / 状态 / 下一步）；「来源 / 会话焦点」
+  # 不进正文（用户裁定）。底部 note = 操作人 + 操作时间（发出时刻，不用库里的时间）。
+  card:
+    created_title: "📋 需求已创建"
+    archived_title: "🗂️ 需求已归档"
+    restored_title: "🔓 需求已恢复"
+    body: "**{title}**\n`{story_id}`"
+    untitled: "未命名需求"
+    field_flow: "流程"
+    field_next: "下一步"
+    field_status_before: "归档前状态"
+    field_undo: "撤销方式"
+    field_status_after: "恢复后状态"
+    flow_with_phases: "{flow}（{phases} 个阶段）"
+    flow_unbound: "未绑定"
+    next_created: "直接继续推进；回复「归档」可撤销"
+    next_restored: "绑定主 Flow 后开始推进"
+    undo_archived: "/continue {story_id}"
+    status_open: "待办"
+    status_in_progress: "进行中"
+    status_done: "已完成（done）"
+    status_resolved: "待确认（resolved）"
+    status_unknown: "已归档"
+    note: "操作人：{operator} · 操作时间：{when}"
+    operator_auto: "自动创建"
+    operator_fallback: "智能体"
   # B 类审批工具返回 · Class-B approval tool returns (tools/story_approval.py)
   approval_action_invalid: "未知的审批动作: {action}（可选: {valid}）"
   approval_story_required: "申请放行时必须提供 story 编号"

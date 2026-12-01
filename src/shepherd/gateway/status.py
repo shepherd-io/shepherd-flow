@@ -26,8 +26,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from ..locales import LocaleManager
-from ..message_form import CONTENT_MARKDOWN
-from . import card_topic, chat_policy, feishu_cot, group_topic
+from ..message_form import CONTENT_MARKDOWN, RichForm
+from . import card_topic, chat_policy, feishu_cot, group_topic, story_card
 from .adapter_base import edit_limit_per_message, has_edit_capability
 from .delivery import MAX_MSG_LEN
 
@@ -391,6 +391,32 @@ def get_framework_event_sink() -> Optional[Callable[[str, str], None]]:
     return _framework_event_sink
 
 
+#: 需求生命周期卡片**出站口**（网关注入）· Story-card sink, injected by the gateway.
+#: 形如 ``fn(chat_id, form, *, event, story_id) -> bool``：``True`` = 卡片已发出
+#: （或同一事件在去重窗口内已发过）；``False`` = 没发出去 ⇒ 状态层回落**既有文本
+#: 事件**（消息绝不丢，设计 §5.3）。
+#:
+#: 为什么是注入而不是状态层直发：状态层不知道「话题锚点怎么取、卡片怎么渲染、
+#: 卡片走哪条 API」—— 那些都是网关/适配器的事。这里只交出**意图**（RichForm）。
+_story_card_sink: Optional[Callable[..., bool]] = None
+
+
+def set_story_card_sink(fn: Optional[Callable[..., bool]]) -> None:
+    """注入生命周期卡片出站口 · Inject the story-card sink (gateway init).
+
+    Args:
+        fn: ``fn(chat_id, form, *, event=..., story_id=...) -> bool``；
+            传 ``None`` 注销（测试 / 非飞书网关）。
+    """
+    global _story_card_sink
+    _story_card_sink = fn
+
+
+def get_story_card_sink() -> Optional[Callable[..., bool]]:
+    """当前生命周期卡片出站口（未注入 ⇒ ``None``）· Current story-card sink."""
+    return _story_card_sink
+
+
 #: 工具组**封组信号**接收器（网关注入）· Tool-group break-signal sink.
 #: 形如 ``fn(kind, target) -> None``。**投递点**每投出一条消息就回传一次
 #: （``delivery.DeliveryEngine`` 的 ``on_delivered``）——「一条独立的消息出现在
@@ -555,6 +581,11 @@ class StatusReporter(ABC):
     #: 开关灰度口径（Profile 名；空 = 实例层）。网关构造后注入本体名 ——
     #: 只有「按模式分流」的报告器（飞书）真的读它，放基类是为了让注入点有类型。
     agent: str = ""
+
+    #: 操作人显示名（生命周期卡片底部 note）。网关在解析出 ``profile.name`` 后注入；
+    #: 只有飞书读它（卡片是飞书形态），放基类同样只为让**注入点**有类型。
+    #: 空 ⇒ 卡片文案回退「智能体」（``story_card.operator_label``，不得显示空白）。
+    operator_name: str = ""
 
     def __init__(self, locale: str = "en"):
         self.locales = LocaleManager(locale)
@@ -1365,6 +1396,115 @@ class FeishuStatusReporter(StatusReporter):
     def _current_chat_id(self) -> str:
         """当前回合的目标会话（ContextVar 优先，兼容构造参数/测试）."""
         return _CURRENT_CHAT.get() or (self.chat_id or "")
+
+    # ── 框架事件：创建 / 归档 / 恢复走**卡片**（设计 §5.3）· Story cards ──────
+    # 只覆写飞书：其他平台没有「卡片」这个概念（形态由各自适配器决定），
+    # 基类的文本事件路径**逐字不动**。
+    #
+    # 卡片的**形态**是飞书的事 ⇒ 这里只构造**意图**（``story_card`` 的 RichForm），
+    # 出站交给网关注入的口（``set_story_card_sink``）。没有出口 / 发送失败 ⇒
+    # 交给 ``super()`` 走**既有文本事件**（消息绝不丢）。
+
+    def framework_tool_event(
+        self, tool_name: str, args: dict | None = None, *, result: str = ""
+    ) -> bool:
+        """框架事件（模型主动调用的持久化工具）⇒ 卡片优先 · Card-first events.
+
+        ``story``（创建）/ ``story_archive``（归档 / 恢复）⇒ 生命周期卡片；
+        其余（``story_delete`` / ``story_flow``）与**卡片发不出去**的情形 ⇒
+        基类文本事件（``super().framework_tool_event``）。
+        """
+        if tool_name in FRAMEWORK_EVENT_TOOLS and tool_name not in FRAMEWORK_EVENT_CALLBACK_TOOLS:
+            data = parse_tool_json(result)
+            if is_persistent_change(tool_name, data):
+                intent = self._story_card_intent(tool_name, data or {})
+                if intent is not None:
+                    form, event, story_id = intent
+                    if self._emit_story_card(form, event=event, story_id=story_id):
+                        return True
+        return super().framework_tool_event(tool_name, args, result=result)
+
+    def _story_card_intent(
+        self, tool_name: str, data: dict
+    ) -> tuple[RichForm, str, str] | None:
+        """框架事件 ⇒ 生命周期卡片意图（不是卡片事件 ⇒ ``None``）· Card intent.
+
+        - ``story`` ⇒ 创建卡（蓝）
+        - ``story_archive`` + ``status="reopened"`` ⇒ 恢复卡（橙）；否则归档卡（绿）
+
+        ``story_id`` 拿不到 ⇒ ``None``（无从去重，也无从回落 —— 交给文本事件）。
+        """
+        locale = self.locales.lang
+        operator = self.operator_name
+        if tool_name == "story":
+            story_id = str(data.get("id") or "").strip()
+            if not story_id:
+                return None
+            try:
+                phases = int(data.get("phases_created") or 0)
+            except (TypeError, ValueError):
+                phases = 0
+            return (
+                story_card.created_form(
+                    title=str(data.get("title") or ""),
+                    story_id=story_id,
+                    flow=str(data.get("flow") or ""),
+                    phases=phases,
+                    operator=operator,
+                    locale=locale,
+                ),
+                story_card.EVENT_CREATED,
+                story_id,
+            )
+        if tool_name == "story_archive":
+            story_id = str(data.get("story_id") or "").strip()
+            if not story_id:
+                return None
+            title = str(data.get("story_title") or "")
+            if data.get("status") == "reopened":
+                return (
+                    story_card.restored_form(
+                        title=title,
+                        story_id=story_id,
+                        new_status=str(data.get("new_status") or ""),
+                        operator=operator,
+                        locale=locale,
+                    ),
+                    story_card.EVENT_RESTORED,
+                    story_id,
+                )
+            return (
+                story_card.archived_form(
+                    title=title,
+                    story_id=story_id,
+                    status_before=str(data.get("archived_from_status") or ""),
+                    operator=operator,
+                    locale=locale,
+                ),
+                story_card.EVENT_ARCHIVED,
+                story_id,
+            )
+        return None
+
+    def _emit_story_card(self, form: RichForm, *, event: str, story_id: str) -> bool:
+        """生命周期卡片出站（投递口由网关注入）· Story-card egress.
+
+        Returns:
+            ``True`` —— 卡片已发出（或同一事件已发过 ⇒ 不重复打扰）；
+            ``False`` —— 没有出口 / 发送失败 ⇒ 调用方回落**文本事件**。
+        """
+        sink = _story_card_sink
+        chat_id = self._current_chat_id()
+        if sink is None or not chat_id:
+            return False
+        try:
+            return bool(sink(chat_id, form, event=event, story_id=story_id))
+        except Exception as exc:  # noqa: BLE001 - 卡片失败不得拖垮上报（回落文本）
+            print(
+                f"[story-card] ⚠️ sink failed story={story_id} event={event}: {exc}",
+                flush=True,
+            )
+            return False
 
     def _state_key(self) -> tuple[str, str]:
         return (self._current_chat_id(), self._topic_anchor())

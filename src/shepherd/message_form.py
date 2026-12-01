@@ -76,6 +76,9 @@ class RichForm:
         status: **语义**状态（``ok`` / ``error`` / ``blocked`` / ``P0`` …）
             ⇒ 平台自决视觉（飞书 = 头部配色）。**不是**颜色字面量。
         actions: 动作列表（空 ⇒ 无按钮 ⇒ 平台可以不渲染成卡片）。
+        footer: 底部备注（**纯文本**，平台自决落点：飞书 = 卡片底部 ``note``；
+            平台没有底部区 ⇒ 由适配器自行决定，**不允许**为空时改变既有结构）。
+            语义是「谁在什么时候做了这件事」，不是颜色/形态。
     """
 
     kind: str = KIND_NOTICE
@@ -84,6 +87,7 @@ class RichForm:
     fields: dict[str, Any] = field(default_factory=dict)
     status: str = ""
     actions: tuple[Action, ...] = ()
+    footer: str = ""
 
 
 def as_rich_form(form: Any) -> RichForm | None:
@@ -106,5 +110,6 @@ def as_rich_form(form: Any) -> RichForm | None:
             fields=dict(form.get("fields") or {}),
             status=str(form.get("status") or ""),
             actions=actions,
+            footer=str(form.get("footer") or ""),
         )
     return None

@@ -34,6 +34,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import shepherd.flow.db as flow_db
+from shepherd.gateway import story_card
 from shepherd.gateway.adapter_base import SendResult
 from shepherd.gateway.delivery import (
     KIND_FRAMEWORK_EVENT,
@@ -651,6 +652,10 @@ def _auto_created_ns(adapter: _CapturingAdapter, locale: str = "zh", sent_meta=N
     """真 ``_notify_story_auto_created`` + 真投递层 + 假适配器（平台边界观测）。
 
     ⚠️ 适配器是**唯一**的假件 —— 文案、DB 读取、形态解析、分段全部真跑。
+
+    ``_deliver_story_card`` 桩成 ``False``（= 卡片这条路没走通）：本条钉的是
+    **文本回落**形态（post+md 四要素）；卡片形态另见 ``tests/test_story_card.py``
+    （卡片优先是主路径，回落必须逐字还是这条文本 —— 两条都在，才算「消息不丢」）。
     """
     ns: dict = {
         "print": print,
@@ -669,6 +674,8 @@ def _auto_created_ns(adapter: _CapturingAdapter, locale: str = "zh", sent_meta=N
         "KIND_TOOL_PROGRESS": KIND_TOOL_PROGRESS,
         "KIND_RESPONSE": KIND_RESPONSE,
         "_run_async": _sync_run_async,
+        "story_card": story_card,
+        "_deliver_story_card": lambda *a, **kw: False,
     }
     fn = next(
         n for n in RF_TREE.body
