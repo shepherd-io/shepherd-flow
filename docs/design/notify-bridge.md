@@ -80,10 +80,10 @@ python -m shepherd.notify status           # 游标 / 已发 / 失败
 
 ## 六点五、显示名可改（第三方基座）
 
-框架可作为基座交给第三方，通知显示名随之可改（例如Partner工作台改成「Partner通知」）：
+框架可作为基座交给第三方，通知显示名随之可改（例如第三方工作台改成「客户通知」）：
 
-- 开通时指定：`--display "Partner通知"`
-- 或用环境变量：`SHEPHERD_NOTIFY_DISPLAY=Partner通知`
+- 开通时指定：`--display "客户通知"`
+- 或用环境变量：`SHEPHERD_NOTIFY_DISPLAY=客户通知`
 - 已开通的改法：改 `~/.shepherd/notify.json` 的 `sender_label`，重启桥即可（不必重新注册牧笛账号）
 
 显示名只影响消息里的 `title` 与牧笛侧这个账号的称呼，**不影响权限与审计**。

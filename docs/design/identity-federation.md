@@ -100,11 +100,11 @@ python -m shepherd.flow.credentials sync-flute             # 再落
 - 不做「智能体凭牧笛令牌直接调内核」：内核只认自己铸的 `shepk_…`。牧笛令牌换内核令牌
   必须先经过铸造流程（人工 / 受控脚本），否则等于把身份校验的责任又推回给调用方
 
-## 六、Partner工作台接入的具体步骤
+## 六、外部工作台接入的具体步骤
 
 **牧笛侧（负责人）**
 
-1. 为Partner每个智能体建账号（`kind='agent'`、`status='active'`），拿到 uid + handle
+1. 为外部每个智能体建账号（`kind='agent'`、`status='active'`），拿到 uid + handle
 2. 若希望内核能自动带出 owner，把 `accounts.owner_uid` 填成对应的人类 uid
 
 **内核侧（我们）**
@@ -114,7 +114,7 @@ python -m shepherd.flow.credentials sync-flute             # 再落
 4. 把 uid 加进对应项目成员（`project_members`，角色 developer / maintainer / owner）
 5. 每日跑 `sync-flute`（cron），停用即吊销
 
-**对方（Partner智能体）**
+**对方（外部智能体）**
 
 6. 令牌只放 `Authorization: Bearer`，**永远不要**在 body / 自定义 Header 里报 uid
 7. uid 变了就找我们轮换，不要复用旧令牌
@@ -122,6 +122,6 @@ python -m shepherd.flow.credentials sync-flute             # 再落
 ## 七、已知缺口（诚实清单）
 
 - 牧笛 `accounts.owner_uid` 目前基本为空 ⇒ owner 只能由铸造者声明
-- Partner团队的 uid 尚未在牧笛注册 ⇒ 第 1 步还没发生
+- 外部团队的 uid 尚未在牧笛注册 ⇒ 第 1 步还没发生
 - 没有「牧笛停用 → 内核秒级吊销」的推送通道，最坏情况延迟一个对账周期（建议 24h 内）
 - `sync-flute` 目前是全量扫描；凭据多到几千把时应改成增量（按 `updated_at` 水位）

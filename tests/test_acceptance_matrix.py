@@ -1,4 +1,4 @@
-"""Partner六条验收要求 · **一跑就全绿**的清单（matrix）。
+"""六条验收要求 · **一跑就全绿**的清单（matrix）。
 
 设计真源：``docs/design/api-and-state-integrity.md`` §十四「验收标准（关键项）」。
 此前这六条散落在 ``test_api_claims_write.py``（并发 / fence）、``test_api_auth.py``

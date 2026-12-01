@@ -622,7 +622,7 @@ grep -rnE '/(home|Users)/[a-z]' deploy/ docs/api-deploy.md && echo "发现 home 
 ## 9. 可写形态（`--writable`）：给外部团队调写接口时
 
 前面 1–8 节讲的是**只读**形态 —— 那是对外推荐形态，能读不能写。当外部智能体团队
-（如Partner工作台）需要走 HTTP 做领取 / 交付 / 验收时，用同一份生成器加 `--writable`：
+（如外部工作台）需要走 HTTP 做领取 / 交付 / 验收时，用同一份生成器加 `--writable`：
 
 ```bash
 python -m shepherd.deploy.service_unit api-render  --repo <代码目录> --venv <venv> --writable

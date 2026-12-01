@@ -213,9 +213,9 @@ def test_provision_registers_app_and_writes_0600_config(tmp_path, monkeypatch):
 
 
 def test_display_name_is_configurable(tmp_path, flute):
-    """第三方可改名：Partner工作台 ⇒「Partner通知」。"""
+    """第三方可改名：第三方工作台 ⇒「客户通知」。"""
     cfg = _cfg(tmp_path, flute)
-    cfg.sender_label = "Partner通知"
+    cfg.sender_label = "客户通知"
     run_once(cfg)
     payload = json.loads(_Flute.received[0]["body"]["content"])
-    assert payload["title"] == "Partner通知"
+    assert payload["title"] == "客户通知"
