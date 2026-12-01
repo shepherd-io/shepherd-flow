@@ -54,6 +54,7 @@ from typing import Any, Callable, Optional
 from ..locales import LocaleManager
 from ..message_form import KIND_APPROVAL, Action, RichForm
 from .engine import ApprovalRequest
+from ..gateway.issue_display import issue_key
 
 # 富形态出口签名 · Rich-form egress: send_rich_fn(chat_id, form: RichForm) -> Any
 # 支持可选 ``reply_to`` 的出口可多收一个关键字（用于把审批卡挂进本轮话题）。
@@ -221,6 +222,8 @@ def build_approval_body(req: ApprovalRequest, locale: str | None = None) -> tupl
     lm = LocaleManager(locale)
     if req.action == "story.delete":
         return _story_delete_body(req, lm)
+    if req.action == "story.complete":
+        return _story_complete_body(req, lm)
     return _generic_body(req, lm)
 
 
@@ -234,6 +237,7 @@ def build_approval_intent(req: ApprovalRequest, locale: str | None = None) -> Ri
 
     action='story.delete' → 复刻旧版 _build_approval_card 的**文案与按钮**
     （用户已习惯的标题/正文/value 事实）；
+    action='story.complete' → 执行完成后的验收授权卡（不是删除/高危）；
     其他 action → 通用审批意图（P0 高危 / P1·P2 常规的风险分级语义走 ``status``）。
 
     Args:
@@ -246,6 +250,8 @@ def build_approval_intent(req: ApprovalRequest, locale: str | None = None) -> Ri
     lm = LocaleManager(locale)
     if req.action == "story.delete":
         return _story_delete_intent(req, lm)
+    if req.action == "story.complete":
+        return _story_complete_intent(req, lm)
     return _generic_intent(req, lm)
 
 
@@ -303,6 +309,46 @@ def _story_delete_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
         # P0 = 高危（旧版硬编码 red）—— 语义交给平台配色
         status="P0",
         actions=_buttons(req, lm, story_delete=True),
+    )
+
+
+def _story_complete_body(req: ApprovalRequest, lm: LocaleManager) -> tuple[str, str]:
+    """执行完成验收卡正文（主体, 状态句）· Acceptance body parts.
+
+    主体 = ``key 名称`` 横向一行 + 执行流程 / 结果；状态句 = 请确认验收。
+    """
+    t = lm.t
+    ctx = req.context_dict()
+    story_title = str(ctx.get("story_title") or "").strip()
+    story_id = str(ctx.get("story_id") or "").strip()
+    flow = str(ctx.get("flow") or "").strip() or t("story.card.flow_custom")
+    key = issue_key(story_id) if story_id else ""
+    headline = f"{key} {story_title}".strip() or (story_title or story_id or "—")
+    body_main = (
+        f"{headline}\n\n"
+        f"**{t('story.card.field_flow')}**\n{flow}\n"
+        f"**{t('story.card.field_result')}**\n{t('approval.story_complete_result')}"
+    )
+    return body_main, t("approval.story_complete_sentence")
+
+
+def _story_complete_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
+    """执行完成后的**验收授权卡** · Acceptance approval intent.
+
+    - 状态：info（蓝）—— 不是删除那种高危红
+    - 按钮：✅ 确认验收（主） / ↩️ 打回整改（次）
+    """
+    t = lm.t
+    body_main, status_sentence = _story_complete_body(req, lm)
+    return RichForm(
+        kind=KIND_APPROVAL,
+        title=t("approval.story_complete_title"),
+        body=_join_body(body_main, status_sentence),
+        status="info",
+        actions=(
+            Action("approve", t("approval.accept_btn"), "primary", {"approval_id": req.id}),
+            Action("reject", t("approval.rework_btn"), "default", {"approval_id": req.id}),
+        ),
     )
 
 
@@ -638,6 +684,7 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         body_main: str = "",
         title: str = "",
         decided_at: Any = "",
+        action: str = "",
     ) -> dict:
         """构建已决策审批卡 · Build the resolved card（按钮移除 + 决策结果）.
 
@@ -692,6 +739,16 @@ class FeishuApprovalAdapter(ApprovalAdapter):
                     flush=True,
                 )
                 card_title = ""
+        if action == "story.complete" and main:
+            # 决策后主体里的「结果」字段必须同步为结论，避免同时出现
+            # 「执行完成（等待验收）」和「验收通过」两种说法。
+            lm = LocaleManager(locale)
+            target = (
+                lm.t("approval.story_complete_result_accepted")
+                if decision == "approve"
+                else lm.t("approval.story_complete_result_reworked")
+            )
+            main = main.replace(lm.t("approval.story_complete_result"), target)
         return build_approval_resolved_card(
             decision=decision,
             body_main=main,
@@ -699,6 +756,7 @@ class FeishuApprovalAdapter(ApprovalAdapter):
             decided_by=decided_by,
             decided_at=decided_at,
             locale=locale,
+            action=action,
         )
 
 

@@ -351,13 +351,13 @@ class TestTerminalCards:
                 locale="zh",
             )
         )
-        assert _card_title(card) == "✅ 执行完成 · 等待确认"
+        assert _card_title(card) == "✅ 执行完成 · 等待验收"
         assert card["header"]["template"] == "blue"
         assert card["elements"][0]["text"]["content"] == f"`{STORY_ID}` 牧羊人检查一下"
         assert _form_of(card) == {
             "执行流程": "coding-flow",
-            "结果": "执行完成（等待确认）",
-            "下一步": "回复 /完成 确认",
+            "结果": "执行完成（等待验收）",
+            "下一步": "点击授权卡或回复 /验收",
         }
         fields = next(e for e in card["elements"] if "fields" in e)["fields"]
         assert all(f["is_short"] is False for f in fields)
@@ -373,10 +373,10 @@ class TestTerminalCards:
                 locale="zh",
             )
         )
-        assert _card_title(card) == "✅ 需求已完成"
+        assert _card_title(card) == "✅ 验收通过"
         assert card["header"]["template"] == "green"
         assert _form_of(card)["执行流程"] == "自定义"
-        assert _form_of(card)["结果"] == "已完成（done）"
+        assert _form_of(card)["结果"] == "验收通过（done）"
         assert _form_of(card)["下一步"] == "归档以结束话题"
 
 

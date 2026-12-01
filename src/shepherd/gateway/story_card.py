@@ -332,10 +332,10 @@ def resolved_form(
     locale: str | None = None,
     agent: str = "",
 ) -> RichForm:
-    """「执行完成 · 等待人类确认」（info 蓝）· Resolved awaiting confirmation.
+    """「执行完成 · 等待人类验收」（info 蓝）· Resolved awaiting acceptance.
 
-    执行侧只到 ``resolved``；``done`` 必须由人类确认。卡片把这一步明确写出来，
-    并给出人类确认命令（``/完成``），不让「等确认」变成静默卡住。
+    执行侧只到 ``resolved``；``done`` 必须由人类验收。卡片把这一步明确写出来，
+    并给出人类验收入口（授权卡按钮 / ``/验收``），不让「等验收」变成静默卡住。
     """
     lm = LocaleManager(locale)
     t = lm.t
@@ -365,7 +365,7 @@ def completed_form(
     locale: str | None = None,
     agent: str = "",
 ) -> RichForm:
-    """「需求已完成」（ok 绿）· Done card, after human confirmation."""
+    """「验收通过」（ok 绿）· Done card, after human acceptance."""
     lm = LocaleManager(locale)
     t = lm.t
     return RichForm(

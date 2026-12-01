@@ -216,12 +216,70 @@ class TestCompleteNotify:
         assert data["completed"] is True
         # 036 上线前补口：执行完成落 resolved（done 由后续完成确认产生）
         assert data["status"] == "resolved"
-        assert "等待完成确认" in data["note"]
+        assert "等待验收" in data["note"]
         assert notify_collector == [{
             "story_id": "story-notify-0001",
             "kind": "completed",
-            "data": {"status": "resolved"},
+            "data": {
+                "status": "resolved",
+                "approval": "no_channel",
+                "approval_error": "",
+            },
         }]
+
+    def test_complete_approved_marks_done_without_extra_card(self, flow_env, notify_collector, monkeypatch):
+        """授权卡通过 ⇒ 直接 done；不再补「等待验收」生命周期卡。"""
+        _mk_story(flow_env)
+        ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
+        _mk_task_done_with_log(flow_env, ph1, "story-notify-0001", "写需求文档")
+        conn = flow_env.conn()
+        conn.execute(
+            "UPDATE flow_phases SET status = 'done' WHERE issue_id = ?",
+            ("story-notify-0001",),
+        )
+        conn.commit()
+        conn.close()
+
+        async def approved(story, story_id):
+            return {"outcome": "approved", "approval_id": "apv-1"}
+
+        monkeypatch.setattr(story_flow_tool, "_request_completion_approval", approved)
+        data = json.loads(
+            _run(story_flow_tool.complete_handler("story-notify-0001", "完成了"))
+        )
+        assert data["status"] == "done"
+        assert data["approval_id"] == "apv-1"
+        assert notify_collector[-1]["data"] == {
+            "status": "done",
+            "approval": "sent",
+        }
+
+    def test_complete_reworked_returns_in_progress(self, flow_env, notify_collector, monkeypatch):
+        """验收打回 ⇒ 回到 in_progress，不落 done。"""
+        _mk_story(flow_env)
+        ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
+        _mk_task_done_with_log(flow_env, ph1, "story-notify-0001", "写需求文档")
+        conn = flow_env.conn()
+        conn.execute(
+            "UPDATE flow_phases SET status = 'done' WHERE issue_id = ?",
+            ("story-notify-0001",),
+        )
+        conn.commit()
+        conn.close()
+
+        async def reworked(story, story_id):
+            return {"outcome": "reworked", "approval_id": "apv-2"}
+
+        monkeypatch.setattr(story_flow_tool, "_request_completion_approval", reworked)
+        data = json.loads(
+            _run(story_flow_tool.complete_handler("story-notify-0001", "完成了"))
+        )
+        assert data["status"] == "in_progress"
+        assert data["reworked"] is True
+        assert notify_collector[-1]["data"] == {
+            "status": "in_progress",
+            "approval": "sent",
+        }
 
     def test_complete_hard_reject_no_notify(self, flow_env, notify_collector):
         """L3 硬拒绝 → 不触发 completed 通知。"""
@@ -272,7 +330,7 @@ class TestNotifyLocales:
         assert "所有阶段已完成" in all_done
         done = lm.t("story.completed", story_id="s1")
         assert "执行完成" in done and "s1" in done
-        assert "等待完成确认" in done
+        assert "等待验收" in done
         assert "done" in done  # 明确区分 resolved ≠ done
 
     def test_en_story_advance_keys_render(self):

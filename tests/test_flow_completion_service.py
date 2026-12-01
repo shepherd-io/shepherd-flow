@@ -288,12 +288,12 @@ def test_both_entries_resolve_when_tasks_and_gate_pass(env: Env, entry: str):
         assert result.data["status"] == "resolved"
         assert result.data["gate_mode"] == "required"
         assert "done" != result.data["status"]
-        assert "等待完成确认" in result.data["note"]
+        assert "等待验收" in result.data["note"]
     else:
         assert result["completed"] is True, result
         assert result["status"] == "resolved"
         assert result["gate_mode"] == "required"
-        assert "等待完成确认" in result["note"]
+        assert "等待验收" in result["note"]
 
 
 @pytest.mark.parametrize("entry", ENTRIES)

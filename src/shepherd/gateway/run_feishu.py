@@ -349,11 +349,11 @@ def _build_story_context(story_id: str) -> str | None:
         f" ／ {'尚无任何进展记录' if _zero_progress else '已有进展记录'}\n"
     )
 
-    # ── resolved 焦点：执行完成、等待完成确认（036 上线前补口）──
-    # 「执行完成」不等于「done」：resolved 是 Flow 的收口，done 要等生命周期完成确认。
+    # ── resolved 焦点：执行完成、等待验收（036 上线前补口）──
+    # 「执行完成」不等于「done」：resolved 是 Flow 的收口，done 要等人类验收。
     if story.status == "resolved":
         return (
-            f"【📋 当前需求单 — 执行完成 (resolved) · 等待完成确认】\n"
+            f"【📋 当前需求单 — 执行完成 (resolved) · 等待验收】\n"
             f"story_id: {story_id}\n"
             f"状态: {story.status}\n"
             f"{_origin_line}\n"
@@ -862,6 +862,8 @@ from shepherd.tools.issue import (
 from shepherd.tools.issue_delete import set_approval_deps, set_delete_context, set_locale
 from shepherd.tools.issue_flow import (
     set_advance_callbacks as story_flow_set_advance_callbacks,
+    set_approval_context as story_flow_set_approval_context,
+    set_approval_deps as story_flow_set_approval_deps,
 )
 # ➕ 会话风暴熔断告警出口（P0 · 设计 §L2.5 兜底）—— 熔断是**持久事实**（已落库），
 #    告警是**推送动作**；出口不接 ⇒ 人类收不到（只记日志 = 可发现的缺失）。
@@ -1008,7 +1010,7 @@ def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
 
     - advanced          → 卡片「🚦 阶段已推进 / ✅ 阶段全部完成」
     - advance_rejected  → 卡片「⚠️ 阶段推进被拒」
-    - completed         → 卡片「✅ 执行完成 · 等待确认」（统一生命周期卡 + 话题）
+    - completed         → 卡片「✅ 执行完成 · 等待验收」（验收授权卡 or 统一生命周期卡 + 话题）
     卡片是关键事件载体（用户裁定 2026-12-02）；发不出去 ⇒ 回落原文本框架事件。
     """
     try:
@@ -1019,6 +1021,9 @@ def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
         agent = getattr(reporter, "agent", "") or ""
 
         if kind == "completed":
+            # 验收授权卡已发（待决策/已决策）⇒ 不再补一张「等待验收」生命周期卡
+            if data.get("approval") == "sent":
+                return
             msg = reporter.locales.t("story.completed", story_id=story_id)
             chat_ids = _chat_ids_for_story(story_id)
             primary = reporter._current_chat_id() or (chat_ids[0] if chat_ids else "")
@@ -1169,6 +1174,8 @@ cron_set_approval_deps(approval_engine, feishu_approval_adapter)
 # Wire up story_archive 归档闸门审批依赖（未完成 / 本会话新建的 Story 归档需授权）·
 # Inject approval deps for the archive gate（同一条链路：无通道 ⇒ 工具内即时拒绝）
 story_archive_set_approval_deps(approval_engine, feishu_approval_adapter)
+# Wire up story_flow 完成验收授权（resolved → 人类确认 → done）
+story_flow_set_approval_deps(approval_engine, feishu_approval_adapter)
 # Wire up project_create 审批依赖（§13 裁定 2：智能体建项目需人类授权）·
 # Inject approval deps for project creation（同一条链路：无通道 ⇒ 工具内即时拒绝）
 project_set_approval_deps(approval_engine, feishu_approval_adapter)
@@ -2239,7 +2246,7 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
             _unbind_session_story(chat_id, user_id)
             return _create()
         if story.status in ("resolved", "done"):
-            # 焦点已执行完成（resolved = 等待完成确认 / done = 历史完成）+ 新 Flow 命中：
+            # 焦点已执行完成（resolved = 等待验收 / done = 历史完成）+ 新 Flow 命中：
             # 唯一命中 → 确认信号（不自动建/不复用）；多命中 → 同样不自动建
             # （完成态焦点不可覆盖），选择 prompt 引导反问
             if multi_hit:
@@ -2344,7 +2351,7 @@ def _build_story_confirm_prompt(current_story_id: str, new_flow: str) -> str:
     return (
         "【⚠️ 当前 Story 已完成 — 请先确认用户意图】\n"
         f"当前焦点 Story `{story_label}` 已处于「已完成」状态"
-        "（resolved = 执行完成、等待完成确认；done = 历史完成），新消息唯一命中了新 Flow。\n"
+        "（resolved = 执行完成、等待验收；done = 历史完成），新消息唯一命中了新 Flow。\n"
         "你不能直接创建新 Story，也不能复用已完成的故事。\n"
         "请向用户反问：\n"
         "「当前 Story 已完成。你是要：\n"
@@ -3380,6 +3387,27 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
         )
         return None
 
+    # 权限校验 3：验收卡只能由该 Story 的人类验收人点击
+    #（owner 是执行 agent，不能点；其他人类也不能代点）
+    if getattr(req, "action", "") == "story.complete":
+        ctx_fn = getattr(req, "context_dict", None)
+        ctx = ctx_fn() if callable(ctx_fn) else {}
+        confirmer = str((ctx or {}).get("confirmer") or "").strip()
+        if confirmer:
+            from .feishu_identity import resolve_sender_id
+
+            ident = resolve_sender_id(
+                {"open_id": callback.decided_by}, allow_create=False
+            )
+            operator_uid = ident.uid or callback.decided_by
+            if operator_uid != confirmer and callback.decided_by != confirmer:
+                print(
+                    f"[card_action] acceptance approver mismatch for {approval_id} "
+                    f"(confirmer={confirmer}, operator={operator_uid})",
+                    flush=True,
+                )
+                return None
+
     # fire-and-forget：提交后台线程执行 resolve（不等待结果）· Submit & return
     _CARD_EXECUTOR.submit(_run_resolve_background, callback)
     # decided_by 用 _display_name 解析（命中名字缓存显示飞书名字，否则回退 open_id）
@@ -3451,6 +3479,7 @@ def on_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse:
                 # 三段式：原文请求（缓存未命中时重建正文）+ 回调到达时刻
                 req=decision.get("req"),
                 decided_at=decision.get("decided_at", ""),
+                action=getattr(decision.get("req"), "action", "") or "",
             )
             response.card = card
         except Exception as exc:
@@ -4505,10 +4534,10 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         _mark_processed(message_id)
         return
 
-    # ── /完成 [story_id]: 人类完成确认（resolved → done）──
-    #    执行侧（智能体）只能把需求推进到 resolved；done 必须由人类确认。
-    #    这是与 /archive 并列的人类显式动作：/archive 收纳，/完成 验收。
-    if text.strip().startswith(("/完成", "/done")):
+    # ── /验收 [story_id]: 人类验收（resolved → done）──
+    #    执行侧（智能体）只能把需求推进到 resolved；done 必须由人类验收。
+    #    这是与 /archive 并列的人类显式动作：/archive 收纳，/验收 验收。
+    if text.strip().startswith(("/验收", "/accept", "/完成", "/done")):
         t = reporter.locales.t
         parts = text.strip().split(maxsplit=1)
         target_id = parts[1].strip() if len(parts) >= 2 else _get_session_story(chat_id, user_id)
@@ -4923,6 +4952,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     story_archive_set_bind_context(chat_id, user_id)
     # story 工具创建时记录人类提出者（个人模式完成确认人，不等同于 owner）
     story_set_bind_context(chat_id, user_id)
+    # story_flow 完成 → 验收授权卡发到本会话
+    story_flow_set_approval_context(chat_id, PROFILE)
     # 归档闸门：授权卡发到本会话；无会话 ⇒ 工具内**即时拒绝**（不挂 TTL）
     story_archive_set_approval_context(chat_id, PROFILE)
     existing_story = _get_session_story(chat_id, user_id)

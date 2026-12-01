@@ -38,8 +38,8 @@ RESOURCES: dict[str, dict[str, Any]] = {
             "open": _value("可开工（尚未有人接手）"),
             "in_progress": _value("进行中"),
             "resolved": _value(
-                "执行完成，等待完成确认",
-                note="resolved ≠ done：done 由后续完成确认产生；resolved ≠ archived",
+                "执行完成，等待验收",
+                note="resolved ≠ done：done 由人类验收产生；resolved ≠ archived",
             ),
             "done": _value(
                 "已完成（历史值，只读保留）",

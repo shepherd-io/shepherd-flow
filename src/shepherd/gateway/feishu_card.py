@@ -259,6 +259,7 @@ def build_approval_resolved_card(
     decided_by: str = "",
     decided_at: Any = "",
     locale: str | None = None,
+    action: str = "",
 ) -> dict:
     """已决策审批卡 · Resolved approval card（三段式 · 按钮移除）.
 
@@ -283,19 +284,29 @@ def build_approval_resolved_card(
     lm = LocaleManager(locale)
     t = lm.t
     approved = decision == "approve"
-    # 标题去重 — locale 文案自带 ✅/❌（approval.approved / approval.rejected），
-    # 不再硬编码 icon 前缀，避免出现 "✅ ✅ 已批准"。
-    label = t("approval.approved") if approved else t("approval.rejected")
-    head_title = f"{label} · {title.strip()}" if title.strip() else label
-
-    elements: list[dict[str, Any]] = []
-    body = body_main if (body_main or "").strip() else ""
-    if body:
+    if action == "story.complete":
+        # 验收卡：决策后不再重复「等待验收」，直接给验收结论
+        label = t("approval.accepted") if approved else t("approval.reworked")
+        head_title = label
+        sentence = (
+            t("approval.decision_sentence_accepted")
+            if approved
+            else t("approval.decision_sentence_reworked")
+        )
+    else:
+        # 标题去重 — locale 文案自带 ✅/❌（approval.approved / approval.rejected），
+        # 不再硬编码 icon 前缀，避免出现 "✅ ✅ 已批准"。
+        label = t("approval.approved") if approved else t("approval.rejected")
+        head_title = f"{label} · {title.strip()}" if title.strip() else label
         sentence = (
             t("approval.decision_sentence_approved")
             if approved
             else t("approval.decision_sentence_rejected")
         )
+
+    elements: list[dict[str, Any]] = []
+    body = body_main if (body_main or "").strip() else ""
+    if body:
         elements.append({"tag": "markdown", "content": f"{body}\n\n{sentence}"})
     # 底部（1.0 用 note）：审批人 + 回调时刻。待决策卡（build_approval_card）没有这段。
     elements.append({

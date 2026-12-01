@@ -53,7 +53,7 @@ STATUS_LEGACY_DONE = "done"
 STATUS_ARCHIVED = "archived"
 
 #: 完成后的固定提示：调用方（工具 / 命令 / 通知文案）都用这一句，不各写一套。
-RESOLVED_NOTE = "执行完成，等待完成确认（resolved ≠ done：done 由后续完成确认产生）"
+RESOLVED_NOTE = "执行完成，等待验收（resolved ≠ done：done 由人类验收产生）"
 
 #: 本模块自己的拒绝码（守卫码见 :mod:`shepherd.flow.gate_results`）。
 CODE_STORY_NOT_FOUND = "story_not_found"

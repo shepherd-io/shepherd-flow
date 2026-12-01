@@ -25,6 +25,7 @@ import logging
 from typing import Any, Optional
 
 from ..flow import completion as _completion
+from ..approval.guard import approval_guard
 from ..flow.db import (
     check_phase_done,
     check_phase_has_progress_logs,
@@ -169,6 +170,134 @@ _PROFILE: str = ""
 #         {'reason'}                    (advance_rejected)
 #         {}                            (completed)
 _send_notify_fn = None  # type: ignore
+
+# ── 验收授权（完成 = resolved → 人类验收 → done）──────────────
+# 与 story_archive 同一套审批引擎/适配器；由 Gateway 注入。
+ACTION_COMPLETE = "story.complete"
+_approval_engine = None  # type: ignore
+_approval_adapter = None  # type: ignore
+_chat_id: str = ""
+_agent_profile: str = ""
+
+
+def set_approval_deps(engine, adapter) -> None:
+    """注入验收授权依赖 · Inject approval engine + adapter."""
+    global _approval_engine, _approval_adapter
+    _approval_engine = engine
+    _approval_adapter = adapter
+
+
+def set_approval_context(chat_id: str, agent_profile: str) -> None:
+    """设置验收授权卡的会话上下文 · Set approval card target chat."""
+    global _chat_id, _agent_profile
+    _chat_id = chat_id
+    _agent_profile = agent_profile
+
+
+def _human_confirmer(story) -> str:
+    """这条 Story 的人类验收人：user_id → verifier_uid → 人类 owner。"""
+    from ..flow import subjects
+
+    for raw in (
+        getattr(story, "user_id", ""),
+        getattr(story, "verifier_uid", ""),
+        getattr(story, "owner", ""),
+    ):
+        uid = str(raw or "").strip()
+        if not uid:
+            continue
+        try:
+            account = subjects.resolve_account(uid)
+        except Exception:  # noqa: BLE001 - 身份账本不可用 ⇒ 不猜
+            continue
+        if account is not None and str(account.kind or "").strip().lower() == "human":
+            return uid
+    return ""
+
+
+async def _request_completion_approval(story, story_id: str) -> dict[str, Any]:
+    """执行完成 → 人类验收授权卡（阻塞等待决策，fail-closed）。
+
+    Returns:
+        ``{"outcome": approved|reworked|timeout|no_channel|no_confirmer|failed, ...}``
+    """
+    if _approval_engine is None or _approval_adapter is None or not (_chat_id or "").strip():
+        return {"outcome": "no_channel"}
+
+    confirmer = _human_confirmer(story)
+    if not confirmer:
+        return {"outcome": "no_confirmer"}
+
+    target = f"Story {story_id}"
+    try:
+        if _approval_engine.has_pending(ACTION_COMPLETE, target):
+            return {"outcome": "failed", "error": "duplicate_pending"}
+    except Exception:  # noqa: BLE001 - 探测失败不阻断，库侧仍有约束
+        pass
+
+    async with approval_guard(
+        action=ACTION_COMPLETE,
+        target=target,
+        risk_level="P1",
+        requester=_agent_profile or "agent:unknown",
+        chat_id=_chat_id,
+        context={
+            "story_id": story_id,
+            "story_title": getattr(story, "title", ""),
+            "flow": getattr(story, "flow", "") or "",
+            "confirmer": confirmer,
+        },
+        timeout=600,
+        engine=_approval_engine,
+        adapter=_approval_adapter,
+    ) as req:
+        if req.approved():
+            result = await _verify_after_approval(
+                story_id, confirmer, decision="pass"
+            )
+            if result.ok:
+                return {"outcome": "approved", "approval_id": req.id}
+            return {
+                "outcome": "failed",
+                "approval_id": req.id,
+                "error": result.code,
+                "message": str(result.data.get("message") or ""),
+            }
+        if req.rejected():
+            result = await _verify_after_approval(
+                story_id,
+                confirmer,
+                decision="reopen",
+                reason="验收未通过，退回整改（授权卡）",
+            )
+            if result.ok:
+                return {"outcome": "reworked", "approval_id": req.id}
+            return {
+                "outcome": "failed",
+                "approval_id": req.id,
+                "error": result.code,
+                "message": str(result.data.get("message") or ""),
+            }
+        return {"outcome": "timeout", "approval_id": req.id}
+
+
+async def _verify_after_approval(
+    story_id: str,
+    confirmer: str,
+    *,
+    decision: str = "pass",
+    reason: str = "",
+):
+    """授权通过/打回后，以人类确认人身份执行命令层 verify。"""
+    from ..flow import commands as flow_commands
+    from ..flow import subjects
+
+    return flow_commands.verify(
+        subjects.Credential(uid=confirmer, verified=True),
+        story_id=story_id,
+        decision=decision,
+        reason=reason,
+    )
 
 
 def set_profile(profile: str) -> None:
@@ -515,7 +644,10 @@ async def complete_handler(
     4. 旧发布门禁 + 036 联调验收守卫（``flow.completion.resolve_issue``）
 
     🚪 **落点是 ``resolved``，不是 ``done``**（036 上线前补口）：执行完成 = ``resolved``
-    （Task 全完成 + 必需联调 Gate 全 `pass`）；``done`` 只由后续生命周期完成确认产生。
+    （Task 全完成 + 必需联调 Gate 全 `pass`）；``done`` 只由**人类验收**产生 ——
+    本函数在 resolved 后发「✅ 执行完成 · 等待验收」授权卡，人类点「确认验收」才 done，
+    点「打回整改」则回到 in_progress。无授权通道 / 无人类验收人时保持 resolved，
+    由人类用 ``/验收`` 兜底。
     本处理函数与命令层 ``flow.commands.complete`` **共用同一个完成服务**
     （``flow.completion.resolve_issue``）—— 这里不再自己调 ``update_story_status``、
     也不再自己写一套完成判定。
@@ -626,9 +758,52 @@ async def complete_handler(
     if len(final_summary) > 500:
         final_summary = final_summary[:497] + "..."
 
-    # 完成通知：框架层发送（不依赖 agent 自觉）
-    _notify("completed", story_id, {"status": resolved.get("status", "")})
+    # 执行完成 → 人类验收授权卡（执行侧不能给自己盖章 done）
+    approval = await _request_completion_approval(story, story_id)
+    outcome = str(approval.get("outcome") or "")
+    if outcome == "approved":
+        _notify("completed", story_id, {"status": "done", "approval": "sent"})
+        return json.dumps({
+            "completed": True,
+            "story_id": story_id,
+            "story_title": story.title,
+            "status": "done",
+            "approval_id": approval.get("approval_id", ""),
+            "message": (
+                "✅ 验收通过（done），需求已完成 · "
+                "Acceptance passed; the requirement is done"
+            ),
+        }, ensure_ascii=False)
 
+    if outcome == "reworked":
+        _notify("completed", story_id, {"status": "in_progress", "approval": "sent"})
+        return json.dumps({
+            "completed": False,
+            "reworked": True,
+            "story_id": story_id,
+            "story_title": story.title,
+            "status": "in_progress",
+            "approval_id": approval.get("approval_id", ""),
+            "message": (
+                "↩️ 验收未通过，已退回整改（in_progress）· "
+                "Acceptance rejected; sent back for rework"
+            ),
+        }, ensure_ascii=False)
+
+    # 没有授权通道 / 没有验收人 / 超时 / 授权后执行失败：
+    # 保持 resolved，发「等待验收」卡并给出 /验收 兜底。
+    _notify("completed", story_id, {
+        "status": resolved.get("status", _completion.STATUS_RESOLVED),
+        "approval": outcome or "unavailable",
+        "approval_error": approval.get("error", ""),
+    })
+    hint = (
+        "审批通道不可用，请人类回复 /验收 <story_id> 完成验收。"
+        if outcome == "no_channel"
+        else "未绑定人类验收人；请先补 user_id，或由人类执行 /验收 <story_id>。"
+        if outcome == "no_confirmer"
+        else "等待验收授权卡决策；超时/失败时可由人类执行 /验收 <story_id>。"
+    )
     return json.dumps({
         "completed": True,
         "story_id": story_id,
@@ -637,10 +812,13 @@ async def complete_handler(
         "gate_mode": resolved.get("gate_mode"),
         "note": resolved.get("note") or _completion.RESOLVED_NOTE,
         "final_summary": final_summary or "(no summary provided)",
+        "awaiting_acceptance": True,
+        "approval": outcome or "unavailable",
         "message": (
-            "✅ 执行完成（resolved），等待完成确认 · "
-            "Execution complete (resolved), awaiting completion confirmation"
+            "✅ 执行完成（resolved），等待验收 · "
+            "Execution complete (resolved), awaiting acceptance"
         ),
+        "hint": hint,
     }, ensure_ascii=False)
 
 
