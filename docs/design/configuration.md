@@ -612,6 +612,33 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 
 验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）。
 
+### 7.7 工具输出的显示模式：`gateway.feishu.tool_display.mode`
+
+**一条配置项、两种取值**（`txt` / `cot`）。默认值只写在
+`src/shepherd/config_loader.py` 的 `DEFAULT_CONFIG` —— **代码合入时默认 `txt`**
+（保回归；真机 smoke 全绿后才**单独一次提交**改成 `cot`）。
+
+```yaml
+gateway:
+  feishu:
+    tool_display:
+      mode: txt          # txt（默认）| cot
+```
+
+- **`txt`** —— 私聊把工具行攒进一条可编辑的「工具组」消息；群聊受
+  `gateway.chat.group.show_tool_progress` 门禁（默认 `false`）。接线前的行为逐字不变。
+- **`cot`** —— 私聊 / 群大厅开一条飞书**原生「思考过程」气泡**
+  （`im/v1/message_cot`），工具事件写进去；群大厅**不受** `show_tool_progress` 限制。
+- **两种模式下心跳门禁都不变**（`show_tool_progress`：私聊发、群聊静默）；
+  `cot` 另有一条「有话题锚点 ⇒ 连心跳也不发」（零输出）。
+- **回滚 = 把值改回 `txt`**，不需要回退代码。
+- **灰度**：与其它配置项同一套层级 ⇒ 写进 `profiles/<id>/profile.yaml` 只对该本体生效。
+- 机制细节（事件、生命周期、隐私边界）见
+  `docs/design/ack-and-status.md` §2.13。
+
+验证：`pytest tests/test_feishu_cot.py -q`（开关两值 / `txt` 零回归 / `cot` 事件顺序 /
+话题零输出 / 创建失败回落 / 收尾三路 / 隐私裁剪）。
+
 ---
 
 ## 八、关键决策

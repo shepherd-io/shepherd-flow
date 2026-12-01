@@ -379,6 +379,70 @@ A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适�
 > （`write_file` 🖋️/✍️、`patch` 🩹/🔧、`search_files` 🔍/🔎、`web_search` 🌐/🔍）。
 > 靠肉眼核对必然漂移，脚本对齐才能一次改、处处一致。
 
+---
+
+### 2.13 工具输出的显示模式：`txt | cot`（原生「思考过程」）
+
+**判据：显示形态是**一个**开关的两种取值，不是一堆开关的组合。**
+
+配置项**只有一条**：`gateway.feishu.tool_display.mode = txt | cot`
+（默认值只写在 `config_loader.DEFAULT_CONFIG`）。**不新增群级开关**、
+**不新增 on/off 开关** —— `txt` 与 `cot` 就是两种显示模式，开关本身就是它。
+回滚 = 把值改回 `txt`（不需要回退代码）。
+
+#### 2.13.1 `txt`（旧形态，零回归）
+
+- 私聊：工具行攒进一条**可编辑的**工具组消息（§2.8.2）；
+- 群聊：沿用 `gateway.chat.group.show_tool_progress` 门禁（默认 `false`）；
+- 心跳：沿用现有门禁（私聊发、群聊静默）；
+- 审批 `force` 行：照旧。
+
+#### 2.13.2 `cot`（原生思考过程）
+
+- 私聊 / 群大厅：开**一条**飞书原生「思考过程」气泡（`im/v1/message_cot`，
+  AG-UI 事件流），工具事件写进去；**不出文本工具组**（审批 `force` 行除外）；
+- 群大厅**不受** `show_tool_progress` 限制（这是 `cot` 的既定语义）；
+- **有话题锚点**（`card_topic.current()` 或 `group_topic.current_anchor()` 非空）
+  ⇒ **零输出**：不建 CoT、不发文本工具组、不发心跳；
+  审批 `force` 行是**另一条**通道（§2.13.5），仍照旧发；
+- CoT 创建失败：私聊回落 `txt` 工具组；**群聊静默**（日志带平台原因）；
+- 心跳：**仍按** `show_tool_progress` 门禁（群聊静默、私聊保留），不由 `cot` 放开。
+
+#### 2.13.3 CoT 生命周期
+
+1. 回合内**第一次** `tool_called` → 懒创建（无工具回合不建）；
+2. 创建 body：`{receive_id, cot_hidden:false, enable_badge:false, update_feed_rank:false}`，
+   `receive_id_type=chat_id`；
+3. 写 `RUN_STARTED`，然后按工具事件写；
+4. 工具开始 → `TOOL_CALL_START`；工具结束 → `TOOL_CALL_END` ＋ `TOOL_CALL_RESULT`；
+5. 最终回复**投递完成**（`on_delivered(kind=response)`）→ `RUN_FINISHED` →
+   `POST /im/v1/message_cot/complete/{cot_id}?message_id=…&reason=done`；
+6. 异常 → `RUN_ERROR` → complete（`reason=error`）；
+7. 空闲兜底：无在途工具且 15 分钟无事件 → `RUN_FINISHED` ＋ complete；
+8. 孤儿：`cot_id/message_id/chat_id` 落运行时文件（`data/feishu-cot-open.json`），
+   重启后补 `RUN_ERROR` ＋ complete（失败保留条目，下次再试；超 7 天放弃）。
+
+#### 2.13.4 事件内容（隐私边界）
+
+| 事件 | content |
+|---|---|
+| `RUN_STARTED` | `{threadId: chat_id, runId: "turn-…"}` |
+| `TOOL_CALL_START` | `{toolCallId, icon:"default", title:<状态层 _tool_label>, toolCallName}` |
+| `TOOL_CALL_END` | `{toolCallId}` |
+| `TOOL_CALL_RESULT` | `{messageId:"result-…", toolCallId, role:"tool", content:{type:"code", code:<预览>}, error?}` |
+| `RUN_FINISHED` / `RUN_ERROR` | `{threadId, runId}` / `＋ message` |
+
+- **不发** `TOOL_CALL_ARGS`（原始参数不外泄）、**不发** `REASONING_*`；
+- 结果预览：去 ANSI、截断 1500 字符、敏感键（password/secret/token/api_key/
+  authorization/bearer/cookie）值掩码；**群聊不带结果预览**（不发 `TOOL_CALL_RESULT`）；
+- `content` 是 **JSON 字符串**；单事件 ≤2000 字节；`timestamp` 毫秒且**严格递增**；
+- 单批 ≤50 条；写入**串行**，合并窗口 300ms。
+
+#### 2.13.5 与审批工具的关系
+
+审批类（`APPROVAL_TOOLS`）走 `force=True`：**文本行照旧发**（「状态先于授权卡可见」
+不可失），**并同时**写 CoT（若已创建）。这条通道不受显示模式影响。
+
 ## 三、关键决策与理由
 
 | 决策 | 理由 |
@@ -397,6 +461,11 @@ A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适�
 | 工具行必须显示判别性参数（§2.8.3） | 完成行不发、结果预览已舍弃 ⇒ **调用行是人类唯一的判断依据**；两次不同的调用若产生同一行文字，人类就无从判断它在做什么 |
 | 过程面交给适配器（§2.10） | 适配器声明 `report_tool_progress` ⇒ 进度只进事件账本：不写消息表、不推 seq、A2A 对端收不到；没有该能力的平台旧行为逐字不变 |
 | 工具行按**回合**分流，报告器实例上不存可变状态（§2.11） | 报告器是进程级的、牧笛会话每回合不同；归属放 `contextvars` 才能让并发的两条通道各报各的（实例上存字段 = 并发即串号）。分流只换出口、不新增投递点 ⇒ 飞书回合逐字不变 |
+| 显示形态用**一个开关的两种取值**，而不是「开关 + 群级开关 + on/off」（§2.13） | 形态是互斥的：`txt` 与 `cot` 不可能同时生效。多一个开关就多一组非法组合与一条「两个真相」的路径；取值型开关的回滚也只是改一个字 |
+| `cot` 群大厅不受 `show_tool_progress` 限制（§2.13） | 那个门禁的语义是「**别把文本工具组刷进群**」；思考过程气泡天生折叠、且是用户主动展开才看 —— 它不制造群消息噪音，用零消息门禁去管它反而让这个模式在群里永远不可见 |
+| 有话题锚点 ⇒ `cot` 零输出（§2.13） | 气泡的落点由会话/来源消息决定，塞进别人的话题会串线；「宁可不显示，也不显示错地方」—— 与 §2.9「锚点为空就什么都不做」同一条纪律 |
+| CoT 创建失败只在**私聊**回落文本组（§2.13） | 回落是为了「过程仍可见」；群里过程本来就该静默，回落等于把本该没有的东西发进群（用降级换噪音） |
+| 事件里只有工具名与状态，**没有原始参数**（§2.13.4） | 参数里经常带凭据、私有路径、用户数据；「想一想过程」的用户价值来自**做了什么**，不来自 `cat ~/.ssh/id_rsa` 的原文 |
 
 ---
 
@@ -417,6 +486,14 @@ A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适�
   （`TurnOrigin` / `note_turn_origin` / `current_turn_origin`）＋ 工具行分流
   （`route_tool_lines_to`）**；接线点在牧笛入站块（`run_feishu._on_flute_message`
   置位、模块级 `route_tool_lines_to(reporter, …)`）
+- `src/shepherd/gateway/feishu_cot.py` — **原生思考过程（§2.13）**：显示模式开关
+  （`mode()`）、事件编码、队列/批写（300ms 合并、单批 ≤50、串行写）、
+  结果预览裁剪、`tool_start` / `tool_end` / `finish_turn`、空闲兜底、孤儿补收尾
+- `src/shepherd/gateway/feishu_adapter.py` — `cot_create` / `cot_write` /
+  `cot_complete`（异步 ＋ 同步包装；失败只留 `last_cot_error`，不抛）
+- `src/shepherd/gateway/run_feishu.py` — 显示模式灰度口径注入（`reporter.agent`）、
+  投递事实观察者（`_on_delivered`：封组 ＋ 收尾）、超时/异常收尾、
+  心跳抑制（`suppress_heartbeat`，在**调用线程**判锚点）、启动孤儿补收尾
 
 ---
 
@@ -443,6 +520,10 @@ python3 -m pytest tests/test_flute_tool_progress.py -q
 # 牧笛报告器（§2.11）：一行一事件 / 完成行分层 / 不猜会话 / A2A 零上报 /
 #   并发不串台 / 失败静默且有界 / 飞书分流回归与摘除 / 接线源码守门
 python3 -m pytest tests/test_flute_status_reporter.py -q
+
+# 原生思考过程（§2.13）：开关两值 / txt 零回归 / cot 事件顺序 / 群大厅 /
+#   话题零输出 / 创建失败回落 / 收尾三路 + 孤儿 / 隐私裁剪 / 适配器假 HTTP
+python3 -m pytest tests/test_feishu_cot.py -q
 ```
 
 ---
@@ -457,3 +538,10 @@ python3 -m pytest tests/test_flute_status_reporter.py -q
 - **编辑的时效与频控由平台决定**：若平台限制编辑窗口或限流，需按 §2.8.2 ④ 降级为逐条发；
   实现前须实测该平台的编辑接口（含**编辑后消息位置是否变化**——若跳到末尾，
   §2.8.2 ③ 的分组时间线语义会受影响）
+- **`message_cot` 不是公开文档化的接口**（§2.13）：飞书官方文档索引里没有它，
+  SDK 只发事件模型（`MessageCot`）不发请求构造器 ⇒ 本仓按裸 HTTP 实现，
+  字段名与限制来自参考实现与实测。**升级飞书 API 时这条路径需要重新 smoke**；
+  单事件 content 的实测上限在不同参考实现里是 2000–4096 字节不等 ——
+  本仓取**更严的 2000**，超限按「缩预览」处理（不整条丢事件）
+- **`reason` 取值只用到 `done` / `error`**：平台可能还接受其它收尾原因，
+  但未文档化 ⇒ 不猜（多了只会让排错更难）

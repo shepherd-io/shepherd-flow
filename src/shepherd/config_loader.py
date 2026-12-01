@@ -347,6 +347,25 @@ DEFAULT_CONFIG: dict = {
         # 环境变量 SHEPHERD_ISSUE_URL_TEMPLATE 优先（便于单实例覆盖）。
         # 消费方：gateway/issue_display.py
         "issue_url_template": "",
+        # ── 工具输出的显示模式 · Tool-output display mode ──
+        # 用户裁定（2026-12-01 · 设计 `ack-and-status.md` §2.13）：工具输出的
+        # **两种显示形态**，开关本身就是它 —— **不新增群级开关、不新增 on/off**。
+        #   txt（默认）：私聊把工具行攒进一条可编辑的「工具组」消息（现状逐字不变）；
+        #               群聊受 ``gateway.chat.group.show_tool_progress`` 门禁。
+        #   cot        ：私聊 / 群大厅开**一条飞书原生「思考过程」气泡**
+        #               （``im/v1/message_cot``），工具事件写进去，不出文本组；
+        #               群大厅**不受** show_tool_progress 限制（既定语义）。
+        # 两种模式下**心跳**都沿用 ``show_tool_progress`` 门禁（cot 不放开它）。
+        # 回滚 = 把本项改回 ``txt``（不需要回退代码）。
+        # ⚠️ 默认值先保持 ``txt``（保回归）；真机 smoke 全绿后才单独一次提交改为
+        #    ``cot`` —— 默认切换**不许**和功能实现混在一起。
+        # 消费方：``gateway/feishu_cot.py::mode()``（现读，不缓存）／
+        #         ``gateway/status.py``（FeishuStatusReporter 按模式分流）
+        "feishu": {
+            "tool_display": {
+                "mode": "txt",
+            },
+        },
         # ── 跨会话风暴熔断 · Cross-conversation storm fuse ──
         # 🔴 判据**不按**「单会话回合数」：每轮都开新 conv ⇒ 那个计数器每轮复位
         #    ⇒ 永远达不到上限（用户实测判定：那条防线在拦一个不会累积的量）。

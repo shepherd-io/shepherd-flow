@@ -141,10 +141,12 @@ class _Recorder:
         self.called: list[str] = []
         self.done: list[str] = []
 
-    def tool_called(self, tool_name, args=None, *, force=False):
+    def tool_called(self, tool_name, args=None, *, force=False, call_id=""):
         self.called.append(tool_name)
 
-    def tool_done(self, tool_name, args=None, *, elapsed_ms=0, result="", force=False):
+    def tool_done(
+        self, tool_name, args=None, *, elapsed_ms=0, result="", force=False, call_id=""
+    ):
         self.done.append(tool_name)
 
 

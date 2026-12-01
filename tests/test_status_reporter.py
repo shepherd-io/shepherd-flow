@@ -2191,9 +2191,16 @@ class TestGatewayToolGroupWiring:
         ), "导入缺失 ⇒ 接线无从成立"
 
     def test_both_delivery_engines_report_delivery(self):
-        """两个投递引擎（网关出口 / 工具出口）**都**要接上「已投出」回传."""
+        """两个投递引擎（网关出口 / 工具出口）**都**要接上「已投出」回传.
+
+        接线形状（2026-12-01 起）：两个引擎接的是**同一个观察者** ``_on_delivered``
+        —— 它先封组（原行为逐字保留），再按 ``kind`` 收尾思考过程（``cot`` 模式）。
+        断言的是契约两半：①两个引擎都接上；②回传**仍然**封组 —— 不钉字面量
+        （钉字面量的老写法会逼着「加一个接收者」变成一次红灯）。
+        """
         src = self._rf_src()
-        assert src.count("on_delivered=notify_tool_group_break") >= 2
+        assert src.count("on_delivered=_on_delivered") >= 2
+        assert "notify_tool_group_break(kind, target)" in src
 
 
 class TestToolGroupFlushPolicy:

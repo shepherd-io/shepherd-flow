@@ -397,6 +397,36 @@ DM 与升级前的群聊会话照旧命中）；话题绑定**另起一张表** 
   `[handoff] landing id=… chat=… source=allowed_users|home_channel 回落|无出口 session_key=…`
   —— 一眼看出这次是靠**白名单**还是靠**回落**落的。
 
+### 8.3 工具进度的两种显示形态：`txt | cot`
+
+**一条配置项 `gateway.feishu.tool_display.mode`（`txt` / `cot`），默认 `txt`。**
+它不是「开关 + 形态」两个旋钮 —— 形态互斥，开关本身就是这条取值。
+
+- **`txt`**（默认，旧形态逐字不变）：私聊把工具行攒进一条**可编辑**的工具组消息；
+  群聊受 `chat.group.show_tool_progress` 门禁（默认静默）。
+- **`cot`**：私聊与群大厅都开**一条飞书原生「思考过程」气泡**
+  （`im/v1/message_cot` + AG-UI 事件流），事件按工具配对写入；
+  **不出文本工具组**（审批 `force` 行除外 —— 状态先于授权卡可见是一条独立通道）。
+  - 群大厅**不受** `show_tool_progress` 限制：该门禁的语义是「别把文本工具组刷进群」，
+    气泡是折叠的、主动展开才看，不制造群消息噪音。
+- **心跳门禁两模式一致**（`show_tool_progress`：私聊发、群聊静默）；
+  `cot` 另有「**有话题锚点 ⇒ 零输出**」（不建气泡、不发工具组、不发心跳）——
+  锚点为空/不该显示时宁可不显示，也不显示错地方。
+- **失败只降级**：创建失败 ⇒ 私聊回落文本工具组、群聊静默（日志带平台 `code/msg`）；
+  追加/收尾失败 ⇒ 只记日志。**任何 CoT 故障都不影响工具执行与最终回复**。
+- **收尾靠投递事实**：`on_delivered(kind=response)` 才 `RUN_FINISHED` + `complete` ——
+  语义是「用户已经看得见答案」；另有异常收尾（`RUN_ERROR`）、空闲兜底（15 分钟无事件
+  且无在途工具）、重启后孤儿补收尾（运行时文件 `data/feishu-cot-open.json`）。
+- **平台细节不外溢**：`message_cot` 的路径与字段只出现在
+  `gateway/feishu_cot.py` / `gateway/feishu_adapter.py`；状态层只知道
+  「工具开始 / 工具结束 / 收尾」三件事。
+- **回滚** = 配置改回 `txt`（不必回退代码）。
+
+细节与隐私边界见 `docs/design/ack-and-status.md` §2.13；
+配置项语义见 `docs/design/configuration.md` §7.7。
+
+**验证**：`pytest tests/test_feishu_cot.py -q`。
+
 ---
 
 ## 九、代码位置

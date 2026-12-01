@@ -111,6 +111,18 @@ def _edit_error_text(status: Any, data: dict) -> str:
         return f"code={data.get('code')} msg={data.get('msg', '')}"
     return f"HTTP {status}"
 
+
+def _cot_error_text(data: Any) -> str:
+    """思考过程接口的失败原因（保留平台 code/msg）· CoT failure reason.
+
+    与 :func:`_edit_error_text` 同一纪律：**保留响应体原文** ——
+    「code=10001 content too long」这类信息是唯一能定位的线索，
+    吞掉它就只能靠猜。
+    """
+    if isinstance(data, dict) and data.get("code") not in (None, 0):
+        return f"code={data.get('code')} msg={data.get('msg', '')}"
+    return f"unexpected response: {data!r}"[:200]
+
 # Feishu token cache (module-level, refreshed on expiry)
 _token_cache: dict = {"token": "", "expires_at": 0.0}
 
@@ -663,6 +675,9 @@ class FeishuAdapter(PlatformAdapter):
         #: 最近一次编辑失败的原因（``""`` = 上次成功 / 尚未编辑过）—— 状态层「留痕 +
         #: 归因」据此写日志（平台错误码在**适配器**里翻成人话，上层不需要懂飞书）。
         self.last_edit_error: str = ""
+        #: 最近一次思考过程（CoT）调用失败的原因（同 ``last_edit_error`` 的纪律：
+        #: 平台错误码在这一层翻成人话，上层只留日志 / 决定回落，不需要懂飞书）。
+        self.last_cot_error: str = ""
 
     # ── ingress ───────────────────────────────────────
 
@@ -1462,3 +1477,173 @@ class FeishuAdapter(PlatformAdapter):
 
     def platform_name(self) -> str:
         return "feishu"
+
+    # ── 原生思考过程 · Native CoT（``im/v1/message_cot``）──────────────
+    #
+    # 生命周期（设计 `ack-and-status.md` §2.13）：
+    #   POST /im/v1/message_cot                     建气泡 → {cot_id, message_id}
+    #   PUT  /im/v1/message_cot                     追加事件（单批 ≤50，增量）
+    #   POST /im/v1/message_cot/complete/{cot_id}   收尾（客户端不再 Working）
+    #
+    # 🔴 三个接口**都不是**消息发送：不发 ``msg_type``、不产生聊天消息正文。
+    #    它们是「这条回复的思考过程」这一独立面 ⇒ 生命周期与编排全在
+    #    :mod:`shepherd.gateway.feishu_cot`，本层只做 HTTP + 错误归因。
+    # 🔴 **不抛异常**：失败返回 ``False`` / ``None``，原因留在 ``last_cot_error``
+    #    —— 调用方（状态层）据此回落，绝不让 CoT 失败影响工具执行与最终回复。
+
+    async def cot_create(
+        self, chat_id: str, *, origin_message_id: str = ""
+    ) -> Optional[dict]:
+        """建一条思考过程气泡 · Create a CoT message.
+
+        Args:
+            chat_id: 目标会话（``receive_id_type`` **只能是** ``chat_id``）。
+            origin_message_id: 可选，气泡挂在某条消息的话题下（留空 = 会话主线）。
+
+        Returns:
+            ``{"cot_id": …, "message_id": …}``；失败 ⇒ ``None``（原因见
+            :attr:`last_cot_error`）。
+        """
+        if not chat_id:
+            self.last_cot_error = "empty chat_id"
+            return None
+        try:
+            token = await _fetch_tenant_token(self.app_id, self.app_secret)
+        except Exception as exc:  # noqa: BLE001 - 认证失败 ⇒ 降级（不重试）
+            self.last_cot_error = f"auth failed: {exc}"
+            return None
+        body: dict[str, Any] = {
+            "receive_id": chat_id,
+            "cot_hidden": False,
+            "enable_badge": False,
+            "update_feed_rank": False,
+        }
+        if origin_message_id:
+            body["origin_message_id"] = origin_message_id
+        url = f"{self.base_url}/im/v1/message_cot"
+        params = {"receive_id_type": "chat_id"}
+        headers = self._json_headers(token)
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                resp = await client.post(url, params=params, json=body, headers=headers)
+                data = resp.json()
+        except Exception as exc:  # noqa: BLE001 - 网络 / 解析失败一律降级
+            self.last_cot_error = f"HTTP error: {exc}"
+            return None
+        if not isinstance(data, dict) or data.get("code") not in (0, None):
+            self.last_cot_error = _cot_error_text(data)
+            return None
+        payload = data.get("data") or {}
+        cot_id = str(payload.get("cot_id") or "")
+        message_id = str(payload.get("message_id") or "")
+        if not cot_id:
+            self.last_cot_error = f"create returned no cot_id: {payload!r}"
+            return None
+        self.last_cot_error = ""
+        return {"cot_id": cot_id, "message_id": message_id}
+
+    async def cot_write(
+        self, cot_id: str, message_id: str, events: list[dict]
+    ) -> bool:
+        """追加一批事件（增量；单批 ≤50，由调用方保证）· Append events."""
+        if not cot_id or not events:
+            self.last_cot_error = "empty cot_id or events"
+            return False
+        try:
+            token = await _fetch_tenant_token(self.app_id, self.app_secret)
+        except Exception as exc:  # noqa: BLE001
+            self.last_cot_error = f"auth failed: {exc}"
+            return False
+        body = {"cot_id": cot_id, "message_id": message_id, "events": list(events)}
+        headers = self._json_headers(token)
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                resp = await client.put(
+                    f"{self.base_url}/im/v1/message_cot", json=body, headers=headers
+                )
+                data = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            self.last_cot_error = f"HTTP error: {exc}"
+            return False
+        if isinstance(data, dict) and data.get("code") in (0, None):
+            self.last_cot_error = ""
+            return True
+        self.last_cot_error = _cot_error_text(data)
+        return False
+
+    async def cot_complete(
+        self, cot_id: str, message_id: str, *, reason: str = "done"
+    ) -> bool:
+        """收尾（客户端据此停止「Working」）· Complete the CoT message."""
+        if not cot_id:
+            self.last_cot_error = "empty cot_id"
+            return False
+        try:
+            token = await _fetch_tenant_token(self.app_id, self.app_secret)
+        except Exception as exc:  # noqa: BLE001
+            self.last_cot_error = f"auth failed: {exc}"
+            return False
+        url = f"{self.base_url}/im/v1/message_cot/complete/{cot_id}"
+        params = {"message_id": message_id, "reason": reason}
+        headers = self._json_headers(token)
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                resp = await client.post(url, params=params, headers=headers)
+                data = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            self.last_cot_error = f"HTTP error: {exc}"
+            return False
+        if isinstance(data, dict) and data.get("code") in (0, None):
+            self.last_cot_error = ""
+            return True
+        self.last_cot_error = _cot_error_text(data)
+        return False
+
+    # ── CoT 同步包装 · Sync wrappers（状态层在同步上下文里调用）──────────
+
+    def cot_create_sync(self, chat_id: str, *, origin_message_id: str = "") -> Optional[dict]:
+        """同步版 :meth:`cot_create`（任何上下文可调；失败 ⇒ ``None``）."""
+        return self._cot_sync(
+            lambda: self.cot_create(chat_id, origin_message_id=origin_message_id),
+            default=None,
+        )
+
+    def cot_write_sync(self, cot_id: str, message_id: str, events: list[dict]) -> bool:
+        """同步版 :meth:`cot_write`（失败 ⇒ ``False``）."""
+        return bool(self._cot_sync(
+            lambda: self.cot_write(cot_id, message_id, events), default=False
+        ))
+
+    def cot_complete_sync(
+        self, cot_id: str, message_id: str, *, reason: str = "done"
+    ) -> bool:
+        """同步版 :meth:`cot_complete`（失败 ⇒ ``False``）."""
+        return bool(self._cot_sync(
+            lambda: self.cot_complete(cot_id, message_id, reason=reason),
+            default=False,
+        ))
+
+    def _cot_sync(self, factory: Any, *, default: Any, timeout: float = 15.0) -> Any:
+        """在新线程里跑一个协程（与 ``send_message_sync`` 同一手法）· Run sync.
+
+        为什么另起线程 + ``asyncio.run``：状态层（工具回调）可能已在事件循环
+        线程 / 普通线程里，两种上下文都不能直接 ``run_until_complete``。
+        """
+        import concurrent.futures
+
+        def _run() -> Any:
+            return asyncio.run(factory())
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(_run).result(timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 - 超时 / 线程失败 ⇒ 降级
+            self.last_cot_error = f"cot sync call failed: {exc}"
+            return default
+
+    @staticmethod
+    def _json_headers(token: str) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        }

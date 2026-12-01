@@ -16,6 +16,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   unchanged. Refuses `..`, out-of-root absolute paths, symlinks, non-`.md` suffixes,
   directory targets, empty content and >2 MiB payloads; writes atomically
   (temp file + `os.replace`).
+- **Feishu tool-output display modes** (`gateway.feishu.tool_display.mode = txt | cot`,
+  default `txt`) — one switch, two mutually exclusive rendering modes for tool progress.
+  `txt` keeps the existing editable tool-group message in private chat and the
+  `chat.group.show_tool_progress` gate in groups, byte-for-byte unchanged.
+  `cot` renders the same activity into a single native Feishu "thinking process"
+  bubble (`im/v1/message_cot` + AG-UI event stream) in private chat **and** group
+  halls (not gated by `show_tool_progress`; heartbeats stay gated as before).
+  Failure only degrades (create failure ⇒ private chat falls back to the text tool
+  group, groups stay silent; append/complete failure ⇒ log only) and never affects
+  tool execution or the final reply. Topic-anchored turns emit nothing at all.
+  No tool arguments or reasoning are ever sent; result previews are ANSI-stripped,
+  truncated to 1500 chars, masked, and omitted entirely in group chats.
+  Bubbles are closed on response delivery, on error, after 15 minutes of idle time,
+  or by orphan recovery at startup. Rollback = set the key back to `txt`.
+  *(Default stays `txt` in this release; the switch to `cot` ships as its own
+  commit after on-device smoke.)*
 
 ## [0.1.0] - 2026-07-01
 

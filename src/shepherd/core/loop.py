@@ -1326,7 +1326,8 @@ async def agent_loop(
                             call_id=tc["id"],
                             on_start=(
                                 lambda: _reporter.tool_called(
-                                    tc_name, {}, force=tc_name in APPROVAL_TOOLS
+                                    tc_name, {}, force=tc_name in APPROVAL_TOOLS,
+                                    call_id=tc["id"],
                                 )
                             ) if _report_tool else None,
                         )
@@ -1336,7 +1337,7 @@ async def agent_loop(
                         #    （与「收窄」同一条纪律：过程事实不替模型遮掩，也不虚报）。
                         if _report_tool and not _hooked.blocked:
                             tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
-                            _reporter.tool_done(tc_name, {}, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
+                            _reporter.tool_done(tc_name, {}, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS, call_id=tc["id"])
                 else:
                     empty_input_strikes[tc_name] = 0  # 成功则重置
                     # 未注册（被白名单收窄 / 模型幻觉）= 没有可执行体 ⇒ 不计数、不播报
@@ -1350,7 +1351,8 @@ async def agent_loop(
                         call_id=tc["id"],
                         on_start=(
                             lambda: _reporter.tool_called(
-                                tc_name, tc_input, force=tc_name in APPROVAL_TOOLS
+                                tc_name, tc_input, force=tc_name in APPROVAL_TOOLS,
+                                call_id=tc["id"],
                             )
                         ) if _report_tool else None,
                     )
@@ -1358,7 +1360,7 @@ async def agent_loop(
                     tool_elapsed = _hooked.elapsed_ms
                     if _report_tool and not _hooked.blocked:
                         tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
-                        _reporter.tool_done(tc_name, tc_input, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS)
+                        _reporter.tool_done(tc_name, tc_input, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS, call_id=tc["id"])
                 # 结果回传守卫：结果变了 ⇒ 拿到了新信息，累计计数清零；
                 # 连续第 3/5 次则把提醒**追加**在结果之后（不替换真实输出）。
                 _tool_loop_guard.note_result(tc_name, tc_input, tool_output)

@@ -115,6 +115,7 @@ from shepherd.gateway.status import clear_turn_origin, note_turn_origin, route_t
 from shepherd.gateway.commands import render_help as _render_help
 from shepherd.gateway.status import set_framework_event_sink
 from shepherd.gateway.status import notify_tool_group_break, set_tool_group_break_sink
+from shepherd.gateway import feishu_cot
 from shepherd.memory_backend import ImprintBackend
 from shepherd.context.builder import ContextBuilder
 from shepherd.gateway.tool_use_enforcer import ToolUseEnforcer
@@ -1047,6 +1048,9 @@ print(
     flush=True,
 )
 reporter = StatusReporter.create(platform="feishu", locale="zh", adapter=adapter)
+# 显示模式的灰度口径 = **本 profile**（``gateway.feishu.tool_display.mode`` 支持
+# 按本体覆盖）⇒ 把本体名交给报告器，由它去读开关（现读不缓存，改配置不用重启）。
+reporter.agent = PROFILE
 # story_delete 返回消息语言与 reporter 对齐 · align story_delete locale with reporter
 set_locale(reporter.locales.lang)
 # story_archive 返回消息语言与 reporter 对齐 · align story_archive locale with reporter
@@ -1109,6 +1113,16 @@ def _tracked_emit(level, message, **kwargs):
     _last_activity = time.time()
     return _orig_emit(level, message, **kwargs)
 reporter.emit = _tracked_emit
+
+# 工具活动时间戳 · Tool-activity stamp（心跳抑制用的另一半）
+# ``cot`` 模式下工具行**不再走 emit**（写进原生思考过程气泡）⇒ 只靠 emit 刷新会
+# 把「正在跑长工具」误判成「没活动」，3 分钟后补发一条心跳（过程噪音）。
+_orig_tool_called = reporter.tool_called
+def _tracked_tool_called(tool_name, args=None, *, force=False, call_id=""):
+    global _last_activity
+    _last_activity = time.time()
+    return _orig_tool_called(tool_name, args, force=force, call_id=call_id)
+reporter.tool_called = _tracked_tool_called
 
 gateway = create_gateway(
     adapter=adapter,
@@ -1280,19 +1294,53 @@ def _deliver_proc_notification(kind: str, text: str, critical: bool) -> None:
 
 
 _set_proc_notify_sink(_deliver_proc_notification)
+
+
+def _on_delivered(kind: str, target: str) -> None:
+    """出站事实回传：封组 ＋ 最终回复 ⇒ 收尾思考过程 · Delivery observer.
+
+    两个接收者，顺序不可换：
+
+    1. **工具组封组**（既有）—— 聊天里出现一条独立消息 = 那个工具组该分段了；
+    2. **思考过程收尾**（``cot`` 模式）—— 最终回复已投出 ⇒ ``RUN_FINISHED``
+       ＋ ``complete``（客户端据此停止「Working」）。``txt`` 模式下没有会话
+       ⇒ 纯 no-op（``finish_turn`` 查不到就返回）。
+
+    为什么是**投递事实**而不是「循环结束」：语义是「用户已经看得见答复」，
+    与封组同一口径（``delivery._notify_delivered`` 只在**投递完成后**回调）。
+    """
+    notify_tool_group_break(kind, target)
+    if kind == KIND_RESPONSE:
+        feishu_cot.finish_turn(target, reason="done")
+
+
 _DELIVERY_ENGINE.configure(
     agent=PROFILE,
     translator=reporter.locales.t,
-    on_delivered=notify_tool_group_break,
+    on_delivered=_on_delivered,
 )
 try:
     gateway.delivery.configure(
         agent=PROFILE,
         translator=reporter.locales.t,
-        on_delivered=notify_tool_group_break,
+        on_delivered=_on_delivered,
     )
 except Exception as exc:  # noqa: BLE001 - 接线失败 ⇒ 卡片层回落（接续不受影响）
     print(f"[delivery] ⚠️ 投递层卡片接线失败（回落接线前形态）: {exc}", flush=True)
+
+# ── 思考过程：孤儿补收尾 · Orphaned CoT recovery ────────────────────────────
+# 上次进程死在回合中间 ⇒ 气泡会永远停在「Working」。启动时把运行时文件里记着的
+# cot_id 逐个补 ``RUN_ERROR`` ＋ ``complete``（best effort，失败只留日志）。
+# 🔴 绝不让它挡启动：``recover_orphans`` 自己吞掉所有异常，这里再兜一层。
+try:
+    _cot_recovered = feishu_cot.recover_orphans(adapter)
+    print(
+        f"[feishu-cot] 显示模式={feishu_cot.mode(PROFILE)}"
+        f"（{feishu_cot.CONFIG_PATH}）· 孤儿补收尾={_cot_recovered}",
+        flush=True,
+    )
+except Exception as exc:  # noqa: BLE001 - 补收尾是保险，失败不影响启动
+    print(f"[feishu-cot] ⚠️ 孤儿补收尾异常（已忽略）: {exc}", flush=True)
 
 # ── 工具调用摘要 · 渲染器接线（P2.7 · 设计 §八 补正）────────────────────────
 # 「一行怎么措辞」的真源在报告器（``tool.label.*`` / 参数预览 / 图标全在那边）
@@ -2716,6 +2764,21 @@ def _run_async(
     """
     start_time = time.time()
     done = threading.Event()
+
+    # 🔇 ``cot`` + 话题锚点 ⇒ 心跳也静默（设计「有话题锚点零输出」第 3 条）。
+    #    判据必须在**调用线程**算：锚点是 ContextVar，心跳线程里读不到
+    #    （它是新建线程，没有本回合的上下文快照）。``txt`` 模式恒 False
+    #    ⇒ 心跳门禁逐字不变（群聊静默、私聊保留）。
+    if (
+        heartbeat_chat_id
+        and heartbeat_adapter
+        and feishu_cot.suppress_heartbeat(heartbeat_chat_id, agent=PROFILE)
+    ):
+        print(
+            f"[feishu-cot] 🔇 有话题锚点 ⇒ 本轮不发心跳（chat={heartbeat_chat_id}）",
+            flush=True,
+        )
+        heartbeat_chat_id = None
 
     # 🔴 会话上下文交接 · Hand the calling thread's context to the worker thread
     #    （Flute-10 · F1）：``contextvars`` **不会**自动跨
@@ -4768,6 +4831,12 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                     _deliver_out(chat_id, _t_text, kind=KIND_FRAMEWORK_EVENT)
         except Exception:
             pass
+        # 思考过程收尾（cot）：本回合异常结束 ⇒ RUN_ERROR + complete。
+        # 若上面已按「成果」投递了 response，`on_delivered` 已经正常收尾 ⇒ 这里是
+        # no-op（会话已摘除），不会出现「先 FINISHED 再 ERROR」。
+        feishu_cot.finish_turn(
+            chat_id, reason="error", message=f"超时结束（{_t_reason}）"
+        )
         # 补 complete(failure)：清理可能悬挂的 Typing reaction。
         # 守卫：仅当 Typing 仍挂起（process 的 finally 未执行/未走完）才调用——
         # _run_async 超时后后台协程仍会跑到 finally 并 complete(success)，
@@ -4785,6 +4854,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         # 异常：不标记 seen + 从 in_flight 移除 → 飞书重投后重试
         print(f"Gateway error: {e}")
         _in_flight_message_ids.discard(_dedup_key)
+        # 思考过程收尾（cot）：异常 ⇒ RUN_ERROR（否则客户端一直停在 Working）
+        feishu_cot.finish_turn(chat_id, reason="error", message=str(e)[:200])
         import traceback
         traceback.print_exc()
 

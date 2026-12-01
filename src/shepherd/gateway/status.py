@@ -27,7 +27,7 @@ from typing import Any, Callable, Optional
 
 from ..locales import LocaleManager
 from ..message_form import CONTENT_MARKDOWN
-from . import card_topic, chat_policy, group_topic
+from . import card_topic, chat_policy, feishu_cot, group_topic
 from .adapter_base import edit_limit_per_message, has_edit_capability
 from .delivery import MAX_MSG_LEN
 
@@ -552,6 +552,10 @@ class StatusReporter(ABC):
     Factory: ``StatusReporter.create(platform="cli", locale="zh")``
     """
 
+    #: 开关灰度口径（Profile 名；空 = 实例层）。网关构造后注入本体名 ——
+    #: 只有「按模式分流」的报告器（飞书）真的读它，放基类是为了让注入点有类型。
+    agent: str = ""
+
     def __init__(self, locale: str = "en"):
         self.locales = LocaleManager(locale)
 
@@ -862,7 +866,15 @@ class StatusReporter(ABC):
             return label
         return self.locales.t("tool.called", label=label, arg=arg)
 
-    def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False) -> None:
+    def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False, call_id: str = "") -> None:
+        """工具开始上报 · Report "a tool started".
+
+        Args:
+            call_id: 工具调用 id（核心循环的 ``tc["id"]``）—— **可选、默认空串**。
+                原生 CoT 模式用它把 ``TOOL_CALL_START`` / ``TOOL_CALL_END`` /
+                ``TOOL_CALL_RESULT`` 配成同一次调用；空串 ⇒ 消费方自己兜底
+                （旧调用零影响，逐字同款）。
+        """
         # 审批工具（force=True）：⏳ 前缀 + 无图标 label_plain（⏳ 替代工具图标）
         # Approval tools: hourglass + plain label; normal tools: label only, no hourglass
         if force:
@@ -874,7 +886,8 @@ class StatusReporter(ABC):
             arg = self._arg_preview(tool_name, args)
             self.emit("tool", self.locales.t("tool.called", label=label, arg=arg), force=False)
 
-    def tool_done(self, tool_name: str, args: dict | None = None, *, elapsed_ms: float = 0, result: str = "", force: bool = False) -> None:
+    def tool_done(self, tool_name: str, args: dict | None = None, *, elapsed_ms: float = 0, result: str = "", force: bool = False, call_id: str = "") -> None:
+        """工具完成上报 · Report "a tool finished"（``call_id`` 语义见 ``tool_called``）."""
         # 审批工具（force=True）：无图标 label_plain + done 模板（✅ 替代工具图标）
         # Approval tools: plain label + done template; normal tools keep current behavior
         label = self._tool_label(tool_name, args, plain=force)
@@ -1435,6 +1448,9 @@ class FeishuStatusReporter(StatusReporter):
         self.break_tool_group("chat_context")
         _CURRENT_CHAT.set((chat_id or "").strip())
         self.chat_id = chat_id
+        # 新一轮 ⇒ 上一轮「CoT 建不起来」的判定作废（新回合值得再试一次：
+        # 上次可能是网络抖动）。不清的话，一次失败会让这条会话**永久**回落 txt。
+        self._cot_failed().clear()
 
     # ── 工具组：一条消息、内容演进 · Tool group（设计 §2.8.2 ②③④）──────────
 
@@ -1703,18 +1719,103 @@ class FeishuStatusReporter(StatusReporter):
 
     # ── 消息分层：持久化工具 ⇒ 框架事件（不走灰字进度）· Tier routing ──
 
-    def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False) -> None:
+    def _display_mode(self) -> str:
+        """生效的显示模式（``txt`` / ``cot``，现读不缓存）· Tool-display mode."""
+        return feishu_cot.mode(self._mode_agent())
+
+    def _mode_agent(self) -> str:
+        """配置灰度用的 profile（网关构造后注入；未注入 = 实例层）."""
+        return str(getattr(self, "agent", "") or "")
+
+    def _in_group(self) -> bool:
+        """本轮是不是群聊（判据在 ``group_topic`` 的登记表，不猜 chat_id 前缀）."""
+        chat = self._current_chat_id()
+        return bool(chat) and group_topic.is_group_chat(chat)
+
+    def _cot_failed(self) -> set[str]:
+        """本回合「CoT 用不了」的会话集合（创建失败 ⇒ 本回合不再重试）.
+
+        按 ``chat`` 记而不是按开关记：一次失败后不断重试，只会让**每个**工具
+        都等一次注定失败的 HTTP —— 首调用已经付过代价，余下的直接回落。
+        """
+        chats = getattr(self, "_cot_failed_chats", None)
+        if chats is None:
+            chats = set()
+            self._cot_failed_chats = chats
+        return chats
+
+    def _cot_write_start(self, tool_name: str, args: dict | None, call_id: str) -> bool:
+        """把工具开始写进思考过程（回合内第一次才建气泡）· Feed TOOL_CALL_START.
+
+        Returns:
+            ``True`` = 已写进 CoT；``False`` = 本会话的 CoT 用不了
+            （创建失败 / 适配器不支持）⇒ 调用方按会话类型回落。
+        """
+        chat = self._current_chat_id()
+        if not chat or chat in self._cot_failed():
+            return False
+        ok = feishu_cot.tool_start(
+            self.adapter,
+            chat,
+            call_id=call_id,
+            tool_name=tool_name,
+            title=self._tool_label(tool_name, args),
+            agent=self._mode_agent(),
+            anchor=self._topic_anchor(),
+        )
+        if not ok:
+            self._cot_failed().add(chat)
+        return ok
+
+    def _cot_write_done(self, tool_name: str, result: str, call_id: str) -> None:
+        """把工具结束写进思考过程（群聊不带结果预览）· Feed end events."""
+        chat = self._current_chat_id()
+        if not chat or chat in self._cot_failed():
+            return
+        feishu_cot.tool_end(
+            self.adapter,
+            chat,
+            call_id=call_id,
+            tool_name=tool_name,
+            result=result,
+            is_group=self._in_group(),
+            agent=self._mode_agent(),
+        )
+
+    def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False, call_id: str = "") -> None:
         """工具进度 —— **持久化工具不发灰字**（事件在完成时一次性发出）.
 
         例外：审批类持久化工具（``story_delete`` / ``story_archive`` ∈
         :data:`APPROVAL_TOOLS`）保留 ``⏳`` 进度行 —— 审批可见性要求
         「状态先于审批卡可见」（绕过节流窗口）。
+
+        显示模式分流（设计 ``ack-and-status.md`` §2.13）:
+
+        - ``txt``（默认）⇒ 下面的两条规则**逐字不动**。
+        - ``cot`` ⇒ 写进原生思考过程气泡，**不出文本工具组**；审批 ``force``
+          行照旧发文本；有话题锚点 ⇒ 文本组零输出（CoT 也不建）；
+          CoT 创建失败 ⇒ 回落 ``txt`` 路径（私聊文本组、群聊按门禁静默）。
         """
+        if self._display_mode() == feishu_cot.MODE_COT:
+            if self._topic_anchor():
+                # 有话题锚点 ⇒ 文本组零输出（§2.13「有话题锚点不输出」）。
+                # ⚠️ 审批 ``force`` 行是**另一条**通道（§2.13 第 5 条「照旧」），
+                #    它不属于「文本工具组」，仍要发 —— 授权卡可见性不可失。
+                if force:
+                    super().tool_called(tool_name, args, force=True)
+                return
+            wrote = self._cot_write_start(tool_name, args, call_id)
+            if force:
+                super().tool_called(tool_name, args, force=True)
+                return
+            if wrote:
+                return
+            # 创建失败 ⇒ 落到下面 txt 路径（群聊仍受 show_tool_progress 门禁）
         if tool_name in FRAMEWORK_EVENT_TOOLS and tool_name not in approval_tools():
             return
         super().tool_called(tool_name, args, force=force)
 
-    def tool_done(self, tool_name: str, args: dict | None = None, *, elapsed_ms: float = 0, result: str = "", force: bool = False) -> None:
+    def tool_done(self, tool_name: str, args: dict | None = None, *, elapsed_ms: float = 0, result: str = "", force: bool = False, call_id: str = "") -> None:
         """完成行分层路由 —— **代码顺序不可换**（换了会误杀框架工具）.
 
         ① **框架事件优先**：``FRAMEWORK_EVENT_TOOLS`` 且本次调用造成持久变更
@@ -1743,11 +1844,22 @@ class FeishuStatusReporter(StatusReporter):
         📌 与「工具组演进」的衔接（本卡合并进来的另一半）：飞书有编辑能力时，
         ``tool_called`` 那一行进**工具组**（一条消息、内容演进）；完成行依旧不发 ——
         组内也不会多一行（验收：连续 N 次工具调用 ⇒ 1 条消息、N 行）。
+
+        📌 ``cot`` 模式（设计 §2.13）：先写思考过程的结束事件（``TOOL_CALL_END``
+        ＋私聊的 ``TOOL_CALL_RESULT``），**再**走 ①③ —— ② 那条「非 force 的
+        完成行不发」只针对文本工具组（cot 下没有组，也没有那条行）。
         """
+        if self._display_mode() == feishu_cot.MODE_COT and not self._topic_anchor():
+            self._cot_write_done(tool_name, result, call_id)
         # ① 框架事件优先（非 force 也要发）· framework events first
         if tool_name in FRAMEWORK_EVENT_TOOLS and self.framework_tool_event(
             tool_name, args, result=result
         ):
+            return
+        if self._display_mode() == feishu_cot.MODE_COT:
+            # cot：没有文本工具组 ⇒ 只有审批 force 的完成行照旧（§2.13 第 5 条）
+            if force:
+                super().tool_done(tool_name, args, elapsed_ms=elapsed_ms, result=result, force=True)
             return
         # ② 非 force 的完成行不发（方案 B）· no completion line without force
         if not force:
@@ -1927,12 +2039,15 @@ class FluteStatusReporter(StatusReporter):
             state=str(kwargs.get("state") or "running"),
         )
 
-    def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False) -> None:
+    def tool_called(self, tool_name: str, args: dict | None = None, *, force: bool = False, call_id: str = "") -> None:
         """工具开始 —— 行**复用基类构造**（同一对渲染函数 ＋ 同一套文案）.
 
         与基类唯一的差别：把**工具真名**一并交给上报 —— 适配器的过程通道本来就
         优先用结构化工具名（「网关知道真名，别拿正则猜」），标签是中文、
         ledger 里的 ``tool`` 该是英文真名。
+
+        ``call_id`` 只做参数兼容（原生 CoT 是飞书侧能力；牧笛过程面一行一事件，
+        不需要把同一次调用的三件事配起来）。
         """
         if force:
             line = self.locales.t(
@@ -1956,6 +2071,7 @@ class FluteStatusReporter(StatusReporter):
         elapsed_ms: float = 0,
         result: str = "",
         force: bool = False,
+        call_id: str = "",
     ) -> None:
         """完成行分层 —— **非 ``force`` 不发**（与飞书方案 B 同一条纪律）.
 
@@ -2054,14 +2170,14 @@ def route_tool_lines_to(reporter: StatusReporter, side: Optional[StatusReporter]
         return base_emit(level, message, **kwargs)
 
     def _tool_called(
-        tool_name: str, args: dict | None = None, *, force: bool = False
+        tool_name: str, args: dict | None = None, *, force: bool = False, call_id: str = ""
     ) -> Any:
         # 🔴 在 **tool_called 这一层**截，而不是等 emit：只有这里拿得到**工具真名**。
         #    适配器的过程通道优先用结构化工具名（别让它从中文标签里正则猜）。
         if _owns() and _tools_visible():
-            side.tool_called(tool_name, args, force=force)
+            side.tool_called(tool_name, args, force=force, call_id=call_id)
             return None
-        return base_called(tool_name, args, force=force)
+        return base_called(tool_name, args, force=force, call_id=call_id)
 
     def _tool_done(
         tool_name: str,
@@ -2070,6 +2186,7 @@ def route_tool_lines_to(reporter: StatusReporter, side: Optional[StatusReporter]
         elapsed_ms: float = 0,
         result: str = "",
         force: bool = False,
+        call_id: str = "",
     ) -> Any:
         # 完成行同理**整条**交给 ``side``：非 ``force`` 静默（方案 B，同一次调用恒
         # 一行）；``force``（审批类）出 ✅ 行 —— 交给 ``side.tool_done`` 才拿得到
@@ -2080,11 +2197,13 @@ def route_tool_lines_to(reporter: StatusReporter, side: Optional[StatusReporter]
         # 不截它只是在替一个必然失败的发送做组装。
         if _owns() and _tools_visible():
             side.tool_done(
-                tool_name, args, elapsed_ms=elapsed_ms, result=result, force=force
+                tool_name, args, elapsed_ms=elapsed_ms, result=result, force=force,
+                call_id=call_id,
             )
             return None
         return base_done(
-            tool_name, args, elapsed_ms=elapsed_ms, result=result, force=force
+            tool_name, args, elapsed_ms=elapsed_ms, result=result, force=force,
+            call_id=call_id,
         )
 
     # 记住接线前的实现 ⇒ 重复接线 / 摘除都不会把包装层叠起来
