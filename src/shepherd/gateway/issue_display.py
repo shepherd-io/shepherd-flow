@@ -19,8 +19,9 @@
 （``story`` / ``bug``）。模板不是 http(s) URL 或缺少 ``{id}`` ⇒ 一律回落纯文本，
 **绝不生成半截链接**。
 
-只作用于 ``kind=framework_event`` 的最终出站文本（见 ``delivery.DeliveryEngine``）；
-Agent 回复、工具进度、审计留痕均不受影响。
+只作用于 ``kind=framework_event`` 的最终出站文本（见 ``delivery.DeliveryEngine``）
+以及生命周期 / 阶段推进卡片正文的 key（``story_card``）；Agent 回复、工具进度、
+审计留痕均不受影响。
 """
 
 from __future__ import annotations
@@ -71,6 +72,20 @@ def _render_url(template: str, issue_id: str, label: str) -> str:
     if not url.startswith(("http://", "https://")):
         return ""
     return url
+
+
+def issue_key(issue_id: str, *, agent: str = "", label: str = "需求") -> str:
+    """Issue 标识（可带详情页链接）· Issue key, optionally linked.
+
+    用于卡片正文的「key + 名称」横向行：未配置 ``gateway.issue_url_template``
+    ⇒ `` `story-xxx` ``；配置了合法模板 ⇒ ``[`story-xxx`](https://…)``。
+    """
+    value = (issue_id or "").strip()
+    if not value:
+        return ""
+    tmpl = _configured_template(agent)
+    url = _render_url(tmpl, value, label) if tmpl else ""
+    return f"[`{value}`]({url})" if url else f"`{value}`"
 
 
 def format_framework_event(

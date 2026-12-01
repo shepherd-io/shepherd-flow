@@ -40,6 +40,7 @@ from typing import Any
 
 from ..locales import LocaleManager
 from ..message_form import KIND_NOTICE, RichForm
+from .issue_display import issue_key
 
 # ── 事件名（**事实**取值，不是文案）· Event names ─────────────────────────
 #: 需求已创建
@@ -105,10 +106,11 @@ def _footer(t: Any, operator: str | None, now: Any, locale: str | None) -> str:
     )
 
 
-def _body(t: Any, title: str, story_id: str) -> str:
-    """卡片正文：名称 + 编号（Markdown 语义，渲染由平台决定）· Body copy."""
-    return t("story.card.body", title=(title or "").strip() or t("story.card.untitled"),
-             story_id=story_id)
+def _body(t: Any, title: str, story_id: str, *, agent: str = "") -> str:
+    """卡片正文：``key 名称`` **横向一行**（key 可带详情页链接）· Horizontal key + name."""
+    name = (title or "").strip() or t("story.card.untitled")
+    key = issue_key(story_id, agent=agent)
+    return f"{key} {name}" if key else name
 
 
 def archived_status_label(status_before: str, locale: str | None = None) -> str:
@@ -133,6 +135,7 @@ def created_form(
     operator: str | None = None,
     now: Any = None,
     locale: str | None = None,
+    agent: str = "",
 ) -> RichForm:
     """「需求已创建」（info ⇒ 蓝）· Created card intent.
 
@@ -160,7 +163,7 @@ def created_form(
     return RichForm(
         kind=KIND_NOTICE,
         title=t("story.card.created_title"),
-        body=_body(t, title, story_id),
+        body=_body(t, title, story_id, agent=agent),
         fields={
             t("story.card.field_flow"): flow_text,
             t("story.card.field_next"): next_text,
@@ -179,6 +182,7 @@ def archived_form(
     operator: str | None = None,
     now: Any = None,
     locale: str | None = None,
+    agent: str = "",
 ) -> RichForm:
     """「需求已归档」（ok ⇒ 绿）· Archived card intent.
 
@@ -190,7 +194,7 @@ def archived_form(
     return RichForm(
         kind=KIND_NOTICE,
         title=t("story.card.archived_title"),
-        body=_body(t, title, story_id),
+        body=_body(t, title, story_id, agent=agent),
         fields={
             t("story.card.field_status_before"): archived_status_label(status_before, locale),
             t("story.card.field_undo"): t("story.card.undo_archived", story_id=story_id),
@@ -209,6 +213,7 @@ def restored_form(
     operator: str | None = None,
     now: Any = None,
     locale: str | None = None,
+    agent: str = "",
 ) -> RichForm:
     """「需求已恢复」（warning ⇒ 橙）· Restored card intent.
 
@@ -220,12 +225,91 @@ def restored_form(
     return RichForm(
         kind=KIND_NOTICE,
         title=t("story.card.restored_title"),
-        body=_body(t, title, story_id),
+        body=_body(t, title, story_id, agent=agent),
         fields={
             t("story.card.field_status_after"): t(
                 "story.card.status_open" if reopen_to_open else "story.card.status_in_progress"
             ),
             t("story.card.field_next"): t("story.card.next_restored"),
+        },
+        status="warning",
+        footer=_footer(t, operator, now, locale),
+        fields_vertical=True,
+    )
+
+
+def phase_advanced_form(
+    *,
+    title: str,
+    story_id: str,
+    flow: str = "",
+    phase_num: int | str = 0,
+    phase_title: str = "",
+    next_phase: str = "",
+    all_done: bool = False,
+    operator: str | None = None,
+    now: Any = None,
+    locale: str | None = None,
+    agent: str = "",
+) -> RichForm:
+    """「阶段已推进 / 阶段全部完成」（info 蓝 / ok 绿）· Phase advanced card.
+
+    卡片是**关键事件**的载体（用户裁定 2026-12-02）：阶段推进不再发一行文本。
+    字段只有「执行流程 / 当前阶段 / 下一步」，竖向排列；正文 key + 名称横向一行。
+    """
+    lm = LocaleManager(locale)
+    t = lm.t
+    flow_text = (flow or "").strip() or t("story.card.flow_custom")
+    if all_done:
+        current = t("story.card.phase_all_done")
+        next_text = t("story.card.next_complete")
+    else:
+        current = t(
+            "story.card.phase_current", num=phase_num, title=phase_title or "—"
+        )
+        next_text = (next_phase or "").strip() or t("story.card.next_continue")
+    return RichForm(
+        kind=KIND_NOTICE,
+        title=t(
+            "story.card.phase_all_done_title"
+            if all_done
+            else "story.card.phase_advanced_title"
+        ),
+        body=_body(t, title, story_id, agent=agent),
+        fields={
+            t("story.card.field_flow"): flow_text,
+            t("story.card.field_current_phase"): current,
+            t("story.card.field_next"): next_text,
+        },
+        status="ok" if all_done else "info",
+        footer=_footer(t, operator, now, locale),
+        fields_vertical=True,
+    )
+
+
+def phase_rejected_form(
+    *,
+    title: str,
+    story_id: str,
+    flow: str = "",
+    reason: str = "",
+    operator: str | None = None,
+    now: Any = None,
+    locale: str | None = None,
+    agent: str = "",
+) -> RichForm:
+    """「阶段推进被拒」（warning 橙）· Phase advance rejected card."""
+    lm = LocaleManager(locale)
+    t = lm.t
+    return RichForm(
+        kind=KIND_NOTICE,
+        title=t("story.card.phase_rejected_title"),
+        body=_body(t, title, story_id, agent=agent),
+        fields={
+            t("story.card.field_flow"): (flow or "").strip()
+            or t("story.card.flow_custom"),
+            t("story.card.field_reason"): (reason or "").strip()
+            or t("story.card.reason_unknown"),
         },
         status="warning",
         footer=_footer(t, operator, now, locale),
@@ -300,6 +384,8 @@ __all__ = [
     "created_form",
     "dedup_size",
     "operator_label",
+    "phase_advanced_form",
+    "phase_rejected_form",
     "reset_dedup",
     "restored_form",
 ]

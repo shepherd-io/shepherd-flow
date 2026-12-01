@@ -37,7 +37,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import shepherd.flow.db as flow_db
-from shepherd.gateway import card_topic, feishu_card, group_topic, story_card
+from shepherd.gateway import card_topic, feishu_card, group_topic, issue_display, story_card
 from shepherd.gateway.adapter_base import SendResult
 from shepherd.gateway.delivery import (
     KIND_FRAMEWORK_EVENT,
@@ -133,7 +133,7 @@ class TestCreatedCard:
         )
         assert _card_title(card) == "📋 需求已创建"
         assert card["header"]["template"] == "blue"
-        assert card["elements"][0]["text"]["content"] == f"**牧羊人检查一下**\n`{STORY_ID}`"
+        assert card["elements"][0]["text"]["content"] == f"`{STORY_ID}` 牧羊人检查一下"
         assert _form_of(card) == {
             "执行流程": "需求评审（4 个阶段）",
             "下一步": "需求评审",
@@ -150,6 +150,23 @@ class TestCreatedCard:
         assert fields["执行流程"] == "自定义"
         assert fields["下一步"] == "沟通推进"
         assert "归档" not in fields["下一步"]
+
+    def test_body_is_key_then_name_horizontal(self):
+        form = story_card.created_form(title="牧羊人检查一下", story_id=STORY_ID, locale="zh")
+        assert form.body == f"`{STORY_ID}` 牧羊人检查一下"
+        assert "\n" not in form.body
+
+    def test_body_key_links_when_url_template_configured(self, monkeypatch):
+        monkeypatch.setattr(
+            issue_display, "_configured_template",
+            lambda agent: "https://workbench.example/issues/{id}",
+        )
+        form = story_card.created_form(
+            title="牧羊人检查一下", story_id=STORY_ID, locale="zh", agent="muyangren"
+        )
+        assert form.body == (
+            f"[`{STORY_ID}`](https://workbench.example/issues/{STORY_ID}) 牧羊人检查一下"
+        )
 
     def test_operator_is_profile_name(self):
         form = story_card.created_form(
@@ -261,6 +278,63 @@ class TestRestoredCard:
                 title="t", story_id=STORY_ID, new_status=status, locale="zh"
             )
             assert _form_of(feishu_card.render_rich(form))["恢复后状态"] == "进行中"
+
+
+class TestPhaseCards:
+    def test_phase_advanced_vertical_and_horizontal_body(self):
+        card = feishu_card.render_rich(
+            story_card.phase_advanced_form(
+                title="牧羊人检查一下",
+                story_id=STORY_ID,
+                flow="coding-flow",
+                phase_num=2,
+                phase_title="开发",
+                next_phase="联调验收",
+                operator="牧羊人",
+                now="2026-12-02 09:00",
+                locale="zh",
+            )
+        )
+        assert _card_title(card) == "🚦 阶段已推进"
+        assert card["elements"][0]["text"]["content"] == f"`{STORY_ID}` 牧羊人检查一下"
+        assert _form_of(card) == {
+            "执行流程": "coding-flow",
+            "当前阶段": "Phase 2 · 开发",
+            "下一步": "联调验收",
+        }
+        fields = next(e for e in card["elements"] if "fields" in e)["fields"]
+        assert all(f["is_short"] is False for f in fields)
+
+    def test_phase_all_done_card(self):
+        card = feishu_card.render_rich(
+            story_card.phase_advanced_form(
+                title="牧羊人检查一下",
+                story_id=STORY_ID,
+                flow="coding-flow",
+                all_done=True,
+                operator="牧羊人",
+                locale="zh",
+            )
+        )
+        assert _card_title(card) == "✅ 阶段全部完成"
+        assert card["header"]["template"] == "green"
+        assert _form_of(card)["当前阶段"] == "所有阶段已完成"
+        assert _form_of(card)["下一步"] == "完成需求"
+
+    def test_phase_rejected_card(self):
+        card = feishu_card.render_rich(
+            story_card.phase_rejected_form(
+                title="牧羊人检查一下",
+                story_id=STORY_ID,
+                flow="coding-flow",
+                reason="还有 2 个任务未完成",
+                operator="牧羊人",
+                locale="zh",
+            )
+        )
+        assert _card_title(card) == "⚠️ 阶段推进被拒"
+        assert card["header"]["template"] == "orange"
+        assert _form_of(card)["原因"] == "还有 2 个任务未完成"
 
 
 class TestEnglishCopy:

@@ -693,6 +693,13 @@ def _story_card_anchor(chat_id: str) -> str:
         card_chat = card_topic.chat_id()
         if not card_chat or card_chat == chat_id:
             return card
+    # 批量通知（如阶段推进）可能发往多个会话：只有**当前回合**的会话才拿得到
+    # ContextVar 里的群话题锚点；别的会话不能借用（会把卡片挂进错误话题）。
+    try:
+        if chat_id != reporter._current_chat_id():
+            return ""
+    except Exception:
+        pass
     return group_topic.current_anchor()
 
 
@@ -971,45 +978,93 @@ def _deliver_story_terminal(
         return False
 
 
+def _next_phase_title(story_id: str, phase_num: int | str) -> str:
+    """当前阶段之后的下一个阶段标题（没有 ⇒ 空串）· Next phase title."""
+    try:
+        from shepherd.flow import db as flow_db
+
+        phases = flow_db.get_story_phases(story_id)
+        current = int(phase_num or 0)
+        for phase in phases:
+            if int(getattr(phase, "sequence", 0) or 0) > current:
+                return str(getattr(phase, "title", "") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
     """Story 推进状态变更通知 · Notify user on story phase/completion changes.
 
-    - advanced          → 「📋 需求 {story_id}：已推进到 Phase N · 标题」（含当前阶段）
-    - advance_rejected  → 「❌ 需求 {story_id}：推进被拒 —— 原因」
-    - completed         → 「✅ 需求 {story_id} 已完成」（**终态 → 走统一交付入口**）
-    异步发飞书不阻塞主流程；异常只打印不抛出。
+    - advanced          → 卡片「🚦 阶段已推进 / ✅ 阶段全部完成」
+    - advance_rejected  → 卡片「⚠️ 阶段推进被拒」
+    - completed         → 终态仍走统一交付入口（不改）
+    卡片是关键事件载体（用户裁定 2026-12-02）；发不出去 ⇒ 回落原文本框架事件。
     """
     try:
-        if kind == "advanced":
-            if data.get("all_done"):
-                msg = reporter.locales.t("story.advance_all_done", story_id=story_id)
-            else:
-                msg = reporter.locales.t(
-                    "story.advanced",
-                    story_id=story_id,
-                    phase_num=data.get("phase_num", "?"),
-                    phase_title=data.get("phase_title", ""),
-                )
-        elif kind == "advance_rejected":
-            msg = reporter.locales.t(
-                "story.advance_rejected",
-                story_id=story_id,
-                reason=data.get("reason", "unknown"),
-            )
-        elif kind == "completed":
-            msg = reporter.locales.t("story.completed", story_id=story_id)
-        else:
-            print(f"[story-notify] unknown kind: {kind}", flush=True)
-            return
         if kind == "completed":
-            # 终态：不再自己发消息，统一走交付入口（含来源方与归属的去重多目标）
+            msg = reporter.locales.t("story.completed", story_id=story_id)
             _deliver_story_terminal(
                 story_id, final_status="completed", summary=msg,
                 extra_targets=[f"feishu:{cid}" for cid in _chat_ids_for_story(story_id)],
             )
             return
+
+        story = flow_db.get_issue_opt(story_id)
+        title = (story.title if story is not None else "") or story_id
+        flow = (story.flow if story is not None else "") or ""
+        operator = reporter.operator_name
+        agent = getattr(reporter, "agent", "") or ""
+
+        if kind == "advanced":
+            all_done = bool(data.get("all_done"))
+            phase_num = data.get("phase_num", "")
+            phase_title = str(data.get("phase_title", "") or "")
+            form = story_card.phase_advanced_form(
+                title=title,
+                story_id=story_id,
+                flow=flow,
+                phase_num=phase_num,
+                phase_title=phase_title,
+                next_phase="" if all_done else _next_phase_title(story_id, phase_num),
+                all_done=all_done,
+                operator=operator,
+                locale=reporter.locales.lang,
+                agent=agent,
+            )
+            event = "advanced:all_done" if all_done else f"advanced:{phase_num}"
+            if all_done:
+                msg = reporter.locales.t("story.advance_all_done", story_id=story_id)
+            else:
+                msg = reporter.locales.t(
+                    "story.advanced",
+                    story_id=story_id,
+                    phase_num=phase_num,
+                    phase_title=phase_title,
+                )
+        elif kind == "advance_rejected":
+            reason = str(data.get("reason", "") or "")
+            form = story_card.phase_rejected_form(
+                title=title,
+                story_id=story_id,
+                flow=flow,
+                reason=reason,
+                operator=operator,
+                locale=reporter.locales.lang,
+                agent=agent,
+            )
+            event = "advance_rejected"
+            msg = reporter.locales.t(
+                "story.advance_rejected", story_id=story_id, reason=reason or "unknown"
+            )
+        else:
+            print(f"[story-notify] unknown kind: {kind}", flush=True)
+            return
+
         for chat_id in _chat_ids_for_story(story_id):
-            # 框架事件：推进 / 推进被拒（系统决策）⇒ post + md
+            if _deliver_story_card(chat_id, form, event=event, story_id=story_id):
+                continue
+            # 卡片没发出去 ⇒ 回落既有文本框架事件（post + md）
             _deliver_out(chat_id, msg, kind=KIND_FRAMEWORK_EVENT)
     except Exception as exc:
         print(f"[story-notify] failed (kind={kind}, story={story_id}): {exc}", flush=True)
@@ -2232,6 +2287,7 @@ def _notify_story_auto_created(chat_id: str, story_id: str) -> None:
         first_phase=first_phase,
         operator=story_card.OPERATOR_AUTO,
         locale=reporter.locales.lang,
+        agent=getattr(reporter, "agent", "") or "",
     )
     if _deliver_story_card(
         chat_id, form, event=story_card.EVENT_CREATED, story_id=story_id
