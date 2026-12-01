@@ -1,30 +1,11 @@
-"""联调验收 Gate 结论 · Integration gate results（036 · 阶段 4）。
+"""联调验收 Gate 结论 · Integration gate results.
 
-一句话：**「执行完成」与「最终完成确认」分开**。Task 做到 ``resolved`` 只表示这一步
-做完了；多个 Task / 多个角色的产出能不能协同工作，由 Flow 的**联调 Gate** 判
-``pass`` / ``rework``；``resolved -> done`` 的最终完成确认**不在本阶段**（另属生命周期）。
+「执行完成」（Task ``resolved``）与「最终完成确认」分开：多个 Task / 角色的产出
+能否协同由 Flow 的联调 Gate 判 ``pass`` / ``rework``，Issue 收口另属生命周期。
 
-为什么单独一个模块
-    ``db.py`` 是「表 + CRUD」；``phase_graph.py`` 是纯图算法。Gate 结论是
-    **只追加的判定账本** + 一组判定规则（读最新结论 / 必需 Gate 汇总 / 返工落地）。
-    混进 ``db.py`` 会让「谁能判、判了什么、返工到哪」散进第二个状态机。
-
-三条硬口径（与 ``docs/design/lifecycle-and-execution-flow.md`` §3.5 / §八 一致）
-
-1. **只追加**：``flow_gate_results`` 一行一个结论，历史不可覆盖。同一
-   ``(binding_id, gate_key)`` 的**最新一行**是有效结论；库层用触发器拒 UPDATE / DELETE
-   —— 应用层不假设触发器一定在，触发器也不假设应用层先查过。
-2. **返工不改 Issue 状态**：``rework`` 只把目标 Task 打回 ``open``、让下游重新阻塞
-   （复用 :func:`phase_graph.apply_rework`），Issue 仍是 ``in_progress``。
-3. **空真不是伪造**：Flow 没有声明联调 Gate ⇒ ``in_progress -> resolved`` 放行，但读模型
-   如实标 ``gate_mode='none'`` / ``gates=[]`` —— **不写一条假的 pass**。
-
-Gate 声明从哪来
-    绑定时刻的 Flow 模板（SKILL.md 的 ``process_contract.gates``，见
-    :func:`templates.resolve_flow_gates`）。模板没声明 ⇒ 该绑定没有 Gate。
-    已经有人判过的 Gate（有结论文本）同样算「已知 Gate」，其最新结论必须 ``pass``。
-
-设计参见: docs/design/lifecycle-and-execution-flow.md (§3.5 验收分层) / docs/design/work-item-status-and-roles.md (§8.4 Gate、§8.5 Task)
+硬口径：账本只追加（同一 ``binding_id + gate_key`` 取最新）；返工只动执行层；
+无 Gate 空真放行；Gate 声明只认**绑定时刻的快照**，读不出来即 fail closed。
+依据: docs/design/work-item-status-and-roles.md §8.4
 """
 
 from __future__ import annotations
@@ -52,12 +33,21 @@ GATE_KINDS: tuple[str, ...] = (GATE_KIND_INTEGRATION, GATE_KIND_REVIEW)
 GATE_MODE_NONE = "none"          # 该 Flow 没有声明联调 Gate（空真放行）
 GATE_MODE_REQUIRED = "required"  # 至少一个联调 Gate 必须 pass
 
+#: 声明解析状态里只有 ``ok`` 参与判断。
+DECL_SOURCE_SNAPSHOT = "snapshot"   # 绑定时刻落库的声明快照
+DECL_SOURCE_DIGEST = "digest"       # 无快照的老行：按绑定时摘要反查磁盘模板
+DECL_SOURCE_NONE = "none"
+#: 绑定行没有版本事实（历史 legacy 行）：不读今天的模板，也不冒充「无 Gate」。
+DECL_STATUS_UNVERSIONED = "unversioned"
+
 CODE_NOT_INTEGRATOR = "not_integrator"
 CODE_REWORK_TARGET_REQUIRED = "rework_target_required"
 #: 进 ``resolved`` 守卫：还有 Task 没到完成态（去盯执行，不是去验收）
 CODE_TASKS_NOT_RESOLVED = "tasks_not_resolved"
 CODE_INTEGRATION_GATE_REQUIRED = "integration_gate_required"
 CODE_INTEGRATION_GATE_FAILED = "integration_gate_failed"
+#: 进 ``resolved`` 守卫：绑定时的 Gate 声明反查不出来 ⇒ 判不了，不放行
+CODE_GATE_UNRESOLVED = "flow_binding_unresolved"
 CODE_GATE_BINDING_NOT_FOUND = "flow_binding_not_found"
 CODE_GATE_INVALID = "flow_gate_invalid"
 
@@ -274,29 +264,87 @@ def _unknown_targets(conn: sqlite3.Connection, issue_id: str, targets: Iterable[
     return [target for target in targets if str(target).strip() not in known]
 
 
-def _declared_gates(flow: str) -> list[dict[str, Any]]:
-    """Flow 模板声明的 Gate（延迟 import：``templates`` 顶部 import ``db``）。"""
-    if not flow:
-        return []
+def _row_value(row: Any, name: str, default: Any = "") -> Any:
+    """按列名取值；老库没有该列 ⇒ 默认值（不报 ``IndexError``）。"""
     try:
-        from .templates import resolve_flow_gates
-    except Exception:  # noqa: BLE001  # pragma: no cover - 模板层不可用 ⇒ 没有声明（不猜）
-        return []
-    try:
-        return resolve_flow_gates(flow)
-    except Exception:  # noqa: BLE001  # pragma: no cover - 坏模板不挡生命周期
-        return []
+        keys = row.keys()
+    except AttributeError:
+        return default
+    return row[name] if name in keys else default
+
+
+def _normalize_declared_gates(raw: Iterable[Any] | None) -> list[dict[str, Any]]:
+    """快照 / 模板里的声明 ⇒ 规范形态（缺 key 的条目丢弃，不猜）。"""
+    out: list[dict[str, Any]] = []
+    for item in raw or []:
+        if not isinstance(item, Mapping):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not key:
+            continue
+        kind = str(item.get("gate_kind") or GATE_KIND_INTEGRATION)
+        out.append(
+            {
+                "key": key,
+                "gate_kind": kind if kind in GATE_KINDS else GATE_KIND_INTEGRATION,
+                "phase": str(item.get("phase") or ""),
+            }
+        )
+    return out
+
+
+def _binding_declaration(row: Any) -> dict[str, Any]:
+    """一条绑定的声明：快照优先，无快照老行按摘要反查；非 ok/unversioned ⇒ fail closed。"""
+    from . import templates
+
+    flow = str(_row_value(row, "flow") or "")
+    version = str(_row_value(row, "flow_version") or "")
+    digest = str(_row_value(row, "flow_digest") or "")
+    raw = _row_value(row, "flow_gates_json", "") or ""
+    decl: dict[str, Any] = {
+        "binding_id": int(row["id"]),
+        "flow": flow,
+        "version": version,
+        "digest": digest,
+        "state": str(_row_value(row, "state") or ""),
+        "origin": str(_row_value(row, "origin") or ""),
+        "source": DECL_SOURCE_NONE,
+        "status": templates.GATES_STATUS_OK,
+        "gates": [],
+    }
+    if raw:
+        payload = guard.loads(raw, None)
+        decl["source"] = DECL_SOURCE_SNAPSHOT
+        if isinstance(payload, dict):
+            status = str(payload.get("status") or "")
+            if status == templates.GATES_STATUS_OK:
+                decl["gates"] = _normalize_declared_gates(payload.get("gates"))
+                return decl
+            if status:
+                decl["status"] = status
+                return decl
+        # 坏 JSON / 没有 status ⇒ 判不了（不猜）
+        decl["status"] = templates.GATES_STATUS_UNPARSABLE
+        return decl
+
+    if not version and not digest:
+        # 老行没有版本事实：不读今天的模板回填历史，也不静默算成「无 Gate」
+        decl["status"] = DECL_STATUS_UNVERSIONED
+        return decl
+    evn = templates.resolve_template_gates_at(flow, digest)
+    decl["source"] = DECL_SOURCE_DIGEST
+    decl["status"] = str(evn.get("status") or templates.GATES_STATUS_UNPARSABLE)
+    decl["gates"] = _normalize_declared_gates(evn.get("gates"))
+    return decl
 
 
 def required_gates(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any]:
-    """该 Issue 的 Gate 全景（声明 + 历史结论 + 最新态）。
+    """该 Issue 的 Gate 全景（绑定声明 + 最新结论）。
 
     Returns:
-        ``{"gate_mode", "gates": [...], "missing": [...], "failed": [...], "passed": [...]}``。
-
-    - ``gate_mode='none'``：没有任何联调 Gate（声明或已判）⇒ 空真，读模型如实标记。
-    - ``gate_mode='required'``：至少一个联调 Gate 必须 ``pass``。
-    - 非联调 Gate（``review``）只留痕，不参与进 ``resolved`` 的守卫。
+        ``{"gate_mode", "gates", "missing", "failed", "passed", "bindings",
+        "unresolved", "unversioned"}``。``gate_mode='none'`` = 没有联调 Gate（空真）；
+        ``unresolved`` 非空 = 声明判不出来，调用方必须 fail closed。
     """
     summary: dict[str, Any] = {
         "gate_mode": GATE_MODE_NONE,
@@ -304,6 +352,9 @@ def required_gates(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any]:
         "missing": [],
         "failed": [],
         "passed": [],
+        "bindings": [],
+        "unresolved": [],
+        "unversioned": [],
     }
     if not has_gate_table(conn):
         return summary
@@ -311,32 +362,53 @@ def required_gates(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any]:
     latest = latest_decisions(conn, issue_id)
     try:
         bindings = conn.execute(
-            "SELECT id, flow, binding_role, scope_kind, scope_id, state"
-            " FROM issue_flow_bindings WHERE issue_id = ? ORDER BY id",
+            "SELECT * FROM issue_flow_bindings WHERE issue_id = ? ORDER BY id",
             (str(issue_id),),
         ).fetchall()
     except sqlite3.Error:  # pragma: no cover - 旧库没有绑定表
         bindings = []
 
+    # 只有 active 绑定参与；已停用的历史结论不参与当前判断
+    declarations = [
+        _binding_declaration(row)
+        for row in bindings
+        if str(_row_value(row, "state") or "") == "active"
+    ]
+    summary["bindings"] = declarations
+
     merged: dict[tuple[int, str], dict[str, Any]] = {}
-    for row in bindings:
-        if str(row["state"] or "") != "active":
+    active_ids = {int(decl["binding_id"]) for decl in declarations}
+    for decl in declarations:
+        binding_id = int(decl["binding_id"])
+        if decl["status"] == DECL_STATUS_UNVERSIONED:
+            summary["unversioned"].append(
+                {"binding_id": binding_id, "flow": decl["flow"], "origin": decl["origin"]}
+            )
             continue
-        binding_id = int(row["id"])
-        for declared in _declared_gates(str(row["flow"] or "")):
-            key = str(declared.get("key") or "").strip()
-            if not key:
-                continue
-            kind = str(declared.get("gate_kind") or GATE_KIND_INTEGRATION)
-            merged[(binding_id, key)] = {
+        if decl["status"] != "ok":
+            summary["unresolved"].append(
+                {
+                    "binding_id": binding_id,
+                    "flow": decl["flow"],
+                    "version": decl["version"],
+                    "digest": decl["digest"],
+                    "source": decl["source"],
+                    "reason": decl["status"],
+                }
+            )
+            continue
+        for declared in decl["gates"]:
+            merged[(binding_id, declared["key"])] = {
                 "binding_id": binding_id,
-                "gate_key": key,
-                "gate_kind": kind,
+                "gate_key": declared["key"],
+                "gate_kind": declared["gate_kind"],
                 "declared": True,
-                "phase_id": str(declared.get("phase") or ""),
-                "latest": latest.get((binding_id, key)),
+                "phase_id": declared["phase"],
+                "latest": latest.get((binding_id, declared["key"])),
             }
     for (binding_id, key), item in latest.items():
+        if binding_id not in active_ids:
+            continue  # 已停用绑定的历史结论不参与当前判断
         slot = merged.get((binding_id, key))
         if slot is None:
             merged[(binding_id, key)] = {
@@ -414,6 +486,17 @@ def require_resolution_ready(conn: sqlite3.Connection, issue_id: str) -> dict[st
             pending_tasks=pending,
         )
     summary = required_gates(conn, issue_id)
+    if summary["unresolved"]:
+        detail = ", ".join(
+            f"binding#{item['binding_id']}={item['flow']} ({item['reason']})"
+            for item in summary["unresolved"]
+        )
+        raise GateDecisionError(
+            CODE_GATE_UNRESOLVED,
+            "绑定时的 Gate 声明判不出来（模板缺失 / 解析失败 / 版本不可反查）：" + detail,
+            issue_id=str(issue_id),
+            bindings=summary["unresolved"],
+        )
     if summary["missing"]:
         raise GateDecisionError(
             CODE_INTEGRATION_GATE_REQUIRED,
@@ -437,7 +520,12 @@ def resolution_projection(conn: sqlite3.Connection, issue_id: str) -> dict[str, 
     """读模型：``resolved`` 是否就绪 + 为什么（不抛异常，供详情页展示）。"""
     pending = pending_tasks(conn, issue_id)
     summary = required_gates(conn, issue_id)
-    ready = not pending and not summary["missing"] and not summary["failed"]
+    ready = (
+        not pending
+        and not summary["unresolved"]
+        and not summary["missing"]
+        and not summary["failed"]
+    )
     return {
         "ready": ready,
         "pending_tasks": pending,
@@ -445,4 +533,6 @@ def resolution_projection(conn: sqlite3.Connection, issue_id: str) -> dict[str, 
         "gates": summary["gates"],
         "missing_gates": summary["missing"],
         "failed_gates": summary["failed"],
+        "unresolved_bindings": summary["unresolved"],
+        "unversioned_bindings": summary["unversioned"],
     }

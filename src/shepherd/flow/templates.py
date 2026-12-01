@@ -121,49 +121,58 @@ def resolve_flow_phase_specs(flow_name: str | None) -> list[dict[str, Any]]:
     ]
 
 
-def resolve_flow_gates(flow_name: str | None) -> list[dict[str, Any]]:
-    """Flow 模板声明的联调 Gate（``process_contract.gates``）· Declared gates.
+# ── Gate 声明解析 · Gate declaration resolution ─────────────────────────
+# 空列表有两种含义（没声明 / 读不出来）；解析状态是一等输出，读侧据此决定是否 fail closed。
+# 依据: docs/design/work-item-status-and-roles.md §8.4
 
-    声明形态（frontmatter，``process_contract.gates`` 优先，顶层 ``gates`` 兜底）::
+#: 解析成功（模板在、frontmatter 可读）。
+GATES_STATUS_OK = "ok"
+#: 模板文件不存在。
+GATES_STATUS_MISSING = "missing"
+#: frontmatter 读不出来 / 不是映射。
+GATES_STATUS_UNPARSABLE = "unparsable"
+#: 绑定时摘要与磁盘模板不一致（那一版已不可反查）。
+GATES_STATUS_DIGEST_MISMATCH = "digest_mismatch"
 
-        process_contract:
-          gates:
-            - integration-acceptance        # 字符串 = 联调门禁
-            - key: qa-regression            # 或显式对象
-              gate_kind: integration_acceptance
-              phase: 需求验收
+GATES_STATUSES: tuple[str, ...] = (
+    GATES_STATUS_OK,
+    GATES_STATUS_MISSING,
+    GATES_STATUS_UNPARSABLE,
+    GATES_STATUS_DIGEST_MISMATCH,
+)
 
-    Returns:
-        ``[{"key", "gate_kind", "phase"}, ...]``（按声明顺序，去重）。
-        未知 Flow / 没声明 / frontmatter 坏 ⇒ ``[]`` —— **不猜、不伪造**。
 
-    口径：Gate 声明属于 Flow（方法层），不属于生命周期；这里只读模板文件，
-    不落库。模板没声明 ⇒ 该 Flow 没有联调 Gate（进 ``resolved`` 空真放行）。
-    """
+def _read_frontmatter(flow_name: str | None) -> tuple[str, str, dict[str, Any] | None]:
+    """读模板 frontmatter ⇒ ``(status, content, front)``；读不出来与没声明不合并。"""
     flow_clean = (flow_name or "").lower().strip()
     if not flow_clean:
-        return []
+        return (GATES_STATUS_MISSING, "", None)
     path = _find_skill_md(flow_clean)
     if not path:
-        return []
+        return (GATES_STATUS_MISSING, "", None)
     try:
         with open(path, encoding="utf-8") as handle:
             content = handle.read()
     except OSError:
-        return []
+        return (GATES_STATUS_MISSING, "", None)
     if not content.startswith("---"):
-        return []
+        return (GATES_STATUS_UNPARSABLE, content, None)
     parts = content.split("---", 2)
     if len(parts) < 3:
-        return []
+        return (GATES_STATUS_UNPARSABLE, content, None)
     try:
         import yaml
 
         front = yaml.safe_load(parts[1].strip()) or {}
-    except Exception:  # noqa: BLE001 - 坏 frontmatter ⇒ 没有声明
-        return []
+    except Exception:  # noqa: BLE001 - 坏 frontmatter ⇒ 判不了（不猜）
+        return (GATES_STATUS_UNPARSABLE, content, None)
     if not isinstance(front, dict):
-        return []
+        return (GATES_STATUS_UNPARSABLE, content, None)
+    return (GATES_STATUS_OK, content, front)
+
+
+def _parse_gate_declarations(front: dict[str, Any]) -> list[dict[str, Any]]:
+    """frontmatter ⇒ ``[{"key", "gate_kind", "phase"}]``（按声明顺序，去重）。"""
     contract = front.get("process_contract")
     raw = contract.get("gates") if isinstance(contract, dict) else None
     if raw is None:
@@ -189,6 +198,61 @@ def resolve_flow_gates(flow_name: str | None) -> list[dict[str, Any]]:
         kind = kind if kind in ("integration_acceptance", "review") else "integration_acceptance"
         out.append({"key": key, "gate_kind": kind, "phase": phase})
     return out
+
+
+def resolve_flow_gates_snapshot(flow_name: str | None) -> dict[str, Any]:
+    """绑定时刻的 Gate 声明快照 ⇒ ``{"status", "gates"}``。
+
+    ``status='ok'`` 时 ``gates`` 是当时的声明（可为空 = 该 Flow 无联调 Gate）；
+    其余状态 ``gates`` 恒空，调用方必须 fail closed。只有这里读磁盘模板。
+    """
+    status, _content, front = _read_frontmatter(flow_name)
+    if status != GATES_STATUS_OK or front is None:
+        return {"status": status, "gates": []}
+    return {"status": GATES_STATUS_OK, "gates": _parse_gate_declarations(front)}
+
+
+def resolve_flow_gates(flow_name: str | None) -> list[dict[str, Any]]:
+    """Flow 模板声明的联调 Gate（``process_contract.gates``）· Declared gates.
+
+    声明形态（frontmatter，``process_contract.gates`` 优先，顶层 ``gates`` 兜底）::
+
+        process_contract:
+          gates:
+            - integration-acceptance        # 字符串 = 联调门禁
+            - key: qa-regression            # 或显式对象
+              gate_kind: integration_acceptance
+              phase: 需求验收
+
+    Returns:
+        ``[{"key", "gate_kind", "phase"}, ...]``（按声明顺序，去重）。
+        模板缺失 / 没声明 / frontmatter 坏 ⇒ ``[]``。
+
+    口径：Gate 声明属于 Flow（方法层），不属于生命周期；这里只读模板文件，
+    不落库。模板没声明 ⇒ 该 Flow 没有联调 Gate（进 ``resolved`` 空真放行）。
+    """
+    return list(resolve_flow_gates_snapshot(flow_name)["gates"])
+
+
+def resolve_template_gates_at(flow_name: str | None, digest: str) -> dict[str, Any]:
+    """按绑定时摘要反查当时的声明（仅无快照列的老行走这条）。
+
+    摘要逐字相等才认「这就是那一版」；模板改过 / 缺失 / 解析失败均返回不可解析状态。
+    """
+    want = str(digest or "").strip()
+    if not want:
+        return {"status": GATES_STATUS_MISSING, "gates": [], "digest": ""}
+    status, content, front = _read_frontmatter(flow_name)
+    if status != GATES_STATUS_OK or front is None:
+        return {"status": status, "gates": [], "digest": ""}
+    current = template_digest(content)
+    if current != want:
+        return {"status": GATES_STATUS_DIGEST_MISMATCH, "gates": [], "digest": current}
+    return {
+        "status": GATES_STATUS_OK,
+        "gates": _parse_gate_declarations(front),
+        "digest": current,
+    }
 
 
 def resolve_flow_phases(flow_name: str | None) -> list[tuple[str, str]]:

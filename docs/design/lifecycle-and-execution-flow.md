@@ -135,7 +135,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 对应关系：
 
 - `resolved` 的含义是：**执行完成、联调验收通过，等待完成确认**。
-- `in_progress -> resolved` 的守卫：所有必需 Task `resolved`，所有必需的联调验收 Gate 已 `pass`；没有 Gate 的 Flow 视为空真。
+- `in_progress -> resolved` 的守卫：所有必需 Task `resolved`，所有必需的联调验收 Gate 已 `pass`；没有 Gate 的 Flow 视为空真。Gate 声明取绑定时刻快照，快照判不出来（模板缺失 / 解析失败 / 版本不可反查）⇒ 阻断，不回落成空真。
 - 联调验收失败时，Issue 仍是 `in_progress`；目标任务 `reopen`，下游任务重新阻塞。
 - 完成确认失败时，Issue `reopen` 回到 `in_progress`，按返工边重新执行并联调。
 - 联调验收人（Integrator）是 Flow 角色，不是 Lifecycle 角色。

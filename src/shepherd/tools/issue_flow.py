@@ -603,6 +603,7 @@ async def complete_handler(
             "tasks_not_resolved",
             "integration_gate_required",
             "integration_gate_failed",
+            "flow_binding_unresolved",
         ):
             return json.dumps({
                 "completed": False,
@@ -611,7 +612,11 @@ async def complete_handler(
                 "story_id": story_id,
                 "detail": getattr(e, "detail", {}) or {},
                 "hint": (
-                    "Execution is not finished yet. Resolve every task, then get the "
+                    "The bound flow version's gate declarations cannot be resolved "
+                    "(template missing / unparsable / digest drift); fail-closed. "
+                    "Fix the template or rebind the primary flow. No AI override."
+                    if blocked_code == "flow_binding_unresolved"
+                    else "Execution is not finished yet. Resolve every task, then get the "
                     "flow's integration gate decided (pass) before resolving the issue. "
                     "No AI override."
                 ),

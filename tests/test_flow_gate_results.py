@@ -54,7 +54,7 @@ def engine(tmp_path, monkeypatch):
     skills = tmp_path / "skills"
     (skills / "gated-flow").mkdir(parents=True)
     (skills / "gated-flow" / "SKILL.md").write_text(_GATED_SKILL, encoding="utf-8")
-    monkeypatch.setattr(templates, "FLOW_SKILL_DIRS", [str(skills)])
+    monkeypatch.setattr(templates, "FLOW_SKILL_DIRS", [str(skills), *templates.FLOW_SKILL_DIRS])
     path = tmp_path / "flow-gate.db"
     conn = fx.make_db(path)
     fx.add_project(conn, PRJ)
@@ -353,7 +353,7 @@ def world(tmp_path, monkeypatch):
     skills = tmp_path / "skills"
     (skills / "gated-flow").mkdir(parents=True)
     (skills / "gated-flow" / "SKILL.md").write_text(_GATED_SKILL, encoding="utf-8")
-    monkeypatch.setattr(templates, "FLOW_SKILL_DIRS", [str(skills)])
+    monkeypatch.setattr(templates, "FLOW_SKILL_DIRS", [str(skills), *templates.FLOW_SKILL_DIRS])
     w = World(tmp_path)
     w.add_project(PRJ)
     try:
@@ -364,7 +364,9 @@ def world(tmp_path, monkeypatch):
 
 def _seed_issue(world: World) -> tuple[str, int]:
     issue_id = world.add_story("story-gate", PRJ)
-    world.add_flow_binding(issue_id, "gated-flow")
+    world.add_flow_binding(
+        issue_id, "gated-flow", origin="native", with_snapshot=True
+    )
     world.add_phase("ph-g", issue_id, title="build", sequence=1)
     world.add_task("t-g", phase_id="ph-g", story_id=issue_id, status="resolved")
     row = world._conn.execute(

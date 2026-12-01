@@ -69,9 +69,10 @@ def _mk_story(env, story_id="story-notify-0001", title="Notify Story", status="o
     conn.close()
     # 036：推进（open/assigned → in_progress）受启动守卫约束 —— fixture 建的是一条
     # **已绑定主 Flow** 的 Story，否则 advance 会按裸 Issue 拒绝（primary_flow_required）。
+    # Gate 声明取绑定时刻快照：模板不存在会把收口判成 flow_binding_unresolved，故用真实模板。
     flow_db.record_flow_binding(
         story_id,
-        "notify-flow",
+        "coding-flow",
         bound_by="test",
         reason="fixture",
         source="test",

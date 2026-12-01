@@ -114,6 +114,8 @@ CODE_NOT_INTEGRATOR = "not_integrator"
 CODE_REWORK_TARGET_REQUIRED = "rework_target_required"
 CODE_INTEGRATION_GATE_REQUIRED = "integration_gate_required"
 CODE_INTEGRATION_GATE_FAILED = "integration_gate_failed"
+#: 绑定时的 Gate 声明反查不出来（模板缺失 / 解析失败 / 版本不可反查）⇒ 判不了，不放行
+CODE_GATE_UNRESOLVED = "flow_binding_unresolved"
 CODE_FLOW_GATE_INVALID = "flow_gate_invalid"
 CODE_FLOW_BINDING_NOT_FOUND = "flow_binding_not_found"
 CODE_INTERNAL_ERROR = "internal_error"
@@ -217,6 +219,7 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_REWORK_TARGET_REQUIRED: 400,
     CODE_INTEGRATION_GATE_REQUIRED: 409,
     CODE_INTEGRATION_GATE_FAILED: 409,
+    CODE_GATE_UNRESOLVED: 409,
     CODE_FLOW_GATE_INVALID: 400,
     CODE_FLOW_BINDING_NOT_FOUND: 404,
     # 037 卡 2 · 完成确认 / 打回 / 归档守卫（码取自 ``flow.lifecycle_actions``）
@@ -4622,6 +4625,7 @@ __all__ = [
     "CODE_DELIVERY_NOT_FOUND",
     "CODE_DEPENDENCY_UNMET",
     "CODE_GATE_BLOCKED",
+    "CODE_GATE_UNRESOLVED",
     "CODE_IDEMPOTENCY_MISMATCH",
     "CODE_INTERNAL_ERROR",
     "CODE_INVALID_ARGUMENT",

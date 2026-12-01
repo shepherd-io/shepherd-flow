@@ -1015,6 +1015,7 @@ components:
             - tasks_not_resolved
             - integration_gate_required
             - integration_gate_failed
+            - flow_binding_unresolved
             - not_integrator
             - rework_target_required
             - flow_gate_invalid
@@ -1140,8 +1141,9 @@ components:
           type: object
           description: >-
             `in_progress -> resolved` 的就绪度（派生，不落库）。`ready=true` 当且仅当
-            所有 Task 完成（`resolved` / 历史 `legacy_done`）且所有必需联调 Gate `pass`。
-            `gate_mode='none'` 表示该 Flow 没有声明联调 Gate —— 空真放行，但**不伪造 pass**。
+            所有 Task 完成（`resolved` / 历史 `legacy_done`）、所有必需联调 Gate `pass`、
+            且每个 active 绑定的 Gate 声明可反查。`gate_mode='none'` 表示没有联调 Gate
+            —— 空真放行，但**不伪造 pass**。
           properties:
             ready: {type: boolean}
             pending_tasks:
@@ -1157,6 +1159,14 @@ components:
             failed_gates:
               type: array
               items: {type: string}
+            unresolved_bindings:
+              type: array
+              description: 绑定声明判不出来的绑定；非空 ⇒ `ready=false` 且收口 409
+              items: {type: object, additionalProperties: true}
+            unversioned_bindings:
+              type: array
+              description: 没有版本事实的 active 绑定（不读当前模板回填）
+              items: {type: object, additionalProperties: true}
 
     IssueInput:
       type: object
@@ -1363,8 +1373,10 @@ components:
     GateSummary:
       type: object
       description: >-
-        该 Issue 的联调 Gate 全景。`gate_mode='none'` = 没有任何联调 Gate（空真放行，
+        该 Issue 的联调 Gate 全景。`gate_mode='none'` = 没有联调 Gate（空真放行，
         **不是**「已通过」）；`missing` / `failed` 是进 `resolved` 守卫的拒绝理由。
+        声明只取绑定时刻的快照（`bindings[].source=snapshot`），不按 Flow 名读当前模板；
+        `unresolved` 非空表示声明判不出来，守卫必须阻断。
       properties:
         gate_mode: {type: string, enum: [none, required]}
         gates:
@@ -1381,6 +1393,33 @@ components:
         passed:
           type: array
           items: {type: string}
+        bindings:
+          type: array
+          description: 每个 active 绑定的声明解析结果（只读事实，不含历史绑定行）
+          items:
+            type: object
+            properties:
+              binding_id: {type: integer}
+              flow: {type: string}
+              version: {type: string}
+              digest: {type: string}
+              state: {type: string}
+              origin: {type: string}
+              source: {type: string, enum: [snapshot, digest, none]}
+              status:
+                type: string
+                enum: [ok, missing, unparsable, digest_mismatch, unversioned]
+              gates:
+                type: array
+                items: {type: object, additionalProperties: true}
+        unresolved:
+          type: array
+          description: 声明判不出来的绑定（`reason` 是解析状态）；非空 ⇒ 409 flow_binding_unresolved
+          items: {type: object, additionalProperties: true}
+        unversioned:
+          type: array
+          description: 没有版本事实的 active 绑定（历史行）；不读今天的模板回填
+          items: {type: object, additionalProperties: true}
 
     Task:
       type: object

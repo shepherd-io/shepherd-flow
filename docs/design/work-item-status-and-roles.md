@@ -355,6 +355,13 @@
 - `gate_kind=integration_acceptance` 的 `pass` 是 `in_progress -> resolved` 的必要证据；`rework` 只能触发返工，不能推进 Issue。
 - 不在 `issues` 上新增 `integration_gate_passed` 布尔列；状态守卫读 Gate 结果，避免第二真相。
 
+声明来源与判定口径（实现约束）：
+
+- Gate 声明集合在**绑定那一刻**从模板 `process_contract.gates` 取一次，落 `issue_flow_bindings.flow_gates_json`（`{"status", "gates"}`）；读侧此后不再按 Flow 名读磁盘模板。
+- 版本锚是绑定行的 `flow_version` / `flow_digest`；`flow_version_id` 等 `flow_versions` 表落地后再接，现状仍为空串。没有声明快照的老行按 `flow_digest` 反查，摘要不一致即判不出来。
+- 声明判不出来（模板缺失 / frontmatter 坏 / 有版本事实但摘要与磁盘不符）⇒ `in_progress -> resolved` 以 `flow_binding_unresolved` 阻断；只有「模板在、明确没声明 Gate」才是空真放行。
+- 判定只读 active 绑定；`superseded` 绑定的历史结论不参与。没有版本事实的历史绑定标 `unversioned`，不用今天的模板回填；其上已记录的结论仍算已知 Gate。
+
 ### 8.5 Task
 
 - `flow_tasks.assignee` 保留，表示任务执行人。
@@ -376,7 +383,7 @@
 - 历史 `archived` 保留，标记 `legacy_archived`；有完整任务/交付证据的再映射 `done`，没有证据的留待人工分类，不静默算完成。**现状（036 阶段 5 对账）**：`legacy_archived` 标记**尚未落地** —— 生产副本演练里 119 条 `archived` 原值保留，读侧不当 `done`；这条留给后续阶段。
 - Task 的 `open` 且有 `assignee` 的历史行回填 `assigned`；历史 `done` 标记 `legacy_done`，不再由任务验收写入。
 - `flow_gate_results` 新表只追加；历史 Issue 没有 Gate 记录的，按“该 Flow 无 Gate”空真处理，不伪造 `pass`。
-- 现有 `issue_flow_bindings` 的 31 条 legacy 行回填 `binding_role='primary'`、`scope_kind='issue'`、`state='active'`、`origin='legacy'`；`flow_version_id` / `flow_digest` 保持空，读面标记为 unversioned，不伪造版本。
+- 现有 `issue_flow_bindings` 的 31 条 legacy 行回填 `binding_role='primary'`、`scope_kind='issue'`、`state='active'`、`origin='legacy'`；`flow_version_id` / `flow_digest` 保持空，读面标记为 unversioned，不伪造版本。这些行也没有 Gate 声明快照，判定时不回读今天的模板。
 - 108 条没有 Flow 绑定的历史 Issue 保持 `unbound`；只能读，不能凭历史状态直接进入新的 `in_progress`，需要先补主 Flow 或人工处理。
 - 主 Flow 唯一索引在迁移后创建；若同一 Issue 出现多条候选，先人工消歧，不自动选一条。
 - 历史角色只在信息明确时回填；不明确就留空。

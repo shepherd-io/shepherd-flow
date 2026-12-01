@@ -245,22 +245,34 @@ class World:
         scope_id: str | None = None,
         state: str = "active",
         origin: str = "legacy",
+        with_snapshot: bool = False,
     ) -> None:
         """写一条**已分类**的绑定行（036：主次/作用域/状态/来源显式给出）。
 
         默认 = 老行形态：``primary`` / ``issue`` / ``active`` / ``legacy``（快照列留空）。
+        ``with_snapshot=True`` = 按当前模板写版本摘要 + Gate 声明快照（新行的形态）。
         未分类行（``binding_role=''``）不在这个辅助方法里造 —— 那是迁移的输入形态，
         需要时直接写 SQL。
         """
         target = conn or self._conn
+        version = digest = gates_json = ""
+        if with_snapshot:
+            from shepherd.flow import templates
+
+            version, digest = templates.resolve_template_snapshot(flow)
+            gates_json = _json(templates.resolve_flow_gates_snapshot(flow))
         target.execute(
             "INSERT INTO issue_flow_bindings"
             " (issue_id, flow, bound_by, reason, source,"
+            "  flow_version, flow_digest, flow_gates_json,"
             "  binding_role, scope_kind, scope_id, state, origin)"
-            " VALUES (?, ?, 'test', '', 'test', ?, ?, ?, ?, ?)",
+            " VALUES (?, ?, 'test', '', 'test', ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 story_id,
                 flow,
+                version,
+                digest,
+                gates_json,
                 binding_role,
                 scope_kind,
                 scope_id if scope_id is not None else story_id,

@@ -112,6 +112,8 @@ CODE_FLOW_BINDING_SUPERSEDED = "flow_binding_superseded"
 CODE_TASKS_NOT_RESOLVED = "tasks_not_resolved"
 CODE_INTEGRATION_GATE_REQUIRED = "integration_gate_required"
 CODE_INTEGRATION_GATE_FAILED = "integration_gate_failed"
+#: 绑定时的 Gate 声明判不出来（模板缺失 / 解析失败 / 版本不可反查）⇒ 409，不放行
+CODE_GATE_UNRESOLVED = "flow_binding_unresolved"
 #: 非 Integrator 落 Gate 结论 ⇒ 403（不是 ``forbidden_role``：那是「角色不足」，
 #: 这是「Flow 上你不是 Integrator」——调用方已是成员，两条信息都不泄露存在性）。
 CODE_NOT_INTEGRATOR = "not_integrator"
@@ -169,6 +171,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_TASKS_NOT_RESOLVED,
         CODE_INTEGRATION_GATE_REQUIRED,
         CODE_INTEGRATION_GATE_FAILED,
+        CODE_GATE_UNRESOLVED,
         CODE_NOT_INTEGRATOR,
         CODE_REWORK_TARGET_REQUIRED,
         CODE_FLOW_GATE_INVALID,
@@ -242,6 +245,7 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_TASKS_NOT_RESOLVED: "not every task is resolved yet",
     CODE_INTEGRATION_GATE_REQUIRED: "declared integration gate has no decision yet",
     CODE_INTEGRATION_GATE_FAILED: "latest integration gate decision is rework",
+    CODE_GATE_UNRESOLVED: "gate declarations of the bound flow version cannot be resolved",
     CODE_NOT_INTEGRATOR: "only the flow integrator may decide this gate",
     CODE_REWORK_TARGET_REQUIRED: "rework requires at least one target task or phase",
     CODE_FLOW_GATE_INVALID: "gate decision is malformed",
@@ -458,6 +462,7 @@ __all__ = [
     "CODE_IDEMPOTENCY_IN_PROGRESS",
     "CODE_IDEMPOTENCY_MISMATCH",
     "CODE_INTERNAL_ERROR",
+    "CODE_GATE_UNRESOLVED",
     "CODE_INTEGRATION_GATE_FAILED",
     "CODE_INTEGRATION_GATE_REQUIRED",
     "CODE_INVALID_ARGUMENT",

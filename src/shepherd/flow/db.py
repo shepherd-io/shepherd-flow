@@ -385,6 +385,8 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 031（实例固定模板版本：绑定时刻的快照；存量行默认空串 = 老行，读侧标 legacy）
     ("issue_flow_bindings", "flow_version", "TEXT NOT NULL DEFAULT ''"),
     ("issue_flow_bindings", "flow_digest", "TEXT NOT NULL DEFAULT ''"),
+    # Gate 声明快照（绑定时刻）：空串 = 老行没有快照，读侧按 digest 反查或标 unversioned
+    ("issue_flow_bindings", "flow_gates_json", "TEXT NOT NULL DEFAULT ''"),
     # 036（绑定主次模型：唯一主 Flow + 按作用域挂 Sub Flow）
     # 存量行一律空串 = **未分类**（fail-closed：空串不参与任何 active 判定），
     # 由 :func:`_migrate_flow_binding_roles` 机械回填成 primary/issue/active/legacy。
@@ -761,6 +763,8 @@ def ensure_schema(path: str | None = None) -> None:
             --    读侧据「两列全空」如实标 ``legacy``，不现算冒充快照。
             flow_version TEXT NOT NULL DEFAULT '',
             flow_digest  TEXT NOT NULL DEFAULT '',
+            -- Gate 声明快照（绑定时刻）：{"status","gates"}；空串 = 老行未记录
+            flow_gates_json TEXT NOT NULL DEFAULT '',
             -- 🔴 绑定**主次模型**（设计 §3.3 / ADR「Issue 必须有唯一主 Flow」）——
             --    一个 Issue 最多一个 active 主 Flow（作用域 = issue 本身），
             --    Sub Flow 只能挂在 phase / task 上，每个作用域最多一个 active。
@@ -2385,6 +2389,7 @@ _FLOW_BINDING_FIELDS: tuple[tuple[str, str], ...] = (
     ("source", "source"),
     ("flow_version", "flow_version"),
     ("flow_digest", "flow_digest"),
+    ("flow_gates_json", "flow_gates_json"),
     ("binding_role", "binding_role"),
     ("scope_kind", "scope_kind"),
     ("scope_id", "scope_id"),
@@ -2420,6 +2425,7 @@ def record_flow_binding(
     source: str = "",
     flow_version: str | None = None,
     flow_digest: str | None = None,
+    flow_gates_json: str | None = None,
     binding_role: str | None = None,
     scope_kind: str | None = None,
     scope_id: str | None = None,
@@ -2436,6 +2442,7 @@ def record_flow_binding(
     - 🔴 读侧**绝不**现算 —— 模板事后更新，老 Story 的快照不变（这正是需求要的
       「实例固定模板版本」；读时现算 = 语义静默跟着模板漂移）。
     - 显式传空串 = 明确写「无快照」（只用于构造/校验收到的老行形态）。
+    - ``flow_gates_json`` 同法快照 Gate 声明集合（读侧据此判定，不再按 Flow 名读磁盘模板）。
 
     绑定主次（036 · 设计 §3.3）：
 
@@ -2472,14 +2479,15 @@ def record_flow_binding(
     if owned:
         conn = _connect()
     try:
-        if "binding_role" not in _table_columns(conn, "issue_flow_bindings"):
+        columns = _table_columns(conn, "issue_flow_bindings")
+        if "binding_role" not in columns or "flow_gates_json" not in columns:
             if not owned:
                 # 调用方事务内**不**做迁移：补列 + 回填必须自成事务，混进别人的
                 # 事务会把判定上下文一起锁住。要求调用方先 ``ensure_schema()``。
                 raise RuntimeError(
-                    "issue_flow_bindings 缺少 036 主次列：写绑定前先 ensure_schema()"
+                    "issue_flow_bindings 缺少绑定模型列：写绑定前先 ensure_schema()"
                 )
-            # 036 之前的库：先自愈（补列 + 分类老行），再按新模型写 —— 不写半套数据。
+            # 老库：先自愈（补列 + 分类老行），再按新模型写 —— 不写半套数据。
             conn.close()
             ensure_schema()
             conn = _connect()
@@ -2492,6 +2500,7 @@ def record_flow_binding(
             source=source,
             flow_version=flow_version,
             flow_digest=flow_digest,
+            flow_gates_json=flow_gates_json,
             binding_role=binding_role,
             scope_kind=scope_kind,
             scope_id=scope_id,
@@ -2516,6 +2525,7 @@ def _record_flow_binding_body(
     source: str,
     flow_version: str | None,
     flow_digest: str | None,
+    flow_gates_json: str | None,
     binding_role: str | None,
     scope_kind: str | None,
     scope_id: str | None,
@@ -2610,25 +2620,31 @@ def _record_flow_binding_body(
                     existing_issue_id=clash["issue_id"],
                 )
 
-    if flow_version is None or flow_digest is None:
+    if flow_version is None or flow_digest is None or flow_gates_json is None:
         # ⚠️ 延迟导入：``flow.templates`` 顶部 import 本模块 —— 模块级互导会成环。
-        from .templates import resolve_template_snapshot
+        from .templates import resolve_flow_gates_snapshot, resolve_template_snapshot
 
-        snap_version, snap_digest = resolve_template_snapshot(flow)
-        if flow_version is None:
-            flow_version = snap_version
-        if flow_digest is None:
-            flow_digest = snap_digest
+        if flow_version is None or flow_digest is None:
+            snap_version, snap_digest = resolve_template_snapshot(flow)
+            if flow_version is None:
+                flow_version = snap_version
+            if flow_digest is None:
+                flow_digest = snap_digest
+        if flow_gates_json is None:
+            # 绑定时刻唯一的声明快照；读侧之后不再读磁盘模板
+            flow_gates_json = json.dumps(
+                resolve_flow_gates_snapshot(flow), ensure_ascii=False, sort_keys=True
+            )
 
     try:
         cur = conn.execute(
             "INSERT INTO issue_flow_bindings"
             " (issue_id, flow, bound_by, reason, source, flow_version, flow_digest,"
-            "  binding_role, scope_kind, scope_id, state, origin)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "  flow_gates_json, binding_role, scope_kind, scope_id, state, origin)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 sid, flow, bound_by, reason, source, flow_version, flow_digest,
-                role, scope_v, scope_id_v, state_v, origin_v,
+                flow_gates_json, role, scope_v, scope_id_v, state_v, origin_v,
             ),
         )
     except sqlite3.IntegrityError as exc:  # 并发下预检被绕过 ⇒ 唯一索引兜住

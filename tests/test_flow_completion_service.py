@@ -62,7 +62,7 @@ def env(tmp_path, monkeypatch):
     skills = tmp_path / "skills"
     (skills / "gated-flow").mkdir(parents=True)
     (skills / "gated-flow" / "SKILL.md").write_text(_GATED_SKILL, encoding="utf-8")
-    monkeypatch.setattr(templates, "FLOW_SKILL_DIRS", [str(skills)])
+    monkeypatch.setattr(templates, "FLOW_SKILL_DIRS", [str(skills), *templates.FLOW_SKILL_DIRS])
 
     path = tmp_path / "flow-completion.db"
     conn = fx.make_db(path)
