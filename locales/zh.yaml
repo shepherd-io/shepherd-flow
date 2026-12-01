@@ -288,6 +288,13 @@ commands:
   done_no_focus: "当前会话没有绑定需求，请指定 story_id（/验收 <story_id>）"
   done_ok: "✅ 需求已验收：{title}（{id}）"
   done_failed: "验收失败：{code} — {message}"
+  accept_card_sent: "✅ 验收卡已发出，请在卡片上点「确认验收」或「打回整改」。"
+  accept_card_pending: "该需求已有待决策的验收卡，请直接在卡片上操作。"
+  accept_card_not_resolved: "需求当前状态为 {status}，只有「执行完成 · 等待验收」才能发起验收。"
+  accept_card_already_done: "该需求已验收通过（done）。"
+  accept_card_no_confirmer: "未找到人类验收人；请先补「用户 ID」，或由人类执行 /验收 需求 ID。"
+  accept_card_no_channel: "验收卡通道不可用，请由人类执行 /验收 <story_id> 重试。"
+  accept_card_failed: "验收卡发送失败：{error}"
   # /archive 人类显式命令：天然显式 ⇒ 放行；但未完成的 Story 要**提示**（归档仍已执行）。
   archive_unfinished_note_unfinished: "· ⚠️ 注意：该 Story 未完成（状态 = {status}）—— 归档已执行，/continue {id} 可重新打开"
   archive_unfinished_note_zero_progress: "· ⚠️ 注意：尚无任何进展记录（零进展）"

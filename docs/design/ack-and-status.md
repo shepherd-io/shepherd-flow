@@ -331,13 +331,16 @@ Hermes 节流的是 **token 流式预览**（服务打字机手感，依据是 T
 [ ✅ 确认验收 ]  [ ↩️ 打回整改 ]
 ```
 
+- 人类在聊天里说「验收」/ `/验收 [story_id]` ⇒ 只**发卡**，不在聊天里直接改状态；
+  卡片回调再落 `done` / `in_progress`（不阻塞工具调用）。
+- 程序化验收走 API：`POST /v1/issues/{issueId}/transitions/confirm`（通过） /
+  `POST /v1/issues/{issueId}/transitions/reopen`（不通过，必须带 reason）。
 - 点「确认验收」⇒ 以**人类验收人**身份执行 `verify(pass)` ⇒ `done`；卡片同步变
   「✅ 验收通过」（绿，按钮消失，底部 note 审批人 + 回调时刻）。
 - 点「打回整改」⇒ `verify(reopen)` ⇒ `in_progress`；卡片变「↩️ 已打回」。
 - 验收人解析顺序：`verifier_uid` → `user_id`（人类提出者）→ 人类 `owner`；
   **owner 是执行 agent 时不作为验收人**。其他人类点按钮会被拒绝。
 - 无授权通道 / 无人类验收人 ⇒ 保持 `resolved`，发「等待验收」只读卡并提示 `/验收`。
-- `/验收 <story_id>` 是人类显式兜底命令（`/完成`、`/done`、`/accept` 为兼容别名）。
 
 **分层（与既有「出站途径统一」同一条纪律）**：
 

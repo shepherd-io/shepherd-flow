@@ -207,6 +207,8 @@ class ApprovalEngine:
         # approval_id → threading.Event（跨线程解锁；resolve set 后 pop，防泄漏）
         self._events: dict[str, threading.Event] = {}
         self._events_lock = threading.Lock()
+        # approval_id → TTL Timer（open_request 不等待决策时负责兜底过期）
+        self._timers: dict[str, threading.Timer] = {}
         ensure_schema(self._db_path)
 
     # ── 等待机制 · Waiting mechanism ──
@@ -225,6 +227,82 @@ class ApprovalEngine:
             ev.set()
 
     # ── 核心异步 API · Core async API ──
+
+    async def open_request(
+        self,
+        action: str,
+        target: str,
+        *,
+        risk_level: str = "P1",
+        requester: str = "",
+        chat_id: str = "",
+        context: dict | None = None,
+        timeout: int | float = 600,
+        adapter: Any | None = None,
+    ) -> ApprovalRequest:
+        """**只发卡、不等待**的审批请求 · Open an approval without blocking.
+
+        用于「人类说一句验收 / 归档，卡片先弹出来」这类交互：调用方要的是
+        **卡片已经发出**这一事实，而不是在工具线程里挂起十分钟。决策由卡片
+        回调落地（``story.complete`` 的验收动作在回调侧执行）。
+
+        与 :meth:`request` 的差别：
+        - 本方法返回时状态仍是 ``pending``（发送成功）或 ``timeout``（发送失败）；
+        - 通过 ``threading.Timer`` 在 TTL 到点后把仍 pending 的记录标 timeout，
+          防止没人理会的卡永久占住 ``has_pending``。
+        """
+        if risk_level not in VALID_RISK_LEVELS:
+            raise ValueError(f"invalid risk_level: {risk_level!r} (valid: {VALID_RISK_LEVELS})")
+
+        approval_id = f"apv-{uuid.uuid4().hex[:8]}"
+        req = ApprovalRequest(
+            id=approval_id,
+            action=action,
+            target=target,
+            risk_level=risk_level,
+            requester=requester,
+            chat_id=chat_id,
+            context=json.dumps(context, ensure_ascii=False) if context else "",
+            created_at=_now(),
+        )
+        self._insert(req)
+
+        # 必须先创建 event 再渲染（保证回调 resolve 晚于 event 创建）
+        self._get_event(approval_id)
+
+        if adapter is not None:
+            try:
+                sent = await adapter.send_approval_request(chat_id, req)
+                if not sent:
+                    print(
+                        f"[approval] adapter send returned False, fail-closed: {approval_id}",
+                        flush=True,
+                    )
+                    self._mark_timeout(approval_id)
+                    return self.get(approval_id) or req
+            except Exception as exc:
+                print(
+                    f"[approval] adapter send failed, fail-closed: {approval_id}: {exc}",
+                    flush=True,
+                )
+                self._mark_timeout(approval_id)
+                return self.get(approval_id) or req
+
+        if timeout and timeout > 0:
+            timer = threading.Timer(
+                float(timeout), self._expire_open_request, args=(approval_id,)
+            )
+            timer.daemon = True
+            self._timers[approval_id] = timer
+            timer.start()
+        return self.get(approval_id) or req
+
+    def _expire_open_request(self, approval_id: str) -> None:
+        """TTL 到点：只把仍 pending 的 ``open_request`` 标 timeout。"""
+        self._timers.pop(approval_id, None)
+        current = self.get(approval_id)
+        if current is not None and current.is_pending():
+            self._mark_timeout(approval_id)
 
     async def request(
         self,
@@ -326,6 +404,9 @@ class ApprovalEngine:
             conn.close()
 
         # 先更新 DB 再 set：保证等待方醒来读到的是最新状态
+        timer = self._timers.pop(approval_id, None)
+        if timer is not None:
+            timer.cancel()
         self._set_event(approval_id)
         return decision == "approve"
 

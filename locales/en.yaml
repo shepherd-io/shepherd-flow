@@ -295,6 +295,13 @@ commands:
   done_no_focus: "No bound requirement in this session. Specify one: /accept <story_id>"
   done_ok: "✅ Requirement accepted: {title} ({id})"
   done_failed: "Acceptance failed: {code} — {message}"
+  accept_card_sent: "✅ Acceptance card sent. Tap Accept or Send back on the card."
+  accept_card_pending: "This requirement already has a pending acceptance card. Please use it."
+  accept_card_not_resolved: "Requirement status is {status}; acceptance is only available in 'execution complete · awaiting acceptance'."
+  accept_card_already_done: "This requirement has already been accepted (done)."
+  accept_card_no_confirmer: "No human acceptor found. Add user_id or run /accept <story_id> as a human."
+  accept_card_no_channel: "Acceptance card channel unavailable. Please run /accept <story_id> again."
+  accept_card_failed: "Failed to send acceptance card: {error}"
   # /archive is an explicit human command ⇒ allowed; unfinished Stories still get a note
   # (the archive IS executed).
   archive_unfinished_note_unfinished: "· ⚠️ Note: this Story is not finished (status = {status}) — the archive WAS executed; /continue {id} reopens it"

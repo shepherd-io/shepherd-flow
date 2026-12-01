@@ -33,10 +33,11 @@ class FakeAdapter:
         self.resolved.append((chat_id, req))
 
 
-def _story():
+def _story(status: str = "resolved"):
     return SimpleNamespace(
         title="验收卡测试",
         flow="coding-flow",
+        status=status,
         user_id="human-1",
         verifier_uid="",
         owner="agent-alpha",
@@ -52,7 +53,7 @@ def engine(tmp_path):
 def _stub_side_effects(monkeypatch):
     calls = []
 
-    async def fake_verify(story_id, confirmer, *, decision="pass", reason=""):
+    def fake_verify(story_id, confirmer, *, decision="pass", reason=""):
         calls.append((story_id, confirmer, decision, reason))
         return SimpleNamespace(ok=True, code="", data={})
 
@@ -78,19 +79,19 @@ async def test_approve_accepts_and_runs_verify_as_human(engine, _stub_side_effec
     issue_flow.set_approval_deps(engine, adapter)
     issue_flow.set_approval_context("oc_chat", "muyangren")
 
-    task = asyncio.create_task(
-        issue_flow._request_completion_approval(_story(), "story-accept-1")
+    result = await issue_flow.request_acceptance_card(
+        "story-accept-1", story=_story()
     )
-    await asyncio.sleep(0.05)
+    assert result["outcome"] == "sent"
     assert adapter.sent, "验收授权卡应已发出"
     chat_id, req = adapter.sent[0]
     assert chat_id == "oc_chat"
     assert req.action == "story.complete"
     assert req.target == "Story story-accept-1"
 
-    await engine.resolve(req.id, "approve", decided_by="ou_human")
-    result = await task
-    assert result["outcome"] == "approved"
+    applied = issue_flow.apply_acceptance_decision(req, "approve")
+    assert applied["ok"] is True
+    assert applied["outcome"] == "approved"
     assert _stub_side_effects == [
         ("story-accept-1", "human-1", "pass", "")
     ]
@@ -102,23 +103,38 @@ async def test_reject_sends_back_for_rework(engine, _stub_side_effects):
     issue_flow.set_approval_deps(engine, adapter)
     issue_flow.set_approval_context("oc_chat", "muyangren")
 
-    task = asyncio.create_task(
-        issue_flow._request_completion_approval(_story(), "story-accept-2")
+    result = await issue_flow.request_acceptance_card(
+        "story-accept-2", story=_story()
     )
-    await asyncio.sleep(0.05)
+    assert result["outcome"] == "sent"
     _, req = adapter.sent[0]
 
-    await engine.resolve(req.id, "reject", decided_by="ou_human")
-    result = await task
-    assert result["outcome"] == "reworked"
+    applied = issue_flow.apply_acceptance_decision(req, "reject")
+    assert applied["ok"] is True
+    assert applied["outcome"] == "reworked"
     assert _stub_side_effects[0][2] == "reopen"
     assert "退回整改" in _stub_side_effects[0][3]
 
 
 @pytest.mark.asyncio
+async def test_not_resolved_does_not_send_card(engine):
+    adapter = FakeAdapter()
+    issue_flow.set_approval_deps(engine, adapter)
+    issue_flow.set_approval_context("oc_chat", "muyangren")
+
+    result = await issue_flow.request_acceptance_card(
+        "story-accept-3", story=_story(status="in_progress")
+    )
+    assert result["outcome"] == "not_resolved"
+    assert adapter.sent == []
+
+
+@pytest.mark.asyncio
 async def test_no_channel_keeps_resolved_without_card(engine):
     issue_flow.set_approval_deps(None, None)
-    result = await issue_flow._request_completion_approval(_story(), "story-accept-3")
+    result = await issue_flow.request_acceptance_card(
+        "story-accept-4", story=_story()
+    )
     assert result["outcome"] == "no_channel"
 
 

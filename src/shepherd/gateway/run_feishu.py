@@ -864,6 +864,8 @@ from shepherd.tools.issue_flow import (
     set_advance_callbacks as story_flow_set_advance_callbacks,
     set_approval_context as story_flow_set_approval_context,
     set_approval_deps as story_flow_set_approval_deps,
+    apply_acceptance_decision as story_flow_apply_acceptance_decision,
+    request_acceptance_card as story_flow_request_acceptance_card,
 )
 # ➕ 会话风暴熔断告警出口（P0 · 设计 §L2.5 兜底）—— 熔断是**持久事实**（已落库），
 #    告警是**推送动作**；出口不接 ⇒ 人类收不到（只记日志 = 可发现的缺失）。
@@ -3408,6 +3410,24 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
                 )
                 return None
 
+    # 验收卡：先把决策落到生命周期状态，再 resolve 审批（卡片回执才不说空话）
+    if getattr(req, "action", "") == "story.complete":
+        try:
+            applied = story_flow_apply_acceptance_decision(req, callback.action)
+        except Exception as exc:  # noqa: BLE001 - 卡片回调不得炸
+            print(
+                f"[card_action] acceptance apply failed for {approval_id}: {exc}",
+                flush=True,
+            )
+            return None
+        if not applied.get("ok"):
+            print(
+                f"[card_action] acceptance apply rejected for {approval_id}: "
+                f"{applied.get('code')} {applied.get('message')}",
+                flush=True,
+            )
+            return None
+
     # fire-and-forget：提交后台线程执行 resolve（不等待结果）· Submit & return
     _CARD_EXECUTOR.submit(_run_resolve_background, callback)
     # decided_by 用 _display_name 解析（命中名字缓存显示飞书名字，否则回退 open_id）
@@ -4337,6 +4357,53 @@ def _stop_msg_worker() -> None:
 _HELP_COMMAND_ENABLED = True
 
 
+def _open_acceptance_card(chat_id: str, user_id: str, target_id: str) -> str:
+    """人类说「验收」→ 发验收授权卡（只发卡，不替人做决定）.
+
+    与 ``/archive`` 的授权卡同范式：卡片弹出后由人类点按钮；批准/打回由
+    卡片回调落地。这里只负责把卡发到当前会话，并把人话结果返回给聊天。
+    """
+    t = reporter.locales.t
+    try:
+        from shepherd.flow.db import ensure_schema, get_issue_opt
+
+        ensure_schema()
+        story = get_issue_opt(target_id)
+    except Exception as exc:  # noqa: BLE001 - 查库失败按发送失败告知
+        return t("commands.accept_card_failed", error=str(exc))
+    if story is None:
+        return t("commands.story_not_found", id=target_id)
+
+    story_flow_set_approval_context(chat_id, PROFILE)
+    try:
+        result = _run_async(
+            story_flow_request_acceptance_card(target_id, story=story), timeout=30
+        )
+    except Exception as exc:  # noqa: BLE001 - 网络/审批库异常不炸消息线程
+        return t("commands.accept_card_failed", error=str(exc))
+
+    outcome = str(result.get("outcome") or "")
+    if outcome == "sent":
+        return t("commands.accept_card_sent")
+    if outcome == "pending":
+        return t("commands.accept_card_pending")
+    if outcome == "already_done":
+        return t("commands.accept_card_already_done")
+    if outcome == "not_resolved":
+        return t(
+            "commands.accept_card_not_resolved",
+            status=str(result.get("status") or "-"),
+        )
+    if outcome == "no_confirmer":
+        return t("commands.accept_card_no_confirmer")
+    if outcome == "no_channel":
+        return t("commands.accept_card_no_channel")
+    return t(
+        "commands.accept_card_failed",
+        error=str(result.get("error") or outcome or "unknown"),
+    )
+
+
 def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> None:
     """后台串行处理单条飞书消息 · Process one Feishu message in background worker.
 
@@ -4534,63 +4601,34 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         _mark_processed(message_id)
         return
 
-    # ── /验收 [story_id]: 人类验收（resolved → done）──
-    #    执行侧（智能体）只能把需求推进到 resolved；done 必须由人类验收。
-    #    这是与 /archive 并列的人类显式动作：/archive 收纳，/验收 验收。
-    if text.strip().startswith(("/验收", "/accept", "/完成", "/done")):
+    # ── 验收（人类说「验收」/ /验收 [story_id]）──
+    #    与归档同范式：不在聊天里直接改状态，而是弹出验收授权卡；
+    #    人类在卡上点「确认验收 / 打回整改」，回调再落 done / in_progress。
+    #    `/完成`、`/done`、`/accept` 保留为兼容别名。
+    _accept_text = text.strip()
+    _accept_plain = re.fullmatch(
+        r"验收(?:\s+(story-[A-Za-z0-9_-]+))?", _accept_text
+    )
+    _accept_slash = _accept_text.startswith(("/验收", "/accept", "/完成", "/done"))
+    if _accept_plain or _accept_slash:
         t = reporter.locales.t
-        parts = text.strip().split(maxsplit=1)
-        target_id = parts[1].strip() if len(parts) >= 2 else _get_session_story(chat_id, user_id)
+        if _accept_plain:
+            target_id = _accept_plain.group(1) or _get_session_story(chat_id, user_id)
+        else:
+            parts = _accept_text.split(maxsplit=1)
+            target_id = (
+                parts[1].strip()
+                if len(parts) >= 2
+                else _get_session_story(chat_id, user_id)
+            )
         if not target_id:
             _deliver_out(chat_id, t("commands.done_no_focus"), kind=KIND_RESPONSE)
         else:
-            try:
-                from shepherd.flow import commands as flow_commands
-                from shepherd.flow import subjects as flow_subjects
-                from shepherd.flow.db import get_issue_opt
-
-                res = flow_commands.verify(
-                    flow_subjects.Credential(uid=user_id, verified=True),
-                    story_id=target_id,
-                    decision="pass",
-                )
-                story = get_issue_opt(target_id)
-                if story is None:
-                    _deliver_out(
-                        chat_id,
-                        t("commands.story_not_found", id=target_id),
-                        kind=KIND_RESPONSE,
-                    )
-                elif res.ok:
-                    form = story_card.completed_form(
-                        title=story.title,
-                        story_id=target_id,
-                        flow=story.flow or "",
-                        operator=sender.get("name") or _display_name(user_id) or user_id,
-                        locale=reporter.locales.lang,
-                        agent=getattr(reporter, "agent", "") or "",
-                    )
-                    if not _deliver_story_card(
-                        chat_id, form, event="done", story_id=target_id
-                    ):
-                        _deliver_out(
-                            chat_id,
-                            t("commands.done_ok", title=story.title, id=target_id),
-                            kind=KIND_FRAMEWORK_EVENT,
-                        )
-                else:
-                    message = str(res.data.get("message") or res.code or "unknown")
-                    _deliver_out(
-                        chat_id,
-                        t("commands.done_failed", code=res.code, message=message),
-                        kind=KIND_RESPONSE,
-                    )
-            except Exception as exc:  # noqa: BLE001 - 人类命令不炸网关
-                _deliver_out(
-                    chat_id,
-                    t("commands.done_failed", code="exception", message=str(exc)),
-                    kind=KIND_RESPONSE,
-                )
+            _deliver_out(
+                chat_id,
+                _open_acceptance_card(chat_id, user_id, target_id),
+                kind=KIND_RESPONSE,
+            )
         _mark_processed(message_id)
         return
 
