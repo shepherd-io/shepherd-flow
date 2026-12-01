@@ -269,7 +269,8 @@ class TestCotPrivateChat:
         assert call["toolCallId"] == "t1"
         assert call["toolCallName"] == "read_file"
         assert call["icon"] == "default"
-        assert call["title"], "标题取状态层的 _tool_label（不许空）"
+        assert call["title"], "标题取状态层的工具行（不许空）"
+        assert "a.py" in call["title"], "折叠标题 = 工具名 + 截断的参数预览（与 txt 工具行同源）"
 
     def test_timestamps_strictly_increasing_and_content_is_json_string(self, home):
         set_mode(home, "cot")
@@ -327,6 +328,7 @@ class TestCotGroupLobby:
         assert adapter.created == ["oc_group"], "show_tool_progress=false 也要有 CoT"
         assert adapter.texts == [], "群里不出文本工具组"
         assert "TOOL_CALL_RESULT" not in adapter.event_types(), "群聊不带结果预览"
+        assert "a.py" not in adapter.payloads("TOOL_CALL_START")[0]["title"], "群聊折叠标题不带参数预览"
 
     def test_heartbeat_not_opened_by_cot(self, home):
         """心跳沿用 ``show_tool_progress`` 门禁 ⇒ 群聊仍静默（cot 不放开它）."""
@@ -566,7 +568,7 @@ class TestCotLifecycle:
 
 class TestCotPrivacy:
 
-    def test_never_sends_tool_args_or_reasoning(self, home):
+    def test_no_structured_args_or_reasoning_events(self, home):
         set_mode(home, "cot")
         adapter = FakeCotAdapter()
         rep = reporter(adapter)
@@ -578,7 +580,8 @@ class TestCotPrivacy:
         assert "TOOL_CALL_ARGS" not in types
         assert not any(t.startswith("REASONING") for t in types)
         joined = json.dumps(adapter.events(), ensure_ascii=False)
-        assert "cat ~/.ssh/id_rsa" not in joined, "原始参数绝不上屏"
+        # 人类可读的截断预览与 txt 工具行同源；但**结构化参数对象**不整包上屏。
+        assert '"command":' not in joined, "结构化参数对象绝不上屏（只允许预览串）"
 
     def test_preview_is_trimmed_and_masked(self, home):
         set_mode(home, "cot")

@@ -1759,7 +1759,14 @@ class FeishuStatusReporter(StatusReporter):
             chat,
             call_id=call_id,
             tool_name=tool_name,
-            title=self._tool_label(tool_name, args),
+            # 折叠标题与 txt 工具行同源：工具名 + 截断的参数预览（用户 2026-12-01 反馈）。
+            # 群聊只留标签：群里不受 show_tool_progress 限制，参数预览默认不出群（与
+            # 「群聊不带结果预览」同一条隐私边界）。敏感键值再掩码一层。
+            title=feishu_cot.mask_secrets(
+                self._tool_label(tool_name, args)
+                if self._in_group()
+                else self.tool_digest_line(tool_name, args)
+            ),
             agent=self._mode_agent(),
             anchor=self._topic_anchor(),
         )
