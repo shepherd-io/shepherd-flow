@@ -350,7 +350,14 @@ class TestSend:
         assert sent == []
 
 
-# ── 已决策卡 · Resolved card (v2: 标题去重) ──
+# ── 已决策卡 · Resolved card (v2: 标题去重 + 三段式) ──
+
+def _note_text(card) -> str:
+    """已决策卡底部 note 文案（三段式的第三段）."""
+    note = card["elements"][-1]
+    assert note["tag"] == "note", f"底部必须是 note: {note}"
+    return note["elements"][0]["content"]
+
 
 class TestBuildResolvedCard:
     def test_approved_title_single_checkmark(self):
@@ -371,27 +378,65 @@ class TestBuildResolvedCard:
         assert title.count("❌") == 1, f"标题不得重复 ❌: {title!r}"
         assert "❌ ❌" not in title
 
+    def test_original_title_kept_after_decision_label(self):
+        """原标题接在决策标签之后（同一会话里能认出是哪张卡），不是替换掉."""
+        from src.shepherd.locales import LocaleManager
+
+        card = FeishuApprovalAdapter.build_resolved_card(
+            decision="approve", title="⚠️ 确认删除 Story？", locale="zh"
+        )
+        title = card["header"]["title"]["content"]
+        assert title.startswith(LocaleManager("zh").t("approval.approved"))
+        assert "确认删除 Story？" in title
+
     def test_approved_by_locale(self):
-        """文案纯单语（docs/design/i18n.md）：zh「审批人」/ en「Approved by」."""
+        """文案纯单语（docs/design/i18n.md）：zh「审批人」/ en「Approver」."""
         card = FeishuApprovalAdapter.build_resolved_card(
             decision="approve", decided_by="user", locale="zh"
         )
-        content = card["elements"][0]["content"]
+        content = _note_text(card)
         assert "审批人" in content
-        assert "Approved by" not in content  # 运行时单语言：zh 不再混排英文
+        assert "Approver:" not in content  # 运行时单语言：zh 不混排英文
         assert "user" in content
 
         card_en = FeishuApprovalAdapter.build_resolved_card(
             decision="approve", decided_by="Approver", locale="en"
         )
-        content_en = card_en["elements"][0]["content"]
-        assert "Approved by" in content_en
+        content_en = _note_text(card_en)
+        assert "Approver:" in content_en
         assert "审批人" not in content_en
         assert "Approver" in content_en
 
     def test_decided_by_fallback_dash(self):
         card = FeishuApprovalAdapter.build_resolved_card(decision="approve", locale="zh")
-        assert "—" in card["elements"][0]["content"]
+        assert "—" in _note_text(card)
+
+    def test_note_carries_approver_and_callback_time(self):
+        """底部 = 审批人 · 审批时间（YYYY-MM-DD HH:MM）—— 三段式的第三段."""
+        card = FeishuApprovalAdapter.build_resolved_card(
+            decision="approve", decided_by="张三", decided_at="2026-12-01 17:20", locale="zh"
+        )
+        note = _note_text(card)
+        assert "审批人：张三" in note
+        assert "审批时间：2026-12-01 17:20" in note
+        assert " · " in note
+
+    def test_note_accepts_datetime(self):
+        from datetime import datetime
+
+        card = FeishuApprovalAdapter.build_resolved_card(
+            decision="reject", decided_by="x", decided_at=datetime(2026, 12, 1, 7, 5), locale="zh"
+        )
+        assert "审批时间：2026-12-01 07:05" in _note_text(card)
+
+    def test_pending_card_has_no_note(self):
+        """待决策卡没有底部（底部只在已决策卡出现）."""
+        card = FeishuApprovalAdapter.build_card(make_req())
+        assert all(e.get("tag") != "note" for e in card["elements"])
+
+    def test_no_buttons_after_decision(self):
+        card = FeishuApprovalAdapter.build_resolved_card(decision="approve", locale="zh")
+        assert all(e.get("tag") != "action" for e in card["elements"])
 
 
 # ── Story 删除专用卡 · Story delete card ──

@@ -17,6 +17,7 @@ import ast
 import asyncio
 import json
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -49,6 +50,8 @@ def _extract_functions(names):
     ns = {
         "json": json,
         "print": print,
+        # 审批时间 = 卡片回调到达时刻（_handle_approval_engine_callback 内 time.strftime）
+        "time": time,
         # _handle_card_action 复用 FeishuApprovalAdapter._normalize_value（循环剥层）
         "FeishuApprovalAdapter": FeishuApprovalAdapter,
         # 名字缓存（v2）：_remember_sender_name / _display_name 引用共享 dict

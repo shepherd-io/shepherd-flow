@@ -3115,13 +3115,17 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
     解析 + 校验 + 调度 + 构建响应，全部同步快速操作；resolve 通过共享
     `_CARD_EXECUTOR` 后台异步执行（fire-and-forget），回调立即返回。
 
-    返回决策信息 `{"decision": "approve"|"reject", "decided_by": str}`
-    供 `on_card_action` 构建 resolved card；校验失败返回 None（拒绝处理）。
+    返回决策信息 `{"decision": "approve"|"reject", "decided_by": str, "req": ApprovalRequest,
+    "decided_at": str}` 供 `on_card_action` 构建 resolved card；
+    校验失败返回 None（拒绝处理）。
 
     权限校验 · Permission checks:
     1. 操作者 open_id 授权（未授权点按钮 → 拒绝并记录）
     2. 回调 chat 与审批请求 chat 匹配（不匹配 → 拒绝）
     """
+    # 审批时间 = **卡片回调到达时刻**（不是 DB 的 resolved_at）：在第一行取，
+    # 后面解析/校验/调度耗时不会让时间漂移。
+    callback_at = time.strftime("%Y-%m-%d %H:%M", time.localtime())
     callback = feishu_approval_adapter.parse_callback(raw)
     if callback is None or callback.approval_id != approval_id:
         print(f"[card_action] approval callback parse failed: {approval_id}", flush=True)
@@ -3162,7 +3166,13 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
     # fire-and-forget：提交后台线程执行 resolve（不等待结果）· Submit & return
     _CARD_EXECUTOR.submit(_run_resolve_background, callback)
     # decided_by 用 _display_name 解析（命中名字缓存显示飞书名字，否则回退 open_id）
-    return {"decision": callback.action, "decided_by": _display_name(callback.decided_by)}
+    return {
+        "decision": callback.action,
+        "decided_by": _display_name(callback.decided_by),
+        # 三段式：主体逐字留存要靠 req（缓存未命中时重建）+ 回执底部要审批时间
+        "req": req,
+        "decided_at": callback_at,
+    }
 
 
 async def _resolve_approval_and_notify(callback) -> None:
@@ -3221,6 +3231,9 @@ def on_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse:
                 decision=decision["decision"],
                 decided_by=decision["decided_by"],
                 locale=feishu_approval_adapter.locales.lang,
+                # 三段式：原文请求（缓存未命中时重建正文）+ 回调到达时刻
+                req=decision.get("req"),
+                decided_at=decision.get("decided_at", ""),
             )
             response.card = card
         except Exception as exc:

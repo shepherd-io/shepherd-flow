@@ -427,6 +427,37 @@ DM 与升级前的群聊会话照旧命中）；话题绑定**另起一张表** 
 
 **验证**：`pytest tests/test_feishu_cot.py -q`。
 
+### 8.4 审批卡三段式：头部状态 / 主体逐字留存 / 底部审批人
+
+审批卡发出去之后会**就地变成决策结果**（卡片回调返回更新后的卡片），因此卡片按
+三段组织，每段只承担一件事：
+
+- **头部**：待决策 = 橙/红（按风险等级）+ 原标题；已决策 = 绿/红 + 「已批准 / 已拒绝」，
+  决策标签之后接原标题 —— 同一个会话里能一眼看出批的是哪张卡。
+- **主体**：发送时把正文拆成 `body_main` + 末段**状态句**（如「此操作需要您的授权。」）；
+  待决策卡 = 两者拼接；决策后 = `body_main`（**逐字不变**）+ 决策状态句 ——
+  只替换末段，正文一个字符都不动。
+  - 主体靠**发送成功后的缓存**保证逐字一致：按 `approval_id` 的进程内 LRU（256 条）。
+  - 进程重启 / LRU 淘汰 ⇒ 缓存缺失 ⇒ 用请求事实重建，并留一行
+    `[approval] body_main cache miss — rebuilt from request: <id>` —— **不静默**：
+    用户至少能从日志看出「这张卡的正文是重建的」。
+- **底部**：已决策卡加 `note`：`审批人：X · 审批时间：YYYY-MM-DD HH:MM`；待决策卡没有这段。
+- **审批时间 = 卡片回调到达时刻**（不是库里的 `resolved_at`）：人点按钮那一瞬间才是他
+  以为的「审批时间」。
+- **按钮**：决策后移除，其余布局不动（决策后不可再操作）。
+
+分工 · Ownership：正文拆分与缓存、`req` / 决策人 / 回调时刻的传参在
+`src/shepherd/approval/adapters.py`（`build_approval_body` / `cache_body_main` /
+`build_resolved_card`）；卡片 JSON（元素顺序、`note`、配色）只在
+`src/shepherd/gateway/feishu_card.py`；回调侧取时间在 `src/shepherd/gateway/run_feishu.py`
+（`_handle_approval_engine_callback`）。文案仍全部走 `locales.t()`（`approval.*`），
+结构里不写字。
+
+卡片 1.0 的底部用 `note` 元素；卡片 2.0 换成普通文本 + `text_size: notation` + 灰色，
+**位置不变**（二选一，按当前卡片版本）。
+
+**验证**：`python3 -m pytest tests/test_approval_card_three_section.py tests/test_approval_adapters.py -q`。
+
 ---
 
 ## 九、代码位置
@@ -482,6 +513,9 @@ python3 -m pytest tests/test_feishu_list_messages.py -q
 
 # 启动就绪播报（就绪判据 / 标记文件 / 文案 / 网关接线 / 兜底脚本）
 python3 -m pytest tests/test_readiness.py tests/test_startup_notify.py -q
+
+# 审批卡三段式（主体逐字留存 / 缓存与重建 / 底部审批人 · 回调时刻）
+python3 -m pytest tests/test_approval_card_three_section.py -q
 
 # 全量
 python3 -m pytest tests/ -q

@@ -351,7 +351,11 @@ approval:
   timeout: "⏰ 审批超时"
   timeout_note: "（未决策，按拒绝处理）"
   receipt_line: "**{action}** — {target}"
-  decided_by: "**审批人**: {decided_by}"
+  decided_by: "审批人：{decided_by}"
+  decided_at: "审批时间：{decided_at}"
+  # 决策后的末段状态句（替换待决策卡的「此操作需要您的授权。」）
+  decision_sentence_approved: "此操作已获批准。"
+  decision_sentence_rejected: "此操作已被拒绝。"
   # B 类审批（人类决策 · 持久对象 + 事件）· Class-B approval (human decision)
   # 判据：这件事能不能等 —— 能等小时/天级走 B 类，秒级危险动作走 A 类。
   b_request_signal: "⏳ 待人类放行 — story {story_id} / phase {phase}：{reason}"

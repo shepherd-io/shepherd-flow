@@ -15,6 +15,7 @@
 """
 import ast
 import json
+import re
 import sys
 import time
 import types
@@ -416,10 +417,22 @@ def _engine_raw(approval_id="apv-1", operator_open_id="ou_approver", chat_id="oc
 
 
 # ── D1: fire-and-forget — 回调立即返回决策信息，不等待 resolve ──
+def _assert_decision_info(result, decided_by):
+    """决策信息断言（三段式：decision / decided_by / req / 回调时刻）."""
+    assert {k: result[k] for k in ("decision", "decided_by")} == {
+        "decision": "approve",
+        "decided_by": decided_by,
+    }
+    # req 传给 resolved card：缓存未命中时靠它重建主体与标题
+    assert result["req"] is not None
+    # 审批时间 = 卡片回调到达时刻（YYYY-MM-DD HH:MM）
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", result["decided_at"]), result["decided_at"]
+
+
 def test_engine_callback_fire_and_forget_returns_immediately(capsys):
     fake_executor = _setup_engine_globals(req=_FakeReq())
     result = _handle_approval_engine_callback(_engine_raw(), "apv-1")
-    assert result == {"decision": "approve", "decided_by": "ou_approver"}
+    _assert_decision_info(result, "ou_approver")
     assert len(fake_executor.submitted) == 1, "resolve 必须提交后台线程执行"
     out = capsys.readouterr().out
     assert "unauthorized" not in out
@@ -434,7 +447,7 @@ def test_handle_card_action_double_encoded_value_routes_to_engine(capsys):
         {"shepherd_action": "approve", "approval_id": "apv-1"}
     ))
     result = _handle_card_action(raw)
-    assert result == {"decision": "approve", "decided_by": "ou_approver"}
+    _assert_decision_info(result, "ou_approver")
     assert len(fake_executor.submitted) == 1, "resolve 必须提交后台线程执行"
     out = capsys.readouterr().out
     assert "invalid value" not in out
@@ -473,7 +486,7 @@ def test_engine_callback_unauthorized_operator_rejected(capsys):
 def test_engine_callback_no_whitelist_allows_any_operator(capsys):
     fake_executor = _setup_engine_globals(req=_FakeReq())  # allowed_users=None → {}
     result = _handle_approval_engine_callback(_engine_raw(operator_open_id="ou_anyone"), "apv-1")
-    assert result == {"decision": "approve", "decided_by": "ou_anyone"}
+    _assert_decision_info(result, "ou_anyone")
     assert len(fake_executor.submitted) == 1
 
 
@@ -574,15 +587,24 @@ def test_on_card_action_unauthorized_no_card(capsys):
 
 
 # ── F3: build_resolved_card 结构正确（适配器层直测） ──
+def _card_note_text(card):
+    """取已决策卡底部 note 文案（三段式的第三段）."""
+    note = card["elements"][-1]
+    assert note["tag"] == "note", f"底部必须是 note 元素: {note}"
+    return note["elements"][0]["content"]
+
+
 def test_build_resolved_card_approve():
     from shepherd.approval.adapters import FeishuApprovalAdapter
 
     card = FeishuApprovalAdapter.build_resolved_card(
-        decision="approve", decided_by="ou_approver", locale="zh"
+        decision="approve", decided_by="ou_approver", decided_at="2026-12-01 17:20", locale="zh"
     )
     assert card["header"]["template"] == "green"
     assert "已批准" in card["header"]["title"]["content"]
-    assert "ou_approver" in card["elements"][0]["content"]
+    note = _card_note_text(card)
+    assert "ou_approver" in note
+    assert "2026-12-01 17:20" in note
     assert "actions" not in str(card.get("elements", [])), "resolved card 不应含按钮"
 
 
@@ -590,11 +612,13 @@ def test_build_resolved_card_reject():
     from shepherd.approval.adapters import FeishuApprovalAdapter
 
     card = FeishuApprovalAdapter.build_resolved_card(
-        decision="reject", decided_by="ou_rejector", locale="zh"
+        decision="reject", decided_by="ou_rejector", decided_at="2026-12-01 17:25", locale="zh"
     )
     assert card["header"]["template"] == "red"
     assert "已拒绝" in card["header"]["title"]["content"]
-    assert "ou_rejector" in card["elements"][0]["content"]
+    note = _card_note_text(card)
+    assert "ou_rejector" in note
+    assert "2026-12-01 17:25" in note
 
 
 # ── F4: 名字解析 _display_name（缓存命中返回名字，未命中回退 open_id） ──
@@ -637,3 +661,26 @@ def test_on_card_action_resolved_card_shows_display_name(capsys):
     # _FakeApprovalAdapter.build_resolved_card 返回 {**_kwargs} → decided_by 即传入值
     assert resp.card.data["decided_by"] == "user"
     _sender_name_cache.clear()
+
+
+# ── F6: on_card_action 把 req + 回调时刻传进 resolved card（三段式接线） ──
+def test_on_card_action_passes_req_and_callback_time(capsys):
+    req = _FakeReq(chat_id="oc_expected_chat")
+    _setup_engine_globals(req=req)
+    raw = {
+        "event": {
+            "type": "card.action.trigger",
+            "action": {
+                "value": {"shepherd_action": "approve", "approval_id": "apv-1"},
+                "tag": "button",
+            },
+            "operator": {"open_id": "ou_approver"},
+            "context": {"open_chat_id": "oc_expected_chat"},
+        }
+    }
+    resp = _on_card_action(_FakeTrigger(raw))
+    assert resp is not None and resp.card is not None
+    # req 透传（缓存未命中时靠它重建主体）—— 同一个对象，不是重新查询的结果
+    assert resp.card.data["req"] is req
+    # 审批时间 = 回调到达时刻（不是 DB 的 resolved_at）
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", resp.card.data["decided_at"])

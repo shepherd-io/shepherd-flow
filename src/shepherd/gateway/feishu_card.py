@@ -22,7 +22,8 @@
     - :func:`build_card` —— 终态 / 通道交付卡（标题 + 正文 + 字段 + 语义状态配色）
     - :func:`build_non_self_card` —— 非本体消息卡（「邮件投递」：有来源 / 有标题 / 有边界）
     - :func:`build_approval_card` —— 审批交互卡（按钮 value 含 ``shepherd_action``）
-    - :func:`build_approval_resolved_card` —— 已决策审批卡（按钮移除）
+    - :func:`build_approval_resolved_card` —— 已决策审批卡（三段式：头部决策态 +
+      **主体逐字留存** + 底部「审批人 · 审批时间」；按钮移除）
     - :func:`render_rich` —— **通道协议**入口：平台无关意图 ⇒ 卡片 JSON
 
 > 文案**不**在本模块：卡片里的字由调用方按 locale 给（审批层的
@@ -200,18 +201,59 @@ def build_approval_card(*, title: str, body: str, status: str, actions: tuple[Ac
     }
 
 
-def build_approval_resolved_card(
-    *, decision: str, decided_by: str = "", locale: str | None = None
-) -> dict:
-    """已决策审批卡 · Resolved approval card（按钮移除 + 显示决策结果）.
+def _format_decided_at(value: Any) -> str:
+    """审批时间的显示形态 · Normalize the decision timestamp.
 
-    对齐 Hermes ``_build_resolved_approval_card``（gateway/platforms/feishu.py L2006）：
-    卡片回调响应中返回更新后的卡片，客户端立即同步显示决策结果（按钮消失即置灰，
+    审批时间 = **卡片回调到达时刻**（调用方给的 ``datetime`` 或已格式化的字符串）；
+    这里只负责归一成 ``YYYY-MM-DD HH:MM``。无值 ⇒ 空串（底部只显示审批人）。
+    """
+    if not value:
+        return ""
+    if hasattr(value, "strftime"):
+        try:
+            return value.strftime("%Y-%m-%d %H:%M")
+        except Exception:  # noqa: BLE001 - 格式化失败 ⇒ 不显示时间，不炸回调
+            return ""
+    return str(value).strip()
+
+
+def _decision_note(t: Any, decided_by: str, decided_at: Any) -> str:
+    """底部 note 文案：``审批人：X · 审批时间：YYYY-MM-DD HH:MM`` · Footer note."""
+    approver = (decided_by or "").strip() or "—"
+    parts = [t("approval.decided_by", decided_by=approver)]
+    when = _format_decided_at(decided_at)
+    if when:
+        parts.append(t("approval.decided_at", decided_at=when))
+    return " · ".join(parts)
+
+
+def build_approval_resolved_card(
+    *,
+    decision: str,
+    body_main: str = "",
+    title: str = "",
+    decided_by: str = "",
+    decided_at: Any = "",
+    locale: str | None = None,
+) -> dict:
+    """已决策审批卡 · Resolved approval card（三段式 · 按钮移除）.
+
+    结构（三段式 · Three sections）::
+
+        ┌ ✅ 已批准 · 原标题              ← 头部：绿/红 + 决策标签（待决策是橙/红 + 原标题）
+        │ {body_main}                    ← 主体：**与发送时逐字相同**（一个字符都不动）
+        │ {决策状态句}                    ← 末段状态句被替换（原「需要您的授权」→ 决策结果）
+        └ 审批人：X · 审批时间：…          ← 底部 note（待决策卡没有这一行）
+
+    卡片回调响应里返回更新后的卡片，客户端立即同步显示决策结果（按钮消失即置灰，
     所有客户端看到同一状态）。不包含按钮 — 决策后不可再操作。
 
     Args:
         decision: ``'approve'`` | ``'reject'``
+        body_main: 审批**主体**（不含末段状态句；空 ⇒ 不渲染正文，只有底部）
+        title: 原标题（接在决策标签之后，便于同一会话里辨识是哪张卡）
         decided_by: 决策人标识（飞书 open_id 或用户名）
+        decided_at: 审批时间（**卡片回调到达时刻**，字符串或 ``datetime``）
         locale: 语言（默认 env → en）
     """
     lm = LocaleManager(locale)
@@ -220,18 +262,31 @@ def build_approval_resolved_card(
     # 标题去重 — locale 文案自带 ✅/❌（approval.approved / approval.rejected），
     # 不再硬编码 icon 前缀，避免出现 "✅ ✅ 已批准"。
     label = t("approval.approved") if approved else t("approval.rejected")
+    head_title = f"{label} · {title.strip()}" if title.strip() else label
+
+    elements: list[dict[str, Any]] = []
+    body = body_main if (body_main or "").strip() else ""
+    if body:
+        sentence = (
+            t("approval.decision_sentence_approved")
+            if approved
+            else t("approval.decision_sentence_rejected")
+        )
+        elements.append({"tag": "markdown", "content": f"{body}\n\n{sentence}"})
+    # 底部（1.0 用 note）：审批人 + 回调时刻。待决策卡（build_approval_card）没有这段。
+    elements.append({
+        "tag": "note",
+        "elements": [
+            {"tag": "plain_text", "content": _decision_note(t, decided_by, decided_at)}
+        ],
+    })
     return {
         "config": {"wide_screen_mode": True},
         "header": {
             "template": "green" if approved else "red",
-            "title": {"content": label, "tag": "plain_text"},
+            "title": {"content": head_title, "tag": "plain_text"},
         },
-        "elements": [
-            {
-                "tag": "markdown",
-                "content": t("approval.decided_by", decided_by=decided_by or "—"),
-            },
-        ],
+        "elements": elements,
     }
 
 

@@ -46,6 +46,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -150,8 +152,81 @@ class ApprovalAdapter:
 
 
 # ══════════════════════════════════════════════════════════════════════
+# 正文缓存 · Body cache（审批卡三段式：主体逐字留存）
+# ══════════════════════════════════════════════════════════════════════
+# 为什么 · Why：决策后重渲染卡片，正文字段必须与发送时**逐字相同**。卡片 JSON
+# 属于平台侧，审批层只缓存「主体」（不含末段状态句），回调时按 ``approval_id``
+# 取回；进程重启 / LRU 淘汰 ⇒ 未命中 ⇒ 用请求事实**重建并留日志**（不静默）。
+BODY_MAIN_CACHE_MAX = 256
+_body_main_cache: "OrderedDict[str, str]" = OrderedDict()
+_body_main_lock = threading.Lock()
+
+
+def cache_body_main(approval_id: str, body_main: str) -> None:
+    """缓存审批主体正文（按 ``approval_id`` 的进程内 LRU）· Cache body_main.
+
+    只在**发送成功之后**调用（发送失败 ⇒ 那张卡不存在，缓存无意义）。
+    容量 ``BODY_MAIN_CACHE_MAX``（256），超限淘汰最久未用。
+    """
+    key = str(approval_id or "").strip()
+    if not key:
+        return
+    with _body_main_lock:
+        _body_main_cache[key] = body_main
+        _body_main_cache.move_to_end(key)
+        while len(_body_main_cache) > BODY_MAIN_CACHE_MAX:
+            _body_main_cache.popitem(last=False)
+
+
+def cached_body_main(approval_id: str) -> str:
+    """取缓存的主体正文（未命中 ⇒ 空串）· Cached body_main, ``""`` on miss."""
+    key = str(approval_id or "").strip()
+    if not key:
+        return ""
+    with _body_main_lock:
+        value = _body_main_cache.get(key)
+        if value is None:
+            return ""
+        _body_main_cache.move_to_end(key)
+        return value
+
+
+def clear_body_main_cache() -> None:
+    """清空主体缓存（测试用，生产无调用点）· Clear the cache (tests only)."""
+    with _body_main_lock:
+        _body_main_cache.clear()
+
+
+# ══════════════════════════════════════════════════════════════════════
 # 意图组装 · Intent building（文案 + 事实，**不含**卡片结构）
 # ══════════════════════════════════════════════════════════════════════
+
+
+def build_approval_body(req: ApprovalRequest, locale: str | None = None) -> tuple[str, str]:
+    """把审批正文拆成 ``(body_main, status_sentence)`` · Split the approval body.
+
+    三段式（审批卡）：**主体逐字留存**，末段的「状态句」决策后可替换 ——
+    因此拆分在**意图层**完成（不靠字符串切分），平台怎么渲染仍是平台的事：
+
+    - 待决策卡正文 = ``body_main`` + ``"\\n\\n"`` + ``status_sentence``
+    - 已决策卡正文 = ``body_main``（逐字不变）+ 决策状态句
+
+    Args:
+        req: ApprovalRequest
+        locale: 语言（默认 env → en）
+
+    Returns:
+        (主体正文, 状态句)。状态句为空 ⇒ 待决策卡正文里不加分隔。
+    """
+    lm = LocaleManager(locale)
+    if req.action == "story.delete":
+        return _story_delete_body(req, lm)
+    return _generic_body(req, lm)
+
+
+def _join_body(body_main: str, status_sentence: str) -> str:
+    """主体 + 状态句（状态句为空 ⇒ 只有主体）· Assemble the two parts."""
+    return f"{body_main}\n\n{status_sentence}" if status_sentence else body_main
 
 
 def build_approval_intent(req: ApprovalRequest, locale: str | None = None) -> RichForm:
@@ -191,6 +266,26 @@ def _buttons(req: ApprovalRequest, lm: LocaleManager, *, story_delete: bool) -> 
     )
 
 
+def _story_delete_body(req: ApprovalRequest, lm: LocaleManager) -> tuple[str, str]:
+    """Story 删除审批正文（主体, 状态句）· Story delete body parts.
+
+    主体 = Story / ID / 理由；状态句 = 永久删除警告（决策后换成决策状态句）。
+    """
+    t = lm.t
+    ctx = req.context_dict()
+    story_title = ctx.get("story_title", "")
+    story_id = ctx.get("story_id", "")
+    reason = ctx.get("reason", "")
+    reason_text = reason if reason else t("approval.no_reason")
+    story_display = story_title if story_title else (req.target or story_id or "—")
+    body_main = (
+        f"{t('approval.field_story', story=story_display)}\n"
+        f"{t('approval.field_id', id=story_id)}\n"
+        f"{t('approval.field_reason', reason=reason_text)}"
+    )
+    return body_main, t("approval.permanent_delete")
+
+
 def _story_delete_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
     """Story 删除审批**意图** · Story delete intent（对齐旧版文案/按钮）.
 
@@ -200,30 +295,23 @@ def _story_delete_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
     - 按钮: ✅ 确认删除 · Confirm（主） / ❌ 取消 · Cancel（次）
     """
     t = lm.t
-    ctx = req.context_dict()
-    story_title = ctx.get("story_title", "")
-    story_id = ctx.get("story_id", "")
-    reason = ctx.get("reason", "")
-    reason_text = reason if reason else t("approval.no_reason")
-    story_display = story_title if story_title else (req.target or story_id or "—")
-
+    body_main, status_sentence = _story_delete_body(req, lm)
     return RichForm(
         kind=KIND_APPROVAL,
         title=t("approval.confirm_delete_title"),
-        body=(
-            f"{t('approval.field_story', story=story_display)}\n"
-            f"{t('approval.field_id', id=story_id)}\n"
-            f"{t('approval.field_reason', reason=reason_text)}\n\n"
-            f"{t('approval.permanent_delete')}"
-        ),
+        body=_join_body(body_main, status_sentence),
         # P0 = 高危（旧版硬编码 red）—— 语义交给平台配色
         status="P0",
         actions=_buttons(req, lm, story_delete=True),
     )
 
 
-def _generic_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
-    """通用审批**意图**（非 story.delete）· Generic approval intent."""
+def _generic_body(req: ApprovalRequest, lm: LocaleManager) -> tuple[str, str]:
+    """通用审批正文（主体, 状态句）· Generic approval body parts.
+
+    主体 = 操作 / 目标 / 风险 / 发起方 / 发起时间（+ 上下文详情）；
+    状态句 = 「此操作需要您的授权。」（决策后换成决策状态句）。
+    """
     t = lm.t
     risk_label = (
         t("approval.risk_p0") if req.risk_level == "P0"
@@ -237,18 +325,25 @@ def _generic_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
         ctx_lines.append(f"- **{k}**: {v}")
     context_text = (f"\n{t('approval.details')}:\n" + "\n".join(ctx_lines)) if ctx_lines else ""
 
+    body_main = (
+        f"{t('approval.field_action', action=req.action)}\n"
+        f"{t('approval.field_target', target=req.target or '—')}\n"
+        f"{t('approval.field_risk', risk=risk_label)}\n"
+        f"{t('approval.field_requester', requester=requester_text)}\n"
+        f"{t('approval.field_created', created=req.created_at or '—')}"
+        f"{context_text}"
+    )
+    return body_main, t("approval.requires_approval")
+
+
+def _generic_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
+    """通用审批**意图**（非 story.delete）· Generic approval intent."""
+    t = lm.t
+    body_main, status_sentence = _generic_body(req, lm)
     return RichForm(
         kind=KIND_APPROVAL,
         title=t("approval.title", action=req.action),
-        body=(
-            f"{t('approval.field_action', action=req.action)}\n"
-            f"{t('approval.field_target', target=req.target or '—')}\n"
-            f"{t('approval.field_risk', risk=risk_label)}\n"
-            f"{t('approval.field_requester', requester=requester_text)}\n"
-            f"{t('approval.field_created', created=req.created_at or '—')}"
-            f"{context_text}\n\n"
-            f"{t('approval.requires_approval')}"
-        ),
+        body=_join_body(body_main, status_sentence),
         status=req.risk_level or "",
         actions=_buttons(req, lm, story_delete=False),
     )
@@ -368,6 +463,8 @@ class FeishuApprovalAdapter(ApprovalAdapter):
             )
 
         form = build_approval_intent(req, locale=self.locales.lang)
+        # 三段式的「主体」（不含末段状态句）：决策后重渲染要**逐字不变**
+        body_main, _status_sentence = build_approval_body(req, locale=self.locales.lang)
         digest_src = intent_digest_text(form)
         reply_to = self._resolve_reply_to()
         try:
@@ -379,6 +476,8 @@ class FeishuApprovalAdapter(ApprovalAdapter):
             self._note_card(target, digest_src, returned=None, reason=reason, sent=False)
             raise
         self._note_card(target, digest_src, returned=returned, reason=fallback_reason)
+        # 发送成功 ⇒ 按 approval_id 缓存主体（卡片回调那一刻从这里取回）
+        cache_body_main(req.id, body_main)
         return True
 
     def _resolve_home_channel(self) -> str:
@@ -530,7 +629,15 @@ class FeishuApprovalAdapter(ApprovalAdapter):
 
     @classmethod
     def build_resolved_card(
-        cls, *, decision: str, decided_by: str = "", locale: str | None = None
+        cls,
+        *,
+        decision: str,
+        decided_by: str = "",
+        locale: str | None = None,
+        req: ApprovalRequest | None = None,
+        body_main: str = "",
+        title: str = "",
+        decided_at: Any = "",
     ) -> dict:
         """构建已决策审批卡 · Build the resolved card（按钮移除 + 决策结果）.
 
@@ -538,23 +645,73 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         卡片回调响应里返回更新后的卡片，客户端立即同步显示决策结果
         （按钮消失即置灰，所有客户端看到同一状态）。不包含按钮 — 决策后不可再操作。
 
+        三段式 · Three sections: 头部（绿/红 + 已批准/已拒绝）、主体（**逐字留存**）、
+        底部（审批人 + 回调时刻）。
+
+        主体来源优先级 · Body sources:
+        1. ``body_main`` 显式传入（调用方已持有）；
+        2. 发送时缓存（``cache_body_main``，按 ``approval_id``）；
+        3. ``req`` 重建（``build_approval_body``）—— **并留日志**（重启 / LRU 淘汰，
+           不静默：用户至少要能从日志看出「正文是重建的」）。
+
         Args:
             decision: 'approve' | 'reject'
             decided_by: 决策人标识（飞书 open_id 或用户名）
             locale: 语言（默认 env → en）；实例调用方传 self.locales.lang
+            req: 审批请求（缓存未命中时用于重建主体与标题）
+            body_main: 已持有的主体正文（优先于缓存）
+            title: 原标题（渲染在决策标签之后，便于同一会话里辨识是哪张卡）
+            decided_at: 审批时间（**卡片回调到达时刻**，不是 DB 的 resolved_at）
         """
         from ..gateway.feishu_card import build_approval_resolved_card
 
+        main = body_main if body_main.strip() else ""
+        card_title = title.strip()
+        if not main and req is not None:
+            main = cached_body_main(req.id)
+            if not main:
+                try:
+                    main, _status_sentence = build_approval_body(req, locale=locale)
+                except Exception as exc:  # noqa: BLE001 - 重建失败不得影响回调返回
+                    print(
+                        f"[approval] resolved card body rebuild failed: {req.id}: {_scrub(exc)}",
+                        flush=True,
+                    )
+                    main = ""
+                else:
+                    print(
+                        f"[approval] body_main cache miss — rebuilt from request: {req.id}",
+                        flush=True,
+                    )
+        if not card_title and req is not None:
+            try:
+                card_title = build_approval_intent(req, locale=locale).title
+            except Exception as exc:  # noqa: BLE001 - 标题重建失败 ⇒ 只显示决策标签
+                print(
+                    f"[approval] resolved card title rebuild failed: {req.id}: {_scrub(exc)}",
+                    flush=True,
+                )
+                card_title = ""
         return build_approval_resolved_card(
-            decision=decision, decided_by=decided_by, locale=locale
+            decision=decision,
+            body_main=main,
+            title=card_title,
+            decided_by=decided_by,
+            decided_at=decided_at,
+            locale=locale,
         )
 
 
 __all__ = [
     "ApprovalAdapter",
     "ApprovalCallback",
+    "BODY_MAIN_CACHE_MAX",
     "FeishuApprovalAdapter",
     "SendRichFn",
+    "build_approval_body",
     "build_approval_intent",
+    "cache_body_main",
+    "cached_body_main",
+    "clear_body_main_cache",
     "intent_digest_text",
 ]

@@ -33,6 +33,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   *(Default stays `txt` in this release; the switch to `cot` ships as its own
   commit after on-device smoke.)*
 
+### Changed
+
+- **Approval cards are now three-section** — header state / body kept verbatim / footer
+  approver + decision time. Deciding no longer rewrites the card body: the request body is
+  split into `body_main` + a trailing status sentence when the card is sent, and only that
+  sentence is swapped after a decision — `body_main` is byte-identical before and after.
+  The body is cached in-process by `approval_id` (LRU 256) once the send succeeds; a restart
+  or LRU eviction rebuilds it from the request and logs
+  `[approval] body_main cache miss — rebuilt from request: <id>` (never silent).
+  The footer note (`Approver: X · Decided at: YYYY-MM-DD HH:MM`) appears only on decided
+  cards and uses the **card-callback arrival time**, not the DB `resolved_at`; buttons are
+  removed once decided and the rest of the layout is untouched. See
+  `docs/design/gateway.md` §8.4.
+
 ## [0.1.0] - 2026-07-01
 
 Initial release — the core framework skeleton.
