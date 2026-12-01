@@ -41,6 +41,14 @@ class TestBuildCardWithoutNote:
         assert _tags(card) == ["div", "hr", "div"]
         labels = [f["text"]["content"].split("\n")[0] for f in card["elements"][2]["fields"]]
         assert labels == ["**流程**", "**下一步**"]
+        assert all(f["is_short"] is True for f in card["elements"][2]["fields"])
+
+    def test_fields_vertical_stacks_one_per_row(self):
+        card = feishu_card.build_card(
+            "t", "b", {"执行流程": "自定义", "下一步": "沟通推进"}, "info",
+            fields_vertical=True,
+        )
+        assert all(f["is_short"] is False for f in card["elements"][2]["fields"])
 
     def test_empty_card_falls_back_to_title_div(self):
         card = feishu_card.build_card("只有标题", "", {}, "warning")

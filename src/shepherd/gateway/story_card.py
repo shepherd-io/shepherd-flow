@@ -129,32 +129,45 @@ def created_form(
     story_id: str,
     flow: str = "",
     phases: int = 0,
+    first_phase: str = "",
     operator: str | None = None,
     now: Any = None,
     locale: str | None = None,
 ) -> RichForm:
     """「需求已创建」（info ⇒ 蓝）· Created card intent.
 
-    正文 = 名称 + 编号；字段只有「流程」「下一步」——**不写**来源 / 会话焦点。
-    ``flow`` 为空 ⇒ 如实说「未绑定」（低置信路径只建裸容器）。
+    正文 = 名称 + 编号；字段只有「执行流程」「下一步」——**不写**来源 / 会话焦点。
+
+    - 未指定 Flow ⇒ 执行流程「自定义」，下一步「沟通推进」（大模型与人类沟通推进；
+      不提前教归档）。
+    - 指定 Flow ⇒ 执行流程 = Flow 名 + 阶段数，下一步 = 该 Flow 的**第一个阶段**。
     """
     lm = LocaleManager(locale)
     t = lm.t
     flow_text = (
         t("story.card.flow_with_phases", flow=flow, phases=phases)
         if (flow or "").strip()
-        else t("story.card.flow_unbound")
+        else t("story.card.flow_custom")
     )
+    if (flow or "").strip():
+        next_text = (
+            str(first_phase).strip()
+            if (first_phase or "").strip()
+            else t("story.card.next_flow_fallback")
+        )
+    else:
+        next_text = t("story.card.next_custom")
     return RichForm(
         kind=KIND_NOTICE,
         title=t("story.card.created_title"),
         body=_body(t, title, story_id),
         fields={
             t("story.card.field_flow"): flow_text,
-            t("story.card.field_next"): t("story.card.next_created"),
+            t("story.card.field_next"): next_text,
         },
         status="info",
         footer=_footer(t, operator, now, locale),
+        fields_vertical=True,
     )
 
 
@@ -184,6 +197,7 @@ def archived_form(
         },
         status="ok",
         footer=_footer(t, operator, now, locale),
+        fields_vertical=True,
     )
 
 
@@ -215,6 +229,7 @@ def restored_form(
         },
         status="warning",
         footer=_footer(t, operator, now, locale),
+        fields_vertical=True,
     )
 
 

@@ -125,6 +125,7 @@ class TestCreatedCard:
                 story_id=STORY_ID,
                 flow="需求评审",
                 phases=4,
+                first_phase="需求评审",
                 operator=story_card.OPERATOR_AUTO,
                 now="2026-12-01 20:20",
                 locale="zh",
@@ -134,15 +135,21 @@ class TestCreatedCard:
         assert card["header"]["template"] == "blue"
         assert card["elements"][0]["text"]["content"] == f"**牧羊人检查一下**\n`{STORY_ID}`"
         assert _form_of(card) == {
-            "流程": "需求评审（4 个阶段）",
-            "下一步": "直接继续推进；回复「归档」可撤销",
+            "执行流程": "需求评审（4 个阶段）",
+            "下一步": "需求评审",
         }
+        # 中间字段区竖向排列（一字段一行）
+        field_block = next(e for e in card["elements"] if "fields" in e)
+        assert all(item["is_short"] is False for item in field_block["fields"])
         assert _note_of(card) == "操作人：自动创建 · 操作时间：2026-12-01 20:20"
 
-    def test_bare_container_says_unbound(self):
-        """低置信路径只建裸容器 ⇒ 如实说「未绑定」，不假装有流程。"""
+    def test_bare_container_says_custom(self):
+        """低置信路径只建裸容器 ⇒ 执行流程「自定义」，下一步「沟通推进」。"""
         form = story_card.created_form(title="裸需求", story_id=STORY_ID, locale="zh")
-        assert _form_of(feishu_card.render_rich(form))["流程"] == "未绑定"
+        fields = _form_of(feishu_card.render_rich(form))
+        assert fields["执行流程"] == "自定义"
+        assert fields["下一步"] == "沟通推进"
+        assert "归档" not in fields["下一步"]
 
     def test_operator_is_profile_name(self):
         form = story_card.created_form(
@@ -261,13 +268,14 @@ class TestEnglishCopy:
         card = feishu_card.render_rich(
             story_card.created_form(
                 title="t", story_id=STORY_ID, flow="review", phases=2,
+                first_phase="Review",
                 operator="auto", now="2026-12-01 20:20", locale="en",
             )
         )
         assert _card_title(card) == "📋 Requirement created"
         assert _form_of(card) == {
-            "Flow": "review (2 phases)",
-            "Next step": 'Keep going; reply "archive" to undo',
+            "Execution flow": "review (2 phases)",
+            "Next step": "Review",
         }
         assert _note_of(card) == "Operator: auto-created · At: 2026-12-01 20:20"
 
@@ -469,8 +477,15 @@ class TestDeliverStoryCard:
 
 
 RESULT_CREATED = json.dumps(
-    {"created": "story", "id": STORY_ID, "title": "搭建验收流水线",
-     "status": "open", "flow": "create-agent-flow", "phases_created": 6},
+    {
+        "created": "story",
+        "id": STORY_ID,
+        "title": "搭建验收流水线",
+        "status": "open",
+        "flow": "create-agent-flow",
+        "phases_created": 6,
+        "phases": [{"title": "需求分析", "sequence": 1}],
+    },
     ensure_ascii=False,
 )
 RESULT_ARCHIVED = json.dumps(
@@ -519,7 +534,8 @@ class TestReporterCardPath:
         card = feishu_card.render_rich(call["form"])
         assert _card_title(card) == "📋 需求已创建"
         assert card["header"]["template"] == "blue"
-        assert _form_of(card)["流程"] == "create-agent-flow（6 个阶段）"
+        assert _form_of(card)["执行流程"] == "create-agent-flow（6 个阶段）"
+        assert _form_of(card)["下一步"] == "需求分析"
 
     def test_operator_name_flows_into_note(self, reporter):
         reporter.operator_name = "牧羊人"
@@ -703,8 +719,8 @@ class TestAutoCreatedEndToEnd:
         assert _card_title(card) == "📋 需求已创建"
         assert card["header"]["template"] == "blue"
         assert _form_of(card) == {
-            "流程": "create-agent-flow（2 个阶段）",
-            "下一步": "直接继续推进；回复「归档」可撤销",
+            "执行流程": "create-agent-flow（2 个阶段）",
+            "下一步": "需求分析",
         }
         assert _note_of(card).startswith("操作人：自动创建 · 操作时间：")
         assert story.id in card["elements"][0]["text"]["content"]
@@ -721,13 +737,15 @@ class TestAutoCreatedEndToEnd:
             ns["_notify_story_auto_created"](CHAT, story.id)
         assert adapter.rich_calls[0]["reply_to"] == "om_topic_root"
 
-    def test_bare_container_card_says_unbound(self, flow_env):
+    def test_bare_container_card_says_custom(self, flow_env):
         adapter = _FeishuFakeAdapter()
         ns = _auto_created_ns(adapter)
         story = flow_db.create_story(title="裸需求", user_id="human-1")
         ns["_notify_story_auto_created"](CHAT, story.id)
         card = feishu_card.render_rich(adapter.rich_calls[0]["form"])
-        assert _form_of(card)["流程"] == "未绑定"
+        fields = _form_of(card)
+        assert fields["执行流程"] == "自定义"
+        assert fields["下一步"] == "沟通推进"
 
     def test_card_unavailable_falls_back_to_text(self, flow_env, capsys):
         """适配器没有富形态入口 ⇒ 回落文本框架事件（post+md），消息不丢。"""

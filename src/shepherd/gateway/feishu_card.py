@@ -75,7 +75,13 @@ _SOURCE_TEMPLATE_FALLBACK = "grey"
 
 
 def build_card(
-    title: str, markdown: str, fields: dict[str, Any], status: str, *, note: str = ""
+    title: str,
+    markdown: str,
+    fields: dict[str, Any],
+    status: str,
+    *,
+    note: str = "",
+    fields_vertical: bool = False,
 ) -> dict[str, Any]:
     """飞书交互卡片（富形态）：状态标识 + 结构化字段 + 正文 + 可选底部备注。
 
@@ -85,6 +91,8 @@ def build_card(
     Args:
         note: 底部备注（纯文本 —— 卡片 1.0 的 ``note`` 元素）。空串 ⇒ 结构
             **逐字不变**（既有调用零回归）。
+        fields_vertical: 字段区**一字段一行**（``is_short=False``）；默认
+            ``False`` ⇒ 两列网格（既有调用逐字不变）。
     """
     elements: list[dict[str, Any]] = []
     if markdown:
@@ -95,7 +103,7 @@ def build_card(
             "tag": "div",
             "fields": [
                 {
-                    "is_short": True,
+                    "is_short": not fields_vertical,
                     "text": {"tag": "lark_md", "content": f"**{k}**\n{v}"},
                 }
                 for k, v in list(fields.items())[:10]
@@ -326,7 +334,12 @@ def render_rich(form: Any) -> dict[str, Any]:
             actions=tuple(intent.actions or ()),
         )
     return build_card(
-        intent.title, intent.body, intent.fields, intent.status, note=intent.footer
+        intent.title,
+        intent.body,
+        intent.fields,
+        intent.status,
+        note=intent.footer,
+        fields_vertical=intent.fields_vertical,
     )
 
 

@@ -1444,12 +1444,19 @@ class FeishuStatusReporter(StatusReporter):
                 phases = int(data.get("phases_created") or 0)
             except (TypeError, ValueError):
                 phases = 0
+            first_phase = ""
+            phase_list = data.get("phases") or []
+            if isinstance(phase_list, list) and phase_list:
+                head = phase_list[0]
+                if isinstance(head, dict):
+                    first_phase = str(head.get("title") or "").strip()
             return (
                 story_card.created_form(
                     title=str(data.get("title") or ""),
                     story_id=story_id,
                     flow=str(data.get("flow") or ""),
                     phases=phases,
+                    first_phase=first_phase,
                     operator=operator,
                     locale=locale,
                 ),

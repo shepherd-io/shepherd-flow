@@ -79,6 +79,8 @@ class RichForm:
         footer: 底部备注（**纯文本**，平台自决落点：飞书 = 卡片底部 ``note``；
             平台没有底部区 ⇒ 由适配器自行决定，**不允许**为空时改变既有结构）。
             语义是「谁在什么时候做了这件事」，不是颜色/形态。
+        fields_vertical: 字段区是否**整行竖向排列**（一字段一行）。平台无关的
+            排版意图；默认 ``False`` ⇒ 沿用平台既有排布（飞书 = 两列网格）。
     """
 
     kind: str = KIND_NOTICE
@@ -88,6 +90,7 @@ class RichForm:
     status: str = ""
     actions: tuple[Action, ...] = ()
     footer: str = ""
+    fields_vertical: bool = False
 
 
 def as_rich_form(form: Any) -> RichForm | None:
@@ -111,5 +114,6 @@ def as_rich_form(form: Any) -> RichForm | None:
             status=str(form.get("status") or ""),
             actions=actions,
             footer=str(form.get("footer") or ""),
+            fields_vertical=bool(form.get("fields_vertical") or False),
         )
     return None

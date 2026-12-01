@@ -2201,17 +2201,22 @@ def _notify_story_auto_created(chat_id: str, story_id: str) -> None:
     flow_line = ""
     flow_name = ""
     phase_count = 0
+    first_phase = ""
     try:
         story = flow_db.get_issue(story_id)
         if story is not None and story.title:
             title = story.title
-        # 关键事实：流程名 + 阶段数（低置信路径只建裸容器 ⇒ 如实说「未绑定」）
+        # 关键事实：执行流程名 + 阶段数；未指定 Flow ⇒ 卡片显示「自定义」
         flow_name = (story.flow if story is not None else "") or ""
         if not flow_name:
             flow_line = reporter.locales.t("story.auto_created_no_flow")
         else:
             try:
-                phase_count = len(flow_db.get_story_phases(story_id))
+                phases = flow_db.get_story_phases(story_id)
+                phase_count = len(phases)
+                first_phase = (
+                    str(getattr(phases[0], "title", "") or "").strip() if phases else ""
+                )
             except Exception:
                 phase_count = 0
             flow_line = reporter.locales.t(
@@ -2224,6 +2229,7 @@ def _notify_story_auto_created(chat_id: str, story_id: str) -> None:
         story_id=story_id,
         flow=flow_name,
         phases=phase_count,
+        first_phase=first_phase,
         operator=story_card.OPERATOR_AUTO,
         locale=reporter.locales.lang,
     )
