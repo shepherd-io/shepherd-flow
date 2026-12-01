@@ -1,6 +1,6 @@
 # Shepherd Flow 文档
 
-> 面向框架使用者与贡献者的文档索引。第一次读请从 [架构总览](architecture.md) 开始。
+> 面向框架使用者与贡献者的**文档索引与写作规范**。本文件不是项目总 README —— 项目门面、快速开始与安装见 [../README.md](../README.md)；协作流与工程硬约束见 [../AGENTS.md](../AGENTS.md) 与 [../CONTRIBUTING.md](../CONTRIBUTING.md)。第一次读文档请从 [架构总览](architecture.md) 开始。
 
 ## 文档类型
 
@@ -47,11 +47,11 @@
 30. [design/unified-uid.md](design/unified-uid.md) — 统一身份：内核铸币与渠道绑定（人 / 智能体同一账本，渠道 ID 只做绑定）
 31. [design/web-chat-multi-agent.md](design/web-chat-multi-agent.md) — 网页聊天多智能体入口：以牧笛客户端身份收发，联系人=活 agent，会话按 seq 增量
 32. [design/embed-chat.md](design/embed-chat.md) — 可嵌入对话窗：iframe + 租户签名令牌，工作台只提供入口
-31. [runbooks/identity-rollout.md](runbooks/identity-rollout.md) — 身份迁移切换：先服务端后客户端、观察期阈值、单 profile 回滚
-32. [runbooks/identity-uid-cutover.md](runbooks/identity-uid-cutover.md) — 渠道入口改 uid 上线/回滚：备份 → 建账本 → 升牧笛表 → 切流 → 双读观察 → 收敛
-33. [runbooks/upgrade.md](runbooks/upgrade.md) — 装过之后怎么更新：内核 / 牧笛 / 扩展壳 / 适配器四块分开升，含验收与回滚
-34. [runbooks/git-hooks.md](runbooks/git-hooks.md) — 把红线检查挂成 pre-push：装一次，之后漏跑不再可能
-34. [postmortem/](postmortem/) — 事故复盘与防复发
+33. [runbooks/identity-rollout.md](runbooks/identity-rollout.md) — 身份迁移切换：先服务端后客户端、观察期阈值、单 profile 回滚
+34. [runbooks/identity-uid-cutover.md](runbooks/identity-uid-cutover.md) — 渠道入口改 uid 上线/回滚：备份 → 建账本 → 升牧笛表 → 切流 → 双读观察 → 收敛
+35. [runbooks/upgrade.md](runbooks/upgrade.md) — 装过之后怎么更新：内核 / 牧笛 / 扩展壳 / 适配器四块分开升，含验收与回滚
+36. [runbooks/git-hooks.md](runbooks/git-hooks.md) — 把红线检查挂成 pre-push：装一次，之后漏跑不再可能
+37. [postmortem/](postmortem/) — 事故复盘与防复发
 
 ## 对外接口与状态完整性
 

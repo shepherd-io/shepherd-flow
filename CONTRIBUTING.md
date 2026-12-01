@@ -35,7 +35,7 @@ Before opening an issue or PR, search [existing issues](https://github.com/sheph
 
 ```bash
 git clone https://github.com/shepherd-io/shepherd-flow.git
-cd shepherd
+cd shepherd-flow
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 ```
@@ -74,94 +74,76 @@ locales/                   # en.yaml / zh.yaml at repo root (mirrors src)
 
 ## Running Tests
 
-```bash
-# Full suite
-python -m pytest tests/ -q
-
-# A single file
-python -m pytest tests/test_self_guard.py -q
-```
-
-The suite uses `asyncio_mode = "auto"` (pytest-asyncio). Tests must not touch the network or real credentials — mock the LLM and adapters.
+Test, lint, locale-sync and duplication-check commands are owned by
+[AGENTS.md → Key Commands](AGENTS.md#key-commands); the test-writing invariants are owned by
+[AGENTS.md → Testing](AGENTS.md#testing). Run them from there so there is exactly one place to
+keep them correct.
 
 ## i18n: Bilingual Locales (Mandatory)
 
-Shepherd is bilingual by design — user-facing text must work in both Chinese and English. The `locales/` directory has **two source-of-truth files**:
-
-- `locales/en.yaml`
-- `locales/zh.yaml`
-
-**Every new user-facing string must be added to BOTH files** with identical keys. Verify with:
-
-```bash
-python -m shepherd.locales check
-```
-
-This command fails if the key sets diverge or values contain mixed-language hardcoding. CI runs it on every PR.
-
-Never hardcode bilingual strings like `"💾 记住 2 条 · Stored 2"` in code — always go through `LocaleManager` (`from shepherd.locales import LocaleManager`).
+Shepherd is bilingual by design: user-facing strings go through `LocaleManager` and land in
+**both** locale files, never as hardcoded `"中文 · English"` strings. The key rule, the key
+namespaces and the verification command are owned by
+[AGENTS.md → i18n](AGENTS.md#coding-conventions); the PR checklist below points back to them.
 
 ---
 
 ## Flows and Skills
 
-Shepherd's skill system is three-tier and contract-validated:
-
-- `knowledge` — reference material injected into the LLM catalog
-- `capability` — tools/enhancements injected into the LLM catalog
-- `process` — workflow skills executed by ProcessEngine (not LLM catalog)
-- `meta` — framework-level injection
-
-Every skill's `SKILL.md` must carry a `shepherd_category` field and a valid flow template if it is a process skill. Run the validators:
+The three-tier contract (knowledge / capability / process / meta) is documented in
+[AGENTS.md → Skill System](AGENTS.md#skill-system). What matters when contributing:
+every `SKILL.md` must carry a `shepherd_category`, and a process skill must also carry a
+valid flow template. Run the validators:
 
 ```bash
 python -m shepherd.skills.contract_validator   # contract checks
 python -m shepherd.skills.flow_validator       # flow step checks
 ```
 
-New process skills are **the most valuable contribution type** — they teach the framework a new way to work.
+New process skills are **the most valuable contribution type** — they teach the framework
+a new way to work. Use `create-flow` to build one; do not hand-roll the step format.
 
 ---
 
 ## Code Style
 
-- **Python 3.11+**, type hints encouraged.
-- Format and lint with [ruff](https://docs.astral.sh/ruff/):
+Code standards (type hints, imports, indentation, path resolution, SQLite settings, i18n)
+are owned by [AGENTS.md → Coding Conventions](AGENTS.md#coding-conventions) and enforced by
+`ruff check src tests`. This section covers only the **commit** contract.
 
-```bash
-ruff check src tests
-```
+### Commit messages
 
-- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/):
-  - `feat(scope): description` — new capability
-  - `fix(scope): description` — bug fix
-  - `refactor(scope): description` — no behavior change
-  - `docs(scope): description` — documentation
-  - `chore(scope): description` — housekeeping
-  - `perf` / `test` / `style` / `build` / `revert` — also accepted by the `commit-msg` hook
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/):
 
-  `scope` is a **short identifier for the affected area** (`gateway`, `memory`,
-  `security`, `tools`, `flow`, `cli`, `paths`, `docs`) — omit it for repo-wide changes.
+- `feat(scope): description` — new capability
+- `fix(scope): description` — bug fix
+- `refactor(scope): description` — no behavior change
+- `docs(scope): description` — documentation
+- `chore(scope): description` — housekeeping
+- `perf` / `test` / `style` / `build` / `revert` — also accepted by the `commit-msg` hook
 
-  Examples from the history: `feat(flow): Flow 命名统一 -flow 后缀`, `fix(gateway): on_msg 改 fire-and-forget`, `refactor(paths): 开源适配 - 43 处硬编码路径配置化`.
+`scope` is a **short identifier for the affected area** (`gateway`, `memory`,
+`security`, `tools`, `flow`, `cli`, `paths`, `docs`) — omit it for repo-wide changes.
 
-  **Multi-line body** — wrap at 72 characters, one bullet per change; **link the issue**
-  with `Closes #N` (closes on merge) / `Fixes #N` (same) / `Refs #N` (reference only) in
-  the body or footer. Public issue numbers only — internal identifiers (story ids,
-  private numbering) never go into a commit message or the public repo:
+Examples from the history: `feat(flow): Flow 命名统一 -flow 后缀`, `fix(gateway): on_msg 改 fire-and-forget`, `refactor(paths): 开源适配 - 43 处硬编码路径配置化`.
 
-      fix(memory): handle NULL values in the memories table
+**Multi-line body** — wrap at 72 characters, one bullet per change; **link the issue**
+with `Closes #N` (closes on merge) / `Fixes #N` (same) / `Refs #N` (reference only) in
+the body or footer. Public issue numbers only — internal identifiers (story ids,
+private numbering) never go into a commit message or the public repo:
 
-      - Guard `recall()` against rows with a NULL `content` column
-      - Add a regression test for the empty-content path
+    fix(memory): handle NULL values in the memories table
 
-      Closes #42
+    - Guard `recall()` against rows with a NULL `content` column
+    - Add a regression test for the empty-content path
 
-  **One commit, one scope** — the subject must cover **everything** the commit touches.
-  A semantic change that spans modules must be split into its own commit or named in the
-  subject; otherwise an audit that reads only the subject will miss it.
+    Closes #42
 
-- User-facing strings: bilingual via `locales` (see above). Code and CLI stay English.
+**One commit, one scope** — the subject must cover **everything** the commit touches.
+A semantic change that spans modules must be split into its own commit or named in the
+subject; otherwise an audit that reads only the subject will miss it.
+
+Code and CLI stay English; user-facing strings are bilingual via `locales` (see above).
 
 ## Code Duplication Check (jscpd)
 
@@ -170,17 +152,12 @@ copy/paste detector — no Java required. CI runs it as an **incremental gate** 
 (`.github/workflows/dup-check.yml`): it compares against `origin/main` and fails only when
 the PR introduces **more than 3 new clone groups** — historical duplication is not in scope.
 
-Run the same check locally before committing changes under `src/`:
+Run the same check locally before committing changes under `src/`. The command itself
+(`--min-tokens 100`, baseline from `origin/main`, fail on >3 new clones) is kept in
+[AGENTS.md → Key Commands](AGENTS.md#key-commands), so it is not duplicated here.
 
-```bash
-npx jscpd src --min-tokens 100 --baseline-from-ref origin/main --fail-on-new-clones 3
-```
-
-- `--min-tokens 100` matches the CI threshold (token-level duplicates)
-- `--baseline-from-ref origin/main` ignores clones already on `main` (existing debt)
-- `--fail-on-new-clones 3` exits non-zero only when >3 new clones appear
-- Baseline snapshot (for the historical-debt cleanup effort): **5 clones / 102 lines /
-  0.27% duplicated** at `cdcec80` (Sep 2026) — all same-file self-duplicates
+- Baseline snapshot for the historical-debt cleanup effort: **5 clones / 102 lines /
+  0.27% duplicated** at the Sep 2026 baseline — all same-file self-duplicates
 
 > ⚠️ jscpd markdown quirk: the markdown tokenizer **self-matches** ```-fenced code blocks
 > whose content looks like markdown (headings / bullet lines), reporting the same block
@@ -193,40 +170,28 @@ npx jscpd src --min-tokens 100 --baseline-from-ref origin/main --fail-on-new-clo
 
 ## Security
 
-Shepherd has two load-bearing security mechanisms — do not weaken them:
-
-1. **SelfGuard** (`src/shepherd/security/self_guard.py`) — tool-level interception of self-restart / self-modification / protected-directory writes, gated by flow mode (`BUSINESS` / `DEVELOPMENT`).
-2. **Approval engine** — P0/P1/P2 risk-graded approval cards for sensitive operations (e.g. story deletion) delivered through the Feishu approval adapter.
-
-When adding a new tool or a new shell-capable path, route it through the same guardrails. See [SECURITY.md](SECURITY.md) for the vulnerability reporting policy.
+Shepherd's two load-bearing security mechanisms — **SelfGuard** (tool-level interception of
+self-restart / self-modification / protected-directory writes, gated by flow mode) and the
+**approval engine** (P0/P1/P2 risk-graded cards for sensitive operations) — and the rule that a
+new tool or shell-capable path must route through them are documented in
+[AGENTS.md → Approval Engine & SelfGuard](AGENTS.md#approval-engine--selfguard). Do not weaken
+either. Report vulnerabilities per [SECURITY.md](SECURITY.md).
 
 ---
 
 ## Documentation
 
-Framework documentation lives in [`docs/`](docs/) and is **part of the codebase** — same PR, same review.
+Documentation is **part of the codebase** — same PR, same review. Changing a mechanism means
+updating its design doc in the same PR; decisions that move architecture boundaries, contracts or
+cross-module behavior get an ADR entry.
 
-- **Index and editing rules** — [docs/README.md](docs/README.md). Read this before writing.
-- **Design docs** (`docs/design/`) — what a mechanism is, why it is designed that way, how to verify it.
-- **Contracts** (`docs/contracts/`) — interfaces to implement when extending the framework.
-- **Decisions** — if your change affects architecture boundaries, contracts, or cross-module behavior, add an entry to [docs/ADR.md](docs/ADR.md).
-- **Postmortems** (`docs/postmortem/`) — incidents: impact, root cause, fix, and what prevents recurrence.
+- Doc types, reading order, the document ↔ code map and the **writing rules** (resolvable
+  citations, verification steps, no secrets / environment-specific paths / internal instance
+  names) live in [docs/README.md](docs/README.md) — read it before writing.
+- The pre-push leak scanner — what it checks, how to run it, and where its word lists and inline
+  exemptions are configured — is documented in [AGENTS.md → Documentation](AGENTS.md#documentation).
 
-Rules that come up in review:
-
-1. **Same-PR rule** — changing a mechanism means updating its design doc in the same PR.
-2. **Citations must resolve inside the repo** — use relative links (for example `../design/gateway.md`). Never reference private/internal documents, absolute paths, or links to internal systems.
-3. **Every doc states how to verify it** — a test path or a reproducible manual check.
-4. **No secrets, no environment-specific paths, no internal instance names.**
-5. Code references use repo-relative paths, for example `src/shepherd/gateway/adapter_base.py`.
-
-Before pushing, run the leak scanner over your unpushed commits — it checks for credentials, real platform IDs, internal references and absolute paths:
-
-```bash
-bash scripts/prepush-redline-check.sh
-```
-
-Configuration (private word lists, inline exemptions) is documented in [scripts/README.md](scripts/README.md).
+This guide does not restate any of it.
 
 ---
 
@@ -243,13 +208,13 @@ Configuration (private word lists, inline exemptions) is documented in [scripts/
 
 ### Checklist before requesting review
 
-- [ ] I've read [AGENTS.md](AGENTS.md) and the [Contributing Guide](CONTRIBUTING.md)
+- [ ] I've read [AGENTS.md](AGENTS.md) and this guide
 - [ ] Commit messages follow Conventional Commits
-- [ ] `python -m pytest tests/ -q` passes
+- [ ] Full test suite passes (commands: [AGENTS.md → Key Commands](AGENTS.md#key-commands))
 - [ ] `python -m shepherd.locales check` passes (both locale files updated)
 - [ ] `ruff check src tests` passes
 - [ ] New user-facing strings go through `LocaleManager`
-- [ ] Security-sensitive changes route through SelfGuard / approval engine
+- [ ] Security-sensitive changes route through SelfGuard / approval engine (see [Security](#security))
 - [ ] Docs updated in the same PR if a mechanism changed (see [Documentation](#documentation))
 - [ ] No rewrite of shared history (append-only `main`; my branch only)
 - [ ] Tests added for new behavior (required for bug fixes, encouraged for features)

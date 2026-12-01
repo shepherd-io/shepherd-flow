@@ -11,7 +11,7 @@ Shepherd（牧羊人）是一个会生长的智能体框架——流程是一等
 - **流程会生长**：每个工作流都是会从执行反馈中进化的技能
 - **框架即智能体**：框架本身具身化为「牧羊人」（Muyangren），管理、引导、协调整个羊群
 - **内置默契**：智能体共享 SQLite、共享记忆、信号层——协作天然流畅
-- **Flow 优先**：13 个内置流程（开发/运维/修 bug/测试/审查...）按意图触发，不靠胶水代码
+- **Flow 优先**：内置流程（开发/运维/修 bug/测试/审查...）按意图触发，不靠胶水代码；权威清单是 `src/shepherd/skills/` 下带 `shepherd_category: process` 的技能，正文不维护数量
 
 ## 特性
 
@@ -20,7 +20,7 @@ Shepherd（牧羊人）是一个会生长的智能体框架——流程是一等
 - **Flow Enforcer**：基于意图的工作流触发 + 领域检查清单（前端/后端/性能/并发/数据）
 - **审批引擎**：P0/P1/P2 风险分级敏感操作 + 飞书授权卡
 - **SelfGuard**：工具层自重启/自修改防护
-- **Story 生命周期**：`done ≠ archived` 语义，显式归档 + 切换前确认
+- **Story 生命周期**：`open → assigned → in_progress → resolved → done`——`resolved` 等完成确认，归档是时间标记而非状态，切换焦点需确认（[设计](docs/design/work-item-status-and-roles.md)）
 - **中英双语本地化**：en.yaml / zh.yaml 双基准 + CI 同步校验
 - **多平台网关**：内置飞书 / CLI，另带**牧笛（Flute）A2A 客户端适配器**。牧笛本身是**独立仓里的独立服务**（`shepherd-io/shepherd-flute`），**本安装器不含**——要 A2A 需另行部署（见下节「牧笛（A2A 消息总线）」）。
 
@@ -44,9 +44,9 @@ python -m shepherd.gateway.run_feishu
 
 # 验证
 pytest                        # 全量测试
-python -m shepherd.locales check   # 中英双语同步校验
-npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重预检（改动 src/ 时跑）
 ```
+
+其余开发命令（双语同步校验、查重预检、红线扫描）与编码规范归 [AGENTS.md](AGENTS.md#key-commands) 单一所有，此处不复述。
 
 **常驻实例**（一台新机器）用仓库自带的九阶段安装器 `scripts/install.sh`：入口、参数与「装完三步」见 [README.md](README.md) 的「一键安装（服务器 / 常驻实例）」一节。**牧笛（A2A）/ Web 壳 / Game 垂类都是可选组件，不在主安装流程内** —— 收尾时会问**一次多选菜单**（可多选，默认「都不装」；`--optional flute,web,game` 可直答），详见下节「可选组件」；牧笛的 A2A 细节见「牧笛（A2A 消息总线）」。
 
@@ -121,7 +121,7 @@ SQLite substrate (shared memory / runtime / audit)
 
 ## Flow
 
-流程 = **流程型技能**（SKILL.md 带 `shepherd_category: process`），由 Flow Enforcer 按意图触发。内置流程：
+流程 = **流程型技能**（SKILL.md 带 `shepherd_category: process`），由 Flow Enforcer 按意图触发。**机器真源是技能 frontmatter**（名称、所属族、触发模式都在 `src/shepherd/skills/*/SKILL.md`），正文不维护数量。当前内置流程：
 
 **主流程**
 - `coding-flow` — 5 阶段功能开发（对齐→规划→分解→TDD→交接）
@@ -138,7 +138,11 @@ SQLite substrate (shared memory / runtime / audit)
 - `create-feishu-doc-flow` — 创建飞书云文档
 - `code-review-flow` — 代码审查清单
 
-用 `create-flow` 创建你自己的流程。
+**Agent 生命周期**
+- `create-agent-flow` — 端到端创建新智能体实例
+- `migrate-agent-flow` — 迁移智能体的运行时与身份
+
+`flow-selector` 是给裸 Story 选流程的元技能——是选择器，不是流程。用 `create-flow` 创建你自己的流程；触发与阶段展开机制见 [AGENTS.md](AGENTS.md#flow-system)。
 
 ## 文档
 

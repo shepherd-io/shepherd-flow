@@ -11,7 +11,7 @@ Most agent frameworks treat workflows as code you write once. Shepherd treats th
 - **Processes that grow** — every workflow is a skill that improves from execution feedback
 - **Framework-as-Agent** — the framework itself is an agent (牧羊人/Muyangren) that manages, mentors, and coordinates the whole flock
 - **Built-in 默契 (tacit coordination)** — agents share one SQLite substrate, shared memory, and signals, collaborating more naturally than bolt-on multi-agent systems
-- **Flow-first** — 13 built-in flows (coding, ops, bug-fix, test, review...) triggered by intent, not by glue code
+- **Flow-first** — built-in flows (coding, ops, bug-fix, test, review...) triggered by intent, not by glue code; the authoritative list is the `shepherd_category: process` skills under `src/shepherd/skills/`
 
 ## Features
 
@@ -20,7 +20,7 @@ Most agent frameworks treat workflows as code you write once. Shepherd treats th
 - **Flow Enforcer** — intent-based workflow triggering with domain checklists (frontend/backend/performance/concurrency/data)
 - **Approval engine** — P0/P1/P2 risk-gated sensitive operations with Feishu approval cards
 - **SelfGuard** — tool-level protection against self-restart / self-modification
-- **Story lifecycle** — task entities with `done ≠ archived` semantics, explicit archiving, and confirm-before-switch focus
+- **Story lifecycle** — task entities with an `open → assigned → in_progress → resolved → done` lifecycle: `resolved` waits for completion confirmation, archiving is a time marker rather than a state, and focus switches only after confirmation ([design](docs/design/work-item-status-and-roles.md))
 - **i18n** — bilingual (zh/en) locales with CI-verified sync
 - **Multi-platform gateway** — Feishu / CLI built in, plus a **Flute (牧笛) A2A client adapter**.
   Flute itself is a **standalone service in its own repository** (`shepherd-io/shepherd-flute`) — **this installer does not install it**; A2A requires a separate deployment (see the Flute section below).
@@ -45,9 +45,9 @@ python -m shepherd.gateway.run_feishu
 
 # Verify
 pytest                        # full test suite
-python -m shepherd.locales check   # zh/en locale sync verification
-npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # dup pre-check (when src/ changed)
 ```
+
+Development commands (locale sync, duplication check, redline scan) and coding rules live in [AGENTS.md](AGENTS.md#key-commands) — one owner each, not repeated here.
 
 ## 一键安装（服务器 / 常驻实例）
 
@@ -156,7 +156,7 @@ SQLite substrate (shared memory / runtime / audit)
 
 ## Flows
 
-Flows are **process skills** (SKILL.md with `shepherd_category: process`) triggered by intent. Built-in flows:
+Flows are **process skills** (SKILL.md with `shepherd_category: process`) triggered by intent. The machine source of truth — names, families and trigger patterns — is the frontmatter of each skill under `src/shepherd/skills/`; no count is maintained in prose. Current built-in flows:
 
 **Main workflows**
 - `coding-flow` — 5-stage feature development (align → plan → break down → TDD → handoff)
@@ -173,7 +173,11 @@ Flows are **process skills** (SKILL.md with `shepherd_category: process`) trigge
 - `create-feishu-doc-flow` — create Feishu cloud docs
 - `code-review-flow` — code review checklist
 
-Create your own flow with `create-flow`.
+**Agent lifecycle**
+- `create-agent-flow` — create a new agent profile end to end
+- `migrate-agent-flow` — migrate an agent's runtime and identity
+
+`flow-selector` is a meta skill that picks a flow for a bare Story — it is a selector, not a flow. Create your own flow with `create-flow`; how triggering and phase expansion work is in [AGENTS.md](AGENTS.md#flow-system).
 
 ## Documentation
 
