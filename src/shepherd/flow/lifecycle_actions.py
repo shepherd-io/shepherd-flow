@@ -111,6 +111,7 @@ _ROW_COLUMNS: tuple[tuple[str, str], ...] = (
     ("revision", "0 AS revision"),
     ("assignee", "'' AS assignee"),
     ("owner", "'' AS owner"),
+    ("user_id", "'' AS user_id"),
     ("project_id", "'' AS project_id"),
     ("completion_policy", "'' AS completion_policy"),
     ("verifier_uid", "'' AS verifier_uid"),
@@ -221,6 +222,21 @@ def _evidence_ref(evidence: Any) -> str:
 
 # ── 完成确认权的判定（done 与 reopen 共用）───────────────────────────────
 
+def _resolve_human_confirmer(row: sqlite3.Row, conn: sqlite3.Connection) -> str:
+    """个人模式的**人类确认人**：显式 verifier → 提出者 user_id → 人类 owner。
+
+    只认人类主体；agent 永远不能成为确认人。``owner`` 在这里是**兜底**，
+    不是首选 —— 它通常就是执行这条 Story 的 agent。
+    """
+    for column in ("verifier_uid", "user_id", "owner"):
+        if column not in row.keys():
+            continue
+        uid = _text(row, column)
+        if uid and is_human_uid(uid, conn=conn):
+            return uid
+    return ""
+
+
 def _authorize_confirmation(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -288,18 +304,18 @@ def _authorize_confirmation(
         return policy, verifier
 
     # human_confirm：个人模式 / 历史未快照行
-    owner = _text(row, "owner")
-    if not owner:
+    #
+    # 关键区分（2026-12-02）：``owner`` 是**执行责任方**（永远是本体 agent），
+    # 不是人类验收人。个人模式的确认人按以下顺序解析：
+    #   verifier_uid（显式指定）→ user_id（提出需求的人类）→ owner（仅当它是人类）
+    # 不再要求 owner 必须是人类 —— 否则 agent 创建/接手的 Story 永远无法完成。
+    confirmer = _resolve_human_confirmer(row, conn)
+    if not confirmer:
         raise LifecycleError(
             CODE_HUMAN_OWNER_REQUIRED,
-            "个人模式：Issue 没有人类 owner，无法完成确认",
-            missing="owner",
-        )
-    if not is_human_uid(owner, conn=conn):
-        raise LifecycleError(
-            CODE_HUMAN_OWNER_REQUIRED,
-            "个人模式：Issue owner 不是人类主体，无法完成确认（不回落到项目 owner）",
-            owner_uid=owner,
+            "个人模式：Issue 没有绑定人类确认人（verifier_uid / user_id / owner 均非人类）",
+            owner_uid=_text(row, "owner"),
+            user_id=_text(row, "user_id"),
         )
     if not _actor_is_human(actor_uid, actor_kind, conn):
         raise LifecycleError(
@@ -307,13 +323,13 @@ def _authorize_confirmation(
             "个人模式：完成确认必须由人类执行，智能体不能代替",
             actor_uid=actor_uid,
         )
-    if actor_uid != owner:
+    if actor_uid != confirmer:
         raise LifecycleError(
             CODE_NOT_VERIFIER,
-            "个人模式：只有 Issue owner（人类）能确认完成",
-            owner_uid=owner,
+            "个人模式：只有 Issue 绑定的人类确认人能确认完成",
+            confirmer_uid=confirmer,
         )
-    return policy, owner
+    return policy, confirmer
 
 
 def _check_expected_revision(

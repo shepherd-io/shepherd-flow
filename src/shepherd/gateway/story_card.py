@@ -318,6 +318,73 @@ def phase_rejected_form(
 
 
 # ══════════════════════════════════════════════════════════════════════
+# 执行终态 · Execution terminal cards
+# ══════════════════════════════════════════════════════════════════════
+
+
+def resolved_form(
+    *,
+    title: str,
+    story_id: str,
+    flow: str = "",
+    operator: str | None = None,
+    now: Any = None,
+    locale: str | None = None,
+    agent: str = "",
+) -> RichForm:
+    """「执行完成 · 等待人类确认」（info 蓝）· Resolved awaiting confirmation.
+
+    执行侧只到 ``resolved``；``done`` 必须由人类确认。卡片把这一步明确写出来，
+    并给出人类确认命令（``/完成``），不让「等确认」变成静默卡住。
+    """
+    lm = LocaleManager(locale)
+    t = lm.t
+    return RichForm(
+        kind=KIND_NOTICE,
+        title=t("story.card.resolved_title"),
+        body=_body(t, title, story_id, agent=agent),
+        fields={
+            t("story.card.field_flow"): (flow or "").strip()
+            or t("story.card.flow_custom"),
+            t("story.card.field_result"): t("story.card.result_resolved"),
+            t("story.card.field_next"): t("story.card.next_confirm_done"),
+        },
+        status="info",
+        footer=_footer(t, operator, now, locale),
+        fields_vertical=True,
+    )
+
+
+def completed_form(
+    *,
+    title: str,
+    story_id: str,
+    flow: str = "",
+    operator: str | None = None,
+    now: Any = None,
+    locale: str | None = None,
+    agent: str = "",
+) -> RichForm:
+    """「需求已完成」（ok 绿）· Done card, after human confirmation."""
+    lm = LocaleManager(locale)
+    t = lm.t
+    return RichForm(
+        kind=KIND_NOTICE,
+        title=t("story.card.completed_title"),
+        body=_body(t, title, story_id, agent=agent),
+        fields={
+            t("story.card.field_flow"): (flow or "").strip()
+            or t("story.card.flow_custom"),
+            t("story.card.field_result"): t("story.card.result_done"),
+            t("story.card.field_next"): t("story.card.next_archive"),
+        },
+        status="ok",
+        footer=_footer(t, operator, now, locale),
+        fields_vertical=True,
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════
 # 去重闸（进程内 LRU）· Dedup gate
 # ══════════════════════════════════════════════════════════════════════
 
@@ -381,11 +448,13 @@ __all__ = [
     "archived_form",
     "archived_status_label",
     "claim",
+    "completed_form",
     "created_form",
     "dedup_size",
     "operator_label",
     "phase_advanced_form",
     "phase_rejected_form",
     "reset_dedup",
+    "resolved_form",
     "restored_form",
 ]

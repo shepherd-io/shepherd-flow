@@ -40,7 +40,7 @@ from datetime import datetime
 from typing import Any, Callable, Iterable
 
 from . import db as flow_db
-from ..gateway.delivery_channels import ChannelDelivery
+from ..gateway.delivery_channels import ChannelDelivery, parse_target
 
 logger = logging.getLogger("shepherd.flow.delivery")
 
@@ -135,6 +135,9 @@ class Delivery:
     # ── 展示 ──
     fields: dict[str, Any] = field(default_factory=dict)
     title: str = ""              # 覆盖默认标题（默认按 subject/status 生成）
+    form: Any = None             # 已完成语义化的富形态意图（生命周期卡）；None ⇒ 按 title/body 现拼
+    reply_to: str = ""           # 话题锚点（message id）；空 ⇒ 普通发送
+    reply_chat: str = ""         # 话题锚点所属会话（只有该目标按话题回复）
 
 
 @dataclass
@@ -443,8 +446,13 @@ async def deliver(
 
     ok_any = False
     for target in deduped:
+        # 话题锚点只对锚点所属会话有效；其他目标照常发，避免回复到错误会话
+        reply_to = ""
+        if d.reply_to and d.reply_chat and parse_target(target)[1] == d.reply_chat:
+            reply_to = d.reply_to
         res = await sender.deliver(
             target, title=title, markdown=body, fields=fields, status=status,
+            form=d.form, reply_to=reply_to,
         )
         entry = res.as_dict()
         entry["target"] = target
@@ -471,8 +479,15 @@ def story_delivery(
     detail: str = "",
     pointer: str = "",
     extra_targets: Iterable[str] | None = None,
+    form: Any = None,
+    reply_to: str = "",
+    reply_chat: str = "",
 ) -> Delivery:
-    """由 Story 的来源与回程信息构造交付（任务 owner + 外部提出者）。"""
+    """由 Story 的来源与回程信息构造交付（任务 owner + 外部提出者）。
+
+    ``form`` 是已完成语义化的富形态意图（生命周期卡）；``reply_to`` /
+    ``reply_chat`` 指定话题锚点及其所属会话。
+    """
     return Delivery(
         subject_type=SUBJECT_STORY,
         subject_id=getattr(story, "id", "") or str(story),
@@ -486,6 +501,9 @@ def story_delivery(
         reply_channel=getattr(story, "reply_channel", "none") or "none",
         assignee=getattr(story, "assignee", "") or "",
         targets=list(extra_targets or []),
+        form=form,
+        reply_to=reply_to,
+        reply_chat=reply_chat,
     )
 
 

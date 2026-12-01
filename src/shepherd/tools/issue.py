@@ -234,6 +234,9 @@ async def create_handler(
             content=content,
             source_ref=story_id or "",
             reply_channel="none",
+            # 人类提出者：工具由谁触发就记谁。个人模式的完成确认人从这里取
+            # （owner 永远是执行责任方 agent，不是验收人）。
+            user_id=_user_id or "",
             flow=flow or "",
             type=type_clean if entity == "story" else "story",
             # 037：把项目模式带进创建 —— 完成策略在**创建时**快照，事后再绑项目

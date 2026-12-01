@@ -144,6 +144,19 @@ class FeishuTransport:
 
         return await send_interactive_card(ident, render_rich(form))
 
+    async def send_rich_reply(
+        self, ident: str, form: Any, reply_to: str
+    ) -> dict[str, Any]:
+        """富形态按话题回复；回复失败回落到普通卡片发送（消息不丢）。"""
+        from ..feishu import FeishuError, reply_interactive_card, send_interactive_card
+        from .feishu_card import render_rich
+
+        card = render_rich(form)
+        try:
+            return await reply_interactive_card(reply_to, card)
+        except FeishuError:
+            return await send_interactive_card(ident, card)
+
     async def send_text(self, ident: str, text: str) -> dict[str, Any]:
         from ..feishu import send_message
 
@@ -236,6 +249,8 @@ class ChannelDelivery:
         markdown: str,
         fields: dict[str, Any] | None = None,
         status: str = "ok",
+        form: Any | None = None,
+        reply_to: str = "",
     ) -> DeliveryResult:
         fields = fields or {}
         result = DeliveryResult(target=target)
@@ -254,13 +269,18 @@ class ChannelDelivery:
             result.error = f"投递通道不可用 · transport unavailable: {exc}"[:300]
             return result
 
-        # 富形态**意图**（平台无关）—— 渲染由平台侧完成（飞书 = 交互卡片）
-        form = RichForm(title=title, body=markdown, fields=fields, status=status)
+        # 富形态**意图**（平台无关）—— 渲染由平台侧完成（飞书 = 交互卡片）。
+        # 调用方可传已完成语义化的 form（生命周期卡）；否则按交付字段现拼一个。
+        if form is None:
+            form = RichForm(title=title, body=markdown, fields=fields, status=status)
 
         # ① 优先富形态
         if transport.supports_rich:
             try:
-                resp = await transport.send_rich(ident, form)
+                if reply_to and hasattr(transport, "send_rich_reply"):
+                    resp = await transport.send_rich_reply(ident, form, reply_to)
+                else:
+                    resp = await transport.send_rich(ident, form)
                 result.ok, result.form = True, "card"
                 _note_card_trace(
                     target=target, card_id=card_trace.message_id_of(resp),

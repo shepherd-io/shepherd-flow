@@ -248,6 +248,27 @@ def test_solo_rejects_agent_owner(env):
     assert env.status(iid) == "resolved"
 
 
+def test_solo_agent_owner_human_requester_can_confirm(env):
+    """owner 是执行 agent 不妨碍人类提出者确认 —— 确认人取 user_id。"""
+    iid = _solo(env, owner=AGENT_OWNER)
+    env.conn.execute("UPDATE issues SET user_id = ? WHERE id = ?", (HUMAN, iid))
+    env.conn.commit()
+    result = la.confirm_done(env.conn, iid, actor_uid=HUMAN, actor_kind="human")
+    assert result["status"] == "done"
+    assert result["verifier_uid"] == HUMAN
+    assert env.status(iid) == "done"
+
+
+def test_solo_agent_owner_agent_actor_still_rejected(env):
+    iid = _solo(env, owner=AGENT_OWNER)
+    env.conn.execute("UPDATE issues SET user_id = ? WHERE id = ?", (HUMAN, iid))
+    env.conn.commit()
+    with pytest.raises(la.LifecycleError) as caught:
+        la.confirm_done(env.conn, iid, actor_uid=AGENT_OWNER, actor_kind="agent")
+    assert caught.value.code == la.CODE_HUMAN_CONFIRMATION_REQUIRED
+    assert env.status(iid) == "resolved"
+
+
 def test_solo_without_owner_rejects(env):
     iid = _solo(env, owner="")
     with pytest.raises(la.LifecycleError) as caught:

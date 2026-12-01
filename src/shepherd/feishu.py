@@ -190,6 +190,46 @@ async def send_interactive_card(chat_id: str, card_json: dict) -> dict:
     return data
 
 
+async def reply_interactive_card(
+    message_id: str,
+    card_json: dict,
+    *,
+    reply_in_thread: bool = True,
+) -> dict:
+    """Reply to a message with an interactive card (optionally in-thread).
+
+    Used by lifecycle cards that must land in the same topic as the triggering
+    message. The caller falls back to a normal card send if the reply fails.
+    """
+    token = await get_tenant_token()
+
+    url = f"{resolve_feishu_base()}/im/v1/messages/{message_id}/reply"
+    payload = {
+        "msg_type": "interactive",
+        "content": _json.dumps(card_json),
+        "reply_in_thread": bool(reply_in_thread),
+    }
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient() as client:
+        try:
+            resp = await client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise FeishuError(f"Failed to reply interactive card: {exc}") from exc
+
+    data = resp.json()
+    if data.get("code") != 0:
+        raise FeishuError(
+            f"Feishu IM error: code={data.get('code')} msg={data.get('msg')}"
+        )
+
+    return data
+
+
 async def send_approval_card(
     chat_id: str,
     title: str,

@@ -337,6 +337,49 @@ class TestPhaseCards:
         assert _form_of(card)["原因"] == "还有 2 个任务未完成"
 
 
+class TestTerminalCards:
+    """resolved → 等待人类确认；done → 已完成（两张卡语义不同）。"""
+
+    def test_resolved_card_points_to_human_confirmation(self):
+        card = feishu_card.render_rich(
+            story_card.resolved_form(
+                title="牧羊人检查一下",
+                story_id=STORY_ID,
+                flow="coding-flow",
+                operator="牧羊人",
+                now="2026-12-02 10:00",
+                locale="zh",
+            )
+        )
+        assert _card_title(card) == "✅ 执行完成 · 等待确认"
+        assert card["header"]["template"] == "blue"
+        assert card["elements"][0]["text"]["content"] == f"`{STORY_ID}` 牧羊人检查一下"
+        assert _form_of(card) == {
+            "执行流程": "coding-flow",
+            "结果": "执行完成（等待确认）",
+            "下一步": "回复 /完成 确认",
+        }
+        fields = next(e for e in card["elements"] if "fields" in e)["fields"]
+        assert all(f["is_short"] is False for f in fields)
+        assert _note_of(card) == "操作人：牧羊人 · 操作时间：2026-12-02 10:00"
+
+    def test_done_card_is_green_and_mentions_archive(self):
+        card = feishu_card.render_rich(
+            story_card.completed_form(
+                title="牧羊人检查一下",
+                story_id=STORY_ID,
+                flow="",
+                operator="张三",
+                locale="zh",
+            )
+        )
+        assert _card_title(card) == "✅ 需求已完成"
+        assert card["header"]["template"] == "green"
+        assert _form_of(card)["执行流程"] == "自定义"
+        assert _form_of(card)["结果"] == "已完成（done）"
+        assert _form_of(card)["下一步"] == "归档以结束话题"
+
+
 class TestEnglishCopy:
     def test_en_labels(self):
         card = feishu_card.render_rich(

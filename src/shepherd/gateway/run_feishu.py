@@ -856,6 +856,7 @@ set_send_message_delivery_sink(_tool_feishu_delivery)
 # Wire up story bind callbacks + locale (merged into the `story` tool)
 from shepherd.tools.issue import (
     set_bind_callbacks,
+    set_bind_context as story_set_bind_context,
     set_locale as story_set_locale,
 )
 from shepherd.tools.issue_delete import set_approval_deps, set_delete_context, set_locale
@@ -951,11 +952,17 @@ def _deliver_story_terminal(
     summary: str,
     detail: str = "",
     extra_targets: list[str] | None = None,
+    form: Any = None,
+    reply_to: str = "",
+    reply_chat: str = "",
 ) -> bool:
     """Story 终态 → 统一交付入口 ``deliver()``（多目标：来源方 + 归属 + 绑定会话）。
 
     历史做法是在这里自己发消息；统一抽象后「任何终态都走 deliver」——
     只有一条路，才不会漏（见交付遗漏/行为漂移的六种混乱形态）。
+
+    ``form``（可选）是生命周期卡片意图；传了就用它，不再用交付层的通用
+    「终态交付 · Delivery」模板。``reply_to`` / ``reply_chat`` 让卡片落进话题。
     """
     try:
         from shepherd.flow import db as flow_db
@@ -970,6 +977,9 @@ def _deliver_story_terminal(
             summary=summary,
             detail=detail,
             extra_targets=extra_targets or [],
+            form=form,
+            reply_to=reply_to,
+            reply_chat=reply_chat,
         )
         _run_async(hub.deliver(d))
         return True
@@ -998,23 +1008,41 @@ def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
 
     - advanced          → 卡片「🚦 阶段已推进 / ✅ 阶段全部完成」
     - advance_rejected  → 卡片「⚠️ 阶段推进被拒」
-    - completed         → 终态仍走统一交付入口（不改）
+    - completed         → 卡片「✅ 执行完成 · 等待确认」（统一生命周期卡 + 话题）
     卡片是关键事件载体（用户裁定 2026-12-02）；发不出去 ⇒ 回落原文本框架事件。
     """
     try:
-        if kind == "completed":
-            msg = reporter.locales.t("story.completed", story_id=story_id)
-            _deliver_story_terminal(
-                story_id, final_status="completed", summary=msg,
-                extra_targets=[f"feishu:{cid}" for cid in _chat_ids_for_story(story_id)],
-            )
-            return
-
         story = flow_db.get_issue_opt(story_id)
         title = (story.title if story is not None else "") or story_id
         flow = (story.flow if story is not None else "") or ""
         operator = reporter.operator_name
         agent = getattr(reporter, "agent", "") or ""
+
+        if kind == "completed":
+            msg = reporter.locales.t("story.completed", story_id=story_id)
+            chat_ids = _chat_ids_for_story(story_id)
+            primary = reporter._current_chat_id() or (chat_ids[0] if chat_ids else "")
+            targets = [f"feishu:{c}" for c in chat_ids]
+            if primary and f"feishu:{primary}" not in targets:
+                targets.insert(0, f"feishu:{primary}")
+            form = story_card.resolved_form(
+                title=title,
+                story_id=story_id,
+                flow=flow,
+                operator=operator,
+                locale=reporter.locales.lang,
+                agent=agent,
+            )
+            _deliver_story_terminal(
+                story_id,
+                final_status="completed",
+                summary=msg,
+                extra_targets=targets,
+                form=form,
+                reply_to=_story_card_anchor(primary) if primary else "",
+                reply_chat=primary,
+            )
+            return
 
         if kind == "advanced":
             all_done = bool(data.get("all_done"))
@@ -4477,6 +4505,66 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         _mark_processed(message_id)
         return
 
+    # ── /完成 [story_id]: 人类完成确认（resolved → done）──
+    #    执行侧（智能体）只能把需求推进到 resolved；done 必须由人类确认。
+    #    这是与 /archive 并列的人类显式动作：/archive 收纳，/完成 验收。
+    if text.strip().startswith(("/完成", "/done")):
+        t = reporter.locales.t
+        parts = text.strip().split(maxsplit=1)
+        target_id = parts[1].strip() if len(parts) >= 2 else _get_session_story(chat_id, user_id)
+        if not target_id:
+            _deliver_out(chat_id, t("commands.done_no_focus"), kind=KIND_RESPONSE)
+        else:
+            try:
+                from shepherd.flow import commands as flow_commands
+                from shepherd.flow import subjects as flow_subjects
+                from shepherd.flow.db import get_issue_opt
+
+                res = flow_commands.verify(
+                    flow_subjects.Credential(uid=user_id, verified=True),
+                    story_id=target_id,
+                    decision="pass",
+                )
+                story = get_issue_opt(target_id)
+                if story is None:
+                    _deliver_out(
+                        chat_id,
+                        t("commands.story_not_found", id=target_id),
+                        kind=KIND_RESPONSE,
+                    )
+                elif res.ok:
+                    form = story_card.completed_form(
+                        title=story.title,
+                        story_id=target_id,
+                        flow=story.flow or "",
+                        operator=sender.get("name") or _display_name(user_id) or user_id,
+                        locale=reporter.locales.lang,
+                        agent=getattr(reporter, "agent", "") or "",
+                    )
+                    if not _deliver_story_card(
+                        chat_id, form, event="done", story_id=target_id
+                    ):
+                        _deliver_out(
+                            chat_id,
+                            t("commands.done_ok", title=story.title, id=target_id),
+                            kind=KIND_FRAMEWORK_EVENT,
+                        )
+                else:
+                    message = str(res.data.get("message") or res.code or "unknown")
+                    _deliver_out(
+                        chat_id,
+                        t("commands.done_failed", code=res.code, message=message),
+                        kind=KIND_RESPONSE,
+                    )
+            except Exception as exc:  # noqa: BLE001 - 人类命令不炸网关
+                _deliver_out(
+                    chat_id,
+                    t("commands.done_failed", code="exception", message=str(exc)),
+                    kind=KIND_RESPONSE,
+                )
+        _mark_processed(message_id)
+        return
+
     # ── /archive [story_id] [原因]: 显式归档 Story（done ≠ archived — 归档才终结话题）──
     #    人类命令 = **检查后可以显式覆盖**：门禁不通过 ⇒ 先回报 blockers；
     #    带上原因再发一次 ⇒ 签发带 override_reason 的 token、写审计、原因永久留痕。
@@ -4833,6 +4921,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     set_project_context(chat_id, PROFILE)
     # story_archive 工具也需要当前会话上下文（默认归档焦点 Story）
     story_archive_set_bind_context(chat_id, user_id)
+    # story 工具创建时记录人类提出者（个人模式完成确认人，不等同于 owner）
+    story_set_bind_context(chat_id, user_id)
     # 归档闸门：授权卡发到本会话；无会话 ⇒ 工具内**即时拒绝**（不挂 TTL）
     story_archive_set_approval_context(chat_id, PROFILE)
     existing_story = _get_session_story(chat_id, user_id)
