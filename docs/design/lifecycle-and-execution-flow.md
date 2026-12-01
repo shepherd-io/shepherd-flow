@@ -356,6 +356,20 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 - `POST /v1/issues/{issueId}/transitions/{actionKey}`：按 Lifecycle 版本校验状态迁移。
 - Flow 绑定和状态迁移是两个接口，不能用一个 `PATCH status` 同时表达。
 
+**实现现状（生命周期基座 · 公开接口）**：
+
+| 接口 | 状态 | 口径 |
+| --- | --- | --- |
+| `POST /v1/issues/{issueId}/flow-bindings` | 已落地 | 版本在写入那一刻从模板解析成绑定行的一级事实；`flow_version` / `flow_digest` 给了就必须与当前一致（409 `flow_version_mismatch`）；模板缺失 404 `flow_template_not_found`；声明判不出来 409 `flow_binding_unresolved` |
+| `POST /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede` | 已落地 | 只写 `state` + 停用时刻，版本与摘要一个字不改；重复停用 409 `flow_binding_superseded` |
+| `POST /v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions` | 已落地（阶段 4） | 只追加结论；`pass` 不写 `done` |
+| `POST /v1/issues/{issueId}/transitions/{actionKey}` | 已落地 | `actionKey ∈ resolve / confirm / reopen`，分派到既有命令（`complete` / `verify`），不另写一套判定 |
+| `GET /v1/issues/{issueId}` 的 `available_actions` | 已落地 | **状态级**动作清单（含 `to_status` / `requires_reason`）；调用方权限由写入时判，读面不承诺 |
+| `GET /v1/flows` · `GET /v1/lifecycles/...` | 未落地 | 等 `flow_defs` / `lifecycle_*` 表族 |
+
+换绑走 `POST .../flow-bindings` 的 `supersede_binding_id`：同一事务里旧行停用、新行落库，
+任一步失败整体回滚。绑定行只新增与停用，不原地改。
+
 ---
 
 ## 七、迁移顺序

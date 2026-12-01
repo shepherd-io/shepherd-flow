@@ -238,6 +238,19 @@
 
 旧的具体动作端点可以保留为 `transitions` 的别名；新客户端只依赖 `available_actions`。
 
+实现现状（以上帝视角核对过的差异，以此为准）：
+
+- `POST /v1/issues/{issueId}/flow-bindings` 的 body 只硬性要求 `flow`；`binding_role`
+  默认 `primary`，主 Flow 的 `scope_kind` 省略即 `issue`。版本由服务端在**写入那一刻**
+  从模板解析并落成绑定行；`flow_version` / `flow_digest` 是可选钉子，给了必须与当前
+  一致（不一致 = 409），不再接受客户端自报版本。
+- 换绑可以不先调 `supersede`：给 `POST .../flow-bindings` 带 `supersede_binding_id`，
+  同一事务里旧行停用、新行落库。
+- `transitions` 的 `actionKey` 目前只有 `resolve` / `confirm` / `reopen` 三个，分派到
+  `complete` / `verify` 两个既有命令，没有另写一套判定。
+- `GET` 读面的 `available_actions` 是状态级清单（`action` / `to_status` /
+  `requires_reason` / `requires_evidence`），不含授权结论。
+
 ---
 
 ## 七、权限与错误码

@@ -27,6 +27,7 @@ from shepherd.flow import authz
 from shepherd.flow import events as event_store
 from shepherd.flow import gate_results as gate_store
 from shepherd.flow import idempotency
+from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import pagination
 from shepherd.flow import phase_graph
 
@@ -207,6 +208,10 @@ def _issue_row(row: sqlite3.Row, primary_flow: dict[str, Any] | None = None) -> 
         ),
         "verification_evidence": _text("verification_evidence"),
         "flow": str(row["flow"] or ""),
+        # 该状态允许的迁移动作（状态级；能不能由**这个人**做，由写入时判）。
+        "available_actions": lifecycle_vocab.actions_for_status(
+            str(row["status"] or "")
+        ),
         # 036：active 主 Flow 投影（没有 ⇒ None）。调用方**不需要**自己从绑定历史里
         # 猜主次 —— 「谁最后写的谁就是主」正是要被消灭的歧义。
         "primary_flow": primary_flow,

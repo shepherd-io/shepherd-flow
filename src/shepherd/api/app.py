@@ -33,6 +33,7 @@ from shepherd.api import audit as audit_sink
 from shepherd.api import auth, db as db_access, errors, reads, status_semantics
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import commands as flow_commands
+from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import pagination
 from shepherd.flow import subjects as flow_subjects
 
@@ -155,6 +156,21 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "POST",
         "/v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions",
         "record_gate_decision",
+        body_required=True,
+    ),
+    # 生命周期基座 · Flow 绑定：绑定时刻固定版本；换绑 = 新行 + 旧行 superseded。
+    RouteSpec("POST", "/v1/issues/{issueId}/flow-bindings", "bind_flow", body_required=True),
+    # 停用绑定：只标 superseded，不原地改版本（reason 可选 ⇒ body 非必填）。
+    RouteSpec(
+        "POST",
+        "/v1/issues/{issueId}/flow-bindings/{bindingId}/supersede",
+        "supersede_binding",
+    ),
+    # 生命周期迁移：actionKey ∈ resolve / confirm / reopen，按词表分派。
+    RouteSpec(
+        "POST",
+        "/v1/issues/{issueId}/transitions/{actionKey}",
+        "transition_issue",
         body_required=True,
     ),
     RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
@@ -916,6 +932,71 @@ class ApiApp:
         )
         return self._command_result(request, credential, result, _GATE_FIELDS)
 
+    # ── 写操作 · Flow 绑定（固定版本；换绑 = 新行 + 旧行 superseded）────────
+    def _bind_flow(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/issues/{issueId}/flow-bindings`` —— 绑定主 / 子 Flow（201）。
+
+        版本由服务端在绑定时刻固定；``supersede_binding_id`` 是同一事务内的换绑。
+        """
+        body = dict(request.body or {})
+        result = flow_commands.bind_flow(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            flow=_require_text(body, "flow"),
+            binding_role=_optional_text(body, "binding_role") or "primary",
+            scope_kind=_optional_text(body, "scope_kind"),
+            scope_id=_optional_text(body, "scope_id"),
+            flow_version=_optional_text(body, "flow_version"),
+            flow_digest=_optional_text(body, "flow_digest"),
+            reason=_optional_text(body, "reason"),
+            supersede_binding_id=_optional_int(body, "supersede_binding_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _BINDING_FIELDS)
+
+    def _supersede_binding(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../flow-bindings/{bindingId}/supersede`` —— 停用绑定（200）。"""
+        body = dict(request.body or {})
+        result = flow_commands.supersede_binding(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            binding_id=_path_int(request.path_params, "bindingId"),
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _BINDING_FIELDS)
+
+    # ── 写操作 · 生命周期迁移（resolve / confirm / reopen）──────────────────
+    def _transition_issue(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/issues/{issueId}/transitions/{actionKey}`` —— 按词表迁移（200）。
+
+        未知 actionKey ⇒ 400；状态不允许 ⇒ 409 ``invalid_transition``。
+        """
+        body = dict(request.body or {})
+        result = flow_commands.transition_issue(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            action=request.path_params.get("actionKey", ""),
+            reason=_optional_text(body, "reason"),
+            evidence=_optional_evidence(body, "evidence"),
+            verifier_uid=_optional_text(body, "verifier_uid"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _TRANSITION_FIELDS)
+
     # ── 写操作（批次 E：改派 —— 撤权后的继承入口）──────────────────────────
     def _reassign_task(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -1389,6 +1470,43 @@ _REASSIGN_FIELDS: tuple[str, ...] = (
 #: 不把 ``from_uid`` 外泄 —— 契约这一小节只声明这三个字段（`assignee` 恒为空串）。
 _DECLINE_FIELDS: tuple[str, ...] = ("task_id", "assignee", "revision")
 
+#: Flow 绑定回执（bind 201 / supersede 200）：绑定行的全部事实，含版本快照。
+_BINDING_FIELDS: tuple[str, ...] = (
+    "binding_id",
+    "issue_id",
+    "flow",
+    "binding_role",
+    "scope_kind",
+    "scope_id",
+    "state",
+    "origin",
+    "flow_version",
+    "flow_digest",
+    "bound_by",
+    "reason",
+    "source",
+    "superseded_at_ms",
+    "superseded_binding_id",
+)
+
+#: 生命周期迁移回执（200）：动作 + 落点状态 + 生效策略/证据（按命令实际给出的键）。
+_TRANSITION_FIELDS: tuple[str, ...] = (
+    "action",
+    "issue_id",
+    "story_id",
+    "status",
+    "previous_status",
+    "changed",
+    "policy",
+    "verifier_uid",
+    "reason",
+    "reopen_count",
+    "decision",
+    "note",
+    "gate_mode",
+    "revision",
+)
+
 #: 契约 ``lease_seconds`` 的边界（命令层还有一道，两道都要）。
 LEASE_SECONDS_MIN = 60
 LEASE_SECONDS_MAX = 3600
@@ -1526,6 +1644,14 @@ def _optional_objects(body: Mapping[str, Any], name: str) -> list[dict[str, Any]
     return [dict(item) for item in value]
 
 
+def _optional_evidence(body: Mapping[str, Any], name: str) -> Any:
+    """可选证据引用：对象或字符串（其它类型 ⇒ 400），原样交给生命周期服务。"""
+    value = body.get(name, None)
+    if value is None or isinstance(value, (dict, str)):
+        return value
+    raise errors.invalid_argument(f"{name}_not_evidence", field=name)
+
+
 def _require_verdict(body: Mapping[str, Any]) -> str:
     """``verdict`` 必填且必须是契约枚举之一（``pass`` / ``reject`` / ``undecidable``）。"""
     verdict = _optional_text(body, "verdict").strip().lower()
@@ -1575,6 +1701,24 @@ _BINDING_SCOPE_CODES: frozenset[str] = frozenset(
     {
         errors.CODE_PRIMARY_FLOW_SCOPE_INVALID,
         errors.CODE_SUB_FLOW_SCOPE_INVALID,
+    }
+)
+
+#: 生命周期迁移与绑定写入的拒绝码：状态码统一取 ``commands._HTTP_STATUS`` 的那一份。
+#: 这里只列「命令层会发、且走同一张表」的码，避免调用点各写一遍数字。
+_LIFECYCLE_CODES: frozenset[str] = frozenset(
+    {
+        flow_lifecycle.CODE_VERIFIER_REQUIRED,
+        flow_lifecycle.CODE_NOT_VERIFIER,
+        flow_lifecycle.CODE_SELF_ACCEPTANCE,
+        flow_lifecycle.CODE_HUMAN_CONFIRMATION_REQUIRED,
+        flow_lifecycle.CODE_HUMAN_OWNER_REQUIRED,
+        flow_lifecycle.CODE_REASON_REQUIRED,
+        flow_lifecycle.CODE_ALREADY_TERMINAL,
+        flow_lifecycle.CODE_INVALID_TRANSITION,
+        flow_lifecycle.CODE_HUMAN_AUTHORIZATION_REQUIRED,
+        flow_commands.CODE_FLOW_TEMPLATE_NOT_FOUND,
+        flow_commands.CODE_FLOW_VERSION_MISMATCH,
     }
 )
 
@@ -1659,6 +1803,11 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         flow_commands.CODE_INTEGRATION_GATE_FAILED,
     ):
         return errors.ApiError(code=code, http_status=409, details=details)
+    # 生命周期基座 · 绑定 / 迁移：状态码取命令服务的单表（``_HTTP_STATUS``）。
+    if code in _LIFECYCLE_CODES:
+        return errors.ApiError(
+            code=code, http_status=flow_commands.http_status_for(code), details=details
+        )
     # 批次 D：交付 / 验收资源不存在（404 与「不支持这个动作」严格区分）
     if code == flow_commands.CODE_DELIVERY_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_DELIVERY_NOT_FOUND, http_status=404)
@@ -1700,6 +1849,7 @@ _WRITE_RESOURCE_PARAMS: tuple[tuple[str, str], ...] = (
     ("acceptanceId", "acceptance"),
     ("runId", "run"),
     ("claimId", "claim"),
+    ("issueId", "issue"),
     ("storyId", "story"),
 )
 
@@ -1784,6 +1934,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "create_acceptance": ApiApp._create_acceptance,
     "record_verdict": ApiApp._record_verdict,
     "record_gate_decision": ApiApp._record_gate_decision,
+    "bind_flow": ApiApp._bind_flow,
+    "supersede_binding": ApiApp._supersede_binding,
+    "transition_issue": ApiApp._transition_issue,
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
     "update_project": ApiApp._update_project,

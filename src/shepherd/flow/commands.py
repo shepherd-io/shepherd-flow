@@ -71,6 +71,7 @@ from shepherd.flow import db as flow_db
 from shepherd.flow import issues as issue_store
 from shepherd.flow import lifecycle_policy
 from shepherd.flow import lifecycle_actions as flow_lifecycle
+from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
 
@@ -118,6 +119,10 @@ CODE_INTEGRATION_GATE_FAILED = "integration_gate_failed"
 CODE_GATE_UNRESOLVED = "flow_binding_unresolved"
 CODE_FLOW_GATE_INVALID = "flow_gate_invalid"
 CODE_FLOW_BINDING_NOT_FOUND = "flow_binding_not_found"
+#: 要绑定的 Flow 没有模板可固定（模板缺失 / 读不出来）⇒ 404，不落一条无版本的绑定。
+CODE_FLOW_TEMPLATE_NOT_FOUND = "flow_template_not_found"
+#: 调用方指定要固定的版本与当前模板不一致（版本已过期）⇒ 409，不偷偷换版本。
+CODE_FLOW_VERSION_MISMATCH = "flow_version_mismatch"
 CODE_INTERNAL_ERROR = "internal_error"
 
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
@@ -132,6 +137,8 @@ _IDEM_PATH = {
     "create_acceptance": "flow.commands.create_acceptance",
     "record_verdict": "flow.commands.record_verdict",
     "record_gate_decision": "flow.commands.record_gate_decision",
+    "bind_flow": "flow.commands.bind_flow",
+    "supersede_binding": "flow.commands.supersede_binding",
     "accept": "flow.commands.accept",
     "complete": "flow.commands.complete",
     "verify": "flow.commands.verify",
@@ -166,6 +173,8 @@ _REQUIRED_TABLES = {
         "domain_events",
     ),
     "record_gate_decision": ("project_members", "flow_gate_results", "domain_events"),
+    "bind_flow": ("project_members", "issue_flow_bindings", "domain_events"),
+    "supersede_binding": ("project_members", "issue_flow_bindings", "domain_events"),
     "accept": ("project_members", "delivery_manifests", "acceptance_tasks", "domain_events"),
     "complete": ("project_members", "domain_events"),
     "verify": ("project_members", "domain_events"),
@@ -222,6 +231,8 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_GATE_UNRESOLVED: 409,
     CODE_FLOW_GATE_INVALID: 400,
     CODE_FLOW_BINDING_NOT_FOUND: 404,
+    CODE_FLOW_TEMPLATE_NOT_FOUND: 404,
+    CODE_FLOW_VERSION_MISMATCH: 409,
     # 037 卡 2 · 完成确认 / 打回 / 归档守卫（码取自 ``flow.lifecycle_actions``）
     flow_lifecycle.CODE_VERIFIER_REQUIRED: 409,
     flow_lifecycle.CODE_NOT_VERIFIER: 403,
@@ -4618,12 +4629,388 @@ def revoke_claims(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# ⑨ Flow 绑定：bind / supersede（换绑 = 新增一行 + 旧行 superseded）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 绑定写入需要的列（缺列 ⇒ 迁移没装，显式失败而不是写半套）。
+_BINDING_REQUIRED_COLUMNS: frozenset[str] = frozenset(
+    {"binding_role", "scope_kind", "scope_id", "state", "origin", "flow_gates_json"}
+)
+
+
+def _resolve_issue_ref(conn: sqlite3.Connection, ident: str) -> str:
+    """``issueId`` / ``KEY-123`` ⇒ 内部 id；解不出原样返回（调用方判 404）。"""
+    raw = str(ident or "").strip()
+    if not raw:
+        return raw
+    row = conn.execute(
+        "SELECT id FROM issues WHERE id = ? OR issue_key = ? LIMIT 1", (raw, raw.upper())
+    ).fetchone()
+    return str(row["id"]) if row is not None else raw
+
+
+def _binding_columns_ready(conn: sqlite3.Connection) -> bool:
+    """绑定表是否已带上主次 / 作用域 / 状态 / 声明快照列。"""
+    return _BINDING_REQUIRED_COLUMNS <= guard.table_columns(conn, "issue_flow_bindings")
+
+
+def _binding_payload(row: dict[str, Any]) -> dict[str, Any]:
+    """绑定行 ⇒ 对外形状（快照列原样给出，读侧不换算）。"""
+    return {
+        "binding_id": int(row.get("binding_id") or 0),
+        "issue_id": str(row.get("issue_id") or ""),
+        "flow": str(row.get("flow") or ""),
+        "binding_role": str(row.get("binding_role") or ""),
+        "scope_kind": str(row.get("scope_kind") or ""),
+        "scope_id": str(row.get("scope_id") or ""),
+        "state": str(row.get("state") or ""),
+        "origin": str(row.get("origin") or ""),
+        "flow_version": str(row.get("flow_version") or ""),
+        "flow_digest": str(row.get("flow_digest") or ""),
+        "bound_by": str(row.get("bound_by") or ""),
+        "reason": str(row.get("reason") or ""),
+        "source": str(row.get("source") or ""),
+        "superseded_at_ms": row.get("superseded_at_ms"),
+    }
+
+
+def _projection_to_primary(conn: sqlite3.Connection, issue_id: str, flow: str) -> None:
+    """``issues.flow`` 兼容投影对齐到新主 Flow（真源仍是绑定行）。"""
+    conn.execute(
+        "UPDATE issues SET flow = ?, flow_status = 'bound',"
+        " updated_at = datetime('now', 'localtime') WHERE id = ?",
+        (flow, issue_id),
+    )
+
+
+def bind_flow(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    flow: str,
+    binding_role: str = "primary",
+    scope_kind: str = "",
+    scope_id: str = "",
+    flow_version: str = "",
+    flow_digest: str = "",
+    reason: str = "",
+    supersede_binding_id: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """绑定主 / 子 Flow，并在绑定时刻固定版本（``POST .../flow-bindings``）。
+
+    ``supersede_binding_id`` 是**换绑**：同一事务里旧行标 ``superseded``、新行落库；
+    任一步失败整体回滚，旧行不会因为新行没写成而消失。
+    """
+    flow_s = str(flow or "").strip().lower()
+    role = str(binding_role or "").strip().lower() or flow_db.FLOW_BINDING_PRIMARY
+    if not flow_s:
+        return _fail(CODE_INVALID_ARGUMENT, "flow 必填")
+    if role not in flow_db.FLOW_BINDING_ROLES:
+        return _fail(CODE_INVALID_ARGUMENT, f"binding_role 只能是 {list(flow_db.FLOW_BINDING_ROLES)}")
+    if supersede_binding_id is not None:
+        try:
+            supersede_binding_id = int(supersede_binding_id)
+        except (TypeError, ValueError):
+            return _fail(CODE_INVALID_ARGUMENT, f"supersede_binding_id 必须是整数：{supersede_binding_id!r}")
+
+    from . import templates
+
+    snap_version, snap_digest = templates.resolve_template_snapshot(flow_s)
+    if not snap_digest:
+        return _fail(
+            CODE_FLOW_TEMPLATE_NOT_FOUND,
+            f"Flow {flow_s} 没有可固定的模板（模板缺失或读不出来）",
+            flow=flow_s,
+        )
+    gates_snapshot = templates.resolve_flow_gates_snapshot(flow_s)
+    if gates_snapshot.get("status") != templates.GATES_STATUS_OK:
+        return _fail(
+            CODE_GATE_UNRESOLVED,
+            f"Flow {flow_s} 的 Gate 声明判不出来（{gates_snapshot.get('status')}）",
+            flow=flow_s,
+            status=gates_snapshot.get("status"),
+        )
+    wanted_version = str(flow_version or "").strip()
+    wanted_digest = str(flow_digest or "").strip()
+    if (wanted_version and wanted_version != snap_version) or (
+        wanted_digest and wanted_digest != snap_digest
+    ):
+        return _fail(
+            CODE_FLOW_VERSION_MISMATCH,
+            "要固定的版本与当前模板不一致（版本已过期）",
+            flow=flow_s,
+            requested_version=wanted_version,
+            requested_digest=wanted_digest,
+            current_version=snap_version,
+            current_digest=snap_digest,
+        )
+
+    now = _now(now_ms)
+    body = {
+        "issue_id": str(issue_id or "").strip(),
+        "flow": flow_s,
+        "binding_role": role,
+        "scope_kind": str(scope_kind or "").strip().lower(),
+        "scope_id": str(scope_id or "").strip(),
+        "flow_version": snap_version,
+        "flow_digest": snap_digest,
+        "supersede_binding_id": supersede_binding_id,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "bind_flow")
+            if broken is not None:
+                return broken
+            if not _binding_columns_ready(conn):
+                return _fail(CODE_INTERNAL_ERROR, "issue_flow_bindings 缺少绑定模型列（迁移未装）")
+            issue_s = _resolve_issue_ref(conn, body["issue_id"])
+            story = _read_story(conn, issue_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={issue_s}")
+            project = subjects.project_of_story(conn, issue_s)
+            subject = _verify(credential, conn, now_ms=now, project_id=project, action="issue:bind_flow")
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "bind_flow", body, idempotency_key)
+            if early is not None:
+                return early
+
+            if supersede_binding_id is not None:
+                target = conn.execute(
+                    "SELECT id, issue_id, state FROM issue_flow_bindings WHERE id = ?",
+                    (supersede_binding_id,),
+                ).fetchone()
+                if target is None or str(target["issue_id"] or "") != issue_s:
+                    return _fail(
+                        CODE_FLOW_BINDING_NOT_FOUND,
+                        f"Issue {issue_s} 没有绑定#{supersede_binding_id}",
+                        binding_id=supersede_binding_id,
+                    )
+                if str(target["state"] or "") == flow_db.FLOW_BINDING_SUPERSEDED:
+                    return _fail(
+                        flow_db.ERR_FLOW_BINDING_SUPERSEDED,
+                        f"绑定#{supersede_binding_id} 已停用",
+                        binding_id=supersede_binding_id,
+                    )
+                flow_db.supersede_flow_binding(binding_id=supersede_binding_id, conn=conn, now_ms=now)
+
+            row = flow_db.record_flow_binding(
+                issue_s,
+                flow_s,
+                bound_by=subject.uid or "",
+                reason=str(reason or ""),
+                source="api",
+                flow_version=snap_version,
+                flow_digest=snap_digest,
+                flow_gates_json=_json_text(gates_snapshot),
+                binding_role=role,
+                scope_kind=body["scope_kind"] or None,
+                scope_id=body["scope_id"] or None,
+                origin=flow_db.FLOW_BINDING_ORIGIN_NATIVE,
+                conn=conn,
+            )
+            if role == flow_db.FLOW_BINDING_PRIMARY:
+                _projection_to_primary(conn, issue_s, flow_s)
+
+            payload = _binding_payload(row)
+            payload["superseded_binding_id"] = supersede_binding_id
+            _emit(
+                conn,
+                "issue.flow_bound",
+                "issue",
+                issue_s,
+                subject=subject,
+                project_id=project,
+                payload={
+                    "binding_id": payload["binding_id"],
+                    "flow": flow_s,
+                    "binding_role": role,
+                    "scope_kind": payload["scope_kind"],
+                    "scope_id": payload["scope_id"],
+                    "flow_version": snap_version,
+                    "flow_digest": snap_digest,
+                    "superseded_binding_id": supersede_binding_id,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(True, "", 201, payload, revision=_revision_of(story))
+            _idem_finish(conn, credential, key, result)
+            return result
+    except flow_db.FlowBindingError as exc:
+        return _fail(exc.code, str(exc), **exc.detail)
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def supersede_binding(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    binding_id: int,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """停用一条绑定：``state='superseded'``，行上的版本与快照一个字都不改。"""
+    try:
+        binding_pk = int(binding_id)
+    except (TypeError, ValueError):
+        return _fail(CODE_INVALID_ARGUMENT, f"binding_id 必须是整数：{binding_id!r}")
+    now = _now(now_ms)
+    body = {"issue_id": str(issue_id or "").strip(), "binding_id": binding_pk}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "supersede_binding")
+            if broken is not None:
+                return broken
+            if not _binding_columns_ready(conn):
+                return _fail(CODE_INTERNAL_ERROR, "issue_flow_bindings 缺少绑定模型列（迁移未装）")
+            issue_s = _resolve_issue_ref(conn, body["issue_id"])
+            story = _read_story(conn, issue_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={issue_s}")
+            project = subjects.project_of_story(conn, issue_s)
+            subject = _verify(credential, conn, now_ms=now, project_id=project, action="issue:bind_flow")
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(conn, credential, "supersede_binding", body, idempotency_key)
+            if early is not None:
+                return early
+
+            target = conn.execute(
+                "SELECT id, issue_id, flow, binding_role, state FROM issue_flow_bindings WHERE id = ?",
+                (binding_pk,),
+            ).fetchone()
+            if target is None or str(target["issue_id"] or "") != issue_s:
+                return _fail(
+                    CODE_FLOW_BINDING_NOT_FOUND,
+                    f"Issue {issue_s} 没有绑定#{binding_pk}",
+                    binding_id=binding_pk,
+                )
+            row = flow_db.supersede_flow_binding(binding_id=binding_pk, conn=conn, now_ms=now)
+
+            remaining = flow_db.get_primary_flow(issue_s, conn=conn)
+            if str(target["binding_role"] or "") == flow_db.FLOW_BINDING_PRIMARY and remaining is None:
+                # 投影对齐：没有 active 主 Flow 了，兼容列不能再声称有。
+                conn.execute(
+                    "UPDATE issues SET flow = '', flow_status = 'unbound',"
+                    " updated_at = datetime('now', 'localtime') WHERE id = ?",
+                    (issue_s,),
+                )
+
+            payload = _binding_payload(row)
+            _emit(
+                conn,
+                "issue.flow_binding_superseded",
+                "issue",
+                issue_s,
+                subject=subject,
+                project_id=project,
+                payload={
+                    "binding_id": binding_pk,
+                    "flow": payload["flow"],
+                    "reason": str(reason or ""),
+                    "primary_flow_left": remaining is not None,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(True, "", 200, payload, revision=_revision_of(story))
+            _idem_finish(conn, credential, key, result)
+            return result
+    except flow_db.FlowBindingError as exc:
+        return _fail(exc.code, str(exc), **exc.detail)
+    except KeyError as exc:
+        return _fail(CODE_FLOW_BINDING_NOT_FOUND, str(exc), binding_id=binding_pk)
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def transition_issue(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    action: str,
+    reason: str = "",
+    evidence: Any = None,
+    verifier_uid: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """生命周期迁移的唯一入口：按 ``actionKey`` 分派到 ``complete`` / ``verify``。"""
+    act = str(action or "").strip().lower()
+    if not lifecycle_vocab.is_known_action(act):
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"未登记的迁移动作：{action!r}",
+            action=action,
+            allowed=list(lifecycle_vocab.ALL_ACTIONS),
+        )
+    common = {
+        "story_id": issue_id,
+        "expected_revision": expected_revision,
+        "request_id": request_id,
+        "idempotency_key": idempotency_key,
+        "conn": conn,
+        "path": path,
+        "now_ms": now_ms,
+    }
+    if act == lifecycle_vocab.ACTION_RESOLVE:
+        result = complete(credential, **common)
+    else:
+        result = verify(
+            credential,
+            decision="pass" if act == lifecycle_vocab.ACTION_CONFIRM else "reopen",
+            reason=reason,
+            evidence=evidence,
+            verifier_uid=verifier_uid,
+            **common,
+        )
+    if not result.ok:
+        return result
+    data = dict(result.data)
+    data["action"] = act
+    data.setdefault("issue_id", str(issue_id or ""))
+    return CommandResult(
+        True, "", result.http_status, data, revision=result.revision, replayed=result.replayed
+    )
+
+
+def _json_text(value: Any) -> str:
+    """Gate 声明快照 ⇒ 落库文本（排序稳定：同一模板永远同一串）。"""
+    import json
+
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
 __all__ = [
     "CODE_ACCEPTANCE_CLOSED",
     "CODE_ACCEPTANCE_NOT_FOUND",
     "CODE_ALREADY_CLAIMED",
     "CODE_DELIVERY_NOT_FOUND",
     "CODE_DEPENDENCY_UNMET",
+    "CODE_FLOW_BINDING_NOT_FOUND",
+    "CODE_FLOW_GATE_INVALID",
+    "CODE_FLOW_TEMPLATE_NOT_FOUND",
+    "CODE_FLOW_VERSION_MISMATCH",
     "CODE_GATE_BLOCKED",
     "CODE_GATE_UNRESOLVED",
     "CODE_IDEMPOTENCY_MISMATCH",
@@ -4641,6 +5028,7 @@ __all__ = [
     "CommandResult",
     "accept",
     "archive",
+    "bind_flow",
     "claim",
     "complete",
     "create_acceptance",
@@ -4655,6 +5043,8 @@ __all__ = [
     "revoke_claims",
     "start_run",
     "submit_delivery",
+    "supersede_binding",
+    "transition_issue",
 ]
 
 

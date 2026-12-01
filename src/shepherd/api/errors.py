@@ -124,6 +124,22 @@ CODE_FLOW_GATE_INVALID = "flow_gate_invalid"
 #: Issue 存在、但没有这个绑定（或绑定不属于这张 Issue）⇒ 404。
 #: 与 ``story_not_found`` 分开：前者是「路径里的绑定写错了」，后者是「这张单不存在」。
 CODE_FLOW_BINDING_NOT_FOUND = "flow_binding_not_found"
+#: 要绑定的 Flow 没有模板可固定（模板缺失 / 读不出来）⇒ 404。
+CODE_FLOW_TEMPLATE_NOT_FOUND = "flow_template_not_found"
+#: 调用方要求固定的版本与当前模板不一致（版本已过期）⇒ 409。
+CODE_FLOW_VERSION_MISMATCH = "flow_version_mismatch"
+#: 生命周期完成确认 / 打回 / 归档的拒绝码（真源 ``flow/lifecycle_actions.py``）。
+#: 分开是为了让客户端的下一步不同：换人（not_verifier）/ 补人类确认
+#: （human_confirmation_required）/ 补原因（reason_required）/ 别再做（already_terminal）。
+CODE_VERIFIER_REQUIRED = "verifier_required"
+CODE_NOT_VERIFIER = "not_verifier"
+CODE_SELF_ACCEPTANCE = "self_acceptance"
+CODE_HUMAN_CONFIRMATION_REQUIRED = "human_confirmation_required"
+CODE_HUMAN_OWNER_REQUIRED = "human_owner_required"
+CODE_REASON_REQUIRED = "reason_required"
+CODE_ALREADY_TERMINAL = "already_terminal"
+CODE_INVALID_TRANSITION = "invalid_transition"
+CODE_HUMAN_AUTHORIZATION_REQUIRED = "human_authorization_required"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -176,6 +192,17 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_REWORK_TARGET_REQUIRED,
         CODE_FLOW_GATE_INVALID,
         CODE_FLOW_BINDING_NOT_FOUND,
+        CODE_FLOW_TEMPLATE_NOT_FOUND,
+        CODE_FLOW_VERSION_MISMATCH,
+        CODE_VERIFIER_REQUIRED,
+        CODE_NOT_VERIFIER,
+        CODE_SELF_ACCEPTANCE,
+        CODE_HUMAN_CONFIRMATION_REQUIRED,
+        CODE_HUMAN_OWNER_REQUIRED,
+        CODE_REASON_REQUIRED,
+        CODE_ALREADY_TERMINAL,
+        CODE_INVALID_TRANSITION,
+        CODE_HUMAN_AUTHORIZATION_REQUIRED,
     }
 )
 
@@ -459,6 +486,17 @@ __all__ = [
     "CODE_FORBIDDEN_ROLE",
     "CODE_FLOW_GATE_INVALID",
     "CODE_FLOW_BINDING_NOT_FOUND",
+    "CODE_FLOW_TEMPLATE_NOT_FOUND",
+    "CODE_FLOW_VERSION_MISMATCH",
+    "CODE_VERIFIER_REQUIRED",
+    "CODE_NOT_VERIFIER",
+    "CODE_SELF_ACCEPTANCE",
+    "CODE_HUMAN_CONFIRMATION_REQUIRED",
+    "CODE_HUMAN_OWNER_REQUIRED",
+    "CODE_REASON_REQUIRED",
+    "CODE_ALREADY_TERMINAL",
+    "CODE_INVALID_TRANSITION",
+    "CODE_HUMAN_AUTHORIZATION_REQUIRED",
     "CODE_IDEMPOTENCY_IN_PROGRESS",
     "CODE_IDEMPOTENCY_MISMATCH",
     "CODE_INTERNAL_ERROR",

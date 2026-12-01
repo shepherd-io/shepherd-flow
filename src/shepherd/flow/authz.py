@@ -75,6 +75,8 @@ ACTION_MIN_ROLE: dict[str, str] = {
     # 036 阶段 4 · 联调 Gate：Flow 角色上的 Integrator（**不是**完成确认人）。
     # 与验收同档（maintainer）：判的是「多角色产出能不能协同工作」，不是自己的活。
     "issue:gate_decide": "maintainer",
+    # 绑定 / 停用 Flow：改的是工作结构（阶段树的来源），与派发同档。
+    "issue:bind_flow": "maintainer",
     # owner
     "story:archive": "owner",           # deprecated：新名 issue:archive
     "story:override_gate": "owner",     # deprecated：新名 issue:override_gate

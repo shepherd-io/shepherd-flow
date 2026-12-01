@@ -61,6 +61,10 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/acceptances/{acceptanceId}/verdict",
         # 036 阶段 4 · 联调 Gate 结论（只追加）
         "POST /v1/issues/{issueId}/flow-bindings/{bindingId}/gates/{gateKey}/decisions",
+        # 生命周期基座 · Flow 绑定（固定版本 / 换绑）与生命周期迁移
+        "POST /v1/issues/{issueId}/flow-bindings",
+        "POST /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede",
+        "POST /v1/issues/{issueId}/transitions/{actionKey}",
         "POST /v1/tasks/{taskId}/reassign",
         "POST /v1/tasks/{taskId}/decline",
         # 项目运行模式（solo / team）：owner 才可改
@@ -147,6 +151,23 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/issues/issue-1/flow-bindings/1/gates/integration-acceptance/decisions",
         {"decision": "pass"},
+    ),
+    # 生命周期基座：绑定 / 停用 / 迁移（issue-1 不存在 ⇒ 404 / 400，只证明「不是 501」；
+    # 正面语义由 test_api_lifecycle_bindings.py 覆盖）
+    "POST /v1/issues/{issueId}/flow-bindings": (
+        "POST",
+        "/v1/issues/issue-1/flow-bindings",
+        {"flow": "coding-flow", "binding_role": "primary"},
+    ),
+    "POST /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede": (
+        "POST",
+        "/v1/issues/issue-1/flow-bindings/1/supersede",
+        None,
+    ),
+    "POST /v1/issues/{issueId}/transitions/{actionKey}": (
+        "POST",
+        "/v1/issues/issue-1/transitions/resolve",
+        {},
     ),
     # 批次 E：改派（task-1 不存在 ⇒ 404，只证明「不是 501」；继承语义由
     # test_api_ops_write.py 正面覆盖）

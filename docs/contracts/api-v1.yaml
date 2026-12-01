@@ -750,6 +750,186 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/issues/{issueId}/flow-bindings:
+    post:
+      tags: [flow]
+      summary: 绑定主 / 子 Flow（绑定时刻固定版本）
+      description: |
+        每个 Issue 至多一个 active 主 Flow（`binding_role=primary`，作用域恒为 Issue
+        本身）；Sub Flow 只能挂 `phase` / `task`，每个作用域至多一个 active。版本由
+        服务端在**写入这一刻**从模板解析并落成绑定行的一级事实，之后不随模板演化漂移。
+
+        - `flow_version` / `flow_digest` 可选：给了就必须与当前模板一致，否则 409
+          `flow_version_mismatch` —— 过期版本**不偷偷升级**。
+        - 模板缺失 / 读不出来 ⇒ 404 `flow_template_not_found`；模板在但 Gate 声明
+          解析不出来 ⇒ 409 `flow_binding_unresolved`（不落一条判不出来源的绑定）。
+        - `supersede_binding_id` = 换绑：同一事务里旧行标 `superseded`、新行落库；
+          任一步失败整体回滚（旧行不会因为新行没写成而消失）。
+        - 绑定行只新增与停用，**不原地改版本**。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/FlowBindingInput"}
+      responses:
+        "201":
+          description: 已绑定
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/FlowBindingCreated"}
+        "400":
+          description: 参数非法 / 作用域非法（primary_flow_scope_invalid / sub_flow_scope_invalid）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 角色不足（forbidden_role；绑定需要 maintainer）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 不存在 / 模板缺失（flow_template_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: >-
+            已有 active 主 Flow / 同作用域已有子 Flow / 版本已过期 / Gate 声明判不出来
+            （primary_flow_conflict / sub_flow_conflict / flow_version_mismatch /
+            flow_binding_unresolved）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede:
+    post:
+      tags: [flow]
+      summary: 停用一条绑定（旧行标 superseded，不原地改）
+      description: |
+        只写 `state='superseded'` 与停用时刻；`flow` / 版本 / 摘要一个字都不改 ——
+        历史行是当时的事实。停用主 Flow 不会自动选新主：调用方随后显式绑定新主。
+        已停用的行再停用 ⇒ 409 `flow_binding_superseded`。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: bindingId
+          in: path
+          required: true
+          schema: {type: integer}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: {type: string}
+      responses:
+        "200":
+          description: 已停用
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/FlowBinding"}
+        "403":
+          description: 角色不足（forbidden_role）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 或绑定不存在（story_not_found / flow_binding_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 绑定已停用（flow_binding_superseded）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/issues/{issueId}/transitions/{actionKey}:
+    post:
+      tags: [lifecycle]
+      summary: 生命周期迁移（resolve / confirm / reopen）
+      description: |
+        迁移显式表达，不用通用 `PATCH status`。`actionKey` 取自 `available_actions`：
+
+        - `resolve`：`in_progress -> resolved`。守卫要求所有必需 Task 已解决、必需联调
+          Gate 已 `pass`（无 Gate 的 Flow 空真放行，不伪造 `pass`）。
+        - `confirm`：`resolved -> done`。完成确认按创建时快照的 `completion_policy`
+          判权：协作模式只认 `verifier_uid` 且必须与经办人不同责任主体；个人模式只认
+          人类 Issue owner。
+        - `reopen`：`resolved -> in_progress`。**必须给 `reason`**，历史结论不改。
+
+        接口只做迁移，不承载业务规则；`done` 只能由 `confirm` 写入，没有任何旁路。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: actionKey
+          in: path
+          required: true
+          schema: {type: string, enum: [resolve, confirm, reopen]}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: {type: string, description: reopen 必填（reason_required）}
+                evidence:
+                  oneOf:
+                    - type: object
+                      additionalProperties: true
+                    - type: string
+                  description: 证据引用 / 摘要（不传全文；超限 400）
+                verifier_uid:
+                  type: string
+                  description: 确认人声明；与调用主体不一致 ⇒ 403 not_verifier
+      responses:
+        "200":
+          description: 迁移已落库（或幂等重放）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LifecycleTransition"}
+        "400":
+          description: 未知 actionKey / 参数非法 / 打回缺原因（reason_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: >-
+            不是完成确认人 / 自己确认自己 / 个人模式下由智能体确认
+            （not_verifier / self_acceptance / human_confirmation_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 不存在（story_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: >-
+            状态不允许该迁移 / 终态 / Task 未全完成 / Gate 未通过 / 版本冲突
+            （invalid_transition / already_terminal / tasks_not_resolved /
+            integration_gate_required / integration_gate_failed / version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/tasks/{taskId}/reassign:
     post:
       tags: [claim]
@@ -1020,6 +1200,17 @@ components:
             - rework_target_required
             - flow_gate_invalid
             - flow_binding_not_found
+            - flow_template_not_found
+            - flow_version_mismatch
+            - verifier_required
+            - not_verifier
+            - self_acceptance
+            - human_confirmation_required
+            - human_owner_required
+            - reason_required
+            - already_terminal
+            - invalid_transition
+            - human_authorization_required
             - rate_limited
             - internal_error
         message: {type: string}
@@ -1117,6 +1308,30 @@ components:
         archived_at_ms: {type: integer, description: 归档时间的毫秒投影；0 = 未归档}
         archive_reason: {type: string, description: 归档原因；空 = 未登记}
         archived_by: {type: string, description: 归档动作执行者 uid；空 = 未登记}
+        archived_from_status:
+          type: string
+          description: >-
+            归档前的原始状态。空 = 历史归档行（无留痕）—— 读面标 `legacy_archived`，
+            **不**静默算成 `done`。
+        legacy_archived:
+          type: boolean
+          description: 历史归档行（`status=archived` 且没有 `archived_from_status`）
+        verification_evidence:
+          type: string
+          description: 完成确认的证据引用（确认那一刻落库，之后只读）
+        available_actions:
+          type: array
+          description: >-
+            当前状态允许的迁移动作（**状态级**）：每项含 `action` / `to_status` /
+            `requires_reason` / `requires_evidence`。能不能由**这个调用方**执行，
+            由迁移接口在写入时判 —— 这里不承诺调用者权限。
+          items:
+            type: object
+            properties:
+              action: {type: string, enum: [resolve, confirm, reopen]}
+              to_status: {type: string}
+              requires_reason: {type: boolean}
+              requires_evidence: {type: boolean}
         flow:
           type: string
           description: >-
@@ -1253,6 +1468,33 @@ components:
                 `origin`。未分类行（036 迁移留作歧义的）如实给空串 —— 读面不改写历史。
               items: {$ref: "#/components/schemas/FlowBinding"}
 
+    FlowBindingInput:
+      type: object
+      required: [flow]
+      properties:
+        flow: {type: string, description: Flow 名（模板目录名，如 `coding-flow`）}
+        binding_role:
+          type: string
+          enum: [primary, sub]
+          default: primary
+        scope_kind:
+          type: string
+          enum: [issue, phase, task]
+          description: 主 Flow 只能是 `issue`（省略 = `issue`）；Sub Flow 必填 `phase` / `task`
+        scope_id:
+          type: string
+          description: 作用域 id；主 Flow 省略 = Issue 自己，Sub Flow 必填
+        flow_version:
+          type: string
+          description: 可选版本钉；与当前模板不一致 ⇒ 409 flow_version_mismatch
+        flow_digest:
+          type: string
+          description: 可选摘要钉；同上
+        reason: {type: string}
+        supersede_binding_id:
+          type: integer
+          description: 换绑：同一事务内停用这条旧绑定后再写新行
+
     FlowBinding:
       type: object
       properties:
@@ -1285,6 +1527,16 @@ components:
         superseded_at_ms:
           type: [integer, "null"]
           description: 停用时刻（epoch ms）；null = 从未停用
+
+    FlowBindingCreated:
+      allOf:
+        - $ref: "#/components/schemas/FlowBinding"
+        - type: object
+          properties:
+            issue_id: {type: string}
+            superseded_binding_id:
+              type: [integer, "null"]
+              description: 本次换绑停用的旧绑定；不是换绑 ⇒ null
 
     PrimaryFlow:
       type: object
@@ -1443,6 +1695,29 @@ components:
           type: array
           description: 未完成的前置任务 id
           items: {type: string}
+
+    LifecycleTransition:
+      type: object
+      description: >-
+        一次生命周期迁移的回执。`status` 是落点状态（原值透传）；`changed=false` 表示
+        这次是幂等读回（状态已经是目标态），没有写库。
+      properties:
+        action: {type: string, enum: [resolve, confirm, reopen]}
+        issue_id: {type: string}
+        status: {type: string}
+        previous_status: {type: string}
+        changed: {type: boolean}
+        policy:
+          type: string
+          enum: [independent, human_confirm]
+          description: 本次实际执行的完成策略（创建时快照，缺失时按 human_confirm）
+        verifier_uid: {type: string, description: 生效的完成确认人}
+        reason: {type: string}
+        reopen_count: {type: integer}
+        decision: {type: string, enum: [pass, reopen]}
+        gate_mode: {type: string, enum: [none, required]}
+        note: {type: string}
+        revision: {type: integer}
 
     FlowInstance:
       type: object
