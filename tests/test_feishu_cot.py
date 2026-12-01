@@ -247,8 +247,8 @@ class TestCotPrivateChat:
         assert adapter.texts == [], "cot 模式不出文本工具组"
         assert adapter.event_types() == [
             "RUN_STARTED",
-            "TOOL_CALL_START", "TOOL_CALL_END", "TOOL_CALL_RESULT",
-            "TOOL_CALL_START", "TOOL_CALL_END", "TOOL_CALL_RESULT",
+            "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END", "TOOL_CALL_RESULT",
+            "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END", "TOOL_CALL_RESULT",
             "RUN_FINISHED",
         ]
         assert adapter.completes[0][2] == "done"
@@ -269,8 +269,10 @@ class TestCotPrivateChat:
         assert call["toolCallId"] == "t1"
         assert call["toolCallName"] == "read_file"
         assert call["icon"] == "default"
-        assert call["title"], "标题取状态层的工具行（不许空）"
-        assert "a.py" in call["title"], "折叠标题 = 工具名 + 截断的参数预览（与 txt 工具行同源）"
+        assert call["title"], "标题取状态层的工具标签（不许空）"
+        args_event = adapter.payloads("TOOL_CALL_ARGS")[0]
+        assert args_event["toolCallId"] == "t1"
+        assert "a.py" in args_event["delta"], "折叠行下方 = 截断的参数预览（与 txt 工具行同源）"
 
     def test_timestamps_strictly_increasing_and_content_is_json_string(self, home):
         set_mode(home, "cot")
@@ -328,7 +330,8 @@ class TestCotGroupLobby:
         assert adapter.created == ["oc_group"], "show_tool_progress=false 也要有 CoT"
         assert adapter.texts == [], "群里不出文本工具组"
         assert "TOOL_CALL_RESULT" not in adapter.event_types(), "群聊不带结果预览"
-        assert "a.py" not in adapter.payloads("TOOL_CALL_START")[0]["title"], "群聊折叠标题不带参数预览"
+        assert "TOOL_CALL_ARGS" not in adapter.event_types(), "群聊不带参数预览"
+        assert "a.py" not in adapter.payloads("TOOL_CALL_START")[0]["title"]
 
     def test_heartbeat_not_opened_by_cot(self, home):
         """心跳沿用 ``show_tool_progress`` 门禁 ⇒ 群聊仍静默（cot 不放开它）."""
@@ -577,11 +580,12 @@ class TestCotPrivacy:
         fc.finish_turn("oc_dm")
 
         types = adapter.event_types()
-        assert "TOOL_CALL_ARGS" not in types
+        assert types.count("TOOL_CALL_ARGS") == 1, "参数预览走一条 ARGS，不是逐字段事件"
         assert not any(t.startswith("REASONING") for t in types)
         joined = json.dumps(adapter.events(), ensure_ascii=False)
         # 人类可读的截断预览与 txt 工具行同源；但**结构化参数对象**不整包上屏。
         assert '"command":' not in joined, "结构化参数对象绝不上屏（只允许预览串）"
+        assert '"story_id":' not in joined, "结构化参数对象绝不上屏（只允许预览串）"
 
     def test_preview_is_trimmed_and_masked(self, home):
         set_mode(home, "cot")

@@ -83,6 +83,7 @@ EV_RUN_STARTED = "RUN_STARTED"
 EV_RUN_FINISHED = "RUN_FINISHED"
 EV_RUN_ERROR = "RUN_ERROR"
 EV_TOOL_CALL_START = "TOOL_CALL_START"
+EV_TOOL_CALL_ARGS = "TOOL_CALL_ARGS"
 EV_TOOL_CALL_END = "TOOL_CALL_END"
 EV_TOOL_CALL_RESULT = "TOOL_CALL_RESULT"
 
@@ -492,8 +493,15 @@ class CotSession:
         self._ensure_writer()
         return True
 
-    def tool_start(self, *, call_id: str = "", tool_name: str = "", title: str = "") -> None:
-        """工具开始 ⇒ TOOL_CALL_START · Tool start event."""
+    def tool_start(
+        self, *, call_id: str = "", tool_name: str = "", title: str = "", args_preview: str = ""
+    ) -> None:
+        """工具开始 ⇒ TOOL_CALL_START（＋ TOOL_CALL_ARGS 预览）· Tool start event.
+
+        ``args_preview``：人类可读、已截断的参数预览（与 txt 工具行同源）。
+        飞书客户端把它渲染在工具名下方 —— **不是**原始结构化参数；原始参数对象
+        仍然不发（``TOOL_CALL_ARGS`` 只承载预览串，且调用方已按隐私边界裁剪）。
+        """
         cid = self._normalize_call_id(call_id, tool_name)
         self._inflight[cid] = tool_name
         self._open_by_name.setdefault(tool_name, []).append(cid)
@@ -507,6 +515,12 @@ class CotSession:
             },
             timestamp=self._next_ts(),
         ))
+        if args_preview:
+            self._push(_make_event(
+                EV_TOOL_CALL_ARGS,
+                {"toolCallId": cid, "delta": sanitize_preview(args_preview, limit=120)},
+                timestamp=self._next_ts(),
+            ))
 
     def tool_end(
         self,
@@ -831,6 +845,7 @@ def tool_start(
     call_id: str = "",
     tool_name: str = "",
     title: str = "",
+    args_preview: str = "",
     agent: str = "",
     anchor: str = "",
 ) -> bool:
@@ -846,7 +861,9 @@ def tool_start(
         session = _session_for(adapter, chat_id, anchor=anchor, agent=agent)
         if session is None:
             return False
-        session.tool_start(call_id=call_id, tool_name=tool_name, title=title)
+        session.tool_start(
+            call_id=call_id, tool_name=tool_name, title=title, args_preview=args_preview
+        )
         return True
     except Exception as exc:  # noqa: BLE001 - CoT 失败绝不进主路
         logger.warning("CoT tool_start 失败（chat=%s tool=%s）：%s",
