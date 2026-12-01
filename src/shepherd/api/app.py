@@ -372,21 +372,9 @@ class ApiApp:
             db_access.close_quietly(conn)
 
     def _identity_lookup(self, query: dict[str, list[str]], request_id: str) -> Response:
-        """``GET /v1/identities/lookup?issuer=&tenant=&sub=`` —— 外部身份 → uid，**纯读**。
-
-        门户在**还没有 uid** 的时候（只在外部身份提供方那边登录过）用它问
-        「这个人在内核里开通了没有」：
-
-        - 开通 → 200 ``{exists: true, uid, kind, status, handle, display_name}``
-        - 从未开通 → 200 ``{exists: false, status: "never_provisioned", uid: null}``
-          （**这不是错误**；也**不**写 ``identity_unresolved`` —— 那会让「门户查一下」
-          变成「运维看见一条未识别入站」）
-        - 未知 issuer / 租户不匹配 / 停用 / 非人类 / 歧义绑定 / 账本读不动 ⇒ 各自明确的拒绝码
-
-        三个参数缺一不可；调用方给 ``uid`` 之类参数一律 400
-        （``client_supplied_identity``，与其余读接口同一张 ``FORBIDDEN_PARAMS``）。
-        鉴权与 :meth:`_identity_detail` 同级：凭据有效即可读，本接口不额外授予任何权力。
-        """
+        """``GET /v1/identities/lookup?issuer=&tenant=&sub=`` → uid，**纯读**；三参缺一不可。
+        开通 ⇒ 200 ``exists: true``；从未开通 ⇒ 200 ``never_provisioned``（不是错误，也不写
+        ``identity_unresolved``）；其余各自明确的拒绝码；多余 ``uid`` 等参数一律 400。"""
         from shepherd import identity_lookup
 
         _reject_unknown(query, ("issuer", "tenant", "sub"))
