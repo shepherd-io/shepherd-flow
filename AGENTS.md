@@ -77,7 +77,7 @@ Gateway入口: gateway/run.py → loop.py
 
   tools/              — 内置工具（read_file, write_file, terminal,
                         story_*, db_query, write_signal, ...）
-  skills/             — 技能（含 13 个流程型 Flow SKILL.md）
+  skills/             — 技能（含流程型 Flow SKILL.md，清单见 §Flow System）
 
   memory/             — 刻印引擎（MemoryGate → MemoryBackend → CapacityManager）
   perception/         — 共享感知层（ContextSignal 跨 Agent 信号）
@@ -205,11 +205,15 @@ When adding new capability, choose the highest (least-footprint) rung:
 ## Flow System
 
 Flows are **process skills** (SKILL.md with `shepherd_category: process`)
-triggered by the Flow Enforcer based on user intent. 12 built-in flows:
+triggered by the Flow Enforcer based on user intent. The skill frontmatter is the single
+source of truth — name, family and trigger patterns all live in `src/shepherd/skills/*/SKILL.md`,
+so this list carries no count and adding a flow means adding its SKILL.md:
 
 - **主流程**：`coding-flow`（开发）、`ops-flow`（运维）、`bug-fix-flow`（修 bug + 领域清单）、`test-flow`（测试）、`create-flow`（新建 Flow）、`prototype-flow`（原型）、`architecture-review-flow`（架构巡检）
 - **记忆/工具**：`shared-memory-write-flow`、`shared-memory-read-flow`、`memory-confirm-flow`、`create-feishu-doc-flow`、`code-review-flow`
 - **Agent 生命周期**：`create-agent-flow`、`migrate-agent-flow`
+
+`flow-selector` 是给裸 Story 选流程的元技能——**是选择器，不是 Flow**。
 
 创建新 Flow 用 `create-flow`（6 步标准化：需求确认→模板生成→内容填充→自动校验→触发注册→测试交付）。
 
@@ -255,13 +259,19 @@ Key decisions:
 
 ## Story Lifecycle
 
-Stories (需求单) are task entities with a lifecycle:
+Stories (需求单) 与 Issue 共用同一套生命周期（同一张 `issues` 表，`type=story|bug`）：
 
 ```
-open → in_progress → done → archived（可 reopen）
+open → assigned → in_progress → resolved → done
 ```
 
-- **done ≠ archived**：done 后仍可对话（补充/复盘），archived 才是显式终结
+- **完成确认是状态迁移，不是独立 Task**：`resolved` 之后由 Verifier / 人类 owner 确认才进 `done`；
+  联调验收属于 Flow Gate，不改变 Issue 状态
+- **reopen 回 `in_progress`**：`resolved` 完成确认不通过时打回经办人；
+  `done` / `closed` 是终态，常规路径不 reopen（回归应新建工作项）
+- **归档不是状态**：`archived` 是历史兼容取值，新模型用 `archived_at` / `archive_reason` 记时间标记；
+  历史行标 `legacy_archived`，不静默算 `done`
+- 八个状态、角色与允许迁移的权威定义：[docs/design/work-item-status-and-roles.md](docs/design/work-item-status-and-roles.md)
 - 会话焦点：当前绑定的活跃 Story；切换需确认（确认式切换，不自动）
 - Story 任务体系：Story → Phase → Task（`story(action='create', entity='story'/'phase'/'task')`）
 
@@ -305,9 +315,13 @@ pip install -e .                              # 安装
 echo "msg" | python -m shepherd.cli           # CLI 模式
 python -m shepherd.gateway.run_feishu         # 飞书网关
 pytest -v                                     # 测试
+ruff check src tests                          # 代码风格（CI 同款）
 python -m shepherd.locales check              # i18n 双基准校验（CI）
-npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重预检（改动了 src 时跑）
+npx jscpd src --min-tokens 100 --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重预检（改动了 src 时跑）
 ```
+
+命令只在这里维护一次；门禁阈值与误报处理见 [CONTRIBUTING.md](CONTRIBUTING.md)，文档规则见
+[docs/README.md](docs/README.md)。
 
 ---
 
@@ -341,13 +355,9 @@ npx jscpd src --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重�
 - **决策记录** — 影响架构边界 / 契约 / 跨模块行为的改动，追加 [docs/ADR.md](docs/ADR.md) 条目
 - **复盘** `docs/postmortem/` — 事故的影响、根因、修复与防复发
 
-硬性纪律：
-
-1. **同 PR 规则** — 改机制 = 同一个 PR 内更新对应设计文档
-2. **引用必须能在仓库内解析** — 用相对链接（如 `../design/gateway.md`）；禁止引用私有/内部文档、绝对路径、内部系统链接
-3. **每篇给出验证方式** — 测试路径或可复现的手工步骤
-4. **不写密钥、不写部署环境特定的路径、不写内部实例名**
-5. 代码位置用仓库相对路径（如 `src/shepherd/gateway/adapter_base.py`）
+硬性纪律一句话：**改机制 = 同一个 PR 内更新对应设计文档**。引用能否解析、验证方式、命名、
+代码路径写法与「不写密钥 / 部署环境路径 / 内部实例名」这些写作规则，**只维护在
+[docs/README.md](docs/README.md)「编辑规范」一节**——写文档前先读，不在本文件复述。
 
 push 前跑红线扫描（扫描未推送范围；检测密钥 / 真实平台 ID / 内部引用 / 绝对路径）：
 
@@ -378,6 +388,8 @@ assert "terminal" in tool_registry
 
 - Tests must not write to `$SHEPHERD_HOME` — use temp dirs
 - Profile tests must mock `SHEPHERD_HOME`
+- Suite runs with `asyncio_mode = "auto"` (pytest-asyncio); tests must not touch the network
+  or real credentials — mock the LLM and adapters
 
 ---
 
