@@ -23,8 +23,16 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-# 仓库根 = 本脚本的上一级；把 src/ 放进 sys.path。本脚本以**系统 Python** 运行
-# （systemd 里写的就是 /usr/bin/python3）⇒ 只 import 纯标准库模块。
+# 仓库根 = 本脚本的上一级；把 src/ 放进 sys.path。
+#
+# 🔴 解释器由 unit 的 `ExecStartPost` 决定（生成器默认 = 仓库 venv；`--notify-python`
+#    可覆盖）—— 本脚本**不要**假设自己是系统 python。2026-12-03 的事故就是旧 unit 里
+#    写着 `/usr/bin/python3`，而当时 `shepherd.locales` 的 import 链会把 httpx 拉进来
+#    ⇒ 导入期 ModuleNotFoundError ⇒ `ExecStartPost` 非零退出 ⇒ Type=simple 的整个单元
+#    failed、主进程被杀（本文件末尾「退出码恒为 0」的纪律**管不到导入期**）。
+#    现在链条上的包是惰性再导出（`shepherd.context` / `shepherd.providers`，见
+#    `tests/test_import_laziness.py`），并在 doctor 的 `D5b 播报解释器` 上钉住
+#    「已装 unit 的 ExecStartPost 必须指向 venv 解释器」。
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.path.join(_ROOT, "src") not in sys.path:
     sys.path.insert(0, os.path.join(_ROOT, "src"))

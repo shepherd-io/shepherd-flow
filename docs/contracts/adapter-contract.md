@@ -235,7 +235,28 @@ await adapter.stop()                                          # 停机只表达�
 
 ---
 
-## 十二、验证方式
+## 十二、导入边界：`providers` 包不 eager 拉适配器
+
+包被 import **不等于**装了适配器依赖 —— 这是契约，不是优化。
+
+`shepherd/providers/__init__.py` 是对外的**惰性再导出门面**（PEP 562 的模块级
+`__getattr__`，实现在 `src/shepherd/_lazy.py`）：名字在**首次访问**时才导入对应子模块，
+`__all__` / `dir()` / `from shepherd.providers import X` 的对外契约一个不少。
+`shepherd/context/__init__.py` 同理（`context` 是门面，import 它不装 budget/builder/window）。
+
+**为什么写进契约**：`adapters.py` 顶层 `import httpx`。eager 时代任何对包内子模块的
+import（例如 `providers.model_catalog` —— 窗口解析、配置校验、启动播报的远亲依赖）
+都会先把 `httpx` 拉进 `sys.modules`，在没有 httpx 的解释器（系统 python3）上直接
+`ModuleNotFoundError`。2026-12-03 的 `ExecStartPost` 事故就是这条链（§7.2 of
+`docs/design/configuration.md`）：`Type=simple` 下 helper 导入失败 = 整个网关单元 failed。
+
+**判据**（`tests/test_import_laziness.py`）：用一个 meta_path 阻断器**把 httpx 拦掉**后，
+`import shepherd.context.window` / `shepherd.locales` / `providers.model_catalog` 仍必须
+成功且 `'httpx' not in sys.modules`；而访问 `shepherd.providers.get_adapter`（要适配器）
+仍然按需失败 —— 「延后」而不是「删掉」。**新增子模块导出时，登记到 `_EXPORTS` 里，
+不要在 `__init__` 写回 `from .x import y`。**
+
+## 十三、验证方式
 
 ```bash
 # 平台适配器契约与实现
@@ -255,6 +276,9 @@ python3 -m pytest tests/test_llm_truncation.py -q
 
 # 前缀不可变
 python3 -m pytest tests/ -k append_only -q
+
+# 导入边界（拦掉 httpx 后轻消费者仍可导入；适配器按需才失败）
+python3 -m pytest tests/test_import_laziness.py -q
 
 # 全量
 python3 -m pytest tests/ -q

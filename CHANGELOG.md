@@ -32,8 +32,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   or by orphan recovery at startup. Rollback = set the key back to `txt`.
   *(Default stays `txt` in this release; the switch to `cot` ships as its own
   commit after on-device smoke.)*
+- **`service_unit check-notify`** — a read-only drift check on the **installed** unit:
+  every `ExecStartPost` interpreter must be this profile's venv interpreter. It merges
+  the unit file with its `<unit>.d/*.conf` drop-ins the way systemd does (an empty
+  `ExecStartPost=` clears earlier lines), so an override drop-in counts. Line protocol:
+  `ok|none|drift|missing` then a human sentence; `drift` exits 2. `install.sh doctor`
+  reports it as `D5b 播报解释器` (WARN only, one copy-pasteable fix, never rewrites the
+  unit). Rationale in `docs/design/configuration.md` §7.2/§7.6.
 
 ### Changed
+
+- **`shepherd.providers` and `shepherd.context` are now lazy re-export facades** (PEP 562).
+  Importing either package — or any single submodule such as `shepherd.context.window` —
+  no longer drags the siblings in, so `providers.adapters` (top-level `import httpx`)
+  is only imported when an adapter name is actually used. Public surface is unchanged
+  (`__all__`, `dir()`, `from shepherd.providers import Provider`). Why it matters:
+  a helper that merely needed `shepherd.locales` used to fail with
+  `ModuleNotFoundError: httpx` on interpreters without the runtime dependencies —
+  and for `ExecStartPost` that means the whole unit fails (see Fixed).
+  `tests/test_import_laziness.py` blocks `httpx` outright and asserts both directions
+  (light consumers import fine; asking for an adapter still fails on demand).
 
 - **Context window is a model property, not a global default.** `model.context_length`
   now defaults to `null`; the effective window is resolved by
@@ -70,6 +88,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   cards and uses the **card-callback arrival time**, not the DB `resolved_at`; buttons are
   removed once decided and the rest of the layout is untouched. See
   `docs/design/gateway.md` §8.4.
+
+### Fixed
+
+- **`ExecStartPost` failing means the whole gateway unit fails — so never hang an
+  application-level helper on the system interpreter.** A live unit still carried
+  `ExecStartPost=/usr/bin/python3 …/scripts/startup_notify.py`, and on 2026-12-03 the
+  helper's import chain began pulling `httpx` (which the system interpreter does not
+  have). `Type=simple` treats a non-zero control process as a unit failure and kills the
+  main process: the gateway was down for ~70 seconds, and `systemctl status` pointed at
+  the notifier, not at the gateway. Two changes stop the class:
+  (1) the lazy re-export facades above; (2) `service_unit check-notify` + `doctor`'s
+  `D5b 播报解释器`, which catch the "generator is right, installed artifact is stale"
+  case that no amount of re-reading the generator can find. Emergency drop-ins
+  (`<unit>.d/99-startup-notify-venv.conf`) are a stopgap; the documented end state is a
+  regenerated unit, after which the drop-in is redundant and can be deleted.
 
 ## [0.1.0] - 2026-07-01
 

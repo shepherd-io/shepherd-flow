@@ -379,6 +379,7 @@ def test_doctor_reports_one_line_per_check_across_all_layers(tmp_path):
                   "B1 检出", "B2", "B3 解释器", "B4",
                   "C1 profile.yaml", "C2 shared.env", "C3 模型凭据", "C4 飞书凭据引用",
                   "D1 单元", "D2 单元名与角色", "D3 启用态", "D4 运行态", "D5 单元变量",
+                  "D5b 播报解释器",
                   "E2 飞书长连接", "F0 数据目录", "F1 数据库", "G 出站可达性", "H 框架校验"):
         assert _line(proc, label), f"缺检查项 {label}"
 

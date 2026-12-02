@@ -18,11 +18,22 @@
     分叉，而分叉只在出事时暴露。
 
 ExecStartPost 的解释器选择（读本层注释即可复核这个选择）
-    本机真身的 ``ExecStartPost`` 用的是**系统** ``/usr/bin/python3``（该机系统 python
-    恰好带 ``requests`` / ``yaml``）。生成器**统一走仓库 venv**，理由是：
-    venv 由安装器的 ``python-deps`` 阶段保证装全本仓库依赖（含 requests / yaml），
-    而系统 python 是否带这两个包**因发行版与机器而异**（干净机器上常缺）⇒
-    统一走 venv 才不会换一台机器就静默播报失败。可用 ``--notify-python`` 覆盖。
+    生成器**统一走仓库 venv**（``--notify-python`` 可覆盖），理由是：venv 由安装器的
+    ``python-deps`` 阶段保证装全本仓库依赖（含 requests / yaml），而系统 python 是否带
+    这些包**因发行版与机器而异**（干净机器上常缺）⇒ 统一走 venv 才不会换一台机器就
+    静默播报失败。
+
+    🔴 **为什么这条选择必须能核验**（2026-12-03 事故）：``ExecStartPost`` 失败 =
+    **整个单元 failed** —— ``Type=simple`` 下控制进程非零退出会把主进程一起带走，
+    这不是「播报失败」而是「网关起不来」。当时线上单元的 ``ExecStartPost`` 写的是
+    ``/usr/bin/python3``（**旧产物**：生成器早就是 venv，但那几份 unit 从没重新生成），
+    而 helper 的 import 链恰好在那天被改成需要 venv 依赖 ⇒ 单元 failed、服务掉线
+    约 70 秒。「生成器对、产物错」只有**漂移检查**能发现，所以：本模块提供
+    ``check-notify``（:func:`check_notify_interpreter`）——按 systemd 语义合并
+    **主文件 + ``<unit>.d/*.conf``** 后，断言每个 ``ExecStartPost`` 的解释器就是该
+    profile 的 venv 解释器；``doctor`` 的 ``D5b 播报解释器`` 直接委托它（不在 bash 里
+    重抄一份判据）。
+
 
 退出码 · Exit codes
     0 = 成功；2 = 配置/用法错误（**立刻停下说清，不进退避重试**）；
@@ -31,6 +42,7 @@ ExecStartPost 的解释器选择（读本层注释即可复核这个选择）
 用法 · Usage
     python -m shepherd.deploy.service_unit render   --profile <id> --repo <path> --venv <path>
     python -m shepherd.deploy.service_unit resolve  --profile <id> [--unit-dir DIR]
+    python -m shepherd.deploy.service_unit check-notify --profile <id> [--unit-dir DIR]
     python -m shepherd.deploy.service_unit install  --profile <id> --repo <path> --venv <path> \\
         [--unit-dir DIR] [--enable] [--force] [--dry-run]
     python -m shepherd.deploy.service_unit finalize --profile <id> --repo <path> --venv <path> \\
@@ -501,6 +513,136 @@ def enable_unit(unit_name: str) -> None:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"启用 {unit_name} 失败: {proc.stdout.strip()}")
+
+
+# ══ 漂移检查 · Drift check（ExecStartPost 的解释器）════════════════════════════
+#
+# 为什么单独一件事：生成器与已装产物是**两个时间点**的东西。生成器改对 ≠ 线上单元
+# 改对 —— 2026-12-03 的事故就是「生成器早就是 venv，六份线上 unit 仍写系统 python3」。
+# 所以判据只能读**已装产物**，且必须按 systemd 的合并语义读：只看主文件的话，一份
+# drop-in 就能把结论带回假绿（反之亦然）。
+
+#: 关注的键（渲染 / 解析 / 检查三处共用，不写字面量三次）
+EXEC_START_POST_KEY = "ExecStartPost"
+
+#: ``check-notify`` 的状态字（bash 侧按它分档；改名 = 契约变更，改前先改 doctor）
+NOTIFY_OK = "ok"            # 每个 ExecStartPost 的解释器都是该 profile 的 venv 解释器
+NOTIFY_NONE = "none"        # 单元里没有 ExecStartPost（自定义形态）⇒ 不判
+NOTIFY_DRIFT = "drift"      # 有解释器不是 venv 解释器（helper 缺依赖 ⇒ 整单元 failed）
+NOTIFY_MISSING = "missing"  # 单元不存在 ⇒ 无从判（不是「一致」）
+
+
+def unit_dropin_paths(unit_path: str) -> list[str]:
+    """该单元的 drop-in 文件 · Drop-in files for a unit（``<unit>.d/*.conf``，按名排序）。
+
+    systemd 的生效值是「主文件 + drop-in」按**文件名排序**依次应用（``systemd.unit(5)``
+    的 drop-in 语义）；这里的顺序必须与它一致，否则「后写的覆盖先写的」会判反。
+    只认 ``*.conf``（systemd 忽略其它后缀）且只认**文件**（目录不是单元片段）。
+    """
+    dropin_dir = unit_path + ".d"
+    try:
+        names = sorted(os.listdir(dropin_dir))
+    except OSError:
+        return []
+    return [
+        os.path.join(dropin_dir, name)
+        for name in names
+        if name.endswith(".conf") and os.path.isfile(os.path.join(dropin_dir, name))
+    ]
+
+
+def effective_exec_start_post(unit_path: str) -> list[str]:
+    """已装单元**生效**的 ``ExecStartPost`` 命令行列表（systemd 的合并语义）。
+
+    实现的是本生成器会用到的那个子集，逐条对齐 ``systemd.service(5)``：
+
+      - 主文件在前，drop-in 按文件名在后；
+      - 空赋值（``ExecStartPost=``）**清空**此前所有行 —— 这正是「先清空再重设」
+        的 drop-in 写法，读成两条就会把旧的系统解释器也算进来（假 FAIL）；
+      - 非空赋值**追加**一条（systemd 允许多个 ExecStartPost，逐个执行）。
+
+    行内 ``\\`` 续行不处理：生成器不产出续行，而「猜一个没见过的形态」比「读不懂
+    就不下结论」危险。
+    """
+    commands: list[str] = []
+    for path in [unit_path, *unit_dropin_paths(unit_path)]:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line.startswith(EXEC_START_POST_KEY + "="):
+                continue
+            value = line.split("=", 1)[1].strip()
+            if value:
+                commands.append(value)
+            else:
+                commands.clear()
+    return commands
+
+
+def notify_interpreter(command: str) -> str:
+    """一条 ``ExecStartPost`` 命令的**解释器**（首个 token）；空命令 ⇒ 空串。"""
+    parts = command.split()
+    return parts[0] if parts else ""
+
+
+def _same_venv_interpreter(actual: str, expected: str, venv: str) -> bool:
+    """两个解释器路径是不是**同一个 venv** 的 python。
+
+    刻意**不解析符号链接**：venv 的 ``bin/python`` 本身就是指向基础解释器的软链，
+    realpath 比较会把「系统 ``python3``」和「由它建出来的 venv python」判成同一个
+    文件 —— 恰好抹掉要抓的那次漂移。所以比**字面路径**：完全相等，或两者都在
+    ``<venv>/bin/`` 下且都是 python 可执行文件（``python`` / ``python3`` /
+    ``python3.14`` 视为等价 —— 它们指向同一套 site-packages）。
+    """
+    if not actual or not expected:
+        return False
+    a = os.path.abspath(os.path.expanduser(actual))
+    e = os.path.abspath(os.path.expanduser(expected))
+    if a == e:
+        return True
+    venv_bin = os.path.join(os.path.abspath(os.path.expanduser(venv)), "bin") + os.sep
+    if not (a.startswith(venv_bin) and e.startswith(venv_bin)):
+        return False
+    return all(os.path.basename(p).startswith("python") for p in (a, e))
+
+
+def check_notify_interpreter(
+    params: "UnitParams", *, unit_path: str | None = None
+) -> tuple[str, str]:
+    """断言已装单元的 ``ExecStartPost`` 解释器 = 该 profile 的 venv 解释器。
+
+    返回 ``(状态, 人话)``：状态取 :data:`NOTIFY_OK` / :data:`NOTIFY_NONE` /
+    :data:`NOTIFY_DRIFT` / :data:`NOTIFY_MISSING`（见各自注释）。**只读**：不落盘、
+    不改 unit、不调 systemctl —— doctor 与测试都按这个契约用它。
+
+    ``unit_path`` 缺省用派生路径；调用方**找到了实际单元**时（doctor 按单元里声明的
+    ``SHEPHERD_PROFILE`` 认身份，历史命名可能不叫派生名）就把它传进来 —— 判据必须
+    落在**那个真在跑的单元**上，而不是「名字算出来的那个」。
+    """
+    target = unit_path or params.unit_path
+    if not os.path.isfile(target):
+        return NOTIFY_MISSING, f"单元不存在: {target}"
+    commands = effective_exec_start_post(target)
+    if not commands:
+        return NOTIFY_NONE, "单元没有 ExecStartPost（自定义形态）⇒ 无从判"
+    expected = os.path.abspath(os.path.expanduser(params.notify_python))
+    drifted = [
+        notify_interpreter(cmd) or "(空)"
+        for cmd in commands
+        if not _same_venv_interpreter(notify_interpreter(cmd), expected, params.venv)
+    ]
+    if drifted:
+        return NOTIFY_DRIFT, (
+            f"ExecStartPost 解释器 {' / '.join(drifted)} ≠ 该 profile 的 venv 解释器 "
+            f"{expected}（helper 起不来 ⇒ 整个单元 failed、主进程被杀）"
+        )
+    dropins = len(unit_dropin_paths(target))
+    origin = "（含 drop-in 覆盖）" if dropins else ""
+    return NOTIFY_OK, f"{len(commands)} 条 ExecStartPost 全部指向 venv 解释器 {expected}{origin}"
 
 
 # ══ 只读接口（API）系统级单元 · Read-only API system unit ═══════════════════
@@ -1144,6 +1286,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--force", action="store_true",
                            help="已存在的定义与期望不同时**覆盖**（默认保留用户改动）")
 
+    # 漂移检查（只读）：断言**已装产物**的 ExecStartPost 解释器 = 该 profile 的 venv。
+    # 独立成一个动作而不是塞进 install：install 只在安装/升级那一刻跑，而「产物漂移」
+    # 恰恰是**当时装对了、后来生成器改对**的形态 ⇒ 需要一个随时可跑、不改任何东西的判据。
+    p_check_notify = sub.add_parser(
+        "check-notify",
+        help="断言：已装单元的 ExecStartPost 解释器 = venv 解释器（含 drop-in；只读）",
+    )
+    _add_common_args(p_check_notify)
+    p_check_notify.add_argument(
+        "--unit", default=None,
+        help="已装单元路径（默认：按角色派生的路径）—— doctor 用**实际找到的那个**"
+             "单元来判（历史命名可能不叫派生名）",
+    )
+
     p_final = sub.add_parser("finalize", help="收尾：安装 unit + 落完成标记（单一完成路径）")
     _add_common_args(p_final)
     p_final.add_argument("--enable", action="store_true")
@@ -1289,6 +1445,13 @@ def main(argv: list[str] | None = None) -> int:
     params = params_from_args(args)
 
     try:
+        if args.action == "check-notify":
+            state, detail = check_notify_interpreter(params, unit_path=args.unit)
+            # 行协议（bash 侧 doctor 按行取）：① 状态字 ② 人话。只读，不落盘。
+            print(state)
+            print(detail)
+            return EXIT_OK if state in (NOTIFY_OK, NOTIFY_NONE) else EXIT_CONFIG
+
         if args.action == "render":
             sys.stdout.write(render(params))
             return EXIT_OK

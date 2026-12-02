@@ -275,6 +275,9 @@
 
 - `src/shepherd/gateway/core.py` — 会话管理（复用、封存、血缘、恢复）、上下文装配
 - `src/shepherd/context/` — 装配器、预算、压缩、注入、索引、不变式校验
+  （包 `__init__` 是**惰性再导出门面**：`import shepherd.context.comparator` 不会连带
+  装 budget/builder/window。契约与判据见 `docs/contracts/adapter-contract.md` §十二 ——
+  2026-12-03 的 `ExecStartPost` 事故就是因为门面 eager 到了 `httpx`）
 - `src/shepherd/memory/gate.py` — 记忆闸门
 - `src/shepherd/memory/prefilter.py` — 闸门前的规则筛（零 LLM 门：硬跳过、打分、兜底、可观测、可开关）
 - `src/shepherd/memory/curator.py`、`capacity.py` — 周期整理与容量管理

@@ -1563,6 +1563,35 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
       doctor_ok "D5 单元变量" "SHEPHERD_PROFILE / HOME 一致（SHEPHERD_HOME 未钉，单元按 \$HOME/.shepherd 派生 = $actual_sh）"
     fi
 
+    # D5b · ExecStartPost 的解释器（**只 WARN，不 FAIL**）——
+    # 判据：已装单元的 `ExecStartPost` 解释器必须是**该实例自己的 venv 解释器**。
+    # 为什么这算「服务面」而不是「播报面」：`Type=simple` 下 `ExecStartPost` 非零退出
+    # 会把**整个单元**判 failed 并杀掉主进程（2026-12-03 实测：单元 failed、服务掉线
+    # 约 70 秒）。而这次是「生成器早就是 venv，线上 unit 是旧产物」——只有漂移检查
+    # 能发现，§7.6 因此新增这一项。
+    # 判据**委托生成器**（`service_unit check-notify`，单一真源），它自己按 systemd
+    # 语义合并主文件 + `<unit>.d/*.conf`（空赋值清零）—— 所以才看得见 drop-in 的覆盖。
+    if [ -z "$py" ]; then
+      doctor_warn "D5b 播报解释器" "无框架解释器 ⇒ 取不到期望解释器（取不到）" ""
+    else
+      local d5b_state="" d5b_detail="" d5b_out=""
+      d5b_out="$("$py" -m shepherd.deploy.service_unit check-notify \
+        --profile "$PROFILE" --repo "$INSTALL_DIR" --venv "$VENV" \
+        --home "$HOME" --shepherd-home "$SHEPHERD_HOME" --unit-dir "$UNIT_DIR" \
+        --unit "$unit" 2>/dev/null)"
+      d5b_state="$(printf '%s\n' "$d5b_out" | sed -n 1p)"
+      d5b_detail="$(printf '%s\n' "$d5b_out" | sed -n 2p)"
+      case "$d5b_state" in
+        ok|none)
+          doctor_ok "D5b 播报解释器" "$d5b_detail" ;;
+        drift)
+          doctor_warn "D5b 播报解释器" "$d5b_detail" \
+            "$fixpy -m shepherd.deploy.service_unit install --profile $PROFILE --repo $INSTALL_DIR --venv $VENV --force && systemctl --user daemon-reload && systemctl --user restart $actual_name" ;;
+        *)
+          doctor_warn "D5b 播报解释器" "取不到结论（${d5b_state:-无输出}${d5b_detail:+: $d5b_detail}）" "" ;;
+      esac
+    fi
+
     # D6 · 部署路径自检（实例自包含）—— 只 WARN，不 FAIL。
     # 判据：unit 的 ExecStart / WorkingDirectory 与扩展变量（WEB_UI_DIR /
     # SHEPHERD_VERTICAL）都只允许落在 $SHEPHERD_HOME 之内。落在外面说明「这台实例

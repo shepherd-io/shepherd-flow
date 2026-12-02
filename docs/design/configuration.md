@@ -642,6 +642,7 @@ bash 只调它，不自己判）：
 ```sh
 python -m shepherd.deploy.service_unit render   --profile <id> --repo <路径> --venv <路径>  # 只打印，供比对
 python -m shepherd.deploy.service_unit resolve  --profile <id> [--unit-dir DIR]            # 只打印派生出的单元路径
+python -m shepherd.deploy.service_unit check-notify --profile <id> [--unit-dir DIR]        # 只读：ExecStartPost 解释器漂移
 python -m shepherd.deploy.service_unit install  --profile <id> --repo <路径> --venv <路径>  # 渲染 + 安装
 python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> --venv <路径>  # 收尾
 ```
@@ -662,7 +663,28 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
   （`schemaVersion` / `pinnedCommit` / `pinnedBranch` / `completedAt`），重跑同版本逐字不变
 - 配置类错误（profile 不存在 / 解释器没有可编辑安装本仓库 / 环境文件缺失）**一次列全并
   立刻以退出码 2 停下**，不进退避重试环（§7.5）
-- **尚未实现**：卸载命令、漂移检测（§七 的其余两项，属后续阶段）
+- **`ExecStartPost` 的解释器 = 本实例的 venv 解释器（显式可核验项 · 2026-12-03 事故后补）**：
+  生成器默认就写 venv（`--notify-python` 可覆盖），但「生成器对 ≠ 线上产物对」——
+  线上六份 unit 曾是**旧产物**（`/usr/bin/python3`），而启动播报 helper 的 import 链要
+  仓库依赖。`Type=simple` 下 `ExecStartPost` 非零退出会把**整个单元**判 failed 并杀掉
+  主进程（实测服务掉线约 70 秒）⇒ 这不是「播报失败」，是「网关起不来」。
+  **别再把应用级 helper 挂在系统解释器上**。可核验判据 = 只读命令
+  `python -m shepherd.deploy.service_unit check-notify --profile <id>`：行协议是
+  ①状态字（`ok` / `none` / `drift` / `missing`）②人话，drift ⇒ 退出码 2；它按
+  **systemd 的合并语义**读**已装产物**（主文件 + `<unit>.d/*.conf`，空赋值清零），
+  所以 drop-in 的覆盖也看得见。`doctor` 的 `D5b 播报解释器`（§7.6）直接委托它，
+  bash 侧不重抄判据。
+- **drop-in 是止血形态，不是终态**（`<unit>.d/99-startup-notify-venv.conf`）：
+  2026-12-03 的应急是在六份线上 unit 上加 drop-in（`ExecStartPost=` 清空后重设为 venv）。
+  **选定的落地形态 = 把解释器选择做成生成器侧的可核验项**（上一条 `check-notify` /
+  `D5b`），而不是长期靠手写 drop-in：
+  - 保留 drop-in 期间：`D5b` 判的是**生效值**（drop-in 参与合并）⇒ 覆盖对了就 OK；
+  - 重新生成 unit（`service_unit install --force` + `systemctl --user daemon-reload`，
+    再按运维窗口重启）之后：主文件本身就是 venv，drop-in 变成**冗余无操作**，可删；
+  - 不选「现在批量重渲染」的理由：重渲染会把 unit 上**其它**手工差异一起抹平 ——
+    那是运维动作而不是代码动作，得由人排窗口（本仓库不替你重启正在跑的服务）。
+- **尚未实现**：卸载命令；漂移检测目前只落地 `ExecStartPost` 解释器这一项
+  （§七 的其余漂移项属后续阶段）
 
 ### 7.3 平台登记：按需、运行期、可降级
 
@@ -804,7 +826,9 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - **身份与落点单独成项**：`A7 身份与落点` —— 与安装器守卫**同源判据**（同一份状态函数）：`$HOME` 与登录 home 不一致 ⇒ **WARN**（附「以登录身份重跑」的修复命令）；root 身份 ⇒ **WARN**（说明落到 `/root` 的后果）；判不出登录 home ⇒ 如实报「不判」（**不猜**）；`--allow-foreign-home` ⇒ OK。**永不 FAIL**（错位不挡主通道，但必须被看见 —— 「装了却找不到服务」的常见根因正是「以另一个身份装到了另一个家」，见 §7.1）。
 - **部署拷贝与仓库一致性单独成项**：`D8 部署与仓库`（§7.4）—— `ExecStart` 的 `python <脚本>` 向上找最近的 `.git` ⇒ 部署目录，与源仓库（`--repo` 显式，或**同名**仓库：本检出 / `$SHEPHERD_HOME/<名>` / `$HOME/<名>`）比 `HEAD`。不同 ⇒ WARN「落后 / 领先 N 个提交（部署 `a` ≠ 仓库 `b`）—— 重启不会生效」+ 一条 `fetch` + `merge --ff-only`；部署目录非 git ⇒ WARN「无版本信息」；路径不同 ⇒ 附「独立副本，更新后需同步」。**只读**（doctor 不 fetch、不 merge、不改 unit），**永不 FAIL**（不挡主通道，但这是「改了代码重启还是不生效」的唯一可见线索）。
 
-验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）。
+- **播报解释器单独成项**：`D5b 播报解释器`（§7.2）—— 已装 unit 的 `ExecStartPost` 解释器必须是该实例的 venv 解释器。判据**委托生成器**的 `service_unit check-notify`（按 systemd 语义合并主文件 + `<unit>.d/*.conf`，所以 drop-in 的覆盖也算数），**只 WARN 不 FAIL**（不挡主通道，但必须被看见——helper 起不来会让**整个单元** failed）；修法是一条 `service_unit install --force` + `daemon-reload` + `restart`，**不自动改** unit。
+
+验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）；`D5b 播报解释器` 的四态（系统解释器 ⇒ WARN + 修法 / drop-in 覆盖 ⇒ OK / venv ⇒ OK / 判完 unit 逐字节不变）在 `tests/test_install_doctor_notify.py`。
 
 ### 7.7 工具输出的显示模式：`gateway.feishu.tool_display.mode`
 
@@ -863,6 +887,8 @@ gateway:
 | 窗口是模型属性，`context_length` 默认 `None` | 把某个模型族的窗口当全局默认，换模型就错且无声；解析链 + 兜底告警比「看起来像真的」的默认值诚实（§2.3） |
 | 有效阈值与声明阈值分开建模（`<512K` 只上调到 0.75） | 半窗空闲就压缩 = 一次摘要调用 + 缓存前缀失效；只显示声明值会制造下一个双份真相（§2.3） |
 | `writable_by` 是护栏，不是鉴权 | 同 UID 下 CLI 拦不住有意越权；价值在「误触被挡、越权留痕」。真正的边界在单元权限 / 审批引擎 / 工具层（§2.4） |
+| 包 `__init__` 惰性再导出（PEP 562） | 「包被 import」不等于「装了它的依赖」：eager 门面让轻消费者（窗口解析 / 启动播报）被 `providers.adapters` 的 `httpx` 拖死 —— 2026-12-03 的 `ExecStartPost` 事故因此把**整个网关单元**判 failed（§7.2 / `docs/contracts/adapter-contract.md` §十二） |
+| `ExecStartPost` 的解释器必须**可核验**（生成器对 ≠ 产物对） | 漂移只在**已装产物**上看得见（drop-in 参与合并）；判据委托生成器 `check-notify`、doctor 只报不修 —— 重读生成器一万次也发现不了「生成器早改对了」（§7.2 / §7.6） |
 
 ---
 
@@ -878,7 +904,8 @@ gateway:
 - `src/shepherd/deploy/service_unit.py` — 服务定义生成器与安装入口（§7.2）
 - `src/shepherd/deploy/profile_role.py` — `profile.yaml` 顶层 `role` 补齐（只补不覆盖，§7.1）
 - `src/shepherd/paths.py` — 路径解析（唯一出口）
-- `src/shepherd/providers/` — 供应商注册与解析
+- `src/shepherd/providers/` — 供应商注册与解析（包 `__init__` 是惰性再导出门面）
+- `src/shepherd/_lazy.py` — 模块级惰性再导出工厂（PEP 562；`providers` / `context` 两个门面共用，契约见 `docs/contracts/adapter-contract.md` §十二）
 - `src/shepherd/providers/model_catalog.py` — 模型预设定单（**模型名的唯一真源**：安装器的候选菜单与默认项都从这里问，维护方式见 §7.1）
 - `deploy/systemd/` — 执行体单元模板与启动器；网关单元不在此处（由 `src/shepherd/deploy/service_unit.py` 生成，§7.2）
 
@@ -905,8 +932,11 @@ python3 -m shepherd.cli profile registry sync --dry-run                     # �
 python3 scripts/gen-config-table.py && git diff --exit-code docs/design/configuration-facts.md
 
 # 供给：服务定义生成 / 漂移检测 / 启动自检
-python3 -m pytest tests/test_service_unit.py -q          # 渲染确定性 / 幂等 / 失败分层 / 可重定向
+python3 -m pytest tests/test_service_unit.py -q          # 渲染确定性 / 幂等 / 失败分层 / 可重定向 / check-notify
+python3 -m pytest tests/test_install_doctor_notify.py -q  # doctor D5b（系统解释器 / drop-in 覆盖 / 只读）
+python3 -m pytest tests/test_import_laziness.py -q       # 导入边界：拦掉 httpx 后轻消费者仍可导入
 python3 -m pytest tests/ -k "service or provision or startup" -q
+python3 -m shepherd.deploy.service_unit check-notify --profile muyangren   # 已装单元：ExecStartPost 解释器漂移
 
 # 一键安装（隔离环境跑法：HOME / SHEPHERD_HOME / --unit-dir 全部重定向）
 HOME=/tmp/acc SHEPHERD_HOME=/tmp/acc/.shepherd bash scripts/install.sh \

@@ -49,8 +49,9 @@ Design: docs/design/configuration.md —— 安装器 §7.1（候选菜单 / 两
     :func:`load_catalog` 是唯一读取入口（纯函数，输入是**已加载的配置 dict**，
     不自己碰文件系统）；:func:`main` 是给安装器内联 python 用的最小入口
     （``--lines`` = 菜单用的行协议，:func:`render_lines`；``--json`` = 排查用的纯数据）。
-    ``providers`` 包会拉起适配器依赖 ⇒ 调用方须在**装了依赖的解释器**（venv）下跑，
-    否则 import 就失败 —— 「调不到 ≠ 没有」，失败必须显式说明原因（见 :func:`main`）。
+    ``providers`` 包是**惰性再导出**（PEP 562）⇒ 读名单**不需要**适配器依赖，裸解释器
+    也能跑到；但任何真的要调模型适配器的路径仍在**装了依赖的解释器**（venv）下跑。
+    「调不到 ≠ 没有」—— 失败必须显式说明原因（见 :func:`main`）。
 """
 
 from __future__ import annotations

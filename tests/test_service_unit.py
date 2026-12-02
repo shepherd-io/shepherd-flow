@@ -11,6 +11,9 @@
   ⑤ 不写值 —— 生成物里没有任何凭据值（只可能有键名）
   ⑥ 单一完成路径 —— ``finalize`` 一个入口同时落 unit 与完成标记
   ⑦ 静态红线 —— 安装器与生成器里零 ``git clean / stash / restore`` / ``checkout -- .``
+  ⑧ 漂移检查 —— ``ExecStartPost`` 的解释器必须是该实例的 venv 解释器（按 systemd 语义
+     合并主文件 + ``<unit>.d/*.conf``，空赋值清零）；CLI 行协议 = ①状态字 ②人话，
+     drift ⇒ exit 2。判据只读（判完 unit 逐字节不变）—— 「生成器对、产物错」只能靠它发现
 
 全部用例跑在 tmp 上：不碰 ``$SHEPHERD_HOME``，不起服务，不打任何接口。
 """
@@ -596,3 +599,181 @@ def test_install_sh_only_touches_role_when_admin():
     guard = text[max(0, idx - 400):idx]
     assert 'ADMIN" -eq 1' in guard or "ADMIN -eq 1" in guard
 
+
+
+# ── ⑧ 漂移检查：ExecStartPost 的解释器（§7.2 · 2026-12-03 事故）───────────
+#
+# 事故：线上 unit 的 ExecStartPost 写的是系统 /usr/bin/python3（**旧产物**），而 helper
+# 的 import 链需要 venv 依赖 ⇒ ExecStartPost 非零退出 ⇒ Type=simple 的整个单元 failed、
+# 主进程被杀。生成器早就是 venv，所以这只能是**产物漂移**，判据必须读已装产物，
+# 且按 systemd 语义合并主文件 + drop-in（否则一份「先清空再重设」的 drop-in 会被
+# 判成两条、结论假红/假绿）。
+
+
+def _install_rendered(params: su.UnitParams) -> Path:
+    """按生成器的输出落一份 unit（模拟「已装产物」）。"""
+    path = Path(params.unit_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(su.render(params))
+    return path
+
+
+def _set_exec_start_post(path: Path, *commands: str) -> Path:
+    """把手改 / 旧产物的 ExecStartPost 行写成给定命令（其它行原样保留）。"""
+    kept = [
+        ln for ln in path.read_text().splitlines()
+        if not ln.startswith(su.EXEC_START_POST_KEY + "=")
+    ]
+    kept += [f"{su.EXEC_START_POST_KEY}={cmd}" for cmd in commands]
+    path.write_text("\n".join(kept) + "\n")
+    return path
+
+
+def _write_dropin(path: Path, name: str, *lines: str) -> Path:
+    dropin_dir = Path(str(path) + ".d")
+    dropin_dir.mkdir(parents=True, exist_ok=True)
+    dropin = dropin_dir / name
+    dropin.write_text("[Service]\n" + "\n".join(lines) + "\n")
+    return dropin
+
+
+def test_check_notify_ok_on_rendered_unit(tmp_path):
+    """生成器渲染出来的 unit ⇒ 一致（默认就是 venv 解释器）。"""
+    params = _make_params(tmp_path)
+    _install_rendered(params)
+    state, detail = su.check_notify_interpreter(params)
+    assert state == su.NOTIFY_OK, detail
+    assert params.notify_python in detail
+
+
+def test_check_notify_accepts_other_python_in_same_venv(tmp_path):
+    """``<venv>/bin/python3.14`` 与 ``<venv>/bin/python`` 等价（同一套 site-packages）。"""
+    params = _make_params(tmp_path)
+    unit = _install_rendered(params)
+    sibling = os.path.join(params.venv, "bin", "python3.14")
+    _set_exec_start_post(unit, f"{sibling} {params.startup_notify} demo")
+    assert su.check_notify_interpreter(params)[0] == su.NOTIFY_OK
+
+
+def test_check_notify_drift_on_system_interpreter(tmp_path):
+    """旧产物形态（系统 python3）⇒ drift，人话里点名期望解释器与后果。"""
+    params = _make_params(tmp_path)
+    unit = _install_rendered(params)
+    _set_exec_start_post(unit, f"/usr/bin/python3 {params.startup_notify} demo")
+    state, detail = su.check_notify_interpreter(params)
+    assert state == su.NOTIFY_DRIFT
+    assert "/usr/bin/python3" in detail and params.notify_python in detail
+    assert "failed" in detail  # 后果必须写在结论里（这不是「播报失败」）
+
+
+def test_check_notify_follows_dropin_reset_semantics(tmp_path):
+    """drop-in「先清空再重设」⇒ 只看重设后的那条（线上止血的真实形态）。"""
+    params = _make_params(tmp_path)
+    unit = _install_rendered(params)
+    _set_exec_start_post(unit, f"/usr/bin/python3 {params.startup_notify} demo")
+    _write_dropin(
+        unit, "99-startup-notify-venv.conf",
+        f"{su.EXEC_START_POST_KEY}=",
+        f"{su.EXEC_START_POST_KEY}={params.notify_python} {params.startup_notify} demo",
+    )
+    state, detail = su.check_notify_interpreter(params)
+    assert state == su.NOTIFY_OK, detail
+    assert "drop-in" in detail
+
+
+def test_check_notify_without_reset_keeps_main_line(tmp_path):
+    """drop-in 没有清空 ⇒ 主文件那条**依然生效**（systemd 是追加，不是覆盖）。"""
+    params = _make_params(tmp_path)
+    unit = _install_rendered(params)
+    _set_exec_start_post(unit, f"/usr/bin/python3 {params.startup_notify} demo")
+    _write_dropin(
+        unit, "99-extra.conf",
+        f"{su.EXEC_START_POST_KEY}={params.notify_python} {params.startup_notify} demo",
+    )
+    state, detail = su.check_notify_interpreter(params)
+    assert state == su.NOTIFY_DRIFT, detail
+    assert "/usr/bin/python3" in detail
+
+
+def test_check_notify_none_and_missing_are_not_ok(tmp_path):
+    """没有 ExecStartPost ⇒ none（不判）；单元不存在 ⇒ missing（**不是**一致）。"""
+    params = _make_params(tmp_path)
+    assert su.check_notify_interpreter(params)[0] == su.NOTIFY_MISSING
+
+    unit = _install_rendered(params)
+    kept = [
+        ln for ln in unit.read_text().splitlines()
+        if not ln.startswith(su.EXEC_START_POST_KEY + "=")
+    ]
+    unit.write_text("\n".join(kept) + "\n")
+    assert su.check_notify_interpreter(params)[0] == su.NOTIFY_NONE
+
+
+def test_effective_exec_start_post_builds_the_merged_list(tmp_path):
+    """合并语义的可读断言：主文件 + drop-in，空赋值在前则清零。"""
+    unit = tmp_path / "x.service"
+    unit.write_text(
+        "[Service]\n"
+        f"{su.EXEC_START_POST_KEY}=/usr/bin/python3 a.py\n"
+        f"{su.EXEC_START_POST_KEY}=/usr/bin/python3 b.py\n"
+    )
+    assert su.effective_exec_start_post(str(unit)) == [
+        "/usr/bin/python3 a.py",
+        "/usr/bin/python3 b.py",
+    ]
+    _write_dropin(unit, "50-z.conf", f"{su.EXEC_START_POST_KEY}=")
+    assert su.effective_exec_start_post(str(unit)) == []
+    _write_dropin(unit, "60-z.conf", f"{su.EXEC_START_POST_KEY}=/venv/bin/python c.py")
+    assert su.effective_exec_start_post(str(unit)) == ["/venv/bin/python c.py"]
+
+
+def test_cli_check_notify_line_protocol_and_exit_codes(tmp_path, capsys):
+    """CLI 契约（bash 侧按行取）：① 状态字 ② 人话；drift ⇒ exit 2、ok ⇒ exit 0。"""
+    params = _make_params(tmp_path)
+    unit = _install_rendered(params)
+
+    assert su.main(_cli(params, "check-notify")) == su.EXIT_OK
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == su.NOTIFY_OK and "venv 解释器" in out[1]
+
+    _set_exec_start_post(unit, f"/usr/bin/python3 {params.startup_notify} demo")
+    assert su.main(_cli(params, "check-notify")) == su.EXIT_CONFIG
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == su.NOTIFY_DRIFT and "/usr/bin/python3" in out[1]
+
+
+def test_check_notify_is_read_only(tmp_path):
+    """doctor 的只读纪律：检查前后 unit 与 drop-in 逐字节不变、不多出文件。"""
+    params = _make_params(tmp_path)
+    unit = _install_rendered(params)
+    _write_dropin(unit, "99-x.conf", f"{su.EXEC_START_POST_KEY}={params.notify_python} x.py")
+    before = {
+        p: hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(Path(params.unit_dir).rglob("*")) if p.is_file()
+    }
+
+    su.check_notify_interpreter(params)
+    su.main(_cli(params, "check-notify"))
+
+    after = {
+        p: hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(Path(params.unit_dir).rglob("*")) if p.is_file()
+    }
+    assert after == before
+
+
+def test_cli_check_notify_can_target_the_installed_unit_path(tmp_path, capsys):
+    """``--unit`` 让判据落在**实际在跑的那个单元**上（历史命名不叫派生名时）。
+
+    doctor 按单元里声明的 ``SHEPHERD_PROFILE`` 认身份（D1），名字只是被检查的对象 ⇒
+    漂移检查必须能跟着「找到的那个单元」走，否则历史命名的实例永远报 missing。
+    """
+    params = _make_params(tmp_path)
+    legacy = Path(params.unit_dir) / "shepherd-demo-gateway.service"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text(su.render(params))
+    _set_exec_start_post(legacy, f"/usr/bin/python3 {params.startup_notify} demo")
+
+    assert su.check_notify_interpreter(params)[0] == su.NOTIFY_MISSING  # 派生名没有文件
+    assert su.check_notify_interpreter(params, unit_path=str(legacy))[0] == su.NOTIFY_DRIFT
+    assert su.main(_cli(params, "check-notify") + ["--unit", str(legacy)]) == su.EXIT_CONFIG

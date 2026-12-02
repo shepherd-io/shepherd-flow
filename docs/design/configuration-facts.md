@@ -6,7 +6,7 @@
 
 ## 摘要
 
-- 扫描文件: 274（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 扫描文件: 275（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
 - 登记键: 98（有消费者 86 / 死键 12）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
@@ -81,9 +81,9 @@
 | `model.context_length` | int\|null | null | src/shepherd/config_validator.py:503, src/shepherd/context/window.py:234 | startup | human | 内置默认 null（窗口是模型属性，不由框架编一个数）；消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析 |
 | `model.context_length_verified` | bool | — | src/shepherd/config_validator.py:502, src/shepherd/context/window.py:233 | startup | human | 人工核验标记；context/window.py::resolve_context_window 只认显式 true，为 true 时 validate 把窗口提示降为 info 并注明「人工声明」 |
 | `model.default` | str | — | src/shepherd/config_validator.py:237, src/shepherd/config_validator.py:523, src/shepherd/config_validator.py:535, src/shepherd/context/window.py:228（另 7 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
-| `model.fallback` | list | [] | src/shepherd/providers/model_catalog.py:696 | startup | human | core/llm.py 构造期读（模型回退链） |
+| `model.fallback` | list | [] | src/shepherd/providers/model_catalog.py:697 | startup | human | core/llm.py 构造期读（模型回退链） |
 | `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:407, src/shepherd/core/llm.py:261 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
-| `model.provider` | str | deepseek | src/shepherd/config_validator.py:282, src/shepherd/context/window.py:230, src/shepherd/process/execution_body.py:368, src/shepherd/providers/model_catalog.py:695 | startup | human | core/llm.py 构造期解析 provider |
+| `model.provider` | str | deepseek | src/shepherd/config_validator.py:282, src/shepherd/context/window.py:230, src/shepherd/process/execution_body.py:368, src/shepherd/providers/model_catalog.py:696 | startup | human | core/llm.py 构造期解析 provider |
 | `model.reasoning_effort` | str | medium | **—（无消费者）** | never | human | 本仓 grep 零命中（推理强度尚未接线；等消费点扫描复核） |
 | `model.thinking_budget` | int\|null | null | src/shepherd/core/llm.py:263 | startup | human | core/llm.py 构造期读（null ⇒ 请求里不出现思考参数） |
 | `providers.deepseek.api_key_env` | str | SHEPHERD_API_KEY | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
