@@ -260,6 +260,47 @@ def test_local_dist_picks_gzip_when_only_gzip_exists(tmp_path):
     assert bundle.name in out
 
 
+def test_local_zst_is_ignored_when_zstd_unavailable(tmp_path):
+    """dist/ 里只剩旧的 zst、本机又没有 zstd ⇒ 必须忽略它（否则永远不下载 gz）。"""
+    bundle = make_bundle(tmp_path, fmt="zst")
+    iso = tmp_path / "iso" / "bin"
+    iso.mkdir(parents=True)
+    installer = iso / "install.sh"
+    shutil.copy(INSTALL_SH, installer)
+    dist = tmp_path / "iso" / "dist"
+    dist.mkdir()
+    shutil.copy(bundle, dist / bundle.name)
+    shutil.copy(str(bundle) + ".sha256", dist / (bundle.name + ".sha256"))
+
+    # 最小 PATH：有 tar/gzip，但**没有 zstd**；再让 tar --help 不声明 zstd
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    real_tar = shutil.which("tar")
+    (shim / "tar").write_text(
+        f'#!/bin/sh\nif [ "$1" = "--help" ]; then echo "usage: tar"; exit 0; fi\nexec "{real_tar}" "$@"\n'
+    )
+    (shim / "tar").chmod(0o755)
+    for name in ("ls", "head", "awk", "sed", "grep", "cat", "sha256sum", "gzip",
+                 "mktemp", "mkdir", "rm", "cp", "dirname", "uname", "date", "tr", "readlink"):
+        src = shutil.which(name)
+        if src:
+            (shim / name).symlink_to(src)
+
+    env = {
+        "HOME": str(tmp_path / "home"),
+        "SHEPHERD_HOME": str(tmp_path / "home" / ".shepherd"),
+        "SHEPHERD_VERSION": "0.0.0-does-not-exist",
+        "PATH": str(shim),
+    }
+    proc = subprocess.run(
+        [shutil.which("bash") or "/bin/bash", str(installer), "bundle"],
+        capture_output=True, text=True, check=False, env=env, cwd=str(tmp_path), timeout=300,
+    )
+    out = _out(proc)
+    assert "本地产物解不了" in out, out
+    assert "没有可用的内置运行时 bundle" in out, out
+
+
 def test_truncated_bundle_fails_digest_gate_before_extract(tmp_path):
     """验收第 4 条：截断 1 KB ⇒ exit 20 + 「摘要不符」，**不得**进入解压。"""
     bundle = make_bundle(tmp_path)

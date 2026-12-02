@@ -2833,6 +2833,12 @@ bundle_resolve() {
     _z="$(ls -1t "$_d"/shepherd-bundle-*-"$BUNDLE_TARGET".tar.zst 2>/dev/null | head -n 1)"
     _g="$(ls -1t "$_d"/shepherd-bundle-*-"$BUNDLE_TARGET".tar.gz 2>/dev/null | head -n 1)"
     if bundle_prefers_zst; then _cand="${_z:-$_g}"; else _cand="${_g:-$_z}"; fi
+    # 本地残留的产物可能只有 zst，而目标机没有 zstd：这时**不能**选它，
+    # 否则永远不会去发布地址取 gz，最后以「解压失败」收尾。
+    if [ -n "$_cand" ] && ! bundle_can_extract "$_cand"; then
+      printf '   ⚠️  本地产物解不了（%s；本机缺 zstd）⇒ 忽略它，继续找可解 / 可下载的产物\n' "$_cand"
+      _cand=""
+    fi
     if [ -n "$_cand" ]; then
       BUNDLE_SRC="$_cand"; BUNDLE_FROM="同目录 dist/"; BUNDLE_FILE="$_cand"
       return 0
@@ -4381,7 +4387,14 @@ fi
 
 # ── 输出与日志 ────────────────────────────────────────────────────────
 
-step() { printf '\n▶ %s\n' "$1"; }
+step() {
+  printf '\n▶ %s\n' "$1"
+  # 阶段标题也落日志：否则 FOLD 模式下 install.log 只有起跑那一行，
+  # 用户无法从日志判断走到哪一步（命令输出由 run() 另行追加）。
+  if [ "${DRY_RUN:-0}" -ne 1 ] && [ -n "${LOG:-}" ]; then
+    printf '\n▶ %s\n' "$1" >>"$LOG"
+  fi
+}
 
 # --dry-run：只印计划，不改系统（阶段 1 前提检查仍真跑 —— 它本来就只读）。
 # 判据：dry-run 跑完，INSTALL_DIR / SHEPHERD_HOME 里不新增任何东西。
