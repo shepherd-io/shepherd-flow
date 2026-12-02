@@ -1433,7 +1433,7 @@ class SessionManager:
         session_id: str,
         *,
         token_usage: int = 0,
-        budget: int = 128000,
+        budget: int | None = None,
         end_reason: Optional[str] = None,
     ) -> bool:
         """Check if a session should be sealed.
@@ -1466,6 +1466,12 @@ class SessionManager:
 
         if record is None:
             return False
+
+        # 未给预算 ⇒ 走解析器的兜底窗口（**不是**再写一个魔法数字）
+        if budget is None:
+            from shepherd.context.window import WINDOW_FALLBACK
+
+            budget = WINDOW_FALLBACK
 
         should_end = False
         fired_reason: Optional[str] = None

@@ -118,6 +118,11 @@ from shepherd.gateway.status import notify_tool_group_break, set_tool_group_brea
 from shepherd.gateway import feishu_cot
 from shepherd.memory_backend import ImprintBackend
 from shepherd.context.builder import ContextBuilder
+from shepherd.context.window import (
+    compression_policy,
+    declared_config_paths,
+    resolve_context_window,
+)
 from shepherd.gateway.tool_use_enforcer import ToolUseEnforcer
 
 from shepherd.memory.gate import MemoryGate
@@ -130,10 +135,12 @@ from shepherd.gateway.imprint_async import (
 )
 from shepherd.learning.skill_candidates import SkillCandidateQueue
 from shepherd.core.llm import LLM
-from shepherd.config_loader import load_profile_config
+from shepherd.config_loader import load_profile_config, load_profile_config_with_origin
 
 # ── Create LLM callable for MemoryGate ─────────
-_profile_config = load_profile_config(PROFILE)
+# 带 origin 载入：压缩策略要判「enabled:false 与调参键并存」这种**意图冲突**，
+# 而「哪些键是人写过的」只在来源链里（合并后的值分不出 L0 默认与 L3 声明）。
+_profile_config, _profile_origins = load_profile_config_with_origin(PROFILE)
 _llm = LLM.from_merged_config(_profile_config, PROFILE)
 
 # 刻印 / 复盘抽取可指向**更便宜的小模型**：抽取是结构化任务
@@ -1185,9 +1192,14 @@ backend = ImprintBackend(db_path=get_memory_db_path())
 # ── Tool-Use Enforcement ──
 _tool_use_enforcer = ToolUseEnforcer.from_profile_config(_profile_config)
 
-# Read context config from profile
-_ctx_limit = _profile_config.get("model", {}).get("context_length", 128000)
-_compress_pct = _profile_config.get("model", {}).get("compress_threshold", 0.50)
+# Read context config from profile —— 窗口是**模型属性**：显式声明 → 名单 → 族表 →
+# 兜底 + 一次性告警（唯一算子在 context/window.py，设计 §2.3）。
+_window = resolve_context_window(_profile_config)
+_compression = compression_policy(
+    _profile_config,
+    window=_window,
+    declared_paths=declared_config_paths(_profile_origins),
+)
 
 context_builder = ContextBuilder(
     backend=backend,
@@ -1199,8 +1211,7 @@ context_builder = ContextBuilder(
         get_user_skills_dir(),                             # L2 共享
         get_builtin_skills_dir(),                          # L1 builtin
     ],
-    context_limit=_ctx_limit,
-    compress_threshold=_compress_pct,
+    compression=_compression,
     tool_use_enforcer=_tool_use_enforcer,
 )
 memory_gate = MemoryGate.from_profile_config(_gate_llm, backend, _profile_config)
@@ -4500,7 +4511,9 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             # Build enhanced /new feedback with model info + random tip
             model_name = _profile_config.get("model", {}).get("default", "unknown")
             provider = "deepseek"
-            _ctx_raw = _profile_config.get("model", {}).get("context_length", 128000)
+            # 显示**解析后**的窗口（不是配置原值）：未声明时原值是 null，
+            # 直接上屏会变成「上下文 nullK」—— 这里要说的是真正生效的那个数。
+            _ctx_raw = _window.context_length
             if _ctx_raw >= 1024:
                 context = f"{_ctx_raw // 1024}K"
             else:

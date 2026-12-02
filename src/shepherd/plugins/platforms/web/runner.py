@@ -16,9 +16,14 @@ from typing import Any
 
 from aiohttp import web
 
-from shepherd.config_loader import load_profile_config
+from shepherd.config_loader import load_profile_config, load_profile_config_with_origin
 from shepherd.vertical import load as load_vertical
 from shepherd.context.builder import ContextBuilder
+from shepherd.context.window import (
+    compression_policy,
+    declared_config_paths,
+    resolve_context_window,
+)
 from shepherd.gateway.core import create_gateway
 from shepherd.memory_backend import ImprintBackend
 from shepherd.paths import (
@@ -58,8 +63,13 @@ def build_gateway(adapter: WebAdapter, *, echo: bool = False, vertical=None):
     if echo:
         return create_gateway(adapter, agent_fn=_echo_agent, **common)
 
-    config = load_profile_config(PROFILE)
-    model_cfg = config.get("model", {}) if isinstance(config, dict) else {}
+    # 带 origin 载入：压缩策略要判「enabled:false 与调参键并存」的意图冲突
+    config, origins = load_profile_config_with_origin(PROFILE)
+    # 窗口与压缩策略的唯一算子：context/window.py（显式 → 名单 → 族表 → 兜底+告警）
+    window = resolve_context_window(config)
+    compression = compression_policy(
+        config, window=window, declared_paths=declared_config_paths(origins)
+    )
     builder = ContextBuilder(
         backend=ImprintBackend(db_path=get_memory_db_path()),
         db_path=get_memory_db_path(),
@@ -70,8 +80,7 @@ def build_gateway(adapter: WebAdapter, *, echo: bool = False, vertical=None):
             get_builtin_skills_dir(),                         # L1 builtin
         ]
         + ([str(vertical.resolve(vertical.skills_dir))] if vertical and vertical.skills_dir else []),
-        context_limit=model_cfg.get("context_length", 128000),
-        compress_threshold=model_cfg.get("compress_threshold", 0.5),
+        compression=compression,
     )
     return create_gateway(adapter, context_builder=builder, **common)
 

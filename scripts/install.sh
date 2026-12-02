@@ -1421,6 +1421,42 @@ load_profile_config(sys.argv[1], sys.argv[2])
     doctor_ok "C8 uid 唯一" "各 profile 的 uid 互不相同（或未注册）"
   fi
 
+  # ── C9 / C10 · 模型窗口来源 + 压缩触发点（设计 §2.3：三个数都要能查）──
+  # 委托框架：窗口解析与压缩策略的唯一算子都在 shepherd/context/window.py，
+  # 这里**不重算**任何数字（bash 里再抄一份 = 第二份真相）。
+  local ctx_facts="" win_source="" win_desc="" trig_desc=""
+  if [ -n "$py" ]; then
+    ctx_facts="$("$py" -c '
+import sys
+from shepherd.config_loader import load_profile_config
+from shepherd.context.window import compression_policy, resolve_context_window
+cfg = load_profile_config(sys.argv[1], sys.argv[2])
+w = resolve_context_window(cfg, warn=lambda _m: None)
+p = compression_policy(cfg, window=w)
+print(w.source)
+print(w.describe())
+print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2f}→{p.effective_threshold:.2f} · 触发点 {p.threshold_tokens:,} tokens")
+' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null)"
+  fi
+  win_source="$(printf '%s\n' "$ctx_facts" | sed -n 1p)"
+  win_desc="$(printf '%s\n' "$ctx_facts" | sed -n 2p)"
+  trig_desc="$(printf '%s\n' "$ctx_facts" | sed -n 3p)"
+  if [ -z "$win_desc" ]; then
+    doctor_warn "C9 模型窗口" "无框架解释器 / 配置读不到 ⇒ 取不到窗口来源（取不到）" ""
+    doctor_warn "C10 压缩触发点" "同上 ⇒ 取不到触发点（取不到）" ""
+  else
+    case "$win_source" in
+      fallback|family)
+        doctor_warn "C9 模型窗口" "$win_desc（未核验 ⇒ 推断值）" \
+          "在 profile.yaml 显式声明 model.context_length，确认后置 model.context_length_verified: true"
+        ;;
+      *)
+        doctor_ok "C9 模型窗口" "$win_desc"
+        ;;
+    esac
+    doctor_ok "C10 压缩触发点" "$trig_desc"
+  fi
+
   # ── D 服务 ──────────────────────────────────────────────────────────
   while IFS= read -r f; do [ -n "$f" ] && units+=("$f"); done < <(doctor_units_for_profile)
   # 「同一身份的多个单元 = 双连风险」只对**跑网关的**单元成立。可选组件上线后，同一个

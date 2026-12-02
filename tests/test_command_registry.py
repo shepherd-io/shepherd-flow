@@ -377,7 +377,9 @@ def _load_process_message(extra_ns: dict) -> object:
     )
     assert fn is not None, "_process_message 不在 run_feishu.py"
     module = ast.Module(body=[fn], type_ignores=[])
-    ns: dict = {"print": print, **extra_ns}
+    # ``_process_message`` 本体用到的模块级名字要显式喂进来（这里是 AST 提取，
+    # 不 import run_feishu 的模块作用域）：``re`` 用于 /验收 的 fullmatch 判定。
+    ns: dict = {"print": print, "re": re, **extra_ns}
     exec(compile(module, "<rf:_process_message>", "exec"), ns)
     return ns["_process_message"]
 

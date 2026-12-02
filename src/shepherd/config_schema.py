@@ -191,8 +191,12 @@ OPTIONAL_KEY_WHITELIST: dict[str, str] = {
     "hooks.pre_tool_call": "core/hooks.py 缺省即无钩子（Registry 为空 ⇒ 直通）",
     "hooks.post_tool_call": "core/hooks.py 缺省即无钩子（Registry 为空 ⇒ 直通）",
     "model.compress_threshold": (
-        "deprecated：消费方（gateway/run_feishu.py:1190、plugins/platforms/web/runner.py:74）"
-        "自身有 0.50 兜底；新键为 context.compression.threshold"
+        "deprecated：window.py::compression_policy 只在新键未被显式声明时回看它"
+        "（provider 自身仍是 0.50 兜底）；新键为 context.compression.threshold"
+    ),
+    "model.context_length_verified": (
+        "context/window.py::resolve_context_window 只认显式 True，缺省即「未核验」"
+        "（走名单 / 族表 / 兜底告警）"
     ),
 }
 
@@ -222,8 +226,18 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     # ── 模型默认值 · Model defaults（能力与成本边界 ⇒ human）──
     "model.provider": _S("str", writable_by="human", note="core/llm.py 构造期解析 provider"),
     "model.context_length": _S(
-        "int", min=1, writable_by="human",
-        note="gateway/run_feishu.py、plugins/platforms/web/runner.py 模块导入期读进变量",
+        ("int", "null"), min=1, writable_by="human",
+        note=(
+            "内置默认 null（窗口是模型属性，不由框架编一个数）；"
+            "消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析"
+        ),
+    ),
+    "model.context_length_verified": _S(
+        "bool", optional=True, writable_by="human",
+        note=(
+            "人工核验标记；context/window.py::resolve_context_window 只认显式 true，"
+            "为 true 时 validate 把窗口提示降为 info 并注明「人工声明」"
+        ),
     ),
     "model.reasoning_effort": _S(
         "str", reload="never", writable_by="human",
@@ -300,21 +314,30 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     ),
 
     # ── 上下文默认值 · Context ──
+    # 🔴 压缩四键的唯一消费者是窗口/压缩策略（context/window.py），两个平台在**导入期**
+    #    解析一次 ⇒ reload: startup（改完要重启网关/网页端）。
     "context.compression.enabled": _S(
-        "bool", reload="never", writable_by="agent",
-        note="设计 D1 明示「enabled 现在零消费者」（接线在后续卡）",
+        "bool", writable_by="agent",
+        note=(
+            "context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；"
+            "false ⇒ 完全不压缩（不是换阈值）；与 threshold/target_ratio/protect_last_n "
+            "并存 ⇒ COMPRESSION_CONFLICT，运行时保守保持开"
+        ),
     ),
     "context.compression.threshold": _S(
         "float", min=0.0, max=1.0, writable_by="agent",
-        note="设计 D1 未接线：run_feishu 读的是**旧键** model.compress_threshold；本键尚无消费者（扫描零命中）",
+        note=(
+            "声明阈值；生效阈值见 context/window.py::effective_threshold（窗口 <512000 时 "
+            "raise-only 上调到 0.75）；旧键 model.compress_threshold 为只读别名"
+        ),
     ),
     "context.compression.target_ratio": _S(
-        "float", min=0.0, max=1.0, reload="never", writable_by="agent",
-        note="设计 D1：target_ratio 未接到 ContextCompressor（仅构造参数默认值）",
+        "float", min=0.0, max=1.0, writable_by="agent",
+        note="context/builder.py 构造期传给 ContextCompressor(target_ratio)",
     ),
     "context.compression.protect_last_n": _S(
-        "int", min=0, reload="never", writable_by="agent",
-        note="设计 D1：protect_last_n 未接线（本仓 grep 零命中）",
+        "int", min=0, writable_by="agent",
+        note="context/builder.py 构造期传给 ContextCompressor(protected_recent_turns)",
     ),
     "context.prompt_caching.enabled": _S(
         "bool", reload="never", writable_by="human",
@@ -553,8 +576,11 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     "hooks.post_tool_call": _S("list", optional=True, writable_by="human", note="钩子 id 列表（管理员注册表内）"),
     "model.compress_threshold": _S(
         "float", optional=True, min=0.0, max=1.0, deprecated=True,
-        alias_of="context.compression.threshold", writable_by="agent",
-        note="deprecated：读兼容，validate 报 DEPRECATED_KEY（替换目标见 alias_of）",
+        alias_of="context.compression.threshold", writable_by="none",
+        note=(
+            "只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；"
+            "validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set"
+        ),
     ),
 }
 

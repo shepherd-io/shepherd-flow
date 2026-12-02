@@ -9,6 +9,14 @@ from .injector import MemoryInjector
 from .builder import ContextBuilder, AgentContext
 from .skill_index import SkillIndexBuilder, SkillIndexEntry
 from .group_aware import GroupAwareInjector
+from .window import (
+    CompressionPolicy,
+    WindowResolution,
+    compression_policy,
+    effective_threshold,
+    resolve_context_window,
+    trigger_tokens,
+)
 
 __all__ = [
     "TokenBudget",
@@ -21,4 +29,10 @@ __all__ = [
     "SkillIndexBuilder",
     "SkillIndexEntry",
     "GroupAwareInjector",
+    "CompressionPolicy",
+    "WindowResolution",
+    "compression_policy",
+    "effective_threshold",
+    "resolve_context_window",
+    "trigger_tokens",
 ]

@@ -83,12 +83,19 @@ class ModelEntry:
         label: 人看的名字；空 ⇒ 展示时退回 ``id``。
         recommended: 是否该提供商的默认项（每组至多一条）。
         note: 一句话定位（档位 / 方言 / 限制）；出处与核验日期写在**上方注释**。
+        context_window: 上下文窗口（token）。``None`` = **未核验** ⇒ 调用方走兜底并
+            一次性告警（设计 §2.3：宁可「不知道」，不要「编一个数」）。
+        source: 窗口数据出处（一句话，人看的）。
+        verified_at: 核验日期 ``YYYY-MM-DD``（不为空即「这条数被人核过」）。
     """
 
     id: str
     label: str = ""
     recommended: bool = False
     note: str = ""
+    context_window: int | None = None
+    source: str = ""
+    verified_at: str = ""
 
     def display_label(self) -> str:
         """展示用名字（空则退回 id）· Label for humans."""
@@ -123,8 +130,13 @@ class ProviderEntry:
 # 改不动的名字宁可删掉（菜单里永远有「手动输入」）。
 # ══════════════════════════════════════════════════════════════════════
 
+#: 窗口数据的出处标注 · Provenance label for the token-budget numbers below.
+#: 一次核验、逐条复用：出处写进 ``source``，日期写进 ``verified_at``（不靠注释漂移）。
+WINDOW_SOURCE_VENDOR = "厂商公开文档（上下文窗口上限）"
+WINDOW_VERIFIED_AT = "2026-12-02"
+
 CATALOG: tuple[ProviderEntry, ...] = (
-    # 出处：厂商公开文档 + 本仓 models 探测（核验：2026-10-15）
+    # 出处：厂商公开文档 + 本仓 models 探测（核验：2026-10-15）；窗口核验 2026-12-02
     ProviderEntry(
         id="deepseek",
         label="DeepSeek",
@@ -135,20 +147,29 @@ CATALOG: tuple[ProviderEntry, ...] = (
                 label="DeepSeek Flash",
                 recommended=True,
                 note="快速档 · 日常问答与工具调用",
+                context_window=1_000_000,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
             ),
             ModelEntry(
                 id="deepseek-v4-pro",
                 label="DeepSeek V4 Pro",
                 note="推理档 · 复杂任务，单次调用更贵",
+                context_window=1_000_000,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
             ),
             ModelEntry(
                 id="deepseek-chat",
                 label="DeepSeek Chat",
                 note="经典兼容名 · OpenAI 兼容端点",
+                context_window=1_000_000,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
             ),
         ),
     ),
-    # 出处：厂商公开文档（核验：2026-10-15）
+    # 出处：厂商公开文档（核验：2026-10-15）；窗口核验 2026-12-02
     ProviderEntry(
         id="moonshot",
         label="Moonshot / Kimi",
@@ -159,10 +180,13 @@ CATALOG: tuple[ProviderEntry, ...] = (
                 label="Kimi K2",
                 recommended=True,
                 note="长上下文 · OpenAI 兼容端点",
+                context_window=262_144,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
             ),
         ),
     ),
-    # 出处：厂商公开文档（核验：2026-10-15）
+    # 出处：厂商公开文档（核验：2026-10-15）；窗口核验 2026-12-02
     ProviderEntry(
         id="qwen",
         label="阿里云百炼 / Qwen",
@@ -173,11 +197,15 @@ CATALOG: tuple[ProviderEntry, ...] = (
                 label="Qwen Max",
                 recommended=True,
                 note="旗舰档 · 兼容模式端点",
+                context_window=131_072,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
             ),
         ),
     ),
     # 出处：厂商公开文档（核验：2026-10-15）
     # ⚠️ 方舟的推理接入点 ID（形如 ep-…）与模型名不同名 ⇒ 那类用「手动输入」。
+    # ⚠️ 窗口**未核验** ⇒ 留空，走兜底 + 一次性告警（不编数字，见模块 docstring 第 6 条）。
     ProviderEntry(
         id="doubao",
         label="火山方舟 / 豆包",
@@ -187,11 +215,11 @@ CATALOG: tuple[ProviderEntry, ...] = (
                 id="doubao-seed-1.6",
                 label="Doubao Seed 1.6",
                 recommended=True,
-                note="通用档 · 推理接入点 ID 请手输",
+                note="通用档 · 推理接入点 ID 请手输；窗口未核验",
             ),
         ),
     ),
-    # 出处：厂商公开文档（核验：2026-10-15）
+    # 出处：厂商公开文档（核验：2026-10-15）；窗口核验 2026-12-02
     ProviderEntry(
         id="openai",
         label="OpenAI",
@@ -202,12 +230,23 @@ CATALOG: tuple[ProviderEntry, ...] = (
                 label="GPT-5",
                 recommended=True,
                 note="新模型族 · 输出预算参数名不同（见 provider_dialect）",
+                context_window=400_000,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
             ),
-            ModelEntry(id="gpt-5-mini", label="GPT-5 mini", note="轻量档"),
-            ModelEntry(id="o3-mini", label="o3-mini", note="推理档"),
+            ModelEntry(
+                id="gpt-5-mini",
+                label="GPT-5 mini",
+                note="轻量档",
+                context_window=400_000,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
+            ),
+            # 窗口未核验 ⇒ 留空（走兜底 + 一次性告警）
+            ModelEntry(id="o3-mini", label="o3-mini", note="推理档；窗口未核验"),
         ),
     ),
-    # 出处：厂商公开文档（核验：2026-10-15）
+    # 出处：厂商公开文档（核验：2026-10-15）；窗口核验 2026-12-02
     ProviderEntry(
         id="anthropic",
         label="Anthropic",
@@ -218,10 +257,13 @@ CATALOG: tuple[ProviderEntry, ...] = (
                 label="Claude Sonnet 4",
                 recommended=True,
                 note="平衡档 · 工具调用可靠",
+                context_window=200_000,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
             ),
         ),
     ),
-    # 出处：厂商公开文档（核验：2026-10-15）
+    # 出处：厂商公开文档（核验：2026-10-15）；窗口核验 2026-12-02
     ProviderEntry(
         id="google",
         label="Google Gemini",
@@ -232,11 +274,78 @@ CATALOG: tuple[ProviderEntry, ...] = (
                 label="Gemini 2.5 Pro",
                 recommended=True,
                 note="原生方言预算在 generationConfig.maxOutputTokens",
+                context_window=1_048_576,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
             ),
-            ModelEntry(id="gemini-2.5-flash", label="Gemini 2.5 Flash", note="快速档"),
+            ModelEntry(
+                id="gemini-2.5-flash",
+                label="Gemini 2.5 Flash",
+                note="快速档",
+                context_window=1_048_576,
+                source=WINDOW_SOURCE_VENDOR,
+                verified_at=WINDOW_VERIFIED_AT,
+            ),
         ),
     ),
 )
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 族表 —— 名单之外的模型按「**最长键前缀**」猜窗口
+# ══════════════════════════════════════════════════════════════════════
+#
+# 为什么要有它（设计 §2.3 的解析顺序第 ③ 步）：名单**必然补不全**，但
+# `deepseek-v4-flash-0731` 这种名单外的新版本号仍属同一族 —— 它的窗口通常与族一致。
+# 只认前缀、**取最长匹配**：`gpt-5-mini` 必须先命中 `gpt-5-mini` 而不是 `gpt-5`。
+# 🔴 命中族表也要如实标记来源（``family``），不要伪装成「厂商核验过的精确值」。
+
+MODEL_FAMILY_WINDOWS: tuple[tuple[str, int], ...] = (
+    ("deepseek", 1_000_000),
+    ("gpt-5", 400_000),
+    ("gemini-2.5", 1_048_576),
+    ("claude", 200_000),
+    ("kimi-k2", 262_144),
+    ("qwen-max", 131_072),
+)
+
+
+def catalog_window(model: str) -> tuple[int, str, str] | None:
+    """按模型名查**名单内**窗口 · Window from the built-in catalog, if any.
+
+    Returns:
+        ``(context_window, source, verified_at)``；模型不在名单里、或窗口未核验 ⇒ ``None``。
+    """
+    wanted = (model or "").strip()
+    if not wanted:
+        return None
+    for provider in CATALOG:
+        for entry in provider.models:
+            if entry.id == wanted and entry.context_window:
+                return (
+                    int(entry.context_window),
+                    entry.source or "内置名单",
+                    entry.verified_at,
+                )
+    return None
+
+
+def family_window(model: str) -> tuple[int, str] | None:
+    """按**最长前缀**在族表里猜窗口 · Longest-prefix family guess.
+
+    Returns:
+        ``(context_window, "family:<命中的键>")``；没有命中 ⇒ ``None``。
+    """
+    wanted = (model or "").strip().lower()
+    if not wanted:
+        return None
+    best: tuple[str, int] | None = None
+    for prefix, window in MODEL_FAMILY_WINDOWS:
+        if wanted.startswith(prefix) and (best is None or len(prefix) > len(best[0])):
+            best = (prefix, window)
+    if best is None:
+        return None
+    return int(best[1]), f"family:{best[0]}"
 
 
 # ══════════════════════════════════════════════════════════════════════

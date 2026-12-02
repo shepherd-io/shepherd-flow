@@ -144,7 +144,7 @@
 - `model.context_length` 默认 **`None`**（未声明 = 交给解析器）；
 - 解析顺序：**显式声明 → `model_catalog.context_window` → 内置族表（最长键匹配）→ `256_000` + 一次性告警**；
 - 最小窗口 `64_000`（低于 ⇒ error）；声明值高于已知窗口 ⇒ `CONTEXT_EXCEEDS_WINDOW` error（请求必被拒或静默截断，晚失败比早失败贵）；
-- 未知模型不报错，`--verbose` 才提示；`context_length_verified: true` 允许压掉告警，但必须留痕（`get` 显示「人工声明」）。
+- 未知模型不**阻断**：`validate` 报一条 warning（`CONTEXT_WINDOW_UNKNOWN`），运行时按 `model+provider` 只告警**一次**；`context_length_verified: true` 把该提示降为 info 并注明「人工声明」——压得掉告警，但必须留痕。
 
 `model_catalog.ModelEntry` 因此带三个字段：`context_window` / `source` / `verified_at`。数据维护沿用既有惯例：条目上方写**出处与核验日期**，加载期只校结构、不做硬校验（硬报错会卡住「来补名单的人」，名单只会更补不全）。
 
@@ -163,7 +163,11 @@
 - 触发点 = `(context_length − max_tokens) × 有效阈值`：输出预算是从同一个窗口里扣的，不先扣就会在「声明了大输出预算」的实例上算早。
 - 下限 `64_000`；下限绑定时封顶 `85%`，否则小窗口的触发点会等于整个窗口，永远压不了。
 
-**三个数都要能查**：`threshold`（声明）/ `effective_threshold`（生效）/ `threshold_tokens`（绝对触发点）。只显示 `0.5` 而实际 0.75，就是在制造下一个「看起来对、其实不对」的配置。
+**三个数都要能查**：`threshold`（声明）/ `effective_threshold`（生效）/ `threshold_tokens`（绝对触发点）。只显示 `0.5` 而实际 0.75，就是在制造下一个「看起来对、其实不对」的配置。`profile get <id> context.compression` 与 `install.sh doctor`（`C9 模型窗口` / `C10 压缩触发点`）都从 `context/window.py` 取同一份结论，不在别处重算。
+
+**意图冲突不猜**：`enabled: false` 与 `threshold` / `target_ratio` / `protect_last_n` **并存**（只算配置文件里真写了的键）⇒ `validate` 报 `COMPRESSION_CONFLICT`（warning），运行时**保守地保持压缩开** —— 改了不生效比改了生效更安全，等人拍。
+
+**旧键降级**：`model.compress_threshold` 是只读别名（`writable_by = none`，`set` 拒绝、谁都不许写），读取只在新键**未被显式声明**时回看它；`validate` 报 `DEPRECATED_KEY` 并给出替换命令，`scripts/migrate-config-v2.py --dry-run | --apply` 按 profile 做同值搬迁（文本级最小 diff、写前备份、冲突跳过，**不动任何现有 `context_length`**）。
 
 示例（`max_tokens = 4096`）：
 

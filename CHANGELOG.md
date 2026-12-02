@@ -35,6 +35,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Context window is a model property, not a global default.** `model.context_length`
+  now defaults to `null`; the effective window is resolved by
+  `src/shepherd/context/window.py` in one order — explicit declaration → verified
+  `model_catalog` entry → model-family prefix table → `256_000` fallback with a single
+  warning per `model+provider` (never silent). Source is always reported
+  (`explicit | catalog | family | fallback`), so nobody has to guess which number won.
+  Verified windows carry the vendor-doc date (`WINDOW_VERIFIED_AT`), unverified models
+  simply have none instead of a made-up number.
+- **Compression settings collapsed into `context.compression.*`** with three queryable
+  numbers: `threshold` (declared), `effective_threshold` (raise-only: windows below
+  512,000 are lifted to at least 0.75), and `threshold_tokens` (`(context_length −
+  max_tokens) × effective_threshold`, floor 64,000, capped at 85% when the floor binds).
+  `enabled: false` now means *really no compression* (previously it stayed on and only
+  the threshold moved); `protect_last_n` defaults to 20 and drives the head/tail keep
+  list. `model.compress_threshold` is a read-only alias — `profile validate` reports
+  `DEPRECATED_KEY`, `profile set` refuses it, and `scripts/migrate-config-v2.py`
+  (`--dry-run` / `--apply`, per-profile, text-level minimal diff, backup) moves the value;
+  conflicting old/new values are reported as `CONFLICT` and skipped instead of guessed.
+- **Derived facts are visible** — `profile get <key>` / `profile get --all` (human and
+  JSON) now show the resolved window source and the compression trigger point, and
+  `install.sh doctor` gained two lines (C9 window source, C10 compression trigger point).
+  `TokenBudget` no longer has a built-in window: constructing it without
+  `context_limit` is a `TypeError`.
+
 - **Approval cards are now three-section** — header state / body kept verbatim / footer
   approver + decision time. Deciding no longer rewrites the card body: the request body is
   split into `body_main` + a trailing status sentence when the card is sent, and only that

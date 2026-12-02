@@ -167,7 +167,12 @@ def test_get_json_has_every_contract_field(home, capsys):
         "env": None,
         "value": 500000,
     }
-    assert payload["shadowed"][0]["layer"] == "L0"
+    # 内置默认是「不声明窗口」（null）—— 它**是基值**，所以在链上留痕：
+    # ``shadowed`` 要能回答「L3 压掉了谁」，答「压掉了 L0 的 null」才是完整的。
+    # （覆盖层里的 null 不登记；只有 L0 的 null 登记，见 config_loader._record_layer）
+    assert payload["shadowed"] == [
+        {"layer": "L0", "path": "DEFAULT_CONFIG", "env": None, "value": None}
+    ]
 
 
 def test_get_env_override_is_l4_and_shadows_l3(home, capsys, monkeypatch):
@@ -211,12 +216,30 @@ def test_get_all_has_unknown_and_dead_section(home, capsys):
     out = capsys.readouterr().out
     assert "未知键 / 死键" in out
     tail = out.split("未知键 / 死键", 1)[1]
-    # schema 有、没人读 ⇒ 死键段（本卡阶段 context.compression.* 仍是死键）
-    assert "context.compression.enabled" in tail
+    # schema 有、没人读 ⇒ 死键段（压缩四键已接线，不再在这里）
+    assert "context.compression.enabled" not in tail
     assert "capabilities.toolsets" in tail
     assert "capabilities.disabled_tools" in tail
     # 配置里有、schema 没有 ⇒ 未知键段（`model.providers` 是历史块，零消费者）
     assert "model.providers.deepseek.base_url" in tail
+
+
+def test_get_all_has_derived_section(home, capsys):
+    """三个数都要能查：declared / effective / trigger（派生段）。"""
+    assert _get(home, all=True) == 0
+    out = capsys.readouterr().out
+    assert "派生事实" in out
+    assert "context.compression.effective_threshold" in out
+    assert "context.compression.threshold_tokens" in out
+
+
+def test_get_derived_key_single_lookup(home, capsys):
+    """派生键能单点查（不是只有 --all 才看得到）。"""
+    assert _get(home, "context.compression.threshold_tokens") == 0
+    out = capsys.readouterr().out
+    assert "threshold_tokens" in out
+    # 500000 窗口（<512000 ⇒ 生效阈值上调 0.75）：(500000 − 4096) × 0.75 = 371,928
+    assert "371,928" in out
 
 
 def test_get_only_alive_filters_dead_keys(home, capsys):

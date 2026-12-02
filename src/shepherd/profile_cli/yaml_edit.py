@@ -48,6 +48,17 @@ def parse_document(text: str) -> yaml.Node | None:
     Returns:
         顶层节点；空文件 / 只有注释 ⇒ ``None``（调用方按「追加新块」处理）。
     """
+    return _load_document(text, strict_nodes=True)
+
+
+def _load_document(text: str, *, strict_nodes: bool) -> yaml.Node | None:
+    """解析单文档 + 结构安全检查 · Parse one document with safety checks.
+
+    ``strict_nodes=False`` 只跳过「多行标量 / 多行 flow」那两条 —— 它们防的是
+    **区间替换**把节点边界改坏；``delete_path`` 做的是**整行删除**，不依赖节点边界，
+    且删除后仍要过回读校验（结构不符不落盘）。多行标量（如长 description）在真实
+    profile 里很常见，一律拒绝会让迁移无法完成。
+    """
     for token in yaml.scan(text, Loader=yaml.SafeLoader):
         if isinstance(token, (yaml.tokens.AnchorToken, yaml.tokens.AliasToken)):
             raise EditRefused(
@@ -63,7 +74,8 @@ def parse_document(text: str) -> yaml.Node | None:
     root = documents[0] if documents else None
     if root is None:
         return None
-    _check_nodes(root)
+    if strict_nodes:
+        _check_nodes(root)
     return root
 
 
@@ -175,6 +187,73 @@ def set_path(text: str, path: Sequence[str], value: Any) -> str:
 
 
 # ── 内部：定位与改写 · Locate + rewrite ─────────────────────────────────
+
+
+def delete_path(text: str, path: Sequence[str]) -> str:
+    """删除 ``path`` 这个叶子键（**整行**删除，其余字节逐字不变）。
+
+    只做能证明安全的事：目标必须是标量/单行列表，且删除后回读结构与
+    「旧文档 − 该键」逐值相等，否则拒绝。
+
+    Raises:
+        EditRefused: 键不存在 / 目标是对象 / 多行形态 / 回读不符。
+    """
+    segments = [str(segment).strip() for segment in path]
+    if not segments or any(not segment for segment in segments):
+        raise EditRefused("键路径为空")
+
+    root = _load_document(text, strict_nodes=False)
+    if not isinstance(root, yaml.MappingNode):
+        raise EditRefused(f"「{'.'.join(segments)}」不存在 ⇒ 无需删除")
+
+    node: yaml.Node = root
+    for depth, segment in enumerate(segments):
+        if not isinstance(node, yaml.MappingNode):
+            raise EditRefused(f"「{'.'.join(segments[:depth])}」不是对象 ⇒ 键不存在")
+        matches = _children(node, segment)
+        if len(matches) > 1:
+            raise EditRefused(
+                f"「{'.'.join(segments[: depth + 1])}」在同一层出现 {len(matches)} 次 ⇒ "
+                f"不知道删哪个；{_REFUSAL_HINT}"
+            )
+        if not matches:
+            raise EditRefused(f"「{'.'.join(segments)}」不存在 ⇒ 无需删除")
+        key_node, value_node = matches[0]
+        if depth == len(segments) - 1:
+            return _verified(text, _delete_node_line(text, key_node, value_node), _without(text, segments))
+        node = value_node
+
+    raise EditRefused("键路径为空")  # pragma: no cover - 循环必然在末段返回
+
+
+def _delete_node_line(text: str, key_node: yaml.ScalarNode, value_node: yaml.Node) -> str:
+    """删掉「键所在那一行」（键与值必须在同一行，且值不是块级结构）."""
+    if isinstance(value_node, yaml.MappingNode):
+        raise EditRefused("目标是对象 ⇒ 拒绝整段删除（会删掉一片配置）；请手工编辑")
+    if isinstance(value_node, yaml.SequenceNode) and not value_node.flow_style:
+        raise EditRefused("目标是多行列表 ⇒ 拒绝整段删除；请手工编辑")
+    if key_node.start_mark.line != value_node.end_mark.line:
+        raise EditRefused("键与值不在同一行 ⇒ 区间边界不可靠；请手工编辑")
+    lines = text.splitlines(keepends=True)
+    index = key_node.start_mark.line
+    if index >= len(lines):  # pragma: no cover - 标记越界兜底
+        raise EditRefused("键的行号越界 ⇒ 拒绝删除")
+    rest = "".join(lines[:index] + lines[index + 1 :])
+    return rest
+
+
+def _without(text: str, segments: Sequence[str]) -> dict:
+    """「旧文档 − 该键」的预期结构 · Expected document after deleting the key."""
+    data = yaml.safe_load(text) if text.strip() else {}
+    if not isinstance(data, dict):
+        raise EditRefused("profile.yaml 顶层不是对象 ⇒ 拒绝改写")
+    node: Any = data
+    for segment in segments[:-1]:
+        node = node.get(segment) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            raise EditRefused(f"「{segment}」不是对象 ⇒ 键不存在")
+    node.pop(segments[-1], None)
+    return data
 
 
 def _children(mapping: yaml.MappingNode, name: str):
@@ -320,4 +399,11 @@ def _verified(old_text: str, new_text: str, expected: dict) -> str:
     return new_text
 
 
-__all__ = ["INDENT", "EditRefused", "parse_document", "render_leaf", "set_path"]
+__all__ = [
+    "INDENT",
+    "EditRefused",
+    "delete_path",
+    "parse_document",
+    "render_leaf",
+    "set_path",
+]

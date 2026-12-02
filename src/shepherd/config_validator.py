@@ -8,10 +8,17 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from .config_loader import DEFAULT_MAX_TURNS
+from .context.window import (
+    COMPRESSION_TUNING_KEYS,
+    DEPRECATED_THRESHOLD_KEY,
+    WINDOW_MIN,
+    known_window,
+    resolve_context_window,
+)
 from .providers.endpoint_checks import CODE_AZURE_UNSUPPORTED, endpoint_warnings
 from .providers.model_catalog import CATALOG
 from .providers.provider_dialect import (
@@ -63,6 +70,7 @@ def validate_config(
     config: dict,
     registry=None,
     environ: Mapping[str, str] | None = None,
+    declared_keys: Iterable[str] | None = None,
 ) -> list[ValidationError]:
     """校验合并后的配置。
 
@@ -71,6 +79,9 @@ def validate_config(
         registry: 注册表实例（可选，用于检查 ID 唯一性等）
         environ: 端点判据读的环境（默认 ``os.environ``）—— 生效端点 = env > yaml，
             注入一份固定映射可让用例与调用者的 shell 环境解耦
+        declared_keys: **配置文件里真的写了的键**（``origin`` 里非 L0 的路径）。
+            只有拿到这份集合才能判「``enabled: false`` 与调参键并存」这类**意图冲突**；
+            缺省 ``None`` ⇒ 不知道 ⇒ 不判冲突（也就不用猜）。
 
     返回:
         list[ValidationError]: 空列表 = 通过
@@ -88,6 +99,9 @@ def validate_config(
 
     # 条件必填
     errors.extend(_check_conditional(config))
+
+    # 模型窗口 / 压缩语义（D8·D9 + 别名降级）· Window & compression semantics.
+    errors.extend(_check_window_and_compression(config, declared_keys))
 
     # 模型端点（生效端点：格式 + 明文过网 / 缺版本段 / Azure 形态）· Model endpoint.
     errors.extend(_check_model_endpoint(config, environ))
@@ -444,6 +458,118 @@ def _check_conditional(config: dict) -> list[ValidationError]:
     return errors
 
 
+# ── 模型窗口 / 压缩语义 · Window & compression semantics ──────
+
+
+def _check_window_and_compression(
+    config: dict,
+    declared_keys: Iterable[str] | None = None,
+) -> list[ValidationError]:
+    """窗口与压缩的语义校验（设计 §2.3 · 决策 D8/D9）.
+
+    三类判据：
+
+    1. **旧键降级** —— ``model.compress_threshold`` 是只读别名（读兼容），
+       `validate` 报 ``DEPRECATED_KEY``（warning）并给出替换命令；不阻断。
+    2. **窗口** —— 低于 ``WINDOW_MIN`` ⇒ error；高于**已知**窗口 ⇒
+       ``CONTEXT_EXCEEDS_WINDOW`` error（请求必被拒或静默截断：晚失败比早失败贵）；
+       模型窗口**未知且未声明** ⇒ 一条 warning（``context_length_verified: true``
+       时降为 info 并注明「人工声明」—— 压得掉告警，但要留痕）。
+    3. **压缩意图冲突** —— ``enabled: false`` 与 ``threshold`` / ``target_ratio`` /
+       ``protect_last_n`` **并存**（只算配置文件里真的写了的键）⇒ ``COMPRESSION_CONFLICT``：
+       运行时保守地**保持压缩开**（改了不生效比改了生效安全），等人拍。
+    """
+    errors: list[ValidationError] = []
+    model = config.get("model", {}) or {}
+    declared = set(declared_keys) if declared_keys is not None else set()
+
+    # ① 旧键降级
+    legacy = model.get("compress_threshold")
+    if legacy is not None:
+        errors.append(ValidationError(
+            path=DEPRECATED_THRESHOLD_KEY,
+            code="DEPRECATED_KEY",
+            message=(
+                f"已弃用（当前值 {legacy}）：读兼容仍然生效，但新真源是 "
+                f"context.compression.threshold。替换："
+                f"shepherd profile set <profile> context.compression.threshold {legacy}"
+                f"，然后从 profile.yaml 删掉本键"
+            ),
+            severity="warning",
+        ))
+
+    # ② 窗口
+    verified = model.get("context_length_verified") is True
+    declared_length = model.get("context_length")
+    if declared_length is not None:
+        if not isinstance(declared_length, int) or isinstance(declared_length, bool):
+            errors.append(ValidationError(
+                path="model.context_length",
+                code="TYPE_INVALID",
+                message=f"必须是整数（或 null = 未声明），当前值: {declared_length!r}",
+                severity="error",
+            ))
+        elif declared_length < WINDOW_MIN:
+            errors.append(ValidationError(
+                path="model.context_length",
+                code="CONTEXT_BELOW_MINIMUM",
+                message=(
+                    f"上下文窗口 {declared_length:,} 低于最小可用窗口 {WINDOW_MIN:,}"
+                    "（低于它压缩与预算都没有余量，配了也用不了）"
+                ),
+                severity="error",
+            ))
+        else:
+            known = known_window(str(model.get("default") or ""))
+            if known is not None and declared_length > known[0]:
+                errors.append(ValidationError(
+                    path="model.context_length",
+                    code="CONTEXT_EXCEEDS_WINDOW",
+                    message=(
+                        f"声明的窗口 {declared_length:,} 高于已知窗口 {known[0]:,}"
+                        f"（来源 {known[1]}）—— 超出部分请求会被拒或静默截断，"
+                        "晚失败比早失败贵；确实如此请改名单/核验标记"
+                    ),
+                    severity="error",
+                ))
+    elif known_window(str(model.get("default") or "")) is None:
+        resolved = resolve_context_window(config, warn=lambda _msg: None)
+        errors.append(ValidationError(
+            path="model.context_length",
+            code="CONTEXT_WINDOW_UNKNOWN",
+            message=(
+                f"{resolved.describe()} —— 模型窗口未知且未显式声明，按兜底 "
+                f"{resolved.context_length:,} 计；声明它并置 "
+                "model.context_length_verified: true 可压掉此提示（人工声明留痕）"
+                if not verified
+                else (
+                    f"人工声明的窗口未写在配置里（verified=true 但未声明 "
+                    f"context_length）—— 生效值仍按兜底 {resolved.context_length:,}"
+                )
+            ),
+            severity="info" if verified else "warning",
+        ))
+
+    # ③ 压缩意图冲突（只有拿到「写了哪些键」才判 —— 不猜）
+    compression = (config.get("context") or {}).get("compression") or {}
+    if declared and compression.get("enabled") is False:
+        tuning = [key for key in COMPRESSION_TUNING_KEYS if key in declared]
+        if tuning:
+            errors.append(ValidationError(
+                path="context.compression.enabled",
+                code="COMPRESSION_CONFLICT",
+                message=(
+                    "enabled: false 与调参键并存（"
+                    + ", ".join(tuning)
+                    + "）：运行时**保守地保持压缩开**（否则关掉压缩会静默放大溢出风险），"
+                    "请二选一 —— 要关就删掉调参键，要调就把 enabled 改成 true"
+                ),
+                severity="warning",
+            ))
+
+    return errors
+
+
 # ── 安全警告 ──
 
 def _check_security_warnings(config: dict) -> list[ValidationError]:
@@ -510,17 +636,20 @@ def format_errors(errors: list[ValidationError]) -> str:
 
     err_count = sum(1 for e in errors if e.severity == "error")
     warn_count = sum(1 for e in errors if e.severity == "warning")
+    info_count = sum(1 for e in errors if e.severity == "info")
 
+    suffix = f", {info_count} info" if info_count else ""
     if err_count == 0:
-        lines = [f"⚠ 配置校验通过但有 {warn_count} 个警告", ""]
+        lines = [f"⚠ 配置校验通过但有 {warn_count} 个警告{suffix}", ""]
     else:
-        lines = [f"✗ 配置校验失败 ({err_count} errors, {warn_count} warnings)", ""]
+        lines = [f"✗ 配置校验失败 ({err_count} errors, {warn_count} warnings{suffix})", ""]
 
-    # 先输出 error，再 warning
-    sorted_errors = sorted(errors, key=lambda e: (0 if e.severity == "error" else 1))
+    # 先输出 error，再 warning，最后 info
+    order = {"error": 0, "warning": 1}
+    sorted_errors = sorted(errors, key=lambda e: order.get(e.severity, 2))
 
     for err in sorted_errors:
-        tag = "ERROR" if err.severity == "error" else "WARNING"
+        tag = {"error": "ERROR", "warning": "WARNING"}.get(err.severity, "INFO")
         lines.append(f"[{tag}] {err.path}: {err.code}")
         lines.append(f"  {err.message}")
         lines.append("")

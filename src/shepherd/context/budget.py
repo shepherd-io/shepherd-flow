@@ -1,9 +1,20 @@
-"""Token 预算管理 — 128K 分配方案 + 压缩/裁剪决策。"""
+"""Token 预算管理 — 压缩触发点 / 裁剪顺序 / 快照。
+
+🔴 「触发点」的算子在 :mod:`shepherd.context.window`（唯一实现）：
+``(窗口 − 输出预算) × 生效阈值``，带 ``64_000`` 下限与 ``85%`` 封顶。
+本模块只**使用**它 —— 以前这里用 ``int(threshold * context_limit)``，漏扣了输出预算，
+在「声明了大输出预算」的实例上会算早，而且 128K 这个数字被写进了类型默认值
+（换模型就变成沉默的错，设计 §2.3）。
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
+
+from .window import effective_threshold, trigger_tokens
+
+#: 未显式给输出预算时的历史默认值 · Legacy default output budget.
+DEFAULT_OUTPUT_BUDGET = 4096
 
 
 # ── budget snapshot ──────────────────────────
@@ -13,7 +24,7 @@ class BudgetSnapshot:
     """Token 预算快照——对应 token_budget 表一行。"""
 
     session_id: str
-    total_budget: int = 128000
+    total_budget: int
     system_tokens: int = 0
     tool_defs_tokens: int = 0
     dialogue_tokens: int = 0
@@ -35,30 +46,58 @@ class TokenBudget:
 
     Usage::
 
-        budget = TokenBudget(context_limit=128000)
+        policy = compression_policy(merged_config)
+        budget = TokenBudget(
+            context_limit=policy.context_length,
+            threshold_tokens=policy.threshold_tokens,
+            compression_enabled=policy.enabled,
+        )
         if budget.should_compress(current_usage):
             do_compress()
-        if not budget.can_add_skill(current_usage, skill_tokens):
-            skip_skill()
+
+    🔴 ``context_limit`` **必填**：窗口是模型的属性，框架不再替调用方编一个数
+    （旧的「128K」默认值已删除，见 CHANGELOG）。
     """
 
     def __init__(
         self,
-        context_limit: int = 128000,
+        context_limit: int,
         threshold: float = 0.50,
         system_reserve: int = 16000,
+        *,
+        max_tokens: int = DEFAULT_OUTPUT_BUDGET,
+        threshold_tokens: int | None = None,
+        compression_enabled: bool = True,
     ):
-        """*threshold* — 动态区使用率触发压缩的阈值（默认 50%）。"""
-        self.context_limit = context_limit
+        """*threshold* — **声明**阈值；生效阈值与触发点由 :mod:`.window` 推导。
+
+        *threshold_tokens* 已给出时直接使用（调用方来自压缩策略，避免二次推导）。
+        """
+        if context_limit is None or context_limit <= 0:
+            raise ValueError("TokenBudget 需要显式的 context_limit（窗口是模型属性）")
+        self.context_limit = int(context_limit)
         self.threshold = threshold
         self.system_reserve = system_reserve
-        self.dynamic_budget = context_limit - system_reserve
+        self.compression_enabled = bool(compression_enabled)
+        self.max_tokens = int(max_tokens)
+        self.effective_threshold = effective_threshold(threshold, self.context_limit)
+        self.threshold_tokens = (
+            int(threshold_tokens)
+            if threshold_tokens is not None
+            else trigger_tokens(self.context_limit, self.max_tokens, self.effective_threshold)
+        )
+        self.dynamic_budget = self.context_limit - system_reserve
 
     # ── 判定 ─────────────────────────────────────
 
     def should_compress(self, current_usage: int) -> bool:
-        """当前总用量超过 ``threshold * context_limit`` 时触发压缩。"""
-        return current_usage > int(self.threshold * self.context_limit)
+        """当前总用量超过**触发点**（已扣输出预算）时触发压缩。
+
+        ``compression_enabled=False`` ⇒ **任何用量都不压缩**（不是「换个阈值」）。
+        """
+        if not self.compression_enabled:
+            return False
+        return current_usage > self.threshold_tokens
 
     def can_add_skill(self, current_usage: int, skill_tokens: int) -> bool:
         """加载技能后是否仍在 85% 预算内。"""

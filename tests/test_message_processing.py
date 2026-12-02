@@ -111,26 +111,33 @@ class TestTokenBudget:
         assert TokenBudget.estimate_tokens("hello world") == 2
 
     def test_should_compress_below_threshold(self):
-        budget = TokenBudget(context_limit=128000, threshold=0.50)
-        # 50% of 128000 = 64000, usage of 50000 < 64000
-        assert budget.should_compress(50000) is False
+        budget = TokenBudget(context_limit=262144, threshold=0.50)
+        # 小窗口（<512000）生效阈值 raise-only 上调到 0.75：
+        # 触发点 = (262144 − 4096) × 0.75 = 193536（**不是** 131072）
+        assert budget.effective_threshold == 0.75
+        assert budget.threshold_tokens == 193536
+        assert budget.should_compress(193536) is False
 
     def test_should_compress_above_threshold(self):
-        budget = TokenBudget(context_limit=128000, threshold=0.50)
-        assert budget.should_compress(70000) is True
+        budget = TokenBudget(context_limit=262144, threshold=0.50)
+        assert budget.should_compress(193537) is True
+
+    def test_should_compress_disabled_never_fires(self):
+        budget = TokenBudget(context_limit=262144, threshold=0.50, compression_enabled=False)
+        assert budget.should_compress(262144 * 10) is False
 
     def test_can_add_skill_with_room(self):
-        budget = TokenBudget(context_limit=128000)
-        # 85% of 128000 = 108800, 100000 + 5000 = 105000 < 108800
+        budget = TokenBudget(context_limit=262144)
+        # 85% of 262144 = 222822；100000 + 5000 = 105000 < 222822
         assert budget.can_add_skill(100000, 5000) is True
 
     def test_can_add_skill_no_room(self):
-        budget = TokenBudget(context_limit=128000)
-        # 100000 + 10000 = 110000 > 108800
-        assert budget.can_add_skill(100000, 10000) is False
+        budget = TokenBudget(context_limit=262144)
+        # 200000 + 30000 = 230000 > 222822
+        assert budget.can_add_skill(200000, 30000) is False
 
     def test_cutting_priority_order(self):
-        budget = TokenBudget()
+        budget = TokenBudget(context_limit=262144)
         priority = budget.cutting_priority()
         assert priority[0] == "skill_documents"    # 最先裁剪
         assert priority[-1] == "recent_dialogue"    # 最后裁剪
@@ -211,13 +218,14 @@ class TestContextBuilder:
 
     @pytest.mark.asyncio
     async def test_build_has_budget_snapshot(self, backend):
-        builder = ContextBuilder(backend)
+        # 窗口是模型属性 ⇒ 测试显式声明，不依赖兜底数字
+        builder = ContextBuilder(backend, context_limit=262_144)
         ctx = await builder.build(
             soul_md="soul",
             agent_profile="test",
         )
         assert ctx.budget is not None
-        assert ctx.budget.total_budget == 128000
+        assert ctx.budget.total_budget == 262_144
 
     @pytest.mark.asyncio
     async def test_build_with_memories(self, backend):

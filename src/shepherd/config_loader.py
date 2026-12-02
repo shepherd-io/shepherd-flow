@@ -70,7 +70,15 @@ DEFAULT_CONFIG: dict = {
     # profile 如需覆盖，在 profile.yaml 中显式设置 model.base_url
     "model": {
         "provider": "deepseek",
-        "context_length": 131072,
+        # ── 上下文窗口 · Context window ──
+        # 🔴 窗口是**模型属性**，不是全局默认值：历史上这里是 131072，等于用一只
+        #    智能体的窗口套所有智能体 —— 换模型就错，而且错得没有声音。
+        #    ``None`` = 未声明 ⇒ 交给解析器（context/window.py）：
+        #    显式声明 → 名单 model_catalog → 族表（最长前缀）→ 256_000 + 一次性告警。
+        #    设计：docs/design/configuration.md §2.3
+        "context_length": None,
+        # 窗口是否已被人工核验（true ⇒ 压掉「未知模型 / 超出已知窗口」的提示，但留痕）。
+        # 缺省不写（optional）：只有人显式声明过窗口时才值得勾这一笔。
         # 推理强度 · Reasoning effort（provider 支持时生效）
         "reasoning_effort": "medium",
         # ── 输出预算（单次调用的 max_tokens）· Output budget per call ──
@@ -149,12 +157,18 @@ DEFAULT_CONFIG: dict = {
         "cron_enabled": True,
     },
     # ── 上下文默认值 ──
+    # 压缩四键是**唯一真源**（消费方：gateway/run_feishu.py、plugins/platforms/web/runner.py
+    # 导入期读 ⇒ reload: startup）。设计：docs/design/configuration.md §2.3
     "context": {
         "compression": {
-            "enabled": False,
+            # 关 ⇒ **完全不压缩**（不是「换个阈值」）：上下文溢出风险由部署侧承担。
+            # 默认开 = 与接线前行为一致（历史上压缩恒开）。
+            "enabled": True,
+            # 声明阈值；窗口 < 512_000 时生效阈值 raise-only 上调到 0.75。
             "threshold": 0.50,
+            # 压缩后保留的近期尾部比例 / 至少保留的近期消息条数
             "target_ratio": 0.20,
-            "protect_last_n": 5,
+            "protect_last_n": 20,
         },
         "prompt_caching": {
             "enabled": True,
@@ -525,9 +539,11 @@ def _load_defaults_file(base: str) -> dict:
 #
 # ``origins[dotted] = [(layer, label, value), ...]``，**低层在前**（后写的赢）。
 # 只为「叶子」记录：dict 继续下钻，list 视为叶子（合并语义 = 整块替换）。
-# 值为 None 的声明**不记录** —— ``_deep_merge`` 里 null 不覆盖基值，把它记进来
-# 会让 ``origins[-1]``（生效来源）指向一个并未生效的值。
-
+# **覆盖层**里值为 None 的声明**不记录** —— ``_deep_merge`` 里 null 不覆盖基值，
+# 把它记进来会让 ``origins[-1]``（生效来源）指向一个并未生效的值。
+# 🔴 例外是 L0（代码内置基线）：那里的 ``null`` **本身就是基值**（例：
+#    ``model.context_length: None`` = 未声明窗口），必须登记 —— 否则 L4 覆盖它的
+#    时候 ``shadowed`` 会答不出「压掉了谁」，链上只剩 ``["L4"]``。
 Origin = tuple[str, str, Any]
 
 
@@ -546,12 +562,21 @@ def _record_layer(
     layer: str,
     label: str,
     data: dict,
+    *,
+    skip_none: bool = True,
 ) -> None:
-    """把一层配置的叶子登记进 ``origins``（``origins is None`` ⇒ 不做记录）."""
+    """把一层配置的叶子登记进 ``origins``（``origins is None`` ⇒ 不做记录）.
+
+    ``skip_none``：覆盖层（L1–L4）默认跳过 ``None``（合并时它不生效）；L0 传
+    ``False`` —— 基线层里的 ``null`` 是**真的值**（「未声明」），不记就无法回答
+    「上层压掉了谁」。
+    """
     if origins is None or not isinstance(data, dict):
         return
     for dotted, value in _iter_leaves(data):
-        if not dotted or value is None:
+        if not dotted:
+            continue
+        if value is None and skip_none:
             continue
         origins.setdefault(dotted, []).append((layer, label, value))
 
@@ -567,7 +592,8 @@ def _instance_layers(
     """
     # Layer 0: 代码内置默认（defaults.yaml 收敛后，不再硬依赖实例文件）
     merged = deepcopy(DEFAULT_CONFIG)
-    _record_layer(origins, "L0", "DEFAULT_CONFIG", DEFAULT_CONFIG)
+    # L0 的 null 是基值（「未声明」），必须登记 ⇒ skip_none=False
+    _record_layer(origins, "L0", "DEFAULT_CONFIG", DEFAULT_CONFIG, skip_none=False)
 
     # Layer 1: 可选 defaults.yaml（兼容旧实例；存在则覆盖内置默认）
     file_defaults = _load_defaults_file(base)

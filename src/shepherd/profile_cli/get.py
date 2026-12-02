@@ -26,7 +26,9 @@ from ..config_consumers import scan_consumers
 from ..config_loader import EnvOverrideError, load_profile_config_with_origin
 from ..config_schema import CONFIG_SCHEMA, is_exempt, schema_version
 from ..config_validator import format_errors, validate_config
+from ..context.window import declared_config_paths
 from . import filesystem as fs
+from .derived import derived_facts, derived_under, find_derived
 from .facts import (
     KeyFact,
     all_schema_keys,
@@ -101,7 +103,20 @@ def _emit_one(profile_id, key, merged, origins, scan, args) -> int:
     leaves = _subtree_keys(key, merged)
     if leaves:
         facts = [build_fact(leaf, merged, origins, scan) for leaf in leaves]
-        return _print_subtree(key, facts, args)
+        return _print_subtree(key, facts, merged, origins, args)
+
+    # 派生事实（不是配置里的键，但三个数都要能查 · §2.3）
+    derived = find_derived(merged, key, declared_config_paths(origins))
+    if derived is not None:
+        if args.json:
+            print(json.dumps(
+                {"key": derived.key, "value": derived.value, "derived": True,
+                 "note": derived.note, "schema_version": schema_version()},
+                ensure_ascii=False, indent=2,
+            ))
+        else:
+            print(derived.human_line())
+        return EXIT_OK
 
     # 都没命中 ⇒ 键不存在（给最近似的 3 个候选，别让人靠猜）
     suggestions = difflib.get_close_matches(key, all_schema_keys(), n=3, cutoff=0.6)
@@ -127,7 +142,8 @@ def _print_fact(fact: KeyFact, args) -> int:
     return EXIT_OK
 
 
-def _print_subtree(prefix: str, facts: list[KeyFact], args) -> int:
+def _print_subtree(prefix: str, facts: list[KeyFact], merged, origins, args) -> int:
+    derived = derived_under(merged, prefix, declared_config_paths(origins))
     if args.json:
         payload: dict[str, Any] = {
             "key": prefix,
@@ -142,6 +158,10 @@ def _print_subtree(prefix: str, facts: list[KeyFact], args) -> int:
             "dead": False,
             "refs": [],
             "leaves": [fact.to_json() for fact in facts],
+            "derived": [
+                {"key": fact.key, "value": fact.value, "derived": True, "note": fact.note}
+                for fact in derived
+            ],
             "schema_version": schema_version(),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -153,6 +173,10 @@ def _print_subtree(prefix: str, facts: list[KeyFact], args) -> int:
     )
     for fact in facts:
         print(fact.human_line())
+    if derived:
+        print("  ── 派生事实（运行时解析 · 不是配置里的键）")
+        for fact in derived:
+            print(f"  {fact.human_line()}")
     return EXIT_OK
 
 
@@ -193,6 +217,10 @@ def _emit_all(profile_id, merged, origins, scan, args) -> int:
             "profile": profile_id,
             "schema_version": schema_version(),
             "keys": [fact.to_json() for fact in facts],
+            "derived": [
+                {"key": fact.key, "value": fact.value, "derived": True, "note": fact.note}
+                for fact in derived_facts(merged, declared_config_paths(origins))
+            ],
             "unknown": [
                 build_fact(path, merged, origins, scan).to_json() for path in unknown
             ],
@@ -218,6 +246,11 @@ def _emit_all(profile_id, merged, origins, scan, args) -> int:
     if args.only_alive:
         # 脚本形态：只有活键，一段多余的「未知 / 死键」都不要
         return EXIT_OK
+
+    print()
+    print("派生事实（运行时解析 · 不是配置里的键）")
+    for fact in derived_facts(merged, declared_config_paths(origins)):
+        print(f"  {fact.human_line()}")
 
     print()
     print("未知键 / 死键")

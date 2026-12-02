@@ -27,8 +27,9 @@ from dataclasses import dataclass, field
 
 import yaml
 
-from ..config_loader import EnvOverrideError, load_profile_config
+from ..config_loader import EnvOverrideError, load_profile_config_with_origin
 from ..config_validator import ValidationError, validate_config
+from ..context.window import declared_config_paths
 from . import filesystem as fs
 from .registry_sync import read_registry_records
 
@@ -83,7 +84,7 @@ def validate_profile(profile_id: str, base_dir: str | None = None) -> ProfileRes
     """
     result = ProfileResult(id=profile_id)
     try:
-        config = load_profile_config(profile_id, base_dir)
+        config, origins = load_profile_config_with_origin(profile_id, base_dir)
     except FileNotFoundError as exc:
         result.load_error, result.load_detail = "FILE_MISSING", str(exc)
         return result
@@ -99,7 +100,7 @@ def validate_profile(profile_id: str, base_dir: str | None = None) -> ProfileRes
         result.load_detail = f"{type(exc).__name__}: {exc}"
         return result
 
-    result.issues = validate_config(config)
+    result.issues = validate_config(config, declared_keys=declared_config_paths(origins))
     return result
 
 
@@ -164,9 +165,10 @@ def result_lines(result: ProfileResult, strict: bool) -> list[str]:
         head = f"  {MARK_OK} {result.id} 配置校验通过"
 
     lines = [head]
-    ordered = sorted(result.issues, key=lambda item: 0 if item.severity == "error" else 1)
+    order = {"error": 0, "warning": 1}
+    ordered = sorted(result.issues, key=lambda item: order.get(item.severity, 2))
     for issue in ordered:
-        tag = "ERROR" if issue.severity == "error" else "WARNING"
+        tag = {"error": "ERROR", "warning": "WARNING"}.get(issue.severity, "INFO")
         line = f"      [{tag}] {issue.path}: {issue.code}"
         detail = _first_line(issue.message)
         if detail:

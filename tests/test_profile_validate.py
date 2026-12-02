@@ -36,6 +36,8 @@ model:
   default: test-model
   provider: deepseek
   api_key_env: SHEPHERD_API_KEY
+  # 夹具声明窗口：窗口是模型属性，`test-model` 不在名单里 ⇒ 声明后不该再告警
+  context_length: 262144
 """
 
 #: 只有 warning（``runtime.max_turns`` 高于内置默认 ⇒ RESOURCE_WARNING），没有 error
@@ -46,6 +48,8 @@ model:
   default: test-model
   provider: deepseek
   api_key_env: SHEPHERD_API_KEY
+  # 夹具声明窗口：窗口是模型属性，`test-model` 不在名单里 ⇒ 声明后不该再告警
+  context_length: 262144
 runtime:
   max_turns: 100
 """
@@ -57,6 +61,7 @@ profile:
 model:
   default: test-model
   provider: no-such-provider
+  context_length: 262144
 """
 
 #: YAML 本身坏了

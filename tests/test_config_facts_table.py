@@ -4,8 +4,8 @@
 
 1. **重新生成必须零 diff** —— 表与代码不同步就是红的（这里用「渲染结果 == 磁盘文件」等价）。
 2. **schema 全量在表内** —— 一个键都不能漏（漏掉 = 事实模型有了盲区）。
-3. **死键段真实** —— 本版本确实没人读的键必须在死键段（``context.compression.*`` /
-   ``capabilities.toolsets`` / ``capabilities.disabled_tools``）。
+3. **死键段真实** —— 本版本确实没人读的键必须在死键段（``capabilities.toolsets`` /
+   ``runtime.streaming``），已接线的压缩四键必须**不在**其中。
 """
 
 from __future__ import annotations
@@ -52,14 +52,25 @@ def test_dead_section_lists_known_dead_keys(generator):
     assert "## 死键（无消费者，改了不生效）" in text
     dead_section = text.split("## 死键（无消费者，改了不生效）", 1)[1].split("## 进程矩阵", 1)[0]
     for key in (
+        "capabilities.toolsets",
+        "capabilities.disabled_tools",
+        "runtime.streaming",
+        "security.tool_safety_level",
+    ):
+        assert f"`{key}`" in dead_section, key
+
+
+def test_compression_keys_left_the_dead_section(generator):
+    """压缩四键已接线 ⇒ 它们必须**离开**死键段（事实表不能说谎）。"""
+    text = generator.render()
+    dead_section = text.split("## 死键（无消费者，改了不生效）", 1)[1].split("## 进程矩阵", 1)[0]
+    for key in (
         "context.compression.enabled",
         "context.compression.threshold",
         "context.compression.target_ratio",
         "context.compression.protect_last_n",
-        "capabilities.toolsets",
-        "capabilities.disabled_tools",
     ):
-        assert f"`{key}`" in dead_section, key
+        assert f"`{key}`" not in dead_section, key
 
 
 def test_consumers_are_files_with_lines(generator):

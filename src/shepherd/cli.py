@@ -20,6 +20,7 @@ import yaml
 
 from .profile_cli import handle_command as profile_handle, register_subparser as profile_register
 from .context.builder import ContextBuilder, AgentContext
+from .context.window import compression_policy, declared_config_paths, resolve_context_window
 from .memory_backend import ImprintBackend
 from .core.loop import agent_loop
 from .feishu import FeishuError, send_message
@@ -44,10 +45,21 @@ async def _build_context(
     """
     try:
         backend = ImprintBackend(db_path=get_memory_db_path())
+        # 窗口与压缩策略走唯一算子（不在这里写死任何窗口数字）。
+        # 带 origin 载入：intent 冲突（enabled:false + 调参键）要看「人写了哪些键」。
+        from .config_loader import load_profile_config_with_origin
+
+        config, origins = load_profile_config_with_origin(
+            profile or "default", "~/.shepherd"
+        )
+        window = resolve_context_window(config)
         builder = ContextBuilder(
             backend=backend,
             db_path=get_memory_db_path(),
             skills_dir=skills_dir,
+            compression=compression_policy(
+                config, window=window, declared_paths=declared_config_paths(origins)
+            ),
         )
         ctx = await builder.build(
             soul_md=soul_md,

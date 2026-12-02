@@ -23,14 +23,15 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from .budget import TokenBudget, BudgetSnapshot
+from ..memory_backend import MemoryBackend
+from .budget import BudgetSnapshot, TokenBudget
+from .compressor import _is_tool_result_msg
+from .group_aware import GroupAwareInjector
 from .injector import MemoryInjector
 from .skill_index import SkillIndexBuilder
-from .group_aware import GroupAwareInjector
-from .compressor import _is_tool_result_msg
-from ..memory_backend import MemoryBackend
+from .window import CompressionPolicy, compression_policy
 
 if TYPE_CHECKING:
     from ..gateway.tool_use_enforcer import ToolUseEnforcer
@@ -184,8 +185,9 @@ class ContextBuilder:
         llm_callable: Optional[Callable] = None,
         skills_dir: str = "",
         builtin_dirs: list[str] | None = None,
-        context_limit: int = 128000,
-        compress_threshold: float = 0.50,
+        context_limit: int | None = None,
+        compress_threshold: float | None = None,
+        compression: "CompressionPolicy | None" = None,
         tool_use_enforcer: Optional["ToolUseEnforcer"] = None,
     ):
         import os
@@ -199,9 +201,24 @@ class ContextBuilder:
         # ── 框架层反幻觉注入器 · Framework-level anti-hallucination injector ──
         self._tool_use_enforcer = tool_use_enforcer
 
+        # ── 压缩策略 · Compression policy ──
+        # 🔴 窗口/阈值/触发点/保留条数的唯一算子在 ``context/window.py``；
+        #    调用方（网关、网页端、CLI）把自己的合并配置交给它，这里只负责使用。
+        #    未给策略时按「无配置」解析（窗口走兜底 **并告警**，不静默编一个数）。
+        if compression is None:
+            seed: dict = {"context": {"compression": {}}}
+            if context_limit is not None:
+                seed["model"] = {"context_length": context_limit}
+            if compress_threshold is not None:
+                seed["context"]["compression"]["threshold"] = compress_threshold
+            compression = compression_policy(seed)
+        self.compression = compression
         self.budget = TokenBudget(
-            context_limit=context_limit,
-            threshold=compress_threshold,
+            context_limit=compression.context_length,
+            threshold=compression.threshold,
+            max_tokens=compression.max_tokens,
+            threshold_tokens=compression.threshold_tokens,
+            compression_enabled=compression.enabled,
         )
         self.injector = MemoryInjector(backend)
         self.group_injector = GroupAwareInjector(backend)
@@ -212,11 +229,15 @@ class ContextBuilder:
         # ── Flow Enforcer instructions (set by Gateway before each build) ──
         self._flow_instructions_text: str = ""
 
-        # ContextCompressor 需要 llm_callable
+        # ContextCompressor 需要 llm_callable；保留条数与尾部比例来自压缩策略
         self._compressor = None
         if llm_callable:
             from .compressor import ContextCompressor
-            self._compressor = ContextCompressor(llm_callable)
+            self._compressor = ContextCompressor(
+                llm_callable,
+                protected_recent_turns=compression.protect_last_n,
+                target_ratio=compression.target_ratio,
+            )
 
     def set_perceived_signals(self, text: str) -> None:
         """Set shared perception signals to inject into next context build.
@@ -247,8 +268,8 @@ class ContextBuilder:
         import logging
         logger = logging.getLogger("shepherd.context.inject")
         
-        from ..memory.shared import SharedMemoryManager
         from ..memory.cursor import UnreadCursor
+        from ..memory.shared import SharedMemoryManager
 
         mgr = SharedMemoryManager(self.db_path)
         cursor_mgr = UnreadCursor(self.db_path)
@@ -291,7 +312,9 @@ class ContextBuilder:
         
         Returns list of SharedMemory-like objects, deduplicated against seen_objects.
         """
-        import os, sqlite3, logging
+        import logging
+        import os
+        import sqlite3
         from collections import namedtuple
 
         logger = logging.getLogger("shepherd.context.legacy")
@@ -575,7 +598,12 @@ class ContextBuilder:
                         f"## 历史摘要\n{compress_result.summary}",
                     )
                     # ② 从 ctx.messages 删除中间轮次，保留头尾原文（中间已由摘要取代）
-                    ctx.messages = _keep_head_tail_turns(ctx.messages, head=3, tail=5)
+                    #    尾部保留条数来自压缩策略（protect_last_n），不再写死 5
+                    ctx.messages = _keep_head_tail_turns(
+                        ctx.messages,
+                        head=3,
+                        tail=max(1, self.compression.protect_last_n),
+                    )
                     # ③ 记录压缩结果（P1 context-check 用：checker 会写入 compression_batches）
                     ctx.compression = compress_result
             except Exception:
@@ -596,7 +624,9 @@ class ContextBuilder:
         budget = self.budget.context_limit
         pct = (tokens / budget * 100) if budget > 0 else 0
         print(
-            f"[context] 📐 上下文: {tokens:,} tokens ({pct:.1f}% 预算)",
+            f"[context] 📐 上下文: {tokens:,} tokens ({pct:.1f}% 预算)"
+            f" · 压缩触发 {self.compression.threshold_tokens:,}"
+            f"{'' if self.compression.enabled else ' · 压缩已关'}",
             file=sys.stderr, flush=True,
         )
 

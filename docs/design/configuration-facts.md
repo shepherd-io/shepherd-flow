@@ -6,8 +6,8 @@
 
 ## 摘要
 
-- 扫描文件: 273（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 97（有消费者 81 / 死键 16）
+- 扫描文件: 274（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 登记键: 98（有消费者 86 / 死键 12）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -24,18 +24,18 @@
 | `capabilities.preload_skills` | list | [] | src/shepherd/skills/skill_index.py:69 | live | human | skills/skill_index.py 每次扫描直接读 profile.yaml（现读） |
 | `capabilities.skills_dirs` | list | ["skills/"] | **—（无消费者）** | startup | human | 扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取 |
 | `capabilities.toolsets` | list | ["file", "terminal", "web", "messaging"] | **—（无消费者）** | never | human | DEFAULT_CONFIG 注释明示「toolsets / disabled_tools 至今没有消费者」 |
-| `context.compression.enabled` | bool | false | **—（无消费者）** | never | agent | 设计 D1 明示「enabled 现在零消费者」（接线在后续卡） |
-| `context.compression.protect_last_n` | int | 5 | **—（无消费者）** | never | agent | 设计 D1：protect_last_n 未接线（本仓 grep 零命中） |
-| `context.compression.target_ratio` | float | 0.2 | **—（无消费者）** | never | agent | 设计 D1：target_ratio 未接到 ContextCompressor（仅构造参数默认值） |
-| `context.compression.threshold` | float | 0.5 | **—（无消费者）** | startup | agent | 设计 D1 未接线：run_feishu 读的是**旧键** model.compress_threshold；本键尚无消费者（扫描零命中） |
+| `context.compression.enabled` | bool | true | src/shepherd/config_validator.py:555, src/shepherd/context/window.py:400 | startup | agent | context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；false ⇒ 完全不压缩（不是换阈值）；与 threshold/target_ratio/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，运行时保守保持开 |
+| `context.compression.protect_last_n` | int | 20 | src/shepherd/context/window.py:403 | startup | agent | context/builder.py 构造期传给 ContextCompressor(protected_recent_turns) |
+| `context.compression.target_ratio` | float | 0.2 | src/shepherd/context/window.py:402 | startup | agent | context/builder.py 构造期传给 ContextCompressor(target_ratio) |
+| `context.compression.threshold` | float | 0.5 | src/shepherd/context/window.py:401 | startup | agent | 声明阈值；生效阈值见 context/window.py::effective_threshold（窗口 <512000 时 raise-only 上调到 0.75）；旧键 model.compress_threshold 为只读别名 |
 | `context.prompt_caching.cache_ttl` | str | 5m | **—（无消费者）** | never | human | 同上：本仓 grep 零命中 |
 | `context.prompt_caching.enabled` | bool | true | **—（无消费者）** | never | human | context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:1700 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
-| `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:390, src/shepherd/config_validator.py:431 | startup | human | 启动期读（决定部署形态） |
-| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:432, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5452, src/shepherd/identity.py:343 | startup | human | 启动期读（平台装配） |
+| `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:404, src/shepherd/config_validator.py:445 | startup | human | 启动期读（决定部署形态） |
+| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:446, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5465, src/shepherd/identity.py:343 | startup | human | 启动期读（平台装配） |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:197 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
 | `flow.avatar.enabled` | bool | true | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py:870 经 load_feature_flag 每次读 |
-| `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6060 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
+| `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6073 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
 | `flow.avatar.handoff_enabled` | bool | true | src/shepherd/flow/avatar_handoff.py:122 | live | agent | flow/avatar_handoff.py:122 经 load_feature_flag 每次读 |
 | `flow.avatar.max_active_global` | int | 12 | （块级变量键动态读取，无精确行号） | live | agent | 同上；全局语义只在实例层生效（单本体不得改写） |
 | `flow.avatar.max_active_per_agent` | int | 3 | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py::load_limits 每次现读 loader（不缓存） |
@@ -66,7 +66,7 @@
 | `hooks.enabled` | bool | false | src/shepherd/core/hooks.py:537 | startup | human | core/hooks.py 启动期读（默认关 ⇒ 行为与接线前一致） |
 | `hooks.post_tool_call` | list | — | src/shepherd/core/hooks.py:542 | startup | human | 钩子 id 列表（管理员注册表内） |
 | `hooks.pre_tool_call` | list | — | src/shepherd/core/hooks.py:541 | startup | human | 钩子 id 列表（管理员注册表内） |
-| `language` | str | — | src/shepherd/gateway/core.py:2193 | startup | human | 缺省 zh |
+| `language` | str | — | src/shepherd/gateway/core.py:2199 | startup | human | 缺省 zh |
 | `memory.imprint.enabled` | bool | true | src/shepherd/gateway/imprint_async.py:118 | live | agent | gateway/imprint_async.py 每次经 load_feature_flag 读（上线保险开关） |
 | `memory.imprint.grace_seconds` | float | 0.25 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
 | `memory.imprint.max_candidates` | int | 3 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
@@ -75,14 +75,15 @@
 | `memory.imprint.model` | str | "" | （块级变量键动态读取，无精确行号） | startup | agent | gateway/run_feishu.py 模块导入期读成 _imprint_settings |
 | `memory.imprint.skill_candidates` | bool | true | src/shepherd/gateway/imprint_async.py:123 | live | agent | gateway/imprint_async.py::imprint_exit_b_enabled 每次经 load_feature_flag 读 |
 | `memory.imprint.timeout_seconds` | float | 60.0 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
-| `model.api_key_env` | str | — | src/shepherd/config_validator.py:479, src/shepherd/core/llm.py:225, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:120 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
-| `model.base_url` | str | — | src/shepherd/config_validator.py:274 | startup | human | 端点覆盖（缺省走 providers 注册表） |
-| `model.compress_threshold` | float | — | src/shepherd/gateway/run_feishu.py:1190, src/shepherd/plugins/platforms/web/runner.py:74 | startup | agent | deprecated：读兼容，validate 报 DEPRECATED_KEY（替换目标见 alias_of） |
-| `model.context_length` | int | 131072 | src/shepherd/gateway/run_feishu.py:1189, src/shepherd/gateway/run_feishu.py:4503, src/shepherd/plugins/platforms/web/runner.py:73 | startup | human | gateway/run_feishu.py、plugins/platforms/web/runner.py 模块导入期读进变量 |
-| `model.default` | str | — | src/shepherd/config_validator.py:223, src/shepherd/core/llm.py:224, src/shepherd/core/loop.py:993, src/shepherd/gateway/core.py:3460（另 4 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
-| `model.fallback` | list | [] | src/shepherd/providers/model_catalog.py:587 | startup | human | core/llm.py 构造期读（模型回退链） |
-| `model.max_tokens` | int | 4096 | src/shepherd/core/llm.py:261 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
-| `model.provider` | str | deepseek | src/shepherd/config_validator.py:268, src/shepherd/process/execution_body.py:368, src/shepherd/providers/model_catalog.py:586 | startup | human | core/llm.py 构造期解析 provider |
+| `model.api_key_env` | str | — | src/shepherd/config_validator.py:605, src/shepherd/core/llm.py:225, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:120 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
+| `model.base_url` | str | — | src/shepherd/config_validator.py:288 | startup | human | 端点覆盖（缺省走 providers 注册表） |
+| `model.compress_threshold` | float | — | src/shepherd/config_validator.py:487, src/shepherd/context/window.py:411 | startup | none | 只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set |
+| `model.context_length` | int\|null | null | src/shepherd/config_validator.py:503, src/shepherd/context/window.py:234 | startup | human | 内置默认 null（窗口是模型属性，不由框架编一个数）；消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析 |
+| `model.context_length_verified` | bool | — | src/shepherd/config_validator.py:502, src/shepherd/context/window.py:233 | startup | human | 人工核验标记；context/window.py::resolve_context_window 只认显式 true，为 true 时 validate 把窗口提示降为 info 并注明「人工声明」 |
+| `model.default` | str | — | src/shepherd/config_validator.py:237, src/shepherd/config_validator.py:523, src/shepherd/config_validator.py:535, src/shepherd/context/window.py:228（另 7 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
+| `model.fallback` | list | [] | src/shepherd/providers/model_catalog.py:696 | startup | human | core/llm.py 构造期读（模型回退链） |
+| `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:407, src/shepherd/core/llm.py:261 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
+| `model.provider` | str | deepseek | src/shepherd/config_validator.py:282, src/shepherd/context/window.py:230, src/shepherd/process/execution_body.py:368, src/shepherd/providers/model_catalog.py:695 | startup | human | core/llm.py 构造期解析 provider |
 | `model.reasoning_effort` | str | medium | **—（无消费者）** | never | human | 本仓 grep 零命中（推理强度尚未接线；等消费点扫描复核） |
 | `model.thinking_budget` | int\|null | null | src/shepherd/core/llm.py:263 | startup | human | core/llm.py 构造期读（null ⇒ 请求里不出现思考参数） |
 | `providers.deepseek.api_key_env` | str | SHEPHERD_API_KEY | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
@@ -92,16 +93,16 @@
 | `providers.doubao.base_url` | str | https://ark.cn-beijing.volces.com/api/v3 | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.doubao.type` | str | openai_chat | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `role` | str | — | src/shepherd/security/roles.py:137 | startup | human | security/roles.py::_declared_role_in 现读 profile.yaml 顶层（未知值不扩权） |
-| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:3842 | startup | agent | gateway/core.py 启动期读 |
-| `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3129 | startup | agent | gateway 启动期读（回执策略） |
-| `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3152 | startup | agent | gateway 启动期读 |
+| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:3848 | startup | agent | gateway/core.py 启动期读 |
+| `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3140 | startup | agent | gateway 启动期读（回执策略） |
+| `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3163 | startup | agent | gateway 启动期读 |
 | `runtime.clarify_timeout` | int | 300 | **—（无消费者）** | never | agent | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |
-| `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:309, src/shepherd/gateway/run_feishu.py:5110, src/shepherd/gateway/run_feishu.py:5829, src/shepherd/gateway/run_feishu.py:6182 | startup | agent | gateway 启动期读 |
+| `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:323, src/shepherd/gateway/run_feishu.py:5123, src/shepherd/gateway/run_feishu.py:5842, src/shepherd/gateway/run_feishu.py:6195 | startup | agent | gateway 启动期读 |
 | `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:352 | startup | agent | core/loop.py 每会话读 |
-| `runtime.max_turns` | int | 60 | src/shepherd/config_validator.py:298, src/shepherd/config_validator.py:466, src/shepherd/core/loop.py:330, src/shepherd/core/loop.py:331 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
+| `runtime.max_turns` | int | 60 | src/shepherd/config_validator.py:312, src/shepherd/config_validator.py:592, src/shepherd/core/loop.py:330, src/shepherd/core/loop.py:331 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
 | `runtime.streaming` | bool | true | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `runtime.temperature` | float\|null | null | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
-| `security.approval_mode` | str | smart | src/shepherd/config_validator.py:457 | startup | human | config_validator 启动/校验期读（off ⇒ 告警） |
+| `security.approval_mode` | str | smart | src/shepherd/config_validator.py:583 | startup | human | config_validator 启动/校验期读（off ⇒ 告警） |
 | `security.command_allowlist` | list | [] | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `security.dangerous_tools_require_approval` | bool | true | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `security.tool_safety_level` | str | standard | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
@@ -119,10 +120,6 @@
 | `capabilities.disabled_tools` | [] | never | 同上：历史形状声明，无运行时消费者（收窄请用 allowed_tools） |
 | `capabilities.skills_dirs` | ["skills/"] | startup | 扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取 |
 | `capabilities.toolsets` | ["file", "terminal", "web", "messaging"] | never | DEFAULT_CONFIG 注释明示「toolsets / disabled_tools 至今没有消费者」 |
-| `context.compression.enabled` | false | never | 设计 D1 明示「enabled 现在零消费者」（接线在后续卡） |
-| `context.compression.protect_last_n` | 5 | never | 设计 D1：protect_last_n 未接线（本仓 grep 零命中） |
-| `context.compression.target_ratio` | 0.2 | never | 设计 D1：target_ratio 未接到 ContextCompressor（仅构造参数默认值） |
-| `context.compression.threshold` | 0.5 | startup | 设计 D1 未接线：run_feishu 读的是**旧键** model.compress_threshold；本键尚无消费者（扫描零命中） |
 | `context.prompt_caching.cache_ttl` | 5m | never | 同上：本仓 grep 零命中 |
 | `context.prompt_caching.enabled` | true | never | context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `model.reasoning_effort` | medium | never | 本仓 grep 零命中（推理强度尚未接线；等消费点扫描复核） |

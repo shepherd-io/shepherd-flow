@@ -106,7 +106,8 @@ def test_load_defaults_with_file_overlays(tmp_path):
     _write_yaml(tmp_path, "defaults.yaml", {"runtime": {"max_turns": 7}})
     d = load_defaults(str(tmp_path))
     assert d["runtime"]["max_turns"] == 7
-    assert d["context"]["compression"]["enabled"] is False
+    # 压缩恒开的旧行为用 enabled: true 表达（不是 false —— false 现在是「真不压缩」）
+    assert d["context"]["compression"]["enabled"] is True
 
 
 # ── §十二 决策表：cron_enabled 默认开启（且关得掉） ──────────

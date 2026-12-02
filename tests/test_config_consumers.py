@@ -154,11 +154,23 @@ def test_real_repo_scan_is_grounded():
     assert scan.refs_for("model.context_length")
     # 真被读但**没有字面量**：经子树选择器（`_model_block`）
     assert scan.refs_for("model.fallback")
-    # 真没人读：死键的三个代表
+    # 真没人读：死键的代表（压缩四键已在「生效面」接线，不在此列）
     for key in (
         "capabilities.toolsets",
         "capabilities.disabled_tools",
-        "context.compression.enabled",
+        "runtime.streaming",
     ):
         assert scan.refs_for(key) == [], key
         assert not scan.is_dynamic(key), key
+
+
+def test_real_repo_scan_sees_wired_compression_keys():
+    """压缩四键接线后必须被扫描看见（否则事实表会把活键报成死键）。"""
+    scan = scan_consumers(package_root())
+    for key in (
+        "context.compression.enabled",
+        "context.compression.threshold",
+        "context.compression.target_ratio",
+        "context.compression.protect_last_n",
+    ):
+        assert scan.refs_for(key), key
