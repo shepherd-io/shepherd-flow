@@ -162,6 +162,15 @@ def _extract_function(name: str, extra_ns: dict | None = None):
     assert node is not None, f"{name} 不在 run_feishu.py"
     module = ast.Module(body=[node], type_ignores=[])
     ns = {"print": lambda *a, **k: None, **(extra_ns or {})}
+    # 依赖注入：Flow 摘要 helper 与目标函数同文件，AST 抽取不会自动带上。
+    helper = next(
+        (n for n in TREE.body
+         if isinstance(n, ast.FunctionDef) and n.name == "_flow_summary_for_hook"),
+        None,
+    )
+    if helper is not None and name != "_flow_summary_for_hook":
+        exec(compile(ast.Module(body=[helper], type_ignores=[]),
+                     "<rf:_flow_summary_for_hook>", "exec"), ns)
     exec(compile(module, f"<rf:{name}>", "exec"), ns)
     return ns[name]
 

@@ -281,8 +281,13 @@ async def create_handler(
             result["flow"] = flow
             result["phases_created"] = len(created_phases)
             result["phases"] = created_phases
-
-        # ── §① 创建后**立即**绑定（「创建时即绑定上下文」）· Bind right after creation ──
+            # 一次调用已经创建了 Story + Flow 阶段 ⇒ 不能再提示「去建 phase」，
+            # 否则模型会重复建一套阶段（用户裁定：issue 与 flow 一起创建）。
+            result["hint"] = (
+                "Flow 已绑定、阶段已创建；直接按阶段执行，不要重复创建 phase。"
+            )
+        else:
+            result["hint"] = "Now create phases with entity='phase' and this story_id"
         if target_project is not None:
             try:
                 project_store.bind_story(
@@ -313,8 +318,6 @@ async def create_handler(
                     }
                 scope["bound"] = True
                 result["project_scope"] = scope
-
-        result["hint"] = "Now create phases with entity='phase' and this story_id"
 
         return json.dumps(result, ensure_ascii=False)
 

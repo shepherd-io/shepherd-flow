@@ -43,6 +43,15 @@ def _extract_function(name: str, extra_ns: dict | None = None):
         raise NameError(f"function {name} not found in {RUN_FEISHU}")
     mod = ast.Module(body=[fn], type_ignores=[])
     ns = {"print": print, **(extra_ns or {})}
+    # 依赖注入：Flow 摘要 helper 与目标函数同文件，AST 抽取不会自动带上。
+    helper = next(
+        (n for n in TREE.body
+         if isinstance(n, ast.FunctionDef) and n.name == "_flow_summary_for_hook"),
+        None,
+    )
+    if helper is not None and name != "_flow_summary_for_hook":
+        exec(compile(ast.Module(body=[helper], type_ignores=[]),
+                     "<rf:_flow_summary_for_hook>", "exec"), ns)
     exec(compile(mod, f"<rf:{name}>", "exec"), ns)
     return ns[name]
 
@@ -575,7 +584,7 @@ class TestFlowSelectionPrompt:
             _make_match("ops-flow", desc="运维"),
         ]
         prompt = fn(matches)
-        assert prompt.index("1. test-flow") < prompt.index("2. ops-flow")
+        assert prompt.index("1. `test-flow`") < prompt.index("2. `ops-flow`")
 
 
 # ── _build_flow_selection_prompt 增强 · 容器保险选择 prompt（v2）──────────
@@ -594,8 +603,9 @@ class TestFlowSelectionPromptInsurance:
         prompt = fn(matches, story_id="story-BARE", story_auto_created=True)
         assert "story-BARE" in prompt
         assert "已自动建好" in prompt
-        assert "story(action='create', entity=\"story\"" in prompt
-        assert "story(action='bind', story_id='<新 story_id>')" in prompt
+        assert "issue(action='create'" in prompt
+        assert "一次创建" in prompt
+        assert "issue(action='bind', story_id='<新 story_id>')" in prompt
 
     def test_existing_story_not_claimed_auto(self):
         """已有容器（非本轮新建）→ 不谎称自动建好，仅提示容器 id + 绑定方式。"""

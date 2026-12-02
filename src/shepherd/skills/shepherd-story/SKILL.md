@@ -24,6 +24,9 @@ issue(action="create", entity="story", title="任务简述", flow="coding-flow")
 ```
 建完 Story 后系统自动创建 5 个 Phase，按 Phase 逐步推进。
 
+> **一次创建**：`create` 带 `flow` 时，需求单与该 Flow 的阶段在同一次调用里建好；
+> 不要先建裸 Story 再 `flow_bind`，也不要再手工补一套 Phase。
+
 ### 情况 2：类似之前的任务
 用户说的和之前某个 Story 相似 → **直接参考那个 Story 的 Flow 模板**创建新 Story：
 ```

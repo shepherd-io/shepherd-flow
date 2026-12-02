@@ -5,11 +5,8 @@
 （含归档焦点/多命中容器保险/业务线漏命中裸建）已全部改为 hook 提醒。
 """
 import ast
-import json
 import re
 from pathlib import Path
-
-import pytest
 
 from shepherd.gateway.flow_enforcer import Action, FlowEnforcer, FlowMatch, FlowRule
 
@@ -130,22 +127,59 @@ class TestResolveNoAutoCreate:
 
 
 class TestHookPrompt:
+    def _prompt(self, matches):
+        helper = _extract_function("_flow_summary_for_hook")
+        return _extract_function(
+            "_build_story_hook_prompt", {"_flow_summary_for_hook": helper}
+        )(matches)
+
     def test_prompt_says_not_created(self):
-        prompt = _extract_function("_build_story_hook_prompt")([
+        prompt = self._prompt([
             _match("ops-flow", matched_text="归档", desc="运维 — 清理"),
         ])
         assert "系统未创建需求" in prompt
         assert "不要因为关键词命中就直接创建需求" in prompt
-        assert "story(action='create'" in prompt
+        assert "issue(action='create'" in prompt
         assert "归档 / 删除 / 查看" in prompt
         assert "ops-flow" in prompt
 
     def test_prompt_lists_candidates(self):
-        prompt = _extract_function("_build_story_hook_prompt")([
+        prompt = self._prompt([
             _match("coding-flow", desc="编程 — 5 阶段"),
             _match("test-flow", desc="测试"),
         ])
         assert "coding-flow" in prompt and "test-flow" in prompt
+
+    def test_single_candidate_includes_flow_summary(self):
+        """唯一且强信号 → 明确匹配，并把 SKILL.md 的流程摘要交给模型。"""
+        desc = "5 阶段编程管线 · 对齐→规划→分解→TDD→交接。"
+        prompt = self._prompt([
+            _match("coding-flow", matched_text="实现", desc=desc),
+        ])
+        assert "明确匹配" in prompt
+        assert "流程摘要" in prompt
+        assert desc in prompt
+        assert "同时创建需求单与该 Flow 的实例/阶段" in prompt
+        assert "不要先建裸需求再 `flow_bind`" in prompt
+
+    def test_multi_candidate_asks_before_create(self):
+        """多候选 → 不能视为明确匹配，先与人类核对，不能先建单。"""
+        prompt = self._prompt([
+            _match("coding-flow", desc="编程 — 5 阶段"),
+            _match("ops-flow", desc="运维 — 清理"),
+        ])
+        assert "不能视为明确匹配" in prompt
+        assert "先不要创建任何需求" in prompt
+        assert "这次要按哪个 Flow" in prompt
+        assert "用户确认后再创建" in prompt
+
+    def test_weak_single_candidate_is_not_clear(self):
+        """唯一弱信号（low_confidence）也不算明确匹配，必须先问。"""
+        m = _match("ops-flow", matched_text="归档", desc="运维 — 清理")
+        m.low_confidence = True
+        prompt = self._prompt([m])
+        assert "不能视为明确匹配" in prompt
+        assert "先不要创建任何需求" in prompt
 
 
 def _function_source(name: str) -> str:

@@ -107,7 +107,6 @@ from shepherd.gateway.feishu_adapter import (
 )
 from shepherd.gateway.core import (
     create_gateway,
-    END_REASON_MANUAL_NEW,
     END_REASON_STORY_SWITCH,
 )
 from shepherd.gateway.status import StatusReporter
@@ -2341,33 +2340,77 @@ def _build_low_confidence_confirm_prompt(run_flow_matches, story_id: str) -> str
     return "\n".join(lines)
 
 
+def _flow_summary_for_hook(rule) -> str:
+    """把 Flow 技能 description 收敛成一段可读摘要（供 hook 提示）。
+
+    ``FlowRule.description`` 的来源是 SKILL.md frontmatter 的 ``description``，
+    它就是该流程的**人类可读摘要**（如「5 阶段编程管线…」）。这里只做空白归一
+    与长度保护，不另造第二份摘要：摘要失真会让模型绑错流程。
+    """
+    desc = " ".join((getattr(rule, "description", "") or "").split())
+    if not desc:
+        return "（该流程未提供摘要）"
+    if len(desc) > 500:
+        desc = desc[:500].rstrip() + "…"
+    return desc
+
+
 def _build_story_hook_prompt(run_flow_matches) -> str:
     """关键词命中 → **提醒模型判断**，不创建需求 · Story-creation hook prompt.
 
     关键词扫描只提供「可能相关」的线索，不足以替用户建单。这里把命中候选和
     判断边界原样交给大模型：动作指令 / 闲聊 / 已有任务 → 不建；只有明确的
     「新建/开工」需求才创建。这样误命中最多多一段提醒，不会多出一个 Story。
+
+    **明确匹配**（唯一候选且不是弱信号）时，把该 Flow 的摘要一并交给模型参考；
+    创建时用一次 ``issue(create, flow=...)`` 同时建需求单与该 Flow 的阶段，
+    不先建裸需求再绑流程。多候选 / 弱信号 / 意图不明时，先让模型与人类核对
+    要绑哪个 Flow，确认后再创建。
     """
+    total = len(run_flow_matches or [])
+    unique_clear = bool(total == 1 and not getattr(run_flow_matches[0], "low_confidence", False))
+
     lines = [
         "【🔔 Flow Hook — 关键词命中，系统未创建需求】",
         "本条消息命中以下流程触发词，但这**只是候选线索，不是开工指令**：",
         "",
     ]
     for i, fm in enumerate(run_flow_matches, 1):
-        desc = fm.rule.description or ""
-        desc = desc.split("—")[0].strip() if "—" in desc else desc
+        summary = _flow_summary_for_hook(fm.rule)
         hit = getattr(fm, "matched_text", "") or ""
         suffix = f"（命中片段：「{hit}」）" if hit else ""
-        lines.append(f"{i}. `{fm.rule.target}` — {desc}{suffix}")
+        lines.append(f"{i}. `{fm.rule.target}`{suffix}")
+        lines.append(f"   流程摘要：{summary}")
+
+    if unique_clear:
+        target = run_flow_matches[0].rule.target
+        lines += [
+            "",
+            f"✅ **明确匹配：`{target}`**（唯一候选，且不是弱信号）。",
+            "若用户这句话确实是要新建/开工，按下面的一次创建规则执行；"
+            "摘要只用于判断绑定哪个流程，不代表本轮已经开工。",
+        ]
+    else:
+        lines += [
+            "",
+            "⚠️ **候选不唯一或信号偏弱，不能视为明确匹配。**",
+            "先不要创建任何需求；请把上面的候选与摘要交给用户核对，"
+            "问清楚「这次要按哪个 Flow？」，用户确认后再创建。",
+        ]
+
     lines += [
         "",
         "⚠️ **不要因为关键词命中就直接创建需求，也不要自动开始流程。**",
         "请按用户这句话的真实意图判断：",
         "- 归档 / 删除 / 查看 / 查询 / 继续当前任务 / 闲聊 → 直接用对应工具或正常回答，**不建需求**；",
-        "- 用户明确要求「新建 / 开工 / 按某流程做」→ 才调用 "
-        "`story(action='create', entity='story', title='<一句话摘要>', flow='<上面的流程名>')`，"
-        "创建后再按该流程执行；",
-        "- 拿不准 —— 先用一句话问用户「你是要新建这个流程，还是只是处理当前任务？」，等答复再动。",
+        "- 用户明确要求「新建 / 开工 / 按某流程做」，且已明确匹配 → **一次调用** "
+        "`issue(action='create', entity='story', title='<一句话摘要>', flow='<流程名>')`。"
+        "这个调用会**同时创建需求单与该 Flow 的实例/阶段**；不要先建裸需求再 `flow_bind`，"
+        "也不要计划第二次创建；",
+        "- 多个候选 / 弱信号 / 用户没说清要按哪个流程 → **先不创建**，"
+        "把候选与摘要列给用户核对，确认 Flow 后再用上面的方式一次创建；",
+        "- 拿不准用户是否要新建 —— 先用一句话问用户"
+        "「你是要新建这个流程，还是只是处理当前任务？」，等答复再动。",
         "注意：当前会话可能没有绑定需求；不要假设已有 Story，也不要为「归档」这类动作补建新需求。",
     ]
     return "\n".join(lines)
@@ -2393,8 +2436,8 @@ def _build_flow_selection_prompt(run_flow_matches, story_id: str = "", story_aut
 
     选择 prompt 通过 user 消息前缀强注入（Zone 2 易被忽略），并明确：
     - 本轮只澄清，不执行任何流程步骤
-    - 用户选定后 story(action='create', entity="story", flow="<所选>") 创建新 Story
-      （hook 模式不再自动建容器；只有已有焦点时才复用 story_id）
+    - 用户选定后 issue(action='create', entity="story", flow="<所选>") **一次创建**
+      需求单与该 Flow 的阶段（hook 模式不再自动建容器；只有已有焦点时才复用 story_id）
     """
     lines = [
         "【⚠️ 检测到多个可能的 Flow — 请先澄清用户意图】",
@@ -2402,22 +2445,23 @@ def _build_flow_selection_prompt(run_flow_matches, story_id: str = "", story_aut
         "",
     ]
     for i, fm in enumerate(run_flow_matches, 1):
-        desc = fm.rule.description.split("—")[0].strip() if "—" in fm.rule.description else fm.rule.description
-        lines.append(f"{i}. {fm.rule.target} — {desc}")
+        summary = _flow_summary_for_hook(fm.rule)
+        lines.append(f"{i}. `{fm.rule.target}`")
+        lines.append(f"   流程摘要：{summary}")
     lines.append("")
     if story_id:
         if story_auto_created:
             lines.append(
                 f"✅ Story 容器已自动建好（story_id: {story_id}，裸容器，尚未绑定 Flow）。"
-                "用户选定 Flow 后：先 story(action='create', entity=\"story\", title=\"<任务一句话摘要>\", "
-                "flow=\"<所选 Flow>\") 创建带模板 Story，"
-                "再 story(action='bind', story_id='<新 story_id>') 切换焦点，然后按所选 Flow 执行。"
+                "用户选定 Flow 后：issue(action='create', entity=\"story\", title=\"<任务一句话摘要>\", "
+                "flow=\"<所选 Flow>\") **一次创建**带流程的 Story（含阶段），"
+                "再 issue(action='bind', story_id='<新 story_id>') 切换焦点，然后按所选 Flow 执行。"
             )
         else:
             lines.append(
                 f"（当前会话已有 Story 容器：{story_id}。若用户选定 Flow 开始新任务："
-                "先 story(action='create', entity=\"story\", title=\"<任务一句话摘要>\", flow=\"<所选 Flow>\") "
-                "创建带模板 Story，再 story(action='bind', story_id='<新 story_id>') 切换焦点。）"
+                "issue(action='create', entity=\"story\", title=\"<任务一句话摘要>\", flow=\"<所选 Flow>\") "
+                "**一次创建**带流程的 Story（含阶段），再 issue(action='bind', story_id='<新 story_id>') 切换焦点。）"
             )
     lines.append("本轮只做澄清：请向用户反问确认想执行哪个 Flow，不要开始执行任何流程步骤。")
     lines.append("不要擅自开始任何流程，等用户明确选择后再继续。")

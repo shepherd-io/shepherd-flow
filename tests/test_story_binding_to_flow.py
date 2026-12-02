@@ -119,6 +119,28 @@ def _bind(story_id, flow, reason="提出方回复流程名"):
 # ══ 验收 1 · flute-request Story 经正常路径绑上 flow ══════════════════
 
 
+class TestCreateIssueWithFlowInOneCall:
+    """``issue(action="create", flow=...)`` 一次创建需求单 + Flow 阶段。"""
+
+    def test_create_with_flow_creates_story_and_phases(self, flow_env, sfb):
+        from shepherd.flow import trigger as st
+
+        out = json.loads(_run(sfb.handler(
+            "create", entity="story", title="一次创建需求与流程", flow="ops-flow"
+        )))
+
+        assert out["created"] == "story"
+        assert out["flow"] == "ops-flow"
+        assert out["phases_created"] > 0
+        assert len(out["phases"]) == out["phases_created"]
+        # 不能反手提示模型再建一套 phase（否则 issue 与 flow 会被拆成两次创建）
+        assert "不要重复创建 phase" in out["hint"]
+        story = flow_env.get_story(out["id"])
+        assert story.flow == "ops-flow"
+        assert story.flow_status == st.FLOW_STATUS_BOUND
+        assert len(flow_env.get_story_phases(out["id"])) == out["phases_created"]
+
+
 class TestFluteRequestStoryBindsExplicitly:
     def test_bare_request_story_can_bind_via_tool(self, flow_env):
         """裸 Story（unbound）→ ``story(action="flow_bind")`` → flow 落地 + 阶段按模板建立。"""
