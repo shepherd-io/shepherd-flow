@@ -154,6 +154,17 @@ fi
 # ── 已是最新：HEAD == 上游目标 ⇒ 一个字节不动（不产生无谓的快进）──
 if [ "$TARGET" = "$OLD" ]; then
   printf '✅ 框架 已是最新（%s），未改动\n' "$(short "$OLD")"
+  ORIGIN_URL="$(git -C "$DIR" remote get-url origin 2>/dev/null || true)"
+  if [ -n "$ORIGIN_URL" ]; then
+    printf '   origin：%s\n' "$ORIGIN_URL"
+    case "$ORIGIN_URL" in
+      /*|./*|../*|file://*)
+        printf '   ⚠️ origin 是本地路径：更新只跟随它；若它本身不前进，这里会一直显示「已是最新」。\n'
+        printf '      指定真正的上游：--source <仓库地址> --ref <分支>\n'
+        ;;
+    esac
+  fi
+  if [ -n "$SOURCE" ]; then printf '   来源：%s %s\n' "$SOURCE" "${REF:-FETCH_HEAD}"; fi
   exit 10
 fi
 
@@ -164,6 +175,7 @@ if git -C "$DIR" merge-base --is-ancestor "$OLD" "$TARGET" 2>/dev/null; then
   fi
   NEW="$(git -C "$DIR" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)"
   printf '🔄 框架 %s → %s（已快进）\n' "$(short "$OLD")" "$(short "${NEW:-$TARGET}")"
+  if [ -n "$SOURCE" ]; then printf '   来源：%s %s\n' "$SOURCE" "${REF:-FETCH_HEAD}"; fi
   exit 0
 fi
 

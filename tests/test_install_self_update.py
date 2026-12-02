@@ -288,6 +288,45 @@ def test_self_update_allows_untracked_files_and_fast_forwards(tmp_path):
     assert (inst / "backup.sh.bak").read_text(encoding="utf-8") == "local backup\n"
 
 
+def test_self_update_source_overrides_stale_origin(tmp_path):
+    """既有 origin 不前进时，--source 指定的上游仍能快进（不被「已是最新」骗住）。"""
+    up = _upstream(tmp_path)
+    inst = _checkout(up, tmp_path / "inst")
+    old = _git(inst, "rev-parse", "HEAD")
+    stale = tmp_path / "stale"
+    subprocess.run(["git", "clone", "-q", str(up), str(stale)],
+                   capture_output=True, check=True, env=GIT_ENV)
+    _git(inst, "remote", "set-url", "origin", str(stale))
+    (up / "README.md").write_text("framework v2\n", encoding="utf-8")
+    new = _commit_all(up, "v2")
+
+    # 只跟 origin（stale）⇒ 确实会误报「已是最新」
+    proc, _ = _run(tmp_path, SELF_UPDATE_SH, "--dir", str(inst))
+    assert proc.returncode == 10, _out(proc)
+    assert _git(inst, "rev-parse", "HEAD") == old
+
+    # 显式 source ⇒ 从真上游快进
+    proc, _ = _run(tmp_path, SELF_UPDATE_SH, "--dir", str(inst),
+                   "--source", str(up), "--ref", "main")
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert f"🔄 框架 {_short(old)} → {_short(new)}（已快进）" in out, out
+    assert _git(inst, "rev-parse", "HEAD") == new
+
+
+def test_self_update_warns_when_origin_is_local_path(tmp_path):
+    """已是最新时把 origin 打出来；本地路径 origin 要明确提示「可能不会前进」。"""
+    up = _upstream(tmp_path)
+    inst = _checkout(up, tmp_path / "inst")
+
+    proc, _ = _run(tmp_path, SELF_UPDATE_SH, "--dir", str(inst))
+    out = _out(proc)
+
+    assert proc.returncode == 10, out
+    assert "origin：" in out and str(up) in out, out
+    assert "origin 是本地路径" in out, out
+
+
 def test_self_update_skips_non_git_directory(tmp_path):
     """不是 git 检出（tarball / 手工拷贝）⇒ 跳过并说明，rc=11（不是失败）。"""
     plain = tmp_path / "plain"
@@ -486,6 +525,32 @@ def test_dirty_framework_is_skipped_and_install_continues(tmp_path):
     assert "▶ 1/9 prerequisites" in out, f"跳过后安装该继续:\n{out}"
     assert _git(inst, "rev-parse", "HEAD") == old
     assert (inst / "README.md").read_text(encoding="utf-8") == "local edit\n", "不许 stash/reset"
+
+
+def test_install_update_uses_repo_url_over_stale_origin(tmp_path):
+    """安装器显式给了 --repo-url 时，框架快进跟它走，而不是既有检出那个 stale origin。"""
+    home = tmp_path / "home"
+    up = _upstream(tmp_path)
+    inst = _checkout(up, home / ".shepherd" / "shepherd-flow")
+    old = _git(inst, "rev-parse", "HEAD")
+    stale = tmp_path / "stale"
+    subprocess.run(["git", "clone", "-q", str(up), str(stale)],
+                   capture_output=True, check=True, env=GIT_ENV)
+    _git(inst, "remote", "set-url", "origin", str(stale))
+    (up / "README.md").write_text("framework v2\n", encoding="utf-8")
+    new = _commit_all(up, "v2")
+
+    elsewhere = _truncated_installer(tmp_path)
+    shutil.copy2(SELF_UPDATE_SH, elsewhere.parent / "self_update.sh")
+    answers = _answers(tmp_path, "1")
+    proc, _ = _run(tmp_path, elsewhere, "--dir", str(inst), "--repo-url", str(up),
+                   "--admin", "--model", "test-model", answers=answers, home=home)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert f"🔄 框架 {_short(old)} → {_short(new)}（已快进）" in out, out
+    assert "来源：" in out and str(up) in out, out
+    assert _git(inst, "rev-parse", "HEAD") == new
 
 
 def test_latest_with_dirty_framework_warns_before_continuing(tmp_path):

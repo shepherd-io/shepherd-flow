@@ -530,6 +530,8 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 
 `install.sh` 正在被执行时被 git 改写，bash 会按旧偏移读到错位字节 —— 所以更新动作在**另一个进程**里做，成功后只做一件事：`exec bash "$INSTALL_DIR/scripts/install.sh" "$@"` 用**新代码**重跑，带 `SHEPHERD_SELF_UPDATED=1` 防环（重跑不再提问，但 `UPDATE_MODE` 继续生效 ⇒ 扩展仍按它执行）。只有正在执行的脚本**在 `$INSTALL_DIR` 内**才自动重跑；来自别处（`curl | bash` 的临时文件）⇒ 只更新目录 + 提示「从新目录重跑」，不 exec、不死循环。
 
+**更新来源优先本次显式声明**：调用方给了 `--repo-url` / `SHEPHERD_REPO_URL` 时，`self_update.sh` 用 `--source <该地址> --ref <当前分支>` 快进，**不跟既有检出的 `origin`**。老检出的 origin 可能指向当初的本地路径（它自己不前进）⇒ 只 fetch origin 会永远报「已是最新」。已是最新时把 origin 打出来；origin 是本地路径时明确提示「更新只跟随它」。
+
 `self_update.sh` 的分因码（调用方按码做控制流，**不靠解析文案**）：`0` 已更新 · `10` 已是最新 · `11` 跳过（keep / dry-run / 非 git / 脏 / 空检出）· `12` 分叉 · `2` 真错误。
 
 **一种输出**（三类 unit 同一格式）：
@@ -538,7 +540,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 🔄 框架 edffe37 → 4a1b2c3（已快进）
 ✅ 框架 已是最新（edffe37），未改动
 ⏭ 框架 保持 edffe37（未更新）
-⚠️ 框架 未更新：工作区有 3 处未提交改动
+⚠️ 框架 未更新：工作区有 3 处已跟踪文件改动
 ⛔ 框架 未更新：本地与上游已分叉（本地 2 个提交），不自动合并
 🔄 0.1.0 (a1b2c3d) → 0.2.0 (e4f5g6h)      ← 扩展沿用这一行
 ```

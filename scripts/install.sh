@@ -4164,7 +4164,7 @@ update_ask_once() {  # <all|ext>
 #     `SHEPHERD_UPDATE_MODE` 原样传下去（扩展阶段仍按它执行）；
 #   · 任何非 0 结果都只是**一行提示**：安装继续用当前代码完成（更新失败 ≠ 装不上）。
 framework_update_apply() {
-  local rc=0 out="" self="" args=()
+  local rc=0 out="" self="" args=() _src="" _ref=""
   [ "${SHEPHERD_SELF_UPDATED:-0}" = 1 ] && return 0
   framework_installed || return 0
   if [ ! -f "$SCRIPT_DIR/self_update.sh" ]; then
@@ -4172,6 +4172,14 @@ framework_update_apply() {
     return 0
   fi
   args=(--dir "$INSTALL_DIR" --mode "${UPDATE_MODE:-latest}")
+  # 显式 --repo-url / SHEPHERD_REPO_URL 是**本次**的来源，优先于既有检出的 origin：
+  # 老检出的 origin 可能指向当初那个本地路径（早已不前进），只 fetch origin 会永远「已是最新」。
+  _src="${REPO_URL:-${SHEPHERD_REPO_URL:-}}"
+  if [ -n "$_src" ]; then
+    _ref="$(git -C "$INSTALL_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    if [ -z "$_ref" ] || [ "$_ref" = "HEAD" ]; then _ref="main"; fi
+    args+=(--source "$_src" --ref "$_ref")
+  fi
   if [ "$DRY_RUN" -eq 1 ]; then args+=(--dry-run); fi
   out="$(bash "$SCRIPT_DIR/self_update.sh" "${args[@]}" 2>&1)"
   rc=$?
