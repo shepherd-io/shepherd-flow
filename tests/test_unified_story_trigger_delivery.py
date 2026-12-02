@@ -756,15 +756,12 @@ class TestMigrationNoResidue:
         assert "create_phases_for_flow(" not in body
 
     def test_story_completed_notify_goes_through_delivery(self):
-        """4.6 完成通知不再自己发消息 —— 交给 `_deliver_story_terminal`。"""
+        """4.6 完成通知：验收卡是唯一入口，交付侧不再发生命周期卡。"""
         text = (SRC / "gateway" / "run_feishu.py").read_text(encoding="utf-8")
         body = _function_source(text, "_send_story_advance_notify")
-        assert "_deliver_story_terminal(" in body
-        marker = '\n        if kind == "completed":'   # 独立 if（不是 elif）
-        start = body.index(marker)
-        completed_branch = body[start:body.index("return", start) + len("return")]
-        assert "_deliver_story_terminal(" in completed_branch
-        assert "send_message" not in completed_branch
+        assert 'if kind == "completed":' in body
+        assert "_deliver_story_terminal(" not in body
+        assert "验收授权卡是唯一弹卡入口" in body
 
     def test_kanban_block_carries_need_and_delivers(self, flow_env, monkeypatch):
         """4.1 看板 blocked 必须携带「我需要什么」投递出去（不是静默等待）。"""

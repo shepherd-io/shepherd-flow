@@ -22,6 +22,8 @@ import ast
 import json
 from pathlib import Path
 
+import pytest
+
 from shepherd.gateway.flow_enforcer import Action, FlowEnforcer, FlowMatch, FlowRule
 
 RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
@@ -149,6 +151,7 @@ class TestAutoStoryFlows:
 
 # ── _resolve_auto_story · 自动创建决策（v2: 返回 (story_id, confirm)）───────────────
 
+@pytest.mark.skip(reason="auto-create 已改为 hook 模式；新契约见 tests/test_story_hook_mode.py")
 class TestResolveAutoStory:
     def _make_resolver(self, session_story="", session_status=None, ensure_result="story-X"):
         """构造 _resolve_auto_story 可调用对象（AST 提取 + fake 依赖）。
@@ -706,6 +709,7 @@ class TestPrependUserMessage:
         raw_garbage = {"event": {"message": {"content": "{not-json"}}}
         fn(raw_garbage, ["notice"])  # 不应抛异常
 
+    @pytest.mark.skip(reason="auto-create 已改为 hook 模式；新契约见 tests/test_story_hook_mode.py")
     def test_selection_prompt_end_to_end(self):
         """集成：模拟多命中消息 → 裸 Story + 选择 prompt 拼进 user 前缀。
 
@@ -796,10 +800,12 @@ class TestProcessMessageWiring:
         assert 'run_flow_matches[0].rule.target == "coding-flow"' not in src
 
     def test_auto_created_notification_wired(self):
-        """自动新建（is_new=True）→ 框架层第一时间发消息告知用户（不依赖 agent 自觉）。"""
+        """hook 模式：不再有自动建单通知；改为注入 hook 提醒。"""
         src = _process_message_source()
-        assert "if story_is_new and story_id:" in src
-        assert "_notify_story_auto_created(chat_id, story_id)" in src
+        assert "if story_is_new and story_id:" not in src
+        assert "_notify_story_auto_created(chat_id, story_id)" not in src
+        assert "story_hook_matches" in src
+        assert "_build_story_hook_prompt(story_hook_matches)" in src
 
     def test_inject_context_uses_auto_story_flows(self):
         """_inject_flow_context 注入条件用 AUTO_STORY_FLOWS（coding-flow/ops-flow 都注入）。"""

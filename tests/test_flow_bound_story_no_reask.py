@@ -44,6 +44,7 @@ import concurrent.futures
 import json
 import os
 import random
+import re
 import threading
 import time
 from pathlib import Path
@@ -587,6 +588,7 @@ def _build_process_message(captured: list, *, session_story, plan_override=None)
 
     ns: dict = {
         # 真模块（源码里按模块名用）
+        "re": re,
         "os": os,
         "time": time,
         "random": random,
@@ -613,6 +615,9 @@ def _build_process_message(captured: list, *, session_story, plan_override=None)
         "_drop_action_instruction_matches": drop_action,
         "_build_injected_block": build_block,
         "_build_flow_selection_prompt": selection_prompt,
+        "_build_story_hook_prompt": lambda matches: "【🔔 Flow Hook】" + ",".join(
+            fm.rule.target for fm in matches
+        ),
         "_feishu_extract_text": feishu_extract_text,
         "_feishu_build_mentions_map": feishu_build_mentions_map,
         "flow_db": flow_db,
@@ -657,6 +662,8 @@ def _build_process_message(captured: list, *, session_story, plan_override=None)
         "set_delete_context": lambda *a, **k: None,
         "set_cron_remove_context": lambda *a, **k: None,
         "set_project_context": lambda *a, **k: None,
+        "story_set_bind_context": lambda *a, **k: None,
+        "story_flow_set_approval_context": lambda *a, **k: None,
         "story_archive_set_bind_context": lambda *a, **k: None,
         "story_archive_set_approval_context": lambda *a, **k: None,
         "_run_async": lambda coro, **k: [],
@@ -711,22 +718,23 @@ class TestProcessMessageEndToEnd:
         fn(_wake_raw(RECEIPT), "mid-wake", "flute:peer-conv", {"sender_id": {"open_id": "ou_user"}})
         assert CLARIFY_MARKER not in "\n".join(captured)
 
-    def test_human_new_requirement_still_gets_the_clarify_block(self):
-        """对照组（人类 + 未绑定）**逐字不变**：反问照旧注入 —— 这条能力不得顺手关掉。"""
+    def test_human_new_requirement_gets_hook_not_container(self):
+        """人类 + 未绑定：不再替用户建容器，而是注入 hook 提醒。"""
         captured: list[str] = []
         fn = _build_process_message(captured, session_story=None)
         fn(_human_raw(REASSIGNMENT), "mid-human", "chat-placeholder", {"sender_id": {"open_id": "ou_user"}})
         block = "\n".join(captured)
-        assert CLARIFY_MARKER in block
-        expect = _extract_function("_build_flow_selection_prompt")(_run_flow_matches(REASSIGNMENT))
-        assert expect in block, "澄清段必须逐字来自 `_build_flow_selection_prompt`"
+        assert "【🔔 Flow Hook】" in block
+        assert CLARIFY_MARKER not in block
 
-    def test_unrecognized_payload_keeps_pre_fix_behaviour(self):
-        """认不出来的载荷 ⇒ 回到接线前（照旧反问）。"""
+    def test_unrecognized_payload_gets_hook(self):
+        """认不出来的载荷 ⇒ 仍按人类新需求处理，但只给 hook 提醒。"""
         captured: list[str] = []
         fn = _build_process_message(captured, session_story=None)
         fn(_unrecognized_raw(REASSIGNMENT), "mid-other", "chat-placeholder", {"sender_id": {"open_id": "ou_user"}})
-        assert CLARIFY_MARKER in "\n".join(captured)
+        block = "\n".join(captured)
+        assert "【🔔 Flow Hook】" in block
+        assert CLARIFY_MARKER not in block
 
     def test_gate_is_what_suppresses_it(self, isolated_flow_db):
         """反证：把闸门换成接线前的直通实现 ⇒ 澄清提示必现（测试真能抓住这个 bug）。"""
@@ -740,4 +748,5 @@ class TestProcessMessageEndToEnd:
             captured, session_story=sid, plan_override=_pre_fix_plan
         )
         fn(_human_raw(REASSIGNMENT), "mid-rev", "chat-placeholder", {"sender_id": {"open_id": "ou_user"}})
-        assert CLARIFY_MARKER in "\n".join(captured), "闸门拆掉后仍未反问 ⇒ 本用例没在验闸门"
+        block = "\n".join(captured)
+        assert "【🔔 Flow Hook】" in block, "闸门拆掉后仍未出现 hook ⇒ 本用例没在验闸门"

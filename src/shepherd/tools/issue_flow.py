@@ -819,10 +819,8 @@ async def complete_handler(
     card = await request_acceptance_card(story_id)
     outcome = str(card.get("outcome") or "")
     if outcome in ("sent", "pending"):
-        _notify("completed", story_id, {
-            "status": resolved.get("status", _completion.STATUS_RESOLVED),
-            "approval": "sent",
-        })
+        # 交付侧不再发「执行完成」生命周期卡：验收授权卡本身就是唯一入口。
+        # 保留 `_notify` 回调给其他事件，但 completed 不再触发框架交付卡。
         hint = (
             "验收授权卡已发，请在卡片上点「确认验收」或「打回整改」。"
             if outcome == "sent"
@@ -846,13 +844,8 @@ async def complete_handler(
             "hint": hint,
         }, ensure_ascii=False)
 
-    # 没有授权通道 / 没有验收人 / 发送失败：保持 resolved，
-    # 由框架发「等待验收」只读卡，并给出 /验收 兜底。
-    _notify("completed", story_id, {
-        "status": resolved.get("status", _completion.STATUS_RESOLVED),
-        "approval": outcome or "unavailable",
-        "approval_error": card.get("error", ""),
-    })
+    # 没有授权通道 / 没有验收人 / 发送失败：保持 resolved，不再发交付侧卡片；
+    # 工具返回 hint，由当前智能体在回复里告知人类用 `/验收` 兜底。
     hint = (
         "审批通道不可用，请人类回复 /验收 <story_id> 打开验收卡。"
         if outcome == "no_channel"

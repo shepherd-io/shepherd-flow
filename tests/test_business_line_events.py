@@ -368,8 +368,8 @@ class TestBusinessLinePath:
         assert len(last["candidates"]) == 2          # 上轮候选集随答案一起落盘
         assert bl_path.usage.adoptions == [("line-a", ["line-b"], "business-line")]
 
-    def test_miss_hit_with_weak_signal_asks_and_opens_container(self, bl_path, single_defs):
-        """漏命中 + 弱信号 ⇒ 裸容器 + 反问；记 decision=asked（反问本身可统计）。"""
+    def test_miss_hit_with_weak_signal_asks_without_container(self, bl_path, single_defs):
+        """漏命中 + 弱信号 ⇒ 反问；**不自动建裸容器**。"""
         bl_path.set_defs(single_defs)
         zone2, ask = bl_path.call("需要做一次日常维护")   # 未命中任何触发词/别名
 
@@ -377,8 +377,9 @@ class TestBusinessLinePath:
         assert "业务线漏命中" in ask
         assert "运维检查" in ask                    # 反问对象（该 host 上可用的业务线）
         assert "host=linux" in ask
-        assert "story-1" in ask                     # 裸容器已建（full 跟踪）
-        assert bl_path.created == [""]              # flow_name="" ⇒ 裸容器，不绑流程
+        assert "系统**没有创建**任何需求" in ask
+        assert "story-1" not in ask                # 不再自动建容器
+        assert bl_path.created == []               # 未调用 _ensure_story
         assert bl_path.events[-1]["decision"] == "asked"
         assert bl_path.events[-1]["candidates"] == []
         assert bl_path.pending[("oc_1", "ou_1")][2] == "miss"

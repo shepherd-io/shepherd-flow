@@ -217,15 +217,8 @@ class TestCompleteNotify:
         # 036 上线前补口：执行完成落 resolved（done 由后续完成确认产生）
         assert data["status"] == "resolved"
         assert "等待验收" in data["note"]
-        assert notify_collector == [{
-            "story_id": "story-notify-0001",
-            "kind": "completed",
-            "data": {
-                "status": "resolved",
-                "approval": "no_channel",
-                "approval_error": "",
-            },
-        }]
+        # 交付侧不再弹卡：完成只发验收卡（本环境无通道路径也不发交付卡）
+        assert notify_collector == []
 
     def test_complete_sends_acceptance_card(self, flow_env, notify_collector, monkeypatch):
         """执行完成 ⇒ 只发验收卡并停在 resolved；不阻塞、不直接 done。"""
@@ -250,10 +243,8 @@ class TestCompleteNotify:
         assert data["status"] == "resolved"
         assert data["awaiting_acceptance"] is True
         assert data["approval_id"] == "apv-1"
-        assert notify_collector[-1]["data"] == {
-            "status": "resolved",
-            "approval": "sent",
-        }
+        # 验收卡即完成通知：不再额外发交付侧生命周期卡
+        assert notify_collector == []
 
     def test_complete_hard_reject_no_notify(self, flow_env, notify_collector):
         """L3 硬拒绝 → 不触发 completed 通知。"""
@@ -349,7 +340,8 @@ class TestRunFeishuNotifyWiring:
         assert '"story.advanced"' in sender_src
         assert '"story.advance_rejected"' in sender_src
         assert '"story.advance_all_done"' in sender_src
-        assert '"story.completed"' in sender_src
+        # 交付侧不再发 completed 生命周期卡（验收卡是唯一入口）
+        assert '"story.completed"' not in sender_src
 
     def test_notify_goes_through_delivery_layer(self):
         # 框架事件收口（消息视觉分层卡）：不再直调 adapter.send_message，

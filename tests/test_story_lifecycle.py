@@ -463,10 +463,11 @@ class TestProcessMessageWiring:
         assert "story_id, story_confirm, story_is_new = _resolve_auto_story(" in src
 
     def test_auto_created_notification_wired(self):
-        """自动新建（is_new=True）→ 框架层第一时间发消息告知用户（story.auto_created）。"""
+        """hook 模式：不再自动建单，改为注入提醒。"""
         src = _process_message_source()
-        assert "if story_is_new and story_id:" in src
-        assert "_notify_story_auto_created(chat_id, story_id)" in src
+        assert "story_hook_matches" in src
+        assert "_build_story_hook_prompt(story_hook_matches)" in src
+        assert "_notify_story_auto_created(chat_id, story_id)" not in src
 
     def test_confirm_prompt_injected(self):
         """确认提示注入到用户消息（story_confirm 时 prepend）。"""
