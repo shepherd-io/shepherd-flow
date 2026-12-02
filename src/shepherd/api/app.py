@@ -121,6 +121,10 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/meta/status-semantics", "status_semantics"),
     RouteSpec("GET", "/v1/projects/{projectId}/issues", "project_stories"),
     RouteSpec("GET", "/v1/projects/{projectId}/issues/{issueNumber}", "project_issue_detail"),
+    RouteSpec("GET", "/v1/projects/{projectId}/versions", "project_versions"),
+    RouteSpec(
+        "GET", "/v1/projects/{projectId}/versions/{versionId}", "project_version_detail"
+    ),
     RouteSpec("GET", "/v1/projects/{projectId}/stories", "project_stories"),
     RouteSpec("GET", "/v1/issues/{issueId}", "story_detail"),
     RouteSpec("GET", "/v1/stories/{storyId}", "story_detail"),
@@ -182,6 +186,38 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
     # 项目运行模式（solo 个人 / team 协作）：owner 才能改，body 只有 operating_mode
     RouteSpec("PATCH", "/v1/projects/{projectId}", "update_project", body_required=True),
+    # 项目版本（target version）：项目级实体 + Issue 目标关系
+    RouteSpec(
+        "POST", "/v1/projects/{projectId}/versions", "create_version", body_required=True
+    ),
+    RouteSpec(
+        "PATCH",
+        "/v1/projects/{projectId}/versions/{versionId}",
+        "update_version",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/versions/{versionId}/start",
+        "start_version",
+        body_required=False,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/versions/{versionId}/archive",
+        "archive_version",
+        body_required=False,
+    ),
+    # Issue 的目标版本：PUT 设置、DELETE 清空；历史关系不删除。
+    RouteSpec(
+        "PUT", "/v1/issues/{issueId}/target-version", "set_target_version", body_required=True
+    ),
+    RouteSpec(
+        "DELETE",
+        "/v1/issues/{issueId}/target-version",
+        "clear_target_version",
+        body_required=False,
+    ),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -362,6 +398,36 @@ class ApiApp:
                     key=params.get("key", ""),
                     path=path,
                     request_id=request_id,
+                )
+            if spec.handler in ("project_versions", "project_version_detail"):
+                self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_VERSION_READ,
+                )
+                if spec.handler == "project_version_detail":
+                    _reject_unknown(query, ())
+                    version = reads.get_version(
+                        conn,
+                        params.get("projectId", ""),
+                        params.get("versionId", ""),
+                    )
+                    if version is None:
+                        raise errors.ApiError(
+                            code=errors.CODE_VERSION_NOT_FOUND, http_status=404
+                        )
+                    return _json(200, version)
+                _reject_unknown(query, ("state",))
+                return _json(
+                    200,
+                    reads.list_versions(
+                        conn,
+                        params.get("projectId", ""),
+                        state=_single(query, "state"),
+                    ),
                 )
             return self._story_route(conn, who_headers=headers, route=spec.handler,
                                      ident=(params.get("storyId") or params.get("issueId")
@@ -570,11 +636,12 @@ class ApiApp:
         *,
         path: str,
         request_id: str,
+        action: str = reads.ACTION_ISSUE_READ,
     ) -> auth.Authenticated:
         """项目级认证 + **非成员探测的 403 审计**（响应仍是 404，不泄露存在性）。"""
         try:
             return self._authenticate(
-                conn, headers, project_id=project_id, action=reads.ACTION_ISSUE_READ
+                conn, headers, project_id=project_id, action=action
             )
         except errors.ApiError as exc:
             if exc.http_status == 404:
@@ -696,6 +763,7 @@ class ApiApp:
                 who.uid,
                 status=status,
                 issue_type=_single(query, "type"),
+                target_version_id=_single(query, "target_version_id"),
                 cursor=cursor,
                 limit=limit,
                 secret=self.config.cursor_secret,
@@ -1123,6 +1191,158 @@ class ApiApp:
             },
         )
 
+    # ── 写操作（项目版本 target version）────────────────────────────────
+
+    def _create_version(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/projects/{projectId}/versions`` —— 建项目版本（201）。"""
+        body = dict(request.body or {})
+        extra = sorted(
+            set(body)
+            - {
+                "name",
+                "semantic_version",
+                "description",
+                "owner_uid",
+                "starts_at_ms",
+                "ends_at_ms",
+            }
+        )
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.create_version(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            name=_require_text(body, "name"),
+            semantic_version=_optional_text(body, "semantic_version"),
+            description=_optional_text(body, "description"),
+            owner_uid=_optional_text(body, "owner_uid"),
+            starts_at_ms=_optional_int(body, "starts_at_ms"),
+            ends_at_ms=_optional_int(body, "ends_at_ms"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, ("version", "changed"))
+
+    def _update_version(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/projects/{projectId}/versions/{versionId}``。"""
+        body = dict(request.body or {})
+        allowed = {
+            "name",
+            "semantic_version",
+            "description",
+            "owner_uid",
+            "starts_at_ms",
+            "ends_at_ms",
+            "released_at_ms",
+        }
+        extra = sorted(set(body) - allowed)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.update_version(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            version_id=request.path_params.get("versionId", ""),
+            name=_require_text(body, "name") if "name" in body else None,
+            semantic_version=(
+                _optional_text(body, "semantic_version")
+                if "semantic_version" in body
+                else None
+            ),
+            description=_optional_text(body, "description") if "description" in body else None,
+            owner_uid=_optional_text(body, "owner_uid") if "owner_uid" in body else None,
+            starts_at_ms=_optional_int(body, "starts_at_ms"),
+            ends_at_ms=_optional_int(body, "ends_at_ms"),
+            released_at_ms=_optional_int(body, "released_at_ms"),
+            clear_starts_at_ms=(
+                "starts_at_ms" in body and body.get("starts_at_ms") is None
+            ),
+            clear_ends_at_ms="ends_at_ms" in body and body.get("ends_at_ms") is None,
+            clear_released_at_ms=(
+                "released_at_ms" in body and body.get("released_at_ms") is None
+            ),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, ("version", "changed"))
+
+    def _start_version(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../versions/{versionId}/start`` —— planned → current。"""
+        result = flow_commands.start_version(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            version_id=request.path_params.get("versionId", ""),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, ("version", "changed"))
+
+    def _archive_version(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../versions/{versionId}/archive`` —— 归档；有未完成 Issue 需 force。"""
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"force", "reason"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.archive_version(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            version_id=request.path_params.get("versionId", ""),
+            force=_optional_bool(body, "force"),
+            reason=_optional_text(body, "reason"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, ("version", "changed"))
+
+    def _set_target_version(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PUT /v1/issues/{issueId}/target-version``。"""
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"version_id"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.set_target_version(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            version_id=_require_text(body, "version_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(
+            request, credential, result, ("issue_id", "target_version", "changed")
+        )
+
+    def _clear_target_version(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``DELETE /v1/issues/{issueId}/target-version``。"""
+        result = flow_commands.clear_target_version(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(
+            request, credential, result, ("issue_id", "target_version", "changed")
+        )
+
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
 
     def _command_result(
@@ -1280,7 +1500,7 @@ def _reject_unknown(query: dict[str, list[str]], allowed: tuple[str, ...]) -> No
 
 def _paging_params(query: dict[str, list[str]]) -> tuple[str, str]:
     """列表接口的公共参数：``limit`` / ``cursor``（**没有** offset、没有身份参数）。"""
-    _reject_unknown(query, ("limit", "cursor", "status", "type"))
+    _reject_unknown(query, ("limit", "cursor", "status", "type", "target_version_id"))
     limit = _single(query, "limit") or pagination.LIMIT_DEFAULT
     cursor = _single(query, "cursor")
     return limit, cursor
@@ -1589,6 +1809,15 @@ def _optional_int(body: Mapping[str, Any], name: str) -> int | None:
     return value
 
 
+def _optional_bool(body: Mapping[str, Any], name: str) -> bool:
+    value = body.get(name, False)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise errors.invalid_argument(f"{name}_not_boolean", field=name)
+    return value
+
+
 def _optional_text(body: Mapping[str, Any], name: str) -> str:
     value = body.get(name, "")
     if value is None:
@@ -1734,6 +1963,9 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         errors.CODE_LEASE_EXPIRED,
         errors.CODE_DEPENDENCY_UNMET,
         errors.CODE_VERSION_CONFLICT,
+        errors.CODE_VERSION_ARCHIVED,
+        errors.CODE_VERSION_STATE_CONFLICT,
+        errors.CODE_VERSION_HAS_OPEN_ISSUES,
         errors.CODE_IDEMPOTENCY_MISMATCH,
         errors.CODE_IDEMPOTENCY_IN_PROGRESS,
         errors.CODE_TAKEOVER_UNCONFIRMED,
@@ -1845,6 +2077,8 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(code=errors.CODE_TASK_NOT_FOUND, http_status=404)
     if code == flow_commands.CODE_STORY_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_STORY_NOT_FOUND, http_status=404)
+    if code == flow_commands.CODE_VERSION_NOT_FOUND:
+        return errors.ApiError(code=errors.CODE_VERSION_NOT_FOUND, http_status=404)
     # 036 阶段 4 · 联调 Gate：绑定不存在 / 非 Integrator / 返工目标缺失
     if code == flow_commands.CODE_FLOW_BINDING_NOT_FOUND:
         return errors.ApiError(code=code, http_status=404, details=details)
@@ -1994,6 +2228,12 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
     "update_project": ApiApp._update_project,
+    "create_version": ApiApp._create_version,
+    "update_version": ApiApp._update_version,
+    "start_version": ApiApp._start_version,
+    "archive_version": ApiApp._archive_version,
+    "set_target_version": ApiApp._set_target_version,
+    "clear_target_version": ApiApp._clear_target_version,
 }
 
 

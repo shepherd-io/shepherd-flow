@@ -69,6 +69,13 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/tasks/{taskId}/decline",
         # 项目运行模式（solo / team）：owner 才可改
         "PATCH /v1/projects/{projectId}",
+        # 项目版本（target version）
+        "POST /v1/projects/{projectId}/versions",
+        "PATCH /v1/projects/{projectId}/versions/{versionId}",
+        "POST /v1/projects/{projectId}/versions/{versionId}/start",
+        "POST /v1/projects/{projectId}/versions/{versionId}/archive",
+        "PUT /v1/issues/{issueId}/target-version",
+        "DELETE /v1/issues/{issueId}/target-version",
     }
 )
 
@@ -190,6 +197,38 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PATCH",
         "/v1/projects/prj-1",
         {"operating_mode": "team"},
+    ),
+    # 项目版本：样例主体是 developer（非 maintainer）⇒ 403 forbidden_role；
+    # 目标版本设置：issue-1 不存在 ⇒ 404；均只证明「不是 501」。
+    "POST /v1/projects/{projectId}/versions": (
+        "POST",
+        "/v1/projects/prj-1/versions",
+        {"name": "v1.0"},
+    ),
+    "PATCH /v1/projects/{projectId}/versions/{versionId}": (
+        "PATCH",
+        "/v1/projects/prj-1/versions/ver-1",
+        {"name": "v1.1"},
+    ),
+    "POST /v1/projects/{projectId}/versions/{versionId}/start": (
+        "POST",
+        "/v1/projects/prj-1/versions/ver-1/start",
+        None,
+    ),
+    "POST /v1/projects/{projectId}/versions/{versionId}/archive": (
+        "POST",
+        "/v1/projects/prj-1/versions/ver-1/archive",
+        {"force": False},
+    ),
+    "PUT /v1/issues/{issueId}/target-version": (
+        "PUT",
+        "/v1/issues/issue-1/target-version",
+        {"version_id": "ver-1"},
+    ),
+    "DELETE /v1/issues/{issueId}/target-version": (
+        "DELETE",
+        "/v1/issues/issue-1/target-version",
+        None,
     ),
 }
 

@@ -3,7 +3,7 @@
 > 面向读者：内核贡献者、API 实现者、项目管理界面开发者
 > 前置阅读：[术语表](glossary.md)、[工作项状态与角色](work-item-status-and-roles.md)、[流程引擎](flow-engine.md)
 
-版本回答「这个东西最终随哪个发布出去」，Sprint 回答「这一段时间团队承诺做什么」。两者都是工作项的组织维度，不是 Issue 类型，也不改变工作项状态机。
+版本回答「这个东西计划随哪个版本交付」。本文的 **Version 第一版已经落地**；Sprint 仍只保留设计方向，未进入实现。
 
 ---
 
@@ -11,20 +11,25 @@
 
 ### 1.1 为什么不是 Issue 字段
 
-只给 `issues` 加一个 `sprint_id` 会遇到三个问题：
+只给 `issues` 加一个 `version` 单值列会遇到三个问题：
 
-- 一个 Issue 可能影响多个版本，也可能先进入 Sprint、后被移到另一个 Sprint；单列无法保留历史。
-- Sprint 关闭后需要保留「当时承诺了什么」，单列会被后续修改覆盖。
-- 版本发布后需要冻结范围，单列无法表达「发布时包含哪些 Issue」。
+- 一个 Issue 可能同时 target / fixes / affects 多个版本，单列表达不了。
+- 换目标版本需要保留历史；单列会被覆盖，无法回答「它曾经计划在哪个版本」。
+- 版本有状态、计划时间和发布事实，是一个有生命周期的实体，不是 Issue 上的一个字符串。
 
-因此使用独立实体和关联表，Issue 上的当前 Sprint 只是关联表的投影。
+因此使用独立实体 `project_versions` 和关联表 `issue_versions`。Issue 上的当前目标版本只是关联表的投影。
 
-### 1.2 与任务的关系
+### 1.2 项目级，不是全局
 
-- **Version** 和 **Sprint** 关联到 Issue。
-- Task 通过所属 Issue 继承 Sprint 和 Version，不重复存字段。
-- Task 的响应可以展开 `sprint` 和 `versions`，但标注 `inherited_from: issue`。
-- 只有将来确实需要把任务拆到不同 Sprint 时，才增加 `flow_tasks.sprint_id` 覆盖字段；第一版不做。
+版本归属项目：`project_versions.project_id` 必填。
+
+- 同一项目内版本名唯一；不同项目可以同名。
+- Issue 只能关联**同项目**的版本。
+- 版本列表、进度、未分配桶都按项目统计。
+
+### 1.3 与任务的关系
+
+Task 通过所属 Issue 继承目标版本，不重复存字段。第一版不在 Task 上增加 `version_id` 覆盖。
 
 ---
 
@@ -32,87 +37,62 @@
 
 ### 2.1 `project_versions`
 
-发布版本：
+项目版本：
 
-- `version_id`：主键。
+- `version_id`：主键，形如 `ver-xxxxxxxx`。
 - `project_id`：所属项目。
 - `name`：展示名，项目内唯一。
-- `semantic_version`：可空的语义化版本，仅用于展示和排序，不强制校验格式。
-- `state`：`planned`、`active`、`released`、`archived`。
-- `release_at_ms`：计划或实际发布时间。
-- `description`：发布说明。
+- `semantic_version`：可空，仅用于展示和排序，不强制校验格式。
+- `state`：`planned` / `current` / `archived`。
+- `starts_at_ms`、`ends_at_ms`：**计划**开始 / 结束时间，可空。
+- `released_at_ms`：正式发布事实，可空；**不是状态**。
+- `archived_at_ms`、`archive_reason`：归档事实与原因。
+- `description`、`owner_uid`、`sequence`。
 - `created_by`、`created_at_ms`、`updated_at_ms`、`revision`。
 
-约束：
+状态含义：
 
-- 同一项目内 `name` 唯一。
-- `released` 是终态，不能回退到 `active`；需要修正发布内容时新建补丁版本。
-- 删除用 `archived`，不物理删除，避免历史 Issue 丢关联。
+- `planned`：未开始。新建版本一律从这里开始。
+- `current`：当前版本。同一项目最多一个。
+- `archived`：已归档。只读，不再接受修改或新的目标关联。
 
-### 2.2 `project_sprints`
+关键约束：
 
-时间盒迭代：
+- 同项目 `name` 唯一。
+- 同项目最多一个 `current`（部分唯一索引兜底）。
+- `ends_at_ms` 不得早于 `starts_at_ms`。
+- 状态只由显式 `start` / `archive` 迁移，**不按时间自动跳**。
+- `released_at_ms` 与 `state` 独立：`current` 可以尚未发布，`archived` 也可能已经发布。
 
-- `sprint_id`：主键。
-- `project_id`：所属项目。
-- `name`：展示名，项目内唯一。
-- `goal`：本 Sprint 的目标。
-- `state`：`planned`、`active`、`closed`。
-- `starts_at_ms`、`ends_at_ms`：起止时间。
-- `version_id`：可空，表示本 Sprint 主要目标版本。
-- `sequence`：项目内排序。
-- `created_by`、`created_at_ms`、`updated_at_ms`、`revision`。
+### 2.2 `issue_versions`
 
-约束：
-
-- `ends_at_ms > starts_at_ms`。
-- 同一项目同一时间只允许一个 `active` Sprint；用部分唯一索引兜底。
-- `closed` 后只读；不能新增 Issue，也不能修改起止时间。
-- Sprint 是可选能力，项目级开关关闭时不启用。
-
-### 2.3 `issue_sprints`
-
-Issue 与 Sprint 的关联：
-
-- `id`：主键。
-- `issue_id`、`sprint_id`。
-- `added_at_ms`、`added_by`。
-- `removed_at_ms`、`removed_by`。
-
-约束：
-
-- 同一 Issue 同时只能有一条未移除的 Sprint 关联。
-- 换 Sprint 时先写移除记录，再写新增记录，保留历史。
-- Sprint 必须与 Issue 同项目；跨项目关联拒绝。
-
-### 2.4 `issue_versions`
-
-Issue 与版本的关联：
+Issue 与版本的关系：
 
 - `id`：主键。
 - `issue_id`、`version_id`。
-- `relation`：`affects`、`fixes`、`targets`。
+- `relation`：第一版只有 `target`。
 - `added_at_ms`、`added_by`。
 - `removed_at_ms`、`removed_by`。
 
 约束：
 
-- 同一 Issue 与同一 Version 的同一种关系只能有一条未移除记录。
-- 一个 Issue 可以关联多个 Version，例如 affects 1.2、fixes 1.3。
-- Version 必须与 Issue 同项目。
+- 同一 Issue 最多一条未移除的 `target` 关系。
+- 换目标版本 = 先把旧关系写 `removed_at_ms`，再新增一行；不物理删除历史。
+- 跨项目关联拒绝。
+- 已归档版本不能成为新的目标版本。
 
 ---
 
 ## 三、不变量
 
-- Sprint 和 Version 必须与 Issue 属于同一项目；跨项目关联直接拒绝。
-- 已关闭 Sprint、已发布 Version 不允许新增关联；只能读或归档。
-- 一个 Issue 同时只能属于一个活跃 Sprint。
-- Version 的 `released` 是终态；不回退。
-- 删除一律用归档，不物理删除。
-- Task 的 Sprint/Version 必须等于所属 Issue 的当前关联；如果未来增加任务覆盖字段，覆盖值必须另有明确规则。
+- 版本必须属于项目；Issue 只能关联同项目版本。
+- 同一项目最多一个 `current`。
+- `archived` 版本只读；已有历史关联仍可读。
+- 归档默认要求「没有未完成的 target Issue」；强制归档必须带原因，并记录当时计数。
+- `resolved` 是「等待验收」，**不算完成**。
+- 删除一律用归档，不物理删除版本或关系历史。
 
-这些不变量由命令服务和数据库约束共同保证：命令服务做可读错误，数据库唯一索引和触发器做兜底。
+这些不变量由命令服务和数据库约束共同保证：命令层给可读错误，唯一索引和部分索引做并发兜底。
 
 ---
 
@@ -120,74 +100,100 @@ Issue 与版本的关联：
 
 ### 4.1 版本
 
-- `GET /v1/projects/{projectId}/versions`
-- `POST /v1/projects/{projectId}/versions`
-- `GET /v1/projects/{projectId}/versions/{versionId}`
-- `PATCH /v1/projects/{projectId}/versions/{versionId}`
-- `POST /v1/projects/{projectId}/versions/{versionId}/archive`
+- `GET /v1/projects/{projectId}/versions`：列表，支持 `state=planned|current|archived`。
+- `POST /v1/projects/{projectId}/versions`：创建，默认 `planned`。
+- `GET /v1/projects/{projectId}/versions/{versionId}`：详情。
+- `PATCH /v1/projects/{projectId}/versions/{versionId}`：改计划字段。
+- `POST /v1/projects/{projectId}/versions/{versionId}/start`：`planned → current`。
+- `POST /v1/projects/{projectId}/versions/{versionId}/archive`：归档；有未完成 target Issue 时需要 `force=true` 且给 `reason`。
 
-### 4.2 Sprint
+### 4.2 Issue 关联
 
-- `GET /v1/projects/{projectId}/sprints`
-- `POST /v1/projects/{projectId}/sprints`
-- `GET /v1/projects/{projectId}/sprints/{sprintId}`
-- `PATCH /v1/projects/{projectId}/sprints/{sprintId}`
-- `POST /v1/projects/{projectId}/sprints/{sprintId}/close`
+- `PUT /v1/issues/{issueId}/target-version`，body 为 `version_id`。
+- `DELETE /v1/issues/{issueId}/target-version`。
+- Issue 列表支持 `target_version_id` 过滤：
+  `GET /v1/projects/{projectId}/issues?target_version_id=ver-xxxxxxxx`。
+- Issue 详情增加：
+  - `target_version_id`：目标版本 id；空 = 未分配。
+  - `target_version`：`version_id`、`name`、`semantic_version`、`state`、`starts_at_ms`、`ends_at_ms`、`released_at_ms`；没有则为 `null`。
 
-### 4.3 Issue 关联
+### 4.3 版本列表读模型
 
-- `PUT /v1/issues/{issueId}/sprint`，body 为 `sprint_id`。
-- `DELETE /v1/issues/{issueId}/sprint`。
-- `POST /v1/issues/{issueId}/versions`，body 为 `version_id`、`relation`。
-- `DELETE /v1/issues/{issueId}/versions/{versionId}`。
+`GET .../versions` 返回：
 
-### 4.4 读接口扩展
+- `items`：版本数组，每个版本带 `counts` 与 `progress`。
+- `unassigned_count`：项目内还没有目标版本的未归档 Issue 数（看板「未分配」桶）。
 
-- Issue 列表支持 `sprint_id`、`version_id` 过滤。
-- Issue 详情增加 `sprint` 摘要和 `versions` 数组。
-- Task 响应增加继承的 `sprint` 和 `versions`，并标注 `inherited_from: issue`。
-- Sprint 详情可以返回 Issue 计数和完成计数，但不返回完整 Issue 列表；列表走 Issue 过滤接口。
+排序固定为「当前 → 计划 → 已归档」，同状态内按计划开始时间、创建顺序。
 
-### 4.5 权限
+### 4.4 计数与进度
 
-- Version/Sprint 的创建、修改、关闭：项目 `owner`、`maintainer`。
-- Issue 关联 Sprint/Version：项目 `developer` 及以上，且必须能编辑该 Issue。
-- 关闭 Sprint、发布 Version：`maintainer` 及以上；发布是不可逆动作，建议走审批。
-- 普通成员只能读。
+每个版本的 `counts`：
+
+- `open`
+- `in_progress`
+- `resolved`（等待验收，不算完成）
+- `done`
+- `archived`（单列，不计入完成率分母）
+- `other`（历史未知状态的防御位）
+
+`progress`：
+
+- `done`：完成数。
+- `total`：非归档 Issue 总数。
+- `percent`：`done / total` 四舍五入；`total=0` 时为 `0`。
+
+进度由读侧计算，不存一个会过期的 `progress` 字段。
 
 ---
 
-## 五、迁移与上线
+## 五、权限
 
-- 只加表、加索引、加可空关联，不改 `issues` 现有列。
-- 不需要回填历史；没有版本/Sprint 的 Issue 保持为空。
-- 迁移幂等；`ensure_schema()` 与迁移器建同样的结构；schema 清单增加新表检查。
-- 用 `schema_flags.version_sprint_v1` 标记迁移完成，避免重复执行。
+- 读版本：项目 `reporter` 及以上（`version:read`）。
+- 建 / 改 / 启动 / 归档版本：项目 `maintainer` 及以上（`version:manage`）。
+- 设置 / 清空 Issue 目标版本：项目 `developer` 及以上（`issue:set_target_version`）。
+- 非成员 / 项目不存在：404（不泄露存在性）。
+- 是成员但角色不足：403 `forbidden_role`。
+
+---
+
+## 六、迁移与上线
+
+- 只加表、加索引，不改 `issues` 现有列；不需要回填历史。
+- `ensure_schema()` 幂等建表：`project_versions`、`issue_versions`。
+- 新表已加入 `RUNTIME_REQUIRED_TABLES`，doctor 会检查缺表。
+- 没有版本 / 没有目标版本的历史 Issue 保持为空，读面返回 `null` 与空串，不伪造。
 - 上线顺序：
-  1. 建表和读接口。
-  2. 支持手工创建 Version/Sprint。
-  3. 支持 Issue 关联。
-  4. 支持列表过滤和燃尽统计。
-- Sprint 默认关闭，由项目开关启用；不要让所有项目一上来就背 Sprint 流程。
+  1. 建表与读接口。
+  2. 手工创建版本。
+  3. 设置 Issue 目标版本。
+  4. 列表过滤与进度统计。
 
 ---
 
-## 六、验收标准
+## 七、验收标准
 
-- 跨项目关联 Sprint/Version 被拒绝，错误码稳定。
-- 同一 Issue 连续加入两个活跃 Sprint 时，第二次被拒绝。
-- 关闭 Sprint 后不能再加 Issue；已加入的记录仍可读。
-- 发布 Version 后不能回退到 `active`；新建补丁版本可以。
-- Task 详情返回的 Sprint/Version 与 Issue 一致，且标注继承来源。
-- Issue 列表按 `sprint_id` 过滤只返回该 Sprint 的 Issue。
-- 归档 Sprint/Version 不删除历史关联。
-- 未启用 Sprint 的项目，现有 Issue 读写行为不变。
+- 同项目版本名重复被拒绝。
+- 同项目第二个 `current` 被拒绝，并返回当前版本 id。
+- `ends_at_ms < starts_at_ms` 被拒绝。
+- 归档有未完成 target Issue 的版本时，未带 `force` 被拒绝；`force` 无 `reason` 被拒绝。
+- 已归档版本不能再被设置为目标版本。
+- 换目标版本后，旧关系仍有 `removed_at_ms`，新关系是唯一 active target。
+- Issue 详情返回目标版本摘要；未分配返回 `null`。
+- `target_version_id` 过滤只返回该版本的 Issue。
+- `resolved` 不计入 `progress.done`；`archived` 不计入分母。
 
 ---
 
-## 七、风险
+## 八、Sprint（未实现）
 
-- **Sprint 是流程能力，不是数据能力**。连续流团队强制 Sprint 会增加空转；默认关闭，按项目启用。
-- **版本关系容易过度建模**。第一版只保留 affects、fixes、targets，不引入 release train、environment 等维度。
-- **版本号格式不统一**。`semantic_version` 只做展示和排序辅助，不做强校验；真正的发布标识用 `version_id`。
-- **Task 继承的边界**。如果未来出现「任务跨 Sprint」的真实需求，再引入覆盖字段；不要现在预埋一个永远为空的列。
+Sprint 回答「这一段时间团队承诺做什么」，与 Version 是两个维度，不合并。
+
+第一版不做 Sprint。后续如启动，沿用独立实体 `project_sprints` + `issue_sprints` 的方向，并保持：
+
+- 同项目同一时间最多一个 `active` Sprint。
+- `closed` 后只读。
+- Sprint 必须与 Issue 同项目。
+- Sprint 默认关闭，由项目开关启用。
+
+不要把 Sprint 塞进 `project_versions`，也不要在 `issues` 上预埋一个永远为空的 `sprint_id`。

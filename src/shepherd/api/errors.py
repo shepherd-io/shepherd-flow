@@ -31,6 +31,10 @@ CODE_ACCOUNT_DISABLED = "account_disabled"
 CODE_FORBIDDEN_PROJECT = "forbidden_project"
 CODE_FORBIDDEN_ROLE = "forbidden_role"
 CODE_PROJECT_NOT_FOUND = "project_not_found"
+CODE_VERSION_NOT_FOUND = "version_not_found"
+CODE_VERSION_ARCHIVED = "version_archived"
+CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
+CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
 CODE_STORY_NOT_FOUND = "story_not_found"
 CODE_TASK_NOT_FOUND = "task_not_found"
 CODE_INTERNAL_ERROR = "internal_error"
@@ -163,6 +167,10 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_FORBIDDEN_PROJECT,
         CODE_FORBIDDEN_ROLE,
         CODE_PROJECT_NOT_FOUND,
+        CODE_VERSION_NOT_FOUND,
+        CODE_VERSION_ARCHIVED,
+        CODE_VERSION_STATE_CONFLICT,
+        CODE_VERSION_HAS_OPEN_ISSUES,
         CODE_STORY_NOT_FOUND,
         CODE_TASK_NOT_FOUND,
         CODE_INTERNAL_ERROR,

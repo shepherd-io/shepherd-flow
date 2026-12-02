@@ -60,10 +60,14 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "issue:read": "reporter",
     "issue:create": "reporter",
     "issue:comment": "reporter",
+    # 版本读：项目成员都能看目标版本与进度
+    "version:read": "reporter",
     # developer
     "task:read_own": "developer",
     "task:claim": "developer",
     "delivery:submit": "developer",
+    # Issue 关联目标版本：改的是工作项的计划归属，与交付同档
+    "issue:set_target_version": "developer",
     # maintainer
     "task:read": "maintainer",
     "task:dispatch": "maintainer",
@@ -72,6 +76,8 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "delivery:reject": "maintainer",
     "acceptance:accept": "maintainer",
     "acceptance:verdict": "maintainer",
+    # 版本创建 / 修改 / 启动 / 归档：与派发、验收同档
+    "version:manage": "maintainer",
     # 036 阶段 4 · 联调 Gate：Flow 角色上的 Integrator（**不是**完成确认人）。
     # 与验收同档（maintainer）：判的是「多角色产出能不能协同工作」，不是自己的活。
     "issue:gate_decide": "maintainer",

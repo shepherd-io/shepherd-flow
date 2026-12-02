@@ -293,6 +293,202 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /v1/projects/{projectId}/versions:
+    get:
+      tags: [read]
+      summary: 项目版本列表（target version；含目标 Issue 计数）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: state
+          in: query
+          schema:
+            type: string
+            enum: [planned, current, archived]
+            description: 不传 = 全部；当前 → 计划 → 已归档排序
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VersionPage"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    post:
+      tags: [delivery]
+      summary: 建项目版本（一律从 planned 开始；version:manage）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VersionCreateInput"}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Version"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/versions/{versionId}:
+    get:
+      tags: [read]
+      summary: 单个项目版本（含目标 Issue 计数）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: versionId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Version"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    patch:
+      tags: [delivery]
+      summary: 改版本的计划字段（name / 时间 / 说明；状态只走 start/archive）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: versionId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VersionUpdateInput"}
+      responses:
+        "200":
+          description: 已更新
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Version"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /v1/projects/{projectId}/versions/{versionId}/start:
+    post:
+      tags: [delivery]
+      summary: 启动版本（planned → current；同项目最多一个 current）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: versionId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: 已启动
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Version"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /v1/projects/{projectId}/versions/{versionId}/archive:
+    post:
+      tags: [delivery]
+      summary: 归档版本（有未完成 target Issue 时需 force + reason）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: versionId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VersionArchiveInput"}
+      responses:
+        "200":
+          description: 已归档
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Version"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /v1/issues/{issueId}/target-version:
+    put:
+      tags: [delivery]
+      summary: 设置 Issue 的目标版本（换版本保留历史）
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/IssueTargetVersionInput"}
+      responses:
+        "200":
+          description: 已设置
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueTargetVersionResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+    delete:
+      tags: [delivery]
+      summary: 清空 Issue 的目标版本（历史关系保留 removed_at）
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 已清空（原本没有目标版本也返回 200）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueTargetVersionResult"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
   /v1/projects/{projectId}/issues/{issueNumber}:
     get:
       tags: [read]
@@ -1217,6 +1413,10 @@ components:
             - not_task_responsible
             - not_task_assignee
             - project_not_found
+            - version_not_found
+            - version_archived
+            - version_state_conflict
+            - version_has_open_issues
             - story_not_found
             - task_not_found
             - already_claimed
@@ -1345,6 +1545,130 @@ components:
           items: {$ref: "#/components/schemas/Project"}
         next_cursor: {type: [string, "null"]}
 
+    Version:
+      type: object
+      description: >-
+        项目级目标版本（target version）。`state` 只有 planned/current/archived；
+        `released_at_ms` 是独立可空事实，**不是状态**（目标版本可能从未发布）。
+      properties:
+        version_id: {type: string}
+        project_id: {type: string}
+        name: {type: string, description: 项目内唯一展示名}
+        semantic_version: {type: string, description: 仅展示/排序，不强制格式}
+        state:
+          type: string
+          enum: [planned, current, archived]
+          description: planned=未开始 / current=当前 / archived=已归档
+        description: {type: string}
+        owner_uid: {type: string}
+        sequence: {type: integer}
+        starts_at_ms:
+          type: [integer, "null"]
+          description: 计划开始时间（UTC epoch 毫秒）；null = 未计划
+        ends_at_ms:
+          type: [integer, "null"]
+          description: 计划结束时间；null = 未计划
+        released_at_ms:
+          type: [integer, "null"]
+          description: 正式发布事实；与 state 独立
+        archived_at_ms:
+          type: [integer, "null"]
+        archive_reason: {type: string}
+        created_by: {type: string}
+        created_at_ms: {type: integer}
+        updated_at_ms: {type: integer}
+        revision: {type: integer}
+        counts:
+          type: object
+          description: 目标 Issue 按状态计数；resolved 是等待验收，不算完成
+          properties:
+            open: {type: integer}
+            in_progress: {type: integer}
+            resolved: {type: integer}
+            done: {type: integer}
+            archived: {type: integer, description: 单列，不计入完成率分母}
+            other: {type: integer, description: 历史未知状态的防御位}
+        progress:
+          type: object
+          properties:
+            done: {type: integer}
+            total: {type: integer, description: 非归档 Issue 总数}
+            percent: {type: integer, description: done / total 四舍五入；total=0 时为 0}
+
+    VersionPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Version"}
+        unassigned_count:
+          type: integer
+          description: 项目内还没有目标版本的未归档 Issue 数（看板「未分配」桶）
+
+    VersionCreateInput:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: {type: string, description: 项目内唯一；必填}
+        semantic_version: {type: string}
+        description: {type: string}
+        owner_uid: {type: string}
+        starts_at_ms: {type: [integer, "null"], description: 计划开始（UTC 毫秒）}
+        ends_at_ms: {type: [integer, "null"], description: 计划结束；不得早于 starts_at_ms}
+
+    VersionUpdateInput:
+      type: object
+      additionalProperties: false
+      description: >-
+        只改计划字段；状态只走 start/archive。时间字段显式传 null = 清空。
+      properties:
+        name: {type: string}
+        semantic_version: {type: string}
+        description: {type: string}
+        owner_uid: {type: string}
+        starts_at_ms: {type: [integer, "null"]}
+        ends_at_ms: {type: [integer, "null"]}
+        released_at_ms: {type: [integer, "null"], description: 正式发布事实，可置空}
+
+    VersionArchiveInput:
+      type: object
+      additionalProperties: false
+      properties:
+        force:
+          type: boolean
+          description: 有未完成 target Issue 时必须 true，并同时给 reason
+        reason: {type: string}
+
+    IssueTargetVersionInput:
+      type: object
+      required: [version_id]
+      additionalProperties: false
+      properties:
+        version_id: {type: string}
+
+    IssueTargetVersionResult:
+      type: object
+      properties:
+        issue_id: {type: string}
+        target_version:
+          oneOf:
+            - $ref: "#/components/schemas/IssueTargetVersion"
+            - type: "null"
+        changed: {type: boolean}
+
+    IssueTargetVersion:
+      type: object
+      description: Issue 详情里的目标版本摘要（关系表 active target 投影）
+      properties:
+        version_id: {type: string}
+        name: {type: string}
+        semantic_version: {type: string}
+        state: {type: string, enum: [planned, current, archived]}
+        starts_at_ms: {type: [integer, "null"]}
+        ends_at_ms: {type: [integer, "null"]}
+        released_at_ms: {type: [integer, "null"]}
+
     Issue:
       type: object
       properties:
@@ -1437,6 +1761,14 @@ components:
             active 主 Flow 投影（`binding_role='primary' AND state='active'`）。
             没有主 Flow（无绑定 / 全部 supersede / 只有未分类行）⇒ `null`。
             调用方**不需要**自己从 `flow_bindings` 历史里猜主次。
+        target_version_id:
+          type: string
+          description: 目标版本 id；空 = 未分配（关系表 active target 投影）
+        target_version:
+          oneOf:
+            - $ref: "#/components/schemas/IssueTargetVersion"
+            - type: "null"
+          description: 目标版本摘要；没有 ⇒ null（不伪造「未分配」对象）
         updated_at_ms: {type: integer}
         created_at_ms: {type: integer}
         gates:

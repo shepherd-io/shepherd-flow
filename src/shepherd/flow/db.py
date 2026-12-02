@@ -346,6 +346,10 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "project_members",
     "pending_grants",
     "project_field_defs",
+    # 项目版本（target version）：项目级实体 + Issue 目标关系。
+    # 版本不是 Issue 上的单值字符串 —— 关系表保留换版本的历史。
+    "project_versions",
+    "issue_versions",
     "task_dependencies",
     "flow_phase_edges",
     # 036 阶段 4：联调 Gate 结论（只追加；空表 = 该 Issue 还没有结论，不是「没有 Gate」）
@@ -840,6 +844,70 @@ def ensure_schema(path: str | None = None) -> None:
         -- §十「唯一默认（primary）+ 多路径在搜索侧聚合」⇒ 项目内 primary 唯一
         CREATE UNIQUE INDEX IF NOT EXISTS idx_pp_primary ON project_paths(project_id)
             WHERE role = 'primary';
+
+        -- 项目版本（target version）· Project versions
+        -- 依据：docs/design/version-and-sprint.md（v1 只做 Version，Sprint 后置）
+        --
+        -- 🔴 为什么不是 ``issues.version`` 单列：
+        --   ① 一个 Issue 可能同时 target / fixes / affects 多个版本；
+        --   ② 版本有状态（planned/current/archived）与发布事实，需要独立实体；
+        --   ③ 换目标版本要保留历史 ⇒ 关系表写 removed_at_ms，不覆盖单值。
+        --
+        -- 状态口径（已定稿）：
+        --   planned  = 未开始；current = 当前；archived = 已归档。
+        --   ``released_at_ms`` 是独立可空事实，**不是状态** —— 目标版本可能从未发布。
+        --   状态只由显式 start / archive 迁移，不按时间自动跳。
+        CREATE TABLE IF NOT EXISTS project_versions (
+            version_id       TEXT PRIMARY KEY,
+            project_id       TEXT NOT NULL,
+            name             TEXT NOT NULL,                  -- 项目内展示名，唯一
+            semantic_version TEXT NOT NULL DEFAULT '',       -- 可空；仅展示/排序，不强制格式
+            state            TEXT NOT NULL DEFAULT 'planned'
+                             CHECK (state IN ('planned', 'current', 'archived')),
+            starts_at_ms     INTEGER,                        -- 计划开始（可空）
+            ends_at_ms       INTEGER,                        -- 计划结束（可空）
+            released_at_ms   INTEGER,                        -- 正式发布事实（可空；与 state 独立）
+            archived_at_ms   INTEGER,                        -- 归档事实（可空）
+            archive_reason   TEXT NOT NULL DEFAULT '',       -- 强制归档时的原因
+            description      TEXT NOT NULL DEFAULT '',
+            owner_uid        TEXT NOT NULL DEFAULT '',
+            sequence         INTEGER NOT NULL DEFAULT 0,     -- 项目内稳定排序
+            created_by       TEXT NOT NULL DEFAULT '',
+            created_at_ms    INTEGER NOT NULL,
+            updated_at_ms    INTEGER NOT NULL,
+            revision         INTEGER NOT NULL DEFAULT 0,
+            CHECK (starts_at_ms IS NULL OR ends_at_ms IS NULL OR ends_at_ms >= starts_at_ms),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pv_project_name
+            ON project_versions(project_id, name);
+        -- 同一项目最多一个 current：状态迁移由命令层校验，索引做并发兜底。
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pv_one_current
+            ON project_versions(project_id) WHERE state = 'current';
+        CREATE INDEX IF NOT EXISTS idx_pv_project_order
+            ON project_versions(project_id, state, starts_at_ms, sequence, version_id);
+
+        -- Issue ↔ 版本关系。v1 只有 ``target``；affects / fixes 后置。
+        -- 同一 Issue 最多一个 active target（部分唯一索引），换版本 = 先写移除再新增。
+        CREATE TABLE IF NOT EXISTS issue_versions (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            issue_id     TEXT NOT NULL,
+            version_id   TEXT NOT NULL,
+            relation     TEXT NOT NULL DEFAULT 'target'
+                         CHECK (relation IN ('target')),
+            added_at_ms  INTEGER NOT NULL,
+            added_by     TEXT NOT NULL DEFAULT '',
+            removed_at_ms INTEGER,
+            removed_by   TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE,
+            FOREIGN KEY (version_id) REFERENCES project_versions(version_id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_iv_one_active_target
+            ON issue_versions(issue_id, relation) WHERE removed_at_ms IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_iv_version_active
+            ON issue_versions(version_id, relation, removed_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_iv_issue_history
+            ON issue_versions(issue_id, id);
 
         -- idx_issue_key 同理：等 issue_key 补列后再建（034 块）
         -- ⚠️ 旧绑定表 legacy_story_project_bindings 已退役：新库不再建表。

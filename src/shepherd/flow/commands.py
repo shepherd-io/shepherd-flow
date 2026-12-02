@@ -72,6 +72,7 @@ from shepherd.flow import issues as issue_store
 from shepherd.flow import lifecycle_policy
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
+from shepherd.flow import versions as version_store
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
 
@@ -81,6 +82,10 @@ CODE_TASK_NOT_FOUND = "task_not_found"
 CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
 CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
 CODE_PROJECT_NOT_FOUND = "project_not_found"
+CODE_VERSION_NOT_FOUND = "version_not_found"
+CODE_VERSION_ARCHIVED = "version_archived"
+CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
+CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
 CODE_ALREADY_CLAIMED = "already_claimed"
 CODE_NO_ACTIVE_CLAIM = "no_active_claim"
 CODE_STALE_FENCE = "stale_fence"
@@ -129,6 +134,12 @@ CODE_INTERNAL_ERROR = "internal_error"
 _IDEM_PATH = {
     "create_issue": "flow.commands.create_issue",
     "update_project": "flow.commands.update_project",
+    "create_version": "flow.commands.create_version",
+    "update_version": "flow.commands.update_version",
+    "start_version": "flow.commands.start_version",
+    "archive_version": "flow.commands.archive_version",
+    "set_target_version": "flow.commands.set_target_version",
+    "clear_target_version": "flow.commands.clear_target_version",
     "dispatch": "flow.commands.dispatch",
     "reassign": "flow.commands.reassign",
     "decline": "flow.commands.decline",
@@ -155,6 +166,24 @@ _IDEM_PATH = {
 _REQUIRED_TABLES = {
     "create_issue": ("project_members", "domain_events"),
     "update_project": ("projects", "project_members"),
+    "create_version": ("projects", "project_members", "project_versions", "domain_events"),
+    "update_version": ("projects", "project_members", "project_versions", "domain_events"),
+    "start_version": ("projects", "project_members", "project_versions", "domain_events"),
+    "archive_version": ("projects", "project_members", "project_versions", "domain_events"),
+    "set_target_version": (
+        "projects",
+        "project_members",
+        "project_versions",
+        "issue_versions",
+        "domain_events",
+    ),
+    "clear_target_version": (
+        "projects",
+        "project_members",
+        "project_versions",
+        "issue_versions",
+        "domain_events",
+    ),
     "dispatch": ("project_members", "domain_events"),
     "reassign": ("project_members", "task_claims", "domain_events"),
     "decline": ("project_members", "task_claims", "domain_events"),
@@ -206,6 +235,10 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_DELIVERY_NOT_FOUND: 404,
     CODE_ACCEPTANCE_NOT_FOUND: 404,
     CODE_PROJECT_NOT_FOUND: 404,
+    CODE_VERSION_NOT_FOUND: 404,
+    CODE_VERSION_ARCHIVED: 409,
+    CODE_VERSION_STATE_CONFLICT: 409,
+    CODE_VERSION_HAS_OPEN_ISSUES: 409,
     CODE_ALREADY_CLAIMED: 409,
     CODE_NO_ACTIVE_CLAIM: 409,
     CODE_STALE_FENCE: 409,
@@ -1201,6 +1234,855 @@ def update_project(
             f"约束冲突：{exc}",
             reason="invalid_operating_mode",
         )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ①c 项目版本（target version）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 版本时间字段的合法边界：None 是「未计划」，整数是 UTC epoch 毫秒。
+def _version_ms(value: Any, field: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field} 必须是整数毫秒")
+    return int(value)
+
+
+def _read_project_version(
+    conn: sqlite3.Connection, project_id: str, version_id: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM project_versions WHERE project_id = ? AND version_id = ?",
+        (str(project_id), str(version_id)),
+    ).fetchone()
+
+
+def _read_issue_ref(conn: sqlite3.Connection, issue_ref: str) -> sqlite3.Row | None:
+    ref = str(issue_ref or "").strip()
+    if not ref:
+        return None
+    return conn.execute(
+        "SELECT * FROM issues"
+        " WHERE (id = ? OR issue_key = ?) AND deleted_at_ms IS NULL LIMIT 1",
+        (ref, ref.upper()),
+    ).fetchone()
+
+
+def _version_projection(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    counts = version_store.counts_for(
+        conn, str(row["project_id"]), [str(row["version_id"])]
+    )
+    return version_store.version_row(
+        row, counts.get(str(row["version_id"]))
+    )
+
+
+def _target_projection(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "version_id": str(row["version_id"] or ""),
+        "name": str(row["name"] or ""),
+        "semantic_version": str(row["semantic_version"] or ""),
+        "state": str(row["state"] or version_store.VERSION_STATE_PLANNED),
+        "starts_at_ms": int(row["starts_at_ms"]) if row["starts_at_ms"] is not None else None,
+        "ends_at_ms": int(row["ends_at_ms"]) if row["ends_at_ms"] is not None else None,
+        "released_at_ms": (
+            int(row["released_at_ms"]) if row["released_at_ms"] is not None else None
+        ),
+    }
+
+
+def _current_target(conn: sqlite3.Connection, issue_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT iv.id AS link_id, iv.version_id AS version_id,"
+        " v.name AS name, v.semantic_version AS semantic_version, v.state AS state,"
+        " v.starts_at_ms AS starts_at_ms, v.ends_at_ms AS ends_at_ms,"
+        " v.released_at_ms AS released_at_ms"
+        " FROM issue_versions iv"
+        " JOIN project_versions v ON v.version_id = iv.version_id"
+        " WHERE iv.issue_id = ? AND iv.relation = 'target' AND iv.removed_at_ms IS NULL"
+        " LIMIT 1",
+        (str(issue_id),),
+    ).fetchone()
+
+
+def create_version(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    name: str,
+    semantic_version: str = "",
+    description: str = "",
+    owner_uid: str = "",
+    starts_at_ms: int | None = None,
+    ends_at_ms: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """建项目版本（``POST /v1/projects/{projectId}/versions``，``version:manage``）。
+
+    新版本一律从 ``planned`` 开始：``current`` 必须由显式 ``start`` 产生，
+    不在创建时静默抢占「当前版本」。
+    """
+    project_s = str(project_id or "").strip()
+    name_s = str(name or "").strip()
+    if not project_s or not name_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 name 必填")
+    try:
+        start_ms = _version_ms(starts_at_ms, "starts_at_ms")
+        end_ms = _version_ms(ends_at_ms, "ends_at_ms")
+    except ValueError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc))
+    if start_ms is not None and end_ms is not None and end_ms < start_ms:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "ends_at_ms 不能早于 starts_at_ms",
+            reason="invalid_version_window",
+        )
+
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "name": name_s,
+        "semantic_version": str(semantic_version or ""),
+        "description": str(description or ""),
+        "owner_uid": str(owner_uid or ""),
+        "starts_at_ms": start_ms,
+        "ends_at_ms": end_ms,
+    }
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "create_version")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="version:manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            if not _project_exists(work, project_s):
+                return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            key, early = _idem_begin(work, credential, "create_version", body, idempotency_key)
+            if early is not None:
+                return early
+
+            version_id = f"ver-{uuid.uuid4().hex[:8]}"
+            sequence = int(
+                work.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1 FROM project_versions"
+                    " WHERE project_id = ?",
+                    (project_s,),
+                ).fetchone()[0]
+                or 1
+            )
+            work.execute(
+                "INSERT INTO project_versions"
+                " (version_id, project_id, name, semantic_version, state,"
+                "  starts_at_ms, ends_at_ms, description, owner_uid, sequence,"
+                "  created_by, created_at_ms, updated_at_ms, revision)"
+                " VALUES (?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                (
+                    version_id,
+                    project_s,
+                    name_s,
+                    str(semantic_version or ""),
+                    start_ms,
+                    end_ms,
+                    str(description or ""),
+                    str(owner_uid or ""),
+                    sequence,
+                    subject.uid,
+                    now,
+                    now,
+                ),
+            )
+            _emit(
+                work,
+                "version.created",
+                "version",
+                version_id,
+                subject=subject,
+                project_id=project_s,
+                after_rev=0,
+                payload={
+                    "name": name_s,
+                    "semantic_version": str(semantic_version or ""),
+                    "state": version_store.VERSION_STATE_PLANNED,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            row = _read_project_version(work, project_s, version_id)
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {"version": _version_projection(work, row), "changed": True},
+                revision=0,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"版本约束冲突：{exc}",
+            reason="duplicate_version_name",
+        )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def update_version(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    version_id: str,
+    name: str | None = None,
+    semantic_version: str | None = None,
+    description: str | None = None,
+    owner_uid: str | None = None,
+    starts_at_ms: int | None = None,
+    ends_at_ms: int | None = None,
+    released_at_ms: int | None = None,
+    clear_starts_at_ms: bool = False,
+    clear_ends_at_ms: bool = False,
+    clear_released_at_ms: bool = False,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改版本的计划字段（``PATCH``，``version:manage``）。
+
+    状态、``archived_at_ms`` 不在这里改：状态只走 ``start`` / ``archive``。
+    ``released_at_ms`` 是独立事实，可随 PATCH 写入或清空（与 state 无关）。
+    """
+    project_s = str(project_id or "").strip()
+    version_s = str(version_id or "").strip()
+    if not project_s or not version_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 version_id 必填")
+    if name is not None and not str(name).strip():
+        return _fail(CODE_INVALID_ARGUMENT, "name 不能为空")
+    try:
+        start_arg = _version_ms(starts_at_ms, "starts_at_ms")
+        end_arg = _version_ms(ends_at_ms, "ends_at_ms")
+        released_arg = _version_ms(released_at_ms, "released_at_ms")
+    except ValueError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc))
+
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "version_id": version_s,
+        "name": name,
+        "semantic_version": semantic_version,
+        "description": description,
+        "owner_uid": owner_uid,
+        "starts_at_ms": start_arg,
+        "ends_at_ms": end_arg,
+        "released_at_ms": released_arg,
+        "clear_starts_at_ms": bool(clear_starts_at_ms),
+        "clear_ends_at_ms": bool(clear_ends_at_ms),
+        "clear_released_at_ms": bool(clear_released_at_ms),
+    }
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_version")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="version:manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = _read_project_version(work, project_s, version_s)
+            if row is None:
+                return _fail(CODE_VERSION_NOT_FOUND, f"version={version_s}")
+            key, early = _idem_begin(work, credential, "update_version", body, idempotency_key)
+            if early is not None:
+                return early
+            if str(row["state"] or "") == version_store.VERSION_STATE_ARCHIVED:
+                return _fail(
+                    CODE_VERSION_ARCHIVED,
+                    "已归档版本只读",
+                    reason="version_archived",
+                )
+
+            current_rev = _revision_of(row)
+            expected = current_rev if expected_revision is None else int(expected_revision)
+            if expected != current_rev:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current_rev}",
+                    current_revision=current_rev,
+                )
+
+            sets: list[str] = []
+            params: list[Any] = []
+            changed_fields: list[str] = []
+
+            def _set(column: str, value: Any, field: str) -> None:
+                if value != row[column]:
+                    sets.append(f"{column} = ?")
+                    params.append(value)
+                    changed_fields.append(field)
+
+            if name is not None:
+                _set("name", str(name).strip(), "name")
+            if semantic_version is not None:
+                _set("semantic_version", str(semantic_version), "semantic_version")
+            if description is not None:
+                _set("description", str(description), "description")
+            if owner_uid is not None:
+                _set("owner_uid", str(owner_uid).strip(), "owner_uid")
+
+            new_start = None if clear_starts_at_ms else (
+                start_arg if start_arg is not None else row["starts_at_ms"]
+            )
+            new_end = None if clear_ends_at_ms else (
+                end_arg if end_arg is not None else row["ends_at_ms"]
+            )
+            if new_start is not None and new_end is not None and int(new_end) < int(new_start):
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "ends_at_ms 不能早于 starts_at_ms",
+                    reason="invalid_version_window",
+                )
+            if clear_starts_at_ms:
+                _set("starts_at_ms", None, "starts_at_ms")
+            elif start_arg is not None:
+                _set("starts_at_ms", start_arg, "starts_at_ms")
+            if clear_ends_at_ms:
+                _set("ends_at_ms", None, "ends_at_ms")
+            elif end_arg is not None:
+                _set("ends_at_ms", end_arg, "ends_at_ms")
+            if clear_released_at_ms:
+                _set("released_at_ms", None, "released_at_ms")
+            elif released_arg is not None:
+                _set("released_at_ms", released_arg, "released_at_ms")
+
+            if not changed_fields:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"version": _version_projection(work, row), "changed": False},
+                    revision=current_rev,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            next_rev = current_rev + 1
+            work.execute(
+                f"UPDATE project_versions SET {', '.join(sets)},"
+                " updated_at_ms = ?, revision = ?"
+                " WHERE project_id = ? AND version_id = ?",
+                (*params, now, next_rev, project_s, version_s),
+            )
+            _emit(
+                work,
+                "version.updated",
+                "version",
+                version_s,
+                subject=subject,
+                project_id=project_s,
+                before_rev=current_rev,
+                after_rev=next_rev,
+                payload={"fields": changed_fields},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            updated = _read_project_version(work, project_s, version_s)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"version": _version_projection(work, updated), "changed": True},
+                revision=next_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"版本约束冲突：{exc}",
+            reason="duplicate_version_name",
+        )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def start_version(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    version_id: str,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """把版本从 ``planned`` 迁到 ``current``（``POST .../start``）。
+
+    不做时间自动迁移：即使到了 ``starts_at_ms``，也必须有人显式启动。
+    同一项目最多一个 ``current``；已经有一个当前版本时返回 409。
+    """
+    project_s = str(project_id or "").strip()
+    version_s = str(version_id or "").strip()
+    if not project_s or not version_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 version_id 必填")
+    now = _now(now_ms)
+    body = {"project_id": project_s, "version_id": version_s}
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "start_version")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="version:manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = _read_project_version(work, project_s, version_s)
+            if row is None:
+                return _fail(CODE_VERSION_NOT_FOUND, f"version={version_s}")
+            key, early = _idem_begin(work, credential, "start_version", body, idempotency_key)
+            if early is not None:
+                return early
+            state = str(row["state"] or "")
+            if state == version_store.VERSION_STATE_ARCHIVED:
+                return _fail(
+                    CODE_VERSION_ARCHIVED,
+                    "已归档版本不能启动",
+                    reason="version_archived",
+                )
+            current_rev = _revision_of(row)
+            expected = current_rev if expected_revision is None else int(expected_revision)
+            if expected != current_rev:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current_rev}",
+                    current_revision=current_rev,
+                )
+            if state == version_store.VERSION_STATE_CURRENT:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"version": _version_projection(work, row), "changed": False},
+                    revision=current_rev,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            current = work.execute(
+                "SELECT version_id FROM project_versions"
+                " WHERE project_id = ? AND state = 'current' LIMIT 1",
+                (project_s,),
+            ).fetchone()
+            if current is not None and str(current["version_id"]) != version_s:
+                return _fail(
+                    CODE_VERSION_STATE_CONFLICT,
+                    "项目已有当前版本；请先归档它",
+                    reason="current_exists",
+                    current_version_id=str(current["version_id"]),
+                )
+
+            next_rev = current_rev + 1
+            work.execute(
+                "UPDATE project_versions SET state = 'current', updated_at_ms = ?,"
+                " revision = ? WHERE project_id = ? AND version_id = ?",
+                (now, next_rev, project_s, version_s),
+            )
+            _emit(
+                work,
+                "version.started",
+                "version",
+                version_s,
+                subject=subject,
+                project_id=project_s,
+                before_rev=current_rev,
+                after_rev=next_rev,
+                payload={"from": state, "to": version_store.VERSION_STATE_CURRENT},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            updated = _read_project_version(work, project_s, version_s)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"version": _version_projection(work, updated), "changed": True},
+                revision=next_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_VERSION_STATE_CONFLICT,
+            f"当前版本唯一约束冲突：{exc}",
+            reason="current_exists",
+        )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def archive_version(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    version_id: str,
+    force: bool = False,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """归档版本（``POST .../archive``）。
+
+    默认要求该版本没有未完成的 target Issue；``force=True`` 才允许带原因
+    强行归档。强归档的原因与当时计数都会写进事件和 ``archive_reason``。
+    """
+    project_s = str(project_id or "").strip()
+    version_s = str(version_id or "").strip()
+    reason_s = str(reason or "").strip()
+    if not project_s or not version_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 version_id 必填")
+    if force and not reason_s:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "强制归档必须填写 reason",
+            reason="archive_reason_required",
+        )
+    now = _now(now_ms)
+    body = {"project_id": project_s, "version_id": version_s, "force": bool(force)}
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "archive_version")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="version:manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = _read_project_version(work, project_s, version_s)
+            if row is None:
+                return _fail(CODE_VERSION_NOT_FOUND, f"version={version_s}")
+            key, early = _idem_begin(work, credential, "archive_version", body, idempotency_key)
+            if early is not None:
+                return early
+            current_rev = _revision_of(row)
+            expected = current_rev if expected_revision is None else int(expected_revision)
+            if expected != current_rev:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current_rev}",
+                    current_revision=current_rev,
+                )
+            if str(row["state"] or "") == version_store.VERSION_STATE_ARCHIVED:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"version": _version_projection(work, row), "changed": False},
+                    revision=current_rev,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            open_count = int(
+                work.execute(
+                    "SELECT COUNT(*) FROM issue_versions iv"
+                    " JOIN issues s ON s.id = iv.issue_id"
+                    " WHERE iv.version_id = ? AND iv.relation = 'target'"
+                    "   AND iv.removed_at_ms IS NULL"
+                    "   AND s.deleted_at_ms IS NULL"
+                    "   AND s.status NOT IN ('done', 'archived')",
+                    (version_s,),
+                ).fetchone()[0]
+                or 0
+            )
+            if open_count and not force:
+                return _fail(
+                    CODE_VERSION_HAS_OPEN_ISSUES,
+                    "版本还有未完成的 target Issue",
+                    open_issue_count=open_count,
+                )
+
+            next_rev = current_rev + 1
+            work.execute(
+                "UPDATE project_versions SET state = 'archived', archived_at_ms = ?,"
+                " archive_reason = ?, updated_at_ms = ?, revision = ?"
+                " WHERE project_id = ? AND version_id = ?",
+                (now, reason_s, now, next_rev, project_s, version_s),
+            )
+            _emit(
+                work,
+                "version.archived",
+                "version",
+                version_s,
+                subject=subject,
+                project_id=project_s,
+                before_rev=current_rev,
+                after_rev=next_rev,
+                payload={
+                    "from": str(row["state"] or ""),
+                    "to": version_store.VERSION_STATE_ARCHIVED,
+                    "open_issue_count": open_count,
+                    "forced": bool(force),
+                    "reason": reason_s,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            updated = _read_project_version(work, project_s, version_s)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"version": _version_projection(work, updated), "changed": True},
+                revision=next_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def set_target_version(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    version_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """设置 Issue 的目标版本（``PUT /v1/issues/{issueId}/target-version``）。
+
+    换版本保留历史：旧关联写 ``removed_at_ms``，新关联新增一行。版本必须与
+    Issue 同项目；已归档版本不能作为新目标。
+    """
+    issue_ref = str(issue_id or "").strip()
+    version_s = str(version_id or "").strip()
+    if not issue_ref or not version_s:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 与 version_id 必填")
+    now = _now(now_ms)
+    body = {"issue_id": issue_ref, "version_id": version_s}
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "set_target_version")
+            if broken is not None:
+                return broken
+            issue = _read_issue_ref(work, issue_ref)
+            if issue is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_ref}")
+            project_s = str(issue["project_id"] or "")
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="issue:set_target_version",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            if str(issue["status"] or "") == "archived":
+                return _fail(CODE_ISSUE_ARCHIVED, "已归档 Issue 不能改目标版本")
+            version = _read_project_version(work, project_s, version_s)
+            if version is None:
+                return _fail(CODE_VERSION_NOT_FOUND, f"version={version_s}")
+            if str(version["state"] or "") == version_store.VERSION_STATE_ARCHIVED:
+                return _fail(
+                    CODE_VERSION_ARCHIVED,
+                    "已归档版本不能作为目标版本",
+                    reason="version_archived",
+                )
+            key, early = _idem_begin(work, credential, "set_target_version", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current = _current_target(work, str(issue["id"]))
+            if current is not None and str(current["version_id"]) == version_s:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "issue_id": str(issue["id"]),
+                        "target_version": _target_projection(current),
+                        "changed": False,
+                    },
+                    revision=0,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            old_version_id = str(current["version_id"]) if current is not None else ""
+            if current is not None:
+                work.execute(
+                    "UPDATE issue_versions SET removed_at_ms = ?, removed_by = ?"
+                    " WHERE id = ?",
+                    (now, subject.uid, int(current["link_id"])),
+                )
+            work.execute(
+                "INSERT INTO issue_versions"
+                " (issue_id, version_id, relation, added_at_ms, added_by)"
+                " VALUES (?, ?, 'target', ?, ?)",
+                (str(issue["id"]), version_s, now, subject.uid),
+            )
+            _emit(
+                work,
+                "issue.target_version_changed",
+                "issue",
+                str(issue["id"]),
+                subject=subject,
+                project_id=project_s,
+                payload={"from": old_version_id, "to": version_s},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "issue_id": str(issue["id"]),
+                    "target_version": _target_projection(version),
+                    "changed": True,
+                },
+                revision=0,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_VERSION_STATE_CONFLICT,
+            f"目标版本约束冲突：{exc}",
+            reason="target_already_set",
+        )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def clear_target_version(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """清空 Issue 的目标版本（``DELETE /v1/issues/{issueId}/target-version``）。"""
+    issue_ref = str(issue_id or "").strip()
+    if not issue_ref:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填")
+    now = _now(now_ms)
+    body = {"issue_id": issue_ref}
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "clear_target_version")
+            if broken is not None:
+                return broken
+            issue = _read_issue_ref(work, issue_ref)
+            if issue is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_ref}")
+            project_s = str(issue["project_id"] or "")
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="issue:set_target_version",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            if str(issue["status"] or "") == "archived":
+                return _fail(CODE_ISSUE_ARCHIVED, "已归档 Issue 不能改目标版本")
+            key, early = _idem_begin(work, credential, "clear_target_version", body, idempotency_key)
+            if early is not None:
+                return early
+            current = _current_target(work, str(issue["id"]))
+            if current is None:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"issue_id": str(issue["id"]), "target_version": None, "changed": False},
+                    revision=0,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+            work.execute(
+                "UPDATE issue_versions SET removed_at_ms = ?, removed_by = ?"
+                " WHERE id = ?",
+                (now, subject.uid, int(current["link_id"])),
+            )
+            _emit(
+                work,
+                "issue.target_version_changed",
+                "issue",
+                str(issue["id"]),
+                subject=subject,
+                project_id=project_s,
+                payload={"from": str(current["version_id"]), "to": ""},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"issue_id": str(issue["id"]), "target_version": None, "changed": True},
+                revision=0,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
 # ══════════════════════════════════════════════════════════════════════════

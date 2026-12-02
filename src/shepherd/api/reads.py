@@ -30,10 +30,12 @@ from shepherd.flow import idempotency
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import pagination
 from shepherd.flow import phase_graph
+from shepherd.flow import versions as version_store
 
 #: 读动作名（与 ``authz.ACTION_MIN_ROLE`` 对应）。
 ACTION_PROJECT_READ = "project:read"
 ACTION_ISSUE_READ = "issue:read"
+ACTION_VERSION_READ = "version:read"
 ACTION_STORY_READ = ACTION_ISSUE_READ  # 兼容别名（deprecated）
 
 
@@ -162,7 +164,11 @@ def _issue_lifecycle_select(conn: sqlite3.Connection) -> str:
     return ", ".join(parts)
 
 
-def _issue_row(row: sqlite3.Row, primary_flow: dict[str, Any] | None = None) -> dict[str, Any]:
+def _issue_row(
+    row: sqlite3.Row,
+    primary_flow: dict[str, Any] | None = None,
+    target_version: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     keys = row.keys()
     issue_id = str(row["id"] or "")
 
@@ -208,6 +214,12 @@ def _issue_row(row: sqlite3.Row, primary_flow: dict[str, Any] | None = None) -> 
         ),
         "verification_evidence": _text("verification_evidence"),
         "flow": str(row["flow"] or ""),
+        # 目标版本：关系表的 active ``target`` 投影；没有 ⇒ None（不伪造「未分配」对象）。
+        # ``target_version_id`` 是扁平便捷键，详情与列表同一口径。
+        "target_version_id": (
+            str(target_version.get("version_id") or "") if target_version else ""
+        ),
+        "target_version": target_version,
         # 该状态允许的迁移动作（状态级；能不能由**这个人**做，由写入时判）。
         "available_actions": lifecycle_vocab.actions_for_status(
             str(row["status"] or "")
@@ -520,6 +532,65 @@ def list_projects(
     )
 
 
+# ── /v1/projects/{id}/versions ───────────────────────────────────────────
+
+def list_versions(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    state: str | None = None,
+) -> dict[str, Any]:
+    """项目版本列表（含目标 Issue 计数与「未分配」桶）。
+
+    版本数量远小于 Issue，第一版不做游标分页；排序固定为
+    「当前 → 计划 → 已归档」，同一状态内按计划开始时间、创建顺序。
+    """
+    state_filter = str(state or "").strip()
+    if state_filter and state_filter not in version_store.VERSION_STATES:
+        raise errors.invalid_argument(
+            "invalid_version_state", state=state_filter
+        )
+    params: list[Any] = [project_id]
+    clause = ""
+    if state_filter:
+        clause = " AND state = ?"
+        params.append(state_filter)
+    rows = conn.execute(
+        "SELECT * FROM project_versions WHERE project_id = ?" + clause +
+        " ORDER BY CASE state"
+        "   WHEN 'current' THEN 0 WHEN 'planned' THEN 1 ELSE 2 END,"
+        "   CASE WHEN starts_at_ms IS NULL THEN 1 ELSE 0 END,"
+        "   starts_at_ms, sequence, version_id",
+        tuple(params),
+    ).fetchall()
+    counts = version_store.counts_for(
+        conn, project_id, [str(row["version_id"] or "") for row in rows]
+    )
+    return {
+        "items": [
+            version_store.version_row(
+                row, counts.get(str(row["version_id"] or ""))
+            )
+            for row in rows
+        ],
+        "unassigned_count": version_store.unassigned_count(conn, project_id),
+    }
+
+
+def get_version(
+    conn: sqlite3.Connection, project_id: str, version_id: str
+) -> dict[str, Any] | None:
+    """单个项目版本（含计数）。不存在 / 不属于该项目 ⇒ ``None``。"""
+    row = conn.execute(
+        "SELECT * FROM project_versions WHERE project_id = ? AND version_id = ?",
+        (project_id, version_id),
+    ).fetchone()
+    if row is None:
+        return None
+    counts = version_store.counts_for(conn, project_id, [str(row["version_id"] or "")])
+    return version_store.version_row(row, counts.get(str(row["version_id"] or "")))
+
+
 # ── /v1/projects/{id}/stories ────────────────────────────────────────────
 
 def list_issues(
@@ -529,6 +600,7 @@ def list_issues(
     *,
     status: str | None = None,
     issue_type: str | None = None,
+    target_version_id: str | None = None,
     cursor: str | None = None,
     limit: Any = pagination.LIMIT_DEFAULT,
     action: str = ACTION_STORY_READ,
@@ -536,7 +608,8 @@ def list_issues(
 ) -> dict[str, Any]:
     """项目内 Story。成员判定与筛选**都在一条 SQL 里**（无「拉全量再筛」）。"""
     status_filter = (status or "").strip()
-    scope = f"stories:{project_id}:{status_filter}:{uid}"
+    target_filter = (target_version_id or "").strip()
+    scope = f"stories:{project_id}:{status_filter}:{target_filter}:{uid}"
     keys = decode_keyset(cursor, scope=scope, secret=secret)
     after_updated = str(keys[0]) if keys else ""
     after_id = str(keys[1]) if keys else ""
@@ -552,6 +625,13 @@ def list_issues(
     if type_filter:
         status_clause += " AND s.type = ?"
         params.append(type_filter)
+    if target_filter:
+        status_clause += (
+            " AND EXISTS (SELECT 1 FROM issue_versions iv"
+            "             WHERE iv.issue_id = s.id AND iv.version_id = ?"
+            "               AND iv.relation = 'target' AND iv.removed_at_ms IS NULL)"
+        )
+        params.append(target_filter)
     params.extend([after_updated, after_updated, after_id, page_size + 1])
 
     rows = conn.execute(
@@ -574,11 +654,16 @@ def list_issues(
     ).fetchall()
 
     primaries = _primary_flows_for(conn, [str(row["id"] or "") for row in rows])
+    targets = version_store.target_versions_for(
+        conn, [str(row["id"] or "") for row in rows]
+    )
     return _paginate(
         rows,
         limit=page_size,
         item_fn=lambda row: _issue_row(
-            row, primaries.get(str(row["id"] or ""))
+            row,
+            primaries.get(str(row["id"] or "")),
+            targets.get(str(row["id"] or "")),
         ),
         key_fn=lambda row: (row["updated_at"], row["id"]),
         scope=scope,
@@ -648,6 +733,12 @@ def get_issue(
 
     detail = _issue_row(row)
     resolved = str(row["id"])
+    detail["target_version"] = version_store.target_version_for(conn, resolved)
+    detail["target_version_id"] = (
+        str(detail["target_version"].get("version_id") or "")
+        if detail["target_version"]
+        else ""
+    )
     # 036：绑定历史 + 主 Flow 投影一起给出 —— 调用方不必自己从历史里猜主次。
     binding_rows = _select_binding_rows(conn, resolved)
     detail["flow_bindings"] = [_flow_binding_row(item) for item in binding_rows]
