@@ -14,8 +14,12 @@
    一样会变新），只比时间戳会把「启动中」判成「已就绪」—— 两个判据缺一不可。
 3. **一号多 profile 时拒绝盲重启** —— 同一单元若服务多个身份，必须显式 ``--unit``。
 
-单元名走 :func:`shepherd.deploy.service_unit.resolve_unit_name`（单一真源），
-CLI 不另拼。
+单元名走 :func:`shepherd.deploy.service_unit.resolve_unit_candidates`（单一真源）
+—— 它返回的是**候选表**（``shepherd-listener`` / ``shepherd-<p>-gateway`` /
+``shepherd-<p>``），本命令按顺序去 ``systemctl --user list-unit-files`` **探测**，
+命中即用。为什么不拿规范名去猜：线上六个网关单元是历史命名
+``shepherd-<p>-gateway.service``，只认规范名会让除管理员外全部误报「单元不存在」
+（2026-12 事故）。三个候选都不命中才报「单元不存在」，并把探测过的名字列出来。
 
 退出码：``0`` 就绪 / ``2`` 配置错（不重试：profile 不存在、单元不存在、权限拒绝）/
 ``4`` 起不来（已重启但超时未就绪，附 journal 末尾 20 行）。
@@ -32,7 +36,7 @@ import subprocess
 import sys
 import time
 
-from ..deploy.service_unit import resolve_unit_name
+from ..deploy.service_unit import resolve_unit_candidates
 from . import filesystem as fs
 
 EXIT_OK = 0
@@ -74,12 +78,22 @@ def run(args) -> int:
         if not _is_tty():
             return _refuse("``--allow-self`` 需要人类在终端（TTY）：无人值守调用不得重启自己")
 
-    # ② 单元名：走单真源；一号多身份 ⇒ 拒绝盲重启
+    # ② 单元名：走单真源的**候选表** + 探测；一号多身份 ⇒ 拒绝盲重启
+    if shutil.which("systemctl") is None:
+        return _refuse("本机没有 systemctl ⇒ 无法重启（非 systemd 部署）")
+
     unit = (getattr(args, "unit", None) or "").strip()
     if not unit:
-        unit, note = resolve_unit_name(profile_id, base_dir)
+        candidates, note = resolve_unit_candidates(profile_id, base_dir)
         if note:
             print(note, file=sys.stderr)
+        unit = _probe_unit(candidates)
+        if unit is None:
+            return _refuse(
+                "单元不存在：探测过 "
+                + " / ".join(candidates)
+                + " 均未找到 ⇒ 先安装（python -m shepherd.deploy.service_unit install …）"
+            )
         sharing = _profiles_sharing_unit(base_dir, unit)
         if len(sharing) > 1:
             print(
@@ -92,9 +106,6 @@ def run(args) -> int:
                 file=sys.stderr,
             )
             return EXIT_CONFIG
-
-    if shutil.which("systemctl") is None:
-        return _refuse("本机没有 systemctl ⇒ 无法重启（非 systemd 部署）")
 
     state = _unit_load_state(unit)
     if state == "not-found":
@@ -184,6 +195,69 @@ def _unit_load_state(unit: str) -> str:
     return (result.stdout or "").strip()
 
 
+def _unit_in_unit_files(unit: str) -> bool | None:
+    """``systemctl --user list-unit-files <unit>`` 里是否列出该单元。
+
+    ``True`` 在 / ``False`` 不在 / ``None`` **探测不到结论**（systemctl 执行异常、
+    rc 既不是 0 也不是 1）—— ``None`` 绝不当成「不存在」：把探测失败说成「单元不存在」
+    会让运维去装一个其实存在的单元。
+    """
+    try:
+        result = _systemctl("list-unit-files", unit)
+    except OSError:  # pragma: no cover - systemctl 存在性已单独判过
+        return None
+    if result.returncode == 1:
+        return False
+    if result.returncode != 0:
+        return None
+    for raw in (result.stdout or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("UNIT FILE") or line.startswith("unit files listed"):
+            continue
+        fields = line.split()
+        if fields and fields[0] == unit:
+            return True
+    return False
+
+
+def _probe_unit(candidates: list[str]) -> str | None:
+    """按候选表顺序**探测**线上单元名（命中即用）；都不命中 ⇒ ``None``。
+
+    不是「猜命名规则」：每个名字都去 systemd 的真实单元表里问一遍。候选都不在才报
+    「单元不存在」，调用方把探测过的名字列进报错。
+
+    两种边界：
+      - 命中多个（历史命名与新命名并存）⇒ 用最靠前的，并提示先停用另一个（双连风险）
+      - 全部**探测不到结论**（systemctl 异常）⇒ 用候选表第一个继续 —— 不假装不存在，
+        让 ``restart`` 的失败路径去取证（那条路径会打 journal 与 rc）
+    """
+    found: list[str] = []
+    inconclusive = False
+    for name in candidates:
+        verdict = _unit_in_unit_files(name)
+        if verdict is None:
+            inconclusive = True
+            continue
+        if verdict:
+            found.append(name)
+    if found:
+        if len(found) > 1:
+            print(
+                f"提示: 同一身份存在多个候选单元（{' / '.join(found)}）⇒ 用 {found[0]}；"
+                "另一个若也 enabled 请先停用（双连风险：同一飞书 App 被连两次）",
+                file=sys.stderr,
+            )
+        return found[0]
+    if inconclusive:
+        print(
+            f"提示: 探测不到单元表（systemctl 异常）⇒ 按首选名 {candidates[0]} 继续；"
+            "若随后报不存在，请先确认 user systemd 可用",
+            file=sys.stderr,
+        )
+        return candidates[0]
+    return None
+
+
 def _unit_active(unit: str) -> bool:
     """单元是否 active（``is-active --quiet`` 的 rc）· Is the unit active?"""
     try:
@@ -223,7 +297,13 @@ def _print_journal(unit: str) -> None:
 
 
 def _profiles_sharing_unit(base_dir: str, unit: str) -> list[str]:
-    """同一单元名下派生出该单元的全部 profile（>1 ⇒ 一号多身份）."""
+    """候选表里含该单元的 profile 全部列出（>1 ⇒ 一号多身份）.
+
+    按**候选表**比而不是按规范名比：一个身份可能有多个线上形态
+    （``shepherd-<p>.service`` / ``shepherd-<p>-gateway.service`` / 管理员的
+    ``shepherd-listener.service``），只比规范名会漏掉「两个 profile 落在同一个
+    历史命名单元上」这种双连。
+    """
     root = fs.profiles_root(base_dir)
     if not root.is_dir():
         return []
@@ -233,8 +313,8 @@ def _profiles_sharing_unit(base_dir: str, unit: str) -> list[str]:
             continue
         if not (entry / fs.PROFILE_CONFIG_NAME).is_file():
             continue
-        derived, _note = resolve_unit_name(entry.name, base_dir)
-        if derived == unit:
+        candidates, _note = resolve_unit_candidates(entry.name, base_dir)
+        if unit in candidates:
             sharing.append(entry.name)
     return sharing
 

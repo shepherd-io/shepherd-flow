@@ -1490,21 +1490,28 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
   fi
 
   if [ -n "$unit" ]; then
-    expected_name=""
-    if [ -n "$py" ]; then
-      expected_name="$("$py" -m shepherd.deploy.service_unit resolve \
-        --profile "$PROFILE" --repo "$INSTALL_DIR" --venv "$VENV" \
-        --home "$HOME" --shepherd-home "$SHEPHERD_HOME" --unit-dir "$UNIT_DIR" 2>/dev/null \
-        | head -n 1)"
-      expected_name="${expected_name##*/}"
-    fi
-    if [ -z "$expected_name" ]; then
+    # D2 · 单元名与角色 —— 判据**委托生成器**（`service_unit name-check`）：
+    # 规范名 / 历史 `-gateway` 形态（认得，D5c 报风格漂移）/ 与角色冲突（FAIL）。
+    # 不在这里重抄命名规则：线上六个单元是历史命名，把「认得」判成 FAIL 只会天天误报；
+    # 反过来，管理员跑在 `shepherd-<p>.service` 下仍是真错位，必须 FAIL。
+    if [ -z "$py" ]; then
       doctor_warn "D2 单元名与角色" "无框架解释器 ⇒ 无法派生期望单元名（实际: $actual_name，取不到）" ""
-    elif [ "$actual_name" = "$expected_name" ]; then
-      doctor_ok "D2 单元名与角色" "$actual_name 与角色派生的名字一致"
     else
-      doctor_fail "D2 单元名与角色" "单元名 $actual_name 与角色派生的 $expected_name 不一致" \
-        "按角色重渲染单元名：bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>（已 enabled 的旧名需先 systemctl --user disable --now $actual_name）"
+      d2_out="$("$py" -m shepherd.deploy.service_unit name-check \
+        --profile "$PROFILE" --repo "$INSTALL_DIR" --venv "$VENV" \
+        --home "$HOME" --shepherd-home "$SHEPHERD_HOME" --unit-dir "$UNIT_DIR" \
+        --actual "$actual_name" 2>/dev/null)"
+      d2_state="$(printf '%s\n' "$d2_out" | sed -n 1p)"
+      d2_detail="$(printf '%s\n' "$d2_out" | sed -n 2p)"
+      case "$d2_state" in
+        ok|legacy)
+          doctor_ok "D2 单元名与角色" "$d2_detail" ;;
+        mismatch)
+          doctor_fail "D2 单元名与角色" "$d2_detail" \
+            "按角色重渲染单元名：bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>（已 enabled 的旧名需先 systemctl --user disable --now $actual_name）" ;;
+        *)
+          doctor_warn "D2 单元名与角色" "取不到结论（${d2_state:-无输出}${d2_detail:+: $d2_detail}；实际: $actual_name）" "" ;;
+      esac
     fi
 
     if [ "$UNIT_DIR" = "$HOME/.config/systemd/user" ] && command -v systemctl >/dev/null 2>&1; then
@@ -1590,6 +1597,47 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
         *)
           doctor_warn "D5b 播报解释器" "取不到结论（${d5b_state:-无输出}${d5b_detail:+: $d5b_detail}）" "" ;;
       esac
+    fi
+
+    # D5c · 单元**产物**漂移（逐 profile，**只 WARN，不 FAIL**）——
+    # 判据：线上单元的「名字 + ExecStartPost 解释器」应当与生成器产物一致。
+    # 为什么不能只看本 profile：`D2` 只判本身份的名字、`D5b` 只判本身份的解释器 ——
+    # 2026-12 的事故正是「单 profile 验收覆盖不到命名分叉」：线上六个单元全叫
+    # `shepherd-<p>-gateway.service`，而验收只在管理员身上跑过一次。所以这里**扫全部
+    # profile**（行协议由 `service_unit audit` 给：状态<TAB>profile<TAB>期望名<TAB>实际名<TAB>人话）。
+    # 委托 Python：命名派生、身份认领（按 unit 里声明的 SHEPHERD_PROFILE）、解释器判据
+    # 全在生成器一个地方，bash 不重抄（§7.6 的「委托既有真源」）。
+    if [ -z "$py" ]; then
+      doctor_warn "D5c 单元产物" "无框架解释器 ⇒ 取不到逐 profile 的产物比对（取不到）" ""
+    else
+      local d5c_out="" d5c_drift="" d5c_first="" d5c_missing=0 d5c_ok=0
+      local d5c_state="" d5c_profile="" d5c_expected="" d5c_actual="" d5c_detail=""
+      d5c_out="$("$py" -m shepherd.deploy.service_unit audit \
+        --repo "$INSTALL_DIR" --venv "$VENV" --home "$HOME" \
+        --shepherd-home "$SHEPHERD_HOME" --unit-dir "$UNIT_DIR" 2>/dev/null)"
+      if [ -z "$d5c_out" ]; then
+        doctor_warn "D5c 单元产物" \
+          "没有可比的 profile（$SHEPHERD_HOME/profiles 下无 profile.yaml，单元目录里也无声明身份的单元）" ""
+      else
+        while IFS="$(printf '\t')" read -r d5c_state d5c_profile d5c_expected d5c_actual d5c_detail; do
+          case "$d5c_state" in
+            drift)
+              d5c_drift="${d5c_drift}${d5c_profile}：${d5c_detail}；"
+              [ -n "$d5c_first" ] || d5c_first="$d5c_profile" ;;
+            missing) d5c_missing=$((d5c_missing + 1)) ;;
+            ok) d5c_ok=$((d5c_ok + 1)) ;;
+          esac
+        done <<< "$d5c_out"
+        if [ -n "$d5c_drift" ]; then
+          doctor_warn "D5c 单元产物" \
+            "生成器产物与线上单元不一致: $d5c_drift" \
+            "$fixpy -m shepherd.deploy.service_unit install --profile $d5c_first --repo $INSTALL_DIR --venv $VENV --dry-run（先预览；换名会把旧单元一起停用，属高风险操作，别自动做）"
+        else
+          local d5c_note=""
+          [ "$d5c_missing" -gt 0 ] && d5c_note="；$d5c_missing 个 profile 无网关单元（未部署，不计漂移）"
+          doctor_ok "D5c 单元产物" "$d5c_ok 个 profile 的单元名与解释器都与生成器产物一致$d5c_note"
+        fi
+      fi
     fi
 
     # D6 · 部署路径自检（实例自包含）—— 只 WARN，不 FAIL。

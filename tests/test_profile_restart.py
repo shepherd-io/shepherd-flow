@@ -92,13 +92,19 @@ def _marker(base: Path, profile: str, *, updated_at: float, ready: bool = True) 
 
 
 class FakeSystem:
-    """假 systemctl / journalctl（唯一出口，按命令分派）."""
+    """假 systemctl / journalctl（唯一出口，按命令分派）.
 
-    def __init__(self, *, load_state="loaded", active=True, restart_rc=0, journal_lines=0):
+    ``unit_files=None`` ⇒ 单元表里「有」所有候选名（只要 ``load_state`` 不是
+    ``not-found``）；给一个集合则**只**认集合里的名字（模拟「线上只有历史命名」）。
+    """
+
+    def __init__(self, *, load_state="loaded", active=True, restart_rc=0, journal_lines=0,
+                 unit_files=None):
         self.load_state = load_state
         self.active = active
         self.restart_rc = restart_rc
         self.journal_lines = journal_lines
+        self.unit_files = unit_files
         self.calls: list[tuple[str, ...]] = []
 
     def __call__(self, argv, **kwargs):
@@ -106,6 +112,17 @@ class FakeSystem:
         self.calls.append(command)
         if command[0] == "systemctl":
             action = command[2]
+            if action == "list-unit-files":
+                name = command[3] if len(command) > 3 else ""
+                if self.unit_files is None:
+                    present = self.load_state != "not-found"
+                else:
+                    present = name in self.unit_files
+                if present:
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"UNIT FILE STATE PRESET\n{name} enabled enabled\n", ""
+                    )
+                return subprocess.CompletedProcess(argv, 1, "0 unit files listed\n", "")
             if action == "show":
                 return subprocess.CompletedProcess(argv, 0, self.load_state + "\n", "")
             if action == "is-active":
@@ -277,3 +294,76 @@ def test_no_systemctl_exits_2(home, fake, monkeypatch, capsys):
     )
     assert _restart(home) == 2
     assert "systemctl" in capsys.readouterr().err
+
+
+# ── 5. 线上形态探测 · Probe the real unit table (本卡的根因) ──────────
+
+
+def test_legacy_gateway_suffix_is_discovered(home, fake):
+    """线上只有历史命名 ``shepherd-<p>-gateway.service`` ⇒ 探测命中它，不再误报不存在.
+
+    这正是 2026-12 的事故形态：生成器按角色产出 ``shepherd-<p>.service``，六个线上
+    网关单元却全叫 ``-gateway``。判据必须落在**探测到的那个单元**上。
+    """
+    system = fake(unit_files={"shepherd-alpha-gateway.service"})
+    _marker(home, "alpha", updated_at=time.time() + 5)
+    assert _restart(home) == 0
+    assert system.restarted_units() == ["shepherd-alpha-gateway.service"]
+
+
+def test_canonical_name_wins_and_duplicates_are_flagged(home, fake, capsys):
+    """两种形态并存 ⇒ 用规范名（候选表第一个），并提示双连风险。"""
+    system = fake(unit_files={"shepherd-alpha.service", "shepherd-alpha-gateway.service"})
+    _marker(home, "alpha", updated_at=time.time() + 5)
+    assert _restart(home) == 0
+    assert system.restarted_units() == ["shepherd-alpha.service"]
+    err = capsys.readouterr().err
+    assert "多个候选单元" in err
+    assert "双连" in err
+
+
+def test_missing_unit_error_lists_probed_names(home, fake, capsys):
+    """候选全不命中 ⇒ 报「单元不存在」，并把**探测过的名字**列出来（不猜）。"""
+    system = fake(unit_files=set())
+    assert _restart(home) == 2
+    err = capsys.readouterr().err
+    assert "单元不存在" in err
+    assert "shepherd-alpha.service" in err
+    assert "shepherd-alpha-gateway.service" in err
+    assert "探测过" in err
+    assert system.restarted_units() == []
+
+
+def test_admin_missing_unit_lists_three_candidates(home, fake, capsys):
+    """管理员身份 ⇒ 候选有三个（listener / -gateway / 规范名），报错里都要出现。"""
+    admin = home / "profiles" / "admin"
+    _write(admin / "profile.yaml", ADMIN.format(name="管理员"))
+    fake(unit_files=set())
+    assert _restart(home, id="admin") == 2
+    err = capsys.readouterr().err
+    for name in (
+        "shepherd-listener.service",
+        "shepherd-admin-gateway.service",
+        "shepherd-admin.service",
+    ):
+        assert name in err, err
+
+
+def test_probe_inconclusive_still_attempts_preferred_name(home, fake, monkeypatch, capsys):
+    """探测取不到结论（systemctl 异常）⇒ 不假装不存在，按首选名继续并说明。"""
+    system = fake()
+    _marker(home, "alpha", updated_at=time.time() + 5)
+
+    def broken(argv, **kwargs):
+        command = tuple(argv)
+        system.calls.append(command)
+        if command[0] == "systemctl" and command[2] == "list-unit-files":
+            return subprocess.CompletedProcess(argv, 3, "", "probe failed\n")
+        if command[0] == "systemctl" and command[2] == "is-active":
+            return subprocess.CompletedProcess(argv, 0, "active\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(restart_cmd.subprocess, "run", broken)
+    assert _restart(home) == 0
+    assert system.restarted_units() == ["shepherd-alpha.service"]
+    assert "探测不到单元表" in capsys.readouterr().err

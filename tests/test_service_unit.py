@@ -777,3 +777,184 @@ def test_cli_check_notify_can_target_the_installed_unit_path(tmp_path, capsys):
     assert su.check_notify_interpreter(params)[0] == su.NOTIFY_MISSING  # 派生名没有文件
     assert su.check_notify_interpreter(params, unit_path=str(legacy))[0] == su.NOTIFY_DRIFT
     assert su.main(_cli(params, "check-notify") + ["--unit", str(legacy)]) == su.EXIT_CONFIG
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ⑩ 候选表与产物审计 · Candidate list + installed-artifact audit
+#     （2026-12 事故：线上六个单元全叫 shepherd-<p>-gateway.service，
+#      而派生只给规范名 ⇒ 除管理员外一律误报「单元不存在」）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_candidates_include_the_online_suffix(tmp_path):
+    """候选表要认得**线上形态**（``-gateway``），规范名排第一（生成器只产第一个）。"""
+    params = _make_params(tmp_path)
+    candidates, note = su.resolve_unit_candidates(params.profile, params.shepherd_home)
+    assert note is None
+    assert candidates == [
+        "shepherd-demo.service",
+        "shepherd-demo-gateway.service",
+    ]
+    # 规范名 = 第一个（安装面）；resolve_unit_name 与它同值（一份实现，不是两份）
+    assert su.resolve_unit_name(params.profile, params.shepherd_home)[0] == candidates[0]
+
+
+def test_candidates_for_admin_start_with_listener(tmp_path):
+    params = _make_params(tmp_path)
+    _declare_role(params, su.ROLE_PLATFORM_ADMIN)
+    candidates, _note = su.resolve_unit_candidates(params.profile, params.shepherd_home)
+    assert candidates == [
+        su.ADMIN_UNIT_NAME,
+        "shepherd-demo-gateway.service",
+        "shepherd-demo.service",
+    ]
+
+
+def _install_unit_file(params: su.UnitParams, name: str, *, profile: str | None = None) -> Path:
+    """在 unit_dir 造一份「线上产物」（内容按生成器渲染，身份默认本 profile）。"""
+    path = Path(params.unit_dir) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = su.render(replace(params, unit_name=name))
+    if profile and profile != params.profile:
+        text = text.replace(
+            f"Environment=SHEPHERD_PROFILE={params.profile}",
+            f"Environment=SHEPHERD_PROFILE={profile}",
+        )
+    path.write_text(text)
+    return path
+
+
+def test_audit_ok_when_name_and_interpreter_match(tmp_path):
+    params = _make_params(tmp_path)
+    _install_unit_file(params, "shepherd-demo.service")
+    (report,) = su.audit_installed_units(params)
+    assert report.state == su.AUDIT_OK
+    assert report.actual == "shepherd-demo.service"
+    assert report.expected == "shepherd-demo.service"
+
+
+def test_audit_drifts_on_legacy_unit_name(tmp_path):
+    """线上叫历史名 ⇒ drift（名字这一维就是本卡要抓的）—— 解释器可以是对的。"""
+    params = _make_params(tmp_path)
+    _install_unit_file(params, "shepherd-demo-gateway.service")
+    (report,) = su.audit_installed_units(params)
+    assert report.state == su.AUDIT_DRIFT
+    assert report.actual == "shepherd-demo-gateway.service"
+    assert "shepherd-demo.service" in report.detail  # 生成器产物名要出现在结论里
+    assert "ExecStartPost" not in report.detail      # 解释器是对的，不冤枉它
+
+
+def test_audit_drifts_on_notify_interpreter(tmp_path):
+    """名字对、解释器漂移（系统 python3）⇒ drift，且结论指向解释器。"""
+    params = _make_params(tmp_path)
+    unit = _install_unit_file(params, "shepherd-demo.service")
+    _set_exec_start_post(unit, f"/usr/bin/python3 {params.startup_notify} demo")
+    (report,) = su.audit_installed_units(params)
+    assert report.state == su.AUDIT_DRIFT
+    assert "ExecStartPost" in report.detail
+
+
+def test_audit_missing_when_no_unit_declares_the_profile(tmp_path):
+    params = _make_params(tmp_path)
+    (report,) = su.audit_installed_units(params)
+    assert report.state == su.AUDIT_MISSING
+    assert report.actual is None
+    assert report.expected == "shepherd-demo.service"
+
+
+def test_audit_reads_units_of_other_profiles_without_touching_them(tmp_path):
+    """逐 profile 是**全量**扫描：另一个 profile 的历史命名单元同样被看见（doctor D5c 的判据）。"""
+    params = _make_params(tmp_path)
+    (Path(params.shepherd_home) / "profiles" / "other").mkdir(parents=True)
+    (Path(params.shepherd_home) / "profiles" / "other" / "profile.yaml").write_text(
+        "profile:\n  id: other\n", encoding="utf-8"
+    )
+    _install_unit_file(params, "shepherd-demo-gateway.service")
+    _install_unit_file(params, "shepherd-other-gateway.service", profile="other")
+    before = {
+        p: hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(Path(params.unit_dir).rglob("*")) if p.is_file()
+    }
+
+    reports = {r.profile: r for r in su.audit_installed_units(params)}
+
+    assert set(reports) == {"demo", "other"}
+    assert all(r.state == su.AUDIT_DRIFT for r in reports.values())
+    after = {
+        p: hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(Path(params.unit_dir).rglob("*")) if p.is_file()
+    }
+    assert after == before  # 只读：判完产物逐字节不变
+
+
+def test_cli_audit_line_protocol(tmp_path, capsys):
+    """行协议：``状态 <TAB> profile <TAB> 期望名 <TAB> 实际名 <TAB> 人话``（bash 按列取）。"""
+    params = _make_params(tmp_path)
+    _install_unit_file(params, "shepherd-demo-gateway.service")
+    rc = su.main([
+        "audit",
+        "--repo", params.repo,
+        "--venv", params.venv,
+        "--home", params.home,
+        "--shepherd-home", params.shepherd_home,
+        "--unit-dir", params.unit_dir,
+    ])
+    out = capsys.readouterr().out.strip()
+    assert rc == su.EXIT_OK
+    fields = out.split("\t")
+    assert fields[0] == su.AUDIT_DRIFT
+    assert fields[1] == "demo"
+    assert fields[2] == "shepherd-demo.service"
+    assert fields[3] == "shepherd-demo-gateway.service"
+    assert fields[4]
+
+
+def test_name_check_states(tmp_path):
+    """``name-check`` 三态：规范名 ok / 历史 `-gateway` legacy / 与角色冲突 mismatch。
+
+    这是 doctor ``D2`` 的判据（bash 不重抄）：线上叫历史名是**认得**的形态，
+    而管理员跑到普通名下才是真错位 —— 两者不能同档。
+    """
+    params = _make_params(tmp_path)  # 普通身份：候选 [shepherd-demo, shepherd-demo-gateway]
+    assert su.check_unit_name(params.profile, params.shepherd_home, "shepherd-demo.service")[0] \
+        == su.NAME_OK
+    state, detail = su.check_unit_name(
+        params.profile, params.shepherd_home, "shepherd-demo-gateway.service"
+    )
+    assert state == su.NAME_LEGACY
+    assert "shepherd-demo.service" in detail  # 生成器产物名要出现在人话里
+    assert su.check_unit_name(
+        params.profile, params.shepherd_home, "shepherd-listener.service"
+    )[0] == su.NAME_MISMATCH
+
+    admin = _make_params(tmp_path / "admin")
+    _declare_role(admin, su.ROLE_PLATFORM_ADMIN)  # 候选 [listener, -gateway, 规范名]
+    assert su.check_unit_name(admin.profile, admin.shepherd_home, su.ADMIN_UNIT_NAME)[0] \
+        == su.NAME_OK
+    # 管理员跑在普通名下 ⇒ 角色派生被忽略（不是命名风格）
+    assert su.check_unit_name(
+        admin.profile, admin.shepherd_home, "shepherd-demo.service"
+    )[0] == su.NAME_MISMATCH
+
+
+def test_cli_name_check_line_protocol(tmp_path, capsys):
+    """行协议：① 状态字 ② 人话；mismatch ⇒ 退出码 2（与 check-notify 同形态）。"""
+    params = _make_params(tmp_path)
+    base = [
+        "name-check",
+        "--profile", params.profile,
+        "--repo", params.repo,
+        "--venv", params.venv,
+        "--home", params.home,
+        "--shepherd-home", params.shepherd_home,
+        "--unit-dir", params.unit_dir,
+    ]
+    rc = su.main(base + ["--actual", "shepherd-demo-gateway.service"])
+    out = capsys.readouterr()
+    assert rc == su.EXIT_OK
+    assert out.out.splitlines()[0] == su.NAME_LEGACY
+
+    rc = su.main(base + ["--actual", "路径/前缀/shepherd-listener.service"])
+    out = capsys.readouterr()
+    assert rc == su.EXIT_CONFIG
+    assert out.out.splitlines()[0] == su.NAME_MISMATCH

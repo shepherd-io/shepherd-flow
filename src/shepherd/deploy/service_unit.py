@@ -42,6 +42,7 @@ ExecStartPost 的解释器选择（读本层注释即可复核这个选择）
 用法 · Usage
     python -m shepherd.deploy.service_unit render   --profile <id> --repo <path> --venv <path>
     python -m shepherd.deploy.service_unit resolve  --profile <id> [--unit-dir DIR]
+    python -m shepherd.deploy.service_unit audit    [--unit-dir DIR]
     python -m shepherd.deploy.service_unit check-notify --profile <id> [--unit-dir DIR]
     python -m shepherd.deploy.service_unit install  --profile <id> --repo <path> --venv <path> \\
         [--unit-dir DIR] [--enable] [--force] [--dry-run]
@@ -53,6 +54,17 @@ ExecStartPost 的解释器选择（读本层注释即可复核这个选择）
 ``platform-admin`` ⇒ ``shepherd-listener.service``；其余（含未声明 / 读不到）
 ⇒ ``shepherd-<profile>.service``。``resolve`` 只打印派生出的单元路径，供安装器
 取用（bash 不自己拼名字，否则就是第二份真相）。
+
+派生出来的不是**一个**名字，而是一张**候选表**（:func:`resolve_unit_candidates`）
+    ``shepherd-listener.service`` / ``shepherd-<profile>-gateway.service`` /
+    ``shepherd-<profile>.service`` —— 生成器**只产出**候选表的第一个（安装面的规范名），
+    而「这个身份在线上叫什么」必须**探测**（``systemctl --user list-unit-files``），
+    **不是**拿规范名去猜（2026-12-03 事故：线上六个网关单元全是历史命名
+    ``shepherd-<profile>-gateway.service``，而 ``restart`` 只认规范名 ⇒ 除管理员外
+    一律误报「单元不存在」）。``audit``（:func:`audit_installed_units`）把
+    「生成器应产出的名字 + 解释器」与「线上实际 unit 名 + ExecStartPost 解释器」
+    逐 profile 比一遍，供 doctor 的 ``D5c`` 使用 —— 「生成器对、线上产物错」只能靠
+    读产物发现。
 
 Design: docs/design/configuration.md
 
@@ -82,8 +94,17 @@ from .extensions import VERTICAL_EXTENSION, WEB_EXTENSION, extensions_dir
 #: unit 名模板 —— 「谁的服务」自解释（`shepherd-<profile>.service`）
 UNIT_NAME_TEMPLATE = "shepherd-{profile}.service"
 
+#: 历史 / 线上形态 —— 2026-12 在跑的几个网关单元全是这个后缀（`shepherd-<p>-gateway`）。
+#: 生成器**不产出**它，但派生时必须认得它：否则「线上叫什么」只能靠猜（本卡的事故）。
+GATEWAY_UNIT_NAME_TEMPLATE = "shepherd-{profile}-gateway.service"
+
 #: 管理员的单元名 —— 与既有实例形态一致，一眼可辨（跟普通实例**长得不一样**）
 ADMIN_UNIT_NAME = "shepherd-listener.service"
+
+#: 单元名与角色的一致性（doctor ``D2`` 的状态字；改名 = 契约变更，改前先改 doctor）
+NAME_OK = "ok"                # 就是生成器产物（候选表第一个）
+NAME_LEGACY = "legacy"        # 历史 `-gateway` 后缀：认得，但不是生成器产物（D5c 报）
+NAME_MISMATCH = "mismatch"    # 与角色冲突（管理员跑到普通名下 / 反之）
 
 #: 完成标记：文件名与结构版本（重跑幂等 / 升级判据的载体）
 COMPLETION_MARKER_NAME = ".shepherd-bootstrap-complete"
@@ -105,44 +126,89 @@ class UnitConfigError(RuntimeError):
 # ── 单元名派生 · Unit-name derivation（单一真源）─────────────────────────
 
 
-def resolve_unit_name(profile: str, shepherd_home: str) -> tuple[str, str | None]:
-    """按角色派生单元名 · Derive the unit name from the profile's declared role.
+def resolve_unit_candidates(profile: str, shepherd_home: str) -> tuple[list[str], str | None]:
+    """按角色派生单元名**候选表** · Derive the ordered candidate unit names.
 
-    单元名**只有一个来源** —— ``profile.yaml`` 顶层的 ``role``：
+    为什么是**表**而不是一个名字
+        「生成器应产出什么名字」与「这个身份在线上实际叫什么」是两件事。线上六个
+        网关单元全是历史命名 ``shepherd-<p>-gateway.service``（2026-12 事故），而
+        按角色派生只有 ``shepherd-<p>.service`` / ``shepherd-listener.service`` 两种
+        ⇒ 除管理员外 ``restart`` 一律误报「单元不存在」。表里多列一个**已存在形态**，
+        调用方就能去**探测**（``list-unit-files``），而不是拿规范名去猜。
 
-      - ``platform-admin`` ⇒ :data:`ADMIN_UNIT_NAME`（``shepherd-listener.service``）
-      - 其余 / 未声明 / 读不到 ⇒ :data:`UNIT_NAME_TEMPLATE`（``shepherd-<profile>.service``）
+    顺序 = 偏好（探测命中即用）：生成器的规范名在前，历史 ``-gateway`` 形态其次，
+    管理员形态只在 ``platform-admin`` 时才排第一。
 
-    返回 ``(unit_name, note)``：读不到 profile / role 时 ``note`` 是一行**提示**
+      - ``platform-admin`` ⇒ ``shepherd-listener.service``、``shepherd-<p>-gateway.service``、
+        ``shepherd-<p>.service``
+      - 其余 / 未声明 / 读不到 ⇒ ``shepherd-<p>.service``、``shepherd-<p>-gateway.service``
+
+    返回 ``(候选表, note)``：读不到 profile / role 时 ``note`` 是一行**提示**
     （调用方打印）——「不静默猜」：名字可以按普通命名走，但绝不假装读到了角色。
     """
     standard = UNIT_NAME_TEMPLATE.format(profile=profile)
+    gateway = GATEWAY_UNIT_NAME_TEMPLATE.format(profile=profile)
     config_path = os.path.join(shepherd_home, "profiles", profile, "profile.yaml")
     if not os.path.isfile(config_path):
-        return standard, (
+        return [standard, gateway], (
             f"提示: profile 不存在（{config_path}）⇒ 按普通命名 {standard}"
         )
     role = read_declared_role_at(config_path)  # 绝不抛：读不到 ⇒ None
     if role is None:
         # 文件在、但没有合法 role ⇒ 这是**正常**的 standard 形态，不必提示。
-        return standard, None
+        return [standard, gateway], None
     if role == ROLE_PLATFORM_ADMIN:
-        return ADMIN_UNIT_NAME, None
-    return standard, None
+        return [ADMIN_UNIT_NAME, gateway, standard], None
+    return [standard, gateway], None
 
 
-def _other_unit_name(profile: str, unit_name: str) -> str | None:
-    """同一身份的**另一种命名** · The other naming for the same identity.
+def resolve_unit_name(profile: str, shepherd_home: str) -> tuple[str, str | None]:
+    """**安装面的规范名** —— 候选表的第一个（生成器只产这一个）。
 
-    ``unit_name`` 不在本生成器的两种命名之内（自定义名，测试或将来形态）⇒ 无从判
-    「另一种命名」，返回 ``None``（不做启发式猜测）。
+    只给「要渲染 / 要安装 / 要打印哪个名字」的调用方用；判断「线上是哪个单元」
+    **必须**走 :func:`resolve_unit_candidates` + 探测，不要拿这个返回值去猜线上形态。
     """
-    standard = UNIT_NAME_TEMPLATE.format(profile=profile)
-    if unit_name == standard:
-        return ADMIN_UNIT_NAME
-    if unit_name == ADMIN_UNIT_NAME:
-        return standard
-    return None
+    candidates, note = resolve_unit_candidates(profile, shepherd_home)
+    return candidates[0], note
+
+
+def check_unit_name(profile: str, shepherd_home: str, actual: str) -> tuple[str, str]:
+    """线上单元名与**角色派生**是否说得通 · Judge a unit name against the role.
+
+    状态（:data:`NAME_OK` / :data:`NAME_LEGACY` / :data:`NAME_MISMATCH`）与一句人话。
+    这是 doctor ``D2 单元名与角色`` 的判据（委托本函数，bash 不重抄）：
+
+      - ``ok`` —— 就是生成器产物（候选表第一个）
+      - ``legacy`` —— 历史 ``-gateway`` 后缀：**认得**（``restart`` 按候选表探测，
+        正是靠它才不再误报「单元不存在」），但它不是生成器会写出的名字 ⇒ 风格漂移，
+        由 ``D5c`` 报；D2 只判「角色说得通」。
+      - ``mismatch`` —— 与角色冲突：管理员跑在 ``shepherd-<p>.service`` 下，或普通
+        身份跑在 ``shepherd-listener.service`` 下。角色派生被忽略了，这不是命名风格。
+    """
+    candidates, _note = resolve_unit_candidates(profile, shepherd_home)
+    expected = candidates[0]
+    if actual == expected:
+        return NAME_OK, f"{actual} 与角色派生的名字一致"
+    legacy = GATEWAY_UNIT_NAME_TEMPLATE.format(profile=profile)
+    if actual == legacy:
+        return NAME_LEGACY, (
+            f"{actual} 是该身份认得的历史形态（restart / 探测都认它）；"
+            f"生成器产物是 {expected} —— 收敛见 D5c"
+        )
+    return NAME_MISMATCH, (
+        f"单元名 {actual} 与角色派生的 {expected} 不一致"
+        f"（候选表：{' / '.join(candidates)}）"
+    )
+
+
+def _other_unit_names(params: "UnitParams") -> list[str]:
+    """同一身份在候选表里的**其余命名**（本次不产出的那些）。
+
+    只认候选表 —— 不在表里的名字是自定义名（测试或将来形态）⇒ 返回空表
+    （不做启发式猜测）。
+    """
+    candidates, _note = resolve_unit_candidates(params.profile, params.shepherd_home)
+    return [name for name in candidates if name != params.unit_name]
 
 
 def _unit_is_enabled_in(unit_dir: str, unit_name: str) -> bool:
@@ -172,40 +238,40 @@ def _unit_is_enabled_in(unit_dir: str, unit_name: str) -> bool:
 
 
 def _rename_conflict(params: "UnitParams") -> str | None:
-    """改名冲突（已 enabled）⇒ 报错文案；无冲突 ⇒ ``None``。
+    """改名冲突（候选表里的**另一种命名**已 enabled）⇒ 报错文案；无冲突 ⇒ ``None``。
 
-    同一身份若**另一种命名**的单元已 enabled，两个单元会同时连同一个飞书 App
+    同一身份若另一种命名的单元已 enabled，两个单元会同时连同一个飞书 App
     （双连：同一条消息被回两次 / 抢同一个长连接）。这里**绝不**自动停用/删除/覆盖
     别人的单元，只把话说清楚让人来处置。
     """
-    other = _other_unit_name(params.profile, params.unit_name)
-    if other is None:
-        return None
-    other_path = os.path.join(params.unit_dir, other)
-    if not os.path.lexists(other_path):
-        return None
-    if not _unit_is_enabled_in(params.unit_dir, other):
+    enabled = [
+        name for name in _other_unit_names(params)
+        if os.path.lexists(os.path.join(params.unit_dir, name))
+        and _unit_is_enabled_in(params.unit_dir, name)
+    ]
+    if not enabled:
         return None
     return (
-        f"同一身份（{params.profile}）的另一种命名单元已 enabled: {other}"
+        f"同一身份（{params.profile}）的另一种命名单元已 enabled: {' / '.join(enabled)}"
         f"（本次期望: {params.unit_name}）—— 两个单元会同时连同一个飞书 App（双连）。"
-        f"请先 `systemctl --user disable --now {other}`，再重跑；"
+        f"请先 `systemctl --user disable --now <旧单元>`，再重跑；"
         f"本安装器**绝不**自动停用 / 删除 / 覆盖别人的单元"
     )
 
 
 def _rename_warning(params: "UnitParams") -> str | None:
-    """改名提示（存在但**未** enabled）⇒ 警告文案；否则 ``None``（警告后继续）。"""
-    other = _other_unit_name(params.profile, params.unit_name)
-    if other is None:
+    """改名提示（候选表里的另一种命名存在但**未** enabled）⇒ 警告文案；否则 ``None``。"""
+    stale: list[str] = []
+    for name in _other_unit_names(params):
+        if not os.path.lexists(os.path.join(params.unit_dir, name)):
+            continue
+        if _unit_is_enabled_in(params.unit_dir, name):
+            continue  # 已 enabled 走 _rename_conflict，不是警告
+        stale.append(name)
+    if not stale:
         return None
-    other_path = os.path.join(params.unit_dir, other)
-    if not os.path.lexists(other_path):
-        return None
-    if _unit_is_enabled_in(params.unit_dir, other):
-        return None  # 已 enabled 走 _rename_conflict，不是警告
     return (
-        f"同一身份的另一种命名单元已存在但**未** enabled: {other}"
+        f"同一身份的另一种命名单元已存在但**未** enabled: {' / '.join(stale)}"
         f"（本次生成: {params.unit_name}）—— 继续；确认弃用后可自行删除旧文件"
     )
 
@@ -643,6 +709,224 @@ def check_notify_interpreter(
     dropins = len(unit_dropin_paths(target))
     origin = "（含 drop-in 覆盖）" if dropins else ""
     return NOTIFY_OK, f"{len(commands)} 条 ExecStartPost 全部指向 venv 解释器 {expected}{origin}"
+
+
+# ══ 产物漂移比较 · Drift comparison（生成器期望 vs 线上实际）══════════════
+#
+# 2026-12 同一张卡暴露第二例「生成器对、线上产物错」：六个网关单元全叫历史命名
+# ``shepherd-<p>-gateway.service``，而生成器按角色产出 ``shepherd-<p>.service``；
+# 验收只在一个 profile 上跑过，命名分叉从未被看见。D5b 只看解释器，这里补上
+# **名字**这一维，并且**逐 profile** 看 —— 单 profile 验收覆盖不到命名分叉。
+#
+# 判据两头都读产物：左边 = 生成器按 profile.yaml 派生（候选表第一个），右边 = unit 目录里
+# 声明了 ``SHEPHERD_PROFILE=<p>`` 的那个文件（身份由声明认，不由文件名认 —— 文件名恰是
+# 被检查的对象）。不一致 ⇒ drift，附一条 ``install --dry-run`` 预览命令（不改任何东西）。
+
+#: ``audit`` 的状态字（bash 侧按它分档；改名 = 契约变更，改前先改 doctor）
+AUDIT_OK = "ok"            # 名字与解释器都与生成器产物一致
+AUDIT_DRIFT = "drift"      # 名字或解释器与生成器产物不一致
+AUDIT_MISSING = "missing"  # 该 profile 没有任何声明自己的网关单元
+
+#: 单元文件里「这个单元是谁」的那一行（身份由声明认，不由文件名认）
+_ENV_PROFILE_PREFIX = "Environment=SHEPHERD_PROFILE="
+
+
+@dataclass(frozen=True)
+class UnitAudit:
+    """一个 profile 的产物比对结论 · One profile's drift verdict."""
+
+    profile: str
+    expected: str
+    actual: str | None
+    state: str
+    detail: str
+
+
+def declared_profile_in(unit_path: str) -> str | None:
+    """单元文件里声明的 ``SHEPHERD_PROFILE``（无 ⇒ ``None``）。
+
+    只读**主文件**（与 doctor 的 D1 同口径）：drop-in 也能改这个值，但「这个单元是
+    谁」在本仓库的既有约定里写在主文件；读 drop-in 会让这套审计与 D1 判出两个身份。
+    """
+    try:
+        with open(unit_path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(_ENV_PROFILE_PREFIX):
+            value = line[len(_ENV_PROFILE_PREFIX):].strip()
+            return value or None
+    return None
+
+
+def _main_exec_start_lines(unit_path: str) -> list[str]:
+    """单元**主文件**里的 ``ExecStart`` 行（不含 drop-in）。
+
+    身份分流只读主文件，与 :func:`declared_profile_in` 同口径 —— 分流口径与身份口径
+    必须来自同一个文件，否则「同一个单元按身份算网关、按 ExecStart 算网页端」。
+    """
+    try:
+        with open(unit_path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    return [
+        raw.strip()[len("ExecStart="):].strip()
+        for raw in text.splitlines()
+        if raw.strip().startswith("ExecStart=")
+    ]
+
+
+#: 单元种类（按 ``ExecStart`` 的内容分流，不按文件名判 —— 文件名恰恰是被检查的对象）
+UNIT_KIND_GATEWAY = "gateway"  # 跑网关（指向 shepherd 的 gateway 入口 / 模块）
+UNIT_KIND_WEB = "web"          # 网页端（plugins.platforms.web.runner，只装配 WebAdapter）
+UNIT_KIND_OTHER = "other"      # 同实例的其它单元（定时脚本 / 自定义入口…）
+
+
+def unit_kind(unit_path: str) -> str:
+    """该单元是网关 / 网页端 / 其它（见 :data:`UNIT_KIND_*`）。
+
+    为什么必须分流：同一个身份下合法地存在别的单元 —— 网页端不连飞书、定时摘要脚本
+    （``reddit_daily.py``）更是与网关无关，它们声明同一个 ``SHEPHERD_PROFILE`` 只是
+    「属于这个实例」。不摘出去就会把它们误报成「同一身份两个网关 = 双连风险」。
+    """
+    commands = _main_exec_start_lines(unit_path)
+    for command in commands:
+        if "plugins.platforms.web.runner" in command:
+            return UNIT_KIND_WEB
+    for command in commands:
+        if "shepherd/gateway" in command or "shepherd.gateway" in command:
+            return UNIT_KIND_GATEWAY
+    return UNIT_KIND_OTHER
+
+
+def units_by_declared_profile(unit_dir: str) -> dict[str, list[str]]:
+    """``unit_dir`` 下 ``.service`` 按声明的 profile 分组 ⇒ ``{profile: [path, ...]}``。
+
+    分组**不**过滤种类（网页端也在里面）：种类由 :func:`unit_kind` 判，调用方
+    （:func:`audit_installed_units`）按网关 > 其它 的优先序挑「这个身份的那个单元」。
+    """
+    grouped: dict[str, list[str]] = {}
+    try:
+        names = sorted(os.listdir(unit_dir))
+    except OSError:
+        return grouped
+    for name in names:
+        if not name.endswith(".service"):
+            continue
+        path = os.path.join(unit_dir, name)
+        if not os.path.isfile(path):
+            continue
+        profile = declared_profile_in(path)
+        if profile is None:
+            continue
+        grouped.setdefault(profile, []).append(path)
+    return grouped
+
+
+def _profile_ids(shepherd_home: str) -> list[str]:
+    """``$SHEPHERD_HOME/profiles/*/profile.yaml`` 的 profile id（按名排序）。"""
+    root = os.path.join(shepherd_home, "profiles")
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError:
+        return []
+    return [
+        name for name in entries
+        if os.path.isfile(os.path.join(root, name, "profile.yaml"))
+    ]
+
+
+def audit_installed_units(params: "UnitParams") -> list[UnitAudit]:
+    """逐 profile 比对「生成器产物」与「线上单元」（**只读**）。
+
+    每个 profile 一条 :class:`UnitAudit`；既没有任何 profile 也没有任何 unit 时返回空表
+    （调用方据此报「无可比对」而不是「一切正常」）。
+    """
+    grouped = units_by_declared_profile(params.unit_dir)
+    profiles = sorted(set(_profile_ids(params.shepherd_home)) | set(grouped))
+    out: list[UnitAudit] = []
+    for profile in profiles:
+        candidates, _note = resolve_unit_candidates(profile, params.shepherd_home)
+        expected = candidates[0]
+        declared = grouped.get(profile) or []
+        # 挑「这个身份的那个单元」：网关优先；没有网关就退到「其它」（自定义入口，
+        # 例如手写单元 / 测试桩）；只剩网页端 ⇒ 这个身份没有网关单元。
+        gateways = [p for p in declared if unit_kind(p) == UNIT_KIND_GATEWAY]
+        others = [p for p in declared if unit_kind(p) == UNIT_KIND_OTHER]
+        paths = gateways or others
+        if not paths:
+            detail = (
+                f"没有声明 SHEPHERD_PROFILE={profile} 的单元（生成器会产出 {expected}）"
+                if not declared else
+                f"只有网页端单元（{' / '.join(os.path.basename(p) for p in declared)}），"
+                f"没有网关单元（生成器会产出 {expected}）"
+            )
+            out.append(UnitAudit(
+                profile=profile,
+                expected=expected,
+                actual=None,
+                state=AUDIT_MISSING,
+                detail=detail,
+            ))
+            continue
+
+        actual_path = paths[0]
+        actual = os.path.basename(actual_path)
+        problems: list[str] = []
+        if actual not in candidates:
+            problems.append(
+                f"单元名 {actual} 不在派生候选 {', '.join(candidates)} 之内（自定义命名："
+                f"restart 需显式 --unit {actual}；按生成器收敛则重渲染 + 停用旧单元）"
+            )
+        elif actual != expected:
+            problems.append(
+                f"单元名 {actual} ≠ 生成器产物 {expected}（历史命名，restart 已认；"
+                f"收敛需重渲染并停用旧单元）"
+            )
+        if len(paths) > 1:
+            problems.append(
+                f"同一身份有 {len(paths)} 个单元（"
+                + " / ".join(os.path.basename(p) for p in paths)
+                + "）—— 双连风险"
+            )
+
+        # 解释器：委托 check-notify（按 systemd 语义合并 drop-in），判**这个真在跑的单元**
+        per_profile = UnitParams(
+            profile=profile,
+            repo=params.repo,
+            venv=params.venv,
+            home=params.home,
+            shepherd_home=params.shepherd_home,
+            unit_dir=params.unit_dir,
+            unit_name=actual,
+            notify_python=params.notify_python,
+        )
+        notify_state, notify_detail = check_notify_interpreter(
+            per_profile, unit_path=actual_path
+        )
+        if notify_state == NOTIFY_DRIFT:
+            problems.append(notify_detail)
+
+        if problems:
+            out.append(UnitAudit(
+                profile=profile,
+                expected=expected,
+                actual=actual,
+                state=AUDIT_DRIFT,
+                detail="；".join(problems),
+            ))
+        else:
+            out.append(UnitAudit(
+                profile=profile,
+                expected=expected,
+                actual=actual,
+                state=AUDIT_OK,
+                detail=f"{actual} 与生成器产物一致；{notify_detail}",
+            ))
+    return out
 
 
 # ══ 只读接口（API）系统级单元 · Read-only API system unit ═══════════════════
@@ -1232,6 +1516,19 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true", help="只说明会做什么，不落盘")
 
 
+def _add_audit_args(parser: argparse.ArgumentParser) -> None:
+    """``audit`` 的参数 —— **不认 profile**（它扫全部 profile），故与公共参数分开。"""
+    parser.add_argument("--repo", default=None, help="仓库路径（默认：框架根目录）")
+    parser.add_argument("--venv", default=None, help="解释器 venv 路径（默认：<repo>/.venv）")
+    parser.add_argument("--home", default=None, help="部署用户 HOME（默认：$HOME）")
+    parser.add_argument("--shepherd-home", default=None,
+                        help="运行时数据目录（默认：$SHEPHERD_HOME 或 <home>/.shepherd）")
+    parser.add_argument("--unit-dir", default=None,
+                        help="unit 目录（默认：<home>/.config/systemd/user）")
+    parser.add_argument("--notify-python", default=None,
+                        help="期望的 ExecStartPost 解释器（默认：venv 解释器）")
+
+
 def _add_api_args(parser: argparse.ArgumentParser) -> None:
     """只读接口（API）系统级单元的参数 —— 每个路径都是**参数**（没有隐式安装落点）。"""
     parser.add_argument("--repo", default=None, help="代码目录（默认：框架根目录）")
@@ -1278,6 +1575,26 @@ def build_parser() -> argparse.ArgumentParser:
         "resolve", help="只打印按角色派生的 unit 路径（单一真源，供安装器取用）"
     )
     _add_common_args(p_resolve)
+
+    # 名字与角色（只读）：doctor D2 的判据委托它 —— 线上单元名是不是这个角色说得通的
+    # 那个名字（规范名 / 历史 `-gateway` ／ 与角色冲突）。
+    p_name_check = sub.add_parser(
+        "name-check",
+        help="判「线上单元名 vs 角色派生」：ok / legacy / mismatch（只读，供 doctor D2）",
+    )
+    _add_common_args(p_name_check)
+    p_name_check.add_argument(
+        "--actual", required=True, help="线上实际的单元名（doctor 按 SHEPHERD_PROFILE 找到的那个）"
+    )
+
+    # 产物漂移审计（只读）：逐 profile 比对「生成器应产出的单元名 + 解释器」与
+    # 「线上实际 unit 名 + ExecStartPost 解释器」。独立成动作而不是塞进 install：
+    # install 只在安装/升级那一刻跑，而漂移恰恰是「当时装对了、后来生成器改对」的形态。
+    p_audit = sub.add_parser(
+        "audit",
+        help="逐 profile 比对：生成器应产出的单元名/解释器 vs 线上实际（只读）",
+    )
+    _add_audit_args(p_audit)
 
     p_install = sub.add_parser("install", help="渲染并安装 unit（幂等；不覆盖已改定义）")
     _add_common_args(p_install)
@@ -1435,12 +1752,59 @@ def _print_extension_env(params: UnitParams) -> None:
         print(f"[service] {key}={value}（{origin}）")
 
 
+def _audit_params_from_args(args: argparse.Namespace) -> UnitParams:
+    """``audit`` 用的 :class:`UnitParams`：**不派生 profile**（profile 为空 —— 它扫全部）。"""
+    home = os.path.expanduser(args.home or os.environ.get("HOME") or "~")
+    repo = os.path.abspath(os.path.expanduser(args.repo or get_framework_root()))
+    venv = os.path.abspath(os.path.expanduser(args.venv or os.path.join(repo, ".venv")))
+    if getattr(args, "shepherd_home", None):
+        shepherd_home = os.path.abspath(os.path.expanduser(args.shepherd_home))
+    else:
+        shepherd_home = os.path.abspath(os.path.expanduser(get_shepherd_home()))
+    unit_dir = os.path.abspath(
+        os.path.expanduser(args.unit_dir or os.path.join(home, ".config", "systemd", "user"))
+    )
+    return UnitParams(
+        profile="",
+        repo=repo,
+        venv=venv,
+        home=home,
+        shepherd_home=shepherd_home,
+        unit_dir=unit_dir,
+        unit_name="",
+        notify_python=os.path.abspath(
+            os.path.expanduser(args.notify_python or os.path.join(venv, "bin", "python"))
+        ),
+    )
+
+
+def _main_audit(args: argparse.Namespace) -> int:
+    """``audit`` 的收口：行协议 ``状态 <TAB> profile <TAB> 期望名 <TAB> 实际名 <TAB> 人话``。
+
+    只读、不落盘、不调 systemctl。状态字见 :data:`AUDIT_OK` / :data:`AUDIT_DRIFT` /
+    :data:`AUDIT_MISSING`；**没有可比的 profile** 时输出为空（调用方报「无可比对」，
+    不能把空当成「全部一致」）。
+    """
+    params = _audit_params_from_args(args)
+    for audit in audit_installed_units(params):
+        detail = audit.detail.replace("\t", " ").replace("\n", " ")
+        print(
+            f"{audit.state}\t{audit.profile}\t{audit.expected}\t"
+            f"{audit.actual or '-'}\t{detail}"
+        )
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     # API 单元的动作**不认 profile**（它读库、不建身份）⇒ 在任何 profile 解析之前分流。
     if args.action in ("api-render", "api-install", "api-check"):
         return _main_api(args)
+
+    # audit 同理：它扫**全部** profile，不该被「必须给 --profile」绑住。
+    if args.action == "audit":
+        return _main_audit(args)
 
     params = params_from_args(args)
 
@@ -1459,6 +1823,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "resolve":
             print(params.unit_path)
             return EXIT_OK
+
+        if args.action == "name-check":
+            state, detail = check_unit_name(
+                args.profile, params.shepherd_home, args.actual.strip().split("/")[-1]
+            )
+            # 行协议（bash 侧按行取）：① 状态字 ② 人话。只读，不落盘。
+            print(state)
+            print(detail)
+            return EXIT_OK if state in (NAME_OK, NAME_LEGACY) else EXIT_CONFIG
 
         if args.action == "install":
             validate_for_install(params)

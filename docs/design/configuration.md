@@ -134,10 +134,26 @@
 2. **就绪不是 `active`** —— `systemctl is-active` 只说明进程活着。就绪判据是「单元 active **且** 该 profile 的就绪文件时间戳晚于重启时刻」，超时打印日志尾部。
 3. **一号多 profile 时拒绝盲重启** —— 单元若服务多个身份，必须显式指定单元名。
 
+**单元名是「候选表 + 探测」，不是「一个规范名」**（2026-12 事故后修正）：派生函数
+`resolve_unit_candidates()` 返回有序候选（`shepherd-listener` / `shepherd-<p>-gateway` /
+`shepherd-<p>`），`restart` 按序去 `systemctl --user list-unit-files` **探测**，命中即用；
+候选全不命中才报「单元不存在」，并把探测过的名字列进报错。为什么不能拿规范名去猜：
+线上六个网关单元是历史命名 `shepherd-<p>-gateway.service`，只认规范名会让除管理员外
+全部误报「单元不存在」。**也不做「命名规则兜底」**——要么 systemd 的单元表里有这个名字，
+要么如实说没有。
+
+**验收口径（写面 / 部署面改动的硬要求）**：改了 `deploy/service_unit.py`、
+`profile_cli/restart.py`、`scripts/install.sh` 的服务相关段落，验收**必须**在
+**至少一个非 admin profile** 上跑通 `shepherd profile restart <id>` —— 只验
+`muyangren` 会漏掉命名分叉（`platform-admin` 走 `shepherd-listener.service`，与普通
+身份的派生路径根本不同；2026-12 的两次「生成器对、线上产物错」都是这么漏过去的）。
+不方便真重启时，退而求其次的取证是 `service_unit audit` + `restart` 的**探测**结果
+（只读，不重启），但要在结论里写清「未真重启」。
+
 **实现位置**（本节判据的唯一落点）：
 
-- `profile_cli/restart.py` —— 单元名走 `resolve_unit_name()`；就绪 = `is-active` **且** `gateway.ready.json` 的 `updated_at > 重启时刻` **且** `ready: true`。第三条判据是必要的补强：网关在 **pending 阶段**也会重写标记（`updated_at` 一样变新），只比时间戳会把「启动中」判成「已就绪」。
-- 退出码：`0` 就绪 / `2` 配置错（profile 不存在、单元 `not-found`、权限拒绝 —— **不重试**）/ `4` 起不来（已发重启但超时未就绪，附 journal 末 20 行）。
+- `profile_cli/restart.py` —— 单元名走 `resolve_unit_candidates()` + `list-unit-files` 探测；就绪 = `is-active` **且** `gateway.ready.json` 的 `updated_at > 重启时刻` **且** `ready: true`。第三条判据是必要的补强：网关在 **pending 阶段**也会重写标记（`updated_at` 一样变新），只比时间戳会把「启动中」判成「已就绪」。
+- 退出码：`0` 就绪 / `2` 配置错（profile 不存在、候选单元全 `not-found`、权限拒绝 —— **不重试**）/ `4` 起不来（已发重启但超时未就绪，附 journal 末 20 行）。
 
 **不做 SIGHUP 热重载**：多进程 × 多层，收益低、面太大；`live` 已经覆盖真正需要热改的那批键。
 
@@ -642,6 +658,8 @@ bash 只调它，不自己判）：
 ```sh
 python -m shepherd.deploy.service_unit render   --profile <id> --repo <路径> --venv <路径>  # 只打印，供比对
 python -m shepherd.deploy.service_unit resolve  --profile <id> [--unit-dir DIR]            # 只打印派生出的单元路径
+python -m shepherd.deploy.service_unit name-check --profile <id> --actual <单元名>          # 只读：名字与角色（ok / legacy / mismatch）
+python -m shepherd.deploy.service_unit audit    [--unit-dir DIR]                          # 只读：逐 profile 比对线上产物
 python -m shepherd.deploy.service_unit check-notify --profile <id> [--unit-dir DIR]        # 只读：ExecStartPost 解释器漂移
 python -m shepherd.deploy.service_unit install  --profile <id> --repo <路径> --venv <路径>  # 渲染 + 安装
 python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> --venv <路径>  # 收尾
@@ -652,10 +670,27 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
   ⇒ `shepherd-<profile>.service`。安装器不自己拼名字，一律向 `resolve` 取
   （否则「管理员叫什么」就有第二份真相）；`install` / `finalize` 不再接受 `--unit-name`。
   读不到实例 ⇒ 按普通命名并打一行提示（**不静默猜**）
+- **派生给的是候选表（`resolve_unit_candidates()`），不是一个名字**：管理员身份
+  `[shepherd-listener, shepherd-<p>-gateway, shepherd-<p>]`、其余身份
+  `[shepherd-<p>, shepherd-<p>-gateway]`。**生成器只产出第一个**；其余是「线上可能长成的
+  样子」，`restart` 靠 `list-unit-files` 探测认领（§2.2）。2026-12 的事故就是拿规范名去
+  猜线上形态 ⇒ 六个历史命名的网关单元一律被报「单元不存在」；单 profile（管理员）验收
+  覆盖不到这条分叉，所以 D5c 改成**逐 profile** 比对（§7.6）
+- **线上到底该叫什么（收敛决定，2026-12）**：规范名保持 `shepherd-<profile>.service`
+  （生成器产物，唯一会被渲染出来的名字）；历史 `-gateway` 后缀**认得但不产出** ——
+  它进候选表（`restart` 探测、`D2` 判 `legacy`），`D5c` 把它如实报成**漂移**并给一条
+  `install --dry-run` 预览命令。**不自动收敛**：换名意味着「停旧单元 + 落新文件 +
+  `daemon-reload` + 重启」，会打断正在跑的服务，属运维窗口动作（本仓库不替你重启）
 - **改名不静默**：同一实例的**另一种命名**单元若已 `enabled` ⇒ 配置类错误、退出码 2，
   报错同时列出两个单元名并提示先 `systemctl --user disable --now <旧单元>`——
   防同一飞书 App 被两个单元同时连接（双连）；存在但**未** `enabled` ⇒ 警告后继续。
   **绝不**自动停用 / 删除 / 覆盖别人的单元
+- **产物漂移审计 `audit`（只读）**：逐 profile 把「生成器应产出的单元名 + 解释器」与
+  「线上实际 unit 名 + `ExecStartPost` 解释器」比一遍，行协议
+  `状态<TAB>profile<TAB>期望名<TAB>实际名<TAB>人话`，状态 `ok` / `drift` / `missing`。
+  身份按 unit 里声明的 `SHEPHERD_PROFILE` 认（不由文件名认——文件名恰是被检查的对象）；
+  同一身份下的网页端（`plugins.platforms.web.runner`）与定时脚本不算「第二个网关」，
+  按 `ExecStart` 的内容分流（与 `D1` 同源）。
 - `install` 幂等：与已安装定义逐字相同 ⇒ 不动；**不同则不覆盖**（用户改动走显式 `--force`）
 - `finalize` 是**单一完成路径**：安装 unit + 落完成标记是同一个入口，因此一键安装
   （`scripts/install.sh`）与将来的 `update` 复用同一段收尾 —— 「刚装完」与「刚升完级」
@@ -683,7 +718,8 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
     再按运维窗口重启）之后：主文件本身就是 venv，drop-in 变成**冗余无操作**，可删；
   - 不选「现在批量重渲染」的理由：重渲染会把 unit 上**其它**手工差异一起抹平 ——
     那是运维动作而不是代码动作，得由人排窗口（本仓库不替你重启正在跑的服务）。
-- **尚未实现**：卸载命令；漂移检测目前只落地 `ExecStartPost` 解释器这一项
+- **尚未实现**：卸载命令；漂移检测目前落地了 `ExecStartPost` 解释器（`D5b`）与
+  **单元名 + 解释器的逐 profile 比对**（`D5c`，委托 `service_unit audit`）两项
   （§七 的其余漂移项属后续阶段）
 
 ### 7.3 平台登记：按需、运行期、可降级
@@ -820,7 +856,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - **分层**（按「起不来」的因果）：A 环境 → B 检出与运行环境 → C 身份与配置 → D 服务 → E 日志特征（给出**最后一次 `WS connected` 时间**）→ F 数据面 → G 出站可达性（只握手、不调用）→ H 框架校验。
 - **只读**：env 文件只报「空 / 非空」，**绝不打印值**；DB 用只读 URI + 2s 超时。库旁**无** `-wal` 时用 `immutable=1` 读 —— 普通 `mode=ro` 读一个 WAL 模式的库会**新建** `-shm`/`-wal` 副文件（实测），doctor 必须零足迹。
 - **F 迁移一致怎么判**：迁移 016–020 的文件头注明「本文件是新鲜安装与测试的权威 schema；生产 `runtime.db` 由各模块 `ensure_schema()` 自愈补齐」。所以「`schema_version` < 迁移文件数」分两种含义：后续迁移要改的表**本库已有** ⇒ FAIL（真滞后，缺列/表）；载体表**不在本库** ⇒ WARN（早期单库时代的基线残留），且此时**不能**建议 `run_all()`（会 `ALTER` 一张本库没有的表而直接报错）。台账不连续、或库超前于检出 ⇒ FAIL。
-- **委托既有真源**：单元名与角色一致性 ⇒ `deploy/service_unit.py resolve`；飞书长连接判据 ⇒ 与 `readiness.is_lark_connected_line` 同源；配置校验 ⇒ `config_validator.validate_config`（与 `shepherd profile validate` **同一校验器**；不调那个 CLI，因为它会构造 `Registry` ⇒ 在 `$SHEPHERD_HOME` 下落 `registry.db`，违反只读）。
+- **委托既有真源**：单元名与角色一致性 ⇒ `deploy/service_unit.py name-check`（`ok` / `legacy` / `mismatch`；历史 `-gateway` 后缀算 `legacy`，不算错位）；逐 profile 的产物漂移 ⇒ `service_unit audit`；飞书长连接判据 ⇒ 与 `readiness.is_lark_connected_line` 同源；配置校验 ⇒ `config_validator.validate_config`（与 `shepherd profile validate` **同一校验器**；不调那个 CLI，因为它会构造 `Registry` ⇒ 在 `$SHEPHERD_HOME` 下落 `registry.db`，违反只读）。
 - **可选组件单独成项**：牧笛（A2A 消息总线）⇒ `C5 牧笛`。三态（`platforms` 未含 flute ⇒ 未部署 / 端点不通 ⇒ 未连接 / 端点可达 ⇒ OK）只取 **WARN 与 OK**，**不升级为 FAIL**（§7.3）；端点按**运行期同一口径**解析（插件清单默认值参与），把「默认端点」与「未部署」分开。
 - **CLI 入口单独成项**：`B5 CLI 入口`（`command -v shepherd`）。解析不到 ⇒ **WARN + 一句可复制的修正命令**（建链 + PATH，与安装器 `link` 那段**同源**），**不升级为 FAIL** —— 缺它不挡网关（主通道照常），与 `C5` 同一分级哲学；但它**必须被看见**（「装了却找不到命令」正是本节要消灭的形态）。
 - **身份与落点单独成项**：`A7 身份与落点` —— 与安装器守卫**同源判据**（同一份状态函数）：`$HOME` 与登录 home 不一致 ⇒ **WARN**（附「以登录身份重跑」的修复命令）；root 身份 ⇒ **WARN**（说明落到 `/root` 的后果）；判不出登录 home ⇒ 如实报「不判」（**不猜**）；`--allow-foreign-home` ⇒ OK。**永不 FAIL**（错位不挡主通道，但必须被看见 —— 「装了却找不到服务」的常见根因正是「以另一个身份装到了另一个家」，见 §7.1）。
@@ -828,7 +864,18 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 
 - **播报解释器单独成项**：`D5b 播报解释器`（§7.2）—— 已装 unit 的 `ExecStartPost` 解释器必须是该实例的 venv 解释器。判据**委托生成器**的 `service_unit check-notify`（按 systemd 语义合并主文件 + `<unit>.d/*.conf`，所以 drop-in 的覆盖也算数），**只 WARN 不 FAIL**（不挡主通道，但必须被看见——helper 起不来会让**整个单元** failed）；修法是一条 `service_unit install --force` + `daemon-reload` + `restart`，**不自动改** unit。
 
-验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）；`D5b 播报解释器` 的四态（系统解释器 ⇒ WARN + 修法 / drop-in 覆盖 ⇒ OK / venv ⇒ OK / 判完 unit 逐字节不变）在 `tests/test_install_doctor_notify.py`。
+- **单元产物漂移单独成项**：`D5c 单元产物`（§7.2）—— **逐 profile** 把「生成器应产出的
+  单元名 + 解释器」与「线上实际 unit 名 + `ExecStartPost` 解释器」比一遍，判据委托
+  `service_unit audit`（行协议：`状态<TAB>profile<TAB>期望名<TAB>实际名<TAB>人话`）。
+  为什么必须**逐 profile**：`D2` 只看本身份的名字、`D5b` 只看本身份的解释器 ——
+  2026-12 的两次「生成器对、线上产物错」都是**单 profile 验收漏掉的**（六个网关单元
+  全叫 `shepherd-<p>-gateway.service`，而验收只在管理员身上跑过一次）。不一致 ⇒
+  **WARN**（不挡主通道：`restart` 已按候选表认领历史命名），结论里逐 profile 写清
+  「线上叫什么 / 生成器该叫什么 / 解释器对不对」，并给一条**可复制的**
+  `service_unit install --profile <第一个漂移的> … --dry-run` 预览命令；`missing`
+  （这个身份没有网关单元）只计数，不算漂移（是否该有归 `D1` 判）。**只读**，不改任何 unit。
+
+验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）；`D5b 播报解释器` 的四态（系统解释器 ⇒ WARN + 修法 / drop-in 覆盖 ⇒ OK / venv ⇒ OK / 判完 unit 逐字节不变）在 `tests/test_install_doctor_notify.py`；`D5c 单元产物` 的五态（一致 ⇒ OK / 历史命名 ⇒ WARN + `--dry-run` / **另一个 profile 的漂移也看得见** / 解释器漂移 / 逐字节不变）在 `tests/test_install_doctor_unit_drift.py`。
 
 ### 7.7 工具输出的显示模式：`gateway.feishu.tool_display.mode`
 
