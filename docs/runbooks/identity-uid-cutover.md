@@ -170,7 +170,9 @@ sqlite3 "${WEB_DB:-$SHEPHERD_HOME/data/web.db}" "PRAGMA table_info('web_users')"
 
 ```bash
 # 属主逐个重启（示例：每个 profile 一个 unit）
-systemctl --user restart shepherd-<profile>-gateway.service
+systemctl --user restart shepherd-<profile>.service
+# 2026-12 之前线上叫 shepherd-<profile>-gateway.service；已按 ADR「单元名由角色派生」
+# 统一改为规范名，restart 子命令会自动探测历史形态，不必再手写 --unit
 systemctl --user restart shepherd-listener.service
 ```
 
