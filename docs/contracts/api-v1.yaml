@@ -245,6 +245,35 @@ paths:
         "400": {$ref: "#/components/responses/BadRequest"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+    delete:
+      tags: [delivery]
+      summary: 删除项目（owner；项目内不能有未删除 Issue）
+      description: >-
+        `project_key` 创建后不可改，建错只能删项目重建。调用前必须先通过
+        `POST /v1/projects/{projectId}/issues/batch-delete` 把未删除 Issue 清空；
+        已软删的 Issue 允许存在，并会随项目一起物理清理。删除范围包括项目成员、
+        版本、路径、字段定义、待审批授予、Gate 策略和编号序列；审计事件保留。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectDeleteInput"}
+      responses:
+        "200":
+          description: 已删除
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectDeleteResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
 
   /v1/projects/{projectId}/issues:
     get:
@@ -1450,6 +1479,7 @@ components:
             - version_has_open_issues
             - issue_batch_count_mismatch
             - task_has_delivery
+            - project_not_empty
             - story_not_found
             - task_not_found
             - already_claimed
@@ -1569,6 +1599,37 @@ components:
           type: string
           enum: [solo, team]
           description: 目标模式。与当前值相同 ⇒ 200 且不写事件（幂等读回）。
+
+    ProjectDeleteInput:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          description: 删除原因（写入审计；项目删除不可撤销）
+
+    ProjectDeleteResult:
+      type: object
+      required:
+        - project_id
+        - deleted
+        - deleted_issue_count
+        - deleted_version_count
+        - deleted_member_count
+        - remaining_issue_count
+      properties:
+        project_id: {type: string}
+        deleted: {type: boolean}
+        deleted_issue_count:
+          type: integer
+          description: 一并物理清理的 Issue 行数（含已软删）
+        deleted_version_count: {type: integer}
+        deleted_member_count: {type: integer}
+        remaining_issue_count:
+          type: integer
+          description: 固定为 0；为 0 才允许删除项目
 
     ProjectPage:
       type: object

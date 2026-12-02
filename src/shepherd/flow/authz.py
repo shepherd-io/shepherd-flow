@@ -89,6 +89,8 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "issue:archive": "owner",
     # 批量删除 Issue 是项目清理动作：与归档同档（owner），且只删空项目的前置步骤。
     "issue:delete": "owner",
+    # 删除项目（project_key 不可改，建错只能删了重建）：owner 才能执行。
+    "project:delete": "owner",
     "issue:override_gate": "owner",
     "project:update": "owner",
     "project:member_manage": "owner",

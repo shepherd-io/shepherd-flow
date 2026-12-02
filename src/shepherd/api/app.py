@@ -186,6 +186,8 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
     # 项目运行模式（solo 个人 / team 协作）：owner 才能改，body 只有 operating_mode
     RouteSpec("PATCH", "/v1/projects/{projectId}", "update_project", body_required=True),
+    # 删除项目：owner；项目内不能有未删除 Issue（先 batch-delete）
+    RouteSpec("DELETE", "/v1/projects/{projectId}", "delete_project", body_required=True),
     # 批量删除项目内 Issue：owner 清理项目的前置步骤；all=true 需带 expected_count
     RouteSpec(
         "POST",
@@ -1198,6 +1200,42 @@ class ApiApp:
             },
         )
 
+    # ── 写操作（删除项目）──────────────────────────────────────────────
+
+    def _delete_project(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``DELETE /v1/projects/{projectId}`` —— 删除空项目（owner）。
+
+        前置条件由命令层判定：项目内不能有未删除 Issue（软删的不算，但会在删项目时
+        一并物理清理）。body 只有 ``reason``，避免把这条路由变成通用项目更新口。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"reason"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.delete_project(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            reason=_require_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(
+            request,
+            credential,
+            result,
+            (
+                "project_id",
+                "deleted",
+                "deleted_issue_count",
+                "deleted_version_count",
+                "deleted_member_count",
+                "remaining_issue_count",
+            ),
+        )
+
     # ── 写操作（批量删除项目内 Issue）──────────────────────────────────
 
     def _batch_delete_issues(
@@ -2024,6 +2062,7 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         errors.CODE_VERSION_HAS_OPEN_ISSUES,
         errors.CODE_ISSUE_BATCH_COUNT_MISMATCH,
         errors.CODE_TASK_HAS_DELIVERY,
+        errors.CODE_PROJECT_NOT_EMPTY,
         errors.CODE_IDEMPOTENCY_MISMATCH,
         errors.CODE_IDEMPOTENCY_IN_PROGRESS,
         errors.CODE_TAKEOVER_UNCONFIRMED,
@@ -2286,6 +2325,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
     "update_project": ApiApp._update_project,
+    "delete_project": ApiApp._delete_project,
     "batch_delete_issues": ApiApp._batch_delete_issues,
     "create_version": ApiApp._create_version,
     "update_version": ApiApp._update_version,

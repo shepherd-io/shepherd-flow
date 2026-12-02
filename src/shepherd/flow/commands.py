@@ -90,6 +90,8 @@ CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
 CODE_ISSUE_BATCH_COUNT_MISMATCH = "issue_batch_count_mismatch"
 #: 物理删除会被拒绝：该 Issue 已有未被顶替的交付证据（只能归档/软删）。
 CODE_TASK_HAS_DELIVERY = "task_has_delivery"
+#: 删项目前置条件：项目内仍有未删除 Issue（先批量删 Issue）。
+CODE_PROJECT_NOT_EMPTY = "project_not_empty"
 CODE_ALREADY_CLAIMED = "already_claimed"
 CODE_NO_ACTIVE_CLAIM = "no_active_claim"
 CODE_STALE_FENCE = "stale_fence"
@@ -145,6 +147,7 @@ _IDEM_PATH = {
     "set_target_version": "flow.commands.set_target_version",
     "clear_target_version": "flow.commands.clear_target_version",
     "batch_delete_issues": "flow.commands.batch_delete_issues",
+    "delete_project": "flow.commands.delete_project",
     "dispatch": "flow.commands.dispatch",
     "reassign": "flow.commands.reassign",
     "decline": "flow.commands.decline",
@@ -190,6 +193,7 @@ _REQUIRED_TABLES = {
         "domain_events",
     ),
     "batch_delete_issues": ("projects", "project_members", "issues", "domain_events"),
+    "delete_project": ("projects", "project_members", "issues", "domain_events"),
     "dispatch": ("project_members", "domain_events"),
     "reassign": ("project_members", "task_claims", "domain_events"),
     "decline": ("project_members", "task_claims", "domain_events"),
@@ -247,6 +251,7 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_VERSION_HAS_OPEN_ISSUES: 409,
     CODE_ISSUE_BATCH_COUNT_MISMATCH: 409,
     CODE_TASK_HAS_DELIVERY: 409,
+    CODE_PROJECT_NOT_EMPTY: 409,
     CODE_ALREADY_CLAIMED: 409,
     CODE_NO_ACTIVE_CLAIM: 409,
     CODE_STALE_FENCE: 409,
@@ -2125,6 +2130,8 @@ def _purge_issue_rows(conn: sqlite3.Connection, issue_id: str) -> None:
             conn.execute(f"DELETE FROM {table} WHERE issue_id = ?", (issue_id,))
     if guard.has_table(conn, "issue_versions"):
         conn.execute("DELETE FROM issue_versions WHERE issue_id = ?", (issue_id,))
+    if guard.has_table(conn, "gate_tokens"):
+        conn.execute("DELETE FROM gate_tokens WHERE issue_id = ?", (issue_id,))
     if guard.has_table(conn, "issue_phase_approvals"):
         conn.execute("DELETE FROM issue_phase_approvals WHERE issue_id = ?", (issue_id,))
     if guard.has_table(conn, "issue_approvals"):
@@ -2357,6 +2364,154 @@ def batch_delete_issues(
                     "deleted_count": len(selected),
                     "skipped": skipped,
                     "remaining_count": remaining,
+                },
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def delete_project(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """删除项目（``DELETE /v1/projects/{projectId}``，owner）。
+
+    ``project_key`` 创建后不可改（数据库触发器兜底），所以建错只能删掉重建。
+    删除前置条件是**没有未删除的 Issue**；已软删的 Issue 允许存在，并在删项目时
+    一并物理清理，避免留下指向已删除项目的孤儿行。
+
+    清理范围（按依赖顺序）：
+
+    - Issue 及其直接附属行（任务 / 阶段 / 审批 / 版本关系 / 进度）；
+    - 项目版本、成员、路径、字段定义、待审批授予、Gate 策略、编号序列；
+    - 最后删 ``projects`` 行。
+
+    审计 ``domain_events`` 不删；``project.deleted`` 事件保留项目 id、计数和原因。
+    """
+    project_s = str(project_id or "").strip()
+    reason_s = str(reason or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    if not reason_s:
+        return _fail(CODE_INVALID_ARGUMENT, "reason 必填", reason="reason_required")
+    now = _now(now_ms)
+    body = {"project_id": project_s, "reason": reason_s}
+    try:
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "delete_project")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="project:delete",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = work.execute(
+                "SELECT id, name, project_key FROM projects WHERE id = ?", (project_s,)
+            ).fetchone()
+            if row is None:
+                return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+
+            active_issues = _issue_active_count(work, project_s)
+            if active_issues:
+                return _fail(
+                    CODE_PROJECT_NOT_EMPTY,
+                    "项目内仍有未删除的 Issue，请先批量删除",
+                    project_id=project_s,
+                    issue_count=active_issues,
+                    hint="POST /v1/projects/{projectId}/issues/batch-delete",
+                )
+            key, early = _idem_begin(work, credential, "delete_project", body, idempotency_key)
+            if early is not None:
+                return early
+
+            total_issues = int(
+                work.execute(
+                    "SELECT COUNT(*) FROM issues WHERE project_id = ?", (project_s,)
+                ).fetchone()[0]
+                or 0
+            )
+            version_count = 0
+            if guard.has_table(work, "project_versions"):
+                version_count = int(
+                    work.execute(
+                        "SELECT COUNT(*) FROM project_versions WHERE project_id = ?",
+                        (project_s,),
+                    ).fetchone()[0]
+                    or 0
+                )
+            member_count = int(
+                work.execute(
+                    "SELECT COUNT(*) FROM project_members WHERE project_id = ?",
+                    (project_s,),
+                ).fetchone()[0]
+                or 0
+            )
+
+            # 先清 Issue 及其附属行。已软删的 Issue 也在这里物理清理，避免
+            # ``issues.project_id`` 没有外键而留下孤儿行。
+            issue_rows = work.execute(
+                "SELECT id FROM issues WHERE project_id = ?", (project_s,)
+            ).fetchall()
+            for issue_row in issue_rows:
+                _purge_issue_rows(work, str(issue_row["id"]))
+            for table in (
+                "project_versions",
+                "project_issue_seq",
+                "gate_policy",
+                "project_paths",
+                "pending_grants",
+                "project_field_defs",
+                "project_members",
+            ):
+                if guard.has_table(work, table):
+                    work.execute(f"DELETE FROM {table} WHERE project_id = ?", (project_s,))
+            work.execute("DELETE FROM projects WHERE id = ?", (project_s,))
+
+            _emit(
+                work,
+                "project.deleted",
+                "project",
+                project_s,
+                subject=subject,
+                project_id=project_s,
+                payload={
+                    "name": str(row["name"] or ""),
+                    "project_key": str(row["project_key"] or ""),
+                    "deleted_issue_count": total_issues,
+                    "deleted_version_count": version_count,
+                    "deleted_member_count": member_count,
+                    "reason": reason_s,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "project_id": project_s,
+                    "deleted": True,
+                    "deleted_issue_count": total_issues,
+                    "deleted_version_count": version_count,
+                    "deleted_member_count": member_count,
+                    "remaining_issue_count": 0,
                 },
             )
             _idem_finish(work, credential, key, result)
