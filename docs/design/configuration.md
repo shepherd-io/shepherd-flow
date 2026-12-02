@@ -86,7 +86,7 @@
 - **`get` 不读 registry**：身份存在性判据是 `profiles/<id>/profile.yaml` 存在。退出码 `0` 命中 / `1` 键不存在 / `2` 配置读不了或校验失败 / `3` profile 不存在。
 - 值来自五层合并（含 L4），所以 `SHEPHERD_OVERRIDE_*` 的效果与「哪个文件被压掉」在同一条输出里可见。
 
-**`list` / `show` 以文件系统为准**：`list` 分三区 —— `profiles`（有 `profile.yaml`）/ `device dirs`（只有 `device_id`，**不是身份**）/ `registry orphans`（有登记无配置）；`show` 以 YAML 为身份字段来源，registry 只作派生元数据注解，`registry.model` 与 YAML 不一致时向 stderr 打 `PROFILE_METADATA_STALE`（**一条事实，不造第二份真相**）。`profile registry sync --dry-run` 打印「将插入 N 条 + orphan 报告」，**不自动写**（写入面随 `set` 接线）。
+**`list` / `show` 以文件系统为准**：`list` 分三区 —— `profiles`（有 `profile.yaml`）/ `device dirs`（只有 `device_id`，**不是身份**）/ `registry orphans`（有登记无配置）；`show` 以 YAML 为身份字段来源，registry 只作派生元数据注解，`registry.model` 与 YAML 不一致时向 stderr 打 `PROFILE_METADATA_STALE`（**一条事实，不造第二份真相**）。`profile registry sync --dry-run` 打印「将插入 N 条 + orphan 报告」，**不自动写**（登记写入仍未接线 —— `set` 只写 L3 原始文件，**不同步 registry**）。
 
 **事实表的生成**：`python3 scripts/gen-config-table.py` 写 `docs/design/configuration-facts.md`（[表](configuration-facts.md)）；`--check` 在 CI 里比对，表与代码不同步即红。表是构建产物，不手改。
 
@@ -119,6 +119,11 @@
 1. **默认拒绝自重启** —— `SHEPHERD_PROFILE` 指向自己时，`--allow-self` 之外一律拒绝；`--allow-self` 另需 TTY（人类在终端）。理由：重启自己会把「正在回答的这条消息」掐断，而调用方拿不到任何结论。
 2. **就绪不是 `active`** —— `systemctl is-active` 只说明进程活着。就绪判据是「单元 active **且** 该 profile 的就绪文件时间戳晚于重启时刻」，超时打印日志尾部。
 3. **一号多 profile 时拒绝盲重启** —— 单元若服务多个身份，必须显式指定单元名。
+
+**实现位置**（本节判据的唯一落点）：
+
+- `profile_cli/restart.py` —— 单元名走 `resolve_unit_name()`；就绪 = `is-active` **且** `gateway.ready.json` 的 `updated_at > 重启时刻` **且** `ready: true`。第三条判据是必要的补强：网关在 **pending 阶段**也会重写标记（`updated_at` 一样变新），只比时间戳会把「启动中」判成「已就绪」。
+- 退出码：`0` 就绪 / `2` 配置错（profile 不存在、单元 `not-found`、权限拒绝 —— **不重试**）/ `4` 起不来（已发重启但超时未就绪，附 journal 末 20 行）。
 
 **不做 SIGHUP 热重载**：多进程 × 多层，收益低、面太大；`live` 已经覆盖真正需要热改的那批键。
 
@@ -169,6 +174,15 @@
 - `none` —— 所有凭据（只许写 `*_env` **引用**）、单元路径、平台端点。
 
 **这条边界是护栏，不是鉴权。** 同一 OS 用户下，CLI 拦不住有意越权；它的价值是「误触被挡住、越权留痕」。真正的安全边界在单元的环境文件权限、审批引擎与工具执行层。把护栏写成安全模型，就是谎报安全。
+
+**实现位置**（`profile_cli/set.py` + `profile_cli/yaml_edit.py`）：
+
+- **操作者档位**：交互式终端且没有 `SHEPHERD_PROFILE` ⇒ `human`；其余 ⇒ `agent`。`agent` 写 `human` 档键一律拒绝（「请人类在终端执行」），`none` 档任何身份都拒绝。档位由这张表查出来，`set` 里**没有**按键名写的黑名单。
+- **目标身份**：`--profile` 缺省取 `$SHEPHERD_PROFILE`，两者都没有 ⇒ 拒绝；非终端且没有操作者身份 ⇒ 拒绝（不接受匿名写入）。有自身身份时写**别人**的 profile 必须 `--allow-other --reason "<一句话>"`，且非 TTY（无人值守）一律拒绝；放行时写 `audit.db` 的 `self_guard_events`（`tool_name=profile.set`，含操作者 / 目标 / 理由 / 键清单）。
+- **未知键分三类报文**（不能一律说「未知键」）：凭据模式命中（`*_token*` / `*_secret*` / `*_api_key*`、值形态像明文凭据）⇒ 提示改写成 `<key>_env` 并把值放进 `profile.env`（600）；豁免命名空间命中 ⇒ 「动态 / 平台所有，不支持 set，请直接编辑 profile.yaml」；其余 ⇒ 「未知键」+ 最近似候选。**凭据判据优先于豁免判据**（`deployment.flute.flute_token` 应被说成凭据，而不是「命名空间不支持」）。
+- **最小 diff**：`yaml_edit.py` 用 `yaml.compose()` 的 `start_mark`/`end_mark` 做文本区间替换，注释与键序逐字不变；键不存在 ⇒ 按父块缩进插入；父块不存在 ⇒ 文件末尾追加新块。anchor / alias / 多文档 / 多行标量 / 重复键 / 覆盖对象 ⇒ **拒绝**（不猜）。写完全文回读比对，结构不符即不落盘。
+- **写前校验**：`_deep_merge` 到合并视图跑 `validate_config`，**error ⇒ 不写**（含备份）；warning 打印放行。落盘走「`flock(profile.yaml.lock)` → 同目录 tmp → `fsync` → `os.replace`」，备份 `profile.yaml.bak.<ts>` 保留最近 10 份。
+- **不同步 registry**：登记是派生索引。改 `model.default` 后 `registry.model` 会过期，`profile show` 标 `PROFILE_METADATA_STALE` —— 这是唯一真源应有的样子。
 
 ### 2.5 L4 环境变量覆盖的语法与失败语义
 

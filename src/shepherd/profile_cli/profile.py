@@ -2,6 +2,8 @@
 
 命令:
   shepherd profile create <id>      创建新 Profile
+  shepherd profile set k=v …        写配置键（最小 diff / 权限三档 / 写前校验）
+  shepherd profile restart [id]     重启该 profile 的网关单元并等就绪
   shepherd profile get <id> [key]   查配置键的事实（只读面，见 profile_cli/get.py）
   shepherd profile list             列出 Profile（文件系统为准）
   shepherd profile show <id>        查看 Profile 详情（YAML 为准）
@@ -24,6 +26,8 @@ from ..registry import DuplicateError, ProfileRecord, Registry
 from . import filesystem as fs
 from . import get as get_cmd
 from . import registry_sync
+from . import restart as restart_cmd
+from . import set as set_cmd
 from .registry_sync import read_registry_records
 
 
@@ -47,6 +51,45 @@ def register_subparser(subparsers) -> None:
     create_p.add_argument("--gateway-mode", default="shared",
                          choices=["shared", "standalone"], help="Gateway mode (default: shared)")
     create_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+
+    # set —— 写面（最小 diff / 权限三档 / 写前校验）
+    set_p = sub.add_parser(
+        "set",
+        help="Write config keys to profile.yaml (minimal diff; 写入面)",
+    )
+    set_p.add_argument(
+        "assignments", nargs="+", metavar="key=value",
+        help="一条或多条 k=v（批量：一次写、一次校验、一份 diff）",
+    )
+    set_p.add_argument(
+        "--profile", default=None,
+        help="目标 profile（缺省取 $SHEPHERD_PROFILE；跨 profile 需 --allow-other）",
+    )
+    set_p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                       help="只打印将会产生的最小 diff，不写文件")
+    set_p.add_argument("--quiet", action="store_true", help="不打 diff（stderr）")
+    set_p.add_argument("--allow-other", dest="allow_other", action="store_true",
+                       help="允许写别人的 profile（另需 --reason 与 TTY）")
+    set_p.add_argument("--reason", default="",
+                       help="跨 profile 写入的一句话理由（写进 audit.db）")
+    set_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+
+    # restart —— 重启网关单元并等就绪（单元名走 service_unit 单真源）
+    restart_p = sub.add_parser(
+        "restart",
+        help="Restart this profile's gateway unit and wait until ready",
+    )
+    restart_p.add_argument(
+        "id", nargs="?", default=None,
+        help="Profile ID（缺省取 $SHEPHERD_PROFILE）",
+    )
+    restart_p.add_argument("--unit", default=None,
+                           help="显式单元名（一号多 profile / 自定义单元时必须给）")
+    restart_p.add_argument("--allow-self", dest="allow_self", action="store_true",
+                           help="允许重启自己（另需 TTY）")
+    restart_p.add_argument("--timeout", type=float, default=15.0,
+                           help="就绪等待上限秒数（默认 15）")
+    restart_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
 
     # get —— 配置键的事实（只读；不读 registry）
     get_p = sub.add_parser(
@@ -102,6 +145,10 @@ def handle_command(args) -> int:
     action = getattr(args, "profile_action", None)
     if action == "create":
         return _cmd_create(args)
+    elif action == "set":
+        return set_cmd.run(args)
+    elif action == "restart":
+        return restart_cmd.run(args)
     elif action == "get":
         if getattr(args, "only_alive", False):
             args.all = True
@@ -121,7 +168,7 @@ def handle_command(args) -> int:
         print("Error: unknown registry action. Available: sync", file=sys.stderr)
         return 2
     else:
-        print("Error: unknown profile action. Available: create, get, list, show, validate, registry",
+        print("Error: unknown profile action. Available: create, set, restart, get, list, show, validate, registry",
               file=sys.stderr)
         return 2
 
