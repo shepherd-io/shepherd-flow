@@ -40,6 +40,7 @@ INSTALL_SH="$REPO_ROOT/scripts/install.sh"
 PYPROJECT="$REPO_ROOT/pyproject.toml"
 LOCK_FILE="$SCRIPT_DIR/requirements.lock.txt"
 PIN_FILE="$SCRIPT_DIR/bundle.sha256"
+PIN_GZ_FILE="$SCRIPT_DIR/bundle-gz.sha256"
 
 OUT_DIR="$REPO_ROOT/dist"
 WORK_DIR="$REPO_ROOT/.bundle-cache"
@@ -50,8 +51,11 @@ VERIFY_FULL=0
 PUBLISH_DIR="${SHEPHERD_PUBLISH_DIR:-}"
 PUBLISH_URL_BASE="${SHEPHERD_PUBLISH_URL_BASE:-https://shepherd-flow.io}"
 BUNDLE_NAME=""
+BUNDLE_GZ_NAME=""
 BUNDLE_SHA=""
 BUNDLE_BYTES=""
+BUNDLE_GZ_SHA=""
+BUNDLE_GZ_BYTES=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -335,45 +339,66 @@ dir_bytes() { du -sb "$1" 2>/dev/null | cut -f1; }
 # ── 发布（产物 → 站点 dist/）──────────────────────────────────────────────
 # 防复发：发布不是「记得手动 cp」的动作，而是构建流水线的一部分。
 # 站点路径按实例配置（--publish-dir / SHEPHERD_PUBLISH_DIR），仓库不写死绝对路径。
-publish_artifact() {
-  [ -n "$PUBLISH_DIR" ] || die "发布需要目标目录：--publish-dir <dir> 或 SHEPHERD_PUBLISH_DIR=<dir>" 2
-  local src="$OUT_DIR/$BUNDLE_NAME"
+# 发布单件：产物 + 边车，原子写入；pin 必须与产物一致
+publish_one() {  # <名字> <pin 文件>
+  local name="$1" pinfile="$2"
+  local src="$OUT_DIR/$name"
   [ -f "$src" ] || die "产物不存在：$src（先构建；若用了 --out，请指向同一目录）" 1
 
-  local sha="" bytes=""
+  local sha="" bytes="" pin=""
   sha="$(sha256sum "$src" | cut -d' ' -f1)"
   bytes="$(stat -c %s "$src")"
 
   # 产物与 pin 必须是一对：否则安装器会在摘要闸门拒绝，此时不该先发上去
-  if [ -f "$PIN_FILE" ]; then
-    local pin=""
-    pin="$(awk 'NF { print $1; exit }' "$PIN_FILE")"
-    [ "$pin" = "$sha" ] || die "产物与 pin 不一致：产物 $sha ≠ pin $pin（先 --pin 或换产物）" 1
+  if [ -f "$pinfile" ]; then
+    pin="$(awk 'NF { print $1; exit }' "$pinfile")"
+    [ "$pin" = "$sha" ] || die "产物与 pin 不一致：$name 产物 $sha ≠ pin $pin（先 --pin 或换产物）" 1
   fi
 
   mkdir -p "$PUBLISH_DIR"
-  local dst="$PUBLISH_DIR/$BUNDLE_NAME"
+  local dst="$PUBLISH_DIR/$name"
   local tmp="$dst.part.$$"
   cp -f "$src" "$tmp"
   local got=""
   got="$(sha256sum "$tmp" | cut -d' ' -f1)"
   if [ "$got" != "$sha" ]; then
     rm -f "$tmp"
-    die "发布副本摘要不符：$got ≠ $sha（已拒绝落盘）" 1
+    die "发布副本摘要不符：$name $got ≠ $sha（已拒绝落盘）" 1
   fi
   chmod 644 "$tmp"
   mv -f "$tmp" "$dst"
 
   # 边车摘要与产物同批写入（临时文件 + 原子替换，避免读到半个文件）
-  printf '%s  %s\n' "$sha" "$BUNDLE_NAME" >"$dst.sha256.part.$$"
+  printf '%s  %s\n' "$sha" "$name" >"$dst.sha256.part.$$"
   chmod 644 "$dst.sha256.part.$$"
   mv -f "$dst.sha256.part.$$" "$dst.sha256"
 
-  BUNDLE_SHA="$sha"
-  BUNDLE_BYTES="$bytes"
-  say ""
   say "✓ 已发布：$dst"
   say "  sha256：$sha"
+}
+
+publish_artifact() {
+  [ -n "$PUBLISH_DIR" ] || die "发布需要目标目录：--publish-dir <dir> 或 SHEPHERD_PUBLISH_DIR=<dir>" 2
+  [ -f "$OUT_DIR/$BUNDLE_GZ_NAME" ] || die "缺少 gzip 兜底产物：$OUT_DIR/$BUNDLE_GZ_NAME（先构建）" 1
+
+  say ""
+  publish_one "$BUNDLE_NAME" "$PIN_FILE"
+  publish_one "$BUNDLE_GZ_NAME" "$PIN_GZ_FILE"
+
+  BUNDLE_SHA="$(sha256sum "$OUT_DIR/$BUNDLE_NAME" | cut -d' ' -f1)"
+  BUNDLE_BYTES="$(stat -c %s "$OUT_DIR/$BUNDLE_NAME")"
+  BUNDLE_GZ_SHA="$(sha256sum "$OUT_DIR/$BUNDLE_GZ_NAME" | cut -d' ' -f1)"
+  BUNDLE_GZ_BYTES="$(stat -c %s "$OUT_DIR/$BUNDLE_GZ_NAME")"
+
+  # 汇总清单：镜像站 / 离线分发只认 SHA256SUMS 也能校验两份产物
+  local sums="$PUBLISH_DIR/SHA256SUMS" tmp="$sums.part.$$"
+  {
+    printf '%s  %s\n' "$BUNDLE_SHA" "$BUNDLE_NAME"
+    printf '%s  %s\n' "$BUNDLE_GZ_SHA" "$BUNDLE_GZ_NAME"
+  } >"$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$sums"
+  say "✓ 已更新：$sums（两份）"
 }
 
 # ── 线上验收（发布地址真能下载才算发完）────────────────────────────────────
@@ -391,30 +416,85 @@ http_length() {  # <url> -> Content-Length（取不到则为空）
     | awk 'BEGIN { IGNORECASE=1 } /^content-length:/ { gsub("\r", "", $2); print $2; exit }'
 }
 
+verify_one() {  # <base> <名字> <pin 文件> [期望 sha] [期望字节]
+  local base="$1" name="$2" pinfile="$3" want_sha="${4:-}" want_bytes="${5:-}"
+  local url_bundle="$base/dist/$name" url_sidecar="$url_bundle.sha256"
+  local local_file="$OUT_DIR/$name" rc=0
+
+  # 期望摘要：本次发布值 → 本地产物 → pin
+  if [ -z "$want_sha" ] && [ -f "$local_file" ]; then
+    want_sha="$(sha256sum "$local_file" | cut -d' ' -f1)"
+    want_bytes="$(stat -c %s "$local_file")"
+  fi
+  if [ -z "$want_sha" ] && [ -f "$pinfile" ]; then
+    want_sha="$(awk 'NF { print $1; exit }' "$pinfile")"
+  fi
+  if [ -z "$want_sha" ]; then
+    say "   ✗ $name：缺少期望摘要（本地既无 $local_file 也没有 $pinfile）"
+    return 1
+  fi
+
+  # ① 本体：200 + 体积
+  local code="" got_len=""
+  code="$(http_code "$url_bundle")"
+  got_len="$(http_length "$url_bundle")"
+  if [ "$code" != "200" ]; then
+    say "   ✗ $url_bundle → HTTP $code"
+    rc=1
+  elif [ -n "$want_bytes" ] && [ -n "$got_len" ] && [ "$got_len" != "$want_bytes" ]; then
+    say "   ✗ $name 体积不符：线上 $got_len B ≠ 本地 $want_bytes B（旧文件 / 截断）"
+    rc=1
+  else
+    say "   ✓ $name → 200（${got_len:-?} B）"
+  fi
+
+  # ② 边车摘要：内容必须与期望摘要一致
+  code="$(http_code "$url_sidecar")"
+  local served_sha=""
+  served_sha="$(curl -sS --max-time 20 "$url_sidecar" 2>/dev/null | awk 'NF { print $1; exit }' || true)"
+  if [ "$code" != "200" ]; then
+    say "   ✗ $url_sidecar → HTTP $code"
+    rc=1
+  elif [ "$served_sha" != "$want_sha" ]; then
+    say "   ✗ $name 线上摘要与期望不符：${served_sha:-空} ≠ $want_sha"
+    rc=1
+  else
+    say "   ✓ $name 边车摘要一致（${want_sha:0:12}…）"
+  fi
+
+  # ③ 可选：整包下载后算摘要（--verify-full，慢但最硬）
+  if [ "$VERIFY_FULL" -eq 1 ]; then
+    local tmp=""
+    tmp="$(mktemp "${TMPDIR:-/tmp}/shepherd-verify.XXXXXX")"
+    if curl -sS --max-time 600 "$url_bundle" -o "$tmp"; then
+      local got_sha=""
+      got_sha="$(sha256sum "$tmp" | cut -d' ' -f1)"
+      if [ "$got_sha" = "$want_sha" ]; then
+        say "   ✓ $name 整包下载摘要一致（$(numfmt --to=iec "$(stat -c %s "$tmp")" 2>/dev/null || stat -c %s "$tmp")）"
+      else
+        say "   ✗ $name 整包下载摘要不符：$got_sha ≠ $want_sha"
+        rc=1
+      fi
+    else
+      say "   ✗ $name 整包下载失败：$url_bundle"
+      rc=1
+    fi
+    rm -f "$tmp"
+  fi
+
+  return "$rc"
+}
+
 verify_publish() {
   command -v curl >/dev/null 2>&1 || die "线上验收需要 curl" 1
   local base="${PUBLISH_URL_BASE%/}"
   local url_boot="$base/install.sh"
   local url_flute="$base/flute/install.sh"
-  local url_bundle="$base/dist/$BUNDLE_NAME"
-  local url_sidecar="$url_bundle.sha256"
   local rc=0
-
-  # 期望摘要：本次发布值 → 本地产物 → pin
-  local local_file="$OUT_DIR/$BUNDLE_NAME"
-  local want_sha="${BUNDLE_SHA:-}" want_bytes="${BUNDLE_BYTES:-}"
-  if [ -z "$want_sha" ] && [ -f "$local_file" ]; then
-    want_sha="$(sha256sum "$local_file" | cut -d' ' -f1)"
-    want_bytes="$(stat -c %s "$local_file")"
-  fi
-  if [ -z "$want_sha" ] && [ -f "$PIN_FILE" ]; then
-    want_sha="$(awk 'NF { print $1; exit }' "$PIN_FILE")"
-  fi
-  [ -n "$want_sha" ] || die "验收缺少期望摘要：本地既无 $local_file 也没有 $PIN_FILE" 1
 
   say ""
   say "── 线上验收：$base"
-  say "   产物：$BUNDLE_NAME"
+  say "   产物：$BUNDLE_NAME + $BUNDLE_GZ_NAME"
 
   # ① 两个引导文件
   local u code body
@@ -432,52 +512,23 @@ verify_publish() {
     fi
   done
 
-  # ② bundle 本体：200 + 体积
-  code="$(http_code "$url_bundle")"
-  local got_len=""
-  got_len="$(http_length "$url_bundle")"
+  # ② 两份产物各自：200 + 体积 + 边车摘要（+ 可选整包）
+  verify_one "$base" "$BUNDLE_NAME" "$PIN_FILE" "${BUNDLE_SHA:-}" "${BUNDLE_BYTES:-}" || rc=1
+  verify_one "$base" "$BUNDLE_GZ_NAME" "$PIN_GZ_FILE" "${BUNDLE_GZ_SHA:-}" "${BUNDLE_GZ_BYTES:-}" || rc=1
+
+  # ③ 汇总清单：mirror / 离线分发按 SHA256SUMS 校验时，两份都必须登记
+  local url_sums="$base/dist/SHA256SUMS" sums_body=""
+  code="$(http_code "$url_sums")"
+  sums_body="$(curl -sS --max-time 20 "$url_sums" 2>/dev/null || true)"
   if [ "$code" != "200" ]; then
-    say "   ✗ $url_bundle → HTTP $code"
+    say "   ✗ $url_sums → HTTP $code"
     rc=1
-  elif [ -n "$want_bytes" ] && [ -n "$got_len" ] && [ "$got_len" != "$want_bytes" ]; then
-    say "   ✗ bundle 体积不符：线上 $got_len B ≠ 本地 $want_bytes B（旧文件 / 截断）"
+  elif ! printf '%s' "$sums_body" | grep -q "$BUNDLE_NAME" \
+    || ! printf '%s' "$sums_body" | grep -q "$BUNDLE_GZ_NAME"; then
+    say "   ✗ SHA256SUMS 未同时登记两份产物"
     rc=1
   else
-    say "   ✓ bundle → 200（${got_len:-?} B）"
-  fi
-
-  # ③ 边车摘要：内容必须与期望摘要一致
-  code="$(http_code "$url_sidecar")"
-  local served_sha=""
-  served_sha="$(curl -sS --max-time 20 "$url_sidecar" 2>/dev/null | awk 'NF { print $1; exit }' || true)"
-  if [ "$code" != "200" ]; then
-    say "   ✗ $url_sidecar → HTTP $code"
-    rc=1
-  elif [ "$served_sha" != "$want_sha" ]; then
-    say "   ✗ 线上摘要与期望不符：${served_sha:-空} ≠ $want_sha"
-    rc=1
-  else
-    say "   ✓ 边车摘要一致（${want_sha:0:12}…）"
-  fi
-
-  # ④ 可选：整包下载后算摘要（--verify-full，慢但最硬）
-  if [ "$VERIFY_FULL" -eq 1 ]; then
-    local tmp=""
-    tmp="$(mktemp "${TMPDIR:-/tmp}/shepherd-verify.XXXXXX")"
-    if curl -sS --max-time 600 "$url_bundle" -o "$tmp"; then
-      local got_sha=""
-      got_sha="$(sha256sum "$tmp" | cut -d' ' -f1)"
-      if [ "$got_sha" = "$want_sha" ]; then
-        say "   ✓ 整包下载摘要一致（$(numfmt --to=iec "$(stat -c %s "$tmp")" 2>/dev/null || stat -c %s "$tmp")）"
-      else
-        say "   ✗ 整包下载摘要不符：$got_sha ≠ $want_sha"
-        rc=1
-      fi
-    else
-      say "   ✗ 整包下载失败：$url_bundle"
-      rc=1
-    fi
-    rm -f "$tmp"
+    say "   ✓ SHA256SUMS（两份）"
   fi
 
   if [ "$rc" -eq 0 ]; then
@@ -494,7 +545,9 @@ say "   pin：Python ${PY_VERSION}（${PY_RELEASE}）· uv ${UV_VERSION} · targ
 say "   仓库：$REPO_ROOT"
 say ""
 
-BUNDLE_NAME="shepherd-bundle-$(read_pyproject version)-${BUNDLE_TARGET}.tar.zst"
+BUNDLE_BASE="shepherd-bundle-$(read_pyproject version)-${BUNDLE_TARGET}"
+BUNDLE_NAME="$BUNDLE_BASE.tar.zst"
+BUNDLE_GZ_NAME="$BUNDLE_BASE.tar.gz"
 
 if [ "$MODE" = "drift" ]; then
   check_drift
@@ -573,34 +626,52 @@ json_manifest "$WORK_DIR/bundle/manifest.json" "$PY_DIST_SHA" "$UV_DIST_SHA" "$L
 
 # 5) 打包（可复现：固定排序 / mtime / 属主）
 say ""
-say "── 打包 $BUNDLE_NAME（zstd -19）"
-( cd "$WORK_DIR/bundle" && tar -cf - --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner . ) \
-  | zstd -19 -T0 -q -o "$OUT_DIR/$BUNDLE_NAME.part"
+say "── 打包 $BUNDLE_NAME（zstd -19）+ $BUNDLE_GZ_NAME（gzip -9）"
+
+# 同一份 tar 压两种格式：zstd 优先（更小、更快），gzip 兜底（目标机不需要额外工具）。
+# tar 先落到临时文件：压两遍若各自遍历目录，内容可能不一致（manifest 已回填，但顺序/元数据仍可能漂）。
+TAR_TMP="$WORK_DIR/bundle.tar"
+bundle_tar() {
+  ( cd "$WORK_DIR/bundle" && tar -cf - --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner . )
+}
+
+bundle_tar >"$TAR_TMP"
+zstd -19 -T0 -q -f "$TAR_TMP" -o "$OUT_DIR/$BUNDLE_NAME.part"
 mv -f "$OUT_DIR/$BUNDLE_NAME.part" "$OUT_DIR/$BUNDLE_NAME"
 BUNDLE_BYTES="$(stat -c %s "$OUT_DIR/$BUNDLE_NAME")"
-BUNDLE_SHA="$(sha256sum "$OUT_DIR/$BUNDLE_NAME" | cut -d' ' -f1)"
 
 # 体积是**打包后**才知道的：回填 manifest 并重打一次（manifest 自身很小，几乎不改体积）
 json_manifest "$WORK_DIR/bundle/manifest.json" "$PY_DIST_SHA" "$UV_DIST_SHA" "$LOCK_SHA" \
   "$BUNDLE_BYTES" "$(dir_bytes "$WORK_DIR/bundle/dist")" "$(dir_bytes "$WORK_DIR/bundle/uv-cache")" "$TOOLS_BYTES"
-( cd "$WORK_DIR/bundle" && tar -cf - --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner . ) \
-  | zstd -19 -T0 -q -o "$OUT_DIR/$BUNDLE_NAME.part"
+bundle_tar >"$TAR_TMP"
+zstd -19 -T0 -q -f "$TAR_TMP" -o "$OUT_DIR/$BUNDLE_NAME.part"
 mv -f "$OUT_DIR/$BUNDLE_NAME.part" "$OUT_DIR/$BUNDLE_NAME"
 BUNDLE_BYTES="$(stat -c %s "$OUT_DIR/$BUNDLE_NAME")"
 BUNDLE_SHA="$(sha256sum "$OUT_DIR/$BUNDLE_NAME" | cut -d' ' -f1)"
 
+# gzip 伴生：与 zstd 同一份 tar，`-n` 去掉时间戳与文件名，保证可复现
+gzip -9 -n -c "$TAR_TMP" >"$OUT_DIR/$BUNDLE_GZ_NAME.part"
+mv -f "$OUT_DIR/$BUNDLE_GZ_NAME.part" "$OUT_DIR/$BUNDLE_GZ_NAME"
+BUNDLE_GZ_BYTES="$(stat -c %s "$OUT_DIR/$BUNDLE_GZ_NAME")"
+BUNDLE_GZ_SHA="$(sha256sum "$OUT_DIR/$BUNDLE_GZ_NAME" | cut -d' ' -f1)"
+rm -f "$TAR_TMP"
+
 # 边车摘要（安装器的摘要闸门取它；发布时一并上传）
 printf '%s  %s\n' "$BUNDLE_SHA" "$BUNDLE_NAME" >"$OUT_DIR/$BUNDLE_NAME.sha256"
+printf '%s  %s\n' "$BUNDLE_GZ_SHA" "$BUNDLE_GZ_NAME" >"$OUT_DIR/$BUNDLE_GZ_NAME.sha256"
 
 if [ "$DO_PIN" -eq 1 ]; then
   printf '%s\n' "$BUNDLE_SHA" >"$PIN_FILE"
-  say "✓ 已回填发布 pin：$PIN_FILE（= install.sh 的 BUNDLE_PIN_SHA256 取值）"
+  printf '%s\n' "$BUNDLE_GZ_SHA" >"$PIN_GZ_FILE"
+  say "✓ 已回填发布 pin：$PIN_FILE / $PIN_GZ_FILE（= install.sh 的 BUNDLE_PIN_SHA256 / BUNDLE_GZ_PIN_SHA256 取值）"
 fi
 
 say ""
 say "✅ bundle 构建完成"
 say "   产物：$OUT_DIR/$BUNDLE_NAME（$(numfmt --to=iec "$BUNDLE_BYTES" 2>/dev/null || printf '%s B' "$BUNDLE_BYTES")）"
 say "   sha256：$BUNDLE_SHA"
+say "   兜底：$OUT_DIR/$BUNDLE_GZ_NAME（$(numfmt --to=iec "$BUNDLE_GZ_BYTES" 2>/dev/null || printf '%s B' "$BUNDLE_GZ_BYTES")）"
+say "   sha256：$BUNDLE_GZ_SHA"
 say "   明细：dist=$(du -sh "$WORK_DIR/bundle/dist" | cut -f1) · uv-cache=$(du -sh "$WORK_DIR/bundle/uv-cache" | cut -f1) · 解压后 tools=$(du -sh "$WORK_DIR/py-${PY_VERSION}" | cut -f1)+$(du -sh "$WORK_DIR/uv-${UV_VERSION}" | cut -f1)"
 say "   自检：bash scripts/install.sh bundle --bundle '$OUT_DIR/$BUNDLE_NAME'"
 

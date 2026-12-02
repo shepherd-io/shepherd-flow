@@ -127,11 +127,12 @@ $SHEPHERD_HOME/
 ## 九、构建与发布
 
 - 发布流程一次性构建 bundle，随 release 上传；安装器 pin 表记录 bundle 的 sha256
+- **每次构建产出两份同源产物**：`.tar.zst`（首选，体积更小、解压更快）与 `.tar.gz`（兜底，目标机不需要 zstd）。两份由**同一份 tar** 压出，内容一致，各带 `.sha256` 边车；发布目录另写一份 `SHA256SUMS` 登记两份
 - **发布是一个动作，不是一句「随 release 上传」**：`build.sh --publish --publish-dir <站点 dist 目录>` 会构建 → 落盘 → 线上验收，漏发会被验收直接拦住（退出码 25）
 - 站点路径按实例注入（`--publish-dir` 或 `SHEPHERD_PUBLISH_DIR`），仓库不写死绝对路径；站点基址用 `SHEPHERD_PUBLISH_URL_BASE` 覆盖（默认 `https://shepherd-flow.io`）
-- 发布后三个入口必须同时 200：`/install.sh`、`/flute/install.sh`、`/dist/<bundle>`。引导文件校验首行 shebang（防被反代或错误页顶替），bundle 校验体积 + 边车摘要；`--verify-full` 会整包下载复核 sha256
+- 发布后入口必须同时 200：`/install.sh`、`/flute/install.sh`、`/dist/<bundle>.tar.zst`、`/dist/<bundle>.tar.gz`、`/dist/SHA256SUMS`。引导文件校验首行 shebang（防被反代或错误页顶替），两份 bundle 各自校验体积 + 边车摘要；`--verify-full` 会整包下载复核 sha256
 - 只补发布已有产物：`--publish-only`；只做线上验收：`--verify-publish`（可挂 CI 或定时巡检）
-- **解压前提**：目标机需要 `zstd`（推荐，安装器走 `zstd -dc | tar -x`，不依赖 tar 版本）；没有 zstd 但 bsdtar 自带 `--zstd` 也可。两者都缺按退出码 24 报「缺少解压工具」，**不得判定为产物损坏**（摘要闸门在解压之前，能走到解压说明字节与 pin 一致）
+- **解压前提**：`.tar.zst` 需要 zstd（安装器走 `zstd -dc | tar -x`，不依赖 tar 版本；bsdtar 自带 `--zstd` 也可）；`.tar.gz` 只需 gzip/tar，POSIX 基线即有。安装器按本机能力自动选：有 zstd 用 zst，没有就下载同版本 gz。两者都缺按退出码 24 报「缺少解压工具」，**不得判定为产物损坏**（摘要闸门在解压之前，能走到解压说明字节与 pin 一致）
 - 构建在 CI 完成：下载上游产物 → 校验 sha256 → 预热 uv cache → 生成 `facts.json` / `manifest.json`
 - 跨平台：先只做 `linux-x64`；`darwin-arm64` / `win32-x64` 各自一份 bundle，`facts.json` 结构不变
 - 版本升级 = 改 pin（Python 或 uv）+ 重建 bundle + 复跑全部验收，不手工改 store

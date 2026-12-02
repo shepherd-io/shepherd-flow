@@ -102,8 +102,9 @@ def make_bundle(
     uv_version: str | None = None,
     facts_py_sha: str | None = None,
     cache: bool = True,
+    fmt: str = "zst",
 ) -> Path:
-    """在 tmp 里造一份 bundle（返回 .tar.zst 路径，附同名 .sha256 边车）。"""
+    """在 tmp 里造一份 bundle（返回 .tar.zst / .tar.gz 路径，附同名 .sha256 边车）。"""
     pins = _pins()
     py_version = py_version or pins["PY_PIN_VERSION"]
     uv_version = uv_version or pins["UV_PIN_VERSION"]
@@ -168,12 +169,13 @@ def make_bundle(
     if cache:
         (stage / "uv-cache").mkdir(exist_ok=True)
 
-    out = tmp / "shepherd-bundle-0.1.0-linux-x64.tar.zst"
-    subprocess.run(
-        ["tar", "--zstd", "-cf", str(out), "-C", str(stage), "."],
-        check=True,
-        capture_output=True,
-    )
+    suffix = "tar.gz" if fmt == "gz" else "tar.zst"
+    out = tmp / f"shepherd-bundle-0.1.0-linux-x64.{suffix}"
+    if fmt == "gz":
+        args = ["tar", "-czf", str(out), "-C", str(stage), "."]
+    else:
+        args = ["tar", "--zstd", "-cf", str(out), "-C", str(stage), "."]
+    subprocess.run(args, check=True, capture_output=True)
     (tmp / (out.name + ".sha256")).write_text(f"{_sha256(out)}  {out.name}\n")
     return out
 
@@ -211,6 +213,51 @@ def test_good_bundle_passes_probe(tmp_path):
     out = _out(proc)
     assert "摘要校验通过" in out
     assert "双自证通过" in out
+
+
+def test_gzip_bundle_passes_probe_without_calling_zstd(tmp_path):
+    """gzip 兜底产物：按扩展名分派，全程不调用 zstd（目标机没装也能装）。"""
+    bundle = make_bundle(tmp_path, fmt="gz")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    marker = tmp_path / "zstd-was-called"
+    fake = shim / "zstd"
+    fake.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 97\n')
+    fake.chmod(0o755)
+    proc = run_probe(bundle, tmp=tmp_path, extra_env={"PATH": f"{shim}:{os.environ['PATH']}"})
+    assert proc.returncode == 0, _out(proc)
+    assert "双自证通过" in _out(proc)
+    assert not marker.exists(), "gzip 路径不应调用 zstd"
+
+
+def test_local_dist_picks_gzip_when_only_gzip_exists(tmp_path):
+    """同目录 dist/ 只有 gz 时也能装上（不因缺 zst 而回落联网）。"""
+    bundle = make_bundle(tmp_path, fmt="gz")
+    iso = tmp_path / "iso" / "bin"
+    iso.mkdir(parents=True)
+    installer = iso / "install.sh"
+    shutil.copy(INSTALL_SH, installer)
+    dist = tmp_path / "iso" / "dist"
+    dist.mkdir()
+    shutil.copy(bundle, dist / bundle.name)
+    shutil.copy(str(bundle) + ".sha256", dist / (bundle.name + ".sha256"))
+
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path / "home"),
+        "SHEPHERD_HOME": str(tmp_path / "home" / ".shepherd"),
+        "SHEPHERD_VERSION": "0.1.0",
+    }
+    for k in ("SHEPHERD_BUNDLE", "SHEPHERD_BUNDLE_SHA256"):
+        env.pop(k, None)
+    proc = subprocess.run(
+        ["bash", str(installer), "bundle"],
+        capture_output=True, text=True, check=False, env=env, cwd=str(tmp_path), timeout=300,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "双自证通过" in out
+    assert bundle.name in out
 
 
 def test_truncated_bundle_fails_digest_gate_before_extract(tmp_path):
@@ -367,6 +414,20 @@ def test_build_script_reads_pins_from_installer():
         assert pins[key], f"install.sh 缺少 {key}"
         assert pins[key] not in code, f"build.sh 抄了 {key} 的字面量（第二份真相）"
     assert "PY_PIN_VERSION" in code  # 必须**通过变量名**去读
+
+
+def test_bundle_ships_gzip_companion():
+    """同源双格式（zst + gz）：构建产两份边车与 SHA256SUMS，安装器按扩展名分派。"""
+    build = BUILD_SH.read_text(encoding="utf-8")
+    assert "BUNDLE_GZ_NAME" in build
+    assert "gzip -9 -n" in build
+    assert "$BUNDLE_GZ_NAME.sha256" in build
+    assert "SHA256SUMS" in build
+
+    installer = INSTALL_SH.read_text(encoding="utf-8")
+    assert "bundle_can_extract" in installer
+    assert "*.tar.gz|*.tgz" in installer
+    assert "bundle-gz.sha256" in installer
 
 
 def test_lock_file_exists_and_covers_runtime_deps():

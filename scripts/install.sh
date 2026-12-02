@@ -646,6 +646,9 @@ BUNDLE_DEPS="httpx lark-oapi pyyaml requests websockets croniter aiohttp"
 #: 发布地址上的 bundle 摘要（pin）。**空 ⇒ 不接受「发布地址」这一级下载**（拒绝未校验
 #: 产物）；由 `scripts/bundle/build.sh --pin` 在发布流程里回填。
 BUNDLE_PIN_SHA256=""
+#: gzip 兜底产物的 pin（同样由 build.sh --pin 回填）。目标机没有 zstd 时安装器会选它；
+#: 为空 ⇒ 不允许从发布地址下载 gzip 变体（未校验的产物不装）。
+BUNDLE_GZ_PIN_SHA256=""
 #: 发布地址（目录）—— bundle 文件名由 shepherd 版本拼出，不在这里写死
 BUNDLE_URL_BASE="${SHEPHERD_BUNDLE_URL_BASE:-https://shepherd-flow.io/dist}"
 #: 四类失败分因的**独立**退出码（设计 §5「失败分因」：各自有独立文案，不共用一句）
@@ -2748,7 +2751,19 @@ shepherd_version() {
   awk -F'"' '/^version[ ]*=/ { print $2; exit }' "$_py" 2>/dev/null
 }
 
-bundle_name() { printf 'shepherd-bundle-%s-%s.tar.zst' "$(shepherd_version)" "$BUNDLE_TARGET"; }
+bundle_base_name() { printf 'shepherd-bundle-%s-%s' "$(shepherd_version)" "$BUNDLE_TARGET"; }
+
+#: 产物是不是 gzip 变体（显式 --bundle 时按扩展名判，不靠本机能力猜）
+bundle_is_gz() { case "${1:-}" in *.tar.gz|*.tgz) return 0 ;; *) return 1 ;; esac; }
+
+#: 远端/默认产物名：本机有 zstd 能力就用 zst（更小），否则用 gz（免工具）
+bundle_name() {
+  if bundle_prefers_zst; then
+    printf '%s.tar.zst' "$(bundle_base_name)"
+  else
+    printf '%s.tar.gz' "$(bundle_base_name)"
+  fi
+}
 
 # 本机是不是 bundle 的 target（只做 linux-x64；别的平台**明说**不支持，不静默降级）
 bundle_platform_ok() {
@@ -2772,15 +2787,23 @@ bundle_expected_sha() {
     _hit="$(awk -v b="$(basename -- "$_f")" '$2 == b || $2 == "*" b { print $1; exit }' "$_sums" 2>/dev/null)"
     [ -n "$_hit" ] && { printf '%s' "$_hit"; return 0; }
   fi
-  bundle_pin_sha
+  bundle_pin_sha "$_f"
 }
 
-# 发布 pin 的**取值口**：显式 BUNDLE_PIN_SHA256 > `scripts/bundle/bundle.sha256`
-# （build.sh --pin 落盘的那一份）> 空。空 ⇒ 第 ④ 级「发布地址」拒绝下载（不校验的产物不装）。
-bundle_pin_sha() {
-  if [ -n "${BUNDLE_PIN_SHA256:-}" ]; then printf '%s' "$BUNDLE_PIN_SHA256"; return 0; fi
-  local _p="" _v=""
-  for _p in "$SCRIPT_DIR/bundle/bundle.sha256" "$SCRIPT_REPO/scripts/bundle/bundle.sha256"; do
+# 发布 pin 的**取值口**（按产物格式分开）：
+#   显式 BUNDLE_PIN_SHA256 / BUNDLE_GZ_PIN_SHA256
+#   > `scripts/bundle/bundle.sha256`（zst）/ `bundle-gz.sha256`（gz，build.sh --pin 落盘）
+#   > 空。空 ⇒ 第 ④ 级「发布地址」拒绝下载（不校验的产物不装）。
+bundle_pin_sha() {  # [产物名] —— 省略时按本机首选格式
+  local _name="${1:-$(bundle_name)}" _p="" _v=""
+  if bundle_is_gz "$_name"; then
+    if [ -n "${BUNDLE_GZ_PIN_SHA256:-}" ]; then printf '%s' "$BUNDLE_GZ_PIN_SHA256"; return 0; fi
+    set -- "$SCRIPT_DIR/bundle/bundle-gz.sha256" "$SCRIPT_REPO/scripts/bundle/bundle-gz.sha256"
+  else
+    if [ -n "${BUNDLE_PIN_SHA256:-}" ]; then printf '%s' "$BUNDLE_PIN_SHA256"; return 0; fi
+    set -- "$SCRIPT_DIR/bundle/bundle.sha256" "$SCRIPT_REPO/scripts/bundle/bundle.sha256"
+  fi
+  for _p in "$@"; do
     [ -f "$_p" ] || continue
     _v="$(awk 'NF { print $1; exit }' "$_p" 2>/dev/null)"
     [ -n "$_v" ] && { printf '%s' "$_v"; return 0; }
@@ -2803,28 +2826,36 @@ bundle_resolve() {
     return 0
   fi
   # ③ 安装器同目录的 dist/（发布包形态：install.sh 与 dist/ 并排），再退到检出根的 dist/
-  local _d=""
+  # 两种格式都在时按本机能力选：有 zstd 用 zst，没有就用 gz（不让用户先装工具）
+  local _d="" _z="" _g=""
   for _d in "$SCRIPT_DIR/dist" "$SCRIPT_REPO/dist"; do
     [ -d "$_d" ] || continue
-    _cand="$(ls -1t "$_d"/shepherd-bundle-*-"$BUNDLE_TARGET".tar.zst 2>/dev/null | head -n 1)"
+    _z="$(ls -1t "$_d"/shepherd-bundle-*-"$BUNDLE_TARGET".tar.zst 2>/dev/null | head -n 1)"
+    _g="$(ls -1t "$_d"/shepherd-bundle-*-"$BUNDLE_TARGET".tar.gz 2>/dev/null | head -n 1)"
+    if bundle_prefers_zst; then _cand="${_z:-$_g}"; else _cand="${_g:-$_z}"; fi
     if [ -n "$_cand" ]; then
       BUNDLE_SRC="$_cand"; BUNDLE_FROM="同目录 dist/"; BUNDLE_FILE="$_cand"
       return 0
     fi
   done
   # ④ 发布地址 —— **必须**有 pinned 摘要：没有摘要的远端产物一律不装（拒绝未校验）
-  local _ver="" _name="" _url=""
+  local _ver="" _name="" _names=()
   _ver="$(shepherd_version)"
   if [ -n "$_ver" ]; then
-    _name="shepherd-bundle-$_ver-$BUNDLE_TARGET.tar.zst"
-    _url="${BUNDLE_URL_BASE%/}/$_name"
-    if [ -z "$(bundle_pin_sha)" ]; then
-      printf '   ⚠️  发布地址上那份 bundle 没有 pinned 摘要（BUNDLE_PIN_SHA256 为空）⇒ 拒绝下载：不校验的产物不装\n'
-      printf '      （本地有产物就用 --bundle <路径>，或按 scripts/bundle/build.sh 自建并给出 .sha256 边车）\n'
-      return 1
+    if bundle_prefers_zst; then
+      _names=("shepherd-bundle-$_ver-$BUNDLE_TARGET.tar.zst" "shepherd-bundle-$_ver-$BUNDLE_TARGET.tar.gz")
+    else
+      _names=("shepherd-bundle-$_ver-$BUNDLE_TARGET.tar.gz" "shepherd-bundle-$_ver-$BUNDLE_TARGET.tar.zst")
     fi
-    BUNDLE_SRC="$_url"; BUNDLE_FROM="发布地址（pinned 摘要）"
-    return 0
+    for _name in "${_names[@]}"; do
+      [ -n "$(bundle_pin_sha "$_name")" ] || continue
+      _url="${BUNDLE_URL_BASE%/}/$_name"
+      BUNDLE_SRC="$_url"; BUNDLE_FROM="发布地址（pinned 摘要）"
+      return 0
+    done
+    printf '   ⚠️  发布地址上没有带 pinned 摘要的 bundle（BUNDLE_PIN_SHA256 / BUNDLE_GZ_PIN_SHA256 均为空）⇒ 拒绝下载：不校验的产物不装\n'
+    printf '      （本地有产物就用 --bundle <路径>，或按 scripts/bundle/build.sh 自建并给出 .sha256 边车）\n'
+    return 1
   fi
   return 1
 }
@@ -2835,15 +2866,18 @@ bundle_fetch() {
     *://*) : ;;
     *) BUNDLE_FILE="$BUNDLE_SRC"; return 0 ;;
   esac
-  local _tmp=""
+  local _tmp="" _tmpname=""
+  _tmpname="${BUNDLE_SRC%%\?*}"      # 去掉 query string
+  _tmpname="${_tmpname##*/}"         # 只留文件名（URL 或本地路径都适用）
+  [ -n "$_tmpname" ] || _tmpname="$(bundle_name)"
   _tmp="$(mktemp -d 2>/dev/null || printf '%s/shepherd-bundle.%s' "${TMPDIR:-/tmp}" "$$")"
   mkdir -p "$_tmp"
-  if ! uv_fetch "$BUNDLE_SRC" "$_tmp/$(bundle_name)"; then
+  if ! uv_fetch "$BUNDLE_SRC" "$_tmp/$_tmpname"; then
     rm -rf "$_tmp"
     printf '⛔ bundle 取不下来：%s（网络不可达 / 地址错误）\n' "$BUNDLE_SRC" >&2
     return 1
   fi
-  BUNDLE_FILE="$_tmp/$(bundle_name)"
+  BUNDLE_FILE="$_tmp/$_tmpname"
   BUNDLE_TMPDIR="$_tmp"
   return 0
 }
@@ -2886,7 +2920,14 @@ bundle_verify_digest() {
 # 两者都没有是**环境问题**，不是产物问题 —— 绝不能报「包坏了」。
 bundle_has_zstd() { command -v zstd >/dev/null 2>&1; }
 bundle_tar_supports_zstd() { tar --help 2>/dev/null | grep -q -- '--zstd'; }
-bundle_extract_supported() { bundle_has_zstd || bundle_tar_supports_zstd; }
+#: 本机是否有 zstd 解压能力（决定默认选哪种产物）
+bundle_prefers_zst() { bundle_has_zstd || bundle_tar_supports_zstd; }
+#: gzip 兜底能力：gzip 命令，或 tar 自带 gzip 支持（GNU / BusyBox 都有）
+bundle_has_gzip() { command -v gzip >/dev/null 2>&1 || tar --help 2>/dev/null | grep -q -- 'gzip'; }
+#: 按**文件格式**判断能否解（显式 --bundle 时不能拿本机首选格式猜）
+bundle_can_extract() {
+  if bundle_is_gz "$1"; then bundle_has_gzip; else bundle_prefers_zst; fi
+}
 
 bundle_unpack() {
   local _tmp="" _root="" _err="" _why="" _tail=""
@@ -2894,20 +2935,38 @@ bundle_unpack() {
   mkdir -p "$_tmp"
   _err="$(mktemp 2>/dev/null || printf '%s/shepherd-bundle-err.%s' "${TMPDIR:-/tmp}" "$$")"
 
-  # ① 有 zstd：走管道，不依赖 tar 是否支持 --zstd（GNU tar < 1.31 / BusyBox 也能解）
-  if bundle_has_zstd; then
-    zstd -dc "$BUNDLE_FILE" 2>"$_err" | tar -xf - -C "$_tmp" 2>>"$_err" || _why="zstd 管道解压失败"
-  # ② 没有 zstd 但 tar 支持 --zstd（部分 bsdtar 自带 libzstd）
-  elif bundle_tar_supports_zstd; then
-    tar --zstd -xf "$BUNDLE_FILE" -C "$_tmp" 2>"$_err" || _why="tar --zstd 解压失败"
-  # ③ 两者都没有：先装工具，别冤枉产物
-  else
-    rm -rf "$_tmp"; rm -f "$_err"
-    bundle_fail "$EXIT_BUNDLE_TOOL" \
-      "缺少解压工具：本机没有 zstd，tar 也不支持 --zstd（通常 GNU tar < 1.31 / BusyBox）" \
-      "装 zstd（apt-get install -y zstd；dnf/yum install -y zstd）或升级 tar 后重跑；产物未损坏"
-    return "$EXIT_BUNDLE_TOOL"
-  fi
+  case "$BUNDLE_FILE" in
+    *.tar.gz|*.tgz)
+      # gzip 兜底产物：gzip 是 POSIX 基线工具，目标机不需要额外装 zstd
+      if command -v gzip >/dev/null 2>&1; then
+        gzip -dc "$BUNDLE_FILE" 2>"$_err" | tar -xf - -C "$_tmp" 2>>"$_err" || _why="gzip 管道解压失败"
+      elif tar --help 2>/dev/null | grep -q -- 'gzip'; then
+        tar -xzf "$BUNDLE_FILE" -C "$_tmp" 2>"$_err" || _why="tar -xzf 解压失败"
+      else
+        rm -rf "$_tmp"; rm -f "$_err"
+        bundle_fail "$EXIT_BUNDLE_TOOL" \
+          "缺少解压工具：本机没有 gzip，tar 也不支持 -z（极少见）" \
+          "装 gzip（apt-get install -y gzip）后重跑；产物未损坏"
+        return "$EXIT_BUNDLE_TOOL"
+      fi
+      ;;
+    *)
+      # ① 有 zstd：走管道，不依赖 tar 是否支持 --zstd（GNU tar < 1.31 / BusyBox 也能解）
+      if bundle_has_zstd; then
+        zstd -dc "$BUNDLE_FILE" 2>"$_err" | tar -xf - -C "$_tmp" 2>>"$_err" || _why="zstd 管道解压失败"
+      # ② 没有 zstd 但 tar 支持 --zstd（部分 bsdtar 自带 libzstd）
+      elif bundle_tar_supports_zstd; then
+        tar --zstd -xf "$BUNDLE_FILE" -C "$_tmp" 2>"$_err" || _why="tar --zstd 解压失败"
+      # ③ 两者都没有：先装工具，别冤枉产物
+      else
+        rm -rf "$_tmp"; rm -f "$_err"
+        bundle_fail "$EXIT_BUNDLE_TOOL" \
+          "缺少解压工具：本机没有 zstd，tar 也不支持 --zstd（通常 GNU tar < 1.31 / BusyBox）" \
+          "装 zstd（apt-get install -y zstd；dnf/yum install -y zstd）或升级 tar 后重跑；也可改用同版本的 .tar.gz 产物（不需要 zstd）；产物未损坏"
+        return "$EXIT_BUNDLE_TOOL"
+      fi
+      ;;
+  esac
 
   if [ -n "$_why" ]; then
     _tail="$(tail -n 3 "$_err" 2>/dev/null | tr '\n' ' ')"
@@ -3074,11 +3133,12 @@ bundle_prepare() {
     return 1
   fi
   bundle_resolve || return 1
-  # 先问工具再问网络：没有 zstd 的机器不该先下 68MB 再报「包坏了」
-  if ! bundle_extract_supported; then
+  # 先问工具再问网络：没有解压能力的机器不该先下 68MB 再报「包坏了」
+  local _probe="${BUNDLE_FILE:-$(bundle_name)}"
+  if ! bundle_can_extract "$_probe"; then
     bundle_fail "$EXIT_BUNDLE_TOOL" \
-      "缺少解压工具：本机没有 zstd，tar 也不支持 --zstd（通常 GNU tar < 1.31 / BusyBox）" \
-      "装 zstd（apt-get install -y zstd；dnf/yum install -y zstd）或升级 tar 后重跑；产物本身无需重做"
+      "缺少解压工具：本机解不开 $(basename -- "$_probe")（gzip 需要 gzip 命令；zstd 需要 zstd 或 tar --zstd）" \
+      "优先改用同版本的 .tar.gz 产物（不需要 zstd）；或装 zstd（apt-get install -y zstd；dnf/yum install -y zstd）/ 升级 tar 后重跑；产物本身无需重做"
     return "$EXIT_BUNDLE_TOOL"
   fi
   printf '   ℹ️  内置运行时来源：%s（%s）\n' "$BUNDLE_SRC" "$BUNDLE_FROM"
