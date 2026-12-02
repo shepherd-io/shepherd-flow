@@ -1,0 +1,317 @@
+"""配置读面 · ``shepherd profile get / list / show / registry sync``（本卡验收）.
+
+钉住五件事：
+
+1. **`get` 的契约**：一行人读 / `--json` 固定字段 + `schema_version` / 前缀子树 /
+   `--all` / `--only-alive`；退出码 ``0/1/2/3``。
+2. **来源层是真的**：值来自五层合并，`origin` 是最后一层，之前都在 `shadowed[]`
+   里且带 `value`；``SHEPHERD_OVERRIDE_*`` 生效时 L4 在最前、L3 进 shadowed。
+3. **`get` 不读 registry**：身份判据是 ``profiles/<id>/profile.yaml`` 存在。
+4. **`list` / `show` 以文件为准**：三区列表、registry orphan、`PROFILE_METADATA_STALE`。
+5. **`registry sync --dry-run` 只打印计划**：不建库、不写行。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+import yaml
+
+from shepherd.profile_cli import profile as profile_cmd
+
+# ── 夹具 · Fixtures ──────────────────────────────────────────────────
+
+ALPHA = {
+    "profile": {
+        "id": "alpha",
+        "name": "阿尔法",
+        "icon": "🐺",
+        "description": "测试身份",
+        "inherits": "default",
+    },
+    "model": {
+        "default": "test-model",
+        "provider": "deepseek",
+        "context_length": 500000,
+    },
+    "capabilities": {"toolsets": ["file"], "disabled_tools": []},
+    "deployment": {
+        "gateway_mode": "standalone",
+        "platforms": ["feishu"],
+        "feishu": {
+            "app_id_env": "FEISHU_APP_ID",
+            "app_secret_env": "FEISHU_APP_SECRET",
+        },
+    },
+    "role": "standard",
+}
+
+SHARED = {
+    "model": {"providers": {"deepseek": {"base_url": "http://legacy.example/v1"}}},
+    "language": "zh",
+}
+
+
+def _dump(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
+@pytest.fixture()
+def home(tmp_path) -> Path:
+    """一块隔离的 SHEPHERD_HOME：1 个身份 / 1 个设备目录 / 1 条 orphan。"""
+    base = tmp_path / "data"
+    _dump(base / "profiles" / "alpha" / "profile.yaml", ALPHA)
+    (base / "profiles" / "dev-only").mkdir(parents=True)
+    (base / "profiles" / "dev-only" / "device_id").write_text("dev-1", encoding="utf-8")
+    _dump(base / "shared.yaml", SHARED)
+    _write_registry(
+        base,
+        [
+            {
+                "id": "ghost",
+                "name": "幽灵",
+                "status": "draft",
+                "model": "ghost-model",
+                "gateway_mode": "shared",
+            }
+        ],
+    )
+    return base
+
+
+def _write_registry(base: Path, rows: list[dict]) -> None:
+    base.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(base / "registry.db")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS profile_registry (
+               id TEXT PRIMARY KEY, name TEXT NOT NULL, icon TEXT DEFAULT '🐑',
+               description TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'draft',
+               inherits TEXT DEFAULT 'default', model TEXT NOT NULL,
+               gateway_mode TEXT DEFAULT 'shared', created_at TEXT DEFAULT '',
+               updated_at TEXT DEFAULT '', config_hash TEXT, soul_hash TEXT)"""
+    )
+    for row in rows:
+        conn.execute(
+            "INSERT OR REPLACE INTO profile_registry "
+            "(id, name, status, model, gateway_mode) VALUES (?, ?, ?, ?, ?)",
+            (
+                row["id"],
+                row["name"],
+                row.get("status", "draft"),
+                row["model"],
+                row.get("gateway_mode", "shared"),
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _ns(**kwargs) -> argparse.Namespace:
+    base = {
+        "command": "profile",
+        "profile_action": "get",
+        "id": "alpha",
+        "key": None,
+        "json": False,
+        "all": False,
+        "only_alive": False,
+        "status": None,
+        "base_dir": "~/.shepherd",
+    }
+    base.update(kwargs)
+    return argparse.Namespace(**base)
+
+
+def _get(home, key=None, **kwargs) -> int:
+    return profile_cmd.handle_command(_ns(key=key, base_dir=str(home), **kwargs))
+
+
+# ── 1. get 的契约 ────────────────────────────────────────────────────
+
+
+def test_get_key_prints_value_and_origin_layer(home, capsys):
+    assert _get(home, "model.context_length") == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("model.context_length = 500000 [L3 profiles/alpha/profile.yaml]")
+    assert "生效: startup" in out
+    assert "可写: human" in out
+
+
+def test_get_json_has_every_contract_field(home, capsys):
+    assert _get(home, "model.context_length", json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    for field in (
+        "key",
+        "value",
+        "type",
+        "origin",
+        "shadowed",
+        "reload",
+        "processes",
+        "writable_by",
+        "deprecated",
+        "dead",
+        "refs",
+    ):
+        assert field in payload, field
+    assert payload["schema_version"] == 1
+    assert payload["value"] == 500000
+    assert payload["origin"] == {
+        "layer": "L3",
+        "path": "profiles/alpha/profile.yaml",
+        "env": None,
+        "value": 500000,
+    }
+    assert payload["shadowed"][0]["layer"] == "L0"
+
+
+def test_get_env_override_is_l4_and_shadows_l3(home, capsys, monkeypatch):
+    monkeypatch.setenv("SHEPHERD_OVERRIDE_MODEL__CONTEXT_LENGTH", "88888")
+    assert _get(home, "model.context_length", json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["value"] == 88888
+    assert payload["origin"]["layer"] == "L4"
+    assert payload["origin"]["env"] == "SHEPHERD_OVERRIDE_MODEL__CONTEXT_LENGTH"
+    assert any(
+        shadow["layer"] == "L3" and shadow["value"] == 500000
+        for shadow in payload["shadowed"]
+    ), "L4 覆盖时 L3 的旧值必须留在 shadowed 里"
+
+
+def test_get_prefix_returns_subtree(home, capsys):
+    assert _get(home, "model") == 0
+    out = capsys.readouterr().out
+    assert "model/ —— 子树" in out
+    assert "model.context_length = 500000" in out
+    assert "model.default = test-model" in out
+    assert "model.provider = deepseek" in out
+
+
+def test_get_missing_key_exits_1(home, capsys):
+    assert _get(home, "no.such.key") == 1
+    assert "键不存在" in capsys.readouterr().err
+
+
+def test_get_missing_profile_exits_3(home, capsys):
+    assert _get(home, "model", id="ghost") == 3
+    err = capsys.readouterr().err
+    assert "不存在" in err
+    assert "profile.yaml" in err
+    # 身份判据不读 registry：ghost 有登记，结论仍是「没有配置 = 不存在」
+    assert "不是 registry" in err
+
+
+def test_get_all_has_unknown_and_dead_section(home, capsys):
+    assert _get(home, all=True) == 0
+    out = capsys.readouterr().out
+    assert "未知键 / 死键" in out
+    tail = out.split("未知键 / 死键", 1)[1]
+    # schema 有、没人读 ⇒ 死键段（本卡阶段 context.compression.* 仍是死键）
+    assert "context.compression.enabled" in tail
+    assert "capabilities.toolsets" in tail
+    assert "capabilities.disabled_tools" in tail
+    # 配置里有、schema 没有 ⇒ 未知键段（`model.providers` 是历史块，零消费者）
+    assert "model.providers.deepseek.base_url" in tail
+
+
+def test_get_only_alive_filters_dead_keys(home, capsys):
+    assert _get(home, only_alive=True) == 0
+    out = capsys.readouterr().out
+    assert "model.context_length" in out
+    assert "capabilities.toolsets" not in out
+    assert "未知键 / 死键" not in out
+
+
+# ── 2. list / show 以文件为准 ───────────────────────────────────────
+
+
+def test_list_has_three_sections(home, capsys):
+    assert profile_cmd.handle_command(
+        _ns(profile_action="list", base_dir=str(home))
+    ) == 0
+    out = capsys.readouterr().out
+    assert "profiles（身份 · 以 profile.yaml 为准 · 共 1 个）" in out
+    assert "device dirs（只有 device_id，不是身份 · 共 1 个）" in out
+    assert "registry orphans（有登记、无配置 · 共 1 个）" in out
+    assert "阿尔法" in out and "dev-only" in out and "ghost" in out
+
+
+def test_list_does_not_create_registry(home, capsys):
+    (home / "registry.db").unlink()
+    assert profile_cmd.handle_command(
+        _ns(profile_action="list", base_dir=str(home))
+    ) == 0
+    assert "registry orphans（有登记、无配置 · 共 0 个）" in capsys.readouterr().out
+    assert not (home / "registry.db").exists(), "只读命令不得建库"
+
+
+def test_show_uses_yaml_and_flags_stale_registry(home, capsys):
+    _write_registry(
+        home,
+        [{"id": "alpha", "name": "旧名", "status": "active", "model": "old-model"}],
+    )
+    assert profile_cmd.handle_command(
+        _ns(profile_action="show", base_dir=str(home))
+    ) == 0
+    captured = capsys.readouterr()
+    assert "阿尔法" in captured.out
+    assert "模型:        test-model (deepseek)" in captured.out
+    assert "PROFILE_METADATA_STALE" in captured.err
+    assert "old-model" in captured.err
+
+
+def test_show_missing_profile_exits_3(home, capsys):
+    assert profile_cmd.handle_command(
+        _ns(profile_action="show", id="ghost", base_dir=str(home))
+    ) == 3
+    err = capsys.readouterr().err
+    assert "不存在" in err
+    assert "orphan" in err
+
+
+# ── 3. registry sync 只打印计划 ────────────────────────────────────
+
+
+def test_registry_sync_dry_run_plans_and_does_not_write(home, capsys):
+    (home / "registry.db").unlink()
+    assert profile_cmd.handle_command(
+        _ns(profile_action="registry", registry_action="sync", dry_run=True,
+            base_dir=str(home))
+    ) == 0
+    out = capsys.readouterr().out
+    assert "将插入 1 条" in out
+    assert "id=alpha" in out
+    assert not (home / "registry.db").exists(), "dry-run 不得建库"
+
+
+def test_registry_sync_reports_orphans(home, capsys):
+    # 登记的 alpha 与 ghost：alpha 文件与登记都在 ⇒ 不插；ghost 只有登记 ⇒ orphan
+    _write_registry(
+        home,
+        [
+            {"id": "alpha", "name": "阿尔法", "status": "active", "model": "test-model"},
+            {"id": "ghost", "name": "幽灵", "status": "draft", "model": "ghost-model"},
+        ],
+    )
+    assert profile_cmd.handle_command(
+        _ns(profile_action="registry", registry_action="sync", dry_run=True,
+            base_dir=str(home))
+    ) == 0
+    out = capsys.readouterr().out
+    assert "orphans 1 条" in out
+    assert "ghost" in out
+    # 文件已有配置且已登记 ⇒ 不再计划插入（只报 orphan）
+    assert "将插入 0 条" in out
+
+
+def test_registry_sync_write_path_is_refused(home, capsys):
+    assert profile_cmd.handle_command(
+        _ns(profile_action="registry", registry_action="sync", dry_run=False,
+            base_dir=str(home))
+    ) == 2
+    assert "未落地" in capsys.readouterr().err

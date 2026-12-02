@@ -70,6 +70,26 @@
 
 **死键与未知键**：`UNKNOWN_KEY`（配置里有、schema 没有）与 `DEAD_CONFIG`（schema 有、代码没读）默认 `warning`，`--strict` 升为 `error`。**但 `set` 遇到未知键永远是 `error`** —— 写入未知键就是亲手制造死配置。豁免命名空间集中成一个常量（`profile.*` / `providers.*` / `deployment.<platform>.*` / `custom.*` / `x-*`），不散在各处 if-else。
 
+**读面：`shepherd profile get`（只读事实查询）**
+
+四个问题有四个字段，全部来自上面的单一真源，命令里不另存副本：
+
+| 形态 | 输出 | 说明 |
+|---|---|---|
+| `profile get <id> <key>` | 一行 `key = value [层 path] 生效: X 可写: Y` | 人读；死键追加 `· 死键（无消费者）`，且 `生效` 显示 `never（声明 …）` |
+| `profile get <id> <key> --json` | 固定字段 + `schema_version` | `key / value / type / origin{layer,path,env} / shadowed[] / reload / processes / writable_by / deprecated / dead / refs`（另有只增不改的 `dynamic` / `note` / `alias_of`：`dynamic` 标出「块级变量键读取 ⇒ 不能判死」） |
+| `profile get <id> <prefix>` | 子树 | `profile get <id> model` 是最常用的形态（前缀下全部叶子，逐行同格式） |
+| `profile get <id> --all` | schema 全量 + 末尾「未知键 / 死键」 | `--only-alive` 只出有消费者的键（脚本用） |
+
+- **`dead` / `refs` 由 `config_consumers` 扫描得出**，不是 schema 里手写的标记：`refs` 是 `文件:行`，`dead` = 没有读取点且不在「块级变量键」的读取范围内。**豁免命名空间不判死**（它们按动态键查找，扫描看不见消费者）。
+- **`origin` 的最后一层是生效来源**，之前的都在 `shadowed[]` 里（带 `value`）—— 「L4 覆盖了 L3 的哪个值」因此可核对，不靠推测。
+- **`get` 不读 registry**：身份存在性判据是 `profiles/<id>/profile.yaml` 存在。退出码 `0` 命中 / `1` 键不存在 / `2` 配置读不了或校验失败 / `3` profile 不存在。
+- 值来自五层合并（含 L4），所以 `SHEPHERD_OVERRIDE_*` 的效果与「哪个文件被压掉」在同一条输出里可见。
+
+**`list` / `show` 以文件系统为准**：`list` 分三区 —— `profiles`（有 `profile.yaml`）/ `device dirs`（只有 `device_id`，**不是身份**）/ `registry orphans`（有登记无配置）；`show` 以 YAML 为身份字段来源，registry 只作派生元数据注解，`registry.model` 与 YAML 不一致时向 stderr 打 `PROFILE_METADATA_STALE`（**一条事实，不造第二份真相**）。`profile registry sync --dry-run` 打印「将插入 N 条 + orphan 报告」，**不自动写**（写入面随 `set` 接线）。
+
+**事实表的生成**：`python3 scripts/gen-config-table.py` 写 `docs/design/configuration-facts.md`（[表](configuration-facts.md)）；`--check` 在 CI 里比对，表与代码不同步即红。表是构建产物，不手改。
+
 ### 2.2 改动生效语义
 
 「改配置要不要重启」不能用一句「请重启」搪塞 —— 同一个 profile 至少有三个进程（网关、Web、执行体），同一个键在不同进程里可能是不同时机读的。缺失这张矩阵的后果是：`set` 打印的重启提示**永远不准**，而人只能靠试。
@@ -818,9 +838,11 @@ gateway:
 
 - `src/shepherd/config_loader.py` — 五层合并、继承解析、环境变量覆盖
 - `src/shepherd/config_schema.py` — 键的元数据（类型 / 生效时机 / 可写角色 / 弃用别名），**不存默认值**（§2.1）
+- `src/shepherd/config_consumers.py` — 消费者扫描器（AST + 三个读入口；`get` 的 `refs`/`dead` 与事实表共用）
 - `src/shepherd/config_validator.py` — 校验规则与错误分级
 - `src/shepherd/profiles.py` — 命名预设
-- `src/shepherd/profile_cli/` — 预设管理与维护命令
+- `src/shepherd/profile_cli/` — 预设管理与维护命令（`get` 的事实组装在 `facts.py`，身份判据在 `filesystem.py`）
+- `scripts/gen-config-table.py` — 生成 `docs/design/configuration-facts.md`（`--check` 供 CI）
 - `src/shepherd/deploy/service_unit.py` — 服务定义生成器与安装入口（§7.2）
 - `src/shepherd/deploy/profile_role.py` — `profile.yaml` 顶层 `role` 补齐（只补不覆盖，§7.1）
 - `src/shepherd/paths.py` — 路径解析（唯一出口）
@@ -835,6 +857,20 @@ gateway:
 ```bash
 # 配置加载与校验
 python3 -m pytest tests/ -k "config or profile" -q
+
+# 配置事实的读面（get 契约 / 来源层 / 死键 / 子树）
+python3 -m shepherd.cli profile get muyangren model.context_length          # 524288 + L3
+SHEPHERD_OVERRIDE_MODEL__CONTEXT_LENGTH=88888 \
+    python3 -m shepherd.cli profile get muyangren model.context_length      # L4 覆盖，shadowed 里有 L3
+python3 -m shepherd.cli profile get muyangren model                         # 子树
+python3 -m shepherd.cli profile get muyangren no.such.key; echo $?          # 1（键不存在）
+python3 -m shepherd.cli profile get chuyang model; echo $?                  # 3（有登记、无配置）
+python3 -m shepherd.cli profile get muyangren --all --only-alive            # 脚本形态
+python3 -m shepherd.cli profile list                                        # 三区：profiles / device dirs / orphans
+python3 -m shepherd.cli profile registry sync --dry-run                     # 只打印计划，不写
+
+# 事实表是构建产物：重新生成后必须零 diff（CI 同款）
+python3 scripts/gen-config-table.py && git diff --exit-code docs/design/configuration-facts.md
 
 # 供给：服务定义生成 / 漂移检测 / 启动自检
 python3 -m pytest tests/test_service_unit.py -q          # 渲染确定性 / 幂等 / 失败分层 / 可重定向

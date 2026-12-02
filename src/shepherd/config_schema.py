@@ -169,6 +169,14 @@ OPTIONAL_KEY_WHITELIST: dict[str, str] = {
         "core/llm.py 缺省回退 SHEPHERD_API_KEY；config_validator._check_security_warnings "
         "缺省仅告警（不阻断）"
     ),
+    "model.default": (
+        "core/llm.py::LLM.from_merged_config 缺省即空串 ⇒ 抛 LLMError"
+        "（内置默认不含模型名：不把部署信息写进默认值；缺 key 是硬失败，不静默换模型）"
+    ),
+    "role": (
+        "security/roles.py::get_profile_role 缺省回退 ROLE_STANDARD"
+        "（未声明 / 未知值一律不扩权，fail-closed）；deploy/profile_role.py 只补不覆盖"
+    ),
     "model.base_url": (
         "providers/provider_dialect.py::resolve_base_url 回退 providers 注册表"
         "（providers.<id>.base_url）"
@@ -275,7 +283,7 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     ),
     "capabilities.skills_dirs": _S(
         "list", writable_by="human",
-        note="learning/curator_reflector.py 构造期传入；配置读取点未直接定位（待扫描）",
+        note="扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取",
     ),
     "capabilities.preload_skills": _S(
         "list", reload="live", writable_by="human",
@@ -298,7 +306,7 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     ),
     "context.compression.threshold": _S(
         "float", min=0.0, max=1.0, writable_by="agent",
-        note="gateway/run_feishu.py 模块导入期读成 _compress_pct（startup）",
+        note="设计 D1 未接线：run_feishu 读的是**旧键** model.compress_threshold；本键尚无消费者（扫描零命中）",
     ),
     "context.compression.target_ratio": _S(
         "float", min=0.0, max=1.0, reload="never", writable_by="agent",
@@ -524,6 +532,14 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     ),
 
     # ── 可选项（内置默认里没有，白名单 + 容错位置见 OPTIONAL_KEY_WHITELIST）──
+    "model.default": _S(
+        "str", optional=True, writable_by="human",
+        note="模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败",
+    ),
+    "role": _S(
+        "str", optional=True, writable_by="human",
+        note="security/roles.py::_declared_role_in 现读 profile.yaml 顶层（未知值不扩权）",
+    ),
     "model.api_key_env": _S(
         "str", optional=True, writable_by="none",
         note="凭据**引用**（只写变量名，值永远在 profile.env）",
