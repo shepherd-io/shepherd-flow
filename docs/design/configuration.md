@@ -88,6 +88,16 @@
 
 **`list` / `show` 以文件系统为准**：`list` 分三区 —— `profiles`（有 `profile.yaml`）/ `device dirs`（只有 `device_id`，**不是身份**）/ `registry orphans`（有登记无配置）；`show` 以 YAML 为身份字段来源，registry 只作派生元数据注解，`registry.model` 与 YAML 不一致时向 stderr 打 `PROFILE_METADATA_STALE`（**一条事实，不造第二份真相**）。`profile registry sync --dry-run` 打印「将插入 N 条 + orphan 报告」，**不自动写**（登记写入仍未接线 —— `set` 只写 L3 原始文件，**不同步 registry**）。
 
+**校验面：`shepherd profile validate [id] [--all] [--strict]`**
+
+三条判据，缺一条就会出现「校了等于没校」：
+
+1. **枚举源 = 文件**。`profiles/<id>/profile.yaml` 存在 ⇒ 这是身份 ⇒ 逐个校验；`--all` 与省略 id 同义（`--all` 保留为显式写法）。**registry 不是枚举源**：它是派生索引，与文件长期不同步 —— 以登记为枚举源时，`--all` 只会看到那条有登记无配置的 orphan，真 profile 一个都校不到（曾实测：`--all` 只输出 `✗ chuyang: FILE_MISSING` 一行，7 个真 profile 全部漏检）。`--status` 之类按登记状态过滤的形态因此不提供：状态只存在于 registry，当不了枚举依据。
+2. **两段输出、互不牵连**。上面是配置校验结论（一 profile 一行 `✓` / `⚠`（仅 warning）/ `✗`，问题逐条缩进）；下面是独立的 **registry 卫生** 段：`orphans`（有登记、无配置）与 `unmanaged`（有配置、无登记）。
+3. **退出码只看配置面**：全部真 profile 通过 ⇒ `0`；任一真 profile 有 `error` ⇒ `2`；**只有 orphans / unmanaged ⇒ `0` + warning + 指路 `profile registry sync --dry-run`**。理由是登记落后不是「这份配置错」—— 把它并进结论会让真实实例上 `--all` 恒红，人就会开始忽略红灯，那才是真正失去检查能力。`--strict` 亦然：它只收紧**配置面**（warning 按失败计，同 `-Werror` 约定），不给卫生段另发明一个失败档 —— 一门 `--strict` 两处两种含义，等于没有含义。
+
+实现落在 `profile_cli/validate.py`（`profile.py` 只做子命令注册与分发）：`validate_profile()` 逐份收集（**不首错即停** —— 一份坏配置不该让其余 profile 失去被校的机会），`registry_hygiene()` 只读比对（`mode=ro`，不建库、不补表、不写行）。
+
 **事实表的生成**：`python3 scripts/gen-config-table.py` 写 `docs/design/configuration-facts.md`（[表](configuration-facts.md)）；`--check` 在 CI 里比对，表与代码不同步即红。表是构建产物，不手改。
 
 ### 2.2 改动生效语义

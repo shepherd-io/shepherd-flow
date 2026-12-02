@@ -7,7 +7,7 @@
   shepherd profile get <id> [key]   查配置键的事实（只读面，见 profile_cli/get.py）
   shepherd profile list             列出 Profile（文件系统为准）
   shepherd profile show <id>        查看 Profile 详情（YAML 为准）
-  shepherd profile validate <id>    校验 Profile 配置
+  shepherd profile validate [id]    校验 Profile 配置（文件为准 + registry 卫生分段）
   shepherd profile registry sync    让登记跟上文件（--dry-run 只打印计划）
 """
 
@@ -20,7 +20,7 @@ from copy import deepcopy
 
 import yaml
 
-from ..config_loader import EnvOverrideError, load_defaults, load_profile_config
+from ..config_loader import load_defaults
 from ..config_validator import format_errors, validate_config
 from ..registry import DuplicateError, ProfileRecord, Registry
 from . import filesystem as fs
@@ -28,6 +28,7 @@ from . import get as get_cmd
 from . import registry_sync
 from . import restart as restart_cmd
 from . import set as set_cmd
+from . import validate as validate_cmd
 from .registry_sync import read_registry_records
 
 
@@ -119,10 +120,17 @@ def register_subparser(subparsers) -> None:
     show_p.add_argument("id", help="Profile ID")
     show_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
 
-    # validate
-    validate_p = sub.add_parser("validate", help="Validate profile config")
-    validate_p.add_argument("id", nargs="?", default=None, help="Profile ID (omit to validate all active)")
-    validate_p.add_argument("--all", action="store_true", help="Validate all profiles including draft")
+    # validate —— 枚举源是文件（profiles/*/profile.yaml），registry 卫生单独一段
+    validate_p = sub.add_parser(
+        "validate",
+        help="Validate profile config (filesystem is the enumeration source)",
+    )
+    validate_p.add_argument("id", nargs="?", default=None,
+                            help="Profile ID（省略 = 校验全部有 profile.yaml 的 profile）")
+    validate_p.add_argument("--all", action="store_true",
+                            help="校验全部（与省略 id 同义；保留为显式写法）")
+    validate_p.add_argument("--strict", action="store_true",
+                            help="配置面 warning 按失败计（registry 卫生不受影响）")
     validate_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
 
     # registry —— 登记只是派生索引；sync 让文件成为唯一真源
@@ -161,7 +169,7 @@ def handle_command(args) -> int:
     elif action == "show":
         return _cmd_show(args)
     elif action == "validate":
-        return _cmd_validate(args)
+        return validate_cmd.run(args)
     elif action == "registry":
         if getattr(args, "registry_action", None) == "sync":
             return registry_sync.run(args)
@@ -451,65 +459,3 @@ def _cmd_show(args) -> int:
     print("配置键事实: shepherd profile get "
           f"{profile_id} model   （子树；--json 给机器读）")
     return 0
-
-
-# ── validate ──
-
-def _cmd_validate(args) -> int:
-    profile_id: str | None = args.id
-    validate_all = args.all
-    base_dir = os.path.expanduser(args.base_dir)
-
-    registry = Registry(db_path=os.path.join(base_dir, "registry.db"))
-
-    if profile_id:
-        # 校验单个（不传 registry，duplicate 检查仅用于创建时）
-        return _validate_one(profile_id, base_dir, None)
-    else:
-        # 校验多个
-        statuses = None if validate_all else ["active"]
-        try:
-            profiles = registry.list()
-        except Exception as e:
-            print(f"Error: Failed to list profiles: {e}", file=sys.stderr)
-            return 2
-
-        if not profiles:
-            print("(no profiles to validate)")
-            return 0
-
-        if not validate_all:
-            profiles = [p for p in profiles if p.status == "active"]
-
-        exit_code = 0
-        for p in profiles:
-            rc = _validate_one(p.id, base_dir, None)
-            if rc != 0:
-                exit_code = rc
-        return exit_code
-
-
-def _validate_one(profile_id: str, base_dir: str, registry) -> int:
-    """校验单个 Profile。返回 exit code。"""
-    try:
-        config = load_profile_config(profile_id, base_dir)
-    except FileNotFoundError as e:
-        print(f"✗ {profile_id}: FILE_MISSING - {e}")
-        return 2
-    except yaml.YAMLError as e:
-        print(f"✗ {profile_id}: YAML_PARSE_ERROR - {e}")
-        return 1
-    except EnvOverrideError as e:
-        # L4 覆盖无法应用 ⇒ 与「配置错了」同类（启动也会在这里失败）
-        print(f"✗ {profile_id}: ENV_OVERRIDE_REJECTED\n{e}")
-        return 1
-
-    errors_list = validate_config(config, registry)
-    if errors_list:
-        # 有 error 才视为失败
-        has_errors = any(e.severity == "error" for e in errors_list)
-        print(format_errors(errors_list))
-        return 1 if has_errors else 0
-    else:
-        print(f"✓ {profile_id} 配置校验通过")
-        return 0
