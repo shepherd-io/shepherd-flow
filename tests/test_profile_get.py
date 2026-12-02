@@ -9,6 +9,9 @@
 3. **`get` 不读 registry**：身份判据是 ``profiles/<id>/profile.yaml`` 存在。
 4. **`list` / `show` 以文件为准**：三区列表、registry orphan、`PROFILE_METADATA_STALE`。
 5. **`registry sync --dry-run` 只打印计划**：不建库、不写行。
+6. **旧键别名不说反话**：值来自 ``model.compress_threshold`` 时，新键那一行的
+   `value` / `origin` / `deprecated_alias` 都指向旧键那一层；只有旧键 / 只有新键 /
+   两者都有 三种态的单测；schema 认得但没写的键不报「键不存在」。
 """
 
 from __future__ import annotations
@@ -338,3 +341,152 @@ def test_registry_sync_write_path_is_refused(home, capsys):
             base_dir=str(home))
     ) == 2
     assert "未落地" in capsys.readouterr().err
+
+
+# ── 4. 旧键别名（弃用键）在 get 上不说反话 ─────────────────────────
+#
+# 现象（本卡）：profile 只写了 ``model.compress_threshold: 0.35`` 时，
+# ``get context.compression.threshold`` 报的是 L0 的 0.5，而运行时按 0.35 压缩 ——
+# 唯一的取证入口在两个数之间自说自话。三种态都要一致：
+#   只有旧键 / 只有新键 / 两者都有（新键赢，旧键 deprecated 且被 shadowed 收录）。
+
+
+def _alias_profile(
+    tmp_path: Path,
+    *,
+    model: dict | None = None,
+    compression: dict | None = None,
+) -> Path:
+    """一块只放一个 profile 的 SHEPHERD_HOME（按需拼压缩相关键）."""
+    base = tmp_path / "alias-home"
+    config: dict = {
+        "profile": {"id": "alp", "name": "alp"},
+        "model": {"default": "deepseek-v4-pro", "provider": "deepseek"},
+    }
+    config["model"].update(model or {})
+    if compression is not None:
+        config["context"] = {"compression": compression}
+    _dump(base / "profiles" / "alp" / "profile.yaml", config)
+    return base
+
+
+def test_get_new_key_reports_alias_value_and_origin(tmp_path, capsys):
+    """只有旧键：新键那一行必须报**别名的值与来源**，不报自己的 L0 默认值."""
+    base = _alias_profile(tmp_path, model={"compress_threshold": 0.35})
+    assert _get(base, "context.compression.threshold", id="alp") == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith(
+        "context.compression.threshold = 0.35 [L3 profiles/alp/profile.yaml]"
+    ), out
+    assert "← 旧键别名（已弃用）" in out
+    assert "model.compress_threshold" in out
+    assert "0.5" not in out, "不得再出现新键自己的 L0 默认值（否则就是双份真相）"
+
+
+def test_get_new_key_from_alias_json_contract(tmp_path, capsys):
+    """--json：origin 指向旧键那行，另加 deprecated_alias 字段（机器可读）."""
+    base = _alias_profile(tmp_path, model={"compress_threshold": 0.35})
+    assert _get(base, "context.compression.threshold", id="alp", json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["value"] == 0.35
+    assert payload["present"] is True
+    assert payload["origin"]["layer"] == "L3"
+    assert payload["origin"]["path"] == "profiles/alp/profile.yaml"
+    assert payload["origin"]["value"] == 0.35
+    assert payload["deprecated_alias"] == "model.compress_threshold"
+    # 被别名压掉的是新键自己的 L0 默认值 —— 留在 shadowed 里可核对
+    assert payload["shadowed"] == [
+        {"layer": "L0", "path": "DEFAULT_CONFIG", "env": None, "value": 0.5}
+    ]
+    # 新键自己没被弃用（弃用的是它指向的旧键）
+    assert payload["deprecated"] is False
+    assert payload["alias_of"] is None
+
+
+def test_get_new_key_and_derived_line_agree(tmp_path, capsys):
+    """同一屏两行必须是同一个数（本卡的原始现象就在这里自相矛盾）."""
+    base = _alias_profile(tmp_path, model={"compress_threshold": 0.35})
+    assert _get(base, "context.compression", id="alp") == 0
+    out = capsys.readouterr().out
+    assert "context.compression.threshold = 0.35 [L3 profiles/alp/profile.yaml]" in out
+    assert "context.compression.effective_threshold = 0.35（派生）" in out
+    assert "= 0.5 [L0 DEFAULT_CONFIG]" not in out
+
+
+def test_get_new_key_alone_has_no_alias(tmp_path, capsys):
+    """只有新键：照旧报自己那一层，deprecated_alias 为 null."""
+    base = _alias_profile(tmp_path, compression={"threshold": 0.42})
+    assert _get(base, "context.compression.threshold", id="alp", json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["value"] == 0.42
+    assert payload["origin"]["layer"] == "L3"
+    assert payload["deprecated_alias"] is None
+    assert payload["shadowed"] == [
+        {"layer": "L0", "path": "DEFAULT_CONFIG", "env": None, "value": 0.5}
+    ]
+
+
+def test_get_absent_alias_key_points_at_new_source(tmp_path, capsys):
+    """旧键未声明：不报「键不存在」，也不把同名键列进「最近似」."""
+    base = _alias_profile(tmp_path, compression={"threshold": 0.42})
+    assert _get(base, "model.compress_threshold", id="alp") == 0
+    captured = capsys.readouterr()
+    assert "键不存在" not in captured.err
+    assert "最近似" not in captured.err
+    assert "未声明" in captured.out
+    assert "新真源 context.compression.threshold = 0.42" in captured.out
+
+    assert _get(base, "model.compress_threshold", id="alp", json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["present"] is False
+    assert payload["value"] is None
+    assert payload["deprecated"] is True
+    assert payload["alias_of"] == "context.compression.threshold"
+
+
+def test_get_absent_optional_key_is_not_missing_key(tmp_path, capsys):
+    """同上根因（schema 认得、配置没写）：可选键也不再自称「键不存在」."""
+    base = _alias_profile(tmp_path)
+    assert _get(base, "model.api_key_env", id="alp") == 0
+    captured = capsys.readouterr()
+    assert "键不存在" not in captured.err
+    assert "未声明" in captured.out
+
+
+def test_get_both_declared_new_key_wins(tmp_path, capsys):
+    """两者都有：新键赢；旧键标 deprecated，并在新键的 shadowed 里留痕."""
+    base = _alias_profile(
+        tmp_path,
+        model={"compress_threshold": 0.35},
+        compression={"threshold": 0.42},
+    )
+    assert _get(base, "context.compression.threshold", id="alp", json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["value"] == 0.42, "新键显式声明时旧键不参与（运行时同判据）"
+    assert payload["origin"]["layer"] == "L3"
+    assert payload["origin"]["value"] == 0.42
+    assert payload["deprecated_alias"] is None
+    losers = [entry for entry in payload["shadowed"] if entry.get("key")]
+    assert losers == [
+        {
+            "layer": "L3",
+            "path": "profiles/alp/profile.yaml",
+            "env": None,
+            "value": 0.35,
+            "key": "model.compress_threshold",
+        }
+    ], "被压掉的旧键必须能在 shadowed 里核对"
+
+    # 旧键那一行：仍是 deprecated，但必须说清楚它**不生效**
+    assert _get(base, "model.compress_threshold", id="alp") == 0
+    old_line = capsys.readouterr().out.strip()
+    assert old_line.startswith("model.compress_threshold = 0.35 [L3")
+    assert "已弃用 → context.compression.threshold" in old_line
+    assert "未生效（新键已声明）" in old_line
+
+    # 反向的 shadowed 留痕：旧键的 JSON 里记下是哪个新键赢了
+    assert _get(base, "model.compress_threshold", id="alp", json=True) == 0
+    old_payload = json.loads(capsys.readouterr().out)
+    assert [entry.get("key") for entry in old_payload["shadowed"]] == [
+        "context.compression.threshold"
+    ]

@@ -77,12 +77,16 @@
 | 形态 | 输出 | 说明 |
 |---|---|---|
 | `profile get <id> <key>` | 一行 `key = value [层 path] 生效: X 可写: Y` | 人读；死键追加 `· 死键（无消费者）`，且 `生效` 显示 `never（声明 …）` |
-| `profile get <id> <key> --json` | 固定字段 + `schema_version` | `key / value / type / origin{layer,path,env} / shadowed[] / reload / processes / writable_by / deprecated / dead / refs`（另有只增不改的 `dynamic` / `note` / `alias_of`：`dynamic` 标出「块级变量键读取 ⇒ 不能判死」） |
+| `profile get <id> <key> --json` | 固定字段 + `schema_version` | `key / present / value / type / origin{layer,path,env} / shadowed[] / reload / processes / writable_by / deprecated / deprecated_alias / dead / refs`（另有只增不改的 `dynamic` / `note` / `alias_of`：`dynamic` 标出「块级变量键读取 ⇒ 不能判死」） |
 | `profile get <id> <prefix>` | 子树 | `profile get <id> model` 是最常用的形态（前缀下全部叶子，逐行同格式） |
 | `profile get <id> --all` | schema 全量 + 末尾「未知键 / 死键」 | `--only-alive` 只出有消费者的键（脚本用） |
 
 - **`dead` / `refs` 由 `config_consumers` 扫描得出**，不是 schema 里手写的标记：`refs` 是 `文件:行`，`dead` = 没有读取点且不在「块级变量键」的读取范围内。**豁免命名空间不判死**（它们按动态键查找，扫描看不见消费者）。
 - **`origin` 的最后一层是生效来源**，之前的都在 `shadowed[]` 里（带 `value`）—— 「L4 覆盖了 L3 的哪个值」因此可核对，不靠推测。
+- **旧键别名与运行时同口径**：`model.compress_threshold` 是只读别名，运行时只在**新键未被显式写过**时回看它（`context/window.py::compression_policy`）。读面必须复述同一件事，否则同一个屏幕上的两行会各说一个数（曾实测：新键行报 L0 的 `0.5`，紧接的派生行报别名的 `0.35`）。因此：
+  - 值来自别名 ⇒ `value` 是别名的值、`origin.layer/path` 是**别名那一层与那行**、行尾标 `← 旧键别名（已弃用）`；`--json` 另给 `deprecated_alias`（无别名 ⇒ `null`）；新键自己被压掉的层留在 `shadowed[]`。
+  - 新键被显式写过 ⇒ 别名被压掉，别名那条来源进 `shadowed[]`（多一个 `key` 字段标明是**哪个键**的条目）；反过来 `get <别名>` 除 `· 已弃用 → <新键>` 外再标 `· 未生效（新键已声明）`。
+- **schema 认得、配置里没写的键不是「键不存在」**：可选键（`OPTIONAL_KEY_WHITELIST`）与弃用旧键都没有内置默认值，按「不存在」报会把同名键同时列进「最近似」，自相矛盾。这类键退出码 `0`，回一句「`<key>` 未声明；新真源 `<新键>` = X [层 path]」（可选键则注明「可选键，缺省时消费方自行容错」）。
 - **`get` 不读 registry**：身份存在性判据是 `profiles/<id>/profile.yaml` 存在。退出码 `0` 命中 / `1` 键不存在 / `2` 配置读不了或校验失败 / `3` profile 不存在。
 - 值来自五层合并（含 L4），所以 `SHEPHERD_OVERRIDE_*` 的效果与「哪个文件被压掉」在同一条输出里可见。
 
@@ -167,7 +171,7 @@
 
 **意图冲突不猜**：`enabled: false` 与 `threshold` / `target_ratio` / `protect_last_n` **并存**（只算配置文件里真写了的键）⇒ `validate` 报 `COMPRESSION_CONFLICT`（warning），运行时**保守地保持压缩开** —— 改了不生效比改了生效更安全，等人拍。
 
-**旧键降级**：`model.compress_threshold` 是只读别名（`writable_by = none`，`set` 拒绝、谁都不许写），读取只在新键**未被显式声明**时回看它；`validate` 报 `DEPRECATED_KEY` 并给出替换命令，`scripts/migrate-config-v2.py --dry-run | --apply` 按 profile 做同值搬迁（文本级最小 diff、写前备份、冲突跳过，**不动任何现有 `context_length`**）。
+**旧键降级**：`model.compress_threshold` 是只读别名（`writable_by = none`，`set` 拒绝、谁都不许写），读取只在新键**未被显式声明**时回看它；`validate` 报 `DEPRECATED_KEY` 并给出替换命令，`scripts/migrate-config-v2.py --dry-run | --apply` 按 profile 做同值搬迁（文本级最小 diff、写前备份、冲突跳过，**不动任何现有 `context_length`**）。读面（`profile get`）**必须复述同一条优先级**：只写旧键时，新键那一行报旧键的值与来源层（`deprecated_alias` 指出是谁），不报新键自己的 L0 默认值 —— 详见 §2.1 的「旧键别名与运行时同口径」。
 
 示例（`max_tokens = 4096`）：
 

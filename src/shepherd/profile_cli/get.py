@@ -8,6 +8,10 @@
 - ``--all``：schema 全量 + 末尾单独一段「未知键 / 死键」；``--only-alive`` 供脚本用
 - **不读 registry**；身份存在性判据 = ``profiles/<id>/profile.yaml`` 存在
 - 退出码：``0`` 命中 / ``1`` 键不存在 / ``2`` 配置读不了或校验失败 / ``3`` profile 不存在
+- **schema 认得但配置里没写**（可选键 / 弃用旧键）⇒ **不是「键不存在」**，退出码 ``0``：
+  回一句「未声明」＋ 新真源的值（弃用旧键）或「可选键」；以前这种键会同时出现在
+  「键不存在」与「最近似」里，自相矛盾
+- 值来自**旧键别名**时，``origin`` 指向别名那一层，行尾标 ``← 旧键别名（已弃用）``
 
 ``dead`` / ``refs`` 来自 :mod:`shepherd.config_consumers` 的扫描，
 **不是** schema 里手写的标记，也不是恒为 false 的装饰。
@@ -24,7 +28,7 @@ import yaml
 
 from ..config_consumers import scan_consumers
 from ..config_loader import EnvOverrideError, load_profile_config_with_origin
-from ..config_schema import CONFIG_SCHEMA, is_exempt, schema_version
+from ..config_schema import CONFIG_SCHEMA, KeySpec, is_exempt, schema_version
 from ..config_validator import format_errors, validate_config
 from ..context.window import declared_config_paths
 from . import filesystem as fs
@@ -33,6 +37,7 @@ from .facts import (
     KeyFact,
     all_schema_keys,
     build_fact,
+    format_value,
     iter_leaves,
     lookup,
     schema_keys_under,
@@ -118,6 +123,11 @@ def _emit_one(profile_id, key, merged, origins, scan, args) -> int:
             print(derived.human_line())
         return EXIT_OK
 
+    # schema 认得、配置里没写 —— 这不是「键不存在」（§2.1 可选键 / 弃用旧键）
+    spec = CONFIG_SCHEMA.get(key)
+    if spec is not None:
+        return _print_absent(key, spec, merged, origins, scan, args)
+
     # 都没命中 ⇒ 键不存在（给最近似的 3 个候选，别让人靠猜）
     suggestions = difflib.get_close_matches(key, all_schema_keys(), n=3, cutoff=0.6)
     message = f"Error: 键不存在 · key not found: {key}"
@@ -125,6 +135,32 @@ def _emit_one(profile_id, key, merged, origins, scan, args) -> int:
         message += "\n       最近似: " + ", ".join(suggestions)
     print(message, file=sys.stderr)
     return EXIT_KEY_MISSING
+
+
+def _print_absent(key: str, spec: KeySpec, merged, origins, scan, args) -> int:
+    """schema 认得、配置里没写的键 · Declared in schema but absent from the config.
+
+    报「键不存在」是错的：这个键**存在**（schema 登记、有消费者），只是没人写。
+    弃用旧键更要紧 —— 它的值现在由新真源承担，只回一句「不存在」等于把人推回猜测。
+    """
+    fact = build_fact(key, merged, origins, scan)
+    target = spec.alias_of
+    if target:
+        target_fact = build_fact(target, merged, origins, scan)
+        value_text = format_value(target_fact.value) if target_fact.present else "(未设置)"
+        hint = f"新真源 {target} = {value_text} [{target_fact.origin_text}]"
+    else:
+        hint = "可选键（缺省时消费方自行容错）"
+    note = f"{key} 未声明；{hint}"
+
+    if args.json:
+        payload = fact.to_json()
+        payload["note"] = note
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return EXIT_OK
+
+    print(note)
+    return EXIT_OK
 
 
 def _subtree_keys(prefix: str, merged) -> list[str]:

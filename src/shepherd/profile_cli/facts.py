@@ -7,7 +7,17 @@
 - 改了它，什么时候生效（``reload`` 四态）？
 - 有没有消费者（``refs`` 来自扫描；没有 ⇒ 死键）？
 
-本模块只**组装**事实，不做 IO 决策也不打印：``profile_cli/get.py`` 负责上屏，
+**旧键别名（弃用键）在装配层归位**：``model.compress_threshold`` 这类只读别名在运行时
+会顶替新键的值（:func:`shepherd.context.window.compression_policy` 只在新键**未被显式
+写过**时回看它）。读面必须说同一句话 —— 否则 ``get`` 报新键的 L0 默认值、派生行报别名
+的值，用户在**同一个命令的两行**里读到两个真相。所以：
+
+- 值来自别名 ⇒ ``origin`` 指向**别名那一层与那行**，``deprecated_alias`` 记下别名键名，
+  自身那一层进 ``shadowed``；
+- 新键被显式写过 ⇒ 别名被压掉，别名那条来源进 ``shadowed``（带 ``key`` 字段），
+  反过来 ``get <别名>`` 标注「未生效（新键已声明）」。
+
+🔴 本模块只**组装**事实，不做 IO 决策也不打印：``profile_cli/get.py`` 负责上屏，
 ``config_consumers`` 负责扫描，``CONFIG_SCHEMA`` 负责元数据，
 ``DEFAULT_CONFIG`` 负责默认值（唯一真源）。
 """
@@ -22,10 +32,14 @@ from typing import Any
 from ..config_consumers import ConsumerScan
 from ..config_loader import DEFAULT_CONFIG
 from ..config_schema import CONFIG_SCHEMA, KeySpec, is_exempt, schema_version
+from ..context.window import declared_config_paths
 
 #: ``--json`` 契约的字段（缺一不可）· The fixed JSON field set.
+#: 只增不改：``present`` / ``deprecated_alias`` / ``dynamic`` / ``note`` /
+#: ``alias_of`` 都是追加字段，删改旧字段才是破坏契约。
 JSON_FIELDS: tuple[str, ...] = (
     "key",
+    "present",
     "value",
     "type",
     "origin",
@@ -34,8 +48,12 @@ JSON_FIELDS: tuple[str, ...] = (
     "processes",
     "writable_by",
     "deprecated",
+    "deprecated_alias",
     "dead",
     "refs",
+    "dynamic",
+    "note",
+    "alias_of",
 )
 
 _PY_TYPES: dict[type, str] = {
@@ -111,6 +129,10 @@ class KeyFact:
     note: str = ""
     dynamic: bool = False
     alias_of: str | None = None
+    #: 生效值实际来自哪个**旧键别名**（无别名 ⇒ ``None``）· Deprecated source key.
+    deprecated_alias: str | None = None
+    #: 本键自己是旧别名，且新键已被显式声明 ⇒ 本键的值**不参与运行时**。
+    superseded: bool = False
 
     # ── 上屏 ──
     @property
@@ -138,6 +160,11 @@ class KeyFact:
             return f"{layer} {self.origin['env']}"
         return f"{layer} {self.origin.get('path') or '-'}"
 
+    @property
+    def origin_text(self) -> str:
+        """来源层 + 路径（人读）· Origin layer + path, for human-facing one-liners."""
+        return self._origin_text()
+
     def _marks(self) -> str:
         marks: list[str] = []
         if self.dead:
@@ -146,6 +173,10 @@ class KeyFact:
             marks.append("· 动态读取（块级变量键，无精确行号）")
         if self.deprecated:
             marks.append(f"· 已弃用 → {self.alias_of}" if self.alias_of else "· 已弃用")
+        if self.superseded:
+            marks.append("· 未生效（新键已声明）")
+        if self.deprecated_alias:
+            marks.append(f"← 旧键别名（已弃用）: {self.deprecated_alias}")
         return ("  " + " ".join(marks)) if marks else ""
 
     # ── JSON ──
@@ -153,6 +184,7 @@ class KeyFact:
         """``--json`` 的固定字段 + ``schema_version``."""
         return {
             "key": self.key,
+            "present": self.present,
             "value": self.value,
             "type": self.type,
             "origin": self.origin,
@@ -161,6 +193,7 @@ class KeyFact:
             "processes": list(self.processes),
             "writable_by": self.writable_by,
             "deprecated": self.deprecated,
+            "deprecated_alias": self.deprecated_alias,
             "dead": self.dead,
             "refs": list(self.refs),
             "dynamic": self.dynamic,
@@ -201,6 +234,41 @@ def is_dead(key: str, refs: tuple[str, ...], scan: ConsumerScan) -> bool:
     return not is_exempt(key)
 
 
+def alias_keys_of(key: str) -> tuple[str, ...]:
+    """把 ``key`` 当新真源的旧键（schema 里 ``alias_of == key``）· Deprecated aliases."""
+    return tuple(name for name, spec in CONFIG_SCHEMA.items() if spec.alias_of == key)
+
+
+def _alias_entry(alias: str, origins: Mapping[str, list[tuple[str, str, Any]]]) -> dict | None:
+    """别名的生效来源条目（多一层时取**最后一层**，与合并口径一致）.
+
+    条目多一个 ``key`` 字段：``shadowed`` 里混着「别的键」时，不标出是谁就没法核对。
+    """
+    entries = list(origins.get(alias) or [])
+    if not entries:
+        return None
+    entry = _origin_entry(*entries[-1])
+    entry["key"] = alias
+    return entry
+
+
+def _live_alias(
+    aliases: tuple[str, ...],
+    merged: Mapping[str, Any],
+) -> str | None:
+    """实际供值的旧别名 · The alias that actually supplies the value.
+
+    与运行时同一判据（:func:`shepherd.context.window.compression_policy`）：别名在合并
+    配置里**有值**（非 ``None``）就参与；多个别名同时有值时按 schema 顺序取第一个
+    —— 与运行时「先看谁」的顺序一致（目前只有一个别名，这条只为不埋歧义）。
+    """
+    for alias in aliases:
+        found, value = lookup(merged, alias)
+        if found and value is not None:
+            return alias
+    return None
+
+
 def build_fact(
     key: str,
     merged: Mapping[str, Any],
@@ -209,10 +277,50 @@ def build_fact(
 ) -> KeyFact:
     """组装一个键的事实 · Build one key's fact."""
     spec = CONFIG_SCHEMA.get(key)
+    declared = declared_config_paths(origins)
     present, value = lookup(merged, key)
     entries = list(origins.get(key) or [])
     origin = _origin_entry(*entries[-1]) if entries else None
-    shadowed = tuple(_origin_entry(*entry) for entry in entries[:-1])
+    shadowed = [_origin_entry(*entry) for entry in entries[:-1]]
+    deprecated_alias: str | None = None
+    superseded = False
+
+    aliases = alias_keys_of(key)
+    if aliases:
+        # 新键被**显式写过**（任意非 L0 层）⇒ 别名不参与 —— 与运行时判据逐字一致。
+        live = None if key in declared else _live_alias(aliases, merged)
+        if live is not None:
+            alias_origin = _alias_entry(live, origins)
+            if alias_origin is not None:
+                # 值来自别名：本键自己的层（通常是 L0 默认值）全部被压掉，
+                # origin 指向**别名那一层与那行**，绝不报新键自己的默认值。
+                alias_shadowed = [
+                    dict(_origin_entry(*entry), key=live)
+                    for entry in (origins.get(live) or [])[:-1]
+                ]
+                shadowed = [
+                    _origin_entry(*entry) for entry in entries
+                ] + alias_shadowed
+                found_alias, alias_value = lookup(merged, live)
+                present, value = found_alias, alias_value
+                origin = alias_origin
+                deprecated_alias = live
+        else:
+            # 新键赢：声明过的别名被压掉，进 shadowed 留痕（带 key 便于核对）
+            for alias in aliases:
+                if alias not in declared:
+                    continue
+                alias_origin = _alias_entry(alias, origins)
+                if alias_origin is not None:
+                    shadowed.append(alias_origin)
+    elif spec is not None and spec.alias_of and present and spec.alias_of in declared:
+        # 本键自己是旧别名，而新真源已被显式声明 ⇒ 本键的值不参与运行时（说清楚，
+        # 否则这一行报的旧值会变成另一个「看起来对、其实不对」的数）。
+        target_origin = _alias_entry(spec.alias_of, origins)
+        if target_origin is not None:
+            shadowed.append(target_origin)
+            superseded = True
+
     refs = tuple(scan.refs_for(key))
     return KeyFact(
         key=key,
@@ -220,7 +328,7 @@ def build_fact(
         value=value,
         type=type_name(value, spec),
         origin=origin,
-        shadowed=shadowed,
+        shadowed=tuple(shadowed),
         reload=spec.reload if spec else None,
         processes=tuple(spec.processes or ()) if spec else (),
         writable_by=spec.writable_by if spec else None,
@@ -230,6 +338,8 @@ def build_fact(
         note=spec.note if spec else "",
         dynamic=scan.is_dynamic(key),
         alias_of=spec.alias_of if spec else None,
+        deprecated_alias=deprecated_alias,
+        superseded=superseded,
     )
 
 
