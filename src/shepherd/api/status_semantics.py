@@ -42,7 +42,7 @@ RESOURCES: dict[str, dict[str, Any]] = {
                 note="resolved ≠ done：done 由人类验收产生；resolved ≠ archived",
             ),
             "done": _value(
-                "已完成（历史值，只读保留）",
+                "已完成（人类验收后）",
                 note="done ≠ archived：done 后仍可补充会话与复盘",
             ),
             "archived": _value("已归档（终态，只读语义）", terminal=True),

@@ -194,12 +194,12 @@ def set_approval_context(chat_id: str, agent_profile: str) -> None:
 
 
 def _human_confirmer(story) -> str:
-    """这条 Story 的人类验收人：user_id → verifier_uid → 人类 owner。"""
+    """这条 Story 的人类验收人：显式 verifier → user_id → 人类 owner。"""
     from ..flow import subjects
 
     for raw in (
-        getattr(story, "user_id", ""),
         getattr(story, "verifier_uid", ""),
+        getattr(story, "user_id", ""),
         getattr(story, "owner", ""),
     ):
         uid = str(raw or "").strip()

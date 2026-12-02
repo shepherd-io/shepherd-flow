@@ -738,12 +738,20 @@ def _deliver_story_card(
         return True
     # 富形态入口**按名字取**：本文件的 AST 守卫要求 ``send_rich`` 的**属性引用**
     # 只出现在审批适配器接线上（「上层只持有意图」），这里只按名字取一次入口。
+    def _release_failed_claim() -> None:
+        """卡片没发出去 ⇒ 释放占位，允许同一事件重试（否则 5 分钟静默丢失）。"""
+        try:
+            story_card.release(chat_id, story_id, event)
+        except Exception:  # noqa: BLE001 - 释放失败不应该反过来拖垮投递
+            pass
+
     send_rich = getattr(adapter, "send_rich", None)
     if send_rich is None:
         print(
             f"[story-card] fallback reason=no rich entry story={story_id} event={event}",
             flush=True,
         )
+        _release_failed_claim()
         return False
     reply_to = anchor or _story_card_anchor(chat_id)
     try:
@@ -756,12 +764,14 @@ def _deliver_story_card(
             f"story={story_id} event={event}",
             flush=True,
         )
+        _release_failed_claim()
         return False
     if not getattr(result, "success", False):
         print(
             f"[story-card] fallback reason=send failed story={story_id} event={event}",
             flush=True,
         )
+        _release_failed_claim()
         return False
     print(
         f"[story-card] ok story={story_id} event={event} "
@@ -899,7 +909,6 @@ from shepherd.gateway.flow_enforcer import (
 )
 from shepherd.skills.usage_tracker import UsageTracker
 from shepherd.flow import db as flow_db
-from shepherd.flow.templates import create_phases_for_flow
 from shepherd.flow.business_line import (
     BusinessLineError,
     build_hit as build_business_line_hit,
@@ -2166,6 +2175,9 @@ def _resolve_auto_story(run_flow_matches, text, user_id, chat_id) -> tuple[str, 
     ]
     if not auto_candidates:
         # 唯一/多命中但无流程型（工具型 RUN_FLOW / INJECT_SKILL）→ 不涉及 Story
+        return "", False, False
+    if len(auto_candidates) != 1:
+        # 多个流程型候选：不能替用户选第一个去「确认开新」；交回 hook / 多命中选择。
         return "", False, False
 
     existing = _get_session_story(chat_id, user_id)
@@ -4745,9 +4757,8 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     # ── Flow Enforcer: scan for keyword triggers ──
     flow_matches, flow_manifests = enforcer.scan_with_manifest(text)
 
-    # 分离 RUN_FLOW 与 INJECT_SKILL 匹配
+    # RUN_FLOW 匹配（INJECT_SKILL 不进入 Story 建单 / 流程注入路径）
     run_flow_matches = [fm for fm in flow_matches if fm.rule.action == Action.RUN_FLOW]
-    inject_skill_matches = [fm for fm in flow_matches if fm.rule.action == Action.INJECT_SKILL]
 
     # Flow 命中统计埋点（scan 命中）：每消息批量一次，写失败静默跳过
     _usage_tracker.record_scan_hits([fm.rule.target for fm in run_flow_matches])
@@ -4800,7 +4811,6 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
 
     # 注入 Flow 指令
     flow_instructions_parts = []
-    inject_skills = [fm.rule.target for fm in inject_skill_matches]
 
     if story_confirm:
         # 完成态焦点 + 新 Flow 命中：本轮只反问确认，不注入流程指令。

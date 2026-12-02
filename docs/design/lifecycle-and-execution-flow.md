@@ -134,12 +134,12 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 
 对应关系：
 
-- `resolved` 的含义是：**执行完成、联调验收通过，等待完成确认**。
+- `resolved` 的含义是：**执行完成、联调验收通过，等待人类验收（完成确认）**。
 - `in_progress -> resolved` 的守卫：所有必需 Task `resolved`，所有必需的联调验收 Gate 已 `pass`；没有 Gate 的 Flow 视为空真。Gate 声明取绑定时刻快照，快照判不出来（模板缺失 / 解析失败 / 版本不可反查）⇒ 阻断，不回落成空真。
 - 联调验收失败时，Issue 仍是 `in_progress`；目标任务 `reopen`，下游任务重新阻塞。
 - 完成确认失败时，Issue `reopen` 回到 `in_progress`，按返工边重新执行并联调。
 - 联调验收人（Integrator）是 Flow 角色，不是 Lifecycle 角色。
-- 完成确认人（Verifier）是 Lifecycle 角色；协作模式必须独立于经办人，个人模式投影为人类 Issue owner。
+- 完成确认人（Verifier）是 Lifecycle 角色；协作模式必须独立于经办人，个人模式投影为**人类提出者 / 人类 Issue owner**（agent 不能验收）。
 - 多个检查点（主美评审、策划配置确认、QA 回归）都可以是 Flow Gate；最终只有一个 Lifecycle 迁移。
 
 Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 不能替 Flow 做联调判断，只能要求“联调 Gate 已通过”这一证据。
@@ -159,7 +159,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 - `flow-selector` 是选择器，不是 Flow 家族。
 - `ops-check` 是 business line 装配，引用 `ops-flow` 骨架加环境清单，不是新 Flow。
 
-`process_contract.auto_story` 是**触发策略**，不是 Flow 类型：它只说明唯一命中时是否自动建 Issue。一个 `auto_story=false` 的 Flow 也可以在 Phase / Task 级使用；一个 `auto_story=true` 的 Flow 也可以作为 Sub Flow。
+`process_contract.auto_story` 是**流程候选标记**，不是 Flow 类型，也不是「自动建 Issue」开关：它只说明该 Flow 的关键词命中时进入 hook 候选，由模型结合上下文判断是否真的创建 Issue。一个 `auto_story=false` 的 Flow 也可以在 Phase / Task 级使用；一个 `auto_story=true` 的 Flow 也可以作为 Sub Flow。
 
 ### 4.2 逐个对照
 
@@ -216,7 +216,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 
 - Issue 创建后进入 `open`；分配后 `assigned`；开始制作后 `in_progress`。
 - 原画、模型、动作、特效、策划配置这些生产阶段全部在 `in_progress` 之内；阶段推进不改变 Issue 状态。
-- 生产任务完成、联调验收通过后，经办人把 Issue 迁移到 `resolved`，表示“执行完成、等待完成确认”。
+- 生产任务完成、联调验收通过后，经办人把 Issue 迁移到 `resolved`，表示“执行完成、等待人类验收”。
 - 完成确认发生在 `resolved` 之后：通过 `resolved -> done`；打回 `resolved -> reopen`，回到 `in_progress`。
 
 **执行 Flow：`3d-character-resource-flow`**

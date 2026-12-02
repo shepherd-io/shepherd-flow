@@ -425,6 +425,11 @@ class TestDedupGate:
         assert story_card.dedup_size() == 0
         assert story_card.claim(CHAT, STORY_ID, "created", now=1000.1) is True
 
+    def test_release_allows_retry(self):
+        assert story_card.claim(CHAT, STORY_ID, "created", now=1000.0) is True
+        story_card.release(CHAT, STORY_ID, "created")
+        assert story_card.claim(CHAT, STORY_ID, "created", now=1000.1) is True
+
     def test_expired_entries_are_pruned(self):
         story_card.claim(CHAT, STORY_ID, "created", now=1000.0)
         story_card.claim(CHAT, "story-2", "created", now=1000.0 + 400)
@@ -545,6 +550,15 @@ class TestDeliverStoryCard:
         assert ns["_deliver_story_card"](CHAT, _created_form(), event="created", story_id=STORY_ID) is False
         out = capsys.readouterr().out
         assert "[story-card] fallback reason=send failed" in out
+
+    def test_failed_send_releases_claim_for_retry(self, capsys):
+        """发送失败不能把事件占死：同一个事件重试必须还能发出去。"""
+        adapter = _RichAdapter(ok=False)
+        ns = _export_ns(adapter)
+        assert ns["_deliver_story_card"](CHAT, _created_form(), event="created", story_id=STORY_ID) is False
+        adapter.ok = True
+        assert ns["_deliver_story_card"](CHAT, _created_form(), event="created", story_id=STORY_ID) is True
+        assert len(adapter.calls) == 2
 
     def test_exception_returns_false_with_reason(self, capsys):
         adapter = _RichAdapter(raises=RuntimeError("card api denied"))

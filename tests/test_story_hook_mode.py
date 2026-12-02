@@ -99,6 +99,12 @@ class TestResolveNoAutoCreate:
         fn, _ = _resolver("story-RES", "resolved")
         assert fn([_match("ops-flow")], "清理", "u1", "c1") == ("", True, False)
 
+    def test_resolved_focus_multi_hit_does_not_confirm_first(self):
+        """完成态焦点 + 多流程命中：不能替用户选第一个去确认开新。"""
+        fn, _ = _resolver("story-RES", "resolved")
+        matches = [_match("coding-flow"), _match("ops-flow")]
+        assert fn(matches, "开新任务", "u1", "c1") == ("", False, False)
+
     def test_done_focus_only_confirm(self):
         fn, _ = _resolver("story-DONE", "done")
         assert fn([_match("ops-flow")], "清理", "u1", "c1") == ("", True, False)

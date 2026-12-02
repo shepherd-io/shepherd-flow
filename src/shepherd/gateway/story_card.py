@@ -433,6 +433,17 @@ def reset_dedup() -> None:
         _recent.clear()
 
 
+def release(chat_id: str, story_id: str, event: str) -> None:
+    """释放一次未成功的认领（发送失败后可重试）· Release a failed claim.
+
+    ``claim()`` 是**发送前**的原子占位；卡片没发出去时必须放回，否则 5 分钟
+    窗口内的重试会被误判成「已发过」而静默跳过。
+    """
+    key = _dedup_key(chat_id, story_id, event)
+    with _recent_lock:
+        _recent.pop(key, None)
+
+
 def dedup_size() -> int:
     """当前去重表条目数（测试 / 排障用）· Number of live dedup entries."""
     with _recent_lock:
@@ -455,6 +466,7 @@ __all__ = [
     "phase_advanced_form",
     "phase_rejected_form",
     "reset_dedup",
+    "release",
     "resolved_form",
     "restored_form",
 ]

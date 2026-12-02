@@ -279,6 +279,7 @@ class ApprovalEngine:
                         flush=True,
                     )
                     self._mark_timeout(approval_id)
+                    self._set_event(approval_id)
                     return self.get(approval_id) or req
             except Exception as exc:
                 print(
@@ -286,6 +287,7 @@ class ApprovalEngine:
                     flush=True,
                 )
                 self._mark_timeout(approval_id)
+                self._set_event(approval_id)
                 return self.get(approval_id) or req
 
         if timeout and timeout > 0:
@@ -303,6 +305,8 @@ class ApprovalEngine:
         current = self.get(approval_id)
         if current is not None and current.is_pending():
             self._mark_timeout(approval_id)
+        # 没有等待方（open_request 不阻塞），但 event 仍要清掉，避免长期占内存
+        self._set_event(approval_id)
 
     async def request(
         self,
