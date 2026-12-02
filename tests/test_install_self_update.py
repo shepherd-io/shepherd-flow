@@ -245,7 +245,7 @@ def test_self_update_already_latest_changes_nothing(tmp_path):
 
 
 def test_self_update_skips_dirty_tree_and_keeps_the_changes(tmp_path):
-    """工作区脏 ⇒ 跳过并报处数，rc=11；**不 stash、不 reset** —— 改动原样还在。"""
+    """已跟踪文件有改动 ⇒ 跳过并报处数，rc=11；**不 stash、不 reset** —— 改动原样还在。"""
     up = _upstream(tmp_path)
     inst = _checkout(up, tmp_path / "inst")
     old = _git(inst, "rev-parse", "HEAD")
@@ -259,11 +259,33 @@ def test_self_update_skips_dirty_tree_and_keeps_the_changes(tmp_path):
     out = _out(proc)
 
     assert proc.returncode == 11, out
-    assert "⚠️ 框架 未更新：工作区有 2 处未提交改动" in out, out
+    assert "⚠️ 框架 未更新：工作区有 1 处已跟踪文件改动" in out, out
+    assert "另有 1 个未跟踪文件" in out, out
     assert "不 stash、不 reset" in out, out
     assert _git(inst, "rev-parse", "HEAD") == old
     assert (inst / "README.md").read_text(encoding="utf-8") == "local edit\n"
     assert (inst / "extra.txt").read_text(encoding="utf-8") == "untracked\n"
+
+
+def test_self_update_allows_untracked_files_and_fast_forwards(tmp_path):
+    """只有未跟踪文件 ⇒ 不阻塞快进；文件原样保留，HEAD 到上游。"""
+    up = _upstream(tmp_path)
+    inst = _checkout(up, tmp_path / "inst")
+    old = _git(inst, "rev-parse", "HEAD")
+    (up / "README.md").write_text("framework v2\n", encoding="utf-8")
+    new = _commit_all(up, "v2")
+    (inst / "notes.txt").write_text("my notes\n", encoding="utf-8")
+    (inst / "backup.sh.bak").write_text("local backup\n", encoding="utf-8")
+
+    proc, _ = _run(tmp_path, SELF_UPDATE_SH, "--dir", str(inst))
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert f"🔄 框架 {_short(old)} → {_short(new)}（已快进）" in out, out
+    assert "2 个未跟踪文件" in out, out
+    assert _git(inst, "rev-parse", "HEAD") == new
+    assert (inst / "notes.txt").read_text(encoding="utf-8") == "my notes\n"
+    assert (inst / "backup.sh.bak").read_text(encoding="utf-8") == "local backup\n"
 
 
 def test_self_update_skips_non_git_directory(tmp_path):
@@ -460,10 +482,33 @@ def test_dirty_framework_is_skipped_and_install_continues(tmp_path):
     out = _out(proc)
 
     assert proc.returncode == 0, f"跳过不是失败:\n{out}"
-    assert "⚠️ 框架 未更新：工作区有 1 处未提交改动" in out, out
+    assert "⚠️ 框架 未更新：工作区有 1 处已跟踪文件改动" in out, out
     assert "▶ 1/9 prerequisites" in out, f"跳过后安装该继续:\n{out}"
     assert _git(inst, "rev-parse", "HEAD") == old
     assert (inst / "README.md").read_text(encoding="utf-8") == "local edit\n", "不许 stash/reset"
+
+
+def test_latest_with_dirty_framework_warns_before_continuing(tmp_path):
+    """选了 latest 但已跟踪文件脏 ⇒ 明确告警「继续用当前旧代码」，不静默。"""
+    home = tmp_path / "home"
+    up = _upstream(tmp_path)
+    inst = _checkout(up, home / ".shepherd" / "shepherd-flow")
+    (up / "README.md").write_text("framework v2\n", encoding="utf-8")
+    _commit_all(up, "v2")
+    (inst / "README.md").write_text("local edit\n", encoding="utf-8")
+    elsewhere = _truncated_installer(tmp_path)
+    shutil.copy2(SELF_UPDATE_SH, elsewhere.parent / "self_update.sh")
+    answers = _answers(tmp_path, "1")
+
+    proc, _ = _run(tmp_path, elsewhere, "--dir", str(inst),
+                   "--admin", "--model", "test-model", answers=answers, home=home)
+    out = _out(proc)
+
+    assert proc.returncode == 0, out
+    assert "⚠️ 框架 未更新：工作区有 1 处已跟踪文件改动" in out, out
+    assert "已选择「全部更新到最新」，但框架未更新" in out, out
+    assert "本次继续用**当前检出**的代码" in out, out
+    assert (inst / "README.md").read_text(encoding="utf-8") == "local edit\n"
 
 
 # ══════════════════════════════════════════════════════════════════════

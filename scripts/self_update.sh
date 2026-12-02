@@ -11,8 +11,9 @@
 #
 # 三条守卫（缺一不可；任何一条不满足 ⇒ **跳过**，不猜、不强行）
 #   1) 是 git 检出 —— 不是（tarball / 手工拷贝）⇒ `skip`
-#   2) 工作区干净 —— `git status --porcelain` 非空 ⇒ `skip` 并报「有 N 处未提交改动」；
-#      **不 stash、不 reset、不 clean**（用户的改动一律不动）
+#   2) 已跟踪文件干净 —— `git status --porcelain --untracked-files=no` 非空 ⇒
+#      跳过并报「有 N 处已跟踪文件改动」；未跟踪文件**不阻塞**快进（原样保留），
+#      若快进会覆盖它们，git 自己会拒绝并原样报错。**不 stash、不 reset、不 clean**
 #   3) 只做快进 —— `git merge --ff-only`（先 `git fetch --prune`）；分叉（本地有自己的
 #      提交）⇒ `diverged` 并给一条可复制的命令，**不 rebase、不重置**
 #
@@ -27,7 +28,7 @@
 #   🔄 框架 edffe37 → 4a1b2c3（已快进）
 #   ✅ 框架 已是最新（edffe37），未改动
 #   ⏭ 框架 保持 edffe37（未更新）
-#   ⚠️ 框架 未更新：工作区有 3 处未提交改动
+#   ⚠️ 框架 未更新：工作区有 3 处已跟踪文件改动
 #   ⛔ 框架 未更新：本地与上游已分叉（本地 2 个提交），不自动合并
 #
 # 这一层是**框架专用**的：扩展（web / game）的更新走 `shepherd.deploy.extensions`
@@ -96,14 +97,24 @@ if [ "$MODE" = keep ]; then
   exit 11
 fi
 
-# ── 守卫 2：工作区干净吗（有改动就跳过，绝不 stash / reset）──
-DIRTY="$(git -C "$DIR" status --porcelain 2>/dev/null)"
-if [ -n "$DIRTY" ]; then
-  CHANGES="$(printf '%s\n' "$DIRTY" | wc -l | tr -d ' ')"
-  printf '⚠️ 框架 未更新：工作区有 %s 处未提交改动\n' "$CHANGES"
+# ── 守卫 2：已跟踪文件有改动就跳过（未跟踪文件不阻塞快进）──
+# 为什么只拦「已跟踪」：`git merge --ff-only` 不会碰未跟踪文件；只有当它确实会覆盖
+# 某个未跟踪文件时 git 才会拒绝（我们原样转述）。把未跟踪文件也算「脏」会让正常的
+# 安装（笔记 / 备份 / 本地脚本）永远无法更新 —— 这正是「选了 latest 却不动」的根因。
+DIRTY_TRACKED="$(git -C "$DIR" status --porcelain --untracked-files=no 2>/dev/null)"
+UNTRACKED_COUNT="$(git -C "$DIR" ls-files --others --exclude-standard 2>/dev/null | wc -l | tr -d ' ')"
+if [ -n "$DIRTY_TRACKED" ]; then
+  CHANGES="$(printf '%s\n' "$DIRTY_TRACKED" | wc -l | tr -d ' ')"
+  printf '⚠️ 框架 未更新：工作区有 %s 处已跟踪文件改动\n' "$CHANGES"
+  if [ "${UNTRACKED_COUNT:-0}" -gt 0 ]; then
+    printf '   （另有 %s 个未跟踪文件；它们不阻塞快进，会原样保留）\n' "$UNTRACKED_COUNT"
+  fi
   printf '   本脚本不 stash、不 reset（你的改动一个字不动）。先处理再看：\n'
   printf '     git -C %s status --porcelain\n' "$DIR"
   exit 11
+fi
+if [ "${UNTRACKED_COUNT:-0}" -gt 0 ]; then
+  printf '   ℹ️ 框架 检出有 %s 个未跟踪文件（不阻塞快进，原样保留）\n' "$UNTRACKED_COUNT"
 fi
 
 # ── dry-run：只做到「守卫 + 计划」，不 fetch、不合并（dry-run 的承诺是不落盘）──
@@ -200,6 +211,6 @@ exit 12
 #   🔄 框架 edffe37 → 4a1b2c3（已快进）
 #   ✅ 框架 已是最新（edffe37），未改动
 #   ⏭ 框架 保持 edffe37（未更新）
-#   ⚠️ 框架 未更新：工作区有 3 处未提交改动
+#   ⚠️ 框架 未更新：工作区有 3 处已跟踪文件改动
 #   ⛔ 框架 未更新：本地与上游已分叉（本地 2 个提交），不自动合并
 # <<< HELP

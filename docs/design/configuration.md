@@ -523,7 +523,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 **三条守卫**（每个 unit 一律，缺一不可）：
 
 1. **是 git 检出** —— 不是（tarball / 手工拷贝）⇒ 跳过该 unit，明说原因，不失败；
-2. **工作区干净** —— `git status --porcelain` 非空 ⇒ 跳过并报「有 N 处未提交改动」；**不 stash、不 reset、不 clean**；
+2. **已跟踪文件干净** —— `git status --porcelain --untracked-files=no` 非空 ⇒ 跳过并报「有 N 处已跟踪文件改动」；**未跟踪文件不阻塞快进**（原样保留；若快进会覆盖它们，git 自己会拒绝并原样报错）；**不 stash、不 reset、不 clean**；
 3. **只做快进** —— `git merge --ff-only`（先 `git fetch --prune`）；分叉（本地有自己的提交）⇒ 拒绝并给一条可复制的 `git pull --rebase`，**不 rebase、不猜**。
 
 **框架自更新必须用独立脚本**（`scripts/self_update.sh`，纯 bash，不依赖 venv / python）：
@@ -543,7 +543,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 🔄 0.1.0 (a1b2c3d) → 0.2.0 (e4f5g6h)      ← 扩展沿用这一行
 ```
 
-**更新失败不影响安装**：除「已更新」外的任何结果都只打一行提示，安装继续用当前代码完成（安装器退出码不变）。
+**更新失败不影响安装**：除「已更新」外的任何结果都只打一行提示，安装继续用当前代码完成（安装器退出码不变）。但**选了 `latest` 却没更新**时，必须额外打一行「本次继续用当前检出代码；旧代码可能不认识新产物」，避免把「更新被跳过」误读成「已经是最新」——这一步是用户排查解压 / 版本校验失败的入口。
 
 **边界**（明确不做）：不做 tag / 稳定版 / 指定标签（以后再说，届时只加一个选项）；不改 `extensions` 的冲突语义（**换源**仍需人工 `--force`）；不碰牧笛自己的引导件；不改 `stage_repository` 对**新建**检出的 `--commit` 锁定逻辑（只改「既有检出」分支）。
 

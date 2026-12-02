@@ -4195,7 +4195,21 @@ framework_update_apply() {
           ;;
       esac
       ;;
-    10|11|12) : ;;   # 已是最新 / 跳过（keep · 脏 · 非 git）/ 分叉 —— self_update.sh 已说清
+    10) : ;;   # 已是最新
+    11)
+      # keep / dry-run 不该出现「选了 latest 却没更新」的告警；其余原因（脏 / 非 git / 空检出）
+      # 都必须让人看见：继续用旧代码安装，旧代码可能不认识新产物。
+      if [ "${DRY_RUN:-0}" -eq 0 ] && [ "${UPDATE_MODE:-keep}" = latest ]; then
+        printf '   ⛔ 已选择「全部更新到最新」，但框架未更新（原因见上）⇒ 本次继续用**当前检出**的代码。\n'
+        printf '      旧代码可能不认识新产物，后续会以「解压 / 版本校验失败」告终；先按上面的命令处理再重跑。\n'
+      fi
+      ;;
+    12)
+      if [ "${DRY_RUN:-0}" -eq 0 ]; then
+        printf '   ⛔ 已选择「全部更新到最新」，但本地与上游分叉 ⇒ 本次继续用**当前检出**的代码。\n'
+        printf '      按上面的 pull --rebase（或自行合并）后再重跑，才能用上新代码。\n'
+      fi
+      ;;
     *)
       printf '   ⚠️  框架更新没跑成（exit %s）⇒ 用当前代码继续安装（不影响安装结果）\n' "$rc"
       ;;
@@ -4909,13 +4923,22 @@ resolve_repo_url() {
 }
 
 stage_repository() {
+  local _head="" _br="" _up=""
   if [ "$DRY_RUN" -eq 1 ]; then dry_skip "取代码到 $INSTALL_DIR（已存在则复用，不重新 clone）"; return 0; fi
   if [ -e "$INSTALL_DIR" ]; then
     if [ ! -d "$INSTALL_DIR/.git" ]; then
       printf '⛔ %s 已存在且不是 git 检出 —— 拒绝覆盖（换个 --dir，或自行处理该目录）\n' "$INSTALL_DIR" >&2
       return 1
     fi
-    printf '   ℹ️  复用既有检出（不重新 clone、不动任何本地改动）: %s\n' "$INSTALL_DIR"
+    _head="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+    _br="$(git -C "$INSTALL_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    if [ -n "$_br" ] && [ "$_br" != "HEAD" ]; then
+      _up="$(git -C "$INSTALL_DIR" rev-parse --short "origin/$_br" 2>/dev/null || true)"
+    fi
+    printf '   ℹ️  复用既有检出（不重新 clone、不动任何本地改动）: %s @ %s\n' "$INSTALL_DIR" "${_head:-?}"
+    if [ -n "$_up" ] && [ -n "$_head" ] && [ "$_head" != "$_up" ]; then
+      printf '   ⚠️  检出仍是 %s，已知 origin/%s 是 %s（本次未快进）\n' "$_head" "$_br" "$_up"
+    fi
     if [ -n "$COMMIT" ]; then
       if ! git -C "$INSTALL_DIR" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
         run "取回目标提交（网络类，最多重试 3 次）" retry 3 git -C "$INSTALL_DIR" fetch --quiet origin || true
