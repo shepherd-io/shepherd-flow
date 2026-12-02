@@ -272,12 +272,13 @@ def test_local_zst_is_ignored_when_zstd_unavailable(tmp_path):
     shutil.copy(bundle, dist / bundle.name)
     shutil.copy(str(bundle) + ".sha256", dist / (bundle.name + ".sha256"))
 
-    # 最小 PATH：有 tar/gzip，但**没有 zstd**；再让 tar --help 不声明 zstd
+    # 最小 PATH：有 tar/gzip，但**没有 zstd**；tar --help 故意声明 --zstd，
+    # 模拟「tar 声称支持、实际要 exec 外部 zstd」的机器
     shim = tmp_path / "shim"
     shim.mkdir()
     real_tar = shutil.which("tar")
     (shim / "tar").write_text(
-        f'#!/bin/sh\nif [ "$1" = "--help" ]; then echo "usage: tar"; exit 0; fi\nexec "{real_tar}" "$@"\n'
+        f'#!/bin/sh\nif [ "$1" = "--help" ]; then echo "usage: tar --zstd"; exit 0; fi\nexec "{real_tar}" "$@"\n'
     )
     (shim / "tar").chmod(0o755)
     for name in ("ls", "head", "awk", "sed", "grep", "cat", "sha256sum", "gzip",

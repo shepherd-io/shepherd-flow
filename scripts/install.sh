@@ -2926,8 +2926,10 @@ bundle_verify_digest() {
 # 两者都没有是**环境问题**，不是产物问题 —— 绝不能报「包坏了」。
 bundle_has_zstd() { command -v zstd >/dev/null 2>&1; }
 bundle_tar_supports_zstd() { tar --help 2>/dev/null | grep -q -- '--zstd'; }
-#: 本机是否有 zstd 解压能力（决定默认选哪种产物）
-bundle_prefers_zst() { bundle_has_zstd || bundle_tar_supports_zstd; }
+#: 本机是否有 zstd 解压能力（决定默认选哪种产物）。
+#: 只认**真的 zstd 命令**：`tar --help` 里出现 `--zstd` 不代表这台机器能跑
+#: （GNU tar 的 --zstd 仍要 exec 外部 zstd；只凭 help 选 zst 会以「解压工具不可用」收尾）。
+bundle_prefers_zst() { bundle_has_zstd; }
 #: gzip 兜底能力：gzip 命令，或 tar 自带 gzip 支持（GNU / BusyBox 都有）
 bundle_has_gzip() { command -v gzip >/dev/null 2>&1 || tar --help 2>/dev/null | grep -q -- 'gzip'; }
 #: 按**文件格式**判断能否解（显式 --bundle 时不能拿本机首选格式猜）
