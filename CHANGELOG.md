@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Tool-progress display now defaults to `cot`** — `gateway.feishu.tool_display.mode`
+  default switched from `txt` to `cot` after the native CoT card ran clean on a live
+  profile (2026-12-03). `txt` remains available and is still the **fallback** for
+  invalid values (fail-safe), so a bad config degrades to the old visible behaviour
+  with one WARN instead of failing the turn. Rollback = set the key back to `txt`;
+  no code revert needed.
+
 ### Added
 
 - Open-source repository infrastructure: LICENSE (MIT), CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, GitHub issue/PR templates, CI workflows (tests / locales check / lint).

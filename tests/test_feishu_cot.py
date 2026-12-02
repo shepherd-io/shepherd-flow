@@ -160,11 +160,11 @@ def reporter(adapter, *, chat_id: str = "oc_dm", agent: str = "") -> FeishuStatu
 
 class TestModeToggle:
 
-    def test_default_is_txt_and_declared_in_default_config(self, home):
-        """默认值写在 ``DEFAULT_CONFIG``（单一真源），默认 = ``txt``（保回归）."""
-        assert config_loader.DEFAULT_CONFIG["gateway"]["feishu"]["tool_display"]["mode"] == "txt"
-        assert fc.mode() == "txt"
-        assert fc.is_cot_mode() is False
+    def test_default_is_cot_and_declared_in_default_config(self, home):
+        """默认值写在 ``DEFAULT_CONFIG``（单一真源），2026-12-03 起默认 = ``cot``."""
+        assert config_loader.DEFAULT_CONFIG["gateway"]["feishu"]["tool_display"]["mode"] == "cot"
+        assert fc.mode() == "cot"
+        assert fc.is_cot_mode() is True
 
     def test_reads_config_layers_without_cache(self, home):
         """改配置 ⇒ 立刻查得到（不缓存）；Profile 层可覆盖实例层（灰度）."""
@@ -175,7 +175,7 @@ class TestModeToggle:
 
         set_mode(home, "cot", agent="profile-a")
         assert fc.mode("profile-a") == "cot"
-        assert fc.mode("profile-b") == "txt", "别的本体不受影响（灰度口径）"
+        assert fc.mode("profile-b") == "txt", "别的本体不受影响（实例层 txt 仍生效）"
 
     def test_invalid_value_falls_back_to_txt_with_log(self, home, capsys):
         """非法取值 ⇒ 按 ``txt``（不改现有可见行为）+ 一行可发现的提示."""
@@ -194,6 +194,11 @@ class TestModeToggle:
 
 class TestTxtModeZeroRegression:
     """``txt`` 走**原路**：私聊文本工具组、群聊门禁、审批 force 行、无 CoT 请求."""
+
+    @pytest.fixture(autouse=True)
+    def _pin_txt(self, home):
+        """本类验证的是 ``txt`` 路径本身 —— 显式钉住，不依赖默认值（默认已切 ``cot``）."""
+        set_mode(home, "txt")
 
     def test_private_chat_uses_text_tool_group_and_no_cot(self, home):
         adapter = FakeCotAdapter()

@@ -833,14 +833,15 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 ### 7.7 工具输出的显示模式：`gateway.feishu.tool_display.mode`
 
 **一条配置项、两种取值**（`txt` / `cot`）。默认值只写在
-`src/shepherd/config_loader.py` 的 `DEFAULT_CONFIG` —— **代码合入时默认 `txt`**
-（保回归；真机 smoke 全绿后才**单独一次提交**改成 `cot`）。
+`src/shepherd/config_loader.py` 的 `DEFAULT_CONFIG` —— **2026-12-03 起默认 `cot`**
+（牧羊人真机实跑无异常后，按原计划单独一次提交完成切换；切换前默认是 `txt`）。
+取值非法时回落 `txt` 并打一行 WARN —— **默认档 `cot` / 故障档 `txt`**。
 
 ```yaml
 gateway:
   feishu:
     tool_display:
-      mode: txt          # txt（默认）| cot
+      mode: cot          # cot（默认）| txt
 ```
 
 - **`txt`** —— 私聊把工具行攒进一条可编辑的「工具组」消息；群聊受

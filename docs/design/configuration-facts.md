@@ -51,7 +51,7 @@
 | `flow.summary_mode.enabled` | bool | true | src/shepherd/flow/summary_mode.py:166 | live | agent | flow/summary_mode.py:121 经 load_feature_flag 每次读 |
 | `flow.summary_mode.narrow_tools` | bool | true | src/shepherd/flow/summary_mode.py:174 | live | agent | flow/summary_mode.py:127 经 load_feature_flag 每次读 |
 | `flow.summary_mode.turn_timeout_seconds` | int | 300 | src/shepherd/flow/summary_mode.py:188 | live | agent | flow/summary_mode.py:133 经 load_config_value 每次读 |
-| `gateway.feishu.tool_display.mode` | str | txt | src/shepherd/gateway/feishu_cot.py:159 | live | agent | gateway/feishu_cot.py:159 经 load_config_value 每次读 |
+| `gateway.feishu.tool_display.mode` | str | cot | src/shepherd/gateway/feishu_cot.py:159 | live | agent | gateway/feishu_cot.py:159 经 load_config_value 每次读 |
 | `gateway.issue_url_template` | str | "" | src/shepherd/gateway/issue_display.py:56 | live | agent | gateway/issue_display.py:56 经 load_config_value 每次读 |
 | `gateway.non_self_card.enabled` | bool | true | src/shepherd/gateway/non_self_card.py:136 | live | agent | gateway/non_self_card.py:136 经 load_feature_flag 每次读 |
 | `gateway.non_self_card.queue_max_wait_seconds` | int | 900 | src/shepherd/gateway/non_self_card.py:183 | live | agent | gateway/non_self_card.py:183 经 load_config_value 每次读 |

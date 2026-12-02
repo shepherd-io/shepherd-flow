@@ -390,13 +390,13 @@ DEFAULT_CONFIG: dict = {
         #               群大厅**不受** show_tool_progress 限制（既定语义）。
         # 两种模式下**心跳**都沿用 ``show_tool_progress`` 门禁（cot 不放开它）。
         # 回滚 = 把本项改回 ``txt``（不需要回退代码）。
-        # ⚠️ 默认值先保持 ``txt``（保回归）；真机 smoke 全绿后才单独一次提交改为
-        #    ``cot`` —— 默认切换**不许**和功能实现混在一起。
+        # 2026-12-03：真机 smoke 全绿（牧羊人 cot 模式实跑无异常），按原计划**单独
+        #    一次提交**把默认从 ``txt`` 切到 ``cot`` —— 默认切换不与功能实现混在一起。
         # 消费方：``gateway/feishu_cot.py::mode()``（现读，不缓存）／
         #         ``gateway/status.py``（FeishuStatusReporter 按模式分流）
         "feishu": {
             "tool_display": {
-                "mode": "txt",
+                "mode": "cot",
             },
         },
         # ── 跨会话风暴熔断 · Cross-conversation storm fuse ──
