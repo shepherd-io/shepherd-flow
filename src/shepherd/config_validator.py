@@ -95,7 +95,32 @@ def validate_config(
     # 安全警告
     errors.extend(_check_security_warnings(config))
 
+    # L4 环境变量覆盖（未命中 / 类型不符 / 别名碰撞）· Env overrides (D2)
+    errors.extend(_check_env_overrides(environ))
+
     return errors
+
+
+def _check_env_overrides(
+    environ: Mapping[str, str] | None = None,
+) -> list[ValidationError]:
+    """``SHEPHERD_OVERRIDE_*`` 覆盖的诊断（设计评审 D2）· Env-override findings.
+
+    severity 一律 ``error``：``SHEPHERD_OVERRIDE_`` 前缀是**显式意图声明**，
+    静默丢弃是最坏的失败模式。loader 在应用时会抛 ``EnvOverrideError``（启动失败）；
+    本函数让 ``profile validate`` 在不启动网关的前提下也能看见同样的问题。
+    """
+    from .config_loader import env_override_issues
+
+    return [
+        ValidationError(
+            path=issue.variable,
+            code=issue.code,
+            message=issue.message,
+            severity=issue.severity,
+        )
+        for issue in env_override_issues(environ)
+    ]
 
 
 def known_providers(config: dict) -> set[str]:

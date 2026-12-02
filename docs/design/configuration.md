@@ -34,6 +34,146 @@
 
 **为什么删掉「实例默认文件」这一层**：早期设计里有一份实例级 `defaults.yaml`，后来把它**收敛进代码**（L0）。原因是它与代码默认值构成双份真相——两者都"算默认"，改一处忘一处就会漂移，而漂移的后果是**不同机器的行为不一致**。现在默认值只有一个来源：代码。
 
+### 2.1 配置键的事实模型
+
+五层合并解决「值是多少」，但不回答另外四个问题：
+
+- 这个键**现在生效**的值是多少？
+- 它**来自哪一层**（L0 代码默认 / L1 defaults.yaml / L2 shared.yaml / L3 profile.yaml / L4 环境变量）？
+- 改了它，**哪个进程、什么时候**生效？
+- 这个键**到底有没有消费者**，改了是不是白改？
+
+没有这四个答案，改配置只能靠「读代码 + 猜 + 重启试试」。所以配置面需要一张**事实模型**，而不是再加几个命令。
+
+**五列，各有唯一来源**：
+
+| 列 | 来源 | 为什么是这里 |
+|---|---|---|
+| 类型 / 默认值 | `DEFAULT_CONFIG` | 已有唯一真源；schema **不存值**，只存元数据 |
+| 消费者 | **扫描得出**（AST 找字面量 + 三个读入口） | 人工登记行号必然漂移；漂移的事实表比没有更危险 |
+| 生效时机 | `CONFIG_SCHEMA` 声明 | 无法从代码推导，必须人工声明（见 §2.2） |
+| 可写角色 | `CONFIG_SCHEMA` 声明 | 同上；写成三档而不是在 `set` 里堆 if-else |
+| 备注 / 弃用 | `CONFIG_SCHEMA` 声明 | 别名与弃用必须有落点，否则只能写在提交信息里 |
+
+**`CONFIG_SCHEMA`**（`src/shepherd/config_schema.py`）每个叶子键一条 `KeySpec`：
+
+- `type` / `optional` / `enum` / `min` / `max` —— 类型与取值约束
+- `reload` / `processes` —— 生效语义（§2.2 四态）
+- `writable_by` —— `agent` / `human` / `none`（§2.4 权限边界）
+- `deprecated` / `alias_of` —— 弃用与别名（旧名读兼容，`validate` 告警）
+
+三条纪律：
+
+1. **默认值只有一份**（`DEFAULT_CONFIG`）。schema 不存 `default`，也不允许出现「兼容常量」——第二个默认值就是下一次漂移的种子。
+2. **`consumers` 不进 schema**。它由 `scripts/gen-config-table.py` 扫描生成，写进 `docs/design/configuration-facts.md`；CI 跑一次 `git diff --exit-code`，表与代码不同步就红。
+3. **读入口只有两个**：`load_config_value()`（任意值）与 `load_feature_flag()`（布尔）。二者**对未在 `DEFAULT_CONFIG` 声明的路径直接 `raise`** —— 拼错的键名不会被默默当成某个默认值，实际生效的也就不会是「另一个数」。裸写 `config.get("a", {}).get("b")` 视为违规：它同时是「L4 覆盖静默失效」「死键」「改了要重启却没人知道」的共同来源。
+
+**死键与未知键**：`UNKNOWN_KEY`（配置里有、schema 没有）与 `DEAD_CONFIG`（schema 有、代码没读）默认 `warning`，`--strict` 升为 `error`。**但 `set` 遇到未知键永远是 `error`** —— 写入未知键就是亲手制造死配置。豁免命名空间集中成一个常量（`profile.*` / `providers.*` / `deployment.<platform>.*` / `custom.*` / `x-*`），不散在各处 if-else。
+
+### 2.2 改动生效语义
+
+「改配置要不要重启」不能用一句「请重启」搪塞 —— 同一个 profile 至少有三个进程（网关、Web、执行体），同一个键在不同进程里可能是不同时机读的。缺失这张矩阵的后果是：`set` 打印的重启提示**永远不准**，而人只能靠试。
+
+**四态**（三态不够，必须能表达「改了没用」）：
+
+| 态 | 含义 | 判据 |
+|---|---|---|
+| `startup` | 进程启动读一次，必须重启 | 模块导入期读进变量 |
+| `live` | 每次调用现读 | 经 `load_config_value` / `load_feature_flag`（loader 无缓存 ⇒ 写文件即生效） |
+| `process` | 只对某个进程生效 | `processes: [gateway]` 之类的显式声明 |
+| `never` | 死键，改了不生效 | `DEAD_CONFIG` 基线成员 |
+
+`live` **由读取形态保证**，不靠人手声明：走两个读入口的键天然是 `live`。因此结论是「新增读取一律走入口」——它同时买到 schema 登记、类型校验与正确的生效语义。
+
+**进程矩阵**（事实表的第二张，由 schema 生成）：
+
+| 键 | gateway | web | body |
+|---|---|---|---|
+| `model.context_length` | startup | startup | startup |
+| `context.compression.*` | startup | startup | startup |
+| `gateway.feishu.tool_display.mode` | live | — | — |
+| `flow.avatar.*` | live | — | live |
+
+**`restart` 与就绪判定**：单元名由 `deploy/service_unit.py` 的单真源派生，不在 CLI 里另拼。三条硬规则：
+
+1. **默认拒绝自重启** —— `SHEPHERD_PROFILE` 指向自己时，`--allow-self` 之外一律拒绝；`--allow-self` 另需 TTY（人类在终端）。理由：重启自己会把「正在回答的这条消息」掐断，而调用方拿不到任何结论。
+2. **就绪不是 `active`** —— `systemctl is-active` 只说明进程活着。就绪判据是「单元 active **且** 该 profile 的就绪文件时间戳晚于重启时刻」，超时打印日志尾部。
+3. **一号多 profile 时拒绝盲重启** —— 单元若服务多个身份，必须显式指定单元名。
+
+**不做 SIGHUP 热重载**：多进程 × 多层，收益低、面太大；`live` 已经覆盖真正需要热改的那批键。
+
+### 2.3 模型窗口与上下文预算
+
+**窗口不是「默认值」，是「模型属性」。** 把某个模型族的窗口写成全局默认，等于用一只智能体的窗口套所有智能体 —— 换模型就错，而且错得没有声音。所以：
+
+- `model.context_length` 默认 **`None`**（未声明 = 交给解析器）；
+- 解析顺序：**显式声明 → `model_catalog.context_window` → 内置族表（最长键匹配）→ `256_000` + 一次性告警**；
+- 最小窗口 `64_000`（低于 ⇒ error）；声明值高于已知窗口 ⇒ `CONTEXT_EXCEEDS_WINDOW` error（请求必被拒或静默截断，晚失败比早失败贵）；
+- 未知模型不报错，`--verbose` 才提示；`context_length_verified: true` 允许压掉告警，但必须留痕（`get` 显示「人工声明」）。
+
+`model_catalog.ModelEntry` 因此带三个字段：`context_window` / `source` / `verified_at`。数据维护沿用既有惯例：条目上方写**出处与核验日期**，加载期只校结构、不做硬校验（硬报错会卡住「来补名单的人」，名单只会更补不全）。
+
+**压缩的四个键**统一在 `context.compression.*`：
+
+| 键 | 默认 | 语义 |
+|---|---|---|
+| `enabled` | `true` | 关闭 = 完全不压缩（上下文溢出风险由部署侧承担） |
+| `threshold` | `0.50` | 声明阈值；**有效阈值**见下 |
+| `target_ratio` | `0.20` | 压缩后保留的近期尾部比例 |
+| `protect_last_n` | `20` | 至少保留的近期消息条数 |
+
+**有效阈值 ≠ 声明阈值**（这一条必须显式建模，否则又是一个双份真相）：
+
+- 窗口 `< 512_000` 时，有效阈值取 `max(threshold, 0.75)` —— **只能上调**。半窗空闲就压缩是纯浪费：一次压缩 = 一次摘要调用 + 缓存前缀失效。
+- 触发点 = `(context_length − max_tokens) × 有效阈值`：输出预算是从同一个窗口里扣的，不先扣就会在「声明了大输出预算」的实例上算早。
+- 下限 `64_000`；下限绑定时封顶 `85%`，否则小窗口的触发点会等于整个窗口，永远压不了。
+
+**三个数都要能查**：`threshold`（声明）/ `effective_threshold`（生效）/ `threshold_tokens`（绝对触发点）。只显示 `0.5` 而实际 0.75，就是在制造下一个「看起来对、其实不对」的配置。
+
+示例（`max_tokens = 4096`）：
+
+| 窗口 | 有效阈值 | 触发点 |
+|---|---|---|
+| 1,000,000 | 0.50 | 497,952 |
+| 524,288 | 0.50 | 260,096 |
+| 256,000 | 0.75 | 188,928 |
+| 131,072 | 0.75 | 95,232 |
+| 65,536 | 0.75 | 52,224（下限绑定 + 85% 封顶） |
+
+### 2.4 权限边界：护栏不是鉴权
+
+`writable_by` 三档写在 schema 里，`set` 只做查表，不写 if-else 黑名单：
+
+- `agent` —— 普通调参（轮次、超时、压缩阈值、显示模式、刻印参数）；
+- `human` —— 能力与成本边界（模型、窗口、输出预算、工具面、安全档、部署）；
+- `none` —— 所有凭据（只许写 `*_env` **引用**）、单元路径、平台端点。
+
+**这条边界是护栏，不是鉴权。** 同一 OS 用户下，CLI 拦不住有意越权；它的价值是「误触被挡住、越权留痕」。真正的安全边界在单元的环境文件权限、审批引擎与工具执行层。把护栏写成安全模型，就是谎报安全。
+
+### 2.5 L4 环境变量覆盖的语法与失败语义
+
+L4 是**部署期的显式意图声明**（临时调试、容器编排），因此它对错名字**不宽容**：静默丢弃正是「配了看起来生效、实际没生效」那类事故的根因。
+
+**两种写法**：
+
+- 新写法：`__` 分隔路径段 —— `SHEPHERD_OVERRIDE_MODEL__CONTEXT_LENGTH` → `model.context_length`；
+- 旧写法：`path.replace(".", "_").upper()` 生成的**精确别名** —— `SHEPHERD_OVERRIDE_MODEL_CONTEXT_LENGTH` 仍可用。旧写法**不做 split**：正是「按 `_` 切分」把 `MODEL_CONTEXT_LENGTH` 切成 `model.context.length` 后静默丢弃。
+
+**失败语义**（一律 `error`，即启动失败）：
+
+- `ENV_OVERRIDE_UNMATCHED` —— 名字在 `CONFIG_SCHEMA` 里找不到对应路径；同时打印最近似的 3 个候选名。
+- `AMBIGUOUS_ENV_ALIAS` —— 两个路径映射到同一旧名（如 `a.b_c` 与 `a_b.c`）：这些键**只接受** `__` 写法。表层面的碰撞由 `validate` 无条件报出，不必等「恰好设了那个变量的人」才撞上。
+- `ENV_OVERRIDE_TYPE_INVALID` —— coerce 之后类型不符（`enabled=yes` 不许存成字符串 `"yes"`；list 键无法用环境变量表达）。
+- `ENV_OVERRIDE_PATH_INVALID` —— 父级不是对象 / 末段当前是 dict、list。**「末段不存在就新建」已删除**：它让拼错的变量名变成一条永远没人读的死键；唯一例外是 schema 标了 `optional` 的键（内置默认里本来没有）。
+
+空值（`FOO=`）视为**未设置**。取值域（`enum` / `min` / `max`）不在 L4 判定 —— 那是 `set` 与 `validate` 的职责；L4 只回答「名字与类型对不对」，避免把合法但偏门的存量取值误杀。
+
+**覆盖范围 = `CONFIG_SCHEMA` 声明的键**：豁免命名空间里没有登记的那些路径（`profile.*`、`deployment.<platform>.*`、`custom.*`、`x-*`）不参与 L4 —— 它们由 Profile / 平台自管，改它们请改文件，而不是把环境变量当成第二套配置面。内置 provider 条目已登记，因此 `SHEPHERD_OVERRIDE_PROVIDERS__DEEPSEEK__BASE_URL` 可用。
+
+**来源记录**：`load_profile_config_with_origin()` 返回 `(merged, origins)`，`origins[dotted] = [(layer, label, value), ...]`，**低层在前**（最后一组即生效来源，之前的都是被覆盖的）。`load_profile_config()` 是它的薄封装，签名与行为不变。`_apply_env_overrides()` 与 `_set_nested_scalar()` 是同一套判据的实现入口。
+
+**上线前置条件**：硬失败要求先全机排查存量 `SHEPHERD_OVERRIDE_*`（各 profile 的单元 `Environment=` / `EnvironmentFile` / `profile.env` / `shared.env`）—— 一条拼错的旧变量会让网关起不来。实现落地时本机排查结果为 0 处使用。
+
 ---
 
 ## 三、路径解析
@@ -663,13 +803,21 @@ gateway:
 | 可选组件缺失 ⇒ **WARN，不 FAIL** | 缺它不影响主通道 ⇒ 按 §7.5 的分级只能降级报告；升级为 FAIL 会把「可选」变成「必需」（§7.3 / §7.6） |
 | 新建 Profile **默认不启用**牧笛 | 开箱即「未连接」是噪音；接入必须显式声明 —— 默认安静与「可发现」两者同时成立（§7.3） |
 | 框架 CLI 补进 `~/.local/bin`（幂等 · 不接管用户文件 · PATH 只提示） | 补上「装了却找不到命令」与另两处全局入口（`flute` / `hermes`）的不对称；但便利设施**不接管用户文件**、**不改用户 shell rc**（§7.1） |
-| 身份 ≠ 落点 ⇒ 告警后继续（root 直接拒绝）+ `--allow-foreign-home` 放行 | 落点从 `$HOME` 推、单元进**用户管理器** ⇒ 以谁的身份跑就装到谁家：`sudo` 一跑会静默落到 `/root`（服务挂到 root 的用户管理器、登录侧看不到），事后表现为「装了却找不到服务」。默认语义不能变（`$HOME` 可重定向 = 隔离验证与容器部署的前提）⇒ 只「把错位显式说出来」并拦下**必然**错位的 root；CI / 容器用开关静默（§7.1 / §7.6） |
+| 身份 ≠ 落点 ⇒ 告警后继续（root 直接拒绝）+ `--allow-foreign-home` 放行 | 落点从 `$HOME` 推、单元进**用户管理器** ⇒ 以谁跑就装到谁家：`sudo` 一跑会静默落到 `/root`（服务挂到 root 的用户管理器、登录侧看不到），事后表现为「装了却找不到服务」。默认语义不能变（`$HOME` 可重定向 = 隔离验证与容器部署的前提）⇒ 只「把错位显式说出来」并拦下**必然**错位的 root；CI / 容器用开关静默（§7.1 / §7.6） |
+| 默认值只在代码里存一份，`CONFIG_SCHEMA` 不存值 | 第二份默认值 = 下一次漂移的种子；schema 只承载「无法从代码推导」的元数据（生效时机 / 可写角色 / 弃用）（§2.1） |
+| 消费者由扫描生成，不进 schema | 人工登记行号必然漂移，而漂移的事实表比没有更危险；生成物 + CI diff 才能长期成立（§2.1） |
+| 配置读取只走两个入口（`load_config_value` / `load_feature_flag`） | 入口对未声明路径 `raise` ⇒ 拼错的键名不会变成「另一个生效值」；`live` 语义由形态保证，不需要人手声明（§2.1 / §2.2） |
+| 生效语义四态，`never` 必须存在 | 三态里没有位置表达「改了没用」，而死键客观存在；表达不了就只能写进备注，备注不进测试（§2.2） |
+| 窗口是模型属性，`context_length` 默认 `None` | 把某个模型族的窗口当全局默认，换模型就错且无声；解析链 + 兜底告警比「看起来像真的」的默认值诚实（§2.3） |
+| 有效阈值与声明阈值分开建模（`<512K` 只上调到 0.75） | 半窗空闲就压缩 = 一次摘要调用 + 缓存前缀失效；只显示声明值会制造下一个双份真相（§2.3） |
+| `writable_by` 是护栏，不是鉴权 | 同 UID 下 CLI 拦不住有意越权；价值在「误触被挡、越权留痕」。真正的边界在单元权限 / 审批引擎 / 工具层（§2.4） |
 
 ---
 
 ## 九、代码位置
 
 - `src/shepherd/config_loader.py` — 五层合并、继承解析、环境变量覆盖
+- `src/shepherd/config_schema.py` — 键的元数据（类型 / 生效时机 / 可写角色 / 弃用别名），**不存默认值**（§2.1）
 - `src/shepherd/config_validator.py` — 校验规则与错误分级
 - `src/shepherd/profiles.py` — 命名预设
 - `src/shepherd/profile_cli/` — 预设管理与维护命令

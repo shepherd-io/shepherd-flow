@@ -1,0 +1,607 @@
+"""配置键的元数据表 · Per-key metadata for the configuration surface.
+
+设计：``docs/design/configuration.md`` §2.1（事实模型）/ §2.2（生效语义）/
+§2.4（权限边界）。本模块只承载**无法从代码推导**的元数据：
+
+- ``type`` / ``optional`` / ``enum`` / ``min`` / ``max`` —— 取值约束
+- ``reload`` / ``processes`` —— 生效语义（四态，见 :data:`RELOAD_STATES`）
+- ``writable_by`` —— 写权限护栏（三档，见 :data:`WRITABLE_BY`）
+- ``deprecated`` / ``alias_of`` —— 弃用与别名
+
+🔴 **不存默认值**（``KeySpec`` 没有 ``default`` 字段）：默认值只在
+``config_loader.DEFAULT_CONFIG``。第二份默认值就是下一次漂移的种子 ——
+``tests/test_config_schema.py`` 对此有断言。
+
+🔴 **不存消费者行号**：消费者由 ``scripts/gen-config-table.py`` 扫描生成
+（``docs/design/configuration-facts.md``），人工登记的行号必然漂移。
+本模块里的 ``note`` 只写**判据**（为什么是 live / 为什么是死键），不写易腐的行号清单。
+
+``reload`` 四态（``docs/design/configuration.md`` §2.2）:
+
+- ``startup`` —— 进程启动读一次，改了要重启（模块导入期读进变量 / 构造期传入）
+- ``live``    —— 每次调用现读（经 ``load_config_value`` / ``load_feature_flag``，
+  或消费方每次现读 loader —— loader 无缓存 ⇒ 写文件即生效）
+- ``process`` —— 只对某个进程生效（必须同时声明 ``processes``）
+- ``never``   —— 死键：改了不生效（改了也白改，必须能被表达出来）
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal
+
+# ── 枚举 · Enumerations ───────────────────────────────────────
+
+#: 生效语义四态 · The four reload states (``docs/design/configuration.md`` §2.2).
+ReloadState = Literal["startup", "live", "process", "never"]
+RELOAD_STATES: frozenset[str] = frozenset({"startup", "live", "process", "never"})
+
+#: 写权限三档 · The three write tiers (``docs/design/configuration.md`` §2.4).
+#: 🔴 这是**护栏**，不是鉴权：同 UID 下 CLI 拦不住有意越权，价值在「误触被挡、
+#: 越权留痕」。真正的边界在单元 ``EnvironmentFile`` 权限 / 审批引擎 / 工具执行层。
+WritableBy = Literal["agent", "human", "none"]
+WRITABLE_BY_TIERS: frozenset[str] = frozenset({"agent", "human", "none"})
+
+#: 合法类型名 · Canonical type names used by :attr:`KeySpec.type`.
+TYPE_NAMES: frozenset[str] = frozenset(
+    {"str", "int", "float", "bool", "list", "dict", "null"}
+)
+
+#: 豁免命名空间 · Exempt namespaces（§2.1「豁免命名空间集中成一个常量」）.
+#: 这些路径**不做** UNKNOWN_KEY 判定：由 Profile / 平台 / 部署者自管。
+#: ``deployment.<platform>.`` 的 ``<platform>`` 是**单个**路径段（``deployment.gateway_mode``
+#: 不在豁免内 —— 它有内置默认与校验规则）。
+EXEMPT_PREFIXES: tuple[str, ...] = (
+    "profile.",
+    "providers.",
+    "deployment.<platform>.",
+    "custom.",
+    "x-",
+)
+
+#: 环境变量覆盖前缀（L4）· Environment-override prefix.
+ENV_OVERRIDE_PREFIX = "SHEPHERD_OVERRIDE_"
+
+
+# ── 键规格 · Key spec ─────────────────────────────────────────
+
+@dataclass(frozen=True)
+class KeySpec:
+    """一个配置叶子键的元数据 · Metadata for one config leaf key.
+
+    🔴 没有 ``default``：默认值唯一真源是 ``DEFAULT_CONFIG``。
+    """
+
+    #: 合法类型（可多选：``("int", "null")`` = 可空整数）· Allowed type name(s).
+    type: str | tuple[str, ...] = "str"
+    #: 内置默认里**不存在**、但合法的键（缺省由消费方容错）· Absent from
+    #: ``DEFAULT_CONFIG`` by design; the consumer tolerates absence.
+    optional: bool = False
+    #: 取值闭集（非空 ⇒ 只允许这些值）· Closed value set, if any.
+    enum: tuple[Any, ...] | None = None
+    #: 数值下限 / 上限（含端点；仅数值类型有意义）· Inclusive numeric bounds.
+    min: float | int | None = None
+    max: float | int | None = None
+    #: 生效语义（四态）· Reload semantics.
+    reload: ReloadState = "startup"
+    #: ``reload == "process"`` 时必填：只对哪些进程生效 · Process scope.
+    processes: tuple[str, ...] | None = None
+    #: 写权限档（护栏，不是鉴权）· Write tier (guard rail, not authz).
+    writable_by: WritableBy = "agent"
+    #: 已弃用（读兼容，``validate`` 告警）· Deprecated key.
+    deprecated: bool = False
+    #: 新名的点分路径（``deprecated`` 时给出替换目标）· Replacement path.
+    alias_of: str | None = None
+    #: 判据备注：**为什么**是这个 ``reload``（不写易腐的行号清单）.
+    note: str = ""
+
+    @property
+    def types(self) -> tuple[str, ...]:
+        """类型名的有序元组（单值与多值统一形态）· Type names as a tuple."""
+        return (self.type,) if isinstance(self.type, str) else tuple(self.type)
+
+
+def _S(type_: str | tuple[str, ...], **kwargs: Any) -> KeySpec:
+    """构造 :class:`KeySpec` 的简写 · Terse constructor for the table below."""
+    return KeySpec(type=type_, **kwargs)
+
+
+# ── 类型判据 · Type matching ──────────────────────────────────
+
+def matches_type(value: Any, spec: KeySpec) -> bool:
+    """``value`` 是否符合 ``spec`` 的类型约束（**唯一实现**，loader 与测试共用）.
+
+    - ``bool`` 不算 ``int``（Python 里 ``True == 1``，配置面上不允许这种混淆）
+    - ``int`` 算 ``float``（``temperature: 1`` 是合法浮点）
+    - ``null`` 只匹配 ``None``
+    """
+    if value is None:
+        return "null" in spec.types
+    for name in spec.types:
+        if name == "bool" and isinstance(value, bool):
+            return True
+        if name == "int" and isinstance(value, int) and not isinstance(value, bool):
+            return True
+        if (
+            name == "float"
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+        ):
+            return True
+        if name == "str" and isinstance(value, str):
+            return True
+        if name == "list" and isinstance(value, list):
+            return True
+        if name == "dict" and isinstance(value, dict):
+            return True
+    return False
+
+
+# ── 豁免命名空间判据 · Exempt-namespace predicate ──────────────
+
+def is_exempt(path: str) -> bool:
+    """``path`` 是否落在豁免命名空间（§2.1）.
+
+    ``deployment.<platform>.`` 按**单段**匹配：``deployment.feishu.app_id_env`` 豁免，
+    ``deployment.gateway_mode`` 与 ``deployment.cron_enabled`` 不豁免。
+    """
+    dotted = (path or "").strip()
+    if not dotted:
+        return False
+    for prefix in EXEMPT_PREFIXES:
+        if prefix == "deployment.<platform>.":
+            parts = dotted.split(".")
+            if len(parts) >= 3 and parts[0] == "deployment" and parts[1]:
+                return True
+            continue
+        if dotted.startswith(prefix) and len(dotted) > len(prefix):
+            return True
+    return False
+
+
+# ── 可选项白名单 · Optional keys (absent from DEFAULT_CONFIG by design) ──
+#
+# 🔴 每一条都必须写明**消费方的容错位置**：为什么「没有这个键」也能正常工作。
+# 没有容错证据的键不能进白名单 —— 否则「可选」就成了「没人读」的遮羞布。
+
+OPTIONAL_KEY_WHITELIST: dict[str, str] = {
+    "model.api_key_env": (
+        "core/llm.py 缺省回退 SHEPHERD_API_KEY；config_validator._check_security_warnings "
+        "缺省仅告警（不阻断）"
+    ),
+    "model.base_url": (
+        "providers/provider_dialect.py::resolve_base_url 回退 providers 注册表"
+        "（providers.<id>.base_url）"
+    ),
+    "workspace.path": (
+        "paths.py::get_workspace_path 运行时解析（SHEPHERD_WORKSPACE 可覆盖）；"
+        "config_loader 模块头明示「workspace.path 不设内置默认」"
+    ),
+    "language": "process/ 执行体 resolve_body() 里语言缺省回退 \"zh\"（L264）",
+    "developer_mode": "security/roles.py:197 只认显式 True，缺省即「非开发者模式」",
+    "agent.handle_suffix": "identity.py:301 缺省回退空串（无后缀）",
+    "hooks.pre_tool_call": "core/hooks.py 缺省即无钩子（Registry 为空 ⇒ 直通）",
+    "hooks.post_tool_call": "core/hooks.py 缺省即无钩子（Registry 为空 ⇒ 直通）",
+    "model.compress_threshold": (
+        "deprecated：消费方（gateway/run_feishu.py:1190、plugins/platforms/web/runner.py:74）"
+        "自身有 0.50 兜底；新键为 context.compression.threshold"
+    ),
+}
+
+
+# ── 键元数据表 · The metadata table ───────────────────────────
+#
+# 覆盖范围：``DEFAULT_CONFIG`` 的**每一个叶子键**（含内置 provider 条目 ——
+# ``providers.*`` 是豁免命名空间，但内置条目仍登记，新增 provider 时须补一条，
+# 这是「被看见」的机会）。白名单里的 ``optional`` 键另行登记（内置默认里没有）。
+#
+# ``reload`` 的判据：
+#   live    —— 消费方经 load_config_value / load_feature_flag，或每次现读 loader
+#   startup —— 模块导入期 / 构造期读进变量
+#   never   —— 本仓 grep 零命中（死键；等 DEAD_CONFIG 基线复核）
+
+CONFIG_SCHEMA: dict[str, KeySpec] = {
+    # ── 提供商注册表 · Provider registry（豁免命名空间，内置条目登记）──
+    "providers.deepseek.type": _S(
+        "str", writable_by="human", note="providers.* 为动态命名空间（EXEMPT_PREFIXES）"
+    ),
+    "providers.deepseek.base_url": _S("str", writable_by="human", note="providers.* 动态命名空间"),
+    "providers.deepseek.api_key_env": _S("str", writable_by="human", note="providers.* 动态命名空间"),
+    "providers.doubao.type": _S("str", writable_by="human", note="providers.* 动态命名空间"),
+    "providers.doubao.base_url": _S("str", writable_by="human", note="providers.* 动态命名空间"),
+    "providers.doubao.api_key_env": _S("str", writable_by="human", note="providers.* 动态命名空间"),
+
+    # ── 模型默认值 · Model defaults（能力与成本边界 ⇒ human）──
+    "model.provider": _S("str", writable_by="human", note="core/llm.py 构造期解析 provider"),
+    "model.context_length": _S(
+        "int", min=1, writable_by="human",
+        note="gateway/run_feishu.py、plugins/platforms/web/runner.py 模块导入期读进变量",
+    ),
+    "model.reasoning_effort": _S(
+        "str", reload="never", writable_by="human",
+        note="本仓 grep 零命中（推理强度尚未接线；等消费点扫描复核）",
+    ),
+    "model.max_tokens": _S(
+        "int", min=1, writable_by="human",
+        note="core/llm.py::_coerce_max_tokens 构造期读",
+    ),
+    "model.thinking_budget": _S(
+        ("int", "null"), min=0, writable_by="human",
+        note="core/llm.py 构造期读（null ⇒ 请求里不出现思考参数）",
+    ),
+    "model.fallback": _S("list", writable_by="human", note="core/llm.py 构造期读（模型回退链）"),
+
+    # ── 运行时默认值 · Runtime defaults（普通调参 ⇒ agent）──
+    "runtime.max_turns": _S(
+        "int", min=1, max=100, writable_by="agent",
+        note="core/loop.py 每会话从合并配置取值（会话开始后不再变）",
+    ),
+    "runtime.length_continuation_max": _S(
+        "int", min=0, writable_by="agent", note="core/loop.py 每会话读"
+    ),
+    "runtime.gateway_timeout": _S(
+        "int", min=30, max=3600, writable_by="agent", note="gateway 启动期读"
+    ),
+    "runtime.streaming": _S(
+        "bool", reload="never", writable_by="agent",
+        note="本仓 grep 零命中（该死键待 DEAD_CONFIG 基线）",
+    ),
+    "runtime.clarify_timeout": _S(
+        "int", min=0, reload="never", writable_by="agent",
+        note="本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核）",
+    ),
+    "runtime.temperature": _S(
+        ("float", "null"), reload="never", writable_by="agent",
+        note="本仓 grep 零命中（该死键待 DEAD_CONFIG 基线）",
+    ),
+    "runtime.ack.mode": _S(
+        "str", enum=("reaction", "text", "none"), writable_by="agent",
+        note="gateway 启动期读（回执策略）",
+    ),
+    "runtime.ack.text_fallback": _S("bool", writable_by="agent", note="gateway 启动期读"),
+    "runtime.ack.done_prefix": _S("bool", writable_by="agent", note="gateway/core.py 启动期读"),
+
+    # ── 能力默认值 · Capabilities（工具面 = 能力边界 ⇒ human）──
+    "capabilities.toolsets": _S(
+        "list", reload="never", writable_by="human",
+        note="DEFAULT_CONFIG 注释明示「toolsets / disabled_tools 至今没有消费者」",
+    ),
+    "capabilities.disabled_tools": _S(
+        "list", reload="never", writable_by="human",
+        note="同上：历史形状声明，无运行时消费者（收窄请用 allowed_tools）",
+    ),
+    "capabilities.allowed_tools": _S(
+        "list", writable_by="human", note="core/loop.py::_apply_allowed_tools 会话构造期读",
+    ),
+    "capabilities.skills_dirs": _S(
+        "list", writable_by="human",
+        note="learning/curator_reflector.py 构造期传入；配置读取点未直接定位（待扫描）",
+    ),
+    "capabilities.preload_skills": _S(
+        "list", reload="live", writable_by="human",
+        note="skills/skill_index.py 每次扫描直接读 profile.yaml（现读）",
+    ),
+
+    # ── 部署默认值 · Deployment（部署边界 ⇒ human）──
+    "deployment.gateway_mode": _S(
+        "str", enum=("shared", "standalone"), writable_by="human", note="启动期读（决定部署形态）"
+    ),
+    "deployment.platforms": _S("list", writable_by="human", note="启动期读（平台装配）"),
+    "deployment.cron_enabled": _S(
+        "bool", writable_by="human", note="cron/scheduler.py::start_cron_scheduler 启动期读"
+    ),
+
+    # ── 上下文默认值 · Context ──
+    "context.compression.enabled": _S(
+        "bool", reload="never", writable_by="agent",
+        note="设计 D1 明示「enabled 现在零消费者」（接线在后续卡）",
+    ),
+    "context.compression.threshold": _S(
+        "float", min=0.0, max=1.0, writable_by="agent",
+        note="gateway/run_feishu.py 模块导入期读成 _compress_pct（startup）",
+    ),
+    "context.compression.target_ratio": _S(
+        "float", min=0.0, max=1.0, reload="never", writable_by="agent",
+        note="设计 D1：target_ratio 未接到 ContextCompressor（仅构造参数默认值）",
+    ),
+    "context.compression.protect_last_n": _S(
+        "int", min=0, reload="never", writable_by="agent",
+        note="设计 D1：protect_last_n 未接线（本仓 grep 零命中）",
+    ),
+    "context.prompt_caching.enabled": _S(
+        "bool", reload="never", writable_by="human",
+        note="context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线）",
+    ),
+    "context.prompt_caching.cache_ttl": _S(
+        "str", reload="never", writable_by="human",
+        note="同上：本仓 grep 零命中",
+    ),
+
+    # ── 记忆刻印 · Memory imprint ──
+    "memory.imprint.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="gateway/imprint_async.py 每次经 load_feature_flag 读（上线保险开关）",
+    ),
+    "memory.imprint.skill_candidates": _S(
+        "bool", reload="live", writable_by="agent",
+        note="gateway/imprint_async.py::imprint_exit_b_enabled 每次经 load_feature_flag 读",
+    ),
+    "memory.imprint.model": _S(
+        "str", writable_by="agent", note="gateway/run_feishu.py 模块导入期读成 _imprint_settings"
+    ),
+    "memory.imprint.min_sessions": _S(
+        "int", min=0, writable_by="agent", note="同上（_imprint_settings 构造期快照）"
+    ),
+    "memory.imprint.min_confidence": _S(
+        "float", min=0.0, max=1.0, writable_by="agent", note="同上（_imprint_settings 构造期快照）"
+    ),
+    "memory.imprint.max_candidates": _S(
+        "int", min=0, writable_by="agent", note="同上（_imprint_settings 构造期快照）"
+    ),
+    "memory.imprint.grace_seconds": _S(
+        "float", min=0.0, writable_by="agent", note="同上（_imprint_settings 构造期快照）"
+    ),
+    "memory.imprint.timeout_seconds": _S(
+        "float", min=0.0, writable_by="agent", note="同上（_imprint_settings 构造期快照）"
+    ),
+
+    # ── 业务线成长闭环 · Business-line analyzer ──
+    "business_line.analyzer.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="learning/business_line_analyzer.py 每次经 load_feature_flag 读",
+    ),
+    "business_line.analyzer.agent": _S(
+        "str", reload="live", writable_by="agent",
+        note="learning/business_line_analyzer.py:130 每次经 load_config_value 读",
+    ),
+    "business_line.analyzer.min_samples": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="learning/business_line_analyzer.py:152 每次经 load_config_value 读",
+    ),
+
+    # ── 安全默认值 · Security（安全档 = 能力边界 ⇒ human）──
+    "security.approval_mode": _S(
+        "str", enum=("smart", "off"), writable_by="human",
+        note="config_validator 启动/校验期读（off ⇒ 告警）",
+    ),
+    "security.tool_safety_level": _S(
+        "str", reload="never", writable_by="human",
+        note="本仓 grep 零命中（该死键待 DEAD_CONFIG 基线）",
+    ),
+    "security.dangerous_tools_require_approval": _S(
+        "bool", reload="never", writable_by="human",
+        note="本仓 grep 零命中（该死键待 DEAD_CONFIG 基线）",
+    ),
+    "security.command_allowlist": _S(
+        "list", reload="never", writable_by="human",
+        note="本仓 grep 零命中（该死键待 DEAD_CONFIG 基线）",
+    ),
+
+    # ── Agent 行为 · Agent behaviour ──
+    "agent.tool_use_enforcement": _S(
+        "str", enum=("auto", "always", "never"), writable_by="agent",
+        note="gateway/tool_use_enforcer.py 会话构造期读",
+    ),
+
+    # ── 分身（具现）· Avatar ──
+    "flow.avatar.max_active_per_agent": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="flow/avatar.py::load_limits 每次现读 loader（不缓存）",
+    ),
+    "flow.avatar.max_active_global": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="同上；全局语义只在实例层生效（单本体不得改写）",
+    ),
+    "flow.avatar.max_suspended": _S(
+        "int", min=0, reload="live", writable_by="agent", note="同上"
+    ),
+    "flow.avatar.max_wake_tree_depth": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="flow/avatar_wake_tree.py::load_wake_tree_limits 每次现读",
+    ),
+    "flow.avatar.max_wake_tree_width": _S(
+        "int", min=1, reload="live", writable_by="agent", note="同上"
+    ),
+    "flow.avatar.max_wake_tree_rounds": _S(
+        "int", min=1, reload="live", writable_by="agent", note="同上"
+    ),
+    "flow.avatar.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="flow/avatar.py:870 经 load_feature_flag 每次读",
+    ),
+    "flow.avatar.handoff_enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="flow/avatar_handoff.py:122 经 load_feature_flag 每次读",
+    ),
+    "flow.avatar.handoff_channel_fallback": _S(
+        "bool", reload="live", writable_by="agent",
+        note="gateway/run_feishu.py:6060 经 load_feature_flag 每次读",
+    ),
+
+    # ── 汇总模式 · Summary mode ──
+    "flow.summary_mode.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="flow/summary_mode.py:121 经 load_feature_flag 每次读",
+    ),
+    "flow.summary_mode.narrow_tools": _S(
+        "bool", reload="live", writable_by="agent",
+        note="flow/summary_mode.py:127 经 load_feature_flag 每次读",
+    ),
+    "flow.summary_mode.turn_timeout_seconds": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="flow/summary_mode.py:133 经 load_config_value 每次读",
+    ),
+    "flow.summary_mode.block_home_reroute": _S(
+        "bool", reload="live", writable_by="agent",
+        note="flow/summary_mode.py:1352 经 load_feature_flag 每次读",
+    ),
+
+    # ── Story 所有者模型 · Story owner model ──
+    "flow.story.owner_model": _S(
+        "bool", reload="live", writable_by="agent",
+        note="flow/issue_owner.py:85 经 load_feature_flag 每次读",
+    ),
+    "flow.story.creation_guard": _S(
+        "bool", reload="live", writable_by="agent", note="同上（创建权护栏）"
+    ),
+    "flow.story.human_only_transfer": _S(
+        "bool", reload="live", writable_by="agent", note="同上（转让护栏）"
+    ),
+    "flow.story.anchor_ttl_seconds": _S(
+        "int", min=0, reload="live", writable_by="agent",
+        note="tools/send_message.py:163 经 load_config_value 每次读",
+    ),
+
+    # ── 网关层 · Gateway ──
+    "gateway.issue_url_template": _S(
+        "str", reload="live", writable_by="agent",
+        note="gateway/issue_display.py:56 经 load_config_value 每次读",
+    ),
+    "gateway.feishu.tool_display.mode": _S(
+        "str", enum=("txt", "cot"), reload="live", writable_by="agent",
+        note="gateway/feishu_cot.py:159 经 load_config_value 每次读",
+    ),
+    "gateway.storm_fuse.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="gateway/storm_fuse.py:123 经 load_feature_flag 每次读",
+    ),
+    "gateway.storm_fuse.window_seconds": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="gateway/storm_fuse.py:141 经 load_config_value 每次读",
+    ),
+    "gateway.storm_fuse.max_new_conversations": _S(
+        "int", min=0, reload="live", writable_by="agent", note="同上"
+    ),
+    "gateway.non_self_card.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="gateway/non_self_card.py:136 经 load_feature_flag 每次读",
+    ),
+    "gateway.non_self_card.topic_reply": _S(
+        "bool", reload="live", writable_by="agent", note="同上（:154）"
+    ),
+    "gateway.non_self_card.queue_reports": _S(
+        "bool", reload="live", writable_by="agent", note="同上（:154）"
+    ),
+    "gateway.non_self_card.queue_max_wait_seconds": _S(
+        "int", min=0, reload="live", writable_by="agent",
+        note="gateway/non_self_card.py:183 经 load_config_value 每次读",
+    ),
+    "gateway.non_self_card.tool_digest": _S(
+        "bool", reload="live", writable_by="agent",
+        note="gateway/tool_digest.py:217 经 load_feature_flag 每次读",
+    ),
+    "gateway.silent_events.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="gateway/silent_events.py:117 经 load_feature_flag 每次读",
+    ),
+    "gateway.silent_events.types": _S(
+        "list", reload="live", writable_by="agent",
+        note="gateway/silent_events.py:134 经 load_config_value 每次读",
+    ),
+
+    # ── 工具默认值 · Tool defaults（资源上限属部署口径 ⇒ human）──
+    "tools.file_read.direct_max_bytes": _S(
+        "int", min=1, reload="live", writable_by="human",
+        note="tools/read_file.py::_read_limits 每次现读 loader（不缓存）",
+    ),
+    "tools.file_read.direct_max_chars": _S(
+        "int", min=1, reload="live", writable_by="human", note="同上"
+    ),
+    "tools.file_read.range_max_bytes": _S(
+        "int", min=1, reload="live", writable_by="human", note="同上"
+    ),
+    "tools.file_read.range_default_limit": _S(
+        "int", min=1, reload="live", writable_by="human", note="同上"
+    ),
+    "tools.file_read.range_max_limit": _S(
+        "int", min=1, reload="live", writable_by="human", note="同上"
+    ),
+
+    # ── 内核工具钩子 · Kernel tool hooks ──
+    "hooks.enabled": _S(
+        "bool", writable_by="human",
+        note="core/hooks.py 启动期读（默认关 ⇒ 行为与接线前一致）",
+    ),
+
+    # ── 可选项（内置默认里没有，白名单 + 容错位置见 OPTIONAL_KEY_WHITELIST）──
+    "model.api_key_env": _S(
+        "str", optional=True, writable_by="none",
+        note="凭据**引用**（只写变量名，值永远在 profile.env）",
+    ),
+    "model.base_url": _S("str", optional=True, writable_by="human", note="端点覆盖（缺省走 providers 注册表）"),
+    "workspace.path": _S("str", optional=True, writable_by="human", note="不设内置默认（SHEPHERD_WORKSPACE 可覆盖）"),
+    "language": _S("str", optional=True, enum=("zh", "en"), writable_by="human", note="缺省 zh"),
+    "developer_mode": _S("bool", optional=True, writable_by="human", note="只认显式 true（SelfGuard 开发者模式）"),
+    "agent.handle_suffix": _S("str", optional=True, writable_by="human", note="本机 handle 后缀（安装器写入）"),
+    "hooks.pre_tool_call": _S("list", optional=True, writable_by="human", note="钩子 id 列表（管理员注册表内）"),
+    "hooks.post_tool_call": _S("list", optional=True, writable_by="human", note="钩子 id 列表（管理员注册表内）"),
+    "model.compress_threshold": _S(
+        "float", optional=True, min=0.0, max=1.0, deprecated=True,
+        alias_of="context.compression.threshold", writable_by="agent",
+        note="deprecated：读兼容，validate 报 DEPRECATED_KEY（替换目标见 alias_of）",
+    ),
+}
+
+
+# ── 环境变量名映射（L4）· Environment-variable names ──────────
+#
+# 两种写法（``docs/design/configuration.md`` §2.1 与设计评审 D2）:
+#   · 新写法：``__`` 分隔路径段 ⇒ SHEPHERD_OVERRIDE_MODEL__CONTEXT_LENGTH
+#   · 旧写法：``path.replace(".", "_").upper()`` 生成的**精确别名**（不做 split）
+# 旧写法**不是**「切分」出来的：正是「按 _ 切分」把 MODEL_CONTEXT_LENGTH 切成
+# model.context.length 后静默丢弃（本次事故根因）。
+
+def env_var_name(path: str) -> str:
+    """新写法的环境变量名 · New-style name (``__``-separated path)."""
+    segments = [seg for seg in str(path).strip().split(".") if seg]
+    return ENV_OVERRIDE_PREFIX + "__".join(seg.upper() for seg in segments)
+
+
+def legacy_env_var_name(path: str) -> str:
+    """旧写法的环境变量名（精确别名）· Legacy exact-alias name."""
+    return ENV_OVERRIDE_PREFIX + str(path).strip().replace(".", "_").upper()
+
+
+@dataclass(frozen=True)
+class EnvAliasIndex:
+    """L4 环境变量名索引 · Index of accepted env-var names.
+
+    - ``new``：新写法 → 路径（已剔除 ``optional`` 之外的歧义？不：新写法恒唯一）
+    - ``legacy``：旧写法 → 路径（**只收录无碰撞的**）
+    - ``ambiguous``：旧写法 → 多个路径（这些键**只接受** ``__`` 写法）
+    """
+
+    new: dict[str, str]
+    legacy: dict[str, str]
+    ambiguous: dict[str, tuple[str, ...]]
+
+    def candidates(self) -> list[str]:
+        """全部可接受的环境变量名（用于「最近似候选」提示）· All accepted names."""
+        return sorted({*self.new, *self.legacy})
+
+
+def build_env_index(schema: dict[str, KeySpec] | None = None) -> EnvAliasIndex:
+    """从 schema 生成环境变量名索引 · Build the env index from the schema.
+
+    旧写法碰撞（两个路径映射到同一个旧名，如 ``a.b_c`` 与 ``a_b.c``）⇒ 两边都
+    进 ``ambiguous``：旧写法不再被接受，必须用 ``__``（``AMBIGUOUS_ENV_ALIAS``）。
+    """
+    table = CONFIG_SCHEMA if schema is None else schema
+    new: dict[str, str] = {}
+    by_legacy: dict[str, list[str]] = {}
+    for path in table:
+        new[env_var_name(path)] = path
+        by_legacy.setdefault(legacy_env_var_name(path), []).append(path)
+    legacy: dict[str, str] = {}
+    ambiguous: dict[str, tuple[str, ...]] = {}
+    for name, paths in by_legacy.items():
+        if len(paths) == 1:
+            legacy[name] = paths[0]
+        else:
+            ambiguous[name] = tuple(sorted(paths))
+    return EnvAliasIndex(new=new, legacy=legacy, ambiguous=ambiguous)
+
+
+def schema_version() -> int:
+    """schema 版本（``get --json`` 契约里承诺的字段）· Schema version."""
+    return 1

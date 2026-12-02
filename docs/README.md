@@ -118,7 +118,7 @@
 | [design/learning-loop.md](design/learning-loop.md) | `src/shepherd/learning/`、`src/shepherd/memory_backend.py` |
 | [design/review-agent.md](design/review-agent.md) | `src/shepherd/gateway/review_agent.py`、`src/shepherd/tools/memory.py`、`skill_manage.py` |
 | [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/`、`src/shepherd/kanban/` |
-| [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py`、`src/shepherd/providers/model_catalog.py` |
+| [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`src/shepherd/config_schema.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py`、`src/shepherd/providers/model_catalog.py` |
 | [design/ack-and-status.md](design/ack-and-status.md) | `src/shepherd/gateway/adapter_base.py`、`feishu_adapter.py`、`core.py`、`run_feishu.py`、`status.py` |
 | [security/self-guard.md](security/self-guard.md) | `src/shepherd/security/`、`src/shepherd/approval/` |
 | [security/git-destructive-gate.md](security/git-destructive-gate.md) | `src/shepherd/security/self_guard.py`、`src/shepherd/tools/terminal.py` |

@@ -16,7 +16,7 @@ from copy import deepcopy
 
 import yaml
 
-from ..config_loader import load_defaults, load_profile_config
+from ..config_loader import EnvOverrideError, load_defaults, load_profile_config
 from ..config_validator import format_errors, validate_config
 from ..registry import DuplicateError, ProfileRecord, Registry
 
@@ -349,6 +349,10 @@ def _validate_one(profile_id: str, base_dir: str, registry) -> int:
         return 2
     except yaml.YAMLError as e:
         print(f"✗ {profile_id}: YAML_PARSE_ERROR - {e}")
+        return 1
+    except EnvOverrideError as e:
+        # L4 覆盖无法应用 ⇒ 与「配置错了」同类（启动也会在这里失败）
+        print(f"✗ {profile_id}: ENV_OVERRIDE_REJECTED\n{e}")
         return 1
 
     errors_list = validate_config(config, registry)

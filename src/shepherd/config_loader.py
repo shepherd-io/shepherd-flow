@@ -7,6 +7,17 @@
   Layer 3: ~/.shepherd/profiles/<id>/profile.yaml   (Profile 覆盖)
   Layer 4: SHEPHERD_OVERRIDE_* 环境变量        (运行时覆盖)
 
+两层 API：
+  · ``load_profile_config()``               —— 只要合并结果（签名与行为不变）
+  · ``load_profile_config_with_origin()``   —— 额外返回每个键**来自哪一层**
+    （``origin``），供 ``get`` 回答「生效值 / 来源 / 被谁覆盖」。
+
+L4 环境变量语法（设计评审 D2 · ``docs/design/configuration.md`` §2.1）:
+  · 新写法 ``__`` 分隔路径：``SHEPHERD_OVERRIDE_MODEL__CONTEXT_LENGTH``
+  · 旧写法按 ``path.replace(".", "_").upper()`` 生成的**精确别名**匹配（不做 split）
+  · 未命中 ⇒ **硬失败**（``EnvOverrideError``），打印最近似的 3 个候选名 ——
+    静默丢弃正是本次事故的根因，不能再降级成告警。
+
 开源红线（oss-commit-redline）：DEFAULT_CONFIG 随开源仓库分发，禁止含内部信息 —
 - 路径一律用 SHEPHERD_HOME / SHEPHERD_WORKSPACE 语义，不硬编码 /home/... 等主机路径
 - 不出现任何实例 profile 名 / 内部羊名
@@ -20,12 +31,20 @@ from __future__ import annotations
 
 import os
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 import yaml
 
+from .config_schema import (
+    CONFIG_SCHEMA,
+    ENV_OVERRIDE_PREFIX,
+    KeySpec,
+    build_env_index,
+    env_var_name,
+    matches_type,
+)
 from .paths import get_shepherd_home
-
 
 # ── 代码内置默认配置 ──────────────────────────────────────────
 # 来源：原 ~/.shepherd/defaults.yaml（实例文件已于配置治理时删除）。
@@ -502,6 +521,71 @@ def _load_defaults_file(base: str) -> dict:
     return {}
 
 
+# ── 来源记录 · Origin recording ──────────────────────────────
+#
+# ``origins[dotted] = [(layer, label, value), ...]``，**低层在前**（后写的赢）。
+# 只为「叶子」记录：dict 继续下钻，list 视为叶子（合并语义 = 整块替换）。
+# 值为 None 的声明**不记录** —— ``_deep_merge`` 里 null 不覆盖基值，把它记进来
+# 会让 ``origins[-1]``（生效来源）指向一个并未生效的值。
+
+Origin = tuple[str, str, Any]
+
+
+def _iter_leaves(data: Any, prefix: str = ""):
+    """遍历 dict 的叶子（list 与标量都算叶子）· Yield ``(dotted, value)`` leaves."""
+    if isinstance(data, dict):
+        for key, value in data.items():
+            child = f"{prefix}.{key}" if prefix else str(key)
+            yield from _iter_leaves(value, child)
+    else:
+        yield prefix, data
+
+
+def _record_layer(
+    origins: dict[str, list[Origin]] | None,
+    layer: str,
+    label: str,
+    data: dict,
+) -> None:
+    """把一层配置的叶子登记进 ``origins``（``origins is None`` ⇒ 不做记录）."""
+    if origins is None or not isinstance(data, dict):
+        return
+    for dotted, value in _iter_leaves(data):
+        if not dotted or value is None:
+            continue
+        origins.setdefault(dotted, []).append((layer, label, value))
+
+
+def _instance_layers(
+    base: str,
+    origins: dict[str, list[Origin]] | None = None,
+) -> dict:
+    """L0–L2 实例层（**唯一实现**）· Instance layers, with optional origin recording.
+
+    :func:`load_instance_config` 与 :func:`load_profile_config_with_origin` 共用本函数
+    —— 「实例层」的定义只有一处，不会各自漂移。
+    """
+    # Layer 0: 代码内置默认（defaults.yaml 收敛后，不再硬依赖实例文件）
+    merged = deepcopy(DEFAULT_CONFIG)
+    _record_layer(origins, "L0", "DEFAULT_CONFIG", DEFAULT_CONFIG)
+
+    # Layer 1: 可选 defaults.yaml（兼容旧实例；存在则覆盖内置默认）
+    file_defaults = _load_defaults_file(base)
+    if file_defaults:
+        merged = _deep_merge(merged, file_defaults)
+        _record_layer(origins, "L1", "defaults.yaml", file_defaults)
+
+    # Layer 2: 实例共享配置
+    shared_path = os.path.join(base, "shared.yaml")
+    if os.path.isfile(shared_path):
+        with open(shared_path, "r") as f:
+            shared_config = yaml.safe_load(f) or {}
+        merged = _deep_merge(merged, shared_config)
+        _record_layer(origins, "L2", "shared.yaml", shared_config)
+
+    return merged
+
+
 # ── 公开 API ──
 
 def load_instance_config(base_dir: str | None = None) -> dict:
@@ -519,56 +603,63 @@ def load_instance_config(base_dir: str | None = None) -> dict:
     环境变量覆盖（``SHEPHERD_OVERRIDE_*``）不在此层应用：它由
     :func:`load_profile_config` 在 Profile 合并之后统一应用（保持既有行为）。
     """
+    return _instance_layers(_resolve_base_dir(base_dir))
+
+
+def load_profile_config_with_origin(
+    profile_id: str,
+    base_dir: str | None = None,
+) -> tuple[dict, dict[str, list[Origin]]]:
+    """五层合并 + **来源**（``origins``）· Merged config with per-key origins.
+
+    Returns:
+        ``(merged, origins)``，其中 ``origins[dotted] = [(layer, label, value), ...]``
+        —— **低层在前**，最后一组即「生效来源」，之前的都是被覆盖的（``shadowed``）。
+        ``layer`` ∈ ``L0/L1/L2/L3/L4``；``label`` 是相对路径或环境变量名。
+
+    ``profile.id`` 由本函数注入（``profile.yaml`` 不一定声明），其来源标为
+    ``("L3", "<注入>", <id>)`` —— 与「真的写在文件里」区分开。
+
+    异常: FileNotFoundError (profile.yaml 不存在)、EnvOverrideError (L4 未命中 / 类型不符)
+    """
     base = _resolve_base_dir(base_dir)
+    origins: dict[str, list[Origin]] = {}
 
-    # Layer 0: 代码内置默认（defaults.yaml 收敛后，不再硬依赖实例文件）
-    merged = deepcopy(DEFAULT_CONFIG)
+    # Layer 0-2: 实例层
+    merged = _instance_layers(base, origins)
 
-    # Layer 1: 可选 defaults.yaml（兼容旧实例；存在则覆盖内置默认）
-    file_defaults = _load_defaults_file(base)
-    if file_defaults:
-        merged = _deep_merge(merged, file_defaults)
+    # Layer 3: Profile 覆盖
+    profile_config_path = os.path.join(base, "profiles", profile_id, "profile.yaml")
+    if not os.path.isfile(profile_config_path):
+        raise FileNotFoundError(
+            f"Profile config not found: {profile_config_path}"
+        )
+    with open(profile_config_path, "r") as f:
+        profile_config = yaml.safe_load(f) or {}
+    merged = _deep_merge(merged, profile_config)
+    _record_layer(origins, "L3", f"profiles/{profile_id}/profile.yaml", profile_config)
 
-    # Layer 2: 实例共享配置
-    shared_path = os.path.join(base, "shared.yaml")
-    if os.path.isfile(shared_path):
-        with open(shared_path, "r") as f:
-            shared_config = yaml.safe_load(f) or {}
-        merged = _deep_merge(merged, shared_config)
+    # 注入 profile.id（文件里若已声明且同值，不重复登记来源）
+    merged.setdefault("profile", {})
+    merged["profile"]["id"] = profile_id
+    injected = origins.setdefault("profile.id", [])
+    if not injected or injected[-1][2] != profile_id:
+        injected.append(("L3", "<注入>", profile_id))
 
-    return merged
+    # Layer 4: 环境变量覆盖（记录来源；未命中 ⇒ 抛 EnvOverrideError）
+    merged = _apply_env_overrides(merged, origins=origins)
+
+    return merged, origins
 
 
 def load_profile_config(profile_id: str, base_dir: str | None = None) -> dict:
     """四层合并加载 Profile 配置（内置默认 + 可选 defaults.yaml + shared + profile）。
 
-    返回合并后的完整配置 dict。
-    异常: FileNotFoundError (profile.yaml 不存在)
+    返回合并后的完整配置 dict。**薄封装**：与
+    :func:`load_profile_config_with_origin` 同一实现（签名与行为不变）。
+    异常: FileNotFoundError (profile.yaml 不存在)、EnvOverrideError (L4 覆盖非法)
     """
-    base = _resolve_base_dir(base_dir)
-
-    # Layer 0-2: 实例层（内置默认 + 可选 defaults.yaml + shared）—— 与
-    # load_instance_config 同一实现，避免两份「实例层」定义各自漂移。
-    merged = load_instance_config(base)
-
-    # Layer 3: Profile 覆盖
-    profile_config_path = os.path.join(base, "profiles", profile_id, "profile.yaml")
-    if os.path.isfile(profile_config_path):
-        with open(profile_config_path, "r") as f:
-            profile_config = yaml.safe_load(f) or {}
-        merged = _deep_merge(merged, profile_config)
-    else:
-        raise FileNotFoundError(
-            f"Profile config not found: {profile_config_path}"
-        )
-
-    # 注入 profile.id
-    merged.setdefault("profile", {})
-    merged["profile"]["id"] = profile_id
-
-    # Layer 4: 环境变量覆盖
-    merged = _apply_env_overrides(merged)
-
+    merged, _origins = load_profile_config_with_origin(profile_id, base_dir)
     return merged
 
 
@@ -803,60 +894,263 @@ def resolve_inheritance_chain(profile_id: str, base_dir: str | None = None) -> l
     return chain
 
 
-# ── 环境变量覆盖 ──
+# ── 环境变量覆盖（L4）· Environment overrides ──────────────────
+#
+# 语法（设计评审 D2）:
+#   · 新写法 ``__``：SHEPHERD_OVERRIDE_MODEL__CONTEXT_LENGTH → model.context_length
+#   · 旧写法：SHEPHERD_OVERRIDE_MODEL_CONTEXT_LENGTH（精确别名，**不做 split**）
+#   · 未命中 / 类型不符 / 别名碰撞 ⇒ **抛 EnvOverrideError**（启动失败 + 候选提示）
+#
+# 🔴 为什么必须硬失败：``SHEPHERD_OVERRIDE_`` 前缀本身就是**显式意图声明**，
+#    静默丢弃是最坏的失败模式 —— 那正是「配了看起来生效、实际没生效」的事故根因。
 
-def _apply_env_overrides(config: dict) -> dict:
-    """应用 SHEPHERD_OVERRIDE_* 环境变量到配置。
 
-    环境变量命名: SHEPHERD_OVERRIDE_MODEL_DEFAULT → config["model"]["default"]
-    仅覆盖标量值（str, int, float, bool），不覆盖 list/dict。
+@dataclass(frozen=True)
+class EnvOverrideIssue:
+    """一条 L4 覆盖问题 · One rejected env-override finding."""
+
+    variable: str
+    code: str
+    message: str
+    severity: str = "error"
+    candidates: tuple[str, ...] = ()
+
+
+class EnvOverrideError(ValueError):
+    """L4 覆盖无法应用（未命中 / 类型不符 / 别名碰撞）· Env overrides rejected.
+
+    单独一个异常类型：调用方（CLI / 启动路径）可以只捕获 L4 的问题并打印
+    「怎么改」，而不是把它当通用配置错误处理。
     """
-    prefix = "SHEPHERD_OVERRIDE_"
-    overrides: dict[str, str] = {}
 
-    for k, v in os.environ.items():
-        if k.startswith(prefix) and v:
-            path_key = k[len(prefix):].lower()
-            overrides[path_key] = v
+    def __init__(self, issues: list[EnvOverrideIssue]) -> None:
+        self.issues: list[EnvOverrideIssue] = list(issues)
+        lines = [
+            f"  [{i.severity}] {i.variable}: {i.code} — {i.message}"
+            for i in self.issues
+        ]
+        super().__init__(
+            "SHEPHERD_OVERRIDE_* 覆盖无法应用 · environment overrides rejected:\n"
+            + "\n".join(lines)
+        )
 
-    if not overrides:
-        return config
+
+class _EnvPathError(Exception):
+    """路径不可写（父级缺失 / 末段不是标量）· Internal: path not writable."""
+
+
+_MAX_CANDIDATES = 3
+
+
+def _collect_env_overrides(
+    environ,
+    schema: dict[str, KeySpec] | None = None,
+) -> tuple[list[tuple[str, str, Any]], list[EnvOverrideIssue]]:
+    """扫描环境变量，返回 ``([(path, var, coerced)], issues)`` · Classify L4 env vars.
+
+    名字与类型都在这里判定（``validate`` 与 ``apply`` 共用同一判据）：
+      · 未命中 ⇒ ``ENV_OVERRIDE_UNMATCHED`` + 最近似 3 个候选
+      · 别名碰撞 ⇒ ``AMBIGUOUS_ENV_ALIAS``（该键只接受 ``__`` 写法）
+      · coerce 之后类型不符 ⇒ ``ENV_OVERRIDE_TYPE_INVALID``
+    """
+    env = os.environ if environ is None else environ
+    table = CONFIG_SCHEMA if schema is None else schema
+    index = build_env_index(table)
+    candidates = index.candidates()
+
+    matched: list[tuple[str, str, Any]] = []
+    issues: list[EnvOverrideIssue] = []
+
+    for name in sorted(env):
+        if not name.startswith(ENV_OVERRIDE_PREFIX):
+            continue
+        raw = env.get(name)
+        if raw is None or not str(raw).strip():
+            # 空值 = 未设置（部署脚本里 ``FOO=`` 很常见，历史行为也未覆盖）
+            continue
+
+        path = index.new.get(name) or index.legacy.get(name)
+        if path is None:
+            if name in index.ambiguous:
+                paths = index.ambiguous[name]
+                issues.append(EnvOverrideIssue(
+                    variable=name,
+                    code="AMBIGUOUS_ENV_ALIAS",
+                    message=(
+                        f"旧写法有歧义（{', '.join(paths)} 都映射到 {name}）—— 请改用 __ 写法："
+                        + " / ".join(env_var_name(p) for p in paths)
+                    ),
+                    candidates=tuple(env_var_name(p) for p in paths),
+                ))
+                continue
+            closest = _closest_names(name, candidates)
+            issues.append(EnvOverrideIssue(
+                variable=name,
+                code="ENV_OVERRIDE_UNMATCHED",
+                message=(
+                    "没有匹配的配置键（环境变量名拼错 / 路径未在 CONFIG_SCHEMA 声明）—— "
+                    "近似候选：" + (", ".join(closest) if closest else "无")
+                ),
+                candidates=tuple(closest),
+            ))
+            continue
+
+        spec = table.get(path)
+        if spec is None:  # pragma: no cover - index 来自同一张表
+            continue
+        value = _coerce_value(str(raw))
+        if not matches_type(value, spec):
+            issues.append(EnvOverrideIssue(
+                variable=name,
+                code="ENV_OVERRIDE_TYPE_INVALID",
+                message=(
+                    f"{path} 要求 {'/'.join(spec.types)}，得到 {value!r}（原始值 {raw!r}）"
+                ),
+            ))
+            continue
+        matched.append((path, name, value))
+
+    return matched, issues
+
+
+def schema_alias_issues(
+    schema: dict[str, KeySpec] | None = None,
+) -> list[EnvOverrideIssue]:
+    """schema 层面的别名碰撞（与是否设置变量无关）· Schema-level alias collisions.
+
+    旧写法碰撞是**表本身**的缺陷：``validate`` 必须无条件看见它，否则只有
+    「恰好设了那个变量的人」才会撞上。
+    """
+    table = CONFIG_SCHEMA if schema is None else schema
+    index = build_env_index(table)
+    issues: list[EnvOverrideIssue] = []
+    for legacy_name, paths in sorted(index.ambiguous.items()):
+        issues.append(EnvOverrideIssue(
+            variable=legacy_name,
+            code="AMBIGUOUS_ENV_ALIAS",
+            message=(
+                f"schema 别名歧义：{', '.join(paths)} 都映射到 {legacy_name} —— "
+                "这些键只接受 __ 写法："
+                + " / ".join(env_var_name(p) for p in paths)
+            ),
+            candidates=tuple(env_var_name(p) for p in paths),
+        ))
+    return issues
+
+
+def _closest_names(name: str, candidates: list[str]) -> list[str]:
+    """最近似的候选名（≤3）· Closest accepted names for a typo."""
+    import difflib
+
+    return difflib.get_close_matches(name, candidates, n=_MAX_CANDIDATES, cutoff=0.6)
+
+
+def env_override_issues(
+    environ=None,
+    schema: dict[str, KeySpec] | None = None,
+) -> list[EnvOverrideIssue]:
+    """只诊断不应用（``validate`` / ``get`` 用）· Diagnose L4 overrides, read-only.
+
+    含两类：① 当前环境里**无法应用**的变量；② schema 层面的别名碰撞
+    （与是否设置了变量无关）。
+    """
+    _matched, issues = _collect_env_overrides(environ, schema)
+    return issues + schema_alias_issues(schema)
+
+
+def _apply_env_overrides(
+    config: dict,
+    *,
+    environ=None,
+    schema: dict[str, KeySpec] | None = None,
+    origins: dict[str, list[Origin]] | None = None,
+) -> dict:
+    """应用 ``SHEPHERD_OVERRIDE_*`` 到配置（L4）· Apply environment overrides.
+
+    规则：
+      1. 名字必须命中 schema 生成的新写法或**无碰撞的**旧别名（否则 error）
+      2. coerce 之后按 schema 校验**类型**（``enabled=yes`` 不许存成字符串）
+      3. 只覆盖标量；路径末段不存在时**不再新建**（那是死键的成因）——
+         例外：``optional`` 键（schema 明示「内置默认里没有」）
+
+    取值域（``enum`` / ``min`` / ``max``）留给 ``set`` 与 ``validate``：
+    L4 只做「类型对不对」的判定（本卡范围），避免把存量部署误杀。
+
+    Raises:
+        EnvOverrideError: 任意一条覆盖无法应用（**一次性列出全部**，不只报第一条）
+    """
+    table = CONFIG_SCHEMA if schema is None else schema
+    matched, issues = _collect_env_overrides(environ, table)
 
     result = deepcopy(config)
-    for path_key, raw_value in overrides.items():
-        parts = path_key.split("_")
-        # 跳过过深的路径（dict/list 不覆盖）
-        _set_nested_scalar(result, parts, _coerce_value(raw_value))
+    for path, var_name, value in matched:
+        spec = table.get(path)
+        try:
+            _set_nested_scalar(result, path.split("."), value, spec=spec)
+        except _EnvPathError as exc:
+            issues.append(EnvOverrideIssue(
+                variable=var_name,
+                code="ENV_OVERRIDE_PATH_INVALID",
+                message=f"{path}: {exc}",
+            ))
+            continue
+        if origins is not None:
+            origins.setdefault(path, []).append(("L4", var_name, value))
 
+    if issues:
+        raise EnvOverrideError(issues)
     return result
 
 
 def _coerce_value(raw: str):
     """类型推断：true/false → bool，纯数字 → int/float，其他 → str。"""
-    lower = raw.lower()
+    lower = raw.strip().lower()
     if lower in ("true", "false"):
         return lower == "true"
-    if raw.isdigit():
-        return int(raw)
+    text = raw.strip()
+    if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
+        return int(text)
     try:
-        return float(raw)
+        return float(text)
     except ValueError:
         pass
     return raw
 
 
-def _set_nested_scalar(data: dict, path: list[str], value) -> None:
-    """按路径设置嵌套标量值。路径末段之前必须都是 dict。不支持设置 list/dict。"""
+def _set_nested_scalar(
+    data: dict,
+    path: list[str],
+    value,
+    *,
+    spec: KeySpec | None = None,
+) -> None:
+    """按路径设置嵌套**标量** · Set one nested scalar.
+
+    🔴 「末段不存在就新建」的行为**已删除**（设计评审 D2 附带必修）：它让一个
+    拼错的变量名变成一条永远没人读的死键。现在：
+      - 父级缺失 / 不是 dict ⇒ :class:`_EnvPathError`
+      - 末段缺失 ⇒ 只有 schema 声明 ``optional`` 的键才允许（内置默认里本来没有）
+      - 末段是 dict / list ⇒ :class:`_EnvPathError`（只覆盖标量）
+
+    Raises:
+        _EnvPathError: 见上
+    """
     if not path:
-        return
+        raise _EnvPathError("空路径")
     current: dict = data
-    for segment in path[:-1]:
-        if segment not in current or not isinstance(current.get(segment), dict):
-            return  # 路径不存在或非 dict → 静默忽略
-        current = current[segment]
+    for index_, segment in enumerate(path[:-1]):
+        nxt = current.get(segment)
+        if not isinstance(nxt, dict):
+            where = ".".join(path[: index_ + 1])
+            raise _EnvPathError(f"父级 {where!r} 不存在或不是对象")
+        current = nxt
+
     final_key = path[-1]
-    # 只覆盖标量（不覆盖 dict/list）
-    existing = current.get(final_key)
-    if isinstance(existing, (dict, list)):
-        return
+    if final_key in current:
+        if isinstance(current[final_key], (dict, list)):
+            raise _EnvPathError(
+                f"末段 {final_key!r} 当前是 {type(current[final_key]).__name__} —— 只能覆盖标量"
+            )
+    elif not (spec is not None and spec.optional):
+        raise _EnvPathError(f"末段 {final_key!r} 未在配置中声明（不新建未声明的键）")
     current[final_key] = value
