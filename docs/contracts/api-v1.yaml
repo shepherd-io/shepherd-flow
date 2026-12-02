@@ -293,6 +293,37 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /v1/projects/{projectId}/issues/batch-delete:
+    post:
+      tags: [delivery]
+      summary: 批量删除项目内 Issue（项目清理的前置步骤；owner）
+      description: >-
+        两种互斥模式：显式 `issue_ids`（最多 200 条），或 `all=true` +
+        `expected_count`（清空前做快照校验，防止并发新建）。删除语义与单条删除一致：
+        已开闸项目软删、保留审计；未开闸项目物理删除，但存在未被顶替的交付证据时
+        整批拒绝。显式模式下不存在 / 不属于本项目 / 已软删的 ID 记为 skipped。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/IssueBatchDeleteInput"}
+      responses:
+        "200":
+          description: 删除完成（可能部分 skipped；remaining_count 为本项目剩余未删数）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueBatchDeleteResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
   /v1/projects/{projectId}/versions:
     get:
       tags: [read]
@@ -1417,6 +1448,8 @@ components:
             - version_archived
             - version_state_conflict
             - version_has_open_issues
+            - issue_batch_count_mismatch
+            - task_has_delivery
             - story_not_found
             - task_not_found
             - already_claimed
@@ -1863,6 +1896,58 @@ components:
           type: array
           items: {$ref: "#/components/schemas/Issue"}
         next_cursor: {type: [string, "null"]}
+
+    IssueBatchDeleteInput:
+      type: object
+      additionalProperties: false
+      description: >-
+        批量删除项目内 Issue。`issue_ids` 与 `all=true` 互斥；`all=true` 时必须给
+        `expected_count`（事务内实际未软删 Issue 数，不一致则 409 不删）。
+      properties:
+        issue_ids:
+          type: array
+          maxItems: 200
+          items: {type: string}
+          description: 显式 ID；最多 200 条，重复 ID 自动去重
+        all:
+          type: boolean
+          default: false
+          description: 删除本项目全部未软删 Issue；与 issue_ids 互斥
+        expected_count:
+          type: integer
+          minimum: 0
+          description: all=true 时的快照计数，必须与事务内实际值一致
+        reason:
+          type: string
+          minLength: 1
+          description: 删除原因（写入审计）
+      required: [reason]
+
+    IssueBatchDeleteSkipped:
+      type: object
+      required: [issue_id, reason]
+      properties:
+        issue_id: {type: string}
+        reason:
+          type: string
+          enum: [not_found, already_deleted]
+          description: 不存在 / 不属于本项目 / 已软删
+
+    IssueBatchDeleteResult:
+      type: object
+      required: [project_id, deleted, deleted_count, skipped, remaining_count]
+      properties:
+        project_id: {type: string}
+        deleted:
+          type: array
+          items: {type: string}
+        deleted_count: {type: integer}
+        skipped:
+          type: array
+          items: {$ref: "#/components/schemas/IssueBatchDeleteSkipped"}
+        remaining_count:
+          type: integer
+          description: 删除后本项目仍未软删的 Issue 数；为 0 才满足删项目的前置条件
 
     IssueDetail:
       allOf:

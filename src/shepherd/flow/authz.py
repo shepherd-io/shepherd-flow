@@ -87,6 +87,8 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "story:archive": "owner",           # deprecated：新名 issue:archive
     "story:override_gate": "owner",     # deprecated：新名 issue:override_gate
     "issue:archive": "owner",
+    # 批量删除 Issue 是项目清理动作：与归档同档（owner），且只删空项目的前置步骤。
+    "issue:delete": "owner",
     "issue:override_gate": "owner",
     "project:update": "owner",
     "project:member_manage": "owner",

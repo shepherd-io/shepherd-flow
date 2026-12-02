@@ -86,6 +86,10 @@ CODE_VERSION_NOT_FOUND = "version_not_found"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
+#: 批量删除 Issue（项目清理的前置步骤）：显式 ID 集合与 `all=true` 的快照计数不一致。
+CODE_ISSUE_BATCH_COUNT_MISMATCH = "issue_batch_count_mismatch"
+#: 物理删除会被拒绝：该 Issue 已有未被顶替的交付证据（只能归档/软删）。
+CODE_TASK_HAS_DELIVERY = "task_has_delivery"
 CODE_ALREADY_CLAIMED = "already_claimed"
 CODE_NO_ACTIVE_CLAIM = "no_active_claim"
 CODE_STALE_FENCE = "stale_fence"
@@ -140,6 +144,7 @@ _IDEM_PATH = {
     "archive_version": "flow.commands.archive_version",
     "set_target_version": "flow.commands.set_target_version",
     "clear_target_version": "flow.commands.clear_target_version",
+    "batch_delete_issues": "flow.commands.batch_delete_issues",
     "dispatch": "flow.commands.dispatch",
     "reassign": "flow.commands.reassign",
     "decline": "flow.commands.decline",
@@ -184,6 +189,7 @@ _REQUIRED_TABLES = {
         "issue_versions",
         "domain_events",
     ),
+    "batch_delete_issues": ("projects", "project_members", "issues", "domain_events"),
     "dispatch": ("project_members", "domain_events"),
     "reassign": ("project_members", "task_claims", "domain_events"),
     "decline": ("project_members", "task_claims", "domain_events"),
@@ -239,6 +245,8 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_VERSION_ARCHIVED: 409,
     CODE_VERSION_STATE_CONFLICT: 409,
     CODE_VERSION_HAS_OPEN_ISSUES: 409,
+    CODE_ISSUE_BATCH_COUNT_MISMATCH: 409,
+    CODE_TASK_HAS_DELIVERY: 409,
     CODE_ALREADY_CLAIMED: 409,
     CODE_NO_ACTIVE_CLAIM: 409,
     CODE_STALE_FENCE: 409,
@@ -2088,6 +2096,274 @@ def clear_target_version(
 # ══════════════════════════════════════════════════════════════════════════
 # ② dispatch（派发 / 改派）
 # ══════════════════════════════════════════════════════════════════════════
+
+#: 一批最多删多少条（显式 ID 模式）。超过就让客户端分批，避免一条请求里塞进
+#: 上千个占位符，也避免把「误传整个项目」变成一次不可控的长事务。
+_MAX_BATCH_DELETE_ISSUES = 200
+
+
+def _issue_active_count(conn: sqlite3.Connection, project_id: str) -> int:
+    """项目内**未软删** Issue 数（与读面 ``deleted_at_ms IS NULL`` 同口径）。"""
+    soft = "deleted_at_ms" in guard.table_columns(conn, "issues")
+    where = " WHERE project_id = ?" + (" AND deleted_at_ms IS NULL" if soft else "")
+    row = conn.execute("SELECT COUNT(*) FROM issues" + where, (project_id,)).fetchone()
+    return int(row[0] or 0) if row is not None else 0
+
+
+def _purge_issue_rows(conn: sqlite3.Connection, issue_id: str) -> None:
+    """物理删除一条 Issue 及其直接附属行（与 ``db.delete_issue`` 的老库路径一致）。
+
+    ``issue_versions`` / ``issue_phase_approvals`` 在现行 schema 里有
+    ``ON DELETE CASCADE``；这里仍显式删一遍，避免依赖连接上的
+    ``PRAGMA foreign_keys`` 是否被调用方打开。
+    """
+    for table in ("flow_progress_log", "flow_bugs"):
+        if guard.has_table(conn, table):
+            conn.execute(f"DELETE FROM {table} WHERE issue_id = ?", (issue_id,))
+    for table in ("flow_tasks", "flow_phases"):
+        if guard.has_table(conn, table):
+            conn.execute(f"DELETE FROM {table} WHERE issue_id = ?", (issue_id,))
+    if guard.has_table(conn, "issue_versions"):
+        conn.execute("DELETE FROM issue_versions WHERE issue_id = ?", (issue_id,))
+    if guard.has_table(conn, "issue_phase_approvals"):
+        conn.execute("DELETE FROM issue_phase_approvals WHERE issue_id = ?", (issue_id,))
+    if guard.has_table(conn, "issue_approvals"):
+        conn.execute("DELETE FROM issue_approvals WHERE issue_id = ?", (issue_id,))
+    conn.execute("DELETE FROM issues WHERE id = ?", (issue_id,))
+
+
+def batch_delete_issues(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    issue_ids: list[str] | None = None,
+    all_issues: bool = False,
+    expected_count: int | None = None,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """批量删除项目内 Issue（``POST /v1/projects/{projectId}/issues/batch-delete``）。
+
+    这是「删项目」前的清理步骤，语义刻意保守：
+
+    - 只允许 owner（``issue:delete``），且必须给 ``reason``；
+    - 两种模式互斥：显式 ``issue_ids``（最多 200 条）或 ``all_issues=True``；
+    - ``all_issues`` 必须带 ``expected_count``，与事务内看到的未软删 Issue 数
+      精确相等才执行 —— 防止在「列清单」和「清空」之间有人新建 Issue；
+    - 与单条删除同一套语义：项目已开闸 ⇒ 软删（保留审计与交付证据）；
+      未开闸 ⇒ 物理删除，但任一条有未被顶替的交付证据就整批拒绝，
+      **不做部分删除**；
+    - 显式模式里不存在 / 不属于本项目 / 已软删的 ID 记为 ``skipped``，
+      不报错（重试友好）；不泄露另一项目的存在性。
+    """
+    project_s = str(project_id or "").strip()
+    reason_s = str(reason or "").strip()
+    all_flag = bool(all_issues)
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    if not reason_s:
+        return _fail(CODE_INVALID_ARGUMENT, "reason 必填", reason="reason_required")
+    if all_flag and issue_ids:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "issue_ids 与 all_issues 只能二选一",
+            reason="issue_ids_and_all_conflict",
+        )
+    if not all_flag and not issue_ids:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "必须提供 issue_ids，或 all_issues=true",
+            reason="issue_ids_required",
+        )
+    if issue_ids is not None and not isinstance(issue_ids, list):
+        return _fail(CODE_INVALID_ARGUMENT, "issue_ids 必须是数组", reason="issue_ids_not_array")
+    ids: list[str] = []
+    seen: set[str] = set()
+    for raw in issue_ids or []:
+        sid = str(raw or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        ids.append(sid)
+    if len(ids) > _MAX_BATCH_DELETE_ISSUES:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"一批最多 {_MAX_BATCH_DELETE_ISSUES} 条 Issue，请分批调用",
+            reason="issue_ids_too_many",
+            max_count=_MAX_BATCH_DELETE_ISSUES,
+        )
+    if not all_flag and not ids:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "issue_ids 去重后为空",
+            reason="issue_ids_required",
+        )
+    if all_flag and (
+        expected_count is None
+        or isinstance(expected_count, bool)
+        or not isinstance(expected_count, int)
+        or expected_count < 0
+    ):
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "all_issues=true 时必须提供非负整数 expected_count",
+            reason="expected_count_required",
+        )
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "issue_ids": sorted(ids),
+        "all_issues": all_flag,
+        "expected_count": expected_count,
+        "reason": reason_s,
+    }
+    try:
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "batch_delete_issues")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="issue:delete",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            project_row = work.execute(
+                "SELECT id FROM projects WHERE id = ?", (project_s,)
+            ).fetchone()
+            if project_row is None:
+                return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            key, early = _idem_begin(
+                work, credential, "batch_delete_issues", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            has_soft = "deleted_at_ms" in guard.table_columns(work, "issues")
+            skipped: list[dict[str, str]] = []
+            selected: list[str] = []
+            if all_flag:
+                where = " WHERE project_id = ?" + (
+                    " AND deleted_at_ms IS NULL" if has_soft else ""
+                )
+                rows = work.execute(
+                    "SELECT id FROM issues" + where + " ORDER BY id", (project_s,)
+                ).fetchall()
+                actual_count = len(rows)
+                if int(expected_count or 0) != actual_count:
+                    return _fail(
+                        CODE_ISSUE_BATCH_COUNT_MISMATCH,
+                        "Issue 数量与 expected_count 不一致，请重新读取后再删",
+                        expected_count=int(expected_count or 0),
+                        actual_count=actual_count,
+                    )
+                selected = [str(row["id"]) for row in rows]
+            else:
+                placeholders = ",".join("?" for _ in ids)
+                soft_col = ", deleted_at_ms" if has_soft else ""
+                rows = work.execute(
+                    f"SELECT id, project_id{soft_col} FROM issues WHERE id IN ({placeholders})",
+                    tuple(ids),
+                ).fetchall()
+                by_id = {str(row["id"]): row for row in rows}
+                for sid in ids:
+                    row = by_id.get(sid)
+                    if row is None or str(row["project_id"] or "") != project_s:
+                        skipped.append({"issue_id": sid, "reason": "not_found"})
+                        continue
+                    if has_soft and int(row["deleted_at_ms"] or 0):
+                        skipped.append({"issue_id": sid, "reason": "already_deleted"})
+                        continue
+                    selected.append(sid)
+
+            if not selected:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "project_id": project_s,
+                        "deleted": [],
+                        "deleted_count": 0,
+                        "skipped": skipped,
+                        "remaining_count": _issue_active_count(work, project_s),
+                    },
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            # 与单条 delete_issue 同一判据：开闸项目软删；未开闸项目物理删除，
+            # 但有交付证据就拒绝（整批拒绝，不做「删一半」）。
+            gated = bool(has_soft and gate.policy_enabled(project_s, conn=work))
+            if not gated:
+                evidence = [
+                    sid for sid in selected if flow_db._story_has_delivery(work, sid)
+                ]
+                if evidence:
+                    return _fail(
+                        CODE_TASK_HAS_DELIVERY,
+                        "所选 Issue 中存在未被顶替的交付证据，不能物理删除",
+                        issue_ids=evidence,
+                        hint="改用归档，或先把项目开闸后再软删",
+                    )
+                for sid in selected:
+                    _purge_issue_rows(work, sid)
+            else:
+                for sid in selected:
+                    work.execute(
+                        "UPDATE issues SET deleted_at_ms = ?, status = 'deleted',"
+                        " updated_at = datetime('now', 'localtime')"
+                        " WHERE id = ? AND deleted_at_ms IS NULL",
+                        (now, sid),
+                    )
+
+            remaining = _issue_active_count(work, project_s)
+            _emit(
+                work,
+                "issue.batch_deleted",
+                "project",
+                project_s,
+                subject=subject,
+                project_id=project_s,
+                payload={
+                    "issue_ids": selected,
+                    "deleted_count": len(selected),
+                    "skipped": skipped,
+                    "all_issues": all_flag,
+                    "expected_count": expected_count,
+                    "remaining_count": remaining,
+                    "purged": not gated,
+                    "reason": reason_s,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "project_id": project_s,
+                    "deleted": selected,
+                    "deleted_count": len(selected),
+                    "skipped": skipped,
+                    "remaining_count": remaining,
+                },
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
 
 def dispatch(
     credential: subjects.Credential | None,

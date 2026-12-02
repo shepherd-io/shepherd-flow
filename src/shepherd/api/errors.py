@@ -35,6 +35,10 @@ CODE_VERSION_NOT_FOUND = "version_not_found"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
+#: 批量删除 Issue：`all=true` 的快照计数与事务内实际数不一致（有并发新建/删除）。
+CODE_ISSUE_BATCH_COUNT_MISMATCH = "issue_batch_count_mismatch"
+#: 物理删除被拒：Issue 有未被顶替的交付证据（只能归档或软删）。
+CODE_TASK_HAS_DELIVERY = "task_has_delivery"
 CODE_STORY_NOT_FOUND = "story_not_found"
 CODE_TASK_NOT_FOUND = "task_not_found"
 CODE_INTERNAL_ERROR = "internal_error"
@@ -171,6 +175,8 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_VERSION_ARCHIVED,
         CODE_VERSION_STATE_CONFLICT,
         CODE_VERSION_HAS_OPEN_ISSUES,
+        CODE_ISSUE_BATCH_COUNT_MISMATCH,
+        CODE_TASK_HAS_DELIVERY,
         CODE_STORY_NOT_FOUND,
         CODE_TASK_NOT_FOUND,
         CODE_INTERNAL_ERROR,
@@ -294,6 +300,8 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_FORBIDDEN_PROJECT: "not a member of this project",
     CODE_FORBIDDEN_ROLE: "project role is below the required level",
     CODE_PROJECT_NOT_FOUND: "project not found",
+    CODE_ISSUE_BATCH_COUNT_MISMATCH: "issue count changed; re-read the project before deleting",
+    CODE_TASK_HAS_DELIVERY: "issue has delivery evidence and can only be archived",
     CODE_STORY_NOT_FOUND: "story not found",
     CODE_TASK_NOT_FOUND: "task not found",
     CODE_INTERNAL_ERROR: "internal error",
@@ -575,6 +583,8 @@ __all__ = [
     "CODE_TOKEN_EXPIRED",
     "CODE_UNAUTHORIZED",
     "CODE_VERSION_CONFLICT",
+    "CODE_ISSUE_BATCH_COUNT_MISMATCH",
+    "CODE_TASK_HAS_DELIVERY",
     "CONTRACT_DRIFT_CODES",
     "ENVELOPE_CODES",
     "ApiError",

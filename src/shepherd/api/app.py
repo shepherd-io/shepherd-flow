@@ -186,6 +186,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
     # 项目运行模式（solo 个人 / team 协作）：owner 才能改，body 只有 operating_mode
     RouteSpec("PATCH", "/v1/projects/{projectId}", "update_project", body_required=True),
+    # 批量删除项目内 Issue：owner 清理项目的前置步骤；all=true 需带 expected_count
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/issues/batch-delete",
+        "batch_delete_issues",
+        body_required=True,
+    ),
     # 项目版本（target version）：项目级实体 + Issue 目标关系
     RouteSpec(
         "POST", "/v1/projects/{projectId}/versions", "create_version", body_required=True
@@ -1191,6 +1198,55 @@ class ApiApp:
             },
         )
 
+    # ── 写操作（批量删除项目内 Issue）──────────────────────────────────
+
+    def _batch_delete_issues(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/projects/{projectId}/issues/batch-delete`` —— 清理项目 Issue。
+
+        两种互斥模式：显式 ``issue_ids``（最多 200 条）或 ``all=true``（必须带
+        ``expected_count`` 做快照校验）。响应同时给出删除数与本项目剩余未删数，
+        让前端能直接判断「项目是否已经可以删」。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"issue_ids", "all", "expected_count", "reason"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        raw_ids = body.get("issue_ids", [])
+        if raw_ids is None:
+            raw_ids = []
+        if not isinstance(raw_ids, list):
+            raise errors.invalid_argument("issue_ids_not_array", field="issue_ids")
+        issue_ids: list[str] = []
+        for item in raw_ids:
+            if not isinstance(item, str):
+                raise errors.invalid_argument("issue_ids_not_string", field="issue_ids")
+            issue_ids.append(item)
+        result = flow_commands.batch_delete_issues(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            issue_ids=issue_ids,
+            all_issues=_optional_bool(body, "all"),
+            expected_count=_optional_int(body, "expected_count"),
+            reason=_require_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(
+            request,
+            credential,
+            result,
+            (
+                "project_id",
+                "deleted",
+                "deleted_count",
+                "skipped",
+                "remaining_count",
+            ),
+        )
+
     # ── 写操作（项目版本 target version）────────────────────────────────
 
     def _create_version(
@@ -1966,6 +2022,8 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         errors.CODE_VERSION_ARCHIVED,
         errors.CODE_VERSION_STATE_CONFLICT,
         errors.CODE_VERSION_HAS_OPEN_ISSUES,
+        errors.CODE_ISSUE_BATCH_COUNT_MISMATCH,
+        errors.CODE_TASK_HAS_DELIVERY,
         errors.CODE_IDEMPOTENCY_MISMATCH,
         errors.CODE_IDEMPOTENCY_IN_PROGRESS,
         errors.CODE_TAKEOVER_UNCONFIRMED,
@@ -2228,6 +2286,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
     "update_project": ApiApp._update_project,
+    "batch_delete_issues": ApiApp._batch_delete_issues,
     "create_version": ApiApp._create_version,
     "update_version": ApiApp._update_version,
     "start_version": ApiApp._start_version,
