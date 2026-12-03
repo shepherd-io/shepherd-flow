@@ -1280,7 +1280,9 @@ paths:
               properties:
                 assignee_uid:
                   type: string
-                  description: 负责人账号 id；空串 = 撤销指派（非空时须在账上）
+                  description: >-
+                    负责人 uid；空串 = 撤销指派。非空时**必须是本项目有效成员**
+                    （先 grant 再指派：拿不到项目上下文的人指派过去等于看不见这条单）。
                 reason: {type: string}
       responses:
         "200":

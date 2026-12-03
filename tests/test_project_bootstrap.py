@@ -53,11 +53,11 @@ def test_creator_becomes_owner(flow_env):
 
 def test_ai_creator_gets_maintainer_next_to_human_owner(flow_env):
     project = P.create_project(
-        "乙项目", created_by="human:ou_1", agent_uid="agent-a", project_key="BBB"
+        "乙项目", created_by="human:ou_1", agent_uid="agent-x", project_key="BBB"
     )
     assert _members(flow_env, project.id) == {
         "human:ou_1": "owner",
-        "agent-a": "maintainer",
+        "agent-x": "maintainer",
     }
 
 
@@ -69,9 +69,9 @@ def test_no_creator_means_no_members(flow_env):
 
 def test_agent_equal_to_creator_is_not_duplicated(flow_env):
     project = P.create_project(
-        "丁项目", created_by="agent-a", agent_uid="agent-a", project_key="DDD"
+        "丁项目", created_by="agent-x", agent_uid="agent-x", project_key="DDD"
     )
-    assert _members(flow_env, project.id) == {"agent-a": "owner"}
+    assert _members(flow_env, project.id) == {"agent-x": "owner"}
 
 
 def test_bootstrap_refuses_non_empty_project(flow_env):

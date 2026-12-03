@@ -2691,9 +2691,15 @@ def assign_issue(
             )
             if not subject.verified:
                 return _from_subject(subject)
-            # 撤回不指定新人 ⇒ 不去账上找这个「账号」；换人才校验目标存在。
-            if target and subjects.resolve_account(target, conn=conn) is None:
-                return _fail(CODE_INVALID_ARGUMENT, f"目标账号不在账上：{target}")
+            # 撤回不指定新人 ⇒ 不校验目标；换人才校验目标。
+            # 判据 = **本项目成员**（项目角色是唯一控制面）：不在成员表上的 uid
+            # 拿不到项目上下文，指派过去等于制造「看不见这条单的人」。
+            if target and authz.role_of(target, project, conn=conn) is None:
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    f"目标不是项目成员：{target}（先 grant 再指派）",
+                    project_id=project,
+                )
 
             key, early = _idem_begin(conn, credential, "assign_issue", body, idempotency_key)
             if early is not None:

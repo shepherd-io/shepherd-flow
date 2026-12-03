@@ -122,6 +122,15 @@ def test_unknown_target_is_invalid_argument(world):
     assert world.row(issue_id)["assignee"] == ""
 
 
+def test_target_must_be_project_member(world):
+    """目标在账上但**不是本项目成员** ⇒ 400：拿不到项目上下文的人，指派过去等于看不见。"""
+    issue_id = world.issue()
+    result = world.assign("agent-a2", issue_id, "agent-b")
+    assert not result.ok
+    assert result.code == "invalid_argument"
+    assert world.row(issue_id)["assignee"] == ""
+
+
 def test_unknown_issue_is_not_found(world):
     result = world.assign("agent-a2", "issue-ghost", "agent-a")
     assert not result.ok
@@ -174,10 +183,10 @@ def test_issue_without_project_is_refused(world):
 
 def test_idempotent_replay_writes_one_event(world):
     issue_id = world.issue()
-    first = world.assign("agent-a2", issue_id, "agent-b", idempotency_key="idem-1")
+    first = world.assign("agent-a2", issue_id, "agent-a", idempotency_key="idem-1")
     assert first.ok, first.to_dict()
     for _ in range(3):
-        replay = world.assign("agent-a2", issue_id, "agent-b", idempotency_key="idem-1")
+        replay = world.assign("agent-a2", issue_id, "agent-a", idempotency_key="idem-1")
         assert replay.ok
         assert replay.replayed is True
     actions = [e["action"] for e in world.events(issue_id)]
