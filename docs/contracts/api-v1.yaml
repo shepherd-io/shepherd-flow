@@ -1248,6 +1248,67 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/issues/{issueId}/assign:
+    post:
+      tags: [lifecycle]
+      summary: 指派 / 撤销需求或缺陷的负责人
+      description: |
+        `assignee_uid` 空串 = **撤销指派**（明确定义的动作，不是缺字段）。
+
+        `assignee` 与 `owner` 是两件事：`owner` 是**派发权**（谁能把它派出去，
+        单值、只能由人类转让）；`assignee` 是**当前干活的人**（可换、可空）。
+        本操作只改后者，绝不碰 `owner`。
+
+        不改 `status`：`open + assignee` 在读面派生为 `assigned`，
+        状态机仍归 `/transitions/{actionKey}` 推。事件 `issue.assigned` /
+        `issue.unassigned` 落 `domain_events`，`assigner_uid` / `assigned_at_ms`
+        同步写入（撤销时时间归零、`assigner_uid` 保留）。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [assignee_uid]
+              properties:
+                assignee_uid:
+                  type: string
+                  description: 负责人账号 id；空串 = 撤销指派（非空时须在账上）
+                reason: {type: string}
+      responses:
+        "200":
+          description: 指派已落库（或幂等重放）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueAssignment"}
+        "400":
+          description: 目标账号不在账上 / 参数非法
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 角色不足（forbidden_role）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 不存在（story_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 版本冲突（version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/tasks/{taskId}/reassign:
     post:
       tags: [claim]
@@ -2285,6 +2346,18 @@ components:
         gate_mode: {type: string, enum: [none, required]}
         note: {type: string}
         revision: {type: integer}
+
+    IssueAssignment:
+      type: object
+      description: >-
+        指派回执。`changed=false` 表示目标已经是该负责人（幂等读回），没有写库；
+        `assignee` 空串 = 当前无负责人（撤销后的状态）。
+      properties:
+        issue_id: {type: string}
+        assignee: {type: string, description: 指派后的负责人（空串 = 无）}
+        previous_assignee: {type: string}
+        revision: {type: integer}
+        changed: {type: boolean}
 
     FlowInstance:
       type: object

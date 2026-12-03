@@ -71,6 +71,8 @@ ACTION_MIN_ROLE: dict[str, str] = {
     # maintainer
     "task:read": "maintainer",
     "task:dispatch": "maintainer",
+    # Issue 负责人：与派发同档（换人 = 调度动作，不是编辑内容）
+    "issue:assign": "maintainer",
     "task:reassign": "maintainer",
     "task:update_status": "maintainer",
     "delivery:reject": "maintainer",

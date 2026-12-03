@@ -149,6 +149,7 @@ _IDEM_PATH = {
     "batch_delete_issues": "flow.commands.batch_delete_issues",
     "delete_project": "flow.commands.delete_project",
     "dispatch": "flow.commands.dispatch",
+    "assign_issue": "flow.commands.assign_issue",
     "reassign": "flow.commands.reassign",
     "decline": "flow.commands.decline",
     "claim": "flow.commands.claim",
@@ -195,6 +196,7 @@ _REQUIRED_TABLES = {
     "batch_delete_issues": ("projects", "project_members", "issues", "domain_events"),
     "delete_project": ("projects", "project_members", "issues", "domain_events"),
     "dispatch": ("project_members", "domain_events"),
+    "assign_issue": ("issues", "project_members", "domain_events"),
     "reassign": ("project_members", "task_claims", "domain_events"),
     "decline": ("project_members", "task_claims", "domain_events"),
     "claim": ("project_members", "task_claims", "domain_events"),
@@ -2620,8 +2622,139 @@ def dispatch(
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# ②b reassign（改派 —— 撤权 / 换人后的继承入口）
+# ②c assign（需求 / 缺陷的负责人 —— 内核里唯一写 ``issues.assignee`` 的入口）
 # ══════════════════════════════════════════════════════════════════════════
+
+def assign_issue(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    assignee_uid: str = "",
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """把需求 / 缺陷指派给 ``assignee_uid``（``issue:assign`` = maintainer）。
+
+    🔴 为什么必须有这条命令：``issues`` 自 037 起就有 ``assignee`` /
+    ``assigner_uid`` / ``assigned_at_ms`` 三列，读面也一直在返回 ``assignee``，
+    但**全仓没有任何写入口** —— 三列是死的，只有 ``flow_tasks.assignee`` 能被
+    ``dispatch`` / ``reassign`` 写。结果就是「需求有负责人」这件事只能写在标题里，
+    内核答不出「这条归谁」。
+
+    ``assignee_uid=""`` 是**撤销指派**（不是「没填」）：缺字段由接口层挡成 400，
+    空串是一个明确定义的动作 —— 清空行上的 assignee、把 ``assigned_at_ms`` 归零，
+    但**保留** ``assigner_uid``（谁撤的）与事件（撤过这件事本身要留痕）。
+
+    与 ``owner`` 的区别：``owner`` 是**派发权**（谁能把它派出去，单值、只能由人类
+    转让）；``assignee`` 是**当前干活的人**（可以换、可以是分身、可以空着）。
+    两者互不覆盖 —— 本命令绝不碰 ``issues.owner``。
+
+    不改 ``status``：指派只换人，状态机仍归生命周期动作推（``open + assignee``
+    在读面派生为 ``assigned``，见 :func:`flow.db.status_semantics`）。
+    """
+    issue_s = str(issue_id or "").strip()
+    target = str(assignee_uid or "").strip()
+    reason_s = str(reason or "").strip()
+    if not issue_s:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填")
+    now = _now(now_ms)
+    body = {"issue_id": issue_s, "assignee_uid": target, "reason": reason_s}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "assign_issue")
+            if broken is not None:
+                return broken
+            story = _read_story(conn, issue_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_s}")
+            project = subjects.project_of_story(conn, issue_s)
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="issue:assign"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            # 撤回不指定新人 ⇒ 不去账上找这个「账号」；换人才校验目标存在。
+            if target and subjects.resolve_account(target, conn=conn) is None:
+                return _fail(CODE_INVALID_ARGUMENT, f"目标账号不在账上：{target}")
+
+            key, early = _idem_begin(conn, credential, "assign_issue", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current = _revision_of(story)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+            previous = str(story["assignee"] or "").strip()
+            if previous == target:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "issue_id": issue_s,
+                        "assignee": target,
+                        "previous_assignee": previous,
+                        "revision": current,
+                        "changed": False,
+                    },
+                    revision=current,
+                )
+                _idem_finish(conn, credential, key, result)
+                return result
+
+            updated = conn.execute(
+                "UPDATE issues SET assignee = ?, assigner_uid = ?, assigned_at_ms = ?, "
+                "revision = revision + 1 WHERE id = ? AND revision = ?",
+                (target, str(getattr(subject, "uid", "") or ""), now if target else 0,
+                 issue_s, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(CODE_VERSION_CONFLICT, "Issue 在判定后被改动", current_revision=current)
+            _emit(
+                conn,
+                "issue.assigned" if target else "issue.unassigned",
+                "issue",
+                issue_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                payload={
+                    "from_uid": previous,
+                    "to_uid": target,
+                    "reason": reason_s,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "issue_id": issue_s,
+                    "assignee": target,
+                    "previous_assignee": previous,
+                    "revision": current + 1,
+                    "changed": True,
+                },
+                revision=current + 1,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 #: 改派响应的三个事实（契约 ``/v1/tasks/{taskId}/reassign`` 的 200 schema）。
 _REASSIGN_FIELDS = ("inherited", "base_ref", "handoff_commit")

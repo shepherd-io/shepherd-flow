@@ -65,6 +65,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/issues/{issueId}/flow-bindings",
         "POST /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede",
         "POST /v1/issues/{issueId}/transitions/{actionKey}",
+        # Issue 负责人（需求 / 缺陷）：空串 = 撤销指派
+        "POST /v1/issues/{issueId}/assign",
         "POST /v1/tasks/{taskId}/reassign",
         "POST /v1/tasks/{taskId}/decline",
         # 项目运行模式（solo / team）：owner 才可改
@@ -186,6 +188,11 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/tasks/task-1/reassign",
         {"to_uid": "uid-2", "reason": "handoff"},
+    ),
+    "POST /v1/issues/{issueId}/assign": (
+        "POST",
+        "/v1/issues/story-missing/assign",
+        {"assignee_uid": "agent-a", "reason": "归这只羊"},
     ),
     # 指派三态补齐：拒绝（task-1 存在但没过派 ⇒ 403 not_task_assignee，不是 501；
     # 正面语义由 test_api_decline_write.py 覆盖）

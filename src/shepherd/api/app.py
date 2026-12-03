@@ -181,6 +181,10 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "transition_issue",
         body_required=True,
     ),
+    # Issue 负责人（需求 / 缺陷）：assignee_uid 空串 = 撤销指派
+    RouteSpec(
+        "POST", "/v1/issues/{issueId}/assign", "assign_issue", body_required=True
+    ),
     RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
     # 拒绝指派（指派三态的第三态）：契约里 requestBody 非必填（reason 可选）
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
@@ -1128,6 +1132,27 @@ class ApiApp:
         )
         return self._command_result(request, credential, result, _TRANSITION_FIELDS)
 
+    # ── 写操作 · Issue 负责人（需求 / 缺陷指派）──────────────────────────────
+    def _assign_issue(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/issues/{issueId}/assign`` —— 指派 / 撤销负责人（200）。
+
+        ``assignee_uid`` 空串 = 撤销指派（明确定义的动作，不是缺字段）。
+        """
+        body = dict(request.body or {})
+        result = flow_commands.assign_issue(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            assignee_uid=_required_text_allow_empty(body, "assignee_uid"),
+            reason=_optional_text(body, "reason"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _ASSIGN_FIELDS)
+
     # ── 写操作（批次 E：改派 —— 撤权后的继承入口）──────────────────────────
     def _reassign_task(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -1838,6 +1863,15 @@ _REASSIGN_FIELDS: tuple[str, ...] = (
 #: 不把 ``from_uid`` 外泄 —— 契约这一小节只声明这三个字段（`assignee` 恒为空串）。
 _DECLINE_FIELDS: tuple[str, ...] = ("task_id", "assignee", "revision")
 
+#: ``POST /v1/issues/{issueId}/assign`` 的 200 schema：指派前后 + 版本 + 是否真变了。
+_ASSIGN_FIELDS: tuple[str, ...] = (
+    "issue_id",
+    "assignee",
+    "previous_assignee",
+    "revision",
+    "changed",
+)
+
 #: Flow 绑定回执（bind 201 / supersede 200）：绑定行的全部事实，含版本快照。
 _BINDING_FIELDS: tuple[str, ...] = (
     "binding_id",
@@ -2322,6 +2356,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "bind_flow": ApiApp._bind_flow,
     "supersede_binding": ApiApp._supersede_binding,
     "transition_issue": ApiApp._transition_issue,
+    "assign_issue": ApiApp._assign_issue,
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
     "update_project": ApiApp._update_project,
