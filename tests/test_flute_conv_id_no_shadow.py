@@ -313,8 +313,100 @@ def test_scanner_ignores_legit_local_callables_and_globals():
     assert scanner.find_shadowing_violations(ok, "synthetic.py") == []
 
 
+# ── 误报回归：只有裸 Name 目标才构成局部绑定 ────────────────────────────────
+
+
+SUBSCRIPT_AUGASSIGN_SHAPE = (
+    "def empty_counts():\n"
+    "    return {'todo': 0}\n"
+    "\n"
+    "def counts_for(ids, rows):\n"
+    "    out = {version_id: empty_counts() for version_id in ids}\n"
+    "    for version_id, key, n in rows:\n"
+    "        out.setdefault(version_id, empty_counts())[key] += int(n or 0)\n"
+    "    return out\n"
+)
+
+
+def test_scanner_ignores_subscript_augassign_target():
+    """``out.setdefault(k, empty_counts())[key] += …`` **不是**局部绑定。
+
+    这是 ``flow/versions.py:174`` 的现场形状：赋值目标是 ``Subscript``，
+    ``empty_counts`` 只出现在**右值/表达式**里（纯读取），Python 不会因此把它
+    变成局部名（实测 ``symtable``：``empty_counts`` 的 ``is_global=True``）。
+
+    ⚠️ 别把这里改回 ``ast.walk(target)`` 收集名字：那样会把表达式里出现的
+    名字当成「被绑定」，本形状会红（历史上就是这么误报的）。真正的局部绑定
+    只有裸 ``Name`` 目标 —— ``x = …`` / ``x += 1`` / ``x: T = …`` /
+    ``(x, y) = …`` 解包；``obj.attr = …`` 与 ``obj[k] = …`` 都不算。
+    """
+    scanner = _load_scanner()
+
+    # 先钉住 fixture 真的是那个形状：AugAssign + Subscript 目标 + 表达式里调模块级函数。
+    tree = ast.parse(SUBSCRIPT_AUGASSIGN_SHAPE)
+    aug = [n for n in ast.walk(tree) if isinstance(n, ast.AugAssign)]
+    assert len(aug) == 1, "fixture 不再含唯一一条 AugAssign —— 这条回归测试失真了"
+    assert isinstance(aug[0].target, ast.Subscript), "fixture 的增强赋值目标必须是下标"
+    called = {
+        n.func.id
+        for n in ast.walk(aug[0])
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+    }
+    assert "empty_counts" in called, "fixture 必须在 AugAssign 表达式里调用模块级函数"
+
+    assert scanner.find_shadowing_violations(SUBSCRIPT_AUGASSIGN_SHAPE, "shape.py") == [], (
+        "下标增广赋值被误判成局部绑定（把 ast.walk(target) 捡名字的老实现改回去了？）"
+    )
+
+
+def test_scanner_ignores_attribute_and_subscript_assign_targets():
+    """属性写入 / 下标写入 / 解包 —— 只有解包算绑定，属性与下标都不算。"""
+    scanner = _load_scanner()
+    shape = (
+        "def f():\n"
+        "    return 1\n"
+        "\n"
+        "def g(obj, key):\n"
+        "    f()\n"
+        "    obj.attr = f()\n"
+        "    obj[key] = f()\n"
+        "    obj[key] += f()\n"
+        "    return obj\n"
+    )
+    assert scanner.find_shadowing_violations(shape, "shape.py") == []
+
+
+def test_scanner_still_catches_real_local_shadowing():
+    """真遮蔽仍要报：``f()`` 在前、同一函数内 ``f = 1`` 在后 ⇒ UnboundLocalError。"""
+    scanner = _load_scanner()
+    shape = "def f():\n    return 1\n\ndef g():\n    f()\n    f = 1\n    return f\n"
+    hits = scanner.find_shadowing_violations(shape, "shape.py")
+    assert hits, "扫描器漏报真遮蔽 —— 修误报不等于放弃检出"
+    assert "f" in hits[0] and "g()" in hits[0]
+
+
+def test_scanner_only_reports_calls_in_the_same_scope():
+    """嵌套 def 里的调用不与外层绑定行比先后（另一套作用域 ⇒ 行号不可比）。
+
+    ``inner()`` 在 ``f`` 绑定**之后**才被调用，运行时完全正常；若把嵌套
+    def 的调用也算进外层，就会因为「嵌套函数体行号更小」误报。
+    """
+    scanner = _load_scanner()
+    shape = (
+        "def f():\n"
+        "    return 1\n"
+        "\n"
+        "def outer():\n"
+        "    def inner():\n"
+        "        return f()\n"
+        "    f = lambda: 2\n"
+        "    return inner()\n"
+    )
+    assert scanner.find_shadowing_violations(shape, "shape.py") == []
+
+
 def test_scanner_sees_every_module_in_src():
-    """扫描器真的走完全库（155 个文件）——防止路径写错变成空转。"""
+    """扫描器真的走完全库（当前 289 个文件）——防止路径写错变成空转。"""
     scanner = _load_scanner()
     seen = 0
     for path in sorted((REPO_ROOT / "src").rglob("*.py")):

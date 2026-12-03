@@ -9,6 +9,17 @@
                        where it is not associated with a value
 
 本脚本把这类「调用在前、局部赋值在后」的遮蔽静态找出来，进 pytest 断言零命中。
+
+两条判据（**别改回 ``ast.walk(target)`` 收名字**，那是历史上误报的根源）：
+
+1. **绑定**只认**裸 Name 目标** —— ``x = …`` / ``x: T = …`` / ``x += 1`` /
+   ``for x in …`` / ``with … as x`` / ``except … as x`` / ``del x`` / ``import x`` /
+   ``def x`` / ``(x, y) = …`` 解包。``obj.attr = …`` 与 ``obj[k] = …``、``obj[k] += f()``
+   都是**运行时容器写入**，不绑定任何名字（``f`` 只是被读取）。
+2. **调用**只在本作用域内比较行号。嵌套 ``def`` / ``lambda`` / ``class`` 自成作用域，
+   其函数体行号与外层的绑定行不可比（嵌套体行号往往更小）⇒ 一并比较是第二类误报。
+   已知不覆盖：嵌套定义的装饰器/默认值确实在外层求值，但极罕见；本扫描宁可漏报
+   也不误报（零命中是 CI 断言，一次误报就会让人把整条防线删掉）。
 """
 
 from __future__ import annotations
@@ -18,8 +29,59 @@ import pathlib
 import sys
 
 
+def target_names(target: ast.AST) -> list[str]:
+    """赋值目标里**真正构成局部绑定**的名字 —— 只有裸 ``Name``（含解包）。
+
+    Python 的作用域规则：只有「给一个名字本身赋值」才让它在函数里变成局部名。
+
+    ===============================  ==========
+    目标形状                          是否绑定
+    ===============================  ==========
+    ``x = …`` / ``x: T = …`` / ``x += 1``   是
+    ``(x, y) = …`` / ``[x, *rest] = …``     是（解包逐项）
+    ``obj.attr = …``                        否（属性写入）
+    ``obj[k] = …`` / ``obj[k] += f()``      否（下标写入）
+    ===============================  ==========
+
+    最后一行正是历史误报的来源：``obj[k] += f()`` 的 AST 目标是 ``Subscript``，
+    ``ast.walk(target)`` 会把**表达式里的** ``f``（只是读取）也当成被绑定的名字。
+    """
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in target.elts:
+            out += target_names(elt)
+        return out
+    if isinstance(target, ast.Starred):
+        return target_names(target.value)
+    return []
+
+
+def _bindings(node: ast.AST) -> list[str]:
+    """一条语句里被**绑定的名字**（赋值/for/with/except/del/walrus/import）。"""
+    out: list[str] = []
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            out += target_names(target)
+    elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+        out += target_names(node.target)
+    elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+        out += target_names(node.optional_vars)
+    elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
+        out.append(node.name)
+    elif isinstance(node, ast.Delete):
+        # ``del x`` 同样让 x 在函数里成为局部名（未赋值就调用 ⇒ UnboundLocalError）
+        for target in node.targets:
+            out += target_names(target)
+    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        for alias in node.names:
+            out.append((alias.asname or alias.name).split(".")[0])
+    return out
+
+
 def module_level_names(tree: ast.Module) -> dict[str, int]:
-    """模块顶层作用域里的可调用名（def / import / 赋值）→ 行号。"""
+    """模块顶层作用域里的名字（def / import / 赋值）→ 行号。"""
     names: dict[str, int] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -30,39 +92,29 @@ def module_level_names(tree: ast.Module) -> dict[str, int]:
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = getattr(node, "targets", None) or [getattr(node, "target", None)]
             for target in targets:
-                for sub in ast.walk(target):
-                    if isinstance(sub, ast.Name):
-                        names[sub.id] = node.lineno
+                if target is None:
+                    continue
+                for name in target_names(target):
+                    names[name] = node.lineno
     return names
 
 
-def _bindings(node: ast.AST) -> list[str]:
-    """一条语句里被**绑定的名字**（赋值/for/with/except/walrus/import）。"""
-    out: list[str] = []
-    if isinstance(node, ast.Assign):
-        for target in node.targets:
-            out += [n.id for n in ast.walk(target) if isinstance(n, ast.Name)]
-    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-        for n in ast.walk(node.target):
-            if isinstance(n, ast.Name):
-                out.append(n.id)
-    elif isinstance(node, (ast.For, ast.AsyncFor)):
-        for n in ast.walk(node.target):
-            if isinstance(n, ast.Name):
-                out.append(n.id)
-    elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-        for n in ast.walk(node.optional_vars):
-            if isinstance(n, ast.Name):
-                out.append(n.id)
-    elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
-        out.append(node.name)
-    elif isinstance(node, (ast.Import, ast.ImportFrom)):
-        for alias in node.names:
-            out.append((alias.asname or alias.name).split(".")[0])
-    return out
+def _iter_own_scope(nodes: list[ast.AST]):
+    """只遍历**本作用域**的节点：遇到嵌套 def / lambda / class 就停下（它们自成作用域）。
+
+    注意：嵌套定义的装饰器/默认值其实在外层求值，本函数一并跳过（见模块 docstring
+    的「已知不覆盖」）。
+    """
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        yield node
+        yield from _iter_own_scope(list(ast.iter_child_nodes(node)))
 
 
-def collect_scopes(tree: ast.Module) -> list[tuple[ast.AST, dict[str, int], set[str], str]]:
+def collect_scopes(
+    tree: ast.Module,
+) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, dict[str, int], set[str], str]]:
     """收集每个函数**顶层作用域**（不下钻嵌套 def / lambda / class）。
 
     Returns: ``[(fn_node, {被绑定名: 首次绑定行}, {global 声明名}, 函数名)]``
@@ -103,7 +155,9 @@ def find_shadowing_violations(source: str, filename: str = "<src>") -> list[str]
     module_names = module_level_names(tree)
     violations: list[str] = []
     for fn, assigned, declared_global, fn_name in collect_scopes(tree):
-        for call in [n for n in ast.walk(fn) if isinstance(n, ast.Call)]:
+        # 只看**本作用域**的调用：嵌套 def / lambda 里的调用用的是另一套作用域，
+        # 行号与前者的绑定行不可比（嵌套函数的行号可能更小），拿它判遮蔽是误报。
+        for call in [n for n in _iter_own_scope(list(fn.body)) if isinstance(n, ast.Call)]:
             func = call.func
             if not isinstance(func, ast.Name):
                 continue
