@@ -78,7 +78,7 @@ class TestStoryActionCoverage:
         assert schema["required"] == ["action"]
         assert schema["properties"]["action"]["enum"] == list(STORY_ACTIONS)
         assert set(STORY_ACTIONS) == {
-            "create", "list", "view", "bind", "flow_bind", "owner",
+            "create", "list", "view", "bind", "flow_bind", "owner", "assign",
         }
 
     @pytest.mark.parametrize("action", STORY_ACTIONS)

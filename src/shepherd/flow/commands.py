@@ -536,6 +536,7 @@ def _verify(
     action: str = "",
     task_id: str = "",
     owner_resolver: Any = None,
+    account: subjects.Account | None = None,
 ) -> subjects.Subject:
     return subjects.verified_subject(
         credential,
@@ -545,6 +546,7 @@ def _verify(
         task_id=task_id,
         now_ms=now_ms,
         owner_resolver=owner_resolver,
+        account=account,
     )
 
 
@@ -2637,6 +2639,7 @@ def assign_issue(
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
+    account: subjects.Account | None = None,
 ) -> CommandResult:
     """把需求 / 缺陷指派给 ``assignee_uid``（``issue:assign`` = maintainer）。
 
@@ -2673,8 +2676,18 @@ def assign_issue(
             if story is None:
                 return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_s}")
             project = subjects.project_of_story(conn, issue_s)
+            if not project:
+                # 🔴 fail closed：没有项目 ⇒ 第 3 级角色判定整级被跳过，
+                #    「任何调用者都能指派」不是宽松，是**控制失效**。
+                #    指派是调度动作，宁可拒绝并说清补什么，也不默认放行。
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "Issue 未挂项目：无法按项目角色判定指派权（先补 project_id）",
+                    issue_id=issue_s,
+                )
             subject = _verify(
-                credential, conn, now_ms=now, project_id=project, action="issue:assign"
+                credential, conn, now_ms=now, project_id=project, action="issue:assign",
+                account=account,
             )
             if not subject.verified:
                 return _from_subject(subject)

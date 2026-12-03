@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 
 #: 动作集合 · The six actions.
 STORY_ACTIONS: tuple[str, ...] = (
-    "create", "list", "view", "bind", "flow_bind", "owner",
+    "create", "list", "view", "bind", "flow_bind", "owner", "assign",
 )
 
 
@@ -810,6 +810,71 @@ async def owner_handler(
     return json.dumps(payload, ensure_ascii=False)
 
 
+# ── action=assign（负责人 —— 与 HTTP 接口同一条命令，同一套角色判据）──────────
+
+async def assign_handler(
+    story_id: str = "",
+    assignee: str = "",
+    reason: str = "",
+) -> str:
+    """指派 / 撤销需求或缺陷的负责人 · Assign the issue owner-of-work.
+
+    控制口径与 ``POST /v1/issues/{issueId}/assign`` **完全一致**：``issue:assign``
+    = 项目 ``maintainer`` 档（用户 2026-12-03 裁定：统一按项目角色，避免两套判据）。
+    这里不另造一套归属检查，直接调 :func:`flow.commands.assign_issue`。
+
+    ``assignee=""`` = 撤销指派（明确定义的动作，不是缺字段）。
+
+    Args:
+        story_id: 目标 Issue（需求 / 缺陷同一张表）
+        assignee: 新负责人 profile id；空串 = 撤销
+        reason: 可选原因（进事件 payload）
+
+    Returns:
+        JSON 结果；被拒时带 ``code``（命令层的机器可读码，如 ``forbidden_role``）。
+    """
+    from ..flow import commands as flow_commands
+    from ..flow import subjects as flow_subjects
+
+    sid = (story_id or "").strip()
+    if not sid:
+        return json.dumps({"error": "story_id is required"}, ensure_ascii=False)
+
+    caller = _create_caller()
+    if not caller:
+        # 身份不可得 ⇒ 不猜（与 owner 转让同一条纪律：拿不到主体就 fail closed）
+        return json.dumps(
+            {
+                "error": "caller_unknown",
+                "message": "拿不到当前调用者身份 ⇒ 不猜、不指派",
+            },
+            ensure_ascii=False,
+        )
+
+    result = flow_commands.assign_issue(
+        flow_subjects.Credential(uid=caller),
+        issue_id=sid,
+        assignee_uid=(assignee or "").strip(),
+        reason=(reason or "").strip(),
+        # 工具层身份由框架给出（不是模型自述）⇒ 账号事实可直接断言，免一次取数
+        account=flow_subjects.Account(
+            uid=caller, kind="agent", status="active", source="tool"
+        ),
+    )
+    if not result.ok:
+        return json.dumps(
+            {
+                "error": result.code,
+                "http_status": result.http_status,
+                "details": result.data,
+            },
+            ensure_ascii=False,
+        )
+    payload = dict(result.data)
+    payload["ok"] = True
+    return json.dumps(payload, ensure_ascii=False)
+
+
 # ── 工具入口（单 handler · 按 args["action"] 分支）· Single entry point ──────
 
 async def handler(
@@ -836,12 +901,12 @@ async def handler(
     """需求工具入口 · The single entry point of the ``story`` tool.
 
     Args:
-        action: create | list | view | bind | flow_bind | owner
+        action: create | list | view | bind | flow_bind | owner | assign
         entity: create —— 'story'（默认）| 'phase' | 'task'（省略 = story）
         title: create —— 实体标题（entity='story' 时 = 需求一句话摘要）
         flow: create / flow_bind —— 流程名
         content: create —— 完整需求描述（仅 entity='story'）
-        story_id: view / bind / flow_bind / owner / create(phase|task)
+        story_id: view / bind / flow_bind / owner / assign / create(phase|task)
         phase_id: create(task) —— 所属 Phase
         sequence: create —— 排序序号
         assignee: create(task) —— 任务负责 Agent profile ID
@@ -876,6 +941,10 @@ async def handler(
         return await owner_handler(
             owner_action=owner_action, story_id=story_id, new_owner=new_owner,
         )
+    if act == "assign":
+        return await assign_handler(
+            story_id=story_id, assignee=assignee, reason=reason,
+        )
 
     if not act:
         return f"[story] ❌ 缺少 action · action is required（{' / '.join(STORY_ACTIONS)}）"
@@ -905,6 +974,8 @@ STORY_TOOL_DEF: dict[str, Any] = {
             "bind": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
             "flow_bind": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
             "owner": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            # 指派负责人：与「派发」同档（换人 = 调度动作）；角色判据在命令层
+            "assign": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
         },
         sub_actions={
             "owner": {
@@ -938,6 +1009,8 @@ STORY_TOOL_DEF: dict[str, Any] = {
         "（未知流程名会被拒绝并返回可选清单）· bind a Story to a known flow\n"
         "- owner: 查看 / 转让 Story 所有权（owner_action='view'|'transfer'；"
         "转让**只由人类显式指定**生效）· inspect or transfer Story ownership\n\n"
+        "- assign: 指派 / 撤销需求或缺陷的**负责人**（assignee=profile id；空串 = 撤销；"
+        "判据与 HTTP 接口同源 = 项目 maintainer 档）· assign or unassign the person doing it\n"
         "审批类动作（删除 / 归档 / 审批放行）不在本工具内："
         "story_delete / story_archive / story_approval 各自独立，风险不同档。"
     ),
@@ -948,7 +1021,7 @@ STORY_TOOL_DEF: dict[str, Any] = {
                 "type": "string",
                 "enum": list(STORY_ACTIONS),
                 "description": (
-                    "操作类型 · Action: create / list / view / bind / flow_bind / owner"
+                    "操作类型 · Action: create / list / view / bind / flow_bind / owner / assign"
                 ),
             },
             "entity": {
@@ -1000,8 +1073,8 @@ STORY_TOOL_DEF: dict[str, Any] = {
             "assignee": {
                 "type": "string",
                 "description": (
-                    "任务负责 Agent profile ID（仅 create 的 entity='task'，"
-                    "用于多 Agent 协作 knock）· assignee"
+                    "负责人 profile ID：create 的 entity='task' 用它建任务；"
+                    "assign 用它指定新负责人（空串 = 撤销指派）· assignee"
                 ),
             },
             "project": {

@@ -156,6 +156,22 @@ def test_assign_to_same_person_is_a_noop(world):
     assert len(world.events(issue_id)) == events_before, "无变化不写事件"
 
 
+def test_issue_without_project_is_refused(world):
+    """没有项目 ⇒ 第 3 级角色判定会被整级跳过 ⇒ 必须 fail closed，不能默认放行。"""
+    # 未挂项目的 Issue 只能来自历史行（create 已强制要求 project_id）⇒ 直接落一行
+    world.conn.execute(
+        "INSERT INTO issues (id, title, content, status, project_id) VALUES (?, ?, '', 'open', '')",
+        ("issue-legacy-1", "未挂项目的需求"),
+    )
+    world.conn.commit()
+    issue_id = "issue-legacy-1"
+
+    out = world.assign("agent-a2", issue_id, "agent-a")
+    assert not out.ok
+    assert out.code == "invalid_argument"
+    assert world.row(issue_id)["assignee"] == ""
+
+
 def test_idempotent_replay_writes_one_event(world):
     issue_id = world.issue()
     first = world.assign("agent-a2", issue_id, "agent-b", idempotency_key="idem-1")
