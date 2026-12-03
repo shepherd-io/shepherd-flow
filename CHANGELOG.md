@@ -33,6 +33,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   invalid values (fail-safe), so a bad config degrades to the old visible behaviour
   with one WARN instead of failing the turn. Rollback = set the key back to `txt`;
   no code revert needed.
+- **CoT tool rows carry the emoji in the title, not on the card** (2026-12-03) — the
+  card-drawn `icon` is invisible on mobile, so `TOOL_CALL_START` no longer sends the
+  field and the title is `{emoji} {label}: {args}` (group chats omit the args). One
+  icon per row, always visible. `feishu_cot.TOOL_ICON` restores the drawn icon if set.
 
 ### Added
 

@@ -65,6 +65,11 @@ MODES = (MODE_TXT, MODE_COT)
 #: 未声明 / 拼错时不改变现有可见行为，是唯一安全的默认。
 MODE_FALLBACK = MODE_TXT
 
+#: 卡片自绘图标（``icon`` 字段）的取值。空串 = **不发这个字段**，卡片不画图标。
+#: 用户 2026-12-03 裁定：手机上那个绘制出来的图标看不见，emoji 改由标题承载
+#: （``{emoji} {工具名}: {参数}``）——一行只有一个图标，且移动端一定可见。
+TOOL_ICON = ""
+
 # ── 平台硬限制 · Platform limits（来源见模块 docstring）─────────────────
 #: 单批事件数上限（超限整批被拒）
 MAX_EVENTS_PER_BATCH = 50
@@ -506,16 +511,16 @@ class CotSession:
         cid = self._normalize_call_id(call_id, tool_name)
         self._inflight[cid] = tool_name
         self._open_by_name.setdefault(tool_name, []).append(cid)
-        self._push(_make_event(
-            EV_TOOL_CALL_START,
-            {
-                "toolCallId": cid,
-                "icon": "default",
-                "title": title or tool_name,
-                "toolCallName": tool_name,
-            },
-            timestamp=self._next_ts(),
-        ))
+        payload: dict[str, Any] = {
+            "toolCallId": cid,
+            "title": title or tool_name,
+            "toolCallName": tool_name,
+        }
+        # 卡片自绘图标（``icon: "default"``）在手机上不可见 ⇒ 用户裁定取消绘制
+        # （2026-12-03）。emoji 改由标题承载（图标 + 工具名 + 参数），一行一个图标。
+        if TOOL_ICON:
+            payload["icon"] = TOOL_ICON
+        self._push(_make_event(EV_TOOL_CALL_START, payload, timestamp=self._next_ts()))
         if args_preview:
             self._push(_make_event(
                 EV_TOOL_CALL_ARGS,

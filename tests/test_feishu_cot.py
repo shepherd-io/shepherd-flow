@@ -273,10 +273,10 @@ class TestCotPrivateChat:
         call = adapter.payloads("TOOL_CALL_START")[0]
         assert call["toolCallId"] == "t1"
         assert call["toolCallName"] == "read_file"
-        assert call["icon"] == "default"
+        assert "icon" not in call, "卡片不再自绘图标：移动端看不见（emoji 在标题里）"
         assert call["title"], "标题取状态层的工具标签（不许空）"
         assert "a.py" in call["title"], "参数并入标题：ARGS 的纯文本预览客户端解析不出结构"
-        assert "📖" not in call["title"], "标题不带 emoji：卡片自己画图标，避免一行两个图标"
+        assert call["title"].startswith("📖 "), "emoji 回到标题：卡片不画图标，标题必须自带"
         assert "TOOL_CALL_ARGS" not in adapter.event_types(), "参数已在标题里，不再重复发 ARGS"
 
     def test_timestamps_strictly_increasing_and_content_is_json_string(self, home):
