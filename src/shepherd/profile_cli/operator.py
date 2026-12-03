@@ -357,17 +357,29 @@ def judge(
         return Decision(allowed=True, audit=True)
 
     # agent：改自己 / 改别人 / 重启任何人 一律拒绝
+    offender = _offender_label(operator)
     if is_self:
         body = (
-            f"非管理员（{operator.profile} · role={operator.role_or_standard}）不得{verb_self}"
+            f"{offender}不得{verb_self}"
             f"—— 自改 / 自重启会把正在回答的这一回合挟断。{admin_hint}"
         )
     else:
         body = (
-            f"非管理员（{operator.profile} · role={operator.role_or_standard}）不得{verb_cross}"
+            f"{offender}不得{verb_cross}"
             f"（目标 {target_profile}）。{admin_hint}"
         )
     return Decision(allowed=False, reason=prefix + body, exit_code=exit_code)
+
+
+def _offender_label(operator: Operator) -> str:
+    """报文里的「你是谁、凭什么被拒」· How to name the refused caller.
+
+    「声称是管理员但证不出来」不能写成「非管理员（… role=platform-admin）」——
+    同一句里既否定又标注 admin，读起来自相矛盾；这里改成直说「声称 X 但未被证明」。
+    """
+    if operator.identity_unknown and operator.role_or_standard == ROLE_PLATFORM_ADMIN:
+        return f"{operator.profile} 声称 role=platform-admin 但身份未被证明（按 agent 对待），"
+    return f"非管理员（{operator.profile} · role={operator.role_or_standard}）"
 
 
 # ── 留痕 · Audit ───────────────────────────────────────────────────────

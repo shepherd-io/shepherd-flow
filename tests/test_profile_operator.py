@@ -204,3 +204,25 @@ def test_matrix(who, target, kwargs, allowed, exit_code, audit, needle, action):
     assert decision.audit is audit
     if needle:
         assert needle in decision.reason
+
+
+def test_unproven_admin_is_not_labelled_non_admin():
+    """声称 admin 但证不出来：报文说「声称…未被证明」，不能写成「非管理员（… role=platform-admin）」。
+
+    同一句话里既否定又标注 admin，读起来是自相矛盾的（实测 2026-12-03 拒信就是这样）。
+    """
+    claimed = operator_mod.Operator(
+        kind=operator_mod.KIND_AGENT,
+        profile="admin",
+        role="platform-admin",
+        unit="shepherd-alpha.service",
+        proven=False,
+        detail="单元不符：实际进程在 shepherd-alpha.service",
+    )
+    decision = operator_mod.judge(
+        claimed, "alpha", action="set", allow_other=True, reason="运维"
+    )
+    assert decision.allowed is False
+    assert decision.exit_code == operator_mod.EXIT_IDENTITY_UNKNOWN
+    assert "声称 role=platform-admin 但身份未被证明" in decision.reason
+    assert "非管理员" not in decision.reason
