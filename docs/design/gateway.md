@@ -428,6 +428,12 @@ DM 与升级前的群聊会话照旧命中）；话题绑定**另起一张表** 
   锚点为空/不该显示时宁可不显示，也不显示错地方。
 - **失败只降级**：创建失败 ⇒ 私聊回落文本工具组、群聊静默（日志带平台 `code/msg`）；
   追加/收尾失败 ⇒ 只记日志。**任何 CoT 故障都不影响工具执行与最终回复**。
+- **孤儿状态文件只记真 ID，测试必须隔离**：`data/feishu-cot-open.json` 是在途气泡的
+  唯一凭据，启动时逐条补 `RUN_ERROR + complete`；写进去的 ID 一旦是假的（mock 对象），
+  每次启动都会重试一次注定失败的 HTTP。两道闸：`_register_orphan()` 拒绝 `<…>` /
+  `MagicMock` 形态的 ID；`tests/conftest.py` 的 autouse fixture 把
+  `SHEPHERD_FEISHU_COT_STATE` 钉到临时目录、并在每个用例前后清空会话登记表
+  （登记表泄漏会让后跑用例以为气泡还开着，从而吞掉它的文本工具组）。
 - **收尾靠投递事实**：`on_delivered(kind=response)` 才 `RUN_FINISHED` + `complete` ——
   语义是「用户已经看得见答案」；另有异常收尾（`RUN_ERROR`）、空闲兜底（15 分钟无事件
   且无在途工具）、重启后孤儿补收尾（运行时文件 `data/feishu-cot-open.json`）。

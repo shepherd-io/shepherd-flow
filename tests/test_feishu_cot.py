@@ -802,3 +802,35 @@ class TestAdapterEndpoints:
         _patch_client(monkeypatch, _Boom([]))
         assert asyncio.run(feishu_adapter.cot_create("oc_dm")) is None
         assert "network down" in feishu_adapter.last_cot_error
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 9 · 运行态文件不许被测试污染 · Never pollute the instance state file
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestOrphanStateGuards:
+    """2026-12-03 实例事故：没隔离 SHEPHERD_HOME 的测试把 MagicMock 写进了
+    ``<实例>/data/feishu-cot-open.json``，每次网关启动都拿假 ID 补收尾、稳定刷 WARN.
+    """
+
+    def test_mock_cot_id_is_never_registered(self, tmp_path):
+        state = tmp_path / "feishu-cot-open.json"
+        fc.set_state_path(str(state))
+        session = SimpleNamespace(
+            chat_id="oc_test",
+            cot_id="<MagicMock name='mock.cot_create_sync().get()' id='1'>",
+            message_id="<MagicMock name='mock.cot_create_sync().get()' id='1'>",
+        )
+        fc._register_orphan(session)
+        assert not state.exists(), "mock ID 一个字节都不许落盘"
+
+    def test_real_cot_id_is_still_registered(self, tmp_path):
+        state = tmp_path / "feishu-cot-open.json"
+        fc.set_state_path(str(state))
+        session = SimpleNamespace(
+            chat_id="oc_dm", cot_id="7715072041908472763", message_id="om_1"
+        )
+        fc._register_orphan(session)
+        data = json.loads(state.read_text(encoding="utf-8"))
+        assert data["oc_dm"]["cot_id"] == "7715072041908472763"

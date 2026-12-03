@@ -138,6 +138,42 @@ def _isolate_runtime_db(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_cot_state_file(tmp_path, monkeypatch):
+    """把 CoT 孤儿收尾状态文件钉到临时目录.
+
+    Why this is autouse: ``feishu_cot._register_orphan()`` 在**每次拿到 cot_id 时**
+    都会落盘。测试里用 MagicMock 冒充适配器（``cot_create_sync().get()`` 返回
+    MagicMock）就会把 ``<MagicMock …>`` 写成 cot_id —— 没隔离时直接写进
+    ``<实例>/data/feishu-cot-open.json``，于是**每次网关启动**都拿假 ID 去补收尾，
+    稳定刷 WARN 且永远收不掉（2026-12-03 实例文件里实测 3 条 oc_test/oc_demo）。
+
+    两条入口一起钉：环境变量（``state_path()`` 调用期读）＋ 模块级全局 override
+    （``set_state_path()`` 是进程级全局，用例之间会泄漏）。
+    """
+    monkeypatch.setenv(
+        "SHEPHERD_FEISHU_COT_STATE", str(tmp_path / "feishu-cot-open.json")
+    )
+    for name in ("shepherd.gateway.feishu_cot", "src.shepherd.gateway.feishu_cot"):
+        try:
+            module = importlib.import_module(name)
+        except Exception:  # pragma: no cover - the src.* alias is optional
+            continue
+        module.set_state_path("")
+        # 登记表也是进程级全局：上个用例留下的 CotSession 会让本用例
+        # ``tool_start()`` 直接返回 True（以为气泡还开着），文本工具组就不发了
+        # —— 实测表现为 test_status_reporter 的「一条消息」用例随执行顺序红/绿。
+        module.reset()
+    yield
+    for name in ("shepherd.gateway.feishu_cot", "src.shepherd.gateway.feishu_cot"):
+        try:
+            module = importlib.import_module(name)
+        except Exception:  # pragma: no cover
+            continue
+        module.set_state_path("")
+        module.reset()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_memory_db(tmp_path, monkeypatch):
     """Point the **memory** DB at a temp file so tests never create/write the
     developer's ``~/.shepherd/data/memory.db``（出口同为 ``SHEPHERD_DB_PATH``）."""

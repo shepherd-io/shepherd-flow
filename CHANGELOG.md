@@ -151,6 +151,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   case that no amount of re-reading the generator can find. Emergency drop-ins
   (`<unit>.d/99-startup-notify-venv.conf`) are a stopgap; the documented end state is a
   regenerated unit, after which the drop-in is redundant and can be deleted.
+- **CoT orphan-recovery state file was being polluted by tests** — a test that swapped in
+  a mock adapter (whose `cot_create_sync().get()` returns a `MagicMock`) had no
+  `SHEPHERD_HOME` isolation, so the mock object was serialised as a `cot_id` into
+  `<instance>/data/feishu-cot-open.json`. Every gateway start then tried to close those
+  fake bubbles (`oc_test`, `oc_demo`), failed, and kept the entries — a permanent WARN
+  on boot. Three fixes: an autouse fixture pins `SHEPHERD_FEISHU_COT_STATE` to a temp
+  path and resets the in-process session registry per test (a leaked session also made
+  later tests believe a bubble was still open, swallowing their text tool group);
+  `_register_orphan()` refuses ids that look like mocks (`<…>` / `MagicMock`); and the
+  three stale entries were removed from the live files.
 
 ## [0.1.0] - 2026-07-01
 

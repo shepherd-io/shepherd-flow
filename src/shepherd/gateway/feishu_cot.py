@@ -298,7 +298,17 @@ def _save_state(data: dict[str, dict]) -> None:
 
 def _register_orphan(session: CotSession) -> None:
     """创建成功 ⇒ 记下 cot_id/message_id（进程死了下次补收尾）."""
-    if not session.cot_id:
+    cot_id = str(session.cot_id or "")
+    if not cot_id:
+        return
+    # 平台 cot_id 是纯数字串。``<MagicMock …>`` 这类**必须**拦在门外：
+    # 一旦写进生产状态文件，每次网关启动都会拿它去补收尾，稳定刷 WARN 且永远收不掉
+    # （2026-12-03 实测：测试没隔离 SHEPHERD_HOME，往实例文件写了 3 条假记录）。
+    if "<" in cot_id or "MagicMock" in cot_id:
+        logger.warning(
+            "CoT 运行态登记跳过：cot_id 不像平台 ID（%r）—— 疑似 mock / 未初始化",
+            cot_id,
+        )
         return
     with _state_lock:
         data = _load_state()
