@@ -130,7 +130,13 @@
 
 **`restart` 与就绪判定**：单元名由 `deploy/service_unit.py` 的单真源派生，不在 CLI 里另拼。三条硬规则：
 
-1. **默认拒绝自重启** —— `SHEPHERD_PROFILE` 指向自己时，`--allow-self` 之外一律拒绝；`--allow-self` 另需 TTY（人类在终端）。理由：重启自己会把「正在回答的这条消息」掐断，而调用方拿不到任何结论。
+1. **权限走四档矩阵**（与 `set` **共用** `profile_cli/operator.py` 的同一套判据，见 §2.4）：
+   `human`（终端、无 `SHEPHERD_PROFILE`）与 `admin`（`role: platform-admin` 且 cgroup
+   单元证明通过）可以重启任何 profile；`admin` 跨 profile 需 `--allow-other --reason`
+   并写 `audit.db`（**不再要求 TTY**）；`agent`（其余已声明身份）重启自己或别人**一律
+   拒绝** —— 自重启会把「正在回答的这一条消息」掐断，而调用方拿不到任何结论。
+   **没有 `--allow-self`**：自重启闸已被角色闸取代（human / admin 自重启本就放行，
+   agent 有这个开关也不许），留一个永远不起作用的开关只会误导。
 2. **就绪不是 `active`** —— `systemctl is-active` 只说明进程活着。就绪判据是「单元 active **且** 该 profile 的就绪文件时间戳晚于重启时刻」，超时打印日志尾部。
 3. **一号多 profile 时拒绝盲重启** —— 单元若服务多个身份，必须显式指定单元名。
 
@@ -209,12 +215,55 @@
 - `human` —— 能力与成本边界（模型、窗口、输出预算、工具面、安全档、部署）；
 - `none` —— 所有凭据（只许写 `*_env` **引用**）、单元路径、平台端点。
 
-**这条边界是护栏，不是鉴权。** 同一 OS 用户下，CLI 拦不住有意越权；它的价值是「误触被挡住、越权留痕」。真正的安全边界在单元的环境文件权限、审批引擎与工具执行层。把护栏写成安全模型，就是谎报安全。
+**这条边界是护栏，不是鉴权。** 同一 OS 用户下，CLI 拦不住有意越权；`role` 声明与
+cgroup 证明都是**同一台机器上的自证**，不是凭据学鉴权（能改写自身 cgroup 视角的进程
+一样骗得过它）。它的价值是「误触被挡住、越权留痕」，并且把「谁能自改配置」从「所有羊」
+收窄到「管理员与人类」。真正的安全边界在单元的环境文件权限、审批引擎与工具执行层。
+把护栏写成安全模型，就是谎报安全。
 
-**实现位置**（`profile_cli/set.py` + `profile_cli/yaml_edit.py`）：
+**操作者身份 = profile 声称 + cgroup 证明**（2026-12 修订）
 
-- **操作者档位**：交互式终端且没有 `SHEPHERD_PROFILE` ⇒ `human`；其余 ⇒ `agent`。`agent` 写 `human` 档键一律拒绝（「请人类在终端执行」），`none` 档任何身份都拒绝。档位由这张表查出来，`set` 里**没有**按键名写的黑名单。
-- **目标身份**：`--profile` 缺省取 `$SHEPHERD_PROFILE`，两者都没有 ⇒ 拒绝；非终端且没有操作者身份 ⇒ 拒绝（不接受匿名写入）。有自身身份时写**别人**的 profile 必须 `--allow-other --reason "<一句话>"`，且非 TTY（无人值守）一律拒绝；放行时写 `audit.db` 的 `self_guard_events`（`tool_name=profile.set`，含操作者 / 目标 / 理由 / 键清单）。
+只看 `$SHEPHERD_PROFILE` 等于没有闸：任何进程 `export SHEPHERD_PROFILE=<管理员>` 就能
+冒充管理员。所以 `platform-admin` 必须**同时**满足：
+
+1. 该 profile 的 `profile.yaml` **显式**声明 `role: platform-admin`；
+2. `$SHEPHERD_PROFILE` 声称的身份与 `/proc/self/cgroup` 证明的实际单元一致 ——
+   取 cgroup 路径末段的单元名，它必须 ∈ `resolve_unit_candidates()` 的候选表
+   （规范名与历史 `-gateway` 形态都认，见 §2.2）。
+
+任一步失败 ⇒ **fail-closed**：按 `agent` 对待，并打印**具体原因**（读不到 cgroup /
+单元不符 / role 读不到），不静默降级。容器或非 systemd 环境天然读不到 cgroup ⇒
+同样 fail-closed，但报文要说清「本环境无法证明身份」—— 那是「证不出来」，不是
+「身份一定错」。
+
+**四档矩阵**（`set` 与 `restart` **完全一致**，判据只有一份：`profile_cli/operator.py`）：
+
+| 档位 | 判据 | 改自己 / 重启自己 | 改别人 / 重启别人 |
+|---|---|---|---|
+| `human` | 无 `SHEPHERD_PROFILE` 且有 TTY | 放行 | 放行 |
+| `admin` | `role: platform-admin` **且**单元证明通过 | 放行（外部守卫兜底） | 需 `--allow-other --reason`（**不要 TTY**）+ `audit.db` |
+| `agent` | 其余已声明身份（含 `skill-admin`） | **拒绝**，提示交给管理员 | **拒绝** |
+| `anonymous` | 无 TTY 且无身份 | 拒绝 | 拒绝 |
+
+- **agent 也不能改自己**：自改 / 自重启会把「正在回答的这一回合」挟断，而且把「谁改的」
+  从管理员变成被改者，留痕价值下降。报文点名一个**真实存在**的 `platform-admin`
+  （`请让管理员 <id> 执行，或人类在终端操作`），没有声明管理员时如实说「平台管理员」。
+- `skill-admin` **不**给跨 profile 权力 —— 它不是实例管理员。将来若要给，走**显式白名单**，
+  不按 role 前缀匹配。
+- 凭据类键对**任何**身份都不放开（schema 的 `none` 档）：`*_token` 只能以 `*_env`
+  引用形式出现。
+- **审计**：管理员每次跨 profile 写入 / 重启都写 `self_guard_events`，行内记
+  `operator` / `role` / `unit` / `target` / `keys` / `reason` / `ts`（`unit` 列为 2026-12
+  新增，老库自动补列）。手改 YAML 绕过 CLI 不会被记 —— 所以「能用 CLI 就别手改」。
+- **退出码**：`0` 成功 / `2` 配置或权限拒绝 / `3` 身份无法确定（含目标 profile 不存在）。
+
+**实现位置**（`profile_cli/set.py` + `profile_cli/restart.py` + `profile_cli/operator.py`
++ `profile_cli/yaml_edit.py`）：
+
+- **身份解析**：`operator.resolve_operator()` 是唯一解析点（`tty` / `cgroup` / `environ`
+  可注入，便于测试），`operator.judge()` 是唯一矩阵判定点。两个命令都只消费结论，
+  不允许各写一套。
+- **目标身份**：`--profile` 缺省取 `$SHEPHERD_PROFILE`，两者都没有 ⇒ 拒绝。
 - **未知键分三类报文**（不能一律说「未知键」）：凭据模式命中（`*_token*` / `*_secret*` / `*_api_key*`、值形态像明文凭据）⇒ 提示改写成 `<key>_env` 并把值放进 `profile.env`（600）；豁免命名空间命中 ⇒ 「动态 / 平台所有，不支持 set，请直接编辑 profile.yaml」；其余 ⇒ 「未知键」+ 最近似候选。**凭据判据优先于豁免判据**（`deployment.flute.flute_token` 应被说成凭据，而不是「命名空间不支持」）。
 - **最小 diff**：`yaml_edit.py` 用 `yaml.compose()` 的 `start_mark`/`end_mark` 做文本区间替换，注释与键序逐字不变；键不存在 ⇒ 按父块缩进插入；父块不存在 ⇒ 文件末尾追加新块。anchor / alias / 多文档 / 多行标量 / 重复键 / 覆盖对象 ⇒ **拒绝**（不猜）。写完全文回读比对，结构不符即不落盘。
 - **写前校验**：`_deep_merge` 到合并视图跑 `validate_config`，**error ⇒ 不写**（含备份）；warning 打印放行。落盘走「`flock(profile.yaml.lock)` → 同目录 tmp → `fsync` → `os.replace`」，备份 `profile.yaml.bak.<ts>` 保留最近 10 份。

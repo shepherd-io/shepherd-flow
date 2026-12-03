@@ -10,10 +10,13 @@
    退出，不写。
 3. **权限照 schema 的 ``writable_by`` 查表**，本模块不写 if-else 黑名单：
    ``agent``（普通调参）/ ``human``（能力与成本边界）/ ``none``（凭据、单元路径、
-   平台端点）。操作者档位：交互式终端（无 ``SHEPHERD_PROFILE``）= human；
-   否则 = agent。
-4. **默认只能改自己**：``--profile`` 缺省取 ``$SHEPHERD_PROFILE``；跨 profile 需
-   ``--allow-other --reason "…"``、人类在终端（TTY）、并写 ``audit.db``。
+   平台端点）。**操作者档位**由 :mod:`profile_cli.operator` 判定（身份 = 声称 + cgroup
+   证明）：``human``（终端无身份）与 ``admin``（platform-admin 且证明通过）都能写
+   ``human`` 档键；``agent``（其余已声明身份）**连自己的配置也不许改** —— 交叉验证见
+   §2.4 的矩阵。
+4. **跨 profile 只有管理员能做**：``--allow-other --reason "…"``（**不再要求 TTY**），
+   并写 ``audit.db``（操作者 / 角色 / 单元 / 目标 / 键清单 / 理由 / 时间）。非管理员改
+   自己、改别人一律拒绝并提示交给管理员；匿名调用（无身份无 TTY）一律拒绝。
    两者都定不出目标 ⇒ 拒绝。
 5. **密钥只许写 ``*_env`` 引用**：明文凭据（键名或值形态命中）报错并给出改法
    （值放 ``profile.env``，600）。
@@ -23,7 +26,7 @@
    同目录 tmp + ``fsync`` + ``os.replace``；备份 ``profile.yaml.bak.<ts>`` 保留最近 10 份。
 
 退出码：``0`` 成功（含 ``--dry-run``）/ ``2`` 拒绝（权限、未知键、校验失败、写冲突）/
-``3`` profile 不存在。
+``3`` 目标 profile 不存在或操作者身份证不出来。
 
 Design: docs/design/configuration.md
 """
@@ -51,10 +54,19 @@ from ..config_validator import format_errors, validate_config
 from ..deploy.service_unit import resolve_unit_name
 from . import filesystem as fs
 from . import yaml_edit
+from .operator import (
+    EXIT_IDENTITY_UNKNOWN,
+    Operator,
+    judge,
+    platform_admin_hint,
+    record_admin_action,
+    resolve_operator,
+)
+from .operator import is_tty as _operator_is_tty
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
-EXIT_NO_PROFILE = 3
+EXIT_NO_PROFILE = EXIT_IDENTITY_UNKNOWN
 
 #: 备份保留份数 · How many ``profile.yaml.bak.<ts>`` files to keep.
 BACKUP_KEEP = 10
@@ -125,33 +137,27 @@ def run(args) -> int:
         )
         return EXIT_NO_PROFILE
 
-    operator = (os.environ.get("SHEPHERD_PROFILE") or "").strip()
-    tty = _is_tty()
+    operator = resolve_operator(base_dir, tty=_is_tty())
 
-    # ① 操作者身份闸：非终端 + 无身份 = 匿名调用，拒绝
-    if not operator and not tty:
-        return _refuse(
-            "无法确定操作者身份：非终端调用必须设置 ``SHEPHERD_PROFILE``"
-            "（配置写入不接受匿名调用）"
-        )
+    # ① 身份闸：矩阵判定（human / admin / agent / anonymous）—— 判据在 operator.py，
+    #    本模块只消费结论；拒绝时把「为什么是这个档」原样打出来（不静默降级）。
+    decision = judge(
+        operator,
+        profile_id,
+        action="set",
+        allow_other=bool(getattr(args, "allow_other", False)),
+        reason=(getattr(args, "reason", "") or "").strip(),
+        admin_hint=platform_admin_hint(base_dir),
+    )
+    if not decision.allowed:
+        return _refuse(decision.reason, code=decision.exit_code)
 
-    # ② 跨 profile 闸：--allow-other + --reason + TTY + 审计
-    cross = bool(operator) and profile_id != operator
-    if cross:
-        if not getattr(args, "allow_other", False):
-            return _refuse(
-                f"跨 profile 写入需要 ``--allow-other --reason \"…\"``"
-                f"（当前身份 {operator}，目标 {profile_id}）"
-            )
-        if not (getattr(args, "reason", "") or "").strip():
-            return _refuse("跨 profile 写入必须给出 ``--reason``（一句话说明为什么改别人的配置）")
-        if not tty:
-            return _refuse("跨 profile 写入需要人类在终端（TTY）：无人值守调用不得改他人配置")
+    # ② 操作者档位（护栏，不是鉴权 —— docs/design/configuration.md §2.4）
+    #    human 与 admin 同档（都能写 human 档键）；agent 档已被上一道闸整体挡住，
+    #    但 schema 三档是独立契约，这里的查表不因「暂时走不到」而删。
+    tier = "human" if (operator.is_human or operator.is_admin) else "agent"
 
-    # ③ 操作者档位（护栏，不是鉴权 —— docs/design/configuration.md §2.4）
-    tier = "human" if (not operator and tty) else "agent"
-
-    # ④ 逐条检查：权限三档 + 取值
+    # ③ 逐条检查：权限三档 + 取值
     assignments: list[Assignment] = []
     problems: list[str] = []
     for item in args.assignments:
@@ -177,7 +183,7 @@ def run(args) -> int:
                     base_dir=base_dir,
                     assignments=assignments,
                     operator=operator,
-                    cross=cross,
+                    audit=decision.audit,
                     reason=(getattr(args, "reason", "") or "").strip(),
                     dry_run=bool(getattr(args, "dry_run", False)),
                     quiet=bool(getattr(args, "quiet", False)),
@@ -199,15 +205,12 @@ def _resolve_target(args) -> str | None:
 
 def _is_tty() -> bool:
     """当前进程是否连着终端（「人类在终端」的判据）· Is stdin a TTY?"""
-    try:
-        return bool(sys.stdin.isatty())
-    except Exception:  # noqa: BLE001 - 取不到就当不是终端（fail-closed）
-        return False
+    return _operator_is_tty()
 
 
-def _refuse(message: str) -> int:
+def _refuse(message: str, code: int = EXIT_REFUSED) -> int:
     print(f"✗ 拒绝写入 · {message}", file=sys.stderr)
-    return EXIT_REFUSED
+    return code
 
 
 # ── 逐条检查：权限三档 + 取值 · Per-key gating ─────────────────────────
@@ -383,8 +386,8 @@ def _apply_locked(
     profile_id: str,
     base_dir: str,
     assignments: list[Assignment],
-    operator: str,
-    cross: bool,
+    operator: Operator,
+    audit: bool,
     reason: str,
     dry_run: bool,
     quiet: bool,
@@ -452,8 +455,8 @@ def _apply_locked(
         _print_effects(profile_id, base_dir, assignments)
         return EXIT_OK
 
-    # ④ 越权留痕（跨 profile 才写；审计失败不阻断，只喊一声）
-    if cross:
+    # ④ 越权留痕（管理员跨 profile 才写；审计失败不阻断，只喊一声）
+    if audit:
         _audit(operator, profile_id, assignments, reason)
 
     # ⑤ 备份 → 原子替换（同目录 tmp + fsync + os.replace）
@@ -539,29 +542,16 @@ def _print_effects(profile_id: str, base_dir: str, assignments: list[Assignment]
 
 
 def _audit(
-    operator: str, target_profile: str, assignments: list[Assignment], reason: str
+    operator: Operator, target_profile: str, assignments: list[Assignment], reason: str
 ) -> None:
-    """跨 profile 写入留痕（``audit.db`` 的 ``self_guard_events``）."""
-    try:
-        from ..security.roles import get_profile_role
-        from ..security.self_guard import GuardResult, audit_allow
-    except Exception as exc:  # noqa: BLE001 - 导入失败不该阻断写盘
-        print(f"⚠️ 审计模块不可用（已继续，但越权留痕缺失）：{exc}", file=sys.stderr)
-        return
-    keys = ",".join(item.path for item in assignments)
-    result = GuardResult(
-        category="profile_config",
-        decision="allow",
-        reason=f"跨 profile 写配置：{reason}｜键: {keys}",
-        matched=keys,
-        operator=operator,
-        operator_role=get_profile_role(operator),
-        target_class="profile_config",
+    """管理员跨 profile 写配置的留痕出口 · Audit one admin cross-profile write."""
+    record_admin_action(
+        operator,
+        tool_name="profile.set",
+        target=f"profiles/{target_profile}/profile.yaml",
+        keys=",".join(item.path for item in assignments),
+        reason=reason,
     )
-    try:
-        audit_allow("profile.set", f"profiles/{target_profile}/profile.yaml", result)
-    except Exception as exc:  # noqa: BLE001 - 审计失败不改变写入结果
-        print(f"⚠️ 审计写入失败（已继续，但越权留痕缺失）：{exc}", file=sys.stderr)
 
 
 # ── 备份与原子写 · Backup + atomic write ────────────────────────────────

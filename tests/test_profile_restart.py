@@ -1,19 +1,24 @@
-"""``shepherd profile restart`` —— 重启 + **就绪判定**（本卡验收）.
+"""``shepherd profile restart`` —— 重启 + **就绪判定** + 权限矩阵（本卡验收）.
 
-钉住四件事：
+钉住五件事：
 
-1. **单元名单真源**：走 ``deploy/service_unit.resolve_unit_name``（``platform-admin``
-   ⇒ ``shepherd-listener.service``，其余 ⇒ ``shepherd-<profile>.service``），CLI 不另拼。
-2. **默认拒绝自重启**；``--allow-self`` 另需 TTY。
+1. **单元名单真源**：走 ``deploy/service_unit.resolve_unit_candidates``（``platform-admin``
+   ⇒ ``shepherd-listener.service``，其余 ⇒ ``shepherd-<profile>.service`` / 历史
+   ``-gateway`` 形态），CLI 不另拼。
+2. **权限四档**（判据与 ``set`` 共用 ``profile_cli.operator``）：human / admin 可重启任何
+   profile；admin 跨 profile 要 ``--allow-other --reason`` 并留痕；agent 重启自己或别人
+   一律拒绝；匿名拒绝；冒充 admin（单元不符）与读不到 cgroup 都 fail-closed。
 3. **就绪不是 active**：单元 active **且** ``gateway.ready.json`` 的 ``updated_at``
    晚于重启时刻、且 ``ready: true``；超时 ⇒ 打印 journal 末 20 行、退出码 4。
-4. **一号多 profile 拒绝盲重启**（要求显式 ``--unit``）；退出码 ``0/2/4`` 各归其位。
+4. **一号多 profile 拒绝盲重启**（要求显式 ``--unit``）；退出码 ``0/2/3/4`` 各归其位。
+5. **审计**：admin 的跨 profile 重启在动手前写 ``audit.db``。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -21,6 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from shepherd.profile_cli import operator as operator_mod
 from shepherd.profile_cli import profile as profile_cmd
 from shepherd.profile_cli import restart as restart_cmd
 
@@ -56,7 +62,30 @@ def home(tmp_path, monkeypatch) -> Path:
     _write(base / "profiles" / "beta" / "profile.yaml", STANDARD.format(name="贝塔"))
     monkeypatch.delenv("SHEPHERD_PROFILE", raising=False)
     monkeypatch.setattr(restart_cmd, "_is_tty", lambda: True)
+    monkeypatch.setenv("SHEPHERD_AUDIT_DB_PATH", str(tmp_path / "audit.db"))
     return base
+
+
+def _cgroup(unit: str) -> str:
+    return f"0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}"
+
+
+def _as(monkeypatch, profile: str, unit: str) -> None:
+    """以 ``profile`` 身份、从 ``unit`` 单元调用 · Impersonate a profile from a unit."""
+    monkeypatch.setenv("SHEPHERD_PROFILE", profile)
+    monkeypatch.setattr(operator_mod, "cgroup_text", lambda: _cgroup(unit))
+
+
+def _as_agent(monkeypatch, profile: str = "alpha") -> None:
+    _as(monkeypatch, profile, f"shepherd-{profile}.service")
+
+
+def _as_admin(monkeypatch, profile: str = "admin") -> None:
+    _as(monkeypatch, profile, "shepherd-listener.service")
+
+
+def _add_admin(home: Path, profile: str = "admin") -> None:
+    _write(home / "profiles" / profile / "profile.yaml", ADMIN.format(name=profile))
 
 
 def _ns(base: Path, **kwargs) -> argparse.Namespace:
@@ -65,7 +94,8 @@ def _ns(base: Path, **kwargs) -> argparse.Namespace:
         "profile_action": "restart",
         "id": "alpha",
         "unit": None,
-        "allow_self": False,
+        "allow_other": False,
+        "reason": "",
         "timeout": 2.0,
         "base_dir": str(base),
     }
@@ -206,33 +236,138 @@ def test_restart_command_failure_exits_4(home, fake, capsys):
     assert system.restarted_units() == ["shepherd-alpha.service"]
 
 
-# ── 2. 自重启闸 ─────────────────────────────────────────────────────
+# ── 2. 权限矩阵（human / admin / agent / anonymous）──────────────────
 
 
-def test_restart_self_is_refused_by_default(home, fake, monkeypatch, capsys):
+def test_human_may_restart_any_profile(home, fake, capsys):
+    """human（终端、无 SHEPHERD_PROFILE）：重启自己 / 重启别人都放行."""
     system = fake()
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+    _marker(home, "alpha", updated_at=time.time() + 5)
+    assert _restart(home, id="alpha") == 0
+    _marker(home, "beta", updated_at=time.time() + 5)
+    assert _restart(home, id="beta") == 0
+    assert system.restarted_units() == ["shepherd-alpha.service", "shepherd-beta.service"]
+
+
+def test_agent_restart_self_is_refused(home, fake, monkeypatch, capsys):
+    """普通羊重启自己 ⇒ 拒绝（会把正在回答的这一回合挟断），并且连 systemctl 都没碰."""
+    system = fake()
+    _as_agent(monkeypatch, "alpha")
     assert _restart(home, id="alpha") == 2
     err = capsys.readouterr().err
-    assert "默认拒绝自重启" in err
-    assert system.calls == []  # 连 systemctl 都没碰
-
-
-def test_allow_self_without_tty_is_refused(home, fake, monkeypatch, capsys):
-    system = fake()
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
-    monkeypatch.setattr(restart_cmd, "_is_tty", lambda: False)
-    assert _restart(home, id="alpha", allow_self=True) == 2
-    assert "TTY" in capsys.readouterr().err
+    assert "请让管理员" in err
     assert system.calls == []
 
 
-def test_allow_self_with_tty_proceeds(home, fake, monkeypatch):
+def test_agent_restart_other_is_refused(home, fake, monkeypatch, capsys):
     system = fake()
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+    _as_agent(monkeypatch, "alpha")
+    assert _restart(home, id="beta", allow_other=True, reason="想把 beta 踢起来") == 2
+    err = capsys.readouterr().err
+    assert "不得重启别人的 profile" in err
+    assert system.calls == []
+
+
+def test_anonymous_restart_is_refused(home, fake, monkeypatch, capsys):
+    system = fake()
+    monkeypatch.setattr(restart_cmd, "_is_tty", lambda: False)
+    assert _restart(home, id="alpha") == 2
+    assert "非终端调用" in capsys.readouterr().err
+    assert system.calls == []
+
+
+def test_admin_may_restart_self(home, fake, monkeypatch):
+    system = fake()
+    _add_admin(home)
+    _as_admin(monkeypatch)
+    _marker(home, "admin", updated_at=time.time() + 5)
+    assert _restart(home, id="admin") == 0
+    assert system.restarted_units() == ["shepherd-listener.service"]
+
+
+def test_admin_cross_restart_requires_reason(home, fake, monkeypatch, capsys):
+    system = fake()
+    _add_admin(home)
+    _as_admin(monkeypatch)
+    assert _restart(home, id="alpha", allow_other=True) == 2
+    assert "--reason" in capsys.readouterr().err
+    assert system.restarted_units() == []
+
+
+def test_admin_cross_restart_requires_allow_other(home, fake, monkeypatch, capsys):
+    system = fake()
+    _add_admin(home)
+    _as_admin(monkeypatch)
+    assert _restart(home, id="alpha", reason="重启 alpha") == 2
+    assert "--allow-other" in capsys.readouterr().err
+    assert system.restarted_units() == []
+
+
+def test_admin_cross_restart_needs_no_tty_and_writes_audit(
+    home, fake, monkeypatch, tmp_path
+):
+    """admin 跨 profile 重启：无 TTY、带 --reason ⇒ 成功且 audit 有记录."""
+    system = fake()
+    _add_admin(home)
+    _as_admin(monkeypatch)
+    monkeypatch.setattr(restart_cmd, "_is_tty", lambda: False)
     _marker(home, "alpha", updated_at=time.time() + 5)
-    assert _restart(home, allow_self=True) == 0
+    assert _restart(home, id="alpha", allow_other=True, reason="alpha 卡死了") == 0
     assert system.restarted_units() == ["shepherd-alpha.service"]
+
+    rows = sqlite3.connect(tmp_path / "audit.db").execute(
+        "SELECT tool_name, target, reason, decision, operator_profile, operator_role, "
+        "unit, matched FROM self_guard_events"
+    ).fetchall()
+    assert len(rows) == 1
+    tool, target, reason, decision, operator, role, unit, matched = rows[0]
+    assert tool == "profile.restart"
+    assert target == "shepherd-alpha.service"
+    assert "alpha 卡死了" in reason
+    assert decision == "allow"
+    assert operator == "admin"
+    assert role == "platform-admin"
+    assert unit == "shepherd-listener.service"
+    assert matched == "shepherd-alpha.service"
+
+
+def test_impersonated_admin_from_wrong_unit_is_refused(home, fake, monkeypatch, capsys):
+    """冒充：``SHEPHERD_PROFILE=admin`` 但进程在别的单元 ⇒ 拒绝并报「单元不符」."""
+    system = fake()
+    _add_admin(home)
+    _as(monkeypatch, "admin", "shepherd-beta-gateway.service")
+    assert _restart(home, id="alpha", allow_other=True, reason="x") == 3
+    err = capsys.readouterr().err
+    assert "单元不符" in err
+    assert system.calls == []
+
+
+def test_admin_restart_with_foreign_unit_is_audited(home, fake, monkeypatch, tmp_path):
+    """admin 用 ``--unit`` 指到**别人的**单元：即便目标是自己，也要留痕."""
+    fake()
+    _add_admin(home)
+    _as_admin(monkeypatch)
+    assert (
+        _restart(home, id="admin", unit="shepherd-alpha.service", timeout=0.0)
+        == restart_cmd.EXIT_NOT_READY
+    )
+    rows = sqlite3.connect(tmp_path / "audit.db").execute(
+        "SELECT tool_name, target, operator_profile, unit FROM self_guard_events"
+    ).fetchall()
+    assert rows == [("profile.restart", "shepherd-alpha.service", "admin",
+                     "shepherd-listener.service")]
+
+
+def test_unreadable_cgroup_fails_closed(home, fake, monkeypatch, capsys):
+    system = fake()
+    _add_admin(home)
+    _as_admin(monkeypatch)
+    monkeypatch.setattr(operator_mod, "cgroup_text", lambda: None)
+    assert _restart(home, id="admin") == 3
+    err = capsys.readouterr().err
+    assert "无法证明身份" in err
+    assert "/proc/self/cgroup" in err
+    assert system.calls == []
 
 
 # ── 3. 单元名单真源 / 一号多 profile ────────────────────────────────

@@ -392,6 +392,9 @@ class GuardResult:
     operator: str = ""        # 操作者 profile id（v2.2 · who）
     operator_role: str = ""   # 操作者角色（v2.2 · as what identity）
     target_class: str = ""    # 目标分类（v2.2 · profile_config / shared_skills / framework / soul / ...）
+    #: 操作者进程**被 cgroup 证明**的单元名（v3 · 身份证明；未证明 ⇒ 空串）。
+    #: 只回答「这条路是从哪个单元打出来的」—— 它是留痕，不是权限判据本身。
+    unit: str = ""
 
 
 # ── 命令分类正则 · Command classification regex ─────────────────────
@@ -2422,6 +2425,8 @@ _AUDIT_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("operator_role", "TEXT NOT NULL DEFAULT ''"),
     ("target_class", "TEXT NOT NULL DEFAULT ''"),
     ("mode", "TEXT NOT NULL DEFAULT ''"),
+    # v3：身份证明（操作者进程所在的单元）。老库在这里被自动补列，历史行为空串。
+    ("unit", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -2472,8 +2477,8 @@ def _audit_insert(tool_name: str, target: str, result: GuardResult, decision: st
         cur = conn.execute(
             """INSERT INTO self_guard_events
                (tool_name, target, category, reason, decision, mode, matched,
-                operator_profile, operator_role, target_class, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                operator_profile, operator_role, target_class, unit, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 tool_name,
                 target[:2000],
@@ -2485,6 +2490,7 @@ def _audit_insert(tool_name: str, target: str, result: GuardResult, decision: st
                 result.operator,
                 result.operator_role,
                 result.target_class,
+                result.unit[:200],
                 time.time(),
             ),
         )

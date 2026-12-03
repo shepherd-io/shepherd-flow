@@ -70,7 +70,7 @@ def register_subparser(subparsers) -> None:
                        help="只打印将会产生的最小 diff，不写文件")
     set_p.add_argument("--quiet", action="store_true", help="不打 diff（stderr）")
     set_p.add_argument("--allow-other", dest="allow_other", action="store_true",
-                       help="允许写别人的 profile（另需 --reason 与 TTY）")
+                       help="允许写别人的 profile（仅 platform-admin；另需 --reason）")
     set_p.add_argument("--reason", default="",
                        help="跨 profile 写入的一句话理由（写进 audit.db）")
     set_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
@@ -86,8 +86,10 @@ def register_subparser(subparsers) -> None:
     )
     restart_p.add_argument("--unit", default=None,
                            help="显式单元名（一号多 profile / 自定义单元时必须给）")
-    restart_p.add_argument("--allow-self", dest="allow_self", action="store_true",
-                           help="允许重启自己（另需 TTY）")
+    restart_p.add_argument("--allow-other", dest="allow_other", action="store_true",
+                           help="允许重启别人的 profile（仅 platform-admin；另需 --reason）")
+    restart_p.add_argument("--reason", default="",
+                           help="跨 profile 重启的一句话理由（写进 audit.db）")
     restart_p.add_argument("--timeout", type=float, default=15.0,
                            help="就绪等待上限秒数（默认 15）")
     restart_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")

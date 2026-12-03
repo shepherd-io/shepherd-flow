@@ -2,11 +2,13 @@
 
 设计依据：``docs/design/configuration.md`` §2.2「`restart` 与就绪判定」。
 
-三条硬规则（照设计原文，不另立判据）：
+四条硬规则（照设计原文，不另立判据）：
 
-1. **默认拒绝自重启** —— ``SHEPHERD_PROFILE`` 指向自己时一律拒绝；``--allow-self``
-   之外还要**人类在终端**（TTY）。理由：重启自己会把「正在回答的这条消息」掐断，
-   调用方拿不到任何结论。
+1. **权限走四档矩阵**（判据在 :mod:`profile_cli.operator`，与 ``set`` **共用同一套**）：
+   ``human``（终端无身份）与 ``admin``（``platform-admin`` 且 cgroup 证明通过）可以重启
+   任何 profile；``admin`` 跨 profile 需 ``--allow-other --reason`` 并写 ``audit.db``
+   （**不再要求 TTY**）；``agent``（其余已声明身份）重启**自己或别人**一律拒绝 ——
+   自重启会把「正在回答的这一条消息」挟断，调用方拿不到任何结论；``anonymous`` 一律拒绝。
 2. **就绪不是 ``active``** —— 就绪 = 单元 active **且** 该 profile 的
    ``gateway.ready.json`` 的 ``updated_at`` 晚于重启时刻。只看 ``is-active`` 会把
    「刚拉起、平台还没连上」当成就绪。
@@ -21,8 +23,9 @@
 ``shepherd-<p>-gateway.service``，只认规范名会让除管理员外全部误报「单元不存在」
 （2026-12 事故）。三个候选都不命中才报「单元不存在」，并把探测过的名字列出来。
 
-退出码：``0`` 就绪 / ``2`` 配置错（不重试：profile 不存在、单元不存在、权限拒绝）/
-``4`` 起不来（已重启但超时未就绪，附 journal 末尾 20 行）。
+退出码：``0`` 就绪 / ``2`` 配置错或权限拒绝（不重试：profile 不存在、单元不存在、
+非管理员操作）/ ``3`` 身份证不出来 / ``4`` 起不来（已重启但超时未就绪，附 journal
+末尾 20 行）。
 
 Design: docs/design/configuration.md
 """
@@ -38,9 +41,18 @@ import time
 
 from ..deploy.service_unit import resolve_unit_candidates
 from . import filesystem as fs
+from .operator import (
+    EXIT_IDENTITY_UNKNOWN,
+    judge,
+    platform_admin_hint,
+    record_admin_action,
+    resolve_operator,
+)
+from .operator import is_tty as _operator_is_tty
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
+EXIT_IDENTITY = EXIT_IDENTITY_UNKNOWN
 EXIT_NOT_READY = 4
 
 #: 就绪轮询间隔（秒）· Readiness poll interval.
@@ -67,16 +79,18 @@ def run(args) -> int:
             f"Profile '{profile_id}' 不存在（{fs.config_path(profile_id, base_dir)} 缺失）"
         )
 
-    # ① 自重启闸（默认拒绝；--allow-self 另需 TTY）
-    operator = (os.environ.get("SHEPHERD_PROFILE") or "").strip()
-    if operator and operator == profile_id:
-        if not getattr(args, "allow_self", False):
-            return _refuse(
-                "默认拒绝自重启（会把正在回答的这条消息掐断，调用方拿不到结论）；"
-                "确需重启自己请用 ``--allow-self``，并需人类在终端"
-            )
-        if not _is_tty():
-            return _refuse("``--allow-self`` 需要人类在终端（TTY）：无人值守调用不得重启自己")
+    # ① 权限闸（四档矩阵；判据在 operator.py，与 set 共用）
+    operator = resolve_operator(base_dir, tty=_is_tty())
+    decision = judge(
+        operator,
+        profile_id,
+        action="restart",
+        allow_other=bool(getattr(args, "allow_other", False)),
+        reason=(getattr(args, "reason", "") or "").strip(),
+        admin_hint=platform_admin_hint(base_dir),
+    )
+    if not decision.allowed:
+        return _refuse(decision.reason, code=decision.exit_code)
 
     # ② 单元名：走单真源的**候选表** + 探测；一号多身份 ⇒ 拒绝盲重启
     if shutil.which("systemctl") is None:
@@ -113,7 +127,22 @@ def run(args) -> int:
             f"单元不存在：{unit} ⇒ 先安装（python -m shepherd.deploy.service_unit install …）"
         )
 
-    # ③ 重启 + 等就绪
+    # ③ 管理员重启要留痕：跨 profile 的（decision.audit），以及**显式 --unit 指到别人单元**
+    #    的那种（判定的「自己/别人」按 --unit 之前的 profile 算，这里补上单元层面的越界）。
+    target_candidates, _note = resolve_unit_candidates(profile_id, base_dir)
+    foreign_unit = bool(getattr(args, "unit", None)) and unit not in target_candidates
+    if decision.audit or (operator.is_admin and foreign_unit):
+        record_admin_action(
+            operator,
+            tool_name="profile.restart",
+            target=unit,
+            keys=unit,
+            reason=(getattr(args, "reason", "") or "").strip(),
+            category="profile_restart",
+            target_class="profile_restart",
+        )
+
+    # ④ 重启 + 等就绪
     restart_ts = time.time()
     result = _systemctl("restart", unit)
     if result.returncode != 0:
@@ -160,15 +189,12 @@ def _resolve_profile(args) -> str | None:
 
 def _is_tty() -> bool:
     """当前进程是否连着终端（「人类在终端」的判据）· Is stdin a TTY?"""
-    try:
-        return bool(sys.stdin.isatty())
-    except Exception:  # noqa: BLE001 - 取不到就当不是终端（fail-closed）
-        return False
+    return _operator_is_tty()
 
 
-def _refuse(message: str) -> int:
+def _refuse(message: str, code: int = EXIT_CONFIG) -> int:
     print(f"✗ {message}", file=sys.stderr)
-    return EXIT_CONFIG
+    return code
 
 
 # ── 单元探测 · Unit probing（唯一 systemctl 出口，便于测试）─────────────
@@ -348,4 +374,4 @@ def _marker_ready(base_dir: str, profile_id: str, after_ts: float) -> bool:
     return updated_at > after_ts and state.get("ready") is True
 
 
-__all__ = ["EXIT_CONFIG", "EXIT_NOT_READY", "EXIT_OK", "run"]
+__all__ = ["EXIT_CONFIG", "EXIT_IDENTITY", "EXIT_NOT_READY", "EXIT_OK", "run"]

@@ -5,9 +5,13 @@
 1. **最小 diff**：改一个键 ⇒ 只有那一行变；注释、键序、引号、缩进逐字不变。
 2. **批量 = 一次写 / 一次校验 / 一份 diff**；``--dry-run`` 不落盘、不产备份。
 3. **写前校验**：``validate_config`` error ⇒ 文件与备份一个字节都不动。
-4. **权限三档照 schema**：agent 改 ``model.default`` 被拒、改 ``runtime.max_turns`` 通过；
-   ``none`` 档不可写；未知键永远 error，且**三类报文各不相同**（凭据 / 豁免命名空间 / 真未知）。
-5. **跨 profile 闸**：``--allow-other`` + ``--reason`` + TTY 缺一不可，通过时写 ``audit.db``。
+4. **权限三档照 schema**：``human`` 档键在 agent 档下被拒（查表本身的单测）、``none`` 档
+   不可写；未知键永远 error，且**三类报文各不相同**（凭据 / 豁免命名空间 / 真未知）。
+5. **身份矩阵**（身份 = 声称 + cgroup 证明）：human（终端无身份）四路径放行；
+   admin（platform-admin 且单元证明通过）跨 profile 需 ``--allow-other --reason``
+   （不再要 TTY）、写 ``audit.db``（含 operator / role / unit / target / keys）；
+   agent 改自己/改别人一律拒绝且提示交给管理员；skill-admin 不给跨 profile；
+   冒充（声称 admin 但单元不符）与读不到 cgroup 都 fail-closed 且打印原因。
 6. **并发不丢更新**（flock）；备份保留最近 10 份；**不同步 registry**。
 7. **拒绝而不是猜**：anchor / 多文档 / 重复键 ⇒ 报错退出，文件不动。
 """
@@ -24,8 +28,12 @@ from pathlib import Path
 import pytest
 import yaml
 
+from shepherd.profile_cli import operator as operator_mod
 from shepherd.profile_cli import profile as profile_cmd
 from shepherd.profile_cli import set as set_cmd
+
+#: 默认证明用的单元（fixture 里的「这台机器上的羊正跑在哪」）· Default proof unit
+ALPHA_UNIT = "shepherd-alpha.service"
 
 # ── 夹具 · Fixtures ──────────────────────────────────────────────────
 
@@ -57,6 +65,26 @@ model:
   provider: deepseek
 """
 
+ADMIN_YAML = """\
+profile:
+  id: admin
+  name: 管理员
+model:
+  default: test-model
+  provider: deepseek
+role: platform-admin
+"""
+
+SKILL_ADMIN_YAML = """\
+profile:
+  id: skills-admin
+  name: 技能管理员
+model:
+  default: test-model
+  provider: deepseek
+role: skill-admin
+"""
+
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -65,17 +93,40 @@ def _write(path: Path, text: str) -> None:
 
 @pytest.fixture()
 def home(tmp_path, monkeypatch) -> Path:
-    """隔离实例：alpha（带注释）/ beta（合法最小配置）。"""
+    """隔离实例：alpha（带注释）/ beta / admin（platform-admin）/ skills-admin（skill-admin）."""
     base = tmp_path / "data"
     _write(base / "profiles" / "alpha" / "profile.yaml", ALPHA_YAML)
     _write(base / "profiles" / "beta" / "profile.yaml", BETA_YAML)
+    _write(base / "profiles" / "admin" / "profile.yaml", ADMIN_YAML)
+    _write(base / "profiles" / "skills-admin" / "profile.yaml", SKILL_ADMIN_YAML)
     monkeypatch.delenv("SHEPHERD_PROFILE", raising=False)
     monkeypatch.setattr(set_cmd, "_is_tty", lambda: True)
+    # 默认：这个进程跑在 alpha 的网关单元里（冒充/证明的用例各自覆盖）
+    monkeypatch.setattr(operator_mod, "cgroup_text", lambda: f"0::/user.slice/{ALPHA_UNIT}")
     monkeypatch.setenv("SHEPHERD_AUDIT_DB_PATH", str(tmp_path / "audit.db"))
     for name in list(os.environ):
         if name.startswith("SHEPHERD_OVERRIDE_"):
             monkeypatch.delenv(name, raising=False)
     return base
+
+
+#: cgroup 文本的形状（v2 统一层级）· Shape of the cgroup file we prove identities with
+def _cgroup(unit: str) -> str:
+    return f"0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}"
+
+
+def _as(monkeypatch, profile: str, unit: str) -> None:
+    """以 ``profile`` 身份、从 ``unit`` 单元调用 · Impersonate a profile from a unit."""
+    monkeypatch.setenv("SHEPHERD_PROFILE", profile)
+    monkeypatch.setattr(operator_mod, "cgroup_text", lambda: _cgroup(unit))
+
+
+def _as_admin(monkeypatch, profile: str = "admin") -> None:
+    _as(monkeypatch, profile, "shepherd-listener.service")
+
+
+def _as_agent(monkeypatch, profile: str = "alpha") -> None:
+    _as(monkeypatch, profile, f"shepherd-{profile}.service")
 
 
 def _ns(base: Path, **kwargs) -> argparse.Namespace:
@@ -211,21 +262,60 @@ def test_type_error_is_refused(home, capsys):
     assert "需要整数" in capsys.readouterr().err
 
 
-# ── 3. 权限三档 ─────────────────────────────────────────────────────
+# ── 3. 权限三档 + 身份矩阵 ───────────────────────────────────────────
 
 
-def test_agent_cannot_write_human_tier_key(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_agent_self_write_is_refused_and_points_at_admin(home, monkeypatch, capsys):
+    """普通羊**连自己的配置都不许改**（自改 / 自重启会挟断正在回答的回合）."""
+    _as_agent(monkeypatch)
     before = _alpha(home).read_bytes()
-    assert _set(home, "model.default=other-model") == 2
+    assert _set(home, "runtime.max_turns=30") == 2
     assert _alpha(home).read_bytes() == before
-    assert "human 档" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "请让管理员" in err
+    assert "admin" in err  # 点名一个真实存在的 platform-admin
 
 
-def test_agent_may_write_agent_tier_key(home, monkeypatch):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
-    assert _set(home, "runtime.max_turns=30") == 0
-    assert yaml.safe_load(_alpha(home).read_text())["runtime"]["max_turns"] == 30
+def test_agent_cross_profile_is_refused(home, monkeypatch, capsys):
+    _as_agent(monkeypatch)
+    before = (home / "profiles" / "beta" / "profile.yaml").read_bytes()
+    assert (
+        _set(home, "runtime.max_turns=25", profile="beta", allow_other=True, reason="帮 beta")
+        == 2
+    )
+    assert (home / "profiles" / "beta" / "profile.yaml").read_bytes() == before
+    assert "不得改别人的配置" in capsys.readouterr().err
+
+
+def test_skill_admin_gets_no_cross_profile_power(home, monkeypatch, capsys):
+    """``skill-admin`` 不是实例管理员：跨 profile 一律拒绝（不按 role 前缀扩权）."""
+    _as(monkeypatch, "skills-admin", "shepherd-skills-admin.service")
+    assert (
+        _set(home, "runtime.max_turns=25", profile="beta", allow_other=True, reason="x") == 2
+    )
+    assert "非管理员" in capsys.readouterr().err
+
+
+def test_agent_tier_gate_still_gates_schema_keys():
+    """schema 三档是独立契约：即便 agent 档被身份闸整体挡住，查表本身不许退化."""
+    problem = set_cmd._prepare("model.default=other-model", "agent")
+    assert isinstance(problem, str)
+    assert "human 档" in problem
+
+
+def test_admin_self_write_is_allowed(home, monkeypatch):
+    _as_admin(monkeypatch)
+    assert _set(home, "runtime.max_turns=30", profile="admin") == 0
+    data = yaml.safe_load((home / "profiles" / "admin" / "profile.yaml").read_text())
+    assert data["runtime"]["max_turns"] == 30
+
+
+def test_admin_may_write_human_tier_key(home, monkeypatch):
+    """admin 写 human 档键（能力/成本边界）放行 —— 身份闸已在更上面判过."""
+    _as_admin(monkeypatch)
+    assert _set(home, "model.default=other-model", profile="admin") == 0
+    data = yaml.safe_load((home / "profiles" / "admin" / "profile.yaml").read_text())
+    assert data["model"]["default"] == "other-model"
 
 
 def test_human_terminal_may_write_human_tier_key(home):
@@ -233,16 +323,14 @@ def test_human_terminal_may_write_human_tier_key(home):
     assert yaml.safe_load(_alpha(home).read_text())["model"]["default"] == "other-model"
 
 
-def test_none_tier_key_is_refused(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_none_tier_key_is_refused(home, capsys):
     assert _set(home, "model.api_key_env=SOME_KEY") == 2
     err = capsys.readouterr().err
     assert "none 档" in err
     assert "profile.env" in err
 
 
-def test_credential_key_points_at_env_reference(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_credential_key_points_at_env_reference(home, capsys):
     before = _alpha(home).read_bytes()
     assert _set(home, "deployment.flute.flute_token=plain-value") == 2
     assert _alpha(home).read_bytes() == before
@@ -251,15 +339,13 @@ def test_credential_key_points_at_env_reference(home, monkeypatch, capsys):
     assert "profile.env" in err
 
 
-def test_credential_like_value_is_refused(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_credential_like_value_is_refused(home, capsys):
     secret = "0123456789abcdefghijklmnopqrstuv"  # 32 位、无空白、字母+数字
     assert _set(home, f"custom.blob={secret}") == 2
     assert "明文凭据" in capsys.readouterr().err
 
 
-def test_exempt_namespace_is_not_settable_and_says_why(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_exempt_namespace_is_not_settable_and_says_why(home, capsys):
     assert _set(home, "deployment.flute.flute_socket=/tmp/bus.sock") == 2
     err = capsys.readouterr().err
     assert "豁免命名空间" in err
@@ -267,8 +353,7 @@ def test_exempt_namespace_is_not_settable_and_says_why(home, monkeypatch, capsys
     assert "未知键" not in err  # 报文不能退化成「未知键」
 
 
-def test_unknown_key_reports_unknown_and_suggests(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_unknown_key_reports_unknown_and_suggests(home, capsys):
     assert _set(home, "runtime.max_turnz=3") == 2
     err = capsys.readouterr().err
     assert "未知键" in err
@@ -294,38 +379,24 @@ def test_missing_profile_exits_3(home, monkeypatch):
     assert _set(home, "runtime.max_turns=25", profile=None) == 3
 
 
-def test_cross_profile_without_reason_refused(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_admin_cross_profile_without_reason_refused(home, monkeypatch, capsys):
+    _as_admin(monkeypatch)
     assert (
         _set(home, "runtime.max_turns=25", profile="beta", allow_other=True) == 2
     )
     assert "--reason" in capsys.readouterr().err
 
 
-def test_cross_profile_without_allow_other_refused(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_admin_cross_profile_without_allow_other_refused(home, monkeypatch, capsys):
+    _as_admin(monkeypatch)
     assert _set(home, "runtime.max_turns=25", profile="beta", reason="x") == 2
     assert "--allow-other" in capsys.readouterr().err
 
 
-def test_cross_profile_requires_tty(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_admin_cross_profile_needs_no_tty(home, monkeypatch):
+    """admin 跨 profile 写入**不再要求 TTY**（无人值守也能运维），但 --reason 必填."""
+    _as_admin(monkeypatch)
     monkeypatch.setattr(set_cmd, "_is_tty", lambda: False)
-    assert (
-        _set(
-            home,
-            "runtime.max_turns=25",
-            profile="beta",
-            allow_other=True,
-            reason="帮 beta 调轮次",
-        )
-        == 2
-    )
-    assert "TTY" in capsys.readouterr().err
-
-
-def test_cross_profile_writes_audit_row(home, monkeypatch, tmp_path):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
     assert (
         _set(
             home,
@@ -339,24 +410,65 @@ def test_cross_profile_writes_audit_row(home, monkeypatch, tmp_path):
     beta = yaml.safe_load((home / "profiles" / "beta" / "profile.yaml").read_text())
     assert beta["runtime"]["max_turns"] == 25
 
+
+def test_admin_cross_profile_writes_audit_row(home, monkeypatch, tmp_path):
+    _as_admin(monkeypatch)
+    monkeypatch.setattr(set_cmd, "_is_tty", lambda: False)
+    assert (
+        _set(
+            home,
+            "runtime.max_turns=25",
+            profile="beta",
+            allow_other=True,
+            reason="帮 beta 调轮次",
+        )
+        == 0
+    )
+
     rows = sqlite3.connect(tmp_path / "audit.db").execute(
-        "SELECT tool_name, target, reason, decision, operator_profile "
-        "FROM self_guard_events"
+        "SELECT tool_name, target, reason, decision, operator_profile, operator_role, "
+        "unit, matched, created_at FROM self_guard_events"
     ).fetchall()
     assert len(rows) == 1
-    tool, target, reason, decision, operator = rows[0]
+    tool, target, reason, decision, operator, role, unit, keys, created_at = rows[0]
     assert tool == "profile.set"
     assert target == "profiles/beta/profile.yaml"
     assert "帮 beta 调轮次" in reason
     assert decision == "allow"
-    assert operator == "alpha"
+    assert operator == "admin"
+    assert role == "platform-admin"
+    assert unit == "shepherd-listener.service"  # 身份证明落进审计
+    assert keys == "runtime.max_turns"
+    assert created_at > 0
+
+
+def test_impersonation_from_wrong_unit_is_refused(home, monkeypatch, capsys):
+    """冒充：``SHEPHERD_PROFILE=admin`` 但进程不在 listener 单元 ⇒ 拒绝并报「单元不符」."""
+    _as(monkeypatch, "admin", "shepherd-beta-gateway.service")
+    before = (home / "profiles" / "beta" / "profile.yaml").read_bytes()
+    assert (
+        _set(home, "runtime.max_turns=25", profile="beta", allow_other=True, reason="x") == 3
+    )
+    assert (home / "profiles" / "beta" / "profile.yaml").read_bytes() == before
+    err = capsys.readouterr().err
+    assert "单元不符" in err
+    assert "shepherd-beta-gateway.service" in err
+
+
+def test_unreadable_cgroup_fails_closed_with_reason(home, monkeypatch, capsys):
+    """读不到 cgroup（容器 / 非 systemd）⇒ fail-closed，并说明「本环境无法证明身份」."""
+    _as_admin(monkeypatch)
+    monkeypatch.setattr(operator_mod, "cgroup_text", lambda: None)
+    assert _set(home, "runtime.max_turns=25", profile="admin") == 3
+    err = capsys.readouterr().err
+    assert "无法证明身份" in err
+    assert "/proc/self/cgroup" in err
 
 
 # ── 5. 并发 / 备份 / registry ────────────────────────────────────────
 
 
 def test_concurrent_sets_do_not_lose_updates(home, monkeypatch):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
     errors: list[BaseException] = []
 
     def worker(assignment: str) -> None:
@@ -380,8 +492,7 @@ def test_concurrent_sets_do_not_lose_updates(home, monkeypatch):
     assert data["runtime"]["length_continuation_max"] == 7
 
 
-def test_backups_kept_to_ten(home, monkeypatch):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_backups_kept_to_ten(home):
     for turn in range(12):
         assert _set(home, f"runtime.max_turns={10 + turn}") == 0
     assert len(_backups(home)) == set_cmd.BACKUP_KEEP
@@ -408,8 +519,7 @@ def test_registry_is_not_synced(home):
     ],
     ids=["anchor-alias", "multi-doc", "duplicate-key"],
 )
-def test_unsafe_shapes_are_refused(home, monkeypatch, capsys, content):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_unsafe_shapes_are_refused(home, capsys, content):
     target = home / "profiles" / "alpha" / "profile.yaml"
     target.write_text(content, encoding="utf-8")
     before = target.read_bytes()
@@ -419,8 +529,7 @@ def test_unsafe_shapes_are_refused(home, monkeypatch, capsys, content):
     assert "拒绝" in capsys.readouterr().err
 
 
-def test_reload_hint_comes_from_schema(home, monkeypatch, capsys):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_reload_hint_comes_from_schema(home, capsys):
     assert _set(home, "runtime.max_turns=26", quiet=False) == 0
     err = capsys.readouterr().err
     assert "startup，需重启 shepherd-alpha.service" in err
@@ -433,8 +542,7 @@ def test_reload_hint_comes_from_schema(home, monkeypatch, capsys):
 # ── 7. 文本编辑的边界行为 · yaml_edit edge cases ────────────────────
 
 
-def test_replacing_quoted_value_keeps_inline_comment(home, monkeypatch):
-    monkeypatch.setenv("SHEPHERD_PROFILE", "alpha")
+def test_replacing_quoted_value_keeps_inline_comment(home):
     target = home / "profiles" / "alpha" / "profile.yaml"
     target.write_text(
         ALPHA_YAML.replace('  icon: "🐺"', '  icon: "🐺"   # 图标'),

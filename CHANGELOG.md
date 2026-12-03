@@ -8,6 +8,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **`shepherd profile set` / `restart` now gate on role + cgroup proof, not just
+  `SHEPHERD_PROFILE`** (2026-12-03). Operator identity = the claimed profile **and**
+  the unit the process actually runs in (from `/proc/self/cgroup`, matched against
+  `resolve_unit_candidates()`), so `export SHEPHERD_PROFILE=<admin>` no longer
+  impersonates an admin. Four tiers: `human` (TTY, no profile) may change / restart
+  anything; `admin` (`role: platform-admin`, proof passed) may change / restart itself
+  and may operate on other profiles with `--allow-other --reason` — **TTY is no longer
+  required** — always audited; `agent` (every other declared identity, including
+  `skill-admin`) is refused for **self-change and self-restart too**, with a pointer to
+  the admin; anonymous calls are refused. Cross-profile `restart` is now gated as well
+  (it previously had no check at all). Audit rows in `self_guard_events` gained a `unit`
+  column (auto-added on legacy DBs) alongside operator / role / target / keys / reason.
+  Exit codes: `0` ok / `2` refused / `3` identity unprovable (and missing target profile).
+  **Removed:** `shepherd profile restart --allow-self` — the flag can no longer change
+  the outcome (human / admin self-restart is allowed by role, agents are refused).
+  Anything that could not prove its identity (processes outside a shepherd unit, e.g.
+  kanban workers or containers) is treated as `agent` and must hand config changes to
+  an admin. Rationale and trade-offs: `docs/ADR.md` (2026-12-03), design:
+  `docs/design/configuration.md` §2.2 / §2.4.
 - **Tool-progress display now defaults to `cot`** — `gateway.feishu.tool_display.mode`
   default switched from `txt` to `cot` after the native CoT card ran clean on a live
   profile (2026-12-03). `txt` remains available and is still the **fallback** for
