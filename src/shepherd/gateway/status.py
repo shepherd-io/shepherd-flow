@@ -1904,19 +1904,26 @@ class FeishuStatusReporter(StatusReporter):
         chat = self._current_chat_id()
         if not chat or chat in self._cot_failed():
             return False
+        # 折叠标题 = 工具名 + 参数（人读一行），**不带 emoji**：
+        # 飞书 CoT 卡片自己会给工具行画一个图标，我们再塞一个彩色的 ⇒ 一行两个图标
+        # （前扁平线条 + 后彩色表情），视觉上像没对齐。
+        # 参数并入标题而不是只发 TOOL_CALL_ARGS：ARGS 的 delta 按 AG-UI 语义是
+        # **参数 JSON 的流式片段**，纯文本预览在客户端解析不出结构 ⇒ 参数根本不显示，
+        # 只留一个工具名。标题是客户端必然渲染的字段，放这里才可靠。
+        # 群聊只留标签：群里不受 show_tool_progress 限制，参数预览默认不出群
+        # （与「群聊不带结果预览」同一条隐私边界）。
+        label = self._tool_word(tool_name)
+        preview = "" if self._in_group() else self._arg_preview(tool_name, args)
+        if preview:
+            # 标题不过 args_preview 那道清洗，这里补上：去 ANSI + 掩码敏感值 + 截断
+            preview = feishu_cot.sanitize_preview(preview, limit=80)
         ok = feishu_cot.tool_start(
             self.adapter,
             chat,
             call_id=call_id,
             tool_name=tool_name,
-            # 折叠标题 = 工具标签；参数预览走 TOOL_CALL_ARGS（与 DSH 插件同款），
-            # 飞书把 delta 渲染在工具名下方 ⇒ 「工具名 + 截断的信息」。
-            # 群聊只留标签：群里不受 show_tool_progress 限制，参数预览默认不出群
-            # （与「群聊不带结果预览」同一条隐私边界）。
-            title=self._tool_label(tool_name, args),
-            args_preview=(
-                "" if self._in_group() else self._arg_preview(tool_name, args)
-            ),
+            title=f"{label}: {preview}" if preview else label,
+            args_preview="",
             agent=self._mode_agent(),
             anchor=self._topic_anchor(),
         )
