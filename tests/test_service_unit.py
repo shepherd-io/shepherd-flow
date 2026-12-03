@@ -982,11 +982,11 @@ def test_cli_name_check_line_protocol(tmp_path, capsys):
 def test_description_uses_profile_display_name(tmp_path):
     """`Description` 取 profile.yaml 顶层 ``profile.name`` —— 中文名不许在重渲染时丢。
 
-    线上 unit 的 `Description=Shepherd Gateway (Agent C · …)` 是手写件的形态，
+    线上 unit 的 `Description=Shepherd Gateway (Demo 演示 · …)` 是手写件的形态，
     生成器必须能从**同一份真源**（profile.yaml）复制出来，否则每次重渲染都是一次降级。
     """
-    text = su.render(_make_params(tmp_path, display_name="agent-c"))
-    assert "Description=Shepherd Gateway (agent-c · Feishu WebSocket)\n" in text
+    text = su.render(_make_params(tmp_path, display_name="演示"))
+    assert "Description=Shepherd Gateway (演示 · Feishu WebSocket)\n" in text
 
 
 def test_description_falls_back_to_profile_id_when_unnamed(tmp_path):
@@ -1003,8 +1003,8 @@ def test_read_profile_display_name_reads_profile_name(tmp_path):
     yaml_path = profile_dir / "profile.yaml"
     home_arg = str(tmp_path / "home" / ".shepherd")
 
-    yaml_path.write_text("profile:\n  id: demo\n  name: agent-c\n")
-    assert su.read_profile_display_name("demo", home_arg) == "agent-c"
+    yaml_path.write_text("profile:\n  id: demo\n  name: 演示\n")
+    assert su.read_profile_display_name("demo", home_arg) == "演示"
 
     yaml_path.write_text("profile:\n  id: demo\n")
     assert su.read_profile_display_name("demo", home_arg) is None

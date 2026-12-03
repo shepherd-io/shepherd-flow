@@ -179,7 +179,7 @@ def resolve_unit_name(profile: str, shepherd_home: str) -> tuple[str, str | None
 def read_profile_display_name(profile: str, shepherd_home: str) -> str | None:
     """该 profile 的**显示名**（profile.yaml 顶层 ``profile.name``）· Display name.
 
-    给 ``Description=`` 用：``systemctl status`` 里「agent-c」比 ``agent-c`` 可读。
+    给 ``Description=`` 用：``systemctl status`` 里「演示」比 ``demo`` 可读。
     读不到 / 没名字 ⇒ ``None``（调用方回落 profile id）—— 生成器不凭空造名字，
     也不把缺失写成 ``None`` 字面量。
     """
