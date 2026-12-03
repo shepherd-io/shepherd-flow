@@ -975,3 +975,64 @@ def test_cli_name_check_line_protocol(tmp_path, capsys):
     out = capsys.readouterr()
     assert rc == su.EXIT_CONFIG
     assert out.out.splitlines()[0] == su.NAME_MISMATCH
+
+
+# ── ⑨ Description 显示名（profile.yaml 的单一真源）──────────────────────
+
+def test_description_uses_profile_display_name(tmp_path):
+    """`Description` 取 profile.yaml 顶层 ``profile.name`` —— 中文名不许在重渲染时丢。
+
+    线上 unit 的 `Description=Shepherd Gateway (Agent C · …)` 是手写件的形态，
+    生成器必须能从**同一份真源**（profile.yaml）复制出来，否则每次重渲染都是一次降级。
+    """
+    text = su.render(_make_params(tmp_path, display_name="agent-c"))
+    assert "Description=Shepherd Gateway (agent-c · Feishu WebSocket)\n" in text
+
+
+def test_description_falls_back_to_profile_id_when_unnamed(tmp_path):
+    """没有显示名 ⇒ 回落 profile id（不是 `None` 字面量、不是空括号）。"""
+    text = su.render(_make_params(tmp_path))
+    assert "Description=Shepherd Gateway (demo · Feishu WebSocket)\n" in text
+    assert "None" not in text.splitlines()[1]
+
+
+def test_read_profile_display_name_reads_profile_name(tmp_path):
+    """取值来源 = 顶层 ``profile.name``；缺失 / 非字符串 / 空串 ⇒ None（never raises）。"""
+    profile_dir = tmp_path / "home" / ".shepherd" / "profiles" / "demo"
+    profile_dir.mkdir(parents=True)
+    yaml_path = profile_dir / "profile.yaml"
+    home_arg = str(tmp_path / "home" / ".shepherd")
+
+    yaml_path.write_text("profile:\n  id: demo\n  name: agent-c\n")
+    assert su.read_profile_display_name("demo", home_arg) == "agent-c"
+
+    yaml_path.write_text("profile:\n  id: demo\n")
+    assert su.read_profile_display_name("demo", home_arg) is None
+
+    yaml_path.write_text("profile:\n  name: [1, 2]\n")     # 类型不对 ⇒ 不猜
+    assert su.read_profile_display_name("demo", home_arg) is None
+
+    yaml_path.write_text("profile:\n  name: '   '\n")     # 空白 ⇒ 视同没名字
+    assert su.read_profile_display_name("demo", home_arg) is None
+
+    yaml_path.unlink()                                     # 文件没了 ⇒ 不抛
+    assert su.read_profile_display_name("demo", home_arg) is None
+
+
+def test_cli_render_picks_display_name_from_profile_yaml(tmp_path, capsys):
+    """命令行路径也要接上：``render`` 读出来的名字来自该 profile 的 profile.yaml。"""
+    params = _make_params(tmp_path)
+    Path(str(tmp_path / "home" / ".shepherd" / "profiles" / "demo" / "profile.yaml")).write_text(
+        "profile:\n  id: demo\n  name: 演示羊\n"
+    )
+    rc = su.main([
+        "render",
+        "--profile", params.profile,
+        "--repo", params.repo,
+        "--venv", params.venv,
+        "--home", params.home,
+        "--shepherd-home", params.shepherd_home,
+        "--unit-dir", params.unit_dir,
+    ])
+    assert rc == su.EXIT_OK
+    assert "Description=Shepherd Gateway (演示羊 · Feishu WebSocket)" in capsys.readouterr().out

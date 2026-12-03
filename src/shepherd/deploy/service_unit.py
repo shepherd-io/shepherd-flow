@@ -88,7 +88,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from ..paths import get_framework_root, get_shepherd_home
-from ..security.roles import ROLE_PLATFORM_ADMIN, read_declared_role_at
+from ..security.roles import (
+    ROLE_PLATFORM_ADMIN,
+    read_declared_role_at,
+    read_profile_name_at,
+)
 from .extensions import VERTICAL_EXTENSION, WEB_EXTENSION, extensions_dir
 
 #: unit 名模板 —— 「谁的服务」自解释（`shepherd-<profile>.service`）
@@ -170,6 +174,17 @@ def resolve_unit_name(profile: str, shepherd_home: str) -> tuple[str, str | None
     """
     candidates, note = resolve_unit_candidates(profile, shepherd_home)
     return candidates[0], note
+
+
+def read_profile_display_name(profile: str, shepherd_home: str) -> str | None:
+    """该 profile 的**显示名**（profile.yaml 顶层 ``profile.name``）· Display name.
+
+    给 ``Description=`` 用：``systemctl status`` 里「agent-c」比 ``agent-c`` 可读。
+    读不到 / 没名字 ⇒ ``None``（调用方回落 profile id）—— 生成器不凭空造名字，
+    也不把缺失写成 ``None`` 字面量。
+    """
+    config_path = os.path.join(shepherd_home, "profiles", profile, "profile.yaml")
+    return read_profile_name_at(config_path)
 
 
 def check_unit_name(profile: str, shepherd_home: str, actual: str) -> tuple[str, str]:
@@ -295,6 +310,9 @@ class UnitParams:
     web_ui_dir: str | None = None
     #: 垂类目录（写进 ``Environment=SHEPHERD_VERTICAL=``）；``None`` ⇒ 该行不出现
     vertical: str | None = None
+    #: 显示名（profile.yaml 顶层 ``profile.name``，写进 ``Description=``）；
+    #: ``None`` ⇒ 回落 :attr:`profile`（无名不是「名字是 None」）
+    display_name: str | None = None
 
     # ── 派生路径 ──
     @property
@@ -365,7 +383,7 @@ def render(params: UnitParams) -> str:
     # 无视 SHEPHERD_HOME，会把重定向悄悄吃掉。
     return f"""\
 [Unit]
-Description=Shepherd Gateway ({params.profile} · Feishu WebSocket)
+Description=Shepherd Gateway ({params.display_name or params.profile} · Feishu WebSocket)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -1754,6 +1772,7 @@ def params_from_args(args: argparse.Namespace) -> UnitParams:
             getattr(args, "vertical", None), "SHEPHERD_VERTICAL", shepherd_home,
             VERTICAL_EXTENSION,
         ),
+        display_name=read_profile_display_name(args.profile, shepherd_home),
     )
 
 

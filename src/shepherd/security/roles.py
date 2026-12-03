@@ -161,6 +161,25 @@ def read_declared_role_at(config_path: str) -> str | None:
     return _declared_role_in(_load_profile_mapping(config_path))
 
 
+def read_profile_name_at(config_path: str) -> str | None:
+    """显式路径版读取**显示名** · Read the ``profile.name`` display name.
+
+    给已经自己解析过数据目录的调用方用（服务定义生成器在 ``--shepherd-home``
+    被重定向时不能走 ``$SHEPHERD_HOME`` 的环境版读取）。取值 = 顶层
+    ``profile.name``；缺失 / 非字符串 / 空串 / 解析失败 ⇒ ``None``
+    （调用方回落 profile id —— 「没有名字」不该变成「名字是 None」）。
+    Uncached, never raises。
+    """
+    profile = _load_profile_mapping(config_path).get("profile")
+    if not isinstance(profile, dict):
+        return None
+    name = profile.get("name")
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    return name or None
+
+
 def get_profile_role(profile_id: str) -> str:
     """返回 profile 角色 · Role of a profile (declared field or default).
 
