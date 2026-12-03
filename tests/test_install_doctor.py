@@ -899,6 +899,46 @@ def test_plaintext_scan_still_concludes_without_framework_interpreter(tmp_path):
     assert SENTINEL not in _out(proc)
 
 
+def _plant_budget_key(shepherd_home: Path, profile: str) -> None:
+    """写一个**预算数字**（``model.max_tokens``）—— 含 ``token`` 词，但不是凭据."""
+    cfg_path = shepherd_home / "profiles" / profile / "profile.yaml"
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    data.setdefault("model", {})["max_tokens"] = 8192
+    cfg_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+
+
+def test_budget_numbers_are_not_mistaken_for_plaintext(tmp_path):
+    """词表按**词段**匹配：``model.max_tokens`` 不是凭据 ⇒ 干净实例仍报「未发现明文凭据」.
+
+    子串匹配（``token`` in 键名）会把预算数字判成明文凭据：干净实例报 WARN，
+    等于把护栏变成噪音，真泄漏反而被忽略。
+    """
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    _plant_budget_key(shepherd_home, "demo")
+
+    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    line = _line(proc, "C11 明文凭据")
+
+    assert line.startswith("[OK]"), line
+    assert "未发现明文凭据" in line
+    assert "max_tokens" not in line
+
+
+def test_budget_numbers_are_not_mistaken_for_plaintext_without_interpreter(tmp_path):
+    """降级 grep 路径同一条判据：``max_tokens`` 不命中，``flute_token`` 仍命中."""
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    _plant_budget_key(shepherd_home, "demo")
+    checkout = _git_repo(tmp_path / "checkout-novenv")
+
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--unit-dir", unit_dir, "--dir", checkout, home=home
+    )
+    line = _line(proc, "C11 明文凭据")
+
+    assert line.startswith("[OK]"), line
+    assert "max_tokens" not in line
+
+
 # ══════════════════════════════════════════════════════════════════════
 # A6 · 建 venv 的能力（实测 2026-10-08：裸 Ubuntu 上死在第 3 步才抛 Python 英文原文）
 # ══════════════════════════════════════════════════════════════════════

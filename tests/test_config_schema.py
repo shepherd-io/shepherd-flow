@@ -241,6 +241,37 @@ def test_secret_value_predicate_separates_references_from_values():
     assert is_secret_value_key("deployment.flute.endpoint") is False
 
 
+def test_credential_word_match_is_segment_based():
+    """词表按**词段**匹配：``max_tokens`` / ``token_budget`` 是数字，不是凭据.
+
+    子串匹配（``"token" in path``）会把 ``model.max_tokens`` 判成凭据 ⇒ 读面把预算抹成
+    ``***``、doctor 对干净实例误报明文凭据。反向也要钉住：真凭据名
+    （``flute_token`` / ``app_secret`` / ``apiKey``）一个都不许漏。
+    """
+    # 值型凭据：整段相等 / 以 _<词> 结尾
+    for path in (
+        "token",
+        "deployment.flute.flute_token",
+        "deployment.feishu.app_secret",
+        "model.api_key",
+        "model.apiKey",
+        "db.password",
+        "tls.private_key",
+    ):
+        assert is_secret_value_key(path) is True, path
+
+    # 预算 / 计数类：含凭据词但不是词段 ⇒ 不是凭据面
+    for path in (
+        "model.max_tokens",
+        "memory.max_tokens",
+        "model.token_budget",
+        "context.token_count",
+        "context.compression.threshold",
+    ):
+        assert is_credential_key(path) is False, path
+        assert is_secret_value_key(path) is False, path
+
+
 def test_deprecated_key_points_to_existing_target():
     """弃用键必须给出**存在的**替换目标 —— 且两种语义只选一种.
 

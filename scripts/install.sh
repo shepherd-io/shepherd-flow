@@ -802,9 +802,14 @@ doctor_duplicate_uids() {
 }
 
 # 凭据类键名片段（**只在无框架解释器的降级路径用**）—— 与
-# ``src/shepherd/config_schema.py`` 的 ``CREDENTIAL_KEY_WORDS`` 同一份词表；
-# 有解释器时精确判据一律委托框架，不在这里另立真相。
-DOCTOR_CRED_PATTERN='token|secret|api_key|apikey|password|passwd|private_key|credential'
+# ``src/shepherd/config_schema.py`` 的 ``CREDENTIAL_KEY_WORDS`` 同一份词表；有解释器时
+# 精确判据一律委托框架（:func:`is_credential_key`），不在这里另立真相。
+# 🔴 匹配是**词段级**的（整键相等，或以 ``_<词>`` 结尾）：子串匹配会把
+# ``max_tokens``（预算数字）误判成凭据 ⇒ doctor 对干净实例误报明文凭据。
+# 有解释器时框架按 ``.`` 分段逐段比对；降级路径只认单行 ``key: 标量``，
+# 因此退化成「键名以凭据词结尾」这一个等价条件。
+DOCTOR_CRED_PATTERN='_(token|secret|api_key|apikey|password|passwd|private_key|credential)$'
+DOCTOR_CRED_EXACT='^(token|secret|api_key|apikey|password|passwd|private_key|credential)$'
 
 # 扫 ``profiles/*/profile.yaml`` 的**明文凭据**：逐行输出 ``<profile>\t<键路径>``，
 # 解析不了的文件输出 ``!<profile>``。
@@ -846,14 +851,15 @@ for cfg in sorted((pathlib.Path(sys.argv[1]) / "profiles").glob("*/profile.yaml"
   # 多行标量 / 折叠块内联的凭据扫不到（如实按「未发现」报，不假装扫全了）。
   for f in "$SHEPHERD_HOME"/profiles/*/profile.yaml; do
     [ -f "$f" ] || continue
-    awk -v name="$(basename "$(dirname "$f")")" -v pat="$DOCTOR_CRED_PATTERN" '
+    awk -v name="$(basename "$(dirname "$f")")" -v pat="$DOCTOR_CRED_PATTERN" -v exact="$DOCTOR_CRED_EXACT" '
       /^[[:space:]]*#/ { next }
       !/^[[:space:]]*[A-Za-z0-9_.-]+[[:space:]]*:/ { next }
       {
         key = $0; sub(/:.*/, "", key); gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
         val = $0; sub(/^[^:]*:/, "", val); gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
         if (key ~ /_env$/) next
-        if (tolower(key) !~ pat) next
+        low = tolower(key)
+        if (low !~ pat && low !~ exact) next
         if (val == "" || val == "~" || val == "null" || val == "\"\"" || val == "\047\047") next
         printf "%s\t%s\n", name, key
       }' "$f"

@@ -188,6 +188,35 @@ def is_exempt(path: str) -> bool:
     return False
 
 
+def _credential_segments(path: str) -> tuple[str, ...]:
+    """把键路径拆成**词段**，并对 ``*_env`` 段额外产出剥后缀的形态.
+
+    为什么不是子串匹配：``model.max_tokens`` 里含 ``token``，但它是**预算数字**，
+    不是密钥。子串匹配会把它当凭据 ⇒ 读面把 8192 抹成 ``***``、doctor 对干净实例
+    误报明文凭据。判据按 ``.`` 分段、段内按 ``_`` 关系比对（``flute_token`` =
+    ``flute`` + ``token``），并且**引用键命中时剥掉 ``_env`` 再比**（``flute_token_env``
+    ⇒ ``flute_token``），这样「引用键属凭据面」与「值不是密钥」两件事仍然分得开。
+    """
+    segments: list[str] = []
+    for raw in (path or "").lower().split("."):
+        segment = raw.strip()
+        if not segment:
+            continue
+        segments.append(segment)
+        if segment.endswith(SECRET_REFERENCE_SUFFIX):
+            stem = segment[: -len(SECRET_REFERENCE_SUFFIX)]
+            if stem:
+                segments.append(stem)
+    return tuple(segments)
+
+
+def _is_credential_segment(segment: str) -> bool:
+    """单个词段是否是凭据词（整段相等，或以 ``_<词>`` 结尾）."""
+    return any(
+        segment == word or segment.endswith("_" + word) for word in CREDENTIAL_KEY_WORDS
+    )
+
+
 def is_credential_key(path: str) -> bool:
     """``path`` 是否属于凭据面 · Does this key belong to the credential surface?
 
@@ -195,10 +224,12 @@ def is_credential_key(path: str) -> bool:
     「凭据面」是比「值即密钥」更宽的概念：``set`` 不许任何人往 ``profile.yaml`` 里写
     凭据面的**明文值**，doctor 要扫的也是这一整片。
 
+    匹配是**词段级**的（见 :func:`_credential_segments`）：``model.max_tokens``
+    是预算数字，不是凭据面。
+
     读面脱敏**不要**用它，用更窄的 :func:`is_secret_value_key`。
     """
-    lowered = (path or "").lower()
-    return any(word in lowered for word in CREDENTIAL_KEY_WORDS)
+    return any(_is_credential_segment(seg) for seg in _credential_segments(path))
 
 
 def is_secret_value_key(path: str) -> bool:

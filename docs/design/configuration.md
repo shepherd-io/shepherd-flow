@@ -264,6 +264,10 @@ cgroup 证明都是**同一台机器上的自证**，不是凭据学鉴权（能
     `set` 与 `doctor C11` 用）与 `is_secret_value_key()`（值即密钥，读面脱敏用）。
   - 判据**只看键名、不看值** —— 靠「值看起来像密钥」来脱敏等于把判决权交给攻击者
     （短令牌、纯字母令牌就漏了）。
+  - **键名匹配是词段级，不是子串**：路径先按 `.` 分段，段内按「整段相等 / 以 `_<词>` 结尾」
+    比对，`*_env` 段剥后缀后再比。否则 `model.max_tokens`（预算数字）会被子串 `token`
+    命中 ⇒ 读面把 8192 抹成 `***`、`doctor C11` 对干净实例误报明文凭据；反过来
+    `flute_token` / `app_secret` / `apiKey` 这类真凭据名一个都不许漏。
 - **审计**：管理员每次跨 profile 写入 / 重启都写 `self_guard_events`，行内记
   `operator` / `role` / `unit` / `target` / `keys` / `reason` / `ts`（`unit` 列为 2026-12
   新增，老库自动补列）。手改 YAML 绕过 CLI 不会被记 —— 所以「能用 CLI 就别手改」。
@@ -276,7 +280,7 @@ cgroup 证明都是**同一台机器上的自证**，不是凭据学鉴权（能
   可注入，便于测试），`operator.judge()` 是唯一矩阵判定点。两个命令都只消费结论，
   不允许各写一套。
 - **目标身份**：`--profile` 缺省取 `$SHEPHERD_PROFILE`，两者都没有 ⇒ 拒绝。
-- **未知键分三类报文**（不能一律说「未知键」）：凭据模式命中（`*_token*` / `*_secret*` / `*_api_key*`、值形态像明文凭据）⇒ 提示改写成 `<key>_env` 并把值放进 `profile.env`（600）；豁免命名空间命中 ⇒ 「动态 / 平台所有，不支持 set，请直接编辑 profile.yaml」；其余 ⇒ 「未知键」+ 最近似候选。**凭据判据优先于豁免判据**（`deployment.flute.flute_token` 应被说成凭据，而不是「命名空间不支持」）。
+- **未知键分三类报文**（不能一律说「未知键」）：凭据模式命中（键名按**词段**命中 `token` / `secret` / `api_key` 等，即整段相等或以 `_<词>` 结尾 —— `model.max_tokens` 这类预算数字不算；值形态像明文凭据）⇒ 提示改写成 `<key>_env` 并把值放进 `profile.env`（600）；豁免命名空间命中 ⇒ 「动态 / 平台所有，不支持 set，请直接编辑 profile.yaml」；其余 ⇒ 「未知键」+ 最近似候选。**凭据判据优先于豁免判据**（`deployment.flute.flute_token` 应被说成凭据，而不是「命名空间不支持」）。
 - **最小 diff**：`yaml_edit.py` 用 `yaml.compose()` 的 `start_mark`/`end_mark` 做文本区间替换，注释与键序逐字不变；键不存在 ⇒ 按父块缩进插入；父块不存在 ⇒ 文件末尾追加新块。anchor / alias / 多文档 / 多行标量 / 重复键 / 覆盖对象 ⇒ **拒绝**（不猜）。写完全文回读比对，结构不符即不落盘。
 - **写前校验**：`_deep_merge` 到合并视图跑 `validate_config`，**error ⇒ 不写**（含备份）；warning 打印放行。落盘走「`flock(profile.yaml.lock)` → 同目录 tmp → `fsync` → `os.replace`」，备份 `profile.yaml.bak.<ts>` 保留最近 10 份。
 - **不同步 registry**：登记是派生索引。改 `model.default` 后 `registry.model` 会过期，`profile show` 标 `PROFILE_METADATA_STALE` —— 这是唯一真源应有的样子。
@@ -947,7 +951,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - **F 迁移一致怎么判**：迁移 016–020 的文件头注明「本文件是新鲜安装与测试的权威 schema；生产 `runtime.db` 由各模块 `ensure_schema()` 自愈补齐」。所以「`schema_version` < 迁移文件数」分两种含义：后续迁移要改的表**本库已有** ⇒ FAIL（真滞后，缺列/表）；载体表**不在本库** ⇒ WARN（早期单库时代的基线残留），且此时**不能**建议 `run_all()`（会 `ALTER` 一张本库没有的表而直接报错）。台账不连续、或库超前于检出 ⇒ FAIL。
 - **委托既有真源**：单元名与角色一致性 ⇒ `deploy/service_unit.py name-check`（`ok` / `legacy` / `mismatch`；历史 `-gateway` 后缀算 `legacy`，不算错位）；逐 profile 的产物漂移 ⇒ `service_unit audit`；飞书长连接判据 ⇒ 与 `readiness.is_lark_connected_line` 同源；配置校验 ⇒ `config_validator.validate_config`（与 `shepherd profile validate` **同一校验器**；不调那个 CLI，因为它会构造 `Registry` ⇒ 在 `$SHEPHERD_HOME` 下落 `registry.db`，违反只读）。
 - **可选组件单独成项**：牧笛（A2A 消息总线）⇒ `C5 牧笛`。三态（`platforms` 未含 flute ⇒ 未部署 / 端点不通 ⇒ 未连接 / 端点可达 ⇒ OK）只取 **WARN 与 OK**，**不升级为 FAIL**（§7.3）；端点按**运行期同一口径**解析（插件清单默认值参与），把「默认端点」与「未部署」分开。
-- **明文凭据单独成项**：`C11 明文凭据`（§2.4 / §7.3）—— 扫**所有** `profiles/*/profile.yaml`（泄漏面跨 profile：明文随备份 / `git diff` / 一次 `cat` 外泄），命中「值即密钥」的键（`deployment.flute.flute_token` / `*.app_secret` / `*.api_key` / `*.password` …）且值非空 ⇒ **WARN**，结论里只写 `profile:键路径` + 一条改法（`<key>_env: <变量名>` + 值放 `profile.env`），**一个字的值都不打印**。判据委托 `config_schema.is_secret_value_key`（与读面脱敏**同一份**判断；`*_env` 引用键不算明文）；无框架解释器时降级为同词表的行扫描（只报叶子键名，如实标注「降级」），**不许崩、不许假装扫过**。**永不 FAIL**（不挡主通道）。
+- **明文凭据单独成项**：`C11 明文凭据`（§2.4 / §7.3）—— 扫**所有** `profiles/*/profile.yaml`（泄漏面跨 profile：明文随备份 / `git diff` / 一次 `cat` 外泄），命中「值即密钥」的键（`deployment.flute.flute_token` / `*.app_secret` / `*.api_key` / `*.password` …）且值非空 ⇒ **WARN**，结论里只写 `profile:键路径` + 一条改法（`<key>_env: <变量名>` + 值放 `profile.env`），**一个字的值都不打印**。判据委托 `config_schema.is_secret_value_key`（与读面脱敏**同一份**判断；`*_env` 引用键不算明文；匹配是**词段级**，`model.max_tokens` 这类预算数字不算凭据面）；无框架解释器时降级为同词表的行扫描（只报叶子键名，如实标注「降级」），**不许崩、不许假装扫过**。**永不 FAIL**（不挡主通道）。
 - **CLI 入口单独成项**：`B5 CLI 入口`（`command -v shepherd`）。解析不到 ⇒ **WARN + 一句可复制的修正命令**（建链 + PATH，与安装器 `link` 那段**同源**），**不升级为 FAIL** —— 缺它不挡网关（主通道照常），与 `C5` 同一分级哲学；但它**必须被看见**（「装了却找不到命令」正是本节要消灭的形态）。
 - **身份与落点单独成项**：`A7 身份与落点` —— 与安装器守卫**同源判据**（同一份状态函数）：`$HOME` 与登录 home 不一致 ⇒ **WARN**（附「以登录身份重跑」的修复命令）；root 身份 ⇒ **WARN**（说明落到 `/root` 的后果）；判不出登录 home ⇒ 如实报「不判」（**不猜**）；`--allow-foreign-home` ⇒ OK。**永不 FAIL**（错位不挡主通道，但必须被看见 —— 「装了却找不到服务」的常见根因正是「以另一个身份装到了另一个家」，见 §7.1）。
 - **部署拷贝与仓库一致性单独成项**：`D8 部署与仓库`（§7.4）—— `ExecStart` 的 `python <脚本>` 向上找最近的 `.git` ⇒ 部署目录，与源仓库（`--repo` 显式，或**同名**仓库：本检出 / `$SHEPHERD_HOME/<名>` / `$HOME/<名>`）比 `HEAD`。不同 ⇒ WARN「落后 / 领先 N 个提交（部署 `a` ≠ 仓库 `b`）—— 重启不会生效」+ 一条 `fetch` + `merge --ff-only`；部署目录非 git ⇒ WARN「无版本信息」；路径不同 ⇒ 附「独立副本，更新后需同步」。**只读**（doctor 不 fetch、不 merge、不改 unit），**永不 FAIL**（不挡主通道，但这是「改了代码重启还是不生效」的唯一可见线索）。
@@ -965,7 +969,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
   `service_unit install --profile <第一个漂移的> … --dry-run` 预览命令；`missing`
   （这个身份没有网关单元）只计数，不算漂移（是否该有归 `D1` 判）。**只读**，不改任何 unit。
 
-验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）；`D5b 播报解释器` 的四态（系统解释器 ⇒ WARN + 修法 / drop-in 覆盖 ⇒ OK / venv ⇒ OK / 判完 unit 逐字节不变）在 `tests/test_install_doctor_notify.py`；`D5c 单元产物` 的五态（一致 ⇒ OK / 历史命名 ⇒ WARN + `--dry-run` / **另一个 profile 的漂移也看得见** / 解释器漂移 / 逐字节不变）在 `tests/test_install_doctor_unit_drift.py`；`C11 明文凭据` 的四态（命中 ⇒ WARN 且值一个字都不打印 / `*_env` 引用键不算明文 / **另一个 profile 的明文也看得见** / 无框架解释器时降级仍给结论）在 `tests/test_install_doctor.py`。
+验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）；`D5b 播报解释器` 的四态（系统解释器 ⇒ WARN + 修法 / drop-in 覆盖 ⇒ OK / venv ⇒ OK / 判完 unit 逐字节不变）在 `tests/test_install_doctor_notify.py`；`D5c 单元产物` 的五态（一致 ⇒ OK / 历史命名 ⇒ WARN + `--dry-run` / **另一个 profile 的漂移也看得见** / 解释器漂移 / 逐字节不变）在 `tests/test_install_doctor_unit_drift.py`；`C11 明文凭据` 的六态（命中 ⇒ WARN 且值一个字都不打印 / `*_env` 引用键不算明文 / **另一个 profile 的明文也看得见** / 无框架解释器时降级仍给结论 / `model.max_tokens` 这类预算数字**不**误报（有解释器 + 降级两条路径各一态））在 `tests/test_install_doctor.py`。
 
 ### 7.7 工具输出的显示模式：`gateway.feishu.tool_display.mode`
 

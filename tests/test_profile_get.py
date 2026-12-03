@@ -582,3 +582,28 @@ def test_redaction_separates_value_keys_from_reference_keys(home, capsys):
     out = capsys.readouterr().out
     assert "FEISHU_APP_SECRET" in out
     assert "已脱敏" not in out
+
+
+def test_token_word_boundary_does_not_swallow_budget_numbers(tmp_path, capsys):
+    """``model.max_tokens`` 是**预算数字**，不是密钥 —— 词表按词段匹配，不许被抹.
+
+    子串匹配（``"token" in path``）会把 8192 抹成 ``***``：排障时看不出窗口预算、
+    doctor 还会对干净实例误报明文凭据。这里同时钉住人读与 JSON 两条上屏路径。
+    """
+    base = tmp_path / "budget"
+    data = {
+        "profile": {"id": "alpha", "name": "阿尔法"},
+        "model": {"default": "test-model", "provider": "deepseek", "max_tokens": 8192},
+    }
+    _dump(base / "profiles" / "alpha" / "profile.yaml", data)
+
+    assert _get(base, "model.max_tokens") == 0
+    out = capsys.readouterr().out
+    assert "model.max_tokens = 8192" in out
+    assert "已脱敏" not in out
+
+    assert _get(base, "model.max_tokens", json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["redacted"] is False
+    assert payload["value"] == 8192
+
