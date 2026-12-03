@@ -334,6 +334,7 @@ def create_project(
     created_by: str = "",
     operating_mode: str = DEFAULT_OPERATING_MODE,
     project_key: str = "",
+    agent_uid: str = "",
 ) -> Project:
     """建项目 · Create a project.
 
@@ -341,6 +342,13 @@ def create_project(
     ⇒ 全局唯一（``idx_prj_name``）；重复报 :class:`ProjectConflict`。
 
     ``created_by`` 记**归属**（谁建的），与 issues 的创建归属同一意图（可审计）。
+    **给了 ``created_by`` 就同时落成 owner 成员**（用户 2026-12-03 裁定：「默认创建
+    项目的人是管理员，确保项目创建时一定有人」）—— 项目与它的第一个 owner 在同一
+    事务里出生，不会出现「项目存在、无人能管」。
+
+    ``agent_uid`` = 代替人建项目的 AI（大多数情况是 AI 建）。给了就同时落成
+    ``maintainer``：项目一出生就是「一个人 + 一个 AI」。人类仍是 owner
+    （管成员 / 归档 / 项目设置），AI 拿到派发级权限。
 
     ``operating_mode`` = ``solo``（默认，个人模式）/ ``team``（协作模式）；
     非法值报 :class:`ProjectError`（**不**静默回落 solo）。
@@ -353,6 +361,8 @@ def create_project(
         raise ProjectError("项目名不能为空（调用方按名引用，如 project='shepherd'）")
     key = normalize_project_key(project_key)
     mode = normalize_operating_mode(operating_mode)
+    creator = (created_by or "").strip()
+    agent = (agent_uid or "").strip()
     _ensure_schema()
     pid = _ID_PREFIX + uuid.uuid4().hex[:8]
     conn = _connect()
@@ -364,17 +374,29 @@ def create_project(
                 pid,
                 clean,
                 (description or "").strip(),
-                (created_by or "").strip(),
+                creator,
                 key,
                 mode,
             ),
         )
+        if creator:
+            # 同一事务：项目与首个 owner 一起成立（此后再加人必须走 grant）
+            from . import authz as _authz
+
+            members = [(creator, "owner")]
+            if agent and agent != creator:
+                members.append((agent, "maintainer"))
+            _authz.bootstrap_members(pid, members, granted_by=creator, conn=conn)
         conn.commit()
     except sqlite3.IntegrityError as exc:
+        conn.rollback()
         message = str(exc)
         if "project_key" in message:
             raise ProjectConflict(f"项目 KEY 已存在: {key}") from exc
         raise ProjectConflict(f"项目名已存在: {clean}") from exc
+    except Exception:
+        conn.rollback()  # 成员写不进去 ⇒ 项目也别留下（不会出现无人能管的孤儿项目）
+        raise
     finally:
         conn.close()
     return get_project(pid)

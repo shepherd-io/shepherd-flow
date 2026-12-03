@@ -32,7 +32,7 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import credentials as credential_store
@@ -592,17 +592,31 @@ def revoke_member(
             guard.close_quietly(conn)
 
 
-def bootstrap_owner(
-    project_id: str, subject_uid: str, *, granted_by: str = "bootstrap",
+def bootstrap_members(
+    project_id: str,
+    members: Iterable[tuple[str, str]],
+    *,
+    granted_by: str = "bootstrap",
     conn: sqlite3.Connection | None = None,
 ) -> None:
-    """**首个 owner 初始化**：仅当项目当前没有任何有效成员时可用。
+    """**建项目时的一次性成员初始化**：仅当项目当前没有任何有效成员时可用。
 
-    这是「先把钥匙交出去」的一次性动作，绕过 grant 的「授予者必须是成员」前提；
-    但只在空项目上成立 —— 成员一旦存在，就必须走 grant / propose+approve。
+    为什么需要「绕过 grant」：grant 有两条前提 —— 授予者必须是成员、不可授给
+    自己的子 agent。新建项目两条都不成立（还没有成员；AI 往往是批准人的子 agent），
+    于是「谁来当第一个 owner」无人可判。这里把**创建动作本身**当作凭据：
+    项目刚被创建，创建者即 owner，同时可写入创建它的 AI（maintainer）。
+
+    成员一旦存在，就必须走 :func:`grant` / :func:`propose_grant` + 人类批准。
     """
-    if not project_id or not subject_uid:
-        raise AuthzError(CODE_INVALID_ARGUMENT, "project_id/subject_uid 必填")
+    rows = [(str(uid).strip(), str(role).strip().lower()) for uid, role in members]
+    if not project_id or not rows:
+        raise AuthzError(CODE_INVALID_ARGUMENT, "project_id/members 必填")
+    for uid, role in rows:
+        if not uid:
+            raise AuthzError(CODE_INVALID_ARGUMENT, "成员 uid 不能为空")
+        if role not in ROLE_ORDER:
+            raise AuthzError(CODE_INVALID_ROLE, f"unknown role={role!r}")
+
     conn, owned = _conn_or_none(conn)
     try:
         if conn is None or not guard.has_table(conn, "project_members"):
@@ -614,18 +628,38 @@ def bootstrap_owner(
         if int(count) > 0:
             raise AuthzError(
                 CODE_ALREADY_INITIALIZED,
-                "项目已有成员，不能再走首个 owner 初始化；请用 grant",
+                "项目已有成员，不能再走初始化；请用 grant",
             )
-        conn.execute(
-            "INSERT INTO project_members (project_id, uid, role, granted_by, granted_at_ms,"
-            " revoked_at_ms, revoked_by) VALUES (?, ?, 'owner', ?, ?, NULL, '')",
-            (str(project_id), str(subject_uid), str(granted_by), guard.now_ms()),
-        )
+        ts = guard.now_ms()
+        seen: set[str] = set()
+        for uid, role in rows:
+            if uid in seen:
+                continue
+            seen.add(uid)
+            conn.execute(
+                "INSERT INTO project_members (project_id, uid, role, granted_by, granted_at_ms,"
+                " revoked_at_ms, revoked_by) VALUES (?, ?, ?, ?, ?, NULL, '')",
+                (str(project_id), uid, role, str(granted_by), ts),
+            )
         if owned:
-            conn.commit()
+            conn.commit()  # type: ignore[union-attr]
     finally:
         if owned:
             guard.close_quietly(conn)
+
+
+def bootstrap_owner(
+    project_id: str, subject_uid: str, *, granted_by: str = "bootstrap",
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    """**首个 owner 初始化**：仅当项目当前没有任何有效成员时可用。
+
+    这是「先把钥匙交出去」的一次性动作，绕过 grant 的「授予者必须是成员」前提；
+    但只在空项目上成立 —— 成员一旦存在，就必须走 grant / propose+approve。
+    """
+    bootstrap_members(
+        project_id, [(subject_uid, "owner")], granted_by=granted_by, conn=conn
+    )
 
 
 def grant(

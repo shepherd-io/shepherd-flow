@@ -324,6 +324,8 @@ def _create_now(req, name: str, description: str, paths: list, project_key: str)
             description=description or "",
             created_by=approved_by,
             project_key=project_key,
+            # 项目一出生就「一个人 + 一个 AI」：人是 owner（批准者），AI 是 maintainer
+            agent_uid=_caller(),
         )
     except Exception as exc:  # noqa: BLE001 - 冲突 / 库错都要可见，不吞
         return _dumps({
