@@ -150,6 +150,8 @@
 不方便真重启时，退而求其次的取证是 `service_unit audit` + `restart` 的**探测**结果
 （只读，不重启），但要在结论里写清「未真重启」。
 
+`audit` 的四种状态各有含义：`ok`（名字与解释器都对）/ `drift`（名字或解释器漂移）/ `missing`（**有就绪标记**但单元找不到 —— 曾启动过，被删或改名）/ `not_deployed`（无单元也无就绪标记 —— 模板 profile 或还没上线，不算缺口）。`missing` 与 `not_deployed` 必须分开：合并成一个状态，要么让模板 profile 永远挂红灯，要么让真正的单元丢失永远看不见。
+
 **实现位置**（本节判据的唯一落点）：
 
 - `profile_cli/restart.py` —— 单元名走 `resolve_unit_candidates()` + `list-unit-files` 探测；就绪 = `is-active` **且** `gateway.ready.json` 的 `updated_at > 重启时刻` **且** `ready: true`。第三条判据是必要的补强：网关在 **pending 阶段**也会重写标记（`updated_at` 一样变新），只比时间戳会把「启动中」判成「已就绪」。

@@ -725,7 +725,8 @@ def check_notify_interpreter(
 #: ``audit`` 的状态字（bash 侧按它分档；改名 = 契约变更，改前先改 doctor）
 AUDIT_OK = "ok"            # 名字与解释器都与生成器产物一致
 AUDIT_DRIFT = "drift"      # 名字或解释器与生成器产物不一致
-AUDIT_MISSING = "missing"  # 该 profile 没有任何声明自己的网关单元
+AUDIT_MISSING = "missing"  # 该 profile 没有任何声明自己的网关单元（**但有就绪标记**：曾启动过）
+AUDIT_NOT_DEPLOYED = "not_deployed"  # 从未部署：无单元、也无就绪标记（模板 profile / 还没上线）
 
 #: 单元文件里「这个单元是谁」的那一行（身份由声明认，不由文件名认）
 _ENV_PROFILE_PREFIX = "Environment=SHEPHERD_PROFILE="
@@ -858,17 +859,30 @@ def audit_installed_units(params: "UnitParams") -> list[UnitAudit]:
         others = [p for p in declared if unit_kind(p) == UNIT_KIND_OTHER]
         paths = gateways or others
         if not paths:
+            # 「没有单元」有两种，性质完全不同：
+            #   ① 从未部署（模板 profile / 还没上线）——无单元也无就绪标记，不该报警；
+            #   ② 曾启动过（有就绪标记）但单元没了——单元被删/被改名，这才是真缺口。
+            # 只用「有没有单元」判，两种会被压成同一个 missing，doctor 只能一律说「未部署」，
+            # 结果是真正的单元丢失永远不会被看见（2026-12-03 口径统一的起点）。
+            marker = os.path.join(
+                params.shepherd_home, "profiles", profile, "gateway.ready.json"
+            )
+            ever_ran = os.path.exists(marker)
             detail = (
                 f"没有声明 SHEPHERD_PROFILE={profile} 的单元（生成器会产出 {expected}）"
                 if not declared else
                 f"只有网页端单元（{' / '.join(os.path.basename(p) for p in declared)}），"
                 f"没有网关单元（生成器会产出 {expected}）"
             )
+            if ever_ran:
+                detail += "；有就绪标记 ⇒ 曾启动过，单元不该缺"
+            else:
+                detail += "；无就绪标记 ⇒ 从未部署"
             out.append(UnitAudit(
                 profile=profile,
                 expected=expected,
                 actual=None,
-                state=AUDIT_MISSING,
+                state=AUDIT_MISSING if ever_ran else AUDIT_NOT_DEPLOYED,
                 detail=detail,
             ))
             continue
@@ -1782,8 +1796,8 @@ def _main_audit(args: argparse.Namespace) -> int:
     """``audit`` 的收口：行协议 ``状态 <TAB> profile <TAB> 期望名 <TAB> 实际名 <TAB> 人话``。
 
     只读、不落盘、不调 systemctl。状态字见 :data:`AUDIT_OK` / :data:`AUDIT_DRIFT` /
-    :data:`AUDIT_MISSING`；**没有可比的 profile** 时输出为空（调用方报「无可比对」，
-    不能把空当成「全部一致」）。
+    :data:`AUDIT_MISSING`（曾启动过但单元缺失）/ :data:`AUDIT_NOT_DEPLOYED`（从未部署）；
+    **没有可比的 profile** 时输出为空（调用方报「无可比对」，不能把空当成「全部一致」）。
     """
     params = _audit_params_from_args(args)
     for audit in audit_installed_units(params):

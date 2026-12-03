@@ -1610,7 +1610,7 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
     if [ -z "$py" ]; then
       doctor_warn "D5c 单元产物" "无框架解释器 ⇒ 取不到逐 profile 的产物比对（取不到）" ""
     else
-      local d5c_out="" d5c_drift="" d5c_first="" d5c_missing=0 d5c_ok=0
+      local d5c_out="" d5c_drift="" d5c_first="" d5c_missing=0 d5c_undeployed=0 d5c_ok=0
       local d5c_state="" d5c_profile="" d5c_expected="" d5c_actual="" d5c_detail=""
       d5c_out="$("$py" -m shepherd.deploy.service_unit audit \
         --repo "$INSTALL_DIR" --venv "$VENV" --home "$HOME" \
@@ -1625,6 +1625,7 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
               d5c_drift="${d5c_drift}${d5c_profile}：${d5c_detail}；"
               [ -n "$d5c_first" ] || d5c_first="$d5c_profile" ;;
             missing) d5c_missing=$((d5c_missing + 1)) ;;
+            not_deployed) d5c_undeployed=$((d5c_undeployed + 1)) ;;
             ok) d5c_ok=$((d5c_ok + 1)) ;;
           esac
         done <<< "$d5c_out"
@@ -1632,9 +1633,14 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
           doctor_warn "D5c 单元产物" \
             "生成器产物与线上单元不一致: $d5c_drift" \
             "$fixpy -m shepherd.deploy.service_unit install --profile $d5c_first --repo $INSTALL_DIR --venv $VENV --dry-run（先预览；换名会把旧单元一起停用，属高风险操作，别自动做）"
+        elif [ "$d5c_missing" -gt 0 ]; then
+          # 有就绪标记 ⇒ 这个身份确实跑过，单元不见了就是真缺口（被删 / 被改成别的名字）。
+          doctor_warn "D5c 单元产物" \
+            "$d5c_missing 个 profile 有就绪标记但找不到声明自己的网关单元（曾启动过，单元被删或改名）" \
+            "systemctl --user list-unit-files 'shepherd-*' 对照 $SHEPHERD_HOME/profiles/*/gateway.ready.json"
         else
           local d5c_note=""
-          [ "$d5c_missing" -gt 0 ] && d5c_note="；$d5c_missing 个 profile 无网关单元（未部署，不计漂移）"
+          [ "$d5c_undeployed" -gt 0 ] && d5c_note="；$d5c_undeployed 个 profile 未部署（无单元、无就绪标记，如模板 profile）"
           doctor_ok "D5c 单元产物" "$d5c_ok 个 profile 的单元名与解释器都与生成器产物一致$d5c_note"
         fi
       fi

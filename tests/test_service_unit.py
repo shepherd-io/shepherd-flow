@@ -854,12 +854,29 @@ def test_audit_drifts_on_notify_interpreter(tmp_path):
     assert "ExecStartPost" in report.detail
 
 
-def test_audit_missing_when_no_unit_declares_the_profile(tmp_path):
+def test_audit_not_deployed_when_no_unit_and_no_ready_marker(tmp_path):
+    """从未部署（模板 profile / 还没上线）⇒ not_deployed，不是缺口的那个 missing。
+
+    两种「没有单元」性质不同：没有就绪标记 = 没跑过，不该报警；否则 `default` 这种
+    模板 profile 每次 doctor 都会挂一条永远消不掉的红灯，真缺口反而被淹掉。
+    """
     params = _make_params(tmp_path)
+    (report,) = su.audit_installed_units(params)
+    assert report.state == su.AUDIT_NOT_DEPLOYED
+    assert report.actual is None
+    assert report.expected == "shepherd-demo.service"
+    assert "从未部署" in report.detail
+
+
+def test_audit_missing_when_unit_gone_but_ready_marker_exists(tmp_path):
+    """有就绪标记（确实跑过）但单元没了 ⇒ missing，这才是要抓的缺口。"""
+    params = _make_params(tmp_path)
+    marker = Path(params.shepherd_home) / "profiles" / "demo" / "gateway.ready.json"
+    marker.write_text("{}", encoding="utf-8")
     (report,) = su.audit_installed_units(params)
     assert report.state == su.AUDIT_MISSING
     assert report.actual is None
-    assert report.expected == "shepherd-demo.service"
+    assert "曾启动过" in report.detail
 
 
 def test_audit_reads_units_of_other_profiles_without_touching_them(tmp_path):
