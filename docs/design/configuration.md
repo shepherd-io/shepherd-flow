@@ -252,6 +252,18 @@ cgroup 证明都是**同一台机器上的自证**，不是凭据学鉴权（能
   不按 role 前缀匹配。
 - 凭据类键对**任何**身份都不放开（schema 的 `none` 档）：`*_token` 只能以 `*_env`
   引用形式出现。
+- **读面同样受这条边界约束**（2026-12 · 明文清零）：`profile get` / `get --json` 输出
+  **值即密钥**的键（`deployment.flute.flute_token` / `deployment.feishu.app_secret` /
+  `*.api_key` / `*.password` …，判据 :func:`shepherd.config_schema.is_secret_value_key`）
+  时，值一律显示 `***（已脱敏；来源 <层>）`；`--json` 给 `"redacted": true` 且
+  `value: null`，并且**同一份值在 `origin` / `shadowed[]` / 子树 JSON 里也一并抹掉**
+  （泄漏点不止顶层：这三个地方各带一份值）。
+  - **`*_env` 引用键不脱敏**：它的值是**变量名**（`DEEPSEEK_API_KEY` / `FLUTE_TOKEN`），
+    不是密钥本身；抹掉它只会让排障时看不出「这台机器到底去哪个变量取 key」—— 那恰恰是
+    `get` 最该回答的问题之一。所以判据要分两层：`is_credential_key()`（凭据面，含引用，
+    `set` 与 `doctor C11` 用）与 `is_secret_value_key()`（值即密钥，读面脱敏用）。
+  - 判据**只看键名、不看值** —— 靠「值看起来像密钥」来脱敏等于把判决权交给攻击者
+    （短令牌、纯字母令牌就漏了）。
 - **审计**：管理员每次跨 profile 写入 / 重启都写 `self_guard_events`，行内记
   `operator` / `role` / `unit` / `target` / `keys` / `reason` / `ts`（`unit` 列为 2026-12
   新增，老库自动补列）。手改 YAML 绕过 CLI 不会被记 —— 所以「能用 CLI 就别手改」。
@@ -781,6 +793,32 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 2. **凭据按需登记**——服务可达而实例尚无凭据时，**运行期自动登记**并落盘，下次启动不再重复
 3. **登记失败即显式失败**——明确报错并停止重试，不进入重连循环
 
+**令牌的注入面（2026-12 · 明文清零）**：`deployment.flute` 的令牌按**固定优先级**解析
+（唯一实现 `plugins/platforms/flute/__init__.py::_resolve_flute_token`，网关**导入期**调用
+`gateway/run_feishu.py` 的 `_flute_entry.build(...)`）：
+
+1. `flute_token_env: <变量名>` —— 只写**引用**；值在 `profiles/<id>/profile.env`（600），
+   由 unit 的 `EnvironmentFile=` 注入（生成器早就是这个形态）。**名字非法**（空 / 含 `-` /
+   不以字母或 `_` 开头 / 不含 `FLUTE`）或**变量缺失 / 为空** ⇒ **启动期硬失败**，报文点名
+   profile 与键（`build()` 在导入期抛错 ⇒ systemd 判 failed，不会静默降级）。
+2. `flute_token`（**明文，已弃用**；schema 里 `writable_by: none` + `replaced_by`）——
+   读兼容仍然生效，命中时打一次性 deprecation 警告到 journal。明文会随备份 / `git diff` /
+   任何一次 `cat profile.yaml` 外泄，迁移路径 = 把值搬进 `profile.env` 后删掉本键。
+3. 都没写 ⇒ 空串，走上面第 2 条（运行期自动登记）—— 与接线前逐字一致。
+
+**为什么「配错」必须硬失败而不是静默回落**：回落会掉进第 3 条，在牧笛上**自动登记出一个
+重复身份**。「配错了」与「没配」必须能被区分开 —— 这是本条与「可选组件按需降级」的分界：
+**组件缺失可以降级，配置写错不行**。
+
+`deployment.flute.flute_token` 的弃用用 `replaced_by` 而**不是** `alias_of`：两者**值语义
+不同**（明文令牌 vs 变量名），照抄 `alias_of` 会让读面装配（`facts.build_fact` 的值别名
+机制）把明文当成引用键的值来报。
+
+验证：`pytest tests/test_flute_token_env.py -q`（引用命中 / 变量缺失 / 非法名 / 两键并存时
+`_env` 赢且警告不带值 / 明文读兼容仍可用 / 工厂真的把解析结果交给适配器）；读面脱敏在
+`pytest tests/test_profile_get.py -q`（人读 `***（已脱敏；来源 <层>）` / `--json` 的
+`redacted` + `value: null` + `origin.value` 也抹 / `--all` 与子树 / 引用键明文显示）。
+
 **通用判据：配置类错误不得按「瞬时故障」重试。** 重连只对"对端可达但暂时断开"有效；对"我少配了东西"应当立刻停下来说清楚——否则现象是"连接失败"，根因却在配置里，排查成本被无限抬高。
 
 #### 可选组件的口径（以牧笛 · A2A 消息总线为例）
@@ -909,6 +947,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - **F 迁移一致怎么判**：迁移 016–020 的文件头注明「本文件是新鲜安装与测试的权威 schema；生产 `runtime.db` 由各模块 `ensure_schema()` 自愈补齐」。所以「`schema_version` < 迁移文件数」分两种含义：后续迁移要改的表**本库已有** ⇒ FAIL（真滞后，缺列/表）；载体表**不在本库** ⇒ WARN（早期单库时代的基线残留），且此时**不能**建议 `run_all()`（会 `ALTER` 一张本库没有的表而直接报错）。台账不连续、或库超前于检出 ⇒ FAIL。
 - **委托既有真源**：单元名与角色一致性 ⇒ `deploy/service_unit.py name-check`（`ok` / `legacy` / `mismatch`；历史 `-gateway` 后缀算 `legacy`，不算错位）；逐 profile 的产物漂移 ⇒ `service_unit audit`；飞书长连接判据 ⇒ 与 `readiness.is_lark_connected_line` 同源；配置校验 ⇒ `config_validator.validate_config`（与 `shepherd profile validate` **同一校验器**；不调那个 CLI，因为它会构造 `Registry` ⇒ 在 `$SHEPHERD_HOME` 下落 `registry.db`，违反只读）。
 - **可选组件单独成项**：牧笛（A2A 消息总线）⇒ `C5 牧笛`。三态（`platforms` 未含 flute ⇒ 未部署 / 端点不通 ⇒ 未连接 / 端点可达 ⇒ OK）只取 **WARN 与 OK**，**不升级为 FAIL**（§7.3）；端点按**运行期同一口径**解析（插件清单默认值参与），把「默认端点」与「未部署」分开。
+- **明文凭据单独成项**：`C11 明文凭据`（§2.4 / §7.3）—— 扫**所有** `profiles/*/profile.yaml`（泄漏面跨 profile：明文随备份 / `git diff` / 一次 `cat` 外泄），命中「值即密钥」的键（`deployment.flute.flute_token` / `*.app_secret` / `*.api_key` / `*.password` …）且值非空 ⇒ **WARN**，结论里只写 `profile:键路径` + 一条改法（`<key>_env: <变量名>` + 值放 `profile.env`），**一个字的值都不打印**。判据委托 `config_schema.is_secret_value_key`（与读面脱敏**同一份**判断；`*_env` 引用键不算明文）；无框架解释器时降级为同词表的行扫描（只报叶子键名，如实标注「降级」），**不许崩、不许假装扫过**。**永不 FAIL**（不挡主通道）。
 - **CLI 入口单独成项**：`B5 CLI 入口`（`command -v shepherd`）。解析不到 ⇒ **WARN + 一句可复制的修正命令**（建链 + PATH，与安装器 `link` 那段**同源**），**不升级为 FAIL** —— 缺它不挡网关（主通道照常），与 `C5` 同一分级哲学；但它**必须被看见**（「装了却找不到命令」正是本节要消灭的形态）。
 - **身份与落点单独成项**：`A7 身份与落点` —— 与安装器守卫**同源判据**（同一份状态函数）：`$HOME` 与登录 home 不一致 ⇒ **WARN**（附「以登录身份重跑」的修复命令）；root 身份 ⇒ **WARN**（说明落到 `/root` 的后果）；判不出登录 home ⇒ 如实报「不判」（**不猜**）；`--allow-foreign-home` ⇒ OK。**永不 FAIL**（错位不挡主通道，但必须被看见 —— 「装了却找不到服务」的常见根因正是「以另一个身份装到了另一个家」，见 §7.1）。
 - **部署拷贝与仓库一致性单独成项**：`D8 部署与仓库`（§7.4）—— `ExecStart` 的 `python <脚本>` 向上找最近的 `.git` ⇒ 部署目录，与源仓库（`--repo` 显式，或**同名**仓库：本检出 / `$SHEPHERD_HOME/<名>` / `$HOME/<名>`）比 `HEAD`。不同 ⇒ WARN「落后 / 领先 N 个提交（部署 `a` ≠ 仓库 `b`）—— 重启不会生效」+ 一条 `fetch` + `merge --ff-only`；部署目录非 git ⇒ WARN「无版本信息」；路径不同 ⇒ 附「独立副本，更新后需同步」。**只读**（doctor 不 fetch、不 merge、不改 unit），**永不 FAIL**（不挡主通道，但这是「改了代码重启还是不生效」的唯一可见线索）。
@@ -926,7 +965,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
   `service_unit install --profile <第一个漂移的> … --dry-run` 预览命令；`missing`
   （这个身份没有网关单元）只计数，不算漂移（是否该有归 `D1` 判）。**只读**，不改任何 unit。
 
-验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）；`D5b 播报解释器` 的四态（系统解释器 ⇒ WARN + 修法 / drop-in 覆盖 ⇒ OK / venv ⇒ OK / 判完 unit 逐字节不变）在 `tests/test_install_doctor_notify.py`；`D5c 单元产物` 的五态（一致 ⇒ OK / 历史命名 ⇒ WARN + `--dry-run` / **另一个 profile 的漂移也看得见** / 解释器漂移 / 逐字节不变）在 `tests/test_install_doctor_unit_drift.py`。
+验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）；`D5b 播报解释器` 的四态（系统解释器 ⇒ WARN + 修法 / drop-in 覆盖 ⇒ OK / venv ⇒ OK / 判完 unit 逐字节不变）在 `tests/test_install_doctor_notify.py`；`D5c 单元产物` 的五态（一致 ⇒ OK / 历史命名 ⇒ WARN + `--dry-run` / **另一个 profile 的漂移也看得见** / 解释器漂移 / 逐字节不变）在 `tests/test_install_doctor_unit_drift.py`；`C11 明文凭据` 的四态（命中 ⇒ WARN 且值一个字都不打印 / `*_env` 引用键不算明文 / **另一个 profile 的明文也看得见** / 无框架解释器时降级仍给结论）在 `tests/test_install_doctor.py`。
 
 ### 7.7 工具输出的显示模式：`gateway.feishu.tool_display.mode`
 

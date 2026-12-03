@@ -144,10 +144,14 @@ def _print_absent(key: str, spec: KeySpec, merged, origins, scan, args) -> int:
     弃用旧键更要紧 —— 它的值现在由新真源承担，只回一句「不存在」等于把人推回猜测。
     """
     fact = build_fact(key, merged, origins, scan)
-    target = spec.alias_of
+    target = spec.alias_of or spec.replaced_by
     if target:
         target_fact = build_fact(target, merged, origins, scan)
-        value_text = format_value(target_fact.value) if target_fact.present else "(未设置)"
+        value_text = (
+            "***（已脱敏）"
+            if target_fact.redacted
+            else (format_value(target_fact.value) if target_fact.present else "(未设置)")
+        )
         hint = f"新真源 {target} = {value_text} [{target_fact.origin_text}]"
     else:
         hint = "可选键（缺省时消费方自行容错）"
@@ -217,7 +221,11 @@ def _print_subtree(prefix: str, facts: list[KeyFact], merged, origins, args) -> 
 
 
 def _subtree_json_value(prefix: str, facts: list[KeyFact]) -> dict:
-    """把子树叶子还原成嵌套 dict（只放合并配置里真实存在的键）."""
+    """把子树叶子还原成嵌套 dict（只放合并配置里真实存在的键）.
+
+    🔴 用 ``fact.shown_value`` 而不是 ``fact.value``：子树 JSON 是 ``--json`` 的另一条
+    上屏路径，凭据面在这里也必须被抹掉（否则「单键脱敏、子树全裸」）。
+    """
     tree: dict[str, Any] = {}
     for fact in facts:
         if not fact.present:
@@ -227,7 +235,7 @@ def _subtree_json_value(prefix: str, facts: list[KeyFact]) -> dict:
         parts = rel.split(".")
         for segment in parts[:-1]:
             node = node.setdefault(segment, {})
-        node[parts[-1]] = fact.value
+        node[parts[-1]] = fact.shown_value
     return tree
 
 

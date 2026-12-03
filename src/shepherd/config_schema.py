@@ -47,6 +47,29 @@ TYPE_NAMES: frozenset[str] = frozenset(
     {"str", "int", "float", "bool", "list", "dict", "null"}
 )
 
+#: 凭据类键名片段 · Credential-ish key fragments（**唯一真源**）.
+#: 三处共用：``profile_cli/set.py``（拒写明文 / 报错分流）、``profile_cli/facts.py``
+#: （读面脱敏）、``scripts/install.sh`` 的 doctor ``C11 明文凭据``（扫 profile.yaml）。
+#: 别处再抄一份词表 = 三处判据漂移。
+#:
+#: 🔴 这是**最宽**的判据（含引用键 ``*_env``）：``set`` 与 doctor 要的是「这个键属不属于
+#: 凭据面」。**读面脱敏用更窄的** :func:`is_secret_value_key` —— 引用键的值是变量名，
+#: 不是密钥，抹掉它只会让排障时看不出「去哪个变量取 key」。
+CREDENTIAL_KEY_WORDS: tuple[str, ...] = (
+    "token",
+    "secret",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "private_key",
+    "credential",
+)
+
+#: 「值即密钥」的键的引用后缀 · The reference suffix (``app_id_env`` / ``flute_token_env``).
+#: 带这个后缀的键，值是**变量名**；值本身在 ``profile.env`` / ``shared.env``。
+SECRET_REFERENCE_SUFFIX = "_env"
+
 #: 豁免命名空间 · Exempt namespaces（§2.1「豁免命名空间集中成一个常量」）.
 #: 这些路径**不做** UNKNOWN_KEY 判定：由 Profile / 平台 / 部署者自管。
 #: ``deployment.<platform>.`` 的 ``<platform>`` 是**单个**路径段（``deployment.gateway_mode``
@@ -91,7 +114,13 @@ class KeySpec:
     #: 已弃用（读兼容，``validate`` 告警）· Deprecated key.
     deprecated: bool = False
     #: 新名的点分路径（``deprecated`` 时给出替换目标）· Replacement path.
+    #: 🔴 这是**值别名**：新键承担同一份值，读面装配时旧值顶替新键（见
+    #: :func:`shepherd.profile_cli.facts.build_fact`）。**值语义变了**的替换不要用它，
+    #: 用 :attr:`replaced_by` —— 否则读面会把旧值当成新键的值来报。
     alias_of: str | None = None
+    #: 语义替换：新键**代替**本键，但两者值语义不同（如「明文令牌」→「环境变量引用」）。
+    #: 与 ``alias_of`` 互斥；不参与值装配，只在读面把「已弃用 → 新名」说清楚。
+    replaced_by: str | None = None
     #: 判据备注：**为什么**是这个 ``reload``（不写易腐的行号清单）.
     note: str = ""
 
@@ -159,6 +188,34 @@ def is_exempt(path: str) -> bool:
     return False
 
 
+def is_credential_key(path: str) -> bool:
+    """``path`` 是否属于凭据面 · Does this key belong to the credential surface?
+
+    判据只有键名（:data:`CREDENTIAL_KEY_WORDS`）。**``*_env`` 引用键同样命中** ——
+    「凭据面」是比「值即密钥」更宽的概念：``set`` 不许任何人往 ``profile.yaml`` 里写
+    凭据面的**明文值**，doctor 要扫的也是这一整片。
+
+    读面脱敏**不要**用它，用更窄的 :func:`is_secret_value_key`。
+    """
+    lowered = (path or "").lower()
+    return any(word in lowered for word in CREDENTIAL_KEY_WORDS)
+
+
+def is_secret_value_key(path: str) -> bool:
+    """``path`` 的值**本身就是密钥**吗（读面据此脱敏）· Is the value itself a secret?
+
+    与 :func:`is_credential_key` 的差别只有一处，但那处很要紧：``*_env`` 是**引用**
+    （值是变量名，例如 ``DEEPSEEK_API_KEY``），抹掉它只会让排障时看不出「这台机器
+    到底去哪个变量取 key」—— 那恰恰是 ``get`` 最该回答的问题之一。
+
+    - 脱敏：``flute_token`` / ``app_secret`` / ``*.api_key`` / ``*.password``
+    - 不脱敏：``flute_token_env`` / ``app_secret_env`` / ``model.api_key_env`` / ``app_id``
+    """
+    return is_credential_key(path) and not (path or "").strip().endswith(
+        SECRET_REFERENCE_SUFFIX
+    )
+
+
 # ── 可选项白名单 · Optional keys (absent from DEFAULT_CONFIG by design) ──
 #
 # 🔴 每一条都必须写明**消费方的容错位置**：为什么「没有这个键」也能正常工作。
@@ -197,6 +254,14 @@ OPTIONAL_KEY_WHITELIST: dict[str, str] = {
     "model.context_length_verified": (
         "context/window.py::resolve_context_window 只认显式 True，缺省即「未核验」"
         "（走名单 / 族表 / 兜底告警）"
+    ),
+    "deployment.flute.flute_token_env": (
+        "plugins/platforms/flute/__init__.py::_resolve_flute_token 缺省即「无显式令牌」"
+        "⇒ 沿用运行期 _ensure_token（两键都缺时不硬失败，与接线前行为逐字一致）"
+    ),
+    "deployment.flute.flute_token": (
+        "plugins/platforms/flute/__init__.py::_resolve_flute_token 缺省即「无明文令牌」"
+        "（迁移后的常态；明文路径只为读兼容）"
     ),
 }
 
@@ -311,6 +376,31 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     "deployment.platforms": _S("list", writable_by="human", note="启动期读（平台装配）"),
     "deployment.cron_enabled": _S(
         "bool", writable_by="human", note="cron/scheduler.py::start_cron_scheduler 启动期读"
+    ),
+
+    # ── 牧笛凭据 · Flute credential（明文弃用，只许写 *_env 引用）──
+    # 🔴 这是「凭据只许写引用」这条规则在**豁免命名空间**里唯一的落地：platforms 块
+    #    本来是平台自管（EXEMPT_PREFIXES），凭据键必须被显式登记出来才能被读面脱敏、
+    #    被 doctor 扫描、被 set 拒绝明文。
+    "deployment.flute.flute_token_env": _S(
+        "str", optional=True, writable_by="human",
+        note=(
+            "牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，"
+            "unit 的 EnvironmentFile 已加载）；"
+            "plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析"
+            " ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记）"
+        ),
+    ),
+    "deployment.flute.flute_token": _S(
+        "str", optional=True, deprecated=True,
+        replaced_by="deployment.flute.flute_token_env", writable_by="none",
+        note=(
+            "已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；"
+            "读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation "
+            "警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。"
+            "🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），"
+            "照抄 alias_of 会让读面把明文当成引用键的值来报"
+        ),
     ),
 
     # ── 上下文默认值 · Context ──

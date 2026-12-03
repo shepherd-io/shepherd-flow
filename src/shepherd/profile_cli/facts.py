@@ -31,12 +31,18 @@ from typing import Any
 
 from ..config_consumers import ConsumerScan
 from ..config_loader import DEFAULT_CONFIG
-from ..config_schema import CONFIG_SCHEMA, KeySpec, is_exempt, schema_version
+from ..config_schema import (
+    CONFIG_SCHEMA,
+    KeySpec,
+    is_exempt,
+    is_secret_value_key,
+    schema_version,
+)
 from ..context.window import declared_config_paths
 
 #: ``--json`` 契约的字段（缺一不可）· The fixed JSON field set.
 #: 只增不改：``present`` / ``deprecated_alias`` / ``dynamic`` / ``note`` /
-#: ``alias_of`` 都是追加字段，删改旧字段才是破坏契约。
+#: ``alias_of`` / ``redacted`` / ``replaced_by`` 都是追加字段，删改旧字段才是破坏契约。
 JSON_FIELDS: tuple[str, ...] = (
     "key",
     "present",
@@ -54,6 +60,8 @@ JSON_FIELDS: tuple[str, ...] = (
     "dynamic",
     "note",
     "alias_of",
+    "replaced_by",
+    "redacted",
 )
 
 _PY_TYPES: dict[type, str] = {
@@ -107,6 +115,20 @@ def format_value(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def redact_entry(entry: dict | None) -> dict | None:
+    """抹掉来源条目里的 ``value`` · Strip the value out of an origin entry.
+
+    ``--json`` 的泄漏**不只在顶层 ``value``**：``origin`` 与 ``shadowed[]`` 里各带一份
+    值（:func:`_origin_entry`）。凭据面三个地方都得抹，否则「顶层脱敏、来源明目张胆」。
+    """
+    if not isinstance(entry, dict):
+        return entry
+    clean = dict(entry)
+    if "value" in clean:
+        clean["value"] = None
+    return clean
+
+
 # ── 事实模型 · The fact model ─────────────────────────────────
 
 
@@ -129,6 +151,8 @@ class KeyFact:
     note: str = ""
     dynamic: bool = False
     alias_of: str | None = None
+    #: 语义替换目标（``alias_of`` 之外的另一种弃用：值语义变了）· Semantic replacement.
+    replaced_by: str | None = None
     #: 生效值实际来自哪个**旧键别名**（无别名 ⇒ ``None``）· Deprecated source key.
     deprecated_alias: str | None = None
     #: 本键自己是旧别名，且新键已被显式声明 ⇒ 本键的值**不参与运行时**。
@@ -144,6 +168,13 @@ class KeyFact:
 
     def human_line(self) -> str:
         """一行事实：``key = value [层 path] 生效: X 可写: Y``（+ 标记）."""
+        if self.redacted:
+            return (
+                f"{self.key} = ***（已脱敏；来源 {self._origin_text()}）"
+                f" 生效: {self.effective_reload}"
+                f" 可写: {self.writable_by or '?'}"
+                f"{self._marks()}"
+            )
         return (
             f"{self.key} = {format_value(self.value) if self.present else '(未设置)'}"
             f" [{self._origin_text()}]"
@@ -151,6 +182,23 @@ class KeyFact:
             f" 可写: {self.writable_by or '?'}"
             f"{self._marks()}"
         )
+
+    # ── 脱敏 · Redaction ──
+    @property
+    def redacted(self) -> bool:
+        """值**本身**是密钥 ⇒ 不上屏、不进 JSON（读面唯一判据）.
+
+        用 :func:`shepherd.config_schema.is_secret_value_key`：``*_env`` 是**引用**
+        （值是变量名），不脱敏 —— 「这台机器去哪个变量取 key」正是 ``get`` 该回答的
+        问题之一。判据只看键名、**不看值**：靠「值看起来像密钥」脱敏等于把判决权交给
+        攻击者（短令牌 / 纯字母令牌就漏了）。
+        """
+        return self.present and is_secret_value_key(self.key)
+
+    @property
+    def shown_value(self) -> Any:
+        """可上屏的值（凭据面 ⇒ ``None``）· Value safe to print."""
+        return None if self.redacted else self.value
 
     def _origin_text(self) -> str:
         if self.origin is None:
@@ -172,7 +220,8 @@ class KeyFact:
         elif not self.refs and self.dynamic:
             marks.append("· 动态读取（块级变量键，无精确行号）")
         if self.deprecated:
-            marks.append(f"· 已弃用 → {self.alias_of}" if self.alias_of else "· 已弃用")
+            target = self.alias_of or self.replaced_by
+            marks.append(f"· 已弃用 → {target}" if target else "· 已弃用")
         if self.superseded:
             marks.append("· 未生效（新键已声明）")
         if self.deprecated_alias:
@@ -181,14 +230,21 @@ class KeyFact:
 
     # ── JSON ──
     def to_json(self) -> dict:
-        """``--json`` 的固定字段 + ``schema_version``."""
+        """``--json`` 的固定字段 + ``schema_version``（凭据面全抹值）."""
+        redacted = self.redacted
+        origin = redact_entry(self.origin) if redacted else self.origin
+        shadowed = (
+            [redact_entry(entry) for entry in self.shadowed]
+            if redacted
+            else list(self.shadowed)
+        )
         return {
             "key": self.key,
             "present": self.present,
-            "value": self.value,
+            "value": None if redacted else self.value,
             "type": self.type,
-            "origin": self.origin,
-            "shadowed": list(self.shadowed),
+            "origin": origin,
+            "shadowed": shadowed,
             "reload": self.reload,
             "processes": list(self.processes),
             "writable_by": self.writable_by,
@@ -199,6 +255,8 @@ class KeyFact:
             "dynamic": self.dynamic,
             "note": self.note,
             "alias_of": self.alias_of,
+            "replaced_by": self.replaced_by,
+            "redacted": redacted,
             "schema_version": schema_version(),
         }
 
@@ -320,6 +378,10 @@ def build_fact(
         if target_origin is not None:
             shadowed.append(target_origin)
             superseded = True
+    elif spec is not None and spec.replaced_by and present and spec.replaced_by in declared:
+        # 语义替换（值语义不同，不能做值别名）：新键已声明 ⇒ 本键的值同样不参与运行时
+        # （与运行时优先级一致，例：``_resolve_flute_token`` 里 ``_env`` 赢过明文）。
+        superseded = True
 
     refs = tuple(scan.refs_for(key))
     return KeyFact(
@@ -338,6 +400,7 @@ def build_fact(
         note=spec.note if spec else "",
         dynamic=scan.is_dynamic(key),
         alias_of=spec.alias_of if spec else None,
+        replaced_by=spec.replaced_by if spec else None,
         deprecated_alias=deprecated_alias,
         superseded=superseded,
     )

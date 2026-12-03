@@ -29,7 +29,15 @@ config_schema:
     required: false
     default: ""
     secret: true
-    description: 凭据登记得到的运行期令牌；**密钥**，不得写进配置默认值或日志
+    description: 凭据登记得到的运行期令牌；**密钥**，不得写进配置默认值或日志；已弃用（改
+      用 flute_token_env —— 明文入库会随备份 / git diff / cat 外泄）
+  flute_token_env:
+    type: str
+    required: false
+    default: ""
+    secret: false
+    description: 令牌的**引用**（环境变量名，值放 profiles/<id>/profile.env 600，unit 的
+      EnvironmentFile 已加载）；优先级高于 flute_token 明文；非法名 / 变量缺失 ⇒ 启动期硬失败
   agent_id:
     type: str
     required: false

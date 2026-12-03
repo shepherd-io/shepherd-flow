@@ -30,7 +30,9 @@ from shepherd.config_schema import (
     WRITABLE_BY_TIERS,
     build_env_index,
     env_var_name,
+    is_credential_key,
     is_exempt,
+    is_secret_value_key,
     legacy_env_var_name,
     matches_type,
 )
@@ -131,7 +133,8 @@ def test_keyspec_has_no_default_field():
     assert "default" not in names
     assert names == {
         "type", "optional", "enum", "min", "max",
-        "reload", "processes", "writable_by", "deprecated", "alias_of", "note",
+        "reload", "processes", "writable_by", "deprecated", "alias_of",
+        "replaced_by", "note",
     }
 
 
@@ -220,12 +223,40 @@ def test_credential_reference_keys_are_none():
     assert CONFIG_SCHEMA["model.api_key_env"].writable_by == "none"
 
 
+def test_secret_value_predicate_separates_references_from_values():
+    """读面脱敏的判据要能区分「值即密钥」与「引用」—— 一张词表同时判两件事必错.
+
+    ``*_token*`` 会同时命中 ``flute_token`` 与 ``flute_token_env``；抹掉后者的值等于
+    让 ``get`` 答不出「这台机器去哪个变量取 key」。
+    """
+    assert is_credential_key("deployment.flute.flute_token") is True
+    assert is_credential_key("deployment.flute.flute_token_env") is True
+
+    assert is_secret_value_key("deployment.flute.flute_token") is True
+    assert is_secret_value_key("deployment.flute.flute_token_env") is False
+    assert is_secret_value_key("model.api_key_env") is False
+    assert is_secret_value_key("deployment.feishu.app_secret_env") is False
+    assert is_secret_value_key("deployment.feishu.app_id_env") is False
+    # 非凭据面：两条判据都放开（端点 / 频道不是密钥）
+    assert is_secret_value_key("deployment.flute.endpoint") is False
+
+
 def test_deprecated_key_points_to_existing_target():
+    """弃用键必须给出**存在的**替换目标 —— 且两种语义只选一种.
+
+    - ``alias_of``：**值别名**（新键承担同一份值，读面装配时旧值顶替新键）
+    - ``replaced_by``：**语义替换**（新键代替本键，但值语义不同，例如「明文令牌」→
+      「环境变量引用」）—— 这种键**不能**做值别名，否则读面会把旧值当成新键的值来报
+    """
     for path, spec in CONFIG_SCHEMA.items():
         if not spec.deprecated:
             continue
-        assert spec.alias_of, f"{path}: deprecated 但没给 alias_of"
-        assert spec.alias_of in CONFIG_SCHEMA, f"{path}: alias_of 指向不存在的键"
+        assert spec.alias_of or spec.replaced_by, f"{path}: deprecated 但没给替换目标"
+        assert not (spec.alias_of and spec.replaced_by), (
+            f"{path}: alias_of 与 replaced_by 互斥（值别名 vs 语义替换）"
+        )
+        target = spec.alias_of or spec.replaced_by
+        assert target in CONFIG_SCHEMA, f"{path}: 替换目标 {target} 不在 schema 里"
 
 
 def test_every_spec_has_a_note():

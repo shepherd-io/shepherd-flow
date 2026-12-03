@@ -801,6 +801,65 @@ doctor_duplicate_uids() {
   '
 }
 
+# 凭据类键名片段（**只在无框架解释器的降级路径用**）—— 与
+# ``src/shepherd/config_schema.py`` 的 ``CREDENTIAL_KEY_WORDS`` 同一份词表；
+# 有解释器时精确判据一律委托框架，不在这里另立真相。
+DOCTOR_CRED_PATTERN='token|secret|api_key|apikey|password|passwd|private_key|credential'
+
+# 扫 ``profiles/*/profile.yaml`` 的**明文凭据**：逐行输出 ``<profile>\t<键路径>``，
+# 解析不了的文件输出 ``!<profile>``。
+# 🔴 只报**名字**：值连读都不读出函数（只判「空 / 非空」），任何分支都不许打印值。
+doctor_plaintext_credentials() {  # <解释器|"">
+  local py="$1" f=""
+  if [ -n "$py" ]; then
+    "$py" -c '
+import pathlib
+import sys
+import yaml
+from shepherd.config_schema import is_secret_value_key
+
+def leaves(node, prefix, acc):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            leaves(v, f"{prefix}.{k}" if prefix else str(k), acc)
+    elif prefix:
+        acc.append((prefix, node))
+    return acc
+
+for cfg in sorted((pathlib.Path(sys.argv[1]) / "profiles").glob("*/profile.yaml")):
+    try:
+        data = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+    except Exception:
+        print("!" + cfg.parent.name)
+        continue
+    for path, value in leaves(data, "", []):
+        # ``is_secret_value_key`` 已把 ``*_env`` 引用排除（值是变量名，不是密钥）
+        if not is_secret_value_key(path):
+            continue
+        if value in (None, "", [], {}):
+            continue
+        print(f"{cfg.parent.name}\t{path}")
+' "$SHEPHERD_HOME" 2>/dev/null
+    return 0
+  fi
+  # 降级（无框架解释器）：同一份词表的**保守**行扫描 —— 只认 `key: 单个标量` 形态，
+  # 多行标量 / 折叠块内联的凭据扫不到（如实按「未发现」报，不假装扫全了）。
+  for f in "$SHEPHERD_HOME"/profiles/*/profile.yaml; do
+    [ -f "$f" ] || continue
+    awk -v name="$(basename "$(dirname "$f")")" -v pat="$DOCTOR_CRED_PATTERN" '
+      /^[[:space:]]*#/ { next }
+      !/^[[:space:]]*[A-Za-z0-9_.-]+[[:space:]]*:/ { next }
+      {
+        key = $0; sub(/:.*/, "", key); gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+        val = $0; sub(/^[^:]*:/, "", val); gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+        if (key ~ /_env$/) next
+        if (tolower(key) !~ pat) next
+        if (val == "" || val == "~" || val == "null" || val == "\"\"" || val == "\047\047") next
+        printf "%s\t%s\n", name, key
+      }' "$f"
+  done
+}
+
 # 「重启该身份的网关单元」—— 单元名从生成器取（单一真源）；取不到就明确写占位符。
 doctor_restart_hint() {
   local unit_path="" unit_name=""
@@ -1455,6 +1514,24 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
         ;;
     esac
     doctor_ok "C10 压缩触发点" "$trig_desc"
+  fi
+
+  # ── C11 · 明文凭据扫（D5：密钥只许写 *_env 引用）──────────────────────
+  # 扫**所有** profile（不只本身份）：明文令牌随备份 / ``git diff`` / 任何一次
+  # ``cat profile.yaml`` 外泄，泄漏面跨 profile 都算数。
+  # 🔴 **只报 profile 名与键路径，值一律不打印**（D14：env 只报空 / 非空）。
+  local cred_all="" cred_hits="" cred_unreadable=""
+  cred_all="$(doctor_plaintext_credentials "$py")"
+  cred_hits="$(printf '%s\n' "$cred_all" | awk -F'\t' 'NF > 1 && $1 !~ /^!/ { print $1 ":" $2 }' | sort -u | tr '\n' ' ')"
+  cred_unreadable="$(printf '%s\n' "$cred_all" | awk '/^!/ { n++ } END { print n + 0 }')"
+  [ "$cred_unreadable" = "0" ] && cred_unreadable=""
+  if [ -n "${cred_hits// /}" ]; then
+    doctor_warn "C11 明文凭据" \
+      "profile.yaml 里有明文凭据（随备份 / git diff / cat 外泄）: ${cred_hits% }" \
+      "改成引用：配置里写 <本键>_env: <变量名>，值搬进 profiles/<id>/profile.env（chmod 600）后删明文键"
+  else
+    doctor_ok "C11 明文凭据" \
+      "未发现明文凭据（profiles/*/profile.yaml${cred_unreadable:+，另 $cred_unreadable 份解析不了}）"
   fi
 
   # ── D 服务 ──────────────────────────────────────────────────────────

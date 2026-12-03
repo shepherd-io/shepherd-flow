@@ -49,7 +49,7 @@ from typing import Any
 import yaml
 
 from ..config_loader import EnvOverrideError, _deep_merge, load_profile_config_with_origin
-from ..config_schema import CONFIG_SCHEMA, KeySpec, is_exempt, matches_type
+from ..config_schema import CONFIG_SCHEMA, KeySpec, is_credential_key, is_exempt, matches_type
 from ..config_validator import format_errors, validate_config
 from ..deploy.service_unit import resolve_unit_name
 from . import filesystem as fs
@@ -77,17 +77,9 @@ _PROFILE_ID = re.compile(r"^[a-z][a-z0-9-]*$")
 #: 点分键路径 · Dotted key path.
 _KEY_PATH = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")
 
-#: 凭据类键名片段 · Credential-ish key fragments.
-_CREDENTIAL_WORDS = (
-    "token",
-    "secret",
-    "api_key",
-    "apikey",
-    "password",
-    "passwd",
-    "private_key",
-    "credential",
-)
+#: 凭据类键名判据 · Credential-key predicate —— **唯一真源在** ``config_schema``
+#: （``set`` 拒写明文 / ``get`` 读面脱敏 / doctor C11 扫明文，三处同一份词表）。
+_looks_like_credential_key = is_credential_key
 
 #: 明文凭据的典型前缀 · Typical plaintext-credential prefixes.
 _SECRET_PREFIXES = (
@@ -298,11 +290,6 @@ def _unknown_key_message(path: str, raw: str) -> str:
     if suggestions:
         message += "\n        最近似: " + ", ".join(suggestions)
     return message
-
-
-def _looks_like_credential_key(path: str) -> bool:
-    lowered = path.lower()
-    return any(word in lowered for word in _CREDENTIAL_WORDS)
 
 
 def _looks_like_secret_value(raw: str) -> bool:

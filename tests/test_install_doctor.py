@@ -819,6 +819,87 @@ def test_doctor_usage_and_exit_code_contract_documented(tmp_path):
 
 
 # ══════════════════════════════════════════════════════════════════════
+# C11 · 明文凭据扫（D5：密钥只许写 *_env 引用）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _plant_plaintext_token(shepherd_home: Path, profile: str) -> Path:
+    """把哨兵值当明文令牌写进 profile.yaml（造「已泄漏」的形态）."""
+    cfg_path = shepherd_home / "profiles" / profile / "profile.yaml"
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    data["deployment"]["flute"] = {
+        "endpoint": "http://127.0.0.1:1",
+        "flute_token": SENTINEL,
+        "flute_token_env": "FLUTE_TOKEN",  # 引用键不算明文，不许被判红
+    }
+    cfg_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    return cfg_path
+
+
+def test_plaintext_credential_is_warn_and_value_is_never_printed(tmp_path):
+    """命中 ⇒ WARN，只报 profile 名 + 键路径；**值一个字都不许出现**（D14）."""
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    _plant_plaintext_token(shepherd_home, "demo")
+
+    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    line = _line(proc, "C11 明文凭据")
+
+    assert line.startswith("[WARN]"), line
+    assert "demo:deployment.flute.flute_token" in line
+    assert "修复:" in _out(proc), "非 OK 的行必须附一条改法"
+    assert SENTINEL not in _out(proc), "doctor 把凭据值打印出来了（红线）"
+
+
+def test_reference_keys_are_not_mistaken_for_plaintext(tmp_path):
+    """``*_env`` 是**引用**（值是变量名）—— 干净实例必须报「未发现明文凭据」."""
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    cfg_path = shepherd_home / "profiles" / "demo" / "profile.yaml"
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    data["deployment"]["flute"] = {
+        "endpoint": "http://127.0.0.1:1",
+        "flute_token_env": "FLUTE_TOKEN",
+    }
+    cfg_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+
+    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    line = _line(proc, "C11 明文凭据")
+
+    assert line.startswith("[OK]"), line
+    assert "未发现明文凭据" in line
+
+
+def test_plaintext_scan_also_covers_other_profiles(tmp_path):
+    """泄漏面跨 profile：扫**所有** ``profiles/*/profile.yaml``，不只本身份."""
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    _write_profile_yaml(shepherd_home, "other")
+    _plant_plaintext_token(shepherd_home, "other")
+
+    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    line = _line(proc, "C11 明文凭据")
+
+    assert line.startswith("[WARN]"), line
+    assert "other:deployment.flute.flute_token" in line
+    assert SENTINEL not in _out(proc)
+
+
+def test_plaintext_scan_still_concludes_without_framework_interpreter(tmp_path):
+    """无框架解释器（降级 grep）也要给结论 —— 不许崩溃、不许假装扫过."""
+    home, shepherd_home, unit_dir = _healthy_world(tmp_path)
+    _plant_plaintext_token(shepherd_home, "demo")
+    checkout = _git_repo(tmp_path / "checkout-novenv")  # 没有 .venv ⇒ doctor_python 取不到
+
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--unit-dir", unit_dir, "--dir", checkout, home=home
+    )
+    line = _line(proc, "C11 明文凭据")
+
+    assert line.startswith("[WARN]"), line
+    # 降级路径只认「key: 标量」行 ⇒ 报**叶子键名**（不拼点分路径；有解释器时才拼）
+    assert "demo:flute_token" in line
+    assert SENTINEL not in _out(proc)
+
+
+# ══════════════════════════════════════════════════════════════════════
 # A6 · 建 venv 的能力（实测 2026-10-08：裸 Ubuntu 上死在第 3 步才抛 Python 英文原文）
 # ══════════════════════════════════════════════════════════════════════
 

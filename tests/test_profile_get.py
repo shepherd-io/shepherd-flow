@@ -490,3 +490,95 @@ def test_get_both_declared_new_key_wins(tmp_path, capsys):
     assert [entry.get("key") for entry in old_payload["shadowed"]] == [
         "context.compression.threshold"
     ]
+
+
+# ── 7. 凭据面脱敏（明文清零 · D5）────────────────────────────────────
+#
+# 判据：**看键名，不看值**。凭据面的值长什么样都不上屏 —— 靠「值看起来像密钥」
+# 来脱敏等于把判决权交给攻击者（短令牌 / 纯字母令牌就漏了）。
+# 泄漏点不止顶层：``origin`` / ``shadowed[]`` 里各带一份值，子树 JSON 还是一条
+# 独立的上屏路径。
+
+PLAINTEXT_TOKEN = "plain-text-flute-token-must-never-be-printed"
+
+
+def _cred_profile(tmp_path: Path) -> Path:
+    """一个**尚未迁移**的身份：明文令牌 + 引用键并存（迁移窗口的真实形态）."""
+    base = tmp_path / "cred"
+    data = {
+        "profile": {"id": "alpha", "name": "阿尔法"},
+        "model": {"default": "test-model", "provider": "deepseek"},
+        "deployment": {
+            "gateway_mode": "standalone",
+            "platforms": ["flute"],
+            "feishu": {
+                "app_id_env": "FEISHU_APP_ID",
+                "app_secret_env": "FEISHU_APP_SECRET",
+            },
+            "flute": {
+                "endpoint": "http://127.0.0.1:8765",
+                "flute_token": PLAINTEXT_TOKEN,
+                "flute_token_env": "FLUTE_TOKEN",
+            },
+        },
+    }
+    _dump(base / "profiles" / "alpha" / "profile.yaml", data)
+    return base
+
+
+def test_get_redacts_credential_value_in_human_line(tmp_path, capsys):
+    base = _cred_profile(tmp_path)
+    assert _get(base, "deployment.flute.flute_token") == 0
+    out = capsys.readouterr().out
+    assert out.startswith("deployment.flute.flute_token = ***（已脱敏；来源 L3 ")
+    assert PLAINTEXT_TOKEN not in out
+    assert "可写: none" in out
+
+
+def test_get_redacts_value_and_origin_value_in_json(tmp_path, capsys):
+    base = _cred_profile(tmp_path)
+    assert _get(base, "deployment.flute.flute_token", json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["redacted"] is True
+    assert payload["value"] is None
+    # 来源条目里也带着一份值 —— 「顶层脱敏、来源明目张胆」不算脱敏
+    assert payload["origin"]["value"] is None
+    assert all(entry["value"] is None for entry in payload["shadowed"])
+    assert PLAINTEXT_TOKEN not in json.dumps(payload, ensure_ascii=False)
+
+
+def test_get_all_and_subtree_never_print_credentials(tmp_path, capsys):
+    base = _cred_profile(tmp_path)
+    assert _get(base, all=True) == 0
+    assert PLAINTEXT_TOKEN not in capsys.readouterr().out
+
+    assert _get(base, "deployment.flute", json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["value"]["flute_token"] is None, "值型凭据必须抹掉"
+    # 引用键的值是**变量名**（排障必需），不脱敏
+    assert payload["value"]["flute_token_env"] == "FLUTE_TOKEN"
+    leaves = {leaf["key"]: leaf for leaf in payload["leaves"]}
+    assert leaves["deployment.flute.flute_token"]["redacted"] is True
+    assert leaves["deployment.flute.flute_token_env"]["redacted"] is False
+    assert leaves["deployment.flute.endpoint"]["redacted"] is False
+
+
+def test_reference_key_shows_the_variable_name(tmp_path, capsys):
+    """``get <引用键>` 必须**明文显示**变量名 —— 这正是排障时要看的东西."""
+    base = _cred_profile(tmp_path)
+    assert _get(base, "deployment.flute.flute_token_env") == 0
+    out = capsys.readouterr().out
+    assert "deployment.flute.flute_token_env = FLUTE_TOKEN" in out
+    assert "已脱敏" not in out
+    assert PLAINTEXT_TOKEN not in out, "引用键那一行也不许把值型凭据带出来"
+
+
+def test_redaction_separates_value_keys_from_reference_keys(home, capsys):
+    """一句话核对词表边界：``app_id_env`` / ``app_secret_env`` 是引用 ⇒ 明文显示."""
+    assert _get(home, "deployment.feishu.app_id_env") == 0
+    assert "FEISHU_APP_ID" in capsys.readouterr().out
+
+    assert _get(home, "deployment.feishu.app_secret_env") == 0
+    out = capsys.readouterr().out
+    assert "FEISHU_APP_SECRET" in out
+    assert "已脱敏" not in out
