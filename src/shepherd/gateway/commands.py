@@ -17,6 +17,14 @@ Design: docs/design/i18n.md
   · 源码里有、本表没有  -> 红（防「又散落一条」）
   · 本表有、源码里找不到 -> 红（防「登记了不存在的指令」）
 
+别名也进本表 · Aliases live here too
+-----------------------------------
+兼容别名（``/accept``、``/done`` 之于 ``/验收``）曾经只写在判定分支的
+``startswith((...))`` 元组里 —— 分支能用、``/help`` 看不见、将来的闸门
+（「智能体不得代发」这类）取不到它们。=> 别名是 :attr:`Command.aliases`，
+**同样受双向守卫约束**：判定里出现的每个 ``/xxx`` 都必须是某条的主名或别名。
+``/help`` 渲染时别名跟在主名后面（标签文案在 locales，见 ``HELP_ALIAS_KEY``）。
+
 文案边界 · Copy boundary
 -----------------------
 本表只存 ``desc_key``；中文/英文文案在 ``locales/zh.yaml`` + ``locales/en.yaml``
@@ -37,14 +45,16 @@ __all__ = [
     "HELP_HEADER_KEY",
     "HELP_FOOTER_KEY",
     "HELP_HUMAN_ONLY_KEY",
+    "HELP_ALIAS_KEY",
     "group_key",
     "render_help",
 ]
 
-#: ``/help`` 头/尾/「人类专属」标注的语言键 · Locale keys for the help envelope.
+#: ``/help`` 头/尾/「人类专属」/「别名」标注的语言键 · Locale keys for the help envelope.
 HELP_HEADER_KEY = "commands.help.header"
 HELP_FOOTER_KEY = "commands.help.footer"
 HELP_HUMAN_ONLY_KEY = "commands.help.human_only"
+HELP_ALIAS_KEY = "commands.help.alias"
 
 #: 分组 · Groups, in render order: ``(slug, locale key)``.
 #: 新增分组 => 同步加 ``commands.help.group_<slug>``（zh + en 都要）。
@@ -75,9 +85,12 @@ class Command:
       ``group``       分组 slug（见 :data:`GROUPS`）· group slug
       ``needs_human`` **声明式**：人类专属（智能体不得代发）· human-only flag
       ``handler``     判定位置 ``包内相对路径:符号``（相对 ``src/shepherd/``，排查 + 守卫对齐）
+      ``aliases``     兼容别名（同一分支的其他写法，含前导斜杠）· compatible aliases
 
     ``needs_human`` 只用于 ``/help`` 标注与后续闸门取用 —— 本次为纯加法，
     不在既有分支上加校验（既有指令的判定、文案、时序逐字不变）。
+    ``aliases`` 是「判定里合法但不起新分支」的写法：它们**属于**本条指令
+    （同一 handler、同一语义），因此不另起条目，但同样进守卫与 ``/help``。
     """
 
     name: str
@@ -86,6 +99,7 @@ class Command:
     group: str
     needs_human: bool = False
     handler: str = ""
+    aliases: tuple[str, ...] = ()
 
 
 _FEISHU = "gateway/run_feishu.py"
@@ -107,6 +121,13 @@ COMMANDS: tuple[Command, ...] = (
             handler=f"{_FEISHU}:_process_message"),
     Command("/archive", "/archive [story_id]", "commands.help.desc_archive", "story",
             handler=f"{_FEISHU}:_process_message"),
+    # 验收：弹出验收授权卡（不在聊天里直接改状态）。**人类专属** —— 验收结论必须
+    # 由人在卡上落，智能体不得代发（「智能体不得代发」这条闸门正取本字段）。
+    # `/完成`、`/done`、`/accept` 是同一分支的兼容别名 ⇒ 进 aliases，另起条目会让
+    # `/help` 看起来是三条独立指令。别名同时受源码↔注册表双向守卫。
+    Command("/验收", "/验收 [story_id]", "commands.help.desc_accept", "story",
+            needs_human=True, handler=f"{_FEISHU}:_process_message",
+            aliases=("/accept", "/完成", "/done")),
     Command("/tools", "/tools on|off", "commands.help.desc_tools", "settings",
             handler=f"{_FEISHU}:_process_message"),
     Command("/homechannel", "/homechannel", "commands.help.desc_homechannel", "settings",
@@ -122,8 +143,15 @@ COMMAND_NAMES: tuple[str, ...] = tuple(c.name for c in COMMANDS)
 
 
 def _command_line(t: Callable[..., str], cmd: Command) -> str:
-    """渲染一行：``- `用法` — 说明（人类专属）`` · Render one /help line."""
-    line = f"- `{cmd.usage}` — {t(cmd.desc_key)}"
+    """渲染一行：``- `用法`（别名 …）— 说明（人类专属）`` · Render one /help line.
+
+    别名紧跟在主名后面（同一个括号里、同一行）——不另起行，避免看起来是
+    多条独立指令；括号/标签/分隔语序全部来自 locale（:data:`HELP_ALIAS_KEY`）。
+    """
+    line = f"- `{cmd.usage}`"
+    if cmd.aliases:
+        line = f"{line}{t(HELP_ALIAS_KEY, aliases=', '.join(cmd.aliases))}"
+    line = f"{line} — {t(cmd.desc_key)}"
     if cmd.needs_human:
         line = f"{line} {t(HELP_HUMAN_ONLY_KEY)}"
     return line
