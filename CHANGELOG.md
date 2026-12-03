@@ -36,6 +36,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Issue assignment (requirements + bugs)** — `POST /v1/issues/{issueId}/assign` and the
+  `story` tool's `action=assign` share one command (`flow.commands.assign_issue`), one
+  role (`issue:assign` = project `maintainer`) and one contract (`IssueAssignment`).
+  Writes `assignee` / `assigner_uid` / `assigned_at_ms` + `revision`, emits
+  `issue.assigned` / `issue.unassigned`. `assignee_uid=""` is an explicit **unassign**
+  (timestamp reset, assigner kept); a missing field is a 400. Idempotency-Key and
+  If-Match behave like every other write command. The target must be an **active member
+  of the issue's project** — assigning to someone who cannot see the project is refused.
+  Issues without a project are refused outright (authorization would otherwise skip the
+  project-role level entirely).
+- **Project creation seeds its first members** — `create_project(..., agent_uid=...)`
+  writes `projects` and `project_members` in one transaction: `created_by` becomes
+  `owner`, the creating agent becomes `maintainer`, so a project is never born without
+  someone able to administer it. If the membership write fails the project is rolled
+  back. `authz.bootstrap_members()` is the one-shot initializer (`bootstrap_owner()` is
+  its single-member special case); once members exist, `grant` is the only path.
 - Open-source repository infrastructure: LICENSE (MIT), CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, GitHub issue/PR templates, CI workflows (tests / locales check / lint).
 - Bilingual README (`README.md` + `README.zh-CN.md`).
 - **Conditional tool `write_doc`** — Markdown-only writer sandboxed to a fixed doc root
