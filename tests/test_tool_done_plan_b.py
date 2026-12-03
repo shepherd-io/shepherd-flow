@@ -48,6 +48,19 @@ _PLAN_B_ARCHIVED = json.dumps({
 }, ensure_ascii=False)
 
 
+@pytest.fixture(autouse=True)
+def _pin_txt_tool_display(monkeypatch):
+    """这些用例断言的是 **txt 路径**（每条 emit = 一条消息）。
+
+    2026-12 起 `gateway.feishu.tool_display.mode` 的默认值是 `cot`，工具过程改走
+    思考卡片。不显式钉住，这里测的就是另一条路径（表现为 `send_text_sync.call_count == 0`）。
+    cot 路径本身由 `tests/test_feishu_cot.py` 覆盖。
+    """
+    import shepherd.gateway.feishu_cot as fc
+
+    monkeypatch.setattr(fc, "mode", lambda *a, **k: "txt")
+
+
 class TestPlanBToolDoneRouting:
     """飞书适配器上「同一次工具调用恒 1 条」。
 

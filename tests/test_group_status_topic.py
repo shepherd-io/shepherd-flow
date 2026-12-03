@@ -26,6 +26,14 @@ CHAT = "oc_group_demo"
 TOPIC = "om_topic_root"
 
 
+@pytest.fixture(autouse=True)
+def _pin_txt_tool_display(monkeypatch):
+    """断言 txt 路径的逐条消息；默认已改为 cot（2026-12），必须显式钉住。"""
+    import shepherd.gateway.feishu_cot as fc
+
+    monkeypatch.setattr(fc, "mode", lambda *a, **k: "txt")
+
+
 class _RecordingAdapter:
     """记录「主线发送」与「话题回复」两条路径。"""
 

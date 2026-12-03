@@ -401,6 +401,13 @@ class TestApprovalToolsConstant:
 
 class TestForceBypassThrottle:
 
+    @pytest.fixture(autouse=True)
+    def _pin_txt_tool_display(self, monkeypatch):
+        """本类断言 force 绕过节流后**直接发文本**；默认已改为 cot，显式钉住 txt。"""
+        import shepherd.gateway.feishu_cot as fc
+
+        monkeypatch.setattr(fc, "mode", lambda *a, **k: "txt")
+
     @pytest.fixture
     def mock_adapter(self):
         adapter = MagicMock()
