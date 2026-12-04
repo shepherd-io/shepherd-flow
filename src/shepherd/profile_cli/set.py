@@ -113,7 +113,7 @@ class Assignment:
 
 def run(args) -> int:
     """执行 ``profile set`` · Run the write path. 返回 exit code。"""
-    base_dir = args.base_dir
+    base_dir = str(fs.resolve_home(getattr(args, "base_dir", None)))
     profile_id = _resolve_target(args)
     if profile_id is None:
         return _refuse(

@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import argparse
 import os
 import sys
 from copy import deepcopy
@@ -30,6 +29,21 @@ from . import restart as restart_cmd
 from . import set as set_cmd
 from . import validate as validate_cmd
 from .registry_sync import read_registry_records
+
+
+def _add_base_dir(parser) -> None:
+    """``--base-dir``：缺省 = ``$SHEPHERD_HOME``（**不写死** ``~/.shepherd``）.
+
+    以前每个子命令都把字面量 ``~/.shepherd`` 当缺省 ⇒ 命令行**永远**传一个非空
+    ``base_dir``，把路径唯一出口（``paths.get_shepherd_home``）整个旁路掉：设了
+    ``SHEPHERD_HOME`` 也照样读写 ``$HOME/.shepherd``。缺省给 ``None``，解析权归
+    :func:`shepherd.profile_cli.filesystem.resolve_home`（``get`` 读错实例 / ``set``
+    写错实例的那一格就在这里）。
+    """
+    parser.add_argument(
+        "--base-dir", default=None,
+        help="Shepherd data directory（缺省 = $SHEPHERD_HOME）",
+    )
 
 
 # ── 子命令注册 ──
@@ -51,7 +65,7 @@ def register_subparser(subparsers) -> None:
     create_p.add_argument("--model", required=True, help="Default model name")
     create_p.add_argument("--gateway-mode", default="shared",
                          choices=["shared", "standalone"], help="Gateway mode (default: shared)")
-    create_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+    _add_base_dir(create_p)
 
     # set —— 写面（最小 diff / 权限三档 / 写前校验）
     set_p = sub.add_parser(
@@ -73,7 +87,7 @@ def register_subparser(subparsers) -> None:
                        help="允许写别人的 profile（仅 platform-admin；另需 --reason）")
     set_p.add_argument("--reason", default="",
                        help="跨 profile 写入的一句话理由（写进 audit.db）")
-    set_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+    _add_base_dir(set_p)
 
     # restart —— 重启网关单元并等就绪（单元名走 service_unit 单真源）
     restart_p = sub.add_parser(
@@ -92,7 +106,7 @@ def register_subparser(subparsers) -> None:
                            help="跨 profile 重启的一句话理由（写进 audit.db）")
     restart_p.add_argument("--timeout", type=float, default=15.0,
                            help="就绪等待上限秒数（默认 15）")
-    restart_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+    _add_base_dir(restart_p)
 
     # get —— 配置键的事实（只读；不读 registry）
     get_p = sub.add_parser(
@@ -110,17 +124,17 @@ def register_subparser(subparsers) -> None:
         "--only-alive", dest="only_alive", action="store_true",
         help="只输出有消费者的键（脚本用；隐含 --all）",
     )
-    get_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+    _add_base_dir(get_p)
 
     # list
     list_p = sub.add_parser("list", help="List profiles (filesystem is the source of truth)")
     list_p.add_argument("--status", default=None, help="Filter by registry status")
-    list_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+    _add_base_dir(list_p)
 
     # show
     show_p = sub.add_parser("show", help="Show profile details (profile.yaml is the source of truth)")
     show_p.add_argument("id", help="Profile ID")
-    show_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+    _add_base_dir(show_p)
 
     # validate —— 枚举源是文件（profiles/*/profile.yaml），registry 卫生单独一段
     validate_p = sub.add_parser(
@@ -133,7 +147,7 @@ def register_subparser(subparsers) -> None:
                             help="校验全部（与省略 id 同义；保留为显式写法）")
     validate_p.add_argument("--strict", action="store_true",
                             help="配置面 warning 按失败计（registry 卫生不受影响）")
-    validate_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+    _add_base_dir(validate_p)
 
     # registry —— 登记只是派生索引；sync 让文件成为唯一真源
     registry_p = sub.add_parser("registry", help="Registry index — sync with the filesystem")
@@ -145,7 +159,7 @@ def register_subparser(subparsers) -> None:
         "--dry-run", dest="dry_run", action="store_true",
         help="只打印计划，不写（本卡唯一可用形态）",
     )
-    sync_p.add_argument("--base-dir", default="~/.shepherd", help="Shepherd data directory")
+    _add_base_dir(sync_p)
 
 
 # ── 命令执行 ──
@@ -193,7 +207,7 @@ def _cmd_create(args) -> int:
     inherits: str = args.inherits
     model: str = args.model
     gateway_mode: str = args.gateway_mode
-    base_dir = os.path.expanduser(args.base_dir)
+    base_dir = str(fs.resolve_home(getattr(args, "base_dir", None)))
 
     # 快速校验
     import re
@@ -324,7 +338,7 @@ def _cmd_list(args) -> int:
     身份区以**文件**为准（registry 是可重建的派生索引）；``--status`` 只是按
     registry 状态**过滤**身份区 —— 状态本身没有别的来源。
     """
-    base_dir = os.path.expanduser(args.base_dir)
+    base_dir = str(fs.resolve_home(getattr(args, "base_dir", None)))
     try:
         dirs = fs.scan_dirs(base_dir)
     except OSError as exc:
@@ -388,7 +402,7 @@ def _cmd_list(args) -> int:
 def _cmd_show(args) -> int:
     """详情以 **YAML 为准**；registry 只作派生元数据注解（不一致 ⇒ 打 STALE）."""
     profile_id: str = args.id
-    base_dir = os.path.expanduser(args.base_dir)
+    base_dir = str(fs.resolve_home(getattr(args, "base_dir", None)))
     records = read_registry_records(base_dir)
     record = (records or {}).get(profile_id)
 

@@ -21,7 +21,6 @@ warning）⇒ ``2``；仅存在 orphans / unmanaged ⇒ ``0`` + warning + 指路
 
 from __future__ import annotations
 
-import os
 import sys
 from dataclasses import dataclass, field
 
@@ -223,7 +222,7 @@ def _targets(args, base_dir: str) -> tuple[list[str], str | None]:
 
 def run(args) -> int:
     """``shepherd profile validate [id] [--all] [--strict]`` 的入口."""
-    base_dir = os.path.expanduser(args.base_dir)
+    base_dir = str(fs.resolve_home(getattr(args, "base_dir", None)))
     strict = bool(getattr(args, "strict", False))
     targets, list_error = _targets(args, base_dir)
     if list_error is not None:

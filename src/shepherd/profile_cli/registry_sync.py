@@ -40,7 +40,7 @@ def read_registry_records(base_dir: str | None = None) -> dict[str, dict] | None
     返回 ``{id: row}``；库不存在 / 没有表 ⇒ ``{}``；库坏了 ⇒ ``None``。
     🔴 绝不用 ``Registry`` 类：它的构造会 ``_ensure_schema()``，只读命令不该写盘。
     """
-    base = os.path.expanduser(base_dir) if base_dir else os.path.expanduser("~/.shepherd")
+    base = fs.resolve_home(base_dir)
     db_path = Path(base) / "registry.db"
     if not db_path.is_file():
         return {}
@@ -105,7 +105,7 @@ def plan(base_dir: str | None = None) -> tuple[list[PlannedInsert], list[str], d
 
 def run(args) -> int:
     """``profile registry sync`` 的入口（只有 ``--dry-run`` 会成功）."""
-    base_dir: str = args.base_dir
+    base_dir: str = str(fs.resolve_home(getattr(args, "base_dir", None)))
     if not getattr(args, "dry_run", False):
         print(
             "Error: sync 的写入面未落地（本卡只做只读面）—— 用 --dry-run 查看计划，"

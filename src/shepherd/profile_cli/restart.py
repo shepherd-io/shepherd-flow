@@ -70,7 +70,7 @@ DEFAULT_TIMEOUT = 15.0
 
 def run(args) -> int:
     """执行 ``profile restart`` · Run the restart + readiness wait."""
-    base_dir = os.path.expanduser(args.base_dir)
+    base_dir = str(fs.resolve_home(getattr(args, "base_dir", None)))
     profile_id = _resolve_profile(args)
     if profile_id is None:
         return _refuse("无法确定 profile：给 ``<id>``，或设置 ``SHEPHERD_PROFILE``")

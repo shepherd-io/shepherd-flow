@@ -53,7 +53,7 @@ EXIT_NO_PROFILE = 3
 def run(args) -> int:
     """执行 ``profile get`` · Run the read-only fact query."""
     profile_id: str = args.id
-    base_dir: str = args.base_dir
+    base_dir: str = str(fs.resolve_home(getattr(args, "base_dir", None)))
 
     # ① 身份存在性 —— 只看文件，**不读 registry**
     if not fs.profile_exists(profile_id, base_dir):

@@ -350,6 +350,21 @@ L4 是**部署期的显式意图声明**（临时调试、容器编排），因�
 > 之后进程照跑、数据却分了家 —— 没有任何一处会报错，只是"数据看起来不见了"。
 > 所以新增任何落盘路径都必须经过本模块的出口，**不得在调用方拼路径**。
 
+**`profile` 命令面曾经是第二个源**（已修）：`profile_cli/filesystem.py` 自己写死
+`os.path.expanduser("~/.shepherd")`，而每个子命令的 `--base-dir` 缺省又是**字面量**
+`"~/.shepherd"` —— 后者更隐蔽：它让命令行**永远**传一个非空 `base_dir`，把「缺省 =
+`$SHEPHERD_HOME`」的分支整个旁路掉。于是同一进程里 `paths.get_shepherd_home()` 说
+`$SHEPHERD_HOME`、`profile_cli` 说 `$HOME/.shepherd`：容器 / 测试隔离 / 继承不同
+`HOME` 的子进程里，`get` 报的是**另一个实例**的数（`set` 更贵 —— 它写另一个实例的
+`profile.yaml`）。
+
+现在的口径：**`--base-dir` 缺省 `None`**（解析权归
+`filesystem.resolve_home()`，缺省出口 = `paths.get_shepherd_home()`），
+`profiles_root()` 缺省出口 = `paths.get_profiles_dir()`（`SHEPHERD_PROFILES_DIR` 也一并
+跟着走）。显式 `--base-dir` 仍然优先 —— 测试与工具靠它隔离。
+判据见 `tests/test_profile_paths_single_source.py`：两处根逐字相等 + 命令行缺省必须
+是 `None` + 「不同 `HOME` + `SHEPHERD_HOME=<真实例>」时 `get` 读到真实例。
+
 **测试会话必须把家目录摘走**（与上面同源）：框架里仍有模块把默认值写成
 `expanduser("~/.shepherd/…")`（不走本出口），而且 `run_feishu` 在 **import 期**就构造
 `ApprovalEngine()` 并连接该库 ⇒ 只钉 `SHEPHERD_*` 环境变量**挡不住**。

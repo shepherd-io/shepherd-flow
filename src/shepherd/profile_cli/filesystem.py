@@ -19,6 +19,10 @@ from typing import Any
 
 import yaml
 
+# 路径唯一出口 · The single path exit: ``SHEPHERD_HOME`` / ``SHEPHERD_PROFILES_DIR``
+# 只在这里解析，本模块**不再**手写 ``~/.shepherd``（双源 → get 读错实例 / set 写错实例）。
+from .. import paths
+
 #: 判定「这是一个 Profile」的唯一文件名 · The one file that makes a directory a Profile.
 PROFILE_CONFIG_NAME = "profile.yaml"
 
@@ -26,10 +30,30 @@ PROFILE_CONFIG_NAME = "profile.yaml"
 DEVICE_ID_NAME = "device_id"
 
 
+def resolve_home(base_dir: str | None = None) -> Path:
+    """实例根目录：显式 ``base_dir`` 优先，否则 ``$SHEPHERD_HOME`` · Resolved home dir.
+
+    为什么需要这一层（本卡修的正是它）：``--base-dir`` 的 argparse 缺省曾经是**字面量**
+    ``"~/.shepherd"``，于是命令行的每一次 ``profile get/set/…`` 都绕开了
+    :func:`shepherd.paths.get_shepherd_home` —— 同一进程里 ``paths`` 说
+    ``$SHEPHERD_HOME``、``profile_cli`` 说 ``$HOME/.shepherd``，两个路径源。
+
+    后果不是「读不到」而是「读到另一个实例」：容器 / 测试隔离 / 继承不同 ``HOME`` 的子
+    进程里，``get`` 报的数是别人的、``set`` 写的是别的文件。缺省一律回到唯一出口。
+    """
+    return Path(os.path.expanduser(base_dir)) if base_dir else Path(paths.get_shepherd_home())
+
+
 def profiles_root(base_dir: str | None = None) -> Path:
-    """``<base_dir>/profiles``（base_dir 缺省 = ``SHEPHERD_HOME``）."""
-    base = os.path.expanduser(base_dir) if base_dir else os.path.expanduser("~/.shepherd")
-    return Path(base) / "profiles"
+    """``profiles`` 根目录 · Profiles root.
+
+    显式 ``base_dir`` ⇒ ``<base_dir>/profiles``（调用方说了算，含测试与工具）；
+    缺省 ⇒ :func:`shepherd.paths.get_profiles_dir`（``SHEPHERD_PROFILES_DIR`` /
+    ``$SHEPHERD_HOME/profiles`` 的唯一出口，不在这里二次推导）。
+    """
+    if base_dir:
+        return resolve_home(base_dir) / "profiles"
+    return Path(paths.get_profiles_dir())
 
 
 def config_path(profile_id: str, base_dir: str | None = None) -> Path:
