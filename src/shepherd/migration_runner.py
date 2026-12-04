@@ -409,10 +409,18 @@ class MigrationRunner:
                 conn.execute(statement)
             self._record_applied(conn, migration)
 
-    def run_all(self) -> list[Migration]:
-        """按序执行所有未应用迁移。返回已执行的迁移列表。"""
+    def run_all(self, max_version: int | None = None) -> list[Migration]:
+        """按序执行未应用迁移，返回已执行的迁移列表。
+
+        ``max_version``：只执行 ``version <= max_version`` 的迁移（``None`` = 不设上限）。
+        存在的理由是「载体基线」—— ``memory.db`` 的首启只要建到它的载体基线（见
+        :data:`MEMORY_SCHEMA_MAX`），再往后的迁移文件讲的是别的载体对象。
+        **账本语义不变**：超出上限的文件既不执行、也不记账，下次带更高上限调用时仍是待办。
+        """
         self.ensure_schema_version_table()
         pending = self.get_pending_migrations()
+        if max_version is not None:
+            pending = [m for m in pending if m.version <= max_version]
         applied: list[Migration] = []
         for migration in pending:
             self.apply(migration)
@@ -492,6 +500,23 @@ class MigrationRunner:
 # 运行时首启入口（唯一）
 # ═══════════════════════════════════════════════
 
+#: ``memory.db`` 载体基线的**最高迁移版本** —— 首启只建到这里。
+#:
+#: 含义是「memory 载体的对象集合止于哪一版」，不是「仓库迁移集的最新版」。两者故意
+#: 分开：``src/shepherd/migrations/`` 是**所有载体**迁移文件的合并视图（新装/测试的
+#: 权威），而 015 之后的文件讲的对象早已搬到别的载体（016+ 的 ``sessions`` /
+#: ``cron_jobs`` → runtime.db，``requirement_*`` / ``process_executions`` → flow.db）。
+#: 实测生产 ``memory.db`` 的账本正是 ``1..15``；首启若跑完全部文件，新装库会比生产
+#: **多出 10 张别的载体的表**（32 vs 15 的由来），「新装能跑、生产 no such table」这类
+#: 反向事故就从这里发芽。
+#:
+#: 为什么用「版本上限」而不是给每个文件补 ``-- carrier-db`` 头：补头要逐文件裁定归属，
+#: 还会牵出 001–015 里 ``sessions`` / ``messages`` 的历史归属债（对象早已搬到
+#: runtime.db）—— 那是独立的归属梳理任务。这里只钉住「memory 载体建到 015」这一条
+#: 事实，改动面最小；哪天归属梳理清楚了，把本常量上调和文件头一起改即可。
+MEMORY_SCHEMA_MAX = 15
+
+
 def _applied_versions_if_ledgered(db_path: str) -> set[int] | None:
     """库上已有迁移账本 ⇒ 返回已应用版本集合；**没有账本表** ⇒ ``None``。
 
@@ -522,14 +547,23 @@ def bootstrap_memory_db(db_path: str, migrations_dir: str | None = None) -> list
     实例上 ``memory/shared.py`` / ``memory/cursor.py`` / ``gateway/knock_poller.py``
     / ``context/builder.py`` 全部运行期 ``no such table``。
 
+    **载体基线（只建到 :data:`MEMORY_SCHEMA_MAX`）**：``migrations/`` 目录是**所有载体**
+    迁移文件的合并视图，015 之后的文件讲的对象早已搬去别的载体（016+ 的 ``sessions`` /
+    ``cron_jobs`` → runtime.db、``requirement_*`` / ``process_executions`` → flow.db）。
+    所以首启只跑 ``version <= MEMORY_SCHEMA_MAX``：跑满全部文件会让新装库比生产多出
+    10 张别的载体的表 —— 「新装能跑、生产 ``no such table``」这类反向事故正是从这里发芽。
+    文件头 ``-- carrier-db`` 是更细的机制，但 32 个文件里**一个都没声明**（历史债），
+    逐文件裁定归属是独立任务；在运行期只钉住「memory 载体建到 015」这一条实测事实。
+
     **账本闸门（本函数只做首启，不做升级）**：库上**已有** ``schema_version`` 且非空 ⇒
-    这是「已经首启过」的库，运行期**一条迁移都不跑**（返回 ``[]``），只把「账本落后于
-    仓库迁移集」记一条 WARN。判据来自实测：生产 ``memory.db`` 的账本停在 015，而它的
-    载体后来把 ``sessions`` / ``cron_jobs`` 搬去了 sessions.db / runtime.db ⇒ 补跑
-    016+ 会直接 ``no such table: main.sessions``（016 里 ``story_session_bindings``
-    挂在 sessions 上）。账本在 ⇒ 结构归属已定，运行期不猜、不改。
-    没有账本（新库 / 只有自愈表的库）⇒ 从 001 跑一遍：001 自带 ``CREATE TABLE
-    IF NOT EXISTS sessions``，所以同一次运行里 016 不会缺表；001–013 基本
+    这是「已经首启过」的库，运行期**一条迁移都不跑**（返回 ``[]``），只把「基线内仍未
+    应用」的条目记一条 WARN —— 016+ 不在统计里，否则生产每次启动都会刷「17 条未应用」，
+    而这 17 条根本不归 memory 载体，纯噪声还会让人误以为生产库落后。判据来自实测：
+    生产 ``memory.db`` 的账本停在 015，而它的载体后来把 ``sessions`` / ``cron_jobs``
+    搬去了 sessions.db / runtime.db ⇒ 补跑 016+ 会直接 ``no such table: main.sessions``
+    （016 里 ``story_session_bindings`` 挂在 sessions 上）。账本在 ⇒ 结构归属已定，
+    运行期不猜、不改。
+    没有账本（新库 / 只有自愈表的库）⇒ 从 001 跑到 015：001–013 基本
     ``IF NOT EXISTS``、008/011 的 ``ADD COLUMN`` 有存在性预检、014 自带
     ``IF NOT EXISTS`` ⇒ 对「只有 memories 的自愈老库」也是补齐而不是重建。
 
@@ -561,20 +595,30 @@ def bootstrap_memory_db(db_path: str, migrations_dir: str | None = None) -> list
 
         runner = MigrationRunner(path, migrations_dir)
         applied = _applied_versions_if_ledgered(path)
+        pending = runner.get_pending_migrations()
+        in_scope = [m for m in pending if m.version <= MEMORY_SCHEMA_MAX]
+        out_of_scope = [m for m in pending if m.version > MEMORY_SCHEMA_MAX]
         if applied:
-            pending = runner.get_pending_migrations()
-            if pending:
+            if in_scope:
                 logger.warning(
                     "memory.db 已有迁移账本（%d 条，最高 %03d），运行期不改 schema · "
-                    "ledger present, leaving schema alone — %d 条未应用: %s（需要时用 "
-                    "doctor/install 显式补；本条只提示，不动库）",
+                    "ledger present, leaving schema alone — 载体基线内还有 %d 条未应用: %s"
+                    "（需要时用 doctor/install 显式补；本条只提示，不动库）",
                     len(applied),
                     max(applied),
-                    len(pending),
-                    ", ".join(f"{m.version:03d}" for m in pending),
+                    len(in_scope),
+                    ", ".join(f"{m.version:03d}" for m in in_scope),
                 )
             return []
-        return runner.run_all()
+        if out_of_scope:
+            logger.info(
+                "memory.db 首启只建到载体基线 %03d · skipping %d migration(s) owned by "
+                "other carriers: %s（016+ 的对象归 runtime.db / flow.db，见 MEMORY_SCHEMA_MAX）",
+                MEMORY_SCHEMA_MAX,
+                len(out_of_scope),
+                ", ".join(f"{m.version:03d}" for m in out_of_scope),
+            )
+        return runner.run_all(max_version=MEMORY_SCHEMA_MAX)
     finally:
         os.close(fd)  # 关闭 fd 即释放 flock（锁与 fd 同生命周期）
 

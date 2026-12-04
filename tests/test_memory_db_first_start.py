@@ -34,7 +34,11 @@ import pytest
 from shepherd.memory.cursor import UnreadCursor
 from shepherd.memory.shared import SharedMemoryManager
 from shepherd.memory_backend import ImprintBackend
-from shepherd.migration_runner import MigrationRunner, bootstrap_memory_db
+from shepherd.migration_runner import (
+    MEMORY_SCHEMA_MAX,
+    MigrationRunner,
+    bootstrap_memory_db,
+)
 
 #: 首启后必须存在的表（memory.db 载体上的核心集合）。
 #: 不写死总表数 —— 加迁移不该让本契约变成改数字；但少一张就是契约破了。
@@ -118,24 +122,31 @@ class TestFirstStartContract:
         tables = _tables(db)
         missing = [name for name in REQUIRED_TABLES if name not in tables]
         assert not missing, f"首启后缺表 · missing tables after first start: {missing}"
-        # 载体上的真实表（不含 FTS 影子表 / sqlite_sequence）不该少于 20 张
+        # 载体基线（001..015）实测建出 24 张真实表；20 是下限，不是总数
+        # （不写死数字：加一条基线内迁移不该让本契约变成改数字）。
         real = {t for t in tables if not t.startswith("memory_archive_fts")} - {"sqlite_sequence"}
         assert len(real) >= 20, f"首启只建出 {len(real)} 张表: {sorted(real)}"
 
     def test_first_start_is_idempotent(self, tmp_path):
-        """首启后再来一遍 ⇒ 运行期 0 变更，且直接跑 runner 也已是全绿（无 pending）。"""
+        """首启后再来一遍 ⇒ 运行期 0 变更，且基线内一条待办都不剩。"""
         db = tmp_path / "memory.db"
         ImprintBackend(db_path=str(db))
         versions_before = _versions(db)
         fingerprint_before = _schema_fingerprint(db)
         assert versions_before, "首次启动应当落下迁移账本"
+        # 载体基线：只建到 MEMORY_SCHEMA_MAX，016+ 不记账（它们归别的载体）
+        assert versions_before == list(range(1, MEMORY_SCHEMA_MAX + 1))
 
         assert bootstrap_memory_db(str(db)) == []
         assert _versions(db) == versions_before
         assert _schema_fingerprint(db) == fingerprint_before
 
-        # 账本闸门之外的第二道保证：库结构真的跑完了整个迁移集（不是「跳过」碰巧绿）
-        assert MigrationRunner(str(db)).get_pending_migrations() == []
+        # 账本闸门之外的第二道保证：基线内真的跑完了（不是「跳过」碰巧绿）。
+        # 016+ 仍是待办 —— 那是刻意留给其它载体的，不是本库漏跑。
+        pending = MigrationRunner(str(db)).get_pending_migrations()
+        assert all(m.version > MEMORY_SCHEMA_MAX for m in pending), [
+            m.version for m in pending if m.version <= MEMORY_SCHEMA_MAX
+        ]
 
     def test_existing_green_db_is_untouched(self, tmp_path):
         """已全绿的库（生产副本形态）再跑一次 ⇒ 结构指纹逐条不变、一条迁移都不执行。"""
@@ -150,12 +161,15 @@ class TestFirstStartContract:
         assert len(versions) == len(set(versions))
 
     def test_legacy_ledgered_db_is_not_migrated_at_runtime(self, tmp_path, caplog):
-        """账本停在旧版本的老库（= 生产 memory.db 的形态）⇒ 运行期**不补迁移、不炸**。
+        """账本停在载体基线（= 生产 memory.db 的形态）⇒ 不补迁移、不炸、**不刷 WARN**。
 
         生产实测形态：``schema_version`` 有 1–15，但载体后来把 ``sessions`` /
         ``cron_jobs`` 搬去了 sessions.db / runtime.db。此时补跑 016 会
         ``no such table: main.sessions``（016 的 ``story_session_bindings`` 挂在
         sessions 上）—— 那会把网关启动直接打挂。账本在 ⇒ 结构归属已定，运行期不改。
+
+        016+ 是**别的载体**的迁移：账本落后于仓库迁移集是常态，不是异常 —— 所以这里
+        连 WARN 都不该有（以前每次启动都刷「17 条未应用」，是纯噪声）。
         """
         db = tmp_path / "memory.db"
         conn = sqlite3.connect(str(db))
@@ -165,7 +179,7 @@ class TestFirstStartContract:
         )
         conn.executemany(
             "INSERT INTO schema_version (version, description) VALUES (?, ?)",
-            [(v, f"legacy {v}") for v in range(1, 16)],
+            [(v, f"legacy {v}") for v in range(1, MEMORY_SCHEMA_MAX + 1)],
         )
         conn.execute(
             "CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -183,9 +197,9 @@ class TestFirstStartContract:
 
         assert applied == []
         assert _schema_fingerprint(db) == fingerprint_before
-        assert _versions(db) == list(range(1, 16))
+        assert _versions(db) == list(range(1, MEMORY_SCHEMA_MAX + 1))
         warns = [r.getMessage() for r in caplog.records if "账本" in r.getMessage()]
-        assert warns and "016" in warns[0], warns  # 落后多少条要看得见
+        assert warns == [], f"016+ 不归 memory 载体，不该刷 WARN: {warns}"
 
     def test_self_healed_db_gains_the_migration_tables(self, tmp_path):
         """老形态自愈库（只有 memories / memory_archive）⇒ 首启补齐 014 的两张。
@@ -291,6 +305,73 @@ class TestBootstrapLock:
         assert len(versions) == len(set(versions))
 
 
+def _tables_created_above_baseline() -> set[str]:
+    """016+ 的迁移文件建出来的表 —— 它们归 runtime.db / flow.db，首启不该建。"""
+    pattern = re.compile(
+        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[A-Za-z_][\w$]*)",
+        re.IGNORECASE,
+    )
+    names: set[str] = set()
+    for path in sorted((_SRC / "migrations").glob("*.sql")):
+        if int(path.name[:3]) <= MEMORY_SCHEMA_MAX:
+            continue
+        names.update(pattern.findall(path.read_text(encoding="utf-8")))
+    return names
+
+
+class TestCarrierBaseline:
+    """首启只建 memory 载体（001..015）—— 别的载体的对象不进 memory.db。
+
+    为什么这条比「首启能建库」更值钱：``migrations/`` 是**所有载体**文件的合并视图，
+    首启若跑满全部文件，新装 ``memory.db`` 会比生产多出 10 张运行期 / 流程载体的表
+    （``sessions`` / ``cron_jobs`` / ``requirement_*`` …）。那种「新装能跑、生产
+    ``no such table``」的反向错位最难查：同一个仓库，两个库的形状不一致。
+    """
+
+    def test_fresh_install_ledger_stops_at_baseline(self, tmp_path):
+        """新装库的账本 = ``1..MEMORY_SCHEMA_MAX``，一条 016+ 都不记。"""
+        db = tmp_path / "memory.db"
+        applied = bootstrap_memory_db(str(db))
+
+        assert [m.version for m in applied] == list(range(1, MEMORY_SCHEMA_MAX + 1))
+        assert _versions(db) == list(range(1, MEMORY_SCHEMA_MAX + 1))
+        assert max(_versions(db)) == MEMORY_SCHEMA_MAX
+
+    def test_fresh_install_does_not_build_other_carrier_tables(self, tmp_path):
+        """016+ 建的表（``story_session_bindings`` / ``business_lines`` …）一张都不许出现。"""
+        db = tmp_path / "memory.db"
+        ImprintBackend(db_path=str(db))
+
+        forbidden = _tables_created_above_baseline()
+        assert forbidden, "守卫自身要有效：016+ 确实建表"
+        leaked = sorted(forbidden & _tables(db))
+        assert leaked == [], f"别的载体的表被建进了 memory.db: {leaked}"
+
+    def test_in_baseline_pending_is_still_reported(self, tmp_path, caplog):
+        """上限只挡 016+，**不能**把基线内的真待办一起吞掉（否则就是静默放过）。"""
+        db = tmp_path / "memory.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, "
+            "applied_at TEXT, description TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO schema_version (version, description) VALUES (?, ?)",
+            [(v, f"legacy {v}") for v in range(1, 11)],
+        )
+        conn.commit()
+        conn.close()
+
+        with caplog.at_level(logging.WARNING, logger="shepherd.migration_runner"):
+            applied = bootstrap_memory_db(str(db))
+
+        assert applied == []  # 有账本 ⇒ 运行期不改
+        warns = [r.getMessage() for r in caplog.records if "账本" in r.getMessage()]
+        assert warns, "基线内还有 011..015 没应用，必须看得见"
+        for version in range(11, MEMORY_SCHEMA_MAX + 1):
+            assert f"{version:03d}" in warns[0]
+
+
 @pytest.mark.parametrize("table", ["shared_memories", "memory_cursors"])
 def test_014_tables_have_no_self_heal_writer(table):
     """防回归：014 的两张表**只能**由迁移建出来（别再补第三个 schema 写手）。"""
@@ -307,4 +388,98 @@ def test_014_tables_have_no_self_heal_writer(table):
         f"与 migrations/014 天然漂移: {offenders}"
     )
     assert pattern.search((_SRC / "migrations" / "014_shared_memory_v12.sql").read_text())
+
+
+# ── 新装 vs 生产副本：表集合关系 ────────────────────────────────
+
+_REAL_TABLE_SANITIZER = ("memory_archive_fts", "sqlite_sequence")
+
+
+def _readonly_tables(path: Path) -> set[str]:
+    """只读打开（``mode=ro``）取真实表集合 —— 绝不写生产库。"""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+    return {t for t in names if not t.startswith(_REAL_TABLE_SANITIZER[0])} - {
+        _REAL_TABLE_SANITIZER[1]
+    }
+
+
+def _production_carriers() -> dict[str, set[str]] | None:
+    """本机生产三个载体的真实表集合；不是实例机（无生产库）⇒ ``None``。"""
+    from shepherd.paths import get_data_dir
+
+    data_dir = Path(get_data_dir())
+    memory = data_dir / "memory.db"
+    if not memory.is_file():
+        return None
+    carriers = {"memory": _readonly_tables(memory)}
+    for name in ("runtime", "flow"):
+        path = data_dir / f"{name}.db"
+        if path.is_file():
+            carriers[name] = _readonly_tables(path)
+    return carriers
+
+
+class TestFreshVsProductionShape:
+    """新装 memory.db 与生产库的形状关系（实例机上跑；CI 上没有生产库 ⇒ 跳过）。
+
+    这是「新装与生产同构」的可执行版本。注意它**不是**「表集合逐张相等」：生产
+    ``memory.db`` 里的 ``sessions`` / ``cron_jobs`` / ``requirement_*`` 等对象已经
+    搬到 runtime.db / flow.db（而 001–015 仍会把它们建在 memory.db 里，见 ADR
+    2026-11-26 的历史归属债）。所以真正能守的两条是：
+
+    - 新装**不发明**生产任何载体都没有的表（否则就是凭空的第三份结构）；
+    - 生产 ``memory.db`` 有的表，新装**要么首启就建**、**要么有代码级自愈写手**
+      （``CREATE TABLE`` 在 ``src/`` 里找得到）—— 没有第三种结果。
+    """
+
+    def _fresh(self, tmp_path) -> set[str]:
+        db = tmp_path / "memory.db"
+        ImprintBackend(db_path=str(db))
+        return _readonly_tables(db)
+
+    def test_new_install_invents_no_table(self, tmp_path):
+        carriers = _production_carriers()
+        if carriers is None:
+            pytest.skip("非实例机：没有生产库可供对照")
+        assert carriers is not None  # types: pytest.skip 不参与收窄
+        fresh = self._fresh(tmp_path)
+
+        known: set[str] = set().union(*carriers.values())
+        orphans = sorted(fresh - known)
+        assert orphans == [], f"新装建出了生产任何载体都没有的表: {orphans}"
+
+        # 差异逐张标注载体归属，失败信息/报告都能直接读
+        owner = {
+            t: [name for name, tables in carriers.items() if t in tables]
+            for t in sorted(fresh - carriers["memory"])
+        }
+        assert all(owner.values()), f"有表在任何载体里都找不到归属: {owner}"
+
+    def test_production_memory_tables_are_reachable_from_fresh(self, tmp_path):
+        carriers = _production_carriers()
+        if carriers is None:
+            pytest.skip("非实例机：没有生产库可供对照")
+        assert carriers is not None  # types: pytest.skip 不参与收窄
+        fresh = self._fresh(tmp_path)
+
+        def healed_in_code(table: str) -> bool:
+            pattern = re.compile(
+                rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{table}\b", re.IGNORECASE
+            )
+            return any(
+                pattern.search(path.read_text(encoding="utf-8"))
+                for path in _SRC.rglob("*.py")
+            )
+
+        unreachable = sorted(
+            t for t in carriers["memory"] - fresh if not healed_in_code(t)
+        )
+        assert unreachable == [], (
+            "生产 memory.db 有、新装首启没有、代码里也没有自愈写手的表 —— "
+            f"新装会比生产残: {unreachable}"
+        )
 
