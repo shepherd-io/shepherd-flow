@@ -104,11 +104,20 @@ def test_above_default_warns():
 
 # ── 工具空转守卫阈值（runtime.tool_loop_guardrails）────────────────────
 
+#: 守卫阈值这一档自己的错误码。
+#: ``runtime.tool_loop_guardrails.*`` **尚未登记进 ``CONFIG_SCHEMA``**（框架侧的
+#: schema 覆盖缺口，已记进未知键 baseline，另有跟进卡），所以这里只取守卫规则
+#: 自己报的码 —— 未知键那一档由 ``tests/test_config_unknown_keys.py`` 单独守，
+#: 两档互不冒充（否则「守卫取值合法」与「schema 认不认得这组键」会被混成一条断言）。
+_GUARD_RULE_CODES = {"VALUE_INVALID", "TYPE_INVALID"}
+
+
 def _guard_issues(guard: dict) -> list:
     cfg = _cfg()
     cfg["runtime"]["tool_loop_guardrails"] = guard
     return [e for e in validate_config(cfg)
-            if e.path.startswith("runtime.tool_loop_guardrails")]
+            if e.path.startswith("runtime.tool_loop_guardrails")
+            and e.code in _GUARD_RULE_CODES]
 
 
 def test_guard_defaults_absent_ok():

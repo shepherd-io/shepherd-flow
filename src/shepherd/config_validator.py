@@ -1,17 +1,20 @@
 """配置校验器 — 手写校验规则，零第三方依赖（只用标准库 + 本仓库的目录 / 方言层）。
 
-校验规则覆盖：必填字段、格式、一致性、条件必填、安全警告。
-全量收集错误，一次性展示。
+校验规则覆盖：必填字段、格式、一致性、条件必填、窗口与压缩语义、模型端点、
+安全警告、环境变量覆盖、未知键。全量收集错误，一次性展示。
 """
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from .config_loader import DEFAULT_MAX_TURNS
+# 私名导入的理由：``_iter_leaves`` 是「dict 叶子遍历」的唯一实现，另抄一份就是下一次漂移
+from .config_loader import DEFAULT_MAX_TURNS, _iter_leaves
+from .config_schema import CONFIG_SCHEMA, is_exempt
 from .context.window import (
     COMPRESSION_TUNING_KEYS,
     DEPRECATED_THRESHOLD_KEY,
@@ -63,6 +66,30 @@ MAX_TURNS_WARN_ABOVE = DEFAULT_MAX_TURNS
 GATEWAY_TIMEOUT_MIN = 30
 GATEWAY_TIMEOUT_MAX = 3600
 
+# ── 未知键扫描 · Unknown-key scan ────────────────────────────
+#
+# 判据只有两个真源：``CONFIG_SCHEMA``（schema 认得吗）与 ``is_exempt``（豁免命名空间）。
+# 为什么必须有这一档：``context_lenght: 524288`` 这种拼写错误以前一路绿灯 ——
+# 「validate 通过」只能证明没写坏，不能证明键有效（写了一堆没人读的键，改也白改）。
+UNKNOWN_KEY_CODE = "UNKNOWN_KEY"
+#: 近似键（疑似拼写错误）单独一个码 —— 它的处置方式和普通未知键不同：
+#: 普通未知键是「删掉或补登记」，近似键是「改个名字就对了」，所以文案必须给出建议键名。
+TYPO_KEY_CODE = "SUSPECTED_TYPO_KEY"
+
+#: 近似键判据 · Near-miss thresholds。
+#: 先按**同父兄弟**比（``model.context_lenght`` ↔ ``model.context_length``），
+#: 0.80 就够 —— 同一层里互相像才说明是手滑；再退到**同深度**全表比，阈值抬到
+#: 0.86（跨父节点还像，必须更像才算，否则 ``mode`` 会被建议成 ``model`` 这种噪声）。
+TYPO_SIBLING_CUTOFF = 0.80
+TYPO_GLOBAL_CUTOFF = 0.86
+
+#: 近似键这一档的级别 · Severity of the near-miss tier.
+#: 🔴 上线顺序是**先 warning、后 error**：存量实例里还有 schema 未
+#: 登记的键（baseline 见交付清单），一上来就 error 会让 ``profile validate`` 与
+#: ``profile set`` 的写前校验对存量配置一片红。baseline 清完后的后续卡把这一行改成
+#: ``"error"`` 即完成升级 —— 判据与文案都不用再动。
+TYPO_SEVERITY = "warning"
+
 
 # ── 主入口 ──
 
@@ -80,8 +107,9 @@ def validate_config(
         environ: 端点判据读的环境（默认 ``os.environ``）—— 生效端点 = env > yaml，
             注入一份固定映射可让用例与调用者的 shell 环境解耦
         declared_keys: **配置文件里真的写了的键**（``origin`` 里非 L0 的路径）。
-            只有拿到这份集合才能判「``enabled: false`` 与调参键并存」这类**意图冲突**；
-            缺省 ``None`` ⇒ 不知道 ⇒ 不判冲突（也就不用猜）。
+            两个判据用它：①「``enabled: false`` 与调参键并存」这类**意图冲突**；
+            ②未知键扫描补上 origins 记不到的键（值为 null 的写入被 origins 跳过，
+            见 :func:`_check_unknown_keys`）。缺省 ``None`` ⇒ 不判冲突，未知键只看合并视图。
 
     返回:
         list[ValidationError]: 空列表 = 通过
@@ -99,6 +127,9 @@ def validate_config(
 
     # 条件必填
     errors.extend(_check_conditional(config))
+
+    # 未知键（schema 不认识 / 疑似拼写错误）· Unknown keys.
+    errors.extend(_check_unknown_keys(config, declared_keys))
 
     # 模型窗口 / 压缩语义（D8·D9 + 别名降级）· Window & compression semantics.
     errors.extend(_check_window_and_compression(config, declared_keys))
@@ -456,6 +487,127 @@ def _check_conditional(config: dict) -> list[ValidationError]:
                 ))
 
     return errors
+
+
+# ── 未知键 · Unknown keys ────────────────────────────────────
+
+
+def _check_unknown_keys(
+    config: dict,
+    declared_keys: Iterable[str] | None = None,
+) -> list[ValidationError]:
+    """schema 不认识的键 · Keys the schema does not know.
+
+    为什么值得一档检查：``validate`` 以前只判「写坏了没有」（必填 / 类型 / 一致性…），
+    一个 ``context_lenght: 524288`` 能一路绿灯 —— 而它**既没生效也没报错**，
+    是最贵的失败形态（以为调了参，其实调的是一个没人读的名字）。
+
+    判据全部**复用既有真源**，不另造一套：
+
+    - 「schema 认得吗」 ⇒ :data:`CONFIG_SCHEMA` 的键集合（唯一元数据表）
+    - 「属不属于豁免命名空间」 ⇒ :func:`is_exempt`（``profile.*`` / ``providers.*`` /
+      ``deployment.<platform>.*`` / ``custom.*`` / ``x-*`` 由 Profile / 平台自管）
+    - 「代码里有人读它吗」 ⇒ :func:`shepherd.config_consumers.scan_consumers`
+      （与 ``profile get`` 的 ``refs`` 同一份扫描结果，不重复造扫描器）
+    - 「像哪个已知键」 ⇒ :mod:`difflib` 的近似匹配
+
+    扫描范围：**整份合并配置的叶子 ∪ ``declared_keys``**。为什么不是只看
+    ``declared_keys``：``origins`` 记叶子时**故意跳过值为 null 的覆盖层条目**
+    （``_record_layer(skip_none=True)``，因为 yaml 里的 null 不生效、合并时保留基值），
+    于是 ``context_lenght: null`` 这种「写了但不生效」的拼错键在 origins 里根本没有记录 ——
+    只信它就会漏掉最典型的空值键盘。合并视图里它仍在（基值没有这个键 ⇒ 原样保留），
+    所以两边取并集：
+    ``DEFAULT_CONFIG`` 的每个叶子都必须有 spec（``tests/test_config_schema.py`` 守），
+    于是合并视图里 schema 不认识的叶子只可能来自实例层 / Profile 层（或 L4 覆盖）的文件。
+    """
+    candidates = {path for path, _value in _iter_leaves(config) if path}
+    if declared_keys is not None:
+        candidates.update(str(path) for path in declared_keys if path)
+
+    unknown = sorted(
+        path for path in candidates if path not in CONFIG_SCHEMA and not is_exempt(path)
+    )
+    if not unknown:
+        return []
+
+    scan = _consumer_scan()
+    errors: list[ValidationError] = []
+    for path in unknown:
+        refs = scan.refs_for(path) if scan is not None else []
+        dynamic = scan.is_dynamic(path) if scan is not None else False
+        # 有消费者 ⇒ 是**有效键**（改了会生效），只是没登记进 schema ⇒ 绝不建议改名
+        suggestion = None if refs else _suggest_known_key(path)
+        errors.append(ValidationError(
+            path=path,
+            code=TYPO_KEY_CODE if suggestion else UNKNOWN_KEY_CODE,
+            message=_unknown_key_message(path, refs, dynamic, suggestion),
+            severity=TYPO_SEVERITY if suggestion else "warning",
+        ))
+    return errors
+
+
+def _consumer_scan():
+    """消费者扫描结果（导入 / 读取失败 ⇒ ``None``，未知键照报，只是不带消费者信息）.
+
+    懒导入：校验器的导入链保持扁平（``config_consumers`` 会走 ``ast`` 扫全包，
+    只在真的出现未知键时才付这份代价）。异常只兜「扫描器根本跑不起来」这一档
+    —— 逐文件的解析失败由扫描器自己吞掉（见 ``_scan``），不该漏到这里。
+    """
+    try:
+        from .config_consumers import scan_consumers
+
+        return scan_consumers()
+    except (ImportError, OSError):  # pragma: no cover - 扫描器跑不起来时降级
+        return None
+
+
+def _suggest_known_key(path: str) -> str | None:
+    """给疑似拼错的键找一个最像的 schema 键 · Closest schema key, if any.
+
+    两级判据（顺序有意义）：
+
+    1. **同父兄弟**：``model.context_lenght`` 与 ``model.context_length`` 只差一个
+       字母 —— 同一层里互相像，基本就是手滑（阈值 0.80）。
+    2. **同深度全表**：父段也拼错了（``modle.context_length``）时，同父比较找不到东西，
+       退到全表比；但只有**更像**才算（0.86），否则 ``mode`` 会被建议成 ``model``。
+    """
+    parent, _sep, leaf = path.rpartition(".")
+    siblings = [key for key in CONFIG_SCHEMA if key.rpartition(".")[0] == parent]
+    sibling_leaves = [key.rpartition(".")[2] for key in siblings]
+    match = difflib.get_close_matches(leaf, sibling_leaves, n=1, cutoff=TYPO_SIBLING_CUTOFF)
+    if match:
+        return f"{parent}.{match[0]}" if parent else match[0]
+
+    depth = path.count(".")
+    pool = [key for key in CONFIG_SCHEMA if key.count(".") == depth]
+    match = difflib.get_close_matches(path, pool, n=1, cutoff=TYPO_GLOBAL_CUTOFF)
+    return match[0] if match else None
+
+
+def _unknown_key_message(
+    path: str,
+    refs: list[str],
+    dynamic: bool,
+    suggestion: str | None,
+) -> str:
+    """未知键的文案：**谁认不认它**比「它错了」更有用 · Explain who doesn't know it.
+
+    三支（顺序有意义）：精确读取点 > 动态块 > 真没人读。近似键建议只在
+    「没有精确读取点」时给 —— 一个被代码读着的键不是拼写错误，改名才会出事。
+    """
+    if refs:
+        return (
+            f"schema 未登记该键，但代码里有 {len(refs)} 处读取点（{refs[0]}）—— "
+            "它是有效键（改了会生效），只是没进 CONFIG_SCHEMA 的元数据表；"
+            "请补登记，别当拼写错误删掉"
+        )
+    if dynamic:
+        message = "schema 未登记该键；所属块被变量键整体读取，静态扫描无法确认消费者（不据此判死）"
+    else:
+        message = "schema 未登记该键；本仓代码里没有它的读取点 —— 写了不生效"
+    if suggestion:
+        message += f"。疑似拼写错误，建议改为 {suggestion}"
+    return message
 
 
 # ── 模型窗口 / 压缩语义 · Window & compression semantics ──────
