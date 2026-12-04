@@ -178,19 +178,18 @@ def build_registry() -> ToolRegistry:
     return _build_registry()
 
 
-# ── 工具白名单（``capabilities.allowed_tools``）· Tool allowlist ──────────────
+# ── 工具可见性（``capabilities.disabled_tools`` / ``enabled_tools`` / ``allowed_tools``）
+#    Tool visibility ─────────────────────────────────────────────────────────────
 # 🔴 为什么落在**装配处**：收窄工具面的正确形态是「让它做不了」，不是「叫它别做」。
 #    在**默认注册表构建路径**上收窄一次 ⇒ ``get_schemas()`` 里根本不出现那些工具
 #    （模型无从诱导），硬调也只拿到 unknown tool guidance —— 两个面同源。
 #
 #    与「汇总模式」的策略层（``registry.set_policy``）分工不同，别混：
 #      · 策略层 = **单次 run 的临时态**（唤醒本体 → 只汇报），run 起点显式置位/清零
-#      · 白名单 = **Profile 的结构性能力面**（这个职责定装哪些工具），进程内恒定
+#      · 可见性 = **Profile 的结构性能力面**（这个职责定装哪些工具），进程内恒定
 #
-# 🔴 语义（与 ``capabilities`` 里另两个死键区分开）：
-#     缺省 / 空列表 ⇒ ``None`` = 不限制（**保持旧行为逐字不变**）
-#     非空        ⇒ 白名单：未列名 = 不可见
-#     名字写错    ⇒ 剔除 + warning（不崩）；**永远不可能凭空加装**工具
+# 🔴 本段只留「旧白名单」的解析（DEPRECATED，写了仍生效）；三层判据见下面
+#    :class:`ToolVisibility` / :func:`resolve_tool_visibility`。
 
 _ALLOWLIST_UNRESTRICTED = None  # 语义哨兵：``None`` = 不限制
 
@@ -199,8 +198,9 @@ _ALLOWLIST_UNRESTRICTED = None  # 语义哨兵：``None`` = 不限制
 # 有些工具**不是**「所有 Profile 的基座能力」，而是「某个职责的专属通道」：
 # ``write_doc`` 只能写固定文档根目录（且只写 .md），属于策划类职责的落盘能力；
 # 把它装进基座注册表会让**所有** Profile 的工具面凭空多一个写盘入口 ——
-# 那正是白名单要治的病。⇒ 只在 ``capabilities.allowed_tools`` **显式点名**时才
-# 装进注册表，再执行 ``restrict_to``：没点名的 Profile 连它的名字都不会出现。
+# 那正是可见性名单要治的病。⇒ 只在 Profile **显式点名**时才装进注册表
+# （白名单模式点 ``allowed_tools``，黑名单模式点 ``enabled_tools``），再执行
+# ``restrict_to``：没点名的 Profile 连它的名字都不会出现。
 #
 # 🔴 为什么「懒 import」而不是模块级 import：声明表是**进程级全局**，模块级
 #    import 会把它登记进去，于是「声明存在但基座注册表里没有」在每个进程都成立
@@ -208,7 +208,7 @@ _ALLOWLIST_UNRESTRICTED = None  # 语义哨兵：``None`` = 不限制
 #    懒 import 让「声明」与「注册」在同一个动作里发生 —— 一个进程要么两者都有，
 #    要么两者都没有，现场不存在半截状态。
 def _register_conditional_tools(registry: ToolRegistry, names: list[str]) -> None:
-    """按白名单点名装上条件工具 · Register conditional tools named by the allowlist."""
+    """按 Profile 点名装上条件工具 · Register conditional tools named by the profile."""
     if "write_doc" in names:
         from ..tools.write_doc import write_doc as _write_doc
 
@@ -407,72 +407,249 @@ def resolve_allowed_tools(config: dict[str, Any]) -> list[str] | None:
     return names or None
 
 
-def _apply_allowed_tools(
+# ══════════════════════════════════════════════════════════════════════
+# 工具可见性（三层）· Tool visibility: three layers
+# ══════════════════════════════════════════════════════════════════════
+#
+# 为什么改成「风险档决定默认」：白名单是**排除式快照** —— 写下的那天起就不再收录
+# 新工具。实测一份 15 条的旧白名单把后加的 ``session_search`` 永久挡在外面：不是
+# 有人决定不给它，是清单写的那天它还不存在。黑名单的维护成本是「发现问题再拿掉」，
+# 与工具增长的方向一致；而「默认给不给」这件事本来就该由**工具自己的声明**回答，
+# 不该由每个 Profile 各抄一份名单回答。
+#
+#   ① 默认：含任一 read_only / safe_write / risky_write 动作 ⇒ 可见；
+#            全部动作 dangerous ⇒ 隐藏（要 ``enabled_tools`` 显式点名）
+#   ② 减法：``capabilities.disabled_tools``
+#   ③ 加法：``capabilities.enabled_tools``（也用于点名装上条件工具）
+#   ④ 旧语义：``capabilities.allowed_tools`` 写了仍是白名单（DEPRECATED）
+#
+# 🔴 可见 ≠ 可执行：risky / dangerous 动作仍走**动作级审批**。这一层只回答
+#    「模型看不看得见」，那层回答「这一条调用批不批」。
+
+
+@dataclass(frozen=True)
+class ToolVisibility:
+    """一次装配的可见性判据 · Resolved tool-visibility policy（纯数据）.
+
+    Attributes:
+        allowlist: 旧 ``allowed_tools`` 解析结果；``None`` = 黑名单模式（默认），
+            ``tuple`` = 白名单模式（**旧语义**：未列名 = 不可见）。
+        disabled: ``disabled_tools``（减法）。
+        enabled: ``enabled_tools``（加法）。
+        conflicts: 同时出现在两表里的名字 —— validate 已报 error；装配期**按禁用
+            处理**（fail-closed：宁可少给，也不在「禁还是许」上替人猜）。
+        malformed: 形状读不懂的键名（非空 ⇒ 本次装配一个工具都不给）。
+    """
+
+    allowlist: tuple[str, ...] | None = None
+    disabled: frozenset[str] = frozenset()
+    enabled: frozenset[str] = frozenset()
+    conflicts: frozenset[str] = frozenset()
+    malformed: tuple[str, ...] = ()
+
+    def legacy_names(self) -> list[str] | None:
+        """旧白名单（``None`` ⇒ 黑名单模式）· Legacy allowlist, or None."""
+        return None if self.allowlist is None else list(self.allowlist)
+
+    def grant_names(self) -> tuple[str, ...]:
+        """条件工具的**点名**名单 · Names that may install a conditional tool.
+
+        白名单模式看白名单（旧行为），黑名单模式看 ``enabled_tools`` —— 「点名才装」
+        这条纪律不变，变的只是「点名写在哪张表里」。
+        """
+        if self.allowlist is not None:
+            return tuple(self.allowlist)
+        return tuple(sorted(self.enabled))
+
+
+def _resolve_name_set(raw: Any, key: str, malformed: list[str]) -> set[str]:
+    """读一个工具名清单（宽松：列表 / 元组 / 集合 / 逗号串）· Read a name list.
+
+    形状读不懂 ⇒ 记进 ``malformed`` 并返回空集合：**不猜**（调用方据此 fail-closed）。
+    """
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        return {part.strip() for part in raw.split(",") if part.strip()}
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return {str(n).strip() for n in raw if str(n).strip()}
+    malformed.append(key)
+    return set()
+
+
+def resolve_tool_visibility(config: dict[str, Any]) -> ToolVisibility:
+    """解析三层可见性判据（**纯函数**）· Resolve the visibility policy.
+
+    纯函数是刻意的：判定逻辑要能单独被测（``tests/test_tool_visibility.py``），
+    不必先装一遍注册表、也不必起网关。
+    """
+    allowlist = resolve_allowed_tools(config)
+    capabilities = config.get("capabilities") if isinstance(config, dict) else None
+    if not isinstance(capabilities, dict):
+        capabilities = {}
+
+    malformed: list[str] = []
+    disabled = _resolve_name_set(capabilities.get("disabled_tools"), "disabled_tools", malformed)
+    enabled = _resolve_name_set(capabilities.get("enabled_tools"), "enabled_tools", malformed)
+
+    return ToolVisibility(
+        allowlist=None if allowlist is None else tuple(allowlist),
+        disabled=frozenset(disabled),
+        enabled=frozenset(enabled),
+        conflicts=frozenset(disabled & enabled),
+        malformed=tuple(malformed),
+    )
+
+
+def visible_tool_names(
+    tool_defs: Any,
+    visibility: ToolVisibility,
+) -> list[str]:
+    """算出**可见**的工具名（**纯函数**）· Names visible under this policy.
+
+    顺序 = 注册顺序（``tool_defs`` 的顺序），于是「可见集合」既可比对也可快照。
+
+    判据（按优先级）：
+      1. ``malformed`` 非空 ⇒ **空列表**（fail-closed：读不懂就不给，绝不当成没配）
+      2. 白名单模式（``allowlist is not None``）⇒ 旧语义：未列名 = 不可见
+      3. 黑名单模式：
+         - 在 ``disabled`` / ``conflicts`` 里 ⇒ 不可见
+         - 在 ``enabled`` 里 ⇒ 可见（打开默认隐藏的 dangerous 工具 / 条件工具）
+         - 否则 ⇒ 由**工具自己的声明**定：全 dangerous 隐藏，其余可见
+    """
+    defs = [t for t in (tool_defs or ()) if isinstance(t, dict) and t.get("name")]
+    if visibility.malformed:
+        return []
+    if visibility.allowlist is not None:
+        keep = set(visibility.allowlist)
+        return [str(t["name"]) for t in defs if str(t["name"]) in keep]
+
+    out: list[str] = []
+    for tool in defs:
+        name = str(tool["name"])
+        if name in visibility.disabled or name in visibility.conflicts:
+            continue
+        if name in visibility.enabled or not tool_policy.default_hidden(tool):
+            out.append(name)
+    return out
+
+
+def _apply_tool_visibility(
     registry: ToolRegistry,
     config: dict[str, Any],
     *,
     profile: str | None = None,
 ) -> ToolRegistry:
-    """按 Profile 配置收窄/授予注册表 · Narrow & grant at assembly time.
+    """按 Profile 配置装配工具可见面 · Assemble the visible tool surface.
 
-    🔴 收窄侧只收窄：``ToolRegistry.restrict_to`` 的既有语义是「未列名 = 不可见」，
-       名单里的陌生名字只是不生效 —— 于是「Profile 写个不存在的工具名」最多是
-       一句 warning，绝不可能把框架里不存在的工具变出来。
-    🔴 授予侧只加装**框架里真有的**可选工具（``_register_opt_in_tools``：按
-       ``capabilities.remember`` 这类布尔键）—— 不是「Profile 写个名字就变出来」，
-       装配点仍然是代码，配置只能开关。
+    🔴 收窄/放行只在这一个装配点发生，三层叠在一起（见 :class:`ToolVisibility`）：
 
-    🔴 收窄必须有声音：生效时打一行 stderr（谁、几个工具、可见集合是哪些；
-       名字写错时另一行列出被忽略的名字），否则「工具莫名消失」会成为
-       最难查的一类现场（与工具策略同一条纪律）。
+      ① **默认可见性由风险档决定**（唯一真源 = 工具自己的 ``policy`` 声明）：
+         全 dangerous ⇒ 默认隐藏；含任一非 dangerous ⇒ 可见
+      ② ``capabilities.disabled_tools`` —— **减法**（粗粒度切掉）
+      ③ ``capabilities.enabled_tools`` —— **加法**（打开默认隐藏的 dangerous 工具；
+         点名装上条件工具 ``write_doc``）
+      ④ ``capabilities.allowed_tools`` —— **DEPRECATED**：写了仍按白名单（旧语义，
+         不静默改含义），见 :func:`resolve_allowed_tools`
+
+    🔴 **可见 ≠ 可执行**：risky / dangerous 动作仍走动作级审批。这里只决定
+       「模型看不看得见」，那层决定「这一条调用批不批」。
+
+    🔴 两条纪律不变：
+       - **只能收窄或点名加装**：名单里的陌生名字只是不生效（warning，不崩），
+         绝不可能把框架里不存在的工具变出来；加装仍走代码侧的装配点
+         （``_register_conditional_tools`` / ``_register_opt_in_tools``）。
+       - **必须有声音**：生效时打一行 stderr（谁、可见几个、隐了谁、为什么隐），
+         否则「工具莫名消失」会成为最难查的一类现场。
 
     Args:
         registry: 刚构建好的注册表（会被原地收窄/加装并返回）。
-        config: 合并后的 Profile 配置（读 ``capabilities.allowed_tools`` /
-            ``capabilities.remember``）。
+        config: 合并后的 Profile 配置（读 ``capabilities.*`` 四个键）。
         profile: 归属 Profile（告警定位 + 可选工具的所有权绑定，可空）。
 
     Returns:
-        同一个注册表对象；未配置白名单时**原样返回**（未授予可选工具时逐字不变）。
+        同一个注册表对象。
     """
-    names = resolve_allowed_tools(config)
+    visibility = resolve_tool_visibility(config)
+    who = profile or "?"
 
-    # ── 按 Profile 授予的可选工具先上桌 · Opt-in tools first ─────────────────
-    # 位置在**白名单早退之前**：授予开关与白名单是两条独立的收窄/放行轴 ——
-    # 只用灰度开关、不配白名单的 Profile 也必须拿到这个工具。
-    _register_opt_in_tools(registry, config, profile=profile, allowlist=names)
+    # ── 条件工具点名 · Conditional tools（白名单模式看白名单，黑名单模式看加法表）
+    # 位置在算 ``known`` 之前：否则「点名 write_doc」会被当成陌生名字剔除。
+    _register_conditional_tools(registry, list(visibility.grant_names()))
 
-    # ── 按 Profile 绑定归属的只读工具 · Caller-bound read tool ──────────────
-    # 同一条纪律（授予/归属在装配处一次性绑定）：session_search 缺省只能查自己，
-    # 跨 profile 名单从本 Profile 配置读，闭包持有。位置同样在**白名单早退之前**。
-    _register_session_search(registry, config, profile=profile, allowlist=names)
+    # ── 按 Profile 授予的可选工具 · Opt-in tools（灰度布尔键 + 归属绑定）
+    # 位置同样在收窄之前：只用灰度开关、不配白名单的 Profile 也必须拿到这些工具。
+    _register_opt_in_tools(
+        registry, config, profile=profile, allowlist=visibility.legacy_names()
+    )
+    _register_session_search(
+        registry, config, profile=profile, allowlist=visibility.legacy_names()
+    )
 
-    if names is None:
-        return registry
+    known = [str(t.get("name")) for t in registry.tool_defs()]
+    known_set = set(known)
 
-    # ── 条件工具先上桌 · Conditional tools first ─────────────────────────────
-    # 位置在算 ``known`` 之前：否则「白名单点了 write_doc」会被当成陌生名字剔除
-    # （warning + 不生效），而它其实是**被点名的专属通道**。
-    _register_conditional_tools(registry, names)
+    # ── 名单里的陌生名字：warning（不崩，也绝不凭空加装）· Unknown names
+    if visibility.allowlist is not None:
+        unknown = [n for n in visibility.allowlist if n not in known_set]
+        if unknown:
+            print(
+                f"[tool-allowlist] ⚠️ profile={who} capabilities.allowed_tools "
+                f"lists unknown tool(s), ignored: {', '.join(unknown)}",
+                file=sys.stderr, flush=True,
+            )
+    else:
+        for key, names in (
+            ("disabled_tools", visibility.disabled),
+            ("enabled_tools", visibility.enabled),
+        ):
+            unknown = sorted(n for n in names if n not in known_set)
+            if unknown:
+                print(
+                    f"[tool-visibility] ⚠️ profile={who} capabilities.{key} lists "
+                    f"unknown tool(s), ignored: {', '.join(unknown)}",
+                    file=sys.stderr, flush=True,
+                )
 
-    known = {str(t.get("name")) for t in registry.tool_defs()}
-    unknown = [n for n in names if n not in known]
-    if unknown:
+    if visibility.malformed:
+        # 形状读不懂 ⇒ **一个工具都不给**（与白名单同一纪律：收窄状态下的
+        # fail-open 才是真风险 —— 一个写错形状的黑名单被当成「没配」，
+        # 等于这道防线静默消失）。
         print(
-            f"[tool-allowlist] ⚠️ profile={profile or '?'} capabilities.allowed_tools "
-            f"lists unknown tool(s), ignored: {', '.join(unknown)}",
+            f"[tool-visibility] ⚠️ profile={who} capabilities."
+            f"{', '.join(visibility.malformed)} has unsupported shape — refusing to "
+            f"interpret it: no tools will be available for this assembly.",
             file=sys.stderr, flush=True,
         )
 
-    registry.restrict_to(names)
+    visible = visible_tool_names(registry.tool_defs(), visibility)
+    registry.restrict_to(visible)
 
-    kept = sorted({str(t.get("name")) for t in registry.tool_defs()})
-    print(
-        f"[tool-allowlist] profile={profile or '?'} tool allowlist active — "
-        f"{len(kept)} tool(s) visible: {', '.join(kept) if kept else '(none)'}",
-        file=sys.stderr, flush=True,
-    )
+    if visibility.allowlist is not None:
+        kept = sorted(set(visible) & known_set)
+        print(
+            f"[tool-allowlist] profile={who} tool allowlist active — "
+            f"{len(kept)} tool(s) visible: {', '.join(kept) if kept else '(none)'}",
+            file=sys.stderr, flush=True,
+        )
+        return registry
+
+    hidden = [n for n in known if n not in set(visible)]
+    if hidden:
+        hidden_disabled = sorted(n for n in hidden if n in visibility.disabled or n in visibility.conflicts)
+        hidden_dangerous = sorted(n for n in hidden if n not in set(hidden_disabled))
+        print(
+            f"[tool-visibility] profile={who} {len(visible)}/{len(known)} tool(s) visible"
+            f" — hidden: disabled=[{', '.join(hidden_disabled) or '-'}]"
+            f" default-hidden(dangerous)=[{', '.join(hidden_dangerous) or '-'}]",
+            file=sys.stderr, flush=True,
+        )
     return registry
+
+
+#: 旧名（薄别名）· Legacy name kept so external references / existing tests don't break.
+#: 语义已扩成三层（风险档 + 加减法 + 弃用白名单），新代码请用 ``_apply_tool_visibility``。
+_apply_allowed_tools = _apply_tool_visibility
 
 
 def resolve_max_turns(config: dict[str, Any]) -> int:
@@ -1052,9 +1229,9 @@ async def agent_loop(
 
     # Set up tool registry
     if registry is None:
-        # 默认装配路径：白名单在**构建后、用之前**收窄一次（capabilities.allowed_tools）
-        # Default assembly path: narrow to the profile allowlist right after building.
-        registry = _apply_allowed_tools(_build_registry(), config, profile=profile)
+        # 默认装配路径：构建后、用之前装配一次可见面（capabilities 三层判据）
+        # Default assembly path: apply the visibility policy right after building.
+        registry = _apply_tool_visibility(_build_registry(), config, profile=profile)
     if session_id:
         registry.set_session_id(session_id)
 
@@ -1819,7 +1996,7 @@ async def agent_loop_with_audit(
     if registry is None:
         # 与 ``agent_loop`` 同一真源、同一条默认装配路径（避免只修一条路径）
         # Same single source and assembly path as ``agent_loop``.
-        registry = _apply_allowed_tools(_build_registry(), config, profile=profile)
+        registry = _apply_tool_visibility(_build_registry(), config, profile=profile)
     if session_id:
         registry.set_session_id(session_id)
 

@@ -154,10 +154,10 @@ def test_real_repo_scan_is_grounded():
     assert scan.refs_for("model.context_length")
     # 真被读但**没有字面量**：经子树选择器（`_model_block`）
     assert scan.refs_for("model.fallback")
-    # 真没人读：死键的代表（压缩四键已在「生效面」接线，不在此列）
+    # 真没人读：死键的代表（压缩四键已在「生效面」接线，不在此列；
+    # 工具可见性三键已在 ``core/loop.py::_apply_tool_visibility`` 接线）
     for key in (
         "capabilities.toolsets",
-        "capabilities.disabled_tools",
         "runtime.streaming",
     ):
         assert scan.refs_for(key) == [], key

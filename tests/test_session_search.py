@@ -320,7 +320,11 @@ def test_declaration_is_conditional_read_only():
 def test_no_drift_in_base_or_review_registry():
     """两个注册表都**不**因 session_search 报漂移（条件工具的同一纪律）。"""
     reg = _registry({})
-    assert TP.validate(reg.tool_defs()) == []
+    # 守卫口径 = 「**全部**注册表」（``tool_policy.validate`` 的 Args）：装配后的可见面
+    # 把默认隐藏的 dangerous 工具摘掉了（``issue_delete`` / ``story_delete``），
+    # 那是可见性设计、不是漂移 ⇒ 喂「基座装配面 ∪ Profile 实际装上的」这份并集。
+    base = importlib.import_module("shepherd.core.loop").build_registry()
+    assert TP.validate(list(base.tool_defs()) + list(reg.tool_defs())) == []
 
     # 审查侧自己装配一套注册表（gateway/review_agent.py）—— 它永远没有
     # session_search；条件工具标记必须让守卫不把它当漂移。

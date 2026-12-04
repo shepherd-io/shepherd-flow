@@ -129,17 +129,31 @@ DEFAULT_CONFIG: dict = {
     # ── 能力默认值 ──
     "capabilities": {
         "toolsets": ["file", "terminal", "web", "messaging"],
+        # ── 工具可见性：减法 · Tool visibility: subtract ────────────────────
+        # 语义：**默认全部可见**（含新加的工具），名单里的名字被**切掉** ——
+        # schema 不出现、硬调返回 unknown tool guidance，见
+        # ``core/loop.py::_apply_tool_visibility``。
+        # 🔴 为什么是黑名单为主：白名单是**排除式快照** —— 写下的那天起就不再收录
+        #    新工具（实测一份 15 条的旧白名单把后加的 ``session_search`` 永久挡在
+        #    外面，不是有人决定不给它，是清单写的那天它还不存在）。黑名单的维护
+        #    成本是「发现问题再拿掉」，与工具增长的方向一致。
+        # 清单只能**切掉**：列了不存在的名字只是不生效（warning，不崩）。
         "disabled_tools": [],
-        # ── 工具白名单（agent 工具面收窄）· Tool allowlist ──
-        # 语义：**缺省 / 空列表 = 不限制**（保持旧行为，全量内置工具可见）；
-        # **非空 = 白名单** —— 未列名 = 不可见（schema 不出现、硬调返回
-        # unknown tool guidance），见 ``core/loop.py::_apply_allowed_tools``。
-        # 🔴 白名单只能**收窄**：列了不存在的名字只是不生效（warning，不崩），
-        #    绝不可能通过 Profile 凭空「加装」一个本就没有的工具。
-        # ⚠️ ``toolsets`` / ``disabled_tools`` 至今**没有消费者**（历史形状声明），
-        #    改它们不会影响工具面 —— 要收窄请用本键。
-        # Semantics: absent / empty ⇒ unrestricted (legacy behaviour); non-empty
-        # ⇒ allowlist, unlisted names invisible. Narrowing only.
+        # ── 工具可见性：加法 · Tool visibility: add ────────────────────────
+        # 两条用途（都是「显式点名才给」，缺省什么都不加）：
+        #   ① 打开**默认隐藏**的 dangerous 工具（全部动作都是 dangerous 的工具，
+        #      如 ``story_delete`` / ``issue_delete`` —— 见 tool_policy.default_hidden）
+        #   ② 点名装上**条件工具**（``write_doc`` 这类只该属于某个职责的通道）
+        # 🔴 与 ``disabled_tools`` 冲突（同一个名字两边都写）⇒ validate 报 error：
+        #    「既是禁又是许」没有合理语义，必须选一个。
+        "enabled_tools": [],
+        # ── 工具白名单（DEPRECATED）· Tool allowlist (deprecated) ──────────
+        # ⚠️ **已弃用**：仍按旧语义生效（缺省 / 空 = 不限制；非空 = 白名单，
+        #    未列名 = 不可见），但它是排除式快照，写了就不再收录新工具。
+        #    validate 对「写了本键」出 info 并给出换算式：把被裁掉的名字搬进
+        #    ``disabled_tools``、把默认隐藏但确实要用的（含条件工具）搬进
+        #    ``enabled_tools``，然后删掉本键。**不得静默改语义** —— 写了它仍是白名单。
+        # 消费方仍是 ``core/loop.py::_apply_tool_visibility``（白名单模式优先）。
         "allowed_tools": [],
         # ── 自有长期记忆写入通道（灰度）· Self-authored long-term memory ──
         # 开 ⇒ 本 Profile 装上 ``remember`` 工具（写 ``scope='agent'`` 的长期记忆，

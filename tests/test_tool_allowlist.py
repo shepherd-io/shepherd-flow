@@ -47,6 +47,12 @@ from shepherd.core.loop import (
 #: 收窄后必须**看不见**的四类任意写入 / 执行入口
 WRITE_SURFACE = ("terminal", "process", "write_file", "patch")
 
+#: 默认不可见的两把刀（**全部动作都是 dangerous** ⇒ 要 enabled_tools 点名才给）.
+#: 判据真源是工具自己的 ``policy`` 声明（``tool_policy.default_hidden``），这里写成
+#: 字面量是为了让「谁被默认藏了」在断言里一眼可读；新增全 dangerous 工具时这里会红
+#: （那是刻意的：默认可见面变了，必须有人看见）。
+DANGEROUS_BY_DEFAULT = {"issue_delete", "story_delete"}
+
 
 def _full_tool_names() -> set[str]:
     return {str(t.get("name")) for t in build_registry().tool_defs()}
@@ -126,12 +132,17 @@ class TestResolveAllowlist:
 
 
 class TestApplyAtAssembly:
-    def test_no_allowlist_keeps_every_tool(self):
-        """旧行为逐字不变：没有白名单 ⇒ 27 个工具全在。"""
+    def test_no_list_keeps_every_tool_except_the_dangerous_ones(self):
+        """缺省名单 ⇒ 默认可见面 = 全量 − 全 dangerous 的两把刀。
+
+        改动前这里是「27 个全在」：默认可见性现在由**工具自己的风险档**决定，
+        `issue_delete` / `story_delete` 默认隐藏（要 `enabled_tools` 点名）。
+        见 ``tests/test_tool_visibility.py``。
+        """
         registry = _apply_allowed_tools(_build_registry(), _cfg())
 
-        assert _visible(registry) == _full_tool_names()
-        assert len(_visible(registry)) == 27
+        assert _visible(registry) == _full_tool_names() - DANGEROUS_BY_DEFAULT
+        assert len(_visible(registry)) == 25
 
     def test_allowlist_keeps_listed_only(self):
         registry = _apply_allowed_tools(
@@ -254,11 +265,12 @@ async def _run_agent_loop(responses: list[dict], config: dict):
 
 
 class TestDefaultAssemblyPaths:
-    async def test_agent_loop_without_allowlist_offers_every_tool(self):
+    async def test_agent_loop_without_a_list_offers_the_default_surface(self):
         text, llm = await _run_agent_loop([_text("好")], _cfg())
 
         assert text == "好"
-        assert _offered_tools(llm) == _full_tool_names()
+        # 默认可见面 = 全量 − 全 dangerous（没有归属 ⇒ 也不装 session_search）
+        assert _offered_tools(llm) == _full_tool_names() - DANGEROUS_BY_DEFAULT
 
     async def test_agent_loop_narrows_and_blocks_the_write_surface(self, tmp_path):
         """真 loop + 真默认装配：模型看不见、也执行不了写盘 / 执行类工具。"""

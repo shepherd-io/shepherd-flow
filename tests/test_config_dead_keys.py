@@ -34,12 +34,12 @@ _BASE: dict = {
     "security": {"approval_mode": "smart"},
 }
 
-#: 本卡确认的四个真死键 · The four confirmed dead keys.
+#: 本卡确认的真死键 · The confirmed dead keys（``capabilities.disabled_tools`` 已在
+#: 「工具可见性」那张卡接线 ⇒ 移出本表，见 ``test_wired_tool_visibility_keys``）。
 CONFIRMED_DEAD = (
     "context.prompt_caching.enabled",
     "context.prompt_caching.cache_ttl",
     "capabilities.toolsets",
-    "capabilities.disabled_tools",
 )
 
 #: 已经接线的压缩四键（``context/window.py::compression_policy``）· Wired keys.
@@ -49,6 +49,22 @@ COMPRESSION_KEYS = (
     "context.compression.target_ratio",
     "context.compression.protect_last_n",
 )
+
+
+#: 已经接线的工具可见性三键（``core/loop.py::_apply_tool_visibility``）· Wired keys.
+TOOL_VISIBILITY_KEYS = (
+    "capabilities.disabled_tools",
+    "capabilities.enabled_tools",
+    "capabilities.allowed_tools",
+)
+
+
+def test_wired_tool_visibility_keys_are_not_dead():
+    """可见性三键现在都有读取点 ⇒ 判据必须说「活的」（活键被报成死键同价）。"""
+    scan = scan_consumers()
+    for key in TOOL_VISIBILITY_KEYS:
+        assert not is_dead(key, scan), key
+        assert scan.refs_for(key), key
 
 
 def _config_with_dead_keys() -> dict:

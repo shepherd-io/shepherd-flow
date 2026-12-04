@@ -53,11 +53,22 @@ def test_dead_section_lists_known_dead_keys(generator):
     dead_section = text.split("## 死键（无消费者，改了不生效）", 1)[1].split("## 进程矩阵", 1)[0]
     for key in (
         "capabilities.toolsets",
-        "capabilities.disabled_tools",
         "runtime.streaming",
         "security.tool_safety_level",
     ):
         assert f"`{key}`" in dead_section, key
+
+
+def test_tool_visibility_keys_left_the_dead_section(generator):
+    """可见性三键已接线（`_apply_tool_visibility`）⇒ 必须离开死键段。"""
+    text = generator.render()
+    dead_section = text.split("## 死键（无消费者，改了不生效）", 1)[1].split("## 进程矩阵", 1)[0]
+    for key in (
+        "capabilities.disabled_tools",
+        "capabilities.enabled_tools",
+        "capabilities.allowed_tools",
+    ):
+        assert f"`{key}`" not in dead_section, key
 
 
 def test_compression_keys_left_the_dead_section(generator):

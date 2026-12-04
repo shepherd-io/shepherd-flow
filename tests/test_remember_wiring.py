@@ -197,7 +197,12 @@ def test_no_policy_drift_in_the_main_or_review_registry(memory_db):
     就是**每轮一条**漂移告警（与 ``memory`` 工具同一类噪声）。
     """
     registry = _registry({"capabilities": {"remember": True}})
-    assert TP.validate(registry.tool_defs()) == []
+    # 🔴 守卫的口径是「**全部**注册表」（见 ``tool_policy.validate`` 的 Args）：
+    #    按 Profile 收窄后的可见面把默认隐藏的 dangerous 工具摘掉了
+    #    （``issue_delete`` / ``story_delete``），那不是漂移 —— 但只喂收窄面就会误报。
+    #    所以喂「基座装配面 ∪ 本 Profile 实际装上的」这份并集。
+    base = importlib.import_module("shepherd.core.loop").build_registry()
+    assert TP.validate(list(base.tool_defs()) + list(registry.tool_defs())) == []
 
     # 审查侧自己装配一套注册表（gateway/review_agent.py）—— 它永远没有 remember
     from shepherd.tools.memory import create_memory_tool
@@ -214,4 +219,5 @@ def test_no_policy_drift_in_the_main_or_review_registry(memory_db):
 
     # 第二次装配（声明已在进程表里）：基座注册表没有 remember，但必须不报
     _registry({"capabilities": {}})
-    assert TP.validate(_registry({"capabilities": {}}).tool_defs()) == []
+    second = _registry({"capabilities": {}})
+    assert TP.validate(list(base.tool_defs()) + list(second.tool_defs())) == []

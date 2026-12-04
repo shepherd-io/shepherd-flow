@@ -219,10 +219,11 @@ def test_get_all_has_unknown_and_dead_section(home, capsys):
     out = capsys.readouterr().out
     assert "未知键 / 死键" in out
     tail = out.split("未知键 / 死键", 1)[1]
-    # schema 有、没人读 ⇒ 死键段（压缩四键已接线，不再在这里）
+    # schema 有、没人读 ⇒ 死键段（压缩四键已接线，不再在这里；
+    # 工具可见性三键也已在 `_apply_tool_visibility` 接线）
     assert "context.compression.enabled" not in tail
     assert "capabilities.toolsets" in tail
-    assert "capabilities.disabled_tools" in tail
+    assert "capabilities.disabled_tools" not in tail
     # 配置里有、schema 没有 ⇒ 未知键段（`model.providers` 是历史块，零消费者）
     assert "model.providers.deepseek.base_url" in tail
 

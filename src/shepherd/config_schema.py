@@ -382,14 +382,33 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     # ── 能力默认值 · Capabilities（工具面 = 能力边界 ⇒ human）──
     "capabilities.toolsets": _S(
         "list", reload="never", writable_by="human",
-        note="DEFAULT_CONFIG 注释明示「toolsets / disabled_tools 至今没有消费者」",
+        note="本仓 grep 零命中（历史形状声明；工具面由 disabled_tools / enabled_tools 决定）",
     ),
     "capabilities.disabled_tools": _S(
-        "list", reload="never", writable_by="human",
-        note="同上：历史形状声明，无运行时消费者（收窄请用 allowed_tools）",
+        "list", writable_by="human",
+        note=(
+            "core/loop.py::_apply_tool_visibility 会话构造期读"
+            "（可见性减法：默认全开，名单里的工具被切掉）"
+        ),
+    ),
+    "capabilities.enabled_tools": _S(
+        "list", writable_by="human",
+        note=(
+            "core/loop.py::_apply_tool_visibility 会话构造期读"
+            "（可见性加法：打开默认隐藏的 dangerous 工具 / 点名装上条件工具）"
+        ),
     ),
     "capabilities.allowed_tools": _S(
-        "list", writable_by="human", note="core/loop.py::_apply_allowed_tools 会话构造期读",
+        "list", writable_by="human", deprecated=True,
+        # 主替换目标是减法表；加法表那一半写在 note 里（两键换算，单个 replaced_by
+        # 装不下 —— 值语义不同的替换也只能指一个）。
+        replaced_by="capabilities.disabled_tools",
+        note=(
+            "旧语义仍生效（写了 = 白名单，未列名 = 不可见）；"
+            "core/loop.py::_apply_tool_visibility 会话构造期读。"
+            "换算式：被裁掉的名字搬进 disabled_tools、默认隐藏但要保留的（含条件工具）"
+            "搬进 enabled_tools，然后删掉本键"
+        ),
     ),
     "capabilities.remember": _S(
         "bool", reload="live", writable_by="human",
