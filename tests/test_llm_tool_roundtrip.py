@@ -25,6 +25,7 @@ from shepherd.core.loop import (
     last_exit_reason,
 )
 from shepherd.tools.registry import ToolRegistry
+from tool_fixtures import probe_tool
 
 
 # ── 1. OpenAI 协议：工具消息必须原样回传 ──────────────────────────────
@@ -111,16 +112,7 @@ def _registry() -> ToolRegistry:
     async def _echo(text: str = "") -> str:
         return f"echo: {text}"
 
-    registry.register({
-        "name": "echo",
-        "description": "Echo back the input",
-        "input_schema": {
-            "type": "object",
-            "properties": {"text": {"type": "string"}},
-            "required": ["text"],
-        },
-        "handler": _echo,
-    })
+    registry.register(probe_tool("echo", _echo))
     return registry
 
 

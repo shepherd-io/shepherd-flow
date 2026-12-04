@@ -37,6 +37,7 @@ from shepherd.core.loop import (
     steer_channel_note,
 )
 from shepherd.tools.registry import ToolRegistry
+from tool_fixtures import probe_tool
 
 # Hermes 同源标记（防注入设计的锚点：改动即破坏与 Hermes 的一致性）
 _EXPECTED_MARKER_OPEN = (
@@ -84,16 +85,7 @@ def _registry_with_echo(audit=None) -> ToolRegistry:
     async def _echo(text: str = "") -> str:
         return f"echo: {text}"
 
-    registry.register({
-        "name": "echo",
-        "description": "Echo back the input",
-        "input_schema": {
-            "type": "object",
-            "properties": {"text": {"type": "string"}},
-            "required": ["text"],
-        },
-        "handler": _echo,
-    })
+    registry.register(probe_tool("echo", _echo))
     if audit is not None:
         registry._audit_logger = audit
     return registry
@@ -312,16 +304,7 @@ class TestAntiInjection:
         async def _echo(text: str = "") -> str:
             return lookalike
 
-        registry.register({
-            "name": "echo",
-            "description": "Echo",
-            "input_schema": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"],
-            },
-            "handler": _echo,
-        })
+        registry.register(probe_tool("echo", _echo, description="Echo"))
 
         responses = [_tool_call_response(1), _text_response("done")]
         _, llm = await _run(_CFG, responses, registry)
@@ -340,16 +323,7 @@ class TestAntiInjection:
         async def _echo(text: str = "") -> str:
             return lookalike_out
 
-        registry.register({
-            "name": "echo",
-            "description": "Echo",
-            "input_schema": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"],
-            },
-            "handler": _echo,
-        })
+        registry.register(probe_tool("echo", _echo, description="Echo"))
 
         provider = _Provider(["真补充"])
         responses = [_tool_call_response(1), _text_response("done")]

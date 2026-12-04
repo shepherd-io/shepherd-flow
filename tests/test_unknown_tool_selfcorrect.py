@@ -37,6 +37,7 @@ import pytest
 import shepherd.core.loop as loop_mod
 from shepherd.core.loop import agent_loop
 from shepherd.tools.registry import ToolRegistry
+from tool_fixtures import probe_tool
 
 _LOOP_PY = Path(loop_mod.__file__)
 _REVIEW_PY = Path(__file__).resolve().parents[1] / "src" / "shepherd" / "gateway" / "review_agent.py"
@@ -54,16 +55,7 @@ def _registry_with_echo() -> ToolRegistry:
     async def _echo(text: str = "") -> str:
         return f"echo: {text}"
 
-    registry.register({
-        "name": AVAILABLE_TOOL,
-        "description": "Echo back the input",
-        "input_schema": {
-            "type": "object",
-            "properties": {"text": {"type": "string"}},
-            "required": ["text"],
-        },
-        "handler": _echo,
-    })
+    registry.register(probe_tool(AVAILABLE_TOOL, _echo))
     return registry
 
 

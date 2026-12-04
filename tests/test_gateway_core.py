@@ -39,6 +39,7 @@ from shepherd.gateway.core import (
     _is_agent_error_text,
     create_gateway,
 )
+from tool_fixtures import probe_tool
 
 
 # ═══════════════════════════════════════════════════════
@@ -782,16 +783,7 @@ class TestUnknownToolDoesNotFailGateway:
         async def _echo(text: str = "") -> str:
             return f"echo: {text}"
 
-        registry.register({
-            "name": "echo",
-            "description": "Echo back the input",
-            "input_schema": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": [],
-            },
-            "handler": _echo,
-        })
+        registry.register(probe_tool("echo", _echo, required=()))
 
         llm = AsyncMock()
         llm.chat.side_effect = [

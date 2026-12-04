@@ -39,6 +39,7 @@ from shepherd.core.loop import (
 )
 from shepherd.locales import LocaleManager
 from shepherd.tools.registry import ToolRegistry
+from tool_fixtures import probe_tool
 
 # 中文 = CJK 统一表意文字；拉丁单词 = 2+ 字母（① 之类的符号不在检测范围）
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -102,16 +103,7 @@ def _registry_with_echo() -> ToolRegistry:
     async def _echo(text: str = "") -> str:
         return f"echo: {text}"
 
-    registry.register({
-        "name": "echo",
-        "description": "Echo back the input",
-        "input_schema": {
-            "type": "object",
-            "properties": {"text": {"type": "string"}},
-            "required": ["text"],
-        },
-        "handler": _echo,
-    })
+    registry.register(probe_tool("echo", _echo))
     return registry
 
 

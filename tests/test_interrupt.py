@@ -41,6 +41,7 @@ from shepherd.core.loop import (
     last_interrupt_reason,
 )
 from shepherd.tools.registry import ToolRegistry
+from tool_fixtures import probe_tool
 
 
 # ── helpers ────────────────────────────────────────────────────────────
@@ -120,16 +121,7 @@ def _registry_with_echo(audit=None, executed: list | None = None) -> ToolRegistr
             executed.append(text)
         return f"echo: {text}"
 
-    registry.register({
-        "name": "echo",
-        "description": "Echo back the input",
-        "input_schema": {
-            "type": "object",
-            "properties": {"text": {"type": "string"}},
-            "required": ["text"],
-        },
-        "handler": _echo,
-    })
+    registry.register(probe_tool("echo", _echo))
     if audit is not None:
         registry._audit_logger = audit
     return registry

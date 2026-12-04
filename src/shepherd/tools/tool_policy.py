@@ -863,6 +863,90 @@ def _schema_default(tool_def: Mapping[str, Any], param: str) -> str:
     return str(prop.get("default") or "").strip()
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 注册期硬校验 + 默认可见性 · Registration gate & default visibility
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _risk_of(attrs: Any) -> str:
+    """一个动作声明里的风险档（读不出来 ⇒ ``""``）· Risk of one action, if readable."""
+    if not isinstance(attrs, Mapping):
+        return ""
+    return str(attrs.get("risk") or "").strip()
+
+
+def declared_risks(decl: Any) -> list[tuple[str, str]]:
+    """声明里的全部 ``(动作路径, risk)``（含二级动作）· All declared risks.
+
+    读不出来（不是 dict / 形状坏）⇒ 返回空列表 —— 调用方按 fail-closed 处理。
+    """
+    if not isinstance(decl, Mapping):
+        return []
+    try:
+        return [(path, _risk_of(attrs)) for _act, path, attrs in _iter_actions(decl)]
+    except Exception:  # noqa: BLE001 - 坏声明按「读不出来」处理，绝不猜
+        return []
+
+
+def registration_problem(tool_def: Any) -> str | None:
+    """注册期硬校验：这个工具**能不能**进注册表 · Registration gate → problem or None.
+
+    🔴 **fail closed**：工具必须带 ``policy`` 声明，且每个动作（含二级动作）的
+       ``risk`` ∈ :data:`RISK_VALUES`。缺失 / 非法 ⇒ 调用方**拒绝注册并抛错**。
+
+    为什么这一条比任何名单都重要：名单可以腐坏（写完那天起就不再收录新工具），
+    注册入口不能放水。改动前的失败方向是**静默扩权** —— 一个忘了写风险的写盘工具
+    照样被装进注册表，而「它是只读的」这件事没有任何人说过；判不出来的调用在
+    执行期只会被当成「没风险」。注册期就炸，是唯一能让缺口**在装配时**暴露的位置。
+
+    Args:
+        tool_def: 待注册的工具定义（``name`` / ``description`` / ``input_schema`` /
+            ``handler`` / ``policy``）。
+
+    Returns:
+        ``None`` = 可以注册；否则是一句给人看的问题描述（含工具名与缺失项）。
+    """
+    if not isinstance(tool_def, Mapping):
+        return f"工具定义必须是 dict（拿到 {type(tool_def).__name__}）"
+    name = str(tool_def.get("name") or "").strip()
+    if not name:
+        return "工具定义没有 name"
+    decl = tool_def.get("policy")
+    if not isinstance(decl, Mapping):
+        return (
+            f"{name}: 没有 ``policy`` 策略声明"
+            "（新增工具必须用 tool_policy.declare() 声明每个动作的 risk）"
+        )
+    risks = declared_risks(decl)
+    if not risks:
+        return f"{name}: 策略声明里没有任何可读的动作（声明形状坏了）"
+    bad = [(path, risk) for path, risk in risks if risk not in RISK_VALUES]
+    if bad:
+        detail = ", ".join(f"{path}={risk or '(空)'}" for path, risk in bad)
+        return f"{name}: 动作风险档位非法（必须是 {RISK_VALUES} 之一）：{detail}"
+    return None
+
+
+def default_hidden(tool_def: Mapping[str, Any]) -> bool:
+    """这个工具**默认**可见吗（按风险档）· Visible by default? — decided by risk.
+
+    判据（唯一真源 = 工具自己的声明，**不是**任何 Profile 名单）：
+
+      - 含任一 ``read_only`` / ``safe_write`` / ``risky_write`` 动作 ⇒ **默认可见**
+        （可见 ≠ 可执行：risky / dangerous 仍走动作级审批）
+      - **全部动作都是 ``dangerous``** ⇒ **默认不可见**，要 Profile 显式
+        ``capabilities.enabled_tools`` 点名才给
+
+    🔴 读不出来（没有声明 / 形状坏 / 零动作）⇒ 也判「不可见」：注册入口已经
+       fail-closed 拒掉这类工具，真走到这里说明有代码绕过了注册入口 —— 宁可少给，
+       也不替它说「没风险」。
+    """
+    risks = [risk for _path, risk in declared_risks((tool_def or {}).get("policy"))]
+    if not risks:
+        return True
+    return all(risk == RISK_DANGEROUS for risk in risks)
+
+
 def validate(tool_defs: Iterable[Mapping[str, Any]]) -> list[str]:
     """防漂移守卫 · The drift guard → 违规清单（空 = 一致）.
 

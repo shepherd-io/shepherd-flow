@@ -10,6 +10,7 @@ import pytest
 
 from shepherd.gateway import review_insight_inbox as ri
 from shepherd.tools.registry import ToolRegistry
+from shepherd.tools.tool_policy import CLASS_READ, RISK_READ_ONLY, declare
 
 # ── 会话级：在**任何测试模块被导入之前**把"实例数据目录"整组摘走 ────────────
 # 为什么必须在 import 期做（不能只靠下面的 autouse fixture）：
@@ -259,6 +260,14 @@ def echo_tool():
             "required": [],
         },
         "handler": _echo,
+        # 注册入口 fail-closed：没有策略声明的工具装不进去（见
+        # ``tools/registry.py::register``）。夹具标 ``conditional=True`` —— 它是
+        # 探针，不是基座工具，免得别处的防漂移守卫把它当成漏注册。
+        "policy": declare(
+            tool="echo",
+            sole={"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+            conditional=True,
+        ),
     }
 
 
@@ -273,6 +282,11 @@ def failing_tool():
         "description": "Always fails",
         "input_schema": {"type": "object", "properties": {}},
         "handler": _fail,
+        "policy": declare(
+            tool="failer",
+            sole={"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+            conditional=True,
+        ),
     }
 
 

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ..paths import get_skills_dir, resolve_skill_dirs
+from .tool_policy import CLASS_EXECUTE, RISK_RISKY_WRITE, declare
 
 logger = logging.getLogger(__name__)
 
@@ -196,18 +197,36 @@ def _build_handler(
 
 SKILL_MANAGE_TOOL_DEF_TEMPLATE: dict[str, Any] = {
     "name": "skill_manage",
-    # ⚠️ **刻意不声明 ``policy``**（与其它工具相反，理由如下）：
-    #    本工具**只**进 review agent 自己的注册表（``gateway/review_agent.py`` 的
-    #    ``create_skill_manage_tool`` → ``registry.register``），**不在**主注册表里；
-    #    而防漂移守卫 :func:`shepherd.tools.tool_policy.validate` 只吃**装配时那一个**
-    #    注册表的定义（``core.loop._build_registry``）⇒ 全局声明表里多一条就会报
-    #    「声明存在，但注册表里没有这个工具」（守卫④），并且连带三处守卫用例变红。
-    #    review 注册表**从不装工具策略**（无 ``set_policy`` 调用）⇒ 这条声明也没有任何
-    #    消费者：不声明不会放宽（判不出来一律 fail-closed），声明了反而制造假漂移。
-    #    将来 review 侧要上策略 ⇒ 先让守卫吃到**全部**注册表的定义（见 ``validate``
-    #    的 ``tool_defs`` 参数说明：多注册表仓库要把全部定义一起传）。
-    # Deliberately NOT declared: this tool lives only in the review agent's own registry,
-    # while the drift guard only sees the main registry's definitions.
+    # ── 动作级策略 · Per-action policy ────────────────────────────────────
+    # 四个动作全是**写技能目录**（create / patch / write_file / archive）：落盘、
+    # 可能覆盖共享层技能 ⇒ ``risky_write``（新装工具必须声明风险档，别再靠
+    # 「没声明 = 当只读」这种静默放行）。
+    #
+    # 🔴 ``conditional=True`` 而不是「刻意不声明」：本工具**只**进 review agent
+    #    自己的注册表（``gateway/review_agent.py`` 的 ``create_skill_manage_tool``
+    #    → ``registry.register``），**不在**主注册表里。改了注册期硬校验之后，
+    #    「不声明」= 拒绝注册（fail-closed）⇒ review 侧直接装不上。而声明了又不标
+    #    conditional，防漂移守卫④会把「声明存在、基座注册表没它」报成假漂移
+    #    （守卫只吃 ``_build_registry`` 那一份定义）。
+    #    两个方向的约束同时指向同一个答案：**必须声明，且必须标 conditional**。
+    #    review 注册表从不 ``set_policy``，故 ``summary_turn`` 只影响汇总回合的判据
+    #    （``False`` = 不在汇总回合里给 —— 它是写盘工具，与 write_file 同语义）。
+    # Declared with conditional=True: this tool lives only in the review agent's own
+    # registry, so the drift guard must not treat its absence from the base registry
+    # as drift — but the registration gate still requires a risk declaration.
+    "policy": declare(
+        tool="skill_manage",
+        actions={
+            action: {
+                "risk": RISK_RISKY_WRITE,
+                "summary_turn": False,
+                "class": CLASS_EXECUTE,
+                "hint": "write-skill",
+            }
+            for action in ("create", "patch", "write_file", "archive")
+        },
+        conditional=True,
+    ),
     "description": (
         "管理技能（持久化的流程知识）。\n\n"
         "CREATE WHEN (主动，不要等被要求):\n"

@@ -29,6 +29,7 @@ from shepherd.context.comparator import (
 )
 from shepherd.context.checker import ContextChecker
 from shepherd.security.audit import AuditLogger
+from tool_fixtures import probe_tool
 
 
 # ── fixtures ─────────────────────────────────────────────
@@ -646,16 +647,7 @@ class TestLoopIntegration:
         async def _echo(text: str = "") -> str:
             return f"echo: {text}"
 
-        registry.register({
-            "name": "echo",
-            "description": "Echo back the input",
-            "input_schema": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"],
-            },
-            "handler": _echo,
-        })
+        registry.register(probe_tool("echo", _echo))
 
         max_turns = 12  # 8 / 4 / 2 三档都会被触发
         calls = {"n": 0}

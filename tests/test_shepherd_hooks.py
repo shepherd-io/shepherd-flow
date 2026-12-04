@@ -48,6 +48,7 @@ from shepherd.core.hooks import (
 from shepherd.core.loop import _execute_tool_with_hooks, agent_loop
 from shepherd.security.audit import AuditLogger
 from shepherd.tools.registry import ToolRegistry
+from tool_fixtures import probe_tool
 
 PRE = "pre_tool_call"
 POST = "post_tool_call"
@@ -120,17 +121,7 @@ def _tool_registry(calls: list[str]) -> ToolRegistry:
         calls.append(text)
         return f"probe:{text}"
 
-    registry.register(
-        {
-            "name": "probe",
-            "description": "probe tool",
-            "input_schema": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-            },
-            "handler": _probe,
-        }
-    )
+    registry.register(probe_tool("probe", _probe, description="probe tool", required=()))
     return registry
 
 

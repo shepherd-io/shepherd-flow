@@ -32,6 +32,7 @@ from shepherd.gateway.delivery import (
 from shepherd.gateway.status import NullStatusReporter
 from shepherd.locales import LocaleManager
 from shepherd.tools.registry import ToolRegistry
+from tool_fixtures import probe_policy
 
 T = LocaleManager("zh").t
 #: 中性测试署名（**不写任何真实实例名**）
@@ -122,6 +123,8 @@ def _fake_tool(name: str, *, fail: bool = False) -> dict:
         "description": f"fake {name}",
         "input_schema": {"type": "object", "properties": {}, "required": []},
         "handler": _handler,
+        # 注册入口 fail-closed：夹具也要带策略声明（标 conditional 以免假漂移）
+        "policy": probe_policy(name),
     }
 
 

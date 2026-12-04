@@ -127,10 +127,25 @@ class ToolRegistry:
         """Register a tool definition.
 
         Args:
-            tool: A dict with ``name``, ``description``, ``input_schema``, and
-                ``handler``.
+            tool: A dict with ``name``, ``description``, ``input_schema``,
+                ``handler`` and ``policy``.
+
+        Raises:
+            ValueError: 工具没有策略声明 / 动作风险档位非法 —— **拒绝注册**（fail-closed）。
+
+                🔴 为什么注册期就咬人（而不是执行期兜底）：执行期的「判不出来」只能
+                退到拒绝或放行，两者都是猜 —— 而且猜错的方向是**静默扩权**（一个忘了
+                写风险的写盘工具照样能跑，日志里看不出它「本该被审」）。注册入口是
+                唯一能让缺口在**装配时**就暴露的位置，也是新增工具的人唯一必然经过
+                的一步（见 ``tool_policy.registration_problem``）。
         """
         name: str = tool["name"]
+        problem = tool_policy.registration_problem(tool)
+        if problem:
+            raise ValueError(
+                f"[tool] 拒绝注册 {name!r}：{problem}"
+                f" · refusing to register a tool without a valid policy declaration"
+            )
         self._tools[name] = tool
 
     def set_approval_engine(self, engine: Any, *, audit_logger: Any = None) -> None:

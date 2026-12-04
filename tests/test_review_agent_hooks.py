@@ -9,6 +9,7 @@ import pytest
 from shepherd.core.hooks import HookDecision
 from shepherd.gateway.review_agent import ReviewAgent
 from shepherd.tools.registry import ToolRegistry
+from tool_fixtures import probe_tool
 
 
 class _BlockingHookRunner:
@@ -37,17 +38,7 @@ def _registry(calls: list[str]) -> ToolRegistry:
         calls.append(text)
         return "executed"
 
-    registry.register(
-        {
-            "name": "probe",
-            "description": "test probe",
-            "input_schema": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-            },
-            "handler": _probe,
-        }
-    )
+    registry.register(probe_tool("probe", _probe, description="test probe", required=()))
     return registry
 
 
