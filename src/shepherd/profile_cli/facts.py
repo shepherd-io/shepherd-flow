@@ -29,12 +29,11 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..config_consumers import ConsumerScan
+from ..config_consumers import ConsumerScan, is_dead
 from ..config_loader import DEFAULT_CONFIG
 from ..config_schema import (
     CONFIG_SCHEMA,
     KeySpec,
-    is_exempt,
     is_secret_value_key,
     schema_version,
 )
@@ -278,20 +277,6 @@ def _origin_entry(layer: str, label: str, value: Any) -> dict:
     return entry
 
 
-def is_dead(key: str, refs: tuple[str, ...], scan: ConsumerScan) -> bool:
-    """没有消费者 ⇒ 死键；但**豁免命名空间**与**块级变量键**不判死.
-
-    - 豁免命名空间（``providers.*`` / ``profile.*`` / ``deployment.<platform>.*`` …）
-      按动态键查找，扫描**看不见**消费者 —— 判死就是错告。
-    - 块被 ``.get(变量)`` 整体读取（如 ``tools.file_read``）⇒ 无法证明没人读。
-    """
-    if refs:
-        return False
-    if scan.is_dynamic(key):
-        return False
-    return not is_exempt(key)
-
-
 def alias_keys_of(key: str) -> tuple[str, ...]:
     """把 ``key`` 当新真源的旧键（schema 里 ``alias_of == key``）· Deprecated aliases."""
     return tuple(name for name, spec in CONFIG_SCHEMA.items() if spec.alias_of == key)
@@ -395,7 +380,7 @@ def build_fact(
         processes=tuple(spec.processes or ()) if spec else (),
         writable_by=spec.writable_by if spec else None,
         deprecated=bool(spec.deprecated) if spec else False,
-        dead=is_dead(key, refs, scan),
+        dead=is_dead(key, scan),
         refs=refs,
         note=spec.note if spec else "",
         dynamic=scan.is_dynamic(key),

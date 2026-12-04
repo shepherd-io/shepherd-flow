@@ -7,6 +7,9 @@
 ``docs/design/configuration-facts.md``）与 ``shepherd profile get``（``refs`` /
 ``dead`` 字段）共用同一份扫描结果。
 
+「这个键到底有没有消费者」的**判据**也只有一处：:func:`is_dead` ——
+``profile get`` 的 ``dead`` 字段、``validate`` 的 ``DEAD_CONFIG`` 档都调它。
+
 三种读取形态（三个读入口）::
 
     ① load_config_value("model.context_length")       单值入口
@@ -36,6 +39,8 @@ import ast
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+from .config_schema import is_exempt
 
 #: 单值 / 布尔读入口 · The two key-entry functions (§2.1).
 KEY_ENTRY_FUNCS: frozenset[str] = frozenset(
@@ -111,6 +116,28 @@ class ConsumerScan:
             if ".".join(parts[:index]) in self.dynamic_blocks:
                 return True
         return False
+
+
+def is_dead(path: str, scan: ConsumerScan) -> bool:
+    """schema 认这个键、代码里却没人读 ⇒ 死键 · Registered but unread.
+
+    **判据只有一处实现**：``validate`` 的 ``DEAD_CONFIG`` 档、``profile get`` 的
+    ``dead`` 字段、``profile get --all`` 的「死键」段都调本函数 —— 一处判据、多处上屏，
+    结论不可能互相打脸（两个屏幕各说一个结论比没有结论更坏）。
+
+    三条**不判死**的例外（宁可漏，不可谎）：
+
+    - 有精确读取点 ⇒ 活着。哪怕 schema 声明 ``reload="never"`` 也不判死：声明是
+      **意图**、读取点是**事实**，两者打架时按事实报 —— 死键判据不替作者改声明。
+    - 块被变量键整体读取（``tools.file_read`` 这类）⇒ 静态扫描无法证明没人读。
+    - 豁免命名空间（``profile.*`` / ``providers.*`` / ``deployment.<platform>.*`` …）
+      按动态键查找，扫描**看不见**消费者 ⇒ 判死就是错告。
+    """
+    if scan.refs_for(path):
+        return False
+    if scan.is_dynamic(path):
+        return False
+    return not is_exempt(path)
 
 
 # ── 表达式解析小工具 · Small expression resolvers ─────────────

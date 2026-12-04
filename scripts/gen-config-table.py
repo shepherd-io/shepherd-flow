@@ -27,12 +27,11 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from shepherd.config_consumers import scan_consumers
+from shepherd.config_consumers import is_dead, scan_consumers
 from shepherd.config_schema import CONFIG_SCHEMA
 from shepherd.profile_cli.facts import (
     default_value,
     format_value,
-    is_dead,
     schema_version,
 )
 
@@ -77,7 +76,7 @@ def _reload_cell(spec) -> str:
 def render() -> str:
     scan = scan_consumers(REPO / "src" / "shepherd")
     keys = sorted(CONFIG_SCHEMA)
-    dead = [key for key in keys if is_dead(key, tuple(scan.refs_for(key)), scan)]
+    dead = [key for key in keys if is_dead(key, scan)]
     alive = [key for key in keys if key not in dead]
 
     lines: list[str] = []

@@ -76,6 +76,11 @@ UNKNOWN_KEY_CODE = "UNKNOWN_KEY"
 #: 普通未知键是「删掉或补登记」，近似键是「改个名字就对了」，所以文案必须给出建议键名。
 TYPO_KEY_CODE = "SUSPECTED_TYPO_KEY"
 
+#: 死键 · Dead config key —— **schema 认、代码没读**（``docs/design/configuration.md``
+#: §2.1 的第二档）。判据与 ``profile get`` 的 ``dead`` 字段共用
+#: :func:`shepherd.config_consumers.is_dead`：一处判据、两处上屏。
+DEAD_CONFIG_CODE = "DEAD_CONFIG"
+
 #: 近似键判据 · Near-miss thresholds。
 #: 先按**同父兄弟**比（``model.context_lenght`` ↔ ``model.context_length``），
 #: 0.80 就够 —— 同一层里互相像才说明是手滑；再退到**同深度**全表比，阈值抬到
@@ -130,6 +135,9 @@ def validate_config(
 
     # 未知键（schema 不认识 / 疑似拼写错误）· Unknown keys.
     errors.extend(_check_unknown_keys(config, declared_keys))
+
+    # 死键（schema 有、代码没读）· Dead config keys.
+    errors.extend(_check_dead_config(declared_keys))
 
     # 模型窗口 / 压缩语义（D8·D9 + 别名降级）· Window & compression semantics.
     errors.extend(_check_window_and_compression(config, declared_keys))
@@ -542,6 +550,65 @@ def _check_unknown_keys(
             code=TYPO_KEY_CODE if suggestion else UNKNOWN_KEY_CODE,
             message=_unknown_key_message(path, refs, dynamic, suggestion),
             severity=TYPO_SEVERITY if suggestion else "warning",
+        ))
+    return errors
+
+
+def _check_dead_config(
+    declared_keys: Iterable[str] | None = None,
+) -> list[ValidationError]:
+    """死键：schema 认这个键，本仓代码里却**没有读取点** · Dead config keys.
+
+    为什么必须有这一档：`UNKNOWN_KEY` 管的是「配置里有、schema 没有」，
+    `DEAD_CONFIG` 管**反方向** ——「schema 有、代码没读」。少了它，一份
+    ``capabilities.toolsets: [file, terminal]`` 的配置会一路绿灯，而运行时不看这个
+    键（工具面由 ``capabilities.allowed_tools`` 决定）：人改了「工具的可用范围」，
+    什么也没变，也没有任何信号 —— 与拼错键同价的失败形态。
+
+    判据（**只有一处实现**）：:func:`shepherd.config_consumers.is_dead` ——
+    ``profile get`` 的 ``dead`` 字段与 ``profile get --all`` 的「死键」段调的是同一个
+    函数。这里**不**另立一份清单：schema 里手写 ``dead: true`` 就是第二份真源，
+    而它必然先于代码腐坏（ADR 已否决这一形态）。也**不**用 ``reload="never"`` 当判据：
+    那是作者声明，读取点才是事实；两者打架时照事实报。
+
+    只看 ``declared_keys``（配置文件里**真的写了**的键）：
+    ``DEFAULT_CONFIG`` 里那批死键没有消费者，合并视图里**人人都有** —— 照合并视图报，
+    每一份 Profile 的 ``validate`` 都会多出十来条与它无关的警告，红灯一多就没人看了
+    （与「registry 卫生不计入退出码」同一条理由）。真正值得喊的是「**你**写了这个键，
+    它不生效」。``declared_keys is None`` ⇒ 分不清「人写了」与「L0 默认」⇒ 不判
+    （宁可漏，不可谎）。
+
+    级别：``warning``。存量配置里可能有历史遗留的死键，一上来 error 会让
+    ``profile validate`` 与 ``set`` 的写前校验对存量配置一片红；``--strict`` 会让
+    warning 按失败计，需要收紧时走那条路。
+    """
+    if declared_keys is None:
+        return []
+    declared = {str(path) for path in declared_keys if path}
+    if not declared:
+        return []
+
+    scan = _consumer_scan()
+    if scan is None:  # 扫描器跑不起来 ⇒ 不判（未知键那档照报，只是没有消费者信息）
+        return []
+
+    from .config_consumers import is_dead
+
+    errors: list[ValidationError] = []
+    for path in sorted(declared):
+        if path not in CONFIG_SCHEMA:
+            continue  # 未知键归 UNKNOWN_KEY 那档，两档不重叠
+        if not is_dead(path, scan):
+            continue
+        errors.append(ValidationError(
+            path=path,
+            code=DEAD_CONFIG_CODE,
+            message=(
+                "schema 认这个键，但本仓代码里没有任何读取点 —— 写了不生效，"
+                "改了也白改：要么删掉它（别让人以为调了参），要么接线后再写；"
+                f"复核用 `shepherd profile get <profile> {path}`（--json 里有 refs）"
+            ),
+            severity="warning",
         ))
     return errors
 
