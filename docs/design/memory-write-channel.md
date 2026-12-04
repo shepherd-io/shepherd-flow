@@ -112,6 +112,8 @@
 
 该段的过滤键是 `agent_profile`（当前运行的实例），**不按对话用户区分** —— 这是「自有」的语义选择：Agent 的经验不随对话对象变化。
 
+短期段与衰减段遵循同一条键：三层记忆里的「经验」都属于写它的实例，只有 `is_shared=1` 的长期记忆才是跨实例的。漏传 `agent_profile` 时后端会静默退到 `(user_id = ? OR scope = 'agent')` 分支 —— `scope='agent'` 那一半没有实例限定，别人的短期 / 衰减记忆就会混进当前实例的注入块。因此 `build_injection` 里每一处 tier 检索都必须带该键，`tests/test_memory_injector_isolation.py` 直接盯调用点（AST），而不只是断言函数存在。
+
 ### 5.1 上限与截断信号
 
 - 上限默认 **8** 条（本机制引入前为 3），按 `confidence DESC, evidence_count DESC, updated_at DESC` 取

@@ -48,16 +48,19 @@ class MemoryInjector:
         total_count = 0
 
         # ── 1. 短期记忆 top-3 ──
+        # agent_profile 必传：不传会落到后端的 `elif user_id:` 分支，SQL 里
+        # scope='agent' 没有实例限定 ⇒ 别人的短期记忆混进本实例的注入块。
         short = await self.backend.retrieve_by_tier(
-            user_id, "short_term", limit=3,
+            user_id, "short_term", agent_profile=agent_profile, limit=3,
         )
         if short:
             parts.append(self._format_tier_block("📝 短期记忆 · Short-term", short, with_ts=True))
             total_count += len(short)
 
         # ── 2. 衰减记忆 top-3 ──
+        # 同短期段：衰减记忆也是「自有经验」，必须按 agent_profile 收窄。
         decay = await self.backend.retrieve_by_tier(
-            user_id, "decay", limit=3,
+            user_id, "decay", agent_profile=agent_profile, limit=3,
         )
         if decay:
             parts.append(self._format_tier_block("⏳ 衰减记忆 · Decay", decay, with_ts=False))
