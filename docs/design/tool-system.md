@@ -653,6 +653,23 @@ python scripts/verify-summary-turn-p25.py
 - **同名冲突不许猜**：同一个工具同时出现在两张表 ⇒ `validate` 报
   `TOOL_VISIBILITY_CONFLICT`（error）；装配期按**禁用**处理（宁可少给）。
 
+### 可见面快照对拍（实例侧门禁）
+
+改可见性判定这种「判定面」的改动，光跑单测不够 —— 单测证明规则对，不证明**七份
+真实 Profile 的结果没变**。所以配一个对拍脚本：
+
+```
+python scripts/tool_visibility_snapshot.py --write    # 改之前记录基线
+python scripts/tool_visibility_snapshot.py --check    # 改之后逐条比对
+```
+
+判据：**新增可见工具 = 硬失败**；减少必须 `--allow-loss profile:tool` 逐个认过；
+快照缺失退出码 2（没有基线不算通过）。
+
+快照**不进仓库**，落在 `$SHEPHERD_HOME/data/tool-visibility-snapshot.json`：里面是
+实例 Profile 的名字，开源仓库不该出现内部实例名（`tests/test_tool_visibility.py`
+里那条对拍用例也因此是 opt-in 的）。
+
 #### 为什么从白名单改成黑名单（2026-12-05）
 
 `capabilities.allowed_tools` 是**排除式快照**：写下的那天起就不再收录新工具。实测一份
