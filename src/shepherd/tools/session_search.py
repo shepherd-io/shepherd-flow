@@ -1,0 +1,543 @@
+"""session_search — 跨 profile 只读会话检索 · Read-only cross-profile session search.
+
+设计 · Design: docs/design/session-and-memory.md §2.6
+
+「定时巡检型」成员要周期性回看自己（或指定范围）的历史会话做归纳，此前没有读通道
+（``session_search`` 在 ``src/`` 下零命中）。本工具补的就是这一条。
+
+## 形状：关键词检索，不是 SQL 通道
+
+与 ``db_query`` 的分工（``docs/design/tool-system.md`` §2.2 的工具纪律）：
+
+- ``db_query`` —— 白名单库 + 任意只读 SQL（通用勘探）
+- ``session_search`` —— **只查会话**：参数只有关键词 / 范围 / 时间 / 角色，
+  **不接受 SQL 文本**，也不接受库路径（库路径走 ``paths.get_runtime_db_path()``
+  这一条统一出口）。查询语句由本模块**自己拼**，全部走占位符绑定。
+
+⇒ 「写操作 / 多语句」在这里不是「被关键字拦截」，而是**根本没有落点**；
+  仍复用 ``db_query.validate_sql`` 的判定思路对**输入文本**做一次闸门
+  （首词是 SQL 语句词、或出现未闭合引号外的 ``;`` ⇒ 拒绝），避免这条工具
+  被当成 SQL 面来用。
+
+## 可见范围：默认最小
+
+``profile`` 缺省 = **调用者自己**。要查别人，那个 profile 必须出现在**调用者**
+Profile 配置的 ``capabilities.session_search_allow`` 名单里（缺省 ``[]`` ⇒ 只能查
+自己）。名单由装配处读入并闭包持有（``core/loop.py::_register_session_search``），
+**不是**工具参数 —— 模型改不了自己的可见范围。
+
+🔴 强制 ``sessions.profile_id`` 过滤走 ``JOIN sessions``（不是只按
+   ``messages.content LIKE`` 扫全表）：漏掉这一层就是跨 profile 泄露。
+
+## 输出裁剪
+
+单次 ≤ 50 条，``content`` 每条 ≤ 500 字符（超出打「已截断」），总输出 ≤ 8000 字符。
+裁剪一律**明说**，不静默。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import sqlite3
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
+
+# ── 裁剪常量 · Clip constants ────────────────────────────────────────────
+
+#: 单次返回条数上限 · Hard row cap per call.
+MAX_RESULTS = 50
+#: ``limit`` 缺省值 · Default row limit.
+DEFAULT_RESULTS = 20
+#: 单条 ``content`` 字符上限 · Per-message content cap.
+CONTENT_LIMIT = 500
+#: 单次输出总字符上限 · Total output cap.
+MAX_OUTPUT_CHARS = 8000
+#: 查询超时（秒）· Query timeout in seconds.
+QUERY_TIMEOUT_SECONDS = 5.0
+
+#: 合法角色取值 · Allowed ``role`` values (messages.role).
+ROLE_VALUES: tuple[str, ...] = ("user", "assistant", "tool", "system")
+
+#: SQL 语句首词（输入文本以这些词开头 ⇒ 当成 SQL 通道来用，拒绝）
+#: Statement words — text starting with one of these is treated as SQL and refused.
+_STATEMENT_WORDS: tuple[str, ...] = (
+    "SELECT", "WITH", "UPDATE", "DELETE", "INSERT", "REPLACE", "DROP", "ALTER",
+    "CREATE", "PRAGMA", "ATTACH", "DETACH", "VACUUM", "REINDEX", "BEGIN",
+    "COMMIT", "ROLLBACK", "TRUNCATE", "GRANT", "REVOKE",
+)
+
+#: profile 名形状（点分名 / 连字符名；**不支持通配符**）· Profile name shape.
+_PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+#: 时间参数形状：``YYYY-MM-DD`` 或 ``YYYY-MM-DD HH:MM[:SS]``（``T`` 分隔也认）
+_DATE_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}(?::\d{2})?))?\Z"
+)
+
+#: 常驻线程池（超时不泄漏线程）· Resident pool (timeout doesn't leak threads).
+_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="session_search")
+
+
+# ── 输入闸门 · Input gates ───────────────────────────────────────────────
+
+
+def _strip_string_literals(sql: str) -> str:
+    """剥掉 SQL 字符串字面量，避免分号/关键字误判 · Strip string literals.
+
+    与 ``tools/db_query.py`` 的同名 helper 同一思路（只抄判据，不抄任意 SQL 面）。
+    """
+    return re.sub(r"'([^']|'')*'|\"([^\"]|\"\")*\"", "", sql)
+
+
+def reject_sql_text(text: str) -> str | None:
+    """输入文本是否像 SQL（像 ⇒ 返回拒绝文案）· Refuse SQL-looking input.
+
+    Returns:
+        拒绝文案；合法（当关键词用）返回 ``None``。
+
+    判据（对应设计文档 §3「不开放任意 SQL」）：
+
+    1. 未闭合引号外的 ``;`` ⇒ 多语句，拒绝
+    2. 首词是 SQL 语句词（``SELECT`` / ``UPDATE`` / ``DELETE`` …）⇒ 拒绝
+    3. 关键字出现在**句中**不算（「怎么 delete 旧备份」是正常检索词）
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    without_strings = _strip_string_literals(stripped)
+    if ";" in without_strings:
+        return (
+            "❌ 本工具只做关键词检索，不接受多语句 · "
+            "This tool takes search terms, not SQL — multiple statements refused"
+        )
+    first = re.match(r"[A-Za-z]+", stripped)
+    if first and first.group(0).upper() in _STATEMENT_WORDS:
+        return (
+            f"❌ 本工具不接受 SQL 文本（首词 {first.group(0).upper()}）· "
+            "no SQL here: pass search terms only (read-only, single query built by "
+            "the tool itself)"
+        )
+    return None
+
+
+def _like_escape(text: str) -> str:
+    """转义 LIKE 通配符 · Escape ``%`` / ``_`` / ``\\`` for LIKE … ESCAPE '\\'."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _time_bound(value: str, *, end_of_day: bool) -> str | None:
+    """归一化时间参数 · Normalise a time bound to ``YYYY-MM-DD HH:MM:SS``."""
+    match = _DATE_RE.match(value.strip())
+    if not match:
+        return None
+    day, clock = match.group(1), match.group(2)
+    if clock is None:
+        return f"{day} {'23:59:59' if end_of_day else '00:00:00'}"
+    if len(clock) == 5:  # HH:MM
+        clock = f"{clock}:{'59' if end_of_day else '00'}"
+    hour, minute, second = (int(part) for part in clock.split(":"))
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+    return f"{day} {clock}"
+
+
+# ── 查询 · Query ────────────────────────────────────────────────────────
+
+
+def build_query(
+    *,
+    target: str,
+    query: str,
+    role: str,
+    since: str | None,
+    until: str | None,
+    limit: int,
+) -> tuple[str, list[Any]]:
+    """拼一条**只读**查询（占位符绑定 + 强制 JOIN 限定 profile）· Build the query.
+
+    🔴 ``s.profile_id = ?`` 是**第一条** WHERE 子句，且永远在：可见范围是结构性的，
+       不是「调用方记得传」的。多取一条用于判定「是不是还有更多」。
+    """
+    sql = [
+        "SELECT s.profile_id AS profile_id,",
+        "       s.id AS session_id,",
+        "       s.title AS session_title,",
+        "       m.id AS message_id,",
+        "       m.role AS role,",
+        "       m.tool_name AS tool_name,",
+        "       m.created_at AS created_at,",
+        "       m.content AS content",
+        "  FROM messages AS m",
+        "  JOIN sessions AS s ON s.id = m.session_id",
+        " WHERE s.profile_id = ?",
+    ]
+    params: list[Any] = [target]
+    if query:
+        sql.append("   AND m.content LIKE ? ESCAPE '\\'")
+        params.append(f"%{_like_escape(query)}%")
+    if role:
+        sql.append("   AND m.role = ?")
+        params.append(role)
+    if since:
+        sql.append("   AND m.created_at >= ?")
+        params.append(since)
+    if until:
+        sql.append("   AND m.created_at <= ?")
+        params.append(until)
+    sql.append(" ORDER BY m.created_at DESC, m.id DESC")
+    sql.append(" LIMIT ?")
+    params.append(limit + 1)  # +1 ⇒ 能判断「还有更多」
+    return "\n".join(sql), params
+
+
+def _query_sync(db_path: str, sql: str, params: Sequence[Any], limit: int) -> tuple[list[dict], bool]:
+    """同步执行（在线程池里跑；连接是 ``mode=ro`` 只读）· Run synchronously, read-only.
+
+    🔴 连接用 ``file:…?mode=ro``：即使查询拼错，这个连接**写不了**任何东西 ——
+       只读是连接级事实，不是「本模块承诺不写」。
+    """
+    uri = f"file:{Path(db_path).as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=2)
+    try:
+        conn.row_factory = sqlite3.Row
+        fetched = conn.execute(sql, list(params)).fetchmany(limit + 1)
+        truncated = len(fetched) > limit
+        rows = [dict(row) for row in fetched[:limit]]
+        return rows, truncated
+    finally:
+        conn.close()
+
+
+async def _run_query(
+    db_path: str, sql: str, params: Sequence[Any], limit: int
+) -> tuple[list[dict], bool]:
+    """带超时执行 · Execute with a timeout."""
+    loop = asyncio.get_running_loop()
+    future = loop.run_in_executor(_EXECUTOR, _query_sync, db_path, sql, list(params), limit)
+    try:
+        return await asyncio.wait_for(future, timeout=QUERY_TIMEOUT_SECONDS)
+    except TimeoutError:
+        raise TimeoutError(
+            f"查询超时（>{int(QUERY_TIMEOUT_SECONDS)}s）· Query timed out"
+        ) from None
+
+
+# ── 输出 · Formatting ───────────────────────────────────────────────────
+
+
+def _one_line(value: Any) -> str:
+    """压成一行（会话内容里的换行会毁掉列表排版）· Collapse whitespace."""
+    return " ".join(str(value or "").split())
+
+
+def _format_row(index: int, row: dict) -> tuple[str, bool]:
+    """格式化一条命中 · Format one hit. Returns (text, content_truncated)."""
+    head = (
+        f"[{index}] profile={row['profile_id']} · session={row['session_id']}"
+        f" · msg={row['message_id']} · {row['created_at']}"
+        f" · role={row['role']}"
+        f" · tool={row['tool_name'] or '-'}"
+    )
+    content = _one_line(row["content"])
+    clipped = len(content) > CONTENT_LIMIT
+    if clipped:
+        content = content[:CONTENT_LIMIT] + " …（已截断 · truncated）"
+    return f"{head}\n    {content}", clipped
+
+
+def format_results(
+    *,
+    caller: str,
+    target: str,
+    rows: list[dict],
+    more: bool,
+    content_truncated: int,
+    output_truncated: bool,
+    prefix: str = "",
+) -> str:
+    """组装最终输出（逐条累加，超 8000 字符即停）· Compose the output.
+
+    Args:
+        prefix: 前置提示行（计入总预算 —— 否则「总输出 ≤ 8000」会在函数外被撑破）。
+
+    Raises:
+        nothing —— 裁剪一律在返回值里明说。
+    """
+    head = (
+        f"[session_search] caller={caller} · scope={target}"
+        f" · hits={len(rows)}（时间倒序）"
+    )
+    if caller != target:
+        head += " · 跨 profile 只读（授权自 capabilities.session_search_allow）"
+    lead = ([prefix] if prefix else []) + [head]
+    lines: list[str] = list(lead)
+    used = sum(len(line) + 1 for line in lead)
+    shown = 0
+    cut = output_truncated
+    for i, row in enumerate(rows, start=1):
+        block, _ = _format_row(i, row)
+        if used + len(block) + 1 > MAX_OUTPUT_CHARS:
+            cut = True
+            break
+        lines.append(block)
+        used += len(block) + 1
+        shown += 1
+
+    base_notes: list[str] = []
+    if more:
+        base_notes.append(
+            "…（还有更多命中，已截断到本次 limit 条 · more rows exist, "
+            "raise limit / narrow the query）"
+        )
+    if content_truncated:
+        base_notes.append(
+            f"（{content_truncated} 条 content 超过 {CONTENT_LIMIT} 字符，已截断 · "
+            "content truncated）"
+        )
+    if not shown:
+        base_notes.append("（无匹配 · no matches — 换关键词或放宽时间范围）")
+
+    def compose() -> str:
+        notes = list(base_notes)
+        if cut:
+            notes.append(
+                f"（总输出已达 {MAX_OUTPUT_CHARS} 字符上限，已截断：仅显示前 {shown} 条"
+                " · output truncated）"
+            )
+        return "\n".join(lines + notes)
+
+    text = compose()
+    # 硬上限 ≤ 8000 字符：先丢条目（条目可再生），说明行（「已截断」）必须留下 ——
+    # 静默截断是这里最坏的失败方向。
+    while len(text) > MAX_OUTPUT_CHARS and len(lines) > len(lead):
+        lines.pop()
+        shown -= 1
+        cut = True
+        text = compose()
+    if len(text) > MAX_OUTPUT_CHARS:  # 极端：表头 + 说明本身已超
+        marker = "\n…（输出已截断 · output truncated）"
+        text = text[: MAX_OUTPUT_CHARS - len(marker)] + marker
+    return text
+
+
+# ── handler 工厂 · Handler factory ──────────────────────────────────────
+
+
+def _normalise_allow(allowed: Sequence[str] | None) -> tuple[str, ...]:
+    """名单归一化（去白、去重、保序）· Normalise the allow list."""
+    seen: list[str] = []
+    for item in allowed or ():
+        name = str(item or "").strip()
+        if name and name not in seen:
+            seen.append(name)
+    return tuple(seen)
+
+
+def create_session_search_tool(
+    caller: str,
+    allowed: Sequence[str] | None = (),
+) -> dict[str, Any]:
+    """造一个**绑定调用者**的 session_search 工具 · Build a caller-bound tool.
+
+    Args:
+        caller: 调用者 Profile（装配时注入，**不进** ``input_schema``）——
+            缺省可见范围 = 它自己。
+        allowed: ``capabilities.session_search_allow`` 的解析结果（**不含** caller）。
+            闭包持有 ⇒ 模型改不了自己的可见范围。
+    """
+    owner = str(caller or "").strip()
+    allow = _normalise_allow(allowed)
+
+    async def _handler(
+        query: str = "",
+        profile: str = "",
+        role: str = "",
+        since: str = "",
+        until: str = "",
+        limit: int = DEFAULT_RESULTS,
+    ) -> str:
+        """在可见范围内检索历史会话（只读）。
+
+        Args:
+            query: 关键词（子串匹配 messages.content；可空 = 按时间列出）
+            profile: 要查的 profile 名（缺省 = 自己；他人须在 session_search_allow 里）
+            role: 角色过滤（user/assistant/tool/system，可空）
+            since: 起始时间（YYYY-MM-DD 或 YYYY-MM-DD HH:MM[:SS]，含端点）
+            until: 截止时间（同上；只给日期则含当天整天）
+            limit: 返回条数（1..50，缺省 20）
+        """
+        from ..paths import get_runtime_db_path
+
+        # ── 1. 可见范围 · Visibility（默认最小）─────────────────────────
+        target = str(profile or "").strip() or owner
+        if not _PROFILE_RE.match(target):
+            return (
+                f"[session_search] ❌ 非法 profile 名: {target!r} · "
+                "只接受点分/连字符名（不支持通配符 % 或 *）"
+            )
+        if target != owner and target not in allow:
+            return (
+                f"[session_search] ⛔ 拒绝：profile={target} 不在本 Profile 的 "
+                f"capabilities.session_search_allow 里（当前可查：{owner}"
+                + (f" + {', '.join(allow)}" if allow else "")
+                + "）· refused: not in session_search_allow\n"
+                "    可见范围默认最小（只能查自己）；要查别人，由人在调用者 Profile 的 "
+                "profile.yaml 里把目标 profile 加进 capabilities.session_search_allow。"
+            )
+
+        # ── 2. 输入闸门 · Input gates ──────────────────────────────────
+        query_text = str(query or "")
+        err = reject_sql_text(query_text)
+        if err:
+            return f"[session_search] {err}"
+
+        if role:
+            role = str(role).strip().lower()
+            if role not in ROLE_VALUES:
+                return (
+                    f"[session_search] ❌ 非法 role: {role!r}（可用："
+                    f"{'/'.join(ROLE_VALUES)}）"
+                )
+
+        since_bound = None
+        if str(since or "").strip():
+            since_bound = _time_bound(str(since), end_of_day=False)
+            if since_bound is None:
+                return f"[session_search] ❌ 非法 since: {since!r}（用 YYYY-MM-DD）"
+        until_bound = None
+        if str(until or "").strip():
+            until_bound = _time_bound(str(until), end_of_day=True)
+            if until_bound is None:
+                return f"[session_search] ❌ 非法 until: {until!r}（用 YYYY-MM-DD）"
+
+        try:
+            wanted = int(limit)
+        except (TypeError, ValueError):
+            return f"[session_search] ❌ limit 必须是整数，得到 {limit!r}"
+        clipped_limit = max(1, min(wanted, MAX_RESULTS))
+
+        # ── 3. 库：唯一出口（不接受调用方指定路径）· Single source of path ──
+        db_path = get_runtime_db_path()
+        if not Path(db_path).exists():
+            return (
+                f"[session_search] ❌ 运行库不存在 · runtime db not found: {db_path}"
+            )
+
+        sql, params = build_query(
+            target=target,
+            query=query_text.strip(),
+            role=role,
+            since=since_bound,
+            until=until_bound,
+            limit=clipped_limit,
+        )
+        try:
+            rows, more = await _run_query(db_path, sql, params, clipped_limit)
+        except TimeoutError as exc:
+            return f"[session_search] ❌ {exc}"
+        except sqlite3.Error as exc:
+            return f"[session_search] ❌ SQL 执行失败 · SQL error: {exc}"
+
+        content_truncated = sum(
+            1 for row in rows
+            if len(_one_line(row["content"])) > CONTENT_LIMIT
+        )
+        notes_prefix = ""
+        if wanted > MAX_RESULTS:
+            notes_prefix = (
+                f"[session_search] ⚠️ limit={wanted} 超过上限，已按 {MAX_RESULTS} 条执行"
+            )
+        return format_results(
+            caller=owner,
+            target=target,
+            rows=rows,
+            prefix=notes_prefix,
+            more=more,
+            content_truncated=content_truncated,
+            output_truncated=False,
+        )
+
+    tool = dict(SESSION_SEARCH_TOOL_DEF_TEMPLATE)
+    tool["handler"] = _handler
+    return tool
+
+
+# ── 工具定义 · Tool definition ──────────────────────────────────────────
+
+#: 工具定义模板（``handler`` 由 :func:`create_session_search_tool` 绑定）·
+#: Definition template; the handler is bound per profile.
+SESSION_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
+    "name": "session_search",
+    # ── 动作级策略 · Per-action policy ────────────────────────────────────
+    # 单动作（关键词检索）· 只读 ⇒ 汇总回合也给（汇总要能回看历史）。
+    # 🔴 ``conditional=True``：本工具按 Profile 装配（需要在装配处绑定调用者归属），
+    #    基座注册表里没有它 —— 声明先于注册出现在进程里是**设计**，不是漂移
+    #    （同 ``remember``；防漂移守卫判据 ④）。
+    "policy": declare(
+        tool="session_search",
+        sole={"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+        conditional=True,
+    ),
+    "description": (
+        "检索历史会话（只读）· Read-only session history search.\n\n"
+        "WHEN TO USE:\n"
+        "- 周期性回看自己最近的会话做归纳（定期巡检）\n"
+        "- 需要引用「之前某次对话里说过什么」时先查，而不是猜\n\n"
+        "SCOPE（默认最小）:\n"
+        "- 缺省只能查**你自己**；profile 参数只在调用者的 "
+        "capabilities.session_search_allow 显式授权时才生效，否则本条拒绝\n"
+        "- 不传 profile ⇒ 查自己\n\n"
+        "NOT FOR:\n"
+        "- 任意 SQL 查询 —— 那是 db_query；本工具不接受 SQL 文本\n"
+        "- 找文件 / 找代码 —— 用 search_files\n\n"
+        "OUTPUT:\n"
+        "- 单次 ≤ 50 条，content 每条 ≤ 500 字符，总输出 ≤ 8000 字符；"
+        "被裁剪时会明说（「已截断」）\n"
+        "- 每条带 profile / session_id / 时间 / 角色 / 片段"
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": (
+                    "关键词（对 messages.content 做子串匹配；可空 = 按时间列出）· "
+                    "Keyword; empty lists recent messages"
+                ),
+            },
+            "profile": {
+                "type": "string",
+                "description": (
+                    "要查的 profile 名（缺省 = 自己；他人必须在 "
+                    "capabilities.session_search_allow 里）· Target profile"
+                ),
+            },
+            "role": {
+                "type": "string",
+                "enum": list(ROLE_VALUES),
+                "description": "角色过滤（可省）· Optional role filter",
+            },
+            "since": {
+                "type": "string",
+                "description": "起始时间 YYYY-MM-DD（含端点）· Lower time bound",
+            },
+            "until": {
+                "type": "string",
+                "description": "截止时间 YYYY-MM-DD（含当天）· Upper time bound",
+            },
+            "limit": {
+                "type": "integer",
+                "default": DEFAULT_RESULTS,
+                "description": (
+                    f"返回条数 1..{MAX_RESULTS}（缺省 {DEFAULT_RESULTS}）· Row limit"
+                ),
+            },
+        },
+        "required": [],
+    },
+}

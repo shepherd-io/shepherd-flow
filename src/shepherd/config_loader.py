@@ -149,6 +149,14 @@ DEFAULT_CONFIG: dict = {
         # 灰度口径：先给一个实例开，跑稳再全量（docs/design/memory-write-channel.md §4.2）。
         # 消费方：``core/loop.py::_register_opt_in_tools``（装配注册表时读）。
         "remember": False,
+        # ── 跨 profile 只读会话检索的可见范围 · Cross-profile session search ──
+        # 名单：本 Profile 的 ``session_search`` 工具**额外**可以查哪些 profile。
+        # 缺省 ``[]`` ⇒ 只能查自己（默认最小）；列出的名字才放行，不支持通配符。
+        # 为什么不是「能不能用」的布尔开关：查自己这件事对每个成员都该有
+        # （定时巡检型成员的基本读面），收窄的是**范围**，不是**有无**。
+        # 消费方：``core/loop.py::_register_session_search``（装配注册表时读，
+        # 结果闭包持有 —— 模型改不了自己的可见范围）。
+        "session_search_allow": [],
         "skills_dirs": ["skills/"],
         "preload_skills": [],
     },

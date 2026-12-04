@@ -111,7 +111,7 @@
 | [design/llm-output-budget.md](design/llm-output-budget.md) | `src/shepherd/core/llm.py`、`src/shepherd/core/loop.py`、`src/shepherd/providers/adapters.py`、`src/shepherd/config_loader.py` |
 | [design/coding-flow.md](design/coding-flow.md) | `src/shepherd/skills/coding-flow/`、`coding-philosophy/`、`code-review-flow/`、`src/shepherd/gateway/flow_enforcer.py` |
 | [design/i18n.md](design/i18n.md) | `src/shepherd/locales.py`、`locales/` |
-| [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/` |
+| [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/`、`src/shepherd/tools/session_search.py` |
 | [design/memory-write-channel.md](design/memory-write-channel.md) | `src/shepherd/tools/memory.py`、`src/shepherd/context/injector.py`、`src/shepherd/memory_backend.py`、`src/shepherd/learning/conflict_detector.py` |
 | [design/kanban-collaboration.md](design/kanban-collaboration.md) | `src/shepherd/kanban/` |
 | [design/perception.md](design/perception.md) | `src/shepherd/perception/`、`src/shepherd/memory/` |

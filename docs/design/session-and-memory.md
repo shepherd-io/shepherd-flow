@@ -109,6 +109,41 @@
 
 唯一的例外是**空壳会话**（`profile_id=''` 且 0 条消息、未封存）——它们是「先建会话 → 路由 → 回填」没回填成功的启动残留，从来没有内容写入，删除不损失任何对话记录（见 §2.1.1 与迁移 `027`）。
 
+### 2.6 跨 profile 只读会话检索（session_search）
+
+「定时巡检型」成员需要周期性回看自己（或指定范围）的历史会话做归纳。这条读通道由工具
+`session_search` 提供（`src/shepherd/tools/session_search.py`）。
+
+**形状：关键词检索，不是 SQL 通道。** 参数只有关键词 / 目标 profile / 角色 / 时间范围 / 条数；
+不接受 SQL 文本，也不接受库路径（库路径走 `paths.get_runtime_db_path()` 这一条出口），
+查询语句由工具自己拼并且全部走占位符绑定。与 `db_query` 的分工：后者是「白名单库 + 任意只读 SQL」
+的通用勘探工具，本工具是**只能查会话**的窄面。输入文本像 SQL（首词是语句词、或引号外出现 `;`）
+一律拒绝，判据借用 `src/shepherd/tools/db_query.py::validate_sql` 的只读思路，但不复用它的
+任意 SQL 面。
+
+**可见范围：默认最小。** `profile` 缺省 = **调用者自己**；要查别人，那个 profile 必须出现在
+**调用者** Profile 配置的 `capabilities.session_search_allow` 名单里（缺省 `[]` ⇒ 只能查自己）。
+名单在装配注册表时读入并由 handler 闭包持有，**不在** `input_schema` 里 —— 模型既不能给自己
+扩权，也不能替别人决定谁能看自己。写错形状（不是列表/逗号串）按「只能查自己」处理并在 stderr
+吭声：权限面读错方向时宁可少看，也不能静默变成「能看别人」。
+
+**强制过滤走 JOIN。** 查询的 WHERE 第一条永远是 `s.profile_id = ?`，且经 `JOIN sessions`
+（不是只按 `messages.content LIKE` 扫全表）——漏掉这一层就是跨 profile 泄露。连接用
+`file:…?mode=ro` 打开：只读是**连接级事实**，不是「本工具承诺不写」。
+
+**输出裁剪（一律明说）。** 单次 ≤ 50 条、`content` 每条 ≤ 500 字符（标注「已截断」）、
+总输出 ≤ 8000 字符（标注「仅显示前 N 条」）；超出 limit 时额外提示「还有更多命中」。
+每条命中带 `profile_id / session_id / 消息 id / 时间 / role / 片段`。
+
+**装配点。** `src/shepherd/core/loop.py` 的装配段：`_apply_allowed_tools` 在**白名单早退之前**
+调用 `_register_session_search`（唯一同时拿得到「调用者归属」与「Profile 配置」的地方），
+归属与名单在那里绑定一次。声明标 `conditional=True`（`src/shepherd/tools/session_search.py`）：
+``capabilities.allowed_tools`` 给了名单却未点名本工具时它不装，此时「声明在进程里、基座注册表
+里没有」是设计而非漂移 —— 与 `remember` 同一条纪律。
+
+**为什么不是布尔开关。** 查自己这件事对每个成员都该有（巡检的基本读面），收窄的是**范围**，
+不是**有无**；因此没有 `capabilities.session_search` 这样的开关键，只有一个名单。
+
 ---
 
 ## 三、上下文装配
@@ -312,6 +347,7 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 - `src/shepherd/migration_runner.py` — 迁移账本 + `bootstrap_memory_db()`（memory.db 首启唯一入口，见 §4.9）
 - `src/shepherd/learning/` — 会话复盘、技能自举、冲突与矛盾检测
 - `src/shepherd/migrations/` — 会话血缘与绑定关系的 schema 迁移
+- `src/shepherd/tools/session_search.py` — 跨 profile 只读会话检索（§2.6：默认只能查自己 + 名单）
 
 ---
 
@@ -320,6 +356,9 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 ```bash
 # 会话生命周期、血缘与绑定
 python3 -m pytest tests/test_session_lineage.py -q
+
+# 跨 profile 只读会话检索（越权 / 只读 / 裁剪 / 装配）
+python3 -m pytest tests/test_session_search.py -q
 
 # 上下文装配与不变式
 python3 -m pytest tests/ -k context -q

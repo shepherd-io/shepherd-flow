@@ -288,6 +288,81 @@ def _register_opt_in_tools(
     )
 
 
+# ── 跨 profile 只读会话检索（默认只能查自己）· Read-only session search ────
+# 与上面的灰度授予不同，这个工具**每个 Profile 都有**（缺省可见范围 = 自己），
+# 所以没有布尔开关；但它的「可见范围」必须按 Profile 绑定，故注册点同样只能在
+# 装配处（唯一同时拿得到「调用者归属」与「Profile 配置」的地方）。
+#
+# 🔴 归属与名单都**闭包持有**，不进 ``input_schema``：模型不能给自己扩权，
+#    也不能替别人决定谁能看自己。
+# 🔴 懒 import + ``conditional=True``（见 ``tools/session_search.py`` 的工具定义）：
+#    声明与注册压进同一个动作，避免「声明在进程里、注册表里没有」的每轮漂移告警。
+def _session_search_allow(config: dict[str, Any]) -> list[str]:
+    """解析可见范围名单 · Resolve ``capabilities.session_search_allow``.
+
+    语义（``docs/design/session-and-memory.md`` §2.6）：
+
+    - 键缺省 / ``[]`` ⇒ **只能查自己**（默认最小，不是「不限」）
+    - 形状读不懂 ⇒ 同样退到「只能查自己」并**吭声**：权限面读错方向时，
+      宁可少看，也不能静默变成「能看别人」
+    """
+    if not isinstance(config, dict):
+        return []
+    capabilities = config.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return []
+    raw = capabilities.get("session_search_allow")
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        print(
+            f"[session-search] ⚠️ capabilities.session_search_allow has unsupported "
+            f"shape ({type(raw).__name__}) — 按「只能查自己」处理（fail-closed）",
+            file=sys.stderr, flush=True,
+        )
+        return []
+    return [str(name).strip() for name in raw if str(name).strip()]
+
+
+def _register_session_search(
+    registry: ToolRegistry,
+    config: dict[str, Any],
+    *,
+    profile: str | None = None,
+    allowlist: list[str] | None = None,
+) -> None:
+    """装上按调用者归属的 ``session_search`` · Register the caller-bound tool.
+
+    Args:
+        registry: 正在装配的注册表（原地加装）。
+        config: 合并后的 Profile 配置（读 ``capabilities.session_search_allow``）。
+        profile: 调用者归属 —— 缺省可见范围就是它；空 ⇒ 不装（无法定范围）。
+        allowlist: ``capabilities.allowed_tools`` 的解析结果（``None`` = 不限制）。
+            给了名单而名单里没有 ``session_search`` ⇒ 不装（装了也会被
+            ``restrict_to`` 摘掉，那时声明已落地、注册却没了 —— 自己造一条漂移）。
+    """
+    if allowlist is not None and "session_search" not in allowlist:
+        return
+
+    caller = str(profile or "").strip()
+    if not caller:
+        # 没有归属 ⇒ 可见范围无从判定（宁缺勿错，且吭声）
+        print(
+            "[session-search] ⚠️ 本次装配没有归属 Profile（profile=空）——"
+            " 本进程不装 session_search（可见范围不可定）",
+            file=sys.stderr, flush=True,
+        )
+        return
+
+    from ..tools.session_search import create_session_search_tool
+
+    registry.register(
+        create_session_search_tool(caller, _session_search_allow(config))
+    )
+
+
 def resolve_allowed_tools(config: dict[str, Any]) -> list[str] | None:
     """解析 Profile 的工具白名单 · Resolve ``capabilities.allowed_tools``.
 
@@ -366,6 +441,11 @@ def _apply_allowed_tools(
     # 位置在**白名单早退之前**：授予开关与白名单是两条独立的收窄/放行轴 ——
     # 只用灰度开关、不配白名单的 Profile 也必须拿到这个工具。
     _register_opt_in_tools(registry, config, profile=profile, allowlist=names)
+
+    # ── 按 Profile 绑定归属的只读工具 · Caller-bound read tool ──────────────
+    # 同一条纪律（授予/归属在装配处一次性绑定）：session_search 缺省只能查自己，
+    # 跨 profile 名单从本 Profile 配置读，闭包持有。位置同样在**白名单早退之前**。
+    _register_session_search(registry, config, profile=profile, allowlist=names)
 
     if names is None:
         return registry

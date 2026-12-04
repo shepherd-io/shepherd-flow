@@ -398,6 +398,14 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
             "（灰度授予：装上自有长期记忆写入工具 remember，归属锁 = 本 Profile）"
         ),
     ),
+    "capabilities.session_search_allow": _S(
+        "list", reload="live", writable_by="human",
+        note=(
+            "core/loop.py::_register_session_search 会话构造期读"
+            "（跨 profile 只读会话检索的可见范围：缺省 [] = 只能查自己；"
+            "列出的 profile 名才可被查，不支持通配符）"
+        ),
+    ),
     "capabilities.skills_dirs": _S(
         "list", writable_by="human",
         note="扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取",
