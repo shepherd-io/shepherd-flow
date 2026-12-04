@@ -241,6 +241,32 @@
 
 画像不是简单聚合，而是持续被新证据修正的模型。
 
+### 4.9 库结构首启（memory.db bootstrap）
+
+`memory.db` 的表有两个来源：**版本化迁移**（`src/shepherd/migrations/`，新鲜安装的权威）与
+**幂等自愈 DDL**（`ImprintBackend._init_db()` 只兜 `memories` / `memory_archive`，
+`learning/skill_candidates.py` 只兜 `skill_candidates`）。014 的 `shared_memories` /
+`memory_cursors` **没有自愈 DDL**，只能由迁移建出来 —— 所以容器启动 / 源码直跑 / 灾备
+重建这类「没有人先跑迁移」的路径，以前会运行期 `no such table`。
+
+入口只有**一个**：`migration_runner.bootstrap_memory_db()`，由 `ImprintBackend.__init__`
+在建表之前调用（`scripts/install.sh` 不再另开入口）。它做两件事：
+
+- **账本闸门**：库上 `schema_version` 非空 ⇒ 视为「已首启」，运行期**一条迁移都不跑**，
+  只把账本落后于仓库迁移集的 WARN 打出来（跑到哪条、差几条）。理由见下一条。
+- **首启建库**：没有账本 ⇒ 从 001 顺序跑一遍（001–013 基本 `IF NOT EXISTS`、
+  008/011 的补列有存在性预检、014 自带 `IF NOT EXISTS`）⇒ 新库 / 只有自愈表的老库
+  都补齐到完整形态。
+
+**为什么不给「已有账本」的库补跑迁移**：账本记的是「这个载体已经是什么形态」。生产
+`memory.db` 账本停在 015，而 `sessions` / `cron_jobs` 后来搬去了 sessions.db /
+runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_session_bindings`
+挂在 `sessions` 上）。运行期不猜结构归属；要升级走 doctor / install 的显式路径。
+
+**并发**：两个进程同时首启会都读到「没有账本」⇒ 一起从 001 跑。因此整个首启在
+`<db>.migrate.lock` 的 `flock` 内完成（独立锁文件，不锁 db 本体；锁随 fd 关闭由内核
+释放，不存在死锁）。后到者等前一个跑完，再读到账本 ⇒ 直接跳过。
+
 ---
 
 ## 五、学习闭环
@@ -283,6 +309,7 @@
 - `src/shepherd/memory/curator.py`、`capacity.py` — 周期整理与容量管理
 - `src/shepherd/memory/profile_builder.py` — 用户画像归纳
 - `src/shepherd/memory/shared.py`、`signal_store.py` — 共享记忆与协作信号
+- `src/shepherd/migration_runner.py` — 迁移账本 + `bootstrap_memory_db()`（memory.db 首启唯一入口，见 §4.9）
 - `src/shepherd/learning/` — 会话复盘、技能自举、冲突与矛盾检测
 - `src/shepherd/migrations/` — 会话血缘与绑定关系的 schema 迁移
 

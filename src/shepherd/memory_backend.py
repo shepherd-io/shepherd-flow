@@ -314,12 +314,23 @@ class ImprintBackend(MemoryBackend):
     def __init__(self, db_path: str = "~/.shepherd/data/memory.db"):
         self.db_path: str = os.path.expanduser(db_path)
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        # 运行时首启的唯一迁移入口：014 的 shared_memories / memory_cursors 只有迁移
+        # 建得出来（_init_db 只兜底 memories / memory_archive），且多进程首启要 flock 串行。
+        # 已全绿的库在这里是 0 变更（账本判空 ⇒ 无 pending）。
+        # 函数内 import 沿用本模块惯例：顶层不引 shepherd 包内模块（避免导入环）。
+        from shepherd.migration_runner import bootstrap_memory_db
+
+        bootstrap_memory_db(self.db_path)
         self._init_db()
 
     # ── 连接 ─────────────────────────────────────
 
     def _init_db(self) -> None:
-        """确保 memories 表及索引存在（与 Migration 015 保持同步）。"""
+        """确保 memories 表及索引存在（与 Migration 015 保持同步）。
+
+        迁移（``bootstrap_memory_db``）先跑，本方法只是**兜底**：迁移没覆盖到的老库 /
+        迁移目录缺失时仍能建出这两张表。两处 DDL 出现分叉时以迁移文件为准。
+        """
         with self._connect() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS memories (

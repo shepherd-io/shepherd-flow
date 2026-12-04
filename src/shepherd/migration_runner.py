@@ -34,6 +34,7 @@ Design: docs/design/session-and-memory.md
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import sqlite3
@@ -485,3 +486,96 @@ class MigrationRunner:
         finally:
             if dst_conn is not None:
                 dst_conn.close()
+
+
+# ═══════════════════════════════════════════════
+# 运行时首启入口（唯一）
+# ═══════════════════════════════════════════════
+
+def _applied_versions_if_ledgered(db_path: str) -> set[int] | None:
+    """库上已有迁移账本 ⇒ 返回已应用版本集合；**没有账本表** ⇒ ``None``。
+
+    与 :meth:`MigrationRunner.get_applied_versions` 的区别：本函数**不建**
+    ``schema_version``（判「有没有账本」不能顺手造一个）。
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        has_ledger = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+        ).fetchone()
+        if has_ledger is None:
+            return None
+        return {row[0] for row in conn.execute("SELECT version FROM schema_version")}
+    finally:
+        conn.close()
+
+
+def bootstrap_memory_db(db_path: str, migrations_dir: str | None = None) -> list[Migration]:
+    """对 ``memory.db`` 跑首启迁移 —— **运行时首启的唯一入口**。
+
+    落点：``memory_backend.ImprintBackend.__init__`` 在自愈建表（``_init_db``）之前调用
+    本函数。源码直跑 / 容器启动 / 灾备重建 / 测试临时库都构造 backend ⇒ 都走这一条路，
+    因此 **不需要也不允许** 在 ``scripts/install.sh`` 里再开第二个入口。
+
+    为什么需要它：``ImprintBackend._init_db()`` 只兜底 ``memories`` 与 ``memory_archive``
+    两张表，014 的 ``shared_memories`` / ``memory_cursors`` **全仓没有自愈 DDL** ⇒ 新装
+    实例上 ``memory/shared.py`` / ``memory/cursor.py`` / ``gateway/knock_poller.py``
+    / ``context/builder.py`` 全部运行期 ``no such table``。
+
+    **账本闸门（本函数只做首启，不做升级）**：库上**已有** ``schema_version`` 且非空 ⇒
+    这是「已经首启过」的库，运行期**一条迁移都不跑**（返回 ``[]``），只把「账本落后于
+    仓库迁移集」记一条 WARN。判据来自实测：生产 ``memory.db`` 的账本停在 015，而它的
+    载体后来把 ``sessions`` / ``cron_jobs`` 搬去了 sessions.db / runtime.db ⇒ 补跑
+    016+ 会直接 ``no such table: main.sessions``（016 里 ``story_session_bindings``
+    挂在 sessions 上）。账本在 ⇒ 结构归属已定，运行期不猜、不改。
+    没有账本（新库 / 只有自愈表的库）⇒ 从 001 跑一遍：001 自带 ``CREATE TABLE
+    IF NOT EXISTS sessions``，所以同一次运行里 016 不会缺表；001–013 基本
+    ``IF NOT EXISTS``、008/011 的 ``ADD COLUMN`` 有存在性预检、014 自带
+    ``IF NOT EXISTS`` ⇒ 对「只有 memories 的自愈老库」也是补齐而不是重建。
+
+    为什么必须 ``flock``：两个进程同时首启会**都**读到「没有账本」，然后一起从 001
+    跑 —— 账本写入用 ``INSERT OR REPLACE`` 掩盖重复，但 DDL 竞争仍能让其中一方整轮
+    失败。锁文件是 ``<db>.migrate.lock``（独立文件，不锁 db 本体，避免与 SQLite 自己
+    的文件锁搅在一起）；``flock`` 随 fd 关闭/进程退出由内核释放，不存在死锁，因此这里
+    **阻塞等待**而不是超时放弃 —— 放弃等于回到竞态。
+
+    Returns:
+        本次实际执行的迁移（已有账本 / 已全绿的库 ⇒ ``[]``）。
+    """
+    path = os.path.expanduser(db_path)
+    db_dir = os.path.dirname(path) or "."
+    os.makedirs(db_dir, exist_ok=True)
+
+    lock_path = f"{path}.migrate.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # 另一个进程正在首启/迁移：让它跑完，再读它落下的账本。
+            logger.info(
+                "memory.db 首启迁移等待另一个进程 · waiting for another bootstrap: %s",
+                lock_path,
+            )
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+        runner = MigrationRunner(path, migrations_dir)
+        applied = _applied_versions_if_ledgered(path)
+        if applied:
+            pending = runner.get_pending_migrations()
+            if pending:
+                logger.warning(
+                    "memory.db 已有迁移账本（%d 条，最高 %03d），运行期不改 schema · "
+                    "ledger present, leaving schema alone — %d 条未应用: %s（需要时用 "
+                    "doctor/install 显式补；本条只提示，不动库）",
+                    len(applied),
+                    max(applied),
+                    len(pending),
+                    ", ".join(f"{m.version:03d}" for m in pending),
+                )
+            return []
+        return runner.run_all()
+    finally:
+        os.close(fd)  # 关闭 fd 即释放 flock（锁与 fd 同生命周期）
+
+
