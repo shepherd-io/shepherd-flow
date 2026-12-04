@@ -68,8 +68,10 @@
 symlink / 非 md / 目标为目录 / 空内容 / 超 2 MiB **一律拒绝**，写入走「同目录临时
 文件 + `os.replace`」原子落地。
 
-装配规则（`core/loop.py::_apply_allowed_tools`）：**只有** `capabilities.allowed_tools`
-显式点名 `write_doc` 时，才懒 import 并注册进 registry，再执行 `restrict_to`。
+装配规则（`core/loop.py::_apply_tool_visibility`）：**只有** Profile 显式点名
+（白名单模式写 `capabilities.allowed_tools`，黑名单模式写 `capabilities.enabled_tools`）
+`write_doc` 时，才懒 import 并注册进 registry，再执行 `restrict_to` ——
+「点名才装」这条纪律不变，变的只是点名写在哪张表里（§5.3）。
 
 - 未点名的 Profile（含所有旧 Profile）工具面**逐字不变**（基座仍 27 个，看不见 `write_doc`）
 - 声明用 `tool_policy.declare(..., conditional=True)` 标注；防漂移守卫对「声明存在但
@@ -188,9 +190,12 @@ unchanged tool surface.
 
 ## 五、权限与可见性
 
-- **工具白名单按实例配置**：每个实例（profile）声明自己可用的工具集合，模型只能看到并调用白名单内的工具
+- **可见性三层**：默认由**工具自己的风险档**决定（含任一 `read_only` / `safe_write` /
+  `risky_write` 动作 ⇒ 可见；全部动作 `dangerous` ⇒ 隐藏），Profile 再用
+  `disabled_tools`（减法）/ `enabled_tools`（加法）微调 —— 见 §5.3
 - **能力边界即安全边界**：不给某实例 `terminal`，它就无法执行命令——这是最外层、也是最有效的一道限制
-- **技能不能自行扩权**：技能可以建议使用某工具，但不能绕过白名单
+- **可见 ≠ 可执行**：看得见不等于调得动；`risky_write` / `dangerous` 动作仍走动作级审批（§5.2）
+- **技能不能自行扩权**：技能可以建议使用某工具，但不能绕过可见性名单，更不能绕过审批
 
 ### 5.1 边界必须可见（时间预算 / 输出上限）
 
@@ -616,6 +621,70 @@ python scripts/verify-summary-turn-p25.py
 `story_flow.advance` / `complete` 在汇总回合**放行到 handler**、`progress` 拒绝；
 `skill.create` / `patch` / `archive` 在汇总回合拒绝（`view` / `list` 按现状同样拒绝，
 要放开另说）；三态 `allow` / `deny` / `approval` 都能被正确表达。
+
+### 5.3 可见性 vs 授权（可见 ≠ 可执行）· Visibility vs authorization
+
+两件必须分开回答的事，别混：
+
+- **可见性**（本节）：*模型看不看得见这个工具*。决定 `get_schemas()` 里出不出它 ——
+  看不见就无从诱导，硬调也只拿到 unknown tool guidance。
+- **授权**（§5.2）：*这一条调用批不批*。`risky_write` / `dangerous` 动作仍走动作级
+  审批；可见性放开的只是「能不能提出请求」，不是「能不能落地」。
+
+**三层判据**（装配点唯一：`core/loop.py::_apply_tool_visibility`；判定逻辑是纯函数
+`resolve_tool_visibility` / `visible_tool_names`，可脱开注册表单测）：
+
+1. **默认：由风险档决定**（唯一真源 = 工具自己的 `policy` 声明）
+   - 含**任一** `read_only` / `safe_write` / `risky_write` 动作 ⇒ **默认可见**
+   - **全部动作都是 `dangerous`** ⇒ **默认隐藏**（当前只有 `issue_delete` / `story_delete`；
+     `process` 有 `read_only` 动作所以仍可见，`process.kill` 由动作级审批兜底）
+   - 读不出声明（没有 policy / 形状坏 / 零动作）⇒ 也判隐藏：注册入口已 fail-closed 拒掉
+     这类工具（§5.2），真走到这里说明有人绕过了注册入口 —— 宁可少给，不替它说「没风险」
+2. **减法：`capabilities.disabled_tools`** —— 粗粒度切掉（`restrict_to` 是**真删除**，
+   连可执行体都没有，不是遮罩）
+3. **加法：`capabilities.enabled_tools`** —— 只用于「显式点名才给」：打开默认隐藏的
+   dangerous 工具、点名装上**条件工具**（`write_doc`，见 §3.2.1）
+
+**两条纪律**：
+
+- **fail-closed on 读不懂**：名单形状读不懂（既不是列表也不是逗号串）⇒ 本次装配
+  **一个工具都不给**，并打一行 stderr。收窄状态下的 fail-open 才是真风险 ——
+  一个写错形状的黑名单被当成「没配」，等于这道防线静默消失。
+- **同名冲突不许猜**：同一个工具同时出现在两张表 ⇒ `validate` 报
+  `TOOL_VISIBILITY_CONFLICT`（error）；装配期按**禁用**处理（宁可少给）。
+
+#### 为什么从白名单改成黑名单（2026-12-05）
+
+`capabilities.allowed_tools` 是**排除式快照**：写下的那天起就不再收录新工具。实测一份
+15 条的白名单把后加的 `session_search` 永久挡在外面 —— 不是有人决定不给它，是清单写的
+那天它还不存在。维护方向反了：工具的增删是常态，名单却只能「一次性枚举」。
+
+⇒ 默认可见性交还给**工具自己的声明**（加一个工具只改工具模块，不改 7 份 Profile），
+Profile 只在「有理由」时出手：要拿掉用 `disabled_tools`，要额外给用 `enabled_tools`。
+
+`allowed_tools` **保留旧语义**（写了仍按白名单，未列名 = 不可见、只能收窄不能加装），
+但标 DEPRECATED：`validate` 对「写了本键」出 info 并给换算式 ——
+**被裁掉的名字搬进 `disabled_tools`、默认隐藏但要保留的（含条件工具）搬进
+`enabled_tools`，然后删掉本键**。不得静默改语义。
+
+#### 存量迁移的硬门禁：零变化
+
+改的是**默认语义**，不是「顺便收紧」：迁移前后每份 Profile 的可见工具集必须**逐条相同**
+（集合比对，不是数量比对）。判据在 `tests/test_tool_visibility.py`（opt-in：设
+`SHEPHERD_VISIBILITY_SNAPSHOT=<迁移前快照.json>` 才跑实例对拍），口径是「只少不多」——
+**任何新增可见工具都是硬失败**，减少必须逐个显式认过
+（`SHEPHERD_VISIBILITY_KNOWN_DELTAS`）。
+
+> 这条门禁抓到过一个真问题：某 Profile 的 `disabled_tools` 迁移前是**死键**，里面却写着
+> 两个**真工具名**（`patch` / `process`）。接上消费者后它们会真的把工具切掉 ——
+> 对拍显示 28 → 26。那不是等价迁移，是顺手改权限面 ⇒ 先把那两行移出，是否真要禁另开卡。
+
+#### 注册期硬约束（安全的地基）
+
+`ToolRegistry.register()` 校验：工具必须带 `policy` 声明，且每个动作（含二级动作）的
+`risk` ∈ `RISK_VALUES`；缺失 / 非法 ⇒ **拒绝注册并抛错**（fail-closed）。不再默认当作
+只读。理由：**名单可以腐坏，注册入口不能放水** —— 一个忘了写风险的写盘工具，如果被
+默认当成只读，就是「静默扩权」，而且没有人说过它是只读的。
 
 ---
 
