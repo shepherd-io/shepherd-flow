@@ -503,6 +503,39 @@ def test_the_guard_conclusion_does_not_depend_on_this_process_import_history(
     assert report.declared_not_registered == [], report.declared_not_registered
 
 
+def test_the_review_only_memory_tool_is_declared_conditional():
+    """审查场景专属工具 ``memory``：声明必须带 ``conditional=True``。
+
+    为什么：``gateway/run_feishu.py`` import ``review_agent`` ⇒ ``tools/memory.py``
+    的模块级 ``declare()`` 在**每个网关进程**都会登记。而 ``memory`` 只挂在**审查**
+    注册表上（``review_agent`` 直挂），主 Agent 的基座注册表里没有它 —— 那是设计
+    （``docs/design/memory-write-channel.md`` §二），不是漂移。不标条件工具，守卫
+    每次装配基座注册表都报一条「声明存在，但注册表里没有这个工具」（``_warn`` 无
+    去重 ⇒ 同一条噪声反复刷屏，淹掉真问题）。
+
+    判据两侧都钉：① 标记在场；② 跳过只对本工具生效（基座注册表里**确实**没有它，
+    而 ``validate`` 对它一声不吭）；③ 它的动作声明仍然是真的（不是靠标记掩盖一条
+    空声明）。
+    """
+    memory_tool = importlib.import_module("shepherd.tools.memory")
+
+    decl = memory_tool.MEMORY_TOOL_DEF_TEMPLATE["policy"]
+    assert decl.get("conditional") is True, "memory 的声明丢了 conditional 标记"
+
+    # 声明仍在表里，且动作风险可判（标记不能是「声明压根没落地」的遮羞布）
+    assert TP.declaration("memory") is not None
+    assert TP.declared_risk("memory", "add") is not None
+
+    loop = importlib.import_module("shepherd.core.loop")
+    tool_defs = loop.build_registry().tool_defs()
+    assert "memory" not in {t["name"] for t in tool_defs}, (
+        "memory 是审查场景专属工具，不该进主 Agent 基座注册表"
+        "（docs/design/memory-write-channel.md §3.2 归属锁定）"
+    )
+    problems = TP.validate(tool_defs)
+    assert not [p for p in problems if p.startswith("memory:")], problems
+
+
 def test_drift_guard_actually_runs_at_registry_assembly(monkeypatch):
     """守卫**真的接在生产装配路径上**（只在测试里跑 = 没跑）。
 

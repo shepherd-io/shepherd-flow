@@ -29,7 +29,7 @@
 在 `remember` 之前，「写记忆」只有两条路，都不是给主 Agent 用的：
 
 - **闸门**（`src/shepherd/memory/gate.py`）：从会话中提取候选，经规则筛（`src/shepherd/memory/prefilter.py`）与置信度过滤后入库。它写出的记录**默认是短期记忆**（`MemoryRecord.tier` 默认 `short_term`），要靠反复被验证才晋升。⇒ 对「Agent 自己已经下过结论的经验」而言，这条路既不即时，也不确定。
-- **`memory` 工具**（`src/shepherd/tools/memory.py`）：只挂独立审查智能体（见[独立审查智能体](review-agent.md)），`scope` / `agent_profile` / `source` 全部按审查场景写死。⇒ 主 Agent 的注册表里没有它。
+- **`memory` 工具**（`src/shepherd/tools/memory.py`）：只挂独立审查智能体（见[独立审查智能体](review-agent.md)），`scope` / `agent_profile` / `source` 全部按审查场景写死。⇒ 主 Agent 的注册表里没有它。它的策略声明因此标了 `declare(..., conditional=True)`：条件工具的「声明在进程里、基座注册表里没有」是**设计不是漂移**，防漂移守卫不对它报违规（判据 ④ 的例外，`tool_policy.py::validate`）。
 - **`write_signal`**（`src/shepherd/tools/write_signal.py`）：语义是**广播** —— 把一条信号写进共享层，供**其他** Agent 感知，不是「记给自己」。⇒ 用它存私有经验，语义不对，且会把内容推进共享可见范围。
 
 结果：Agent 凭自己判断得出的经验，只有两条出路 —— 混进共享层（污染可见范围），或者哪儿都不去（下一轮就忘）。

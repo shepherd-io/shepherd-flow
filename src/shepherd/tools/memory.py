@@ -120,6 +120,13 @@ MEMORY_TOOL_DEF_TEMPLATE: dict[str, Any] = {
                 "hint": "write-memory",
             },
         },
+        # 🔴 条件工具：本工具只挂**审查**注册表（``gateway/review_agent.py`` 直挂），
+        #    主 Agent 的基座注册表里**没有**它 —— 那是设计，不是漂移
+        #    （docs/design/memory-write-channel.md §二）。而 ``gateway/run_feishu.py``
+        #    会 import ``review_agent`` ⇒ 本模块的 ``declare()`` 在**每个网关进程**都
+        #    执行，故必须标 conditional：否则守卫在装配基座注册表时把它报成
+        #    「声明存在，但注册表里没有这个工具」（无去重，3 天实测 20 次噪声）。
+        conditional=True,
     ),
     "description": (
         "保存持久记忆。主动判断，不要等被要求。\n\n"
