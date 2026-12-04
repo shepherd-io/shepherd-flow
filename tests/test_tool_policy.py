@@ -478,23 +478,34 @@ def test_clean_guard_bites_on_a_planted_ghost():
 def test_the_guard_conclusion_does_not_depend_on_this_process_import_history(
     fake_declarations,
 ):
-    """🔴 口径真的 hermetic：**人为在此进程 import 污染源**，干净口径照旧为真。
+    """🔴 口径真的 hermetic：**人为在此进程造污染**，干净口径照旧为真。
 
     为什么必须钉这条：只把守卫搬进子进程、却不证明「本进程的 import 历史对它
-    没有影响」，就无法排除「碰巧这一场会话顺序好」。本用例**主动**把
-    ``shepherd.tools.remember``（未接线的工具模块）import 进来 —— 先在本进程里
-    造出那条漂移，再断言干净口径**读数不变**（全绿）。
+    没有影响」，就无法排除「碰巧这一场会话顺序好」。本用例**主动**在本进程的
+    声明表里登记一条装配点从不注册的声明 —— 先造出那条漂移，再断言干净口径
+    **读数不变**（全绿）。
+
+    ⚠️ 污染源 2026-12-04 换成了**合成声明**（``fake_declarations``，用完即还原）：
+    历史上这里 import ``shepherd.tools.remember`` 当污染源，理由是「它在 src/ 内
+    零调用点」。``remember`` 接线后（``capabilities.remember`` 授予 ⇒
+    ``core/loop.py::_register_opt_in_tools`` 注册）已不再是「未接线的工具模块」，
+    而它的声明标了 ``conditional=True``（按 Profile 授予，缺席基座注册表是设计）
+    ⇒ 拿它当污染源，这条判据会变成「守卫该报却没报」的假红。判据本身要钉的是
+    **口径 hermetic**，不依赖任何具体模块保持未接线。
 
     判据两侧都要贴：① 本进程确实被污染了（否则用例空转）；② 干净进程的口径里
-    那个模块**根本没进过** ``sys.modules``。
+    那条声明**根本不存在**。
     """
+    ghost = "t-unwired-in-this-process"
     loop = importlib.import_module("shepherd.core.loop")
-    importlib.import_module("shepherd.tools.remember")  # 污染源（生产从不 import）
+    fake_declarations.declare(tool=ghost, sole={
+        "risk": TP.RISK_SAFE_WRITE, "summary_turn": False, "class": TP.CLASS_EXECUTE,
+    })
 
     # ① 本进程：污染已在场 —— 同一张表上的读数确实变了
-    assert "remember" in TP.declarations(), "污染源没进来 ⇒ 这条判据是空转的"
-    assert "remember" not in {t["name"] for t in loop.build_registry().tool_defs()}
-    assert any("remember" in p for p in TP.validate(loop.build_registry().tool_defs()))
+    assert ghost in TP.declarations(), "污染源没进来 ⇒ 这条判据是空转的"
+    assert ghost not in {t["name"] for t in loop.build_registry().tool_defs()}
+    assert any(ghost in p for p in TP.validate(loop.build_registry().tool_defs()))
 
     # ② 干净进程：与上面的 import 历史**无关**，照旧全绿
     report = run_clean_guard(fresh=True)

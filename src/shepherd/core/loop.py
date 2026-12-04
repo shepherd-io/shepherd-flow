@@ -215,6 +215,79 @@ def _register_conditional_tools(registry: ToolRegistry, names: list[str]) -> Non
         registry.register(_write_doc)
 
 
+# ── 按 Profile 授予的工具（灰度通道）· Opt-in tools granted per profile ───────
+# 与上面的「白名单点名」是同一族（配置授予、不是基座能力），区别只在**开关形状**：
+# 白名单是「用这个键就得把全部工具名都列一遍」的收窄面，不适合只开一个工具的灰度。
+# ⇒ 灰度开关是 Profile 配置里的**布尔键**（见 ``DEFAULT_CONFIG['capabilities']``），
+#   缺省 False ⇒ **全局默认值不存在**：没有哪个 Profile 会因为代码落地而凭空多出这个
+#   工具面（上线保险）。给谁开，谁在 ``profile.yaml`` 里写 ``capabilities.remember: true``。
+#
+# 🔴 为什么注册点只能有**一个**（且必须是这里）：这是唯一同时拿得到「调用者归属
+#    （``profile``）」与「Profile 配置（授予开关）」的装配处。归属是 remember 的
+#    落库契约（``agent_profile=<调用者>``，模型不能指定替谁写），在别处注册就得
+#    再传一遍 profile，迟早两处口径分叉。
+#
+# 🔴 懒 import：``remember`` 的 ``declare()`` 是模块级执行 —— 模块级 import 会让
+#    「声明存在」在每个进程成立，而它的注册取决于配置 ⇒ 每轮装配一条漂移告警。
+#    懒 import 把「声明」与「注册」压进同一个动作（对照 ``write_doc`` 的同一纪律）。
+def _remember_granted(config: dict[str, Any]) -> bool:
+    """``capabilities.remember`` 是否授予本 Profile · Is the channel granted?"""
+    if not isinstance(config, dict):
+        return False
+    capabilities = config.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return False
+    return capabilities.get("remember") is True
+
+
+def _register_opt_in_tools(
+    registry: ToolRegistry,
+    config: dict[str, Any],
+    *,
+    profile: str | None = None,
+    allowlist: list[str] | None = None,
+) -> None:
+    """装上本 Profile 被授予的可选工具 · Register opt-in tools for this profile.
+
+    Args:
+        registry: 正在装配的注册表（原地加装）。
+        config: 合并后的 Profile 配置（读 ``capabilities.remember``）。
+        profile: 归属 Profile —— **落库契约的输入**，不能由模型指定。
+        allowlist: ``capabilities.allowed_tools`` 的解析结果（``None`` = 不限制）。
+            给了名单而名单里没有 ``remember`` ⇒ **不装**（装了也会被 ``restrict_to``
+            摘掉，那时声明已落地、注册却没了 —— 自己造一条漂移）。
+
+    未授予（缺省）⇒ 一声不响：这是**正常态**，不是故障（与「未接线必须吭声」不同）。
+    """
+    if not _remember_granted(config):
+        return
+
+    if allowlist is not None and "remember" not in allowlist:
+        return
+
+    owner = str(profile or "").strip()
+    if not owner:
+        # 授予了但装配时没有归属 ⇒ 装了也写不出正确归属（§3.2）⇒ 不装，且吭声。
+        print(
+            "[remember] ⚠️ capabilities.remember 已开启，但本次装配没有归属 Profile"
+            "（profile=空）—— 本进程不装这个工具（归属不可定，宁缺勿错）",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+
+    from ..tools.remember import create_remember_tool, default_backend_getter
+
+    registry.register(create_remember_tool(default_backend_getter(), owner))
+    # 授予生效必须留痕：否则「某 Profile 有没有这条通道」只能靠翻配置猜。
+    print(
+        f"[remember] profile={owner} 自有长期记忆通道已开启"
+        f"（capabilities.remember=true · 归属锁 = {owner}）",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def resolve_allowed_tools(config: dict[str, Any]) -> list[str] | None:
     """解析 Profile 的工具白名单 · Resolve ``capabilities.allowed_tools``.
 
@@ -265,25 +338,35 @@ def _apply_allowed_tools(
     *,
     profile: str | None = None,
 ) -> ToolRegistry:
-    """按 ``capabilities.allowed_tools`` 收窄注册表 · Narrow at assembly time.
+    """按 Profile 配置收窄/授予注册表 · Narrow & grant at assembly time.
 
-    🔴 只收窄、不加装：``ToolRegistry.restrict_to`` 的既有语义是「未列名 = 不可见」，
+    🔴 收窄侧只收窄：``ToolRegistry.restrict_to`` 的既有语义是「未列名 = 不可见」，
        名单里的陌生名字只是不生效 —— 于是「Profile 写个不存在的工具名」最多是
        一句 warning，绝不可能把框架里不存在的工具变出来。
+    🔴 授予侧只加装**框架里真有的**可选工具（``_register_opt_in_tools``：按
+       ``capabilities.remember`` 这类布尔键）—— 不是「Profile 写个名字就变出来」，
+       装配点仍然是代码，配置只能开关。
 
     🔴 收窄必须有声音：生效时打一行 stderr（谁、几个工具、可见集合是哪些；
        名字写错时另一行列出被忽略的名字），否则「工具莫名消失」会成为
        最难查的一类现场（与工具策略同一条纪律）。
 
     Args:
-        registry: 刚构建好的注册表（会被原地收窄并返回）。
-        config: 合并后的 Profile 配置（读 ``capabilities.allowed_tools``）。
-        profile: 归属 Profile（仅用于告警定位，可空）。
+        registry: 刚构建好的注册表（会被原地收窄/加装并返回）。
+        config: 合并后的 Profile 配置（读 ``capabilities.allowed_tools`` /
+            ``capabilities.remember``）。
+        profile: 归属 Profile（告警定位 + 可选工具的所有权绑定，可空）。
 
     Returns:
-        同一个注册表对象；未配置白名单时**原样返回**（行为逐字不变）。
+        同一个注册表对象；未配置白名单时**原样返回**（未授予可选工具时逐字不变）。
     """
     names = resolve_allowed_tools(config)
+
+    # ── 按 Profile 授予的可选工具先上桌 · Opt-in tools first ─────────────────
+    # 位置在**白名单早退之前**：授予开关与白名单是两条独立的收窄/放行轴 ——
+    # 只用灰度开关、不配白名单的 Profile 也必须拿到这个工具。
+    _register_opt_in_tools(registry, config, profile=profile, allowlist=names)
+
     if names is None:
         return registry
 

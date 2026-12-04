@@ -391,6 +391,13 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     "capabilities.allowed_tools": _S(
         "list", writable_by="human", note="core/loop.py::_apply_allowed_tools 会话构造期读",
     ),
+    "capabilities.remember": _S(
+        "bool", reload="live", writable_by="human",
+        note=(
+            "core/loop.py::_register_opt_in_tools 会话构造期读"
+            "（灰度授予：装上自有长期记忆写入工具 remember，归属锁 = 本 Profile）"
+        ),
+    ),
     "capabilities.skills_dirs": _S(
         "list", writable_by="human",
         note="扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取",

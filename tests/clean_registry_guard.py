@@ -9,8 +9,10 @@ import 一遍，所以读数还取决于**收集顺序**。
 
 实证（2026-10-08）：``tests/test_remember_tool.py`` 一被收进同一次收集，
 ``shepherd.tools.remember`` 就把 ``remember`` 写进声明表 ⇒ 同一套守卫报
-「声明存在，但注册表里没有这个工具」三条红。可是**生产进程里根本不存在那张表**：
-``remember`` 在 ``src/`` 内**零调用点**（无任何模块 import 它，装配也不注册它）。
+「声明存在，但注册表里没有这个工具」三条红。可是**生产进程的基座装配里根本
+没有这条声明**：``remember`` 是**按 Profile 授予**的通道（``capabilities.remember``
+⇒ ``core/loop.py::_register_opt_in_tools`` **懒 import** 后才登记声明并注册），
+基座 ``build_registry()`` 既没有它、也没 import 过它。
 ⇒ 那种红是**测试口径**的假红：它掩盖了真漂移，还让守卫的结论随收集顺序漂移。
 
 判据（``docs/design/tool-system.md`` §5.2「防漂移守卫」）：**守卫判据必须与生产同构**

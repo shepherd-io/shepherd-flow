@@ -141,6 +141,14 @@ DEFAULT_CONFIG: dict = {
         # Semantics: absent / empty ⇒ unrestricted (legacy behaviour); non-empty
         # ⇒ allowlist, unlisted names invisible. Narrowing only.
         "allowed_tools": [],
+        # ── 自有长期记忆写入通道（灰度）· Self-authored long-term memory ──
+        # 开 ⇒ 本 Profile 装上 ``remember`` 工具（写 ``scope='agent'`` 的长期记忆，
+        #      归属 = 本 Profile，锁衰减，不进共享层）。
+        # 关（缺省）⇒ 工具面与接线前**逐字相同**：没有哪个实例会因为代码落地而
+        #      凭空多出一个写记忆的入口 —— 这是**上线保险**，不是可选项的堆砌。
+        # 灰度口径：先给一个实例开，跑稳再全量（docs/design/memory-write-channel.md §4.2）。
+        # 消费方：``core/loop.py::_register_opt_in_tools``（装配注册表时读）。
+        "remember": False,
         "skills_dirs": ["skills/"],
         "preload_skills": [],
     },

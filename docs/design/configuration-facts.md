@@ -7,7 +7,7 @@
 ## 摘要
 
 - 扫描文件: 275（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 100（有消费者 88 / 死键 12）
+- 登记键: 101（有消费者 89 / 死键 12）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -19,9 +19,10 @@
 | `business_line.analyzer.agent` | str | muyangren | src/shepherd/learning/business_line_analyzer.py:130 | live | agent | learning/business_line_analyzer.py:130 每次经 load_config_value 读 |
 | `business_line.analyzer.enabled` | bool | true | src/shepherd/learning/business_line_analyzer.py:135 | live | agent | learning/business_line_analyzer.py 每次经 load_feature_flag 读 |
 | `business_line.analyzer.min_samples` | int | 3 | src/shepherd/learning/business_line_analyzer.py:152 | live | agent | learning/business_line_analyzer.py:152 每次经 load_config_value 读 |
-| `capabilities.allowed_tools` | list | [] | src/shepherd/core/loop.py:236 | startup | human | core/loop.py::_apply_allowed_tools 会话构造期读 |
+| `capabilities.allowed_tools` | list | [] | src/shepherd/core/loop.py:309 | startup | human | core/loop.py::_apply_allowed_tools 会话构造期读 |
 | `capabilities.disabled_tools` | list | [] | **—（无消费者）** | never | human | 同上：历史形状声明，无运行时消费者（收窄请用 allowed_tools） |
 | `capabilities.preload_skills` | list | [] | src/shepherd/skills/skill_index.py:69 | live | human | skills/skill_index.py 每次扫描直接读 profile.yaml（现读） |
+| `capabilities.remember` | bool | false | src/shepherd/core/loop.py:240 | live | human | core/loop.py::_register_opt_in_tools 会话构造期读（灰度授予：装上自有长期记忆写入工具 remember，归属锁 = 本 Profile） |
 | `capabilities.skills_dirs` | list | ["skills/"] | **—（无消费者）** | startup | human | 扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取 |
 | `capabilities.toolsets` | list | ["file", "terminal", "web", "messaging"] | **—（无消费者）** | never | human | DEFAULT_CONFIG 注释明示「toolsets / disabled_tools 至今没有消费者」 |
 | `context.compression.enabled` | bool | true | src/shepherd/config_validator.py:707, src/shepherd/context/window.py:400 | startup | agent | context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；false ⇒ 完全不压缩（不是换阈值）；与 threshold/target_ratio/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，运行时保守保持开 |
@@ -100,8 +101,8 @@
 | `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3163 | startup | agent | gateway 启动期读 |
 | `runtime.clarify_timeout` | int | 300 | **—（无消费者）** | never | agent | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |
 | `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:354, src/shepherd/gateway/run_feishu.py:5123, src/shepherd/gateway/run_feishu.py:5842, src/shepherd/gateway/run_feishu.py:6195 | startup | agent | gateway 启动期读 |
-| `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:352 | startup | agent | core/loop.py 每会话读 |
-| `runtime.max_turns` | int | 60 | src/shepherd/config_validator.py:343, src/shepherd/config_validator.py:744, src/shepherd/core/loop.py:330, src/shepherd/core/loop.py:331 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
+| `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:435 | startup | agent | core/loop.py 每会话读 |
+| `runtime.max_turns` | int | 60 | src/shepherd/config_validator.py:343, src/shepherd/config_validator.py:744, src/shepherd/core/loop.py:413, src/shepherd/core/loop.py:414 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
 | `runtime.streaming` | bool | true | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `runtime.temperature` | float\|null | null | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `security.approval_mode` | str | smart | src/shepherd/config_validator.py:735 | startup | human | config_validator 启动/校验期读（off ⇒ 告警） |

@@ -104,6 +104,43 @@
 
 **未接线必须吭声**：后端为 `None` 时 handler 返回明确错误；网关启动时对未接线的工具输出告警。静默的 `None` 是这条通道最容易复发的故障形态 —— 工具存在、调用不报错、记忆没写进去。
 
+### 4.1 注册点：唯一一处，且按 Profile 授予
+
+实现落在 `src/shepherd/core/loop.py::_register_opt_in_tools`，由 `_apply_allowed_tools`
+在**白名单早退之前**调用一次。选这里的理由只有一条：**它是唯一同时拿得到「调用者归属」
+与「Profile 配置」的装配处**。归属（`agent_profile=<调用者>`）是 §3.2 的落库契约，
+换到别处注册就得再把 profile 传一遍 —— 两处传同一个事实，迟早分叉。
+
+三条纪律：
+
+- **注册点只有一个**：主 Agent 的注册表由 `_apply_allowed_tools` 装配；审查侧自己那套
+  （`gateway/review_agent.py`）不经过这里，因此永远不会装上它 —— 这是设计（§二）。
+- **灰度开关是 Profile 布尔键**：`capabilities.remember`（缺省 `false`）。
+  **不设全局默认值** = 没有哪个实例会因为代码落地而凭空多出一个写记忆的入口。
+  授予是「插件式开启」，不是「白名单点名」：后者要求 Profile 把**全部**工具名列一遍
+  （收窄面），不适合只开一个工具的灰度。
+- **声明与注册同批落地**：`remember` 的 `declare()` 是模块级执行，因此装配处**懒 import**
+  它 —— 先判授予、再 import，两件事发生在同一个动作里。它的声明标了
+  `conditional=True`：授予是按 Profile 的，声明先于注册出现在进程级表里是设计，
+  防漂移守卫（`tool_policy.validate` 判据 ④）对条件工具不作违规判定。
+  为什么要这个标记：装配注册表是**每轮消息**一次，第一次 run 里的 import 会让声明留在
+  进程表里，第二次 run 的基座装配没有它 —— 不加标记就是每轮一条漂移告警。
+
+**后端 getter**（`remember.default_backend_getter()`）在装配处创建，库路径走统一出口
+`paths.get_memory_db_path()`（与网关、注入器、刻印闸门同一个真源），按路径
+**进程内复用**后端：装配是每轮一次，每次 `new ImprintBackend` 会把首启迁移 + DDL
+（带 flock）搬到每条消息的路径上。缓存的是**后端资源**，归属仍逐实例闭包持有 ——
+不是「工具持有全局状态」。未接线/建库失败 ⇒ 打一行 stderr 并返回 `None`（handler 会
+把「后端不可用」原样回给模型）。
+
+### 4.2 灰度口径
+
+1. 先给**一个** Profile 开 `capabilities.remember: true`，其余保持缺省（`false`）；
+2. 跑一周，看两件事：写入是否按契约落库（§3.3）、注入块是否按预期出现（§五）；
+3. 稳了再逐个扩，最后才考虑把默认值改成 `true` —— 改默认值属于产品决策，不在接线里做。
+
+关掉的方式就是删键或写 `false`：**下一轮**（会话构造期）即不再装上，无需改代码。
+
 ---
 
 ## 五、注入：自有长期记忆块
@@ -156,13 +193,16 @@
 
 ## 八、代码位置
 
-- `src/shepherd/tools/remember.py` — 工具定义与 handler
+- `src/shepherd/tools/remember.py` — 工具定义、handler、默认后端 getter
 - `src/shepherd/tools/memory.py` — 审查用记忆工具（回调注入范式的参照）
 - `src/shepherd/tools/write_signal.py` — 共享信号工具（迁到同一注入范式）
 - `src/shepherd/context/injector.py` — 自有长期记忆块的注入上限与截断信号
 - `src/shepherd/memory_backend.py` — 记录模型与按 Agent 的容量查询
 - `src/shepherd/learning/conflict_detector.py` — `SOURCE_RANK`
-- `src/shepherd/core/loop.py` — 内置工具注册表
+- `src/shepherd/core/loop.py` — 内置工具注册表 + **唯一的注册点**
+  （`_register_opt_in_tools`，由 `_apply_allowed_tools` 在会话构造期调用）
+- `src/shepherd/config_loader.py` / `config_schema.py` — 授予开关
+  `capabilities.remember`（缺省 `false` · 灰度）
 - `src/shepherd/gateway/run_feishu.py` — 启动时的后端装配与注入
 
 ---
@@ -172,6 +212,9 @@
 ```bash
 # 工具契约：新增 / 幂等替换 / confidence 越界 / 未接线报错
 python3 -m pytest tests/test_remember_tool.py -q
+
+# 接线：不设全局默认值 / 授予即装上 / 归属锁定 / 经注册表落库 / 两个注册表都不漂移
+python3 -m pytest tests/test_remember_wiring.py -q
 
 # 注入上限与截断信号
 python3 -m pytest tests/test_injector_truncation.py -q
@@ -193,3 +236,7 @@ python3 -m pytest tests/ -k memory -q
 - **自有块不分对话用户**：用户级经验仍应走闸门，本通道不承担这一职责
 - **`forget` 只归档不物理删除**：归档条仍可被检索（与「会话只追加不删除」同一取向）
 - **可见性受 profile 工具白名单约束**：白名单收窄会让本通道对该实例不可见 —— 属配置行为，不在本机制内
+- **内核装配路径（cron / 流程执行体）拿不到它**：那些路径走 `core/kernel.py::build_tool_registry`
+  （`build_registry().restrict_to()`），不经过 `_apply_allowed_tools`，因此不会装上 `remember`。
+  灰度期这是**有意的窄面**（先在会话主路径上验）；要覆盖内核路径，得另做一张「按 profile 授予」
+  的装配表 —— 那会是第二个注册点，本片刻意不做（约束：注册点只能有一个）

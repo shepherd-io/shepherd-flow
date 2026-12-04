@@ -19,6 +19,7 @@ handler 闭包持有 —— 模型不能指定「替谁写」。
 
 from __future__ import annotations
 
+import sys
 from datetime import datetime
 from typing import Any, Callable, Optional
 
@@ -147,6 +148,16 @@ REMEMBER_TOOL_DEF_TEMPLATE: dict[str, Any] = {
     # 单动作（本片只有 add）· 写自己的长期记忆 ⇒ 安全写 · 汇总回合不给。
     # S2 注册进 registry 时，防漂移守卫（tool_policy.validate）要求声明与
     # input_schema 的 enum 同增同减 —— 本片先声明 add，S4 加 forget 时同步补。
+    # 🔴 条件工具（``conditional=True``）：本工具**不是**所有 Profile 的基座能力，
+    #    而是按 Profile 授予的通道（``capabilities.remember``）—— 授予开关是**灰度**：
+    #    先给一个实例开，跑稳再全量。⇒「声明先于注册出现在进程里」是设计，不是漂移，
+    #    防漂移守卫（``tool_policy.validate`` 判据 ④）对条件工具不作违规判定。
+    #    为什么必须有这个标记：装配注册表（``_build_registry``）在同一条消息里会被
+    #    走**多次**（每次 run 一遍），第一次 run 里启用时 import 了本模块 ⇒ 声明进了
+    #    进程级表；第二次 run 的基座装配没有它 ⇒ 不加标记就是每轮一条漂移告警。
+    #    同理，审查侧自己的一套注册表（``gateway/review_agent.py``）也不会因此报漂移。
+    #    声明与注册仍**同批落地**（``core/loop.py::_register_opt_in_tools`` 先判授予、
+    #    再 import）—— 标记不是「声明了却不装」的遮羞布，见 tests/test_remember_wiring.py。
     "policy": declare(
         tool="remember",
         actions={
@@ -157,6 +168,7 @@ REMEMBER_TOOL_DEF_TEMPLATE: dict[str, Any] = {
                 "hint": "write-memory",
             },
         },
+        conditional=True,
     ),
     "description": (
         "写一条属于你自己的长期记忆（锁衰减，只你可见）。\n\n"
@@ -216,3 +228,49 @@ def create_remember_tool(
     tool = dict(REMEMBER_TOOL_DEF_TEMPLATE)
     tool["handler"] = _build_handler(backend_getter, agent_profile)
     return tool
+
+
+#: 进程内按库路径复用的后端（装配处注入的 getter 用它）·
+#: Backends reused per DB path inside one process.
+#:
+#: 为什么缓存：装配注册表是**每轮消息**一次（``core/loop.py::_apply_allowed_tools``），
+#: 每次 new 一个 ``ImprintBackend`` 会把首启迁移 + DDL（``bootstrap_memory_db`` 带
+#: flock）搬到每条消息的路径上。键用**解析后的库路径**：测试用
+#: ``SHEPHERD_DB_PATH`` 钉临时库 ⇒ 路径一变自然换实例，不串库。
+#:
+#: 注意这**不是**「工具持有全局状态」：缓存的是后端资源（与网关自己那份同源），
+#: 归属（``agent_profile``）仍然逐实例闭包持有。
+_BACKENDS_BY_PATH: dict[str, MemoryBackend] = {}
+
+
+def default_backend_getter() -> Callable[[], MemoryBackend | None]:
+    """装配处用的后端 getter（回调范式，见设计文档 §四）· Default backend getter.
+
+    库路径走**统一出口** ``paths.get_memory_db_path()``（与网关、上下文注入、
+    刻印闸门同一个真源），不在这里手拼 ``~/.shepherd``。
+
+    失败形态是**吭声**：初始化炸掉 ⇒ 打一行 stderr 并返回 ``None``（handler 会
+    把「后端不可用」原样回给模型），绝不静默变成「看起来写了、其实没写」。
+    """
+
+    def _get() -> MemoryBackend | None:
+        try:
+            from ..paths import get_memory_db_path
+
+            path = get_memory_db_path()
+            backend = _BACKENDS_BY_PATH.get(path)
+            if backend is None:
+                from ..memory_backend import ImprintBackend
+
+                backend = ImprintBackend(db_path=path)
+                _BACKENDS_BY_PATH[path] = backend
+            return backend
+        except Exception as exc:  # noqa: BLE001 - 未接线/建库失败都要吭声且不抛
+            print(
+                f"[remember] ⚠️ 记忆后端不可用（remember 已接线但没有后端）: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+
+    return _get
