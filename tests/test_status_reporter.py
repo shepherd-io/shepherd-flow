@@ -2283,3 +2283,42 @@ class TestToolGroupFlushPolicy:
         r = _group_reporter(_EditableStub())
         r.break_tool_group("chat_context")
         assert "工具组封组" not in capsys.readouterr().out
+
+
+# ═══════════════════════════════════════════════════════
+# 记忆通道两个工具的展示层补齐（remember / session_search）
+# ═══════════════════════════════════════════════════════
+
+class TestMemoryChannelToolLabels:
+    """``remember`` 与 ``session_search`` 的图标 / 中英词 / 渲染行。
+
+    这两个工具是「先落地、后补展示」的一对：缺图标时播报行退化成裸工具名
+    （``remember: add``），用户看到的就是一个没有名字的英文动作。判据与
+    ``TestNewToolIcons`` 同源 —— 图标存在、不与他人撞车、中英词齐、真实渲染行。
+    """
+
+    CASES = {
+        "remember": ("💡", "记住", "remember"),
+        "session_search": ("🔎", "查会话", "session search"),
+    }
+
+    def test_icons_registered_and_not_shared(self):
+        for tool, (icon, _, _) in self.CASES.items():
+            assert TOOL_ICONS.get(tool) == icon, f"{tool}"
+            sharers = sorted(t for t, i in TOOL_ICONS.items() if i == icon and t != tool)
+            assert sharers == [], f"{tool} 的 {icon} 与 {sharers} 撞车"
+
+    def test_labels_zh_and_en(self):
+        zh, en = LocaleManager("zh"), LocaleManager("en")
+        for tool, (_, zh_word, en_word) in self.CASES.items():
+            assert zh.t(f"tool.label.{tool}") == zh_word
+            assert en.t(f"tool.label.{tool}") == en_word
+
+    def test_rendered_lines(self):
+        stream = io.StringIO()
+        r = CLIStatusReporter("zh", enabled=True, stream=stream)
+        r.tool_called("remember", {"action": "add", "predicate": "deploy_target"})
+        r.tool_called("session_search", {"query": "迁移"})
+        out = stream.getvalue()
+        assert "💡 记住: deploy_target" in out
+        assert "🔎 查会话: 迁移" in out

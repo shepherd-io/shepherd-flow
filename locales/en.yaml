@@ -163,6 +163,8 @@ tool:
     cron: "cron"
     write_signal: "write_signal"
     declare_closure: "declare_closure"
+    remember: "remember"
+    session_search: "session search"
   label_plain:                           # icon-free labels (approval tools) · 无图标 label（审批工具用）
     story_delete: "delete"
     story_archive: "archive"
@@ -195,6 +197,8 @@ tool:
     list_flute_agents: "list agents"
     write_signal: "write {signal_type}"
     declare_closure: "declare {closure_type}"
+    remember: "{predicate}"
+    session_search: "{query}"
     cron:                            # multi-action tool · 单工具多动作（按 args[action] 分支）
       list: "list jobs"
       show: "show {job_id}"

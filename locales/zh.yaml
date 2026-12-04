@@ -152,6 +152,8 @@ tool:
     cron: "定时"
     write_signal: "共享信号"
     declare_closure: "声明收尾"
+    remember: "记住"
+    session_search: "查会话"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
     story_delete: "需求"
     story_archive: "归档需求"
@@ -187,6 +189,9 @@ tool:
     list_flute_agents: "查看智能体通讯录"
     write_signal: "写入 {signal_type}"
     declare_closure: "声明 {closure_type}"
+    # 记忆写入 / 会话检索（labels 已表达动作 ⇒ 模板只放对象）
+    remember: "{predicate}"
+    session_search: "{query}"
     cron:                            # 单工具多动作（按 args[action] 分支）· multi-action tool
       list: "查看列表"
       show: "查看 {job_id}"

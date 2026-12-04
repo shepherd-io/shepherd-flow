@@ -210,6 +210,12 @@ TOOL_ICONS: dict[str, str] = {
     "cron": "⏰",
     "list_flute_agents": "🎵",
     "write_signal": "📡",
+    # 记忆写入通道（remember）：💡 = 「点亮一条自己的经验」。
+    # 与 fact_store 的 🧠 区分 —— 同属记忆，但一个是沉淀的事实、一个是 Agent 自己下的结论。
+    "remember": "💡",
+    # 跨实例只读会话检索（session_search）：🔎 与 search_files 的 🔍 区分
+    # —— 一个搜文件内容、一个搜历史会话。
+    "session_search": "🔎",
     # 牧笛收尾**声明**（投递归属）：声明 = 交出去的那条终结答复 ⇒ 终点旗。
     "declare_closure": "🏁",
 }
