@@ -415,7 +415,13 @@ def _production_carriers() -> dict[str, set[str]] | None:
     memory = data_dir / "memory.db"
     if not memory.is_file():
         return None
-    carriers = {"memory": _readonly_tables(memory)}
+    memory_tables = _readonly_tables(memory)
+    # 「有 memory.db」不等于「这是生产库」：profile home 下可能躺着早期试用留下的
+    # 空壳库（只有 skill_candidates + sqlite_sequence）。拿它当基线会让本用例
+    # 凭空红一片，而真正该说的是「这台机器没有可比对的生产库」。
+    if "memories" not in memory_tables:
+        return None
+    carriers = {"memory": memory_tables}
     for name in ("runtime", "flow"):
         path = data_dir / f"{name}.db"
         if path.is_file():
