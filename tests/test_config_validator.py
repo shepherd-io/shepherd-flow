@@ -140,3 +140,66 @@ def test_guard_wrong_type_rejected():
 def test_guard_order_violation_rejected():
     issues = _guard_issues({"block_after_total": 14, "halt_after_total": 10})
     assert any(e.severity == "error" for e in issues)
+
+
+# ── 工具可见性：两张例外表的一致性 ────────────────────────────
+
+def _visibility_issues(**capabilities) -> list:
+    cfg = _cfg()
+    cfg["capabilities"] = capabilities
+    return [
+        e for e in validate_config(cfg)
+        if e.path.startswith("capabilities.") and e.code in {
+            "TOOL_VISIBILITY_CONFLICT", "TOOL_ALIAS_SPLIT", "DEPRECATED_KEY",
+        }
+    ]
+
+
+def test_disabled_and_enabled_conflict_is_an_error():
+    """「同一个工具既是禁又是许」没有合理语义 ⇒ error（不许装配期替人猜方向）。"""
+    issues = _visibility_issues(disabled_tools=["terminal"], enabled_tools=["terminal"])
+
+    errors = [e for e in issues if e.severity == "error"]
+    assert errors, issues
+    assert errors[0].code == "TOOL_VISIBILITY_CONFLICT"
+    assert "terminal" in errors[0].message
+
+
+def test_clean_lists_have_no_findings():
+    assert _visibility_issues(
+        disabled_tools=["terminal"], enabled_tools=["cron"]
+    ) == []
+
+
+def test_alias_split_is_a_warning():
+    """别名拆半（禁了一个名字、留下同一个能力的另一半）⇒ warning。"""
+    issues = _visibility_issues(disabled_tools=["issue_delete"])
+
+    splits = [e for e in issues if e.code == "TOOL_ALIAS_SPLIT"]
+    assert splits and splits[0].severity == "warning"
+    assert "story_delete" in splits[0].message
+
+
+def test_alias_pairs_written_together_have_no_warning():
+    assert _visibility_issues(
+        disabled_tools=["issue_delete", "story_delete"]
+    ) == []
+
+
+def test_allowed_tools_is_reported_as_deprecated_info():
+    """DEPRECATED 不得静默：写了就出 info，并给出换算式（不得静默改语义）。"""
+    cfg = _cfg()
+    cfg["capabilities"] = {"allowed_tools": ["read_file"]}
+    issues = validate_config(cfg, declared_keys=["capabilities.allowed_tools"])
+
+    dep = [e for e in issues if e.code == "DEPRECATED_KEY"]
+    assert dep, [e.code for e in issues]
+    assert dep[0].severity == "info"
+    assert "disabled_tools" in dep[0].message and "enabled_tools" in dep[0].message
+
+
+def test_deprecated_report_needs_the_key_to_be_written():
+    """只看**真的写了**的键：内置默认里的弃用键不该让每份 Profile 都多一条 info。"""
+    cfg = _cfg()
+    cfg["capabilities"] = {"allowed_tools": []}
+    assert [e for e in validate_config(cfg, declared_keys=[]) if e.code == "DEPRECATED_KEY"] == []

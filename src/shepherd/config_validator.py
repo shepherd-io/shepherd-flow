@@ -138,6 +138,9 @@ def validate_config(
 
     # 死键（schema 有、代码没读）· Dead config keys.
     errors.extend(_check_dead_config(declared_keys))
+    # 工具可见性三键：冲突 / 别名拆半 / 弃用键（DEPRECATED）
+    errors.extend(_check_tool_visibility_lists(config))
+    errors.extend(_check_deprecated_keys(declared_keys))
 
     # 模型窗口 / 压缩语义（D8·D9 + 别名降级）· Window & compression semantics.
     errors.extend(_check_window_and_compression(config, declared_keys))
@@ -609,6 +612,122 @@ def _check_dead_config(
                 f"复核用 `shepherd profile get <profile> {path}`（--json 里有 refs）"
             ),
             severity="warning",
+        ))
+    return errors
+
+
+#: 可见性冲突的键路径（报错落在**加法**那一侧：人是在「要打开」时才发现两边都写了）
+TOOL_VISIBILITY_CONFLICT_CODE = "TOOL_VISIBILITY_CONFLICT"
+#: 别名拆半（``issue_delete`` 禁了、``story_delete`` 没禁 ⇒ 同一个能力还留着一半）
+TOOL_ALIAS_SPLIT_CODE = "TOOL_ALIAS_SPLIT"
+
+
+def _as_name_list(raw: object) -> list[str]:
+    """把一个工具名清单读成 ``list[str]``（**只认列表/元组/逗号串**，读不懂 ⇒ 空）.
+
+    形状错误由 ``_check_format`` 那一档负责报（schema 声明是 ``list``）；
+    这里宽松读，是为了让「冲突」这条判据不至于因为形状坏掉而连坐。
+    """
+    if isinstance(raw, str):
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return [str(n).strip() for n in raw if str(n).strip()]
+    return []
+
+
+def _check_tool_visibility_lists(config: dict) -> list[ValidationError]:
+    """工具可见性三键的**一致性** · Consistency of the three visibility keys.
+
+    两条判据：
+
+    ① ``disabled_tools ∩ enabled_tools ≠ ∅`` ⇒ **error**。
+       「同一个工具既是禁又是许」没有合理语义：装配期的任何取舍都是替人做决定
+       （按禁用处理 = 加法静默失效；按放行处理 = 减法静默失效）。⇒ 让人选一个。
+
+    ② 别名拆半 ⇒ **warning**（``TOOL_ALIAS_SPLIT``）。
+       ``issue_delete`` 与 ``story_delete`` 是**同一把刀的两个名字**
+       （``tool_policy.TOOL_ALIASES``）。黑名单只看名字，禁一个不禁另一个，
+       等于「把刀收起来一半」—— 而且现场看起来完全正常。
+
+    ⚠️ 不在这里判「名字是不是真工具」：校验器拿不到注册表（装配期才知道装了什么），
+       那一档由 ``core/loop.py::_apply_tool_visibility`` 现场 warning 出来。
+    """
+    capabilities = config.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return []
+
+    errors: list[ValidationError] = []
+    disabled = _as_name_list(capabilities.get("disabled_tools"))
+    enabled = _as_name_list(capabilities.get("enabled_tools"))
+
+    conflicts = sorted(set(disabled) & set(enabled))
+    if conflicts:
+        errors.append(ValidationError(
+            path="capabilities.enabled_tools",
+            code=TOOL_VISIBILITY_CONFLICT_CODE,
+            message=(
+                f"同一批工具既在 disabled_tools 又在 enabled_tools：{', '.join(conflicts)}。"
+                "「既是禁又是许」没有合理语义（装配期只能猜一个方向），"
+                "请二者择一：不要它就留在 disabled_tools，要它就留进 enabled_tools"
+            ),
+            severity="error",
+        ))
+
+    # 别名拆半：同一个能力的两个名字只处理了一半（黑名单最容易犯的错）
+    if disabled or enabled:
+        from .tools.tool_policy import TOOL_ALIASES
+
+        for names, key in ((disabled, "disabled_tools"), (enabled, "enabled_tools")):
+            chosen = set(names)
+            for alias, base in TOOL_ALIASES.items():
+                if (alias in chosen) != (base in chosen):
+                    half = alias if alias in chosen else base
+                    other = base if alias in chosen else alias
+                    errors.append(ValidationError(
+                        path=f"capabilities.{key}",
+                        code=TOOL_ALIAS_SPLIT_CODE,
+                        message=(
+                            f"{key} 里只处理了别名的一半：{half} 在名单里，{other} 不在。"
+                            f"两者是同一个工具的两个名字（{alias} = {base}），"
+                            f"分开写等于同一个能力还留着一半 —— 要么两个都写，要么都不写"
+                        ),
+                        severity="warning",
+                    ))
+    return errors
+
+
+def _check_deprecated_keys(
+    declared_keys: Iterable[str] | None = None,
+) -> list[ValidationError]:
+    """弃用键 · Deprecated keys —— **写了**才报（info）.
+
+    判据只有一个真源：``CONFIG_SCHEMA[path].deprecated``（人工登记的第二份清单必然漂移，
+    与 DEAD_CONFIG 同一理由）。
+
+    级别 ``info`` 是刻意的：弃用键**仍然读兼容**，报 error 会把存量配置直接判红；
+    但也不能一声不响 —— 那正是 ``capabilities.allowed_tools`` 的病：人以为自己在
+    维护工具面，其实那份清单从写下那天起就不再收录新工具。
+
+    文案里带 ``note``（为什么弃用 / 怎么换算），让人当场能把键改对。
+    """
+    if declared_keys is None:
+        return []
+    errors: list[ValidationError] = []
+    for path in sorted({str(p) for p in declared_keys if p}):
+        spec = CONFIG_SCHEMA.get(path)
+        if spec is None or not getattr(spec, "deprecated", False):
+            continue
+        guidance = f" —— {spec.note}" if spec.note else ""
+        replacement = (
+            f"替换键：{spec.replaced_by}。" if getattr(spec, "replaced_by", None) else ""
+        )
+        errors.append(ValidationError(
+            path=path,
+            code="DEPRECATED_KEY",
+            message=(
+                f"键已弃用（DEPRECATED）：读兼容仍生效，但不要再写新的。{replacement}{guidance}"
+            ),
+            severity="info",
         ))
     return errors
 
