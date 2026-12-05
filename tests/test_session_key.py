@@ -26,7 +26,7 @@ from shepherd.gateway.core import (
     END_REASON_SCOPE_CHANGE,
     SessionManager,
 )
-from shepherd.migration_runner import Migration, MigrationRunner
+from shepherd.migration_runner import MigrationRunner
 
 RUNTIME_MIGRATIONS = (
     Path(__file__).resolve().parent.parent
@@ -463,7 +463,7 @@ class TestMigration030:
         db = tmp_path / "runtime.db"
         _old_runtime_db(db)
         runner = MigrationRunner(str(db), str(RUNTIME_MIGRATIONS))
-        # 真实升级路径：027 → 028 → 029 → 030（030 的索引依赖 027 的 topic_id）
+        # 真实升级路径：027 → 028 → 029 → 030 → 031（030 的索引依赖 027 的 topic_id）
         runner.run_all()
         runner.run_all()  # 幂等：第二次无事可做
 
@@ -477,7 +477,9 @@ class TestMigration030:
         finally:
             conn.close()
 
-        assert applied == [27, 28, 29, 30]
+        # 目录就是唯一真源：新加一条运行时迁移不该让本断言变成变更探测器
+        expected = sorted(int(p.name[:3]) for p in RUNTIME_MIGRATIONS.glob("*.sql"))
+        assert applied == expected
         assert {"session_shared_bindings", "topic_chat_binding"} <= tables
         assert {"sender_id", "sender_name", "sender_type"} <= {
             c[0] for c in _table_info(db, "messages")

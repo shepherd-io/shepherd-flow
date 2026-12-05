@@ -158,6 +158,7 @@
 | [design/gateway.md](design/gateway.md) | `src/shepherd/feishu.py`、`src/shepherd/message_form.py` |
 | [design/gateway.md](design/gateway.md) | `src/shepherd/feishu_credentials.py` |
 | [design/feishu-thread-history.md](design/feishu-thread-history.md) | `src/shepherd/gateway/feishu_thread.py` |
+| [design/topic-sync.md](design/topic-sync.md) | `src/shepherd/gateway/topic_sync.py`、`src/shepherd/migrations-runtime/031_topic_sync_state.sql` |
 | [vertical.md](vertical.md) | `src/shepherd/vertical.py` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/_feishu_bridge.py` |
 | 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/registry.py` |
