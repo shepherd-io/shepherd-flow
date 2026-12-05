@@ -120,7 +120,7 @@ Commit messages follow [Conventional Commits](https://www.conventionalcommits.or
 - `refactor(scope): description` — no behavior change
 - `docs(scope): description` — documentation
 - `chore(scope): description` — housekeeping
-- `perf` / `test` / `style` / `build` / `revert` — also accepted by the `commit-msg` hook
+- `perf` / `test` / `style` / `build` / `revert` — also accepted by the preflight message check
 
 `scope` is a **short identifier for the affected area** (`gateway`, `memory`,
 `security`, `tools`, `flow`, `cli`, `paths`, `docs`) — omit it for repo-wide changes.
@@ -139,11 +139,47 @@ private numbering) never go into a commit message or the public repo:
 
     Closes #42
 
+**Public records only** — commit history is a public record:
+
+- Reference issues with `Refs #N` / `Closes #N` / `Fixes #N`; `feat` commits
+  **must** carry one (a new capability needs a public issue to explain it).
+- Never put internal task / card / story ids, internal agent names, or private
+  numbering in a message. Keep the internal mapping outside the repository.
+- Generated merge / revert commits are exempt; they were not authored here.
+
 **One commit, one scope** — the subject must cover **everything** the commit touches.
 A semantic change that spans modules must be split into its own commit or named in the
 subject; otherwise an audit that reads only the subject will miss it.
 
+Keep a change reviewable: above roughly 800 changed lines (or 500 for complex logic),
+stage the work as a series of smaller PRs rather than one large diff.
+
 Code and CLI stay English; user-facing strings are bilingual via `locales` (see above).
+
+### Preflight
+
+[`scripts/dev-preflight.sh`](scripts/dev-preflight.sh) is the single executable gate for
+humans and coding agents. It wraps the redline scanner and adds the public-record rules
+above, so contributors and CI agree on the same verdict:
+
+    bash scripts/dev-preflight.sh start     # checkout sanity + read order
+    bash scripts/dev-preflight.sh commit    # staged diff (before you commit)
+    bash scripts/dev-preflight.sh push      # unpushed commits: messages + redline
+
+Exit codes: `0` pass, `1` rule violation, `2` usage / environment error / empty scan
+(an empty scan is **not** a pass).
+
+The redline scanner has two layers: a generic layer shipped in this repository, and a
+private layer that stays on your machine (`REDLINE_PRIVATE_PATTERNS`, see
+[`scripts/README.md`](scripts/README.md)). Never commit the private lexicon.
+
+Multi-line messages: write the body to a file and use `git commit -F <file>`. Some agent
+shells garble multi-line `-m` arguments; `dev-preflight.sh check-message --message <file>`
+validates the same file before you commit.
+
+**Agent hooks** — point your runtime's pre-tool hook at the same script and fail closed:
+block `git commit` / `git push` unless `commit` / `push` returns 0. CI runs
+`dev-preflight.sh ci --base origin/<base>` on every pull request as the backstop.
 
 ## Code Duplication Check (jscpd)
 

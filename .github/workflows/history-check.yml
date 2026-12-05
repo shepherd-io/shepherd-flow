@@ -1,0 +1,46 @@
+name: History Check
+
+# Reject PRs whose branch shares no common ancestor with the base branch.
+#
+# A branch created with `git checkout --orphan`, or a checkout whose `.git/`
+# was re-initialized, can still merge cleanly on GitHub: the parent-less root
+# commit is grafted into main and `git blame` for a whole snapshot collapses
+# onto it. Multi-agent workspaces make that mistake easy (fresh worktrees,
+# copied trees, re-cloned directories), so the check is structural rather
+# than content-based.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  common-ancestor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Fetch base branch
+        run: git fetch --no-tags origin "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+
+      - name: Require a common ancestor with the base branch
+        run: |
+          if ! BASE=$(git merge-base "origin/${{ github.base_ref }}" HEAD 2>/dev/null) || [ -z "$BASE" ]; then
+            echo "::error::This PR has no common ancestor with ${{ github.base_ref }}."
+            echo "Rebase your changes onto the base branch instead of re-initializing the repository:"
+            echo "  git fetch origin ${{ github.base_ref }}"
+            echo "  git rebase origin/${{ github.base_ref }}"
+            exit 1
+          fi
+          echo "common ancestor: $BASE"

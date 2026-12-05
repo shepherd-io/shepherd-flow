@@ -371,6 +371,23 @@ bash scripts/prepush-redline-check.sh
 
 ---
 
+## Commit Records & Preflight
+
+Public history is a record for everyone — not a scratchpad for an agent's internal ids:
+
+- Reference a public GitHub issue (`Refs #N` / `Closes #N`); `feat` commits must carry one.
+- Never put internal task / card / story ids or internal agent names in a message, code,
+  or doc — keep that mapping outside the repository.
+- Before committing: `bash scripts/dev-preflight.sh commit` (staged diff).
+- Before pushing: `bash scripts/dev-preflight.sh push` (unpushed messages + redline).
+- Agent runtimes: point the pre-tool hook at the same script and fail closed; CI runs
+  `dev-preflight.sh ci` on every pull request as the backstop.
+
+The full contract and exit codes live in
+[CONTRIBUTING.md → Preflight](CONTRIBUTING.md#preflight).
+
+---
+
 ## Testing
 
 ### Write invariant tests, not change-detector tests

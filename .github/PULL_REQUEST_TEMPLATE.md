@@ -46,6 +46,8 @@ Fixes #
 
 - [ ] I've read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md)
 - [ ] My commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`fix(scope):`, `feat(scope):`, etc.)
+- [ ] No internal task / card / story ids or internal agent names appear in commits, code, or docs
+- [ ] `bash scripts/dev-preflight.sh push` passes locally (or `... commit` before each commit)
 - [ ] My commit subjects cover the **full scope** of each commit (cross-module changes are split out or named in the subject)
 - [ ] My PR contains **only** changes related to this fix/feature (no unrelated commits)
 - [ ] `python -m pytest tests/ -q` passes
