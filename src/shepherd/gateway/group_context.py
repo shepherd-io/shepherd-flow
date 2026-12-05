@@ -217,24 +217,33 @@ def sync_for_lane(
     topic_id: str,
     *,
     chat_id: str = "",
+    thread_id: str = "",
     profile_id: str = "",
     session_manager: Any = None,
     exclude_message_ids: Iterable[str] = (),
     timeout: float = SYNC_TIMEOUT,
     client: Any = None,
+    app_id: str = "",
+    app_secret: str = "",
     db_path: str | None = None,
 ) -> str:
     """消息进 lane 前把话题历史补进会话；返回本轮上下文的缺口提示（``''`` = 无）.
 
     Args:
-        topic_id: 话题 id（``omt_…``；来自 :func:`group_topic.topic_id_from_message`）。
+        topic_id: 会话侧话题键（``om_…`` / ``omt_…``，来自
+            :func:`group_topic.topic_id_from_message`）。状态表按它存。
         chat_id: 群 id（维护成员姓名缓存）。
+        thread_id: 接口侧 thread 句柄（``omt_…``）。飞书根消息的 ``root_id``
+            为空 ⇒ ``topic_id`` 会是 ``om_…``，直接拿它调 thread 容器必失败；
+            调用方必须把载荷里的原生 ``thread_id`` 传进来。
         profile_id: 智能体名（开关的灰度维度）。
         session_manager: ``SessionManager``（只用来**查**已有共享会话与项目域）。
         exclude_message_ids: 本轮 @ 消息（调用方随管线自己落库）⇒ 不重复写，
             游标照常越过它。
         timeout: 墙钟上限（默认 :data:`SYNC_TIMEOUT` = 2 秒）。
         client: 注入点（``async list_thread_messages(...)``）；省略 ⇒ 真客户端。
+        app_id / app_secret: 省略 ``client`` 时的飞书凭据（网关进程里有，
+            不依赖 ``FEISHU_APP_ID`` 环境变量命名）。
         db_path: runtime.db 覆盖（测试用）。
 
     Returns:
@@ -263,7 +272,12 @@ def sync_for_lane(
                 tid,
                 session_id=session_id,
                 chat_id=chat_id,
+                thread_id=thread_id,
                 client=client,
+                app_id=app_id,
+                app_secret=app_secret,
+                profile=profile_id,
+                self_app_id=app_id,
                 db_path=db_path,
                 exclude_message_ids=excluded,
             ),

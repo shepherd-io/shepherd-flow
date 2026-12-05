@@ -293,13 +293,17 @@ class FeishuThreadClient:
 
     ``app_id`` / ``app_secret`` 为空时按框架统一口径解析凭据
     （``feishu_credentials.resolve_feishu_credentials``：env → per-profile JSON →
-    全局 JSON）；``base_url`` 为空时用 ``resolve_feishu_base()``（支持 Lark 国际版）。
+    全局 JSON）；``profile`` 给定时按该 Profile 声明的环境变量名解析（例如
+    ``TUNAN_FEISHU_APP_ID``），**不要**让它回落到通用 ``FEISHU_APP_ID`` ——
+    一台机器跑多个 App 时通用名会串号。``base_url`` 为空时用
+    ``resolve_feishu_base()``（支持 Lark 国际版）。
 
     ``sleep`` 可注入（默认 ``asyncio.sleep``）—— 测试据此**零等待**校验退避次序。
     """
 
     app_id: str = ""
     app_secret: str = ""
+    profile: str = ""
     base_url: str = ""
     timeout: float = DEFAULT_TIMEOUT
     max_retries: int = DEFAULT_MAX_RETRIES
@@ -320,7 +324,7 @@ class FeishuThreadClient:
         if self.app_id and self.app_secret:
             return self.app_id, self.app_secret
         try:
-            return resolve_feishu_credentials()
+            return resolve_feishu_credentials(self.profile or None)
         except CredentialError as exc:
             raise ThreadApiError(f"飞书凭据不可用：{exc}") from exc
 
@@ -442,6 +446,75 @@ class FeishuThreadClient:
         raise last
 
     # -- 公开 API -----------------------------------------------------------
+
+    async def list_chat_members(
+        self, chat_id: str, *, page_size: int = 50, max_pages: int = 3
+    ) -> list[dict[str, str]]:
+        """群成员 ``[{open_id, name}]`` —— 只用来给消息补发言人姓名.
+
+        失败与话题历史同分类（``FeishuThreadError``）；调用方按「缓存刷新失败」
+        处理，不影响主同步。分页最多 ``max_pages`` 页（默认 3 × 50）。
+        """
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return []
+        token = await self._token(cid)
+        url = f"{self.base_url}/im/v1/chats/{cid}/members"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        }
+        out: list[dict[str, str]] = []
+        page_token = ""
+        for _ in range(max(1, int(max_pages))):
+            params: dict[str, Any] = {
+                "member_id_type": "open_id",
+                "page_size": max(1, min(50, int(page_size))),
+            }
+            if page_token:
+                params["page_token"] = page_token
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout)) as client:
+                    resp = await client.get(url, params=params, headers=headers)
+            except httpx.HTTPError as exc:
+                raise ThreadNetworkError(
+                    f"请求群成员失败（chat_id={cid}）：{type(exc).__name__}: {exc}",
+                    msg=str(exc),
+                    thread_id=cid,
+                ) from exc
+            if resp.status_code == 429:
+                raise ThreadRateLimitedError(
+                    f"飞书限流 HTTP 429（chat_id={cid}）{_HINT_RATE_LIMITED}",
+                    code=429,
+                    msg="HTTP 429",
+                    thread_id=cid,
+                )
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise ThreadNetworkError(
+                    f"群成员响应不是 JSON（HTTP {resp.status_code}）",
+                    msg=f"HTTP {resp.status_code}",
+                    thread_id=cid,
+                ) from exc
+            if not isinstance(data, dict):
+                raise ThreadNetworkError("群成员响应结构异常", thread_id=cid)
+            if data.get("code") not in (0, "0"):
+                raise classify_error(
+                    data.get("code"), str(data.get("msg") or ""), thread_id=cid
+                )
+            payload = data.get("data") or {}
+            for item in payload.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                open_id = str(item.get("member_id") or "").strip()
+                name = str(item.get("name") or "").strip()
+                if open_id:
+                    out.append({"open_id": open_id, "name": name})
+            page_token = str(payload.get("page_token") or "")
+            if not payload.get("has_more") or not page_token:
+                break
+        return out
 
     async def list_thread_messages(
         self,

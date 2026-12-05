@@ -501,6 +501,16 @@ def _sender_fields(msg: Any, user: Any = None) -> dict[str, str]:
         sender_id = str(getattr(msg, "user_id", "") or "")
     if not sender_name and user is not None:
         sender_name = str(getattr(user, "display_name", "") or "")
+    if not sender_name and sender_id:
+        # 群消息事件通常不带 name ⇒ 查同步侧沉淀的群成员缓存（只读、失败即空）。
+        chat_id = str(getattr(msg, "chat_id", "") or "")
+        if chat_id:
+            try:
+                from .topic_sync import get_member_name
+
+                sender_name = get_member_name(chat_id, sender_id) or ""
+            except Exception:  # noqa: BLE001 - 姓名是展示层，不阻断入库
+                sender_name = ""
     return {
         "sender_id": sender_id,
         "sender_name": sender_name,

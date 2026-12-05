@@ -298,6 +298,24 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
    （`gateway.chat.group.max_concurrency`，夹在 1..4；8 个网关同时放开并发会打爆内存）；
    共享模式（一个网关服务多 profile）恒为 1（出站身份寄存器是进程级单例）。
    私聊仍走 `_MSG_QUEUE` + 单 worker，**逐字不变**。
+5. **排队可见** — 并发上限之外的条目只躺在 lane 队列里，「发了没反应」与机器人挂掉
+   无法区分。`TopicLanes.submit()` 返回**三态**（判定与入队同一临界区，不加锁、
+   不改调度语义）：`started`（话题空闲且有空位，下一拍就开跑）/ `running`（该话题
+   lane 已在跑或已排上调度，本条排在后面）/ `waiting`（话题空闲但无空位）。
+   编排在 `gateway/queue_ack.py`：
+   - 非 `started` ⇒ `note_queued()` 起 **2.5s** 定时器；等待不足 2.5s 就开跑 ⇒ 定时器
+     取消，**不出表情**（防闪烁）；到点仍未开跑 ⇒ 加飞书 `OneSecond` 表情并记 `reaction_id`。
+   - lane 真正开跑（`_run_group_item` 入口）⇒ `note_started()` 先摘 `OneSecond`，
+     再由既有 `_ack_processing` 加 `Typing`；收尾 `note_finished()` 兜底清理。
+   - `Typing` / `CrossMark` 语义不变。表情接口失败（频控 / 权限 / 网络）**只记 warning**，
+     绝不阻断消息处理；移除失败保留 handle，收尾再试一次，仍失败则放弃。
+   - 🔴 表情调用全在模块自己的**单 worker 线程**里（`asyncio.run` 局部事件循环）⇒
+     lane 线程与 ws 事件循环**从不**等待表情接口。进程重启后内存表丢失、残留表情
+     不清理 —— 可接受：表情只是提示，不是状态机。
+   - 两个竞态已收口：`submit()` 返回到 `note_queued()` 之间 lane 可能已开跑 ⇒
+     `note_started/note_finished` 对无登记项的消息写**有界墓碑**（`OrderedDict`，上限同
+     LRU），`note_queued` 见到墓碑直接放弃；加表情途中被 LRU 淘汰 ⇒ `_do_add` 拿到
+     `reaction_id` 后复核登记项仍是自己，不是则立刻摘掉，不留孤儿表情。
 
 **开关（`profile.yaml`，单一解析器 `gateway/chat_policy.py`，启动解析一次）**：
 
@@ -345,9 +363,17 @@ DM 与升级前的群聊会话照旧命中）；话题绑定**另起一张表** 
   仅 `@所有人` 丢弃 / sticker 丢弃 / 身份未知 fail-closed）、群内工具静默、话题投递
   （开话题 / 回原话题 / 分段同锚点 / 无锚点不变 / 话题不支持时回落）、话题会话隔离
   （两话题两会话 / 同话题复用 / 冷启动命中 / 旧无话题行封存）、多话题并行（并发证据 +
-  上限 + 单条失败不杀 lane）、接线断言（AST 级）。
+  上限 + 单条失败不杀 lane）、三态返回值（started/running/waiting + 排队话题照样跑到）、
+  排队可见性接线（AST 级：非 started 才登记、开跑先 note_started 再进管线、收尾必
+  note_finished）。
+- `pytest tests/test_queue_ack.py -q` —— 排队表情：到点才出现 / 等待不足 2.5s 不出现 /
+  开跑移除 / 收尾兜底 / 接口异常与失败结果一律不外抛 / 移除失败收尾重试 / LRU 上限 /
+  调用方不被阻塞 / 加表情途中被取消不留孤儿表情 / 先 start 后 queue 不挂表情 /
+  加表情途中被 LRU 淘汰自动摘除。
 - 手工复现：群里发「@bot 你好」⇒ 一条话题回复；发「@所有人 通知」⇒ **无**回复；
-  发「@所有人 @bot 你看下」⇒ 正常话题回复；两个话题同时提问 ⇒ 互不等待。
+  发「@所有人 @bot 你看下」⇒ 正常话题回复；两个话题同时提问 ⇒ 互不等待；
+  4 个话题同时提问（上限 2）⇒ 第 3、4 条 2.5s 后出现 `OneSecond`，开跑时换成 `Typing`；
+  两个话题快速连续提问（< 2.5s）⇒ 不出现 `OneSecond`。
 
 ---
 

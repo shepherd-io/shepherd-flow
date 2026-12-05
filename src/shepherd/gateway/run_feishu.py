@@ -485,6 +485,8 @@ from shepherd.gateway import group_admission  # noqa: E402
 from shepherd.gateway import group_topic  # noqa: E402
 from shepherd.gateway import story_card  # noqa: E402
 from shepherd.gateway import topic_lanes  # noqa: E402
+# ── 排队可见性：排队中挂 OneSecond（2.5s 防闪烁），开跑前摘掉 ──
+from shepherd.gateway import queue_ack  # noqa: E402
 # ── 群话题上下文：入 lane 前回填话题历史 + 缺口标注（docs/design/topic-sync.md）──
 # 名字在 `_run_group_item` 里经 globals().get(...) 取（未接线的命名空间要能跳过），
 # 静态看是「导入未用」⇒ F401 显式豁免。
@@ -1442,6 +1444,13 @@ def _run_group_item(item) -> None:
         _topic = group_topic.topic_id_from_message(_msg, "group") or _mid
     else:
         _topic = ""
+    # 排队可见性：这条曾在 lane 里等候 ⇒ 先摘掉「排队中」表情，再走原管线
+    # （随后的「处理中」Typing 由管线里既有的 `_ack_processing` 加 —— 两段
+    # 职责不重叠：这里只管排队表情，不碰 Typing / CrossMark）。
+    try:
+        queue_ack.note_started(_mid)
+    except Exception:  # noqa: BLE001 - 回执失败绝不挡住消息处理
+        pass
     # 话题历史回填（docs/design/topic-sync.md §六）：进管线之前把话题里**非 @** 的
     # 消息补进本话题会话，上下文组装才看得全。同步绝不堵路：开关关 / 没有共享会话 /
     # 超过 2 秒 / 接口失败 ⇒ 一律降级为「用库内已有历史继续」，异常不出这一层。
@@ -1449,17 +1458,31 @@ def _run_group_item(item) -> None:
     try:
         _gc = globals().get("group_context")
         if _gc is not None and _topic:
+            # 会话键用 ``_topic``（根消息 id），接口必须用载荷里的原生 ``omt_…``：
+            # 根消息的 ``root_id`` 为空时 ``_topic`` 是 ``om_…``，不能拿去调
+            # thread 容器。凭据直接取网关已加载的 APP_ID/APP_SECRET，避免
+            # ``FeishuThreadClient()`` 去读一套不存在的 FEISHU_APP_ID 环境变量。
             _gc.sync_for_lane(
                 _topic,
                 chat_id=_chat,
+                thread_id=str(_msg.get("thread_id") or "").strip(),
                 profile_id=globals().get("PROFILE", ""),
                 session_manager=_session_manager(),
                 exclude_message_ids=(_mid,),
+                app_id=globals().get("APP_ID", ""),
+                app_secret=globals().get("APP_SECRET", ""),
             )
     except Exception:  # noqa: BLE001 - 回填失败绝不挡住消息
         pass
-    with group_topic.anchor(_topic):
-        _process_message(_raw, _mid, _chat, _sender)
+    try:
+        with group_topic.anchor(_topic):
+            _process_message(_raw, _mid, _chat, _sender)
+    finally:
+        # 兜底清理：开跑时移除失败 / 已加但没来得及摘 ⇒ 收尾再试一次
+        try:
+            queue_ack.note_finished(_mid)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _group_lanes():
@@ -4325,7 +4348,19 @@ def _submit_msg(raw: dict, message_id: str, chat_id: str, sender: dict) -> None:
             f"[group] lane submit topic={_topic[:16]}... id={message_id[:16]}...",
             flush=True,
         )
-        _group_lanes().submit(_topic, item)
+        _lane_state = _group_lanes().submit(_topic, item)
+        # 排队可见性：不是「马上开跑」⇒ 登记 + 2.5s 定时器。
+        # 等待不足 2.5s 就开跑时 `_run_group_item` 会先取消定时器 ⇒ 不出表情（防闪烁）。
+        # 判定（started/running/waiting）与入队在同一临界区，这里只是消费返回值。
+        if _lane_state != "started":
+            print(
+                f"[group] ⏸ queued state={_lane_state} id={message_id[:16]}...",
+                flush=True,
+            )
+            try:
+                queue_ack.note_queued(message_id, adapter, chat_id)
+            except Exception:  # noqa: BLE001 - 回执失败绝不挡住消息处理
+                pass
         return
 
     # 空闲 → 行为与改动前**逐字一致**（不入槽、不回执）

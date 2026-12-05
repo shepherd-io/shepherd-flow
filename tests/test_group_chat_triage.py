@@ -42,6 +42,34 @@ SOURCE = RUN_FEISHU.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
 
 
+class _FakeQueueAck:
+    """``queue_ack`` 的桩（AST 提取的函数在独立命名空间里跑，不碰真模块）."""
+
+    def __init__(self) -> None:
+        self.queued: list[tuple[str, object, str]] = []
+        self.started: list[str] = []
+        self.finished: list[str] = []
+
+    def note_queued(self, message_id, adapter, chat_id=""):
+        self.queued.append((message_id, adapter, chat_id))
+
+    def note_started(self, message_id):
+        self.started.append(message_id)
+
+    def note_finished(self, message_id):
+        self.finished.append(message_id)
+
+
+def _wait_until(pred, timeout: float = 5.0) -> bool:
+    """轮询等待条件成立（lane 起线程是异步的，不能靠固定 sleep 猜）."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.005)
+    return bool(pred())
+
+
 def _func_source(name: str) -> str:
     fn = next(
         (
@@ -841,6 +869,121 @@ class TestTopicLanes:
         lanes.shutdown(wait=False)
         assert seen == ["boom", "after"]
 
+    # ── 三态返回值（排队可见性，设计 §1.3）──────────────
+
+    def test_submit_returns_three_states(self):
+        """上限 2：前两条 started；满了 ⇒ 新话题 waiting；同话题 ⇒ running。"""
+        release = threading.Event()
+
+        def _handler(_item):
+            release.wait(5.0)
+
+        lanes = TopicLanes(_handler, max_concurrency=2)
+        try:
+            assert lanes.submit("topic-a", "a1") == "started"
+            assert lanes.submit("topic-b", "b1") == "started"
+            assert _wait_until(lambda: lanes.active() == 2, timeout=5.0), (
+                "两条 lane 应真的跑起来"
+            )
+            # 同话题（已有 lane 在跑）⇒ running
+            assert lanes.submit("topic-a", "a2") == "running"
+            # 新话题 + 无空位 ⇒ waiting
+            assert lanes.submit("topic-c", "c1") == "waiting"
+        finally:
+            release.set()
+            assert lanes.join(timeout=5.0)
+            lanes.shutdown(wait=False)
+
+    def test_second_item_on_pending_topic_is_running(self):
+        """话题已排上调度但 lane 还没起 ⇒ 也算 running（后面这条排在它后面）。"""
+        release = threading.Event()
+
+        def _handler(_item):
+            release.wait(5.0)
+
+        lanes = TopicLanes(_handler, max_concurrency=1)
+        try:
+            assert lanes.submit("topic-x", 1) == "started"
+            assert _wait_until(lambda: lanes.active() == 1, timeout=5.0)
+            assert lanes.submit("topic-x", 2) == "running"
+            assert lanes.submit("topic-y", 3) == "waiting"
+        finally:
+            release.set()
+            assert lanes.join(timeout=5.0)
+            lanes.shutdown(wait=False)
+
+    def test_queued_topic_still_runs_after_a_slot_frees(self):
+        """返回值只是「说出来」，调度语义不变：waiting 的话题照样会被跑到。"""
+        seen: list = []
+
+        def _handler(item):
+            time.sleep(0.05)
+            seen.append(item)
+
+        lanes = TopicLanes(_handler, max_concurrency=1)
+        try:
+            assert lanes.submit("t1", 1) == "started"
+            assert _wait_until(lambda: lanes.active() == 1, timeout=5.0)
+            assert lanes.submit("t2", 2) == "waiting"
+            assert lanes.join(timeout=5.0)
+        finally:
+            lanes.shutdown(wait=False)
+        assert seen == [1, 2]
+
+
+class TestQueueVisibilityEndToEnd:
+    """验收 1+2（设计 §1.7）：4 个话题 / 上限 2 ⇒ 第 3、4 条到点出排队表情."""
+
+    def test_four_topics_limit_two_shows_queue_reaction_only_for_the_backlog(self):
+        from shepherd.gateway.queue_ack import QueueAck
+
+        class _Adapter:
+            def __init__(self):
+                self.sent: list[tuple[str, str]] = []
+                self._seq = 0
+
+            async def send_reaction(self, message_id, emoji):
+                self._seq += 1
+                self.sent.append((message_id, emoji))
+                return SendResult(success=True, message_id=f"rid-{self._seq}")
+
+            async def remove_reaction(self, message_id, reaction_id):
+                return True
+
+        adapter = _Adapter()
+        ack = QueueAck(delay=0.05)
+        release = threading.Event()
+        handled: list[str] = []
+        lock = threading.Lock()
+
+        def _handler(item):
+            release.wait(5.0)
+            with lock:
+                handled.append(item)
+
+        lanes = TopicLanes(_handler, max_concurrency=2)
+        try:
+            states = [lanes.submit(f"topic-{i}", f"om_{i}") for i in range(2)]
+            assert states == ["started", "started"]
+            assert _wait_until(lambda: lanes.active() == 2, timeout=5.0)
+
+            backlog = [lanes.submit(f"topic-{i}", f"om_{i}") for i in (2, 3)]
+            assert backlog == ["waiting", "waiting"]
+            for mid in ("om_2", "om_3"):
+                ack.note_queued(mid, adapter, "oc_group")
+
+            assert _wait_until(
+                lambda: sorted(m for m, _ in adapter.sent) == ["om_2", "om_3"]
+            ), "排队的第 3、4 条到点必须出现排队表情"
+            assert {e for _, e in adapter.sent} == {"OneSecond"}
+            assert "om_0" not in {m for m, _ in adapter.sent}, "开跑的不该有排队表情"
+        finally:
+            release.set()
+            assert lanes.join(timeout=5.0)
+            lanes.shutdown(wait=False)
+            ack.reset()
+        assert sorted(handled) == ["om_0", "om_1", "om_2", "om_3"]
+
 
 # ═══════════════════════════════════════════════════════════
 # ⑥ 接线断言 · Wiring (SOURCE-level)
@@ -941,6 +1084,7 @@ class TestSubmitMsgGroupDispatch:
         class _Lanes:
             def submit(self, topic, item):
                 submitted.append((topic, item))
+                return "started"
 
         serial_q = queue.Queue()
         submit = _extract_function(
@@ -954,6 +1098,8 @@ class TestSubmitMsgGroupDispatch:
                 "_group_lanes": lambda: _Lanes(),
                 "group_topic": group_topic,
                 "chat_policy": chat_policy,
+                "adapter": object(),
+                "queue_ack": _FakeQueueAck(),
             },
         )
 
@@ -983,9 +1129,143 @@ class TestSubmitMsgGroupDispatch:
                 "_group_lanes": lambda: _Lanes(),
                 "group_topic": group_topic,
                 "chat_policy": chat_policy,
+                "adapter": object(),
+                "queue_ack": _FakeQueueAck(),
             },
         )
         submit(_raw_event(chat_type="dm", chat_id="ou_dm"), "om_dm_1", "ou_dm", {})
 
         assert submitted == []
         assert serial_q.qsize() == 1
+
+
+class TestQueueAckWiring:
+    """排队可见性接线（设计 §1）：三态返回值 ⇒ 非 started 才登记排队表情。"""
+
+    def test_non_started_states_register_queue_ack(self):
+        queued: list[tuple[str, str]] = []
+
+        class _Lanes:
+            def __init__(self, state):
+                self._state = state
+
+            def submit(self, topic, item):
+                return self._state
+
+        class _Ack(_FakeQueueAck):
+            def note_queued(self, message_id, adapter, chat_id=""):
+                queued.append((message_id, self._current_state))
+
+        for state in ("running", "waiting"):
+            queued.clear()
+            ack = _Ack()
+            ack._current_state = state
+            submit = _extract_function(
+                "_submit_msg",
+                {
+                    "queue": queue,
+                    "threading": threading,
+                    "_start_msg_worker": lambda: None,
+                    "_MSG_QUEUE": queue.Queue(),
+                    "_is_busy": lambda: False,
+                    "_group_lanes": lambda: _Lanes(state),
+                    "group_topic": group_topic,
+                    "chat_policy": chat_policy,
+                    "adapter": object(),
+                    "queue_ack": ack,
+                },
+            )
+            submit(
+                _raw_event(message_id=f"om_{state}", chat_id="oc_group"),
+                f"om_{state}",
+                "oc_group",
+                {},
+            )
+            assert queued == [(f"om_{state}", state)], (
+                f"非 started（{state}）必须登记排队表情"
+            )
+
+    def test_started_state_skips_queue_ack(self):
+        queued: list[str] = []
+
+        class _Lanes:
+            def submit(self, topic, item):
+                return "started"
+
+        class _Ack(_FakeQueueAck):
+            def note_queued(self, message_id, adapter, chat_id=""):
+                queued.append(message_id)
+
+        submit = _extract_function(
+            "_submit_msg",
+            {
+                "queue": queue,
+                "threading": threading,
+                "_start_msg_worker": lambda: None,
+                "_MSG_QUEUE": queue.Queue(),
+                "_is_busy": lambda: False,
+                "_group_lanes": lambda: _Lanes(),
+                "group_topic": group_topic,
+                "chat_policy": chat_policy,
+                "adapter": object(),
+                "queue_ack": _Ack(),
+            },
+        )
+        submit(_raw_event(message_id="om_g", chat_id="oc_group"), "om_g", "oc_group", {})
+
+        assert queued == [], "started ⇒ 不登记（防闪烁）"
+
+    def test_lane_item_notes_started_before_the_pipeline(self):
+        """开跑先摘排队表情，再进原管线；收尾必须 note_finished（兜底清理）。"""
+        order: list[str] = []
+
+        class _Ack(_FakeQueueAck):
+            def note_started(self, message_id):
+                order.append(f"started:{message_id}")
+
+            def note_finished(self, message_id):
+                order.append(f"finished:{message_id}")
+
+        def _process_message(raw, message_id, chat_id, sender):
+            order.append(f"process:{message_id}")
+
+        run_item = _extract_function(
+            "_run_group_item",
+            {
+                "_process_message": _process_message,
+                "group_topic": group_topic,
+                "chat_policy": chat_policy,
+                "adapter": object(),
+                "queue_ack": _Ack(),
+            },
+        )
+        raw = _raw_event(message_id="om_x", chat_id="oc_group")
+        run_item((raw, "om_x", "oc_group", {}))
+
+        assert order == ["started:om_x", "process:om_x", "finished:om_x"]
+
+    def test_finished_is_called_even_when_the_pipeline_raises(self):
+        calls: list[str] = []
+
+        class _Ack(_FakeQueueAck):
+            def note_finished(self, message_id):
+                calls.append(message_id)
+
+        def _process_message(*_a, **_kw):
+            raise RuntimeError("simulated")
+
+        run_item = _extract_function(
+            "_run_group_item",
+            {
+                "_process_message": _process_message,
+                "group_topic": group_topic,
+                "chat_policy": chat_policy,
+                "adapter": object(),
+                "queue_ack": _Ack(),
+            },
+        )
+        raw = _raw_event(message_id="om_boom", chat_id="oc_group")
+        with pytest.raises(RuntimeError):
+            run_item((raw, "om_boom", "oc_group", {}))
+        assert calls == ["om_boom"]
+        assert group_topic.current_anchor() == ""

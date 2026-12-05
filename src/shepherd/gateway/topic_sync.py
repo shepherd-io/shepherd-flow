@@ -475,6 +475,38 @@ def enabled(agent: str = "") -> bool:
 # ── 抓取 · Fetch（客户端只拉一页，策略在这里）───────────────────────────────
 
 
+async def _refresh_members(
+    client: Any, chat_id: str, *, db_path: str | None = None
+) -> dict[str, str]:
+    """缺名时刷一次群成员并沉淀缓存；失败只 warning（不影响主同步）.
+
+    只在「本批有发言人姓名缺失」时调用；客户端没有 ``list_chat_members``
+    （测试 fake / 老客户端）⇒ 直接返回空，绝不报错。
+    """
+    fn = getattr(client, "list_chat_members", None)
+    if not callable(fn):
+        return {}
+    try:
+        members = await fn(chat_id)
+    except Exception as exc:  # noqa: BLE001 - 姓名是加速层，失败不阻断
+        logger.warning("群成员姓名刷新失败（chat=%s）：%s", chat_id, exc)
+        return {}
+    learned: dict[str, str] = {}
+    for item in members or []:
+        if not isinstance(item, dict):
+            continue
+        open_id = str(item.get("open_id") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if open_id and name:
+            learned[open_id] = name
+    if learned:
+        try:
+            upsert_members(chat_id, learned, db_path=db_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("群成员姓名写缓存失败（chat=%s）：%s", chat_id, exc)
+    return learned
+
+
 async def _fetch_pages(
     client: Any,
     topic_id: str,
@@ -558,6 +590,7 @@ def _persist(
     chat_id: str,
     last_message_id: str,
     truncated: bool,
+    names_map: dict[str, str] | None = None,
 ) -> int:
     """消息 + 游标**同一事务**落库 · Persist messages and cursor atomically.
 
@@ -605,6 +638,15 @@ def _persist(
                 "message_count = message_count + ? WHERE id = ?",
                 (len(rows), session_id),
             )
+        # 已有行补名：本会话里同发言人、名字还空的，用刚学到的缓存补上（不覆盖）。
+        for oid, nm in (names_map or {}).items():
+            if oid and nm:
+                conn.execute(
+                    "UPDATE messages SET sender_name = ? "
+                    "WHERE session_id = ? AND sender_id = ? "
+                    "AND COALESCE(sender_name, '') = ''",
+                    (nm, session_id, oid),
+                )
         conn.execute(
             _UPSERT_STATE_SQL,
             (topic_id, chat_id, last_message_id, 1 if truncated else 0),
@@ -641,7 +683,12 @@ async def sync_topic(
     *,
     session_id: str,
     chat_id: str = "",
+    thread_id: str = "",
     client: Any = None,
+    app_id: str = "",
+    app_secret: str = "",
+    profile: str = "",
+    self_app_id: str = "",
     db_path: str | None = None,
     page_size: int = PAGE_SIZE,
     first_sync_max_pages: int = FIRST_SYNC_MAX_PAGES,
@@ -651,12 +698,21 @@ async def sync_topic(
     """把话题里尚未落库的消息补进会话（首次 200 / 增量 150）· Sync a topic.
 
     Args:
-        topic_id: 话题 id（飞书 ``omt_…``；来自消息体的原生 ``thread_id``，
-            **不是** ``root_id``）。
+        topic_id: 会话侧的话题键（可能是 thread 根消息 id ``om_…``；**不保证**
+            是接口要的 ``omt_…``）。状态表按它存。
         session_id: 落库目标会话（``profile × project × topic`` 解析出来的那个）。
         chat_id: 群 id；给定时顺便维护 ``chat_members_cache``。
+        thread_id: 接口侧的 thread 句柄（``omt_…``）。为空 ⇒ 退回 ``topic_id``
+            （只有调用方确认 ``topic_id`` 本身就是 ``omt_…`` 时才可省略）。
         client: 注入点 —— 需要 ``async list_thread_messages(...)`` 的对象；
             省略 ⇒ 新建 :class:`FeishuThreadClient`（测试一律注入 fake）。
+        app_id / app_secret: 省略 ``client`` 时给客户端的凭据；为空 ⇒ 走
+            ``resolve_feishu_credentials``（env / JSON）。
+        profile: 省略 ``client`` 时按该 Profile 声明的环境变量名解析凭据
+            （如 ``TUNAN_FEISHU_APP_ID``）；空 ⇒ 通用名，仅适合单 App 脚本。
+        self_app_id: 本智能体的 App ID。**自身发出的消息一律不回填** —— 管线
+            已经把每条出站写进会话，再回填一遍就是上下文里的重复。空 ⇒ 用
+            ``app_id`` / 客户端的 ``app_id``；仍为空则不做这层过滤（脚本调用）。
         db_path: runtime.db 路径覆盖（测试用）。
         page_size: 单页条数（客户端夹到 1..50）。
         first_sync_max_pages / incremental_max_pages: 页数预算（默认 4 / 3）。
@@ -672,9 +728,10 @@ async def sync_topic(
     tid = str(topic_id or "").strip()
     sid = str(session_id or "").strip()
     if not tid:
-        raise ValueError("topic_sync: topic_id 不能为空（话题回填必须给出 omt_… 话题 id）")
+        raise ValueError("topic_sync: topic_id 不能为空（话题回填必须给出会话话题键）")
     if not sid:
         raise ValueError("topic_sync: session_id 不能为空（回填必须有落库的会话）")
+    fetch_id = str(thread_id or "").strip() or tid
     cid = str(chat_id or "").strip()
     path = _member_path(db_path)
     excluded = {
@@ -688,12 +745,17 @@ async def sync_topic(
     first_sync = not stop_id
     max_pages = max(1, int(first_sync_max_pages if first_sync else incremental_max_pages))
 
-    thread_client = client if client is not None else FeishuThreadClient()
+    thread_client = client if client is not None else FeishuThreadClient(
+        app_id=app_id, app_secret=app_secret, profile=profile
+    )
+    self_id = str(
+        self_app_id or app_id or getattr(thread_client, "app_id", "") or ""
+    ).strip()
     stats = {"pages": 0, "fetched": 0, "duplicates": 0}
     try:
         chunks, _stop_hit, truncated = await _fetch_pages(
             thread_client,
-            tid,
+            fetch_id,
             stop_id=stop_id,
             page_size=page_size,
             max_pages=max_pages,
@@ -754,6 +816,16 @@ async def sync_topic(
         open_id, api_name, _sender_type = _sender_of(item)
         if open_id and api_name:
             learned[open_id] = api_name
+    # 接口消息体通常不带姓名 ⇒ 缺名时主动刷一次群成员（有缓存就不刷）。
+    missing = {
+        open_id for open_id in sender_ids
+        if open_id and open_id not in names and open_id not in learned
+    }
+    if cid and missing:
+        refreshed = await _refresh_members(thread_client, cid, db_path=path)
+        if refreshed:
+            names.update(refreshed)
+            learned.update(refreshed)
     if cid and learned:
         # 顺手把接口给的姓名沉淀进缓存（失败只 warning；缓存是加速层）
         upsert_members(cid, learned, db_path=path)
@@ -767,6 +839,10 @@ async def sync_topic(
             skipped += 1
             continue
         open_id, api_name, sender_type = _sender_of(item)
+        # 自身出站不回填：管线已写过一遍，再写就是重复（见 ``self_app_id``）。
+        if self_id and open_id == self_id and sender_type in _ASSISTANT_SENDER_TYPES:
+            skipped += 1
+            continue
         deleted = bool(item.get("deleted"))
         rows.append(
             {
@@ -795,6 +871,7 @@ async def sync_topic(
             chat_id=cid,
             last_message_id=last_message_id,
             truncated=truncated,
+            names_map=learned,
         )
     except _StorageError as exc:
         logger.warning(

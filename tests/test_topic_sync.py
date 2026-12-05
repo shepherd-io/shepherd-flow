@@ -193,6 +193,79 @@ async def test_first_sync_backfills_whole_topic_in_order(runtime):
     assert rows[-1]["created_at"] > rows[0]["created_at"]
 
 
+async def test_thread_id_is_used_for_api_while_state_keys_on_topic(runtime):
+    """会话键可以是根消息 ``om_…``，接口必须用载荷里的 ``omt_…``。
+
+    飞书根消息的 ``root_id`` 为空 ⇒ ``topic_id_from_message`` 回落 ``message_id``；
+    直接拿它调 thread 容器必失败。状态表仍按会话键存，保证会话稳定。
+    """
+    client = FakeThreadClient(_topic(3))
+    root_message_id = "om_root_of_thread"
+    thread_id = "omt_real_thread"
+
+    result = await TS.sync_topic(
+        root_message_id,
+        session_id=SESSION_ID,
+        chat_id=CHAT_ID,
+        thread_id=thread_id,
+        client=client,
+    )
+
+    assert result.ok is True
+    assert result.stored == 3
+    assert client.calls[0]["thread_id"] == thread_id
+    conn = sqlite3.connect(str(runtime))
+    try:
+        key = conn.execute("SELECT topic_id FROM topic_sync_state").fetchone()[0]
+    finally:
+        conn.close()
+    assert key == root_message_id
+
+
+async def test_own_bot_messages_are_not_backfilled(runtime):
+    """自身出站已由管线写入会话，回填再写一遍就是上下文里的重复。"""
+    client = FakeThreadClient(
+        [
+            _msg("om_3", 1_700_000_003, "机器人回复", sender="cli_self", sender_type="app"),
+            _msg("om_2", 1_700_000_002, "中间消息 B"),
+            _msg("om_1", 1_700_000_001, "中间消息 A"),
+        ]
+    )
+
+    result = await TS.sync_topic(
+        TOPIC_ID,
+        session_id=SESSION_ID,
+        chat_id=CHAT_ID,
+        client=client,
+        self_app_id="cli_self",
+    )
+
+    assert result.ok is True
+    assert result.stored == 2
+    assert result.excluded == 1
+    assert [r["content"] for r in _db_rows(runtime)] == ["中间消息 A", "中间消息 B"]
+
+
+async def test_member_names_are_filled_from_chat_members(runtime):
+    """消息体不带姓名时，用群成员接口补齐（并把姓名写进缓存）。"""
+    client = FakeThreadClient(_topic(2))
+
+    async def _members(chat_id: str):
+        return [
+            {"open_id": "ou_alice", "name": "张三"},
+            {"open_id": "ou_bob", "name": "李四"},
+        ]
+
+    client.list_chat_members = _members  # type: ignore[attr-defined]
+
+    result = await TS.sync_topic(
+        TOPIC_ID, session_id=SESSION_ID, chat_id=CHAT_ID, client=client
+    )
+
+    assert result.ok is True
+    assert {r["sender_name"] for r in _db_rows(runtime)} == {"张三"}
+
+
 async def test_first_sync_uses_four_pages_and_marks_truncated(runtime):
     """长话题：首次最多 4 页（200 条），更早的没拉到 ⇒ truncated=True 且落库。"""
     client = FakeThreadClient(_topic(260))

@@ -184,6 +184,33 @@ def _save(path: Path, manager: SessionManager, session_id: str, text: str) -> No
 # ── 1. 验收主线：10 条话题（3 条 @）→ 第 4 次 @ 上下文齐全 ──────────────
 
 
+def test_thread_id_reaches_the_client(runtime, enabled):
+    """根消息的会话键是 ``om_…``，但传给 thread 客户端的必须是原生 ``omt_…``。"""
+    path, manager = runtime
+    session_id = manager.get_or_create(
+        user_id="user-1",
+        chat_id=CHAT_ID,
+        chat_type="group",
+        profile_id=PROFILE,
+        topic_id=TOPIC_ID,
+        project_id=PROJECT_ID,
+    )
+    _save(path, manager, session_id, "话题根消息")
+    client = FakeThreadClient(_topic(2))
+
+    GC.sync_for_lane(
+        TOPIC_ID,
+        chat_id=CHAT_ID,
+        thread_id="omt_native_thread",
+        profile_id=PROFILE,
+        session_manager=manager,
+        exclude_message_ids=("om_2",),
+        client=client,
+    )
+
+    assert client.calls[0]["thread_id"] == "omt_native_thread"
+
+
 def test_fourth_mention_sees_whole_topic_once(runtime, enabled):
     """前三轮 @ 已处理（一条 @ 建会话，两条回填），第 4 轮看到整段话题且不重复。
 

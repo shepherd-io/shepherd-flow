@@ -432,7 +432,7 @@ def test_token_failure_is_classified(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_missing_credentials_is_classified(monkeypatch: pytest.MonkeyPatch) -> None:
     from shepherd.feishu_credentials import CredentialError
 
-    def _no_creds() -> tuple[str, str]:
+    def _no_creds(profile: str | None = None) -> tuple[str, str]:
         raise CredentialError("未找到飞书凭据")
 
     _prime(monkeypatch, [])
@@ -441,6 +441,23 @@ def test_missing_credentials_is_classified(monkeypatch: pytest.MonkeyPatch) -> N
     with pytest.raises(ThreadApiError) as exc:
         asyncio.run(client.list_thread_messages("omt_1"))
     assert "凭据" in str(exc.value)
+
+
+def test_profile_is_passed_to_credential_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """有 profile 时必须按它的前缀变量名解析，不能回落通用 ``FEISHU_APP_ID``。"""
+    seen: dict[str, str | None] = {}
+
+    def _creds(profile: str | None = None) -> tuple[str, str]:
+        seen["profile"] = profile
+        return ("cli_agent-a", "secret")
+
+    monkeypatch.setattr(feishu_thread, "resolve_feishu_credentials", _creds)
+    client = FeishuThreadClient(
+        profile="agent-a", base_url=BASE, sleep=_SleepRecorder()
+    )
+
+    assert client._credentials() == ("cli_agent-a", "secret")
+    assert seen["profile"] == "agent-a"
 
 
 @pytest.mark.parametrize(("given", "expected"), [(999, 50), (0, 1), (7, 7), ("abc", 50)])

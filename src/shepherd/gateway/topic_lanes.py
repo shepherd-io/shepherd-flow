@@ -17,7 +17,7 @@
 
 线程模型（全守护线程）::
 
-    submit(topic, item)
+    submit(topic, item)  →  "started" | "running" | "waiting"（三态，见 submit 文档）
         └─ 入 lane 队列；lane 未运行 ⇒ 标记待调度
     调度线程（1 条）
         └─ 有空位（< max_concurrency）⇒ 取出一个待调度 lane，起 lane 线程
@@ -75,23 +75,45 @@ class TopicLanes:
 
     # ── 公开 API ────────────────────────────────────────
 
-    def submit(self, topic: str, item: Any) -> None:
-        """投递一条消息到 ``topic`` 的 lane（同话题保序）· Enqueue into a lane."""
+    def submit(self, topic: str, item: Any) -> str:
+        """投递一条消息到 ``topic`` 的 lane（同话题保序）· Enqueue into a lane.
+
+        Returns:
+            三态字符串（**判定与入队同一临界区**，不额外加锁）:
+
+            - ``"started"`` —— 该话题没在跑（也没有待调度 lane），且当前有空位
+            - ``"running"`` —— 该话题的 lane 已在跑 / 已在等调度，本条排在它后面
+            - ``"waiting"`` —— 该话题没在跑，但没有空位，等别人让出名额
+
+            调用方（``run_feishu._submit_msg``）据此决定要不要给「排队中」一个
+            可见回执；调度语义本身**逐字不变**（返回值只是把已有状态说出来）。
+        """
         key = (topic or "").strip() or "__default__"
         with self._cond:
             if self._closed:
                 logger.warning("TopicLanes: closed — dropping item for topic %s", key)
-                return
+                # 已停机 ⇒ 这条永远不会开跑；报「等待」而不是「开跑」，
+                # 让调用方按「未开始」处理（不再谎称 started）。
+                return "waiting"
             lane_q = self._queues.get(key)
             if lane_q is None:
                 lane_q = queue.Queue()
                 self._queues[key] = lane_q
             lane_q.put(item)
+            if key in self._running or key in self._pending:
+                # 该话题的 lane 已经在跑 / 已经排上调度 ⇒ 本条只能排在它后面
+                state = "running"
+            elif len(self._running) < self.max_concurrency:
+                # 话题空闲 + 有空位 ⇒ 调度线程下一拍就会起 lane
+                state = "started"
+            else:
+                state = "waiting"
             if key not in self._running:
                 self._pending[key] = None
                 self._pending.move_to_end(key)
             self._ensure_dispatcher()
             self._cond.notify_all()
+            return state
 
     def active(self) -> int:
         """正在运行的 lane 数 · How many lanes are running right now."""
