@@ -640,4 +640,7 @@ knowledge:
   search_missing_kb: "This project has no knowledge base yet, so nothing can be searched. Create one? Reply \"create\" to confirm."
   # PROJECT.md over the hard cap: refuse to load and say where the content belongs.
   project_md_too_large: "PROJECT.md exceeds the hard cap (~{tokens} tokens > {limit}) and was not loaded. Move long content into decisions/ / pitfalls/ / issues/ and keep only pointers here."
+  # Daily warning when no curator is assigned: only-in-never-out is a VISIBLE failure,
+  # not a reason to fall back to some default agent.
+  no_curator_notice: "This project has no knowledge-base curator assigned, so candidate knowledge is piling up in the inbox ({pending} pending). Assign a curator, or set the curator agent in the config."
 

@@ -6,8 +6,8 @@
 
 ## 摘要
 
-- 扫描文件: 283（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 104（有消费者 93 / 死键 11）
+- 扫描文件: 289（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 登记键: 105（有消费者 94 / 死键 11）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -33,14 +33,15 @@
 | `context.compression.threshold` | float | 0.5 | src/shepherd/context/window.py:401 | startup | agent | 声明阈值；生效阈值见 context/window.py::effective_threshold（窗口 <512000 时 raise-only 上调到 0.75）；旧键 model.compress_threshold 为只读别名 |
 | `context.prompt_caching.cache_ttl` | str | 5m | **—（无消费者）** | never | human | 同上：本仓 grep 零命中 |
 | `context.prompt_caching.enabled` | bool | true | **—（无消费者）** | never | human | context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
+| `curator.agent` | str\|null | null | src/shepherd/knowledge/curator.py:254 | live | agent | knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者（知识只进不出，不兜底到牧羊人）；项目角色 curator 优先于本键 |
 | `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:1700 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
 | `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:446, src/shepherd/config_validator.py:487 | startup | human | 启动期读（决定部署形态） |
-| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:488, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5497, src/shepherd/identity.py:343 | startup | human | 启动期读（平台装配） |
+| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:488, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5525, src/shepherd/identity.py:343 | startup | human | 启动期读（平台装配） |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:216 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
 | `flow.avatar.enabled` | bool | true | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py:870 经 load_feature_flag 每次读 |
-| `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6105 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
+| `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6133 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
 | `flow.avatar.handoff_enabled` | bool | true | src/shepherd/flow/avatar_handoff.py:122 | live | agent | flow/avatar_handoff.py:122 经 load_feature_flag 每次读 |
 | `flow.avatar.max_active_global` | int | 12 | （块级变量键动态读取，无精确行号） | live | agent | 同上；全局语义只在实例层生效（单本体不得改写） |
 | `flow.avatar.max_active_per_agent` | int | 3 | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py::load_limits 每次现读 loader（不缓存） |
@@ -100,10 +101,10 @@
 | `providers.doubao.type` | str | openai_chat | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `role` | str | — | src/shepherd/security/roles.py:137 | startup | human | security/roles.py::_declared_role_in 现读 profile.yaml 顶层（未知值不扩权） |
 | `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:4602 | startup | agent | gateway/core.py 启动期读 |
-| `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3166 | startup | agent | gateway 启动期读（回执策略） |
-| `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3189 | startup | agent | gateway 启动期读 |
+| `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3182 | startup | agent | gateway 启动期读（回执策略） |
+| `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3205 | startup | agent | gateway 启动期读 |
 | `runtime.clarify_timeout` | int | 300 | **—（无消费者）** | never | agent | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |
-| `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:365, src/shepherd/gateway/run_feishu.py:5155, src/shepherd/gateway/run_feishu.py:5874, src/shepherd/gateway/run_feishu.py:6227 | startup | agent | gateway 启动期读 |
+| `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:365, src/shepherd/gateway/run_feishu.py:5183, src/shepherd/gateway/run_feishu.py:5902, src/shepherd/gateway/run_feishu.py:6255 | startup | agent | gateway 启动期读 |
 | `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:701 | startup | agent | core/loop.py 每会话读 |
 | `runtime.max_turns` | int | 60 | src/shepherd/config_validator.py:354, src/shepherd/config_validator.py:930, src/shepherd/core/loop.py:679, src/shepherd/core/loop.py:680 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
 | `runtime.streaming` | bool | true | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |

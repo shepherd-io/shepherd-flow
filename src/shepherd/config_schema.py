@@ -545,6 +545,15 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         note="learning/business_line_analyzer.py:152 每次经 load_config_value 读",
     ),
 
+    # ── 项目知识库整理者 · Project KB curator ──
+    "curator.agent": _S(
+        ("str", "null"), reload="live", writable_by="agent",
+        note=(
+            "knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者"
+            "（知识只进不出，不兜底到牧羊人）；项目角色 curator 优先于本键"
+        ),
+    ),
+
     # ── 安全默认值 · Security（安全档 = 能力边界 ⇒ human）──
     "security.approval_mode": _S(
         "str", enum=("smart", "off"), writable_by="human",

@@ -267,6 +267,15 @@ DEFAULT_CONFIG: dict = {
             "min_samples": 3,
         },
     },
+    # ── 项目知识库整理者 · Project KB curator ──
+    # 依据：docs/design/project-kb-inbox-curator.md（整理者 = 独立角色，不兜底）。
+    # 🔴 框架默认 ``null``：没有整理者时候选知识**只进不出**（inbox 积压可见）——
+    #    拿「回答者」或牧羊人顶上，等于让没有被指派的人改写正式知识区。
+    # 解析顺序：项目角色 ``curator``（project_agent_roles）→ 本键。
+    # 消费方：``knowledge/curator.py::resolve_curator_agent``
+    "curator": {
+        "agent": None,
+    },
     # ── 安全默认值 ──
     # 🔴 §13.2 裁定 3（2026-09-17）：未绑定 Project ⇒ **不做范围限制**（撤掉 workspace 默认范围）。
     #    这里曾有一个「工作区绑定」开关的默认值 —— **已删**：它全仓**零消费点**
