@@ -255,13 +255,13 @@ DEFAULT_CONFIG: dict = {
     # 🔴 三条纪律：
     #   ① **只出建议** —— 回写必须人工确认（analyzer 自己不得改定义）；
     #   ② **采集与分析解耦** —— 关掉分析器，采集照常（不丢语料）；
-    #   ③ **指定执行者** —— 默认框架的编排智能体（牧羊人）；Hermes 侧不接这条路径。
+    #   ③ **指定执行者** —— 默认框架的编排智能体（主智能体）；Hermes 侧不接这条路径。
     # 消费方：``learning/business_line_analyzer.py::analyzer_should_run(running_agent)``
     "business_line": {
         "analyzer": {
             # 总开关（上线保险）。关 ⇒ 分析停摆，采集与命中路径**逐字不变**。
             "enabled": True,
-            # 执行者：只有**正是这个智能体**在跑时才生效（默认牧羊人）。
+            # 执行者：只有**正是这个智能体**在跑时才生效（默认主智能体）。
             "agent": "muyangren",
             # 阈值门：样本数低于此值一律不出建议（少样本 ⇒ 结论不可信）。
             "min_samples": 3,
@@ -287,7 +287,7 @@ DEFAULT_CONFIG: dict = {
     # ── 项目知识库整理者 · Project KB curator ──
     # 依据：docs/design/project-kb-inbox-curator.md（整理者 = 独立角色，不兜底）。
     # 🔴 框架默认 ``null``：没有整理者时候选知识**只进不出**（inbox 积压可见）——
-    #    拿「回答者」或牧羊人顶上，等于让没有被指派的人改写正式知识区。
+    #    拿「回答者」或主智能体顶上，等于让没有被指派的人改写正式知识区。
     # 解析顺序：项目角色 ``curator``（project_agent_roles）→ 本键。
     # 消费方：``knowledge/curator.py::resolve_curator_agent``
     "curator": {
@@ -451,7 +451,7 @@ DEFAULT_CONFIG: dict = {
         #               群大厅**不受** show_tool_progress 限制（既定语义）。
         # 两种模式下**心跳**都沿用 ``show_tool_progress`` 门禁（cot 不放开它）。
         # 回滚 = 把本项改回 ``txt``（不需要回退代码）。
-        # 2026-12-03：真机 smoke 全绿（牧羊人 cot 模式实跑无异常），按原计划**单独
+        # 2026-12-03：真机 smoke 全绿（主智能体 cot 模式实跑无异常），按原计划**单独
         #    一次提交**把默认从 ``txt`` 切到 ``cot`` —— 默认切换不与功能实现混在一起。
         # 消费方：``gateway/feishu_cot.py::mode()``（现读，不缓存）／
         #         ``gateway/status.py``（FeishuStatusReporter 按模式分流）

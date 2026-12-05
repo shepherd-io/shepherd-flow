@@ -449,14 +449,14 @@ def test_profile_is_passed_to_credential_resolver(monkeypatch: pytest.MonkeyPatc
 
     def _creds(profile: str | None = None) -> tuple[str, str]:
         seen["profile"] = profile
-        return ("cli_agent-a", "secret")
+        return ("cli_agent_a", "secret")
 
     monkeypatch.setattr(feishu_thread, "resolve_feishu_credentials", _creds)
     client = FeishuThreadClient(
         profile="agent-a", base_url=BASE, sleep=_SleepRecorder()
     )
 
-    assert client._credentials() == ("cli_agent-a", "secret")
+    assert client._credentials() == ("cli_agent_a", "secret")
     assert seen["profile"] == "agent-a"
 
 

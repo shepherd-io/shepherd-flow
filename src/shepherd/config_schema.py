@@ -576,7 +576,7 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         ("str", "null"), reload="live", writable_by="agent",
         note=(
             "knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者"
-            "（知识只进不出，不兜底到牧羊人）；项目角色 curator 优先于本键"
+            "（知识只进不出，不兜底到主智能体）；项目角色 curator 优先于本键"
         ),
     ),
 

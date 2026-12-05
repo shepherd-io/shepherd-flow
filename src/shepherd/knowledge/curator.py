@@ -29,7 +29,7 @@
   * **入口不超上限**：追加索引后 ``PROJECT.md`` 若超过 2000 token 硬上限 ⇒
     **拒绝追加并回滚**（超限入口会让检索侧整份拒绝加载）；
   * **无整理者 ⇒ 只进不出**：:func:`run` 在项目没有 curator 时**什么都不做**，
-    只回告警；**绝不**兜底到牧羊人（``curator`` 是独立角色，不猜默认值）。
+    只回告警；**绝不**兜底到主智能体（``curator`` 是独立角色，不猜默认值）。
 
 边界（**不做** · Out of scope）:
 
@@ -245,7 +245,7 @@ def resolve_curator_agent(
       2. 配置 ``curator.agent``（实例 / Profile 层；框架默认 ``null``）。
 
     🔴 **不兜底**：两处都没有 ⇒ ``None``。``curator`` 是独立角色，拿「回答者」或
-    牧羊人顶上，等于让一个没被指派的人改写正式知识区。``null`` 的后果是
+    主智能体顶上，等于让一个没被指派的人改写正式知识区。``null`` 的后果是
     「只进不出」（``inbox`` 积压可见），那正是设计要的可见失败。
     """
     pid = (project_id or "").strip()
@@ -863,7 +863,7 @@ def run(
             started_at=stamp.isoformat(timespec="seconds"),
             elapsed_seconds=0.0,
             skipped_reason="no_curator",
-            warnings=("没有指定知识库整理者：候选知识只进不出（不兜底到牧羊人）",),
+            warnings=("没有指定知识库整理者：候选知识只进不出（不兜底到主智能体）",),
             dry_run=dry_run,
         )
 

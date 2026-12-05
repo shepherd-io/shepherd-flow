@@ -2,7 +2,7 @@
 --
 -- 为什么需要：
 --   messages.sender_id 存的是飞书 open_id，而 open_id 是**应用级**的 ——
---   同一个人在agent-a、牧羊人下各有一个 open_id（实测跨 App 邀请报
+--   同一个人在不同智能体下各有一个 open_id（实测跨 App 邀请报
 --   99992361 open_id cross app）。跨智能体认人不能靠它。
 --
 --   union_id（tenant 范围内跨应用稳定）经 UIDRes 铸成 16 位 uid，

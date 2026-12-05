@@ -33,7 +33,7 @@
 | `context.compression.threshold` | float | 0.5 | src/shepherd/context/window.py:401 | startup | agent | 声明阈值；生效阈值见 context/window.py::effective_threshold（窗口 <512000 时 raise-only 上调到 0.75）；旧键 model.compress_threshold 为只读别名 |
 | `context.prompt_caching.cache_ttl` | str | 5m | **—（无消费者）** | never | human | 同上：本仓 grep 零命中 |
 | `context.prompt_caching.enabled` | bool | true | **—（无消费者）** | never | human | context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
-| `curator.agent` | str\|null | null | src/shepherd/knowledge/curator.py:257 | live | agent | knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者（知识只进不出，不兜底到牧羊人）；项目角色 curator 优先于本键 |
+| `curator.agent` | str\|null | null | src/shepherd/knowledge/curator.py:257 | live | agent | knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者（知识只进不出，不兜底到主智能体）；项目角色 curator 优先于本键 |
 | `curator.enabled` | bool | false | src/shepherd/rollout.py:165 | live | agent | rollout.py::curator_enabled 每次经 load_feature_flag 读；关 ⇒ 整理一轮都不跑（收件箱只进不出）；与 curator.agent 独立 |
 | `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:1700 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |

@@ -101,7 +101,7 @@ fact: {"section": "ports", "entry": {"port": 8080, "owner": "gateway"}}
 - `no_curator_notice` 给每日告警文案（有积压才说，没有不打扰）；
 - `run(project_id=...)` 直接返回 `skipped_reason="no_curator"`，一个字节都不写。
 
-🔴 **绝不兜底到牧羊人**：`curator` 是独立角色，拿回答者或框架编排智能体顶上，等于让
+🔴 **绝不兜底到主智能体**：`curator` 是独立角色，拿回答者或框架编排智能体顶上，等于让
 没有被指派的人改写正式知识区。当前服务器环境可以在实例层显式写
 `curator: {agent: <整理者 profile 名>}`（那是**人的决定**，不是框架默认）。
 
