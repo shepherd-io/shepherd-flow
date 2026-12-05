@@ -150,5 +150,5 @@ python -m shepherd.locales check
 - 无整理者：`run` 返回 `skipped_reason="no_curator"`，积压与入口都不变；
 - 入口贴上限：`failed=1`、`project_md_rolled_back=true`、入口字节级复原、笔记已删；
 - 锁：并发第二次抛 `CuratorLocked`；过期锁被接管并留痕；
-- 巡检：坏提案 / 悬空链接 / 超限入口 / 非法 `facts.yaml` 都能报出来；
+- 巡检：坏提案 / 悬空链接（代码块与行内代码里的**示例**不算死链）/ 超限入口 / 非法 `facts.yaml` 都能报出来；
 - 深检：孤儿笔记（入口没链接）与缺前置元数据的笔记都能报出来。

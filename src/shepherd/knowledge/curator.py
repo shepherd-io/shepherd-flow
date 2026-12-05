@@ -128,6 +128,9 @@ TRIGGERS: tuple[str, ...] = (TRIGGER_BATCH, TRIGGER_ISSUE_CLOSED, TRIGGER_LINT, 
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\((?P<target>[^)\s]+)\)")
 _HEADING_RE = re.compile(r"^##\s+")
 _TOP_LEVEL_RE = re.compile(r"^\S")
+#: 围栏代码块 / 行内代码：里面的方括号是**示例语法**，不是链接（脚手架模板就有这种例）。
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 
 
 class CuratorError(RuntimeError):
@@ -880,9 +883,15 @@ def run(
 # ── 巡检 · Lint ────────────────────────────────────────────────────
 
 def _link_targets(text: str) -> list[str]:
-    """``PROJECT.md`` 里的库内相对链接（外部 / 锚点忽略）."""
+    """``PROJECT.md`` 里的库内相对链接（外部 / 锚点 / 代码里的示例忽略）.
+
+    代码块与行内代码先剥离：脚手架模板里的
+    ``- [决策标题](decisions/2026-01-标题.md) — 一句话结论`` 是**写法示例**，
+    把它当死链报出来，只会让巡检第一天上就长出一条假告警。
+    """
+    cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", text))
     targets: list[str] = []
-    for match in _MD_LINK_RE.finditer(text):
+    for match in _MD_LINK_RE.finditer(cleaned):
         raw = match.group("target").split("#", 1)[0].strip()
         if not raw or raw.startswith(("http://", "https://", "mailto:", "/")):
             continue

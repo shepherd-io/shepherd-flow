@@ -411,6 +411,19 @@ def test_lint_reports_bad_proposals_and_dangling_links(kb):
     assert report.checked == 1
 
 
+def test_lint_ignores_link_examples_in_code_spans(kb):
+    """脚手架模板里的写法示例不是死链（否则每个新库巡检第一天就假报警）。"""
+    (kb / "PROJECT.md").write_text(
+        PROJECT_MD
+        + "\n## 关键决策\n\n（指向 `decisions/` 下的笔记："
+        "`- [决策标题](decisions/2026-01-标题.md) — 一句话结论`。）\n\n"
+        "```markdown\n- [示例](pitfalls/example.md)\n```\n",
+        encoding="utf-8",
+    )
+
+    assert C.run_lint(root=kb).ok is True
+
+
 def test_lint_reports_oversized_entry(kb):
     (kb / "PROJECT.md").write_text("# 大入口\n\n" + "嗯" * 2500, encoding="utf-8")
     kinds = {issue.kind for issue in C.run_lint(root=kb).issues}
