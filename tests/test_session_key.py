@@ -396,10 +396,12 @@ class TestMessageSenders:
         rows = manager.load_messages("s1")
         assert rows == [
             {"role": "user", "content": "旧消息", "sender_id": "",
-             "sender_name": "", "sender_type": ""}
+             "sender_name": "", "sender_type": "", "sender_uid": ""}
         ]
-        manager.save_message("s1", "user", "新消息", sender_id="ou_x")
-        assert manager.load_messages("s1")[-1]["sender_id"] == "ou_x"
+        manager.save_message("s1", "user", "新消息", sender_id="ou_x", sender_uid="u_16")
+        last = manager.load_messages("s1")[-1]
+        assert last["sender_id"] == "ou_x"
+        assert last["sender_uid"] == "u_16"
 
 
 # ── ⑨ 迁移 030 ↔ 运行时自愈 ─────────────────────────────────────────
@@ -543,7 +545,11 @@ class TestSpeakerDecoration:
 
         shared_row = {"role": "user", "content": "hi", "sender_id": "ou_bob",
                       "sender_name": "Bob", "sender_type": "user"}
-        assert _with_speaker(shared_row)["content"] == "【Bob】hi"
+        assert _with_speaker(shared_row)["content"] == "【Bob · ou_bob】hi"
+        # uid 优先于 open_id（跨应用稳定的人）
+        with_uid = {"role": "user", "content": "hi", "sender_id": "ou_bob",
+                    "sender_name": "Bob", "sender_type": "user", "sender_uid": "u_16"}
+        assert _with_speaker(with_uid)["content"] == "【Bob · u_16】hi"
         # 名字缺失 ⇒ 用 id（宁可留 id，也不留空）
         only_id = {"role": "user", "content": "hi", "sender_id": "ou_bob",
                    "sender_name": "", "sender_type": "user"}

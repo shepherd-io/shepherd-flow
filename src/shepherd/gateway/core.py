@@ -515,6 +515,9 @@ def _sender_fields(msg: Any, user: Any = None) -> dict[str, str]:
         "sender_id": sender_id,
         "sender_name": sender_name,
         "sender_type": sender_type or "user",
+        # 跨应用稳定的人：飞书入口是 uid（union_id 强 claim）；未识别时
+        # identity.user_id 回落 open_id，此时与 sender_id 相同，也不失真。
+        "sender_uid": str(getattr(msg, "user_id", "") or ""),
     }
 
 
@@ -527,7 +530,13 @@ def _with_speaker(message: dict) -> dict:
     """
     if (message.get("role") or "") == "assistant":
         return message
-    who = str(message.get("sender_name") or message.get("sender_id") or "").strip()
+    who = str(message.get("sender_name") or "").strip()
+    sid = str(message.get("sender_uid") or message.get("sender_id") or "").strip()
+    # 名字给人读，ID 给模型核对（同名不同人 / 改昵称都靠它）—— 两个都给。
+    if who and sid and sid != who:
+        who = f"{who} · {sid}"
+    elif not who:
+        who = sid
     if not who:
         return message
     out = dict(message)
@@ -691,6 +700,10 @@ class SessionManager:
         ("sender_id", "TEXT NOT NULL DEFAULT ''"),
         ("sender_name", "TEXT NOT NULL DEFAULT ''"),
         ("sender_type", "TEXT NOT NULL DEFAULT ''"),
+        # 统一身份 uid（迁移 032）：open_id 是**应用级**的，同一个人在不同
+        # 智能体下 open_id 不同；uid（union_id 强 claim）才是跨应用稳定的人。
+        # 三列并存 ⇒ 名字给人看、open_id 给接口用、uid 给跨智能体认人用。
+        ("sender_uid", "TEXT NOT NULL DEFAULT ''"),
     )
 
     def _ensure_binding_table(self) -> None:
@@ -1993,6 +2006,7 @@ class SessionManager:
         sender_id: str = "",
         sender_name: str = "",
         sender_type: str = "",
+        sender_uid: str = "",
     ) -> None:
         """Persist a message to the DB (no-op when db_path is None).
 
@@ -2025,11 +2039,12 @@ class SessionManager:
             conn.execute(
                 """INSERT INTO messages
                    (session_id, role, content, turn_number, origin,
-                    sender_id, sender_name, sender_type)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    sender_id, sender_name, sender_type, sender_uid)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id, role, content, turn, origin or "",
-                    str(sender_id or ""), str(sender_name or ""), str(sender_type or ""),
+                    str(sender_id or ""), str(sender_name or ""),
+                    str(sender_type or ""), str(sender_uid or ""),
                 ),
             )
             conn.execute(
@@ -2067,18 +2082,31 @@ class SessionManager:
                     "SELECT role, content, "
                     "COALESCE(sender_id, '') AS sender_id, "
                     "COALESCE(sender_name, '') AS sender_name, "
-                    "COALESCE(sender_type, '') AS sender_type "
+                    "COALESCE(sender_type, '') AS sender_type, "
+                    "COALESCE(sender_uid, '') AS sender_uid "
                     "FROM messages WHERE session_id = ? "
                     "ORDER BY created_at DESC, id DESC LIMIT ?",
                     (session_id, limit),
                 ).fetchall()
             except sqlite3.OperationalError:
-                # 极老库 / 外部工具恢复的库：发言人列还没补 ⇒ 退回既有形状
-                rows = conn.execute(
-                    "SELECT role, content FROM messages "
-                    "WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (session_id, limit),
-                ).fetchall()
+                # 老库：先试「有发言人、没 sender_uid」（030 已迁、032 未迁）
+                try:
+                    rows = conn.execute(
+                        "SELECT role, content, "
+                        "COALESCE(sender_id, '') AS sender_id, "
+                        "COALESCE(sender_name, '') AS sender_name, "
+                        "COALESCE(sender_type, '') AS sender_type "
+                        "FROM messages WHERE session_id = ? "
+                        "ORDER BY created_at DESC, id DESC LIMIT ?",
+                        (session_id, limit),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    # 极老库 / 外部工具恢复的库：发言人列还没补 ⇒ 退回既有形状
+                    rows = conn.execute(
+                        "SELECT role, content FROM messages "
+                        "WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+                        (session_id, limit),
+                    ).fetchall()
         rows.reverse()  # 取最近 limit 条，再反序为时间正序
         return [
             {
@@ -2087,6 +2115,7 @@ class SessionManager:
                 "sender_id": r["sender_id"] if "sender_id" in r.keys() else "",
                 "sender_name": r["sender_name"] if "sender_name" in r.keys() else "",
                 "sender_type": r["sender_type"] if "sender_type" in r.keys() else "",
+                "sender_uid": r["sender_uid"] if "sender_uid" in r.keys() else "",
             }
             for r in rows
         ]

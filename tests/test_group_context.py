@@ -299,8 +299,8 @@ def test_fourth_mention_sees_whole_topic_once(runtime, enabled):
 
     history_rows = manager.load_messages(session_id)
     rendered = [_with_speaker(row)["content"] for row in history_rows]
-    assert "【张三】第 1 条" in rendered
-    assert "【李四】第 2 条" in rendered
+    assert "【张三 · ou_alice】第 1 条" in rendered
+    assert "【李四 · ou_bob】第 2 条" in rendered
 
 
 # ── 2. 缺口标注：超时 / 失败 / 截断 ───────────────────────────────────
