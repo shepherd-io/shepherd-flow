@@ -62,6 +62,11 @@ END_REASON_TOKEN = "token"
 END_REASON_MANUAL_NEW = "manual_new"
 END_REASON_STORY_SWITCH = "story_switch"
 END_REASON_MODEL_SUGGESTED = "model_suggested"
+#: 会话**作用域键变更**（群话题从「按人」改成「按项目 × 话题」）⇒ 旧会话就地封存。
+#: 「可读不可续」：历史消息一条不删，只是不再被解析命中（见 docs/design/session-and-memory.md §2.1.2）。
+#: Session scope changed (group topic key gains the project dimension): the old
+#: session is sealed, never deleted — readable by id, no longer reusable.
+END_REASON_SCOPE_CHANGE = "scope_change"
 
 # 继承 root 的封存原因（自然延续）；其余为「主动割裂」→ 开新 root
 # Reasons that inherit the root (natural continuation). All others start a new root.
@@ -481,6 +486,44 @@ def _lookup_story_flow(story_id: str) -> str:
     return f"{flow}（flow_status={status or '未标'}）"
 
 
+def _sender_fields(msg: Any, user: Any = None) -> dict[str, str]:
+    """一条入站的**发言人三列**（迁移 030）· Sender columns for one inbound.
+
+    ``sender_id`` 缺失 ⇒ 回落统一用户键（``msg.user_id``）；``sender_name`` 缺失 ⇒
+    回落平台用户显示名；``sender_type`` 缺失 ⇒ ``user``。共享会话里模型靠它认人，
+    所以**能填就填满**，填不出来时宁可留 id 也不留空。
+    """
+    sender_id = str(getattr(msg, "sender_id", "") or "")
+    sender_name = str(getattr(msg, "sender_name", "") or "")
+    sender_type = str(getattr(msg, "sender_type", "") or "")
+    if not sender_id:
+        sender_id = str(getattr(msg, "user_id", "") or "")
+    if not sender_name and user is not None:
+        sender_name = str(getattr(user, "display_name", "") or "")
+    return {
+        "sender_id": sender_id,
+        "sender_name": sender_name,
+        "sender_type": sender_type or "user",
+    }
+
+
+def _with_speaker(message: dict) -> dict:
+    """给历史消息补**发言人前缀**（只用于多人共享的群话题会话）.
+
+    共享会话不再按人拆开 ⇒ 模型看到的是一段混着多个人的对话。不加前缀，
+    模型会把 A 的话当成 B 说的（"上下文可见" ≠ "身份可辨"）。
+    assistant 行（智能体自己的回复）不加：那是本体的声音，不是某个成员。
+    """
+    if (message.get("role") or "") == "assistant":
+        return message
+    who = str(message.get("sender_name") or message.get("sender_id") or "").strip()
+    if not who:
+        return message
+    out = dict(message)
+    out["content"] = f"【{who}】{message.get('content') or ''}"
+    return out
+
+
 # ═══════════════════════════════════════════════════════
 # SessionManager
 # ═══════════════════════════════════════════════════════
@@ -598,6 +641,47 @@ class SessionManager:
                     PRIMARY KEY (profile_id, user_id, chat_type, topic_id)
                 )"""
 
+    #: 群话题**项目域**绑定（第五维）· Project-scoped group-topic bindings.
+    #:
+    #: 会话键 = `profile × project × topic`（**不含 user**）：群话题是**多人共享**
+    #: 的一段对话，谁在说话由 `messages.sender_*` 逐条记录，而不是靠把人拆进不同会话。
+    #: 为什么另起一张表：老表 `session_bindings` / `session_topic_bindings` 的主键里带
+    #: `user_id`，共享会话放不进去；改主键只能 DROP + 重建（老数据作废）。
+    #: 新表 ⇒ 老库一个字节不动，回滚时它只是没人读的孤儿表（可 DROP，也可留着）。
+    #: 为什么**必须**有 project：共享上下文跨人可见，需要一个命名空间界定「哪一群人 /
+    #: 哪个项目」；未绑定项目 ⇒ 解析拿不到项目 ⇒ 回落现有键（per-user），
+    #: 见 `docs/design/project-binding.md` §七 C3。
+    _SHARED_BINDINGS_DDL = """CREATE TABLE IF NOT EXISTS session_shared_bindings (
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL,
+                    chat_id TEXT NOT NULL DEFAULT '',
+                    topic_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                    PRIMARY KEY (profile_id, project_id, topic_id)
+                )"""
+
+    #: 话题 → 群 的**唯一**归属 · One topic belongs to exactly one chat.
+    #:
+    #: 一致性校验表：同一个 `topic_id` 出现在**另一个**群里 = 键冲突（话题是会话边界，
+    #: 串群就等于让 A 群读到 B 群的对话）⇒ 拒绝并告警，不建会话、不进模型。
+    _TOPIC_CHAT_BINDING_DDL = """CREATE TABLE IF NOT EXISTS topic_chat_binding (
+                    topic_id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    bound_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+                )"""
+
+    #: `messages` 的发言人列（迁移 030）· Sender columns on messages.
+    #:
+    #: 共享会话**必须**逐条记发言人：会话不再按人拆开，模型只能从这里知道「谁说的」。
+    #: `sender_id` = 平台侧 id（飞书 `open_id`，与工具层 `human:<open_id>` 同源）；
+    #: `sender_type` = `user` / `bot` / `app`（飞书语义）；`sender_name` 能取到才填。
+    _MESSAGE_SENDER_COLUMNS: tuple[tuple[str, str], ...] = (
+        ("sender_id", "TEXT NOT NULL DEFAULT ''"),
+        ("sender_name", "TEXT NOT NULL DEFAULT ''"),
+        ("sender_type", "TEXT NOT NULL DEFAULT ''"),
+    )
+
     def _ensure_binding_table(self) -> None:
         """幂等建表 / 换表：``session_bindings`` 主键 = ``(profile_id, user_id, chat_type)``。
 
@@ -645,7 +729,26 @@ class SessionManager:
                     )
             # 群聊话题绑定（新增维度，幂等；老数据不受影响）
             conn.execute(self._TOPIC_BINDINGS_DDL)
+            # 群话题 × 项目（共享会话）+ 话题归属校验（迁移 030；同样只加表）
+            conn.execute(self._SHARED_BINDINGS_DDL)
+            conn.execute(self._TOPIC_CHAT_BINDING_DDL)
+            # 发言人列：共享会话只能靠它回答「谁说的」
+            self._ensure_message_sender_columns(conn)
             conn.commit()
+
+    def _ensure_message_sender_columns(self, conn: sqlite3.Connection) -> bool:
+        """``messages`` 补发言人列（迁移 030）。幂等；表不存在 ⇒ 什么都不做。
+
+        Returns:
+            ``messages`` 表在本库是否存在（调用方据此判断能不能写这几列）。
+        """
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
+        if not cols:
+            return False
+        for name, ddl in self._MESSAGE_SENDER_COLUMNS:
+            if name not in cols:
+                conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {ddl}")
+        return True
 
     def _ensure_session_scope_columns(self, conn: sqlite3.Connection) -> bool:
         """``sessions`` 的会话作用域列（迁移 027）：``chat_id`` + 三列复合索引。
@@ -665,6 +768,16 @@ class SessionManager:
         # DM 与既有单话题群聊因此**照旧命中**（口径与接线前逐字一致）。
         if "topic_id" not in cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN topic_id TEXT DEFAULT ''")
+        # 项目域（迁移 030）：群话题共享会话的键维度；老行取默认 '' = 「无项目」
+        # ⇒ 现有键的查询（`project_id = ''` 不参与）逐字不变。
+        if "project_id" not in cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN project_id TEXT DEFAULT ''")
+        # 世代（迁移 030）：同一作用域下第几段会话。旧会话「可读不可续」靠它数账：
+        # 封存只置 ended_at，世代递增让「这是第几段」可查；老行默认 1。
+        if "generation" not in cols:
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN generation INTEGER NOT NULL DEFAULT 1"
+            )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_scope "
             "ON sessions(profile_id, user_id, chat_id, updated_at)"
@@ -672,6 +785,10 @@ class SessionManager:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_topic_scope "
             "ON sessions(profile_id, user_id, chat_id, topic_id, updated_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_project_scope "
+            "ON sessions(profile_id, project_id, topic_id, updated_at)"
         )
         return True
 
@@ -769,6 +886,14 @@ class SessionManager:
             except sqlite3.OperationalError:
                 # 话题表还没建（极老库 / 外部工具备份恢复）⇒ 无可摘，不是错误
                 logger.debug("SessionManager: session_topic_bindings absent; skip")
+            # 共享绑定（项目域群话题）按**会话**摘：共享会话不带 user 维度
+            try:
+                conn.execute(
+                    "DELETE FROM session_shared_bindings WHERE session_id = ?",
+                    (session_id,),
+                )
+            except sqlite3.OperationalError:
+                logger.debug("SessionManager: session_shared_bindings absent; skip")
 
     # ── 群聊话题绑定 · Per-topic sticky bindings ──────────────────
     # 与 `session_bindings` 同一语义、多一维 topic_id。私聊/无话题的入站**不**写
@@ -836,6 +961,233 @@ class SessionManager:
             return
         self._bind_session(profile_id, user_id, session_id, chat_type)
 
+    # ── 群话题 × 项目（多人共享会话）· Project-scoped topic bindings ──────
+    #
+    # 键 = `profile × project × topic`（**不含 user**）。共享的是**上下文的可见性**，
+    # 不是「把所有人当成一个人」：每句话的发言人在 `messages.sender_*` 上，
+    # 模型读历史时靠它分辨谁在说话（见 `_process_for_profile`）。
+
+    @staticmethod
+    def _shared_cache_key(profile_id: str, project_id: str, topic_id: str) -> str:
+        """共享会话的热缓存键（前缀 ``shared:`` 与既有键空间隔开，一眼可辨）."""
+        return f"shared:{profile_id}:{project_id}:{topic_id}"
+
+    def resolve_project(self, chat_id: str) -> str:
+        """``chat_id → project_id``（**本库**的 ``project_groups``）；未绑定/失败 ⇒ ``''``.
+
+        ⚠️ 为什么不直接调 ``gateway.project_binding.resolve``：那个模块解析的是
+        ``paths.get_runtime_db_path()``（进程级路径），而会话表在 ``SessionManager.db_path``
+        上。两者在网关里是同一个文件，但在测试 / 多实例 / repair 副本里**可以不同** ——
+        「会话按 A 库、项目按 B 库」会解析出不属于本库的项目。所以这里只读**本库**。
+        """
+        cid = str(chat_id or "").strip()
+        if not cid or not self.db_path:
+            return ""
+        try:
+            with self._db_connect() as conn:
+                row = conn.execute(
+                    "SELECT project_id FROM project_groups WHERE chat_id = ?", (cid,)
+                ).fetchone()
+        except sqlite3.Error:
+            # 表不存在 / 库损坏 = 未绑定（正常状态），绝不因它把群消息打死
+            return ""
+        return str(row["project_id"] or "").strip() if row else ""
+
+    def ensure_topic_chat(self, topic_id: str, chat_id: str) -> bool:
+        """话题 → 群 一致性校验（首次登记）。返回 ``False`` = **同一话题属于别的群**.
+
+        为什么不静默接受：话题是会话边界，键里没有 chat_id（chat 由本表反查）。
+        同一个 ``topic_id`` 出现在两个群里 = 两边会争用同一段会话 ⇒ 串群。
+        拒绝是**唯一安全**动作：调用方（网关管线）应当**不建会话、不进模型**并告警。
+
+        基础设施失败（表缺 / 库损坏）⇒ 放行并 warning：那是「校验做不了」，
+        不是「校验不通过」—— 拿一个坏库把所有群消息拦死，代价远大于一次串群风险。
+        """
+        tid = str(topic_id or "").strip()
+        cid = str(chat_id or "").strip()
+        if not tid or not cid or not self.db_path:
+            return True
+        try:
+            with self._db_connect() as conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO topic_chat_binding (topic_id, chat_id) "
+                    "VALUES (?, ?)",
+                    (tid, cid),
+                )
+                row = conn.execute(
+                    "SELECT chat_id FROM topic_chat_binding WHERE topic_id = ?", (tid,)
+                ).fetchone()
+                conn.commit()
+        except sqlite3.Error as exc:
+            logger.warning(
+                "SessionManager: topic_chat_binding 校验失败（放行，不拦消息）: %s", exc
+            )
+            return True
+        owner = str(row["chat_id"] or "") if row else cid
+        if owner != cid:
+            logger.warning(
+                "SessionManager: 话题归属冲突 —— topic=%s 已属于 chat=%s，"
+                "本条来自 chat=%s ⇒ 拒绝处理（跨群串线）",
+                tid, owner, cid,
+            )
+            return False
+        return True
+
+    def _bound_shared_session(
+        self, profile_id: str, project_id: str, topic_id: str
+    ) -> Optional[str]:
+        """``(智能体, 项目, 话题)`` 的粘性会话（没有 → ``None``）."""
+        if not self.db_path or not profile_id or not project_id or not topic_id:
+            return None
+        try:
+            with self._db_connect() as conn:
+                row = conn.execute(
+                    "SELECT session_id FROM session_shared_bindings "
+                    "WHERE profile_id = ? AND project_id = ? AND topic_id = ?",
+                    (profile_id, project_id, topic_id),
+                ).fetchone()
+        except sqlite3.Error:
+            return None
+        return row["session_id"] if row else None
+
+    def _bind_shared_session(
+        self,
+        profile_id: str,
+        project_id: str,
+        chat_id: str,
+        topic_id: str,
+        session_id: str,
+    ) -> None:
+        """写共享绑定（智能体 + 项目 + 话题 → 会话）."""
+        if not self.db_path or not profile_id or not project_id or not topic_id:
+            return
+        with self._db_connect() as conn:
+            conn.execute(
+                "INSERT INTO session_shared_bindings"
+                "(profile_id, project_id, chat_id, topic_id, session_id, updated_at) "
+                "VALUES (?,?,?,?,?,datetime('now','localtime')) "
+                "ON CONFLICT(profile_id, project_id, topic_id) DO UPDATE SET "
+                "chat_id=excluded.chat_id, session_id=excluded.session_id, "
+                "updated_at=excluded.updated_at",
+                (profile_id, project_id, chat_id or "", topic_id, session_id),
+            )
+
+    def _unbind_shared_session(self, session_id: str) -> None:
+        """按会话摘共享绑定（``session_id`` 全局唯一 ⇒ 不必带 profile）."""
+        if not self.db_path:
+            return
+        with self._db_connect() as conn:
+            try:
+                conn.execute(
+                    "DELETE FROM session_shared_bindings WHERE session_id = ?",
+                    (session_id,),
+                )
+            except sqlite3.OperationalError:
+                logger.debug("SessionManager: session_shared_bindings absent; skip")
+
+    def is_shared_session(self, session_id: str) -> bool:
+        """这段会话是否**多人共享**（项目域群话题会话 = 有 project 且有 topic）."""
+        if not self.db_path or not session_id:
+            return False
+        try:
+            with self._db_connect() as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(project_id, '') AS p, "
+                    "COALESCE(topic_id, '') AS t FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+        except sqlite3.Error:
+            return False
+        return bool(row and row["p"] and row["t"])
+
+    def _seal_scope_change(
+        self, profile_id: str, project_id: str, chat_id: str, topic_id: str
+    ) -> list[str]:
+        """把**旧键**（per-user 话题会话，``project_id = ''``）在同一对话/话题下封存。
+
+        「旧会话可读不可续」的落地：只置 ``ended_at`` + ``end_reason='scope_change'``，
+        一条消息都不删；解析路径因此不再命中它们，``load_messages`` 照旧可读。
+
+        Returns:
+            被封存的会话 id（调用方用于清热缓存 / 收尾具现）。
+        """
+        if not self.db_path or not topic_id:
+            return []
+        try:
+            with self._db_connect() as conn:
+                rows = conn.execute(
+                    "SELECT id FROM sessions WHERE chat_id = ? "
+                    "AND COALESCE(topic_id, '') = ? AND COALESCE(project_id, '') = '' "
+                    "AND ended_at IS NULL",
+                    (chat_id or "", topic_id),
+                ).fetchall()
+                ids = [str(r["id"]) for r in rows]
+                if ids:
+                    conn.execute(
+                        "UPDATE sessions SET ended_at = datetime('now','localtime'), "
+                        "end_reason = ? WHERE chat_id = ? AND COALESCE(topic_id, '') = ? "
+                        "AND COALESCE(project_id, '') = '' AND ended_at IS NULL",
+                        (END_REASON_SCOPE_CHANGE, chat_id or "", topic_id),
+                    )
+                    conn.commit()
+        except sqlite3.Error as exc:
+            logger.warning("SessionManager: scope_change 封存失败: %s", exc)
+            return []
+        if ids:
+            logger.info(
+                "SessionManager: 旧群话题会话封存 scope_change %d 条（chat=%s topic=%s project=%s）",
+                len(ids), chat_id, topic_id, project_id,
+            )
+        return ids
+
+    def _seal_shared_scope(
+        self,
+        profile_id: str,
+        project_id: str,
+        chat_id: str,
+        topic_id: str,
+        reason: str,
+    ) -> list[str]:
+        """封存某项目域话题下**全部未封存**的共享会话（只置 ended_at，不删消息）.
+
+        ``profile_id`` 为空 = 不限智能体（``/new`` 在路由前拿不到 profile 的既有语义）。
+        Returns: 被封存的会话 id 列表。
+        """
+        if not self.db_path or not project_id or not topic_id:
+            return []
+        sql = (
+            "SELECT id FROM sessions WHERE project_id = ? AND chat_id = ? "
+            "AND COALESCE(topic_id, '') = ? AND ended_at IS NULL"
+        )
+        params: list[Any] = [project_id, chat_id or "", topic_id]
+        if profile_id:
+            sql += " AND profile_id = ?"
+            params.append(profile_id)
+        try:
+            with self._db_connect() as conn:
+                ids = [str(r["id"]) for r in conn.execute(sql, tuple(params)).fetchall()]
+                if not ids:
+                    return []
+                upd = (
+                    "UPDATE sessions SET ended_at = datetime('now','localtime'), "
+                    "end_reason = ? WHERE project_id = ? AND chat_id = ? "
+                    "AND COALESCE(topic_id, '') = ? AND ended_at IS NULL"
+                )
+                upd_params: list[Any] = [reason, project_id, chat_id or "", topic_id]
+                if profile_id:
+                    upd += " AND profile_id = ?"
+                    upd_params.append(profile_id)
+                conn.execute(upd, tuple(upd_params))
+                conn.commit()
+        except sqlite3.Error as exc:
+            logger.warning("SessionManager: 共享会话封存失败: %s", exc)
+            return []
+        logger.info(
+            "SessionManager: 封存共享会话 %d 条（reason=%s chat=%s topic=%s）",
+            len(ids), reason, chat_id, topic_id,
+        )
+        return ids
+
     # ── Schema / 血缘辅助 · Lineage helpers ──────
 
     def ensure_schema(self) -> None:
@@ -892,6 +1244,8 @@ class SessionManager:
                 conn.execute("ALTER TABLE sessions ADD COLUMN end_reason TEXT")
             # 027：会话作用域列（chat_id）—— 老库补列 + 三维复合索引
             self._ensure_session_scope_columns(conn)
+            # 030：消息发言人列 —— 共享会话的「谁说的」只能落在这里
+            self._ensure_message_sender_columns(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id)"
             )
@@ -1115,6 +1469,7 @@ class SessionManager:
         profile_id: str = "",
         legacy_user_ids: tuple[str, ...] = (),
         topic_id: str = "",
+        project_id: str = "",
     ) -> str:
         """Return an existing session id or create a new one.
 
@@ -1129,6 +1484,10 @@ class SessionManager:
                 非空 ⇒ 缓存键 / 粘性绑定 / DB 活跃查询都多一维 —— **不同话题
                 绝不共用同一段会话**（群聊里两个人各开一个话题，是两段对话）。
                 空 ⇒ 与接线前**逐字一致**（老库、私聊、单话题群聊全不受影响）。
+            project_id: **项目域**（群 → 项目绑定解析出来的 ``project_id``）。
+                非空 + 群聊 + 有话题 ⇒ 会话键改为 ``profile × project × topic``：
+                话题是**多人共享**的一段对话（谁在说话记在 ``messages.sender_*``）。
+                空 ⇒ **回落现有键**（per-user）—— 未绑定项目不是故障，也不拦消息。
 
         Returns:
             A session id string (UUID).
@@ -1138,8 +1497,20 @@ class SessionManager:
         chat_type = (chat_type or "dm").strip() or "dm"
         # 话题维度：空串 = 无话题（老口径）；有值时按话题隔离。
         topic_id = (topic_id or "").strip() if isinstance(topic_id, str) else ""
+        project_id = (project_id or "").strip() if isinstance(project_id, str) else ""
+        # 共享会话判据：**群聊 + 话题 + 项目域**（键 = 智能体 × 项目 × 话题）。
+        # 私聊没有话题、整群共享（session_scope=chat）没有话题、未绑定项目没有项目域
+        # ⇒ 一律走**现有键**（逐字不变）。
+        is_shared = bool(
+            profile_id and project_id and topic_id and chat_type == "group"
+        )
         # 四维键：哪个智能体 + 谁 + 哪个对话 + 哪个话题。缺一维就不是「同一段对话」。
-        key = self._cache_key(profile_id, user_id, chat_id, topic_id)
+        # 共享会话的键里**没有 user**：话题是多人共享的一段对话。
+        key = (
+            self._shared_cache_key(profile_id, project_id, topic_id)
+            if is_shared
+            else self._cache_key(profile_id, user_id, chat_id, topic_id)
+        )
         now = time.time()
         # fail-closed 安全底线：路由前调用（profile_id=""）时，这条入站只知道
         # 「谁」，不知道「哪个智能体」⇒ **不得复用任何已有会话**，只允许开新会话。
@@ -1156,6 +1527,33 @@ class SessionManager:
         #    → always open a brand-new session (even if a reuse candidate exists).
         # 待处理「开新 root」请求 → 跳过复用，直接开新会话。
         pending_reason = self._new_root_request.pop(user_id, None)
+
+        # 0.4 共享会话（群话题 × 项目）：键里没有 user ⇒ 复用判定与身份无关。
+        #     「谁在说话」是消息级事实（`messages.sender_*`），不是会话级事实。
+        if is_shared:
+            shared_id = self._resolve_shared_session(
+                profile_id=profile_id,
+                project_id=project_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                topic_id=topic_id,
+                key=key,
+                user_id=user_id,
+                now=now,
+                pending_reason=pending_reason,
+            )
+            if shared_id:
+                return shared_id
+            return self._create_shared_session(
+                profile_id=profile_id,
+                project_id=project_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                topic_id=topic_id,
+                key=key,
+                user_id=user_id,
+                now=now,
+            )
 
         # 0.5 Identity-sticky session: 同一个人 → 同一段对话（跨通道：飞书 / 网页）。
         #     ⚠️ 身份粘性**让位给 TTL**：绑定只说明「还是同一段对话」，不说明
@@ -1326,6 +1724,187 @@ class SessionManager:
 
         return session_id
 
+    def _resolve_shared_session(
+        self,
+        *,
+        profile_id: str,
+        project_id: str,
+        chat_id: str,
+        chat_type: str,
+        topic_id: str,
+        key: str,
+        user_id: str,
+        now: float,
+        pending_reason: Optional[str],
+    ) -> str:
+        """共享会话（``profile × project × topic``）的复用判定；无可用 ⇒ ``''``.
+
+        四步与既有路径同构（热缓存 → 绑定表 → DB 活跃 → 遗弃回收），差别只有一条：
+        **不按 user 过滤**（共享会话本来就和「谁」无关）。
+
+        ``pending_reason`` 非空（``/new`` / story 切换 / 模型建议）⇒ 显式割裂：
+        封存本作用域所有未封存的会话（**含其他人的**：/new 的语义就是「这个话题
+        重新开始」），再开新一代。
+        """
+        if pending_reason is not None:
+            sealed = self._seal_shared_scope(
+                profile_id, project_id, chat_id, topic_id, pending_reason
+            )
+            for sid in sealed:
+                self._forget_cached_session(sid)
+                self._unbind_shared_session(sid)
+                self._end_avatar_incarnation(sid, reason=pending_reason)
+            self._sessions.pop(key, None)
+            return ""
+
+        # 1. 热缓存
+        rec = self._sessions.get(key)
+        if rec is not None:
+            if now - rec.last_active < self.ttl:
+                rec.last_active = now
+                rec.message_count += 1
+                return rec.session_id
+            self._seal_record(rec, END_REASON_TTL, rec.user_id or user_id, key)
+
+        if not self.db_path:
+            return ""
+
+        # 2. 粘性绑定（智能体 + 项目 + 话题）
+        bound = self._bound_shared_session(profile_id, project_id, topic_id)
+        if bound:
+            with self._db_connect() as conn:
+                row = conn.execute(
+                    "SELECT root_session_id, updated_at, generation FROM sessions "
+                    "WHERE id = ? AND ended_at IS NULL",
+                    (bound,),
+                ).fetchone()
+            if row and self._db_activity_within_ttl(row["updated_at"], now):
+                self._sessions[key] = _SessionRecord(
+                    session_id=bound,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    last_active=now,
+                    root_session_id=row["root_session_id"] or bound,
+                    project_id=project_id,
+                    generation=int(row["generation"] or 1),
+                )
+                return bound
+            if row:
+                # 绑定指向的会话还开着但已超 TTL ⇒ 封存（不 return：下面开新一代）
+                self._seal_record(
+                    _SessionRecord(
+                        session_id=bound,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        chat_type=chat_type,
+                        last_active=now,
+                        root_session_id=row["root_session_id"] or bound,
+                        project_id=project_id,
+                    ),
+                    END_REASON_TTL,
+                    user_id,
+                    key,
+                )
+
+        # 3. 冷路径：**同一作用域**内最近活跃（不看 user）
+        with self._db_connect() as conn:
+            row = conn.execute(
+                "SELECT id, root_session_id, updated_at, generation FROM sessions "
+                "WHERE profile_id = ? AND project_id = ? AND chat_id = ? "
+                "AND COALESCE(topic_id, '') = ? AND ended_at IS NULL "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (profile_id, project_id, chat_id, topic_id),
+            ).fetchone()
+        if row is not None:
+            sid = str(row["id"])
+            if self._db_activity_within_ttl(row["updated_at"], now):
+                self._sessions[key] = _SessionRecord(
+                    session_id=sid,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    last_active=now,
+                    root_session_id=row["root_session_id"] or sid,
+                    project_id=project_id,
+                    generation=int(row["generation"] or 1),
+                )
+                self._bind_shared_session(profile_id, project_id, chat_id, topic_id, sid)
+                return sid
+            self._seal_shared_scope(profile_id, project_id, chat_id, topic_id, END_REASON_TTL)
+
+        # 4. 旧键会话封存（旧会话可读不可续）—— 没找到可复用会话时做一次，
+        #    不删数据、不拦消息；只把「按人拆开的同话题会话」标成 scope_change。
+        legacy = self._seal_scope_change(profile_id, project_id, chat_id, topic_id)
+        for sid in legacy:
+            self._forget_cached_session(sid)
+        return ""
+
+    def _create_shared_session(
+        self,
+        *,
+        profile_id: str,
+        project_id: str,
+        chat_id: str,
+        chat_type: str,
+        topic_id: str,
+        key: str,
+        user_id: str,
+        now: float,
+    ) -> str:
+        """开一段新的共享会话（新世代）· Open a new generation of the shared session.
+
+        ``generation`` = 同一作用域下第几段会话（老行默认 1）：封存只置 ``ended_at``，
+        世代让「这是第几段」可查、也让运维一眼看出作用域切换过几次。
+        血缘（``root_session_id``）= 自身：跨人的 root 继承会把 A 的脉络挂到 B 头上。
+        """
+        generation = 1
+        if self.db_path:
+            with self._db_connect() as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(generation), 0) AS g FROM sessions "
+                    "WHERE profile_id = ? AND project_id = ? AND chat_id = ? "
+                    "AND COALESCE(topic_id, '') = ?",
+                    (profile_id, project_id, chat_id, topic_id),
+                ).fetchone()
+                generation = int((row["g"] if row else 0) or 0) + 1
+        session_id = str(uuid.uuid4())
+        self._sessions[key] = _SessionRecord(
+            session_id=session_id,
+            user_id=user_id,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            last_active=now,
+            root_session_id=session_id,
+            project_id=project_id,
+            generation=generation,
+        )
+        if self.db_path:
+            self._db_insert_session(
+                session_id,
+                user_id,
+                chat_id,
+                chat_type,
+                profile_id,
+                root_session_id=session_id,
+                parent_session_id=None,
+                topic_id=topic_id,
+                project_id=project_id,
+                generation=generation,
+            )
+            self._bind_shared_session(profile_id, project_id, chat_id, topic_id, session_id)
+        logger.info(
+            "SessionManager: 新共享会话 %s（%s × %s × %s，generation=%d）",
+            session_id, profile_id, project_id, topic_id, generation,
+        )
+        return session_id
+
+    def _forget_cached_session(self, session_id: str) -> None:
+        """把指向某会话的热缓存全部摘掉（封存后**不得**再被命中）."""
+        for cached_key, rec in list(self._sessions.items()):
+            if rec.session_id == session_id:
+                self._sessions.pop(cached_key, None)
+
     def _resolve_root_for_new(
         self, user_id: str, new_session_id: str
     ) -> tuple[str, Optional[str]]:
@@ -1371,11 +1950,19 @@ class SessionManager:
         role: str,
         content: str,
         origin: str = "",
+        *,
+        sender_id: str = "",
+        sender_name: str = "",
+        sender_type: str = "",
     ) -> None:
         """Persist a message to the DB (no-op when db_path is None).
 
         ``origin`` = 这条消息从哪个通道来的（feishu / web / flute / cli）。
         跨通道合并会话后，展示层要靠它区分「谁在哪个平台说的」。
+
+        ``sender_id`` / ``sender_name`` / ``sender_type`` = **发言人**
+        （迁移 030）。共享的群话题会话不再按人拆开，模型只能从这三列知道
+        「这句话是谁说的」；私聊照旧填（多三列，不改任何既有行为）。
         """
         if not self.db_path:
             return
@@ -1386,6 +1973,9 @@ class SessionManager:
                 except sqlite3.OperationalError:
                     pass
                 self._origin_col_checked = True
+            if not getattr(self, "_sender_cols_checked", False):
+                self._ensure_message_sender_columns(conn)
+                self._sender_cols_checked = True
             # Get current turn number
             row = conn.execute(
                 "SELECT COALESCE(MAX(turn_number), 0) FROM messages WHERE session_id = ?",
@@ -1394,9 +1984,14 @@ class SessionManager:
             turn = (row[0] if row else 0) + 1
 
             conn.execute(
-                """INSERT INTO messages (session_id, role, content, turn_number, origin)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (session_id, role, content, turn, origin or ""),
+                """INSERT INTO messages
+                   (session_id, role, content, turn_number, origin,
+                    sender_id, sender_name, sender_type)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id, role, content, turn, origin or "",
+                    str(sender_id or ""), str(sender_name or ""), str(sender_type or ""),
+                ),
             )
             conn.execute(
                 "UPDATE sessions SET updated_at = datetime('now','localtime'), "
@@ -1409,24 +2004,53 @@ class SessionManager:
         session_id: str,
         limit: int = 500,
     ) -> list[dict[str, str]]:
-        """Load session messages from DB, ordered by insertion.
+        """Load session messages from DB, ordered by ``(created_at, id)``.
 
         Returns the most recent *limit* messages in chronological order
         (oldest first).  ``limit`` is a safety valve, NOT context management
         — compression decides what to keep vs. summarize.
+
+        排序键 = ``(create_time, message_id)``：``created_at`` 是**秒级**，同一秒里的
+        多条消息靠自增 ``id``（= 插入序 = 平台消息序）定先后。只按 ``id`` 排会在
+        「压缩 / 回填 / 跨通道合并」把行插入顺序打乱时出错，只按时间排则同秒并列。
+
+        每条消息带**发言人**（``sender_id`` / ``sender_name`` / ``sender_type``）：
+        共享的群话题会话靠它区分「谁说的」。老库这三列为 ``''``（迁移前写入的消息-
+        本来就没有发言人维度，不回填 —— 猜一个等于把脏数据固化）。
 
         Returns an empty list when db_path is None or session not found.
         """
         if not self.db_path:
             return []
         with self._db_connect() as conn:
-            rows = conn.execute(
-                """SELECT role, content FROM messages
-                   WHERE session_id = ? ORDER BY id DESC LIMIT ?""",
-                (session_id, limit),
-            ).fetchall()
+            try:
+                rows = conn.execute(
+                    "SELECT role, content, "
+                    "COALESCE(sender_id, '') AS sender_id, "
+                    "COALESCE(sender_name, '') AS sender_name, "
+                    "COALESCE(sender_type, '') AS sender_type "
+                    "FROM messages WHERE session_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                # 极老库 / 外部工具恢复的库：发言人列还没补 ⇒ 退回既有形状
+                rows = conn.execute(
+                    "SELECT role, content FROM messages "
+                    "WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
         rows.reverse()  # 取最近 limit 条，再反序为时间正序
-        return [{"role": r["role"], "content": r["content"]} for r in rows]
+        return [
+            {
+                "role": r["role"],
+                "content": r["content"],
+                "sender_id": r["sender_id"] if "sender_id" in r.keys() else "",
+                "sender_name": r["sender_name"] if "sender_name" in r.keys() else "",
+                "sender_type": r["sender_type"] if "sender_type" in r.keys() else "",
+            }
+            for r in rows
+        ]
 
     def maybe_end(
         self,
@@ -1527,6 +2151,27 @@ class SessionManager:
         Returns True if a session was found and ended, False otherwise.
         """
         topic_id = (topic_id or "").strip()
+        # ── 共享会话（群话题 × 项目）：键里没有 user ⇒ 直接按作用域封存 ──
+        # `/new` 的语义是「这个话题重新开始」，所以同话题下的共享会话全封（含别人的）；
+        # 旧键（per-user）会话由下面的既有路径处理，两条互不干扰。
+        shared_sealed: list[str] = []
+        if topic_id and self.db_path:
+            _project = self.resolve_project(chat_id)
+            if _project:
+                shared_sealed = self._seal_shared_scope(
+                    profile_id, _project, chat_id, topic_id, end_reason
+                )
+        if shared_sealed:
+            for sid in shared_sealed:
+                self._forget_cached_session(sid)
+                self._unbind_shared_session(sid)
+                self._end_avatar_incarnation(sid, reason=end_reason)
+            if end_reason in _NEW_ROOT_REASONS:
+                self._new_root_request[user_id] = end_reason
+            else:
+                self._last_sealed_root[user_id] = shared_sealed[-1]
+            return True
+
         key = self._cache_key(profile_id, user_id, chat_id, topic_id)
         # Drop the in-memory record if present (cache may be empty after restart).
         record = self._sessions.pop(key, None)
@@ -1994,6 +2639,8 @@ class SessionManager:
         root_session_id: Optional[str] = None,
         parent_session_id: Optional[str] = None,
         topic_id: str = "",
+        project_id: str = "",
+        generation: int = 1,
     ) -> None:
         """INSERT a new session row."""
         platform = "feishu"  # Default; could be parameterized
@@ -2002,10 +2649,11 @@ class SessionManager:
         with self._db_connect() as conn:
             conn.execute(
                 """INSERT INTO sessions
-                   (id, profile_id, user_id, chat_id, topic_id, platform, mode,
-                    root_session_id, parent_session_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, profile_id, user_id, chat_id, topic_id, project_id,
+                    generation, platform, mode, root_session_id, parent_session_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (session_id, profile_id, user_id, chat_id or "", topic_id or "",
+                 project_id or "", int(generation or 1),
                  platform, mode, root, parent_session_id),
             )
 
@@ -2017,6 +2665,7 @@ class _SessionRecord:
         "session_id", "user_id", "chat_id", "chat_type",
         "last_active", "message_count",
         "root_session_id", "parent_session_id", "end_reason",
+        "project_id", "generation",
     )
 
     def __init__(
@@ -2029,6 +2678,8 @@ class _SessionRecord:
         root_session_id: Optional[str] = None,
         parent_session_id: Optional[str] = None,
         end_reason: Optional[str] = None,
+        project_id: str = "",
+        generation: int = 1,
     ):
         self.session_id = session_id
         self.user_id = user_id
@@ -2040,6 +2691,9 @@ class _SessionRecord:
         self.root_session_id = root_session_id or session_id
         self.parent_session_id = parent_session_id
         self.end_reason = end_reason
+        # 项目域与世代（共享会话用；私聊 / 老键恒 "":1）
+        self.project_id = project_id
+        self.generation = generation
 
 
 # ═══════════════════════════════════════════════════════
@@ -2686,6 +3340,24 @@ class GatewayCore:
         anchor = topic if policy.reply_in_thread else ""
         return session_topic, anchor
 
+    def _project_for_session(self, msg: InboundMessage, topic_id: str) -> str:
+        """群话题会话的**项目域** · Project domain for a group-topic session.
+
+        只有「群聊 + 话题会话」才需要项目维度（私聊 / 整群共享会话的键里没有
+        project）。未绑定 / 表缺 / 库坏 ⇒ ``''`` ⇒ ``SessionManager`` 走**现有键**
+        （per-user）—— 未绑定是正常状态，绝不因此拒绝消息。
+
+        解析走 ``SessionManager.resolve_project``（读**本库**的 ``project_groups``）：
+        会话在哪个库解析项目就在哪个库解析，避免「会话按 A 库、项目按 B 库」。
+        """
+        if not topic_id or (msg.chat_type or "") != "group":
+            return ""
+        try:
+            return self.session_manager.resolve_project(msg.chat_id)
+        except Exception:  # noqa: BLE001 - 解析失败 = 未绑定，不拦消息
+            logger.debug("GatewayCore: project resolve failed", exc_info=True)
+            return ""
+
     async def process(
         self,
         raw_request: dict,
@@ -3046,6 +3718,20 @@ class GatewayCore:
         # 🔴 必须在这里算：建会话在**本函数**，`process()` 算的那份是给锚点用的
         #    —— 两处同源同判据（同一个 helper），不会各算一套。
         _topic_for_session, _ = self._chat_scope(msg)
+        # 话题归属一致性校验（迁移 030）：同一个话题只属于一个群。
+        # 冲突 ⇒ **拒绝处理**（不建会话、不进模型、不回复）并告警 —— 这是跨群串线，
+        # 静默放行等于让 A 群读到 B 群的对话。基础设施失败不拦（校验做不了 ≠ 不通过）。
+        if _topic_for_session and not self.session_manager.ensure_topic_chat(
+            _topic_for_session, msg.chat_id
+        ):
+            logger.warning(
+                "GatewayCore: inbound rejected — topic/chat mismatch "
+                "（topic=%s chat=%s message=%s）",
+                _topic_for_session, msg.chat_id, msg.message_id,
+            )
+            return results
+        # 项目域：群话题会话键 = 智能体 × 项目 × 话题（未绑定 ⇒ '' ⇒ 回落现有键）
+        _project_for_session = self._project_for_session(msg, _topic_for_session)
         try:
             for profile_id in profiles:
                 # ── ⓪ 兜底闸：跨会话风暴熔断（P0 · 设计 §L2.5）─────────────
@@ -3073,6 +3759,8 @@ class GatewayCore:
                     # 群聊话题：不同话题 = 不同会话（私聊恒为空 ⇒ 与接线前逐字一致）
                     # session_scope=chat 时 `_topic_for_session` 为空 ⇒ 整群一个会话
                     topic_id=_topic_for_session,
+                    # 项目域：非空 ⇒ 会话键 = 智能体 × 项目 × 话题（多人共享一段对话）
+                    project_id=_project_for_session,
                 )
                 current_session_id = session_id
 
@@ -3131,7 +3819,7 @@ class GatewayCore:
                 try:
                     self.session_manager.save_message(
                         current_session_id, "user", msg.content or "(empty)",
-                        origin=msg.platform,
+                        origin=msg.platform, **_sender_fields(msg, user),
                     )
                 except Exception:
                     pass
@@ -3181,7 +3869,8 @@ class GatewayCore:
         """
         # Save user message to DB（延后到本段处理结束后，确保 load 历史时当前消息未落库）
         self.session_manager.save_message(
-            session_id, "user", msg.content or "(empty)", origin=msg.platform
+            session_id, "user", msg.content or "(empty)", origin=msg.platform,
+            **_sender_fields(msg, user),
         )
 
         # Save assistant response and trigger Gate on session end
@@ -3189,8 +3878,11 @@ class GatewayCore:
 
         if isinstance(result, dict) and result.get("response"):
             # Save assistant response to DB
+            # 发言人 = 本 profile（本体）：共享会话里「智能体的话」与「成员的话」
+            # 必须一眼可分，否则回读历史时会把回复当成某个成员说的。
             self.session_manager.save_message(
-                session_id, "assistant", result["response"], origin=msg.platform
+                session_id, "assistant", result["response"], origin=msg.platform,
+                sender_id=profile_id, sender_name=profile_id, sender_type="bot",
             )
             self.reporter.response_ready(chars=len(result["response"]))
 
@@ -3460,6 +4152,11 @@ class GatewayCore:
 
         # Build context — load session history from DB
         session_history = self.session_manager.load_messages(session_id)
+        # 共享会话（项目域群话题）：一句混着多人的对话 ⇒ 逐条补发言人前缀，
+        # 否则模型会把 A 的话当成 B 说的。私聊 / 老键会话 `shared=False` ⇒ 逐字不变。
+        shared_session = self.session_manager.is_shared_session(session_id)
+        if shared_session:
+            session_history = [_with_speaker(m) for m in session_history]
 
         # Load profile config to extract model_name for ToolUseEnforcer
         profile_config = await self._load_config(profile_id)
@@ -3480,6 +4177,16 @@ class GatewayCore:
         # ── Flute request 吸入（统一触发源）──
         # 仅 request 建 Story；回复类类型绑既有 Story（见 _flute_request_intake）。
         user_message = msg.content
+        if shared_session:
+            # 共享会话：本条发言人也带上（历史已经带，当前这条不带 = 模型认不出是谁在问）
+            _who = (
+                str(getattr(msg, "sender_name", "") or "")
+                or str(getattr(user, "display_name", "") or "")
+                or str(getattr(msg, "sender_id", "") or "")
+                or str(getattr(msg, "user_id", "") or "")
+            )
+            if _who:
+                user_message = f"【{_who}】{user_message}"
         _request_intake = await _flute_request_intake(msg)
         if _request_intake:
             user_message = f"{_request_intake}{user_message}"

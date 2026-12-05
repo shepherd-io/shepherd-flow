@@ -947,6 +947,15 @@ class FeishuAdapter(PlatformAdapter):
             timestamp=float(msg.get("create_time", "0")) / 1000.0
             if msg.get("create_time")
             else time.time(),
+            # 发言人（迁移 030）：共享的群话题会话只能靠它认人。
+            # 平台不保证给名字（消息事件通常只有 id）⇒ 名字能取就取，取不到留空。
+            sender_id=sender_id or "",
+            sender_name=str(
+                sender.get("name")
+                or (sender.get("sender_id") or {}).get("name")
+                or ""
+            ),
+            sender_type=str(sender.get("sender_type") or "user"),
         )
 
     async def extract_user(self, raw: dict) -> PlatformUser:

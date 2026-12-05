@@ -130,6 +130,21 @@ class InboundMessage:
     timestamp: float = 0.0
     """Unix timestamp of when the message was received/generated."""
 
+    sender_id: str = ""
+    """发言人**平台侧 id**（飞书 = ``open_id``；与 ``human:<open_id>`` 同源）.
+
+    与 :attr:`user_id`（跨应用统一的 uid）并列：uid 回答「是谁」，平台 id 回答
+    「哪个应用里的哪个账号」—— 展示名 / 审批留痕 / 工具层的身份注入都用后者。
+    共享的群话题会话里，模型只能靠这三个 sender 字段分辨「谁说的」
+    （迁移 030 的 ``messages.sender_*``）。
+    """
+
+    sender_name: str = ""
+    """发言人显示名（平台能给才填；空串 = 只知道 id）."""
+
+    sender_type: str = ""
+    """发言人类型（飞书语义：``user`` / ``bot`` / ``app``；空串 = 未知）."""
+
 
 @dataclass
 class PlatformUser:

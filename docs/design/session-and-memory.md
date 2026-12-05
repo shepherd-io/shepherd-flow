@@ -33,6 +33,7 @@
 | `manual_new` | 用户显式要求开新会话 | **开新血缘**（用户视其为新起点） |
 | `story_switch` | 切换绑定的需求实体 | **开新血缘** |
 | `model_suggested` | 模型建议开新会话（用户确认） | **开新血缘** |
+| `scope_change` | 作用域键变了（群话题从「按人」切成「按项目共享」） | **开新血缘**（旧段只读） |
 
 **要点**：区分「被动中断」（超时/超预算）与「主动割裂」（用户或业务切换）——前者应可追溯地延续，后者应明确断开。
 
@@ -69,6 +70,39 @@
 - 跨 `chat_type` **不得复用** —— 群聊与私聊各自一段，互不覆盖。
 
 **历史行兼容（明确接受，不是 bug）**：`sessions.chat_id = ''` 的老行**不会**被三维查询命中 ⇒ 上线后每个老用户**第一次**说话会新开一段会话（仅此一次；之后按三维键正常复用）。取舍：宁可新开一段对话，也不要把归属不确定的历史粘到新的作用域上 —— 一次新会话的代价远小于串号。`session_bindings` 的存量行同样全部作废（见上）。
+
+### 2.1.2 群话题：项目域共享键（`profile × project × topic`）
+
+> 2026-12-05 · 项目绑定（`project_groups`，迁移 029）落地后补齐
+
+§2.1.1 的三维键在**群话题**里有一处结构性错配：话题本来就是**多人共享的一段对话**，而 `user_id` 进键 ⇒ 同一个话题被拆成 N 段，A 说的话 B 看不见，群里「同一个话题」事实上不连续。
+
+**键的自适应**（只在这一种语境变）：
+
+- **群 + 有话题 + 话题所属群已绑定项目** ⇒ 会话键 = `profile_id × project_id × topic_id`（**不含 `user_id`**），同一话题下所有人共用一段会话
+- 其余全部情形（私聊 / 无话题的群聊 / 未绑定项目的群话题 / 网页 / CLI）⇒ 走 §2.1.1 的既有键，**行为与接线前逐字一致**
+
+**「谁说的」从会话键下沉到消息**：共享之后模型必须能分辨发言人，否则会把 A 的话当成 B 说的（「上下文可见」≠「身份可辨」）：
+
+| 列 | 含义 | 来源 |
+|---|---|---|
+| `messages.sender_id` | 平台侧发言人 id（飞书 `open_id`，与 `human:<open_id>` 同源） | `InboundMessage.sender_id`，缺失时回落 `user_id` |
+| `messages.sender_name` | 显示名 | 平台给才填；空串 = 只知道 id |
+| `messages.sender_type` | `user` / `bot` / `app` | 飞书 `sender_type`，默认 `user` |
+
+装配期只对**共享会话**逐条加 `【发言人】` 前缀（`_with_speaker`）；`assistant` 行不加（那是本体的话，不是某个成员的话）。历史行这三列不填也不回填 —— 迁移前写入的消息本来就没有发言人维度，猜一个等于把脏数据固化。
+
+**实现要点**：
+
+- 迁移 `migrations-runtime/030_session_project_scope.sql`：`messages` 补三列、`sessions` 补 `project_id` / `generation`（`topic_id` 由本文件幂等补列 —— 它此前只经网关自愈存在）+ 索引 `(profile_id, project_id, topic_id, updated_at)` + 新表 `session_shared_bindings`（PK `(profile_id, project_id, topic_id)`）与 `topic_chat_binding`（`topic_id` PK ⇒ `chat_id`）。运行时自愈（`SessionManager._ensure_binding_table` / `_ensure_message_sender_columns`）与迁移文件逐列同构，`tests/test_session_key.py` 用 PRAGMA 强制比对
+- **不 ALTER 既有绑定表的主键**：`session_bindings` / `session_topic_bindings` 的主键在 SQLite 里无法原地改；新建 `session_shared_bindings` 让老库零改动、回滚即丢表
+- **项目解析读会话自己的库**：`SessionManager.resolve_project()` 查 `SessionManager.db_path`，不走 `gateway/project_binding.resolve()`（那个用进程级 `paths.get_runtime_db_path()`，会解析到另一张库 —— 「会话在 A 库、项目在 B 库」）
+- **话题只属于一个群**：`topic_chat_binding` 做归属校验，`topic` 与 `chat` 不一致**拒绝处理 + 告警**（键里没有 `chat_id`，不校验就是两边争用同一段会话 ⇒ 串群）
+- **作用域切换 = 封存不删除**：`scope_change` 只置 `ended_at`（消息一条不动），历史仍可按 id 读，但解析路径不再命中
+- **`/new` 在共享话题里 = 重开这个话题**：封掉该作用域所有未封存会话（包括别人发起的），`generation` + 1 记录「这是第几段」
+- 未绑定项目**不是错误**：正常状态，回落旧键
+
+**为什么共享键排除 `chat_id`**：话题 `topic_id` 全局唯一且已被 `topic_chat_binding` 钉死在唯一群上；把 `chat_id` 也堆进键只会让「话题被转发/群迁移」这类变更杀掉整段历史，而一致性校验已经承担了防串群的职责。
 
 ### 2.2 血缘（Session Lineage）
 
@@ -370,6 +404,9 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 ```bash
 # 会话生命周期、血缘与绑定
 python3 -m pytest tests/test_session_lineage.py -q
+
+# 群话题会话键（profile × project × topic）+ 消息发言人 + 迁移 030
+python3 -m pytest tests/test_session_key.py -q
 
 # 跨 profile 只读会话检索（越权 / 只读 / 裁剪 / 装配）
 python3 -m pytest tests/test_session_search.py -q
