@@ -165,6 +165,36 @@ def _normalize_message(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+#: 权限/可见性问题：把话说到"该去开哪个权限"，别只丢一个数字码。
+#: ``230027`` 是**群历史**的实测错误码（``Lack of necessary permissions``）：
+#: 私聊 ``im:message:readonly`` 够用，群聊另需 ``im:message.group_msg``。
+_PERMISSION_HINT_CODES = frozenset(
+    {"99991672", "99991668", "230013", "230002", "230006", "230027"}
+)
+#: 群里缺 ``im:message.group_msg`` 的专属码 —— 提示文案单列一条。
+_GROUP_HISTORY_HINT_CODE = "230027"
+
+_HINT_PERMISSION_GENERIC = "（多半是权限或可见性：需要 im:message:readonly，且机器人须在该会话内）"
+_HINT_PERMISSION_GROUP = (
+    "（权限不足：私聊需要 im:message:readonly；"
+    "群聊另需 im:message.group_msg，且机器人须在该群内）"
+)
+
+
+def _permission_hint(code: Any) -> str:
+    """飞书错误码 ⇒ 权限提示（不在集合内 ⇒ 空串）.
+
+    ``230027`` 单独一条：它**只**在群历史缺失 ``im:message.group_msg`` 时出现，
+    混进「多半是没有 readonly」的泛化提示会把排障引到错的方向。
+    """
+    code_str = str(code)
+    if code_str == _GROUP_HISTORY_HINT_CODE:
+        return _HINT_PERMISSION_GROUP
+    if code_str in _PERMISSION_HINT_CODES:
+        return _HINT_PERMISSION_GENERIC
+    return ""
+
+
 async def _fetch_tenant_token(app_id: str, app_secret: str) -> str:
     """Obtain a tenant_access_token, with caching."""
     now = time.time()
@@ -773,8 +803,10 @@ class FeishuAdapter(PlatformAdapter):
         """列会话历史消息 · List chat messages — **只读，不改动任何东西**.
 
         ``GET /open-apis/im/v1/messages``（``container_id_type=chat``）。官方口径：
-        需要 ``im:message:readonly``（或 ``im:message``）权限，**且机器人须在会话内**；
-        只能读到机器人可见范围内的消息。
+        私聊需要 ``im:message:readonly``（或 ``im:message``）；**群聊另需
+        ``im:message.group_msg``**（实测缺它返回 ``230027``），且机器人须在会话内；
+        只能读到机器人可见范围内的消息。话题内非根消息要走
+        ``container_id_type=thread``（见 ``gateway/feishu_thread.py``）。
 
         为什么把能力放在这里（而不是写死在某个脚本里）：「**发到飞书的那条消息到底
         长什么样、有没有被改写过**」是排障与对账的第一手证据，用到的地方不止一处 ——
@@ -818,8 +850,6 @@ class FeishuAdapter(PlatformAdapter):
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json; charset=utf-8",
         }
-        #: 权限/可见性问题：把话说到"该去开哪个权限"，别只丢一个数字码
-        _PERMISSION_HINT_CODES = {"99991672", "99991668", "230013", "230002", "230006"}
 
         out: list[dict[str, Any]] = []
         page_token = ""
@@ -833,11 +863,7 @@ class FeishuAdapter(PlatformAdapter):
                 data = resp.json()
             code = data.get("code")
             if code != 0:
-                hint = (
-                    "（多半是权限或可见性：需要 im:message:readonly，且机器人须在该会话内）"
-                    if str(code) in _PERMISSION_HINT_CODES
-                    else ""
-                )
+                hint = _permission_hint(code)
                 raise RuntimeError(f"飞书返回 code={code} msg={data.get('msg')}{hint}")
             body = data.get("data") or {}
             for item in body.get("items") or []:
