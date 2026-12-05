@@ -948,9 +948,22 @@ class TestDonePrefixHelper:
         """非 So 类开头（数学/键盘符号 Sm/Sk、数字/中文/字母/标点）仍正常补 ✅。"""
         assert _ensure_done_prefix(text) == "\u2705 " + text
 
-    @pytest.mark.parametrize("text", ["# 标题", "- 列表项", "> 引用", "1. 第一步"])
-    def test_block_markdown_gets_newline_not_space(self, text):
-        """块级语法必须顶格：✅ 单独一行，否则标题/列表/引用会退化成纯文本。"""
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("# 标题", "# ✅ 标题"),
+            ("- 列表项", "- ✅ 列表项"),
+            ("> 引用", "> ✅ 引用"),
+            ("1. 第一步", "1. ✅ 第一步"),
+        ],
+    )
+    def test_block_markdown_gets_mark_after_prefix(self, text, expected):
+        """块级语法必须顶格：✅ 塞到前缀右侧（`## ✅ 标题`），不独占一行。"""
+        assert _ensure_done_prefix(text) == expected
+
+    @pytest.mark.parametrize("text", ["```python\nprint(1)\n```", "| a | b |\n|---|---|"])
+    def test_fence_and_table_fall_back_to_own_line(self, text):
+        """围栏 / 表格塞进去会破坏结构 ⇒ ✅ 只能独占一行。"""
         assert _ensure_done_prefix(text) == "\u2705\n\n" + text
 
     def test_empty_text_unchanged(self):
@@ -1333,21 +1346,22 @@ class TestImprintHandover:
 @pytest.mark.parametrize(
     "raw, expected",
     [
-        # 块级语法必须顶格：✅ 单独一行，标题/列表/引用才渲染
-        ("## 标题", "✅\n\n## 标题"),
-        ("- 条目一\n- 条目二", "✅\n\n- 条目一\n- 条目二"),
-        ("1. 第一步", "✅\n\n1. 第一步"),
-        ("> 引用", "✅\n\n> 引用"),
+        # 块级语法必须顶格：✅ 塞到前缀右侧（`## ✅ 标题`），不独占一行
+        ("## 标题", "## ✅ 标题"),
+        ("- 条目一\n- 条目二", "- ✅ 条目一\n- 条目二"),
+        ("1. 第一步", "1. ✅ 第一步"),
+        ("> 引用", "> ✅ 引用"),
+        # 围栏 / 表格塞不进去 ⇒ ✅ 独占一行
         ("```python\nprint(1)\n```", "✅\n\n```python\nprint(1)\n```"),
         # 行内语法：空格即可
         ("**重点**", "✅ **重点**"),
         ("普通回复", "✅ 普通回复"),
-        # 模型自带 ✅：紧贴块级语法 ⇒ 换行；紧贴文字 ⇒ 补空格
-        ("✅## 标题", "✅\n\n## 标题"),
+        # 模型自带 ✅：紧贴块级语法 ⇒ 塞到前缀右侧；紧贴文字 ⇒ 补空格
+        ("✅## 标题", "## ✅ 标题"),
         ("✅已收到", "✅ 已收到"),
         # 已正确分隔 ⇒ 幂等
         ("✅ **重点**", "✅ **重点**"),
-        ("✅\n\n## 标题", "✅\n\n## 标题"),
+        ("## ✅ 标题", "## ✅ 标题"),
         # 其他表情已带标记 ⇒ 不加 ✅，也不破坏原有语义
         ("⚠️ 流程验证失败", "⚠️ 流程验证失败"),
         ("", ""),

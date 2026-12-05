@@ -113,19 +113,47 @@ def _leading_visual_mark(text: str) -> tuple[str, str]:
 #: 行首语法（必须顶格才生效）：标题 / 引用 / 列表 / 围栏 / 表格
 _BLOCK_START_RE = re.compile(r"^(#{1,6}\s|>\s?|[-*+]\s|\d{1,3}\.\s|```|\|)")
 
+#: 能把 ✅ **塞进行内**的块级前缀（标题 / 引用 / 列表）—— 保留顶格语法，
+#: 又不用让 ✅ 单独占一行（用户口径：`## ✅ 标题` 比 `✅` 独占一行自然）。
+_BLOCK_INLINE_PREFIX_RE = re.compile(
+    r"^(#{1,6}\s+|(?:>\s*)+|[-*+]\s+|\d{1,3}\.\s+)"
+)
+
+
+def _inject_mark_into_block(text: str, mark: str) -> str | None:
+    """把 ``mark`` 塞到第一行块级前缀右侧（``## 标题`` → ``## ✅ 标题``）.
+
+    围栏代码 / 表格不能塞（会破坏结构）⇒ 返回 ``None``，由调用方改用独占行。
+    """
+    line, sep, rest = text.partition("\n")
+    match = _BLOCK_INLINE_PREFIX_RE.match(line)
+    if not match:
+        return None
+    prefix = match.group(1)
+    body = line[len(prefix):].rstrip()
+    # 已经有表情（例如上一轮注入的 `## ✅ 标题`）⇒ 原样返回，保证幂等
+    if body and _leading_visual_mark(body)[0]:
+        return text
+    new_line = f"{prefix}{mark} {body}" if body else f"{prefix}{mark}"
+    return new_line + sep + rest
+
 
 def _ensure_done_prefix(text: str) -> str:
     """幂等加 ✅，并保证**行首语法仍然顶格**（标题/列表/引用）。
 
     为什么不能只加空格：
         ``## 标题`` / ``- 条目`` / ``> 引用`` 是**块级语法**，解析器只认行首。
-        ``✅ ## 标题`` / ``✅ - 条目`` 无论中间有没有空格，都不是行首 ⇒ 渲染成
-        纯文本。正确做法是把 ✅ 单独放一行，让块级语法回到行首。
+        ``✅ ## 标题`` 无论中间有没有空格，都不是行首 ⇒ 渲染成纯文本。
+
+    为什么也不让 ✅ 独占一行：
+        ``✅`` 单独一行在视觉上很突兀。优先把 ✅ 塞到块级前缀右侧
+        （``## ✅ 标题`` / ``- ✅ 条目`` / ``> ✅ 引用``），语法顶格、观感自然。
+        只有围栏代码块和表格塞不进去，才退回独占一行。
 
     规则：
-        - 开头已有表情 ⇒ 不再追加；但若紧跟块级语法，补 ``\\n\\n`` 换行；
-        - 开头没有表情 ⇒ 块级语法用 ``✅\\n\\n``，行内语法/纯文本用 ``✅ ``；
-        - 已是 ``✅ `` / ``✅\\n`` 形态 ⇒ 原样返回（幂等）。
+        - 开头已有表情 ⇒ 不再追加；紧跟块级语法 ⇒ 塞到前缀右侧；
+        - 开头没有表情 ⇒ 块级语法同上，行内语法/纯文本用 ``✅ ``；
+        - 已是正确形态 ⇒ 原样返回（幂等）。
     """
     if not text:
         return text
@@ -134,12 +162,18 @@ def _ensure_done_prefix(text: str) -> str:
     if mark:
         if not rest:
             return text
+        injected = _inject_mark_into_block(body, mark)
+        if injected is not None:
+            return injected
         if _BLOCK_START_RE.match(body):
+            # 围栏 / 表格：塞进去会破坏结构，只能独占一行
             return f"{mark}\n\n{body}"
-        # 已有空白分隔（含换行）⇒ 不动；紧贴文字 ⇒ 补一个空格
         if rest[0].isspace():
             return text
         return f"{mark} {rest}"
+    injected = _inject_mark_into_block(body, "✅")
+    if injected is not None:
+        return injected
     if _BLOCK_START_RE.match(body):
         return f"✅\n\n{body}"
     return "✅ " + body
