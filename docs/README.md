@@ -79,6 +79,7 @@
 - [design/flow-phase-graph.md](design/flow-phase-graph.md) — 阶段图（阶段 3 已落地）：`flow_phase_edges` 显式边、`depends_on` 无环参与解锁 / `rework` 允许有环、拓扑序推导阶段状态、任务依赖的 `blocked` 派生态与旧库 `sequence` 兼容
 - [design/project-roles-and-kb.md](design/project-roles-and-kb.md) — 项目角色 × 智能体（`conversation` / `answer` / `curator`，priority 取用、`answer` 回落、`curator` 空 ⇒ None）与项目知识库元数据（`project_kb` 单值主键、repo_path 绝对路径或空），含 DDL 双写纪律与老库自愈口径
 - [design/project-kb-scaffold.md](design/project-kb-scaffold.md) — 项目知识库脚手架：一键建 `projects/<id>/knowledge/`（独立 git 仓库 + 独立 vault）、脚手架文件、父仓库忽略、`project_kb` 绑定，含确认门、幂等与失败回滚三条不变量
+- [design/project-kb-search.md](design/project-kb-search.md) — 项目知识库检索：检索协议（PROJECT.md → facts.yaml → 全文检索 → 顺链接读原文）、ripgrep `--json` 解析与 2 秒超时、rg 缺失降级扫描、`PROJECT.md` 2k token 硬上限、`facts.yaml` 结构化，含「引用必须带路径」与不引入向量索引的理由
 - [design/project-binding.md](design/project-binding.md) — 群 → 项目绑定（runtime.db `project_groups`，一群一项目、`bound_by` 必填、解析失败 ⇒ None）：`bind_project` 工具的 owner/白名单判据、每消息上下文注入、审计复用 `decision_audit`，含迁移与运行时自愈 DDL 双写纪律
 - [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
@@ -102,6 +103,7 @@
 | [design/flow-phase-graph.md](design/flow-phase-graph.md) | `src/shepherd/flow/phase_graph.py`、`src/shepherd/flow/templates.py`、`src/shepherd/migrations/037_flow_phase_edges.sql`、`src/shepherd/migrations/038_flow_gate_results.sql` |
 | [design/project-roles-and-kb.md](design/project-roles-and-kb.md) | `src/shepherd/flow/project_store.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/039_project_roles.sql` |
 | [design/project-kb-scaffold.md](design/project-kb-scaffold.md) | `src/shepherd/knowledge/scaffold.py`、`src/shepherd/paths.py` |
+| [design/project-kb-search.md](design/project-kb-search.md) | `src/shepherd/knowledge/search.py` |
 | [design/project-binding.md](design/project-binding.md) | `src/shepherd/gateway/project_binding.py`、`src/shepherd/gateway/tools/project_admin.py`、`src/shepherd/migrations-runtime/029_project_groups.sql`、`src/shepherd/gateway/run_feishu.py` |
 | [design/version-and-sprint.md](design/version-and-sprint.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/custom-fields.md](design/custom-fields.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |

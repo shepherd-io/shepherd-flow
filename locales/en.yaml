@@ -636,4 +636,8 @@ inject:
 # a directory or a git repo has side effects, so it is never done automatically.
 knowledge:
   missing_notice: "This project has no knowledge base yet. Create one? Reply \"create\" to confirm."
+  # Search without a KB (search.py): report it, never create anything automatically.
+  search_missing_kb: "This project has no knowledge base yet, so nothing can be searched. Create one? Reply \"create\" to confirm."
+  # PROJECT.md over the hard cap: refuse to load and say where the content belongs.
+  project_md_too_large: "PROJECT.md exceeds the hard cap (~{tokens} tokens > {limit}) and was not loaded. Move long content into decisions/ / pitfalls/ / issues/ and keep only pointers here."
 
