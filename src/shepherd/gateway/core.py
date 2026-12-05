@@ -130,12 +130,18 @@ def _inject_mark_into_block(text: str, mark: str) -> str | None:
     if not match:
         return None
     prefix = match.group(1)
-    body = line[len(prefix):].rstrip()
-    # 已经有表情（例如上一轮注入的 `## ✅ 标题`）⇒ 原样返回，保证幂等
-    if body and _leading_visual_mark(body)[0]:
-        return text
-    new_line = f"{prefix}{mark} {body}" if body else f"{prefix}{mark}"
-    return new_line + sep + rest
+    body = line[len(prefix):].strip()
+    # 前缀与 ✅ 两侧都**归一到恰好一个空格**：原文 `##  标题` / `## ✅  标题`
+    # 里的多余空格不保留（用户口径：右侧空格太多）。
+    prefix = prefix.rstrip()
+    existing, tail = _leading_visual_mark(body)
+    if existing:
+        # 已经带表情（含上一轮注入的 ✅）⇒ 只归一化空格，不重复加
+        body = tail.strip()
+        line_out = f"{prefix} {existing} {body}".rstrip() if body else f"{prefix} {existing}"
+    else:
+        line_out = f"{prefix} {mark} {body}".rstrip() if body else f"{prefix} {mark}"
+    return line_out + sep + rest
 
 
 def _ensure_done_prefix(text: str) -> str:
@@ -169,6 +175,9 @@ def _ensure_done_prefix(text: str) -> str:
             # 围栏 / 表格：塞进去会破坏结构，只能独占一行
             return f"{mark}\n\n{body}"
         if rest[0].isspace():
+            if rest[0] == " ":
+                # 空格归一：`✅  内容` ⇒ `✅ 内容`（不碰换行）
+                return f"{mark} {rest.lstrip(' ')}"
             return text
         return f"{mark} {rest}"
     injected = _inject_mark_into_block(body, "✅")
