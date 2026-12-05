@@ -77,6 +77,7 @@
 - [design/work-item-status-and-roles.md](design/work-item-status-and-roles.md) — 默认生命周期版本的八种状态、角色、当前负责人与迁移；联调验收是 Flow Gate，完成确认是状态迁移，二者不是独立 Task
 - [design/flow-binding-roles.md](design/flow-binding-roles.md) — 绑定主次模型（阶段 1 已落地）：`binding_role` / `scope_kind` / `state` / `origin` 六列、legacy 回填、两条部分唯一索引、`get_primary_flow` 唯一读口，含现状审计与人工消歧步骤
 - [design/flow-phase-graph.md](design/flow-phase-graph.md) — 阶段图（阶段 3 已落地）：`flow_phase_edges` 显式边、`depends_on` 无环参与解锁 / `rework` 允许有环、拓扑序推导阶段状态、任务依赖的 `blocked` 派生态与旧库 `sequence` 兼容
+- [design/project-roles-and-kb.md](design/project-roles-and-kb.md) — 项目角色 × 智能体（`conversation` / `answer` / `curator`，priority 取用、`answer` 回落、`curator` 空 ⇒ None）与项目知识库元数据（`project_kb` 单值主键、repo_path 绝对路径或空），含 DDL 双写纪律与老库自愈口径
 - [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
 - [design/agent-hooks.md](design/agent-hooks.md) — 内核工具钩子（v1）：管理员注册表 + Profile 只选 id/matcher、`pre_tool_call` 守卫与 `post_tool_call` 审计、fail_closed/fail_open、进程组超时清理与只记摘要的审计表
@@ -97,6 +98,7 @@
 | [design/lifecycle-and-execution-flow.md](design/lifecycle-and-execution-flow.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/flow/gate_results.py`、`src/shepherd/api/reads.py` |
 | [design/flow-binding-roles.md](design/flow-binding-roles.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/flow/authz.py`、`src/shepherd/api/reads.py` |
 | [design/flow-phase-graph.md](design/flow-phase-graph.md) | `src/shepherd/flow/phase_graph.py`、`src/shepherd/flow/templates.py`、`src/shepherd/migrations/037_flow_phase_edges.sql`、`src/shepherd/migrations/038_flow_gate_results.sql` |
+| [design/project-roles-and-kb.md](design/project-roles-and-kb.md) | `src/shepherd/flow/project_store.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/039_project_roles.sql` |
 | [design/version-and-sprint.md](design/version-and-sprint.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/custom-fields.md](design/custom-fields.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/hooks.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/audit.py`、`src/shepherd/paths.py` |

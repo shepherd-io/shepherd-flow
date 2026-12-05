@@ -367,6 +367,11 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "gate_tokens",
     # 025_api_keys.sql · 对外 API 凭据（只存哈希）
     "agent_keys",
+    # 039_project_roles.sql · 项目角色 × 智能体 + 项目知识库元数据（纯增量）
+    # 缺这两张表 ⇒ flow/project_store.py 一调就 no such table；角色解析与知识库
+    # 绑定都会静默失效，所以纳入「缺表」判据（doctor / api --check 可见）。
+    "project_agent_roles",
+    "project_kb",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -844,6 +849,40 @@ def ensure_schema(path: str | None = None) -> None:
         -- §十「唯一默认（primary）+ 多路径在搜索侧聚合」⇒ 项目内 primary 唯一
         CREATE UNIQUE INDEX IF NOT EXISTS idx_pp_primary ON project_paths(project_id)
             WHERE role = 'primary';
+
+        -- 项目角色 × 智能体（039 · 设计《群聊项目归属与话题增量同步》§26.4）
+        -- 🔴 一个项目可以挂多只智能体；同一角色也可以多只 —— 按 priority 取用
+        --    （数值越大越优先，同值按 agent_profile 字典序 ⇒ 解析结果稳定可复现）。
+        --    三个角色彼此独立：conversation（接消息）/ answer（生成回答）/
+        --    curator（整理知识库）；解析规则在 flow/project_store.py
+        --    （answer 空回落 conversation；curator 空 ⇒ None，不猜默认整理者）。
+        --    值域**不给 CHECK**：校验在应用层（理由同 projects.operating_mode ——
+        --    旁路写入与老库读到同一个值时必须给出同一个答案）。
+        CREATE TABLE IF NOT EXISTS project_agent_roles (
+            project_id    TEXT NOT NULL,
+            agent_profile TEXT NOT NULL,
+            role          TEXT NOT NULL,
+            priority      INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, agent_profile, role),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        -- 解析入口是 (project_id, role) ⇒ 用不上 PK 的第三列起手，单独一条索引
+        CREATE INDEX IF NOT EXISTS idx_par_project_role
+            ON project_agent_roles(project_id, role, priority DESC, agent_profile);
+
+        -- 项目知识库元数据（039 · 同上 §26.5）
+        -- 一个项目**最多一个**独立知识库仓库：单值 PK ⇒ 「至多一个」由结构保证。
+        -- 没有这一行 = 该项目还没有知识库（读侧返回 None，不伪造一个空路径）；
+        -- repo_path 为空 = 元数据已登记但还没落盘（C7 scaffold 之前）。
+        CREATE TABLE IF NOT EXISTS project_kb (
+            project_id TEXT PRIMARY KEY,
+            repo_path  TEXT NOT NULL DEFAULT '',
+            git_remote TEXT NOT NULL DEFAULT '',
+            vault_name TEXT NOT NULL DEFAULT '',
+            status     TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
 
         -- 项目版本（target version）· Project versions
         -- 依据：docs/design/version-and-sprint.md（v1 只做 Version，Sprint 后置）
