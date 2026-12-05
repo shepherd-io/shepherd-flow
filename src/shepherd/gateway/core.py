@@ -20,6 +20,7 @@ import os
 import sqlite3
 import time
 import unicodedata
+import re
 import uuid
 from typing import Any, Callable, Optional
 
@@ -96,14 +97,52 @@ _NEW_ROOT_REASONS = frozenset(
 # 非 So）也不算表情，仍会正常补 ✅。
 
 
+def _leading_visual_mark(text: str) -> tuple[str, str]:
+    """拆出开头的表情/图形符号串（含 VS16 / ZWJ），返回 ``(符号, 余下)``."""
+    t = text.lstrip()
+    i = 0
+    while i < len(t):
+        ch = t[i]
+        if unicodedata.category(ch) == "So" or ch in ("\ufe0f", "\u200d"):
+            i += 1
+            continue
+        break
+    return t[:i], t[i:]
+
+
+#: 行首语法（必须顶格才生效）：标题 / 引用 / 列表 / 围栏 / 表格
+_BLOCK_START_RE = re.compile(r"^(#{1,6}\s|>\s?|[-*+]\s|\d{1,3}\.\s|```|\|)")
+
+
 def _ensure_done_prefix(text: str) -> str:
-    """幂等加 ✅：开头已有任何 So 类表情/图形符号则不再加（v1.3 泛化规则）。"""
+    """幂等加 ✅，并保证**行首语法仍然顶格**（标题/列表/引用）。
+
+    为什么不能只加空格：
+        ``## 标题`` / ``- 条目`` / ``> 引用`` 是**块级语法**，解析器只认行首。
+        ``✅ ## 标题`` / ``✅ - 条目`` 无论中间有没有空格，都不是行首 ⇒ 渲染成
+        纯文本。正确做法是把 ✅ 单独放一行，让块级语法回到行首。
+
+    规则：
+        - 开头已有表情 ⇒ 不再追加；但若紧跟块级语法，补 ``\\n\\n`` 换行；
+        - 开头没有表情 ⇒ 块级语法用 ``✅\\n\\n``，行内语法/纯文本用 ``✅ ``；
+        - 已是 ``✅ `` / ``✅\\n`` 形态 ⇒ 原样返回（幂等）。
+    """
     if not text:
         return text
-    t = text.lstrip()
-    if t and unicodedata.category(t[0]) == "So":
-        return text
-    return "✅ " + text
+    mark, rest = _leading_visual_mark(text)
+    body = rest.lstrip()
+    if mark:
+        if not rest:
+            return text
+        if _BLOCK_START_RE.match(body):
+            return f"{mark}\n\n{body}"
+        # 已有空白分隔（含换行）⇒ 不动；紧贴文字 ⇒ 补一个空格
+        if rest[0].isspace():
+            return text
+        return f"{mark} {rest}"
+    if _BLOCK_START_RE.match(body):
+        return f"✅\n\n{body}"
+    return "✅ " + body
 
 
 def _is_agent_error_text(text: str) -> bool:

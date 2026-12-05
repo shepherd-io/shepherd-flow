@@ -898,7 +898,7 @@ class TestDonePrefixHelper:
         assert _ensure_done_prefix("已完成") == "\u2705 已完成"
 
     def test_leading_whitespace_still_prefixed(self):
-        assert _ensure_done_prefix("  好的") == "\u2705   好的"
+        assert _ensure_done_prefix("  好的") == "\u2705 好的"
 
     def test_no_double_prefix_model_already_wrote(self):
         assert _ensure_done_prefix("\u2705 已完成") == "\u2705 已完成"
@@ -942,20 +942,23 @@ class TestDonePrefixHelper:
             "3 个文件已改",
             "已完成",
             "done",
-            "# 标题",
-            "- 列表项",
         ],
     )
     def test_non_emoji_still_prefixed_v13(self, text):
         """非 So 类开头（数学/键盘符号 Sm/Sk、数字/中文/字母/标点）仍正常补 ✅。"""
         assert _ensure_done_prefix(text) == "\u2705 " + text
 
+    @pytest.mark.parametrize("text", ["# 标题", "- 列表项", "> 引用", "1. 第一步"])
+    def test_block_markdown_gets_newline_not_space(self, text):
+        """块级语法必须顶格：✅ 单独一行，否则标题/列表/引用会退化成纯文本。"""
+        assert _ensure_done_prefix(text) == "\u2705\n\n" + text
+
     def test_empty_text_unchanged(self):
         assert _ensure_done_prefix("") == ""
 
     def test_whitespace_only_still_prefixed(self):
-        """纯空白（无可见首字符）→ 与 v1.2 行为一致，仍补 ✅。"""
-        assert _ensure_done_prefix("   ") == "\u2705    "
+        """纯空白（无可见首字符）→ 仍补 ✅（不保留原空白）。"""
+        assert _ensure_done_prefix("   ") == "\u2705 "
 
     def test_agent_error_detection(self):
         assert _is_agent_error_text("(Agent error: boom)")
@@ -1322,3 +1325,37 @@ class TestImprintHandover:
 
         await _drive(False, "msg_kept", str(tmp_path / "kept.db"))
         assert extracted, "未移交 ⇒ 既有刻印路径照跑（证明自查没误伤）"
+
+
+# ── ✅ 前缀 × Markdown 行首语法 ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        # 块级语法必须顶格：✅ 单独一行，标题/列表/引用才渲染
+        ("## 标题", "✅\n\n## 标题"),
+        ("- 条目一\n- 条目二", "✅\n\n- 条目一\n- 条目二"),
+        ("1. 第一步", "✅\n\n1. 第一步"),
+        ("> 引用", "✅\n\n> 引用"),
+        ("```python\nprint(1)\n```", "✅\n\n```python\nprint(1)\n```"),
+        # 行内语法：空格即可
+        ("**重点**", "✅ **重点**"),
+        ("普通回复", "✅ 普通回复"),
+        # 模型自带 ✅：紧贴块级语法 ⇒ 换行；紧贴文字 ⇒ 补空格
+        ("✅## 标题", "✅\n\n## 标题"),
+        ("✅已收到", "✅ 已收到"),
+        # 已正确分隔 ⇒ 幂等
+        ("✅ **重点**", "✅ **重点**"),
+        ("✅\n\n## 标题", "✅\n\n## 标题"),
+        # 其他表情已带标记 ⇒ 不加 ✅，也不破坏原有语义
+        ("⚠️ 流程验证失败", "⚠️ 流程验证失败"),
+        ("", ""),
+    ],
+)
+def test_done_prefix_keeps_block_markdown_at_line_start(raw, expected):
+    from shepherd.gateway.core import _ensure_done_prefix
+
+    assert _ensure_done_prefix(raw) == expected
+    # 幂等：再跑一次不应继续变化
+    assert _ensure_done_prefix(expected) == expected
