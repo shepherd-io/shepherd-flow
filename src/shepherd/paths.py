@@ -94,6 +94,16 @@ def get_profile_config_path(profile_id: str) -> str:
     return os.path.join(get_profile_dir(profile_id), "profile.yaml")
 
 
+def get_projects_dir() -> str:
+    """项目目录根 · Projects root (default $SHEPHERD_HOME/projects).
+
+    一个项目一处：``projects/<project_id>/project.yaml``（父仓库跟踪）+
+    ``projects/<project_id>/knowledge/``（独立 git 仓库，见 ``knowledge/scaffold.py``）。
+    项目不归任何实例所有，所以与 ``profiles/`` 同级、各占一个目录。
+    """
+    return os.path.join(get_shepherd_home(), "projects")
+
+
 def get_flute_db_path() -> str:
     """牧笛数据库路径 · Flute DB path (SHEPHERD_FLUTE_DB env override, default ~/.shepherd-flute/data/flute.db)."""
     return os.path.expanduser(

@@ -630,3 +630,10 @@ inject:
   # narrowing is the hard half (cannot do it). This block only describes the turn - it
   # grants nothing and does not change where this inbound came from (not the user).
   summary_mode: "[SUMMARY MODE - summarise only, do not execute] The host was woken because there is a RESULT to handle, not because there is work to do. This inbound is the conclusion handed back by an incarnation (by {by} / anchor {anchor}). This turn do only three things: (1) consolidate the result, (2) report to the user, (3) decide the next step. Do not execute anything yourself (no file writes, no commands, no new dispatches, no Story creation); if work is needed, send an incarnation."
+
+# ── Project knowledge base · knowledge/scaffold.py ──────────────────────────
+# Missing-KB receipt: the agent REPORTS this and waits for confirmation. Creating
+# a directory or a git repo has side effects, so it is never done automatically.
+knowledge:
+  missing_notice: "This project has no knowledge base yet. Create one? Reply \"create\" to confirm."
+
