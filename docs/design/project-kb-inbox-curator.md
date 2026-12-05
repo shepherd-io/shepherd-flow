@@ -135,7 +135,8 @@ fact: {"section": "ports", "entry": {"port": 8080, "owner": "gateway"}}
 - **不做**语义去重 / 向量检索（仍只有字面指纹与全文检索）；
 - **不改写**提案正文（引用失真比格式差更糟）；
 - **不推** git remote、**不建**目录（建库是 `scaffold` 的事）；
-- **不做**网关定时接线（C10：四个 flag + 指标 + 单群灰度 runbook）。
+- **不做**网关定时接线（C10：四个 flag + 指标 + 单群灰度 runbook，见
+  [kb-rollout-canary.md](kb-rollout-canary.md)）。
 
 ## 九、验证
 

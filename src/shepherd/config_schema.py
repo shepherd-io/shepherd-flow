@@ -545,6 +545,32 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         note="learning/business_line_analyzer.py:152 每次经 load_config_value 读",
     ),
 
+    # ── 项目知识库灰度 · Project-KB rollout（默认全关 ⇒ 上线保险）──
+    # 依据：docs/design/kb-rollout-canary.md。消费方统一是 ``rollout.py``
+    # （唯一读取点：读不到 / 未声明 ⇒ 关 + 留痕，绝不静默变成「开」）。
+    "projects.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note=(
+            "rollout.py::projects_enabled 每次经 load_feature_flag 读；"
+            "gateway/core.py 用它在建会话时决定是否带项目域"
+            "（关 = 会话键回落 per-user，与接线前逐字一致）"
+        ),
+    ),
+    "knowledge.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note=(
+            "rollout.py::knowledge_enabled 每次经 load_feature_flag 读；"
+            "关 ⇒ scaffold/search 受门禁入口零副作用（不建目录、不检索）"
+        ),
+    ),
+    "curator.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note=(
+            "rollout.py::curator_enabled 每次经 load_feature_flag 读；"
+            "关 ⇒ 整理一轮都不跑（收件箱只进不出）；与 curator.agent 独立"
+        ),
+    ),
+
     # ── 项目知识库整理者 · Project KB curator ──
     "curator.agent": _S(
         ("str", "null"), reload="live", writable_by="agent",

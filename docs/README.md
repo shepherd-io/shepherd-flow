@@ -81,6 +81,7 @@
 - [design/project-kb-scaffold.md](design/project-kb-scaffold.md) — 项目知识库脚手架：一键建 `projects/<id>/knowledge/`（独立 git 仓库 + 独立 vault）、脚手架文件、父仓库忽略、`project_kb` 绑定，含确认门、幂等与失败回滚三条不变量
 - [design/project-kb-search.md](design/project-kb-search.md) — 项目知识库检索：检索协议（PROJECT.md → facts.yaml → 全文检索 → 顺链接读原文）、ripgrep `--json` 解析与 2 秒超时、rg 缺失降级扫描、`PROJECT.md` 2k token 硬上限、`facts.yaml` 结构化，含「引用必须带路径」与不引入向量索引的理由
 - [design/project-kb-inbox-curator.md](design/project-kb-inbox-curator.md) — 项目知识库收件箱与整理者：`inbox/` 提交模板与状态机（`proposed → accepted → merged / rejected`）、指纹去重、六件事（去重 / 分类 / 提炼 / 挂链 / 裁决 / 巡检）、触发判据与 `.curator.lock` 互斥、无整理者只进不出（不兜底），以及 `PROJECT.md` 追加失败逐字回滚
+- [design/kb-rollout-canary.md](design/kb-rollout-canary.md) — 项目知识库灰度：四个开关（`projects.enabled` / `knowledge.enabled` / `curator.enabled` / `gateway.topic_sync.enabled`，默认全关）、受门禁入口（关 = 不建目录 / 不检索 / 不整理）、指标口径（同步耗时 / 飞书 API 失败率 / truncated / inbox 积压 / 检索 p95 / `topic_sync.disabled_by_permission`）、单群灰度顺序与 < 5 分钟回滚程序
 - [design/project-binding.md](design/project-binding.md) — 群 → 项目绑定（runtime.db `project_groups`，一群一项目、`bound_by` 必填、解析失败 ⇒ None）：`bind_project` 工具的 owner/白名单判据、每消息上下文注入、审计复用 `decision_audit`，含迁移与运行时自愈 DDL 双写纪律
 - [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
@@ -165,6 +166,7 @@
 | [design/gateway.md](design/gateway.md) | `src/shepherd/feishu_credentials.py` |
 | [design/feishu-thread-history.md](design/feishu-thread-history.md) | `src/shepherd/gateway/feishu_thread.py` |
 | [design/topic-sync.md](design/topic-sync.md) | `src/shepherd/gateway/topic_sync.py`、`src/shepherd/migrations-runtime/031_topic_sync_state.sql` |
+| [design/kb-rollout-canary.md](design/kb-rollout-canary.md) | `src/shepherd/rollout.py`、`src/shepherd/config_loader.py`（四个开关默认值）、`src/shepherd/gateway/core.py`（项目域开关）、`src/shepherd/gateway/group_context.py`（同步指标落点） |
 | [vertical.md](vertical.md) | `src/shepherd/vertical.py` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/_feishu_bridge.py` |
 | 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/registry.py` |

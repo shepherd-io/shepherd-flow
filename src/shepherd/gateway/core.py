@@ -44,6 +44,7 @@ from shepherd.gateway import outbound_identity
 from shepherd import flute_closure
 from shepherd.gateway.status import StatusReporter, NullStatusReporter, get_reporter
 from shepherd.origin import set_origin, resolve_origin, build_origin_injection
+from shepherd import rollout as rollout_flags
 
 logger = logging.getLogger(__name__)
 
@@ -2183,6 +2184,9 @@ class SessionManager:
         # `/new` 的语义是「这个话题重新开始」，所以同话题下的共享会话全封（含别人的）；
         # 旧键（per-user）会话由下面的既有路径处理，两条互不干扰。
         shared_sealed: list[str] = []
+        # ⚠️ 这里**不**看 ``projects.enabled``：开关关掉之前建的共享会话仍然存在，
+        #    ``/new`` 必须封得掉它们（否则旧共享会话永远悬着）。开关关时不会再
+        #    建新的共享会话，所以不放行也不会有「偷偷生效」的新行为。
         if topic_id and self.db_path:
             _project = self.resolve_project(chat_id)
             if _project:
@@ -3759,6 +3763,9 @@ class GatewayCore:
             )
             return results
         # 项目域：群话题会话键 = 智能体 × 项目 × 话题（未绑定 ⇒ '' ⇒ 回落现有键）
+        # 🔴 灰度开关 ``projects.enabled`` 在建会话处按 profile 判定，**不能**提前到
+        #    ``_project_for_session``：一条入站可能路由给多个智能体，灰度维度就是
+        #    「哪只羊」，提前算会把所有人的项目域一起关掉。关 ⇒ 会话键回落 per-user。
         _project_for_session = self._project_for_session(msg, _topic_for_session)
         try:
             for profile_id in profiles:
@@ -3788,7 +3795,10 @@ class GatewayCore:
                     # session_scope=chat 时 `_topic_for_session` 为空 ⇒ 整群一个会话
                     topic_id=_topic_for_session,
                     # 项目域：非空 ⇒ 会话键 = 智能体 × 项目 × 话题（多人共享一段对话）
-                    project_id=_project_for_session,
+                    # 灰度：``projects.enabled`` 关 ⇒ 不带项目域（回落 per-user 键）。
+                    project_id=rollout_flags.project_domain(
+                        _project_for_session, agent=profile_id
+                    ),
                 )
                 current_session_id = session_id
 

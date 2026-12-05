@@ -133,7 +133,8 @@ lane 开跑 → group_context.sync_for_lane(topic, chat, profile, sm, exclude=(�
 
 ## 七、开关与权限现实
 
-- 开关：`gateway.topic_sync.enabled`，**默认关**（`topic_sync.enabled()` 读不到配置
+- 开关：`gateway.topic_sync.enabled`，**默认关**（灰度顺序与回滚程序见
+  [kb-rollout-canary.md](kb-rollout-canary.md)）（`topic_sync.enabled()` 读不到配置
   时按「关」处理）。关闭 = 回到接线前：不拉历史、不写库、上下文不加任何标注。
 - 🔴 `im:message.group_msg` 是**敏感权限**，需应用管理员审批。未获批时群历史调用
   必然 `230027`，本模块如实返回 `ok=False / error_kind='permission'`。

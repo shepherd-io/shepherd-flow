@@ -43,10 +43,12 @@ import asyncio
 import concurrent.futures
 import logging
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterable
 from typing import Any
 
+from .. import rollout
 from . import topic_sync
 
 logger = logging.getLogger(__name__)
@@ -254,6 +256,7 @@ def sync_for_lane(
         # 首条 @（会话还没建）或项目未绑定 ⇒ 无可落库目标，本轮不同步也不标注：
         # 这不是「历史缺失」，而是「这条消息本身就是这段会话的开头」。
         return ""
+    started = time.monotonic()
     try:
         result = _run_bounded(
             topic_sync.sync_topic(
@@ -273,6 +276,12 @@ def sync_for_lane(
             session_id,
             timeout,
         )
+        rollout.record_sync(
+            ok=False,
+            error_kind="timeout",
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+            agent=profile_id or "",
+        )
         return _remember(tid, NOTICE_TIMEOUT.format(seconds=timeout))
     except Exception:
         logger.warning(
@@ -281,7 +290,22 @@ def sync_for_lane(
             session_id,
             exc_info=True,
         )
+        rollout.record_sync(
+            ok=False,
+            error_kind="unexpected",
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+            agent=profile_id or "",
+        )
         return _remember(tid, NOTICE_FAILED.format(kind="unexpected"))
+    # 指标：同步耗时 / 飞书 API 失败率 / truncated 次数都从这一条事件来
+    # （灰度读数见 ``rollout.snapshot``；写失败只 debug，绝不拖垮入站）。
+    rollout.record_sync(
+        ok=bool(result.ok),
+        error_kind="" if result.ok else (result.error_kind or "unknown"),
+        truncated=bool(result.truncated),
+        elapsed_ms=(time.monotonic() - started) * 1000.0,
+        agent=profile_id or "",
+    )
     if result.ok:
         return _remember(tid, NOTICE_TRUNCATED if result.truncated else "")
     return _remember(

@@ -267,6 +267,23 @@ DEFAULT_CONFIG: dict = {
             "min_samples": 3,
         },
     },
+    # ── 项目知识库灰度 · Project-KB rollout（上线保险 · 默认全关）──
+    # 依据：docs/design/kb-rollout-canary.md（四个 flag + 指标 + 单群灰度）。
+    # 🔴 这三个键与 ``gateway.topic_sync.enabled`` 一起构成「项目归属 + 知识库」
+    #    这一批的上线开关；**默认 false**：代码落地 ≠ 行为落地，没显式打开时
+    #    会话键 / 知识库访问 / 收件箱整理与接线前逐字一致。
+    # 关闭语义：见 ``rollout.py`` 模块头（关 = 回到接线前，不写 / 不检索 / 不整理）。
+    # 消费方：``src/shepherd/rollout.py``（唯一读取点，读不到 ⇒ 关 + 留痕）。
+    "projects": {
+        # 项目绑定与会话键（群话题会话键 = 智能体 × 项目 × 话题）。
+        # 关 ⇒ ``gateway/core.py`` 不把项目域带进会话键（回落 per-user）。
+        "enabled": False,
+    },
+    "knowledge": {
+        # 知识库脚手架与检索（受门禁入口：rollout.scaffold_knowledge /
+        # rollout.search_knowledge）。关 ⇒ 不建目录、不调用检索器。
+        "enabled": False,
+    },
     # ── 项目知识库整理者 · Project KB curator ──
     # 依据：docs/design/project-kb-inbox-curator.md（整理者 = 独立角色，不兜底）。
     # 🔴 框架默认 ``null``：没有整理者时候选知识**只进不出**（inbox 积压可见）——
@@ -275,6 +292,11 @@ DEFAULT_CONFIG: dict = {
     # 消费方：``knowledge/curator.py::resolve_curator_agent``
     "curator": {
         "agent": None,
+        # 收件箱整理总开关（受门禁入口：``rollout.curate_knowledge``）。
+        # 关 ⇒ 一轮都不跑（收件箱只进不出，积压可见）。
+        # ⚠️ 与 ``curator.agent`` **独立**：有整理者 + 开关关 ⇒ 仍不整理；
+        #    开关开 + 没有整理者 ⇒ 跑一轮但 ``skipped_reason=no_curator``（零写入）。
+        "enabled": False,
     },
     # ── 安全默认值 ──
     # 🔴 §13.2 裁定 3（2026-09-17）：未绑定 Project ⇒ **不做范围限制**（撤掉 workspace 默认范围）。
