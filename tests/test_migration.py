@@ -452,6 +452,15 @@ class TestAddColumnOnMissingTable:
 RUNTIME_MIGRATIONS_DIR = Path(__file__).parent.parent / "src" / "shepherd" / "migrations-runtime"
 
 
+def runtime_migration_versions() -> list[int]:
+    """``migrations-runtime/`` 里全部迁移版本号（升序）· 唯一真源 = 目录本身.
+
+    不用硬编码 ``[27, 28]``：那是「改动即红」的变更探测器 —— 新加一条运行时迁移
+    就假失败，而真正要断言的行为是「这个目录里的文件全部被按载体规则处理」。
+    """
+    return [int(p.name[:3]) for p in sorted(RUNTIME_MIGRATIONS_DIR.glob("*.sql"))]
+
+
 class TestCarrierScope:
     """运行时库（``runtime.db``）专属迁移不得在 flow.db / memory.db 上落地。
 
@@ -541,11 +550,15 @@ class TestCarrierScope:
         applied = runner.run_all()
 
         assert [m.version for m in applied] == expected_versions(migrations_dir)
-        assert not ({27, 28} & runner.get_applied_versions())
+        # 「运行时迁移没有混进 flow.db」按**迁移名**判，不按版本号：两个目录各自的
+        # 编号序列会重号（默认目录有 029_acceptance_superseded，运行时目录有
+        # 029_project_groups）—— 拿数字比会把「别人家的 29」误认成同一条迁移。
+        runtime_names = {p.stem for p in RUNTIME_MIGRATIONS_DIR.glob("*.sql")}
+        assert not ({m.name for m in applied} & runtime_names)
         assert "session_bindings" not in self._tables(db)  # 没有运行时表混进来
 
     def test_runtime_dir_on_flow_db_skips_both_with_warn(self, tmp_path, caplog):
-        """24. 载体错配 ⇒ 两个文件都整文件跳过：不建表、不炸、账本照记、WARN 点名载体。"""
+        """24. 载体错配 ⇒ 该目录全部文件整文件跳过：不建表、不炸、账本照记、WARN 点名载体。"""
         db = tmp_path / "flow.db"
         self._make_flow_db(db)
         runner = make_runner(str(db), str(RUNTIME_MIGRATIONS_DIR))
@@ -553,13 +566,14 @@ class TestCarrierScope:
         with caplog.at_level(logging.WARNING, logger="shepherd.migration_runner"):
             applied = runner.run_all()
 
-        assert [m.version for m in applied] == [27, 28]
-        assert runner.get_applied_versions() == {27, 28}  # 账本语义不削弱
+        expected = runtime_migration_versions()
+        assert [m.version for m in applied] == expected
+        assert runner.get_applied_versions() == set(expected)  # 账本语义不削弱
         assert "session_bindings" not in self._tables(db)
 
         warns = [r.getMessage() for r in caplog.records]
         carrier_warns = [m for m in warns if "载体库不匹配" in m]
-        assert len(carrier_warns) == 2, warns
+        assert len(carrier_warns) == len(expected), warns
         assert all("runtime" in m and "flow" in m for m in carrier_warns), carrier_warns
 
     def test_runtime_dir_on_runtime_db_applies_both(self, tmp_path):
@@ -568,9 +582,11 @@ class TestCarrierScope:
         self._make_runtime_db(db)
         runner = make_runner(str(db), str(RUNTIME_MIGRATIONS_DIR))
 
-        assert [m.version for m in runner.run_all()] == [27, 28]
+        assert [m.version for m in runner.run_all()] == runtime_migration_versions()
         assert "chat_id" in self._columns(db, "sessions")
         assert {"profile_id", "user_id", "chat_type"} <= self._columns(db, "session_bindings")
+        # 029（群 → 项目绑定）也在本载体：迁移跑完表就该在
+        assert "project_groups" in self._tables(db)
         # 二次运行不重复执行（账本生效）
         assert runner.run_all() == []
 
@@ -582,7 +598,7 @@ class TestCarrierScope:
         db = tmp_path / "tmpab12cd.db"
         self._make_runtime_db(db)
         runner = make_runner(str(db), str(RUNTIME_MIGRATIONS_DIR))
-        assert [m.version for m in runner.run_all()] == [27, 28]
+        assert [m.version for m in runner.run_all()] == runtime_migration_versions()
 
     def test_every_runtime_migration_declares_its_carrier(self):
         """27. 静态守卫：``migrations-runtime/`` 里每个文件都必须声明 ``carrier-db``。

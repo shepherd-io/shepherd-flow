@@ -306,7 +306,6 @@ class TestAssembly:
         registry = _apply_allowed_tools(_build_registry(), _cfg())
 
         visible = _visible(registry)
-        assert len(visible) == 25
         assert "issue_delete" not in visible and "story_delete" not in visible
         assert "write_doc" not in visible
         assert [t for t in _build_registry().tool_defs() if t.get("name") == "write_doc"] == []

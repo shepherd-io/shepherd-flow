@@ -903,6 +903,12 @@ from shepherd.tools.project_tool import (
     set_approval_deps as project_set_approval_deps,
     set_project_context,
 )
+# 群 → 项目绑定（bind_project）：chat_id / 发言人在每条消息前注入；白名单与
+# 审批卡操作白名单同源（deployment.feishu.allowed_users），不另造开关。
+from shepherd.gateway.tools.project_admin import (
+    set_project_admin_allowlist,
+    set_project_admin_context,
+)
 from shepherd.core.loop import set_locale as loop_set_locale
 from shepherd.core.loop import STEER_MAX_CHARS as _STEER_MAX_CHARS
 from shepherd.core.loop import set_progress_hook as _set_progress_hook
@@ -5011,6 +5017,12 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
     set_cron_remove_context(chat_id, PROFILE)
     # 建项目审批同款：授权卡发到当前会话；无会话时工具**即时拒绝**（不挂 TTL）
     set_project_context(chat_id, PROFILE)
+    # 群 → 项目绑定（bind_project）：人类说「本群」时 chat_id 就来自这里；发言人身份
+    # 由网关解析后注入（工具**不取模型自述**）。白名单每轮读一次配置 ⇒ 改配置即时生效。
+    set_project_admin_context(
+        chat_id=chat_id, open_id=open_id, user_id=user_id, agent_profile=PROFILE
+    )
+    set_project_admin_allowlist(_get_allowed_users())
     # story_archive 工具也需要当前会话上下文（默认归档焦点 Story）
     story_archive_set_bind_context(chat_id, user_id)
     # story 工具创建时记录人类提出者（个人模式完成确认人，不等同于 owner）

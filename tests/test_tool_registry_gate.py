@@ -229,10 +229,12 @@ class TestDefaultHidden:
 
 class TestProductionToolsPassTheGate:
     def test_every_builtin_tool_has_a_valid_declaration(self):
-        """``build_registry()`` 真跑一遍：27 个内置工具全部带合法声明。
+        """``build_registry()`` 真跑一遍：内置工具全部带合法声明。
 
         ⚠️ 这条用例是**结构性**的：改动后如果谁新增工具又忘了声明，注册期就会抛错
         ⇒ 这里先红（比等到调用期被 fail-closed 拒掉早得多）。
+        🔴 不钉「恰好 27 个」：那是每加一个工具就假红的变更探测器。要钉的是
+           「名字不重复」＋「关键工具的面还在」。
         """
         registry = build_registry()
 
@@ -240,7 +242,16 @@ class TestProductionToolsPassTheGate:
             t["name"]: TP.registration_problem(t) for t in registry.tool_defs()
         }
         assert {k: v for k, v in problems.items() if v} == {}
-        assert len(registry.tool_defs()) == 27
+        names = [t["name"] for t in registry.tool_defs()]
+        assert len(names) == len(set(names)), f"工具重名: {names}"
+        assert {
+            "read_file",
+            "terminal",
+            "issue",
+            "project_create",
+            "project_list",
+            "bind_project",
+        } <= set(names)
 
     def test_alias_keeps_the_base_declaration(self):
         """``issue_*`` 是 ``story_*`` 的别名：别名工具的策略声明来自同一份。"""

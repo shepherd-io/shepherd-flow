@@ -43,6 +43,10 @@ from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
 from ..locales import LocaleManager
 from .llm import FINISH_LENGTH, LLM
 from ..gateway.status import APPROVAL_TOOLS, get_reporter
+# 群 → 项目绑定（网关语境工具：chat_id / 发言人由网关注入，缺上下文即拒绝）
+# Group → project binding: a gateway-context tool (chat_id / caller are injected;
+# without that context the tool denies).
+from ..gateway.tools.project_admin import BIND_PROJECT_TOOL_DEF
 
 
 #: story → issue 工具别名（模型可见的过渡名；旧名仍可执行）·
@@ -145,6 +149,11 @@ def _build_registry() -> ToolRegistry:
     # tool — no channel ⇒ immediate deny, nothing persisted); listing is read-only.
     registry.register(PROJECT_CREATE_TOOL_DEF)
     registry.register(PROJECT_LIST_TOOL_DEF)
+    # bind_project: 群 → 项目绑定（自然语言触发；仅 owner / 白名单，工具内 fail-closed）。
+    # 归属落在 runtime.db，不影响群聊消息处理主路径 —— 工具只在被调用时读写绑定表。
+    # Group → project binding, triggered by plain-language requests; authorization
+    # (owner / allowlist) is enforced inside the tool, fail-closed.
+    registry.register(BIND_PROJECT_TOOL_DEF)
     # ── Audit logging (Tier 1-3) ──
     # 独立 audit.db，与 runtime.db（messages）物理分离；approval engine 保持 None
     # Independent audit.db, physically separate from runtime.db (messages);

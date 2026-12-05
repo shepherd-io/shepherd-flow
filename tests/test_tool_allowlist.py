@@ -137,12 +137,13 @@ class TestApplyAtAssembly:
 
         改动前这里是「27 个全在」：默认可见性现在由**工具自己的风险档**决定，
         `issue_delete` / `story_delete` 默认隐藏（要 `enabled_tools` 点名）。
-        见 ``tests/test_tool_visibility.py``。
+        见 ``tests/test_tool_visibility.py``。数量**不钉死**（加工具就假红）；
+        真正要断言的是「只少了 dangerous 那些」。
         """
         registry = _apply_allowed_tools(_build_registry(), _cfg())
 
         assert _visible(registry) == _full_tool_names() - DANGEROUS_BY_DEFAULT
-        assert len(_visible(registry)) == 25
+        assert _full_tool_names() - _visible(registry) == DANGEROUS_BY_DEFAULT
 
     def test_allowlist_keeps_listed_only(self):
         registry = _apply_allowed_tools(
