@@ -1085,6 +1085,34 @@ class SessionManager:
             except sqlite3.OperationalError:
                 logger.debug("SessionManager: session_shared_bindings absent; skip")
 
+    def find_shared_session(
+        self, *, profile_id: str, project_id: str, topic_id: str
+    ) -> str:
+        """本作用域**当前**共享会话 id（没有 / 已结束 ⇒ ``''``）· Peek shared session.
+
+        给「消息进处理管线**之前**回填话题历史」用
+        （``gateway/group_context.py``）：回填必须有落库目标，而这里**只查不建** ——
+        会话由管线按路由结果创建（风暴熔断闸在建会话之前，提前建会留下「被熔断
+        也有会话痕迹」的空壳）。没有会话 ⇒ 调用方跳过本轮回填
+        （那条消息本身就是这段会话的第一条，下一轮自动补齐）。
+
+        只读：不改任何状态、不封存过期会话（TTL 判定归 ``get_or_create``）。
+        """
+        if not profile_id or not project_id or not topic_id:
+            return ""
+        sid = str(self._bound_shared_session(profile_id, project_id, topic_id) or "")
+        if not sid or not self.db_path:
+            return ""
+        try:
+            with self._db_connect() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM sessions WHERE id = ? AND ended_at IS NULL",
+                    (sid,),
+                ).fetchone()
+        except sqlite3.Error:
+            return ""
+        return sid if row else ""
+
     def is_shared_session(self, session_id: str) -> bool:
         """这段会话是否**多人共享**（项目域群话题会话 = 有 project 且有 topic）."""
         if not self.db_path or not session_id:
@@ -4155,8 +4183,20 @@ class GatewayCore:
         # 共享会话（项目域群话题）：一句混着多人的对话 ⇒ 逐条补发言人前缀，
         # 否则模型会把 A 的话当成 B 说的。私聊 / 老键会话 `shared=False` ⇒ 逐字不变。
         shared_session = self.session_manager.is_shared_session(session_id)
+        # 话题历史全不全的判据只在 `group_context` 一处（开关 / 游标 truncated /
+        # 本轮同步结果）—— 共享会话才可能有回填，故只对它取。失败 ⇒ 不标注。
+        history_notice = ""
         if shared_session:
             session_history = [_with_speaker(m) for m in session_history]
+            try:
+                from . import group_context as _group_context
+
+                _notice_topic, _ = self._chat_scope(msg)
+                history_notice = _group_context.notice_for(
+                    _notice_topic, agent=profile_id
+                )
+            except Exception:  # noqa: BLE001 - 标注失败绝不阻断消息
+                history_notice = ""
 
         # Load profile config to extract model_name for ToolUseEnforcer
         profile_config = await self._load_config(profile_id)
@@ -4187,6 +4227,13 @@ class GatewayCore:
             )
             if _who:
                 user_message = f"【{_who}】{user_message}"
+            if history_notice:
+                # 历史不全就如实说（更早的话没纳入），别让模型以为话题刚开始
+                from . import group_context as _group_context
+
+                user_message = _group_context.annotate_turn(
+                    user_message, history_notice
+                )
         _request_intake = await _flute_request_intake(msg)
         if _request_intake:
             user_message = f"{_request_intake}{user_message}"

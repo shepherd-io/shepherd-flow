@@ -6,8 +6,8 @@
 
 ## 摘要
 
-- 扫描文件: 276（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 103（有消费者 92 / 死键 11）
+- 扫描文件: 283（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 登记键: 104（有消费者 93 / 死键 11）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -19,12 +19,12 @@
 | `business_line.analyzer.agent` | str | muyangren | src/shepherd/learning/business_line_analyzer.py:130 | live | agent | learning/business_line_analyzer.py:130 每次经 load_config_value 读 |
 | `business_line.analyzer.enabled` | bool | true | src/shepherd/learning/business_line_analyzer.py:135 | live | agent | learning/business_line_analyzer.py 每次经 load_feature_flag 读 |
 | `business_line.analyzer.min_samples` | int | 3 | src/shepherd/learning/business_line_analyzer.py:152 | live | agent | learning/business_line_analyzer.py:152 每次经 load_config_value 读 |
-| `capabilities.allowed_tools` | list | [] | src/shepherd/core/loop.py:384 | startup | human | 旧语义仍生效（写了 = 白名单，未列名 = 不可见）；core/loop.py::_apply_tool_visibility 会话构造期读。换算式：被裁掉的名字搬进 disabled_tools、默认隐藏但要保留的（含条件工具）搬进 enabled_tools，然后删掉本键 |
-| `capabilities.disabled_tools` | list | [] | src/shepherd/config_validator.py:660, src/shepherd/core/loop.py:492 | startup | human | core/loop.py::_apply_tool_visibility 会话构造期读（可见性减法：默认全开，名单里的工具被切掉） |
-| `capabilities.enabled_tools` | list | [] | src/shepherd/config_validator.py:661, src/shepherd/core/loop.py:493 | startup | human | core/loop.py::_apply_tool_visibility 会话构造期读（可见性加法：打开默认隐藏的 dangerous 工具 / 点名装上条件工具） |
+| `capabilities.allowed_tools` | list | [] | src/shepherd/core/loop.py:393 | startup | human | 旧语义仍生效（写了 = 白名单，未列名 = 不可见）；core/loop.py::_apply_tool_visibility 会话构造期读。换算式：被裁掉的名字搬进 disabled_tools、默认隐藏但要保留的（含条件工具）搬进 enabled_tools，然后删掉本键 |
+| `capabilities.disabled_tools` | list | [] | src/shepherd/config_validator.py:660, src/shepherd/core/loop.py:501 | startup | human | core/loop.py::_apply_tool_visibility 会话构造期读（可见性减法：默认全开，名单里的工具被切掉） |
+| `capabilities.enabled_tools` | list | [] | src/shepherd/config_validator.py:661, src/shepherd/core/loop.py:502 | startup | human | core/loop.py::_apply_tool_visibility 会话构造期读（可见性加法：打开默认隐藏的 dangerous 工具 / 点名装上条件工具） |
 | `capabilities.preload_skills` | list | [] | src/shepherd/skills/skill_index.py:69 | live | human | skills/skill_index.py 每次扫描直接读 profile.yaml（现读） |
-| `capabilities.remember` | bool | false | src/shepherd/core/loop.py:240 | live | human | core/loop.py::_register_opt_in_tools 会话构造期读（灰度授予：装上自有长期记忆写入工具 remember，归属锁 = 本 Profile） |
-| `capabilities.session_search_allow` | list | [] | src/shepherd/core/loop.py:314 | live | human | core/loop.py::_register_session_search 会话构造期读（跨 profile 只读会话检索的可见范围：缺省 [] = 只能查自己；列出的 profile 名才可被查，不支持通配符） |
+| `capabilities.remember` | bool | false | src/shepherd/core/loop.py:249 | live | human | core/loop.py::_register_opt_in_tools 会话构造期读（灰度授予：装上自有长期记忆写入工具 remember，归属锁 = 本 Profile） |
+| `capabilities.session_search_allow` | list | [] | src/shepherd/core/loop.py:323 | live | human | core/loop.py::_register_session_search 会话构造期读（跨 profile 只读会话检索的可见范围：缺省 [] = 只能查自己；列出的 profile 名才可被查，不支持通配符） |
 | `capabilities.skills_dirs` | list | ["skills/"] | **—（无消费者）** | startup | human | 扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取 |
 | `capabilities.toolsets` | list | ["file", "terminal", "web", "messaging"] | **—（无消费者）** | never | human | 本仓 grep 零命中（历史形状声明；工具面由 disabled_tools / enabled_tools 决定） |
 | `context.compression.enabled` | bool | true | src/shepherd/config_validator.py:893, src/shepherd/context/window.py:400 | startup | agent | context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；false ⇒ 完全不压缩（不是换阈值）；与 threshold/target_ratio/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，运行时保守保持开 |
@@ -37,10 +37,10 @@
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
 | `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:446, src/shepherd/config_validator.py:487 | startup | human | 启动期读（决定部署形态） |
-| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:488, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5465, src/shepherd/identity.py:343 | startup | human | 启动期读（平台装配） |
+| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:488, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5497, src/shepherd/identity.py:343 | startup | human | 启动期读（平台装配） |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:216 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
 | `flow.avatar.enabled` | bool | true | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py:870 经 load_feature_flag 每次读 |
-| `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6073 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
+| `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6105 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
 | `flow.avatar.handoff_enabled` | bool | true | src/shepherd/flow/avatar_handoff.py:122 | live | agent | flow/avatar_handoff.py:122 经 load_feature_flag 每次读 |
 | `flow.avatar.max_active_global` | int | 12 | （块级变量键动态读取，无精确行号） | live | agent | 同上；全局语义只在实例层生效（单本体不得改写） |
 | `flow.avatar.max_active_per_agent` | int | 3 | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py::load_limits 每次现读 loader（不缓存） |
@@ -68,10 +68,11 @@
 | `gateway.storm_fuse.enabled` | bool | true | src/shepherd/gateway/storm_fuse.py:123 | live | agent | gateway/storm_fuse.py:123 经 load_feature_flag 每次读 |
 | `gateway.storm_fuse.max_new_conversations` | int | 5 | src/shepherd/gateway/storm_fuse.py:161 | live | agent | 同上 |
 | `gateway.storm_fuse.window_seconds` | int | 600 | src/shepherd/gateway/storm_fuse.py:156 | live | agent | gateway/storm_fuse.py:141 经 load_config_value 每次读 |
+| `gateway.topic_sync.enabled` | bool | false | src/shepherd/gateway/topic_sync.py:464 | live | agent | gateway/topic_sync.py::enabled 经 load_feature_flag 每次读（关 = 回到接线前：不拉历史、不写库、不加标注） |
 | `hooks.enabled` | bool | false | src/shepherd/core/hooks.py:537 | startup | human | core/hooks.py 启动期读（默认关 ⇒ 行为与接线前一致） |
 | `hooks.post_tool_call` | list | — | src/shepherd/core/hooks.py:542 | startup | human | 钩子 id 列表（管理员注册表内） |
 | `hooks.pre_tool_call` | list | — | src/shepherd/core/hooks.py:541 | startup | human | 钩子 id 列表（管理员注册表内） |
-| `language` | str | — | src/shepherd/gateway/core.py:2199 | startup | human | 缺省 zh |
+| `language` | str | — | src/shepherd/gateway/core.py:2881 | startup | human | 缺省 zh |
 | `memory.imprint.enabled` | bool | true | src/shepherd/gateway/imprint_async.py:118 | live | agent | gateway/imprint_async.py 每次经 load_feature_flag 读（上线保险开关） |
 | `memory.imprint.grace_seconds` | float | 0.25 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
 | `memory.imprint.max_candidates` | int | 3 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
@@ -98,13 +99,13 @@
 | `providers.doubao.base_url` | str | https://ark.cn-beijing.volces.com/api/v3 | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.doubao.type` | str | openai_chat | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `role` | str | — | src/shepherd/security/roles.py:137 | startup | human | security/roles.py::_declared_role_in 现读 profile.yaml 顶层（未知值不扩权） |
-| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:3848 | startup | agent | gateway/core.py 启动期读 |
-| `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3140 | startup | agent | gateway 启动期读（回执策略） |
-| `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3163 | startup | agent | gateway 启动期读 |
+| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:4602 | startup | agent | gateway/core.py 启动期读 |
+| `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3166 | startup | agent | gateway 启动期读（回执策略） |
+| `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3189 | startup | agent | gateway 启动期读 |
 | `runtime.clarify_timeout` | int | 300 | **—（无消费者）** | never | agent | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |
-| `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:365, src/shepherd/gateway/run_feishu.py:5123, src/shepherd/gateway/run_feishu.py:5842, src/shepherd/gateway/run_feishu.py:6195 | startup | agent | gateway 启动期读 |
-| `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:692 | startup | agent | core/loop.py 每会话读 |
-| `runtime.max_turns` | int | 60 | src/shepherd/config_validator.py:354, src/shepherd/config_validator.py:930, src/shepherd/core/loop.py:670, src/shepherd/core/loop.py:671 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
+| `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:365, src/shepherd/gateway/run_feishu.py:5155, src/shepherd/gateway/run_feishu.py:5874, src/shepherd/gateway/run_feishu.py:6227 | startup | agent | gateway 启动期读 |
+| `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:701 | startup | agent | core/loop.py 每会话读 |
+| `runtime.max_turns` | int | 60 | src/shepherd/config_validator.py:354, src/shepherd/config_validator.py:930, src/shepherd/core/loop.py:679, src/shepherd/core/loop.py:680 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
 | `runtime.streaming` | bool | true | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `runtime.temperature` | float\|null | null | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `security.approval_mode` | str | smart | src/shepherd/config_validator.py:921 | startup | human | config_validator 启动/校验期读（off ⇒ 告警） |

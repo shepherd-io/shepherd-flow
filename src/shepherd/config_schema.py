@@ -684,6 +684,11 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "list", reload="live", writable_by="agent",
         note="gateway/silent_events.py:134 经 load_config_value 每次读",
     ),
+    "gateway.topic_sync.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="gateway/topic_sync.py::enabled 经 load_feature_flag 每次读"
+        "（关 = 回到接线前：不拉历史、不写库、不加标注）",
+    ),
 
     # ── 工具默认值 · Tool defaults（资源上限属部署口径 ⇒ human）──
     "tools.file_read.direct_max_bytes": _S(

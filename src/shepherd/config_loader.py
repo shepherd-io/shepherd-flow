@@ -499,6 +499,17 @@ DEFAULT_CONFIG: dict = {
                 "im.message.reaction.deleted_v1",
             ],
         },
+        # ── 话题历史同步 · Topic history sync（docs/design/topic-sync.md）──
+        # 背景：群话题里只有 @ 本 bot 的消息进管线 ⇒ 被 @ 时看不到非 @ 的前情。
+        # 打开后：消息进 lane 之前按游标增量把话题历史补进会话（首次 4 页 / 增量
+        # 3 页，单次墙钟上限 2 秒；超时或失败用库内已有历史继续回复）。
+        # 🔴 默认 **关**：真实群历史要 ``im:message.group_msg``（敏感权限，需管理员
+        #    审批），未获批时每轮只会拿到 230027。关 = 回到接线前：不拉历史、不写库、
+        #    上下文不加任何标注（提示文本本身也是行为变化）。
+        # 消费方：``gateway/group_context.py::sync_for_lane / notice_for``（现读，不缓存）
+        "topic_sync": {
+            "enabled": False,
+        },
     },
     # ── 工具默认值 · Tool defaults ──
     # 文件读取的「三层访问分层」上界（设计文档 §11.2 访问分层 + §12.13 数据量与任务量解耦）。

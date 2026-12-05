@@ -485,6 +485,10 @@ from shepherd.gateway import group_admission  # noqa: E402
 from shepherd.gateway import group_topic  # noqa: E402
 from shepherd.gateway import story_card  # noqa: E402
 from shepherd.gateway import topic_lanes  # noqa: E402
+# ── 群话题上下文：入 lane 前回填话题历史 + 缺口标注（docs/design/topic-sync.md）──
+# 名字在 `_run_group_item` 里经 globals().get(...) 取（未接线的命名空间要能跳过），
+# 静态看是「导入未用」⇒ F401 显式豁免。
+from shepherd.gateway import group_context  # noqa: E402,F401
 
 # ── 行为开关（群聊 / 私聊）：启动解析一次，运行期只读 ──────────────────
 # 单一解析器 = `chat_policy`：本文件与各模块都不散读 YAML / env（两个真相 = 改了不生效）。
@@ -1438,6 +1442,22 @@ def _run_group_item(item) -> None:
         _topic = group_topic.topic_id_from_message(_msg, "group") or _mid
     else:
         _topic = ""
+    # 话题历史回填（docs/design/topic-sync.md §六）：进管线之前把话题里**非 @** 的
+    # 消息补进本话题会话，上下文组装才看得全。同步绝不堵路：开关关 / 没有共享会话 /
+    # 超过 2 秒 / 接口失败 ⇒ 一律降级为「用库内已有历史继续」，异常不出这一层。
+    # 本轮的 @ 消息排除在落库之外（管线随后自己写），但游标照常越过它。
+    try:
+        _gc = globals().get("group_context")
+        if _gc is not None and _topic:
+            _gc.sync_for_lane(
+                _topic,
+                chat_id=_chat,
+                profile_id=globals().get("PROFILE", ""),
+                session_manager=_session_manager(),
+                exclude_message_ids=(_mid,),
+            )
+    except Exception:  # noqa: BLE001 - 回填失败绝不挡住消息
+        pass
     with group_topic.anchor(_topic):
         _process_message(_raw, _mid, _chat, _sender)
 
