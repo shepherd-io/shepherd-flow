@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/shepherd-io/shepherd-flow/security/advisories/new
+    about: Report vulnerabilities privately; do not open a public issue.
+  - name: Documentation
+    url: https://github.com/shepherd-io/shepherd-flow/tree/main/docs
+    about: Read the architecture, configuration, and contract documents first.
