@@ -1,15 +1,15 @@
-"""可选组件多选菜单（牧笛 / Web 壳 / Game 垂类）在安装器上的验收。
+"""可选组件多选菜单（牧笛 / Web 壳）在安装器上的验收。
 
 对齐「安装器可选组件多选」卡（设计见 docs/design/configuration.md §7.3 与文档 §3）：
 
   O1 —— 九阶段跑完后问**一次**多选菜单（不是三次追问）；读的是**同一条 fd 3**
         （``3< answers.txt``）—— 与零参数向导同一道缝，不新造输入通道。
-  O2 —— 解析是纯字符串逻辑：空 / ``n`` = 都不装、``a``/``all`` = 全装、
-        ``y`` = 只装牧笛（兼容旧答案）、``1,3`` / ``1 3`` / ``1、3`` = 集合、
+  O2 —— 解析是纯字符串逻辑：空 / ``n`` = 都不装、``a``/``all`` = 全部可选组件、
+        ``y`` = 只装牧笛（兼容旧答案）、``1,2`` / ``1 2`` / ``1、2`` = 集合、
         ``?`` = 重印菜单不消耗重试；非法 ⇒ 提示后重问，最多 3 次，仍非法 ⇒ 都不装（exit 0）。
-  O3 —— 依赖补全：只选 Game ⇒ 自动补 Web 壳并**明说**（不静默、也不拒绝）。
-  O4 —— 顺序固定 flute → web → game。
-  O5 —— 非交互（无 fd 3、无 /dev/tty）⇒ 不提问、不阻塞、不失败，只打印三条可复制命令。
+  O3 —— Game 垂类不再是可选组件（独立安装）；``--optional game`` / 第 3 项均非法。
+  O4 —— 顺序固定 flute → web。
+  O5 —— 非交互（无 fd 3、无 /dev/tty）⇒ 不提问、不阻塞、不失败，只打印两条可复制命令。
   O6 —— ``--optional <list|all|none>`` / ``SHEPHERD_OPTIONAL`` = 显式选择（不问人）；
         与 ``--with-flute`` / ``--skip-flute`` 同时给 ⇒ 用法错误 exit 2（**零落盘**）。
   O7 —— **失败隔离**：单个组件失败只标它自己（⚠️ + 可复制重试命令），安装器 rc 不变。
@@ -213,34 +213,31 @@ def _wizard_args(*extra: str) -> tuple[str, ...]:
 
 
 def test_multi_select_prints_plan_in_declaration_order(tmp_path):
-    """答 ``1,3`` ⇒ 计划「牧笛 → Web 壳 → Game 垂类」，按声明顺序执行，零落盘、rc=0。"""
-    answers = _write_answers(tmp_path, "", "", "test-model", "1,3")
+    """答 ``1,2`` ⇒ 计划「牧笛 → Web 壳」，按声明顺序执行，零落盘、rc=0。"""
+    answers = _write_answers(tmp_path, "", "", "test-model", "1,2")
     proc, home = _run(tmp_path, *_wizard_args(), answers=answers, timeout=120)
     out = _out(proc)
 
     assert proc.returncode == 0, out
-    assert "可选组件 · 牧笛 · Web 壳 · Game 垂类" in out
-    assert "将安装 牧笛 → Web 壳 → Game 垂类" in out, out
-    # 依赖补全（1,3 没带 2）⇒ 也必须明说
-    assert "Game 依赖 Web 壳，已自动一并安装" in out
+    assert "可选组件 · 牧笛 · Web 壳" in out
+    assert "将安装 牧笛 → Web 壳" in out, out
     # 执行顺序（per-component 行）
-    idx_flute = out.index("[1/3] 牧笛")
-    idx_web = out.index("[2/3] Web 壳")
-    idx_game = out.index("[3/3] Game 垂类")
-    assert idx_flute < idx_web < idx_game, out
+    idx_flute = out.index("[1/2] 牧笛")
+    idx_web = out.index("[2/2] Web 壳")
+    assert idx_flute < idx_web, out
     # dry-run 零落盘
     assert not (home / ".shepherd").exists(), "dry-run 落了盘"
 
 
 def test_separator_variants_parse_the_same_set(tmp_path):
-    """``1 3`` / ``1、3`` / ``1,3`` 三种写法等价（规范化分隔符后取集合）。"""
-    for answer in ("1,3", "1 3", "1、3"):
+    """``1 2`` / ``1、2`` / ``1,2`` 三种写法等价（规范化分隔符后取集合）。"""
+    for answer in ("1,2", "1 2", "1、2"):
         answers = _write_answers(tmp_path, "", "", "test-model", answer,
                                  name=f"answers-{answer.replace(' ', '_')}.txt")
         proc, _ = _run(tmp_path, *_wizard_args(), answers=answers, timeout=120)
         out = _out(proc)
         assert proc.returncode == 0, out
-        assert "将安装 牧笛 → Web 壳 → Game 垂类" in out, f"{answer!r}: {out}"
+        assert "将安装 牧笛 → Web 壳" in out, f"{answer!r}: {out}"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -256,7 +253,7 @@ def test_empty_or_no_answer_installs_nothing(tmp_path, answer):
     out = _out(proc)
 
     assert proc.returncode == 0, out
-    for name in ("牧笛", "Web 壳", "Game 垂类"):
+    for name in ("牧笛", "Web 壳"):
         assert f"⏭ {name} 已跳过" in out, out
     assert "将委派牧笛引导件" not in out
     assert "都没装" in out
@@ -264,21 +261,18 @@ def test_empty_or_no_answer_installs_nothing(tmp_path, answer):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# O3 · 依赖补全：只选 Game ⇒ 自动补 Web 并明说
+# O3 · Game 不再作为可选组件
 # ══════════════════════════════════════════════════════════════════════
 
 
-def test_game_only_auto_adds_web_shell(tmp_path):
-    answers = _write_answers(tmp_path, "", "", "test-model", "3")
-    proc, _ = _run(tmp_path, *_wizard_args(), answers=answers, timeout=120)
+def test_game_is_not_an_optional_component(tmp_path):
+    """``--optional game`` ⇒ 用法错误 exit 2，零落盘；不会静默安装 Web。"""
+    proc, home = _run(tmp_path, *_explicit_args("--optional", "game"), timeout=120)
     out = _out(proc)
 
-    assert proc.returncode == 0, out
-    assert "Game 依赖 Web 壳，已自动一并安装" in out, out
-    assert "将安装 Web 壳 → Game 垂类" in out, out
-    idx_web = out.index("[1/2] Web 壳")
-    idx_game = out.index("[2/2] Game 垂类")
-    assert idx_web < idx_game, out
+    assert proc.returncode == 2, out
+    assert "--optional 的值不认识" in out, out
+    assert not (home / ".shepherd").exists(), "用法错误却落了盘"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -294,10 +288,10 @@ def test_invalid_answers_reask_then_give_up_without_failing(tmp_path):
 
     assert proc.returncode == 0, f"非法输入不该让安装器失败:\n{out}"
     # 问了三次（每次一行答案），两次提示「不合法」，第三次给「仍不合法」并收口
-    assert proc.stderr.count("选择 [1-3") == 3, proc.stderr[-500:]
+    assert proc.stderr.count("选择 [1-2") == 3, proc.stderr[-500:]
     assert out.count("输入不合法") == 2, out
     assert "输入仍不合法" in out
-    for name in ("牧笛", "Web 壳", "Game 垂类"):
+    for name in ("牧笛", "Web 壳"):
         assert f"⏭ {name} 已跳过" in out
     assert not (home / ".shepherd").exists()
 
@@ -312,25 +306,25 @@ def test_question_mark_redraws_menu_without_consuming_retries(tmp_path):
     # 菜单被印了两次（初始 + 问号重印）
     assert out.count("当前状态：Web 壳") == 2, out
     # 4 次提问 = 问号那次 + 三次非法（问号不消耗重试）
-    assert proc.stderr.count("选择 [1-3") == 4, proc.stderr[-500:]
+    assert proc.stderr.count("选择 [1-2") == 4, proc.stderr[-500:]
 
 
 # ══════════════════════════════════════════════════════════════════════
-# O5 · 非交互：不提问、三条可复制命令、rc 不变
+# O5 · 非交互：不提问、两条可复制命令、rc 不变
 # ══════════════════════════════════════════════════════════════════════
 
 
-def test_non_interactive_prints_three_commands_and_never_prompts(tmp_path):
+def test_non_interactive_prints_two_commands_and_never_prompts(tmp_path):
     proc, home = _run(tmp_path, *_explicit_args(), timeout=120)
     out = _out(proc)
 
     assert proc.returncode == 0, out
     assert "非交互" in out and "不提问" in out
-    assert "选择 [1-3" not in out, "非交互却提问了"
-    # 三条可复制命令（牧笛 / 壳 / 垂类）
+    assert "选择 [1-2" not in out, "非交互却提问了"
+    # 两条可复制命令（牧笛 / 壳）
     assert DEFAULT_FLUTE_URL in out
     assert f"extensions install web --from {DEFAULT_WEB_SRC}" in out
-    assert f"extensions install game --from {DEFAULT_GAME_SRC}" in out
+    assert "extensions install game" not in out
     assert not (home / ".shepherd").exists()
 
 
@@ -344,7 +338,7 @@ def test_optional_flag_skips_the_menu(tmp_path):
     out = _out(proc)
 
     assert proc.returncode == 0, out
-    assert "选择 [1-3" not in out, "显式选择却提问了"
+    assert "选择 [1-2" not in out, "显式选择却提问了"
     assert "已由开关决定（--optional web）" in out
     assert "将安装 Web 壳" in out
     assert "将安装 牧笛" not in out
@@ -354,12 +348,12 @@ def test_optional_flag_skips_the_menu(tmp_path):
 
 def test_shepherd_optional_env_is_equivalent_to_the_flag(tmp_path):
     proc, _ = _run(tmp_path, *_explicit_args(),
-                   extra_env={"SHEPHERD_OPTIONAL": "game"}, timeout=120)
+                   extra_env={"SHEPHERD_OPTIONAL": "web"}, timeout=120)
     out = _out(proc)
 
     assert proc.returncode == 0, out
-    assert "选择 [1-3" not in out
-    assert "将安装 Web 壳 → Game 垂类" in out
+    assert "选择 [1-2" not in out
+    assert "将安装 Web 壳" in out
 
 
 def test_optional_with_flute_flag_is_usage_error_and_writes_nothing(tmp_path):
@@ -408,23 +402,25 @@ def test_real_install_records_manifest_and_reads_back(tmp_path):
 
 
 def test_failure_is_isolated_to_the_failing_component(tmp_path):
-    """Game 用坏来源 ⇒ 只有该行 ⚠️；Web 仍 ✅；安装器 rc=0；给可复制重试命令。"""
+    """牧笛用坏引导件 ⇒ 只有该行 ⚠️；Web 仍 ✅；安装器 rc=0；给可复制重试命令。"""
     repo, _head = _git_shell_src(tmp_path / "web-repo")
-    bad = tmp_path / "no-such-game-src"
+    stub = tmp_path / "flute-fail.sh"
+    stub.write_text("#!/bin/sh\necho '引导件：缺依赖' >&2\nexit 7\n", encoding="utf-8")
+    stub.chmod(0o755)
     home = tmp_path / "home"
     proc, _ = _run(
-        tmp_path, "optional", "--optional", "web,game",
-        extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo), "SHEPHERD_EXT_SRC_GAME": str(bad)},
+        tmp_path, "optional", "--optional", "flute,web",
+        extra_env={"SHEPHERD_EXT_SRC_WEB": str(repo),
+                   "SHEPHERD_FLUTE_INSTALL_URL": f"file://{stub}"},
         home=home, timeout=300,
     )
     out = _out(proc)
 
     assert proc.returncode == 0, f"可选组件失败不得改安装器退出码:\n{out}"
     assert "✅ Web 壳" in out, out
-    assert "⚠️  Game 垂类 未装" in out, out
-    assert f"重试: bash {REPO_ROOT}/scripts/install.sh extensions install game --from {bad}" in out
+    assert "⚠️ 牧笛 未装" in out, out
+    assert f'curl -fsSL "file://{stub}" | bash' in out
     assert (home / ".shepherd" / "extensions" / "web" / "shell.json").is_file()
-    assert not (home / ".shepherd" / "extensions" / "game").exists()
 
 
 def test_rerun_with_same_source_is_idempotent(tmp_path):
@@ -550,7 +546,7 @@ def test_first_screen_prompt_stays_within_budget():
     assert offset <= ASK_OFFSET_BUDGET, f"提问调用点在第 {offset} 字节（预算 {ASK_OFFSET_BUDGET}）"
     assert offset <= len(src.encode()) * 0.14
     # 菜单的提问点必须在预算点**之后**（不在首屏压着）
-    menu_ask = src.index("$(ask '   选择 [1-3")
+    menu_ask = src.index("$(ask '   选择 [1-2")
     assert len(src[:menu_ask].encode()) > ASK_OFFSET_BUDGET
 
 
@@ -670,7 +666,7 @@ def test_update_prompt_absent_when_nothing_is_installed(tmp_path):
     out = _out(proc)
 
     assert proc.returncode == 0, out
-    assert "选择 [1-2" not in out, f"没有已装 unit 却问了更新策略:\n{out}"
+    assert "选择 [1-2，回车 = 1]" not in out, f"没有已装 unit 却问了更新策略:\n{out}"
     assert "1) 全部更新到最新" not in out, out
     assert "将安装 Web 壳" in out, out
     assert not (home / ".shepherd").exists(), out
@@ -696,7 +692,7 @@ def test_update_prompt_asks_once_for_installed_components(tmp_path):
     assert proc.returncode == 0, out
     assert "已装：Web 壳 0.1.0" in out, out
     assert "1) 全部更新到最新" in out and "2) 全部保持不更新" in out, out
-    assert proc.stderr.count("选择 [1-2") == 1, proc.stderr[-400:]
+    assert proc.stderr.count("选择 [1-2，逗号分隔") == 1, proc.stderr[-400:]
     assert "[dry-run] 将更新 Web 壳" in out, out
     assert "更新策略：更新到最新" in out, out
 
@@ -716,7 +712,8 @@ def test_invalid_update_answer_three_times_falls_back_to_keep(tmp_path):
     out = _out(proc)
 
     assert proc.returncode == 0, out
-    assert proc.stderr.count("选择 [1-2") == 3, proc.stderr[-400:]   # 首问 + 两次重问（3 次机会）
+    assert proc.stderr.count("选择 [1-2，回车 = 1]") == 3, proc.stderr[-400:]   # 首问 + 两次重问（3 次机会）
+    assert proc.stderr.count("选择 [1-2，逗号分隔") == 1, proc.stderr[-400:]
     assert out.count("输入不合法") == 2, out
     assert "输入仍不合法" in out, out
     assert "按「全部保持不更新」继续" in out, out
