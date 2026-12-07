@@ -162,7 +162,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `_register_orphan()` refuses ids that look like mocks (`<…>` / `MagicMock`); and the
   three stale entries were removed from the live files.
 
-## [0.1.0] - 2026-07-01
+## [0.1.0] - 2026-12-07
 
 Initial release — the core framework skeleton.
 

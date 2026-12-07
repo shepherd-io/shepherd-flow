@@ -315,7 +315,8 @@ pip install -e .                              # 安装
 echo "msg" | python -m shepherd.cli           # CLI 模式
 python -m shepherd.gateway.run_feishu         # 飞书网关
 pytest -v                                     # 测试
-ruff check src tests                          # 代码风格（CI 同款）
+python -m compileall -q src                  # 语法检查（CI 同款）
+python -c "import shepherd"                  # 导入 smoke（CI 同款）
 python -m shepherd.locales check              # i18n 双基准校验（CI）
 npx jscpd src --min-tokens 100 --baseline-from-ref origin/main --fail-on-new-clones 3   # 查重预检（改动了 src 时跑）
 ```
