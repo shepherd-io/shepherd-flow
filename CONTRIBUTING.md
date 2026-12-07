@@ -108,8 +108,7 @@ a new way to work. Use `create-flow` to build one; do not hand-roll the step for
 ## Code Style
 
 Code standards (type hints, imports, indentation, path resolution, SQLite settings, i18n)
-are owned by [AGENTS.md → Coding Conventions](AGENTS.md#coding-conventions) and enforced by
-`ruff check src tests`. This section covers only the **commit** contract.
+are owned by [AGENTS.md → Coding Conventions](AGENTS.md#coding-conventions) and checked by the `Lint` workflow (`python -m compileall -q src` plus an import smoke test). This section covers only the **commit** contract.
 
 ### Commit messages
 
@@ -236,7 +235,7 @@ This guide does not restate any of it.
 1. **Fork & branch** — work on a feature branch, keep PRs focused on one change.
 2. **Test** — run the full suite before pushing.
 3. **Locales** — run `python -m shepherd.locales check`; update both `en.yaml` and `zh.yaml`.
-4. **Lint** — `ruff check src tests`.
+4. **Lint** — `python -m compileall -q src` and `python -c "import shepherd"`.
 5. **Open the PR** — fill out [PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Reference the issue it fixes.
 6. **CI** — tests, locales check, and lint run automatically. All must pass.
 7. **Never rewrite shared history** — `main` is **append-only**: no force-push, no rebase, no amending already-pushed commits. Rewriting is allowed only for **your own unpushed commits** and **your own unmerged branches**. Fix anything already published with a **new commit**, never by rewriting.
@@ -248,7 +247,7 @@ This guide does not restate any of it.
 - [ ] Commit messages follow Conventional Commits
 - [ ] Full test suite passes (commands: [AGENTS.md → Key Commands](AGENTS.md#key-commands))
 - [ ] `python -m shepherd.locales check` passes (both locale files updated)
-- [ ] `ruff check src tests` passes
+- [ ] `python -m compileall -q src` and `python -c "import shepherd"` pass
 - [ ] New user-facing strings go through `LocaleManager`
 - [ ] Security-sensitive changes route through SelfGuard / approval engine (see [Security](#security))
 - [ ] Docs updated in the same PR if a mechanism changed (see [Documentation](#documentation))

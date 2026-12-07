@@ -3736,11 +3736,11 @@ optional_plan_text() {  # <id list>
   printf '%s' "$out"
 }
 
-# 来源 / 版本（默认私有 SSH —— 与框架本身同一条前提：目标机要有读权限）
+# 来源 / 版本（默认公开只读 HTTPS；内网可覆盖）
 optional_source() {  # <id>
   case "$1" in
-    web)  printf '%s' "${SHEPHERD_EXT_SRC_WEB:-git@github.com:shepherd-io/shepherd-web.git}" ;;
-    game) printf '%s' "${SHEPHERD_EXT_SRC_GAME:-git@github.com:shepherd-io/shepherd-game.git}" ;;
+    web)  printf '%s' "${SHEPHERD_EXT_SRC_WEB:-https://github.com/shepherd-io/shepherd-web.git}" ;;
+    game) printf '%s' "${SHEPHERD_EXT_SRC_GAME:-https://github.com/shepherd-io/shepherd-game.git}" ;;
   esac
 }
 
@@ -6024,8 +6024,8 @@ exit 0
 #   SHEPHERD_SELF_UPDATED     1 = 框架刚被自更新过（安装器自己设；重跑时不再提问、
 #                             不再更新 —— 防环）。不要手工设，除非在复现这条路径
 #   SHEPHERD_EXT_VERSION      已装扩展的更新策略（等价 --ext-version：latest / keep）
-#   SHEPHERD_EXT_SRC_WEB      Web 壳来源（默认 git@github.com:shepherd-io/shepherd-web.git）
-#   SHEPHERD_EXT_SRC_GAME     Game 垂类来源（默认 git@github.com:shepherd-io/shepherd-game.git）
+#   SHEPHERD_EXT_SRC_WEB      Web 壳来源（默认 https://github.com/shepherd-io/shepherd-web.git）
+#   SHEPHERD_EXT_SRC_GAME     Game 垂类来源（默认 https://github.com/shepherd-io/shepherd-game.git）
 #   SHEPHERD_EXT_REF_WEB / SHEPHERD_EXT_REF_GAME
 #                             可选：钉到某提交 / tag（默认跟随默认分支；发布版建议钉版本）
 #

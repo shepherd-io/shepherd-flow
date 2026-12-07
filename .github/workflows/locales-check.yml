@@ -3,16 +3,8 @@ name: Locales Check
 on:
   push:
     branches: [main]
-    paths:
-      - "locales/**"
-      - "src/shepherd/locales/**"
-      - "pyproject.toml"
   pull_request:
     branches: [main]
-    paths:
-      - "locales/**"
-      - "src/shepherd/locales/**"
-      - "pyproject.toml"
 
 permissions:
   contents: read

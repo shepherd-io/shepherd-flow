@@ -53,8 +53,8 @@ INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
 ASK_OFFSET_BUDGET = 20_000
 
 DEFAULT_FLUTE_URL = "https://shepherd-flow.io/flute/install.sh"
-DEFAULT_WEB_SRC = "git@github.com:shepherd-io/shepherd-web.git"
-DEFAULT_GAME_SRC = "git@github.com:shepherd-io/shepherd-game.git"
+DEFAULT_WEB_SRC = "https://github.com/shepherd-io/shepherd-web.git"
+DEFAULT_GAME_SRC = "https://github.com/shepherd-io/shepherd-game.git"
 
 
 # ══════════════════════════════════════════════════════════════════════

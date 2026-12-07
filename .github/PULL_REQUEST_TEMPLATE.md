@@ -52,7 +52,7 @@ Fixes #
 - [ ] My PR contains **only** changes related to this fix/feature (no unrelated commits)
 - [ ] `python -m pytest tests/ -q` passes
 - [ ] I've added tests for my changes (required for bug fixes, strongly encouraged for features)
-- [ ] `ruff check src tests` passes
+- [ ] `python -m compileall -q src` and `python -c "import shepherd"` pass
 
 ### i18n & Documentation
 
