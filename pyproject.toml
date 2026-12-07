@@ -47,7 +47,7 @@ dev = [
     #    历史上正是这一形态：收集期判死（collected ... / 1 error）与 Python 版本无关，
     #    却足以让每次推 main 全红。钉死后升级是**显式动作**（改这一行 + 复跑 CI）。
     "pytest==9.1.1",
-    "pytest-asyncio==1.4.0",
+    "pytest-asyncio==1.5.0",
     "ruff",
 ]
 
