@@ -540,8 +540,10 @@ class TestCriterion5Regression:
 
         zh_text = (LOCALES_DIR / "zh.yaml").read_text(encoding="utf-8")
         en_text = (LOCALES_DIR / "en.yaml").read_text(encoding="utf-8")
-        zh, en = flatten(yaml.safe_load(zh_text)), flatten(yaml.safe_load(en_text))
+        zh_data = yaml.safe_load(zh_text)
+        zh, en = flatten(zh_data), flatten(yaml.safe_load(en_text))
         assert "avatar_queue.knock_reason" in zh and "avatar_queue.knock_reason" in en
 
-        section = zh_text.split("\navatar_queue:\n")[1]
+        # 只看 avatar_queue 自己的文案；不要扫到文件后面的知识库等其他分组。
+        section = json.dumps(zh_data["avatar_queue"], ensure_ascii=False)
         assert "拒绝" not in section, "上限/队列的文案里不许出现「拒绝」"
