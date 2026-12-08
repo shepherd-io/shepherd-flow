@@ -1,5 +1,7 @@
 -- 032: 发言人统一身份 uid —— 让「名字」只是展示层，「人」有稳定键
 --
+-- carrier-db: runtime
+--
 -- 为什么需要：
 --   messages.sender_id 存的是飞书 open_id，而 open_id 是**应用级**的 ——
 --   同一个人在不同智能体下各有一个 open_id（实测跨 App 邀请报

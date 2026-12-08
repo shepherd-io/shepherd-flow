@@ -31,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from test_install_doctor import (  # noqa: E402
+    _checkout_with_venv,
     _enable_link,
     _fake_bin,
     _healthy_world,
@@ -124,9 +125,13 @@ def _gateway_unit(unit_dir: Path, home: Path, shepherd_home: Path, script: Path)
 
 
 def _doctor(tmp_path: Path, home: Path, unit_dir: Path, *args: str):
+    checkout = tmp_path / "checkout"
+    if not checkout.exists():
+        checkout = _checkout_with_venv(tmp_path, name="checkout")
     return _run_doctor(
         tmp_path,
         "--profile", "demo",
+        "--dir", checkout,
         "--unit-dir", unit_dir,
         *args,
         home=home,

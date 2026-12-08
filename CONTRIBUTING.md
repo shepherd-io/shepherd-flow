@@ -119,7 +119,7 @@ Commit messages follow [Conventional Commits](https://www.conventionalcommits.or
 - `refactor(scope): description` — no behavior change
 - `docs(scope): description` — documentation
 - `chore(scope): description` — housekeeping
-- `perf` / `test` / `style` / `build` / `revert` — also accepted by the preflight message check
+- `perf` / `test` / `style` / `build` / `ci` / `revert` — also accepted by the preflight message check
 
 `scope` is a **short identifier for the affected area** (`gateway`, `memory`,
 `security`, `tools`, `flow`, `cli`, `paths`, `docs`) — omit it for repo-wide changes.
