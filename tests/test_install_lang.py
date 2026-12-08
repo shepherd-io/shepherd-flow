@@ -58,3 +58,36 @@ def test_invalid_language_exits_before_writing(tmp_path):
     assert proc.returncode == 2
     assert "Invalid --lang" in proc.stderr
     assert not (home / ".shepherd").exists()
+
+
+def test_empty_language_is_rejected():
+    proc = _run("--lang=", "--help")
+    assert proc.returncode == 2
+    assert "Invalid --lang value: (empty)" in proc.stderr
+
+
+def test_english_dry_run_has_no_chinese_user_output(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = _run(
+        "--lang",
+        "en",
+        "--admin",
+        "--model",
+        "test-model",
+        "--dry-run",
+        "--no-enable",
+        "--no-link",
+        "--skip-flute",
+        "--allow-foreign-home",
+        env={
+            "HOME": str(home),
+            "SHEPHERD_HOME": str(home / ".shepherd"),
+            "SHEPHERD_INSTALL_LANG": "",
+        },
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 0, output
+    assert "Prerequisite check passed" in output
+    assert "Optional components" in output
+    assert not CJK.search(output), output

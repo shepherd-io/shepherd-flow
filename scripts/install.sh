@@ -100,7 +100,14 @@ lang_is_en() { [ "${INSTALL_LANG:-zh}" = "en" ]; }
 
 lang_validate() {
   case "${INSTALL_LANG:-}" in
-    ''|zh|en) return 0 ;;
+    '')
+      if [ "${INSTALL_LANG_EXPLICIT:-0}" -eq 1 ]; then
+        printf 'Invalid --lang value: (empty) (expected zh or en)\n' >&2
+        exit 2
+      fi
+      return 0
+      ;;
+    zh|en) return 0 ;;
     *) printf 'Invalid --lang value: %s (expected zh or en)\n' "$INSTALL_LANG" >&2; exit 2 ;;
   esac
 }
@@ -162,6 +169,9 @@ while [ $# -gt 0 ]; do
 done
 lang_validate
 [ -z "$INSTALL_LANG" ] && INSTALL_LANG="zh"
+# 委派牧笛时把语言选择传下去；显式设置的 FLUTE_INSTALL_LANG 优先。
+export SHEPHERD_INSTALL_LANG="$INSTALL_LANG"
+export FLUTE_INSTALL_LANG="${FLUTE_INSTALL_LANG:-$INSTALL_LANG}"
 
 # ── 首屏 banner · First-screen banner ─────────────────────────────────
 if [ "$INSTALL_LANG" = "en" ]; then
@@ -393,12 +403,16 @@ if wizard_wanted; then
 fi
 
 say() {  # say <中文> <English>
-  if lang_is_en; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
+  if lang_is_en; then printf '%b\n' "$2"; else printf '%b\n' "$1"; fi
 }
 
 sayf() {  # sayf <中文格式> <English格式> [参数...]
   local _zh="$1" _en="$2"; shift 2
   if lang_is_en; then printf "$_en" "$@"; else printf "$_zh" "$@"; fi
+}
+
+bi() {  # bi <中文> <English> — 供数组 / 局部变量使用
+  if lang_is_en; then printf '%s' "$2"; else printf '%s' "$1"; fi
 }
 
 # ── 身份物料来源 · Identity materials（CLI > 环境变量）────────────────────
@@ -2518,7 +2532,8 @@ flute_delegate() {
   url="$(flute_install_url)"
   if [ "$DRY_RUN" -eq 1 ]; then
     # 措辞与 dry_skip 同形（本函数在子命令分派点就要可用，而 dry_skip 定义在其后）
-    printf '   ℹ️  [dry-run] 将委派牧笛引导件: %s\n' "$(flute_retry_command)"
+    sayf '   ℹ️  [dry-run] 将委派牧笛引导件: %s\n' \
+      '   ℹ️  [dry-run] Will delegate to the Flute bootstrap: %s\n' "$(flute_retry_command)"
     return 0
   fi
   printf '   → 委派牧笛引导件（%s）\n' "$url"
@@ -2620,45 +2635,56 @@ is_framework_cli_link() {  # <path>
 link_cli_entry() {
   local _dir="" _entry="" _link=""
   if [ "$LINK" -ne 1 ]; then
-    printf '   ℹ️  --no-link：跳过 CLI 入口建链（其余照旧）\n'
+    say '   ℹ️  --no-link：跳过 CLI 入口建链（其余照旧）' \
+      '   ℹ️  --no-link: skipping the CLI entry link (everything else stays the same)'
     return 0
   fi
   _dir="$(cli_link_dir)"; _entry="$(cli_entry_path)"; _link="$(cli_link_path)"
   if [ "$DRY_RUN" -eq 1 ]; then
     # 措辞与 dry_skip 同形**内联**：本函数在子命令分派点（`link`）就要可用，
     # 而 dry_skip 定义在其后 —— 与 flute_delegate 同一处坑、同一处理。
-    printf '   ℹ️  [dry-run] 将 建 CLI 入口软链（%s → %s）\n' "$_link" "$_entry"
+    sayf '   ℹ️  [dry-run] 将 建 CLI 入口软链（%s → %s）\n' \
+      '   ℹ️  [dry-run] Will create the CLI entry symlink (%s -> %s)\n' "$_link" "$_entry"
     return 0
   fi
   # 落点里没有入口 ⇒ **不落悬空软链**（根因在第 3/4 阶段，这里不重复判死）
   if [ ! -x "$_entry" ]; then
-    printf '   ⚠️  落点里没有 CLI 入口（%s）⇒ 跳过建链（与解释器/依赖同因）\n' "$_entry"
+    sayf '   ⚠️  落点里没有 CLI 入口（%s）⇒ 跳过建链（与解释器/依赖同因）\n' \
+      '   ⚠️  No CLI entry in the install dir (%s) => skipping the link (same cause as interpreter/deps)\n' "$_entry"
     return 0
   fi
   if ! mkdir -p "$_dir" 2>/dev/null; then
-    printf '   ⚠️  建不了 %s ⇒ 跳过建链\n' "$_dir"
+    sayf '   ⚠️  建不了 %s ⇒ 跳过建链\n' \
+      '   ⚠️  Cannot create %s => skipping the link\n' "$_dir"
     return 0
   fi
   # 幂等 + 外来文件保护：只有「不存在」或「已是本安装器的软链」才写；其余**只告警**
   if [ -e "$_link" ] || [ -L "$_link" ]; then
     if ! is_framework_cli_link "$_link"; then
-      printf '   ⚠️  %s 已存在且**不是本安装器的软链** ⇒ 不覆盖（它归你/别的工具管）\n' "$_link"
-      printf '       要交给本安装器管理，请先自行移除该文件或换个入口名。\n'
+      sayf '   ⚠️  %s 已存在且**不是本安装器的软链** ⇒ 不覆盖（它归你/别的工具管）\n' \
+        '   ⚠️  %s exists and is NOT this installer'"'"'s symlink => not overwriting (it belongs to you or another tool)\n' "$_link"
+      say '       要交给本安装器管理，请先自行移除该文件或换个入口名。' \
+        '       To let this installer manage it, remove that file or choose another entry name.' >&2
       return 0
     fi
   fi
   if ! ln -sfn -- "$_entry" "$_link" 2>/dev/null; then
-    printf '   ⚠️  建链失败：%s → %s\n' "$_link" "$_entry"
+    sayf '   ⚠️  建链失败：%s → %s\n' \
+      '   ⚠️  Failed to create the link: %s -> %s\n' "$_link" "$_entry"
     return 0
   fi
-  printf '   ✅ CLI 入口: %s → %s\n' "$_link" "$_entry"
+  sayf '   ✅ CLI 入口: %s → %s\n' '   ✅ CLI entry: %s -> %s\n' "$_link" "$_entry"
   if path_has_dir "$_dir"; then
-    printf '   ℹ️  %s 已在 $PATH ⇒ 直接敲 `shepherd`\n' "$_dir"
+    sayf '   ℹ️  %s 已在 $PATH ⇒ 直接敲 `shepherd`\n' \
+      '   ℹ️  %s is already on $PATH => run `shepherd` directly\n' "$_dir"
   else
     # 不许静默：说清**加什么、加到哪**；**不擅自改用户的 shell rc**
-    printf '   ⚠️  %s 不在 $PATH ⇒ 现在还敲不到 `shepherd`：\n' "$_dir"
-    printf '       本 shell 立刻生效: export PATH="%s:$PATH"\n' "$_dir"
-    printf '       永久生效（本脚本**不改**你的 shell rc）: 把上一行追加到 ~/.bashrc 或 ~/.profile\n'
+    sayf '   ⚠️  %s 不在 $PATH ⇒ 现在还敲不到 `shepherd`：\n' \
+      '   ⚠️  %s is not on $PATH => `shepherd` is not runnable yet:\n' "$_dir"
+    sayf '       本 shell 立刻生效: export PATH="%s:$PATH"\n' \
+      '       For this shell now: export PATH="%s:$PATH"\n' "$_dir"
+    say '       永久生效（本脚本**不改**你的 shell rc）: 把上一行追加到 ~/.bashrc 或 ~/.profile' \
+      '       Persist it (this script does NOT edit your shell rc): append the line above to ~/.bashrc or ~/.profile'
   fi
   return 0
 }
@@ -3109,7 +3135,7 @@ bundle_resolve() {
     for _name in "${_names[@]}"; do
       [ -n "$(bundle_pin_sha "$_name")" ] || continue
       _url="${BUNDLE_URL_BASE%/}/$_name"
-      BUNDLE_SRC="$_url"; BUNDLE_FROM="发布地址（pinned 摘要）"
+      BUNDLE_SRC="$_url"; BUNDLE_FROM="$(bi '发布地址（pinned 摘要）' 'release URL (pinned digest)')"
       return 0
     done
     printf '   ⚠️  发布地址上没有带 pinned 摘要的 bundle（BUNDLE_PIN_SHA256 / BUNDLE_GZ_PIN_SHA256 均为空）⇒ 拒绝下载：不校验的产物不装\n'
@@ -3643,9 +3669,9 @@ OPT_FLUTE_RESULT="yes"
 # 显示名（菜单 / 计划 / 汇总同一份口径）
 optional_name() {  # <id>
   case "$1" in
-    flute) printf '牧笛' ;;
-    web)   printf 'Web 壳' ;;
-    game)  printf 'Game 垂类' ;;
+    flute) if lang_is_en; then printf 'Flute'; else printf '牧笛'; fi ;;
+    web)   if lang_is_en; then printf 'Web shell'; else printf 'Web 壳'; fi ;;
+    game)  if lang_is_en; then printf 'Game vertical'; else printf 'Game 垂类'; fi ;;
     *)     printf '%s' "$1" ;;
   esac
 }
@@ -3653,9 +3679,9 @@ optional_name() {  # <id>
 # 一句话描述（菜单专用）
 optional_describe() {  # <id>
   case "$1" in
-    flute) printf 'A2A 消息总线 · 智能体之间的消息通道' ;;
-    web)   printf 'Web 界面：会话 / 对话 / 面板槽' ;;
-    game)  printf '右栏可玩网页游戏（依赖 Web 壳）' ;;
+    flute) if lang_is_en; then printf 'A2A message bus · the channel between agents'; else printf 'A2A 消息总线 · 智能体之间的消息通道'; fi ;;
+    web)   if lang_is_en; then printf 'Web UI: sessions / conversations / panel slots'; else printf 'Web 界面：会话 / 对话 / 面板槽'; fi ;;
+    game)  if lang_is_en; then printf 'Playable web games in the right panel (requires the Web shell)'; else printf '右栏可玩网页游戏（依赖 Web 壳）'; fi ;;
   esac
 }
 
@@ -3721,21 +3747,29 @@ optional_ledger_field() {  # <id> <列号>
 optional_state_label() {  # <id>
   local info="" ver=""
   case "$1" in
-    flute) printf '见其自身安装账本'; return 0 ;;
+    flute) if lang_is_en; then printf 'see its own install ledger'; else printf '见其自身安装账本'; fi; return 0 ;;
   esac
-  if ! optional_installed "$1"; then printf '未装'; return 0; fi
+  if ! optional_installed "$1"; then if lang_is_en; then printf 'not installed'; else printf '未装'; fi; return 0; fi
   info="$(optional_probe "$1")"
   ver="$(printf '%s' "$info" | awk -F'\t' 'NR == 1 { print $2 }')"
-  printf '已装%s' "${ver:+ $ver}"
+  if lang_is_en; then printf 'installed%s' "${ver:+ $ver}"; else printf '已装%s' "${ver:+ $ver}"; fi
 }
 
 # 菜单（一次多选，而不是三次追问）
 optional_menu() {
-  printf '▶ 可选组件 · 牧笛 · Web 壳（可多选，回车 = 都不装）\n'
-  printf '   1) 牧笛 Flute    %s\n' "$(optional_describe flute)"
-  printf '   2) Web 壳        %s\n' "$(optional_describe web)"
-  printf '   当前状态：Web 壳 %s · 牧笛 见其自身安装账本\n' \
-    "$(optional_state_label web)"
+  if lang_is_en; then
+    printf '▶ Optional components · Flute · Web shell (multi-select; Enter = none)\n'
+    printf '   1) Flute         %s\n' "$(optional_describe flute)"
+    printf '   2) Web shell     %s\n' "$(optional_describe web)"
+    printf '   Current state: Web shell %s · Flute %s\n' \
+      "$(optional_state_label web)" "$(optional_state_label flute)"
+  else
+    printf '▶ 可选组件 · 牧笛 · Web 壳（可多选，回车 = 都不装）\n'
+    printf '   1) 牧笛 Flute    %s\n' "$(optional_describe flute)"
+    printf '   2) Web 壳        %s\n' "$(optional_describe web)"
+    printf '   当前状态：Web 壳 %s · 牧笛 见其自身安装账本\n' \
+      "$(optional_state_label web)"
+  fi
 }
 
 # 纯字符串 → id 列表（按声明顺序）；非法 ⇒ 2（**不猜、不静默取前缀**）。
@@ -4010,11 +4044,15 @@ optional_apply_ext() {  # <id> <latest|keep>
 
   if [ "$DRY_RUN" -eq 1 ]; then
     src="$(optional_source "$id")"; ref="$(optional_ref "$id")"
+    # dry-run 只印计划：**不调** extensions_main —— 它会给 URL 来源建临时目录，
+    # 那已经算落盘（「不落盘」的承诺里不该混进一个 mkdtemp）。
     if [ "$installed_before" -eq 1 ]; then
-      printf '        ℹ️  [dry-run] 将更新 %s（来源 %s%s）\n' \
+      sayf '        ℹ️  [dry-run] 将更新 %s（来源 %s%s）\n' \
+        '        ℹ️  [dry-run] Will update %s (source %s%s)\n' \
         "$(optional_name "$id")" "$src" "${ref:+ · ref $ref}"
     else
-      printf '        ℹ️  [dry-run] 将安装 %s（来源 %s%s）\n' \
+      sayf '        ℹ️  [dry-run] 将安装 %s（来源 %s%s）\n' \
+        '        ℹ️  [dry-run] Will install %s (source %s%s)\n' \
         "$(optional_name "$id")" "$src" "${ref:+ · ref $ref}"
     fi
     OPT_EXT_STATE=dry
@@ -4190,13 +4228,15 @@ optional_offer() {
 
   if [ "$OPTIONAL_GIVEN" -eq 1 ] || [ -n "$FLUTE_MODE" ]; then
     # ── ① 显式选择（开关 / 环境变量）⇒ **不提问**，直接执行 ──
-    printf '\n▶ 可选组件 · 牧笛 · Web 壳\n'
+    say '\n▶ 可选组件 · 牧笛 · Web 壳' '\n▶ Optional components · Flute · Web shell'
     if [ "$OPTIONAL_GIVEN" -eq 1 ]; then
-      printf '   ℹ️  已由开关决定（--optional %s）\n' "${OPTIONAL_SELECTION:-none}"
+      sayf '   ℹ️  已由开关决定（--optional %s）\n' \
+        '   ℹ️  Decided by the flag (--optional %s)\n' "${OPTIONAL_SELECTION:-none}"
       # 值已在 optional_check_flags 里收口（用法错误零落盘）⇒ 这里只取值
       ids="$(optional_parse_selection "$OPTIONAL_SELECTION")" || ids=""
     else
-      printf '   ℹ️  已由开关决定（%s）\n' \
+      sayf '   ℹ️  已由开关决定（%s）\n' \
+        '   ℹ️  Decided by the flag (%s)\n' \
         "$([ "$FLUTE_MODE" = yes ] && printf -- '--with-flute' || printf -- '--skip-flute')"
       if [ "$FLUTE_MODE" = yes ]; then ids="flute"; fi
     fi
@@ -4222,8 +4262,10 @@ optional_offer() {
     done
   else
     # ── ③ 非交互（CI / 容器）：不提问、不阻塞、不失败，只给两条可复制命令 ──
-    printf '\n▶ 可选组件 · 牧笛 · Web 壳（可多选，回车 = 都不装）\n'
-    printf '   ℹ️  非交互（无可读输入）⇒ 不提问；需要时自行安装:\n'
+    say '\n▶ 可选组件 · 牧笛 · Web 壳（可多选，回车 = 都不装）' \
+      '\n▶ Optional components · Flute · Web shell (multi-select; Enter = none)'
+    say '   ℹ️  非交互（无可读输入）⇒ 不提问；需要时自行安装:' \
+      '   ℹ️  Non-interactive (no readable input) => not prompting; install later with:'
     printf '        %s\n' "$(optional_retry_command flute)"
     printf '        %s\n' "$(optional_retry_command web)"
     return 0
@@ -4233,9 +4275,11 @@ optional_offer() {
   if [ -n "$ids" ]; then ids="$(optional_resolve_deps "$ids")"; fi
   if [ -z "$ids" ]; then
     for id in flute web; do
-      printf '   ⏭ %s 已跳过（需要时: %s）\n' "$(optional_name "$id")" "$(optional_retry_command "$id")"
+      sayf '   ⏭ %s 已跳过（需要时: %s）\n' \
+        '   ⏭ %s skipped (install later with: %s)\n' "$(optional_name "$id")" "$(optional_retry_command "$id")"
     done
-    printf '\n▶ 可选组件结果\n   都没装（框架不含可选组件）\n   网页端：本次未装壳 ⇒ 无需重启\n'
+    say '\n▶ 可选组件结果\n   都没装（框架不含可选组件）\n   网页端：本次未装壳 ⇒ 无需重启' \
+      '\n▶ Optional component result\n   Nothing installed (the framework has no optional components)\n   Web UI: no shell installed this run => no restart needed'
     return 0
   fi
   # 已装的 Web 壳要不要升级，是本轮**唯一**一个「覆盖已装文件」的决定 ⇒ 问一次
@@ -4245,16 +4289,18 @@ optional_offer() {
   opt_mode="${OPT_UPDATE_MODE:-latest}"
   case "$opt_mode" in latest|keep) ;; *) opt_mode=keep ;; esac
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '   ℹ️  [dry-run] 将安装 %s\n' "$(optional_plan_text "$ids")"
+    sayf '   ℹ️  [dry-run] 将安装 %s\n' '   ℹ️  [dry-run] Will install %s\n' "$(optional_plan_text "$ids")"
   else
-    printf '   ▶ 安装顺序：%s\n' "$(optional_plan_text "$ids")"
+    sayf '   ▶ 安装顺序：%s\n' '   ▶ Install order: %s\n' "$(optional_plan_text "$ids")"
   fi
   # 没有已装组件就没什么可「更新/保持」的 ⇒ 不印策略行（避免凭空多一句）
   if [ -n "${OPT_UPDATE_INSTALLED:-}" ]; then
     if [ "$opt_mode" = keep ]; then
-      printf '   ℹ️  更新策略：保持不更新（已装的组件原样保留；未装的照常安装）\n'
+      say '   ℹ️  更新策略：保持不更新（已装的组件原样保留；未装的照常安装）' \
+        '   ℹ️  Update policy: keep (installed components stay as-is; missing ones still install)'
     else
-      printf '   ℹ️  更新策略：更新到最新（已装的跟随 main；上游无新提交则不动）\n'
+      say '   ℹ️  更新策略：更新到最新（已装的跟随 main；上游无新提交则不动）' \
+        '   ℹ️  Update policy: latest (installed components follow main; unchanged if upstream has no new commit)'
     fi
   fi
 
@@ -4262,23 +4308,23 @@ optional_offer() {
   for id in $ids; do total=$((total + 1)); done
   for id in $ids; do
     i=$((i + 1))
-    printf '   [%s/%s] %s\n' "$i" "$total" "$(optional_name "$id")"
+    sayf '   [%s/%s] %s\n' '   [%s/%s] %s\n' "$i" "$total" "$(optional_name "$id")"
     if [ "$id" = flute ]; then
       # 委派恒 0 ⇒ 成败取它自己那条失败行（不看 rc，也不替它说「装成」）
       optional_run_one flute
       if [ "$DRY_RUN" -eq 1 ]; then
-        summary="${summary}${sep}$(optional_name "$id")（dry-run）"; sep=" · "
+        summary="${summary}${sep}$(optional_name "$id")$(bi '（dry-run）' ' (dry-run)')"; sep=" · "
       elif [ "$OPT_FLUTE_RESULT" = no ]; then
-        summary="${summary}${sep}⚠️ 牧笛 未装（引导件失败，命令见上）"; sep=" · "
+        summary="${summary}${sep}$(bi '⚠️ 牧笛 未装（引导件失败，命令见上）' '⚠️ Flute not installed (bootstrap failed; command above)')"; sep=" · "
       else
-        summary="${summary}${sep}✅ 牧笛（已委派，状态见其自身账本）"; sep=" · "
+        summary="${summary}${sep}$(bi '✅ 牧笛（已委派，状态见其自身账本）' '✅ Flute (delegated; see its own ledger for status)')"; sep=" · "
       fi
       continue
     fi
     optional_apply_ext "$id" "$opt_mode"
     case "$OPT_EXT_STATE" in
       dry)
-        summary="${summary}${sep}$(optional_name "$id")（dry-run）" ;;
+        summary="${summary}${sep}$(optional_name "$id")$(bi '（dry-run）' ' (dry-run)')" ;;
       installed|updated)
         summary="${summary}${sep}✅ $(optional_name "$id")${OPT_EXT_VER:+ $OPT_EXT_VER}"
         case "$id" in web) web_changed=1 ;; esac ;;
@@ -4292,17 +4338,18 @@ optional_offer() {
   done
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '   ℹ️  [dry-run] 未执行、未落盘（去掉 --dry-run 即真装）\n'
+    say '   ℹ️  [dry-run] 未执行、未落盘（去掉 --dry-run 即真装）' \
+      '   ℹ️  [dry-run] Nothing executed or written (remove --dry-run to install for real)'
     return 0
   fi
 
-  printf '\n▶ 可选组件结果\n   %s\n' "$summary"
+  sayf '\n▶ 可选组件结果\n   %s\n' '\n▶ Optional component result\n   %s\n' "$summary"
   if [ "$web_changed" -eq 1 ]; then
     optional_restart_web
   elif [ "$web_kept" -eq 1 ]; then
-    printf '   网页端：本次未更新壳 ⇒ 无需重启\n'
+    say '   网页端：本次未更新壳 ⇒ 无需重启' '   Web UI: shell not updated this run => no restart needed'
   else
-    printf '   网页端：本次未装壳 ⇒ 无需重启\n'
+    say '   网页端：本次未装壳 ⇒ 无需重启' '   Web UI: shell not installed this run => no restart needed'
   fi
   return 0
 }
@@ -4638,16 +4685,42 @@ step() {
 
 # --dry-run：只印计划，不改系统（阶段 1 前提检查仍真跑 —— 它本来就只读）。
 # 判据：dry-run 跑完，INSTALL_DIR / SHEPHERD_HOME 里不新增任何东西。
-dry_skip() { printf '   ℹ️  [dry-run] 将 %s\n' "$1"; }
+dry_skip() {  # dry_skip <中文计划> [English plan]
+  local _zh="$1" _en="${2:-$1}"
+  if lang_is_en; then printf '   ℹ️  [dry-run] Will %s\n' "$_en"; else printf '   ℹ️  [dry-run] 将 %s\n' "$_zh"; fi
+}
 
 # run <标签> <命令...>：折叠模式只回一行状态；完整模式逐字流式（并落日志）
+run_label_en() {
+  case "$1" in
+    "git clone") printf 'git clone' ;;
+    "锁定提交 "*) printf 'checkout commit %s' "${1#锁定提交 }" ;;
+    "取回目标提交（网络类，最多重试 3 次）") printf 'fetch target commit (network; up to 3 retries)' ;;
+    "自取 Python "*) printf 'fetch Python %s' "${1#自取 Python }" ;;
+    "uv venv（内置解释器 Python "*) printf 'uv venv (bundled Python %s)' "${1#uv venv（内置解释器 Python }" ;;
+    "uv venv（Python "*) printf 'uv venv (Python %s)' "${1#uv venv（Python }" ;;
+    "uv sync（按 uv.lock）") printf 'uv sync (from uv.lock)' ;;
+    "uv pip install --offline（锁定清单 · 零网络）") printf 'uv pip install --offline (locked requirements; no network)' ;;
+    "uv pip install --offline -e（本仓库 · editable · 零网络）") printf 'uv pip install --offline -e (this repo; editable; no network)' ;;
+    "shepherd profile create "*) printf 'create profile %s' "${1#shepherd profile create }" ;;
+    "shepherd profile validate "*) printf 'validate profile %s' "${1#shepherd profile validate }" ;;
+    "渲染并安装网关 unit（+ enable --now）") printf 'render and install gateway unit (+ enable --now)' ;;
+    "渲染并安装网关 unit") printf 'render and install gateway unit' ;;
+    "落完成标记（只装框架、未建身份）") printf 'write completion marker (framework only; no identity)' ;;
+    "收尾（安装 unit + 落完成标记）") printf 'finalize (install unit + completion marker)' ;;
+    "停服务并取消开机自启") printf 'stop service and disable autostart' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 run() {
   local label="$1"; shift
+  if lang_is_en; then label="$(run_label_en "$label")"; fi
   local rc
   if [ "$FOLD" -eq 1 ]; then
     printf '   ⏳ %s … ' "$label"
     "$@" >>"$LOG" 2>&1; rc=$?
-    if [ "$rc" -eq 0 ]; then printf '✅\n'; else printf '❌ (rc=%s，详见 %s)\n' "$rc" "$LOG"; fi
+    if [ "$rc" -eq 0 ]; then printf '✅\n'; else printf '❌ (rc=%s; see %s)\n' "$rc" "$LOG"; fi
   else
     printf '   → %s\n' "$label"
     "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
@@ -5118,17 +5191,17 @@ wizard_ask_identity_and_model() {
 # ── 1 prerequisites ───────────────────────────────────────────────────
 stage_prerequisites() {
   local -a missing=() degraded=()
-  command -v git >/dev/null 2>&1 || missing+=("git（必需）")
+  command -v git >/dev/null 2>&1 || missing+=("$(bi 'git（必需）' 'git (required)')")
   # 自取工具链（uv + Python）让「本机有没有 python3」不再决定成败：它只在**自取与
   # 兜底都不可得**时才升级为必需项（见下）。有则如实报版本，低于 3.11 也只是提醒。
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
-      || degraded+=("系统 python3 $(python3 -V 2>&1) 低于 3.11 —— 将自取 Python $PY_PIN_VERSION（不影响安装）")
+      || degraded+=("$(bi "系统 python3 $(python3 -V 2>&1) 低于 3.11 —— 将自取 Python $PY_PIN_VERSION（不影响安装）" "system python3 $(python3 -V 2>&1) is below 3.11; fetching Python $PY_PIN_VERSION instead (install is unaffected)")")
   else
-    degraded+=("无系统 python3 —— 将自取 Python $PY_PIN_VERSION（uv 托管，免 sudo）")
+    degraded+=("$(bi "无系统 python3 —— 将自取 Python $PY_PIN_VERSION（uv 托管，免 sudo）" "no system python3; fetching Python $PY_PIN_VERSION (uv-managed, no sudo)")")
   fi
-  command -v systemctl >/dev/null 2>&1 || degraded+=("systemctl —— 无用户级 systemd：服务不会常驻，其余可用")
-  command -v loginctl >/dev/null 2>&1 || degraded+=("loginctl —— 无法检查 linger")
+  command -v systemctl >/dev/null 2>&1 || degraded+=("$(bi 'systemctl —— 无用户级 systemd：服务不会常驻，其余可用' 'systemctl — no user-level systemd: the service will not persist; everything else still works')")
+  command -v loginctl >/dev/null 2>&1 || degraded+=("$(bi 'loginctl —— 无法检查 linger' 'loginctl — cannot check linger')")
   # uv 的三档：① 本机已有 ⇒ 复用；② 没有但**能自取** ⇒ 安装时自取 pinned 产物；
   # ③ 不能自取 ⇒ 看兜底 python3 -m venv（依赖 ensurepip）。只有 ②③ 都不成立时
   # 「建 venv」才真的无路可走 ⇒ 那一刻它升级为**必需项**（第 1 步即停），并给两条
@@ -5138,30 +5211,34 @@ stage_prerequisites() {
   # 修复文案也同源（venv_fix_hint）：两处口径不许漂移。
   if ! command -v uv >/dev/null 2>&1; then
     if uv_self_fetch_available; then
-      degraded+=("无 uv —— 安装时将自取 uv $UV_PIN_VERSION（免 sudo · SHA256 校验）")
+      degraded+=("$(bi "无 uv —— 安装时将自取 uv $UV_PIN_VERSION（免 sudo · SHA256 校验）" "no uv; the installer will fetch uv $UV_PIN_VERSION (no sudo; SHA256 verified)")")
     elif venv_ensurepip_ok; then
-      degraded+=("无 uv 且不能自取 —— 将回退 python3 -m venv + pip")
+      degraded+=("$(bi '无 uv 且不能自取 —— 将回退 python3 -m venv + pip' 'no uv and cannot fetch it; falling back to python3 -m venv + pip')")
     else
-      missing+=("建 venv 的能力 —— 无 uv、无法自取（平台无对应产物 / 无 curl 或 wget）、且缺 ensurepip（python3-venv 未装）⇒ 第 3 步建 venv 必失败。修复: $(venv_fix_hint)")
+      missing+=("$(bi "建 venv 的能力 —— 无 uv、无法自取（平台无对应产物 / 无 curl 或 wget）、且缺 ensurepip（python3-venv 未装）⇒ 第 3 步建 venv 必失败。修复: $(venv_fix_hint)" "venv support — no uv, cannot fetch it (no artifact for this platform / no curl or wget), and ensurepip is missing (python3-venv not installed) => stage 3 will fail. Fix: $(venv_fix_hint)")")
     fi
   fi
 
   # 一次列全（对齐仓库校验器「全量收集、一次性展示」的既有取向），不是首错即停
   if [ "${#missing[@]}" -gt 0 ]; then
-    printf '⛔ 缺少必需前提（一次列全）：\n' >&2
+    say '⛔ 缺少必需前提（一次列全）：' '⛔ Missing required prerequisites (all listed):' >&2
     local m; for m in "${missing[@]}"; do printf '   - %s\n' "$m" >&2; done
     return 1
   fi
   if [ "${#degraded[@]}" -gt 0 ]; then
-    printf '⚠️  降级项（不阻断安装）：\n'
+    say '⚠️  降级项（不阻断安装）：' '⚠️  Degraded items (do not block installation):'
     local d; for d in "${degraded[@]}"; do printf '   - %s\n' "$d"; done
   fi
   # 内置运行时：**只看有没有候选来源**（不下载、不校验 —— 阶段 1 只读）
   if bundle_platform_ok && bundle_resolve >/dev/null 2>&1; then
-    printf '   ℹ️  内置运行时：用 %s（%s）⇒ 解释器与依赖都不联网\n' "$BUNDLE_FILE" "$BUNDLE_FROM"
+    sayf '   ℹ️  内置运行时：用 %s（%s）⇒ 解释器与依赖都不联网\n' \
+      '   ℹ️  Bundled runtime: %s (%s) => interpreter and dependencies need no network\n' \
+      "$BUNDLE_FILE" "$BUNDLE_FROM"
   else
-    printf '   ⚠️  没有可用的内置运行时 bundle ⇒ 第 3/4 步会回落到联网下载（慢且怕断网）\n'
-    printf '      自建产物：bash scripts/bundle/build.sh（或 --bundle <产物> 指定现成的）\n'
+    say '   ⚠️  没有可用的内置运行时 bundle ⇒ 第 3/4 步会回落到联网下载（慢且怕断网）' \
+      '   ⚠️  No usable bundled runtime => stages 3/4 fall back to network downloads (slow; network-dependent)'
+    say '      自建产物：bash scripts/bundle/build.sh（或 --bundle <产物> 指定现成的）' \
+      '      Build one: bash scripts/bundle/build.sh (or pass --bundle <artifact>)'
   fi
 
   # 需要 sudo 的项**显式提示**，不在脚本里静默提权
@@ -5169,11 +5246,13 @@ stage_prerequisites() {
     local linger
     linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
     if [ "$linger" != "yes" ]; then
-      printf '   ⚠️  linger 未开：注销后用户级服务会随之停止。需要时自行执行（本脚本不静默提权）：\n'
+      say '   ⚠️  linger 未开：注销后用户级服务会随之停止。需要时自行执行（本脚本不静默提权）：' \
+        '   ⚠️  linger is disabled: the user service stops at logout. Run this yourself if needed (the script never escalates silently):'
       printf '        sudo loginctl enable-linger %s\n' "$(id -un)"
     fi
   fi
-  printf '   ✅ 前提检查通过（git；uv 与 Python 由安装器自取或复用本机）\n'
+  say '   ✅ 前提检查通过（git；uv 与 Python 由安装器自取或复用本机）' \
+    '   ✅ Prerequisite check passed (git; uv and Python are fetched or reused by the installer)'
 }
 
 # ── 2 repository ──────────────────────────────────────────────────────
@@ -5185,16 +5264,26 @@ resolve_repo_url() {
   if git -C "$SCRIPT_REPO" rev-parse --show-toplevel >/dev/null 2>&1; then
     printf '%s\n' "$SCRIPT_REPO"; return 0
   fi
-  printf '⛔ 未指定仓库来源：请用 --repo-url 或设 SHEPHERD_REPO_URL（本脚本不在 git 检出内）\n' >&2
+  if lang_is_en; then
+    printf '⛔ No repository source: pass --repo-url or set SHEPHERD_REPO_URL (this script is not inside a git checkout)\n' >&2
+  else
+    printf '⛔ 未指定仓库来源：请用 --repo-url 或设 SHEPHERD_REPO_URL（本脚本不在 git 检出内）\n' >&2
+  fi
   return 1
 }
 
 stage_repository() {
   local _head="" _br="" _up=""
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "取代码到 $INSTALL_DIR（已存在则复用，不重新 clone）"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry_skip "取代码到 $INSTALL_DIR（已存在则复用，不重新 clone）" \
+      "check out the repository into $INSTALL_DIR (reuse an existing checkout; do not re-clone)"
+    return 0
+  fi
   if [ -e "$INSTALL_DIR" ]; then
     if [ ! -d "$INSTALL_DIR/.git" ]; then
-      printf '⛔ %s 已存在且不是 git 检出 —— 拒绝覆盖（换个 --dir，或自行处理该目录）\n' "$INSTALL_DIR" >&2
+      sayf '⛔ %s 已存在且不是 git 检出 —— 拒绝覆盖（换个 --dir，或自行处理该目录）\n' \
+        '⛔ %s exists but is not a git checkout — refusing to overwrite (use another --dir or handle that directory yourself)\n' \
+        "$INSTALL_DIR" >&2
       return 1
     fi
     _head="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || true)"
@@ -5202,20 +5291,27 @@ stage_repository() {
     if [ -n "$_br" ] && [ "$_br" != "HEAD" ]; then
       _up="$(git -C "$INSTALL_DIR" rev-parse --short "origin/$_br" 2>/dev/null || true)"
     fi
-    printf '   ℹ️  复用既有检出（不重新 clone、不动任何本地改动）: %s @ %s\n' "$INSTALL_DIR" "${_head:-?}"
+    sayf '   ℹ️  复用既有检出（不重新 clone、不动任何本地改动）: %s @ %s\n' \
+      '   ℹ️  Reusing the existing checkout (no re-clone, no local changes touched): %s @ %s\n' \
+      "$INSTALL_DIR" "${_head:-?}"
     if [ -n "$_up" ] && [ -n "$_head" ] && [ "$_head" != "$_up" ]; then
-      printf '   ⚠️  检出仍是 %s，已知 origin/%s 是 %s（本次未快进）\n' "$_head" "$_br" "$_up"
+      sayf '   ⚠️  检出仍是 %s，已知 origin/%s 是 %s（本次未快进）\n' \
+        '   ⚠️  Checkout is still %s; origin/%s is %s (not fast-forwarded this run)\n' \
+        "$_head" "$_br" "$_up"
     fi
     if [ -n "$COMMIT" ]; then
       if ! git -C "$INSTALL_DIR" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
         run "取回目标提交（网络类，最多重试 3 次）" retry 3 git -C "$INSTALL_DIR" fetch --quiet origin || true
       fi
       if ! git -C "$INSTALL_DIR" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
-        printf '⛔ --commit %s 在既有检出里不存在且取不回来 —— 明确停下（不猜、不退回 HEAD）\n' "$COMMIT" >&2
+        sayf '⛔ --commit %s 在既有检出里不存在且取不回来 —— 明确停下（不猜、不退回 HEAD）\n' \
+          '⛔ --commit %s is absent from the existing checkout and cannot be fetched — stopping (no guessing, no fallback to HEAD)\n' \
+          "$COMMIT" >&2
         return 1
       fi
       if [ "$(git -C "$INSTALL_DIR" rev-parse HEAD)" != "$(git -C "$INSTALL_DIR" rev-parse "${COMMIT}^{commit}")" ]; then
-        printf '   ⚠️  既有检出 HEAD 与 --commit 不一致；**不切换**（切换可能丢你的改动），请自行处理\n'
+        say '   ⚠️  既有检出 HEAD 与 --commit 不一致；**不切换**（切换可能丢你的改动），请自行处理' \
+          '   ⚠️  The existing checkout HEAD does not match --commit; NOT switching (switching may lose your changes) — handle it yourself'
       fi
     fi
     return 0
@@ -5223,11 +5319,13 @@ stage_repository() {
 
   local url
   url="$(resolve_repo_url)" || return 1
-  printf '   ℹ️  从 %s 取代码 → %s\n' "$url" "$INSTALL_DIR"
+  sayf '   ℹ️  从 %s 取代码 → %s\n' '   ℹ️  Fetching code from %s -> %s\n' "$url" "$INSTALL_DIR"
   mkdir -p "$(dirname -- "$INSTALL_DIR")"
   # 三类失败分开报：这一条是「仓库拉取失败」（区别于「自取工具链失败」「依赖安装失败」）
   run "git clone" retry 3 git clone --quiet "$url" "$INSTALL_DIR" || {
-    printf '⛔ 仓库拉取失败：%s 取不下来（网络不可达 / 地址错误 / 无权限）\n' "$url" >&2
+    sayf '⛔ 仓库拉取失败：%s 取不下来（网络不可达 / 地址错误 / 无权限）\n' \
+      '⛔ Repository fetch failed: cannot fetch %s (network unreachable / bad URL / no permission)\n' \
+      "$url" >&2
     return 1
   }
   if [ -n "$COMMIT" ]; then
@@ -5246,11 +5344,12 @@ stage_repository() {
 # ① 的产物**不合格**时（20/21/22）**不回落**：回落会把产物问题掩盖成「装上了但版本不对」。
 stage_venv() {
   if [ "$DRY_RUN" -eq 1 ]; then
-    dry_skip "在 $VENV 建解释器（内置运行时 bundle 优先；四级来源都没有才回落到联网自取 Python $PY_PIN_VERSION）"
+    dry_skip "在 $VENV 建解释器（内置运行时 bundle 优先；四级来源都没有才回落到联网自取 Python $PY_PIN_VERSION）" \
+      "create the interpreter at $VENV (prefer the bundled runtime; fall back to downloading Python $PY_PIN_VERSION only when no source is available)"
     return 0
   fi
   if [ -x "$VENV_PY" ]; then
-    printf '   ℹ️  复用既有解释器: %s\n' "$VENV_PY"
+    sayf '   ℹ️  复用既有解释器: %s\n' '   ℹ️  Reusing the existing interpreter: %s\n' "$VENV_PY"
     return 0
   fi
   # ① 内置运行时
@@ -5270,11 +5369,13 @@ stage_venv() {
   fi
   if [ "$_brc" -ne 1 ]; then
     bundle_cleanup
-    printf '   （不回落：产物已找到但不合格，回落只会把问题藏起来）\n' >&2
+    say '   （不回落：产物已找到但不合格，回落只会把问题藏起来）' \
+      '   (No fallback: the artifact exists but is invalid; falling back would hide the problem)' >&2
     return "$_brc"
   fi
   # ②③ 回落 = 联网。这一行是**告警**，不是细节：用户要知道「这次装了还是要联网」。
-  printf '   ⚠️  回落到联网下载（没有可用的内置运行时 bundle）：解释器与依赖都要联网取\n'
+  say '   ⚠️  回落到联网下载（没有可用的内置运行时 bundle）：解释器与依赖都要联网取' \
+    '   ⚠️  Falling back to network downloads (no usable bundled runtime): both interpreter and dependencies need the network'
   if ensure_uv; then
     bootstrap_python || return 1
     run_in_dir "$INSTALL_DIR" "uv venv（Python $PY_PIN_VERSION）" "$UV_CMD" venv --python "$PY_PATH" "$VENV" || return 1
@@ -5284,7 +5385,7 @@ stage_venv() {
   # 是**英文原文**（要用户自己看懂「哪一条 apt」）；原样保留它，但**追加一行**
   # 可复制的修复指引 —— 与 doctor 的 A6 同源（venv_fix_hint，措辞/包名只此一份）。
   if ! run "python3 -m venv" python3 -m venv "$VENV"; then
-    printf '   ➜ 修复: %s\n' "$(venv_fix_hint)" >&2
+    sayf '   ➜ 修复: %s\n' '   ➜ Fix: %s\n' "$(venv_fix_hint)" >&2
     return 1
   fi
 }
@@ -5309,7 +5410,11 @@ bundle_adopt_install_marker() {
 
 # ── 4 python-deps ─────────────────────────────────────────────────────
 stage_python_deps() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "按锁文件装依赖，并 editable 装本仓库"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry_skip "按锁文件装依赖，并 editable 装本仓库" \
+      "install dependencies from the lockfile and install this repository in editable mode"
+    return 0
+  fi
   # 幂等重跑（venv 已存在 ⇒ 第 3 步早退）时仍要认出「内置运行时」这个身份
   if [ "$BUNDLE_USED" -eq 0 ]; then bundle_adopt_install_marker >/dev/null 2>&1 || true; fi
   if [ "$BUNDLE_USED" -eq 1 ]; then
@@ -5319,21 +5424,25 @@ stage_python_deps() {
     # 判（自取落点不在 PATH 上，那样会误判成「无 uv」而走错路径）。
     run_in_dir "$INSTALL_DIR" "uv sync（按 uv.lock）" \
       env UV_PROJECT_ENVIRONMENT="$VENV" "$UV_CMD" sync --quiet || {
-      printf '⛔ 依赖安装失败：uv sync 未通过（日志: %s）\n' "$LOG" >&2
+      sayf '⛔ 依赖安装失败：uv sync 未通过（日志: %s）\n' \
+        '⛔ Dependency installation failed: uv sync did not pass (log: %s)\n' "$LOG" >&2
       return 1
     }
   else
     run "pip install -e ." "$VENV_PY" -m pip install --quiet --editable "$INSTALL_DIR" || {
-      printf '⛔ 依赖安装失败：pip install -e 未通过（日志: %s）\n' "$LOG" >&2
+      sayf '⛔ 依赖安装失败：pip install -e 未通过（日志: %s）\n' \
+        '⛔ Dependency installation failed: pip install -e did not pass (log: %s)\n' "$LOG" >&2
       return 1
     }
   fi
   # 硬闸：解释器存在 ≠ 装得上本仓库（configuration.md §7.2 点名的静默失败形态）
   if ! "$VENV_PY" -c 'import shepherd' >/dev/null 2>&1; then
-    printf '⛔ 解释器里没有本仓库（import shepherd 失败）: %s\n' "$VENV_PY" >&2
+    sayf '⛔ 解释器里没有本仓库（import shepherd 失败）: %s\n' \
+      '⛔ This repository is not importable in the interpreter (import shepherd failed): %s\n' "$VENV_PY" >&2
     return 1
   fi
-  printf '   ✅ 依赖装齐且本仓库可导入（editable）\n'
+  say '   ✅ 依赖装齐且本仓库可导入（editable）' \
+    '   ✅ Dependencies installed and this repository is importable (editable)'
 }
 
 # 内置运行时的依赖安装：**全程 --offline**（uv 在 offline 下不发任何网络请求），
@@ -5341,20 +5450,29 @@ stage_python_deps() {
 stage_python_deps_offline() {
   local _lock="${BUNDLE_REQ_LOCK:-}"
   if [ -z "$_lock" ] || [ ! -f "$_lock" ]; then
-    printf '⛔ 离线解析失败：bundle 里没有锁定清单（requirements.lock.txt）—— 无网时无法确定依赖集（exit %s）\n' "$EXIT_BUNDLE_OFFLINE" >&2
-    printf '   ➜ 修法：用 scripts/bundle/build.sh 重建 bundle（清单与 cache 一起产出）\n' >&2
+    sayf '⛔ 离线解析失败：bundle 里没有锁定清单（requirements.lock.txt）—— 无网时无法确定依赖集（exit %s）\n' \
+      '⛔ Offline resolution failed: the bundle has no lockfile (requirements.lock.txt) — cannot determine dependencies without a network (exit %s)\n' \
+      "$EXIT_BUNDLE_OFFLINE" >&2
+    say '   ➜ 修法：用 scripts/bundle/build.sh 重建 bundle（清单与 cache 一起产出）' \
+      '   ➜ Fix: rebuild the bundle with scripts/bundle/build.sh (it produces the lockfile and cache together)' >&2
     return "$EXIT_BUNDLE_OFFLINE"
   fi
   if [ ! -d "$BUNDLE_CACHE" ]; then
-    printf '⛔ 离线解析失败：uv cache 不在实例目录下（%s）—— 无网时无从解析（exit %s）\n' "$BUNDLE_CACHE" "$EXIT_BUNDLE_OFFLINE" >&2
-    printf '   ➜ 修法：重装并带上 bundle（cache 随 bundle 分发），或重建 bundle 补上 uv-cache/\n' >&2
+    sayf '⛔ 离线解析失败：uv cache 不在实例目录下（%s）—— 无网时无从解析（exit %s）\n' \
+      '⛔ Offline resolution failed: the uv cache is not under the instance directory (%s) — cannot resolve without a network (exit %s)\n' \
+      "$BUNDLE_CACHE" "$EXIT_BUNDLE_OFFLINE" >&2
+    say '   ➜ 修法：重装并带上 bundle（cache 随 bundle 分发），或重建 bundle 补上 uv-cache/' \
+      '   ➜ Fix: reinstall with a bundle (the cache ships with it), or rebuild the bundle with uv-cache/' >&2
     return "$EXIT_BUNDLE_OFFLINE"
   fi
   run "uv pip install --offline（锁定清单 · 零网络）" \
     env UV_CACHE_DIR="$BUNDLE_CACHE" UV_OFFLINE=1 "$UV_CMD" pip install --offline \
     --python "$VENV_PY" -r "$_lock" || {
-    printf '⛔ 离线解析失败：uv cache 与锁定清单漂移（cache 缺条目 / 清单里有没预热的包）—— 刻意不静默联网（exit %s）\n' "$EXIT_BUNDLE_OFFLINE" >&2
-    printf '   ➜ 修法：用 scripts/bundle/build.sh 重建 bundle —— 它按同一份清单重新预热 cache\n' >&2
+    sayf '⛔ 离线解析失败：uv cache 与锁定清单漂移（cache 缺条目 / 清单里有没预热的包）—— 刻意不静默联网（exit %s）\n' \
+      '⛔ Offline resolution failed: the uv cache and lockfile drifted (cache entries missing / packages not pre-warmed) — deliberately not going online (exit %s)\n' \
+      "$EXIT_BUNDLE_OFFLINE" >&2
+    say '   ➜ 修法：用 scripts/bundle/build.sh 重建 bundle —— 它按同一份清单重新预热 cache' \
+      '   ➜ Fix: rebuild the bundle with scripts/bundle/build.sh — it re-warms the cache from the same lockfile' >&2
     return "$EXIT_BUNDLE_OFFLINE"
   }
   # 幂等：本仓库**已** editable 装好且版本与检出一致 ⇒ 不重装。
@@ -5382,17 +5500,23 @@ print(got)
 PY
 )"
   if [ -n "$_have" ]; then
-    printf '   ℹ️  本仓库已 editable 装好（shepherd %s ← %s）⇒ 不重装（幂等）\n' "$_have" "$INSTALL_DIR"
+    sayf '   ℹ️  本仓库已 editable 装好（shepherd %s ← %s）⇒ 不重装（幂等）\n' \
+      '   ℹ️  This repository is already installed editable (shepherd %s <- %s) => not reinstalling (idempotent)\n' \
+      "$_have" "$INSTALL_DIR"
   else
     run "uv pip install --offline -e（本仓库 · editable · 零网络）" \
       env UV_CACHE_DIR="$BUNDLE_CACHE" UV_OFFLINE=1 "$UV_CMD" pip install --offline \
       --no-build-isolation --no-deps --python "$VENV_PY" -e "$INSTALL_DIR" || {
-      printf '⛔ 离线解析失败：本仓库的 editable 安装没过（构建后端不在 cache 里 / 平台缺编译工具）（exit %s）\n' "$EXIT_BUNDLE_OFFLINE" >&2
-      printf '   ➜ 修法：确认 bundle 的 cache 里有 setuptools（锁定清单里那一行），或重建 bundle\n' >&2
+      sayf '⛔ 离线解析失败：本仓库的 editable 安装没过（构建后端不在 cache 里 / 平台缺编译工具）（exit %s）\n' \
+        '⛔ Offline resolution failed: editable install of this repository did not pass (build backend absent from the cache / missing compiler toolchain) (exit %s)\n' \
+        "$EXIT_BUNDLE_OFFLINE" >&2
+      say '   ➜ 修法：确认 bundle 的 cache 里有 setuptools（锁定清单里那一行），或重建 bundle' \
+        '   ➜ Fix: ensure setuptools is in the bundle cache (the lockfile line), or rebuild the bundle' >&2
       return "$EXIT_BUNDLE_OFFLINE"
     }
   fi
-  printf '   ✅ 依赖已离线装齐（UV_CACHE_DIR=%s）\n' "$BUNDLE_CACHE"
+  sayf '   ✅ 依赖已离线装齐（UV_CACHE_DIR=%s）\n' \
+    '   ✅ Dependencies installed offline (UV_CACHE_DIR=%s)\n' "$BUNDLE_CACHE"
   return 0
 }
 
@@ -5408,7 +5532,8 @@ env_skeleton_align() {
       --target "$target" --profile "${PROFILE:-}" \
       --shepherd-home "$SHEPHERD_HOME" --repair 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    printf '   ⚠️  %s.env 骨架检查没跑起来（rc=%s）⇒ 跳过（不影响安装）\n' "$target" "$rc"
+    sayf '   ⚠️  %s.env 骨架检查没跑起来（rc=%s）⇒ 跳过（不影响安装）\n' \
+      '   ⚠️  %s.env skeleton check failed to run (rc=%s) => skipping (installation is unaffected)\n' "$target" "$rc"
     return 0
   fi
   while IFS= read -r line; do
@@ -5419,10 +5544,14 @@ env_skeleton_align() {
 
 stage_config() {
   if [ "$DRY_RUN" -eq 1 ]; then
-    dry_skip "建数据目录（权限 700）: $SHEPHERD_HOME/data"
-    dry_skip "生成键名骨架（已存在则不覆盖）: $SHEPHERD_HOME/shared.env"
-    [ -n "${HANDLE_SUFFIX_WANT:-}" ] && dry_skip "写 shared.yaml · agent.handle_suffix=${HANDLE_SUFFIX_WANT}（已存在则不覆盖，--force 才覆盖）"
-    [ -n "${INVITE_TOKEN:-}" ] && dry_skip "写 $SHEPHERD_HOME/agent-invite（0600 · 口令不回显；已存在则沿用）"
+    dry_skip "建数据目录（权限 700）: $SHEPHERD_HOME/data" \
+      "create the data directory (mode 700): $SHEPHERD_HOME/data"
+    dry_skip "生成键名骨架（已存在则不覆盖）: $SHEPHERD_HOME/shared.env" \
+      "generate the key-name skeleton (do not overwrite if present): $SHEPHERD_HOME/shared.env"
+    [ -n "${HANDLE_SUFFIX_WANT:-}" ] && dry_skip "写 shared.yaml · agent.handle_suffix=${HANDLE_SUFFIX_WANT}（已存在则不覆盖，--force 才覆盖）" \
+      "write shared.yaml · agent.handle_suffix=${HANDLE_SUFFIX_WANT} (do not overwrite if present; only --force overwrites)"
+    [ -n "${INVITE_TOKEN:-}" ] && dry_skip "写 $SHEPHERD_HOME/agent-invite（0600 · 口令不回显；已存在则沿用）" \
+      "write $SHEPHERD_HOME/agent-invite (0600; token never echoed; reuse if present)"
     return 0
   fi
   # 数据目录必须先存在：审批库 / 流程库（<SHEPHERD_HOME>/data/flow.db）在**首次启动**
@@ -5430,8 +5559,10 @@ stage_config() {
   # `unable to open database file` + systemd 反复重启（全新机器上的实测形态）。
   # 权限 700：里面有 flow.db / memory.db / runtime.db（会话来痕与审计）。
   if ! mkdir -p "$SHEPHERD_HOME/data" || ! chmod 700 "$SHEPHERD_HOME/data"; then
-    printf '⛔ 无法创建数据目录（磁盘 / 权限）: %s/data\n' "$SHEPHERD_HOME" >&2
-    printf '   ➜ 修法：mkdir -p %s/data && chmod 700 %s/data\n' "$SHEPHERD_HOME" "$SHEPHERD_HOME" >&2
+    sayf '⛔ 无法创建数据目录（磁盘 / 权限）: %s/data\n' \
+      '⛔ Cannot create the data directory (disk / permissions): %s/data\n' "$SHEPHERD_HOME" >&2
+    sayf '   ➜ 修法：mkdir -p %s/data && chmod 700 %s/data\n' \
+      '   ➜ Fix: mkdir -p %s/data && chmod 700 %s/data\n' "$SHEPHERD_HOME" "$SHEPHERD_HOME" >&2
     return 1
   fi
   # 身份物料（handle 后缀 · 注册口令）—— 问过就落，没问/没给就一个字节都不写。
@@ -5439,7 +5570,8 @@ stage_config() {
   identity_materials_apply || return 1
   local f="$SHEPHERD_HOME/shared.env"
   if [ -e "$f" ]; then
-    printf '   ℹ️  %s 已存在 ⇒ 不覆盖（幂等；值是你注入的，脚本永不碰）\n' "$f"
+    sayf '   ℹ️  %s 已存在 ⇒ 不覆盖（幂等；值是你注入的，脚本永不碰）\n' \
+      '   ℹ️  %s already exists => not overwriting (idempotent; the values are yours; the script never touches them)\n' "$f"
     env_skeleton_align shared
     return 0
   fi
@@ -5462,7 +5594,8 @@ stage_config() {
     } >"$f"
   )
   chmod 600 "$f"
-  printf '   ✅ 已生成键名骨架（**无任何凭据值**）: %s（权限 600）\n' "$f"
+  sayf '   ✅ 已生成键名骨架（**无任何凭据值**）: %s（权限 600）\n' \
+    '   ✅ Key-name skeleton generated (no credential values): %s (mode 600)\n' "$f"
   # 新装也走同一入口：骨架刚写完就体检一次（两套分支一套逻辑）
   env_skeleton_align shared
 }
@@ -5471,25 +5604,31 @@ stage_config() {
 stage_profile() {
   if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$SKIP_PROFILE" -eq 1 ]; then
-      dry_skip "略过建身份（--skip-profile：只装框架）"
+      dry_skip "略过建身份（--skip-profile：只装框架）" \
+        "skip identity creation (--skip-profile: framework only)"
     elif [ "$ADMIN" -eq 1 ]; then
-      dry_skip "建身份 $PROFILE（已存在则不重建）+ 声明 role: platform-admin"
+      dry_skip "建身份 $PROFILE（已存在则不重建）+ 声明 role: platform-admin" \
+        "create identity $PROFILE (do not rebuild if present) + declare role: platform-admin"
     else
-      dry_skip "建身份 $PROFILE（已存在则不重建）"
+      dry_skip "建身份 $PROFILE（已存在则不重建）" \
+        "create identity $PROFILE (do not rebuild if present)"
     fi
     return 0
   fi
   if [ "$SKIP_PROFILE" -eq 1 ]; then
-    printf '   ℹ️  --skip-profile：只装框架，不建身份\n'
+    say '   ℹ️  --skip-profile：只装框架，不建身份' \
+      '   ℹ️  --skip-profile: install the framework only; no identity'
     return 0
   fi
   local pdir="$SHEPHERD_HOME/profiles/$PROFILE"
   if [ -z "$MODEL" ]; then
-    printf '⛔ 建身份需要 --model（本脚本不替你猜模型名）\n' >&2
+    say '⛔ 建身份需要 --model（本脚本不替你猜模型名）' \
+      '⛔ Creating an identity requires --model (the script does not guess a model name)' >&2
     return 1
   fi
   if [ -d "$pdir" ]; then
-    printf '   ℹ️  Profile 已存在 ⇒ 不重建: %s\n' "$PROFILE"
+    sayf '   ℹ️  Profile 已存在 ⇒ 不重建: %s\n' \
+      '   ℹ️  Profile already exists => not rebuilding: %s\n' "$PROFILE"
   else
     run "shepherd profile create $PROFILE" \
       "$VENV/bin/shepherd" profile create "$PROFILE" --name "$NAME" --model "$MODEL" \
@@ -5514,7 +5653,7 @@ stage_profile() {
       } >"$pf"
     )
     chmod 600 "$pf"
-    printf '   ✅ 已生成实例环境骨架: %s\n' "$pf"
+    sayf '   ✅ 已生成实例环境骨架: %s\n' '   ✅ Profile environment skeleton generated: %s\n' "$pf"
   fi
   # 骨架齐全性补齐（**新装与重装同一入口**）：只追加缺失的键，已有行不动。
   # 这里**再查一次 shared**：profile.yaml 现在才存在 ⇒ 自定义 `model.api_key_env`
@@ -5529,7 +5668,7 @@ stage_profile() {
       printf -- '- 档案 ID：%s\n' "$PROFILE"
       printf -- '- 角色：待补充\n'
     } >"$soul"
-    printf '   ✅ 已生成人格骨架: %s\n' "$soul"
+    sayf '   ✅ 已生成人格骨架: %s\n' '   ✅ Persona skeleton generated: %s\n' "$soul"
   fi
   # 管理员角色（**只在 --admin 时**，只补不覆盖）：写 profile.yaml 顶层
   # `role: platform-admin`。已声明 role（含 skill-admin 等）⇒ 一个字不动 ——
@@ -5538,7 +5677,8 @@ stage_profile() {
     local role_out
     role_out="$("$VENV_PY" -m shepherd.deploy.profile_role ensure \
       --profile-yaml "$pdir/profile.yaml" --role platform-admin 2>&1)" || {
-      printf '⛔ 无法声明管理员角色: %s\n%s\n' "$pdir/profile.yaml" "$role_out" >&2
+      sayf '⛔ 无法声明管理员角色: %s\n%s\n' \
+        '⛔ Cannot declare the admin role: %s\n%s\n' "$pdir/profile.yaml" "$role_out" >&2
       return 1
     }
     printf '   ✅ %s\n' "$role_out"
@@ -5589,11 +5729,13 @@ service_unit_resolve() {
 # （退出码 0 = 可启用 / 3 = 缺前置但不致命）。bash 只调它，不自己判。
 stage_service() {
   if [ "$DRY_RUN" -eq 1 ]; then
-    dry_skip "渲染并安装网关 unit（单元名按 profile 角色派生）→ $UNIT_DIR"
+    dry_skip "渲染并安装网关 unit（单元名按 profile 角色派生）→ $UNIT_DIR" \
+      "render and install the gateway unit (unit name derived from the profile role) -> $UNIT_DIR"
     return 0
   fi
   if [ "$SKIP_PROFILE" -eq 1 ]; then
-    printf '   ℹ️  --skip-profile：跳过 service 阶段（没有身份就没有网关服务）\n'
+    say '   ℹ️  --skip-profile：跳过 service 阶段（没有身份就没有网关服务）' \
+      '   ℹ️  --skip-profile: skipping the service stage (no identity means no gateway service)'
     return 0
   fi
   # 预检未过 ⇒ 单元照落盘、**不 enable**，并打印「缺哪项 + 补法」；安装退出码仍为 0
@@ -5611,9 +5753,11 @@ stage_service() {
         if [ "$pf_rc" -ne 0 ]; then
           ENABLE=0
           ENABLE_SKIPPED=1
-          printf '   ⚠️  enable 前置预检未通过 ⇒ **本次不 enable**（单元照落盘）：\n'
+          say '   ⚠️  enable 前置预检未通过 ⇒ **本次不 enable**（单元照落盘）：' \
+            '   ⚠️  Enable preflight failed => **not enabling this run** (the unit is still written):'
           [ -n "$pf_out" ] && printf '%s\n' "$pf_out" | sed 's/^/       /'
-          printf '       按上面每项「补法」补齐后：systemctl --user enable --now %s\n' \
+          sayf '       按上面每项「补法」补齐后：systemctl --user enable --now %s\n' \
+            '       After applying each fix above: systemctl --user enable --now %s\n' \
             "$(basename -- "$(service_unit_resolve 2>/dev/null)")"
         elif [ -n "$pf_out" ]; then
           printf '%s\n' "$pf_out" | sed 's/^/   /'
@@ -5622,10 +5766,14 @@ stage_service() {
       *)
         ENABLE=0
         ENABLE_SKIPPED=1
-        printf '   ⚠️  enable 前置预检**跑不起来**（退出码 %s）⇒ **本次不 enable**（单元照落盘）：\n' "$pf_rc"
+        sayf '   ⚠️  enable 前置预检**跑不起来**（退出码 %s）⇒ **本次不 enable**（单元照落盘）：\n' \
+          '   ⚠️  Enable preflight **could not run** (exit %s) => **not enabling this run** (the unit is still written):\n' \
+          "$pf_rc"
         [ -n "$pf_out" ] && printf '%s\n' "$pf_out" | tail -n 3 | sed 's/^/       /'
-        printf '       缺项：框架解释器 —— %s 跑不了 `import shepherd`\n' "$VENV_PY"
-        printf '       补法：重跑安装器的 python-deps 阶段（该解释器必须 editable 安装本仓库）\n'
+        sayf '       缺项：框架解释器 —— %s 跑不了 `import shepherd`\n' \
+          '       Missing: framework interpreter — %s cannot run `import shepherd`\n' "$VENV_PY"
+        say '       补法：重跑安装器的 python-deps 阶段（该解释器必须 editable 安装本仓库）' \
+          '       Fix: re-run the installer python-deps stage (that interpreter must have this repository installed editable)'
         ;;
     esac
   fi
@@ -5638,11 +5786,19 @@ stage_service() {
 
 # ── 8 verify ──────────────────────────────────────────────────────────
 stage_verify() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "验收（profile validate + unit 静态校验）"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry_skip "验收（profile validate + unit 静态校验）" \
+      "verify (profile validate + unit static check)"
+    return 0
+  fi
   # 解释器硬闸（每阶段反复确认这一条，因为它是「看起来装上了、其实跑不起来」的来源）
-  "$VENV_PY" -c 'import shepherd' >/dev/null 2>&1 || { printf '⛔ 解释器不能 import shepherd\n' >&2; return 1; }
+  "$VENV_PY" -c 'import shepherd' >/dev/null 2>&1 || {
+    say '⛔ 解释器不能 import shepherd' '⛔ The interpreter cannot import shepherd' >&2
+    return 1
+  }
   if [ "$SKIP_PROFILE" -eq 1 ]; then
-    printf '   ✅ 框架解释器就绪（未建身份，跳过实例验收）\n'
+    say '   ✅ 框架解释器就绪（未建身份，跳过实例验收）' \
+      '   ✅ Framework interpreter ready (no identity; skipping instance verification)'
     return 0
   fi
   run "shepherd profile validate $PROFILE" \
@@ -5651,19 +5807,22 @@ stage_verify() {
   local unit
   unit="$(service_unit_resolve)" || return 1
   if [ ! -f "$unit" ]; then
-    printf '⛔ unit 未生成: %s\n' "$unit" >&2
+    sayf '⛔ unit 未生成: %s\n' '⛔ Unit was not generated: %s\n' "$unit" >&2
     return 1
   fi
   if command -v systemd-analyze >/dev/null 2>&1; then
     local bad
     bad="$(systemd-analyze verify "$unit" 2>&1 | grep -F "$unit" || true)"
     if [ -n "$bad" ]; then
-      printf '⛔ unit 静态校验不通过:\n%s\n' "$bad" >&2
+      sayf '⛔ unit 静态校验不通过:\n%s\n' \
+        '⛔ Unit static check failed:\n%s\n' "$bad" >&2
       return 1
     fi
-    printf '   ✅ unit 静态校验通过（systemd-analyze verify 无本单元告警）\n'
+    say '   ✅ unit 静态校验通过（systemd-analyze verify 无本单元告警）' \
+      '   ✅ Unit static check passed (systemd-analyze verify reports no warnings for this unit)'
   else
-    printf '   ⚠️  无 systemd-analyze ⇒ 跳过 unit 静态校验\n'
+    say '   ⚠️  无 systemd-analyze ⇒ 跳过 unit 静态校验' \
+      '   ⚠️  systemd-analyze is unavailable => skipping the unit static check'
   fi
   # 起服务与「WS connected」属真机验收（需在场），**不在**本阶段做：安装器不碰运行态
 }
@@ -5671,7 +5830,8 @@ stage_verify() {
 # ── 9 complete ────────────────────────────────────────────────────────
 stage_complete() {
   if [ "$DRY_RUN" -eq 1 ]; then
-    dry_skip "落完成标记: $SHEPHERD_HOME/.shepherd-bootstrap-complete"
+    dry_skip "落完成标记: $SHEPHERD_HOME/.shepherd-bootstrap-complete" \
+      "write the completion marker: $SHEPHERD_HOME/.shepherd-bootstrap-complete"
     link_cli_entry
     return 0
   fi
