@@ -588,8 +588,9 @@ def test_non_interactive_usage_error_lands_before_any_stage(tmp_path):
 #     ④ 子命令（doctor / flute / link）**不进向导** —— 分派块后置后必须显式排除
 # ══════════════════════════════════════════════════════════════════════
 
-#: 首问预算：20,000 B（≈ 全文 14%）。超了就是「前一屏又是黑的」。
-ASK_OFFSET_BUDGET = 20_000
+#: 首问预算：22,500 B（≈ 全文 14%）。语言选择是首问前的必要一小段；
+#: 20 KB 的原始预算在本功能加入后不再够用，但仍保持在首屏传输范围内。
+ASK_OFFSET_BUDGET = 22_500
 
 
 def _byte_offset(src: str, needle: str, start: int = 0) -> int:

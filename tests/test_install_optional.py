@@ -50,7 +50,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
 
 #: 首问预算（与 tests/test_install_wizard.py 的 ASK_OFFSET_BUDGET 同源；这里是复核）
-ASK_OFFSET_BUDGET = 20_000
+# 语言选择是首问前的一小段必要代码；仍保持在首屏传输范围内。
+ASK_OFFSET_BUDGET = 22_500
 
 DEFAULT_FLUTE_URL = "https://shepherd-flow.io/flute/install.sh"
 DEFAULT_WEB_SRC = "https://github.com/shepherd-io/shepherd-web.git"

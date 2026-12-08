@@ -15,10 +15,10 @@ set -uo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
 SCRIPT_REPO="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
-# ── 首屏 banner · First-screen banner ─────────────────────────────────
-# 必须是**第一条输出**（`curl … | bash` 边下边执行，提问前那段是纯传输等待 ⇒ 别让人
-# 以为卡死）。走 **stderr**：stdout 是阶段进度与「向导结果」的输出面，不掺装饰。
-printf '🐑 Shepherd 安装器 · 正在读取安装脚本（随后会先问安装目录）…\n' >&2
+# ── 安装语言 · Installer language ─────────────────────────────────────
+INSTALL_LANG="${SHEPHERD_INSTALL_LANG:-}"
+INSTALL_LANG_EXPLICIT=0
+[ -n "$INSTALL_LANG" ] && INSTALL_LANG_EXPLICIT=1
 
 # ── 默认值 ────────────────────────────────────────────────────────────
 INSTALL_DIR=""
@@ -96,7 +96,21 @@ UV_PIN_VERSION="0.12.3"
 # 为什么不从头注释抽：头必须**短**（见脚本头「为什么头要短」），而 `--help` 正文很长
 # ⇒ 正文放到文件末段，头只留摘要；抽取按标记 ⇒ 正文放哪里都不影响「首屏多黑」，
 # `--help` 输出仍逐字不变（golden diff 为空）。
+lang_is_en() { [ "${INSTALL_LANG:-zh}" = "en" ]; }
+
+lang_validate() {
+  case "${INSTALL_LANG:-}" in
+    ''|zh|en) return 0 ;;
+    *) printf 'Invalid --lang value: %s (expected zh or en)\n' "$INSTALL_LANG" >&2; exit 2 ;;
+  esac
+}
+
+
 usage() {
+  if lang_is_en; then
+    awk '/^# >>> HELP-EN$/ { on = 1; next } /^# <<< HELP-EN$/ { exit } on { sub(/^# ?/, ""); print }' "$0"
+    return 0
+  fi
   awk '/^# >>> HELP$/ { on = 1; next } /^# <<< HELP$/ { exit } on { sub(/^# ?/, ""); print }' "$0"
 }
 
@@ -140,10 +154,21 @@ while [ $# -gt 0 ]; do
     --invite-token) INVITE_TOKEN="${2:-}"; INVITE_TOKEN_GIVEN=1; shift 2 ;;
     --force)       FORCE_IDENTITY=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
-    -h|--help)     usage; exit 0 ;;
+    --lang)        INSTALL_LANG="${2:-}"; INSTALL_LANG_EXPLICIT=1; shift 2 ;;
+    --lang=*)      INSTALL_LANG="${1#--lang=}"; INSTALL_LANG_EXPLICIT=1; shift ;;
+    -h|--help)     lang_validate; usage; exit 0 ;;
     *) printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
   esac
 done
+lang_validate
+[ -z "$INSTALL_LANG" ] && INSTALL_LANG="zh"
+
+# ── 首屏 banner · First-screen banner ─────────────────────────────────
+if [ "$INSTALL_LANG" = "en" ]; then
+  printf '🐑 Shepherd installer · loading install script (next: install directory)…\n' >&2
+else
+  printf '🐑 Shepherd 安装器 · 正在读取安装脚本（随后会先问安装目录）…\n' >&2
+fi
 
 # 用法错误（参数组合矛盾）⇒ 立刻 exit 2，不落到任何阶段：
 # 管理员是一个**身份**，--skip-profile 又不建身份 ⇒ 没有地方可以声明角色。
@@ -320,6 +345,7 @@ attach_wizard_input() {
 # ask <提示> <默认> —— 从 fd 3 读一行；空行 ⇒ 默认值（回车即用）
 ask() {
   local prompt="$1" default="${2:-}" reply=""
+  if lang_is_en && [ "$prompt" = "安装目录" ]; then prompt="Install directory"; fi
   if [ -n "$default" ]; then
     printf '%s [%s]: ' "$prompt" "$default" >&2
   else
@@ -332,12 +358,28 @@ ask() {
 # 问 3 · 安装目录 —— **早期**一问（九阶段之前）。`INSTALL_DIR` 是 repository 阶段的输入
 # （取代码前必须落定），默认落点单一出处：DEFAULT_INSTALL_DIR。
 wizard_ask_install_dir() {
-  printf '\n🧭 Shepherd 安装向导（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
+  if [ "$INSTALL_LANG_EXPLICIT" -eq 0 ] && [ -t 0 ] && [ -r /dev/tty ]; then
+    local _lr=""
+    printf '\n🌐 Language / 语言: 1) 中文  2) English [1]: ' >&2
+    IFS= read -r _lr </dev/tty || _lr=""
+    case "$_lr" in
+      2|en|EN|English|english) INSTALL_LANG="en" ;;
+      1|zh|ZH|中文|"")         INSTALL_LANG="zh" ;;
+    esac
+  fi
+  if lang_is_en; then
+    printf '\n🧭 Shepherd install wizard (Enter = accept defaults; this wizard never collects credentials)\n' >&2
+  else
+    printf '\n🧭 Shepherd 安装向导（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
+  fi
   if [ -z "$INSTALL_DIR" ]; then
     INSTALL_DIR="$(ask '安装目录' "$DEFAULT_INSTALL_DIR")"
   fi
-  # 结果行**只报这一问**（身份 / 模型在 config 之后才问 ⇒ 到那时再报）
-  printf '🧭 向导结果（安装目录）：安装目录=%s\n' "$INSTALL_DIR"
+  if lang_is_en; then
+    printf '🧭 Wizard result (install directory): %s\n' "$INSTALL_DIR"
+  else
+    printf '🧭 向导结果（安装目录）：安装目录=%s\n' "$INSTALL_DIR"
+  fi
 }
 
 # ── 早期调用点 · 问 3（**任何落盘之前**）─────────────────────────────────
@@ -349,6 +391,15 @@ if wizard_wanted; then
     wizard_ask_install_dir || exit $?
   fi
 fi
+
+say() {  # say <中文> <English>
+  if lang_is_en; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
+}
+
+sayf() {  # sayf <中文格式> <English格式> [参数...]
+  local _zh="$1" _en="$2"; shift 2
+  if lang_is_en; then printf "$_en" "$@"; else printf "$_zh" "$@"; fi
+}
 
 # ── 身份物料来源 · Identity materials（CLI > 环境变量）────────────────────
 # 后缀优先级：`--handle-suffix` > `SHEPHERD_HANDLE_SUFFIX` > shared.yaml 已有值 > 交互问一次。
@@ -5004,32 +5055,38 @@ mc_ask_model() {
 # 与早期那一问共用机制三件、共用同一条 fd 3 缝；问的内容与旧版逐字相同。
 wizard_ask_identity_and_model() {
   local pick="" id="" name="" identity_desc="" mrc=0
-  printf '\n🧭 继续向导 · 身份与模型（回车 = 用默认值；本向导**不收集任何凭据值**）\n' >&2
+  sayf '\n🧭 继续向导 · 身份与模型（回车 = 用默认值；本向导**不收集任何凭据值**）\n' \
+       '\n🧭 Continue wizard · identity and model (Enter = accept defaults; this wizard never collects credentials)\n'
 
   # 问 1 · 身份（默认 = 框架默认身份，与 Python 单一真源同源）
-  printf '   1) 默认管理员 · %s（platform-admin）【默认】\n' "$FRAMEWORK_DEFAULT_NAME" >&2
-  printf '   2) 普通实例（身份是这台部署特有的）\n' >&2
-  pick="$(ask '身份 1/2' '1')"
+  if lang_is_en; then
+    printf '   1) Default administrator · %s (platform-admin) [default]\n' "$FRAMEWORK_DEFAULT_NAME" >&2
+    printf '   2) Regular instance (identity is specific to this deployment)\n' >&2
+  else
+    printf '   1) 默认管理员 · %s（platform-admin）【默认】\n' "$FRAMEWORK_DEFAULT_NAME" >&2
+    printf '   2) 普通实例（身份是这台部署特有的）\n' >&2
+  fi
+  pick="$(ask "$(lang_is_en && printf 'Identity 1/2' || printf '身份 1/2')" '1')"
   case "$pick" in
     1)
       ADMIN=1                       # PROFILE 留给「身份默认值」块填框架默认身份
       ;;
     2)
       ADMIN=0
-      id="$(ask '  实例 id（小写字母起头，只含小写字母/数字/连字符）' '')"
+      id="$(ask "$(lang_is_en && printf '  Instance id (lowercase letter first; lowercase letters/digits/hyphens only)' || printf '  实例 id（小写字母起头，只含小写字母/数字/连字符）')" '')"
       case "$id" in
         [a-z]*) ;;
-        *) printf '⛔ 实例 id 非法: %s（须以小写字母起头）\n' "$id" >&2; return 2 ;;
+        *) sayf '⛔ 实例 id 非法: %s（须以小写字母起头）\n' '⛔ Invalid instance id: %s (must start with a lowercase letter)\n' "$id" >&2; return 2 ;;
       esac
       case "$id" in
-        *[!a-z0-9-]*) printf '⛔ 实例 id 非法: %s（只允许小写字母/数字/连字符）\n' "$id" >&2; return 2 ;;
+        *[!a-z0-9-]*) sayf '⛔ 实例 id 非法: %s（只允许小写字母/数字/连字符）\n' '⛔ Invalid instance id: %s (only lowercase letters/digits/hyphens)\n' "$id" >&2; return 2 ;;
       esac
       PROFILE="$id"
-      name="$(ask '  显示名' "$id")"
+      name="$(ask "$(lang_is_en && printf '  Display name' || printf '  显示名')" "$id")"
       NAME="$name"
       ;;
     *)
-      printf '⛔ 身份只能选 1 或 2（收到: %s）\n' "$pick" >&2
+      sayf '⛔ 身份只能选 1 或 2（收到: %s）\n' '⛔ Identity must be 1 or 2 (got: %s)\n' "$pick" >&2
       return 2
       ;;
   esac
@@ -5043,7 +5100,7 @@ wizard_ask_identity_and_model() {
     MODEL="$(mc_ask_model)" || mrc=$?
     if [ "$mrc" -ne 0 ]; then return "$mrc"; fi
     if [ -z "$MODEL" ]; then
-      printf '⛔ 模型名不能为空：框架无模型默认值，安装器**不替你猜**（用法错误 exit 2）。\n' >&2
+      sayf '⛔ 模型名不能为空：框架无模型默认值，安装器**不替你猜**（用法错误 exit 2）。\n' '⛔ Model name must not be empty: the framework has no default, and this installer will not guess (usage error, exit 2).\n' >&2
       return 2
     fi
   fi
@@ -5055,7 +5112,7 @@ wizard_ask_identity_and_model() {
   fi
   # 结果行**只报这两问**：安装目录早在九阶段之前问过、也早报过 ——
   # 「问几个就报几个」，不出现「只问了两个却报三个」。
-  printf '🧭 向导结果（身份 / 模型）：身份=%s · 模型=%s\n' "$identity_desc" "$MODEL"
+  sayf '🧭 向导结果（身份 / 模型）：身份=%s · 模型=%s\n' '🧭 Wizard result (identity / model): identity=%s · model=%s\n' "$identity_desc" "$MODEL"
 }
 
 # ── 1 prerequisites ───────────────────────────────────────────────────
@@ -5631,36 +5688,36 @@ stage_complete() {
   # 只装框架（--skip-profile）没有身份、也没有单元 ⇒ 走一段不误导的收尾文案
   # （否则会打印出空 profile 的路径与一个并不存在的单元名）。
   if [ "$SKIP_PROFILE" -eq 1 ]; then
-    printf '\n✅ 安装完成（只装框架，未建身份）· %s\n' "$INSTALL_DIR"
-    printf '   下一步：填凭据（值由你注入；脚本只写键名）\n'
-    printf '     - %s/shared.env\n' "$SHEPHERD_HOME"
-    printf '   重跑本脚本 = 幂等补差。\n'
+    sayf '\n✅ 安装完成（只装框架，未建身份）· %s\n' '\n✅ Installation complete (framework only, no identity) · %s\n' "$INSTALL_DIR"
+    say '   下一步：填凭据（值由你注入；脚本只写键名）' '   Next: fill in credentials (you provide the values; the script writes keys only)'
+    sayf '     - %s/shared.env\n' '     - %s/shared.env\n' "$SHEPHERD_HOME"
+    say '   重跑本脚本 = 幂等补差。' '   Re-run this script = idempotent repair.'
     return 0
   fi
   local unit_name
   unit_name="$(basename -- "$(service_unit_resolve)")" || return 1
-  printf '\n✅ 安装完成 · %s\n' "$INSTALL_DIR"
+  sayf '\n✅ 安装完成 · %s\n' '\n✅ Installation complete · %s\n' "$INSTALL_DIR"
   if [ "$ENABLE_SKIPPED" -eq 1 ]; then
-    printf '   注意：本次**未 enable**（enable 前置预检未过：缺模型 key / 飞书凭据 / 解释器，见 service 阶段）\n'
-    printf '         —— 补齐后按下面第 2 步启用。\n'
+    say '   注意：本次**未 enable**（enable 前置预检未过：缺模型 key / 飞书凭据 / 解释器，见 service 阶段）' '   Note: not enabled this run (enable preflight failed: missing model key / Feishu credentials / interpreter; see the service stage)'
+    say '         —— 补齐后按下面第 2 步启用。' '         — complete them, then enable with step 2 below.'
   fi
-  printf '   下一步：\n'
-  printf '     1) 填凭据（值由你注入；脚本只写键名）:\n'
-  printf '          %s/shared.env\n' "$SHEPHERD_HOME"
-  printf '          %s/profiles/%s/profile.env\n' "$SHEPHERD_HOME" "$PROFILE"
+  say '   下一步：' '   Next steps:'
+  say '     1) 填凭据（值由你注入；脚本只写键名）:' '     1) Fill in credentials (you provide the values; the script writes keys only):'
+  sayf '          %s/shared.env\n' '          %s/shared.env\n' "$SHEPHERD_HOME"
+  sayf '          %s/profiles/%s/profile.env\n' '          %s/profiles/%s/profile.env\n' "$SHEPHERD_HOME" "$PROFILE"
   if [ "$ENABLE_SKIPPED" -eq 1 ]; then
-    printf '     2) 启用服务（本次未 enable：enable 前置预检未过）:\n'
-    printf '          systemctl --user enable --now %s\n' "$unit_name"
+    say '     2) 启用服务（本次未 enable：enable 前置预检未过）:' '     2) Enable the service (not enabled this run: enable preflight failed):'
+    sayf '          systemctl --user enable --now %s\n' '          systemctl --user enable --now %s\n' "$unit_name"
   elif [ "$ENABLE" -eq 0 ]; then
-    printf '     2) 启用服务（本次未 enable：--no-enable）:\n'
-    printf '          systemctl --user enable --now %s\n' "$unit_name"
+    say '     2) 启用服务（本次未 enable：--no-enable）:' '     2) Enable the service (not enabled this run: --no-enable):'
+    sayf '          systemctl --user enable --now %s\n' '          systemctl --user enable --now %s\n' "$unit_name"
   else
-    printf '     2) 服务已 enable（--now 已拉起）: systemctl --user status %s\n' "$unit_name"
+    sayf '     2) 服务已 enable（--now 已拉起）: systemctl --user status %s\n' '     2) Service enabled (started with --now): systemctl --user status %s\n' "$unit_name"
   fi
-  printf '     3) 真机验收（看到 WS connected ⇒ 网关已就绪，不是「进程起来了」）:\n'
-  printf '          systemctl --user is-active %s\n' "$unit_name"
-  printf '          journalctl --user -u %s -n 50 --no-pager\n' "$unit_name"
-  printf '     重跑本脚本 = 幂等补差（不重建 profile / 不覆盖已改 unit）\n'
+  say '     3) 真机验收（看到 WS connected ⇒ 网关已就绪，不是「进程起来了」）:' '     3) Live verification (WS connected ⇒ gateway ready, not merely "process started"):'
+  sayf '          systemctl --user is-active %s\n' '          systemctl --user is-active %s\n' "$unit_name"
+  sayf '          journalctl --user -u %s -n 50 --no-pager\n' '          journalctl --user -u %s -n 50 --no-pager\n' "$unit_name"
+  say '     重跑本脚本 = 幂等补差（不重建 profile / 不覆盖已改 unit）' '     Re-run this script = idempotent repair (no profile rebuild / no overwrite of an edited unit)'
 }
 
 # ── 主流程 ────────────────────────────────────────────────────────────
@@ -5675,7 +5732,8 @@ main() {
   identity_materials_prepare
   # 框架自更新（独立脚本 + exec 重跑）：更新成功时本函数**不返回**。
   framework_update_apply
-  printf '🐑 Shepherd 一键安装 · profile=%s · dir=%s · unit-dir=%s%s\n' \
+  sayf '🐑 Shepherd 一键安装 · profile=%s · dir=%s · unit-dir=%s%s\n' \
+       '🐑 Shepherd installer · profile=%s · dir=%s · unit-dir=%s%s\n' \
     "${PROFILE:-—}" "$INSTALL_DIR" "$UNIT_DIR" "$([ "$DRY_RUN" -eq 1 ] && printf ' · DRY-RUN')"
 
   step "1/9 prerequisites";  stage_prerequisites  || return 1
@@ -5705,7 +5763,7 @@ rc=0
 main || rc=$?
 redact_log
 if [ "$rc" -ne 0 ]; then
-  printf '\n❌ 安装失败（阶段 1-9 见上；日志已脱敏: %s）\n' "$LOG" >&2
+  sayf '\n❌ 安装失败（阶段 1-9 见上；日志已脱敏: %s）\n' '\n❌ Installation failed (see stages 1-9 above; log redacted: %s)\n' "$LOG" >&2
   exit "$rc"
 fi
 exit 0
@@ -5809,6 +5867,7 @@ exit 0
 #   --force           覆盖「已存在」的身份物料（目前只影响 `agent.handle_suffix`）。
 #                     显式授权语义：不给就永不覆盖用户写过的值。
 #   --dry-run         只说明会做什么，不落盘
+#   --lang zh|en      安装提示语言（默认 zh；也可用 SHEPHERD_INSTALL_LANG）
 #   -h | --help
 #
 # 身份默认值 · Identity defaults（**不立第三态**；显式给的一律尊重、绝不覆盖）
@@ -6011,6 +6070,7 @@ exit 0
 #                             —— 这是「离线自备产物」的口径，不是放宽校验。
 #   SHEPHERD_UV_MIRROR        镜像基址：主源网络不可达时改用
 #                             `<MIRROR>/<sha256>/uv-<版本>-<target>.tar.gz`（内容寻址）
+#   SHEPHERD_INSTALL_LANG    安装提示语言（zh|en；等价 --lang）
 #   SHEPHERD_INSTALL_VERBOSE  1 = 不折叠子进程输出（CI / 排障）
 #   SHEPHERD_BUNDLE           内置运行时 bundle 的路径 / URL（等价 --bundle）
 #   SHEPHERD_BUNDLE_SHA256    该 bundle 的期望 sha256（等价 --bundle-sha256）
@@ -6039,3 +6099,51 @@ exit 0
 #         22 = 版本不符（产物与本安装器 pin 不匹配 / 自证跑不过）
 #         23 = 离线解析失败（uv cache 与锁定清单漂移 —— 刻意不静默联网）
 # <<< HELP
+
+# >>> HELP-EN
+# install.sh — Shepherd one-command installer (nine stages)
+#
+# Usage
+#   bash scripts/install.sh
+#   bash scripts/install.sh --admin --model <model> [--dir <path>]
+#   bash scripts/install.sh --profile <id> --model <model> [--dir <path>]
+#   bash scripts/install.sh doctor [--profile <id>] [--dir <checkout>]
+#   bash scripts/install.sh bundle [--bundle <artifact>]
+#   bash scripts/install.sh link [--dir <path>]
+#   bash scripts/install.sh optional [--optional <list>] [--update latest|keep] [--dry-run]
+#
+# Options
+#   --dir DIR              install checkout (default $HOME/.shepherd/shepherd-flow)
+#   --bundle PATH          offline runtime bundle (also SHEPHERD_BUNDLE)
+#   --bundle-sha256 HEX    expected bundle SHA-256
+#   --profile ID           instance profile id
+#   --name NAME            display name
+#   --model MODEL          model id (required for non-interactive installs)
+#   --admin                install the framework administrator identity
+#   --skip-profile         install the framework only, without an identity
+#   --with-flute           install Flute Post as an optional component
+#   --skip-flute           do not install Flute Post
+#   --optional LIST        optional components (comma separated)
+#   --update latest|keep   update mode for managed components
+#   --ext-version MODE     extension version mode
+#   --repo-url URL         repository source
+#   --commit REV           pin the checkout revision
+#   --repo PATH            existing repository for doctor comparison
+#   --unit-dir DIR         user systemd unit directory
+#   --no-enable            write the unit but do not start it
+#   --no-link              do not create the CLI symlink
+#   --allow-foreign-home   allow a $HOME different from the login home
+#   --handle-suffix TEXT   local handle suffix
+#   --invite-token TOKEN   registration token (never printed)
+#   --force                overwrite an existing identity
+#   --dry-run              show the plan without writing
+#   --lang zh|en           installer language (default zh; or SHEPHERD_INSTALL_LANG)
+#   -h, --help             show this help
+#
+# Environment
+#   SHEPHERD_HOME, SHEPHERD_INSTALL_LANG, SHEPHERD_BUNDLE,
+#   SHEPHERD_BUNDLE_SHA256, SHEPHERD_INSTALL_VERBOSE
+#
+# Exit codes
+#   0 success; 1 install or doctor failure; 2 usage/environment error.
+# <<< HELP-EN
