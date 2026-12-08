@@ -205,6 +205,8 @@ TOOL_ICONS: dict[str, str] = {
     "issue_approval": "🔐",
     "project_create": "🏗️",
     "project_list": "📁",
+    # 群 → 项目绑定（bind_project）：🔗 = 把群和项目连起来
+    "bind_project": "🔗",
     "todo": "📋",
     # 后加工具的图标（工具注册表 ↔ 图标表必须同增同减；覆盖由单测守护）
     "cron": "⏰",

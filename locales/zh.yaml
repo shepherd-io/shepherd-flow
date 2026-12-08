@@ -145,6 +145,7 @@ tool:
     issue_approval: "工作项审批"
     project_create: "项目"
     project_list: "项目"
+    bind_project: "绑定项目"
     todo: "待办"
     # 后加工具（工具注册表 ↔ 图标表 ↔ 本表必须同增同减）
     # later-registered tools — this table grows together with TOOL_ICONS
@@ -183,6 +184,9 @@ tool:
     story_archive: "归档 {story_id}"
     project_create: "创建 {name}"
     project_list: "查看列表"
+    bind_project:
+      bind: "绑定到 {project_id}"
+      unbind: "解绑本群"
     # list 类工具统一动作级文案：「名字: 查看列表」（用户裁定 · 仅中文如此）
     # all list-class tools share one action phrase · zh only, en keeps its own style
     # 后加工具的动作级预览 · later-registered tools (action-level preview)
