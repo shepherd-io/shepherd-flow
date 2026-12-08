@@ -1398,7 +1398,7 @@ load_profile_config(sys.argv[1], sys.argv[2])
           doctor_warn "C5 牧笛" "端点主机名解析失败: $fl_host（$fl_ep）—— A2A 不可用（见 README）" \
             "$(flute_retry_command)"
         elif ! doctor_tcp "$fl_host" "$fl_port"; then
-          doctor_warn "C5 牧笛" "端点不可达 $fl_host:$fl_port —— A2A 不可用（未部署 / 未启动，见 README）" \
+          doctor_warn "C5 牧笛" "端点不可达 $fl_host:$fl_port —— A2A 不可用（未启动 / 未监听，见 README）" \
             "启动牧笛，或重新部署: $(flute_retry_command)"
         else
           doctor_ok "C5 牧笛" "端点可达 $fl_host:$fl_port（$fl_ep）"
