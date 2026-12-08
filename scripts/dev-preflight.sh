@@ -122,7 +122,7 @@ check_message_file() {
   fi
 
   if ! printf '%s' "$subject" | grep -Eq \
-    '^(feat|fix|refactor|docs|chore|perf|test|style|build|revert)(\([a-z0-9][a-z0-9._/-]*\))?!?: .+'; then
+    '^(feat|fix|refactor|docs|chore|ci|perf|test|style|build|revert)(\([a-z0-9][a-z0-9._/-]*\))?!?: .+'; then
     fail "$label: subject must be Conventional Commits, e.g. 'fix(gateway): drop duplicate rows'"
     return
   fi
