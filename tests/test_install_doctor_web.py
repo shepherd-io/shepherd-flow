@@ -34,6 +34,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from test_install_doctor import (  # noqa: E402
+    _checkout_with_venv,
     _enable_link,
     _fake_bin,
     _healthy_world,
@@ -115,11 +116,18 @@ def _write_web_unit(
 
 
 def _doctor(tmp_path: Path, home: Path, unit_dir: Path):
-    """跑一次真 doctor（隔离 HOME + 临时 unit-dir + 假 systemctl / journalctl）。"""
+    """跑一次真 doctor（隔离 HOME + 临时 unit-dir + 假 systemctl / journalctl）。
+
+    ``_healthy_world`` 只造实例，不造检出；显式给一个带 ``.venv`` 的临时检出，
+    避免 CI 把仓库根当成落点后因缺少 ``.venv`` 把 B3/B4 判成 FAIL。
+    """
+    checkout = _checkout_with_venv(tmp_path, name="checkout")
     return _run_doctor(
         tmp_path,
         "--profile",
         "demo",
+        "--dir",
+        checkout,
         "--unit-dir",
         unit_dir,
         home=home,
