@@ -95,6 +95,10 @@ def _run_doctor(
         **os.environ,
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
+        # 本文件的断言写的是**中文**措辞（检查项名 / 结论行）：把语言钉成 zh，
+        # 免得默认语言（en）一改就把断言变成空转。英文输出由
+        # ``test_install_doctor_lang.py`` 单独钉（那里显式传 ``--lang en``）。
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     env.pop("SHEPHERD_PROFILE", None)
     # 自取开关不许从外层环境漏进来（否则用例的形态由运行者的 shell 决定）

@@ -766,13 +766,13 @@ doctor_ok() { printf '[OK]   %s — %s\n' "$1" "$2"; }
 doctor_warn() {
   DOCTOR_WARNS=$((DOCTOR_WARNS + 1))
   printf '[WARN] %s — %s\n' "$1" "$2"
-  [ -n "${3:-}" ] && printf '       修复: %s\n' "$3"
+  [ -n "${3:-}" ] && printf "$(bi '       修复: %s\n' '       fix: %s\n')" "$3"
   return 0
 }
 doctor_fail() {
   DOCTOR_FAILS=$((DOCTOR_FAILS + 1))
   printf '[FAIL] %s — %s\n' "$1" "$2"
-  [ -n "${3:-}" ] && printf '       修复: %s\n' "$3"
+  [ -n "${3:-}" ] && printf "$(bi '       修复: %s\n' '       fix: %s\n')" "$3"
   return 0
 }
 
@@ -814,7 +814,7 @@ venv_apt_pkg() {
 
 # 一条可复制的修复命令（doctor 的 A6 FAIL 与第 3 步失败共用同一措辞）
 venv_fix_hint() {
-  printf 'sudo apt install -y %s（兜底 python3-venv） 或装 uv: curl -LsSf https://astral.sh/uv/install.sh | sh' \
+  printf "$(bi 'sudo apt install -y %s（兜底 python3-venv） 或装 uv: curl -LsSf https://astral.sh/uv/install.sh | sh' 'sudo apt install -y %s (falls back to python3-venv) or install uv: curl -LsSf https://astral.sh/uv/install.sh | sh')" \
     "$(venv_apt_pkg)"
 }
 
@@ -948,7 +948,7 @@ doctor_restart_hint() {
     unit_path="$(service_unit_resolve 2>/dev/null | head -n 1)"
   fi
   unit_name="${unit_path##*/}"
-  [ -n "$unit_name" ] || unit_name="<单元名>"
+  [ -n "$unit_name" ] || unit_name="$(bi "<单元名>" "<unit-name>")"
   printf 'systemctl --user restart %s' "$unit_name"
 }
 
@@ -1133,11 +1133,11 @@ doctor_main() {
   fixpy="$VENV_PY"
   [ -x "$fixpy" ] || fixpy="python3"
 
-  printf '\n🩺 Shepherd doctor · 自检（只读 · 不自动修）\n'
-  printf '   身份: %s（%s）\n' "$PROFILE" "${PROFILE_ORIGIN:---profile 显式给出}"
-  printf '   检出: %s\n' "$INSTALL_DIR"
-  printf '   数据: %s\n' "$SHEPHERD_HOME"
-  printf '   单元: %s\n\n' "$UNIT_DIR"
+  printf "$(bi '\n🩺 Shepherd doctor · 自检（只读 · 不自动修）\n' "\n🩺 Shepherd doctor · self-check (read-only · no auto-fix)\n")"
+  printf "$(bi '   身份: %s（%s）\n' "   identity: %s (%s)\n")" "$PROFILE" "$(bi "${PROFILE_ORIGIN:---profile 显式给出}" "${PROFILE_ORIGIN:---profile given explicitly}")"
+  printf "$(bi '   检出: %s\n' "   checkout: %s\n")" "$INSTALL_DIR"
+  printf "$(bi '   数据: %s\n' "   data: %s\n")" "$SHEPHERD_HOME"
+  printf "$(bi '   单元: %s\n\n' "   units: %s\n\n")" "$UNIT_DIR"
 
   py="$(doctor_python)"
 
@@ -1145,7 +1145,7 @@ doctor_main() {
   if command -v git >/dev/null 2>&1; then
     doctor_ok "A1 git" "$(git --version 2>&1 | head -n 1)"
   else
-    doctor_fail "A1 git" "未安装 git" "apt-get install -y git（或用发行版包管理器）"
+    doctor_fail "A1 git" "$(bi "未安装 git" "git is not installed")" "$(bi "apt-get install -y git（或用发行版包管理器）" "apt-get install -y git (or use your distro package manager)")"
   fi
 
   # A2 · 系统 python3 —— **不再是硬前提**（没有也能装：安装器用 uv 取 PY_PIN_VERSION 的托管
@@ -1154,32 +1154,32 @@ doctor_main() {
     local sys_py=""
     sys_py="$(python3 -V 2>&1)"
     if python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-      doctor_ok "A2 系统 python3" "$sys_py"
+      doctor_ok "$(bi "A2 系统 python3" "A2 system python3")" "$sys_py"
     else
-      doctor_warn "A2 系统 python3" \
-        "$sys_py（低于 3.11）—— 不影响安装：安装器将自取 Python $PY_PIN_VERSION（uv 托管）" ""
+      doctor_warn "$(bi "A2 系统 python3" "A2 system python3")" \
+        "$(bi "$sys_py（低于 3.11）—— 不影响安装：安装器将自取 Python $PY_PIN_VERSION（uv 托管）" "$sys_py (below 3.11) — not a blocker: the installer fetches Python $PY_PIN_VERSION (uv-managed)")" ""
     fi
   else
-    doctor_warn "A2 系统 python3" \
-      "本机无 python3 —— 不影响安装：安装器将自取 Python $PY_PIN_VERSION（uv 托管，免 sudo）" ""
+    doctor_warn "$(bi "A2 系统 python3" "A2 system python3")" \
+      "$(bi "本机无 python3 —— 不影响安装：安装器将自取 Python $PY_PIN_VERSION（uv 托管，免 sudo）" "no python3 on this host — not a blocker: the installer fetches Python $PY_PIN_VERSION (uv-managed, no sudo)")" ""
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
-    doctor_ok "A3 用户级 systemd" "systemctl 可用"
+    doctor_ok "$(bi "A3 用户级 systemd" "A3 user-level systemd")" "$(bi "systemctl 可用" "systemctl available")"
   else
-    doctor_warn "A3 用户级 systemd" "无 systemctl ⇒ 服务不会常驻（其余可用）" \
-      "装 systemd（或改为前台运行网关）"
+    doctor_warn "$(bi "A3 用户级 systemd" "A3 user-level systemd")" "$(bi "无 systemctl ⇒ 服务不会常驻（其余可用）" "no systemctl ⇒ services will not stay resident (the rest still works)")" \
+      "$(bi "装 systemd（或改为前台运行网关）" "install systemd (or run the gateway in the foreground)")"
   fi
 
   if command -v loginctl >/dev/null 2>&1; then
     if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)" = "yes" ]; then
-      doctor_ok "A4 linger" "已开启（注销后用户级服务仍常驻）"
+      doctor_ok "A4 linger" "$(bi "已开启（注销后用户级服务仍常驻）" "enabled (user services keep running after logout)")"
     else
-      doctor_warn "A4 linger" "未开启：注销后用户级服务会随之停止" \
+      doctor_warn "A4 linger" "$(bi "未开启：注销后用户级服务会随之停止" "not enabled: user services stop when you log out")" \
         "sudo loginctl enable-linger $(id -un)"
     fi
   else
-    doctor_warn "A4 linger" "无 loginctl ⇒ 无法检查 linger（取不到）" ""
+    doctor_warn "A4 linger" "$(bi "无 loginctl ⇒ 无法检查 linger（取不到）" "no loginctl ⇒ cannot check linger (unavailable)")" ""
   fi
 
   # A5 · uv —— 有就报版本；没有但**能自取**（本平台有产物 + 有下载工具）也不是问题：
@@ -1187,9 +1187,9 @@ doctor_main() {
   if command -v uv >/dev/null 2>&1; then
     doctor_ok "A5 uv" "$(uv --version 2>&1 | head -n 1)"
   elif uv_self_fetch_available; then
-    doctor_ok "A5 uv" "本机无 uv ⇒ 安装时将自取 uv $UV_PIN_VERSION（免 sudo · SHA256 校验）"
+    doctor_ok "A5 uv" "$(bi "本机无 uv ⇒ 安装时将自取 uv $UV_PIN_VERSION（免 sudo · SHA256 校验）" "no uv on this host ⇒ the installer fetches uv $UV_PIN_VERSION (no sudo · SHA256 verified)")"
   else
-    doctor_warn "A5 uv" "本机无 uv 且无法自取（平台无对应产物 / 无 curl 或 wget）" "$(venv_fix_hint)"
+    doctor_warn "A5 uv" "$(bi "本机无 uv 且无法自取（平台无对应产物 / 无 curl 或 wget）" "no uv and it cannot be fetched (no artifact for this platform / no curl or wget)")" "$(venv_fix_hint)"
   fi
 
   # A6 · **建 venv 的能力**（第 3 步的硬闸，提前到这里报）。三态：
@@ -1197,15 +1197,15 @@ doctor_main() {
   #   ② 无 uv 且不能自取，但 ensurepip 就位 ⇒ 回退 python3 -m venv ⇒ OK
   #   ③ 三者皆无 ⇒ FAIL（保留可复制的修复命令作最后手段）
   if command -v uv >/dev/null 2>&1; then
-    doctor_ok "A6 venv 能力" "$(uv --version 2>&1 | head -n 1)（建 venv 不依赖 ensurepip）"
+    doctor_ok "$(bi "A6 venv 能力" "A6 venv capability")" "$(bi "$(uv --version 2>&1 | head -n 1)（建 venv 不依赖 ensurepip）" "$(uv --version 2>&1 | head -n 1) (building a venv does not need ensurepip)")"
   elif uv_self_fetch_available; then
-    doctor_ok "A6 venv 能力" \
-      "无 uv ⇒ 安装时将自取 uv $UV_PIN_VERSION 建 venv（免 sudo · 不依赖 ensurepip）"
+    doctor_ok "$(bi "A6 venv 能力" "A6 venv capability")" \
+      "$(bi "无 uv ⇒ 安装时将自取 uv $UV_PIN_VERSION 建 venv（免 sudo · 不依赖 ensurepip）" "no uv ⇒ the installer fetches uv $UV_PIN_VERSION to build the venv (no sudo · no ensurepip)")"
   elif venv_ensurepip_ok; then
-    doctor_ok "A6 venv 能力" "python3 -m venv 可用（ensurepip 就位）"
+    doctor_ok "$(bi "A6 venv 能力" "A6 venv capability")" "$(bi "python3 -m venv 可用（ensurepip 就位）" "python3 -m venv works (ensurepip is present)")"
   else
-    doctor_fail "A6 venv 能力" \
-      "无 uv、无法自取（平台无对应产物 / 无 curl 或 wget）、且缺 ensurepip（python3-venv 未装）—— 第 3 步建 venv 必失败" \
+    doctor_fail "$(bi "A6 venv 能力" "A6 venv capability")" \
+      "$(bi "无 uv、无法自取（平台无对应产物 / 无 curl 或 wget）、且缺 ensurepip（python3-venv 未装）—— 第 3 步建 venv 必失败" "no uv, cannot fetch it (no artifact for this platform / no curl or wget), and ensurepip is missing (python3-venv not installed) — step 3 (venv) will fail")" \
       "$(venv_fix_hint)"
   fi
 
@@ -1227,45 +1227,45 @@ doctor_main() {
       *) ijbad=1 ;;
     esac
     if [ "$ijbad" -eq 1 ]; then
-      doctor_fail "A8 内置解释器" \
-        "install.json 里的解释器不在实例目录下（$ijpy）—— 内置运行时必须全部落在 \$SHEPHERD_HOME/tools/" \
-        "重跑安装器并带 bundle：$(replay_install_cmd) --bundle <产物>"
+      doctor_fail "$(bi "A8 内置解释器" "A8 bundled interpreter")" \
+        "$(bi "install.json 里的解释器不在实例目录下（$ijpy）—— 内置运行时必须全部落在 \$SHEPHERD_HOME/tools/" "the interpreter in install.json is outside the instance dir ($ijpy) — the bundled toolchain must live under \$SHEPHERD_HOME/tools/")" \
+        "$(bi "重跑安装器并带 bundle：$(replay_install_cmd) --bundle <产物>" "rerun the installer with a bundle: $(replay_install_cmd) --bundle <artifact>")"
     elif [ -n "$ijpy" ] && [ -x "$ijpy" ]; then
       local ijreal=""
       ijreal="$("$ijpy" -V 2>&1 | head -n 1)"
       if [ "$ijreal" = "Python $PY_PIN_VERSION" ]; then
-        doctor_ok "A8 内置解释器" "$ijpy（$ijreal，落在 tools/ 下）"
+        doctor_ok "$(bi "A8 内置解释器" "A8 bundled interpreter")" "$(bi "$ijpy（$ijreal，落在 tools/ 下）" "$ijpy ($ijreal, under tools/)")"
       else
-        doctor_fail "A8 内置解释器" \
-          "内置解释器自证为「$ijreal」，pin 要求 Python $PY_PIN_VERSION（install.json 记的是 $ijpyver）" \
-          "重装（换与该安装器同 pin 的产物）：$(replay_install_cmd) --bundle <产物>"
+        doctor_fail "$(bi "A8 内置解释器" "A8 bundled interpreter")" \
+          "$(bi "内置解释器自证为「$ijreal」，pin 要求 Python $PY_PIN_VERSION（install.json 记的是 $ijpyver）" "the bundled interpreter reports $ijreal but the pin requires Python $PY_PIN_VERSION (install.json recorded $ijpyver)")" \
+          "$(bi "重装（换与该安装器同 pin 的产物）：$(replay_install_cmd) --bundle <产物>" "reinstall with an artifact matching this installer's pin: $(replay_install_cmd) --bundle <artifact>")"
       fi
     else
-      doctor_fail "A8 内置解释器" "install.json 指向的解释器不存在 / 不可执行（$ijpy）" \
-        "重跑安装器（tools/ 被删了）：$(replay_install_cmd) --bundle <产物>"
+      doctor_fail "$(bi "A8 内置解释器" "A8 bundled interpreter")" "$(bi "install.json 指向的解释器不存在 / 不可执行（$ijpy）" "the interpreter install.json points at is missing / not executable ($ijpy)")" \
+        "$(bi "重跑安装器（tools/ 被删了）：$(replay_install_cmd) --bundle <产物>" "rerun the installer (tools/ was deleted): $(replay_install_cmd) --bundle <artifact>")"
     fi
     if [ -n "$ijuv" ] && [ -x "$ijuv" ]; then
       local ijuvreal=""
       ijuvreal="$("$ijuv" --version 2>&1 | head -n 1)"
       case "$ijuvreal" in
-        "uv $UV_PIN_VERSION"|"uv $UV_PIN_VERSION "*) doctor_ok "A9 内置 uv" "$ijuv（$ijuvreal）" ;;
-        *) doctor_fail "A9 内置 uv" "内置 uv 自证为「$ijuvreal」，pin 要求 uv $UV_PIN_VERSION" \
-             "重装（换与该安装器同 pin 的产物）：$(replay_install_cmd) --bundle <产物>" ;;
+        "uv $UV_PIN_VERSION"|"uv $UV_PIN_VERSION "*) doctor_ok "$(bi "A9 内置 uv" "A9 bundled uv")" "$(bi "$ijuv（$ijuvreal）" "$ijuv ($ijuvreal)")" ;;
+        *) doctor_fail "$(bi "A9 内置 uv" "A9 bundled uv")" "$(bi "内置 uv 自证为「$ijuvreal」，pin 要求 uv $UV_PIN_VERSION" "the bundled uv reports $ijuvreal but the pin requires uv $UV_PIN_VERSION")" \
+             "$(bi "重装（换与该安装器同 pin 的产物）：$(replay_install_cmd) --bundle <产物>" "reinstall with an artifact matching this installer's pin: $(replay_install_cmd) --bundle <artifact>")" ;;
       esac
     else
-      doctor_fail "A9 内置 uv" "install.json 指向的 uv 不存在 / 不可执行（$ijuv）" \
-        "重跑安装器（tools/ 被删了）：$(replay_install_cmd) --bundle <产物>"
+      doctor_fail "$(bi "A9 内置 uv" "A9 bundled uv")" "$(bi "install.json 指向的 uv 不存在 / 不可执行（$ijuv）" "the uv install.json points at is missing / not executable ($ijuv)")" \
+        "$(bi "重跑安装器（tools/ 被删了）：$(replay_install_cmd) --bundle <产物>" "rerun the installer (tools/ was deleted): $(replay_install_cmd) --bundle <artifact>")"
     fi
     if [ -n "$ijcache" ] && [ -d "$ijcache" ]; then
-      doctor_ok "A10 离线依赖" "uv cache 在实例目录下（$ijcache）"
+      doctor_ok "$(bi "A10 离线依赖" "A10 offline dependencies")" "$(bi "uv cache 在实例目录下（$ijcache）" "uv cache lives under the instance dir ($ijcache)")"
     else
-      doctor_warn "A10 离线依赖" "uv cache 不在（$ijcache）—— 离线重装 / 升级会解析不到依赖" \
-        "重装并带 bundle（cache 随 bundle 分发）"
+      doctor_warn "$(bi "A10 离线依赖" "A10 offline dependencies")" "$(bi "uv cache 不在（$ijcache）—— 离线重装 / 升级会解析不到依赖" "uv cache is missing ($ijcache) — offline reinstall / upgrade cannot resolve dependencies")" \
+        "$(bi "重装并带 bundle（cache 随 bundle 分发）" "reinstall with a bundle (the cache ships inside it)")"
     fi
   else
-    doctor_warn "A8 内置解释器" \
-      "无 install.json ⇒ 不是内置运行时实例（旧版联网安装 / 没装完）：解释器可能不在实例目录下、版本不受 $PY_PIN_VERSION 约束" \
-      "重跑安装器并带 bundle：$(replay_install_cmd) --bundle <产物>"
+    doctor_warn "$(bi "A8 内置解释器" "A8 bundled interpreter")" \
+      "$(bi "无 install.json ⇒ 不是内置运行时实例（旧版联网安装 / 没装完）：解释器可能不在实例目录下、版本不受 $PY_PIN_VERSION 约束" "no install.json ⇒ this is not a bundled-runtime instance (legacy online install / unfinished): the interpreter may sit outside the instance dir and is not pinned to $PY_PIN_VERSION")" \
+      "$(bi "重跑安装器并带 bundle：$(replay_install_cmd) --bundle <产物>" "rerun the installer with a bundle: $(replay_install_cmd) --bundle <artifact>")"
   fi
 
   # A7 · 身份与落点一致性 —— 与安装器守卫**同源判据**（identity_landing_state），只读。
@@ -1276,69 +1276,69 @@ doctor_main() {
   il_state="$(identity_landing_state)"
   case "$il_state" in
     allow)
-      doctor_ok "A7 身份与落点" "已显式放行（--allow-foreign-home）：落点按 \$HOME"
+      doctor_ok "$(bi "A7 身份与落点" "A7 identity vs landing")" "$(bi "已显式放行（--allow-foreign-home）：落点按 \$HOME" "explicitly allowed (--allow-foreign-home): the landing follows \$HOME")"
       ;;
     match)
-      doctor_ok "A7 身份与落点" "身份与落点一致（\$HOME == 登录 home: $HOME）"
+      doctor_ok "$(bi "A7 身份与落点" "A7 identity vs landing")" "$(bi "身份与落点一致（\$HOME == 登录 home: $HOME）" "identity matches landing (\$HOME == login home: $HOME)")"
       ;;
     unknown)
-      doctor_ok "A7 身份与落点" "判不出登录 home ⇒ 不判（不猜；落点仍按 \$HOME: $HOME）"
+      doctor_ok "$(bi "A7 身份与落点" "A7 identity vs landing")" "$(bi "判不出登录 home ⇒ 不判（不猜；落点仍按 \$HOME: $HOME）" "cannot determine the login home ⇒ not judged (no guessing; the landing still follows \$HOME: $HOME)")"
       ;;
     root)
       il_me="${SUDO_USER:-}"
       if [ -n "$il_me" ] && [ "$il_me" != "root" ]; then
-        doctor_warn "A7 身份与落点" \
-          "以 root 身份运行（id -u = 0）—— 本安装器是用户级（免 sudo）：装下去会落到 /root/…，服务挂在 root 的用户管理器（登录用户侧看不到、通常无 linger ⇒ 注销即停）" \
+        doctor_warn "$(bi "A7 身份与落点" "A7 identity vs landing")" \
+          "$(bi "以 root 身份运行（id -u = 0）—— 本安装器是用户级（免 sudo）：装下去会落到 /root/…，服务挂在 root 的用户管理器（登录用户侧看不到、通常无 linger ⇒ 注销即停）" "running as root (id -u = 0) — this installer is user-level (no sudo): it would land in /root/… and the service would hang off root's user manager (invisible to the login user, usually no linger ⇒ stops at logout)")" \
           "$(replay_install_cmd "sudo -u $il_me -H")"
       else
-        doctor_warn "A7 身份与落点" \
-          "以 root 身份运行（id -u = 0）—— 本安装器是用户级（免 sudo）：装下去会落到 /root/…，服务挂在 root 的用户管理器" \
+        doctor_warn "$(bi "A7 身份与落点" "A7 identity vs landing")" \
+          "$(bi "以 root 身份运行（id -u = 0）—— 本安装器是用户级（免 sudo）：装下去会落到 /root/…，服务挂在 root 的用户管理器" "running as root (id -u = 0) — this installer is user-level (no sudo): it would land in /root/… and the service would hang off root's user manager")" \
           "$(replay_install_cmd) --allow-foreign-home"
       fi
       ;;
     foreign)
       il_me="$(id -un 2>/dev/null || printf '')"
       il_lh="$(login_home "$il_me")"
-      doctor_warn "A7 身份与落点" \
-        "\$HOME($HOME) != 登录 home($il_lh) ⇒ 落点跟着 \$HOME 走，服务属于 \$HOME 的用户管理器（登录用户侧 systemctl --user 看不到）" \
+      doctor_warn "$(bi "A7 身份与落点" "A7 identity vs landing")" \
+        "$(bi "\$HOME($HOME) != 登录 home($il_lh) ⇒ 落点跟着 \$HOME 走，服务属于 \$HOME 的用户管理器（登录用户侧 systemctl --user 看不到）" "\$HOME($HOME) != login home($il_lh) ⇒ the landing follows \$HOME and the service belongs to \$HOME's user manager (invisible to systemctl --user on the login side)")" \
         "$(replay_install_cmd "env HOME=$(printf '%q' "$il_lh")")"
       ;;
   esac
 
   # ── B 检出与运行环境 ────────────────────────────────────────────────
   if git -C "$INSTALL_DIR" rev-parse --show-toplevel >/dev/null 2>&1; then
-    doctor_ok "B1 检出" "git 检出（HEAD $(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null)）"
+    doctor_ok "$(bi "B1 检出" "B1 checkout")" "$(bi "git 检出（HEAD $(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null)）" "git checkout (HEAD $(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null))")"
     if git -C "$INSTALL_DIR" rev-parse --verify --quiet "refs/remotes/origin/main" >/dev/null 2>&1; then
       local behind=""
       behind="$(git -C "$INSTALL_DIR" rev-list --count HEAD..origin/main 2>/dev/null || printf '?')"
       if [ "$behind" = "0" ]; then
-        doctor_ok "B2 与 origin/main" "已同步"
+        doctor_ok "$(bi "B2 与 origin/main" "B2 vs origin/main")" "$(bi "已同步" "in sync")"
       elif [ "$behind" = "?" ]; then
-        doctor_warn "B2 与 origin/main" "比较失败（取不到）" "git -C $INSTALL_DIR fetch origin"
+        doctor_warn "$(bi "B2 与 origin/main" "B2 vs origin/main")" "$(bi "比较失败（取不到）" "comparison failed (unavailable)")" "git -C $INSTALL_DIR fetch origin"
       else
-        doctor_warn "B2 与 origin/main" "落后 $behind 个提交（代码不是最新，可能缺修复）" \
-          "bash $INSTALL_DIR/scripts/upgrade.sh --check（确认后去掉 --check）"
+        doctor_warn "$(bi "B2 与 origin/main" "B2 vs origin/main")" "$(bi "落后 $behind 个提交（代码不是最新，可能缺修复）" "$behind commit(s) behind (the code is stale, fixes may be missing)")" \
+          "$(bi "bash $INSTALL_DIR/scripts/upgrade.sh --check（确认后去掉 --check）" "bash $INSTALL_DIR/scripts/upgrade.sh --check (drop --check once confirmed)")"
       fi
     else
-      doctor_warn "B2 与 origin/main" "本地无 origin/main 引用 ⇒ 无法比较（取不到）" \
+      doctor_warn "$(bi "B2 与 origin/main" "B2 vs origin/main")" "$(bi "本地无 origin/main 引用 ⇒ 无法比较（取不到）" "no local origin/main ref ⇒ cannot compare (unavailable)")" \
         "git -C $INSTALL_DIR fetch origin"
     fi
   else
-    doctor_fail "B1 检出" "$INSTALL_DIR 不是 git 检出" \
-      "bash scripts/install.sh --dir <落点> --profile $PROFILE --model <模型>（或把检出放到该落点）"
+    doctor_fail "$(bi "B1 检出" "B1 checkout")" "$(bi "$INSTALL_DIR 不是 git 检出" "$INSTALL_DIR is not a git checkout")" \
+      "$(bi "bash scripts/install.sh --dir <落点> --profile $PROFILE --model <模型>（或把检出放到该落点）" "bash scripts/install.sh --dir <landing> --profile $PROFILE --model <model> (or put the checkout there)")"
   fi
 
   if [ -x "$VENV_PY" ]; then
-    doctor_ok "B3 解释器" "$VENV_PY（$("$VENV_PY" -V 2>&1)）"
+    doctor_ok "$(bi "B3 解释器" "B3 interpreter")" "$(bi "$VENV_PY（$("$VENV_PY" -V 2>&1)）" "$VENV_PY ($("$VENV_PY" -V 2>&1))")"
   else
-    doctor_fail "B3 解释器" "缺 $VENV_PY（venv 没建 / 被删）" \
-      "重跑安装器的 venv + python-deps 阶段: bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>"
+    doctor_fail "$(bi "B3 解释器" "B3 interpreter")" "$(bi "缺 $VENV_PY（venv 没建 / 被删）" "missing $VENV_PY (venv never built / deleted)")" \
+      "$(bi "重跑安装器的 venv + python-deps 阶段: bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>" "rerun the installer's venv + python-deps stages: bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <model>")"
   fi
   if [ -n "$py" ]; then
-    doctor_ok "B4 import shepherd" "解释器里已装好本仓库（editable）"
+    doctor_ok "B4 import shepherd" "$(bi "解释器里已装好本仓库（editable）" "this repo is installed in the interpreter (editable)")"
   else
-    doctor_fail "B4 import shepherd" "解释器不能 import shepherd" \
-      "重跑安装器的 python-deps 阶段（editable 装本仓库）: bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>"
+    doctor_fail "B4 import shepherd" "$(bi "解释器不能 import shepherd" "the interpreter cannot import shepherd")" \
+      "$(bi "重跑安装器的 python-deps 阶段（editable 装本仓库）: bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>" "rerun the installer's python-deps stage (editable install of this repo): bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <model>")"
   fi
 
   # B5 · CLI 入口（`command -v shepherd`）—— 本卡要消灭的形态：「装完找不到命令」
@@ -1348,9 +1348,9 @@ doctor_main() {
   #     `link` 那段**同源**）。
   local cli_resolved=""
   if cli_resolved="$(command -v shepherd 2>/dev/null)" && [ -n "$cli_resolved" ]; then
-    doctor_ok "B5 CLI 入口" "shepherd 已解析: $cli_resolved"
+    doctor_ok "$(bi "B5 CLI 入口" "B5 CLI entry")" "$(bi "shepherd 已解析: $cli_resolved" "shepherd resolves to: $cli_resolved")"
   else
-    doctor_warn "B5 CLI 入口" "shepherd 不在 PATH（command -v shepherd 取不到）" \
+    doctor_warn "$(bi "B5 CLI 入口" "B5 CLI entry")" "$(bi "shepherd 不在 PATH（command -v shepherd 取不到）" "shepherd is not on PATH (command -v shepherd finds nothing)")" \
       "$(cli_link_fix_command)"
   fi
 
@@ -1364,39 +1364,39 @@ import sys
 from shepherd.config_loader import load_profile_config
 load_profile_config(sys.argv[1], sys.argv[2])
 ' "$PROFILE" "$SHEPHERD_HOME" >/dev/null 2>&1; then
-        doctor_ok "C1 profile.yaml" "可解析${role:+（role=$role）}"
+        doctor_ok "C1 profile.yaml" "$(bi "可解析${role:+（role=$role）}" "parses${role:+ (role=$role)}")"
       else
-        doctor_fail "C1 profile.yaml" "$pyaml 解析失败（YAML 语法 / 合并层出错）" \
-          "检查 $pyaml 与 $SHEPHERD_HOME/shared.yaml"
+        doctor_fail "C1 profile.yaml" "$(bi "$pyaml 解析失败（YAML 语法 / 合并层出错）" "$pyaml failed to parse (YAML syntax / merge layer)")" \
+          "$(bi "检查 $pyaml 与 $SHEPHERD_HOME/shared.yaml" "check $pyaml and $SHEPHERD_HOME/shared.yaml")"
       fi
     else
-      doctor_warn "C1 profile.yaml" "文件在，但无框架解释器 ⇒ 无法解析校验（取不到）" ""
+      doctor_warn "C1 profile.yaml" "$(bi "文件在，但无框架解释器 ⇒ 无法解析校验（取不到）" "the file exists but there is no framework interpreter ⇒ cannot validate (unavailable)")" ""
     fi
   else
-    doctor_fail "C1 profile.yaml" "身份 $PROFILE 未创建（缺 $pyaml）" \
-      "bash scripts/install.sh --profile $PROFILE --model <模型>"
+    doctor_fail "C1 profile.yaml" "$(bi "身份 $PROFILE 未创建（缺 $pyaml）" "identity $PROFILE was never created (no $pyaml)")" \
+      "$(bi "bash scripts/install.sh --profile $PROFILE --model <模型>" "bash scripts/install.sh --profile $PROFILE --model <model>")"
   fi
 
   if [ ! -f "$env_shared" ]; then
-    doctor_fail "C2 shared.env 权限" "缺 $env_shared" \
-      "重跑安装器的 config 阶段（只写键名骨架）: bash scripts/install.sh --profile $PROFILE --model <模型>"
+    doctor_fail "$(bi "C2 shared.env 权限" "C2 shared.env permissions")" "$(bi "缺 $env_shared" "missing $env_shared")" \
+      "$(bi "重跑安装器的 config 阶段（只写键名骨架）: bash scripts/install.sh --profile $PROFILE --model <模型>" "rerun the installer's config stage (writes the key skeleton only): bash scripts/install.sh --profile $PROFILE --model <model>")"
   else
     local shared_perm=""
     shared_perm="$(stat -c '%a' "$env_shared" 2>/dev/null || printf '?')"
     if [ "$shared_perm" = "600" ]; then
-      doctor_ok "C2 shared.env 权限" "600"
+      doctor_ok "$(bi "C2 shared.env 权限" "C2 shared.env permissions")" "600"
     else
-      doctor_fail "C2 shared.env 权限" "当前 $shared_perm（应 600：里面是凭据）" \
+      doctor_fail "$(bi "C2 shared.env 权限" "C2 shared.env permissions")" "$(bi "当前 $shared_perm（应 600：里面是凭据）" "currently $shared_perm (expected 600: it holds credentials)")" \
         "chmod 600 $env_shared"
     fi
   fi
 
   key="$(doctor_cfg "$py" "model.api_key_env")"
   if [ -z "$py" ]; then
-    doctor_warn "C3 模型凭据" "无框架解释器 ⇒ 取不到 api_key_env 键名（取不到）" ""
+    doctor_warn "$(bi "C3 模型凭据" "C3 model credentials")" "$(bi "无框架解释器 ⇒ 取不到 api_key_env 键名（取不到）" "no framework interpreter ⇒ cannot read the api_key_env key name (unavailable)")" ""
   elif [ -z "$key" ]; then
-    doctor_warn "C3 模型凭据" "profile 未声明 model.api_key_env" \
-      "在 $pyaml 声明 model.api_key_env，或重跑安装器建身份"
+    doctor_warn "$(bi "C3 模型凭据" "C3 model credentials")" "$(bi "profile 未声明 model.api_key_env" "the profile does not declare model.api_key_env")" \
+      "$(bi "在 $pyaml 声明 model.api_key_env，或重跑安装器建身份" "declare model.api_key_env in $pyaml, or rerun the installer to create the identity")"
   else
     local st_shared st_profile
     st_shared="$(doctor_env_state "$env_shared" "$key")"
@@ -1404,19 +1404,19 @@ load_profile_config(sys.argv[1], sys.argv[2])
     kstate="$st_shared"
     [ "$st_profile" = "filled" ] && kstate="filled"
     case "$kstate" in
-      filled) doctor_ok "C3 模型凭据" "$key 已有值（shared.env: $st_shared · profile.env: $st_profile）" ;;
-      empty)  doctor_fail "C3 模型凭据" "$key 的值为空（未填）—— 模型调用会失败" \
-                "往 $env_shared 里给 $key 填上值" ;;
-      *)      doctor_fail "C3 模型凭据" "shared.env / profile.env 里都没有键 $key" \
-                "往 $env_shared 补一行 $key=<值>" ;;
+      filled) doctor_ok "$(bi "C3 模型凭据" "C3 model credentials")" "$(bi "$key 已有值（shared.env: $st_shared · profile.env: $st_profile）" "$key has a value (shared.env: $st_shared · profile.env: $st_profile)")" ;;
+      empty)  doctor_fail "$(bi "C3 模型凭据" "C3 model credentials")" "$(bi "$key 的值为空（未填）—— 模型调用会失败" "$key is empty (never filled in) — model calls will fail")" \
+                "$(bi "往 $env_shared 里给 $key 填上值" "put a value for $key into $env_shared")" ;;
+      *)      doctor_fail "$(bi "C3 模型凭据" "C3 model credentials")" "$(bi "shared.env / profile.env 里都没有键 $key" "neither shared.env nor profile.env has the key $key")" \
+                "$(bi "往 $env_shared 补一行 $key=<值>" "add a line $key=<value> to $env_shared")" ;;
     esac
   fi
 
   key="$(doctor_cfg "$py" "deployment.feishu.app_id_env")"
   if [ -z "$py" ]; then
-    doctor_warn "C4 飞书凭据引用" "无框架解释器 ⇒ 取不到 app_id_env 键名（取不到）" ""
+    doctor_warn "$(bi "C4 飞书凭据引用" "C4 Feishu credential reference")" "$(bi "无框架解释器 ⇒ 取不到 app_id_env 键名（取不到）" "no framework interpreter ⇒ cannot read the app_id_env key name (unavailable)")" ""
   elif [ -z "$key" ]; then
-    doctor_ok "C4 飞书凭据引用" "profile 未声明 deployment.feishu.app_id_env（非飞书实例）"
+    doctor_ok "$(bi "C4 飞书凭据引用" "C4 Feishu credential reference")" "$(bi "profile 未声明 deployment.feishu.app_id_env（非飞书实例）" "the profile does not declare deployment.feishu.app_id_env (not a Feishu instance)")"
   else
     # `profile.env` 里有那一行**不等于**网关读得到：网关真正读的只有两种形态 ——
     #   ① systemd 经 EnvironmentFile=（shared.env → profile.env）注进来的**环境变量**；
@@ -1429,14 +1429,14 @@ load_profile_config(sys.argv[1], sys.argv[2])
       --env-file "$env_shared" --env-file "$env_profile" 2>/dev/null || true)"
     case "$csrc" in
       env:*)
-        doctor_ok "C4 飞书凭据引用" \
-          "来源=环境变量 ${csrc#env:}（shared.env / profile.env 经 systemd 注入）" ;;
+        doctor_ok "$(bi "C4 飞书凭据引用" "C4 Feishu credential reference")" \
+          "$(bi "来源=环境变量 ${csrc#env:}（shared.env / profile.env 经 systemd 注入）" "source=environment variable ${csrc#env:} (shared.env / profile.env injected via systemd)")" ;;
       json:*)
-        doctor_ok "C4 飞书凭据引用" "来源=凭据文件 ${csrc#json:}" ;;
+        doctor_ok "$(bi "C4 飞书凭据引用" "C4 Feishu credential reference")" "$(bi "来源=凭据文件 ${csrc#json:}" "source=credential file ${csrc#json:}")" ;;
       *)
-        doctor_fail "C4 飞书凭据引用" \
-          "网关读不到凭据：环境变量 $key 为空，且 $SHEPHERD_HOME 下无 feishu-creds-$PROFILE.json / feishu-creds.json（网关只认这两种形态）" \
-          "往 $env_profile 填 $key 与其 secret 键的值，或生成 $SHEPHERD_HOME/feishu-creds-$PROFILE.json（app_id + app_secret，chmod 600）" ;;
+        doctor_fail "$(bi "C4 飞书凭据引用" "C4 Feishu credential reference")" \
+          "$(bi "网关读不到凭据：环境变量 $key 为空，且 $SHEPHERD_HOME 下无 feishu-creds-$PROFILE.json / feishu-creds.json（网关只认这两种形态）" "the gateway cannot see credentials: env var $key is empty and $SHEPHERD_HOME holds no feishu-creds-$PROFILE.json / feishu-creds.json (only these two forms are read)")" \
+          "$(bi "往 $env_profile 填 $key 与其 secret 键的值，或生成 $SHEPHERD_HOME/feishu-creds-$PROFILE.json（app_id + app_secret，chmod 600）" "fill $key and its secret key in $env_profile, or generate $SHEPHERD_HOME/feishu-creds-$PROFILE.json (app_id + app_secret, chmod 600)")" ;;
     esac
   fi
 
@@ -1447,12 +1447,12 @@ load_profile_config(sys.argv[1], sys.argv[2])
   # 端点按**运行期同一口径**解析（清单默认值参与）—— 否则「有默认端点」会被误报成未部署。
   local fl_state="" fl_ep="" fl_rest="" fl_auth="" fl_host="" fl_port=""
   if [ -z "$py" ]; then
-    doctor_warn "C5 牧笛" "无框架解释器 ⇒ 取不到端点（取不到）—— A2A 不可用（可选组件，见 README）" ""
+    doctor_warn "$(bi "C5 牧笛" "C5 Flute (A2A)")" "$(bi "无框架解释器 ⇒ 取不到端点（取不到）—— A2A 不可用（可选组件，见 README）" "no framework interpreter ⇒ cannot read the endpoint (unavailable) — A2A unavailable (optional component, see README)")" ""
   else
     fl_state="$(doctor_flute_state "$py")"
     case "$fl_state" in
       disabled)
-        doctor_warn "C5 牧笛" "未部署（platforms 未含 flute）—— A2A 不可用（可选组件，见 README）" \
+        doctor_warn "$(bi "C5 牧笛" "C5 Flute (A2A)")" "$(bi "未部署（platforms 未含 flute）—— A2A 不可用（可选组件，见 README）" "not deployed (platforms has no flute) — A2A unavailable (optional component, see README)")" \
           "$(flute_retry_command)" ;;
       endpoint=*)
         fl_ep="${fl_state#endpoint=}"
@@ -1464,22 +1464,22 @@ load_profile_config(sys.argv[1], sys.argv[2])
           *)   case "$fl_ep" in https://*) fl_port=443 ;; *) fl_port=80 ;; esac ;;
         esac
         if [ -z "$fl_host" ]; then
-          doctor_warn "C5 牧笛" "端点取不出主机名: $fl_ep —— A2A 不可用（见 README）" \
+          doctor_warn "$(bi "C5 牧笛" "C5 Flute (A2A)")" "$(bi "端点取不出主机名: $fl_ep —— A2A 不可用（见 README）" "cannot extract a host from the endpoint: $fl_ep — A2A unavailable (see README)")" \
             "$(flute_retry_command)"
         elif command -v getent >/dev/null 2>&1 && ! doctor_dns "$fl_host"; then
-          doctor_warn "C5 牧笛" "端点主机名解析失败: $fl_host（$fl_ep）—— A2A 不可用（见 README）" \
+          doctor_warn "$(bi "C5 牧笛" "C5 Flute (A2A)")" "$(bi "端点主机名解析失败: $fl_host（$fl_ep）—— A2A 不可用（见 README）" "endpoint host does not resolve: $fl_host ($fl_ep) — A2A unavailable (see README)")" \
             "$(flute_retry_command)"
         elif ! doctor_tcp "$fl_host" "$fl_port"; then
-          doctor_warn "C5 牧笛" "端点不可达 $fl_host:$fl_port —— A2A 不可用（未启动 / 未监听，见 README）" \
-            "启动牧笛，或重新部署: $(flute_retry_command)"
+          doctor_warn "$(bi "C5 牧笛" "C5 Flute (A2A)")" "$(bi "端点不可达 $fl_host:$fl_port —— A2A 不可用（未启动 / 未监听，见 README）" "endpoint unreachable $fl_host:$fl_port — A2A unavailable (not running / not listening, see README)")" \
+            "$(bi "启动牧笛，或重新部署: $(flute_retry_command)" "start Flute, or redeploy it: $(flute_retry_command)")"
         else
-          doctor_ok "C5 牧笛" "端点可达 $fl_host:$fl_port（$fl_ep）"
+          doctor_ok "$(bi "C5 牧笛" "C5 Flute (A2A)")" "$(bi "端点可达 $fl_host:$fl_port（$fl_ep）" "endpoint reachable $fl_host:$fl_port ($fl_ep)")"
         fi ;;
       endpoint-missing)
-        doctor_warn "C5 牧笛" "取不到端点（deployment.flute.endpoint 缺失且无默认值）—— A2A 不可用（见 README）" \
+        doctor_warn "$(bi "C5 牧笛" "C5 Flute (A2A)")" "$(bi "取不到端点（deployment.flute.endpoint 缺失且无默认值）—— A2A 不可用（见 README）" "no endpoint (deployment.flute.endpoint missing and no default) — A2A unavailable (see README)")" \
           "$(flute_retry_command)" ;;
       *)
-        doctor_warn "C5 牧笛" "配置读不到 ⇒ 取不到端点（取不到）—— A2A 不可用（见 README）" "" ;;
+        doctor_warn "$(bi "C5 牧笛" "C5 Flute (A2A)")" "$(bi "配置读不到 ⇒ 取不到端点（取不到）—— A2A 不可用（见 README）" "configuration unreadable ⇒ no endpoint (unavailable) — A2A unavailable (see README)")" "" ;;
     esac
   fi
 
@@ -1503,59 +1503,59 @@ load_profile_config(sys.argv[1], sys.argv[2])
     aj_perm="$(stat -c '%a' "$aj" 2>/dev/null || printf '?')"
     if [ -z "$aj_uid" ]; then
       doctor_warn "C6 agent.json" \
-        "没有 uid（首次启动才会写入；或文件被手工改坏）" "$restart_hint"
+        "$(bi "没有 uid（首次启动才会写入；或文件被手工改坏）" "no uid (written on the first start; or the file was hand-edited)")" "$restart_hint"
     elif ! printf '%s' "$aj_uid" | grep -Eq '^[0-9A-HJKMNP-TV-Z]{16}$'; then
       doctor_warn "C6 agent.json" \
-        "uid 形状不合格（$aj_uid）—— 合法值是 16 位 Crockford Base32（不含 I / L / O / U）" \
-        "删掉后重启网关重新注册: rm -f $aj && $restart_hint"
+        "$(bi "uid 形状不合格（$aj_uid）—— 合法值是 16 位 Crockford Base32（不含 I / L / O / U）" "uid has the wrong shape ($aj_uid) — expected 16 chars of Crockford Base32 (no I / L / O / U)")" \
+        "$(bi "删掉后重启网关重新注册: rm -f $aj && $restart_hint" "delete it and restart the gateway to re-register: rm -f $aj && $restart_hint")"
     elif [ "$aj_perm" != "600" ]; then
       doctor_warn "C6 agent.json" \
-        "权限 $aj_perm（应 600：文件里有出站凭据 agent_key）" "chmod 600 $aj"
+        "$(bi "权限 $aj_perm（应 600：文件里有出站凭据 agent_key）" "permissions $aj_perm (expected 600: the file holds the outbound credential agent_key)")" "chmod 600 $aj"
     else
-      doctor_ok "C6 agent.json" "uid $aj_uid · 权限 600"
+      doctor_ok "C6 agent.json" "$(bi "uid $aj_uid · 权限 600" "uid $aj_uid · permissions 600")"
     fi
   elif [ "$ep_configured" -eq 1 ]; then
     # 有端点 = 跨机通信是部署意图 ⇒ 缺哪一项都说清（agent.json / agent-invite）
     if [ -s "$inv" ]; then
       doctor_warn "C6 agent.json" \
-        "未注册（无 agent.json）—— 跨机通信不可用；口令已就位 ⇒ 重启网关即自动注册" "$restart_hint"
+        "$(bi "未注册（无 agent.json）—— 跨机通信不可用；口令已就位 ⇒ 重启网关即自动注册" "not registered (no agent.json) — cross-host messaging unavailable; the invite token is in place ⇒ restarting the gateway registers automatically")" "$restart_hint"
     else
       doctor_warn "C6 agent.json" \
-        "未注册（无 agent.json）—— 跨机通信不可用；还缺 agent-invite（注册口令）" \
-        "printf '%s\\n' <邀请码> > $inv && chmod 600 $inv，然后 $restart_hint"
+        "$(bi "未注册（无 agent.json）—— 跨机通信不可用；还缺 agent-invite（注册口令）" "not registered (no agent.json) — cross-host messaging unavailable; agent-invite (the registration token) is also missing")" \
+        "$(bi "printf '%s\\n' <邀请码> > $inv && chmod 600 $inv，然后 $restart_hint" "printf '%s\\n' <invite-token> > $inv && chmod 600 $inv, then $restart_hint")"
     fi
   else
-    doctor_ok "C6 agent.json" "未注册（无 agent.json）—— 未启用牧笛 ⇒ 不需要跨机身份"
+    doctor_ok "C6 agent.json" "$(bi "未注册（无 agent.json）—— 未启用牧笛 ⇒ 不需要跨机身份" "not registered (no agent.json) — Flute is off ⇒ no cross-host identity is needed")"
   fi
 
   if [ -f "$inv" ]; then
     inv_perm="$(stat -c '%a' "$inv" 2>/dev/null || printf '?')"
     if [ ! -s "$inv" ]; then
-      doctor_warn "C7 注册口令" "空文件 $inv（首次注册会读不到口令）" \
-        "printf '%s\\n' <邀请码> > $inv && chmod 600 $inv"
+      doctor_warn "$(bi "C7 注册口令" "C7 registration token")" "$(bi "空文件 $inv（首次注册会读不到口令）" "$inv is empty (the first registration would read no token)")" \
+        "$(bi "printf '%s\\n' <邀请码> > $inv && chmod 600 $inv" "printf '%s\\n' <invite-token> > $inv && chmod 600 $inv")"
     elif [ "$inv_perm" != "600" ]; then
-      doctor_warn "C7 注册口令" "权限 $inv_perm（应 600：里面是邀请码）" "chmod 600 $inv"
+      doctor_warn "$(bi "C7 注册口令" "C7 registration token")" "$(bi "权限 $inv_perm（应 600：里面是邀请码）" "permissions $inv_perm (expected 600: it holds the invite token)")" "chmod 600 $inv"
     else
-      doctor_ok "C7 注册口令" "$inv（0600 · 非空 · 值不回显）"
+      doctor_ok "$(bi "C7 注册口令" "C7 registration token")" "$(bi "$inv（0600 · 非空 · 值不回显）" "$inv (0600 · non-empty · the value is never echoed)")"
     fi
   elif [ "$ep_configured" -eq 1 ] && [ ! -f "$aj" ]; then
-    doctor_warn "C7 注册口令" \
-      "缺 $inv —— 有牧笛端点却没有注册口令 ⇒ 首次启动无法注册（跨机通信不可用）" \
-      "printf '%s\\n' <邀请码> > $inv && chmod 600 $inv"
+    doctor_warn "$(bi "C7 注册口令" "C7 registration token")" \
+      "$(bi "缺 $inv —— 有牧笛端点却没有注册口令 ⇒ 首次启动无法注册（跨机通信不可用）" "missing $inv — a Flute endpoint is configured but there is no registration token ⇒ the first start cannot register (cross-host messaging unavailable)")" \
+      "$(bi "printf '%s\\n' <邀请码> > $inv && chmod 600 $inv" "printf '%s\\n' <invite-token> > $inv && chmod 600 $inv")"
   elif [ "$ep_configured" -eq 1 ]; then
-    doctor_ok "C7 注册口令" "未配置（已注册 ⇒ 不再需要；要换身份时再写）"
+    doctor_ok "$(bi "C7 注册口令" "C7 registration token")" "$(bi "未配置（已注册 ⇒ 不再需要；要换身份时再写）" "not configured (already registered ⇒ no longer needed; write it again to switch identity)")"
   else
-    doctor_ok "C7 注册口令" "未配置（未启用牧笛 ⇒ 不需要）"
+    doctor_ok "$(bi "C7 注册口令" "C7 registration token")" "$(bi "未配置（未启用牧笛 ⇒ 不需要）" "not configured (Flute is off ⇒ not needed)")"
   fi
 
   local dup_uids=""
   dup_uids="$(doctor_duplicate_uids)"
   if [ -n "$dup_uids" ]; then
-    doctor_warn "C8 uid 唯一" \
-      "同一实例里有 profile 共用同一 uid（复制目录的典型后果）: $(printf '%s' "$dup_uids" | tr '\n' ';')" \
-      "删掉复制来的 agent.json（rm -f $SHEPHERD_HOME/profiles/<被复制的>/agent.json）后重启，让各自注册"
+    doctor_warn "$(bi "C8 uid 唯一" "C8 unique uid")" \
+      "$(bi "同一实例里有 profile 共用同一 uid（复制目录的典型后果）: $(printf '%s' "$dup_uids" | tr '\n' ';')" "profiles in this instance share one uid (typical of copied directories): $(printf '%s' "$dup_uids" | tr '\n' ';')")" \
+      "$(bi "删掉复制来的 agent.json（rm -f $SHEPHERD_HOME/profiles/<被复制的>/agent.json）后重启，让各自注册" "delete the copied agent.json (rm -f $SHEPHERD_HOME/profiles/<copied>/agent.json) and restart so each registers on its own")"
   else
-    doctor_ok "C8 uid 唯一" "各 profile 的 uid 互不相同（或未注册）"
+    doctor_ok "$(bi "C8 uid 唯一" "C8 unique uid")" "$(bi "各 profile 的 uid 互不相同（或未注册）" "every profile has its own uid (or is unregistered)")"
   fi
 
   # ── C9 / C10 · 模型窗口来源 + 压缩触发点（设计 §2.3：三个数都要能查）──
@@ -1568,30 +1568,41 @@ import sys
 from shepherd.config_loader import load_profile_config
 from shepherd.context.window import compression_policy, resolve_context_window
 cfg = load_profile_config(sys.argv[1], sys.argv[2])
+lang = sys.argv[3] if len(sys.argv) > 3 else "zh"
 w = resolve_context_window(cfg, warn=lambda _m: None)
 p = compression_policy(cfg, window=w)
 print(w.source)
-print(w.describe())
-print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2f}→{p.effective_threshold:.2f} · 触发点 {p.threshold_tokens:,} tokens")
-' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null)"
+if lang == "en":
+    src = {"explicit": "explicitly declared", "catalog": "model catalog",
+           "family": "model family", "fallback": "fallback default"}.get(w.source, w.source)
+    print("%s · %s tokens" % (src, format(w.context_length, ",")))
+    print("%s · threshold %.2f→%.2f · triggers at %s tokens"
+          % ("compression on" if p.enabled else "compression off",
+             p.threshold, p.effective_threshold, format(p.threshold_tokens, ",")))
+else:
+    print(w.describe())
+    print(("压缩开" if p.enabled else "压缩关")
+          + " · 阈值 %.2f→%.2f · 触发点 %s tokens"
+          % (p.threshold, p.effective_threshold, format(p.threshold_tokens, ",")))
+' "$PROFILE" "$SHEPHERD_HOME" "$INSTALL_LANG" 2>/dev/null)"
   fi
   win_source="$(printf '%s\n' "$ctx_facts" | sed -n 1p)"
   win_desc="$(printf '%s\n' "$ctx_facts" | sed -n 2p)"
   trig_desc="$(printf '%s\n' "$ctx_facts" | sed -n 3p)"
   if [ -z "$win_desc" ]; then
-    doctor_warn "C9 模型窗口" "无框架解释器 / 配置读不到 ⇒ 取不到窗口来源（取不到）" ""
-    doctor_warn "C10 压缩触发点" "同上 ⇒ 取不到触发点（取不到）" ""
+    doctor_warn "$(bi "C9 模型窗口" "C9 model window")" "$(bi "无框架解释器 / 配置读不到 ⇒ 取不到窗口来源（取不到）" "no framework interpreter / unreadable config ⇒ window source unavailable (unavailable)")" ""
+    doctor_warn "$(bi "C10 压缩触发点" "C10 compression trigger")" "$(bi "同上 ⇒ 取不到触发点（取不到）" "same ⇒ trigger point unavailable (unavailable)")" ""
   else
     case "$win_source" in
       fallback|family)
-        doctor_warn "C9 模型窗口" "$win_desc（未核验 ⇒ 推断值）" \
-          "在 profile.yaml 显式声明 model.context_length，确认后置 model.context_length_verified: true"
+        doctor_warn "$(bi "C9 模型窗口" "C9 model window")" "$(bi "$win_desc（未核验 ⇒ 推断值）" "$win_desc (unverified ⇒ inferred value)")" \
+          "$(bi "在 profile.yaml 显式声明 model.context_length，确认后置 model.context_length_verified: true" "declare model.context_length in profile.yaml explicitly, then set model.context_length_verified: true once confirmed")"
         ;;
       *)
-        doctor_ok "C9 模型窗口" "$win_desc"
+        doctor_ok "$(bi "C9 模型窗口" "C9 model window")" "$win_desc"
         ;;
     esac
-    doctor_ok "C10 压缩触发点" "$trig_desc"
+    doctor_ok "$(bi "C10 压缩触发点" "C10 compression trigger")" "$trig_desc"
   fi
 
   # ── C11 · 明文凭据扫（D5：密钥只许写 *_env 引用）──────────────────────
@@ -1604,12 +1615,12 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
   cred_unreadable="$(printf '%s\n' "$cred_all" | awk '/^!/ { n++ } END { print n + 0 }')"
   [ "$cred_unreadable" = "0" ] && cred_unreadable=""
   if [ -n "${cred_hits// /}" ]; then
-    doctor_warn "C11 明文凭据" \
-      "profile.yaml 里有明文凭据（随备份 / git diff / cat 外泄）: ${cred_hits% }" \
-      "改成引用：配置里写 <本键>_env: <变量名>，值搬进 profiles/<id>/profile.env（chmod 600）后删明文键"
+    doctor_warn "$(bi "C11 明文凭据" "C11 plaintext credentials")" \
+      "$(bi "profile.yaml 里有明文凭据（随备份 / git diff / cat 外泄）: ${cred_hits% }" "profile.yaml holds plaintext credentials (they leak via backups / git diff / cat): ${cred_hits% }")" \
+      "$(bi "改成引用：配置里写 <本键>_env: <变量名>，值搬进 profiles/<id>/profile.env（chmod 600）后删明文键" "switch to a reference: write <key>_env: <var-name> in the config, move the value into profiles/<id>/profile.env (chmod 600), then delete the plaintext key")"
   else
-    doctor_ok "C11 明文凭据" \
-      "未发现明文凭据（profiles/*/profile.yaml${cred_unreadable:+，另 $cred_unreadable 份解析不了}）"
+    doctor_ok "$(bi "C11 明文凭据" "C11 plaintext credentials")" \
+      "$(bi "未发现明文凭据（profiles/*/profile.yaml${cred_unreadable:+，另 $cred_unreadable 份解析不了}）" "no plaintext credentials found (profiles/*/profile.yaml${cred_unreadable:+, $cred_unreadable more could not be parsed})")"
   fi
 
   # ── D 服务 ──────────────────────────────────────────────────────────
@@ -1629,18 +1640,18 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
     fi
   done
   if [ "${#gw_units[@]}" -eq 0 ]; then
-    doctor_fail "D1 单元" "未找到身份 $PROFILE 的网关单元（$UNIT_DIR 下无声明 SHEPHERD_PROFILE=$PROFILE 的 .service，或其中只有网页端单元）" \
-      "bash scripts/install.sh --profile $PROFILE --model <模型>"
+    doctor_fail "$(bi "D1 单元" "D1 unit")" "$(bi "未找到身份 $PROFILE 的网关单元（$UNIT_DIR 下无声明 SHEPHERD_PROFILE=$PROFILE 的 .service，或其中只有网页端单元）" "no gateway unit for identity $PROFILE ($UNIT_DIR holds no .service declaring SHEPHERD_PROFILE=$PROFILE, or only the web unit)")" \
+      "$(bi "bash scripts/install.sh --profile $PROFILE --model <模型>" "bash scripts/install.sh --profile $PROFILE --model <model>")"
   elif [ "${#gw_units[@]}" -gt 1 ]; then
-    doctor_fail "D1 单元" "同一身份有多个网关单元（双连风险）: $(printf '%s ' "${gw_units[@]##*/}")" \
-      "只保留一个：systemctl --user disable --now <多余的那个>"
+    doctor_fail "$(bi "D1 单元" "D1 unit")" "$(bi "同一身份有多个网关单元（双连风险）: $(printf '%s ' "${gw_units[@]##*/}")" "several gateway units for one identity (double-connect risk): $(printf '%s ' "${gw_units[@]##*/}")")" \
+      "$(bi "只保留一个：systemctl --user disable --now <多余的那个>" "keep only one: systemctl --user disable --now <the-extra-one>")"
   else
     unit="${gw_units[0]}"
     actual_name="${unit##*/}"
     if [ "${#web_units[@]}" -gt 0 ]; then
-      doctor_ok "D1 单元" "$actual_name（另有网页端单元 $(printf '%s ' "${web_units[@]##*/}")—— 跑网页通道，不计入双连判据）"
+      doctor_ok "$(bi "D1 单元" "D1 unit")" "$(bi "$actual_name（另有网页端单元 $(printf '%s ' "${web_units[@]##*/}")—— 跑网页通道，不计入双连判据）" "$actual_name (plus the web unit $(printf '%s ' "${web_units[@]##*/}")— it serves the web channel and is not part of the double-connect check)")"
     else
-      doctor_ok "D1 单元" "$actual_name"
+      doctor_ok "$(bi "D1 单元" "D1 unit")" "$actual_name"
     fi
   fi
 
@@ -1650,7 +1661,7 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
     # 不在这里重抄命名规则：线上六个单元是历史命名，把「认得」判成 FAIL 只会天天误报；
     # 反过来，管理员跑在 `shepherd-<p>.service` 下仍是真错位，必须 FAIL。
     if [ -z "$py" ]; then
-      doctor_warn "D2 单元名与角色" "无框架解释器 ⇒ 无法派生期望单元名（实际: $actual_name，取不到）" ""
+      doctor_warn "$(bi "D2 单元名与角色" "D2 unit name vs role")" "$(bi "无框架解释器 ⇒ 无法派生期望单元名（实际: $actual_name，取不到）" "no framework interpreter ⇒ cannot derive the expected unit name (actual: $actual_name, unavailable)")" ""
     else
       d2_out="$("$py" -m shepherd.deploy.service_unit name-check \
         --profile "$PROFILE" --repo "$INSTALL_DIR" --venv "$VENV" \
@@ -1658,40 +1669,51 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
         --actual "$actual_name" 2>/dev/null)"
       d2_state="$(printf '%s\n' "$d2_out" | sed -n 1p)"
       d2_detail="$(printf '%s\n' "$d2_out" | sed -n 2p)"
+      # 生成器（service_unit name-check）的「人话」只有中文 ⇒ en 模式按状态字自己成句
+      # （状态集由框架固定：ok / legacy / mismatch，见 NAME_* 常量）。
+      local d2_msg="$d2_detail"
+      if lang_is_en; then
+        case "$d2_state" in
+          ok)       d2_msg="$actual_name matches the name derived from the role" ;;
+          legacy)   d2_msg="$actual_name is the legacy -gateway name (recognised, not a generator artifact)" ;;
+          mismatch) d2_msg="$actual_name does not match the name derived from the role" ;;
+          *)        d2_msg="no verdict (state=${d2_state:-no output}; actual: $actual_name)" ;;
+        esac
+      fi
       case "$d2_state" in
         ok|legacy)
-          doctor_ok "D2 单元名与角色" "$d2_detail" ;;
+          doctor_ok "$(bi "D2 单元名与角色" "D2 unit name vs role")" "$d2_msg" ;;
         mismatch)
-          doctor_fail "D2 单元名与角色" "$d2_detail" \
-            "按角色重渲染单元名：bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>（已 enabled 的旧名需先 systemctl --user disable --now $actual_name）" ;;
+          doctor_fail "$(bi "D2 单元名与角色" "D2 unit name vs role")" "$d2_msg" \
+            "$(bi "按角色重渲染单元名：bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>（已 enabled 的旧名需先 systemctl --user disable --now $actual_name）" "re-render the unit name for the role: bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <model> (an enabled old name needs systemctl --user disable --now $actual_name first)")" ;;
         *)
-          doctor_warn "D2 单元名与角色" "取不到结论（${d2_state:-无输出}${d2_detail:+: $d2_detail}；实际: $actual_name）" "" ;;
+          doctor_warn "$(bi "D2 单元名与角色" "D2 unit name vs role")" "$(bi "取不到结论（${d2_state:-无输出}${d2_detail:+: $d2_detail}；实际: $actual_name）" "no verdict (state=${d2_state:-no output}; actual: $actual_name)")" "" ;;
       esac
     fi
 
     if [ "$UNIT_DIR" = "$HOME/.config/systemd/user" ] && command -v systemctl >/dev/null 2>&1; then
       if systemctl --user is-enabled "$actual_name" >/dev/null 2>&1; then
-        doctor_ok "D3 启用态" "enabled"
+        doctor_ok "$(bi "D3 启用态" "D3 enabled state")" "enabled"
       else
-        doctor_warn "D3 启用态" "未 enable（开机/登录不会自动拉起）" \
+        doctor_warn "$(bi "D3 启用态" "D3 enabled state")" "$(bi "未 enable（开机/登录不会自动拉起）" "not enabled (it will not start at boot / login)")" \
           "systemctl --user enable --now $actual_name"
       fi
       local act=""
       act="$(systemctl --user is-active "$actual_name" 2>/dev/null || true)"
       if [ "$act" = "active" ]; then
-        doctor_ok "D4 运行态" "active"
+        doctor_ok "$(bi "D4 运行态" "D4 running state")" "active"
       else
-        doctor_warn "D4 运行态" "未运行（is-active: ${act:-unknown}）" \
+        doctor_warn "$(bi "D4 运行态" "D4 running state")" "$(bi "未运行（is-active: ${act:-unknown}）" "not running (is-active: ${act:-unknown})")" \
           "systemctl --user start $actual_name"
       fi
     else
       if doctor_unit_enabled_fs "$actual_name"; then
-        doctor_ok "D3 启用态" "enabled（按 $UNIT_DIR 下的 .wants 链接判定）"
+        doctor_ok "$(bi "D3 启用态" "D3 enabled state")" "$(bi "enabled（按 $UNIT_DIR 下的 .wants 链接判定）" "enabled (judged from the .wants links under $UNIT_DIR)")"
       else
-        doctor_warn "D3 启用态" "未 enable（$UNIT_DIR 下无 .wants 链接）" \
+        doctor_warn "$(bi "D3 启用态" "D3 enabled state")" "$(bi "未 enable（$UNIT_DIR 下无 .wants 链接）" "not enabled (no .wants link under $UNIT_DIR)")" \
           "systemctl --user enable --now $actual_name"
       fi
-      doctor_warn "D4 运行态" "unit-dir 被重定向 ⇒ 无从判定 systemd 运行态（取不到）" ""
+      doctor_warn "$(bi "D4 运行态" "D4 running state")" "$(bi "unit-dir 被重定向 ⇒ 无从判定 systemd 运行态（取不到）" "unit-dir is redirected ⇒ cannot judge the systemd run state (unavailable)")" ""
     fi
 
     u_profile="$(doctor_unit_var "$unit" SHEPHERD_PROFILE)"
@@ -1711,18 +1733,18 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
     actual_sh="${SHEPHERD_HOME%/}"
     drift=()
     [ -n "$u_profile" ] && [ "$u_profile" != "$PROFILE" ] \
-      && drift+=("SHEPHERD_PROFILE=$u_profile（期望 $PROFILE）")
+      && drift+=("$(bi "SHEPHERD_PROFILE=$u_profile（期望 $PROFILE）" "SHEPHERD_PROFILE=$u_profile (expected $PROFILE)")")
     [ -n "$u_home" ] && [ "${u_home%/}" != "${HOME%/}" ] \
-      && drift+=("HOME=$u_home（实际 $HOME）")
+      && drift+=("$(bi "HOME=$u_home（实际 $HOME）" "HOME=$u_home (actual $HOME)")")
     [ "$eff_sh" != "$actual_sh" ] \
-      && drift+=("SHEPHERD_HOME 单元口径=$eff_sh（实际 $actual_sh）")
+      && drift+=("$(bi "SHEPHERD_HOME 单元口径=$eff_sh（实际 $actual_sh）" "SHEPHERD_HOME in the unit=$eff_sh (actual $actual_sh)")")
     if [ "${#drift[@]}" -gt 0 ]; then
-      doctor_fail "D5 单元变量" "与实际不一致（§7.4 静默陷阱）: $(printf '%s；' "${drift[@]}")" \
-        "bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>（重渲染 unit）"
+      doctor_fail "$(bi "D5 单元变量" "D5 unit variables")" "$(bi "与实际不一致（§7.4 静默陷阱）: $(printf '%s；' "${drift[@]}")" "differs from reality (the §7.4 silent trap): $(printf '%s; ' "${drift[@]}")")" \
+        "$(bi "bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <模型>（重渲染 unit）" "bash scripts/install.sh --dir $INSTALL_DIR --profile $PROFILE --model <model> (re-render the unit)")"
     elif [ -n "$u_sh" ]; then
-      doctor_ok "D5 单元变量" "SHEPHERD_PROFILE / HOME / SHEPHERD_HOME 与实际一致"
+      doctor_ok "$(bi "D5 单元变量" "D5 unit variables")" "$(bi "SHEPHERD_PROFILE / HOME / SHEPHERD_HOME 与实际一致" "SHEPHERD_PROFILE / HOME / SHEPHERD_HOME match reality")"
     else
-      doctor_ok "D5 单元变量" "SHEPHERD_PROFILE / HOME 一致（SHEPHERD_HOME 未钉，单元按 \$HOME/.shepherd 派生 = $actual_sh）"
+      doctor_ok "$(bi "D5 单元变量" "D5 unit variables")" "$(bi "SHEPHERD_PROFILE / HOME 一致（SHEPHERD_HOME 未钉，单元按 \$HOME/.shepherd 派生 = $actual_sh）" "SHEPHERD_PROFILE / HOME match (SHEPHERD_HOME is not pinned, so the unit derives \$HOME/.shepherd = $actual_sh)")"
     fi
 
     # D5b · ExecStartPost 的解释器（**只 WARN，不 FAIL**）——
@@ -1734,7 +1756,7 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
     # 判据**委托生成器**（`service_unit check-notify`，单一真源），它自己按 systemd
     # 语义合并主文件 + `<unit>.d/*.conf`（空赋值清零）—— 所以才看得见 drop-in 的覆盖。
     if [ -z "$py" ]; then
-      doctor_warn "D5b 播报解释器" "无框架解释器 ⇒ 取不到期望解释器（取不到）" ""
+      doctor_warn "$(bi "D5b 播报解释器" "D5b announcement interpreter")" "$(bi "无框架解释器 ⇒ 取不到期望解释器（取不到）" "no framework interpreter ⇒ expected interpreter unavailable (unavailable)")" ""
     else
       local d5b_state="" d5b_detail="" d5b_out=""
       d5b_out="$("$py" -m shepherd.deploy.service_unit check-notify \
@@ -1743,14 +1765,24 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
         --unit "$unit" 2>/dev/null)"
       d5b_state="$(printf '%s\n' "$d5b_out" | sed -n 1p)"
       d5b_detail="$(printf '%s\n' "$d5b_out" | sed -n 2p)"
+      # check-notify 的「人话」只有中文 ⇒ en 模式按状态字自己成句（状态集见 NOTIFY_* 常量）。
+      local d5b_msg="$d5b_detail"
+      if lang_is_en; then
+        case "$d5b_state" in
+          ok)    d5b_msg="every announcement ExecStartPost points at the venv interpreter" ;;
+          none)  d5b_msg="the unit has no announcement ExecStartPost (custom shape)" ;;
+          drift) d5b_msg="an announcement ExecStartPost does not point at the venv interpreter (the helper would miss dependencies)" ;;
+          *)     d5b_msg="no verdict (state=${d5b_state:-no output})" ;;
+        esac
+      fi
       case "$d5b_state" in
         ok|none)
-          doctor_ok "D5b 播报解释器" "$d5b_detail" ;;
+          doctor_ok "$(bi "D5b 播报解释器" "D5b announcement interpreter")" "$d5b_msg" ;;
         drift)
-          doctor_warn "D5b 播报解释器" "$d5b_detail" \
+          doctor_warn "$(bi "D5b 播报解释器" "D5b announcement interpreter")" "$d5b_msg" \
             "$fixpy -m shepherd.deploy.service_unit install --profile $PROFILE --repo $INSTALL_DIR --venv $VENV --force && systemctl --user daemon-reload && systemctl --user restart $actual_name" ;;
         *)
-          doctor_warn "D5b 播报解释器" "取不到结论（${d5b_state:-无输出}${d5b_detail:+: $d5b_detail}）" "" ;;
+          doctor_warn "$(bi "D5b 播报解释器" "D5b announcement interpreter")" "$(bi "取不到结论（${d5b_state:-无输出}${d5b_detail:+: $d5b_detail}）" "no verdict (state=${d5b_state:-no output})")" "" ;;
       esac
     fi
 
@@ -1763,7 +1795,7 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
     # 委托 Python：命名派生、身份认领（按 unit 里声明的 SHEPHERD_PROFILE）、解释器判据
     # 全在生成器一个地方，bash 不重抄（§7.6 的「委托既有真源」）。
     if [ -z "$py" ]; then
-      doctor_warn "D5c 单元产物" "无框架解释器 ⇒ 取不到逐 profile 的产物比对（取不到）" ""
+      doctor_warn "$(bi "D5c 单元产物" "D5c unit artifacts")" "$(bi "无框架解释器 ⇒ 取不到逐 profile 的产物比对（取不到）" "no framework interpreter ⇒ per-profile artifact comparison unavailable (unavailable)")" ""
     else
       local d5c_out="" d5c_drift="" d5c_first="" d5c_missing=0 d5c_undeployed=0 d5c_ok=0
       local d5c_state="" d5c_profile="" d5c_expected="" d5c_actual="" d5c_detail=""
@@ -1771,13 +1803,18 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
         --repo "$INSTALL_DIR" --venv "$VENV" --home "$HOME" \
         --shepherd-home "$SHEPHERD_HOME" --unit-dir "$UNIT_DIR" 2>/dev/null)"
       if [ -z "$d5c_out" ]; then
-        doctor_warn "D5c 单元产物" \
-          "没有可比的 profile（$SHEPHERD_HOME/profiles 下无 profile.yaml，单元目录里也无声明身份的单元）" ""
+        doctor_warn "$(bi "D5c 单元产物" "D5c unit artifacts")" \
+          "$(bi "没有可比的 profile（$SHEPHERD_HOME/profiles 下无 profile.yaml，单元目录里也无声明身份的单元）" "no profile to compare ($SHEPHERD_HOME/profiles holds no profile.yaml and no unit declares an identity)")" ""
       else
         while IFS="$(printf '\t')" read -r d5c_state d5c_profile d5c_expected d5c_actual d5c_detail; do
           case "$d5c_state" in
             drift)
-              d5c_drift="${d5c_drift}${d5c_profile}：${d5c_detail}；"
+              # audit 的「人话」字段只有中文 ⇒ en 模式改用机器字段（期望名 / 实际名）。
+              if lang_is_en; then
+                d5c_drift="${d5c_drift}${d5c_profile}: expected ${d5c_expected:-?} / actual ${d5c_actual:-?}; "
+              else
+                d5c_drift="${d5c_drift}${d5c_profile}：${d5c_detail}；"
+              fi
               [ -n "$d5c_first" ] || d5c_first="$d5c_profile" ;;
             missing) d5c_missing=$((d5c_missing + 1)) ;;
             not_deployed) d5c_undeployed=$((d5c_undeployed + 1)) ;;
@@ -1785,18 +1822,18 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
           esac
         done <<< "$d5c_out"
         if [ -n "$d5c_drift" ]; then
-          doctor_warn "D5c 单元产物" \
-            "生成器产物与线上单元不一致: $d5c_drift" \
-            "$fixpy -m shepherd.deploy.service_unit install --profile $d5c_first --repo $INSTALL_DIR --venv $VENV --dry-run（先预览；换名会把旧单元一起停用，属高风险操作，别自动做）"
+          doctor_warn "$(bi "D5c 单元产物" "D5c unit artifacts")" \
+            "$(bi "生成器产物与线上单元不一致: $d5c_drift" "generator output and live units disagree: $d5c_drift")" \
+            "$(bi "$fixpy -m shepherd.deploy.service_unit install --profile $d5c_first --repo $INSTALL_DIR --venv $VENV --dry-run（先预览；换名会把旧单元一起停用，属高风险操作，别自动做）" "$fixpy -m shepherd.deploy.service_unit install --profile $d5c_first --repo $INSTALL_DIR --venv $VENV --dry-run (preview first; renaming also disables the old unit, which is high risk — do not automate it)")"
         elif [ "$d5c_missing" -gt 0 ]; then
           # 有就绪标记 ⇒ 这个身份确实跑过，单元不见了就是真缺口（被删 / 被改成别的名字）。
-          doctor_warn "D5c 单元产物" \
-            "$d5c_missing 个 profile 有就绪标记但找不到声明自己的网关单元（曾启动过，单元被删或改名）" \
-            "systemctl --user list-unit-files 'shepherd-*' 对照 $SHEPHERD_HOME/profiles/*/gateway.ready.json"
+          doctor_warn "$(bi "D5c 单元产物" "D5c unit artifacts")" \
+            "$(bi "$d5c_missing 个 profile 有就绪标记但找不到声明自己的网关单元（曾启动过，单元被删或改名）" "$d5c_missing profile(s) have a ready marker but no gateway unit declares them (started once, unit deleted or renamed)")" \
+            "$(bi "systemctl --user list-unit-files 'shepherd-*' 对照 $SHEPHERD_HOME/profiles/*/gateway.ready.json" "compare systemctl --user list-unit-files 'shepherd-*' with $SHEPHERD_HOME/profiles/*/gateway.ready.json")"
         else
           local d5c_note=""
-          [ "$d5c_undeployed" -gt 0 ] && d5c_note="；$d5c_undeployed 个 profile 未部署（无单元、无就绪标记，如模板 profile）"
-          doctor_ok "D5c 单元产物" "$d5c_ok 个 profile 的单元名与解释器都与生成器产物一致$d5c_note"
+          [ "$d5c_undeployed" -gt 0 ] && d5c_note="$(bi "；$d5c_undeployed 个 profile 未部署（无单元、无就绪标记，如模板 profile）" "; $d5c_undeployed profile(s) are not deployed (no unit, no ready marker, e.g. a template profile)")"
+          doctor_ok "$(bi "D5c 单元产物" "D5c unit artifacts")" "$(bi "$d5c_ok 个 profile 的单元名与解释器都与生成器产物一致$d5c_note" "$d5c_ok profile(s) match the generator's unit names and interpreters$d5c_note")"
         fi
       fi
     fi
@@ -1828,26 +1865,26 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
     if [ "${#d6_off[@]}" -gt 0 ]; then
       d6_repo="${SHEPHERD_HOME%/}/shepherd-flow"
       d6_fix_unit="$fixpy -m shepherd.deploy.service_unit install --profile $PROFILE --repo $d6_repo --venv $d6_repo/.venv --shepherd-home ${SHEPHERD_HOME%/} --force && systemctl --user daemon-reload"
-      doctor_warn "D6 部署路径" \
-        "该实例仍跑在实例目录之外（开发检出？）: $(printf '%s ' "${d6_off[@]}")—— 期望落在 ${SHEPHERD_HOME%/} 之内" \
+      doctor_warn "$(bi "D6 部署路径" "D6 deploy path")" \
+        "$(bi "该实例仍跑在实例目录之外（开发检出？）: $(printf '%s ' "${d6_off[@]}")—— 期望落在 ${SHEPHERD_HOME%/} 之内" "this instance still runs outside the instance dir (a dev checkout?): $(printf '%s ' "${d6_off[@]}")— expected under ${SHEPHERD_HOME%/}")" \
         "$d6_fix_unit"
     elif [ -z "$d6_exec" ]; then
-      doctor_ok "D6 部署路径" "单元没有 ExecStart（自定义形态）⇒ 无从判部署路径（取不到）"
+      doctor_ok "$(bi "D6 部署路径" "D6 deploy path")" "$(bi "单元没有 ExecStart（自定义形态）⇒ 无从判部署路径（取不到）" "the unit has no ExecStart (custom shape) ⇒ cannot judge the deploy path (unavailable)")"
     else
-      doctor_ok "D6 部署路径" "ExecStart / WorkingDirectory 都在实例目录内（${SHEPHERD_HOME%/}）"
+      doctor_ok "$(bi "D6 部署路径" "D6 deploy path")" "$(bi "ExecStart / WorkingDirectory 都在实例目录内（${SHEPHERD_HOME%/}）" "ExecStart / WorkingDirectory both live under the instance dir (${SHEPHERD_HOME%/})")"
     fi
     if [ "${#d6_env_off[@]}" -gt 0 ]; then
       d6_self="$(installer_self)"
-      d6_fix_web="bash $d6_self extensions install web --from <壳仓目录> --force（或显式设 WEB_UI_DIR=${SHEPHERD_HOME%/}/extensions/web）"
-      d6_fix_vert="bash $d6_self extensions install game --from <垂类仓目录> --force（或显式设 SHEPHERD_VERTICAL=${SHEPHERD_HOME%/}/extensions/game）"
+      d6_fix_web="$(bi "bash $d6_self extensions install web --from <壳仓目录> --force（或显式设 WEB_UI_DIR=${SHEPHERD_HOME%/}/extensions/web）" "bash $d6_self extensions install web --from <shell-repo-dir> --force (or set WEB_UI_DIR=${SHEPHERD_HOME%/}/extensions/web explicitly)")"
+      d6_fix_vert="$(bi "bash $d6_self extensions install game --from <垂类仓目录> --force（或显式设 SHEPHERD_VERTICAL=${SHEPHERD_HOME%/}/extensions/game）" "bash $d6_self extensions install game --from <vertical-repo-dir> --force (or set SHEPHERD_VERTICAL=${SHEPHERD_HOME%/}/extensions/game explicitly)")"
       for d6_tok in "${d6_env_off[@]}"; do
         case "$d6_tok" in
-          WEB_UI_DIR=*)       doctor_warn "D6 扩展变量" "$d6_tok 指向实例目录之外（期望 ${SHEPHERD_HOME%/}/extensions/web）—— 壳仍是工作区里的那份" "$d6_fix_web" ;;
-          SHEPHERD_VERTICAL=*) doctor_warn "D6 扩展变量" "$d6_tok 指向实例目录之外（期望 ${SHEPHERD_HOME%/}/extensions/game）—— 垂类仍是工作区里的那份" "$d6_fix_vert" ;;
+          WEB_UI_DIR=*)       doctor_warn "$(bi "D6 扩展变量" "D6 extension variables")" "$(bi "$d6_tok 指向实例目录之外（期望 ${SHEPHERD_HOME%/}/extensions/web）—— 壳仍是工作区里的那份" "$d6_tok points outside the instance dir (expected ${SHEPHERD_HOME%/}/extensions/web) — the shell is still the workspace copy")" "$d6_fix_web" ;;
+          SHEPHERD_VERTICAL=*) doctor_warn "$(bi "D6 扩展变量" "D6 extension variables")" "$(bi "$d6_tok 指向实例目录之外（期望 ${SHEPHERD_HOME%/}/extensions/game）—— 垂类仍是工作区里的那份" "$d6_tok points outside the instance dir (expected ${SHEPHERD_HOME%/}/extensions/game) — the vertical is still the workspace copy")" "$d6_fix_vert" ;;
         esac
       done
     elif [ -n "$d6_web" ] || [ -n "$d6_vert" ]; then
-      doctor_ok "D6 扩展变量" "$(printf '%s ' ${d6_web:+"WEB_UI_DIR=$d6_web"} ${d6_vert:+"SHEPHERD_VERTICAL=$d6_vert"})都在实例目录内"
+      doctor_ok "$(bi "D6 扩展变量" "D6 extension variables")" "$(bi "$(printf '%s ' ${d6_web:+"WEB_UI_DIR=$d6_web"} ${d6_vert:+"SHEPHERD_VERTICAL=$d6_vert"})都在实例目录内" "$(printf '%s ' ${d6_web:+"WEB_UI_DIR=$d6_web"} ${d6_vert:+"SHEPHERD_VERTICAL=$d6_vert"})are all under the instance dir")"
     fi
   fi
 
@@ -1872,11 +1909,11 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
   [ -d "$d7_vert_dir" ] && d7_has_vert=1
   if [ ! -f "$d7_unit" ]; then
     if [ "$d7_has_web" -eq 1 ] || [ "$d7_has_vert" -eq 1 ]; then
-      doctor_warn "D7 网页端" \
-        "壳已装（${SHEPHERD_HOME%/}/extensions），网页服务未部署（浏览器端看不到）—— 缺 $d7_unit" \
-        "cp $SCRIPT_REPO/deploy/shepherd-web.service ${UNIT_DIR%/}/ && systemctl --user daemon-reload && systemctl --user enable --now shepherd-web.service（见 deploy/README.md §3）"
+      doctor_warn "$(bi "D7 网页端" "D7 web endpoint")" \
+        "$(bi "壳已装（${SHEPHERD_HOME%/}/extensions），网页服务未部署（浏览器端看不到）—— 缺 $d7_unit" "the shell is installed (${SHEPHERD_HOME%/}/extensions) but the web service is not deployed (nothing shows in the browser) — missing $d7_unit")" \
+        "$(bi "cp $SCRIPT_REPO/deploy/shepherd-web.service ${UNIT_DIR%/}/ && systemctl --user daemon-reload && systemctl --user enable --now shepherd-web.service（见 deploy/README.md §3）" "cp $SCRIPT_REPO/deploy/shepherd-web.service ${UNIT_DIR%/}/ && systemctl --user daemon-reload && systemctl --user enable --now shepherd-web.service (see deploy/README.md §3)")"
     else
-      doctor_ok "D7 网页端" "未部署（可选组件：没有 extensions/web，也没有 $d7_unit）"
+      doctor_ok "$(bi "D7 网页端" "D7 web endpoint")" "$(bi "未部署（可选组件：没有 extensions/web，也没有 $d7_unit）" "not deployed (optional component: no extensions/web and no $d7_unit)")"
     fi
   else
     # 启用态：unit-dir 被重定向时 systemctl 看不见该单元（同 D3 的理由），改看 .wants 链接。
@@ -1890,36 +1927,36 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
     d7_webui="$(doctor_unit_var "$d7_unit" WEB_UI_DIR)"
     d7_vert="$(doctor_unit_var "$d7_unit" SHEPHERD_VERTICAL)"
     if [ "$d7_enabled" -ne 1 ]; then
-      doctor_warn "D7 网页端" \
-        "网页服务未启用（$d7_unit 不在 enabled 状态 ⇒ 开机 / 登录不会拉起）" \
+      doctor_warn "$(bi "D7 网页端" "D7 web endpoint")" \
+        "$(bi "网页服务未启用（$d7_unit 不在 enabled 状态 ⇒ 开机 / 登录不会拉起）" "web service not enabled ($d7_unit is not enabled ⇒ it will not start at boot / login)")" \
         "systemctl --user enable --now shepherd-web.service"
     else
-      doctor_ok "D7 网页端" "shepherd-web.service 已启用"
+      doctor_ok "$(bi "D7 网页端" "D7 web endpoint")" "$(bi "shepherd-web.service 已启用" "shepherd-web.service is enabled")"
     fi
     if [ "$d7_has_web" -eq 1 ] && [ -z "$d7_webui" ]; then
-      doctor_warn "D7 网页壳" \
-        "网页服务没指向已装的壳（unit 未设 WEB_UI_DIR ⇒ 静默回落到包内自带的壳）" \
-        "在 $d7_unit 里加一行 Environment=WEB_UI_DIR=$d7_web_dir，然后 $d7_reload"
+      doctor_warn "$(bi "D7 网页壳" "D7 web shell")" \
+        "$(bi "网页服务没指向已装的壳（unit 未设 WEB_UI_DIR ⇒ 静默回落到包内自带的壳）" "the web service does not point at the installed shell (no WEB_UI_DIR in the unit ⇒ silently falls back to the bundled shell)")" \
+        "$(bi "在 $d7_unit 里加一行 Environment=WEB_UI_DIR=$d7_web_dir，然后 $d7_reload" "add a line Environment=WEB_UI_DIR=$d7_web_dir to $d7_unit, then $d7_reload")"
     elif [ -n "$d7_webui" ] && [ ! -d "$d7_webui" ]; then
-      doctor_warn "D7 网页壳" \
-        "网页服务指向不存在的目录（$d7_webui ⇒ 静默回落到包内自带的壳）" \
-        "把 unit 的 WEB_UI_DIR 改成 $d7_web_dir（或删掉该行用包内自带的壳），然后 $d7_reload"
+      doctor_warn "$(bi "D7 网页壳" "D7 web shell")" \
+        "$(bi "网页服务指向不存在的目录（$d7_webui ⇒ 静默回落到包内自带的壳）" "the web service points at a directory that does not exist ($d7_webui ⇒ silently falls back to the bundled shell)")" \
+        "$(bi "把 unit 的 WEB_UI_DIR 改成 $d7_web_dir（或删掉该行用包内自带的壳），然后 $d7_reload" "set WEB_UI_DIR in the unit to $d7_web_dir (or drop the line to use the bundled shell), then $d7_reload")"
     elif [ -n "$d7_webui" ]; then
-      doctor_ok "D7 网页壳" "WEB_UI_DIR=$d7_webui"
+      doctor_ok "$(bi "D7 网页壳" "D7 web shell")" "WEB_UI_DIR=$d7_webui"
     else
-      doctor_ok "D7 网页壳" "未装壳（用包内自带的壳，unit 未设 WEB_UI_DIR）"
+      doctor_ok "$(bi "D7 网页壳" "D7 web shell")" "$(bi "未装壳（用包内自带的壳，unit 未设 WEB_UI_DIR）" "no shell installed (using the bundled shell; the unit sets no WEB_UI_DIR)")"
     fi
     if [ "$d7_has_vert" -eq 1 ]; then
       if [ -z "$d7_vert" ]; then
-        doctor_warn "D7 网页垂类" \
-          "垂类已装（$d7_vert_dir），网页服务未挂载（unit 没有 SHEPHERD_VERTICAL）" \
-          "在 $d7_unit 里加一行 Environment=SHEPHERD_VERTICAL=$d7_vert_dir，然后 $d7_reload"
+        doctor_warn "$(bi "D7 网页垂类" "D7 web vertical")" \
+          "$(bi "垂类已装（$d7_vert_dir），网页服务未挂载（unit 没有 SHEPHERD_VERTICAL）" "the vertical is installed ($d7_vert_dir) but the web service does not mount it (no SHEPHERD_VERTICAL in the unit)")" \
+          "$(bi "在 $d7_unit 里加一行 Environment=SHEPHERD_VERTICAL=$d7_vert_dir，然后 $d7_reload" "add a line Environment=SHEPHERD_VERTICAL=$d7_vert_dir to $d7_unit, then $d7_reload")"
       elif [ ! -d "$d7_vert" ]; then
-        doctor_warn "D7 网页垂类" \
-          "网页服务的 SHEPHERD_VERTICAL 指向不存在的目录（$d7_vert）" \
-          "把它改成 $d7_vert_dir，然后 $d7_reload"
+        doctor_warn "$(bi "D7 网页垂类" "D7 web vertical")" \
+          "$(bi "网页服务的 SHEPHERD_VERTICAL 指向不存在的目录（$d7_vert）" "SHEPHERD_VERTICAL in the web service points at a directory that does not exist ($d7_vert)")" \
+          "$(bi "把它改成 $d7_vert_dir，然后 $d7_reload" "change it to $d7_vert_dir, then $d7_reload")"
       else
-        doctor_ok "D7 网页垂类" "SHEPHERD_VERTICAL=$d7_vert"
+        doctor_ok "$(bi "D7 网页垂类" "D7 web vertical")" "SHEPHERD_VERTICAL=$d7_vert"
       fi
     fi
   fi
@@ -1953,9 +1990,9 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
 
       if [ -z "$d8_root" ]; then
         [ "$d8_own" -eq 1 ] || continue       # 不是本实例的服务 ⇒ 不归它管
-        doctor_warn "D8 部署与仓库" \
-          "$d8_short: 部署目录无版本信息（${d8_script%/*} 及上层都不是 git 检出）—— 无法确认跑的是哪份代码" \
-          "把该服务改成从 git 检出启动（bash scripts/install.sh --dir <检出> --profile $PROFILE --model <模型> 重渲染 unit）"
+        doctor_warn "$(bi "D8 部署与仓库" "D8 deploy vs repo")" \
+          "$(bi "$d8_short: 部署目录无版本信息（${d8_script%/*} 及上层都不是 git 检出）—— 无法确认跑的是哪份代码" "$d8_short: the deploy dir carries no version info (neither ${d8_script%/*} nor its parents is a git checkout) — cannot tell which code is running")" \
+          "$(bi "把该服务改成从 git 检出启动（bash scripts/install.sh --dir <检出> --profile $PROFILE --model <模型> 重渲染 unit）" "start that service from a git checkout (bash scripts/install.sh --dir <checkout> --profile $PROFILE --model <model> re-renders the unit)")"
         continue
       fi
       # 同一部署目录只报一次（listener / web / 多身份网关常常指向同一份拷贝）
@@ -1969,25 +2006,25 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
       d8_ref="$(doctor_source_repo "$d8_root")"
       if [ -z "$d8_ref" ]; then
         if [ "${d8_root%/}" = "${INSTALL_DIR%/}" ]; then
-          doctor_ok "D8 部署与仓库" "$d8_short: 部署目录就是本检出（${d8_dhead:-HEAD 取不到}）"
+          doctor_ok "$(bi "D8 部署与仓库" "D8 deploy vs repo")" "$(bi "$d8_short: 部署目录就是本检出（${d8_dhead:-HEAD 取不到}）" "$d8_short: the deploy dir is this checkout (${d8_dhead:-HEAD unavailable})")"
         elif [ "$d8_own" -eq 1 ]; then
-          doctor_ok "D8 部署与仓库" \
-            "$d8_short: 部署目录 $d8_root（${d8_dhead:-HEAD 取不到}），未找到同名仓库副本 ⇒ 无从比对"
+          doctor_ok "$(bi "D8 部署与仓库" "D8 deploy vs repo")" \
+            "$(bi "$d8_short: 部署目录 $d8_root（${d8_dhead:-HEAD 取不到}），未找到同名仓库副本 ⇒ 无从比对" "$d8_short: deploy dir $d8_root (${d8_dhead:-HEAD unavailable}), no same-named repo copy found ⇒ nothing to compare")"
         fi
         continue
       fi
       d8_rhead="$(git -C "$d8_ref" rev-parse --short HEAD 2>/dev/null || true)"
       if [ -z "$d8_dhead" ] || [ -z "$d8_rhead" ]; then
-        doctor_warn "D8 部署与仓库" \
-          "$d8_short: 读不到 HEAD（部署 $d8_root / 仓库 $d8_ref，取不到）" \
+        doctor_warn "$(bi "D8 部署与仓库" "D8 deploy vs repo")" \
+          "$(bi "$d8_short: 读不到 HEAD（部署 $d8_root / 仓库 $d8_ref，取不到）" "$d8_short: cannot read HEAD (deploy $d8_root / repo $d8_ref, unavailable)")" \
           "git -C $d8_root rev-parse --short HEAD; git -C $d8_ref rev-parse --short HEAD"
         continue
       fi
       d8_copy=""
       [ "${d8_root%/}" = "${d8_ref%/}" ] \
-        || d8_copy="；两者是独立副本（$d8_root ≠ $d8_ref），更新后需同步"
+        || d8_copy="$(bi "；两者是独立副本（$d8_root ≠ $d8_ref），更新后需同步" "; the two are separate copies ($d8_root ≠ $d8_ref) — updates must be synced")"
       if [ "$d8_dhead" = "$d8_rhead" ]; then
-        doctor_ok "D8 部署与仓库" "$d8_short: 部署与仓库同版本（$d8_dhead）$d8_copy"
+        doctor_ok "$(bi "D8 部署与仓库" "D8 deploy vs repo")" "$(bi "$d8_short: 部署与仓库同版本（$d8_dhead）$d8_copy" "$d8_short: deploy and repo are the same version ($d8_dhead)$d8_copy")"
         continue
       fi
       # 差几个提交？在**源仓库**里数（部署拷贝是旧 clone，常常还没有新提交的对象）：
@@ -1998,51 +2035,51 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
         d8_ahead="$(git -C "$d8_ref" rev-list --count "$d8_rfull..$d8_dfull" 2>/dev/null || true)"
       fi
       if [ -n "$d8_behind" ] && [ "$d8_behind" -gt 0 ] 2>/dev/null; then
-        d8_rel="落后 $d8_behind 个提交"
+        d8_rel="$(bi "落后 $d8_behind 个提交" "$d8_behind commit(s) behind")"
       elif [ -n "$d8_ahead" ] && [ "$d8_ahead" -gt 0 ] 2>/dev/null; then
-        d8_rel="领先 $d8_ahead 个提交"
+        d8_rel="$(bi "领先 $d8_ahead 个提交" "$d8_ahead commit(s) ahead")"
       else
-        d8_rel="提交不同（数不出差距：两边历史无关 / 对方仓库没有这个提交）"
+        d8_rel="$(bi "提交不同（数不出差距：两边历史无关 / 对方仓库没有这个提交）" "different commits (gap not countable: unrelated histories / the other repo lacks this commit)")"
       fi
       d8_fix="git -C $d8_root fetch $d8_ref main && git -C $d8_root merge --ff-only FETCH_HEAD"
-      doctor_warn "D8 部署与仓库" \
-        "$d8_short: 部署拷贝$d8_rel（部署 $d8_dhead ≠ 仓库 $d8_rhead）—— 重启不会生效$d8_copy" \
+      doctor_warn "$(bi "D8 部署与仓库" "D8 deploy vs repo")" \
+        "$(bi "$d8_short: 部署拷贝$d8_rel（部署 $d8_dhead ≠ 仓库 $d8_rhead）—— 重启不会生效$d8_copy" "$d8_short: the deploy copy is $d8_rel (deploy $d8_dhead ≠ repo $d8_rhead) — a restart will not pick it up$d8_copy")" \
         "$d8_fix"
     done
   fi
   if [ "${#d8_roots[@]}" -eq 0 ]; then
     # 没有可判的对象也要出结论（doctor 的契约：降级也要给一行，不许静默）
-    doctor_ok "D8 部署与仓库" \
-      "没有可比的部署单元（无 git，或没有单元以「python <脚本>」形态启动）⇒ 无从比对（取不到）"
+    doctor_ok "$(bi "D8 部署与仓库" "D8 deploy vs repo")" \
+      "$(bi "没有可比的部署单元（无 git，或没有单元以「python <脚本>」形态启动）⇒ 无从比对（取不到）" "no deploy unit to compare (no git, or no unit starts as python <script>) ⇒ nothing to compare (unavailable)")"
   fi
 
   # ── E 日志特征（最有用的档）──────────────────────────────────────────
   if [ -z "$unit" ] || ! command -v journalctl >/dev/null 2>&1; then
-    doctor_warn "E 日志特征" "无单元或本机无 journalctl ⇒ 读不到日志（取不到）" ""
+    doctor_warn "$(bi "E 日志特征" "E log signatures")" "$(bi "无单元或本机无 journalctl ⇒ 读不到日志（取不到）" "no unit or no journalctl on this host ⇒ cannot read logs (unavailable)")" ""
   else
     log_recent="$(journalctl --user -u "$actual_name" -n 50 --no-pager -o short-iso 2>/dev/null || true)"
     if [ -z "$log_recent" ]; then
-      doctor_warn "E1 日志特征" "读不到该单元的 journal（取不到，如实报）" \
+      doctor_warn "$(bi "E1 日志特征" "E1 log signatures")" "$(bi "读不到该单元的 journal（取不到，如实报）" "cannot read that unit's journal (unavailable; reported as is)")" \
         "journalctl --user -u $actual_name -n 50 --no-pager"
     elif printf '%s' "$log_recent" | grep -qF "Traceback"; then
-      doctor_fail "E1 日志特征" "最近 50 行有 Traceback（Python 异常）" \
+      doctor_fail "$(bi "E1 日志特征" "E1 log signatures")" "$(bi "最近 50 行有 Traceback（Python 异常）" "Traceback in the last 50 lines (a Python exception)")" \
         "journalctl --user -u $actual_name -n 200 --no-pager"
     elif printf '%s' "$log_recent" | grep -E "40[13]" 2>/dev/null \
          | grep -qiE "(error|fail|unauthorized|forbidden|denied|鉴权|拒绝)"; then
-      doctor_fail "E1 日志特征" "最近 50 行有 401/403 鉴权失败（App ID/Secret 不匹配或权限不足）" \
-        "核对 profile.env 的飞书凭据与飞书后台该应用的权限"
+      doctor_fail "$(bi "E1 日志特征" "E1 log signatures")" "$(bi "最近 50 行有 401/403 鉴权失败（App ID/Secret 不匹配或权限不足）" "401/403 auth failures in the last 50 lines (App ID/Secret mismatch or missing permissions)")" \
+        "$(bi "核对 profile.env 的飞书凭据与飞书后台该应用的权限" "check the Feishu credentials in profile.env and that app's permissions in the Feishu console")"
     elif printf '%s' "$log_recent" | grep -qE "(already in use|双连|冲突|conflict)"; then
-      doctor_warn "E1 日志特征" "最近 50 行有占用/冲突类字样（可能同一 App 被两个单元连）" \
-        "确认同一飞书 App 只有一个单元在连"
+      doctor_warn "$(bi "E1 日志特征" "E1 log signatures")" "$(bi "最近 50 行有占用/冲突类字样（可能同一 App 被两个单元连）" "in-use / conflict wording in the last 50 lines (one Feishu app may be connected by two units)")" \
+        "$(bi "确认同一飞书 App 只有一个单元在连" "make sure only one unit connects the same Feishu app")"
     else
-      doctor_ok "E1 日志特征" "最近 50 行无异常特征"
+      doctor_ok "$(bi "E1 日志特征" "E1 log signatures")" "$(bi "最近 50 行无异常特征" "no error signatures in the last 50 lines")"
     fi
     ws_ts="$(journalctl --user -u "$actual_name" -n 20000 --no-pager -o short-iso 2>/dev/null \
       | grep -F "connected to " | grep -vF "disconnected" | tail -n 1 | awk '{print $1}')"
     if [ -n "$ws_ts" ]; then
-      doctor_ok "E2 飞书长连接" "最近一次成功连接: $ws_ts"
+      doctor_ok "$(bi "E2 飞书长连接" "E2 Feishu long connection")" "$(bi "最近一次成功连接: $ws_ts" "last successful connection: $ws_ts")"
     else
-      doctor_warn "E2 飞书长连接" "journal 里没有成功连接记录（取不到：可能从未连上，或日志已轮转）" \
+      doctor_warn "$(bi "E2 飞书长连接" "E2 Feishu long connection")" "$(bi "journal 里没有成功连接记录（取不到：可能从未连上，或日志已轮转）" "the journal holds no successful-connection record (unavailable: it may never have connected, or the logs rotated)")" \
         "journalctl --user -u $actual_name --no-pager | grep -F 'connected to'"
     fi
   fi
@@ -2056,29 +2093,29 @@ print(("压缩开" if p.enabled else "压缩关") + f" · 阈值 {p.threshold:.2
   ddir="${SHEPHERD_HOME%/}/data"
   ddir_perm="$(stat -c '%a' "$ddir" 2>/dev/null || printf '?')"
   if [ ! -d "$ddir" ]; then
-    doctor_warn "F0 数据目录" \
-      "$ddir 不存在 —— 网关首次启动要在这里建库（data/flow.db），启动会失败" \
+    doctor_warn "$(bi "F0 数据目录" "F0 data directory")" \
+      "$(bi "$ddir 不存在 —— 网关首次启动要在这里建库（data/flow.db），启动会失败" "$ddir does not exist — the gateway builds its DB there (data/flow.db) on first start, so the start will fail")" \
       "mkdir -p $ddir && chmod 700 $ddir"
   elif [ ! -w "$ddir" ]; then
-    doctor_warn "F0 数据目录" \
-      "$ddir 不可写（属主 $(stat -c '%U' "$ddir" 2>/dev/null || printf '?')，权限 $ddir_perm）—— 建库会失败" \
+    doctor_warn "$(bi "F0 数据目录" "F0 data directory")" \
+      "$(bi "$ddir 不可写（属主 $(stat -c '%U' "$ddir" 2>/dev/null || printf '?')，权限 $ddir_perm）—— 建库会失败" "$ddir is not writable (owner $(stat -c '%U' "$ddir" 2>/dev/null || printf '?'), permissions $ddir_perm) — building the DB will fail")" \
       "chown -R $(id -un) $ddir && chmod 700 $ddir"
   else
-    doctor_ok "F0 数据目录" "$ddir（可写，权限 $ddir_perm）"
+    doctor_ok "$(bi "F0 数据目录" "F0 data directory")" "$(bi "$ddir（可写，权限 $ddir_perm）" "$ddir (writable, permissions $ddir_perm)")"
   fi
   while IFS= read -r f; do [ -n "$f" ] && dbs+=("$f"); done \
     < <(ls -1 "$SHEPHERD_HOME"/data/*.db 2>/dev/null || true)
   if [ "${#dbs[@]}" -eq 0 ]; then
-    doctor_warn "F1 数据库" "$SHEPHERD_HOME/data 下还没有 *.db（未启动过 / 未产生数据）" ""
+    doctor_warn "$(bi "F1 数据库" "F1 databases")" "$(bi "$SHEPHERD_HOME/data 下还没有 *.db（未启动过 / 未产生数据）" "no *.db under $SHEPHERD_HOME/data yet (never started / no data yet)")" ""
   else
-    doctor_ok "F1 数据库" "${#dbs[@]} 个: $(printf '%s ' "${dbs[@]##*/}")"
+    doctor_ok "$(bi "F1 数据库" "F1 databases")" "$(bi "${#dbs[@]} 个: $(printf '%s ' "${dbs[@]##*/}")" "${#dbs[@]} total: $(printf '%s ' "${dbs[@]##*/}")")"
     mig_count="$(ls -1 "$mig_dir"/*.sql 2>/dev/null | wc -l | tr -d ' ')"
     sqltool="$py"
     [ -n "$sqltool" ] || sqltool="$(command -v python3 || true)"
     if [ "$mig_count" -eq 0 ]; then
-      doctor_warn "F2 迁移一致" "找不到迁移目录（$mig_dir）⇒ 无基准（取不到）" ""
+      doctor_warn "$(bi "F2 迁移一致" "F2 migrations consistent")" "$(bi "找不到迁移目录（$mig_dir）⇒ 无基准（取不到）" "migrations dir not found ($mig_dir) ⇒ no baseline (unavailable)")" ""
     elif [ -z "$sqltool" ]; then
-      doctor_warn "F2 迁移一致" "无 python 解释器 ⇒ 读不到 schema_version（取不到）" ""
+      doctor_warn "$(bi "F2 迁移一致" "F2 migrations consistent")" "$(bi "无 python 解释器 ⇒ 读不到 schema_version（取不到）" "no python interpreter ⇒ cannot read schema_version (unavailable)")" ""
     else
       # 只有**由迁移系统管理**的库（有 schema_version 表）才比对 —— 其余库
       # （runtime.db / flow.db / audit.db）自带 schema，不归 MigrationRunner 管。
@@ -2146,33 +2183,33 @@ except Exception:
 ' "$db" "$mig_dir" 2>/dev/null || true)"
         case "$val" in
           unmanaged)
-            doctor_ok "F2 迁移一致" "${db##*/}: 非迁移系统管理（自带 schema）" ;;
+            doctor_ok "$(bi "F2 迁移一致" "F2 migrations consistent")" "$(bi "${db##*/}: 非迁移系统管理（自带 schema）" "${db##*/}: not managed by migrations (own schema)")" ;;
           applied=*)
             f_applied="${val#applied=}"; f_applied="${f_applied%% *}"
             f_total="${val#*total=}"; f_total="${f_total%% *}"
             f_scope="${val#*inscope=}"; f_scope="${f_scope%% *}"
             f_gaps="${val#*gaps=}"
             if [ "$f_gaps" != "0" ]; then
-              doctor_fail "F2 迁移一致" \
-                "${db##*/}: 迁移台账不连续（applied $f_applied/$f_total，缺号 $f_gaps 个）—— 台账被改坏或库来路不明" \
+              doctor_fail "$(bi "F2 迁移一致" "F2 migrations consistent")" \
+                "$(bi "${db##*/}: 迁移台账不连续（applied $f_applied/$f_total，缺号 $f_gaps 个）—— 台账被改坏或库来路不明" "${db##*/}: migration ledger has gaps (applied $f_applied/$f_total, $f_gaps missing) — the ledger was corrupted or the DB is of unknown origin")" \
                 "$fixpy -c 'import sqlite3;print(sqlite3.connect(\"file:$db?mode=ro\",uri=True).execute(\"select * from schema_version\").fetchall())'"
             elif [ "$f_applied" -gt "$f_total" ]; then
-              doctor_fail "F2 迁移一致" \
-                "${db##*/}: schema_version 超前（$f_applied > 文件数 $f_total）—— 库来自更新的检出" \
-                "git -C $INSTALL_DIR pull --ff-only（或把库与该版本对齐）"
+              doctor_fail "$(bi "F2 迁移一致" "F2 migrations consistent")" \
+                "$(bi "${db##*/}: schema_version 超前（$f_applied > 文件数 $f_total）—— 库来自更新的检出" "${db##*/}: schema_version runs ahead ($f_applied > $f_total files) — the DB comes from a newer checkout")" \
+                "$(bi "git -C $INSTALL_DIR pull --ff-only（或把库与该版本对齐）" "git -C $INSTALL_DIR pull --ff-only (or align the DB with this version)")"
             elif [ "$f_applied" -eq "$f_total" ]; then
-              doctor_ok "F2 迁移一致" "${db##*/}: schema_version $f_applied/$f_total"
+              doctor_ok "$(bi "F2 迁移一致" "F2 migrations consistent")" "${db##*/}: schema_version $f_applied/$f_total"
             elif [ "$f_scope" -gt 0 ]; then
-              doctor_fail "F2 迁移一致" \
-                "${db##*/}: 迁移滞后（已应用 $f_applied/$f_total），且后续迁移要改**本库已有**的表 ⇒ 库里缺列/表" \
+              doctor_fail "$(bi "F2 迁移一致" "F2 migrations consistent")" \
+                "$(bi "${db##*/}: 迁移滞后（已应用 $f_applied/$f_total），且后续迁移要改**本库已有**的表 ⇒ 库里缺列/表" "${db##*/}: migrations lag (applied $f_applied/$f_total) and later ones alter tables that already exist here ⇒ columns/tables are missing")" \
                 "$fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'"
             else
-              doctor_warn "F2 迁移一致" \
-                "${db##*/}: 迁移基线停在 $f_applied/$f_total（其后 $((f_total - f_applied)) 个迁移的载体表不在本库 —— 生产由各模块 ensure_schema 自愈，见 migrations/020 头注释）" \
-                "若确要补齐本库（一般不必，先确认对象归属）: $fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'"
+              doctor_warn "$(bi "F2 迁移一致" "F2 migrations consistent")" \
+                "$(bi "${db##*/}: 迁移基线停在 $f_applied/$f_total（其后 $((f_total - f_applied)) 个迁移的载体表不在本库 —— 生产由各模块 ensure_schema 自愈，见 migrations/020 头注释）" "${db##*/}: the migration baseline stops at $f_applied/$f_total (the carrier tables of the next $((f_total - f_applied)) migrations are not in this DB — production self-heals through each module's ensure_schema, see the migrations/020 header)")" \
+                "$(bi "若确要补齐本库（一般不必，先确认对象归属）: $fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'" "to bring this DB up to date anyway (usually unnecessary; confirm ownership first): $fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner("$db").run_all()'")"
             fi ;;
           *)
-            doctor_warn "F2 迁移一致" "${db##*/}: 读不出 schema_version（取不到）" "" ;;
+            doctor_warn "$(bi "F2 迁移一致" "F2 migrations consistent")" "$(bi "${db##*/}: 读不出 schema_version（取不到）" "${db##*/}: schema_version unreadable (unavailable)")" "" ;;
         esac
       done
     fi
@@ -2190,8 +2227,8 @@ except Exception:
       case "${db##*/}" in
         flow.db)
           if [ -z "$py" ]; then
-            doctor_warn "F3 运行时 schema" \
-              "${db##*/}: 无框架解释器 ⇒ 盘不出本版本必需表（取不到）" ""
+            doctor_warn "$(bi "F3 运行时 schema" "F3 runtime schema")" \
+              "$(bi "${db##*/}: 无框架解释器 ⇒ 盘不出本版本必需表（取不到）" "${db##*/}: no framework interpreter ⇒ cannot inventory this version's required tables (unavailable)")" ""
           else
             f3="$("$py" -c '
 import sys
@@ -2210,17 +2247,17 @@ print("ok" if not missing else "missing=" + ",".join(missing))
 ' "$db" 2>/dev/null || true)"
             case "$f3" in
               ok)
-                doctor_ok "F3 运行时 schema" \
-                  "${db##*/}: 本版本必需表/列齐全（ensure_schema 已落地）" ;;
+                doctor_ok "$(bi "F3 运行时 schema" "F3 runtime schema")" \
+                  "$(bi "${db##*/}: 本版本必需表/列齐全（ensure_schema 已落地）" "${db##*/}: every table/column this version needs is present (ensure_schema applied)")" ;;
               missing=*)
                 f3_list="${f3#missing=}"
                 f3_n="$(printf '%s' "$f3_list" | tr ',' '\n' | grep -c . || true)"
-                doctor_fail "F3 运行时 schema" \
-                  "${db##*/}: 缺本版本必需对象 $f3_n 项（$f3_list）—— api/ 起不来、flow/commands.py 一调就 no such table" \
+                doctor_fail "$(bi "F3 运行时 schema" "F3 runtime schema")" \
+                  "$(bi "${db##*/}: 缺本版本必需对象 $f3_n 项（$f3_list）—— api/ 起不来、flow/commands.py 一调就 no such table" "${db##*/}: $f3_n required object(s) missing ($f3_list) — api/ will not start and flow/commands.py hits no such table")" \
                   "SHEPHERD_FLOW_DB_PATH=$db $fixpy -c 'from shepherd.flow.db import ensure_schema; ensure_schema()'" ;;
               *)
-                doctor_warn "F3 运行时 schema" \
-                  "${db##*/}: 盘不出本版本必需表（取不到）" "" ;;
+                doctor_warn "$(bi "F3 运行时 schema" "F3 runtime schema")" \
+                  "$(bi "${db##*/}: 盘不出本版本必需表（取不到）" "${db##*/}: cannot inventory this version's required tables (unavailable)")" "" ;;
             esac
           fi ;;
       esac
@@ -2234,8 +2271,8 @@ print("ok" if not missing else "missing=" + ",".join(missing))
     # 判据的唯一真源是 ``shepherd.flow.schema_inventory``（含 flow.db 的必需表/列，
     # 那份从 ``flow/db.py`` 派生），bash 侧不另抄清单。
     if [ -z "$py" ]; then
-      doctor_warn "F3b 跨载体 schema" \
-        "无框架解释器 ⇒ 盘不出跨载体旧列/关键列（取不到）" ""
+      doctor_warn "$(bi "F3b 跨载体 schema" "F3b cross-carrier schema")" \
+        "$(bi "无框架解释器 ⇒ 盘不出跨载体旧列/关键列（取不到）" "no framework interpreter ⇒ cannot inventory cross-carrier legacy/key columns (unavailable)")" ""
     else
       f3b="$("$py" -c '
 import sys
@@ -2251,18 +2288,28 @@ print(carrier_schema_summary(report))
 ' "$ddir" 2>/dev/null || true)"
       f3b_state="$(printf '%s\n' "$f3b" | sed -n '1p')"
       f3b_detail="$(printf '%s\n' "$f3b" | sed -n '2p')"
+      # carrier_schema_summary 的文案只有中文 ⇒ en 模式按状态字自己成句（ok / warn / fail）。
+      local f3b_msg="$f3b_detail"
+      if lang_is_en; then
+        case "$f3b_state" in
+          ok)   f3b_msg="no legacy columns left; cross-carrier key columns are complete" ;;
+          warn) f3b_msg="legacy columns or missing key columns found" ;;
+          fail) f3b_msg="stale carrier schema" ;;
+          *)    f3b_msg="no verdict (state=${f3b_state:-no output})" ;;
+        esac
+      fi
       case "$f3b_state" in
         ok)
-          doctor_ok "F3b 跨载体 schema" "$f3b_detail" ;;
+          doctor_ok "$(bi "F3b 跨载体 schema" "F3b cross-carrier schema")" "$f3b_msg" ;;
         warn)
-          doctor_warn "F3b 跨载体 schema" "$f3b_detail" "" ;;
+          doctor_warn "$(bi "F3b 跨载体 schema" "F3b cross-carrier schema")" "$f3b_msg" "" ;;
         fail)
-          doctor_fail "F3b 跨载体 schema" \
-            "$f3b_detail —— 写侧一调就 no such column（审计/定时/会话绑定）" \
-            "逐库补列：SHEPHERD_FLOW_DB_PATH=<该库> $fixpy -c 'from shepherd.flow.db import ensure_schema; ensure_schema()'；audit/runtime 的补列由各模块 ensure_schema 自愈（重启网关一次）" ;;
+          doctor_fail "$(bi "F3b 跨载体 schema" "F3b cross-carrier schema")" \
+            "$(bi "$f3b_detail —— 写侧一调就 no such column（审计/定时/会话绑定）" "$f3b_msg — writes fail with no such column (audit / cron / session binding)")" \
+            "$(bi "逐库补列：SHEPHERD_FLOW_DB_PATH=<该库> $fixpy -c 'from shepherd.flow.db import ensure_schema; ensure_schema()'；audit/runtime 的补列由各模块 ensure_schema 自愈（重启网关一次）" "backfill per DB: SHEPHERD_FLOW_DB_PATH=<that-db> $fixpy -c 'from shepherd.flow.db import ensure_schema; ensure_schema()'; audit/runtime columns self-heal through each module's ensure_schema (restart the gateway once)")" ;;
         *)
-          doctor_warn "F3b 跨载体 schema" \
-            "盘不出跨载体旧列/关键列（取不到）" "" ;;
+          doctor_warn "$(bi "F3b 跨载体 schema" "F3b cross-carrier schema")" \
+            "$(bi "盘不出跨载体旧列/关键列（取不到）" "cannot inventory cross-carrier legacy/key columns (unavailable)")" "" ;;
       esac
     fi
 
@@ -2277,8 +2324,8 @@ print(carrier_schema_summary(report))
       case "${db##*/}" in
         flow.db)
           if [ -z "$py" ]; then
-            doctor_warn "F4 门禁策略" \
-              "${db##*/}: 无框架解释器 ⇒ 盘不出开闸项目（取不到）" ""
+            doctor_warn "$(bi "F4 门禁策略" "F4 gate policy")" \
+              "$(bi "${db##*/}: 无框架解释器 ⇒ 盘不出开闸项目（取不到）" "${db##*/}: no framework interpreter ⇒ cannot inventory the gate switches (unavailable)")" ""
           else
             f4="$("$py" -c '
 import sys
@@ -2291,20 +2338,20 @@ print(",".join(snap.get("enforced_projects") or []))
             f4_list="$(printf '%s\n' "$f4" | sed -n '2p')"
             case "$f4_state" in
               not_installed)
-                doctor_ok "F4 门禁策略" \
-                  "${db##*/}: 未装门禁层（gate_policy 不存在）⇒ 门禁未启用：完成/归档不会被拦" ;;
+                doctor_ok "$(bi "F4 门禁策略" "F4 gate policy")" \
+                  "$(bi "${db##*/}: 未装门禁层（gate_policy 不存在）⇒ 门禁未启用：完成/归档不会被拦" "${db##*/}: the gate layer is not installed (no gate_policy) ⇒ gating is off: completion/archival is not blocked")" ;;
               closed)
-                doctor_ok "F4 门禁策略" \
-                  "${db##*/}: 未开闸（gate_policy 无 enforce=1）⇒ 门禁未启用：完成/归档不会被拦" ;;
+                doctor_ok "$(bi "F4 门禁策略" "F4 gate policy")" \
+                  "$(bi "${db##*/}: 未开闸（gate_policy 无 enforce=1）⇒ 门禁未启用：完成/归档不会被拦" "${db##*/}: the gate is closed (no enforce=1 in gate_policy) ⇒ gating is off: completion/archival is not blocked")" ;;
               enforced)
-                doctor_warn "F4 门禁策略" \
-                  "${db##*/}: 已开闸 [$f4_list] —— 任一项检查求值失败即以 check_error 拦下（判不了 = 不放行）" \
-                  "关闸（一行 SQL，不需重启）：sqlite3 $db \"UPDATE gate_policy SET enforce=0\"" ;;
+                doctor_warn "$(bi "F4 门禁策略" "F4 gate policy")" \
+                  "$(bi "${db##*/}: 已开闸 [$f4_list] —— 任一项检查求值失败即以 check_error 拦下（判不了 = 不放行）" "${db##*/}: the gate is open [$f4_list] — any check that fails to evaluate blocks with check_error (undecidable = not allowed)")" \
+                  "$(bi "关闸（一行 SQL，不需重启）：sqlite3 $db \"UPDATE gate_policy SET enforce=0\"" "close the gate (one SQL line, no restart): sqlite3 $db "UPDATE gate_policy SET enforce=0"")" ;;
               absent)
                 : ;;   # 没有 flow.db 就没有门禁层；F1 已报「还没有库」
               *)
-                doctor_warn "F4 门禁策略" \
-                  "${db##*/}: 盘不出开闸状态（取不到）" "" ;;
+                doctor_warn "$(bi "F4 门禁策略" "F4 gate policy")" \
+                  "$(bi "${db##*/}: 盘不出开闸状态（取不到）" "${db##*/}: the gate state is unreadable (unavailable)")" "" ;;
             esac
           fi ;;
       esac
@@ -2320,7 +2367,7 @@ print(",".join(snap.get("enforced_projects") or []))
   # 点明原因 + 改法（**不**静默退回默认值：退回了就是「鉴权失败」那种难查的现象）。
   # 设计：docs/design/provider-endpoint.md D9 / configuration.md §7.1。
   if [ -z "$py" ]; then
-    doctor_warn "G 出站可达性" "无框架解释器 ⇒ 取不到目标端点（如模型端点 / 飞书域名，取不到）" ""
+    doctor_warn "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "无框架解释器 ⇒ 取不到目标端点（如模型端点 / 飞书域名，取不到）" "no framework interpreter ⇒ no target endpoints (model endpoint / Feishu domain, unavailable)")" ""
   else
     g_t_lines=0
     while IFS=$'\t' read -r gkind glabel gscheme gh gport gtls gstyle; do
@@ -2329,17 +2376,17 @@ print(",".join(snap.get("enforced_projects") or []))
         'w')
           # 端点**形态** → WARN（不是可达性结论）：判据与 config_validator、core/llm.py
           # 同一份（providers/endpoint_checks.py）。字段序：w <码> <文案>，码进消息前缀、
-          # 文案进消息体（承重信息一条不丢）。
-          doctor_warn "G 端点形态" "[$glabel] $gscheme" \
-            "见 docs/design/provider-endpoint.md §十"
+          # 文案进消息体（承重信息一条不丢）。文案来自框架（只有中文）⇒ en 模式只给码。
+          doctor_warn "$(bi "G 端点形态" "G endpoint shape")" "$(bi "[$glabel] $gscheme" "[$glabel]")" \
+            "$(bi "见 docs/design/provider-endpoint.md §十" "see docs/design/provider-endpoint.md §10")"
           continue ;;
         '!model')
-          doctor_fail "G 出站可达性" "模型端点配置有误：$glabel" \
-            "修正 SHEPHERD_BASE_URL / model.base_url（填**前缀**，如 http://127.0.0.1:8000/v1）"
+          doctor_fail "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "模型端点配置有误：$glabel" "model endpoint configuration rejected")" \
+            "$(bi "修正 SHEPHERD_BASE_URL / model.base_url（填**前缀**，如 http://127.0.0.1:8000/v1）" "fix SHEPHERD_BASE_URL / model.base_url (put a **prefix** there, e.g. http://127.0.0.1:8000/v1)")"
           continue ;;
         '!feishu')
-          doctor_fail "G 出站可达性" "飞书域名配置有误：$glabel" \
-            "修正 FEISHU_BASE_URL（填 http(s)://<host>[/<path>] 前缀，留空 = 官方开放平台域名）"
+          doctor_fail "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "飞书域名配置有误：$glabel" "Feishu domain configuration rejected")" \
+            "$(bi "修正 FEISHU_BASE_URL（填 http(s)://<host>[/<path>] 前缀，留空 = 官方开放平台域名）" "fix FEISHU_BASE_URL (an http(s)://<host>[/<path>] prefix; empty = the official open-platform domain)")"
           continue ;;
       esac
       # 只有 `t` 行才算「取到了一条端点」（`w` 是形态告警，不是端点结论）
@@ -2348,22 +2395,22 @@ print(",".join(snap.get("enforced_projects") or []))
       fi
       gtarget="$gh:$gport"
       gsuffix=""
-      [ -n "$gstyle" ] && gsuffix="（方言 $gstyle）"
+      [ -n "$gstyle" ] && gsuffix="$(bi "（方言 $gstyle）" " (dialect $gstyle)")"
       if command -v getent >/dev/null 2>&1 && ! doctor_dns "$gh"; then
-        doctor_fail "G 出站可达性" "$glabel $gtarget$gsuffix: DNS 解析失败" \
-          "检查网络 / DNS（/etc/resolv.conf）"
+        doctor_fail "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "$glabel $gtarget$gsuffix: DNS 解析失败" "$glabel $gtarget$gsuffix: DNS resolution failed")" \
+          "$(bi "检查网络 / DNS（/etc/resolv.conf）" "check the network / DNS (/etc/resolv.conf)")"
       elif ! doctor_tcp "$gh" "$gport"; then
-        doctor_fail "G 出站可达性" "$glabel $gtarget$gsuffix: TCP $gport 不可达" \
-          "检查出网与防火墙（安全组）"
+        doctor_fail "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "$glabel $gtarget$gsuffix: TCP $gport 不可达" "$glabel $gtarget$gsuffix: TCP $gport unreachable")" \
+          "$(bi "检查出网与防火墙（安全组）" "check outbound access and the firewall (security group)")"
       elif [ "$gtls" != "1" ]; then
-        doctor_ok "G 出站可达性" "$glabel $gtarget$gsuffix: DNS + TCP 可达（明文 http，未做 TLS）"
+        doctor_ok "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "$glabel $gtarget$gsuffix: DNS + TCP 可达（明文 http，未做 TLS）" "$glabel $gtarget$gsuffix: DNS + TCP reachable (plain http, no TLS)")"
       elif ! command -v openssl >/dev/null 2>&1; then
-        doctor_ok "G 出站可达性" "$glabel $gtarget$gsuffix: DNS + TCP 可达（无 openssl ⇒ 未做 TLS 握手）"
+        doctor_ok "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "$glabel $gtarget$gsuffix: DNS + TCP 可达（无 openssl ⇒ 未做 TLS 握手）" "$glabel $gtarget$gsuffix: DNS + TCP reachable (no openssl ⇒ no TLS handshake)")"
       elif doctor_tls "$gh" "$gport"; then
-        doctor_ok "G 出站可达性" "$glabel $gtarget$gsuffix: DNS + TCP + TLS 可达"
+        doctor_ok "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "$glabel $gtarget$gsuffix: DNS + TCP + TLS 可达" "$glabel $gtarget$gsuffix: DNS + TCP + TLS reachable")"
       else
-        doctor_fail "G 出站可达性" "$glabel $gtarget$gsuffix: TLS 握手失败" \
-          "检查是否有中间设备拦截 $gport（代理 / 证书）"
+        doctor_fail "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "$glabel $gtarget$gsuffix: TLS 握手失败" "$glabel $gtarget$gsuffix: TLS handshake failed")" \
+          "$(bi "检查是否有中间设备拦截 $gport（代理 / 证书）" "check for a middlebox on $gport (proxy / certificate)")"
       fi
     done < <("$py" -c '
 import os, sys
@@ -2409,6 +2456,7 @@ def read_env(path):
 
 
 profile, home = sys.argv[1], sys.argv[2]
+lang = sys.argv[3] if len(sys.argv) > 3 else "zh"
 # 生效环境：进程环境 > profile.env > shared.env（systemd 的 EnvironmentFile= 即这两份）
 env = read_env(os.path.join(home, "shared.env"))
 env.update(read_env(os.path.join(home, "profiles", profile, "profile.env")))
@@ -2428,7 +2476,10 @@ if raw:
         print("!model\t" + err)
     else:
         official = bool(provider_base) and base == normalize_base_url(provider_base)[0]
-        label = "官方端点" if official else "自定义端点"
+        if lang == "en":
+            label = "official endpoint" if official else "custom endpoint"
+        else:
+            label = "官方端点" if official else "自定义端点"
         parts = urlsplit(base)
         scheme = (parts.scheme or "https").lower()
         port = parts.port or (80 if scheme == "http" else 443)
@@ -2436,7 +2487,7 @@ if raw:
         try:
             style = resolve_api_style(model, providers, base, env)
         except Exception:
-            style = "非法取值"
+            style = "invalid value" if lang == "en" else "非法取值"
         # 端点**形态**（明文 http 过公网 / openai_chat 缺版本段 / Azure 形态）：
         # 判据与 config_validator、core/llm.py 是**同一份**（providers/endpoint_checks.py）。
         # 先形态、后可达性 —— 连通 != 路径对（验收见 docs/design/provider-endpoint.md §十 P2）。
@@ -2451,14 +2502,16 @@ else:
     fs = urlsplit(fs_base)
     fs_scheme = (fs.scheme or "https").lower()
     print("t\t%s\t%s\t%s\t%s\t%s\t" % (
-        "官方域名" if fs_base == FEISHU_BASE else "自定义域名",
+        ("official domain" if fs_base == FEISHU_BASE else "custom domain")
+        if lang == "en"
+        else ("官方域名" if fs_base == FEISHU_BASE else "自定义域名"),
         fs_scheme, fs.hostname or "",
         fs.port or (443 if fs_scheme == "https" else 80),
         "1" if fs_scheme == "https" else "0",
     ))
-' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || true)
+' "$PROFILE" "$SHEPHERD_HOME" "$INSTALL_LANG" 2>/dev/null || true)
     if [ "$g_t_lines" -eq 0 ]; then
-      doctor_warn "G 出站可达性" "取不到目标端点（配置读不到）⇒ 跳过（取不到）" ""
+      doctor_warn "$(bi "G 出站可达性" "G outbound reachability")" "$(bi "取不到目标端点（配置读不到）⇒ 跳过（取不到）" "no target endpoints (config unreadable) ⇒ skipped (unavailable)")" ""
     fi
   fi
 
@@ -2488,26 +2541,26 @@ print("✓ %s 配置校验通过" % profile_id)
 ' "$PROFILE" "$SHEPHERD_HOME" 2>&1)"
     vrc=$?
     if [ "$vrc" -eq 0 ] && ! printf '%s' "$vout" | grep -qE "^\[WARNING\]"; then
-      doctor_ok "H 框架校验" "配置校验通过（config_validator）"
+      doctor_ok "$(bi "H 框架校验" "H framework validation")" "$(bi "配置校验通过（config_validator）" "configuration validated (config_validator)")"
     elif [ "$vrc" -eq 0 ]; then
-      doctor_warn "H 框架校验" "通过但有警告: $(printf '%s' "$vout" | grep -vE '^$' | head -n 3 | tr '\n' ' ')" \
-        "按提示调整 $pyaml（也可自行跑 shepherd profile validate $PROFILE --base-dir $SHEPHERD_HOME）"
+      doctor_warn "$(bi "H 框架校验" "H framework validation")" "$(bi "通过但有警告: $(printf '%s' "$vout" | grep -vE '^$' | head -n 3 | tr '\n' ' ')" "passed with warning(s): $(printf '%s' "$vout" | grep -E '^\[WARNING\]' | head -n 3 | tr '\n' ' ')")" \
+        "$(bi "按提示调整 $pyaml（也可自行跑 shepherd profile validate $PROFILE --base-dir $SHEPHERD_HOME）" "adjust $pyaml as prompted (or run shepherd profile validate $PROFILE --base-dir $SHEPHERD_HOME yourself)")"
     else
-      doctor_fail "H 框架校验" "配置校验失败: $(printf '%s' "$vout" | grep -vE '^$' | head -n 3 | tr '\n' ' ')" \
+      doctor_fail "$(bi "H 框架校验" "H framework validation")" "$(bi "配置校验失败: $(printf '%s' "$vout" | grep -vE '^$' | head -n 3 | tr '\n' ' ')" "configuration validation failed: $(printf '%s' "$vout" | grep -E '^\[(ERROR|WARNING)\]' | head -n 3 | tr '\n' ' ')")" \
         "shepherd profile validate $PROFILE --base-dir $SHEPHERD_HOME"
     fi
   else
-    doctor_warn "H 框架校验" "无框架解释器 / 无 profile.yaml ⇒ 跳过硬校验（取不到）" ""
+    doctor_warn "$(bi "H 框架校验" "H framework validation")" "$(bi "无框架解释器 / 无 profile.yaml ⇒ 跳过硬校验（取不到）" "no framework interpreter / no profile.yaml ⇒ hard validation skipped (unavailable)")" ""
   fi
 
   # ── 收尾 ────────────────────────────────────────────────────────────
-  printf '\n— 合计: %d FAIL · %d WARN（只读检查，未改动任何东西）\n' \
+  printf "$(bi '\n— 合计: %d FAIL · %d WARN（只读检查，未改动任何东西）\n' "\n— total: %d FAIL · %d WARN (read-only checks, nothing was changed)\n")" \
     "$DOCTOR_FAILS" "$DOCTOR_WARNS"
   if [ "$DOCTOR_FAILS" -gt 0 ]; then
-    printf '🩺 结论: 有 FAIL ⇒ 退出码 1（每行上方附修复命令；doctor 不自动修）\n'
+    printf "$(bi '🩺 结论: 有 FAIL ⇒ 退出码 1（每行上方附修复命令；doctor 不自动修）\n' "🩺 verdict: FAIL present ⇒ exit code 1 (each line carries its fix command above; doctor never auto-fixes)\n")"
     return 1
   fi
-  printf '🩺 结论: 全绿（或仅 WARN）⇒ 退出码 0\n'
+  printf "$(bi '🩺 结论: 全绿（或仅 WARN）⇒ 退出码 0\n' "🩺 verdict: all green (or WARN only) ⇒ exit code 0\n")"
   return 0
 }
 
@@ -4560,13 +4613,13 @@ if [ "$DOCTOR" -eq 1 ]; then
   if [ "$PROFILE_GIVEN" -eq 0 ]; then
     if [ -n "${SHEPHERD_PROFILE:-}" ]; then
       PROFILE="$SHEPHERD_PROFILE"
-      PROFILE_ORIGIN="取 SHEPHERD_PROFILE 环境变量"
+      PROFILE_ORIGIN="$(bi "取 SHEPHERD_PROFILE 环境变量" "from the SHEPHERD_PROFILE environment variable")"
     else
       PROFILE="$FRAMEWORK_DEFAULT_PROFILE"
-      PROFILE_ORIGIN="未给 --profile ⇒ 框架默认身份"
+      PROFILE_ORIGIN="$(bi "未给 --profile ⇒ 框架默认身份" "no --profile ⇒ the framework default identity")"
     fi
   else
-    PROFILE_ORIGIN="--profile 显式给出"
+    PROFILE_ORIGIN="$(bi "--profile 显式给出" "given by --profile")"
   fi
   doctor_main
   exit $?

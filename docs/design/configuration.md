@@ -1034,6 +1034,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 它是**安装器的子命令**（与安装流程平行）：不 import 网关、不依赖网关进程 —— 「实例起不来」时它仍能跑。
 
 - **输出契约**：一行一检查 `[OK]/[WARN]/[FAIL] <检查项> — <结论>`，非 OK 附**一条**修复命令（**不自动修**）。退出码：无 FAIL ⇒ `0`；有 FAIL ⇒ `1`；用法/环境错误 ⇒ `2`（在任何落盘之前退出）。
+- **语言**：跟安装器其余部分同一条 `--lang zh|en`（默认 `en`；`SHEPHERD_INSTALL_LANG` 等价）。**只有措辞跟语言走** —— 检查项 ID（`A1`…`H`）、`[OK]/[WARN]/[FAIL]` 行首、修复命令、判断结论与退出码与语言无关。单文件 i18n（`lang_is_en` / `say` / `sayf` / `bi`），不拆语言包。框架侧文案（`config_validator`、`carrier_schema_summary`、`service_unit name-check|check-notify`、`endpoint_checks`）目前只有中文 ⇒ 英文模式按**状态字**成句（`ok` / `legacy` / `drift` / `SECURITY_RISK` …），细节仍可跑 `shepherd profile validate <id>` 看原文；中文模式一字未改（`tests/test_install_doctor_lang.py` 钉住「英文 0 个 CJK / 中文不变 / 退出码与语言无关」）。
 - **分层**（按「起不来」的因果）：A 环境 → B 检出与运行环境 → C 身份与配置 → D 服务 → E 日志特征（给出**最后一次 `WS connected` 时间**）→ F 数据面 → G 出站可达性（只握手、不调用）→ H 框架校验。
 - **只读**：env 文件只报「空 / 非空」，**绝不打印值**；DB 用只读 URI + 2s 超时。库旁**无** `-wal` 时用 `immutable=1` 读 —— 普通 `mode=ro` 读一个 WAL 模式的库会**新建** `-shm`/`-wal` 副文件（实测），doctor 必须零足迹。
 - **F 迁移一致怎么判**：迁移 016–020 的文件头注明「本文件是新鲜安装与测试的权威 schema；生产 `runtime.db` 由各模块 `ensure_schema()` 自愈补齐」。所以「`schema_version` < 迁移文件数」分两种含义：后续迁移要改的表**本库已有** ⇒ FAIL（真滞后，缺列/表）；载体表**不在本库** ⇒ WARN（早期单库时代的基线残留），且此时**不能**建议 `run_all()`（会 `ALTER` 一张本库没有的表而直接报错）。台账不连续、或库超前于检出 ⇒ FAIL。
