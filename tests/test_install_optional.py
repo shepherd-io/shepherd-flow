@@ -421,7 +421,7 @@ def test_failure_is_isolated_to_the_failing_component(tmp_path):
     assert proc.returncode == 0, f"可选组件失败不得改安装器退出码:\n{out}"
     assert "✅ Web 壳" in out, out
     assert "⚠️ 牧笛 未装" in out, out
-    assert f'curl -fsSL "file://{stub}" | bash' in out
+    assert f'curl -fsSL "file://{stub}" | FLUTE_INSTALL_LANG=zh bash' in out
     assert (home / ".shepherd" / "extensions" / "web" / "shell.json").is_file()
 
 
@@ -467,7 +467,7 @@ def test_flute_delegate_failure_is_marked_and_isolated(tmp_path):
     assert "牧笛未装成（引导件退出码 7）" in out, out
     assert "⚠️ 牧笛 未装" in out, out
     assert "✅ 牧笛" not in out, out
-    assert f'curl -fsSL "file://{stub}" | bash' in out
+    assert f'curl -fsSL "file://{stub}" | FLUTE_INSTALL_LANG=zh bash' in out
 
 
 # ══════════════════════════════════════════════════════════════════════

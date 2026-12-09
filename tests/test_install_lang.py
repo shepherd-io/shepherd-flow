@@ -83,6 +83,13 @@ def test_empty_language_is_rejected():
     assert "Invalid --lang value: (empty)" in proc.stderr
 
 
+def test_missing_language_value_is_rejected():
+    """`--lang` 后面没有值 ⇒ 用法错误，不能原地打转。"""
+    proc = _run("--lang")
+    assert proc.returncode == 2
+    assert "Invalid --lang value: (missing)" in proc.stderr
+
+
 def test_english_dry_run_has_no_chinese_user_output(tmp_path):
     home = tmp_path / "home"
     home.mkdir()

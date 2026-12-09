@@ -161,7 +161,7 @@ while [ $# -gt 0 ]; do
     --invite-token) INVITE_TOKEN="${2:-}"; INVITE_TOKEN_GIVEN=1; shift 2 ;;
     --force)       FORCE_IDENTITY=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
-    --lang)        INSTALL_LANG="${2:-}"; INSTALL_LANG_EXPLICIT=1; shift 2 ;;
+    --lang)        [ $# -ge 2 ] || { printf 'Invalid --lang value: (missing) (expected zh or en)\n' >&2; exit 2; }; INSTALL_LANG="$2"; INSTALL_LANG_EXPLICIT=1; shift 2 ;;
     --lang=*)      INSTALL_LANG="${1#--lang=}"; INSTALL_LANG_EXPLICIT=1; shift ;;
     -h|--help)     lang_validate; usage; exit 0 ;;
     *) printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
@@ -170,8 +170,12 @@ done
 lang_validate
 [ -z "$INSTALL_LANG" ] && INSTALL_LANG="en"
 # 委派牧笛时把语言选择传下去；显式设置的 FLUTE_INSTALL_LANG 优先。
-export SHEPHERD_INSTALL_LANG="$INSTALL_LANG"
-export FLUTE_INSTALL_LANG="${FLUTE_INSTALL_LANG:-$INSTALL_LANG}"
+# 注意：向导会在此之后改 INSTALL_LANG，所以本函数在向导结束后还要再调一次。
+export_install_lang() {
+  export SHEPHERD_INSTALL_LANG="$INSTALL_LANG"
+  export FLUTE_INSTALL_LANG="${FLUTE_INSTALL_LANG:-$INSTALL_LANG}"
+}
+export_install_lang
 
 # ── 首屏 banner · First-screen banner ─────────────────────────────────
 if [ "$INSTALL_LANG" = "en" ]; then
@@ -368,10 +372,10 @@ ask() {
 # 问 3 · 安装目录 —— **早期**一问（九阶段之前）。`INSTALL_DIR` 是 repository 阶段的输入
 # （取代码前必须落定），默认落点单一出处：DEFAULT_INSTALL_DIR。
 wizard_ask_install_dir() {
-  if [ "$INSTALL_LANG_EXPLICIT" -eq 0 ] && [ -t 0 ] && [ -r /dev/tty ]; then
+  if [ "$INSTALL_LANG_EXPLICIT" -eq 0 ] && [ -r /dev/tty ]; then
     local _lr=""
     printf '\n🌐 Language / 语言: 1) 中文  2) English [2]: ' >&2
-    IFS= read -r _lr </dev/tty || _lr=""
+    IFS= read -r -u 3 _lr || _lr=""
     case "$_lr" in
       1|zh|ZH|中文)             INSTALL_LANG="zh" ;;
       2|en|EN|English|english|"") INSTALL_LANG="en" ;;
@@ -400,6 +404,8 @@ if wizard_wanted; then
   if attach_wizard_input; then
     WIZARD_PENDING=1
     wizard_ask_install_dir || exit $?
+    # 向导可能刚把语言从默认 en 改成 zh ⇒ 重新导出，委派的 Flute 才拿得到。
+    export_install_lang
   fi
 fi
 
@@ -420,7 +426,7 @@ bi() {  # bi <中文> <English> — 供数组 / 局部变量使用
 # 后缀优先级：`--handle-suffix` > `SHEPHERD_HANDLE_SUFFIX` > shared.yaml 已有值 > 交互问一次。
 # 口令优先级：`--invite-token` > `SHEPHERD_AGENT_INVITE`（**不**问人：密钥不进交互通道）。
 # 环境变量是「非交互路径」的直答口子：给了就不再问，**默认一律为空**（不配 / 不写）。
-# 这一段刻意放在首问调用点**之后**：首屏字节预算（≤ 20 KB 就要问出安装目录）是硬约束。
+# 这一段刻意放在首问调用点**之后**：首屏字节预算（≤ 22.5 KB 就要问出安装目录）是硬约束。
 if [ "$HANDLE_SUFFIX_GIVEN" -eq 0 ] && [ -n "${SHEPHERD_HANDLE_SUFFIX:-}" ]; then
   HANDLE_SUFFIX="$SHEPHERD_HANDLE_SUFFIX"
   HANDLE_SUFFIX_GIVEN=1
@@ -2519,7 +2525,7 @@ flute_install_url() {
 
 # 一句可重试的命令：打印 / 执行 / doctor 的修复提示**同源**（URL 不另抄一份）。
 flute_retry_command() {
-  printf 'curl -fsSL "%s" | bash' "$(flute_install_url)"
+  printf 'curl -fsSL "%s" | FLUTE_INSTALL_LANG=%s bash' "$(flute_install_url)" "$INSTALL_LANG"
 }
 
 # 收尾那一步（**不属九阶段** —— 可选组件不改变安装成败）见后段「可选组件 · 多选菜单」：
@@ -3116,7 +3122,8 @@ bundle_resolve() {
     # 本地残留的产物可能只有 zst，而目标机没有 zstd：这时**不能**选它，
     # 否则永远不会去发布地址取 gz，最后以「解压失败」收尾。
     if [ -n "$_cand" ] && ! bundle_can_extract "$_cand"; then
-      printf '   ⚠️  本地产物解不了（%s；本机缺 zstd）⇒ 忽略它，继续找可解 / 可下载的产物\n' "$_cand"
+      sayf '   ⚠️  本地产物解不了（%s；本机缺 zstd）⇒ 忽略它，继续找可解 / 可下载的产物\n' \
+           '   ⚠️  Local bundle cannot be extracted (%s; zstd missing) ⇒ ignore it and keep looking for a usable or downloadable artifact\n' "$_cand"
       _cand=""
     fi
     if [ -n "$_cand" ]; then
@@ -3197,7 +3204,8 @@ bundle_verify_digest() {
       "重新取一遍产物（传输截断是常见原因）；来源：$BUNDLE_FROM $BUNDLE_SRC"
     return $?
   fi
-  printf '   ✅ bundle 摘要校验通过（sha256 %s…）\n' "${_got:0:12}"
+  sayf '   ✅ bundle 摘要校验通过（sha256 %s…）\n' \
+       '   ✅ bundle digest verified (sha256 %s…)\n' "${_got:0:12}"
   return 0
 }
 
@@ -3347,7 +3355,9 @@ bundle_install_toolchain() {
 
   # 幂等：解释器已就位（且跑得起来）⇒ 不重建
   if [ -x "$BUNDLE_PY" ] && "$BUNDLE_PY" -V >/dev/null 2>&1; then
-    printf '   ℹ️  复现内置解释器：%s（%s）\n' "$BUNDLE_PY" "$("$BUNDLE_PY" -V 2>&1 | head -n 1)"
+    sayf '   ℹ️  复现内置解释器：%s（%s）\n' \
+         '   ℹ️  Reusing bundled interpreter: %s (%s)\n' \
+         "$BUNDLE_PY" "$("$BUNDLE_PY" -V 2>&1 | head -n 1)"
   else
     mkdir -p "$_tools/$_py_entry"
     if ! tar -xzf "$_dist/$_py_art" -C "$_tools/$_py_entry" --strip-components=1 2>>"${LOG:-/dev/null}"; then
@@ -3358,7 +3368,9 @@ bundle_install_toolchain() {
     fi
   fi
   if [ -x "$BUNDLE_UV" ] && "$BUNDLE_UV" --version >/dev/null 2>&1; then
-    printf '   ℹ️  复现内置 uv：%s（%s）\n' "$BUNDLE_UV" "$("$BUNDLE_UV" --version 2>&1 | head -n 1)"
+    sayf '   ℹ️  复现内置 uv：%s（%s）\n' \
+         '   ℹ️  Reusing bundled uv: %s (%s)\n' \
+         "$BUNDLE_UV" "$("$BUNDLE_UV" --version 2>&1 | head -n 1)"
   else
     mkdir -p "$_tools/$_uv_entry"
     if ! tar -xzf "$_dist/$_uv_art" -C "$_tools/$_uv_entry" --strip-components=1 2>>"${LOG:-/dev/null}"; then
@@ -3373,13 +3385,14 @@ bundle_install_toolchain() {
   _cache_src="$BUNDLE_ROOT/uv-cache"
   if [ -d "$_cache_src" ]; then
     if [ -d "$BUNDLE_CACHE" ]; then
-      printf '   ℹ️  复用既有 uv cache：%s\n' "$BUNDLE_CACHE"
+      sayf '   ℹ️  复用既有 uv cache：%s\n' '   ℹ️  Reusing existing uv cache: %s\n' "$BUNDLE_CACHE"
     else
       cp -a "$_cache_src" "$BUNDLE_CACHE"
-      printf '   ✅ uv cache 落地：%s\n' "$BUNDLE_CACHE"
+      sayf '   ✅ uv cache 落地：%s\n' '   ✅ uv cache extracted: %s\n' "$BUNDLE_CACHE"
     fi
   else
-    printf '   ⚠️  bundle 里没有 uv-cache ⇒ 离线解析会失败（这一类会明确报「离线解析失败」）\n'
+    sayf '   ⚠️  bundle 里没有 uv-cache ⇒ 离线解析会失败（这一类会明确报「离线解析失败」）\n' \
+         '   ⚠️  bundle has no uv-cache ⇒ offline resolution will fail (reported explicitly as "offline resolve failed")\n'
   fi
   # 锁定清单（离线安装的输入）：随 bundle 走，落到 tools 下
   if [ -f "$BUNDLE_ROOT/requirements.lock.txt" ]; then
@@ -3407,7 +3420,7 @@ bundle_install_toolchain() {
         "产物与本安装器不是一对（换产物或改 pin）"
       return $? ;;
   esac
-  printf '   ✅ 双自证通过：%s · %s\n' "$_pv" "$_uvv"
+  sayf '   ✅ 双自证通过：%s · %s\n' '   ✅ Dual self-check passed: %s · %s\n' "$_pv" "$_uvv"
   BUNDLE_USED=1
   return 0
 }
@@ -3429,7 +3442,7 @@ bundle_prepare() {
       "优先改用同版本的 .tar.gz 产物（不需要 zstd）；或装 zstd（apt-get install -y zstd；dnf/yum install -y zstd）/ 升级 tar 后重跑；产物本身无需重做"
     return "$EXIT_BUNDLE_TOOL"
   fi
-  printf '   ℹ️  内置运行时来源：%s（%s）\n' "$BUNDLE_SRC" "$BUNDLE_FROM"
+  sayf '   ℹ️  内置运行时来源：%s（%s）\n' '   ℹ️  Bundled runtime source: %s (%s)\n' "$BUNDLE_SRC" "$BUNDLE_FROM"
   bundle_fetch || return 1
   bundle_verify_digest || return $?
   bundle_unpack || return $?
@@ -4582,19 +4595,33 @@ fi
 # 于是 CI / 现场都能先问一句「这份产物到底能不能装」。退出码就是四类分因码：
 # 0 可用 · 1 没有可用 bundle（四级来源都空）· 20 摘要不符 · 21 归档损坏 · 22 版本不符 · 24 解压工具缺失。
 if [ "$BUNDLE_PROBE" -eq 1 ]; then
-  printf '🔎 内置运行时 bundle 探查（试装到临时目录，不动真实落点）\n'
-  printf '   pin：Python %s · uv %s · 目标 %s\n' "$PY_PIN_VERSION" "$UV_PIN_VERSION" "$BUNDLE_TARGET"
+  say '🔎 内置运行时 bundle 探查（试装到临时目录，不动真实落点）' \
+      '🔎 Bundled runtime bundle probe (trial install in a temp dir; real install untouched)'
+  sayf '   pin：Python %s · uv %s · 目标 %s\n' \
+       '   pin: Python %s · uv %s · target %s\n' \
+       "$PY_PIN_VERSION" "$UV_PIN_VERSION" "$BUNDLE_TARGET"
   _probe_home="$(mktemp -d 2>/dev/null || printf '%s/shepherd-bundle-probe.%s' "${TMPDIR:-/tmp}" "$$")"
   SHEPHERD_HOME="$_probe_home"
   bundle_prepare
   _probe_rc=$?
   if [ "$_probe_rc" -eq 0 ]; then
-    printf '✅ bundle 可用：解释器 %s · uv %s（幂等来源可复用）\n' "$BUNDLE_PY" "$BUNDLE_UV"
+    sayf '✅ bundle 可用：解释器 %s · uv %s（幂等来源可复用）\n' \
+         '✅ bundle usable: interpreter %s · uv %s (idempotent source reusable)\n' \
+         "$BUNDLE_PY" "$BUNDLE_UV"
   elif [ "$_probe_rc" -eq 1 ]; then
-    printf '⛔ 没有可用的内置运行时 bundle：--bundle / SHEPHERD_BUNDLE / dist/ / 发布地址 四级都没有\n' >&2
-    printf '   安装会**回落到联网自取**（可用 scripts/bundle/build.sh 自建产物）\n' >&2
+    if lang_is_en; then
+      printf '⛔ No usable bundled runtime: --bundle / SHEPHERD_BUNDLE / dist/ / release URL all empty\n' >&2
+      printf '   The install will fall back to fetching from the network (build one with scripts/bundle/build.sh)\n' >&2
+    else
+      printf '⛔ 没有可用的内置运行时 bundle：--bundle / SHEPHERD_BUNDLE / dist/ / 发布地址 四级都没有\n' >&2
+      printf '   安装会**回落到联网自取**（可用 scripts/bundle/build.sh 自建产物）\n' >&2
+    fi
   else
-    printf '⛔ bundle 探查失败（exit %s，分因见上）\n' "$_probe_rc" >&2
+    if lang_is_en; then
+      printf '⛔ bundle probe failed (exit %s; see the cause above)\n' "$_probe_rc" >&2
+    else
+      printf '⛔ bundle 探查失败（exit %s，分因见上）\n' "$_probe_rc" >&2
+    fi
   fi
   bundle_cleanup
   rm -rf "$_probe_home"

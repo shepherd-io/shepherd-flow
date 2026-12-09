@@ -186,6 +186,7 @@ def run_probe(bundle: Path, *, tmp: Path, extra_env: dict | None = None, sha: st
         **os.environ,
         "HOME": str(tmp / "home"),
         "SHEPHERD_HOME": str(tmp / "home" / ".shepherd"),
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     for k in ("SHEPHERD_BUNDLE", "SHEPHERD_BUNDLE_SHA256", "SHEPHERD_VERSION"):
         env.pop(k, None)
@@ -247,6 +248,7 @@ def test_local_dist_picks_gzip_when_only_gzip_exists(tmp_path):
         "HOME": str(tmp_path / "home"),
         "SHEPHERD_HOME": str(tmp_path / "home" / ".shepherd"),
         "SHEPHERD_VERSION": "0.1.0",
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     for k in ("SHEPHERD_BUNDLE", "SHEPHERD_BUNDLE_SHA256"):
         env.pop(k, None)
@@ -292,6 +294,7 @@ def test_local_zst_is_ignored_when_zstd_unavailable(tmp_path):
         "SHEPHERD_HOME": str(tmp_path / "home" / ".shepherd"),
         "SHEPHERD_VERSION": "0.0.0-does-not-exist",
         "PATH": str(shim),
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     proc = subprocess.run(
         [shutil.which("bash") or "/bin/bash", str(installer), "bundle"],
@@ -405,6 +408,7 @@ def test_no_bundle_anywhere_reports_fallback(tmp_path):
         "SHEPHERD_HOME": str(tmp_path / "home" / ".shepherd"),
         # 让「发布地址」这一级也不成立：给一个不存在的版本 + 空 pin
         "SHEPHERD_VERSION": "0.0.0-does-not-exist",
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     for k in ("SHEPHERD_BUNDLE", "SHEPHERD_BUNDLE_SHA256"):
         env.pop(k, None)
