@@ -183,6 +183,7 @@ def _run(
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     env.pop("SHEPHERD_PROFILE", None)
     env.update(extra_env or {})

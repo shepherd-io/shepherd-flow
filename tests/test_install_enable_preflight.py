@@ -120,6 +120,7 @@ def _world(tmp_path: Path) -> dict:
         "HOME": str(home),
         "SHEPHERD_HOME": str(shepherd_home),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
     })
     return {

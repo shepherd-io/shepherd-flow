@@ -66,6 +66,7 @@ def _run_install(
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     if derive_shepherd_home:
         # 「落点是否仍按 `$HOME` 推」的用例要**不钉** SHEPHERD_HOME（钉了就测的是入参）
@@ -367,7 +368,7 @@ def test_guard_runs_before_any_landing():
 def test_usage_documents_the_identity_guard():
     """用法头里必须出现守卫开关与语义（可发现性 —— 与 CLI 入口那张卡同款判据）。"""
     proc = subprocess.run(
-        ["bash", str(INSTALL_SH), "--help"], capture_output=True, text=True, check=False
+        ["bash", str(INSTALL_SH), "--lang", "zh", "--help"], capture_output=True, text=True, check=False
     )
     assert proc.returncode == 0
     assert "--allow-foreign-home" in proc.stdout

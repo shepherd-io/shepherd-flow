@@ -125,6 +125,7 @@ def _base_env(home: Path, extra: dict | None = None) -> dict:
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     # 这三个是本文件要判的量：不许从外层环境漏进来
     for key in ("SHEPHERD_UPDATE_MODE", "SHEPHERD_SELF_UPDATED",

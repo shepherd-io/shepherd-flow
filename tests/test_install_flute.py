@@ -64,6 +64,7 @@ def _base_env(home: Path, extra: dict | None = None) -> dict:
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     # 打桩开关不许从外层环境漏进来（否则用例的形态由运行者的 shell 决定）
     env.pop("SHEPHERD_FLUTE_INSTALL_URL", None)
@@ -299,7 +300,7 @@ def test_delegate_failure_is_isolated_and_prints_a_retry_command(tmp_path):
     assert proc.returncode == 0, f"牧笛失败不该让调用方非零:\n{out}"
     assert "牧笛未装成（引导件退出码 7）" in out, out
     assert "不影响框架安装" in out
-    assert f'curl -fsSL "{url}" | bash' in out, "没有给出可重试的命令"
+    assert f'curl -fsSL "{url}" | FLUTE_INSTALL_LANG=zh bash' in out, "没有给出可重试的命令"
     assert "引导件：缺依赖" in out, "失败时没带上引导件的诊断尾行"
 
 

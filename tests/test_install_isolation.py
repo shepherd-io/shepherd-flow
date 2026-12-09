@@ -142,6 +142,7 @@ def _run_install(tmp_path: Path, *args: str, timeout: int = 900):
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     cmd = [
         "bash", str(INSTALL_SH), *args,

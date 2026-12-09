@@ -50,7 +50,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
 
 #: 首问预算（与 tests/test_install_wizard.py 的 ASK_OFFSET_BUDGET 同源；这里是复核）
-ASK_OFFSET_BUDGET = 20_000
+# 语言选择是首问前的一小段必要代码；仍保持在首屏传输范围内。
+ASK_OFFSET_BUDGET = 22_500
 
 DEFAULT_FLUTE_URL = "https://shepherd-flow.io/flute/install.sh"
 DEFAULT_WEB_SRC = "https://github.com/shepherd-io/shepherd-web.git"
@@ -68,6 +69,7 @@ def _base_env(home: Path, extra: dict | None = None) -> dict:
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
         # 打桩开关不许从外层环境漏进来（否则用例的形态由运行者的 shell 决定）
         "SHEPHERD_OPTIONAL": "",
     }
@@ -419,7 +421,7 @@ def test_failure_is_isolated_to_the_failing_component(tmp_path):
     assert proc.returncode == 0, f"可选组件失败不得改安装器退出码:\n{out}"
     assert "✅ Web 壳" in out, out
     assert "⚠️ 牧笛 未装" in out, out
-    assert f'curl -fsSL "file://{stub}" | bash' in out
+    assert f'curl -fsSL "file://{stub}" | FLUTE_INSTALL_LANG=zh bash' in out
     assert (home / ".shepherd" / "extensions" / "web" / "shell.json").is_file()
 
 
@@ -465,7 +467,7 @@ def test_flute_delegate_failure_is_marked_and_isolated(tmp_path):
     assert "牧笛未装成（引导件退出码 7）" in out, out
     assert "⚠️ 牧笛 未装" in out, out
     assert "✅ 牧笛" not in out, out
-    assert f'curl -fsSL "file://{stub}" | bash' in out
+    assert f'curl -fsSL "file://{stub}" | FLUTE_INSTALL_LANG=zh bash' in out
 
 
 # ══════════════════════════════════════════════════════════════════════
