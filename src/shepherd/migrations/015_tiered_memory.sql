@@ -50,6 +50,15 @@ CREATE TABLE IF NOT EXISTS memory_archive (
     created_at      TEXT                       -- 原始创建时间
 );
 
+-- 历史库补列 · Add the column to pre-existing tables.
+-- ``memory_archive`` 可能在本迁移之前就存在（旧版 ``ImprintBackend._init_db()`` 建表时
+-- 没有 ``archived_at``）；``CREATE TABLE IF NOT EXISTS`` **不会补列**，下面两个
+-- ``idx_ma_*`` 索引会直接 ``no such column: archived_at``，整轮迁移连同账本一起中断。
+-- 补列**不伪造历史时间**：旧记录这一列保持 ``NULL``（新写入由插入方显式给时间）。
+-- ``MigrationRunner`` 对 ``ADD COLUMN`` 做存在性预检 ⇒ 新库（列刚由上面建出）跳过、
+-- 老库补列，二次执行幂等。
+ALTER TABLE memory_archive ADD COLUMN archived_at TEXT;
+
 -- FTS5 全文搜索索引（独立虚拟表）
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_archive_fts USING fts5(
     predicate, object, category, agent_profile,
@@ -68,5 +77,10 @@ CREATE TRIGGER IF NOT EXISTS memory_archive_ad AFTER DELETE ON memory_archive BE
     VALUES ('delete', old.id, old.predicate, old.object, old.category, old.agent_profile);
 END;
 
+-- 索引 · Indexes. ``idx_ma_user`` 在旧版 ``_init_db()`` 里被建在
+-- ``(user_id, agent_profile)`` 上 —— 同名不同形时 ``CREATE INDEX IF NOT EXISTS``
+-- 会按**名字**静默跳过，索引就永远停在旧形状。先删再按本迁移的形状重建
+-- （只是索引重建，不动任何行；重复执行等价）。
+DROP INDEX IF EXISTS idx_ma_user;
 CREATE INDEX IF NOT EXISTS idx_ma_agent ON memory_archive(agent_profile, archived_at);
 CREATE INDEX IF NOT EXISTS idx_ma_user ON memory_archive(user_id, archived_at);

@@ -79,6 +79,25 @@ _NEW_ROOT_REASONS = frozenset(
     {END_REASON_MANUAL_NEW, END_REASON_STORY_SWITCH, END_REASON_MODEL_SUGGESTED}
 )
 
+
+# ── 运行时表 · Runtime self-heal DDL ────────────────────────────────────────
+#: 消息去重台账的 DDL —— 运行时自愈，与 ``migrations-runtime/033_seen_message_ids.sql``
+#: 同形（去注释/空白后逐句比较，`tests/test_runtime_seen_message_ids_schema.py` 守护）。
+#:
+#: 为什么必须是**启动期**建表：``gateway/run_feishu.py`` 在**模块导入时**就把整张表
+#: 读进内存（``_dedup_load_from_db``），那一刻早于「首次处理消息」，晚于
+#: ``create_gateway`` → ``SessionManager.ensure_schema()``。表原先全仓没有 DDL ⇒
+#: 首启即 ``no such table``，重启后的去重持久化整层静默失效。
+_SEEN_MESSAGE_IDS_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS seen_message_ids (
+        message_id  TEXT NOT NULL,
+        platform    TEXT NOT NULL DEFAULT 'feishu',
+        seen_at     REAL NOT NULL,
+        PRIMARY KEY (message_id, platform)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_seen_at ON seen_message_ids(seen_at)",
+)
+
 # ── Markdown detection ──
 # Auto-select msg_type "markdown" (post+md) vs "text" based on content.
 # 🔴 形态判定已**下沉到投递层**（shepherd.gateway.delivery.resolve_msg_type /
@@ -1327,9 +1346,13 @@ class SessionManager:
     def ensure_schema(self) -> None:
         """Idempotently ensure runtime schema needed by the lineage feature.
 
-        Mirrors migration 016 (session lineage + story_session_bindings) so a
-        gateway restart self-heals production runtime.db — the versioned
-        migration file remains canonical for fresh installs and tests.
+        Mirrors migration 016 (session lineage + story_session_bindings) and
+        ``migrations-runtime/033`` (``seen_message_ids``) so a gateway restart
+        self-heals production runtime.db — the versioned migration files remain
+        canonical for fresh installs and tests.
+
+        ``seen_message_ids`` 是**去重台账**（不是血缘表），但同样必须建在启动期：
+        ``run_feishu`` 在模块导入时就整表读进内存，那一刻已晚于 create_gateway。
 
         No-op when db_path is None (pure in-memory mode).
         """
@@ -1376,6 +1399,11 @@ class SessionManager:
                 conn.execute("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT")
             if "end_reason" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN end_reason TEXT")
+            # 消息去重台账 —— 建在这里而不是 run_feishu，理由见 _SEEN_MESSAGE_IDS_DDL。
+            # 位置也在「首次处理消息之前」：本方法由 create_gateway() 调用，早于
+            # run_feishu 模块导入期的 _dedup_load_from_db()。
+            for _ddl in _SEEN_MESSAGE_IDS_DDL:
+                conn.execute(_ddl)
             # 027：会话作用域列（chat_id）—— 老库补列 + 三维复合索引
             self._ensure_session_scope_columns(conn)
             # 030：消息发言人列 —— 共享会话的「谁说的」只能落在这里

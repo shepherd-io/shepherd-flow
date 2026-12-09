@@ -402,14 +402,52 @@ class ImprintBackend(MemoryBackend):
                     tier                TEXT DEFAULT 'short_term',
                     archived_reason     TEXT NOT NULL,
                     is_shared           INTEGER DEFAULT 0,
+                    archived_at         TEXT DEFAULT (datetime('now', 'localtime')),
                     created_at          TEXT DEFAULT (datetime('now', 'localtime'))
                 )
             """)
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_ma_user "
-                "ON memory_archive(user_id, agent_profile)"
+            # 老库的自愈补列 · Self-heal the missing column on pre-existing tables.
+            # 旧版本方法的 DDL 没有 archived_at，而 015 的 idx_ma_agent / idx_ma_user
+            # 挂在它上面 ⇒ 「有账本 ⇒ 运行期不跑迁移」的库（生产形态）只能靠这里补。
+            # 补列不伪造历史时间：旧记录 archived_at 保持 NULL。
+            archive_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(memory_archive)")
+            }
+            if "archived_at" not in archive_columns:
+                conn.execute("ALTER TABLE memory_archive ADD COLUMN archived_at TEXT")
+            # 与外存归档查询配套的两个索引（与迁移 015 同形）。
+            self._ensure_index(
+                conn, "idx_ma_agent", "memory_archive", ("agent_profile", "archived_at")
+            )
+            self._ensure_index(
+                conn, "idx_ma_user", "memory_archive", ("user_id", "archived_at")
             )
             conn.commit()
+
+    @staticmethod
+    def _ensure_index(
+        conn: sqlite3.Connection, name: str, table: str, columns: tuple[str, ...],
+    ) -> None:
+        """按**列集合**确保索引存在（与迁移 015 同形，不是「同名就算数」）。
+
+        老版本 `_init_db` 把 ``idx_ma_user`` 建在 ``(user_id, agent_profile)`` 上，
+        而 015 建的是 ``(user_id, archived_at)`` —— 同名不同形时 ``CREATE INDEX
+        IF NOT EXISTS`` 会静默跳过，索引永远停在旧形状。这里按 ``PRAGMA index_info``
+        逐列比对，不一致就重建（幂等；索引重建不触碰任何行）。
+        """
+        existing = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)
+        ).fetchone()
+        if existing is not None:
+            got = tuple(row[2] for row in conn.execute(f'PRAGMA index_info("{name}")'))
+            if got == columns:
+                return
+            conn.execute(f'DROP INDEX IF EXISTS "{name}"')
+        conn.execute(
+            f'CREATE INDEX IF NOT EXISTS "{name}" ON {table}('
+            + ", ".join(columns)
+            + ")"
+        )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=5.0)  # busy_timeout=5000ms
@@ -1047,7 +1085,12 @@ class ImprintBackend(MemoryBackend):
     async def archive_to_external(
         self, record_id: int, reason: str,
     ) -> None:
-        """归档到 memory_archive，然后从 memories 删除。"""
+        """归档到 memory_archive，然后从 memories 删除。
+
+        ``archived_at`` **显式写入**当前时间：老库的表由自愈补列而来，那一列没有
+        DEFAULT（补列不伪造历史时间），不写就会落 NULL。
+        """
+        now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM memories WHERE id = ?", (record_id,)
@@ -1060,14 +1103,14 @@ class ImprintBackend(MemoryBackend):
                 """INSERT INTO memory_archive
                    (original_id, scope, user_id, agent_profile, category,
                     predicate, object, confidence, source, evidence_count,
-                    tier, archived_reason, is_shared, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    tier, archived_reason, is_shared, created_at, archived_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     d["id"], d["scope"], d.get("user_id"), d["agent_profile"],
                     d["category"], d["predicate"], d["object"],
                     d["confidence"], d["source"], d.get("evidence_count", 1),
                     d.get("tier", "short_term"), reason,
-                    d.get("is_shared", 0), d.get("created_at"),
+                    d.get("is_shared", 0), d.get("created_at"), now,
                 ),
             )
             conn.execute("DELETE FROM memories WHERE id = ?", (record_id,))
