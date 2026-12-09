@@ -98,6 +98,22 @@
 
 已处理的 ID 先进入内存缓冲，按周期批量写入。这样正常吞吐下不会每条消息一次磁盘写，同时崩溃最多丢失「最近一批」的落库记录——而丢失落库记录的后果只是重投时被**重新处理一次**（可接受），不会丢消息。
 
+### 4.6 台账表由启动期建表入口建出
+
+「已处理」状态的落点是运行时库的 `seen_message_ids`：主键 `(message_id, platform)`
+（不同通道的同名 id 不互相顶掉），`seen_at` 是处理完成时刻，TTL 清理按它删过期行。
+
+这张表**必须由运行时建表入口 `SessionManager.ensure_schema()` 幂等建出**，而不是在
+去重代码里顺手建：网关在**模块导入期**就会把整表读进内存
+（`run_feishu._dedup_load_from_db`），那一刻早于任何一条消息被处理、晚于
+`create_gateway()`。表不存在时首启即 `no such table`，去重悄悄退化成纯内存集合
+——进程内看不出异常，重启后才暴露成「同一条消息被回两次」。
+
+同一份 DDL 的两个载体（ADR 2026-11-26 的载体约定：`runtime.db` 不在启动时跑
+`MigrationRunner`）：`gateway/core.py::_SEEN_MESSAGE_IDS_DDL`（运行时自愈）与
+`migrations-runtime/033_seen_message_ids.sql`（可审阅契约 / repair 基线）。两处
+逐字一致由 `tests/test_runtime_seen_message_ids_schema.py` 守护。
+
 ---
 
 ## 五、崩溃与重启的恢复语义
@@ -209,6 +225,9 @@
 ```bash
 # 重启后消息接续（去重语义）
 python3 -m pytest tests/test_run_feishu_dedup_recovery.py -q
+
+# 去重台账表由启动期建表入口建出（表在 ⇒ 加载/落库/TTL 才有意义）
+python3 -m pytest tests/test_runtime_seen_message_ids_schema.py -q
 
 # 事件循环不阻塞 + 串行处理
 python3 -m pytest tests/test_run_feishu_msg_worker.py -q
