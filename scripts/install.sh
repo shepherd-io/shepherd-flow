@@ -96,7 +96,7 @@ UV_PIN_VERSION="0.12.3"
 # 为什么不从头注释抽：头必须**短**（见脚本头「为什么头要短」），而 `--help` 正文很长
 # ⇒ 正文放到文件末段，头只留摘要；抽取按标记 ⇒ 正文放哪里都不影响「首屏多黑」，
 # `--help` 输出仍逐字不变（golden diff 为空）。
-lang_is_en() { [ "${INSTALL_LANG:-zh}" = "en" ]; }
+lang_is_en() { [ "${INSTALL_LANG:-en}" = "en" ]; }
 
 lang_validate() {
   case "${INSTALL_LANG:-}" in
@@ -168,7 +168,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 lang_validate
-[ -z "$INSTALL_LANG" ] && INSTALL_LANG="zh"
+[ -z "$INSTALL_LANG" ] && INSTALL_LANG="en"
 # 委派牧笛时把语言选择传下去；显式设置的 FLUTE_INSTALL_LANG 优先。
 export SHEPHERD_INSTALL_LANG="$INSTALL_LANG"
 export FLUTE_INSTALL_LANG="${FLUTE_INSTALL_LANG:-$INSTALL_LANG}"
@@ -370,11 +370,12 @@ ask() {
 wizard_ask_install_dir() {
   if [ "$INSTALL_LANG_EXPLICIT" -eq 0 ] && [ -t 0 ] && [ -r /dev/tty ]; then
     local _lr=""
-    printf '\n🌐 Language / 语言: 1) 中文  2) English [1]: ' >&2
+    printf '\n🌐 Language / 语言: 1) 中文  2) English [2]: ' >&2
     IFS= read -r _lr </dev/tty || _lr=""
     case "$_lr" in
-      2|en|EN|English|english) INSTALL_LANG="en" ;;
-      1|zh|ZH|中文|"")         INSTALL_LANG="zh" ;;
+      1|zh|ZH|中文)             INSTALL_LANG="zh" ;;
+      2|en|EN|English|english|"") INSTALL_LANG="en" ;;
+      *)                        INSTALL_LANG="en" ;;
     esac
   fi
   if lang_is_en; then
@@ -6027,7 +6028,7 @@ exit 0
 #   --force           覆盖「已存在」的身份物料（目前只影响 `agent.handle_suffix`）。
 #                     显式授权语义：不给就永不覆盖用户写过的值。
 #   --dry-run         只说明会做什么，不落盘
-#   --lang zh|en      安装提示语言（默认 zh；也可用 SHEPHERD_INSTALL_LANG）
+#   --lang zh|en      安装提示语言（默认 en；也可用 SHEPHERD_INSTALL_LANG）
 #   -h | --help
 #
 # 身份默认值 · Identity defaults（**不立第三态**；显式给的一律尊重、绝不覆盖）
@@ -6297,7 +6298,7 @@ exit 0
 #   --invite-token TOKEN   registration token (never printed)
 #   --force                overwrite an existing identity
 #   --dry-run              show the plan without writing
-#   --lang zh|en           installer language (default zh; or SHEPHERD_INSTALL_LANG)
+#   --lang zh|en           installer language (default en; or SHEPHERD_INSTALL_LANG)
 #   -h, --help             show this help
 #
 # Environment

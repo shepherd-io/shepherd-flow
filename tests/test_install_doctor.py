@@ -811,7 +811,7 @@ def test_doctor_does_not_import_gateway(tmp_path):
 def test_doctor_usage_and_exit_code_contract_documented(tmp_path):
     """用法头里必须有 doctor（D11 的可发现性）。"""
     proc = subprocess.run(
-        ["bash", str(INSTALL_SH), "--help"], capture_output=True, text=True, check=False
+        ["bash", str(INSTALL_SH), "--lang", "zh", "--help"], capture_output=True, text=True, check=False
     )
     assert proc.returncode == 0
     assert "doctor" in proc.stdout
@@ -1282,6 +1282,7 @@ def _run_installer(
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
     }
     env.pop("SHEPHERD_PROFILE", None)
     # 自取开关一律由用例显式给出（外层环境带来的不算，见 _run_doctor 同款收敛）

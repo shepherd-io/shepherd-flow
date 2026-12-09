@@ -79,6 +79,7 @@ def _base_env(home: Path, extra: dict | None = None) -> dict:
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
         "UV_CACHE_DIR": _uv_cache_dir(),
     }
     env.update(extra or {})

@@ -550,7 +550,7 @@ def test_doctor_has_bundled_runtime_checks():
 
 
 def test_help_documents_bundle_entrypoint():
-    proc = subprocess.run(["bash", str(INSTALL_SH), "--help"], capture_output=True, text=True, check=False)
+    proc = subprocess.run(["bash", str(INSTALL_SH), "--lang", "zh", "--help"], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, _out(proc)
     for token in ("--bundle", "内置运行时", "install.sh bundle"):
         assert token in proc.stdout, f"用法里缺 {token}"

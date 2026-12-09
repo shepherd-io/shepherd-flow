@@ -69,6 +69,7 @@ def _base_env(home: Path, extra: dict | None = None) -> dict:
         "HOME": str(home),
         "SHEPHERD_HOME": str(home / ".shepherd"),
         "SHEPHERD_INSTALL_VERBOSE": "1",
+        "SHEPHERD_INSTALL_LANG": "zh",
         # 打桩开关不许从外层环境漏进来（否则用例的形态由运行者的 shell 决定）
         "SHEPHERD_OPTIONAL": "",
     }

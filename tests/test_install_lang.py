@@ -23,6 +23,23 @@ def _run(*args: str, env: dict | None = None) -> subprocess.CompletedProcess:
     )
 
 
+def test_default_language_is_english_when_no_signal(tmp_path):
+    """No flag, no env, no interactive answer ⇒ English (not Chinese, not an error)."""
+    env = {**os.environ}
+    env.pop("SHEPHERD_INSTALL_LANG", None)
+    proc = subprocess.run(
+        ["bash", str(INSTALL_SH), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "one-command installer" in proc.stdout
+    assert "一键安装" not in proc.stdout
+
+
 def test_english_help_uses_english():
     proc = _run("--lang", "en", "--help")
     assert proc.returncode == 0, proc.stderr

@@ -35,12 +35,13 @@ from shepherd.deploy import agent_provisioning  # noqa: E402
 
 def _clean_env(home: Path, **extra: str) -> dict:
     env = os.environ.copy()
-    for k in ("SHEPHERD_HANDLE_SUFFIX", "SHEPHERD_AGENT_INVITE", "SHEPHERD_HOME"):
+    for k in ("SHEPHERD_HANDLE_SUFFIX", "SHEPHERD_AGENT_INVITE", "SHEPHERD_HOME", "SHEPHERD_INSTALL_LANG"):
         env.pop(k, None)
     env.update(
         {
             "HOME": str(home),
             "SHEPHERD_HOME": str(home / ".shepherd"),
+            "SHEPHERD_INSTALL_LANG": "zh",   # 本文件断言中文 UX（默认已改为 en）
             "NO_COLOR": "1",
             "TERM": "dumb",
         }
