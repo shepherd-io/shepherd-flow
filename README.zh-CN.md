@@ -40,8 +40,15 @@ bash scripts/install.sh --profile <实例 id> --model <模型名>
 只读检查已有安装：
 
 ```bash
-bash scripts/install.sh doctor
+bash scripts/install.sh doctor          # 全量自检（只读）
+bash scripts/install.sh doctor --deps   # 只看运行期依赖闭包
 ```
+
+发布包只承诺**运行期**依赖闭包 —— 7 个包（`httpx`、`lark-oapi`、`pyyaml`、`requests`、
+`websockets`、`croniter`、`aiohttp`）由锁定清单 + bundle 自带的 `uv-cache` **离线**装好。
+`pytest` / `pytest-asyncio` / `ruff` 保持 optional，绝不进发布产物；维护者用 `uv sync --extra dev`。
+`doctor --deps` 是装完 / 升级后 / 手工卸包之后验证这条闭包的入口。
+完整契约见 [docs/design/bundled-runtime.md](docs/design/bundled-runtime.md) 第十三节「依赖契约」。
 
 ### 参与开发
 

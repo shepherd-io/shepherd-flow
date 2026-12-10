@@ -41,7 +41,7 @@
 24. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
 25. [design/flute-adapter.md](design/flute-adapter.md) — 牧笛平台适配器：投递归属（收尾归框架、模型只声明）
 26. [ADR.md](ADR.md) — 关键决策及其权衡
-27. [design/bundled-runtime.md](design/bundled-runtime.md) — 内置运行时：解释器与依赖随包分发，安装不再依赖联网
+27. [design/bundled-runtime.md](design/bundled-runtime.md) — 内置运行时（已实现）：解释器与依赖随包分发，安装不再依赖联网；§13 是**依赖契约**（只承诺运行期闭包 + `doctor --deps` 验证入口）
 28. [design/provider-endpoint.md](design/provider-endpoint.md) — 模型端点可配置：自建 / 第三方 base URL 与接口方言
 29. [design/account-identity.md](design/account-identity.md) — 智能体独立 ID（16 位）与主子关系：身份、寻址、注册与迁移
 30. [design/unified-uid.md](design/unified-uid.md) — 统一身份：内核铸币与渠道绑定（人 / 智能体同一账本，渠道 ID 只做绑定）
@@ -144,7 +144,7 @@
 | [design/unified-uid.md](design/unified-uid.md) | `src/shepherd/identity.py`、`src/shepherd/gateway/run_feishu.py`、`src/shepherd/plugins/platforms/web/`、`src/shepherd/gateway/core.py` |
 | [runbooks/identity-rollout.md](runbooks/identity-rollout.md) | `scripts/identity_rollout.py`、`src/shepherd/identity.py` |
 | [runbooks/identity-uid-cutover.md](runbooks/identity-uid-cutover.md) | `scripts/verify_unified_identity.py`、`src/shepherd/identity_store.py`、`src/shepherd/uid_res.py`、牧笛仓（跨仓迁移与解析模块） |
-| [design/bundled-runtime.md](design/bundled-runtime.md) | `scripts/install.sh`（解释器与依赖阶段）、发布构建流程 |
+| [design/bundled-runtime.md](design/bundled-runtime.md) | `scripts/install.sh`（解释器与依赖阶段 + A8/A9/A10/A11/A11b 自检）、`scripts/bundle/build.sh`（产物 + 锁定清单 + uv-cache）、`tests/test_install_bundle.py`、`tests/test_install_doctor_deps.py` |
 | [design/provider-endpoint.md](design/provider-endpoint.md) | `src/shepherd/providers/provider_dialect.py`、`src/shepherd/providers/endpoint_checks.py`、`src/shepherd/core/llm.py`、`src/shepherd/config_validator.py`、`scripts/install.sh`（身份/doctor 阶段） |
 | [ADR.md](ADR.md) | 跨模块决策（全仓库） |
 | [postmortem/](postmortem/) | 事故相关模块 |

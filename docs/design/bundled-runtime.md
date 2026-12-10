@@ -1,9 +1,18 @@
 # 内置运行时（bundled runtime）与解释器复用
 
-> 状态：待评审（未实现）
+> 状态：**已实现**（v0.1，2026-12 起随安装器与发布产物落地）
 > 适用：安装器、发布产物、牧笛（Flute）安装器
+>
+> 实现入口（**文档与本表必须与代码一致**——#16 的根因就是这张表缺失）：
+> - 构建：`scripts/bundle/build.sh` —— 下上游产物、校验 sha256、导出 `requirements.lock.txt`、预热 `uv-cache/`
+> - 安装：`scripts/install.sh` —— bundle 解析顺序 → 摘要闸门 → 解包自证 → `uv pip install --offline`
+> - 自检：`scripts/install.sh doctor` —— A8/A9（内置解释器与 uv 的版本自证）、A10/A11/A11b（依赖闭包，见 §13）；
+>   `doctor --deps` 是只跑依赖闭包那三条的收口视图
+> - 漂移闸门：`tests/test_install_bundle.py`（清单 / 后端 / 依赖集一致）、`tests/test_install_doctor_deps.py`（三态与调用点）
 
 ## 一、要解决的问题
+
+（本节记录**改造前**的形态；改动后的解析顺序见 §5。）
 
 现状：安装器把「下载」放在安装路径的关键位置上。
 
@@ -147,6 +156,8 @@ $SHEPHERD_HOME/
 6. **牧笛独立**：未装牧羊人的机器上，牧笛装成独立实例，解释器在自己的目录下
 7. **依赖漂移**：改一条依赖不重建 bundle，CI 必须红
 8. **幂等**：重复执行安装器不重建已存在的 tools 与 venv，末态一致
+9. **依赖闭包可验证**：`doctor --deps` 在装好的实例上全绿；手工 `uv pip uninstall` 掉任一运行期包后，
+   `doctor --deps` 必须 `[FAIL]` 并指向修法（见 §13）
 
 ## 十一、风险与取舍
 
@@ -161,3 +172,89 @@ $SHEPHERD_HOME/
 - 与「安装器自给自足（自取 uv + 自取 Python）」相比，本方案把「自取」换成「自带」：前提从「能联网」变成「拿得到 bundle」
 - 与「框架不内置牧笛」一致：bundle 只含牧羊人自己的运行时，不含牧笛代码
 - 牧笛安装器同步改用 3.14.7，并新增「复用宿主框架解释器」一步；CI 矩阵增加 3.14.7
+
+## 十三、依赖契约（发布包到底承诺什么）
+
+**一句话**：发布包承诺的是**运行期闭包** —— `pyproject.toml` 的 7 个运行期依赖由锁定清单
+（`requirements.lock.txt`，由 `uv export --no-dev --no-emit-project --frozen` 从 `uv.lock` 投影、
+带 hash）唯一确定，并随 bundle 的 `uv-cache/` **离线**装进实例 venv。测试与 lint 工具**不属于发行物**。
+
+这一节是 issue #16 的直接答复，也是「文档漂移」的止损点：状态、实现入口、边界条件都写在这里，
+代码变了不改这一节 = 文档失真（会再问一次同样的问题）。
+
+### 13.1 四个问题的直接答案
+
+**问 1：发布包只承诺运行期依赖吗？**
+是。运行期依赖共 7 个：`httpx`、`lark-oapi`、`pyyaml`、`requests`、`websockets`、`croniter`、`aiohttp`
+（= `pyproject.toml [project].dependencies`）。`scripts/bundle/build.sh` 用
+`uv export --frozen --format requirements-txt --no-dev --no-emit-project` 生成锁定清单
+（`uv.lock` 是依赖集的**唯一出处**，build 只做投影、不重新解析），清单与 `uv-cache/` 一起进 bundle；
+安装期 `UV_CACHE_DIR=<bundle>/uv-cache uv pip install --offline -r requirements.lock.txt`。
+发行物里**没有任何 dev 工具** —— 不是遗漏，是 `--no-dev` 的显式契约。
+
+**问 2：pytest / pytest-asyncio / ruff 怎么办？**
+保持 optional（`[project.optional-dependencies].dev`），**不进发布包**：体积与攻击面都不划算。
+维护者用自己的一份环境：
+
+```bash
+uv sync --extra dev          # 或：pip install -e ".[dev]"
+```
+
+版本是刻意的 pin（`pytest==9.1.1`、`pytest-asyncio==1.4.0`），升级是**一次显式动作**、要跑完整 CI，
+不随大版本自动漂（理由见 `pyproject.toml` 那段注释：收集期行为随大版本变化）。
+
+**问 3：装完去哪里验证「依赖真的齐了」？**
+
+```bash
+bash <检出>/scripts/install.sh doctor --deps
+```
+
+> 设计稿写的入口是 `shepherd doctor --deps`；本仓的 doctor 实体是**安装器子命令**
+> （`scripts/install.sh doctor`）—— 智能体起不来时它必须还能跑，不能依赖网关进程、不能 import 网关。
+> `--deps` 是全量 doctor 的**收口视图**：只跑下面三条，且与全量 doctor **共用同一份实现**
+> （两套判据迟早漂移成「一个说绿、一个说红」）。
+
+它在**实例自己的 venv** 里做两件事（无网可复现、只读、不写任何文件）：
+
+1. `uv pip check --python <实例 venv>/bin/python` —— 已装包之间的版本约束互相满足吗；
+2. 逐个 `import` 7 个运行期**顶层包**：`httpx` `lark_oapi` `yaml` `requests` `websockets` `croniter` `aiohttp`
+   （导入名表 `BUNDLE_IMPORT_NAMES` 与发行名**逐位对应**：`pyyaml`→`yaml`、`lark-oapi`→`lark_oapi`；
+   测试钉住两条清单不许漂）。
+
+**问 4：安装期与安装后的失败语义？**
+
+- **安装期已经清晰失败**：bundle 路径全程 `uv pip install --offline`。缺锁定清单 / 缺 `uv-cache` /
+  cache 与清单漂移各自 `exit 23`（`EXIT_BUNDLE_OFFLINE`），并附「重建 bundle」的修法 ——
+  刻意**不静默联网**（宁可失败，也不悄悄下载）。
+- **安装后必须硬失败**：doctor 的 A11 只要有**一个**运行期包导入不了 ⇒ `[FAIL]` + 退出码 1。
+  `WARN` 只留给「cache 目录不在」—— 那玩意只影响离线重装 / 升级，不挡正在跑的实例，判死会让
+  一次重装把用户吓成「装坏了」。
+
+### 13.2 三条判据的分级
+
+- **A10 离线依赖**：`uv-cache/` 目录在（`install.json` 记的路径）⇒ `[OK]`；不在 / 未记录 ⇒ `[WARN]`（**永不 FAIL**）
+- **A11 依赖闭包**：7 个顶层包全部可导入 ⇒ `[OK]`；任一失败 ⇒ `[FAIL]`（硬判据），并给一条**可复制**的修法
+  （`--dir <落点> --bundle <产物>`，或重建 bundle）；解释器跑不起来（非零退出）也按 `[FAIL]` 处理
+  —— 判不了就是不通，不许默认通过
+- **A11b 依赖一致性**：`uv pip check` 通过 ⇒ `[OK]`；不通过 ⇒ `[WARN]`（元数据级信号，不是导入级硬失败）；
+  uv 取不到 ⇒ `[WARN]`「取不到」（不猜，也不假装通过）
+- **实例解释器根本不存在** ⇒ A11 `[WARN]`「取不到」。还没装的东西不算坏；A11b 在这种情况下**不再刷一行**
+  （同一件事不许报两遍）
+
+### 13.3 为什么「真 import」而不是只看 dist-info
+
+半途失败的 `pip install` 会留下「元数据在、文件缺」的形态；`uv pip check` 看的是元数据，
+对这种残缺无能为力。只有真 `import` 才能回答「能不能跑起来」——所以 A11 是 import、A11b 才看元数据，
+两者的分级也不同（import 失败 = 一定跑不起来 ⇒ FAIL；元数据不一致 = 可能还能跑 ⇒ WARN）。
+
+### 13.4 改依赖之后的维护者清单
+
+```bash
+bash scripts/bundle/build.sh --lock-only            # 重导锁定清单（uv export）
+bash scripts/bundle/build.sh                        # 重建 bundle（含 uv-cache 预热）
+pytest tests/test_install_bundle.py tests/test_install_doctor_deps.py -q
+bash scripts/install.sh doctor --deps               # 在目标实例上复核
+```
+
+漏掉任一步的后果都由闸门兜住：清单与 pyproject 不一致 ⇒ `test_install_bundle.py` 红；
+导入名表与依赖集不一致 ⇒ `test_install_doctor_deps.py` 红；实例里缺包 ⇒ `doctor --deps` 红。
