@@ -292,6 +292,73 @@ _SCHEMA = (
         updated_at  TEXT NOT NULL
     )
     """,
+    # ── 邮箱邀请（#18 MVP）· Email invitations ─────────────────────────
+    # 「把人预置进项目」的待办行：管理员按邮箱导入 → 首次可信登录认领。
+    # 语义与纪律见 ``identity_invitations.py`` 与 ``docs/design/email-invitations.md``：
+    #   - uid 在**导入时**就铸好（D2），认领时只绑 ``sub``，不再铸号；
+    #   - ``state``（邀请本身）与 ``membership_state``（跨库授予的 saga 进度）**分开**，
+    #     因为 ``project_members`` 在 flow.db，两库不是一个事务（D3）。
+    """
+    CREATE TABLE IF NOT EXISTS identity_invitations (
+        id               TEXT PRIMARY KEY,
+        tenant           TEXT NOT NULL,
+        email_norm       TEXT NOT NULL,
+        email_raw        TEXT NOT NULL DEFAULT '',
+        uid              TEXT NOT NULL,
+        project_id       TEXT NOT NULL DEFAULT '',
+        role             TEXT NOT NULL DEFAULT 'developer',
+        invited_by       TEXT NOT NULL DEFAULT '',
+        state            TEXT NOT NULL DEFAULT 'pending',
+        membership_state TEXT NOT NULL DEFAULT 'pending',
+        idempotency_key  TEXT NOT NULL DEFAULT '',
+        expires_at       TEXT NOT NULL DEFAULT '',
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL,
+        claimed_at       TEXT,
+        claimed_sub      TEXT NOT NULL DEFAULT '',
+        claim_issuer     TEXT NOT NULL DEFAULT '',
+        revoked_at       TEXT,
+        revoked_by       TEXT NOT NULL DEFAULT '',
+        revoke_reason    TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY (uid) REFERENCES identities(uid)
+    )
+    """,
+    # 同一 (租户, 邮箱, 项目) 同时只能有**一条** pending —— 重复导入是更新不是长新行。
+    # 用部分唯一索引：撤销 / 过期 / 已认领的历史行必须能与新邀请并存（撤销后重新邀请）。
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_identity_invitations_pending
+        ON identity_invitations(tenant, email_norm, project_id)
+        WHERE state = 'pending'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_identity_invitations_lookup
+        ON identity_invitations(tenant, email_norm, state)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_identity_invitations_uid
+        ON identity_invitations(uid)
+    """,
+    # 幂等键（非空时唯一）：批量重试不会重复建邀请。
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_identity_invitations_idem
+        ON identity_invitations(idempotency_key)
+        WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''
+    """,
+    # 追加表：邀请生命周期与跨库授予的每一步留痕（不 UPDATE 旧行、不 DELETE）。
+    """
+    CREATE TABLE IF NOT EXISTS identity_invitation_events (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        invitation_id TEXT NOT NULL,
+        event         TEXT NOT NULL,
+        actor         TEXT NOT NULL DEFAULT '',
+        detail        TEXT NOT NULL DEFAULT '',
+        at            TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_identity_invitation_events
+        ON identity_invitation_events(invitation_id, id)
+    """,
 )
 
 

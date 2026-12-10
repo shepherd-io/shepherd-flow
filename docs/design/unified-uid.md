@@ -120,7 +120,14 @@ updated_at, revoked_at, recorded_at, reason)`。
 迁移期把旧身份（`<framework>:<profile>`）映射到 uid：`(framework, profile, uid, created_at, updated_at)`，
 主键 `(framework, profile)`。收发双向解析别名，新写入只写 uid；稳定后只读保留，供老对端继续寻址。
 
-> 五张表是一个整体：`identity_store.IdentityStore()` 首次连接即 `CREATE TABLE IF NOT EXISTS`
+### 4.6 邮箱邀请 `identity_invitations` + `identity_invitation_events`
+
+「把人预置进项目」的待办行（`pending → claimed / revoked / expired`）与它的追加审计表。
+uid 在导入时就铸好，认领只绑 `sub`；成员资格落在 flow.db，跨库授予由
+`identity_invitations.reconcile` 补偿。字段、索引与 D1–D8 决策见
+[email-invitations](email-invitations.md) —— 这里不重复，避免两处各写一版。
+
+> 身份账本是一个整体：`identity_store.IdentityStore()` 首次连接即 `CREATE TABLE IF NOT EXISTS`
 > 全部建好（纯加法，不 ALTER 任何既有库）。
 
 ---

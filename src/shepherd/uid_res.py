@@ -137,6 +137,7 @@ class UIDRes:
         handle: str | None = None,
         created_by: str = "",
         binding_only: bool = False,
+        scope: str | None = None,
     ) -> ResolveResult:
         """解析一条入站事件的归属 · Resolve an inbound event to a uid.
 
@@ -152,6 +153,9 @@ class UIDRes:
             binding_only: 跳过「uid 直通」与「handle 匹配」两级，**只认绑定**。
                 ``local`` 级 claim（如 Web 用户名）必须开它：uid 与 handle 是全局
                 命名空间，一个恰好长得像 uid 的用户名不该被当成某个人的全局地址。
+            scope: 铸号时写进绑定行的稳定范围（缺省按 :func:`claim_scope` 推导）。
+                ``email`` 这类**跨租户会被混为一谈**的标识必须显式传 ``tenant``
+                —— 同一邮箱在租户 A / B 是两个 uid。
 
         Returns:
             :class:`ResolveResult` —— ``uid is None`` 表示未识别（已记审计行）。
@@ -230,6 +234,7 @@ class UIDRes:
                 display_name=display_name,
                 handle=handle,
                 created_by=created_by,
+                scope=scope,
             )
             if created is not None:
                 return created
@@ -265,6 +270,7 @@ class UIDRes:
         display_name: str,
         handle: str | None,
         created_by: str,
+        scope: str | None = None,
     ) -> ResolveResult | None:
         """未命中 + ``allow_create`` ⇒ 铸 uid + 写 identities + 写绑定.
 
@@ -303,7 +309,9 @@ class UIDRes:
                     )
                     return None
                 record = self._mint_identity(kind, display_name=display_name, handle=handle)
-                store.bind(channel, claim, value, record.uid, created_by=created_by)
+                store.bind(
+                    channel, claim, value, record.uid, scope=scope, created_by=created_by
+                )
                 # 同一次事件里的其余 claim：**只补新键**，已指向别人的一律跳过
                 # （弱标识不自动合并 —— 抢别人的绑定等于偷偷并号）。
                 for extra_claim, extra_value in pairs[1:]:
@@ -316,7 +324,12 @@ class UIDRes:
                         continue
                     try:
                         store.bind(
-                            channel, extra_claim, extra_value, record.uid, created_by=created_by
+                            channel,
+                            extra_claim,
+                            extra_value,
+                            record.uid,
+                            scope=scope,
+                            created_by=created_by,
                         )
                     except BindingConflict:
                         logger.debug(
@@ -377,6 +390,7 @@ def resolve(
     handle: str | None = None,
     created_by: str = "",
     binding_only: bool = False,
+    scope: str | None = None,
     store: IdentityStore | None = None,
     db_path: str | None = None,
 ) -> ResolveResult:
@@ -394,6 +408,7 @@ def resolve(
             handle=handle,
             created_by=created_by,
             binding_only=binding_only,
+            scope=scope,
         )
 
 
