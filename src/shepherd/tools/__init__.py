@@ -13,7 +13,12 @@ from .process_tool import process
 from .terminal import terminal
 from .web_search import web_search
 from .write_file import write_file
-from .write_signal import write_signal, set_backend as write_signal_set_backend
+from .write_signal import (
+    write_signal,
+    set_backend as write_signal_set_backend,
+    require_bound as write_signal_require_bound,
+    is_bound as write_signal_is_bound,
+)
 from .patch_tool import patch_tool
 from .todo_tool import todo_tool, reset_store as todo_reset
 from .db_query import db_query_tool
@@ -57,7 +62,8 @@ from .project_tool import (
 __all__ = [
     "read_file", "search_files_tool", "send_message", "terminal", "process",
     "web_search",
-    "write_file", "write_signal", "write_signal_set_backend", "patch_tool",
+    "write_file", "write_signal", "write_signal_set_backend",
+    "write_signal_require_bound", "write_signal_is_bound", "patch_tool",
     "todo_tool", "todo_reset", "db_query_tool",
     "STORY_TOOL_DEF", "set_bind_callbacks", "story_set_locale",
     "STORY_FLOW_TOOL_DEF", "set_advance_callbacks",

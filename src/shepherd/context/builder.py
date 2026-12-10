@@ -37,6 +37,22 @@ if TYPE_CHECKING:
     from ..gateway.tool_use_enforcer import ToolUseEnforcer
 
 
+# ── 共享层「第二读源」的行视图 ────────────────────────────────
+@dataclass(frozen=True)
+class LegacySignal:
+    """``memories`` 表 ``layer='shared'`` 的一行，注入用视图。
+
+    ``id`` / ``created_at`` 是 keyset 游标的两元组真源 —— 缺了它们游标永远
+    推不动，同一批信号每轮重复注入（#15 评审 §2.1 第 4 条）。
+    """
+
+    source_agent: str
+    predicate: str
+    object: str
+    id: int = 0
+    created_at: str = ""
+
+
 # ── 边界规则常量（根据 mode 动态注入）──────────────────
 # Boundary rules injected dynamically based on mode
 # mode 的唯一来源 = profile.yaml 顶层 developer_mode 显式开关（v2.5，
@@ -259,30 +275,58 @@ class ContextBuilder:
         self._flow_instructions_text = text
 
     def _inject_shared_signals(self, agent_profile: str) -> str:
-        """Pull unread shared memories for *agent_profile* via cursor.
+        """Pull unread shared memories for *agent_profile* via **two keyset cursors**.
 
-        Queries BOTH shared_memories table (v1.2 scope model) AND
-        memories table with layer='shared' (write_signal path).
-        Deduplicates by object content.
+        Reads BOTH ``shared_memories`` (v1.2 scope model) and ``memories`` with
+        ``layer='shared'`` (the ``write_signal`` path).
+
+        🔴 **Two independent cursors, not one.** The two tables differ in id
+        domain (uuid text vs integer autoincrement) *and* in time semantics
+        (``shared_memories.created_at`` is ``CURRENT_TIMESTAMP`` = UTC,
+        ``memories.created_at`` is ``datetime('now','localtime')`` = local). One
+        cursor shared by both meant: (a) with only legacy rows the cursor never
+        moved ⇒ the first 20 rows were re-injected every turn while row 21 was
+        unreachable forever; (b) as soon as a v1.2 row advanced it, every legacy
+        row older than that timestamp was skipped permanently (#15 §2.2).
+        Each source now advances only its own cursor, in its own time base.
+
+        Cursor keys: ``<profile>`` for ``shared_memories``,
+        ``<profile>|legacy`` for the legacy source (:func:`legacy_cursor_key`).
+
+        ⚠️ Structural endgame (not this task): ``shared_memories`` should become
+        the single source of truth, the legacy read path deleted, and three of
+        the four defects fixed here disappear structurally. Tracked as the
+        follow-up minor.
         """
         import logging
         logger = logging.getLogger("shepherd.context.inject")
-        
-        from ..memory.cursor import UnreadCursor
+
+        from ..memory.cursor import UnreadCursor, legacy_cursor_key
         from ..memory.shared import SharedMemoryManager
 
         mgr = SharedMemoryManager(self.db_path)
         cursor_mgr = UnreadCursor(self.db_path)
 
-        cursor = cursor_mgr.get(agent_profile)
-        memories = mgr.get_unread(agent_profile, cursor, limit=20)
+        # ── 读源 ①：shared_memories（v1.2 作用域模型）──
+        v12_ts, v12_id = cursor_mgr.get_state(agent_profile)
+        memories = mgr.get_unread(agent_profile, v12_ts, limit=20, after_id=v12_id)
 
-        # 同时从 memories 表拉取 write_signal 写入的共享信号（向后兼容）
+        # ── 读源 ②：memories(layer='shared')（write_signal 的写入侧）──
+        # 定向信号必须按收件人过滤；写入侧 memory_backend.write_signal 早已落了
+        # target_agent，读侧漏了这条 ⇒ A 写给 B 的信号会进 C 的完整上下文（#15 第 3 条）。
+        legacy_key = legacy_cursor_key(agent_profile)
+        legacy_ts, legacy_id = cursor_mgr.get_state(legacy_key)
         seen_objects = {m.object for m in memories}
-        legacy = self._query_legacy_signals(agent_profile, cursor, seen_objects)
+        legacy, legacy_next = self._query_legacy_signals(
+            agent_profile, legacy_ts, legacy_id, seen_objects
+        )
 
         all_memories = list(memories) + legacy
-        logger.info(f"inject agent={agent_profile} cursor={cursor} v12={len(memories)} legacy={len(legacy)} total={len(all_memories)}")
+        logger.info(
+            "inject agent=%s v12_cursor=(%s,%s) v12=%d legacy_cursor=(%s,%s) legacy=%d total=%d",
+            agent_profile, v12_ts, v12_id, len(memories),
+            legacy_ts, legacy_id, len(legacy), len(all_memories),
+        )
 
         if not all_memories:
             return ""
@@ -293,54 +337,92 @@ class ContextBuilder:
                 f"- [{m.source_agent}] **{m.predicate}**: {m.object}"
             )
 
-        # Advance cursor to the latest memory timestamp that was actually read.
-        # This prevents the race condition where a concurrent write between
-        # the query and cursor update gets permanently missed.
-        max_ts = cursor  # fallback: don't go backwards
-        for m in all_memories:
-            if hasattr(m, 'created_at') and m.created_at:
-                if m.created_at > max_ts:
-                    max_ts = m.created_at
-        cursor_mgr.update(agent_profile, ts=max_ts)
+        # ── 分别推进两个游标 ──
+        # 只推进「本次真的读到了行」的那个源：另一个源一行动都没读，推进它
+        # 等于伪造进度（正是单游标时代丢信号的那类错误）。
+        # 行已按 (created_at, id) ASC 排序 ⇒ 最后一行就是新的 keyset。
+        # 读满 LIMIT 也安全：下一次从最后一行接着读，第 21 条不会被饿死。
+        if memories:
+            last = memories[-1]
+            cursor_mgr.advance(
+                agent_profile,
+                created_at=last.created_at or v12_ts,
+                # 排序键是 rowid（seq），不是 uuid 形态的 id —— 见 memory/shared.py
+                last_id=str(getattr(last, "seq", "") or ""),
+            )
+        if legacy_next is not None:
+            cursor_mgr.advance(
+                legacy_key,
+                created_at=legacy_next[0] or legacy_ts,
+                last_id=str(legacy_next[1]),
+            )
 
         return "\n".join(lines) + "\n"
 
     def _query_legacy_signals(
-        self, agent_profile: str, cursor: str, seen_objects: set
-    ) -> list:
-        """Query memories table for layer='shared' signals (write_signal path).
-        
-        Returns list of SharedMemory-like objects, deduplicated against seen_objects.
+        self,
+        agent_profile: str,
+        cursor_ts: str,
+        cursor_id: str,
+        seen_objects: set,
+    ) -> tuple[list, tuple[str, int] | None]:
+        """Query ``memories`` for ``layer='shared'`` signals (the ``write_signal`` path).
+
+        Returns ``(signals, next_cursor)``:
+
+        * ``signals`` — ``LegacySignal`` rows to inject (deduplicated against
+          *seen_objects*), in ``(created_at, id)`` ascending order;
+        * ``next_cursor`` — ``(created_at, id)`` of the **last row actually read**
+          (``None`` when nothing was read). It is deliberately the last *read*
+          row, not the last *kept* row: a row dropped as a duplicate still
+          consumed a ``LIMIT`` slot, and if all 20 slots were dropped the cursor
+          would stand still and rows 21+ would starve forever.
+
+        Two fixes over the previous version, both required for correctness:
+
+        1. **Recipient filter** — ``(target_agent IS NULL OR target_agent = ?)``.
+           Without it a directed signal written to agent B lands in agent C's
+           full context: the isolation boundary is on the write side
+           (``memory_backend.write_signal`` stores ``target_agent``) and was
+           simply missing on the read side.
+        2. **Keyset** — ``created_at > ? OR (created_at = ? AND id > ?)``, with
+           ``ORDER BY created_at, id``. ``memories.id`` is INTEGER, so the id
+           half is compared numerically (``CAST`` keeps the parameter from being
+           read as text by a numeric-affinity column).
         """
+        import json
         import logging
         import os
         import sqlite3
-        from collections import namedtuple
 
         logger = logging.getLogger("shepherd.context.legacy")
-        LegacySignal = namedtuple("LegacySignal", ["source_agent", "predicate", "object"])
 
         try:
             conn = sqlite3.connect(os.path.expanduser(self.db_path))
             conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                """SELECT agent_profile, predicate, object, created_at
-                   FROM memories
-                   WHERE layer = 'shared'
-                     AND created_at > ?
-                   ORDER BY created_at ASC
-                   LIMIT 20""",
-                (cursor,),
-            ).fetchall()
-            conn.close()
-            logger.info(f"legacy query: agent={agent_profile} cursor={cursor} found={len(rows)}")
+            try:
+                rows = conn.execute(
+                    """SELECT id, agent_profile, predicate, object, created_at
+                       FROM memories
+                       WHERE layer = 'shared'
+                         AND (target_agent IS NULL OR target_agent = ?)
+                         AND (created_at > ? OR (created_at = ? AND id > CAST(? AS INTEGER)))
+                       ORDER BY created_at ASC, id ASC
+                       LIMIT 20""",
+                    (agent_profile, cursor_ts, cursor_ts, str(cursor_id or "0")),
+                ).fetchall()
+            finally:
+                conn.close()
+            logger.info(
+                "legacy query: agent=%s cursor=(%s,%s) found=%d",
+                agent_profile, cursor_ts, cursor_id, len(rows),
+            )
 
             results = []
             for row in rows:
                 obj = row["object"]
                 # 解包 JSON 包裹：{"s": "summary", "p": "..."} → summary
                 try:
-                    import json
                     parsed = json.loads(obj)
                     if isinstance(parsed, dict) and "s" in parsed:
                         obj = parsed["s"]
@@ -354,10 +436,16 @@ class ContextBuilder:
                     source_agent=row["agent_profile"],
                     predicate=row["predicate"],
                     object=obj,
+                    id=row["id"],
+                    created_at=row["created_at"],
                 ))
-            return results
-        except Exception:
-            return []
+            next_cursor = (
+                (rows[-1]["created_at"], int(rows[-1]["id"])) if rows else None
+            )
+            return results, next_cursor
+        except Exception as exc:  # noqa: BLE001 - 注入失败不得让上下文构建失败
+            logger.warning("legacy query failed (agent=%s): %s", agent_profile, exc)
+            return [], None
 
     async def build(
         self,

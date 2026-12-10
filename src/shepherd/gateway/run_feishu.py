@@ -1201,6 +1201,22 @@ RUNTIME_DB_PATH = get_runtime_db_path()
 
 backend = ImprintBackend(db_path=get_memory_db_path())
 
+# ── 共享记忆写入层接线 · Wire write_signal to the real backend (#15 item 1) ──
+# 🔴 这里**必须**绑定：``tools/write_signal.py`` 的 backend 是模块级注入槽，
+#    在本次修复之前 ``src/`` 内**零调用** ⇒ 生产路径永远返回
+#    「Error: write_signal backend not initialized」，共享记忆层从未通电。
+#    ``require_bound()`` 紧跟在绑定之后：将来谁删了上面这行，进程会在**启动时**
+#    就炸（fail fast），而不是等模型第一次调用工具才暴露。
+#    进程模型前提（为什么模块级全局够用）：飞书是每 profile 一进程；
+#    网页是单 profile 一进程但进程内并发跑轮次，两轮读到的是同一个后端。
+from shepherd.tools.write_signal import (  # noqa: E402 - 与上方装配段同层
+    require_bound as _write_signal_require_bound,
+    set_backend as _write_signal_set_backend,
+)
+
+_write_signal_set_backend(backend, PROFILE)
+_write_signal_require_bound("gateway/run_feishu")
+
 # ── Tool-Use Enforcement ──
 _tool_use_enforcer = ToolUseEnforcer.from_profile_config(_profile_config)
 
