@@ -1154,6 +1154,14 @@ async def _run_turn(
     🔴 必须放线程里：agent 的工具（terminal / 子进程）是**同步阻塞**的，
     直接在事件循环里跑会把 SSE、静态页、健康检查一起堵死 —— 连 agent 自己
     ``curl`` 本机都会卡住。
+
+    ⚠️ **已知限制：本通道天然并发**（`create_task` + `run_in_executor`，同一进程里
+    多个 run 交错）。因此投递/归因**只能读本次 run 自己的结局**（
+    `RunOutcome` 返回值或 `core.loop.current_outcome()` 这个 ContextVar），绝不能回头
+    读模块级 `last_exit_reason()` —— 那是「单 worker 串行」时代的通道，被后完成的那次
+    run 覆盖后，慢任务的 ⏸ 信封会盖到快任务的回复上。护栏用例：
+    ``tests/test_gateway_abnormal_exit.py::test_concurrent_runs_do_not_cross_exit_reason``。
+    设计：docs/design/core-loop.md §十一 ⑤。
     """
     try:
         await asyncio.get_running_loop().run_in_executor(None, _run_turn_sync, gateway, raw)

@@ -333,7 +333,6 @@ commands:
   interrupt_too_late: "⏹ 未及中断：当前任务已经跑完了（停止指令没有作用到它）"
   processing: "⏳ 处理中..."
   timeout: "抱歉，处理超时了。请再试一次？"
-  empty_response: "我这次没有产出有效回复（模型返回空内容），请重试。"
   hard_timeout_event_stalled: "⏱️ 本轮处理被停止等待（框架事件）\n· 发生了什么：连续 {seconds} 秒没有任何进展（轮次与工具都没再回来，累计 {elapsed} 秒）\n· 关键事实：已跑 {turns} 轮 / {tools} 次工具调用\n· ⚠️ 影响：本轮没有产出可交付的结论\n· 你可以：重发这条消息（我会重新处理）"
   hard_timeout_event_capped: "⏱️ 本轮处理被停止等待（框架事件）\n· 发生了什么：用时到达上限（已有进展也停止续期，累计 {elapsed} 秒）\n· 关键事实：已跑 {turns} 轮 / {tools} 次工具调用\n· ⚠️ 影响：本轮没有产出可交付的结论\n· 你可以：重发这条消息（我会重新处理）"
   hard_timeout_event_delivered: "⏱️ 本轮处理超过了 {seconds} 秒阈值（框架事件）\n· 发生了什么：整轮用时 {elapsed} 秒，超过阈值后我停止了等待\n· 关键事实：已跑 {turns} 轮 / {tools} 次工具调用\n· ⚠️ 影响：**结论已在上一条发出** —— 成果未丢弃，不需要重试\n· 你可以：若没看到上一条结论，重发这条消息"
@@ -518,8 +517,18 @@ loop:
   # Continuation instruction after an output-cap cutoff (finish_reason=length).
   length_continuation: "[framework-reminder] 上一次调用在思考阶段就用满了输出预算，没能产出答复。现在只做一件事：直接输出结论或最终结果。不要复述推理过程，不要开始新的工作。"
   # 空返回的用户可见解释句（投递层用它替代空白）· user-visible empty-reply explanations
+  # 三种病因分开说（设计：docs/design/core-loop.md §十一）：
+  #   输出预算耗尽（finish=length）· 真·空返回 · 轮次预算耗尽（max_turns 用尽）
   empty_budget_exhausted: "⚠️ 本轮在给出答复前就用满了输出预算，所以没有内容可以展示。再发一条消息（例如「继续」），我会接着往下走。"
   empty_genuine: "⚠️ 本轮没有产出任何内容。请把消息再发一次；如果反复出现，可以把请求说得更短更具体一些。"
+  max_turns_no_text: "⏸ 轮次预算耗尽：本轮模型没来得及留下收尾文字，因此没有最终结论。"
+  # 预留收尾轮的框架消息（最后一轮不给工具，强制产出文本）· close-out nudge.
+  closeout_nudge: "[framework-reminder] 本轮预算即将用完。现在只做一件事：直接输出结论或当前进度，不要调用任何工具，不要开始新的工作。"
+  # 异常出口信封（⏸ / ⏹）· abnormal-exit envelope（**绝不含完成标识**）
+  exit_max_turns_notice: "⏸ 轮次预算耗尽（已用满 {max_turns} 轮）—— 以下是进度，不是最终结论。"
+  exit_interrupted_notice: "⏹ 已停止 —— 以下是进度，不是最终结论。"
+  tool_summary_line: "已完成工具：{tools}"
+  exit_continue_hint: "回复「继续」，我会用新预算接着跑；已经完成的部分不会重做。"
   # 中途注入（steering）的通道说明 —— 进系统提示，教模型只信这对标记
   # 标记常量见 core/loop.py STEER_MARKER_OPEN/CLOSE，与语言无关 ⇒ **不硬写进语言文件**：
   # 文案里只用 {marker_open} / {marker_close} 占位（窄豁免，见 locales.py

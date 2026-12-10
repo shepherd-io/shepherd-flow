@@ -337,7 +337,6 @@ commands:
   interrupt_too_late: "⏹ Too late to interrupt — the current task had already finished"
   processing: "⏳ Processing..."
   timeout: "Sorry, timed out. Please try again."
-  empty_response: "I didn't produce a valid reply this time (model returned empty content). Please retry."
   hard_timeout_event_stalled: "⏱️ This turn's processing was stopped waiting (framework event)\n· What happened: no progress for {seconds}s straight (no new turn and no tool came back; {elapsed}s total)\n· Key facts: {turns} turns / {tools} tool calls so far\n· ⚠️ Impact: this turn produced no deliverable conclusion\n· You can: resend this message (I will process it again)"
   hard_timeout_event_capped: "⏱️ This turn's processing was stopped waiting (framework event)\n· What happened: the time cap was reached (no further extension even while progressing; {elapsed}s total)\n· Key facts: {turns} turns / {tools} tool calls so far\n· ⚠️ Impact: this turn produced no deliverable conclusion\n· You can: resend this message (I will process it again)"
   hard_timeout_event_delivered: "⏱️ This turn exceeded the {seconds}s threshold (framework event)\n· What happened: the turn took {elapsed}s; I stopped waiting after the threshold\n· Key facts: {turns} turns / {tools} tool calls so far\n· ⚠️ Impact: **the conclusion was already sent in the previous message** — nothing was dropped, no retry needed\n· You can: resend this message if you did not see that conclusion"
@@ -524,8 +523,18 @@ loop:
   # Continuation instruction after an output-cap cutoff (finish_reason=length).
   length_continuation: "[framework-reminder] Your previous attempt hit the output limit while still reasoning, so it produced no answer. Answer NOW: output only the conclusion / the final result for the request above. Do not repeat your reasoning, do not start new work."
   # 空返回的用户可见解释句（投递层用它替代空白）· user-visible empty-reply explanations
+  # 三种病因分开说（设计：docs/design/core-loop.md §十一）：
+  #   输出预算耗尽（finish=length）· 真·空返回 · 轮次预算耗尽（max_turns 用尽）
   empty_budget_exhausted: "⚠️ This turn ran out of output budget before producing any answer, so there is nothing to show. Send a short message (for example \"continue\") and I will carry on from here."
   empty_genuine: "⚠️ This turn produced an empty reply. Please send your message again — if it keeps happening, try a shorter or more specific request."
+  max_turns_no_text: "⏸ Turn budget exhausted: the model left no closing text this turn, so there is no final answer."
+  # 预留收尾轮的框架消息（最后一轮不给工具，强制产出文本）· close-out nudge.
+  closeout_nudge: "[framework-reminder] This run's budget is almost spent. Do exactly one thing now: output your conclusion or your current progress. Do not call any tool, do not start new work."
+  # 异常出口信封（⏸ / ⏹）· abnormal-exit envelope（**绝不含完成标识**）
+  exit_max_turns_notice: "⏸ Turn budget exhausted ({max_turns} turns used) — what follows is progress, not a final answer."
+  exit_interrupted_notice: "⏹ Stopped — what follows is progress, not a final answer."
+  tool_summary_line: "Tools completed: {tools}"
+  exit_continue_hint: "Reply continue and I will carry on with a fresh budget; completed work will not be redone."
   # Mid-turn steering channel note (system prompt) — teaches the model to trust
   # only the exact marker pair. The marker is a protocol constant (core/loop.py
   # STEER_MARKER_OPEN/CLOSE) ⇒ never hardcoded in a locale file: use the

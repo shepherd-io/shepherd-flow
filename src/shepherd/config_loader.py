@@ -101,12 +101,13 @@ DEFAULT_CONFIG: dict = {
     "runtime": {
         # 单会话最大轮次 · Max reasoning turns per session.
         # 20 → 60（2026-09）：原值 20 是**测试期刻意压低**的，目的是控制 token 成本；
-        # 实测发现 20 步对稍长的任务偏低——执行到一半就因轮次耗尽被切断。放宽到 60，
-        # 与真实任务长度匹配。调整时机：最迟须在开源仓库公开前完成；若长任务压测顺利，
-        # 可进一步放宽到校验上限 MAX_TURNS_MAX（100，见 config_validator）。
+        # 实测发现 20 步对稍长的任务偏低——执行到一半就因轮次耗尽被切断。
+        # 60 → 120（2026-12）：异常出口复盘（GitHub #17）实测「160 次工具调用烧穿
+        # 60 轮」，正常长任务被预算切断的比例偏高。放宽到 120，与「一次性可跑完一个
+        # 交付单元」的真实任务长度匹配；硬闸仍在校验上限 MAX_TURNS_MAX（200）之内。
         # 本层保证始终提供该值（Profile 未显式配置时继承），Profile 级
         # runtime.max_turns 优先级更高（三层合并：profile > shared > defaults）。
-        "max_turns": 60,
+        "max_turns": 120,
         # ── 输出截断后的续写次数上限 · Continuations after an output-cap cutoff ──
         # 场景：`finish_reason=length`（输出预算被思考吃满、答案区为空）。此时
         # **原样重试必然再犯**（同样的上下文、同样的预算），正确处置是附一条
@@ -114,6 +115,13 @@ DEFAULT_CONFIG: dict = {
         # 重复同一件事）。`0` = 关闭续写（截断即判空）。
         # 设计：llm-empty-response-truncation-v1（D3 截断分流）
         "length_continuation_max": 1,
+        # ── 预留收尾轮 · Reserved close-out turns ─────────────────────────────
+        # 轮次预算的最后 N 轮**不再给工具**（省略 `tools` 字段，provider 侧最安全），
+        # 强制模型产出文本 —— 否则最后一轮常常还在调工具，交回来的是空字符串或
+        # 中途叙述，投递层只能拿中间态当最终回复（GitHub #17 的机制来源）。
+        # `0` = 关闭预留（行为与改动前逐字一致）。
+        # 设计：docs/design/core-loop.md §十一「轮次预算与异常出口」
+        "closeout_turns": 1,
         "gateway_timeout": 600,
         "streaming": True,
         "clarify_timeout": 300,
@@ -591,6 +599,11 @@ DEFAULT_MAX_TOKENS: int = DEFAULT_CONFIG["model"]["max_tokens"]
 
 #: 兜底：输出截断后的续写次数上限 · Fallback continuation cap.
 DEFAULT_LENGTH_CONTINUATION_MAX: int = DEFAULT_CONFIG["runtime"]["length_continuation_max"]
+
+#: 兜底：预留的收尾轮数 · Fallback number of reserved close-out turns.
+#: 唯一真源 = :data:`DEFAULT_CONFIG`；``core/loop.py`` 从 :func:`core.loop.resolve_closeout_turns`
+#: 读取（三层合并 → 本常量），避免两处各写一个数字。
+DEFAULT_CLOSEOUT_TURNS: int = DEFAULT_CONFIG["runtime"]["closeout_turns"]
 
 
 def _resolve_base_dir(base_dir: str | None) -> str:

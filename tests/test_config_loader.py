@@ -41,7 +41,7 @@ def test_load_profile_config_works_without_defaults_file(tmp_path):
     assert cfg["profile"]["id"] == "alice"
     # 内置默认生效
     assert cfg["providers"]["deepseek"]["type"] == "anthropic"
-    assert cfg["runtime"]["max_turns"] == 60
+    assert cfg["runtime"]["max_turns"] == 120
     assert cfg["deployment"]["gateway_mode"] == "shared"
     assert cfg["capabilities"]["toolsets"] == ["file", "terminal", "web", "messaging"]
     assert cfg["security"]["approval_mode"] == "smart"
@@ -140,27 +140,28 @@ def test_cron_enabled_explicit_false_can_disable(tmp_path):
     assert cfg["deployment"]["cron_enabled"] is False
 
 
-# ── 默认轮次 60：默认值 / 显式覆盖 / 单一真源 ──────────────
+# ── 默认轮次 120：默认值 / 显式覆盖 / 单一真源 ──────────────
 
-def test_max_turns_default_is_60(tmp_path):
-    """内置默认轮次 = 60：未显式配置的 Profile 生效值即 60。
+def test_max_turns_default_is_120(tmp_path):
+    """内置默认轮次 = 120：未显式配置的 Profile 生效值即 120。
 
     来由：20 是测试期刻意压低的控本值，实测会让稍长的任务执行一半就被轮次
-    耗尽切断；60 为当前放宽值（校验上限 MAX_TURNS_MAX = 100）。
+    耗尽切断；60 仍不够（GitHub #17 实测 160 次工具调用烧穿 60 轮），2026-12
+    放宽到 120，硬闸为校验上限 MAX_TURNS_MAX = 200。
     """
-    assert DEFAULT_CONFIG["runtime"]["max_turns"] == 60
+    assert DEFAULT_CONFIG["runtime"]["max_turns"] == 120
 
     _mk_profile(tmp_path, "unset", {"model": {"default": "m1"}})
     cfg = load_profile_config("unset", str(tmp_path))
-    assert cfg["runtime"]["max_turns"] == 60              # 未配置 → 继承内置默认
+    assert cfg["runtime"]["max_turns"] == 120             # 未配置 → 继承内置默认
 
-    # Profile 创建基线同样为 60
-    assert load_defaults(str(tmp_path))["runtime"]["max_turns"] == 60
+    # Profile 创建基线同样为 120
+    assert load_defaults(str(tmp_path))["runtime"]["max_turns"] == 120
 
 
 def test_max_turns_default_has_single_source():
     """DEFAULT_MAX_TURNS 是内置默认的单一真源（loop 兜底值 / 校验阈值同源引用）。"""
-    assert DEFAULT_MAX_TURNS == DEFAULT_CONFIG["runtime"]["max_turns"] == 60
+    assert DEFAULT_MAX_TURNS == DEFAULT_CONFIG["runtime"]["max_turns"] == 120
 
 
 def test_max_turns_profile_override_wins(tmp_path):

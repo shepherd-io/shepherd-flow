@@ -207,6 +207,76 @@ def _ensure_done_prefix(text: str) -> str:
     return "✅ " + body
 
 
+def _coerce_outcome(value: Any, *, from_loop: bool = False) -> Any:
+    """把 agent_fn 的返回值归一成 :class:`RunOutcome` · Normalise an agent result.
+
+    🔴 **只用于「返回值不是 RunOutcome」的路径**：默认装配路径
+    （``core.loop.agent_loop_outcome``）本来就返回 ``RunOutcome``，不经过这里。
+
+    两个来源，优先级从高到低：
+
+    1. ``from_loop=True`` 时读 :func:`shepherd.core.loop.current_outcome` ——
+       真实 loop 刚跑完、结局存在**当前上下文**（ContextVar）里，读它不串台。
+       只在「取到的结局正文 == 这个字符串」时才采信：注入的替身返回的正文
+       与上一轮真实 run 的正文不一致，就不会误取陈旧结局。
+    2. 都没有 ⇒ 按模块级 ``last_interrupt_reason()`` / ``last_exit_reason()``
+       还原 —— **旧签名兼容通道**（测试替身 / 定制执行体会 patch 它们）。
+       未知取值一律归一到 ``completed``：宁可当正常收尾，也不给一条正常回复盖错信封。
+
+    设计：docs/design/core-loop.md §十一「轮次预算与异常出口」。
+    """
+    from shepherd.core.loop import (
+        EXIT_COMPLETED,
+        EXIT_EMPTY_CONTENT,
+        EXIT_INTERRUPTED,
+        EXIT_MAX_TURNS_EXHAUSTED,
+        EXIT_TOOL_LOOP_REPEATED,
+        RunOutcome,
+        current_outcome,
+        last_exit_reason,
+        last_interrupt_reason,
+    )
+
+    if isinstance(value, RunOutcome):
+        return value
+    text = "" if value is None else str(value)
+    if from_loop:
+        _ctx_outcome = current_outcome()
+        if _ctx_outcome is not None and _ctx_outcome.text == text:
+            return _ctx_outcome
+    _interrupt = last_interrupt_reason()
+    if _interrupt:
+        return RunOutcome(
+            text=text, exit_reason=EXIT_INTERRUPTED, interrupted_reason=_interrupt,
+        )
+    _known = {
+        EXIT_COMPLETED,
+        EXIT_EMPTY_CONTENT,
+        EXIT_INTERRUPTED,
+        EXIT_MAX_TURNS_EXHAUSTED,
+        EXIT_TOOL_LOOP_REPEATED,
+    }
+    _reason = last_exit_reason()
+    return RunOutcome(
+        text=text,
+        exit_reason=_reason if _reason in _known else EXIT_COMPLETED,
+    )
+
+
+def _outcome_text(value: Any) -> str:
+    """取结局正文 —— 兼容「把 ``_run_agent`` 替身成返回裸字符串」的旧桩。
+    Text of a run outcome, tolerating legacy stubs that return a bare string.
+
+    为什么需要它：``_run_agent`` 在测试里常被整体替换（``core._run_agent = fake``），
+    替身只返回字符串。投递层若直接 ``_outcome.text`` 会炸成
+    ``'str' object has no attribute 'text'`` —— 那是**替身的形状**，不是真实契约，
+    不该让整条消息投不出去。
+    """
+    if value is None:
+        return ""
+    return str(getattr(value, "text", value))
+
+
 def _is_agent_error_text(text: str) -> bool:
     """Agent 异常 fallback 判定：异常回复不加 ✅（错误消息带打勾是语义错误）。"""
     t = (text or "").lstrip()
@@ -4335,6 +4405,12 @@ class GatewayCore:
             "session_id": session_id,
             "response": "",
             "warnings": [],
+            # 结构化结局（设计 docs/design/core-loop.md §十一）：投递层按
+            # ``exit_reason`` 分流（正常收尾才加 ✅），外部调用方（如
+            # run_feishu 的空回复兜底）也不必再去读模块级全局量。
+            "exit_reason": "",
+            "tool_counts": {},
+            "remaining": 0,
         }
 
         # Build context — load session history from DB
@@ -4525,16 +4601,19 @@ class GatewayCore:
         # If manifests exist → use audited agent loop for post-loop guard
         manifests = self._consume_flow_manifests()
         audit_trail: list[Any] = []
+        #: 本轮的结构化结局（投递层按它的 exit_reason 分流）· Structured run outcome.
+        _outcome: Any = None
 
         if manifests:
             # 使用审计追踪模式 · Audited mode
             try:
-                response_text, audit_trail = await self._run_agent_with_audit(
+                _outcome, audit_trail = await self._run_agent_with_audit(
                     user_message, profile_id, session_id, ctx=ctx,
                     steer_text=steer_text, steer_provider=steer_provider,
                     interrupt_provider=interrupt_provider,
                     summary_wake=_summary_wake,
                 )
+                response_text = _outcome_text(_outcome)
             except Exception as exc:
                 logger.error(
                     "GatewayCore: audited agent run failed for %s: %s", profile_id, exc
@@ -4554,17 +4633,14 @@ class GatewayCore:
             #    不是「声称完成却没做」：两者交回来的都是**中间态 / 部分结果**文字，绝不能走
             #    自查重试 / 追加提醒 —— 重试会用第二份输出**整体覆盖**刚生成的回复，等于把
             #    「已按你的要求停下 / 已跑到预算上限」变成「另一份回复」。
-            #    现状：显式中断出口已排除；预算耗尽出口由 loop 打标（``exit=max_turns_exhausted``）
-            #    ⇒ 本次一并排除（复盘 docs/postmortem/2026-09-26-postloop-guard-false-positive.md
-            #    §五 P0-C）。判定照跑（记录进审计），只是**不据此改动回复** = 降级而非跳过。
-            from shepherd.core.loop import (
-                EXIT_MAX_TURNS_EXHAUSTED,
-                last_exit_reason,
-                last_interrupt_reason,
-            )
+            #    判据来自**结构化结局**（``RunOutcome.exit_reason``，设计 docs/design/core-loop.md
+            #    §十一）：不再读模块级 ``last_exit_reason()`` —— 那在同进程并发下会串台。
+            #    判定照跑（记录进审计），只是**不据此改动回复** = 降级而非跳过。
+            from shepherd.core.loop import EXIT_INTERRUPTED, EXIT_MAX_TURNS_EXHAUSTED
 
-            _interrupted_run = last_interrupt_reason() is not None
-            _exhausted_run = last_exit_reason() == EXIT_MAX_TURNS_EXHAUSTED
+            _exit_reason = getattr(_outcome, "exit_reason", "") or ""
+            _interrupted_run = _exit_reason == EXIT_INTERRUPTED
+            _exhausted_run = _exit_reason == EXIT_MAX_TURNS_EXHAUSTED
 
             # 审计器：判定必须落 ``tool_call_audit``（复盘 §三③「测得 0 行」/ §七）。
             # 装配失败**不得**让消息流挂掉 —— 退化成「无审计的守卫」。
@@ -4617,18 +4693,25 @@ class GatewayCore:
 
                 # ── Step C: 重试 · Retry ──
                 try:
-                    response_text, _retry_trail = await self._run_agent_with_audit(
+                    _retry_outcome, _retry_trail = await self._run_agent_with_audit(
                         user_message, profile_id, session_id, ctx=ctx,
                         steer_text=steer_text, steer_provider=steer_provider,
                         interrupt_provider=interrupt_provider,
                         summary_wake=_summary_wake,
                     )
+                    response_text = _outcome_text(_retry_outcome)
                 except Exception as exc:
                     logger.error(
                         "GatewayCore: agent retry failed for %s: %s", profile_id, exc
                     )
                     self.reporter.error_occurred(f"Agent retry {profile_id}: {exc}")
                     response_text = f"(Agent retry error: {exc})"
+                    _retry_outcome = None
+
+                # 重试轮的结局**接管**本轮结局：投递层按最后一次 run 的退出原因分流，
+                # 否则「首次预算耗尽 → 重试正常收尾」会被错误的信封盖住。
+                if _retry_outcome is not None:
+                    _outcome = _retry_outcome
 
                 # ── Step D: 重试后再次 Guard 检查 · Retry guard check ──
                 retry_guard_result = guard.check(
@@ -4641,7 +4724,7 @@ class GatewayCore:
                 # 重试轮若同样是**预算耗尽**收尾，交回来的还是中间态 ⇒ 不再硬拦截覆盖
                 # （同一条纪律：拿中间态当最终回复判定是范围失配）。
                 _retry_exhausted = (
-                    last_exit_reason() == EXIT_MAX_TURNS_EXHAUSTED
+                    getattr(_retry_outcome, "exit_reason", None) == EXIT_MAX_TURNS_EXHAUSTED
                 )
 
                 if retry_guard_result.decision == GuardDecision.PASS or _retry_exhausted:
@@ -4672,20 +4755,21 @@ class GatewayCore:
         else:
             # 无 manifest — 标准执行 · Standard execution
             try:
-                response_text = await self._run_agent(
+                _outcome = await self._run_agent(
                     user_message, profile_id, session_id,
                     ctx=ctx,
                     steer_text=steer_text, steer_provider=steer_provider,
                     interrupt_provider=interrupt_provider,
                     summary_wake=_summary_wake,
                 )
-                result["response"] = response_text
+                result["response"] = _outcome_text(_outcome)
             except Exception as exc:
                 logger.error(
                     "GatewayCore: agent run failed for %s: %s", profile_id, exc
                 )
                 self.reporter.error_occurred(f"Agent {profile_id}: {exc}")
                 result["response"] = f"(Agent error: {exc})"
+                _outcome = None
 
             # ── 覆盖面：未命中流程的普通对话也进「引用物核验」（复盘 §五 P0-B 第 1 条）──
             # 本轮**没有 Flow Manifest** ⇒ 只跑**结构化引用核验**（不碰 R1/R2/R3 的
@@ -4735,18 +4819,50 @@ class GatewayCore:
             except Exception as exc:  # noqa: BLE001 - 收口层坏掉不得影响返回值
                 logger.warning("GatewayCore: summarise-turn close-out failed: %s", exc)
 
+        # ── 结局落地（结构化）· Publish the structured outcome ──────────────
+        # 投递层与外部调用方（run_feishu 的空回复兜底）都读这三个字段，
+        # **不再回头读模块级 ``last_exit_reason()``**（并发下会串台）。
+        from shepherd.core.loop import (
+            abnormal_exit_envelope,
+            empty_reply_text,
+        )
+
+        _exit_reason = getattr(_outcome, "exit_reason", "") or ""
+        _tool_counts = dict(getattr(_outcome, "tool_counts", {}) or {})
+        _outcome_max_turns = int(getattr(_outcome, "max_turns", 0) or 0)
+        result["exit_reason"] = _exit_reason
+        result["tool_counts"] = _tool_counts
+        result["remaining"] = int(getattr(_outcome, "remaining", 0) or 0)
+
         # ── 空返回解释句 · Explanation instead of a blank reply ──────────────
         # 「这一轮什么都没有」在用户侧不能是**空白**：空白既说不出病因，也让人没法
-        # 决定下一步（设计：llm-empty-response-truncation-v1 §D4）。判据由 core
-        # loop 打标（``EXIT_EMPTY_CONTENT``）—— 其余出口一律返回空串 ⇒ 正常回合的
-        # 投递路径**逐字不变**（零回归）。文案以 ⚠️ 开头，``_ensure_done_prefix``
-        # 对 So 类符号幂等 ⇒ 不会给一句警告加上 ✅。
+        # 决定下一步。文案走**唯一真源** ``empty_reply_text``（三种病因分开说：
+        # 轮次预算耗尽 / 输出预算耗尽 / 真·空）—— 症状与病因不得再对不上。
         if not (result.get("response") or "").strip():
-            from shepherd.core.loop import empty_response_explanation
-
-            _empty_note = empty_response_explanation()
+            _empty_note = empty_reply_text(
+                _exit_reason, getattr(_outcome, "finish_reason", "") or ""
+            )
             if _empty_note:
                 result["response"] = _empty_note
+
+        # ── 异常出口信封 · Abnormal-exit envelope（⏸ 预算耗尽 / ⏹ 已停止）──────
+        # 这两种出口交回来的是**中途叙述**，盖上 ✅ 等于对用户撒谎（GitHub #17 的
+        # 主结论）。信封自带结局说明 + 已完成工具摘要 + 下一步，正文原样附后。
+        # 正常收尾 ⇒ ``abnormal_exit_envelope`` 返回空串 ⇒ 走下面**原来那条**路径
+        # （逐字不变，零回归）。
+        _envelope = abnormal_exit_envelope(
+            _exit_reason,
+            result["response"],
+            _tool_counts,
+            max_turns=_outcome_max_turns,
+        )
+        if _envelope:
+            result["response"] = _envelope
+            logger.info(
+                "GatewayCore: abnormal exit %s delivered with envelope "
+                "(profile=%s, tools=%d)", _exit_reason, profile_id,
+                sum(_tool_counts.values()),
+            )
 
         # Check response for table violations too
         resp_warning = self.markdown_compat.check_table(result["response"])
@@ -4757,9 +4873,13 @@ class GatewayCore:
         if result["response"]:
             # ✅ 完成前缀注入（v1.2：仅工具代码层注入，模型无任何「请加 ✅」prompt）。
             # 幂等去重（模型若自发写了 ✅ 不再加）+ agent 异常 fallback 不加。
+            # 🔴 **异常出口不加 ✅**（``_envelope`` 非空）：预算耗尽 / 中断不是完成，
+            #    那是「跑到一半被切断」，加完成标识就是假回执。
             _ack_cfg = ((profile_config.get("runtime") or {}).get("ack") or {})
-            if _ack_cfg.get("done_prefix", True) and not _is_agent_error_text(
-                result["response"]
+            if (
+                not _envelope
+                and _ack_cfg.get("done_prefix", True)
+                and not _is_agent_error_text(result["response"])
             ):
                 result["response"] = _ensure_done_prefix(result["response"])
             # Auto-detect Markdown → use post+md (Hermes-style inline rendering)
@@ -4796,11 +4916,18 @@ class GatewayCore:
         steer_provider: Any = None,
         interrupt_provider: Any = None,
         summary_wake: dict | None = None,
-    ) -> str:
+    ) -> Any:
         """Execute the agent loop for a profile.
 
+        Returns:
+            :class:`~shepherd.core.loop.RunOutcome` —— **结构化结局**（正文 +
+            ``exit_reason`` + 工具计数 + 剩余轮次）。投递层按它分流，不再回头读
+            模块级 ``last_exit_reason()``（同进程并发下会串台）。
+
         Uses the injected *agent_fn* if available; otherwise falls
-        back to importing ``shepherd.core.loop.agent_loop``.
+        back to importing ``shepherd.core.loop.agent_loop_outcome``.
+        注入的 agent_fn 是旧签名（返回裸字符串）⇒ 经 :func:`_coerce_outcome`
+        归一成 ``RunOutcome``。
 
         🔴 steering / interrupt 参数**仅在启用时**传参：未启用时不多传任何
         kwarg，注入的 agent_fn 与旧签名逐字兼容（零回归）。
@@ -4811,12 +4938,6 @@ class GatewayCore:
         """
         # Load profile config
         config = await self._load_config(profile_id)
-
-        # Get agent function
-        agent_fn = self._agent_fn
-        if agent_fn is None:
-            from shepherd.core.loop import agent_loop
-            agent_fn = agent_loop
 
         kwargs: dict[str, Any] = {
             "profile": profile_id,
@@ -4833,8 +4954,17 @@ class GatewayCore:
             # 唤醒本体 ⇒ 汇总模式（只总结、不执行）· Summarise-only turn.
             kwargs["summary_wake"] = summary_wake
 
+        # Get agent function
+        agent_fn = self._agent_fn
+        if agent_fn is None:
+            # 默认装配路径：直接拿**结构化结局**（投递层按 exit_reason 分流）
+            from shepherd.core.loop import agent_loop_outcome
+
+            return await agent_loop_outcome(user_message, config, **kwargs)
+
         # Run — pass ctx for memory + group-aware injection
-        return await agent_fn(user_message, config, **kwargs)
+        # 注入的 agent_fn 是旧签名（返回裸字符串）⇒ 归一成 RunOutcome
+        return _coerce_outcome(await agent_fn(user_message, config, **kwargs))
 
     async def _run_agent_with_audit(
         self, user_message: str, profile_id: str, session_id: str,
@@ -4844,7 +4974,7 @@ class GatewayCore:
         steer_provider: Any = None,
         interrupt_provider: Any = None,
         summary_wake: dict | None = None,
-    ) -> tuple[str, list[Any]]:
+    ) -> tuple[Any, list[Any]]:
         """Execute agent loop with tool call audit trail · 带审计追踪的 Agent Loop。
 
         steering / interrupt 参数透传给
@@ -4855,7 +4985,10 @@ class GatewayCore:
         与 :meth:`_run_agent` 同一纪律 —— 只在启用时多传一个 kwarg。
 
         Returns:
-            (response_text, audit_trail): LLM 回复 + ToolCallRecord 列表
+            (outcome, audit_trail): LLM 回复（**结构化结局**，非裸字符串）+
+            ToolCallRecord 列表。审计循环目前只有字符串出口（其内部实现是
+            :func:`~shepherd.core.loop.agent_loop`），故经 :func:`_coerce_outcome`
+            归一 —— 它的退出原因来自同一个 loop 的返回值/模块级兜底。
         """
         # Load profile config
         config = await self._load_config(profile_id)
@@ -4877,7 +5010,9 @@ class GatewayCore:
         if summary_wake:
             kwargs["summary_wake"] = summary_wake
 
-        return await agent_loop_with_audit(user_message, config, **kwargs)
+        _text, _trail = await agent_loop_with_audit(user_message, config, **kwargs)
+        # 审计循环只返回字符串 ⇒ 用**当前上下文**里的结局补齐退出原因（不读模块级量）
+        return _coerce_outcome(_text, from_loop=True), _trail
 
     async def _load_config(self, profile_id: str) -> dict[str, Any]:
         """Load configuration for *profile_id*."""

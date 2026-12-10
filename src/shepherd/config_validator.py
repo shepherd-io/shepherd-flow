@@ -58,7 +58,11 @@ KNOWN_PROVIDERS = set(BUILTIN_PROVIDERS)
 GATEWAY_MODES = {"shared", "standalone"}
 ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]*$")
 MAX_TURNS_MIN = 1
-MAX_TURNS_MAX = 100
+# 硬上限（防死循环的闸门本身）· Hard ceiling of the turn gate.
+# 100 → 200（2026-12）：默认轮次放宽到 120（config_loader），硬上限必须留出
+# 「运维者显式为本机 Profile 抬高预算」的余量 —— 上限若等于默认值，抬预算
+# 立刻变成校验错误。超过 120 的取值仍然走 token 成本告警（见下）。
+MAX_TURNS_MAX = 200
 # 「轮次过高」告警阈值 = 内置默认值本身 · warn only above the built-in default.
 # 默认值不是异常配置，显式高于默认才值得提示 token 风险；阈值必须由默认值推导 ——
 # 旧实现固定写 50，默认值 20→60 之后会让所有未显式配置的 Profile 都误报「较高」。
@@ -358,6 +362,24 @@ def _check_format(config: dict) -> list[ValidationError]:
                 path="runtime.max_turns",
                 code="VALUE_INVALID",
                 message=f"必须在 {MAX_TURNS_MIN}-{MAX_TURNS_MAX} 之间，当前值: {max_turns}",
+                severity="error",
+            ))
+
+    # runtime.closeout_turns（预留收尾轮：最后 N 轮不给工具，强制产出文本）
+    # 判据是**预留轮必须小于预算**：`closeout_turns >= max_turns` 等价于「整轮都不给
+    # 工具」，会把一个本该干活的 run 变成只会说话的空壳 —— 配错要早响，不要等线上。
+    closeout_turns = runtime.get("closeout_turns")
+    if closeout_turns is not None:
+        _bad_type = not isinstance(closeout_turns, int) or isinstance(closeout_turns, bool)
+        _turns = max_turns if isinstance(max_turns, int) else DEFAULT_MAX_TURNS
+        if _bad_type or closeout_turns < 0 or closeout_turns >= max(_turns, 2):
+            errors.append(ValidationError(
+                path="runtime.closeout_turns",
+                code="VALUE_INVALID",
+                message=(
+                    f"必须是非负整数且小于 runtime.max_turns（当前 max_turns: {_turns}），"
+                    f"当前值: {closeout_turns}"
+                ),
                 severity="error",
             ))
 
