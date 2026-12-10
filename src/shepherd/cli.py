@@ -317,6 +317,58 @@ def _parse_args():
     o_init.add_argument("--uid", required=True, help="首任 owner 的内核 uid")
     o_init.add_argument("--by", default="", help="操作者标识（审计用，默认 cli:<OS user>）")
 
+    # 邮箱预置 · Email invitations（#18 MVP）—— 人用入口：导入 / 列 / 撤销 / 补偿
+    # 设计：docs/design/email-invitations.md。**不发邮件**：CLI 拿到 CSV 就落 pending 邀请，
+    # 本人首次用企业 IAM 登录时由嵌入令牌的 email/email_verified claim 自动认领。
+    invite_p = project_sub.add_parser(
+        "invite", help="Email invitations — import / list / revoke / reconcile"
+    )
+    invite_sub = invite_p.add_subparsers(dest="invite_action")
+
+    inv_import = invite_sub.add_parser(
+        "import", help="按邮箱批量预置人员（CSV）· Import people by email from a CSV"
+    )
+    inv_import.add_argument("--tenant", required=True, help="租户名（工作台）· Tenant")
+    inv_import.add_argument(
+        "--project", default="",
+        help="默认项目（名或 id）；CSV 的 project 列可按行覆盖 · Default project",
+    )
+    inv_import.add_argument(
+        "--role", default="developer",
+        choices=["reporter", "developer", "maintainer", "owner"],
+        help="默认角色；owner 一律拒绝（走 propose_grant + 人类批准）· Default role",
+    )
+    inv_import.add_argument("--by", default="", help="邀请人 uid（必须是项目有效成员）· Inviter uid")
+    inv_import.add_argument(
+        "--expires", default="",
+        help="默认有效期（YYYY-MM-DD / YYYY-MM-DD HH:MM:SS / Nd；默认 7 天）· Expiry",
+    )
+    inv_import.add_argument("--file", required=True, help="人员 CSV（必填列 email）· CSV path")
+    inv_import.add_argument(
+        "--dry-run", action="store_true", help="只校验不落库 · Validate without writing"
+    )
+    inv_import.add_argument("--json", action="store_true", help="以 JSON 输出报告 · JSON report")
+
+    inv_list = invite_sub.add_parser("list", help="列邀请 · List invitations")
+    inv_list.add_argument("--tenant", required=True, help="租户名 · Tenant")
+    inv_list.add_argument("--project", default="", help="只看一个项目 · Filter by project")
+    inv_list.add_argument(
+        "--state", default="", choices=["", "pending", "claimed", "revoked", "expired"],
+        help="只看某状态 · Filter by state",
+    )
+    inv_list.add_argument("--json", action="store_true", help="以 JSON 输出 · JSON output")
+
+    inv_revoke = invite_sub.add_parser("revoke", help="撤销一条 pending 邀请 · Revoke")
+    inv_revoke.add_argument("invitation_id", help="邀请 id · Invitation id")
+    inv_revoke.add_argument("--by", default="", help="操作人 uid · Actor")
+    inv_revoke.add_argument("--reason", default="", help="撤销原因 · Reason")
+
+    inv_rec = invite_sub.add_parser(
+        "reconcile", help="补偿：重试未落地的成员授予 · Retry pending grants"
+    )
+    inv_rec.add_argument("--limit", type=int, default=100, help="本次最多重试几条（默认 100）")
+    inv_rec.add_argument("--json", action="store_true", help="以 JSON 输出 · JSON output")
+
     # gate subcommand — 发布门禁开关（**人用**；写 gate_policy + domain_events 留痕）
     # 设计：docs/design/release-gate.md；接入指南 §10。口径只在 gate.py 一处：
     # 这里只负责解析参数与上屏，不另写 SQL、不另判「开没开闸」。
@@ -687,6 +739,192 @@ def _print_project(project, paths: list) -> None:
         print("    (no paths)")
 
 
+def _handle_project_invite(args) -> int:
+    """``project invite`` —— 邮箱预置的**人用**入口（不发邮件，只落 pending 邀请）。
+
+    退出码 · Exit codes:
+      0 全部成功 / 1 有 invalid 或 conflict 行（也含执行失败）/ 2 参数非法（未落库）
+
+    设计：``docs/design/email-invitations.md``（D1–D8）。这里**只做参数与上屏**，
+    规则一律在 ``identity_invitations`` 里落地（CLI 不另写 SQL、不另判权限）。
+    """
+    from . import identity_invitations as invites
+    from .flow import authz as authz_mod
+    from .flow import projects as project_mod
+    from .identity_store import IdentityStore
+
+    action = getattr(args, "invite_action", None)
+    if action is None:
+        print("Error: missing invite action (import|list|revoke|reconcile)", file=sys.stderr)
+        return 2
+
+    def _resolve_project(ref: str) -> str | None:
+        found = project_mod.get_project_opt(ref)
+        return found.id if found is not None else None
+
+    def _sole_owner(project_id: str) -> str:
+        owners = [
+            item["uid"]
+            for item in authz_mod.list_members(project_id)
+            if item["role"] == "owner"
+        ]
+        return owners[0] if len(owners) == 1 else ""
+
+    # ── import ──
+    if action == "import":
+        try:
+            rows, unknown = invites.read_people_csv(args.file)
+        except invites.InvitationError as exc:
+            print(f"Error: [{exc.code}] {exc.message}", file=sys.stderr)
+            return 1
+
+        by = (args.by or "").strip()
+        if not by and (args.project or "").strip():
+            resolved = _resolve_project(args.project)
+            if resolved:
+                by = _sole_owner(resolved)
+        if not by:
+            print(
+                "Error: 需要 --by（邀请人 uid，必须是项目有效成员）· --by is required\n"
+                "       查看成员：shepherd project member list <项目>",
+                file=sys.stderr,
+            )
+            return 2
+
+        with IdentityStore() as store:
+            try:
+                report = invites.import_invitations(
+                    store,
+                    tenant=args.tenant,
+                    invited_by=by,
+                    project_id=args.project,
+                    role=args.role,
+                    expires_at=args.expires,
+                    rows=rows,
+                    dry_run=bool(args.dry_run),
+                    resolve_project=_resolve_project,
+                    unknown_columns=unknown,
+                )
+            except invites.InvitationError as exc:
+                print(f"Error: [{exc.code}] {exc.message}", file=sys.stderr)
+                return 1
+
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            if report["unknown_columns"]:
+                print(
+                    "  ! 忽略未知列 · unknown columns: "
+                    + ", ".join(report["unknown_columns"]),
+                    file=sys.stderr,
+                )
+            print(
+                f"邀请导入 · invite import  tenant={report['tenant']} by={report['invited_by']}"
+                + ("  [dry-run：未落库]" if report["dry_run"] else "")
+            )
+            for bucket, label in (
+                ("created", "新建"),
+                ("updated", "更新"),
+                ("skipped_duplicate", "重复跳过"),
+                ("invalid", "不合法"),
+                ("conflict", "冲突"),
+            ):
+                for item in report[bucket]:
+                    ident = item.get("invitation_id") or "—"
+                    print(f"  {label:6s} {item['email']:28s} {ident:34s} {item['reason']}")
+            print(
+                f"  合计 · rows={report['rows']} created={len(report['created'])}"
+                f" updated={len(report['updated'])}"
+                f" skipped_duplicate={len(report['skipped_duplicate'])}"
+                f" invalid={len(report['invalid'])} conflict={len(report['conflict'])}"
+            )
+        bad = len(report["invalid"]) + len(report["conflict"])
+        if bad:
+            print(
+                f"Error: {bad} 行未导入（invalid/conflict）· {bad} row(s) rejected",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+
+    # ── list ──
+    if action == "list":
+        project_id = _resolve_project(args.project) if (args.project or "").strip() else ""
+        if (args.project or "").strip() and not project_id:
+            print(f"Error: project not found: {args.project}", file=sys.stderr)
+            return 1
+        with IdentityStore() as store:
+            items = invites.list_invitations(
+                store, tenant=args.tenant, project_id=project_id or "", state=args.state
+            )
+        if args.json:
+            print(
+                json.dumps(
+                    [
+                        {
+                            **{k: getattr(item, k) for k in (
+                                "id", "tenant", "uid", "project_id", "role", "invited_by",
+                                "state", "membership_state", "expires_at", "created_at",
+                                "claimed_at", "claimed_sub", "revoked_at", "revoked_by",
+                                "revoke_reason",
+                            )},
+                            "email": item.email_masked,
+                        }
+                        for item in items
+                    ],
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        if not items:
+            print("(no invitations)")
+            return 0
+        print(
+            f"邀请 · invitations  tenant={args.tenant}  共 {len(items)} 条"
+        )
+        for item in items:
+            print(
+                f"  {item.email_masked:28s} {item.state:8s} {item.membership_state:14s}"
+                f" role={item.role:10s} project={item.project_id or '—':20s}"
+                f" uid={item.uid}  exp={item.expires_at or '—'}  id={item.id}"
+            )
+        return 0
+
+    # ── revoke ──
+    if action == "revoke":
+        by = (args.by or "").strip() or _operator_identity()
+        with IdentityStore() as store:
+            try:
+                item = invites.revoke(store, args.invitation_id, by=by, reason=args.reason)
+            except invites.InvitationError as exc:
+                print(f"Error: [{exc.code}] {exc.message}", file=sys.stderr)
+                return 1
+        print(
+            f"ok revoked {item.id}  {item.email_masked}  state={item.state}"
+            f"  by={by}  reason={item.revoke_reason or '—'}"
+        )
+        return 0
+
+    # ── reconcile ──
+    if action == "reconcile":
+        with IdentityStore() as store:
+            report = invites.reconcile(store, limit=args.limit)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        print(
+            f"补偿重试 · reconcile  retried={report['retried']} applied={report['applied']}"
+            f" needs_approval={report['needs_approval']} failed={report['failed']}"
+        )
+        for invitation_id in report["invitation_ids"]:
+            print(f"  {invitation_id}")
+        return 0
+
+    print(f"Unknown invite action: {action}", file=sys.stderr)
+    return 2
+
+
 def _handle_project(args) -> int:
     """project 子命令 —— 建 / 列 / 看 / 加路径（**人用**，复用 ``flow/projects.py``）。
 
@@ -706,6 +944,9 @@ def _handle_project(args) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if action == "invite":
+        return _handle_project_invite(args)
 
     if action in ("member", "owner"):
         from .flow import authz as authz_mod
