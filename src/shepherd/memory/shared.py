@@ -44,6 +44,11 @@ class SharedMemory:
     confidence: float
     source_agent: str
     created_at: str = ""
+    #: 表内行序号（``rowid``）—— **keyset 游标的排序键**。
+    #: 不能拿 ``id``（uuid4 随机文本）当同秒内的排序键：游标前进到某条之后，
+    #: 同一秒内**后插入**的行只要有更小的 uuid 就会被永久跳过。``rowid`` 对新行
+    #: 单调递增（无 ``INTEGER PRIMARY KEY`` 的表按 max+1 分配），所以不会漏。
+    seq: int = 0
 
 
 class SharedMemoryManager:
@@ -107,7 +112,7 @@ class SharedMemoryManager:
 
         Raises:
             InvalidScopeError: scope is malformed.
-            DuplicateError: identical predicate+object already exists.
+            DuplicateError: identical scope+predicate+object already exists.
         """
         scope = self.validate_scope(scope)
 
@@ -117,17 +122,20 @@ class SharedMemoryManager:
         mem_id = uuid.uuid4().hex[:12]
 
         with self._connect() as conn:
-            # Duplicate detection
+            # Duplicate detection —— **必须带 scope**：
+            # 同一句话发给两个目标（agent:a / agent:b）是两条不同的记忆。
+            # 判据少了 scope 时，第二条被判重复 ⇒ 目标 B 的 shared_memories
+            # 永远没有对应行，而工具却回报「成功」（#15 第 5 条）。
             duplicate = conn.execute(
                 """SELECT id FROM shared_memories
-                   WHERE predicate = ? AND object = ? AND source_agent = ?
+                   WHERE scope = ? AND predicate = ? AND object = ? AND source_agent = ?
                    LIMIT 1""",
-                (predicate, object, source_agent),
+                (scope, predicate, object, source_agent),
             ).fetchone()
             if duplicate:
                 raise DuplicateError(
                     f"重复记忆 · duplicate: '{predicate}: {object}' "
-                    f"(id={duplicate['id']})"
+                    f"(scope={scope}, id={duplicate['id']})"
                 )
 
             conn.execute(
@@ -145,23 +153,41 @@ class SharedMemoryManager:
     def get_unread(
         self,
         agent_profile: str,
-        cursor: str,  # ISO datetime
+        cursor: str,  # ISO datetime — the (created_at) half of the keyset cursor
         limit: int = 20,
+        after_id: str = "",  # the (rowid) half; '' = start of that second
     ) -> list[SharedMemory]:
-        """Fetch shared memories newer than cursor, visible to this agent.
+        """Fetch shared memories after the keyset cursor, visible to this agent.
 
         Visible = scope='team' OR scope='agent:<agent_profile>'.
+
+        Keyset pagination: ``created_at > cursor OR (created_at = cursor AND rowid > after_id)``.
+        A single-value ``created_at > cursor`` comparison silently drops rows
+        written in the same second as the cursor (timestamps are second
+        resolution) — and ``LIMIT`` makes a dropped row unreachable forever.
+        ``ORDER BY created_at, rowid`` matches the comparison, so the last row of
+        a page is always the correct next cursor.
+
+        The tiebreaker is ``rowid``, **not** ``id``: ids are random uuid text, so
+        a row inserted later within the same second could sort *before* the
+        cursor and be skipped forever. ``rowid`` grows with every insert.
         """
         with self._connect() as conn:
             rows = conn.execute(
-                """SELECT id, scope, predicate, object, confidence,
+                """SELECT rowid AS seq, id, scope, predicate, object, confidence,
                           source_agent, created_at
                    FROM shared_memories
                    WHERE (scope = 'team' OR scope = ?)
-                     AND created_at > ?
-                   ORDER BY created_at ASC
+                     AND (created_at > ? OR (created_at = ? AND rowid > ?))
+                   ORDER BY created_at ASC, rowid ASC
                    LIMIT ?""",
-                (f"agent:{agent_profile}", cursor, limit),
+                (
+                    f"agent:{agent_profile}",
+                    cursor,
+                    cursor,
+                    int(after_id) if str(after_id or "").lstrip("-").isdigit() else 0,
+                    limit,
+                ),
             ).fetchall()
 
         return [
@@ -173,6 +199,7 @@ class SharedMemoryManager:
                 confidence=row["confidence"],
                 source_agent=row["source_agent"],
                 created_at=row["created_at"],
+                seq=row["seq"],
             )
             for row in rows
         ]
@@ -181,7 +208,7 @@ class SharedMemoryManager:
         """Read back a single memory for verification."""
         with self._connect() as conn:
             row = conn.execute(
-                """SELECT id, scope, predicate, object, confidence,
+                """SELECT rowid AS seq, id, scope, predicate, object, confidence,
                           source_agent, created_at
                    FROM shared_memories WHERE id = ?""",
                 (memory_id,),
@@ -198,6 +225,7 @@ class SharedMemoryManager:
             confidence=row["confidence"],
             source_agent=row["source_agent"],
             created_at=row["created_at"],
+            seq=row["seq"],
         )
 
     def delete(self, memory_id: str) -> bool:

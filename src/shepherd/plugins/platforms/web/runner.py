@@ -70,8 +70,22 @@ def build_gateway(adapter: WebAdapter, *, echo: bool = False, vertical=None):
     compression = compression_policy(
         config, window=window, declared_paths=declared_config_paths(origins)
     )
+    backend = ImprintBackend(db_path=get_memory_db_path())
+    # ── 共享记忆写入层接线 · Wire write_signal to the real backend (#15 item 1) ──
+    # 与飞书网关同一处装配（``gateway/run_feishu.py`` 启动段）：网页通道是
+    # **单 profile 一进程**，但进程内用 create_task 并发跑轮次 —— 后端与 profile
+    # 在进程生命周期内恒定，所以模块级绑定在这里成立（多 profile 同进程会失效）。
+    # ``require_bound()`` 让「谁删了绑定」在启动时就炸，而不是第一次调用工具才报错。
+    from shepherd.tools.write_signal import (
+        require_bound as write_signal_require_bound,
+        set_backend as write_signal_set_backend,
+    )
+
+    write_signal_set_backend(backend, PROFILE)
+    write_signal_require_bound("web/runner")
+
     builder = ContextBuilder(
-        backend=ImprintBackend(db_path=get_memory_db_path()),
+        backend=backend,
         db_path=get_memory_db_path(),
         skills_dir=get_skills_dir(),
         builtin_dirs=[

@@ -9,7 +9,7 @@ from .capacity import CapacityManager
 from .profile_builder import ProfileBuilder, ProfileCurator, CuratorResult, ProfileTrait
 from .signal_store import ContextSignal
 from .shared import SharedMemoryManager, SharedMemory, InvalidScopeError, DuplicateError
-from .cursor import UnreadCursor
+from .cursor import UnreadCursor, legacy_cursor_key, LEGACY_CURSOR_SUFFIX
 from .curator import MemoryCurator, CuratorReport
 
 __all__ = [
@@ -30,6 +30,8 @@ __all__ = [
     "InvalidScopeError",
     "DuplicateError",
     "UnreadCursor",
+    "legacy_cursor_key",
+    "LEGACY_CURSOR_SUFFIX",
     "MemoryCurator",
     "CuratorReport",
 ]

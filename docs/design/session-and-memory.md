@@ -298,8 +298,43 @@
 记忆可标记为**共享**，带作用域：
 
 - 作用域限定可见范围（避免越界读取）
-- 写入时做**重复检测**（重复内容拒绝或合并）
+- 写入时做**重复检测**（重复内容拒绝或合并），判据是
+  `scope + predicate + object + source_agent` —— **必须带 scope**：同一句话发给两个
+  目标是两条不同的记忆，缺了 scope 会让第二个目标的行永远不存在而工具仍报成功
 - 共享层还承载轻量**信号**：供其他 Agent 感知（谁在做什么、有什么新产出），是协作的被动感知通道
+
+### 4.7.1 共享信号的读模型：两个读源、两个 keyset 游标
+
+`write_signal` 写两处：`memories(layer='shared')`（信号本体，带 `target_agent`）与
+`shared_memories`（v1.2 作用域模型，供游标查询）。读侧因此有两个源，而它们的
+**id 域与时间基准都不同**：
+
+| 读源 | 排序键 | `created_at` 基准 | 游标键 |
+| --- | --- | --- | --- |
+| `shared_memories` | `rowid` | `CURRENT_TIMESTAMP`（UTC） | `<profile>` |
+| `memories(layer='shared')` | `id`（AUTOINCREMENT） | `datetime('now','localtime')`（本地） | `<profile>|legacy` |
+
+规则：
+
+1. **一个读源一个游标**。共用一个游标时：只有 legacy 行 ⇒ 游标不动，前 20 条每轮
+   重复注入而第 21 条以后永远读不到；一旦有 v1.2 行推进了游标，时间更早的 legacy
+   行被整体跳过 ⇒ 永久丢信号。两个源各自推进自己的游标、各自在自己的时间基准里比较。
+2. **游标是 keyset，不是时间戳**：`(last_read_at, last_read_id)` 两列，
+   查询用 `created_at > ? OR (created_at = ? AND seq > ?)`。`created_at` 只有秒级
+   精度，单值比较会让「同一秒内后写入」的行被永久跳过（`LIMIT` 让它再也读不到）。
+3. **排序键是行序号，不是公开 id**。`shared_memories.id` 是随机 uuid，用它当同秒
+   排序键时，后插入的行只要有更小的 uuid 就会被漏；因此 v1.2 侧用 `rowid`
+   （`SharedMemory.seq`），legacy 侧用 `AUTOINCREMENT` 的 `id`。
+4. **游标不倒退**。慢读者不能把游标往回拨（那会让已投递的行再投一次）；
+   `advance()` 对倒退输入直接保持原值。
+5. **定向信号按收件人过滤**：legacy 查询必须带
+   `(target_agent IS NULL OR target_agent = ?)`。写入侧一直有落 `target_agent`，
+   读侧漏了这条 ⇒ A 写给 B 的信号会进 C 的完整上下文（隔离边界破损）。
+6. **只推进真正读到行的那个源**。没读到的源推进游标 = 伪造进度。
+
+⚠️ **结构性终局（尚未做）**：把 `shared_memories` 定为唯一真源、legacy 读路径删除、
+双读变单读 —— 上面第 1、3、5 条会**结构性消失**（不是靠代码正确性维持）。那是
+独立的 minor 任务，不在 #15 的热修范围内。
 
 ### 4.8 用户画像（辩证模型）
 
@@ -315,8 +350,18 @@
 `memory.db` 的表有两个来源：**版本化迁移**（`src/shepherd/migrations/`，新鲜安装的权威）与
 **幂等自愈 DDL**（`ImprintBackend._init_db()` 只兜 `memories` / `memory_archive`，
 `learning/skill_candidates.py` 只兜 `skill_candidates`）。014 的 `shared_memories` /
-`memory_cursors` **没有自愈 DDL**，只能由迁移建出来 —— 所以容器启动 / 源码直跑 / 灾备
+`memory_cursors` **没有自愈建表 DDL**，只能由迁移建出来 —— 所以容器启动 / 源码直跑 / 灾备
 重建这类「没有人先跑迁移」的路径，以前会运行期 `no such table`。
+
+**建表 vs 补列（两者纪律不同）**：
+
+- **建表**只有 `migrations/014` 一个写手（`tests/test_memory_db_first_start.py` 会抓
+  「运行时再补第三个 schema 写手」，口径不变）；
+- **补列**走幂等自愈：`memory_cursors.last_read_id`（§4.7.1 的 keyset 游标）是后加的，
+  生产库账本已过 014 ⇒ 运行期**不会**重跑 014 ⇒ 由
+  `src/shepherd/memory/cursor.py::UnreadCursor._ensure_keyset_column` 在首次连接时补
+  （与 `memory_archive.archived_at` 的自愈同口径：迁移文件是新装的契约，自愈只修既有库）。
+  014 里的 `CREATE TABLE` 已带上该列，**改一处要改两处**。
 
 入口只有**一个**：`migration_runner.bootstrap_memory_db()`，由 `ImprintBackend.__init__`
 在建表之前调用（`scripts/install.sh` 不再另开入口）。它做两件事：
@@ -377,6 +422,8 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 | 调 LLM 前先过一道零 LLM 的规则门 | 提取成本与「有没有新东西」无关；门宁可放过不可错杀，且有「连续 N 次必抽」兜底 |
 | 长期记忆不可自动降级 | 稳定事实的丢失代价高于保留成本 |
 | 上下文裁剪按优先级 + 不变式校验 | 保证「正在做的事」不被参考资料挤掉，且结构完整 |
+| 共享信号两个读源用**两个** keyset 游标 | 两张表的 id 域与时间基准都不同，一个游标管两表必然互相污染（重复注入 / 永久丢信号） |
+| 共享层写入工具在**启动装配段**绑定后端，绑定缺失即启动失败 | 「靠启动时有人记得调一下」的注入槽没有任何 owner —— 生产路径会静默退化成「工具永远报错但记成成功」 |
 
 ---
 
@@ -392,6 +439,10 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 - `src/shepherd/memory/curator.py`、`capacity.py` — 周期整理与容量管理
 - `src/shepherd/memory/profile_builder.py` — 用户画像归纳
 - `src/shepherd/memory/shared.py`、`signal_store.py` — 共享记忆与协作信号
+- `src/shepherd/memory/cursor.py` — **未读游标**（keyset 两元组、两读源两游标、老库补列，§4.7.1）
+- `src/shepherd/tools/write_signal.py` — 共享信号写入工具；`set_backend()` /
+  `require_bound()` 由**启动装配段**调用（`gateway/run_feishu.py`、`plugins/platforms/web/runner.py`）
+  —— 绑定缺失即启动失败，`src/` 内不存在「忘了接线」的静默路径
 - `src/shepherd/migration_runner.py` — 迁移账本 + `bootstrap_memory_db()`（memory.db 首启唯一入口，见 §4.9）
 - `src/shepherd/learning/` — 会话复盘、技能自举、冲突与矛盾检测
 - `src/shepherd/migrations/` — 会话血缘与绑定关系的 schema 迁移
@@ -416,6 +467,12 @@ python3 -m pytest tests/ -k context -q
 
 # 记忆闸门、衰减、共享
 python3 -m pytest tests/ -k memory -q
+
+# 共享信号隔离 + 启动绑定（A 写给 B 的信号不进 C；工具调用真的落库）
+python3 -m pytest tests/test_shared_memory_isolation.py -q
+
+# 游标 keyset（同秒两条都读到、只读一次；第 21 条不被 LIMIT 饿死；两源两游标）
+python3 -m pytest tests/test_cursor_keyset.py -q
 
 # 规则筛（中英双语用例、兜底、可开关、阈值统一）
 python3 -m pytest tests/test_imprint_prefilter.py -q

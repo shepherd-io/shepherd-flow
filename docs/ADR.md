@@ -34,6 +34,7 @@
 
 ---
 
+<<<<<<< HEAD
 ## 2026-12-10: 循环出口带上类型 —— 只有 `completed` 才是完成，预算与中断走信封
 
 - **Status**：accepted
@@ -41,6 +42,20 @@
 - **Decision**：主循环返回结构化 `RunOutcome`（正文 + `exit_reason` + `tool_counts` + `remaining`），投递层按 `exit_reason` 分流：只有 `completed` 加 ✅，`max_turns_exhausted` / `interrupted` / `empty_content` / `tool_loop_repeated` 走 ⏸/⏹ 或病因文案。配套三件事：轮次默认抬到 **120**（校验硬上限 200）、新增 `runtime.closeout_turns`（默认 1，最后 N 轮**省略 `tools` 字段**逼模型说话）、空回复收敛到单一真源 `empty_reply_text()`（删除重复的 `commands.empty_response`）。真实路径只读返回值或 `ContextVar`，模块级全局量仅作旧签名兼容通道。
 - **Consequences**：假回执消失；异常出口交回的是**可解释的进度**（含工具事实与续跑提示）。代价：出口枚举成为契约，新增收手方式必须同时在投递层定义行为（否则会退化成「未知出口」）；`closeout_turns` 与 `max_turns` 的关系需要校验（`reserve >= max_turns` 等于整轮不给工具，属配置错误）；预算抬高后单 run 成本上限相应变大，靠 70% 可观测提示 + audit 兜住。
 - **相关**：[核心循环](design/core-loop.md) §十一、`src/shepherd/core/loop.py`、`src/shepherd/gateway/core.py`
+
+## 2026-12-10: 共享记忆写入层的四件事：启动绑定 / 两源两游标 / 收件人过滤 / 失败不许记成成功
+
+- **Status**：accepted（落地 [会话与记忆](design/session-and-memory.md) §4.7.1 与 [工具系统](design/tool-system.md) §4.3 · `src/shepherd/tools/write_signal.py`、`src/shepherd/memory/cursor.py`、`src/shepherd/context/builder.py`、`src/shepherd/tools/registry.py`）
+- **Context**：外部反馈 #15 报「`write_signal` 共享记忆层从未通电」，逐条核验全部成立，且比报告更严重。五个结构性缺陷：①`write_signal` 的后端是模块级注入槽，`src/` 内**零调用** ⇒ 生产路径必然返回 `Error: backend not initialized`；②该错误**被记成 `success=True`**（`ToolCallRecord.success` 只认 handler 抛异常，而工具契约是返回字符串，全仓 33 处 `return "Error/❌"` 全部漏判），连带污染审计、本轮工具摘要与 `PostLoopGuard`，与 #17「假 ✅」同病；③legacy 读路径（`memories(layer='shared')`）没有收件人过滤 ⇒ A 写给 B 的定向信号进 C 的完整上下文（隔离边界破损）；④读游标只认 `created_at`，秒级精度下「同一秒后写入」的行被永久跳过，且 legacy 行根本没有 `created_at` 字段 ⇒ 游标停在 1970、前 20 条每轮重复注入、第 21 条以后永不可达；⑤去重键缺 `scope` ⇒ 同一句话发给两个目标时第二条被判重复，B 的 `shared_memories` 永远没有对应行而工具仍报「成功」。备选：(a) 只补一行 `set_backend` 就关闭 → 否决：只让写入不报错，隔离/游标/去重四个缺陷全在；(b) 直接做「`shared_memories` 单一真源、删除 legacy 读路径」的大迁移 → 不在热修范围内，且会与 #17/#18 的在途分支大面积冲突；(c) 热修四条 + 明确标注结构性终局 → 采纳。
+- **Decision**：
+  1. **启动绑定 + 失败快**：`write_signal.set_backend()` 变成**校验型**（后端必须实现 `write_signal()`、profile 非空，否则抛 `WriteSignalNotBound`），并在**每条真实装配路径**（飞书 `gateway/run_feishu.py`、网页 `plugins/platforms/web/runner.py`）启动段调用，紧接着 `require_bound()` —— 谁删了绑定，进程在**启动时**就炸，不留到第一次工具调用。模块级全局成立的前提（单 profile 一进程；网页是单 profile 但进程内并发跑轮次）写进代码注释，多 profile 同进程时要换成 per-run 上下文。
+  2. **`success` 覆盖三种失败出口**：异常（原有）+ 返回值自述失败（首行 `Error:` / `Error ` / `❌`）+ `terminal` 非零退出（末行 `[exit code: N]`）。只认首/末行以免误伤正文；**已知取舍**：命令输出首行就是 `Error: …` 时会保守判失败（宁可把成功标成失败，不能反过来）。终局是结构化 `ToolResult(ok, content, error)`，已写进文档。
+  3. **收件人过滤**：legacy 查询补 `(target_agent IS NULL OR target_agent = ?)`。
+  4. **两源两游标 + keyset**：`shared_memories` 用 `<profile>`、`memories(layer='shared')` 用 `<profile>|legacy`，各自在自己的时间基准里比较（前者 UTC、后者本地时间）；游标是 `(last_read_at, last_read_id)` 两元组，查询用 `created_at > ? OR (created_at = ? AND seq > ?)`，`ORDER BY created_at, seq` 与之同序。**排序键取行序号而非公开 id**：`shared_memories.id` 是随机 uuid，用它当同秒排序键会漏掉「后插入但 uuid 更小」的行，故 v1.2 侧用 `rowid`（`SharedMemory.seq`），legacy 侧用 `AUTOINCREMENT` 的 `id`。`advance()` 拒绝倒退（慢读者不得让已投递行再投一次）；`update(ts)` 清空 id 半段。
+  5. **去重键补 `scope`**：`scope + predicate + object + source_agent`，同目标重写仍幂等。
+  6. **schema**：`memory_cursors.last_read_id` 由 `migrations/014`（新装契约）+ `UnreadCursor._ensure_keyset_column`（既有库幂等补列）双写；建表仍只有 014 一个写手（`tests/test_memory_db_first_start.py` 的守卫不变）。
+- **Consequences**：①**行为变化**：装配不完整的进程起不来（这是刻意的——共享层没接好比起来更贵）；同一秒内的共享信号现在会被完整投递（此前会丢）；定向信号不再泄漏。②**已知限制**：字符串嗅探必然漏项（`terminal` 超时既不判成功也不判失败），且无法区分「工具自述失败」与「命令恰好打印 Error: 首行」；`shared_memories` 的 keyset 用 `rowid`，删掉最大行再插入时 SQLite 可能复用该 rowid（同秒窗口内的极小概率重复投递，方向是「多投一次」而非「丢」）。③**结构性终局未做**：`shared_memories` 单一真源、删除 legacy 读路径 —— 那会让本文第 3、4 条的一部分缺陷**结构性消失**，排在下一个 minor。
+- **相关**：[会话与记忆](design/session-and-memory.md) §4.7 / §4.7.1 / §4.9、[工具系统](design/tool-system.md) §4.3；`src/shepherd/tools/write_signal.py`、`src/shepherd/memory/cursor.py`、`src/shepherd/memory/shared.py`、`src/shepherd/context/builder.py`、`src/shepherd/tools/registry.py`、`src/shepherd/gateway/run_feishu.py`、`src/shepherd/plugins/platforms/web/runner.py`、`src/shepherd/migrations/014_shared_memory_v12.sql`；`tests/test_shared_memory_isolation.py`、`tests/test_cursor_keyset.py`、`tests/test_tool_result_success.py`；复盘 [write_signal 假成功](postmortem/2026-10-05-write-signal-shared-memory-false-success.md)
 
 ## 2026-12-03: 操作者身份 = profile 声称 + cgroup 证明；非管理员不得自改配置、不得自重启
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import difflib
 import inspect
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -48,6 +49,55 @@ class ToolCallRecord:
     error: str = ""
     result: Any = None
     input: dict[str, Any] = field(default_factory=dict)
+
+
+# ── 过渡期：从「工具返回的字符串」里认出失败 · Transitional failure sniffing ──
+#
+# 🔴 病灶（#15 评审 §2.3）：``success`` 原本只看 handler 有没有**抛异常**。
+#    而工具契约是「返回字符串」，失败时 handler 自己 ``return "Error: ..."``
+#    （全仓至少 33 处）⇒ 调用记录写成 ``success=True``，审计与「本轮工具摘要」
+#    从此分不清失败与成功，``PostLoopGuard`` 的轨迹也被污染。
+#
+# 过渡方案（本函数）：认**两种**机器可判的失败形态，置 ``success=False``。
+# 结构性方案（下一 minor）：handler 返回结构化 ``ToolResult(ok, content, error)``，
+# registry 只认那个契约，不再靠字符串猜 —— 字符串嗅探必然漏（例如命令自己
+# 打印 "Error:" 的合法输出、超时）。
+_ERR_TEXT_PREFIX = ("error:", "error ", "❌")
+#: terminal 失败时**不**返回 Error 串，而是把退出码追加成最后一行（见
+#: ``tools/terminal.py`` 的 ``[exit code: N]``）。这一行是它的失败签名。
+_EXIT_CODE_RE = re.compile(r"^\[exit code: (-?\d+)\]$")
+
+
+def detect_failure_text(result: Any) -> str:
+    """工具返回值是否**自述失败** ⇒ 返回摘要（非空 = 失败）；否则 ``""``。
+
+    只认两种形态，且都要求出现在**首/末行**（不扫正文 —— 正文里出现
+    ``Error:`` 是合法输出，例如 ``grep`` 的结果或一段日志）：
+
+    1. 首行以 ``Error:`` / ``Error `` / ``❌`` 开头（``read_file`` 的「文件不存在」、
+       ``web_search`` 的网络错误、``write_signal`` 未初始化……）；
+    2. 末行是 ``[exit code: N]`` 且 N≠0（``terminal`` 的命令失败）。
+
+    非字符串（结构化返回值）一律当作成功 —— 结构化契约由后续 ``ToolResult`` 承担。
+    超时（``⏱️ 命令在 Ns 后被终止``）**不**在此列：它既可能成功了大半也可能是失败，
+    按「未知」处理比按任一档猜测都诚实（见本卡 summary 的未决风险）。
+    """
+    if not isinstance(result, str) or not result:
+        return ""
+
+    lines = [ln.strip() for ln in result.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+
+    head = lines[0].lower()
+    if head.startswith(_ERR_TEXT_PREFIX):
+        return lines[0][:500]
+
+    tail = lines[-1]
+    match = _EXIT_CODE_RE.match(tail)
+    if match is not None and int(match.group(1)) != 0:
+        return f"command exited with code {match.group(1)}"
+    return ""
 
 
 def _accepted_params(handler: Any) -> tuple[set[str], bool]:
@@ -551,6 +601,18 @@ class ToolRegistry:
                 file=sys.stderr, flush=True,
             )
             traceback.print_exc(file=sys.stderr)
+        else:
+            # ── 过渡期：handler 自己 return 的失败串也要记成失败 ──
+            # 只认「异常」时，`return "Error: file not found"` / `return "❌ ..."`
+            # 一律记 success=True ⇒ 审计、本轮工具摘要、PostLoopGuard 全部被骗。
+            # 结构化 `ToolResult` 落地后删掉这一段（见 detect_failure_text 的注释）。
+            error_msg = detect_failure_text(result)
+            if error_msg:
+                print(
+                    f"[tool] ⚠️ '{name}' reported failure in its return value: "
+                    f"{error_msg[:120]}",
+                    file=sys.stderr, flush=True,
+                )
 
         duration_ms = (time.time() - start) * 1000
 

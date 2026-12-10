@@ -186,6 +186,26 @@ unchanged tool surface.
 
 好处：工具实现不需要知道审批存在；测试可只加载工具；部署可按需开启。
 
+### 4.3 `success` 的语义：失败不许记成成功
+
+`ToolCallRecord.success` 是**交叉校验的输入物**（§4.1），它一旦说谎，「没有痕迹的
+完成不算完成」这道闸就整体失效。因此它的判据必须覆盖工具的**全部**失败出口：
+
+- handler **抛异常** ⇒ 失败（原本就认）；
+- handler **返回自述失败的字符串** ⇒ 失败（`Error: …` / `Error …` / `❌ …`，看**首行**）；
+- `terminal` 的**非零退出** ⇒ 失败（它不返回 `Error:` 串，只把 `[exit code: N]`
+  追加成最后一行，看**末行**）。
+
+只认「首/末行」是为了不误伤正文：命令把 `Error:` 打进日志、`grep` 命中一行
+`Error: …` 都属于合法输出。**已知取舍**：命令输出的**首行本身**就是 `Error: …` 时会被
+记成失败 —— 过渡期取保守方向（宁可把成功标成失败：审计里看得见、不会产生假 ✅；
+反方向正是要修的病）。
+
+⚠️ 字符串嗅探是**过渡态**。它的漏项（例如 `terminal` 的超时既不算成功也不算失败）
+不会靠再补前缀解决 —— 结构性解法是 handler 返回
+`ToolResult(ok, content, error)`，注册表只认这个契约。在那之前，本节两条规则是
+`success` 的全部语义。
+
 ---
 
 ## 五、权限与可见性
@@ -739,6 +759,7 @@ Profile 只在「有理由」时出手：要拿掉用 `disabled_tools`，要额�
 | 审批用观察者模式注入 | 工具实现与安全策略解耦，可按部署开启/关闭 |
 | 记录每次调用轨迹并用于校验 | 「没有痕迹的完成不算完成」，把语义要求变成结构约束 |
 | 工具按实例白名单开放 | 能力边界即安全边界，最外层且最有效 |
+| `success` 覆盖三种失败出口（异常 / 自述失败串 / 非零退出） | 交叉校验的输入物说谎，整道闸就失效；字符串嗅探是过渡态，终局是结构化 `ToolResult` |
 
 ---
 
@@ -770,6 +791,9 @@ python3 -m pytest tests/test_registry.py -q
 
 # 审计与调用轨迹
 python3 -m pytest tests/test_audit.py -q
+
+# success 语义（失败不许记成成功：异常 / Error 串 / 非零退出 / 未初始化）
+python3 -m pytest tests/test_tool_result_success.py -q
 
 # 完成校验（依赖调用轨迹）
 python3 -m pytest tests/test_post_loop_guard_r4.py -q

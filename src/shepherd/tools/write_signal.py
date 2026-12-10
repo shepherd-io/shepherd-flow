@@ -2,6 +2,24 @@
 
 API: MemoryBackend.write_signal(ContextSignal) → memory_id
 source_profile 由后端根据信号结构自动设置。
+
+接线（#15 第 1 条：本工具曾**从未通电**）
+----------------------------------------
+``_backend`` / ``_source_profile`` 是模块级注入槽，靠「启动时有人记得调一下」。
+此前**全仓没有任何生产调用**，唯一调用在测试里 ⇒ 生产路径必然返回
+``Error: write_signal backend not initialized``。
+
+现在：每条真实装配路径（飞书网关 ``gateway/run_feishu.py``、网页通道
+``plugins/platforms/web/runner.py``、CLI ``cli.py``）在**启动时**调用
+:func:`set_backend`，并紧接着调用 :func:`require_bound` ——
+**绑定缺失即启动失败（fail fast）**，而不是等到第一次工具调用才报错。
+
+进程模型（这段前提决定「模块级全局」是否成立）：飞书是**每 profile 一进程**；
+网页是**单 profile 一进程，但进程内并发跑多个轮次**；CLI 是一次性单轮。
+⇒ 后端与 profile 在进程生命周期内**恒定**，模块级全局在这里是安全的：
+并发轮次读的是同一个 (backend, profile)，谁也改不了它。
+⚠️ 若将来演化为「多 profile 同进程」，模块级全局不再成立 —— 那时要把它换成
+per-run 的上下文（与 ``core/loop.py`` 的 exit-reason 同样的理由）。
 """
 
 from __future__ import annotations
@@ -18,14 +36,68 @@ _backend: Any = None
 _source_profile: str = ""
 
 
-def set_backend(backend: Any, source_profile: str = "") -> None:
-    """注入 MemoryBackend 和当前 Agent profile。
+class WriteSignalNotBound(RuntimeError):
+    """绑定缺失 / 非法 —— 装配期错误，必须在启动时就响亮。"""
 
-    在 Gateway 初始化时调用。
+
+def set_backend(backend: Any, source_profile: str = "") -> None:
+    """绑定 MemoryBackend 与当前 Agent profile。**装配期调用**。
+
+    Args:
+        backend: ``MemoryBackend`` 实例（必须实现 ``write_signal``）。
+            ``None`` = 解绑（仅供测试拆除；生产装配传 None 会被拒绝）。
+        source_profile: 当前 Agent 的 profile id。写入的信号以它作为
+            ``source_profile``（共享层的「谁说的」）。
+
+    Raises:
+        WriteSignalNotBound: backend 没实现 ``write_signal``，或 profile 为空。
+            **故意在启动期抛**：一个接线错误的共享层不应该等到模型第一次
+            调用工具才暴露（那时用户已经在等回复了）。
     """
     global _backend, _source_profile
+
+    if backend is None:
+        if source_profile:
+            raise WriteSignalNotBound(
+                "write_signal: backend=None 却给了 source_profile —— 解绑请两者都清空"
+            )
+        _backend = None
+        _source_profile = ""
+        return
+
+    if not callable(getattr(backend, "write_signal", None)):
+        raise WriteSignalNotBound(
+            f"write_signal: {type(backend).__name__} 未实现 write_signal() —— "
+            "无法作为共享层后端"
+        )
+    if not source_profile:
+        raise WriteSignalNotBound(
+            "write_signal: source_profile 为空 —— 共享层无法记录「谁写的」"
+        )
+
     _backend = backend
     _source_profile = source_profile
+
+
+def is_bound() -> bool:
+    """当前进程是否已完成绑定（诊断 / 测试用）。"""
+    return _backend is not None and bool(_source_profile)
+
+
+def require_bound(context: str = "startup") -> tuple[Any, str]:
+    """确认已完成绑定；未绑定 ⇒ 抛 :class:`WriteSignalNotBound`。
+
+    装配路径在 :func:`set_backend` 之后立刻调用它 —— 这条断言的价值在于：
+    将来谁把 ``set_backend`` 那行删了，进程会在**启动时**炸，
+    而不是让 ``write_signal`` 悄悄退回「Error: backend not initialized」。
+    """
+    if not is_bound():
+        raise WriteSignalNotBound(
+            f"write_signal 未接入共享层（{context}）· backend not initialized — "
+            "装配路径必须调用 write_signal.set_backend(backend, profile)"
+            "（见 src/shepherd/gateway/run_feishu.py 启动段）"
+        )
+    return _backend, _source_profile
 
 
 async def _handler(
