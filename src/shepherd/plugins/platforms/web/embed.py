@@ -32,6 +32,16 @@
 - ``POST /embed/api/send``                       ``{conversation_id?, text, client_msg_id?}``
 - ``POST /embed/api/receipts``                   ``{conversation_id, seq}`` ⇒ 读到 ``seq``（推进未读游标）
 
+令牌 claim · Token claims
+-------------------------
+- 必需：``aud`` / ``tenant`` / ``sub`` / ``agent`` / ``exp``（``name`` 可选，只做展示）
+- 可选（#18 MVP，见 ``shepherd/identity_invitations.py``）：
+  ``email`` —— 门户断言的邮箱，内核用它匹配管理员**预置**的邀请；
+  ``email_verified`` —— **只接受布尔 ``true``**（字符串 ``"true"`` 一律当未验证）。
+  老令牌不带这两项 ⇒ 行为逐字不变（仍按 ``sub`` 铸号，邀请保持 pending）。
+  有 pending 邀请但邮箱未验证 ⇒ ``email_verification_required``（不铸号 / 不绑 / 不激活）；
+  同一邮箱已被别的 ``sub`` 认领 ⇒ ``identity_conflict``（不改绑，人工合并）。
+
 配置 · Configuration（全部在调用期读环境变量，便于测试与多实例）
 ------------------------------------------------------------------------
 - ``EMBED_TENANT_KEYS``       ``{"acme": "<secret>"}``（也可写成
@@ -89,6 +99,8 @@ MAX_TOKEN_CHARS = 4096
 MAX_SUB_CHARS = 256
 MAX_AGENT_CHARS = 128
 MAX_NAME_CHARS = 128
+#: 令牌里 ``email`` claim 的长度上限（RFC 5321 addr-spec 上限）；超长按「没有 email」处理。
+MAX_EMAIL_CHARS = 254
 #: 一次拉多少条历史（与网页首屏同口径）。
 DEFAULT_HISTORY_LIMIT = 20
 #: 壳页索要新令牌的提前量（秒）：``exp`` 前 60 秒发 ``embed:need-token``。
@@ -241,13 +253,20 @@ class EmbedAuthError(Exception):
 
 @dataclass(frozen=True)
 class EmbedPrincipal:
-    """一枚校验通过的令牌所声明的身份（租户视角）。"""
+    """一枚校验通过的令牌所声明的身份（租户视角）。
+
+    ``email`` / ``email_verified`` 是 #18 MVP 新增的**可选** claim
+    （见 ``identity_invitations``）：老令牌没有这两项时二者分别是空串 / ``False``，
+    行为**逐字不变**（仍按 ``sub`` 铸号）。
+    """
 
     tenant: str
     sub: str
     display_name: str
     agent: str
     exp: int
+    email: str = ""
+    email_verified: bool = False
 
 
 def _b64url_decode(part: str) -> bytes:
@@ -349,7 +368,29 @@ def verify_token(token: str, *, now: int | None = None) -> EmbedPrincipal:
         raise EmbedAuthError("agent 过长")
     name = str(payload.get("name") or "").strip()[:MAX_NAME_CHARS]
 
-    return EmbedPrincipal(tenant=tenant, sub=sub, display_name=name, agent=agent, exp=exp)
+    # ── 可选 claim：email / email_verified（#18 MVP）────────────────────
+    # 老令牌没有这两项 ⇒ 空串 / False，行为与之前逐字一致。
+    # ``email_verified`` **只认布尔 true**：字符串 "true" 有解析歧义，一律当未验证。
+    email = str(payload.get("email") or "").strip()
+    if email and len(email) > MAX_EMAIL_CHARS:
+        logger.warning("[embed][WARN] ⚠️ 令牌里的 email claim 过长（%d 字符），按无邮箱处理", len(email))
+        email = ""
+    email_verified = payload.get("email_verified") is True
+    if email and not email_verified and "email_verified" in payload:
+        logger.warning(
+            "[embed][WARN] ⚠️ email_verified 不是布尔 true（收到 %r）：按未验证处理",
+            payload.get("email_verified"),
+        )
+
+    return EmbedPrincipal(
+        tenant=tenant,
+        sub=sub,
+        display_name=name,
+        agent=agent,
+        exp=exp,
+        email=email,
+        email_verified=email_verified,
+    )
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -359,6 +400,25 @@ def verify_token(token: str, *, now: int | None = None) -> EmbedPrincipal:
 
 class EmbedIdentityError(Exception):
     """映射失败（账本不可写 / 绑定冲突且查不到赢家）。"""
+
+
+class EmbedEmailVerificationRequired(EmbedIdentityError):
+    """令牌里的邮箱**未被可信签发方断言**，但该邮箱有 pending 邀请（#18 · D4）。
+
+    调用方必须原样返回 ``email_verification_required``，并且
+    **不铸号、不绑 sub、不激活** —— 否则同一个人会有两个身份。
+    """
+
+    code = "email_verification_required"
+
+
+class EmbedIdentityConflict(EmbedIdentityError):
+    """身份冲突（``sub`` 已属别人 / 邀请的 uid 已绑别的 ``sub``）。
+
+    **不改绑、不授予**；账号合并只能人工做（#18 · D6）。
+    """
+
+    code = "identity_conflict"
 
 
 def identity_db_path() -> str | None:
@@ -392,6 +452,15 @@ def resolve_uid(principal: EmbedPrincipal, *, db_path: str | None = None) -> str
 
     整段在 ``BEGIN IMMEDIATE`` 里：并发首个入站只会有一个 uid（另一个重查到赢家）。
     这也是「撤销绑定 = 换人」的实现底座 —— 解绑后再来会重新铸号，历史归旧 uid。
+
+    **#18 认领先行**：没有 ``sub`` 绑定时，先看该租户该邮箱有没有 pending 邀请
+    （管理员预置的人）。命中 ⇒ 认领导入时铸好的 uid 并激活成员，**不另铸号**；
+    未命中 ⇒ 走原有铸号路径（行为逐字不变）。
+
+    Raises:
+        EmbedEmailVerificationRequired: 有 pending 邀请但邮箱未验证（不铸号 / 不绑 / 不激活）。
+        EmbedIdentityConflict: ``sub`` / ``uid`` 绑定冲突（不改绑、不授予）。
+        EmbedIdentityError: 账本不可写等其它失败。
     """
     channel = channel_for(principal.tenant)
     name = _display_name_for(principal)
@@ -402,6 +471,11 @@ def resolve_uid(principal: EmbedPrincipal, *, db_path: str | None = None) -> str
         if existing is not None:
             _touch_display_name(store, existing.uid, name)
             return existing.uid
+
+        claimed_uid = _claim_invitations(store, principal)
+        if claimed_uid:
+            _touch_display_name(store, claimed_uid, name)
+            return claimed_uid
 
         try:
             with store.transaction():
@@ -431,6 +505,43 @@ def resolve_uid(principal: EmbedPrincipal, *, db_path: str | None = None) -> str
             if winner is not None:
                 return winner.uid
             raise EmbedIdentityError(str(exc)) from exc
+
+
+def _claim_invitations(store: IdentityStore, principal: EmbedPrincipal) -> str:
+    """试走「邮箱预置 → 首次登录认领」（#18）。未命中/无邮箱 ⇒ ``""``（走原路径）。"""
+    if not principal.email:
+        return ""
+    from shepherd import identity_invitations as invitations
+
+    try:
+        result = invitations.claim_invitations(
+            store,
+            tenant=principal.tenant,
+            sub=principal.sub,
+            email=principal.email,
+            email_verified=principal.email_verified,
+            claim_issuer=f"embed:{principal.tenant}",
+        )
+    except invitations.EmailVerificationRequired as exc:
+        logger.info("[embed] 拒绝认领（%s）：%s", principal.tenant, exc.message)
+        raise EmbedEmailVerificationRequired(exc.message) from exc
+    except invitations.IdentityClaimConflict as exc:
+        logger.warning("[embed][WARN] ⚠️ 认领冲突（%s）：%s", principal.tenant, exc.message)
+        raise EmbedIdentityConflict(exc.message) from exc
+    except invitations.InvitationError as exc:
+        logger.warning("[embed][WARN] ⚠️ 认领失败（%s）：%s", principal.tenant, exc.message)
+        raise EmbedIdentityError(exc.message) from exc
+
+    if result is None:
+        return ""
+    logger.info(
+        "[embed] 认领成功 uid=%s 租户=%s 激活项目=%s 待批准=%s",
+        result.uid,
+        result.tenant,
+        list(result.applied),
+        list(result.needs_approval),
+    )
+    return result.uid
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -800,6 +911,22 @@ def _resolve_or_error(
 ) -> tuple[str, web.Response | None]:
     try:
         return resolve_uid(principal), None
+    except EmbedEmailVerificationRequired as exc:
+        # 邮箱未验证：**不铸号、不绑 sub、不激活**，把原因原样交回门户（D4）。
+        logger.info("[embed] 邮箱未验证（租户 %s）：%s", principal.tenant, exc)
+        return "", web.json_response(
+            {"ok": False, "error": "email_verification_required", "detail": str(exc)},
+            status=403,
+            dumps=_dumps,
+        )
+    except EmbedIdentityConflict as exc:
+        # 绑定冲突：不改绑、不授予；账号合并只能人工做（D6）。
+        logger.warning("[embed][WARN] ⚠️ 身份冲突（租户 %s）：%s", principal.tenant, exc)
+        return "", web.json_response(
+            {"ok": False, "error": "identity_conflict", "detail": str(exc)},
+            status=409,
+            dumps=_dumps,
+        )
     except EmbedIdentityError as exc:
         logger.warning("[embed][WARN] ⚠️ 身份映射失败（租户 %s）：%s", principal.tenant, exc)
         return "", web.json_response(
