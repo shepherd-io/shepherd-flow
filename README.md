@@ -40,8 +40,16 @@ bash scripts/install.sh --profile <profile-id> --model <model-name>
 Check an existing installation without changing it:
 
 ```bash
-bash scripts/install.sh doctor
+bash scripts/install.sh doctor          # full read-only self-check
+bash scripts/install.sh doctor --deps   # runtime dependency closure only
 ```
+
+The published bundle promises the **runtime** dependency closure only — seven packages
+(`httpx`, `lark-oapi`, `pyyaml`, `requests`, `websockets`, `croniter`, `aiohttp`) installed offline
+from the locked requirements plus the bundled `uv-cache`. `pytest` / `pytest-asyncio` / `ruff` stay
+optional and never enter the release artifact; maintainers use `uv sync --extra dev`.
+`doctor --deps` is how you verify the closure after an install, an upgrade or a manual uninstall.
+Full contract: [docs/design/bundled-runtime.md](docs/design/bundled-runtime.md) (§13 "dependency contract").
 
 ### Work on the code
 

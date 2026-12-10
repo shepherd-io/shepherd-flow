@@ -37,6 +37,10 @@ ADMIN=0
 ENABLE=1
 #: 子命令 doctor（D11）：与安装流程**平行**的一条只读路径（见下方 doctor 段）
 DOCTOR=0
+#: `doctor --deps`：只跑**运行期依赖闭包**这一层（A10 / A11 / A11b）的收口视图 ——
+#: 「装完 / 卸包 / 升级后，依赖到底齐不齐」的可执行验证入口（issue #16 问题 3）。
+#: 它不是独立子命令：必须配合 `doctor`（单独给 ⇒ 用法错误 exit 2，绝不悄悄开装）。
+DOCTOR_DEPS_ONLY=0
 #: 子命令 bundle（内置运行时的**单独探查入口**：解析 + 校验 + 解包自证，不装）
 BUNDLE_PROBE=0
 #: 内置运行时 bundle 的来源（`--bundle` / `SHEPHERD_BUNDLE`；空 ⇒ 按解析顺序继续往下找）
@@ -134,6 +138,7 @@ while [ $# -gt 0 ]; do
     extensions)    EXTENSIONS_ONLY=1; shift; EXT_ARGS=("$@"); break ;;
     optional)      OPTIONAL_ONLY=1; shift ;;
     doctor)        DOCTOR=1; shift ;;
+    --deps)        DOCTOR_DEPS_ONLY=1; shift ;;
     bundle)        BUNDLE_PROBE=1; shift ;;
     flute)         FLUTE_ONLY=1; shift ;;
     link)          LINK_ONLY=1; shift ;;
@@ -328,7 +333,7 @@ identity_landing_guard() {
 
 # ── 守卫调用点（**任何落盘之前**；root 不该先答完问再被拒）──────────────────
 # 子命令（doctor / flute / link 等平行入口）显式排除：以前靠「分派块在守卫之前」保证。
-if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
+if [ "$DOCTOR" -eq 0 ] && [ "$DOCTOR_DEPS_ONLY" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
    && [ "$BUNDLE_PROBE" -eq 0 ] && [ "$EXTENSIONS_ONLY" -eq 0 ] && [ "${OPTIONAL_ONLY:-0}" -eq 0 ]; then
   identity_landing_guard || exit $?
 fi
@@ -344,7 +349,7 @@ fd3_open() { (: <&3) 2>/dev/null; }
 wizard_wanted() {
   # 子命令（doctor / flute / link 等）**不进向导**：平行入口，与安装流程无关。
   # 以前靠「分派块在向导之前」保证；重排后必须显式排除（否则 doctor 先被问一句）。
-  [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] && [ "$BUNDLE_PROBE" -eq 0 ] \
+  [ "$DOCTOR" -eq 0 ] && [ "$DOCTOR_DEPS_ONLY" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] && [ "$BUNDLE_PROBE" -eq 0 ] \
     && [ "$EXTENSIONS_ONLY" -eq 0 ] && [ "${OPTIONAL_ONLY:-0}" -eq 0 ] \
     && [ "$SKIP_PROFILE" -eq 0 ] && [ "$ADMIN" -eq 0 ] && [ -z "$PROFILE" ]
 }
@@ -422,6 +427,16 @@ bi() {  # bi <中文> <English> — 供数组 / 局部变量使用
   if lang_is_en; then printf '%s' "$2"; else printf '%s' "$1"; fi
 }
 
+# `--deps` 是 doctor 的**收口视图**，不是独立子命令：单独给 ⇒ 用法错误（exit 2，
+# 未落任何东西）。为什么不静默忽略：忽略它就会按**安装**流程走下去 —— 一个只想
+# 校验依赖齐不齐的人，会得到一次实打实的新装（最坏情况是覆盖既有实例）。
+if [ "$DOCTOR_DEPS_ONLY" -eq 1 ] && [ "$DOCTOR" -eq 0 ]; then
+  printf '%s\n' "$(bi "⛔ --deps 只能配合 doctor 子命令（它只跑依赖闭包那几条检查）" "⛔ --deps requires the doctor subcommand (it runs the dependency-closure checks only)")" >&2
+  printf '%s\n' "$(bi "   用：bash $0 doctor --deps" "   run: bash $0 doctor --deps")" >&2
+  printf '%s\n' "$(bi "   用法错误（exit 2，未落任何东西）。" "   usage error (exit 2, nothing was written).")" >&2
+  exit 2
+fi
+
 # ── 身份物料来源 · Identity materials（CLI > 环境变量）────────────────────
 # 后缀优先级：`--handle-suffix` > `SHEPHERD_HANDLE_SUFFIX` > shared.yaml 已有值 > 交互问一次。
 # 口令优先级：`--invite-token` > `SHEPHERD_AGENT_INVITE`（**不**问人：密钥不进交互通道）。
@@ -483,7 +498,7 @@ identity_materials_validate() {
 }
 
 # 校验本身仍在「任何落盘之前」（首问只问不写）；子命令平行路径不受环境变量脏值影响。
-if [ "$DOCTOR" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
+if [ "$DOCTOR" -eq 0 ] && [ "$DOCTOR_DEPS_ONLY" -eq 0 ] && [ "$FLUTE_ONLY" -eq 0 ] && [ "$LINK_ONLY" -eq 0 ] \
    && [ "$BUNDLE_PROBE" -eq 0 ] && [ "$EXTENSIONS_ONLY" -eq 0 ] && [ "${OPTIONAL_ONLY:-0}" -eq 0 ]; then
   identity_materials_validate || exit $?
 fi
@@ -715,6 +730,11 @@ BUNDLE_UPSTREAM_TARGET="x86_64-unknown-linux-gnu"
 #: 运行期依赖的**顶层**清单（与 pyproject `[project].dependencies` 同集；锁定闭包由
 #: `scripts/bundle/requirements.lock.txt` 承载）。漂移闸门：两者不一致 ⇒ 测试红。
 BUNDLE_DEPS="httpx lark-oapi pyyaml requests websockets croniter aiohttp"
+#: 运行期依赖的**导入名**（逐个 `import` 的判据；与上一条**逐位对应**：pyyaml → yaml、
+#: lark-oapi → lark_oapi，其余同名）。doctor A11 用它；测试拿它跟 pyproject 的运行期
+#: 依赖逐条比对 —— 「清单里写了、导入名却写错」会当场红，而不是等装完才发现某个包
+#: 从没被真正 import 过（issue #16 的问题 3：缺可执行的验证入口）。
+BUNDLE_IMPORT_NAMES="httpx lark_oapi yaml requests websockets croniter aiohttp"
 #: 发布地址上的 bundle 摘要（pin）。**空 ⇒ 不接受「发布地址」这一级下载**（拒绝未校验
 #: 产物）；由 `scripts/bundle/build.sh --pin` 在发布流程里回填。
 BUNDLE_PIN_SHA256=""
@@ -1104,16 +1124,158 @@ print("endpoint=" + endpoint if endpoint else "endpoint-missing")
 ' "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || printf 'unresolved'
 }
 
-doctor_main() {
-  # 落点默认 = **脚本自己所在的检出**（跑的就是它，不必再告诉它）；脚本不在检出内
-  # ⇒ 回落到安装器默认落点（B1 行会如实报出来）。**先定落点**：下面所有路径都由它派生。
-  if [ -z "$INSTALL_DIR" ]; then
-    if [ -n "$SCRIPT_REPO" ] && git -C "$SCRIPT_REPO" rev-parse --show-toplevel >/dev/null 2>&1; then
+# ══ 运行期依赖闭包 · Runtime dependency closure（A10 / A11 / A11b）════════════
+# 为什么要有这一组（issue #16）：A8 / A9 只证「被钉住的解释器与 uv **就在那儿**」，
+# 不证「运行期依赖真的装齐了」。真实故障形态是「cache 目录在、venv 里少一个包」——
+# 手工卸包、中断的安装、半途的升级都会落到这个形态，而它在此之前一路绿灯。
+# 三条判据（契约，tests/test_install_doctor_deps.py 逐条钉住）：
+#   A10   cache 目录在 ⇒ OK；不在 ⇒ WARN（离线重装 / 升级解析不到依赖）
+#   A11   逐个 import 运行期顶层包（BUNDLE_IMPORT_NAMES）；任一失败 ⇒ FAIL + 修法
+#   A11b  `uv pip check`；依赖版本不兼容 ⇒ WARN（元数据级信号，不是导入级硬失败）
+# `doctor --deps` 与全量 doctor 走**同一份实现**：两套判据迟早漂移成「一个说绿一个说红」。
+
+# 落点解析（**单一真源**）：doctor_main 与 doctor_deps_main 都用它。
+# 默认 = 脚本自己所在的检出（跑的就是它）；脚本不在检出内 ⇒ 安装器默认落点（B1 会如实报）。
+doctor_install_dir() {
+  if [ -z "${INSTALL_DIR:-}" ]; then
+    if [ -n "${SCRIPT_REPO:-}" ] && git -C "$SCRIPT_REPO" rev-parse --show-toplevel >/dev/null 2>&1; then
       INSTALL_DIR="$SCRIPT_REPO"
     else
       INSTALL_DIR="$DEFAULT_INSTALL_DIR"
     fi
   fi
+}
+
+# 「补齐运行期依赖」的**可复制**命令：**不带** doctor / --deps —— 照原样重跑只会再查一次，
+# 补不了任何东西。落点显式给出（--dir），免得顺手装到默认目录去。
+deps_reinstall_cmd() {
+  printf 'bash %q --dir %q --bundle <PATH>' "$(installer_self)" "$INSTALL_DIR"
+}
+
+# uv 可执行（**单一真源**）：install.json 记的那个（bundle 自带）> 安装期自取的 UV_CMD
+# > PATH 上的 uv。三级都取不到 ⇒ 空（调用方据此降级，不猜）。
+doctor_uv_bin() {
+  local _ij="$SHEPHERD_HOME/install.json" _u=""
+  if [ -f "$_ij" ]; then _u="$(json_obj_str "$_ij" uv path)"; fi
+  if [ -n "$_u" ] && [ -x "$_u" ]; then printf '%s' "$_u"; return 0; fi
+  if [ -n "${UV_CMD:-}" ] && [ -x "${UV_CMD:-}" ]; then printf '%s' "$UV_CMD"; return 0; fi
+  command -v uv 2>/dev/null || true
+}
+
+# A10 · 离线依赖：cache 目录在 ⇒ OK；不在 / 没记录 ⇒ WARN（**永不 FAIL**）
+# 为什么不 FAIL：cache 只影响「离线重装 / 升级」，不挡正在跑的实例；判死会让
+# 一次重装把用户吓成「装坏了」。
+doctor_deps_cache() {  # $1 = uv cache 目录（空 ⇒ 判不出，如实说）
+  local _c="${1:-}"
+  if [ -n "$_c" ] && [ -d "$_c" ]; then
+    doctor_ok "$(bi "A10 离线依赖" "A10 offline dependencies")" \
+      "$(bi "uv cache 在实例目录下（$_c）" "uv cache lives under the instance dir ($_c)")"
+  else
+    doctor_warn "$(bi "A10 离线依赖" "A10 offline dependencies")" \
+      "$(bi "uv cache 不在（${_c:-install.json 未记录}）—— 离线重装 / 升级会解析不到依赖" "uv cache is missing (${_c:-not recorded in install.json}) — offline reinstall / upgrade cannot resolve dependencies")" \
+      "$(bi "重装并带 bundle（cache 随 bundle 分发）：$(deps_reinstall_cmd)" "reinstall with a bundle (the cache ships inside it): $(deps_reinstall_cmd)")"
+  fi
+}
+
+# A11 · 依赖闭包：逐个 import 运行期顶层包。任一失败 ⇒ FAIL（这是硬判据）。
+# 为什么 import 而不是只看 dist-info：`pip install` 半途失败会留下「元数据在、文件缺」
+# 的形态；只有真 import 才知道「能不能跑起来」。
+doctor_deps_imports() {  # $1 = 实例解释器（空 / 不可执行 ⇒ WARN 取不到）
+  local _p="${1:-}" _miss="" _rc=0 _names="$BUNDLE_IMPORT_NAMES" _n=0 _detail=""
+  set -- $_names
+  _n=$#
+  if [ -z "$_p" ] || [ ! -x "$_p" ]; then
+    doctor_warn "$(bi "A11 依赖闭包" "A11 dependency closure")" \
+      "$(bi "实例解释器不在（${_p:-未定位}）⇒ 判不了依赖能否导入（取不到）" "the instance interpreter is missing (${_p:-unresolved}) ⇒ cannot judge importable dependencies (unavailable)")" \
+      "$(bi "先装（或重装）：$(deps_reinstall_cmd)" "install (or reinstall) first: $(deps_reinstall_cmd)")"
+    return 0
+  fi
+  _miss="$("$_p" -c '
+import importlib, sys
+missing = []
+for name in sys.argv[1:]:
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        missing.append("%s(%s)" % (name, type(exc).__name__))
+print(" ".join(missing))
+' $_names 2>/dev/null)"
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    doctor_fail "$(bi "A11 依赖闭包" "A11 dependency closure")" \
+      "$(bi "实例解释器跑不起来（$_p -c import … 退出码 $_rc）—— 依赖闭包判不了，按不通处理" "the instance interpreter cannot run ($_p -c import … exit code $_rc) — the closure is unjudgeable, treated as broken")" \
+      "$(bi "重装并带 bundle（解释器与依赖一起补齐）：$(deps_reinstall_cmd)" "reinstall with a bundle (interpreter and dependencies come together): $(deps_reinstall_cmd)")"
+    return 0
+  fi
+  if [ -n "$_miss" ]; then
+    _detail="$_miss"
+    doctor_fail "$(bi "A11 依赖闭包" "A11 dependency closure")" \
+      "$(bi "运行期依赖缺 $_detail（共 $_n 个顶层包）—— 装完也跑不起来" "runtime dependencies missing: $_detail (of $_n top-level packages) — the install will not run")" \
+      "$(bi "重装并带 bundle（缺包说明 bundle 的 uv-cache 与本清单漂移）：$(deps_reinstall_cmd)；或重建 bundle：bash scripts/bundle/build.sh" "reinstall with a bundle (a missing package means the bundle's uv-cache drifted from this lockfile): $(deps_reinstall_cmd); or rebuild the bundle: bash scripts/bundle/build.sh")"
+    return 0
+  fi
+  doctor_ok "$(bi "A11 依赖闭包" "A11 dependency closure")" \
+    "$(bi "$_n 个运行期顶层包全部可导入（$_names）" "all $_n runtime top-level packages import ($_names)")"
+}
+
+# A11b · 依赖一致性：`uv pip check`（版本约束是否互相满足）
+# 分级 **WARN 不 FAIL**：这是元数据级信号（装了互相不兼容的版本），导入本身可能仍然
+# 通得过；硬失败留给 A11（导入失败 = 一定跑不起来）。
+doctor_deps_pipcheck() {  # $1 = uv（空 ⇒ 跳过并如实说明）$2 = 实例解释器
+  local _u="${1:-}" _p="${2:-}" _out="" _rc=0 _first=""
+  if [ -z "$_p" ] || [ ! -x "$_p" ]; then
+    return 0   # 解释器都不在：A11 已经如实报了「取不到」，这里不重复刷屏
+  fi
+  if [ -z "$_u" ]; then
+    doctor_warn "$(bi "A11b 依赖一致性" "A11b dependency consistency")" \
+      "$(bi "取不到 uv ⇒ 跳过 uv pip check（导入闭包已单独判；这里不猜）" "no uv ⇒ uv pip check skipped (the import closure is judged separately; no guessing here)")" \
+      "$(bi "装 uv（或重装并带 bundle）后再跑这条" "install uv (or reinstall with a bundle) and rerun this check")"
+    return 0
+  fi
+  _out="$("$_u" pip check --python "$_p" 2>&1)"
+  _rc=$?
+  if [ "$_rc" -eq 0 ]; then
+    doctor_ok "$(bi "A11b 依赖一致性" "A11b dependency consistency")" \
+      "$(bi "uv pip check 通过（已装包之间的版本约束互相满足）" "uv pip check passed (installed packages satisfy each other's version constraints)")"
+  else
+    _first="$(printf '%s' "$_out" | grep -v '^[[:space:]]*$' | head -n 2 | tr '\n' ' ')"
+    doctor_warn "$(bi "A11b 依赖一致性" "A11b dependency consistency")" \
+      "$(bi "uv pip check 未通过: ${_first:-（无输出）}" "uv pip check did not pass: ${_first:-(no output)}")" \
+      "$(bi "按锁定清单重装依赖：$(deps_reinstall_cmd)；dev 环境用 uv sync --extra dev" "reinstall dependencies from the lockfile: $(deps_reinstall_cmd); for a dev env use uv sync --extra dev")"
+  fi
+}
+
+# `doctor --deps` · 收口视图：只跑上面三条（装完 / 卸包 / 升级后的最快验证入口）
+doctor_deps_main() {
+  doctor_install_dir
+  VENV="$INSTALL_DIR/.venv"
+  VENV_PY="$VENV/bin/python"
+  local _ij="$SHEPHERD_HOME/install.json" _cache="" _uv=""
+  if [ -f "$_ij" ]; then
+    _cache="$(awk -F'"' '/"uv_cache"/ { print $4; exit }' "$_ij" 2>/dev/null)"
+  fi
+  _uv="$(doctor_uv_bin)"
+  printf "$(bi '\n🩺 Shepherd doctor --deps · 运行期依赖闭包（只读）\n' '\n🩺 Shepherd doctor --deps · runtime dependency closure (read-only)\n')"
+  printf "$(bi '   检出: %s\n   数据: %s\n   解释器: %s\n\n' '   checkout: %s\n   data: %s\n   interpreter: %s\n\n')" \
+    "$INSTALL_DIR" "$SHEPHERD_HOME" "${VENV_PY}"
+  doctor_deps_cache "$_cache"
+  doctor_deps_imports "$VENV_PY"
+  doctor_deps_pipcheck "$_uv" "$VENV_PY"
+  printf "$(bi '\n— 合计: %d FAIL · %d WARN（只读检查，未改动任何东西）\n' '\n— total: %d FAIL · %d WARN (read-only checks, nothing was changed)\n')" \
+    "$DOCTOR_FAILS" "$DOCTOR_WARNS"
+  if [ "$DOCTOR_FAILS" -gt 0 ]; then
+    printf "$(bi '🩺 结论: 有 FAIL ⇒ 退出码 1（每行上方附修复命令；doctor 不自动修）\n' '🩺 verdict: FAIL present ⇒ exit code 1 (each line carries its fix command above; doctor never auto-fixes)\n')"
+    return 1
+  fi
+  printf "$(bi '🩺 结论: 全绿（或仅 WARN）⇒ 退出码 0\n' '🩺 verdict: all green (or WARN only) ⇒ exit code 0\n')"
+  return 0
+}
+
+doctor_main() {
+  # 落点默认 = **脚本自己所在的检出**（跑的就是它，不必再告诉它）；脚本不在检出内
+  # ⇒ 回落到安装器默认落点（B1 行会如实报出来）。**先定落点**：下面所有路径都由它派生。
+  # （解析规则在 doctor_install_dir：`doctor --deps` 用的是同一份）
+  doctor_install_dir
   VENV="$INSTALL_DIR/.venv"
   VENV_PY="$VENV/bin/python"
 
@@ -1256,17 +1418,18 @@ doctor_main() {
       doctor_fail "$(bi "A9 内置 uv" "A9 bundled uv")" "$(bi "install.json 指向的 uv 不存在 / 不可执行（$ijuv）" "the uv install.json points at is missing / not executable ($ijuv)")" \
         "$(bi "重跑安装器（tools/ 被删了）：$(replay_install_cmd) --bundle <产物>" "rerun the installer (tools/ was deleted): $(replay_install_cmd) --bundle <artifact>")"
     fi
-    if [ -n "$ijcache" ] && [ -d "$ijcache" ]; then
-      doctor_ok "$(bi "A10 离线依赖" "A10 offline dependencies")" "$(bi "uv cache 在实例目录下（$ijcache）" "uv cache lives under the instance dir ($ijcache)")"
-    else
-      doctor_warn "$(bi "A10 离线依赖" "A10 offline dependencies")" "$(bi "uv cache 不在（$ijcache）—— 离线重装 / 升级会解析不到依赖" "uv cache is missing ($ijcache) — offline reinstall / upgrade cannot resolve dependencies")" \
-        "$(bi "重装并带 bundle（cache 随 bundle 分发）" "reinstall with a bundle (the cache ships inside it)")"
-    fi
+    doctor_deps_cache "$ijcache"
   else
     doctor_warn "$(bi "A8 内置解释器" "A8 bundled interpreter")" \
       "$(bi "无 install.json ⇒ 不是内置运行时实例（旧版联网安装 / 没装完）：解释器可能不在实例目录下、版本不受 $PY_PIN_VERSION 约束" "no install.json ⇒ this is not a bundled-runtime instance (legacy online install / unfinished): the interpreter may sit outside the instance dir and is not pinned to $PY_PIN_VERSION")" \
       "$(bi "重跑安装器并带 bundle：$(replay_install_cmd) --bundle <产物>" "rerun the installer with a bundle: $(replay_install_cmd) --bundle <artifact>")"
   fi
+
+  # A11 / A11b · 运行期依赖闭包 —— **不依赖 install.json**：bundle 实例、旧版联网实例、
+  # 手工 venv 一律要过这一关。这是 issue #16 的缺口本体：A10 只证 cache **目录在**，
+  # 不证「解释器里真能 import」—— 少一个包，实例照样起不来，而 doctor 全绿。
+  doctor_deps_imports "$VENV_PY"
+  doctor_deps_pipcheck "$(doctor_uv_bin)" "$VENV_PY"
 
   # A7 · 身份与落点一致性 —— 与安装器守卫**同源判据**（identity_landing_state），只读。
   #     分级 **WARN（永不 FAIL）**：错位不挡主通道（网关照跑），但**必须被看见** ——
@@ -4610,6 +4773,12 @@ fi
 # doctor 的身份默认值（**每步都如实说明来源**，不静默猜）：--profile > SHEPHERD_PROFILE
 # > 框架默认身份（与安装器同源：roles.DEFAULT_PROFILE_ID / 牧羊人）。
 if [ "$DOCTOR" -eq 1 ]; then
+  # `--deps` 收口视图（issue #16 问题 3）：只跑运行期依赖闭包那三条（A10 / A11 / A11b），
+  # 不判身份 / 单元 / 库 —— 装完、卸包、升级之后最快的一次「这东西还能跑吗」。
+  if [ "$DOCTOR_DEPS_ONLY" -eq 1 ]; then
+    doctor_deps_main
+    exit $?
+  fi
   if [ "$PROFILE_GIVEN" -eq 0 ]; then
     if [ -n "${SHEPHERD_PROFILE:-}" ]; then
       PROFILE="$SHEPHERD_PROFILE"
@@ -6047,6 +6216,7 @@ exit 0
 #   bash scripts/install.sh --admin --model <模型> [--dir <落点>]          # 管理员实例
 #   bash scripts/install.sh --profile <id> --model <模型> [--dir <落点>]   # 普通实例
 #   bash scripts/install.sh doctor [--profile <id>] [--dir <检出>] [--unit-dir <dir>]   # 自检
+#   bash scripts/install.sh doctor --deps                                   # 只查运行期依赖闭包（A10/A11/A11b）
 #   bash scripts/install.sh bundle [--bundle <产物>]                       # 探查内置运行时产物
 #   bash scripts/install.sh link [--dir <落点>]                            # 单独建 CLI 入口软链（重跑/测试）
 #   bash scripts/install.sh optional [--optional <list>] [--update latest|keep] [--dry-run]   # 单独装可选组件（装完再装 / 重试）
@@ -6140,6 +6310,16 @@ exit 0
 #   URI + 2s 超时（照 Hermes doctor：短超时让 doctor 在写者持锁时也能秒回）。
 #   doctor 的落点默认 = **脚本自己所在的检出**（跑的就是它）；--profile 未给时取
 #   SHEPHERD_PROFILE，再回落到框架默认身份。
+#
+# 依赖闭包 · Dependency closure（issue #16；`doctor --deps`）
+#   `doctor --deps` 只跑三条，是「装完 / 卸包 / 升级之后，这东西还能跑吗」的最快出口：
+#     A10  离线依赖：uv cache 目录在 ⇒ OK；不在 ⇒ **WARN**（离线重装 / 升级解析不到依赖）
+#     A11  依赖闭包：逐个 import 运行期顶层包（httpx / lark_oapi / yaml / requests /
+#          websockets / croniter / aiohttp）；**任一失败 ⇒ FAIL** + 重装 / 补 bundle 的修法
+#     A11b 依赖一致性：`uv pip check`；版本约束不互相满足 ⇒ **WARN**（元数据级信号）
+#   分级理由：cache 只影响离线重装，不挡在跑的实例；导入失败则一定跑不起来。
+#   发布包的契约是**运行期闭包**（锁定清单 + uv cache 离线装），dev 工具（pytest / ruff）
+#   不进包 —— 见 docs/design/bundled-runtime.md §13「依赖契约」。
 #
 # 零参数范式 · Zero-parameter wizard（D5–D8；对齐 Hermes 的交互取向）
 #   什么都不带、且有终端 ⇒ 进**三问向导**（安装目录 / 身份 / 模型），全部回车即用默认值；
@@ -6349,6 +6529,7 @@ exit 0
 #   bash scripts/install.sh --admin --model <model> [--dir <path>]
 #   bash scripts/install.sh --profile <id> --model <model> [--dir <path>]
 #   bash scripts/install.sh doctor [--profile <id>] [--dir <checkout>]
+#   bash scripts/install.sh doctor --deps            # dependency closure only (A10/A11/A11b)
 #   bash scripts/install.sh bundle [--bundle <artifact>]
 #   bash scripts/install.sh link [--dir <path>]
 #   bash scripts/install.sh optional [--optional <list>] [--update latest|keep] [--dry-run]

@@ -546,10 +546,18 @@ def test_failure_classes_have_distinct_exit_codes_and_wording():
 
 
 def test_doctor_has_bundled_runtime_checks():
-    """doctor 的新判据：解释器在 tools/ 下、3.14.7；uv 0.12.3。"""
+    """doctor 的新判据：解释器在 tools/ 下、3.14.7；uv 0.12.3；运行期依赖真的能导入。
+
+    前两条是「产物对不对」，后三条（A10/A11/A11b）是「依赖闭包齐不齐」——
+    只造出解释器却少一个运行期包时，实例照样起不来（见 tests/test_install_doctor_deps.py）。
+    """
     text = INSTALL_SH.read_text(encoding="utf-8")
     assert "A8 内置解释器" in text
     assert "A9 内置 uv" in text
+    assert "A10 离线依赖" in text
+    assert "A11 依赖闭包" in text
+    assert "A11b 依赖一致性" in text
+    assert "BUNDLE_IMPORT_NAMES" in text
     assert "落在 tools/ 下" in text
 
 
