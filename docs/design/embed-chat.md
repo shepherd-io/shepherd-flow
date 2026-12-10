@@ -49,6 +49,11 @@
 ```
 
 - `sub` 是他们侧稳定的用户 id —— **必须不变**，换 id 等于换人
+- 可选 claim（邮箱预置，见 [email-invitations](email-invitations.md)）：
+  - `email` —— IAM 断言的邮箱；内核用它匹配管理员**预置**的邀请（`pending`）
+  - `email_verified` —— **只接受布尔 `true`**（字符串 `"true"` 一律当未验证）
+  - 老令牌不带这两项 ⇒ 行为逐字不变（按 `sub` 铸号，邀请保持 `pending`）；
+    有 pending 邀请但邮箱未验证 ⇒ `email_verification_required`（不铸号 / 不绑 / 不激活）
 - `agent` 是**必填**：一个令牌只对一个智能体（least privilege）。对接方的入口决定「跟谁聊」，我们的窗口不做选择器
   - 需要多个入口 ⇒ 各自签各自令牌，不要用一个令牌在窗口里切人
 - `exp` ≤ 10 分钟；过期后由父页通过 postMessage 换新令牌
