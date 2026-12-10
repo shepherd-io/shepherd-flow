@@ -172,3 +172,115 @@ runtime:
 坏值**只回落那一项**并打一行警告（守卫是兜底设施，不能因为一个写错的阈值
 变成新的故障点）；`block_*` 必须小于对应的 `halt_*`，否则这两项一起回落默认。
 `profile validate` 会把类型错误与顺序错误报成 `error`。
+
+---
+
+## 十一、轮次预算与异常出口
+
+**问题（2026-12，GitHub #17）**：一次 run 烧掉 160 次工具调用后撞上轮次预算，投递层
+把「最后一轮的中间叙述」当成最终回复，还在前面盖了一个 ✅。用户看到的是
+「✅ 正在继续处理…」——**这是假回执**：活没干完，人以为干完了。同一处还有第二个错：
+预算耗尽被说成「模型返回空内容」，用户据此做的下一步（重发同一条消息）也是错的。
+
+根因不在 loop 会不会停，而在**出口没有类型**：所有收手方式都退回一个字符串，
+投递层无从判断「这是结论还是残句」。
+
+### ① 结局结构化：`RunOutcome`
+
+`agent_loop_outcome()` 返回结构化结局，投递层按 `exit_reason` 分流，不再猜字符串。
+
+| 字段 | 含义 |
+|---|---|
+| `text` | 交回的正文（异常出口下是**进度**，不是结论；零文字时为病因文案，绝不为空串） |
+| `exit_reason` | 见下表，**唯一**的投递判据 |
+| `tool_counts` | 本次 run 各工具实际执行次数（事实，不是模型自述） |
+| `remaining` | 剩余轮次（>0 说明是主动收手，=0 说明撞墙） |
+| `max_turns` / `finish_reason` / `interrupted_reason` | 归因细节 |
+
+| `exit_reason` | 何时 | 投递层行为 |
+|---|---|---|
+| `completed` | 模型给出最终文本并自然结束 | **逐字投递**，加 ✅（唯一允许加 ✅ 的出口） |
+| `max_turns_exhausted` | 轮次预算用满 | ⏸ 信封 + 工具摘要 + 续跑提示，**无 ✅** |
+| `interrupted` | 用户 `/stop` 或检查点命中 | ⏹ 信封 + 已完成的进度，**无 ✅** |
+| `empty_content` | 返回空文本（区分输出预算 `length` / 真·空） | 病因文案，**无 ✅** |
+| `tool_loop_repeated` | 空转熔断（见 §十） | 熔断说明，**无 ✅** |
+
+判据只有一条铁律：**只有 `completed` 是完成**。异常信封里不出现任何完成标识
+（`⏸` / `⏹` 本身是符号类，`_ensure_done_prefix` 对其幂等，不会再叠一个 ✅）。
+
+### ② 预算：默认 120，硬上限 200
+
+`runtime.max_turns` 默认 **120**（`MAX_TURNS_MAX = 200` 是校验闸门）。历史上 20 →
+60 → 120：20 是测试期压成本，60 仍会被一次真实交付（读文件 + 改 + 跑测试）烧穿。
+120 是「一个交付单元」的量级；200 留给运维者按 Profile 显式抬高。
+
+70% 处打一条**可观测**提示（日志 + audit `decision_type="budget_usage"`），
+**不往上下文里塞东西**——提示是给人的，不是给模型的。
+
+### ③ 收尾轮：最后 N 轮不给工具
+
+`runtime.closeout_turns`（默认 `1`，`0` 关闭）——预算是 `max_turns` 时，前
+`max_turns - reserve` 轮照常给工具，最后 `reserve` 轮**省略 `tools` 字段**并注入一次
+`closeout_nudge`（框架消息，前缀 `[framework-reminder]`），逼模型把已有进展写成话。
+
+三个必须守住的细节：
+
+- **省略字段，不传空数组**：`tools: []` 在部分 OpenAI 兼容层直接 400；不带这个键各层都接受。
+- **收尾轮仍可能吐工具块**：忽略它（日志 + 计数），不让它把收尾轮变回工具循环。
+- **收尾轮还是不说话**：不重试、不判 `empty_content`，让循环落到预算耗尽出口 ——
+  真实病因是「轮次用完了」，不是「模型返回空内容」。
+- **`reserve` 必须 `< max_turns`**：等于 `max_turns` 就是整轮不给工具（配置错误），
+  由 `config_validator` 报 `VALUE_INVALID`。
+
+### ④ 空回复只有一个真源
+
+`empty_reply_text(exit_reason, finish_reason)` 是**唯一**真源，三种病因三种文案：
+
+| 病因 | 文案说什么 | locale key |
+|---|---|---|
+| 轮次耗尽 | 「轮次预算耗尽」——不是模型空手 | `loop.max_turns_no_text` |
+| 输出预算被思考吃满（`finish_reason == length`） | 输出预算耗尽 | `loop.empty_budget_exhausted` |
+| 其余空返回 | 真·空 | `loop.empty_genuine` |
+
+旧的 `commands.empty_response`（「模型返回空内容」）已删除——两套说法并存时，
+预算耗尽必然被归因成模型空手。`empty_response_explanation()` 保留为旧签名薄封装
+（读模块级状态 → 调同一个函数），不再各写一套。
+
+### ⑤ 并发安全：ContextVar，不是模块级全局量
+
+网页通道用 `create_task` + `run_in_executor` 跑轮次（`src/shepherd/plugins/platforms/web/server.py`），
+同一进程里两个 run 交错执行。模块级 `_last_exit_reason` 会被后完成的那次覆盖，
+于是**慢任务的 ⏸ 信封可能盖到快任务的回复上**。
+
+所以真实路径只认两样：**返回值**（`RunOutcome`）或 `current_outcome()`（`ContextVar`，
+按线程/任务隔离）。模块级全局量仅作为旧签名兼容通道保留，且 `_coerce_outcome` 在
+`from_loop=True` 时要求**正文匹配**才采信，防止注入替身误取上一轮真实 run 的陈旧结局。
+
+### ⑥ 代码位置与验证
+
+- `src/shepherd/core/loop.py` — `RunOutcome` / `resolve_closeout_turns` /
+  `agent_loop_outcome` / 收尾轮 / 各出口 / `empty_reply_text`
+- `src/shepherd/gateway/core.py` — `_coerce_outcome` / `process()` 结局发布 / 信封
+- `src/shepherd/gateway/run_feishu.py` — 空回复兜底改用同一真源
+- `src/shepherd/config_loader.py` / `config_validator.py` / `config_schema.py` — 默认值与校验
+- `locales/zh.yaml` / `locales/en.yaml` — `loop.*` 文案（两语言同步）
+
+```bash
+python -m pytest tests/test_loop_closeout.py tests/test_empty_reply_causes.py \
+                 tests/test_gateway_abnormal_exit.py -q   # 本节专项
+python -m pytest tests/ -q                                # 全量
+```
+
+专项用例覆盖：收尾轮省略 `tools`（两种方言的请求体都断言「没有 `tools` 键」）/
+收尾轮忽略伪工具块 / 零文字预算耗尽归因 / `closeout_turns: 0` 的零回归 /
+预算耗尽与中断的信封无 ✅ / 并发两 run 的 `exit_reason` 不串台。
+
+### ⑦ 已知限制
+
+- **信封是「进度」不是「交付」**：模型可能在收尾轮硬编一份看起来完整的结论——质量仍靠审查
+- **`tool_counts` 只统计真正执行过的调用**：被守卫拦下（`BLOCKED:`）的调用不计入，
+  想看清「试了多少次」要看 audit 的 `tool_loop_blocked`
+- **续跑是新 run**：`exit_continue_hint` 让用户回「继续」，已完成的工作不重做，但
+  上下文要重新组装，跨 run 的推理链不会自动接上
+- **`closeout_turns > 1` 很少需要**：多留几轮只是多给几次说话机会，不改变归因；
+  默认 1 是「一次机会」够用的观察结果
