@@ -351,8 +351,12 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
 
     # ── 运行时默认值 · Runtime defaults（普通调参 ⇒ agent）──
     "runtime.max_turns": _S(
-        "int", min=1, max=100, writable_by="agent",
+        "int", min=1, max=200, writable_by="agent",
         note="core/loop.py 每会话从合并配置取值（会话开始后不再变）",
+    ),
+    "runtime.closeout_turns": _S(
+        "int", min=0, max=200, writable_by="agent",
+        note="core/loop.py 每会话读（最后 N 轮不给工具，强制产出文本）",
     ),
     "runtime.length_continuation_max": _S(
         "int", min=0, writable_by="agent", note="core/loop.py 每会话读"

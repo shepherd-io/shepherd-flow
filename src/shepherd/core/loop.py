@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import sys
 import time
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..context.builder import AgentContext
@@ -36,7 +37,11 @@ from ..tools import (
 # the tail of `_build_registry`).
 from ..tools import tool_policy
 from ..tools.db_query import db_query_tool
-from ..config_loader import DEFAULT_LENGTH_CONTINUATION_MAX, DEFAULT_MAX_TURNS
+from ..config_loader import (
+    DEFAULT_CLOSEOUT_TURNS,
+    DEFAULT_LENGTH_CONTINUATION_MAX,
+    DEFAULT_MAX_TURNS,
+)
 from .tool_loop_guard import ToolLoopGuard, canonical_args
 from .hooks import HookRunner
 from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
@@ -710,6 +715,36 @@ def resolve_length_continuation_max(config: dict[str, Any]) -> int:
     return value if value > 0 else 0
 
 
+def resolve_closeout_turns(config: dict[str, Any]) -> int:
+    """解析「预留收尾轮」轮数 · Resolve the reserved close-out turns.
+
+    收尾轮 = 轮次预算的**最后 N 轮不再给工具**（省略 ``tools`` 字段），强制模型
+    产出文本。它解决的是「预算耗尽时模型还在调工具 ⇒ 交回空串或中途叙述」这条
+    异常出口（GitHub #17 的机制来源）：与其让投递层拿中间态冒充最终回复，不如留
+    一轮逼出结论。
+
+    优先级 · Precedence（与 :func:`resolve_length_continuation_max` 同形）:
+      1. ``config["runtime"]["closeout_turns"]`` —— 三层合并后的正式位置；
+      2. ``config["closeout_turns"]`` —— 手工构造 config（测试夹具）的顶层写法；
+      3. :data:`DEFAULT_CLOSEOUT_TURNS` —— 兜底 = config_loader 内置默认（单一真源）。
+
+    解析结果 ``<= 0`` ⇒ **关闭预留**（行为与改动前逐字一致）。
+    调用方还必须再夹一次（``< max_turns``）：预留轮数等于整个预算会让 run
+    变成「一次工具都不给」，那是配置错误而不是本函数的职责。
+    """
+    runtime = config.get("runtime")
+    raw: Any = runtime.get("closeout_turns") if isinstance(runtime, dict) else None
+    if raw is None:
+        raw = config.get("closeout_turns")
+    if raw is None:
+        return DEFAULT_CLOSEOUT_TURNS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_CLOSEOUT_TURNS
+    return value if value > 0 else 0
+
+
 # ── 末段提醒 · end-of-budget reminders ────────────────────────────────
 #
 # 解决的问题：模型不知道自己何时会被切断，所以不主动收尾，产出留在工作区。
@@ -931,7 +966,34 @@ _last_empty_finish_reason: str = ""
 #: 最近一次 run 的**退出原因**（``None`` = 尚未跑过 run）。
 #: 与 ``_last_interrupt_reason`` 同层（模块级 / run 起点重置）—— 依赖「单 worker 串行」
 #: 这一网关前提，同进程内同一时刻只有一个 run。
+#:
+#: ⚠️ 并发安全的那一半在 :data:`_current_outcome`（ContextVar）：模块级量只给
+#: 「旧签名 / 测试替身」兜底，真实调用方读 :func:`current_outcome` 或返回值。
 _last_exit_reason: str | None = None
+
+#: 当前**执行上下文**里最近一次 run 的结构化结局 · Per-context last outcome.
+#:
+#: 为什么用 ContextVar 而不是模块级量：网页通道在**两个线程**里并发跑轮次
+#: （``web/server.py`` 的 ``create_task`` + ``run_in_executor``），模块级量会被
+#: 另一个 run 覆盖 —— 表现为「A 的回复被盖上 B 的 ⏸ 信封」。ContextVar 按
+#: 线程 / 任务隔离：同一 context 内读到的永远是**自己那次 run** 的结局。
+_current_outcome: ContextVar["RunOutcome | None"] = ContextVar(
+    "shepherd_current_run_outcome", default=None
+)
+
+
+def current_outcome() -> "RunOutcome | None":
+    """当前执行上下文里最近一次 run 的结局（没有 → ``None``）· Per-context outcome.
+
+    消费方：审计路径（``agent_loop_with_audit`` 只返回字符串）与需要「跑完再问
+    一句结局」的调用方。**读它不会串台** —— 与 run 同线程 / 同任务。
+    """
+    return _current_outcome.get()
+
+
+def reset_current_outcome() -> None:
+    """清空当前上下文的结局（新 run 起点 / 收尾后）· Clear the per-context outcome."""
+    _current_outcome.set(None)
 
 
 def last_exit_reason() -> str | None:
@@ -940,33 +1002,173 @@ def last_exit_reason() -> str | None:
     与 :func:`last_interrupt_reason` 的分工：后者只回答「是不是用户要求停下」，
     前者回答「这一轮是怎么结束的」—— 只有 ``EXIT_COMPLETED`` 才是「模型收尾了」，
     其余两种交回来的都是**中间态 / 部分结果**。
+
+    ⚠️ **过渡通道，不是投递层的判据**（设计 docs/design/core-loop.md §十一）：
+    模块级可变状态在**同进程并发**下会串台（网页通道用 ``create_task`` +
+    ``run_in_executor`` 并发跑轮次，两个 run 互相覆盖）。投递层一律读
+    :class:`RunOutcome` 的返回值；本函数只留给「注入的 agent_fn 是旧签名、
+    没有返回值可读」的兼容路径与测试。
     """
     return _last_exit_reason
+
+
+# ═══════════════════════════════════════════════════════
+# 结构化结局 · Structured outcome（RunOutcome）
+# ═══════════════════════════════════════════════════════
+#
+# 为什么要结构化：退出原因原来只存在**模块级全局量**（``_last_exit_reason`` /
+# ``_last_content``）里，调用方「跑完再回头问一句」。单 worker 串行的旧前提一旦
+# 被并发打破（网页通道），两个 run 就会互相覆盖对方结局 —— 表现为「A 的回复被
+# 盖上 B 的 ⏸ 信封」这种最难复现的错投（设计 §六 第 1 条）。
+#
+# ⇒ loop **返回**结局对象，网关只读返回值；模块级全局量降级为「旧签名兼容通道」。
+
+
+@dataclass
+class RunOutcome:
+    """一次 run 的结构化结局 · Structured outcome of one agent run.
+
+    Attributes:
+        text: 交回去的正文（``EXIT_COMPLETED`` 是最终回复；其余出口是**部分结果**）。
+        exit_reason: ``EXIT_*`` 之一 —— 投递层据此决定「加不加 ✅、包不包信封」。
+        tool_counts: 本轮**真正执行过**的工具计数（``{name: n}``）。异常出口用它
+            生成「已完成工具摘要」；不是模型自述。
+        remaining: 本轮结束时**还剩几轮预算**（0 = 已耗尽）。
+        max_turns: 本次 run 的轮次预算（给信封文案用：「已用满 N 轮」）。
+        finish_reason: **最后一轮**的 ``finish_reason``（空返回归因用：
+            ``length`` ⇒ 输出预算被思考吃满，其余 ⇒ 真·空）。
+        interrupted_reason: 显式中断的原因（未中断 ⇒ ``None``）。
+    """
+
+    text: str = ""
+    exit_reason: str = EXIT_COMPLETED
+    tool_counts: dict[str, int] = field(default_factory=dict)
+    remaining: int = 0
+    max_turns: int = 0
+    finish_reason: str = ""
+    interrupted_reason: str | None = None
+
+    @property
+    def is_abnormal(self) -> bool:
+        """是否**异常出口**（预算耗尽 / 中断 / 空返回 / 空转熔断）· Abnormal exit?
+
+        判据只认「不是正常收尾」—— 投递层据此决定是否走信封 + 跳过 ✅。
+        """
+        return self.exit_reason != EXIT_COMPLETED
+
+
+def tool_summary_text(tool_counts: dict[str, int] | None) -> str:
+    """把工具计数渲染成一行摘要（**事实**，不是模型自述）· Render tool counts.
+
+    形如 ``read_file×12, terminal×3``（按名字排序，结果稳定便于对账）。
+    空计数 ⇒ 空串（调用方据此**不拼**这一行，不留空标签）。
+    """
+    if not tool_counts:
+        return ""
+    return ", ".join(f"{name}×{n}" for name, n in sorted(tool_counts.items()))
+
+
+def empty_reply_text(exit_reason: str | None, finish_reason: str = "") -> str:
+    """空回复的**唯一真源**（三种病因分开文案）· Single source for an empty reply.
+
+    🔴 合并了两套说法：``commands.empty_response``（「模型返回空内容」）与
+    :func:`empty_response_explanation`。两种说法并存时，**预算耗尽**会被说成
+    「模型返回空内容」—— 归因错误，用户据此做的下一步也是错的。
+
+    三种病因 · Three causes:
+      · ``EXIT_MAX_TURNS_EXHAUSTED`` ⇒ **轮次预算耗尽**（本轮没跑完，不是模型空手）；
+      · ``EXIT_EMPTY_CONTENT`` + ``finish_reason == "length"`` ⇒ 输出预算被思考吃满；
+      · 其余空返回 ⇒ 真·空。
+
+    文案唯一真源在 ``locales/*.yaml``（运行时单语言）。
+    非空返回与正常收尾 ⇒ 空串（正常回合的投递路径**逐字不变**）。
+    """
+    if exit_reason == EXIT_MAX_TURNS_EXHAUSTED:
+        return _locales.t("loop.max_turns_no_text")
+    if exit_reason == EXIT_EMPTY_CONTENT:
+        key = (
+            "loop.empty_budget_exhausted"
+            if finish_reason == FINISH_LENGTH
+            else "loop.empty_genuine"
+        )
+        return _locales.t(key)
+    return ""
+
+
+def closeout_nudge_text() -> str:
+    """预留收尾轮的框架消息 · Framework nudge for the reserved close-out turn.
+
+    与末段提醒同一条纪律：文案在 ``locales/*.yaml``（``loop.closeout_nudge``），
+    带 ``[framework-reminder]`` 来源前缀 ⇒ 被识别为框架注入而不是用户输入。
+    空文案 ⇒ 调用方不注入（绝不追加一条空消息）。
+    """
+    return _locales.t("loop.closeout_nudge")
+
+
+def abnormal_exit_envelope(
+    exit_reason: str,
+    text: str = "",
+    tool_counts: dict[str, int] | None = None,
+    *,
+    max_turns: int = 0,
+) -> str:
+    """给**异常出口**包一层如实信封 · Honest envelope for abnormal exits.
+
+    🔴 为什么必须换掉 ✅：预算耗尽 / 中断交回来的是**中途叙述**，盖上完成标识等于
+    对用户撒谎（「跑崩了却盖了一个 ✅」，GitHub #17 的主结论）。信封做三件事：
+      ① 第一行就说清结局（⏸ 轮次预算耗尽 / ⏹ 已停止），**不出现 ✅**；
+      ② 附带**已完成工具摘要**（来自 ``tool_counts``，是本轮真实动作）；
+      ③ 给出可执行的下一步（回复「继续」用新预算接着跑）。
+    正文原样附在 ``---`` 之后 —— 不裁剪、不改写模型留下的话。
+
+    Args:
+        exit_reason: ``EXIT_*``；``EXIT_COMPLETED`` 或未知值 ⇒ 返回空串
+            （调用方据此走**原来那条**投递路径，零回归）。
+        text: 模型留下的部分结果（可为空）。
+        tool_counts: 本轮真正执行过的工具计数。
+        max_turns: 本次 run 的轮次预算（``exit_max_turns_notice`` 的插值）。
+
+    Returns:
+        信封文本；未命中异常出口 ⇒ ``""``。
+    """
+    if exit_reason == EXIT_MAX_TURNS_EXHAUSTED:
+        header_lines = [
+            _locales.t("loop.exit_max_turns_notice", max_turns=str(max_turns or 0))
+        ]
+    elif exit_reason == EXIT_INTERRUPTED:
+        header_lines = [_locales.t("loop.exit_interrupted_notice")]
+    else:
+        return ""
+
+    summary = tool_summary_text(tool_counts)
+    if summary:
+        header_lines.append(_locales.t("loop.tool_summary_line", tools=summary))
+    if exit_reason == EXIT_MAX_TURNS_EXHAUSTED:
+        # 只有预算耗尽可能「续跑」；中断是用户主动叫停，不该催他继续。
+        header_lines.append(_locales.t("loop.exit_continue_hint"))
+
+    body = (text or "").strip()
+    if not body and exit_reason == EXIT_MAX_TURNS_EXHAUSTED:
+        # 零文字预算耗尽：正文用与空回复同一句真源文案（说的是「轮次耗尽」，
+        # 不是「模型返回空内容」）—— 绝不把空串交给投递层。
+        body = empty_reply_text(exit_reason)
+
+    header = "\n".join(header_lines)
+    return f"{header}\n\n---\n\n{body}" if body else header
 
 
 def empty_response_explanation() -> str:
     """空返回的用户可见解释句 · User-visible explanation for an empty run.
 
     🔴 存在的理由：「这一轮什么都没有」在用户侧不能是**空白** —— 空白既说不出
-    病因（预算被思考吃满？真·空返回？），也让人没法决定下一步。消费方（网关
-    投递层）在**回复为空**且本函数返回非空时，用这句话替代空白。
+    病因（预算被思考吃满？真·空返回？轮次耗尽？），也让人没法决定下一步。
+    消费方（网关投递层）在**回复为空**且本函数返回非空时，用这句话替代空白。
 
-    只有最近一次 run **以空返回收尾**（:data:`EXIT_EMPTY_CONTENT`）时才返回文案；
-    其余情形（正常收尾 / 预算耗尽 / 中断）一律返回空串 ⇒ 正常回合的投递路径
-    **逐字不变**（零回归）。
-
-    文案唯一真源在 ``locales/*.yaml``（运行时单语言），两种病因分开说：
-      · ``finish_reason == "length"`` ⇒ 输出预算被思考吃满；
-      · 其余 ⇒ 真·空返回。
+    薄封装：判据与文案都在 :func:`empty_reply_text`（单一真源），这里只把模块级
+    的「最近一次 run」状态喂进去 —— 供**旧签名调用方**（没有 RunOutcome 可读）
+    使用。正常收尾一律返回空串 ⇒ 正常回合的投递路径**逐字不变**（零回归）。
     """
-    if _last_exit_reason != EXIT_EMPTY_CONTENT:
-        return ""
-    key = (
-        "loop.empty_budget_exhausted"
-        if _last_empty_finish_reason == FINISH_LENGTH
-        else "loop.empty_genuine"
-    )
-    return _locales.t(key)
+    return empty_reply_text(_last_exit_reason, _last_empty_finish_reason)
 
 
 def _poll_interrupt(provider: Any) -> str | None:
@@ -1143,7 +1345,7 @@ async def _execute_tool_with_hooks(
     return _HookedToolResult(text=result, elapsed_ms=elapsed_ms)
 
 
-async def agent_loop(
+async def agent_loop_outcome(
     user_message: str,
     config: dict[str, Any],
     registry: ToolRegistry | None = None,
@@ -1158,7 +1360,7 @@ async def agent_loop(
     steer_provider: Any = None,
     interrupt_provider: Any = None,
     summary_wake: dict[str, Any] | None = None,
-) -> str:
+) -> RunOutcome:
     """Run a multi-turn agent interaction with tool calling.
 
     Registers the built-in tools (read_file, write_file, terminal), then
@@ -1167,6 +1369,11 @@ async def agent_loop(
     built-in default), calling the LLM and executing any
     tool calls the model returns.  When the model emits text without tool
     calls the loop stops and the text is returned.
+
+    🔴 **返回结构化结局**（:class:`RunOutcome`），不是裸字符串：投递层要按
+    ``exit_reason`` 分流（正常收尾才加 ✅，预算耗尽 / 中断走信封），而模块级
+    ``last_exit_reason()`` 在同进程并发下会串台。需要旧签名的调用方用薄封装
+    :func:`agent_loop`。
 
     Audit logging (Tier 2 + Tier 3) is performed if an AuditLogger is
     available through the registry.
@@ -1221,6 +1428,8 @@ async def agent_loop(
     # 空返回的 finish reason 同层重置：`empty_response_explanation()` 的解释句
     # 只由**本次 run** 的病因决定（上一轮「预算耗尽」不得解释这一轮的空返回）。
     _last_empty_finish_reason = ""
+    # 上下文里的结局同层清空：本次 run 若中途抛异常，上一轮的结局不得被当成这一轮的
+    _current_outcome.set(None)
 
     # 每个 run 重置**本轮工具摘要**（模块级；run 起点即「本轮」的定义）
     # 🔴 与上面的中断信号同一形态：**run 起点重置** ⇒ 上一轮的事实绝不串到
@@ -1326,6 +1535,10 @@ async def agent_loop(
     max_turns: int = resolve_max_turns(config)
     #: 输出截断（``finish_reason=length``）后的续写次数上限 · Continuation cap.
     max_continuations: int = resolve_length_continuation_max(config)
+    #: 预留收尾轮 · Reserved close-out turns —— 夹一次（必须 < 预算，否则「一次工具都不给」）
+    _closeout_turns: int = min(resolve_closeout_turns(config), max(0, max_turns - 1))
+    #: 主循环实际可用的轮数（预留收尾轮之前的部分）· Turns usable for real work.
+    _main_turns: int = max(1, max_turns - _closeout_turns)
     tool_counts: dict[str, int] = {}
     empty_input_strikes: dict[str, int] = {}  # 退避：连续空 input 计数
     empty_retry_used: bool = False  # 空返回一次性重试标记：一轮对话只重试一次
@@ -1333,6 +1546,11 @@ async def agent_loop(
     content: str = ""  # 防御：max_turns 为 0 时循环不执行，确保 content 有定义
     _reminders_sent: set[int] = set()  # 末段提醒：已触发过的档位（每档只发一次）
     _last_content: str = ""  # 末段兜底：最后一段「非空」的模型输出（出口 B 用）
+    _last_finish_reason: str = ""  # 最后一轮的 finish_reason（空返回归因用）
+    _budget_hint_sent: bool = False  # 70% 预算提示：每次 run 只报一次
+    _closeout_nudged: bool = False  # 收尾轮的框架消息只注入一次
+    #: 70% 用量那一轮（可观测性，不阻断）· The turn at which 70% of budget is spent.
+    _budget_70pct_turn: int = max(1, int(round(max_turns * 0.7)))
     audit = getattr(registry, "_audit_logger", None)
     session_id = getattr(registry, "_session_id", "")
     # model 在 merged config 里是 dict（{default, provider, ...}），取 default 字符串
@@ -1382,7 +1600,38 @@ async def agent_loop(
     _tool_loop_guard = ToolLoopGuard.from_config(config)
     _tool_loop_notice: str = ""
 
+    # ── 结局构造器 · Outcome builder ─────────────────────────────────────────
+    # 每个出口都从这里出：一次填齐 RunOutcome（返回值）+ 模块级全局量（旧签名兜底），
+    # 避免「改了返回值忘了全局量」或反过来的双份真相漂移。
+    def _finish(_text: str, _reason: str, _remaining: int) -> RunOutcome:
+        global _last_exit_reason
+        _last_exit_reason = _reason
+        _outcome = RunOutcome(
+            text=_text or "",
+            exit_reason=_reason,
+            tool_counts=dict(tool_counts),
+            remaining=max(0, int(_remaining)),
+            max_turns=max_turns,
+            finish_reason=_last_finish_reason,
+            interrupted_reason=_interrupt_reason,
+        )
+        # 并发安全的那一份：按上下文（线程 / 任务）存放，供「只看得到字符串」的
+        # 调用方（审计路径）跑完再问一句 —— 不读模块级量，就不会串台。
+        _current_outcome.set(_outcome)
+        print(
+            f"[loop] outcome: exit={_reason}, text_len={len(_outcome.text)}, "
+            f"tools={sum(tool_counts.values())}, remaining={_outcome.remaining}"
+            f"/{max_turns}, closeout_reserved={_closeout_turns}",
+            flush=True,
+        )
+        return _outcome
+
     for _turn in range(max_turns):
+        # ── 预留收尾轮：最后 N 轮不给工具 ──────────────────────────────────
+        # 设计：docs/design/core-loop.md §十一。`tools` 为 `None` ⇒ 请求体**省略**
+        # 该字段（`core/llm.py` 两个方言都是 `if tools:` 才拼），比传 `[]` 安全：
+        # 部分 OpenAI 兼容层对空数组会 400，省略则是所有 provider 都接受的形态。
+        _is_closeout = _turn >= _main_turns
         # ── 中断检查点 1/2：本轮 LLM 调用前 ──
         # 请求已生效 ⇒ 立刻退出（不再浪费一次推理），返回部分结果。
         _interrupt_reason = _poll_interrupt(interrupt_provider)
@@ -1444,21 +1693,63 @@ async def agent_loop(
                     file=sys.stderr, flush=True,
                 )
 
+        # ── 预留收尾轮：注入一条框架消息，并要求**不带工具** · Close-out turn ──
+        # 顺序：先追加 nudge（模型这一轮就能看到「只说话、别调工具」），再发请求。
+        # nudge 只注入一次（后续收尾轮不再重复占位）—— 它是提示，不是对话。
+        if _is_closeout and not _closeout_nudged:
+            _closeout_nudged = True
+            _nudge = closeout_nudge_text()
+            if _nudge:
+                messages.append({
+                    "role": "user",
+                    "content": [{"type": "text", "text": _nudge}],
+                })
+            print(
+                f"[loop] 🏁 close-out turn {_turn + 1}/{max_turns} "
+                f"(tools omitted, text required; reserved={_closeout_turns})",
+                flush=True,
+            )
+            if audit:
+                audit.log_decision(
+                    session_id=session_id,
+                    turn_number=_turn + 1,
+                    decision_type="closeout_turn",
+                    summary=(
+                        f"Turn {_turn + 1}: reserved close-out turn — tools omitted, "
+                        f"model forced to produce text"
+                    ),
+                    context_snapshot=(_nudge or "")[:STEER_MAX_CHARS],
+                    model_name=model_name,
+                )
+
         result = await llm.chat(
             messages,
-            tools=_tool_schemas,
+            # 收尾轮省略 tools（不是传 `[]`）：provider 兼容面最宽。
+            tools=None if _is_closeout else _tool_schemas,
             system=system_prompt,
         )
         turn_latency_ms = (time.time() - turn_start) * 1000
 
         content: str = result["content"]
         tool_calls: list[dict[str, Any]] = result["tool_calls"]
+        # 收尾轮**忽略**返回的 tool_calls：请求里根本没有工具定义，个别兼容层仍可能
+        # 吐出工具块 —— 那是脏数据，不能让它把「强制产出文本」变成又一次工具循环。
+        if _is_closeout and tool_calls:
+            print(
+                f"[loop] ⚠️ close-out turn returned {len(tool_calls)} tool_call(s) "
+                f"without tool definitions — ignored",
+                flush=True,
+            )
+            tool_calls = []
         # ── 可观测性字段（设计 §D1「判据先行」）────────────────────────────
         # 缺了这两个字段，`content_len=0` 分不清「模型返回为空」与「输出预算被
         # 思考吃满」—— 后者才是真实病因（实测：out=4096 恰好等于 max_tokens，
         # 内容全在思考里，答案区为空）。解析层保证两键恒在（缺省 "" / 0），
         # 这里再兜一层，兼容注入的旧版 agent_fn / 测试替身。
         finish_reason: str = result.get("finish_reason", "") or ""
+        # 「最后一轮的 finish_reason」：所有出口都用它归因（空返回 / 预算耗尽），
+        # 与 `RunOutcome.finish_reason` 同源 —— 出口侧不再各自抓一遍。
+        _last_finish_reason = finish_reason
         reasoning_len: int = int(result.get("reasoning_len", 0) or 0)
         # token 计数（在日志前取，日志里要打印；审计用的还是同一个值）
         tokens_in = result.get("usage", {}).get("input_tokens", 0)
@@ -1482,6 +1773,36 @@ async def agent_loop(
             f"latency={turn_latency_ms:.0f}ms",
             flush=True,
         )
+
+        # ── 70% 预算提示（**只做可观测**）· Budget-70% hint (observability only) ──
+        # 一次 run 只报一次，进日志 + 审计：让「这个任务烧掉了多少预算」在事后
+        # 可查。🔴 不追加进上下文、不改写任何消息 —— 模型看得到的提醒只有末段三档
+        # （REMINDER_THRESHOLDS）；这里也**不假装**能阻止模型忽略提醒（报告自己
+        # 的证据就证明了提醒会被忽略，真正的解法是收尾轮 + 续跑）。
+        if (
+            not _budget_hint_sent
+            and max_turns > 1
+            and _turn + 1 >= _budget_70pct_turn
+        ):
+            _budget_hint_sent = True
+            print(
+                f"[loop] 📊 budget 70%+ used: turn {_turn + 1}/{max_turns} "
+                f"({100.0 * (_turn + 1) / max_turns:.0f}%), "
+                f"tokens in={tokens_in} out={tokens_out}, tools={sum(tool_counts.values())}",
+                flush=True,
+            )
+            if audit:
+                audit.log_decision(
+                    session_id=session_id,
+                    turn_number=_turn + 1,
+                    decision_type="budget_usage",
+                    summary=(
+                        f"Turn {_turn + 1}/{max_turns}: 70%+ of the turn budget used "
+                        f"(tokens in={tokens_in} out={tokens_out}, "
+                        f"tools={sum(tool_counts.values())})"
+                    ),
+                    model_name=model_name,
+                )
 
         # Tier 3: metrics per turn
         if audit:
@@ -1822,7 +2143,10 @@ async def agent_loop(
         #      ⇒ 改为**续写**：附一条「直接给结论」的框架消息再调一次，
         #      次数上限 ``runtime.length_continuation_max``（默认 1，`0` = 关闭）。
         #   ② 其余（真·空 / 无 finish 信息）⇒ 保留原有的一次性原样重试。
-        if not content and finish_reason == FINISH_LENGTH:
+        # 收尾轮**不重试不续写**：那两轮是用预算换「多一次机会」的机制，而收尾轮
+        # 本身就是最后的机会 —— 再 `continue` 只会把收尾轮烧在重试上，最后仍是
+        # 空串交给投递层（正是要修的那个病）。
+        if not content and finish_reason == FINISH_LENGTH and not _is_closeout:
             if _continuation_used < max_continuations:
                 _continuation_used += 1
                 _continuation_text = length_continuation_text()
@@ -1857,12 +2181,22 @@ async def agent_loop(
                             model_name=model_name,
                         )
                     continue
-        elif not content and not empty_retry_used:
+        elif not content and not empty_retry_used and not _is_closeout:
             # 真·空返回重试：DeepSeek 间歇性返回空 content + 无 tool_calls
             # 一轮对话只重试一次（continue 复用循环体重新调 LLM），避免无限循环
             empty_retry_used = True
             print(
                 f"[loop] 🔁 empty response at turn {_turn + 1} — retrying once",
+                flush=True,
+            )
+            continue
+
+        # 收尾轮仍然不说话：**不重试、不判空返回**，让它走完剩余收尾轮 / 落到
+        # 预算耗尽出口 —— 那才是真实病因（轮次用完了），而不是「模型返回空内容」。
+        if not content and _is_closeout:
+            print(
+                f"[loop] ⚠️ close-out turn {_turn + 1} produced no text "
+                f"(tools already omitted) — budget exit will report the cause",
                 flush=True,
             )
             continue
@@ -1881,9 +2215,8 @@ async def agent_loop(
         if not content:
             # ── 空返回：**不得**标成「正常收尾」（设计 §D4 判据归位）────────
             # 判据归位之后，消费方（网关投递层）才能回答「这一轮为什么没有内容」
-            # 并用一句解释替代空白（`empty_response_explanation`）。
+            # 并用一句解释替代空白（`empty_reply_text` 的唯一真源）。
             _last_empty_finish_reason = finish_reason
-            _last_exit_reason = EXIT_EMPTY_CONTENT
             _cause = (
                 "output budget exhausted (finish=length)"
                 if finish_reason == FINISH_LENGTH
@@ -1893,22 +2226,26 @@ async def agent_loop(
                 f"[loop] ⚠️ exit=empty_content at turn {_turn + 1}: {_cause}",
                 flush=True,
             )
-            return content
+            return _finish(content, EXIT_EMPTY_CONTENT, max_turns - (_turn + 1))
         # 正常收尾：模型给出了最终文本回复（只有这一条出口算「这一轮结束了」）
-        _last_exit_reason = EXIT_COMPLETED
-        return content
+        if _is_closeout:
+            print(
+                f"[loop] ✅ close-out turn produced the final text "
+                f"({len(content)} chars) — run completed inside the reserved turn",
+                flush=True,
+            )
+        return _finish(content, EXIT_COMPLETED, max_turns - (_turn + 1))
 
     # ── 空转熔断出口 · Tool-loop breaker exit ─────────────────────────────
     # 不给「最后一段文本」：那会让用户误以为这一轮正常结束。直接给停下来的理由
     # 与可核对的事实（工具名 + 参数），让人能判断是工具坏了还是模型跑偏了。
     if _tool_loop_notice:
         _print_tool_summary(tool_counts)
-        _last_exit_reason = EXIT_TOOL_LOOP_REPEATED
         print(
             f"[loop] 🛑 exit=tool_loop_repeated at turn {_turn + 1}",
             flush=True,
         )
-        return _tool_loop_notice
+        return _finish(_tool_loop_notice, EXIT_TOOL_LOOP_REPEATED, 0)
 
     # ── 中断出口（显式 /stop）· Interrupt exit ────────────────────────────
     # 返回**部分结果**：模型最后留下的文本（没有则回退到最近一段非空输出）。
@@ -1919,7 +2256,6 @@ async def agent_loop(
         _partial = content or _last_content
         _completed_tools = sum(tool_counts.values())
         _last_interrupt_reason = _interrupt_reason
-        _last_exit_reason = EXIT_INTERRUPTED
         print(
             f"[loop] ⏹ exit=interrupted at turn {_interrupt_turn}: "
             f"reason={_interrupt_reason!r}, {_completed_tools} tool call(s) completed, "
@@ -1940,12 +2276,15 @@ async def agent_loop(
                 context_snapshot=_interrupt_reason[:STEER_MAX_CHARS],
                 model_name=model_name,
             )
-        return _partial
+        return _finish(
+            _partial,
+            EXIT_INTERRUPTED,
+            max_turns - max(_interrupt_turn, 1),
+        )
 
     # Max turns exhausted — return whatever content we have
     # 打标：这一轮是**预算耗尽**收尾，交回去的最后一段非空输出可能是中间态文字，
     # 上层产出守卫据此跳过 / 降级校验（复盘 §五 P0-C）。
-    _last_exit_reason = EXIT_MAX_TURNS_EXHAUSTED
     _print_tool_summary(tool_counts)
     if not content:
         # 区分两种「兜底」情形，便于事后排查（不编造内容、不拼接工具输出）。
@@ -1964,7 +2303,53 @@ async def agent_loop(
     # 兜底：content 是**最后一轮**的返回值 —— 若最后一轮在调工具，它是空字符串，
     # 模型连一句话都没留下就返回了。此时回退到「最后一段非空输出」（通常是
     # 中间结论，如「已完成 X，接下来…」），比空字符串有价值得多。
-    return content or _last_content
+    # 🔴 连中途叙述都没有（零文字预算耗尽）⇒ 用与空回复同一句真源文案补齐：
+    #    文案说的是「轮次耗尽」，**空串绝不交给投递层**（设计 §十一）。
+    _final_text = content or _last_content
+    if not _final_text:
+        _final_text = empty_reply_text(EXIT_MAX_TURNS_EXHAUSTED)
+    return _finish(_final_text, EXIT_MAX_TURNS_EXHAUSTED, 0)
+
+
+async def agent_loop(
+    user_message: str,
+    config: dict[str, Any],
+    registry: ToolRegistry | None = None,
+    *,
+    loader: SkillLoader | None = None,
+    profile: str | None = None,
+    session_history: list[dict[str, str]] | None = None,
+    ctx: AgentContext | None = None,
+    reporter: Any = None,
+    session_id: str = "",
+    steer_text: str | None = None,
+    steer_provider: Any = None,
+    interrupt_provider: Any = None,
+    summary_wake: dict[str, Any] | None = None,
+) -> str:
+    """跑一轮，只返回正文（旧签名 · Legacy signature）。
+
+    与 :func:`agent_loop_outcome` 是**同一条实现**的两种出口：这里只取
+    ``outcome.text``，行为与改动前逐字一致。需要按退出原因分流（投递层加不加 ✅、
+    包不包 ⏸ / ⏹ 信封）的调用方请直接用 :func:`agent_loop_outcome` —— 读模块级
+    :func:`last_exit_reason` 在并发下会串台（设计 docs/design/core-loop.md §十一）。
+    """
+    outcome = await agent_loop_outcome(
+        user_message,
+        config,
+        registry=registry,
+        loader=loader,
+        profile=profile,
+        session_history=session_history,
+        ctx=ctx,
+        reporter=reporter,
+        session_id=session_id,
+        steer_text=steer_text,
+        steer_provider=steer_provider,
+        interrupt_provider=interrupt_provider,
+        summary_wake=summary_wake,
+    )
+    return outcome.text
 
 
 async def agent_loop_with_audit(

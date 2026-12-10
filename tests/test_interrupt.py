@@ -386,8 +386,17 @@ class TestExitReason:
 
     @pytest.mark.asyncio
     async def test_max_turns_exhausted_is_tagged(self):
-        """预算用尽 ⇒ 交回的是「最后一段非空输出」，必须打标。"""
-        cfg = {"model": "test-model", "base_url": "http://localhost", "max_turns": 2}
+        """预算用尽 ⇒ 交回的是「最后一段非空输出」，必须打标。
+
+        ⚠️ ``closeout_turns: 0`` 是**刻意关闭预留收尾轮**：默认值为 1 时最后一轮
+        不给工具、强制产出文本（于是结果是 ``completed``，见
+        ``tests/test_loop_closeout.py``）。本用例验证的是**没有收尾轮**时的旧出口 ——
+        预算耗尽仍然必须打标，不能被当成正常收尾。
+        """
+        cfg = {
+            "model": "test-model", "base_url": "http://localhost", "max_turns": 2,
+            "runtime": {"closeout_turns": 0},
+        }
         responses = [_tool_call_response(1, "一"), _tool_call_response(2, "二")]
         result, llm = await _run(cfg, responses, _registry_with_echo())
 

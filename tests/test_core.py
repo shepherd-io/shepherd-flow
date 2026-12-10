@@ -171,10 +171,10 @@ class TestResolveMaxTurns:
     """生效轮次的解析优先级：runtime.max_turns > 顶层 max_turns > 内置默认。"""
 
     def test_fallback_is_builtin_default(self):
-        """完全没有轮次配置时兜底 = 内置默认（60）—— 旧实现硬编码 10，比默认更小。"""
+        """完全没有轮次配置时兜底 = 内置默认（120）—— 旧实现硬编码 10，比默认更小。"""
         from shepherd.config_loader import DEFAULT_MAX_TURNS
 
-        assert DEFAULT_MAX_TURNS == 60
+        assert DEFAULT_MAX_TURNS == 120
         assert resolve_max_turns({}) == DEFAULT_MAX_TURNS
 
     def test_runtime_wins_over_top_level(self):
@@ -195,8 +195,8 @@ class TestResolveMaxTurns:
         assert resolve_max_turns({"runtime": None, "max_turns": 7}) == 7
 
     @pytest.mark.asyncio
-    async def test_loop_budget_defaults_to_60(self, echo_tool):
-        """端到端实测：config 未提供轮次配置时，循环实际按内置默认 60 收敛。
+    async def test_loop_budget_defaults_to_builtin(self, echo_tool):
+        """端到端实测：config 未提供轮次配置时，循环实际按内置默认（120）收敛。
 
         ⚠️ 每轮换一个参数：空转守卫（``core/tool_loop_guard.py``）会把「同工具
         同参数」连续 12 次判为空转并提前收手 —— 那是**另一个机制**。本用例量的是
@@ -230,8 +230,8 @@ class TestResolveMaxTurns:
                 registry=registry,
             )
 
-        assert mock_llm.chat.call_count == DEFAULT_MAX_TURNS == 60
-        assert result == "again 60"
+        assert mock_llm.chat.call_count == DEFAULT_MAX_TURNS == 120
+        assert result == "again 120"
 
 
 class TestAgentLoopToolFailure:

@@ -108,6 +108,10 @@ def _registry_with_echo() -> ToolRegistry:
 
 
 async def _run(config: dict, responses: list[dict]) -> tuple[str, _CapturingLLM]:
+    # 本文件量的是**末段提醒阶梯**（8/4/2 轮）：关掉预留收尾轮，否则最后一轮的
+    # closeout 提醒会混进「共注入几条」的计数里（收尾轮有自己的专项测试：
+    # tests/test_loop_closeout.py）。
+    config = {**config, "runtime": {"closeout_turns": 0, **(config.get("runtime") or {})}}
     llm = _CapturingLLM(responses)
     with patch("shepherd.core.loop.LLM") as llm_cls:
         llm_cls.from_merged_config.return_value = llm.mock
@@ -416,8 +420,13 @@ class TestExitBFallback:
         assert result == "final turn text"
 
     @pytest.mark.asyncio
-    async def test_no_fallback_available_returns_empty(self, capsys):
-        """全程无任何非空输出 → 返回空字符串（不编造内容），日志如实区分。"""
+    async def test_no_fallback_available_returns_cause_text(self, capsys):
+        """全程无任何非空输出 → 返回**病因文案**（不再是空串），日志如实区分。
+
+        契约变更：空串绝不进投递层（设计 §十一④）—— 「这一轮什么都没有」在用户侧
+        必须是可解释的一句话，而不是空白。旧的「返回空串、由投递层兜底」已合并到
+        `empty_reply_text()` 这唯一真源。
+        """
         config = {
             "model": "test-model",
             "base_url": "http://localhost",
@@ -430,7 +439,12 @@ class TestExitBFallback:
         result, _ = await _run(config, responses)
         out = capsys.readouterr().out
 
-        assert result == ""
+        assert result, "空串不得交给投递层"
+        from shepherd.core.loop import EXIT_MAX_TURNS_EXHAUSTED, empty_reply_text
+
+        assert result == empty_reply_text(EXIT_MAX_TURNS_EXHAUSTED), (
+            "零文字预算耗尽 ⇒ 用「轮次耗尽」病因文案补齐（不是模型空手）"
+        )
         assert "no fallback available" in out
 
 

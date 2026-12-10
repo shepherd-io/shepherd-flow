@@ -5214,13 +5214,18 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 has_response = True
                 print(f"Response: {r['response'][:80]}...")
         if not has_response and results:
-            # Agent 正常跑完但 response 为空（非时间超时）→ 明确告知，避免与「硬超时」混淆
+            # Agent 正常跑完但 response 为空（非时间超时）→ 明确告知，避免与「硬超时」混淆。
+            # 文案走**唯一真源** ``empty_reply_text``（三种病因：轮次预算耗尽 /
+            # 输出预算耗尽 / 真·空）—— 判据是网关回填的 ``exit_reason``，不是
+            # 「模型返回空内容」这个笼统说法（归因错误会让用户走错下一步）。
             try:
-                _deliver_out(
-                    chat_id,
-                    reporter.locales.t("commands.empty_response"),
-                    kind=KIND_RESPONSE,
+                from shepherd.core.loop import empty_reply_text
+
+                _reason = str(results[0].get("exit_reason") or "")
+                _note = empty_reply_text(_reason) or reporter.locales.t(
+                    "loop.empty_genuine"
                 )
+                _deliver_out(chat_id, _note, kind=KIND_RESPONSE)
             except Exception:
                 pass
         # ── C 档：本次任务的中断结局（有请求才发第二条回执）──
