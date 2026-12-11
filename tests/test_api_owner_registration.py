@@ -97,16 +97,31 @@ def _production_shaped(world: World) -> None:
 
 
 def _mint(world: World, uid: str, owner: str, *, role: str, label: str = "") -> str:
-    """登记身份行 + 铸凭据（归属只写在凭据行上）+ 给项目角色。"""
+    """登记身份行 + 归属绑定 + 铸凭据 + 给项目角色。
+
+    #28 P1a 起智能体凭据上的 ``owner_uid`` **不再是「谁铸了这把钥匙」**，而是
+    ``agent_ownership`` 里的 active 绑定 ⇒ 先落绑定再铸（``mint_key`` 从绑定派生）。
+
+    ``owner`` 为空表示「030 时代的老令牌」（凭据行没有归属）：那种令牌按定义**铸不出来**
+    了（签发 gate 会拒），所以这里直接写一行老形态凭据 —— 本文件要验的是「老令牌在运行时
+    拿不到归属」（fail closed ``owner_unknown``），不是「还能不能造出老令牌」。
+    """
     conn = world.writer()
     try:
         conn.execute(
             "INSERT OR REPLACE INTO identities (uid, kind, status) VALUES (?, 'agent', 'active')",
             (uid,),
         )
-        token = credentials.mint_key(
-            conn, uid, aud=AUDIENCE, label=label or uid, owner_uid=owner
-        )
+        if owner:
+            world.bind_agent(uid, owner)
+            token = credentials.mint_key(conn, uid, aud=AUDIENCE, label=label or uid)
+        else:
+            token = credentials.API_KEY_PREFIX + "legacy-" + uuid.uuid4().hex
+            conn.execute(
+                "INSERT INTO agent_keys (key_hash, uid, label, aud, status, authz_epoch,"
+                " created_at_ms) VALUES (?, ?, ?, ?, 'active', 0, 1)",
+                (credentials.hash_api_key(token), uid, label or uid, AUDIENCE),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -305,6 +320,9 @@ def test_production_copy_self_heals_and_accepts(world: World, tmp_path, capsys) 
     copy_path = str(tmp_path / "flow-prod-copy.db")
     world.add_member(UID_A, "developer", project_id=PRJ)
     world.add_member(UID_B, "maintainer", project_id=PRJ)
+    # 归属的真相在身份账本里（#28 P0 之后）：先有 active 绑定，才签得出带归属的凭据
+    world.bind_agent(UID_A, OWNER_A)
+    world.bind_agent(UID_B, OWNER_B)
     source = sqlite3.connect(world.db_path)
     target = sqlite3.connect(copy_path)
     try:
@@ -421,12 +439,12 @@ def test_rotate_mints_new_revokes_old_and_keeps_owner(world: World, capsys) -> N
             "INSERT OR REPLACE INTO identities (uid, kind, status) VALUES (?, 'agent', 'active')",
             (UID_A,),
         )
+        world.bind_agent(UID_A, OWNER_A)  # 归属由绑定派生（#28 P1a）
         old = credentials.mint_key(
             conn,
             UID_A,
             aud=AUDIENCE,
             label="box-1",
-            owner_uid=OWNER_A,
             ttl_seconds=3600,
         )
         conn.commit()
@@ -451,7 +469,7 @@ def test_rotate_mints_new_revokes_old_and_keeps_owner(world: World, capsys) -> N
             (credentials.hash_api_key(fresh),),
         ).fetchone()
         assert new_row["uid"] == UID_A
-        assert new_row["owner_uid"] == OWNER_A  # 归属继承，不因轮换丢失
+        assert new_row["owner_uid"] == OWNER_A  # 从当前绑定派生（轮换不丢归属）
         assert new_row["label"] == "box-1"
         assert new_row["status"] == "active"
         assert new_row["expires_at_ms"] is not None  # 有效期继承（不会变成不过期）
@@ -488,11 +506,11 @@ def test_rotate_refuses_expired_key(world: World, capsys) -> None:
             "INSERT OR REPLACE INTO identities (uid, kind, status) VALUES (?, 'agent', 'active')",
             (UID_A,),
         )
+        world.bind_agent(UID_A, OWNER_A)  # 归属由绑定派生（#28 P1a）
         expired = credentials.mint_key(
             conn,
             UID_A,
             aud=AUDIENCE,
-            owner_uid=OWNER_A,
             ttl_seconds=60,
             now_ms=1_700_000_000_000,
         )

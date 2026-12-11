@@ -61,7 +61,12 @@ from datetime import datetime, timedelta
 from typing import Any, Self
 
 from . import identity
-from .identity_store import IdentityStore, IdentityStoreError, _now
+from .identity_store import (
+    IdentityStore,
+    IdentityStoreError,
+    _now,
+    get_identity_db_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +178,25 @@ class OwnershipError(IdentityStoreError):
         self.message = message or code
 
 
+class OwnershipRequired(OwnershipError):
+    """**签发 gate 的拒绝**：这个主体是智能体，却没有 active 归属绑定。
+
+    为什么单独一个类：``flow/credentials.py::mint_key()`` 的调用方（运维 CLI、
+    P2 的申请端点、测试夹具）需要**按类型**分支 —— 「没绑定」是可补救的业务前置
+    （先 request + confirm 再来），不是参数错误，也不是库里坏了。``code`` 固定
+    ``agent_not_bound``，与 :class:`OwnershipStore` 内部用的是同一个字面量
+    （同一件事一个码，不另起名字）。
+    """
+
+    def __init__(self, agent_uid: str, message: str = "") -> None:
+        detail = message or (
+            f"智能体 {agent_uid} 没有 active 归属绑定，拒绝签发凭据"
+            "（先 `shepherd ownership request --agent ... --owner ...` 再 confirm）"
+        )
+        super().__init__(CODE_AGENT_NOT_BOUND, detail)
+        self.agent_uid = str(agent_uid or "").strip()
+
+
 # ══════════════════════════════════════════════════════════════════
 #  行对象
 # ══════════════════════════════════════════════════════════════════
@@ -271,6 +295,110 @@ def _grant_from_row(row: sqlite3.Row) -> Grant:
         granted_by=str(row["granted_by"] or ""),
         granted_at=str(row["granted_at"] or ""),
     )
+
+
+# ══════════════════════════════════════════════════════════════════
+#  只读取数 —— 签发 gate 用（P1a）
+# ══════════════════════════════════════════════════════════════════
+#
+# 为什么单独放一层：``flow/credentials.py::mint_key()`` 每次铸凭据都要读两件事
+# （「这是什么主体」+「它归谁」），但它**不能**构造 :class:`OwnershipStore` ——
+# 那个构造会 ``CREATE TABLE``（在只读副本 / 只读挂载上直接炸）。写入口仍然只有
+# :class:`OwnershipStore`，读入口是下面这几个无副作用函数，SQL 只有一份。
+
+#: 账号事实可能落在两张表上，按顺序探测（都只读）。
+ACCOUNT_TABLES: tuple[str, ...] = ("accounts", "identities")
+
+
+def open_identity_db(path: str | None = None) -> sqlite3.Connection | None:
+    """打开**已存在**的身份账本（只读，**绝不建库**）；不存在 ⇒ ``None``。"""
+    from shepherd.flow import _sqlite_guard as guard
+
+    return guard.connect_existing(path or get_identity_db_path())
+
+
+def load_binding(conn: sqlite3.Connection, agent_uid: str) -> Ownership | None:
+    """从**已有连接**读一条归属事实（任何状态都返回）。
+
+    表不存在 ⇒ ``None``：老身份账本上「没有归属这个概念」，调用方按
+    ``agent_not_bound`` fail closed，不猜。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    if not guard.has_table(conn, "agent_ownership"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_ownership WHERE agent_uid = ?",
+        (str(agent_uid or "").strip(),),
+    ).fetchone()
+    return _ownership_from_row(row) if row is not None else None
+
+
+def binding_of(agent_uid: str, *, path: str | None = None) -> Ownership | None:
+    """按 uid 读归属事实（自己开只读账本）；账本不存在 / 读不到 ⇒ ``None``。
+
+    ``None`` 的语义是「**没有可用的归属事实**」—— 调用方一律按
+    ``agent_not_bound`` fail closed，不得把 ``None`` 当成「放行」。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    conn = open_identity_db(path)
+    if conn is None:
+        return None
+    try:
+        return load_binding(conn, agent_uid)
+    finally:
+        guard.close_quietly(conn)
+
+
+def subject_facts(uid: str, *, conn: sqlite3.Connection | None = None) -> tuple[str, str]:
+    """某主体的 ``(kind, status)`` —— 先查给定连接，再查身份账本；查不到 ⇒ ``("", "")``。
+
+    为什么归属层要读这个：签发 gate 只对 ``kind='agent'`` 生效，而「这是什么主体」
+    的真相在身份账本（``identities.kind``；老库可能只有 ``accounts``）。查不到就
+    返回空 —— 调用方**不得**把空当成任何一种 kind（人类 / app 的路径必须原样不变）。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    target = str(uid or "").strip()
+    if not target:
+        return "", ""
+    ledgers: list[sqlite3.Connection] = []
+    if conn is not None:
+        ledgers.append(conn)
+    ledger = open_identity_db()
+    if ledger is not None and ledger is not conn:
+        ledgers.append(ledger)
+    try:
+        for db in ledgers:
+            for table in ACCOUNT_TABLES:
+                columns = guard.table_columns(db, table)
+                if not columns or "uid" not in columns:
+                    continue
+                kind_expr = "kind" if "kind" in columns else "''"
+                status_expr = "status" if "status" in columns else "''"
+                try:
+                    row = db.execute(
+                        f"SELECT {kind_expr} AS kind, {status_expr} AS status"
+                        f" FROM {table} WHERE uid = ?",
+                        (target,),
+                    ).fetchone()
+                except sqlite3.Error:  # 脏表按「查不到」处理，不打断判定
+                    continue
+                if row is not None:
+                    return (
+                        str(row["kind"] or "").strip().lower(),
+                        str(row["status"] or "").strip().lower(),
+                    )
+        return "", ""
+    finally:
+        if ledger is not None and ledger is not conn:
+            guard.close_quietly(ledger)
+
+
+def is_agent(uid: str, *, conn: sqlite3.Connection | None = None) -> bool:
+    """``uid`` 在身份账本里是不是智能体（``kind='agent'``）。"""
+    return subject_facts(uid, conn=conn)[0] == "agent"
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1075,6 +1203,7 @@ class OwnershipStore:
 
 
 __all__ = [
+    "ACCOUNT_TABLES",
     "ACTING_AS",
     "ACTOR_KINDS",
     "CODE_ACTING_AS_MISMATCH",
@@ -1106,8 +1235,14 @@ __all__ = [
     "Ownership",
     "OwnershipError",
     "OwnershipRequest",
+    "OwnershipRequired",
     "OwnershipStore",
+    "binding_of",
     "hash_token",
+    "is_agent",
+    "load_binding",
     "normalize_grants",
+    "open_identity_db",
     "scope_acting_as",
+    "subject_facts",
 ]

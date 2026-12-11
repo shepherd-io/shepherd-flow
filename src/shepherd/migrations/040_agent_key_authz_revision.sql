@@ -1,0 +1,28 @@
+-- 040: 凭据的授权版本号（纯增量列）· Credential authz revision
+-- Agent ownership P1a · 运行时 gate（P1b）的判据列
+--
+-- 对应设计：docs/design/agent-ownership.md §三（revision 的语义）
+-- 对应代码：src/shepherd/flow/credentials.py::mint_key()（签发时写入）
+--           src/shepherd/flow/db.py::ensure_schema()（运行时落地，同一份 DDL）
+--
+-- requires-table: agent_keys
+--
+-- 为什么需要：
+--   * 撤销 / 换绑 / 改授权都让 agent_ownership.revision += 1。凭据只要记住**签发时**
+--     读到的 revision，下一次请求比对不相等就拒 —— 不需要在撤销时把该 agent 的
+--     所有 active key 全量吊销（那是「撤销一次、连带毁掉所有轮换中的凭据」）。
+--   * 同一主体可以有多把 key（多台机器），revision 让「旧 key 失效」变成一次比对，
+--     而不是一次批量写。
+--
+-- 口径：
+--   * **存量行一律 0**：0 = 「签发于本列存在之前」，没有可信的签发版本
+--     ⇒ 运行时 gate 判 authz_stale，reconcile 路径是重新申请绑定 + 重新铸造。
+--   * 本列**只由 mint_key() 写**，任何 UPDATE 都是错的（改它等于给自己发新凭据）。
+--   * 运行时由 `flow/db.py::ensure_schema()` 自愈（生产 flow.db 不跑 MigrationRunner）。
+--
+-- 旧库兼容：ADD COLUMN 带 DEFAULT 0，重复执行会 duplicate column ⇒ 由
+-- credentials.ensure_schema() / flow/db.py 的「先查列再 ALTER」闸门挡住重跑。
+-- 🔴 本文件是可审阅的契约与 repair 基线；同一份 DDL 在 flow/db.py 里也有一份
+--    （**改一处要改两处**）。
+
+ALTER TABLE agent_keys ADD COLUMN authz_revision INTEGER NOT NULL DEFAULT 0;

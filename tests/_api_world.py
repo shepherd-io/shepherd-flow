@@ -95,12 +95,43 @@ class World:
         )
         target.commit()
 
-    def mint(self, uid: str, *, aud: str = AUDIENCE, label: str = "test", **kwargs: Any) -> str:
-        """铸一把凭据并把账号登记为 active（否则四级判定 fail closed）。"""
-        self.add_account(uid)
+    def mint(
+        self,
+        uid: str,
+        *,
+        aud: str = AUDIENCE,
+        label: str = "test",
+        kind: str = "agent",
+        owner_uid: str = "",
+        **kwargs: Any,
+    ) -> str:
+        """铸一把凭据并把账号登记为 active（否则四级判定 fail closed）。
+
+        🔴 #28 P1a 起智能体凭据**必须有 active 归属绑定**才能铸出来（``mint_key``
+        会拒），所以 ``kind=agent`` 的主体在这里自动补一条绑定（owner 缺省
+        ``<uid>-owner``）—— 测试关心的是业务判定，不是「谁同意了这个 agent」。
+        要指定真实 owner 的用例，直接传 ``owner_uid``（写进绑定）或**先**
+        :meth:`bind_agent` 再 ``mint``（已有绑定会被 ``bind_agent`` 覆盖，注意顺序）。
+        """
+        self.add_account(uid, kind=kind)
+        if kind == "agent":
+            self.bind_agent(uid, owner_uid)
         token = credentials.mint_key(self._conn, uid, aud=aud, label=label, **kwargs)
         self._conn.commit()
         return token
+
+    def bind_agent(
+        self,
+        uid: str,
+        owner_uid: str = "",
+        *,
+        status: str = "active",
+        revision: int = 1,
+    ) -> int:
+        """在测试身份账本里落一条归属绑定（返回版本号）· Fixture helper。"""
+        return foundation.bind_agent(
+            uid, owner_uid, status=status, revision=revision
+        )
 
     def add_project(
         self,

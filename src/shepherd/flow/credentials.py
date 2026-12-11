@@ -21,7 +21,7 @@ API 进程永远只读。
 
 用法（运维侧 · CLI）::
 
-    python -m shepherd.flow.credentials mint   --uid agent-0001 --owner-uid human-0001 --label ci-1
+    python -m shepherd.flow.credentials mint   --uid agent-0001 --label ci-1
     python -m shepherd.flow.credentials rotate --key shepk_xxx
     python -m shepherd.flow.credentials revoke --key shepk_xxx
     python -m shepherd.flow.credentials list   --uid agent-0001
@@ -29,8 +29,15 @@ API 进程永远只读。
 🔴 明文只在 :func:`mint_key` / :func:`rotate_key` 的返回值里出现一次：不落库、
 不写日志、不进事件。
 
-``owner_uid`` 是**责任主体**（验收独立性判据，设计 §8.2）：它记在凭据行上，
-因为生产 ``flow.db`` 没有 ``accounts`` 表 —— 归属的唯一可用载体就是这把令牌。
+``owner_uid`` 与 ``authz_revision`` 是**归属的投影**，不是调用方的输入（#28 P1a）：
+
+- 主体是智能体（身份账本 ``kind='agent'``）⇒ owner 从 ``agent_ownership`` 的 active
+  绑定派生，``authz_revision`` 记下签发时的绑定版本；没有绑定就**拒签**
+  （``OwnershipRequired`` / ``agent_not_bound``）。
+- 主体是人类 / app ⇒ 沿用「登记归属」的老路径（``--owner-uid``），运行时不判它的归属。
+
+撤销 / 换绑 / 改授权都会让 ``agent_ownership.revision += 1``；旧凭据带着旧 revision，
+下一次请求即被判 ``authz_stale``（P1b）—— 不需要在撤销时批量吊销该 agent 的所有 key。
 """
 
 from __future__ import annotations
@@ -41,6 +48,7 @@ import secrets
 import sqlite3
 import sys
 import time
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 from shepherd.flow import _sqlite_guard as guard
@@ -58,6 +66,40 @@ STATUS_REVOKED = "revoked"
 
 #: 归属列（030 起）。旧库靠 :func:`ensure_schema` 幂等自愈补上。
 OWNER_COLUMN = "owner_uid"
+#: 授权版本列（040 起）：签发时读到的 ``agent_ownership.revision``。
+#: 运行时 gate（P1b）比对它判「这把凭据是不是签发于当前绑定/授权状态」。
+REVISION_COLUMN = "authz_revision"
+
+
+@dataclass(frozen=True)
+class CredentialRecord:
+    """``agent_keys`` 一行的**读投影**（读侧的唯一形状；写侧只回明文）。
+
+    为什么要有它：``api/auth.resolve_credential`` 与 P1b 的运行时 gate 需要同一组
+    事实（谁、什么受众、还活着吗、签发时归属是谁、绑定版本），各处自己 ``SELECT *``
+    就会各写一份「旧库缺列怎么兜底」。这里把口径收在一处：
+
+    - ``authz_revision``：老行（040 之前签发）**如实为 0**，不猜 —— 0 与任何真实
+      绑定版本都不相等，P1b 判 ``authz_stale``，reconcile 是重新铸一把。
+    - ``owner_uid``：老行（030 之前）为空串 = 未登记，不猜一个人出来。
+    """
+
+    uid: str
+    key_hash: str = ""
+    label: str = ""
+    owner_uid: str = ""
+    aud: str = ""
+    status: str = ""
+    authz_epoch: int = 0
+    authz_revision: int = 0
+    created_at_ms: int | None = None
+    expires_at_ms: int | None = None
+    revoked_at_ms: int | None = None
+
+    @property
+    def active(self) -> bool:
+        """``status='active'`` 且没有吊销时间戳（两个条件都要，脏数据只置一个）。"""
+        return self.status == STATUS_ACTIVE and self.revoked_at_ms is None
 
 
 def hash_api_key(token: str) -> str:
@@ -76,22 +118,66 @@ def connect_for_write(path: str | None = None) -> sqlite3.Connection | None:
 
 
 def ensure_schema(conn: sqlite3.Connection | None) -> bool:
-    """幂等补齐 ``agent_keys.owner_uid`` 列；补了 ⇒ ``True``。
+    """幂等补齐 ``agent_keys`` 的归属列与授权版本列；补了任意一列 ⇒ ``True``。
 
     本仓约定 ``flow.db`` 的表由运行时**幂等自愈**，不指望生产库跑 MigrationRunner
     （见 ``flow/db.py::_ensure_state_integrity_schema``）。``flow/db.py`` 里已有一份
     同样的补列，这里是写侧的兜底：老库上直接用 CLI 铸令牌也能成，不必先跑别的命令。
 
-    只补列、**不回填**：老行没有「归属」这个事实，ADD COLUMN 的默认空串就是如实取值
-    （空串 = 未登记 ⇒ 验收独立性 fail closed ``owner_unknown``，绝不猜一个人出来）。
+    只补列、**不回填**：老行没有「归属」/「签发版本」这两个事实，ADD COLUMN 的默认值
+    就是如实取值（``owner_uid=''`` = 未登记；``authz_revision=0`` = 签发于本列之前，
+    运行时 gate 判 ``authz_stale``，reconcile 路径是重新申请绑定 + 重新铸造）。
     """
     if conn is None:  # 只读 / 打不开：没有可补的库（不建库）
         return False
     cols = guard.table_columns(conn, TABLE)
-    if not cols or OWNER_COLUMN in cols:
+    if not cols:
         return False
-    conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN {OWNER_COLUMN} TEXT NOT NULL DEFAULT ''")
-    return True
+    changed = False
+    if OWNER_COLUMN not in cols:
+        conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN {OWNER_COLUMN} TEXT NOT NULL DEFAULT ''")
+        changed = True
+    if REVISION_COLUMN not in cols:
+        conn.execute(
+            f"ALTER TABLE {TABLE} ADD COLUMN {REVISION_COLUMN} INTEGER NOT NULL DEFAULT 0"
+        )
+        changed = True
+    return changed
+
+
+def _derive_owner(subject: str, kind: str, requested: str) -> tuple[str, int]:
+    """签发时的归属与版本：智能体从绑定**派生**，人类/app 沿用登记值。
+
+    这条规则就是「签发 gate」：凭据上的 ``owner_uid`` 不再是「谁铸了这把钥匙」，
+    而是「这个 agent 当前归谁」（``agent_ownership`` 的 active 绑定）。没有 active
+    绑定 ⇒ :class:`~shepherd.identity_ownership.OwnershipRequired`（``agent_not_bound``）。
+
+    为什么智能体不接受调用方传 ``owner_uid``：那正是 #28 要消灭的形态 ——
+    签发人随手写一个 owner，归属就成了自述。传了**且与绑定不一致** ⇒ ``ValueError``
+    （不静默改写，也不静默采纳）。
+    """
+    from shepherd import identity_ownership as ownership
+
+    wanted = str(requested or "").strip()
+    if kind != "agent":
+        # 人类 / app / 身份账本里查不到的主体：**原有路径不变**（登记值照旧落库，
+        # 也没有绑定版本可记 ⇒ 0）。运行时 gate 只对 kind=agent 生效。
+        return wanted, 0
+    binding = ownership.binding_of(subject)
+    if binding is None:
+        raise ownership.OwnershipRequired(subject)
+    if not binding.active:
+        raise ownership.OwnershipRequired(
+            subject,
+            f"智能体 {subject} 的归属绑定已 {binding.status}（owner={binding.owner_uid}）；"
+            " 重新绑定后再铸凭据（shepherd ownership request / confirm）",
+        )
+    if wanted and wanted != binding.owner_uid:
+        raise ValueError(
+            f"智能体 {subject} 的 owner 由归属绑定派生（{binding.owner_uid}），"
+            f"不接受调用方指定 {wanted}"
+        )
+    return binding.owner_uid, int(binding.revision)
 
 
 def mint_key(
@@ -112,13 +198,15 @@ def mint_key(
         uid: 凭据所属主体 —— 它才是身份来源；token 文本里**不含** uid
         aud: 受众；API 侧按 ``SHEPHERD_API_AUDIENCE`` 精确比较
         label: 机器标识（一机一把）
-        owner_uid: 责任主体（人类账号 / 上层主体）。**空串 = 未登记归属** ——
-            认证照常，但需要归属的判定（验收独立性）会 fail closed ``owner_unknown``。
+        owner_uid: 责任主体 —— **只有人类 / app 主体**沿用这个登记值；
+            智能体（身份账本 ``kind='agent'``）一律从 active 归属绑定派生，
+            传了与绑定不一致的值 ⇒ ``ValueError``（见 :func:`_derive_owner`）。
         ttl_seconds: 有效秒数；``None`` = 不过期
         authz_epoch: 签发时的授权纪元（账号侧抬高后这把自动失效 ⇒ ``token_expired``）
 
     Raises:
-        ValueError: uid / aud 为空，或 ttl 非法。
+        OwnershipRequired: 主体是智能体但没有 active 归属绑定（``agent_not_bound``）。
+        ValueError: uid / aud 为空，ttl 非法，或试图给智能体指定 owner。
         sqlite3.IntegrityError: 极小概率的哈希碰撞（重试即可，绝不覆盖既有行）。
     """
     subject = str(uid or "").strip()
@@ -130,24 +218,30 @@ def mint_key(
     if ttl_seconds is not None and int(ttl_seconds) <= 0:
         raise ValueError("ttl_seconds 必须为正（不要用 0 表达『不过期』，请传 None）")
 
-    ensure_schema(conn)  # 老库：先补归属列，否则下面的 INSERT 会 no such column
+    ensure_schema(conn)  # 老库：先补归属/版本列，否则下面的 INSERT 会 no such column
+    from shepherd import identity_ownership as ownership
+
+    kind, _status = ownership.subject_facts(subject, conn=conn)
+    resolved_owner, revision = _derive_owner(subject, kind, owner_uid)
+
     token = API_KEY_PREFIX + secrets.token_urlsafe(32)
     created = int(now_ms if now_ms is not None else time.time() * 1000)
     expires = None if ttl_seconds is None else created + int(ttl_seconds) * 1000
     conn.execute(
         f"INSERT INTO {TABLE} (key_hash, uid, label, {OWNER_COLUMN}, aud, status,"
-        " authz_epoch, created_at_ms, expires_at_ms, revoked_at_ms)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        f" authz_epoch, created_at_ms, expires_at_ms, revoked_at_ms, {REVISION_COLUMN})"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
         (
             hash_api_key(token),
             subject,
             str(label or "").strip(),
-            str(owner_uid or "").strip(),
+            resolved_owner,
             audience,
             STATUS_ACTIVE,
             int(authz_epoch or 0),
             created,
             expires,
+            int(revision),
         ),
     )
     return token
@@ -173,7 +267,7 @@ def revoke_key(
 
 
 def _key_row(conn: sqlite3.Connection, token_or_hash: str) -> sqlite3.Row | None:
-    """按明文或哈希取凭据行（含归属列；老库列缺失时补 ""）。"""
+    """按明文或哈希取凭据行（含归属列与授权版本列；老库列缺失时补默认值）。"""
     raw = str(token_or_hash or "").strip()
     if not raw:
         return None
@@ -184,9 +278,70 @@ def _key_row(conn: sqlite3.Connection, token_or_hash: str) -> sqlite3.Row | None
     ensure_schema(conn)
     return conn.execute(
         f"SELECT key_hash, uid, label, {OWNER_COLUMN}, aud, status, authz_epoch,"
-        f" expires_at_ms, revoked_at_ms FROM {TABLE} WHERE key_hash = ?",
+        f" expires_at_ms, revoked_at_ms, {REVISION_COLUMN} FROM {TABLE} WHERE key_hash = ?",
         (digest,),
     ).fetchone()
+
+
+def read_credential(
+    conn: sqlite3.Connection | None, token_or_hash: str
+) -> CredentialRecord | None:
+    """凭据明文 / 哈希 ⇒ :class:`CredentialRecord`（读侧的**唯一**投影）；查不到 ⇒ ``None``。
+
+    只读、不建库、不写库：老库上 ``ensure_schema`` 会补列（``ALTER TABLE`` 属 DDL，
+    不进事务判定），但**不回填** —— 老行 ``authz_revision=0`` 是如实取值。
+
+    🔴 本函数**不判**吊销 / 过期 / 受众：那是 ``api/auth.resolve_credential`` 的
+    四级判定（P1b 会在它后面加 ``authz_revision`` 比对）。这里只给事实。
+    """
+    if conn is None:
+        return None
+    row = _key_row(conn, token_or_hash)
+    if row is None:
+        return None
+    keys = set(row.keys())
+
+    def number(name: str) -> int | None:
+        if name not in keys or row[name] is None:
+            return None
+        try:
+            return int(row[name])
+        except (TypeError, ValueError):
+            return None
+
+    def text(name: str) -> str:
+        return str(row[name] or "").strip() if name in keys else ""
+
+    return CredentialRecord(
+        uid=text("uid"),
+        key_hash=text("key_hash"),
+        label=text("label"),
+        owner_uid=text(OWNER_COLUMN),
+        aud=text("aud"),
+        status=text("status"),
+        authz_epoch=number("authz_epoch") or 0,
+        authz_revision=number(REVISION_COLUMN) or 0,
+        created_at_ms=number("created_at_ms"),
+        expires_at_ms=number("expires_at_ms"),
+        revoked_at_ms=number("revoked_at_ms"),
+    )
+
+
+def _rotate_owner(
+    conn: sqlite3.Connection, uid: str, override: str | None, row: sqlite3.Row
+) -> str:
+    """轮换时新凭据的 ``owner_uid``：显式覆盖 > 智能体派生（空串让 mint 派生）> 继承。
+
+    智能体**不继承**旧行的 owner：归属的真相在绑定表，轮换顺手把版本抬到当前值 ——
+    「撤销 → 重新绑定 → 轮换」是唯一能拿到可用凭据的路径（不必先记住旧值）。
+    """
+    from shepherd import identity_ownership as ownership
+
+    if override is not None:
+        return str(override).strip()
+    if ownership.is_agent(uid, conn=conn):
+        return ""
+    return str(row[OWNER_COLUMN] or "").strip()
 
 
 def rotate_key(
@@ -205,6 +360,8 @@ def rotate_key(
 
     - ``uid`` / ``authz_epoch`` / ``aud`` 一律继承（换人就该重新铸，不是轮换）；
     - ``owner_uid`` 继承（未登记归属的旧令牌轮换后仍然是「未登记」，**不猜**）；
+      智能体不继承 —— 轮换即重新派生当前绑定（顺手把 ``authz_revision`` 抬到新值，
+      所以「撤销 → 重新绑定 → 轮换」就能拿到一把可用凭据）；绑定已撤销 ⇒ 拒签。
     - ``label`` 继承，可覆盖（换机器时用 ``label`` 区分，便于定点吊销）；
     - **有效期继承剩余时长**：旧令牌有 ``expires_at_ms`` 而没显式给 ``ttl_seconds``
       ⇒ 新令牌不因轮换而变长（轮换不能悄悄续命）；旧令牌已过期 ⇒ ``ValueError``
@@ -237,7 +394,7 @@ def rotate_key(
         str(row["uid"]),
         aud=str(row["aud"]) if aud is None else aud,
         label=str(row["label"] or "") if label is None else label,
-        owner_uid=str(row[OWNER_COLUMN] or "") if owner_uid is None else owner_uid,
+        owner_uid=_rotate_owner(conn, str(row["uid"]), owner_uid, row),
         ttl_seconds=effective_ttl,
         authz_epoch=int(row["authz_epoch"] or 0),
         now_ms=now,
@@ -279,7 +436,7 @@ def list_keys(conn: sqlite3.Connection, uid: str = "") -> list[dict[str, Any]]:
     ensure_schema(conn)
     sql = (
         f"SELECT uid, label, {OWNER_COLUMN}, aud, status, authz_epoch, created_at_ms,"
-        f" expires_at_ms, revoked_at_ms FROM {TABLE}"
+        f" expires_at_ms, revoked_at_ms, {REVISION_COLUMN} FROM {TABLE}"
     )
     params: tuple[Any, ...] = ()
     if uid:
@@ -336,7 +493,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     mint = sub.add_parser("mint", parents=[common], help="铸一把凭据（明文只输出一次）")
     mint.add_argument("--uid", required=True, help="凭据所属主体（身份唯一来源）")
-    mint.add_argument("--owner-uid", default="", help="责任主体；空 = 未登记归属（验收会 fail closed）")
+    mint.add_argument(
+        "--owner-uid", default="",
+        help="责任主体：仅人类 / app 主体生效；智能体（kind=agent）的 owner 由归属绑定派生，"
+             "无需也不应指定（与绑定不一致 ⇒ 拒签）",
+    )
     mint.add_argument("--aud", default=AUDIENCE_KERNEL_API, help="受众，须与服务端逐字相等")
     mint.add_argument("--label", default="", help="机器标识（一机一把）")
     mint.add_argument("--ttl-seconds", type=int, default=None, help="有效秒数；不给 = 不过期")
@@ -375,6 +536,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI 入口：成功 0；「没找到 / 不能轮换」1；环境不对（库打不开）2。"""
     args = build_parser().parse_args(argv)
+    from shepherd import identity_ownership as ownership
+
     conn = connect_for_write(args.db or None)
     if conn is None:
         print(
@@ -447,7 +610,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(rows, ensure_ascii=False, sort_keys=True))
             return 0
         return 2  # pragma: no cover - argparse 已挡住未知动作
-    except (ValueError, sqlite3.Error) as exc:
+    except (ValueError, sqlite3.Error, ownership.OwnershipError) as exc:
         conn.rollback()
         print(f"{args.action} 失败：{exc}", file=sys.stderr)
         return 1
@@ -463,9 +626,11 @@ __all__ = [
     "API_KEY_PREFIX",
     "AUDIENCE_KERNEL_API",
     "OWNER_COLUMN",
+    "REVISION_COLUMN",
     "STATUS_ACTIVE",
     "STATUS_REVOKED",
     "TABLE",
+    "CredentialRecord",
     "build_parser",
     "connect_for_write",
     "ensure_schema",
@@ -474,6 +639,7 @@ __all__ = [
     "main",
     "mint_key",
     "owner_uid_for",
+    "read_credential",
     "revoke_key",
     "rotate_key",
 ]
