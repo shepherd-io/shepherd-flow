@@ -223,7 +223,7 @@ P2 的七个 HTTP 端点（申请 / 确认 / 拒绝 / 撤销 / 查询 / 授权 /
 ## 七、本层不做什么
 
 - ~~不改运行时判定~~：**#28 P1b 已接入**，`subjects.verified_subject` 从四级变五级（见下一节）；
-- **不动凭据**：`agent_keys`、`mint_key()` 一行未改；
+- ~~不动凭据~~：**#28 P1a/P1b 已接入** —— `agent_keys` 增加 `authz_revision`，`mint_key()` 对智能体从绑定派生 owner / revision（不再接受自述），`subjects.verified_subject` 第五级按 revision 判定；人类 / app 路径一行未改；
 - **不提供 HTTP**：七个端点属 P2；本层不接触 FastAPI / 请求体；
 - **不实现并发条件更新**：写方法已在 `BEGIN IMMEDIATE` 里，但「撤销与确认竞争」的显式用例与 `WHERE revision = ...` 的全面收紧属 P3；
 - **不碰 `identities` / `account_bindings`**：身份账本与渠道绑定维持原语义 —— 归属是**人与人之间的关系**，不是渠道绑定。
