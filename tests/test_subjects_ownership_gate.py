@@ -1,0 +1,344 @@
+"""``flow/subjects.py`` · 归属级（#28 P1b 运行时 gate）
+
+真源：``docs/design/agent-ownership.md`` §6.2（核验链从四级变五级）
+
+本文件只验**第三级 · ownership**，不重复既有的四级（那在 ``test_flow_subjects.py``）：
+
+1. ``kind=agent`` 才进这一级；人类 / app 原样通过（零回归）；
+2. 没有绑定：``authz_revision == 0`` 且凭据 ``owner_uid`` 非空 ⇒ **legacy 放行**
+   （``legacy_unbound=True`` + 限流 warning）；否则 ``agent_not_bound``；
+3. 绑定不是 active ⇒ ``binding_revoked``；
+4. 凭据版本 ≠ 绑定版本 ⇒ ``authz_stale``（存量 0 版本同样如此）；
+5. 绑定 owner ≠ 凭据 owner ⇒ ``owner_mismatch``（**不**静默改成绑定的 owner）；
+6. owner 不在账上 / 已停用 ⇒ ``owner_inactive``。
+
+外加三条结构性断言：级别顺序（归属在 account_active 之后、项目之前）、
+放行后上下文带出 ``owner_uid`` / ``authz_revision`` / ``legacy_unbound``、
+以及「码只有一份字面量」（``subjects`` ↔ ``api/errors`` ↔ ``identity_ownership``）。
+
+纪律：flow 库落 ``tmp_path``，身份账本走 ``SHEPHERD_IDENTITY_DB`` 指向的临时库 ——
+绝不碰 ``$SHEPHERD_HOME`` 里的生产库；uid 全是假值。
+"""
+
+from __future__ import annotations
+
+import logging
+
+import _flow_foundation_db as fx
+import pytest
+
+from shepherd import identity_ownership as ownership
+from shepherd.api import errors as api_errors
+from shepherd.flow import subjects
+
+PRJ = "prj-1"
+AGENT = "agent-gated"
+OWNER = "human-owner"
+OTHER_OWNER = "human-other"
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    """临时 flow 库 + **独立**身份账本（每个用例一份，互不污染）。
+
+    ``SHEPHERD_IDENTITY_DB`` 必须先指向 ``tmp_path`` 下的真路径再建绑定：
+    :func:`fx.bind_agent` 走 ``OwnershipStore()``（读的是调用期的环境变量）。
+    """
+    identity = tmp_path / "identity" / "identity.db"
+    identity.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(identity))
+    # legacy warning 的限流表是模块级状态：每个用例从零开始，才验得了「限流」本身
+    monkeypatch.setattr(subjects, "_legacy_warned_at", {})
+    # 账本**存在但没有绑定**才是「未绑定」；账本本身不存在是另一档（503，见下面的用例）
+    with ownership.OwnershipStore():
+        pass
+    conn = fx.make_db(tmp_path / "flow-gate.db")
+    fx.add_project(conn, PRJ)
+    fx.add_account(conn, AGENT, owner_uid=OWNER)
+    fx.add_account(conn, OWNER, kind="human")
+    fx.add_member(conn, AGENT, "developer", project_id=PRJ)
+    fx.add_member(conn, OWNER, "owner", project_id=PRJ)
+    yield conn
+    conn.close()
+
+
+def _cred(uid: str = AGENT, *, owner: str = OWNER, revision: int = 1) -> subjects.Credential:
+    return subjects.Credential(uid, key_label="k", owner_uid=owner, authz_revision=revision)
+
+
+def _check(cred, conn, **kwargs) -> subjects.Subject:
+    return subjects.verified_subject(cred, conn=conn, **kwargs)
+
+
+def _drop_identity(uid: str) -> None:
+    """抹掉身份账本里的某个主体（造「owner 根本不在账上」的脏数据负例）。"""
+    import sqlite3
+
+    from shepherd.identity_store import get_identity_db_path
+
+    conn = sqlite3.connect(get_identity_db_path())
+    try:
+        conn.execute("DELETE FROM identities WHERE uid = ?", (uid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ── 1. 只对 kind=agent 生效（人类 / app 零回归）──────────────────────────
+
+
+@pytest.mark.parametrize("kind", ["human", "app"])
+def test_non_agent_subjects_skip_the_ownership_level(env, kind):
+    """人类 / app 没有归属这回事：即使账本里一条绑定都没有，也必须照原样通过。"""
+    uid = f"{kind}-subject"
+    fx.add_account(env, uid, kind=kind)
+
+    subject = _check(subjects.Credential(uid, key_label="k"), env)
+
+    assert subject.verified is True
+    assert subject.failed_level == ""
+    assert subject.evaluated_levels == (
+        subjects.LEVEL_AUTHENTICATED,
+        subjects.LEVEL_ACCOUNT_ACTIVE,
+        subjects.LEVEL_OWNERSHIP,
+    )
+    ownership_check = subject.checks[-1]
+    assert ownership_check.ok is True
+    assert "非智能体" in ownership_check.detail
+    assert subject.legacy_unbound is False
+
+
+# ── 2. 没有绑定：legacy 放行 / agent_not_bound ───────────────────────────
+
+
+def test_agent_without_binding_is_stopped_at_ownership(env):
+    subject = _check(_cred(), env, project_id=PRJ, action="task:claim")
+
+    assert subject.verified is False
+    assert subject.failed_level == subjects.LEVEL_OWNERSHIP
+    assert subject.code == subjects.CODE_AGENT_NOT_BOUND
+    # 失败即停：项目级不该被评估（否则等于先告诉它「你在项目里够格」）
+    assert subjects.LEVEL_PROJECT_AUTHORIZED not in subject.evaluated_levels
+
+
+def test_legacy_key_without_binding_is_allowed_and_marked(env, caplog):
+    """存量凭据（040 之前签发：``authz_revision=0``）且登记过 owner ⇒ 放行 + 标记。"""
+    caplog.set_level(logging.WARNING, logger="shepherd.flow.subjects")
+
+    subject = _check(_cred(revision=0), env)
+
+    assert subject.verified is True
+    assert subject.legacy_unbound is True
+    assert subject.authz_revision == 0
+    assert subject.owner_uid == OWNER
+    assert any("legacy" in rec.message or "legacy" in rec.getMessage() for rec in caplog.records)
+
+
+def test_legacy_warning_is_rate_limited_per_uid(env, caplog):
+    """warning 每个 uid 限流：一批请求不该刷出一屏同样的日志。"""
+    caplog.set_level(logging.WARNING, logger="shepherd.flow.subjects")
+
+    for _ in range(5):
+        assert _check(_cred(revision=0), env).legacy_unbound is True
+
+    warnings = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert len(warnings) == 1, [rec.getMessage() for rec in warnings]
+
+
+def test_revision_zero_without_registered_owner_is_not_legacy(env):
+    """``authz_revision=0`` 但凭据没登记 owner（030 之前的更老形态）⇒ 不放行。"""
+    subject = _check(_cred(owner="", revision=0), env)
+
+    assert subject.verified is False
+    assert subject.code == subjects.CODE_AGENT_NOT_BOUND
+
+
+def test_missing_ledger_counts_as_no_binding(env, tmp_path, monkeypatch):
+    """身份账本根本不存在（``SHEPHERD_IDENTITY_DB`` 指向空路径）⇒ 按「没有可用的归属事实」处理。
+
+    为什么**不**另开一个「账本读不到 = 503」的口径：领域层
+    :func:`shepherd.identity_ownership.binding_of` 的契约已经写死 —— 账本不存在 /
+    读不到 ⇒ ``None``，调用方一律按 ``agent_not_bound`` fail closed，不得当成放行。
+    归属级因此只有一档拒绝语义（403），不发明第二个码；同时「没有归属概念」的
+    部署（从未建过 identity.db）里，**存量凭据照样不被这次升级打掉**：
+
+    * ``authz_revision=0`` + 登记过 owner ⇒ legacy 放行（与账本在、但没绑定同一条路径）；
+    * 非 legacy ⇒ ``agent_not_bound``。
+    """
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "nowhere" / "identity.db"))
+
+    unbound = _check(_cred(revision=2), env)
+
+    assert unbound.verified is False
+    assert unbound.code == subjects.CODE_AGENT_NOT_BOUND
+
+    legacy = _check(_cred(revision=0), env)
+
+    assert legacy.verified is True
+    assert legacy.legacy_unbound is True
+
+
+# ── 3. 绑定被撤销 ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("status", ["revoked", "pending", "rejected"])
+def test_non_active_binding_is_binding_revoked(env, status):
+    fx.bind_agent(AGENT, OWNER, status=status)
+
+    subject = _check(_cred(), env)
+
+    assert subject.failed_level == subjects.LEVEL_OWNERSHIP
+    assert subject.code == subjects.CODE_BINDING_REVOKED
+    assert status in (subject.failed.detail if subject.failed else "")
+
+
+# ── 4. 凭据版本过期 ──────────────────────────────────────────────────────
+
+
+def test_credential_older_than_binding_is_authz_stale(env):
+    fx.bind_agent(AGENT, OWNER, revision=3)
+
+    subject = _check(_cred(revision=1), env)
+
+    assert subject.code == subjects.CODE_AUTHZ_STALE
+    assert subject.failed_level == subjects.LEVEL_OWNERSHIP
+
+
+def test_legacy_key_turns_stale_once_the_agent_is_bound(env):
+    """存量 0 版本凭据 + 新的 active 绑定 ⇒ ``authz_stale``（reconcile = 重铸）。"""
+    fx.bind_agent(AGENT, OWNER, revision=1)
+
+    subject = _check(_cred(revision=0), env)
+
+    assert subject.verified is False
+    assert subject.code == subjects.CODE_AUTHZ_STALE
+    assert subject.legacy_unbound is False
+
+
+# ── 5. owner 不一致 ──────────────────────────────────────────────────────
+
+
+def test_owner_mismatch_is_not_silently_rebound(env):
+    """绑定的 owner 与凭据登记的 owner 不一致 ⇒ 拒，**不**把主体改成绑定的 owner。"""
+    fx.bind_agent(AGENT, OTHER_OWNER)
+    fx.add_account(env, OTHER_OWNER, kind="human")
+
+    subject = _check(_cred(owner=OWNER), env)
+
+    assert subject.verified is False
+    assert subject.code == subjects.CODE_OWNER_MISMATCH
+    # 关键：上下文里的 owner 仍是凭据登记的那个（不静默改写）
+    assert subject.owner_uid == OWNER
+
+
+# ── 6. owner 不在账上 / 已停用 ───────────────────────────────────────────
+
+
+def test_missing_owner_is_owner_inactive(env):
+    """绑定指向一个账上根本不存在的 owner（脏数据）⇒ 归属链断了。"""
+    fx.bind_agent(AGENT, "human-ghost")
+    _drop_identity("human-ghost")  # 夹具默认会给 owner 补一行「人还在」，这里抹掉
+
+    subject = _check(_cred(owner="human-ghost"), env)
+
+    assert subject.verified is False
+    assert subject.code == subjects.CODE_OWNER_INACTIVE
+
+
+def test_disabled_owner_is_owner_inactive(env):
+    env.execute("UPDATE accounts SET status = 'disabled' WHERE uid = ?", (OWNER,))
+    env.commit()
+    fx.bind_agent(AGENT, OWNER)
+
+    subject = _check(_cred(), env)
+
+    assert subject.verified is False
+    assert subject.code == subjects.CODE_OWNER_INACTIVE
+    assert "disabled" in (subject.failed.detail if subject.failed else "")
+
+
+# ── 放行：上下文带出归属事实 ─────────────────────────────────────────────
+
+
+def test_active_binding_passes_and_exports_the_ownership_context(env):
+    fx.bind_agent(AGENT, OWNER, revision=2)
+
+    subject = _check(_cred(revision=2), env, project_id=PRJ, action="task:claim")
+
+    assert subject.verified is True
+    assert subject.evaluated_levels == (
+        subjects.LEVEL_AUTHENTICATED,
+        subjects.LEVEL_ACCOUNT_ACTIVE,
+        subjects.LEVEL_OWNERSHIP,
+        subjects.LEVEL_PROJECT_AUTHORIZED,
+    )
+    assert (subject.owner_uid, subject.authz_revision, subject.legacy_unbound) == (
+        OWNER,
+        2,
+        False,
+    )
+    payload = subject.to_dict()
+    assert payload["authz_revision"] == 2
+    assert payload["legacy_unbound"] is False
+
+
+# ── 结构：级别顺序 / 码的单真源 ─────────────────────────────────────────
+
+
+def test_ownership_level_sits_between_account_and_project():
+    """顺序写死：先「你是谁、还活着」，再「你归谁」，最后才谈项目与任务。"""
+    assert subjects.LEVELS == (
+        "authenticated",
+        "account_active",
+        "ownership",
+        "project_authorized",
+        "task_responsible",
+    )
+    assert subjects.LEVELS.index(subjects.LEVEL_OWNERSHIP) == 2
+
+
+def test_ownership_codes_have_a_single_source_of_truth():
+    """``subjects`` / ``api.errors`` / ``identity_ownership`` 三处字面量必须一致。"""
+    assert subjects.OWNERSHIP_CODES == api_errors.OWNERSHIP_CODES
+    assert subjects.OWNERSHIP_CODES == frozenset(
+        {
+            ownership.CODE_AGENT_NOT_BOUND,
+            ownership.CODE_BINDING_REVOKED,
+            ownership.CODE_AUTHZ_STALE,
+            ownership.CODE_OWNER_MISMATCH,
+            ownership.CODE_OWNER_INACTIVE,
+        }
+    )
+    assert frozenset(
+        {
+            api_errors.CODE_AGENT_NOT_BOUND,
+            api_errors.CODE_BINDING_REVOKED,
+            api_errors.CODE_AUTHZ_STALE,
+            api_errors.CODE_OWNER_MISMATCH,
+            api_errors.CODE_OWNER_INACTIVE,
+        }
+    ) == subjects.OWNERSHIP_CODES
+
+
+@pytest.mark.parametrize("code", sorted(subjects.OWNERSHIP_CODES))
+def test_every_ownership_code_maps_to_403(code):
+    """接口层的映射函数：归属码一律 403，且信封里带同一个稳定 code。"""
+    error = api_errors.from_subject_code(code, level=subjects.LEVEL_OWNERSHIP)
+
+    assert error.http_status == 403
+    assert error.code == code
+    assert error.details["failed_level"] == subjects.LEVEL_OWNERSHIP
+
+
+def test_ownership_level_has_exactly_five_codes():
+    """本级只有五个码，且全在契约枚举里（不额外发明 503 之类的第二档）。"""
+    assert subjects.OWNERSHIP_CODES == frozenset(
+        {
+            subjects.CODE_AGENT_NOT_BOUND,
+            subjects.CODE_BINDING_REVOKED,
+            subjects.CODE_AUTHZ_STALE,
+            subjects.CODE_OWNER_MISMATCH,
+            subjects.CODE_OWNER_INACTIVE,
+        }
+    )
+    assert subjects.OWNERSHIP_CODES <= api_errors.ENVELOPE_CODES

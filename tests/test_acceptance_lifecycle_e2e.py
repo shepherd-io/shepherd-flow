@@ -69,9 +69,10 @@ def _project(world: World) -> None:
 def _token(world: World, uid: str, *, role: str, owner: str) -> str:
     """铸凭据 → 登记归属 → 项目成员。
 
-    顺序不能反：``World.mint()`` 用空 ``owner_uid`` 写一行账号，
-    所以归属必须在 ``mint`` **之后**覆盖（与 ``test_api_delivery_write.py`` 同口径）。
+    #28 P1 起智能体凭据的 ``owner_uid`` 由归属绑定派生，所以先 ``bind_agent``
+    再 ``mint``（``mint`` 看到已有绑定就不再覆盖）。
     """
+    world.bind_agent(uid, owner)
     token = world.mint(uid, label=uid)
     world.add_account(uid, owner_uid=owner)
     world.add_member(uid, role, project_id=PRJ)

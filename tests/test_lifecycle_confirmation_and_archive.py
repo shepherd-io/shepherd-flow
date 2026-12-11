@@ -123,6 +123,14 @@ def env(tmp_path, monkeypatch):
     fx.add_account(conn, HUMAN2, kind="human")
     fx.add_account(conn, AGENT_OWNER)          # 智能体持有 owner 角色
     fx.add_account(conn, OWNERLESS_AGENT)      # 没有归属的智能体
+    # #28 P1 · 归属绑定（版本 1，与 _cred 里的 authz_revision 对齐）。
+    # OWNERLESS_AGENT 故意不绑定：它是「业务层拿不到归属事实」的负例，
+    # 走 la.* 直接传 actor facts，不经过运行时 gate。
+    fx.bind_agent(DEV, HUMAN)
+    fx.bind_agent(DEV_SIBLING, HUMAN)
+    fx.bind_agent(DEV_OWNER, HUMAN)
+    fx.bind_agent(VERIFIER, HUMAN2)
+    fx.bind_agent(AGENT_OWNER, HUMAN)
     for uid, role in (
         (DEV, "developer"),
         (DEV_SIBLING, "developer"),
@@ -137,8 +145,28 @@ def env(tmp_path, monkeypatch):
     conn.close()
 
 
+#: 各主体在归属绑定里的 owner（与 ``env`` 夹具的 ``fx.bind_agent`` 一一对应）。
+_OWNER_OF = {
+    DEV: HUMAN,
+    DEV_SIBLING: HUMAN,
+    DEV_OWNER: HUMAN,
+    AGENT_OWNER: HUMAN,
+    VERIFIER: HUMAN2,
+}
+
+
 def _cred(uid: str) -> subjects.Credential:
-    return subjects.Credential(uid, key_label=f"k-{uid}")
+    """造一把已验签凭据：归属级的两个判据（owner + 版本）都按绑定的真实值填。
+
+    人类主体（HUMAN / HUMAN2）不在 ``_OWNER_OF`` 里 —— 它们 ``kind=human``，
+    归属级直接跳过，owner 空着是对的。
+    """
+    return subjects.Credential(
+        uid,
+        key_label=f"k-{uid}",
+        authz_revision=1,
+        owner_uid=_OWNER_OF.get(uid, ""),
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════

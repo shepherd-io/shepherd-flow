@@ -267,7 +267,14 @@ def revoke_key(
 
 
 def _key_row(conn: sqlite3.Connection, token_or_hash: str) -> sqlite3.Row | None:
-    """按明文或哈希取凭据行（含归属列与授权版本列；老库列缺失时补默认值）。"""
+    """按明文或哈希取凭据行（含归属列与授权版本列；老库列缺失时**按默认值投影**）。
+
+    🔴 为什么列是「动态投影」而不是硬写进 SELECT：本函数给**读侧**（
+    ``api/auth.resolve_credential``）复用，而读侧拿到的是 ``mode=ro`` 连接 ——
+    ``ensure_schema`` 的 ``ALTER TABLE`` 在只读连接上会抛 ``readonly database``。
+    所以：补列尽力而为（失败不抛），缺列就用 ``''`` / ``0`` 兜底，
+    与「老行如实为 0」的口径一致（不猜、不回填）。
+    """
     raw = str(token_or_hash or "").strip()
     if not raw:
         return None
@@ -275,10 +282,20 @@ def _key_row(conn: sqlite3.Connection, token_or_hash: str) -> sqlite3.Row | None
         raw if len(raw) == 64 and all(c in "0123456789abcdef" for c in raw)
         else hash_api_key(raw)
     )
-    ensure_schema(conn)
+    try:
+        ensure_schema(conn)
+    except sqlite3.Error:  # 只读连接补不了列：下面的投影已经兜住缺列
+        pass
+    columns = guard.table_columns(conn, TABLE)
+    if not columns:
+        return None
+    owner_expr = OWNER_COLUMN if OWNER_COLUMN in columns else f"'' AS {OWNER_COLUMN}"
+    revision_expr = (
+        REVISION_COLUMN if REVISION_COLUMN in columns else f"0 AS {REVISION_COLUMN}"
+    )
     return conn.execute(
-        f"SELECT key_hash, uid, label, {OWNER_COLUMN}, aud, status, authz_epoch,"
-        f" expires_at_ms, revoked_at_ms, {REVISION_COLUMN} FROM {TABLE} WHERE key_hash = ?",
+        f"SELECT key_hash, uid, label, {owner_expr}, aud, status, authz_epoch,"
+        f" expires_at_ms, revoked_at_ms, {revision_expr} FROM {TABLE} WHERE key_hash = ?",
         (digest,),
     ).fetchone()
 
