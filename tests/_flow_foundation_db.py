@@ -113,6 +113,63 @@ def add_relation(conn: sqlite3.Connection, parent_uid: str, child_uid: str) -> N
     conn.commit()
 
 
+def bind_agent(
+    uid: str,
+    owner_uid: str = "",
+    *,
+    status: str = "active",
+    revision: int = 1,
+) -> int:
+    """在**测试身份账本**里落一条归属绑定，返回绑定版本（= 凭据该记的 ``authz_revision``）。
+
+    #28 P1a 起 ``kind=agent`` 的凭据**必须有 active 归属绑定**才铸得出来
+    （``mint_key`` 会拒），所以夹具必须显式造出这条事实 —— 否则既有用例会因为
+    「agent 没主」而全红，而那并不是这些用例要验的东西。
+
+    三条刻意的取舍：
+
+    1. **不走 ``OwnershipStore.request/confirm``**：那两个方法会 ``normalize_uid``，
+       而本仓测试里大量 uid 是 ``uid-dev`` / ``human-h1`` 这类可读短名（不是 16 位
+       Crockford）。夹具直接写表，语义与 ``confirm`` 落下的那一行等价。
+    2. **表结构仍由真源建**：构造一次 ``OwnershipStore`` 让 ``identity.db`` 自愈，
+       再往里写 —— 不手抄 DDL。
+    3. **幂等**：``INSERT OR REPLACE``，同一 uid 在多个用例里重复绑定不会互相打脸。
+
+    Args:
+        uid: 智能体 uid（可以是短名）。
+        owner_uid: owner uid；空 ⇒ ``<uid>-owner``。
+        status: 绑定状态（``active`` / ``revoked``）。
+        revision: 绑定版本（撤销后重新绑定要 +1，模拟真源的状态机）。
+    """
+    from shepherd.identity_ownership import OwnershipStore
+
+    agent = str(uid or "").strip()
+    owner = str(owner_uid or "").strip() or f"{agent}-owner"
+    now = "2026-01-01 00:00:00"
+
+    store = OwnershipStore()
+    try:
+        with store.store.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO agent_ownership"
+                " (agent_uid, owner_uid, status, revision, created_at, confirmed_at,"
+                "  revoked_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, '', ?)",
+                (
+                    agent,
+                    owner,
+                    status,
+                    int(revision),
+                    now,
+                    now if status == "active" else "",
+                    now,
+                ),
+            )
+    finally:
+        store.close()
+    return int(revision)
+
+
 class Subject:
     """最小主体替身（``uid`` + ``owner_uid``），与未来 ``flow/subjects.py`` 同形。"""
 
