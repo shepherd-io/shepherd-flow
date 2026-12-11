@@ -322,7 +322,7 @@ L4 是**部署期的显式意图声明**（临时调试、容器编排），因�
 | `SHEPHERD_DB_PATH` | 记忆库路径 |
 | `SHEPHERD_RUNTIME_DB_PATH` | 运行时库路径 |
 | `SHEPHERD_FLOW_DB_PATH` | 流程库路径 |
-| `SHEPHERD_WORKSPACE` | 默认工作区根 |
+| `SHEPHERD_WORKSPACE` | 默认工作区根（**空值 = 未设置**，按 `$SHEPHERD_HOME/workspaces/<profile>` 推导） |
 | `SHEPHERD_TERMINAL_TIMEOUT` | `terminal` 前台时间预算（默认 **180s**，对齐 Hermes） |
 | `SHEPHERD_TERMINAL_MAX_TIMEOUT` | `terminal` 前台上限（默认 **600s**；超上限**直接拒绝**，请改后台跑） |
 | `SHEPHERD_PROC_MAX_CONCURRENT` | 并发后台进程数上限（默认 **8**；防泄漏，超限拒绝并列出在跑的句柄） |
@@ -739,6 +739,11 @@ bash 只调它，不自己判）：
 （值 / 注释 / 顺序都不动），连跑两次幂等，权限与属主保持 `600`。必填为空只报告 + 打印补法
 （那是 enable 预检的事），这一阶段**永不**让安装失败。
 ⚠️ 模型 key **不**进 `profile.env`：它是后加载的那份，`KEY=` 空赋值会把 `shared.env` 的真 key 置空。
+
+⚠️ `SHEPHERD_WORKSPACE` 是唯一的 **comment-only** 键：骨架只写 `# SHEPHERD_WORKSPACE=` 注释占位，
+**不写生效空行**。原因是空串会被读取端当成有效路径（`Path("") == "."`），把工作区锚点静默落到
+进程 CWD（即 unit 的 `WorkingDirectory=`，框架 checkout）。读取端同时把「空串 / 纯空白」按未设置
+处理，两层都修才算闭合。其余可选键仍写生效空行 —— 它们的消费者本来就把空值当未设置。
 
 **凭据解析 · 单一真源**（`src/shepherd/feishu_credentials.py`）：网关（`run_feishu.py`）、
 启动播报（`scripts/startup_notify.py`）、审计脚本（`scripts/feishu-message-audit.py`）、

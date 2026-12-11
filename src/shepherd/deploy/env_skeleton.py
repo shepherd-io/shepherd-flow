@@ -28,8 +28,11 @@
     shared.env 里真 key 清掉**，等于用「骨架齐全」换「实例起不来」。
 
 空值语义 · Empty-value semantics
-    补的是**生效空行**（``KEY=``），不是注释。已经核对过的消费者：``resolve_base_url``
-    遇空串跳过、``config_validator.from_env = bool(value) and …`` ⇒ 空值 = 未设置。
+    补的是**生效空行**（``KEY=``），不是注释；唯一例外是 ``comment_only`` 键
+    （``SHEPHERD_WORKSPACE``）：只写 ``# KEY=`` 占位，因为空串会被读取端当成
+    有效路径（``Path("") == "."``），把锚点静默落到进程 CWD。
+    其余键的消费者：``resolve_base_url`` 遇空串跳过、``config_validator.from_env
+    = bool(value) and …`` ⇒ 空值 = 未设置。
 
 幂等与安全 · Idempotence & safety
     · 连跑两次：第二次 0 追加、文件字节不变（齐全即不打开写）。
@@ -53,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from dataclasses import dataclass
 from datetime import date
@@ -89,12 +93,16 @@ class KeySpec:
         required: 必填（存在但为空 ⇒ 计入「仍为空」，打印补法；**不影响退出码**）。
         comment: 补齐块里该键上方的说明行（不带 ``#``）。
         example: 示例值；只在补齐块里渲染成**注释**（``# 示例：KEY=value``），不写值。
+        comment_only: 只写 ``# KEY=`` 注释占位，不写生效空行。用于「空值会被
+            读取端当成有效路径」的键（``SHEPHERD_WORKSPACE``）：写生效空行会
+            把默认值劫持成进程 CWD。
     """
 
     key: str
     required: bool = False
     comment: str = ""
     example: str = ""
+    comment_only: bool = False
 
 
 # ── 期望键集合 ─────────────────────────────────────────────────────────
@@ -156,6 +164,7 @@ def _shared_specs(profile: str | None, shepherd_home: str | None) -> list[KeySpe
             "SHEPHERD_WORKSPACE",
             required=False,
             comment="默认工作区（留空 = 由 SHEPHERD_HOME/workspaces 推导）",
+            comment_only=True,
         )
     )
     return specs
@@ -249,6 +258,23 @@ def _is_missing(present: dict[str, str], key: str) -> bool:
     return key not in present
 
 
+_COMMENTED_KEY = re.compile(r"^\s*#\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=")
+
+
+def _commented_keys(path: str | os.PathLike[str] | None) -> set[str]:
+    """注释里出现过的键名 · Keys mentioned in comments (``# KEY=``)."""
+    if not path:
+        return set()
+    p = Path(path)
+    if not p.exists():
+        return set()
+    try:
+        text = p.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return set()
+    return {m.group(1) for m in map(_COMMENTED_KEY.match, text.splitlines()) if m}
+
+
 def plan(
     path: str | os.PathLike[str] | None,
     specs: list[KeySpec],
@@ -263,10 +289,14 @@ def plan(
     """
     present = inspect(path)
     covered_values = inspect(sibling) if sibling else {}
+    commented = _commented_keys(path)
     to_add: list[KeySpec] = []
     covered: list[str] = []
     for spec in specs:
         if not _is_missing(present, spec.key):
+            continue
+        # 只写注释占位的键：注释已存在就算补齐，避免每次 repair 重复追加。
+        if spec.comment_only and spec.key in commented:
             continue
         if covered_values.get(spec.key):
             covered.append(spec.key)
@@ -282,7 +312,10 @@ def _render_block(specs: list[KeySpec], date_label: str | None = None) -> str:
             lines.append(f"# {spec.comment}")
         if spec.example:
             lines.append(f"# 示例：{spec.key}={spec.example}")
-        lines.append(f"{spec.key}=")
+        if spec.comment_only:
+            lines.append(f"# {spec.key}=")
+        else:
+            lines.append(f"{spec.key}=")
     return "\n".join(lines) + "\n"
 
 

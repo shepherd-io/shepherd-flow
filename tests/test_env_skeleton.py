@@ -79,6 +79,20 @@ def test_empty_file_gets_full_skeleton(tmp_path):
     assert es.inspect(f) == {"A": "", "B": ""}
 
 
+def test_comment_only_key_is_comment_and_idempotent(tmp_path):
+    """U1b · comment_only 键只写 ``# KEY=``，不写生效空行，且可重复 repair。"""
+    f = _write(tmp_path / "shared.env", "")
+    specs = [es.KeySpec("SHEPHERD_WORKSPACE", comment="默认工作区", comment_only=True)]
+    assert es.repair(f, specs) == ["SHEPHERD_WORKSPACE"]
+    text = f.read_text()
+    assert "# SHEPHERD_WORKSPACE=\n" in text
+    assert "\nSHEPHERD_WORKSPACE=\n" not in text
+    assert "SHEPHERD_WORKSPACE" not in es.inspect(f)
+    before = f.read_bytes()
+    assert es.repair(f, specs) == []
+    assert f.read_bytes() == before
+
+
 def test_complete_file_is_byte_identical(tmp_path):
     """U2 · 已完整 ⇒ 0 追加、字节不变（不打开写）。"""
     original = "# 我的注释\nA=1\nB=two\n"
@@ -349,6 +363,9 @@ def _world(tmp_path: Path) -> dict:
         "SHEPHERD_HOME": str(shepherd_home),
         "SHEPHERD_INSTALL_VERBOSE": "1",
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        # 让安装器里的 VENV_PY 导入**本检出**的 shepherd，而不是宿主已安装版本：
+        # 否则测试跑的是旧代码，PR 的改动在这里看不见。
+        "PYTHONPATH": str(REPO_ROOT / "src"),
     })
     return {
         "home": home,
@@ -397,8 +414,9 @@ def test_reinstall_tops_up_old_bones_without_touching_values(tmp_path):
     # 新增键补进来了（生效空行）
     for key in ("FEISHU_BASE_URL", "SHEPHERD_BASE_URL", "SHEPHERD_API_STYLE"):
         assert f"\n{key}=\n" in profile_text, f"{key} 没补进 profile.env"
-    for key in ("DOUBAO_API_KEY", "SHEPHERD_WORKSPACE"):
+    for key in ("DOUBAO_API_KEY",):
         assert f"\n{key}=\n" in shared_text, f"{key} 没补进 shared.env"
+    assert "# SHEPHERD_WORKSPACE=\n" in shared_text, "SHEPHERD_WORKSPACE 占位没补进 shared.env"
 
     # 已有的值没被碰（真 key 不许被空值覆盖）
     values = es.inspect(world["profile_env"])
@@ -434,8 +452,9 @@ def test_fresh_install_creates_complete_skeleton_with_no_topup_block(tmp_path):
     for key in ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_BASE_URL",
                 "SHEPHERD_BASE_URL", "SHEPHERD_API_STYLE"):
         assert f"\n{key}=\n" in profile_text, f"{key} 没进新装骨架"
-    for key in ("SHEPHERD_API_KEY", "SHEPHERD_WORKSPACE"):
+    for key in ("SHEPHERD_API_KEY",):
         assert f"\n{key}=\n" in shared_text, f"{key} 没进新装骨架"
+    assert "# SHEPHERD_WORKSPACE=\n" in shared_text, "SHEPHERD_WORKSPACE 占位没进新装骨架"
 
 
 def test_fresh_install_creates_data_dir_with_700(tmp_path):

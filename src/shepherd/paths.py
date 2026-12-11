@@ -111,11 +111,19 @@ def get_flute_db_path() -> str:
     )
 
 
-def get_workspace_path(profile_id: str) -> str:
-    """默认工作区路径 · Default workspace (SHEPHERD_WORKSPACE env override, default $SHEPHERD_HOME/workspaces/<id>)."""
-    return os.environ.get(
-        "SHEPHERD_WORKSPACE", os.path.join(get_shepherd_home(), "workspaces", profile_id)
-    )
+def get_workspace_path(profile_id: str | None = None) -> str:
+    """默认工作区路径 · Default workspace.
+
+    ``SHEPHERD_WORKSPACE`` 覆盖；**空串按未设置处理**（env 渲染器会写
+    ``KEY=`` 占位，``os.environ.get(k, default)`` 会把空串当成有效值，
+    导致锚点变成进程 CWD）。未指定 profile 时取 ``SHEPHERD_PROFILE``，
+    再退回 ``default``。
+    """
+    raw = os.environ.get("SHEPHERD_WORKSPACE")
+    if raw and raw.strip():
+        return os.path.expanduser(raw)
+    profile = profile_id or os.environ.get("SHEPHERD_PROFILE") or "default"
+    return os.path.join(get_shepherd_home(), "workspaces", profile)
 
 
 def get_hooks_dir() -> str:

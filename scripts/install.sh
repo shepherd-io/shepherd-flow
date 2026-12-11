@@ -5840,7 +5840,7 @@ stage_config() {
       while IFS= read -r k; do
         [ -n "$k" ] && printf '%s=\n' "$k"
       done <<<"$keys"
-      printf '\n# 默认工作区（未设时由 SHEPHERD_HOME 推导）\nSHEPHERD_WORKSPACE=\n'
+      printf '\n# 默认工作区（未设时由 SHEPHERD_HOME 推导）\n# SHEPHERD_WORKSPACE=\n'
     } >"$f"
   )
   chmod 600 "$f"
