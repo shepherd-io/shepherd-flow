@@ -284,11 +284,17 @@ def test_dangling_binding_is_refused(world, token, identity_db):
     assert response.payload["code"] == "identity_binding_dangling"
 
 
-def test_missing_ledger_is_503_not_never_provisioned(world, token, tmp_path, monkeypatch):
-    """账本读不动 ≠ 没开通：把「基础设施坏了」说成「这个人不该有账号」是最坏的降级。"""
-    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent" / "identity.db"))
+def test_missing_ledger_is_503_not_never_provisioned(world, tmp_path, monkeypatch):
+    """账本读不动 ≠ 没开通：把「基础设施坏了」说成「这个人不该有账号」是最坏的降级。
 
-    response = call(world, token)
+    调用方刻意用**人类**凭据：``kind=agent`` 会先撞上运行时归属级（账本读不动 ⇒
+    没有可用的归属事实 ⇒ ``agent_not_bound``），那就测不到本接口自己的降级语义了。
+    本用例的被测对象是 ``GET /v1/identities/lookup`` 的缺失账本分支，不是归属 gate。
+    """
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent" / "identity.db"))
+    human = world.mint("service-lookup-human", kind="human")
+
+    response = call(world, human)
 
     assert response.status == 503
     assert response.payload["code"] == "identity_ledger_unavailable"

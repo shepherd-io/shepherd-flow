@@ -1606,6 +1606,13 @@ components:
             - already_terminal
             - invalid_transition
             - human_authorization_required
+            # #28 P1b · 归属运行时 gate（只对 kind=agent 生效；一律 403）
+            - agent_not_bound
+            - binding_revoked
+            - authz_stale
+            - owner_mismatch
+            - owner_inactive
+            - permission_denied
             - rate_limited
             - internal_error
         message: {type: string}

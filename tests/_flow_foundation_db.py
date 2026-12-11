@@ -119,14 +119,17 @@ def bind_agent(
     *,
     status: str = "active",
     revision: int = 1,
+    owner_kind: str = "human",
+    owner_status: str = "active",
 ) -> int:
     """在**测试身份账本**里落一条归属绑定，返回绑定版本（= 凭据该记的 ``authz_revision``）。
 
     #28 P1a 起 ``kind=agent`` 的凭据**必须有 active 归属绑定**才铸得出来
-    （``mint_key`` 会拒），所以夹具必须显式造出这条事实 —— 否则既有用例会因为
-    「agent 没主」而全红，而那并不是这些用例要验的东西。
+    （``mint_key`` 会拒），P1b 起**每次核验**都要过归属级（绑定有效 + 凭据版本一致 +
+    owner 还活着），所以夹具必须显式造出这套事实 —— 否则既有用例会因为「agent 没主」
+    而全红，而那并不是这些用例要验的东西。
 
-    三条刻意的取舍：
+    四条刻意的取舍：
 
     1. **不走 ``OwnershipStore.request/confirm``**：那两个方法会 ``normalize_uid``，
        而本仓测试里大量 uid 是 ``uid-dev`` / ``human-h1`` 这类可读短名（不是 16 位
@@ -134,12 +137,18 @@ def bind_agent(
     2. **表结构仍由真源建**：构造一次 ``OwnershipStore`` 让 ``identity.db`` 自愈，
        再往里写 —— 不手抄 DDL。
     3. **幂等**：``INSERT OR REPLACE``，同一 uid 在多个用例里重复绑定不会互相打脸。
+    4. **owner 一并写进身份账本**：P1b 的归属级要判「owner 在不在账上 / 还活着吗」
+       （``owner_inactive``）。绑定的语义本来就蕴含「这个人存在」——不给它补一行
+       只会让每条用例先撞 ``owner_inactive``。``owner_kind`` / ``owner_status``
+       留给负例（owner 被停用 / 不是人类）。
 
     Args:
         uid: 智能体 uid（可以是短名）。
         owner_uid: owner uid；空 ⇒ ``<uid>-owner``。
         status: 绑定状态（``active`` / ``revoked``）。
         revision: 绑定版本（撤销后重新绑定要 +1，模拟真源的状态机）。
+        owner_kind: owner 的主体类型（``human`` / ``app`` / ``agent``）。
+        owner_status: owner 的状态（``active`` / ``disabled`` …）。
     """
     from shepherd.identity_ownership import OwnershipStore
 
@@ -150,6 +159,16 @@ def bind_agent(
     store = OwnershipStore()
     try:
         with store.store.transaction() as conn:
+            for subject, kind, subject_status in (
+                (agent, "agent", "active"),
+                (owner, owner_kind, owner_status),
+            ):
+                conn.execute(
+                    "INSERT OR REPLACE INTO identities"
+                    " (uid, kind, handle, display_name, status, framework, created_at, updated_at)"
+                    " VALUES (?, ?, NULL, '', ?, 'test', ?, ?)",
+                    (subject, kind, subject_status, now, now),
+                )
             conn.execute(
                 "INSERT OR REPLACE INTO agent_ownership"
                 " (agent_uid, owner_uid, status, revision, created_at, confirmed_at,"

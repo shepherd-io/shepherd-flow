@@ -162,7 +162,7 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 
 ## 六、本层不做什么
 
-- **不改运行时判定**：`subjects.verified_subject` 仍是四级（authenticated → account_active → project_authorized → task_responsible），ownership 级留给 P1；
+- ~~不改运行时判定~~：**#28 P1b 已接入**，`subjects.verified_subject` 从四级变五级（见下一节）；
 - **不动凭据**：`agent_keys`、`mint_key()` 一行未改；
 - **不提供 HTTP**：七个端点属 P2；本层不接触 FastAPI / 请求体；
 - **不实现并发条件更新**：写方法已在 `BEGIN IMMEDIATE` 里，但「撤销与确认竞争」的显式用例与 `WHERE revision = ...` 的全面收紧属 P3；
@@ -176,10 +176,63 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 
 ---
 
-## 七、验证方式
+## 七、运行时判定：核验链从四级变五级（#28 P1b）
+
+```
+authenticated → account_active → ownership → project_authorized → task_responsible
+```
+
+`ownership` 是第三级（`flow/subjects.py::_check_ownership`），**只对 `kind=agent` 生效**：
+归属是 agent→human 的关系，人类 / app 主体直接通过（把人类卷进来只会凭空多一个
+失败点，而没有任何安全收益）。
+
+判定顺序与各自的稳定码（每一步都是**独立**的拒绝理由，不合并成一个「无权」）：
+
+1. **没有可用的绑定** ⇒ `agent_not_bound`。例外：`authz_revision == 0` 且凭据 `owner_uid`
+   非空 ⇒ **legacy 放行**（标记 `legacy_unbound` + 每 uid 每小时一条 warning）。
+   「账本不存在 / 读不到」「账本在、但没有 `agent_ownership` 表」都归本档 —— 与领域层
+   `identity_ownership.binding_of()` 的契约一致（`None` = 没有可用的归属事实，调用方
+   一律 fail closed，**不得**当成放行）。本层刻意不发明「读不到账本 = 503」的第二档：
+   五个码全是 403，客户端按 `code` 决定下一步；从未建过 `identity.db` 的部署里，
+   存量凭据也照样不走这次升级而失效。
+2. **绑定不是 active** ⇒ `binding_revoked`（「还没申请」与「被收回过」分开报，
+   处理动作不同：一个去申请，一个先谈清楚再重新确认）。
+3. **版本不相等** ⇒ `authz_stale`（`credential.authz_revision != binding.revision`）。
+   先比版本再比 owner：版本不对说明这把 key 是旧授权下签的，owner 也可能已经换人 ——
+   先让人重铸，比先扣一顶 `owner_mismatch` 的帽子准确。
+4. **绑定 owner ≠ 凭据 owner** ⇒ `owner_mismatch`。
+   🔴 **不静默改成绑定的 owner**：那就是「凭据属性的 owner 漂移」这个老毛病。
+5. **owner 主体不存在 / 已停用** ⇒ `owner_inactive`（归属链断了）。
+
+`agent_not_bound` / `binding_revoked` / `authz_stale` / `owner_mismatch` /
+`owner_inactive` 五个码在 API 层**统一映射 403**（`api/errors.py::ownership_denied`）：
+调用方身份已确定，拒的是「归属」，不是「你是谁」—— 401 会让客户端去重复认证，
+404 则藏在「项目不可见」后面，两者都指错方向。命令层的同一套码走
+`api/app.py::_command_error`（**不在这里登记就会落进 `unmapped_command_code`→500**），
+`flow/commands.py::_HTTP_STATUS` 与接口层同口径（CLI 也读它）。
+
+### 存量数据的 reconcile（不是迁移回填）
+
+`authz_revision` 列存在之前铸的凭据取值 `0`，一旦主体有 active 绑定（revision ≥ 1）
+就必然 `authz_stale`。这是**设计如此**：不回填、不猜测旧值。legacy 放行只是
+「升级当天别把存量集群按在地上」，**不是**一条可复用的长期豁免。恢复路径：
+
+```bash
+shepherd ownership list-unbound            # 谁有 active 凭据却没有 active 绑定
+shepherd ownership request --agent <uid> --owner <owner_uid>
+shepherd ownership confirm <request_id> --owner <owner_uid> [--grant ...]
+# 重新铸造 / 轮换凭据（旧 key 在下次请求即 stale）
+```
+
+---
+
+## 八、验证方式
 
 ```bash
 PYTHONPATH=$PWD/src python -m pytest tests/test_identity_ownership.py tests/test_identity_store.py -q
+# #28 P1b 运行时 gate（五级链 + 归属五码 403 映射 + 存量凭据）
+PYTHONPATH=$PWD/src python -m pytest tests/test_subjects_ownership_gate.py \
+  tests/test_api_ownership_errors.py tests/test_flow_subjects.py -q
 ```
 
 测试覆盖（`tests/test_identity_ownership.py`）：请求幂等、token 不落明文（逐表逐列 + 库文件与 WAL 原始字节）、惰性过期拒绝、非目标 owner 拒绝、重复 confirm 幂等、撤销后 revision 递增与旧 revision 判据失效、授权完整替换与事件条数、授权清单边界（未知 / 永不授予 / 身份维度不符）、老库重复初始化。

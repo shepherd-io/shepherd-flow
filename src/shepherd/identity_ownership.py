@@ -158,6 +158,14 @@ CODE_REQUEST_EXPIRED = "request_expired"
 CODE_NOT_TARGET_OWNER = "not_target_owner"
 CODE_ALREADY_DECIDED = "already_decided"
 CODE_AGENT_NOT_BOUND = "agent_not_bound"
+#: 运行时归属级（#28 P1b · ``flow/subjects``）的另外四个码。它们不是
+#: ``OwnershipStore`` 的写入失败，而是**核验结论**：绑定被撤、凭据过期于当前版本、
+#: owner 与凭据登记的不一致、owner 主体没了。真源放这里（与 ``agent_not_bound``
+#: 同一张表），是为了让「一个码只有一个字面量」在领域层成立；接口层只做映射。
+CODE_BINDING_REVOKED = "binding_revoked"
+CODE_AUTHZ_STALE = "authz_stale"
+CODE_OWNER_MISMATCH = "owner_mismatch"
+CODE_OWNER_INACTIVE = "owner_inactive"
 CODE_NOT_OWNER = "not_owner"
 CODE_UNKNOWN_SCOPE = "unknown_scope"
 CODE_SCOPE_NOT_GRANTABLE = "scope_not_grantable"
@@ -1209,6 +1217,8 @@ __all__ = [
     "CODE_ACTING_AS_MISMATCH",
     "CODE_AGENT_NOT_BOUND",
     "CODE_ALREADY_DECIDED",
+    "CODE_AUTHZ_STALE",
+    "CODE_BINDING_REVOKED",
     "CODE_INVALID_ACTOR_KIND",
     "CODE_INVALID_IDEMPOTENCY_KEY",
     "CODE_INVALID_TARGET_OWNER",
@@ -1216,6 +1226,8 @@ __all__ = [
     "CODE_INVALID_UID",
     "CODE_NOT_OWNER",
     "CODE_NOT_TARGET_OWNER",
+    "CODE_OWNER_INACTIVE",
+    "CODE_OWNER_MISMATCH",
     "CODE_OWNERSHIP_EXISTS",
     "CODE_REQUEST_EXPIRED",
     "CODE_REQUEST_NOT_FOUND",

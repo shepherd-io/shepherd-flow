@@ -46,6 +46,10 @@ class Authenticated:
     authz_epoch: int = 0
     owner_uid: str = ""
     kind: str = ""
+    #: 签发时的归属版本（``agent_keys.authz_revision``，040）。命令服务重新核验
+    #: （``_credential_of`` → ``verified_subject``）必须原样带回去 —— 拿 0 去比绑定
+    #: 版本会让**所有**智能体凭据被判 ``authz_stale``。
+    authz_revision: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -56,6 +60,7 @@ class Authenticated:
             "authz_epoch": self.authz_epoch,
             "owner_uid": self.owner_uid,
             "kind": self.kind,
+            "authz_revision": int(self.authz_revision or 0),
         }
 
 
@@ -95,32 +100,6 @@ def bearer_token(headers: Mapping[str, str] | None) -> str:
     return token
 
 
-def _row_to_facts(row: sqlite3.Row) -> dict[str, Any]:
-    keys = set(row.keys())
-
-    def text(name: str) -> str:
-        return str(row[name] or "").strip() if name in keys else ""
-
-    def number(name: str) -> int | None:
-        if name not in keys or row[name] is None:
-            return None
-        try:
-            return int(row[name])
-        except (TypeError, ValueError):
-            return None
-
-    return {
-        "uid": text("uid"),
-        "owner_uid": text("owner_uid"),
-        "label": text("label"),
-        "aud": text("aud"),
-        "status": text("status") or credential_store.STATUS_ACTIVE,
-        "authz_epoch": number("authz_epoch") or 0,
-        "expires_at_ms": number("expires_at_ms"),
-        "revoked_at_ms": number("revoked_at_ms"),
-    }
-
-
 def resolve_credential(
     conn: sqlite3.Connection | None,
     token: str,
@@ -130,36 +109,35 @@ def resolve_credential(
 ) -> subjects.Credential:
     """凭据明文 ⇒ 已验签的 :class:`subjects.Credential`（1 级判定的输入）。
 
+    读侧**只有一份投影**：``flow/credentials.read_credential()``（``CredentialRecord``）
+    —— 本模块不再自己 ``SELECT *``，否则「老库缺列怎么兜底」会出现第二份口径。
+    判定顺序不变（未知 / 吊销 / 过期 / 受众不符，reason 可区分）。
+
     Raises:
         ApiError: 未知凭据 / 已吊销 / 已过期 / 受众不符（401，reason 可区分）。
     """
     if conn is None:
         raise errors.internal_error("flow_db_unavailable")
-    digest = credential_store.hash_api_key(token)
-    row = conn.execute(
-        f"SELECT * FROM {credential_store.TABLE} WHERE key_hash = ?", (digest,)
-    ).fetchone()
-    if row is None:
+    record = credential_store.read_credential(conn, token)
+    if record is None or not record.uid:
         raise errors.unauthorized("unknown_key")
-    facts = _row_to_facts(row)
-    if not facts["uid"]:
-        raise errors.unauthorized("unknown_key")
-    if facts["status"] != credential_store.STATUS_ACTIVE or facts["revoked_at_ms"]:
+    if not record.active:
         raise errors.unauthorized("key_revoked")
     now = int(now_ms if now_ms is not None else guard.now_ms())
-    if facts["expires_at_ms"] is not None and facts["expires_at_ms"] <= now:
+    if record.expires_at_ms is not None and record.expires_at_ms <= now:
         raise errors.token_expired("expired")
     want = str(audience if audience is not None else expected_audience()).strip()
-    if facts["aud"] != want:
+    if record.aud != want:
         # 刻意**不回显**两个 audience 值：受众字符串本身是部署内部信息。
         raise errors.unauthorized("audience_mismatch")
     return subjects.Credential(
-        uid=facts["uid"],
-        key_label=facts["label"],
-        device_label=facts["label"],
-        authz_epoch=int(facts["authz_epoch"]),
+        uid=record.uid,
+        key_label=record.label,
+        device_label=record.label,
+        authz_epoch=int(record.authz_epoch),
         verified=True,
-        owner_uid=facts["owner_uid"],
+        owner_uid=record.owner_uid,
+        authz_revision=int(record.authz_revision or 0),
     )
 
 
@@ -202,6 +180,7 @@ def authenticate(
         authz_epoch=credential.authz_epoch,
         owner_uid=subject.owner_uid,
         kind=subject.kind,
+        authz_revision=int(credential.authz_revision or 0),
     )
 
 

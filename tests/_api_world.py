@@ -103,21 +103,36 @@ class World:
         label: str = "test",
         kind: str = "agent",
         owner_uid: str = "",
+        binding_owner: str = "",
+        legacy_revision_zero: bool = False,
         **kwargs: Any,
     ) -> str:
-        """铸一把凭据并把账号登记为 active（否则四级判定 fail closed）。
+        """铸一把凭据并把账号登记为 active（否则五级判定 fail closed）。
 
         🔴 #28 P1a 起智能体凭据**必须有 active 归属绑定**才能铸出来（``mint_key``
         会拒），所以 ``kind=agent`` 的主体在这里自动补一条绑定（owner 缺省
         ``<uid>-owner``）—— 测试关心的是业务判定，不是「谁同意了这个 agent」。
         要指定真实 owner 的用例，直接传 ``owner_uid``（写进绑定）或**先**
-        :meth:`bind_agent` 再 ``mint``（已有绑定会被 ``bind_agent`` 覆盖，注意顺序）。
+        :meth:`bind_agent` 再 ``mint``（已有绑定不会被覆盖，注意顺序）。
+
+        ``legacy_revision_zero=True`` 造**存量凭据**：绑定照旧存在（``mint_key``
+        才肯签），签完后把 ``authz_revision`` 改回 0 —— 这就是 040 之前签出的那
+        一行。P1b 的 legacy 放行 / ``authz_stale`` 用例靠它复现真实形态。
         """
         self.add_account(uid, kind=kind)
         if kind == "agent":
-            self.bind_agent(uid, owner_uid)
+            from shepherd import identity_ownership as ownership
+
+            if ownership.binding_of(uid) is None:
+                self.bind_agent(uid, str(binding_owner or owner_uid or ""))
         token = credentials.mint_key(self._conn, uid, aud=aud, label=label, **kwargs)
         self._conn.commit()
+        if legacy_revision_zero:
+            self._conn.execute(
+                "UPDATE agent_keys SET authz_revision = 0 WHERE key_hash = ?",
+                (credentials.hash_api_key(token),),
+            )
+            self._conn.commit()
         return token
 
     def bind_agent(
@@ -127,11 +142,46 @@ class World:
         *,
         status: str = "active",
         revision: int = 1,
+        owner_kind: str = "human",
+        owner_status: str = "active",
     ) -> int:
-        """在测试身份账本里落一条归属绑定（返回版本号）· Fixture helper。"""
+        """在测试身份账本里落一条归属绑定（返回版本号）· Fixture helper."""
         return foundation.bind_agent(
-            uid, owner_uid, status=status, revision=revision
+            uid,
+            owner_uid,
+            status=status,
+            revision=revision,
+            owner_kind=owner_kind,
+            owner_status=owner_status,
         )
+
+    def drop_binding(self, uid: str) -> None:
+        """删掉该智能体的归属绑定行（造「账本里没有它的归属」的负例）。"""
+        from shepherd.identity_store import get_identity_db_path
+
+        conn = sqlite3.connect(get_identity_db_path())
+        try:
+            conn.execute("DELETE FROM agent_ownership WHERE agent_uid = ?", (uid,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def drop_identity(self, uid: str) -> None:
+        """把主体从**身份账本**里也抹掉（造「真的未注册」的负例）。
+
+        ``mint`` 会给智能体补一条归属绑定，绑定又会补一行 ``identities``；
+        所以「删掉 flow 账号表里那一行」已经不等于「未注册」了 —— 主体在身份账本
+        里还活着。要造「账上根本没有这个人」，两处都得删。
+        """
+        from shepherd.identity_store import get_identity_db_path
+
+        conn = sqlite3.connect(get_identity_db_path())
+        try:
+            conn.execute("DELETE FROM agent_ownership WHERE agent_uid = ?", (uid,))
+            conn.execute("DELETE FROM identities WHERE uid = ?", (uid,))
+            conn.commit()
+        finally:
+            conn.close()
 
     def add_project(
         self,

@@ -241,6 +241,8 @@ def test_matrix_02_unregistered_forged_ungranted_revoked_are_refused(world: Worl
         conn.commit()
     finally:
         conn.close()
+    # mint 会顺带补归属绑定（= 身份账本里多一行），所以「未注册」要把账本那行也抹掉
+    world.drop_identity("uid-ghost")
     unregistered = _claim(world, ghost)
     assert unregistered.status == 401, unregistered.payload
     assert unregistered.payload["code"] == "unauthorized"

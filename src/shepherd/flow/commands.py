@@ -242,6 +242,14 @@ _HTTP_STATUS: dict[str, int] = {
     subjects.CODE_NOT_TASK_ASSIGNEE: 403,
     subjects.CODE_UNKNOWN_ACTION: 400,
     subjects.CODE_AUTHZ_UNAVAILABLE: 503,
+    # #28 P1b · 归属级（只对 kind=agent 生效）：一律 403。
+    # 命令结果自带 http_status，接口层的 ``_command_error`` 用同一套码表分支，
+    # 两边口径必须一致（CLI / 其它消费方也读这个值）。
+    subjects.CODE_AGENT_NOT_BOUND: 403,
+    subjects.CODE_BINDING_REVOKED: 403,
+    subjects.CODE_AUTHZ_STALE: 403,
+    subjects.CODE_OWNER_MISMATCH: 403,
+    subjects.CODE_OWNER_INACTIVE: 403,
     CODE_STORY_NOT_FOUND: 404,
     CODE_TASK_NOT_FOUND: 404,
     CODE_DELIVERY_NOT_FOUND: 404,

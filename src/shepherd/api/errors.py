@@ -163,6 +163,36 @@ CODE_IDENTITY_NOT_HUMAN = "identity_not_human"
 CODE_AMBIGUOUS_BINDING = "ambiguous_binding"
 CODE_IDENTITY_BINDING_DANGLING = "identity_binding_dangling"
 CODE_IDENTITY_LEDGER_UNAVAILABLE = "identity_ledger_unavailable"
+#: #28 P1b · 归属运行时 gate 的五个码（真源 ``shepherd.identity_ownership``，
+#: ``flow/subjects`` 直接引用）。**全部 403**：调用方已经通过认证、知道自己是谁 ——
+#: 拒的是「你归谁 / 这个归属还成不成立 / 你的凭据是不是当前那一版」，
+#: 不是「你是谁」（那是 401）。合并成一个 ``forbidden`` 会让客户端不知道下一步做什么：
+#:   * ``agent_not_bound``   ⇒ 去申请绑定（``shepherd ownership request``）
+#:   * ``binding_revoked``   ⇒ 被收回过（先谈，再重新 confirm）
+#:   * ``authz_stale``       ⇒ 凭据不新鲜（重新铸造，不必改代码）
+#:   * ``owner_mismatch``    ⇒ 绑定 owner 与凭据 owner 不一致（重新铸造，别改写）
+#:   * ``owner_inactive``    ⇒ 归属链上的人没了/停用了（找管理员修数据）
+CODE_AGENT_NOT_BOUND = "agent_not_bound"
+CODE_BINDING_REVOKED = "binding_revoked"
+CODE_AUTHZ_STALE = "authz_stale"
+CODE_OWNER_MISMATCH = "owner_mismatch"
+CODE_OWNER_INACTIVE = "owner_inactive"
+#: 绑定有效但**这项授权没给**（授权是天花板）。P1b 不产生它 —— 授权判定属 P2；
+#: 这里先登记，一是契约枚举一次到位，二是 :func:`from_ownership_error` 需要一个
+#: 「归属层拒绝但原因缺失」时的中性兜底码（不能拿某个具体原因冒充）。
+CODE_PERMISSION_DENIED = "permission_denied"
+
+#: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
+#: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
+OWNERSHIP_CODES: frozenset[str] = frozenset(
+    {
+        CODE_AGENT_NOT_BOUND,
+        CODE_BINDING_REVOKED,
+        CODE_AUTHZ_STALE,
+        CODE_OWNER_MISMATCH,
+        CODE_OWNER_INACTIVE,
+    }
+)
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -241,6 +271,9 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_AMBIGUOUS_BINDING,
         CODE_IDENTITY_BINDING_DANGLING,
         CODE_IDENTITY_LEDGER_UNAVAILABLE,
+        # #28 P1b · 归属运行时 gate（403 一档）
+        *OWNERSHIP_CODES,
+        CODE_PERMISSION_DENIED,
     }
 )
 
@@ -338,6 +371,13 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_AMBIGUOUS_BINDING: "this external identity is claimed by more than one uid",
     CODE_IDENTITY_BINDING_DANGLING: "a binding points at an unknown uid",
     CODE_IDENTITY_LEDGER_UNAVAILABLE: "identity ledger is unreadable",
+    # #28 P1b · 归属运行时 gate
+    CODE_AGENT_NOT_BOUND: "agent has no ownership binding; ask the owner to confirm one",
+    CODE_BINDING_REVOKED: "agent ownership was revoked; re-confirm the binding",
+    CODE_AUTHZ_STALE: "credential predates the current ownership revision; mint a new key",
+    CODE_OWNER_MISMATCH: "the binding owner and the credential owner disagree; mint a new key",
+    CODE_OWNER_INACTIVE: "the agent's owner is missing or not active",
+    CODE_PERMISSION_DENIED: "the agent is not granted this scope",
 }
 
 
@@ -409,6 +449,44 @@ def forbidden_role(
         details=dict(details or {"reason": reason, "failed_level": level}),
         audit_details={"reason": reason, "failed_level": level, "project_id": project_id},
     )
+
+
+def ownership_denied(
+    reason: str,
+    *,
+    level: str = "ownership",
+    details: dict[str, Any] | None = None,
+) -> ApiError:
+    """**归属层面**的拒绝 ⇒ 403（不是 404，也不是 401）。
+
+    为什么是 403：调用方已经通过认证 —— 拒的理由是「你归谁 / 归属还有效吗 /
+    你的凭据是不是当前那一版」，都属于**调用方自己的状态**，没有别人的信息可保护；
+    用 404 只会让他以为 URL 写错了，用 401 会让他以为是凭据错了去重试换票。
+
+    ``code`` 就是**稳定原因本身**（``agent_not_bound`` / ``binding_revoked`` /
+    ``authz_stale`` / ``owner_mismatch`` / ``owner_inactive``）—— 客户端按 code
+    分支即可，不需要读文案；``details.failed_level`` 说明卡在哪一级。
+    """
+    body: dict[str, Any] = {"reason": reason, "failed_level": level}
+    for key, value in (details or {}).items():
+        body.setdefault(key, value)
+    return ApiError(code=reason, http_status=403, details=body)
+
+
+def from_ownership_error(exc: BaseException) -> ApiError:
+    """``OwnershipError`` 及其子类 ⇒ 403 信封（**唯一**一处翻译）。
+
+    为什么要在**接口层入口**收口：归属层的异常是「领域拒绝」，不是 bug。以前任何
+    没被 handler 显式 ``except`` 的领域异常都会落进 ``app.handle`` 的兜底
+    ``except Exception`` → **500 internal_error**，客户端完全看不出该怎么办
+    （上一轮 ``DELETE /v1/projects/{id}`` 就是这么复现出 500 的）。这里给它们一个
+    统一出口：403 + 稳定 ``code``（``OwnershipError.code`` 就是这个码）。
+
+    ``code`` 为空（不该发生）⇒ ``permission_denied``：宁可给一个「没这项授权」的
+    稳定码，也不把领域拒绝说成服务端故障。
+    """
+    code = str(getattr(exc, "code", "") or "").strip()
+    return ownership_denied(code or CODE_PERMISSION_DENIED)
 
 
 def story_hidden(reason: str, *, level: str = "project_authorized") -> ApiError:
@@ -522,6 +600,9 @@ def from_subject_code(code: str, *, level: str, project_id: str = "") -> ApiErro
         return token_expired("authz_epoch")
     if code == CODE_FORBIDDEN_ROLE:
         return forbidden_role(code, level=level, project_id=project_id)
+    if code in OWNERSHIP_CODES:
+        # 归属层：403 + 稳定原因码（调用方按 code 决定下一步，见各码的定义处）
+        return ownership_denied(code, level=level)
     if code in _FORBIDDEN_CODES:
         return project_hidden(code, level=level, project_id=project_id)
     if code == CODE_PROJECT_NOT_FOUND:
@@ -534,11 +615,14 @@ def from_subject_code(code: str, *, level: str, project_id: str = "") -> ApiErro
 
 
 __all__ = [
+    "CODE_AGENT_NOT_BOUND",
     "CODE_AMBIGUOUS_BINDING",
     "CODE_ACCEPTANCE_CLOSED",
     "CODE_ACCEPTANCE_NOT_FOUND",
     "CODE_ACCOUNT_DISABLED",
     "CODE_ALREADY_CLAIMED",
+    "CODE_AUTHZ_STALE",
+    "CODE_BINDING_REVOKED",
     "CODE_DELIVERY_NOT_FOUND",
     "CODE_DELIVERY_SUPERSEDED",
     "CODE_DEPENDENCY_UNMET",
@@ -577,6 +661,9 @@ __all__ = [
     "CODE_NOT_INTEGRATOR",
     "CODE_NOT_TASK_RESPONSIBLE",
     "CODE_OFFSET_NOT_SUPPORTED",
+    "CODE_OWNER_INACTIVE",
+    "CODE_OWNER_MISMATCH",
+    "CODE_PERMISSION_DENIED",
     "CODE_OPERATION_NOT_FOUND",
     "CODE_PROJECT_NOT_FOUND",
     "CODE_REWORK_TARGET_REQUIRED",
@@ -592,9 +679,11 @@ __all__ = [
     "CODE_PROJECT_NOT_EMPTY",
     "CONTRACT_DRIFT_CODES",
     "ENVELOPE_CODES",
+    "OWNERSHIP_CODES",
     "ApiError",
     "account_disabled",
     "forbidden_role",
+    "from_ownership_error",
     "from_subject_code",
     "identity_lookup_error",
     "internal_error",
@@ -604,6 +693,7 @@ __all__ = [
     "not_implemented",
     "offset_not_supported",
     "operation_not_found",
+    "ownership_denied",
     "project_hidden",
     "story_hidden",
     "token_expired",

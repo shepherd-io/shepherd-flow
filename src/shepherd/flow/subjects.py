@@ -1,21 +1,24 @@
-"""主体核验 —— 凭据 → 主体，四级判定逐级分离（批 2）。
+"""主体核验 —— 凭据 → 主体，五级判定逐级分离（批 2 + #28 P1b）。
 
 依据（唯一权威）：
 
-- ``docs/design/api-and-state-integrity.md`` §4.3（四级判定）/ §4.4（撤权三粒度）
+- ``docs/design/api-and-state-integrity.md`` §4.3（逐级判定）/ §4.4（撤权三粒度）
+- ``docs/design/agent-ownership.md`` §6.2（核验链从四级变五级）
 - ``docs/contracts/api-v1.yaml``（错误码枚举）
 - ``docs/design/account-identity.md``（凭据 = ``agent_keys``：一机一把、只存哈希）
 
 为什么单独一个模块：命令服务（``flow/commands.py``）与接口层（批 3）必须用**同一套**
-判定，且拒绝时要能说出「卡在第几级」。把四级拆成四个独立 :class:`Check` 是唯一同时
+判定，且拒绝时要能说出「卡在第几级」。把各级拆成独立 :class:`Check` 是唯一同时
 满足这两点的形状 —— 一个布尔值答不了「为什么拒的」。
 
-四级（顺序固定，失败即停，错误码不可复用）：
+五级（顺序固定，失败即停，错误码不可复用）：
 
 1. ``authenticated`` —— uid 可解析 + 凭据已由通信层验签 + 签发纪元未过期
 2. ``account_active`` —— 账号存在且未停用
-3. ``project_authorized`` —— 项目成员且角色够（直接复用 :func:`shepherd.flow.authz.may`）
-4. ``task_responsible`` —— 是这条任务的派发对象，或持有该任务未过期的租约
+3. ``ownership`` —— **只对 ``kind=agent``**：有没有归属绑定 / 绑定还有效吗 /
+   owner 还活着吗 / 凭据版本是不是绑定的那一版（人类 / app 主体直接通过）
+4. ``project_authorized`` —— 项目成员且角色够（直接复用 :func:`shepherd.flow.authz.may`）
+5. ``task_responsible`` —— 是这条任务的派发对象，或持有该任务未过期的租约
 
 🔴 **「在线」不参与任何一级**（``ONLINE_IS_NOT_A_LEVEL``，写死在代码里）：
 本模块**不读**任何存活表、连接表、上报表。执行体随时可以下线，状态推进不该取决于
@@ -40,23 +43,31 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz
 from shepherd.flow import credentials as credential_store
 
-# ── 四级（顺序即判定顺序）──
+logger = logging.getLogger(__name__)
+
+# ── 五级（顺序即判定顺序）──
 
 LEVEL_AUTHENTICATED = "authenticated"
 LEVEL_ACCOUNT_ACTIVE = "account_active"
+#: #28 P1b 新增的**归属级**。只对 ``kind=agent`` 生效 —— 归属是「智能体 → 人类」的
+#: 关系，把人类 / app 卷进来只会给它们凭空多一个失败点（卡片硬边界：零回归）。
+LEVEL_OWNERSHIP = "ownership"
 LEVEL_PROJECT_AUTHORIZED = "project_authorized"
 LEVEL_TASK_RESPONSIBLE = "task_responsible"
 LEVELS: tuple[str, ...] = (
     LEVEL_AUTHENTICATED,
     LEVEL_ACCOUNT_ACTIVE,
+    LEVEL_OWNERSHIP,
     LEVEL_PROJECT_AUTHORIZED,
     LEVEL_TASK_RESPONSIBLE,
 )
@@ -83,6 +94,29 @@ CODE_FORBIDDEN_ROLE = authz.CODE_FORBIDDEN_ROLE
 CODE_UNKNOWN_ACTION = authz.CODE_UNKNOWN_ACTION
 CODE_AUTHZ_UNAVAILABLE = authz.CODE_AUTHZ_UNAVAILABLE
 
+# ── 第三级 · 归属（#28 P1b）· 码的真源在 ``shepherd.identity_ownership`` ──
+#: 没有归属绑定（从来没申请 / 撤销后还没重新确认）。
+CODE_AGENT_NOT_BOUND = ownership.CODE_AGENT_NOT_BOUND
+#: 绑定存在但不是 active（被撤销 / 被拒 / 待确认）。
+CODE_BINDING_REVOKED = ownership.CODE_BINDING_REVOKED
+#: 凭据签发时的版本 ≠ 绑定当前版本（撤销 / 换绑 / 改授权之后）。
+CODE_AUTHZ_STALE = ownership.CODE_AUTHZ_STALE
+#: 绑定的 owner 与凭据登记的 owner 不一致 —— **不静默改成绑定的 owner**。
+CODE_OWNER_MISMATCH = ownership.CODE_OWNER_MISMATCH
+#: 绑定的 owner 主体不存在 / 已停用 —— 归属链断了。
+CODE_OWNER_INACTIVE = ownership.CODE_OWNER_INACTIVE
+
+#: 归属级的全部**拒绝码**（供接口层**一处**映射成 403；顺序无关）。
+OWNERSHIP_CODES: frozenset[str] = frozenset(
+    {
+        CODE_AGENT_NOT_BOUND,
+        CODE_BINDING_REVOKED,
+        CODE_AUTHZ_STALE,
+        CODE_OWNER_MISMATCH,
+        CODE_OWNER_INACTIVE,
+    }
+)
+
 #: 账号状态的两种口径（大小写不敏感）。空串 = 老数据未填 ⇒ 视为 active。
 _DISABLED_STATUSES = frozenset({"disabled", "suspended", "revoked", "locked", "deleted"})
 _ACTIVE_STATUSES = frozenset({"active", "enabled", "ok", ""})
@@ -102,6 +136,12 @@ class Credential:
     ``owner_uid`` 是这把令牌**登记的责任主体**（``agent_keys.owner_uid``，030 起）。
     生产 ``flow.db`` 没有 ``accounts`` 表 ⇒ 这是归属的**唯一**可用载体；
     空串 = 未登记，需要归属的判定一律 fail closed（``owner_unknown``），不猜。
+
+    ``authz_revision`` 是**签发时**的 ``agent_ownership.revision``（040 起，与
+    ``owner_uid`` 同层读取）。``kind=agent`` 的每次请求都要拿它跟绑定当前版本比：
+    不相等 ⇒ ``authz_stale``（撤销 / 换绑 / 改授权之后，旧凭据的下一次请求即失效，
+    不必批量吊销 key）。存量凭据这一列如实为 ``0``（本列存在之前签发），
+    它同时是 **legacy 放行** 的判据之一（见 :func:`_check_ownership`）。
     """
 
     uid: str
@@ -110,6 +150,7 @@ class Credential:
     authz_epoch: int = 0
     verified: bool = True
     owner_uid: str = ""
+    authz_revision: int = 0
 
     @property
     def normalized_uid(self) -> str:
@@ -123,6 +164,7 @@ class Credential:
             "key_label": self.key_label,
             "device_label": self.device_label,
             "authz_epoch": int(self.authz_epoch or 0),
+            "authz_revision": int(self.authz_revision or 0),
         }
 
 
@@ -175,6 +217,11 @@ class Subject:
     ``owner_uid`` 是**责任主体**（验收独立性判据，设计 §8.2）；拿不到就是空串，
     调用方必须按 ``owner_unknown`` fail closed（:func:`authz.acceptance_independence`
     的严格路径即如此）。
+
+    ``authz_revision`` / ``legacy_unbound`` 是 #28 P1b 归属级的**放行上下文**：
+    前者是凭据签发时的绑定版本（P2 的 grant 判定直接拿它比），后者标记「这是一把
+    存量凭据，账本里还没有它的归属」——放行但留痕（warning + 标记），不是一条
+    可复用的长期豁免。
     """
 
     uid: str
@@ -188,11 +235,13 @@ class Subject:
     task_status: str = ""
     claim_id: str = ""
     claim_fence: int | None = None
+    authz_revision: int = 0
+    legacy_unbound: bool = False
     checks: tuple[Check, ...] = field(default_factory=tuple)
 
     @property
     def verified(self) -> bool:
-        """四级全部评估过且全部通过。**没有评估过的一级不算通过。**"""
+        """各级全部评估过且全部通过。**没有评估过的一级不算通过。**"""
         return bool(self.checks) and all(check.ok for check in self.checks)
 
     @property
@@ -230,6 +279,8 @@ class Subject:
             "task_status": self.task_status,
             "claim_id": self.claim_id,
             "claim_fence": self.claim_fence,
+            "authz_revision": int(self.authz_revision or 0),
+            "legacy_unbound": bool(self.legacy_unbound),
             "verified": self.verified,
             "code": self.code,
             "failed_level": self.failed_level,
@@ -450,6 +501,181 @@ def _check_account_active(credential: Credential | None, account: Account | None
     return Check(LEVEL_ACCOUNT_ACTIVE, True, "", f"kind={account.kind or '-'}")
 
 
+#: legacy 放行的日志限流间隔（按 uid，各自计时）：存量凭据「放行但留痕」，
+#: 一个高频 agent 不该把日志刷爆。
+LEGACY_WARN_INTERVAL_MS = 3_600_000
+_legacy_warned_at: dict[str, int] = {}
+
+
+def _warn_legacy_unbound(uid: str, now_ms: int) -> None:
+    """``legacy_unbound`` 的 warning（每个 uid 每小时最多一条）。
+
+    为什么只是 warning 不是拒绝：这批凭据是在「归属」概念落地**之前**签发的，
+    升级当天全部失效会把整个智能体集群按在地上（卡片验收：legacy 旧 key 不因本次
+    升级失效）。但放行必须**留痕**，否则这批「无主」凭据会安静地跑到天荒地老。
+    """
+    last = _legacy_warned_at.get(uid)
+    if last is not None and now_ms - last < LEGACY_WARN_INTERVAL_MS:
+        return
+    if len(_legacy_warned_at) > 4096:  # 长期运行不留无界字典
+        _legacy_warned_at.clear()
+    _legacy_warned_at[uid] = now_ms
+    logger.warning(
+        "ownership: 放行 legacy 未绑定凭据 uid=%s（authz_revision=0 且 owner_uid 非空）；"
+        "请 `shepherd ownership request/confirm` 后重新铸造凭据",
+        uid,
+    )
+
+
+def _check_ownership(
+    credential: Credential | None,
+    account: Account | None,
+    *,
+    conn: sqlite3.Connection | None,
+    now_ms: int,
+) -> tuple[Check, int, bool]:
+    """第三级 · 归属（#28 P1b）—— 只对 ``kind=agent`` 生效。
+
+    返回 ``(判定, 凭据版本, legacy_unbound)``：后两项是放行后要带进上下文的
+    **归属事实**（P2 的 grant 判定直接用，不再回查账本）。
+
+    顺序与各自的稳定码（每一步都是**独立**的拒绝理由，不合并成一个「无权」）：
+
+    1. **只认智能体**：人类 / app 主体直接通过 —— 归属是 agent→human 的关系，
+       把它们卷进来只会凭空多一个失败点（卡片硬边界：零回归）。
+    2. **没有可用的绑定**：``authz_revision == 0`` 且凭据 ``owner_uid`` 非空 ⇒ **legacy
+       放行**（标记 + 限流 warning）；否则 ``agent_not_bound``。
+       「账本不存在 / 读不到」「账本在、但没有 ``agent_ownership`` 表」都算这一档 ——
+       与领域层 :func:`shepherd.identity_ownership.binding_of` 的契约一致：
+       ``None`` 的语义是「没有可用的归属事实」，调用方一律 fail closed，
+       **不得**当成放行。这里刻意不发明第二个口径（不把缺账本说成 503）：本级的
+       五个码全是 403，客户端按 code 决定下一步即可。
+    3. **绑定不是 active** ⇒ ``binding_revoked``（「还没申请」与「被收回过」分开报，
+       处理动作不同：一个去申请，一个先谈再重新确认）。
+    4. **版本不相等** ⇒ ``authz_stale``（存量 0 版本与真实绑定版本必然不等；reconcile
+       路径是重新铸造，不是回填）。
+    5. **绑定 owner 与凭据 owner 不一致** ⇒ ``owner_mismatch``
+       （🔴 不静默改成绑定的 owner：那就是「凭据属性的 owner 漂移」这个老毛病）。
+    6. **owner 主体不存在 / 已停用** ⇒ ``owner_inactive``（归属链断了）。
+    """
+    revision = int(credential.authz_revision or 0) if credential is not None else 0
+    uid = credential.normalized_uid if credential is not None else ""
+    kind = str(account.kind or "").strip().lower() if account is not None else ""
+    if kind != "agent":
+        return (
+            Check(
+                LEVEL_OWNERSHIP,
+                True,
+                "",
+                f"kind={kind or '-'}（非智能体不参与归属判定）",
+            ),
+            revision,
+            False,
+        )
+
+    binding = ownership.binding_of(uid)
+    if binding is None:
+        owner = str(credential.owner_uid or "").strip() if credential is not None else ""
+        if revision == 0 and owner:
+            _warn_legacy_unbound(uid, now_ms)
+            return (
+                Check(
+                    LEVEL_OWNERSHIP,
+                    True,
+                    "",
+                    f"legacy 放行（无绑定，owner={owner}，revision=0）",
+                ),
+                revision,
+                True,
+            )
+        return (
+            Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_AGENT_NOT_BOUND,
+                f"没有 active 归属绑定（revision={revision} owner={owner or '-'}；"
+                "先 shepherd ownership request/confirm 再铸凭据）",
+            ),
+            revision,
+            False,
+        )
+
+    if str(binding.status or "") != "active":
+        return (
+            Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_BINDING_REVOKED,
+                f"绑定状态 {binding.status}（owner={binding.owner_uid or '-'}），"
+                "需重新申请确认",
+            ),
+            revision,
+            False,
+        )
+
+    binding_revision = int(binding.revision or 0)
+    if binding_revision != revision:
+        return (
+            Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_AUTHZ_STALE,
+                f"凭据版本 {revision} ≠ 绑定版本 {binding_revision}"
+                + ("（存量凭据，重新铸造后再用）" if revision == 0 else "（重新铸造后再用）"),
+            ),
+            revision,
+            False,
+        )
+
+    registered_owner = str(credential.owner_uid or "").strip() if credential is not None else ""
+    if str(binding.owner_uid or "").strip() != registered_owner:
+        return (
+            Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_OWNER_MISMATCH,
+                f"绑定 owner={binding.owner_uid or '-'} 与凭据 owner="
+                f"{registered_owner or '-'} 不一致（不静默改写，重新铸造）",
+            ),
+            revision,
+            False,
+        )
+
+    owner_account = resolve_account(binding.owner_uid, conn=conn)
+    if owner_account is None:
+        return (
+            Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_OWNER_INACTIVE,
+                f"owner={binding.owner_uid or '-'} 不在账上（fail closed）",
+            ),
+            revision,
+            False,
+        )
+    if not owner_account.active:
+        return (
+            Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_OWNER_INACTIVE,
+                f"owner={binding.owner_uid} status={owner_account.status}",
+            ),
+            revision,
+            False,
+        )
+    return (
+        Check(
+            LEVEL_OWNERSHIP,
+            True,
+            "",
+            f"owner={binding.owner_uid} revision={binding_revision}",
+        ),
+        revision,
+        False,
+    )
+
+
 def _check_project(uid: str, project_id: str, action: str, conn: sqlite3.Connection | None) -> Check:
     decision = authz.may(uid, project_id, action, conn=conn)
     if decision.allowed:
@@ -585,7 +811,7 @@ def verified_subject(
     account: Account | None = None,
     owner_resolver: Callable[[str], str] | None = None,
 ) -> Subject:
-    """凭据 → 主体。四级逐级判定，**失败即停**，返回已评估的那几级。
+    """凭据 → 主体。五级逐级判定，**失败即停**，返回已评估的那几级。
 
     Args:
         credential: 通信层验签后的凭据（``None`` ⇒ 必然第一级就拒）
@@ -630,7 +856,7 @@ def _evaluate(
     account: Account | None,
     owner_resolver: Callable[[str], str] | None,
 ) -> Subject:
-    """四级判定的实现体（连接由 :func:`verified_subject` 负责开合）。"""
+    """五级判定的实现体（连接由 :func:`verified_subject` 负责开合）。"""
     uid = credential.normalized_uid if credential is not None else ""
     checks: list[Check] = []
 
@@ -668,6 +894,21 @@ def _evaluate(
         "project_id": project_id,
         "task_id": task_id,
     }
+
+    # 第三级 · 归属（#28 P1b）：先证明「你是谁、还活着」，再证明「你归谁」，
+    # 最后才谈「你在项目里够不够格 / 这条任务是不是你的」。
+    # 只对 kind=agent 生效；人类 / app 在这一级直接通过（零回归）。
+    ownership_check, authz_revision, legacy_unbound = _check_ownership(
+        credential,
+        acct,
+        conn=conn,
+        now_ms=int(now_ms if now_ms is not None else guard.now_ms()),
+    )
+    subject_kwargs["authz_revision"] = authz_revision
+    subject_kwargs["legacy_unbound"] = legacy_unbound
+    checks.append(ownership_check)
+    if not ownership_check.ok:
+        return Subject(**subject_kwargs, checks=tuple(checks))
 
     if project_id and action:
         project_check = _check_project(uid, project_id, action, conn)
@@ -707,22 +948,30 @@ def _role_of(uid: str, project_id: str, conn: sqlite3.Connection | None) -> str:
 
 __all__ = [
     "CODE_ACCOUNT_DISABLED",
+    "CODE_AGENT_NOT_BOUND",
+    "CODE_AUTHZ_STALE",
     "CODE_AUTHZ_UNAVAILABLE",
+    "CODE_BINDING_REVOKED",
     "CODE_FORBIDDEN_PROJECT",
     "CODE_FORBIDDEN_ROLE",
     "CODE_INVALID_ARGUMENT",
     "CODE_NOT_TASK_ASSIGNEE",
     "CODE_NOT_TASK_RESPONSIBLE",
+    "CODE_OWNER_INACTIVE",
+    "CODE_OWNER_MISMATCH",
     "CODE_TASK_NOT_FOUND",
     "CODE_TOKEN_EXPIRED",
     "CODE_UNAUTHORIZED",
     "CODE_UNKNOWN_ACTION",
+    "LEGACY_WARN_INTERVAL_MS",
     "LEVELS",
     "LEVEL_ACCOUNT_ACTIVE",
     "LEVEL_AUTHENTICATED",
+    "LEVEL_OWNERSHIP",
     "LEVEL_PROJECT_AUTHORIZED",
     "LEVEL_TASK_RESPONSIBLE",
     "ONLINE_IS_NOT_A_LEVEL",
+    "OWNERSHIP_CODES",
     "active_claim",
     "Account",
     "AuthzSubject",

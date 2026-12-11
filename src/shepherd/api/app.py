@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlsplit
 
+from shepherd import identity_ownership as ownership
 from shepherd.api import audit as audit_sink
 from shepherd.api import auth, db as db_access, errors, reads, status_semantics
 from shepherd.flow import _sqlite_guard as guard
@@ -343,6 +344,11 @@ class ApiApp:
             response = self._dispatch(method.upper(), target, headers, body, request_id)
         except errors.ApiError as exc:
             response = _error_response(exc, request_id)
+        except ownership.OwnershipError as exc:
+            # #28 P1b：归属层的拒绝是**领域结论**（没绑定 / 绑定被撤 / 凭据过期 /
+            # owner 不一致 / owner 停用），不是服务端故障。在**入口**统一翻译成
+            # 403 + 稳定 code —— 任何 handler 里漏接的 `except` 都不会再落成 500。
+            response = _error_response(errors.from_ownership_error(exc), request_id)
         except Exception as exc:  # noqa: BLE001 - 500 也要有信封与 request_id
             response = _error_response(errors.internal_error(type(exc).__name__), request_id)
         # 信封逐字同构：成功与失败都带同一个 request id（排障靠它对日志）
@@ -2152,8 +2158,12 @@ def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
     """认证结果 ⇒ 命令服务要的凭据对象（已验签，**不重算哈希**）。
 
     ``owner_uid`` 必须原样带过去：它是验收独立性的判据来源（``agent_keys.owner_uid``，
-    由 ``api/auth.py::_row_to_facts`` 读出）—— 丢了它，授权链就只剩 uid，
+    由 ``flow/credentials.read_credential()`` 读出）—— 丢了它，授权链就只剩 uid，
     建验收会以 ``owner_unknown`` 全拒。
+
+    ``authz_revision`` 同理必须原样带过去（#28 P1b）：命令服务的 ``_verify()`` 会
+    用**同一个** :func:`shepherd.flow.subjects.verified_subject` 再判一次归属级，
+    拿 0 去比绑定版本会把每一把正常凭据都判成 ``authz_stale``。
     """
     return flow_subjects.Credential(
         uid=who.uid,
@@ -2162,6 +2172,7 @@ def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
         authz_epoch=who.authz_epoch,
         verified=True,
         owner_uid=who.owner_uid,
+        authz_revision=who.authz_revision,
     )
 
 
@@ -2198,6 +2209,16 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
                 code, level=level, project_id=project_id, details=details
             )
         return errors.project_hidden(code, level=level, project_id=project_id)
+    if code in flow_subjects.OWNERSHIP_CODES:
+        # #28 P1b：命令层的归属级拒绝（``_verify()`` → ``_from_subject()``）在 API 层
+        # 统一成 403 + 稳定 code。**不在这里登记**就会落进最后的
+        # ``unmapped_command_code`` 分支变成 500（上一轮
+        # ``DELETE /v1/projects/{id}`` 在未绑定 agent 下的复现路径）。
+        return errors.ownership_denied(
+            code,
+            level=str(data.get("failed_level") or "ownership"),
+            details=details,
+        )
     if code in (
         flow_subjects.CODE_UNAUTHORIZED,
         flow_subjects.CODE_TOKEN_EXPIRED,

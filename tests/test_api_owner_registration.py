@@ -233,7 +233,12 @@ def test_different_owner_is_accepted(world: World) -> None:
     assert created.payload["assignee_uid"] == UID_C
 
 
-# ── ② 无归属 ⇒ 403 owner_unknown（fail closed，不降级）────────────────────
+# ── ② 无归属 ⇒ 403（fail closed，不降级）────────────────────────────────
+#
+# #28 P1b 起这一档**被归属级提前拦下**：老令牌（``owner_uid`` 空 + ``authz_revision=0``
+# + 账本里没有绑定）不再走到验收独立性判定，而是在第三级就给 ``agent_not_bound``。
+# 两个码都是 403、都 fail closed、都不落数据 —— 断言跟着收紧，但**判据不变**：
+# 「拿不到归属事实 ⇒ 拒绝」，绝不退化成 uid 级比较。
 
 
 def test_token_without_owner_fails_closed_and_leaks_nobody(world: World) -> None:
@@ -245,29 +250,33 @@ def test_token_without_owner_fails_closed_and_leaks_nobody(world: World) -> None
     denied = _accept(world.app, token_b, delivery["delivery_id"], UID_B)
 
     assert denied.status == 403, denied.payload
-    assert denied.payload["code"] == "owner_unknown"
-    # 消息说明「令牌未登记归属」，并给出补登记的办法
-    message = str(denied.payload.get("message") or "")
-    assert "owner" in message and "owner_uid" in message, message
+    assert denied.payload["code"] == "agent_not_bound"
+    assert denied.payload["details"]["failed_level"] == "ownership"
     # 🔴 不泄露他人信息：交付人 uid 不出现在信封里（details / message 都不许）
     envelope = json.dumps(denied.payload, ensure_ascii=False)
     assert UID_A not in envelope, envelope
-    assert denied.payload.get("details", {}) == {}, denied.payload
     # fail closed：一行验收都没落
     assert _count(world, "SELECT COUNT(*) FROM acceptance_tasks") == 0
 
 
 def test_missing_owner_never_degrades_to_uid_comparison(world: World) -> None:
-    """两个不同 uid、都缺归属 ⇒ 不能因为「uid 不同」就放行（严禁 uid 级降级）。"""
+    """两个不同 uid、都缺归属 ⇒ **两边都动不了**（严禁 uid 级降级）。
+
+    #28 P1b 之后「缺归属」比验收独立性判得更早：不是「两个没主的人互相验收被拒」，
+    而是「没主的人连领任务都过不去」。判据没变（拿不到归属 ⇒ 拒），只是拦得更前。
+    """
     token_a = _mint(world, UID_A, "", role="developer")
     token_b = _mint(world, UID_B, "", role="maintainer")
 
-    delivery = _deliver(world.app, token_a)
-    denied = _accept(world.app, token_b, delivery["delivery_id"], UID_B)
+    for token in (token_a, token_b):
+        claimed = _call(
+            world.app, "POST", f"/v1/tasks/{TASK}/claims", token, {"lease_seconds": 60}
+        )
+        assert claimed.status == 403, claimed.payload
+        assert claimed.payload["code"] == "agent_not_bound"
+        assert claimed.payload["code"] != "self_acceptance_denied"
 
-    assert denied.status == 403, denied.payload
-    assert denied.payload["code"] == "owner_unknown"
-    assert denied.payload["code"] != "self_acceptance_denied"
+    assert _count(world, "SELECT COUNT(*) FROM task_claims") == 0
     assert _count(world, "SELECT COUNT(*) FROM acceptance_tasks") == 0
 
 
