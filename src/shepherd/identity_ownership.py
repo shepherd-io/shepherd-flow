@@ -359,6 +359,59 @@ def binding_of(agent_uid: str, *, path: str | None = None) -> Ownership | None:
         guard.close_quietly(conn)
 
 
+def agents_of(
+    owner_uid: str,
+    *,
+    include_revoked: bool = False,
+    path: str | None = None,
+) -> list[Ownership]:
+    """按 owner 列绑定（自己开只读账本）；账本 / 表不存在 ⇒ ``[]``。
+
+    只读版本的 :meth:`OwnershipStore.list_agents_of` —— 运维 CLI 的 ``list``
+    需要「查一下不建库」，而构造 Store 会 ``CREATE TABLE``。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    owner = _uid(owner_uid, "owner_uid")
+    conn = open_identity_db(path)
+    if conn is None:
+        return []
+    try:
+        if not guard.has_table(conn, "agent_ownership"):
+            return []
+        sql = "SELECT * FROM agent_ownership WHERE owner_uid = ?"
+        if not include_revoked:
+            sql += " AND status = 'active'"
+        sql += " ORDER BY created_at, agent_uid"
+        return [_ownership_from_row(row) for row in conn.execute(sql, (owner,))]
+    finally:
+        guard.close_quietly(conn)
+
+
+def grants_of(agent_uid: str, *, path: str | None = None) -> list[Grant]:
+    """按 agent 列授权集合（自己开只读账本）；账本 / 表不存在 ⇒ ``[]``。
+
+    与 :func:`agents_of` 同一理由：``show`` 是查询，不该有「顺手建了个库」的副作用。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    agent = _uid(agent_uid, "agent_uid")
+    conn = open_identity_db(path)
+    if conn is None:
+        return []
+    try:
+        if not guard.has_table(conn, "agent_permission_grants"):
+            return []
+        rows = conn.execute(
+            "SELECT * FROM agent_permission_grants WHERE agent_uid = ?"
+            " ORDER BY acting_as, scope",
+            (agent,),
+        )
+        return [_grant_from_row(row) for row in rows]
+    finally:
+        guard.close_quietly(conn)
+
+
 def subject_facts(uid: str, *, conn: sqlite3.Connection | None = None) -> tuple[str, str]:
     """某主体的 ``(kind, status)`` —— 先查给定连接，再查身份账本；查不到 ⇒ ``("", "")``。
 
@@ -1249,7 +1302,9 @@ __all__ = [
     "OwnershipRequest",
     "OwnershipRequired",
     "OwnershipStore",
+    "agents_of",
     "binding_of",
+    "grants_of",
     "hash_token",
     "is_agent",
     "load_binding",

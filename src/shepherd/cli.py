@@ -12,7 +12,7 @@ Usage:
 
 from __future__ import annotations
 
-import argparse, asyncio, getpass, json, os, sys
+import argparse, asyncio, getpass, json, os, sys, uuid
 from pathlib import Path
 from typing import Any
 
@@ -424,6 +424,70 @@ def _parse_args():
     inv_parser.add_argument(
         "--compact", action="store_true",
         help="打印代码地图 compact 摘要（模块名 → 一行职责，不写文件）",
+    )
+
+    # ownership subcommand — 归属绑定的运维入口（P1c；P2 门户之前的**过渡**入口）
+    # 口径只在 identity_ownership（状态机 / 错误码 / 授权清单）：这里只解析参数、
+    # 调领域层、把结果上屏 —— 不写 SQL、不自己判「能不能确认 / 能不能撤销」。
+    own_parser = subparsers.add_parser(
+        "ownership",
+        help="Agent ownership binding — request / confirm / revoke / show / list / reconcile",
+    )
+    own_sub = own_parser.add_subparsers(dest="ownership_action")
+
+    own_request = own_sub.add_parser(
+        "request", help="发起归属请求（返回一次性 claim token）· Ask to be owned"
+    )
+    own_request.add_argument("--agent", required=True, help="智能体 uid · Agent uid")
+    own_request.add_argument("--owner", required=True, help="目标 owner（人类 uid）· Target owner uid")
+    own_request.add_argument(
+        "--ttl", type=int, default=900, help="请求有效期秒数（默认 900）· TTL seconds"
+    )
+    own_request.add_argument(
+        "--idempotency-key", dest="idempotency_key", default=None,
+        help="幂等键：同键重放返回同一 request_id（默认按本次调用生成）",
+    )
+
+    own_confirm = own_sub.add_parser(
+        "confirm", help="目标 owner 本人确认绑定 · The target owner confirms"
+    )
+    own_confirm.add_argument("--request", dest="request_id", required=True, help="请求 id · Request id")
+    own_confirm.add_argument(
+        "--actor", required=True, help="操作人 uid（必须是请求里的目标 owner）· Actor uid"
+    )
+    own_confirm.add_argument(
+        "--grant", dest="grants", action="append", default=None,
+        help="确认时一并授予的作用域（可重复）· Extra scopes to grant",
+    )
+
+    own_revoke = own_sub.add_parser("revoke", help="撤销绑定（owner 本人或管理员）· Revoke")
+    own_revoke.add_argument("--agent", required=True, help="智能体 uid · Agent uid")
+    own_revoke.add_argument("--actor", required=True, help="操作人 uid · Actor uid")
+    own_revoke.add_argument(
+        "--admin", action="store_true", help="以管理员身份撤销（actor_kind='admin'）"
+    )
+    own_revoke.add_argument("--reason", default="", help="撤销原因（写进审计）· Reason")
+
+    own_show = own_sub.add_parser("show", help="查看某 agent 的归属与授权（只读）· Show one")
+    own_show.add_argument("--agent", required=True, help="智能体 uid · Agent uid")
+
+    own_list = own_sub.add_parser("list", help="列出某个 owner 名下的 agent（只读）· List")
+    own_list.add_argument("--owner", required=True, help="人类 uid · Owner uid")
+    own_list.add_argument(
+        "--include-revoked", dest="include_revoked", action="store_true",
+        help="连已撤销的绑定一起列 · Include revoked",
+    )
+
+    own_reconcile = own_sub.add_parser(
+        "reconcile", help="只读盘点：存量凭据缺 revision / owner 的智能体 · Read-only reconcile"
+    )
+    own_reconcile.add_argument(
+        "--dry-run", dest="dry_run", action="store_true",
+        help="只报告不改库（**默认行为**；保留该 flag 仅为兼容既有脚本）",
+    )
+    own_reconcile.add_argument(
+        "--db", default=None,
+        help="flow.db 路径（默认 SHEPHERD_FLOW_DB_PATH / $SHEPHERD_HOME/data/flow.db）",
     )
 
     # soul subcommand — 框架内置 SOUL 的**只读**查看入口
@@ -1319,6 +1383,288 @@ def _handle_gate(args) -> int:
     return 0
 
 
+def _ownership_request(args) -> int:
+    """``ownership request`` —— 发起绑定请求。"""
+    from . import identity_ownership as own
+
+    key = (args.idempotency_key or "").strip() or f"cli-{uuid.uuid4().hex[:12]}"
+    with own.OwnershipStore() as store:
+        request_id, token = store.request_binding(
+            args.agent, args.owner, idempotency_key=key, ttl_seconds=args.ttl
+        )
+        request = store.get_request(request_id)
+    print(f"归属请求已创建 · request created: {request_id}")
+    print(f"  agent            {args.agent}")
+    print(f"  owner            {args.owner}")
+    print(f"  expires_at       {(request.expires_at if request else '') or '—'}")
+    print(f"  idempotency_key  {key}")
+    if token:
+        print(f"  claim_token      {token}")
+        print("  ⇒ token 只在这里出现一次（库里只有 sha256）：现在交给目标 owner，之后取不回来")
+    else:
+        print("  claim_token      （幂等重放：token 不再回显，用原 request_id 继续 confirm）")
+    print()
+    print(f"  下一步 · next: shepherd ownership confirm --request {request_id} --actor {args.owner}")
+    return 0
+
+
+def _print_grants(grants: list, indent: str = "  ") -> None:
+    """授权集合上屏（与 ``confirm`` / ``show`` 共用一种形态）。"""
+    for grant in grants:
+        print(f"{indent}  - {_pad(grant.scope, 24)}acting_as={grant.acting_as}")
+
+
+def _ownership_confirm(args) -> int:
+    """``ownership confirm`` —— 目标 owner 本人确认绑定（领域层判人，本层不判）。"""
+    from . import identity_ownership as own
+
+    with own.OwnershipStore() as store:
+        binding = store.confirm(args.request_id, args.actor, initial_grants=args.grants)
+        grants = store.list_grants(binding.agent_uid)
+    print("绑定已确认 · binding confirmed")
+    print(f"  agent     {binding.agent_uid}")
+    print(f"  owner     {binding.owner_uid}")
+    print(f"  status    {binding.status}")
+    print(f"  revision  {binding.revision}")
+    print(f"  授权        {len(grants)} 项 · grants")
+    _print_grants(grants)
+    print()
+    print(
+        "  下一步 · next: 按绑定的 owner / revision 重新铸凭据"
+        "（revision=0 的存量 key 下次请求即 authz_stale）"
+    )
+    return 0
+
+
+def _ownership_revoke(args) -> int:
+    """``ownership revoke`` —— owner 本人或管理员撤销绑定。"""
+    from . import identity_ownership as own
+
+    kind = "admin" if args.admin else "human"
+    with own.OwnershipStore() as store:
+        before = store.get_binding(args.agent)
+        binding = store.revoke(args.agent, args.actor, kind, reason=args.reason)
+    already = before is not None and before.status == "revoked"
+    if already:
+        print("绑定已是撤销状态（幂等：未写第二遍事件、未再加 revision）")
+    else:
+        print("绑定已撤销 · binding revoked")
+    print(f"  agent      {binding.agent_uid}")
+    print(f"  owner      {binding.owner_uid}")
+    print(f"  status     {binding.status}")
+    print(f"  revision   {binding.revision}")
+    print(f"  revoked_at {binding.revoked_at or '—'}")
+    print(f"  actor_kind {kind}")
+    print()
+    print("  ⇒ 授权行保留但绑定已失效（生效 = 绑定有效 ∧ 有授权 ∧ 项目 ACL 允许）")
+    print(f"  ⇒ 旧 revision 的凭据下一次请求即 authz_stale；重新绑定："
+          f"shepherd ownership request --agent {binding.agent_uid} --owner <owner_uid>")
+    return 0
+
+
+def _ownership_show(args) -> int:
+    """``ownership show`` —— 只读：不建库、不写行（账本不存在 ⇒ ``agent_not_bound``）。"""
+    from . import identity_ownership as own
+
+    binding = own.binding_of(args.agent)
+    if binding is None:
+        print(
+            f"Error: [{own.CODE_AGENT_NOT_BOUND}] 智能体 {args.agent} 没有归属绑定"
+            "（账本不存在也算没有：不建库、不猜）",
+            file=sys.stderr,
+        )
+        return 1
+    grants = own.grants_of(args.agent)
+    print("归属 · ownership")
+    print(f"  agent         {binding.agent_uid}")
+    print(f"  owner         {binding.owner_uid}")
+    print(f"  status        {binding.status}")
+    print(f"  revision      {binding.revision}")
+    print(f"  created_at    {binding.created_at or '—'}")
+    print(f"  confirmed_at  {binding.confirmed_at or '—'}")
+    print(f"  revoked_at    {binding.revoked_at or '—'}")
+    print(f"  授权            {len(grants)} 项 · grants")
+    _print_grants(grants)
+    if not binding.active:
+        print()
+        print("  ⚠️ 绑定不是 active：需重新 request + confirm（revision 继续递增，不原地换绑）")
+    elif not grants:
+        print()
+        print("  ⚠️ 没有任何授权：生效 = 绑定有效 ∧ 有授权 ∧ 项目 ACL 允许")
+    return 0
+
+
+def _ownership_list(args) -> int:
+    """``ownership list`` —— 只读：列出某个 owner 名下的智能体。"""
+    from . import identity_ownership as own
+
+    items = own.agents_of(args.owner, include_revoked=args.include_revoked)
+    scope = "绑定（含已撤销）" if args.include_revoked else "active 绑定"
+    if not items:
+        print(f"（{args.owner} 名下没有{scope} · no bindings）")
+        return 0
+    print(f"{args.owner} 名下的智能体 · agents owned（{len(items)}）")
+    print(
+        "  " + _pad("agent", 28) + _pad("status", 10) + _pad("rev", 6)
+        + _pad("created_at", 22) + "confirmed_at"
+    )
+    for item in items:
+        print(
+            "  " + _pad(item.agent_uid, 28) + _pad(item.status, 10)
+            + _pad(item.revision, 6) + _pad(item.created_at or "—", 22)
+            + (item.confirmed_at or "—")
+        )
+    return 0
+
+
+def _reconcile_findings(db: str | None) -> list[dict[str, Any]] | None:
+    """只读盘点 ``agent_keys``：**不改库**，返回待处理的 uid 与建议（``None`` = 库不可读）。"""
+    from . import identity_ownership as own
+    from .flow import _sqlite_guard as guard
+
+    conn = guard.connect_existing(db)
+    if conn is None:
+        return None
+    try:
+        if not guard.has_table(conn, "agent_keys"):
+            return []
+        columns = guard.table_columns(conn, "agent_keys")
+        # 老库可能还没补这两列 —— 缺列即「这一维全是空值」，不是查询失败。
+        rev = "authz_revision" if "authz_revision" in columns else "0"
+        owner_col = "owner_uid" if "owner_uid" in columns else "''"
+        rows = conn.execute(
+            "SELECT uid, COUNT(*) AS key_count,"
+            f" SUM(CASE WHEN {rev} = 0 THEN 1 ELSE 0 END) AS zero_rev,"
+            f" SUM(CASE WHEN COALESCE({owner_col}, '') = '' THEN 1 ELSE 0 END) AS missing_owner,"
+            f" GROUP_CONCAT(DISTINCT NULLIF({owner_col}, '')) AS owners,"
+            f" MAX({rev}) AS max_rev"
+            " FROM agent_keys WHERE status = 'active' GROUP BY uid ORDER BY uid"
+        ).fetchall()
+    finally:
+        guard.close_quietly(conn)
+
+    findings: list[dict[str, Any]] = []
+    for row in rows:
+        if not int(row["zero_rev"] or 0) and not int(row["missing_owner"] or 0):
+            continue
+        uid = str(row["uid"] or "")
+        kind, _status = own.subject_facts(uid)
+        if kind and kind != "agent":
+            continue  # 明确不是智能体（人类 / app 主体）——不在本盘点范围
+        binding = own.binding_of(uid)
+        findings.append(
+            {
+                "uid": uid,
+                "key_count": int(row["key_count"] or 0),
+                "zero_rev": int(row["zero_rev"] or 0),
+                "missing_owner": int(row["missing_owner"] or 0),
+                "owners": str(row["owners"] or ""),
+                "kind_unknown": not kind,
+                "binding": binding,
+            }
+        )
+    return findings
+
+
+def _ownership_reconcile(args) -> int:
+    """``ownership reconcile`` —— **只读**盘点（不写库、不铸 key）。
+
+    判据（设计 §八「存量数据的 reconcile」）：active 智能体 key 里 ``authz_revision=0``
+    （本列存在之前铸的）或 ``owner_uid=''``（未登记责任主体）。这两类一旦主体有了
+    active 绑定就必然 ``authz_stale`` ⇒ 只报告「先建绑定 + 再重铸」，绝不自动动手。
+    """
+    from .flow import _sqlite_guard as guard
+
+    db = (getattr(args, "db", None) or "").strip() or None
+    findings = _reconcile_findings(db)
+    if findings is None:
+        print(
+            f"Error: flow 数据库不存在或打不开（本命令不建库）：{db or guard.flow_db_path() or '?'}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print("归属盘点 · ownership reconcile（只读 · read-only：不改库、不铸 key、不自动 reconcile）")
+    print(f"  库 · db  {db or guard.flow_db_path() or '(未解析出路径)'}")
+    if not findings:
+        print("  ⇒ 没有需要盘点的凭据：每个 active 智能体 key 都带 revision 与 owner")
+        return 0
+
+    print(f"  ⇒ 待处理 {len(findings)} 个 uid（按 uid 聚合）")
+    print()
+    for item in findings:
+        binding = item["binding"]
+        if binding is None:
+            state = "无绑定"
+        else:
+            state = f"{binding.status} revision={binding.revision} owner={binding.owner_uid}"
+        print(
+            "  " + _pad(f"agent {item['uid']}", 36)
+            + _pad(f"keys={item['key_count']}", 9)
+            + _pad(f"rev0={item['zero_rev']}", 9)
+            + _pad(f"no_owner={item['missing_owner']}", 12)
+            + f"binding={state}"
+        )
+        if item["kind_unknown"]:
+            print("      · 身份账本查不到这个 uid（kind 未知）：先确认它确实是智能体")
+        if binding is not None and binding.status == "active":
+            print(
+                f"      ⇒ 绑定已存在（revision={binding.revision}）：只需重铸凭据"
+                "（revision=0 的旧 key 下次请求即 authz_stale）"
+            )
+            print("      ⇒ 重铸走 flow.credentials.mint_key()（当前无 CLI 入口；P2 门户会给端点）")
+        else:
+            owner_hint = item["owners"] or "<目标 owner uid>"
+            if binding is not None:
+                print(f"      · 绑定已撤销（revision={binding.revision}）：不能原地复活，须重新申请")
+            print(
+                f"      ⇒ shepherd ownership request --agent {item['uid']} --owner {owner_hint}"
+            )
+            print(
+                f"      ⇒ shepherd ownership confirm --request <request_id> --actor {owner_hint}"
+            )
+            print("      ⇒ 再重铸凭据（旧 key 下次请求即 authz_stale）")
+        print()
+    return 0
+
+
+def _handle_ownership(args) -> int:
+    """ownership 子命令 —— 归属绑定的运维入口（**P2 门户之前的过渡入口**）。
+
+    退出码 · Exit codes:
+      0 成功（含幂等重放 / 幂等撤销）/ 1 只读查询没命中（``show`` 无绑定、库表不可读）
+      / 2 参数非法或**领域拒绝**（``not_target_owner`` / ``agent_not_bound`` /
+      ``ownership_exists`` / ``unknown_scope`` …，``code`` 一律打到 stderr）
+
+    纪律：写操作只有 request / confirm / revoke，且都经
+    :class:`~shepherd.identity_ownership.OwnershipStore` —— 本层不写一行 SQL、
+    不自己判状态机；``show`` / ``list`` / ``reconcile`` **只读**，账本不存在时
+    **不建库**（「查一下」不该留下一个半成品账本）。
+    """
+    from . import identity_ownership as own
+
+    action = getattr(args, "ownership_action", None)
+    handlers = {
+        "request": _ownership_request,
+        "confirm": _ownership_confirm,
+        "revoke": _ownership_revoke,
+        "show": _ownership_show,
+        "list": _ownership_list,
+        "reconcile": _ownership_reconcile,
+    }
+    if action not in handlers:
+        print(
+            "Error: missing ownership action (request|confirm|revoke|show|list|reconcile)",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        return handlers[action](args)
+    except own.OwnershipError as exc:
+        print(f"Error: [{exc.code}] {exc.message}", file=sys.stderr)
+        return 2
+
+
 def _handle_soul(args) -> int:
     """框架内置 SOUL 只读查看 · Read-only view over framework SOULs.
 
@@ -1380,6 +1726,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_project(args)
     if args.command == "gate":
         return _handle_gate(args)
+    if args.command == "ownership":
+        return _handle_ownership(args)
     if args.command == "soul":
         return _handle_soul(args)
     if args.command == "inventory":

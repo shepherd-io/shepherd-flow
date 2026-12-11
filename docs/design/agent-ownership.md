@@ -160,10 +160,70 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 
 ---
 
-## 六、本层不做什么
+## 六、运维 CLI 与 bootstrap 流程（P2 门户之前的过渡入口）
+
+P2 的七个 HTTP 端点（申请 / 确认 / 拒绝 / 撤销 / 查询 / 授权 / 门户）还没落地，
+而「新 agent 的第一把凭据」现在就要有人能签。过渡期入口是 `shepherd ownership`
+（`src/shepherd/cli.py`）——它**只做转接**：解析参数 → 调领域层 → 上屏，
+不写一行 SQL、不自己判状态机；**P2 门户上线后它仍然有用**（排障、批量盘点、离线环境），
+但不再是唯一入口。
+
+| 命令 | 语义 | 退出码 |
+|---|---|---|
+| `request --agent A --owner O [--ttl 900] [--idempotency-key K]` | 发起请求；打印 `request_id` + **一次性 claim token** + `expires_at` | 0 / 2（`ownership_exists`、`invalid_target_owner`…） |
+| `confirm --request R --actor O [--grant SCOPE ...]` | 目标 owner 本人确认；打印 agent / owner / revision / 授权集合 | 0 / 2（`not_target_owner`、`request_expired`、`already_decided`） |
+| `revoke --agent A --actor O [--admin] [--reason TEXT]` | owner 本人（`--admin` 时以管理员身份）撤销；`revision += 1` | 0（含幂等）/ 2（`agent_not_bound`、`not_owner`） |
+| `show --agent A` / `list --owner O [--include-revoked]` | 只读查询 | 0；无绑定时 `show` 退出码 1 + `agent_not_bound` |
+| `reconcile [--dry-run]` | 只读盘点存量凭据（见 §八「存量数据的 reconcile」） | 0（含「有发现」）/ 1（库不可读） |
+
+三条上屏契约：
+
+- **claim token 只出现一次**：首次 `request` 的输出里有它，库里只有 `sha256`；
+  同 `--idempotency-key` 重放时 CLI 明写「token 不再回显，用原 request_id」——
+  拿不到明文比拿错强（与领域层同一裁定）。
+- **失败只走稳定 code**：领域错误一律 `Error: [code] message` 打到 stderr，
+  `--json` 之类的人类可读包装不在这一层做（脚本按 code 分支）。
+- **只读命令不建库**：`show` / `list` / `reconcile` 打开的是**已存在**的账本
+  （`mode=rw`，缺文件即 `None`），账本不存在时按 `agent_not_bound` / 空结果收口，
+  不留下一个空 `identity.db`；`reconcile` 跑完两个库一个字节都不变。
+
+### 从 0 到有 key：新 agent 的完整 bootstrap
+
+新 agent **没有**凭据（所以也没有身份可解析），签发的顺序是「先建立关系、再铸凭据」，
+不能反过来：
+
+1. **登记主体**（身份账本）：`identities.kind='agent'` 的那一行必须先存在
+   （`IdentityStore.create_identity("agent", uid=...)`）。依据：签发 gate 靠
+   `subject_facts()` 判「这是不是智能体」，查不到 kind 的主体走的是人类 / app 的
+   原路径 —— 也就是说，**账本里没有这一行，归属 gate 根本不生效**。
+2. **发起请求**（agent 或 owner / 管理员代发）：
+   ```bash
+   shepherd ownership request --agent <agent_uid> --owner <owner_uid> --idempotency-key <k>
+   ```
+   输出里的 `claim_token` 只此一次，交给目标 owner。
+3. **目标 owner 本人确认**（actor 必须是请求里的 `target_owner_uid`，别人确认一律
+   `not_target_owner`）：
+   ```bash
+   shepherd ownership confirm --request <request_id> --actor <owner_uid> [--grant issue:write:owner]
+   ```
+   同一事务里落 active 绑定（`revision=1`）+ 授权集合（默认 self 七项 ∪ `--grant`）+ 审计事件。
+4. **铸凭据**：`flow/credentials.py::mint_key()` 此时才放行 —— `owner_uid` 与
+   `authz_revision` 从绑定**派生**（不再接受调用方自述 owner）。当前没有 mint 的 CLI
+   入口，由宿主进程 / 部署脚本调用；P2 门户会给端点。
+5. **验收**：`shepherd ownership show --agent <agent_uid>` 看得到 `status=active`、
+   `revision=1` 与授权集合；随便调一个受保护命令，401 / 403 应为 `0` 且不再出现
+   `agent_not_bound`。
+
+反过来（**退役 / 转手**）：`revoke` → 重新 `request` + `confirm`（`revision += 1`）→
+**重新铸凭据**。撤销不会吊销已有的 key，它们在下一次请求时以 `authz_stale` 被拒
+（见 §八）。
+
+---
+
+## 七、本层不做什么
 
 - ~~不改运行时判定~~：**#28 P1b 已接入**，`subjects.verified_subject` 从四级变五级（见下一节）；
-- **不动凭据**：`agent_keys`、`mint_key()` 一行未改；
+- ~~不动凭据~~：**#28 P1a/P1b 已接入** —— `agent_keys` 增加 `authz_revision`，`mint_key()` 对智能体从绑定派生 owner / revision（不再接受自述），`subjects.verified_subject` 第五级按 revision 判定；人类 / app 路径一行未改；
 - **不提供 HTTP**：七个端点属 P2；本层不接触 FastAPI / 请求体；
 - **不实现并发条件更新**：写方法已在 `BEGIN IMMEDIATE` 里，但「撤销与确认竞争」的显式用例与 `WHERE revision = ...` 的全面收紧属 P3；
 - **不碰 `identities` / `account_bindings`**：身份账本与渠道绑定维持原语义 —— 归属是**人与人之间的关系**，不是渠道绑定。
@@ -176,7 +236,7 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 
 ---
 
-## 七、运行时判定：核验链从四级变五级（#28 P1b）
+## 八、运行时判定：核验链从四级变五级（#28 P1b）
 
 ```
 authenticated → account_active → ownership → project_authorized → task_responsible
@@ -218,24 +278,32 @@ authenticated → account_active → ownership → project_authorized → task_r
 「升级当天别把存量集群按在地上」，**不是**一条可复用的长期豁免。恢复路径：
 
 ```bash
-shepherd ownership list-unbound            # 谁有 active 凭据却没有 active 绑定
+shepherd ownership reconcile               # 只读盘点：谁有 active 凭据却没有 revision / owner
 shepherd ownership request --agent <uid> --owner <owner_uid>
-shepherd ownership confirm <request_id> --owner <owner_uid> [--grant ...]
+shepherd ownership confirm --request <request_id> --actor <owner_uid> [--grant ...]
 # 重新铸造 / 轮换凭据（旧 key 在下次请求即 stale）
 ```
 
+`reconcile` 是**只读**的（`--dry-run` 是默认行为，flag 只为兼容脚本）：它按 uid 聚合
+「`authz_revision=0` 或 `owner_uid=''` 的 active 智能体凭据」，给建议命令，
+**不自动写库、不自动铸 key** —— 建立绑定是人的动作，不该由盘点顺手完成。
+
 ---
 
-## 八、验证方式
+## 九、验证方式
 
 ```bash
 PYTHONPATH=$PWD/src python -m pytest tests/test_identity_ownership.py tests/test_identity_store.py -q
+# #28 P1c 运维 CLI（五组命令 + 幂等重放 + reconcile 只读）
+PYTHONPATH=$PWD/src python -m pytest tests/test_cli_ownership.py -q
 # #28 P1b 运行时 gate（五级链 + 归属五码 403 映射 + 存量凭据）
 PYTHONPATH=$PWD/src python -m pytest tests/test_subjects_ownership_gate.py \
   tests/test_api_ownership_errors.py tests/test_flow_subjects.py -q
 ```
 
 测试覆盖（`tests/test_identity_ownership.py`）：请求幂等、token 不落明文（逐表逐列 + 库文件与 WAL 原始字节）、惰性过期拒绝、非目标 owner 拒绝、重复 confirm 幂等、撤销后 revision 递增与旧 revision 判据失效、授权完整替换与事件条数、授权清单边界（未知 / 永不授予 / 身份维度不符）、老库重复初始化。
+
+测试覆盖（`tests/test_cli_ownership.py`，P1c）：request → confirm → show → list → revoke 全链路的真实上屏、`--admin` 撤销与幂等撤销、同键重放不重显 token、非目标 owner / 未知作用域退出码 2 + 稳定 code、`show` / `list` 不建账本、`reconcile` 前后两个库字节不变（含 WAL 边车）。
 
 人工核对清单（P1 接入前）：
 
