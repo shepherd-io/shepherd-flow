@@ -20,6 +20,10 @@ account_bindings ``(channel, claim, external_id) → uid``，PK 三列；解绑�
 identity_unresolved 解析失败的审计行（不丢消息，按匿名来源处理）
 account_binding_history 绑定行的**状态变迁留痕**（改绑 / 解绑）
 identity_legacy_aliases ``<framework>:<profile>`` → uid 的存量别名
+agent_ownership  agent → human 的**归属绑定**（单 owner，带 revision 版本线）
+agent_ownership_requests 待确认 / 已决定 / 已过期的绑定请求（只存 token 哈希）
+agent_ownership_events   归属每一步的追加审计（request/confirm/reject/expire/revoke/grant）
+agent_permission_grants  授权天花板（scope × acting_as），与归属同库同事务
 ===============  ==========================================================
 
 为什么多两张表（设计文档只列了三张）
@@ -358,6 +362,88 @@ _SCHEMA = (
     """
     CREATE INDEX IF NOT EXISTS idx_identity_invitation_events
         ON identity_invitation_events(invitation_id, id)
+    """,
+    # ── 智能体归属绑定（#28 P0）· Agent ownership ─────────────────────
+    # 真源：``docs/design/agent-ownership.md``。四张表同库同事务，
+    # 与既有表走**同一个** ``_ensure_schema`` 入口 ⇒ 老库重复执行即自愈。
+    #
+    # 为什么单独一张表而不是继续用 ``agent_keys.owner_uid``：凭据可轮换、可多把，
+    # owner 会随最后一次签发漂移，且无法表达 pending / revoked 与审计历史。
+    """
+    CREATE TABLE IF NOT EXISTS agent_ownership (
+        agent_uid    TEXT PRIMARY KEY,
+        owner_uid    TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'active',
+        revision     INTEGER NOT NULL DEFAULT 1,
+        created_at   TEXT NOT NULL,
+        confirmed_at TEXT NOT NULL DEFAULT '',
+        revoked_at   TEXT NOT NULL DEFAULT '',
+        updated_at   TEXT NOT NULL
+    )
+    """,
+    # 一个人类可以有多个 agent（反查入口），故按 (owner_uid, status) 建索引。
+    """
+    CREATE INDEX IF NOT EXISTS idx_agent_ownership_owner
+        ON agent_ownership(owner_uid, status)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_ownership_requests (
+        request_id       TEXT PRIMARY KEY,
+        agent_uid        TEXT NOT NULL,
+        target_owner_uid TEXT NOT NULL,
+        token_hash       TEXT NOT NULL,
+        status           TEXT NOT NULL,
+        revision         INTEGER NOT NULL DEFAULT 1,
+        idempotency_key  TEXT NOT NULL DEFAULT '',
+        created_at       TEXT NOT NULL,
+        expires_at       TEXT NOT NULL,
+        decided_at       TEXT NOT NULL DEFAULT '',
+        decided_by       TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    # 幂等键的部分唯一索引：只有**带键**的请求才互斥（空键 = 不做幂等，允许并存）。
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_aor_idem
+        ON agent_ownership_requests(agent_uid, idempotency_key)
+        WHERE idempotency_key <> ''
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_aor_agent
+        ON agent_ownership_requests(agent_uid, status)
+    """,
+    # 追加表：归属的每一步（request / confirm / reject / expire / revoke / grant）
+    # 只 INSERT，不 UPDATE、不 DELETE。「任何状态变更必须同时写事件」靠它判据。
+    # ``reason`` 不在设计文档的初版 DDL 里：撤销（owner/admin 带理由）与授权替换
+    # 没有地方落理由就成了「只记动作不记原因」的审计，故本实现补一列默认空串。
+    """
+    CREATE TABLE IF NOT EXISTS agent_ownership_events (
+        event_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_uid  TEXT NOT NULL,
+        owner_uid  TEXT NOT NULL DEFAULT '',
+        action     TEXT NOT NULL,
+        actor_uid  TEXT NOT NULL,
+        actor_kind TEXT NOT NULL,
+        request_id TEXT NOT NULL DEFAULT '',
+        revision   INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        reason     TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_agent_ownership_events
+        ON agent_ownership_events(agent_uid, event_id)
+    """,
+    # 授权（天花板）：一条 = (做什么, 以谁的身份)。作用域白名单在
+    # ``identity_ownership`` 里校验（永不授予的 5 项在这里也进不来）。
+    """
+    CREATE TABLE IF NOT EXISTS agent_permission_grants (
+        agent_uid  TEXT NOT NULL,
+        scope      TEXT NOT NULL,
+        acting_as  TEXT NOT NULL,
+        granted_by TEXT NOT NULL,
+        granted_at TEXT NOT NULL,
+        PRIMARY KEY (agent_uid, scope, acting_as)
+    )
     """,
 )
 

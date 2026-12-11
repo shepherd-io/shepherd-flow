@@ -62,6 +62,7 @@
 - [design/glossary.md](design/glossary.md) — 术语唯一真源：Issue / type=story|bug / Task / Phase，旧名映射与禁用词
 - [design/access-and-membership.md](design/access-and-membership.md) — 接入补口：成员与首 owner 初始化、门户短票交换、身份只读查询、外部身份只读解析、交付提交即冻结
 - [design/email-invitations.md](design/email-invitations.md) — 邮箱预置与首次登录认领：邀请表（pending → claimed）、CLI 导入/撤销/补偿、嵌入令牌的 email / email_verified claim、跨库 saga 与 reconcile
+- [design/agent-ownership.md](design/agent-ownership.md) — 智能体归属绑定（P0 已实现）：`agent_ownership` / 请求 / 审计 / 授权四张表、request → confirm → revoke 状态机与 revision 版本线、17 项授权清单与「写隐含读」、领域层幂等与失败码
 - [design/mcp-access.md](design/mcp-access.md) — MCP 接入层：牧笛身份 → 内核 uid 映射、21 个工具、幂等与错误语义
 - [design/api-and-state-integrity.md](design/api-and-state-integrity.md) — 权威边界、身份四级判定、领取与租约、交付与独立验收、发布门禁、风险取舍
 - [design/takeover.md](design/takeover.md) — 接管安全：租约过期 ≠ 进程停止（前置检查 `takeover_unconfirmed` / 静默窗口 / 工作区标识 / 服务端能力边界）
@@ -114,6 +115,7 @@
 | [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/hooks.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/audit.py`、`src/shepherd/paths.py` |
 | [design/access-and-membership.md](design/access-and-membership.md) | `src/shepherd/flow/authz.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/identity_lookup.py` |
 | [design/email-invitations.md](design/email-invitations.md) | `src/shepherd/identity_invitations.py`、`src/shepherd/identity_store.py`、`src/shepherd/uid_res.py`、`src/shepherd/cli.py`、`src/shepherd/plugins/platforms/web/embed.py` |
+| [design/agent-ownership.md](design/agent-ownership.md) | `src/shepherd/identity_ownership.py`、`src/shepherd/identity_store.py` |
 | [design/mcp-access.md](design/mcp-access.md) | `src/shepherd/mcp/` |
 | [design/identity-federation.md](design/identity-federation.md) | `src/shepherd/flow/flute_identity.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/auth.py` |
 | [design/takeover.md](design/takeover.md) | `src/shepherd/flow/commands.py`、`src/shepherd/api/app.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/032_run_workspace_id.sql` |
