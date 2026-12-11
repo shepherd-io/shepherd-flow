@@ -60,6 +60,8 @@ def engine(tmp_path, monkeypatch):
     fx.add_project(conn, PRJ)
     fx.add_account(conn, DEV, owner_uid=OWNER)
     fx.add_account(conn, INTEGRATOR, owner_uid=OWNER)
+    fx.bind_agent(DEV, OWNER)  # #28 P1 · 归属绑定（版本 1）
+    fx.bind_agent(INTEGRATOR, OWNER)
     fx.add_account(conn, OWNER, kind="human")
     fx.add_member(conn, DEV, "developer")
     fx.add_member(conn, INTEGRATOR, "maintainer")
@@ -72,8 +74,8 @@ class Engine:
     def __init__(self, conn: sqlite3.Connection, path: str) -> None:
         self.conn = conn
         self.path = path
-        self.dev = subjects.Credential(DEV, key_label="k-dev")
-        self.integrator = subjects.Credential(INTEGRATOR, key_label="k-int")
+        self.dev = subjects.Credential(DEV, key_label="k-dev", authz_revision=1)
+        self.integrator = subjects.Credential(INTEGRATOR, key_label="k-int", authz_revision=1)
 
     # ── 造数据 ──────────────────────────────────────────
     def create(self, *, flow: str = "", phases: list[dict] | None = None) -> dict:

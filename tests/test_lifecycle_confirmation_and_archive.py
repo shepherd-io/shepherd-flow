@@ -123,6 +123,14 @@ def env(tmp_path, monkeypatch):
     fx.add_account(conn, HUMAN2, kind="human")
     fx.add_account(conn, AGENT_OWNER)          # 智能体持有 owner 角色
     fx.add_account(conn, OWNERLESS_AGENT)      # 没有归属的智能体
+    # #28 P1 · 归属绑定（版本 1，与 _cred 里的 authz_revision 对齐）。
+    # OWNERLESS_AGENT 故意不绑定：它是「业务层拿不到归属事实」的负例，
+    # 走 la.* 直接传 actor facts，不经过运行时 gate。
+    fx.bind_agent(DEV, HUMAN)
+    fx.bind_agent(DEV_SIBLING, HUMAN)
+    fx.bind_agent(DEV_OWNER, HUMAN)
+    fx.bind_agent(VERIFIER, HUMAN2)
+    fx.bind_agent(AGENT_OWNER, HUMAN)
     for uid, role in (
         (DEV, "developer"),
         (DEV_SIBLING, "developer"),
@@ -138,7 +146,7 @@ def env(tmp_path, monkeypatch):
 
 
 def _cred(uid: str) -> subjects.Credential:
-    return subjects.Credential(uid, key_label=f"k-{uid}")
+    return subjects.Credential(uid, key_label=f"k-{uid}", authz_revision=1)
 
 
 # ══════════════════════════════════════════════════════════════════════════

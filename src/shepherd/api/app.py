@@ -2162,6 +2162,7 @@ def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
         authz_epoch=who.authz_epoch,
         verified=True,
         owner_uid=who.owner_uid,
+        authz_revision=who.authz_revision,
     )
 
 

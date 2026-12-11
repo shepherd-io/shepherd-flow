@@ -37,6 +37,10 @@ def world(tmp_path, monkeypatch):
     fx.add_account(conn, "agent-a2", owner_uid=OWNER)
     fx.add_account(conn, "agent-b", owner_uid="human-h2")
     fx.add_account(conn, OWNER, kind="human")
+    # #28 P1 · 归属绑定（owner 与 accounts.owner_uid 一致，版本 1 = 凭据版本）
+    fx.bind_agent("agent-a", OWNER)
+    fx.bind_agent("agent-a2", OWNER)
+    fx.bind_agent("agent-b", "human-h2")
     fx.add_member(conn, "agent-a", "developer", project_id=PRJ)
     fx.add_member(conn, "agent-a2", "maintainer", project_id=PRJ)
     fx.add_member(conn, OWNER, "owner", project_id=PRJ)
@@ -49,9 +53,9 @@ class World:
         self.conn = conn
         self.path = path
         self.cred = {
-            "agent-a": subjects.Credential("agent-a", key_label="k-a"),
-            "agent-a2": subjects.Credential("agent-a2", key_label="k-a2"),
-            "agent-b": subjects.Credential("agent-b", key_label="k-b"),
+            "agent-a": subjects.Credential("agent-a", key_label="k-a", authz_revision=1),
+            "agent-a2": subjects.Credential("agent-a2", key_label="k-a2", authz_revision=1),
+            "agent-b": subjects.Credential("agent-b", key_label="k-b", authz_revision=1),
             OWNER: subjects.Credential(OWNER, key_label="k-h", verified=True),
         }
 

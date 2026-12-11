@@ -95,12 +95,51 @@ class World:
         )
         target.commit()
 
-    def mint(self, uid: str, *, aud: str = AUDIENCE, label: str = "test", **kwargs: Any) -> str:
-        """铸一把凭据并把账号登记为 active（否则四级判定 fail closed）。"""
-        self.add_account(uid)
+    def mint(self, uid: str, *, aud: str = AUDIENCE, label: str = "test", kind: str = "agent",
+             owner_uid: str = "", **kwargs: Any) -> str:
+        """铸一把凭据并把账号登记为 active（否则四级判定 fail closed）。
+
+        🔴 #28 P1 起智能体凭据**必须有 active 归属绑定**才能铸出来（``mint_key``
+        会拒）。所以这里给 kind=agent 的主体自动补一条绑定（owner 缺省
+        ``<uid>-owner``，授权默认 self 全量）：测试关心的是业务判定，
+        不是「谁同意了这个 agent」。要指定真实 owner 的用例，请**先**
+        :meth:`bind_agent` 再 ``mint``（已有的绑定不会被这里覆盖）。
+        """
+        self.add_account(uid, kind=kind)
+        if kind == "agent":
+            from shepherd import identity_ownership as ownership
+
+            if ownership.binding_of(uid) is None:
+                self.bind_agent(uid, owner_uid or f"{uid}-owner")
         token = credentials.mint_key(self._conn, uid, aud=aud, label=label, **kwargs)
         self._conn.commit()
         return token
+
+    def bind_agent(
+        self,
+        uid: str,
+        owner_uid: str = "",
+        *,
+        grants: tuple[str, ...] | list[str] | None = None,
+        status: str = "active",
+        revision: int = 1,
+        owner_kind: str = "human",
+        owner_status: str = "active",
+    ) -> int:
+        """在测试身份账本里落一条归属绑定（返回版本号）· Fixture helper.
+
+        语义与 ``OwnershipStore.confirm`` 落在库里的那一行一致（表结构由真源建），
+        但不过 uid 形状校验 —— 本仓测试用 ``uid-dev`` 这类可读短名。
+        """
+        return foundation.bind_agent(
+            uid,
+            owner_uid,
+            grants=grants,
+            status=status,
+            revision=revision,
+            owner_kind=owner_kind,
+            owner_status=owner_status,
+        )
 
     def add_project(
         self,

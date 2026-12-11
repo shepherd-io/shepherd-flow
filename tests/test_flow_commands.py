@@ -38,6 +38,10 @@ def world(tmp_path, monkeypatch):
     fx.add_account(conn, "agent-a2", owner_uid=OWNER)
     fx.add_account(conn, "agent-b", owner_uid="human-h2")
     fx.add_account(conn, OWNER, kind="human")
+    # #28 P1 · 归属绑定（owner 与 accounts.owner_uid 一致，版本 1 = 凭据版本）
+    fx.bind_agent("agent-a", OWNER)
+    fx.bind_agent("agent-a2", OWNER)
+    fx.bind_agent("agent-b", "human-h2")
     fx.add_member(conn, "agent-a", "developer")
     fx.add_member(conn, "agent-a2", "maintainer")
     fx.add_member(conn, "agent-b", "maintainer")
@@ -53,9 +57,11 @@ class SimpleWorld:
         self.conn = conn
         self.path = path
         self.cred = {
-            "agent-a": subjects.Credential("agent-a", key_label="k-a", device_label="box-a"),
-            "agent-a2": subjects.Credential("agent-a2", key_label="k-a2"),
-            "agent-b": subjects.Credential("agent-b", key_label="k-b"),
+            "agent-a": subjects.Credential(
+                "agent-a", key_label="k-a", device_label="box-a", authz_revision=1
+            ),
+            "agent-a2": subjects.Credential("agent-a2", key_label="k-a2", authz_revision=1),
+            "agent-b": subjects.Credential("agent-b", key_label="k-b", authz_revision=1),
             OWNER: subjects.Credential(OWNER, key_label="k-h", verified=True),
         }
         self._phase_seq = 0
@@ -187,7 +193,10 @@ def _claim_worker(db_path: str, task_id: str, uid: str, barrier, queue) -> None:
     try:
         barrier.wait(timeout=60)
         result = commands.claim(
-            subjects.Credential(uid), task_id=task_id, lease_seconds=120, conn=conn
+            subjects.Credential(uid, authz_revision=1),
+            task_id=task_id,
+            lease_seconds=120,
+            conn=conn,
         )
         queue.put((uid, result.ok, result.code, result.http_status))
     finally:
@@ -567,7 +576,7 @@ def test_missing_migration_is_explicit(tmp_path, monkeypatch):
     conn.executescript("DROP TABLE project_members; DROP TABLE domain_events;")
     conn.commit()
     result = commands.create_story(
-        subjects.Credential("agent-a"),
+        subjects.Credential("agent-a", authz_revision=1),
         project_id=PRJ,
         title="X",
         conn=conn,

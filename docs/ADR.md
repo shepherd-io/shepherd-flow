@@ -34,6 +34,19 @@
 
 ---
 
+## 2026-12-12: 归属成为鉴权的一级 —— 凭据记「签发时的绑定版本」，撤销不必批量吊销
+
+- **Status**：accepted
+- **Context**：P0 把归属（agent → 人类 owner）落成了数据与领域方法，但运行时完全没读它：智能体凭据的 `owner_uid` 是**签发人自述**的字符串，撤销 / 换绑 / 改授权之后旧凭据照旧可用。想「撤销即失效」只有两个笨办法：批量吊销该 agent 的所有 key（会连带毁掉正在轮换的其他机器），或在每次请求里额外记一列比对状态（把归属状态复制成两份真源）。同时 P0 的 `agent_permission_grants` 已经存在，但没有任何运行时路径去问它。
+- **Decision**：
+  1. **凭据是归属的投影**：`mint_key()` 对 `kind=agent` 从 active 绑定派生 `owner_uid`，并把 `agent_ownership.revision` 写进新列 `agent_keys.authz_revision`；显式传入不一致的 owner ⇒ `ValueError`，无绑定 ⇒ 拒签（`OwnershipRequired`）。
+  2. **版本比对代替批量吊销**：撤销 / 换绑 / `set_grants` 都让 `revision += 1`；请求时 `credential.authz_revision != binding.revision` 即 `authz_stale`。版本只增不减，旧凭据永远追不上。
+  3. **核验链第 3 级 `ownership`，只对 `kind=agent` 生效**：绑定存在 → active → owner 是人类且活着 → 版本相等 → 作用域已授权，六种拒绝各有独立错误码；账本读不到 ⇒ **fail closed**（按没有绑定处理）。人类 / app 主体直接通过。
+  4. **API 层把归属码统一映射 403**：身份已确定，拒的是归属与授权，不是「你是谁」。
+  5. **存量不回填**：本列之前铸的凭据 `authz_revision = 0`，有绑定时必然 stale；reconcile 路径是 `shepherd ownership list-unbound` → `request` → `confirm` → 重新铸造。
+- **Consequences**：撤销即时生效且只影响该主体，不需要扫描 key；「谁同意了这个 agent、它能做什么」成为请求时可查的事实，而不是部署时的口头约定。代价：①`authz_revision` 只能由 `mint_key()` 写，任何手工 `UPDATE` 都会让版本线失真；②列声明有两处（`flow/db.py` 建表 + 运行时补列、`migrations/040_*.sql`），改一处必须改两处；③所有既有的 agent 用例夹具都必须造出绑定与版本（否则按设计全红）——这是「agent 必须有主」这条不变量的可见成本。
+- **相关**：[design/agent-ownership.md](design/agent-ownership.md) §六、[design/api-and-state-integrity.md](design/api-and-state-integrity.md) §4.3、[contracts/api-v1.yaml](contracts/api-v1.yaml)、`src/shepherd/flow/credentials.py`、`src/shepherd/flow/subjects.py`、`tests/test_flow_ownership_gate.py`
+
 ## 2026-12-11: 空环境变量按「未设置」处理 —— 工作区锚点不再静默落到进程 CWD
 
 - **Status**：accepted
@@ -564,7 +577,7 @@
   1. **写路径收敛**：所有状态变更走单一命令服务，接口层只做认证、校验、转发，禁止出现写 SQL 字面量。原子性只能在进程内的单一事务边界里做。
   2. **唯一性落库**：任务唯一有效领取用部分唯一索引（`WHERE state='active'`）、Story 唯一有效项目绑定、验收结论不可覆盖用触发器。不靠调用方自觉。
   3. **门禁收敛**：`release_gate()` 唯一判定，通过后签发一次性、5 分钟有效的 `gate_token`；`BEFORE UPDATE` 触发器校验 token，使手工改库与未来新增路径同样被拦。
-  4. **身份与授权分离**：认证（凭据）、账号状态、项目角色、任务职责四级各自判定；「在线」不参与任何一级；验收独立性比到 owner 级，而非 uid 级。
+  4. **身份与授权分离**：认证（凭据）、账号状态、归属（智能体→owner 绑定 + 授权 + 签发版本）、项目角色、任务职责五级各自判定；「在线」不参与任何一级；验收独立性比到 owner 级，而非 uid 级。
 - **Consequences**：
   - 触发器一旦对某项目生效，该项目存量「已完成但未验收」的 Story 会立刻无法归档 ⇒ 必须按「装 schema 不启用 → 改调用方只记录 → 置 `enforce=1` → 收口」四步灰度
   - 存量测试会红（归档与完成相关断言），这是门禁真的生效的证据，不是回归

@@ -10,12 +10,14 @@
 判定，且拒绝时要能说出「卡在第几级」。把四级拆成四个独立 :class:`Check` 是唯一同时
 满足这两点的形状 —— 一个布尔值答不了「为什么拒的」。
 
-四级（顺序固定，失败即停，错误码不可复用）：
+五级（顺序固定，失败即停，错误码不可复用）:
 
 1. ``authenticated`` —— uid 可解析 + 凭据已由通信层验签 + 签发纪元未过期
 2. ``account_active`` —— 账号存在且未停用
-3. ``project_authorized`` —— 项目成员且角色够（直接复用 :func:`shepherd.flow.authz.may`）
-4. ``task_responsible`` —— 是这条任务的派发对象，或持有该任务未过期的租约
+3. ``ownership`` —— **只对 ``kind=agent``**：绑定有效 + owner 是人类且活着 +
+   凭据版本等于绑定版本 + 该动作对应的授权存在（#28 P1；人类 / app 主体直接通过）
+4. ``project_authorized`` —— 项目成员且角色够（直接复用 :func:`shepherd.flow.authz.may`）
+5. ``task_responsible`` —— 是这条任务的派发对象，或持有该任务未过期的租约
 
 🔴 **「在线」不参与任何一级**（``ONLINE_IS_NOT_A_LEVEL``，写死在代码里）：
 本模块**不读**任何存活表、连接表、上报表。执行体随时可以下线，状态推进不该取决于
@@ -47,16 +49,21 @@ from typing import Any, Callable
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz
 from shepherd.flow import credentials as credential_store
+from shepherd import identity_ownership as ownership
 
-# ── 四级（顺序即判定顺序）──
+# ── 五级（顺序即判定顺序）──
 
 LEVEL_AUTHENTICATED = "authenticated"
 LEVEL_ACCOUNT_ACTIVE = "account_active"
+#: #28 P1 新增。**只对 ``kind=agent`` 生效**：人类 / app 主体在这一级直接通过
+#: （它们没有 owner，也不该被归属判定卷进来）。
+LEVEL_OWNERSHIP = "ownership"
 LEVEL_PROJECT_AUTHORIZED = "project_authorized"
 LEVEL_TASK_RESPONSIBLE = "task_responsible"
 LEVELS: tuple[str, ...] = (
     LEVEL_AUTHENTICATED,
     LEVEL_ACCOUNT_ACTIVE,
+    LEVEL_OWNERSHIP,
     LEVEL_PROJECT_AUTHORIZED,
     LEVEL_TASK_RESPONSIBLE,
 )
@@ -83,6 +90,18 @@ CODE_FORBIDDEN_ROLE = authz.CODE_FORBIDDEN_ROLE
 CODE_UNKNOWN_ACTION = authz.CODE_UNKNOWN_ACTION
 CODE_AUTHZ_UNAVAILABLE = authz.CODE_AUTHZ_UNAVAILABLE
 
+# ── 第 3.5 级 · 归属（#28 P1）────────────────────────────────────────────
+#: 没有 active 归属绑定（从来没申请，或撤销后还没重新确认）。
+CODE_AGENT_NOT_BOUND = ownership.CODE_AGENT_NOT_BOUND
+#: 绑定的 owner 不存在 / 不是人类 / 已停用 —— 归属链断了，一律拒。
+CODE_OWNER_INACTIVE = ownership.CODE_OWNER_INACTIVE
+#: 绑定已被撤销（status 不是 active 且不是「没有绑定」）。
+CODE_BINDING_REVOKED = ownership.CODE_BINDING_REVOKED
+#: 凭据签发时的版本 ≠ 绑定当前版本（撤销 / 换绑 / 改授权之后）。
+CODE_AUTHZ_STALE = ownership.CODE_AUTHZ_STALE
+#: 绑定有效，但这个动作对应的授权没给（授权是天花板）。
+CODE_PERMISSION_DENIED = ownership.CODE_PERMISSION_DENIED
+
 #: 账号状态的两种口径（大小写不敏感）。空串 = 老数据未填 ⇒ 视为 active。
 _DISABLED_STATUSES = frozenset({"disabled", "suspended", "revoked", "locked", "deleted"})
 _ACTIVE_STATUSES = frozenset({"active", "enabled", "ok", ""})
@@ -102,6 +121,12 @@ class Credential:
     ``owner_uid`` 是这把令牌**登记的责任主体**（``agent_keys.owner_uid``，030 起）。
     生产 ``flow.db`` 没有 ``accounts`` 表 ⇒ 这是归属的**唯一**可用载体；
     空串 = 未登记，需要归属的判定一律 fail closed（``owner_unknown``），不猜。
+
+    ``authz_revision`` 是**签发时** ``agent_ownership.revision``（040 起）。
+    ``kind=agent`` 的每次请求都要与绑定当前版本比对：不相等 ⇒ ``authz_stale``
+    （撤销 / 换绑 / 改授权之后旧凭据的下一次请求即可被识别，不需要批量吊销 key）。
+    存量凭据这一列是 ``0``（本列存在之前签发）⇒ 绑定版本 ≥1 时必然判 stale，
+    reconcile 路径是 ``shepherd ownership request/confirm`` + 重新铸造。
     """
 
     uid: str
@@ -110,6 +135,7 @@ class Credential:
     authz_epoch: int = 0
     verified: bool = True
     owner_uid: str = ""
+    authz_revision: int = 0
 
     @property
     def normalized_uid(self) -> str:
@@ -123,6 +149,7 @@ class Credential:
             "key_label": self.key_label,
             "device_label": self.device_label,
             "authz_epoch": int(self.authz_epoch or 0),
+            "authz_revision": int(self.authz_revision or 0),
         }
 
 
@@ -450,6 +477,114 @@ def _check_account_active(credential: Credential | None, account: Account | None
     return Check(LEVEL_ACCOUNT_ACTIVE, True, "", f"kind={account.kind or '-'}")
 
 
+def _check_ownership(
+    credential: Credential,
+    account: Account | None,
+    *,
+    action: str,
+    conn: sqlite3.Connection | None,
+) -> Check:
+    """第 3.5 级 · 归属（只对 ``kind=agent``）· Ownership verdict.
+
+    顺序与理由（每一步都是**独立**的拒绝理由，不合并成一个「无权」）：
+
+    1. **只认智能体**：人类 / app 主体直接通过 —— 归属是 agent→human 的关系，
+       把人类卷进来只会让人类凭据凭空多一个失败点（卡片硬边界：零回归）。
+    2. **绑定存在且 active**：没有绑定（``agent_not_bound``）与已撤销
+       （``binding_revoked``）分开报 —— 前者是「还没申请」，后者是「被收回了」，
+       处理动作不同（一个去申请，一个先谈再重新确认）。
+    3. **owner 是人类且活着**（``owner_inactive``）：归属链上任何一环断了，
+       这个 agent 就不该继续代表任何人做事。
+    4. **凭据版本 == 绑定版本**（``authz_stale``）：撤销 / 换绑 / 改授权都会
+       抬高 revision ⇒ 旧凭据的下一次请求即失效（不必批量吊销 key）。
+    5. **有对应授权**（``permission_denied``）：动作先按
+       :data:`shepherd.identity_ownership.ACTION_SCOPES` 归到资源域，再问授权表。
+       未知动作不在此处判（``project_authorized`` 级会给 ``unknown_action``）。
+
+    读归属走**只读**连接（:func:`shepherd.identity_ownership.open_identity_db`），
+    拿不到账本 ⇒ 按没有绑定 fail closed（不假定放行）。
+    """
+    uid = credential.normalized_uid
+    kind = str(account.kind or "").strip().lower() if account is not None else ""
+    if kind != "agent":
+        return Check(
+            LEVEL_OWNERSHIP,
+            True,
+            "",
+            f"kind={kind or '-'}（非智能体不参与归属判定）",
+        )
+
+    ledger = ownership.open_identity_db()
+    try:
+        if ledger is None or not guard.has_table(ledger, "agent_ownership"):
+            return Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_AGENT_NOT_BOUND,
+                "归属账本不可用 / 缺表（fail closed）",
+            )
+        binding = ownership.load_binding(ledger, uid)
+        if binding is None:
+            return Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_AGENT_NOT_BOUND,
+                "没有 active 归属绑定（fail closed）",
+            )
+        if binding.status != "active":
+            return Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_BINDING_REVOKED,
+                f"绑定已 {binding.status}（owner={binding.owner_uid or '-'}），需重新申请确认",
+            )
+
+        owner_account = resolve_account(binding.owner_uid, conn=conn)
+        if owner_account is None or owner_account.kind.lower() != "human":
+            return Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_OWNER_INACTIVE,
+                f"owner={binding.owner_uid or '-'} 不在账上或不是人类（kind="
+                f"{owner_account.kind if owner_account else '-'}）",
+            )
+        if not owner_account.active:
+            return Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_OWNER_INACTIVE,
+                f"owner={binding.owner_uid} status={owner_account.status}",
+            )
+
+        stale = int(credential.authz_revision or 0) != int(binding.revision or 0)
+        if stale:
+            return Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_AUTHZ_STALE,
+                f"凭据版本 {int(credential.authz_revision or 0)} ≠ 绑定版本 "
+                f"{int(binding.revision or 0)}（重新铸造后再用）",
+            )
+
+        scope = ownership.action_scope(action)
+        if scope and not ownership.has_grant_in(ledger, uid, scope, "self"):
+            return Check(
+                LEVEL_OWNERSHIP,
+                False,
+                CODE_PERMISSION_DENIED,
+                f"action={action} 需要授权 {scope}/self（当前未授予）",
+            )
+        return Check(
+            LEVEL_OWNERSHIP,
+            True,
+            "",
+            f"owner={binding.owner_uid} revision={binding.revision}"
+            + (f" scope={scope}" if scope else " scope=-"),
+        )
+    finally:
+        guard.close_quietly(ledger)
+
+
 def _check_project(uid: str, project_id: str, action: str, conn: sqlite3.Connection | None) -> Check:
     decision = authz.may(uid, project_id, action, conn=conn)
     if decision.allowed:
@@ -653,6 +788,22 @@ def _evaluate(
             checks=tuple(checks),
         )
 
+    # 第 3.5 级 · 归属（#28 P1）：只对 kind=agent 生效，人类 / app 直接通过。
+    # 放在 account_active 之后、project_authorized 之前：先证明「你是谁、还活着」，
+    # 再证明「你归谁、有没有这项授权」，最后才谈「你在项目里够不够格」。
+    assert credential is not None  # 第 1 级已通过 ⇒ 凭据必存在
+    ownership_check = _check_ownership(credential, acct, action=action, conn=conn)
+    checks.append(ownership_check)
+    if not ownership_check.ok:
+        return Subject(
+            uid=uid,
+            kind=acct.kind if acct else "",
+            handle=acct.handle if acct else "",
+            project_id=project_id,
+            task_id=task_id,
+            checks=tuple(checks),
+        )
+
     owner_uid = resolve_owner(
         uid,
         conn=conn,
@@ -707,12 +858,17 @@ def _role_of(uid: str, project_id: str, conn: sqlite3.Connection | None) -> str:
 
 __all__ = [
     "CODE_ACCOUNT_DISABLED",
+    "CODE_AGENT_NOT_BOUND",
+    "CODE_AUTHZ_STALE",
     "CODE_AUTHZ_UNAVAILABLE",
+    "CODE_BINDING_REVOKED",
     "CODE_FORBIDDEN_PROJECT",
     "CODE_FORBIDDEN_ROLE",
     "CODE_INVALID_ARGUMENT",
     "CODE_NOT_TASK_ASSIGNEE",
     "CODE_NOT_TASK_RESPONSIBLE",
+    "CODE_OWNER_INACTIVE",
+    "CODE_PERMISSION_DENIED",
     "CODE_TASK_NOT_FOUND",
     "CODE_TOKEN_EXPIRED",
     "CODE_UNAUTHORIZED",
@@ -720,6 +876,7 @@ __all__ = [
     "LEVELS",
     "LEVEL_ACCOUNT_ACTIVE",
     "LEVEL_AUTHENTICATED",
+    "LEVEL_OWNERSHIP",
     "LEVEL_PROJECT_AUTHORIZED",
     "LEVEL_TASK_RESPONSIBLE",
     "ONLINE_IS_NOT_A_LEVEL",

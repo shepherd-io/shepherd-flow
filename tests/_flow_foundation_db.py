@@ -113,6 +113,110 @@ def add_relation(conn: sqlite3.Connection, parent_uid: str, child_uid: str) -> N
     conn.commit()
 
 
+#: 绑定默认授予的 self 作用域：**全量 11 项**。
+#:
+#: 为什么不是默认七项：这批测试验的是「项目 ACL / 生命周期 / 交付」这些既有判定，
+#: 不是 P1 的授权天花板。给全量 self 授权，既有用例的期望（403 只来自角色 / 状态）
+#: 才与今天一致；授权判定本身由 ``tests/test_flow_ownership_gate.py`` 单独覆盖。
+ALL_SELF_GRANTS: tuple[str, ...] = (
+    "issue:read",
+    "issue:write",
+    "task:read_own",
+    "task:work",
+    "project:read",
+    "file:read",
+    "file:write",
+    "task:manage",
+    "version:manage",
+    "project:write",
+    "issue:archive",
+)
+
+
+def bind_agent(
+    uid: str,
+    owner_uid: str = "",
+    *,
+    grants: tuple[str, ...] | list[str] | None = None,
+    status: str = "active",
+    revision: int = 1,
+    owner_kind: str = "human",
+    owner_status: str = "active",
+) -> int:
+    """在**测试身份账本**里落一条归属绑定，返回绑定版本（喂给 ``Credential``）。
+
+    #28 P1 之后 ``kind=agent`` 的每次核验都要有 active 绑定，所以夹具必须显式
+    造出这条事实 —— 否则用例会因为「agent 没主」而全红（那不是这些用例要验的东西）。
+
+    三条刻意的取舍：
+
+    1. **不走 ``OwnershipStore.request/confirm``**：那两个方法会 ``normalize_uid``，
+       而本仓测试里大量 uid 是 ``uid-dev`` / ``human-h1`` 这类可读短名（不是 16 位
+       Crockford）。夹具直接写表，语义与 ``confirm`` 落下的那一行等价。
+    2. **表结构仍由真源建**：先构造一次 ``OwnershipStore`` 让 ``identity.db`` 自愈，
+       再往里写 —— 不手抄 DDL。
+    3. **幂等**：``INSERT OR REPLACE``，同一 uid 在多个用例里重复绑定不会互相打脸。
+
+    Args:
+        uid: 智能体 uid（可以是短名）。
+        owner_uid: owner uid；空 ⇒ ``<uid>-owner``。
+        grants: 授予的 self 作用域；``None`` ⇒ :data:`ALL_SELF_GRANTS`。
+        status: 绑定状态（``active`` / ``revoked``）。
+        revision: 绑定版本；测试凭据要把同一个值当 ``authz_revision`` 传进去。
+        owner_kind / owner_status: 归属链上那个人是什么、还活着吗（负例用）。
+    """
+    from shepherd.identity_ownership import OwnershipStore
+
+    agent = str(uid or "").strip()
+    owner = str(owner_uid or "").strip() or f"{agent}-owner"
+    scopes = list(ALL_SELF_GRANTS if grants is None else grants)
+    now = "2026-01-01 00:00:00"
+
+    store = OwnershipStore()
+    try:
+        with store.store.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO identities"
+                " (uid, kind, handle, display_name, status, framework, created_at, updated_at)"
+                " VALUES (?, 'agent', NULL, '', 'active', 'test', ?, ?)",
+                (agent, now, now),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO identities"
+                " (uid, kind, handle, display_name, status, framework, created_at, updated_at)"
+                " VALUES (?, ?, NULL, '', ?, 'test', ?, ?)",
+                (owner, owner_kind, owner_status, now, now),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO agent_ownership"
+                " (agent_uid, owner_uid, status, revision, created_at, confirmed_at,"
+                "  revoked_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, '', ?)",
+                (
+                    agent,
+                    owner,
+                    status,
+                    int(revision),
+                    now,
+                    now if status == "active" else "",
+                    now,
+                ),
+            )
+            conn.execute(
+                "DELETE FROM agent_permission_grants WHERE agent_uid = ?", (agent,)
+            )
+            for scope in scopes:
+                conn.execute(
+                    "INSERT INTO agent_permission_grants"
+                    " (agent_uid, scope, acting_as, granted_by, granted_at)"
+                    " VALUES (?, ?, 'self', ?, ?)",
+                    (agent, scope, owner, now),
+                )
+    finally:
+        store.close()
+    return int(revision)
+
+
 class Subject:
     """最小主体替身（``uid`` + ``owner_uid``），与未来 ``flow/subjects.py`` 同形。"""
 

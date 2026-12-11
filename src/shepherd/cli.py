@@ -441,6 +441,69 @@ def _parse_args():
         help="语言：zh（默认）或 en（英文镜像缺失时回落中文）",
     )
 
+    # ownership subcommand — 智能体归属绑定的人用入口（#28 P1）
+    # 六个动作全部转调 `shepherd.identity_ownership.OwnershipStore`；CLI 不写 SQL。
+    own_parser = subparsers.add_parser(
+        "ownership", help="Agent ownership — 智能体归属绑定（列未绑定 / 申请 / 确认 / 撤销 / 授权）"
+    )
+    own_sub = own_parser.add_subparsers(dest="ownership_action")
+    own_db_help = (
+        "身份账本路径（默认 SHEPHERD_IDENTITY_DB / $SHEPHERD_HOME/data/identity.db）"
+    )
+
+    own_unbound = own_sub.add_parser(
+        "list-unbound", help="列出没有 active 归属绑定的 agent 凭据（reconcile 入口）"
+    )
+    own_unbound.add_argument(
+        "--db", default=None,
+        help="flow.db 路径（默认 SHEPHERD_FLOW_DB_PATH / $SHEPHERD_HOME/data/flow.db）",
+    )
+    own_unbound.add_argument("--json", action="store_true", help="机器可读输出（JSON）")
+
+    own_req = own_sub.add_parser("request", help="以 agent 身份发起绑定请求（token 只打印一次）")
+    own_req.add_argument("--agent", required=True, help="智能体 uid")
+    own_req.add_argument("--owner", required=True, help="目标 owner（人类 uid）")
+    own_req.add_argument("--idempotency-key", default="", help="幂等键（同键重放返回同一请求）")
+    own_req.add_argument("--ttl-seconds", type=int, default=600, help="有效期秒数（默认 600）")
+    own_req.add_argument("--db", default=None, help=own_db_help)
+
+    own_confirm = own_sub.add_parser("confirm", help="目标 owner 本人确认绑定")
+    own_confirm.add_argument("request_id", help="绑定请求 id")
+    own_confirm.add_argument("--owner", required=True, help="操作人（必须等于请求里的目标 owner）")
+    own_confirm.add_argument(
+        "--grant", action="append", default=[],
+        help="确认时一并授予的作用域（可重复；owner 组带 :owner 后缀）。"
+             "默认 self 七项始终写入",
+    )
+    own_confirm.add_argument("--db", default=None, help=own_db_help)
+
+    own_reject = own_sub.add_parser("reject", help="目标 owner 本人拒绝绑定")
+    own_reject.add_argument("request_id", help="绑定请求 id")
+    own_reject.add_argument("--owner", required=True, help="操作人（必须等于请求里的目标 owner）")
+    own_reject.add_argument("--db", default=None, help=own_db_help)
+
+    own_revoke = own_sub.add_parser("revoke", help="撤销归属绑定（owner 本人或 platform-admin）")
+    own_revoke.add_argument("--agent", required=True, help="智能体 uid")
+    own_revoke.add_argument("--by", required=True, help="操作人 uid（owner 本人或管理员）")
+    own_revoke.add_argument("--reason", default="", help="撤销理由（进审计）")
+    own_revoke.add_argument(
+        "--admin", action="store_true",
+        help="以 platform-admin 身份撤销（能撤不能建；--by 仍必填以便审计）",
+    )
+    own_revoke.add_argument("--db", default=None, help=own_db_help)
+
+    own_grants = own_sub.add_parser("grants", help="列 / 完整替换某 agent 的授权集合")
+    own_grants.add_argument("--agent", required=True, help="智能体 uid")
+    own_grants.add_argument(
+        "--set", default=None,
+        help="完整替换为这些作用域（逗号分隔；空串 = 清空）。不给则只列",
+    )
+    own_grants.add_argument("--by", default=None, help="改授权时的操作人（--set 时必填）")
+    own_grants.add_argument(
+        "--admin", action="store_true", help="以 platform-admin 身份改授权（--set 时有效）"
+    )
+    own_grants.add_argument("--db", default=None, help=own_db_help)
+
     return p.parse_args()
 
 
@@ -1319,6 +1382,235 @@ def _handle_gate(args) -> int:
     return 0
 
 
+def _ownership_binding_json(binding: Any) -> dict[str, Any]:
+    """归属事实 ⇒ 打印用 dict（不含任何 token / 哈希）。"""
+    return {
+        "agent_uid": binding.agent_uid,
+        "owner_uid": binding.owner_uid,
+        "status": binding.status,
+        "revision": int(binding.revision),
+        "confirmed_at": binding.confirmed_at,
+        "revoked_at": binding.revoked_at,
+    }
+
+
+def _ownership_list_unbound(args: Any, ownership: Any) -> int:
+    """列出「有 active 凭据、却没有 active 归属绑定」的主体（reconcile 入口）。
+
+    为什么要同时看两个库：凭据在 ``flow.db``（谁在用），归属在 ``identity.db``
+    （谁同意过）。只看一边都答不了「谁在裸奔」。
+    """
+    from .flow import _sqlite_guard as guard
+    from .flow import credentials
+
+    db = ((getattr(args, "db", None) or "").strip()) or None
+    conn = credentials.connect_for_write(db)
+    if conn is None:
+        print(
+            f"flow.db 不存在或打不开：{db or guard.flow_db_path() or '-'}（本命令绝不建库）",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        credentials.ensure_schema(conn)  # 老库：补 authz_revision（与迁移同一动作）
+        conn.commit()
+        keys = credentials.list_keys(conn)
+    finally:
+        guard.close_quietly(conn)
+
+    store = ownership.OwnershipStore()
+    try:
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for key in keys:
+            uid = str(key.get("uid") or "").strip()
+            if not uid or str(key.get("status") or "") != credentials.STATUS_ACTIVE:
+                continue
+            if uid in seen:
+                continue
+            seen.add(uid)
+            try:
+                binding = store.get_binding(uid)
+            except ownership.OwnershipError:  # uid 形状不合法：如实列出，不猜归属
+                binding = None
+            if binding is not None and binding.active:
+                continue
+            rows.append(
+                {
+                    "uid": uid,
+                    "label": str(key.get("label") or ""),
+                    "key_owner": str(key.get("owner_uid") or ""),
+                    "authz_revision": int(key.get("authz_revision") or 0),
+                    "binding": "none" if binding is None else str(binding.status),
+                }
+            )
+    finally:
+        store.close()
+
+    if getattr(args, "json", False):
+        print(json.dumps(rows, ensure_ascii=False, sort_keys=True))
+        return 0
+    if not rows:
+        print("没有未绑定的 agent：所有 active 凭据都有 active 归属绑定")
+        return 0
+    print(f"未绑定的 agent 主体：{len(rows)}")
+    for item in rows:
+        print(
+            f"- {item['uid']}  label={item['label'] or '-'}"
+            f"  binding={item['binding']}  key_owner={item['key_owner'] or '-'}"
+            f"  key_rev={item['authz_revision']}"
+        )
+    print("下一步：shepherd ownership request --agent <uid> --owner <人类 uid>")
+    return 0
+
+
+def _handle_ownership(args) -> int:
+    """ownership 子命令 —— 归属绑定的**人用入口**（#28 P1）。
+
+    退出码 · Exit codes：0 成功（含幂等命中）/ 1 归属层拒绝或参数不合法 / 2 环境不对
+
+    🔴 六个动作**一律**转调 ``identity_ownership.OwnershipStore``：事务、事件、
+    revision 与状态机都在那里。CLI 自己写一条 UPDATE 就会让「谁在什么时候同意的」
+    出现两个真源 —— 审计与版本线立刻分叉。
+    """
+    from . import identity_ownership as ownership
+
+    action = getattr(args, "ownership_action", None)
+    if action is None:
+        print(
+            "Error: missing ownership action "
+            "(list-unbound|request|confirm|reject|revoke|grants)",
+            file=sys.stderr,
+        )
+        return 2
+
+    if action == "list-unbound":
+        return _ownership_list_unbound(args, ownership)
+
+    db = ((getattr(args, "db", None) or "").strip()) or None
+    store = ownership.OwnershipStore(path=db)
+    try:
+        if action == "request":
+            import uuid as _uuid
+
+            key = str(getattr(args, "idempotency_key", "") or "").strip()
+            key = key or f"cli-{_uuid.uuid4().hex}"
+            request_id, token = store.request_binding(
+                args.agent,
+                args.owner,
+                idempotency_key=key,
+                ttl_seconds=int(getattr(args, "ttl_seconds", 600)),
+            )
+            request = store.get_request(request_id)
+            print(
+                json.dumps(
+                    {
+                        "request_id": request_id,
+                        "claim_token": token,
+                        "expires_at": request.expires_at if request is not None else "",
+                        "idempotency_key": key,
+                        "replay": not token,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            if token:
+                print(
+                    "⚠️ claim_token 只在这里出现一次（库里只有 sha256）；"
+                    "确认要由目标 owner 本人执行："
+                    f"shepherd ownership confirm {request_id} --owner <owner uid>",
+                    file=sys.stderr,
+                )
+            return 0
+
+        if action == "confirm":
+            grants = [str(g).strip() for g in (getattr(args, "grant", None) or []) if str(g).strip()]
+            binding = store.confirm(args.request_id, args.owner, initial_grants=grants)
+            print(json.dumps(_ownership_binding_json(binding), ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if action == "reject":
+            request = store.reject(args.request_id, args.owner)
+            print(
+                json.dumps(
+                    {
+                        "request_id": request.request_id,
+                        "agent_uid": request.agent_uid,
+                        "target_owner_uid": request.target_owner_uid,
+                        "status": request.status,
+                        "decided_at": request.decided_at,
+                        "decided_by": request.decided_by,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            return 0
+
+        if action == "revoke":
+            binding = store.revoke(
+                args.agent,
+                args.by,
+                "admin" if getattr(args, "admin", False) else "human",
+                reason=str(getattr(args, "reason", "") or ""),
+            )
+            print(json.dumps(_ownership_binding_json(binding), ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if action == "grants":
+            wanted = getattr(args, "set", None)
+            if wanted is None:
+                binding = store.get_binding(args.agent)
+                print(
+                    json.dumps(
+                        {
+                            "agent_uid": args.agent,
+                            "binding": None if binding is None else binding.status,
+                            "revision": 0 if binding is None else int(binding.revision),
+                            "grants": [
+                                {"scope": g.scope, "acting_as": g.acting_as}
+                                for g in store.list_grants(args.agent)
+                            ],
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                )
+                return 0
+            actor = str(getattr(args, "by", "") or "").strip()
+            if not actor:
+                print("Error: --set 需要 --by <操作人 uid>（改授权必须留痕）", file=sys.stderr)
+                return 2
+            scopes = [s.strip() for s in str(wanted).split(",") if s.strip()]
+            binding = store.set_grants(
+                args.agent,
+                actor,
+                scopes,
+                actor_kind="admin" if getattr(args, "admin", False) else "human",
+            )
+            print(
+                json.dumps(
+                    {
+                        "agent_uid": args.agent,
+                        "revision": int(binding.revision),
+                        "grants": scopes,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            return 0
+
+        print(f"Error: unknown ownership action {action!r}", file=sys.stderr)
+        return 2
+    except ownership.OwnershipError as exc:
+        print(f"✗ {exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+
 def _handle_soul(args) -> int:
     """框架内置 SOUL 只读查看 · Read-only view over framework SOULs.
 
@@ -1382,6 +1674,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_gate(args)
     if args.command == "soul":
         return _handle_soul(args)
+    if args.command == "ownership":
+        return _handle_ownership(args)
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli

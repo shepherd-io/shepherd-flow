@@ -163,6 +163,20 @@ CODE_IDENTITY_NOT_HUMAN = "identity_not_human"
 CODE_AMBIGUOUS_BINDING = "ambiguous_binding"
 CODE_IDENTITY_BINDING_DANGLING = "identity_binding_dangling"
 CODE_IDENTITY_LEDGER_UNAVAILABLE = "identity_ledger_unavailable"
+#: #28 P1 · 归属运行时 gate 的五个码（真源 ``shepherd.identity_ownership``）。
+#: **都是 403**：调用方已经通过认证、知道自己是谁 —— 拒绝的理由是「你归谁 /
+#: 这个归属还成不成立 / 你有没有这项授权」，不是「你是谁」。
+#:   * ``agent_not_bound``   ⇒ 去申请绑定（``shepherd ownership request``）
+#:   * ``owner_inactive``    ⇒ 归属链上的人没了/停用了（找管理员修数据）
+#:   * ``binding_revoked``   ⇒ 被收回过（先谈，再重新 confirm）
+#:   * ``authz_stale``       ⇒ 凭据不新鲜（重新铸造，不必改代码）
+#:   * ``permission_denied`` ⇒ 绑定有效但这项授权没给（找 owner 勾权限）
+#: 合并成一个 ``forbidden`` 会让客户端不知道下一步做什么。
+CODE_AGENT_NOT_BOUND = "agent_not_bound"
+CODE_OWNER_INACTIVE = "owner_inactive"
+CODE_BINDING_REVOKED = "binding_revoked"
+CODE_AUTHZ_STALE = "authz_stale"
+CODE_PERMISSION_DENIED = "permission_denied"
 
 #: 本服务会发出去的**全部** code（契约测试与 yaml enum 比对用）。
 ENVELOPE_CODES: frozenset[str] = frozenset(
@@ -241,6 +255,12 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_AMBIGUOUS_BINDING,
         CODE_IDENTITY_BINDING_DANGLING,
         CODE_IDENTITY_LEDGER_UNAVAILABLE,
+        # #28 P1 · 归属运行时 gate
+        CODE_AGENT_NOT_BOUND,
+        CODE_OWNER_INACTIVE,
+        CODE_BINDING_REVOKED,
+        CODE_AUTHZ_STALE,
+        CODE_PERMISSION_DENIED,
     }
 )
 
@@ -252,6 +272,18 @@ CONTRACT_DRIFT_CODES: frozenset[str] = frozenset(
 
 #: 本项目角色不足 ⇒ 403；非成员 ⇒ 同样对外 403 语义，但 HTTP 上统一 404。
 _FORBIDDEN_CODES = frozenset({CODE_FORBIDDEN_PROJECT, CODE_FORBIDDEN_ROLE})
+
+#: 归属 gate 的码 ⇒ 一律 403（理由见 code 定义处：调用方身份已知，
+#: 拒的是「归属/授权」，不是「你是谁」）。
+_OWNERSHIP_CODES = frozenset(
+    {
+        CODE_AGENT_NOT_BOUND,
+        CODE_OWNER_INACTIVE,
+        CODE_BINDING_REVOKED,
+        CODE_AUTHZ_STALE,
+        CODE_PERMISSION_DENIED,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -338,6 +370,12 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_AMBIGUOUS_BINDING: "this external identity is claimed by more than one uid",
     CODE_IDENTITY_BINDING_DANGLING: "a binding points at an unknown uid",
     CODE_IDENTITY_LEDGER_UNAVAILABLE: "identity ledger is unreadable",
+    # #28 P1 · 归属运行时 gate
+    CODE_AGENT_NOT_BOUND: "agent has no active ownership binding; ask the owner to confirm one",
+    CODE_OWNER_INACTIVE: "the agent's owner is missing or not active",
+    CODE_BINDING_REVOKED: "agent ownership was revoked; re-confirm the binding",
+    CODE_AUTHZ_STALE: "credential predates the current ownership revision; mint a new key",
+    CODE_PERMISSION_DENIED: "the agent is not granted this scope",
 }
 
 
@@ -408,6 +446,24 @@ def forbidden_role(
         http_status=403,
         details=dict(details or {"reason": reason, "failed_level": level}),
         audit_details={"reason": reason, "failed_level": level, "project_id": project_id},
+    )
+
+
+def ownership_denied(reason: str, *, level: str = "ownership") -> ApiError:
+    """**归属 / 授权**层面的拒绝 ⇒ 403（不是 404，也不是 401）。
+
+    为什么是 403 而不是 404：调用方已经通过认证、也（通常）是项目成员 —— 拒绝
+    的理由是「你归谁 / 归属还有效吗 / 你有没有这项授权」，都属于**调用方自己的
+    状态**，没有别人的信息可保护。用 404 只会让他以为 URL 写错了。
+
+    ``details.reason`` 就是稳定码本身（``agent_not_bound`` / ``owner_inactive`` /
+    ``binding_revoked`` / ``authz_stale`` / ``permission_denied``）——
+    客户端按 code 分支即可，不需要读文案。
+    """
+    return ApiError(
+        code=reason,
+        http_status=403,
+        details={"reason": reason, "failed_level": level},
     )
 
 
@@ -522,6 +578,8 @@ def from_subject_code(code: str, *, level: str, project_id: str = "") -> ApiErro
         return token_expired("authz_epoch")
     if code == CODE_FORBIDDEN_ROLE:
         return forbidden_role(code, level=level, project_id=project_id)
+    if code in _OWNERSHIP_CODES:
+        return ownership_denied(code, level=level)
     if code in _FORBIDDEN_CODES:
         return project_hidden(code, level=level, project_id=project_id)
     if code == CODE_PROJECT_NOT_FOUND:
@@ -534,7 +592,12 @@ def from_subject_code(code: str, *, level: str, project_id: str = "") -> ApiErro
 
 
 __all__ = [
+    "CODE_AUTHZ_STALE",
+    "CODE_BINDING_REVOKED",
+    "CODE_OWNER_INACTIVE",
+    "CODE_PERMISSION_DENIED",
     "CODE_AMBIGUOUS_BINDING",
+    "CODE_AGENT_NOT_BOUND",
     "CODE_ACCEPTANCE_CLOSED",
     "CODE_ACCEPTANCE_NOT_FOUND",
     "CODE_ACCOUNT_DISABLED",
@@ -604,6 +667,7 @@ __all__ = [
     "not_implemented",
     "offset_not_supported",
     "operation_not_found",
+    "ownership_denied",
     "project_hidden",
     "story_hidden",
     "token_expired",

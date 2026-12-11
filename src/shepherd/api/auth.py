@@ -46,6 +46,9 @@ class Authenticated:
     authz_epoch: int = 0
     owner_uid: str = ""
     kind: str = ""
+    #: 签发时的绑定版本（040）：命令服务重新核验时必须原样带过去，
+    #: 否则「认证过了、命令层再判一次」会拿 0 去比绑定版本 ⇒ 全部 authz_stale。
+    authz_revision: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -56,6 +59,7 @@ class Authenticated:
             "authz_epoch": self.authz_epoch,
             "owner_uid": self.owner_uid,
             "kind": self.kind,
+            "authz_revision": self.authz_revision,
         }
 
 
@@ -116,6 +120,7 @@ def _row_to_facts(row: sqlite3.Row) -> dict[str, Any]:
         "aud": text("aud"),
         "status": text("status") or credential_store.STATUS_ACTIVE,
         "authz_epoch": number("authz_epoch") or 0,
+        "authz_revision": number("authz_revision") or 0,
         "expires_at_ms": number("expires_at_ms"),
         "revoked_at_ms": number("revoked_at_ms"),
     }
@@ -160,6 +165,7 @@ def resolve_credential(
         authz_epoch=int(facts["authz_epoch"]),
         verified=True,
         owner_uid=facts["owner_uid"],
+        authz_revision=int(facts["authz_revision"]),
     )
 
 
@@ -202,6 +208,7 @@ def authenticate(
         authz_epoch=credential.authz_epoch,
         owner_uid=subject.owner_uid,
         kind=subject.kind,
+        authz_revision=int(credential.authz_revision or 0),
     )
 
 

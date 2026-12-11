@@ -49,8 +49,10 @@ class CmdWorld:
         self.conn = conn
         self.path = path
         self.cred = {
-            AGENT_A: subjects.Credential(AGENT_A, key_label="k-a", device_label="box-a"),
-            MAINT: subjects.Credential(MAINT, key_label="k-m"),
+            AGENT_A: subjects.Credential(
+                AGENT_A, key_label="k-a", device_label="box-a", authz_revision=1
+            ),
+            MAINT: subjects.Credential(MAINT, key_label="k-m", authz_revision=1),
         }
 
     def one(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Row:
@@ -110,6 +112,7 @@ def world(tmp_path, monkeypatch):
     fx.add_project(conn, PRJ)
     for uid in (AGENT_A, MAINT, "agent-b"):
         fx.add_account(conn, uid)
+        fx.bind_agent(uid, "human-h1")  # #28 P1 · 归属绑定（版本 1）
     fx.add_member(conn, AGENT_A, "developer")
     fx.add_member(conn, MAINT, "maintainer")
     try:

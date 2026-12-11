@@ -61,9 +61,11 @@ def _project(world: World) -> None:
 def _token(world: World, uid: str, *, role: str, owner: str) -> str:
     """铸凭据 + 登记归属 + 项目成员。
 
-    ``World.mint()`` 会先用空 ``owner_uid`` 写一行账号（INSERT OR REPLACE），所以归属
-    必须在 ``mint`` **之后**覆盖 —— 否则验收独立性判据拿到的是「归属不可得」。
+    #28 P1 起智能体凭据的 ``owner_uid`` 由**归属绑定**派生（不再由铸凭据时传入），
+    所以绑定必须**先**建：``bind_agent`` → ``mint``。``add_account(owner_uid=...)``
+    仍然要写 —— 老路径的账号归属是另一条证据链（验收独立性读不到凭据时用它兜底）。
     """
+    world.bind_agent(uid, owner)
     token = world.mint(uid, label=uid)
     world.add_account(uid, owner_uid=owner)
     world.add_member(uid, role, project_id=PRJ)
@@ -470,7 +472,7 @@ def test_one_shot_accept_writes_the_same_rows_as_the_two_step_flow(world: World)
     delivery = _live_delivery(world, developer)
 
     result = commands.accept(
-        subjects.Credential(UID_B, key_label="k-b", verified=True),
+        subjects.Credential(UID_B, key_label="k-b", verified=True, authz_revision=1),
         delivery_id=delivery["delivery_id"],
         path=world.db_path,
     )

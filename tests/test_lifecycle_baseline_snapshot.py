@@ -218,7 +218,7 @@ class Env:
     def __init__(self, conn: sqlite3.Connection, path: str) -> None:
         self.conn = conn
         self.path = path
-        self.dev = subjects.Credential(DEV, key_label="k-dev")
+        self.dev = subjects.Credential(DEV, key_label="k-dev", authz_revision=1)
         self.owner = subjects.Credential(OWNER, key_label="k-owner")
 
     def create(self, *, project_id: str = PRJ, title: str = "issue") -> str:
@@ -250,6 +250,7 @@ def env(tmp_path, monkeypatch):
     conn = fx.make_db(path)
     fx.add_project(conn, PRJ)
     fx.add_account(conn, DEV, owner_uid=OWNER)
+    fx.bind_agent(DEV, OWNER)  # #28 P1 · 归属绑定（版本 1）
     fx.add_account(conn, OWNER, kind="human")
     fx.add_member(conn, DEV, "developer", project_id=PRJ)
     fx.add_member(conn, OWNER, "owner", project_id=PRJ)

@@ -391,6 +391,9 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("issues", "archived_override_reason", "TEXT NOT NULL DEFAULT ''"),
     # 030（归属适配：验收独立性判据的责任主体；存量行默认空串 = 未登记，fail closed）
     ("agent_keys", "owner_uid", "TEXT NOT NULL DEFAULT ''"),
+    # 040（归属 P1：凭据记住签发时的绑定 revision。存量行 0 = 本列存在之前签发
+    # ⇒ 运行时 gate 判 authz_stale，reconcile 路径是重新申请绑定 + 重新铸造）
+    ("agent_keys", "authz_revision", "INTEGER NOT NULL DEFAULT 0"),
     # 031（实例固定模板版本：绑定时刻的快照；存量行默认空串 = 老行，读侧标 legacy）
     ("issue_flow_bindings", "flow_version", "TEXT NOT NULL DEFAULT ''"),
     ("issue_flow_bindings", "flow_digest", "TEXT NOT NULL DEFAULT ''"),
@@ -2143,7 +2146,11 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           authz_epoch   INTEGER NOT NULL DEFAULT 0,
           created_at_ms INTEGER NOT NULL,
           expires_at_ms INTEGER,
-          revoked_at_ms INTEGER
+          revoked_at_ms INTEGER,
+          -- 040：签发时读到的 agent_ownership.revision（运行时 gate 的判据，见
+          -- docs/design/agent-ownership.md §三）。存量行 0 = 本列存在之前签发。
+          -- 🔴 只能由 credentials.mint_key() 写；放在表尾与 ALTER 追加位置一致。
+          authz_revision INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_agent_keys_uid ON agent_keys(uid, status);
 

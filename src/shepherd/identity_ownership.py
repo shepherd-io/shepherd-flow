@@ -146,6 +146,60 @@ REASON_MAX = 512
 #: 幂等键长度上限。
 KEY_MAX = 200
 
+#: ``flow`` 的动作名 ⇒ 归属作用域（P1 的 grant 判定用）· Action → ownership scope.
+#:
+#: 为什么需要这张表：``flow/authz.ACTION_MIN_ROLE`` 的动作是**项目内的细动作**
+#: （``task:reassign`` / ``acceptance:verdict`` …），而归属授权是**资源域级**的
+#: （``task:manage``）。两级都要判，所以细动作必须先归到域，再问「这个 agent
+#: 有没有这项域授权」。表覆盖 ``ACTION_MIN_ROLE`` 全部键（``tests/
+#: test_flow_ownership_gate.py`` 逐键断言，漏一个就红），未知动作**不映射** ——
+#: 那种调用本来就会在 ``project_authorized`` 级判 ``unknown_action``。
+#:
+#: 口径（与权限模型 §三 一致）：
+#:   * 写动作归 ``write``（``issue:assign`` / ``issue:bind_flow`` 也是改工作项结构）；
+#:   * 派发 / 改派 / 改状态 / 验收别人的交付 / Flow Gate 判定归 ``task:manage``；
+#:   * 归档、删除、覆盖 Gate 归 ``issue:archive``（高危单独列，不塞进 write）；
+#:   * ``project:delete`` 归 ``project:write`` 的同域但**永不可授予** ⇒ 智能体一律拒。
+ACTION_SCOPES: dict[str, str] = {
+    "project:read": "project:read",
+    "project:update": "project:write",
+    "project:member_manage": "project:write",
+    "project:delete": "project:delete",
+    "version:read": "project:read",
+    "version:manage": "version:manage",
+    "issue:read": "issue:read",
+    "story:read": "issue:read",
+    "issue:create": "issue:write",
+    "story:create": "issue:write",
+    "bug:create": "issue:write",
+    "issue:comment": "issue:write",
+    "story:comment": "issue:write",
+    "issue:assign": "issue:write",
+    "issue:set_target_version": "issue:write",
+    "issue:bind_flow": "issue:write",
+    "issue:archive": "issue:archive",
+    "story:archive": "issue:archive",
+    "issue:delete": "issue:archive",
+    "issue:override_gate": "issue:archive",
+    "story:override_gate": "issue:archive",
+    "task:read_own": "task:read_own",
+    "task:claim": "task:work",
+    "delivery:submit": "task:work",
+    "task:read": "task:manage",
+    "task:dispatch": "task:manage",
+    "task:reassign": "task:manage",
+    "task:update_status": "task:manage",
+    "delivery:reject": "task:manage",
+    "acceptance:accept": "task:manage",
+    "acceptance:verdict": "task:manage",
+    "issue:gate_decide": "task:manage",
+}
+
+
+def action_scope(action: str) -> str:
+    """动作 ⇒ 归属作用域；未知动作 ⇒ ``""``（不猜一个域出来）。"""
+    return ACTION_SCOPES.get(str(action or "").strip(), "")
+
 # ── 稳定错误码（P2 的 HTTP 层据此映射状态码，别改字面量）──────────────
 CODE_OWNERSHIP_EXISTS = "ownership_exists"
 CODE_REQUEST_NOT_FOUND = "request_not_found"
@@ -163,6 +217,15 @@ CODE_INVALID_TARGET_OWNER = "invalid_target_owner"
 CODE_INVALID_TTL = "invalid_ttl"
 CODE_INVALID_IDEMPOTENCY_KEY = "invalid_idempotency_key"
 
+# ── 运行时 gate 的判定码（P1；api/errors.py 把它们翻成 403，别改字面量）──────
+#: 没有 active 绑定（含「从来未申请」与「撤销后还没重新确认」两种）。
+#: 与 ``CODE_NOT_OWNER`` 的区别：后者是「操作人不是 owner」，这里是「这个 agent 没主」。
+CODE_OWNER_INACTIVE = "owner_inactive"
+CODE_BINDING_REVOKED = "binding_revoked"
+CODE_AUTHZ_STALE = "authz_stale"
+CODE_PERMISSION_DENIED = "permission_denied"
+
+
 
 class OwnershipError(IdentityStoreError):
     """归属层的显式失败。``code`` 稳定，``message`` 可直接给使用者看。"""
@@ -171,6 +234,25 @@ class OwnershipError(IdentityStoreError):
         super().__init__(message or code)
         self.code = code
         self.message = message or code
+
+
+class OwnershipRequired(OwnershipError):
+    """**签发 gate 的拒绝**：这个主体是智能体，却没有 active 归属绑定。
+
+    为什么单独一个类：``flow/credentials.py::mint_key()`` 的调用方（运维 CLI、
+    P2 的申请端点、测试夹具）需要**按类型**分支 —— 「没绑定」是可补救的业务前置
+    （先 request + confirm 再来），不是参数错误，也不是库里坏了。``code`` 固定
+    ``agent_not_bound``，运行时 gate 用的是同一个字面量（同一件事一个码）。
+    """
+
+    def __init__(self, agent_uid: str, message: str = "") -> None:
+        detail = message or (
+            f"智能体 {agent_uid} 没有 active 归属绑定，拒绝签发/校验凭据"
+            "（先 `shepherd ownership request --agent ... --owner ...` 再 confirm）"
+        )
+        super().__init__(CODE_AGENT_NOT_BOUND, detail)
+        self.agent_uid = str(agent_uid or "").strip()
+
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -271,6 +353,150 @@ def _grant_from_row(row: sqlite3.Row) -> Grant:
         granted_by=str(row["granted_by"] or ""),
         granted_at=str(row["granted_at"] or ""),
     )
+
+
+# ══════════════════════════════════════════════════════════════════
+#  只读取数 —— 运行时 gate / 签发 gate 用（P1）
+# ══════════════════════════════════════════════════════════════════
+#
+# 为什么单独放一层：``flow/subjects.py``（每次请求）与 ``flow/credentials.py``
+# （每次铸凭据）都在**读**归属事实，但它们**不能**构造 ``OwnershipStore`` ——
+# 那个构造会 ``CREATE TABLE``（读路径建库是灾难：只读副本 / 只读挂载都会炸）。
+# 所以写入口只有 :class:`OwnershipStore`，读入口是下面这几个无副作用函数，
+# 两边共用**同一份 SQL**（这里就是唯一真源）。
+
+#: 账号事实可能落在两张表上，按顺序探测（都只读）· Account tables, in order.
+ACCOUNT_TABLES: tuple[str, ...] = ("accounts", "identities")
+
+
+def open_identity_db(path: str | None = None) -> sqlite3.Connection | None:
+    """打开**已存在**的身份账本（只读，**绝不建库**）；不存在 ⇒ ``None``。
+
+    与 ``flow/_sqlite_guard.connect_existing`` 同一口径，但这里按身份库路径解析
+    （:func:`shepherd.identity_store.get_identity_db_path`），不猜 flow.db。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    try:
+        from .identity_store import get_identity_db_path
+    except Exception:  # pragma: no cover - 极端 import 环
+        return None
+    resolved = path or get_identity_db_path()
+    return guard.connect_existing(resolved)
+
+
+def load_binding(conn: sqlite3.Connection, agent_uid: str) -> Ownership | None:
+    """从**已有连接**读一条归属事实（任何状态都返回）· Read one binding row."""
+    row = conn.execute(
+        "SELECT * FROM agent_ownership WHERE agent_uid = ?", (str(agent_uid or "").strip(),)
+    ).fetchone()
+    return _ownership_from_row(row) if row is not None else None
+
+
+def binding_of(agent_uid: str, *, path: str | None = None) -> Ownership | None:
+    """按 uid 读归属事实（自己开只读账本）；账本不存在 / 读不到 ⇒ ``None``。
+
+    ``None`` 的语义是「**没有可用的归属事实**」—— 运行时 gate 一律按
+    ``agent_not_bound`` fail closed，调用方不得把 ``None`` 当成「放行」。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    conn = open_identity_db(path)
+    if conn is None:
+        return None
+    try:
+        if not guard.has_table(conn, "agent_ownership"):
+            return None
+        return load_binding(conn, agent_uid)
+    finally:
+        guard.close_quietly(conn)
+
+
+def has_grant_in(
+    conn: sqlite3.Connection,
+    agent_uid: str,
+    scope: str,
+    acting_as: str = "self",
+    *,
+    imply_write: bool = True,
+) -> bool:
+    """这个 agent 在**这条连接**上有没有这项授权（只看授权表）。
+
+    「写隐含读」在 SQL 层展开：问 ``read`` 时同域的 ``write`` 也算有；
+    问 ``write`` 只认 ``write``（见设计 §四）。
+    """
+    value = str(scope or "").strip()
+    acting = str(acting_as or "").strip().lower()
+    canonical = scope_acting_as(value)
+    if not canonical or acting != canonical:
+        return False
+    probes = [(value, acting)]
+    if imply_write:
+        probes.extend(
+            (write, acting) for write, read in WRITE_IMPLIES_READ.items() if read == value
+        )
+    for probe_scope, probe_acting in probes:
+        row = conn.execute(
+            "SELECT 1 FROM agent_permission_grants"
+            " WHERE agent_uid = ? AND scope = ? AND acting_as = ?",
+            (str(agent_uid or "").strip(), probe_scope, probe_acting),
+        ).fetchone()
+        if row is not None:
+            return True
+    return False
+
+
+def subject_facts(
+    uid: str, *, conn: sqlite3.Connection | None = None
+) -> tuple[str, str]:
+    """某主体的 ``(kind, status)`` —— 先查给定连接，再查身份账本；查不到 ⇒ ``("", "")``。
+
+    为什么归属层要读这个：运行时 gate 只对 ``kind='agent'`` 生效，而「这是什么
+    主体」的真相在身份账本（``identities.kind``；老库可能还有 ``accounts``）。
+    查不到就返回空 —— 调用方**不得**把空当成任何一种 kind。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    target = str(uid or "").strip()
+    if not target:
+        return "", ""
+    ledgers: list[sqlite3.Connection] = []
+    if conn is not None:
+        ledgers.append(conn)
+    ledger = open_identity_db()
+    if ledger is not None and ledger is not conn:
+        ledgers.append(ledger)
+    try:
+        for db in ledgers:
+            for table in ACCOUNT_TABLES:
+                columns = guard.table_columns(db, table)
+                if not columns or "uid" not in columns:
+                    continue
+                kind_expr = "kind" if "kind" in columns else "''"
+                status_expr = "status" if "status" in columns else "''"
+                try:
+                    row = db.execute(
+                        f"SELECT {kind_expr} AS kind, {status_expr} AS status"
+                        f" FROM {table} WHERE uid = ?",
+                        (target,),
+                    ).fetchone()
+                except sqlite3.Error:  # 脏表按「查不到」处理，不打断判定
+                    continue
+                if row is not None:
+                    return (
+                        str(row["kind"] or "").strip().lower(),
+                        str(row["status"] or "").strip().lower(),
+                    )
+        return "", ""
+    finally:
+        if ledger is not None and ledger is not conn:
+            guard.close_quietly(ledger)
+
+
+def is_agent(uid: str, *, conn: sqlite3.Connection | None = None) -> bool:
+    """``uid`` 在身份账本里是不是智能体（``kind='agent'``）。"""
+    return subject_facts(uid, conn=conn)[0] == "agent"
+
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -430,10 +656,8 @@ def _event(
 
 
 def _ownership_row(conn: sqlite3.Connection, agent_uid: str) -> Ownership | None:
-    row = conn.execute(
-        "SELECT * FROM agent_ownership WHERE agent_uid = ?", (agent_uid,)
-    ).fetchone()
-    return _ownership_from_row(row) if row is not None else None
+    """事务内读一条绑定（SQL 与只读路径共用 :func:`load_binding`）。"""
+    return load_binding(conn, agent_uid)
 
 
 def _request_row(conn: sqlite3.Connection, request_id: str) -> OwnershipRequest | None:
@@ -1052,34 +1276,21 @@ class OwnershipStore:
             agent = _uid(agent_uid, "agent_uid")
         except OwnershipError:
             return False
-        value = str(scope or "").strip()
-        acting = str(acting_as or "").strip().lower()
-        canonical = scope_acting_as(value)
-        if not canonical or acting != canonical:
-            return False
-        probes = [(value, acting)]
-        if imply_write:
-            # 「写隐含读」⇒ 问 read 时，持有同域的 write 也算有；问 write 时只看 write。
-            probes.extend(
-                (write, acting) for write, read in WRITE_IMPLIES_READ.items() if read == value
-            )
-        for probe_scope, probe_acting in probes:
-            row = self.store.connection.execute(
-                "SELECT 1 FROM agent_permission_grants"
-                " WHERE agent_uid = ? AND scope = ? AND acting_as = ?",
-                (agent, probe_scope, probe_acting),
-            ).fetchone()
-            if row is not None:
-                return True
-        return False
+        return has_grant_in(
+            self.store.connection, agent, scope, acting_as, imply_write=imply_write
+        )
 
 
 __all__ = [
+    "ACCOUNT_TABLES",
     "ACTING_AS",
     "ACTOR_KINDS",
+    "ACTION_SCOPES",
     "CODE_ACTING_AS_MISMATCH",
     "CODE_AGENT_NOT_BOUND",
     "CODE_ALREADY_DECIDED",
+    "CODE_AUTHZ_STALE",
+    "CODE_BINDING_REVOKED",
     "CODE_INVALID_ACTOR_KIND",
     "CODE_INVALID_IDEMPOTENCY_KEY",
     "CODE_INVALID_TARGET_OWNER",
@@ -1088,10 +1299,19 @@ __all__ = [
     "CODE_NOT_OWNER",
     "CODE_NOT_TARGET_OWNER",
     "CODE_OWNERSHIP_EXISTS",
+    "CODE_OWNER_INACTIVE",
+    "CODE_PERMISSION_DENIED",
     "CODE_REQUEST_EXPIRED",
     "CODE_REQUEST_NOT_FOUND",
     "CODE_SCOPE_NOT_GRANTABLE",
     "CODE_UNKNOWN_SCOPE",
+    "action_scope",
+    "binding_of",
+    "has_grant_in",
+    "is_agent",
+    "load_binding",
+    "open_identity_db",
+    "subject_facts",
     "DEFAULT_SELF_GRANTS",
     "DEFAULT_TTL_SECONDS",
     "EVENT_ACTIONS",
@@ -1106,6 +1326,7 @@ __all__ = [
     "Ownership",
     "OwnershipError",
     "OwnershipRequest",
+    "OwnershipRequired",
     "OwnershipStore",
     "hash_token",
     "normalize_grants",
