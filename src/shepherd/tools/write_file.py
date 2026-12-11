@@ -14,11 +14,11 @@ from __future__ import annotations
 
 from .tool_policy import CLASS_EXECUTE, RISK_SAFE_WRITE, declare
 
-import os
 from pathlib import Path
 from typing import Any
 
 from ..flow import project_context
+from ..paths import get_workspace_path
 from ..security.self_guard import (
     audit_block,
     check_path,
@@ -30,7 +30,7 @@ from .syntax_check import check_syntax, error_fingerprints
 
 def _workspace_dir() -> Path:
     """Return the workspace root, creating it if necessary."""
-    ws = Path(os.environ.get("SHEPHERD_WORKSPACE", "/tmp/shepherd_ws"))
+    ws = Path(get_workspace_path())
     ws.mkdir(parents=True, exist_ok=True)
     return ws
 

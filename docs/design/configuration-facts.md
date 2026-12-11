@@ -84,7 +84,7 @@
 | `memory.imprint.model` | str | "" | （块级变量键动态读取，无精确行号） | startup | agent | gateway/run_feishu.py 模块导入期读成 _imprint_settings |
 | `memory.imprint.skill_candidates` | bool | true | src/shepherd/gateway/imprint_async.py:123 | live | agent | gateway/imprint_async.py::imprint_exit_b_enabled 每次经 load_feature_flag 读 |
 | `memory.imprint.timeout_seconds` | float | 60.0 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
-| `model.api_key_env` | str | — | src/shepherd/config_validator.py:965, src/shepherd/core/llm.py:225, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:120 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
+| `model.api_key_env` | str | — | src/shepherd/config_validator.py:965, src/shepherd/core/llm.py:225, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
 | `model.base_url` | str | — | src/shepherd/config_validator.py:334 | startup | human | 端点覆盖（缺省走 providers 注册表） |
 | `model.compress_threshold` | float | — | src/shepherd/config_validator.py:847, src/shepherd/context/window.py:411 | startup | none | 只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set |
 | `model.context_length` | int\|null | null | src/shepherd/config_validator.py:863, src/shepherd/context/window.py:234 | startup | human | 内置默认 null（窗口是模型属性，不由框架编一个数）；消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析 |

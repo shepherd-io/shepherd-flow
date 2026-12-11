@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..flow import project_context
+from ..paths import get_workspace_path
 from ..security.self_guard import (
     audit_block,
     check_command,
@@ -47,7 +48,7 @@ from .tool_limits import (
 
 def _workspace_dir() -> Path:
     """Return the workspace root, creating it if necessary."""
-    ws = Path(os.environ.get("SHEPHERD_WORKSPACE", "/tmp/shepherd_ws"))
+    ws = Path(get_workspace_path())
     ws.mkdir(parents=True, exist_ok=True)
     return ws
 

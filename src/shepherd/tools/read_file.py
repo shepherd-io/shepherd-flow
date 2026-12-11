@@ -45,6 +45,7 @@ from typing import Any
 
 from .. import config_loader as _config_loader
 from ..flow import project_context
+from ..paths import get_workspace_path
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +175,7 @@ def _human_size(num_bytes: int) -> str:
 
 def _workspace_dir() -> Path:
     """Return the workspace root, creating it if necessary."""
-    ws = Path(os.environ.get("SHEPHERD_WORKSPACE", "/tmp/shepherd_ws"))
+    ws = Path(get_workspace_path())
     ws.mkdir(parents=True, exist_ok=True)
     return ws
 
