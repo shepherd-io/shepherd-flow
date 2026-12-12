@@ -1058,7 +1058,11 @@ def approval_view(row: Any) -> dict | None:
         "created_at": _clip(row.get("created_at"), 32),
         "expires_at": _clip(row.get("expires_at"), 32),
         "status": _clip(row.get("status"), 16) or "pending",
+        # 审批人：机器键（审计精确回查）+ 名字（展示）+ 动作（标题兜底）。
+        # 名字缺失 ⇒ 卡片按 `decided_by` 打掩码，绝不把 36 位 id 原样端上页面。
         "decided_by": _clip(row.get("decided_by"), 128),
+        "decided_by_name": _clip(row.get("decided_by_name"), 128),
+        "action": _clip(row.get("action"), 64),
         "decided_at": _clip(row.get("decided_at"), 32),
         "choice": _clip(row.get("choice"), 64),
     }

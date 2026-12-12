@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from src.shepherd.approval.adapters import FeishuApprovalAdapter
+from src.shepherd.gateway import people_lookup
 
 RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
 SOURCE = RUN_FEISHU.read_text(encoding="utf-8")
@@ -56,6 +57,10 @@ def _extract_functions(names):
         "FeishuApprovalAdapter": FeishuApprovalAdapter,
         # 名字缓存（v2）：_remember_sender_name / _display_name 引用共享 dict
         "_sender_name_cache": {},
+        # 名字解析链（真源）：_display_name → resolve_display_name；
+        # _resolve_approval_and_notify → decided_by_display（快照优先 + 实时解析）
+        "resolve_display_name": people_lookup.display_name,
+        "decided_by_display": people_lookup.decided_by_display,
     }
     exec(compile(mod, f"<rf:{names}>", "exec"), ns)
     return ns
@@ -122,8 +127,8 @@ class _FakeEngine:
     def get(self, approval_id):
         return self._req
 
-    async def resolve(self, approval_id, decision, decided_by=""):
-        self.resolved.append((approval_id, decision, decided_by))
+    async def resolve(self, approval_id, decision, decided_by="", decided_by_name=""):
+        self.resolved.append((approval_id, decision, decided_by, decided_by_name))
         if self._req is not None and self._req.id == approval_id:
             self._req.status = "approved" if decision == "approve" else "rejected"
         return decision == "approve"
@@ -199,7 +204,7 @@ class TestApprovalEngineDispatch:
                 }
             })
         ))
-        assert eng.resolved == [("apv-new-2", "approve", "ou_user1")]
+        assert eng.resolved == [("apv-new-2", "approve", "ou_user1", "ou_user1")]
         assert adp.sent_resolved == [], "v2: 不再发送复述消息（resolved card 已展示决策）"
 
     def test_str_value_routes_to_engine(self):

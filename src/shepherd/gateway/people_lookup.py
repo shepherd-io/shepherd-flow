@@ -169,6 +169,165 @@ def resolve_person(
     return [ref for _score_value, _how, ref in ordered[: max(1, int(limit))]]
 
 
+# ── 显示名 · Display name ──────────────────────────────────────────────────
+#
+# 审批卡要回答「**是谁**批的」，但它不是审计凭证 —— 审计用库里的机器键
+# （``approval_requests.decided_by``：飞书 open_id / 机器键），精确回查。
+# 卡片上放名字；拿不到名字就放**掩码**，绝不放完整 36 位 open_id：
+# 那串东西对人不携带任何信息，还会把版面撑破。
+#
+# 解析是**三级链**（:func:`display_name`）：进程缓存 → 人员库 → 掩码。
+# 为什么分「深链 / 浅链」：深链要扫 ``messages``（无界增长的表），只能放在
+# 后台线程；卡片回调的同步路径必须立刻返回，只能用浅链（进程缓存 +
+# ``chat_members_cache`` 主键读，O(1)）。
+
+#: 掩码保留位：前 6 + ``…`` + 后 4（``ou_04b4…d07``）
+_MASK_HEAD = 6
+_MASK_TAIL = 4
+
+
+def mask_person_id(raw: str) -> str:
+    """机器键 ⇒ 人可看的掩码 · Mask a machine key (``ou_04b4…d07``).
+
+    短键（≤ 12 字符，如 ``u_1`` / ``audit:P2``）**原样返回** —— 它们本来就
+    一眼能读，打码只会让人猜不出是谁。
+    """
+    s = str(raw or "").strip()
+    if not s or len(s) <= _MASK_HEAD + _MASK_TAIL + 2:
+        return s
+    return f"{s[:_MASK_HEAD]}…{s[-_MASK_TAIL:]}"
+
+
+def _ro_connect(path: str) -> sqlite3.Connection | None:
+    """只读打开（不建库、不建副文件）· Open read-only, never create."""
+    if not os.path.exists(path):
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return None
+    return conn
+
+
+def _member_cache_name(
+    open_id: str, chat_id: str, *, db_path: str | None = None
+) -> str:
+    """``chat_members_cache`` 主键读（chat_id + open_id）—— **只查主键**.
+
+    这是浅链能做的唯一一次库访问：``(chat_id, open_id)`` 是主键，代价与表大小
+    无关。**不**扫 ``messages`` —— 那是深链的事，只在后台线程做。
+    """
+    if not open_id or not chat_id:
+        return ""
+    conn = _ro_connect(_db_path(db_path))
+    if conn is None:
+        return ""
+    try:
+        row = conn.execute(
+            "SELECT name FROM chat_members_cache WHERE chat_id = ? AND open_id = ? LIMIT 1",
+            (chat_id, open_id),
+        ).fetchone()
+    except sqlite3.Error:
+        return ""
+    finally:
+        conn.close()
+    return str(row["name"] or "").strip() if row else ""
+
+
+def _person_name(open_id: str, chat_id: str, *, db_path: str | None = None) -> str:
+    """深链：``resolve_person`` 里 ``matched_by == "open_id"`` 的那条名字.
+
+    只认**按 open_id 精确命中**的条目：名字检索（``name_exact`` 等）出来的
+    候选是「重名可能有歧义」的东西，不能拿来当某个具体决策人的名字。
+    """
+    for ref in resolve_person(open_id, chat_id=chat_id, db_path=db_path, limit=5):
+        if ref.matched_by == "open_id":
+            name = str(ref.name or "").strip()
+            if name:
+                return name
+    return ""
+
+
+def display_name(
+    open_id: str,
+    *,
+    chat_id: str = "",
+    cache: dict[str, str] | None = None,
+    deep: bool = True,
+    db_path: str | None = None,
+) -> str:
+    """open_id / 机器键 ⇒ 显示名 · Machine key → human-readable name.
+
+    解析顺序（命中即返回）:
+
+    1. ``cache``（进程内的 ``open_id → name``，消息事件 / 回调 operator 收集）；
+    2. ``chat_members_cache`` 主键读（``chat_id`` + ``open_id``，O(1)）；
+    3. ``deep=True`` 时再走 :func:`resolve_person`（会扫 ``messages``）；
+    4. 掩码 :func:`mask_person_id`（``ou_04b4…d07``）。
+
+    **绝不回退完整机器键**：第 4 步是终点，不是「回退 open_id」。
+    解析到的名字会回填 ``cache``（下次直接命中第 1 步）。
+
+    Args:
+        chat_id: 限定群（成员缓存按群存）；空 ⇒ 跳过第 2 步
+        cache: 进程内缓存 dict（可写，命中/解析成功会回填）
+        deep: 是否允许扫 ``messages``。**卡片回调的同步路径传 False**，
+            后台线程传 True
+    """
+    key = str(open_id or "").strip()
+    if not key:
+        return ""
+    if cache is not None:
+        hit = str(cache.get(key) or "").strip()
+        if hit:
+            return hit
+    cid = str(chat_id or "").strip()
+    name = _member_cache_name(key, cid, db_path=db_path)
+    if not name and deep:
+        name = _person_name(key, cid, db_path=db_path)
+    if name:
+        if cache is not None:
+            cache[key] = name
+        return name
+    return mask_person_id(key)
+
+
+def decided_by_display(
+    decided_by: str,
+    decided_by_name: str = "",
+    *,
+    chat_id: str = "",
+    cache: dict[str, str] | None = None,
+    deep: bool = True,
+    db_path: str | None = None,
+    mask_fallback: bool = True,
+) -> str:
+    """审批人显示名 · Name of the person who decided.
+
+    **快照优先**：``decided_by_name`` 是决策当时落库的名字，重启后仍然有效，
+    也尊重「当时那个人叫什么」（改名后旧卡不回改）。
+    空快照 = 本列存在之前的老行 ⇒ **实时解析**，不显示空串。
+
+    ``mask_fallback=False``：解析不到名字时返回空串（**落快照专用**）。
+    快照里只存真名字；存掩码会让以后永远不再尝试解析，等于把「不知道」
+    固化成「叫 ou_04b4…d07」。
+    """
+    name = str(decided_by_name or "").strip()
+    if name:
+        return name
+    shown = display_name(
+        decided_by, chat_id=chat_id, cache=cache, deep=deep, db_path=db_path
+    )
+    if (
+        not mask_fallback
+        and shown != str(decided_by or "").strip()
+        and shown == mask_person_id(decided_by)
+    ):
+        return ""
+    return shown
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="按名字 / open_id / uid 反查一个人")
     parser.add_argument("query", help="名字、ou_ 开头的 open_id，或 16 位 uid")

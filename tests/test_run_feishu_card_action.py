@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from src.shepherd.approval.adapters import FeishuApprovalAdapter as _RealFeishuApprovalAdapter
+from src.shepherd.gateway import people_lookup as _people_lookup
 
 RUN_FEISHU = Path(__file__).resolve().parents[1] / "src/shepherd/gateway/run_feishu.py"
 SOURCE = RUN_FEISHU.read_text(encoding="utf-8")
@@ -151,7 +152,13 @@ _remember_sender_name = _extract_function(
     "_remember_sender_name", {"_sender_name_cache": _sender_name_cache}
 )
 _display_name = _extract_function(
-    "_display_name", {"_sender_name_cache": _sender_name_cache}
+    "_display_name",
+    {
+        "_sender_name_cache": _sender_name_cache,
+        # 解析链真源：缓存 → 成员缓存主键读 → resolve_person → 掩码。
+        # （不是 stub：链路本体就在这里跑；运行时库由各用例按需指到 tmp 路径。）
+        "resolve_display_name": _people_lookup.display_name,
+    },
 )
 
 # on_card_action 内部调用 _handle_card_action + CallBackCard + adapter
@@ -621,7 +628,7 @@ def test_build_resolved_card_reject():
     assert "2026-12-01 17:25" in note
 
 
-# ── F4: 名字解析 _display_name（缓存命中返回名字，未命中回退 open_id） ──
+# ── F4: 名字解析 _display_name（缓存命中 ⇒ 名字；未命中 ⇒ 掩码，绝不裸 open_id） ──
 def test_display_name_cache_hit():
     _sender_name_cache.clear()
     _remember_sender_name("ou_approver", "user")
@@ -629,9 +636,20 @@ def test_display_name_cache_hit():
     _sender_name_cache.clear()
 
 
-def test_display_name_cache_miss_fallback():
+def test_display_name_cache_miss_is_masked_not_raw_open_id(monkeypatch, tmp_path):
+    """老行为（回退完整 open_id）是 #25b 要消灭的：36 位 id 不再上卡片。
+
+    运行时库指到不存在的路径 ⇒ 链路退化为「缓存 → 掩码」，也顺便保证本用例
+    不会去读真实 runtime.db（测试不碰生产数据）。
+    """
+    monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", str(tmp_path / "nope.db"))
     _sender_name_cache.clear()
-    assert _display_name("ou_unknown") == "ou_unknown"
+    raw = "ou_TEST_OPEN_ID_0000000000"
+    shown = _display_name(raw)
+    assert shown != raw
+    assert len(shown) < 20
+    assert shown == raw[:6] + "…" + raw[-4:]
+    assert "…" in shown
 
 
 def test_display_name_empty():
@@ -660,6 +678,35 @@ def test_on_card_action_resolved_card_shows_display_name(capsys):
     assert resp.card is not None
     # _FakeApprovalAdapter.build_resolved_card 返回 {**_kwargs} → decided_by 即传入值
     assert resp.card.data["decided_by"] == "user"
+    _sender_name_cache.clear()
+
+
+def test_on_card_action_masks_the_decider_when_no_name_is_known(
+    monkeypatch, tmp_path, capsys
+):
+    """缓存与人员库都没有名字 ⇒ 卡片显示**掩码**，绝不把 36 位 open_id 端出去。
+
+    运行时库指到不存在的路径：本用例只验「浅链兜底 = 掩码」，不碰真实数据。
+    """
+    monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", str(tmp_path / "nope.db"))
+    _setup_engine_globals(req=_FakeReq(chat_id="oc_expected_chat"))
+    _sender_name_cache.clear()
+    raw = {
+        "event": {
+            "type": "card.action.trigger",
+            "action": {
+                "value": {"shepherd_action": "approve", "approval_id": "apv-1"},
+                "tag": "button",
+            },
+            "operator": {"open_id": "ou_TEST_OPEN_ID_0000000000"},
+            "context": {"open_chat_id": "oc_expected_chat"},
+        }
+    }
+    resp = _on_card_action(_FakeTrigger(raw))
+    assert resp is not None and resp.card is not None
+    shown = resp.card.data["decided_by"]
+    assert shown != "ou_TEST_OPEN_ID_0000000000"
+    assert len(shown) < 20 and "…" in shown
     _sender_name_cache.clear()
 
 

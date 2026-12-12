@@ -372,6 +372,12 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     # 绑定都会静默失效，所以纳入「缺表」判据（doctor / api --check 可见）。
     "project_agent_roles",
     "project_kb",
+    # 043 · 审批单（A 类）。**与 flow.db 同库**：`approval/engine.py::default_db_path()`
+    # 就是 `paths.get_flow_db_path()`。DDL 归审批引擎（`SCHEMA_SQL` + 补列），
+    # flow.db 只请它自愈一次（`_ensure_approval_schema`）—— 列进这份清单的理由：
+    # 缺了它「必需列全部就位」判据会在全新库上永远差一列（假红），而不列就会让
+    # 老库（表在、列缺）的缺口看不见（假绿）。
+    "approval_requests",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -432,6 +438,13 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 空串 = 没设显示名 ⇒ 显示侧回落到 name（读侧兜底，不写回填值）。
     # 🔴 不给唯一索引：显示名允许重复（它不是引用键，不参与查找/路由）。
     ("projects", "display_name", "TEXT NOT NULL DEFAULT ''"),
+    # 043（审批人显示名：机器键 decided_by 之外的第二列「名字快照」）。
+    # 空串 = 本列存在之前的老行 ⇒ 渲染侧按 decided_by 实时解析，不假装知道。
+    # 🔴 表由 ``approval/engine.py`` 的 ``CREATE TABLE`` 建；这里只在**表已存在**
+    #    时补列（``_ensure_state_integrity_schema`` 的 ``if columns`` 闸门挡住
+    #    「表还没建 ⇒ 直接 ADD COLUMN」）。三处同一 DDL：
+    #    approvals 的 SCHEMA_SQL / 本行 / ``migrations/043_approval_decided_by_name.sql``。
+    ("approval_requests", "decided_by_name", "TEXT NOT NULL DEFAULT ''"),
     # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
     ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
     # 036 · 阶段 3（阶段图的两条非图元数据；存量行默认 = 「无并行批次 / 汇合口径 all」）
@@ -1189,6 +1202,10 @@ def ensure_schema(path: str | None = None) -> None:
     # 023 / 024 / 025 / 026 的运行时落地（migrations 同号文件是契约与 repair 基线）。
     # 只在**盘点出缺失**时才跑那一大段幂等 DDL：本函数被每次读写调用，健康的库
     # 不该为此多拿写锁（同 _ensure_avatar_state_column 的「只在刚补时写」理由）。
+    # 043：审批表与 flow.db 同库，DDL 归 ``approval/engine.py`` 所有 ⇒ 先请它自愈
+    # （建表 + 补 ``decided_by_name``）。放在盘点**之前**：盘点要看到完整的库，
+    # 否则「必需列全部就位」判据在全新库上永远差一列。
+    _ensure_approval_schema(conn)
     if any(_missing_runtime_schema(conn).values()):
         _ensure_state_integrity_schema(conn)
     # 036：把「无主次」的老绑定行分类（primary/issue/active/legacy）。
@@ -1814,6 +1831,26 @@ def _ensure_acceptance_state_superseded(conn: sqlite3.Connection) -> None:
         raise
     finally:
         conn.execute("PRAGMA foreign_keys=ON")
+
+
+def _ensure_approval_schema(conn: sqlite3.Connection) -> None:
+    """审批表 + 043 增量列 · Let the approval engine land its own schema.
+
+    ``approval_requests`` 与 flow.db **同库**（:func:`shepherd.paths.get_flow_db_path`），
+    但 DDL 住在 ``approval/engine.py`` —— 那里是唯一真源。本函数只**请引擎自愈**
+    （``CREATE TABLE IF NOT EXISTS`` + 补 ``decided_by_name``），不在这里抄第二份
+    ``CREATE TABLE``：抄一份就多一个漂移面，且漂移只在生产暴露。
+
+    为什么 flow.db 要管这件事：``RUNTIME_REQUIRED_COLUMNS`` 里有
+    ``approval_requests.decided_by_name``。若全新库上这张表不由 ``ensure_schema()``
+    建出来，doctor 的「必需列全部就位」判据就永远差一列；把这一列从清单里删掉又会
+    让**老库**（表在、列缺）的缺口看不见 —— 两头都不能要。
+
+    幂等：引擎侧先查 ``PRAGMA table_info`` 再 ``ALTER``；导入只在首次付一次代价。
+    """
+    from shepherd.approval.engine import ensure_schema_on as _approval_schema_on
+
+    _approval_schema_on(conn)
 
 
 def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:

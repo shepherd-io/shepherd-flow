@@ -85,6 +85,34 @@
 - **写入侧不截断** —— 审批记录里的 `target` 是**全长**（`request_code_modify_approval` 不再 `[:120]`）。写入侧截断是不可逆的信息丢失：审批人看不到长命令的尾部参数（往往才是危险的那一段），等于让人盲批。
 - **展示层截断必须明说** —— 卡片正文只在超过 `TARGET_BODY_MAX`（4000 字符）时截断，并附「完整内容见审批单 `apv-…`」，绝不静默缩短。
 
+### 4.5 审批人身份：机器键 + 名字快照
+
+审批卡要回答「**是谁**批的」，审计要回答「**哪个账号**批的」。这是两个问题，落在两列上（`approval/engine.py::SCHEMA_SQL`）：
+
+| 列 | 语义 | 可变性 |
+|---|---|---|
+| `decided_by` | **机器键**：飞书 `open_id` / 机器键（`audit:P2` …） | 决策时写入，**永不改写、不回填、不迁移** |
+| `decided_by_name` | **名字快照**：决策那一刻解析到的名字（拿不到名字时是掩码） | 决策时写入；老行为空串 |
+
+- **为什么不合并成一列**：机器键是**唯一可精确回查**的东西（审计、越权排查都靠它）；名字会重、会改，当键就是错的。反过来，36 位 `open_id` 印在卡片上既读不懂又撑破版面。两件事分两列，各司其职。
+- **为什么是快照而不是「渲染时实时查」**：实时查要依赖「此刻还查得到」，进程重启、成员缓存被清、消息被归档都会让它变成空；快照是那次决策的**证据**，重启后仍在（改名也不回改旧卡 —— 记录的是当时那个人）。
+- **老行 `decided_by_name=''`**：本列存在之前的记录**不回填**（回填等于按今天的名字改写历史决策人），渲染侧按 `decided_by` **实时解析**兜底，**不显示空**。
+
+解析顺序（`gateway/people_lookup.py::display_name`，命中即返回）：
+
+1. 进程内 `_sender_name_cache`（消息事件 / 回调 operator 收集）；
+2. `chat_members_cache` 主键读（`chat_id` + `open_id`，O(1)）；
+3. `resolve_person(open_id, chat_id=…)` 里 `matched_by == "open_id"` 的那条 `name`（**会扫 `messages`**）；
+4. **掩码** `ou_04b4…d07`（前 6 + `…` + 后 4）。
+
+🔴 **第 4 步是终点，不是「回退 `open_id`」**：任何路径都不把完整 36 位 `open_id` 端给用户。
+
+深链 / 浅链（`deep` 参数）：
+
+- `deep=False` = **卡片回调的同步路径**：只做第 1、2 步（进程缓存 + 成员缓存主键读），不扫 `messages` —— ws 回调必须立刻返回，无界增长的表不能挂在它上面；
+- `deep=True` = **后台线程**（`_CARD_EXECUTOR` 里的 `_resolve_approval_and_notify`）：补上第 3 步，解析结果**同时**用于 `resolve(decided_by_name=…)` 落快照与卡片回执。浅链解析到的名字会回填进程缓存，所以两条路径在常见情形下给出同一个名字。
+- 落库路径：`resolve(approval_id, decision, decided_by=…, decided_by_name=…)` —— 两个参数分开传，机器键由适配器给（原始 `open_id`），名字由解析链给。
+
 ---
 
 ## 五、接入方式：观察者模式
@@ -149,6 +177,9 @@ python3 -m pytest tests/test_approval_adapters.py -q
 # 卡片 v2：目标落全长 + 四段式正文
 python3 -m pytest tests/test_approval_card_v2.py -q
 
+# 审批人身份：名字快照落库 + 解析链（缓存/成员缓存/掩码）+ 深链浅链
+python3 -m pytest tests/test_approval_identity.py -q
+
 # 全量（含风险分级相关）
 python3 -m pytest tests/ -k approval -q
 ```
@@ -210,6 +241,8 @@ POST /api/v1/conversations/{id}/approvals/{aid}/resolve       human 决策 {choi
 
 - 网页 / 嵌入窗：会话内渲染卡片（标题、命令摘要、风险等级、按钮组），决策后就地变灰显示「已批准 · 由谁 · 时间」
 - 卡片按 `actions` 渲染，不写死按钮文案（与飞书侧 `ea_action_labels` 同源）
+- **审批人与飞书同口径**（§4.5）：`decided_by_name` 有就用名字；没有就按 `decided_by` 打掩码（`ou_04b…d07`）；查看者是本人时仍显示「我」。36 位 `open_id` **不出现**在任何一层（页面白名单 `im.approval_view` 也只透出 `decided_by` / `decided_by_name` / `action`）
+- **标题兜底**：`title` 优先；没有 `title` 用 `action` 的人话标签（`story.delete` ⇒ 删除 Story，未登记回退原文）；两样都没有才用中性文案「需要授权」
 - SSR 无、无 JS 环境下退化为文本：「该操作需要人工确认，请在网页端处理」——**不允许**静默通过
 
 ### 11.5 第三方只读场景

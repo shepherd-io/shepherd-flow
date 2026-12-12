@@ -19,6 +19,20 @@
   var STATE_TEXT = { pending: "待决策", approved: "已批准", denied: "已拒绝", expired: "已超时" };
   var RISK_TEXT = { danger: "危险操作", normal: "需确认" };
   var STYLES = { default: " ap-btn-default", primary: " ap-btn-primary", danger: " ap-btn-danger" };
+  /* 兜底标题（拿不到 title 也拿不到 action 时才用） */
+  var DEFAULT_TITLE = "需要授权";
+  /* 动作 ⇒ 人话标签。与飞书侧 `approval.action_labels` 同一口径（未登记回退原文）；
+     服务端给了 title 就完全不看这张表 —— 它只是「没标题时别把枚举端给人看」的兜底。 */
+  var ACTION_TEXT = {
+    "story.delete": "删除 Story",
+    "story.complete": "验收",
+    "story.archive": "归档 Story",
+    "code.modify": "修改代码",
+    "project.create": "创建项目",
+    "project.delete": "删除项目",
+    "cron.remove": "删除定时任务",
+    "self.process": "终止进程"
+  };
 
   function str(value) { return value == null ? "" : String(value); }
   function num(value) { var n = Number(value); return isFinite(n) ? n : 0; }
@@ -88,12 +102,41 @@
     return out;
   }
 
-  function shortWho(uid, viewerUid) {
+  function shortWho(uid, viewerUid, name) {
     var s = str(uid).trim();
+    var me = str(viewerUid).trim();
+    // 「我」优先：查看者本人做的决定，显示名字不如显示「我」直接（改名也不影响）
+    if (s && me && (s === me || s.split(":").pop() === me.split(":").pop())) { return "我"; }
+    var named = str(name).trim();
+    if (named) { return named; }          // 名字快照 / 上游给的名字
     if (!s) { return ""; }
-    if (viewerUid && s === viewerUid) { return "我"; }
     var tail = s.split(":").pop();
-    return tail.replace(/-sheep$/, "羊").replace(/^shepherd-/, "");
+    return maskWho(tail);                 // 兜底掩码 —— 绝不裸 36 位 open_id
+  }
+
+  /* 机器键 ⇒ 掩码（`ou_04b4…d07`：前 6 + … + 后 4）。
+     短串（≤ 12）原样返回：`u_1` / `web:abc` 本来就一眼能读，打码只会让人
+     猜不出是谁。36 位 open_id 印在卡片上既读不懂又撑破版面，审计要精确回查
+     请用服务端的 `decided_by` 机器键，不是这张卡。 */
+  function maskWho(raw) {
+    var s = str(raw).trim();
+    if (!s || s.length <= 12) { return s; }
+    return s.slice(0, 6) + "…" + s.slice(-4);
+  }
+
+  /* 动作 ⇒ 人话标签；未登记的动作**回退原文**（不编造，也不吞掉真实动作名）。 */
+  function actionLabel(action) {
+    var key = str(action).trim();
+    if (!key) { return ""; }
+    return ACTION_TEXT[key] || key;
+  }
+
+  /* 卡片标题：服务端给的 title 优先；没有 title 就用动作人话标签；
+     两样都拿不到才退回中性兜底文案（「需要授权」）。 */
+  function cardTitle(approval) {
+    var title = str(approval && approval.title).trim();
+    if (title) { return title; }
+    return actionLabel(approval && approval.action) || DEFAULT_TITLE;
   }
 
   function shortTime(raw) {
@@ -108,7 +151,11 @@
   function decisionText(approval, viewerUid) {
     var status = str(approval && approval.status) || "pending";
     var parts = [STATE_TEXT[status] || status];
-    var who = shortWho(approval && approval.decided_by, viewerUid);
+    var who = shortWho(
+      approval && approval.decided_by,
+      viewerUid,
+      approval && approval.decided_by_name
+    );
     if (who) { parts.push(who); }
     var when = shortTime(approval && approval.decided_at);
     if (when) { parts.push(when); }
@@ -200,7 +247,7 @@
 
     var head = node(doc, "div", "ap-head");
     head.appendChild(node(doc, "span", "ap-lock", "🔐"));
-    head.appendChild(node(doc, "span", "ap-title", str(approval && approval.title) || "需要授权"));
+    head.appendChild(node(doc, "span", "ap-title", cardTitle(approval)));
     var risk = node(doc, "span", "ap-risk", "");
     head.appendChild(risk);
 
@@ -282,7 +329,7 @@
       if (!entry) { return; }
       var next = {};
       for (var key in entry.approval) { next[key] = entry.approval[key]; }
-      ["status", "choice", "decided_by", "decided_at"].forEach(function (k) {
+      ["status", "choice", "decided_by", "decided_by_name", "decided_at"].forEach(function (k) {
         if (patch && patch[k]) { next[k] = patch[k]; }
       });
       entry.approval = next;
@@ -374,7 +421,8 @@
               continue;
             }
             if (str(ap.status) !== str(entry.approval.status)
-              || str(ap.decided_at) !== str(entry.approval.decided_at)) {
+              || str(ap.decided_at) !== str(entry.approval.decided_at)
+              || str(ap.decided_by_name) !== str(entry.approval.decided_by_name)) {
               var wasBusy = entry.parts.busy;
               entry.approval = ap;
               paint(entry.node, entry.parts, ap, ctxFor(ap));
@@ -435,6 +483,9 @@
     normalizeActions: normalizeActions,
     decisionText: decisionText,
     shortWho: shortWho,
+    maskWho: maskWho,
+    actionLabel: actionLabel,
+    cardTitle: cardTitle,
     renderCard: renderCard,
     create: create
   };
