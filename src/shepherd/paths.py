@@ -104,6 +104,32 @@ def get_projects_dir() -> str:
     return os.path.join(get_shepherd_home(), "projects")
 
 
+def get_instance_agents_path() -> str:
+    """实例级团队规范路径 · Instance-level team conventions ($SHEPHERD_HOME/AGENTS.md).
+
+    这是本实例**所有**智能体都要遵守的团队规范，与项目无关、与单个 profile 无关。
+    只给路径，**不建目录也不建文件** —— 有没有这份文件由管理员决定（见
+    ``context/agents_md.py`` 与 design/agents-md.md）。
+    """
+    return os.path.join(get_shepherd_home(), "AGENTS.md")
+
+
+def get_profile_agents_path(profile_id: str) -> str:
+    """Profile 级团队规范路径 · Profile-level AGENTS.md ($SHEPHERD_HOME/profiles/<id>/AGENTS.md).
+
+    只给路径，不建目录/文件。
+    """
+    return os.path.join(get_profile_dir(profile_id), "AGENTS.md")
+
+
+def get_project_agents_path(project_id: str) -> str:
+    """项目级团队规范路径 · Project-level AGENTS.md ($SHEPHERD_HOME/projects/<id>/AGENTS.md).
+
+    只给路径，不建目录/文件。
+    """
+    return os.path.join(get_projects_dir(), project_id, "AGENTS.md")
+
+
 def get_flute_db_path() -> str:
     """牧笛数据库路径 · Flute DB path (SHEPHERD_FLUTE_DB env override, default ~/.shepherd-flute/data/flute.db)."""
     return os.path.expanduser(

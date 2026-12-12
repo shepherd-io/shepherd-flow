@@ -346,6 +346,16 @@ L4 是**部署期的显式意图声明**（临时调试、容器编排），因�
 整组搬迁；Profile 侧只写 `hooks.enabled` + hook id + matcher，不写命令。详见
 [运行时事件钩子](agent-hooks.md)。
 
+**团队规范 `AGENTS.md` 的三份路径**同样全部由本模块出口解析（改 `SHEPHERD_HOME`
+就整组跟着走，不在调用方拼路径）：
+
+- `paths.get_instance_agents_path()` → `$SHEPHERD_HOME/AGENTS.md` —— 实例级，本实例所有智能体都遵守
+- `paths.get_profile_agents_path(<profile_id>)` → `$SHEPHERD_HOME/profiles/<id>/AGENTS.md` —— 该智能体专属
+- `paths.get_project_agents_path(<project_id>)` → `$SHEPHERD_HOME/projects/<id>/AGENTS.md` —— 该项目专属
+
+三份文件都**只是路径**：解析函数不建目录、不建文件。加载顺序、更新语义与大小上限
+见 [团队规范 AGENTS.md](agents-md.md)。
+
 > ⚠️ **半迁移是静默的**：只要有**一个**库仍自己拼 `~/.shepherd/...`，改 `SHEPHERD_HOME`
 > 之后进程照跑、数据却分了家 —— 没有任何一处会报错，只是"数据看起来不见了"。
 > 所以新增任何落盘路径都必须经过本模块的出口，**不得在调用方拼路径**。

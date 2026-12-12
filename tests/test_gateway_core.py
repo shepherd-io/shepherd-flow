@@ -482,6 +482,53 @@ class TestContextAssembler:
         ctx = await assembler.assemble(msg, "s1", "p1", tool_defs=tool_defs)
         assert ctx.tool_defs == tool_defs
 
+    @pytest.mark.asyncio
+    async def test_assemble_passes_instance_agents_md(self, tmp_path, monkeypatch):
+        """实例 AGENTS.md 存在 ⇒ build 收到 agents_md（不被截断、不改走 fallback）。"""
+        monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+        monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)
+        (tmp_path / "AGENTS.md").write_text("实例团队规范：先读文档\n", encoding="utf-8")
+
+        captured: dict = {}
+
+        class RecordingBuilder:
+            async def build(self, **kwargs):
+                captured.update(kwargs)
+                return type("Ctx", (), {"system_parts": [kwargs.get("agents_md", "")]})()
+
+        assembler = ContextAssembler(RecordingBuilder())
+        ctx = await assembler.assemble(make_msg(), "s1", "agent-a")
+
+        assert "实例团队规范：先读文档" in captured["agents_md"]
+        assert "## 团队规范 · AGENTS.md（instance）" in ctx.system_parts[0]
+
+    @pytest.mark.asyncio
+    async def test_assemble_tolerates_agents_md_failure(self, tmp_path, monkeypatch):
+        """AGENTS.md 加载抛异常 ⇒ 空串注入，上下文仍由 build 正常产出（不 fallback）。"""
+        monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+        monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)
+
+        captured: dict = {}
+
+        class RecordingCtx:
+            is_recording_ctx = True
+
+        class RecordingBuilder:
+            async def build(self, **kwargs):
+                captured.update(kwargs)
+                return RecordingCtx()
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("disk on fire")
+
+        with patch("shepherd.context.agents_md.load_agents_md", boom):
+            assembler = ContextAssembler(RecordingBuilder())
+            ctx = await assembler.assemble(make_msg(), "s1", "agent-a")
+
+        assert captured["agents_md"] == ""
+        # 仍走 build（不是 _FallbackContext）
+        assert getattr(ctx, "is_recording_ctx", False) is True
+
 
 # ═══════════════════════════════════════════════════════
 # GatewayCore + create_gateway tests
