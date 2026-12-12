@@ -2,7 +2,7 @@
 
 > 面向读者：改身份层、签发凭据、做门户权限页的贡献者 · 前置阅读：[统一身份](unified-uid.md)、[账号身份](account-identity.md)、[接入与成员](access-and-membership.md)
 >
-> 状态：**P0（数据与领域层）、P1a/P1b（凭据派生 + 运行时 gate）、P1c（运维 CLI）、P2a（申请 / 查询 / 确认 / 拒绝五个端点）已实现**。剩余：P2b（撤销端点与 owner 反查）、P3（撤销并发）、P4（门户）。本文只描述已落地的那一层，并显式标出后面几层要接的口。
+> 状态：**P0（数据与领域层）、P1a/P1b（凭据派生 + 运行时 gate）、P1c（运维 CLI）、P2a（申请 / 查询 / 确认 / 拒绝五个端点）、P2b（撤销 + owner 反查）已实现**。剩余：P3（撤销并发）、P4（门户）。本文只描述已落地的那一层，并显式标出后面几层要接的口。
 
 一句话定位：**「这个智能体归谁」是一条有状态的绑定关系，不是凭据上的一个字段** —— 人在自己的身份下确认，之后撤销 / 换绑 / 改授权都留痕，旧凭据按版本线自然失效。
 
@@ -162,9 +162,10 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 
 ## 六、HTTP 端点与 bootstrap 流程
 
-### 6.1 P2a 的五个端点（申请 / 查询 / 确认 / 拒绝）
+### 6.1 HTTP 端点（P2a 申请 / 查询 / 确认 / 拒绝 + P2b 撤销 / owner 反查）
 
-撤销（`revoke`）与 owner 反查属 **P2b**。这一批只落五条路由，一条一 PR：
+P2a 落前五条（申请 / 查询绑定 / 查询请求 / 确认 / 拒绝），P2b 落后两条
+（撤销 / owner 反查）。一条一 PR。
 
 | 方法与路径 | 凭据 | 谁能调 | 成功 | 关键失败码 |
 |---|---|---|---|---|
@@ -173,6 +174,24 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 | `GET /v1/agent-ownership/requests/{requestId}` | 任何 | 发起 agent 或 `target_owner_uid` | `200` 请求现状 | `request_not_found`（404）、`not_target_owner`（403） |
 | `POST /v1/agent-ownership/requests/{requestId}/confirm` | human | **只有** `target_owner_uid` 本人 | `200` 绑定（`revision=1`、默认 self 七项） | `request_expired`（410）、`already_decided`（409）、`not_target_owner`（403） |
 | `POST /v1/agent-ownership/requests/{requestId}/reject` | human | `target_owner_uid` 本人 | `200` 请求现状（`rejected`） | 同上 |
+| `DELETE /v1/agents/{agentUid}/ownership` | human | **当前 owner 本人** | `200` 绑定（`status=revoked`、`revision` +1） | `not_owner`（403）、`kind_not_human`（403）、`agent_not_bound`（**404**）、`invalid_argument`（400，请求体形状） |
+| `GET /v1/owners/{ownerUid}/agents?include_revoked=` | human | **只有** `ownerUid` 本人（路径 uid = 凭据 uid） | `200 {owner_uid, agents: [OwnershipBinding]}`（空名册是 `200 + []`） | `owner_uid_mismatch`（403）、`kind_not_human`（403）、`invalid_include_revoked`（400） |
+
+P2b 两条的可见性与语义：
+
+- **撤销**：`status` 置 `revoked` 且 `revision += 1`，撤销前的旧凭据在下一次业务请求
+  即被 `binding_revoked` 拦住（不需要逐一吊销 key）；重新启用走完整的
+  `request` → `confirm`（换绑重置授权集合）。请求体**可选**，只认 `reason`
+  （字符串、空串合法），出现别的字段 ⇒ 400 `unknown_body_field`。
+  重复撤销是**幂等**的（200、`revision` 不变、不写第二条 revoke 事件）。
+  🔴 **HTTP 不开放 admin 撤销**：API 目前没有 admin 凭据种类，管理员撤销继续走 CLI
+  （`shepherd ownership revoke --admin`）—— 不为一个端点凭空造一种身份。
+- **owner 反查**：只读**自己**的名册，路径 `ownerUid` 与凭据 uid 逐字相等才认
+  （否则 403 `owner_uid_mismatch`，不是「空结果」——否则它就成了一个探测面）。
+  缺省只列 `active`，`include_revoked=true` 才把 `revoked` 一起带回来；参数只认
+  `true` / `false`（大小写不敏感），其他值 ⇒ 400 `invalid_include_revoked`。
+  排序沿用领域层 `created_at, agent_uid`，每项复用 `OwnershipBinding`，
+  **不含** claim token / `token_hash` / 请求材料。
 
 三条贯穿全组的纪律：
 
@@ -201,7 +220,9 @@ P1b 的 `subjects.verified_subject()` 对**没有绑定**的 agent 返回 `agent
 
 关掉归属级**不关**的四条判据：凭据有效、账号 active、`kind == "agent"`、
 路径 uid 与凭据 uid 逐字相等。它们不在 gate 里就在 handler 里，一条都没放宽。
-其余四个端点（GET 绑定 / GET 请求 / confirm / reject）一律走完整五级 gate。
+其余六个端点（GET 绑定 / GET 请求 / confirm / reject / **DELETE 撤销** /
+**GET owner 反查**）一律走完整五级 gate —— 撤销改的是一条**已存在**的绑定，
+反查读的是**自己**的名册，两者都没有 bootstrap 例外可讲。
 
 **P2 不放开发凭据的 gate**：申请端点只让「已有凭据、尚未绑定」的 agent 发起申请，
 它不铸凭据。第一把凭据仍按下面 6.4 的顺序（CLI request → confirm → mint）产生 ——
@@ -211,9 +232,10 @@ P1b 的 `subjects.verified_subject()` 对**没有绑定**的 agent 返回 `agent
 ### 6.3 运维 CLI（排障与离线入口，P2a 之后仍保留）
 
 P2a 上线后，运维 CLI（`shepherd ownership`，`src/shepherd/cli.py`）仍然有用
-（排障、批量盘点、离线环境），但不再是唯一入口：申请 / 确认 / 拒绝也可以走 HTTP
-（凭据得先有 —— 见 6.2 的例外说明）。CLI **只做转接**：解析参数 → 调领域层 → 上屏，
-不写一行 SQL、不自己判状态机。
+（排障、批量盘点、离线环境），但不再是唯一入口：申请 / 确认 / 拒绝 / 撤销 / 反查
+也可以走 HTTP（凭据得先有 —— 见 6.2 的例外说明）。**管理员撤销只有 CLI 一条路**
+（`revoke --admin`）：HTTP 侧没有 admin 凭据种类，P2b 不为一个端点凭空造一种身份。
+CLI **只做转接**：解析参数 → 调领域层 → 上屏，不写一行 SQL、不自己判状态机。
 
 | 命令 | 语义 | 退出码 |
 |---|---|---|
@@ -273,7 +295,7 @@ P2a 上线后，运维 CLI（`shepherd ownership`，`src/shepherd/cli.py`）仍�
 
 - ~~不改运行时判定~~：**#28 P1b 已接入**，`subjects.verified_subject` 从四级变五级（见下一节）；
 - ~~不动凭据~~：**#28 P1a/P1b 已接入** —— `agent_keys` 增加 `authz_revision`，`mint_key()` 对智能体从绑定派生 owner / revision（不再接受自述），`subjects.verified_subject` 第五级按 revision 判定；人类 / app 路径一行未改；
-- ~~不提供 HTTP~~：**#28 P2a 已接入 5 个端点**（申请 / 查询 / 确认 / 拒绝，见 §6.1）；`revoke` 与 owner 反查属 P2b。HTTP 层不写一条 SQL —— 五条路由全部走 `identity_ownership.OwnershipStore`；
+- ~~不提供 HTTP~~：**#28 P2a 已接入 5 个端点、P2b 已接入撤销与 owner 反查 2 个端点**（见 §6.1）；HTTP 层不写一条 SQL —— 七条路由全部走 `identity_ownership.OwnershipStore`（撤销与反查也一样）。
 - **不实现并发条件更新**：写方法已在 `BEGIN IMMEDIATE` 里，但「撤销与确认竞争」的显式用例与 `WHERE revision = ...` 的全面收紧属 P3；
 - **不碰 `identities` / `account_bindings`**：身份账本与渠道绑定维持原语义 —— 归属是**人与人之间的关系**，不是渠道绑定。
 
@@ -349,6 +371,8 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_cli_ownership.py -q
 PYTHONPATH=$PWD/src python -m pytest tests/test_subjects_ownership_gate.py \
   tests/test_api_ownership_errors.py tests/test_flow_subjects.py -q
 # #28 P2a 五个端点（bootstrap 例外只开在申请 / 幂等重放 / 默认七项 / 410 / 403 / 契约）
+# #28 P2b 撤销与 owner 反查（revision 递增 / 幂等撤销 / not_owner / 404 / reason 校验 /
+# 撤销后旧凭据 binding_revoked / active·revoked 过滤 / 空名册 / owner_uid_mismatch）
 PYTHONPATH=$PWD/src python -m pytest tests/test_api_ownership.py \
   tests/test_api_contract_conformance.py -q
 ```
@@ -356,6 +380,8 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_api_ownership.py \
 测试覆盖（`tests/test_identity_ownership.py`）：请求幂等、token 不落明文（逐表逐列 + 库文件与 WAL 原始字节）、惰性过期拒绝、非目标 owner 拒绝、重复 confirm 幂等、撤销后 revision 递增与旧 revision 判据失效、授权完整替换与事件条数、授权清单边界（未知 / 永不授予 / 身份维度不符）、老库重复初始化。
 
 测试覆盖（`tests/test_api_ownership.py`，P2a）：未绑定 agent 用同一把凭据「能申请、读绑定仍 404」（例外只开一处）、同 `Idempotency-Key` 重放同 request_id 且 token 为空、请求体出现 `approved_by` / `owner_uid` 即 400、目标非人类 / 停用 / 查不到（400 / 400 / 404）、owner 确认 200 + `revision=1` + 默认 self 七项、非目标人确认 / 拒绝 403、过期 410、重复确认幂等、拒绝幂等且终态不可再确认（409）、读请求与读绑定的可见性（第三方 403）、响应无 `token_hash`、错误 message 无 uid / token。
+
+测试覆盖（`tests/test_api_ownership.py`，P2b）：owner 撤销 200 + `status=revoked` + `revision` 递增 1 + 事件 `request/confirm/revoke` 顺序与 `reason`；重复撤销幂等（`revision` 不变、只有一条 revoke 事件）；第三方 human 403 `not_owner` 且绑定未被动过；agent 凭据 403 `kind_not_human`；未绑定 agent 404 `agent_not_bound`；请求体未知字段 400 `unknown_body_field`、`reason` 非字符串 400 `reason_not_string`、空串合法；撤销后旧凭据下一次业务请求 403 `binding_revoked`；owner 反查缺省只列 active、`include_revoked=true` 带 revoked、大小写不敏感、空名册 200 + `[]`、路径 owner 不匹配 403 `owner_uid_mismatch`、非法 `include_revoked` 400、未知参数 400、每项复用 `OwnershipBinding` 且无 `token_hash`。
 
 测试覆盖（`tests/test_cli_ownership.py`，P1c）：request → confirm → show → list → revoke 全链路的真实上屏、`--admin` 撤销与幂等撤销、同键重放不重显 token、非目标 owner / 未知作用域退出码 2 + 稳定 code、`show` / `list` 不建账本、`reconcile` 前后两个库字节不变（含 WAL 边车）。
 

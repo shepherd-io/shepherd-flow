@@ -88,6 +88,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/agents/{agentUid}/ownership-requests",
         "POST /v1/agent-ownership/requests/{requestId}/confirm",
         "POST /v1/agent-ownership/requests/{requestId}/reject",
+        # #28 P2b · 撤销（owner 反查是读侧路由，不进这张写侧清单）
+        "DELETE /v1/agents/{agentUid}/ownership",
     }
 )
 
@@ -284,6 +286,14 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-ownership/requests/request-missing/reject",
         None,
+    ),
+    # #28 P2b · 撤销：样例主体是 agent 凭据 ⇒ 403 kind_not_human（不是 501）；
+    # 正面语义（revision 递增 / 幂等 / not_owner / 404 / reason 校验）由
+    # test_api_ownership.py 覆盖。
+    "DELETE /v1/agents/{agentUid}/ownership": (
+        "DELETE",
+        "/v1/agents/agent-missing/ownership",
+        {"reason": "handover"},
     ),
 }
 

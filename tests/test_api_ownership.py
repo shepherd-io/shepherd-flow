@@ -46,6 +46,15 @@ OPERATIONS = frozenset(
     }
 )
 
+#: #28 P2b 的两个端点（撤销 + owner 反查）。单列一份是为了让「本批新增了什么」
+#: 在测试里也是一条可断言的事实，而不是散在文件名里。
+OPERATIONS_P2B = frozenset(
+    {
+        "DELETE /v1/agents/{agentUid}/ownership",
+        "GET /v1/owners/{ownerUid}/agents",
+    }
+)
+
 _LEDGER_TABLES = (
     "agent_ownership",
     "agent_ownership_requests",
@@ -593,12 +602,13 @@ def test_error_envelopes_carry_stable_codes_and_no_identity(world: World) -> Non
 
 
 def test_ownership_operations_are_contract_declared_and_routed() -> None:
-    """11. 契约 conformance：5 个新路由全部在 ``api-v1.yaml``，且没有未声明的路由。"""
+    """契约 conformance：P2a 五条 + P2b 两条全部在 ``api-v1.yaml``，且没有未声明的路由。"""
     declared = app_module.contract_operations()
-    assert OPERATIONS <= declared, sorted(OPERATIONS - declared)
-    assert OPERATIONS <= app_module.served_operations()
-    assert OPERATIONS <= app_module.routed_operations()
-    assert OPERATIONS.isdisjoint(app_module.pending_operations())
+    for group in (OPERATIONS, OPERATIONS_P2B):
+        assert group <= declared, sorted(group - declared)
+        assert group <= app_module.served_operations()
+        assert group <= app_module.routed_operations()
+        assert group.isdisjoint(app_module.pending_operations())
     assert app_module.served_operations() - declared == frozenset(
         {"GET /openapi.json", "GET /v1/meta/status-semantics"}
     )
@@ -610,3 +620,246 @@ def test_only_the_request_endpoint_skips_the_ownership_level() -> None:
         spec.key for spec in app_module._WRITE_ROUTES if not spec.check_ownership  # noqa: SLF001
     }
     assert skipping == {"POST /v1/agents/{agentUid}/ownership-requests"}
+
+
+# ── 8. 撤销归属（#28 P2b）────────────────────────────────────────────────
+
+
+def _revoke(world: World, token: str, *, agent_uid: str = AGENT, body: Any = None, target: str = ""):
+    return _call(
+        world,
+        "DELETE",
+        target or f"/v1/agents/{agent_uid}/ownership",
+        token=token,
+        body=body,
+    )
+
+
+def _confirmed_binding(world: World) -> tuple[str, str, int]:
+    """跑完 request → confirm，返回 ``(agent_token, owner_token, revision)``。"""
+    _request_id, agent_token, owner_token = _confirmed_request(world)
+    read = _call(world, "GET", f"/v1/agents/{AGENT}/ownership", token=agent_token)
+    assert read.status == 200, read.payload
+    return agent_token, owner_token, int(read.payload["revision"])
+
+
+def _events_of(agent_uid: str) -> list[dict[str, Any]]:
+    with ownership.OwnershipStore() as store:
+        return store.list_events(agent_uid)
+
+
+def test_owner_revokes_binding_and_revision_increments(world: World) -> None:
+    """owner 本人撤销 ⇒ 200 ``status=revoked`` 且 ``revision`` 递增 1。"""
+    _, owner_token, before_revision = _confirmed_binding(world)
+
+    response = _revoke(world, owner_token, body={"reason": "交给别人"})
+
+    assert response.status == 200, response.payload
+    payload = response.payload
+    assert payload["agent_uid"] == AGENT
+    assert payload["owner_uid"] == OWNER
+    assert payload["status"] == "revoked"
+    assert payload["revision"] == before_revision + 1
+    # 读出口纪律：绑定投影里没有凭据材料
+    assert "token_hash" not in payload and "claim_token" not in payload
+    assert set(payload) == {
+        "agent_uid",
+        "owner_uid",
+        "status",
+        "revision",
+        "created_at",
+        "confirmed_at",
+        "grants",
+    }
+    # 审计轨迹：request → confirm → revoke（理由落在事件上）
+    events = _events_of(AGENT)
+    assert [event["action"] for event in events] == ["request", "confirm", "revoke"]
+    assert events[-1]["actor_kind"] == "human"
+    assert events[-1]["reason"] == "交给别人"
+
+
+def test_repeated_revoke_is_idempotent(world: World) -> None:
+    """已 revoked 再撤 ⇒ 仍 200、``revision`` 不变、不写第二条 revoke 事件。"""
+    _agent_token, owner_token, before_revision = _confirmed_binding(world)
+
+    first = _revoke(world, owner_token)
+    assert first.status == 200, first.payload
+    again = _revoke(world, owner_token)
+
+    assert again.status == 200, again.payload
+    assert again.payload["revision"] == first.payload["revision"] == before_revision + 1
+    revokes = [e for e in _events_of(AGENT) if e["action"] == "revoke"]
+    assert len(revokes) == 1, "幂等撤销不能再写一条事件"
+
+
+def test_revoke_by_third_party_human_is_403_not_owner(world: World) -> None:
+    """第三方 human ⇒ 403 ``not_owner``，且绑定**没被动过**（revision 不变）。"""
+    _agent_token, _owner_token, before_revision = _confirmed_binding(world)
+    third = _human_token(world, OTHER_HUMAN)
+
+    response = _revoke(world, third)
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_NOT_OWNER
+    assert response.payload["details"]["reason"] == "not_owner"
+    with ownership.OwnershipStore() as store:
+        binding = store.get_binding(AGENT)
+    assert binding is not None and binding.status == "active"
+    assert binding.revision == before_revision
+
+
+def test_revoke_by_agent_credential_is_403_kind_not_human(world: World) -> None:
+    """智能体不能撤自己的绑定（HTTP 只认人类凭据；管理员撤销走 CLI）。"""
+    agent_token, _owner_token, _revision = _confirmed_binding(world)
+
+    response = _revoke(world, agent_token)
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_FORBIDDEN
+    assert response.payload["details"]["reason"] == "kind_not_human"
+
+
+def test_revoke_unbound_agent_is_404(world: World) -> None:
+    """路径 agent 没有绑定 ⇒ 404 ``agent_not_bound``（资源不存在，不是「无权」）。"""
+    owner_token = _human_token(world)
+
+    response = _revoke(world, owner_token, agent_uid=GHOST)
+
+    assert response.status == 404, response.payload
+    assert response.payload["code"] == errors.CODE_AGENT_NOT_BOUND
+
+
+def test_revoke_body_is_reason_only_and_must_be_a_string(world: World) -> None:
+    """请求体只认 ``reason``（字符串，空串合法）；别的一律 400。"""
+    _agent_token, owner_token, _revision = _confirmed_binding(world)
+
+    extra = _revoke(world, owner_token, body={"reason": "x", "actor_uid": OWNER})
+    assert extra.status == 400, extra.payload
+    assert extra.payload["code"] == errors.CODE_INVALID_ARGUMENT
+    assert extra.payload["details"]["reason"] == "unknown_body_field"
+    assert extra.payload["details"]["field"] == "actor_uid"
+
+    not_string = _revoke(world, owner_token, body={"reason": 5})
+    assert not_string.status == 400, not_string.payload
+    assert not_string.payload["details"]["reason"] == "reason_not_string"
+
+    # 空串合法：不给理由 / 理由为空是同一件事
+    empty = _revoke(world, owner_token, body={"reason": ""})
+    assert empty.status == 200, empty.payload
+    assert empty.payload["status"] == "revoked"
+
+
+def test_old_credential_is_refused_after_revoke(world: World) -> None:
+    """撤销后同一把旧凭据的下一次业务请求 ⇒ 403 ``binding_revoked``（P1b 现有顺序）。"""
+    agent_token, owner_token, _revision = _confirmed_binding(world)
+
+    assert _revoke(world, owner_token).status == 200
+
+    response = world.get("/v1/projects", token=agent_token)
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_BINDING_REVOKED
+
+
+# ── 9. owner 反查（#28 P2b）───────────────────────────────────────────────
+
+
+def _owner_agents(world: World, token: str, *, owner_uid: str = OWNER, query: str = ""):
+    target = f"/v1/owners/{owner_uid}/agents"
+    return _call(world, "GET", f"{target}{query}", token=token)
+
+
+def test_owner_agents_lists_active_by_default_and_filters_revoked(world: World) -> None:
+    """缺省只列 active；``include_revoked=true`` 才把 revoked 一起带回来。"""
+    _, owner_token, _revision = _confirmed_binding(world)
+    other_agent_token = _agent_token(world, OTHER_AGENT)  # 第二个 agent，owner 同为 OWNER
+
+    default = _owner_agents(world, owner_token)
+    assert default.status == 200, default.payload
+    assert default.payload["owner_uid"] == OWNER
+    assert {item["agent_uid"] for item in default.payload["agents"]} == {AGENT, OTHER_AGENT}
+    # 排序沿用领域层 ``created_at, agent_uid``
+    keys = [(item["created_at"], item["agent_uid"]) for item in default.payload["agents"]]
+    assert keys == sorted(keys)
+    # 读出里没有凭据材料
+    assert "token_hash" not in json.dumps(default.payload)
+
+    assert _revoke(world, owner_token).status == 200
+
+    still_active = _owner_agents(world, owner_token)
+    assert still_active.status == 200, still_active.payload
+    assert [item["agent_uid"] for item in still_active.payload["agents"]] == [OTHER_AGENT]
+
+    with_revoked = _owner_agents(world, owner_token, query="?include_revoked=true")
+    assert with_revoked.status == 200, with_revoked.payload
+    statuses = {item["agent_uid"]: item["status"] for item in with_revoked.payload["agents"]}
+    assert statuses == {AGENT: "revoked", OTHER_AGENT: "active"}
+
+    # 大小写不敏感
+    upper = _owner_agents(world, owner_token, query="?include_revoked=TRUE")
+    assert upper.status == 200, upper.payload
+    assert len(upper.payload["agents"]) == 2
+
+    # agent 凭据（还有效的那一把）拿不到「名下的智能体」：
+    # 撤销后的调用方在 gate 那一层就已被 ``binding_revoked`` 拦住，走不到 kind 判据，
+    # 所以这条要用另一只仍 active 的 agent 来钉。
+    as_agent = _owner_agents(world, other_agent_token)
+    assert as_agent.status == 403, as_agent.payload
+    assert as_agent.payload["details"]["reason"] == "kind_not_human"
+
+
+def test_owner_agents_empty_result_is_200_with_empty_array(world: World) -> None:
+    """名下没有绑定 ⇒ 200 + ``[]``（不是 404：这个人存在，只是还没带 agent）。"""
+    owner_token = _human_token(world)
+
+    response = _owner_agents(world, owner_token)
+
+    assert response.status == 200, response.payload
+    assert response.payload == {"owner_uid": OWNER, "agents": []}
+
+
+def test_owner_agents_rejects_another_persons_uid(world: World) -> None:
+    """路径 owner 与凭据 uid 不一致 ⇒ 403 ``owner_uid_mismatch``（不是空结果）。"""
+    _confirmed_binding(world)
+    third = _human_token(world, OTHER_HUMAN)
+
+    response = _owner_agents(world, third)
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_FORBIDDEN
+    assert response.payload["details"]["reason"] == errors.REASON_OWNER_UID_MISMATCH
+
+
+def test_owner_agents_rejects_invalid_include_revoked(world: World) -> None:
+    """只认 ``true`` / ``false``；其他值（含空串）⇒ 400 ``invalid_include_revoked``。"""
+    owner_token = _human_token(world)
+
+    for query in ("?include_revoked=yes", "?include_revoked=", "?include_revoked=1"):
+        response = _owner_agents(world, owner_token, query=query)
+        assert response.status == 400, (query, response.payload)
+        assert response.payload["code"] == errors.CODE_INVALID_ARGUMENT
+        reason = response.payload["details"]["reason"]
+        assert reason == errors.REASON_INVALID_INCLUDE_REVOKED, query
+
+    unknown = _owner_agents(world, owner_token, query="?limit=5")
+    assert unknown.status == 400, unknown.payload
+    assert unknown.payload["details"]["reason"] == "unknown_parameter"
+
+
+def test_owner_agents_entries_reuse_the_binding_projection(world: World) -> None:
+    """每一项都是 ``OwnershipBinding``（含 grants），不带请求/凭据材料。"""
+    _agent_token, owner_token, _revision = _confirmed_binding(world)
+
+    response = _owner_agents(world, owner_token)
+
+    assert response.status == 200, response.payload
+    (item,) = response.payload["agents"]
+    assert set(item) == {
+        "agent_uid",
+        "owner_uid",
+        "status",
+        "revision",
+        "created_at",
+        "confirmed_at",
+        "grants",
+    }
+    assert {grant["scope"] for grant in item["grants"]} == set(ownership.DEFAULT_SELF_GRANTS)
