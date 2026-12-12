@@ -64,6 +64,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
+from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import completion as flow_completion
@@ -253,6 +254,10 @@ _HTTP_STATUS: dict[str, int] = {
     subjects.CODE_AUTHZ_STALE: 403,
     subjects.CODE_OWNER_MISMATCH: 403,
     subjects.CODE_OWNER_INACTIVE: 403,
+    # #28 P3 · 归属写路径的条件更新（CAS）失败 ⇒ 409（与接口层同一档：不是 403
+    # 「人不对」，也不是 400「参数不对」，而是「你读到的那一版已经不在了」）。
+    # 码的真源同样是 ``identity_ownership``，这里只登记状态码，不另写字面量。
+    ownership.CODE_REVISION_CONFLICT: 409,
     CODE_STORY_NOT_FOUND: 404,
     CODE_TASK_NOT_FOUND: 404,
     CODE_DELIVERY_NOT_FOUND: 404,

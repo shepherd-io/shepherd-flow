@@ -22,9 +22,12 @@
 from __future__ import annotations
 
 import os
+import threading
+from typing import Any
 
 import pytest
 
+import shepherd.identity_ownership as ownership_module
 from shepherd.identity_ownership import (
     CODE_ACTING_AS_MISMATCH,
     CODE_AGENT_NOT_BOUND,
@@ -35,6 +38,7 @@ from shepherd.identity_ownership import (
     CODE_NOT_TARGET_OWNER,
     CODE_OWNERSHIP_EXISTS,
     CODE_REQUEST_EXPIRED,
+    CODE_REVISION_CONFLICT,
     CODE_SCOPE_NOT_GRANTABLE,
     CODE_UNKNOWN_SCOPE,
     DEFAULT_SELF_GRANTS,
@@ -496,3 +500,351 @@ def test_get_binding_returns_any_status(owned):
     binding = owned.get_binding(AGENT)
     assert binding is not None and binding.status == "revoked"
     assert owned.get_binding(AGENT2) is None
+
+
+# ══════════════════════════════════════════════════════════════════
+#  9. 并发 · 条件更新（#28 P3）
+# ══════════════════════════════════════════════════════════════════
+#
+# 这一组验的是三件**互相独立**的事，别混着看：
+#
+# 1. **并发下的账本自洽**（线程）：``revision`` 只增一次、事件不重复、
+#    不会出现「撤销了但旧 revision 还能过 gate」。这部分靠 ``BEGIN IMMEDIATE``
+#    串行化写者，输家看到的必然是赢家提交后的现状。
+# 2. **CAS 判据本身**（注入）：读到的那一版在写之前变了 ⇒ ``revision_conflict``
+#    + 整笔回滚。SQLite 的写锁让这个窗口难以靠线程**稳定**造出来，所以用
+#    可复现的注入覆盖同一分支（见 :func:`_inject_competing_update` 的说明）。
+# 3. **失败事务不留痕**：冲突之后绑定 / 授权 / 事件仍是冲突前的样子，
+#    且**重试能成功** —— 「回滚干净」不是靠读代码相信的，是靠重试验出来的。
+
+
+def _run_in_threads(*jobs):
+    """同时起 N 个线程跑 ``jobs``（``Barrier`` 对齐起点，不用 sleep 猜时序）。
+
+    每个 job 自己开一个 :class:`OwnershipStore`（独立 sqlite 连接）：共用一条连接
+    开不出真并发 —— 那只是同一事务里的顺序调用，测不到写锁。
+    """
+    barrier = threading.Barrier(len(jobs))
+    results: list[tuple[str, Any]] = [("missing", None)] * len(jobs)
+
+    def runner(index: int, job) -> None:
+        barrier.wait()
+        try:
+            results[index] = ("ok", job())
+        except OwnershipError as exc:  # 领域拒绝是预期结局之一，不是测试失败
+            results[index] = ("error", exc.code)
+        except BaseException as exc:  # noqa: BLE001 - 其它异常必须显形，不能被吞掉
+            results[index] = ("boom", exc)
+
+    threads = [
+        threading.Thread(target=runner, args=(index, job), name=f"race-{index}")
+        for index, job in enumerate(jobs)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    stuck = [thread.name for thread in threads if thread.is_alive()]
+    assert not stuck, f"线程 30s 内没结束（疑似死锁）：{stuck}"
+    assert [kind for kind, _ in results].count("boom") == 0, results
+    return results
+
+
+def _revoke_job(actor: str = OWNER, kind: str = "human"):
+    def job():
+        with OwnershipStore() as store:
+            return store.revoke(AGENT, actor, kind)
+
+    return job
+
+
+def _confirm_job(request_id: str, actor: str, grants=None):
+    def job():
+        with OwnershipStore() as store:
+            return store.confirm(request_id, actor, initial_grants=grants)
+
+    return job
+
+
+def _grants_job(grants):
+    def job():
+        with OwnershipStore() as store:
+            return store.set_grants(AGENT, OWNER, grants)
+
+    return job
+
+
+def _inject_competing_update(monkeypatch, *, times: int = 1) -> dict[str, int]:
+    """在「事务内读到当前行」之后注入一条竞争 UPDATE，制造 CAS 必失败的那一版。
+
+    为什么**不**靠线程时序：``BEGIN IMMEDIATE`` 会把写者串行化，两个线程几乎总是
+    「赢家提交 → 输家读到新现状」，于是输家走的是幂等分支 / ``agent_not_bound``
+    —— 那是另一条正确的路径，覆盖不到「读到旧值、写时已变」这个分支。硬要制造它
+    就得靠 sleep 卡窗口，那是拿调度器当断言（CI 上必闪）。
+
+    这里改成**可复现的注入**：领域层的 :func:`shepherd.identity_ownership._ownership_row`
+    被包一层，第一次读之后立刻在**同一条连接**上把 ``revision`` 推进一格。接着
+    那条 CAS 的 ``WHERE ... AND revision = <读到的旧值>`` 必然命中 0 行 —— 判据
+    本身（读到的这一版还在不在）被精确命中，与谁先谁后无关。
+
+    Returns:
+        计数器：``{"left": n}``，跑完应为 0（证明注入确实发生过）。
+    """
+    state = {"left": times}
+    original = ownership_module._ownership_row
+
+    def racing(conn, agent_uid):
+        row = original(conn, agent_uid)
+        if state["left"] > 0 and row is not None:
+            state["left"] -= 1
+            conn.execute(
+                "UPDATE agent_ownership SET revision = revision + 1, updated_at = ?"
+                " WHERE agent_uid = ?",
+                ("2000-01-01 00:00:00", agent_uid),
+            )
+        return row
+
+    monkeypatch.setattr(ownership_module, "_ownership_row", racing)
+    return state
+
+
+# ── 9.1 两次撤销并发 ────────────────────────────────────────────────
+
+
+def test_two_concurrent_revokes_write_one_event_and_one_revision(owned):
+    """两个撤销同时到：只有一个真的写；``revision`` 只 +1、只有一条 revoke 事件。"""
+    _bind(owned)
+
+    results = _run_in_threads(_revoke_job(), _revoke_job())
+
+    for kind, payload in results:
+        if kind == "error":
+            # 输家要么幂等拿到现状，要么明说「你读到的那一版没了」——不能是别的
+            assert payload == CODE_REVISION_CONFLICT
+        else:
+            assert payload.status == "revoked"
+
+    binding = owned.get_binding(AGENT)
+    assert binding is not None
+    assert (binding.status, binding.revision) == ("revoked", 2)
+    assert _actions(owned) == ["request", "confirm", "revoke"]
+    assert [event["revision"] for event in owned.list_events(AGENT)] == [1, 1, 2]
+
+
+# ── 9.2 确认 vs 撤销 ────────────────────────────────────────────────
+
+
+def test_confirm_racing_revoke_leaves_one_consistent_state(owned):
+    """换绑确认与管理员撤销同时到：最终只能是 active 或 revoked 之一。
+
+    两种结局都合法（谁先提交谁说了算），所以断言的是**共同不变量**：
+
+    - ``revision`` 在事件账本里只增，事件数与结局对得上（不重复、不跳）；
+    - 撤销之前签发的凭据（revision 1 / 2）在两种结局下都过不了 gate；
+    - 若是「先确认后撤销」，绑已撤 —— 就算版本对齐（3）也不放行。
+    """
+    _bind(owned, key="k-old", owner=OWNER)  # revision 1
+    owned.revoke(AGENT, OWNER)  # revision 2 · revoked
+    request_id, _ = owned.request_binding(AGENT, OTHER, idempotency_key="k-new")
+
+    results = _run_in_threads(
+        _confirm_job(request_id, OTHER),
+        _revoke_job(KEEPER, "admin"),  # 管理员撤谁都可以，不必是当前 owner
+    )
+    kinds = [kind for kind, _ in results]
+    assert "boom" not in kinds
+    assert kinds.count("ok") >= 1  # 至少一个动作真的落地
+
+    binding = owned.get_binding(AGENT)
+    events = owned.list_events(AGENT)
+    actions = [event["action"] for event in events]
+    # 只有「改绑定」的三类事件推进版本线（``request`` 事件固定记 revision=1，
+    # 它记的是「请求自己那一版」，不参与绑定版本单调性）
+    binding_actions = ("confirm", "regrant", "revoke")
+    revisions = [e["revision"] for e in events if e["action"] in binding_actions]
+
+    assert binding is not None
+    assert binding.owner_uid == OTHER  # 换绑成功之后 owner 就是新的人
+    assert revisions == sorted(revisions), "事件账本里的 revision 不许回退"
+    assert actions.count("regrant") == 1  # 换绑只发生一次
+    assert actions.count("confirm") == 1  # 首次绑定也只发生一次
+
+    assert not _credential_usable(binding, 1)  # 首绑的旧凭据
+    assert not _credential_usable(binding, 2)  # 撤销后、换绑前的版本
+
+    if binding.status == "active":
+        # 撤销先跑：那时行已是 revoked ⇒ 幂等返回，没写事件
+        assert binding.revision == 3
+        assert actions.count("revoke") == 1
+    else:
+        assert binding.status == "revoked"
+        assert binding.revision == 4
+        assert actions.count("revoke") == 2
+        assert actions[-1] == "revoke"
+        assert not _credential_usable(binding, 3)  # 撤了就是撤了，版本对齐也不放行
+
+
+# ── 9.3 改授权 vs 撤销 ──────────────────────────────────────────────
+
+
+def test_set_grants_racing_revoke_never_grants_a_revoked_row(owned):
+    """改授权与撤销同时到：要么授权先落地再被撤，要么直接 ``agent_not_bound``。
+
+    🔴 绝不允许的结局：行已经 revoked，却还被写进了新的授权集合（那意味着
+    「撤销之后仍能改授权」，权限会从撤销里漏出去）。
+    """
+    _bind(owned)  # revision 1
+    new_grants = ["issue:read", "task:manage"]
+
+    results = _run_in_threads(_grants_job(new_grants), _revoke_job())
+    grants_kind, grants_payload = results[0]
+    revoke_kind, revoke_payload = results[1]
+    assert revoke_kind == "ok", revoke_payload  # 撤销没别人抢，必然成功
+
+    binding = owned.get_binding(AGENT)
+    events = owned.list_events(AGENT)
+    actions = [event["action"] for event in events]
+
+    assert binding is not None and binding.status == "revoked"
+
+    if grants_kind == "ok":
+        # 改授权赢了：revision 2（授权）→ 3（撤销），授权按新集合落地
+        assert binding.revision == 3
+        assert _grants(owned) == {(scope, "self") for scope in new_grants}
+        revoke_events = [event for event in events if event["action"] == "revoke"]
+        grant_events = [event for event in events if event["action"] == "grant"]
+        assert len(grant_events) == 1 and len(revoke_events) == 1
+        # 授权事件必须**早于**撤销事件 —— 否则就是「撤销后还在写授权」
+        assert grant_events[0]["revision"] < revoke_events[0]["revision"]
+    else:
+        # 撤销赢了：改授权看到的是 revoked 行 ⇒ agent_not_bound，授权表原样
+        assert grants_payload == CODE_AGENT_NOT_BOUND
+        assert binding.revision == 2
+        assert _grants(owned) == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+        assert "grant" not in actions
+
+
+# ── 9.4 同一请求两次确认 ────────────────────────────────────────────
+
+
+def test_concurrent_confirms_of_the_same_request_stay_idempotent(owned):
+    """同一请求并发确认两次：幂等 —— 事件不重复、revision 不加第二遍。"""
+    request_id, _ = owned.request_binding(AGENT, OWNER, idempotency_key="k-1")
+
+    results = _run_in_threads(
+        _confirm_job(request_id, OWNER), _confirm_job(request_id, OWNER)
+    )
+
+    assert [kind for kind, _ in results] == ["ok", "ok"], results
+    bindings = [payload for _, payload in results]
+    assert {binding.revision for binding in bindings} == {1}
+    assert {binding.status for binding in bindings} == {"active"}
+    assert _actions(owned) == ["request", "confirm"]
+    assert _grants(owned) == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+
+
+# ── 9.5 两个不同请求争同一 agent ────────────────────────────────────
+
+
+def test_two_requests_racing_for_one_agent_never_double_activate(owned):
+    """两条请求同时确认：一个 active，另一个 ``ownership_exists``，不能双 active。"""
+    request_owner, _ = owned.request_binding(AGENT, OWNER, idempotency_key="k-a")
+    request_other, _ = owned.request_binding(AGENT, OTHER, idempotency_key="k-b")
+
+    results = _run_in_threads(
+        _confirm_job(request_owner, OWNER), _confirm_job(request_other, OTHER)
+    )
+    kinds = [kind for kind, _ in results]
+    assert kinds.count("ok") == 1, results
+    assert [payload for kind, payload in results if kind == "error"] == [
+        CODE_OWNERSHIP_EXISTS
+    ]
+
+    binding = owned.get_binding(AGENT)
+    assert binding is not None
+    assert (binding.status, binding.revision) == ("active", 1)
+    assert binding.owner_uid in (OWNER, OTHER)
+    assert _actions(owned).count("confirm") == 1
+    # 输家的请求仍是 pending（没有半截「已确认」状态）
+    statuses = sorted(
+        owned.get_request(request_id).status
+        for request_id in (request_owner, request_other)
+    )
+    assert statuses == ["confirmed", "pending"]
+
+
+# ── 9.6 CAS 分支（注入，不靠线程时序）────────────────────────────────
+
+
+def test_revoke_revision_conflict_rolls_back_and_retry_succeeds(owned, monkeypatch):
+    """撤销时「读到的那一版」变了 ⇒ ``revision_conflict``，且一行都没写。"""
+    _bind(owned)
+    state = _inject_competing_update(monkeypatch)
+
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.revoke(AGENT, OWNER)
+
+    assert excinfo.value.code == CODE_REVISION_CONFLICT
+    assert state["left"] == 0  # 注入确实发生过（不是「因为没触发所以通过」）
+    # 整笔回滚：连注入的那格 revision 都没留下
+    binding = owned.get_binding(AGENT)
+    assert binding is not None
+    assert (binding.status, binding.revision) == ("active", 1)
+    assert _actions(owned) == ["request", "confirm"]
+
+    # 冲突重试是安全的：重读之后同样的调用就能过
+    retried = owned.revoke(AGENT, OWNER)
+    assert (retried.status, retried.revision) == ("revoked", 2)
+    assert _actions(owned) == ["request", "confirm", "revoke"]
+
+
+def test_set_grants_revision_conflict_rolls_back_grants(owned, monkeypatch):
+    """改授权冲突 ⇒ 授权表**原样**（不能半笔：换了授权却没过版本）。"""
+    _bind(owned)
+    _inject_competing_update(monkeypatch)
+
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.set_grants(AGENT, OWNER, ["task:manage"])
+
+    assert excinfo.value.code == CODE_REVISION_CONFLICT
+    assert owned.get_binding(AGENT).revision == 1
+    assert _grants(owned) == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+    assert _actions(owned) == ["request", "confirm"]
+
+    retried = owned.set_grants(AGENT, OWNER, ["task:manage"])
+    assert retried.revision == 2
+    assert _grants(owned) == {("task:manage", "self")}
+
+
+def test_confirm_regrant_revision_conflict_leaves_request_pending(owned, monkeypatch):
+    """换绑确认冲突 ⇒ 绑定、授权、请求状态、事件一条都不写。"""
+    _bind(owned, key="k-old", owner=OWNER)  # revision 1
+    owned.revoke(AGENT, OWNER)  # revision 2 · revoked
+    request_id, _ = owned.request_binding(AGENT, OTHER, idempotency_key="k-new")
+    grants_before = _grants(owned)
+
+    _inject_competing_update(monkeypatch)
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.confirm(request_id, OTHER)
+
+    assert excinfo.value.code == CODE_REVISION_CONFLICT
+    binding = owned.get_binding(AGENT)
+    assert binding is not None
+    assert (binding.status, binding.revision) == ("revoked", 2)
+    assert binding.owner_uid == OWNER
+    assert owned.get_request(request_id).status == "pending"  # 请求没被标成 confirmed
+    assert _grants(owned) == grants_before
+    # 两次 request（首绑 + 换绑申请）+ confirm + revoke —— 冲突没写第五条
+    assert _actions(owned) == ["request", "confirm", "revoke", "request"]
+
+    # 重读后重试就能落地（revision 继续递增）
+    rebound = owned.confirm(request_id, OTHER)
+    assert (rebound.status, rebound.revision, rebound.owner_uid) == ("active", 3, OTHER)
+    assert _actions(owned) == ["request", "confirm", "revoke", "request", "regrant"]
+
+
+def test_revision_conflict_is_a_registered_stable_code(owned):
+    """新码在领域层 ``__all__`` 里（一个码只有一个真源，别的层只引用）。"""
+    assert CODE_REVISION_CONFLICT == "revision_conflict"
+    assert "CODE_REVISION_CONFLICT" in ownership_module.__all__
+    assert ownership_module.CODE_REVISION_CONFLICT == CODE_REVISION_CONFLICT

@@ -2,7 +2,7 @@
 
 > 面向读者：改身份层、签发凭据、做门户权限页的贡献者 · 前置阅读：[统一身份](unified-uid.md)、[账号身份](account-identity.md)、[接入与成员](access-and-membership.md)
 >
-> 状态：**P0（数据与领域层）、P1a/P1b（凭据派生 + 运行时 gate）、P1c（运维 CLI）、P2a（申请 / 查询 / 确认 / 拒绝五个端点）、P2b（撤销 + owner 反查）已实现**。剩余：P3（撤销并发）、P4（门户）。本文只描述已落地的那一层，并显式标出后面几层要接的口。
+> 状态：**P0（数据与领域层）、P1a/P1b（凭据派生 + 运行时 gate）、P1c（运维 CLI）、P2a（申请 / 查询 / 确认 / 拒绝五个端点）、P2b（撤销 + owner 反查）、P3（写路径条件更新 + 快照边界）已实现**。剩余：P4（门户）。本文只描述已落地的那一层，并显式标出后面几层要接的口。
 
 一句话定位：**「这个智能体归谁」是一条有状态的绑定关系，不是凭据上的一个字段** —— 人在自己的身份下确认，之后撤销 / 换绑 / 改授权都留痕，旧凭据按版本线自然失效。
 
@@ -361,7 +361,40 @@ shepherd ownership confirm --request <request_id> --actor <owner_uid> [--grant .
 
 ---
 
-## 九、验证方式
+## 九、快照边界（导出 / 导入）
+
+归属是**活事实**，不是可搬运的属性。任何把 `agent_ownership` 导出去的东西
+（备份快照、集群迁移清单、外部系统的 agent 名册、缓存里的「我的智能体」列表）
+都只拿到**导出那一刻**的一行数据 —— 它**不包含**之后的撤销、换绑、改授权。
+
+三条硬规矩：
+
+1. **导入方必须按 `agent_uid + revision + status` 重新校验**，不能把快照里的
+   `active` 当成永久事实：
+   - 快照 / 缓存里的 `status != active` ⇒ 拒绝（`binding_revoked`）；
+   - 快照里的 `revision` 与当下库里的值不一致 ⇒ 拒绝（`authz_stale`）——
+     **不要**「版本对不上就按快照的来」；
+   - 快照里的 `active` 只说明「导出那一刻是 active」，下一毫秒就可能被撤销。
+2. **旧 revision 的凭据在快照导入后照样失效**：撤销把 `revision` +1 之后，
+   凭据记着的旧值永远追不上。导入方不得因为「快照里写着 active + 某个 revision」
+   就把旧凭据复活 —— 唯一判据仍是运行时五级 gate（§八），快照不是判据。
+3. **撤销不同步快照是刻意的，不是遗漏**：没有回调、没有广播、没有「快照失效通知」。
+   归属层只保证**自己库里的读**是当前的；跨系统一致性若靠推送，就要引入重试队列、
+   乱序处理与「推送丢了怎么办」—— 那是把一张四行的表变成分布式系统。导入方每次
+   用快照之前做一次本地的 `agent_uid + revision + status` 校验，代价是一次索引查询，
+   收益是「撤销之后旧凭据不可能因为快照而复活」。
+
+写路径这边还有一层对应的保证：`revoke` / `set_grants` / `confirm` 换绑都在事务内
+读出 `revision`（撤销另加 `status`）再条件更新，命中 0 行 ⇒ `revision_conflict`
+且整笔回滚（事件、授权、请求状态一条都不写）。所以「读到旧值 → 拿它去写」这条
+最常见的快照式用法，在领域层就会显式失败，而不是静默覆盖。
+
+一句话：**快照可以搬，判据不能搬。** 归属是否成立，永远问当下的 `agent_ownership`
+（以及运行时 gate），不问快照。
+
+---
+
+## 十、验证方式
 
 ```bash
 PYTHONPATH=$PWD/src python -m pytest tests/test_identity_ownership.py tests/test_identity_store.py -q
@@ -373,8 +406,11 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_subjects_ownership_gate.py \
 # #28 P2a 五个端点（bootstrap 例外只开在申请 / 幂等重放 / 默认七项 / 410 / 403 / 契约）
 # #28 P2b 撤销与 owner 反查（revision 递增 / 幂等撤销 / not_owner / 404 / reason 校验 /
 # 撤销后旧凭据 binding_revoked / active·revoked 过滤 / 空名册 / owner_uid_mismatch）
+# #28 P3 并发收紧（条件更新 + revision_conflict 409 + 快照边界）
 PYTHONPATH=$PWD/src python -m pytest tests/test_api_ownership.py \
-  tests/test_api_contract_conformance.py -q
+  tests/test_api_ownership_errors.py tests/test_api_contract_conformance.py -q
+PYTHONPATH=$PWD/src python -m pytest tests/test_identity_ownership.py \
+  tests/test_cli_ownership.py -q
 ```
 
 测试覆盖（`tests/test_identity_ownership.py`）：请求幂等、token 不落明文（逐表逐列 + 库文件与 WAL 原始字节）、惰性过期拒绝、非目标 owner 拒绝、重复 confirm 幂等、撤销后 revision 递增与旧 revision 判据失效、授权完整替换与事件条数、授权清单边界（未知 / 永不授予 / 身份维度不符）、老库重复初始化。
@@ -382,6 +418,10 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_api_ownership.py \
 测试覆盖（`tests/test_api_ownership.py`，P2a）：未绑定 agent 用同一把凭据「能申请、读绑定仍 404」（例外只开一处）、同 `Idempotency-Key` 重放同 request_id 且 token 为空、请求体出现 `approved_by` / `owner_uid` 即 400、目标非人类 / 停用 / 查不到（400 / 400 / 404）、owner 确认 200 + `revision=1` + 默认 self 七项、非目标人确认 / 拒绝 403、过期 410、重复确认幂等、拒绝幂等且终态不可再确认（409）、读请求与读绑定的可见性（第三方 403）、响应无 `token_hash`、错误 message 无 uid / token。
 
 测试覆盖（`tests/test_api_ownership.py`，P2b）：owner 撤销 200 + `status=revoked` + `revision` 递增 1 + 事件 `request/confirm/revoke` 顺序与 `reason`；重复撤销幂等（`revision` 不变、只有一条 revoke 事件）；第三方 human 403 `not_owner` 且绑定未被动过；agent 凭据 403 `kind_not_human`；未绑定 agent 404 `agent_not_bound`；请求体未知字段 400 `unknown_body_field`、`reason` 非字符串 400 `reason_not_string`、空串合法；撤销后旧凭据下一次业务请求 403 `binding_revoked`；owner 反查缺省只列 active、`include_revoked=true` 带 revoked、大小写不敏感、空名册 200 + `[]`、路径 owner 不匹配 403 `owner_uid_mismatch`、非法 `include_revoked` 400、未知参数 400、每项复用 `OwnershipBinding` 且无 `token_hash`。
+
+测试覆盖（`tests/test_identity_ownership.py`，P3 · 并发与条件更新）：两个撤销同时到（`revision` 只 +1、只有一条 revoke 事件）；确认与管理员撤销相撞（最终只可能是 active 或 revoked，事件 `revision` 单调、旧 revision 凭据两种结局下都不可用）；改授权与撤销相撞（撤销赢 ⇒ `agent_not_bound` 且授权表原样；改授权赢 ⇒ 授权事件 revision 早于撤销事件，绝不出现 revoked 行上写新授权）；同一请求并发确认幂等；两个请求争同一 agent（一个 active、另一个 `ownership_exists`，输家请求仍 pending）；三个写方法的 CAS 分支用「事务内先读、注入一条竞争 UPDATE」覆盖（`revision_conflict` + 整笔回滚 + 重试成功）。
+
+测试覆盖（`tests/test_api_ownership.py` / `tests/test_api_ownership_errors.py`，P3）：撤销与确认两处的 `revision_conflict` ⇒ 409（不是 500 / 403）、`details.reason` 同名、领域文案（含 uid）不搬运；命令层状态表 `http_status_for` 与接口层映射同口径，且该码已登记进 `ENVELOPE_CODES` 与契约 enum。
 
 测试覆盖（`tests/test_cli_ownership.py`，P1c）：request → confirm → show → list → revoke 全链路的真实上屏、`--admin` 撤销与幂等撤销、同键重放不重显 token、非目标 owner / 未知作用域退出码 2 + 稳定 code、`show` / `list` 不建账本、`reconcile` 前后两个库字节不变（含 WAL 边车）。
 

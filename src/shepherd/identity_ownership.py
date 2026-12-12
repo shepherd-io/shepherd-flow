@@ -42,6 +42,10 @@ request + confirm（revision 继续递增），不存在「原地换绑」。
 - 不做 HTTP：请求 / 确认 / 撤销的对外端点属 P2，actor 一律由调用方从凭据解析后传入。
 - ``revision`` 是**绑定、授权、撤销共用的一条版本线**：撤销 +1、换绑再 +1，
   永不回退 —— 凭据只要记住签发时的 revision，旧版本的下一次请求就能被识别（P1）。
+  每个写方法都在**事务内**读出现状、用 ``revision``（必要时再加 ``status``）做
+  ``WHERE`` 条件更新，并检查命中行数：命中 0 行 ⇒ ``revision_conflict`` 且整笔回滚
+  （一行不写、一条事件不写）。这条 CAS 是给「读后写之间被人插了一脚」留的显式失败，
+  不靠线程时序（见 :func:`_require_single_row`）。
 - 授权是**天花板**，不是 ACL 替代品：这里只回答「这个 agent 有没有这项授权」，
   「这个项目让不让它做」仍归 ``flow/authz``。
 
@@ -153,6 +157,15 @@ KEY_MAX = 200
 
 # ── 稳定错误码（P2 的 HTTP 层据此映射状态码，别改字面量）──────────────
 CODE_OWNERSHIP_EXISTS = "ownership_exists"
+#: P3 · **条件更新（CAS）失败**：事务内读到了现状，等到写的时候那一行已经被别的
+#: 事务改掉（``revision`` 不再是读到的值 / 状态不再是读到的状态）。
+#:
+#: 为什么值得一个独立码：它不是「业务前置没满足」（那是 ``agent_not_bound`` /
+#: ``not_owner``），也不是「你重复调了一次」（那是幂等，照样返回现状），而是
+#: **读后写之间被人插了一脚**。客户端的下一步只有一个：重新读绑定再决定
+#: （重试是安全的，因为失败事务一行都没写）—— 与「参数错」重试也没用、「无权限」
+#: 换个人才有用都不一样。详见 :func:`_require_single_row`。
+CODE_REVISION_CONFLICT = "revision_conflict"
 CODE_REQUEST_NOT_FOUND = "request_not_found"
 CODE_REQUEST_EXPIRED = "request_expired"
 CODE_NOT_TARGET_OWNER = "not_target_owner"
@@ -625,6 +638,45 @@ def _ownership_row(conn: sqlite3.Connection, agent_uid: str) -> Ownership | None
     return _ownership_from_row(row) if row is not None else None
 
 
+def _require_single_row(
+    cursor: sqlite3.Cursor,
+    *,
+    agent_uid: str,
+    revision: int,
+    action: str,
+) -> None:
+    """条件更新必须**恰好**命中一行，否则整笔事务作废 · CAS guard.
+
+    为什么明知 ``BEGIN IMMEDIATE`` 已经串行化了写者还要这一层：
+
+    * ``BEGIN IMMEDIATE`` 保证的是**本模块的**读-改-写在事务内自洽，它靠的是
+      「所有写者都从这一条 ``transaction()`` 进来」这个前提。前提一旦被绕过
+      （将来有人在事务外读、读到的行拿去当参数、或某次重构把 ``SELECT`` 挪出
+      事务），锁就替我们兜不住了 —— 而这类回归**不会报错**，只会静默覆盖：
+      撤销之后又被别的写路径改回 active，审计里就出现「撤销了但旧凭据还能过
+      gate」。这一层是给那种回归留的**显式失败**。
+    * 命中 0 行说明「读到的那一版已经不在了」，此时**不能**当作成功继续写事件：
+      事件与状态必须一一对应（``revision`` 只增、事件不重复），所以直接抛错让
+      整笔事务回滚 —— 一行都不写，重试才是安全的。
+
+    Args:
+        cursor: 刚执行的 ``UPDATE`` 游标（``rowcount`` 是判据）。
+        agent_uid: 只用于错误文案（对外接口层不搬运这条 message）。
+        revision: 事务内**读到**的旧 revision（写进文案，便于排障）。
+        action: 中文动作名（撤销 / 修改授权 / 换绑）。
+
+    Raises:
+        OwnershipError: 恒为 :data:`CODE_REVISION_CONFLICT`。
+    """
+    if cursor.rowcount == 1:
+        return
+    raise OwnershipError(
+        CODE_REVISION_CONFLICT,
+        f"{action}时绑定已被别的事务改动（读到的修订号 revision={revision} 已不匹配，"
+        f"agent={agent_uid}）：本笔事务已回滚，未写任何事件；请重新读取绑定后再试",
+    )
+
+
 def _request_row(conn: sqlite3.Connection, request_id: str) -> OwnershipRequest | None:
     row = conn.execute(
         "SELECT * FROM agent_ownership_requests WHERE request_id = ?", (request_id,)
@@ -825,7 +877,9 @@ class OwnershipStore:
             OwnershipError: ``request_not_found`` / ``not_target_owner`` /
                 ``request_expired``（同事务里把该请求标 ``expired`` 并留痕）/
                 ``already_decided``（已 rejected / cancelled）/
-                ``ownership_exists``（该 agent 已有别的 active 绑定）。
+                ``ownership_exists``（该 agent 已有别的 active 绑定）/
+                ``revision_conflict``（换绑那一刻原行被别的事务改掉了；
+                整笔回滚 —— 绑定、授权、请求状态与事件一条都不写）。
 
         重复 confirm 幂等：请求已 ``confirmed`` 且绑定仍是同一 owner ⇒ 原样返回现状，
         **不写事件、不动 revision**。
@@ -924,12 +978,26 @@ class OwnershipStore:
             # 换绑：撤销后再确认。revision **只增不减** —— 撤销前的旧凭据
             # 记着老 revision，永远追不上新值（P1 靠这条判失效）。
             revision = int(current.revision) + 1
-            conn.execute(
+            # 条件更新（CAS）：状态与版本都取**事务内读到的值**。这条 UPDATE 是
+            # 本分支的第一笔写，命中 0 行 ⇒ 抛错让整笔事务回滚（授权行、请求状态、
+            # 事件一条都不写）。
+            cursor = conn.execute(
                 "UPDATE agent_ownership"
                 " SET owner_uid = ?, status = 'active', revision = ?, confirmed_at = ?,"
                 "     revoked_at = '', updated_at = ?"
-                " WHERE agent_uid = ?",
-                (request.target_owner_uid, revision, now, now, request.agent_uid),
+                " WHERE agent_uid = ? AND status = ? AND revision = ?",
+                (
+                    request.target_owner_uid,
+                    revision,
+                    now,
+                    now,
+                    request.agent_uid,
+                    current.status,
+                    current.revision,
+                ),
+            )
+            _require_single_row(
+                cursor, agent_uid=request.agent_uid, revision=current.revision, action="换绑"
             )
             action = "regrant"
 
@@ -1053,7 +1121,9 @@ class OwnershipStore:
 
         Raises:
             OwnershipError: ``agent_not_bound``（没有绑定）/
-                ``invalid_actor_kind`` / ``not_owner``（既不是 owner 也不是 admin）。
+                ``invalid_actor_kind`` / ``not_owner``（既不是 owner 也不是 admin）/
+                ``revision_conflict``（读到的那一版在写之前被别的事务改掉了；
+                整笔回滚、未写事件，重读后重试即可）。
 
         幂等：已是 ``revoked`` ⇒ 原样返回（不写第二遍事件、不再加 revision）。
         """
@@ -1074,11 +1144,17 @@ class OwnershipStore:
             self._require_owner_or_admin(current, actor, kind, action="撤销")
             now = _now()
             revision = int(current.revision) + 1
-            conn.execute(
+            # 条件更新（CAS）：``status`` / ``revision`` 都是**事务内读到的值** ——
+            # 两者一起进 WHERE，才谈得上「撤销的是我刚判断过的那一版」。
+            cursor = conn.execute(
                 "UPDATE agent_ownership"
                 " SET status = 'revoked', revision = ?, revoked_at = ?, updated_at = ?"
                 " WHERE agent_uid = ? AND status = 'active' AND revision = ?",
                 (revision, now, now, agent, current.revision),
+            )
+            # 命中 0 行 ⇒ 事务回滚（事件也不写）：见 :func:`_require_single_row`。
+            _require_single_row(
+                cursor, agent_uid=agent, revision=current.revision, action="撤销"
             )
             _event(
                 conn,
@@ -1166,7 +1242,9 @@ class OwnershipStore:
 
         Raises:
             OwnershipError: ``agent_not_bound``（没有 active 绑定）/ ``not_owner`` /
-                ``invalid_actor_kind`` / ``unknown_scope`` / ``scope_not_grantable``。
+                ``invalid_actor_kind`` / ``unknown_scope`` / ``scope_not_grantable`` /
+                ``revision_conflict``（读到的那一版在写之前被别的事务改掉了；
+                整笔回滚 —— 授权表与事件都不写，重读后重试即可）。
 
         不校验「owner 自己在项目里有没有这个权限」—— 授权是天花板，项目 ACL 在
         运行时判定（``flow/authz``）。
@@ -1187,11 +1265,18 @@ class OwnershipStore:
             self._require_owner_or_admin(current, actor, kind, action="修改授权")
             now = _now()
             revision = int(current.revision) + 1
-            _replace_grants(conn, agent, normalized, granted_by=actor, now=now)
-            conn.execute(
-                "UPDATE agent_ownership SET revision = ?, updated_at = ? WHERE agent_uid = ?",
-                (revision, now, agent),
+            # 🔴 顺序：**先** CAS 命中原行，**再**换授权行。反过来就会在「命中 0 行」
+            # 时留下半笔写入（授权被换了、绑定没加版本），而 ROLLBACK 只救得了
+            # 抛错之前没提交的东西 —— 早失败才是干净失败。
+            cursor = conn.execute(
+                "UPDATE agent_ownership SET revision = ?, updated_at = ?"
+                " WHERE agent_uid = ? AND status = 'active' AND revision = ?",
+                (revision, now, agent, current.revision),
             )
+            _require_single_row(
+                cursor, agent_uid=agent, revision=current.revision, action="修改授权"
+            )
+            _replace_grants(conn, agent, normalized, granted_by=actor, now=now)
             _event(
                 conn,
                 agent_uid=agent,
@@ -1284,6 +1369,7 @@ __all__ = [
     "CODE_OWNERSHIP_EXISTS",
     "CODE_REQUEST_EXPIRED",
     "CODE_REQUEST_NOT_FOUND",
+    "CODE_REVISION_CONFLICT",
     "CODE_SCOPE_NOT_GRANTABLE",
     "CODE_UNKNOWN_SCOPE",
     "DEFAULT_SELF_GRANTS",

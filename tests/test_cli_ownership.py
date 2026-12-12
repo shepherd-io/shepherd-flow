@@ -386,3 +386,39 @@ def test_ownership_help_lists_five_groups(monkeypatch, capsys):
     out = capsys.readouterr().out
     for action in ("request", "confirm", "revoke", "show", "list", "reconcile"):
         assert action in out
+
+
+# ── ④ 条件更新冲突（#28 P3）：退出码 2 + 稳定 code，不是堆栈 ──────────────
+
+
+@pytest.mark.parametrize(
+    ("argv", "method"),
+    [
+        (("ownership", "revoke", "--agent", AGENT, "--actor", OWNER), "revoke"),
+        (("ownership", "confirm", "--request", "deadbeef", "--actor", OWNER), "confirm"),
+    ],
+)
+def test_revision_conflict_exits_2_with_stable_code(
+    monkeypatch, capsys, sandbox, argv, method
+):
+    """CAS 失败是**领域拒绝**：同一档退出码（2）+ ``[revision_conflict]``，不吐堆栈。
+
+    为什么在这里只验「映射」而不验「怎么并发出来的」：制造那一版要靠注入竞争写
+    （见 ``test_identity_ownership.py`` 的 ``_inject_competing_update``），CLI 这层
+    的职责只有一件 —— 把领域码原样交给使用者，退出码别落进 1（「查不到」）或抛异常。
+    """
+    from shepherd import identity_ownership as ownership_module
+
+    def conflicted(*_args, **_kwargs):
+        raise ownership_module.OwnershipError(
+            ownership_module.CODE_REVISION_CONFLICT, "绑定已被并发改动，请重新读取后再试"
+        )
+
+    monkeypatch.setattr(ownership_module.OwnershipStore, method, conflicted)
+
+    rc = run_cli(monkeypatch, *argv)
+    captured = capsys.readouterr()
+
+    assert rc == 2
+    assert "Error: [revision_conflict]" in captured.err
+    assert "Traceback" not in captured.err
