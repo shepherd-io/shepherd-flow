@@ -1512,7 +1512,7 @@ paths:
                   response: {type: object}
         "404": {$ref: "#/components/responses/NotFound"}
 
-  # ── 智能体归属（#28 P2a：申请 / 查询 / 确认 / 拒绝；撤销与 owner 反查属 P2b）──
+  # ── 智能体归属（#28 P2a：申请 / 查询 / 确认 / 拒绝；P2b：撤销 / owner 反查）──
   #
   # 三个约定钉在这里：
   # 1. **身份只来自凭据**：请求体不接受 `approved_by` / `owner_uid` / `actor_uid`
@@ -1522,6 +1522,8 @@ paths:
   #    绑定**的 agent 能发起申请（否则「先有绑定才能申请绑定」是死锁）。
   # 3. **claim token 只出现一次**：`request` 的 202 里有它，库里只有 `sha256`；
   #    同 `Idempotency-Key` 重放 ⇒ 同 `request_id` 且 `claim_token` 为空串。
+  # 4. **撤销与反查都走完整五级 gate**：`check_ownership=False` 的例外仍然只开在
+  #    「申请」这一处。撤销**不开放 admin**（API 没有 admin 凭据种类，管理员走 CLI）。
 
   /v1/agents/{agentUid}/ownership-requests:
     post:
@@ -1591,6 +1593,52 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/OwnershipBinding"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 没有归属绑定（agent_not_bound）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    delete:
+      tags: [ownership]
+      summary: 撤销归属绑定（当前 owner 本人）
+      description: |
+        撤销 = `status` 置 `revoked` 且 `revision += 1`；旧版本的凭据在下一次业务请求
+        即被 `binding_revoked` / `authz_stale` 拦住（不需要逐一吊销 key）。重新启用要
+        走完整的 `request` → `confirm`（换绑会把授权集合重置成基线）。
+
+        - 只有**当前 owner 本人**可撤（`kind != human` ⇒ 403 `forbidden`
+          / `details.reason=kind_not_human`；第三方 human ⇒ 403 `not_owner`）。
+        - **本端点不开放 admin 撤销**：API 目前没有 admin 凭据种类，管理员撤销继续走
+          运维 CLI（`shepherd ownership revoke --admin`）。
+        - 路径 agent 没有绑定 ⇒ 404 `agent_not_bound`（资源不存在）。
+        - 请求体**可选**，只认 `reason`（字符串，空串合法）；出现别的字段 ⇒ 400
+          `invalid_argument` / `details.reason=unknown_body_field`。
+        - 幂等：已 `revoked` 再调仍 200、`revision` 不变（不写第二条 revoke 事件）。
+      parameters:
+        - $ref: "#/components/parameters/AgentUid"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason:
+                  type: string
+                  description: 撤销理由（落审计事件；空串合法）
+      responses:
+        "200":
+          description: 撤销后的绑定（status=revoked，revision 已递增）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnershipBinding"}
+        "400":
+          description: 请求体形状不对（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404":
           description: 没有归属绑定（agent_not_bound）
@@ -1713,6 +1761,38 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/owners/{ownerUid}/agents:
+    get:
+      tags: [ownership]
+      summary: 反查某个 owner 名下的智能体（只读自己的）
+      description: |
+        某个人的归属名册。可见性只有**路径上的那个人本人**：`ownerUid` 必须与凭据 uid
+        **逐字相等**，否则 403 `forbidden` / `details.reason=owner_uid_mismatch`；
+        agent / app 凭据一律 403 `forbidden` / `details.reason=kind_not_human`。
+
+        - 缺省只返回 `status=active`；`include_revoked=true` 返回 active + revoked。
+          参数只认 `true` / `false`（大小写不敏感），其他值 ⇒ 400 `invalid_argument`
+          / `details.reason=invalid_include_revoked`（静默按默认值处理会让调用方
+          以为过滤生效了）。
+        - 空结果 ⇒ 200 + `agents: []`（**不是** 404：这个人存在，只是名下暂时没有绑定）。
+        - 排序沿用领域层（`created_at, agent_uid`）；每一项复用 `OwnershipBinding`，
+          **不含** claim token / `token_hash` / 请求材料。
+      parameters:
+        - $ref: "#/components/parameters/OwnerUid"
+        - $ref: "#/components/parameters/IncludeRevoked"
+      responses:
+        "200":
+          description: 名册（可能为空数组）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnerAgents"}
+        "400":
+          description: include_revoked 取值不合法 / 未知参数（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1768,6 +1848,18 @@ components:
       required: true
       description: 归属请求 id（32 位十六进制 uuid4）
       schema: {type: string}
+    OwnerUid:
+      name: ownerUid
+      in: path
+      required: true
+      description: 人类 uid（16 位 Crockford Base32；与凭据 uid 逐字相等才认）
+      schema: {type: string}
+    IncludeRevoked:
+      name: include_revoked
+      in: query
+      required: false
+      description: 是否包含已撤销的绑定；只认 true / false（大小写不敏感），缺省 false
+      schema: {type: string, enum: ["true", "false"], default: "false"}
     IfMatch:
       name: If-Match
       in: header
@@ -2905,3 +2997,17 @@ components:
         request_id: {type: string}
         expires_at: {type: string}
         claim_token: {type: string}
+
+    OwnerAgents:
+      type: object
+      description: |
+        某个人的归属名册（`GET /v1/owners/{ownerUid}/agents`）。每项**复用**
+        `OwnershipBinding`，所以不带 claim token / `token_hash` / 请求材料；
+        缺省只列 active，`include_revoked=true` 时 active 与 revoked 都在。
+        空名册是 200 + `[]`，不是 404。
+      required: [owner_uid, agents]
+      properties:
+        owner_uid: {type: string}
+        agents:
+          type: array
+          items: {$ref: "#/components/schemas/OwnershipBinding"}

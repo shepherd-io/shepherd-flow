@@ -145,6 +145,9 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # 拒绝码 ``agent_not_bound`` 按规定映射 404（这个资源确实不存在）。
     RouteSpec("GET", "/v1/agents/{agentUid}/ownership", "agent_ownership"),
     RouteSpec("GET", "/v1/agent-ownership/requests/{requestId}", "ownership_request"),
+    # #28 P2b · owner 反查：某个人名下的绑定清单。可见性只有一个人 —— 路径 uid
+    # 必须与凭据 uid 逐字相等；读别人的名册不做（那不是「可见性问题」，是越权）。
+    RouteSpec("GET", "/v1/owners/{ownerUid}/agents", "owner_agents"),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -265,6 +268,12 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/agent-ownership/requests/{requestId}/reject",
         "reject_ownership",
     ),
+    # #28 P2b · 撤销归属（当前 owner 本人）。**完整五级 gate**：撤销改的是一条
+    # 已存在的绑定，没有 bootstrap 例外可讲；``check_ownership=False`` 仍只有「申请」一处。
+    # 请求体可选（``{"reason": "..."}``）⇒ ``body_required=False``。
+    # 🔴 HTTP **不开放 admin 撤销**：API 没有 admin 凭据种类，管理员撤销走 CLI
+    # （``shepherd ownership revoke --admin``），不为一个端点凭空造一个身份种类。
+    RouteSpec("DELETE", "/v1/agents/{agentUid}/ownership", "revoke_ownership"),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -458,6 +467,12 @@ class ApiApp:
                 if spec.handler == "agent_ownership":
                     return self._agent_ownership_view(who, params.get("agentUid", ""))
                 return self._ownership_request_view(who, params.get("requestId", ""))
+            if spec.handler == "owner_agents":
+                # #28 P2b · owner 反查：走**普通**五级体检，不做 ``agent_not_bound``→404
+                # 的改写 —— 这条路由的判据是「你是不是这个人」，与调用方有没有绑定无关
+                # （人类主体本来就不在归属级里）。
+                who = self._authenticate(conn, headers)
+                return self._owner_agents_view(who, params.get("ownerUid", ""), query)
             if spec.handler in ("project_versions", "project_version_detail"):
                 self._authenticate_project(
                     conn,
@@ -1393,6 +1408,77 @@ class ApiApp:
             raise _forbidden("kind_not_allowed")
         return _json(200, _request_payload(row))
 
+    # ── 写操作 · 撤销归属（#28 P2b）─────────────────────────────────────────
+
+    def _revoke_ownership(self, request: WriteRequest, who: auth.Authenticated) -> Response:
+        """``DELETE /v1/agents/{agentUid}/ownership`` —— 当前 owner 本人撤销绑定。
+
+        判据顺序照契约（先身份资格、再资源是否存在、最后归属），三条各自独立：
+
+        1. ``kind != human`` ⇒ 403 ``kind_not_human``。**HTTP 不开放 admin 撤销**：
+           API 目前没有 admin 凭据种类，管理员撤销继续走 CLI
+           （``shepherd ownership revoke --admin``）—— 不为一个端点凭空造一种身份。
+        2. 路径 agent 没有绑定 ⇒ 404 ``agent_not_bound``（资源不存在，不是「无权」）。
+        3. 绑定在、但不是本人在撤 ⇒ 403 ``not_owner``。这一步必须**先于**领域层调用：
+           ``OwnershipStore.revoke`` 对 ``status=revoked`` 是「原样返回」，先调它等于
+           让任何第三方 human 都能从 200 里读出别人的绑定状态。
+        4. 成功 200 + ``OwnershipBinding``（``status=revoked``、``revision`` 已递增）；
+           重复撤销仍 200、``revision`` 不变（领域层不写第二条 revoke 事件）。
+        """
+        if who.kind != "human":
+            raise _forbidden("kind_not_human")
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _REVOKE_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        reason = body.get("reason", "")
+        if not isinstance(reason, str):
+            # 空串合法（「不给理由」与「理由为空」是同一件事），但类型不对就是形状错。
+            raise errors.invalid_argument("reason_not_string", field="reason")
+        agent_uid = request.path_params.get("agentUid", "")
+        with ownership.OwnershipStore() as store:
+            current = _ownership_call(store.get_binding, agent_uid)
+            if current is None:
+                raise _agent_not_bound()
+            if current.owner_uid != who.uid:
+                raise errors.ApiError(
+                    code=errors.CODE_NOT_OWNER,
+                    http_status=403,
+                    details={"reason": "not_owner"},
+                )
+            binding = _ownership_call(store.revoke, agent_uid, who.uid, "human", reason=reason)
+            grants = store.list_grants(agent_uid)
+        return _json(200, _binding_payload(binding, grants))
+
+    # ── 读操作 · owner 反查（#28 P2b）──────────────────────────────────────
+
+    def _owner_agents_view(
+        self,
+        who: auth.Authenticated,
+        owner_uid: str,
+        query: dict[str, list[str]],
+    ) -> Response:
+        """``GET /v1/owners/{ownerUid}/agents`` —— 某个人名下的智能体清单。
+
+        可见性只有**路径上的那个人本人**：``ownerUid`` 必须与凭据 uid 逐字相等
+        （``agent_uid_mismatch`` 的同款判据，这里叫 ``owner_uid_mismatch``）；
+        agent / app 凭据一律 ``kind_not_human`` —— 智能体没有「名下的智能体」。
+
+        空结果返回 200 + 空数组（不是 404）：这个人存在、只是名下暂时没有绑定。
+        排序沿用领域层的 ``created_at, agent_uid``；每项**复用** ``OwnershipBinding``
+        投影 —— 不带 claim token / request 材料，也不回显 ``token_hash``。
+        """
+        if who.kind != "human":
+            raise _forbidden("kind_not_human")
+        if who.uid != owner_uid:
+            raise _forbidden(errors.REASON_OWNER_UID_MISMATCH)
+        _reject_unknown(query, ("include_revoked",))
+        include_revoked = _include_revoked(query)
+        with ownership.OwnershipStore() as store:
+            rows = store.list_agents_of(owner_uid, include_revoked=include_revoked)
+            agents = [_binding_payload(row, store.list_grants(row.agent_uid)) for row in rows]
+        return _json(200, {"owner_uid": owner_uid, "agents": agents})
+
     def _require_active_human(self, uid: str) -> None:
         """目标 owner 必须是**活着的人类**（查不到 ⇒ 404；非 human / 停用 ⇒ 400）。"""
         conn, _ = db_access.connect_readonly(self.config.resolved_db_path())
@@ -1906,6 +1992,20 @@ def _reject_unknown(query: dict[str, list[str]], allowed: tuple[str, ...]) -> No
         raise errors.invalid_argument("unknown_parameter", param=name)
 
 
+def _include_revoked(query: dict[str, list[str]]) -> bool:
+    """``?include_revoked=`` 只认 ``true`` / ``false``（大小写不敏感），缺省 ``False``。
+
+    🔴 其他值（含空串）一律 400 ``invalid_include_revoked``：把它当默认值静默放过，
+    客户端会以为过滤生效了 —— 读出来的是**全部**，不是他要的那一半。
+    """
+    if not query.get("include_revoked"):
+        return False
+    raw = _single(query, "include_revoked").strip().lower()
+    if raw in ("true", "false"):
+        return raw == "true"
+    raise errors.invalid_argument(errors.REASON_INVALID_INCLUDE_REVOKED, param="include_revoked")
+
+
 def _paging_params(query: dict[str, list[str]]) -> tuple[str, str]:
     """列表接口的公共参数：``limit`` / ``cursor``（**没有** offset、没有身份参数）。"""
     _reject_unknown(query, ("limit", "cursor", "status", "type", "target_version_id"))
@@ -2160,6 +2260,12 @@ _DECLINE_FIELDS: tuple[str, ...] = ("task_id", "assignee", "revision")
 _OWNERSHIP_REQUEST_BODY_FIELDS: frozenset[str] = frozenset({"target_owner_uid"})
 #: 确认端点的请求体白名单：只有 ``initial_grants``（可选）。
 _CONFIRM_BODY_FIELDS: frozenset[str] = frozenset({"initial_grants"})
+
+# ── #28 P2b · 撤销 + owner 反查 ────────────────────────────────────────────
+
+#: 撤销端点的请求体白名单：只有 ``reason``（可选；**空串合法**，类型必须是字符串）。
+#: ``actor_uid`` / ``admin`` 之类「谁能撤」的字段出现即 400 —— 撤销权只来自凭据。
+_REVOKE_BODY_FIELDS: frozenset[str] = frozenset({"reason"})
 
 
 def _forbidden(reason: str) -> errors.ApiError:
@@ -2768,6 +2874,8 @@ _OWNERSHIP_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "request_ownership": ApiApp._request_ownership,
     "confirm_ownership": ApiApp._confirm_ownership,
     "reject_ownership": ApiApp._reject_ownership,
+    # #28 P2b · 撤销（``DELETE /v1/agents/{agentUid}/ownership``）
+    "revoke_ownership": ApiApp._revoke_ownership,
 }
 
 

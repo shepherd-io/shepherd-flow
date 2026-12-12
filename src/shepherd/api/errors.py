@@ -195,6 +195,15 @@ CODE_NOT_OWNER = "not_owner"
 CODE_INVALID_TARGET_OWNER = "invalid_target_owner"
 #: 「申请归属」端点必须带 ``Idempotency-Key``（缺了就没法回答「这是不是同一次申请」）。
 CODE_IDEMPOTENCY_KEY_REQUIRED = "idempotency_key_required"
+
+# #28 P2b · 撤销归属 / owner 反查。**没有新信封 code**：两个端点复用 ``forbidden``
+# （kind_not_human / owner_uid_mismatch）、``not_owner``、``agent_not_bound`` 与
+# ``invalid_argument``。下面两条是契约里逐字写明的 ``details.reason`` —— 它们是
+# 「哪一种拒绝」的稳定答案，客户端按它分支，不读文案。
+#: 反查时路径 ``ownerUid`` 与凭据 uid 不一致（只读自己的名册，不是「查不到」）。
+REASON_OWNER_UID_MISMATCH = "owner_uid_mismatch"
+#: ``include_revoked`` 既不是 ``true`` 也不是 ``false``（含空串）。
+REASON_INVALID_INCLUDE_REVOKED = "invalid_include_revoked"
 #: 主体种类不对（app / 未知）或 agent 动了别人的资源 —— 已认证，缺的是身份资格。
 CODE_FORBIDDEN = "forbidden"
 
@@ -800,6 +809,8 @@ __all__ = [
     "CONTRACT_DRIFT_CODES",
     "ENVELOPE_CODES",
     "OWNERSHIP_CODES",
+    "REASON_INVALID_INCLUDE_REVOKED",
+    "REASON_OWNER_UID_MISMATCH",
     "ApiError",
     "account_disabled",
     "forbidden_role",
